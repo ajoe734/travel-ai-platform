@@ -50,4 +50,3 @@ or claim that a product/contract change was required.
 | Record the decision | `support/unblock/CLEANUP-STALE-PRS/CLEANUP-STALE-PRS-UNBLOCK-PLANNING-DECISION.md` | This canonical task artifact records it. | No product document changed because no product decision exists. |
 | Update parent with next step | `AI_NAME=Codex .../ai-status.sh show CLEANUP-STALE-PRS` plus this record | Parent next step is the metadata reclassification and non-canonical handoff above. | Helper is not the parent owner and must not mutate its lifecycle. |
 | Task-scoped canonical delivery | Branch `codex/cleanup-stale-prs-unblock-planning-decision`; PR #20 to `dev` | Commit and PR are published; the owner locks the final pushed SHA at handoff. | Candidate/CI/review are evaluated against that exact final SHA. |
-
