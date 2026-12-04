@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>旅行平台 Demo</title>
+<style>
+/* VOICE: quiet product switcher; IDEA: a tabbed viewing room for the prototypes; PICTURE: the prototype itself, full height;
+   COLOUR: tea green on white; TYPE: Noto Sans TC; LAYOUT: one slim bar of tabs, the frame fills the rest. */
+:root{color-scheme:light;--ink:#1d2621;--muted:#5d6b63;--line:#dfe6e1;--accent:#2f6b4f;--bg:#fff}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;font:15px/1.5 "Noto Sans TC",system-ui,sans-serif;color:var(--ink);background:var(--bg);display:flex;flex-direction:column}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:10px max(2vw,12px);border-bottom:1px solid var(--line);background:#f5f8f6}
+header b{font-size:17px}
+nav{display:flex;gap:6px;overflow-x:auto}
+nav button{flex:none;font:inherit;min-height:38px;padding:6px 14px;border:1px solid var(--line);border-radius:99px;background:#fff;color:var(--ink);cursor:pointer}
+nav button[aria-selected=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+nav button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#note{flex-basis:100%;font-size:13px;color:var(--muted);margin:0}
+iframe{flex:1;width:100%;border:0;display:block}
+</style>
+<header>
+  <b>旅行平台 Demo</b>
+  <nav role="tablist" aria-label="原型版本">
+    <button role="tab" data-src="ux-v2.1/index.html" data-note="UX 2.1：目前的商家助理原型（修正渠道狀態、自訂服務描述與容量驗證）。全部在瀏覽器內模擬，不會真的訂位、退款或發布。">商家助理 UX 2.1</button>
+    <button role="tab" data-src="workbench/index.html" data-note="工作台：接上 ENG-06 工作流程的前端。後端以瀏覽器內的測試用模擬伺服器代替（與 services/workbench 的狀態機對應）；核准後用右下角按鈕模擬渠道回報。">工作台（Work 流程）</button>
+  </nav>
+  <p id="note"></p>
+</header>
+<iframe id="view" title="原型"></iframe>
+<script>
+{
+  const tabs = [...document.querySelectorAll('nav button')];
+  const view = document.getElementById('view');
+  const note = document.getElementById('note');
+  const select = (btn) => {
+    tabs.forEach((b) => b.setAttribute('aria-selected', String(b === btn)));
+    view.src = btn.dataset.src;
+    note.textContent = btn.dataset.note;
+  };
+  tabs.forEach((b) => b.addEventListener('click', () => select(b)));
+  document.querySelector('nav').addEventListener('keydown', (e) => {
+    const i = tabs.indexOf(document.activeElement);
+    if (i < 0 || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+    const next = tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+    next.focus(); select(next);
+  });
+  select(tabs[0]);
+}
+</script>
+</body>
+</html>
