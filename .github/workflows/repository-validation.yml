@@ -19,3 +19,103 @@ jobs:
         run: python3 scripts/validate_repository.py
       - name: Check prototype state transitions in Node VM
         run: node tests/prototype-regression.cjs
+      - name: Install verification dependencies
+        run: |
+          python3 -m venv .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/pip install -r db/requirements.txt
+      - name: ENG-09 secret hygiene and unit regression
+        run: |
+          python3 scripts/eng09_preflight.py --env-file .env.example --example
+          python3 scripts/check_secret_hygiene.py
+          python3 -m pytest tests --ignore=tests/db -v
+          node tests/workbench_frontend_test.cjs
+
+  db-migration-lifecycle:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: eng02-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:eng02-ci-only@localhost:5432/postgres
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
+        with:
+          persist-credentials: false
+      - name: Install db/ dependencies
+        run: |
+          python3 -m venv .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/pip install -r db/requirements.txt
+      - name: backlog ENG-02 acceptance -- empty-db upgrade, rebuild, rollback
+        run: |
+          set -euo pipefail
+
+          assert_applied_count () {
+            expected="$1"
+            actual=$(python3 -c "import os, psycopg; print(psycopg.connect(os.environ['DATABASE_URL']).execute('SELECT count(*) FROM schema_migrations').fetchone()[0])")
+            if [ "$actual" != "$expected" ]; then
+              echo "expected $expected applied migrations, got $actual" >&2
+              exit 1
+            fi
+          }
+
+          echo "::group::upgrade from empty database"
+          python3 db/migrate.py upgrade
+          python3 db/migrate.py status
+          # Keep this count aligned with the complete checked-in migration set.
+          # ENG-10 owns 0006; ENG-08 owns 0007/0008; ENG-07 owns 0009;
+          # ENG-11 owns 0010-0012; ENG-12 follows as 0013 after reconciliation.
+          assert_applied_count 13
+          echo "::endgroup::"
+
+          echo "::group::full rollback"
+          python3 db/migrate.py downgrade --to 0
+          python3 db/migrate.py status
+          assert_applied_count 0
+          echo "::endgroup::"
+
+          echo "::group::rebuild"
+          python3 db/migrate.py upgrade
+          python3 db/migrate.py status
+          assert_applied_count 13
+          echo "::endgroup::"
+
+  db-repository-tests:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: eng02-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ENG02_ADMIN_DATABASE_URL: postgresql://postgres:eng02-ci-only@localhost:5432/postgres
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
+        with:
+          persist-credentials: false
+      - name: Install db/ dependencies
+        run: |
+          python3 -m venv .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/pip install -r db/requirements.txt
+      - name: backlog ENG-02/07 acceptance -- tenant isolation, amount reservations, idempotency, approvals and Credit ledger
+        run: pytest tests/db -v

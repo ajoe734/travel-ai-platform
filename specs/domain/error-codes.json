@@ -1,0 +1,264 @@
+{
+  "schema_version": "1.0",
+  "x_origin": {
+    "status": "new_sd_contract",
+    "version": "v1",
+    "introduced": "ENG-01",
+    "note": "固定 SA 08.3 已列出的錯誤碼，並補 SD 文件新增的授權／核對碼。此登記表是開放集合；後續 ENG 任務新增錯誤碼時在此追加一筆，不需改 error-envelope.schema.json。"
+  },
+  "codes": [
+    {
+      "code": "VERSION_CONFLICT",
+      "http_status": 409,
+      "retryable_default": false,
+      "meaning": "expected_revision 或 ETag 與目前資源版本不符；重新讀取差異後再決定，不可自動覆寫。",
+      "source": "SA 08.3; SA BR-09"
+    },
+    {
+      "code": "IDEMPOTENCY_CONFLICT",
+      "http_status": 409,
+      "retryable_default": false,
+      "meaning": "同一 Idempotency-Key 但 request hash 不同；回原請求辨識與安全提示，不執行新內容。",
+      "source": "SA 08.3; SA BR-06; SD work-execution-contract.md §6.1"
+    },
+    {
+      "code": "AUTHORIZATION_STALE",
+      "http_status": 409,
+      "retryable_default": false,
+      "meaning": "同意／核准所綁的展示內容 hash 或版本已過期；重新展示差異並要求新確認。",
+      "source": "SA 08.3; SD authorization-and-approval.md §3.2/§8 SD-A-02"
+    },
+    {
+      "code": "AUTHORIZATION_SCOPE_MISMATCH",
+      "http_status": 409,
+      "retryable_default": false,
+      "meaning": "子操作超出已批准 manifest 範圍（例如新增渠道或改受益人）；不產生外部動作。",
+      "source": "SD authorization-and-approval.md §5/§8 SD-A-05"
+    },
+    {
+      "code": "CAPABILITY_UNAVAILABLE",
+      "http_status": 422,
+      "retryable_default": false,
+      "meaning": "此操作在該帳號／環境不支援或未授權；呼叫前拒絕並提供明確替代接法。",
+      "source": "SA 08.3; SD connector-result-and-reconciliation.md §2/§10 SD-C-06"
+    },
+    {
+      "code": "POLICY_APPROVAL_REQUIRED",
+      "http_status": 422,
+      "retryable_default": false,
+      "meaning": "超出事前核准政策，需要 DecisionRequest／ApprovalRecord 才能繼續。",
+      "source": "SA 08.3; SA BR-05"
+    },
+    {
+      "code": "INSUFFICIENT_REFUND_BALANCE",
+      "http_status": 422,
+      "retryable_default": false,
+      "meaning": "正式可退金額不足；核對已有／未知退款後不再執行本次退款。",
+      "source": "SA 08.3; SD credit-and-refund.md §5.1"
+    },
+    {
+      "code": "INSUFFICIENT_CREDIT_BALANCE",
+      "http_status": 422,
+      "retryable_default": false,
+      "meaning": "抵用額度帳戶／發放項目可用餘額不足，或已過期、撤回、尚未生效；不得以重新送出相同兌換操作繞過保留。",
+      "source": "SD credit-and-refund.md §6.2 SD-M-08/09",
+      "x_added_by": "ENG-07"
+    },
+    {
+      "code": "CREDIT_TERMS_REQUIRED",
+      "http_status": 422,
+      "retryable_default": false,
+      "meaning": "尚未提供商家核定的 Credit 條款版本；不得把 UX 範例額度當作自動補償政策。",
+      "source": "SD credit-and-refund.md §6.1 SD-M-15",
+      "x_added_by": "ENG-07"
+    },
+    {
+      "code": "REFUND_ROUTE_MISMATCH",
+      "http_status": 422,
+      "retryable_default": false,
+      "meaning": "退款送出帳號、環境或幣別與原付款收款主體不一致；不得改用平台帳號代退。",
+      "source": "SA BR-16; SD credit-and-refund.md §2/SD-M-05",
+      "x_added_by": "ENG-07"
+    },
+    {
+      "code": "UPSTREAM_RESULT_UNKNOWN",
+      "http_status": 202,
+      "retryable_default": false,
+      "meaning": "非錯誤：結果尚不明確，回 task 供追蹤；不是要求前端重送下單。保留在登記表供 error-envelope 之外的 202 回應引用相同 code。",
+      "source": "SA 08.3"
+    },
+    {
+      "code": "RATE_LIMITED",
+      "http_status": 429,
+      "retryable_default": true,
+      "meaning": "超過速率限制；遵守 retry_after_seconds，不可忽略 Retry-After。",
+      "source": "SA 08.3"
+    },
+    {
+      "code": "SOURCE_UNAVAILABLE",
+      "http_status": 503,
+      "retryable_default": true,
+      "meaning": "來源暫時不可用；已有重要副作用先查結果，不盲目重送。",
+      "source": "SA 08.3"
+    },
+    {
+      "code": "CROSS_TENANT_REFERENCE_REJECTED",
+      "http_status": 404,
+      "retryable_default": false,
+      "meaning": "請求指向不同租戶的 Work／Case／parent_task／approval；拒絕且不揭露該資源是否存在。",
+      "source": "SA 08.3 存取與錯誤; SD work-execution-contract.md §9 SD-W-03"
+    },
+    {
+      "code": "AUTHORIZATION_USE_ALREADY_BOUND",
+      "http_status": 409,
+      "retryable_default": false,
+      "meaning": "同一 ExecutionAuthorization 已消耗到另一個 root ExecutionTask；原 root 重試仍可查回使用紀錄。",
+      "source": "SD authorization-and-approval.md §5/§8 SD-A-06"
+    },
+    {
+      "code": "UNVERIFIED_APPROVAL_REJECTED",
+      "http_status": 403,
+      "retryable_default": false,
+      "meaning": "核准命令沒有附上受信任 UI 確認端點或語音確認服務簽發的 nonce；模型文字或前端旗標自稱 accepted=true 不構成批准證據。",
+      "source": "SD authorization-and-approval.md §1/§8 SD-A-01",
+      "x_added_by": "ENG-03"
+    },
+    {
+      "code": "ACTOR_ROLE_MISMATCH",
+      "http_status": 403,
+      "retryable_default": false,
+      "meaning": "核准／拒絕決策的 actor 角色與 DecisionRequest.requested_role 不符。",
+      "source": "SD authorization-and-approval.md §4",
+      "x_added_by": "ENG-03"
+    },
+    {
+      "code": "AUTHORIZATION_REVOKED",
+      "http_status": 409,
+      "retryable_default": false,
+      "meaning": "執行前再檢查發現此 ExecutionAuthorization 依據的批准或政策已被撤回；未發出的新動作必須停止。",
+      "source": "SD authorization-and-approval.md §6/§8 SD-A-07/08",
+      "x_added_by": "ENG-03"
+    },
+    {
+      "code": "REVOCATION_NOT_PERMITTED",
+      "http_status": 403,
+      "retryable_default": false,
+      "meaning": "呼叫者沒有撤回此批准的權限（非核發租戶或角色不允許撤回）。",
+      "source": "SD authorization-and-approval.md §4 命令表",
+      "x_added_by": "ENG-03"
+    },
+    {
+      "code": "INVALID_SERVICE_REVISION_FIELD",
+      "http_status": 422,
+      "retryable_default": false,
+      "meaning": "商家提出的服務改版欄位（容量、價格、時長等）未通過 specs/workbench/service-revision.schema.json；前後端皆須拒絕，不得先放行到核准階段再擋。",
+      "source": "backlog.md#eng-06"
+    },
+    {
+      "code": "MISSING_REQUIRED_INPUT",
+      "http_status": 422,
+      "retryable_default": false,
+      "meaning": "Work 處於 WAITING_INPUT，但本次提交仍缺 missing_fields 列出的必要欄位（例如素材或用途確認）。",
+      "source": "backlog.md#eng-06; work-execution-contract.md §3"
+    },
+    {
+      "code": "DECISION_NOT_PENDING",
+      "http_status": 409,
+      "retryable_default": false,
+      "meaning": "DecisionRequest 已不是 PENDING（已核准／拒絕／過期／被取代），不可再次送出決定。",
+      "source": "authorization-and-approval.md §4"
+    },
+    {
+      "code": "DECISION_OPTION_UNKNOWN",
+      "http_status": 422,
+      "retryable_default": false,
+      "meaning": "selected_option_id 不在該 DecisionRequest.options 列表內。",
+      "source": "authorization-and-approval.md §1 (decision schema 的 selected option schema)"
+    },
+    {
+      "code": "WORK_NOT_FOUND",
+      "http_status": 404,
+      "retryable_default": false,
+      "meaning": "指定 tenant 下找不到該 Work／DecisionRequest；與跨租戶拒絕使用相同不洩漏存在與否的回應形狀。",
+      "source": "SA 08.3 存取與錯誤"
+    },
+    {
+      "code": "UNSAFE_PAYMENT_HANDOFF_REJECTED",
+      "http_status": 422,
+      "retryable_default": false,
+      "meaning": "語音流程嘗試接收或保存卡號／安全碼等付款資料；只能交付安全付款連結或已授權替代方式。",
+      "source": "SA UC-03",
+      "x_added_by": "ENG-10"
+    },
+    {
+      "code": "WORK_PHASE_MISMATCH",
+      "http_status": 409,
+      "retryable_default": false,
+      "meaning": "命令假設的 Work 狀態（例如需要 WAITING_INPUT 才能補資料、需要 WAITING_DECISION 才能核准）與目前實際狀態不符。",
+      "source": "work-execution-contract.md §3"
+    },
+    {
+      "code": "IMMUTABLE_RECORD",
+      "http_status": 500,
+      "retryable_default": false,
+      "meaning": "呼叫端試圖 UPDATE／DELETE append-only 物件（ApprovalRecord、ExecutionAuthorization、AuthorizationUse、ExecutionAttempt、CompletionEvidence、WorkPlan、WorkEvent 等）；正常流程不應觸發，出現代表呼叫端邏輯錯誤而非客戶端可重試的衝突。",
+      "source": "ADR 0003; specs/domain/relationships.md 不可變與 append-only 物件; ENG-02 db/migrations forbid_update_delete()"
+    },
+    {
+      "code": "TASK_LEASE_CONTENDED",
+      "http_status": 409,
+      "retryable_default": true,
+      "meaning": "ExecutionTask 目前租約未過期且由另一個 worker 持有；本次 tick 跳過，不視為錯誤，稍後重試同一 task。",
+      "source": "work-execution-contract.md §4/§6.3",
+      "x_added_by": "ENG-05"
+    },
+    {
+      "code": "TASK_ALREADY_DISPATCHED",
+      "http_status": 409,
+      "retryable_default": false,
+      "meaning": "取消命令送到時，該 ExecutionTask 已經 dispatch（或已有終態）；取消只阻止未發出的新動作，已發出的動作交核對流程，不回報已取消成功。",
+      "source": "work-execution-contract.md §6.3/§9 SD-W-11",
+      "x_added_by": "ENG-05"
+    },
+    {
+      "code": "VOICE_SESSION_NOT_FOUND",
+      "http_status": 404,
+      "retryable_default": false,
+      "meaning": "指定語音會話不在目前 tenant。",
+      "source": "SA 08.3; ENG-10",
+      "x_added_by": "ENG-10"
+    },
+    {
+      "code": "CASE_RESUME_VERIFICATION_REQUIRED",
+      "http_status": 403,
+      "retryable_default": false,
+      "meaning": "重撥接續必須通過未過期、未鎖定且未消耗的 CASE_RESUME challenge。",
+      "source": "SA UC-04; SM-03",
+      "x_added_by": "ENG-10"
+    },
+    {
+      "code": "VOICE_STATE_CONFLICT",
+      "http_status": 409,
+      "retryable_default": false,
+      "meaning": "語音狀態轉移不合法，或回合帶有過期 demand/owner revision。",
+      "source": "SA SM-03; BR-15",
+      "x_added_by": "ENG-10"
+    },
+    {
+      "code": "TRANSFER_DESTINATION_REJECTED",
+      "http_status": 422,
+      "retryable_default": false,
+      "meaning": "人工轉接目的地不在已設定清單，或會話未處於可安全轉接的 ACTIVE 狀態。",
+      "source": "SA UC-04; SA-AT-028",
+      "x_added_by": "ENG-10"
+    },
+    {
+      "code": "PAYMENT_HANDOFF_OWNERSHIP_REJECTED",
+      "http_status": 403,
+      "retryable_default": false,
+      "meaning": "付款連結 handoff 的語音會話不存在，或指定訂單不屬於同一 Case。",
+      "source": "SA UC-03; FR-10",
+      "x_added_by": "ENG-10"
+    }
+  ]
+}
