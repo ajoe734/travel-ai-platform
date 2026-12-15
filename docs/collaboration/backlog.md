@@ -1,105 +1,73 @@
 # 可交付的開發任務
 
-2026-11-22 建立。以下是工程任務，不是已完成清單。工作目錄可於對應任務建立；本次不以空檔案偽裝實作。
+2026-11-22 建立；2026-12-15 新增 AI Operating Heart 設計工作包。以下是工程任務，不是已完成清單。工作目錄可於對應任務建立；本次不以空檔案偽裝實作。
 
 原 SA 的首輪範圍完整保留：文字與語音接單、售後／客訴、數據洞察與商家討論、素材取得、服務新版核准、兩個授權入口發布、訂單與成本回流。ENG-01～09 是先行工程依賴，ENG-10～12 同屬首輪必要工作；第一條接單流程完成或 ENG-09 完成，不等於整個首輪驗收通過。完整需求仍以 SA 的 FR-01～32 與驗收矩陣為準。
 
-## ENG-01：固定跨版本領域與契約
+## ENG-01～ENG-12：既有工程任務
 
-**依賴：** 無。先讀原始 SA、本次 SD 與 ADR。
+既有 ENG-01～ENG-12 原文與驗收維持不變，見本文件原有任務內容；本次新增的 AI Operating Heart 工作包須與其合併排依賴，不得另建第二套 Case／Work／Execution／Approval。
 
-**產出：** Case、Complaint、Work、ExecutionTask、ExecutionAttempt、DecisionRequest、Approval、Order 的關聯；共用 ID、金額／幣別、版本、狀態、error envelope；新的機器可讀 schema 與版本轉換說明。每個契約註明新增版本及來源，不取代仍未找回的原附件。
+## AOH-01：既有領域與新設計對齊
 
-**驗收：** 同一案件可有多個 Work；同一 Work 可有多個執行操作；重試只增加 Attempt；退款完成不會使 Complaint 自動結案。為所有既有狀態提供對照或明確不相容理由；SA 需求編號可追溯。
+**依賴：** ENG-01；讀取 AI Operating Heart 設計文件。
+**產出：** 新增概念與既有 SA／SD 對照矩陣：OnboardingSession、SourceConnection、ContextAssertion、Evidence、WorkLease、Opportunity、CapabilityPackage、CostEvent、ValueEvent。明確標記新增、沿用、映射與不應新增的重複物件。
+**驗收：** 每個概念有唯一資料 owner、tenant scope、API／事件、保留期限及測試案例；不覆蓋既有 Case、Complaint、Work、ExecutionTask、Approval。
 
-## ENG-02：可執行資料庫基線與多租戶約束
+## AOH-02：Guided Onboarding Engine
 
-**依賴：** ENG-01。
+**依賴：** AOH-01、ENG-02、ENG-04。
+**產出：** Playbook／step／branch／resume／completion evidence／activation grant 契約；第一個 accommodation.hosted-stay playbook，包含接單渠道、PMS、OTA 分工、客服、電話、入住旅程、供應商、日曆提醒、收款成本及自主權限。
+**驗收：** 每步可暫停、恢復、跳過；每完成一段即可啟用已驗證能力；重複提問率可測量；不支援工具有 manual fallback；連接成功不等於寫入授權。
 
-**產出：** 新版 migration、rollback／forward-fix 說明、repository 層、transactional outbox／inbox、測試種子與非正式資料標記。保存報價／成交快照、批准內容、操作 key、外部參照及證據。
+## AOH-03：Operating Heart 前端與 Work Lease
 
-**驗收：** 空庫升級、重建與規定的回復程序實跑；tenant A 不可讀寫 tenant B；不能建立跨 tenant 父子參照；原子退款額度不因併發超退；operation key 相同但 payload 不同會拒絕；批准紀錄不可改寫。
+**依賴：** ENG-06、AOH-01、ENG-03。
+**產出：** Activity timeline、Decision Queue、AI work progress、Opportunity cards、Work Composer、human takeover／return、原系統 deep links；不按客服／營運／財務職位切頁。
+**驗收：** 單人經營者可完成主要工作；人工接手後 AI outbound lock 由後端執行層強制；交還前讀回正式狀態；前端狀態不得將 PENDING／UNKNOWN 顯示為完成。
 
-## ENG-03：授權、決策版本與撤回
+## AOH-04：Context Resolver 與 Evidence Graph
 
-**依賴：** ENG-01；持久化部分依 ENG-02。
+**依賴：** ENG-02、AOH-01。
+**產出：** ContextAssertion、source authority、validity、scope、conflict resolution、Evidence Graph 與 Memory governance。
+**驗收：** 每個對外回答可追溯來源；即時價格／房況不由 RAG 提供；衝突資料並存且可升級；跨租戶檢索隔離；人工修正建立新版本。
 
-**產出：** 授權判定服務、DecisionRequest API、版本與 payload hash、批准／拒絕／過期／撤回紀錄、執行前再檢查及競態處理。
+## AOH-05：Tool Registry、Learning 與 Lifecycle
 
-**驗收：** 已有政策覆蓋時不產生多餘人工作業；新承諾才需批准；舊 ETag、變更金額、錯 tenant、授權撤回與重複批准都有明確結果。不得以模型文字或前端旗標授權交易。
+**依賴：** ENG-04、ENG-09、AOH-01。
+**產出：** Tool Registry、能力 manifest、版本追蹤、schema diff、sandbox、contract/regression/security tests、shadow/canary、rollback。
+**驗收：** 未驗證新版本不部署；權限不超出 manifest；外部工具改版可停用並回到人工路徑；工具成本與品質可按 tenant／capability 歸集。
 
-## ENG-04：供應商中立連接器與三種 mock
+## AOH-06：Agent Identity、Governance 與 Audit
 
-**依賴：** ENG-01。
+**依賴：** ENG-03、ENG-02、AOH-01。
+**產出：** per-agent identity、owner、least privilege、tool/data scopes、budget、kill switch、immutable audit、approval policy。
+**驗收：** 每次工具呼叫均驗證 tenant、actor、scope、policy、lease、approval；停用 Agent 可撤銷憑證並停止 outbound actions；模型不能自行簽發授權。
 
-**產出：** typed SDK、能力描述、帳號／授權／營運狀態、idempotency 與 reconciliation 契約；場次同步預訂、房晚 PMS、非同步渠道發布三個 mock；固定測試資料及故障模式。
+## AOH-07：Opportunity Engine 與 Outcome Evaluation
 
-**驗收：** PMS 未提供發布能力時在呼叫前拒絕；`PENDING` 與 `UNKNOWN` 可區分；查核回 `SUCCEEDED` 或 `FAILED` 均有收尾；同 key 不重複建立外部資源；外部成功後本地逾時仍可查回同一結果；沒有任何真實服務 API 權限的預設。
+**依賴：** ENG-11、AOH-04、AOH-05。
+**產出：** 企業內部訊號、外部案例／技術更新來源、去重排序、Hypothesis／Evidence／Business Case、Outcome definition。
+**驗收：** 建議具來源、期間、樣本、信心及反證；LLM 自評不構成成功；Outcome 由原系統、人工抽查及營運資料驗證；支援忽略與降低建議頻率。
 
-## ENG-05：第一條接單耐久流程
+## AOH-08：Capability P&L、FinOps 與 Pricing
 
-**依賴：** ENG-02、03、04。
+**依賴：** ENG-12、AOH-07。
+**產出：** model/tool/voice/browser/cloud/development/test/oversight/maintenance cost events；客戶 ROI 與平台 ROI；報價、entitlement、outcome pricing gate。
+**驗收：** 釋放產能與現金節省分開；效益不重複；計費 outcome 有客觀定義與外部證據；新收費必須客戶明確同意；平台 bug fix 不重複收費。
 
-**產出：** API handler、流程 Worker／Activity、定時查核、事件處理與完成證據。從既有接單案件建立 Work，查詢可用供應、形成 quote、取得必要同意，再向 mock 建立預訂並驗證。
+## AOH-09：Capability Development 與 Product Evolution
 
-**驗收：** 正常完成；Worker 重啟後可延續；重複／亂序 webhook 不倒退狀態；取消與執行競態有明確結果；未知結果不盲目重送；超過查核期限產生待處理工作；未取得外部證據不得顯示完成；通知失敗與預訂失敗分開。
+**依賴：** AOH-05、AOH-06、AOH-08。
+**產出：** sandbox code generation、Capability Package、tenant／industry／platform 分層、reuse proposal、IP／license review、發布審核。
+**驗收：** 未核准程式不部署；跨租戶重用不含客戶資料／規則／機密；每項能力有版本、測試、維護 owner、成本與退役策略。
 
-## ENG-06：商家工作台接真實工作狀態
+## AOH-10：民宿 Pilot 與跨租戶重用驗證
 
-**依賴：** ENG-01 的狀態與 API 固定；整合驗收依 ENG-05。
-
-**產出：** 商家工作清單、補資料、決策卡、執行進度、完成證據；沿用 UX 2.1 可驗證的互動，補上 Work 模型，不照搬 prototype 的 localStorage／timer 為後端。
-
-**驗收：** 後端仍 pending 時首頁不顯示已成功；刷新可恢復工作；模型解析出的內容可核對且不被固定範例覆蓋；容量等不合法值在前後端都被拒絕；正常工作不用商家逐步按執行按鈕。
-
-## ENG-07：退款、抵用額度與客訴收尾
-
-**依賴：** ENG-02、03、04、05。
-
-**產出：** 原付款退款流程、Credit ledger／發放／使用／到期契約、補償 Work 與 Complaint 的關聯、結果通知及失敗處理。正式額度與有效期間由商家政策設定。
-
-**驗收：** 重複發放不增加餘額；退款不得超過可退額；已使用 Credit 的撤回有明確處理；付款路徑／幣別一致；執行成功與通知、客訴結案各自記錄；對外金額操作全在 mock 或測試環境。
-
-## ENG-08：服務版本與多渠道發布
-
-**依賴：** ENG-03、04、05。
-
-**產出：** 可核准 ServiceVersion、修改差異、渠道使用權限、各渠道 publication、非同步審核與查核、部分成功呈現。
-
-**驗收：** 官網成功不使 OTA 同時成功；已知審核中不當成未知；新版本不改寫舊訂單承諾；各渠道讀回正式版本後才完成；舊事件不蓋掉新版；發布不支援或權限失效有清楚待處理原因。
-
-## ENG-09：部署、營運與驗收交付
-
-**依賴：** ENG-05、06；擴展流程依 ENG-07、08。
-
-**產出：** 可重現啟動／部署方式、依賴鎖定、環境範例、監控與告警、備份復原、錯誤演練、驗收對照表及 runbook。
-
-**驗收：** 全新環境能按說明啟動；沒有真實憑證入庫；trace 可串起 Case／Work／Execution／外部參照；查核超時、授權失效及 outbox 堆積可被發現；失敗後有可操作復原流程。正式第三方介接與生產部署需使用已確認的帳號、能力與營運政策。
-
-## ENG-10：語音、電話與多媒體接續
-
-**依賴：** ENG-01、03、05；對應 SA FR-10～12、W11。
-
-**產出：** WebRTC 即時語音、授權 SIP／電話的測試介接、非即時音訊與素材收件、日期／金額覆誦、改口中斷、斷線接續、人工轉接與安全付款接續。與文字入口共用 Case、Work 及正式交易能力。
-
-**驗收：** 改口後晚到結果不覆蓋新需求；停止播放音訊不等於取消已送出的交易；重撥須驗證身分再接續；音訊附件不標成原生即時通話；錄音政策與實際轉接結果有紀錄。尚未取得的電信權限不能用 mock 冒充已連通。
-
-## ENG-11：經營洞察、商家討論與素材權利
-
-**依賴：** ENG-02、03、05、08；對應 SA FR-16～19、W07／W13。
-
-**產出：** 有查詢版本、期間、分母、覆蓋率與案件去重的營運觀察；證據／假說分開的改善提案；與商家討論及追問；已有授權素材檢索與缺口收件；圖片／音訊／短片／文件的掃描、權利核准、版本與發布用途。
-
-**驗收：** 每個數字可依同一查詢重現；沉默不推定為未成交原因；素材只問缺口；客訴附件不自動成為行銷素材；提案能產生一個真實的服務版本，附成本與共用資源影響，再進入兩渠道發布流程。
-
-## ENG-12：企業計費、渠道結算與完整成本回流
-
-**依賴：** ENG-02、05、07、08、10；對應 SA FR-26～28。
-
-**產出：** 契約版本化的額度與超額口徑、業務費冪等、原客／渠道客／自有客歸因、佣金基礎與退款沖回、成功及未成交案件的語音／模型／訊息／查詢／人工成本。
-
-**驗收：** 重送與平台錯誤重試不重收業務費；佣金可追溯原交易及沖回；GMV 與平台收入分開；失敗及未成交案件的成本納入同一期間；曾人工補救者不列為全自動成功。正式費率由契約設定，不能沿用原型數字作商務承諾。
+**依賴：** AOH-02～AOH-08 至少第一版。
+**產出：** 一家真實民宿端到端 pilot；第二、第三家導入對照；實際成本、人工接手、ROI、工具更新及重用證據。
+**驗收：** 第一家能成為日常營運心臟；第二家不複製第一家商業資料；導入與維護成本下降且不是隱藏人工服務；客戶與平台雙方經濟結果可核對。
 
 ## 任務完成紀錄
 
-每項完成時記錄 PR／commit、真正執行的測試、受影響契約及未完成的依賴。不要僅因檔名、接口或 mock 存在就關閉任務。
+每項完成時記錄 PR／commit、真正執行的測試、受影響契約及未完成依賴。不要僅因檔名、接口或 mock 存在就關閉任務。本次 AOH 工作包是設計規劃，不表示工程已開始或完成。
