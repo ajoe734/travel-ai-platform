@@ -1,5 +1,7 @@
 # 09｜核心資料契約與事件目錄
 
+> Full V1版本說明：目前完整範圍與狀態以[完整系統](12-first-release-complete-system.md)、[UI／UX](13-full-v1-uiux.md)及[驗收](14-full-v1-acceptance.md)為準。以下保留分題設計與示例；民宿不是業態限制，Capability產品化等延伸不是本版依賴，未驗證平台能力不代表已接通。
+
 本文件是設計層契約草案，供後續與既有 SA／SD API、資料庫 migration 逐項對齊；不是已部署 schema。既有 Case／Work／Execution／Approval 權威定義仍以 docs/sd 為準。
 
 ## 1. 核心物件
@@ -51,3 +53,4 @@ Outcome unknown 不計為 verified success；若採 outcome pricing，需按契�
 POST /onboarding/sessions；POST /onboarding/sessions/{id}/answers；POST /connections/{id}/authorize；POST /connections/{id}/test；GET /operating-heart/feed；GET /works/{id}；POST /works/{id}/takeover；POST /works/{id}/return-to-ai；POST /decision-requests/{id}/approve；POST /decision-requests/{id}/reject；GET /opportunities；POST /opportunities/{id}/experiments；GET /capabilities/{id}/economics；POST /capabilities/{id}/quote-acceptance；POST /capabilities/{id}/reuse-proposals。
 
 API 必須由 server side tenant/actor authorization 驗證；前端帶入 tenant_id 不能作為信任依據。
+

@@ -1,73 +1,28 @@
-# 10｜分階段實作、驗收與停止條件
+# 10｜完整第一版的實作依賴與驗收
 
-## 1. 實作原則
+完整功能以[系統規格](12-first-release-complete-system.md)、[UI／UX](13-full-v1-uiux.md)及[驗收矩陣](14-full-v1-acceptance.md)為準。工程可按依賴施工，第一版包含全部必要工作，不能只做唯讀、FAQ、民宿或一條接單流程就結案。
 
-先證明一間民宿能逐步導入、日常可靠運作、人工可接手、AI 能提出一項有證據的改善；再證明第二家可重用。第一版不實作完整自我產品化工廠。
+## 實作依賴
 
-## 2. Phase 0｜既有規格對齊
+| 工程責任 | 依賴與完整交付 |
+| --- | --- |
+| 共用語意、來源與授權 | 延續Case／Complaint／Work／Execution；保留來源、版本、有效政策、租戶與身分範圍 |
+| 連接與執行 | 每帳號逐操作能力；穩定操作識別、外部查回、待審核／未知分開、部分成功及恢復 |
+| 文字與語音 | 共用案件及執行；即時通話、音訊訊息、插話、更正、斷線、轉人工、交還 |
+| 五類服務與旅行社 | 查詢、報價、接單、履約、改退；旅行社多供應商分項與部分確認 |
+| 多渠道與內容 | 既有來源讀取、渠道差異、變更包、發布查回、停止、接續與週期性工作 |
+| 經營循環 | 四面向證據、提案、授權內行動、成效與成本口徑 |
+| 組織與維運 | 成員／資料用途、通知、費用、稽核、故障、復原、隔離與相容 |
+| 產品介面 | 導入、四主工作區、支援設定、旅客入口、手機與必要狀態 |
 
-1. 對照原 SA FR／UC／AT 與現有 SD，標示保留、補充、衝突、待決。
-2. 對照既有 Work／Case／Execution／Approval schema，避免建立第二套相同物件。
-3. 將 ContextAssertion、ToolCapability、WorkLease、Outcome、CostEvent 映射到現有 DB／API。
-4. 建立 decision log，標示未決商業政策。
-5. 選定願意參與的民宿 pilot，取得 sandbox／測試帳號與資料使用同意。
+## 完成證據
 
-驗收：每個新增概念有唯一 owner、資料歸屬、API／事件映射及測試計畫；不允許規格衝突留給工程師自行猜。
+設計、原型、模擬後端、供應商測試環境與正式整合分開紀錄。每項功能都需對應畫面、狀態、API／事件、驗收與證據。全部關鍵旅客與商家流程走通，才可宣稱完整第一版業務可用。
 
-## 3. Phase 1｜民宿 Guided Onboarding + read-only Operating Heart
+每個宣稱支援的平台與操作都要有能力清冊及實測證據；未取得的外部權限明確揭露，不得用假接口替代。也不得把渠道客觀限制解讀成可刪除第一版必備的語音、售後、經營或旅行社需求。
 
-交付導入 playbook engine、接單渠道盤點、一個 PMS connector（sandbox/read-only）、一個訊息渠道 connector（draft）、Email 或 Calendar 至少一種、FAQ／政策匯入、提醒偏好、Operating Heart activity feed、來源／狀態／最後同步時間。
+## 品質與操作目標
 
-驗收：商家能不靠工程師完成主要步驟或清楚知道阻礙；每個步驟可暫停、恢復、跳過；已接入能力可獨立啟用；AI 不把推測當正式政策；第一個訂單與 FAQ 可追溯來源。
+不發生跨商家資料或權限混用；不因重試、斷線或重複事件形成重複交易；人接手後不競爭性操作；未確認結果不冒稱完成；未送達通知有後續。營收、成本、工時與自動處理率需定義可重現口徑，不能用任意目標數字代替真實驗收。
 
-## 4. Phase 2｜有限自動化與 Human Takeover
-
-交付低風險 FAQ draft → limited auto-reply、入住前提醒、清潔／供應商提醒、Work Lease、人工接手／交還／原系統 deep link、inbox/outbox、dedupe、reconciliation、tool health 與 fallback、audit trail。
-
-驗收：人工接手後 AI 不重複發送；外部 write 後讀回原系統驗證；timeout 不重複建立訂單／退款；工具失效可回原系統；只有需要決策的例外才打擾經營者。
-
-## 5. Phase 3｜Evidence、Opportunity 與 Economics v0
-
-交付 Observation/Hypothesis/Decision/Action/Outcome、客服重複問題與人工工作模式分析、baseline 工時／錯誤／案件量、模型與工具成本歸集、Opportunity cards、一項經營者核准的小實驗、客戶 ROI 與平台 Capability P&L 雛形。
-
-驗收：建議有期間、樣本、來源、信心及未知事項；預測與實際分開；釋放產能與現金節省分開；效益不重複計算。
-
-## 6. Phase 4｜客製化開發與工具演進
-
-交付 Capability package、Sandbox code generation、自動測試與安全掃描、客製化報價與明確接受、Tool version monitoring、更新 diff、shadow test、canary、rollback、capability cost/outcome tracking。
-
-驗收：未核准程式不部署；新工具權限不超出核准 manifest；工具更新失敗可回復；客戶知道開發、維護、用量及授權範圍；bug fix 與新需求收費邊界清楚。
-
-## 7. Phase 5｜第二、第三家民宿重用驗證
-
-交付 accommodation playbook v2、connector／capability reusable packages、tenant-specific policy isolation、reuse/IP review、onboarding cost comparison。
-
-驗收：第二家不複製第一家資料或規則；共用能力只重用通用程式與獲准模式；新增導入成本下降且沒有隱藏人工支援；不同租戶憑證及權限隔離；第三家仍維持品質與維護毛利。
-
-## 8. Phase 6｜擴展旅遊業其他型態
-
-依序驗證旅行社、體驗／票券、交通及較大型住宿業者。每個新業態先做 workflow discovery 與 tool mapping；只有重複出現的差異才進 playbook 或 reusable capability。
-
-## 9. KPI 與驗收門檻（pilot 假說）
-
-| KPI | 定義 | 初始目標假說 |
-|---|---|---|
-| Time to first value | 首次登入到一項已驗證自動化 | 1 個工作日內 |
-| Onboarding completion | 核心接單／客服／提醒步驟完成率 | pilot 80% 以上 |
-| Verified automation rate | 有 source-of-truth evidence 的完成工作比例 | 逐週提升 |
-| Duplicate side-effect rate | 重複回覆／交易 | 0 容忍 |
-| Human takeover correctness | 接手後 AI outbound lock 正確率 | 測試案例 100% |
-| Outcome evidence coverage | outcome 有外部證據的比例 | 計費 outcome 100% |
-| Owner interruption | 每日非必要通知數 | 逐週下降 |
-| Opportunity adoption | 有證據建議被採納比例 | 實際追蹤 |
-| Customer ROI | 可驗證淨效益 | pilot 期間正值才擴張 |
-| Capability contribution | capability revenue - attributable costs | 每個付費能力追蹤 |
-| Reuse ratio | 第二家可重用的已驗證能力比例 | 比較基準 |
-
-## 10. 停止／縮小條件
-
-無法確認 source of truth：不啟用寫入。事件漏失／重複造成交易錯誤：停用相關自動化，先修復 inbox/reconciliation。人工接手仍會被 AI 覆寫：禁止上線對外回覆。Opportunity 建議大多無證據或造成通知疲勞：降低頻率，改成觀察模式。客戶 ROI 長期不正：重新評估價值主張或停止該 capability。第二家重用仍需大量客製維護：不要宣稱已形成 SaaS 規模經濟。工具更新無法安全回滾：維持舊版或人工操作，不強制升級。
-
-## 11. 工程交付要求
-
-每個 task/PR 必須對應本文件章節及既有 FR／UC／SD；提供 schema/API/event 差異、可重跑測試與證據；區分 mock、sandbox、production；說明未接通外部能力；更新 ADR／current decisions／backlog；不宣稱文件存在即代表功能完成。
+失效時停用受影響操作並保留工作責任，修復後先查核再續做；不因此縮減整個版本的已確認範圍。全系統發布須有正式外部整合、維運與使用驗收，不以文件或原型數量為完成依據。

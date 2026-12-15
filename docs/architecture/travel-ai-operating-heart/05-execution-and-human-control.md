@@ -1,5 +1,7 @@
 # 05｜事件、工作執行、人機接手與容錯
 
+完整產品要求以[第一版完整系統](12-first-release-complete-system.md)為準。下列後端狀態是設計對照，正式契約須與既有SD一致；不能只換前端標籤代表執行完成。
+
 ## 1. 事件驅動流程
 
 外部 webhook、API polling、Email、訊息、電話摘要、日曆及人工輸入進入 Event Intake：
@@ -43,9 +45,9 @@ PENDING 是外部已知處理中；UNKNOWN 是送出後結果無法確認。UNKN
 |---|---|---|
 | R0 Read-only | 查詢房況、讀 FAQ | 授權後自動 |
 | R1 Reversible low-impact | 建立內部提醒、草稿 | policy 允許可自動 |
-| R2 External communication | 回覆一般 FAQ、通知供應商 | 先 shadow/draft；驗證後按渠道政策自動 |
+| R2 External communication | 回覆一般 FAQ、通知供應商 | 依已驗證能力與有效渠道政策自動；新能力在測試環境驗證 |
 | R3 Business commitment | 改期、改價、特殊折扣、確認服務承諾 | 明確政策授權或逐次核准 |
-| R4 Financial/irreversible | 退款、付款、免收費、不可逆取消 | 強制核准；MVP 不自主執行 |
+| R4 Financial/irreversible | 退款、付款、免收費、不可逆取消 | 有效政策、必要旅客同意、金額條件與操作權限符合時自動執行並查核；新決策或超範圍才核准 |
 | R5 Legal/safety/security | 安全事件、個資爭議、法律威脅、帳號安全 | 立即人工接手，AI 僅整理資料與安全指引 |
 
 風險同時看金額、可逆性、旅客影響、政策確定度、資料完整性、工具可靠度與時間壓力。
@@ -69,3 +71,4 @@ PENDING 是外部已知處理中；UNKNOWN 是送出後結果無法確認。UNKN
 | 結果未知 | 標 UNKNOWN、查核、必要時人工確認 |
 
 Operating Heart 不得成為單點故障：原 PMS／OTA 仍可直接使用；每項外部操作提供 deep link；保存 inbox/outbox、關聯 ID、事件版本、重試／查核狀態與證據；工具失效不影響其他已連接能力。
+

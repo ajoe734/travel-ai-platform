@@ -1,5 +1,11 @@
 # 旅行平台工程文件索引
 
+## 完整第一版設計入口
+
+- [產品與工作規格](architecture/travel-ai-operating-heart/12-first-release-complete-system.md)
+- [完整UI／UX](architecture/travel-ai-operating-heart/13-full-v1-uiux.md)
+- [驗收與交付](architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)
+
 從[目前決策](project/current-decisions.md)開始，再閱讀原始規格與本次 SD 補充。開發執行方式見 [HerdR 交接](collaboration/herdr-handoff.md)。
 
 | 文件群 | 入口 | 內容與版本 |
@@ -23,3 +29,4 @@
 原始規格是需求來源；研究報告是設計歷史；SD 與 AI Operating Heart 文件是後續工程設計，均不表示程式或第三方整合已完成。可操作 HTML 仍可能是本機模擬；請看各文件的狀態標示。
 
 AI Operating Heart 文件新增於 2026-12-15，狀態為設計基準待審查。它不覆蓋原始 SA／SD；實作前必須完成領域映射、ADR 審查及 backlog 依賴拆解。
+

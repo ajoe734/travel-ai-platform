@@ -1,5 +1,7 @@
 # 11｜端到端參考案例
 
+> Full V1版本說明：目前完整範圍與狀態以[完整系統](12-first-release-complete-system.md)、[UI／UX](13-full-v1-uiux.md)及[驗收](14-full-v1-acceptance.md)為準。以下保留分題設計與示例；民宿不是業態限制，Capability產品化等延伸不是本版依賴，未驗證平台能力不代表已接通。
+
 ## A. 單人民宿：新訂單到入住服務
 
 前提：經營者已完成一個 PMS read connection、Booking.com 由 PMS Channel Manager 同步、LINE draft mode、Email、Google Calendar。這是案例假設；正式能力須依帳號及供應商實際授權確認。
@@ -25,7 +27,7 @@
 
 ## D. 工具更新：PMS API 新版本
 
-Tool Lifecycle 發現官方 API 版本變更；產生 schema diff 及受影響 capability 清單；Sandbox 測試讀取 reservation、availability、guest；比較舊版與新版結果；Shadow mode 觀察，不寫入正式資料；通過後依 rollout policy 部署；監控錯誤與延遲，異常即 rollback；更新 tool version 與 Evidence Graph。
+Tool Lifecycle 發現官方 API 版本變更；產生 schema diff 及受影響 capability 清單；Sandbox 測試讀取 reservation、availability、guest；比較舊版與新版結果；Shadow mode 觀察，不寫入正式資料；通過後依 rollout policy 部署；監控錯誤與延遲，異常即 rollback；更新 tool version 與 來源與證據關聯。
 
 ## E. 第二家民宿：重用而非複製
 
@@ -33,10 +35,11 @@ Tool Lifecycle 發現官方 API 版本變更；產生 schema diff 及受影響 c
 
 ## F. 旅行社擴展示例
 
-導入時問客戶從哪裡來、如何詢價、使用哪些 OTA／供應商／CRM；讀取既有行程文件、供應商報價與渠道訊息；Context 只保存產品與供應商引用、版本及差異，不重建旅行社商品主檔；旅客提出需求後，AI 整理需求、查詢正式供應資料並建立報價工作；需要供應商確認時自動詢問，特殊成本／毛利或行程承諾交給經營者；核准後才送出報價／預訂指令；以供應商正式回覆及訂單狀態驗證結果；從重複詢價流程發現可重用的供應商詢價 capability。
+導入時問客戶從哪裡來、如何詢價、使用哪些 OTA／供應商／CRM；讀取既有行程文件、供應商報價與渠道訊息；Context 只保存產品與供應商引用、版本及差異，不重建旅行社商品主檔；旅客提出需求後，AI 整理需求、查詢正式供應資料並建立報價工作；需要供應商確認時自動詢問，特殊成本／毛利或行程承諾交給經營者；既有授權內的查詢、報價與預訂按條件接續；只有超出政策的成本、毛利或行程承諾取得新的核准後才執行；以供應商正式回覆及訂單狀態驗證結果；從重複詢價流程發現可重用的供應商詢價 capability。
 
 ## G. 端到端驗收共通條件
 
 每個案例都記錄 source event、correlation ID、context snapshot 與 source refs、agent identity、tool version、policy version、Work／ExecutionTask／Attempt、approval／lease、外部操作前後狀態、verified outcome、cost events 與人工監督時間、customer value／platform contribution、失敗及人工接手路徑。
 
 任何缺少外部完成證據的案例，只能標示模擬、待查或未知，不得列為成功案例。
+

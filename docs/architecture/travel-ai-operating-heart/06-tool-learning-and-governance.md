@@ -1,8 +1,10 @@
-# 06｜Tool Learning、Agent Identity 與 Governance
+# 06｜工具能力、執行權限與維護
+
+第一版需要可靠連接與維護，並不要求建立通用自我開發平台。下文的自動程式生成相關敘述僅為先前延伸選項，不構成Full V1依賴；產品要求以[完整系統](12-first-release-complete-system.md)為準。
 
 ## 1. 每個 Agent 是受控執行主體
 
-經營者不需要在前端管理一堆 Agent，但後端每個執行主體必須有獨立 identity：agent_id、tenant_id、capability_id、owner_id、allowed_tools、allowed_operations、data_scopes、budget、rate_limit、transaction_limit、approval_policy_ref、credential_ref、version、status、kill_switch、created_at、expires_at、last_reviewed_at。
+經營者不需要在前端管理一堆 Agent，但後端實際執行主體須可辨認並有受限權限；不要求為每項業務新建Agent。可按現有服務主體保存必要欄位：agent_id、tenant_id、capability_id、owner_id、allowed_tools、allowed_operations、data_scopes、budget、rate_limit、transaction_limit、approval_policy_ref、credential_ref、version、status、kill_switch、created_at、expires_at、last_reviewed_at。
 
 Agent identity 不等於人類登入帳號；不得共用 owner 的全權憑證。
 
@@ -21,7 +23,7 @@ DISCOVERED → SOURCE_VERIFIED → UNDERSTOOD → SANDBOXED → TESTED → APPRO
 
 測試：schema validation、sandbox credentials、read-only tests、permission boundary tests、regression tests、idempotency tests、prompt injection／malicious content tests、cost and latency measurement、failure injection。
 
-上線：先 shadow/read-only，再 draft，再 limited write，再按政策擴大。更新可 canary rollout，監控錯誤、成本及 business outcome，保留 rollback。
+新工具上線前依副作用及驗證需求選擇測試方式；不要求每個商家重走固定唯讀／草稿序列。已有驗證、能力與有效授權即可按政策執行。更新可 canary rollout，監控錯誤、成本及 business outcome，保留 rollback。
 
 ## 4. 工具選擇
 
@@ -35,8 +37,9 @@ DISCOVERED → SOURCE_VERIFIED → UNDERSTOOD → SANDBOXED → TESTED → APPRO
 
 每個工具呼叫前由 execution layer 驗證 tenant、agent identity、human actor、資料 scope、工具 scope、operation scope、policy version、consent／approval、payload hash、amount／resource、lease owner、budget、rate limit、credential health 與 tool version status。
 
-模型輸出、Prompt、對話中的「我同意」文字都不能單獨授權外部操作；必須透過可信 UI／OAuth／policy flow 取得明確 grant。
+模型輸出與Prompt不能自我授權。經驗證的旅客或商家可透過文字或語音表達同意，可信流程須將對象、完整內容、需求／報價版本、期限與適用範圍保存為授權依據，執行層獨立核對。OAuth帳號存取不等於旅客購買同意，也不要求有效語音同意之後一律再點UI。
 
 ## 7. 安全控制
 
 Tenant isolation 必須在 DB、service、vector retrieval、cache、logs、object storage 及 tool credential 層一致。Secret 放 secret manager；Code generation 只能在隔離 sandbox；禁止預設生產網路／資料庫權限。工具輸出及網頁內容皆視為不可信資料；防 prompt injection。對外 write actions allowlist，拒絕任意 URL、任意 shell、任意 SQL。每個 Agent 可停用；停用時撤銷 token、停止排程及 pending outbound action。審計記錄不可由 Agent 修改。
+

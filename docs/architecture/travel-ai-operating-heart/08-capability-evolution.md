@@ -1,5 +1,7 @@
 # 08｜Capability Development 與 Product Evolution
 
+> 版本說明：本章保留先前提出的能力開發與產品化構想，尚未被確認為本案需求。跨產業重用、客製程式工廠與IP再銷售不作為第一版功能或工程依賴；目前範圍以[完整第一版](12-first-release-complete-system.md)為準。
+
 ## 1. Capability 是可管理的產品資產
 
 Capability Package 包含 capability_id、tenant_id／scope、owner、problem statement、business case、approved quote、tool dependencies、connector／script／skill／workflow／UI assets、source provenance、license、IP classification、version、test suite、deployment config、permission manifest、budget、data scopes、outcome definition、evaluation results、maintenance owner、support policy 與 retirement plan。
@@ -40,3 +42,4 @@ Industry／Platform promotion 額外走 REUSE_REVIEW → IP_REVIEW → SECURITY_
 ## 6. 版本更新
 
 版本固定依賴及 connector contract；API／UI 更新先跑 diff 與 regression；新版先 shadow/canary；不通過回復舊版；客戶專屬差異以 config／adapter 層隔離；維護成本高於客戶價值時提出重新報價、替代方案或退役。
+
