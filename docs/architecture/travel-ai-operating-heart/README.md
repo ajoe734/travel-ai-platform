@@ -34,3 +34,8 @@
 - [契約對照](09-contracts-and-event-catalog.md)、[完整驗收要求](10-roadmap-and-acceptance.md)、[代表情境](11-end-to-end-reference-scenarios.md)
 
 前一輪交付詳細系統設計與模擬原型；本輪新增供Google工具設計的文字規格。Google產出、設計審查及正式API、資料庫、電話、OTA、支付或生產環境均須有各自證據；實際驗證依交付紀錄。
+
+
+## OSS-First 是工程強制原則
+
+任何新增功能先盤點客戶既有系統與 repository，再比較官方 API、成熟 OSS、託管服務的總持有成本，最後才考慮自建。詳見 [15 OSS-First 架構原則與重用清單](15-oss-first-architecture.md)。本文件的 OSS 候選不等於已核准生產依賴；採用前須驗證 release、license、security、維護狀態與運維成本。
