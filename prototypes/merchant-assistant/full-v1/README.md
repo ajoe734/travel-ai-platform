@@ -1,5 +1,8 @@
 # 第一版完整系統 UI/UX 原型
 
+> 2026-12-15最新決策：本原型保留為前一輪行為示例，不是已定稿的視覺，也不是Google工具的產出。本輪先交付[完整文字規格](../../../docs/ux/google-design-specification.md)，由Google工具重新決定布局、導航、色彩與元件。本輪未修改此HTML。
+
+
 這是既有旅行平台的新版互動設計原型，保留歷史 UX 版本。完整系統範圍以 [第一版完整系統設計](../../../docs/architecture/travel-ai-operating-heart/12-first-release-complete-system.md) 與 [UI/UX 設計](../../../docs/architecture/travel-ai-operating-heart/13-full-v1-uiux.md) 為準。
 
 本原型使用虛構店家、旅客、渠道、金額與來源；所有外部動作只改變目前頁面的示例狀態。它不是正式後端、通用 AI、真實語音或第三方整合的實作證明。

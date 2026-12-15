@@ -1,36 +1,33 @@
 # 旅行平台專案 · Travel AI Platform
 
-旅行社與旅遊商家的AI營運助理：讀取既有資料、理解店家與渠道差異，使用原系統完成文字／語音客服、經營改善及跨平台工作，並確認結果與追蹤後續。
+旅行社與旅遊商家的 AI 營運助理：讀取既有資料、理解店家與渠道差異，使用原系統完成文字／語音客服、經營改善及跨平台工作，確認結果並追蹤後續。
 
-**目前設計基線：完整第一版。** 同時涵蓋旅行社、住宿、交通、體驗、票券及旅遊服務。工程按依賴施工，全部必要流程均屬第一版；不重建商品規格、庫存或交易主檔，技術不限定RAG或Graph。
+**目前交付方式：先寫完整規格，交給 Google 工具完成介面設計。** 完整第一版同時涵蓋旅行社、住宿、交通、體驗、票券及旅遊服務；原系統維護商品與交易資料，技術不限定 RAG 或 Graph。
 
-## 先讀
+## 給 Google 設計工具的入口
 
-1. [目前有效基線](docs/project/current-decisions.md)
-2. [第一版完整系統](docs/architecture/travel-ai-operating-heart/12-first-release-complete-system.md)
-3. [完整UI／UX與互動](docs/architecture/travel-ai-operating-heart/13-full-v1-uiux.md)
-4. [驗收與交付紀錄](docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)
-5. [完整文件索引](docs/README.md)、[開發任務](docs/collaboration/backlog.md)、[AGENTS.md](AGENTS.md)
+1. [完整第一版設計規格](docs/ux/google-design-specification.md)：可單獨提供給工具，包含產品目的、使用者、23組畫面需求、16條旅程、示例資料、60項業務情境及交付要求。
+2. [設計交付與審查表](docs/ux/google-design-review.md)：回填實際設計連結、畫面與狀態覆蓋及未完缺口。
+3. [規格先行的決策](docs/adr/0005-specification-first-google-design.md)：業務行為固定，視覺、布局、導航及元件由 Google 工具設計；既有原型為參考。
 
-## 本次設計交付
+請提供完整規格內容或檔案給實際使用的工具，不預設工具可自動讀取 repository。單次輸入受限時可依章節提供，所有第一版需求仍需完成。現在尚未有本輪 Google 設計成果，不能把舊 HTML 當作工具已完成的輸出。
 
-產品規格包含完整12組功能與正常／例外工作；UI規格包含四主工作區及23個畫面／視圖；新原型示範導入、文字與語音、旅行社多供應商、經營、跨平台、來源差異與授權。
+## 產品與工程依據
 
-已修正先民宿再擴其他業態、金融操作一律逐筆批准及不必要固定導入級別。恢復ENG-01～ENG-12任務全文，原始規格與舊原型保持歷史身分。
+- [目前有效決策](docs/project/current-decisions.md)
+- [完整產品與工作規格](docs/architecture/travel-ai-operating-heart/12-first-release-complete-system.md)
+- [完整第一版驗收與歷次交付](docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)
+- [完整文件索引](docs/README.md)、[開發任務](docs/collaboration/backlog.md)、[AGENTS.md](AGENTS.md)
 
-## 開啟原型
+## 歷史與行為參考
 
-在本機完整clone後，於repository根目錄執行：
+[前一輪互動摘要](docs/architecture/travel-ai-operating-heart/13-full-v1-uiux.md)、[Full V1 示例原型說明](prototypes/merchant-assistant/full-v1/README.md)及[UX歷史版本](docs/ux/README.md)保留供追溯。既有HTML的色碼、欄數、尺寸與導航不作為本次視覺定稿。
 
-    python3 -m http.server 8000 --bind 127.0.0.1
+所有既有原型使用模擬資料及操作，未接正式電話、OTA、PMS或支付。下載自包含HTML後可在瀏覽器檢閱；GitHub檔案頁只顯示原始碼。既有檢查紀錄不代表本輪Google工具產出或正式整合通過。
 
-開啟 http://127.0.0.1:8000/prototypes/merchant-assistant/full-v1/ 。新原型為自包含HTML，可在下載後直接以瀏覽器開啟。舊UX2.1保留於 [ux-v2.1](prototypes/merchant-assistant/ux-v2.1/index.html)。GitHub檔案頁只顯示原始碼。
-
-所有原型資料及外部操作均為模擬，未接正式電話、OTA、PMS或支付；詳細已驗證項目與限制見[交付紀錄](docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)。
-
-## 檢查
+## 文件與既有原型檢查
 
     python3 scripts/validate_repository.py
     node tests/prototype-regression.cjs
 
-原有檢查維持原檔校驗、文件連結與原型語法／模擬互動；不代表正式後端或供應商測試。任何新增檢查須如實報告實際環境與結果。
+文件檢查、原型模擬、供應商測試與正式部署各自記錄。最新規格工作沒有變更HTML或後端實作。

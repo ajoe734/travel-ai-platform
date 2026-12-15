@@ -2,9 +2,10 @@
 
 ## 完整第一版設計入口
 
+- [給Google工具的完整設計規格](ux/google-design-specification.md)：目前設計交付的主入口。
+- [設計交付與審查表](ux/google-design-review.md)：需求映射及未完成狀態。
 - [產品與工作規格](architecture/travel-ai-operating-heart/12-first-release-complete-system.md)
-- [完整UI／UX](architecture/travel-ai-operating-heart/13-full-v1-uiux.md)
-- [驗收與交付](architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)
+- [業務驗收與歷次交付](architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)
 
 從[目前決策](project/current-decisions.md)開始，再閱讀原始規格與本次 SD 補充。開發執行方式見 [HerdR 交接](collaboration/herdr-handoff.md)。
 
@@ -13,9 +14,9 @@
 | 產品與執行角色 | [需求索引](requirements/README.md) | v1.0、v1.1 原始 Word／PDF及全文 |
 | 系統分析 | [SA 索引](sa/README.md) | SA-v1.0 原始 Word／PDF、完整文字及附件取得狀態 |
 | 後續設計 | [SD 索引](sd/README.md) | Work、執行、授權、查核、退款及 Credit 補充 |
-| **AI Operating Heart 完整設計** | [設計總覽](architecture/travel-ai-operating-heart/README.md) | 旅遊業前端、引導式導入、營運心臟、通用自我商業演化後端、治理、經濟與分階段驗收 |
+| **AI Operating Heart 完整設計** | [設計總覽](architecture/travel-ai-operating-heart/README.md) | 完整第一版功能、來源差異、文字與語音、工作執行、經營與必要維運；未確認延伸構想另列歷史 |
 | 設計決策 | [ADR 目錄](adr/) | 跨版本對齊與取捨 |
-| 使用者互動 | [UX 索引](ux/README.md) | UX 2.0 原稿、UX 2.1 修訂及差異 |
+| 使用者互動 | [UX 索引](ux/README.md) | Google設計規格與交付；既有UX原稿及原型保留歷史 |
 | 舊版介面 | [UX 1.0 歸檔](archive/ux-v1/README.md) | 歷史線框圖、合訂版、原始原型 |
 | 既有研究 | [研究索引](research/README.md) | 既有研究主報告文字轉存 |
 | 工程契約 | [取得狀態](../specs/README.md) | 區分主文摘要與尚未取得的獨立機器契約 |
@@ -28,5 +29,5 @@
 
 原始規格是需求來源；研究報告是設計歷史；SD 與 AI Operating Heart 文件是後續工程設計，均不表示程式或第三方整合已完成。可操作 HTML 仍可能是本機模擬；請看各文件的狀態標示。
 
-AI Operating Heart 文件新增於 2026-12-15，狀態為設計基準待審查。它不覆蓋原始 SA／SD；實作前必須完成領域映射、ADR 審查及 backlog 依賴拆解。
+AI Operating Heart與本輪Google交付規格均屬後續設計。原始SA／SD保留來源身分；需求差異依目前決策及ADR對齊，實作前須完成契約映射與驗收。最新使用者要求規格先行，舊HTML及視覺值不作定稿，也不代表Google工具已產出。
 

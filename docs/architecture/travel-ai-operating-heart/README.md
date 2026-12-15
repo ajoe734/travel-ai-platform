@@ -4,13 +4,17 @@
 
 ## 目前有效設計
 
+最新交付方式是先詳細編寫規格，再交給Google工具完成視覺與互動設計。本輪不直接畫UI，舊HTML不作為指定布局或工具已完成的成果。
+
 | 文件 | 用途 |
 | --- | --- |
+| [Google工具完整設計規格](../../ux/google-design-specification.md) | 單一工具輸入：23組畫面、16條旅程、示例、必要狀態與交付要求 |
+| [設計交付與審查](../../ux/google-design-review.md) | 實際Google成果映射與未完狀態；目前尚未產出 |
 | [第一版完整系統](12-first-release-complete-system.md) | 12組功能、全工作流程、來源與授權、經營與維運責任 |
-| [完整UI／UX與互動](13-full-v1-uiux.md) | 四主工作區、23個畫面／視圖、桌面手機、語音與必要狀態 |
+| [前一輪互動摘要](13-full-v1-uiux.md) | 歷史行為參考；其布局與視覺值不限制Google新設計 |
 | [驗收與交付](14-full-v1-acceptance.md) | 全部功能完成條件、案例、環境與證據分層 |
 | [設計決策](0001-design-basis.md) | 本次要求與舊稿差異、技術中立與原系統責任 |
-| [可操作原型](../../../prototypes/merchant-assistant/full-v1/index.html) | 使用虛構資料檢閱工作流程與視覺；沒有正式外部交易 |
+| [前一輪示例原型](../../../prototypes/merchant-assistant/full-v1/index.html) | 虛構資料的行為參考；非視覺定稿，非Google產出，無正式外部交易 |
 
 ## 產品責任
 
@@ -22,11 +26,11 @@
 
 ## 其他設計文件的用途
 
-01～07、09～11保留作分題參考；若敘述與上述三份Full V1文件衝突，以最新完整第一版基線為準。08保留先前的能力產品化延伸構想，未列入使用者已確認需求；不應據此擴張第一版工程。
+01～07、09～11保留作分題參考；若敘述與最新完整第一版基線或Google交付方式衝突，依目前決策及ADR對齊。08保留先前的能力產品化延伸構想，未列入使用者已確認需求；不應據此擴張第一版工程。
 
 - [產品範圍](01-product-scope-and-layers.md)、[導入](02-guided-onboarding.md)、[營運互動](03-operating-experience.md)
 - [來源與理解](04-context-and-evidence.md)、[執行與接手](05-execution-and-human-control.md)、[工具維護](06-tool-learning-and-governance.md)
 - [經營與費用](07-opportunity-economics-pricing.md)、[先前延伸構想](08-capability-evolution.md)
 - [契約對照](09-contracts-and-event-catalog.md)、[完整驗收要求](10-roadmap-and-acceptance.md)、[代表情境](11-end-to-end-reference-scenarios.md)
 
-本次交付是詳細系統設計與模擬互動原型。文件存在不代表正式API、資料庫、電話、OTA、支付或生產環境已完成；實際驗證依交付紀錄。
+前一輪交付詳細系統設計與模擬原型；本輪新增供Google工具設計的文字規格。Google產出、設計審查及正式API、資料庫、電話、OTA、支付或生產環境均須有各自證據；實際驗證依交付紀錄。

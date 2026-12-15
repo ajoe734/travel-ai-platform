@@ -1,6 +1,6 @@
 # 目前產品與工程基線
 
-更新：2026-12-15。最新使用者要求：第一版完整系統，不能把必要功能延至後續或縮成單一業態試行版。
+更新：2026-12-15。最新使用者要求：第一版完整系統；先詳細撰寫規格，交給 Google 工具完成介面設計，保存到 GitHub。本輪不繼續直接畫UI。
 
 ## 產品目的與範圍
 
@@ -8,12 +8,15 @@
 
 原來源維護商品、即時價格、庫存、訂單、支付及核銷。平台讀取與理解差異，保存來源、適用記憶、工作與結果；不重建完整商品規格或交易主檔。RAG、Graph、直接讀取及其他方法都可以，沒有指定必須使用的儲存技術。
 
-## 目前有效設計
+## 目前有效設計與分工
 
-1. [第一版完整系統](../architecture/travel-ai-operating-heart/12-first-release-complete-system.md)：功能與完成責任。
-2. [第一版UI／UX](../architecture/travel-ai-operating-heart/13-full-v1-uiux.md)：畫面、互動與必要狀態。
-3. [驗收與交付](../architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)：案例、證據與實際狀態。
-4. [設計決策](../architecture/travel-ai-operating-heart/0001-design-basis.md)：相較先前稿的修正。
+1. [Google設計工具完整規格](../ux/google-design-specification.md)：唯一工具交付入口，23組畫面需求、16條旅程、必要狀態、樣本與交付規則。
+2. [設計交付與審查](../ux/google-design-review.md)：工具產出、覆蓋及未完狀態；尚無本輪Google設計成果。
+3. [第一版完整系統](../architecture/travel-ai-operating-heart/12-first-release-complete-system.md)：產品能力與完成責任。
+4. [業務驗收與歷次交付](../architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)：60項正式情境、證據與實際狀態。
+5. [規格先行決策](../adr/0005-specification-first-google-design.md)、[產品設計決策](../architecture/travel-ai-operating-heart/0001-design-basis.md)：最新要求、相容與取捨。
+
+業務規則、資料來源責任、授權、結果語意及完整範圍保持；視覺、布局、導航、頁面組合與元件交由Google工具提出。四個領域是任務分組，UI-01～23是需求索引，不是指定頁數。[前一輪互動摘要](../architecture/travel-ai-operating-heart/13-full-v1-uiux.md)及既有原型為參考，其色碼、欄寬和布局不作為定稿。
 
 ## 已校正的安排
 
@@ -38,4 +41,4 @@
 
 ## 實作狀態
 
-本輪新增詳細設計與可操作模擬原型，不代表正式後端、資料庫、電話、OTA、支付整合或production部署完成。每項聲稱完成需有相應環境與結果證據。後續工程必須將SA／SD／API／事件對齊後實作；不能從研究報告或HTML成功訊息反推實際能力。
+前一輪已有詳細設計與模擬原型；本輪改為規格先行的Google設計交付，未新增UI畫面、未呼叫Google產圖或產生介面。這些文件不代表正式後端、資料庫、電話、OTA、支付整合或production部署完成。每項聲稱完成需有相應環境與結果證據。後續工程必須將SA／SD／API／事件對齊後實作；不能從研究報告或HTML成功訊息反推實際能力。
