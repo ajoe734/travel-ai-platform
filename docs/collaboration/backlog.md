@@ -207,3 +207,29 @@
 **驗收：** 規格可獨立交給工具閱讀，引用與樣本數據一致；未畫視覺或呼叫 Google 工具時，不記為設計成果已完成。舊原型與舊版色碼／欄寬只作歷史及行為參考；工具輸出需提供全部需求映射，缺口保留待完成。
 
 **目前狀態：** 文字規格及交付表已編寫；Google 設計產出、設計審查及正式工程驗收各自待執行。工程任務 ENG-01～12 原文維持，不能因規格完成而關閉。
+
+
+## OSS-01：OSS Inventory & Architecture Fit
+
+**依據：** [OSS-First 架構原則](../architecture/travel-ai-operating-heart/15-oss-first-architecture.md)。
+
+**產出：**
+- 盤點 repository 目前程式、依賴、skills、MCP、connector、Agent runtime 及既有工具。
+- 讀取既有 GCP、Pantheon OSS 整合規範與 CI 相容性／安全報告，優先沿用已驗證基礎設施。
+- 對 workflow、agent runtime、model gateway、retrieval、identity、authorization、observability、browser、voice、secrets、billing 等類別標示已存在／已採用／候選／不採用。
+- 產出 dependency map、license inventory、SBOM、總持有成本比較及 ADR。
+- 找出重複自製功能；刪除前須證明無呼叫者、無資料依賴，並有遷移及回復方案。
+
+**驗收：** 每一類基礎設施都有採用或自建理由；license 與商用權利可追溯；無無理由的同類多套；核心依賴有 owner、版本、安全更新、備份復原及退出方案。
+
+## OSS-02：Adopt Before Build Gate
+
+**依賴：** OSS-01。
+
+**產出：**
+- 新功能 PR 必填現有能力、OSS 搜尋結果、採用／不採用理由、license、維護成本及替換策略。
+- 自建通用基礎設施必須有架構 ADR。
+- AI coding agent 開發前先搜尋 repository 內既有套件、skills、MCP、connector 及已核准 OSS 清單。
+- 發現重複功能先提整併方案，不新增第二套入口。
+
+**驗收：** 新增自製基礎設施均有 ADR；source-available 或商業模組不誤標 OSS；沒有以「LLM 可以寫」作為自建理由；build/adopt/integrate/buy 決策可稽核。
