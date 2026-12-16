@@ -21,3 +21,17 @@
 - 未執行 CVE、惡意套件或依賴混淆掃描。secret hygiene 僅為 repo 靜態檢查。正式採用前按 ADR 補各模組 license、release、維護狀態、租戶部署限制與風險處置。
 
 文件檢查 `python3 scripts/validate_repository.py` 退出 0，核對 12 份原始檔、381 個本機連結及 5 段 JavaScript 語法。
+
+## OSS-02 自動一致性檢查補強（2026-12-16）
+
+本節接續 PR #24 的固定版本 `ff117ffffc38f431fe1b0b7f8daa52b173d81a2b`；不重建上述清冊、不新增產品依賴。已查核該版本的 [hosted CI 49792520624](https://github.com/ajoe734/travel-ai-platform/actions/runs/49792520624)，validate、db-repository-tests、db-migration-lifecycle 均 success。這是補強前版本的結果，不代表以下變更已通過 hosted CI。
+
+補強前，工作流執行既有三項 helper 測試，但沒有呼叫盤點腳本的 CLI。現在在 `repository-validation.yml` 的 validate job 加入 `python3 scripts/full_v1_inventory.py`，直接核對當次 checkout 的直接依賴、版本快照、SBOM 與五個目錄中 Git 追蹤的 Python 靜態 imports。腳本的既有 main 已涵蓋這些檢查，本次不另寫產生器或盤點實作。PR template 增加既有能力、依賴變更、自建理由三欄；無變更可填無並沿用既有證據，仍使用現有 PR 審查。
+
+| 本次驗證 | 實際結果 | 適用範圍 |
+|---|---|---|
+| `python3 scripts/full_v1_inventory.py` | 退出 0；外部靜態引用為 psycopg、jsonschema、pytest | 基線 `06d487c` 的五個盤點目錄共 84 個 Python 檔案及 db/requirements.txt 已逐檔核對 Git blob，另加入 PR #24 盤點檔與本次補強測試後執行；此為完整盤點範圍鏡像，非完整 repository checkout |
+| `python3 -m unittest discover -s tests/full_v1/inventory -v` | 退出 0，7 tests，無跳過；包含原三項及四項 CLI 測試 | CLI 測試使用獨立暫存 Git repository、合成清冊與 Python 原始碼，不安裝或執行 fixture 中的套件 |
+| 實際 CLI 的一致性與漂移情境 | 一致 fixture 退出 0；追蹤原始碼新增未宣告 import、直接版本變動、lock 或 SBOM 版本變動均退出非 0 | 確認 CI 新指令呼叫的 CLI 能拒絕上述漂移，不以 helper 測試推定實際入口行為 |
+
+本次本機副本涵蓋上述完整盤點範圍，未包含全 repository 的原始附件或其他工具；沒有重跑全套回歸或原始附件完整性驗證。補強後版本的 hosted CI 須按實際提交 SHA 另核對。此 gate 核對的是 repository 宣告與靜態引用的一致性；不比對當次已安裝環境、不重新解析所有間接依賴、不驗證 wheel／映像雜湊，也不取代套件授權用途、安全掃描、供應商整合與正式部署驗收。上節待核實項仍保留。
