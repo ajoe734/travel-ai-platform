@@ -4,7 +4,7 @@ rows.json 是陣列。每列含 id、candidate_sha、case（完整 pytest nodeid
 entry、environment、data_source、expected（矩陣原文）、observed、status、
 receipt（相對於清單的 JSON 路徑）。未執行與外部待驗可先只填 id 和 status。
 收據以 candidate_sha、run_id（可追查的執行識別）、log（既有 pytest -v
-輸出文字）封裝，可供多列共用。保留原始執行紀錄，不需重跑或改寫。
+輸出文字，不含 CI 時間前綴）封裝，可供多列共用。保留原始執行紀錄，不需重跑或改寫。
 059 另需供應商測試或正式環境收據的 account_scope 和 operations。
 
 退出 0 僅表示同版逐列證據齊備，1 表示有缺件，2 表示輸入無法解析。
@@ -91,8 +91,6 @@ def check_row(row, spec, sha, directory, cache):
         issues.append("candidate_sha_mismatch")
     if row.get("expected") != spec["expected"]:
         issues.append("expected_mismatch")
-    if status != "skipped" and not present(row.get("observed")):
-        issues.append("missing_observed")
     if issues:
         return "not_run", issues
 
@@ -108,17 +106,24 @@ def check_row(row, spec, sha, directory, cache):
     except ValueError as exc:
         return "not_run", [str(exc)]
 
+    for field in ("environment", "data_source", "entry"):
+        if field in receipt and receipt[field] != row[field]:
+            return "not_run", [f"{field}_mismatch"]
     outcomes = results.get(row["case"], [])
     if len(outcomes) != 1:
         return "not_run", ["ambiguous_result" if outcomes else "missing_result"]
     actual = {"PASSED": "passed", "SKIPPED": "skipped", "XFAIL": "skipped"}.get(
         outcomes[0], "failed")
+    if actual != "skipped" and not present(row.get("observed")):
+        issues.append("missing_observed")
     if actual != status:
         issues.append("status_mismatch")
         if actual == "passed":
             return status, issues
     if actual != "passed":
         return actual, issues + [actual]
+    if issues:
+        return "not_run", issues
     if row["id"] == "V1-AT-059":
         operations = receipt.get("operations")
         if (row["environment"] not in ("supplier_test", "production")
@@ -169,7 +174,8 @@ def audit(rows, sha, directory, matrix):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("sha")
     parser.add_argument("manifest", type=Path)
     args = parser.parse_args()

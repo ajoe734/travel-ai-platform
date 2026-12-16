@@ -2,10 +2,15 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
-from scripts import full_v1_evidence as evidence
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+try:
+    from scripts import full_v1_evidence as evidence
+finally:
+    sys.path.pop(0)
 
 SHA = "a" * 40
 OTHER = "b" * 40
@@ -167,3 +172,37 @@ def test_read_actual_matrix_and_optional_ownership(tmp_path):
     write(index, {"acceptance": owners})
     with pytest.raises(ValueError):
         evidence.read_matrix(path, index)
+
+
+def test_pytest_verbose_receipt(tmp_path, sample):
+    rows, receipt = sample
+    (tmp_path / "test_probe.py").write_text(
+        "import pytest\ndef test_ok(): pass\n"
+        "@pytest.mark.skip(reason='no database')\ndef test_skip(): pass\n",
+        encoding="utf-8")
+    probe = subprocess.run(
+        [sys.executable, "-m", "pytest", "-v", "--color=no", "test_probe.py"],
+        cwd=tmp_path, text=True, capture_output=True, check=True)
+    write(tmp_path / "probe.json", dict(receipt, log=probe.stdout))
+    rows[0].update(case="test_probe.py::test_ok", receipt="probe.json")
+    rows[1].update(case="test_probe.py::test_skip", receipt="probe.json", observed="")
+    report = audit(tmp_path, rows)
+    assert report["counts"]["passed"] == 59
+    assert report["gaps"][0]["status"] == "skipped"
+
+
+@pytest.mark.parametrize("field", ["environment", "data_source", "entry"])
+def test_conflicting_receipt_context(tmp_path, sample, field):
+    rows, receipt = sample
+    write(tmp_path / "other.json", {**receipt, field: "different"})
+    rows[0]["receipt"] = "other.json"
+    assert audit(tmp_path, rows)["gaps"][0]["issues"] == [f"{field}_mismatch"]
+
+
+def test_invalid_files_do_not_hide_other_gaps(tmp_path, sample):
+    rows, _ = sample
+    (tmp_path / "empty").touch()
+    for row, path in zip(rows, ["missing", "empty", "../run.json"]):
+        row.update(receipt=path)
+    assert [g["issues"] for g in audit(tmp_path, rows)["gaps"]] == [
+        ["receipt_missing"], ["unreadable_receipt"], ["invalid_receipt_path"]]
