@@ -84,3 +84,78 @@ def operational_alerts(
     for name, (sql, parameters, columns) in queries.items():
         result[name] = _rows(columns, conn.execute(sql, parameters))
     return result
+
+
+def affected_operations(
+    conn: psycopg.Connection, *, tenant_id: str, source_account: str, environment: str,
+    operation: str | None = None, source_revision: str | None = None,
+    source_kind: str = "completion_evidence", channel: str | None = None,
+) -> list[dict[str, Any]]:
+    """FV1-RECOVERY 沿用 ENG-09 的 tenant_transaction，列出有來源證據的在途操作。
+
+    失效時查帳號全域，限流可縮至 operation，已知不相容的來源修訂可指定
+    source_revision。這些條件由事故查核提供，不能從證據推定即時健康或
+    連接器版本。各表的帳號分屬不同命名空間。沒有 task 關聯的來源、
+    僅有 Case／Work 的訂單或證據，以及發布的來源修訂均無法判定。
+    回傳任務狀態與最近一次嘗試的觀察，保留沒有觀察的 WAITING。
+    """
+    if not source_account.strip() or (source_revision is not None and not source_revision.strip()):
+        raise ValueError("來源帳號與指定的修訂不可空白")
+    if source_kind == "channel_publication":
+        if not channel or not channel.strip():
+            raise ValueError("發布來源需指定渠道")
+        if source_revision is not None:
+            raise ValueError("發布版本無法判定來源修訂")
+        # ENG-09 以 business_key 連接發布，但 task 的唯一鍵還包含 operation。
+        # 即使指定操作，也不能排除其他操作共用此鍵的歧義。
+        binding = """
+            SELECT p.status FROM channel_publication p
+            WHERE p.tenant_id=t.tenant_id AND p.business_key=t.business_key
+              AND p.channel=%(channel)s AND p.connector_account_id=%(account)s
+              AND p.environment=%(environment)s
+              AND NOT EXISTS (
+                  SELECT 1 FROM execution_task other
+                  WHERE other.tenant_id=t.tenant_id AND other.business_key=t.business_key
+                    AND other.id<>t.id
+              )"""
+    elif channel is not None:
+        raise ValueError("僅發布來源支援渠道")
+    elif source_kind == "refund":
+        binding = """
+            SELECT r.state FROM refund r
+            WHERE r.tenant_id=t.tenant_id AND r.operation=t.operation
+              AND r.business_key=t.business_key AND r.connector_account_id=%(account)s::uuid
+              AND r.environment=%(environment)s
+              AND (%(revision)s::text IS NULL OR r.source_revision=%(revision)s)"""
+    elif source_kind == "completion_evidence":
+        binding = """
+            SELECT DISTINCT NULL::text FROM completion_evidence e
+            WHERE e.tenant_id=t.tenant_id AND e.work_id=t.work_id AND e.task_id=t.id
+              AND e.source_account=%(account)s AND e.environment=%(environment)s
+              AND (%(revision)s::text IS NULL OR e.source_revision=%(revision)s)"""
+    else:
+        raise ValueError("不支援的來源關聯")
+
+    return _rows(
+        ["work_id", "task_id", "operation", "business_key", "task_status",
+         "source_status", "last_outcome", "deadline", "next_run_at"],
+        conn.execute(
+            f"""SELECT t.work_id,t.id,t.operation,t.business_key,t.status,
+                       source.status,last_attempt.outcome,t.deadline,t.next_run_at
+                FROM execution_task t
+                JOIN LATERAL ({binding}) source(status) ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT o.outcome FROM execution_attempt a
+                    LEFT JOIN execution_attempt_observation o
+                      ON o.tenant_id=a.tenant_id AND o.attempt_id=a.id
+                    WHERE a.tenant_id=t.tenant_id AND a.task_id=t.id
+                    ORDER BY a.attempt_no DESC,o.sequence DESC LIMIT 1
+                ) last_attempt ON TRUE
+                WHERE t.tenant_id=%(tenant)s AND t.kind='ACTION'
+                  AND t.status NOT IN ('DONE','FAILED','CANCELLED')
+                  AND (%(operation)s::text IS NULL OR t.operation=%(operation)s)
+                ORDER BY t.work_id,t.id""",
+            {"tenant": tenant_id, "account": source_account, "environment": environment,
+             "operation": operation, "revision": source_revision, "channel": channel},
+        ),
+    )
