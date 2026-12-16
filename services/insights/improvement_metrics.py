@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Iterable, Literal
 from zoneinfo import ZoneInfo
@@ -118,8 +118,7 @@ def _unique_rows(sources, start, end):
                         raise ValueError("conflicting order costs")
                     if costs.get(name) is None:
                         costs[name] = amount
-                unique[key] = Order(previous.id, previous.at, row.currency, row.revenue,
-                                    row.refund, costs, row.verified_order_id)
+                unique[key] = replace(previous, costs=costs)
             elif previous != row:
                 raise ValueError("conflicting work or case snapshot")
     return list(unique.values())
@@ -147,10 +146,11 @@ def _measures(kind, rows):
         for currency in sorted(by_currency) or [None]:
             orders = by_currency[currency]
             count = len(orders)
+            links = {"unlinked_orders": sum(o.verified_order_id is None for o in orders)}
             revenue = sum(o.revenue - o.refund for o in orders)
             unit = {"currency": currency, "unit": "minor"}
             yield ("Revenue", "refund_adjusted_revenue", "orders", count, count,
-                   {"value": revenue if count else None, **unit}, {})
+                   {"value": revenue if count else None, **unit}, links)
             missing = Counter()
             known = []
             for order in orders:
@@ -163,7 +163,7 @@ def _measures(kind, rows):
             yield ("Profit", "known_cost_contribution", "orders", count, covered,
                    {"value": revenue - sum(known) if known else None,
                     "known_cost": sum(known) if known else None, **unit},
-                   {"missing_costs": dict(sorted(missing.items()))})
+                   {**links, "missing_costs": dict(sorted(missing.items()))})
 
 
 def calculate_observations(sources: Iterable[Source], *, tenant_id: str, store_id: str,
@@ -206,6 +206,7 @@ def calculate_observations(sources: Iterable[Source], *, tenant_id: str, store_i
                        or any(s.status == "partial" for s in group))
             failed = any(s.status == "failed" for s in group)
             disconnected = any(s.status == "disconnected" for s in group)
+            partial |= bool(rows) and (failed or disconnected)
             coverage = {
                 "axis": axis, "store_id": store_id, "timezone": zone, "date_basis": kind,
                 "population": population, "covered": covered, **details,
