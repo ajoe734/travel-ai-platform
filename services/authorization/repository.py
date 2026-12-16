@@ -11,7 +11,10 @@ from db.repository import approval_repository as approvals, db
 from .canonical_json import payload_hash
 from .errors import (actor_role_mismatch, authorization_scope_mismatch, authorization_stale,
                      cross_tenant_rejected, version_conflict)
-from .temporal import parse_timestamp
+from .temporal import parse_timestamp, is_at_or_before
+from . import schema_validation
+from .errors import policy_approval_required, unverified_approval_rejected
+from .policy import Authority, covers, validate_evidence, require, target_hash
 
 
 def __getattr__(name):
@@ -37,7 +40,7 @@ def wire(row, *refs):
 
 
 class PostgresAuthorizationRepository:
-    def __init__(self, conn, *, tenant_id, authority):
+    def __init__(self, conn, *, tenant_id, authority: Authority):
         self.conn = conn
         self.tenant = tenant_id
         self.authority = authority
@@ -50,6 +53,8 @@ class PostgresAuthorizationRepository:
         with db.tenant_transaction(self.conn, tenant):
             approvals.lock_authority(self.conn, tenant)
             now = self.conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
+            if name == "record_customer_consent":
+                args["now"] = now
             for field in ("now", "issued_at", "used_at", "approved_at", "created_at"):
                 if field in args:
                     args[field] = now
@@ -181,3 +186,198 @@ class PostgresAuthorizationRepository:
 
     def is_dispatched(self, tenant, key):
         return bool(self.get_idempotency(tenant, key, "dispatch", key))
+
+    def _basis(self, key, now, *, grant):
+        a = self.get_approval(self.tenant, key)
+        if not a or not self.is_approval_effective(self.tenant, key, now):
+            return None
+        d = self.get_decision_latest(self.tenant, a["decision_id"]["id"])
+        p = a["approved_payload"]
+        if ((d["decision_type"] == "AUTHORITY_GRANT") != grant
+                or not p.get("root_business_key") or not a.get("expires_at")
+                or a["approved_by"]["actor_kind"] != "EMPLOYEE"
+                or d["selected_option_id"] != p.get("approval_option_id")
+                or d["payload_hash"] != payload_hash(p) or a["payload_hash"] != d["payload_hash"]
+                or a["scope_manifest"] != p["manifest_items"]
+                or a["policy_version"] != p["service_or_policy_version"]
+                or not self.authority.permits(self.tenant, a["approved_by"], "retain_approval",
+                                              a["verified_actor_ref"], d["id"])):
+            return None
+        return p
+
+    def get_grant(self, tenant, key):
+        now = self.conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+        p = self._basis(key, now, grant=True)
+        if p:
+            count = self.conn.execute("""SELECT count(*) FROM execution_authorization
+                WHERE tenant_id=%s AND grant_refs @> %s""", (tenant, Jsonb([ref(tenant, key)]))).fetchone()[0]
+            return dict(id=key, expiry=p["expires_at"], capabilities=[p["operation"]],
+                        budget_remaining=p["max_uses"] - count, payload=p)
+
+    def find_covering_grant(self, tenant, capability, now, *, work_id, root_business_key):
+        p, _, principal = self._current(work_id, root_business_key)
+        candidates = []
+        for row in self.conn.execute("""SELECT a.id FROM approval_record a JOIN decision_request d
+            ON (a.tenant_id,a.decision_id,a.reviewed_revision)=(d.tenant_id,d.id,d.revision)
+            WHERE a.tenant_id=%s AND d.decision_type='AUTHORITY_GRANT'
+            AND a.approved_payload->>'operation'=%s""", (tenant, capability)):
+            grant = self.get_grant(tenant, str(row[0]))
+            if grant and grant["payload"]["service_or_policy_version"] == p["service_or_policy_version"]:
+                candidates.append(grant)
+        if len(candidates) == 1 and covers(candidates[0]["payload"], p, principal):
+            return candidates[0]
+
+    def _current(self, work, root):
+        row = self.conn.execute("""SELECT w.case_id,w.principal,w.revision,c.owner_revision
+            FROM work w JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
+            WHERE w.tenant_id=%s AND w.id=%s AND w.status='RUNNING' FOR SHARE OF w,c""",
+            (self.tenant, work["id"])).fetchone()
+        if not row:
+            raise authorization_stale("Work 不可執行")
+        p = self.authority.current(self.tenant, work["id"], root)
+        require(p and p["tenant_id"] == self.tenant and p["work_id"] == work
+                and p["root_business_key"] == root and p["work_revision"] == row[2]
+                and p["owner_revision"] == row[3] and p["target_id"]["tenant_id"] == self.tenant
+                and self.authority.permits(self.tenant, row[1], "execute", None, work["id"]))
+        return p, ref(self.tenant, row[0]), row[1]
+
+    def record_consent(self, evidence_ref, now):
+        evidence = self.authority.confirmation(self.tenant, evidence_ref)
+        if not evidence or evidence.get("tenant_id") != self.tenant or evidence.get("evidence_ref") != evidence_ref:
+            raise unverified_approval_rejected("查無可信確認")
+        consent = {k: evidence[k] for k in ("tenant_id", "case_id", "subject", "target_type", "target_id",
+            "target_revision", "target_hash", "purpose", "confirmation_nonce_id", "evidence_ref",
+            "issued_at", "expires_at")}
+        consent["id"] = str(uuid4())
+        validate_evidence(evidence, consent, now)
+        require(consent["case_id"]["tenant_id"] == self.tenant)
+        schema_validation.validate("CustomerConsent", consent)
+        self.conn.execute("""INSERT INTO customer_consent
+            (tenant_id,id,case_id,subject,target_type,target_id,target_revision,target_hash,purpose,
+             confirmation_nonce_id,evidence_ref,issued_at,expires_at)
+            VALUES (%(tenant_id)s,%(id)s,%(case_id)s,%(subject)s,%(target_type)s,%(target_id)s,
+             %(target_revision)s,%(target_hash)s,%(purpose)s,%(confirmation_nonce_id)s,
+             %(evidence_ref)s,%(issued_at)s,%(expires_at)s)
+            ON CONFLICT (tenant_id,confirmation_nonce_id) DO NOTHING""",
+            dict(consent, case_id=consent["case_id"]["id"], subject=Jsonb(consent["subject"])))
+        row = self.conn.execute("""SELECT id,evidence_ref,target_hash FROM customer_consent
+            WHERE tenant_id=%s AND confirmation_nonce_id=%s""",
+            (self.tenant, consent["confirmation_nonce_id"])).fetchone()
+        require(row[1:] == (evidence_ref, consent["target_hash"]))
+        consent["id"] = str(row[0])
+        return consent
+
+    def _consent(self, p, case, now):
+        refs = p["required_consent_refs"]
+        if "refund" in p["operation"] or p.get("customer_consent_required"):
+            require(refs and p.get("subject"))
+        for r in refs:
+            require(r["tenant_id"] == self.tenant)
+            row = self.conn.execute("""SELECT to_jsonb(c) FROM customer_consent c
+                WHERE tenant_id=%s AND id=%s""", (self.tenant, r["id"])).fetchone()
+            require(row)
+            c = wire(row[0], "case_id")
+            require(c["case_id"] == case and c["subject"] == p["subject"]
+                    and c["target_id"] == p["target_id"]["id"] and c["target_hash"] == target_hash(p)
+                    and all(c[k] == p[k] for k in ("target_type", "target_revision", "purpose")))
+            evidence = self.authority.confirmation(self.tenant, c["evidence_ref"])
+            validate_evidence(evidence, c, now)
+
+    def validate_issue(self, auth, manifest, now):
+        work, root = auth["work_id"], auth["root_business_key"]
+        p, case, principal = self._current(work, root)
+        items = p["manifest_items"]
+        require(items and payload_hash(items) == auth["manifest_hash"]
+                and [i["item_id"] for i in items] == sorted({i["item_id"] for i in items})
+                and auth["capabilities"] == [p["operation"]]
+                and not is_at_or_before(p["expires_at"], now))
+        for i in items:
+            schema_validation.validate("ManifestItem", i)
+            require(i["operation"] == p["operation"] and i["purpose"] == p["purpose"]
+                    and i["resource_ref"]["tenant_id"] == self.tenant and i["resource_revision"] >= 1
+                    and not is_at_or_before(i["expires_at"], now))
+            if "refund" in p["operation"]:
+                require(i.get("account") and i.get("channel") and i.get("amount")
+                        and int(i["amount"]["amount_minor_units"]) > 0)
+        for key, expected in (("policy_versions", [p["service_or_policy_version"]]),
+                              ("resource_refs", [i["resource_ref"] for i in items])):
+            require(auth.setdefault(key, expected) == expected)
+        require(auth.get("consent_refs", []) == p["required_consent_refs"])
+        self._consent(p, case, now)
+        for r in auth.get("approval_refs", []):
+            require(self._basis(r["id"], now, grant=False) == p)
+        if auth.get("grant_refs"):
+            grant = self.find_covering_grant(self.tenant, p["operation"], now, work_id=work, root_business_key=root)
+            if not grant or auth["grant_refs"] != [ref(self.tenant, grant["id"])]:
+                raise policy_approval_required("政策矛盾、超額或不適用")
+        if auth.get("expiry"):
+            require(not is_at_or_before(auth["expiry"], now))
+        previous = self.get_idempotency(self.tenant, work["id"], "issue", root)
+        if previous:
+            require(previous["request_hash"] == payload_hash(p))
+            stored = self.get_authorization(self.tenant, previous["result_ref"]["id"])
+            require(all(stored.get(k) == auth.get(k) for k in (
+                "approval_refs", "grant_refs", "consent_refs", "manifest_hash", "capabilities")))
+            return stored
+        self.put_idempotency(self.tenant, work["id"], "issue", root, payload_hash(p), {"id": auth["id"]})
+
+    def put_authorization(self, a):
+        self.conn.execute("""INSERT INTO execution_authorization
+            (tenant_id,id,work_id,root_business_key,capabilities,resource_refs,grant_refs,consent_refs,
+             approval_refs,policy_versions,manifest_hash,expiry,issued_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (self.tenant, a["id"], a["work_id"]["id"], a["root_business_key"], Jsonb(a["capabilities"]),
+             Jsonb(a["resource_refs"]), *(Jsonb(a[k]) if k in a else None for k in (
+                 "grant_refs", "consent_refs", "approval_refs")), Jsonb(a["policy_versions"]),
+             a["manifest_hash"], a.get("expiry"), a["issued_at"]))
+
+    def get_authorization(self, tenant, key):
+        row = self.conn.execute("""SELECT to_jsonb(a)-'created_at' FROM execution_authorization a
+            WHERE tenant_id=%s AND id=%s""", (tenant, key)).fetchone()
+        return wire(row[0], "work_id") if row else None
+
+    def get_authorization_use(self, tenant, key):
+        row = self.conn.execute("""SELECT to_jsonb(u)-'created_at' FROM authorization_use u
+            WHERE tenant_id=%s AND authorization_id=%s""", (tenant, key)).fetchone()
+        return wire(row[0], "authorization_id", "root_task_id") if row else None
+
+    def _task(self, a, use, *, bound):
+        row = self.conn.execute("""SELECT operation,request_snapshot,kind,authorization_use_id,manifest_item_id,
+            owner_revision FROM execution_task WHERE tenant_id=%s AND id=%s AND work_id=%s
+            AND parent_task_id IS NULL AND business_key=%s AND request_hash=%s
+            AND status IN ('NEW','VALIDATING','READY','EXECUTING') FOR UPDATE""",
+            (self.tenant, use["root_task_id"]["id"], a["work_id"]["id"], a["root_business_key"],
+             use["request_hash"])).fetchone()
+        require(row and row[0] in a["capabilities"] and payload_hash(row[1]) == use["request_hash"])
+        p, _, _ = self._current(a["work_id"], a["root_business_key"])
+        require(payload_hash(row[1]) == payload_hash(p) and row[5] == p["owner_revision"])
+        items = p["manifest_items"]
+        require(row[2] == "GROUP" or len(items) == 1)
+        item_id = items[0]["item_id"] if row[2] == "ACTION" else None
+        if bound:
+            require(str(row[3]) == use["id"] and row[4] == item_id)
+        else:
+            require(row[3] is None and row[4] in (None, item_id))
+        return item_id
+
+    def recheck(self, auth, now, *, dispatch):
+        previous = self.get_idempotency(self.tenant, auth["work_id"]["id"], "issue", auth["root_business_key"])
+        require(previous and previous["result_ref"]["id"] == auth["id"])
+        self.validate_issue(auth, None, now)
+        use = self.get_authorization_use(self.tenant, auth["id"])
+        if dispatch:
+            require(use)
+        if use:
+            self._task(auth, use, bound=True)
+
+    def put_authorization_use_if_absent(self, tenant, key, use):
+        a = self.get_authorization(tenant, key)
+        item = self._task(a, use, bound=False)
+        task = use["root_task_id"]["id"]
+        self.conn.execute("""INSERT INTO authorization_use
+            (tenant_id,id,authorization_id,root_task_id,root_business_key,request_hash,used_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+            (tenant, use["id"], key, task, use["root_business_key"], use["request_hash"], use["used_at"]))
+        self.conn.execute("""UPDATE execution_task SET authorization_use_id=%s,manifest_item_id=%s
+            WHERE tenant_id=%s AND id=%s""", (use["id"], item, tenant, task))
+        return use, True

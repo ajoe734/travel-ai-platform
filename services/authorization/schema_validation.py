@@ -53,6 +53,7 @@ _DECISION_REQUEST = DOMAIN / "decision-request.schema.json"
 _APPROVAL_RECORD = DOMAIN / "approval-record.schema.json"
 
 VALIDATORS = {
+    "ManifestItem": _validator_for(_APPROVAL_RECORD, "#/properties/scope_manifest/items"),
     "DecisionRequest": _validator_for(_DECISION_REQUEST),
     "ApprovalRecord": _validator_for(_APPROVAL_RECORD),
     "CustomerConsent": _validator_for(_APPROVAL_RECORD, "#/$defs/CustomerConsent"),

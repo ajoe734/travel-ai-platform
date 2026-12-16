@@ -14,10 +14,10 @@ class InMemoryAuthorizationRepository:
     def command(self, name, args):
         yield
 
-    def validate_issue(self, args):
+    def validate_issue(self, auth, manifest, now):
         return None
 
-    def recheck(self, authorization, now):
+    def recheck(self, authorization, now, *, dispatch):
         pass
 
     def approve(self, approval, selected_option_id):
@@ -184,6 +184,8 @@ class InMemoryAuthorizationRepository:
     # -- ExecutionAuthorization -------------------------------------------
 
     def put_authorization(self, authorization: dict[str, Any]) -> None:
+        for key in {r["id"] for r in authorization.get("grant_refs", [])}:
+            self.consume_grant_budget(authorization["tenant_id"], key)
         self._authorizations[(authorization["tenant_id"], authorization["id"])] = copy.deepcopy(authorization)
 
     def get_authorization(self, tenant_id: str, authorization_id: str) -> dict[str, Any] | None:
@@ -283,7 +285,7 @@ class InMemoryAuthorizationRepository:
         row = self._grants.get((tenant_id, grant_id))
         return copy.deepcopy(row) if row is not None else None
 
-    def find_covering_grant(self, tenant_id: str, capability: str, now: str) -> dict[str, Any] | None:
+    def find_covering_grant(self, tenant_id: str, capability: str, now: str, **kwargs) -> dict[str, Any] | None:
         for (t, _gid), grant in self._grants.items():
             if t != tenant_id:
                 continue

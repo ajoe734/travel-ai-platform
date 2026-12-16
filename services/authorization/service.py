@@ -154,6 +154,10 @@ class AuthorizationService:
         self.repository = repository
         self._new_id = id_factory
 
+    @_command
+    def record_customer_consent(self, *, tenant_id: str, evidence_ref: str, now: str = "") -> dict:
+        return self.repository.record_consent(evidence_ref, now)
+
     # -- DecisionRequest lifecycle (SD §4) --------------------------------------
 
     @_command
@@ -510,8 +514,7 @@ class AuthorizationService:
                 raise cross_tenant_rejected("grant not found in this tenant")
             if grant.get("revoked") or is_at_or_before(grant["expiry"], now):
                 raise authorization_revoked(f"grant {ref['id']} is revoked or expired")
-            if grant.get("budget_remaining") is not None and grant["budget_remaining"] <= 0:
-                raise policy_approval_required(f"grant {ref['id']} has no budget remaining")
+
             covered_capabilities.update(grant.get("capabilities", []))
         if grant_refs:
             missing = [c for c in capabilities if c not in covered_capabilities]
@@ -542,6 +545,11 @@ class AuthorizationService:
             authorization["expiry"] = expiry
         schema_validation.validate("ExecutionAuthorization", authorization)
 
+        existing = self.repository.validate_issue(authorization, sorted_manifest, now)
+        if existing:
+            self._check_authorization_still_valid(tenant_id, existing, now)
+            return existing
+        schema_validation.validate("ExecutionAuthorization", authorization)
         # Budget is consumed only after everything else has already succeeded,
         # so a rejected request never burns a reusable grant's period budget. Dedupe by
         # grant id first: the same grant covering two different requested capabilities must
@@ -552,7 +560,9 @@ class AuthorizationService:
             if ref["id"] in consumed_grant_ids:
                 continue
             consumed_grant_ids.add(ref["id"])
-            self.repository.consume_grant_budget(tenant_id, ref["id"])
+            grant = self.repository.get_grant(tenant_id, ref["id"])
+            if grant.get("budget_remaining") is not None and grant["budget_remaining"] <= 0:
+                raise policy_approval_required("grant budget exhausted")
 
         self.repository.put_authorization(authorization)
         return authorization
@@ -569,6 +579,7 @@ class AuthorizationService:
         issued_at: str,
         now: str,
         expiry: str | None = None,
+        consent_refs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """Backlog ENG-03 acceptance / SD-A-10: skip the manual decision entirely
         when a reusable grant already covers every requested capability.
@@ -577,7 +588,7 @@ class AuthorizationService:
         grant_refs: list[dict[str, Any]] = []
         seen_grant_ids: set[str] = set()
         for capability in capabilities:
-            grant = self.repository.find_covering_grant(tenant_id, capability, now)
+            grant = self.repository.find_covering_grant(tenant_id, capability, now, work_id=work_id, root_business_key=root_business_key)
             if grant is None:
                 return None
             if grant["id"] not in seen_grant_ids:
@@ -590,6 +601,7 @@ class AuthorizationService:
             capabilities=capabilities,
             manifest=manifest,
             grant_refs=grant_refs,
+            consent_refs=consent_refs,
             issued_at=issued_at,
             now=now,
             expiry=expiry,
@@ -628,6 +640,7 @@ class AuthorizationService:
             if authorization is None:
                 raise cross_tenant_rejected("authorization not found in this tenant")
             self._check_authorization_still_valid(tenant_id, authorization, now)
+            self.repository.recheck(authorization, now, dispatch=False)
             if authorization["root_business_key"] != root_business_key:
                 raise authorization_scope_mismatch(
                     f"authorization {authorization_id} is bound to root_business_key "
@@ -674,6 +687,7 @@ class AuthorizationService:
             if authorization is None:
                 raise cross_tenant_rejected("authorization not found in this tenant")
             self._check_authorization_still_valid(tenant_id, authorization, now)
+            self.repository.recheck(authorization, now, dispatch=True)
 
     @_command
     def mark_dispatched(self, *, tenant_id: str, authorization_id: str, now: str) -> None:
@@ -692,6 +706,7 @@ class AuthorizationService:
             if authorization is None:
                 raise cross_tenant_rejected("authorization not found in this tenant")
             self._check_authorization_still_valid(tenant_id, authorization, now)
+            self.repository.recheck(authorization, now, dispatch=True)
             self.repository.mark_dispatched(tenant_id, authorization_id, now)
 
     @_command

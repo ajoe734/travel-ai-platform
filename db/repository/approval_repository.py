@@ -78,7 +78,7 @@ def create_decision_request(
         INSERT INTO decision_request
             (tenant_id, id, revision, work_id, decision_type, status, options,
              payload_hash, canonicalization_version, target_revision, expires_at, requested_role, display_payload)
-        VALUES (%s, %s, %s, %s, %s, 'PENDING', %s, %s, 'travel-canonical-json-v1', %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, 'PENDING', %s, %s, 'travel-canonical-json-v1', %s, %s, %s, %s)
         """,
         (
             tenant_id, decision_id, revision, work_id, decision_type, json.dumps(options),
