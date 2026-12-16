@@ -1,0 +1,169 @@
+"""只驗證 FV1-ACCEPT 的離線判讀。所有收據與外部範圍均為合成資料。"""
+import json
+import subprocess
+import sys
+
+import pytest
+
+from scripts import full_v1_evidence as evidence
+
+SHA = "a" * 40
+OTHER = "b" * 40
+
+
+def write(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+@pytest.fixture
+def sample(tmp_path):
+    matrix = evidence.read_matrix()
+    rows = []
+    for key, spec in matrix.items():
+        rows.append(dict(id=key, candidate_sha=SHA, case=f"tests/test_flow.py::test_flow[{key}]",
+                         entry="POST /example", environment="mock", data_source="fixture",
+                         expected=spec["expected"], observed=f"assertion {key} matched",
+                         status="passed", receipt="run.json"))
+    receipt = dict(candidate_sha=SHA, run_id="synthetic-1",
+                   log="\n".join(f"{r['case']} PASSED    [  1%]" for r in rows))
+    write(tmp_path / "run.json", receipt)
+    external = next(row for row in rows if row["id"] == "V1-AT-059")
+    external.update(environment="supplier_test", receipt="supplier.json")
+    write(tmp_path / "supplier.json",
+          dict(receipt, run_id="synthetic-2", environment="supplier_test",
+               account_scope="fixture-only", operations=["read", "write", "verify", "transfer"],
+               log=external["case"] + " PASSED [100%]"))
+    return rows, receipt
+
+
+def run(tmp_path, rows, sha=SHA):
+    manifest = tmp_path / "rows.json"
+    write(manifest, rows)
+    return subprocess.run([sys.executable, evidence.__file__, sha, str(manifest)],
+                          cwd=tmp_path, capture_output=True, text=True)
+
+
+def audit(tmp_path, rows):
+    return evidence.audit(rows, SHA, tmp_path, evidence.read_matrix())
+
+
+def test_same_version_reuse_without_modification(tmp_path, sample):
+    rows, _ = sample
+    before = (tmp_path / "run.json").read_bytes()
+    process = run(tmp_path, rows)
+    assert process.returncode == 0, process.stderr
+    result = json.loads(process.stdout)
+    assert result["complete"] and result["counts"]["passed"] == 60
+    assert not result["gaps"] and not result["errors"]
+    assert (tmp_path / "run.json").read_bytes() == before
+
+
+def test_sixty_claims_do_not_prove_coverage(tmp_path, sample):
+    rows, _ = sample
+    rows[-1] = rows[0].copy()
+    assert len(rows) == 60
+    process = run(tmp_path, rows)
+    assert process.returncode == 1
+    result = json.loads(process.stdout)
+    assert [(gap["id"], gap["issues"]) for gap in result["gaps"]] == [
+        ("V1-AT-001", ["duplicate_id"]), ("V1-AT-060", ["missing_id"])]
+    assert result["counts"]["passed"] == 58
+
+
+def test_unknown_and_duplicate_case(tmp_path, sample):
+    rows, _ = sample
+    rows.append({"id": "V1-AT-061"})
+    result = audit(tmp_path, rows)
+    assert not result["complete"] and result["errors"] == [{"row": 61, "unknown_id": "V1-AT-061"}]
+    rows[1]["case"] = rows[0]["case"]
+    assert [g["issues"] for g in audit(tmp_path, rows)["gaps"]] == [["duplicate_case"]] * 2
+
+
+def test_same_name_wrong_version(tmp_path, sample):
+    rows, receipt = sample
+    write(tmp_path / "old.json", dict(receipt, candidate_sha=OTHER))
+    rows[0]["receipt"] = "old.json"
+    rows[1]["candidate_sha"] = OTHER
+    rows[2]["case"] = rows[2]["case"].replace("test_flow.py", "test_other.py")
+    assert [g["issues"] for g in audit(tmp_path, rows)["gaps"]] == [
+        ["receipt_sha_mismatch"], ["candidate_sha_mismatch"], ["missing_result"]]
+
+
+def test_zero_exit_all_skipped(tmp_path, sample):
+    rows, receipt = sample
+    for row in rows:
+        row["receipt"] = "run.json"
+    receipt.update(exit_code=0, log=receipt["log"].replace("PASSED", "SKIPPED (no database)"))
+    write(tmp_path / "run.json", receipt)
+    result = audit(tmp_path, rows)
+    assert not result["complete"] and result["counts"]["skipped"] == 60
+    assert result["counts"]["passed"] == 0
+
+
+def test_distinct_gaps(tmp_path, sample):
+    rows, receipt = sample
+    receipt["log"] = receipt["log"].replace("PASSED", "FAILED", 1).replace("PASSED", "SKIPPED", 1)
+    write(tmp_path / "run.json", receipt)
+    rows[0]["status"] = "failed"
+    rows[1]["status"] = "skipped"
+    rows[2] = dict(id=rows[2]["id"], status="not_run")
+    rows[3] = dict(id=rows[3]["id"], status="external_pending")
+    assert audit(tmp_path, rows)["counts"] == dict(
+        passed=56, failed=1, skipped=1, not_run=1, external_pending=1)
+
+
+@pytest.mark.parametrize("field", ["case", "entry", "environment", "data_source", "expected",
+                                   "observed", "status", "receipt", "candidate_sha"])
+def test_missing_row_field(tmp_path, sample, field):
+    rows, _ = sample
+    rows[0][field] = " "
+    result = audit(tmp_path, rows)
+    assert not result["complete"] and field in result["gaps"][0]["issues"][0]
+
+
+@pytest.mark.parametrize("log", ["", "60 passed", "tests/test_flow.py::test_flow PASSED",
+                                 "tests/test_flow.py::test_flow[V1-AT-001] XPASS"])
+def test_file_or_summary_is_insufficient(tmp_path, sample, log):
+    rows, receipt = sample
+    write(tmp_path / "run.json", dict(receipt, log=log))
+    assert audit(tmp_path, rows)["counts"]["passed"] == 1
+
+
+def test_conflicting_results_and_wrong_expectation(tmp_path, sample):
+    rows, receipt = sample
+    receipt["log"] += "\n" + rows[0]["case"] + " ERROR"
+    write(tmp_path / "run.json", receipt)
+    rows[1]["expected"] = rows[2]["expected"]
+    assert [gap["issues"] for gap in audit(tmp_path, rows)["gaps"]] == [
+        ["ambiguous_result"], ["expected_mismatch"]]
+
+
+def test_mock_cannot_prove_real_channel(tmp_path, sample):
+    rows, _ = sample
+    row = next(r for r in rows if r["id"] == "V1-AT-059")
+    row.update(environment="mock", receipt="run.json")
+    assert audit(tmp_path, rows)["counts"]["external_pending"] == 1
+
+
+def test_empty_and_invalid_input(tmp_path):
+    assert audit(tmp_path, [])["counts"]["not_run"] == 60
+    assert run(tmp_path, [], "short").returncode == 2
+    assert run(tmp_path, {}).returncode == 2
+
+
+def test_read_actual_matrix_and_optional_ownership(tmp_path):
+    path = tmp_path / "matrix.md"
+    index = tmp_path / "index.json"
+    text = evidence.MATRIX.read_text(encoding="utf-8")
+    path.write_text(text.replace("V1-AT-060", "V1-AT-001"), encoding="utf-8")
+    with pytest.raises(ValueError):
+        evidence.read_matrix(path, index)
+    path.write_text(text, encoding="utf-8")
+    matrix = evidence.read_matrix(path, index)
+    owners = {k: dict(features=v["features"], tasks=["fixture"]) for k, v in matrix.items()}
+    write(index, {"acceptance": owners})
+    assert evidence.read_matrix(path, index)["V1-AT-020"]["tasks"] == ["fixture"]
+    owners["V1-AT-020"]["features"] = ["F01"]
+    write(index, {"acceptance": owners})
+    with pytest.raises(ValueError):
+        evidence.read_matrix(path, index)
