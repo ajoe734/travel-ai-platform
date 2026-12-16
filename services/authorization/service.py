@@ -1,7 +1,7 @@
 """AuthorizationService: the ENG-03 授權判定服務 and DecisionRequest API logic.
 
 Implements docs/sd/authorization-and-approval.md end to end on top of the
-in-memory repository: DecisionRequest create/propose-revision/approve/reject/
+transactional repository: DecisionRequest create/propose-revision/approve/reject/
 expire, canonical payload hashing (canonical_json.py), ApprovalRecord and
 ApprovalRevocation issuance, ExecutionAuthorization issuance from either a
 policy grant or an approval, AuthorizationUse consumption, and the
@@ -100,6 +100,14 @@ def _require_same_tenant_refs(tenant_id: str, refs: list[dict[str, Any]] | None,
 def _validate_scope_manifest_matches_payload(scope_manifest: list[dict[str, Any]], display_payload: dict[str, Any]) -> None:
     """SD §5/SD-A-05: the manifest a human approves must be the one the decision displayed,
     not whatever the caller happens to pass to approve_decision."""
+    displayed = display_payload["manifest_items"]
+    if displayed and isinstance(displayed[0], dict):
+        ids = [item["item_id"] for item in displayed]
+        if (ids != sorted(set(ids)) or
+                canonical_json.payload_hash(displayed) != canonical_json.payload_hash(scope_manifest)):
+            raise authorization_scope_mismatch("完整 manifest 與展示內容不同")
+        return
+    # ENG-03 舊測試向量只列 item_id。正式簽發另要求完整物件。
     allowed_items = set(display_payload.get("manifest_items", []))
     operation = display_payload.get("operation")
     seen_item_ids: set[str] = set()
@@ -123,25 +131,9 @@ def _validate_scope_manifest_matches_payload(scope_manifest: list[dict[str, Any]
             )
 
 
-# SD §5: "執行前核對 operation、resource、version、channel/account、amount/currency、用途及有效期均在該
-# item 內" — every one of these fields is a bound constraint of the approved scope_manifest item
-# (ENG-03 Round 1 fix, finding F2). Round 2's residual F2 fix: compare with scope_item.get(field)
-# rather than only checking fields the scope_item happens to declare, so an execution-time manifest
-# item cannot *add* a field (e.g. channel/amount) the approval never constrained in the first place.
-_SCOPE_BOUND_FIELDS = ("resource_ref", "resource_revision", "channel", "account", "purpose", "expires_at", "amount")
-
-
 def _manifest_item_within_scope(item: dict[str, Any], scope_item: dict[str, Any], now: str) -> bool:
-    if item["operation"] != scope_item["operation"]:
-        return False
-    if "expires_at" in scope_item and is_at_or_before(scope_item["expires_at"], now):
-        # The approved item itself has gone stale by execution time, independent of whether
-        # the execution-time manifest item's own expires_at field happens to match it.
-        return False
-    for field in _SCOPE_BOUND_FIELDS:
-        if item.get(field) != scope_item.get(field):
-            return False
-    return True
+    return (canonical_json.payload_hash(item) == canonical_json.payload_hash(scope_item)
+            and ("expires_at" not in item or not is_at_or_before(item["expires_at"], now)))
 
 
 class AuthorizationService:
