@@ -183,3 +183,70 @@ def test_consent_and_policy_limits(scenario):
     src.payload["manifest_items"][0]["amount"]["amount_minor_units"] = "80"
     with pytest.raises(AuthorizationError):
         src.svc.try_issue_policy_covered_authorization(**src.issue)
+
+
+def test_policy_reusable_for_two_works_only(scenario, work_factory):
+    src = scenario
+    p = src.payload
+    t = p["tenant_id"]
+    approve(src, grant=True)
+    original = None
+    for n in range(3):
+        work = ref(t, work_factory(t, src.evidence["case_id"]["id"]))
+        root = "refund:" + uid()
+        p.update(work_id=work, root_business_key=root)
+        src.issue.update(work_id=work, root_business_key=root)
+        src.evidence.update(target_hash=target_hash(p), readback_hash=target_hash(p), confirmation_nonce_id=uid())
+        consent(src)
+        result = src.svc.try_issue_policy_covered_authorization(**src.issue)
+        if n == 2:
+            assert result is None
+        else:
+            assert result["id"] != original
+            original = result["id"]
+            assert src.svc.try_issue_policy_covered_authorization(**src.issue)["id"] == original
+
+
+def test_group_requires_covered_child(scenario, conn):
+    src = scenario
+    p = src.payload
+    t, work = p["tenant_id"], p["work_id"]["id"]
+    consent(src)
+    approval = approve(src, grant=False)
+    auth = src.svc.issue_execution_authorization(**src.issue, approval_refs=[ref(t, approval)])
+    gate = dict(tenant_id=t, authorization_id=auth["id"], now=src.issue["now"])
+
+    def task(kind, snapshot, parent=None):
+        with db.tenant_transaction(conn, t):
+            result = execution_repository.create_execution_task(conn, tenant_id=t, task_id=uid(),
+                work_id=work, kind=kind, operation=p["operation"], parent_task_id=parent,
+                business_key=p["root_business_key"] if parent is None else "child:" + uid(),
+                request_hash=payload_hash(snapshot), request_snapshot=snapshot,
+                postcondition_version="v1", postcondition={})
+            return ref(t, result["id"])
+
+    root = task("GROUP", p)
+    src.svc.consume_authorization_use(**gate, root_task_id=root, root_business_key=p["root_business_key"],
+                                      request_hash=payload_hash(p), used_at=src.issue["now"])
+    with pytest.raises(AuthorizationError):
+        src.svc.mark_dispatched(**gate)
+    item = p["manifest_items"][0]
+    wrong = task("ACTION", dict(item, account="other"), root["id"])
+    with pytest.raises(AuthorizationError):
+        src.svc.mark_dispatched(**gate, child_task_id=wrong)
+    child = task("ACTION", item, root["id"])
+    src.svc.precheck_before_dispatch(**gate, child_task_id=child)
+    src.svc.mark_dispatched(**gate, child_task_id=child)
+    with pytest.raises(AuthorizationError):
+        src.svc.mark_dispatched(**gate, child_task_id=task("ACTION", item, root["id"]))
+
+
+def test_approval_time_window(scenario):
+    src = scenario
+    p = src.payload
+    consent(src)
+    approval = approve(src, grant=False)
+    args = dict(tenant_id=p["tenant_id"], approval_id=approval)
+    assert not src.svc.is_approval_effective(**args, at="2000-01-01T00:00:00Z")
+    assert not src.svc.is_approval_effective(**args, at=p["expires_at"])
+    assert src.svc.is_approval_effective(**args, at=datetime.now(timezone.utc).isoformat())

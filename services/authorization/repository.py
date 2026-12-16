@@ -233,7 +233,9 @@ class PostgresAuthorizationRepository:
             if grant and grant["payload"]["service_or_policy_version"] == p["service_or_policy_version"]:
                 candidates.append(grant)
         if len(candidates) == 1 and covers(candidates[0]["payload"], p, principal):
-            return candidates[0]
+            if candidates[0]["budget_remaining"] > 0 or self.get_idempotency(
+                    tenant, work_id["id"], "issue", root_business_key):
+                return candidates[0]
 
     def _current(self, work, root):
         row = self.conn.execute("""SELECT w.case_id,w.principal,w.revision,c.owner_revision
@@ -373,7 +375,26 @@ class PostgresAuthorizationRepository:
             require(row[3] is None and row[4] in (None, item_id))
         return item_id
 
-    def recheck(self, auth, now, *, dispatch):
+    def _child(self, auth, use, child):
+        row = self.conn.execute("""SELECT operation,request_snapshot,request_hash,authorization_use_id,
+                manifest_item_id,owner_revision FROM execution_task
+            WHERE tenant_id=%s AND id=%s AND parent_task_id=%s AND work_id=%s AND kind='ACTION'
+              AND status IN ('NEW','VALIDATING','READY','EXECUTING') FOR UPDATE""",
+            (self.tenant, child["id"], use["root_task_id"]["id"], auth["work_id"]["id"])).fetchone()
+        require(row and row[0] in auth["capabilities"] and payload_hash(row[1]) == row[2])
+        p, _, _ = self._current(auth["work_id"], auth["root_business_key"])
+        require(row[5] == p["owner_revision"] and row[2] in {payload_hash(i) for i in p["manifest_items"]})
+        item = row[1]["item_id"]
+        require(row[4] in (None, item) and (row[3] is None or str(row[3]) == use["id"]))
+        binding = self.get_idempotency(self.tenant, use["id"], "item", item)
+        if binding:
+            require(binding["result_ref"] == child and binding["request_hash"] == row[2])
+        else:
+            self.put_idempotency(self.tenant, use["id"], "item", item, row[2], child)
+        self.conn.execute("""UPDATE execution_task SET authorization_use_id=%s,manifest_item_id=%s
+            WHERE tenant_id=%s AND id=%s""", (use["id"], item, self.tenant, child["id"]))
+
+    def recheck(self, auth, now, *, dispatch, child=None):
         previous = self.get_idempotency(self.tenant, auth["work_id"]["id"], "issue", auth["root_business_key"])
         require(previous and previous["result_ref"]["id"] == auth["id"])
         self.validate_issue(auth, now)
@@ -381,7 +402,11 @@ class PostgresAuthorizationRepository:
         if dispatch:
             require(use)
         if use:
-            self._task(auth, use, bound=True)
+            item = self._task(auth, use, bound=True)
+            if dispatch:
+                require((item is None) == (child is not None))
+                if child is not None:
+                    self._child(auth, use, child)
 
     def put_authorization_use_if_absent(self, tenant, key, use):
         a = self.get_authorization(tenant, key)

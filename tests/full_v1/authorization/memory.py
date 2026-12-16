@@ -17,7 +17,7 @@ class InMemoryAuthorizationRepository:
     def validate_issue(self, auth, now):
         return None
 
-    def recheck(self, authorization, now, *, dispatch):
+    def recheck(self, authorization, now, *, dispatch, child=None):
         pass
 
     def approve(self, approval, selected_option_id):

@@ -665,40 +665,28 @@ class AuthorizationService:
             stored, _created = self.repository.put_authorization_use_if_absent(tenant_id, authorization_id, use)
             return stored
 
-    @_command
-    def precheck_before_dispatch(self, *, tenant_id: str, authorization_id: str, now: str) -> None:
-        """SD §6: "worker 發出前持有效 lease/fence，再確認沒有已生效的撤回及目標版衝突".
-
-        Call this immediately before the first (and every retried) external
-        call for a root task. Raises AuthorizationError and the caller must
-        not call out externally if it does.
-        """
+    def _dispatch(self, tenant_id, authorization_id, now, child_task_id, *, mark):
+        _require_same_tenant(tenant_id, child_task_id, "child_task_id")
         with self.repository.lock_for(tenant_id, authorization_id):
             authorization = self.repository.get_authorization(tenant_id, authorization_id)
             if authorization is None:
                 raise cross_tenant_rejected("authorization not found in this tenant")
             self._check_authorization_still_valid(tenant_id, authorization, now)
-            self.repository.recheck(authorization, now, dispatch=True)
+            self.repository.recheck(authorization, now, dispatch=True, child=child_task_id)
+            if mark:
+                self.repository.mark_dispatched(tenant_id, authorization_id, now)
 
     @_command
-    def mark_dispatched(self, *, tenant_id: str, authorization_id: str, now: str) -> None:
-        """Record that a worker actually sent the external call, under the same
-        root lock precheck_before_dispatch/revoke_approval use, so revoke can
-        tell whether it won the race against dispatch (SD §6).
+    def precheck_before_dispatch(self, *, tenant_id: str, authorization_id: str, now: str,
+                                 child_task_id: dict[str, Any] | None = None) -> None:
+        """每次送出前重查，GROUP 必須指定實際送出的子項。"""
+        self._dispatch(tenant_id, authorization_id, now, child_task_id, mark=False)
 
-        Rechecks validity under the same lock immediately before marking (finding F4):
-        precheck_before_dispatch and mark_dispatched are two separate calls around the
-        actual external call, so a revoke_approval that lands in between must still be
-        able to win — recording a dispatch the revoke already raced past would let a
-        just-revoked action go out anyway.
-        """
-        with self.repository.lock_for(tenant_id, authorization_id):
-            authorization = self.repository.get_authorization(tenant_id, authorization_id)
-            if authorization is None:
-                raise cross_tenant_rejected("authorization not found in this tenant")
-            self._check_authorization_still_valid(tenant_id, authorization, now)
-            self.repository.recheck(authorization, now, dispatch=True)
-            self.repository.mark_dispatched(tenant_id, authorization_id, now)
+    @_command
+    def mark_dispatched(self, *, tenant_id: str, authorization_id: str, now: str,
+                        child_task_id: dict[str, Any] | None = None) -> None:
+        """在撤回共用的交易鎖內重查並記錄 dispatch，已送出的動作需另查核結果。"""
+        self._dispatch(tenant_id, authorization_id, now, child_task_id, mark=True)
 
     @_command
     def is_approval_effective(self, *, tenant_id: str, approval_id: str, at: str) -> bool:
