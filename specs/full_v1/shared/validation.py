@@ -40,3 +40,17 @@ def notification_blocks_completion(condition, **scope):
     """只判斷單項通知是否阻擋完成，其他 Work 條件仍需各自核對。"""
     validate(condition, **scope)
     return condition["required_for_completion"] and condition["status"] != "DELIVERED"
+
+
+def check_operation_snapshot(proposed, current, *, tenant_id, environment):
+    """依執行層重建的完整當前快照比對，不接受舊版本或不同操作內容。"""
+    for record in (proposed, current):
+        validate(record, tenant_id=tenant_id, environment=environment)
+        if "ownership" not in record:
+            raise ValueError("OperationContext")
+        revision = record["ownership"]["owner_revision"]
+        for actor in (record["actor"], record["ownership"]["owner"]):
+            if actor.get("on_behalf_of_case_owner_revision", revision) != revision:
+                raise ValueError("owner_revision")
+    if proposed != current:
+        raise ValueError("stale or changed operation")

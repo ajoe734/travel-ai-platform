@@ -3,7 +3,9 @@ from uuid import UUID
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from specs.full_v1.shared.validation import SCHEMA, notification_blocks_completion, validate
+from specs.full_v1.shared.validation import (
+    SCHEMA, check_operation_snapshot, notification_blocks_completion, validate,
+)
 
 TENANT = str(UUID(int=1))
 BASE = dict(schema_version="1.0", tenant_id=TENANT)
@@ -80,3 +82,17 @@ class SharedTest(unittest.TestCase):
         self.reject(dict(item, status="CONFIRMED"), dict(confirmed, status="CANCELLED"),
                     dict(item, status="HELD", evidence=dict(EVIDENCE, evidence_type="SUPPLY_HELD")),
                     dict(confirmed, evidence=dict(confirmed["evidence"], payload_hash="bad")))
+
+    def test_operation_snapshot(self):
+        scope = dict(tenant_id=TENANT, environment="PRODUCTION")
+        check_operation_snapshot(OP, OP.copy(), **scope)
+        for change in (dict(ownership=dict(OWNER, owner_revision=2)),
+                       dict(source=dict(SOURCE, source_revision="etag-9")),
+                       dict(quote_revision=3), dict(demand_revision=4), dict(policy_version="p2"),
+                       dict(request_hash="b"*64), dict(business_key="booking:create:10"),
+                       dict(actor=dict(ACTOR, actor_id=ref(22)["id"]))):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "stale"):
+                check_operation_snapshot(OP, dict(OP, **change), **scope)
+        stale = dict(OP, actor=dict(ACTOR, on_behalf_of_case_owner_revision=0))
+        with self.assertRaisesRegex(ValueError, "owner_revision"):
+            check_operation_snapshot(stale, stale, **scope)
