@@ -1,4 +1,5 @@
 """交通、票券與供應商的合成來源。所有時間均含時區。"""
+
 from dataclasses import dataclass
 
 from ..types import Pending, SideEffect, Succeeded
@@ -7,11 +8,13 @@ from .operations import OperationMock, instant, positive, rejected
 
 
 class TransportMock(OperationMock):
-    def __init__(self, account: MockAccount, seats: dict[str, int | None],
-                 vehicles: dict[str, int | None]):
-        super().__init__(account, "DEPARTURE_SEAT_OR_VEHICLE",
-                         {"transport.reserve": ("departure", "kind", "quantity")},
-                         {"availability.read": ("seats", "vehicles")})
+    def __init__(self, account: MockAccount, seats: dict[str, int | None], vehicles: dict[str, int | None]):
+        super().__init__(
+            account,
+            "DEPARTURE_SEAT_OR_VEHICLE",
+            {"transport.reserve": ("departure", "kind", "quantity")},
+            {"availability.read": ("seats", "vehicles")},
+        )
         self._inventory = {"seats": dict(seats), "vehicles": dict(vehicles)}
 
     def availability(self, tenant_id, departure):
@@ -38,10 +41,15 @@ class TransportMock(OperationMock):
 
 class TicketMock(OperationMock):
     def __init__(self, account: MockAccount):
-        super().__init__(account, "TICKET_USE",
-                         {"ticket.issue": ("venue", "uses", "expires_at"),
-                          "ticket.redeem": ("ticket_id", "venue", "quantity")},
-                         {"ticket.read": ("venue", "remaining", "expires_at")})
+        super().__init__(
+            account,
+            "TICKET_USE",
+            {
+                "ticket.issue": ("venue", "uses", "expires_at"),
+                "ticket.redeem": ("ticket_id", "venue", "quantity"),
+            },
+            {"ticket.read": ("venue", "remaining", "expires_at")},
+        )
         self._tickets = {}
 
     def issue(self, tenant_id, key, venue, uses, expires_at, now, *, lost=False):
@@ -96,10 +104,13 @@ class Offer:
 
 class SupplierMock(OperationMock):
     def __init__(self, account: MockAccount, offers: dict[str, Offer]):
-        super().__init__(account, "SUPPLIER_CONFIRMATION",
-                         {"supplier.request": ("service", "expected_revision")},
-                         {"quote.read": ("amount_minor", "currency", "revision", "expires_at")},
-                         ("supplier.request",))
+        super().__init__(
+            account,
+            "SUPPLIER_CONFIRMATION",
+            {"supplier.request": ("service", "expected_revision")},
+            {"quote.read": ("amount_minor", "currency", "revision", "expires_at")},
+            ("supplier.request",),
+        )
         self._offers = dict(offers)
         self._requests = {}
 
@@ -128,8 +139,9 @@ class SupplierMock(OperationMock):
             if expected_revision != offer.revision:
                 return rejected("VERSION_CONFLICT", ref, now)
             self._requests[key] = (service, offer)
-            return Pending(ref, ref, "WAITING_SUPPLIER", (ref + ":contacted",), now,
-                           next_check_at=offer.expires_at)
+            return Pending(
+                ref, ref, "WAITING_SUPPLIER", (ref + ":contacted",), now, next_check_at=offer.expires_at
+            )
 
         return self._dispatch(tenant_id, "supplier.request", key, payload, now, apply, lost)
 
@@ -150,6 +162,7 @@ class SupplierMock(OperationMock):
             elif instant(now) >= instant(offer.expires_at) or self._offers[service] != offer:
                 result = rejected("REQUOTE_REQUIRED", ref, now)
             else:
-                result = Succeeded(ref, {"service": service, "offer": offer},
-                                   (ref + ":confirmed",), now, offer.revision)
+                result = Succeeded(
+                    ref, {"service": service, "offer": offer}, (ref + ":confirmed",), now, offer.revision
+                )
             self._source[index] = result

@@ -1,4 +1,5 @@
 """合成金流及訊息，無外部 I/O。"""
+
 from ..types import Pending, SideEffect, Succeeded
 from .account import MockAccount
 from .operations import OperationMock, positive, rejected
@@ -6,9 +7,15 @@ from .operations import OperationMock, positive, rejected
 
 class PaymentMock(OperationMock):
     def __init__(self, account: MockAccount):
-        super().__init__(account, "PAYMENT",
-                         {"payment.capture": ("order_id", "amount_minor", "currency", "route"),
-                          "refund.create": ("order_id", "payment_id", "amount_minor")}, {})
+        super().__init__(
+            account,
+            "PAYMENT",
+            {
+                "payment.capture": ("order_id", "amount_minor", "currency", "route"),
+                "refund.create": ("order_id", "payment_id", "amount_minor"),
+            },
+            {},
+        )
         self._payments = {}
 
     def capture(self, tenant_id, key, order_id, amount_minor, currency, route, now, *, lost=False):
@@ -45,11 +52,16 @@ class MessagingMock(OperationMock):
 
     def __init__(self, account: MockAccount, inbound: dict[tuple[str, str], str]):
         writes = {channel + ".send": ("recipient", "content") for channel in self.CHANNELS}
-        writes.update({channel + ".transfer": ("call_id", "destination")
-                       for channel in ("telephone", "web_voice")})
-        super().__init__(account, "COMMUNICATION", writes,
-                         {channel + ".read": ("content",) for channel in self.CHANNELS},
-                         tuple(writes))
+        writes.update(
+            {channel + ".transfer": ("call_id", "destination") for channel in ("telephone", "web_voice")}
+        )
+        super().__init__(
+            account,
+            "COMMUNICATION",
+            writes,
+            {channel + ".read": ("content",) for channel in self.CHANNELS},
+            tuple(writes),
+        )
         self._inbound = dict(inbound)
 
     def read(self, tenant_id, channel, message_id, now):
@@ -88,5 +100,6 @@ class MessagingMock(OperationMock):
             state = "TRANSFERRED" if operation.endswith(".transfer") else "DELIVERED"
             self._source[operation, key] = (
                 Succeeded(ref, state, (ref + ":" + state,), now)
-                if delivered else rejected("NOT_DELIVERED", ref, now)
+                if delivered
+                else rejected("NOT_DELIVERED", ref, now)
             )

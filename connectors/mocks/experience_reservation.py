@@ -6,9 +6,10 @@ same business key, and a resource-conflict failure mode. Must NOT be read
 as proof that any real experience platform has granted this tenant
 access.
 """
+
 from __future__ import annotations
 
-from .account import AccountMock, MockAccount
+from .account import AccountMock, MockAccount, serialized
 from ..idempotency import IdempotencyStore, request_hash
 from ..types import (
     AuthorizationState,
@@ -84,6 +85,7 @@ class ExperienceReservationMock(AccountMock):
         self._booked: dict[str, int] = {session_id: 0 for session_id in sessions}
         self._store = IdempotencyStore()
 
+    @serialized
     def query_availability(self, session_id: str) -> dict[str, int | str | None]:
         """Backs the declared `availability.read` capability (SD §9: 場次
         資源). Returns the fixed capacity and current booked count for a
@@ -95,6 +97,7 @@ class ExperienceReservationMock(AccountMock):
             "booked": self._booked.get(session_id, 0),
         }
 
+    @serialized
     def create_booking(
         self,
         tenant_id: str,
@@ -105,14 +108,19 @@ class ExperienceReservationMock(AccountMock):
     ) -> OperationResult:
         self._check_scope(tenant_id, business_key)
         self.ensure_capability("booking.create", SideEffect.WRITE)
+        self.ensure_capability("booking.lookup", SideEffect.READ)
         if type(party_size) is not int or party_size <= 0:
             raise ValueError(f"party_size must be a positive integer, got {party_size}")
         payload = {"session_id": session_id, "party_size": party_size}
         req_hash = request_hash(payload)
 
-        existing = self._store.get(tenant_id, self._account_id, self._environment, "booking.create", business_key)
+        existing = self._store.get(
+            tenant_id, self._account_id, self._environment, "booking.create", business_key
+        )
         if existing is not None:
-            record = self._store.reuse(tenant_id, self._account_id, self._environment, "booking.create", business_key, req_hash)
+            record = self._store.reuse(
+                tenant_id, self._account_id, self._environment, "booking.create", business_key, req_hash
+            )
             return record.result
 
         capacity = self._capacity.get(session_id)
@@ -120,13 +128,21 @@ class ExperienceReservationMock(AccountMock):
         if remaining is None or party_size > remaining:
             result: OperationResult = Failed(
                 code="CAPACITY_UNKNOWN" if remaining is None else "SESSION_CAPACITY_EXCEEDED",
-                message="需確認場次容量" if remaining is None else f"session '{session_id}' has {remaining} seats left, requested {party_size}",
+                message=(
+                    "需確認場次容量"
+                    if remaining is None
+                    else f"session '{session_id}' has {remaining} seats left, requested {party_size}"
+                ),
                 retryable=False,
                 side_effect_disposition=SideEffectDisposition.NOT_APPLIED,
-                evidence_refs=(f"experience-mock:capacity-check:{business_key}",),
+                evidence_refs=(
+                    f"experience-mock:capacity-check:{self._reference('booking.create', tenant_id, business_key)}",
+                ),
                 observed_at=now,
             )
-            external_reference = "exp-res-rejected-" + self._reference("booking.create", tenant_id, business_key)
+            external_reference = "exp-res-rejected-" + self._reference(
+                "booking.create", tenant_id, business_key
+            )
         else:
             self._booked[session_id] = self._booked.get(session_id, 0) + party_size
             external_reference = "exp-res-" + self._reference("booking.create", tenant_id, business_key)
@@ -138,14 +154,24 @@ class ExperienceReservationMock(AccountMock):
             )
 
         self._store.record_dispatch(
-            tenant_id, self._account_id, self._environment, "booking.create", business_key, req_hash, external_reference, result
+            tenant_id,
+            self._account_id,
+            self._environment,
+            "booking.create",
+            business_key,
+            req_hash,
+            external_reference,
+            result,
         )
         return result
 
+    @serialized
     def lookup_booking(self, tenant_id: str, business_key: str) -> OperationResult:
         self._check_scope(tenant_id, business_key)
         self.ensure_capability("booking.lookup", SideEffect.READ)
-        record = self._store.get(tenant_id, self._account_id, self._environment, "booking.create", business_key)
+        record = self._store.get(
+            tenant_id, self._account_id, self._environment, "booking.create", business_key
+        )
         if record is None:
             raise KeyError(business_key)
         return record.result

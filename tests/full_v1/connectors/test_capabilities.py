@@ -11,8 +11,14 @@ from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from connectors.mocks.pms_nightly import PmsNightlyMock
 from connectors.mocks.services import Offer, SupplierMock, TicketMock, TransportMock
 from connectors.types import (
-    AuthorizationState, MerchantConsentState, OperationalAvailability, SupportLevel,
-    Failed, Pending, Succeeded, Unknown,
+    AuthorizationState,
+    MerchantConsentState,
+    OperationalAvailability,
+    SupportLevel,
+    Failed,
+    Pending,
+    Succeeded,
+    Unknown,
 )
 
 NOW = "2026-12-01T00:00:00Z"
@@ -41,8 +47,10 @@ def test_nights_and_sessions_unknown_are_not_zero():
 def test_account_evidence_and_ota_reconciliation_isolation():
     with pytest.raises(ValueError):
         MockAccount("t", "a", NOW, environment="production")
-    mocks = [OtaDelayedPublicationMock(account=a) for a in (
-        A, MockAccount("t", "b", NOW), MockAccount("t", "a", NOW, environment="test"))]
+    mocks = [
+        OtaDelayedPublicationMock(account=a)
+        for a in (A, MockAccount("t", "b", NOW), MockAccount("t", "a", NOW, environment="test"))
+    ]
     results = [m.submit_publication("t", "k", "channel", "2", NOW, True) for m in mocks]
     assert len({r.reconciliation_token for r in results}) == 3
     with pytest.raises(ValueError):
@@ -54,12 +62,15 @@ def test_account_evidence_and_ota_reconciliation_isolation():
     assert mocks[1].reconcile("t", "k", results[1].reconciliation_token, NOW).status == "PENDING"
 
 
-@pytest.mark.parametrize("dimension", [
-    {"support": SupportLevel.UNSUPPORTED},
-    {"authorization": AuthorizationState.EXPIRED},
-    {"consent": MerchantConsentState.WITHDRAWN},
-    {"health": OperationalAvailability.DEGRADED},
-])
+@pytest.mark.parametrize(
+    "dimension",
+    [
+        {"support": SupportLevel.UNSUPPORTED},
+        {"authorization": AuthorizationState.EXPIRED},
+        {"consent": MerchantConsentState.WITHDRAWN},
+        {"health": OperationalAvailability.DEGRADED},
+    ],
+)
 def test_independent_gates_allow_read_only(dimension):
     m = TransportMock(A, {"d": 3}, {})
     m.configure("transport.reserve", **dimension)
@@ -119,7 +130,8 @@ def test_supplier_requires_current_price_and_explicit_confirmation():
     assert m.quote("t", "tour", END).code == "REQUOTE_REQUIRED"
     assert m.request("t", "expired", "tour", "2", END).code == "REQUOTE_REQUIRED"
     for key, accepted, time, expected in [
-        ("ok", True, NOW, "SUCCEEDED"), ("no", False, NOW, "SUPPLIER_DECLINED"),
+        ("ok", True, NOW, "SUCCEEDED"),
+        ("no", False, NOW, "SUPPLIER_DECLINED"),
         ("late", True, END, "REQUOTE_REQUIRED"),
     ]:
         pending = m.request("t", key, "tour", "2", NOW)
@@ -180,3 +192,39 @@ def test_voice_capabilities_and_receipts():
     m.receipt("t", "audio_message.send", "x", False, NOW)
     assert m.lookup("t", "audio_message.send", "x").code == "NOT_DELIVERED"
     assert isinstance(m.send(*args), Failed)
+
+
+def test_bound_booking_requires_lookup_and_protects_historical_evidence():
+    exp = ExperienceReservationMock({"s": 2}, account=A)
+    exp.configure("booking.lookup", authorization=AuthorizationState.EXPIRED)
+    args = ("t", "k", "s", 1, NOW)
+    with pytest.raises(CapabilityUnavailableError):
+        exp.create_booking(*args)
+    assert exp.query_availability("s")["booked"] == 0
+    exp.configure("booking.lookup", authorization=AuthorizationState.ACTIVE)
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda _: exp.create_booking(*args), range(10)))
+    assert exp.query_availability("s")["booked"] == 1
+    results[0].data["party_size"] = 100
+    assert exp.lookup_booking("t", "k").data["party_size"] == 1
+    assert exp.describe_capability("booking.create").verification.production_enabled is False
+
+
+def test_same_key_scoped_by_tenant_account_environment_and_operation():
+    mocks = [
+        TicketMock(a)
+        for a in (
+            A,
+            MockAccount("t", "b", NOW),
+            MockAccount("t", "a", NOW, environment="test"),
+            MockAccount("other", "a", NOW),
+        )
+    ]
+    issued = [m.issue(m.account.tenant_id, "k", "museum", 1, END, NOW) for m in mocks]
+    assert len({r.external_reference for r in issued}) == len(mocks)
+    for m in mocks[1:]:
+        result = m.redeem(m.account.tenant_id, "k", issued[0].external_reference, "museum", 1, NOW)
+        assert result.code == "INVALID_TICKET"
+    with pytest.raises(PermissionError):
+        mocks[0].lookup("other", "ticket.issue", "k")
+    assert mocks[0].redeem("t", "k", issued[0].external_reference, "museum", 1, NOW).status == "SUCCEEDED"

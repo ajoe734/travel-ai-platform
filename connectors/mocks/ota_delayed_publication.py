@@ -19,11 +19,12 @@ alone: two tenants are free to pick the same business_key independently,
 and one tenant's submission must never be visible to, or overwritten by,
 another tenant's call against this same mock instance.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .account import AccountMock, MockAccount
+from .account import AccountMock, MockAccount, serialized
 from ..idempotency import IdempotencyStore, request_hash
 from ..types import (
     AuthorizationState,
@@ -112,6 +113,7 @@ class OtaDelayedPublicationMock(AccountMock):
             return self.account.reference("publication.reconcile", business_key)
         return _reconciliation_token(tenant_id, business_key)
 
+    @serialized
     def submit_publication(
         self,
         tenant_id: str,
@@ -123,10 +125,13 @@ class OtaDelayedPublicationMock(AccountMock):
     ) -> OperationResult:
         self._check_scope(tenant_id, business_key)
         self.ensure_capability("publication.update", SideEffect.WRITE)
+        self.ensure_capability("publication.read", SideEffect.READ)
         payload = {"channel": channel, "service_version": service_version}
         req_hash = request_hash(payload)
 
-        existing = self._store.get(tenant_id, self._account_id, self._environment, "publication.update", business_key)
+        existing = self._store.get(
+            tenant_id, self._account_id, self._environment, "publication.update", business_key
+        )
         if existing is not None:
             record = self._store.reuse(
                 tenant_id, self._account_id, self._environment, "publication.update", business_key, req_hash
@@ -139,7 +144,10 @@ class OtaDelayedPublicationMock(AccountMock):
         # tenants (backlog ENG-04 F1 remediation).
         external_reference = "ota-pub-" + self._reference("publication.update", tenant_id, business_key)
         self._backend[(tenant_id, business_key)] = _BackendRecord(
-            external_reference=external_reference, status="SUBMITTED", channel=channel, service_version=service_version
+            external_reference=external_reference,
+            status="SUBMITTED",
+            channel=channel,
+            service_version=service_version,
         )
 
         if simulate_response_lost:
@@ -149,7 +157,7 @@ class OtaDelayedPublicationMock(AccountMock):
             result: OperationResult = Unknown(
                 reconciliation_token=self._token(tenant_id, business_key),
                 reason_code="RESPONSE_LOST",
-                dispatch_evidence_ref=f"ota-mock:dispatch-intent:{business_key}",
+                dispatch_evidence_ref=f"ota-mock:dispatch-intent:{external_reference}",
                 observed_at=now,
             )
         else:
@@ -162,10 +170,18 @@ class OtaDelayedPublicationMock(AccountMock):
             )
 
         self._store.record_dispatch(
-            tenant_id, self._account_id, self._environment, "publication.update", business_key, req_hash, external_reference, result
+            tenant_id,
+            self._account_id,
+            self._environment,
+            "publication.update",
+            business_key,
+            req_hash,
+            external_reference,
+            result,
         )
         return result
 
+    @serialized
     def advance_review(self, tenant_id: str, business_key: str, outcome: str) -> None:
         """Test/ops helper standing in for the channel's own review
         finishing -- the asynchronous equivalent of a webhook or scheduled
@@ -180,7 +196,10 @@ class OtaDelayedPublicationMock(AccountMock):
             raise KeyError(business_key)
         record.status = outcome
 
-    def reconcile(self, tenant_id: str, business_key: str, reconciliation_token: str, now: str) -> OperationResult:
+    @serialized
+    def reconcile(
+        self, tenant_id: str, business_key: str, reconciliation_token: str, now: str
+    ) -> OperationResult:
         """Looks up by the persisted tenant_id/business_key only -- never
         an arbitrary caller-supplied external URL/ID (SD §5.1). The
         caller-supplied reconciliation_token must match the one this mock
@@ -211,7 +230,7 @@ class OtaDelayedPublicationMock(AccountMock):
             return Unknown(
                 reconciliation_token=reconciliation_token,
                 reason_code="NOT_FOUND_RETRY",
-                dispatch_evidence_ref=f"ota-mock:lookup-miss:{business_key}",
+                dispatch_evidence_ref=f"ota-mock:lookup-miss:{expected_token}",
                 observed_at=now,
             )
 
@@ -241,5 +260,7 @@ class OtaDelayedPublicationMock(AccountMock):
                 observed_at=now,
             )
 
-        self._store.update_result(tenant_id, self._account_id, self._environment, "publication.update", business_key, result)
+        self._store.update_result(
+            tenant_id, self._account_id, self._environment, "publication.update", business_key, result
+        )
         return result
