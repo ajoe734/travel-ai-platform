@@ -1,0 +1,116 @@
+"""雙渠道收件判定。可信查詢由服務端注入，訊息不能提供身分證據或授權。"""
+from collections.abc import Callable
+from dataclasses import dataclass
+from threading import Lock
+from typing import Literal
+
+
+def _required(*values: str) -> None:
+    if any(not isinstance(value, str) or not value.strip() for value in values):
+        raise ValueError("識別不可空白")
+
+
+@dataclass(frozen=True)
+class Subject:
+    tenant_id: str
+    channel: str
+    subject_id: str
+
+    def __post_init__(self):
+        _required(self.tenant_id, self.channel, self.subject_id)
+
+
+@dataclass(frozen=True)
+class Message:
+    subject: Subject
+    source_event_id: str
+    conversation_id: str
+    display_name: str
+    text: str
+    case_id: str | None = None
+
+    def __post_init__(self):
+        _required(self.source_event_id, self.conversation_id)
+        if self.case_id is not None:
+            _required(self.case_id)
+
+
+@dataclass(frozen=True)
+class VerifiedLink:
+    """由上游查證且目前有效的渠道身分關聯。"""
+    subject: Subject
+    traveler_id: str
+    evidence_ref: str
+
+    def __post_init__(self):
+        _required(self.traveler_id, self.evidence_ref)
+
+
+@dataclass(frozen=True)
+class CaseView:
+    """既有服務依租戶、原案與旅客篩選後可見的引用。"""
+    tenant_id: str
+    case_id: str
+    traveler_id: str
+    order_ids: tuple[str, ...]
+    work_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Receipt:
+    outcome: Literal["CREATED", "DUPLICATE", "CONFLICT"]
+    continuation: CaseView | None = None
+
+
+class IdentityResolver:
+    """單一實例內序列化收件與拆分。查詢函式須為同步、本機、唯讀。"""
+
+    def __init__(
+        self,
+        verified_link: Callable[[Subject], VerifiedLink | None],
+        visible_case: Callable[[str, str, str], CaseView | None],
+    ):
+        self._verified_link = verified_link
+        self._visible_case = visible_case
+        self._events: dict[tuple[str, str, str], Message] = {}
+        self._revoked: set[tuple[Subject, str]] = set()
+        self._lock = Lock()
+
+    def _resolve(self, subject: Subject, case_id: str | None) -> CaseView | None:
+        if case_id is None:
+            return None
+        link = self._verified_link(subject)
+        if link is None or link.subject != subject or (subject, link.evidence_ref) in self._revoked:
+            return None
+        scope = (subject.tenant_id, case_id, link.traveler_id)
+        view = self._visible_case(*scope)
+        if view and (view.tenant_id, view.case_id, view.traveler_id) == scope:
+            return view
+        return None
+
+    def receive(self, message: Message) -> Receipt:
+        subject = message.subject
+        key = (subject.tenant_id, subject.channel, message.source_event_id)
+        with self._lock:
+            previous = self._events.get(key)
+            if previous is not None:
+                return Receipt("DUPLICATE" if previous == message else "CONFLICT")
+            view = self._resolve(subject, message.case_id)
+            self._events[key] = message
+            return Receipt("CREATED", view)
+
+    def split(self, link: VerifiedLink) -> None:
+        """撤回指定證據，保留原始訊息與其他獨立證據。"""
+        with self._lock:
+            self._revoked.add((link.subject, link.evidence_ref))
+
+    def current_view(self, subject: Subject, case_id: str) -> CaseView | None:
+        """讀取前重判，不沿用收件時的快照。"""
+        _required(case_id)
+        with self._lock:
+            return self._resolve(subject, case_id)
+
+    def history(self, subject: Subject) -> tuple[Message, ...]:
+        """供內部核對原渠道收件，禁止依旅客合併歷史。"""
+        with self._lock:
+            return tuple(event for event in self._events.values() if event.subject == subject)
