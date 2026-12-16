@@ -101,3 +101,94 @@ def test_j01_rejects(index, change, reason):
     trace[index].update(change)
     with pytest.raises(AssertionError, match=f"J-01 #{index + 1} {reason}"):
         assert_j01(trace)
+
+
+@pytest.mark.parametrize("index,change,reason", [
+    (1, dict(work="other"), "submit.work"),
+    (3, dict(channel="A"), "重複發送"),
+    (4, dict(key="ka"), "重複發送"),
+    (4, dict(channel="C"), "無寫入能力"),
+    (5, dict(evidence=" "), "verified.evidence"),
+    (9, dict(verified=2), "view.verified"),
+    (9, dict(total=3), "view.total"),
+    (10, dict(kind="send"), "預期 lookup"),
+    (10, dict(key="new"), "lookup.key"),
+    (11, dict(key="ka"), "verified.key"),
+    (11, dict(evidence=""), "verified.evidence"),
+    (12, dict(verified=1), "view.verified"),
+    (14, dict(verified=3), "view.verified"),
+    (14, dict(complete=True), "view.complete"),
+    (15, dict(future_only=False), "stop.future_only"),
+])
+def test_j11_rejects(index, change, reason):
+    trace = channels()
+    trace[index].update(change)
+    with pytest.raises(AssertionError, match=f"J-11 #{index + 1} {reason}"):
+        assert_j11(trace)
+
+
+@pytest.mark.parametrize("index,channel,status", [
+    (9, "A", "UNKNOWN"), (9, "B", "PENDING"), (9, "C", "UNKNOWN"),
+    (12, "A", "VERIFIED"), (12, "C", "VERIFIED"), (12, "B", "UNKNOWN"),
+    (14, "C", "VERIFIED"), (16, "A", "CANCELLED"),
+])
+def test_j11_rejects_wrong_channel_even_with_correct_count(index, channel, status):
+    trace = channels()
+    trace[index]["channels"][channel] = status
+    with pytest.raises(AssertionError, match=f"J-11 #{index + 1} view.channels"):
+        assert_j11(trace)
+
+
+@pytest.mark.parametrize("index,key", [(5, "kb"), (10, "replacement"), (17, "kb")])
+def test_j11_rejects_extra_send(index, key):
+    trace = channels()
+    trace.insert(index, event("send", channel="B", work="update", key=key))
+    with pytest.raises(AssertionError, match=f"J-11 #{index + 1} (預期|多餘事件)"):
+        assert_j11(trace)
+
+
+@pytest.mark.parametrize("index,change,reason", [
+    (3, dict(actor="Lin"), "接手人"),
+    (4, dict(state="OWNED"), "view.state"),
+    (5, dict(can_send=True), "view.can_send"),
+    (6, dict(request="r2"), "granted.request"),
+    (6, dict(actor="Chen"), "granted.actor"),
+    (8, dict(kind="granted"), "預期 conflict"),
+    (9, dict(owner="Chen"), "view.owner"),
+    (9, dict(draft=""), "view.draft"),
+    (9, dict(can_send=True), "view.can_send"),
+    (10, dict(key="k2"), "lookup.key"),
+    (11, dict(evidence=""), "verified.evidence"),
+    (13, dict(actor="Chen"), "handback.actor"),
+    (14, dict(request="r1"), "granted.request"),
+    (15, dict(version="v2"), "readback.version"),
+    (16, dict(base_version="v2"), "send.base_version"),
+    (16, dict(operation="old"), "舊操作重送"),
+    (16, dict(key="k1"), "舊操作重送"),
+])
+def test_j15_rejects(index, change, reason):
+    trace = takeover()
+    trace[index].update(change)
+    with pytest.raises(AssertionError, match=f"J-15 #{index + 1} {reason}"):
+        assert_j15(trace)
+
+
+@pytest.mark.parametrize("index,actor", [(7, "AI"), (10, "Chen"), (10, "Lin"), (15, "AI")])
+def test_j15_rejects_competing_or_replayed_send(index, actor):
+    trace = takeover()
+    trace.insert(index, event("send", actor=actor, operation="old", key="k1"))
+    with pytest.raises(AssertionError, match=f"J-15 #{index + 1} 預期"):
+        assert_j15(trace)
+
+
+@pytest.mark.parametrize("check,trace,index,missing", [
+    (assert_j01, shops, 5, "expired"),
+    (assert_j11, channels, 10, "lookup"),
+    (assert_j15, takeover, 6, "granted"),
+    (assert_j15, takeover, 15, "readback"),
+])
+def test_missing_transition(check, trace, index, missing):
+    observations = trace()
+    observations.pop(index)
+    with pytest.raises(AssertionError, match=f"#{index + 1} 預期 {missing}"):
+        check(observations)

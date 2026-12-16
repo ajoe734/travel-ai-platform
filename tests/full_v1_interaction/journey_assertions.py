@@ -42,7 +42,7 @@ class _Trace:
 
 
 def assert_j01(events: Events) -> None:
-    """A → B → A。兩次晚到的來源資料都不得改變可見資料或操作範圍。"""
+    """A → B → A。跨店與同店晚到的來源資料都不得改變可見資料或操作範圍。"""
     t = _Trace("J-01", events)
     first = t.expect("open", "shop", "request", "grant")
     a = first["shop"]
