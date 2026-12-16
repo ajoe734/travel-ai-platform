@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..base import Connector
+from .account import AccountMock, MockAccount
 from ..idempotency import IdempotencyStore, request_hash
 from ..types import (
     AuthorizationState,
@@ -101,11 +101,16 @@ def _reconciliation_token(tenant_id: str, business_key: str) -> str:
     return f"recon-{tenant_id}:{business_key}"
 
 
-class OtaDelayedPublicationMock(Connector):
-    def __init__(self) -> None:
-        super().__init__(_capabilities())
+class OtaDelayedPublicationMock(AccountMock):
+    def __init__(self, *, account: MockAccount | None = None) -> None:
+        super().__init__(_capabilities(), ACCOUNT_ID, account)
         self._backend: dict[tuple[str, str], _BackendRecord] = {}
         self._store = IdempotencyStore()
+
+    def _token(self, tenant_id, business_key):
+        if self.account:
+            return self.account.reference("publication.reconcile", business_key)
+        return _reconciliation_token(tenant_id, business_key)
 
     def submit_publication(
         self,
@@ -116,14 +121,15 @@ class OtaDelayedPublicationMock(Connector):
         now: str,
         simulate_response_lost: bool = False,
     ) -> OperationResult:
+        self._check_scope(tenant_id, business_key)
         self.ensure_capability("publication.update", SideEffect.WRITE)
         payload = {"channel": channel, "service_version": service_version}
         req_hash = request_hash(payload)
 
-        existing = self._store.get(tenant_id, ACCOUNT_ID, ENVIRONMENT, "publication.update", business_key)
+        existing = self._store.get(tenant_id, self._account_id, self._environment, "publication.update", business_key)
         if existing is not None:
             record = self._store.reuse(
-                tenant_id, ACCOUNT_ID, ENVIRONMENT, "publication.update", business_key, req_hash
+                tenant_id, self._account_id, self._environment, "publication.update", business_key, req_hash
             )
             return record.result
 
@@ -131,7 +137,7 @@ class OtaDelayedPublicationMock(Connector):
         # business_key, and this record -- and the external_reference
         # handed back for it -- must never be shared or overwritten across
         # tenants (backlog ENG-04 F1 remediation).
-        external_reference = f"ota-pub-{tenant_id}:{business_key}"
+        external_reference = "ota-pub-" + self._reference("publication.update", tenant_id, business_key)
         self._backend[(tenant_id, business_key)] = _BackendRecord(
             external_reference=external_reference, status="SUBMITTED", channel=channel, service_version=service_version
         )
@@ -141,7 +147,7 @@ class OtaDelayedPublicationMock(Connector):
             # this caller's transport to it was lost. SD §4: an ambiguous
             # transport failure must be UNKNOWN, never FAILED/NOT_APPLIED.
             result: OperationResult = Unknown(
-                reconciliation_token=_reconciliation_token(tenant_id, business_key),
+                reconciliation_token=self._token(tenant_id, business_key),
                 reason_code="RESPONSE_LOST",
                 dispatch_evidence_ref=f"ota-mock:dispatch-intent:{business_key}",
                 observed_at=now,
@@ -149,14 +155,14 @@ class OtaDelayedPublicationMock(Connector):
         else:
             result = Pending(
                 external_reference=external_reference,
-                reconciliation_token=_reconciliation_token(tenant_id, business_key),
+                reconciliation_token=self._token(tenant_id, business_key),
                 pending_reason="WAITING_CHANNEL_REVIEW",
                 evidence_refs=(f"ota-mock:submission:{external_reference}",),
                 observed_at=now,
             )
 
         self._store.record_dispatch(
-            tenant_id, ACCOUNT_ID, ENVIRONMENT, "publication.update", business_key, req_hash, external_reference, result
+            tenant_id, self._account_id, self._environment, "publication.update", business_key, req_hash, external_reference, result
         )
         return result
 
@@ -166,6 +172,7 @@ class OtaDelayedPublicationMock(Connector):
         check landing (SD §5/§7). outcome is 'LIVE_VERIFIED' or
         'REJECTED'. tenant_id is required so this never advances another
         tenant's submission under the same business_key."""
+        self._check_scope(tenant_id, business_key)
         if outcome not in ("LIVE_VERIFIED", "REJECTED"):
             raise ValueError(f"unknown review outcome: {outcome}")
         record = self._backend.get((tenant_id, business_key))
@@ -189,8 +196,9 @@ class OtaDelayedPublicationMock(Connector):
         be preserved as UNKNOWN for backoff-and-recheck, never surfaced as
         a crash, a release, or a redo.
         """
+        self._check_scope(tenant_id, business_key)
         self.ensure_capability("publication.read", SideEffect.READ)
-        expected_token = _reconciliation_token(tenant_id, business_key)
+        expected_token = self._token(tenant_id, business_key)
         if reconciliation_token != expected_token:
             raise ValueError(
                 f"reconciliation_token does not match the persisted tenant/business_key context for '{business_key}'"
@@ -233,5 +241,5 @@ class OtaDelayedPublicationMock(Connector):
                 observed_at=now,
             )
 
-        self._store.update_result(tenant_id, ACCOUNT_ID, ENVIRONMENT, "publication.update", business_key, result)
+        self._store.update_result(tenant_id, self._account_id, self._environment, "publication.update", business_key, result)
         return result
