@@ -60,7 +60,9 @@ def effective_scope(grants: Scope, selection: Scope) -> Scope:
 def resolve_resource(grants: Scope, selection: Scope, kind: ResourceKind, resource: Resource) -> str:
     """只解析由可信儲存層綁定範圍的資源。"""
     current = effective_scope(grants, selection)
+    if resource.scope != current:
+        raise authorization_stale("資源所屬範圍已失效")
     if (not isinstance(kind, ResourceKind) or resource.kind != kind
-            or not _identifier(resource.resource_id) or resource.location_id not in resource.scope.location_ids):
+            or not _identifier(resource.resource_id) or resource.location_id not in current.location_ids):
         raise authorization_scope_mismatch("資源範圍不符")
     return resource.resource_id
