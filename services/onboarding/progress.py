@@ -159,11 +159,17 @@ class Progress:
         allowed = _COMMON.union(*(_QUESTIONS[s] for s in self.services))
         if not self.work or not set(self.work) <= allowed:
             raise ValueError("工作不適用於目前服務")
+        if not isinstance(self.sources, tuple) or not all(isinstance(s, Source) for s in self.sources):
+            raise ValueError("來源序列格式錯誤")
+        if self.rehearsals and self.milestone != Milestone.REHEARSAL:
+            raise ValueError("演練紀錄與里程碑不符")
         for s in self.sources:
             if s.scope != self.scope or s.applies_to != self.applies_to:
                 raise ValueError("來源不適用於目前商家或工作範圍")
         _names(tuple(s.ref for s in self.sources))
         for pairs in (self.confirmations, self.selections):
+            if not isinstance(pairs, tuple) or any(not isinstance(pair, tuple) for pair in pairs):
+                raise ValueError("確認紀錄格式錯誤")
             _names(tuple(k for k, v in pairs))
             for k, v in pairs:
                 _text(k, v)
@@ -192,7 +198,7 @@ class Progress:
         return replace(self, rehearsals=(*self.rehearsals, scenario_ref))
 
     def add_source(self, source: Source) -> Progress:
-        """同一引用重讀時替換觀察，只解除涉及該來源新舊操作欄位的指定。"""
+        """同一引用重讀時替換觀察，只有責任來源集合改變才重問該欄位。"""
         sources = {s.ref: s for s in self.sources}
         old = sources.get(source.ref)
         if old == source:
@@ -201,7 +207,7 @@ class Progress:
             raise ValueError("不可用過期觀察覆寫來源")
         affected = set(source.operations)
         if old:
-            affected.update(old.operations)
+            affected.symmetric_difference_update(old.operations)
         sources[source.ref] = source
         return replace(self, sources=tuple(sources.values()),
                        selections=tuple(pair for pair in self.selections if pair[0] not in affected))
@@ -234,13 +240,23 @@ class Progress:
         for s in self.sources:
             if s.state in (ReadState.READ, ReadState.PARTIAL):
                 known.update(s.fields)
-        return tuple(k for k in self.work if (
-            self.operation_source(k) is None if k in _LIVE or self._candidates(k) else k not in known
-        ))
+        missing = []
+        for key in self.work:
+            if key in _LIVE or self._candidates(key):
+                if self.operation_source(key) is None:
+                    missing.append(key)
+            elif key not in known:
+                missing.append(key)
+        return tuple(missing)
 
     @property
     def faq_prepared(self) -> bool:
-        return "faq" in self.work and "faq" not in self.pending
+        return "faq" in self.work and "faq" not in self.pending and (
+            "faq" in dict(self.confirmations) or any(
+                "faq" in s.fields and s.state in (ReadState.READ, ReadState.PARTIAL)
+                for s in self.sources
+            )
+        )
 
     def snapshot(self) -> str:
         return json.dumps({"schema_version": 1, **asdict(self)}, ensure_ascii=False, sort_keys=True)
