@@ -23,6 +23,7 @@ front-end flag (SD §1, SD-A-01).
 from __future__ import annotations
 
 import uuid
+from functools import wraps
 from typing import Any, Callable
 
 from . import canonical_json, schema_validation
@@ -39,7 +40,7 @@ from .errors import (
     unverified_approval_rejected,
     version_conflict,
 )
-from .repository import InMemoryAuthorizationRepository
+from .repository import PostgresAuthorizationRepository
 from .temporal import is_at_or_before
 
 REQUIRED_CANONICAL_PAYLOAD_FIELDS = (
@@ -136,10 +137,18 @@ def _manifest_item_within_scope(item: dict[str, Any], scope_item: dict[str, Any]
             and ("expires_at" not in item or not is_at_or_before(item["expires_at"], now)))
 
 
+def _command(method):
+    @wraps(method)
+    def run(self, **kwargs):
+        with self.repository.command(method.__name__, kwargs):
+            return method(self, **kwargs)
+    return run
+
+
 class AuthorizationService:
     def __init__(
         self,
-        repository: InMemoryAuthorizationRepository,
+        repository: PostgresAuthorizationRepository,
         id_factory: Callable[[], str] = _default_id_factory,
     ) -> None:
         self.repository = repository
@@ -147,6 +156,7 @@ class AuthorizationService:
 
     # -- DecisionRequest lifecycle (SD §4) --------------------------------------
 
+    @_command
     def create_decision(
         self,
         *,
@@ -190,6 +200,7 @@ class AuthorizationService:
         nonce_id = self.repository.issue_nonce(tenant_id, decision["id"], 1, decision["payload_hash"])
         return decision, nonce_id
 
+    @_command
     def propose_revision(
         self,
         *,
@@ -242,6 +253,7 @@ class AuthorizationService:
         nonce_id = self.repository.issue_nonce(tenant_id, decision_id, new_revision, decision["payload_hash"])
         return decision, nonce_id
 
+    @_command
     def approve_decision(
         self,
         *,
@@ -269,6 +281,10 @@ class AuthorizationService:
                 "decision_id": decision_id,
                 "reviewed_revision": expected_revision,
                 "selected_option_id": selected_option_id,
+                "policy_version": policy_version,
+                "expires_at": expires_at,
+                "verified_actor_ref": verified_actor_ref,
+                "confirmation_evidence": confirmation_evidence,
                 "scope_manifest": sorted(scope_manifest, key=lambda item: item["item_id"]),
             }
         )
@@ -350,19 +366,19 @@ class AuthorizationService:
         if self.repository.consume_nonce(nonce_id) is None:
             raise unverified_approval_rejected("confirmation nonce was consumed by a concurrent request")
 
-        stored, created = self.repository.put_approval_if_absent(approval)
+        stored, created = self.repository.approve(approval, selected_option_id)
         if not created and stored["id"] != approval["id"]:
             # UNIQUE(tenant_id, decision_id, reviewed_revision): a concurrent approve under a
             # different Idempotency-Key already landed between our PENDING check and here.
             raise version_conflict(f"decision {decision_id} revision {expected_revision} was already approved")
 
         if created:
-            self.repository.update_decision_status(tenant_id, decision_id, expected_revision, "APPROVED", selected_option_id)
             self.repository.put_idempotency(
                 tenant_id, approved_by["actor_id"], "approve_decision", idempotency_key, request_hash, {"id": stored["id"]}
             )
         return stored
 
+    @_command
     def reject_decision(
         self,
         *,
@@ -423,6 +439,7 @@ class AuthorizationService:
         updated["reason"] = reason
         return updated
 
+    @_command
     def expire_decisions(self, *, tenant_id: str, now: str) -> list[dict[str, Any]]:
         expired = []
         for decision in self.repository.list_pending_decisions(tenant_id):
@@ -434,6 +451,7 @@ class AuthorizationService:
 
     # -- ExecutionAuthorization (SD §1/§5) ----------------------------------------
 
+    @_command
     def issue_execution_authorization(
         self,
         *,
@@ -539,6 +557,7 @@ class AuthorizationService:
         self.repository.put_authorization(authorization)
         return authorization
 
+    @_command
     def try_issue_policy_covered_authorization(
         self,
         *,
@@ -591,6 +610,7 @@ class AuthorizationService:
                     f"grant {ref['id']} backing this authorization is missing, revoked, or expired"
                 )
 
+    @_command
     def consume_authorization_use(
         self,
         *,
@@ -641,6 +661,7 @@ class AuthorizationService:
             stored, _created = self.repository.put_authorization_use_if_absent(tenant_id, authorization_id, use)
             return stored
 
+    @_command
     def precheck_before_dispatch(self, *, tenant_id: str, authorization_id: str, now: str) -> None:
         """SD §6: "worker 發出前持有效 lease/fence，再確認沒有已生效的撤回及目標版衝突".
 
@@ -654,6 +675,7 @@ class AuthorizationService:
                 raise cross_tenant_rejected("authorization not found in this tenant")
             self._check_authorization_still_valid(tenant_id, authorization, now)
 
+    @_command
     def mark_dispatched(self, *, tenant_id: str, authorization_id: str, now: str) -> None:
         """Record that a worker actually sent the external call, under the same
         root lock precheck_before_dispatch/revoke_approval use, so revoke can
@@ -672,11 +694,13 @@ class AuthorizationService:
             self._check_authorization_still_valid(tenant_id, authorization, now)
             self.repository.mark_dispatched(tenant_id, authorization_id, now)
 
+    @_command
     def is_approval_effective(self, *, tenant_id: str, approval_id: str, at: str) -> bool:
         return self.repository.is_approval_effective(tenant_id, approval_id, at)
 
     # -- ApprovalRevocation (SD §2/§6, ADR 0003) -----------------------------------
 
+    @_command
     def revoke_approval(
         self,
         *,

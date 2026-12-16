@@ -78,7 +78,7 @@ def create_decision_request(
         INSERT INTO decision_request
             (tenant_id, id, revision, work_id, decision_type, status, options,
              payload_hash, canonicalization_version, target_revision, expires_at, requested_role, display_payload)
-        VALUES (%s, %s, %s, %s, %s, 'PENDING', %s, %s, 'travel-canonical-json-v1', %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, 'PENDING', %s, %s, 'travel-canonical-json-v1', %s, %s, %s, %s, %s)
         """,
         (
             tenant_id, decision_id, revision, work_id, decision_type, json.dumps(options),
@@ -104,6 +104,7 @@ def approve_decision(
     approved_at: str,
     policy_version: str | None = None,
     expires_at: str | None = None,
+    confirmation_evidence: str | None = None,
 ) -> None:
     """Transition DecisionRequest PENDING -> APPROVED and write the immutable
     ApprovalRecord in one transaction (SD §4). A same-key/same-payload retry
@@ -112,6 +113,16 @@ def approve_decision(
     against the same (decision_id, reviewed_revision) fails on the DB's own
     UNIQUE constraint (SD-A-03/SD-A-04).
     """
+    decision = get_decision_request(conn, tenant_id=tenant_id, decision_id=decision_id)
+    if not decision or decision["revision"] != reviewed_revision:
+        raise VersionConflict("stale decision revision")
+    display = decision["display_payload"]
+    if display is not None and (
+        decision["payload_hash"] != payload_hash
+        or canonical_json.payload_hash(approved_payload) != payload_hash
+        or is_at_or_before(str(decision["expires_at"]), approved_at)
+    ):
+        raise VersionConflict("displayed payload changed or expired")
     row = conn.execute(
         """
         UPDATE decision_request
@@ -130,13 +141,13 @@ def approve_decision(
         INSERT INTO approval_record
             (tenant_id, id, decision_id, reviewed_revision, approved_by, verified_actor_ref,
              approved_payload, policy_version, canonicalization_version, payload_hash,
-             scope_manifest, approved_at, expires_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'travel-canonical-json-v1', %s, %s, %s, %s)
+             scope_manifest, approved_at, expires_at, confirmation_evidence)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'travel-canonical-json-v1', %s, %s, %s, %s, %s)
         """,
         (
             tenant_id, approval_id, decision_id, reviewed_revision, json.dumps(approved_by, default=str),
             verified_actor_ref, json.dumps(approved_payload, default=str), policy_version, payload_hash,
-            json.dumps(scope_manifest, default=str), approved_at, expires_at,
+            json.dumps(scope_manifest, default=str), approved_at, expires_at, confirmation_evidence,
         ),
     )
 
@@ -154,7 +165,10 @@ def approval_is_effective(
 ) -> bool:
     """Return the validity projection without ever mutating immutable approval data."""
     approval = get_approval_record(conn, tenant_id=tenant_id, approval_id=approval_id)
-    if approval is None:
+    if approval is None or not is_at_or_before(str(approval["approved_at"]), now):
+        return False
+    decision = get_decision_request(conn, tenant_id=tenant_id, decision_id=approval["decision_id"])
+    if not decision or decision["revision"] != approval["reviewed_revision"] or decision["status"] != "APPROVED":
         return False
     if approval["expires_at"] is not None and is_at_or_before(str(approval["expires_at"]), now):
         return False
@@ -214,6 +228,7 @@ def revoke_approval(
     since a second *distinct* revocation reason for the same approval is a
     legitimate append, not a duplicate).
     """
+    lock_authority(conn, tenant_id)
     conn.execute(
         """
         INSERT INTO approval_revocation (tenant_id, id, approval_id, revoked_by, reason, effective_at)
@@ -221,3 +236,8 @@ def revoke_approval(
         """,
         (tenant_id, revocation_id, approval_id, json.dumps(revoked_by, default=str), reason, effective_at),
     )
+
+def lock_authority(conn, tenant_id: str) -> None:
+    """不可變紀錄無 UPDATE 權限。用同一交易鎖排序簽發、消耗及撤回。"""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('authorization:' || %s::uuid::text, 0))",
+                 (tenant_id,))
