@@ -62,7 +62,7 @@
 
 ## 4. 我們應該自行開發的差異化核心
 
-這些才是本產品應投入工程資源的地方：
+以下列出可能需要自行實作的領域邏輯。第一版只交付 [完整系統規格](12-first-release-complete-system.md) 與 [驗收矩陣](14-full-v1-acceptance.md) 確認的範圍。第 9 項的跨產業產品化沿用 [08 延伸構想](08-capability-evolution.md) 的提案身分。
 
 1. **Travel Business Context Resolver**：理解旅遊商家的來源、方案、渠道、旅客條件、有效期間及差異；不重建商品主檔。
 2. **Guided Onboarding Playbook Engine**：依業態逐步問、讀取、連接、測試、確認授權、啟用能力；每步可暫停及恢復。
@@ -140,7 +140,7 @@
 - 同類 workflow、agent runtime、vector store、identity、observability 不存在無理由的多套並行。
 - 每個核心依賴有版本、owner、更新策略、security scan、backup／restore 及退出方案。
 - 新增自製基礎設施有 ADR 與量化理由。
-- 自製核心只聚焦旅遊業語境、企業證據、商業價值、Capability P&L 與產品演化。
+- 自製核心對應已確認的旅遊營運需求與驗收項目，產品演化提案另行評估。
 
 ## 10. 參考官方文件（採用前仍須重查）
 

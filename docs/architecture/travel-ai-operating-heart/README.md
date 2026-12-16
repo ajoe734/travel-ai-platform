@@ -11,6 +11,7 @@
 | [Google工具完整設計規格](../../ux/google-design-specification.md) | 單一工具輸入：23組畫面、16條旅程、示例、必要狀態與交付要求 |
 | [設計交付與審查](../../ux/google-design-review.md) | 實際Google成果映射與未完狀態；目前尚未產出 |
 | [第一版完整系統](12-first-release-complete-system.md) | 12組功能、全工作流程、來源與授權、經營與維運責任 |
+| [OSS 優先選型](15-oss-first-architecture.md) | 先查既有能力，再比較整合、採用、購買與自建。採用前須查證版本、授權、安全、維護狀態及運維成本，工作見 [OSS-01 與 OSS-02](../../collaboration/backlog.md#oss-01) |
 | [前一輪互動摘要](13-full-v1-uiux.md) | 歷史行為參考；其布局與視覺值不限制Google新設計 |
 | [驗收與交付](14-full-v1-acceptance.md) | 全部功能完成條件、案例、環境與證據分層 |
 | [設計決策](0001-design-basis.md) | 本次要求與舊稿差異、技術中立與原系統責任 |
@@ -34,8 +35,3 @@
 - [契約對照](09-contracts-and-event-catalog.md)、[完整驗收要求](10-roadmap-and-acceptance.md)、[代表情境](11-end-to-end-reference-scenarios.md)
 
 前一輪交付詳細系統設計與模擬原型；本輪新增供Google工具設計的文字規格。Google產出、設計審查及正式API、資料庫、電話、OTA、支付或生產環境均須有各自證據；實際驗證依交付紀錄。
-
-
-## OSS-First 是工程強制原則
-
-任何新增功能先盤點客戶既有系統與 repository，再比較官方 API、成熟 OSS、託管服務的總持有成本，最後才考慮自建。詳見 [15 OSS-First 架構原則與重用清單](15-oss-first-architecture.md)。本文件的 OSS 候選不等於已核准生產依賴；採用前須驗證 release、license、security、維護狀態與運維成本。

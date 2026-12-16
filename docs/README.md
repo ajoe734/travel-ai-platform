@@ -6,6 +6,7 @@
 - [設計交付與審查表](ux/google-design-review.md)：需求映射及未完成狀態。
 - [產品與工作規格](architecture/travel-ai-operating-heart/12-first-release-complete-system.md)
 - [業務驗收與歷次交付](architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)
+- [OSS 優先選型與重用原則](architecture/travel-ai-operating-heart/15-oss-first-architecture.md)，工程交付見 [OSS-01 與 OSS-02](collaboration/backlog.md#oss-01)
 
 從[目前決策](project/current-decisions.md)開始，再閱讀原始規格與本次 SD 補充。開發執行方式見 [HerdR 交接](collaboration/herdr-handoff.md)。
 

@@ -1,18 +1,17 @@
 # HerdR 開發交接
 
-更新：2026-11-22。目標是讓開發代理依同一份可追溯基線工作，不再從零產生另一套同名規格。
+2026-12-16 依 Full V1 更新。開發從 dev 與現有交付接續。
 
 ## 開始工作
 
 在已具備 repository 存取權限的開發環境執行：
 
 ```bash
-git clone https://github.com/ajoe734/travel-ai-platform.git
+git clone --branch dev https://github.com/ajoe734/travel-ai-platform.git
 cd travel-ai-platform
-python3 scripts/validate_repository.py
 ```
 
-此階段是文件與靜態原型，不需要金鑰、資料庫或支付帳號。檢查腳本使用 Python 標準函式庫；有 Node.js 時會加做原型 JavaScript 語法檢查。後端建立後，再由對應任務引入依賴與鎖定檔。
+先看同一提交的 [Repository validation](../../.github/workflows/repository-validation.yml) 與已合併內容。文件檢查、模擬流程及外部服務驗證提供的證據不同，按本次變更補足缺口。
 
 ## 必讀順序
 
@@ -24,11 +23,14 @@ python3 scripts/validate_repository.py
 6. [開發任務](backlog.md)：先後依賴及完成條件。
 7. [原型檢查](../verification/prototype-audit.md)：已有互動及仍待實作部分。
 
-## 可直接交給開發代理的任務敘述
+## 從現有交付接續
 
-> 請在 travel-ai-platform 專案接續工作。先完整閱讀 AGENTS.md、docs/project/current-decisions.md、docs/provenance/README.md、docs/sd/README.md 與 docs/collaboration/backlog.md。從 ENG-01 開始，沿用 SA 的 Case、Complaint、ExecutionTask 語意，與新增 Work 對齊；不要把未取得的舊工程附件當成已存在，也不要重建同名檔案後宣稱是原版。每項工作建立分支，交付可執行內容、對應契約、必要測試與實際執行結果。先使用 mock adapter，對外帳號、供應商寫入或支付不在這項任務的授權範圍。完成第一個驗收流程後提交 PR，說明變更、測試、未實作事項與下一項依賴。
+1. 依 [AOH-01](backlog.md#aoh-01) 對照 Full V1、已合併的 ENG 契約與實作。保留 Case、Complaint、Work 和 ExecutionTask 的分工。查明缺口再拆分任務，避免重做已交付內容。
+2. 開發前依 [OSS-01／02](backlog.md#oss-01) 查現有元件和可重用方案。新功能 PR 記錄採用理由、授權、維護成本與替換策略。自建通用基礎設施需有核准的 ADR。
+3. 介面工作使用 [Google 設計規格](../ux/google-design-specification.md) 與 [輸出審查表](../ux/google-design-review.md)。既有 HTML 僅供行為參考。
+4. 將結果連到 [驗收矩陣](../architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)。先用 mock 驗證可獨立完成的流程。外部帳號、供應商寫入與支付須另有授權。
 
-## 工作分配
+## 原 ENG 分工與依賴對照
 
 | 分工 | 可獨立處理 | 依賴 |
 |---|---|---|
@@ -61,7 +63,7 @@ python3 -m http.server 8000 --bind 127.0.0.1
 
 在瀏覽器開啟 `http://127.0.0.1:8000/prototypes/merchant-assistant/ux-v2.1/`。UX 2.0 原版保留在 `ux-v2/`；UX 1.0 保留在 `ux-v1/`。所有資料與執行均為原型模擬，沒有連接正式交易系統。
 
-## 第一個工程里程碑
+## 原 ENG 首個里程碑的驗收範圍
 
 完成 ENG-01 至 ENG-05 後，應可在本地啟動一條「建立接單案件與工作 → 取得資料 → 形成正式報價 → 判定授權 → mock 預訂 → 外部結果查核 → 保存完成證據」流程。還須通過逾時後不重複訂位、跨租戶拒絕、授權過期與重複 webhook 的反例。這是第一個可運行里程碑，不以文件數量或模型回答完整度判定完成。
 
