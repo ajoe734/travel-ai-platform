@@ -18,6 +18,7 @@
 - [完整產品與工作規格](docs/architecture/travel-ai-operating-heart/12-first-release-complete-system.md)
 - [完整第一版驗收與歷次交付](docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)
 - [OSS 優先選型與重用原則](docs/architecture/travel-ai-operating-heart/15-oss-first-architecture.md)，工程交付見 [OSS-01 與 OSS-02](docs/collaboration/backlog.md#oss-01)
+- [完整第一版 OSS 選用與整合規格](docs/architecture/travel-ai-operating-heart/16-oss-adoption-and-integration.md)：現有程式證據、重用分工與接續工程
 - [完整文件索引](docs/README.md)、[開發任務](docs/collaboration/backlog.md)、[AGENTS.md](AGENTS.md)
 
 ## 歷史與行為參考

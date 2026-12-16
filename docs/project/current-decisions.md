@@ -15,7 +15,7 @@
 3. [第一版完整系統](../architecture/travel-ai-operating-heart/12-first-release-complete-system.md)：產品能力與完成責任。
 4. [業務驗收與歷次交付](../architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)：60項正式情境、證據與實際狀態。
 5. [規格先行決策](../adr/0005-specification-first-google-design.md)、[產品設計決策](../architecture/travel-ai-operating-heart/0001-design-basis.md)：最新要求、相容與取捨。
-6. [OSS 優先選型與重用原則](../architecture/travel-ai-operating-heart/15-oss-first-architecture.md) 規定如何選擇技術。先盤點既有能力，再評估整合、採用或購買。自建通用基礎設施須有 ADR。候選清單不代表已核准採用，也不擴大產品範圍。
+6. [OSS 優先選型與重用原則](../architecture/travel-ai-operating-heart/15-oss-first-architecture.md) 規定如何選擇技術。先盤點既有能力，再評估整合、採用或購買。自建通用基礎設施須有 ADR。候選清單不代表已核准採用，也不擴大產品範圍。具體分工見 [OSS 選用與整合](../architecture/travel-ai-operating-heart/16-oss-adoption-and-integration.md)；[ADR 0007](../adr/0007-oss-reuse-boundaries.md) 提出以逐項證據取代任意總分門檻，沿用既有清冊及業務程式。
 
 業務規則、資料來源責任、授權、結果語意及完整範圍保持；視覺、布局、導航、頁面組合與元件交由Google工具提出。四個領域是任務分組，UI-01～23是需求索引，不是指定頁數。[前一輪互動摘要](../architecture/travel-ai-operating-heart/13-full-v1-uiux.md)及既有原型為參考，其色碼、欄寬和布局不作為定稿。
 
