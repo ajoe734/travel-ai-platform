@@ -14,7 +14,7 @@ from .errors import (actor_role_mismatch, authorization_scope_mismatch, authoriz
 from .temporal import parse_timestamp, is_at_or_before
 from . import schema_validation
 from .errors import policy_approval_required, unverified_approval_rejected
-from .policy import Authority, covers, validate_evidence, require, target_hash
+from .policy import Authority, covers, validate_evidence, require, target_hash, validate_display
 
 
 def __getattr__(name):
@@ -79,7 +79,6 @@ class PostgresAuthorizationRepository:
     get_decision_latest = get_decision_revision
 
     def put_decision(self, d):
-        from .policy import validate_display
         validate_display(d)
         approvals.create_decision_request(
             self.conn, tenant_id=self.tenant, decision_id=d["id"], work_id=d["work_id"]["id"],
@@ -149,6 +148,13 @@ class PostgresAuthorizationRepository:
                 or approval.get("policy_version", p["service_or_policy_version"]) != p["service_or_policy_version"]
                 or parse_timestamp(approval.get("expires_at", p["expires_at"])) > parse_timestamp(p["expires_at"])):
             raise authorization_scope_mismatch("批准選項、角色、版本或期限不符")
+        if is_at_or_before(approval.get("expires_at", p["expires_at"]), approval["approved_at"]):
+            raise authorization_stale("批准已過期")
+        if d["decision_type"] != "AUTHORITY_GRANT":
+            current = self.authority.current(self.tenant, d["work_id"]["id"], p["root_business_key"])
+            require(payload_hash(current) == d["payload_hash"])
+        self.put_idempotency(self.tenant, key, "verified", str(d["revision"]), d["payload_hash"],
+                             {"id": approval["id"]})
         approval.setdefault("expires_at", p["expires_at"])
         approval.setdefault("policy_version", p["service_or_policy_version"])
         approvals.approve_decision(self.conn, approval_id=approval["id"], decision_id=key,
@@ -193,7 +199,9 @@ class PostgresAuthorizationRepository:
             return None
         d = self.get_decision_latest(self.tenant, a["decision_id"]["id"])
         p = a["approved_payload"]
-        if ((d["decision_type"] == "AUTHORITY_GRANT") != grant
+        proof = self.get_idempotency(self.tenant, d["id"], "verified", str(d["revision"]))
+        if (not proof or proof["result_ref"]["id"] != key or proof["request_hash"] != d["payload_hash"]
+                or (d["decision_type"] == "AUTHORITY_GRANT") != grant
                 or not p.get("root_business_key") or not a.get("expires_at")
                 or a["approved_by"]["actor_kind"] != "EMPLOYEE"
                 or d["selected_option_id"] != p.get("approval_option_id")
@@ -245,9 +253,11 @@ class PostgresAuthorizationRepository:
         evidence = self.authority.confirmation(self.tenant, evidence_ref)
         if not evidence or evidence.get("tenant_id") != self.tenant or evidence.get("evidence_ref") != evidence_ref:
             raise unverified_approval_rejected("查無可信確認")
-        consent = {k: evidence[k] for k in ("tenant_id", "case_id", "subject", "target_type", "target_id",
-            "target_revision", "target_hash", "purpose", "confirmation_nonce_id", "evidence_ref",
-            "issued_at", "expires_at")}
+        fields = ("tenant_id", "case_id", "subject", "target_type", "target_id", "target_revision",
+                  "target_hash", "purpose", "confirmation_nonce_id", "evidence_ref", "issued_at", "expires_at")
+        if not all(evidence.get(k) for k in fields):
+            raise unverified_approval_rejected("確認證據不完整")
+        consent = {k: evidence[k] for k in fields}
         consent["id"] = str(uuid4())
         validate_evidence(evidence, consent, now)
         require(consent["case_id"]["tenant_id"] == self.tenant)
@@ -260,12 +270,12 @@ class PostgresAuthorizationRepository:
              %(evidence_ref)s,%(issued_at)s,%(expires_at)s)
             ON CONFLICT (tenant_id,confirmation_nonce_id) DO NOTHING""",
             dict(consent, case_id=consent["case_id"]["id"], subject=Jsonb(consent["subject"])))
-        row = self.conn.execute("""SELECT id,evidence_ref,target_hash FROM customer_consent
+        row = self.conn.execute("""SELECT to_jsonb(c)-'created_at' FROM customer_consent c
             WHERE tenant_id=%s AND confirmation_nonce_id=%s""",
             (self.tenant, consent["confirmation_nonce_id"])).fetchone()
-        require(row[1:] == (evidence_ref, consent["target_hash"]))
-        consent["id"] = str(row[0])
-        return consent
+        stored = wire(row[0], "case_id")
+        validate_evidence(evidence, stored, now)
+        return stored
 
     def _consent(self, p, case, now):
         refs = p["required_consent_refs"]
@@ -283,7 +293,7 @@ class PostgresAuthorizationRepository:
             evidence = self.authority.confirmation(self.tenant, c["evidence_ref"])
             validate_evidence(evidence, c, now)
 
-    def validate_issue(self, auth, manifest, now):
+    def validate_issue(self, auth, now):
         work, root = auth["work_id"], auth["root_business_key"]
         p, case, principal = self._current(work, root)
         items = p["manifest_items"]
@@ -305,7 +315,7 @@ class PostgresAuthorizationRepository:
         require(auth.get("consent_refs", []) == p["required_consent_refs"])
         self._consent(p, case, now)
         for r in auth.get("approval_refs", []):
-            require(self._basis(r["id"], now, grant=False) == p)
+            require(payload_hash(self._basis(r["id"], now, grant=False)) == payload_hash(p))
         if auth.get("grant_refs"):
             grant = self.find_covering_grant(self.tenant, p["operation"], now, work_id=work, root_business_key=root)
             if not grant or auth["grant_refs"] != [ref(self.tenant, grant["id"])]:
@@ -316,6 +326,9 @@ class PostgresAuthorizationRepository:
         if previous:
             require(previous["request_hash"] == payload_hash(p))
             stored = self.get_authorization(self.tenant, previous["result_ref"]["id"])
+            if stored.get("expiry") or auth.get("expiry"):
+                require(stored.get("expiry") and auth.get("expiry")
+                        and parse_timestamp(stored["expiry"]) == parse_timestamp(auth["expiry"]))
             require(all(stored.get(k) == auth.get(k) for k in (
                 "approval_refs", "grant_refs", "consent_refs", "manifest_hash", "capabilities")))
             return stored
@@ -363,7 +376,7 @@ class PostgresAuthorizationRepository:
     def recheck(self, auth, now, *, dispatch):
         previous = self.get_idempotency(self.tenant, auth["work_id"]["id"], "issue", auth["root_business_key"])
         require(previous and previous["result_ref"]["id"] == auth["id"])
-        self.validate_issue(auth, None, now)
+        self.validate_issue(auth, now)
         use = self.get_authorization_use(self.tenant, auth["id"])
         if dispatch:
             require(use)

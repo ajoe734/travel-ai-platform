@@ -505,6 +505,7 @@ class AuthorizationService:
         # SD §1/§5: a single reusable grant may cover one capability while a sibling grant_ref
         # covers another; coverage is the union across every referenced grant, not a demand that
         # any one grant alone list every requested capability (finding F6).
+        grants = {}
         covered_capabilities: set[str] = set()
         for ref in grant_refs or []:
             if ref["tenant_id"] != tenant_id:
@@ -515,6 +516,7 @@ class AuthorizationService:
             if grant.get("revoked") or is_at_or_before(grant["expiry"], now):
                 raise authorization_revoked(f"grant {ref['id']} is revoked or expired")
 
+            grants[ref["id"]] = grant
             covered_capabilities.update(grant.get("capabilities", []))
         if grant_refs:
             missing = [c for c in capabilities if c not in covered_capabilities]
@@ -543,24 +545,13 @@ class AuthorizationService:
             authorization["policy_versions"] = policy_versions
         if expiry:
             authorization["expiry"] = expiry
-        schema_validation.validate("ExecutionAuthorization", authorization)
-
-        existing = self.repository.validate_issue(authorization, sorted_manifest, now)
+        existing = self.repository.validate_issue(authorization, now)
         if existing:
             self._check_authorization_still_valid(tenant_id, existing, now)
             return existing
         schema_validation.validate("ExecutionAuthorization", authorization)
-        # Budget is consumed only after everything else has already succeeded,
-        # so a rejected request never burns a reusable grant's period budget. Dedupe by
-        # grant id first: the same grant covering two different requested capabilities must
-        # only be charged once per authorization, not once per capability it happens to cover
-        # (finding F6).
-        consumed_grant_ids: set[str] = set()
-        for ref in grant_refs or []:
-            if ref["id"] in consumed_grant_ids:
-                continue
-            consumed_grant_ids.add(ref["id"])
-            grant = self.repository.get_grant(tenant_id, ref["id"])
+        # PostgreSQL 在相同交易鎖內依持久授權數計算用量，重送不重扣。
+        for grant in grants.values():
             if grant.get("budget_remaining") is not None and grant["budget_remaining"] <= 0:
                 raise policy_approval_required("grant budget exhausted")
 

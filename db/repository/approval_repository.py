@@ -165,10 +165,13 @@ def approval_is_effective(
 ) -> bool:
     """Return the validity projection without ever mutating immutable approval data."""
     approval = get_approval_record(conn, tenant_id=tenant_id, approval_id=approval_id)
-    if approval is None or not is_at_or_before(str(approval["approved_at"]), now):
+    if approval is None:
         return False
     decision = get_decision_request(conn, tenant_id=tenant_id, decision_id=approval["decision_id"])
     if not decision or decision["revision"] != approval["reviewed_revision"] or decision["status"] != "APPROVED":
+        return False
+    # 既有無展示內容的歷史刊登資料只提供截止時間投影。
+    if decision["display_payload"] is not None and not is_at_or_before(str(approval["approved_at"]), now):
         return False
     if approval["expires_at"] is not None and is_at_or_before(str(approval["expires_at"]), now):
         return False

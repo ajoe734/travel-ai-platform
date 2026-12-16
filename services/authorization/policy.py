@@ -4,7 +4,7 @@ from typing import Protocol
 from .canonical_json import payload_hash
 from .errors import (authorization_scope_mismatch, authorization_stale,
                      unverified_approval_rejected)
-from .temporal import is_at_or_before
+from .temporal import is_at_or_before, parse_timestamp
 
 
 class Authority(Protocol):
@@ -54,7 +54,9 @@ def validate_evidence(evidence, consent, now):
         and evidence.get("subject", {}).get("actor_kind") == "CUSTOMER"
         and all(evidence.get(k) == consent[k] for k in (
             "tenant_id", "case_id", "subject", "target_type", "target_id", "target_revision",
-            "target_hash", "purpose", "confirmation_nonce_id", "issued_at", "expires_at"))
+            "target_hash", "purpose", "confirmation_nonce_id"))
+        and all(evidence.get(k) and parse_timestamp(evidence[k]) == parse_timestamp(consent[k])
+                for k in ("issued_at", "expires_at"))
         and evidence.get("confirmation_nonce_id") and evidence.get("evidence_ref") == consent["evidence_ref"]
         and (evidence["method"] != "VOICE_CONFIRMATION" or (
             evidence.get("readback_hash") == consent["target_hash"] and evidence.get("utterance_ref")))
@@ -74,6 +76,9 @@ def covers(policy, payload, principal):
     total = 0
     for item in payload["manifest_items"]:
         if any(item.get(k) != limit.get(k) for k in ("operation", "purpose", "channel", "account")):
+            return False
+        if policy.get("resource_scope") != "TENANT_TARGET_TYPE" and any(
+                item.get(k) != limit.get(k) for k in ("resource_ref", "resource_revision")):
             return False
         if ("amount" in item) != ("amount" in limit):
             return False

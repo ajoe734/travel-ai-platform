@@ -14,7 +14,7 @@ class InMemoryAuthorizationRepository:
     def command(self, name, args):
         yield
 
-    def validate_issue(self, auth, manifest, now):
+    def validate_issue(self, auth, now):
         return None
 
     def recheck(self, authorization, now, *, dispatch):
