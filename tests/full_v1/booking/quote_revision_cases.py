@@ -37,6 +37,7 @@ class Case:
     # 僅描述原接受能否再用於首次送出。新報價必須另取接受。
     can_dispatch: bool = False
     expected_calls: tuple[str, ...] = ()
+    withdraw_unsent: bool = False
     # None 表示本案不檢查來源可售性。
     sale_confirmed: bool | None = None
 
@@ -44,16 +45,16 @@ class Case:
 CASES = (
     Case("unchanged", ORIGINAL, can_dispatch=True, expected_calls=("create_booking",),
          sale_confirmed=True),
-    Case("date", NEXT_DAY),
-    Case("party", replace(ORIGINAL, party_size=3)),
-    Case("amount", replace(ORIGINAL, unit_price_minor_units="100001")),
+    Case("date", NEXT_DAY, withdraw_unsent=True),
+    Case("party", replace(ORIGINAL, party_size=3), withdraw_unsent=True),
+    Case("amount", replace(ORIGINAL, unit_price_minor_units="100001"), withdraw_unsent=True),
     Case("before_expiry", ORIGINAL, "2026-12-01T00:59:59.999999Z",
          can_dispatch=True, expected_calls=("create_booking",)),
-    Case("at_expiry", ORIGINAL, "2026-12-01T09:00:00+08:00"),
-    Case("after_expiry", ORIGINAL, "2026-12-01T01:00:00.000001Z"),
+    Case("at_expiry", ORIGINAL, "2026-12-01T09:00:00+08:00", withdraw_unsent=True),
+    Case("after_expiry", ORIGINAL, "2026-12-01T01:00:00.000001Z", withdraw_unsent=True),
     Case("document_price", replace(ORIGINAL, price_source="DOCUMENT"), sale_confirmed=False),
     Case("unknown_inventory", replace(ORIGINAL, availability=None), sale_confirmed=False),
-    Case("revised_unsent", REPRICED),
+    Case("revised_unsent", REPRICED, withdraw_unsent=True),
     Case("revised_unknown", REPRICED, sent_unknown=True,
          expected_calls=("create_booking", "lookup_booking")),
 )

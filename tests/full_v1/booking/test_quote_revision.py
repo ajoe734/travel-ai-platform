@@ -5,11 +5,13 @@ ENG-05 沒有最新報價／來源重查入口。日期、人數測已更新的�
 明確呼叫，未驗證改口自動觸發、獨立報價期限、PG 競態或真實供應商。
 """
 from dataclasses import asdict
+from datetime import timedelta
 from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
 from connectors.idempotency import request_hash
+from connectors.mocks.experience_reservation import ExperienceReservationMock
 from services.authorization import canonical_json
 from services.authorization.temporal import parse_timestamp
 from services.fulfillment import service
@@ -27,8 +29,7 @@ BY_NAME = {case.name: case for case in CASES}
 def booking(monkeypatch):
     conn = MagicMock()
     conn.execute.return_value.fetchone.return_value = None  # 無撤回紀錄
-    connector = Mock()
-    connector.query_availability.return_value = ORIGINAL.availability
+    connector = Mock(wraps=ExperienceReservationMock({ORIGINAL.session_id: ORIGINAL.availability}))
     svc = service.FulfillmentService(connector, worker_connection_factory=lambda: conn)
     work, execution = Mock(), Mock()
     monkeypatch.setattr(service, "work_repository", work)
@@ -80,6 +81,12 @@ def test_revision_inputs_and_expected_trace(case):
         "revised_unknown": {"session_id", "unit_price_minor_units"},
     }.get(case.name, set())
     assert parse_timestamp(ACCEPTED_AT) < parse_timestamp(SENT_AT) < parse_timestamp(case.now)
+    if case.name in ("before_expiry", "at_expiry", "after_expiry"):
+        offset = {"before_expiry": -1, "at_expiry": 0, "after_expiry": 1}[case.name]
+        assert parse_timestamp(case.now) - parse_timestamp(EXPIRES_AT) == timedelta(microseconds=offset)
+    assert case.withdraw_unsent == (case.name in {
+        "date", "party", "amount", "at_expiry", "after_expiry", "revised_unsent",
+    })
     if case.name in ("document_price", "unknown_inventory"):
         assert case.sale_confirmed is False
     if case.name == "unknown_inventory":
@@ -116,10 +123,9 @@ def test_dispatch_approval(booking, name):
         execution.claim_new_task_for_dispatch.return_value = dict(
             task, status="EXECUTING", lease_fence_token=1
         )
-        # 在 connector 呼叫處停止，避免將未測試的完成流程解讀成成功。
-        connector.create_booking.side_effect = TimeoutError
-        with pytest.raises(TimeoutError):
-            svc.dispatch_booking(conn, **args)
+        # 用既有故障注入點停在 mock 建單後，不推論完成證據已寫入。
+        with pytest.raises(RuntimeError, match="simulated process crash after connector success"):
+            svc.dispatch_booking(conn, **args, simulate_crash_after_external=True)
         connector.create_booking.assert_called_once_with(
             TENANT, task["business_key"], ORIGINAL.session_id, ORIGINAL.party_size, case.now
         )
@@ -131,3 +137,68 @@ def test_dispatch_approval(booking, name):
         execution.claim_new_task_for_dispatch.assert_not_called()
         execution.record_attempt.assert_not_called()
     assert tuple(c[0] for c in connector.method_calls) == case.expected_calls
+
+
+def test_cancel_before_dispatch(booking):
+    svc, conn, connector, execution, task, _ = booking
+    case = BY_NAME["revised_unsent"]
+    execution.update_task_status.return_value = dict(task, status="CANCELLED", revision=2)
+    cancelled = svc.cancel_booking(
+        conn, tenant_id=TENANT, work_id=task["work_id"], task_id=task["id"],
+        reason=f"旅客改期至 {case.current.session_id}，須重新接受報價", now=case.now,
+    )
+    update = execution.update_task_status.call_args.kwargs
+    assert (update["task_id"], update["new_status"]) == (task["id"], "CANCELLED")
+    execution.get_execution_task.return_value = cancelled["task"]
+    result = svc.dispatch_booking(
+        conn, tenant_id=TENANT, task_id=task["id"], holder="worker", now=case.now,
+    )
+    assert result["outcome"] == "CANCELLED_BEFORE_DISPATCH"
+    execution.claim_new_task_for_dispatch.assert_not_called()
+    execution.record_attempt.assert_not_called()
+    assert tuple(c[0] for c in connector.method_calls) == case.expected_calls == ()
+
+
+def test_unknown_cannot_be_unsent_or_replayed(booking):
+    svc, conn, connector, execution, task, _ = booking
+    case = BY_NAME["revised_unknown"]
+    args = dict(tenant_id=TENANT, task_id=task["id"], holder="worker")
+    key, digest = task["business_key"], task["request_hash"]
+    running = dict(task, status="EXECUTING", revision=2, lease_fence_token=1)
+    unknown = dict(running, status="UNKNOWN", revision=3)
+    execution.claim_new_task_for_dispatch.return_value = running
+    execution.get_execution_task.side_effect = [task, running]
+    execution.update_task_status.return_value = unknown
+    sent = svc.dispatch_booking(conn, **args, now=SENT_AT, simulate_timeout=True)
+    assert sent["outcome"] == "UNKNOWN"
+    assert execution.update_task_status.call_args.kwargs["new_status"] == "UNKNOWN"
+
+    execution.get_execution_task.side_effect = None
+    execution.get_execution_task.return_value = sent["task"]
+    with pytest.raises(TaskAlreadyDispatchedError):
+        svc.cancel_booking(
+            conn, tenant_id=TENANT, task_id=task["id"], work_id=task["work_id"],
+            reason=f"旅客改期至 {case.current.session_id}", now=case.now,
+        )
+    with pytest.raises(WorkPhaseMismatchError, match="UNKNOWN"):
+        svc.dispatch_booking(conn, **args, now=case.now)
+
+    # 第一次讀回暫時查無紀錄，仍不能推定失敗或再送。
+    leased = dict(unknown, lease_fence_token=2)
+    execution.acquire_lease.return_value = leased
+    execution.get_execution_task.side_effect = [unknown, leased]
+    connector.lookup_booking.side_effect = KeyError(key)
+    result = svc.reconcile_booking(conn, **args, now=case.now)
+    assert result["outcome"] == "STILL_UNKNOWN"
+    assert [c.kwargs["new_status"] for c in execution.update_task_status.call_args_list] == [
+        "UNKNOWN", "UNKNOWN",
+    ]
+    assert [(c.kwargs["attempt_kind"], c.kwargs["task_id"], c.kwargs["request_hash"])
+            for c in execution.record_attempt.call_args_list] == [
+        ("DISPATCH", task["id"], digest), ("RECONCILE", task["id"], digest),
+    ]
+    assert tuple(c[0] for c in connector.method_calls) == case.expected_calls
+    assert connector.method_calls == [
+        call.create_booking(TENANT, key, ORIGINAL.session_id, ORIGINAL.party_size, SENT_AT),
+        call.lookup_booking(TENANT, key),
+    ]
