@@ -58,6 +58,8 @@ def test_account_evidence_and_ota_reconciliation_isolation():
     with pytest.raises(PermissionError):
         mocks[0].advance_review("other", "k", "REJECTED")
     mocks[0].advance_review("t", "k", "LIVE_VERIFIED")
+    with pytest.raises(ValueError):
+        mocks[0].advance_review("t", "k", "REJECTED")
     assert mocks[0].reconcile("t", "k", results[0].reconciliation_token, NOW).source_revision == "2"
     assert mocks[1].reconcile("t", "k", results[1].reconciliation_token, NOW).status == "PENDING"
 
@@ -125,6 +127,8 @@ def test_supplier_requires_current_price_and_explicit_confirmation():
     old = m.quote("t", "tour", NOW)
     m.change_offer("tour", Offer(1500, "TWD", "2", END))
     assert m.request("t", "old", "tour", old.source_revision, NOW).code == "VERSION_CONFLICT"
+    with pytest.raises(ValueError):
+        m.change_offer("tour", Offer(1800, "TWD", "1", END))
     quote = m.quote("t", "tour", NOW)
     assert quote.data.amount_minor == 1500 and quote.data.expires_at == END
     assert m.quote("t", "tour", END).code == "REQUOTE_REQUIRED"
@@ -157,6 +161,7 @@ def test_payment_restore_lookup_original_route_and_refund_limit():
         m.capture(*args)
     m.configure(op + ".lookup", authorization=AuthorizationState.ACTIVE)
     assert m.capture(*args) == unknown
+    assert m.lookup("t", op, "k", visibility_delayed=True) == unknown
     result = m.lookup("t", op, "k")
     assert isinstance(result, Succeeded) and m.capture(*args) == result
     pid = result.external_reference
@@ -179,6 +184,11 @@ def test_voice_capabilities_and_receipts():
             assert verification.sandbox_evidence and not verification.production_enabled
             evidence.add(verification.sandbox_evidence)
     assert len(evidence) == 9
+    transfer = m.describe_capability("audio_message.transfer")
+    assert transfer.support is SupportLevel.UNSUPPORTED
+    assert transfer.verification.sandbox_evidence and not transfer.verification.production_enabled
+    with pytest.raises(ValueError):
+        m.configure("audio_message.transfer", support=SupportLevel.SUPPORTED)
     assert m.read("t", "audio_message", "id", NOW).data == "clip"
     m.configure("telephone.transfer", consent=MerchantConsentState.WITHDRAWN)
     for channel in ("telephone", "audio_message"):

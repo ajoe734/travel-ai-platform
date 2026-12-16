@@ -52,30 +52,36 @@ class OperationMock(AccountMock):
         writes: dict[str, tuple[str, ...]],
         reads: dict[str, tuple[str, ...]],
         asynchronous: tuple[str, ...] = (),
+        unsupported: tuple[str, ...] = (),
     ):
         capabilities = {}
         lookups = {key + ".lookup": ("status", "evidence_refs", "external_reference") for key in writes}
         for key, fields in {**reads, **writes, **lookups}.items():
             write = key in writes
+            unavailable = key in unsupported or key.removesuffix(".lookup") in unsupported
             capabilities[key] = CapabilityDescriptor(
                 key,
-                SupportLevel.SUPPORTED,
-                AuthorizationState.ACTIVE,
-                MerchantConsentState.GRANTED,
-                OperationalAvailability.AVAILABLE,
-                ConnectorMode.ASYNC if key in asynchronous else ConnectorMode.SYNC,
+                SupportLevel.UNSUPPORTED if unavailable else SupportLevel.SUPPORTED,
+                AuthorizationState.MISSING if unavailable else AuthorizationState.ACTIVE,
+                MerchantConsentState.MISSING if unavailable else MerchantConsentState.GRANTED,
+                OperationalAvailability.UNAVAILABLE if unavailable else OperationalAvailability.AVAILABLE,
+                (
+                    ConnectorMode.MANUAL
+                    if unavailable
+                    else (ConnectorMode.ASYNC if key in asynchronous else ConnectorMode.SYNC)
+                ),
                 model,
                 SideEffect.WRITE if write else SideEffect.READ,
-                writable_fields=fields if write else (),
-                readable_fields=() if write else fields,
+                writable_fields=fields if write and not unavailable else (),
+                readable_fields=() if write or unavailable else fields,
                 idempotency=(
                     IdempotencySupport(
                         True, "tenant/account/environment/operation/key", "instance", "request_hash"
                     )
-                    if write
+                    if write and not unavailable
                     else None
                 ),
-                lookup=LookupSupport(key + ".lookup", "business_key") if write else None,
+                lookup=LookupSupport(key + ".lookup", "business_key") if write and not unavailable else None,
                 version_control=VersionControlSupport("expected_revision" in fields),
             )
         super().__init__(capabilities, account.account_id, account)
@@ -118,10 +124,17 @@ class OperationMock(AccountMock):
             self._store.update_result(*scope, result)
             return deepcopy(result)
 
-    def lookup(self, tenant_id: str, operation: str, key: str) -> OperationResult:
+    def lookup(
+        self, tenant_id: str, operation: str, key: str, *, visibility_delayed: bool = False
+    ) -> OperationResult:
         self._check_scope(tenant_id, key)
         with self._lock:
             self.ensure_capability(operation + ".lookup", SideEffect.READ)
+            record = self._store.get(tenant_id, self._account_id, self._environment, operation, key)
+            if record is None:
+                raise KeyError(key)
+            if visibility_delayed:
+                return deepcopy(record.result)
             result = self._source[operation, key]
             self._store.update_result(tenant_id, self._account_id, self._environment, operation, key, result)
             return deepcopy(result)

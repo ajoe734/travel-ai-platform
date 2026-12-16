@@ -113,11 +113,13 @@ class SupplierMock(OperationMock):
         )
         self._offers = dict(offers)
         self._requests = {}
+        self._versions = {(service, offer.revision) for service, offer in offers.items()}
 
     def change_offer(self, service, offer: Offer):
         with self._lock:
-            if service in self._offers and self._offers[service].revision == offer.revision:
+            if (service, offer.revision) in self._versions:
                 raise ValueError("new revision required")
+            self._versions.add((service, offer.revision))
             self._offers[service] = offer
 
     def quote(self, tenant_id, service, now):

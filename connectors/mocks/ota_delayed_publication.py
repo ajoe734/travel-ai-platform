@@ -194,6 +194,8 @@ class OtaDelayedPublicationMock(AccountMock):
         record = self._backend.get((tenant_id, business_key))
         if record is None:
             raise KeyError(business_key)
+        if record.status not in ("SUBMITTED", outcome):
+            raise ValueError("conflicting terminal review")
         record.status = outcome
 
     @serialized

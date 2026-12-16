@@ -52,15 +52,14 @@ class MessagingMock(OperationMock):
 
     def __init__(self, account: MockAccount, inbound: dict[tuple[str, str], str]):
         writes = {channel + ".send": ("recipient", "content") for channel in self.CHANNELS}
-        writes.update(
-            {channel + ".transfer": ("call_id", "destination") for channel in ("telephone", "web_voice")}
-        )
+        writes.update({channel + ".transfer": ("call_id", "destination") for channel in self.CHANNELS})
         super().__init__(
             account,
             "COMMUNICATION",
             writes,
             {channel + ".read": ("content",) for channel in self.CHANNELS},
             tuple(writes),
+            unsupported=("audio_message.transfer", "text_message.transfer"),
         )
         self._inbound = dict(inbound)
 
