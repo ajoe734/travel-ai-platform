@@ -250,3 +250,29 @@ def test_approval_time_window(scenario):
     assert not src.svc.is_approval_effective(**args, at="2000-01-01T00:00:00Z")
     assert not src.svc.is_approval_effective(**args, at=p["expires_at"])
     assert src.svc.is_approval_effective(**args, at=datetime.now(timezone.utc).isoformat())
+
+
+def test_reject_stale_and_replayed_evidence(scenario):
+    src = scenario
+    t = src.payload["tenant_id"]
+    src.evidence["method"] = "TEXT_CONFIRMATION"
+    consent(src)
+    first = src.issue["consent_refs"]
+    consent(src)
+    assert src.issue["consent_refs"] == first
+    src.evidence["subject"] = dict(actor_kind="CUSTOMER", actor_id=uid())
+    with pytest.raises(AuthorizationError):
+        consent(src)
+
+
+def test_conflicting_grants_and_explicit_grant_do_not_bypass_policy(scenario):
+    src = scenario
+    t = src.payload["tenant_id"]
+    consent(src)
+    key = approve(src, grant=True)
+    approve(src, grant=True)
+    assert src.svc.try_issue_policy_covered_authorization(**src.issue) is None
+    with pytest.raises(AuthorizationError):
+        src.svc.issue_execution_authorization(**src.issue, grant_refs=[ref(t, key)])
+    with pytest.raises(AuthorizationError):
+        src.svc.issue_execution_authorization(**src.issue, approval_refs=[ref(t, key)])

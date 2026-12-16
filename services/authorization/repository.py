@@ -20,7 +20,10 @@ from .policy import Authority, covers, validate_evidence, require, target_hash, 
 def __getattr__(name):
     # 舊測試的 import 相容層。正式套件不包含測試替身。
     if name == "InMemoryAuthorizationRepository":
-        from full_v1.authorization.memory import InMemoryAuthorizationRepository
+        try:
+            from full_v1.authorization.memory import InMemoryAuthorizationRepository
+        except ModuleNotFoundError as error:
+            raise AttributeError(name) from error
         return InMemoryAuthorizationRepository
     raise AttributeError(name)
 
@@ -58,14 +61,14 @@ class PostgresAuthorizationRepository:
             for field in ("now", "issued_at", "used_at", "approved_at", "created_at"):
                 if field in args:
                     args[field] = now
+            if "idempotency_key" in args and not args["idempotency_key"].strip():
+                raise ValueError("Idempotency-Key 必填")
             for key in ("approved_by", "rejected_by", "revoked_by"):
                 if key in args and not self.authority.permits(
                     tenant, args[key], name, args.get("verified_actor_ref"),
                     args.get("decision_id", args.get("approval_id"))
                 ):
                     raise actor_role_mismatch("未驗證決策權限")
-            if name == "revoke_approval":
-                args["effective_at"] = now
             yield
 
     def lock_for(self, tenant, key):
@@ -281,7 +284,8 @@ class PostgresAuthorizationRepository:
 
     def _consent(self, p, case, now):
         refs = p["required_consent_refs"]
-        if "refund" in p["operation"] or p.get("customer_consent_required"):
+        if ("refund" in p["operation"] or p["operation"] in ("booking.create", "booking.reschedule")
+                or p.get("customer_consent_required")):
             require(refs and p.get("subject"))
         for r in refs:
             require(r["tenant_id"] == self.tenant)
@@ -365,7 +369,8 @@ class PostgresAuthorizationRepository:
              use["request_hash"])).fetchone()
         require(row and row[0] in a["capabilities"] and payload_hash(row[1]) == use["request_hash"])
         p, _, _ = self._current(a["work_id"], a["root_business_key"])
-        require(payload_hash(row[1]) == payload_hash(p) and row[5] == p["owner_revision"])
+        pinned = self.get_idempotency(self.tenant, a["work_id"]["id"], "issue", a["root_business_key"])
+        require(row[5] == p["owner_revision"] and use["request_hash"] == pinned["request_hash"] == payload_hash(p))
         items = p["manifest_items"]
         require(row[2] == "GROUP" or len(items) == 1)
         item_id = items[0]["item_id"] if row[2] == "ACTION" else None
@@ -383,7 +388,8 @@ class PostgresAuthorizationRepository:
             (self.tenant, child["id"], use["root_task_id"]["id"], auth["work_id"]["id"])).fetchone()
         require(row and row[0] in auth["capabilities"] and payload_hash(row[1]) == row[2])
         p, _, _ = self._current(auth["work_id"], auth["root_business_key"])
-        require(row[5] == p["owner_revision"] and row[2] in {payload_hash(i) for i in p["manifest_items"]})
+        require(payload_hash(p) == use["request_hash"] and row[5] == p["owner_revision"]
+                and row[2] in {payload_hash(i) for i in p["manifest_items"]})
         item = row[1]["item_id"]
         require(row[4] in (None, item) and (row[3] is None or str(row[3]) == use["id"]))
         binding = self.get_idempotency(self.tenant, use["id"], "item", item)

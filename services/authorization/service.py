@@ -1,24 +1,7 @@
-"""AuthorizationService: the ENG-03 授權判定服務 and DecisionRequest API logic.
+"""ENG-03 共用決策、批准、持續政策、旅客接受與執行前判定。
 
-Implements docs/sd/authorization-and-approval.md end to end on top of the
-transactional repository: DecisionRequest create/propose-revision/approve/reject/
-expire, canonical payload hashing (canonical_json.py), ApprovalRecord and
-ApprovalRevocation issuance, ExecutionAuthorization issuance from either a
-policy grant or an approval, AuthorizationUse consumption, and the
-pre-dispatch recheck + revoke/dispatch race ordering (SD §6).
-
-Every public method here maps 1:1 to an endpoint in
-specs/authorization/api-contract.md; that document is the "DecisionRequest
-API" deliverable, this module is what a future HTTP handler (ENG-05 scope)
-calls into.
-
-Design rule enforced throughout (backlog ENG-03 acceptance: "不得以模型文字或
-前端旗標授權交易"): nothing here accepts a bare client-asserted
-"approved"/"accepted" boolean. ``approve_decision`` only honors a
-confirmation nonce this service itself issued from ``create_decision`` /
-``propose_revision`` — i.e. one that was handed to a trusted UI confirmation
-endpoint or voice confirmation service, never synthesized by a model or a
-front-end flag (SD §1, SD-A-01).
+公開契約見 specs/authorization/api-contract.md。FV1 的可信來源與 PostgreSQL
+交易介面見 specs/full_v1/authorization/README.md。
 """
 from __future__ import annotations
 
