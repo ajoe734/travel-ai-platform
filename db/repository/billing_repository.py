@@ -36,6 +36,10 @@ _SETTLEMENT_COLUMNS = [
     "attribution_kind", "entry_kind", "business_key", "amount_minor_units",
     "currency", "currency_scale_ref", "basis", "reversal_of", "occurred_at", "created_at",
 ]
+# 直接比較儲存的 JSONB，避免 Python 將巢狀布林值與 0、1 視為相同。
+_SETTLEMENT_REPLAY_SELECT = (
+    f"SELECT basis = %s::jsonb, {', '.join(_SETTLEMENT_COLUMNS)} FROM settlement_entry "
+)
 _COST_COLUMNS = [
     "tenant_id", "id", "case_id", "order_id", "business_key", "request_hash",
     "cost_kind", "outcome", "cost_status", "manual_remediation", "quantity", "unit",
@@ -176,16 +180,18 @@ def record_settlement_entry(
     ).fetchone()
     if attribution is None or attribution[0] != attribution_kind:
         raise RepositoryError("settlement entry must use the persisted order attribution")
+    basis_json = json.dumps(basis)
     existing = conn.execute(
-        f"SELECT {', '.join(_SETTLEMENT_COLUMNS)} FROM settlement_entry "
-        "WHERE tenant_id=%s AND business_key=%s", (tenant_id, business_key),
+        _SETTLEMENT_REPLAY_SELECT + "WHERE tenant_id=%s AND business_key=%s",
+        (basis_json, tenant_id, business_key),
     ).fetchone()
     if existing is not None:
-        result = _row(_SETTLEMENT_COLUMNS, existing)
+        basis_matches, *values = existing
+        result = _row(_SETTLEMENT_COLUMNS, values)
         actual = (str(result["order_id"]), str(result["contract_version_id"]) if result["contract_version_id"] else None,
-                  result["attribution_kind"], result["entry_kind"], result["amount_minor_units"], result["currency"], result["currency_scale_ref"], result["basis"])
-        expected = (order_id, contract_version_id, attribution_kind, entry_kind, amount_minor_units, currency, currency_scale_ref, basis)
-        if actual != expected:
+                  result["attribution_kind"], result["entry_kind"], result["amount_minor_units"], result["currency"], result["currency_scale_ref"])
+        expected = (order_id, contract_version_id, attribution_kind, entry_kind, amount_minor_units, currency, currency_scale_ref)
+        if not basis_matches or actual != expected:
             raise IdempotencyConflict("settlement business key was replayed with different content")
         return result
     row = conn.execute(
@@ -195,7 +201,7 @@ def record_settlement_entry(
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING {', '.join(_SETTLEMENT_COLUMNS)}""",
         (tenant_id, entry_id, order_id, contract_version_id, attribution_kind, entry_kind,
-         business_key, amount_minor_units, currency, currency_scale_ref, json.dumps(basis), occurred_at),
+         business_key, amount_minor_units, currency, currency_scale_ref, basis_json, occurred_at),
     ).fetchone()
     return _row(_SETTLEMENT_COLUMNS, row)
 
@@ -216,14 +222,16 @@ def record_settlement_reversal(
         (tenant_id, original_entry_id, refund_id),
     ).fetchone()
     _lock_keys(conn, f"{tenant_id}:settlement:{business_key}", f"{tenant_id}:settlement-source:{original_entry_id}")
+    basis_json = json.dumps(basis)
     existing = conn.execute(
-        f"SELECT {', '.join(_SETTLEMENT_COLUMNS)} FROM settlement_entry "
-        "WHERE tenant_id=%s AND business_key=%s", (tenant_id, business_key),
+        _SETTLEMENT_REPLAY_SELECT + "WHERE tenant_id=%s AND business_key=%s",
+        (basis_json, tenant_id, business_key),
     ).fetchone()
     if existing is not None:
-        result = _row(_SETTLEMENT_COLUMNS, existing)
+        basis_matches, *values = existing
+        result = _row(_SETTLEMENT_COLUMNS, values)
         if (result["refund_id"] != refund_id or result["reversal_of"] != original_entry_id
-                or result["amount_minor_units"] != -amount_minor_units or result["basis"] != basis):
+                or result["amount_minor_units"] != -amount_minor_units or not basis_matches):
             raise IdempotencyConflict("settlement reversal key was replayed with different content")
         return result
     if amount_minor_units <= 0:
@@ -248,17 +256,24 @@ def record_settlement_reversal(
     # business key.  The database's tuple uniqueness is the final concurrency
     # guard, but inspect it first so the public repository contract never
     # leaks a raw UniqueViolation.
-    prior_refund_reversal = conn.execute(
-        f"SELECT {', '.join(_SETTLEMENT_COLUMNS)} FROM settlement_entry "
-        "WHERE tenant_id=%s AND reversal_of=%s AND refund_id=%s",
-        (tenant_id, original_entry_id, refund_id),
-    ).fetchone()
-    if prior_refund_reversal is not None:
-        result = _row(_SETTLEMENT_COLUMNS, prior_refund_reversal)
-        if (result["business_key"] != business_key or result["amount_minor_units"] != -amount_minor_units
-                or result["basis"] != basis):
+
+    def read_refund_reversal() -> dict[str, Any] | None:
+        prior = conn.execute(
+            _SETTLEMENT_REPLAY_SELECT + "WHERE tenant_id=%s AND reversal_of=%s AND refund_id=%s",
+            (basis_json, tenant_id, original_entry_id, refund_id),
+        ).fetchone()
+        if prior is None:
+            return None
+        basis_matches, *values = prior
+        result = _row(_SETTLEMENT_COLUMNS, values)
+        if (not basis_matches or result["business_key"] != business_key
+                or result["amount_minor_units"] != -amount_minor_units):
             raise IdempotencyConflict("refund reversal is already bound to different settlement content")
         return result
+
+    prior_refund_reversal = read_refund_reversal()
+    if prior_refund_reversal is not None:
+        return prior_refund_reversal
     # 排他截止快照只要看得到沖回，就必須也看得到不可變的原列。
     precedes_original, reversed_so_far = conn.execute(
         "SELECT %s::timestamptz < %s::timestamptz, COALESCE(-SUM(amount_minor_units), 0) "
@@ -278,20 +293,13 @@ def record_settlement_reversal(
             RETURNING {', '.join(_SETTLEMENT_COLUMNS)}""",
         (tenant_id, reversal_id, source["order_id"], refund_id, source["contract_version_id"],
          source["attribution_kind"], source["entry_kind"], business_key, -amount_minor_units,
-         source["currency"], source["currency_scale_ref"], json.dumps(basis), original_entry_id, occurred_at),
+         source["currency"], source["currency_scale_ref"], basis_json, original_entry_id, occurred_at),
     ).fetchone()
     if row is not None:
         return _row(_SETTLEMENT_COLUMNS, row)
-    raced = conn.execute(
-        f"SELECT {', '.join(_SETTLEMENT_COLUMNS)} FROM settlement_entry "
-        "WHERE tenant_id=%s AND reversal_of=%s AND refund_id=%s",
-        (tenant_id, original_entry_id, refund_id),
-    ).fetchone()
+    raced = read_refund_reversal()
     if raced is not None:
-        result = _row(_SETTLEMENT_COLUMNS, raced)
-        if (result["business_key"] == business_key and result["amount_minor_units"] == -amount_minor_units
-                and result["basis"] == basis):
-            return result
+        return raced
     raise IdempotencyConflict("refund reversal is already bound to different settlement content")
 
 
