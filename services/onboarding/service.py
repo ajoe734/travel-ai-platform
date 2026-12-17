@@ -15,6 +15,8 @@ from .readiness import OPERATIONS, evaluate, inspect_operation
 def _load(ctx, channel):
     ctx.require("MANAGER")
     _text(channel)
+    if channel == "*":
+        raise ValueError("請選擇實際渠道")
     row = ctx.conn.execute("""SELECT revision,snapshot FROM onboarding_revision
         WHERE tenant_id=%s AND channel=%s ORDER BY revision DESC LIMIT 1""",
         (ctx.tenant, channel)).fetchone()
@@ -38,7 +40,9 @@ def _account(ctx, channel, ref):
 def _answers(ctx, progress, questions, now):
     # 每次恢復重新套用用途、期間、同意和來源版本，快照不保存答案副本。
     wanted = {tuple(q) for q in questions}
-    if "faq" in progress.work or "agency" in progress.services:
+    predicates = {"collection": "collector", "fulfillment": "fulfiller",
+                  "notification": "notifier", "transfer": "transfer", "meeting": "meeting"}
+    if "faq" in progress.work or "agency" in progress.services or predicates.keys() & set(progress.work):
         # 僅列舉當前可見的服務鍵，答案仍經 lookup 做優先序與治理查核。
         for service, predicate in ctx.conn.execute("""SELECT DISTINCT f.service,f.predicate
             FROM context_fact f JOIN source_version v
@@ -47,9 +51,12 @@ def _answers(ctx, progress, questions, now):
             AND f.service <> '*' AND v.purpose='guest_terms'
             AND f.valid_from<=%s AND %s<f.valid_to""", (ctx.tenant, progress.applies_to, now, now)):
             if predicate in STATIC:
+                for field in progress.work:
+                    if predicates.get(field) == predicate:
+                        wanted.add((field, service, predicate))
                 if "faq" in progress.work:
                     wanted.add(("faq", service, predicate))
-                elif predicate in ("seller", "fulfiller", "collector", "issuer", "notifier"):
+                elif "agency" in progress.services and predicate in ("seller", "fulfiller", "collector", "issuer", "notifier"):
                     wanted.add(("relationship", service, predicate))
     rows = []
     for field, service, predicate in sorted(wanted):
@@ -76,7 +83,7 @@ def _grant(ctx, authority, channel, item):
         if grant and grant["budget_remaining"] > 0:
             payload = grant["payload"]
             limits = payload["manifest_items"]
-            if limits and all((m["account"], m["channel"], m["operation"]) ==
+            if limits and all((m.get("account"), m.get("channel"), m.get("operation")) ==
                               (item["account"], channel, item["operation"]) for m in limits):
                 matches.append(dict(grant=str(key), version=payload["service_or_policy_version"],
                                     expires_at=grant["expiry"], remaining=grant["budget_remaining"],
@@ -107,10 +114,14 @@ def _view(ctx, progress, data, connectors, authority):
                   or datetime.fromisoformat(policy["expires_at"]) <= now):
                 policy = None
             operations[key] = evaluate(item, policy, data["activations"].get(key))
-    sources = [asdict(s) for s in progress.sources]
+    sources = [dict(asdict(s), next_step={
+        ReadState.READING: "WAIT", ReadState.READ_FAILED: "RETRY",
+        ReadState.MISSING_AUTHORIZATION: "AUTHORIZE", ReadState.PARTIAL: "RETRY_MISSING",
+        ReadState.READ: None,
+    }[s.state]) for s in progress.sources]
     ready = [k for k, v in operations.items() if v["state"] == "READY"]
     active = [k for k, v in operations.items() if v["state"] == "ACTIVE_SIMULATION"]
-    differences = [a for a in answers if a["state"] == "CLARIFY"]
+    differences = [a for a in answers if a["state"] in ("CLARIFY", "MISSING")]
     steps = {
         Milestone.SCOPE: (list(progress.work), []),
         Milestone.SOURCES: ([s.ref for s in progress.sources if s.state == ReadState.READ],
@@ -139,7 +150,12 @@ class Onboarding:
         revision, progress, data = _load(ctx, channel)
         if not revision:
             return dict(revision=0, milestone=Milestone.SCOPE, state="EMPTY")
-        return dict(revision=revision, **_view(ctx, progress, data, self.connectors, self.authority))
+        history = [dict(revision=rev, recorded_at=at.isoformat(), **detail)
+                   for rev, at, detail in ctx.conn.execute("""SELECT revision,recorded_at,detail
+                       FROM onboarding_revision WHERE tenant_id=%s AND channel=%s
+                       AND action='REHEARSE' ORDER BY revision""", (ctx.tenant, channel))]
+        return dict(revision=revision, rehearsal_history=history,
+                    **_view(ctx, progress, data, self.connectors, self.authority))
 
     def change(self, ctx, channel, expected_revision, action, **args):
         revision, p, data = _load(ctx, channel)
@@ -184,6 +200,16 @@ class Onboarding:
             if args["field"] in OPERATIONS:
                 raise ValueError("操作能力不可由文字確認")
             p = p.confirm(args["field"], args["answer_ref"])
+        elif action == "REHEARSE" and args.get("operation") == "faq":
+            if "faq" not in p.work or args["predicate"] not in STATIC:
+                raise ValueError("未選擇一般詢問或需即時查詢")
+            now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
+            question = Question(args["service"], channel, args["predicate"], "guest_terms", now)
+            answer = lookup(ctx, question)
+            p = p.rehearse(args["input_ref"])
+            detail = dict(operation="faq", input_ref=args["input_ref"], mode="SIMULATION",
+                          expected=answer.state, service=question.service, predicate=question.predicate,
+                          references=[[c.source_id, c.revision] for c in answer.citations])
         elif action in ("POLICY", "WITHDRAW", "REHEARSE", "ENABLE", "PAUSE"):
             key = args["operation"]
             view = _view(ctx, p, data, self.connectors, self.authority)
@@ -202,7 +228,7 @@ class Onboarding:
                 data["activations"][key] = "PAUSED"
             elif action == "REHEARSE":
                 p = p.rehearse(args["input_ref"])
-                detail.update(input_ref=args["input_ref"], expected=row["next_step"] if row["gaps"]
+                detail.update(input_ref=args["input_ref"], expected=row["next_step"] if row["gaps"] or row["state"] == "PAUSED"
                               else "SIMULATED_" + row["side_effect"], gaps=row["gaps"])
             elif action == "PAUSE":
                 data["activations"][key] = "PAUSED"

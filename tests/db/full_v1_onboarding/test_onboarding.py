@@ -50,14 +50,25 @@ def test_document_only_and_supplier_references(stores):
         view = service.resume(ctx, "OTA")
         assert not view["missing"] and {r["value"] for r in view["answers"]} == {"近車站", "含早"}
         assert "NO_SOURCE" in view["operations"]["availability.read"]["gaps"]
+        for rev in range(1, 5):
+            service.change(ctx, "OTA", rev, "ADVANCE")
+        scenario = dict(operation="faq", input_ref="nearby", service="same", predicate="description")
+        first = service.change(ctx, "OTA", 5, "REHEARSE", **scenario)
+        assert first["detail"]["references"] == [[web, 1]]
         withdraw(ctx, web, "guest_terms", revision=1, reason="過期")
-        assert [r["value"] for r in service.resume(ctx, "OTA")["answers"]] == ["含早"]
+        service.change(ctx, "OTA", 6, "REHEARSE", **scenario)
+    with session.command(north) as ctx:
+        resumed = service.resume(ctx, "OTA")
+        assert [r["value"] for r in resumed["answers"]] == ["含早"]
+        assert [r["expected"] for r in resumed["rehearsal_history"]] == ["CONFIRMED", "MISSING"]
+        assert "近車站" not in str(resumed["rehearsal_history"])
     with session.command(session.switch(b["store"])) as ctx:
         assert service.resume(ctx, "OTA")["revision"] == 0
-        service.change(ctx, "OTA", 0, "START", services=["agency"], work=["faq"])
+        service.change(ctx, "OTA", 0, "START", services=["agency"], work=["fulfillment"])
         for name, provider in (("same", "甲"), ("tour-2", "乙")):
             publish(ctx, b, name, "fulfiller", provider, "TABLE")
         view = service.resume(ctx, "OTA")
+        assert not view["missing"]
         assert {(r["sources"][0]["external_ref"], r["value"]) for r in view["answers"]} == {
             ("same", "甲"), ("tour-2", "乙")}
         with pytest.raises(PermissionError):

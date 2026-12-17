@@ -65,3 +65,11 @@ def test_media_have_separate_evidence():
     assert all(not row["gaps"] for row in rows[:3])
     assert len({row["verification"]["sandbox_evidence"] for row in rows[:3]}) == 3
     assert "UNSUPPORTED" in rows[3]["gaps"]
+
+
+def test_repeat_rehearsal_after_restoring_same_input():
+    plan = PLAN
+    for _ in range(4):
+        plan = plan.advance()
+    restored = Progress.restore(plan.rehearse("scenario").snapshot(), SHOP)
+    assert restored.rehearse("scenario").rehearsals == ("scenario", "scenario")
