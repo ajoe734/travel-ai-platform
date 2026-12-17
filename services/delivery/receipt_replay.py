@@ -111,6 +111,7 @@ def _verify_dispatch_attempts(
             JOIN execution_task t ON t.tenant_id = a.tenant_id AND t.id = a.task_id
             WHERE a.tenant_id = %s AND a.id = %s AND a.task_id = %s
               AND a.attempt_kind = 'DISPATCH' AND t.operation = %s
+              AND t.kind = 'ACTION' AND a.request_hash = t.request_hash
             """,
             (tenant_id, attempt, task, NOTIFICATION_OPERATION),
         ).fetchone()

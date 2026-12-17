@@ -11,6 +11,11 @@ def _required(*values: str) -> None:
         raise ValueError("識別不可空白")
 
 
+def _require_version(value: int) -> None:
+    if type(value) is not int or value < 0:
+        raise ValueError("版本必須為非負整數")
+
+
 Mode = Literal["AI", "HUMAN"]
 
 
@@ -25,7 +30,8 @@ class HandoffState:
 
     def __post_init__(self):
         _required(self.tenant_id, self.case_id)
-        if self.mode not in ("AI", "HUMAN") or self.version < 0:
+        _require_version(self.version)
+        if self.mode not in ("AI", "HUMAN"):
             raise ValueError("接手狀態不合法")
 
 
@@ -42,8 +48,7 @@ class HandoffEvent:
         _required(self.tenant_id, self.case_id, self.event_id)
         if self.kind not in ("TAKEOVER", "RETURN"):
             raise ValueError("事件種類不合法")
-        if self.base_version < 0:
-            raise ValueError("base_version 不可為負")
+        _require_version(self.base_version)
 
 
 @dataclass(frozen=True)
@@ -87,8 +92,7 @@ class AiOutput:
             raise ValueError("輸出種類不合法")
         if self.kind == "ACTION":
             _required(self.operation_key or "")
-        if self.state_version < 0:
-            raise ValueError("state_version 不可為負")
+        _require_version(self.state_version)
 
 
 @dataclass(frozen=True)

@@ -11,7 +11,7 @@
 | 來源 | 內容 |
 | --- | --- |
 | `outbox_event` | `aggregate_type=notification`、`aggregate_id=notification_id`，依持久 `sequence`（須自 1 連續）。`schema_version=v1`；`RESULT` payload 含 transaction_id、voucher_ref、required；`DISPATCH` 含 attempt_id、task_id 與預期回執來源 connector_account_id、environment、producer（缺漏或不合法即 ValueError）。其他類型、跳號即 ValueError。 |
-| `execution_attempt` / `execution_task` | 每個 DISPATCH 的 attempt_id 須是同租戶、其 task `request_snapshot.notification_id` 等於本通知、同 task_id、`attempt_kind=DISPATCH`、operation=`notification.send` 的已落盤嘗試，否則 ValueError；反向亦核對：此通知所有已落盤 DISPATCH 嘗試都須有 outbox DISPATCH，缺口即 ValueError（保留查核，不得建議補送）。 |
+| `execution_attempt` / `execution_task` | 每個 DISPATCH 的 attempt_id 須是同租戶、其 task `request_snapshot.notification_id` 等於本通知、同 task_id、`execution_task.kind=ACTION`、任務與嘗試的 `request_hash` 相等、`attempt_kind=DISPATCH`、operation=`notification.send` 的已落盤嘗試，否則 ValueError；反向亦核對：此通知所有已落盤 DISPATCH 嘗試都須有 outbox DISPATCH，缺口即 ValueError（保留查核，不得建議補送）。 |
 | `inbox_event` | 渠道驗證後由 `record_inbound_event` 落盤；`raw_payload` 為 `{schema: notification.receipt.v1, notification_id, attempt_id, receipt_kind}`，receipt_kind ∈ UNKNOWN／ACCEPTED／FAILED／DELIVERED／READ。inbox id 作為 receipt_id。`connector_account_id`、`environment`、`producer` 須與該次 DISPATCH 預期來源逐項相同（SD-C-05），NULL 或任一不符即列入 unlinked。 |
 
 租戶只取自資料列與呼叫端交易；payload 自報的 `tenant_id` 若不同即視為未關聯，outbox payload 內的 tenant_id 被忽略。
@@ -30,7 +30,7 @@
 ## 既有結構缺口／原卡須接回
 
 `execution_task` 沒有 notification_id 欄位，歸屬只靠 `request_snapshot.notification_id`；目前
-`services/fulfillment/service.py:606` 建立 task 只寫 order_id／channel，**沒有 notification_id**，
+`services/fulfillment/service.py::_notification_task` 建立 task 只寫 order_id／channel，**沒有 notification_id**，
 且尚未寫 RESULT／DISPATCH outbox。原卡接回時 send_notification 必須：
 1. task `request_snapshot` 寫入 `notification_id`（與 outbox aggregate_id 相同）；
 2. 發送前同交易寫 RESULT（voucher_ref 為不可變版本）與每次嘗試的 DISPATCH，DISPATCH 載明
@@ -88,3 +88,31 @@
 | 真實供應商、上線 | — | 未執行 |
 
 第三輪驗證：`py_compile` 兩個 .py、`git diff --check`、`python3 -B scripts/validate_repository.py` 皆通過；本 VM 無 pytest／psycopg，新增 3 項及既有 PG 測試**未執行**，交由同版 CI `pytest tests/db`；未做模擬連線重現。真實供應商、上線未執行。
+
+## FV1-DELIVERY-DEV-8 派送綁定修訂
+
+基線 dev `35e1c4cc601228feb411f40ae4b959982637e752` 含 #131（`216347d` 的派送政策）及 #151（`542c5de` 的訂單 UUID）。本次只收緊
+`_verify_dispatch_attempts` 正向查詢，與 `notification_events.append_notification_dispatch` 的任務種類及請求雜湊核對一致。
+依 migration 0002，`GROUP` 可作彙總任務，不能證明通知已派送。任一綁定不符即在讀取回執前拋出
+`ValueError`，保留原始紀錄供查核，不回傳送達判定或補送建議。反查仍包含種類或雜湊不符的嘗試，
+避免缺少 outbox 時誤認尚未發送。UUID 正規化、租戶及來源比對不變。
+原卡 FV1-DELIVERY 仍須在上述 `send_notification` 接回並另驗正式 Work 完成條件與外部交付。
+
+### 修復與驗證證據
+
+測試檔為 `tests/db/full_v1_delivery/test_replay_attempt_binding.py`。僅合成渠道資料，沿用正式 repository、RLS 與重播入口。
+[舊版 PostgreSQL 16](https://github.com/ajoe734/travel-ai-platform/actions/runs/50156382479/job/154667331570)
+為只加測試的 `12ba9b607fdb49c2cf60ae56dbdcd1251f51e840`，`pytest tests/db -v` 退出 1，461 通過、4 失敗、0 略過。
+
+| 觸發情境 | 舊版實測 | 修正版驗收依據 |
+| --- | --- | --- |
+| 同任務雜湊不同 | DELIVERED 被採信，FAILED 產生 RESEND_NOTIFICATION 及目標 | `test_reject_invalid_dispatch` 的 hash 兩例均須拒絕，資料筆數不變 |
+| GROUP 且雜湊相符 | 同樣誤認送達或產生補送目標 | 同測試 group 兩例均須拒絕，資料筆數不變 |
+| 上述兩者缺 DISPATCH 事件 | 兩例均保留查核 | `test_missing_dispatch_still_requires_reconciliation` 維持拒絕 |
+| 相符 ACTION、大寫 UUID、亂序與重連 | 送達且無補送，筆數不變 | `test_matching_dispatch_after_reconnect` 重連前後結果一致 |
+
+本修訂本機執行 `python3 -m pytest -q tests/full_v1/delivery` 65 通過，
+`python3 -m pytest -q tests/db/full_v1_delivery` 因未設定隔離 DB 連線而 73 略過，
+`python3 scripts/validate_repository.py` 通過，三者退出碼均為 0。
+修正版完整 SHA、同版 hosted DB 逐項結果與 CI 連結記於本卡 PR 及 handoff，交 Antigravity2 獨審。
+未發送真實通知、未驗正式 Work 完成或上線。

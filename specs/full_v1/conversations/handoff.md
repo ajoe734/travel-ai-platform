@@ -49,3 +49,34 @@
 - `/tmp/fv1dev2-env/bin/python -m pytest tests/full_v1/conversations -q`：退出碼 0，29 passed、0 failed、0 skipped（Python 3.12.3、pytest 8.3.4）。
 - `python3 scripts/validate_repository.py`：退出碼 0。`git diff --check`：退出碼 0。
 - 未驗：資料庫交易、多程序競爭、真實渠道與供應商、上線。
+
+## FV1-CHANNELS-DEV-7 修訂 v1.1｜接手版本型別
+
+以 dev `35e1c4cc601228feb411f40ae4b959982637e752` 為基線。三個不可變資料類別在
+`__post_init__` 共用 `_require_version`。只有內建 `int` 且大於等於零才有效，拒絕時拋出
+`ValueError`，不轉型。此規則適用於權威狀態 `HandoffState.version`、事件所見
+`HandoffEvent.base_version` 及擬稿或操作所見 `AiOutput.state_version`。
+非有限數、整數值的浮點數、布林與字串都不能進入版本比較。
+
+`apply_event` 與 `resume_plan` 依上述狀態判定轉移及接續。`outbound.py` 的
+`prepare_reply` 在入口和 `ReplyAccess.confirm` 經 `ReplyAccess.allows` 讀取狀態並呼叫
+`decide_output`。這些入口沿用原判定。FV1-CHANNELS 接回時仍須以
+`0001_tenancy_and_core_case.up.sql` 的 `owner_revision` 做條件更新，另驗跨程序接手及正式派送。
+
+### 離線驗收證據
+
+舊版為上述基線，修正版為 `e12d9fac3aeec17ad4a2f4767bc69b247636e2f4`，交審版只再補本文。
+在同租戶同案用 `float("nan")`、`True`、`1.0` 依序作下列探測（Python 3，捕捉
+`ValueError`，兩版退出碼均為 0）。測試使用合成資料與正式函式。
+
+| 觸發情境與位置 | 基線結果 | 修正版結果與證據 |
+| --- | --- | --- |
+| `apply_event` 對 HUMAN 版本 1 套用上述版本的 RETURN | 三者均 APPLIED，錯誤恢復 AI 版本 2 | 三者建立事件時均拋出 ValueError |
+| `decide_output` 對 AI 版本 1 判定上述版本的 REPLY | NaN 為 STALE_VERSION，True、1.0 誤放行 OK | 三者建立輸出時均拋出 ValueError |
+| 三欄位、兩事件、兩輸出種類及合法整數 | 在基線加入同一測試檔，50 failed、13 passed，退出碼 1 | 下列單檔測試 63 passed，退出碼 0 |
+| 合法接手、交還、重播、過期、UNKNOWN、接續與派送前重判 | 沿用 v1 契約及既有測試 | 完整 conversations 165 passed，退出碼 0，無跳過 |
+
+以 pytest 8.3.4 執行 `python -m pytest -q tests/full_v1/conversations/test_handoff_version_domain.py`
+及 `python -m pytest -q tests/full_v1/conversations`。
+`python3 scripts/validate_repository.py` 與 `git diff --check origin/dev` 退出碼均為 0。
+未執行資料庫、跨程序、真實渠道、供應商或上線驗收。同版獨審及 CI 由候選流程記錄。

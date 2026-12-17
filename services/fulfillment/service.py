@@ -79,6 +79,21 @@ def _booking_scope_matches(manifest):
     return manifest == [{"item_id": "booking", "operation": "booking.create"}]
 
 
+def _is_booking_root(task: dict[str, Any]) -> bool:
+    snapshot = task["request_snapshot"]
+    return (
+        task["kind"] == "ACTION" and task.get("parent_task_id") is None
+        and task["operation"] == "booking.create"
+        and isinstance(snapshot, dict) and bool(snapshot.get("quote_id"))
+        and task["business_key"] == f"booking.create:{snapshot['quote_id']}"
+    )
+
+
+def _require_booking_root(task: dict[str, Any]) -> None:
+    if not _is_booking_root(task):
+        raise WorkPhaseMismatchError("invalid booking root or business key")
+
+
 def _new_id() -> str:
     return str(uuid.uuid4())
 
@@ -198,6 +213,7 @@ class FulfillmentService:
         task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
         if task is None or task["lease_fence_token"] != fence_token or task["status"] not in ("EXECUTING", "WAITING", "UNKNOWN"):
             raise TaskLeaseContendedError(f"execution_task {task_id} is no longer held by fence {fence_token}")
+        _require_booking_root(task)
         return task
 
     # -- 1. Accept the order: query supply, form a quote, ask for consent ----
@@ -474,6 +490,7 @@ class FulfillmentService:
             task = execution_repository.get_execution_task(worker_conn, tenant_id=tenant_id, task_id=task_id)
             if task is None:
                 raise TaskNotFoundError(f"no execution_task {task_id}")
+            _require_booking_root(task)
             if task["status"] == "CANCELLED":
                 # Cancellation won the shared NEW predicate before this
                 # worker recorded a dispatch intent.  This is an expected
@@ -482,10 +499,6 @@ class FulfillmentService:
                 return {"task": task, "outcome": "CANCELLED_BEFORE_DISPATCH"}
             if task["status"] != "NEW":
                 raise WorkPhaseMismatchError(f"execution_task {task_id} is {task['status']}, not NEW")
-            if (task["kind"] != "ACTION" or task.get("parent_task_id") is not None
-                    or task["operation"] != "booking.create"
-                    or task["business_key"] != f"booking.create:{task['request_snapshot'].get('quote_id')}"):
-                raise WorkPhaseMismatchError("invalid booking root or business key")
             approval_repository.lock_authority(worker_conn, tenant_id)
             self._assert_dispatch_approval(worker_conn, tenant_id=tenant_id, task=task, now=now)
             checked = task
@@ -495,7 +508,7 @@ class FulfillmentService:
             )
             if task is None:
                 current = execution_repository.get_execution_task(worker_conn, tenant_id=tenant_id, task_id=task_id)
-                if current is not None and current["status"] == "CANCELLED":
+                if current is not None and _is_booking_root(current) and current["status"] == "CANCELLED":
                     return {"task": current, "outcome": "CANCELLED_BEFORE_DISPATCH"}
                 raise TaskLeaseContendedError(f"execution_task {task_id} was claimed or changed by another worker")
             # The conditional UPDATE locks the row. Roll back the claim if
@@ -554,6 +567,7 @@ class FulfillmentService:
             task = execution_repository.get_execution_task(worker_conn, tenant_id=tenant_id, task_id=task_id)
             if task is None:
                 raise TaskNotFoundError(f"no execution_task {task_id}")
+            _require_booking_root(task)
             if task["status"] in ("DONE", "FAILED", "CANCELLED"):
                 return {"task": task, "outcome": "ALREADY_TERMINAL_NO_OP"}
             if task["status"] not in ("EXECUTING", "WAITING", "UNKNOWN"):
@@ -564,6 +578,7 @@ class FulfillmentService:
             )
             if lease is None:
                 raise TaskLeaseContendedError(f"execution_task {task_id} lease is held by another worker")
+            _require_booking_root(lease)
             task = lease
             fence = task["lease_fence_token"]
             attempt_id = _new_id()
@@ -603,6 +618,7 @@ class FulfillmentService:
         task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
         if task is None:
             raise TaskNotFoundError(f"no execution_task {task_id}")
+        _require_booking_root(task)
         if str(task["work_id"]) != str(work_id):
             raise WorkPhaseMismatchError("execution_task does not belong to this Work")
         work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
@@ -692,7 +708,7 @@ class FulfillmentService:
             inbox_event_id = event_id
 
         task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
-        if task is None or task["status"] not in ("WAITING", "UNKNOWN"):
+        if task is None or not _is_booking_root(task) or task["status"] not in ("WAITING", "UNKNOWN"):
             outbox_inbox_repository.mark_inbox_processed(conn, tenant_id=tenant_id, event_id=inbox_event_id, processed_at=now)
             return {
                 "inbox_outcome": inbox_result.outcome, "applied": False,
@@ -707,6 +723,7 @@ class FulfillmentService:
             # Leave the inbox RECEIVED: a scheduler can safely replay it once
             # the holder finishes, rather than applying under a stale fence.
             return {"inbox_outcome": inbox_result.outcome, "applied": False, "task_status": task["status"]}
+        _require_booking_root(lease)
         task = lease
 
         attempt_id = _new_id()
