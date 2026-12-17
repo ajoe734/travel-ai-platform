@@ -3051,6 +3051,9 @@ class CandidateDriftDispatchTests(unittest.TestCase):
         supervisor.dispatch_ready_tasks(self.config, self.state, provider_report={"healthy": True})
 
     def test_cross_task_owner_once(self):
+        # #24 交接給 Claude 後改派 Antigravity2，原 owner 與候選代次未變。
+        self.task["reviewer"] = "Antigravity2"
+        self.task.pop("mutates_canonical")
         original = copy.deepcopy(self.task)
         self.tick()
         self.state = json.loads(json.dumps(self.state))
@@ -3062,6 +3065,37 @@ class CandidateDriftDispatchTests(unittest.TestCase):
         self.assertEqual(self.bus.load_status(self.config)["tasks"], [original])
         self.transaction.assert_not_called()
 
+
+    def test_native_rehandoff_requires_fresh_review_and_ci(self):
+        from test_ai_status import ai_status
+        self.tick()
+        self.queue.assert_called_once()
+        board = {"tasks": [self.task], "handoffs": [], "blockers": []}
+        key = self.task["id"]
+        branch, url = self.task["candidate_branch"], self.task["pr_url"]
+        new = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        with mock.patch.object(ai_status, "append_log"), mock.patch.dict(os.environ, {
+                "AI_NAME": "Codex", "CANDIDATE_SHA": new, "CANDIDATE_BRANCH": branch, "PR_URL": url
+        }, clear=True):
+            ai_status.command_progress(board, [key, "確認需重新交接"])
+            self.assertEqual(self.task["status"], "in_progress")
+            ai_status.command_handoff(board, [key, "Claude", "請獨審新版"])
+            self.assertEqual(self.task["status"], "review")
+            self.assertNotEqual(self.task["candidate_generation"], "g1")
+            self.assertFalse({"reviewed_sha", "ci_sha", "ci_status"} & self.task.keys())
+            os.environ.update(AI_NAME="Claude", REVIEWED_SHA=self.old)
+            with self.assertRaisesRegex(SystemExit, "REVIEWED_SHA"):
+                ai_status.command_approve(board, [key, "舊版"])
+            os.environ["REVIEWED_SHA"] = new
+            ai_status.command_approve(board, [key, "新版獨審"])
+            self.assertEqual(self.task["status"], "integrating")
+            os.environ.update(AI_NAME="Supervisor", CANDIDATE_HEAD_SHA=new, MERGE_SHA="b" * 40)
+            with self.assertRaisesRegex(SystemExit, "successful CI"):
+                ai_status.command_reconcile_candidate(board, [key])
+            del os.environ["MERGE_SHA"]
+            os.environ["CANDIDATE_CI_STATUS"] = "success"
+            ai_status.command_reconcile_candidate(board, [key])
+            self.assertEqual((self.task["ci_sha"], self.task["reviewed_sha"]), (new, new))
 
     def test_wip_requires_matching_reviewer_request(self):
         self.message = "wip(FV1-REUSE): anchor\n\nTask-ID: FV1-REUSE"

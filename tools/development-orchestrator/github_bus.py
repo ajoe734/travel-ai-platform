@@ -987,9 +987,17 @@ def drift_identity(task: dict[str, Any], repo: str, number: int, head: str) -> d
     if any(not isinstance(value, str) or not value.strip() for value in identity.values()):
         return None
     candidate = identity["candidate_sha"]
+    # 原交接保留當時的 reviewer，改派後只接受目前指定 reviewer 的接續指令。
+    handoff = task.get("candidate_review_handoff")
+    if not isinstance(handoff, dict):
+        return None
+    original = handoff.get("reviewer")
+    if (not isinstance(original, str) or not original.strip() or original == identity["owner"]
+            or handoff != {**identity, "reviewer": original}):
+        return None
     if (task.get("status") != "integrating" or task.get("mutates_canonical") is False
             or task.get("merge_sha") or task.get("reviewed_sha") != candidate
-            or task.get("candidate_review_handoff") != identity or identity["owner"] == identity["reviewer"]
+            or identity["owner"] == identity["reviewer"]
             or task.get("pr_url") != f"https://github.com/{repo}/pull/{number}"
             or identity["candidate_branch"] == "not_applicable" or head == candidate
             or not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (candidate, head))):
