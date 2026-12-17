@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import psycopg
 from psycopg.pq import TransactionStatus
+from psycopg.types.json import Jsonb
 
 from db.repository.outbox_inbox_repository import append_outbox_event
 from services.delivery.notification_state import _text
@@ -73,12 +74,12 @@ def _append(conn, tenant, notification, events, kind, body):
 
 
 def _original(conn, tenant, notification, sequence, body):
-    identity, payload = conn.execute(
-        """SELECT id, payload FROM outbox_event
+    identity, matches = conn.execute(
+        """SELECT id, payload = %s FROM outbox_event
            WHERE tenant_id = %s AND aggregate_type = %s AND aggregate_id = %s AND sequence = %s""",
-        (tenant, OUTBOX_AGGREGATE, notification, sequence),
+        (Jsonb(body), tenant, OUTBOX_AGGREGATE, notification, sequence),
     ).fetchone()
-    if payload != body:
+    if not matches:
         raise ValueError(f"conflicting notification event: {identity}")
     return str(identity)
 

@@ -201,3 +201,28 @@ def test_concurrent_retries(setup, app_database_url, case):
             assert future.result() == expected[-1][-1]
     assert rows(conn, tenant, note) == expected
     assert _replay(conn, tenant, note).state.status == ("UNKNOWN" if case == "DISPATCH" else "PENDING")
+
+
+def test_optional_reminder_and_late_delivery(setup):
+    from services.delivery.reminder_events import append_reminder_event
+    from test_reminder_events import ROUTE_V1, command
+
+    conn, tenant, work = setup
+    note = str(uuid4())
+    snapshot = dict(required=False, route=ROUTE_V1)
+    with db.tenant_transaction(conn, tenant):
+        write(conn, tenant, "ACTIVE")
+        result(conn, tenant, note, **snapshot)
+        append_reminder_event(conn, **command(tenant, note))
+        args = attempt(conn, tenant, work, note, **snapshot)
+        append_notification_dispatch(conn, **args)
+    pending = _replay(conn, tenant, note)
+    assert pending.state.requirement_met and pending.state.status == "UNKNOWN"
+    _receipt(conn, tenant, note, args["attempt_id"], "FAILED")
+    _receipt(conn, tenant, note, args["attempt_id"], "DELIVERED")
+    with pytest.raises(ValueError, match="prior dispatch"):
+        with db.tenant_transaction(conn, tenant):
+            later = attempt(conn, tenant, work, note, task=args["task_id"], number=2, **snapshot)
+            append_notification_dispatch(conn, **later)
+    assert len(rows(conn, tenant, note)) == 2
+    assert _replay(conn, tenant, note).state.status == "DELIVERED"
