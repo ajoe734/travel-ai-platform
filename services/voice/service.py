@@ -130,8 +130,10 @@ class VoiceService:
         session, case = locked
         if session["status"] != "ACTIVE" or session["case_owner_revision"] != case["owner_revision"]:
             raise VoiceStateConflict("only an ACTIVE session with current ownership may interrupt")
-        prior, next_revision = case_repository.revise_demand_with_prior(conn, tenant_id=tenant_id, case_id=session["case_id"])
-        voice_repository.interrupt_for_new_demand(conn, tenant_id=tenant_id, session_id=session_id, prior_demand_revision=prior)
+        prior, next_revision = case_repository.revise_demand_with_prior(conn, tenant_id=tenant_id, case_id=case["id"])
+        voice_repository.interrupt_for_new_demand(
+            conn, tenant_id=tenant_id, case_id=case["id"], prior_demand_revision=prior,
+        )
         return next_revision
 
     def issue_resume_challenge(self, conn: Any, *, tenant_id: str, session_id: str, proof: str, expires_at: str) -> str:
