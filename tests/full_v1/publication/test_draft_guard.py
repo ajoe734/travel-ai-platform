@@ -52,7 +52,7 @@ def draft(repo, monkeypatch):
     monkeypatch.setattr(insights, "asset_has_invalid_ancestor", Mock(return_value=False))
     monkeypatch.setattr(insights, "usable_asset_uses", Mock(return_value=[use.copy()]))
     binding = dict(tenant_id=TENANT, service_id="tour", work_id=WORK,
-                   channels={"website": {"description": [[SOURCE, 1]]}})
+                   scope_revision="1", channels={"website": {"description": [[SOURCE, 1]]}})
     content = dict(title="導覽", publication_sources=binding, eng11_proposal=dict(
         proposal_id=PROPOSAL, proposal_revision=2, asset_uses=[use]))
     row = repo.get_service_version.return_value

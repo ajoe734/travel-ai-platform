@@ -97,7 +97,19 @@ def _assert_approval_integrity(conn: Any, *, tenant_id: str, approval_id: str, n
         raise PublicationError("APPROVAL_SCOPE_MISMATCH")
 
 
+@dataclass
 class PublicationService:
+    context: Any = None
+
+    def _check_draft(self, conn, tenant_id, row, channel, *, preparing=False):
+        if not row["content"].get("publication_sources"):
+            raise PublicationError("DRAFT_BINDING_REQUIRED")
+        from .draft_guard import check_draft, DraftRejected
+        try:
+            check_draft(self.context, conn, tenant_id=tenant_id, row=row, channel=channel, preparing=preparing)
+        except DraftRejected as exc:
+            raise PublicationError(str(exc)) from exc
+
     def create_approved_version(self, conn: Any, *, tenant_id: str, service_id: str,
                                 version: int, content: dict[str, Any], approval_id: str, now: str,
                                 version_id: str | None = None, base_version: int | None = None,
@@ -161,6 +173,7 @@ class PublicationService:
                                            now=now, service_id=version_row["service_id"],
                                            version=service_version, content=version_row["content"],
                                            base_version=version_row["base_version"], channel=channel, account=account)
+                self._check_draft(conn, tenant_id, version_row, channel, preparing=True)
             except PublicationError as exc:
                 row = publications.observe_publication(conn, tenant_id=tenant_id, publication_id=publication_id,
                     expected_revision=publication["revision"], status="BLOCKED", failure_reason=str(exc))
@@ -184,6 +197,7 @@ class PublicationService:
                                                      connector_account_id=current["connector_account_id"], environment=current["environment"])
             if access is None or not access["publication_enabled"]:
                 raise PublicationError((access or {}).get("reason") or "CHANNEL_PUBLICATION_ACCESS_UNAVAILABLE")
+            self._check_draft(conn, tenant_id, current, current["channel"])
             connector.ensure_capability("publication.update", SideEffect.WRITE)
         except (PublicationError, CapabilityUnavailableError) as exc:
             row = publications.observe_publication(conn, tenant_id=tenant_id, publication_id=intent.publication_id,
