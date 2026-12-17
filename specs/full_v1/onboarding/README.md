@@ -44,3 +44,20 @@
 | 031、059 來源責任、演練與啟停 | Progress.operation_source、Onboarding.change、readiness.evaluate | test_restore_rehearse_selectively_enable_pause 兩版均通過。多來源衝突另由前表單元測試驗證。 |
 
 修復版重跑前述本機命令，導入 13 通過、3 因缺 PG 連線跳過，非 DB 618 通過，儲存庫與敏感資訊檢查均退出 0。Hosted PG 使用正式 schema 與 app_role，連接器為模擬。未驗 UI、真實渠道、供應商或部署。後續僅補此證據，最終候選另由 PR 同版 CI 核對。
+
+## PR #67 授權與導入恢復退修
+
+依 Antigravity2 對 [PR #67](https://github.com/ajoe734/travel-ai-platform/pull/67) 的退修，舊版為 `ade052e9a8976bbee094096e4e12633504dd7582`，命令修正版為 `5bc3315a49709eae57488e9e4b329f66a4ff854b`，加入 PG 回歸後為 `918467b06df6bba7f5ee8a281830ed0065f8796e`。最終候選只補驗收文件，完整 SHA 由任務交接與 PR head 對照。
+
+| 觸發情境與驗收 | 正式依據及修正位置 | 舊版重現 → 修正版 | 測試與邊界 |
+| --- | --- | --- | --- |
+| 1．059 自動套用持續政策 | [授權契約](../authorization/README.md)、authorization.policy.covers、onboarding.service._grant | 員工限定及未宣告跨資源範圍的批准都被帶入 → 僅 AI_AGENT 且明列 TENANT_TARGET_TYPE 可帶入，仍核對帳號、渠道、操作、餘額和唯一性 | test_grant_scope 由 1 通過、2 失敗變為 3 通過。PG test_auto_policy_and_withdraw 透過 AuthorizationService 建立及批准，先確認 get_grant 有效，再驗 ENABLE 與 WITHDRAW 後的阻擋。 |
+| 2．048 萬用服務鍵 | Onboarding.change 的 UNDERSTAND、source_context.model.Question、onboarding_revision | 星號及前後含空白的星號都能寫入 → 寫入前拒絕整批 | test_wildcard 由 2 失敗變為 2 通過。PG test_understand_resume_and_conflicts 另驗跨交易版本未變及後續合法命令。未修改既有歷史快照。 |
+| 3．002、048 旅行社來源關係 | UNDERSTAND 與 _answers 共用 _PREDICATES | 三組有效問題均被拒絕 → collection、fulfillment、notification 分別接受 collector、fulfiller、notifier，錯配仍拒絕 | test_relationship 由 3 失敗變為 3 通過。上述 PG 案例由無來源到同級來源衝突，逐欄核對 MISSING 與 CLARIFY。 |
+| 建議．059 政策期限 | Onboarding.change 的 POLICY | 無時區時間與資料庫時間比較引發 TypeError → 先以 ValueError 明示須含時區 | test_naive_expiry 由失敗變為通過。合法時間沿用 test_restore_rehearse_selectively_enable_pause。 |
+
+Python 3.12.3 使用 `/tmp/fv1dataenv/bin/python -m pytest -q tests/full_v1/onboarding/test_commands.py --tb=line`，同一組測試先放在舊版執行，退出 1（8 失敗、1 通過），修正後退出 0（9 通過）。單元測試替代 SQL 連線、get_grant 或載入的快照，期限案例另固定操作投影。PG 案例使用正式 schema、app_role、StoreSession、來源治理與授權 repository，僅使用合成身分、資料及模擬 PMS。
+
+在 918467b 執行 `python -m pytest -q tests/full_v1/onboarding tests/db/full_v1_onboarding -rs --disable-warnings`，22 通過、7 因 VM 未設定 PG 連線跳過。執行 `python -m pytest tests --ignore=tests/db -q --disable-warnings`，627 通過、307 警告。兩者與 `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py` 均退出 0。001–004、031、048、059 既有案例沿用前表。未驗瀏覽器、真實供應商或部署。
+
+918467b 的 [PR PostgreSQL job](https://github.com/ajoe734/travel-ai-platform/actions/runs/50072757875/job/154372335989) 執行 `pytest tests/db -v`，退出 0，163 通過、9 警告。逐項核對導入 7 例均為 PASSED，含上述 3 組 grant 與 1 組跨交易問題。另一次 [分支 push 驗證](https://github.com/ajoe734/travel-ai-platform/actions/runs/50072744480) 也通過，分支 DB 136 項與 PR 合併測試的 163 項分開計算。
