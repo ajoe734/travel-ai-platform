@@ -227,3 +227,28 @@ python -m pytest --import-mode=importlib -q --disable-warnings tests/db/full_v1_
 python scripts/validate_repository.py
 python scripts/check_secret_hygiene.py
 ```
+
+### 復原演練的兩種雜湊（a2782f5 → de89e45）
+
+[分支 CI 50128599714](https://github.com/ajoe734/travel-ai-platform/actions/runs/50128599714)
+在 a2782f5 的 PG 測試有 317 通過、1 失敗。唯一失敗為
+`tests/db/full_v1_recovery/test_restore_rehearsal.py:429`。同一情境在
+`tests/full_v1/ops/test_recovery_quote_contract.py::test_booking_quote_at_each_boundary[None]`
+重現。於 a2782f5 的 `snapshot = task["request_snapshot"]` 後加入
+`assert task["request_hash"] == request_hash(snapshot)`，執行下列第一條命令退出 1，兩雜湊不同。
+
+`FulfillmentService.approve_consent` 建立根任務與消耗授權時均呼叫
+`canonical_json.payload_hash`，輸入包含 `travel-approval-v1\n` 前綴。
+de89e45 的測試從正式 consume 寫入的儲存替身取回 use，核對 use ID、根任務與 use
+的雜湊，並另驗報價。下列命令在 Python 3.12 均退出 0，依序 7、161 通過。
+這些測試替換儲存、身分證據和供應商，未執行 PG 還原。
+
+```sh
+python -m pytest -q tests/full_v1/ops/test_recovery_quote_contract.py -x --tb=short --disable-warnings
+python -m pytest -q tests/full_v1/booking tests/full_v1/ops --disable-warnings --tb=short
+```
+
+DB 斷言仍待 Supervisor 擴入原檔。修正範圍僅匯入
+`from services.authorization import canonical_json`，第 429 行改用
+`canonical_json.payload_hash(snapshot)`，保留第 435 行的 `request_hash(content)`，
+再以同版 hosted PG 驗證。未變更正式雜湊、派送或復原資料。
