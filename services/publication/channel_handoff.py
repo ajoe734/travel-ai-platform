@@ -17,7 +17,9 @@ def _source(ctx, row, fields, now):
         return None
     refs = set()
     for predicate, versions in fields.items():
-        if predicate not in STATIC or not isinstance(versions, list):
+        if predicate not in STATIC or not isinstance(versions, list) or not versions:
+            return None
+        if any(not isinstance(v, list) or len(v) != 2 or type(v[1]) is not int for v in versions):
             return None
         question = Question(row["service_id"], row["channel"], predicate, "guest_terms", now)
         try:
@@ -32,7 +34,8 @@ def _source(ctx, row, fields, now):
                     and c.fact.channel == row["channel"] and c.fact.service == row["service_id"]
                     and c.external_ref.strip()):
                 refs.add(c.external_ref)
-    return refs.pop() if len(refs) == 1 else None
+    source = refs.pop() if len(refs) == 1 else None
+    return source if row["external_reference"] in (None, source) else None
 
 
 def _evidence(ctx, row, work_id, source, now):
@@ -42,23 +45,31 @@ def _evidence(ctx, row, work_id, source, now):
         FROM completion_evidence
         WHERE tenant_id=%s AND work_id=%s AND payload_ref=%s AND source_account=%s
           AND environment=%s AND source_revision=%s AND observed_at >= %s
-          AND observed_at <= clock_timestamp() AND btrim(external_ref)<>''
+          AND observed_at <= %s
           AND evidence_type IN ('CHANNEL_PUBLICATION_MANUAL_REPORT','CHANNEL_PUBLICATION_READBACK')
         ORDER BY observed_at DESC, id DESC
     """, (ctx.tenant, work_id, row["business_key"], row["connector_account_id"],
-          row["environment"], str(row["desired_version"]), row["created_at"])).fetchall()
+          row["environment"], str(row["desired_version"]), row["created_at"], now)).fetchall()
     expected = payload_hash(dict(publication_id=row["id"], channel=row["channel"],
         external_reference=source, observed_sales_state="LIVE_VERIFIED", source_revision=str(row["desired_version"])))
-    report = readback = None
+    report = readback = latest = None
+    disputed = False
     for key, kind, ref, at, verified, verifier, digest in records:
         if kind == "CHANNEL_PUBLICATION_MANUAL_REPORT":
-            if report is None:
+            if report is None and ref and ref.strip():
                 report = dict(id=str(key), ref=ref, reported_at=at.isoformat())
-        elif (readback is None and source and ref == source and verified and at <= verified <= now
-              and verifier == "publication-live-v1" and digest == expected
-              and row["external_reference"] in (None, ref)):
-            readback = dict(id=str(key), ref=ref, observed_at=at.isoformat(), verified_at=verified.isoformat())
-    return report, readback
+            continue
+        # 不退回較舊的成功證據。同一觀測時間若有矛盾，保守等待下次查回。
+        if latest is not None and at < latest:
+            continue
+        latest = at
+        if (source and ref == source and verified and at <= verified <= now
+                and verifier == "publication-live-v1" and digest == expected):
+            if readback is None:
+                readback = dict(id=str(key), ref=ref, observed_at=at.isoformat(), verified_at=verified.isoformat())
+        else:
+            disputed = True
+    return report, None if disputed else readback
 
 
 def describe(ctx, row, access, now):

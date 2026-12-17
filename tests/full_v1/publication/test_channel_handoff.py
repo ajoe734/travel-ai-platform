@@ -108,3 +108,16 @@ def test_tenant_scope(blocked, repo):
     repo.get_publication_service_version.return_value = dict(row, tenant_id="other")
     with pytest.raises(PublicationError, match="NOT_FOUND"):
         restart(ctx, row)
+
+
+def test_newer_unconfirmed_readback_does_not_reuse_old_success(blocked):
+    ctx, row = blocked
+    ref = "offer-ota-4"
+    digest = payload_hash(dict(publication_id=row["id"], channel="ota-4", external_reference=ref,
+                               observed_sales_state="LIVE_VERIFIED", source_revision="2"))
+    ctx.conn.evidence = [
+        ("new", "CHANNEL_PUBLICATION_READBACK", ref, AT, None, "publication-live-v1", None),
+        ("old", "CHANNEL_PUBLICATION_READBACK", ref, AT, AT, "publication-live-v1", digest),
+    ]
+    view = restart(ctx, row)
+    assert view["state"] == "MANUAL_REQUIRED" and view["readback"] is None
