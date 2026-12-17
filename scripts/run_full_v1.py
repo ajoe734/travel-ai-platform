@@ -62,6 +62,8 @@ def bootstrap(admin, app):
         with psycopg.connect(**app) as login:
             require(login.execute("""SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole
                                     OR rolcreatedb) AND pg_has_role('app_role','MEMBER')
+                                    AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname='app_role'
+                                                    AND (rolsuper OR rolbypassrls OR rolcanlogin))
                                     FROM pg_roles WHERE rolname=session_user""").fetchone() == (True,),
                     "需要非管理員 app_role 成員")
         fresh = not conn.execute("""SELECT EXISTS (SELECT FROM pg_class c JOIN pg_namespace n
@@ -78,10 +80,8 @@ def bootstrap(admin, app):
                 seed.enroll(conn, seed.DEFAULT, actor, app["user"])
         require(set(conn.execute("SELECT id::text,environment,organization_id FROM tenant").fetchall())
                 == {(x["store"], "TEST", seed.DEFAULT) for x in stores}, "據點不符")
-        counts = conn.execute("""SELECT (SELECT count(*) FROM tenant), (SELECT count(*) FROM work),
-                                 (SELECT count(*) FROM source_version)""").fetchone()
         with db.connect(make_conninfo(**app)) as client:
-            for x, other in (stores, stores[::-1]):
+            for x, other in (stores, reversed(stores)):
                 with full_v1.store_transaction(client, tenant_id=x["store"], actor_id=actor):
                     if fresh:
                         seed.itinerary(client, x)
@@ -95,11 +95,11 @@ def bootstrap(admin, app):
                     require(client.execute("SELECT count(*) FROM supply_item").fetchone() == (4,)
                             and client.execute("SELECT count(*) FROM notification_condition").fetchone()
                             == (1,), "分項或通知責任不完整")
-        require(counts == (2, 2, 0 if fresh else 2), "資料筆數不符")
-        sources = conn.execute("SELECT count(*) FROM source_version").fetchone()[0]
-        require(sources == 2, "來源筆數不符")
+        counts = conn.execute("""SELECT (SELECT count(*) FROM tenant), (SELECT count(*) FROM work),
+                                 (SELECT count(*) FROM source_version)""").fetchone()
+        require(counts == (2, 2, 2), "資料筆數不符")
         return dict(mode="offline", application_ready=False, seeded=fresh,
-                    stores=counts[0], works=counts[1], source_versions=sources)
+                    stores=counts[0], works=counts[1], source_versions=counts[2])
 
 
 def main():
