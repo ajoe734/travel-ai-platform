@@ -87,6 +87,92 @@ def _add_seconds(timestamp: str, seconds: float) -> str:
     return (parse_timestamp(timestamp) + timedelta(seconds=seconds)).isoformat()
 
 
+def _notification_task(conn, tenant_id, work_id, order_id, channel):
+    if not isinstance(order_id, (str, uuid.UUID)):
+        raise ValueError("invalid notification order UUID")
+    order = uuid.UUID(str(order_id))
+    if str(order_id).lower() != str(order):
+        raise ValueError("expected hyphenated order UUID")
+
+    # Lock before looking for aliases, including when there is no task yet.
+    bound = conn.execute("""
+        SELECT c.work_id FROM work_context c
+        JOIN order_record o ON (o.tenant_id, o.id) = (c.target_tenant_id, c.target_id)
+        WHERE c.tenant_id = %s AND c.work_id = %s AND c.ref_kind = 'ORDER' AND o.id = %s
+        FOR UPDATE OF o, c
+    """, (tenant_id, work_id, order)).fetchone()
+    if not bound:
+        raise WorkPhaseMismatchError("order is not bound to this work")
+
+    # Match either side independently so a damaged snapshot or key cannot
+    # hide an earlier dispatch. Keep the channel suffix case-sensitive.
+    suffix = f":{channel}"
+    matches = conn.execute("""
+        SELECT id FROM execution_task
+        WHERE tenant_id = %s AND operation = 'notification.send' AND (
+            (request_snapshot->>'channel' = %s AND
+             translate(replace(lower(request_snapshot->>'order_id'), 'urn:uuid:', ''), '{}-', '') = %s)
+            OR (right(business_key, length(%s)) = %s AND
+                translate(replace(lower(left(business_key, -length(%s))), 'urn:uuid:', ''), '{}-', '') = %s)
+        ) FOR UPDATE
+    """, (tenant_id, channel, order.hex, suffix, suffix, suffix, f"notification.send:{order.hex}")).fetchall()
+    if not matches:
+        snapshot = {"order_id": str(order), "channel": channel}
+        return execution_repository.create_execution_task(
+            conn, tenant_id=tenant_id, task_id=_new_id(), work_id=work_id, kind="ACTION",
+            operation="notification.send", business_key=f"notification.send:{order}:{channel}",
+            request_hash=_hash_snapshot(snapshot), request_snapshot=snapshot,
+            postcondition_version="notification-v1", postcondition={"delivered_or_accepted": True},
+        )
+    if len(matches) != 1:
+        raise TaskLeaseContendedError("multiple notification tasks require reconciliation")
+
+    task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=matches[0][0])
+    snapshot = task["request_snapshot"]
+    raw = snapshot.get("order_id") if isinstance(snapshot, dict) else None
+    try:
+        same_order = isinstance(raw, str) and uuid.UUID(raw) == order
+    except ValueError:
+        same_order = False
+    if (not same_order or task["work_id"] != bound[0] or task["kind"] != "ACTION"
+            or snapshot != {"order_id": raw, "channel": channel}
+            or task["business_key"] != f"notification.send:{raw}:{channel}"
+            or task["request_hash"] != _hash_snapshot(snapshot)
+            or task["postcondition_version"] != "notification-v1"
+            or task["postcondition"] != {"delivered_or_accepted": True}):
+        raise TaskLeaseContendedError("notification identity requires reconciliation")
+    _check_notification_history(conn, task)
+    return task
+
+
+def _check_notification_history(conn, task):
+    rows = conn.execute("""
+        SELECT a.attempt_kind, a.request_hash, o.transport_result, o.outcome, o.evidence_ref, o.external_ref
+        FROM execution_attempt a LEFT JOIN execution_attempt_observation o
+          ON (o.tenant_id, o.attempt_id) = (a.tenant_id, a.id)
+        WHERE a.tenant_id = %s AND a.task_id = %s ORDER BY a.attempt_no, o.sequence
+    """, (task["tenant_id"], task["id"])).fetchall()
+    confirmations = conn.execute("""
+        SELECT work_id, payload_ref, external_ref FROM completion_evidence
+        WHERE tenant_id = %s AND task_id = %s AND evidence_type = 'NOTIFICATION_DELIVERY_CONFIRMATION'
+    """, (task["tenant_id"], task["id"])).fetchall()
+    failure = ("DISPATCH", task["request_hash"], "RESPONSE_RECEIVED", "FAILED", None, None)
+    if task["status"] == "NEW" and not rows and not confirmations:
+        return
+    if task["status"] == "FAILED" and not confirmations and rows and all(row == failure for row in rows):
+        return
+    if task["status"] == "DONE" and rows:
+        kind, digest, transport, outcome, evidence, external = rows[-1]
+        if digest == task["request_hash"] and transport == "RESPONSE_RECEIVED" and outcome == "SUCCEEDED":
+            if (kind == "DISPATCH" and evidence == f"notifier:{task['business_key']}"
+                    and all(row == failure for row in rows[:-1])):
+                return
+            if (kind == "RECONCILE" and evidence and external
+                    and confirmations == [(task["work_id"], evidence, external)]):
+                return
+    raise TaskLeaseContendedError(f"notification task {task['id']} requires reconciliation")
+
+
 class FulfillmentService:
     def __init__(self, connector: Connector, *, catalog: QuoteCatalog | None = None,
                  authority_factory=None, worker_connection_factory: Callable[[], Any] | None = None) -> None:
@@ -663,21 +749,15 @@ class FulfillmentService:
     # -- 8. Notification: its own task, failure never reopens the booking ----
 
     def send_notification(
-        self, conn, *, tenant_id: str, work_id: str, order_id: str, channel: str, now: str,
+        self, conn, *, tenant_id: str, work_id: str, order_id: str | uuid.UUID, channel: str, now: str,
         notifier: Callable[[], bool], holder: str = "notification-worker",
     ) -> dict[str, Any]:
         """SD-W-09: a notification failure must only ever retry the
         notification; it must never roll back the booking's own success or
         its evidence. This is why notification is its own ExecutionTask with
         its own business_key/postcondition, not a field on the booking task."""
-        business_key = f"notification.send:{order_id}:{channel}"
-        snapshot = {"order_id": order_id, "channel": channel}
-        task = execution_repository.create_execution_task(
-            conn, tenant_id=tenant_id, task_id=_new_id(), work_id=work_id, kind="ACTION",
-            operation="notification.send", business_key=business_key, request_hash=_hash_snapshot(snapshot),
-            request_snapshot=snapshot, postcondition_version="notification-v1",
-            postcondition={"delivered_or_accepted": True},
-        )
+        task = _notification_task(conn, tenant_id, work_id, order_id, channel)
+        business_key = task["business_key"]
         if task["status"] == "DONE":
             return task
         if task["status"] not in ("NEW", "FAILED"):
