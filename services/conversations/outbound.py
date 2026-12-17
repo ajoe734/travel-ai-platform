@@ -105,6 +105,13 @@ def prepare_reply(
         if terms is None or (terms.tenant_id, terms.case_id, terms.traveler_id, terms.order_id) != scope:
             return None
         text = _render(terms, locale, scale_for)
+        if text is None:
+            return None
+        # 成交來源與幣別精度查詢期間都可能撤權。最後只核對本次輸出的範圍。
+        current = resolver.current_view(subject, output.case_id)
+        if (current is None or current.traveler_id != view.traveler_id
+                or order_id not in current.order_ids):
+            return None
     else:
         return None
     if draft is not None and (type(draft) is not str or draft != text):
