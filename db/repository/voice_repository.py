@@ -140,9 +140,26 @@ def append_turn(conn: psycopg.Connection, *, tenant_id: str, turn_id: str, sessi
     )
 
 
-def interrupt_for_new_demand(conn: psycopg.Connection, *, tenant_id: str, session_id: str, prior_demand_revision: int) -> None:
-    conn.execute("UPDATE voice_playback SET status='INTERRUPTED' WHERE tenant_id=%s AND session_id=%s AND demand_revision=%s AND status IN ('QUEUED','PLAYING')", (tenant_id, session_id, prior_demand_revision))
-    conn.execute("UPDATE voice_turn SET status='SUPERSEDED' WHERE tenant_id=%s AND session_id=%s AND demand_revision<=%s AND status IN ('PARTIAL','FINAL','CONFIRMED')", (tenant_id, session_id, prior_demand_revision))
+def interrupt_for_new_demand(conn: psycopg.Connection, *, tenant_id: str, case_id: str,
+                             prior_demand_revision: int) -> None:
+    """呼叫端已鎖定發起會話與案件。只讀取其他會話的歸屬，避免反向鎖定。"""
+    params = (tenant_id, case_id, prior_demand_revision)
+    conn.execute(
+        """UPDATE voice_playback AS p SET status='INTERRUPTED'
+           FROM voice_session AS s
+           WHERE s.tenant_id=%s AND s.case_id=%s
+             AND p.tenant_id=s.tenant_id AND p.session_id=s.id
+             AND p.demand_revision<=%s AND p.status IN ('QUEUED','PLAYING')""",
+        params,
+    )
+    conn.execute(
+        """UPDATE voice_turn AS t SET status='SUPERSEDED'
+           FROM voice_session AS s
+           WHERE s.tenant_id=%s AND s.case_id=%s
+             AND t.tenant_id=s.tenant_id AND t.session_id=s.id
+             AND t.demand_revision<=%s AND t.status IN ('PARTIAL','FINAL','CONFIRMED')""",
+        params,
+    )
 
 
 def create_playback(conn: psycopg.Connection, *, tenant_id: str, playback_id: str, session_id: str, demand_revision: int) -> None:

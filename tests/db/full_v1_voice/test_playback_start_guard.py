@@ -79,7 +79,7 @@ def test_other_session_correction(conn, tenant_a, queued):
             voice.set_playback_status(conn, **key, status="PLAYING")
         current = voice.create_playback(conn, **scope, demand_revision=2)
         voice.set_playback_status(conn, tenant_id=tenant_a, playback_id=current, status="PLAYING")
-        assert state(conn, key) == "QUEUED"
+        assert state(conn, key) == "INTERRUPTED"
         assert state(conn, dict(tenant_id=tenant_a, playback_id=current)) == "PLAYING"
 
 
