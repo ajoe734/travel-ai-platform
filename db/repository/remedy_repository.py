@@ -148,3 +148,22 @@ def reopen_complaint(
     return _record(conn, tenant_id, complaint_id, revision, "REOPENED",
                    {**request, "previous_status": status, "previous_resolution": previous,
                     "active_actions": actions}, now)
+
+
+def due_complaints(conn: psycopg.Connection, *, tenant_id: str, as_of: datetime) -> list[dict]:
+    """只回傳目前版本已到期的待辦，舊事件保留供查核。"""
+    if not isinstance(as_of, datetime) or as_of.utcoffset() is None:
+        raise ValueError("as_of must include a time zone")
+    rows = conn.execute(
+        """SELECT c.id::text, c.revision, e.payload
+             FROM complaint c JOIN outbox_event e
+               ON e.tenant_id=c.tenant_id AND e.aggregate_id=c.id
+              AND e.aggregate_type='Complaint' AND e.sequence=c.revision
+            WHERE c.tenant_id=%s AND c.status IN ('WAITING_CUSTOMER','RESOLVING','REOPENED')
+              AND (e.payload->>'due_at')::timestamptz <= %s
+            ORDER BY (e.payload->>'due_at')::timestamptz, c.id""",
+        (tenant_id, as_of),
+    ).fetchall()
+    return [{"complaint_id": cid, "revision": revision, "due_at": payload["due_at"],
+             "unresolved_items": payload["unresolved_items"], "active_actions": payload["active_actions"]}
+            for cid, revision, payload in rows]

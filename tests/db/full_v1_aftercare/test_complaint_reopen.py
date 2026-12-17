@@ -158,3 +158,20 @@ def test_follow_up_guards_and_rollback(conn, complaint, tenant_b):
             repo.follow_up_complaint(conn, **complaint, expected_revision=1, **todo)
         raise RuntimeError("rollback")
     assert snapshot(conn, **complaint) == (("RESOLVING", 1, None), [])
+
+
+def test_due_queue_tracks_current_revision(conn, complaint, tenant_b):
+    tenant = complaint["tenant_id"]
+    due = request()["due_at"]
+    later = due + timedelta(days=1)
+    with db.tenant_transaction(conn, tenant):
+        for revision, deadline in enumerate([due, later], start=1):
+            repo.follow_up_complaint(conn, **complaint, expected_revision=revision,
+                unresolved_items=["等待單據"], due_at=deadline, customer_responded=False)
+        assert repo.due_complaints(conn, tenant_id=tenant, as_of=due) == []
+        assert repo.due_complaints(conn, tenant_id=tenant_b, as_of=later) == []
+        assert repo.due_complaints(conn, tenant_id=tenant, as_of=later) == [
+            {"complaint_id": complaint["complaint_id"], "revision": 3,
+             "due_at": later.isoformat(), "unresolved_items": ["等待單據"], "active_actions": []}]
+        close(conn, complaint, 3)
+        assert repo.due_complaints(conn, tenant_id=tenant, as_of=later) == []
