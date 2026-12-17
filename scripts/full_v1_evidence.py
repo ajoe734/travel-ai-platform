@@ -3,6 +3,9 @@
 rows.json 是陣列。每列含 id、candidate_sha、case（完整 pytest nodeid）、
 entry、environment、data_source、expected（矩陣原文）、observed、status、
 receipt（相對於清單的 JSON 路徑）。未執行與外部待驗可先只填 id 和 status。
+receipt 若為 .log/.txt 的 CI 原始紀錄，改由紀錄內 actions/checkout 的
+`git log -1 --format=%H` 取得檢出版本（去時間前綴；缺少、多個不同或無法判定即不認列），
+並要求該列帶 run_id、run_attempt、job 綁定；原始檔不改寫，報告附 sha256。
 收據以 candidate_sha、run_id（可追查的執行識別）、log（既有 pytest -v
 輸出文字，不含 CI 時間前綴）封裝，可供多列共用。保留原始執行紀錄，不需重跑或改寫。
 059 另需供應商測試或正式環境收據的 account_scope 和 operations。
@@ -12,6 +15,7 @@ receipt（相對於清單的 JSON 路徑）。未執行與外部待驗可先只�
 資料庫、模擬呼叫次數與外部操作證據，不能以此清單判定發布。
 """
 import argparse
+import hashlib
 import json
 import re
 from collections import Counter, defaultdict
@@ -25,6 +29,13 @@ RESULT = re.compile(
     r"^(?P<case>\S+?\.py::.+?) +(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)"
     r"(?: +\(.*\))?(?: +\[ *\d+%\])? *$"
 )
+PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+CHECKOUT_GROUP = re.compile(r"^##\[group\]Run actions/checkout(?:@(?P<ref>\S*))?$", re.IGNORECASE)
+CHECKOUT_CMD = re.compile(r"^\[command\](?:/\S+/)?git log -1 --format='?%H'?$")
+FULL_SHA = re.compile(r"'?([0-9a-f]{40})'?")
+RAW_SUFFIXES = (".log", ".txt")
+RAW_FIELDS = ("run_id", "run_attempt", "job")
 
 
 def present(value):
@@ -59,10 +70,92 @@ def read_matrix(path=MATRIX, index=INDEX):
     return matrix
 
 
-def read_receipt(path, sha):
+def parse_ci_log(text):
+    """解析 GitHub Actions 原始紀錄：去時間前綴與 ANSI，逐次判定 checkout 步驟。
+
+    每個 `##[group]Run actions/checkout` 開始一個檢出步驟，範圍到下一個 `##[group]Run ` 步驟
+    （含其他檢出）或檔尾；`Checking out the ref` 等子群組先結束、之後才輸出
+    `git log -1 --format=%H` 的原格式亦屬同一步驟。步驟內每個 git log 命令都須緊接完整 40 位 SHA，
+    步驟內沒有任何 git log 命令或輸出不完整者記為 None（無法核實，呼叫端拒絕）。
+    步驟外的一般 git log 不算。回傳的文字自首次有效檢出之後起，保留其後各同版區段的結果（異版由呼叫端拒絕）。
+    回傳 (文字, 依序出現的檢出 SHA，無法核實者為 None)。"""
+    lines = [ANSI.sub("", PREFIX.sub("", line, count=1)).rstrip("\r")
+             for line in text.splitlines()]
+    checkouts = []
+    first_end = None
+    number = 0
+    while number < len(lines):
+        head = CHECKOUT_GROUP.match(lines[number].strip())
+        if not head:
+            number += 1
+            continue
+        bad_ref = not head.group("ref")
+        end = next((i for i in range(number + 1, len(lines))
+                    if lines[i].strip().startswith("##[group]Run ")), len(lines))
+        step_found = []
+        pos = number + 1
+        while pos < end:
+            if CHECKOUT_CMD.fullmatch(lines[pos].strip()):
+                nxt = pos + 1
+                while nxt < end and not lines[nxt].strip():
+                    nxt += 1
+                found = FULL_SHA.fullmatch(lines[nxt].strip()) if nxt < end else None
+                step_found.append(found[1] if found else None)
+                if first_end is None and not bad_ref:
+                    first_end = nxt if found else pos
+                pos = nxt + 1 if found else pos + 1
+            else:
+                pos += 1
+        checkouts.extend([None] if bad_ref else step_found or [None])
+        number = end
+    if first_end is None:
+        return "\n".join(lines), checkouts
+    return "\n".join(lines[first_end + 1:]), checkouts
+
+
+def normalize_binding(row):
+    """run_id、job 須為非空字串；run_attempt 須為正整數（int 或十進位字串，不含 bool、0、前導 0）。"""
+    attempt = row.get("run_attempt")
+    if isinstance(attempt, bool) or not isinstance(attempt, (int, str)):
+        return None
+    attempt = str(attempt).strip()
+    if not re.fullmatch(r"[1-9][0-9]*", attempt, re.ASCII):
+        return None
+    if not (present(row.get("run_id")) and present(row.get("job"))):
+        return None
+    return {"run_id": row["run_id"].strip(), "run_attempt": attempt, "job": row["job"].strip()}
+
+
+def missing_binding(row):
+    miss = []
+    for f in RAW_FIELDS:
+        probe = {"run_id": "1", "run_attempt": "1", "job": "1"}
+        probe[f] = row.get(f)
+        if normalize_binding(probe) is None:
+            miss.append(f"missing_{f}")
+    return miss
+
+
+def read_raw_receipt(path, binding):
+    raw = path.read_bytes()
+    log, checkouts = parse_ci_log(raw.decode("utf-8"))
+    if not checkouts:
+        raise ValueError("missing_checkout_sha")
+    if None in checkouts or len(set(checkouts)) != 1:
+        raise ValueError("ambiguous_checkout_sha")
+    data = dict(candidate_sha=checkouts[0], log=log, raw_sha256=hashlib.sha256(raw).hexdigest(),
+                checkout_count=len(checkouts), **binding)
+    return data
+
+
+def read_receipt(path, sha, binding=None):
     if not path.is_file():
         raise ValueError("receipt_missing")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    is_raw = path.suffix.lower() in RAW_SUFFIXES
+    if is_raw:
+        data = read_raw_receipt(path, binding or {})
+    else:
+        data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not present(data.get("run_id")):
         raise ValueError("invalid_receipt")
     if data.get("candidate_sha") != sha:
@@ -74,10 +167,10 @@ def read_receipt(path, sha):
         match = RESULT.fullmatch(line.strip())
         if match:
             results[match["case"]].append(match["result"])
-    return data, results
+    return data, results, is_raw
 
 
-def check_row(row, spec, sha, directory, cache):
+def check_row(row, spec, sha, directory, cache, bindings=None):
     status = row.get("status")
     if status not in STATUSES:
         return "not_run", ["invalid_status"]
@@ -98,9 +191,16 @@ def check_row(row, spec, sha, directory, cache):
         path = (directory / row["receipt"]).resolve()
         if not path.is_relative_to(directory) or Path(row["receipt"]).is_absolute():
             return "not_run", ["invalid_receipt_path"]
+        binding = None
+        if path.suffix.lower() in RAW_SUFFIXES:
+            binding = normalize_binding(row)
+            if binding is None:
+                return "not_run", missing_binding(row)
+            if bindings is not None and len(bindings.get(path, ())) > 1:
+                return "not_run", ["conflicting_receipt_binding"]
         if path not in cache:
-            cache[path] = read_receipt(path, sha)
-        receipt, results = cache[path]
+            cache[path] = read_receipt(path, sha, binding)
+        receipt, results, is_raw = cache[path]
     except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError):
         return "not_run", ["unreadable_receipt"]
     except ValueError as exc:
@@ -109,6 +209,9 @@ def check_row(row, spec, sha, directory, cache):
     for field in ("environment", "data_source", "entry"):
         if field in receipt and receipt[field] != row[field]:
             return "not_run", [f"{field}_mismatch"]
+    if is_raw:
+        cache.setdefault("trace", {}).setdefault(path, []).append(
+            {"id": row["id"], "case": row["case"]})
     outcomes = results.get(row["case"], [])
     if len(outcomes) != 1:
         return "not_run", ["ambiguous_result" if outcomes else "missing_result"]
@@ -152,25 +255,39 @@ def audit(rows, sha, directory, matrix):
         if present(row.get("case")) and row.get("status") in ("passed", "failed", "skipped"):
             cases[row["case"]] += 1
 
+    directory = directory.resolve()
     cache = {}
+    bindings = defaultdict(set)
+    for claims in grouped.values():
+        for row in claims:
+            if row.get("status") in ("passed", "failed", "skipped") and present(row.get("receipt")):
+                rpath = (directory / row["receipt"]).resolve()
+                if rpath.suffix.lower() in RAW_SUFFIXES:
+                    bound = normalize_binding(row)
+                    if bound is not None:
+                        bindings[rpath].add(tuple(bound[f] for f in RAW_FIELDS))
     counts = dict.fromkeys(STATUSES, 0)
     gaps = []
-    directory = directory.resolve()
     for key, spec in matrix.items():
         claims = grouped[key]
         if len(claims) != 1:
             status, issues = "not_run", ["duplicate_id" if claims else "missing_id"]
         else:
             row = claims[0]
-            status, issues = check_row(row, spec, sha, directory, cache)
+            status, issues = check_row(row, spec, sha, directory, cache, bindings)
             if present(row.get("case")) and cases[row["case"]] > 1:
                 status = "not_run"
                 issues.append("duplicate_case")
         counts[status] += 1
         if issues:
             gaps.append({"id": key, **spec, "status": status, "issues": issues})
+    trace = cache.get("trace", {})
+    receipts = [{k: v[0][k] for k in ("candidate_sha", "run_id", "run_attempt", "job",
+                                      "raw_sha256", "checkout_count") if k in v[0]}
+                | {"receipt": str(k.relative_to(directory)), "cases": trace.get(k, [])}
+                for k, v in cache.items() if isinstance(k, Path) and v[2]]
     return {"candidate_sha": sha, "complete": not errors and not gaps,
-            "counts": counts, "gaps": gaps, "errors": errors}
+            "counts": counts, "gaps": gaps, "errors": errors, "raw_receipts": receipts}
 
 
 def main():
