@@ -377,14 +377,15 @@ def cost_summary_by_outcome(
     closed reporting period.
     """
     rows = conn.execute(
-        """SELECT outcome, cost_status, currency, SUM(amount_minor_units), COUNT(*)
+        """SELECT outcome, cost_status, currency, currency_scale_ref, SUM(amount_minor_units), COUNT(*)
            FROM operational_cost_record
            WHERE tenant_id=%s AND occurred_at >= %s AND occurred_at < %s
              AND NOT EXISTS (SELECT 1 FROM operational_cost_record final
                              WHERE final.tenant_id=operational_cost_record.tenant_id
                                AND final.supersedes_cost_id=operational_cost_record.id
                                AND final.occurred_at < %s)
-           GROUP BY outcome, cost_status, currency ORDER BY outcome, cost_status, currency""",
+           GROUP BY outcome, cost_status, currency, currency_scale_ref
+           ORDER BY outcome, cost_status, currency, currency_scale_ref""",
         (tenant_id, period_start, period_end, period_end),
     ).fetchall()
     automatic = conn.execute(
@@ -411,7 +412,7 @@ def cost_summary_by_outcome(
         "period_end": period_end,
         "by_outcome": [
             {"outcome": row[0], "cost_status": row[1], "currency": row[2],
-             "amount_minor_units": row[3], "record_count": row[4]}
+             "currency_scale_ref": row[3], "amount_minor_units": row[4], "record_count": row[5]}
             for row in rows
         ],
         "automatic_success_case_count": automatic,
