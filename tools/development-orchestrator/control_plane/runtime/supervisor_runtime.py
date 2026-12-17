@@ -2225,11 +2225,12 @@ def start_worker_for_request(
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
     verification = (request_metadata.get("task") or {}).get("owner_verification")
-    def verification_error():
+
+    def verification_error() -> str | None:
         current_map = task_index_from_status(config, load_status(config))
         current = current_map.get(request.task_id, {})
         event = owner_verification_event(config, current, current_map)
-        if (not event or request.reason != event["reason"] or event["task"] != request_metadata["task"]
+        if (not event or request.reason != event["reason"] or not verification_matches(event, request_metadata["task"])
                 or event["target_agent"] != display_name_for(config, agent["id"])):
             return "dispatch_verification_changed"
         if (verification_held(config, state, current)
@@ -6398,7 +6399,7 @@ def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], t
     if "owner_verification" in payload:
         current = owner_verification_event(config, task_map.get(event.get("task_id"), {}), task_map)
         if (not current or current["key"] != event.get("event_key") or reason != current["reason"]
-                or event.get("target_display_name") != current["target_agent"] or payload != current["task"]):
+                or event.get("target_display_name") != current["target_agent"] or not verification_matches(current, payload)):
             return "Skipped stale candidate owner verification."
         return None
     expected_key = current_dispatch_event_key(config, event, task_map)
@@ -9177,6 +9178,11 @@ def refresh_chair_review_state(
         f"Chair review from {active.get('agent')} finished without producing the required JSON report.",
         event_type="chair_review_missing_output",
     )
+
+
+def verification_matches(event, payload):
+    # note 只更新摘要，不能讓尚未送達的核實事件無聲失效。
+    return {**payload, "next": event["task"]["next"]} == event["task"]
 
 
 def verification_delivered(state, task_id, key):

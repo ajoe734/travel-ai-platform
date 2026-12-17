@@ -3065,7 +3065,6 @@ class CandidateDriftDispatchTests(unittest.TestCase):
         self.assertEqual(self.bus.load_status(self.config)["tasks"], [original])
         self.transaction.assert_not_called()
 
-
     def test_delivery_replay_after_restart_and_seen_cache_rotation(self):
         self.tick()
         raw = self.queue.call_args.args[1]
@@ -3157,6 +3156,23 @@ class CandidateDriftDispatchTests(unittest.TestCase):
                 self.queue.assert_not_called()
                 self.transaction.assert_not_called()
 
+    def test_incomplete_compare_and_invalid_handoff_do_not_dispatch(self):
+        for change in ({"candidate_review_handoff": None}, {"candidate_generation": "stale"},
+                       {"reviewed_sha": self.head}, {"owner": "Claude"}, {"merge_sha": self.old}):
+            with self.subTest(change=change), mock.patch.dict(self.task, change):
+                self.tick()
+                self.queue.assert_not_called()
+        for change in ({"status": "diverged"}, {"total_commits": 2}, {"base_commit": {"sha": self.head}},
+                       {"commits": []}):
+            def incomplete(args):
+                result = self.github(args)
+                return {**result, **change} if "/compare/" in args[-1] else result
+
+            with self.subTest(change=change), mock.patch.object(self.bus, "gh_json", side_effect=incomplete):
+                self.tick()
+                self.queue.assert_not_called()
+        self.transaction.assert_not_called()
+
     def test_pauses_leases_and_pending_decisions(self):
         task_id = self.task["id"]
         for held in ({"dispatch_pauses": [{"task_id": task_id}]},
@@ -3185,7 +3201,10 @@ class CandidateDriftDispatchTests(unittest.TestCase):
         raw = self.queue.call_args.args[1]
         event = dict(raw, metadata={"task": raw["task"]}, target_display_name="Codex", event_key=raw["key"])
         tasks = {self.task["id"]: self.task}
+        self.task["next"] = "核實前收到一般備註"
         self.assertIsNone(supervisor.stale_dispatch_skip_message(self.config, event, tasks))
+        with mock.patch.dict(self.task, write_scopes=["other"]):
+            self.assertIsNotNone(supervisor.stale_dispatch_skip_message(self.config, event, tasks))
         self.obs["headRefOid"] = self.old
         with (mock.patch.object(self.bus, "integrates_cleanly_with_dev", return_value=(True, "")),
               mock.patch.object(self.bus, "run_gh") as gh):
