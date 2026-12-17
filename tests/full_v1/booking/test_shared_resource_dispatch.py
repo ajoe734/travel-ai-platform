@@ -70,6 +70,87 @@ def test_previously_approved_quotes_cannot_dispatch(monkeypatch, source):
             execution.record_attempt.assert_not_called()
         except RuntimeError as exc:
             assert "simulated process crash after connector success" in str(exc)
+        else:
+            pytest.fail("首次派送必須明確拒絕共同資源")
         outcomes.append(connector.create_booking.call_count)
     booked = [source.query_availability(key)["booked"] for key in ("morning", "evening", "gear")]
     assert (outcomes, booked) == ([0, 0], [0, 0, 0])
+
+
+def completion_storage(execution, task):
+    work = service.work_repository
+    work.get_work.return_value.update(
+        completion_conditions=[{"condition_id": "booking_confirmed"}], completion_contract_version="v1",
+    )
+    work.create_completion_evidence.return_value = {"id": "confirmation"}
+    work.update_work_status.side_effect = lambda conn, **kw: dict(
+        work.get_work.return_value, status=kw["new_status"], revision=kw["expected_revision"] + 1,
+    )
+    execution.update_task_status.side_effect = lambda conn, **kw: dict(task, status=kw["new_status"])
+
+
+def test_single_session_completes_once(monkeypatch):
+    svc, conn, connector, execution, task, _ = fixtures.approve(
+        fixtures.make_pending_booking(monkeypatch), monkeypatch,
+    )
+    completion_storage(execution, task)
+    running = dict(task, status="EXECUTING", lease_fence_token=1)
+    execution.claim_new_task_for_dispatch.return_value = running
+    execution.get_execution_task.side_effect = [task, running]
+    args = dict(tenant_id=TENANT, task_id=task["id"], holder="worker", now=SENT_AT)
+    result = svc.dispatch_booking(conn, **args)
+    assert result["outcome"] == "SUCCEEDED"
+    assert result["work"]["status"] == "COMPLETED"
+    assert result["task"]["status"] == "DONE"
+    execution.get_execution_task.side_effect = None
+    execution.get_execution_task.return_value = result["task"]
+    with pytest.raises(WorkPhaseMismatchError, match="DONE"):
+        svc.dispatch_booking(conn, **args)
+    connector.create_booking.assert_called_once_with(
+        TENANT, task["business_key"], ORIGINAL.session_id, ORIGINAL.party_size, SENT_AT,
+    )
+    service.work_repository.create_completion_evidence.assert_called_once()
+
+
+@pytest.mark.parametrize("route", ["lookup", "webhook"])
+def test_historical_unknown_requires_original_account(monkeypatch, source, route):
+    _, conn, connector, execution, task, _ = legacy_booking(monkeypatch, source, "morning")
+    sent = source.create_booking(TENANT, task["business_key"], "morning", 1, SENT_AT)
+    unknown = dict(task, status="UNKNOWN", revision=3, lease_fence_token=1)
+    leased = dict(unknown, lease_fence_token=2)
+    execution.get_execution_task.return_value = unknown
+    execution.acquire_lease.return_value = leased
+    completion_storage(execution, unknown)
+    inbox = service.outbox_inbox_repository
+    receive = Mock(return_value=inbox.InboxOutcome(inbox.InboxOutcome.CREATED, None))
+    monkeypatch.setattr(inbox, "record_inbound_event", receive)
+    monkeypatch.setattr(inbox, "mark_inbox_processed", Mock())
+    worker = service.FulfillmentService(connector, worker_connection_factory=lambda: conn)
+    args = dict(tenant_id=TENANT, task_id=task["id"], now="2026-12-02T00:00:00Z")
+
+    def recover():
+        if route == "lookup":
+            return worker.reconcile_booking(conn, **args, holder="worker")
+        return worker.process_booking_webhook(
+            conn, **args, event_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaae", producer="supplier",
+            source_event_id="event-1", outcome="CONFIRMED", external_ref=sent.external_reference,
+        )
+
+    connector.account = replace(source.account, account_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaf")
+    with pytest.raises(WorkPhaseMismatchError, match="account mismatch"):
+        recover()
+    connector.lookup_booking.assert_not_called()
+    receive.assert_not_called()
+    execution.acquire_lease.assert_not_called()
+    connector.account = source.account
+    execution.get_execution_task.side_effect = [unknown, leased]
+    result = recover()
+    assert result["outcome"] == "SUCCEEDED"
+    assert result["task"]["status"] == "DONE"
+    assert service.work_repository.create_completion_evidence.call_args.kwargs["external_ref"] == sent.external_reference
+    if route == "lookup":
+        connector.lookup_booking.assert_called_once_with(TENANT, task["business_key"])
+    else:
+        assert result["applied"]
+        assert receive.call_args.kwargs["connector_account_id"] == source.account.account_id
+    connector.create_booking.assert_not_called()
