@@ -296,6 +296,23 @@ def test_out_of_order_multi_segment_and_clock_regression_protection():
         st_rev1_early, [check_spec], case_id=CASE, origins=ORIGINS, now=early_now
     ) == ([], [])
 
+    # 同版同期限已進入 FOLLOWUP，更早時鐘（risk_at 之前）重播不得取消 FOLLOWUP
+    (followup_spec,) = plan_work(st_rev1_early, case_id=CASE, origins=ORIGINS, now=early_now)
+    before_risk = T0 + timedelta(minutes=30)
+    st_rev1_before_risk = state(before_risk, rows(revision=1))
+    assert reconcile_work(
+        st_rev1_before_risk, [followup_spec], case_id=CASE, origins=ORIGINS, now=before_risk
+    ) == ([], [])
+
+    # 若同 slot 同時存在 FOLLOWUP 與 CHECK，更早時鐘重播保留 CHECK 並將已退位的 FOLLOWUP 標為 stale
+    assert reconcile_work(
+        st_rev1_before_risk,
+        [followup_spec, check_spec],
+        case_id=CASE,
+        origins=ORIGINS,
+        now=before_risk,
+    ) == ([], [followup_spec])
+
 
 def test_reconcile_rejects_cross_scope_existing():
     now = HOLD["room"] - LEAD

@@ -414,14 +414,26 @@ def reconcile_work(
                 and spec.observation_revision >= watermark.get(spec.item, 0)
             ):
                 continue
+            expected_run_at = (
+                _utc(seg.risk_at)
+                if spec.kind == "FOLLOWUP" and seg is not None and seg.risk_at is not None
+                else (
+                    _utc(seg.source.hold_until)
+                    if seg is not None and seg.source.hold_until is not None
+                    else None
+                )
+            )
+            slot = (spec.item, spec.observation_revision, spec.hold_until)
             if (
                 seg is not None
                 and seg.source.status == "HELD"
                 and seg.source.hold_until is not None
                 and spec.observation_revision == state_rev
                 and spec.hold_until == _utc(seg.source.hold_until)
-                and spec.kind == "CHECK"
-                and now < spec.hold_until
+                and spec.origin_operation == (origins.get(spec.item) or "").strip()
+                and expected_run_at == spec.run_at
+                and _KIND_ORDER[spec.kind] >= existing_max_kind.get(slot, 0)
+                and now < spec.run_at
             ):
                 continue
         stale.append(spec)

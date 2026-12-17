@@ -150,21 +150,6 @@ def test_tenant_isolation(conn, tenant_a, tenant_b, case_factory, work_factory):
         assert tasks.list_tasks_for_work(conn, tenant_id=tenant_b, work_id=work_a) == []
 
 
-def _wait_for_pg_lock(admin_database_url: str, backend_pid: int, timeout_s: float = 5.0) -> bool:
-    """觀測 PG backend 是否已進入唯一索引鎖等待，確保並發競爭路徑具確定性。"""
-    deadline = time.monotonic() + timeout_s
-    with psycopg.connect(admin_database_url, autocommit=True) as admin_conn:
-        while time.monotonic() < deadline:
-            row = admin_conn.execute(
-                "SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s",
-                (backend_pid,),
-            ).fetchone()
-            if row is not None and row[0] == "Lock":
-                return True
-            time.sleep(0.01)
-    return False
-
-
 def _observer_repo(entered: Event, unique_hits: list[bool]):
     """觀測正式 create_execution_task 是否觸發 UniqueViolation，不替代任何 SQL 或契約。"""
 
@@ -185,49 +170,51 @@ def _observer_repo(entered: Event, unique_hits: list[bool]):
 
 def _run_pg_unique_violation_race(
     app_database_url: str,
-    admin_database_url: str,
     tenant_id: str,
     winner_spec,
     loser_spec,
 ):
     dsn = make_conninfo(app_database_url, connect_timeout=5)
-    inserted = Event()
     loser_entered = Event()
-    loser_pid: list[int] = []
     unique_hits: list[bool] = []
 
-    def winner_tx():
-        with db.connect(dsn) as c1, db.tenant_transaction(c1, tenant_id):
-            (row1,) = persist_work(c1, [winner_spec])
-            inserted.set()
-            assert loser_entered.wait(timeout=10)
-            assert len(loser_pid) == 1
-            assert _wait_for_pg_lock(admin_database_url, loser_pid[0])
-            return row1
+    def loser_tx(c2):
+        with db.tenant_transaction(c2, tenant_id):
+            c2.execute("SET LOCAL statement_timeout = '15s'")
+            return persist_work(
+                c2, [loser_spec], repo=_observer_repo(loser_entered, unique_hits)
+            )[0]
 
-    def loser_tx():
-        assert inserted.wait(timeout=10)
-        with db.connect(dsn) as c2, db.tenant_transaction(c2, tenant_id):
-            loser_pid.append(c2.info.backend_pid)
-            return persist_work(c2, [loser_spec], repo=_observer_repo(loser_entered, unique_hits))[0]
+    with db.connect(dsn) as c1, db.connect(dsn) as c2, ThreadPoolExecutor(max_workers=1) as pool:
+        loser_pid = c2.info.backend_pid
+        assert loser_pid != c1.info.backend_pid
+        with db.tenant_transaction(c1, tenant_id):
+            (winner_row,) = persist_work(c1, [winner_spec])
+            pending = pool.submit(loser_tx, c2)
+            deadline = time.monotonic() + 8.0
+            while not c1.execute(
+                "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))",
+                (loser_pid,),
+            ).fetchone()[0]:
+                if pending.done():
+                    pytest.fail(f"loser request finished before blocking: {pending.result()}")
+                assert time.monotonic() < deadline, "loser request did not wait for winner"
+                time.sleep(0.01)
 
-    with ThreadPoolExecutor(2) as pool:
-        f1 = pool.submit(winner_tx)
-        f2 = pool.submit(loser_tx)
-        return f1, f2, unique_hits
+    assert loser_entered.is_set()
+    return winner_row, pending, unique_hits
 
 
 def test_pg_unique_violation_race_same_key_same_hash_returns_winner(
-    conn, admin_database_url, app_database_url, tenant_a, case_factory, work_factory
+    conn, app_database_url, tenant_a, case_factory, work_factory
 ):
     work = work_factory(tenant_a, case_factory(tenant_a))
     now = ROOM_DEADLINE - LEAD
     _, (spec,) = _plan(tenant_a, work, now)
 
-    f1, f2, unique_hits = _run_pg_unique_violation_race(
-        app_database_url, admin_database_url, tenant_a, spec, spec
+    r1, f2, unique_hits = _run_pg_unique_violation_race(
+        app_database_url, tenant_a, spec, spec
     )
-    r1 = f1.result()
     r2 = f2.result()
 
     assert unique_hits == [True]
@@ -238,7 +225,7 @@ def test_pg_unique_violation_race_same_key_same_hash_returns_winner(
 
 
 def test_pg_unique_violation_race_same_key_different_hash_rejected(
-    conn, admin_database_url, app_database_url, tenant_a, case_factory, work_factory
+    conn, app_database_url, tenant_a, case_factory, work_factory
 ):
     work = work_factory(tenant_a, case_factory(tenant_a))
     now = ROOM_DEADLINE - LEAD
@@ -247,10 +234,9 @@ def test_pg_unique_violation_race_same_key_different_hash_rejected(
     assert spec_a.business_key == spec_b.business_key
     assert spec_a.request_hash != spec_b.request_hash
 
-    f1, f2, unique_hits = _run_pg_unique_violation_race(
-        app_database_url, admin_database_url, tenant_a, spec_a, spec_b
+    winner_row, f2, unique_hits = _run_pg_unique_violation_race(
+        app_database_url, tenant_a, spec_a, spec_b
     )
-    winner_row = f1.result()
     with pytest.raises(IdempotencyConflict):
         f2.result()
     assert unique_hits == [True]
