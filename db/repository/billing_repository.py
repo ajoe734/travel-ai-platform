@@ -156,6 +156,10 @@ def record_settlement_entry(
     """Append original GMV/revenue/commission/payable rows, never a reversal."""
     if amount_minor_units <= 0:
         raise ValueError("original settlement entries must be positive; use record_settlement_reversal")
+    tenant_id, order_id, contract_version_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text, %s::uuid::text",
+        (tenant_id, order_id, contract_version_id),
+    ).fetchone()
     _lock_keys(conn, f"{tenant_id}:settlement:{business_key}")
     attribution = conn.execute(
         "SELECT attribution_kind FROM order_attribution WHERE tenant_id=%s AND order_id=%s",
@@ -197,6 +201,11 @@ def record_settlement_reversal(
     The source entry is locked and the sum of prior reversals is checked, so
     duplicate refund delivery cannot over-reverse a commission or revenue row.
     """
+    # Use PostgreSQL's UUID identity for both advisory locks and replay comparisons.
+    tenant_id, original_entry_id, refund_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text, %s::uuid::text",
+        (tenant_id, original_entry_id, refund_id),
+    ).fetchone()
     _lock_keys(conn, f"{tenant_id}:settlement:{business_key}", f"{tenant_id}:settlement-source:{original_entry_id}")
     existing = conn.execute(
         f"SELECT {', '.join(_SETTLEMENT_COLUMNS)} FROM settlement_entry "
@@ -204,7 +213,7 @@ def record_settlement_reversal(
     ).fetchone()
     if existing is not None:
         result = _row(_SETTLEMENT_COLUMNS, existing)
-        if (str(result["refund_id"]) != str(refund_id) or str(result["reversal_of"]) != str(original_entry_id)
+        if (result["refund_id"] != refund_id or result["reversal_of"] != original_entry_id
                 or result["amount_minor_units"] != -amount_minor_units or result["basis"] != basis):
             raise IdempotencyConflict("settlement reversal key was replayed with different content")
         return result
@@ -241,10 +250,14 @@ def record_settlement_reversal(
                 or result["basis"] != basis):
             raise IdempotencyConflict("refund reversal is already bound to different settlement content")
         return result
-    reversed_so_far = conn.execute(
-        "SELECT COALESCE(-SUM(amount_minor_units), 0) FROM settlement_entry "
-        "WHERE tenant_id=%s AND reversal_of=%s", (tenant_id, original_entry_id),
-    ).fetchone()[0]
+    # 排他截止快照只要看得到沖回，就必須也看得到不可變的原列。
+    precedes_original, reversed_so_far = conn.execute(
+        "SELECT %s::timestamptz < %s::timestamptz, COALESCE(-SUM(amount_minor_units), 0) "
+        "FROM settlement_entry WHERE tenant_id=%s AND reversal_of=%s",
+        (occurred_at, source["occurred_at"], tenant_id, original_entry_id),
+    ).fetchone()
+    if precedes_original:
+        raise RepositoryError("settlement reversal precedes original settlement entry")
     if reversed_so_far + amount_minor_units > source["amount_minor_units"]:
         raise RepositoryError("settlement reversal would exceed the original entry amount")
     row = conn.execute(
@@ -377,14 +390,15 @@ def cost_summary_by_outcome(
     closed reporting period.
     """
     rows = conn.execute(
-        """SELECT outcome, cost_status, currency, SUM(amount_minor_units), COUNT(*)
+        """SELECT outcome, cost_status, currency, currency_scale_ref, SUM(amount_minor_units), COUNT(*)
            FROM operational_cost_record
            WHERE tenant_id=%s AND occurred_at >= %s AND occurred_at < %s
              AND NOT EXISTS (SELECT 1 FROM operational_cost_record final
                              WHERE final.tenant_id=operational_cost_record.tenant_id
                                AND final.supersedes_cost_id=operational_cost_record.id
                                AND final.occurred_at < %s)
-           GROUP BY outcome, cost_status, currency ORDER BY outcome, cost_status, currency""",
+           GROUP BY outcome, cost_status, currency, currency_scale_ref
+           ORDER BY outcome, cost_status, currency, currency_scale_ref""",
         (tenant_id, period_start, period_end, period_end),
     ).fetchall()
     automatic = conn.execute(
@@ -411,7 +425,7 @@ def cost_summary_by_outcome(
         "period_end": period_end,
         "by_outcome": [
             {"outcome": row[0], "cost_status": row[1], "currency": row[2],
-             "amount_minor_units": row[3], "record_count": row[4]}
+             "currency_scale_ref": row[3], "amount_minor_units": row[4], "record_count": row[5]}
             for row in rows
         ],
         "automatic_success_case_count": automatic,

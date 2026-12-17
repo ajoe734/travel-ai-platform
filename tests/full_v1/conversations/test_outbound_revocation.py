@@ -8,7 +8,7 @@ from services.conversations.handoff import AiOutput, HandoffState
 from services.conversations.identity_resolution import (
     CaseView, IdentityResolver, Message, Subject, VerifiedLink,
 )
-from services.conversations.outbound import OrderTerms, prepare_reply
+from services.conversations.outbound import OrderTerms, ReplyAccess, prepare_reply
 
 
 SUBJECT = Subject("tenant", "web", "guest")
@@ -31,14 +31,14 @@ def access():
 def reply(access):
     resolver = IdentityResolver(lambda subject: access["link"], lambda *scope: access["view"])
     assert resolver.receive(MESSAGE).continuation == VIEW
-    return dict(subject=SUBJECT, read_state=lambda tenant, case: HandoffState(tenant, case),
-                output=AiOutput("tenant", "case", "REPLY", "turn", 0), resolver=resolver,
+    return dict(subject=SUBJECT, access=ReplyAccess(resolver, HandoffState),
+                output=AiOutput("tenant", "case", "REPLY", "turn", 0),
                 locale="zh-TW", purpose="ORDER_TERMS", order_id="order",
                 read_terms=lambda *scope: TERMS, scale_for=lambda currency, ref: 0)
 
 
 def test_split_during_read_terms(reply):
-    resolver = reply["resolver"]
+    resolver = reply["access"].resolver
 
     def read_terms(*scope):
         assert scope == ("tenant", "case", "traveler", "order")
@@ -53,7 +53,7 @@ def test_split_during_read_terms(reply):
 
 @pytest.mark.parametrize("change", ["split", "traveler", "order", "tenant", "case"])
 def test_access_changes_during_formatting(reply, access, change):
-    resolver = reply["resolver"]
+    resolver = reply["access"].resolver
     draft = prepare_reply(**reply)
     assert draft and "TWD 2480" in draft
 
@@ -79,7 +79,7 @@ def test_access_changes_during_formatting(reply, access, change):
 
 
 def test_unrelated_visibility_change_and_complaint_after_split(reply, access):
-    resolver = reply["resolver"]
+    resolver = reply["access"].resolver
 
     def scale_for(currency, ref):
         access["view"] = replace(VIEW, work_ids=(), order_ids=("other", "order"))

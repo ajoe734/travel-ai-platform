@@ -8,12 +8,13 @@ from psycopg.types.json import Jsonb
 
 from db.repository.outbox_inbox_repository import append_outbox_event
 from services.delivery.notification_state import _text
-from services.delivery.policy_events import CHANNEL, _lock
+from services.delivery.dispatch_policy import _stream_id, dispatch_denial
+from services.delivery.policy_events import CHANNEL, CONSENT, _lock
 from services.delivery.receipt_replay import (
     NOTIFICATION_OPERATION, OUTBOX_AGGREGATE, OUTBOX_SCHEMA, SOURCE_FIELDS,
     _expected_source, _outbox_events, _uuid, replay_notification,
 )
-from services.delivery.resend_policy import _history
+from services.delivery.reminder_events import STREAM as REMINDER
 
 
 def _identity(value):
@@ -120,15 +121,27 @@ def append_notification_dispatch(
                      snapshot.get("required"), snapshot.get("route"))
     _original(conn, tenant_id, notification, 1, result)
     source = {key: _text(snapshot.get(key)) for key in SOURCE_FIELDS}
-    source["connector_account_id"] = _expected_source(source)[0]
-    route = result["route"]
-    binding = dict(source, subject_id=route["subject_id"], channel_id=route["channel_id"])
-    if not _history(conn, tenant_id, CHANNEL, binding, []):
-        raise ValueError("missing channel binding")
+    expected = _expected_source(source)
+    source["connector_account_id"] = expected[0]
     body = dict(source, task_id=task, attempt_id=attempt)
     for sequence, event in enumerate(events[1:], 2):
         if _uuid(event.get("attempt_id")) == attempt:
             return _original(conn, tenant_id, notification, sequence, body)
+
+    if any(_expected_source(event) != expected for event in events[1:]):
+        raise ValueError("CHANNEL_CHANGED")
+    route = result["route"]
+    transaction = result["transaction_id"]
+    # 與權威寫入端共用交易鎖。等鎖完成後才在新快照讀取政策及資料庫時鐘。
+    if route["kind"] == "REMINDER":
+        _lock(conn, tenant_id, REMINDER, _stream_id(transaction, route["slot"]))
+    _lock(conn, tenant_id, CHANNEL, _stream_id(route["channel_id"]))
+    _lock(conn, tenant_id, CONSENT,
+          _stream_id(route["subject_id"], route["channel_id"], route["purpose"]))
+    reason = dispatch_denial(conn, tenant=tenant_id, notification_id=notification,
+                             transaction_id=transaction, route=route, source=expected, evidence=[])
+    if reason:
+        raise ValueError(reason)
 
     # 正式嘗試已在外層交易內，重播前必須先補齊對應事件。拒絕時撤銷暫寫。
     with conn.transaction():
@@ -136,4 +149,6 @@ def append_notification_dispatch(
         replay = replay_notification(conn, tenant_id=tenant_id, notification_id=notification)
         if any(status != "FAILED" for key, status in replay.state.attempts.items() if key != attempt):
             raise ValueError("prior dispatch has not failed")
+        if len(events) > 1 and (replay.unlinked or replay.quarantined):
+            raise ValueError("unresolved receipt")
         return identity
