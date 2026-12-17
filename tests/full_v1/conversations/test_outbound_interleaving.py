@@ -9,8 +9,12 @@ from services.conversations.identity_resolution import CaseView, IdentityResolve
 from services.conversations.outbound import OrderTerms, ReplyAccess, prepare_reply
 
 
-@pytest.mark.parametrize("change", ["split", "rebind", "remove", "takeover", "return", "error"])
-def test_final_lookup(change):
+@pytest.mark.parametrize("change,at_read", [
+    ("split", 2), ("rebind", 2), ("remove", 2),
+    ("split", 3), ("rebind", 3), ("remove", 3),
+    ("takeover", None), ("return", None), ("error", None),
+])
+def test_final_lookup(change, at_read):
     subject = Subject("tenant", "web", "guest")
     link = VerifiedLink(subject, "traveler", "proof")
     view = CaseView("tenant", "case", "traveler", ("order",), ())
@@ -25,14 +29,16 @@ def test_final_lookup(change):
     def read_state(tenant, case):
         nonlocal reads, link, view
         reads += 1
-        if reads == 2:
+        if reads == at_read:
             if change == "split":
                 resolver.split(link)
-            elif change == "rebind":
-                link = VerifiedLink(subject, "other", "new-proof")
-                view = replace(view, traveler_id="other")
-            elif change == "remove":
-                view = replace(view, order_ids=())
+            else:
+                with resolver.visibility_change():
+                    if change == "rebind":
+                        link = VerifiedLink(subject, "other", "new-proof")
+                        view = replace(view, traveler_id="other")
+                    elif change == "remove":
+                        view = replace(view, order_ids=())
         return state
 
     def visible_case(*scope):
@@ -58,5 +64,8 @@ def test_final_lookup(change):
             prepare_reply(**reply, draft=draft)
     else:
         result = prepare_reply(**reply, draft=draft)
-        assert reads >= 2
+        if at_read is not None:
+            assert reads >= at_read
+        else:
+            assert state.version == (2 if change == "return" else 1)
         assert result is None
