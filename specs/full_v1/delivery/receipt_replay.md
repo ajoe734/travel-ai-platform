@@ -143,3 +143,40 @@
 `python3 scripts/validate_repository.py` 與 `git diff --check` 通過，均退出 0。
 同版完整 SHA、隔離 PostgreSQL 及派送歸屬回歸結果見本卡 PR 與 handoff，交 Antigravity2 獨審。
 未執行真實通知、母卡整合驗收或上線。
+
+## FV1-DELIVERY-DEV-10 通知識別的 JSON 型別
+
+基線 dev `6909ac623ef14dbc2cfeb04ad14ac0a734d963e2`，含 `1b813f565c630d6da585588123ea27dad748fb9d`。
+`services/delivery/receipt_replay.py::_uuid` 只正規化 UUID 字串與原生 `uuid.UUID`。
+依 migration 0002、0005，任務快照、outbox payload 與 inbox raw_payload 為 jsonb，
+其中識別須為字串。資料列上的嘗試、帳號與 inbox 主鍵為 uuid，回執 ID 以字串輸出。
+`notification_events.py` 的派送寫入與重播共用快照識別檢查，政策與提醒寫入亦沿用同一解析函式。
+
+`_verify_dispatch_attempts` 正向查詢以 `->` 保留 JSON 型別。反向查漏仍用 `->>`，
+使缺少 DISPATCH 且快照為同值整數的歷史嘗試仍觸發查核，不能據此認列派送或送達。
+回執的通知或嘗試至少有一個合法識別可歸屬時，另一欄型別錯誤仍列入 unlinked。
+兩者都無法歸屬時只保留原 inbox 記錄。原卡 FV1-DELIVERY 仍須在上述
+`services/fulfillment/service.py::send_notification` 接回，另驗 Work 完成條件與外部渠道。
+
+### 修復與驗證證據
+
+`tests/db/full_v1_delivery/test_receipt_uuid_types.py` 固定合成 UUID
+`12345678-1234-4234-8234-123456789012`，對照 JSON 整數 `12345678123442348234123456789012`。
+沿用 `test_receipt_replay` 的正式 repository、RLS 與重播入口，僅固定測試資料的 UUID。
+[只加測試的 PostgreSQL 16 結果](https://github.com/ajoe734/travel-ai-platform/actions/runs/50170779891/job/154717918774)
+對應 `377af1ab0fd90bc9263742efb2c81ef0cedc7825`，`pytest tests/db -v` 退出 1，518 通過、8 失敗、0 略過。
+
+| 情境與位置 | 舊版實測 | 修正版驗收 |
+| --- | --- | --- |
+| replay_notification 的 inbox 通知或嘗試為同值整數 | 兩例均為 DELIVERED、requirement_met=True | UNKNOWN、RECONCILE，異常 ID 留在 unlinked，無採信回執 |
+| _outbox_events、_verify_dispatch_attempts、_expected_source 的通知、任務、嘗試或帳號為整數 | 四例均未拋錯 | 逐欄拒絕，八表筆數不變 |
+| 任務快照為整數 | 有 DISPATCH 時誤通過，缺 DISPATCH 時已拒絕 | 前者拒絕歸屬，後者保留缺口查核 |
+| 入口參數為整數 | 未拋錯 | 查詢前拒絕 |
+| 自報其他數值租戶、合法字串與原生 UUID、重連 | 租戶不符已拒絕，後續合法送達可重播 | 只採信合法回執，保留異常 ID，重連重播結果與八表筆數相同，既有大小寫回歸維持通過 |
+
+實作 `8261f9cbd00cd9b42df2773d9224e28695fcf08d` 本機執行
+`python3 -m pytest -q tests/full_v1/delivery` 65 通過，
+`python3 -m pytest -q tests/db/full_v1_delivery --disable-warnings` 因未設定隔離連線 94 略過，
+`python3 scripts/validate_repository.py` 與 `git diff --check 6909ac6` 通過，均退出 0。
+同版候選完整 SHA、hosted PostgreSQL 結果與連結記於本卡 PR 及 handoff。
+未執行真實通知、正式交易、部署或母卡外部驗收。
