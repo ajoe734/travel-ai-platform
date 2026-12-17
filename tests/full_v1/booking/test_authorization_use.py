@@ -163,3 +163,28 @@ def test_dispatch_rejects_unapproved_booking_content(monkeypatch, fault):
         execution.claim_new_task_for_dispatch.assert_not_called()
     execution.record_attempt.assert_not_called()
     connector.create_booking.assert_not_called()
+
+
+def test_booking_request_pinned_before_confirmation(monkeypatch):
+    from services.authorization import canonical_json, schema_validation
+    from services.authorization.policy import target_hash
+
+    pending = make_pending_booking(monkeypatch)
+    display = pending[-1]["display_payload"]
+    _, _, _, _, task, approval = approve(pending, monkeypatch)
+    snapshot = task["request_snapshot"]
+    assert task["request_hash"] == canonical_json.payload_hash(snapshot)
+    assert snapshot["root_business_key"] == task["business_key"]
+    assert snapshot["work_id"] == ref(TENANT, task["work_id"])
+    assert snapshot["target_id"] == ref(TENANT, display["quote_id"])
+    assert snapshot["approval_id"] == display["approval_id"] == approval["approval_id"]
+    assert snapshot["work_revision"] == 3
+    assert snapshot["quote"] == display["quote"]
+    assert target_hash(snapshot) == display["confirmation_target_hash"]
+    item, = snapshot["manifest_items"]
+    schema_validation.validate("ManifestItem", item)
+    assert item["resource_ref"] == snapshot["target_id"]
+    assert item["account"] == display["quote"]["inventory_source"]["account"]["id"]
+    assert item["amount"] == dict(amount_minor_units=display["total_amount_minor_units"],
+                                  currency=display["currency"],
+                                  currency_scale_ref=display["quote"]["currency_scale_ref"])
