@@ -2994,6 +2994,227 @@ class CheckWorkerTreeGuardTests(unittest.TestCase):
 
 
 
+class CandidateDriftDispatchTests(unittest.TestCase):
+    """PR #24 的兩版。只替換 GitHub、佇列輸出及日誌，保留同步與派工判斷。"""
+
+    def setUp(self):
+        import github_bus
+        self.bus = github_bus
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo = "ajoe734/travel-ai-platform"
+        self.config = {
+            "paths": {"github_bus_state": str(root / "bus.json"), "status_file": str(root / "board.json")},
+            "github_bus": {"enabled": True, "repo": self.repo, "default_branch": "dev",
+                           "poll_interval_seconds": 0, "auto_merge": {"enabled": True},
+                           "reviewers": {"Claude": ["trusted"]}},
+            "agents": {"codex": {"id": "codex", "display_name": "Codex", "provider": "codex"}},
+        }
+        self.old = "ff117ffffc38f431fe1b0b7f8daa52b173d81a2b"
+        self.head = "5212b3728296a516634e14ceba3a246f75242afb"
+        self.task = {
+            "id": "FV1-REUSE", "owner": "Codex", "reviewer": "Claude", "status": "integrating",
+            "candidate_sha": self.old, "candidate_branch": "codex/fv1-reuse", "candidate_generation": "g1",
+            "reviewed_sha": self.old, "ci_sha": self.old, "ci_status": "success",
+            "pr_url": f"https://github.com/{self.repo}/pull/24", "mutates_canonical": True,
+            "write_scopes": ["docs/verification/oss/FV1-REUSE.md"],
+        }
+        self.task["candidate_review_handoff"] = {k: self.task[k] for k in (
+            "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")}
+        self.obs = {"state": "OPEN", "isDraft": False, "isCrossRepository": False, "baseRefName": "dev",
+                    "url": self.task["pr_url"], "headRefName": self.task["candidate_branch"], "headRefOid": self.head}
+        self.message = "ci: 核對 OSS 清冊與追蹤程式的一致性\n\nLLM-Agent: codex\nTask-ID: OSS-02\nReviewer: pending"
+        self.state = {"workers": {}, "queue": {"events": {}}}
+        self.queue = self.enterContext(mock.patch.object(supervisor, "queue_delivery_event", return_value=True))
+        self.enterContext(mock.patch.object(supervisor, "load_event_queue", return_value=[]))
+        self.enterContext(mock.patch.object(github_bus, "write_activity_log"))
+        self.enterContext(mock.patch.object(github_bus, "gh_json", side_effect=self.github))
+        self.transaction = self.enterContext(mock.patch.object(github_bus, "run_ai_status"))
+
+    def github(self, args):
+        if args[:2] == ["pr", "view"]:
+            return self.obs
+        if args == ["api", f"repos/{self.repo}/compare/{self.old}...{self.head}"]:
+            return {"status": "ahead", "base_commit": {"sha": self.old}, "total_commits": 1,
+                    "commits": [{"sha": self.head, "commit": {"message": self.message}}],
+                    "files": [{"filename": path} for path in (
+                        ".github/pull_request_template.md", ".github/workflows/repository-validation.yml",
+                        "docs/verification/oss/FV1-REUSE.md", "tests/full_v1/inventory/test_inventory.py")]}
+        if "/reviews?" in args[-1]:
+            return getattr(self, "reviews", [])
+        self.fail(args)
+
+    def tick(self):
+        board = {"tasks": [self.task]}
+        Path(self.config["paths"]["status_file"]).write_text(json.dumps(board))
+        self.bus.sync_github_bus(self.config, self.state)
+        self.assertIsNone(self.bus.load_bus_state(self.config)["last_error"])
+        supervisor.dispatch_ready_tasks(self.config, self.state, provider_report={"healthy": True})
+
+    def test_cross_task_owner_once(self):
+        # #24 交接給 Claude 後改派 Antigravity2，原 owner 與候選代次未變。
+        self.task["reviewer"] = "Antigravity2"
+        self.task.pop("mutates_canonical")
+        original = copy.deepcopy(self.task)
+        self.tick()
+        self.state = json.loads(json.dumps(self.state))
+        self.tick()
+        self.queue.assert_called_once()
+        event = self.queue.call_args.args[1]
+        self.assertEqual((event["target_agent"], event["reason"]), ("Codex", "owned_in_progress_dispatch"))
+        self.assertEqual(event["task"]["write_scopes"], original["write_scopes"])
+        self.assertEqual(self.bus.load_status(self.config)["tasks"], [original])
+        self.transaction.assert_not_called()
+
+    def test_delivery_replay_after_restart_and_seen_cache_rotation(self):
+        self.tick()
+        raw = self.queue.call_args.args[1]
+        event = dict(raw, event_id="resume-24", event_key=raw["key"], target_agent="codex",
+                     target_display_name="Codex", message="核實原候選", context_files=["AGENTS.md"],
+                     metadata={"task": raw["task"], "mode": "execution"})
+        workspace = Path(self.config["paths"]["status_file"]).parent / "isolated"
+        adapter = mock.Mock()
+        adapter.deliver.return_value = DeliveryResult(
+            ok=True, adapter="test_sink", mode="codex", target="Codex", auto_delivered=True,
+            manual_confirmation_required=False, run_id="verification-run")
+        with (mock.patch.object(supervisor, "load_event_queue", return_value=[event]),
+              mock.patch.object(supervisor, "ensure_task_brief"),
+              mock.patch.object(supervisor, "ensure_execution_workspace",
+                                return_value=(workspace, self.task["candidate_branch"], "dev", "existing_worktree")),
+              mock.patch.object(supervisor, "write_activity_log"),
+              mock.patch.object(supervisor, "build_adapter", return_value=adapter)):
+            supervisor.process_queue(self.config, self.state, {})
+            self.state = json.loads(json.dumps(self.state))
+            supervisor.process_queue(self.config, self.state, {})
+            adapter.deliver.assert_called_once()
+            request = adapter.deliver.call_args.args[0]
+            self.assertIn(self.head, request.message)
+            self.assertEqual(request.metadata["dispatch_role"], "owner")
+        self.state["workers"].clear()
+        self.state["seen_event_keys"].clear()
+        self.tick()
+        self.queue.assert_called_once()
+
+    def test_native_rehandoff_requires_fresh_review_and_ci(self):
+        from test_ai_status import ai_status
+        self.tick()
+        self.queue.assert_called_once()
+        board = {"tasks": [self.task], "handoffs": [], "blockers": []}
+        key = self.task["id"]
+        branch, url = self.task["candidate_branch"], self.task["pr_url"]
+        new = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        with mock.patch.object(ai_status, "append_log"), mock.patch.dict(os.environ, {
+                "AI_NAME": "Codex", "CANDIDATE_SHA": new, "CANDIDATE_BRANCH": branch, "PR_URL": url
+        }, clear=True):
+            ai_status.command_progress(board, [key, "確認需重新交接"])
+            self.assertEqual(self.task["status"], "in_progress")
+            ai_status.command_handoff(board, [key, "Claude", "請獨審新版"])
+            self.assertEqual(self.task["status"], "review")
+            self.assertNotEqual(self.task["candidate_generation"], "g1")
+            self.assertFalse({"reviewed_sha", "ci_sha", "ci_status"} & self.task.keys())
+            os.environ.update(AI_NAME="Claude", REVIEWED_SHA=self.old)
+            with self.assertRaisesRegex(SystemExit, "REVIEWED_SHA"):
+                ai_status.command_approve(board, [key, "舊版"])
+            os.environ["REVIEWED_SHA"] = new
+            ai_status.command_approve(board, [key, "新版獨審"])
+            self.assertEqual(self.task["status"], "integrating")
+            os.environ.update(AI_NAME="Supervisor", CANDIDATE_HEAD_SHA=new, MERGE_SHA="b" * 40)
+            with self.assertRaisesRegex(SystemExit, "successful CI"):
+                ai_status.command_reconcile_candidate(board, [key])
+            del os.environ["MERGE_SHA"]
+            os.environ["CANDIDATE_CI_STATUS"] = "success"
+            ai_status.command_reconcile_candidate(board, [key])
+            self.assertEqual((self.task["ci_sha"], self.task["reviewed_sha"]), (new, new))
+
+    def test_wip_requires_matching_reviewer_request(self):
+        self.message = "wip(FV1-REUSE): anchor\n\nTask-ID: FV1-REUSE"
+        self.reviews = [
+            {"id": 1, "user": {"login": "untrusted"}, "commit_id": self.head,
+             "state": "COMMENTED", "body": "/resume Codex"},
+            {"id": 2, "user": {"login": "trusted"}, "commit_id": self.head,
+             "state": "APPROVED"},
+            {"id": 3, "user": {"login": "trusted"}, "commit_id": "a" * 40,
+             "state": "COMMENTED", "body": "/resume Codex"},
+        ]
+        self.tick()
+        self.tick()
+        self.queue.assert_not_called()
+        self.transaction.assert_not_called()
+        self.reviews.append({"id": 4, "user": {"login": "trusted"}, "commit_id": self.head,
+                             "state": "COMMENTED", "body": "/resume Codex"})
+        self.tick()
+        self.tick()
+        self.queue.assert_called_once()
+        self.transaction.assert_not_called()
+
+    def test_unverified_source_never_dispatches(self):
+        for field, value in (("headRefName", "other"), ("isCrossRepository", True),
+                             ("isCrossRepository", None), ("isDraft", True), ("state", "CLOSED"),
+                             ("baseRefName", "main"), ("url", "https://github.com/o/r/pull/24"),
+                             ("headRefOid", "unknown")):
+            with self.subTest(field=field), mock.patch.dict(self.obs, {field: value}):
+                self.tick()
+                self.queue.assert_not_called()
+                self.transaction.assert_not_called()
+
+    def test_incomplete_compare_and_invalid_handoff_do_not_dispatch(self):
+        for change in ({"candidate_review_handoff": None}, {"candidate_generation": "stale"},
+                       {"reviewed_sha": self.head}, {"owner": "Claude"}, {"merge_sha": self.old}):
+            with self.subTest(change=change), mock.patch.dict(self.task, change):
+                self.tick()
+                self.queue.assert_not_called()
+        for change in ({"status": "diverged"}, {"total_commits": 2}, {"base_commit": {"sha": self.head}},
+                       {"commits": []}):
+            def incomplete(args):
+                result = self.github(args)
+                return {**result, **change} if "/compare/" in args[-1] else result
+
+            with self.subTest(change=change), mock.patch.object(self.bus, "gh_json", side_effect=incomplete):
+                self.tick()
+                self.queue.assert_not_called()
+        self.transaction.assert_not_called()
+
+    def test_pauses_leases_and_pending_decisions(self):
+        task_id = self.task["id"]
+        for held in ({"dispatch_pauses": [{"task_id": task_id}]},
+                     {"workers": {"lease": {"status": "suspended_approval", "agent_id": "claude", "task_id": task_id}}},
+                     {"workers": {"lease": {"status": "running", "agent_id": "codex", "task_id": task_id}}},
+                     {"failure_streaks": {supervisor.failure_streak_key(task_id, "owner"):
+                                          {"agent": "Codex", "awaiting_chair": True}}}):
+            with self.subTest(held=held), mock.patch.dict(self.state, held):
+                self.tick()
+                self.queue.assert_not_called()
+        with mock.patch.object(supervisor, "load_event_queue", return_value=[
+                {"task_id": task_id, "target_agent": "claude", "event_id": "other"}]):
+            self.tick()
+            self.queue.assert_not_called()
+        approvals = Path(self.config["paths"]["status_file"]).with_name("approvals.json")
+        self.config["paths"]["approval_queue"] = str(approvals)
+        approvals.write_text(json.dumps({"pending": [{"task_id": task_id, "status": "pending"}]}))
+        self.tick()
+        self.queue.assert_not_called()
+        approvals.unlink()
+        self.tick()
+        self.queue.assert_called_once()
+
+    def test_restored_head_expires_queued_work_and_resumes_merge(self):
+        self.tick()
+        raw = self.queue.call_args.args[1]
+        event = dict(raw, metadata={"task": raw["task"]}, target_display_name="Codex", event_key=raw["key"])
+        tasks = {self.task["id"]: self.task}
+        self.task["next"] = "核實前收到一般備註"
+        self.assertIsNone(supervisor.stale_dispatch_skip_message(self.config, event, tasks))
+        with mock.patch.dict(self.task, write_scopes=["other"]):
+            self.assertIsNotNone(supervisor.stale_dispatch_skip_message(self.config, event, tasks))
+        self.obs["headRefOid"] = self.old
+        with (mock.patch.object(self.bus, "integrates_cleanly_with_dev", return_value=(True, "")),
+              mock.patch.object(self.bus, "run_gh") as gh):
+            self.tick()
+            self.assertEqual(gh.call_args.args[0][-2:], ["--match-head-commit", self.old])
+        self.assertIsNotNone(supervisor.stale_dispatch_skip_message(self.config, event, tasks))
+        self.assertNotIn("owner_verification", self.bus.load_bus_state(self.config)["tasks"][self.task["id"]])
+        self.queue.assert_called_once()
+
+
 class WorkerAttemptCooldownTests(unittest.TestCase):
     def test_ready_dispatch_skips_terminal_progress_attempt_before_redispatch(self) -> None:
         config = {
