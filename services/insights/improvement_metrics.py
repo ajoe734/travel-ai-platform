@@ -126,7 +126,7 @@ def _unique_rows(sources, start, end):
                     if costs.get(name) is None:
                         costs[name] = amount
                 unique[key] = replace(previous, costs=costs)
-            elif previous != row:
+            elif parse_timestamp(previous.at) != instant or replace(previous, at=row.at) != row:
                 raise ValueError("conflicting work or case snapshot")
     return list(unique.values())
 
