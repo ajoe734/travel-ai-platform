@@ -54,3 +54,18 @@ source_revision 等於目標版本字串篩選。觀測須介於分項建立與�
 
 初次未設定資料庫 URL 時 12 例略過，後以隔離 PostgreSQL 設定 ENG02_ADMIN_DATABASE_URL 實跑如上。
 兩個測試目錄有同名模組，依 CI 分開收集。未執行真實上架、瀏覽器或部署。
+
+## PR #84 接回還原演練修復
+
+舊候選 03c0800 的 [DB 檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/50083805147/job/154411299681)
+為 221 通過、1 失敗、0 略過。還原演練的 seed_synthetic_operations 傳入舊版 session_id。
+依 [接回紀錄](../../../support/unblock/FV1-PUBLISH-DEV-3/FV1-PUBLISH-DEV-3-UNBLOCK-MANUAL-UNBLOCK.md)，
+在原分支合併 dev 1c1b7c3 得 d235b97。scripts/full_v1_recovery.py 與 #88 合入版
+d43d912 相同，發布服務與測試相對 03c0800 無變動。以下為 Python 3.12.3
+在 d235b97 的重驗，交審版僅追加本節，完整 SHA 及 hosted CI 以 #84 同版紀錄為準。
+
+| 觸發情境與位置 | 命令及結果 | 限制 |
+| --- | --- | --- |
+| 正式 BLOCKED 缺 handoff、五渠道重讀與證據隔離 | 上述指定案例在 76835c5 再現 KeyError，退出 1，新版 1 通過。python -m pytest -q tests/full_v1/publication 為 79 通過，均退出 0、0 略過 | 模擬渠道與儲存邊界 |
+| 還原報價契約與整體回歸 | python -m pytest -q tests/full_v1/ops/test_recovery_quote_contract.py 為 7 通過。python -m pytest -q tests --ignore=tests/db 為 882 通過，包含前述測試。均退出 0、0 略過 | 未連外 |
+| 發布、洞察及還原演練 | python -m pytest -q -rs tests/db/full_v1_publication tests/db/test_publication_workflow.py tests/db/test_insight_workflow.py tests/db/full_v1_recovery/test_restore_rehearsal.py 退出 0，21 通過、28 略過 | VM 未設定隔離 PG 連線，含接續 6 例需由同版 db-repository-tests 實跑 |
