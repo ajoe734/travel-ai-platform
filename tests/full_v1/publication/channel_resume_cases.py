@@ -1,7 +1,7 @@
 """FV1-PUBLISH 接回點。正式排程器可沿用事件、重啟快照預期及各渠道 I/O 次數。
 
-基線 06d487c 的 channel_publication 不保存 retryable，也沒有人工接續或恢復入口。
-排程選擇、人工證據與解除限制後的快照均為合成資料，不推定正式排程已實作。
+基線 06d487c 的 channel_publication 不保存 retryable，不負責排程。
+排程選擇與解除限制後的快照均為合成資料，不推定正式排程已實作。
 """
 from dataclasses import dataclass
 
@@ -47,18 +47,3 @@ GATES = {
 }
 
 
-@dataclass(frozen=True)
-class Handoff:
-    source: str
-    target_version: int
-    verification: str
-    reported_at: str
-    report_ref: str
-    readback_ref: str | None
-    expected_label: str
-
-
-AWAITING_SOURCE = Handoff(
-    "mock://account-ota-4/offers/tour", 2, "比對原渠道服務版本與上架狀態",
-    NOW, "merchant:report-4", None, "人工回報完成，待核對",
-)

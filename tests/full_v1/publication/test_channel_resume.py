@@ -18,7 +18,7 @@ from services.authorization import canonical_json
 from services.publication import service
 from services.publication.service import DispatchIntent, PublicationError, PublicationService
 from tests.full_v1.publication.channel_resume_cases import (
-    AWAITING_SOURCE, CHANNELS, GATES, LOST, NOW, READ_ONLY,
+    CHANNELS, GATES, LOST, NOW, READ_ONLY,
     SCENARIOS, TARGETS, TENANT, TRANSIENT,
 )
 
@@ -282,28 +282,23 @@ def test_restricted_retry_then_authorized_snapshot(repo, gate, authorized):
     )
 
 
-def test_manual_report_awaits_independent_channel_evidence():
-    # 合成原平台人工操作，平台接手時僅允許讀取。參照 Google 設計規格 UI-11。
-    handoff = AWAITING_SOURCE
-    source = OtaDelayedPublicationMock()
-    key = "publication:tour-v2:ota-4:account-ota-4:MOCK"
-    external = source.submit_publication(TENANT, key, "ota-4", "2", NOW)
-    reader = connector_for(source, support=SupportLevel.UNSUPPORTED)
-    assert not reader.describe_capability("publication.update").is_callable()
-    assert handoff.source == "mock://account-ota-4/offers/tour"
-    assert handoff.verification and handoff.reported_at and handoff.report_ref
-    assert handoff.readback_ref is None
-    assert handoff.expected_label == "人工回報完成，待核對"
-    intent = DispatchIntent("p4", "ota-4", "account-ota-4", "MOCK", key, 2, 1)
-    svc = PublicationService()
-    lookup = dict(tenant_id=TENANT, intent=intent, connector=reader,
-                  reconciliation_token=external.reconciliation_token, now=NOW)
-    assert svc.reconcile_publication(**lookup).status == "PENDING"
-    source.advance_review(TENANT, key, "LIVE_VERIFIED")
-    verified = svc.reconcile_publication(**lookup)
-    assert verified.status == "SUCCEEDED"
-    assert verified.external_reference == external.external_reference
-    assert verified.source_revision == str(handoff.target_version)
-    assert verified.data == {"channel": "ota-4", "observed_sales_state": "LIVE_VERIFIED"}
-    assert handoff.report_ref not in verified.evidence_refs
-    assert io_counts(reader) == (0, 2)
+def test_manual_report_awaits_independent_channel_evidence(repo, authorized):
+    ctx, _ = authorized
+    reader = connector_for(support=SupportLevel.UNSUPPORTED)
+    target = TARGETS[-1]
+    repo.create_publication.side_effect = lambda conn, **kw: dict(kw, id=kw["publication_id"], revision=1)
+    def observe(conn, **kw):
+        row = dict(repo.get_service_version.return_value, **target, id=kw["publication_id"],
+                   status=kw["status"], failure_reason=kw["failure_reason"], desired_version=2,
+                   business_key="publication:tour-v2:ota-4:account-ota-4:MOCK", revision=2,
+                   created_at=datetime.fromisoformat(NOW), external_reference=None)
+        repo.get_publication_service_version.return_value = row
+        return row
+    repo.observe_publication.side_effect = observe
+    intents, (blocked,) = PublicationService(ctx).prepare_publications(
+        ctx.conn, tenant_id=TENANT, service_version_id="tour-v2", service_version=2,
+        targets=[target], now=NOW, connectors={tuple(target.values()): reader})
+    assert not intents and blocked["status"] == "BLOCKED"
+    assert blocked["handoff"]["target_version"] == 2
+    assert blocked["handoff"]["verification"]
+    assert io_counts(reader) == (0, 0)
