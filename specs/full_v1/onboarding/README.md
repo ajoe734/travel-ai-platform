@@ -1,0 +1,34 @@
+# FV1-ONBOARD 既有資料導入與驗收
+
+基線為第一版 [導入里程碑](../../../docs/architecture/travel-ai-operating-heart/02-guided-onboarding.md)、[逐屏互動 §4](../../../docs/architecture/travel-ai-operating-heart/13-full-v1-uiux.md) 及 [J-01 驗收](../../../docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)。本次 v1 新增後端命令與可恢復快照，沿用既有 Progress、來源治理及連接器。UI-01、02、19、20 消費以下投影，本次範圍不含前端。
+
+## 呼叫契約
+
+依序安裝 0014、services/organization/install.sql、services/source_context/install.sql 與 services/onboarding/install.sql。uninstall.sql 會刪除導入歷史，只用於空白驗證環境。由服務端建立 Onboarding(connectors, authority)，在 StoreSession.command(scope) 內呼叫 resume(ctx, channel) 或 change(ctx, channel, expected_revision, action, **args)。只接受當前據點 MANAGER，切店必須換 scope。據點即 tenant，渠道使用實際鍵。空白回傳 EMPTY 與 revision 0。每次寫入追加一版及操作者，版本不符須重新讀取。
+
+| 里程碑 | 命令與資料 | 恢復後的判讀 |
+| --- | --- | --- |
+| SCOPE | START 傳 services、work，ADVANCE 只移動游標 | 多業態共用工作清單，允許略過缺項。visited 記錄已離開的步驟。 |
+| SOURCES | SOURCE 傳服務端 Source，重讀沿用 ref。文件與表格由 source_context.record 和資料同意流程先登記 | sources 保留時間、版本、狀態、原因及重試動作。answers 每次依當前用途及期間解析。 |
+| DIFFERENCES | UNDERSTAND 傳 questions 三元組 (field, service, predicate)，CONFIRM 傳 field、answer_ref，SELECT 傳 field、account | missing 列未取得的設定，answers 顯示個別服務的 MISSING 或 CLARIFY。多個候選未指定前 responsibilities 為空值，失聯不改選同步來源。 |
+| POLICY | 依操作使用既有有效 grant，或 POLICY 傳 operation、含時區的 expires_at 設定模擬範圍 | 缺少 authority 時不推定已有批准。WITHDRAW 撤回本地模擬設定並阻止自動套用，不撤銷外部授權。 |
+| REHEARSAL | REHEARSE 傳 operation、input_ref，一般詢問另傳 service、predicate。ENABLE 與 PAUSE 各傳 operation | rehearsal_history 保存預期分流或查詢證據，不留答案副本。ready 可選擇啟用，available 只列 ACTIVE_SIMULATION。 |
+
+操作演練只預覽執行條件與例外接續，沒有外部 I/O。正式執行仍需核對完整工作、授權內容、旅客同意與查核證據。沙箱帳號和測試結果無法開通正式環境。原系統接續由 next_step、account 及 gaps 指示，不宣告操作已完成。
+
+## 本輪驗收紀錄
+
+程式版本 631cc3d488aac175c7152415ed0a02547e443712，Python 3.12.3。初次交審，無前輪退修。下表的單元測試在 tests/full_v1/onboarding/，PG 案例在 tests/db/full_v1_onboarding/test_onboarding.py。實作位置均相對 services/onboarding/。
+
+| 驗收或觸發情境 | 實作依據 | 案例與結果 |
+| --- | --- | --- |
+| 001、002 文件客服及旅行社供應關係 | service._answers、source_context.lookup、progress.Progress.pending | test_documents_do_not_provide_live_inventory、test_agency_references_and_partial_read 通過。PG test_document_only_and_supplier_references 待驗。 |
+| 003、004 據點切換及同名服務 | service._load、_account、install.sql 的 onboarding_revision RLS | test_scope_is_required_on_read_and_source_update 通過。跨交易切換及同名來源見同一 PG 案例，待驗。 |
+| 031 唯一操作來源與唯讀接續 | progress.Progress.operation_source、readiness.inspect_operation | test_conflicting_routes_are_field_specific、test_retry_does_not_change_responsibility、test_read_only_and_designated_fallback 通過。 |
+| 048 空白、部分、失敗、缺授權 | service._view、Onboarding.resume | test_resume_every_milestone、test_independent_read_and_capability_gaps 通過。PG test_source_retries_keep_known_settings_and_distinct_next_steps 待驗。 |
+| 059 逐項能力、演練與啟停 | readiness.evaluate、service.Onboarding.change | test_media_have_separate_evidence、test_activation_requires_current_proof_and_policy 通過。PG test_restore_rehearse_selectively_enable_pause 待驗。真實電話、渠道與供應商未驗。 |
+| 同一輸入再次演練 | progress.Progress.__post_init__ 改以修訂區分執行次數 | 392c3cc 加入 test_repeat_rehearsal_after_restoring_same_input 後以 -k repeat 重現重複欄位 ValueError，退出 1。4b87f83 起通過，退出 0。 |
+
+以 /tmp/fv1dataenv/bin/python 執行 -m pytest -q tests/full_v1/onboarding tests/db/full_v1_onboarding -rs，退出 0，13 通過、3 跳過。VM 未提供 ENG02_ADMIN_DATABASE_URL 或 DATABASE_URL，正式 schema、app_role、RLS 及跨交易行為待 Repository validation 的 PostgreSQL job。未啟動服務、瀏覽器或部署。
+
+同版執行 python -m pytest tests --ignore=tests/db -q --disable-warnings，618 通過、307 個警告，退出 0。python3 scripts/validate_repository.py 與 python3 scripts/check_secret_hygiene.py 均通過，退出 0。候選完整 SHA 與 hosted CI 結果由 PR 及任務交接紀錄對照。
