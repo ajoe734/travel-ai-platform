@@ -84,3 +84,29 @@ def test_other_customer_leaves_decision_pending(conn, tenant_a, case_factory, fu
         )
         assert decision["status"] == "PENDING"
         assert execution_repository.list_tasks_for_work(conn, tenant_id=tenant_a, work_id=accepted["work"]["id"]) == []
+
+
+def test_new_running_work_revision_blocks_dispatch(conn, tenant_a, case_factory, fulfillment, connector, monkeypatch):
+    import pytest
+
+    from db.repository import work_repository
+    from services.fulfillment.errors import WorkPhaseMismatchError
+
+    _, approved = _accept_and_approve(fulfillment, conn, tenant_a, case_factory(tenant_a))
+    task = approved["task"]
+    with db.tenant_transaction(conn, tenant_a):
+        work_repository.update_work_status(
+            conn, tenant_id=tenant_a, work_id=task["work_id"],
+            expected_revision=task["request_snapshot"]["work_revision"], new_status="RUNNING",
+        )
+    create = Mock(wraps=connector.create_booking)
+    monkeypatch.setattr(connector, "create_booking", create)
+    with pytest.raises(WorkPhaseMismatchError, match="booking resources"):
+        fulfillment.dispatch_booking(
+            conn, tenant_id=tenant_a, task_id=task["id"], holder="stale-work", now="2026-12-01T00:10:00+00:00",
+        )
+    create.assert_not_called()
+    with db.tenant_transaction(conn, tenant_a):
+        current = execution_repository.get_execution_task(conn, tenant_id=tenant_a, task_id=task["id"])
+        assert current["status"] == "NEW" and current["lease_holder"] is None
+        assert execution_repository.next_attempt_no(conn, tenant_id=tenant_a, task_id=task["id"]) == 1
