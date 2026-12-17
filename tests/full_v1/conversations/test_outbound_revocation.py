@@ -31,7 +31,7 @@ def access():
 def reply(access):
     resolver = IdentityResolver(lambda subject: access["link"], lambda *scope: access["view"])
     assert resolver.receive(MESSAGE).continuation == VIEW
-    return dict(subject=SUBJECT, state=HandoffState("tenant", "case"),
+    return dict(subject=SUBJECT, read_state=lambda tenant, case: HandoffState(tenant, case),
                 output=AiOutput("tenant", "case", "REPLY", "turn", 0), resolver=resolver,
                 locale="zh-TW", purpose="ORDER_TERMS", order_id="order",
                 read_terms=lambda *scope: TERMS, scale_for=lambda currency, ref: 0)

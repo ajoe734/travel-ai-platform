@@ -24,7 +24,7 @@ def reply():
         lambda subject: VerifiedLink(subject, "traveler", "proof"),
         lambda *args: CaseView("tenant", "case", "traveler", ("order",), ()),
     )
-    return dict(subject=SUBJECT, state=STATE, resolver=resolver,
+    return dict(subject=SUBJECT, read_state=lambda tenant, case: STATE, resolver=resolver,
                 output=AiOutput("tenant", "case", "REPLY", "turn", 0),
                 locale="zh-TW", purpose="ORDER_TERMS", order_id="order",
                 read_terms=lambda *args: TERMS, scale_for=lambda *args: 0)
@@ -45,6 +45,7 @@ def test_change_during_lookup(reply, lookup, give_back):
             current = apply_event(current, HandoffEvent("tenant", "case", "back", "RETURN", 1)).state
         return original(*args)
 
+    reply["read_state"] = lambda tenant, case: current
     reply[lookup] = change
     result = prepare_reply(**reply, draft=draft)
     assert (current.mode, current.version) == (("AI", 2) if give_back else ("HUMAN", 1))

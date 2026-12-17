@@ -31,7 +31,7 @@ def forbidden(*args):
 @pytest.fixture
 def reply():
     resolver = IdentityResolver(lambda subject: LINK, lambda *args: VIEW)
-    return dict(subject=SUBJECT, state=STATE, output=OUTPUT, resolver=resolver,
+    return dict(subject=SUBJECT, read_state=lambda tenant, case: STATE, output=OUTPUT, resolver=resolver,
                 locale="zh-TW", purpose="ORDER_TERMS", order_id="order",
                 read_terms=lambda *args: TERMS,
                 scale_for=lambda currency, ref: {("TWD", "connector-v1"): 2}.get((currency, ref)))
@@ -82,7 +82,7 @@ def test_connector_precision(reply, scale, price):
 @pytest.mark.parametrize("changes", [
     dict(subject=replace(SUBJECT, tenant_id="other")), dict(subject=replace(SUBJECT, channel="partner")),
     dict(subject=replace(SUBJECT, subject_id="other")), dict(order_id="work"), dict(order_id=None),
-    dict(state=HandoffState("tenant", "other")), dict(locale="unknown"),
+    dict(read_state=lambda tenant, case: HandoffState(tenant, "other")), dict(locale="unknown"),
     dict(output=replace(OUTPUT, kind="ACTION", operation_key="refund")),
     dict(output=replace(OUTPUT, operation_key="refund")),
 ])
@@ -110,9 +110,10 @@ def test_takeover_and_return(reply, complaint):
     draft = prepare_reply(**reply)
     assert draft
     human = apply_event(STATE, HandoffEvent("tenant", "case", "take", "TAKEOVER", 0)).state
-    reply["state"] = human
+    current = human
+    reply["read_state"] = lambda tenant, case: current
     assert prepare_reply(**reply, draft=draft) is None
-    reply["state"] = apply_event(human, HandoffEvent("tenant", "case", "back", "RETURN", 1)).state
+    current = apply_event(human, HandoffEvent("tenant", "case", "back", "RETURN", 1)).state
     assert prepare_reply(**reply, draft=draft) is None
     reply["output"] = replace(OUTPUT, state_version=2, turn_id="fresh")
     assert prepare_reply(**reply) == draft
