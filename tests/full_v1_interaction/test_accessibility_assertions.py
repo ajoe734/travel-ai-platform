@@ -2,7 +2,7 @@
 
 import pytest
 
-from accessibility_assertions import assert_keyboard_focus, assert_mobile_decision
+from accessibility_assertions import assert_keyboard_focus, assert_mobile_decision, assert_without_audio
 
 
 def keyboard(removed):
@@ -100,3 +100,62 @@ def test_wrong_mobile(index, change):
     trace[index].update(change)
     with pytest.raises(AssertionError, match=f"#{index + 1} "):
         assert_mobile_decision(trace)
+
+
+def silent():
+    scope = dict(shop="海行", grant="ga", work="改期", call="c1")
+
+    def view(status, actions):
+        return dict(kind="view", **scope, audio_available=False, status_text=status,
+                    transcript="旅客要求從週六改到週日", result_text="週六保留結果待確認",
+                    actions=actions, complete=False)
+
+    return [
+        dict(kind="open", **scope, audio_available=False),
+        view("通話中", ["接手", "查核保留"]),
+        dict(kind="audio_ended", **scope),
+        view("通話已結束", ["查核保留"]),
+    ]
+
+
+def test_without_audio():
+    assert_without_audio(iter(silent()))
+
+
+@pytest.mark.parametrize("index,change", [
+    (0, dict(audio_available=True)),
+    (1, dict(status_text="")),
+    (1, dict(transcript="播放錄音")),
+    (1, dict(actions=["查核保留"])),
+    (2, dict(call="c2")),
+    (3, dict(work="其他案件")),
+    (3, dict(result_text=None)),
+    (3, dict(actions=[])),
+    (3, dict(complete=True)),
+    (3, dict(complete=0)),
+])
+def test_wrong_audio(index, change):
+    trace = silent()
+    trace[index].update(change)
+    with pytest.raises(AssertionError, match=f"#{index + 1} "):
+        assert_without_audio(trace)
+
+
+@pytest.mark.parametrize("fixture,check", [
+    (lambda: keyboard(True), lambda events: assert_keyboard_focus(events, removed=True)),
+    (mobile, assert_mobile_decision),
+    (silent, assert_without_audio),
+])
+def test_observation_gaps(fixture, check):
+    trace = fixture()
+    for index, event in enumerate(trace):
+        for field in event:
+            broken = trace.copy()
+            broken[index] = event.copy()
+            del broken[index][field]
+            with pytest.raises(AssertionError, match=f"#{index + 1} "):
+                check(broken)
+        with pytest.raises(AssertionError, match=f"#{index + 1} "):
+            check(trace[:index] + trace[index + 1:])
+    with pytest.raises(AssertionError, match="多餘事件"):
+        check(trace + [trace[-1]])

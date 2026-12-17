@@ -54,3 +54,20 @@ def assert_mobile_decision(events: Events) -> None:
     t.expect("late", **scope, request=stale)
     cleared(other["shop"], other["grant"])
     t.end()
+
+
+def assert_without_audio(events: Events) -> None:
+    """商家無法播放音訊，通話結束後仍有待查核的工作。"""
+    t = _Trace("UI-05", events)
+    opened = t.expect("open", "shop", "grant", "work", "call", audio_available=False)
+    scope = {key: opened[key] for key in ("shop", "grant", "work", "call")}
+
+    def view(status, actions):
+        t.expect("view", **scope, audio_available=False, status_text=status,
+                 transcript="旅客要求從週六改到週日", result_text="週六保留結果待確認",
+                 actions=actions, complete=False)
+
+    view("通話中", ["接手", "查核保留"])
+    t.expect("audio_ended", **scope)
+    view("通話已結束", ["查核保留"])
+    t.end()
