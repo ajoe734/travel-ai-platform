@@ -25,7 +25,7 @@ def access(ctx, source_id, purpose, *, use="READ"):
     elif use != "READ":
         raise PermissionError("不支援的用途")
     source = full_v1.current_source(ctx.conn, source_id, purpose)
-    if not source or not ctx.conn.execute("""SELECT FROM source_consent WHERE tenant_id=%s
+    if not source or not ctx.conn.execute("""SELECT 1 FROM source_consent WHERE tenant_id=%s
         AND source_version_id=%s AND revision=%s AND purpose=%s AND allowed_until>clock_timestamp()
         AND (allow_export OR %s<>'EXPORT') AND (allow_derivation OR %s<>'DERIVE')""",
         (ctx.tenant, source_id, source["revision"], purpose, use, use)).fetchone():
