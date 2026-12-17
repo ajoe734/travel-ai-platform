@@ -9,7 +9,7 @@ from uuid import UUID
 STATIC = {"breakfast", "transfer", "meeting", "description", "seller", "fulfiller",
           "collector", "issuer", "notifier"}
 LIVE = {"price", "availability", "inventory", "payment", "redemption", "refund", "order_status"}
-AUTHORITY = {"WEB": 1, "DOCUMENT": 2, "TABLE": 2, "MERCHANT": 3, "SYSTEM": 4}
+AUTHORITY = {"WEB": 2, "DOCUMENT": 2, "TABLE": 2, "MERCHANT": 3, "SYSTEM": 4}
 
 
 def _text(value):
@@ -137,7 +137,9 @@ def resolve(tenant, question, citations):
     groups = {}
     for citation in citations:
         fact = citation.fact
-        if (citation.tenant != tenant or citation.purpose != question.purpose
+        case_terms = (question.purpose == "guest_terms" and citation.purpose == "case_terms"
+                      and fact.case_id is not None and fact.case_id == question.case_id)
+        if (citation.tenant != tenant or (citation.purpose != question.purpose and not case_terms)
                 or fact.predicate != question.predicate
                 or fact.service not in ("*", question.service)
                 or fact.channel not in ("*", question.channel)
