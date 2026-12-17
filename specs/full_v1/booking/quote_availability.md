@@ -30,3 +30,20 @@
 | 修訂、接受與未送意圖 | [test_quote_revision](../../../tests/full_v1/booking/test_quote_revision.py) 驗證新決策、舊意圖取消、來源異動、批准前轉未知與已送查核。連同原批准投影，`python -m pytest -q tests/full_v1/booking` 93 passed。加入 tests/connector_contract_test.py 共 134 passed、7 subtests passed。 |
 | 資料庫及歷史快照 | `python -m pytest -q tests/db/test_fulfillment_workflow.py` 本機無 ENG02_ADMIN_DATABASE_URL 或 DATABASE_URL，實跑 0、略過 19。[隔離 PostgreSQL 16 工作](https://github.com/ajoe734/travel-ai-platform/actions/runs/50077790745/job/154390006306) 在前版 `39000e17d3d05fe5c85bfac21b84845155d43915` 以正式 migration 跑 tests/db，178 passed，含 fulfillment 19 passed、0 skipped。test_revision_preserves_quote_and_revokes_unsent 查回批准失效、舊快照及訂單不變。其後補強價格版號、證據及集合型別檢查，同版結果另見 PR。 |
 | 儲存庫 | `python3 scripts/validate_repository.py` 通過。未執行真實訂位、付款、通知、上線或原卡外部驗收。 |
+
+## FV1-BOOKING-DEV-4 同版重讀 v1.1
+
+基線 `a47b43dbaeecf5cc9b6ebd1ac3c0714733aab713` 含 `5be7dcd2`。FV1-BOOKING 從 FulfillmentService 的 approve_consent 與 dispatch_booking 接回，兩者共用 _revalidate_quote。依 [批准契約 §3](../../../docs/sd/authorization-and-approval.md) 及 [ADR 0003](../../../docs/adr/0003-immutable-approval-and-reservations.md)，保留接單時展示的完整報價，批准、quote_hash 及 request_hash 仍涵蓋原始觀測時間。既有快照無須轉換。
+
+QuoteCatalog.matches_snapshot 先以原決策期限和當次時間重新執行 quote。兩個來源各自須通過指定來源、帳號、版本、證據、容量和期限檢查，觀測時間不得早於各自原快照或晚於現在。組裝端仍須提供本次有效投影。僅在比對執行內容時排除 price_source.observed_at 與 inventory_source.observed_at，其餘欄位依 canonical JSON 逐位元組比較。即使最早截止時間相同，單一來源延長期限、改版、換證據或改變仍足額的庫存也不能沿用批准。若需改單，依前述 revise_booking 另取接受。已送出的 UNKNOWN 沿原鍵查核。
+
+### 驗收紀錄
+
+下表使用合成 Connector 與替換儲存 I/O 的正式服務入口。重現版 `418f148be2ba99ca4f0734927111b2fd54be30db` 保留基線產品碼。修正版 `d9ca4dff8a79b7821941020a4d1f26c229751792` 的最終文件提交及 CI 由本卡 handoff、PR 記錄。
+
+| 觸發與驗收 | 依據、命令、結果與限制 |
+| --- | --- |
+| 同版重讀、原始快照與雜湊 | [test_same_revision_after_restart](../../../tests/full_v1/booking/test_quote_refresh.py) 於 00:00、00:05、00:06 UTC 讀取。舊版執行 `python -m pytest -q tests/full_v1/booking/test_quote_{refresh,revision}.py` 退出 1，30 通過，批准與首次派送各誤拒一次。修正後兩例通過，重啟空目錄先拒派，補齊來源後只建立一次，原展示、批准、請求與期限不變。 |
+| 撤回、錯帳號、金額、容量、版本、證據與期限 | 同檔 test_refresh_cannot_change_consent 在批准和派送各驗 12 種變動，均無外部寫入。原有到期瞬間、改版與新決策案例保留。 |
+| 重啟與 UNKNOWN | [test_unknown_cannot_be_unsent_or_replayed](../../../tests/full_v1/booking/test_quote_revision.py) 逾時後重建服務，拒絕重送，原鍵查核一次。以上 `python -m pytest -q tests/full_v1/booking` 119 通過，加入 tests/connector_contract_test.py 共 160 通過。`python -m pytest -q tests --ignore=tests/db` 854 通過，均退出 0、略過 0。 |
+| PostgreSQL 與外部邊界 | 本機 `python -m pytest -q tests/db/test_fulfillment_workflow.py` 退出 0，未設資料庫 URL，0 通過、19 略過。[隔離 PostgreSQL 16](https://github.com/ajoe734/travel-ai-platform/actions/runs/50087181805/job/154423339247) 正式 migration 及 fulfillment 工作流程 19 通過、0 略過。整體 `pytest tests/db -v` 退出 1，215 通過、1 失敗、0 略過。還原演練 scripts/full_v1_recovery.py 的 seed_synthetic_operations 仍用舊 session_id 等參數，基線產品碼亦失敗，另由 [PR #88](https://github.com/ajoe734/travel-ai-platform/pull/88) 處理。未操作真實供應商、授權、付款、通知或上線，原卡外部驗收保留。 |
