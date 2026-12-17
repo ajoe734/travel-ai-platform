@@ -24,3 +24,11 @@ FV1-AFTERCARE-DEV-2 接回 FV1-AFTERCARE 的 SA FR-15、05、SM-04 與執行角�
 | 舊呼叫相容與 Credit 邊界 | tests/db/test_credit_remedy.py 的 test_notification_failure_does_not_close_complaint 與 test_delivered_notification_is_monotonic_and_closeout_rejects_unlisted_active_remedy | 3320658 兩例缺 expected_revision，三處呼叫待擴範圍。保留通知失敗、送達不可逆及未列待辦拒絕斷言，改驗 PENDING Credit 留待跟催 |
 
 本機 Python 3.12 執行 `python -m pytest tests/full_v1/aftercare -q` 10 過、0 略過，`python3 scripts/validate_repository.py` 通過，均退出 0。新增 CLOSED 驗證案例後本機 `python -m pytest tests/db -q` 因未設定隔離資料庫連線，155 略過、0 過。以對應提交的 hosted job 為準。
+
+### 78ce6ec6fc2a8f65b5babc212da99238f00b9ff3 回歸定位
+
+[PostgreSQL 16 job 154360836068](https://github.com/ajoe734/travel-ai-platform/actions/runs/50069464704/job/154360836068) 執行 `pytest tests/db -v` 退出 1，153 過、2 敗、0 略過。客訴 9 過，含舊 CLOSED 案件的驗證限制及同版競爭，#41 退款並發 4 過。同次 validate 與 db-migration-lifecycle 通過。兩個失敗均在參數綁定時拋出缺少 expected_revision 的 TypeError。以下是 tests/db/test_credit_remedy.py 待擴範圍後的最小修正與驗證方式。
+
+- 第 321 行通知失敗後仍有旅客待回覆事項。保留原通知失敗後未結案的查核。以讀得的 revision 驗證帶待辦結案遭拒，再以同版呼叫 follow_up_complaint，確認 WAITING_CUSTOMER、resolution 為空及到期可查原待辦。
+- 第 357 行保留 DELIVERED 不被遲到的 FAILED 覆寫及空待辦結案遭拒的查核，傳入讀得的 revision。第 359 行目前因前一呼叫失敗而未執行。即使列出 PENDING Credit 仍不得結案，應改驗跟催後 RESOLVING、版本只增一、resolution 為空及 due_complaints 回傳期限、待辦與該動作 ID。
+- 先跑 `pytest tests/db/test_credit_remedy.py -k 'notification_failure or delivered_notification'`，再跑全庫。不可省略版本比對或將未完成的補救視為結案。此兩例尚未修正，原卡外部驗收未執行。
