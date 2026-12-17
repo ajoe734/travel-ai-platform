@@ -25,3 +25,9 @@
 初次將單元與 DB 目錄合跑因同名模組收集衝突退出 2，已依 CI 分開執行。搜尋所有 `set_recording_status`、會話 INSERT 及錄音 UPDATE，剩餘衝突為 `tests/db/test_voice_multimedia.py` 的 `test_media_recording_payment_ownership_and_transport_rejections` 第 131–134 行。原測試以空政策要求錄音成功，新版如預期拒絕。須由 Supervisor 增列該檔寫入範圍，將該正例改用明確允許後重跑，保留後續媒體、付款及歸屬斷言。未更動 BOOKING-DEV-5 的事件順序測試。尚未交獨審、同版 CI 或合併。
 
 僅補本文後執行 `python3 scripts/validate_repository.py`，退出 0，核對原檔 12 份、連結 532 處及 JavaScript 5 份。
+
+### 遠端回歸定位
+
+已推送的 `082a09322c4cf57024502a6d54073700b1d5b2c3` 在 [Repository validation 的 db-repository-tests](https://github.com/ajoe734/travel-ai-platform/actions/runs/50125800202/job/154559668639) 重現同一失敗。以 `gh run view 50125800202 --job 154559668639 --log-failed` 核對，該步驟 332 過、1 敗、9 警告，退出 1。第 131 行的 `webrtc-media-1` 保存空政策，第 132 行補告知後，第 133 行由 `VoiceService.set_recording_status` 拋出 `VoiceStateConflict: recording not authorized by session policy`。此結果與 `origin/dev`（`73040409`）的正例輸入相符，該檔兩分支無差異。
+
+修正範圍僅限該正例的 `recording_policy={"recording": True}`，保留初始未告知、補告知、錄音、遮蔽和後續斷言。待 Supervisor 核對並增列該檔後，須重跑上述 PG 合跑及新 SHA 的 CI。此 run 為分支推送結果，尚無獨審候選。
