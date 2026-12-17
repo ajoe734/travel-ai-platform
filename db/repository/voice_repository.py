@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import hashlib
 from typing import Any
+from uuid import UUID
 
 import psycopg
 
@@ -203,13 +204,25 @@ def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id
 
 
 def receive_asynchronous_media(conn: psycopg.Connection, *, tenant_id: str, intake_id: str, case_id: str, producer_ref: str, source_event_id: str, media_kind: str, asset_ref: str) -> bool:
-    payload_hash = hashlib.sha256(json.dumps({"asset_ref": asset_ref, "case_id": case_id, "media_kind": media_kind}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    row = conn.execute("""INSERT INTO asynchronous_media_intake (tenant_id,id,case_id,producer_ref,source_event_id,media_kind,asset_ref,payload_hash,status)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'RECEIVED') ON CONFLICT (tenant_id,producer_ref,source_event_id) DO NOTHING RETURNING id""", (tenant_id, intake_id, case_id, producer_ref, source_event_id, media_kind, asset_ref, payload_hash)).fetchone()
+    case_uuid = UUID(case_id)
+    payload = {"asset_ref": asset_ref, "case_id": str(case_uuid), "media_kind": media_kind}
+    payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    row = conn.execute(
+        """INSERT INTO asynchronous_media_intake
+           (tenant_id,id,case_id,producer_ref,source_event_id,media_kind,asset_ref,payload_hash,status)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'RECEIVED')
+           ON CONFLICT (tenant_id,producer_ref,source_event_id) DO NOTHING RETURNING id""",
+        (tenant_id, intake_id, case_uuid, producer_ref, source_event_id, media_kind, asset_ref, payload_hash),
+    ).fetchone()
     if row:
         return True
-    existing = conn.execute("SELECT payload_hash FROM asynchronous_media_intake WHERE tenant_id=%s AND producer_ref=%s AND source_event_id=%s FOR UPDATE", (tenant_id, producer_ref, source_event_id)).fetchone()
-    if existing and existing[0] == payload_hash:
+    # Historical hashes include the original UUID spelling. Compare the stored values directly.
+    existing = conn.execute(
+        """SELECT case_id, asset_ref, media_kind FROM asynchronous_media_intake
+           WHERE tenant_id=%s AND producer_ref=%s AND source_event_id=%s FOR UPDATE""",
+        (tenant_id, producer_ref, source_event_id),
+    ).fetchone()
+    if existing == (case_uuid, asset_ref, media_kind):
         return False
     raise IdempotencyConflict("producer/source event is already bound to a different media payload")
 
