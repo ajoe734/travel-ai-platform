@@ -32,3 +32,15 @@
 以 /tmp/fv1dataenv/bin/python 執行 -m pytest -q tests/full_v1/onboarding tests/db/full_v1_onboarding -rs，退出 0，13 通過、3 跳過。VM 未提供 ENG02_ADMIN_DATABASE_URL 或 DATABASE_URL，正式 schema、app_role、RLS 及跨交易行為待 Repository validation 的 PostgreSQL job。未啟動服務、瀏覽器或部署。
 
 同版執行 python -m pytest tests --ignore=tests/db -q --disable-warnings，618 通過、307 個警告，退出 0。python3 scripts/validate_repository.py 與 python3 scripts/check_secret_hygiene.py 均通過，退出 0。候選完整 SHA 與 hosted CI 結果由 PR 及任務交接紀錄對照。
+
+## PR #67 首輪 CI 修復與回歸
+
+以下更新前表的 PG 待驗結果。舊候選 f2fb49a2246e3e653040bedd5bc85f9fd9f93d6f 的 [db-repository-tests](https://github.com/ajoe734/travel-ai-platform/actions/runs/50069288876/job/154360227842) 退出 1，148 通過、1 失敗。修復版 9d850e6c910716149ccfdda4dad4a5d7339f05cb 的 [PR 驗證](https://github.com/ajoe734/travel-ai-platform/actions/runs/50070017946) 與 [push 驗證](https://github.com/ajoe734/travel-ai-platform/actions/runs/50070005150) 均成功。PR 的 PostgreSQL 測試退出 0，149 通過。
+
+| 驗收或觸發情境 | 正式路徑與修正邊界 | 舊版 → 修復版 |
+| --- | --- | --- |
+| 001–004 同服務有網站與政策文件 | test_onboarding.publish → source_context.service.record → full_v1.record_source。0014 的唯一鍵含據點、帳號、external_ref、用途與版次。測試改為顯式傳入來源鍵，保留相同 Fact.service，核對兩個引用與撤回後的結果。未修改正式限制或服務。 | test_document_only_and_supplier_references 在第二筆寫入觸發 UniqueViolation → 通過，含切店及旅行社多供應關係。 |
+| 048 來源重試與恢復 | Onboarding.resume、_view | test_source_retries_keep_known_settings_and_distinct_next_steps 兩版均通過。 |
+| 031、059 來源責任、演練與啟停 | Progress.operation_source、Onboarding.change、readiness.evaluate | test_restore_rehearse_selectively_enable_pause 兩版均通過。多來源衝突另由前表單元測試驗證。 |
+
+修復版重跑前述本機命令，導入 13 通過、3 因缺 PG 連線跳過，非 DB 618 通過，儲存庫與敏感資訊檢查均退出 0。Hosted PG 使用正式 schema 與 app_role，連接器為模擬。未驗 UI、真實渠道、供應商或部署。後續僅補此證據，最終候選另由 PR 同版 CI 核對。
