@@ -37,8 +37,22 @@ def _account(ctx, channel, ref):
 
 def _answers(ctx, progress, questions, now):
     # 每次恢復重新套用用途、期間、同意和來源版本，快照不保存答案副本。
+    wanted = {tuple(q) for q in questions}
+    if "faq" in progress.work or "agency" in progress.services:
+        # 僅列舉當前可見的服務鍵，答案仍經 lookup 做優先序與治理查核。
+        for service, predicate in ctx.conn.execute("""SELECT DISTINCT f.service,f.predicate
+            FROM context_fact f JOIN source_version v
+              ON (f.tenant_id,f.source_id,f.revision)=(v.tenant_id,v.id,v.revision)
+            WHERE f.tenant_id=%s AND f.channel IN ('*',%s) AND f.case_id IS NULL
+            AND f.service <> '*' AND v.purpose='guest_terms'
+            AND f.valid_from<=%s AND %s<f.valid_to""", (ctx.tenant, progress.applies_to, now, now)):
+            if predicate in STATIC:
+                if "faq" in progress.work:
+                    wanted.add(("faq", service, predicate))
+                elif predicate in ("seller", "fulfiller", "collector", "issuer", "notifier"):
+                    wanted.add(("relationship", service, predicate))
     rows = []
-    for field, service, predicate in questions:
+    for field, service, predicate in sorted(wanted):
         answer = lookup(ctx, Question(service, progress.applies_to, predicate, "guest_terms", now))
         rows.append(dict(field=field, service=service, predicate=predicate, state=answer.state,
                          value=answer.value, sources=[
@@ -94,13 +108,26 @@ def _view(ctx, progress, data, connectors, authority):
                 policy = None
             operations[key] = evaluate(item, policy, data["activations"].get(key))
     sources = [asdict(s) for s in progress.sources]
+    ready = [k for k, v in operations.items() if v["state"] == "READY"]
+    active = [k for k, v in operations.items() if v["state"] == "ACTIVE_SIMULATION"]
+    differences = [a for a in answers if a["state"] == "CLARIFY"]
+    steps = {
+        Milestone.SCOPE: (list(progress.work), []),
+        Milestone.SOURCES: ([s.ref for s in progress.sources if s.state == ReadState.READ],
+                            [s.ref for s in progress.sources if s.state != ReadState.READ]),
+        Milestone.DIFFERENCES: (list(dict(progress.confirmations)), missing + list(progress.conflicts)
+                                + [(a["service"], a["predicate"]) for a in differences]),
+        Milestone.POLICY: ([k for k, v in operations.items() if v["policy"]],
+                           [k for k, v in operations.items() if not v["policy"]]),
+        Milestone.REHEARSAL: (active, [k for k, v in operations.items() if v["gaps"]]),
+    }
     return dict(scope=asdict(progress.scope), services=progress.services, work=progress.work,
                 channel=progress.applies_to, milestone=progress.milestone, sources=sources,
                 answers=answers, missing=missing, conflicts=progress.conflicts, operations=operations,
                 confirmations=dict(progress.confirmations), rehearsals=progress.rehearsals,
                 responsibilities={k: progress.operation_source(k) for k in progress.work if k in OPERATIONS},
-                available=[k for k, v in operations.items() if v["state"] == "ACTIVE_SIMULATION"],
-                completed=data["completed"])
+                available=active, ready=ready, visited=data["visited"],
+                milestones={k.value: dict(completed=done, missing=gaps) for k, (done, gaps) in steps.items()})
 
 
 class Onboarding:
@@ -121,11 +148,11 @@ class Onboarding:
         detail = {}
         if action == "START" and not revision:
             p = Progress(Scope(ctx.tenant, ctx.tenant), tuple(args["services"]), tuple(args["work"]), channel)
-            data = dict(questions=[], policies={}, activations={}, completed=[])
+            data = dict(questions=[], policies={}, activations={}, visited=[])
         elif not p:
             raise ValueError("尚未選擇工作")
         elif action == "ADVANCE":
-            data["completed"].append(p.milestone.value)
+            data["visited"].append(p.milestone.value)
             p = p.advance()
         elif action == "SOURCE":
             source = args["source"]
@@ -188,6 +215,15 @@ class Onboarding:
                 detail.update(verification=row["verification"], policy=row["policy"])
         else:
             raise ValueError("未知導入命令或已建立")
+        if action in ("SOURCE", "SELECT"):
+            for key, binding in list(data["activations"].items()):
+                if binding == "PAUSED":
+                    continue
+                item = binding["item"]
+                ref = p.operation_source(item["field"])
+                if ref != item["account"] or any(
+                        s.ref == ref and s.version != item["source_version"] for s in p.sources):
+                    del data["activations"][key]
         snapshot = dict(data, progress=p.snapshot())
         ctx.conn.execute("""INSERT INTO onboarding_revision
             (tenant_id,channel,revision,actor_id,action,detail,snapshot)
