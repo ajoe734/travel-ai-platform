@@ -7,6 +7,7 @@ import pytest
 
 from connectors.idempotency import request_hash
 from scripts import full_v1_recovery as recovery
+from services.authorization import canonical_json
 from services.fulfillment import service
 from services.fulfillment.errors import WorkPhaseMismatchError
 from services.fulfillment.quote_availability import Unavailable
@@ -77,6 +78,9 @@ def test_booking_quote_at_each_boundary(booking, fault):
         (0, quote, request_hash(quote), payload["subject"], payload["case_id"])
     ]
     snapshot = task["request_snapshot"]
+    use = tasks.auth_repo.get_authorization_use.return_value
+    assert task["authorization_use_id"] == use["id"]
+    assert task["request_hash"] == use["request_hash"] == canonical_json.payload_hash(snapshot)
     assert snapshot["quote_hash"] == request_hash(quote)
     assert (snapshot["session_id"], snapshot["party_size"]) == (recovery.SESSION_ID, 2)
     assert task["business_key"] == "booking.create:" + payload["quote_id"]
