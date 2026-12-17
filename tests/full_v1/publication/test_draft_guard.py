@@ -298,3 +298,16 @@ def test_reserved_before_merge(draft, monkeypatch, field, origin, creating):
     update.assert_not_called()
     publication.create_approved_version.assert_not_called()
     publication.prepare_publications.assert_not_called()
+
+
+def test_unbound_preview_does_not_advance_proposal(draft, monkeypatch):
+    from services.insights import InsightService
+
+    _, conn, _, proposal, *_ = draft
+    proposal.update(status="DISCUSSING", cost_impact={}, shared_resource_impact={})
+    update = Mock(return_value={"revision": 3})
+    monkeypatch.setattr(insights, "update_proposal_status", update)
+    preview = InsightService().approve_proposal_for_service_version(
+        conn, tenant_id=TENANT, proposal_id=PROPOSAL, expected_revision=2, now=NOW, base_content={})
+    assert "publication_sources" not in preview
+    update.assert_not_called()

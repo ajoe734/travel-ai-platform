@@ -215,12 +215,16 @@ class InsightService:
             ctx.require("MANAGER", "OPERATOR")
             content["publication_sources"] = capture_sources(
                 ctx, service_id=service_id, work_id=proposal["work_id"], channels=channels)
-        # This prepares exact version content; an ENG-03 ApprovalRecord and
-        # PublicationService still own the APPROVED state and channel dispatch.
-        approved = repo.update_proposal_status(conn, tenant_id=tenant_id, proposal_id=proposal_id, expected_revision=expected_revision, status="AWAITING_APPROVAL", allowed_statuses=("DISCUSSING", "VALIDATED"))
-        if approved is None:
-            raise InsightError("PROPOSAL_VERSION_CONFLICT")
-        content["eng11_proposal"] = {"proposal_id": proposal_id, "proposal_revision": approved["revision"], "cost_impact": proposal["cost_impact"],
+            approved = repo.update_proposal_status(
+                conn, tenant_id=tenant_id, proposal_id=proposal_id, expected_revision=expected_revision,
+                status="AWAITING_APPROVAL", allowed_statuses=("DISCUSSING", "VALIDATED"))
+            if approved is None:
+                raise InsightError("PROPOSAL_VERSION_CONFLICT")
+            revision = approved["revision"]
+        else:
+            # Preview the prospective content without changing the stored proposal.
+            revision = expected_revision + 1
+        content["eng11_proposal"] = {"proposal_id": proposal_id, "proposal_revision": revision, "cost_impact": proposal["cost_impact"],
             "shared_resource_impact": proposal["shared_resource_impact"], "asset_uses": uses}
         return content
 
