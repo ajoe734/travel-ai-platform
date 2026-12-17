@@ -33,7 +33,8 @@ REHEARSAL_LOCK_KEY = 41922
 
 SESSION_ID = "fv1-recovery-session-01"
 REFUND_CONNECTOR_ACCOUNT_ID = str(uuid5(NAMESPACE_DNS, "fv1-recovery-refund-connector"))
-BOOKING_SOURCE_ACCOUNT = "mock-experience-account"
+PRODUCT_ID = "fv1-recovery-experience"
+BOOKING_SOURCE_ACCOUNT = str(uuid5(NAMESPACE_DNS, "fv1-recovery-inventory-account"))
 
 T0 = "2026-12-01T00:00:00+00:00"
 T_APPROVE = "2026-12-01T00:05:00+00:00"
@@ -185,7 +186,8 @@ class ProviderCallRecorder:
         )
 
 
-def _make_recording_booking_mock(recorder: ProviderCallRecorder, sessions: dict[str, int | None]):
+def _make_recording_booking_mock(recorder: ProviderCallRecorder, tenant_id: str):
+    from connectors.mocks.account import MockAccount
     from connectors.mocks.experience_reservation import ExperienceReservationMock
 
     class RecordingBookingMock(ExperienceReservationMock):
@@ -203,7 +205,37 @@ def _make_recording_booking_mock(recorder: ProviderCallRecorder, sessions: dict[
             )
             return super().lookup_booking(tenant_id, business_key)
 
-    return RecordingBookingMock(sessions)
+    return RecordingBookingMock({SESSION_ID: 10}, account=MockAccount(tenant_id, BOOKING_SOURCE_ACCOUNT, T0))
+
+
+def _booking_catalog(tenant_id: str, booking_mock: Any):
+    """交易外讀取合成來源，保留首次派送前的報價證據供跨程序核對。"""
+    from connectors.mocks.account import MockAccount
+    from connectors.mocks.services import Offer, SupplierMock
+    from services.fulfillment.quote_availability import Product, QuoteCatalog, Source, read_inventory, read_offer
+
+    price = Source(str(uuid5(NAMESPACE_DNS, "fv1-recovery-price")),
+                   str(uuid5(NAMESPACE_DNS, "fv1-recovery-price-account")), "rate-" + PRODUCT_ID)
+    inventory = Source(str(uuid5(NAMESPACE_DNS, "fv1-recovery-inventory")), BOOKING_SOURCE_ACCOUNT, SESSION_ID)
+    product = Product("experience", price, inventory, "TWD", "iso4217-minor-unit-2", {"shared": []})
+    supplier = SupplierMock(MockAccount(tenant_id, price.account_id, T0), {
+        price.external_ref: Offer(1000, product.currency, "v1", T_EXPIRES),
+    })
+    catalog = QuoteCatalog()
+    catalog.products[tenant_id, PRODUCT_ID] = product
+    catalog.readings[tenant_id, PRODUCT_ID, "PRICE"] = read_offer(supplier, tenant_id, price, T0)
+    catalog.readings[tenant_id, PRODUCT_ID, "INVENTORY"] = read_inventory(
+        booking_mock, tenant_id, product, T0, T_EXPIRES,
+    )
+    return catalog
+
+
+def _accept_booking(fulfillment, conn, tenant_id: str, case_id: str):
+    return fulfillment.accept_order(
+        conn, tenant_id=tenant_id, case_id=case_id, product_id=PRODUCT_ID, party_size=2,
+        principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid4())},
+        decision_expires_at=T_EXPIRES, now=T0,
+    )
 
 
 def _make_recording_ota_mock(recorder: ProviderCallRecorder):
@@ -740,7 +772,9 @@ def _run_replay_checks(
     from services.publication.service import PublicationError, PublicationService
 
     recorder.phase = phase
-    fresh_fulfillment = FulfillmentService(booking_mock, worker_connection_factory=lambda: db.connect(target_app_dsn))
+    fresh_fulfillment = FulfillmentService(
+        booking_mock, catalog=state["booking_catalog"], worker_connection_factory=lambda: db.connect(target_app_dsn),
+    )
     fresh_pub = PublicationService()
     tenant_a = state["tenants"]["tenant_a"]
 
@@ -899,7 +933,8 @@ def _prepare_source(config: dict[str, dict[str, str]]):
 
     steps = StepRecorder()
     recorder = ProviderCallRecorder()
-    booking_mock = _make_recording_booking_mock(recorder, {SESSION_ID: 10})
+    tenant_a, tenant_b = str(uuid4()), str(uuid4())
+    booking_mock = _make_recording_booking_mock(recorder, tenant_a)
     ota_mock = _make_recording_ota_mock(recorder)
     refund_mock = SyntheticRefundCollectorMock(recorder)
     notifier_mock = SyntheticNotificationMock(recorder)
@@ -966,7 +1001,6 @@ def _prepare_source(config: dict[str, dict[str, str]]):
 
         # 3. 寫入雙租戶合成資料與待查核操作
         def step_seed_synthetic() -> dict[str, Any]:
-            tenant_a, tenant_b = str(uuid4()), str(uuid4())
             state["tenants"] = {"tenant_a": tenant_a, "tenant_b": tenant_b}
             for label, tid in (("rehearsal-a", tenant_a), ("rehearsal-b", tenant_b)):
                 source_admin.execute(
@@ -977,7 +1011,10 @@ def _prepare_source(config: dict[str, dict[str, str]]):
             require(prod_count == 0, "演練資料庫不得包含 PRODUCTION 租戶")
 
             recorder.phase = "pre_backup"
-            fulfillment = FulfillmentService(booking_mock, worker_connection_factory=lambda: db.connect(source_app_dsn))
+            state["booking_catalog"] = _booking_catalog(tenant_a, booking_mock)
+            fulfillment = FulfillmentService(
+                booking_mock, catalog=state["booking_catalog"], worker_connection_factory=lambda: db.connect(source_app_dsn),
+            )
             pub_service = PublicationService()
 
             with db.connect(source_app_dsn) as app_conn:
@@ -990,13 +1027,7 @@ def _prepare_source(config: dict[str, dict[str, str]]):
                         demand_revision=1, current_owner={"actor_kind": "AI_AGENT", "actor_id": str(uuid4())},
                         next_step={"summary": "synthetic booking"},
                     )
-                    accepted = fulfillment.accept_order(
-                        app_conn, tenant_id=tenant_a, case_id=booking_case, session_id=SESSION_ID,
-                        party_size=2, unit_price_minor_units="1000", currency="TWD",
-                        currency_scale_ref="iso4217-minor-unit-2",
-                        principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid4())},
-                        decision_expires_at=T_EXPIRES, now=T0,
-                    )
+                    accepted = _accept_booking(fulfillment, app_conn, tenant_a, booking_case)
                 with db.tenant_transaction(app_conn, tenant_a):
                     approved = fulfillment.approve_consent(
                         app_conn, tenant_id=tenant_a, work_id=accepted["work"]["id"],
@@ -1307,7 +1338,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
         (source_pid, steps, state, recorder, booking_store, booked,
          ota_store, backend, refund_mock, notifier_mock) = pool.submit(_prepare_source, config).result()
     require(source_pid != os.getpid(), "來源與查核程序必須不同")
-    booking_mock = _make_recording_booking_mock(recorder, {SESSION_ID: 10})
+    booking_mock = _make_recording_booking_mock(recorder, state["tenants"]["tenant_a"])
     booking_mock._store, booking_mock._booked = booking_store, booked
     ota_mock = _make_recording_ota_mock(recorder)
     ota_mock._store, ota_mock._backend = ota_store, backend
@@ -1450,7 +1481,9 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
     def step_restart_reconcile() -> dict[str, Any]:
         recorder.phase = "restart_first_check"
         tenant_a = state["tenants"]["tenant_a"]
-        fresh_fulfillment = FulfillmentService(booking_mock, worker_connection_factory=lambda: db.connect(target_app_dsn))
+        fresh_fulfillment = FulfillmentService(
+            booking_mock, catalog=state["booking_catalog"], worker_connection_factory=lambda: db.connect(target_app_dsn),
+        )
         fresh_pub = PublicationService()
 
         def _forbid_notifier() -> bool:
