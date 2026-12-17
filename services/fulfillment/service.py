@@ -780,29 +780,36 @@ class FulfillmentService:
             attempt_no=execution_repository.next_attempt_no(conn, tenant_id=tenant_id, task_id=task["id"]),
             attempt_kind="DISPATCH", fence_token=fence, request_hash=task["request_hash"], started_at=now,
         )
-        delivered = notifier()
-        if delivered:
-            execution_repository.append_observation(
-                conn, tenant_id=tenant_id, attempt_id=attempt_id, sequence=1, observed_at=now,
-                transport_result="RESPONSE_RECEIVED", outcome="SUCCEEDED", evidence_ref=f"notifier:{business_key}",
-            )
-            task = execution_repository.update_task_status(
-                conn, tenant_id=tenant_id, task_id=task["id"], expected_revision=task["revision"],
-                new_status="DONE", fence_token=fence,
-            )
+        transport = "RESPONSE_RECEIVED"
+        try:
+            delivered = notifier()
+        except (TimeoutError, ConnectionError) as exc:
+            transport = "TIMEOUT" if isinstance(exc, TimeoutError) else "CONNECTION_RESET"
+            delivered = None
+        if delivered is True:
+            outcome, status = "SUCCEEDED", "DONE"
+        elif delivered is False:
+            outcome, status = "FAILED", "FAILED"
         else:
-            execution_repository.append_observation(
-                conn, tenant_id=tenant_id, attempt_id=attempt_id, sequence=1, observed_at=now,
-                transport_result="RESPONSE_RECEIVED", outcome="FAILED",
-            )
-            task = execution_repository.update_task_status(
-                conn, tenant_id=tenant_id, task_id=task["id"], expected_revision=task["revision"],
-                new_status="FAILED", fence_token=fence,
-            )
+            if transport == "RESPONSE_RECEIVED":
+                transport = "PARSE_ERROR"
+            outcome, status = "UNKNOWN", "UNKNOWN"
+
+        execution_repository.append_observation(
+            conn, tenant_id=tenant_id, attempt_id=attempt_id, sequence=1, observed_at=now,
+            transport_result=transport, outcome=outcome,
+            evidence_ref=f"notifier:{business_key}" if delivered is True else None,
+        )
+        task = execution_repository.update_task_status(
+            conn, tenant_id=tenant_id, task_id=task["id"], expected_revision=task["revision"],
+            new_status=status, fence_token=fence,
+        )
+        if status != "DONE":
+            reason = (f"{channel} 通知結果未知，查核原操作後再決定是否補送" if status == "UNKNOWN"
+                      else f"{channel} 通知失敗，只重送通知，不影響已成功的預訂與付款")
             work_repository.create_escalation_if_absent(
                 conn, tenant_id=tenant_id, escalation_id=_new_id(), work_id=work_id, task_id=task["id"],
-                reason=f"{channel} 通知失敗，只重送通知，不影響已成功的預訂與付款", owner=SYSTEM_ACTOR,
-                due_at=_add_seconds(now, 3600),
+                reason=reason, owner=SYSTEM_ACTOR, due_at=_add_seconds(now, 3600),
             )
         execution_repository.release_lease(conn, tenant_id=tenant_id, task_id=task["id"], fence_token=fence)
         return task

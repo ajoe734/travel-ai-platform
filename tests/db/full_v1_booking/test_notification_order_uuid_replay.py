@@ -82,7 +82,7 @@ def test_retry_only_explicit_failure(fulfillment, conn, tenant_a, booked):
     assert observed == (1, 2, 2)
 
 
-def test_scope_and_invalid_id(fulfillment, conn, tenant_a, tenant_b, booked, case_factory):
+def test_scope_and_invalid_id(fulfillment, conn, tenant_a, tenant_b, booked, case_factory, work_factory):
     work, order = booked
     other, _ = _accept_and_approve(fulfillment, conn, tenant_a, case_factory(tenant_a))
     notifier = Mock(return_value=True)
@@ -100,7 +100,7 @@ def test_scope_and_invalid_id(fulfillment, conn, tenant_a, tenant_b, booked, cas
     with pytest.raises(WorkPhaseMismatchError):
         send(tenant_a, work, other["order"]["id"])
     with pytest.raises(WorkPhaseMismatchError):
-        send(tenant_b, work, order)
+        send(tenant_b, work_factory(tenant_b, case_factory(tenant_b)), order)
     notifier.assert_not_called()
     with db.tenant_transaction(conn, tenant_a):
         assert counts(conn, tenant_a) == (0, 0)
@@ -182,3 +182,51 @@ def test_stop_for_reconciliation(fulfillment, conn, tenant_a, booked, status, ou
             conn, tenant_id=tenant_a, task_id=old["id"],
         )["status"] == status
     notifier.assert_not_called()
+
+
+def test_concurrent_aliases(fulfillment, conn, tenant_a, booked, app_database_url):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    work, order = booked
+    notifier = Mock(return_value=True)
+    ready = Barrier(2)
+
+    def send(value):
+        with db.connect(app_database_url) as worker, db.tenant_transaction(worker, tenant_a):
+            ready.wait(timeout=10)
+            return fulfillment.send_notification(
+                worker, tenant_id=tenant_a, work_id=work, order_id=value,
+                channel="SMS", now=NOW, notifier=notifier,
+            )["id"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(send, (order.upper(), UUID(order)))
+    assert first == second
+    notifier.assert_called_once_with()
+    with db.tenant_transaction(conn, tenant_a):
+        assert counts(conn, tenant_a) == (1, 1)
+
+
+@pytest.mark.parametrize("result", [TimeoutError(), ConnectionResetError(), None])
+def test_uncertain_dispatch_is_not_retried(fulfillment, conn, tenant_a, booked, result):
+    work, order = booked
+    notifier = Mock(side_effect=[result])
+    with db.tenant_transaction(conn, tenant_a):
+        task = fulfillment.send_notification(
+            conn, tenant_id=tenant_a, work_id=work, order_id=order.upper(),
+            channel="SMS", now=NOW, notifier=notifier,
+        )
+        assert task["status"] == "UNKNOWN"
+    with db.tenant_transaction(conn, tenant_a):
+        with pytest.raises(TaskLeaseContendedError):
+            fulfillment.send_notification(
+                conn, tenant_id=tenant_a, work_id=work, order_id=UUID(order),
+                channel="SMS", now=NOW, notifier=notifier,
+            )
+        assert counts(conn, tenant_a) == (1, 1)
+        assert conn.execute(
+            "SELECT status FROM escalation WHERE tenant_id = %s AND task_id = %s",
+            (tenant_a, task["id"]),
+        ).fetchall() == [("OPEN",)]
+    notifier.assert_called_once_with()
