@@ -62,7 +62,17 @@ def _active_actions(conn, tenant_id, complaint_id):
             WHERE tenant_id=%s AND complaint_id=%s ORDER BY id FOR UPDATE""",
         (tenant_id, complaint_id),
     ).fetchall()
-    return [key for key, state in rows if state in ("RESERVED", "SUBMITTED", "PENDING", "UNKNOWN")]
+    if not rows:
+        return []
+    # 補救與退款各自提交結果。先鎖住動作，再讀取原付款途徑的退款。
+    refunds = conn.execute(
+        """SELECT remedy_action_id::text, state FROM refund
+            WHERE tenant_id=%s AND remedy_action_id=ANY(%s::uuid[]) ORDER BY id FOR UPDATE""",
+        (tenant_id, [key for key, _ in rows]),
+    ).fetchall()
+    active = {"RESERVED", "SUBMITTED", "PENDING", "UNKNOWN"}
+    outstanding = {key for key, state in refunds if state in active}
+    return [key for key, state in rows if state in active or key in outstanding]
 
 
 def _record(conn, tenant_id, complaint_id, revision, status, payload, now, resolution=None):
