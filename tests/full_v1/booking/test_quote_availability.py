@@ -36,3 +36,144 @@ def catalog_for(tenant, connector, key, *, kind="experience", terms=None, amount
     catalog.readings[tenant, key, "PRICE"] = read_offer(supplier, tenant, product.price, NOW)
     catalog.readings[tenant, key, "INVENTORY"] = read_inventory(connector, tenant, product, NOW, EXPIRES_AT)
     return catalog
+
+
+@pytest.fixture
+def storage(monkeypatch):
+    for name in ("work_repository", "fulfillment_repository", "approval_repository", "execution_repository"):
+        monkeypatch.setattr(service, name, Mock())
+    service.work_repository.create_work.return_value = {"revision": 1}
+    return service.fulfillment_repository.create_quote_snapshot
+
+
+def accept(catalog, key, party=2, **kw):
+    return service.FulfillmentService(Mock(), catalog=catalog).accept_order(
+        Mock(), tenant_id=TENANT, case_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac",
+        product_id=key, party_size=party, principal={"actor_kind": "CUSTOMER", "actor_id": TENANT},
+        decision_expires_at=EXPIRES_AT, now=NOW, **kw,
+    )
+
+
+def rejected(catalog, key, party=2):
+    with pytest.raises(Unavailable):
+        accept(catalog, key, party)
+    service.work_repository.create_work.assert_not_called()
+    service.fulfillment_repository.create_quote_snapshot.assert_not_called()
+    service.fulfillment_repository.create_order.assert_not_called()
+    service.approval_repository.create_decision_request.assert_not_called()
+    service.execution_repository.create_execution_task.assert_not_called()
+
+
+def experience(capacity=8, shared=2):
+    connector = ExperienceReservationMock({STOCK.external_ref: capacity, "gear": shared}, account=account(TENANT))
+    return catalog_for(TENANT, connector, STOCK.external_ref, terms={"shared": ["gear"]})
+
+
+def test_price_is_read_only_and_bound_to_consent(storage):
+    catalog = experience()
+    with pytest.raises(TypeError, match="unit_price_minor_units"):
+        accept(catalog, STOCK.external_ref, unit_price_minor_units="1")
+    accept(catalog, STOCK.external_ref)
+    row = storage.call_args.kwargs
+    assert row["total_amount_minor_units"] == "200000"
+    assert row["total_currency"] == "TWD"
+    content = row["content"]
+    assert content["price_source"]["source_revision"] == "v1"
+    assert content["inventory_source"]["account"] == {"id": STOCK.account_id, "tenant_id": TENANT}
+    assert content["inventory_source"]["source_revision"]
+    assert service.approval_repository.create_decision_request.call_args.kwargs["display_payload"]["quote"] == content
+
+
+@pytest.mark.parametrize("capacity,shared", [(None, 2), (1, 2), (8, None), (8, 1), (True, 2)])
+def test_session_and_shared_capacity(storage, capacity, shared):
+    rejected(experience(capacity, shared), STOCK.external_ref)
+
+
+@pytest.mark.parametrize("party", [0, -1, True, "2"])
+def test_invalid_party(storage, party):
+    rejected(experience(), STOCK.external_ref, party)
+
+
+@pytest.mark.parametrize("purpose", ["PRICE", "INVENTORY"])
+@pytest.mark.parametrize("fault", ["missing", "expired", "future", "foreign", "account", "scope",
+                                   "source", "resource", "revision", "historical", "document"])
+def test_invalid_reading(storage, purpose, fault):
+    catalog = experience()
+    key = TENANT, STOCK.external_ref, purpose
+    reading = catalog.readings[key]
+    if fault == "missing":
+        del catalog.readings[key]
+    elif fault == "expired":
+        catalog.readings[key] = replace(reading, expires_at=NOW)
+    elif fault in ("account", "source", "scope"):
+        reading.ref[fault]["tenant_id"] = STOCK.source_id
+    else:
+        reading.ref.update({
+            "future": {"observed_at": EXPIRES_AT}, "foreign": {"tenant_id": STOCK.source_id},
+            "resource": {"external_ref": "wrong"}, "revision": {"source_revision": ""},
+            "historical": {"usage": "HISTORICAL_ONLY"}, "document": {"purpose": "DOCUMENT"},
+        }[fault])
+    rejected(catalog, STOCK.external_ref)
+
+
+@pytest.mark.parametrize("second", [None, 0, 1])
+def test_every_room_night_excludes_checkout(storage, second):
+    pms = PmsNightlyMock({("room", date(2027, 1, 10)): 1, ("room", date(2027, 1, 11)): second},
+                         account=account(TENANT))
+    catalog = catalog_for(TENANT, pms, "room", kind="lodging", terms={
+        "check_in": "2027-01-10", "check_out": "2027-01-12", "rooms": 1, "guests_per_room": 2,
+    })
+    if second != 1:
+        rejected(catalog, "room")
+    else:
+        accept(catalog, "room", party=1)
+        assert storage.call_args.kwargs["total_amount_minor_units"] == "200000"
+
+
+@pytest.mark.parametrize("unit,seats,vehicles,units", [
+    ("seats", 2, None, 2), ("seats", 1, 10, None), ("vehicles", None, 1, 1), ("vehicles", 10, 0, None),
+])
+def test_transport_units(storage, unit, seats, vehicles, units):
+    provider = TransportMock(account(TENANT), {"bus": seats}, {"bus": vehicles})
+    catalog = catalog_for(TENANT, provider, "bus", kind="transport",
+                          terms={"kind": unit, "vehicles": 1, "passengers_per_vehicle": 3})
+    if not units:
+        rejected(catalog, "bus")
+    else:
+        accept(catalog, "bus")
+        assert storage.call_args.kwargs["content"]["units"] == units
+
+
+@pytest.mark.parametrize("venue,uses,expiry", [
+    ("park", 2, "2026-12-01T00:15:00Z"), ("park", 1, EXPIRES_AT), ("museum", 3, EXPIRES_AT), ("park", 2, NOW),
+])
+def test_ticket_usage(storage, venue, uses, expiry):
+    tickets = TicketMock(account(TENANT))
+    ticket = tickets.issue(TENANT, "issue", venue, uses, expiry, "2026-11-30T23:00:00Z").external_reference
+    catalog = catalog_for(TENANT, tickets, ticket, kind="ticket", terms={"venue": "park"})
+    if venue != "park" or uses < 2 or expiry == NOW:
+        rejected(catalog, ticket)
+    else:
+        accept(catalog, ticket)
+        assert storage.call_args.kwargs["expires_at"] == expiry
+        assert service.approval_repository.create_decision_request.call_args.kwargs["expires_at"] == expiry
+
+
+@pytest.mark.parametrize("state", ["CONFIRMED", "PENDING", "UNKNOWN", "DECLINED"])
+def test_all_service_items_required(storage, state):
+    from services.fulfillment.quote_availability import source_ref
+
+    catalog = experience()
+    key = STOCK.external_ref
+    catalog.products[TENANT, key] = replace(catalog.products[TENANT, key], kind="travel_service",
+                                            terms={"items": ["guide", "transfer"]})
+    item = dict(status="CONFIRMED", remaining=2, revision="r1", expires_at=EXPIRES_AT)
+    catalog.readings[TENANT, key, "INVENTORY"] = Reading(
+        source_ref(TENANT, STOCK, "INVENTORY", NOW, "itinerary-3"), EXPIRES_AT,
+        {"guide": item, "transfer": dict(item, status=state)},
+    )
+    if state != "CONFIRMED":
+        rejected(catalog, key)
+    else:
+        accept(catalog, key)
+        assert storage.call_args.kwargs["content"]["availability"]["transfer"]["revision"] == "r1"

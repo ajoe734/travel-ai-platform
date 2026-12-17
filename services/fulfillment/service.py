@@ -257,6 +257,8 @@ class FulfillmentService:
 
         if selected_option_id == "approve":
             payload = decision["display_payload"]
+            if decision["payload_hash"] != canonical_json.payload_hash(payload):
+                raise WorkPhaseMismatchError("decision payload integrity check failed")
             self._check_quote(tenant_id, payload, now)
             expected_manifest = {"booking": "booking.create"}
             if len(scope_manifest) != 1 or {item.get("item_id"): item.get("operation") for item in scope_manifest} != expected_manifest:
@@ -698,6 +700,10 @@ class FulfillmentService:
         quote = payload.get("quote")
         if not quote or quote["kind"] != "experience":
             raise WorkPhaseMismatchError("no booking.create dispatch adapter for this quote")
+        account = self._connector.account
+        if (not account or account.tenant_id != tenant_id
+                or account.account_id != quote["inventory_source"]["account"]["id"]):
+            raise WorkPhaseMismatchError("booking connector account mismatch")
         try:
             current = self.catalog.quote(tenant_id, quote["product_id"], payload["party_size"],
                                          now, payload["expires_at"])
@@ -713,6 +719,8 @@ class FulfillmentService:
         work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
         if work is None:
             raise TaskNotFoundError(f"no work {work_id}")
+        if work["work_type"] != "BOOKING":
+            raise WorkPhaseMismatchError("revision requires a booking Work")
         reason = "旅客要求修訂，原報價不再適用"
         cancelled = self.cancel_booking(conn, tenant_id=tenant_id, work_id=work_id,
                                         task_id=task_id, reason=reason, now=now)

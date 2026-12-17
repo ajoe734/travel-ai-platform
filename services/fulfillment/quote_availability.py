@@ -54,7 +54,7 @@ def _number(value, minimum=1):
     return value
 
 
-def _reference(tenant, source, purpose, observed_at, revision):
+def source_ref(tenant, source, purpose, observed_at, revision):
     def scoped(key):
         _check(str(UUID(key)) == key, "invalid source identity")
         return {"tenant_id": tenant, "id": key}
@@ -76,7 +76,7 @@ def read_offer(connector, tenant, source, now):
     _check(isinstance(result, Succeeded) and result.source_revision == result.data.revision,
            "missing or inconsistent price")
     offer = result.data
-    return Reading(_reference(tenant, source, "PRICE", result.observed_at, result.source_revision),
+    return Reading(source_ref(tenant, source, "PRICE", result.observed_at, result.source_revision),
                    offer.expires_at, {"amount_minor": offer.amount_minor, "currency": offer.currency,
                                       "evidence_refs": list(result.evidence_refs)})
 
@@ -103,7 +103,7 @@ def read_inventory(connector, tenant, product, now, expires_at):
         data = connector.read(tenant, key)
     else:
         raise Unavailable("supplier services require explicit confirmations")
-    return Reading(_reference(tenant, source, "INVENTORY", now, request_hash(data)), expires_at, data)
+    return Reading(source_ref(tenant, source, "INVENTORY", now, request_hash(data)), expires_at, data)
 
 
 def _capacity(product, stock, party, deadlines):
@@ -175,7 +175,7 @@ class QuoteCatalog:
         def read(purpose, source):
             reading = deepcopy(self.readings[tenant, product_id, purpose])
             ref = reading.ref
-            _check(ref == _reference(tenant, source, purpose, ref["observed_at"], ref["source_revision"]),
+            _check(ref == source_ref(tenant, source, purpose, ref["observed_at"], ref["source_revision"]),
                    "source mismatch")
             _check(parse_timestamp(ref["observed_at"]) <= instant, "future observation")
             deadlines.append(reading.expires_at)
@@ -183,6 +183,9 @@ class QuoteCatalog:
 
         price = read("PRICE", product.price)
         inventory = read("INVENTORY", product.inventory)
+        if product.kind != "travel_service":
+            _check(inventory.ref["source_revision"] == request_hash(inventory.data),
+                   "inconsistent inventory version")
         amount = _number(price.data["amount_minor"])
         _check(re.fullmatch("[A-Z]{3}", product.currency) and price.data["currency"] == product.currency
                and _text(product.scale_ref), "currency mismatch")
@@ -195,6 +198,7 @@ class QuoteCatalog:
             "total_amount_minor_units": str(amount * units), "currency": product.currency,
             "currency_scale_ref": product.scale_ref, "expires_at": expiry,
             "price_source": price.ref, "inventory_source": inventory.ref,
+            "price_evidence": price.data["evidence_refs"],
             "availability": inventory.data, "price_expires_at": price.expires_at,
             "inventory_expires_at": inventory.expires_at,
         }
