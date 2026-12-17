@@ -9,7 +9,8 @@ receipt 若為 .log/.txt 的 CI 原始紀錄，改由紀錄內 actions/checkout 
 相同原始位元組即使分存多檔也須綁定同一執行，否則所有矛盾列均不認列。
 收據以 candidate_sha、run_id（可追查的執行識別）、log（既有 pytest -v
 輸出文字，不含 CI 時間前綴）封裝，可供多列共用。保留原始執行紀錄，不需重跑或改寫。
-清單可省略執行識別。雙方明列的 run_id、run_attempt、job 須逐欄相符。
+清單可省略執行識別。任一方明列的 run_id、job 須為非空白字串，
+run_attempt 須為正整數或無前導零的正整數字串。雙方明列時須逐欄相符。
 059 另需供應商測試或正式環境收據的 非空 account_scope。
 operations 陣列必須恰含 read、write、verify、transfer 各一次，順序不限。
 缺項逐一列為 missing_operation_<名稱>，重複、未知或格式錯誤亦保留 external_pending。
@@ -238,12 +239,11 @@ def check_row(row, spec, sha, prepared, cache, bindings, trace):
         return "not_run", ["conflicting_receipt_binding"]
 
     if not is_raw:
-        declared = normalize_binding(row)
-        recorded = normalize_binding(receipt)
         for field in BINDING_FIELDS:
-            if field in row and field in receipt:
-                if declared[field] is None or declared[field] != recorded[field]:
-                    issues.append(f"{field}_mismatch")
+            values = [normalize_binding_field(field, source[field])
+                      for source in (row, receipt) if field in source]
+            if None in values or len(set(values)) > 1:
+                issues.append(f"{field}_mismatch")
         if issues:
             return "not_run", issues
 
