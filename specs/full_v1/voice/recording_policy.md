@@ -31,3 +31,15 @@
 已推送的 `082a09322c4cf57024502a6d54073700b1d5b2c3` 在 [Repository validation 的 db-repository-tests](https://github.com/ajoe734/travel-ai-platform/actions/runs/50125800202/job/154559668639) 重現同一失敗。以 `gh run view 50125800202 --job 154559668639 --log-failed` 核對，該步驟 332 過、1 敗、9 警告，退出 1。第 131 行的 `webrtc-media-1` 保存空政策，第 132 行補告知後，第 133 行由 `VoiceService.set_recording_status` 拋出 `VoiceStateConflict: recording not authorized by session policy`。此結果與 `origin/dev`（`73040409`）的正例輸入相符，該檔兩分支無差異。
 
 修正範圍僅限該正例的 `recording_policy={"recording": True}`，保留初始未告知、補告知、錄音、遮蔽和後續斷言。待 Supervisor 核對並增列該檔後，須重跑上述 PG 合跑及新 SHA 的 CI。此 run 為分支推送結果，尚無獨審候選。
+
+### 增列多媒體測試後的複驗
+
+Supervisor 已增列第六檔。原分支 `4cd789c2ebe42932d2933be78d69c1f77e78fbad` 的 [db-repository-tests](https://github.com/ajoe734/travel-ai-platform/actions/runs/50129346381/job/154572135232) 為 332 過、1 敗。合併 dev `37bb91a8` 後，以隔離 PostgreSQL 16.2、正式 migrations 0001–0014 及 app_role 重現。修正 `cc25008de095b665808979198b616e3050c0ff80` 僅改上述正例的允許值。初始未告知、補告知、錄音、遮蔽與後續斷言均保留，正式政策及 BOOKING-DEV-5 測試未改。
+
+| 驗收項 | 版本與結果 | 重跑命令 |
+| --- | --- | --- |
+| 空政策正例經 VoiceService 進入錄音 | 合併後 `d45c16bb` 拋出 VoiceStateConflict，1 敗、退出 1。修正後 1 過、退出 0 | `python -m pytest -q tests/db/test_voice_multimedia.py::test_media_recording_payment_ownership_and_transport_rejections` |
+| 關閉仍可接通、缺漏與未告知拒絕、拒絕與遮蔽終態、跨租戶及鎖等待後再查核、獨立音訊到 READY | 修正後 51 過、退出 0，包含上述單例與 session activation | `python -m pytest -q tests/db/test_voice_multimedia.py tests/db/full_v1_voice` |
+| 不可判讀政策及直接寫入錄音初態 | 修正後語音單元 56 過、退出 0，資料庫回傳為模擬 | `python -m pytest -q tests/full_v1/voice` |
+
+以上各次均略過 0。修正後 `python3 scripts/validate_repository.py` 與 `git diff --check` 均退出 0。候選 SHA、同版 CI 及獨審結果依原卡交接與 PR 紀錄核對。未執行真實通話、供應商驗收或部署。
