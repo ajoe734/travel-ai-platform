@@ -22,6 +22,7 @@ from db.repository import db, execution_repository, publication_repository
 from scripts.full_v1_recovery import (
     ProviderCallRecorder,
     SOURCE_MARKER,
+    StepRecorder,
     StartupError,
     TARGET_MARKER,
     configuration,
@@ -155,6 +156,24 @@ for call in (
     subprocess.run([sys.executable, "-c", probe], cwd=ROOT, check=True, timeout=10)
 
 
+def test_failed_step_reports_remaining_skips_without_exception_payload(capsys):
+    steps = StepRecorder()
+    steps.run("validate_isolation", "guard", lambda: {})
+
+    def fail():
+        raise RuntimeError("private-connection-details")
+
+    with pytest.raises(RuntimeError):
+        steps.run("migrate_source", "database", fail)
+    stderr = capsys.readouterr().err
+    assert "private-connection-details" not in stderr
+    report = json.loads(stderr)
+    summary = report["summary"]
+    assert (summary["passed"], summary["failed"], summary["skipped"]) == (1, 1, 10)
+    assert report["steps"][1]["status"] == "failed"
+    assert all(s["status"] == "skipped" and s["elapsed_ms"] == 0 for s in report["steps"][2:])
+
+
 def test_provider_call_recorder_and_missing_pg_tool():
     recorder = ProviderCallRecorder()
     recorder.phase = "pre_backup"
@@ -279,6 +298,10 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
     _mark_db(maint_cfg, target_db, TARGET_MARKER)
 
     report = _launch(env, 0)
+    assert report["processes"]["source"] != report["processes"]["reconciliation"]
+    print(json.dumps({"processes": report["processes"], "summary": report["summary"],
+                      "steps": [{k: row[k] for k in ("step", "status", "elapsed_ms")}
+                                for row in report["steps"]]}))
 
     # 驗收 1：隔離設定確認
     assert report["mode"] == "offline"

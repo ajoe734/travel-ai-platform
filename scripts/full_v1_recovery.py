@@ -6,7 +6,9 @@
 """
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+import multiprocessing
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -322,6 +324,14 @@ class StepEntry:
     detail: dict[str, Any]
 
 
+STEP_NAMES = (
+    "validate_isolation", "migrate_source", "seed_synthetic_operations", "snapshot_source",
+    "pg_dump_backup", "pg_restore_target", "verify_restore_counts_and_keys",
+    "verify_rls_and_affected_operations", "restart_reconcile_first_check",
+    "restart_replay_1", "restart_replay_2", "verify_invariants_and_tenant_b",
+)
+
+
 class StepRecorder:
     def __init__(self) -> None:
         self.entries: list[StepEntry] = []
@@ -333,6 +343,10 @@ class StepRecorder:
         except Exception as exc:
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
             self.entries.append(StepEntry(step, layer, "failed", elapsed_ms, {"error": type(exc).__name__}))
+            for pending in STEP_NAMES[len(self.entries):]:
+                self.entries.append(StepEntry(pending, "skipped", "skipped", 0.0, {}))
+            # 失敗時只輸出步驟統計，不輸出連線參數或底層例外內容。
+            print(json.dumps({"steps": self.as_dicts(), "summary": self.summary()}), file=sys.stderr)
             raise
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
         detail = result if isinstance(result, dict) else {}
@@ -867,22 +881,21 @@ def _run_replay_checks(
     }
 
 
-def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
+def _prepare_source(config: dict[str, dict[str, str]]):
+    sys.addaudithook(offline)
     import psycopg
     from psycopg.conninfo import make_conninfo
     from connectors.idempotency import request_hash
     from db import migrate
-    from db.repository import db, execution_repository, ops_repository, publication_repository, refund_repository
-    from services.fulfillment.errors import TaskLeaseContendedError, WorkPhaseMismatchError
+    from db.repository import db, execution_repository, publication_repository, refund_repository
     from services.fulfillment.service import FulfillmentService
-    from services.publication.service import PublicationError, PublicationService
+    from services.publication.service import PublicationService
 
     source_admin_cfg = config["source_admin"]
     source_app_cfg = config["source_app"]
     target_admin_cfg = config["target_admin"]
     target_app_cfg = config["target_app"]
     source_app_dsn = make_conninfo(**source_app_cfg)
-    target_app_dsn = make_conninfo(**target_app_cfg)
 
     steps = StepRecorder()
     recorder = ProviderCallRecorder()
@@ -1271,6 +1284,34 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
 
         steps.run("snapshot_source", "database", step_snapshot_source)
 
+    # 僅跨程序傳遞演練核對資料及模擬供應商帳本。連線、服務與鎖隨來源程序結束。
+    return (os.getpid(), steps, state, recorder, booking_mock._store, booking_mock._booked,
+            ota_mock._store, ota_mock._backend, refund_mock, notifier_mock)
+
+
+def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+    from db.repository import db, execution_repository, ops_repository, publication_repository, refund_repository
+    from services.fulfillment.errors import TaskLeaseContendedError, WorkPhaseMismatchError
+    from services.fulfillment.service import FulfillmentService
+    from services.publication.service import PublicationError, PublicationService
+
+    source_admin_cfg = config["source_admin"]
+    target_admin_cfg = config["target_admin"]
+    target_app_cfg = config["target_app"]
+    target_app_dsn = make_conninfo(**target_app_cfg)
+
+    # spawn 避免 fork 繼承來源程序的連線或記憶體，離開 with 後才開始備份。
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        (source_pid, steps, state, recorder, booking_store, booked,
+         ota_store, backend, refund_mock, notifier_mock) = pool.submit(_prepare_source, config).result()
+    require(source_pid != os.getpid(), "來源與查核程序必須不同")
+    booking_mock = _make_recording_booking_mock(recorder, {SESSION_ID: 10})
+    booking_mock._store, booking_mock._booked = booking_store, booked
+    ota_mock = _make_recording_ota_mock(recorder)
+    ota_mock._store, ota_mock._backend = ota_store, backend
+
     # 來源 admin 連線已離開 with 並關閉。於臨時目錄實際執行 pg_dump 與 pg_restore。
     with tempfile.TemporaryDirectory(prefix="fv1-recovery-") as tmpdir:
         dump_path = Path(tmpdir) / "rehearsal.dump"
@@ -1293,7 +1334,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
             )
             detail = _sanitize_stderr(
                 proc.stderr,
-                (source_admin_cfg["password"], source_app_cfg["password"]),
+                (source_admin_cfg["password"], config["source_app"]["password"]),
             )
             require(
                 proc.returncode == 0 and dump_path.is_file() and dump_path.stat().st_size > 0,
@@ -1650,6 +1691,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
         "mode": "offline",
         "application_ready": False,
         "rehearsal": "FV1-RECOVERY-DEV-2",
+        "processes": {"source": source_pid, "reconciliation": os.getpid()},
         "upstream_task": "FV1-RECOVERY",
         "evidence_boundary": {
             "database_real": [
