@@ -43,6 +43,8 @@ from connectors.base import Connector
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from connectors.types import Failed, OperationResult, Pending, Succeeded, Unknown
 
+from services.execution import policy
+
 from . import canonical_json, schema_validation
 from .errors import (
     AuthorizationStaleError,
@@ -380,55 +382,43 @@ class WorkbenchService:
                         condition["satisfied"] = True
                         condition["evidence_ref"] = evidence["id"]
 
-        statuses = [t["status"] for t in new_children]
-        all_done = all(s == "DONE" for s in statuses)
-        any_done = any(s == "DONE" for s in statuses)
-        any_failed = any(s == "FAILED" for s in statuses)
-        all_failed = all(s == "FAILED" for s in statuses)
-
+        # 彙整規則與 services/execution 共用同一份 policy，不在此另維護狀態機。
+        agg = policy.aggregate_children(
+            {
+                "id": t["id"],
+                "status": t["status"],
+                "label": t["request_snapshot"]["channel"],
+                "reason": fail_reasons.get(t["request_snapshot"]["channel"]),
+            }
+            for t in new_children
+        )
         for field in ("waiting_external", "partial_summary", "failure", "completion_record"):
             work.pop(field, None)
-
-        if all_done:
-            group_task["status"] = "DONE"
-            work["status"] = "COMPLETED"
+        group_task["status"] = agg.group_status
+        work["status"] = agg.work_status
+        if agg.work_status == "COMPLETED":
             work["completion_record"] = {
                 "evidence_refs": [_ref(tenant_id, e["id"]) for e in work["completion_evidence"]],
                 "verifier_version": "service-revision-verifier-v1",
                 "completed_at": now,
                 "completion_contract_version": work["completion_contract_version"],
             }
-        elif any_failed and all_failed:
-            group_task["status"] = "FAILED"
-            work["status"] = "FAILED"
+        elif agg.work_status == "FAILED":
             work["failure"] = {"reason": "所有渠道發布均失敗", "irreversible_effects_resolved": True}
-        elif any_failed and any_done:
-            group_task["status"] = "PARTIAL"
-            work["status"] = "PARTIAL"
-            channels = {t["id"]: t["request_snapshot"]["channel"] for t in new_children}
+        elif agg.work_status == "PARTIAL":
             work["partial_summary"] = {
-                "completed_items": [channels[t["id"]] for t in new_children if t["status"] == "DONE"],
+                "completed_items": list(agg.completed),
                 "incomplete_items": [
-                    {"item": channels[t["id"]], "reason": fail_reasons.get(channels[t["id"]], "尚未完成")}
-                    for t in new_children
-                    if t["status"] != "DONE"
+                    {"item": item, "reason": fail_reasons.get(item) or "尚未完成"} for item, _ in agg.incomplete
                 ],
                 "as_of": now,
             }
-        else:
-            waiting = [t for t in new_children if t["status"] in ("WAITING", "UNKNOWN")]
-            if waiting:
-                group_task["status"] = "EXECUTING"
-                work["status"] = "WAITING_EXTERNAL"
-                reason = "RESULT_UNKNOWN" if any(t["status"] == "UNKNOWN" for t in waiting) else "KNOWN_PENDING"
-                work["waiting_external"] = {
-                    "task_refs": [_ref(tenant_id, t["id"]) for t in waiting],
-                    "waiting_reason": reason,
-                    "responsible": SYSTEM_ACTOR,
-                }
-            else:
-                group_task["status"] = "EXECUTING"
-                work["status"] = "RUNNING"
+        elif agg.work_status == "WAITING_EXTERNAL":
+            work["waiting_external"] = {
+                "task_refs": [_ref(tenant_id, t) for t in agg.waiting_task_ids],
+                "waiting_reason": agg.waiting_reason,
+                "responsible": SYSTEM_ACTOR,
+            }
 
         group_task["revision"] += 1
         group_task["updated_at"] = now
