@@ -33,6 +33,7 @@ from db.repository import (
     work_repository,
 )
 from scripts.full_v1_recovery import (
+    REHEARSAL_ACTOR,
     REHEARSAL_LOCK_KEY,
     SOURCE_MARKER,
     StartupError,
@@ -92,6 +93,7 @@ POLICY_EXPIRES = "2099-01-01T00:00:00+00:00"
 
 TRACKED_TABLES = (
     "tenant",
+    "store_membership",
     "case_record",
     "work",
     "execution_task",
@@ -129,6 +131,11 @@ def _snapshot_notification_state(app_cfg: dict[str, str], tenants: dict[str, str
         for label, tenant_id in tenants.items():
             with db.tenant_transaction(conn, tenant_id):
                 require(conn.execute("SELECT current_user").fetchone() == ("app_role",), "必須以 app_role 讀取快照")
+                require(int(conn.execute("SELECT count(*) FROM tenant").fetchone()[0]) == 1, "RLS 下應僅可見本租戶")
+                require(
+                    int(conn.execute("SELECT count(*) FROM store_membership").fetchone()[0]) == 1,
+                    "RLS 下應僅可見本租戶有效成員資格",
+                )
                 tenant_counts = {
                     "tenant": int(conn.execute("SELECT count(*) FROM tenant WHERE id = %s", (tenant_id,)).fetchone()[0])
                 }
@@ -138,6 +145,10 @@ def _snapshot_notification_state(app_cfg: dict[str, str], tenants: dict[str, str
                         (tenant_id,),
                     ).fetchone()
                     tenant_counts[table] = int(row[0])
+                require(
+                    tenant_counts["tenant"] == 1 and tenant_counts["store_membership"] == 1,
+                    "本租戶與成員資格計數異常",
+                )
                 counts[label] = tenant_counts
                 keys[label] = {
                     "execution_task": [
@@ -540,6 +551,7 @@ def _seed_source_worker(cfg: dict[str, dict[str, str]]) -> dict[str, Any]:
                 "還原目標資料庫必須為全新空庫，禁止覆蓋既有資料",
             )
         require(source_oid != target_oid, "來源與還原目標不可指向同一資料庫 OID")
+        require(source_app_cfg["user"] == target_app_cfg["user"], "來源與目標應用登入角色必須一致")
         _verify_app_role_posture(source_app_cfg)
         _verify_app_role_posture(target_app_cfg)
 
@@ -550,11 +562,20 @@ def _seed_source_worker(cfg: dict[str, dict[str, str]]) -> dict[str, Any]:
         expected_migrations = [[m.version, m.name] for m in migrations]
         require([list(r) for r in applied] == expected_migrations, "來源資料庫遷移結果與正式遷移清單不符")
 
+        organization_id = str(uuid4())
+        source_admin.execute(
+            "INSERT INTO operating_organization (id, name) VALUES (%s, %s)",
+            (organization_id, f"fv1-rec-notif-org-{organization_id[:8]}"),
+        )
         tenant_a, tenant_b = str(uuid4()), str(uuid4())
         for label, tid in (("a", tenant_a), ("b", tenant_b)):
             source_admin.execute(
-                "INSERT INTO tenant (id, name, environment) VALUES (%s, %s, 'TEST')",
-                (tid, f"fv1-rec-notif-{label}-{tid[:8]}"),
+                "INSERT INTO tenant (id, name, environment, organization_id) VALUES (%s, %s, 'TEST', %s)",
+                (tid, f"fv1-rec-notif-{label}-{tid[:8]}", organization_id),
+            )
+            source_admin.execute(
+                "INSERT INTO store_membership (tenant_id, actor_id, login_role) VALUES (%s, %s, %s)",
+                (tid, REHEARSAL_ACTOR, source_app_cfg["user"]),
             )
         require(
             source_admin.execute("SELECT count(*) FROM tenant WHERE environment = 'PRODUCTION'").fetchone()[0] == 0,
