@@ -102,7 +102,7 @@ class PublicationService:
     context: Any = None
 
     def _check_draft(self, conn, tenant_id, row, channel, *, preparing=False):
-        if not row["content"].get("publication_sources"):
+        if not isinstance(row["content"], dict) or not row["content"].get("publication_sources"):
             raise PublicationError("DRAFT_BINDING_REQUIRED")
         from .draft_guard import check_draft, DraftRejected
         try:
@@ -182,6 +182,17 @@ class PublicationService:
             intents.append(DispatchIntent(publication_id, channel, account, environment, business_key, service_version, publication["revision"]))
         return intents, blocked
 
+    def _check_dispatch(self, conn, tenant_id, current, now):
+        _assert_approval_integrity(conn, tenant_id=tenant_id, approval_id=current["approval_id"], now=now,
+                                   service_id=current["service_id"], version=current["desired_version"], content=current["content"],
+                                   base_version=current["base_version"], channel=current["channel"],
+                                   account=current["connector_account_id"])
+        access = publications.get_channel_access(conn, tenant_id=tenant_id, channel=current["channel"],
+                                                 connector_account_id=current["connector_account_id"], environment=current["environment"])
+        if access is None or not access["publication_enabled"]:
+            raise PublicationError((access or {}).get("reason") or "CHANNEL_PUBLICATION_ACCESS_UNAVAILABLE")
+        self._check_draft(conn, tenant_id, current, current["channel"])
+
     def claim_dispatch(self, conn: Any, *, tenant_id: str, intent: DispatchIntent, connector: Any,
                        now: str) -> DispatchIntent | None:
         """TX1: recheck access/approval and durably claim before any connector I/O."""
@@ -189,15 +200,7 @@ class PublicationService:
         if current is None or current["revision"] != intent.expected_revision or current["status"] != "NOT_STARTED":
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         try:
-            _assert_approval_integrity(conn, tenant_id=tenant_id, approval_id=current["approval_id"], now=now,
-                                       service_id=current["service_id"], version=current["desired_version"], content=current["content"],
-                                       base_version=current["base_version"], channel=current["channel"],
-                                       account=current["connector_account_id"])
-            access = publications.get_channel_access(conn, tenant_id=tenant_id, channel=current["channel"],
-                                                     connector_account_id=current["connector_account_id"], environment=current["environment"])
-            if access is None or not access["publication_enabled"]:
-                raise PublicationError((access or {}).get("reason") or "CHANNEL_PUBLICATION_ACCESS_UNAVAILABLE")
-            self._check_draft(conn, tenant_id, current, current["channel"])
+            self._check_dispatch(conn, tenant_id, current, now)
             connector.ensure_capability("publication.update", SideEffect.WRITE)
         except (PublicationError, CapabilityUnavailableError) as exc:
             row = publications.observe_publication(conn, tenant_id=tenant_id, publication_id=intent.publication_id,
@@ -213,10 +216,29 @@ class PublicationService:
                               claimed["business_key"], claimed["desired_version"], claimed["revision"])
 
     def dispatch_publication(self, *, tenant_id: str, intent: DispatchIntent, connector: Any, now: str,
-                             simulate_response_lost: bool = False) -> OperationResult:
-        """Transaction-free connector I/O. Persist its result in a new TX via record_connector_result."""
+                             simulate_response_lost: bool = False, session=None, scope=None) -> OperationResult:
+        """Recheck the committed claim in a short command. Close it before connector I/O."""
         try:
+            if session is None or scope is None:
+                raise PublicationError("DRAFT_CONTEXT_REQUIRED")
+            with session.command(scope) as ctx:
+                if ctx.tenant != tenant_id:
+                    raise PublicationError("DRAFT_SCOPE_MISMATCH")
+                conn = ctx.conn
+                current = publications.get_publication_service_version(
+                    conn, tenant_id=tenant_id, publication_id=intent.publication_id)
+                if (not current or current["status"] != "DISPATCHING"
+                        or intent != DispatchIntent(current["id"], current["channel"], current["connector_account_id"],
+                                                    current["environment"], current["business_key"],
+                                                    current["desired_version"], current["revision"])):
+                    raise PublicationError("PUBLICATION_VERSION_CONFLICT")
+                checked_at = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+                PublicationService(ctx)._check_dispatch(conn, tenant_id, current, checked_at)
             connector.ensure_capability("publication.update", SideEffect.WRITE)
+        except (PermissionError, PublicationError) as exc:
+            return Failed(code="PUBLICATION_GUARD_REJECTED", message=str(exc), retryable=False,
+                          side_effect_disposition=SideEffectDisposition.NOT_APPLIED,
+                          evidence_refs=(), observed_at=now)
         except CapabilityUnavailableError as exc:
             return Failed(code="CAPABILITY_UNAVAILABLE", message=str(exc), retryable=False,
                 side_effect_disposition=SideEffectDisposition.NOT_APPLIED,
@@ -261,7 +283,7 @@ class PublicationService:
         elif isinstance(result, Unknown):
             status, kwargs = "UNKNOWN", {"submitted_version": current["desired_version"], "reconciliation_token": result.reconciliation_token, "external_reference": result.external_reference}
         elif isinstance(result, Failed):
-            status = "BLOCKED" if result.code == "CAPABILITY_UNAVAILABLE" else "FAILED"
+            status = "BLOCKED" if result.code in ("CAPABILITY_UNAVAILABLE", "PUBLICATION_GUARD_REJECTED") else "FAILED"
             kwargs = {"failure_reason": result.message}
         elif isinstance(result, Succeeded):
             if current.get("external_reference") is not None and result.external_reference != current["external_reference"]:

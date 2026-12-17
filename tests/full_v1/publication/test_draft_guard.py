@@ -95,3 +95,84 @@ def test_source_changed_after_prepare(repo, draft):
     ota.submit_publication.assert_not_called()
     assert claimed is None
     assert repo.observe_publication.call_args.kwargs["failure_reason"] == "DRAFT_SOURCE_CHANGED"
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("change,reason", [
+    ("revision", "DRAFT_SOURCE_CHANGED"), ("edit", "DRAFT_PROPOSAL_CHANGED"),
+    ("revoke", "DRAFT_ASSET_RIGHTS_INVALID"), ("expiry", "DRAFT_ASSET_RIGHTS_INVALID"),
+    ("scope", "DRAFT_SCOPE_MISMATCH"), ("unchanged", None),
+])
+def test_claim_and_retry(repo, draft, change, reason, retry):
+    from contextlib import nullcontext
+
+    svc, conn, state, proposal, grant, binding = draft
+    intent = ready(repo, draft)
+    ota = connector_for()
+    if change == "revision":
+        state["revision"] += 1
+    elif change == "edit":
+        proposal["revision"] += 1
+    elif change == "revoke":
+        grant["status"] = "REVOKED"
+    elif change == "expiry":
+        grant["expires_at"] = AT
+    elif change == "scope":
+        svc.context = ExecutionContext(conn, Scope(Principal("other", "org", "actor"), 1,
+                                                   frozenset({"other"})), "MANAGER")
+    if retry:
+        claimed = svc.retry_failed_publication(conn, tenant_id=TENANT, publication_id=intent.publication_id,
+                                               expected_revision=0, connector=ota, now=NOW)
+    else:
+        claimed = svc.claim_dispatch(conn, tenant_id=TENANT, intent=intent, connector=ota, now=NOW)
+    if reason:
+        assert claimed is None
+        assert repo.observe_publication.call_args.kwargs["failure_reason"] == reason
+        repo.claim_publication_dispatch.assert_not_called()
+        ota.submit_publication.assert_not_called()
+        return
+    assert claimed.business_key == intent.business_key
+    repo.get_publication_service_version.return_value = repo.claim_publication_dispatch.return_value
+    session = Mock()
+    session.command.return_value = nullcontext(svc.context)
+    result = svc.dispatch_publication(tenant_id=TENANT, intent=claimed, connector=ota, now=NOW,
+                                      session=session, scope=svc.context.scope)
+    assert result.status == "PENDING"
+    ota.submit_publication.assert_called_once_with(TENANT, intent.business_key, "website", "2", NOW,
+                                                   simulate_response_lost=False)
+
+
+@pytest.mark.parametrize("change", ["missing", "channel", "tenant", "service", "boolean"])
+def test_invalid_approved_binding(repo, draft, change):
+    svc, conn, *_, binding = draft
+    if change == "missing":
+        binding.clear()
+    elif change == "channel":
+        binding["channels"] = {"other": binding["channels"]["website"]}
+    elif change == "boolean":
+        binding["channels"]["website"]["description"][0][1] = True
+    else:
+        binding[change + "_id"] = "other"
+    approval = approval_repository.get_approval_record.return_value
+    approval["payload_hash"] = payload_hash(approval["approved_payload"])
+    intents, blocked = prepare(svc, conn)
+    assert not intents
+    assert blocked[0]["failure_reason"].startswith("DRAFT_")
+
+
+def test_change_after_claim(repo, draft):
+    from contextlib import nullcontext
+
+    svc, conn, state, *_ = draft
+    intent = ready(repo, draft)
+    ota = connector_for()
+    claimed = svc.claim_dispatch(conn, tenant_id=TENANT, intent=intent, connector=ota, now=NOW)
+    repo.get_publication_service_version.return_value = repo.claim_publication_dispatch.return_value
+    state["revision"] += 1
+    session = Mock()
+    session.command.return_value = nullcontext(svc.context)
+    result = svc.dispatch_publication(tenant_id=TENANT, intent=claimed, connector=ota, now=NOW,
+                                      session=session, scope=svc.context.scope)
+    assert result.message == "DRAFT_SOURCE_CHANGED"
+    assert not result.retryable
+    ota.submit_publication.assert_not_called()
