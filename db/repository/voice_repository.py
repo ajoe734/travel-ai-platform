@@ -183,12 +183,13 @@ def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id
         "owner_revision": case["owner_revision"],
     }
     if current[1] == status and status in {"CONNECTED", "FAILED"}:
-        if status == "FAILED" and current[2] != provider_result_ref:
-            raise RuntimeError("conflicting transfer failure receipt")
+        if current[2] != provider_result_ref:
+            kind = "failure" if status == "FAILED" else "connection"
+            raise RuntimeError(f"conflicting transfer {kind} receipt")
         return {**result, "provider_result_ref": current[2], "changed": False}
     if status not in allowed[current[1]] or session["status"] != "TRANSFERRING":
         raise RuntimeError("invalid transfer/session transition")
-    # 響鈴識別不能充當失敗回執。
+    # 響鈴識別不能充當終態回執，包含終態沒有提供回執的情況。
     row = conn.execute(
         """UPDATE voice_transfer SET status=%s, provider_result_ref=%s
            WHERE tenant_id=%s AND id=%s RETURNING provider_result_ref""",

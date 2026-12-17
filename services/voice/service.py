@@ -194,13 +194,16 @@ class VoiceService:
             outcome = voice_repository.set_transfer_status(conn, tenant_id=tenant_id, transfer_id=transfer_id, status=status, provider_result_ref=provider_result_ref)
         except RuntimeError as exc:
             raise VoiceStateConflict(str(exc)) from exc
-        if status == "FAILED" and outcome["changed"]:
+        result = {"status": outcome["status"], "provider_result_ref": outcome["provider_result_ref"]}
+        if not outcome["changed"]:
+            return result
+        if status == "FAILED":
             retain_followup(
                 conn, tenant_id=tenant_id, case_id=outcome["case_id"], session_id=outcome["session_id"],
-                transfer_id=transfer_id, reason=reason, provider_result_ref=provider_result_ref,
+                transfer_id=transfer_id, reason=reason, provider_result_ref=outcome["provider_result_ref"],
                 lookup=self._contact_grant_lookup,
             )
-        elif status == "CONNECTED" and outcome["changed"]:
+        elif status == "CONNECTED":
             # 保留鎖內判定，後續人工接手不能改寫這次接通的權屬證據。
             transferred = outcome["case_owner_revision"] == outcome["owner_revision"]
             if transferred:
@@ -220,7 +223,7 @@ class VoiceService:
                     "ownership": "TRANSFERRED" if transferred else "SKIPPED_OWNER_CHANGED",
                 },
             )
-        return {"status": outcome["status"], "provider_result_ref": outcome["provider_result_ref"]}
+        return result
 
     def receive_asynchronous_media(self, conn: Any, *, tenant_id: str, case_id: str, producer_ref: str, source_event_id: str, media_kind: str, asset_ref: str) -> bool:
         if media_kind not in {"AUDIO_MESSAGE", "IMAGE", "VIDEO", "DOCUMENT"}:
