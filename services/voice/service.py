@@ -215,14 +215,15 @@ class VoiceService:
         except RuntimeError as exc:
             raise VoiceStateConflict(str(exc)) from exc
 
-    def _lock_playback(self, conn: Any, tenant_id: str, session_id: str, revision: int) -> bool:
+    def _lock_playback(self, conn: Any, tenant_id: str, session_id: str, revision: int,
+                       *, completing: bool = False) -> bool:
         locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
         if not locked:
             raise VoiceSessionNotFound("voice session not found")
         session, case = locked
         return (type(revision) is int and case["demand_revision"] == revision
                 and session["case_owner_revision"] == case["owner_revision"]
-                and session["status"] == "ACTIVE")
+                and (completing or session["status"] == "ACTIVE"))
 
     def _enqueue_locked(self, conn: Any, tenant_id: str, session_id: str, revision: int) -> str:
         playback_id = _id()
@@ -238,11 +239,9 @@ class VoiceService:
     def query_progress(self, conn: Any, *, tenant_id: str, session_id: str, demand_revision: int,
                        query_id: str, event: str, audio_available: bool = True) -> dict[str, Any] | None:
         """只有首次到期的等待事件回傳即時提示，舊事件靜默丟棄。"""
-        current = self._lock_playback(conn, tenant_id, session_id, demand_revision)
-        if not current and event != "COMPLETED":
+        if not self._lock_playback(conn, tenant_id, session_id, demand_revision,
+                                   completing=event == "COMPLETED"):
             return None
-        if type(demand_revision) is not int or demand_revision < 1:
-            raise VoiceStateConflict("invalid demand revision")
         return apply_progress(
             conn, tenant_id=tenant_id, session_id=session_id, demand_revision=demand_revision,
             query_id=query_id, event=event, now=self._clock(), audio_available=audio_available,
