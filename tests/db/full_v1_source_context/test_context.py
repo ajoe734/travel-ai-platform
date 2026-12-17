@@ -254,3 +254,26 @@ def test_sample_resolution(stores, name):
                 values[predicate] = answer.value in ("含", "加贈")
     samples.assert_result(scenario, samples.Observation(q, frozenset(citations), conflicts=frozenset(conflicts),
                                                        **values))
+
+
+def test_case_visibility_and_correction_invalidate_cache(stores, conn):
+    from services.organization.context import change_member
+
+    session, a, _ = stores
+    viewer = StoreSession(conn, organization_id=session.org, actor_id=uuid4())
+    q = replace(Q, at=JAN, case_id=a["case"])
+    with session.command(session.switch(a["store"])) as ctx:
+        change_member(ctx, viewer.actor, login=conn.execute("SELECT session_user").fetchone()[0], role="VIEWER")
+        put(ctx, a, [fact("另購")])
+        cached = service.reference(ctx, q)
+        put(ctx, a, [fact("贈送", case_id=a["case"], valid_from=JAN)],
+            purpose="case_terms", kind="MERCHANT")
+        with pytest.raises(PermissionError):
+            service.reuse(ctx, cached)
+        assert service.lookup(ctx, q).value == "贈送"
+    with viewer.command(viewer.switch(a["store"])) as ctx:
+        assert service.lookup(ctx, Q).value == "另購"
+        with pytest.raises(PermissionError):
+            service.lookup(ctx, q)
+        with pytest.raises(PermissionError):
+            put(ctx, a, [fact("竄改")])
