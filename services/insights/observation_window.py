@@ -67,11 +67,6 @@ def observations(plan, sources, now):
     results = []
     for period, items in (("baseline", baseline), ("observation", observation)):
         for item in items:
-            cutoff = parse_timestamp(item["period_end"])
-            stale = [ref["ref"] for ref in item["evidence_refs"]
-                     if ref["status"] == "ok" and parse_timestamp(ref["updated_at"]) < cutoff]
-            if stale:
-                item["coverage"].update(partial=True, complete=False, empty=False, stale_sources=stale)
             item["coverage"].update(proposal_id=plan["proposal_id"], proposal_revision=plan["revision"],
                                     work_id=plan["work_id"], period=period)
             results.append(item)

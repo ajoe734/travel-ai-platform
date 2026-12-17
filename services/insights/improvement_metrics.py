@@ -249,10 +249,12 @@ def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, mini
     kind, zone = group[0].kind, group[0].timezone
     evidence = [{"ref": s.ref, "version": s.version, "updated_at": s.updated_at,
                  "status": s.status, "promotion": s.promotion} for s in group]
+    cutoff = upper.astimezone(timezone.utc)
+    stale = [s.ref for s in group if s.status == "ok" and parse_timestamp(s.updated_at) < cutoff]
     version = "v2" if kind == "order" else "v1"
     for axis, metric, unit, count, covered, numerator, details in _measures(kind, rows):
         population = details.get("total_cases", count)
-        partial = (covered < population or details.get("minutes_covered", count) < count
+        partial = (bool(stale) or covered < population or details.get("minutes_covered", count) < count
                    or any(s.status == "partial" for s in group))
         failed = any(s.status == "failed" for s in group)
         disconnected = any(s.status == "disconnected" for s in group)
@@ -266,6 +268,8 @@ def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, mini
             "minimum_sample": minimum_sample, "insufficient_sample": count < minimum_sample,
             "promotion": any(s.promotion is True for s in group), "causality": "not_established",
         }
+        if stale:
+            coverage["stale_sources"] = stale.copy()
         yield {
             "tenant_id": tenant_id, "case_id": case_id, "query_version": f"improvement-{version}",
             "case_dedupe_version": f"store-verified-order-work-case-{version}",

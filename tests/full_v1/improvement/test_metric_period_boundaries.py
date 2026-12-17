@@ -39,7 +39,8 @@ def test_invalid_interior_period_rejects_all_periods():
 
 @pytest.mark.parametrize("start,end", [(date.min, date(1, 1, 2)), (date(9999, 12, 30), date.max)])
 def test_representable_utc_empty_period(start, end):
-    item, = calculate_observations([CRM], start=start, end=end, **SCOPE)
+    snapshot = replace(CRM, updated_at=f"{end.isoformat()}T00:00:00Z")
+    item, = calculate_observations([snapshot], start=start, end=end, **SCOPE)
     assert item["coverage"]["empty"] and item["coverage"]["insufficient_sample"]
     assert item["denominator"]["value"] == 0
     assert item["numerator"]["value"] is None
@@ -63,3 +64,10 @@ def test_local_period_and_known_resolution_denominator(zone, lower, upper, hours
     assert item["coverage"]["population"] == 3
     assert not item["coverage"]["insufficient_sample"]
     assert (item["numerator"]["value"], item["denominator"]["value"]) == (1, 2)
+
+
+def test_old_crm_snapshot_cannot_establish_empty_final_utc_period():
+    item, = calculate_observations([CRM], start=date(9999, 12, 30), end=date.max, **SCOPE)
+    coverage = item["coverage"]
+    assert coverage["stale_sources"] == ["crm"]
+    assert coverage["partial"] and not coverage["complete"] and not coverage["empty"]
