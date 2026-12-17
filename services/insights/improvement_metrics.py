@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
+from datetime import date, datetime, time, timezone
 from typing import Iterable, Literal
 from zoneinfo import ZoneInfo
 
@@ -176,6 +176,21 @@ def _measures(kind, rows):
                    {**links, "missing_costs": dict(sorted(missing.items()))})
 
 
+_INVALID_PERIOD = "invalid observation period or minimum sample"
+
+
+def local_cutoffs(days: tuple[date, ...], zone: ZoneInfo) -> tuple[datetime, ...]:
+    """保留當地午夜供分期，逐段確認 UTC 時刻可表示且嚴格遞增。"""
+    cutoffs = tuple(datetime.combine(day, time.min, zone) for day in days)
+    try:
+        instants = tuple(cutoff.astimezone(timezone.utc) for cutoff in cutoffs)
+    except OverflowError as exc:
+        raise ValueError(_INVALID_PERIOD) from exc
+    if any(a >= b for a, b in zip(instants, instants[1:])):
+        raise ValueError(_INVALID_PERIOD)
+    return cutoffs
+
+
 def calculate_observations(sources: Iterable[Source], *, tenant_id: str, store_id: str,
                            case_id: str, start: date, end: date, minimum_sample: int = 1) -> list[dict]:
     """依指定來源重算 [start, end) 當地日。未提供來源時沒有可歸屬的觀察。
@@ -193,7 +208,7 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
     _require_text(tenant_id, store_id, case_id)
     if (len(boundaries) < 2 or any(a >= b for a, b in zip(boundaries, boundaries[1:]))
             or type(minimum_sample) is not int or minimum_sample < 1):
-        raise ValueError("invalid observation period or minimum sample")
+        raise ValueError(_INVALID_PERIOD)
     groups = defaultdict(list)
     seen = set()
     for source in sources:
@@ -212,11 +227,12 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
         seen.add(identity)
         groups[source.kind, source.timezone].append(source)
 
+    by_zone = {zone: local_cutoffs(boundaries, ZoneInfo(zone))
+               for zone in sorted({zone for _, zone in groups})}
     periods = [[] for _ in boundaries[1:]]
     for (kind, zone), group in sorted(groups.items()):
         group.sort(key=lambda s: s.ref)
-        tz = ZoneInfo(zone)
-        cutoffs = [datetime.combine(day, datetime.min.time(), tz) for day in boundaries]
+        cutoffs = by_zone[zone]
         if kind == "order":
             orders = _unique_rows(group, cutoffs[0], cutoffs[-1])
         for results, lower, upper in zip(periods, cutoffs, cutoffs[1:]):
