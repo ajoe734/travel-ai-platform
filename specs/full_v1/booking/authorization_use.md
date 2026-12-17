@@ -150,3 +150,29 @@ test_other_customer_leaves_decision_pending PASSED。此結果不含正式授權
 | 首送錯綁 | test_dispatch_rejects_unapproved_booking_content 對請求加欄位並重算雜湊、對 scope 加帳號、在讀取或 claim 時更換完成條件或版本。原窄測退出 1，6 failed、16 passed。六例均到達模擬供應商成功後的故障點。 | service.py 的 approve_consent 與 _assert_dispatch_approval 共用 _booking_snapshot 和精確 scope，dispatch_booking 在 claim 後再比對完成條件雜湊及版本。修後六例及新增 true 換成 1 均零 attempt、零派送。僅適用現行 booking-v1 展示。 |
 | 報價、撤回與復原契約 | 同前述 booking、authorization、voice、recovery 及 DB 合跑，另執行 python3 scripts/validate_repository.py 和 git diff --check | 均退出 0。199 passed、68 skipped（無隔離 PG 連線）、7 warnings。未跑完整復原演練、供應商或部署。 |
 | 唯一 use、派送重驗及競爭重啟 | 828951f1 重跑 probe_root_binding 退出 1，consume 0。git grep 在 origin/dev 3c059cbb 的 services、db 僅找到 policy.py 的 permits 與 confirmation 協定。 | 仍缺可信寫入端和讀取端。現有快照只重建旅客批准的訂位參數，不能替代 repository._task 要求的完整 current。尚未接入商家授權、非零控制版本、唯一消耗及 mark_dispatched，無對應 PG 競爭或 UNKNOWN 重啟證據。需 Supervisor 協調前述 migration、repository、測試範圍與權威來源。 |
+
+## 2026-12-18 續作，確認標的、控制權與 Work 版本
+
+本輪基線 87e306dd，開發檢查點 747e67100d8d7e676ec99151cc9a024deea12692。
+沿用 FV1-BOOKING 接回位置，尚未交審。使用 /tmp/fv1booking4/bin/python，
+窄測為 pytest -q tests/full_v1/booking/test_authorization_use.py -k pinned 或 -k takeover。
+合跑命令如下。
+
+```sh
+python -m pytest --import-mode=importlib -q --disable-warnings tests/full_v1/{booking,authorization,voice} tests/full_v1/ops/test_recovery_quote_contract.py tests/db/{full_v1_booking,full_v1_authorization,full_v1_voice,test_fulfillment_workflow.py}
+python3 scripts/validate_repository.py
+git diff --check 87e306d..HEAD
+```
+
+| 驗收項 | 舊版重現與修正 | 證據及剩餘限制 |
+| --- | --- | --- |
+| 完整請求 | 81f9f79 窄測退出 1，根任務使用 connector 雜湊。11f181a 在 accept_order 預留批准 ID，_booking_snapshot 固定交易內容、來源帳號、金額、精度、Work 版本及原鍵；以 target_hash 固定確認標的，根任務改用 canonical_json.payload_hash。7ec426c 窄測退出 1，批准表僅存兩欄。747e671 改為保存並重驗全部展示項目。 | 窄測納入合跑通過。預留 ID 不表示批准。舊版未送任務缺少確認標的時須重新確認，已送任務保留原鍵查核。required_consent_refs 尚未填入可信原件，不能簽發。 |
+| 接手及改版 | 963d0c8 模擬批准前接手仍建任務，窄測退出 1。[18c5e05 PG](https://github.com/ajoe734/travel-ai-platform/actions/runs/50124932776) 證實 RUNNING 改版仍送。a1e95f2 在接單及批准時以同租戶 Case 鎖核對 expected_owner_revision，預設只接受初版 0。非零版由呼叫端提供且須與 DB 相同。bind_booking_owner 限定新根任務，check_booking_resources 在首送鎖內比對 Work 和 Case 版本。 | 合跑退出 0，201 passed、64 skipped（本機缺 PG）、7 warnings。靜態與 diff 檢查退出 0。 |
+| 復原回歸 | [11f181a PG](https://github.com/ajoe734/travel-ai-platform/actions/runs/50124881620) 312 passed、1 failed。tests/db/full_v1_recovery/test_restore_rehearsal.py 第 429 行仍用 connector request_hash 計算根任務，與 repository._task 要求的授權雜湊不相容。 | 請 Supervisor 加入該測試檔範圍，僅根任務改驗 canonical_json.payload_hash，435 行報價維持 request_hash。不可放寬持久授權驗證。 |
+| 唯一消耗、派送、競爭與重啟 | 在 747e671 重跑首節 probe_root_binding 退出 1，consume 0 次。origin/dev ca487f61 仍僅有 Authority.permits、confirmation 協定。 | 需協調可信來源、寫入端及前述 migration 和 repository 範圍。尚未接入 record_customer_consent、商家政策或逐筆批准、唯一 use 與 mark_dispatched。現有直接批准入口仍可派送，不可接回原卡。未驗授權競爭及 UNKNOWN 重啟，未使用真實供應商或部署。 |
+
+[a1e95f2](https://github.com/ajoe734/travel-ai-platform/actions/runs/50125335875) 及
+[747e671](https://github.com/ajoe734/travel-ai-platform/actions/runs/50125469613)
+的隔離 PostgreSQL 均為 314 passed、1 failed。test_new_running_work_revision_blocks_dispatch
+與 test_nonzero_owner_revision_persisted_before_first_dispatch 均通過。唯一失敗為上述復原雜湊斷言。
+747e671 非 DB 1217 passed，migration lifecycle 通過，整體分支 CI 失敗。
