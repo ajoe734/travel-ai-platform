@@ -211,31 +211,21 @@ class PublicationPreparationTest(unittest.TestCase):
         def observe(_conn, **kwargs):
             return kwargs
 
-        svc = PublicationService()
-        with patch(
-            "services.publication.service.uuid.uuid4", side_effect=next_id
-        ), patch(
-            "services.publication.service.publications.create_publication", side_effect=create
-        ), patch(
-            "services.publication.service.publications.get_channel_access", side_effect=access
-        ), patch(
-            "services.publication.service.publications.observe_publication", side_effect=observe
-        ), patch("services.publication.service._assert_approval_integrity"), patch(
-            "services.publication.service.publications.get_service_version",
-            return_value={"approval_id": "approval", "service_id": "service", "version": 2,
-                          "base_version": None, "content": {"title": "v2"}},
-        ):
-            intents, blocked = svc.prepare_publications(
-                None,
-                tenant_id="t",
-                service_version_id="version-1",
-                service_version=2,
-                targets=[
-                    {"channel": "website", "connector_account_id": "web", "environment": "MOCK"},
-                    {"channel": "ota", "connector_account_id": "ota-a", "environment": "MOCK"},
-                ],
-                now="2026-11-27T00:00:00Z",
-            )
+        from pytest import MonkeyPatch
+        from tests.full_v1.publication.test_channel_resume import TENANT, TARGETS, bound_channels, make_repo
+
+        with MonkeyPatch.context() as patches:
+            repo = make_repo(patches)
+            ctx, _ = bound_channels(patches, repo)
+            repo.create_publication.side_effect = create
+            repo.get_channel_access.side_effect = access
+            repo.observe_publication.side_effect = observe
+            with patch("services.publication.service.uuid.uuid4", side_effect=next_id):
+                intents, blocked = PublicationService(ctx).prepare_publications(
+                    ctx.conn, tenant_id=TENANT, service_version_id="version-1", service_version=2,
+                    targets=[TARGETS[0], {"channel": "ota", "connector_account_id": "ota-a", "environment": "MOCK"}],
+                    now="2026-11-27T00:00:00Z",
+                )
         self.assertEqual([intent.channel for intent in intents], ["website"])
         self.assertEqual(intents[0].publication_id, "website-publication")
         self.assertEqual(blocked[0]["status"], "BLOCKED")

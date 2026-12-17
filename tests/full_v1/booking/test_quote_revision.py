@@ -1,9 +1,4 @@
-"""FV1-BOOKING-DEV 離線回歸。只替換儲存與 connector I/O。
-
-ENG-05 沒有最新報價／來源重查入口。日期、人數測已更新的派送參數，
-金額測批准內容完整性，期限測與報價同時到期的批准。取消及查核由測試
-明確呼叫，未驗證改口自動觸發、獨立報價期限、PG 競態或真實供應商。
-"""
+"""FV1-BOOKING 報價修訂、批准投影與未送意圖。儲存 I/O 由測試替換。"""
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import timedelta
@@ -11,6 +6,7 @@ from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
+from tests.full_v1.booking.test_quote_availability import account, catalog_for
 from connectors.idempotency import request_hash
 from connectors.mocks.experience_reservation import ExperienceReservationMock
 from services.authorization import canonical_json
@@ -26,12 +22,13 @@ ACTOR = {"actor_kind": "CUSTOMER", "actor_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaa
 BY_NAME = {case.name: case for case in CASES}
 
 
-@pytest.fixture
-def booking(monkeypatch):
+def make_pending_booking(monkeypatch):
     conn = MagicMock()
     conn.execute.return_value.fetchone.return_value = None  # 無撤回紀錄
-    connector = Mock(wraps=ExperienceReservationMock({ORIGINAL.session_id: ORIGINAL.availability}))
-    svc = service.FulfillmentService(connector, worker_connection_factory=lambda: conn)
+    source = ExperienceReservationMock({ORIGINAL.session_id: ORIGINAL.availability}, account=account(TENANT))
+    connector = Mock(wraps=source, account=source.account)
+    catalog = catalog_for(TENANT, source, ORIGINAL.session_id)
+    svc = service.FulfillmentService(connector, catalog=catalog, worker_connection_factory=lambda: conn)
     work, execution = Mock(), Mock()
     monkeypatch.setattr(service, "work_repository", work)
     monkeypatch.setattr(service, "execution_repository", execution)
@@ -42,9 +39,8 @@ def booking(monkeypatch):
     work.create_work.return_value = {"revision": 1}
     svc.accept_order(
         conn, tenant_id=TENANT, case_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac",
-        session_id=ORIGINAL.session_id, party_size=ORIGINAL.party_size,
-        unit_price_minor_units=ORIGINAL.unit_price_minor_units, currency=ORIGINAL.currency,
-        currency_scale_ref="iso4217-minor-unit-2", principal=ACTOR,
+        product_id=ORIGINAL.session_id, party_size=ORIGINAL.party_size,
+        principal=ACTOR,
         decision_expires_at=EXPIRES_AT, now="2026-12-01T00:00:00Z",
     )
     pending = dict(decision.call_args.kwargs, status="PENDING")
@@ -64,6 +60,14 @@ def booking(monkeypatch):
     approval = Mock(side_effect=store_approval)
     monkeypatch.setattr(repo, "approve_decision", approval)
     work.get_work.return_value = {"status": "WAITING_DECISION", "revision": 2}
+    return svc, conn, connector, execution, pending
+
+
+def approve(pending_booking, monkeypatch):
+    svc, conn, connector, execution, pending = pending_booking
+    repo = service.approval_repository
+    approval = repo.approve_decision
+    work = service.work_repository
     svc.approve_consent(
         conn, tenant_id=TENANT, work_id=pending["work_id"], decision_id=pending["decision_id"],
         expected_revision=1, selected_option_id="approve", approved_by=ACTOR,
@@ -84,6 +88,11 @@ def booking(monkeypatch):
     assert task["business_key"] == "booking.create:" + record["approved_payload"]["quote_id"]
     connector.reset_mock()
     return svc, conn, connector, execution, task, record
+
+
+@pytest.fixture
+def booking(monkeypatch):
+    return approve(make_pending_booking(monkeypatch), monkeypatch)
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
@@ -131,7 +140,7 @@ def test_dispatch_approval(booking, name):
         snapshot.update(session_id=case.current.session_id, party_size=case.current.party_size)
         task["request_hash"] = request_hash(snapshot)
     if name == "amount":
-        # ENG-05 的 request_snapshot 不含金額，僅驗證改寫已接受總額會破壞原雜湊。
+        # 改寫已接受總額會破壞原雜湊。
         record["approved_payload"]["total_amount_minor_units"] = str(
             int(case.current.unit_price_minor_units) * case.current.party_size
         )
@@ -191,6 +200,8 @@ def test_unknown_cannot_be_unsent_or_replayed(booking):
 
     execution.get_execution_task.side_effect = None
     execution.get_execution_task.return_value = sent["task"]
+    # 重啟後即使尚未注入來源，也只能按原鍵查核。
+    svc = service.FulfillmentService(connector, worker_connection_factory=lambda: conn)
     with pytest.raises(TaskAlreadyDispatchedError):
         svc.cancel_booking(
             conn, tenant_id=TENANT, task_id=task["id"], work_id=task["work_id"],
@@ -218,3 +229,82 @@ def test_unknown_cannot_be_unsent_or_replayed(booking):
         call.create_booking(TENANT, key, ORIGINAL.session_id, ORIGINAL.party_size, SENT_AT),
         call.lookup_booking(TENANT, key),
     ]
+
+
+@pytest.mark.parametrize("name", ["date", "party", "amount", "revised_unsent", "unknown_inventory"])
+def test_revision_withdraws_previous_intent(booking, name, monkeypatch):
+    svc, conn, connector, execution, task, record = booking
+    case = BY_NAME[name]
+    revised = case.current
+    original = deepcopy(record)
+    old_quote = deepcopy(service.fulfillment_repository.create_quote_snapshot.call_args.kwargs)
+    service.work_repository.get_work.return_value.update(work_type="BOOKING", case_id=old_quote["case_id"])
+    execution.update_task_status.return_value = dict(task, status="CANCELLED", revision=2)
+    revoke = Mock()
+    monkeypatch.setattr(service.approval_repository, "revoke_approval", revoke)
+    provider = ExperienceReservationMock({revised.session_id: revised.availability}, account=account(TENANT))
+    svc.catalog = catalog_for(TENANT, provider, revised.session_id,
+                              amount=int(revised.unit_price_minor_units), revision="v2")
+    result = svc.revise_booking(
+        conn, tenant_id=TENANT, work_id=task["work_id"], task_id=task["id"],
+        product_id=revised.session_id, party_size=revised.party_size, principal=ACTOR,
+        decision_expires_at=EXPIRES_AT, now=case.now,
+    )
+    assert revoke.call_args.kwargs["approval_id"] == record["approval_id"]
+    assert record == original
+    creates = service.fulfillment_repository.create_quote_snapshot.call_args_list
+    assert creates[0].kwargs == old_quote
+    if revised.availability is None:
+        assert result["replacement"] is None and len(creates) == 1
+    else:
+        assert result["replacement"]["decision_id"] != record["decision_id"]
+        assert len(creates) == 2 and creates[1].kwargs["quote_id"] != old_quote["quote_id"]
+        assert creates[1].kwargs["content"]["product_id"] == revised.session_id
+        assert creates[1].kwargs["total_amount_minor_units"] == str(
+            int(revised.unit_price_minor_units) * revised.party_size
+        )
+    execution.create_execution_task.assert_called_once()
+    execution.get_execution_task.return_value = result["cancelled"]["task"]
+    outcome = svc.dispatch_booking(conn, tenant_id=TENANT, task_id=task["id"], holder="worker", now=case.now)
+    assert outcome["outcome"] == "CANCELLED_BEFORE_DISPATCH"
+    connector.create_booking.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["amount", "inventory", "account", "version"])
+def test_dispatch_rechecks_designated_readings(booking, change):
+    svc, conn, connector, execution, task, _ = booking
+    if change == "account":
+        connector.account = account("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+    else:
+        provider = ExperienceReservationMock(
+            {ORIGINAL.session_id: None if change == "inventory" else ORIGINAL.availability},
+            account=account(TENANT),
+        )
+        svc.catalog = catalog_for(TENANT, provider, ORIGINAL.session_id,
+                                  amount=100001 if change == "amount" else 100000, revision="v2")
+    with pytest.raises(WorkPhaseMismatchError):
+        svc.dispatch_booking(conn, tenant_id=TENANT, task_id=task["id"], holder="worker", now=SENT_AT)
+    execution.claim_new_task_for_dispatch.assert_not_called()
+    execution.record_attempt.assert_not_called()
+    connector.create_booking.assert_not_called()
+
+
+def test_unknown_inventory_before_consent_creates_no_intent(booking):
+    svc, conn, connector, execution, task, record = booking
+    repo = service.approval_repository
+    repo.get_decision_request.return_value = dict(repo.create_decision_request.call_args.kwargs, status="PENDING")
+    service.work_repository.get_work.return_value = {"status": "WAITING_DECISION", "revision": 2}
+    execution.create_execution_task.reset_mock()
+    repo.approve_decision.reset_mock()
+    provider = ExperienceReservationMock({ORIGINAL.session_id: None}, account=account(TENANT))
+    svc.catalog = catalog_for(TENANT, provider, ORIGINAL.session_id)
+    with pytest.raises(WorkPhaseMismatchError, match="unavailable"):
+        svc.approve_consent(
+            conn, tenant_id=TENANT, work_id=task["work_id"], decision_id=record["decision_id"],
+            expected_revision=1, selected_option_id="approve", approved_by=ACTOR,
+            verified_actor_ref="synthetic-text-confirmation", scope_manifest=record["scope_manifest"],
+            approved_at=ACCEPTED_AT, now=ACCEPTED_AT,
+        )
+    repo.approve_decision.assert_not_called()
+    execution.create_execution_task.assert_not_called()
+    connector.create_booking.assert_not_called()

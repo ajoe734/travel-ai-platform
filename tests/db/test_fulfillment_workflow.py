@@ -21,6 +21,7 @@ import uuid
 
 import pytest
 
+from tests.full_v1.booking.test_quote_availability import account, catalog_for
 from connectors.mocks.experience_reservation import ExperienceReservationMock
 from db.repository import db as repo_db
 from db.repository import approval_repository, execution_repository, work_repository
@@ -32,23 +33,26 @@ SESSION_CAPACITY = 10
 
 
 @pytest.fixture()
-def connector():
-    return ExperienceReservationMock({SESSION_ID: SESSION_CAPACITY})
+def connector(tenant_a):
+    return ExperienceReservationMock({SESSION_ID: SESSION_CAPACITY}, account=account(tenant_a))
 
 
 @pytest.fixture()
 def fulfillment(connector, app_database_url):
     return FulfillmentService(
-        connector,
+        connector, catalog=catalog_for(connector.account.tenant_id, connector, SESSION_ID),
         worker_connection_factory=lambda: repo_db.connect(app_database_url),
     )
 
 
 def _accept_and_approve(fulfillment, conn, tenant_id, case_id, *, party_size=2, session_id=SESSION_ID, now="2026-12-01T00:00:00+00:00"):
+    # 語音回歸也以此 helper 建立合成來源，傳入的是包住無帳號 fixture 的 Mock。
+    if not fulfillment.catalog.products:
+        fulfillment._connector.account = account(tenant_id)
+        fulfillment.catalog = catalog_for(tenant_id, fulfillment._connector, session_id)
     with repo_db.tenant_transaction(conn, tenant_id):
         accepted = fulfillment.accept_order(
-            conn, tenant_id=tenant_id, case_id=case_id, session_id=session_id, party_size=party_size,
-            unit_price_minor_units="100000", currency="TWD", currency_scale_ref="iso4217-minor-unit-2",
+            conn, tenant_id=tenant_id, case_id=case_id, product_id=session_id, party_size=party_size,
             principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
             decision_expires_at="2026-12-01T01:00:00+00:00", now=now,
         )
@@ -100,8 +104,7 @@ def test_declining_the_quote_cancels_the_work_without_creating_a_task(fulfillmen
     case_id = case_factory(tenant_a)
     with repo_db.tenant_transaction(conn, tenant_a):
         accepted = fulfillment.accept_order(
-            conn, tenant_id=tenant_a, case_id=case_id, session_id=SESSION_ID, party_size=1,
-            unit_price_minor_units="50000", currency="TWD", currency_scale_ref="iso4217-minor-unit-2",
+            conn, tenant_id=tenant_a, case_id=case_id, product_id=SESSION_ID, party_size=1,
             principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
             decision_expires_at="2026-12-01T01:00:00+00:00", now="2026-12-01T00:00:00+00:00",
         )
@@ -263,7 +266,7 @@ def test_cancel_vs_dispatch_race_has_exactly_one_deterministic_winner(
     task_id = approved["task"]["id"]
     work_id = accepted["work"]["id"]
 
-    connector = ExperienceReservationMock({SESSION_ID: SESSION_CAPACITY})
+    connector = ExperienceReservationMock({SESSION_ID: SESSION_CAPACITY}, account=account(tenant_a))
     barrier = threading.Barrier(2)
     results = [None, None]
 
@@ -271,7 +274,7 @@ def test_cancel_vs_dispatch_race_has_exactly_one_deterministic_winner(
         connection = repo_db.connect(app_database_url)
         try:
             service = FulfillmentService(
-                connector,
+                connector, catalog=fulfillment.catalog,
                 worker_connection_factory=lambda: repo_db.connect(app_database_url),
             )
             barrier.wait()
@@ -288,7 +291,7 @@ def test_cancel_vs_dispatch_race_has_exactly_one_deterministic_winner(
         connection = repo_db.connect(app_database_url)
         try:
             service = FulfillmentService(
-                connector,
+                connector, catalog=fulfillment.catalog,
                 worker_connection_factory=lambda: repo_db.connect(app_database_url),
             )
             barrier.wait()
@@ -528,8 +531,7 @@ def test_expired_revoked_and_cross_tenant_commands_cannot_authorize_dispatch(ful
     expired_case = case_factory(tenant_a)
     with repo_db.tenant_transaction(conn, tenant_a):
         expired = fulfillment.accept_order(
-            conn, tenant_id=tenant_a, case_id=expired_case, session_id=SESSION_ID, party_size=1,
-            unit_price_minor_units="100000", currency="TWD", currency_scale_ref="iso4217-minor-unit-2",
+            conn, tenant_id=tenant_a, case_id=expired_case, product_id=SESSION_ID, party_size=1,
             principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
             decision_expires_at="2026-12-01T00:01:00+00:00", now="2026-12-01T00:00:00+00:00",
         )
@@ -541,3 +543,47 @@ def test_expired_revoked_and_cross_tenant_commands_cannot_authorize_dispatch(ful
                 verified_actor_ref="expired", scope_manifest=[{"item_id": "booking", "operation": "booking.create"}],
                 approved_at="2026-12-01T00:02:00+00:00", now="2026-12-01T00:02:00+00:00",
             )
+
+
+@pytest.mark.parametrize("change", ["date", "party", "amount", "unknown"])
+def test_revision_preserves_quote_and_revokes_unsent(fulfillment, conn, tenant_a, case_factory, change):
+    from db.repository import fulfillment_repository
+
+    accepted, approved = _accept_and_approve(fulfillment, conn, tenant_a, case_factory(tenant_a))
+    old = accepted["quote"]
+    now = "2026-12-01T00:10:00+00:00"
+    key = "tomorrow" if change == "date" else SESSION_ID
+    source = ExperienceReservationMock({key: None if change == "unknown" else 10}, account=account(tenant_a))
+    fulfillment.catalog = catalog_for(tenant_a, source, key, amount=110000 if change == "amount" else 100000,
+                                      revision="v2" if change == "amount" else "v1")
+    task_id = approved["task"]["id"]
+    with repo_db.tenant_transaction(conn, tenant_a):
+        result = fulfillment.revise_booking(
+            conn, tenant_id=tenant_a, work_id=accepted["work"]["id"], task_id=task_id,
+            product_id=key, party_size=3 if change == "party" else 2,
+            principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
+            decision_expires_at="2026-12-01T01:00:00+00:00", now=now,
+        )
+    with repo_db.tenant_transaction(conn, tenant_a):
+        assert not approval_repository.approval_is_effective(
+            conn, tenant_id=tenant_a, approval_id=approved["approval_id"], now=now,
+        )
+        assert fulfillment_repository.get_quote_snapshot(conn, tenant_id=tenant_a, quote_id=old["id"]) == old
+        assert fulfillment_repository.get_order(
+            conn, tenant_id=tenant_a, order_id=accepted["order"]["id"],
+        ) == accepted["order"]
+        replacement = result["replacement"]
+        if change == "unknown":
+            assert replacement is None
+        else:
+            assert replacement["work"]["status"] == "WAITING_DECISION"
+            assert replacement["quote"]["id"] != old["id"]
+            assert replacement["quote"]["total_amount_minor_units"] == {
+                "date": "200000", "party": "300000", "amount": "220000",
+            }[change]
+            assert not execution_repository.list_tasks_for_work(
+                conn, tenant_id=tenant_a, work_id=replacement["work"]["id"],
+            )
+    assert fulfillment.dispatch_booking(
+        conn, tenant_id=tenant_a, task_id=task_id, holder="worker", now=now,
+    )["outcome"] == "CANCELLED_BEFORE_DISPATCH"

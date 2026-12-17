@@ -8,8 +8,8 @@ reserve_refund is the function the backlog ENG-02 acceptance criterion
 the balance check and the reservation increment happen in the same UPDATE
 statement guarded by its WHERE clause, so the row lock Postgres takes for the
 UPDATE is what makes two concurrent reservations against the same payment
-serialize correctly -- no SELECT ... FOR UPDATE + separate UPDATE race, and
-no advisory lock needed.
+serialize correctly. A separate transaction lock serializes first use of
+the same tenant's refund business key before any balance is reserved.
 """
 from __future__ import annotations
 
@@ -42,15 +42,19 @@ def reserve_refund(
 ) -> dict[str, Any]:
     """RESERVED-state refund row, drawing down Payment.reserved_amount_minor_units.
 
-    Same business_key + same amount/currency is an idempotent replay
-    (returns the existing row unchanged). Same business_key with a different
-    amount/currency is rejected (IdempotencyConflict) rather than silently
-    reusing the first reservation's amount. A fresh business_key that would
-    push captured - refunded - reserved below zero is rejected
-    (InsufficientRefundBalance) and the payment's counters are left
-    untouched (the guarded UPDATE below updates zero rows, so there is
-    nothing to roll back).
+    A replay must match payment, amount, currency, scale and remedy. The
+    proposed refund_id is ignored on replay. Conflicts fail before touching
+    payment. A fresh key must pass the guarded balance UPDATE below.
     """
+    # FOR UPDATE cannot lock an absent refund. Wait in a separate statement
+    # so READ COMMITTED sees the winner's row (or its rollback) on lookup.
+    # Use the unique key's scope even when the two payment IDs differ.
+    conn.execute(
+        """SELECT pg_advisory_xact_lock(
+               hashtextextended('refund:' || %s::uuid::text || ':' || %s::text, 0)
+           )""",
+        (tenant_id, business_key),
+    )
     existing = conn.execute(
         """
         SELECT tenant_id, id, payment_id, operation, business_key, amount_minor_units,
