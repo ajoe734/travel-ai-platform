@@ -11,6 +11,12 @@ def _required(*values: str) -> None:
         raise ValueError("識別不可空白")
 
 
+def _require_identifiers(values: frozenset[str], label: str) -> None:
+    if type(values) is not frozenset:
+        raise ValueError(f"{label}必須為 frozenset")
+    _required(*values)
+
+
 def _require_version(value: int) -> None:
     if type(value) is not int or value < 0:
         raise ValueError("版本必須為非負整數")
@@ -31,9 +37,7 @@ class HandoffState:
     def __post_init__(self):
         _required(self.tenant_id, self.case_id)
         _require_version(self.version)
-        if type(self.applied_event_ids) is not frozenset:
-            raise ValueError("已套用事件識別必須為 frozenset")
-        _required(*self.applied_event_ids)
+        _require_identifiers(self.applied_event_ids, "已套用事件識別")
         if self.mode not in ("AI", "HUMAN"):
             raise ValueError("接手狀態不合法")
 
@@ -117,6 +121,7 @@ def decide_output(
         return Verdict(False, "HUMAN_HANDLING")
     if output.state_version != state.version:
         return Verdict(False, "STALE_VERSION")
+    _require_identifiers(unknown_operations, "未知操作識別")
     if output.kind == "ACTION" and output.operation_key in unknown_operations:
         return Verdict(False, "CHECK_REQUIRED")
     return Verdict(True, "OK")
@@ -156,6 +161,7 @@ def resume_plan(
     view = visible_view()
     if type(view) is not CaseView or (view.tenant_id, view.case_id) != (state.tenant_id, state.case_id):
         return None
+    _require_identifiers(unknown_operations, "未知操作識別")
     visible = {"ORDER": view.order_ids, "WORK": view.work_ids}
     kept = tuple(
         item for item in items
