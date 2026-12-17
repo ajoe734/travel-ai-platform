@@ -80,3 +80,35 @@
 及 `python -m pytest -q tests/full_v1/conversations`。
 `python3 scripts/validate_repository.py` 與 `git diff --check origin/dev` 退出碼均為 0。
 未執行資料庫、跨程序、真實渠道、供應商或上線驗收。同版獨審及 CI 由候選流程記錄。
+
+## FV1-CHANNELS-DEV-8 修訂 v1.2｜交還時的確認值
+
+`ContextItem.__post_init__` 對 NOTE、ORDER、WORK 一律要求 `type(confirmed) is bool`。
+字串、數字、空值與容器在建立時拋出 `ValueError`，呼叫端不得轉型或補預設值。
+`resume_plan` 只接續 `confirmed is True` 的內容。即使已確認，也必須重新取得同租戶同案的
+可見範圍，ORDER 與 WORK 分別比對各自的識別清單。合法的 False 會被排除。
+可見案件即使沒有可接續內容，也須保留全部 UNKNOWN 操作的查核義務。
+
+基線為 dev `2519d4e7fcbbd255ce839b14c6a5273a75344c65`，實作與測試為
+`27b23b1a0e7a7438093f86831260ad00f93e03b2`，交審版只再補本契約。
+以 `git grep -nE '\b(ContextItem|resume_plan)\b' -- '*.py'` 核對基線，除
+`services/conversations/handoff.py` 定義外，只有 `tests/full_v1/conversations/test_handoff.py`
+直接使用。原卡 FV1-CHANNELS 於上述接回步驟 (3) 依此契約建構內容並重查可見性。
+
+### 本機驗收紀錄
+
+兩版均用 Python 3 呼叫正式函式，以合成資料依新測試的 `returned` 建立 t 租戶 c 案，
+依序套用 TAKEOVER、RETURN 至 AI 版本 2。使用 `CaseView("t", "c", "alice", ("o",), ("w",))`，
+對 (n, NOTE)、(o, ORDER)、(w, WORK) 各執行
+`resume_plan(returned, (ContextItem(ref, kind, "false"),), frozenset({"op"}), lambda: view)`，
+捕捉建構時的 ValueError。下表單檔命令為
+`python3 -m pytest -q tests/full_v1/conversations/test_handoff_confirmation.py`（pytest 8.3.4）。
+
+| 觸發情境與位置 | 基線實測 | 修正版實測 |
+| --- | --- | --- |
+| 上述 Python 3 探測 | n、o、w 各自誤入 context，均保留 op，退出碼 0 | 三者建立時均拋出 ValueError，退出碼 0 |
+| 三種類別各 16 個非法值及合法回歸 | 加入同一測試檔後 48 failed、3 passed，退出碼 1 | 單檔 51 passed，退出碼 0 |
+| 合法布林、跨案、類別可見性、拆分及 UNKNOWN | 三項合法回歸均通過 | 同三項通過，拆分後連 NOTE 也不可讀，空清單仍保留兩個 key 並逐一判定 CHECK_REQUIRED |
+| 完整回歸與靜態檢查 | 基線僅跑上述探測與單檔 | `python3 -m pytest -q tests/full_v1/conversations` 216 passed，無跳過。`python3 scripts/validate_repository.py`、`git diff --check origin/dev` 及測試均退出 0 |
+
+同版獨審與 CI 由候選流程記錄。未執行資料庫、跨程序、正式派送、真實渠道、供應商及上線驗收，仍由原卡接回。
