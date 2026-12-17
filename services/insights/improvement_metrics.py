@@ -206,7 +206,8 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
                       boundaries: tuple[date, ...], minimum_sample: int) -> list[list[dict]]:
     """相鄰期間共用訂單身分索引。Work 與 Case 仍各期獨立核對。"""
     _require_text(tenant_id, store_id, case_id)
-    if (len(boundaries) < 2 or any(a >= b for a, b in zip(boundaries, boundaries[1:]))
+    if (len(boundaries) < 2 or any(type(day) is not date for day in boundaries)
+            or any(a >= b for a, b in zip(boundaries, boundaries[1:]))
             or type(minimum_sample) is not int or minimum_sample < 1):
         raise ValueError(_INVALID_PERIOD)
     groups = defaultdict(list)
