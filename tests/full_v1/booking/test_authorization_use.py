@@ -134,7 +134,7 @@ def test_dispatch_rejects_replaced_customer(monkeypatch):
     connector.create_booking.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", ["extra_parameter", "version", "condition", "claim_version", "claim_condition", "scope"])
+@pytest.mark.parametrize("fault", ["extra_parameter", "version", "condition", "claim_version", "claim_condition", "claim_numeric", "scope"])
 def test_dispatch_rejects_unapproved_booking_content(monkeypatch, fault):
     from connectors.idempotency import request_hash
     from services.fulfillment.errors import WorkPhaseMismatchError
@@ -149,6 +149,8 @@ def test_dispatch_rejects_unapproved_booking_content(monkeypatch, fault):
         claimed.update(request_snapshot=changed["request_snapshot"], request_hash=changed["request_hash"])
     elif fault == "scope":
         record["scope_manifest"][0]["account"] = "another-account"
+    elif fault == "claim_numeric":
+        changed["postcondition"] = {"booking_confirmed_with_evidence": 1}
     elif fault.endswith("version"):
         changed["postcondition_version"] = "booking-v2"
     else:

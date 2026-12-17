@@ -51,6 +51,25 @@ VERIFIER_VERSION = "fulfillment-booking-verifier-v1"
 SYSTEM_ACTOR = {"actor_kind": "SYSTEM", "actor_id": "00000000-0000-4000-8000-000000000099"}
 
 
+def _booking_snapshot(payload, approval_id, decision_id):
+    return {
+        "subject": payload["subject"],
+        "case_id": payload["case_id"],
+        "session_id": payload["quote"]["inventory_source"]["external_ref"],
+        "quote_hash": _hash_snapshot(payload["quote"]),
+        "total_amount_minor_units": payload["total_amount_minor_units"],
+        "party_size": payload["party_size"],
+        "order_id": payload["order_id"],
+        "quote_id": payload["quote_id"],
+        "approval_id": approval_id,
+        "decision_id": decision_id,
+    }
+
+
+def _booking_scope_matches(manifest):
+    return manifest == [{"item_id": "booking", "operation": "booking.create"}]
+
+
 def _new_id() -> str:
     return str(uuid.uuid4())
 
@@ -261,8 +280,7 @@ class FulfillmentService:
 
         if selected_option_id == "approve":
             self._revalidate_quote(tenant_id, payload, now)
-            expected_manifest = {"booking": "booking.create"}
-            if len(scope_manifest) != 1 or {item.get("item_id"): item.get("operation") for item in scope_manifest} != expected_manifest:
+            if not _booking_scope_matches(scope_manifest):
                 raise WorkPhaseMismatchError("approval scope_manifest does not exactly bind booking.create")
             approval_id = _new_id()
             approval_repository.approve_decision(
@@ -274,18 +292,7 @@ class FulfillmentService:
             )
             task_id = _new_id()
             business_key = f"booking.create:{payload['quote_id']}"
-            request_snapshot = {
-                "subject": payload["subject"],
-                "case_id": payload["case_id"],
-                "session_id": payload["quote"]["inventory_source"]["external_ref"],
-                "quote_hash": _hash_snapshot(payload["quote"]),
-                "total_amount_minor_units": payload["total_amount_minor_units"],
-                "party_size": payload["party_size"],
-                "order_id": payload["order_id"],
-                "quote_id": payload["quote_id"],
-                "approval_id": approval_id,
-                "decision_id": decision_id,
-            }
+            request_snapshot = _booking_snapshot(payload, approval_id, decision_id)
             task = execution_repository.create_execution_task(
                 conn, tenant_id=tenant_id, task_id=task_id, work_id=work_id, kind="ACTION",
                 operation="booking.create", business_key=business_key, request_hash=_hash_snapshot(request_snapshot),
@@ -368,8 +375,9 @@ class FulfillmentService:
             # its returned operation differs from the one checked above.
             binding = ("tenant_id", "id", "work_id", "kind", "parent_task_id", "operation",
                        "business_key", "request_hash", "authorization_use_id", "manifest_item_id",
-                       "owner_revision")
+                       "owner_revision", "postcondition_version")
             if (any(task.get(key) != checked.get(key) for key in binding)
+                    or _hash_snapshot(task["postcondition"]) != _hash_snapshot(checked["postcondition"])
                     or _hash_snapshot(task["request_snapshot"]) != checked["request_hash"]):
                 raise WorkPhaseMismatchError("booking root changed during dispatch claim")
             check_booking_resources(worker_conn, tenant_id, task)
@@ -690,8 +698,7 @@ class FulfillmentService:
         approval = approval_repository.get_approval_record(conn, tenant_id=tenant_id, approval_id=str(approval_id))
         if approval is None or approval["payload_hash"] != canonical_json.payload_hash(approval["approved_payload"]):
             raise WorkPhaseMismatchError("booking approval payload integrity check failed")
-        manifest = approval["scope_manifest"]
-        if len(manifest) != 1 or {item.get("item_id"): item.get("operation") for item in manifest} != {"booking": "booking.create"}:
+        if not _booking_scope_matches(approval["scope_manifest"]):
             raise WorkPhaseMismatchError("booking approval scope no longer matches the task")
         snapshot = task["request_snapshot"]
         payload = approval["approved_payload"]
@@ -702,20 +709,16 @@ class FulfillmentService:
             raise WorkPhaseMismatchError("booking subject or case does not match approval")
         if str(approval["decision_id"]) != str(snapshot.get("decision_id")):
             raise WorkPhaseMismatchError("booking approval decision does not match the task")
-        expected = {
-            "work_id": task["work_id"], "quote_id": snapshot.get("quote_id"),
-            "order_id": snapshot.get("order_id"),
-            "total_amount_minor_units": snapshot.get("total_amount_minor_units"),
-            "party_size": snapshot.get("party_size"), "operation": task["operation"],
-        }
-        if any(str(payload.get(field)) != str(value) for field, value in expected.items()):
+        if (str(payload.get("work_id")) != str(task["work_id"])
+                or payload.get("operation") != task["operation"]
+                or payload.get("service_or_policy_version") != "booking-v1"
+                or task["postcondition_version"] != "booking-v1"
+                or _hash_snapshot(task["postcondition"]) != _hash_snapshot({"booking_confirmed_with_evidence": True})):
             raise WorkPhaseMismatchError("booking approval payload no longer binds the task request")
 
         self._revalidate_quote(tenant_id, payload, now)
-        quote = payload["quote"]
-        if (snapshot.get("session_id") != quote["inventory_source"]["external_ref"]
-                or snapshot.get("quote_hash") != _hash_snapshot(quote)
-                or task["request_hash"] != _hash_snapshot(snapshot)):
+        expected = _booking_snapshot(payload, approval_id, str(approval["decision_id"]))
+        if task["request_hash"] != _hash_snapshot(expected) or task["request_hash"] != _hash_snapshot(snapshot):
             raise WorkPhaseMismatchError("booking approval no longer binds the task request")
 
     def _revalidate_quote(self, tenant_id, payload, now):
