@@ -208,7 +208,7 @@ class VoiceService:
             )
         elif status == "CONNECTED":
             # 保留鎖內判定，後續人工接手不能改寫這次接通的權屬證據。
-            transferred = outcome["case_owner_revision"] == outcome["owner_revision"]
+            transferred = outcome["can_transfer_case"]
             if transferred:
                 case_repository.take_over_ownership(
                     conn, tenant_id=tenant_id, case_id=outcome["case_id"],

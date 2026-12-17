@@ -219,13 +219,18 @@ def set_playback_status(conn: psycopg.Connection, *, tenant_id: str, playback_id
     conn.execute("UPDATE voice_playback SET status=%s WHERE tenant_id=%s AND id=%s", (status, tenant_id, playback_id))
 
 
+def _can_transfer_case(session: dict[str, Any], case: dict[str, Any]) -> bool:
+    """以鎖內的案件判定 AI 能否發起轉接或移交權屬。"""
+    return session["case_owner_revision"] == case["owner_revision"] and ai_owns_case(case)
+
+
 def create_transfer_from_active(conn: psycopg.Connection, *, tenant_id: str, transfer_id: str, session_id: str, destination_ref: str) -> None:
     locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
     if locked is None or locked[0]["status"] != "ACTIVE":
         raise RuntimeError("transfer requires ACTIVE voice session")
     session, case = locked
-    if session["case_owner_revision"] != case["owner_revision"]:
-        raise RuntimeError("case ownership changed before transfer")
+    if not _can_transfer_case(session, case):
+        raise RuntimeError("transfer requires current AI ownership")
     conn.execute("INSERT INTO voice_transfer (tenant_id,id,session_id,destination_ref,status) VALUES (%s,%s,%s,%s,'REQUESTED')", (tenant_id, transfer_id, session_id, destination_ref))
     conn.execute("UPDATE voice_session SET status='TRANSFERRING' WHERE tenant_id=%s AND id=%s", (tenant_id, session_id))
 
@@ -262,6 +267,7 @@ def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id
     if status == "FAILED":
         conn.execute("UPDATE voice_session SET status='ACTIVE' WHERE tenant_id=%s AND id=%s", (tenant_id, current[0]))
     elif status == "CONNECTED":
+        result["can_transfer_case"] = _can_transfer_case(session, case)
         conn.execute("UPDATE voice_session SET status='CLOSED' WHERE tenant_id=%s AND id=%s", (tenant_id, current[0]))
     return {**result, "provider_result_ref": row[0], "changed": True}
 
