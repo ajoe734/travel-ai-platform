@@ -50,3 +50,14 @@
 | 052 用途與留存 | access、withdraw、evidence、source_allowed。600578e 匯出查詢空 tuple 誤拒，test_consent_export_withdrawal 退出碼 1 | c0c065e 修正存在判定，最終改由 SQL 回傳布林值。上述案例及 test_deadlines、test_viewer_cannot_export_or_read_consent_proof 通過 | 無真實個資或外部匯出 |
 
 靜態檢查採 `python3 scripts/validate_repository.py` 與 `git diff --check`。本機回歸不代表 hosted CI、獨立審查、合併、外部驗收或上線。
+
+### PR #52 同步後重驗
+
+[舊候選 2cd40025381aaa9676a37f4c5c6ff4482bc086c0 的 validate 失敗](https://github.com/ajoe734/travel-ai-platform/actions/runs/50058218784/job/154321902826)。前輪在 45536cf 執行 `python3 -m pytest -q tests/full_v1/booking/test_quote_revision.py`，6 failed、14 passed（退出碼 1）。booking fixture 在批准後仍讀回 PENDING。[#53](https://github.com/ajoe734/travel-ai-platform/pull/53) 的 store_approval 更新模擬決策讀回值，並分開複製批准與展示內容。
+
+合入 dev 的 e32adaf 後，31b552bf26370cab1a01e705c25d3d5760e02698 同一命令 20 passed。上述七項驗收對應的服務與 DB 測試相對舊候選無差異。本機下列檢查均退出 0。
+
+- `python3 -m pytest -q tests --ignore=tests/db`，553 passed、307 warnings。
+- `git diff --check origin/dev...HEAD`、`python3 scripts/validate_repository.py`、`node tests/prototype-regression.cjs`、`python3 scripts/eng09_preflight.py --env-file .env.example --example`、`python3 scripts/check_secret_hygiene.py`、`node tests/workbench_frontend_test.cjs`（11/11）。
+
+本輪未在 VM 啟動 PG、瀏覽器或外部服務。新候選的 hosted CI、獨立重審與外部驗收依交接 SHA 分別追蹤。
