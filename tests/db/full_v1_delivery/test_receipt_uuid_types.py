@@ -53,7 +53,8 @@ def test_numeric_receipt_is_unlinked(setup, monkeypatch, app_database_url, field
 def test_numeric_dispatch_is_rejected(setup, monkeypatch, field, identity, error):
     conn, tenant, _ = setup
     note, (attempt,) = _history(setup, monkeypatch, tamper={field: int(identity.hex)})
-    _receipt(conn, tenant, note, attempt, "DELIVERED", origin={"connector_account_id": str(NOTE)})
+    origin = {"connector_account_id": str(NOTE)} if field == "connector_account_id" else None
+    _receipt(conn, tenant, note, attempt, "DELIVERED", origin=origin)
     before = _counts(conn, tenant)
     with pytest.raises(ValueError, match=error):
         _replay(conn, tenant, note)

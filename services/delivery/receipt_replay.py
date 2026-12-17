@@ -42,9 +42,13 @@ class ReplayResult:
 
 
 def _uuid(value: object) -> str | None:
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if not isinstance(value, str):
+        return None
     try:
-        return str(uuid.UUID(str(value)))
-    except (ValueError, AttributeError, TypeError):
+        return str(uuid.UUID(value))
+    except ValueError:
         return None
 
 
@@ -106,7 +110,7 @@ def _verify_dispatch_attempts(
         event["attempt_id"] = attempt
         found = conn.execute(
             """
-            SELECT t.request_snapshot->>'notification_id'
+            SELECT t.request_snapshot->'notification_id'
             FROM execution_attempt a
             JOIN execution_task t ON t.tenant_id = a.tenant_id AND t.id = a.task_id
             WHERE a.tenant_id = %s AND a.id = %s AND a.task_id = %s
@@ -133,9 +137,8 @@ def _verify_dispatch_attempts(
         """,
         (tenant_id, NOTIFICATION_OPERATION),
     ).fetchall()
-    # 歸屬比對在 Python 以 _uuid 正規化（大小寫、格式不同仍同一 UUID），不在 SQL 以文字等值或 cast，
-    # 避免漏列或因畸形 ID 使整個重播失敗；無法解析為 UUID 者無從歸屬，略過。
-    missing = {str(row[0]) for row in persisted if _uuid(row[1]) == notification_id} - seen
+    # 僅反向查漏使用 ->>，讓同值數字快照也能觸發查核。此處不能建立派送歸屬或送達證據。
+    missing = {_uuid(row[0]) for row in persisted if _uuid(row[1]) == notification_id} - seen
     if missing:
         raise ValueError("persisted notification attempt lacks dispatch outbox; reconcile required")
     return sources
@@ -158,7 +161,9 @@ def _interleave(events: list[dict[str, Any]], receipts: list[dict[str, Any]]) ->
     return ordered + [r for r in receipts if r["event_type"] not in early]
 
 
-def replay_notification(conn: Any, *, tenant_id: str, notification_id: str) -> ReplayResult:
+def replay_notification(
+    conn: Any, *, tenant_id: str | uuid.UUID, notification_id: str | uuid.UUID
+) -> ReplayResult:
     """在呼叫端已設定 app.tenant_id 的交易內，從持久資料重建通知結果。"""
     tenant, notification = _uuid(tenant_id), _uuid(notification_id)
     if tenant is None or notification is None:
@@ -205,7 +210,7 @@ def replay_notification(conn: Any, *, tenant_id: str, notification_id: str) -> R
             and _uuid(payload.get("notification_id")) == notification
             and _uuid(claimed) == tenant  # 外部自報不同租戶即拒絕
             # 來源逐項對照該次嘗試預期；inbox 欄位缺失（NULL）或不符皆留待查。
-            and account is not None and sources[attempt] == (str(account), environment, producer)
+            and sources[attempt] == (_uuid(account), environment, producer)
         )
         if not linked:
             unlinked.append(inbox_id)
