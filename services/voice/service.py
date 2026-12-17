@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from db.repository import case_repository, fulfillment_repository, voice_repository
+from db.repository import case_repository, fulfillment_repository, outbox_inbox_repository, voice_repository
 
 from .consent import Verifier, consent_evidence
 from .errors import (PaymentHandoffOwnershipRejected, ResumeChallengeRejected,
@@ -201,7 +201,25 @@ class VoiceService:
                 lookup=self._contact_grant_lookup,
             )
         elif status == "CONNECTED" and outcome["changed"]:
-            case_repository.take_over_ownership(conn, tenant_id=tenant_id, case_id=outcome["case_id"], new_owner={"actor_kind": "HUMAN_MERCHANT", "actor_id": "transfer:" + transfer_id})
+            # 保留鎖內判定，後續人工接手不能改寫這次接通的權屬證據。
+            transferred = outcome["case_owner_revision"] == outcome["owner_revision"]
+            if transferred:
+                case_repository.take_over_ownership(
+                    conn, tenant_id=tenant_id, case_id=outcome["case_id"],
+                    new_owner={"actor_kind": "HUMAN_MERCHANT", "actor_id": "transfer:" + transfer_id},
+                )
+            outbox_inbox_repository.append_outbox_event(
+                conn, tenant_id=tenant_id, event_id=_id(), aggregate_type="VoiceTransfer",
+                aggregate_id=transfer_id, sequence=1, event_type="VoiceTransferConnected",
+                schema_version="1", correlation_id=outcome["session_id"],
+                occurred_at=self._clock().isoformat(),
+                payload={
+                    "case_id": outcome["case_id"], "session_id": outcome["session_id"],
+                    "case_owner_revision": outcome["case_owner_revision"],
+                    "owner_revision": outcome["owner_revision"],
+                    "ownership": "TRANSFERRED" if transferred else "SKIPPED_OWNER_CHANGED",
+                },
+            )
         return {"status": outcome["status"], "provider_result_ref": outcome["provider_result_ref"]}
 
     def receive_asynchronous_media(self, conn: Any, *, tenant_id: str, case_id: str, producer_ref: str, source_event_id: str, media_kind: str, asset_ref: str) -> bool:

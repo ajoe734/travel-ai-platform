@@ -113,6 +113,9 @@ def create_transfer_from_active(conn: psycopg.Connection, *, tenant_id: str, tra
     locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
     if locked is None or locked[0]["status"] != "ACTIVE":
         raise RuntimeError("transfer requires ACTIVE voice session")
+    session, case = locked
+    if session["case_owner_revision"] != case["owner_revision"]:
+        raise RuntimeError("case ownership changed before transfer")
     conn.execute("INSERT INTO voice_transfer (tenant_id,id,session_id,destination_ref,status) VALUES (%s,%s,%s,%s,'REQUESTED')", (tenant_id, transfer_id, session_id, destination_ref))
     conn.execute("UPDATE voice_session SET status='TRANSFERRING' WHERE tenant_id=%s AND id=%s", (tenant_id, session_id))
 
@@ -126,7 +129,11 @@ def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id
     if locked is None:
         raise RuntimeError("transfer session not found")
     session, case = locked
-    result = {"case_id": case["id"], "session_id": session["id"], "status": status}
+    result = {
+        "case_id": case["id"], "session_id": session["id"], "status": status,
+        "case_owner_revision": session["case_owner_revision"],
+        "owner_revision": case["owner_revision"],
+    }
     if current[1] == status and status in {"CONNECTED", "FAILED"}:
         if status == "FAILED" and current[2] != provider_result_ref:
             raise RuntimeError("conflicting transfer failure receipt")

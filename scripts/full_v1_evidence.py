@@ -10,6 +10,7 @@ receipt 若為 .log/.txt 的 CI 原始紀錄，改由紀錄內 actions/checkout 
 收據以 candidate_sha、run_id（可追查的執行識別）、log（既有 pytest -v
 輸出文字，不含 CI 時間前綴）封裝，可供多列共用。保留原始執行紀錄，不需重跑或改寫。
 059 另需供應商測試或正式環境收據的 account_scope 和 operations。
+清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕整份清單或該份收據。
 
 退出 0 僅表示同版逐列證據齊備，1 表示有缺件，2 表示輸入無法解析。
 離線工具不驗證收據來源真偽或判讀業務語意。原卡仍須獨審觀察結果、
@@ -149,6 +150,18 @@ def read_raw_receipt(path, binding):
     return data
 
 
+def read_evidence_json(path):
+    def unique_object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate_json_field")
+            obj[key] = value
+        return obj
+
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+
+
 def read_receipt(path, sha, binding=None):
     if not path.is_file():
         raise ValueError("receipt_missing")
@@ -156,7 +169,7 @@ def read_receipt(path, sha, binding=None):
     if is_raw:
         data = read_raw_receipt(path, binding or {})
     else:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = read_evidence_json(path)
     if not isinstance(data, dict) or not present(data.get("run_id")):
         raise ValueError("invalid_receipt")
     if data.get("candidate_sha") != sha:
@@ -309,7 +322,7 @@ def main():
     parser.add_argument("manifest", type=Path)
     args = parser.parse_args()
     try:
-        rows = json.loads(args.manifest.read_text(encoding="utf-8"))
+        rows = read_evidence_json(args.manifest)
         report = audit(rows, args.sha, args.manifest.parent, read_matrix())
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
