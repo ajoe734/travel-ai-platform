@@ -56,7 +56,8 @@ def test_timeout_isolated(fulfillment, connector, conn, tenant_a, tenant_b, book
                     with pytest.raises(error):
                         fulfillment.reconcile_booking(worker, tenant_id=tenant, task_id=task, holder="check", now=NOW)
             else:
-                assert deliver(worker, tenant_b, "original")["task_status"] is None
+                with pytest.raises(WorkPhaseMismatchError, match="connector account mismatch"):
+                    deliver(worker, tenant_b, "original")
                 first = deliver(worker, tenant_a, "original")
                 assert first["inbox_outcome"] == "created" and first["applied"] is False
                 assert deliver(worker, tenant_a, "original") == {"inbox_outcome": "duplicate", "applied": False}
