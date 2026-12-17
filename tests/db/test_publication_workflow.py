@@ -217,7 +217,7 @@ def test_late_v1_readback_cannot_overwrite_real_newer_live_publication(conn, ten
             status="LIVE", submitted_version=2, observed_version=2, external_reference="new-ref", observed_at=now)
         assert publication_repository.has_newer_live_publication(conn, tenant_id=tenant_a, publication_id=p1)
         saved = svc.record_connector_result(conn, tenant_id=tenant_a, publication_id=p1, expected_revision=old["revision"],
-            result=Succeeded("old-ref", {}, ("evidence",), now, source_revision="1"), now=now)
+            result=Succeeded("old-ref", {"observed_sales_state": "LIVE_VERIFIED"}, ("evidence",), now, source_revision="1"), now=now)
     assert saved["status"] == "PENDING"
     assert saved["revision"] == old["revision"]
 
