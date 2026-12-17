@@ -275,3 +275,28 @@ def test_valid_contradiction_and_order_swap(tmp_path):
         assert report["counts"]["passed"] == 0 and report["raw_receipts"] == []
         got = issues(report)
         assert got["V1-AT-001"] == got["V1-AT-002"] == ["conflicting_receipt_binding"]
+
+
+def test_json_receipt_with_raw_sha256_field_is_not_raw(tmp_path):
+    s = CANDIDATE
+    log = "\n".join(f"{c} PASSED" for c in CASES)
+    (tmp_path / "run.json").write_text(json.dumps(
+        dict(candidate_sha=s, run_id="r", raw_sha256="x", log=log)), encoding="utf-8")
+    report = audit(tmp_path, rows_for(s, "run.json", False))
+    assert report["counts"]["passed"] == 2
+    assert report["raw_receipts"] == []
+
+
+@pytest.mark.parametrize("old,new", [
+    ("/usr/bin/git log", "/usr/bin/echo git log"),
+    ("/usr/bin/git log", "echo git log"),
+    ("actions/checkout@v4", "actions/checkout@"),
+])
+def test_checkout_command_and_ref_strict(tmp_path, old, new):
+    s = CANDIDATE
+    write_log(tmp_path, log_text(s))
+    assert audit(tmp_path, rows_for(s))["counts"]["passed"] == 2
+    write_log(tmp_path, log_text(s).replace(old, new))
+    report = audit(tmp_path, rows_for(s))
+    assert report["counts"]["passed"] == 0
+    assert report["raw_receipts"] == []

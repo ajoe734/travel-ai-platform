@@ -31,8 +31,8 @@ RESULT = re.compile(
 )
 PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-CHECKOUT_GROUP = re.compile(r"^##\[group\]Run actions/checkout@\S*$")
-CHECKOUT_CMD = re.compile(r"^\[command\].*\bgit log -1 --format='?%H'?$")
+CHECKOUT_GROUP = re.compile(r"^##\[group\]Run actions/checkout@\S+$")
+CHECKOUT_CMD = re.compile(r"^\[command\](?:/\S+/)?git log -1 --format='?%H'?$")
 FULL_SHA = re.compile(r"'?([0-9a-f]{40})'?")
 RAW_SUFFIXES = (".log", ".txt")
 RAW_FIELDS = ("run_id", "run_attempt", "job")
@@ -149,7 +149,8 @@ def read_raw_receipt(path, binding):
 def read_receipt(path, sha, binding=None):
     if not path.is_file():
         raise ValueError("receipt_missing")
-    if path.suffix.lower() in RAW_SUFFIXES:
+    is_raw = path.suffix.lower() in RAW_SUFFIXES
+    if is_raw:
         data = read_raw_receipt(path, binding or {})
     else:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -164,7 +165,7 @@ def read_receipt(path, sha, binding=None):
         match = RESULT.fullmatch(line.strip())
         if match:
             results[match["case"]].append(match["result"])
-    return data, results
+    return data, results, is_raw
 
 
 def check_row(row, spec, sha, directory, cache, bindings=None):
@@ -197,7 +198,7 @@ def check_row(row, spec, sha, directory, cache, bindings=None):
                 return "not_run", ["conflicting_receipt_binding"]
         if path not in cache:
             cache[path] = read_receipt(path, sha, binding)
-        receipt, results = cache[path]
+        receipt, results, is_raw = cache[path]
     except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError):
         return "not_run", ["unreadable_receipt"]
     except ValueError as exc:
@@ -206,7 +207,7 @@ def check_row(row, spec, sha, directory, cache, bindings=None):
     for field in ("environment", "data_source", "entry"):
         if field in receipt and receipt[field] != row[field]:
             return "not_run", [f"{field}_mismatch"]
-    if "raw_sha256" in receipt:
+    if is_raw:
         cache.setdefault("trace", {}).setdefault(path, []).append(
             {"id": row["id"], "case": row["case"]})
     outcomes = results.get(row["case"], [])
@@ -282,7 +283,7 @@ def audit(rows, sha, directory, matrix):
     receipts = [{k: v[0][k] for k in ("candidate_sha", "run_id", "run_attempt", "job",
                                       "raw_sha256", "checkout_count") if k in v[0]}
                 | {"receipt": str(k.relative_to(directory)), "cases": trace.get(k, [])}
-                for k, v in cache.items() if isinstance(k, Path) and "raw_sha256" in v[0]]
+                for k, v in cache.items() if isinstance(k, Path) and v[2]]
     return {"candidate_sha": sha, "complete": not errors and not gaps,
             "counts": counts, "gaps": gaps, "errors": errors, "raw_receipts": receipts}
 

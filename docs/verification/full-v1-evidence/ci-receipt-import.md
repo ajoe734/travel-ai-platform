@@ -52,7 +52,16 @@
 | ③ 第二列 `run_attempt=0,job='different'` | 被掛到第一案 attempt 1／job 154315247571，2 passed | 該列 `missing_run_attempt`，只 1 passed；測 0、"0"、"00"、True、-1、1.0 |
 | ③ 有效矛盾綁定（attempt 2／job different）與列順序互換 | 拒絕 | 兩案皆 `conflicting_receipt_binding`，順序互換結果相同 |
 
+## 退修（Codex 審查 5694d60）逐項新舊結果
+
+| 項目 | 舊（5694d60） | 新 |
+| --- | --- | --- |
+| ① JSON 收據內含 `raw_sha256:"x"`（`rows_for(s,'run.json',False)`） | 2 passed，但 `raw_receipts` 列入 run.json 與 60 列 | 維持 2 passed、`raw_receipts=[]`；來源改依實際讀取分支（`read_receipt` 回傳 `is_raw`，只有 `.log`／`.txt` 經 `read_raw_receipt` 者輸出） |
+| ② `/usr/bin/git log` 換成 `/usr/bin/echo git log`（及 `echo git log`） | 錯認 2 passed | 0 passed、無 `raw_receipts`；命令須為 `[command]` 後直接接 git 執行檔路徑 |
+| ② `actions/checkout@v4` 換成 `actions/checkout@`（缺 ref） | 錯認 2 passed | 0 passed、無 `raw_receipts`；ref 須非空 |
+| 正常 #50 格式、同版多次、異版拒絕 | 2 passed／拒絕 | 不變 |
+
 ## 驗證
 
-`pytest tests/full_v1/acceptance`（語法／離線模擬）：54 通過；`python3 scripts/validate_repository.py` 通過。測試用 #50 工作 154315247571（候選 757d54da）／154315282301（合併版 fd0450e2）的檢出 SHA 與去識別化格式的合成紀錄，
+`pytest tests/full_v1/acceptance`（語法／離線模擬）：58 通過；`python3 scripts/validate_repository.py` 通過。測試用 #50 工作 154315247571（候選 757d54da）／154315282301（合併版 fd0450e2）的檢出 SHA 與去識別化格式的合成紀錄，
 **不是業務實測**；未讀取秘密、未發外部請求、未新增 CI 工作流。資料庫、真實供應商、上線驗證：未執行。外部驗收未執行。
