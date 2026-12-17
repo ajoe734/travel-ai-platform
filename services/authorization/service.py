@@ -1,28 +1,12 @@
-"""AuthorizationService: the ENG-03 授權判定服務 and DecisionRequest API logic.
+"""ENG-03 共用決策、批准、持續政策、旅客接受與執行前判定。
 
-Implements docs/sd/authorization-and-approval.md end to end on top of the
-in-memory repository: DecisionRequest create/propose-revision/approve/reject/
-expire, canonical payload hashing (canonical_json.py), ApprovalRecord and
-ApprovalRevocation issuance, ExecutionAuthorization issuance from either a
-policy grant or an approval, AuthorizationUse consumption, and the
-pre-dispatch recheck + revoke/dispatch race ordering (SD §6).
-
-Every public method here maps 1:1 to an endpoint in
-specs/authorization/api-contract.md; that document is the "DecisionRequest
-API" deliverable, this module is what a future HTTP handler (ENG-05 scope)
-calls into.
-
-Design rule enforced throughout (backlog ENG-03 acceptance: "不得以模型文字或
-前端旗標授權交易"): nothing here accepts a bare client-asserted
-"approved"/"accepted" boolean. ``approve_decision`` only honors a
-confirmation nonce this service itself issued from ``create_decision`` /
-``propose_revision`` — i.e. one that was handed to a trusted UI confirmation
-endpoint or voice confirmation service, never synthesized by a model or a
-front-end flag (SD §1, SD-A-01).
+公開契約見 specs/authorization/api-contract.md。FV1 的可信來源與 PostgreSQL
+交易介面見 specs/full_v1/authorization/README.md。
 """
 from __future__ import annotations
 
 import uuid
+from functools import wraps
 from typing import Any, Callable
 
 from . import canonical_json, schema_validation
@@ -39,7 +23,7 @@ from .errors import (
     unverified_approval_rejected,
     version_conflict,
 )
-from .repository import InMemoryAuthorizationRepository
+from .repository import PostgresAuthorizationRepository
 from .temporal import is_at_or_before
 
 REQUIRED_CANONICAL_PAYLOAD_FIELDS = (
@@ -100,6 +84,14 @@ def _require_same_tenant_refs(tenant_id: str, refs: list[dict[str, Any]] | None,
 def _validate_scope_manifest_matches_payload(scope_manifest: list[dict[str, Any]], display_payload: dict[str, Any]) -> None:
     """SD §5/SD-A-05: the manifest a human approves must be the one the decision displayed,
     not whatever the caller happens to pass to approve_decision."""
+    displayed = display_payload["manifest_items"]
+    if displayed and isinstance(displayed[0], dict):
+        ids = [item["item_id"] for item in displayed]
+        if (ids != sorted(set(ids)) or
+                canonical_json.payload_hash(displayed) != canonical_json.payload_hash(scope_manifest)):
+            raise authorization_scope_mismatch("完整 manifest 與展示內容不同")
+        return
+    # ENG-03 舊測試向量只列 item_id。正式簽發另要求完整物件。
     allowed_items = set(display_payload.get("manifest_items", []))
     operation = display_payload.get("operation")
     seen_item_ids: set[str] = set()
@@ -123,38 +115,35 @@ def _validate_scope_manifest_matches_payload(scope_manifest: list[dict[str, Any]
             )
 
 
-# SD §5: "執行前核對 operation、resource、version、channel/account、amount/currency、用途及有效期均在該
-# item 內" — every one of these fields is a bound constraint of the approved scope_manifest item
-# (ENG-03 Round 1 fix, finding F2). Round 2's residual F2 fix: compare with scope_item.get(field)
-# rather than only checking fields the scope_item happens to declare, so an execution-time manifest
-# item cannot *add* a field (e.g. channel/amount) the approval never constrained in the first place.
-_SCOPE_BOUND_FIELDS = ("resource_ref", "resource_revision", "channel", "account", "purpose", "expires_at", "amount")
-
-
 def _manifest_item_within_scope(item: dict[str, Any], scope_item: dict[str, Any], now: str) -> bool:
-    if item["operation"] != scope_item["operation"]:
-        return False
-    if "expires_at" in scope_item and is_at_or_before(scope_item["expires_at"], now):
-        # The approved item itself has gone stale by execution time, independent of whether
-        # the execution-time manifest item's own expires_at field happens to match it.
-        return False
-    for field in _SCOPE_BOUND_FIELDS:
-        if item.get(field) != scope_item.get(field):
-            return False
-    return True
+    return (canonical_json.payload_hash(item) == canonical_json.payload_hash(scope_item)
+            and ("expires_at" not in item or not is_at_or_before(item["expires_at"], now)))
+
+
+def _command(method):
+    @wraps(method)
+    def run(self, **kwargs):
+        with self.repository.command(method.__name__, kwargs):
+            return method(self, **kwargs)
+    return run
 
 
 class AuthorizationService:
     def __init__(
         self,
-        repository: InMemoryAuthorizationRepository,
+        repository: PostgresAuthorizationRepository,
         id_factory: Callable[[], str] = _default_id_factory,
     ) -> None:
         self.repository = repository
         self._new_id = id_factory
 
+    @_command
+    def record_customer_consent(self, *, tenant_id: str, evidence_ref: str, now: str = "") -> dict:
+        return self.repository.record_consent(evidence_ref, now)
+
     # -- DecisionRequest lifecycle (SD §4) --------------------------------------
 
+    @_command
     def create_decision(
         self,
         *,
@@ -198,6 +187,7 @@ class AuthorizationService:
         nonce_id = self.repository.issue_nonce(tenant_id, decision["id"], 1, decision["payload_hash"])
         return decision, nonce_id
 
+    @_command
     def propose_revision(
         self,
         *,
@@ -250,6 +240,7 @@ class AuthorizationService:
         nonce_id = self.repository.issue_nonce(tenant_id, decision_id, new_revision, decision["payload_hash"])
         return decision, nonce_id
 
+    @_command
     def approve_decision(
         self,
         *,
@@ -277,6 +268,10 @@ class AuthorizationService:
                 "decision_id": decision_id,
                 "reviewed_revision": expected_revision,
                 "selected_option_id": selected_option_id,
+                "policy_version": policy_version,
+                "expires_at": expires_at,
+                "verified_actor_ref": verified_actor_ref,
+                "confirmation_evidence": confirmation_evidence,
                 "scope_manifest": sorted(scope_manifest, key=lambda item: item["item_id"]),
             }
         )
@@ -358,19 +353,19 @@ class AuthorizationService:
         if self.repository.consume_nonce(nonce_id) is None:
             raise unverified_approval_rejected("confirmation nonce was consumed by a concurrent request")
 
-        stored, created = self.repository.put_approval_if_absent(approval)
+        stored, created = self.repository.approve(approval, selected_option_id)
         if not created and stored["id"] != approval["id"]:
             # UNIQUE(tenant_id, decision_id, reviewed_revision): a concurrent approve under a
             # different Idempotency-Key already landed between our PENDING check and here.
             raise version_conflict(f"decision {decision_id} revision {expected_revision} was already approved")
 
         if created:
-            self.repository.update_decision_status(tenant_id, decision_id, expected_revision, "APPROVED", selected_option_id)
             self.repository.put_idempotency(
                 tenant_id, approved_by["actor_id"], "approve_decision", idempotency_key, request_hash, {"id": stored["id"]}
             )
         return stored
 
+    @_command
     def reject_decision(
         self,
         *,
@@ -431,6 +426,7 @@ class AuthorizationService:
         updated["reason"] = reason
         return updated
 
+    @_command
     def expire_decisions(self, *, tenant_id: str, now: str) -> list[dict[str, Any]]:
         expired = []
         for decision in self.repository.list_pending_decisions(tenant_id):
@@ -442,6 +438,7 @@ class AuthorizationService:
 
     # -- ExecutionAuthorization (SD §1/§5) ----------------------------------------
 
+    @_command
     def issue_execution_authorization(
         self,
         *,
@@ -491,6 +488,7 @@ class AuthorizationService:
         # SD §1/§5: a single reusable grant may cover one capability while a sibling grant_ref
         # covers another; coverage is the union across every referenced grant, not a demand that
         # any one grant alone list every requested capability (finding F6).
+        grants = {}
         covered_capabilities: set[str] = set()
         for ref in grant_refs or []:
             if ref["tenant_id"] != tenant_id:
@@ -500,8 +498,8 @@ class AuthorizationService:
                 raise cross_tenant_rejected("grant not found in this tenant")
             if grant.get("revoked") or is_at_or_before(grant["expiry"], now):
                 raise authorization_revoked(f"grant {ref['id']} is revoked or expired")
-            if grant.get("budget_remaining") is not None and grant["budget_remaining"] <= 0:
-                raise policy_approval_required(f"grant {ref['id']} has no budget remaining")
+
+            grants[ref["id"]] = grant
             covered_capabilities.update(grant.get("capabilities", []))
         if grant_refs:
             missing = [c for c in capabilities if c not in covered_capabilities]
@@ -530,23 +528,20 @@ class AuthorizationService:
             authorization["policy_versions"] = policy_versions
         if expiry:
             authorization["expiry"] = expiry
+        existing = self.repository.validate_issue(authorization, now)
+        if existing:
+            self._check_authorization_still_valid(tenant_id, existing, now)
+            return existing
         schema_validation.validate("ExecutionAuthorization", authorization)
-
-        # Budget is consumed only after everything else has already succeeded,
-        # so a rejected request never burns a reusable grant's period budget. Dedupe by
-        # grant id first: the same grant covering two different requested capabilities must
-        # only be charged once per authorization, not once per capability it happens to cover
-        # (finding F6).
-        consumed_grant_ids: set[str] = set()
-        for ref in grant_refs or []:
-            if ref["id"] in consumed_grant_ids:
-                continue
-            consumed_grant_ids.add(ref["id"])
-            self.repository.consume_grant_budget(tenant_id, ref["id"])
+        # PostgreSQL 在相同交易鎖內依持久授權數計算用量，重送不重扣。
+        for grant in grants.values():
+            if grant.get("budget_remaining") is not None and grant["budget_remaining"] <= 0:
+                raise policy_approval_required("grant budget exhausted")
 
         self.repository.put_authorization(authorization)
         return authorization
 
+    @_command
     def try_issue_policy_covered_authorization(
         self,
         *,
@@ -558,6 +553,7 @@ class AuthorizationService:
         issued_at: str,
         now: str,
         expiry: str | None = None,
+        consent_refs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """Backlog ENG-03 acceptance / SD-A-10: skip the manual decision entirely
         when a reusable grant already covers every requested capability.
@@ -566,7 +562,7 @@ class AuthorizationService:
         grant_refs: list[dict[str, Any]] = []
         seen_grant_ids: set[str] = set()
         for capability in capabilities:
-            grant = self.repository.find_covering_grant(tenant_id, capability, now)
+            grant = self.repository.find_covering_grant(tenant_id, capability, now, work_id=work_id, root_business_key=root_business_key)
             if grant is None:
                 return None
             if grant["id"] not in seen_grant_ids:
@@ -579,6 +575,7 @@ class AuthorizationService:
             capabilities=capabilities,
             manifest=manifest,
             grant_refs=grant_refs,
+            consent_refs=consent_refs,
             issued_at=issued_at,
             now=now,
             expiry=expiry,
@@ -599,6 +596,7 @@ class AuthorizationService:
                     f"grant {ref['id']} backing this authorization is missing, revoked, or expired"
                 )
 
+    @_command
     def consume_authorization_use(
         self,
         *,
@@ -616,6 +614,7 @@ class AuthorizationService:
             if authorization is None:
                 raise cross_tenant_rejected("authorization not found in this tenant")
             self._check_authorization_still_valid(tenant_id, authorization, now)
+            self.repository.recheck(authorization, now, dispatch=False)
             if authorization["root_business_key"] != root_business_key:
                 raise authorization_scope_mismatch(
                     f"authorization {authorization_id} is bound to root_business_key "
@@ -649,42 +648,36 @@ class AuthorizationService:
             stored, _created = self.repository.put_authorization_use_if_absent(tenant_id, authorization_id, use)
             return stored
 
-    def precheck_before_dispatch(self, *, tenant_id: str, authorization_id: str, now: str) -> None:
-        """SD §6: "worker 發出前持有效 lease/fence，再確認沒有已生效的撤回及目標版衝突".
-
-        Call this immediately before the first (and every retried) external
-        call for a root task. Raises AuthorizationError and the caller must
-        not call out externally if it does.
-        """
+    def _dispatch(self, tenant_id, authorization_id, now, child_task_id, *, mark):
+        _require_same_tenant(tenant_id, child_task_id, "child_task_id")
         with self.repository.lock_for(tenant_id, authorization_id):
             authorization = self.repository.get_authorization(tenant_id, authorization_id)
             if authorization is None:
                 raise cross_tenant_rejected("authorization not found in this tenant")
             self._check_authorization_still_valid(tenant_id, authorization, now)
+            self.repository.recheck(authorization, now, dispatch=True, child=child_task_id)
+            if mark:
+                self.repository.mark_dispatched(tenant_id, authorization_id, now)
 
-    def mark_dispatched(self, *, tenant_id: str, authorization_id: str, now: str) -> None:
-        """Record that a worker actually sent the external call, under the same
-        root lock precheck_before_dispatch/revoke_approval use, so revoke can
-        tell whether it won the race against dispatch (SD §6).
+    @_command
+    def precheck_before_dispatch(self, *, tenant_id: str, authorization_id: str, now: str,
+                                 child_task_id: dict[str, Any] | None = None) -> None:
+        """每次送出前重查，GROUP 必須指定實際送出的子項。"""
+        self._dispatch(tenant_id, authorization_id, now, child_task_id, mark=False)
 
-        Rechecks validity under the same lock immediately before marking (finding F4):
-        precheck_before_dispatch and mark_dispatched are two separate calls around the
-        actual external call, so a revoke_approval that lands in between must still be
-        able to win — recording a dispatch the revoke already raced past would let a
-        just-revoked action go out anyway.
-        """
-        with self.repository.lock_for(tenant_id, authorization_id):
-            authorization = self.repository.get_authorization(tenant_id, authorization_id)
-            if authorization is None:
-                raise cross_tenant_rejected("authorization not found in this tenant")
-            self._check_authorization_still_valid(tenant_id, authorization, now)
-            self.repository.mark_dispatched(tenant_id, authorization_id, now)
+    @_command
+    def mark_dispatched(self, *, tenant_id: str, authorization_id: str, now: str,
+                        child_task_id: dict[str, Any] | None = None) -> None:
+        """在撤回共用的交易鎖內重查並記錄 dispatch，已送出的動作需另查核結果。"""
+        self._dispatch(tenant_id, authorization_id, now, child_task_id, mark=True)
 
+    @_command
     def is_approval_effective(self, *, tenant_id: str, approval_id: str, at: str) -> bool:
         return self.repository.is_approval_effective(tenant_id, approval_id, at)
 
     # -- ApprovalRevocation (SD §2/§6, ADR 0003) -----------------------------------
 
+    @_command
     def revoke_approval(
         self,
         *,
