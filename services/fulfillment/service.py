@@ -43,6 +43,7 @@ from db.repository.errors import VersionConflict
 from services.authorization import canonical_json
 from services.authorization.temporal import is_at_or_before, parse_timestamp
 
+from .quote_availability import QuoteCatalog, Unavailable
 from .errors import (
     DecisionOptionUnknownError,
     TaskAlreadyDispatchedError,
@@ -64,8 +65,10 @@ def _add_seconds(timestamp: str, seconds: float) -> str:
 
 
 class FulfillmentService:
-    def __init__(self, connector: Connector, *, worker_connection_factory: Callable[[], Any] | None = None) -> None:
+    def __init__(self, connector: Connector, *, catalog: QuoteCatalog | None = None,
+                 worker_connection_factory: Callable[[], Any] | None = None) -> None:
         self._connector = connector
+        self.catalog = catalog if catalog is not None else QuoteCatalog()
         self._worker_connection_factory = worker_connection_factory
 
     @contextmanager
@@ -95,11 +98,8 @@ class FulfillmentService:
         *,
         tenant_id: str,
         case_id: str,
-        session_id: str,
+        product_id: str,
         party_size: int,
-        unit_price_minor_units: str,
-        currency: str,
-        currency_scale_ref: str,
         principal: dict[str, Any],
         decision_expires_at: str,
         now: str,
@@ -110,7 +110,11 @@ class FulfillmentService:
         WAITING_DECISION once the quote exists -- there is no WAITING_INPUT
         phase for this flow (unlike ENG-06's service-revision proposal,
         nothing here is missing at acceptance time)."""
-        availability = self._connector.query_availability(session_id)
+        quote_content = self.catalog.quote(tenant_id, product_id, party_size, now, decision_expires_at)
+        decision_expires_at = quote_content["expires_at"]
+        currency = quote_content["currency"]
+        currency_scale_ref = quote_content["currency_scale_ref"]
+        total_amount_minor_units = quote_content["total_amount_minor_units"]
 
         work_id = _new_id()
         work = work_repository.create_work(
@@ -119,7 +123,7 @@ class FulfillmentService:
             work_id=work_id,
             case_id=case_id,
             work_type="BOOKING",
-            objective=f"為案件 {case_id} 完成場次 {session_id} 的預訂（{party_size} 人）",
+            objective=f"為案件 {case_id} 完成方案 {product_id} 的預訂（{party_size} 人）",
             completion_contract_version="booking-completion-v1",
             completion_conditions=[
                 {
@@ -133,21 +137,12 @@ class FulfillmentService:
         )
         work_repository.append_work_event(
             conn, tenant_id=tenant_id, work_id=work_id, event_type="work.accepted", schema_version="1.0",
-            payload={"case_id": case_id, "session_id": session_id, "party_size": party_size,
-                     "availability_at_quote_time": availability},
-            occurred_at=now,
+            payload={"case_id": case_id, "quote": quote_content}, occurred_at=now,
         )
 
         quote_id = _new_id()
-        quote_content = {
-            "session_id": session_id,
-            "party_size": party_size,
-            "unit_price_minor_units": unit_price_minor_units,
-            "currency": currency,
-        }
-        total_amount_minor_units = str(int(unit_price_minor_units) * party_size)
         quote = fulfillment_repository.create_quote_snapshot(
-            conn, tenant_id=tenant_id, quote_id=quote_id, case_id=case_id, content=quote_content,
+            conn, tenant_id=tenant_id, quote_id=quote_id, case_id=case_id, content=quote_content, expires_at=decision_expires_at,
             content_hash=_hash_snapshot(quote_content), total_amount_minor_units=total_amount_minor_units,
             total_currency=currency, total_currency_scale_ref=currency_scale_ref,
         )
@@ -182,9 +177,9 @@ class FulfillmentService:
             "expires_at": decision_expires_at,
             "data_purpose": "fulfil the customer's booking request",
             "manifest_items": ["booking"],
-            "customer_impact": f"預訂場次 {session_id}，{party_size} 人，金額 {total_amount_minor_units} {currency}",
+            "customer_impact": f"預訂方案 {product_id}，{party_size} 人，金額 {total_amount_minor_units} {currency}",
             "required_consent_refs": [],
-            "session_id": session_id,
+            "quote": quote_content,
             "party_size": party_size,
             "order_id": order_id,
             "quote_id": quote_id,
@@ -261,6 +256,10 @@ class FulfillmentService:
             raise DecisionOptionUnknownError(f"{selected_option_id!r} is not one of {sorted(option_ids)}")
 
         if selected_option_id == "approve":
+            payload = decision["display_payload"]
+            if decision["payload_hash"] != canonical_json.payload_hash(payload):
+                raise WorkPhaseMismatchError("decision payload integrity check failed")
+            self._check_quote(tenant_id, payload, now)
             expected_manifest = {"booking": "booking.create"}
             if len(scope_manifest) != 1 or {item.get("item_id"): item.get("operation") for item in scope_manifest} != expected_manifest:
                 raise WorkPhaseMismatchError("approval scope_manifest does not exactly bind booking.create")
@@ -272,11 +271,12 @@ class FulfillmentService:
                 payload_hash=decision["payload_hash"], scope_manifest=scope_manifest, approved_at=approved_at,
                 expires_at=str(decision["expires_at"]),
             )
-            payload = decision["display_payload"]
             task_id = _new_id()
             business_key = f"booking.create:{payload['quote_id']}"
             request_snapshot = {
-                "session_id": payload["session_id"],
+                "session_id": payload["quote"]["inventory_source"]["external_ref"],
+                "quote_hash": _hash_snapshot(payload["quote"]),
+                "total_amount_minor_units": payload["total_amount_minor_units"],
                 "party_size": payload["party_size"],
                 "order_id": payload["order_id"],
                 "quote_id": payload["quote_id"],
@@ -682,11 +682,61 @@ class FulfillmentService:
             raise WorkPhaseMismatchError("booking approval decision does not match the task")
         expected = {
             "work_id": task["work_id"], "quote_id": snapshot.get("quote_id"),
-            "order_id": snapshot.get("order_id"), "session_id": snapshot.get("session_id"),
+            "order_id": snapshot.get("order_id"),
+            "total_amount_minor_units": snapshot.get("total_amount_minor_units"),
             "party_size": snapshot.get("party_size"), "operation": task["operation"],
         }
         if any(str(payload.get(field)) != str(value) for field, value in expected.items()):
             raise WorkPhaseMismatchError("booking approval payload no longer binds the task request")
+
+        self._check_quote(tenant_id, payload, now)
+        quote = payload["quote"]
+        if (snapshot.get("session_id") != quote["inventory_source"]["external_ref"]
+                or snapshot.get("quote_hash") != _hash_snapshot(quote)
+                or task["request_hash"] != _hash_snapshot(snapshot)):
+            raise WorkPhaseMismatchError("booking approval no longer binds the task request")
+
+    def _check_quote(self, tenant_id, payload, now):
+        quote = payload.get("quote")
+        if not quote or quote["kind"] != "experience":
+            raise WorkPhaseMismatchError("no booking.create dispatch adapter for this quote")
+        account = self._connector.account
+        if (not account or account.tenant_id != tenant_id
+                or account.account_id != quote["inventory_source"]["account"]["id"]):
+            raise WorkPhaseMismatchError("booking connector account mismatch")
+        try:
+            current = self.catalog.quote(tenant_id, quote["product_id"], payload["party_size"],
+                                         now, payload["expires_at"])
+        except Unavailable as exc:
+            raise WorkPhaseMismatchError("quote unavailable or expired") from exc
+        if (current != quote or payload["total_amount_minor_units"] != current["total_amount_minor_units"]
+                or payload["currency"] != current["currency"] or payload["tenant_id"] != tenant_id):
+            raise WorkPhaseMismatchError("quote changed, new consent required")
+
+    def revise_booking(self, conn, *, tenant_id, work_id, task_id, product_id, party_size,
+                       principal, decision_expires_at, now):
+        """先撤銷同案未送意圖。替代方案不可售時仍提交撤銷，已送則交查核。"""
+        work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
+        if work is None:
+            raise TaskNotFoundError(f"no work {work_id}")
+        if work["work_type"] != "BOOKING":
+            raise WorkPhaseMismatchError("revision requires a booking Work")
+        reason = "旅客要求修訂，原報價不再適用"
+        cancelled = self.cancel_booking(conn, tenant_id=tenant_id, work_id=work_id,
+                                        task_id=task_id, reason=reason, now=now)
+        snapshot = cancelled["task"]["request_snapshot"]
+        approval_repository.revoke_approval(
+            conn, tenant_id=tenant_id, revocation_id=_new_id(), approval_id=snapshot["approval_id"],
+            revoked_by=principal, reason=reason, effective_at=now,
+        )
+        try:
+            replacement = self.accept_order(
+                conn, tenant_id=tenant_id, case_id=str(work["case_id"]), product_id=product_id,
+                party_size=party_size, principal=principal, decision_expires_at=decision_expires_at, now=now,
+            )
+        except Unavailable:
+            return {"cancelled": cancelled, "replacement": None}
+        return {"cancelled": cancelled, "replacement": replacement}
 
     def _apply_dispatch_result(
         self, conn, *, tenant_id: str, work_id: str, task: dict[str, Any], attempt_id: str,
