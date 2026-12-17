@@ -1,0 +1,59 @@
+# Full V1 互動觀測契約增補 v1
+
+FV1-INTERACTION-DEV-2 接回母卡 FV1-INTERACTION。基線為 dev 的
+`5be7dcd227cf34331f82fdbd6de5a422b781d347`，含 `b0f89cb`。依
+[Google 設計規格](../ux/google-design-specification.md) UI-03、05、12、23
+與 V1-AT-047、060，補充 [既有旅程](../../tests/full_v1_interaction/journey_assertions.py)
+J-01、11、15 未觀測的互動。這是新增演練，沒有改動原旅程或產品事件版本。
+
+## FV1-APP 接入
+
+由正式入口的測試收集器依時間輸出一次演練的 `Events`，交給
+[觀測斷言](../../tests/full_v1_interaction/accessibility_assertions.py)。
+每個事件為含 `kind` 的 mapping，完整欄位與順序見
+[測試樣本](../../tests/full_v1_interaction/test_accessibility_assertions.py)。
+沿用 `_Trace.expect` 和 `end`，識別取原值，漏項、錯序、重複與多餘事件均拒絕。
+保留中途出現舊內容、短暫搶焦及額外操作的觀測，不能只交最後穩定畫面。
+來源回應只供比對。畫面、焦點、有效控制項須各自從使用者端取證，不得用 API
+成功、預期文案或測試樣本填補。缺觀測時不可代填空值。
+
+### 鍵盤與通知
+
+`assert_keyboard_focus` 分別以 `removed=False` 和 `True` 執行。
+開啟前記錄實際觸發鍵所在元件、同一來源區的合理返回點與預定決策入口識別。
+開啟後讀取實際焦點、可見性及是否位於決策內。移除觸發元件時再次讀取。
+鍵盤關閉時查元件是否仍存在，隨即驗證焦點回到原元件或預先指定的返回點。
+接著移至草稿，記錄通知抵達前後的焦點。兩次必須相同，不能用關閉時的焦點代替。
+
+### 手機決策
+
+`assert_mobile_decision` 以交通調價示例核對店家、工作、授權、決策版本及請求。
+手機實際展開後讀取完整原因、來源與價差摘要，逐一確認選項可操作。
+`expired=True` 時先驗證同店失效立即清除，再切店。另跑 `expired=False`
+直接切店。兩者都在新店尚未載入決策時讓舊回應晚到，抵達前後均不得露出舊資料。
+清除畫面的空值代表已查證原決策不可見且無可用操作，仍可呈現權限說明。
+
+### 無音訊
+
+`assert_without_audio` 演練商家無法播放、旅客改口後舊保留尚待查核。
+通話中與音訊結束後都讀取狀態文字、需求文字、結果文字、可操作項及工作完成狀態。
+通話中可接手，結束後仍可查核。此例沒有完成證據，兩次均須未完成。
+兩組演練的文字及操作集合以測試樣本為固定輸入，操作按樣本順序列舉並保留重複與額外項，
+不限制 Google 版面順序，也不授予業務操作權。
+
+## 開發驗證與待驗邊界
+
+基線執行 `python3 -m pytest -q tests/full_v1_interaction` 得 63 項通過，退出碼 0。
+基線沒有這三個斷言，無舊版 UI 失敗紀錄。相同命令於
+`0a154c1d40418785a148053af71e3cf3207f389f` 得 109 項通過，退出碼 0。
+以下反例均由測試向正式斷言輸入模擬觀測，核對首個拒絕位置。文件提交後的同版回歸、
+`python3 scripts/validate_repository.py` 與 PR 證據記於本卡 handoff。
+
+| 觸發情境 | 斷言與測試位置 | 基線缺口與本版結果 | 未驗項 |
+| --- | --- | --- | --- |
+| 觸發元件消失、通知晚到 | `assert_keyboard_focus`、`test_wrong_focus` | 原無焦點觀測，錯返、不可見與搶焦均拒絕 | 瀏覽器鍵盤與焦點可見性 |
+| 手機內容截斷、授權失效、跨店晚到 | `assert_mobile_decision`、`test_wrong_mobile`、`test_switch_while_original_grant_still_valid` | 原 J-01 未核對決策內容，缺選項、舊版及殘留資料均拒絕 | 實機、縮放及正式授權 |
+| 僅有錄音、音訊結束誤結案 | `assert_without_audio`、`test_audio_only`、`test_wrong_audio` | 原無文字替代觀測，缺文字、缺操作與誤結案均拒絕 | 真實通話與操作 |
+| 漏欄位或事件、重複回報 | `test_observation_gaps` 與既有旅程測試 | 新增逐項刪除及尾端重複反例，原 63 項保留通過 | 正式收集器尚待 FV1-APP 接入 |
+
+本卡不啟動服務、不接資料庫或外部供應商。Google 設計、瀏覽器與實機驗收仍由母卡追蹤。

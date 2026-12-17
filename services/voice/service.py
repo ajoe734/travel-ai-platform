@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from db.repository import case_repository, fulfillment_repository, voice_repository
 
@@ -16,6 +16,7 @@ from .consent import Verifier, consent_evidence
 from .errors import (PaymentHandoffOwnershipRejected, ResumeChallengeRejected,
                      TransferDestinationRejected, UnsafePaymentHandoff,
                      VoiceSessionNotFound, VoiceStateConflict)
+from .transfer_followup import GrantLookup, retain_followup
 from .validation import confirmed_fields_are_valid, payment_link_is_safe
 
 
@@ -25,9 +26,13 @@ def _id() -> str:
 
 class VoiceService:
     def __init__(self, *, transfer_destinations: set[str] | None = None,
+                 on_duty: Callable[[str, str], bool] | None = None,
+                 contact_grant_lookup: GrantLookup | None = None,
                  consent_verifier: Verifier | None = None, minimum_confidence: float = 1.0) -> None:
         if type(minimum_confidence) not in (int, float) or not 0 < minimum_confidence <= 1:
             raise ValueError("invalid confidence threshold")
+        self._on_duty = on_duty
+        self._contact_grant_lookup = contact_grant_lookup
         self._verifier = consent_verifier
         self._minimum_confidence = minimum_confidence
         self.transfer_destinations = transfer_destinations or set()
@@ -163,22 +168,36 @@ class VoiceService:
         if destination_ref not in self.transfer_destinations:
             raise TransferDestinationRejected("transfer requires ACTIVE session and configured destination")
         transfer_id = _id()
-        try:
-            voice_repository.create_transfer_from_active(conn, tenant_id=tenant_id, transfer_id=transfer_id, session_id=session_id, destination_ref=destination_ref)
-        except RuntimeError as exc:
-            if voice_repository.get_session(conn, tenant_id=tenant_id, session_id=session_id) is None:
-                raise VoiceSessionNotFound("voice session not found") from exc
-            raise TransferDestinationRejected(str(exc)) from exc
+        with conn.transaction():
+            try:
+                voice_repository.create_transfer_from_active(conn, tenant_id=tenant_id, transfer_id=transfer_id, session_id=session_id, destination_ref=destination_ref)
+            except RuntimeError as exc:
+                if voice_repository.get_session(conn, tenant_id=tenant_id, session_id=session_id) is None:
+                    raise VoiceSessionNotFound("voice session not found") from exc
+                raise TransferDestinationRejected(str(exc)) from exc
+            if self._on_duty is not None and not self._on_duty(tenant_id, destination_ref):
+                self._transfer_result(conn, tenant_id, transfer_id, "FAILED", None, "NO_ON_DUTY")
         return transfer_id
 
     def apply_transfer_result(self, conn: Any, *, tenant_id: str, transfer_id: str, status: str, provider_result_ref: str | None = None) -> dict[str, Any]:
         if status not in {"RINGING", "CONNECTED", "FAILED"}:
             raise VoiceStateConflict("invalid transfer result")
+        with conn.transaction():
+            return self._transfer_result(conn, tenant_id, transfer_id, status, provider_result_ref, "TRANSFER_FAILED")
+
+    def _transfer_result(self, conn: Any, tenant_id: str, transfer_id: str, status: str,
+                         provider_result_ref: str | None, reason: str) -> dict[str, Any]:
         try:
             outcome = voice_repository.set_transfer_status(conn, tenant_id=tenant_id, transfer_id=transfer_id, status=status, provider_result_ref=provider_result_ref)
         except RuntimeError as exc:
             raise VoiceStateConflict(str(exc)) from exc
-        if status == "CONNECTED" and outcome["newly_connected"]:
+        if status == "FAILED" and outcome["changed"]:
+            retain_followup(
+                conn, tenant_id=tenant_id, case_id=outcome["case_id"], session_id=outcome["session_id"],
+                transfer_id=transfer_id, reason=reason, provider_result_ref=provider_result_ref,
+                lookup=self._contact_grant_lookup,
+            )
+        elif status == "CONNECTED" and outcome["changed"]:
             case_repository.take_over_ownership(conn, tenant_id=tenant_id, case_id=outcome["case_id"], new_owner={"actor_kind": "HUMAN_MERCHANT", "actor_id": "transfer:" + transfer_id})
         return {"status": outcome["status"], "provider_result_ref": outcome["provider_result_ref"]}
 

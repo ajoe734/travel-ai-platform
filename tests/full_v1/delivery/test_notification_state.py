@@ -30,7 +30,7 @@ def replay(*events):
 def test_resend_issued_voucher_and_late_failure():
     events = [ISSUED, FIRST, FAILED]
     failed = replay(*events)
-    assert failed.next_action == "RESEND_NOTIFICATION"
+    assert failed.next_action == "CHECK_RESEND_POLICY"
     assert not failed.requirement_met
     events.extend([RESEND, DELIVERED])
     delivered = replay(*events)
@@ -89,7 +89,7 @@ def test_reject_unbound_or_conflicting_evidence(invalid):
 def test_optional_notification_does_not_block_or_imply_delivery():
     state = replay(dict(ISSUED, required=False))
     assert state.requirement_met and state.status == "PENDING"
-    assert state.next_action == "SEND_NOTIFICATION"
+    assert state.next_action == "CHECK_INITIAL_POLICY"
 
 
 SLOT = dict(tenant_id="merchant", transaction_id="issued-42", purpose="pre-trip")

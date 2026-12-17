@@ -259,7 +259,7 @@ class FulfillmentService:
             payload = decision["display_payload"]
             if decision["payload_hash"] != canonical_json.payload_hash(payload):
                 raise WorkPhaseMismatchError("decision payload integrity check failed")
-            self._check_quote(tenant_id, payload, now)
+            self._revalidate_quote(tenant_id, payload, now)
             expected_manifest = {"booking": "booking.create"}
             if len(scope_manifest) != 1 or {item.get("item_id"): item.get("operation") for item in scope_manifest} != expected_manifest:
                 raise WorkPhaseMismatchError("approval scope_manifest does not exactly bind booking.create")
@@ -689,14 +689,14 @@ class FulfillmentService:
         if any(str(payload.get(field)) != str(value) for field, value in expected.items()):
             raise WorkPhaseMismatchError("booking approval payload no longer binds the task request")
 
-        self._check_quote(tenant_id, payload, now)
+        self._revalidate_quote(tenant_id, payload, now)
         quote = payload["quote"]
         if (snapshot.get("session_id") != quote["inventory_source"]["external_ref"]
                 or snapshot.get("quote_hash") != _hash_snapshot(quote)
                 or task["request_hash"] != _hash_snapshot(snapshot)):
             raise WorkPhaseMismatchError("booking approval no longer binds the task request")
 
-    def _check_quote(self, tenant_id, payload, now):
+    def _revalidate_quote(self, tenant_id, payload, now):
         quote = payload.get("quote")
         if not quote or quote["kind"] != "experience":
             raise WorkPhaseMismatchError("no booking.create dispatch adapter for this quote")
@@ -705,12 +705,13 @@ class FulfillmentService:
                 or account.account_id != quote["inventory_source"]["account"]["id"]):
             raise WorkPhaseMismatchError("booking connector account mismatch")
         try:
-            current = self.catalog.quote(tenant_id, quote["product_id"], payload["party_size"],
-                                         now, payload["expires_at"])
+            matches = self.catalog.matches_snapshot(
+                tenant_id, quote, payload["party_size"], now, payload["expires_at"],
+            )
         except Unavailable as exc:
             raise WorkPhaseMismatchError("quote unavailable or expired") from exc
-        if (current != quote or payload["total_amount_minor_units"] != current["total_amount_minor_units"]
-                or payload["currency"] != current["currency"] or payload["tenant_id"] != tenant_id):
+        if (not matches or payload["total_amount_minor_units"] != quote["total_amount_minor_units"]
+                or payload["currency"] != quote["currency"] or payload["tenant_id"] != tenant_id):
             raise WorkPhaseMismatchError("quote changed, new consent required")
 
     def revise_booking(self, conn, *, tenant_id, work_id, task_id, product_id, party_size,

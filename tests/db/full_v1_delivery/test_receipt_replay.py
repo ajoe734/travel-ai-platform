@@ -27,7 +27,7 @@ def _counts(conn, tenant):
                 for t in TABLES}
 
 
-def _notification(conn, tenant, work, *, required=True, attempts=1, tamper=None, omit_dispatch=(), source=None, snapshot_case=str):
+def _notification(conn, tenant, work, *, required=True, attempts=1, tamper=None, omit_dispatch=(), source=None, snapshot_case=str, route=None):
     """正式交易結果 RESULT 後依序 DISPATCH；回傳 (notification_id, [attempt_id])。"""
     notification, task = str(uuid4()), str(uuid4())
     ids = [str(uuid4()) for _ in range(attempts)]
@@ -41,7 +41,7 @@ def _notification(conn, tenant, work, *, required=True, attempts=1, tamper=None,
         box.append_outbox_event(
             conn, tenant_id=tenant, event_id=str(uuid4()), aggregate_type="notification",
             aggregate_id=notification, sequence=1, event_type="RESULT", schema_version="v1",
-            payload={"transaction_id": "booking-1", "voucher_ref": "voucher-1@v1", "required": required},
+            payload={"transaction_id": "booking-1", "voucher_ref": "voucher-1@v1", "required": required, **({"route": route} if route else {})},
             occurred_at=NOW,
         )
         seq = 1
@@ -320,7 +320,7 @@ def test_notification_never_sent_still_pending_send(setup):
             payload={"transaction_id": "t", "voucher_ref": "v@1", "required": True}, occurred_at=NOW,
         )
     result = _replay(conn, tenant, notification)
-    assert result.state.status == "PENDING" and result.state.next_action == "SEND_NOTIFICATION"
+    assert result.state.status == "PENDING" and result.state.next_action == "CHECK_INITIAL_POLICY"
 
 
 def _dispatch_only(conn, tenant, notification, attempt, task, seq):
@@ -334,7 +334,7 @@ def _dispatch_only(conn, tenant, notification, attempt, task, seq):
 
 def test_uppercase_snapshot_missing_dispatch_is_held_not_resendable(setup):
     conn, tenant, work = setup
-    # 小寫對照：快照大小寫與 UUID 同值，漏 DISPATCH 一律拒絕，不得回 PENDING/SEND_NOTIFICATION。
+    # 小寫對照：快照大小寫與 UUID 同值，漏 DISPATCH 一律拒絕，不得回 PENDING/CHECK_INITIAL_POLICY。
     for case in (str, str.upper):
         notification, (attempt,) = _notification(conn, tenant, work, omit_dispatch=(1,), snapshot_case=case)
         with pytest.raises(ValueError, match="lacks dispatch outbox"):

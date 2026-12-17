@@ -5,8 +5,8 @@
   * execution_attempt：每個 DISPATCH 的正式嘗試，用來核對 outbox 的 attempt_id。
   * inbox_event：渠道驗證後以 record_inbound_event 落盤的回執，id 即 receipt_id。
 
-本模組不寫入任何表、不呼叫渠道，也不另建狀態機；判定一律交給
-notification_state.project_notification。無法歸屬的回執保留在 inbox，
+本模組不寫入任何表、不呼叫渠道，也不另建狀態機；回執由
+notification_state.project_notification 重建，補送另查 outbox 的授權、渠道與提醒。無法歸屬的回執保留在 inbox，
 列入 ReplayResult.unlinked 等待查核，不猜測歸屬。
 """
 
@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from services.delivery.notification_state import NotificationState, project_notification
+from services.delivery.resend_policy import ResendDecision, _decide_resend
 
 OUTBOX_AGGREGATE = "notification"
 OUTBOX_SCHEMA = "v1"
@@ -37,6 +38,7 @@ class ReplayResult:
     unlinked: tuple[str, ...]
     # 同識別不同內容而被隔離的 inbox 記錄；不參與判定。
     quarantined: tuple[str, ...]
+    resend: ResendDecision
 
 
 def _uuid(value: object) -> str | None:
@@ -217,6 +219,10 @@ def replay_notification(conn: Any, *, tenant_id: str, notification_id: str) -> R
     state = project_notification(
         _interleave(events, receipts), tenant_id=tenant, notification_id=notification
     )
+    decision = _decide_resend(
+        conn, state, [e for e in events if e["event_type"] == "RESULT"],
+        sources, bool(unlinked or quarantined),
+    )
     return ReplayResult(
-        state, tuple(r["receipt_id"] for r in receipts), tuple(unlinked), tuple(quarantined)
+        state, tuple(r["receipt_id"] for r in receipts), tuple(unlinked), tuple(quarantined), decision
     )
