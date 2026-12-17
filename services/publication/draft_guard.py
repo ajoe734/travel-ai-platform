@@ -70,8 +70,7 @@ def _assets(ctx, proposal, snapshot, channel, now):
     current = insights.usable_asset_uses(ctx.conn, tenant_id=ctx.tenant,
                                          proposal_id=proposal["id"], now=now.isoformat())
     selected = [u for u in uses if u["channel"] == channel]
-    if ([u for u in current if u["channel"] == channel] != selected
-            or (uses and not selected)):
+    if [u for u in current if u["channel"] == channel] != selected:
         raise DraftRejected("DRAFT_ASSET_CHANGED")
     for required in proposal["required_material"]:
         if required["channel"] == channel and not any(

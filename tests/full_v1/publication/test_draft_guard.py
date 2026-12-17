@@ -311,3 +311,54 @@ def test_unbound_preview_does_not_advance_proposal(draft, monkeypatch):
         conn, tenant_id=TENANT, proposal_id=PROPOSAL, expected_revision=2, now=NOW, base_content={})
     assert "publication_sources" not in preview
     update.assert_not_called()
+
+
+@pytest.mark.parametrize("change, rejected", [
+    ("unchanged", None), ("revoke", "website"), ("add", "ota-1"), ("required", "ota-1"),
+])
+def test_partial_channel_assets(repo, draft, change, rejected):
+    from contextlib import nullcontext
+
+    svc, conn, state, proposal, grant, binding = draft
+    state["sources"]["ota-1"] = str(uuid4())
+    binding.update(capture_sources(svc.context, service_id="tour", work_id=WORK,
+                                   channels={name: ["description"] for name in state["sources"]}))
+    approval = approval_repository.get_approval_record.return_value
+    approval["payload_hash"] = payload_hash(approval["approved_payload"])
+    intents, blocked = svc.prepare_publications(conn, tenant_id=TENANT, service_version_id="tour-v2",
+                                                service_version=2, targets=list(TARGETS[:2]), now=NOW)
+    assert not blocked
+    assert [intent.channel for intent in intents] == ["website", "ota-1"]
+    proposal.update(status="APPROVED", revision=3)
+    session = Mock()
+    session.command.side_effect = lambda scope: nullcontext(svc.context)
+    for target, intent in zip(TARGETS[:2], intents, strict=True):
+        ota = connector_for()
+        row = dict(repo.get_service_version.return_value, id=intent.publication_id, **target,
+                   desired_version=2, business_key=intent.business_key, status="NOT_STARTED", revision=1)
+        repo.get_publication_service_version.return_value = row
+        claimed_row = dict(row, status="DISPATCHING", revision=2)
+        repo.claim_publication_dispatch.return_value = claimed_row
+        claimed = svc.claim_dispatch(conn, tenant_id=TENANT, intent=intent, connector=ota, now=NOW)
+        assert claimed.business_key == intent.business_key
+        repo.get_publication_service_version.return_value = claimed_row
+        if intent.channel == rejected:
+            if change == "revoke":
+                grant["status"] = "REVOKED"
+                insights.usable_asset_uses.return_value = []
+            elif change == "add":
+                grant["permitted_channels"].append("ota-1")
+                insights.usable_asset_uses.return_value.append(dict(proposal["required_material"][0], channel="ota-1"))
+            else:
+                proposal["required_material"].append(dict(proposal["required_material"][0], channel="ota-1"))
+        result = svc.dispatch_publication(tenant_id=TENANT, intent=claimed, connector=ota, now=NOW,
+                                          session=session, scope=svc.context.scope)
+        if intent.channel == rejected:
+            saved = record(repo, svc, claimed_row, result)
+            assert saved["status"] == "BLOCKED"
+            assert saved["failure_reason"] == ("DRAFT_ASSET_REQUIRED" if change == "required" else "DRAFT_ASSET_CHANGED")
+            ota.submit_publication.assert_not_called()
+        else:
+            assert result.status == "PENDING"
+            ota.submit_publication.assert_called_once_with(TENANT, intent.business_key, intent.channel, "2", NOW,
+                                                           simulate_response_lost=False)
