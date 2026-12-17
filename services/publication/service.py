@@ -101,6 +101,24 @@ def _assert_approval_integrity(conn: Any, *, tenant_id: str, approval_id: str, n
 class PublicationService:
     context: Any = None
 
+    def approved_sources(self, conn, *, tenant_id, approval_id, service_id, proposal):
+        """Only reuse the original approved references. Never refresh a stale draft."""
+        from db.repository import approval_repository
+
+        ctx = self.context
+        if ctx is None or ctx.tenant != tenant_id or ctx.conn is not conn or proposal["tenant_id"] != tenant_id:
+            raise PublicationError("DRAFT_SCOPE_MISMATCH")
+        ctx.require("MANAGER", "OPERATOR")
+        approval = approval_repository.get_approval_record(conn, tenant_id=tenant_id, approval_id=approval_id)
+        if not approval:
+            raise PublicationError("APPROVAL_NOT_EFFECTIVE")
+        binding = approval["approved_payload"].get("content", {}).get("publication_sources")
+        if (not isinstance(binding, dict) or binding.get("tenant_id") != tenant_id
+                or binding.get("service_id") != service_id or binding.get("work_id") != proposal["work_id"]
+                or binding.get("scope_revision") != str(ctx.scope.revision)):
+            raise PublicationError("DRAFT_SCOPE_MISMATCH")
+        return binding
+
     def _check_draft(self, conn, tenant_id, row, channel, *, preparing=False):
         if not isinstance(row["content"], dict) or not row["content"].get("publication_sources"):
             raise PublicationError("DRAFT_BINDING_REQUIRED")

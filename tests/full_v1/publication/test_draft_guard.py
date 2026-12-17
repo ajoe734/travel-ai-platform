@@ -272,3 +272,29 @@ def test_resume_only_blocks_channel_with_changed_source(repo, draft):
         assert result.status == "PENDING"
         ota.submit_publication.assert_called_once_with(TENANT, intent.business_key, intent.channel, "2", NOW,
                                                        simulate_response_lost=False)
+
+
+@pytest.mark.parametrize("field", ["publication_sources", "eng11_proposal"])
+@pytest.mark.parametrize("origin", ["base", "diff"])
+@pytest.mark.parametrize("creating", [False, True])
+def test_reserved_before_merge(draft, monkeypatch, field, origin, creating):
+    from services.insights import InsightError, InsightService
+
+    svc, conn, _, proposal, _, _ = draft
+    proposal.update(cost_impact={}, shared_resource_impact={})
+    base = {}
+    (base if origin == "base" else proposal["content_diff"])[field] = {}
+    update = Mock(return_value={"revision": 3})
+    monkeypatch.setattr(insights, "update_proposal_status", update)
+    kwargs = dict(tenant_id=TENANT, proposal_id=PROPOSAL, expected_revision=2, now=NOW, base_content=base)
+    publication = Mock(wraps=svc)
+    with pytest.raises(InsightError, match="DRAFT_RESERVED_FIELD"):
+        if creating:
+            InsightService().create_and_prepare_publications(conn, **kwargs, service_id="tour", version=2,
+                approval_id="a", targets=list(TARGETS), publication_service=publication)
+        else:
+            proposal["status"] = "DISCUSSING"
+            InsightService().approve_proposal_for_service_version(conn, **kwargs)
+    update.assert_not_called()
+    publication.create_approved_version.assert_not_called()
+    publication.prepare_publications.assert_not_called()

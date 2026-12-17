@@ -20,6 +20,13 @@ class InsightError(ValueError):
     pass
 
 
+def _draft_content(base, proposal):
+    diff = proposal["content_diff"]
+    if any(key in base or key in diff for key in ("publication_sources", "eng11_proposal")):
+        raise InsightError("DRAFT_RESERVED_FIELD")
+    return {**base, **diff}
+
+
 def _id(value: str | None) -> str:
     return value or str(uuid.uuid4())
 
@@ -188,7 +195,8 @@ class InsightService:
         return row
 
     def approve_proposal_for_service_version(self, conn: Any, *, tenant_id: str, proposal_id: str, expected_revision: int,
-                                             now: str, base_content: dict[str, Any]) -> dict[str, Any]:
+                                             now: str, base_content: dict[str, Any], ctx=None,
+                                             service_id=None, channels=None) -> dict[str, Any]:
         proposal = repo.get_proposal(conn, tenant_id=tenant_id, proposal_id=proposal_id)
         if proposal is None or proposal["revision"] != expected_revision:
             raise InsightError("PROPOSAL_VERSION_CONFLICT")
@@ -197,13 +205,21 @@ class InsightService:
             raise InsightError("PROPOSAL_STATE_INVALID")
         if any(not any(_asset_matches_requirement(use, required) for use in uses) for required in proposal["required_material"]):
             raise InsightError("REQUIRED_MATERIAL_RIGHTS_MISSING")
+        content = _draft_content(base_content, proposal)
+        # Without a publication target this is only an unbound content preview.
+        if ctx is not None or service_id is not None or channels is not None:
+            from services.publication.draft_guard import capture_sources
+            if (ctx is None or ctx.tenant != tenant_id or ctx.conn is not conn
+                    or proposal["tenant_id"] != tenant_id or not service_id or not channels):
+                raise InsightError("DRAFT_SCOPE_MISMATCH")
+            ctx.require("MANAGER", "OPERATOR")
+            content["publication_sources"] = capture_sources(
+                ctx, service_id=service_id, work_id=proposal["work_id"], channels=channels)
         # This prepares exact version content; an ENG-03 ApprovalRecord and
         # PublicationService still own the APPROVED state and channel dispatch.
         approved = repo.update_proposal_status(conn, tenant_id=tenant_id, proposal_id=proposal_id, expected_revision=expected_revision, status="AWAITING_APPROVAL", allowed_statuses=("DISCUSSING", "VALIDATED"))
         if approved is None:
             raise InsightError("PROPOSAL_VERSION_CONFLICT")
-        content = dict(base_content)
-        content.update(proposal["content_diff"])
         content["eng11_proposal"] = {"proposal_id": proposal_id, "proposal_revision": approved["revision"], "cost_impact": proposal["cost_impact"],
             "shared_resource_impact": proposal["shared_resource_impact"], "asset_uses": uses}
         return content
@@ -222,15 +238,16 @@ class InsightService:
         proposal = repo.get_proposal(conn, tenant_id=tenant_id, proposal_id=proposal_id)
         if proposal is None or proposal["revision"] != expected_revision or proposal.get("status") != "AWAITING_APPROVAL":
             raise InsightError("PROPOSAL_VERSION_CONFLICT")
+        content = _draft_content(base_content, proposal)
         uses = repo.usable_asset_uses(conn, tenant_id=tenant_id, proposal_id=proposal_id, now=now)
         if any(not any(_asset_matches_requirement(use, required) for use in uses) for required in proposal["required_material"]):
             raise InsightError("REQUIRED_MATERIAL_RIGHTS_MISSING")
-        content = dict(base_content)
-        content.update(proposal["content_diff"])
         content["eng11_proposal"] = {"proposal_id": proposal_id, "proposal_revision": proposal["revision"],
             "cost_impact": proposal["cost_impact"], "shared_resource_impact": proposal["shared_resource_impact"],
             "asset_uses": uses}
         publication_service = publication_service or PublicationService()
+        content["publication_sources"] = publication_service.approved_sources(
+            conn, tenant_id=tenant_id, approval_id=approval_id, service_id=service_id, proposal=proposal)
         version_id = publication_service.create_approved_version(conn, tenant_id=tenant_id, service_id=service_id,
             version=version, content=content, approval_id=approval_id, now=now, base_version=base_version, base_content=base_content)
         intents, blocked = publication_service.prepare_publications(conn, tenant_id=tenant_id, service_version_id=version_id,
