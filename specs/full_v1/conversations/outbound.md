@@ -7,7 +7,7 @@
 
 ## 輸入與接回位置
 
-1. 由服務端在送出前取得已驗證渠道的 Subject、該渠道當前案件與回合的 AiOutput，以及最新 HandoffState。
+1. 由服務端在送出前取得已驗證渠道的 Subject、該渠道當前案件與回合的 AiOutput，並注入必填的 read_state(tenant_id, case_id) 讀取最新 HandoffState（v1.2）。
    依 migration 0001 case_record.current_owner、owner_revision 和接手紀錄組態，沿用 handoff.decide_output。
    只接受同租戶同案、現版、無 operation_key 的 AI REPLY。不得採用訊息自述的身分、版本、工具或權限。
 2. ORDER_TERMS 經 identity_resolution.IdentityResolver.current_view 重查當下可見訂單。
@@ -83,3 +83,36 @@ FV1-CHANNELS 須在實際發送與重試前重判權限，接回上方第 5 步�
 - B `python -m pytest -q tests/full_v1/conversations` 73 通過（退出 0）。
 - C `python -m pytest tests --ignore=tests/db -q --disable-warnings` 962 通過、307 警告（退出 0）。
 - 修正後上述測試均無失敗或略過。候選 SHA、靜態檢查、CI 與獨審結果依本卡交接及 PR 紀錄。
+
+## FV1-CHANNELS-DEV-5 對客文字輸出前重查接手版本 v1.2
+
+基線 `42cc6cb3587840f3b485c7c10a980ced7485eb3c` 已含 DEV-4 的
+`c30fb4c365df4ae32620c1eea6b5c44be8b1b5ba`。本版取代第 1 步的單次 state 快照。
+服務端每次呼叫 read_state 都須從權威來源取得當前狀態，不得沿用入口快照。
+prepare_reply 在查單或選取客訴文字前，以及文字與擬稿比對通過後，均以原 AiOutput
+的 tenant_id、case_id 讀取狀態，交由 decide_output 判定同一份 AiOutput。
+訂單路徑保留 DEV-4 的第二次 current_view，完成後才做最後一次接手查核。
+狀態缺失、跨租戶、跨案、人工處理或版本不同均回 None。讀取例外向上傳遞，呼叫端須停止輸出。
+交還 AI 後必須依新版本重新產稿。無單號客訴同樣重判接手狀態，仍不查私單。
+
+兩種查核分開進行，各自只涵蓋最後讀取時點。FV1-CHANNELS 於第 5 步接回，
+在耐久寫入及重試前核對目標、權限與版本，另取送達證據。
+
+### 驗收紀錄（協作規範 §0.7）
+
+首次交審。舊版含重現案例 `8a45c751c2f03cc6ea4f8c42a49b9b18e54144ff`，
+修正版含完整測試 `de8b1b3aac1c9cb03e11ab106f59ae4028a4e13e`，後續僅更新契約。
+使用 db/requirements.txt 環境與合成來源，執行正式 apply_event、decide_output 及 IdentityResolver。
+
+| 觸發情境 | 原始碼與案例 | 舊版 → 修正版 | 驗證 | 未驗範圍 |
+| --- | --- | --- | --- | --- |
+| read_terms 或 scale_for 期間 AI v0 轉 HUMAN v1 或再交還 AI v2 | outbound.py 的 allowed_now、test_change_during_lookup | 四例均回 TWD 2480 舊稿 → 四例均回 None | A | 跨程序交易 |
+| 缺失、錯租戶、錯案、人工、過期、讀取逾時 | test_final_state、test_missing_at_entry、test_read_error_never_returns_draft | 舊版無重讀介面 → 拒絕或傳遞例外 | A | 真實狀態來源 |
+| 同版訂單、客訴及撤權 | test_only_public_text、test_final_state、test_outbound_revocation.py | 保留雙語事實與撤權判定，客訴不查私單 | B、C | 正式渠道 |
+| 快照入口與呼叫端 | prepare_reply 及 test_outbound{,_revocation,_handoff}.py | 全部改用必填 read_state | D、B | 耐久寫入、重試與送達 |
+
+- A `python -m pytest -q tests/full_v1/conversations/test_outbound_handoff.py` 舊版 4 失敗（退出 1），修正版 19 通過（退出 0）。
+- B `python -m pytest -q tests/full_v1/conversations` 92 通過（退出 0）。
+- C `python -m pytest tests --ignore=tests/db -q --disable-warnings` 1079 通過、307 警告（退出 0）。
+- D `git grep -l prepare_reply -- '*.py'` 僅上列四檔（退出 0）。
+- 修正版無測試失敗或略過。未執行 PG、瀏覽器、真實供應商、發訊或部署。最終 SHA、靜態檢查、獨審與 CI 依交接及 PR 紀錄。

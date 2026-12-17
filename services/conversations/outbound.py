@@ -84,15 +84,20 @@ def _render(terms: OrderTerms, locale: str, scale_for: ScaleLookup) -> str | Non
 
 
 def prepare_reply(
-    *, subject: Subject, state: HandoffState, output: AiOutput, resolver: IdentityResolver,
+    *, subject: Subject, output: AiOutput, resolver: IdentityResolver,
     locale: str, purpose: Literal["ORDER_TERMS", "COMPLAINT"],
+    read_state: Callable[[str, str], HandoffState | None],
     read_terms: Callable[[str, str, str, str], OrderTerms | None],
     scale_for: ScaleLookup, order_id: str | None = None, draft: str | None = None,
 ) -> str | None:
     """送出前重判。可比對不可信擬稿，僅回傳重新產生的文字，無送達副作用。"""
+    def allowed_now() -> bool:
+        state = read_state(output.tenant_id, output.case_id)
+        return state is not None and decide_output(state, output).allowed
+
     if (output.kind != "REPLY" or output.operation_key is not None
-            or subject.tenant_id != output.tenant_id or not decide_output(state, output).allowed
-            or type(locale) is not str or locale not in _COMPLAINT):
+            or subject.tenant_id != output.tenant_id
+            or type(locale) is not str or locale not in _COMPLAINT or not allowed_now()):
         return None
     if purpose == "COMPLAINT" and order_id is None:
         text = _COMPLAINT[locale]
@@ -116,4 +121,4 @@ def prepare_reply(
         return None
     if draft is not None and (type(draft) is not str or draft != text):
         return None
-    return text
+    return text if allowed_now() else None
