@@ -46,3 +46,30 @@ def test_customer_consent_alone_cannot_issue_booking_authorization(monkeypatch):
             issued_at=now, now=now,
         )
     assert rejected.value.code == "POLICY_APPROVAL_REQUIRED"
+
+
+@pytest.mark.parametrize("stage", ["read", "claim"])
+@pytest.mark.parametrize("field,value", [
+    ("business_key", "booking.create:another-quote"),
+    ("parent_task_id", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaad"),
+    ("kind", "GROUP"),
+])
+def test_dispatch_rejects_wrong_booking_root(monkeypatch, stage, field, value):
+    from services.fulfillment.errors import WorkPhaseMismatchError
+    from tests.full_v1.booking.quote_revision_cases import SENT_AT
+
+    svc, conn, connector, execution, task, _ = approve(make_pending_booking(monkeypatch), monkeypatch)
+    if stage == "read":
+        task[field] = value
+    claimed = dict(task, status="EXECUTING", lease_fence_token=1)
+    claimed[field] = value
+    execution.claim_new_task_for_dispatch.return_value = claimed
+    with pytest.raises(WorkPhaseMismatchError, match="booking root"):
+        svc.dispatch_booking(
+            conn, tenant_id=TENANT, task_id=task["id"], holder="worker", now=SENT_AT,
+            simulate_crash_after_external=True,
+        )
+    if stage == "read":
+        execution.claim_new_task_for_dispatch.assert_not_called()
+    execution.record_attempt.assert_not_called()
+    connector.create_booking.assert_not_called()
