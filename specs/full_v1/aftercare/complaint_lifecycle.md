@@ -32,3 +32,17 @@ FV1-AFTERCARE-DEV-2 接回 FV1-AFTERCARE 的 SA FR-15、05、SM-04 與執行角�
 - 第 321 行通知失敗後仍有旅客待回覆事項。保留原通知失敗後未結案的查核。以讀得的 revision 驗證帶待辦結案遭拒，再以同版呼叫 follow_up_complaint，確認 WAITING_CUSTOMER、resolution 為空及到期可查原待辦。
 - 第 357 行保留 DELIVERED 不被遲到的 FAILED 覆寫及空待辦結案遭拒的查核，傳入讀得的 revision。第 359 行目前因前一呼叫失敗而未執行。即使列出 PENDING Credit 仍不得結案，應改驗跟催後 RESOLVING、版本只增一、resolution 為空及 due_complaints 回傳期限、待辦與該動作 ID。
 - 先跑 `pytest tests/db/test_credit_remedy.py -k 'notification_failure or delivered_notification'`，再跑全庫。不可省略版本比對或將未完成的補救視為結案。此兩例尚未修正，原卡外部驗收未執行。
+
+### 擴大測試範圍後的回歸（2026-12-17）
+
+依 Supervisor 對 FV1-AFTERCARE-DEV-2 的回派，接續 a08d0fd 並合併 dev b7a9753。以下結果取代上節待修狀態。兩次均以 Repository validation 的隔離 PostgreSQL 16 執行 `pytest tests/db -v`。工作流程不接受篩選參數，兩例依完整測試的逐例輸出核對。
+
+| 觸發情境與正式入口 | [0f7eda0 基線](https://github.com/ajoe734/travel-ai-platform/actions/runs/50073585986/job/154375231998) | [0cad2bf 修正](https://github.com/ajoe734/travel-ai-platform/actions/runs/50073844126) |
+| --- | --- | --- |
+| 退款通知失敗、旅客未回覆 | 原第 321 行缺 expected_revision | test_notification_failure_does_not_close_complaint 通過。帶待辦結案遭拒，跟催進 WAITING_CUSTOMER |
+| 通知送達後收到遲來的失敗回報，Credit 尚在 PENDING | 原第 357 行缺版本，第 359 行未執行 | test_delivered_notification_is_monotonic_and_closeout_rejects_unlisted_active_remedy 通過。保留 DELIVERED，列出與省略待辦均拒絕結案，跟催維持 RESOLVING 並可查原動作 ID |
+| 結案與重開競爭、租戶隔離、重播與退款並發 | 全庫 163 過、2 敗、0 略過，退出 1 | 全庫 165 過、0 敗、0 略過，退出 0，含客訴 9 例及 #41 的 4 例。validate 與 db-migration-lifecycle 均通過 |
+
+tests/db/test_credit_remedy.py 的 _assert_complaint_follow_up 讀取原版本，逐次核對 resolve_complaint 遭拒後狀態、版本和 resolution 不變。follow_up_complaint 使用同一版本，僅增一版且 resolution 仍空，以 due_complaints 核對到期時間、待辦與動作。全庫搜尋確認三處舊呼叫已換成上述共用查核。
+
+本機 Python 3.12 執行 `pytest tests/db/test_credit_remedy.py -k 'notification_failure or delivered_notification' -q` 修正前後各 2 略過，修正後 `pytest tests/db/full_v1_aftercare -q` 13 略過，`python -m pytest tests/db -q` 165 略過，均因無本機隔離連線。`python -m pytest tests/full_v1/aftercare -q` 10 過、0 略過，`python3 scripts/validate_repository.py` 通過，以上命令均退出 0。最終候選另以 PR 同 SHA 檢查為準。未操作真實交易、通知渠道或部署。
