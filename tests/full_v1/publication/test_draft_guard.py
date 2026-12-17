@@ -11,7 +11,7 @@ from services.organization.context import ExecutionContext
 from services.organization.effective_scope import Principal, Scope
 from services.publication.draft_guard import capture_sources
 from services.publication.service import PublicationService
-from tests.full_v1.publication.test_channel_resume import connector_for, repo
+from tests.full_v1.publication.test_channel_resume import connector_for, record, repo
 from tests.full_v1.publication.channel_resume_cases import NOW, TARGETS, TENANT
 
 AT = datetime.fromisoformat(NOW)
@@ -168,22 +168,48 @@ def test_invalid_approved_binding(repo, draft, change):
     assert blocked[0]["failure_reason"].startswith("DRAFT_")
 
 
-def test_change_after_claim(repo, draft):
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("change, reason", [
+    ("revision", "DRAFT_SOURCE_CHANGED"),
+    ("edit", "DRAFT_PROPOSAL_CHANGED"),
+    ("revoke", "DRAFT_ASSET_RIGHTS_INVALID"),
+    ("expiry", "DRAFT_ASSET_RIGHTS_INVALID"),
+])
+def test_change_after_claim(repo, draft, retry, change, reason):
     from contextlib import nullcontext
 
-    svc, conn, state, *_ = draft
+    svc, conn, state, proposal, grant, _ = draft
     intent = ready(repo, draft)
     ota = connector_for()
-    claimed = svc.claim_dispatch(conn, tenant_id=TENANT, intent=intent, connector=ota, now=NOW)
-    repo.get_publication_service_version.return_value = repo.claim_publication_dispatch.return_value
-    state["revision"] += 1
+    if retry:
+        repo.get_publication_service_version.return_value = repo.retry_failed_publication.return_value
+        repo.claim_publication_dispatch.return_value["revision"] = 5
+        claimed = svc.retry_failed_publication(conn, tenant_id=TENANT, publication_id=intent.publication_id,
+                                               expected_revision=3, connector=ota, now=NOW)
+    else:
+        claimed = svc.claim_dispatch(conn, tenant_id=TENANT, intent=intent, connector=ota, now=NOW)
+    assert claimed.business_key == intent.business_key
+    row = repo.claim_publication_dispatch.return_value
+    repo.get_publication_service_version.return_value = row
+    if change == "revision":
+        state["revision"] += 1
+    elif change == "edit":
+        proposal.update(status="DISCUSSING", revision=4)
+    elif change == "revoke":
+        grant["status"] = "REVOKED"
+    elif change == "expiry":
+        grant["expires_at"] = AT
     session = Mock()
     session.command.return_value = nullcontext(svc.context)
-    result = svc.dispatch_publication(tenant_id=TENANT, intent=claimed, connector=ota, now=NOW,
-                                      session=session, scope=svc.context.scope)
-    assert result.message == "DRAFT_SOURCE_CHANGED"
+    result = PublicationService().dispatch_publication(tenant_id=TENANT, intent=claimed, connector=ota,
+                                                        now=NOW, session=session, scope=svc.context.scope)
+    session.command.assert_called_once_with(svc.context.scope)
+    assert result.message == reason
     assert not result.retryable
     ota.submit_publication.assert_not_called()
+    saved = record(repo, svc, row, result)
+    assert saved["status"] == "BLOCKED"
+    assert saved["failure_reason"] == reason
 
 
 @pytest.mark.parametrize("field", ["publication_sources", "eng11_proposal"])
