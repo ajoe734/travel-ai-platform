@@ -13,7 +13,8 @@ from services.insights.service import InsightService
 AT = "2026-01-01T10:00:00Z"
 OTA = Source("t", "shop", "ota", "v1", AT, "Asia/Taipei", "order")
 PMS = replace(OTA, ref="pms", version="v2")
-SALE = Order("a", AT, "TWD", 1200, 200, {"commission": 100, "service": 300}, "verified-1")
+SALE = Order("a", AT, "TWD", 1200, 200, {"commission": 100, "service": 300}, "verified-1",
+             currency_scale_ref="twd-v1")
 
 
 def query(*sources, **options):
@@ -39,7 +40,8 @@ class ImprovementTests(unittest.TestCase):
                          [("ota", "v1"), ("pms", "v2")])
 
     def test_missing_cost_keeps_known_components(self):
-        other = Order("b", AT, "TWD", 500, 0, {"commission": 50, "service": None})
+        other = Order("b", AT, "TWD", 500, 0, {"commission": 50, "service": None},
+                      currency_scale_ref="twd-v1")
         results = query(replace(OTA, rows=(SALE, other)))
         profit = metric(results, "known_cost_contribution")
         # 1200 - 200 + 500 - (100 + 300 + 50) = 1050
@@ -80,7 +82,7 @@ class ImprovementTests(unittest.TestCase):
         # 台北 1/1 零時包含，1/2 零時排除。UTC 對同兩筆的取捨相反。
         first = replace(SALE, at="2025-12-31T16:00:00Z")
         last = replace(SALE, id="b", verified_order_id="2", at="2026-01-01T16:00:00Z", refund=0)
-        usd = replace(SALE, id="c", verified_order_id="3", currency="USD", revenue=700)
+        usd = replace(SALE, id="c", verified_order_id="3", currency="USD", currency_scale_ref="usd-v1", revenue=700)
         results = query(replace(OTA, rows=(first, last, usd)),
                         replace(PMS, timezone="UTC", rows=(first, last)))
         self.assertEqual([(r["period_start"], r["numerator"]["currency"], r["numerator"]["value"])
@@ -163,3 +165,6 @@ class ImprovementTests(unittest.TestCase):
         self.assertEqual(len(baseline), 4)
         self.assertEqual(baseline, hashes(shuffled))
         self.assertNotEqual(baseline, hashes((ota, replace(pms, version="v3"), cases, work)))
+        scaled = replace(SALE, currency_scale_ref="twd-v2")
+        self.assertNotEqual(hashes((replace(OTA, rows=(SALE,)),)),
+                            hashes((replace(OTA, rows=(scaled,)),)))

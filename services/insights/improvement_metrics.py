@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import Iterable, Literal
 from zoneinfo import ZoneInfo
@@ -22,6 +22,7 @@ class Order:
     id: str
     at: str
     currency: str
+    currency_scale_ref: str = field(kw_only=True)
     revenue: int
     refund: int
     costs: dict[str, int | None]
@@ -71,6 +72,8 @@ def _validate(row):
         if row.verified_order_id is not None:
             _require_text(row.verified_order_id)
         _require_text(row.currency, *row.costs)
+        if not isinstance(row.currency_scale_ref, str) or not row.currency_scale_ref.strip():
+            raise ValueError("missing currency_scale_ref: verify source snapshot")
         amounts = [row.revenue, row.refund, *(v for v in row.costs.values() if v is not None)]
         if any(type(v) is not int or v < 0 for v in amounts):
             raise ValueError("expected nonnegative integer minor units")
@@ -111,6 +114,8 @@ def _unique_rows(sources, start, end):
             if isinstance(row, Order):
                 if parse_timestamp(previous.at) != instant:
                     raise ValueError("conflicting order timestamp")
+                if row.currency_scale_ref != previous.currency_scale_ref:
+                    raise ValueError("conflicting order currency_scale_ref: verify source snapshots")
                 if (row.currency, row.revenue, row.refund) != (
                         previous.currency, previous.revenue, previous.refund):
                     raise ValueError("conflicting order amounts")
@@ -142,17 +147,20 @@ def _measures(kind, rows):
         yield ("Customer", "resolution_rate", "cases_with_known_resolution", len(known),
                len(known), {"value": sum(known) if known else None}, {"total_cases": len(rows)})
     else:
-        by_currency = defaultdict(list)
+        by_unit = defaultdict(list)
         for order in rows:
-            by_currency[order.currency].append(order)
-        for currency in sorted(by_currency) or [None]:
-            orders = by_currency[currency]
+            by_unit[order.currency, order.currency_scale_ref].append(order)
+        for currency, scale in sorted(by_unit) or [(None, None)]:
+            orders = by_unit[currency, scale]
             count = len(orders)
             links = {"unlinked_orders": sum(o.verified_order_id is None for o in orders)}
-            revenue = sum(o.revenue - o.refund for o in orders)
-            unit = {"currency": currency, "unit": "minor"}
+            gross = sum(o.revenue for o in orders)
+            refunds = sum(o.refund for o in orders)
+            revenue = gross - refunds
+            unit = {"currency": currency, "currency_scale_ref": scale, "unit": "minor"}
             yield ("Revenue", "refund_adjusted_revenue", "orders", count, count,
-                   {"value": revenue if count else None, **unit}, links)
+                   {"value": revenue if count else None, "revenue": gross if count else None,
+                    "refund": refunds if count else None, **unit}, links)
             missing = Counter()
             known = []
             for order in orders:
@@ -223,6 +231,7 @@ def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, mini
     kind, zone = group[0].kind, group[0].timezone
     evidence = [{"ref": s.ref, "version": s.version, "updated_at": s.updated_at,
                  "status": s.status, "promotion": s.promotion} for s in group]
+    version = "v2" if kind == "order" else "v1"
     for axis, metric, unit, count, covered, numerator, details in _measures(kind, rows):
         population = details.get("total_cases", count)
         partial = (covered < population or details.get("minutes_covered", count) < count
@@ -240,8 +249,9 @@ def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, mini
             "promotion": any(s.promotion for s in group), "causality": "not_established",
         }
         yield {
-            "tenant_id": tenant_id, "case_id": case_id, "query_version": "improvement-v1",
-            "case_dedupe_version": "store-verified-order-work-case-v1", "metric_key": metric,
+            "tenant_id": tenant_id, "case_id": case_id, "query_version": f"improvement-{version}",
+            "case_dedupe_version": f"store-verified-order-work-case-{version}",
+            "metric_key": metric,
             "period_start": lower.isoformat(), "period_end": upper.isoformat(),
             "numerator": numerator, "denominator": {"value": count, "unit": unit},
             "coverage": coverage, "evidence_refs": evidence,
