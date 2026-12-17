@@ -100,7 +100,7 @@ class ReplyAccess:
             return True
         traveler_id, order_id = order
         view = self.resolver.confirmed_view(subject, output.case_id, lambda: self.allows(output))
-        return view is not None and view.traveler_id == traveler_id and order_id in view.order_ids
+        return view is not None and view.traveler_id == traveler_id and view.allows_order(order_id)
 
 
 def prepare_reply(
@@ -119,7 +119,7 @@ def prepare_reply(
         text = _COMPLAINT[locale]
     elif purpose == "ORDER_TERMS" and type(order_id) is str and order_id.strip():
         view = access.resolver.current_view(subject, output.case_id)
-        if view is None or order_id not in view.order_ids:
+        if view is None or not view.allows_order(order_id):
             return None
         scope = (subject.tenant_id, output.case_id, view.traveler_id, order_id)
         terms = read_terms(*scope)
