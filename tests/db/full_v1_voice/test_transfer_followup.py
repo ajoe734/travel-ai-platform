@@ -118,3 +118,20 @@ def test_connected_cannot_acquire_failure_work(conn, tenant_a, active):
         owner = case_repository.get_case(conn, tenant_id=tenant_a, case_id=case["id"])
         assert owner["owner_revision"] == case["owner_revision"] + 1
         assert owner["current_owner"]["actor_kind"] == "HUMAN_MERCHANT"
+
+
+def test_failed_lookup_rolls_back_transition_and_retry_does_not_use_ringing_ref(conn, tenant_a, active):
+    voice, scope, _ = active
+
+    def unavailable(*args):
+        raise LookupError("grant store unavailable")
+
+    with db.tenant_transaction(conn, tenant_a):
+        key = dict(tenant_id=tenant_a, transfer_id=voice.request_transfer(conn, **scope, destination_ref="desk"))
+        voice.apply_transfer_result(conn, **key, status="RINGING", provider_result_ref="ringing-only")
+        with pytest.raises(LookupError):
+            VoiceService(contact_grant_lookup=unavailable).apply_transfer_result(conn, **key, status="FAILED")
+        assert voice_repository.get_session(conn, **scope)["status"] == "TRANSFERRING"
+        assert voice_repository.get_transfer_followup(conn, **key) is None
+        assert voice.apply_transfer_result(conn, **key, status="FAILED")["provider_result_ref"] is None
+        assert voice_repository.get_transfer_followup(conn, **key)["provider_result_ref"] is None
