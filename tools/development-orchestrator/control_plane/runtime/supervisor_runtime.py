@@ -2618,13 +2618,14 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             changed = True
             continue
 
-        if (request.metadata.get("task") or {}).get("owner_verification"):
+        delivered_task = (event.get("metadata") or {}).get("task") or {}
+        if delivered_task.get("owner_verification"):
             # seen_event_keys 會輪替。保留當代已送達的 HEAD，暫停或送達失敗不消耗。
             receipts = state.setdefault("ready_dispatcher", {}).setdefault("owner_verifications", {})
-            generation = request.metadata["task"]["candidate_generation"]
-            receipt = receipts.get(request.task_id, {})
+            generation = delivered_task["candidate_generation"]
+            receipt = receipts.get(event["task_id"], {})
             if receipt.get("generation") != generation:
-                receipt = receipts[request.task_id] = {"generation": generation, "keys": []}
+                receipt = receipts[event["task_id"]] = {"generation": generation, "keys": []}
             receipt["keys"].append(event["event_key"])
         worker_run_id = outcome or event_id
         record["attempt_count"] = next_attempt
