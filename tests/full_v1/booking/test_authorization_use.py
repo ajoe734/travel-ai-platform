@@ -73,3 +73,23 @@ def test_dispatch_rejects_wrong_booking_root(monkeypatch, stage, field, value):
         execution.claim_new_task_for_dispatch.assert_not_called()
     execution.record_attempt.assert_not_called()
     connector.create_booking.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["missing", "owner", "quote"])
+def test_dispatch_requires_current_booking_resources(monkeypatch, fault):
+    from services.fulfillment.errors import WorkPhaseMismatchError
+    from tests.full_v1.booking.quote_revision_cases import SENT_AT
+
+    svc, conn, connector, execution, task, record = approve(make_pending_booking(monkeypatch), monkeypatch)
+    quote = record["approved_payload"]["quote"]
+    if fault == "quote":
+        quote = dict(quote, currency="USD")
+    conn.execute.return_value.fetchall.return_value = [] if fault == "missing" else [
+        (1 if fault == "owner" else 0, quote, task["request_snapshot"]["quote_hash"])
+    ]
+    execution.claim_new_task_for_dispatch.return_value = dict(task, status="EXECUTING", lease_fence_token=1)
+    with pytest.raises(WorkPhaseMismatchError, match="booking resources"):
+        svc.dispatch_booking(conn, tenant_id=TENANT, task_id=task["id"], holder="worker",
+                             now=SENT_AT, simulate_crash_after_external=True)
+    execution.record_attempt.assert_not_called()
+    connector.create_booking.assert_not_called()
