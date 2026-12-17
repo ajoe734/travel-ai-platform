@@ -8,6 +8,7 @@ from uuid import UUID
 
 from connectors.idempotency import request_hash
 from connectors.types import Succeeded
+from services.authorization.canonical_json import encode_canonical
 from services.authorization.temporal import parse_timestamp
 
 
@@ -168,6 +169,25 @@ class QuoteCatalog:
             raise
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
             raise Unavailable("missing or invalid source data") from exc
+
+    def matches_snapshot(self, tenant, snapshot, party, now, decision_expiry):
+        """先驗證當次投影，再比對執行內容。原始讀值及批准快照均不改寫。"""
+        current = self.quote(tenant, snapshot["product_id"], party, now, decision_expiry)
+        sources = ("price_source", "inventory_source")
+
+        def execution_content(quote):
+            content = quote.copy()
+            for key in sources:
+                content[key] = {k: v for k, v in quote[key].items() if k != "observed_at"}
+            return encode_canonical(content)
+
+        try:
+            for key in sources:
+                _check(parse_timestamp(snapshot[key]["observed_at"]) <=
+                       parse_timestamp(current[key]["observed_at"]), "observation predates snapshot")
+            return execution_content(current) == execution_content(snapshot)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise Unavailable("invalid quote evidence") from exc
 
     def _quote(self, tenant, product_id, party, now, decision_expiry):
         _number(party)
