@@ -3,7 +3,10 @@
 以新 PublicationService 重播合成排程事件。正式排程、跨程序 PG 復原、來源與
 授權變動整合留給 FV1-PUBLISH。對照 tests/db/test_publication_workflow.py。
 """
+from contextlib import nullcontext
 from dataclasses import replace
+from datetime import datetime, timedelta
+from uuid import uuid4
 from unittest.mock import Mock, create_autospec
 
 import pytest
@@ -22,6 +25,10 @@ from tests.full_v1.publication.channel_resume_cases import (
 
 @pytest.fixture
 def repo(monkeypatch):
+    return make_repo(monkeypatch)
+
+
+def make_repo(monkeypatch):
     boundary = create_autospec(publication_repository)
     monkeypatch.setattr(service, "publications", boundary)
     boundary.create_publication.return_value = {"revision": 1}
@@ -42,6 +49,59 @@ def repo(monkeypatch):
     monkeypatch.setattr(approval_repository, "get_approval_record", Mock(return_value=approval))
     monkeypatch.setattr(approval_repository, "approval_is_effective", Mock(return_value=True))
     return boundary
+
+
+def bound_channels(monkeypatch, boundary):
+    from db.repository import full_v1, insight_repository
+    from services.organization.context import ExecutionContext
+    from services.organization.effective_scope import Principal, Scope
+    from services.publication.draft_guard import capture_sources
+
+    at = datetime.fromisoformat(NOW)
+    conn = Mock()
+    ctx = ExecutionContext(conn, Scope(Principal(TENANT, "org", "actor"), 1, frozenset({TENANT})), "MANAGER")
+    keys = {channel: str(uuid4()) for channel in CHANNELS}
+
+    def execute(sql, params=()):
+        result = Mock()
+        result.fetchone.return_value = (at,) if "clock_timestamp()" in sql else (True,)
+        if "FROM context_fact" in sql:
+            channel = params[4]
+            result.fetchall.return_value = [(keys[channel], 1, "1", "line", at, "guest_terms",
+                "WEB", "account", "origin", "ref", "tour", channel, "description",
+                "導覽", "導覽", at - timedelta(days=1), at + timedelta(days=1), None)]
+        return result
+
+    conn.execute.side_effect = execute
+    monkeypatch.setattr(full_v1, "current_source", lambda conn, key, purpose: dict(
+        tenant_id=TENANT, id=key, revision=1, purpose=purpose, source_revision="1", fragment_ref="line"))
+    work, pid = str(uuid4()), str(uuid4())
+    proposal = dict(tenant_id=TENANT, id=pid, work_id=work, revision=2, status="AWAITING_APPROVAL",
+                    content_diff={"title": "海岸導覽"}, required_material=[])
+    monkeypatch.setattr(insight_repository, "get_proposal", Mock(return_value=proposal))
+    monkeypatch.setattr(insight_repository, "usable_asset_uses", Mock(return_value=[]))
+    monkeypatch.setattr(approval_repository, "get_decision_request", Mock(return_value={"work_id": work}))
+    row = boundary.get_service_version.return_value
+    row["tenant_id"] = TENANT
+    row["content"].update(publication_sources=capture_sources(ctx, service_id="tour", work_id=work,
+        channels={channel: ["description"] for channel in CHANNELS}),
+        eng11_proposal=dict(proposal_id=pid, proposal_revision=2, asset_uses=[]))
+    approval = approval_repository.get_approval_record.return_value
+    approval.update(decision_id="decision", reviewed_revision=1,
+                    payload_hash=canonical_json.payload_hash(approval["approved_payload"]))
+    return ctx, proposal
+
+
+@pytest.fixture
+def authorized(repo, monkeypatch):
+    return bound_channels(monkeypatch, repo)
+
+
+def dispatch_checked(repo, svc, **kwargs):
+    repo.get_publication_service_version.return_value = repo.claim_publication_dispatch.return_value
+    session = Mock()
+    session.command.return_value = nullcontext(svc.context)
+    return svc.dispatch_publication(session=session, scope=svc.context.scope, **kwargs)
 
 
 def connector_for(ota=None, **changes):
@@ -87,20 +147,22 @@ def io_counts(ota):
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=list(SCENARIOS))
-def test_five_channels_after_restart(repo, scenario):
+def test_five_channels_after_restart(repo, scenario, authorized):
+    ctx, proposal = authorized
     cases = SCENARIOS[scenario]
-    svc = PublicationService()
+    svc = PublicationService(ctx)
     adapters = {name: connector_for() for name in CHANNELS}
     if cases["ota-4"] == READ_ONLY:
         adapters["ota-4"] = connector_for(support=SupportLevel.UNSUPPORTED)
         adapters["ota-4"].ensure_capability("publication.read", SideEffect.READ)
     repo.observe_publication.side_effect = lambda conn, **values: values
     intents, blocked = svc.prepare_publications(
-        None, tenant_id=TENANT, service_version_id="tour-v2", service_version=2,
+        ctx.conn, tenant_id=TENANT, service_version_id="tour-v2", service_version=2,
         targets=list(TARGETS), now=NOW,
         connectors={(t["channel"], t["connector_account_id"], t["environment"]): adapters[t["channel"]]
                     for t in TARGETS},
     )
+    proposal.update(status="APPROVED", revision=3)
     by_name = {i.channel: i for i in intents}
     assert len(intents) + len(blocked) == 5
     assert set(by_name) == {name for name in CHANNELS if cases[name] != READ_ONLY}
@@ -120,13 +182,13 @@ def test_five_channels_after_restart(repo, scenario):
         repo.get_publication_service_version.return_value = row
         claimed = dict(row, status="DISPATCHING", revision=2)
         repo.claim_publication_dispatch.return_value = claimed
-        dispatch = svc.claim_dispatch(None, tenant_id=TENANT, intent=intent, connector=ota, now=NOW)
+        dispatch = svc.claim_dispatch(ctx.conn, tenant_id=TENANT, intent=intent, connector=ota, now=NOW)
         if case == TRANSIENT:
             # 供應商收到第一次呼叫，但確認尚未套用，未建立外部 submission。
             ota.submit_publication.side_effect = [Failed(
                 "BUSY", "稍後重試", True, SideEffectDisposition.NOT_APPLIED, ("ota:busy",), NOW,
             )]
-        result = svc.dispatch_publication(
+        result = dispatch_checked(repo, svc,
             tenant_id=TENANT, intent=dispatch, connector=ota, now=NOW, simulate_response_lost=case == LOST,
         )
         ota.submit_publication.assert_called_once_with(
@@ -141,7 +203,7 @@ def test_five_channels_after_restart(repo, scenario):
         rows[name] = saved
 
     # 保留供應商與分項快照，清除呼叫計數。只重播指定事件，不實作排程器。
-    resumed = PublicationService()
+    resumed = PublicationService(ctx)
     for name, case in cases.items():
         ota = adapters[name]
         ota.reset_mock(side_effect=True)
@@ -151,7 +213,7 @@ def test_five_channels_after_restart(repo, scenario):
             row = rows[name]
             repo.get_publication_service_version.return_value = row
             with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
-                resumed.claim_dispatch(None, tenant_id=TENANT, connector=ota, now=NOW,
+                resumed.claim_dispatch(ctx.conn, tenant_id=TENANT, connector=ota, now=NOW,
                                        intent=replace(by_name[name], expected_revision=row["revision"]))
             if case == TRANSIENT:
                 row = retry(repo, resumed, row, ota)
@@ -162,20 +224,21 @@ def test_five_channels_after_restart(repo, scenario):
 
 
 def retry(repo, svc, row, ota):
+    ctx = svc.context
     reopened = dict(row, status="NOT_STARTED", revision=row["revision"] + 1)
     repo.retry_failed_publication.return_value = reopened
     repo.get_publication_service_version.return_value = reopened
     claimed = dict(reopened, status="DISPATCHING", revision=reopened["revision"] + 1)
     repo.claim_publication_dispatch.return_value = claimed
     intent = svc.retry_failed_publication(
-        None, tenant_id=TENANT, publication_id=row["id"], expected_revision=row["revision"],
+        ctx.conn, tenant_id=TENANT, publication_id=row["id"], expected_revision=row["revision"],
         connector=ota, now=NOW,
     )
     repo.retry_failed_publication.assert_called_once_with(
-        None, tenant_id=TENANT, publication_id=row["id"], expected_revision=row["revision"],
+        ctx.conn, tenant_id=TENANT, publication_id=row["id"], expected_revision=row["revision"],
     )
     assert intent.business_key == row["business_key"]
-    result = svc.dispatch_publication(tenant_id=TENANT, intent=intent, connector=ota, now=NOW)
+    result = dispatch_checked(repo, svc, tenant_id=TENANT, intent=intent, connector=ota, now=NOW)
     ota.submit_publication.assert_called_once_with(
         TENANT, row["business_key"], row["channel"], "2", NOW, simulate_response_lost=False,
     )
@@ -183,7 +246,9 @@ def retry(repo, svc, row, ota):
 
 
 @pytest.mark.parametrize("gate", GATES)
-def test_restricted_retry_then_authorized_snapshot(repo, gate):
+def test_restricted_retry_then_authorized_snapshot(repo, gate, authorized):
+    ctx, proposal = authorized
+    proposal.update(status="APPROVED", revision=3)
     changes = GATES[gate].copy()
     enabled = changes.pop("publication_enabled", True)
     repo.get_channel_access.return_value = {"publication_enabled": enabled}
@@ -194,9 +259,9 @@ def test_restricted_retry_then_authorized_snapshot(repo, gate):
     reopened = dict(row, status="NOT_STARTED", revision=4)
     repo.retry_failed_publication.return_value = reopened
     repo.get_publication_service_version.return_value = reopened
-    svc = PublicationService()
+    svc = PublicationService(ctx)
     assert svc.retry_failed_publication(
-        None, tenant_id=TENANT, publication_id=row["id"], expected_revision=3,
+        ctx.conn, tenant_id=TENANT, publication_id=row["id"], expected_revision=3,
         connector=restricted, now=NOW,
     ) is None
     repo.claim_publication_dispatch.assert_not_called()
@@ -210,8 +275,8 @@ def test_restricted_retry_then_authorized_snapshot(repo, gate):
     repo.claim_publication_dispatch.return_value = dict(reopened, status="DISPATCHING", revision=7)
     active = connector_for()
     intent = DispatchIntent("p3", "ota-3", "account-ota-3", "MOCK", row["business_key"], 2, 6)
-    claimed = svc.claim_dispatch(None, tenant_id=TENANT, intent=intent, connector=active, now=NOW)
-    svc.dispatch_publication(tenant_id=TENANT, intent=claimed, connector=active, now=NOW)
+    claimed = svc.claim_dispatch(ctx.conn, tenant_id=TENANT, intent=intent, connector=active, now=NOW)
+    dispatch_checked(repo, svc, tenant_id=TENANT, intent=claimed, connector=active, now=NOW)
     active.submit_publication.assert_called_once_with(
         TENANT, row["business_key"], "ota-3", "2", NOW, simulate_response_lost=False,
     )
