@@ -121,3 +121,23 @@ def test_restore_rehearse_selectively_enable_pause(stores):
         assert ctx.conn.execute("""SELECT action FROM onboarding_revision
             WHERE tenant_id=%s AND revision IN (8,9) ORDER BY revision""",
             (ctx.tenant,)).fetchall() == [("REHEARSE",), ("ENABLE",)]
+
+
+def test_source_retries_keep_known_settings_and_distinct_next_steps(stores):
+    session, a, _ = stores
+    scope = session.switch(a["store"])
+    service = Onboarding({})
+    with session.command(scope) as ctx:
+        service.change(ctx, "OTA", 0, "START", services=["lodging"], work=["check_in", "quiet_hours"])
+        for rev, state in enumerate((ReadState.READING, ReadState.READ_FAILED,
+                                     ReadState.MISSING_AUTHORIZATION, ReadState.PARTIAL), 1):
+            source = Source(Scope(ctx.tenant, ctx.tenant), str(rev), "v1",
+                            "2026-01-01T00:00:00Z", "OTA", state, fields=("check_in",))
+            service.change(ctx, "OTA", rev, "SOURCE", source=source)
+            if rev < 4:
+                assert "check_in" in service.resume(ctx, "OTA")["missing"]
+    with session.command(scope) as ctx:
+        view = service.resume(ctx, "OTA")
+        assert view["missing"] == ["quiet_hours"]
+        assert [s["next_step"] for s in view["sources"]] == ["WAIT", "RETRY", "AUTHORIZE", "RETRY_MISSING"]
+        assert view["milestones"]["DIFFERENCES"]["completed"] == ["check_in"]

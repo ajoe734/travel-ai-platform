@@ -56,7 +56,9 @@ def _answers(ctx, progress, questions, now):
                         wanted.add((field, service, predicate))
                 if "faq" in progress.work:
                     wanted.add(("faq", service, predicate))
-                elif "agency" in progress.services and predicate in ("seller", "fulfiller", "collector", "issuer", "notifier"):
+                elif ("agency" in progress.services
+                      and predicate in ("seller", "fulfiller", "collector", "issuer", "notifier")
+                      and not any(predicates.get(f) == predicate for f in progress.work)):
                     wanted.add(("relationship", service, predicate))
     rows = []
     for field, service, predicate in sorted(wanted):
@@ -96,10 +98,15 @@ def _view(ctx, progress, data, connectors, authority):
     answers = _answers(ctx, progress, data["questions"], now)
     operations = {}
     missing = []
+    known = set(dict(progress.confirmations))
+    # 店家設定可由已讀取的欄位帶入。對客內容始終以當次 lookup 的結果為準。
+    for source in progress.sources:
+        if source.state in (ReadState.READ, ReadState.PARTIAL):
+            known.update(set(source.fields) - {"faq", "collection", "fulfillment", "notification", "transfer", "meeting"})
     for field in progress.work:
         if field not in OPERATIONS:
             related = [a for a in answers if a["field"] == field]
-            if not any(a["state"] == "CONFIRMED" for a in related) and field not in dict(progress.confirmations):
+            if not related and field not in known:
                 missing.append(field)
             continue
         ref = progress.operation_source(field)
@@ -122,17 +129,21 @@ def _view(ctx, progress, data, connectors, authority):
     ready = [k for k, v in operations.items() if v["state"] == "READY"]
     active = [k for k, v in operations.items() if v["state"] == "ACTIVE_SIMULATION"]
     differences = [a for a in answers if a["state"] in ("CLARIFY", "MISSING")]
+    understood = [f for f in progress.work if f not in OPERATIONS and f not in missing
+                  and not any(a["field"] == f for a in differences)]
+    cited = {c["ref"] for a in answers for c in a["sources"]}
     steps = {
         Milestone.SCOPE: (list(progress.work), []),
-        Milestone.SOURCES: ([s.ref for s in progress.sources if s.state == ReadState.READ],
+        Milestone.SOURCES: (sorted(cited | {s.ref for s in progress.sources if s.state == ReadState.READ}),
                             [s.ref for s in progress.sources if s.state != ReadState.READ]),
-        Milestone.DIFFERENCES: (list(dict(progress.confirmations)), missing + list(progress.conflicts)
+        Milestone.DIFFERENCES: (understood, missing + list(progress.conflicts)
                                 + [(a["service"], a["predicate"]) for a in differences]),
         Milestone.POLICY: ([k for k, v in operations.items() if v["policy"]],
                            [k for k, v in operations.items() if not v["policy"]]),
         Milestone.REHEARSAL: (active, [k for k, v in operations.items() if v["gaps"]]),
     }
-    return dict(scope=asdict(progress.scope), services=progress.services, work=progress.work,
+    return dict(scope=asdict(progress.scope), organization=ctx.scope.principal.org_id,
+                services=progress.services, work=progress.work,
                 channel=progress.applies_to, milestone=progress.milestone, sources=sources,
                 answers=answers, missing=missing, conflicts=progress.conflicts, operations=operations,
                 confirmations=dict(progress.confirmations), rehearsals=progress.rehearsals,
