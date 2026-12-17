@@ -608,20 +608,20 @@ def _prepare_publication_draft(ctx, case_id, work_id, service_id, targets):
     title = "合歡山日出團"
     sources.record(ctx, ref, source_id=key, expected_revision=0, fragment_ref="brief:1",
                    confirmed=True, kind="MERCHANT", facts=[
-                       Fact(service_id, channel, "title", title, title, now, until) for channel, _ in targets
+                       Fact(service_id, channel, "description", title, title, now, until) for channel, _ in targets
                    ])
     consent(ctx, key, "guest_terms", revision=1, evidence_ref="synthetic:brief", allowed_until=until,
             retain_until=until, retention_basis="BUSINESS", allow_derivation=True)
     insights = InsightService()
     proposal = insights.propose_change(
         conn, tenant_id=ctx.tenant, case_id=case_id, work_id=work_id, insight_id=None,
-        evidence_refs=[{"ref": key}], hypothesis_refs=[], content_diff={"title": title},
+        evidence_refs=[{"ref": key}], hypothesis_refs=[], content_diff={"description": title},
         cost_impact={"labor": "0"}, shared_resource_impact={"guide": "unchanged"}, required_material=[],
     )
     content = insights.approve_proposal_for_service_version(
         conn, tenant_id=ctx.tenant, proposal_id=proposal["id"], expected_revision=proposal["revision"],
         now=now.isoformat(), base_content={}, ctx=ctx, service_id=service_id,
-        channels={channel: ["title"] for channel, _ in targets},
+        channels={channel: ["description"] for channel, _ in targets},
     )
     approval = _create_publication_approval(
         conn, tenant_id=ctx.tenant, work_id=work_id, service_id=service_id, version=1, content=content,
