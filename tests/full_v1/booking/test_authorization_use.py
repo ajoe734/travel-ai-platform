@@ -132,3 +132,32 @@ def test_dispatch_rejects_replaced_customer(monkeypatch):
                              now=SENT_AT, simulate_crash_after_external=True)
     execution.record_attempt.assert_not_called()
     connector.create_booking.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["extra_parameter", "version", "condition", "claim_version", "claim_condition", "scope"])
+def test_dispatch_rejects_unapproved_booking_content(monkeypatch, fault):
+    from connectors.idempotency import request_hash
+    from services.fulfillment.errors import WorkPhaseMismatchError
+    from tests.full_v1.booking.quote_revision_cases import SENT_AT
+
+    svc, conn, connector, execution, task, record = approve(make_pending_booking(monkeypatch), monkeypatch)
+    claimed = dict(task, status="EXECUTING", lease_fence_token=1)
+    changed = claimed if fault.startswith("claim_") else task
+    if fault == "extra_parameter":
+        changed["request_snapshot"] = dict(task["request_snapshot"], currency="USD")
+        changed["request_hash"] = request_hash(changed["request_snapshot"])
+        claimed.update(request_snapshot=changed["request_snapshot"], request_hash=changed["request_hash"])
+    elif fault == "scope":
+        record["scope_manifest"][0]["account"] = "another-account"
+    elif fault.endswith("version"):
+        changed["postcondition_version"] = "booking-v2"
+    else:
+        changed["postcondition"] = {"booking_confirmed_with_evidence": False}
+    execution.claim_new_task_for_dispatch.return_value = claimed
+    with pytest.raises(WorkPhaseMismatchError, match="booking"):
+        svc.dispatch_booking(conn, tenant_id=TENANT, task_id=task["id"], holder="worker",
+                             now=SENT_AT, simulate_crash_after_external=True)
+    if not fault.startswith("claim_"):
+        execution.claim_new_task_for_dispatch.assert_not_called()
+    execution.record_attempt.assert_not_called()
+    connector.create_booking.assert_not_called()
