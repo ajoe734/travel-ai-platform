@@ -81,3 +81,43 @@ class ReconciliationTest(unittest.TestCase):
                 reconcile([SALE, dict(SALE, **change)], [])
         with self.assertRaises(ValueError):
             reconcile([], [ACTUAL, dict(ACTUAL, provider_usage_ref="changed")])
+
+    def test_reversal_boundaries(self):
+        second = dict(REFUND, id="next", business_key="next", refund_id="second", amount_minor_units=-60)
+        group = reconcile([second, SALE, REFUND], [])["a"]["groups"][TWD]
+        self.assertEqual(group["CHANNEL_COMMISSION"]["amount_minor_units"], 0)
+        for change in (dict(amount_minor_units=-61), dict(refund_id="refund"), dict(refund_id=None),
+                       dict(tenant_id="b"), dict(currency="USD"), dict(currency_scale_ref="v2"),
+                       dict(order_id="other"), dict(entry_kind="GMV"), dict(reversal_of="adjust"),
+                       dict(amount_minor_units=60), dict(reversal_of="absent")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                reconcile([SALE, REFUND, dict(second, **change)], [])
+
+    def test_invalid_finalization(self):
+        for change in (dict(tenant_id="b"), dict(case_id="other"), dict(order_id="other"),
+                       dict(cost_kind="VOICE"), dict(cost_status="ESTIMATED"), dict(quantity=3),
+                       dict(business_key="unrelated"), dict(supersedes_cost_id="absent")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                reconcile([], [MISSING, dict(FINAL, **change)])
+        with self.assertRaises(ValueError):
+            reconcile([], [dict(MISSING, provider_usage_ref="different"), FINAL])
+        with self.assertRaises(ValueError):
+            reconcile([], [ACTUAL, dict(ACTUAL, id="other", business_key="other")])
+
+    def test_estimate_unknown_and_actual_zero(self):
+        estimate = dict(ACTUAL, cost_status="ESTIMATED")
+        group = reconcile([], [estimate])["a"]["groups"][TWD]
+        self.assertIsNone(group["AI_COST"]["amount_minor_units"])
+        self.assertEqual(group["AI_COST_ESTIMATED"]["amount_minor_units"], 3)
+        report = reconcile([], [dict(ACTUAL, amount_minor_units=0), dict(MISSING, cost_kind="HUMAN")])
+        self.assertEqual(report["a"]["groups"][TWD]["AI_COST"]["amount_minor_units"], 0)
+        self.assertEqual(report["a"]["missing_count"], 1)
+        self.assertEqual(reconcile([], []), {})
+
+    def test_invalid_money(self):
+        for change in (dict(amount_minor_units=True), dict(currency_scale_ref=""),
+                       dict(currency="usd"), dict(amount_minor_units=None), dict(amount_minor_units=-1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                reconcile([], [dict(ACTUAL, **change)])
+        with self.assertRaises(ValueError):
+            reconcile([], [dict(MISSING, amount_minor_units=0)])
