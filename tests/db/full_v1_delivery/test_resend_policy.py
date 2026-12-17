@@ -4,6 +4,7 @@ from uuid import uuid4
 import pytest
 
 from db.repository import db, outbox_inbox_repository as box
+from services.delivery.reminder_events import append_reminder_event
 from services.delivery.resend_policy import _stream_id
 from test_receipt_replay import NOW, SOURCE, _counts, _notification, _receipt, _replay, setup
 
@@ -59,23 +60,33 @@ def test_reconnect_and_tenant_isolation(setup, tenant_b, app_database_url):
 
 
 @pytest.mark.parametrize("change", ["INVALID", "CANCELLED", "RESCHEDULED"])
-def test_obsolete_reminder(setup, change):
+def test_obsolete_reminder(setup, change, app_database_url):
     conn, tenant, work = setup
     route = dict(ROUTE, kind="REMINDER", slot="pre-trip", revision=1)
     n, (attempt,) = _notification(conn, tenant, work, route=route)
     grant(conn, tenant)
     append(conn, tenant, "channel", ("contact",), "ACTIVE", BINDING)
-    key = ("booking-1", "pre-trip")
-    old = dict(transaction_id=key[0], purpose=key[1], notification_id=n, due_at=NOW)
-    append(conn, tenant, "reminder", key, "SCHEDULED", old)
+    scope = dict(tenant_id=tenant, transaction_id="booking-1", purpose="pre-trip")
+    old = dict(**scope, notification_id=n, due_at=NOW, resource_revision=1, event_type="SCHEDULED")
+    with db.tenant_transaction(conn, tenant):
+        first = append_reminder_event(conn, **old)
     assert _replay(conn, tenant, n).resend.action == "RECONCILE"
     _receipt(conn, tenant, n, attempt, "FAILED")
     assert _replay(conn, tenant, n).resend.target.notification_id == n
     if change == "INVALID":
-        append(conn, tenant, "channel", ("contact",), change, BINDING, 2, 2)
+        changed = append(conn, tenant, "channel", ("contact",), change, BINDING, 2, 2)
     else:
-        append(conn, tenant, "reminder", key, change, dict(old, notification_id=str(uuid4())), 2, 2)
-        append(conn, tenant, "reminder", key, "SCHEDULED", old, 3, 1)
-    result = _replay(conn, tenant, n)
-    assert result.resend.target is None and result.resend.action == "REVIEW_ALTERNATIVE"
-    assert not result.state.requirement_met and result == _replay(conn, tenant, n)
+        target, due = n, None
+        if change == "RESCHEDULED":
+            target, _ = _notification(conn, tenant, work, route=dict(route, revision=2), attempts=0)
+            due = "2026-01-02T00:00:00Z"
+        with db.tenant_transaction(conn, tenant):
+            changed = append_reminder_event(conn, **scope, event_type=change, resource_revision=2,
+                                            notification_id=target, due_at=due)
+    with db.connect(app_database_url) as fresh:
+        with db.tenant_transaction(fresh, tenant):
+            assert append_reminder_event(fresh, **old) == first
+        result = _replay(fresh, tenant, n)
+        assert changed in result.resend.evidence
+        assert result.resend.target is None and result.resend.action == "REVIEW_ALTERNATIVE"
+        assert not result.state.requirement_met and result == _replay(fresh, tenant, n)
