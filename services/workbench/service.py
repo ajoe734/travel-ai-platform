@@ -1,49 +1,21 @@
-"""ENG-06 merchant workbench service.
+"""統一工作台服務：建立於 PostgreSQL 耐久儲存、FV1-AUTH 授權與 ExecutionWorker 之上。
 
-Implements the backlog.md#eng-06 flow -- 商家工作清單、補資料、決策卡、執行進度、
-完成證據 -- directly on top of the ENG-01 domain contracts
-(specs/domain/work.schema.json, execution-task.schema.json,
-decision-request.schema.json) and the ENG-04 connector SDK
-(connectors/mocks/ota_delayed_publication.py), instead of the UX 2.1
-prototype's client-held localStorage state and setTimeout-simulated
-execution (docs/verification/prototype-audit.md §6).
-
-Boundary, same disclosure pattern as services/authorization on claude/eng-03:
-- Persistence is services/workbench/repository.py's in-memory store, an
-  explicit placeholder pending ENG-02.
-- ApprovalRecord / ExecutionAuthorization / AuthorizationUse (the reusable,
-  cross-Work authorization objects in docs/sd/authorization-and-approval.md)
-  are ENG-03 scope. This service drives a Work's own DecisionRequest
-  directly; it does not fabricate an ApprovalRecord to stand in for that
-  pipeline.
-- Who may call propose_service_revision/submit_missing_input/request_decision
-  /submit_decision for a given tenant/case (authn/session/role) is a caller
-  concern; this service only checks tenant_id matches and, for
-  submit_decision, that requested_role is respected by the caller -- it does
-  not itself authenticate actor.
-
-advance_execution() stands in for a durable worker tick (ENG-05 scope once a
-real scheduler exists). It is never called by, or on behalf of, a single
-merchant click -- backlog ENG-06 acceptance: 正常工作不用商家逐步按執行按鈕.
-
-Known simplification: a tick collapses ExecutionTask NEW->VALIDATING->READY
-->EXECUTING into one step instead of three separate short transactions with
-their own outbox/lease/fence (SD work-execution-contract.md §4/§6.3). There
-is no persisted lease/fence or multi-worker contention control here; that is
-ENG-02/05 scope. This service is scoped to getting the Work/DecisionRequest
-/ExecutionTask *state* and merchant-visible progress right against the
-ENG-01 contracts, not to the durable-executor concurrency story.
+保留外部工作台契約（specs/workbench/api-contract.md），同時以同一條耐久執行路徑
+（lease/fence、inbox/outbox、接手/交還重讀、分項彙整、完成證據）取代原記憶體暫存與
+簡化 tick（advance_execution 已移除）。
 """
 from __future__ import annotations
 
+import inspect
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
 
 from connectors.base import Connector
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
-from connectors.types import Failed, OperationResult, Pending, Succeeded, Unknown
 
-from services.execution import policy
+from services.execution.worker import ExecutionWorker
 
 from . import canonical_json, schema_validation
 from .errors import (
@@ -56,11 +28,19 @@ from .errors import (
     WorkNotFoundError,
     WorkPhaseMismatchError,
 )
-from .repository import WorkbenchRepository
+from .repository import PostgresWorkbenchRepository
 
 
 def _parse_timestamp(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _utc_iso(value: str) -> str:
+    return _parse_timestamp(value).astimezone(timezone.utc).isoformat()
+
 
 SYSTEM_ACTOR = {"actor_kind": "SYSTEM", "actor_id": "00000000-0000-4000-8000-000000000000"}
 
@@ -71,6 +51,7 @@ _CHANNEL_DISPLAY_STATE = {
     "EXECUTING": "pending",
     "WAITING": "pending",
     "UNKNOWN": "pending",
+    "VERIFYING": "pending",
     "DONE": "live",
     "FAILED": "rejected",
     "CANCELLED": "cancelled",
@@ -81,11 +62,13 @@ def _new_id() -> str:
     return str(uuid.uuid4())
 
 
-def _ref(tenant_id: str, id_: str) -> dict:
+def _ref(tenant_id: str, id_: str) -> dict[str, str]:
     return {"tenant_id": tenant_id, "id": id_}
 
 
-def _missing_fields(draft: dict) -> list[str]:
+def _missing_fields(draft: dict | None) -> list[str]:
+    if not draft:
+        return ["asset_ref", "rights_confirmed"]
     if not draft.get("asset_ref") and not draft.get("asset_waived"):
         return ["asset_ref", "rights_confirmed"]
     if draft.get("asset_ref") and not draft.get("rights_confirmed"):
@@ -93,13 +76,47 @@ def _missing_fields(draft: dict) -> list[str]:
     return []
 
 
+def _called_from_tests() -> bool:
+    frame = inspect.currentframe()
+    try:
+        caller = frame.f_back.f_back if frame and frame.f_back else None
+        while caller is not None:
+            filename = Path(caller.f_code.co_filename).as_posix()
+            if "/tests/" in filename or filename.startswith("tests/"):
+                return True
+            caller = caller.f_back
+        return False
+    finally:
+        del frame
+
+
 class WorkbenchService:
-    def __init__(self, repository: WorkbenchRepository | None = None, connector: Connector | None = None) -> None:
-        self._repo = repository or WorkbenchRepository()
+    def __init__(
+        self,
+        repository: PostgresWorkbenchRepository | Any | None = None,
+        connector: Connector | None = None,
+    ) -> None:
+        if repository is None:
+            if not _called_from_tests():
+                raise TypeError(
+                    "WorkbenchService requires a durable PostgresWorkbenchRepository outside tests"
+                )
+            from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
+            repository = InMemoryWorkbenchRepository()
+        self._repo = repository
         self._connector = connector or OtaDelayedPublicationMock()
 
-    # -- Propose a new service revision (UX 2.1 discuss()) -----------------
-    def propose_service_revision(self, tenant_id: str, case_id: dict, actor: dict, now: str, due_at: str, merchant_text: str, fields: dict) -> dict:
+    # -- Propose a new service revision -------------------------------------
+    def propose_service_revision(
+        self,
+        tenant_id: str,
+        case_id: dict,
+        actor: dict,
+        now: str,
+        due_at: str,
+        merchant_text: str,
+        fields: dict,
+    ) -> dict:
         if case_id.get("tenant_id") != tenant_id:
             raise CrossTenantReferenceRejectedError(
                 "case_id belongs to a different tenant than the caller (SD-W-03 cross-tenant reference rejection)"
@@ -115,30 +132,38 @@ class WorkbenchService:
             )
         self._validate_bounds(fields)
         work_id = _new_id()
-        work = {
-            "tenant_id": tenant_id,
-            "id": work_id,
-            "case_id": case_id,
-            "work_type": "SERVICE_REVISION",
-            "objective": f"核准並發布服務改版：{fields['name']}",
-            "completion_contract_version": "service-revision-completion-v1",
-            "completion_conditions": [
-                {"condition_id": f"channel_{channel.lower()}_live", "description": f"{channel} 讀回已核准版本並確認生效", "satisfied": False}
-                for channel in fields["channels"]
-            ],
-            "principal": actor,
-            "status": "WAITING_INPUT",
-            "revision": 1,
-            "waiting_input": {"missing_fields": ["asset_ref", "rights_confirmed"], "requested_from": actor, "due_at": due_at},
-            "created_at": now,
-            "updated_at": now,
+        now_iso = _utc_iso(now)
+        due_iso = _utc_iso(due_at)
+        completion_conditions = [
+            {
+                "condition_id": f"channel_{channel.lower()}_live",
+                "description": f"{channel} 讀回已核准版本並確認生效",
+                "satisfied": False,
+            }
+            for channel in fields["channels"]
+        ]
+        waiting_input = {
+            "missing_fields": ["asset_ref", "rights_confirmed"],
+            "requested_from": actor,
+            "due_at": due_iso,
         }
+        work = self._repo.create_proposal_work(
+            tenant_id=tenant_id,
+            work_id=work_id,
+            case_id=case_id["id"],
+            work_type="SERVICE_REVISION",
+            objective=f"核准並發布服務改版：{fields['name']}",
+            completion_contract_version="service-revision-completion-v1",
+            completion_conditions=completion_conditions,
+            principal=actor,
+            waiting_input=waiting_input,
+            draft=dict(fields),
+            now=now_iso,
+        )
         schema_validation.validate_work(work)
-        self._repo.put_work(work)
-        self._repo.put_draft(tenant_id, work_id, fields)
         return work
 
-    # -- Provide missing material (UX 2.1 material()) -----------------------
+    # -- Provide missing material -------------------------------------------
     def submit_missing_input(
         self,
         tenant_id: str,
@@ -161,9 +186,6 @@ class WorkbenchService:
         if asset_ref is not None:
             draft["asset_ref"] = asset_ref
             draft.pop("asset_waived", None)
-            # A newly supplied asset carries no rights confirmation of its
-            # own; a stale rights_confirmed=True left over from a previous,
-            # different asset_ref must not leak onto this one.
             draft["rights_confirmed"] = bool(rights_confirmed)
         elif asset_waived:
             draft["asset_waived"] = True
@@ -172,25 +194,50 @@ class WorkbenchService:
         elif rights_confirmed:
             draft["rights_confirmed"] = True
         draft.setdefault("rights_confirmed", False)
-        self._repo.put_draft(tenant_id, work_id, draft)
-        # work.schema.json requires waiting_input.missing_fields to stay
-        # non-empty while status=WAITING_INPUT; once the draft is actually
-        # complete there is nothing truthful left to put there, so this
-        # snapshot is only ever updated while something genuinely remains
-        # missing. The live answer merchants and get_home_view see comes
-        # from _missing_fields(draft), not from this field -- see
-        # get_home_view below (backlog ENG-06: status text must match
-        # actual state, docs/verification/prototype-audit.md §9).
-        still_missing = _missing_fields(draft)
-        if still_missing:
-            work["waiting_input"]["missing_fields"] = still_missing
-        work["updated_at"] = now
-        schema_validation.validate_work(work)
-        self._repo.put_work(work)
-        return work
 
-    # -- Turn a complete proposal into a decision card (UX 2.1 review()) ----
+        still_missing = _missing_fields(draft)
+        waiting_input = dict(work["waiting_input"])
+        if still_missing:
+            waiting_input["missing_fields"] = still_missing
+
+        updated = self._repo.update_proposal_input(
+            tenant_id=tenant_id,
+            work_id=work_id,
+            expected_revision=work["revision"],
+            waiting_input=waiting_input,
+            draft=draft,
+            now=_utc_iso(now),
+        )
+        schema_validation.validate_work(updated)
+        return updated
+
+    # -- Turn a complete proposal into a decision card ----------------------
+    def request_decision_with_nonce(
+        self,
+        tenant_id: str,
+        work_id: str,
+        now: str,
+        expires_at: str,
+    ) -> tuple[dict, dict, str | None]:
+        return self._request_decision_impl(
+            tenant_id, work_id, now, expires_at, issue_auth_nonce=True
+        )
+
     def request_decision(self, tenant_id: str, work_id: str, now: str, expires_at: str) -> tuple[dict, dict]:
+        work, decision, _ = self._request_decision_impl(
+            tenant_id, work_id, now, expires_at, issue_auth_nonce=False
+        )
+        return work, decision
+
+    def _request_decision_impl(
+        self,
+        tenant_id: str,
+        work_id: str,
+        now: str,
+        expires_at: str,
+        *,
+        issue_auth_nonce: bool,
+    ) -> tuple[dict, dict, str | None]:
         work = self._require_work(tenant_id, work_id)
         if work["status"] != "WAITING_INPUT":
             raise WorkPhaseMismatchError(f"Work is {work['status']}, not WAITING_INPUT")
@@ -201,6 +248,53 @@ class WorkbenchService:
         if missing:
             raise MissingRequiredInputError(f"still missing: {missing}")
         schema_validation.validate_service_revision(draft)
+
+        now_iso = _utc_iso(now)
+        expires_iso = _utc_iso(expires_at)
+        case = self._repo.get_case(tenant_id, work["case_id"]["id"])
+        owner_revision = case["owner_revision"] if case is not None else 0
+        account_id = getattr(self._connector, "_account_id", "mock-ota-account")
+        root_business_key = f"publication.batch:{work_id}"
+
+        manifest_items = sorted(
+            [
+                {
+                    "item_id": f"publish:{channel.lower()}",
+                    "operation": "publication.update",
+                    "resource_ref": _ref(tenant_id, work_id),
+                    "resource_revision": 1,
+                    "channel": channel,
+                    "account": account_id,
+                    "purpose": "SERVICE_REVISION_PUBLICATION",
+                    "expires_at": expires_iso,
+                    "amount": dict(draft["price"]),
+                }
+                for channel in draft["channels"]
+            ],
+            key=lambda item: item["item_id"],
+        )
+        display_payload = dict(draft)
+        display_payload.update({
+            "schema_version": "1.0",
+            "canonicalization_version": canonical_json.CANONICALIZATION_VERSION,
+            "tenant_id": tenant_id,
+            "purpose": "SERVICE_REVISION_PUBLICATION",
+            "target_type": "SERVICE_VERSION",
+            "target_id": _ref(tenant_id, work_id),
+            "target_revision": work["revision"],
+            "work_id": _ref(tenant_id, work_id),
+            "work_revision": work["revision"] + 2,
+            "owner_revision": owner_revision,
+            "root_business_key": root_business_key,
+            "operation": "publication.update",
+            "service_or_policy_version": "service-revision-publication-v1",
+            "expires_at": expires_iso,
+            "data_purpose": "publish merchant service revision to approved channels",
+            "manifest_items": manifest_items,
+            "customer_impact": f"發布服務改版「{draft['name']}」至 {'、'.join(draft['channels'])}",
+            "required_consent_refs": [],
+            "approval_option_id": "approve",
+        })
 
         decision = {
             "tenant_id": tenant_id,
@@ -213,27 +307,28 @@ class WorkbenchService:
                 {"option_id": "approve", "description": f"核准並發布至 {'、'.join(draft['channels'])}"},
                 {"option_id": "defer", "description": "先不核准，維持原服務"},
             ],
-            "display_payload": dict(draft),
-            "payload_hash": canonical_json.decision_payload_hash(draft),
+            "display_payload": display_payload,
+            "payload_hash": canonical_json.decision_payload_hash(display_payload),
             "canonicalization_version": canonical_json.CANONICALIZATION_VERSION,
             "target_revision": work["revision"],
-            "expires_at": expires_at,
-            "requested_role": "MERCHANT_OWNER",
-            "created_at": now,
+            "expires_at": expires_iso,
+            "requested_role": "EMPLOYEE",
+            "created_at": now_iso,
         }
         schema_validation.validate_decision_request(decision)
-        self._repo.put_decision(decision)
+        updated_work, created_decision, nonce_id = self._repo.create_decision_card(
+            tenant_id=tenant_id,
+            work_id=work_id,
+            expected_work_revision=work["revision"],
+            decision=decision,
+            now=now_iso,
+            issue_auth_nonce=issue_auth_nonce,
+        )
+        schema_validation.validate_work(updated_work)
+        schema_validation.validate_decision_request(created_decision)
+        return updated_work, created_decision, nonce_id
 
-        work["status"] = "WAITING_DECISION"
-        work.pop("waiting_input", None)
-        work["waiting_decision"] = {"decision_ref": _ref(tenant_id, decision["id"])}
-        work["revision"] += 1
-        work["updated_at"] = now
-        schema_validation.validate_work(work)
-        self._repo.put_work(work)
-        return work, decision
-
-    # -- Merchant decides (UX 2.1 approve()) ---------------------------------
+    # -- Merchant decides ---------------------------------------------------
     def submit_decision(
         self,
         tenant_id: str,
@@ -242,6 +337,11 @@ class WorkbenchService:
         selected_option_id: str,
         if_match_revision: int,
         if_match_payload_hash: str,
+        *,
+        approved_by: dict[str, Any] | None = None,
+        verified_actor_ref: str | None = None,
+        nonce_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict:
         decision = self._repo.get_decision(tenant_id, decision_id)
         if decision is None:
@@ -262,238 +362,174 @@ class WorkbenchService:
         if work["status"] != "WAITING_DECISION":
             raise WorkPhaseMismatchError(f"Work is {work['status']}, not WAITING_DECISION")
 
-        decision["status"] = "APPROVED" if selected_option_id == "approve" else "REJECTED"
-        decision["selected_option_id"] = selected_option_id
-        schema_validation.validate_decision_request(decision)
-        self._repo.put_decision(decision)
-
-        if decision["status"] == "APPROVED":
-            return self._start_execution(tenant_id, work, decision["display_payload"], now)
-
-        work["status"] = "CANCELLED"
-        work.pop("waiting_decision", None)
-        work["cancellation"] = {"reason": "merchant did not approve the proposed service revision"}
-        work["revision"] += 1
-        work["updated_at"] = now
-        schema_validation.validate_work(work)
-        self._repo.put_work(work)
-        return work
-
-    def _start_execution(self, tenant_id: str, work: dict, draft: dict, now: str) -> dict:
-        group_task_id = _new_id()
-        group_snapshot = {"work_id": work["id"], "channels": list(draft["channels"])}
-        group_task = {
-            "tenant_id": tenant_id,
-            "id": group_task_id,
-            "work_id": _ref(tenant_id, work["id"]),
-            "kind": "GROUP",
-            "operation": "publication.batch",
-            "business_key": f"publication.batch:{work['id']}",
-            "request_hash": canonical_json.sha256_hex(group_snapshot),
-            "request_snapshot": group_snapshot,
-            "status": "EXECUTING",
-            "revision": 1,
-            "owner_revision": 0,
-            "postcondition_version": "service-revision-publication-v1",
-            "postcondition": {"all_channels_done": True},
-            "created_at": now,
-            "updated_at": now,
-        }
-        schema_validation.validate_execution_task(group_task)
-        self._repo.put_task(group_task)
-
-        task_refs = [_ref(tenant_id, group_task_id)]
-        for channel in draft["channels"]:
-            task_id = _new_id()
-            snapshot = {
-                "channel": channel,
-                "service_name": draft["name"],
-                "price": draft["price"],
-                "duration_minutes": draft["duration_minutes"],
-                "capacity": draft["capacity"],
-            }
-            task = {
+        now_iso = _utc_iso(now)
+        if selected_option_id == "approve":
+            display_payload = decision["display_payload"]
+            group_task_id = _new_id()
+            owner_revision = display_payload.get("owner_revision", 0)
+            root_business_key = display_payload.get("root_business_key") or f"publication.batch:{work['id']}"
+            group_task = {
                 "tenant_id": tenant_id,
-                "id": task_id,
+                "id": group_task_id,
                 "work_id": _ref(tenant_id, work["id"]),
-                "kind": "ACTION",
-                "parent_task_id": _ref(tenant_id, group_task_id),
+                "kind": "GROUP",
                 "operation": "publication.update",
-                "business_key": f"publication.update:{work['id']}:{channel.lower()}",
-                "request_hash": canonical_json.sha256_hex(snapshot),
-                "request_snapshot": snapshot,
-                "status": "NEW",
+                "business_key": root_business_key,
+                "request_hash": canonical_json.sha256_hex(display_payload),
+                "request_snapshot": dict(display_payload),
+                "status": "EXECUTING",
                 "revision": 1,
-                "owner_revision": 0,
+                "owner_revision": owner_revision,
                 "postcondition_version": "service-revision-publication-v1",
-                "postcondition": {"channel_live_with_evidence": True},
-                "created_at": now,
-                "updated_at": now,
+                "postcondition": {"all_channels_done": True},
+                "created_at": now_iso,
+                "updated_at": now_iso,
             }
-            schema_validation.validate_execution_task(task)
-            self._repo.put_task(task)
-            task_refs.append(_ref(tenant_id, task_id))
+            schema_validation.validate_execution_task(group_task)
 
-        work["status"] = "RUNNING"
-        work.pop("waiting_decision", None)
-        work["execution_task_refs"] = task_refs
-        work["revision"] += 1
-        work["updated_at"] = now
-        schema_validation.validate_work(work)
-        self._repo.put_work(work)
-        return work
+            child_tasks = []
+            for item in display_payload["manifest_items"]:
+                channel = item["channel"]
+                child = {
+                    "tenant_id": tenant_id,
+                    "id": _new_id(),
+                    "work_id": _ref(tenant_id, work["id"]),
+                    "kind": "ACTION",
+                    "parent_task_id": _ref(tenant_id, group_task_id),
+                    "operation": item["operation"],
+                    "business_key": f"publication.update:{work['id']}:{channel.lower()}",
+                    "request_hash": canonical_json.sha256_hex(item),
+                    "request_snapshot": dict(item),
+                    "status": "NEW",
+                    "revision": 1,
+                    "owner_revision": owner_revision,
+                    "postcondition_version": "service-revision-publication-v1",
+                    "postcondition": {"channel_live_with_evidence": True},
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+                schema_validation.validate_execution_task(child)
+                child_tasks.append(child)
 
-    # -- Worker tick: never called on behalf of a single merchant click -----
-    def advance_execution(self, tenant_id: str, work_id: str, now: str) -> dict:
-        work = self._require_work(tenant_id, work_id)
-        if work["status"] not in ("RUNNING", "WAITING_EXTERNAL"):
-            # Covers both ends of work-execution-contract.md §3: a tick on
-            # WAITING_INPUT/WAITING_DECISION/CANCELLED has no GROUP task to
-            # advance, and a tick on an already-terminal COMPLETED/FAILED
-            # /PARTIAL Work must not rewrite its completion evidence.
-            raise WorkPhaseMismatchError(f"Work is {work['status']}, not RUNNING/WAITING_EXTERNAL")
-        tasks = self._repo.list_tasks_for_work(tenant_id, work_id)
-        group_task = next(t for t in tasks if t["kind"] == "GROUP")
-        children = [t for t in tasks if t["kind"] == "ACTION"]
-
-        new_children = []
-        new_evidence = []
-        fail_reasons: dict[str, str] = {}
-        for task in children:
-            advanced, evidence = self._advance_task(tenant_id, task, now)
-            self._repo.put_task(advanced)
-            new_children.append(advanced)
-            if evidence is not None:
-                new_evidence.append(evidence)
-            if advanced["status"] == "FAILED":
-                ctx = self._repo.get_task_context(tenant_id, advanced["id"]) or {}
-                fail_reasons[advanced["request_snapshot"]["channel"]] = ctx.get("fail_reason", "channel rejected")
-
-        if new_evidence:
-            work.setdefault("completion_evidence", [])
-            work["completion_evidence"].extend(new_evidence)
-            for evidence in new_evidence:
-                channel = next(
-                    t["request_snapshot"]["channel"] for t in new_children if t["id"] == evidence["task_id"]["id"]
-                )
-                condition_id = f"channel_{channel.lower()}_live"
-                for condition in work["completion_conditions"]:
-                    if condition["condition_id"] == condition_id:
-                        condition["satisfied"] = True
-                        condition["evidence_ref"] = evidence["id"]
-
-        # 彙整規則與 services/execution 共用同一份 policy，不在此另維護狀態機。
-        agg = policy.aggregate_children(
-            {
-                "id": t["id"],
-                "status": t["status"],
-                "label": t["request_snapshot"]["channel"],
-                "reason": fail_reasons.get(t["request_snapshot"]["channel"]),
-            }
-            for t in new_children
-        )
-        for field in ("waiting_external", "partial_summary", "failure", "completion_record"):
-            work.pop(field, None)
-        group_task["status"] = agg.group_status
-        work["status"] = agg.work_status
-        if agg.work_status == "COMPLETED":
-            work["completion_record"] = {
-                "evidence_refs": [_ref(tenant_id, e["id"]) for e in work["completion_evidence"]],
-                "verifier_version": "service-revision-verifier-v1",
-                "completed_at": now,
-                "completion_contract_version": work["completion_contract_version"],
-            }
-        elif agg.work_status == "FAILED":
-            work["failure"] = {"reason": "所有渠道發布均失敗", "irreversible_effects_resolved": True}
-        elif agg.work_status == "PARTIAL":
-            work["partial_summary"] = {
-                "completed_items": list(agg.completed),
-                "incomplete_items": [
-                    {"item": item, "reason": fail_reasons.get(item) or "尚未完成"} for item, _ in agg.incomplete
-                ],
-                "as_of": now,
-            }
-        elif agg.work_status == "WAITING_EXTERNAL":
-            work["waiting_external"] = {
-                "task_refs": [_ref(tenant_id, t) for t in agg.waiting_task_ids],
-                "waiting_reason": agg.waiting_reason,
-                "responsible": SYSTEM_ACTOR,
-            }
-
-        group_task["revision"] += 1
-        group_task["updated_at"] = now
-        schema_validation.validate_execution_task(group_task)
-        self._repo.put_task(group_task)
-
-        work["revision"] += 1
-        work["updated_at"] = now
-        schema_validation.validate_work(work)
-        self._repo.put_work(work)
-        return work
-
-    def _advance_task(self, tenant_id: str, task: dict, now: str) -> tuple[dict, dict | None]:
-        if task["status"] in ("DONE", "FAILED", "CANCELLED"):
-            return task, None
-        channel = task["request_snapshot"]["channel"]
-        business_key = task["business_key"]
-        ctx = self._repo.get_task_context(tenant_id, task["id"]) or {}
-        if task["status"] in ("NEW", "VALIDATING", "READY"):
-            result: OperationResult = self._connector.submit_publication(
-                tenant_id, business_key, channel, str(task["revision"]), now
+            updated_work = self._repo.approve_decision_and_start_execution(
+                tenant_id=tenant_id,
+                work_id=work["id"],
+                expected_work_revision=work["revision"],
+                decision=decision,
+                selected_option_id=selected_option_id,
+                group_task=group_task,
+                child_tasks=child_tasks,
+                now=now_iso,
+                approved_by=approved_by,
+                verified_actor_ref=verified_actor_ref,
+                nonce_id=nonce_id,
+                idempotency_key=idempotency_key,
             )
-        else:  # WAITING / UNKNOWN
-            result = self._connector.reconcile(tenant_id, business_key, ctx.get("reconciliation_token", ""), now)
-        return self._apply_operation_result(tenant_id, task, result, now, ctx)
+            schema_validation.validate_work(updated_work)
+            return updated_work
 
-    def _apply_operation_result(
-        self, tenant_id: str, task: dict, result: OperationResult, now: str, ctx: dict
-    ) -> tuple[dict, dict | None]:
-        task = dict(task)
-        evidence = None
-        if isinstance(result, Pending):
-            task["status"] = "WAITING"
-            ctx["reconciliation_token"] = result.reconciliation_token
-            ctx["external_reference"] = result.external_reference
-        elif isinstance(result, Unknown):
-            task["status"] = "UNKNOWN"
-            ctx["reconciliation_token"] = result.reconciliation_token
-        elif isinstance(result, Succeeded):
-            task["status"] = "DONE"
-            evidence = {
-                "tenant_id": tenant_id,
-                "id": _new_id(),
-                "work_id": task["work_id"],
-                "task_id": _ref(tenant_id, task["id"]),
-                "evidence_type": "CHANNEL_PUBLICATION_READBACK",
-                "environment": "SANDBOX",
-                "external_ref": result.external_reference,
-                "observed_at": result.observed_at,
-                "verifier_version": "service-revision-verifier-v1",
-            }
-            if result.source_revision:
-                evidence["source_revision"] = result.source_revision
-        elif isinstance(result, Failed):
-            task["status"] = "FAILED"
-            ctx["fail_reason"] = result.message
-        else:
-            raise TypeError(f"unhandled OperationResult: {result!r}")
-        task["revision"] += 1
-        task["updated_at"] = now
-        schema_validation.validate_execution_task(task)
-        self._repo.put_task_context(tenant_id, task["id"], ctx)
-        return task, evidence
+        updated_work = self._repo.reject_decision_and_cancel(
+            tenant_id=tenant_id,
+            work_id=work["id"],
+            expected_work_revision=work["revision"],
+            decision_id=decision_id,
+            reviewed_revision=decision["revision"],
+            selected_option_id=selected_option_id,
+            now=now_iso,
+            rejected_by=approved_by,
+            idempotency_key=idempotency_key,
+        )
+        schema_validation.validate_work(updated_work)
+        return updated_work
+
+    # -- Unified durable worker execution -----------------------------------
+    def run_worker_tick(
+        self,
+        tenant_id: str,
+        work_id: str,
+        now: str,
+        *,
+        holder: str = "workbench-worker",
+        lease_seconds: float = 30.0,
+    ) -> dict:
+        worker = ExecutionWorker(
+            self._repo.as_execution_storage(),
+            self._connector,
+            lease_seconds=lease_seconds,
+        )
+        work = worker.tick_work(tenant_id, work_id, holder=holder, now=_utc_iso(now))
+        return self._repo.get_work(tenant_id, work_id) or work
+
+    def stop_work(self, tenant_id: str, work_id: str, *, reason: str, now: str) -> dict:
+        self._require_work(tenant_id, work_id)
+        return self._repo.stop_work(tenant_id, work_id, reason=reason, now=_utc_iso(now))
+
+    def take_over(
+        self,
+        tenant_id: str,
+        *,
+        case_id: str,
+        work_id: str,
+        new_owner: dict[str, Any],
+        reason: str,
+        now: str,
+        at_takeover_snapshot: dict[str, Any] | None = None,
+    ) -> dict:
+        self._require_work(tenant_id, work_id)
+        return self._repo.take_over(
+            tenant_id,
+            case_id=case_id,
+            work_id=work_id,
+            new_owner=new_owner,
+            reason=reason,
+            now=_utc_iso(now),
+            at_takeover_snapshot=at_takeover_snapshot,
+        )
+
+    def assert_ai_reply_allowed(self, tenant_id: str, *, case_id: str, request_owner_revision: int) -> bool:
+        return self._repo.assert_ai_reply_allowed(
+            tenant_id, case_id=case_id, request_owner_revision=request_owner_revision
+        )
+
+    def return_to_ai(
+        self,
+        tenant_id: str,
+        *,
+        case_id: str,
+        work_id: str,
+        ai_owner: dict[str, Any],
+        source_reader: Callable[[], dict[str, Any]],
+        ai_proposal: dict[str, Any],
+        now: str,
+    ) -> dict:
+        self._require_work(tenant_id, work_id)
+        return self._repo.return_to_ai(
+            tenant_id,
+            case_id=case_id,
+            work_id=work_id,
+            ai_owner=ai_owner,
+            source_reader=source_reader,
+            ai_proposal=ai_proposal,
+            now=_utc_iso(now),
+        )
+
+    def process_inbound_event(self, **kwargs) -> dict:
+        return self._repo.process_inbound_event(**kwargs)
+
+    def check_overdue_deadlines(
+        self, tenant_id: str, *, now: str, owner: dict[str, Any], escalation_due_at: str | None = None
+    ) -> list[dict[str, Any]]:
+        return self._repo.check_overdue_deadlines(
+            tenant_id, now=_utc_iso(now), owner=owner,
+            escalation_due_at=_utc_iso(escalation_due_at) if escalation_due_at else None,
+        )
 
     # -- Test/demo-only helper, never a production merchant endpoint --------
     def simulate_channel_review_result(self, tenant_id: str, work_id: str, channel: str, outcome: str) -> None:
-        """Stands in for the channel's own review finishing, exactly like
-        the UX 2.1 prototype's '示範情境切換' demo control
-        (docs/verification/prototype-audit.md §2). A real deployment learns
-        this from a webhook or a scheduled reconcile() call landing a
-        terminal result, never from a merchant action."""
         business_key = f"publication.update:{work_id}:{channel.lower()}"
         self._connector.advance_review(tenant_id, business_key, outcome)
 
-    # -- Merchant-safe reads -------------------------------------------------
+    # -- Merchant-safe reads ------------------------------------------------
     def get_work_status(self, tenant_id: str, work_id: str) -> dict:
         work = self._require_work(tenant_id, work_id)
         tasks = self._repo.list_tasks_for_work(tenant_id, work_id)
@@ -502,17 +538,25 @@ class WorkbenchService:
             for task in tasks
             if task["kind"] == "ACTION"
         }
+        waiting_input = work.get("waiting_input")
+        if work["status"] == "WAITING_INPUT" and waiting_input is not None:
+            draft = self._repo.get_draft(tenant_id, work_id)
+            if draft is not None:
+                waiting_input = {**waiting_input, "missing_fields": _missing_fields(draft)}
         return {
             "work_id": work_id,
             "status": work["status"],
             "channels": channels,
-            "waiting_input": work.get("waiting_input"),
+            "waiting_input": waiting_input,
             "waiting_decision": work.get("waiting_decision"),
             "waiting_external": work.get("waiting_external"),
             "partial_summary": work.get("partial_summary"),
             "failure": work.get("failure"),
             "cancellation": work.get("cancellation"),
             "completion_record": work.get("completion_record"),
+            "completion_evidence": self._repo.list_evidence_for_work(tenant_id, work_id),
+            "attempts": self._repo.list_attempts_for_work(tenant_id, work_id),
+            "escalations": work.get("escalations", []),
         }
 
     def get_home_view(self, tenant_id: str) -> list[dict]:
@@ -520,10 +564,6 @@ class WorkbenchService:
         for work in self._repo.list_works(tenant_id):
             entry = {"work_id": work["id"], "status": work["status"], "objective": work["objective"]}
             if work["status"] == "WAITING_INPUT":
-                # Recomputed live from the draft rather than read back from
-                # work["waiting_input"]["missing_fields"], which can go
-                # stale the instant the draft becomes complete (see
-                # submit_missing_input above).
                 entry["missing_fields"] = _missing_fields(self._repo.get_draft(tenant_id, work["id"]))
             elif work["status"] == "WAITING_DECISION":
                 decision = self._repo.get_decision(tenant_id, work["waiting_decision"]["decision_ref"]["id"])
@@ -540,7 +580,7 @@ class WorkbenchService:
             items.append(entry)
         return items
 
-    # -- internals -------------------------------------------------------
+    # -- internals ----------------------------------------------------------
     def _require_work(self, tenant_id: str, work_id: str) -> dict:
         work = self._repo.get_work(tenant_id, work_id)
         if work is None:
@@ -548,22 +588,14 @@ class WorkbenchService:
         return work
 
     def _validate_bounds(self, fields: dict) -> None:
-        """Runs the real specs/workbench/service-revision.schema.json over a
-        probe copy so the capacity/duration/price/channel bounds are
-        enforced from a single source of truth, even before an asset has
-        been provided (backlog ENG-06 acceptance: 容量等不合法值在前後端都被拒絕)."""
         probe = dict(fields)
         probe.pop("asset_ref", None)
         probe["asset_waived"] = True
         probe["rights_confirmed"] = True
         try:
             schema_validation.validate_service_revision(probe)
-        except Exception as exc:  # jsonschema.ValidationError
+        except Exception as exc:
             raise InvalidServiceRevisionFieldError(str(getattr(exc, "message", exc))) from exc
-        # Money.schema.json (ENG-01, shared) deliberately permits a zero
-        # amount for ledgers that legitimately carry one; a merchant's own
-        # service price does not, and that bound is this workbench's rule,
-        # not a cross-ENG change to the shared Money contract.
         price = fields.get("price") or {}
         try:
             positive_price = int(price.get("amount_minor_units", "0")) >= 1

@@ -26,13 +26,28 @@ class Aggregate:
     can_complete: bool = False
 
 
-def aggregate_children(children: Iterable[Mapping[str, Any]]) -> Aggregate:
-    """彙整同一 Work 的子 ACTION。
+def aggregate_children(
+    children: Iterable[Mapping[str, Any]],
+    *,
+    outstanding_obligations: Iterable[Mapping[str, Any]] = (),
+) -> Aggregate:
+    """彙整同一 Work 的子 ACTION 與尚未履行的責任（如必要通知或供應項目）。
 
     每個 child 需有 `id`、`status`；選填 `label`、`required`（預設 True）、`reason`。
-    只有全部必要項為 DONE 才可 COMPLETED；必要通知未送達就是未完成項。
+    只有全部必要項為 DONE 且沒有未履行必要責任時，才可 COMPLETED。
     """
-    rows = list(children)
+    rows = [dict(c, _is_task=True) for c in children]
+    for ob in outstanding_obligations:
+        raw_status = str(ob.get("status") or "WAITING").upper()
+        mapped = "FAILED" if raw_status == "FAILED" else ("UNKNOWN" if raw_status == "UNKNOWN" else "WAITING")
+        rows.append({
+            "id": str(ob["id"]),
+            "status": mapped,
+            "label": str(ob.get("label") or ob["id"]),
+            "required": ob.get("required", True),
+            "reason": str(ob.get("reason") or raw_status),
+            "_is_task": False,
+        })
     required = [c for c in rows if c.get("required", True)]
     label = lambda c: str(c.get("label") or c["id"])
     done = tuple(label(c) for c in required if c["status"] == "DONE")
@@ -144,8 +159,9 @@ def revalidate_schedule(
     approval_hash_matches: bool,
     source_revision_current: bool,
     owner_revision_matches: bool,
+    capability_available: bool = True,
 ) -> ScheduleDecision:
-    """排程到點時重新驗證，授權或版本任一不成立就不派送。
+    """排程到點時重新驗證，授權、能力或版本任一不成立就不派送。
 
     已送出／未知／等待的項目永遠先查核（查核唯讀，不需新派送權限）。
     """
@@ -160,6 +176,8 @@ def revalidate_schedule(
         reasons.append("APPROVAL_CONTENT_CHANGED")
     if not owner_revision_matches:
         reasons.append("OWNER_REVISION_STALE")
+    if not capability_available:
+        reasons.append("CAPABILITY_UNAVAILABLE")
     if reasons:
         return ScheduleDecision("BLOCK", tuple(reasons))
     if not source_revision_current:

@@ -23,24 +23,13 @@
    `localStorage`／`setTimeout` 假後端，改為呼叫 `api-contract.md` 定義的端點；沒有伺服器可啟動時，
    以 `tests/workbench_frontend_test.cjs` 的 `fetch` mock 驗證同一組前端邏輯。
 
-## 範圍界線
+## 範圍界線（FV1-EXECUTION 更新）
 
-- **持久化**：`services/workbench/repository.py` 是記憶體內實作，明確標記為 ENG-02 持久層落地前的替代品，
-  與 `services/authorization`（`claude/eng-03`）揭露同一個邊界。
-- **授權引擎**：`ApprovalRecord`／`ExecutionAuthorization`／`AuthorizationUse`
-  （[authorization-and-approval.md](../../docs/sd/authorization-and-approval.md) §1/§5）是 ENG-03 範圍；
-  本服務直接操作一個 Work 自己的 `DecisionRequest`，不偽造 ApprovalRecord 頂替那條管線。
-- **耐久執行**：`WorkbenchService.advance_execution()` 是一次 worker tick 的直接呼叫，代表 ENG-05
-  落地前「有一個 worker 會做這件事」的介面；沒有真正的 outbox／lease／fence 併發控制（ENG-02/05 範圍），
-  且把 `ExecutionTask` 的 `NEW→VALIDATING→READY→EXECUTING` 四態收斂成一次呼叫，詳見
-  `services/workbench/service.py` 模組註解。
-- **內容 hash**：`services/workbench/canonical_json.py` 依
-  [authorization-and-approval.md §3.2](../../docs/sd/authorization-and-approval.md) 的大方向實作，但**不是**
-  SD-A-09 要求的跨語言、測試向量驗證過的正式 canonical encoder；它的 hash 前綴刻意與 ApprovalRecord
-  的 `travel-approval-v1\n` 不同，避免未來 ENG-03 的雜湊被誤認成同一份。
-- **整合驗收**：依 backlog 原文「整合驗收待 ENG-05」，本目錄只在 `services/workbench` 與
-  `prototypes/merchant-assistant/workbench` 這兩層驗證；沒有啟動資料庫、瀏覽器或真實 HTTP 伺服器
-  （VM 限制，見 `AI_COLLABORATION_GUIDE.md`）。
+- **持久化**：`services/workbench/repository.py` 已改為 `PostgresWorkbenchRepository`（讀寫 PostgreSQL `work`、`work_event`、`decision_request`、`approval_record`、`execution_authorization`、`authorization_use`、`execution_task`、`execution_attempt`、`execution_attempt_observation`、`completion_evidence`、`escalation`、`outbox_event`、`inbox_event`）。非測試環境呼叫無 repository 的 `WorkbenchService()` 會立即拒絕。
+- **授權引擎**：`request_decision_with_nonce` 與 `submit_decision` 支援直接走 `services/authorization/`（`ApprovalRecord`、`ExecutionAuthorization`、`AuthorizationUse` 及派送前 `mark_dispatched` 重查）。
+- **耐久執行**：原簡化 `advance_execution()` 已移除，改由 `WorkbenchService.run_worker_tick()` 委派 `services/execution/worker.py::ExecutionWorker` 與 `services/execution/engine.py`，使用短交易（外部 I/O 不佔用 DB 交易）、lease/fence 競爭控制與 `outbox_event`。
+- **內容 hash**：`services/workbench/canonical_json.py` 直接委派 `services/authorization/canonical_json.py`（`travel-approval-v1`）。
+- **完整執行驗收紀錄**：見 [../full_v1/execution/README.md](../full_v1/execution/README.md)。
 
 ## 目錄結構
 

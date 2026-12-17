@@ -1,76 +1,308 @@
-"""耐久 Work 命令：停止與分項彙整，全部走既有 PostgreSQL repository。
+"""耐久 Work 命令：分項彙整、停止、接手、交還重讀、inbox 事件套用、排程重驗與逾期升級。
 
-沒有程序內狀態；每個方法只在呼叫端提供的短交易內讀寫列，外部 I/O 不在此發生
-（派送與查核仍由 services/fulfillment 的 worker 在自己的短交易外呼叫）。
+所有寫入都在呼叫端提供的短交易內執行，不在資料庫交易中進行任何外部 I/O。
 """
 from __future__ import annotations
 
-from typing import Any
-
-from db.repository import execution_repository, work_repository
-from db.repository.errors import VersionConflict
+import hashlib
+import json
+import uuid
+from datetime import datetime
+from typing import Any, Callable
 
 from . import policy
 
 _NOTIFICATION_PREFIX = "notification."
+SYSTEM_ACTOR = {"actor_kind": "SYSTEM", "actor_id": "00000000-0000-4000-8000-000000000099"}
+VERIFIER_VERSION = "execution-aggregate-v1"
+
+_EVENT_BY_WORK_STATUS = {
+    "WAITING_EXTERNAL": "work.waiting",
+    "COMPLETED": "work.completed",
+    "PARTIAL": "work.partial",
+    "FAILED": "work.failed",
+    "CANCELLED": "work.cancelled",
+}
 
 
-def _children(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _repos():
+    from db.repository import (
+        approval_repository,
+        case_repository,
+        db,
+        execution_repository,
+        full_v1,
+        outbox_inbox_repository,
+        work_repository,
+    )
+    from db.repository.errors import VersionConflict
+    return {
+        "approval": approval_repository,
+        "case": case_repository,
+        "db": db,
+        "execution": execution_repository,
+        "full_v1": full_v1,
+        "outbox_inbox": outbox_inbox_repository,
+        "work": work_repository,
+        "VersionConflict": VersionConflict,
+    }
+
+
+def _canonical_hash(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _iso(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
+
+
+def _failure_reasons_from_events(events: list[dict[str, Any]]) -> dict[str, str]:
+    reasons: dict[str, str] = {}
+    for ev in events:
+        payload = ev.get("payload") or {}
+        tid = payload.get("task_id")
+        if tid and payload.get("fail_reason"):
+            reasons[str(tid)] = str(payload["fail_reason"])
+    return reasons
+
+
+def _children(tasks: list[dict[str, Any]], fail_reasons: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    reasons = fail_reasons or {}
     out = []
     for task in tasks:
         if task["kind"] != "ACTION":
             continue
+        snap = task.get("request_snapshot") or {}
+        label = snap.get("channel") or task["business_key"]
+        tid = str(task["id"])
         out.append({
-            "id": str(task["id"]),
+            "id": tid,
             "status": task["status"],
-            "label": task["business_key"],
+            "label": label,
             "required": (task.get("postcondition") or {}).get("required", True),
             "notification": task["operation"].startswith(_NOTIFICATION_PREFIX),
+            "reason": reasons.get(tid),
         })
     return out
 
 
-def aggregate_work(conn, *, tenant_id: str, work_id: str, now: str) -> dict[str, Any]:
-    """讀回全部子任務，套 policy.aggregate_children，寫入 Work 狀態。
+def _obligation_items(obligations: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for n in obligations.get("notifications", []):
+        items.append({
+            "id": str(n["id"]),
+            "status": n["status"],
+            "label": f"notification:{n['condition_id']}",
+            "reason": f"必要通知 {n['condition_id']} 狀態為 {n['status']}",
+            "required": True,
+        })
+    for s in obligations.get("supply_items", []):
+        raw = str(s["status"]).upper()
+        mapped = "UNKNOWN" if raw == "UNKNOWN" else ("FAILED" if raw in ("DECLINED", "EXPIRED") else "WAITING")
+        items.append({
+            "id": str(s["id"]),
+            "status": mapped,
+            "label": f"supply:{s['external_ref']}",
+            "reason": f"供應項目 {s['external_ref']} 狀態為 {raw}",
+            "required": True,
+        })
+    return items
 
-    終態 Work 不重寫；完成只在全部必要項 DONE（含必要通知）時發生。
+
+def _append_work_outbox(conn, *, tenant_id: str, work_id: str, event_type: str, payload: dict[str, Any], now: str, resource_revision: int | None = None) -> None:
+    r = _repos()
+    r["outbox_inbox"].append_next_outbox_event(
+        conn,
+        tenant_id=tenant_id,
+        event_id=str(uuid.uuid4()),
+        aggregate_type="WORK",
+        aggregate_id=work_id,
+        event_type=event_type,
+        schema_version="1.0",
+        payload=payload,
+        occurred_at=now,
+        resource_revision=resource_revision,
+    )
+
+
+def _sync_completion_conditions(
+    work: dict[str, Any], tasks: list[dict[str, Any]], evidence: list[dict[str, Any]]
+) -> list[dict[str, Any]] | None:
+    conditions = work.get("completion_conditions")
+    if not isinstance(conditions, list) or not conditions:
+        return None
+    evidence_by_task = {str(e["task_id"]): str(e["id"]) for e in evidence if e.get("task_id") is not None}
+    channel_to_evidence: dict[str, str] = {}
+    for task in tasks:
+        tid = str(task["id"])
+        if tid in evidence_by_task:
+            ch = (task.get("request_snapshot") or {}).get("channel")
+            if ch:
+                channel_to_evidence[f"channel_{str(ch).lower()}_live"] = evidence_by_task[tid]
+    updated = []
+    changed = False
+    for cond in conditions:
+        c = dict(cond)
+        cid = c.get("condition_id")
+        if cid in channel_to_evidence and (not c.get("satisfied") or c.get("evidence_ref") != channel_to_evidence[cid]):
+            c["satisfied"] = True
+            c["evidence_ref"] = channel_to_evidence[cid]
+            changed = True
+        elif len(evidence_by_task) == 1 and len(conditions) == 1 and not c.get("satisfied"):
+            c["satisfied"] = True
+            c["evidence_ref"] = next(iter(evidence_by_task.values()))
+            changed = True
+        updated.append(c)
+    return updated if changed else None
+
+
+def aggregate_work(
+    conn,
+    *,
+    tenant_id: str,
+    work_id: str,
+    now: str,
+    responsible: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """讀回全部子任務、完成證據與未履行責任，套 policy.aggregate_children，寫入 Work/GROUP 狀態與 outbox。
+
+    終態 Work 不重寫；完成只在全部必要項 DONE（含必要通知與完成證據）時發生。
     """
-    work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
+    r = _repos()
+    work = r["work"].get_work(conn, tenant_id=tenant_id, work_id=work_id)
     if work is None:
         raise LookupError(f"work {work_id} not found")
     if work["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
         return work
-    tasks = execution_repository.list_tasks_for_work(conn, tenant_id=tenant_id, work_id=work_id)
-    agg = policy.aggregate_children(_children(tasks))
-    if agg.work_status == work["status"] and agg.work_status in {"RUNNING"}:
+
+    tasks = r["execution"].list_tasks_for_work(conn, tenant_id=tenant_id, work_id=work_id)
+    evidence = r["work"].list_completion_evidence(conn, tenant_id=tenant_id, work_id=work_id)
+    obligations = r["work"].list_outstanding_obligations(conn, tenant_id=tenant_id, work_id=work_id)
+    events = r["work"].list_work_events(conn, tenant_id=tenant_id, work_id=work_id)
+    fail_reasons = _failure_reasons_from_events(events)
+
+    children = _children(tasks, fail_reasons)
+    ob_items = _obligation_items(obligations)
+    agg = policy.aggregate_children(children, outstanding_obligations=ob_items)
+
+    target_work_status = agg.work_status
+    target_group_status = agg.group_status
+
+    # SD-W-10：不得在沒有正式 CompletionEvidence 時把 Work 標為 COMPLETED。
+    if target_work_status == "COMPLETED":
+        evidenced_tasks = {str(e["task_id"]) for e in evidence if e.get("task_id") is not None}
+        required_done_tasks = {c["id"] for c in children if c.get("required", True) and c["status"] == "DONE"}
+        missing_evidence = required_done_tasks - evidenced_tasks
+        if not evidence or missing_evidence:
+            target_work_status = "VERIFYING"
+            target_group_status = "VERIFYING"
+
+    group_task = next((t for t in tasks if t["kind"] == "GROUP"), None)
+    if group_task is not None and group_task["status"] != target_group_status:
+        r["execution"].update_task_status(
+            conn,
+            tenant_id=tenant_id,
+            task_id=str(group_task["id"]),
+            expected_revision=group_task["revision"],
+            new_status=target_group_status,
+        )
+
+    synced_conditions = _sync_completion_conditions(work, tasks, evidence)
+
+    if target_work_status == work["status"] and target_work_status in {"RUNNING", "VERIFYING"} and synced_conditions is None:
         return work
+
     payload: dict[str, Any] = {}
-    if agg.work_status == "WAITING_EXTERNAL":
-        payload["waiting_external"] = {
-            "task_refs": [{"tenant_id": tenant_id, "id": t} for t in agg.waiting_task_ids],
-            "waiting_reason": agg.waiting_reason,
-            "responsible": {"actor_kind": "SYSTEM", "actor_id": "00000000-0000-4000-8000-000000000099"},
+    if target_work_status == "WAITING_EXTERNAL":
+        known_task_ids = {str(t["id"]) for t in tasks}
+        waiting_ids = [tid for tid in agg.waiting_task_ids if tid in known_task_ids]
+        if not waiting_ids:
+            waiting_ids = [str(t["id"]) for t in tasks if t["kind"] == "ACTION"][:1] or [str(t["id"]) for t in tasks][:1]
+        if not waiting_ids and agg.waiting_task_ids:
+            waiting_ids = [agg.waiting_task_ids[0]]
+        waiting_payload: dict[str, Any] = {
+            "task_refs": [{"tenant_id": tenant_id, "id": t} for t in waiting_ids],
+            "waiting_reason": agg.waiting_reason or "KNOWN_PENDING",
+            "responsible": responsible or SYSTEM_ACTOR,
         }
-    elif agg.work_status == "PARTIAL":
+        next_checks = [
+            _iso(t["next_run_at"])
+            for t in tasks
+            if t["status"] in ("WAITING", "UNKNOWN", "EXECUTING") and t.get("next_run_at") is not None
+        ]
+        if next_checks:
+            waiting_payload["next_check_at"] = min(next_checks)
+        payload["waiting_external"] = waiting_payload
+    elif target_work_status == "PARTIAL":
         payload["partial_summary"] = {
             "completed_items": list(agg.completed),
-            "incomplete_items": [{"item": i, "reason": r} for i, r in agg.incomplete],
+            "incomplete_items": [{"item": i, "reason": r_txt} for i, r_txt in agg.incomplete],
             "as_of": now,
         }
-    elif agg.work_status == "FAILED":
-        payload["failure"] = {"reason": "必要子項均失敗", "irreversible_effects_resolved": True}
-    elif agg.work_status == "CANCELLED":
+    elif target_work_status == "FAILED":
+        payload["failure"] = {
+            "reason": "; ".join(f"{i}: {r_txt}" for i, r_txt in agg.incomplete) or "必要子項均失敗",
+            "irreversible_effects_resolved": True,
+        }
+    elif target_work_status == "CANCELLED":
         payload["cancellation"] = {"reason": "未送出的子項已停止"}
-    elif agg.work_status == "COMPLETED":
+    elif target_work_status == "COMPLETED":
         payload["completion_record"] = {
-            "verifier_version": "execution-aggregate-v1",
+            "evidence_refs": [{"tenant_id": tenant_id, "id": str(e["id"])} for e in evidence],
+            "verifier_version": VERIFIER_VERSION,
             "completed_at": now,
             "completion_contract_version": work["completion_contract_version"],
         }
-    return work_repository.update_work_status(
-        conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"],
-        new_status=agg.work_status, **payload,
+
+    previous_status = work["status"]
+    updated = r["work"].update_work_status(
+        conn,
+        tenant_id=tenant_id,
+        work_id=work_id,
+        expected_revision=work["revision"],
+        new_status=target_work_status,
+        completion_conditions=synced_conditions,
+        **payload,
     )
+    event_name = _EVENT_BY_WORK_STATUS.get(target_work_status)
+    if event_name and (previous_status != target_work_status or target_work_status in {"COMPLETED", "PARTIAL", "FAILED", "CANCELLED"}):
+        event_payload = {
+            "work_id": work_id,
+            "status": target_work_status,
+            "previous_status": previous_status,
+        }
+        if target_work_status == "WAITING_EXTERNAL":
+            event_payload["waiting_reason"] = payload["waiting_external"]["waiting_reason"]
+            event_payload["task_refs"] = payload["waiting_external"]["task_refs"]
+        elif target_work_status == "PARTIAL":
+            event_payload["partial_summary"] = payload["partial_summary"]
+        elif target_work_status == "COMPLETED":
+            event_payload["completion_record"] = payload["completion_record"]
+        r["work"].append_work_event(
+            conn,
+            tenant_id=tenant_id,
+            work_id=work_id,
+            event_type=event_name,
+            schema_version="1.0",
+            payload=event_payload,
+            occurred_at=now,
+            resource_revision=updated["revision"],
+        )
+        _append_work_outbox(
+            conn,
+            tenant_id=tenant_id,
+            work_id=work_id,
+            event_type=event_name,
+            payload=event_payload,
+            now=now,
+            resource_revision=updated["revision"],
+        )
+    return updated
 
 
 def stop_work(conn, *, tenant_id: str, work_id: str, reason: str, now: str) -> dict[str, Any]:
@@ -79,24 +311,658 @@ def stop_work(conn, *, tenant_id: str, work_id: str, reason: str, now: str) -> d
     回傳 {"cancelled": [...], "reconcile": [...], "work": <Work row>}。
     與派送競爭輸掉的任務（cancel 回 None）改列入 reconcile，不重送也不標失敗。
     """
-    tasks = execution_repository.list_tasks_for_work(conn, tenant_id=tenant_id, work_id=work_id)
+    r = _repos()
+    tasks = r["execution"].list_tasks_for_work(conn, tenant_id=tenant_id, work_id=work_id)
     plan = policy.plan_stop(tasks_as_dicts(tasks))
     cancelled, reconcile = [], list(plan.reconcile)
     for task_id in plan.cancel:
-        if execution_repository.cancel_unsent_task(conn, tenant_id=tenant_id, task_id=task_id) is None:
+        if r["execution"].cancel_unsent_task(conn, tenant_id=tenant_id, task_id=task_id) is None:
             reconcile.append(task_id)
         else:
             cancelled.append(task_id)
-    work_repository.append_work_event(
-        conn, tenant_id=tenant_id, work_id=work_id, event_type="work.stop_requested",
-        schema_version="1.0", payload={"reason": reason, "cancelled": cancelled, "reconcile": reconcile},
+            conn.execute(
+                """
+                UPDATE operation_schedule SET state = 'CANCELLED'
+                WHERE tenant_id = %s AND task_id = %s AND state = 'SCHEDULED'
+                """,
+                (tenant_id, task_id),
+            )
+    stop_payload = {"reason": reason, "cancelled": cancelled, "reconcile": reconcile}
+    r["work"].append_work_event(
+        conn,
+        tenant_id=tenant_id,
+        work_id=work_id,
+        event_type="work.stop_requested",
+        schema_version="1.0",
+        payload=stop_payload,
         occurred_at=now,
+    )
+    _append_work_outbox(
+        conn,
+        tenant_id=tenant_id,
+        work_id=work_id,
+        event_type="work.stop_requested",
+        payload=stop_payload,
+        now=now,
     )
     try:
         work = aggregate_work(conn, tenant_id=tenant_id, work_id=work_id, now=now)
-    except VersionConflict:
-        work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
+    except r["VersionConflict"]:
+        work = r["work"].get_work(conn, tenant_id=tenant_id, work_id=work_id)
     return {"cancelled": cancelled, "reconcile": reconcile, "work": work}
+
+
+def take_over_work(
+    conn,
+    *,
+    tenant_id: str,
+    case_id: str,
+    work_id: str,
+    new_owner: dict[str, Any],
+    reason: str,
+    now: str,
+    at_takeover_snapshot: dict[str, Any] | None = None,
+    cancel_unsent: bool = True,
+) -> dict[str, Any]:
+    """原子接手：同一交易取得 REPLY 與 EXECUTION 控制權、增加 owner_revision，取消未送出任務並保留已送出查核。"""
+    r = _repos()
+    org_row = conn.execute("SELECT organization_id FROM tenant WHERE id = %s", (tenant_id,)).fetchone()
+    if org_row is not None and org_row[0] is not None:
+        new_rev = r["full_v1"].take_over(
+            conn, tenant_id=tenant_id, case_id=case_id, work_id=work_id, owner=new_owner
+        )
+    else:
+        new_rev = r["case"].take_over_ownership(
+            conn, tenant_id=tenant_id, case_id=case_id, new_owner=new_owner
+        )
+
+    tasks = r["execution"].list_tasks_for_work(conn, tenant_id=tenant_id, work_id=work_id)
+    plan = policy.plan_stop(tasks_as_dicts(tasks))
+    cancelled: list[str] = []
+    reconcile = list(plan.reconcile)
+    if cancel_unsent:
+        for task_id in plan.cancel:
+            if r["execution"].cancel_unsent_task(conn, tenant_id=tenant_id, task_id=task_id) is None:
+                reconcile.append(task_id)
+            else:
+                cancelled.append(task_id)
+
+    event_payload = {
+        "owner_revision": new_rev,
+        "new_owner": new_owner,
+        "scopes": ["REPLY", "EXECUTION"],
+        "reason": reason,
+        "at_takeover_snapshot": dict(at_takeover_snapshot or {}),
+        "cancelled": cancelled,
+        "reconcile": reconcile,
+    }
+    r["work"].append_work_event(
+        conn,
+        tenant_id=tenant_id,
+        work_id=work_id,
+        event_type="work.taken_over",
+        schema_version="1.0",
+        payload=event_payload,
+        occurred_at=now,
+        resource_revision=new_rev,
+    )
+    _append_work_outbox(
+        conn,
+        tenant_id=tenant_id,
+        work_id=work_id,
+        event_type="work.taken_over",
+        payload=event_payload,
+        now=now,
+        resource_revision=new_rev,
+    )
+    work = r["work"].get_work(conn, tenant_id=tenant_id, work_id=work_id)
+    if tasks and work and work["status"] not in {"COMPLETED", "FAILED", "CANCELLED", "WAITING_INPUT", "WAITING_DECISION"}:
+        work = aggregate_work(conn, tenant_id=tenant_id, work_id=work_id, now=now, responsible=new_owner)
+    return {
+        "owner_revision": new_rev,
+        "scopes": ("REPLY", "EXECUTION"),
+        "cancelled": cancelled,
+        "reconcile": reconcile,
+        "work": work,
+    }
+
+
+def assert_ai_reply_allowed(
+    conn, *, tenant_id: str, case_id: str, request_owner_revision: int
+) -> bool:
+    """檢查過期 AI 回合不得於真人接手後送出（SD-W-05）。"""
+    r = _repos()
+    case = r["case"].get_case(conn, tenant_id=tenant_id, case_id=case_id)
+    if case is None:
+        return False
+    owner_kind = (case.get("current_owner") or {}).get("actor_kind")
+    if owner_kind != "AI_AGENT":
+        return False
+    return policy.may_emit_reply(
+        case_owner_revision=case["owner_revision"],
+        request_owner_revision=request_owner_revision,
+    )
+
+
+def return_work_to_ai(
+    conn_factory: Callable[[], Any],
+    *,
+    tenant_id: str,
+    case_id: str,
+    work_id: str,
+    ai_owner: dict[str, Any],
+    source_reader: Callable[[], dict[str, Any]],
+    ai_proposal: dict[str, Any],
+    now: str,
+    actor_id: str | None = None,
+) -> dict[str, Any]:
+    """交還重讀：TX1 讀接手快照 -> 交易外重讀原來源 -> 純規則比對 -> TX2 更新歸屬並寫入交還事件。"""
+    r = _repos()
+
+    def _open_tx(conn):
+        if actor_id is not None:
+            return r["full_v1"].store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id)
+        return r["db"].tenant_transaction(conn, tenant_id)
+
+    with conn_factory() as conn:
+        with _open_tx(conn):
+            case = r["case"].get_case(conn, tenant_id=tenant_id, case_id=case_id)
+            if case is None:
+                raise LookupError(f"case {case_id} not found")
+            takeover_rev = case["owner_revision"]
+            taken_events = r["work"].list_work_events(
+                conn, tenant_id=tenant_id, work_id=work_id, event_type="work.taken_over"
+            )
+            at_takeover = (taken_events[-1]["payload"].get("at_takeover_snapshot") or {}) if taken_events else {}
+
+    # 外部讀取必須在資料庫交易外進行。
+    human_current = source_reader()
+    plan = policy.plan_return_to_ai(
+        at_takeover=at_takeover,
+        human_current=human_current,
+        ai_proposal=ai_proposal,
+    )
+
+    with conn_factory() as conn:
+        with _open_tx(conn):
+            current_case = r["case"].get_case(conn, tenant_id=tenant_id, case_id=case_id)
+            if current_case is None or current_case["owner_revision"] != takeover_rev:
+                raise r["VersionConflict"](
+                    f"case {case_id} owner_revision changed during return_to_ai"
+                )
+            org_row = conn.execute("SELECT organization_id FROM tenant WHERE id = %s", (tenant_id,)).fetchone()
+            if org_row is not None and org_row[0] is not None:
+                new_rev = r["full_v1"].take_over(
+                    conn, tenant_id=tenant_id, case_id=case_id, work_id=work_id, owner=ai_owner
+                )
+            else:
+                new_rev = r["case"].take_over_ownership(
+                    conn, tenant_id=tenant_id, case_id=case_id, new_owner=ai_owner
+                )
+
+            payload = {
+                "owner_revision": new_rev,
+                "ai_owner": ai_owner,
+                "human_current": dict(human_current),
+                "merged": plan.merged,
+                "conflicts": list(plan.conflicts),
+                "reread_required": plan.reread_required,
+            }
+            r["work"].append_work_event(
+                conn,
+                tenant_id=tenant_id,
+                work_id=work_id,
+                event_type="work.returned_to_ai",
+                schema_version="1.0",
+                payload=payload,
+                occurred_at=now,
+                resource_revision=new_rev,
+            )
+            _append_work_outbox(
+                conn,
+                tenant_id=tenant_id,
+                work_id=work_id,
+                event_type="work.returned_to_ai",
+                payload=payload,
+                now=now,
+                resource_revision=new_rev,
+            )
+    return {
+        "owner_revision": new_rev,
+        "merged": plan.merged,
+        "conflicts": plan.conflicts,
+        "reread_required": plan.reread_required,
+        "human_current": dict(human_current),
+    }
+
+
+def _normalize_inbound_outcome(outcome: str) -> str:
+    upper = outcome.upper()
+    if upper in ("CONFIRMED", "LIVE_VERIFIED", "SUCCEEDED"):
+        return "SUCCEEDED"
+    if upper in ("REJECTED", "FAILED"):
+        return "FAILED"
+    if upper in ("PENDING", "WAITING"):
+        return "PENDING"
+    if upper == "UNKNOWN":
+        return "UNKNOWN"
+    if upper == "CANCELLED":
+        return "CANCELLED"
+    raise ValueError(f"unsupported inbound outcome: {outcome!r}")
+
+
+def process_inbound_event(
+    conn,
+    *,
+    tenant_id: str,
+    task_id: str,
+    event_id: str,
+    source_event_id: str,
+    producer: str,
+    outcome: str,
+    now: str,
+    external_ref: str | None = None,
+    source_sequence: int | None = None,
+    source_revision: str | None = None,
+    environment: str = "MOCK",
+    connector_account_id: str | None = None,
+    waiting_on: str | None = None,
+    next_check_at: str | None = None,
+    fail_reason: str | None = None,
+    evidence_type: str | None = None,
+    escalation_owner: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """透過 inbox 去重/衝突隔離、序列檢查及 lease/fence 套用外部事件。"""
+    r = _repos()
+    norm_outcome = _normalize_inbound_outcome(outcome)
+    raw_payload = {
+        "task_id": task_id,
+        "outcome": norm_outcome,
+        "external_ref": external_ref,
+        "source_sequence": source_sequence,
+        "source_revision": source_revision,
+        "waiting_on": waiting_on,
+    }
+    raw_hash = _canonical_hash(raw_payload)
+    inbox_result = r["outbox_inbox"].record_inbound_event(
+        conn,
+        tenant_id=tenant_id,
+        event_id=event_id,
+        connector_account_id=connector_account_id,
+        environment=environment,
+        producer=producer,
+        source_event_id=source_event_id,
+        raw_hash=raw_hash,
+        raw_payload=raw_payload,
+    )
+    if inbox_result.outcome == r["outbox_inbox"].InboxOutcome.CONFLICT:
+        return {"inbox_outcome": inbox_result.outcome, "applied": False, "classification": "CONFLICT"}
+    if inbox_result.outcome == r["outbox_inbox"].InboxOutcome.DUPLICATE:
+        if inbox_result.row is None or inbox_result.row["processing_status"] != "RECEIVED":
+            return {"inbox_outcome": inbox_result.outcome, "applied": False, "classification": "DUPLICATE"}
+        inbox_event_id = str(inbox_result.row["id"])
+    else:
+        inbox_event_id = event_id
+
+    task = r["execution"].get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
+    if task is None:
+        r["outbox_inbox"].mark_inbox_processed(conn, tenant_id=tenant_id, event_id=inbox_event_id, processed_at=now)
+        return {"inbox_outcome": inbox_result.outcome, "applied": False, "classification": "TASK_NOT_FOUND"}
+
+    work_id = str(task["work_id"])
+    last_seq = r["execution"].get_last_applied_event_sequence(
+        conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id
+    )
+    classification = policy.classify_event(
+        task["status"], event_outcome=norm_outcome, event_sequence=source_sequence, last_sequence=last_seq
+    )
+    if classification == "STALE":
+        r["work"].append_work_event(
+            conn,
+            tenant_id=tenant_id,
+            work_id=work_id,
+            event_type="execution.inbound_event_ignored_stale",
+            schema_version="1.0",
+            payload={
+                "task_id": task_id,
+                "inbox_event_id": inbox_event_id,
+                "source_sequence": source_sequence,
+                "last_sequence": last_seq,
+                "outcome": norm_outcome,
+            },
+            occurred_at=now,
+        )
+        r["outbox_inbox"].mark_inbox_processed(conn, tenant_id=tenant_id, event_id=inbox_event_id, processed_at=now)
+        return {"inbox_outcome": inbox_result.outcome, "applied": False, "classification": "STALE"}
+
+    if classification == "CONTRADICTION":
+        esc, esc_created = r["work"].create_escalation_if_absent(
+            conn,
+            tenant_id=tenant_id,
+            escalation_id=str(uuid.uuid4()),
+            work_id=work_id,
+            task_id=task_id,
+            reason=f"任務 {task_id} 已終態 ({task['status']}) 但收到矛盾事件 {norm_outcome}",
+            owner=escalation_owner or SYSTEM_ACTOR,
+            due_at=now,
+        )
+        contradiction_payload = {
+            "task_id": task_id,
+            "inbox_event_id": inbox_event_id,
+            "task_status": task["status"],
+            "outcome": norm_outcome,
+            "source_sequence": source_sequence,
+            "escalation_id": str(esc["id"]),
+        }
+        r["work"].append_work_event(
+            conn,
+            tenant_id=tenant_id,
+            work_id=work_id,
+            event_type="execution.inbound_event_contradiction",
+            schema_version="1.0",
+            payload=contradiction_payload,
+            occurred_at=now,
+        )
+        _append_work_outbox(
+            conn,
+            tenant_id=tenant_id,
+            work_id=work_id,
+            event_type="execution.contradiction_detected",
+            payload=contradiction_payload,
+            now=now,
+        )
+        r["outbox_inbox"].mark_inbox_processed(conn, tenant_id=tenant_id, event_id=inbox_event_id, processed_at=now)
+        return {
+            "inbox_outcome": inbox_result.outcome,
+            "applied": False,
+            "classification": "CONTRADICTION",
+            "escalation": esc,
+            "escalation_created": esc_created,
+        }
+
+    if task["status"] in policy.UNSENT:
+        r["work"].append_work_event(
+            conn,
+            tenant_id=tenant_id,
+            work_id=work_id,
+            event_type="execution.inbound_event_ignored_unsent",
+            schema_version="1.0",
+            payload={"task_id": task_id, "inbox_event_id": inbox_event_id, "outcome": norm_outcome},
+            occurred_at=now,
+        )
+        r["outbox_inbox"].mark_inbox_processed(conn, tenant_id=tenant_id, event_id=inbox_event_id, processed_at=now)
+        return {"inbox_outcome": inbox_result.outcome, "applied": False, "classification": "IGNORED_UNSENT"}
+
+    lease = r["execution"].acquire_lease(
+        conn,
+        tenant_id=tenant_id,
+        task_id=task_id,
+        holder=f"inbox:{producer}",
+        now=now,
+        lease_until=next_check_at or now,
+        allowed_statuses=("EXECUTING", "WAITING", "UNKNOWN", "VERIFYING"),
+    )
+    if lease is None:
+        return {"inbox_outcome": inbox_result.outcome, "applied": False, "classification": "LEASE_CONTENDED"}
+
+    fence = lease["lease_fence_token"]
+    attempt_id = str(uuid.uuid4())
+    r["execution"].record_attempt(
+        conn,
+        tenant_id=tenant_id,
+        attempt_id=attempt_id,
+        task_id=task_id,
+        attempt_no=r["execution"].next_attempt_no(conn, tenant_id=tenant_id, task_id=task_id),
+        attempt_kind="VERIFY",
+        fence_token=fence,
+        request_hash=lease["request_hash"],
+        started_at=now,
+        request_ref=inbox_event_id,
+    )
+    obs_outcome = "SUCCEEDED" if norm_outcome == "SUCCEEDED" else ("FAILED" if norm_outcome in ("FAILED", "CANCELLED") else norm_outcome)
+    evidence_obj = None
+    evidence_ref_str = None
+    if norm_outcome == "SUCCEEDED":
+        ev_id = str(uuid.uuid4())
+        evidence_obj = r["work"].create_completion_evidence(
+            conn,
+            tenant_id=tenant_id,
+            evidence_id=ev_id,
+            work_id=work_id,
+            task_id=task_id,
+            evidence_type=evidence_type or "CHANNEL_PUBLICATION_READBACK",
+            source_account=connector_account_id,
+            environment=environment,
+            external_ref=external_ref or f"inbox:{inbox_event_id}",
+            source_revision=source_revision,
+            observed_at=now,
+            verified_at=now,
+            payload_ref=f"inbox:{inbox_event_id}",
+            payload_hash=raw_hash,
+            verifier_version="execution-inbound-v1",
+        )
+        evidence_ref_str = ev_id
+
+    r["execution"].append_observation(
+        conn,
+        tenant_id=tenant_id,
+        attempt_id=attempt_id,
+        sequence=1,
+        observed_at=now,
+        transport_result="RESPONSE_RECEIVED",
+        outcome=obs_outcome,
+        external_ref=external_ref,
+        evidence_ref=evidence_ref_str,
+    )
+
+    new_task_status = {
+        "SUCCEEDED": "DONE",
+        "FAILED": "FAILED",
+        "CANCELLED": "FAILED",
+        "PENDING": "WAITING",
+        "UNKNOWN": "UNKNOWN",
+    }[norm_outcome]
+    next_run = None if new_task_status in policy.TERMINAL else (next_check_at or now)
+    updated_task = r["execution"].update_task_status(
+        conn,
+        tenant_id=tenant_id,
+        task_id=task_id,
+        expected_revision=lease["revision"],
+        new_status=new_task_status,
+        fence_token=fence,
+        next_run_at=next_run,
+    )
+    sched_state = {
+        "DONE": "DONE",
+        "FAILED": "CANCELLED",
+        "WAITING": "PENDING",
+        "UNKNOWN": "UNKNOWN",
+    }[new_task_status]
+    conn.execute(
+        """
+        UPDATE operation_schedule SET state = %s
+        WHERE tenant_id = %s AND task_id = %s AND state NOT IN ('DONE', 'CANCELLED')
+        """,
+        (sched_state, tenant_id, task_id),
+    )
+
+    applied_payload = {
+        "task_id": task_id,
+        "inbox_event_id": inbox_event_id,
+        "source_sequence": source_sequence,
+        "outcome": norm_outcome,
+        "external_ref": external_ref,
+        "waiting_on": waiting_on,
+        "fail_reason": fail_reason or ("external rejected" if new_task_status == "FAILED" else None),
+    }
+    r["work"].append_work_event(
+        conn,
+        tenant_id=tenant_id,
+        work_id=work_id,
+        event_type="execution.inbound_event_applied",
+        schema_version="1.0",
+        payload=applied_payload,
+        occurred_at=now,
+    )
+    _append_work_outbox(
+        conn,
+        tenant_id=tenant_id,
+        work_id=work_id,
+        event_type="execution.verified" if new_task_status == "DONE" else "execution.inbound_event_applied",
+        payload=applied_payload,
+        now=now,
+    )
+    r["outbox_inbox"].mark_inbox_processed(conn, tenant_id=tenant_id, event_id=inbox_event_id, processed_at=now)
+    r["execution"].release_lease(conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
+    work = aggregate_work(conn, tenant_id=tenant_id, work_id=work_id, now=now)
+    return {
+        "inbox_outcome": inbox_result.outcome,
+        "applied": True,
+        "classification": "APPLY",
+        "task": updated_task,
+        "work": work,
+        "evidence": evidence_obj,
+    }
+
+
+def _default_schedule_auth_check(conn, *, tenant_id: str, work: dict[str, Any], task: dict[str, Any], as_of: str) -> tuple[bool, bool]:
+    r = _repos()
+    auth_ctx = work.get("authority_context") or {}
+    auth_ref = auth_ctx.get("execution_authorization_id")
+    if not auth_ref:
+        return True, True
+    auth_id = str(auth_ref["id"])
+    row = conn.execute(
+        """
+        SELECT approval_refs, grant_refs, expiry, manifest_hash
+        FROM execution_authorization
+        WHERE tenant_id = %s AND id = %s
+        """,
+        (tenant_id, auth_id),
+    ).fetchone()
+    if row is None:
+        return False, False
+    approval_refs, grant_refs, expiry, _manifest_hash = row
+    if expiry is not None and _iso(expiry) <= as_of:
+        return False, True
+    for ref in approval_refs or []:
+        if not r["approval"].approval_is_effective(conn, tenant_id=tenant_id, approval_id=str(ref["id"]), now=as_of):
+            return False, True
+    for ref in grant_refs or []:
+        if not r["approval"].approval_is_effective(conn, tenant_id=tenant_id, approval_id=str(ref["id"]), now=as_of):
+            return False, True
+    return True, True
+
+
+def evaluate_due_schedules(
+    conn,
+    *,
+    tenant_id: str,
+    as_of: str,
+    auth_checker: Callable[[dict[str, Any], dict[str, Any]], tuple[bool, bool]] | None = None,
+    capability_checker: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
+    escalation_owner: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """對 operation_schedule 到期項目重新驗證授權、owner_revision、能力及來源版本。"""
+    r = _repos()
+    due_rows = r["full_v1"].due_operations(conn, as_of=as_of)
+    decisions: list[dict[str, Any]] = []
+    for row in due_rows:
+        task_id = str(row["task_id"])
+        work_id = str(row["work_id"])
+        task = r["execution"].get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
+        work = r["work"].get_work(conn, tenant_id=tenant_id, work_id=work_id)
+        if task is None or work is None:
+            continue
+        case = r["case"].get_case(conn, tenant_id=tenant_id, case_id=str(work["case_id"]))
+        owner_ok = case is not None and case["owner_revision"] == task["owner_revision"]
+        source_ok = row["next_action"] != "REASSESS"
+        if auth_checker is not None:
+            auth_ok, hash_ok = auth_checker(task, work)
+        else:
+            auth_ok, hash_ok = _default_schedule_auth_check(conn, tenant_id=tenant_id, work=work, task=task, as_of=as_of)
+        cap_ok = capability_checker(task, work) if capability_checker is not None else True
+
+        decision = policy.revalidate_schedule(
+            task_status=task["status"],
+            schedule_state=row["state"],
+            authorization_valid=auth_ok,
+            approval_hash_matches=hash_ok,
+            source_revision_current=source_ok,
+            owner_revision_matches=owner_ok,
+            capability_available=cap_ok,
+        )
+        if decision.action in ("REASSESS", "BLOCK"):
+            ev_type = "execution.schedule_blocked" if decision.action == "BLOCK" else "execution.schedule_reassess_required"
+            ev_payload = {
+                "task_id": task_id,
+                "business_key": task["business_key"],
+                "action": decision.action,
+                "reasons": list(decision.reasons),
+            }
+            r["work"].append_work_event(
+                conn,
+                tenant_id=tenant_id,
+                work_id=work_id,
+                event_type=ev_type,
+                schema_version="1.0",
+                payload=ev_payload,
+                occurred_at=as_of,
+            )
+            _append_work_outbox(
+                conn,
+                tenant_id=tenant_id,
+                work_id=work_id,
+                event_type=ev_type,
+                payload=ev_payload,
+                now=as_of,
+            )
+            if decision.action == "BLOCK" and escalation_owner is not None:
+                r["work"].create_escalation_if_absent(
+                    conn,
+                    tenant_id=tenant_id,
+                    escalation_id=str(uuid.uuid4()),
+                    work_id=work_id,
+                    task_id=task_id,
+                    reason=f"排程任務 {task['business_key']} 因 {','.join(decision.reasons)} 停止自動派送",
+                    owner=escalation_owner,
+                    due_at=as_of,
+                )
+        decisions.append({
+            "task_id": task_id,
+            "work_id": work_id,
+            "business_key": task["business_key"],
+            "action": decision.action,
+            "reasons": decision.reasons,
+        })
+    return decisions
+
+
+def check_overdue_deadlines(
+    conn,
+    *,
+    tenant_id: str,
+    now: str,
+    owner: dict[str, Any],
+    escalation_due_at: str | None = None,
+) -> list[dict[str, Any]]:
+    """逾期仍為 WAITING／UNKNOWN 的任務建立冪等 Escalation，不直接改成 FAILED。"""
+    r = _repos()
+    created: list[dict[str, Any]] = []
+    for task in r["execution"].list_tasks_overdue_for_escalation(conn, tenant_id=tenant_id, now=now):
+        esc, is_new = r["work"].create_escalation_if_absent(
+            conn,
+            tenant_id=tenant_id,
+            escalation_id=str(uuid.uuid4()),
+            work_id=str(task["work_id"]),
+            task_id=str(task["id"]),
+            reason=f"{task['operation']} 已超過查核期限 {task['deadline']}，目前仍為 {task['status']}",
+            owner=owner,
+            due_at=escalation_due_at or now,
+        )
+        if is_new:
+            created.append(esc)
+    return created
 
 
 def tasks_as_dicts(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:

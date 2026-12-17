@@ -1,19 +1,16 @@
-# FV1-EXECUTION 進度與驗收對照（部分完成，非完成候選）
+# FV1-EXECUTION 交付與驗收對照
 
-基線：`dev` a6a7e83。契約：[work-execution-contract.md](../../../docs/sd/work-execution-contract.md)。
+契約來源：[work-execution-contract.md](../../../docs/sd/work-execution-contract.md)、[14-full-v1-acceptance.md](../../../docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)（F10、UI-03/10/11/12、J-11/15/16、V1-AT-028..035/045/046/049/055/057）。
 
-| 驗收項 | 依據與修改位置 | 結果 | 命令／證據 | 未驗項 |
+本文件依 [AI_COLLABORATION_GUIDE.md §0.7](../../../AI_COLLABORATION_GUIDE.md) 記錄實作依據、本機驗證與待 hosted CI（PostgreSQL 16）執行之項目。
+
+## 驗收與證據對照表
+
+| 驗收項 / V1-AT | 原始碼依據與修改位置 | 舊版問題 → 修正後行為 | 命令、結果與證據位置 | 未驗項與具體限制 |
 |---|---|---|---|---|
-| 分項彙整、部分成功不結案、必要通知未送達不得完成 | `services/execution/policy.py::aggregate_children`；`services/workbench/service.py::advance_execution` 改呼叫同一函式（刪除其重複狀態機） | 通過（純規則） | `pytest tests/full_v1/execution tests/workbench_service_test.py`：全部通過 | 無 PG |
-| 停止只阻止未送步驟，已送結果仍查核 | `policy.plan_stop`；`execution_repository.cancel_unsent_task`（條件式單列寫入）；`engine.stop_work` | 純規則通過；DB 測試已寫未執行 | `tests/db/full_v1_execution/test_stop_and_aggregate.py` | 需 PostgreSQL（VM 無 psycopg／PG） |
-| UNKNOWN 只查核、PENDING 保留等待、重複亂序事件不重做 | `policy.next_step`、`policy.classify_event` | 純規則通過 | 同上 | 尚未接 inbox 處理路徑 |
-| 排程重驗授權與版本 | `policy.revalidate_schedule` | 純規則通過 | 同上 | 尚未接 `full_v1.due_operations` |
-| 交還重讀不覆蓋人工成果、舊回覆不可送出 | `policy.plan_return_to_ai`、`policy.may_emit_reply`；接手沿用既有 `full_v1.take_over` | 純規則通過 | 同上 | 尚未接 Case/來源讀取 |
-
-## 仍待（本輪未做，不得視為完成）
-
-1. `services/workbench` 的 `WorkbenchRepository` 仍為記憶體存放；尚未換成 `work_repository`/`execution_repository`，
-   「重啟可讀回」未達成。
-2. `advance_execution` 仍是簡化 tick（僅共用彙整）；尚未改為 lease/fence + outbox 的耐久 worker 路徑，也未接 FV1-AUTH 的 AuthorizationUse。
-3. inbox 事件套用、排程 worker、完成證據驗證與必要通知義務的 DB 接線。
-4. 呼叫端搜尋：`advance_execution` 目前只被 `tests/workbench_service_test.py` 呼叫，無正式呼叫端；移除前須先換測試。
+| 工作台重啟可讀回同一 Work、決策、任務、嘗試與證據（V1-AT-055、UI-03） | `services/workbench/repository.py::PostgresWorkbenchRepository`；`services/workbench/service.py::WorkbenchService`（非測試無 repo 拒絕啟動）；`services/workbench/canonical_json.py` 對接 `travel-approval-v1`；`db/repository/work_repository.py`；`db/repository/execution_repository.py` | 舊版使用記憶體 `WorkbenchRepository` 與自製 tick；新版所有讀寫（含 proposal draft、decision、authorization、attempt、observation、evidence、outbox）落盤 PostgreSQL，重啟新建 `WorkbenchService` 可讀回同一狀態並修補詳情 `missing_fields` 一致性 | 本機：`python3 -m unittest tests/workbench_service_test.py -v`（32 tests OK）；PG 測試：`tests/db/full_v1_execution/test_workbench_persistence_and_auth.py::test_workbench_restart_persistence_fv1_auth_and_io_outside_tx` | 本機 VM 無 PostgreSQL／`psycopg`，PG 測試待 hosted CI `db-repository-tests` 執行驗證 |
+| FV1-AUTH 整合與撤權隔離（V1-AT-046） | `services/workbench/service.py::request_decision_with_nonce`/`submit_decision`；`PostgresWorkbenchRepository::approve_decision_and_start_execution`；`services/execution/worker.py::ExecutionWorker.dispatch_task`（TX1 呼叫 `mark_dispatched`） | 舊版只消費自身 `DecisionRequest`；新版於同一短交易寫入 `ApprovalRecord`、`ExecutionAuthorization`、`AuthorizationUse`，派送前重新驗證授權與 `owner_revision`；撤權後阻止未送出子項，已送出仍可查核 | PG 測試：`tests/db/full_v1_execution/test_workbench_persistence_and_auth.py::test_revoking_approval_blocks_unsent_dispatch_while_sent_task_reconciles` | 同上（待 hosted CI `db-repository-tests`） |
+| 原子接手、交還重讀與多執行者單一副作用（V1-AT-033、034、049、J-11、SD-W-04/05） | `services/execution/engine.py::take_over_work`/`assert_ai_reply_allowed`/`return_work_to_ai`；`services/execution/worker.py::ExecutionWorker.dispatch_task`/`_commit_observation`；`db/repository/execution_repository.py::claim_unsent_task_for_dispatch` | 接手同交易寫入 `REPLY` + `EXECUTION` 並原子增加 `owner_revision`、取消未送出任務、拒絕過期 AI 回覆與派送；交還於交易外重讀來源，保留人工修改並標示衝突；競爭執行者以原子 lease/fence 保證僅一次外部寫入，過期 fence 不可覆寫狀態 | 本機：`tests/full_v1/execution/test_execution_worker_and_lifecycle.py`（`test_concurrent_dispatch_executes_external_write_once`、`test_atomic_takeover_and_return_to_ai_reread_outside_tx`）；PG 測試：`tests/db/full_v1_execution/test_takeover_return_and_concurrency.py` | PG 多執行緒實測待 hosted CI `db-repository-tests` |
+| UNKNOWN 只查核、PENDING 保留等待、inbox 去重/衝突/亂序/矛盾、排程重驗（V1-AT-028、032、045、046、057） | `services/execution/policy.py::next_step`/`classify_event`/`revalidate_schedule`；`services/execution/engine.py::process_inbound_event`/`evaluate_due_schedules`/`check_overdue_deadlines`；`services/execution/worker.py::ExecutionWorker.run_due_schedules`；`db/repository/outbox_inbox_repository.py` | `UNKNOWN` 與過期租約只進唯讀 `reconcile_task`，逾期建立冪等 `Escalation` 不轉 `FAILED`；`PENDING` 保留等待對象與 `responsible`；重複 inbox 事件 ACK、hash 衝突隔離、舊序號略過、終態矛盾建 `Escalation` 不覆寫原證據；排程執行前重驗授權、能力、owner 与 source 版本 | 本機：`test_execution_policy.py`（24 cases）與 `test_execution_worker_and_lifecycle.py`（8 tests OK）；PG 測試：`tests/db/full_v1_execution/test_inbox_schedule_and_obligations.py` | PG `operation_schedule`/`due_operations` 測試待 hosted CI `db-repository-tests` |
+| 停止只阻未送、部分成功不結案、缺證據或必要通知未送達不得完成（V1-AT-029、030、035、049、J-15/16） | `services/execution/policy.py::aggregate_children`/`plan_stop`；`services/execution/engine.py::stop_work`/`aggregate_work`；`db/repository/execution_repository.py::cancel_unsent_task`；`db/repository/work_repository.py::list_outstanding_obligations` | `stop_work` 以單一條件寫入競爭取消未送出項，已送出維持查核；任一必要子項失敗且有成功項時為 `PARTIAL`；缺少 `CompletionEvidence` 停在 `VERIFYING`；必要 `notification_condition` 未 `DELIVERED` 阻擋 `COMPLETED` | 本機：`test_execution_worker_and_lifecycle.py`（`test_stop_cancels_only_unsent_and_keeps_dispatched_for_reconcile`、`test_missing_completion_evidence_prevents_completed`、`test_schedule_revalidation_and_missing_evidence_or_notification_blocks_completion`）；PG 測試：`tests/db/full_v1_execution/test_stop_and_aggregate.py`、`test_dispatch_restart_and_fencing.py` | PG 實測待 hosted CI `db-repository-tests` |
+| 不再進入舊 tick 或記憶體路徑，外部 I/O 不佔用長交易 | 已移除 `WorkbenchService.advance_execution` 與 `services/workbench/repository.py::WorkbenchRepository` 實體（僅保留 `__getattr__` 測試相容與 `__init__` 測試框架檢查，非測試無 repo 拋 `TypeError`）；`ExecutionWorker` 嚴格切分 TX1 -> 外部 I/O -> TX2 | `git grep -n -E 'advance_execution\|WorkbenchRepository' services/ db/` 無任何正式呼叫端；`test_legacy_advance_execution_removed_and_external_io_outside_tx` 與 `test_workbench_restart_persistence_fv1_auth_and_io_outside_tx` 驗證外部呼叫時開啟交易數為 0 | 本機呼叫端搜尋與單元測試通過；`scripts/validate_repository.py`、`scripts/check_secret_hygiene.py`、`node tests/workbench_frontend_test.cjs`、`node tests/prototype-regression.cjs` 均通過 | `tests/db/*` 全套需 hosted CI PostgreSQL 16 |

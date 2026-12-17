@@ -34,6 +34,25 @@ def test_failed_and_cancelled_only_without_done():
     assert policy.aggregate_children([child("A", "CANCELLED")]).work_status == "CANCELLED"
 
 
+def test_outstanding_obligations_block_completion():
+    done = [child("WEB", "DONE")]
+    pending_notif = [{"id": "n1", "status": "ACCEPTED", "label": "notification:ticket"}]
+    agg_wait = policy.aggregate_children(done, outstanding_obligations=pending_notif)
+    assert agg_wait.work_status == "WAITING_EXTERNAL"
+    assert agg_wait.waiting_reason == "KNOWN_PENDING"
+    assert not agg_wait.can_complete
+
+    unknown_notif = [{"id": "n2", "status": "UNKNOWN", "label": "notification:ticket"}]
+    agg_unk = policy.aggregate_children(done, outstanding_obligations=unknown_notif)
+    assert agg_unk.work_status == "WAITING_EXTERNAL"
+    assert agg_unk.waiting_reason == "RESULT_UNKNOWN"
+
+    failed_notif = [{"id": "n3", "status": "FAILED", "label": "notification:ticket", "reason": "bounce"}]
+    agg_part = policy.aggregate_children(done, outstanding_obligations=failed_notif)
+    assert agg_part.work_status == "PARTIAL"
+    assert not agg_part.can_complete
+
+
 def test_stop_cancels_only_unsent_and_keeps_sent_for_reconcile():
     tasks = [
         {"id": "g", "kind": "GROUP", "status": "EXECUTING"},
@@ -84,7 +103,8 @@ BASE = dict(
     ({"approval_hash_matches": False}, "BLOCK", ("APPROVAL_CONTENT_CHANGED",)),
     ({"owner_revision_matches": False}, "BLOCK", ("OWNER_REVISION_STALE",)),
     ({"source_revision_current": False}, "REASSESS", ("SOURCE_VERSION_CHANGED",)),
-    ({"task_status": "UNKNOWN", "authorization_valid": False}, "RECONCILE", ()),
+    ({"capability_available": False}, "BLOCK", ("CAPABILITY_UNAVAILABLE",)),
+    ({"task_status": "UNKNOWN", "authorization_valid": False, "capability_available": False}, "RECONCILE", ()),
     ({"schedule_state": "SENT"}, "RECONCILE", ()),
     ({"task_status": "DONE"}, "NONE", ()),
 ])
