@@ -704,10 +704,15 @@ class FulfillmentService:
         record_inbound_event itself; and a webhook arriving after the task is
         already DONE/FAILED/CANCELLED is acknowledged into the inbox but
         never allowed to change task/Work state."""
+        task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
+        account_id = self._booking_account_id(tenant_id)
+        if task is not None and _is_booking_root(task):
+            self._assert_booking_binding(conn, tenant_id, task)
+
         raw_payload = {"task_id": task_id, "outcome": outcome, "external_ref": external_ref}
         raw_hash = _hash_snapshot(raw_payload)
         inbox_result = outbox_inbox_repository.record_inbound_event(
-            conn, tenant_id=tenant_id, event_id=event_id, connector_account_id=None, environment="MOCK",
+            conn, tenant_id=tenant_id, event_id=event_id, connector_account_id=account_id, environment="MOCK",
             producer=producer, source_event_id=source_event_id, raw_hash=raw_hash, raw_payload=raw_payload,
         )
         if inbox_result.outcome == outbox_inbox_repository.InboxOutcome.CONFLICT:
@@ -722,7 +727,6 @@ class FulfillmentService:
         else:
             inbox_event_id = event_id
 
-        task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
         if task is None or not _is_booking_root(task) or task["status"] not in ("WAITING", "UNKNOWN"):
             outbox_inbox_repository.mark_inbox_processed(conn, tenant_id=tenant_id, event_id=inbox_event_id, processed_at=now)
             return {
@@ -738,7 +742,8 @@ class FulfillmentService:
             # Leave the inbox RECEIVED: a scheduler can safely replay it once
             # the holder finishes, rather than applying under a stale fence.
             return {"inbox_outcome": inbox_result.outcome, "applied": False, "task_status": task["status"]}
-        _require_booking_root(lease)
+        _require_same_booking(task, lease)
+        self._require_booking_source(tenant_id, lease["request_snapshot"])
         task = lease
 
         attempt_id = _new_id()
@@ -903,17 +908,22 @@ class FulfillmentService:
 
         return payload
 
+    def _booking_account_id(self, tenant_id):
+        account = getattr(self._connector, "account", None)
+        account_id = getattr(account, "account_id", None)
+        if getattr(account, "tenant_id", None) != tenant_id or not _is_uuid(account_id):
+            raise WorkPhaseMismatchError("booking connector account mismatch")
+        return account_id
+
     def _require_booking_source(self, tenant_id, payload):
         quote = payload.get("quote")
         if not isinstance(quote, dict) or quote.get("kind") != "experience":
             raise WorkPhaseMismatchError("no booking.create dispatch adapter for this quote")
         inventory = quote.get("inventory_source")
         source = inventory.get("account") if isinstance(inventory, dict) else None
-        account = getattr(self._connector, "account", None)
         if (payload.get("tenant_id") != tenant_id or not isinstance(source, dict)
                 or inventory.get("tenant_id") != tenant_id or source.get("tenant_id") != tenant_id
-                or not _is_uuid(source.get("id")) or getattr(account, "tenant_id", None) != tenant_id
-                or getattr(account, "account_id", None) != source["id"]):
+                or self._booking_account_id(tenant_id) != source.get("id")):
             raise WorkPhaseMismatchError("booking connector account mismatch")
 
     def _revalidate_quote(self, tenant_id, payload, now):
