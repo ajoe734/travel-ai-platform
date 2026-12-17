@@ -47,3 +47,39 @@
 - `python3 scripts/validate_repository.py`，12 原檔、426 本機文件連結、5 段 JavaScript 通過。
 
 未執行 PG、瀏覽器、真實供應商、真人聯絡或部署。候選 SHA、Antigravity2 獨審與 CI 以 PR 和機器交接紀錄為準。
+
+## FV1-CHANNELS-DEV-4 訂單回覆撤權重判 v1.1
+
+從指定 dev `5890e492d38d5148cdc7a33d7cfe67b766414b6f` 快轉至
+`43d2e9091216ad52d5e26aced736abeda200c030`，期間只有發布模組異動。本修訂補充上方第 2、3 步。
+
+`prepare_reply` 保留讀取前的權限檢查與成交資料四欄比對。在 `_render` 完成最後的
+`scale_for` 查詢後，以原 Subject 和案件再次呼叫 `IdentityResolver.current_view`。
+`identity_resolution.py::_resolve` 重新核對渠道主體、證據撤回、租戶、案件與當前旅客。
+`outbound.py::prepare_reply` 要求旅客仍與查單時相同，且原訂單仍可見。即使新旅客看得到同一單、
+擬稿完全相符，旅客改綁後仍回 None。其他工作或訂單清單異動不影響本單。
+兩次查核各自持鎖，鎖內的身分與案件查詢限同步本機唯讀，成交與精度查詢均在鎖外。
+
+核對全庫 Python 呼叫端，正式輸出入口為 `prepare_reply`，直接呼叫位於
+`tests/full_v1/conversations/test_outbound*.py`。人工交還的 `handoff.py::resume_plan`
+讀取可見引用，沒有產生訂單文字。收件、歷史與無單號客訴沿用原契約。
+FV1-CHANNELS 須在實際發送與重試前重判權限，接回上方第 5 步的耐久交易與送達驗證。
+本次快照僅涵蓋函式內最後查核時點。
+
+### 驗收紀錄（協作規範 §0.7）
+
+首次交審。舊版加回歸案例為 `5234052cacb3547d8e5e72095f56977d663d80ed`，
+修正為 `0e9e3206b3cc0bbd23a5ceb9683f8dd7c4765418`，後續僅補本契約。
+下表 A、B、C 使用 db/requirements.txt 環境，合成身分、案件、成交與精度來源，執行正式判定。
+
+| 觸發情境 | 依據與案例 | 舊版 → 修正 | 驗證 | 未驗範圍 |
+| --- | --- | --- | --- | --- |
+| 查單中拆分且來源仍回原單 | prepare_reply、test_split_during_read_terms | 洩露日期、TWD 2480、集合點與限制 → None，保留原文 | A | 真實訂單來源 |
+| 格式化時拆分、改綁、移除訂單、錯租戶或錯案 | current_view、prepare_reply、test_access_changes_during_formatting | 五例回傳舊稿 → 五例均拒絕 | A | 跨程序撤權 |
+| 合法訂單、拆分後無單號客訴與原文 | test_unrelated_visibility_change_and_complaint_after_split | 前後均通過 | A | 正式渠道與客訴流程 |
+| 身分、接手與多語限制 | test_identity_resolution.py、test_handoff.py、test_outbound.py | 既有行為回歸通過 | B、C | PG、瀏覽器與實際送達 |
+
+- A `python -m pytest -q tests/full_v1/conversations/test_outbound_revocation.py` 舊版 6 失敗、1 通過（退出 1），修正後 7 通過（退出 0）。
+- B `python -m pytest -q tests/full_v1/conversations` 73 通過（退出 0）。
+- C `python -m pytest tests --ignore=tests/db -q --disable-warnings` 962 通過、307 警告（退出 0）。
+- 修正後上述測試均無失敗或略過。候選 SHA、靜態檢查、CI 與獨審結果依本卡交接及 PR 紀錄。
