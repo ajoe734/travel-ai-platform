@@ -14,7 +14,7 @@ def event_id(binding, kind):
 
 def window(start: date, end: date, timezone: str, minimum_sample: int, source_keys):
     ZoneInfo(timezone)
-    keys = list(source_keys)
+    keys = [tuple(key) for key in source_keys]
     if (type(start) is not date or type(end) is not date or start >= end
             or type(minimum_sample) is not int or minimum_sample < 1
             or not keys or any(kind not in ("case", "order", "work")
@@ -44,7 +44,8 @@ def observations(plan, sources, now):
         raise ValueError("OBSERVATION_SCOPE_MISMATCH")
     if sorted([s.kind, s.ref] for s in snapshots) != plan["sources"]:
         raise ValueError("OBSERVATION_SOURCES_MISMATCH")
-    if any(parse_timestamp(s.updated_at) > parse_timestamp(now) for s in snapshots):
+    instant = parse_timestamp(now)
+    if any(parse_timestamp(s.updated_at) > instant for s in snapshots):
         raise ValueError("FUTURE_SNAPSHOT")
     start, end = date.fromisoformat(plan["start"]), date.fromisoformat(plan["end"])
     results = []
@@ -53,6 +54,11 @@ def observations(plan, sources, now):
                                        case_id=plan["case_id"], start=lower, end=upper,
                                        minimum_sample=plan["minimum_sample"])
         for item in items:
+            cutoff = parse_timestamp(item["period_end"])
+            stale = [ref["ref"] for ref in item["evidence_refs"]
+                     if ref["status"] == "ok" and parse_timestamp(ref["updated_at"]) < cutoff]
+            if stale:
+                item["coverage"].update(partial=True, complete=False, empty=False, stale_sources=stale)
             item["coverage"].update(proposal_id=plan["proposal_id"], proposal_revision=plan["revision"],
                                     work_id=plan["work_id"], period=period)
             results.append(item)

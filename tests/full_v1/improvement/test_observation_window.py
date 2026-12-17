@@ -51,3 +51,13 @@ def test_independent_caveats():
 def test_no_silent_source_replacement(sources):
     with pytest.raises(ValueError, match="MISMATCH"):
         observations(PLAN, sources, END)
+
+
+def test_snapshot_cutoff_and_future_evidence():
+    earlier = replace(SOURCE, updated_at="2026-01-02T15:00:00Z")
+    before, after = observations(PLAN, [earlier], END)
+    assert before["coverage"]["complete"]
+    assert not after["coverage"]["complete"] and after["coverage"]["partial"]
+    assert after["coverage"]["stale_sources"] == ["crm"]
+    with pytest.raises(ValueError, match="FUTURE_SNAPSHOT"):
+        observations(PLAN, [replace(SOURCE, updated_at="2026-01-03T00:00:00Z")], END)
