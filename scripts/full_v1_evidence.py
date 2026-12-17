@@ -9,6 +9,7 @@ receipt 若為 .log/.txt 的 CI 原始紀錄，改由紀錄內 actions/checkout 
 相同原始位元組即使分存多檔也須綁定同一執行，否則所有矛盾列均不認列。
 收據以 candidate_sha、run_id（可追查的執行識別）、log（既有 pytest -v
 輸出文字，不含 CI 時間前綴）封裝，可供多列共用。保留原始執行紀錄，不需重跑或改寫。
+清單可省略執行識別。雙方明列的 run_id、run_attempt、job 須逐欄相符。
 059 另需供應商測試或正式環境收據的 account_scope 和 operations。
 清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕整份清單或該份收據。
 
@@ -33,11 +34,12 @@ RESULT = re.compile(
 )
 PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-CHECKOUT_GROUP = re.compile(r"^##\[group\]Run actions/checkout(?:@(?P<ref>\S*))?$", re.IGNORECASE)
-CHECKOUT_CMD = re.compile(r"^\[command\](?:/\S+/)?git log -1 --format='?%H'?$")
-FULL_SHA = re.compile(r"'?([0-9a-f]{40})'?")
+RUN_GROUP = re.compile(r"^##\[group\]Run\s+", re.IGNORECASE)
+CHECKOUT_GROUP = re.compile(r"actions/checkout(?=@|\s|$)", re.IGNORECASE)
+CHECKOUT_CMD = re.compile(r"^\[command\](?:/\S+/)?git log -1 --format=(.*)$")
+FULL_SHA = re.compile(r"(?P<quote>'?)(?P<sha>[0-9a-f]{40})(?P=quote)")
 RAW_SUFFIXES = (".log", ".txt")
-RAW_FIELDS = ("run_id", "run_attempt", "job")
+BINDING_FIELDS = ("run_id", "run_attempt", "job")
 
 
 def present(value):
@@ -87,22 +89,30 @@ def parse_ci_log(text):
     first_end = None
     number = 0
     while number < len(lines):
-        head = CHECKOUT_GROUP.match(lines[number].strip())
+        header = lines[number].strip()
+        run = RUN_GROUP.match(header)
+        head = run and CHECKOUT_GROUP.match(header, run.end())
         if not head:
             number += 1
             continue
-        bad_ref = not head.group("ref")
+        # 先辨識 action，再驗證 ref，避免格式錯誤的檢出被當成其他步驟。
+        bad_ref = not re.fullmatch(r"@\S+", header[head.end():])
         end = next((i for i in range(number + 1, len(lines))
-                    if lines[i].strip().startswith("##[group]Run ")), len(lines))
+                    if RUN_GROUP.match(lines[i].strip())), len(lines))
         step_found = []
         pos = number + 1
         while pos < end:
-            if CHECKOUT_CMD.fullmatch(lines[pos].strip()):
+            command = CHECKOUT_CMD.fullmatch(lines[pos].strip())
+            if command:
+                if command[1] not in ("%H", "'%H'"):
+                    step_found.append(None)
+                    pos += 1
+                    continue
                 nxt = pos + 1
                 while nxt < end and not lines[nxt].strip():
                     nxt += 1
                 found = FULL_SHA.fullmatch(lines[nxt].strip()) if nxt < end else None
-                step_found.append(found[1] if found else None)
+                step_found.append(found["sha"] if found else None)
                 if first_end is None and not bad_ref:
                     first_end = nxt if found else pos
                 pos = nxt + 1 if found else pos + 1
@@ -115,27 +125,17 @@ def parse_ci_log(text):
     return "\n".join(lines[first_end + 1:]), checkouts
 
 
+def normalize_binding_field(field, value):
+    if field != "run_attempt":
+        return value.strip() if present(value) else None
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    attempt = str(value).strip()
+    return attempt if re.fullmatch(r"[1-9][0-9]*", attempt, re.ASCII) else None
+
+
 def normalize_binding(row):
-    """run_id、job 須為非空字串；run_attempt 須為正整數（int 或十進位字串，不含 bool、0、前導 0）。"""
-    attempt = row.get("run_attempt")
-    if isinstance(attempt, bool) or not isinstance(attempt, (int, str)):
-        return None
-    attempt = str(attempt).strip()
-    if not re.fullmatch(r"[1-9][0-9]*", attempt, re.ASCII):
-        return None
-    if not (present(row.get("run_id")) and present(row.get("job"))):
-        return None
-    return {"run_id": row["run_id"].strip(), "run_attempt": attempt, "job": row["job"].strip()}
-
-
-def missing_binding(row):
-    miss = []
-    for f in RAW_FIELDS:
-        probe = {"run_id": "1", "run_attempt": "1", "job": "1"}
-        probe[f] = row.get(f)
-        if normalize_binding(probe) is None:
-            miss.append(f"missing_{f}")
-    return miss
+    return {field: normalize_binding_field(field, row.get(field)) for field in BINDING_FIELDS}
 
 
 def read_raw_receipt(path, binding):
@@ -195,13 +195,14 @@ def prepare_receipt(row, sha, directory, cache, bindings):
         binding = None
         if path.suffix.lower() in RAW_SUFFIXES:
             binding = normalize_binding(row)
-            if binding is None:
-                return None, missing_binding(row)
+            missing = [f"missing_{field}" for field, value in binding.items() if value is None]
+            if missing:
+                return None, missing
         if path not in cache:
             cache[path] = read_receipt(path, sha, binding)
         if binding is not None:
             digest = cache[path][0]["raw_sha256"]
-            bindings[digest].add(tuple(binding[f] for f in RAW_FIELDS))
+            bindings[digest].add(tuple(binding[f] for f in BINDING_FIELDS))
         return path, []
     except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError):
         return None, ["unreadable_receipt"]
@@ -232,6 +233,16 @@ def check_row(row, spec, sha, prepared, cache, bindings, trace):
     receipt, results, is_raw = cache[path]
     if is_raw and len(bindings[receipt["raw_sha256"]]) > 1:
         return "not_run", ["conflicting_receipt_binding"]
+
+    if not is_raw:
+        declared = normalize_binding(row)
+        recorded = normalize_binding(receipt)
+        for field in BINDING_FIELDS:
+            if field in row and field in receipt:
+                if declared[field] is None or declared[field] != recorded[field]:
+                    issues.append(f"{field}_mismatch")
+        if issues:
+            return "not_run", issues
 
     for field in ("environment", "data_source", "entry"):
         if field in receipt and receipt[field] != row[field]:

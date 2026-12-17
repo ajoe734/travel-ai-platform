@@ -83,26 +83,42 @@ def _render(terms: OrderTerms, locale: str, scale_for: ScaleLookup) -> str | Non
     return f"Date: {when}. Order total: {price}. Meeting point: {point}. Restrictions: {', '.join(limits)}."
 
 
+@dataclass(frozen=True)
+class ReplyAccess:
+    resolver: IdentityResolver
+    read_state: Callable[[str, str], HandoffState | None]
+
+    def allows(self, output: AiOutput) -> bool:
+        state = self.read_state(output.tenant_id, output.case_id)
+        return state is not None and decide_output(state, output).allowed
+
+    def confirm(self, subject: Subject, output: AiOutput, order: tuple[str, str] | None) -> bool:
+        # 接手版本單調遞增。兩側皆符合原版，才可採用中間的身分快照。
+        if not self.allows(output):
+            return False
+        if order is None:
+            return True
+        traveler_id, order_id = order
+        view = self.resolver.confirmed_view(subject, output.case_id, lambda: self.allows(output))
+        return view is not None and view.traveler_id == traveler_id and order_id in view.order_ids
+
+
 def prepare_reply(
-    *, subject: Subject, output: AiOutput, resolver: IdentityResolver,
+    *, subject: Subject, output: AiOutput, access: ReplyAccess,
     locale: str, purpose: Literal["ORDER_TERMS", "COMPLAINT"],
-    read_state: Callable[[str, str], HandoffState | None],
     read_terms: Callable[[str, str, str, str], OrderTerms | None],
     scale_for: ScaleLookup, order_id: str | None = None, draft: str | None = None,
 ) -> str | None:
     """送出前重判。可比對不可信擬稿，僅回傳重新產生的文字，無送達副作用。"""
-    def allowed_now() -> bool:
-        state = read_state(output.tenant_id, output.case_id)
-        return state is not None and decide_output(state, output).allowed
-
     if (output.kind != "REPLY" or output.operation_key is not None
             or subject.tenant_id != output.tenant_id
-            or type(locale) is not str or locale not in _COMPLAINT or not allowed_now()):
+            or type(locale) is not str or locale not in _COMPLAINT or not access.allows(output)):
         return None
     if purpose == "COMPLAINT" and order_id is None:
+        order = None
         text = _COMPLAINT[locale]
     elif purpose == "ORDER_TERMS" and type(order_id) is str and order_id.strip():
-        view = resolver.current_view(subject, output.case_id)
+        view = access.resolver.current_view(subject, output.case_id)
         if view is None or order_id not in view.order_ids:
             return None
         scope = (subject.tenant_id, output.case_id, view.traveler_id, order_id)
@@ -112,13 +128,9 @@ def prepare_reply(
         text = _render(terms, locale, scale_for)
         if text is None:
             return None
-        # 成交來源與幣別精度查詢期間都可能撤權。最後只核對本次輸出的範圍。
-        current = resolver.current_view(subject, output.case_id)
-        if (current is None or current.traveler_id != view.traveler_id
-                or order_id not in current.order_ids):
-            return None
+        order = (view.traveler_id, order_id)
     else:
         return None
     if draft is not None and (type(draft) is not str or draft != text):
         return None
-    return text if allowed_now() else None
+    return text if access.confirm(subject, output, order) else None

@@ -116,3 +116,47 @@ prepare_reply 在查單或選取客訴文字前，以及文字與擬稿比對通
 - C `python -m pytest tests --ignore=tests/db -q --disable-warnings` 1079 通過、307 警告（退出 0）。
 - D `git grep -l prepare_reply -- '*.py'` 僅上列四檔（退出 0）。
 - 修正版無測試失敗或略過。未執行 PG、瀏覽器、真實供應商、發訊或部署。最終 SHA、靜態檢查、獨審與 CI 依交接及 PR 紀錄。
+
+## FV1-CHANNELS-DEV-6 最後查核的一致性 v1.3
+
+接續 #97、#103，基線 `a863a0bc21e397c2bd967e1239d43b17f05a017a` 包含指定的
+`5733b243fd3390bd9e8be8b7ed5c50c248710040`。本節取代 v1.1、v1.2 分開做的最後判定。
+服務端以必填的 `access=ReplyAccess(resolver, read_state)` 呼叫 `prepare_reply`，
+移除原先分開的兩個參數與 allowed_now。入口仍先核對接手與查單權限，查單及精度讀取都在鎖外。
+
+1. 成交資料與擬稿比對通過後，`ReplyAccess.confirm` 先用原 AiOutput 讀取並核對接手狀態。
+   無單號客訴到此為止，全程不讀身分、案件、訂單或精度。
+2. 訂單經 `IdentityResolver.confirmed_view` 在鎖內記下可見性版本，依原 Subject 與案件重新
+   解析可見範圍。釋鎖後再讀一次接手狀態，兩次都要通過同一 AiOutput 的 decide_output。
+   read_state 必須讀取當前權威值，接手版本依 apply_event 單調遞增且不可重用。
+   因此即使身分查詢期間接手又交還，也無法用舊版通過。
+3. 最後在鎖內確認可見性版本未變，並以不可變快照核對原旅客與訂單。共同有效時點為
+   最後一次接手讀取。split 自動推進可見性版本，其他本機改綁與案件可見性寫入須在同一
+   resolver 的 `with resolver.visibility_change():` 內更新。此區段及 verified_link、visible_case
+   只允許同步本機資料存取，不得重入解析器。read_state 在鎖外，可同步觸發 split。
+   版本涵蓋整個實例，確認途中即使其他主體寫入也會保守拒絕。版本不符回 None，
+   查詢異常向上傳遞，均不得回退到擬稿。
+
+這項保證限共用上述寫入邊界的單一實例。FV1-CHANNELS 從第 5 步接回，將跨程序權威讀取、
+發送前重判與耐久 outbox 寫入納入同一交易，重試時重判，另驗正式渠道與送達證據。
+
+### 驗收紀錄（協作規範 §0.7）
+
+首次交審。舊版加重現測試 `ab59b9acc8e1ea8a9fe937e7363fb98d04862f87`，修正及完整測試
+`f68d8912d16a863df3ad4524328e83536c4c6acc`，後續僅更新本契約。合成來源搭配正式
+IdentityResolver、prepare_reply、apply_event 與 decide_output，使用 db/requirements.txt 環境。
+
+| 觸發情境 | 原始碼與案例 | 舊版 → 修正版 | 命令 | 未驗範圍 |
+| --- | --- | --- | --- | --- |
+| 第二次 read_state 內 split、改綁或撤單後回原 AI v0 | outbound.py 的 ReplyAccess.confirm、test_outbound_interleaving.py 的 test_final_lookup | 三例均回含日期、TWD 2480、大廳與限制的完整舊稿 → 三例均 None | A | 真實身分來源 |
+| 身分讀取期間接手、交還、案件逾時，或最後確認期間撤權 | identity_resolution.py 的 confirmed_view、visibility_change 與同上案例 | 保留原三例拒絕或傳遞例外，第三次讀取新增三例均拒絕 | A | 跨程序同步 |
+| 合法雙語與無單號客訴、各次接手查詢異常 | test_outbound.py 的 test_only_public_text、test_unverified_complaint_without_order，test_outbound_handoff.py 的 test_final_state、test_read_error_never_returns_draft | 原文保留、客訴不查私單、逾時不回稿 | B、C | 正式渠道 |
+| 所有輸出端、既有撤權與回歸 | prepare_reply 與 test_outbound{,_handoff,_revocation,_interleaving}.py | 全部採 ReplyAccess，無舊入口 | B、C、D | 同版獨審、CI 依機器交接與 PR |
+
+- A `python -m pytest -q tests/full_v1/conversations/test_outbound_interleaving.py --tb=short` 舊版 3 失敗、3 通過、0 略過（退出 1），修正版 9 通過（退出 0）。
+- B `python -m pytest -q tests/full_v1/conversations` 102 通過（退出 0）。
+- C `python -m pytest tests --ignore=tests/db -q --disable-warnings` 1202 通過、307 警告（退出 0）。
+- D `git grep -l prepare_reply -- '*.py'` 僅上列五檔（退出 0）。
+- `python3 scripts/validate_repository.py` 通過 12 原檔、532 本機文件連結、5 段 JavaScript（退出 0）。
+
+修正版測試均 0 失敗、0 略過。未執行資料庫、瀏覽器、真實供應商、發訊、送達或部署。

@@ -11,7 +11,8 @@ END = "2026-01-02T16:00:00Z"
 PLAN = dict(window(date(2026, 1, 2), date(2026, 1, 3), "Asia/Taipei", 2,
                    [("order", "ota"), ("order", "pms")]),
             tenant_id="t", case_id="c", work_id="w", proposal_id="p", revision=1)
-BEFORE = Order("a", "2026-01-01T15:59:59.999999Z", "TWD", 1200, 200, {"fee": 100}, "verified")
+BEFORE = Order("a", "2026-01-01T15:59:59.999999Z", "TWD", 1200, 200, {"fee": 100}, "verified",
+               currency_scale_ref="twd-v1")
 AFTER = replace(BEFORE, id="b", at="2026-01-02T00:00:00+08:00")
 OTA = Source("t", "t", "ota", "1", END, "Asia/Taipei", "order", (BEFORE,))
 PMS = replace(OTA, ref="pms", rows=(AFTER,))
