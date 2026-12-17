@@ -66,10 +66,14 @@ def check_itinerary(client, x):
     ], "來源版本不符")
 
     expected = set()
+    expected_confirmations = set()
     for index in range(4):
         supplier = uuid5(store, f"supplier-{index}")
         item = uuid5(supplier, "segment")
         evidence = uuid5(item, "confirmation") if index < 3 else None
+        if evidence is not None:
+            expected_confirmations.add((store, evidence, x["work"], str(item), x["account"],
+                                        "SUPPLY_CONFIRMED", "MOCK", source["source_revision"], "v1"))
         expected.add((store, item, 1, x["case"], x["work"], supplier, x["version"], 1,
                       x["quote"], 1, str(item), "CONFIRMED" if evidence else "PENDING", evidence))
     items = client.execute("""SELECT tenant_id, id, revision, case_id::text, work_id::text,
@@ -83,6 +87,13 @@ def check_itinerary(client, x):
         (store, x["notification"], x["work"], "v1", "ticket", True, "notice:1", "DIRECT",
          "receipt-1", "QUEUED", None)
     ], "分項或通知責任不符")
+
+    confirmations = client.execute("""SELECT tenant_id, id, work_id::text, external_ref,
+                                       source_account, evidence_type, environment,
+                                       source_revision, verifier_version
+                                       FROM completion_evidence
+                                       WHERE evidence_type = 'SUPPLY_CONFIRMED'""").fetchall()
+    require(set(confirmations) == expected_confirmations, "供應確認證據不符")
 
 
 def bootstrap(admin, app):
