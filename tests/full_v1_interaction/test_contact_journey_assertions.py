@@ -2,7 +2,7 @@
 
 import pytest
 
-from contact_journey_assertions import assert_j02
+from contact_journey_assertions import assert_j02, assert_j03
 
 
 def event(kind, **fields):
@@ -58,3 +58,64 @@ def check_trace(assertion, journey, rows):
 @pytest.mark.parametrize("topic", ["接送", "早餐"])
 def test_j02(topic):
     check_trace(assert_j02, "J-02", inquiry(topic))
+
+
+def correction(status):
+    work = dict(shop="海行", case="C", work="體驗")
+    source = dict(**work, system="供應商A")
+    old = dict(version=1, date="12/19", people=2)
+    new = dict(version=2, date="12/20", people=3)
+    lookup = dict(**source, key="H", version=1)
+    rows = [
+        event("phone", **source, verified=True),
+        event("disclosure", **work, ai=True, recording=False, transcription="即時"),
+        event("voice_view", **work, state="聆聽", playback=False),
+        event("request", **work, **old),
+        event("authorized", **work, **old, grant="G", action="保留"),
+        event("hold", **source, **old, key="H", grant="G"),
+        event("queued", **work, **old, key="Q"),
+        event("speaking", **work, **old, output="S"),
+        event("voice_view", **work, **old, state="回覆", playback=False),
+        event("interrupt", **work, **new),
+        event("stop", **work, output="S", version=1),
+        event("invalidate", **work, version=1, key="Q", grant="G"),
+        event("voice_view", **work, **new, state="查核中", playback=False,
+              key="H", hold="結果待確認", summary=True),
+        event("lookup", **lookup),
+        event("wait", **work, reason="查核原保留", spoken=True),
+        event("hold_result", **lookup, status=status),
+    ]
+    if status == "UNKNOWN":
+        return rows + [
+            event("pending_view", **work, **new, key="H", status="待查核", quote=None, complete=False),
+            event("lookup", **lookup),
+        ]
+    if status == "HELD":
+        rows.extend([
+            event("change_policy", **lookup, reservation="R", policy="P", allowed=True),
+            event("change_view", **work, reservation="R", policy="P", key="H"),
+        ])
+    target = {"HELD": "R", "ABSENT": None}[status]
+    terms = dict(**new, change_of=target, quote="報價2", product="海岸半日體驗",
+                 total=3600, currency="TWD", cancellation="不可退", until="12/18 18:00",
+                 available=True)
+    return rows + [
+        event("quote_lookup", **source, **new, change_of=target),
+        event("wait", **work, reason="查詢價格與名額", spoken=True),
+        event("query_view", **work, **new, status="查詢中", quote=None),
+        event("quote_result", **source, **terms),
+        event("readback", **work, **terms, spoken=True),
+        event("late_quote", **source, **old),
+        event("quote_view", **work, **terms, consent=None, playback=False),
+        event("response", **work, value="嗯"),
+        event("consent_view", **work, version=2, quote="報價2", accepted=False),
+        event("response", **work, value="沉默"),
+        event("consent_view", **work, version=2, quote="報價2", accepted=False),
+        event("spoken_consent", **work, **terms, proof="V", explicit=True, click_required=False),
+        event("summary_view", **work, **terms, consent="V", playback=False),
+    ]
+
+
+@pytest.mark.parametrize("status", ["HELD", "ABSENT", "UNKNOWN"])
+def test_j03(status):
+    check_trace(assert_j03, "J-03", correction(status))
