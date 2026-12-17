@@ -8,7 +8,7 @@
 
 ## 驗收證據
 
-母分支為 ，以下 H 代表 ，查核時 origin/dev 為 。
+母分支為 antigravity2/fv1-aftercare-dev-7，以下 H 代表 41d1748d4f5ba49518cef1b53a42dae27a7d9d69，查核時 origin/dev 為 f6fa2cf22b4dac06151b16f1a0c354c86ac54cc8。
 
 | 驗收項 | 依據與範圍 | 原狀與本輪結果 | 命令與退出碼 | 限制 |
 | --- | --- | --- | --- | --- |
