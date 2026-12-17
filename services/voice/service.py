@@ -16,6 +16,7 @@ from .consent import Verifier, consent_evidence
 from .errors import (PaymentHandoffOwnershipRejected, ResumeChallengeRejected,
                      TransferDestinationRejected, UnsafePaymentHandoff,
                      VoiceSessionNotFound, VoiceStateConflict)
+from .query_progress import apply_progress
 from .transfer_followup import GrantLookup, retain_followup
 from .validation import confirmed_fields_are_valid, payment_link_is_safe
 
@@ -25,12 +26,14 @@ def _id() -> str:
 
 
 class VoiceService:
-    def __init__(self, *, transfer_destinations: set[str] | None = None,
+    def __init__(self, *, clock: Callable[[], datetime] | None = None,
+                 transfer_destinations: set[str] | None = None,
                  on_duty: Callable[[str, str], bool] | None = None,
                  contact_grant_lookup: GrantLookup | None = None,
                  consent_verifier: Verifier | None = None, minimum_confidence: float = 1.0) -> None:
         if type(minimum_confidence) not in (int, float) or not 0 < minimum_confidence <= 1:
             raise ValueError("invalid confidence threshold")
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._on_duty = on_duty
         self._contact_grant_lookup = contact_grant_lookup
         self._verifier = consent_verifier
@@ -212,8 +215,39 @@ class VoiceService:
         except RuntimeError as exc:
             raise VoiceStateConflict(str(exc)) from exc
 
+    def _lock_playback(self, conn: Any, tenant_id: str, session_id: str, revision: int) -> bool:
+        locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
+        if not locked:
+            raise VoiceSessionNotFound("voice session not found")
+        session, case = locked
+        return (type(revision) is int and case["demand_revision"] == revision
+                and session["case_owner_revision"] == case["owner_revision"]
+                and session["status"] == "ACTIVE")
+
+    def _enqueue_locked(self, conn: Any, tenant_id: str, session_id: str, revision: int) -> str:
+        playback_id = _id()
+        voice_repository.create_playback(conn, tenant_id=tenant_id, playback_id=playback_id,
+                                         session_id=session_id, demand_revision=revision)
+        return playback_id
+
     def create_playback(self, conn: Any, *, tenant_id: str, session_id: str, demand_revision: int) -> str:
-        playback_id = _id(); voice_repository.create_playback(conn, tenant_id=tenant_id, playback_id=playback_id, session_id=session_id, demand_revision=demand_revision); return playback_id
+        if not self._lock_playback(conn, tenant_id, session_id, demand_revision):
+            raise VoiceStateConflict("stale demand/owner revision or inactive voice session")
+        return self._enqueue_locked(conn, tenant_id, session_id, demand_revision)
+
+    def query_progress(self, conn: Any, *, tenant_id: str, session_id: str, demand_revision: int,
+                       query_id: str, event: str, audio_available: bool = True) -> dict[str, Any] | None:
+        """只有首次到期的等待事件回傳即時提示，舊事件靜默丟棄。"""
+        current = self._lock_playback(conn, tenant_id, session_id, demand_revision)
+        if not current and event != "COMPLETED":
+            return None
+        if type(demand_revision) is not int or demand_revision < 1:
+            raise VoiceStateConflict("invalid demand revision")
+        return apply_progress(
+            conn, tenant_id=tenant_id, session_id=session_id, demand_revision=demand_revision,
+            query_id=query_id, event=event, now=self._clock(), audio_available=audio_available,
+            enqueue=lambda: self._enqueue_locked(conn, tenant_id, session_id, demand_revision),
+        )
 
     def set_playback_status(self, conn: Any, *, tenant_id: str, playback_id: str, status: str) -> None:
         try: voice_repository.set_playback_status(conn, tenant_id=tenant_id, playback_id=playback_id, status=status)
