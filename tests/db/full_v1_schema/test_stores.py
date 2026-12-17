@@ -142,3 +142,26 @@ def test_partial_supply_and_delivery(conn, stores):
                 conn.execute("UPDATE notification_condition SET status='DELIVERED', evidence_id=%s",
                              (evidence,))
         assert conn.execute(complete).rowcount == 1
+
+
+def test_account_capability(conn, stores):
+    from dataclasses import replace
+    from connectors.mocks.account import MockAccount
+    from connectors.mocks.services import SupplierMock
+    from connectors.types import AuthorizationState
+
+    actor, a, b = stores
+    account = MockAccount(a["store"], a["account"], seed.OBSERVED, environment="test")
+    descriptor = SupplierMock(account, {}).describe_capability("quote.read")
+    descriptor = replace(descriptor, authorization_state=AuthorizationState.REVOKED)
+    with repo.store_transaction(conn, tenant_id=a["store"], actor_id=actor):
+        repo.record_capability(conn, tenant_id=a["store"], descriptor=descriptor, contract_version="v1")
+        assert conn.execute("""SELECT support,authorization_state,merchant_consent,
+                             operational_availability,production_enabled FROM capability_evidence""").fetchone() == (
+                                 "SUPPORTED", "REVOKED", "GRANTED", "AVAILABLE", False)
+        for change, error in [({"account_id": b["account"]}, errors.ForeignKeyViolation),
+                              ({"environment": "production"}, errors.InsufficientPrivilege)]:
+            modified = replace(descriptor, verification=replace(descriptor.verification, **change))
+            with pytest.raises(error), conn.transaction():
+                repo.record_capability(conn, tenant_id=a["store"], descriptor=modified,
+                                       contract_version="v1", evidence_ref="fixture")

@@ -4,6 +4,7 @@ DROP FUNCTION check_work_completion();
 DROP TABLE capability_evidence, operation_schedule, notification_condition, supply_item,
            ownership, identity_link, source_version, source_account;
 DROP FUNCTION check_work_obligation();
+DROP FUNCTION guard_source_order();
 ALTER TABLE completion_evidence DROP CONSTRAINT completion_evidence_tenant_id_work_id_id_key;
 ALTER TABLE quote_snapshot DROP CONSTRAINT quote_snapshot_tenant_id_case_id_id_key;
 ALTER TABLE work DROP CONSTRAINT work_tenant_id_id_completion_contract_version_key;

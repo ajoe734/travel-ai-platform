@@ -112,7 +112,9 @@ CREATE TABLE identity_link (
     CHECK ((status = 'REVOKED') = (revocation_id IS NOT NULL)),
     PRIMARY KEY (tenant_id, id, revision),
     FOREIGN KEY (tenant_id, case_id, conversation_id) REFERENCES case_conversation,
-    FOREIGN KEY (tenant_id, id, previous) REFERENCES identity_link
+    UNIQUE (tenant_id, id, revision, case_id, conversation_id, channel_identity_id, subject_id),
+    FOREIGN KEY (tenant_id, id, previous, case_id, conversation_id, channel_identity_id, subject_id)
+        REFERENCES identity_link(tenant_id, id, revision, case_id, conversation_id, channel_identity_id, subject_id)
 );
 CREATE TABLE ownership (
     tenant_id uuid NOT NULL,
@@ -197,17 +199,36 @@ CREATE TABLE capability_evidence (
     contract_version text NOT NULL,
     api_product_version text NOT NULL,
     checked_at timestamptz NOT NULL,
-    supported boolean NOT NULL,
-    authorized boolean NOT NULL,
-    consented boolean NOT NULL,
-    healthy boolean NOT NULL,
+    support text NOT NULL CHECK (support IN ('SUPPORTED','UNSUPPORTED','UNVERIFIED')),
+    authorization_state text NOT NULL CHECK (authorization_state IN ('ACTIVE','MISSING','EXPIRED','REVOKED')),
+    merchant_consent text NOT NULL CHECK (merchant_consent IN ('GRANTED','MISSING','WITHDRAWN')),
+    operational_availability text NOT NULL CHECK (operational_availability IN ('AVAILABLE','UNAVAILABLE','DEGRADED')),
+    production_enabled boolean NOT NULL CHECK (NOT production_enabled OR environment = 'PRODUCTION'),
     evidence_ref text NOT NULL CHECK (evidence_ref <> ''),
-    PRIMARY KEY (tenant_id, account_id, operation, environment, checked_at),
+    PRIMARY KEY (tenant_id, account_id, operation, environment, contract_version, checked_at),
     FOREIGN KEY (tenant_id, account_id) REFERENCES source_account
 );
 
+CREATE POLICY matching_environment ON capability_evidence AS RESTRICTIVE TO app_role
+    USING (EXISTS (SELECT FROM tenant t WHERE t.id = capability_evidence.tenant_id
+                   AND t.environment = capability_evidence.environment));
+
+CREATE FUNCTION guard_source_order() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT FROM source_version v WHERE v.tenant_id = NEW.tenant_id
+               AND v.id = NEW.id AND v.revision = NEW.revision - 1
+               AND (v.observed_at > NEW.observed_at OR
+                    (v.usage = 'HISTORICAL_ONLY' AND NEW.usage = 'ACTIVE'
+                     AND v.observed_at = NEW.observed_at))) THEN
+        RAISE EXCEPTION 'stale source observation' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER source_order BEFORE INSERT ON source_version
+    FOR EACH ROW EXECUTE FUNCTION guard_source_order();
+
 CREATE FUNCTION check_work_obligation() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE expected text;
+DECLARE expected text; work_status text;
 BEGIN
     IF TG_TABLE_NAME = 'notification_condition' THEN
         expected := 'NOTIFICATION_DELIVERED';
@@ -217,10 +238,16 @@ BEGIN
     ELSE
         expected := 'SUPPLY_' || NEW.status;
     END IF;
-    PERFORM FROM work WHERE tenant_id = NEW.tenant_id AND id = NEW.work_id
-        AND status <> 'COMPLETED' FOR UPDATE;
+    SELECT status INTO work_status FROM work WHERE tenant_id = NEW.tenant_id
+        AND id = NEW.work_id FOR UPDATE;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'missing or completed work' USING ERRCODE = '23514';
+        RAISE EXCEPTION 'missing work in store' USING ERRCODE = '23503';
+    ELSIF work_status = 'COMPLETED' THEN
+        IF TG_TABLE_NAME = 'supply_item' THEN
+            RAISE EXCEPTION 'completed work' USING ERRCODE = '23514';
+        ELSIF NEW.required_for_completion THEN
+            RAISE EXCEPTION 'completed work' USING ERRCODE = '23514';
+        END IF;
     END IF;
     IF NEW.evidence_id IS NOT NULL AND NOT EXISTS (
         SELECT FROM completion_evidence e JOIN tenant t ON t.id = e.tenant_id

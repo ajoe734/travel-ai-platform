@@ -146,3 +146,25 @@ def queue_notification(conn, *, tenant_id, notification_id, work_id, contract_ve
     if not row:
         raise ValueError("notification business key conflict")
     return str(row[0])
+
+
+def record_capability(conn, *, tenant_id, descriptor, contract_version, evidence_ref=None):
+    """保留 Connector SDK 四個獨立狀態，正式查驗必須另有正式證據。"""
+    verification = descriptor.verification
+    if not verification:
+        raise ValueError("missing verification")
+    environment = verification.environment.upper()
+    if environment != "PRODUCTION":
+        evidence_ref = verification.sandbox_evidence
+    if not evidence_ref:
+        raise ValueError("missing evidence")
+    conn.execute(
+        """INSERT INTO capability_evidence
+           (tenant_id, account_id, operation, environment, contract_version, api_product_version,
+            checked_at, support, authorization_state, merchant_consent, operational_availability,
+            production_enabled, evidence_ref) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (tenant_id, verification.account_id, descriptor.capability_key, environment, contract_version,
+         verification.api_product_version, verification.checked_at, descriptor.support.value,
+         descriptor.authorization_state.value, descriptor.merchant_consent.value,
+         descriptor.operational_availability.value, verification.production_enabled, evidence_ref),
+    )
