@@ -1,0 +1,48 @@
+"""FV1-BOOKING-DEV-5 介面重現。只替換儲存、時鐘與外部來源。"""
+from datetime import datetime, timezone
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+import pytest
+
+from services.authorization.errors import AuthorizationError
+from services.authorization.policy import Authority
+from services.authorization.repository import PostgresAuthorizationRepository, ref
+from services.authorization.service import AuthorizationService
+from tests.full_v1.booking.test_quote_revision import TENANT, approve, make_pending_booking
+
+
+def probe_root_binding():
+    """獨立執行基線失敗案例，模擬 repository 無法證明 PostgreSQL 欄值。"""
+    with pytest.MonkeyPatch.context() as changes, patch.object(
+        AuthorizationService, "consume_authorization_use",
+        autospec=True, side_effect=AuthorizationService.consume_authorization_use,
+    ) as consume:
+        _, _, _, _, task, record = approve(make_pending_booking(changes), changes)
+        assert task["operation"] == "booking.create"
+        assert record["approved_by"]["actor_kind"] == "CUSTOMER"
+        assert consume.call_count == 1, f"consume_authorization_use 次數為 {consume.call_count}"
+
+
+def test_customer_decision_cannot_be_reused_as_merchant_approval(monkeypatch):
+    _, conn, _, _, pending = make_pending_booking(monkeypatch)
+    repo = PostgresAuthorizationRepository(conn, tenant_id=TENANT, authority=Mock(spec=Authority))
+    with pytest.raises(AuthorizationError) as rejected:
+        repo.put_decision(dict(pending, work_id=ref(TENANT, pending["work_id"])))
+    assert rejected.value.code == "AUTHORIZATION_SCOPE_MISMATCH"
+    conn.execute.assert_not_called()
+
+
+def test_customer_consent_alone_cannot_issue_booking_authorization(monkeypatch):
+    _, conn, _, _, task, record = approve(make_pending_booking(monkeypatch), monkeypatch)
+    repo = PostgresAuthorizationRepository(conn, tenant_id=TENANT, authority=Mock(spec=Authority))
+    now = record["approved_at"]
+    conn.execute.return_value.fetchone.return_value = (datetime.fromisoformat(now).astimezone(timezone.utc),)
+    with pytest.raises(AuthorizationError) as rejected:
+        AuthorizationService(repo).issue_execution_authorization(
+            tenant_id=TENANT, work_id=ref(TENANT, task["work_id"]),
+            root_business_key=task["business_key"], capabilities=[task["operation"]],
+            manifest=record["scope_manifest"], consent_refs=[ref(TENANT, uuid4())],
+            issued_at=now, now=now,
+        )
+    assert rejected.value.code == "POLICY_APPROVAL_REQUIRED"
