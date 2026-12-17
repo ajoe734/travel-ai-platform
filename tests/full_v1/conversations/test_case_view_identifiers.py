@@ -54,3 +54,74 @@ def test_resume_never_splits_identifiers():
         plan = resume_plan(RETURNED, ITEMS, frozenset(),
                            lambda: replace(VIEW, order_ids="o1", work_ids="w1"))
         pytest.fail(f"不應產生 {plan}")
+
+
+@pytest.mark.parametrize("field", ["order_ids", "work_ids"])
+@pytest.mark.parametrize("invalid", [
+    "order-123", "", b"w1", ["w1"], {"w1"}, frozenset({"w1"}), {"w1": True}, None,
+    ("valid", ""), ("valid", " \t"), ("valid", 1), ("valid", None), (("w1",),),
+])
+def test_invalid_collection_does_not_record_event(field, invalid):
+    def lookup(*_):
+        return replace(VIEW, **{field: invalid})
+
+    resolver = IdentityResolver(link, lookup)
+    original = replace(MESSAGE, case_id=None)
+    resolver.receive(original)
+    retry = replace(MESSAGE, source_event_id="retry")
+    with pytest.raises(ValueError):
+        resolver.receive(retry)
+    assert resolver.history(WEB) == (original,)
+    invalid = ()  # 查詢端修正後，相同事件仍可首次收件。
+    assert resolver.receive(retry).outcome == "CREATED"
+    assert resolver.history(WEB) == (original, retry)
+
+
+@pytest.mark.parametrize("view, visible", [
+    (replace(VIEW, order_ids=(), work_ids=()), True),
+    (replace(VIEW, tenant_id="other"), False),
+    (SimpleNamespace(**{**vars(VIEW), "order_ids": "order-123", "work_ids": "w1"}), False),
+])
+def test_empty_or_out_of_scope_view(view, visible):
+    resolver = IdentityResolver(link, lambda *_: view)
+    assert resolver.receive(MESSAGE).continuation == (view if visible else None)
+    reads = []
+    assert reply(resolver, reads, "order-123") is None
+    assert reads == []
+    plan = resume_plan(RETURNED, ITEMS, frozenset(), lambda: view)
+    if visible:
+        assert plan.context == ()
+    else:
+        assert plan is None
+    assert resolver.history(WEB) == (MESSAGE,)
+
+
+def test_confirm_rechecks_exact_order_after_authorized_read():
+    views = iter((replace(VIEW, order_ids=("order-1",)), VIEW))
+    resolver = IdentityResolver(link, lambda *_: next(views))
+    reads = []
+    assert reply(resolver, reads) is None
+    assert reads == [("tenant", "case", "traveler", "order-1")]
+
+
+def test_cross_channel_exact_match_and_split():
+    resolver = IdentityResolver(link, lambda *_: VIEW)
+    partner_message = replace(MESSAGE, subject=PARTNER, text="另一渠道原文")
+    assert resolver.receive(MESSAGE).continuation == VIEW
+    assert resolver.receive(partner_message).continuation == VIEW
+    reads = []
+    assert reply(resolver, reads, subject=PARTNER) is None
+    assert reads == []
+    assert "TWD 2480" in reply(resolver, reads, "order-123", PARTNER)
+
+    def resume():
+        return resume_plan(RETURNED, ITEMS, frozenset(), lambda: resolver.current_view(PARTNER, "case"))
+
+    assert resume().context == ITEMS[2:]
+    resolver.split(link(PARTNER))
+    assert resume() is None
+    assert reply(resolver, reads, "order-123", PARTNER) is None
+    assert reads == [("tenant", "case", "traveler", "order-123")]
+    assert resolver.current_view(WEB, "case") == VIEW
+    assert resolver.history(WEB) == (MESSAGE,)
+    assert resolver.history(PARTNER) == (partner_message,)
