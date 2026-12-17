@@ -151,9 +151,9 @@ def resume_plan(
     if state.mode != "AI" or state.version == 0:
         return None
     view = visible_view()
-    if view is None or (view.tenant_id, view.case_id) != (state.tenant_id, state.case_id):
+    if type(view) is not CaseView or (view.tenant_id, view.case_id) != (state.tenant_id, state.case_id):
         return None
-    visible = {"ORDER": set(view.order_ids), "WORK": set(view.work_ids)}
+    visible = {"ORDER": view.order_ids, "WORK": view.work_ids}
     kept = tuple(
         item for item in items
         if item.confirmed is True and (item.kind == "NOTE" or item.ref in visible[item.kind]))
