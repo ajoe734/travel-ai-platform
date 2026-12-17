@@ -168,20 +168,22 @@ class VoiceService:
         if destination_ref not in self.transfer_destinations:
             raise TransferDestinationRejected("transfer requires ACTIVE session and configured destination")
         transfer_id = _id()
-        try:
-            voice_repository.create_transfer_from_active(conn, tenant_id=tenant_id, transfer_id=transfer_id, session_id=session_id, destination_ref=destination_ref)
-        except RuntimeError as exc:
-            if voice_repository.get_session(conn, tenant_id=tenant_id, session_id=session_id) is None:
-                raise VoiceSessionNotFound("voice session not found") from exc
-            raise TransferDestinationRejected(str(exc)) from exc
-        if self._on_duty is not None and not self._on_duty(tenant_id, destination_ref):
-            self._transfer_result(conn, tenant_id, transfer_id, "FAILED", None, "NO_ON_DUTY")
+        with conn.transaction():
+            try:
+                voice_repository.create_transfer_from_active(conn, tenant_id=tenant_id, transfer_id=transfer_id, session_id=session_id, destination_ref=destination_ref)
+            except RuntimeError as exc:
+                if voice_repository.get_session(conn, tenant_id=tenant_id, session_id=session_id) is None:
+                    raise VoiceSessionNotFound("voice session not found") from exc
+                raise TransferDestinationRejected(str(exc)) from exc
+            if self._on_duty is not None and not self._on_duty(tenant_id, destination_ref):
+                self._transfer_result(conn, tenant_id, transfer_id, "FAILED", None, "NO_ON_DUTY")
         return transfer_id
 
     def apply_transfer_result(self, conn: Any, *, tenant_id: str, transfer_id: str, status: str, provider_result_ref: str | None = None) -> dict[str, Any]:
         if status not in {"RINGING", "CONNECTED", "FAILED"}:
             raise VoiceStateConflict("invalid transfer result")
-        return self._transfer_result(conn, tenant_id, transfer_id, status, provider_result_ref, "TRANSFER_FAILED")
+        with conn.transaction():
+            return self._transfer_result(conn, tenant_id, transfer_id, status, provider_result_ref, "TRANSFER_FAILED")
 
     def _transfer_result(self, conn: Any, tenant_id: str, transfer_id: str, status: str,
                          provider_result_ref: str | None, reason: str) -> dict[str, Any]:

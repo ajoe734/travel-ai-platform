@@ -192,3 +192,16 @@ def payment_handoff_context_valid(conn: psycopg.Connection, *, tenant_id: str, s
 
 def create_payment_handoff(conn: psycopg.Connection, *, tenant_id: str, handoff_id: str, session_id: str, order_id: str | None, payment_link_ref: str) -> None:
     conn.execute("INSERT INTO voice_payment_handoff (tenant_id,id,session_id,order_id,payment_link_ref) VALUES (%s,%s,%s,%s,%s)", (tenant_id, handoff_id, session_id, order_id, payment_link_ref))
+
+
+def get_transfer_followup(conn: psycopg.Connection, *, tenant_id: str,
+                          transfer_id: str) -> dict[str, Any] | None:
+    """從原案工作載入首次失敗快照及目前待辦狀態。"""
+    row = conn.execute(
+        """SELECT w.status, e.payload
+           FROM work w JOIN work_event e ON e.tenant_id=w.tenant_id AND e.work_id=w.id
+           WHERE w.tenant_id=%s AND w.id=%s AND w.work_type='VOICE_TRANSFER_FOLLOWUP'
+             AND e.sequence=1 AND e.event_type='VoiceTransferFollowupRequested'""",
+        (tenant_id, transfer_id),
+    ).fetchone()
+    return {"work_status": row[0], **row[1]} if row else None
