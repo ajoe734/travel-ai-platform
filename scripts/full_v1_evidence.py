@@ -34,9 +34,10 @@ RESULT = re.compile(
 )
 PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-CHECKOUT_GROUP = re.compile(r"^##\[group\]Run actions/checkout(?:@(?P<ref>\S*))?$", re.IGNORECASE)
-CHECKOUT_CMD = re.compile(r"^\[command\](?:/\S+/)?git log -1 --format='?%H'?$")
-FULL_SHA = re.compile(r"'?([0-9a-f]{40})'?")
+RUN_GROUP = re.compile(r"^##\[group\]Run\s+", re.IGNORECASE)
+CHECKOUT_GROUP = re.compile(r"actions/checkout(?=@|\s|$)", re.IGNORECASE)
+CHECKOUT_CMD = re.compile(r"^\[command\](?:/\S+/)?git log -1 --format=(.*)$")
+FULL_SHA = re.compile(r"(?P<quote>'?)(?P<sha>[0-9a-f]{40})(?P=quote)")
 RAW_SUFFIXES = (".log", ".txt")
 BINDING_FIELDS = ("run_id", "run_attempt", "job")
 
@@ -88,22 +89,30 @@ def parse_ci_log(text):
     first_end = None
     number = 0
     while number < len(lines):
-        head = CHECKOUT_GROUP.match(lines[number].strip())
+        header = lines[number].strip()
+        run = RUN_GROUP.match(header)
+        head = run and CHECKOUT_GROUP.match(header, run.end())
         if not head:
             number += 1
             continue
-        bad_ref = not head.group("ref")
+        # 先辨識 action，再驗證 ref，避免格式錯誤的檢出被當成其他步驟。
+        bad_ref = not re.fullmatch(r"@\S+", header[head.end():])
         end = next((i for i in range(number + 1, len(lines))
-                    if lines[i].strip().startswith("##[group]Run ")), len(lines))
+                    if RUN_GROUP.match(lines[i].strip())), len(lines))
         step_found = []
         pos = number + 1
         while pos < end:
-            if CHECKOUT_CMD.fullmatch(lines[pos].strip()):
+            command = CHECKOUT_CMD.fullmatch(lines[pos].strip())
+            if command:
+                if command[1] not in ("%H", "'%H'"):
+                    step_found.append(None)
+                    pos += 1
+                    continue
                 nxt = pos + 1
                 while nxt < end and not lines[nxt].strip():
                     nxt += 1
                 found = FULL_SHA.fullmatch(lines[nxt].strip()) if nxt < end else None
-                step_found.append(found[1] if found else None)
+                step_found.append(found["sha"] if found else None)
                 if first_end is None and not bad_ref:
                     first_end = nxt if found else pos
                 pos = nxt + 1 if found else pos + 1
