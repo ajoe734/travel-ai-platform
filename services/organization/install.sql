@@ -55,8 +55,24 @@ BEGIN
                         FOR EACH ROW EXECUTE FUNCTION forbid_update_delete()',t);
     END LOOP;
 END $$;
-CREATE POLICY consent_check ON source_consent FOR SELECT TO app_role USING
-    (EXISTS (SELECT FROM store_membership m WHERE m.tenant_id=source_consent.tenant_id));
+CREATE POLICY consent_retention ON source_consent AS RESTRICTIVE FOR SELECT TO app_role
+    USING (retain_until>statement_timestamp());
+-- 一般成員只取得允許判定，不讀同意證據。
+CREATE FUNCTION source_allowed(source_key uuid, version_no integer, intended text, use_kind text)
+RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+    SELECT EXISTS (SELECT FROM source_consent c JOIN store_membership m ON c.tenant_id=m.tenant_id
+        WHERE c.tenant_id=current_setting('app.tenant_id')::uuid AND m.login_role=session_user
+          AND m.actor_id=current_setting('app.actor_id')::uuid AND m.granted_at<=statement_timestamp()
+          AND m.revoked_at IS NULL AND (m.expires_at IS NULL OR m.expires_at>statement_timestamp())
+          AND c.source_version_id=source_key AND c.revision=version_no AND c.purpose=intended
+          AND c.allowed_until>clock_timestamp()
+          AND (use_kind='READ' OR (use_kind='EXPORT' AND c.allow_export AND m.store_role='MANAGER')
+               OR (use_kind='DERIVE' AND c.allow_derivation AND m.store_role IN ('MANAGER','OPERATOR')))
+          AND NOT EXISTS (SELECT FROM source_version n WHERE n.tenant_id=c.tenant_id
+                          AND n.id=source_key AND n.revision>version_no))
+$$;
+REVOKE ALL ON FUNCTION source_allowed FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION source_allowed TO app_role;
 CREATE POLICY record_action ON scope_event FOR INSERT TO app_role WITH CHECK
     (EXISTS (SELECT FROM store_membership m WHERE m.tenant_id=scope_event.tenant_id
              AND m.actor_id=scope_event.actor_id));

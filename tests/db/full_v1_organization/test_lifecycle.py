@@ -255,3 +255,52 @@ def test_deadlines(stores, conn):
             data.access(ctx, a["version"], "QUOTE")
         with pytest.raises(PermissionError):
             data.evidence(ctx, a["version"], revision=1, basis="LEGAL")
+
+
+def test_every_resource_rebound_after_switch(stores, conn):
+    from db.repository.work_repository import create_work
+
+    manager, a, b, _ = stores
+    previous = {}
+    for x in (a, b):
+        with manager.command(manager.switch(x["store"])) as ctx:
+            draft, file = str(uuid4()), str(uuid4())
+            create_work(conn, tenant_id=ctx.tenant, work_id=draft, case_id=x["case"], work_type="BOOKING",
+                        objective="合成草稿", completion_contract_version="v1", completion_conditions=[],
+                        principal=dict(actor_kind="EMPLOYEE", actor_id=manager.actor), status="DRAFT")
+            assets.create_asset(conn, tenant_id=ctx.tenant, asset_id=file, material_request_id=None,
+                                proposal_id=None, parent_asset_id=None, source_scope="MERCHANT_SUBMITTED",
+                                media_kind="DOCUMENT", source_ref="合成檔案", content_hash="e"*64, metadata={})
+            assets.set_asset_scan(conn, tenant_id=ctx.tenant, asset_id=file, scan_status="CHECKED",
+                                  lifecycle_status="READY_FOR_REVIEW")
+            ids = {ResourceKind.QUERY: x["case"], ResourceKind.DRAFT: draft, ResourceKind.FILE: file,
+                   ResourceKind.NOTIFICATION: x["notification"], ResourceKind.TOOL_ACCOUNT: x["account"]}
+            for kind, key in ids.items():
+                if kind in previous:
+                    with pytest.raises(AuthorizationError):
+                        ctx.resolve(kind, previous[kind])
+                    with pytest.raises(PermissionError):
+                        ctx.bind(kind, previous[kind].resource_id)
+                previous[kind] = ctx.bind(kind, key)
+                assert ctx.resolve(kind, previous[kind]) == key
+    with pytest.raises(PermissionError):
+        StoreSession(conn, organization_id=uuid4(), actor_id=manager.actor).overview([a["store"], b["store"]])
+
+
+def test_viewer_cannot_export_or_read_consent_proof(stores, conn):
+    from services.data_governance import access as data
+
+    manager, a, _, login = stores
+    viewer = StoreSession(conn, organization_id=manager.org, actor_id=uuid4())
+    deadline = datetime.now(timezone.utc) + timedelta(hours=1)
+    with manager.command(manager.switch(a["store"])) as ctx:
+        change_member(ctx, viewer.actor, role="VIEWER", login=login)
+        data.consent(ctx, a["version"], "QUOTE", revision=1, evidence_ref="限主管",
+                     allowed_until=deadline, retain_until=deadline, retention_basis="LEGAL",
+                     allow_export=True, allow_derivation=True)
+    with viewer.command(viewer.switch(a["store"])) as ctx:
+        assert data.access(ctx, a["version"], "QUOTE")["purpose"] == "QUOTE"
+        assert not conn.execute("SELECT evidence_ref FROM source_consent").fetchall()
+        for use in ("EXPORT", "DERIVE"):
+            with pytest.raises(PermissionError):
+                data.access(ctx, a["version"], "QUOTE", use=use)

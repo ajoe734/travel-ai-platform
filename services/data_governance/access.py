@@ -25,10 +25,9 @@ def access(ctx, source_id, purpose, *, use="READ"):
     elif use != "READ":
         raise PermissionError("不支援的用途")
     source = full_v1.current_source(ctx.conn, source_id, purpose)
-    if not source or not ctx.conn.execute("""SELECT 1 FROM source_consent WHERE tenant_id=%s
-        AND source_version_id=%s AND revision=%s AND purpose=%s AND allowed_until>clock_timestamp()
-        AND (allow_export OR %s<>'EXPORT') AND (allow_derivation OR %s<>'DERIVE')""",
-        (ctx.tenant, source_id, source["revision"], purpose, use, use)).fetchone():
+    if not source or not ctx.conn.execute(
+        "SELECT source_allowed(%s,%s,%s,%s)", (source_id, source["revision"], purpose, use)
+    ).fetchone()[0]:
         raise PermissionError("來源或用途未授權")
     ctx.audit(use, source_id, purpose=purpose, revision=source["revision"])
     return {k: str(source[k]) for k in ("tenant_id", "id", "revision", "purpose", "source_revision", "fragment_ref")}
@@ -68,10 +67,17 @@ def evidence(ctx, source_id, *, revision, basis):
 def marketing_asset(ctx, asset_id, *, grant_id, channel, language):
     ctx.require("MANAGER", "OPERATOR")
     now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
-    rights = insight_repository.find_usable_assets(ctx.conn, tenant_id=ctx.tenant, now=now.isoformat())
-    for item in rights:
-        if (item["asset_id"] == str(asset_id) and item["rights_grant_id"] == str(grant_id)
-                and item["purpose"] == "MARKETING" and item["channel"] == channel and item["language"] == language):
-            ctx.audit("MARKETING", asset_id, grant=str(grant_id), channel=channel, language=language)
-            return item
-    raise PermissionError("素材來源或行銷權利不符")
+    grant = insight_repository.get_rights_grant(ctx.conn, tenant_id=ctx.tenant, grant_id=grant_id)
+    asset = insight_repository.get_asset(ctx.conn, tenant_id=ctx.tenant, asset_id=asset_id)
+    if (not asset or not grant or grant["asset_id"] != str(asset_id)
+            or not (grant["approval_ref"] or "").strip() or not grant["rights_holder_ref"].strip()
+            or not asset["source_ref"].strip() or asset["scan_status"] != "CHECKED"
+            or asset["lifecycle_status"] != "AVAILABLE" or grant["status"] != "APPROVED"
+            or grant["effective_at"] > now or (grant["expires_at"] and grant["expires_at"] <= now)
+            or "MARKETING" not in grant["permitted_purposes"] or channel not in grant["permitted_channels"]
+            or language not in grant["permitted_languages"]
+            or insight_repository.asset_has_invalid_ancestor(ctx.conn, tenant_id=ctx.tenant, asset_id=asset_id)):
+        raise PermissionError("素材來源或行銷權利不符")
+    ctx.audit("MARKETING", asset_id, grant=str(grant_id), channel=channel, language=language)
+    return dict(asset_id=str(asset_id), rights_grant_id=str(grant_id), content_hash=asset["content_hash"],
+                purpose="MARKETING", channel=channel, language=language)
