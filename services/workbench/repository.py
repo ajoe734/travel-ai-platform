@@ -5,8 +5,7 @@ ApprovalRecord、ExecutionAuthorization、AuthorizationUse、ExecutionTask、
 ExecutionAttempt、ExecutionAttemptObservation、CompletionEvidence、Escalation
 與 outbox/inbox 事件全部讀寫 PostgreSQL 正式表。
 
-不內建記憶體預設值；測試雙僅透過 __getattr__ 由 tests.full_v1.execution.memory
-延遲匯入（正式環境無此模組）。
+僅提供正式 PostgreSQL 儲存層（PostgresWorkbenchRepository、WorkbenchAuthority），不內建記憶體預設值，亦不提供動態屬性相容轉接或測試替身匯入。
 """
 from __future__ import annotations
 
@@ -17,21 +16,6 @@ from typing import Any, Callable, Iterator
 
 from services.execution import engine
 from services.execution.worker import PostgresExecutionStorage
-
-
-def __getattr__(name: str):
-    # 舊測試的 import 相容層。正式套件不包含測試替身。
-    if name == "WorkbenchRepository":
-        try:
-            from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
-            return InMemoryWorkbenchRepository
-        except ModuleNotFoundError:
-            try:
-                from full_v1.execution.memory import InMemoryWorkbenchRepository
-                return InMemoryWorkbenchRepository
-            except ModuleNotFoundError as error:
-                raise AttributeError(name) from error
-    raise AttributeError(name)
 
 
 def _iso(value: Any) -> str | None:

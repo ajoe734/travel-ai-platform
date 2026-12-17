@@ -521,5 +521,27 @@ class RightsConfirmationIsPerAsset(unittest.TestCase):
             service.submit_missing_input(TENANT, work["id"], now="2026-11-27T01:05:00Z", asset_ref="asset-a", asset_waived=True)
 
 
+class ExplicitRepositoryRequirement(unittest.TestCase):
+    """FV1-EXECUTION: 禁止 __getattr__ 相容入口與測試脈絡隱性記憶體建構。"""
+
+    def test_workbench_service_rejects_missing_or_none_repository_even_in_tests(self) -> None:
+        with self.assertRaises(TypeError):
+            WorkbenchService()  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            WorkbenchService(None)
+        with self.assertRaises(TypeError):
+            WorkbenchService(repository=None)
+
+    def test_workbench_repository_module_exposes_no_getattr_or_inmemory_alias(self) -> None:
+        import services.workbench.repository as wb_repo
+        import services.workbench.service as wb_svc
+
+        self.assertFalse(hasattr(wb_repo, "__getattr__"))
+        self.assertFalse(hasattr(wb_repo, "WorkbenchRepository"))
+        with self.assertRaises(AttributeError):
+            getattr(wb_repo, "WorkbenchRepository")
+        self.assertFalse(hasattr(wb_svc, "_called_from_tests"))
+
+
 if __name__ == "__main__":
     unittest.main()

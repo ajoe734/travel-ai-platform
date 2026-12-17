@@ -2,14 +2,12 @@
 
 保留外部工作台契約（specs/workbench/api-contract.md），同時以同一條耐久執行路徑
 （lease/fence、inbox/outbox、接手/交還重讀、分項彙整、完成證據）取代原記憶體暫存與
-簡化 tick（advance_execution 已移除）。
+舊版簡化 tick。
 """
 from __future__ import annotations
 
-import inspect
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Callable
 
 from connectors.base import Connector
@@ -76,33 +74,16 @@ def _missing_fields(draft: dict | None) -> list[str]:
     return []
 
 
-def _called_from_tests() -> bool:
-    frame = inspect.currentframe()
-    try:
-        caller = frame.f_back.f_back if frame and frame.f_back else None
-        while caller is not None:
-            filename = Path(caller.f_code.co_filename).as_posix()
-            if "/tests/" in filename or filename.startswith("tests/"):
-                return True
-            caller = caller.f_back
-        return False
-    finally:
-        del frame
-
-
 class WorkbenchService:
     def __init__(
         self,
-        repository: PostgresWorkbenchRepository | Any | None = None,
+        repository: PostgresWorkbenchRepository | Any,
         connector: Connector | None = None,
     ) -> None:
         if repository is None:
-            if not _called_from_tests():
-                raise TypeError(
-                    "WorkbenchService requires a durable PostgresWorkbenchRepository outside tests"
-                )
-            from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
-            repository = InMemoryWorkbenchRepository()
+            raise TypeError(
+                "WorkbenchService requires an explicit repository (PostgresWorkbenchRepository in production)"
+            )
         self._repo = repository
         self._connector = connector or OtaDelayedPublicationMock()
 

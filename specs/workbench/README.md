@@ -25,7 +25,7 @@
 
 ## 範圍界線（FV1-EXECUTION 更新）
 
-- **持久化**：`services/workbench/repository.py` 已改為 `PostgresWorkbenchRepository`（讀寫 PostgreSQL `work`、`work_event`、`decision_request`、`approval_record`、`execution_authorization`、`authorization_use`、`execution_task`、`execution_attempt`、`execution_attempt_observation`、`completion_evidence`、`escalation`、`outbox_event`、`inbox_event`）。非測試環境呼叫無 repository 的 `WorkbenchService()` 會立即拒絕。
+- **持久化**：`services/workbench/repository.py` 已改為 `PostgresWorkbenchRepository`（讀寫 PostgreSQL `work`、`work_event`、`decision_request`、`approval_record`、`execution_authorization`、`authorization_use`、`execution_task`、`execution_attempt`、`execution_attempt_observation`、`completion_evidence`、`escalation`、`outbox_event`、`inbox_event`），已完全移除 `__getattr__` 動態相容轉接與測試替身匯入。`WorkbenchService` 無論正式或測試環境皆強制要求明確注入 `repository`，省略或傳入 `None` 會立即拋出 `TypeError`。
 - **授權引擎**：`request_decision_with_nonce` 與 `submit_decision` 支援直接走 `services/authorization/`（`ApprovalRecord`、`ExecutionAuthorization`、`AuthorizationUse` 及派送前 `mark_dispatched` 重查）。
 - **耐久執行**：原簡化 `advance_execution()` 已移除，改由 `WorkbenchService.run_worker_tick()` 委派 `services/execution/worker.py::ExecutionWorker` 與 `services/execution/engine.py`，使用短交易（外部 I/O 不佔用 DB 交易）、lease/fence 競爭控制與 `outbox_event`。
 - **內容 hash**：`services/workbench/canonical_json.py` 直接委派 `services/authorization/canonical_json.py`（`travel-approval-v1`）。
