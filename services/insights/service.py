@@ -14,6 +14,7 @@ from db.repository import insight_repository as repo
 from services.authorization import canonical_json
 from services.authorization.temporal import is_at_or_before
 from services.publication import PublicationService
+from . import observation_window as ow
 
 
 class InsightError(ValueError):
@@ -65,7 +66,98 @@ def _safe_source_ref(source_ref: str) -> bool:
         return True
 
 
+def _binding(conn, tenant_id, proposal_id, revision, historical=False):
+    binding = repo.lock_observation_binding(conn, tenant_id=tenant_id, proposal_id=proposal_id)
+    if binding is None:
+        raise InsightError("PROPOSAL_NOT_FOUND")
+    if (type(revision) is not int or revision < 1 or revision > binding["revision"]
+            or (not historical and revision != binding["revision"])):
+        raise InsightError("PROPOSAL_VERSION_CONFLICT")
+    return {**binding, "revision": revision}
+
+
+def _event(conn, binding, kind):
+    event = repo.observation_event(conn, binding, ow.event_id(binding, kind))
+    if event and any(event.get(key) != binding[key] for key in
+                     ("tenant_id", "proposal_id", "case_id", "work_id", "revision")):
+        raise InsightError("OBSERVATION_LINEAGE_INVALID")
+    return event
+
+
+def _append_event(conn, binding, kind, body, refs):
+    repo.append_discussion(conn, tenant_id=binding["tenant_id"], proposal_id=binding["proposal_id"],
+                           message_id=ow.event_id(binding, kind), speaker="ASSISTANT",
+                           message_kind="DECISION" if kind == "decision" else "FACT",
+                           body=body, source_refs=refs)
+
+
+def _read_results(conn, plan, event):
+    rows = repo.observation_results(conn, plan, event["ids"])
+    return {"plan": plan, "state": "RECORDED", "evaluated_at": event["evaluated_at"], "results": rows}
+
+
 class InsightService:
+    def set_observation_window(self, conn, *, tenant_id, proposal_id, expected_revision,
+                               start, end, timezone, source_keys, minimum_sample=1):
+        plan = ow.window(start, end, timezone, minimum_sample, source_keys)
+        return self._decide_window(conn, tenant_id, proposal_id, expected_revision,
+                                   {"decision": "OBSERVE", **plan})
+
+    def defer_proposal(self, conn, *, tenant_id, proposal_id, expected_revision, reason):
+        if not isinstance(reason, str) or not reason.strip():
+            raise InsightError("DEFER_REASON_REQUIRED")
+        return self._decide_window(conn, tenant_id, proposal_id, expected_revision,
+                                   {"decision": "DEFER", "reason": reason})
+
+    def _decide_window(self, conn, tenant_id, proposal_id, revision, decision):
+        with conn.transaction():
+            binding = _binding(conn, tenant_id, proposal_id, revision)
+            if binding["status"] not in ("DISCUSSING", "VALIDATED", "APPROVED"):
+                raise InsightError("PROPOSAL_STATE_INVALID")
+            body = {**binding, **decision, "schema": "improvement-window-v1"}
+            previous = _event(conn, binding, "decision")
+            if previous and previous != body:
+                raise InsightError("OBSERVATION_DECISION_CONFLICT")
+            if not previous:
+                _append_event(conn, binding, "decision", body, [])
+            return body
+
+    def evaluate_observation_window(self, conn, *, tenant_id, proposal_id, expected_revision,
+                                    now, sources):
+        with conn.transaction():
+            binding = _binding(conn, tenant_id, proposal_id, expected_revision)
+            plan = _event(conn, binding, "decision")
+            if not plan or plan["decision"] != "OBSERVE":
+                raise InsightError("OBSERVATION_NOT_SCHEDULED")
+            state = ow.phase(plan, now)
+            if state != "DUE":
+                return {"plan": plan, "state": state, "results": []}
+            items = ow.observations(plan, sources, now)
+            digest = canonical_json.payload_hash(items)
+            previous = _event(conn, binding, "result")
+            if previous:
+                if previous["digest"] != digest:
+                    raise InsightError("OBSERVATION_RESULT_CONFLICT")
+                return _read_results(conn, plan, previous)
+            rows = [self.record_observation(conn, **item) for item in items]
+            result = {**binding, "schema": "improvement-window-v1", "evaluated_at": now,
+                      "digest": digest, "ids": [row["id"] for row in rows]}
+            refs = [{"insight_id": row["id"], "result_hash": row["result_hash"]} for row in rows]
+            _append_event(conn, binding, "result", result, refs)
+            return _read_results(conn, plan, result)
+
+    def get_observation_window(self, conn, *, tenant_id, proposal_id, revision, now):
+        with conn.transaction():
+            binding = _binding(conn, tenant_id, proposal_id, revision, historical=True)
+            plan = _event(conn, binding, "decision")
+            if not plan:
+                raise InsightError("OBSERVATION_NOT_SCHEDULED")
+            result = _event(conn, binding, "result")
+            if result:
+                return _read_results(conn, plan, result)
+            state = "DEFERRED" if plan["decision"] == "DEFER" else ow.phase(plan, now)
+            return {"plan": plan, "state": state, "results": []}
+
     def record_observation(self, conn: Any, *, tenant_id: str, case_id: str, query_version: str, metric_key: str,
                            period_start: str, period_end: str, numerator: dict[str, Any], denominator: dict[str, Any],
                            coverage: dict[str, Any], case_dedupe_version: str, observed_facts: list[dict[str, Any]],
@@ -182,6 +274,8 @@ class InsightService:
         return row
 
     def append_discussion(self, conn: Any, *, tenant_id: str, proposal_id: str, speaker: str, message_kind: str, body: dict[str, Any], source_refs: list[dict[str, Any]], message_id: str | None = None) -> int:
+        if body.get("schema") == "improvement-window-v1":
+            raise InsightError("DISCUSSION_RESERVED_SCHEMA")
         return repo.append_discussion(conn, tenant_id=tenant_id, message_id=_id(message_id), proposal_id=proposal_id, speaker=speaker, message_kind=message_kind, body=body, source_refs=source_refs)
 
     def revise_proposal(self, conn: Any, *, tenant_id: str, proposal_id: str, expected_revision: int, content_diff: dict[str, Any], cost_impact: dict[str, Any], shared_resource_impact: dict[str, Any], required_material: list[dict[str, Any]]) -> dict[str, Any]:
