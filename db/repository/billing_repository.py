@@ -118,23 +118,30 @@ def record_business_fee(
                   result["amount_minor_units"], result["currency"], result["currency_scale_ref"])
         if actual != expected:
             raise IdempotencyConflict("business fee key was replayed with different contract or charge content")
+
+    # Preserve conflict precedence, then validate both paths against the immutable version.
+    occurrence = conn.execute(
+        """SELECT usage.occurred_at
+           FROM billing_contract_version AS c
+           CROSS JOIN (VALUES (%s::timestamptz)) AS usage(occurred_at)
+           WHERE c.tenant_id=%s AND c.id=%s AND c.effective_at <= usage.occurred_at""",
+        (occurred_at, tenant_id, contract_version_id),
+    ).fetchone()
+    if occurrence is None:
+        raise RepositoryError("business fee contract version unavailable at occurrence time")
+    if existing is not None:
         return result
+
     row = conn.execute(
         f"""INSERT INTO business_fee_charge
             (tenant_id,id,contract_version_id,operation,business_key,request_hash,usage_kind,usage_quantity,
              unit,amount_minor_units,currency,currency_scale_ref,occurred_at,evidence)
-            SELECT c.tenant_id, %s, c.id, 'ENTERPRISE_USAGE_FEE', %s, %s, %s, %s,
-                   %s, %s, %s, %s, usage.occurred_at, %s
-            FROM billing_contract_version AS c
-            CROSS JOIN (VALUES (%s::timestamptz)) AS usage(occurred_at)
-            WHERE c.tenant_id=%s AND c.id=%s AND c.effective_at <= usage.occurred_at
+            VALUES (%s,%s,%s,'ENTERPRISE_USAGE_FEE',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING {', '.join(_FEE_COLUMNS)}""",
-        (fee_id, business_key, request_hash, usage_kind, usage_quantity, unit,
-         amount_minor_units, currency, currency_scale_ref, json.dumps(evidence),
-         occurred_at, tenant_id, contract_version_id),
+        (tenant_id, fee_id, contract_version_id, business_key, request_hash, usage_kind,
+         usage_quantity, unit, amount_minor_units, currency, currency_scale_ref,
+         occurrence[0], json.dumps(evidence)),
     ).fetchone()
-    if row is None:
-        raise RepositoryError("business fee contract version unavailable at occurrence time")
     return _row(_FEE_COLUMNS, row)
 
 
