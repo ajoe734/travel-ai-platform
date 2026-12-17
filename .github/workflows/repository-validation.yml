@@ -70,13 +70,19 @@ jobs:
             fi
           }
 
+          echo "::group::upgrade populated 0013 and verify rollback"
+          python3 db/migrate.py upgrade --to 0013
+          assert_applied_count 13
+          PYTHONPATH=. python3 tests/db/full_v1_schema/upgrade.py
+          assert_applied_count 13
+          python3 db/migrate.py downgrade --to 0
+          assert_applied_count 0
+          echo "::endgroup::"
+
           echo "::group::upgrade from empty database"
           python3 db/migrate.py upgrade
           python3 db/migrate.py status
-          # Keep this count aligned with the complete checked-in migration set.
-          # ENG-10 owns 0006; ENG-08 owns 0007/0008; ENG-07 owns 0009;
-          # ENG-11 owns 0010-0012; ENG-12 follows as 0013 after reconciliation.
-          assert_applied_count 13
+          assert_applied_count 14
           echo "::endgroup::"
 
           echo "::group::full rollback"
@@ -88,7 +94,7 @@ jobs:
           echo "::group::rebuild"
           python3 db/migrate.py upgrade
           python3 db/migrate.py status
-          assert_applied_count 13
+          assert_applied_count 14
           echo "::endgroup::"
 
   db-repository-tests:
