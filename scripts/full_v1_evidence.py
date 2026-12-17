@@ -3,6 +3,9 @@
 rows.json 是陣列。每列含 id、candidate_sha、case（完整 pytest nodeid）、
 entry、environment、data_source、expected（矩陣原文）、observed、status、
 receipt（相對於清單的 JSON 路徑）。未執行與外部待驗可先只填 id 和 status。
+receipt 若為 .log/.txt 的 CI 原始紀錄，改由紀錄內 actions/checkout 的
+`git log -1 --format=%H` 取得檢出版本（去時間前綴；缺少、多個不同或無法判定即不認列），
+並要求該列帶 run_id、run_attempt、job 綁定；原始檔不改寫，報告附 sha256。
 收據以 candidate_sha、run_id（可追查的執行識別）、log（既有 pytest -v
 輸出文字，不含 CI 時間前綴）封裝，可供多列共用。保留原始執行紀錄，不需重跑或改寫。
 059 另需供應商測試或正式環境收據的 account_scope 和 operations。
@@ -12,6 +15,7 @@ receipt（相對於清單的 JSON 路徑）。未執行與外部待驗可先只�
 資料庫、模擬呼叫次數與外部操作證據，不能以此清單判定發布。
 """
 import argparse
+import hashlib
 import json
 import re
 from collections import Counter, defaultdict
@@ -25,6 +29,12 @@ RESULT = re.compile(
     r"^(?P<case>\S+?\.py::.+?) +(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)"
     r"(?: +\(.*\))?(?: +\[ *\d+%\])? *$"
 )
+PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+CHECKOUT_CMD = re.compile(r"^\[command\].*\bgit log -1 --format='?%H'?$")
+FULL_SHA = re.compile(r"'?([0-9a-f]{40})'?")
+RAW_SUFFIXES = (".log", ".txt")
+RAW_FIELDS = ("run_id", "run_attempt", "job")
 
 
 def present(value):
@@ -59,10 +69,40 @@ def read_matrix(path=MATRIX, index=INDEX):
     return matrix
 
 
-def read_receipt(path, sha):
+def parse_ci_log(text):
+    """解析 GitHub Actions 原始紀錄：去時間前綴與 ANSI，取 checkout 的完整 %H。
+
+    回傳 (去前綴文字, 依序出現的檢出 SHA)。不從 HEAD 短版或檔名推定版本。"""
+    lines = [ANSI.sub("", PREFIX.sub("", line, count=1)).rstrip("\r")
+             for line in text.splitlines()]
+    checkouts = []
+    for number, line in enumerate(lines):
+        if CHECKOUT_CMD.fullmatch(line.strip()):
+            following = next((x.strip() for x in lines[number + 1:] if x.strip()), "")
+            found = FULL_SHA.fullmatch(following)
+            checkouts.append(found[1] if found else None)
+    return "\n".join(lines), checkouts
+
+
+def read_raw_receipt(path, binding):
+    raw = path.read_bytes()
+    log, checkouts = parse_ci_log(raw.decode("utf-8"))
+    if not checkouts:
+        raise ValueError("missing_checkout_sha")
+    if None in checkouts or len(set(checkouts)) != 1:
+        raise ValueError("ambiguous_checkout_sha")
+    data = dict(candidate_sha=checkouts[0], log=log, raw_sha256=hashlib.sha256(raw).hexdigest(),
+                checkout_count=len(checkouts), **binding)
+    return data
+
+
+def read_receipt(path, sha, binding=None):
     if not path.is_file():
         raise ValueError("receipt_missing")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    if path.suffix.lower() in RAW_SUFFIXES:
+        data = read_raw_receipt(path, binding or {})
+    else:
+        data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not present(data.get("run_id")):
         raise ValueError("invalid_receipt")
     if data.get("candidate_sha") != sha:
@@ -98,9 +138,19 @@ def check_row(row, spec, sha, directory, cache):
         path = (directory / row["receipt"]).resolve()
         if not path.is_relative_to(directory) or Path(row["receipt"]).is_absolute():
             return "not_run", ["invalid_receipt_path"]
-        if path not in cache:
-            cache[path] = read_receipt(path, sha)
-        receipt, results = cache[path]
+        binding = None
+        if path.suffix.lower() in RAW_SUFFIXES:
+            binding = {f: row.get(f) for f in RAW_FIELDS}
+            missing = [f"missing_{f}" for f, v in binding.items()
+                       if not (present(v) if f != "run_attempt" else
+                               present(str(v)) and str(v).isdigit())]
+            if missing:
+                return "not_run", missing
+            binding = {f: str(v).strip() for f, v in binding.items()}
+        key = (path, tuple(binding.values()) if binding else None)
+        if key not in cache:
+            cache[key] = read_receipt(path, sha, binding)
+        receipt, results = cache[key]
     except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError):
         return "not_run", ["unreadable_receipt"]
     except ValueError as exc:
@@ -169,8 +219,12 @@ def audit(rows, sha, directory, matrix):
         counts[status] += 1
         if issues:
             gaps.append({"id": key, **spec, "status": status, "issues": issues})
+    receipts = [{k: v[0][k] for k in ("candidate_sha", "run_id", "run_attempt", "job",
+                                      "raw_sha256", "checkout_count") if k in v[0]}
+                | {"receipt": str(k[0].relative_to(directory))}
+                for k, v in cache.items() if "raw_sha256" in v[0]]
     return {"candidate_sha": sha, "complete": not errors and not gaps,
-            "counts": counts, "gaps": gaps, "errors": errors}
+            "counts": counts, "gaps": gaps, "errors": errors, "raw_receipts": receipts}
 
 
 def main():
