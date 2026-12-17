@@ -1,9 +1,4 @@
-"""FV1-BOOKING-DEV 離線回歸。只替換儲存與 connector I/O。
-
-ENG-05 沒有最新報價／來源重查入口。日期、人數測已更新的派送參數，
-金額測批准內容完整性，期限測與報價同時到期的批准。取消及查核由測試
-明確呼叫，未驗證改口自動觸發、獨立報價期限、PG 競態或真實供應商。
-"""
+"""FV1-BOOKING 報價修訂、批准投影與未送意圖。儲存 I/O 由測試替換。"""
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import timedelta
@@ -11,6 +6,7 @@ from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
+from tests.full_v1.booking.test_quote_availability import account, catalog_for
 from connectors.idempotency import request_hash
 from connectors.mocks.experience_reservation import ExperienceReservationMock
 from services.authorization import canonical_json
@@ -30,8 +26,10 @@ BY_NAME = {case.name: case for case in CASES}
 def booking(monkeypatch):
     conn = MagicMock()
     conn.execute.return_value.fetchone.return_value = None  # 無撤回紀錄
-    connector = Mock(wraps=ExperienceReservationMock({ORIGINAL.session_id: ORIGINAL.availability}))
-    svc = service.FulfillmentService(connector, worker_connection_factory=lambda: conn)
+    source = ExperienceReservationMock({ORIGINAL.session_id: ORIGINAL.availability}, account=account(TENANT))
+    connector = Mock(wraps=source, account=source.account)
+    catalog = catalog_for(TENANT, source, ORIGINAL.session_id)
+    svc = service.FulfillmentService(connector, catalog=catalog, worker_connection_factory=lambda: conn)
     work, execution = Mock(), Mock()
     monkeypatch.setattr(service, "work_repository", work)
     monkeypatch.setattr(service, "execution_repository", execution)
@@ -42,9 +40,8 @@ def booking(monkeypatch):
     work.create_work.return_value = {"revision": 1}
     svc.accept_order(
         conn, tenant_id=TENANT, case_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac",
-        session_id=ORIGINAL.session_id, party_size=ORIGINAL.party_size,
-        unit_price_minor_units=ORIGINAL.unit_price_minor_units, currency=ORIGINAL.currency,
-        currency_scale_ref="iso4217-minor-unit-2", principal=ACTOR,
+        product_id=ORIGINAL.session_id, party_size=ORIGINAL.party_size,
+        principal=ACTOR,
         decision_expires_at=EXPIRES_AT, now="2026-12-01T00:00:00Z",
     )
     pending = dict(decision.call_args.kwargs, status="PENDING")
@@ -131,7 +128,7 @@ def test_dispatch_approval(booking, name):
         snapshot.update(session_id=case.current.session_id, party_size=case.current.party_size)
         task["request_hash"] = request_hash(snapshot)
     if name == "amount":
-        # ENG-05 的 request_snapshot 不含金額，僅驗證改寫已接受總額會破壞原雜湊。
+        # 改寫已接受總額會破壞原雜湊。
         record["approved_payload"]["total_amount_minor_units"] = str(
             int(case.current.unit_price_minor_units) * case.current.party_size
         )
