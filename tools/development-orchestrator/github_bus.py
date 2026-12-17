@@ -786,7 +786,7 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             "--repo",
             repo,
             "--json",
-            "url,state,isDraft,headRefName,headRefOid,mergeStateStatus,mergeCommit,statusCheckRollup",
+            "url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,statusCheckRollup",
         ]
     )
     if not isinstance(data, dict):
@@ -979,6 +979,54 @@ def candidate_pr_for_task(
     return int(found["number"])
 
 
+def drift_identity(task: dict[str, Any], repo: str, number: int, head: str) -> dict[str, Any] | None:
+    """只接受原 owner 正式交接、同版已審、綁定此 repo 的候選。"""
+    identity = {key: task.get(key) for key in (
+        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
+    )}
+    if any(not isinstance(value, str) or not value.strip() for value in identity.values()):
+        return None
+    candidate = identity["candidate_sha"]
+    if (task.get("status") != "integrating" or task.get("mutates_canonical") is False
+            or task.get("merge_sha") or task.get("reviewed_sha") != candidate
+            or task.get("candidate_review_handoff") != identity or identity["owner"] == identity["reviewer"]
+            or task.get("pr_url") != f"https://github.com/{repo}/pull/{number}"
+            or identity["candidate_branch"] == "not_applicable" or head == candidate
+            or not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (candidate, head))):
+        return None
+    return {**identity, "task_id": task["id"], "pr": number, "head_sha": head, "repo": repo}
+
+
+def observe_candidate_drift(config, entry, task, repo, number, observation):
+    """差異是核實線索，不能用來替換候選、簽核或寫入範圍。"""
+    head = str(observation.get("headRefOid") or "")
+    identity = drift_identity(task, repo, number, head)
+    previous = entry.get("owner_verification")
+    if (not identity or observation.get("state") != "OPEN" or observation.get("isDraft") is not False
+            or observation.get("isCrossRepository") is not False or observation.get("url") != task["pr_url"]
+            or observation.get("headRefName") != task["candidate_branch"]
+            or observation.get("baseRefName") != default_branch(config)):
+        return entry.pop("owner_verification", None) is not None
+    if previous and previous.get("identity") == identity:
+        return False
+    entry.pop("owner_verification", None)
+    candidate = identity["candidate_sha"]
+    comparison = gh_json(["api", f"repos/{repo}/compare/{candidate}...{head}"])
+    commits = comparison.get("commits") or []
+    if (comparison.get("status") != "ahead" or (comparison.get("base_commit") or {}).get("sha") != candidate
+            or not commits or commits[-1].get("sha") != head or len(commits) != comparison.get("total_commits")):
+        return bool(previous)
+    # 只從同一 PR 上可核對的提交取歸屬線索。一般同卡推送須另有明確接續請求。
+    foreign = set()
+    for commit in commits:
+        message = (commit.get("commit") or {}).get("message") or ""
+        ids = re.findall(r"(?m)^Task-ID: ([A-Za-z0-9_.-]+)[ \t]*$", message)
+        if len(ids) == 1 and ids[0] != task["id"] and not re.match(r"(?i)^wip\b", message):
+            foreign.add(ids[0])
+    entry["owner_verification"] = {"identity": identity, "foreign_tasks": sorted(foreign)}
+    return True
+
+
 def reconcile_candidate_lifecycle(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -1008,6 +1056,7 @@ def reconcile_candidate_lifecycle(
             # Otherwise a WIP anchor can silently replace a reviewed SHA and
             # cause CI or auto-merge to describe the wrong commit.
             entry = task_bus_entry(bus_state, str(task["id"]))
+            changed = observe_candidate_drift(config, entry, task, repo, number, observation) or changed
             mismatch = {"candidate_sha": candidate_sha, "head_sha": head_sha, "pr": number}
             if entry.get("candidate_head_mismatch") != mismatch:
                 entry["candidate_head_mismatch"] = mismatch
@@ -1027,7 +1076,9 @@ def reconcile_candidate_lifecycle(
                 changed = True
             continue
         # The head matches the handoff again: the drift marker, if any, is stale.
-        task_bus_entry(bus_state, str(task["id"])).pop("candidate_head_mismatch", None)
+        entry = task_bus_entry(bus_state, str(task["id"]))
+        for key in ("candidate_head_mismatch", "owner_verification"):
+            changed = entry.pop(key, None) is not None or changed
         ci_status, ci_run_url = candidate_ci_status(observation)
         merge = observation.get("mergeCommit") or {}
         merge_sha = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
@@ -1112,6 +1163,11 @@ def request_candidate_auto_merge(
             )
             continue
         if str(observation.get("headRefOid") or "") != candidate_sha:
+            changed = observe_candidate_drift(config, entry, task, repo, number, observation) or changed
+            if entry.get("candidate_head_mismatch") == {
+                "candidate_sha": candidate_sha, "head_sha": observation.get("headRefOid"), "pr": number
+            }:
+                continue
             write_activity_log(
                 config,
                 {
@@ -1125,6 +1181,7 @@ def request_candidate_auto_merge(
                 },
             )
             continue
+        changed = entry.pop("owner_verification", None) is not None or changed
         # Everything above establishes that the candidate was green on its own
         # head. This asks the question those gates cannot: is it still green on
         # top of the dev it is about to land on?
@@ -1276,6 +1333,21 @@ def apply_bus_command(
         queue_resume_for_task(config, target_task)
         reply = f"Queued retry for `{task_id}`."
         changed = True
+    elif command.verb == "resume" and command.target and " " in command.target:
+        # /resume <task-id> <full-head-sha> 只請原 owner 核實，不替他 reopen。
+        requested, head = command.target.split(" ", 1)
+        _, current = resolve_task(status, requested)
+        entry = bus_state.get("tasks", {}).get(requested, {})
+        verification = entry.get("owner_verification") or {}
+        identity = verification.get("identity") or {}
+        if (current and actor and actor in allowed_logins(config, current)
+                and (task is None or task.get("id") == requested)
+                and identity and identity == drift_identity(current, repo, identity["pr"], head)):
+            changed = not verification.get("requested_by")
+            verification.setdefault("requested_by", actor)
+            reply = f"Requested original owner verification for `{requested}` at `{head}`."
+        else:
+            reply = "No verified matching candidate drift for this request."
     elif command.verb == "resume" and command.target:
         changed = queue_resume_for_agent(config, status, command.target)
         reply = f"Queued resume for `{command.target}`." if changed else f"No resumable task found for `{command.target}`."
