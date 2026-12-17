@@ -1,4 +1,4 @@
-"""以正式 migration、app_role 和獨立連線驗證客訴。外部補救只植入結果。"""
+"""以正式 migration、app_role 和獨立連線驗證客訴。外部補救僅模擬供應商回覆。"""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import Barrier
@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from db.repository import db, remedy_repository as repo
+from db.repository import db, refund_repository, remedy_repository as repo
 from db.repository.errors import IdempotencyConflict, VersionConflict
 
 
@@ -42,14 +42,15 @@ def request():
                 due_at=datetime.now(timezone.utc) + timedelta(days=1))
 
 
-@pytest.mark.parametrize("state", ["SUCCEEDED", "UNKNOWN", "PENDING"])
+@pytest.mark.parametrize("state", ["SUCCEEDED", "UNKNOWN", "PENDING", "LAGGING"])
 def test_disputed_refund_and_silence(conn, complaint, work_factory, payment_chain_factory, state):
     tenant, cid = complaint.values()
     with db.tenant_transaction(conn, tenant):
         case = str(conn.execute("SELECT case_id FROM complaint WHERE tenant_id=%s AND id=%s",
                                 (tenant, cid)).fetchone()[0])
     work = work_factory(tenant, case)
-    order = payment_chain_factory(tenant, case, 100)["order_id"]
+    chain = payment_chain_factory(tenant, case, 100)
+    order = chain["order_id"]
     preview, action = str(uuid4()), str(uuid4())
     due = request()["due_at"]
     with db.tenant_transaction(conn, tenant):
@@ -60,7 +61,29 @@ def test_disputed_refund_and_silence(conn, complaint, work_factory, payment_chai
         conn.execute("""INSERT INTO remedy_action (tenant_id,id,preview_id,complaint_id,work_id,
             selected_item_id,action_type,business_key,authorization_ref,state)
             VALUES (%s,%s,%s,%s,%s,'refund','REFUND',%s,'{}',%s)""",
-            (tenant, action, preview, cid, work, action, state))
+            (tenant, action, preview, cid, work, action, "SUCCEEDED" if state == "LAGGING" else state))
+        refund = str(uuid4())
+        refund_repository.reserve_refund(
+            conn, tenant_id=tenant, payment_id=chain["payment_id"], refund_id=refund,
+            business_key=action, amount_minor_units=50, currency="TWD",
+            currency_scale_ref="iso4217-minor-unit-2", remedy_action_id=action,
+        )
+        refund_repository.submit_refund_to_original_collector(
+            conn, tenant_id=tenant, refund_id=refund, collector_account="mock-collector",
+            connector_account_id=str(uuid4()), environment="MOCK",
+        )
+        if state == "SUCCEEDED":
+            refund_repository.mark_refund_succeeded(
+                conn, tenant_id=tenant, refund_id=refund, provider_refund_id="mock-refund",
+                source_revision="v1", evidence={"settled": True},
+            )
+        else:
+            refund_repository.mark_refund_awaiting_reconciliation(
+                conn, tenant_id=tenant, refund_id=refund,
+                state="PENDING" if state == "LAGGING" else state, evidence={"processing": True},
+            )
+        assert conn.execute("SELECT status, revision FROM complaint WHERE tenant_id=%s AND id=%s",
+                            (tenant, cid)).fetchone() == ("RESOLVING", 1)
         with pytest.raises(ValueError):
             repo.resolve_complaint(conn, **complaint, expected_revision=1, resolution_reason="僅收到退款回執",
                 unresolved_items=["仍爭議匯差"], customer_responded=False)
