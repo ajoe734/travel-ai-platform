@@ -149,9 +149,35 @@ def create_playback(conn: psycopg.Connection, *, tenant_id: str, playback_id: st
     conn.execute("INSERT INTO voice_playback (tenant_id,id,session_id,demand_revision,status) VALUES (%s,%s,%s,%s,'QUEUED')", (tenant_id, playback_id, session_id, demand_revision))
 
 
+def start_playback(conn: psycopg.Connection, *, tenant_id: str, playback_id: str) -> None:
+    # 先定位，不先鎖播放列。改口與等待提示完成也依會話、案件、播放順序取鎖。
+    target = conn.execute(
+        "SELECT session_id, demand_revision FROM voice_playback WHERE tenant_id=%s AND id=%s",
+        (tenant_id, playback_id),
+    ).fetchone()
+    if target is None:
+        raise RuntimeError("invalid playback transition")
+    session_id, revision = target
+    locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
+    if locked is None:
+        raise RuntimeError("invalid playback transition")
+    session, case = locked
+    if (session["status"] != "ACTIVE" or session["case_owner_revision"] != case["owner_revision"]
+            or revision != case["demand_revision"]):
+        raise RuntimeError("stale demand/owner revision or inactive voice session")
+    changed = conn.execute(
+        """UPDATE voice_playback SET status='PLAYING'
+           WHERE tenant_id=%s AND id=%s AND session_id=%s AND demand_revision=%s AND status='QUEUED'""",
+        (tenant_id, playback_id, session_id, revision),
+    )
+    if changed.rowcount != 1:
+        raise RuntimeError("invalid playback transition")
+
+
 def set_playback_status(conn: psycopg.Connection, *, tenant_id: str, playback_id: str, status: str) -> None:
+    """只記錄完成或中斷，起播必須經 start_playback。"""
     row = conn.execute("SELECT status FROM voice_playback WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, playback_id)).fetchone()
-    allowed = {"QUEUED": {"PLAYING", "INTERRUPTED"}, "PLAYING": {"PLAYED", "INTERRUPTED"}, "PLAYED": set(), "INTERRUPTED": set()}
+    allowed = {"QUEUED": {"INTERRUPTED"}, "PLAYING": {"PLAYED", "INTERRUPTED"}, "PLAYED": set(), "INTERRUPTED": set()}
     if row is None or status not in allowed[row[0]]:
         raise RuntimeError("invalid playback transition")
     conn.execute("UPDATE voice_playback SET status=%s WHERE tenant_id=%s AND id=%s", (status, tenant_id, playback_id))
