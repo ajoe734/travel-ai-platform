@@ -43,6 +43,23 @@ def assert_j05(events: Events) -> None:
         t.expect("stay_view", **booking, booking="待確認", payment="已付款", mismatch=True,
                  complete=False)
 
+    confirmation = t.expect("confirmed", "reply", **booking, status="CONFIRMED")
+    t.expect("confirmed", **booking, reply=confirmation["reply"], status="CONFIRMED")
+    notice = dict(**booking, reply=confirmation["reply"], content="入住指引")
+    sent = t.expect("notify", "notice", "attempt", **notice)
+    t.check(sent["notice"] != key, "通知重用訂房鍵")
+    notice["notice"] = sent["notice"]
+    t.expect("notice_result", **notice, attempt=sent["attempt"], status="FAILED")
+    paid = "已付款" if offer["payment"] == "預付" else "到店付款"
+    t.expect("stay_view", **booking, booking="已確認", payment=paid, mismatch=False,
+             delivery="待補送", complete=False)
+    retry = t.expect("notify", "attempt", **notice)["attempt"]
+    t.check(retry != sent["attempt"], "補送沿用舊嘗試識別")
+    proof = t.expect("notice_result", "proof", **notice, attempt=retry, status="DELIVERED")
+    t.expect("stay_view", **booking, booking="已確認", payment=paid, mismatch=False,
+             delivery="已送達", proof=proof["proof"], instructions=True, complete=True)
+    t.end()
+
 
 def assert_j06(events: Events) -> None:
     """跨日接送，保留住宿，核對集合受影響的處理與供應回覆。"""
@@ -58,6 +75,43 @@ def assert_j06(events: Events) -> None:
     t.expect("contact_result", **new, key=key, status="SENT")
     t.expect("ride_view", **new, key=key, status="等待供應商", dispatched=False,
              next_step="查核供應回覆", complete=False)
+
+    expired = t.expect("supply", "hold", **new, key=key, status="EXPIRED")["hold"]
+    query = t.expect("recheck", "request", **new, key=key, expired=expired)["request"]
+    result = t.expect("supply", "status", **new, request=query)
+    t.check(result["status"] in ("AVAILABLE", "UNAVAILABLE"), "重查結果不符")
+    impact = dict(**new, hotel_status="已成立", deadline="2027-01-03T20:00+09:00")
+    if result["status"] == "UNAVAILABLE":
+        t.expect("impact_view", **impact, activity_status="無法銜接", alternative="次日集合",
+                 cancellation="免費取消", complete=False)
+        t.end()
+        return
+    offer = t.expect("hold", "hold", "terms", **new, request=query, valid=True)
+    t.check(offer["hold"] != expired, "重用過期保留")
+    t.check(offer["terms"] in ("加價", "原條件"), "供應條件不符")
+    change = dict(**new, hold=offer["hold"], currency="JPY",
+                  fee=800 if offer["terms"] == "加價" else 0)
+    t.expect("impact_view", **impact, activity_status="需調整集合", fee=change["fee"],
+             currency="JPY", hold=change["hold"], complete=False)
+    grant = original["grant"]
+    if change["fee"]:
+        grant = t.expect("decision", "grant", **change, accepted=True)["grant"]
+        t.check(grant != original["grant"], "加價沿用舊決定")
+    sent = t.expect("adjust", "key", **change, grant=grant)
+    t.check(sent["key"] != key, "異動重用詢問鍵")
+    proof = t.expect("supplier_confirmation", "proof", **change, key=sent["key"],
+                     status="CONFIRMED")["proof"]
+    t.expect("meeting_result", **new, proof=proof, status="ADJUSTED")
+    _delivery(t, new, proof, {key, sent["key"]})
+    t.expect("ride_view", **new, proof=proof, status="已確認", hotel_status="已成立",
+             activity_status="已調整", delivery="已送達", complete=True)
+    t.end()
+
+
+def _delivery(t, scope, proof, used):
+    key = t.expect("notify", "key", **scope, proof=proof)["key"]
+    t.check(key not in used, "通知重用操作鍵")
+    t.expect("notice_result", "receipt", **scope, proof=proof, key=key, status="DELIVERED")
 
 
 def assert_j07(events: Events) -> None:
