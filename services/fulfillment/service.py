@@ -134,7 +134,7 @@ def _notification_task(conn, tenant_id, work_id, order_id, channel):
         same_order = isinstance(raw, str) and uuid.UUID(raw) == order
     except ValueError:
         same_order = False
-    if (not same_order or task["work_id"] != bound[0] or task["kind"] != "ACTION"
+    if (not same_order or task["work_id"] != str(bound[0]) or task["kind"] != "ACTION"
             or snapshot != {"order_id": raw, "channel": channel}
             or task["business_key"] != f"notification.send:{raw}:{channel}"
             or task["request_hash"] != _hash_snapshot(snapshot)
@@ -153,7 +153,7 @@ def _check_notification_history(conn, task):
         WHERE a.tenant_id = %s AND a.task_id = %s ORDER BY a.attempt_no, o.sequence
     """, (task["tenant_id"], task["id"])).fetchall()
     confirmations = conn.execute("""
-        SELECT work_id, payload_ref, external_ref FROM completion_evidence
+        SELECT work_id::text, payload_ref, external_ref FROM completion_evidence
         WHERE tenant_id = %s AND task_id = %s AND evidence_type = 'NOTIFICATION_DELIVERY_CONFIRMATION'
     """, (task["tenant_id"], task["id"])).fetchall()
     failure = ("DISPATCH", task["request_hash"], "RESPONSE_RECEIVED", "FAILED", None, None)

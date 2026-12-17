@@ -107,3 +107,78 @@ def test_scope_and_invalid_id(fulfillment, conn, tenant_a, tenant_b, booked, cas
     assert len({send(tenant_a, work, order)["id"], send(tenant_a, work, order, "EMAIL")["id"],
                 send(tenant_a, other["work"]["id"], other["order"]["id"])["id"]}) == 3
     assert notifier.call_count == 3
+
+
+def legacy(conn, tenant, work, raw, status, outcome):
+    snapshot = {"order_id": raw, "channel": "SMS"}
+    task = execution_repository.create_execution_task(
+        conn, tenant_id=tenant, task_id=str(uuid4()), work_id=work, kind="ACTION",
+        operation="notification.send", business_key=f"notification.send:{raw}:SMS",
+        request_hash=request_hash(snapshot), request_snapshot=snapshot,
+        postcondition_version="notification-v1", postcondition={"delivered_or_accepted": True},
+    )
+    task = execution_repository.claim_new_task_for_dispatch(
+        conn, tenant_id=tenant, task_id=task["id"], holder="old", now=NOW,
+        lease_until="2026-12-01T00:15:30+00:00",
+    )
+    fence = task["lease_fence_token"]
+    attempt = str(uuid4())
+    execution_repository.record_attempt(
+        conn, tenant_id=tenant, attempt_id=attempt, task_id=task["id"], attempt_no=1,
+        attempt_kind="DISPATCH", fence_token=fence, request_hash=task["request_hash"], started_at=NOW,
+    )
+    execution_repository.append_observation(
+        conn, tenant_id=tenant, attempt_id=attempt, sequence=1, observed_at=NOW, outcome=outcome,
+        transport_result="TIMEOUT" if outcome == "UNKNOWN" else "RESPONSE_RECEIVED",
+        evidence_ref=f"notifier:{task['business_key']}" if outcome == "SUCCEEDED" else None,
+    )
+    execution_repository.update_task_status(
+        conn, tenant_id=tenant, task_id=task["id"], expected_revision=task["revision"],
+        new_status=status, fence_token=fence,
+    )
+    execution_repository.release_lease(conn, tenant_id=tenant, task_id=task["id"], fence_token=fence)
+    return task
+
+
+@pytest.mark.parametrize("status,outcome,calls", [("DONE", "SUCCEEDED", 0), ("FAILED", "FAILED", 1)])
+def test_unique_legacy_key(fulfillment, conn, tenant_a, booked, status, outcome, calls):
+    work, order = booked
+    notifier = Mock(return_value=True)
+    with db.tenant_transaction(conn, tenant_a):
+        old = legacy(conn, tenant_a, work, order.upper(), status, outcome)
+    for value in (order, UUID(order)):
+        with db.tenant_transaction(conn, tenant_a):
+            task = fulfillment.send_notification(
+                conn, tenant_id=tenant_a, work_id=work, order_id=value,
+                channel="SMS", now=NOW, notifier=notifier,
+            )
+            assert task["status"] == "DONE"
+            for key in ("id", "business_key", "request_snapshot", "request_hash"):
+                assert task[key] == old[key]
+            assert counts(conn, tenant_a) == (1, 1 + calls)
+    assert notifier.call_count == calls
+
+
+@pytest.mark.parametrize("status,outcome,duplicate", [
+    ("UNKNOWN", "UNKNOWN", False), ("FAILED", "SUCCEEDED", False),
+    ("FAILED", "UNKNOWN", False), ("DONE", "FAILED", False), ("DONE", "SUCCEEDED", True),
+])
+def test_stop_for_reconciliation(fulfillment, conn, tenant_a, booked, status, outcome, duplicate):
+    work, order = booked
+    notifier = Mock(return_value=True)
+    with db.tenant_transaction(conn, tenant_a):
+        old = legacy(conn, tenant_a, work, order.upper(), status, outcome)
+        if duplicate:
+            legacy(conn, tenant_a, work, order, "FAILED", "FAILED")
+        before = counts(conn, tenant_a)
+    with db.tenant_transaction(conn, tenant_a):
+        with pytest.raises(TaskLeaseContendedError):
+            fulfillment.send_notification(
+                conn, tenant_id=tenant_a, work_id=work, order_id=order,
+                channel="SMS", now=NOW, notifier=notifier,
+            )
+        assert counts(conn, tenant_a) == before
+        assert execution_repository.get_execution_task(
+            conn, tenant_id=tenant_a, task_id=old["id"],
+        )["status"] == status
+    notifier.assert_not_called()
