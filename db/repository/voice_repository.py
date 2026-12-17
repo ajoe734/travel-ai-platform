@@ -21,7 +21,7 @@ def lock_session_and_case(conn: psycopg.Connection, *, tenant_id: str, session_i
     case_row = conn.execute("SELECT id,demand_revision,owner_revision FROM case_record WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_row[2])).fetchone()
     if case_row is None:
         return None
-    return row_as_dict(_SESSION, session_row), {"id": case_row[0], "demand_revision": case_row[1], "owner_revision": case_row[2]}
+    return row_as_dict(_SESSION, session_row), {"id": str(case_row[0]), "demand_revision": case_row[1], "owner_revision": case_row[2]}
 
 
 def create_session(conn: psycopg.Connection, *, tenant_id: str, session_id: str, case_id: str, transport: str, provider_session_ref: str, recording_policy: dict[str, Any], recording_status: str, case_owner_revision: int) -> dict[str, Any]:
@@ -60,10 +60,34 @@ def set_recording_status(conn: psycopg.Connection, *, tenant_id: str, session_id
     conn.execute("UPDATE voice_session SET recording_status=%s WHERE tenant_id=%s AND id=%s", (status, tenant_id, session_id))
 
 
-def append_turn(conn: psycopg.Connection, *, tenant_id: str, turn_id: str, session_id: str, demand_revision: int, status: str, transcript_ref: str | None, confirmed_fields: dict[str, Any] | None = None) -> None:
+def latest_turn(conn: psycopg.Connection, *, tenant_id: str, session_id: str) -> dict[str, Any] | None:
+    """在 session 與 case 鎖內取得最新回合，禁止向前搜尋舊同意。"""
+    columns = ["tenant_id", "id", "session_id", "turn_no", "demand_revision",
+               "status", "transcript_ref", "confirmed_fields"]
+    row = conn.execute(
+        f"""SELECT {', '.join(columns)} FROM voice_turn
+            WHERE tenant_id=%s AND session_id=%s ORDER BY turn_no DESC LIMIT 1 FOR UPDATE""",
+        (tenant_id, session_id),
+    ).fetchone()
+    return row_as_dict(columns, row) if row else None
+
+
+def append_turn(conn: psycopg.Connection, *, tenant_id: str, turn_id: str, session_id: str,
+                demand_revision: int, status: str, transcript_ref: str | None,
+                confirmed_fields: dict[str, Any] | None = None,
+                consent: dict[str, Any] | None = None) -> None:
     conn.execute("SELECT id FROM voice_session WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_id)).fetchone()
     turn_no = conn.execute("SELECT COALESCE(MAX(turn_no),0)+1 FROM voice_turn WHERE tenant_id=%s AND session_id=%s", (tenant_id, session_id)).fetchone()[0]
-    conn.execute("INSERT INTO voice_turn (tenant_id,id,session_id,turn_no,demand_revision,status,transcript_ref,confirmed_fields) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", (tenant_id, turn_id, session_id, turn_no, demand_revision, status, transcript_ref, json.dumps(confirmed_fields) if confirmed_fields is not None else None))
+    if consent is not None:
+        if not confirmed_fields or consent["turn_no"] != turn_no or consent["turn_id"] != turn_id:
+            raise RuntimeError("voice consent binding conflict")
+        confirmed_fields = dict(confirmed_fields, consent=consent)
+    conn.execute(
+        """INSERT INTO voice_turn (tenant_id,id,session_id,turn_no,demand_revision,status,transcript_ref,confirmed_fields)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (tenant_id, turn_id, session_id, turn_no, demand_revision, status, transcript_ref,
+         json.dumps(confirmed_fields) if confirmed_fields is not None else None),
+    )
 
 
 def interrupt_for_new_demand(conn: psycopg.Connection, *, tenant_id: str, session_id: str, prior_demand_revision: int) -> None:
