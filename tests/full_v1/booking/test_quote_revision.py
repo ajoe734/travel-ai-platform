@@ -81,6 +81,10 @@ def approve(pending_booking, monkeypatch):
     monkeypatch.setattr(repo, "get_approval_record", Mock(return_value=record))
     task = dict(execution.create_execution_task.call_args.kwargs, status="NEW", revision=1)
     task["id"] = task.pop("task_id")
+    task["owner_revision"] = 0
+    conn.execute.return_value.fetchall.return_value = [
+        (0, deepcopy(record["approved_payload"]["quote"]), task["request_snapshot"]["quote_hash"])
+    ]
     execution.get_execution_task.return_value = task
     work.get_work.return_value = {"status": "RUNNING", "revision": 3}
     assert record["payload_hash"] == canonical_json.payload_hash(record["approved_payload"])

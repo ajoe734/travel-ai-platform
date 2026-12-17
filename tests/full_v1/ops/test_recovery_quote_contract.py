@@ -22,7 +22,7 @@ def booking(monkeypatch):
     calls = recovery.ProviderCallRecorder()
     connector = recovery._make_recording_booking_mock(calls, tenant)
     catalog = recovery._booking_catalog(tenant, connector)
-    fulfillment = service.FulfillmentService(connector, catalog=catalog, worker_connection_factory=Mock)
+    fulfillment = service.FulfillmentService(connector, catalog=catalog, worker_connection_factory=Mock(return_value=Mock()))
     return tenant, fulfillment, calls
 
 
@@ -67,6 +67,10 @@ def test_booking_quote_at_each_boundary(booking, fault):
         return
 
     task = approve()["task"]
+    task["owner_revision"] = 0
+    fulfillment._worker_connection_factory.return_value.execute.return_value.fetchall.return_value = [
+        (0, quote, request_hash(quote))
+    ]
     snapshot = task["request_snapshot"]
     assert snapshot["quote_hash"] == request_hash(quote)
     assert (snapshot["session_id"], snapshot["party_size"]) == (recovery.SESSION_ID, 2)

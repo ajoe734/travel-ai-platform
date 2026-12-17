@@ -23,3 +23,32 @@ def test_customer_record_is_not_a_verified_merchant_basis(
         assert repo.is_approval_effective(tenant_a, approval_id, at)
         assert repo.get_approval(tenant_a, approval_id)["approved_by"]["actor_kind"] == "CUSTOMER"
         assert repo._basis(approval_id, at, grant=False) is None
+
+
+def test_takeover_rolls_back_booking_claim(conn, tenant_a, case_factory, fulfillment, connector, monkeypatch):
+    from uuid import uuid4
+
+    import pytest
+
+    from db.repository import case_repository
+    from services.fulfillment.errors import WorkPhaseMismatchError
+
+    case_id = case_factory(tenant_a)
+    _, approved = _accept_and_approve(fulfillment, conn, tenant_a, case_id)
+    task_id = approved["task"]["id"]
+    with db.tenant_transaction(conn, tenant_a):
+        case_repository.take_over_ownership(
+            conn, tenant_id=tenant_a, case_id=case_id,
+            new_owner={"actor_kind": "EMPLOYEE", "actor_id": str(uuid4())},
+        )
+    create = Mock(wraps=connector.create_booking)
+    monkeypatch.setattr(connector, "create_booking", create)
+    with pytest.raises(WorkPhaseMismatchError, match="booking resources"):
+        fulfillment.dispatch_booking(
+            conn, tenant_id=tenant_a, task_id=task_id, holder="after-takeover", now="2026-12-01T00:10:00+00:00",
+        )
+    create.assert_not_called()
+    with db.tenant_transaction(conn, tenant_a):
+        task = execution_repository.get_execution_task(conn, tenant_id=tenant_a, task_id=task_id)
+        assert task["status"] == "NEW" and task["lease_holder"] is None
+        assert execution_repository.next_attempt_no(conn, tenant_id=tenant_a, task_id=task_id) == 1

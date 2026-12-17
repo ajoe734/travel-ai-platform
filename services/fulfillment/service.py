@@ -37,6 +37,7 @@ from db.repository.errors import VersionConflict
 from services.authorization import canonical_json
 from services.authorization.temporal import is_at_or_before, parse_timestamp
 
+from .booking_authority import check_booking_resources
 from .quote_availability import QuoteCatalog, Unavailable
 from .errors import (
     DecisionOptionUnknownError,
@@ -363,6 +364,7 @@ class FulfillmentService:
             if (any(task.get(key) != checked.get(key) for key in binding)
                     or _hash_snapshot(task["request_snapshot"]) != checked["request_hash"]):
                 raise WorkPhaseMismatchError("booking root changed during dispatch claim")
+            check_booking_resources(worker_conn, tenant_id, task)
             fence = task["lease_fence_token"]
             attempt_id = _new_id()
             execution_repository.record_attempt(
