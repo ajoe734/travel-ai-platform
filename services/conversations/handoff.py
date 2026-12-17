@@ -129,6 +129,8 @@ class ContextItem:
         _required(self.ref)
         if self.kind not in ("ORDER", "WORK", "NOTE"):
             raise ValueError("上下文種類不合法")
+        if type(self.confirmed) is not bool:
+            raise ValueError("確認值必須為布林值")
 
 
 @dataclass(frozen=True)
@@ -154,5 +156,5 @@ def resume_plan(
     visible = {"ORDER": set(view.order_ids), "WORK": set(view.work_ids)}
     kept = tuple(
         item for item in items
-        if item.confirmed and (item.kind == "NOTE" or item.ref in visible[item.kind]))
+        if item.confirmed is True and (item.kind == "NOTE" or item.ref in visible[item.kind]))
     return ResumePlan(kept, tuple(sorted(unknown_operations)))
