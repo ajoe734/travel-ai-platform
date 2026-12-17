@@ -10,10 +10,7 @@ instance pointed at the same database and given the same ``task_id``/``work_id``
 continues from the durable task/attempt rows (backlog ENG-05 acceptance:
 "Worker 重啟後可延續").
 
-Booking currently records CUSTOMER consent directly through approval_repository.
-It does not consume an AuthorizationUse. The persistent authorization service
-requires separate merchant authority and verified customer evidence. See
-specs/full_v1/booking/authorization_use.md for the integration boundary.
+Booking requires verified customer evidence and merchant policy coverage.
 
 Attempt/lease bookkeeping, business_key dedupe and Work status transitions
 are all real: this is the actual durable executor
@@ -39,7 +36,8 @@ from services.authorization.policy import target_hash
 from services.authorization.repository import ref
 from services.authorization.temporal import is_at_or_before, parse_timestamp
 
-from .booking_authority import bind_booking_owner, check_booking_resources, lock_booking_owner
+from .booking_authority import (authorize_booking, bind_booking_owner, booking_authorization,
+                                check_booking_resources, lock_booking_owner, mark_booking_dispatched)
 from .quote_availability import QuoteCatalog, Unavailable
 from .errors import (
     DecisionOptionUnknownError,
@@ -91,7 +89,8 @@ def _add_seconds(timestamp: str, seconds: float) -> str:
 
 class FulfillmentService:
     def __init__(self, connector: Connector, *, catalog: QuoteCatalog | None = None,
-                 worker_connection_factory: Callable[[], Any] | None = None) -> None:
+                 authority_factory=None, worker_connection_factory: Callable[[], Any] | None = None) -> None:
+        self._authority_factory = authority_factory
         self._connector = connector
         self.catalog = catalog if catalog is not None else QuoteCatalog()
         self._worker_connection_factory = worker_connection_factory
@@ -317,6 +316,11 @@ class FulfillmentService:
                 payload_hash=decision["payload_hash"], scope_manifest=payload["manifest_items"], approved_at=approved_at,
                 expires_at=str(decision["expires_at"]),
             )
+            work = work_repository.update_work_status(
+                conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="RUNNING",
+            )
+            auth = booking_authorization(conn, tenant_id, self._authority_factory)
+            authorization_id = authorize_booking(auth, request_snapshot, verified_actor_ref, now)
             task_id = _new_id()
             business_key = request_snapshot["root_business_key"]
             task = execution_repository.create_execution_task(
@@ -327,9 +331,14 @@ class FulfillmentService:
                 deadline=_add_seconds(now, booking_deadline_seconds),
             )
             bind_booking_owner(conn, tenant_id, task_id, task, payload["owner_revision"])
-            work = work_repository.update_work_status(
-                conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="RUNNING",
+            use = auth.consume_authorization_use(
+                tenant_id=tenant_id, authorization_id=authorization_id, root_task_id=ref(tenant_id, task_id),
+                root_business_key=business_key, request_hash=canonical_json.payload_hash(request_snapshot),
+                used_at=now, now=now,
             )
+            task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
+            if not task or str(task.get("authorization_use_id")) != use["id"] or task.get("manifest_item_id") != "booking":
+                raise WorkPhaseMismatchError("booking authorization use not bound")
             work_repository.append_work_event(
                 conn, tenant_id=tenant_id, work_id=work_id, event_type="execution.task_created", schema_version="1.0",
                 payload={"task_id": task_id, "operation": "booking.create", "business_key": business_key},
@@ -408,6 +417,8 @@ class FulfillmentService:
                     or canonical_json.payload_hash(task["request_snapshot"]) != checked["request_hash"]):
                 raise WorkPhaseMismatchError("booking root changed during dispatch claim")
             check_booking_resources(worker_conn, tenant_id, task)
+            auth = booking_authorization(worker_conn, tenant_id, self._authority_factory)
+            mark_booking_dispatched(auth, tenant_id, task, now)
             fence = task["lease_fence_token"]
             attempt_id = _new_id()
             execution_repository.record_attempt(
@@ -748,6 +759,10 @@ class FulfillmentService:
         if payload.get("approval_id") != approval_id:
             raise WorkPhaseMismatchError("booking approval no longer binds the task request")
         expected = _booking_snapshot(payload, approval["decision_id"])
+        refs = snapshot.get("required_consent_refs")
+        if not isinstance(refs, list) or len(refs) != 1 or refs[0].get("tenant_id") != tenant_id:
+            raise WorkPhaseMismatchError("booking consent missing or foreign")
+        expected["required_consent_refs"] = refs
         if (canonical_json.payload_hash(expected["manifest_items"]) != canonical_json.payload_hash(approval["scope_manifest"])
                 or target_hash(expected) != payload.get("confirmation_target_hash")
                 or task["request_hash"] != canonical_json.payload_hash(expected)

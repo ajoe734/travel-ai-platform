@@ -60,3 +60,49 @@ def check_booking_resources(conn, tenant_id, task):
     if (owner_revision != task["owner_revision"] or owner_revision != snapshot["owner_revision"]
             or digest != snapshot["quote_hash"] or request_hash(quote) != digest):
         raise WorkPhaseMismatchError("booking resources changed before dispatch")
+
+
+def booking_authorization(conn, tenant_id, factory):
+    from services.authorization.repository import PostgresAuthorizationRepository
+    from services.authorization.service import AuthorizationService
+
+    if factory is None:
+        raise WorkPhaseMismatchError("booking authority unavailable")
+    return AuthorizationService(PostgresAuthorizationRepository(
+        conn, tenant_id=tenant_id, authority=factory(conn, tenant_id),
+    ))
+
+
+def authorize_booking(service, snapshot, evidence_ref, now):
+    from services.authorization.errors import policy_approval_required
+    from services.authorization.repository import ref
+
+    tenant = snapshot["tenant_id"]
+    consent = service.record_customer_consent(tenant_id=tenant, evidence_ref=evidence_ref)
+    snapshot["required_consent_refs"] = [ref(tenant, consent["id"])]
+    authorization = service.try_issue_policy_covered_authorization(
+        tenant_id=tenant, work_id=snapshot["work_id"], root_business_key=snapshot["root_business_key"],
+        capabilities=["booking.create"], manifest=snapshot["manifest_items"],
+        consent_refs=snapshot["required_consent_refs"], expiry=snapshot["expires_at"],
+        issued_at=now, now=now,
+    )
+    if authorization is None:
+        raise policy_approval_required("訂位缺少適用的商家政策，須取得商家批准")
+    return authorization["id"]
+
+
+def mark_booking_dispatched(service, tenant, task, now):
+    from services.authorization.repository import ref
+
+    repo = service.repository
+    issue = repo.get_idempotency(tenant, str(task["work_id"]), "issue", task["business_key"])
+    if not issue or issue["request_hash"] != task["request_hash"]:
+        raise WorkPhaseMismatchError("booking authorization missing or changed")
+    key = issue["result_ref"]["id"]
+    use = repo.get_authorization_use(tenant, key)
+    if (not use or use["id"] != str(task.get("authorization_use_id"))
+            or use["root_task_id"] != ref(tenant, task["id"])
+            or use["root_business_key"] != task["business_key"]
+            or use["request_hash"] != task["request_hash"] or task.get("manifest_item_id") != "booking"):
+        raise WorkPhaseMismatchError("booking authorization use mismatch")
+    service.mark_dispatched(tenant_id=tenant, authorization_id=key, now=now)
