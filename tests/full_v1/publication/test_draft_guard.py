@@ -22,7 +22,7 @@ SOURCE, PROPOSAL, WORK, ASSET, GRANT = (str(uuid4()) for _ in range(5))
 def draft(repo, monkeypatch):
     conn = Mock()
     ctx = ExecutionContext(conn, Scope(Principal(TENANT, "org", "actor"), 1, frozenset({TENANT})), "MANAGER")
-    state = {"revision": 1}
+    state = {"revision": 1, "sources": {"website": SOURCE}, "revisions": {}}
 
     def execute(sql, params=()):
         result = Mock()
@@ -30,15 +30,17 @@ def draft(repo, monkeypatch):
         if "clock_timestamp()" in sql:
             result.fetchone.return_value = (AT,)
         if "FROM context_fact" in sql:
-            rev = state["revision"]
-            result.fetchall.return_value = [(SOURCE, rev, str(rev), "line", AT, "guest_terms",
-                "WEB", "account", "origin", "ref", "tour", "website", "description",
+            channel = params[4]
+            key = state["sources"][channel]
+            rev = state["revisions"].get(key, state["revision"])
+            result.fetchall.return_value = [(key, rev, str(rev), "line", AT, "guest_terms",
+                "WEB", "account", "origin", "ref", "tour", channel, "description",
                 "導覽", "導覽", AT - timedelta(days=1), AT + timedelta(days=1), None)]
         return result
 
     conn.execute.side_effect = execute
-    monkeypatch.setattr(full_v1, "current_source", lambda *_: dict(tenant_id=TENANT, id=SOURCE,
-        revision=state["revision"], purpose="guest_terms", source_revision="web", fragment_ref="line"))
+    monkeypatch.setattr(full_v1, "current_source", lambda conn, key, purpose: dict(tenant_id=TENANT, id=key,
+        revision=state["revisions"].get(key, state["revision"]), purpose="guest_terms", source_revision="web", fragment_ref="line"))
     use = dict(asset_id=ASSET, rights_grant_id=GRANT, purpose="MARKETING",
                channel="website", language="zh", content_hash="a"*64)
     grant = dict(asset_id=ASSET, status="APPROVED", approval_ref="approval", rights_holder_ref="merchant",
@@ -220,3 +222,53 @@ def test_proposal_cannot_supply_reserved_fields(repo, draft, field):
     intents, blocked = prepare(svc, conn)
     assert not intents
     assert blocked[0]["failure_reason"] == "DRAFT_RESERVED_FIELD"
+
+
+def test_resume_only_blocks_channel_with_changed_source(repo, draft):
+    from contextlib import nullcontext
+
+    svc, conn, state, proposal, grant, binding = draft
+    channels = [target["channel"] for target in TARGETS]
+    state["sources"].update({name: str(uuid4()) for name in channels[1:]})
+    binding.update(capture_sources(svc.context, service_id="tour", work_id=WORK,
+                                   channels={name: ["description"] for name in channels}))
+    grant["permitted_channels"] = channels
+    uses = [dict(proposal["required_material"][0], channel=name) for name in channels]
+    proposal["required_material"] = uses
+    insights.usable_asset_uses.return_value = uses
+    approval = approval_repository.get_approval_record.return_value
+    approval["approved_payload"]["content"]["eng11_proposal"]["asset_uses"] = uses
+    approval["payload_hash"] = payload_hash(approval["approved_payload"])
+    intents, blocked = svc.prepare_publications(conn, tenant_id=TENANT, service_version_id="tour-v2",
+                                                service_version=2, targets=list(TARGETS), now=NOW)
+    assert not blocked
+    assert [intent.channel for intent in intents] == channels
+    proposal.update(status="APPROVED", revision=3)
+    state["revisions"][state["sources"]["ota-4"]] = 2
+    resumed = PublicationService(svc.context)
+    session = Mock()
+    session.command.side_effect = lambda scope: nullcontext(svc.context)
+    for target, intent in zip(TARGETS, intents, strict=True):
+        ota = connector_for()
+        row = dict(repo.get_service_version.return_value, id=intent.publication_id, **target,
+                   desired_version=2, business_key=intent.business_key, status="NOT_STARTED", revision=4)
+        repo.retry_failed_publication.return_value = row
+        repo.get_publication_service_version.return_value = row
+        claimed_row = dict(row, status="DISPATCHING", revision=5)
+        repo.claim_publication_dispatch.return_value = claimed_row
+        claimed = resumed.retry_failed_publication(conn, tenant_id=TENANT, publication_id=intent.publication_id,
+                                                    expected_revision=3, connector=ota, now=NOW)
+        if intent.channel == "ota-4":
+            assert claimed is None
+            rejection = repo.observe_publication.call_args.kwargs
+            assert rejection["publication_id"] == intent.publication_id
+            assert rejection["status"] == "BLOCKED"
+            assert rejection["failure_reason"] == "DRAFT_SOURCE_CHANGED"
+            ota.submit_publication.assert_not_called()
+            continue
+        repo.get_publication_service_version.return_value = claimed_row
+        result = resumed.dispatch_publication(tenant_id=TENANT, intent=claimed, connector=ota, now=NOW,
+                                              session=session, scope=svc.context.scope)
+        assert result.status == "PENDING"
+        ota.submit_publication.assert_called_once_with(TENANT, intent.business_key, intent.channel, "2", NOW,
+                                                       simulate_response_lost=False)
