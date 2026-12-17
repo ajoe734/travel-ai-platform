@@ -115,6 +115,10 @@ class AntigravityAdapter(BaseAdapter):
     name = "antigravity"
 
     def capability(self, agent_id: str) -> DeliveryCapability:
+        return self._probe(agent_id)[0]
+
+    def _probe(self, agent_id: str) -> tuple[DeliveryCapability, str | None, str | None, str | None]:
+        """Bind the command to the CLI and rotation choice we actually checked."""
         provider_key, _, settings = _provider_for_agent(self.config, agent_id)
         cli = _cli_path(self.config, settings)
         fingerprint = antigravity_fingerprint(cli, settings)
@@ -127,6 +131,7 @@ class AntigravityAdapter(BaseAdapter):
                 and (report.get("identity") or {}).get("fingerprint") == fingerprint
             )
         rotation = antigravity_rotation_config(settings)
+        slot = model = None
         if supported and rotation["enabled"]:
             slot, model, cooling = select_rotation_model(self.config, provider_key, rotation)
             if cooling or (slot == ROTATION_FALLBACK_SLOT and model not in antigravity_models(cli, settings)):
@@ -140,7 +145,7 @@ class AntigravityAdapter(BaseAdapter):
             )
         else:
             notes = "Antigravity CLI `agy` is not installed (curl -fsSL https://antigravity.google/cli/install.sh | bash)."
-        return DeliveryCapability(
+        capability = DeliveryCapability(
             adapter=self.name,
             supported=bool(cli),
             requires_manual_confirmation=not supported,
@@ -151,18 +156,14 @@ class AntigravityAdapter(BaseAdapter):
             host="Antigravity CLI" if cli else "Antigravity CLI + inbox fallback",
             notes=notes,
         )
+        return capability, cli, slot, model
 
     def deliver(self, request: DeliveryRequest) -> DeliveryResult:
-        capability = self.capability(request.agent_id)
-        if not capability.supported or not capability.can_auto_deliver:
+        capability, cli, rotation_slot, rotation_model = self._probe(request.agent_id)
+        if not cli or not capability.can_auto_deliver:
             return _fallback_to_inbox(self, request, capability.notes, hard_error=not capability.supported)
 
-        provider_key, provider, settings = _provider_for_agent(self.config, request.agent_id)
-        cli = _cli_path(self.config, settings)
-        if not cli:
-            note = "Antigravity CLI was available during capability probing but is no longer resolvable before dispatch."
-            return _fallback_to_inbox(self, request, note, hard_error=True)
-
+        provider_key, _, settings = _provider_for_agent(self.config, request.agent_id)
         command = [cli]
         # An unattended lane cannot answer a permission prompt, so auto-approval
         # stays on: without it the worker blocks forever on the first tool call.
@@ -189,22 +190,8 @@ class AntigravityAdapter(BaseAdapter):
         # uses. Primary ("") means the agy default (Gemini); the fallback is an
         # explicit model. Rotation owns model selection and overrides any
         # model_preference/model hint. See common.select_rotation_model.
-        rotation = antigravity_rotation_config(settings)
-        rotation_slot: str | None = None
-        rotation_model: str | None = None
-        if rotation["enabled"]:
-            rotation_slot, rotation_model, both_cooling = select_rotation_model(
-                self.config, provider_key, rotation
-            )
-            if both_cooling:
-                note = (
-                    "Antigravity model rotation: both the Gemini and fallback pools are "
-                    "cooling down; deferring to inbox until one frees."
-                )
-                return _fallback_to_inbox(self, request, note, hard_error=False)
+        if rotation_slot:
             model = str(rotation_model or "").strip()
-            if rotation_slot == ROTATION_FALLBACK_SLOT and model not in antigravity_models(cli, settings):
-                return _fallback_to_inbox(self, request, "Unverified Antigravity fallback model.", hard_error=True)
         else:
             model = str(request.metadata.get("model_preference") or settings.get("model") or "").strip()
         if model:
