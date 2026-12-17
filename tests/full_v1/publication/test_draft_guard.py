@@ -1,0 +1,97 @@
+"""只替換 SQL 結果、repository 與外部渠道。保留正式引用解析、同意與素材判定。"""
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+
+from db.repository import approval_repository, full_v1, insight_repository as insights
+from services.authorization.canonical_json import payload_hash
+from services.organization.context import ExecutionContext
+from services.organization.effective_scope import Principal, Scope
+from services.publication.service import PublicationService
+from tests.full_v1.publication.test_channel_resume import connector_for, repo
+from tests.full_v1.publication.channel_resume_cases import NOW, TARGETS, TENANT
+
+AT = datetime.fromisoformat(NOW)
+SOURCE, PROPOSAL, WORK, ASSET, GRANT = (str(uuid4()) for _ in range(5))
+
+
+@pytest.fixture
+def draft(repo, monkeypatch):
+    conn = Mock()
+    ctx = ExecutionContext(conn, Scope(Principal(TENANT, "org", "actor"), 1, frozenset({TENANT})), "MANAGER")
+    state = {"revision": 1}
+
+    def execute(sql, params=()):
+        result = Mock()
+        result.fetchone.return_value = (True,)
+        if "clock_timestamp()" in sql:
+            result.fetchone.return_value = (AT,)
+        if "FROM context_fact" in sql:
+            rev = state["revision"]
+            result.fetchall.return_value = [(SOURCE, rev, str(rev), "line", AT, "guest_terms",
+                "WEB", "account", "origin", "ref", "tour", "website", "description",
+                "導覽", "導覽", AT - timedelta(days=1), AT + timedelta(days=1), None)]
+        return result
+
+    conn.execute.side_effect = execute
+    monkeypatch.setattr(full_v1, "current_source", lambda *_: dict(tenant_id=TENANT, id=SOURCE,
+        revision=state["revision"], purpose="guest_terms", source_revision="web", fragment_ref="line"))
+    use = dict(asset_id=ASSET, rights_grant_id=GRANT, purpose="MARKETING",
+               channel="website", language="zh", content_hash="a"*64)
+    grant = dict(asset_id=ASSET, status="APPROVED", approval_ref="approval", rights_holder_ref="merchant",
+                 effective_at=AT-timedelta(days=1), expires_at=None, permitted_purposes=["MARKETING"],
+                 permitted_channels=["website"], permitted_languages=["zh"])
+    proposal = dict(tenant_id=TENANT, id=PROPOSAL, work_id=WORK, revision=2, status="AWAITING_APPROVAL",
+                    content_diff={"title": "導覽"}, required_material=[use])
+    monkeypatch.setattr(insights, "get_proposal", Mock(return_value=proposal))
+    monkeypatch.setattr(insights, "get_asset", Mock(return_value=dict(source_ref="file", scan_status="CHECKED",
+                        lifecycle_status="AVAILABLE", content_hash=use["content_hash"])))
+    monkeypatch.setattr(insights, "get_rights_grant", Mock(return_value=grant))
+    monkeypatch.setattr(insights, "asset_has_invalid_ancestor", Mock(return_value=False))
+    monkeypatch.setattr(insights, "usable_asset_uses", Mock(return_value=[use.copy()]))
+    binding = dict(tenant_id=TENANT, service_id="tour", work_id=WORK,
+                   channels={"website": {"description": [[SOURCE, 1]]}})
+    content = dict(title="導覽", publication_sources=binding, eng11_proposal=dict(
+        proposal_id=PROPOSAL, proposal_revision=2, asset_uses=[use]))
+    row = repo.get_service_version.return_value
+    row.update(content=content, tenant_id=TENANT)
+    approval = approval_repository.get_approval_record.return_value
+    approval["approved_payload"]["content"] = content
+    approval["payload_hash"] = payload_hash(approval["approved_payload"])
+    repo.observe_publication.side_effect = lambda conn, **kw: kw
+    svc = PublicationService()
+    svc.context = ctx
+    return svc, conn, state, proposal, grant, binding
+
+
+def prepare(svc, conn):
+    return svc.prepare_publications(conn, tenant_id=TENANT, service_version_id="tour-v2",
+                                    service_version=2, targets=[TARGETS[0]], now=NOW)
+
+
+def ready(repo, draft):
+    svc, conn, state, proposal, grant, binding = draft
+    (intent,), blocked = prepare(svc, conn)
+    assert not blocked
+    proposal.update(status="APPROVED", revision=3)
+    row = dict(repo.get_service_version.return_value, id=intent.publication_id, **TARGETS[0],
+               desired_version=2, business_key=intent.business_key, status="NOT_STARTED", revision=1)
+    repo.get_publication_service_version.return_value = row
+    repo.claim_publication_dispatch.return_value = dict(row, status="DISPATCHING", revision=2)
+    repo.retry_failed_publication.return_value = row
+    return intent
+
+
+def test_source_changed_after_prepare(repo, draft):
+    svc, conn, state, *_ = draft
+    intent = ready(repo, draft)
+    state["revision"] = 2
+    ota = connector_for()
+    claimed = svc.claim_dispatch(conn, tenant_id=TENANT, intent=intent, connector=ota, now=NOW)
+    if claimed:
+        svc.dispatch_publication(tenant_id=TENANT, intent=claimed, connector=ota, now=NOW)
+    ota.submit_publication.assert_not_called()
+    assert claimed is None
+    assert repo.observe_publication.call_args.kwargs["failure_reason"] == "DRAFT_SOURCE_CHANGED"
