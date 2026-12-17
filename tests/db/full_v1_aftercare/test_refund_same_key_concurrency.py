@@ -72,3 +72,51 @@ def test_first_same_key_replays_once(
     original, replay = _race(conn, app_database_url, first, second)
     assert replay == original
     _check(conn, first, amount)
+
+
+@pytest.mark.parametrize("field", [
+    "payment_id", "amount_minor_units", "currency", "currency_scale_ref", "remedy_action_id",
+])
+def test_first_same_key_conflict_does_not_reserve_again(
+    app_database_url, conn, tenant_a, case_factory, payment_chain_factory, field,
+):
+    payment = payment_chain_factory(tenant_a, case_factory(tenant_a), 100)["payment_id"]
+    other = payment_chain_factory(tenant_a, case_factory(tenant_a), 100)["payment_id"]
+    first = _request(tenant_a, payment, 70)
+    second = _request(tenant_a, payment, 70)
+    second[field] = {
+        "payment_id": other, "amount_minor_units": 30, "currency": "USD",
+        "currency_scale_ref": "iso4217-minor-unit-0", "remedy_action_id": str(uuid4()),
+    }[field]
+    _race(conn, app_database_url, first, second, conflict=True)
+    _check(conn, first, 70)
+    _check(conn, _request(tenant_a, other, 70), 0)
+
+
+def test_waiter_reserves_after_first_rollback(
+    app_database_url, conn, tenant_a, case_factory, payment_chain_factory,
+):
+    payment = payment_chain_factory(tenant_a, case_factory(tenant_a), 100)["payment_id"]
+    first = _request(tenant_a, payment, 70)
+    second = _request(tenant_a, payment, 30)
+    _, winner = _race(conn, app_database_url, first, second, rollback=True)
+    with db.tenant_transaction(conn, tenant_a):
+        replay = refund_repository.reserve_refund(conn, **_request(tenant_a, payment, 30))
+    assert winner == replay
+    _check(conn, second, 30)
+
+
+def test_same_key_other_tenant_commits_before_first(
+    app_database_url, conn, tenant_a, tenant_b, case_factory, payment_chain_factory,
+):
+    payment_a = payment_chain_factory(tenant_a, case_factory(tenant_a), 100)["payment_id"]
+    payment_b = payment_chain_factory(tenant_b, case_factory(tenant_b), 100)["payment_id"]
+    first = _request(tenant_a, payment_a, 70)
+    second = _request(tenant_b, payment_b, 30)
+    with db.tenant_transaction(conn, tenant_a):
+        refund_repository.reserve_refund(conn, **first)
+        with db.connect(app_database_url) as other, db.tenant_transaction(other, tenant_b):
+            other.execute("SET LOCAL lock_timeout = '3s'")
+            refund_repository.reserve_refund(other, **second)
+    _check(conn, first, 70)
+    _check(conn, second, 30)
