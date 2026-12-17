@@ -96,3 +96,49 @@ def assert_j03(events: Events) -> None:
     proof = t.expect("spoken_consent", "proof", **current, explicit=True, click_required=False)
     t.expect("summary_view", **current, consent=proof["proof"], playback=False)
     t.end()
+
+
+def assert_j04(events: Events) -> None:
+    """送出後斷線，原操作仍未知。轉接接受、接通及取得控制各自觀測。"""
+    t = _Trace("J-04", events)
+    start = t.expect("authorized", "shop", "case", "work", "subject", "call", "system",
+                     "request", "consent", "refund", "reply", action="預訂")
+    case = dict(shop=start["shop"], case=start["case"])
+    work = dict(**case, work=start["work"])
+    t.check(len({start[k] for k in ("work", "refund", "reply")}) == 3, "責任識別重用")
+    details = dict(**work, request=start["request"], consent=start["consent"], system=start["system"])
+    key = t.expect("send", "key", **details, action="預訂")["key"]
+    t.expect("disconnect", **case, call=start["call"])
+    pending = dict(**details, key=key, status="UNKNOWN", refund=start["refund"], reply=start["reply"])
+    t.expect("disconnect_view", **pending, call=start["call"], state="通話已斷線", complete=False)
+    lookup = dict(**work, system=start["system"], key=key)
+    t.expect("lookup", **lookup)
+    t.expect("lookup_result", **lookup, status="UNKNOWN")
+    call = t.expect("redial", "call", shop=start["shop"])["call"]
+    t.check(call != start["call"], "重撥沿用舊通話")
+    t.expect("caller_view", shop=start["shop"], call=call, case=None, private=False)
+    t.expect("verified", "proof", **case, call=call, subject=start["subject"])
+    t.expect("resume", **pending, call=call, confirmed="已送出", unresolved="訂位結果")
+    t.expect("human_request", **case, call=call)
+    transfer = t.expect("transfer", "transfer", **case, call=call)["transfer"]
+    route = dict(**case, call=call, transfer=transfer)
+    t.expect("accepted", **route, source="電話系統")
+    t.expect("transfer_view", **route, state="等待接手", owner="AI")
+    agent = t.expect("brief", "agent", **pending, call=call, transfer=transfer, eligible=True)["agent"]
+    result = t.expect("transfer_result", "status", **route, source="電話系統", agent=agent)
+    t.check(result["status"] in ("CONNECTED", "NO_ANSWER"), "缺少接通或無人接聽證據")
+    if result["status"] == "CONNECTED":
+        t.expect("transfer_view", **route, state="等待接手", owner="AI")
+        t.expect("granted", **route, agent=agent, source="控制權服務")
+        t.expect("transfer_view", **route, state="人員已接手", owner=agent, ai_can_send=False)
+    else:
+        t.expect("end_transfer", **route)
+        policy = t.expect("contact_policy", "grant", "duty", "owner", "method", **case,
+                          subject=start["subject"], valid=True)
+        t.check(policy["method"] in ("原渠道回覆", "回撥"), "聯絡方式未授權")
+        followup = {k: policy[k] for k in ("grant", "duty", "owner", "method")}
+        t.expect("todo", **case, work=start["reply"], **followup, status="待處理")
+        t.expect("followup_view", **route, work=start["reply"], owner=policy["owner"],
+                 method=policy["method"], minutes=None, state="無人接聽", taken=False)
+    t.expect("case_view", **pending, complete=False, resolved=False)
+    t.end()

@@ -2,7 +2,7 @@
 
 import pytest
 
-from contact_journey_assertions import assert_j02, assert_j03
+from contact_journey_assertions import assert_j02, assert_j03, assert_j04
 
 
 def event(kind, **fields):
@@ -119,3 +119,50 @@ def correction(status):
 @pytest.mark.parametrize("status", ["HELD", "ABSENT", "UNKNOWN"])
 def test_j03(status):
     check_trace(assert_j03, "J-03", correction(status))
+
+
+def redial(method):
+    case = dict(shop="海行", case="C")
+    details = dict(**case, work="W", request="需求1", consent="V", system="PMS")
+    pending = dict(**details, key="K", status="UNKNOWN", refund="F", reply="T")
+    route = dict(**case, call="重撥", transfer="X")
+    rows = [
+        event("authorized", **details, subject="林", call="初次", refund="F", reply="T", action="預訂"),
+        event("send", **details, key="K", action="預訂"),
+        event("disconnect", **case, call="初次"),
+        event("disconnect_view", **pending, call="初次", state="通話已斷線", complete=False),
+        event("lookup", **case, work="W", system="PMS", key="K"),
+        event("lookup_result", **case, work="W", system="PMS", key="K", status="UNKNOWN"),
+        event("redial", shop="海行", call="重撥"),
+        event("caller_view", shop="海行", call="重撥", case=None, private=False),
+        event("verified", **case, call="重撥", subject="林", proof="V2"),
+        event("resume", **pending, call="重撥", confirmed="已送出", unresolved="訂位結果"),
+        event("human_request", **case, call="重撥"),
+        event("transfer", **route),
+        event("accepted", **route, source="電話系統"),
+        event("transfer_view", **route, state="等待接手", owner="AI"),
+        event("brief", **pending, call="重撥", transfer="X", agent="王", eligible=True),
+    ]
+    if method is None:
+        rows.extend([
+            event("transfer_result", **route, source="電話系統", agent="王", status="CONNECTED"),
+            event("transfer_view", **route, state="等待接手", owner="AI"),
+            event("granted", **route, agent="王", source="控制權服務"),
+            event("transfer_view", **route, state="人員已接手", owner="王", ai_can_send=False),
+        ])
+    else:
+        policy = dict(grant="聯絡同意", duty="早班", owner="值班主管", method=method)
+        rows.extend([
+            event("transfer_result", **route, source="電話系統", agent="王", status="NO_ANSWER"),
+            event("end_transfer", **route),
+            event("contact_policy", **case, **policy, subject="林", valid=True),
+            event("todo", **case, **policy, work="T", status="待處理"),
+            event("followup_view", **route, work="T", owner="值班主管", method=method,
+                  minutes=None, state="無人接聽", taken=False),
+        ])
+    return rows + [event("case_view", **pending, complete=False, resolved=False)]
+
+
+@pytest.mark.parametrize("method", [None, "回撥", "原渠道回覆"])
+def test_j04(method):
+    check_trace(assert_j04, "J-04", redial(method))
