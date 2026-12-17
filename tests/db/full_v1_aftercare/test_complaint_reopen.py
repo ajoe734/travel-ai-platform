@@ -116,3 +116,45 @@ def test_close_and_reopen_races(conn, complaint, app_database_url, tenant_b):
     assert history[-1][1]["previous_resolution"] == resolved[2]
     assert history[-1][1]["expected_revision"] == 2
     assert history[-1][1]["evidence"] == winner["evidence"]
+
+
+def test_replay_after_second_resolution(conn, complaint, app_database_url):
+    tenant = complaint["tenant_id"]
+    command = request()
+    with db.tenant_transaction(conn, tenant):
+        close(conn, complaint)
+        for invalid in ({"reason": " "}, {"evidence": ""}, {"due_at": datetime.now(timezone.utc) - timedelta(days=1)}):
+            with pytest.raises(ValueError):
+                repo.reopen_complaint(conn, **complaint, **{**command, **invalid})
+
+    barrier = Barrier(2)
+
+    def retry(_):
+        with db.connect(app_database_url) as other, db.tenant_transaction(other, tenant):
+            barrier.wait(timeout=10)
+            return repo.reopen_complaint(other, **complaint, **command)
+
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(retry, range(2))) == [3, 3]
+    with db.tenant_transaction(conn, tenant):
+        assert close(conn, complaint, 3) == 4
+        assert repo.reopen_complaint(conn, **complaint, **command) == 3
+    current, history = snapshot(conn, **complaint)
+    assert current[:2] == ("RESOLVED", 4)
+    assert [seq for seq, _ in history] == [2, 3, 4]
+
+
+def test_follow_up_guards_and_rollback(conn, complaint, tenant_b):
+    tenant = complaint["tenant_id"]
+    todo = dict(unresolved_items=["補件"], due_at=request()["due_at"], customer_responded=False)
+    with db.tenant_transaction(conn, tenant_b):
+        with pytest.raises(VersionConflict):
+            repo.follow_up_complaint(conn, **complaint, expected_revision=1, **todo)
+        with pytest.raises(VersionConflict):
+            close(conn, complaint)
+    with pytest.raises(RuntimeError), db.tenant_transaction(conn, tenant):
+        repo.follow_up_complaint(conn, **complaint, expected_revision=1, **todo)
+        with pytest.raises(VersionConflict):
+            repo.follow_up_complaint(conn, **complaint, expected_revision=1, **todo)
+        raise RuntimeError("rollback")
+    assert snapshot(conn, **complaint) == (("RESOLVING", 1, None), [])
