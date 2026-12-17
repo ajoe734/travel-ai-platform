@@ -2548,6 +2548,8 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
                 changed = True
             continue
         skip_message = stale_dispatch_skip_message(config, event, task_map)
+        if not skip_message and verification_delivered(state, event.get("task_id"), event.get("event_key")):
+            skip_message = "Owner already received this candidate verification."
         if skip_message:
             record["status"] = "completed"
             record["processed_at"] = utc_now()
@@ -2615,6 +2617,14 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             changed = True
             continue
 
+        if (request.metadata.get("task") or {}).get("owner_verification"):
+            # seen_event_keys 會輪替。保留當代已送達的 HEAD，暫停或送達失敗不消耗。
+            receipts = state.setdefault("ready_dispatcher", {}).setdefault("owner_verifications", {})
+            generation = request.metadata["task"]["candidate_generation"]
+            receipt = receipts.get(request.task_id, {})
+            if receipt.get("generation") != generation:
+                receipt = receipts[request.task_id] = {"generation": generation, "keys": []}
+            receipt["keys"].append(event["event_key"])
         worker_run_id = outcome or event_id
         record["attempt_count"] = next_attempt
         record["last_attempt_at"] = utc_now()
@@ -9169,12 +9179,17 @@ def refresh_chair_review_state(
     )
 
 
+def verification_delivered(state, task_id, key):
+    receipts = state.get("ready_dispatcher", {}).get("owner_verifications", {})
+    return key in receipts.get(task_id, {}).get("keys", [])
+
+
 def owner_verification_event(config, task, task_map, bus=None):
     """重建原 owner 的核實事件。integrating 仍然不開放一般派工。"""
     settings = config.get("github_bus") or {}
     if (task.get("status") != "integrating" or not settings.get("enabled")
             or not settings.get("candidate_reconcile_enabled", True) or task.get("external_gate")
-            or task.get("waiting_for") or task.get("acceptance_review_request", {}).get("state") == "pending"
+            or task.get("waiting_for") or (task.get("acceptance_review_request") or {}).get("state") == "pending"
             or not dependencies_satisfied(task, task_map, ReadyDispatchPolicy.from_config(config).dependency_done_statuses)
             or not task_is_dispatch_eligible_for_agent(task, task.get("owner"), "owner")):
         return None
@@ -9191,7 +9206,7 @@ def owner_verification_event(config, task, task_map, bus=None):
     event = build_dispatch_event(task, task["owner"], "owned_in_progress_dispatch", task_map)
     # 不以輪詢時間、note 或 CI 更新重新武裝同一筆接續。
     event["key"] = "dispatcher:owner-verification:" + hashlib.sha256(
-        json.dumps(identity, sort_keys=True).encode()
+        json.dumps({k: v for k, v in identity.items() if k != "reviewer"}, sort_keys=True).encode()
     ).hexdigest()
     event["task"]["owner_verification"] = verification
     return event
@@ -9318,7 +9333,8 @@ def dispatch_ready_tasks(
                 if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
                     continue
                 verification = verifications.get(task_id)
-                if verification and (target_agent != task_owner or verification["key"] in seen):
+                if verification and (target_agent != task_owner or verification["key"] in seen
+                                     or verification_delivered(state, task_id, verification["key"])):
                     continue
                 if (verification or pending_acceptance_review(task)) and (task_id in active_task_ids or task_id in pending_task_ids):
                     continue

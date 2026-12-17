@@ -3066,6 +3066,35 @@ class CandidateDriftDispatchTests(unittest.TestCase):
         self.transaction.assert_not_called()
 
 
+    def test_delivery_replay_after_restart_and_seen_cache_rotation(self):
+        self.tick()
+        raw = self.queue.call_args.args[1]
+        event = dict(raw, event_id="resume-24", event_key=raw["key"], target_agent="codex",
+                     target_display_name="Codex", message="核實原候選", context_files=["AGENTS.md"],
+                     metadata={"task": raw["task"], "mode": "execution"})
+        workspace = Path(self.config["paths"]["status_file"]).parent / "isolated"
+        adapter = mock.Mock()
+        adapter.deliver.return_value = DeliveryResult(
+            ok=True, adapter="test_sink", mode="codex", target="Codex", auto_delivered=True,
+            manual_confirmation_required=False, run_id="verification-run")
+        with (mock.patch.object(supervisor, "load_event_queue", return_value=[event]),
+              mock.patch.object(supervisor, "ensure_task_brief"),
+              mock.patch.object(supervisor, "ensure_execution_workspace",
+                                return_value=(workspace, self.task["candidate_branch"], "dev", "existing_worktree")),
+              mock.patch.object(supervisor, "write_activity_log"),
+              mock.patch.object(supervisor, "build_adapter", return_value=adapter)):
+            supervisor.process_queue(self.config, self.state, {})
+            self.state = json.loads(json.dumps(self.state))
+            supervisor.process_queue(self.config, self.state, {})
+            adapter.deliver.assert_called_once()
+            request = adapter.deliver.call_args.args[0]
+            self.assertIn(self.head, request.message)
+            self.assertEqual(request.metadata["dispatch_role"], "owner")
+        self.state["workers"].clear()
+        self.state["seen_event_keys"].clear()
+        self.tick()
+        self.queue.assert_called_once()
+
     def test_native_rehandoff_requires_fresh_review_and_ci(self):
         from test_ai_status import ai_status
         self.tick()
