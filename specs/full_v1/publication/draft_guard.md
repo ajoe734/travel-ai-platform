@@ -1,0 +1,35 @@
+# FV1-PUBLISH-DEV-2 發布前的草稿核對
+
+本修訂接續 FV1-PUBLISH，基線為 `9008472415ddbe571b8e2d096be344cb2ccef498`，包含 19a840b 與 e072561。此為開發檢查點，既有正例仍待同步。原卡候選、正式耐久排程、跨程序恢復與真實渠道整體驗收均保留。
+
+## 寫入與使用
+
+1. 在登入服務持有的 `StoreSession.command(scope)` 中，可信草擬端呼叫 `services/publication/draft_guard.py::capture_sources`，提供服務、工作與各渠道使用的欄位，例如 `{"website": ["description"]}`。只取無案件的 guest_terms，使用資料庫時間及 DERIVE 同意。沿 `source_context.service.reference` 寫入 `context_dependency` 的 DERIVED 依賴。來源鍵與整數版本來自查詢。模型不得提供版本、身分、同意或核對結果。
+2. 把回傳的 tenant_id、service_id、work_id、scope_revision 及 channels 置於 `base_content.publication_sources`。channels 由渠道對應欄位，再對應有序的 `[[source_id, revision]]`。保留草擬時的引用，不在批准或派送時重建新版。兩次組合內容皆使用相同基底，連同 `eng11_proposal` 納入既有完整批准與不可變 `service_version.content`。相關表見 0007、0010、0014 與 services/organization、services/source_context 的 install.sql。
+3. `InsightService.approve_proposal_for_service_version` 把提案推進 AWAITING_APPROVAL，保存此刻版號 R。`create_and_prepare_publications` 透過 `publication_service=PublicationService(ctx)` 準備各渠道，再更新 APPROVED 到 R+1。`revise_proposal` 會增加版號且回到 DISCUSSING。檢查要求批准決策、提案與來源同一工作，準備時對 R，領取與送出時只接受 APPROVED 的 R+1，並核對 content_diff。缺引用、缺提案或缺可信交易上下文皆拒絕。
+4. `prepare_publications`、`claim_dispatch` 及沿用領取流程的 `retry_failed_publication` 使用當次命令的 ctx。每次核對租戶、服務、渠道、選取範圍、已登記來源與當下的 `reuse` 結果。以 `usable_asset_uses` 核對渠道素材集合，再由 `data_governance.access.marketing_asset` 查實 MARKETING、渠道、語言、來源、掃描、祖先、權利期限及雜湊。不將小寫 marketing 自動升格。通過後仍沿用原 business_key、批准、渠道存取及 connector 能力檢查。
+5. 領取交易提交後，呼叫 `dispatch_publication(..., session=session, scope=scope)`。新短交易核對 DISPATCHING、修訂與完整 intent，重跑相同判斷後才離開交易送出。禁止跨交易保留 ctx。選取變更時舊 scope_revision 失效。正式排程重啟後如何重新取得有效引用由母卡接回，不可沿用過期上下文。外部操作與最後一次本地檢查間仍有時間差。
+6. 準備及領取失效時記錄 BLOCKED。送出前失效回傳不可重試的 PUBLICATION_GUARD_REJECTED、NOT_APPLIED，由 `record_connector_result` 另筆交易記錄 BLOCKED。DRAFT_SOURCE_CHANGED 表示引用、同意或適用規則改變，DRAFT_PROPOSAL_CHANGED 表示提案狀態、版號或內容不符，DRAFT_ASSET_CHANGED 與 DRAFT_ASSET_RIGHTS_INVALID 表示素材集合、內容或權利失效。拒絕不觸發重送，UNKNOWN 與 PENDING 仍走查回。
+
+## 驗證紀錄
+
+失敗重現版 `2d770d71ffa3024ac57a43069e0771f24bc34bb0` 只在基線增加反例。下表修正版為 `12aef00e2392f1e00c015309f992504a32c38166`。模擬替換 repository、SQL 回傳、登入交易與渠道，保留正式來源解析、reuse、權利及發布服務判斷。
+
+| 驗收情境 | 實作與測試 | 命令與結果 | 待驗 |
+| --- | --- | --- | --- |
+| 準備後來源由 1 改 2 | claim_dispatch、test_source_changed_after_prepare | `python -m pytest -q tests/full_v1/publication/test_draft_guard.py` 舊版退出 1，submit_publication 呼叫 1 次。修正版退出 0，反例 0 次 | PG |
+| 跨租戶、服務、渠道、缺引用、人工修改、決策工作不同、素材撤權或到期 | check_draft、test_invalid_approved_binding、test_claim_and_retry | 同一專項合計 23 通過，拒絕不領取 | PG、正式寫入端 |
+| 首次、失敗重試及領取後改版 | _check_dispatch、test_claim_and_retry、test_change_after_claim | 同上，合法路徑沿用相同鍵送出一次，改版零次 | 正式排程 |
+| 五渠道及 ENG-08 | test_five_channels_after_restart、test_restricted_retry_then_authorized_snapshot、test_disabled_channel_is_blocked_without_a_dispatch_intent | `python -m pytest -q tests/full_v1/publication/test_channel_resume.py tests/publication_service_test.py` 退出 1，15 通過、8 失敗。基線五渠道單跑 8 通過 | 既有正例缺可信引用與上下文，禁止豁免 |
+| PG | test_persisted_draft 使用正式 StoreSession、來源、批准、素材與提案寫入 | `python -m pytest -q -rs tests/db/full_v1_publication/test_draft_guard.py tests/db/test_insight_workflow.py tests/db/test_publication_workflow.py` 退出 0，新增 6 與既有 14 全部跳過 | 未設定 ENG02_ADMIN_DATABASE_URL 或 DATABASE_URL，待 hosted PG |
+| 文件與原檔 | repository validation | `python3 scripts/validate_repository.py` 退出 0，12 原檔、420 連結、5 支 JS | 未操作真實渠道或上線 |
+
+## 未解範圍
+
+請 Supervisor 擴充下列路徑後由原 owner 接續。現有 SQL 欄位可承載引用，不需新增 migration。
+
+- `services/insights/service.py` 的上述兩個寫入方法現以 base_content 合併 content_diff，尚未自行取得可信引用或防止修訂覆寫保留欄位。DB 專項以可信呼叫端傳入基底及服務實例，正式端仍需接線。
+- `tests/full_v1/publication/test_channel_resume.py`、`tests/publication_service_test.py` 的正例需補引用、提案、批准工作與登入交易，維持五渠道原呼叫次數及失敗判斷。
+- `tests/db/test_publication_workflow.py`、`tests/db/test_insight_workflow.py` 直接建立舊版內容且送出時未帶登入命令，需接正式 fixture 與正確用途。保留所有既有撤回、查回與租戶測試。
+
+未解除上述回歸前不交 Antigravity2 鎖定候選。
