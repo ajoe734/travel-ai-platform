@@ -25,3 +25,32 @@ def assert_keyboard_focus(events: Events, *, removed: bool) -> None:
     t.expect("late", "request", **context, source="notification")
     focus(reading, False)
     t.end()
+
+
+def assert_mobile_decision(events: Events) -> None:
+    """手機檢閱交通調價，授權到期後切店，舊請求晚到。"""
+    t = _Trace("UI-12", events)
+    opened = t.expect("open", "shop", "grant", "request", "work", "version", device="mobile")
+    scope = {key: opened[key] for key in ("shop", "grant", "work", "version")}
+    shop, request = opened["shop"], opened["request"]
+    t.expect("result", **scope, request=request)
+    t.expect("view", **scope, device="mobile", source_shop=shop, applied=request,
+             reason="交通調價超出原同意範圍，需重新確認本案價格",
+             evidence="交通供應商調價，整案由 18,600 元變為 18,900 元，增加 300 元",
+             options=["保留原案", "改用新價並重新詢問旅客", "退回補充"])
+    stale = t.expect("refresh", "request", **scope)["request"]
+    t.check(stale != request, "刷新重用請求")
+    t.expect("expired", shop=shop, grant=scope["grant"])
+
+    def cleared(current, grant):
+        t.expect("view", device="mobile", shop=current, grant=grant, source_shop=None,
+                 applied=None, work=None, version=None, reason=None, evidence=None, options=[])
+
+    cleared(shop, None)
+    other = t.expect("switch", "shop", "grant", "request")
+    t.check(other["shop"] != shop and other["grant"] != scope["grant"], "切店未更換範圍")
+    t.check(other["request"] not in (request, stale), "切店重用請求")
+    cleared(other["shop"], other["grant"])
+    t.expect("late", **scope, request=stale)
+    cleared(other["shop"], other["grant"])
+    t.end()
