@@ -27,6 +27,7 @@ from db.repository import db as repo_db
 from db.repository import approval_repository, execution_repository, work_repository
 from services.fulfillment.errors import TaskAlreadyDispatchedError, TaskNotFoundError, WorkPhaseMismatchError
 from services.fulfillment.service import FulfillmentService
+from scripts.full_v1_recovery import SyntheticBookingAuthority, synthetic_booking_expiry
 
 SESSION_ID = "fulfillment-test-session"
 SESSION_CAPACITY = 10
@@ -54,10 +55,12 @@ def _accept_and_approve(fulfillment, conn, tenant_id, case_id, *, party_size=2, 
         accepted = fulfillment.accept_order(
             conn, tenant_id=tenant_id, case_id=case_id, product_id=session_id, party_size=party_size,
             principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
-            decision_expires_at="2026-12-01T01:00:00+00:00", now=now,
+            decision_expires_at=synthetic_booking_expiry(fulfillment.catalog), now=now,
             expected_owner_revision=expected_owner_revision,
         )
     with repo_db.tenant_transaction(conn, tenant_id):
+        authority = SyntheticBookingAuthority(conn, tenant_id, accepted, "confirmation-flow-probe")
+        fulfillment._authority_factory = lambda conn, tenant: authority
         approved = fulfillment.approve_consent(
             conn, tenant_id=tenant_id, work_id=accepted["work"]["id"], decision_id=accepted["decision_id"],
             expected_revision=accepted["decision_revision"], selected_option_id="approve",
@@ -275,7 +278,7 @@ def test_cancel_vs_dispatch_race_has_exactly_one_deterministic_winner(
         connection = repo_db.connect(app_database_url)
         try:
             service = FulfillmentService(
-                connector, catalog=fulfillment.catalog,
+                connector, catalog=fulfillment.catalog, authority_factory=fulfillment._authority_factory,
                 worker_connection_factory=lambda: repo_db.connect(app_database_url),
             )
             barrier.wait()
@@ -292,7 +295,7 @@ def test_cancel_vs_dispatch_race_has_exactly_one_deterministic_winner(
         connection = repo_db.connect(app_database_url)
         try:
             service = FulfillmentService(
-                connector, catalog=fulfillment.catalog,
+                connector, catalog=fulfillment.catalog, authority_factory=fulfillment._authority_factory,
                 worker_connection_factory=lambda: repo_db.connect(app_database_url),
             )
             barrier.wait()
