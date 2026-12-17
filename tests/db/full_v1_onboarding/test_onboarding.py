@@ -10,11 +10,14 @@ from connectors.mocks.account import MockAccount
 from connectors.mocks.pms_nightly import PmsNightlyMock
 from connectors.types import AuthorizationState
 from db.seeds import full_v1 as seed
+from services.authorization.repository import PostgresAuthorizationRepository, ref
+from services.authorization.service import AuthorizationService
 from services.data_governance.access import withdraw
 from services.onboarding.progress import Milestone, ReadState, Scope, Source
 from services.onboarding.service import Onboarding
 from services.source_context.model import Fact
 from services.source_context.service import record
+from tests.db.full_v1_authorization.test_authorization import Sources
 from tests.db.full_v1_source_context.test_context import install, stores, permit
 
 
@@ -143,3 +146,101 @@ def test_source_retries_keep_known_settings_and_distinct_next_steps(stores):
         assert view["missing"] == ["quiet_hours"]
         assert [s["next_step"] for s in view["sources"]] == ["WAIT", "RETRY", "AUTHORIZE", "RETRY_MISSING"]
         assert view["milestones"]["DIFFERENCES"]["completed"] == ["check_in"]
+
+
+def approve_availability(ctx, store, authority, kind, scope):
+    tenant = ctx.tenant
+    repo = PostgresAuthorizationRepository(ctx.conn, tenant_id=tenant, authority=authority)
+    auth = AuthorizationService(repo)
+    now = datetime.now(timezone.utc)
+    expiry = (now + timedelta(hours=1)).isoformat()
+    target = ref(tenant, store["order"])
+    work = ref(tenant, store["work"])
+    item = dict(item_id="availability", operation="availability.read", purpose="AVAILABILITY",
+                account=store["account"], channel="OTA", resource_ref=target,
+                resource_revision=1, expires_at=expiry)
+    payload = dict(schema_version="1.0", canonicalization_version="travel-canonical-json-v1",
+                   tenant_id=tenant, work_id=work, work_revision=1, owner_revision=0,
+                   target_type="ORDER", target_id=target, target_revision=1,
+                   root_business_key="policy:" + str(uuid4()), service_or_policy_version="v1",
+                   operation=item["operation"], purpose=item["purpose"], expires_at=expiry,
+                   data_purpose="查房", customer_impact="唯讀", required_consent_refs=[],
+                   approval_option_id="approve", manifest_items=[item], max_uses=2, principal_kind=kind)
+    if scope:
+        payload["resource_scope"] = scope
+    decision, nonce = auth.create_decision(
+        tenant_id=tenant, work_id=work, decision_type="AUTHORITY_GRANT",
+        options=[dict(option_id="approve", description="批准")], display_payload=payload,
+        target_revision=1, expires_at=expiry, requested_role="EMPLOYEE", created_at=now.isoformat())
+    approval = auth.approve_decision(
+        tenant_id=tenant, decision_id=decision["id"], expected_revision=1, selected_option_id="approve",
+        nonce_id=nonce, approved_by=authority.employee, verified_actor_ref="identity:1",
+        scope_manifest=[item], approved_at=now.isoformat(), idempotency_key=str(uuid4()))
+    assert repo.get_grant(tenant, approval["id"])["budget_remaining"] == 2
+    return approval["id"]
+
+
+@pytest.mark.parametrize("kind,resource_scope,allowed", [
+    ("AI_AGENT", "TENANT_TARGET_TYPE", True),
+    ("EMPLOYEE", "TENANT_TARGET_TYPE", False),
+    ("AI_AGENT", None, False),
+])
+def test_auto_policy_and_withdraw(stores, kind, resource_scope, allowed):
+    session, a, _ = stores
+    scope = session.switch(a["store"])
+    at = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    account = MockAccount(a["store"], a["account"], at)
+    authority = Sources()
+    api = Onboarding({a["account"]: PmsNightlyMock({}, account=account)}, authority)
+    key = "availability.read"
+    with session.command(scope) as ctx:
+        authority.employee = dict(actor_kind="EMPLOYEE", actor_id=ctx.actor)
+        grant = approve_availability(ctx, a, authority, kind, resource_scope)
+        api.change(ctx, "OTA", 0, "START", services=["lodging"], work=["room_availability"])
+        api.change(ctx, "OTA", 1, "SOURCE", source=Source(
+            Scope(ctx.tenant, ctx.tenant), a["account"], "v1", at, "OTA", ReadState.READ,
+            operations=("room_availability",)))
+    with session.command(scope) as ctx:
+        row = api.resume(ctx, "OTA")["operations"][key]
+        if not allowed:
+            assert row["policy"] is None and row["gaps"] == ["MISSING_POLICY"]
+            with pytest.raises(PermissionError, match="MISSING_POLICY"):
+                api.change(ctx, "OTA", 2, "ENABLE", operation=key)
+            return
+        assert row["policy"]["grant"] == grant and row["state"] == "READY"
+        api.change(ctx, "OTA", 2, "ENABLE", operation=key)
+        assert api.resume(ctx, "OTA")["available"] == [key]
+        api.change(ctx, "OTA", 3, "WITHDRAW", operation=key)
+    with session.command(scope) as ctx:
+        view = api.resume(ctx, "OTA")
+        assert not view["available"] and view["operations"][key]["policy"] is None
+        with pytest.raises(PermissionError, match="MISSING_POLICY"):
+            api.change(ctx, "OTA", 4, "ENABLE", operation=key)
+
+
+def test_understand_resume_and_conflicts(stores):
+    session, a, _ = stores
+    scope = session.switch(a["store"])
+    api = Onboarding({})
+    questions = [("collection", "tour", "collector"), ("fulfillment", "tour", "fulfiller"),
+                 ("notification", "tour", "notifier")]
+    with session.command(scope) as ctx:
+        api.change(ctx, "OTA", 0, "START", services=["agency"], work=[q[0] for q in questions] + ["faq"])
+        for wildcard in ("*", " * "):
+            with pytest.raises(ValueError):
+                api.change(ctx, "OTA", 1, "UNDERSTAND", questions=[
+                    ("faq", "valid", "description"), ("faq", wildcard, "description")])
+    with session.command(scope) as ctx:
+        view = api.resume(ctx, "OTA")
+        assert view["revision"] == 1 and view["answers"] == []
+        api.change(ctx, "OTA", 1, "UNDERSTAND", questions=questions)
+    for state in ("MISSING", "CLARIFY"):
+        with session.command(scope) as ctx:
+            view = api.resume(ctx, "OTA")
+            assert [(r["field"], r["service"], r["predicate"], r["state"])
+                    for r in view["answers"] if r["field"] != "faq"] == [(*q, state) for q in questions]
+            assert not view["milestones"]["DIFFERENCES"]["completed"]
+            if state == "MISSING":
+                for _, service, predicate in questions:
+                    for value in ("甲", "乙"):
+                        publish(ctx, a, service, predicate, value, "TABLE", external_ref=predicate + value)
