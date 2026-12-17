@@ -1,0 +1,51 @@
+# FV1-CHANNELS-DEV-2 人工接手與交還判定 v1
+
+基線：dev `300ab8ade93afa6f77fb4fbe7503a51aed9f72ed`、#42 `identity_resolution.py`、ADR 0001 與
+`db/repository/case_repository.py` 的 `take_over_ownership`。原卡 FV1-CHANNELS 保留原交付與外部驗收；
+本卡只提供可獨立驗證的純判定，未實際聯絡旅客，也不代行外部操作。
+
+## 呼叫契約
+
+- `services/conversations/handoff.py` 不持有記憶體身分庫、工具授權或收件流程。呼叫端從權威狀態
+  （case 的 current_owner／owner_revision 及人工接手紀錄）讀成 `HandoffState`，以條件更新寫回 `apply_event` 的結果。
+- `apply_event(state, event)`：同租戶同案才處理。`event_id` 已套用為 DUPLICATE；`base_version` 小於現版為 STALE
+  （晚到舊交還不能恢復 AI）；大於現版或跨租戶為 REJECTED；目標模式相同為 NO_CHANGE；其餘 APPLIED 且版本加一。
+  只有 APPLIED 需寫回。
+- `decide_output(state, output, unknown_operations)`：每次 AI 回覆（REPLY）或擬定操作（ACTION）送出前重判。
+  人員處理中一律 HUMAN_HANDLING（舊回合、新回合皆同）；輸出所見版本與現版不同為 STALE_VERSION，
+  故接手前的擬稿交還後也不能送出，須由 AI 依新版本重新產生；跨租戶或跨案為 TENANT_MISMATCH；
+  ACTION 的 operation_key 屬結果未知者為 CHECK_REQUIRED，先查核不重送。
+- `resume_plan(state, items, unknown_operations, visible_view)`：交還後只保留已確認且 `visible_view`
+  （如 `IdentityResolver.current_view`）當下仍可見的訂單與工作；NOTE 僅保留已確認者。原訊息不改寫，
+  `pending_checks` 保留未知操作查核義務。仍由人員處理、尚未交還或不可見時回傳 None。
+- 已送出的操作不因接手撤回；其結果由執行層查核，本模組只阻止以相同 key 再送。
+
+## 驗證邊界與原卡接回
+
+測試為純判定與合成雙渠道案例（含既有 `IdentityResolver` 拆分重判）。持久交易邊界**尚未驗證**：
+狀態讀取與條件更新的原子性、與 `outbox_inbox_repository.record_inbound_event` 的同交易寫入、多程序競爭、
+真實渠道、供應商與上線均未執行。原卡 FV1-CHANNELS 須在正式入口接入：(1) 送出回覆／操作前同交易讀
+版本呼叫 `decide_output`；(2) 接手／交還事件以 `apply_event` 條件更新並寫 outbox；(3) 交還後以
+`resume_plan` 接 `current_view` 與執行層未知操作清單。
+
+## 原卡前置與對照
+
+原卡 FV1-CHANNELS 的前置為 FV1-EXECUTION、FV1-SOURCES、FV1-DELIVERY；本卡不實作也不替代它們，僅提供純判定，
+接回時由原卡於這些前置完成後接入。持久層對照 `db/repository/full_v1/__init__.py::take_over`
+（呼叫 `case_repository.take_over_ownership`，以 owner_revision 做條件更新）；`HandoffState.version`
+應映射該 revision，本卡未驗證此映射的實際交易行為。
+
+## 驗收對照（AI_COLLABORATION_GUIDE §0.7）
+
+| # | 驗收 | 實作 | 測試 |
+|---|------|------|------|
+| 1 | 接手後拒絕新舊回合 AI 回覆與操作，不影響他案 | `decide_output` | `test_takeover_blocks_old_and_new_turn_outputs`、`test_other_case_unaffected` |
+| 2 | 重播不重複轉移；晚到舊版不恢復 AI | `apply_event` | `test_replay_does_not_transfer_twice`、`test_late_old_return_cannot_resume_ai`、`test_future_version_and_cross_tenant_events_rejected` |
+| 3 | 交還只接續已確認且可見上下文，保留原訊息與未知操作查核 | `resume_plan`、`ContextItem` 驗證 | `test_resume_keeps_only_confirmed_visible_context`、`test_unknown_sent_operation_requires_check_first`、`test_dual_channel_visibility_...`（含 `history` 原訊息） |
+| 4 | 合成雙渠道：跨租戶拒絕、接手與送出交錯、身分拆分回歸 | 同上 | `test_cross_tenant_outputs_rejected_in_both_modes`、`test_interleaved_send_and_takeover`、`test_dual_channel_visibility_...` |
+
+驗證紀錄（本機、語法／模擬層級）：
+
+- `/tmp/fv1dev2-env/bin/python -m pytest tests/full_v1/conversations -q`：退出碼 0，29 passed、0 failed、0 skipped（Python 3.12.3、pytest 8.3.4）。
+- `python3 scripts/validate_repository.py`：退出碼 0。`git diff --check`：退出碼 0。
+- 未驗：資料庫交易、多程序競爭、真實渠道與供應商、上線。

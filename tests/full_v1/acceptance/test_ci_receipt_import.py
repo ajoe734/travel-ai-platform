@@ -120,7 +120,7 @@ def test_binding_required(tmp_path, field, value, issue):
 
 def test_attempts_are_distinct_receipts(tmp_path):
     write_log(tmp_path, log_text(CANDIDATE), "a1.log")
-    write_log(tmp_path, log_text(CANDIDATE), "a2.log")
+    write_log(tmp_path, log_text(CANDIDATE).replace("T10:00:", "T10:01:"), "a2.log")
     rows = rows_for(CANDIDATE, "a1.log")
     rows[1].update(receipt="a2.log", run_attempt=2)
     report = audit(tmp_path, rows)

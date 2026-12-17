@@ -6,6 +6,7 @@ receipt（相對於清單的 JSON 路徑）。未執行與外部待驗可先只�
 receipt 若為 .log/.txt 的 CI 原始紀錄，改由紀錄內 actions/checkout 的
 `git log -1 --format=%H` 取得檢出版本（去時間前綴；缺少、多個不同或無法判定即不認列），
 並要求該列帶 run_id、run_attempt、job 綁定；原始檔不改寫，報告附 sha256。
+相同原始位元組即使分存多檔也須綁定同一執行，否則所有矛盾列均不認列。
 收據以 candidate_sha、run_id（可追查的執行識別）、log（既有 pytest -v
 輸出文字，不含 CI 時間前綴）封裝，可供多列共用。保留原始執行紀錄，不需重跑或改寫。
 059 另需供應商測試或正式環境收據的 account_scope 和 operations。
@@ -170,7 +171,32 @@ def read_receipt(path, sha, binding=None):
     return data, results, is_raw
 
 
-def check_row(row, spec, sha, directory, cache, bindings=None):
+def prepare_receipt(row, sha, directory, cache, bindings):
+    """先驗證來源，再用同一次讀取的原始摘要收集所有執行宣告。"""
+    if row.get("status") not in ("passed", "failed", "skipped") or not present(row.get("receipt")):
+        return None, []
+    try:
+        path = (directory / row["receipt"]).resolve()
+        if not path.is_relative_to(directory) or Path(row["receipt"]).is_absolute():
+            return None, ["invalid_receipt_path"]
+        binding = None
+        if path.suffix.lower() in RAW_SUFFIXES:
+            binding = normalize_binding(row)
+            if binding is None:
+                return None, missing_binding(row)
+        if path not in cache:
+            cache[path] = read_receipt(path, sha, binding)
+        if binding is not None:
+            digest = cache[path][0]["raw_sha256"]
+            bindings[digest].add(tuple(binding[f] for f in RAW_FIELDS))
+        return path, []
+    except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError):
+        return None, ["unreadable_receipt"]
+    except ValueError as exc:
+        return None, [str(exc)]
+
+
+def check_row(row, spec, sha, prepared, cache, bindings, trace):
     status = row.get("status")
     if status not in STATUSES:
         return "not_run", ["invalid_status"]
@@ -187,30 +213,18 @@ def check_row(row, spec, sha, directory, cache, bindings=None):
     if issues:
         return "not_run", issues
 
-    try:
-        path = (directory / row["receipt"]).resolve()
-        if not path.is_relative_to(directory) or Path(row["receipt"]).is_absolute():
-            return "not_run", ["invalid_receipt_path"]
-        binding = None
-        if path.suffix.lower() in RAW_SUFFIXES:
-            binding = normalize_binding(row)
-            if binding is None:
-                return "not_run", missing_binding(row)
-            if bindings is not None and len(bindings.get(path, ())) > 1:
-                return "not_run", ["conflicting_receipt_binding"]
-        if path not in cache:
-            cache[path] = read_receipt(path, sha, binding)
-        receipt, results, is_raw = cache[path]
-    except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError):
-        return "not_run", ["unreadable_receipt"]
-    except ValueError as exc:
-        return "not_run", [str(exc)]
+    path, receipt_issues = prepared
+    if receipt_issues:
+        return "not_run", receipt_issues
+    receipt, results, is_raw = cache[path]
+    if is_raw and len(bindings[receipt["raw_sha256"]]) > 1:
+        return "not_run", ["conflicting_receipt_binding"]
 
     for field in ("environment", "data_source", "entry"):
         if field in receipt and receipt[field] != row[field]:
             return "not_run", [f"{field}_mismatch"]
     if is_raw:
-        cache.setdefault("trace", {}).setdefault(path, []).append(
+        trace[path].append(
             {"id": row["id"], "case": row["case"]})
     outcomes = results.get(row["case"], [])
     if len(outcomes) != 1:
@@ -258,14 +272,13 @@ def audit(rows, sha, directory, matrix):
     directory = directory.resolve()
     cache = {}
     bindings = defaultdict(set)
-    for claims in grouped.values():
+    prepared = {}
+    trace = defaultdict(list)
+    for key, claims in grouped.items():
         for row in claims:
-            if row.get("status") in ("passed", "failed", "skipped") and present(row.get("receipt")):
-                rpath = (directory / row["receipt"]).resolve()
-                if rpath.suffix.lower() in RAW_SUFFIXES:
-                    bound = normalize_binding(row)
-                    if bound is not None:
-                        bindings[rpath].add(tuple(bound[f] for f in RAW_FIELDS))
+            source = prepare_receipt(row, sha, directory, cache, bindings)
+            if len(claims) == 1:
+                prepared[key] = source
     counts = dict.fromkeys(STATUSES, 0)
     gaps = []
     for key, spec in matrix.items():
@@ -274,18 +287,17 @@ def audit(rows, sha, directory, matrix):
             status, issues = "not_run", ["duplicate_id" if claims else "missing_id"]
         else:
             row = claims[0]
-            status, issues = check_row(row, spec, sha, directory, cache, bindings)
+            status, issues = check_row(row, spec, sha, prepared[key], cache, bindings, trace)
             if present(row.get("case")) and cases[row["case"]] > 1:
                 status = "not_run"
                 issues.append("duplicate_case")
         counts[status] += 1
         if issues:
             gaps.append({"id": key, **spec, "status": status, "issues": issues})
-    trace = cache.get("trace", {})
     receipts = [{k: v[0][k] for k in ("candidate_sha", "run_id", "run_attempt", "job",
                                       "raw_sha256", "checkout_count") if k in v[0]}
                 | {"receipt": str(k.relative_to(directory)), "cases": trace.get(k, [])}
-                for k, v in cache.items() if isinstance(k, Path) and v[2]]
+                for k, v in cache.items() if k in trace]
     return {"candidate_sha": sha, "complete": not errors and not gaps,
             "counts": counts, "gaps": gaps, "errors": errors, "raw_receipts": receipts}
 
