@@ -59,7 +59,10 @@ def make_pending_booking(monkeypatch):
 
     approval = Mock(side_effect=store_approval)
     monkeypatch.setattr(repo, "approve_decision", approval)
-    work.get_work.return_value = {"status": "WAITING_DECISION", "revision": 2}
+    work.get_work.return_value = {
+        "status": "WAITING_DECISION", "revision": 2, "principal": ACTOR,
+        "case_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac",
+    }
     return svc, conn, connector, execution, pending
 
 
@@ -83,7 +86,8 @@ def approve(pending_booking, monkeypatch):
     task["id"] = task.pop("task_id")
     task["owner_revision"] = 0
     conn.execute.return_value.fetchall.return_value = [
-        (0, deepcopy(record["approved_payload"]["quote"]), task["request_snapshot"]["quote_hash"])
+        (0, deepcopy(record["approved_payload"]["quote"]), task["request_snapshot"]["quote_hash"],
+         ACTOR, record["approved_payload"]["case_id"])
     ]
     execution.get_execution_task.return_value = task
     work.get_work.return_value = {"status": "RUNNING", "revision": 3}
@@ -297,7 +301,10 @@ def test_unknown_inventory_before_consent_creates_no_intent(booking):
     svc, conn, connector, execution, task, record = booking
     repo = service.approval_repository
     repo.get_decision_request.return_value = dict(repo.create_decision_request.call_args.kwargs, status="PENDING")
-    service.work_repository.get_work.return_value = {"status": "WAITING_DECISION", "revision": 2}
+    service.work_repository.get_work.return_value = {
+        "status": "WAITING_DECISION", "revision": 2, "principal": ACTOR,
+        "case_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac",
+    }
     execution.create_execution_task.reset_mock()
     repo.approve_decision.reset_mock()
     provider = ExperienceReservationMock({ORIGINAL.session_id: None}, account=account(TENANT))

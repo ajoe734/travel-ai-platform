@@ -45,7 +45,10 @@ def test_booking_quote_at_each_boundary(booking, fault):
         assert quote[purpose]["account"]["tenant_id"] == tenant
         assert quote[purpose]["observed_at"] == recovery.T0
 
-    service.work_repository.get_work.return_value = {"status": "WAITING_DECISION", "revision": 2}
+    service.work_repository.get_work.return_value = {
+        "status": "WAITING_DECISION", "revision": 2,
+        "principal": payload["subject"], "case_id": payload["case_id"],
+    }
     approvals.get_decision_request.return_value = dict(decision, status="PENDING")
     tasks.create_execution_task.side_effect = lambda conn, **row: dict(row, id=row["task_id"], status="NEW")
 
@@ -53,7 +56,7 @@ def test_booking_quote_at_each_boundary(booking, fault):
         return fulfillment.approve_consent(
             conn, tenant_id=tenant, work_id=payload["work_id"], decision_id=decision["decision_id"],
             expected_revision=1, selected_option_id="approve",
-            approved_by={"actor_kind": "CUSTOMER", "actor_id": str(uuid4())},
+            approved_by=payload["subject"],
             verified_actor_ref="rehearsal-customer", scope_manifest=[{"item_id": "booking", "operation": "booking.create"}],
             approved_at=recovery.T_APPROVE, now=recovery.T_APPROVE,
         )
@@ -69,7 +72,7 @@ def test_booking_quote_at_each_boundary(booking, fault):
     task = approve()["task"]
     task["owner_revision"] = 0
     fulfillment._worker_connection_factory.return_value.execute.return_value.fetchall.return_value = [
-        (0, quote, request_hash(quote))
+        (0, quote, request_hash(quote), payload["subject"], payload["case_id"])
     ]
     snapshot = task["request_snapshot"]
     assert snapshot["quote_hash"] == request_hash(quote)

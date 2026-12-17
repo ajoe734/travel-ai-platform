@@ -163,6 +163,8 @@ class FulfillmentService:
             "canonicalization_version": "travel-canonical-json-v1",
             "tenant_id": tenant_id,
             "purpose": "BOOKING_QUOTE_CONSENT",
+            "subject": principal,
+            "case_id": str(case_id),
             "target_type": "QUOTE",
             "target_id": quote_id,
             "target_revision": 1,
@@ -246,14 +248,18 @@ class FulfillmentService:
             raise WorkPhaseMismatchError("decision has expired")
         if approved_by.get("actor_kind") != decision["requested_role"]:
             raise WorkPhaseMismatchError("approval actor does not hold the requested role")
+        payload = decision["display_payload"]
+        if decision["payload_hash"] != canonical_json.payload_hash(payload):
+            raise WorkPhaseMismatchError("decision payload integrity check failed")
+        if (not approved_by.get("actor_id") or approved_by.get("actor_kind") != "CUSTOMER"
+                or approved_by != payload.get("subject") or approved_by != work["principal"]
+                or payload.get("case_id") != str(work["case_id"])):
+            raise WorkPhaseMismatchError("booking subject or case changed")
         option_ids = {option["option_id"] for option in decision["options"]}
         if selected_option_id not in option_ids:
             raise DecisionOptionUnknownError(f"{selected_option_id!r} is not one of {sorted(option_ids)}")
 
         if selected_option_id == "approve":
-            payload = decision["display_payload"]
-            if decision["payload_hash"] != canonical_json.payload_hash(payload):
-                raise WorkPhaseMismatchError("decision payload integrity check failed")
             self._revalidate_quote(tenant_id, payload, now)
             expected_manifest = {"booking": "booking.create"}
             if len(scope_manifest) != 1 or {item.get("item_id"): item.get("operation") for item in scope_manifest} != expected_manifest:
@@ -269,6 +275,8 @@ class FulfillmentService:
             task_id = _new_id()
             business_key = f"booking.create:{payload['quote_id']}"
             request_snapshot = {
+                "subject": payload["subject"],
+                "case_id": payload["case_id"],
                 "session_id": payload["quote"]["inventory_source"]["external_ref"],
                 "quote_hash": _hash_snapshot(payload["quote"]),
                 "total_amount_minor_units": payload["total_amount_minor_units"],
@@ -687,6 +695,11 @@ class FulfillmentService:
             raise WorkPhaseMismatchError("booking approval scope no longer matches the task")
         snapshot = task["request_snapshot"]
         payload = approval["approved_payload"]
+        subject = payload.get("subject")
+        if (not subject or subject.get("actor_kind") != "CUSTOMER" or not subject.get("actor_id")
+                or subject != approval["approved_by"] or subject != snapshot.get("subject")
+                or not payload.get("case_id") or payload["case_id"] != snapshot.get("case_id")):
+            raise WorkPhaseMismatchError("booking subject or case does not match approval")
         if str(approval["decision_id"]) != str(snapshot.get("decision_id")):
             raise WorkPhaseMismatchError("booking approval decision does not match the task")
         expected = {

@@ -60,7 +60,7 @@ def _accept_and_approve(fulfillment, conn, tenant_id, case_id, *, party_size=2, 
         approved = fulfillment.approve_consent(
             conn, tenant_id=tenant_id, work_id=accepted["work"]["id"], decision_id=accepted["decision_id"],
             expected_revision=accepted["decision_revision"], selected_option_id="approve",
-            approved_by={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
+            approved_by=accepted["work"]["principal"],
             verified_actor_ref="confirmation-flow-probe", scope_manifest=[
                 {"item_id": "booking", "operation": "booking.create"}
             ],
@@ -112,7 +112,7 @@ def test_declining_the_quote_cancels_the_work_without_creating_a_task(fulfillmen
         declined = fulfillment.approve_consent(
             conn, tenant_id=tenant_a, work_id=accepted["work"]["id"], decision_id=accepted["decision_id"],
             expected_revision=accepted["decision_revision"], selected_option_id="decline",
-            approved_by={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
+            approved_by=accepted["work"]["principal"],
             verified_actor_ref="confirmation-flow-probe", scope_manifest=[],
             approved_at="2026-12-01T00:05:00+00:00", now="2026-12-01T00:05:00+00:00",
         )

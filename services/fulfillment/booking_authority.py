@@ -8,7 +8,7 @@ def check_booking_resources(conn, tenant_id, task):
     """鎖住可變的 Work、Case、關聯和訂單，報價由不可變觸發器保護。"""
     snapshot = task["request_snapshot"]
     rows = conn.execute("""
-        SELECT c.owner_revision, q.content, q.content_hash
+        SELECT c.owner_revision, q.content, q.content_hash, w.principal, w.case_id
           FROM work w
           JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
           JOIN work_context qc ON (qc.tenant_id,qc.work_id)=(w.tenant_id,w.id)
@@ -30,6 +30,8 @@ def check_booking_resources(conn, tenant_id, task):
     """, (tenant_id, task["work_id"], snapshot["quote_id"], snapshot["order_id"])).fetchall()
     if len(rows) != 1:
         raise WorkPhaseMismatchError("missing or inconsistent booking resources")
-    owner_revision, quote, digest = rows[0]
+    owner_revision, quote, digest, principal, case_id = rows[0]
+    if principal != snapshot["subject"] or str(case_id) != snapshot["case_id"]:
+        raise WorkPhaseMismatchError("booking subject or case changed before dispatch")
     if owner_revision != task["owner_revision"] or digest != snapshot["quote_hash"] or request_hash(quote) != digest:
         raise WorkPhaseMismatchError("booking resources changed before dispatch")

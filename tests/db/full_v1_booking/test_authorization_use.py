@@ -52,3 +52,35 @@ def test_takeover_rolls_back_booking_claim(conn, tenant_a, case_factory, fulfill
         task = execution_repository.get_execution_task(conn, tenant_id=tenant_a, task_id=task_id)
         assert task["status"] == "NEW" and task["lease_holder"] is None
         assert execution_repository.next_attempt_no(conn, tenant_id=tenant_a, task_id=task_id) == 1
+
+
+def test_other_customer_leaves_decision_pending(conn, tenant_a, case_factory, fulfillment):
+    from uuid import uuid4
+
+    import pytest
+
+    from db.repository import approval_repository
+    from services.fulfillment.errors import WorkPhaseMismatchError
+    from tests.db.test_fulfillment_workflow import SESSION_ID
+
+    case_id = case_factory(tenant_a)
+    with db.tenant_transaction(conn, tenant_a):
+        accepted = fulfillment.accept_order(
+            conn, tenant_id=tenant_a, case_id=case_id, product_id=SESSION_ID, party_size=1,
+            principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid4())},
+            decision_expires_at="2026-12-01T01:00:00+00:00", now="2026-12-01T00:00:00+00:00",
+        )
+    with db.tenant_transaction(conn, tenant_a):
+        with pytest.raises(WorkPhaseMismatchError, match="booking subject"):
+            fulfillment.approve_consent(
+                conn, tenant_id=tenant_a, work_id=accepted["work"]["id"], decision_id=accepted["decision_id"],
+                expected_revision=1, selected_option_id="approve",
+                approved_by={"actor_kind": "CUSTOMER", "actor_id": str(uuid4())},
+                verified_actor_ref="other-customer", scope_manifest=[{"item_id": "booking", "operation": "booking.create"}],
+                approved_at="2026-12-01T00:05:00+00:00", now="2026-12-01T00:05:00+00:00",
+            )
+        decision = approval_repository.get_decision_request(
+            conn, tenant_id=tenant_a, decision_id=accepted["decision_id"],
+        )
+        assert decision["status"] == "PENDING"
+        assert execution_repository.list_tasks_for_work(conn, tenant_id=tenant_a, work_id=accepted["work"]["id"]) == []
