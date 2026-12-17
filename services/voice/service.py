@@ -270,8 +270,15 @@ class VoiceService:
         )
 
     def set_playback_status(self, conn: Any, *, tenant_id: str, playback_id: str, status: str) -> None:
-        try: voice_repository.set_playback_status(conn, tenant_id=tenant_id, playback_id=playback_id, status=status)
-        except RuntimeError as exc: raise VoiceStateConflict(str(exc)) from exc
+        try:
+            if status == "PLAYING":
+                voice_repository.start_playback(conn, tenant_id=tenant_id, playback_id=playback_id)
+            else:
+                voice_repository.set_playback_status(
+                    conn, tenant_id=tenant_id, playback_id=playback_id, status=status,
+                )
+        except RuntimeError as exc:
+            raise VoiceStateConflict(str(exc)) from exc
 
     def create_payment_link_handoff(self, conn: Any, *, tenant_id: str, session_id: str, payment_link_ref: str, order_id: str | None = None) -> str:
         if not payment_link_is_safe(payment_link_ref):
