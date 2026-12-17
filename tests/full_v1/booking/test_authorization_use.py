@@ -203,3 +203,46 @@ def test_takeover_before_consent_prevents_task(monkeypatch):
         approve(booking, monkeypatch)
     execution.create_execution_task.assert_not_called()
     connector.create_booking.assert_not_called()
+
+
+def test_root_binding():
+    probe_root_binding()
+
+
+def test_missing_merchant_policy_cannot_create_root(monkeypatch):
+    pending = make_pending_booking(monkeypatch)
+    execution = pending[3]
+    execution.auth_repo.find_covering_grant.return_value = None
+    with pytest.raises(AuthorizationError) as rejected:
+        approve(pending, monkeypatch)
+    assert rejected.value.code == "POLICY_APPROVAL_REQUIRED"
+    execution.create_execution_task.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["missing", "foreign", "stale", "revoked", "expired", "customer_revoked", None])
+def test_dispatch_requires_bound_use_and_active_grant(monkeypatch, fault):
+    from services.fulfillment.errors import WorkPhaseMismatchError
+    from tests.full_v1.booking.quote_revision_cases import SENT_AT
+
+    svc, conn, connector, execution, task, _ = approve(make_pending_booking(monkeypatch), monkeypatch)
+    repo = execution.auth_repo
+    use = repo.get_authorization_use.return_value
+    if fault == "missing":
+        task["authorization_use_id"] = None
+    elif fault == "foreign":
+        use["root_task_id"]["tenant_id"] = str(uuid4())
+    elif fault == "stale":
+        use["request_hash"] = "0" * 64
+    elif fault == "revoked":
+        repo.get_grant.return_value = None
+    elif fault == "expired":
+        repo.get_grant.return_value["expiry"] = SENT_AT
+    elif fault == "customer_revoked":
+        repo.is_approval_effective.return_value = False
+    execution.claim_new_task_for_dispatch.return_value = dict(task, status="EXECUTING", lease_fence_token=1)
+    expected = (AuthorizationError, WorkPhaseMismatchError) if fault else RuntimeError
+    with pytest.raises(expected):
+        svc.dispatch_booking(conn, tenant_id=TENANT, task_id=task["id"], holder="worker",
+                             now=SENT_AT, simulate_crash_after_external=True)
+    assert repo.mark_dispatched.call_count == execution.record_attempt.call_count == int(not fault)
+    assert connector.create_booking.call_count == int(not fault)

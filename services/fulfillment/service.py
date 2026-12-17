@@ -396,6 +396,7 @@ class FulfillmentService:
                     or task["operation"] != "booking.create"
                     or task["business_key"] != f"booking.create:{task['request_snapshot'].get('quote_id')}"):
                 raise WorkPhaseMismatchError("invalid booking root or business key")
+            approval_repository.lock_authority(worker_conn, tenant_id)
             self._assert_dispatch_approval(worker_conn, tenant_id=tenant_id, task=task, now=now)
             checked = task
             task = execution_repository.claim_new_task_for_dispatch(
@@ -795,6 +796,7 @@ class FulfillmentService:
             raise TaskNotFoundError(f"no work {work_id}")
         if work["work_type"] != "BOOKING":
             raise WorkPhaseMismatchError("revision requires a booking Work")
+        approval_repository.lock_authority(conn, tenant_id)
         reason = "旅客要求修訂，原報價不再適用"
         cancelled = self.cancel_booking(conn, tenant_id=tenant_id, work_id=work_id,
                                         task_id=task_id, reason=reason, now=now)

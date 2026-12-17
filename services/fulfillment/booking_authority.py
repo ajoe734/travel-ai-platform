@@ -95,6 +95,10 @@ def mark_booking_dispatched(service, tenant, task, now):
     from services.authorization.repository import ref
 
     repo = service.repository
+    # 呼叫端已取得與撤回共用的交易鎖，不能以舊的 worker 時間避開撤回。
+    at = repo.conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+    if not repo.is_approval_effective(tenant, task["request_snapshot"]["approval_id"], at):
+        raise WorkPhaseMismatchError("booking customer approval no longer effective")
     issue = repo.get_idempotency(tenant, str(task["work_id"]), "issue", task["business_key"])
     if not issue or issue["request_hash"] != task["request_hash"]:
         raise WorkPhaseMismatchError("booking authorization missing or changed")
