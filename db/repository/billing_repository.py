@@ -156,6 +156,10 @@ def record_settlement_entry(
     """Append original GMV/revenue/commission/payable rows, never a reversal."""
     if amount_minor_units <= 0:
         raise ValueError("original settlement entries must be positive; use record_settlement_reversal")
+    tenant_id, order_id, contract_version_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text, %s::uuid::text",
+        (tenant_id, order_id, contract_version_id),
+    ).fetchone()
     _lock_keys(conn, f"{tenant_id}:settlement:{business_key}")
     attribution = conn.execute(
         "SELECT attribution_kind FROM order_attribution WHERE tenant_id=%s AND order_id=%s",
@@ -197,6 +201,11 @@ def record_settlement_reversal(
     The source entry is locked and the sum of prior reversals is checked, so
     duplicate refund delivery cannot over-reverse a commission or revenue row.
     """
+    # Use PostgreSQL's UUID identity for both advisory locks and replay comparisons.
+    tenant_id, original_entry_id, refund_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text, %s::uuid::text",
+        (tenant_id, original_entry_id, refund_id),
+    ).fetchone()
     _lock_keys(conn, f"{tenant_id}:settlement:{business_key}", f"{tenant_id}:settlement-source:{original_entry_id}")
     existing = conn.execute(
         f"SELECT {', '.join(_SETTLEMENT_COLUMNS)} FROM settlement_entry "
@@ -204,7 +213,7 @@ def record_settlement_reversal(
     ).fetchone()
     if existing is not None:
         result = _row(_SETTLEMENT_COLUMNS, existing)
-        if (str(result["refund_id"]) != str(refund_id) or str(result["reversal_of"]) != str(original_entry_id)
+        if (result["refund_id"] != refund_id or result["reversal_of"] != original_entry_id
                 or result["amount_minor_units"] != -amount_minor_units or result["basis"] != basis):
             raise IdempotencyConflict("settlement reversal key was replayed with different content")
         return result

@@ -8,7 +8,7 @@ import pytest
 from db.repository import billing_repository as billing, refund_repository
 from db.repository.db import connect, tenant_transaction
 from db.repository.errors import IdempotencyConflict, RepositoryError
-from test_business_fee_replay_and_reversal import PARTIAL, SCALE, _ledger, _refund, _sale
+from test_business_fee_replay_and_reversal import PARTIAL, SALE, SCALE, _ledger, _refund, _sale
 
 
 def _adjust(conn, tenant, original, refund, key, amount=60):
@@ -47,6 +47,7 @@ def test_source_lock(conn, app_database_url, tenant_a, case_factory, payment_cha
             return _adjust(other, tenant, source, second, "adjust:second")
 
     with connect(app_database_url) as other, ThreadPoolExecutor(max_workers=1) as pool:
+        other_pid = other.info.backend_pid
         with conn.transaction(force_rollback=rollback), tenant_transaction(conn, tenant_a):
             winner = _adjust(conn, tenant_a, original, first, "adjust:first")
             future = pool.submit(compete, other)
@@ -55,7 +56,7 @@ def test_source_lock(conn, app_database_url, tenant_a, case_factory, payment_cha
             while monotonic() < deadline and not future.done():
                 blocked, = conn.execute(
                     "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))",
-                    (other.info.backend_pid,),
+                    (other_pid,),
                 ).fetchone()
                 if blocked:
                     break
@@ -85,3 +86,18 @@ def test_replay_alias(conn, tenant_a, case_factory, payment_chain_factory):
     with pytest.raises(IdempotencyConflict), tenant_transaction(conn, tenant_a):
         _adjust(conn, tenant_a, original, refund, "adjust:1", 59)
     assert len(_ledger(conn, tenant_a, 40)) == 2
+
+
+def test_sale_replay_alias(conn, tenant_a, case_factory, payment_chain_factory):
+    chain = payment_chain_factory(tenant_a, case_factory(tenant_a), 100)
+    original = _sale(conn, tenant_a, chain)
+    with tenant_transaction(conn, tenant_a):
+        replay = billing.record_settlement_entry(
+            conn, tenant_id=tenant_a.replace("-", ""), entry_id=str(uuid4()),
+            order_id=chain["order_id"].replace("-", ""), contract_version_id=None,
+            attribution_kind="DIRECT_CUSTOMER", entry_kind="GMV", business_key="sale:1",
+            amount_minor_units=100, currency="TWD", currency_scale_ref=SCALE,
+            basis={"order": chain["order_id"]}, occurred_at=SALE,
+        )
+    assert replay["id"] == original
+    assert len(_ledger(conn, tenant_a, 100)) == 1
