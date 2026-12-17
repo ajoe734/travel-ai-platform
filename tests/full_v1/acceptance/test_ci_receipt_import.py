@@ -230,3 +230,48 @@ def test_json_receipts_still_work_and_no_secret_or_network(tmp_path):
     report = audit(tmp_path, rows)
     assert report["counts"]["passed"] == 1 and report["raw_receipts"] == []
     assert len(report["gaps"]) == 59 and len(evidence.read_matrix()) == 60
+
+
+def test_same_version_results_between_checkouts_kept(tmp_path):
+    s = CANDIDATE
+    lines = log_text(s, ("FAILED", "SKIPPED")).splitlines()
+    first = log_text(s).splitlines()
+    write_log(tmp_path, "\n".join(lines + first[1:]) + "\n")
+    report = audit(tmp_path, rows_for(s))
+    assert report["counts"]["passed"] == 0
+    assert set(issues(report)["V1-AT-001"]) == {"ambiguous_result"}
+    # 檢出前結果仍排除、異版仍拒絕
+    write_log(tmp_path, log_text(s, checkouts=[s, MERGE]))
+    assert issues(audit(tmp_path, rows_for(s)))["V1-AT-001"] == ["ambiguous_checkout_sha"]
+
+
+def test_checkout_action_name_exact(tmp_path):
+    text = log_text(CANDIDATE).replace("actions/checkout@", "actions/checkout-helper@")
+    write_log(tmp_path, text)
+    report = audit(tmp_path, rows_for(CANDIDATE))
+    assert report["counts"]["passed"] == 0
+    assert issues(report)["V1-AT-001"] == ["missing_checkout_sha"]
+
+
+@pytest.mark.parametrize("attempt", [0, "0", "00", True, -1, 1.0])
+def test_invalid_attempt_rejected(tmp_path, attempt):
+    write_log(tmp_path, log_text(CANDIDATE))
+    rows = rows_for(CANDIDATE)
+    rows[1].update(run_attempt=attempt, job="different")
+    report = audit(tmp_path, rows)
+    assert issues(report)["V1-AT-002"] == ["missing_run_attempt"]
+    assert report["counts"]["passed"] == 1
+    assert [r["job"] for r in report["raw_receipts"]] == [JOBS[CANDIDATE]]
+
+
+def test_valid_contradiction_and_order_swap(tmp_path):
+    write_log(tmp_path, log_text(CANDIDATE))
+    for order in (False, True):
+        rows = rows_for(CANDIDATE)
+        rows[1].update(run_attempt=2, job="different")
+        if order:
+            rows[0], rows[1] = rows[1], rows[0]
+        report = audit(tmp_path, rows)
+        assert report["counts"]["passed"] == 0 and report["raw_receipts"] == []
+        got = issues(report)
+        assert got["V1-AT-001"] == got["V1-AT-002"] == ["conflicting_receipt_binding"]

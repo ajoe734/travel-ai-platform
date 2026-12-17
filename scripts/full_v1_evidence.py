@@ -31,7 +31,7 @@ RESULT = re.compile(
 )
 PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-CHECKOUT_GROUP = re.compile(r"^##\[group\]Run actions/checkout\b")
+CHECKOUT_GROUP = re.compile(r"^##\[group\]Run actions/checkout@\S*$")
 CHECKOUT_CMD = re.compile(r"^\[command\].*\bgit log -1 --format='?%H'?$")
 FULL_SHA = re.compile(r"'?([0-9a-f]{40})'?")
 RAW_SUFFIXES = (".log", ".txt")
@@ -77,12 +77,12 @@ def parse_ci_log(text):
     （含其他檢出）或檔尾；`Checking out the ref` 等子群組先結束、之後才輸出
     `git log -1 --format=%H` 的原格式亦屬同一步驟。步驟內每個 git log 命令都須緊接完整 40 位 SHA，
     步驟內沒有任何 git log 命令或輸出不完整者記為 None（無法核實，呼叫端拒絕）。
-    步驟外的一般 git log 不算。回傳的文字只含最後一次檢出 SHA 之後的行。
+    步驟外的一般 git log 不算。回傳的文字自首次有效檢出之後起，保留其後各同版區段的結果（異版由呼叫端拒絕）。
     回傳 (文字, 依序出現的檢出 SHA，無法核實者為 None)。"""
     lines = [ANSI.sub("", PREFIX.sub("", line, count=1)).rstrip("\r")
              for line in text.splitlines()]
     checkouts = []
-    last_end = None
+    first_end = None
     number = 0
     while number < len(lines):
         if not CHECKOUT_GROUP.match(lines[number].strip()):
@@ -99,15 +99,39 @@ def parse_ci_log(text):
                     nxt += 1
                 found = FULL_SHA.fullmatch(lines[nxt].strip()) if nxt < end else None
                 step_found.append(found[1] if found else None)
-                last_end = nxt if found else pos
+                if first_end is None:
+                    first_end = nxt if found else pos
                 pos = nxt + 1 if found else pos + 1
             else:
                 pos += 1
         checkouts.extend(step_found or [None])
         number = end
-    if last_end is None:
+    if first_end is None:
         return "\n".join(lines), checkouts
-    return "\n".join(lines[last_end + 1:]), checkouts
+    return "\n".join(lines[first_end + 1:]), checkouts
+
+
+def normalize_binding(row):
+    """run_id、job 須為非空字串；run_attempt 須為正整數（int 或十進位字串，不含 bool、0、前導 0）。"""
+    attempt = row.get("run_attempt")
+    if isinstance(attempt, bool) or not isinstance(attempt, (int, str)):
+        return None
+    attempt = str(attempt).strip()
+    if not re.fullmatch(r"[1-9][0-9]*", attempt, re.ASCII):
+        return None
+    if not (present(row.get("run_id")) and present(row.get("job"))):
+        return None
+    return {"run_id": row["run_id"].strip(), "run_attempt": attempt, "job": row["job"].strip()}
+
+
+def missing_binding(row):
+    miss = []
+    for f in RAW_FIELDS:
+        probe = {"run_id": "1", "run_attempt": "1", "job": "1"}
+        probe[f] = row.get(f)
+        if normalize_binding(probe) is None:
+            miss.append(f"missing_{f}")
+    return miss
 
 
 def read_raw_receipt(path, binding):
@@ -166,13 +190,9 @@ def check_row(row, spec, sha, directory, cache, bindings=None):
             return "not_run", ["invalid_receipt_path"]
         binding = None
         if path.suffix.lower() in RAW_SUFFIXES:
-            binding = {f: row.get(f) for f in RAW_FIELDS}
-            missing = [f"missing_{f}" for f, v in binding.items()
-                       if not (present(v) if f != "run_attempt" else
-                               present(str(v)) and str(v).isdigit())]
-            if missing:
-                return "not_run", missing
-            binding = {f: str(v).strip() for f, v in binding.items()}
+            binding = normalize_binding(row)
+            if binding is None:
+                return "not_run", missing_binding(row)
             if bindings is not None and len(bindings.get(path, ())) > 1:
                 return "not_run", ["conflicting_receipt_binding"]
         if path not in cache:
@@ -240,9 +260,9 @@ def audit(rows, sha, directory, matrix):
             if row.get("status") in ("passed", "failed", "skipped") and present(row.get("receipt")):
                 rpath = (directory / row["receipt"]).resolve()
                 if rpath.suffix.lower() in RAW_SUFFIXES:
-                    bound = tuple(str(row.get(f) or "").strip() for f in RAW_FIELDS)
-                    if all(bound) and bound[1].isdigit():
-                        bindings[rpath].add(bound)
+                    bound = normalize_binding(row)
+                    if bound is not None:
+                        bindings[rpath].add(tuple(bound[f] for f in RAW_FIELDS))
     counts = dict.fromkeys(STATUSES, 0)
     gaps = []
     for key, spec in matrix.items():
