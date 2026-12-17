@@ -96,19 +96,22 @@ def assert_j16(events: Events) -> None:
     receipt = t.expect("verified", "receipt", **update)["receipt"]
     t.expect("lookup", **refund, policy=policy, attempt=1)
     t.expect("unknown", **refund)
-    charge = t.expect("charge", "entry", **update, amount=10)["entry"]
+    charge = t.expect("charge", "entry", **refund, amount=10)["entry"]
     t.expect("restart", shop=shop)
     t.expect("work_view", **jobs, receipt=receipt, refund_state="UNKNOWN",
              refund_owner="財務", notice_state="QUEUED" if ready else "BLOCKED",
              notice_owner="客服", gap=None if ready else result, complete=False)
     t.expect("lookup", **refund, policy=policy, attempt=2)
     proof = t.expect("refunded", "proof", **refund)["proof"]
+    reversal = t.expect("reversal", "entry", **refund, original=charge, proof=proof,
+                        amount=-10)["entry"]
+    t.check(reversal != charge, "沖回覆寫原費用")
     if ready:
         t.expect("send", **account, key=work["notice"], policy=policy, attempt=1)
         t.expect("accepted", **account, key=work["notice"])
     t.expect("work_view", **jobs, receipt=receipt, refund_state="REFUNDED", refund_proof=proof,
              notice_state="AWAITING_DELIVERY" if ready else "BLOCKED",
              notice_owner="客服", gap=None if ready else result, complete=False)
-    t.expect("fees_view", shop=shop, key=work["update"], entry=charge, charges=1,
-             retry_fee=0, turnover=1200, platform_income=10, notice_rate=None)
+    t.expect("fees_view", shop=shop, key=work["refund"], entry=charge, reversal=reversal, charges=1,
+             retry_fee=0, turnover=1200, platform_income=0, notice_rate=None)
     t.end()
