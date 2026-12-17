@@ -14,6 +14,7 @@ from control_plane.domain.lane_health import identity_fingerprint, quota_pool_ke
 from common import (
     ROOT,
     SOURCE_ROOT,
+    ROTATION_FALLBACK_SLOT,
     antigravity_rotation_config,
     select_rotation_model,
     command_exists,
@@ -495,6 +496,7 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
         identity: dict[str, Any] | None = None
         paths: dict[str, Any] = {}
         selected_model: str | None = None
+        model_ready = True
         supported_models = [] if adapter == "antigravity" else list(
             (provider_cfg.get("model_preference", {}) or {}).get("supported", []) or []
         )
@@ -546,10 +548,13 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
             rotation = antigravity_rotation_config(settings)
             selected_model = settings.get("model")
             if rotation["enabled"]:
-                _, selected_model, _ = select_rotation_model(config, provider_key, rotation)
+                slot, selected_model, cooling = select_rotation_model(config, provider_key, rotation)
                 if binary and auth_ready:
                     available = antigravity_models(binary, settings)
                     supported_models = [m for m in (rotation["primary"], rotation["fallback"]) if m in available]
+                model_ready = not cooling and (
+                    slot != ROTATION_FALLBACK_SLOT or selected_model in supported_models
+                )
             app_data = _antigravity_app_data_dir(settings)
             paths = {
                 "binary": binary,
@@ -595,7 +600,7 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
                 else {}
             )
 
-        ready = bool(installed and auth_ready)
+        ready = bool(installed and auth_ready and model_ready)
         providers[provider_key] = {
             "installed": installed,
             "adapter": adapter,

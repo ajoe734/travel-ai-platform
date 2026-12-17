@@ -131,6 +131,42 @@ class AntigravityAdapterTests(unittest.TestCase):
             self.assertIn("sign in", (result.notes or "").lower())
             spawn.assert_not_called()
 
+    @mock.patch("adapters.antigravity.spawn_background_process")
+    @mock.patch("adapters.antigravity.command_exists", return_value="/bin/agy")
+    @mock.patch("provider_permissions.command_exists", return_value="/bin/agy")
+    @mock.patch("provider_credentials.run_command")
+    def test_only_listed_fallback_is_dispatched(self, run, _native, _cli, spawn):
+        from common import record_rotation_cooldown
+        from provider_permissions import provider_capabilities
+        import time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            config = _base_config(tmp, {"model_rotation": {
+                "enabled": True, "primary": "gemini-pro", "fallback": "claude-sonnet",
+            }})
+            config["paths"]["antigravity_rotation"] = str(tmp / "rotation.json")
+            record_rotation_cooldown(config, "gemini2", "gemini", time.time() + 900)
+            listing = "claude-sonnet\tClaude Sonnet"
+            def probe(command, **kwargs):
+                stdout = listing if command[1:] == ["models"] else "Signed in as a@example.org (Google OAuth)."
+                return mock.Mock(returncode=0, stdout=stdout)
+            run.side_effect = probe
+            report = provider_capabilities(config)
+            self.assertEqual(report["providers"]["gemini2"]["selected_model"], "claude-sonnet")
+            adapter = AntigravityAdapter(config=config, provider_capabilities=report)
+            spawn.return_value = (mock.Mock(pid=51516), tmp / "worker.log")
+            request = DeliveryRequest(agent_id="gemini2", provider="gemini2",
+                                      delivery_mode="antigravity", message="go")
+            with mock.patch("adapters.antigravity.runtime_log_path", return_value=tmp / "worker.log"):
+                self.assertTrue(adapter.deliver(request).auto_delivered)
+            command = spawn.call_args.args[0]
+            self.assertEqual(command[command.index("--model") + 1], "claude-sonnet")
+            listing = "claude-sonnet-other\tOther"
+            self.assertFalse(provider_capabilities(config)["agent_adapters"]["gemini2"]["can_auto_deliver"])
+            self.assertFalse(adapter.deliver(request).auto_delivered)
+            spawn.assert_called_once()
+
     @mock.patch("adapters.antigravity.command_exists", return_value="/bin/agy")
     @mock.patch("provider_credentials.run_command")
     def test_dual_profiles_and_account_switch(self, run, _binary):

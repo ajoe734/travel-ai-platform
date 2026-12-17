@@ -119,15 +119,23 @@ class AntigravityAdapter(BaseAdapter):
         cli = _cli_path(self.config, settings)
         fingerprint = antigravity_fingerprint(cli, settings)
         report = (self.provider_capabilities.get("providers") or {}).get(provider_key)
-        supported = bool(fingerprint and (report is None or (
-            report.get("auth_ready") is True
-            and (report.get("identity") or {}).get("fingerprint") == fingerprint
-        )))
+        supported = bool(fingerprint)
+        if report is not None:
+            supported = (
+                supported
+                and report.get("auth_ready") is True
+                and (report.get("identity") or {}).get("fingerprint") == fingerprint
+            )
+        rotation = antigravity_rotation_config(settings)
+        if supported and rotation["enabled"]:
+            slot, model, cooling = select_rotation_model(self.config, provider_key, rotation)
+            if cooling or (slot == ROTATION_FALLBACK_SLOT and model not in antigravity_models(cli, settings)):
+                supported = False
         if supported:
             notes = f"Uses the verified Antigravity CLI `agy --print` (Cascade agent) for provider `{provider_key}`."
         elif cli:
             notes = (
-                f"Antigravity CLI `agy` is installed but provider `{provider_key}` has no matching verified account "
+                f"Antigravity CLI `agy` is installed but provider `{provider_key}` has no verified account or available model "
                 "(run `agy` once to sign in). Delivery falls back to inbox until then."
             )
         else:
