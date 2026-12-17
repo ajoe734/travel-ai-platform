@@ -93,3 +93,68 @@ def test_memory_mutation(step, field, value):
     events[step - 1][field] = value
     with pytest.raises(AssertionError, match=f"J-14 #{step} "):
         assert_j14(events)
+
+
+def recovery():
+    return reconnect() + [
+        event("support", shop="海行", account="A", grant="G", audit="log", purpose="能力查核",
+              expires_at=60, scope="read_only"),
+        event("scope_check", shop="海行", account="A", grant="G", at=10, policy="P1",
+              policy_valid=False, read_proof="r1", read_valid=True),
+        event("reevaluate", shop="海行", account="A", policy="P2", valid=True),
+        event("probe", shop="海行", account="A", capability="lookup", mode="read_only",
+              grant="G", at=20, policy="P2", proof="l1"),
+        event("test_approval", shop="海行", account="A", capability="write", policy="P2", approval="T"),
+        event("probe", shop="海行", account="A", capability="write", mode="authorized_test",
+              approval="T", policy="P2", proof="w1"),
+        event("source_result", shop="海行", account="A", capability="message",
+              mode="read_only", grant="G", at=30, policy="P2", status="VERIFIED"),
+        event("capability_view", shop="海行", account="A", read="r1", lookup="l1",
+              write="w1", message=True, message_source="VERIFIED", phone=False),
+        event("grant_end", shop="海行", account="A", grant="G", reason="EXPIRED"),
+        event("denied", shop="海行", account="A", grant="G", at=60, reason="EXPIRED"),
+        event("lookup", shop="海行", account="A", key="U", policy="P2", attempt=1),
+        event("verified", shop="海行", account="A", key="U", receipt="doc2"),
+        event("lookup", shop="海行", account="A", key="R", policy="P2", attempt=1),
+        event("unknown", shop="海行", account="A", key="R"),
+        event("charge", shop="海行", account="A", key="U", entry="F", amount=10),
+        event("restart", shop="海行"),
+        event("work_view", shop="海行", update="U", refund="R", notice="N", receipt="doc2",
+              refund_state="UNKNOWN", refund_owner="財務", notice_state="QUEUED",
+              notice_owner="客服", gap=None, complete=False),
+        event("lookup", shop="海行", account="A", key="R", policy="P2", attempt=2),
+        event("refunded", shop="海行", account="A", key="R", proof="bank"),
+        event("send", shop="海行", account="A", key="N", policy="P2", attempt=1),
+        event("accepted", shop="海行", account="A", key="N"),
+        event("work_view", shop="海行", update="U", refund="R", notice="N", receipt="doc2",
+              refund_state="REFUNDED", refund_proof="bank", notice_state="AWAITING_DELIVERY",
+              notice_owner="客服", gap=None, complete=False),
+        event("fees_view", shop="海行", key="U", entry="F", charges=1, retry_fee=0,
+              turnover=1200, platform_income=10, notice_rate=None),
+    ]
+
+
+def partial():
+    events = recovery()
+    events[10].update(status="PARTIAL")
+    events[11].update(message=False, message_source="PARTIAL")
+    events[12].update(reason="REVOKED")
+    events[13].update(reason="REVOKED", at=31)
+    events[20].update(notice_state="BLOCKED", gap="PARTIAL")
+    events[25].update(notice_state="BLOCKED", gap="PARTIAL")
+    del events[23:25]
+    return events
+
+
+def failed_source():
+    events = partial()
+    events[10].update(status="ERROR")
+    events[11].update(message_source="ERROR")
+    events[20].update(gap="ERROR")
+    events[23].update(gap="ERROR")
+    return events
+
+
+@pytest.mark.parametrize("sample", [recovery, partial, failed_source])
+def test_recovery(sample):
+    assert_j16(iter(sample()))

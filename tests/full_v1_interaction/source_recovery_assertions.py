@@ -64,3 +64,51 @@ def assert_j16(events: Events) -> None:
     t.expect("connected", shop=shop, account=work["account"])
     t.expect("connected_view", **jobs, connected=True, read=True, write=False,
              lookup=False, message=False, phone=False)
+    account = dict(shop=shop, account=work["account"])
+    grant = t.expect("support", "grant", "audit", **account, purpose="能力查核",
+                     expires_at=60, scope="read_only")["grant"]
+    t.expect("scope_check", **account, grant=grant, at=10, policy=work["policy"],
+             policy_valid=False, read_proof=work["read_proof"], read_valid=True)
+    policy = t.expect("reevaluate", "policy", **account, valid=True)["policy"]
+    t.check(policy != work["policy"], "沿用過期政策")
+    lookup = t.expect("probe", "proof", **account, capability="lookup", mode="read_only",
+                      grant=grant, at=20, policy=policy)["proof"]
+    approval = t.expect("test_approval", "approval", **account, capability="write",
+                        policy=policy)["approval"]
+    write = t.expect("probe", "proof", **account, capability="write", mode="authorized_test",
+                     approval=approval, policy=policy)["proof"]
+    t.check(len({write, lookup, work["read_proof"]}) == 3, "能力證據混用")
+    result = t.expect("source_result", "status", **account, capability="message",
+                      mode="read_only", grant=grant, at=30, policy=policy)["status"]
+    t.check(result in ("VERIFIED", "PARTIAL", "ERROR"), "未知來源狀態")
+    ready = result == "VERIFIED"
+    t.expect("capability_view", **account, read=work["read_proof"], lookup=lookup,
+             write=write, message=ready, message_source=result, phone=False)
+    stop = t.expect("grant_end", "reason", **account, grant=grant)["reason"]
+    t.check(stop in ("EXPIRED", "REVOKED"), "未觀測期限或撤權")
+    t.expect("denied", **account, grant=grant, at=60 if stop == "EXPIRED" else 31,
+             reason=stop)
+
+    # 支援權限已結束。以下為平台原有工作，以商家帳號與新政策接續。
+    update = dict(**account, key=work["update"])
+    refund = dict(**account, key=work["refund"])
+    t.expect("lookup", **update, policy=policy, attempt=1)
+    receipt = t.expect("verified", "receipt", **update)["receipt"]
+    t.expect("lookup", **refund, policy=policy, attempt=1)
+    t.expect("unknown", **refund)
+    charge = t.expect("charge", "entry", **update, amount=10)["entry"]
+    t.expect("restart", shop=shop)
+    t.expect("work_view", **jobs, receipt=receipt, refund_state="UNKNOWN",
+             refund_owner="財務", notice_state="QUEUED" if ready else "BLOCKED",
+             notice_owner="客服", gap=None if ready else result, complete=False)
+    t.expect("lookup", **refund, policy=policy, attempt=2)
+    proof = t.expect("refunded", "proof", **refund)["proof"]
+    if ready:
+        t.expect("send", **account, key=work["notice"], policy=policy, attempt=1)
+        t.expect("accepted", **account, key=work["notice"])
+    t.expect("work_view", **jobs, receipt=receipt, refund_state="REFUNDED", refund_proof=proof,
+             notice_state="AWAITING_DELIVERY" if ready else "BLOCKED",
+             notice_owner="客服", gap=None if ready else result, complete=False)
+    t.expect("fees_view", shop=shop, key=work["update"], entry=charge, charges=1,
+             retry_fee=0, turnover=1200, platform_income=10, notice_rate=None)
+    t.end()
