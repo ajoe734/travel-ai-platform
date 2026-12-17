@@ -188,13 +188,21 @@ def _install_stateful_repo(monkeypatch, *, clock: dict[str, str]):
         row = rows.get((tenant_id, publication_id))
         if row is None or row["revision"] != expected_revision:
             return None
-        if row["status"] in ("PENDING", "UNKNOWN"):
-            pass
-        elif row["status"] == "DISPATCHING" and dispatch_stale_before is not None:
+        if dispatch_stale_before is not None:
             cutoff = datetime.fromisoformat(dispatch_stale_before)
             if cutoff > _now_dt() or row["updated_at"] > cutoff:
                 return None
-        else:
+            if row["status"] == "DISPATCHING":
+                row["status"] = "UNKNOWN"
+                if row["submitted_version"] is None:
+                    row["submitted_version"] = row["desired_version"]
+                if row["reconciliation_token"] is None:
+                    row["reconciliation_token"] = ""
+                if row["failure_reason"] is None:
+                    row["failure_reason"] = "DISPATCH_RECOVERY_REQUIRED"
+            elif row["status"] not in ("PENDING", "UNKNOWN"):
+                return None
+        elif row["status"] not in ("PENDING", "UNKNOWN"):
             return None
         row["revision"] += 1
         row["updated_at"] = _now_dt()
@@ -482,18 +490,20 @@ def test_active_inflight_dispatch_cannot_be_preempted_and_invalid_cutoffs_reject
         )
     row["updated_at"] = saved_updated
 
-    # 4. 過期後雙重並發領取同版 DISPATCHING，僅一方勝出、另一方衝突；勝出後 updated_at 已刷新不可再被同一 cutoff 搶占。
+    # 4. 過期後雙重並發領取同版 DISPATCHING，僅一方勝出、另一方衝突；勝出後已轉 UNKNOWN 且 updated_at 已刷新不可再被同一 cutoff 搶占。
     clock["now"] = T_NOW
     winner = svc.claim_reconciliation(
         ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
         expected_revision=claimed.expected_revision, dispatch_stale_before=T_STALE, now=T_NOW,
     )
+    assert winner.purpose == "RECONCILIATION"
+    assert row["status"] == "UNKNOWN"
     with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
         svc.claim_reconciliation(
             ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
             expected_revision=claimed.expected_revision, dispatch_stale_before=T_STALE, now=T_NOW,
         )
-    with pytest.raises(PublicationError, match="DISPATCH_IN_FLIGHT"):
+    with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
         svc.claim_reconciliation(
             ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
             expected_revision=winner.expected_revision, dispatch_stale_before=T_STALE, now=T_NOW,
@@ -598,18 +608,18 @@ def test_live_requires_matching_source_revision_evidence_and_no_newer_live(env):
 
     # 1. 來源版本不符（v1 或 None）、缺 external_reference、缺 observed_at、缺證據均不得轉 LIVE。
     for bad_result in (
-        Succeeded("ota-ref", {}, ("ev-1",), T_NOW, source_revision="1"),
-        Succeeded("ota-ref", {}, ("ev-1",), T_NOW, source_revision=None),
-        Succeeded("", {}, ("ev-1",), T_NOW, source_revision="2"),
-        Succeeded("ota-ref", {}, ("ev-1",), "", source_revision="2"),
-        Succeeded("ota-ref", {}, ("   ",), T_NOW, source_revision="2"),
+        Succeeded("ota-ref", {"channel": TARGETS[1]["channel"], "observed_sales_state": "LIVE_VERIFIED"}, ("ev-1",), T_NOW, source_revision="1"),
+        Succeeded("ota-ref", {"channel": TARGETS[1]["channel"], "observed_sales_state": "LIVE_VERIFIED"}, ("ev-1",), T_NOW, source_revision=None),
+        Succeeded("", {"channel": TARGETS[1]["channel"], "observed_sales_state": "LIVE_VERIFIED"}, ("ev-1",), T_NOW, source_revision="2"),
+        Succeeded("ota-ref", {"channel": TARGETS[1]["channel"], "observed_sales_state": "LIVE_VERIFIED"}, ("ev-1",), "", source_revision="2"),
+        Succeeded("ota-ref", {"channel": TARGETS[1]["channel"], "observed_sales_state": "LIVE_VERIFIED"}, ("   ",), T_NOW, source_revision="2"),
     ):
         unchanged = svc.record_connector_result(
             ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
             expected_revision=rec_intent.expected_revision, result=bad_result, now=T_NOW,
         )
         assert unchanged["revision"] == rec_intent.expected_revision
-        assert unchanged["status"] == "DISPATCHING"
+        assert unchanged["status"] == "UNKNOWN"
 
     # 2. 缺可核實證據的 Failed 不得標 FAILED 以免無依據重送，須保守記錄為 UNKNOWN。
     unverified_fail = Failed(
@@ -636,7 +646,13 @@ def test_live_requires_matching_source_revision_evidence_and_no_newer_live(env):
     rec_intent_2 = svc.claim_reconciliation(
         ctx.conn, tenant_id=TENANT, publication_id=saved_unknown["id"], expected_revision=saved_unknown["revision"],
     )
-    good = Succeeded("ota-ref", {}, ("ev-2",), T_NOW, source_revision="2")
+    good = Succeeded(
+        "ota-ref",
+        {"channel": TARGETS[1]["channel"], "observed_sales_state": "LIVE_VERIFIED"},
+        ("ev-2",),
+        T_NOW,
+        source_revision="2",
+    )
     blocked_by_newer = svc.record_connector_result(
         ctx.conn, tenant_id=TENANT, publication_id=saved_unknown["id"],
         expected_revision=rec_intent_2.expected_revision, result=good, now=T_NOW,
@@ -799,3 +815,179 @@ def test_generic_lookup_fallback_and_key_error_handling(env):
         (TENANT, "publication.update", intent.business_key),
         (TENANT, "publication.update", intent.business_key),
     ]
+
+
+def test_reconciliation_claim_cannot_redispatch_via_dispatch_publication_and_still_reconciles(env):
+    ctx, session, repo, rows, clock, _ = env
+    connector = BusinessKeyPublicationConnector()
+    claimed, row = _prepare_and_claim_one(env, connector)
+
+    dispatched = PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=claimed, connector=connector, now=T_CLAIM,
+    )
+    assert isinstance(dispatched, Pending)
+    assert connector.write_calls == 1
+
+    clock["now"] = T_NOW
+    fresh = PublicationService(ctx)
+    reconcile_intent = fresh.claim_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed.publication_id,
+        expected_revision=claimed.expected_revision,
+        dispatch_stale_before=T_STALE,
+        now=T_NOW,
+    )
+    assert reconcile_intent.purpose == "RECONCILIATION"
+    assert row["status"] == "UNKNOWN"
+    assert row["reconciliation_token"] == ""
+    assert row["failure_reason"] == "DISPATCH_RECOVERY_REQUIRED"
+
+    # 1. 將 claim_reconciliation 回傳的新版 intent 原樣傳入 dispatch_publication，必須拒絕且不增加寫入。
+    misdispatch = PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=reconcile_intent, connector=connector, now=T_NOW,
+    )
+    assert isinstance(misdispatch, Failed)
+    assert misdispatch.code == "PUBLICATION_GUARD_REJECTED"
+    assert misdispatch.message == "RECONCILIATION_INTENT_CANNOT_DISPATCH"
+    assert misdispatch.side_effect_disposition is SideEffectDisposition.NOT_APPLIED
+    assert connector.write_calls == 1
+
+    # 2. 即使偽造為 DISPATCH purpose 且套用新版 revision，亦因持久化狀態已轉 UNKNOWN 而遭拒絕。
+    forged_dispatch = replace(reconcile_intent, purpose="DISPATCH")
+    forged_res = PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=forged_dispatch, connector=connector, now=T_NOW,
+    )
+    assert isinstance(forged_res, Failed)
+    assert forged_res.code == "PUBLICATION_GUARD_REJECTED"
+    assert forged_res.message == "PUBLICATION_VERSION_CONFLICT"
+    assert connector.write_calls == 1
+
+    # 3. 復原 intent 亦不可傳入 claim_dispatch；原派送舊版回應與誤送阻擋結果都不得覆寫 UNKNOWN。
+    with pytest.raises(PublicationError, match="RECONCILIATION_INTENT_CANNOT_DISPATCH"):
+        fresh.claim_dispatch(ctx.conn, tenant_id=TENANT, intent=reconcile_intent, connector=connector, now=T_NOW)
+    with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
+        fresh.record_connector_result(
+            ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+            expected_revision=claimed.expected_revision, result=dispatched, now=T_NOW,
+        )
+    kept_unknown = fresh.record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+        expected_revision=reconcile_intent.expected_revision, result=misdispatch, now=T_NOW,
+    )
+    assert kept_unknown["status"] == "UNKNOWN"
+    assert kept_unknown["revision"] == reconcile_intent.expected_revision
+
+    # 4. 外部完成審核為 LIVE_VERIFIED 後，原復原 intent 仍可依原 business_key 正常查核轉 LIVE。
+    connector.advance_review(TENANT, claimed.business_key, "LIVE_VERIFIED")
+    readback = fresh.reconcile_publication(
+        tenant_id=TENANT, intent=reconcile_intent, reconciliation_token=None, connector=connector, now=T_NOW,
+    )
+    assert isinstance(readback, Succeeded)
+    saved = fresh.record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+        expected_revision=reconcile_intent.expected_revision, result=readback, now=T_NOW,
+    )
+    assert saved["status"] == "LIVE"
+    assert connector.write_calls == 1
+
+
+def test_succeeded_requires_verified_live_sales_state_and_matching_channel(env):
+    ctx, session, repo, rows, clock, _ = env
+    connector = BusinessKeyPublicationConnector()
+    claimed, row = _prepare_and_claim_one(env, connector)
+
+    dispatched = PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=claimed, connector=connector, now=T_CLAIM,
+    )
+    assert isinstance(dispatched, Pending)
+
+    clock["now"] = T_NOW
+    fresh = PublicationService(ctx)
+    j = fresh.claim_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed.publication_id,
+        expected_revision=claimed.expected_revision,
+        dispatch_stale_before=T_STALE,
+        now=T_NOW,
+    )
+
+    # 1. 反向案例：PENDING、非 LIVE_VERIFIED 狀態、缺值、None、非 dict、渠道/版本矛盾均不得轉 LIVE，保持 UNKNOWN 待查。
+    invalid_payloads = [
+        {"channel": j.channel, "observed_sales_state": "PENDING"},
+        {"channel": j.channel, "observed_sales_state": "PAUSED_VERIFIED"},
+        {"channel": j.channel, "observed_sales_state": "IN_REVIEW"},
+        {"channel": j.channel, "observed_sales_state": "SUBMITTED"},
+        {"channel": j.channel, "observed_sales_state": "DRAFT"},
+        {"channel": j.channel, "observed_sales_state": "OFFLINE"},
+        {"channel": j.channel, "observed_sales_state": "REJECTED"},
+        {"channel": j.channel},
+        {"channel": j.channel, "observed_sales_state": None},
+        {"channel": j.channel, "observed_sales_state": ""},
+        {"channel": j.channel, "observed_sales_state": "   "},
+        {},
+        None,
+        "LIVE_VERIFIED",
+        {"channel": "website", "observed_sales_state": "LIVE_VERIFIED"},
+        {"channel": "", "observed_sales_state": "LIVE_VERIFIED"},
+        {"channel": j.channel, "observed_sales_state": "LIVE_VERIFIED", "observed_version": 1},
+        {"channel": j.channel, "observed_sales_state": "LIVE_VERIFIED", "observed_version": True},
+    ]
+    for data in invalid_payloads:
+        connector.lookup_publication = (
+            lambda _t, _bk, _now, payload=data: Succeeded(
+                dispatched.external_reference, payload, ("read:1",), T_NOW, source_revision="2",
+            )
+        )
+        rb = fresh.reconcile_publication(
+            tenant_id=TENANT, intent=j, reconciliation_token=None, connector=connector, now=T_NOW,
+        )
+        kept = fresh.record_connector_result(
+            ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+            expected_revision=j.expected_revision, result=rb, now=T_NOW,
+        )
+        assert kept["status"] == "UNKNOWN"
+        assert kept["revision"] == j.expected_revision
+        assert kept["observed_version"] is None
+
+    assert connector.write_calls == 1
+    with pytest.raises(PublicationError, match="PUBLICATION_RETRY_NOT_ALLOWED"):
+        fresh.retry_failed_publication(
+            ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+            expected_revision=j.expected_revision, connector=connector, now=T_NOW,
+        )
+
+    # 2. 正向案例：比照 OtaDelayedPublicationMock 回傳 observed_sales_state="LIVE_VERIFIED" 且渠道相符，才轉 LIVE。
+    connector.lookup_publication = lambda _t, _bk, _now: Succeeded(
+        dispatched.external_reference,
+        {"channel": j.channel, "observed_sales_state": "LIVE_VERIFIED"},
+        ("read:2",),
+        T_NOW,
+        source_revision="2",
+    )
+    rb_live = fresh.reconcile_publication(
+        tenant_id=TENANT, intent=j, reconciliation_token=None, connector=connector, now=T_NOW,
+    )
+    live = fresh.record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+        expected_revision=j.expected_revision, result=rb_live, now=T_NOW,
+    )
+    assert live["status"] == "LIVE"
+    assert live["observed_version"] == 2
+    assert live["external_reference"] == dispatched.external_reference
+    assert connector.write_calls == 1
+
+    # 3. 尚未經 claim_reconciliation 的 DISPATCHING 列若直接收到無 LIVE_VERIFIED 證實的 Succeeded，必須轉 UNKNOWN 而非卡在 DISPATCHING 或轉 LIVE。
+    claimed_direct, _ = _prepare_and_claim_one(env, BusinessKeyPublicationConnector(), target=TARGETS[2])
+    unverified_direct = fresh.record_connector_result(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed_direct.publication_id,
+        expected_revision=claimed_direct.expected_revision,
+        result=Succeeded("ota-direct-ref", {"channel": claimed_direct.channel, "observed_sales_state": "PENDING"}, ("ev-d",), T_NOW, source_revision="2"),
+        now=T_NOW,
+    )
+    assert unverified_direct["status"] == "UNKNOWN"
+    assert unverified_direct["failure_reason"] == "UNVERIFIED_LIVE_STATE"
+    assert unverified_direct["reconciliation_token"] == ""

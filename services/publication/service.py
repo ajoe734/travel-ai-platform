@@ -36,6 +36,7 @@ class DispatchIntent:
     business_key: str
     service_version: int
     expected_revision: int
+    purpose: str = "DISPATCH"
 
 
 def _capability_reason(descriptor):
@@ -74,6 +75,26 @@ def _has_reliable_business_key_lookup(connector: Any) -> tuple[bool, str | None]
     if method == "business_key" or (method == "publication.update.lookup" and uniqueness == "business_key"):
         return True, None
     return False, "RECONCILIATION_LOOKUP_UNSUPPORTED"
+
+
+def _is_verified_live_result(current: dict[str, Any], result: Succeeded) -> bool:
+    """Verify explicit LIVE_VERIFIED sales state and non-contradictory channel/version."""
+    if not isinstance(result.data, dict):
+        return False
+    sales_state = result.data.get("observed_sales_state")
+    if not isinstance(sales_state, str) or sales_state.strip() != "LIVE_VERIFIED":
+        return False
+    observed_channel = result.data.get("channel")
+    if observed_channel is not None:
+        if not isinstance(observed_channel, str) or not observed_channel.strip():
+            return False
+        if current.get("channel") is not None and observed_channel != current["channel"]:
+            return False
+    observed_version = result.data.get("observed_version")
+    if observed_version is not None:
+        if isinstance(observed_version, bool) or str(observed_version) != str(current["desired_version"]):
+            return False
+    return True
 
 
 def _get_connector_method(connector: Any, name: str) -> Any | None:
@@ -295,6 +316,8 @@ class PublicationService:
     def claim_dispatch(self, conn: Any, *, tenant_id: str, intent: DispatchIntent, connector: Any,
                        now: str) -> DispatchIntent | None:
         """TX1: recheck access/approval and durably claim before any connector I/O."""
+        if intent.purpose != "DISPATCH":
+            raise PublicationError("RECONCILIATION_INTENT_CANNOT_DISPATCH")
         current = publications.get_publication_service_version(conn, tenant_id=tenant_id, publication_id=intent.publication_id)
         if current is None or current["revision"] != intent.expected_revision or current["status"] != "NOT_STARTED":
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
@@ -319,6 +342,8 @@ class PublicationService:
                              simulate_response_lost: bool = False, session=None, scope=None) -> OperationResult:
         """Recheck the committed claim in a short command. Close it before connector I/O."""
         try:
+            if intent.purpose != "DISPATCH":
+                raise PublicationError("RECONCILIATION_INTENT_CANNOT_DISPATCH")
             if session is None or scope is None:
                 raise PublicationError("DRAFT_CONTEXT_REQUIRED")
             with session.command(scope) as ctx:
@@ -356,7 +381,16 @@ class PublicationService:
         dispatch_stale_before: str | None = None,
         now: str | None = None,
     ) -> DispatchIntent:
-        """TX1: reserve a PENDING/UNKNOWN row or an expired DISPATCHING row before read-only I/O."""
+        """TX1: reserve a PENDING/UNKNOWN row or transition an expired DISPATCHING row to UNKNOWN."""
+        cutoff: datetime | None = None
+        if dispatch_stale_before is not None:
+            try:
+                cutoff = _parse_instant(dispatch_stale_before)
+                if now is not None and cutoff > _parse_instant(now):
+                    raise PublicationError("DISPATCH_STALE_BEFORE_INVALID")
+            except ValueError as exc:
+                raise PublicationError("DISPATCH_STALE_BEFORE_INVALID") from exc
+
         current = publications.get_publication(conn, tenant_id=tenant_id, publication_id=publication_id)
         if current is None:
             raise PublicationError("PUBLICATION_NOT_FOUND")
@@ -366,41 +400,53 @@ class PublicationService:
         if status == "PENDING":
             if not (current.get("reconciliation_token") or "").strip() or not (current.get("external_reference") or "").strip():
                 raise PublicationError("RECONCILIATION_CONTEXT_REQUIRED")
-            claimed = publications.claim_publication_reconciliation(
-                conn, tenant_id=tenant_id, publication_id=publication_id, expected_revision=expected_revision,
-            )
+            if cutoff is not None:
+                try:
+                    updated_at = _parse_instant(current.get("updated_at"))
+                except ValueError as exc:
+                    raise PublicationError("RECONCILIATION_IN_FLIGHT") from exc
+                if updated_at > cutoff:
+                    raise PublicationError("RECONCILIATION_IN_FLIGHT")
         elif status == "UNKNOWN":
-            claimed = publications.claim_publication_reconciliation(
-                conn, tenant_id=tenant_id, publication_id=publication_id, expected_revision=expected_revision,
-            )
+            if cutoff is not None:
+                try:
+                    updated_at = _parse_instant(current.get("updated_at"))
+                except ValueError as exc:
+                    raise PublicationError("RECONCILIATION_IN_FLIGHT") from exc
+                if updated_at > cutoff:
+                    raise PublicationError("RECONCILIATION_IN_FLIGHT")
         elif status == "DISPATCHING":
-            if dispatch_stale_before is None:
+            if cutoff is None:
                 raise PublicationError("DISPATCH_IN_FLIGHT")
-            try:
-                cutoff = _parse_instant(dispatch_stale_before)
-                if now is not None and cutoff > _parse_instant(now):
-                    raise PublicationError("DISPATCH_STALE_BEFORE_INVALID")
-            except ValueError as exc:
-                raise PublicationError("DISPATCH_STALE_BEFORE_INVALID") from exc
             try:
                 updated_at = _parse_instant(current.get("updated_at"))
             except ValueError as exc:
                 raise PublicationError("DISPATCH_IN_FLIGHT") from exc
             if updated_at > cutoff:
                 raise PublicationError("DISPATCH_IN_FLIGHT")
-            claimed = publications.claim_publication_reconciliation(
-                conn,
-                tenant_id=tenant_id,
-                publication_id=publication_id,
-                expected_revision=expected_revision,
-                dispatch_stale_before=cutoff.isoformat(),
-            )
         else:
             raise PublicationError("PUBLICATION_RECONCILIATION_NOT_ALLOWED")
+
+        claim_kwargs: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "publication_id": publication_id,
+            "expected_revision": expected_revision,
+        }
+        if cutoff is not None:
+            claim_kwargs["dispatch_stale_before"] = cutoff.isoformat()
+        claimed = publications.claim_publication_reconciliation(conn, **claim_kwargs)
         if claimed is None:
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
-        return DispatchIntent(claimed["id"], claimed["channel"], claimed["connector_account_id"], claimed["environment"],
-                              claimed["business_key"], claimed["desired_version"], claimed["revision"])
+        return DispatchIntent(
+            claimed["id"],
+            claimed["channel"],
+            claimed["connector_account_id"],
+            claimed["environment"],
+            claimed["business_key"],
+            claimed["desired_version"],
+            claimed["revision"],
+            purpose="RECONCILIATION",
+        )
 
     def reconcile_publication(
         self,
@@ -517,6 +563,8 @@ class PublicationService:
             }
         elif isinstance(result, Failed):
             if result.code in ("CAPABILITY_UNAVAILABLE", "PUBLICATION_GUARD_REJECTED"):
+                if current["status"] in ("PENDING", "UNKNOWN"):
+                    return current
                 status, kwargs = "BLOCKED", {"failure_reason": result.message}
             else:
                 has_evidence = (isinstance(result.side_effect_disposition, SideEffectDisposition)
@@ -538,9 +586,17 @@ class PublicationService:
                             and isinstance(result.observed_at, str) and bool(result.observed_at.strip())
                             and bool(result.evidence_refs)
                             and all(isinstance(ref, str) and ref.strip() for ref in result.evidence_refs))
-            if not has_evidence:
-                return current
-            if str(result.source_revision) != str(current["desired_version"]):
+            if not has_evidence or not _is_verified_live_result(current, result):
+                if current["status"] == "DISPATCHING":
+                    token_to_save = "" if current.get("reconciliation_token") is None else None
+                    status, kwargs = "UNKNOWN", {
+                        "submitted_version": current["desired_version"],
+                        "reconciliation_token": token_to_save,
+                        "failure_reason": "UNVERIFIED_LIVE_STATE",
+                    }
+                else:
+                    return current
+            elif str(result.source_revision) != str(current["desired_version"]):
                 # Older readback is evidence about an obsolete desired revision, not a failure of this one.
                 return current
             elif publications.has_newer_live_publication(conn, tenant_id=tenant_id, publication_id=publication_id):

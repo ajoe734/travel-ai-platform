@@ -15,10 +15,10 @@ import pytest
 from psycopg.pq import TransactionStatus
 
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
-from connectors.types import Pending, Succeeded, Unknown
+from connectors.types import Failed, Pending, SideEffectDisposition, Succeeded, Unknown
 from db.repository import db as repo_db, full_v1, publication_repository
 from services.organization.context import StoreSession
-from services.publication.service import PublicationError, PublicationService
+from services.publication.service import DispatchIntent, PublicationError, PublicationService
 from tests.db.full_v1_source_context.test_context import install, stores  # noqa: F401
 from tests.db.test_insight_workflow import _approval
 from tests.db.test_publication_workflow import _approve_prepared, _draft
@@ -177,6 +177,38 @@ def test_pg_dispatch_crash_reconnect_recovers_by_business_key_without_extra_writ
             )
             assert rec_intent.business_key == claimed.business_key
             assert rec_intent.expected_revision == claimed.expected_revision + 1
+            assert rec_intent.purpose == "RECONCILIATION"
+            claimed_row = publication_repository.get_publication(
+                ctx.conn, tenant_id=tenant, publication_id=claimed.publication_id,
+            )
+            assert claimed_row["status"] == "UNKNOWN"
+            assert claimed_row["reconciliation_token"] == ""
+            assert claimed_row["failure_reason"] == "DISPATCH_RECOVERY_REQUIRED"
+
+        # 重連後誤將復原 intent 或偽造 DISPATCH intent 傳入 dispatch_publication，必須拒絕且不增加寫入。
+        misdispatch = PublicationService().dispatch_publication(
+            session=re_session, scope=re_scope, tenant_id=tenant, intent=rec_intent, connector=connector, now=rec_now,
+        )
+        assert isinstance(misdispatch, Failed)
+        assert misdispatch.code == "PUBLICATION_GUARD_REJECTED"
+        assert misdispatch.message == "RECONCILIATION_INTENT_CANNOT_DISPATCH"
+        assert misdispatch.side_effect_disposition is SideEffectDisposition.NOT_APPLIED
+        forged_intent = DispatchIntent(
+            rec_intent.publication_id,
+            rec_intent.channel,
+            rec_intent.connector_account_id,
+            rec_intent.environment,
+            rec_intent.business_key,
+            rec_intent.service_version,
+            rec_intent.expected_revision,
+        )
+        forged_dispatch = PublicationService().dispatch_publication(
+            session=re_session, scope=re_scope, tenant_id=tenant, intent=forged_intent, connector=connector, now=rec_now,
+        )
+        assert isinstance(forged_dispatch, Failed)
+        assert forged_dispatch.code == "PUBLICATION_GUARD_REJECTED"
+        assert forged_dispatch.message == "PUBLICATION_VERSION_CONFLICT"
+        assert connector.write_calls == 1
 
         # 外部讀取必須發生在交易外（連線 IDLE）。
         assert reconn.info.transaction_status == TransactionStatus.IDLE
@@ -189,6 +221,39 @@ def test_pg_dispatch_crash_reconnect_recovers_by_business_key_without_extra_writ
 
         with re_session.command(re_scope) as ctx:
             fresh = PublicationService(ctx)
+            # 晚到原回應不得覆蓋或推進版本。
+            with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
+                fresh.record_connector_result(
+                    ctx.conn,
+                    tenant_id=tenant,
+                    publication_id=claimed.publication_id,
+                    expected_revision=claimed.expected_revision,
+                    result=dispatched,
+                    now=rec_now,
+                )
+            # 缺乏 LIVE_VERIFIED 實質生效證實的 Succeeded 必須保持 UNKNOWN 不轉 LIVE。
+            for non_live_data in (
+                {"channel": rec_intent.channel, "observed_sales_state": "PENDING"},
+                {"channel": rec_intent.channel, "observed_sales_state": "PAUSED_VERIFIED"},
+                {},
+            ):
+                kept = fresh.record_connector_result(
+                    ctx.conn,
+                    tenant_id=tenant,
+                    publication_id=claimed.publication_id,
+                    expected_revision=rec_intent.expected_revision,
+                    result=Succeeded(
+                        dispatched.external_reference,
+                        non_live_data,
+                        ("read:non-live",),
+                        rec_now,
+                        source_revision="2",
+                    ),
+                    now=rec_now,
+                )
+                assert kept["status"] == "UNKNOWN"
+                assert kept["revision"] == rec_intent.expected_revision
+
             live = fresh.record_connector_result(
                 ctx.conn,
                 tenant_id=tenant,
@@ -204,7 +269,7 @@ def test_pg_dispatch_crash_reconnect_recovers_by_business_key_without_extra_writ
             assert live["observed_at"] is not None
             assert live["failure_reason"] is None
 
-            # 晚到原回應不得覆蓋或推進版本。
+            # 轉 LIVE 後晚到原回應不得覆蓋或推進版本。
             with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
                 fresh.record_connector_result(
                     ctx.conn,
@@ -262,11 +327,12 @@ def test_pg_dual_connection_concurrent_recovery_allows_only_one_winner(
     assert len(errors) == 1 and "PUBLICATION_VERSION_CONFLICT" in errors[0]
     winner = results[0]
     assert winner.expected_revision == claimed.expected_revision + 1
+    assert winner.purpose == "RECONCILIATION"
 
-    # 勝出方提交後 updated_at 已刷新；第三條交易不得以相同 stale_cutoff 搶占。
+    # 勝出方提交後已轉 UNKNOWN 且 updated_at 已刷新；第三條交易不得以相同 stale_cutoff 搶占。
     with repo_db.connect(app_database_url) as third_conn:
         with full_v1.store_transaction(third_conn, tenant_id=tenant, actor_id=session.actor):
-            with pytest.raises(PublicationError, match="DISPATCH_IN_FLIGHT"):
+            with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
                 PublicationService().claim_reconciliation(
                     third_conn,
                     tenant_id=tenant,
@@ -274,6 +340,14 @@ def test_pg_dual_connection_concurrent_recovery_allows_only_one_winner(
                     expected_revision=winner.expected_revision,
                     dispatch_stale_before=stale_cutoff,
                 )
+
+    # 勝出方復原 intent 不得透過 dispatch_publication 重送寫入，且仍可於交易外完成唯讀查回轉 LIVE。
+    misdispatch = PublicationService().dispatch_publication(
+        session=session, scope=scope, tenant_id=tenant, intent=winner, connector=connector, now=now,
+    )
+    assert isinstance(misdispatch, Failed)
+    assert misdispatch.code == "PUBLICATION_GUARD_REJECTED"
+    assert connector.write_calls == 1
 
     # 勝出方於交易外完成唯讀查回並轉 LIVE，寫入次數不增加。
     read_now = datetime.now(timezone.utc).isoformat()
@@ -380,12 +454,30 @@ def test_pg_unknown_vs_pending_no_lookup_and_stale_source_revision_constraints(
         assert p2["external_reference"]
         assert p2["failure_reason"] is None
 
-        stale_v1 = Succeeded(p2["external_reference"], {}, ("ev-v1",), stale_cutoff, source_revision="1")
+        stale_v1 = Succeeded(
+            p2["external_reference"],
+            {"channel": "ota-2", "observed_sales_state": "LIVE_VERIFIED"},
+            ("ev-v1",),
+            stale_cutoff,
+            source_revision="1",
+        )
         unchanged = fresh.record_connector_result(
             ctx.conn, tenant_id=tenant, publication_id=p2["id"],
             expected_revision=p2["revision"], result=stale_v1, now=stale_cutoff,
         )
         assert unchanged["status"] == "PENDING" and unchanged["revision"] == p2["revision"]
+        pending_sales = Succeeded(
+            p2["external_reference"],
+            {"channel": "ota-2", "observed_sales_state": "PENDING"},
+            ("ev-pend",),
+            stale_cutoff,
+            source_revision="2",
+        )
+        unchanged_pending = fresh.record_connector_result(
+            ctx.conn, tenant_id=tenant, publication_id=p2["id"],
+            expected_revision=p2["revision"], result=pending_sales, now=stale_cutoff,
+        )
+        assert unchanged_pending["status"] == "PENDING" and unchanged_pending["revision"] == p2["revision"]
 
     conn2.advance_review(tenant, c2.business_key, "LIVE_VERIFIED")
     with session.command(scope) as ctx:

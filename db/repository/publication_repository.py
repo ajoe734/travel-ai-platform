@@ -122,22 +122,23 @@ def claim_publication_reconciliation(
     expected_revision: int,
     dispatch_stale_before: str | None = None,
 ) -> dict[str, Any] | None:
-    """CAS-reserve one PENDING/UNKNOWN row, or an expired DISPATCHING row."""
+    """CAS-reserve one PENDING/UNKNOWN row, or transition an expired DISPATCHING row to UNKNOWN."""
     if dispatch_stale_before is None:
         row = conn.execute("""UPDATE channel_publication SET revision=revision+1
           WHERE tenant_id=%s AND id=%s AND revision=%s AND status IN ('PENDING','UNKNOWN')
           RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
           (tenant_id, publication_id, expected_revision)).fetchone()
     else:
-        row = conn.execute("""UPDATE channel_publication SET revision=revision+1
-          WHERE tenant_id=%s AND id=%s AND revision=%s AND (
-            status IN ('PENDING','UNKNOWN')
-            OR (
-              status='DISPATCHING'
-              AND %s::timestamptz <= clock_timestamp()
-              AND updated_at <= %s::timestamptz
-            )
-          )
+        row = conn.execute("""UPDATE channel_publication
+          SET status=CASE WHEN status='DISPATCHING' THEN 'UNKNOWN' ELSE status END,
+              submitted_version=CASE WHEN status='DISPATCHING' THEN COALESCE(submitted_version, desired_version) ELSE submitted_version END,
+              reconciliation_token=CASE WHEN status='DISPATCHING' THEN COALESCE(reconciliation_token, '') ELSE reconciliation_token END,
+              failure_reason=CASE WHEN status='DISPATCHING' THEN COALESCE(failure_reason, 'DISPATCH_RECOVERY_REQUIRED') ELSE failure_reason END,
+              revision=revision+1
+          WHERE tenant_id=%s AND id=%s AND revision=%s
+            AND %s::timestamptz <= clock_timestamp()
+            AND updated_at <= %s::timestamptz
+            AND status IN ('DISPATCHING','PENDING','UNKNOWN')
           RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
           (tenant_id, publication_id, expected_revision,
            dispatch_stale_before, dispatch_stale_before)).fetchone()
