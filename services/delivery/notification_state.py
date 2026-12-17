@@ -35,10 +35,10 @@ class NotificationState:
     @property
     def next_action(self) -> str:
         return {
-            "PENDING": "SEND_NOTIFICATION",
+            "PENDING": "CHECK_INITIAL_POLICY",
             "UNKNOWN": "RECONCILE",
             "ACCEPTED": "WAIT",
-            "FAILED": "RESEND_NOTIFICATION",
+            "FAILED": "CHECK_RESEND_POLICY",
             "DELIVERED": "NONE",
         }[self.status]
 
