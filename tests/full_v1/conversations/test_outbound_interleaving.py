@@ -6,7 +6,7 @@ import pytest
 
 from services.conversations.handoff import AiOutput, HandoffEvent, HandoffState, apply_event
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject, VerifiedLink
-from services.conversations.outbound import OrderTerms, prepare_reply
+from services.conversations.outbound import OrderTerms, ReplyAccess, prepare_reply
 
 
 @pytest.mark.parametrize("change", ["split", "rebind", "remove", "takeover", "return", "error"])
@@ -48,7 +48,7 @@ def test_final_lookup(change):
         return view
 
     resolver = IdentityResolver(lambda _: link, visible_case)
-    reply = dict(subject=subject, resolver=resolver, read_state=read_state,
+    reply = dict(subject=subject, access=ReplyAccess(resolver, read_state),
                  output=AiOutput("tenant", "case", "REPLY", "turn", 0),
                  locale="zh-TW", purpose="ORDER_TERMS", order_id="order",
                  read_terms=lambda *args: terms, scale_for=lambda *args: 0)
