@@ -10,16 +10,10 @@ instance pointed at the same database and given the same ``task_id``/``work_id``
 continues from the durable task/attempt rows (backlog ENG-05 acceptance:
 "Worker 重啟後可延續").
 
-Scope boundary (disclosed per AI_COLLABORATION_GUIDE.md §0.7): consent here
-uses db/repository/approval_repository.py's DecisionRequest/ApprovalRecord
-tables directly (real SQL, real revision guards) as the durable consent
-gate. The full ExecutionAuthorization/AuthorizationUse manifest-consumption
-chain services/authorization/service.py implements against an in-memory
-repository (ENG-03) is not wired to this engine's ExecutionTask rows in this
-candidate -- ExecutionTask.authorization_use_id stays NULL throughout (the
-column and its CHECK constraint both already allow this). Wiring ENG-03's
-service onto db/repository's persisted authorization tables is its own
-follow-on, not duplicated here.
+Booking currently records CUSTOMER consent directly through approval_repository.
+It does not consume an AuthorizationUse. The persistent authorization service
+requires separate merchant authority and verified customer evidence. See
+specs/full_v1/booking/authorization_use.md for the integration boundary.
 
 Attempt/lease bookkeeping, business_key dedupe and Work status transitions
 are all real: this is the actual durable executor
