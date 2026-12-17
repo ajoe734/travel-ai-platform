@@ -35,6 +35,13 @@ def test_other_case_unaffected():
     assert decide_output(human(), replace(REPLY, case_id="other")).reason == "TENANT_MISMATCH"
 
 
+def test_cross_tenant_outputs_rejected_in_both_modes():
+    for state in (AI, human()):
+        for output in (REPLY, ACTION):
+            assert decide_output(state, replace(output, tenant_id="o")).reason == "TENANT_MISMATCH"
+            assert decide_output(state, replace(output, tenant_id="o", case_id="x")).reason == "TENANT_MISMATCH"
+
+
 def test_replay_does_not_transfer_twice():
     first = apply_event(AI, TAKE)
     assert first.outcome == "APPLIED" and first.state.version == 1
@@ -53,6 +60,11 @@ def test_late_old_return_cannot_resume_ai():
     again = apply_event(apply_event(state, BACK).state, HandoffEvent("t", "c", "e3", "TAKEOVER", 2)).state
     assert apply_event(again, BACK).outcome == "DUPLICATE" and again.mode == "HUMAN"
     assert apply_event(again, HandoffEvent("t", "c", "e4", "RETURN", 1)).outcome == "STALE"
+    # 回放舊交還事件後，AI 回覆與操作仍持續拒絕
+    replayed = apply_event(again, BACK).state
+    assert replayed == again
+    for output in (REPLY, ACTION, replace(REPLY, state_version=3), replace(ACTION, state_version=3)):
+        assert decide_output(replayed, output).reason == "HUMAN_HANDLING"
 
 
 def test_future_version_and_cross_tenant_events_rejected():
@@ -96,16 +108,26 @@ def test_dual_channel_visibility_rechecked_after_handback_and_tenant_split():
     web, partner = Subject("t", "web", "u"), Subject("t", "partner", "u")
     other = Subject("o", "partner", "u")
     view = CaseView("t", "c", "alice", ("o1",), ("w1",))
+    oview = CaseView("o", "c", "alice", ("o1",), ("w1",))
     links = {web: VerifiedLink(web, "alice", "pw"), partner: VerifiedLink(partner, "alice", "pp"),
              other: VerifiedLink(other, "alice", "po")}
-    resolver = IdentityResolver(links.get, lambda *k: view if k == ("t", "c", "alice") else None)
+    views = {("t", "c", "alice"): view, ("o", "c", "alice"): oview}
+    resolver = IdentityResolver(links.get, lambda *k: views.get(k))
+    msg = Message(web, "m1", "conv", "Alice", "原訊息", "c")
+    assert resolver.receive(msg).outcome == "CREATED"
     returned = apply_event(human(), BACK).state
     items = (ContextItem("o1", "ORDER", True), ContextItem("w1", "WORK", True))
-    assert resume_plan(returned, items, frozenset(), lambda: resolver.current_view(web, "c")).context == items
-    assert resume_plan(returned, items, frozenset(), lambda: resolver.current_view(other, "c")) is None
+    plan = lambda subject: resume_plan(returned, items, frozenset(), lambda: resolver.current_view(subject, "c"))
+    assert plan(web).context == items
+    assert plan(partner).context == items  # 拆分前可見
+    # 異租戶有自己的 CaseView，但與 state 租戶不符，仍須拒絕
+    assert resolver.current_view(other, "c") == oview
+    assert plan(other) is None
     resolver.split(links[partner])
-    assert resume_plan(returned, items, frozenset(), lambda: resolver.current_view(partner, "c")) is None
-    assert resume_plan(returned, items, frozenset(), lambda: resolver.current_view(web, "c")) is not None
+    assert plan(partner) is None
+    assert plan(web) is not None
+    # 原訊息於交還與拆分後仍保留
+    assert resolver.history(web) == (msg,)
 
 
 def test_interleaved_send_and_takeover():
@@ -123,3 +145,13 @@ def test_blank_ids_rejected():
         AiOutput("t", "c", "ACTION", "turn", 0)
     with pytest.raises(ValueError):
         HandoffState("", "c")
+
+
+def test_invalid_context_item_and_negative_versions_rejected():
+    for args in (("", "NOTE", True), (" ", "ORDER", True), ("x", "BAD", True)):
+        with pytest.raises(ValueError):
+            ContextItem(*args)
+    with pytest.raises(ValueError):
+        HandoffEvent("t", "c", "e", "TAKEOVER", -1)
+    with pytest.raises(ValueError):
+        AiOutput("t", "c", "REPLY", "turn", -1)

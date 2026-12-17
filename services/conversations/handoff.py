@@ -42,6 +42,8 @@ class HandoffEvent:
         _required(self.tenant_id, self.case_id, self.event_id)
         if self.kind not in ("TAKEOVER", "RETURN"):
             raise ValueError("事件種類不合法")
+        if self.base_version < 0:
+            raise ValueError("base_version 不可為負")
 
 
 @dataclass(frozen=True)
@@ -85,6 +87,8 @@ class AiOutput:
             raise ValueError("輸出種類不合法")
         if self.kind == "ACTION":
             _required(self.operation_key or "")
+        if self.state_version < 0:
+            raise ValueError("state_version 不可為負")
 
 
 @dataclass(frozen=True)
@@ -116,6 +120,11 @@ class ContextItem:
     ref: str
     kind: Literal["ORDER", "WORK", "NOTE"]
     confirmed: bool
+
+    def __post_init__(self):
+        _required(self.ref)
+        if self.kind not in ("ORDER", "WORK", "NOTE"):
+            raise ValueError("上下文種類不合法")
 
 
 @dataclass(frozen=True)

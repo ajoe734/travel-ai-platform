@@ -27,3 +27,25 @@
 真實渠道、供應商與上線均未執行。原卡 FV1-CHANNELS 須在正式入口接入：(1) 送出回覆／操作前同交易讀
 版本呼叫 `decide_output`；(2) 接手／交還事件以 `apply_event` 條件更新並寫 outbox；(3) 交還後以
 `resume_plan` 接 `current_view` 與執行層未知操作清單。
+
+## 原卡前置與對照
+
+原卡 FV1-CHANNELS 的前置為 FV1-EXECUTION、FV1-SOURCES、FV1-DELIVERY；本卡不實作也不替代它們，僅提供純判定，
+接回時由原卡於這些前置完成後接入。持久層對照 `db/repository/full_v1/__init__.py::take_over`
+（呼叫 `case_repository.take_over_ownership`，以 owner_revision 做條件更新）；`HandoffState.version`
+應映射該 revision，本卡未驗證此映射的實際交易行為。
+
+## 驗收對照（AI_COLLABORATION_GUIDE §0.7）
+
+| # | 驗收 | 實作 | 測試 |
+|---|------|------|------|
+| 1 | 接手後拒絕新舊回合 AI 回覆與操作，不影響他案 | `decide_output` | `test_takeover_blocks_old_and_new_turn_outputs`、`test_other_case_unaffected` |
+| 2 | 重播不重複轉移；晚到舊版不恢復 AI | `apply_event` | `test_replay_does_not_transfer_twice`、`test_late_old_return_cannot_resume_ai`、`test_future_version_and_cross_tenant_events_rejected` |
+| 3 | 交還只接續已確認且可見上下文，保留原訊息與未知操作查核 | `resume_plan`、`ContextItem` 驗證 | `test_resume_keeps_only_confirmed_visible_context`、`test_unknown_sent_operation_requires_check_first`、`test_dual_channel_visibility_...`（含 `history` 原訊息） |
+| 4 | 合成雙渠道：跨租戶拒絕、接手與送出交錯、身分拆分回歸 | 同上 | `test_cross_tenant_outputs_rejected_in_both_modes`、`test_interleaved_send_and_takeover`、`test_dual_channel_visibility_...` |
+
+驗證紀錄（本機、語法／模擬層級）：
+
+- `/tmp/fv1dev2-env/bin/python -m pytest tests/full_v1/conversations -q`：退出碼 0，29 passed、0 failed、0 skipped（Python 3.12.3、pytest 8.3.4）。
+- `python3 scripts/validate_repository.py`：退出碼 0。`git diff --check`：退出碼 0。
+- 未驗：資料庫交易、多程序競爭、真實渠道與供應商、上線。
