@@ -35,7 +35,8 @@ def _snapshot(manager, scope, before):
 
 def _check(snapshot, pending, final=None):
     summary, report = snapshot
-    metric = report["groups"][0]["metrics"]["AI_COST"]
+    group = next(group for group in report["groups"] if group["currency"] == "TWD")
+    metric = group["metrics"]["AI_COST"]
     assert report["missing_ids"] == ([] if final else [pending])
     assert report["missing_count"] == (0 if final else 1)
     assert metric["amount_minor_units"] == ("7" if final else None)
