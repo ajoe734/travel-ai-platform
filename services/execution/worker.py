@@ -252,9 +252,20 @@ class PostgresExecutionStorage:
 
     def mark_dispatched_authorization(self, conn, *, tenant_id: str, work: dict[str, Any], task: dict[str, Any], now: str) -> None:
         auth_id = ((work.get("authority_context") or {}).get("execution_authorization_id") or {}).get("id")
-        if not auth_id or self._authorization_factory is None:
+        if not auth_id:
             return
-        auth_service = self._authorization_factory(conn, tenant_id)
+        if self._authorization_factory is not None:
+            auth_service = self._authorization_factory(conn, tenant_id)
+        else:
+            from services.authorization.repository import PostgresAuthorizationRepository
+            from services.authorization.service import AuthorizationService
+            from services.workbench.repository import WorkbenchAuthority
+
+            auth_service = AuthorizationService(
+                PostgresAuthorizationRepository(
+                    conn, tenant_id=tenant_id, authority=WorkbenchAuthority(conn, tenant_id)
+                )
+            )
         auth_service.mark_dispatched(
             tenant_id=tenant_id,
             authorization_id=str(auth_id),
@@ -510,6 +521,7 @@ class ExecutionWorker:
             evidence = None
             evidence_id = None
             next_run = None
+            transport_result = "RESPONSE_RECEIVED"
             event_type = "execution.result_observed"
             event_payload: dict[str, Any] = {"task_id": task_id, "attempt_id": attempt_id, "fence_token": fence}
 
@@ -529,6 +541,13 @@ class ExecutionWorker:
                 new_status = "UNKNOWN"
                 obs_outcome = "UNKNOWN"
                 external_ref = None
+                reason_code = (result.reason_code or "").upper()
+                if "TIMEOUT" in reason_code:
+                    transport_result = "TIMEOUT"
+                elif any(key in reason_code for key in ("RESET", "LOST", "DISCONNECT")):
+                    transport_result = "CONNECTION_RESET"
+                elif "PARSE" in reason_code:
+                    transport_result = "PARSE_ERROR"
                 next_run = _add_seconds(now, self._reconcile_after_seconds)
                 event_type = "execution.result_unknown"
                 event_payload.update({
@@ -547,17 +566,29 @@ class ExecutionWorker:
                 env = (getattr(self._connector, "_environment", "SANDBOX") or "SANDBOX").upper()
                 if env == "TEST":
                     env = "MOCK"
+                op = str(current.get("operation") or "")
+                if op.startswith("notification."):
+                    evidence_type = "NOTIFICATION_DELIVERED"
+                elif op.startswith(("booking.", "supplier.")):
+                    evidence_type = "BOOKING_CONFIRMATION_READBACK"
+                elif op.startswith("refund."):
+                    evidence_type = "REFUND_RECEIPT"
+                else:
+                    evidence_type = "CHANNEL_PUBLICATION_READBACK"
+                source_revision = result.source_revision or str(
+                    (current.get("request_snapshot") or {}).get("resource_revision") or current["revision"]
+                )
                 evidence = self._storage.create_completion_evidence(
                     conn,
                     tenant_id=tenant_id,
                     evidence_id=evidence_id,
                     work_id=work_id,
                     task_id=task_id,
-                    evidence_type="CHANNEL_PUBLICATION_READBACK",
+                    evidence_type=evidence_type,
                     source_account=source_account,
                     environment=env,
                     external_ref=result.external_reference,
-                    source_revision=result.source_revision,
+                    source_revision=source_revision,
                     observed_at=result.observed_at,
                     payload_hash=_canonical_hash(result.data),
                     payload_ref=result.evidence_refs[0] if result.evidence_refs else None,
@@ -567,7 +598,7 @@ class ExecutionWorker:
                 event_payload.update({
                     "external_reference": result.external_reference,
                     "evidence_id": evidence_id,
-                    "source_revision": result.source_revision,
+                    "source_revision": source_revision,
                 })
                 sched_state = "DONE"
             elif isinstance(result, Failed):
@@ -588,7 +619,7 @@ class ExecutionWorker:
                 tenant_id=tenant_id,
                 attempt_id=attempt_id,
                 observed_at=now,
-                transport_result="RESPONSE_RECEIVED",
+                transport_result=transport_result,
                 outcome=obs_outcome,
                 external_ref=external_ref,
                 evidence_ref=evidence_id,

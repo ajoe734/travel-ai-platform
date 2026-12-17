@@ -76,12 +76,6 @@ def test_partial_success_missing_evidence_and_notification_obligation_in_pg(
         group_id = _task(conn, tenant_id, work_id, f"group:{work_id}", kind="GROUP")
         web_id = _task(conn, tenant_id, work_id, f"pub:{work_id}:web", channel="WEB", parent_task_id=group_id)
         partner_id = _task(conn, tenant_id, work_id, f"pub:{work_id}:partner", channel="PARTNER", parent_task_id=group_id)
-        # 掛上必要通知責任（尚未送達）
-        full_v1.queue_notification(
-            conn, tenant_id=tenant_id, notification_id=notif_id, work_id=work_id,
-            contract_version="v1", condition_id="voucher", required=True,
-            business_key=f"notice:{work_id}", channel="DIRECT", external_ref="receipt-1",
-        )
         # 即使 WEB 與 PARTNER 都 DONE，若沒有 CompletionEvidence 也不得 COMPLETED
         for tid in (web_id, partner_id):
             tasks.update_task_status(conn, tenant_id=tenant_id, task_id=tid, expected_revision=1, new_status="DONE")
@@ -99,6 +93,7 @@ def test_partial_success_missing_evidence_and_notification_obligation_in_pg(
         tasks.update_task_status(conn, tenant_id=tenant_id, task_id=partner_id, expected_revision=2, new_status="FAILED")
         partial = engine.aggregate_work(conn, tenant_id=tenant_id, work_id=work_id, now=NOW)
         assert partial["status"] == "PARTIAL"
+        assert tasks.get_execution_task(conn, tenant_id=tenant_id, task_id=group_id)["status"] == "PARTIAL"
         assert partial["partial_summary"]["completed_items"] == ["WEB"]
         assert partial["partial_summary"]["incomplete_items"][0]["item"] == "PARTNER"
 

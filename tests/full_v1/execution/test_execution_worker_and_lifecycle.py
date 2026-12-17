@@ -135,6 +135,9 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
         self.assertEqual(res["work"]["status"], "WAITING_EXTERNAL")
         self.assertEqual(res["work"]["waiting_external"]["waiting_reason"], "RESULT_UNKNOWN")
         self.assertEqual(policy.next_step("UNKNOWN"), "RECONCILE")
+        attempts = repo.list_attempts_for_work(TENANT, work["id"])[action["id"]]
+        self.assertEqual(attempts[-1]["observations"][-1]["transport_result"], "CONNECTION_RESET")
+        self.assertEqual(attempts[-1]["observations"][-1]["outcome"], "UNKNOWN")
 
         escs1 = svc.check_overdue_deadlines(TENANT, now="2026-12-17T03:00:00Z", owner=HUMAN_OWNER)
         escs2 = svc.check_overdue_deadlines(TENANT, now="2026-12-17T03:05:00Z", owner=HUMAN_OWNER)
@@ -233,6 +236,7 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
         self.assertEqual(taken["scopes"], ("REPLY", "EXECUTION"))
         self.assertEqual(taken["cancelled"], [partner["id"]])
         self.assertEqual(taken["reconcile"], [web["id"]])
+        self.assertEqual(taken["work"]["waiting_external"]["responsible"], HUMAN_OWNER)
         # 舊 AI 回合被拒絕
         self.assertFalse(svc.assert_ai_reply_allowed(TENANT, case_id=CASE_ID["id"], request_owner_revision=0))
 

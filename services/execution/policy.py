@@ -30,11 +30,13 @@ def aggregate_children(
     children: Iterable[Mapping[str, Any]],
     *,
     outstanding_obligations: Iterable[Mapping[str, Any]] = (),
+    stopped: bool = False,
 ) -> Aggregate:
     """彙整同一 Work 的子 ACTION 與尚未履行的責任（如必要通知或供應項目）。
 
     每個 child 需有 `id`、`status`；選填 `label`、`required`（預設 True）、`reason`。
     只有全部必要項為 DONE 且沒有未履行必要責任時，才可 COMPLETED。
+    當 `stopped=True` 時，任何已送出而未判定的項目（含 EXECUTING/VERIFYING）皆須保留等待查核。
     """
     rows = [dict(c, _is_task=True) for c in children]
     for ob in outstanding_obligations:
@@ -62,6 +64,13 @@ def aggregate_children(
 
     in_flight = [c for c in required if c["status"] in IN_FLIGHT]
     if in_flight:
+        if stopped:
+            waiting = tuple(c["id"] for c in in_flight)
+            unknown = any(c["status"] in {"UNKNOWN", "EXECUTING"} for c in in_flight)
+            return Aggregate(
+                "WAITING_EXTERNAL", "EXECUTING",
+                "RESULT_UNKNOWN" if unknown else "KNOWN_PENDING", waiting, done, open_items,
+            )
         unknown = any(c["status"] == "UNKNOWN" for c in in_flight)
         waiting = tuple(c["id"] for c in in_flight if c["status"] in {"WAITING", "UNKNOWN"})
         if waiting:
@@ -107,7 +116,7 @@ def plan_stop(tasks: Iterable[Mapping[str, Any]]) -> StopPlan:
 
 def work_status_after_stop(tasks_after: Iterable[Mapping[str, Any]]) -> str:
     """停止後的 Work 狀態：仍有已送出未定項就保持等待外部，不能直接 CANCELLED。"""
-    agg = aggregate_children(c for c in tasks_after if c.get("kind") != "GROUP")
+    agg = aggregate_children((c for c in tasks_after if c.get("kind") != "GROUP"), stopped=True)
     return agg.work_status
 
 

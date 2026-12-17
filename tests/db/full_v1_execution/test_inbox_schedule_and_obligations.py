@@ -173,3 +173,49 @@ def test_schedule_revalidates_source_version_and_owner_and_already_sent(
         assert by_key2["sched:ok"]["action"] == "BLOCK"
         assert "OWNER_REVISION_STALE" in by_key2["sched:ok"]["reasons"]
         assert by_key2["sched:sent"]["action"] == "RECONCILE"
+
+        # 情況 3：capability_evidence 商家同意撤回 -> BLOCK(CAPABILITY_UNAVAILABLE)；恢復後通過
+        conn.execute(
+            """
+            UPDATE execution_task SET owner_revision = 1
+            WHERE tenant_id = %s AND id = %s
+            """,
+            (tenant_id, due_ok_task),
+        )
+        conn.execute(
+            """
+            INSERT INTO capability_evidence
+                (tenant_id, account_id, operation, environment, contract_version, api_product_version,
+                 checked_at, support, authorization_state, merchant_consent, operational_availability,
+                 production_enabled, evidence_ref)
+            VALUES (%s, %s, 'publication.update', 'TEST', 'v1', 'api-1',
+                    '2026-12-16T00:02:30+00:00', 'SUPPORTED', 'ACTIVE', 'WITHDRAWN', 'AVAILABLE',
+                    false, 'cap-withdrawn')
+            """,
+            (tenant_id, store["account"]),
+        )
+        decisions3 = engine.evaluate_due_schedules(
+            conn, tenant_id=tenant_id, as_of="2026-12-16T00:03:00+00:00",
+        )
+        by_key3 = {d["business_key"]: d for d in decisions3}
+        assert by_key3["sched:ok"]["action"] == "BLOCK"
+        assert "CAPABILITY_UNAVAILABLE" in by_key3["sched:ok"]["reasons"]
+        assert by_key3["sched:sent"]["action"] == "RECONCILE"
+
+        conn.execute(
+            """
+            INSERT INTO capability_evidence
+                (tenant_id, account_id, operation, environment, contract_version, api_product_version,
+                 checked_at, support, authorization_state, merchant_consent, operational_availability,
+                 production_enabled, evidence_ref)
+            VALUES (%s, %s, 'publication.update', 'TEST', 'v1', 'api-1',
+                    '2026-12-16T00:03:30+00:00', 'SUPPORTED', 'ACTIVE', 'GRANTED', 'AVAILABLE',
+                    false, 'cap-granted')
+            """,
+            (tenant_id, store["account"]),
+        )
+        decisions4 = engine.evaluate_due_schedules(
+            conn, tenant_id=tenant_id, as_of="2026-12-16T00:04:00+00:00",
+        )
+        by_key4 = {d["business_key"]: d for d in decisions4}
+        assert by_key4["sched:ok"]["action"] == "DISPATCH"

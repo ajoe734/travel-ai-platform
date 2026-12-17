@@ -440,7 +440,15 @@ class InMemoryWorkbenchRepository:
         })
         return seq
 
-    def _aggregate_work_unlocked(self, tenant_id: str, work_id: str, now: str) -> dict[str, Any]:
+    def _aggregate_work_unlocked(
+        self,
+        tenant_id: str,
+        work_id: str,
+        now: str,
+        *,
+        stopped: bool | None = None,
+        responsible: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         work = self._works[(tenant_id, work_id)]
         if work["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
             return self._get_work_unlocked(tenant_id, work_id)
@@ -477,7 +485,8 @@ class InMemoryWorkbenchRepository:
             for ob in self._obligations.get((tenant_id, work_id), [])
             if ob.get("required", True) and ob["status"] != "DELIVERED"
         ]
-        agg = policy.aggregate_children(children, outstanding_obligations=outstanding)
+        is_stopped = stopped if stopped is not None else any(ev.get("event_type") == "work.stop_requested" for ev in evs)
+        agg = policy.aggregate_children(children, outstanding_obligations=outstanding, stopped=is_stopped)
         target_work_status = agg.work_status
         target_group_status = agg.group_status
 
@@ -505,6 +514,7 @@ class InMemoryWorkbenchRepository:
                             cond["satisfied"] = True
                             cond["evidence_ref"] = ev_by_task[t["id"]]
 
+        prev_responsible = (work.get("waiting_external") or {}).get("responsible")
         for field in ("waiting_external", "partial_summary", "failure", "completion_record", "cancellation"):
             work.pop(field, None)
         prev = work["status"]
@@ -512,10 +522,12 @@ class InMemoryWorkbenchRepository:
         if target_work_status == "WAITING_EXTERNAL":
             known_ids = {t["id"] for t in tasks}
             wids = [tid for tid in agg.waiting_task_ids if tid in known_ids] or [t["id"] for t in tasks if t["kind"] == "ACTION"][:1]
+            case = self._cases.get((tenant_id, work["case_id"]["id"]))
+            effective_responsible = responsible or prev_responsible or (case or {}).get("current_owner") or SYSTEM_ACTOR
             work["waiting_external"] = {
                 "task_refs": [{"tenant_id": tenant_id, "id": tid} for tid in wids],
                 "waiting_reason": agg.waiting_reason or "KNOWN_PENDING",
-                "responsible": SYSTEM_ACTOR,
+                "responsible": copy.deepcopy(effective_responsible),
             }
         elif target_work_status == "PARTIAL":
             work["partial_summary"] = {
@@ -724,7 +736,7 @@ class InMemoryWorkbenchRepository:
                 tenant_id, work_id, "work.stop_requested",
                 {"reason": reason, "cancelled": cancelled, "reconcile": reconcile}, now,
             )
-            work = self._aggregate_work_unlocked(tenant_id, work_id, now)
+            work = self._aggregate_work_unlocked(tenant_id, work_id, now, stopped=True)
             return {"cancelled": cancelled, "reconcile": reconcile, "work": work}
 
     def take_over(
@@ -753,6 +765,8 @@ class InMemoryWorkbenchRepository:
                     t["status"] = "CANCELLED"
                     t["revision"] += 1
                     cancelled.append(tid)
+                    if (tenant_id, tid) in self._schedules:
+                        self._schedules[(tenant_id, tid)]["state"] = "CANCELLED"
                 else:
                     reconcile.append(tid)
 
@@ -771,7 +785,7 @@ class InMemoryWorkbenchRepository:
             )
             work = self._get_work_unlocked(tenant_id, work_id)
             if tasks and work and work["status"] not in {"COMPLETED", "FAILED", "CANCELLED", "WAITING_INPUT", "WAITING_DECISION"}:
-                work = self._aggregate_work_unlocked(tenant_id, work_id, now)
+                work = self._aggregate_work_unlocked(tenant_id, work_id, now, responsible=new_owner)
             return {
                 "owner_revision": new_rev,
                 "scopes": ("REPLY", "EXECUTION"),

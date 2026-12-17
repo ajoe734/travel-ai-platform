@@ -69,6 +69,11 @@ def test_stop_cancels_only_unsent_and_keeps_sent_for_reconcile():
     # 已送出者仍未定，Work 不可直接 CANCELLED
     after = [dict(t, status="CANCELLED") if t["id"] in plan.cancel else t for t in tasks]
     assert policy.work_status_after_stop(after) == "WAITING_EXTERNAL"
+    only_executing = [
+        {"id": "a", "kind": "ACTION", "status": "CANCELLED"},
+        {"id": "c", "kind": "ACTION", "status": "EXECUTING"},
+    ]
+    assert policy.work_status_after_stop(only_executing) == "WAITING_EXTERNAL"
     only_unsent = [{"id": "a", "kind": "ACTION", "status": "CANCELLED"}]
     assert policy.work_status_after_stop(only_unsent) == "CANCELLED"
 

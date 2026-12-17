@@ -168,6 +168,7 @@ def aggregate_work(
     work_id: str,
     now: str,
     responsible: dict[str, Any] | None = None,
+    stopped: bool | None = None,
 ) -> dict[str, Any]:
     """讀回全部子任務、完成證據與未履行責任，套 policy.aggregate_children，寫入 Work/GROUP 狀態與 outbox。
 
@@ -188,7 +189,8 @@ def aggregate_work(
 
     children = _children(tasks, fail_reasons)
     ob_items = _obligation_items(obligations)
-    agg = policy.aggregate_children(children, outstanding_obligations=ob_items)
+    is_stopped = stopped if stopped is not None else any(ev.get("event_type") == "work.stop_requested" for ev in events)
+    agg = policy.aggregate_children(children, outstanding_obligations=ob_items, stopped=is_stopped)
 
     target_work_status = agg.work_status
     target_group_status = agg.group_status
@@ -225,10 +227,14 @@ def aggregate_work(
             waiting_ids = [str(t["id"]) for t in tasks if t["kind"] == "ACTION"][:1] or [str(t["id"]) for t in tasks][:1]
         if not waiting_ids and agg.waiting_task_ids:
             waiting_ids = [agg.waiting_task_ids[0]]
+        effective_responsible = responsible or (work.get("waiting_external") or {}).get("responsible")
+        if effective_responsible is None:
+            case = r["case"].get_case(conn, tenant_id=tenant_id, case_id=str(work["case_id"]))
+            effective_responsible = (case or {}).get("current_owner") or SYSTEM_ACTOR
         waiting_payload: dict[str, Any] = {
             "task_refs": [{"tenant_id": tenant_id, "id": t} for t in waiting_ids],
             "waiting_reason": agg.waiting_reason or "KNOWN_PENDING",
-            "responsible": responsible or SYSTEM_ACTOR,
+            "responsible": effective_responsible,
         }
         next_checks = [
             _iso(t["next_run_at"])
@@ -346,7 +352,7 @@ def stop_work(conn, *, tenant_id: str, work_id: str, reason: str, now: str) -> d
         now=now,
     )
     try:
-        work = aggregate_work(conn, tenant_id=tenant_id, work_id=work_id, now=now)
+        work = aggregate_work(conn, tenant_id=tenant_id, work_id=work_id, now=now, stopped=True)
     except r["VersionConflict"]:
         work = r["work"].get_work(conn, tenant_id=tenant_id, work_id=work_id)
     return {"cancelled": cancelled, "reconcile": reconcile, "work": work}
@@ -386,6 +392,13 @@ def take_over_work(
                 reconcile.append(task_id)
             else:
                 cancelled.append(task_id)
+                conn.execute(
+                    """
+                    UPDATE operation_schedule SET state = 'CANCELLED'
+                    WHERE tenant_id = %s AND task_id = %s AND state = 'SCHEDULED'
+                    """,
+                    (tenant_id, task_id),
+                )
 
     event_payload = {
         "owner_revision": new_rev,
@@ -825,13 +838,28 @@ def process_inbound_event(
     }
 
 
+def _extract_ref_id(ref: Any) -> str | None:
+    raw = ref.get("id") if isinstance(ref, dict) else ref
+    if raw is None:
+        return None
+    try:
+        return str(uuid.UUID(str(raw)))
+    except ValueError:
+        return None
+
+
 def _default_schedule_auth_check(conn, *, tenant_id: str, work: dict[str, Any], task: dict[str, Any], as_of: str) -> tuple[bool, bool]:
+    from services.authorization import canonical_json
+    from services.authorization.temporal import is_at_or_before
+
     r = _repos()
     auth_ctx = work.get("authority_context") or {}
     auth_ref = auth_ctx.get("execution_authorization_id")
     if not auth_ref:
         return True, True
-    auth_id = str(auth_ref["id"])
+    auth_id = _extract_ref_id(auth_ref)
+    if auth_id is None:
+        return False, False
     row = conn.execute(
         """
         SELECT approval_refs, grant_refs, expiry, manifest_hash
@@ -843,15 +871,54 @@ def _default_schedule_auth_check(conn, *, tenant_id: str, work: dict[str, Any], 
     if row is None:
         return False, False
     approval_refs, grant_refs, expiry, _manifest_hash = row
-    if expiry is not None and _iso(expiry) <= as_of:
+    if expiry is not None and is_at_or_before(_iso(expiry), as_of):
         return False, True
     for ref in approval_refs or []:
-        if not r["approval"].approval_is_effective(conn, tenant_id=tenant_id, approval_id=str(ref["id"]), now=as_of):
+        ref_id = _extract_ref_id(ref)
+        if ref_id is None or not r["approval"].approval_is_effective(conn, tenant_id=tenant_id, approval_id=ref_id, now=as_of):
             return False, True
     for ref in grant_refs or []:
-        if not r["approval"].approval_is_effective(conn, tenant_id=tenant_id, approval_id=str(ref["id"]), now=as_of):
+        ref_id = _extract_ref_id(ref)
+        if ref_id is None or not r["approval"].approval_is_effective(conn, tenant_id=tenant_id, approval_id=ref_id, now=as_of):
             return False, True
+
+    snapshot = task.get("request_snapshot")
+    if isinstance(snapshot, dict):
+        if canonical_json.payload_hash(snapshot) != task.get("request_hash"):
+            return True, False
+    for ref in approval_refs or []:
+        ref_id = _extract_ref_id(ref)
+        if ref_id is None:
+            return False, False
+        approval = r["approval"].get_approval_record(conn, tenant_id=tenant_id, approval_id=ref_id)
+        if approval is None:
+            return False, False
+        scope_manifest = approval.get("scope_manifest")
+        if isinstance(scope_manifest, list) and scope_manifest and isinstance(scope_manifest[0], dict):
+            if task.get("kind") == "GROUP":
+                if task.get("request_hash") != approval.get("payload_hash"):
+                    return True, False
+            else:
+                allowed_hashes = {canonical_json.payload_hash(item) for item in scope_manifest}
+                if task.get("request_hash") not in allowed_hashes:
+                    return True, False
     return True, True
+
+
+def _default_capability_check(conn, *, tenant_id: str, operation: str) -> bool:
+    row = conn.execute(
+        """
+        SELECT support, authorization_state, merchant_consent, operational_availability
+        FROM capability_evidence
+        WHERE tenant_id = %s AND operation = %s
+        ORDER BY checked_at DESC
+        LIMIT 1
+        """,
+        (tenant_id, operation),
+    ).fetchone()
+    if row is None:
+        return True
+    return row == ("SUPPORTED", "ACTIVE", "GRANTED", "AVAILABLE")
 
 
 def evaluate_due_schedules(
@@ -881,7 +948,11 @@ def evaluate_due_schedules(
             auth_ok, hash_ok = auth_checker(task, work)
         else:
             auth_ok, hash_ok = _default_schedule_auth_check(conn, tenant_id=tenant_id, work=work, task=task, as_of=as_of)
-        cap_ok = capability_checker(task, work) if capability_checker is not None else True
+        cap_ok = (
+            capability_checker(task, work)
+            if capability_checker is not None
+            else _default_capability_check(conn, tenant_id=tenant_id, operation=task["operation"])
+        )
 
         decision = policy.revalidate_schedule(
             task_status=task["status"],
