@@ -141,7 +141,7 @@ def _snapshot(conn: psycopg.Connection, tenant_id: str, payment_id: str):
                    currency, currency_scale_ref, remedy_action_id::text, state
             FROM refund
             WHERE tenant_id = %s AND payment_id = %s
-            ORDER BY business_key, id
+            ORDER BY business_key COLLATE "C", id
             """,
             (tenant_id, payment_id),
         ).fetchall()
