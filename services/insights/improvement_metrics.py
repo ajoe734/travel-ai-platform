@@ -109,6 +109,8 @@ def _unique_rows(sources, start, end):
                 continue
             previous = unique[key]
             if isinstance(row, Order):
+                if parse_timestamp(previous.at) != instant:
+                    raise ValueError("conflicting order timestamp")
                 if (row.currency, row.revenue, row.refund) != (
                         previous.currency, previous.revenue, previous.refund):
                     raise ValueError("conflicting order amounts")
@@ -173,8 +175,16 @@ def calculate_observations(sources: Iterable[Source], *, tenant_id: str, store_i
     比例使用精確分子與分母。coverage 的 covered / population 表示已取得
     筆數與可見母體，來源失敗時不能推算未取得的總量。
     """
+    return calculate_periods(sources, tenant_id=tenant_id, store_id=store_id, case_id=case_id,
+                             boundaries=(start, end), minimum_sample=minimum_sample)[0]
+
+
+def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: str, case_id: str,
+                      boundaries: tuple[date, ...], minimum_sample: int) -> list[list[dict]]:
+    """相鄰期間共用訂單身分索引。Work 與 Case 仍各期獨立核對。"""
     _require_text(tenant_id, store_id, case_id)
-    if start >= end or type(minimum_sample) is not int or minimum_sample < 1:
+    if (len(boundaries) < 2 or any(a >= b for a, b in zip(boundaries, boundaries[1:]))
+            or type(minimum_sample) is not int or minimum_sample < 1):
         raise ValueError("invalid observation period or minimum sample")
     groups = defaultdict(list)
     seen = set()
@@ -192,38 +202,50 @@ def calculate_observations(sources: Iterable[Source], *, tenant_id: str, store_i
         seen.add(identity)
         groups[source.kind, source.timezone].append(source)
 
-    results = []
+    periods = [[] for _ in boundaries[1:]]
     for (kind, zone), group in sorted(groups.items()):
         group.sort(key=lambda s: s.ref)
         tz = ZoneInfo(zone)
-        lower, upper = (datetime.combine(day, datetime.min.time(), tz) for day in (start, end))
-        rows = _unique_rows(group, lower, upper)
-        evidence = [{"ref": s.ref, "version": s.version, "updated_at": s.updated_at,
-                     "status": s.status, "promotion": s.promotion} for s in group]
-        for axis, metric, unit, count, covered, numerator, details in _measures(kind, rows):
-            population = details.get("total_cases", count)
-            partial = (covered < population or details.get("minutes_covered", count) < count
-                       or any(s.status == "partial" for s in group))
-            failed = any(s.status == "failed" for s in group)
-            disconnected = any(s.status == "disconnected" for s in group)
-            partial |= bool(rows) and (failed or disconnected)
-            coverage = {
-                "axis": axis, "store_id": store_id, "timezone": zone, "date_basis": kind,
-                "population": population, "covered": covered, **details,
-                "complete": not (partial or failed or disconnected),
-                "partial": partial, "source_failed": failed, "disconnected": disconnected,
-                "empty": not rows and not (failed or disconnected or partial),
-                "minimum_sample": minimum_sample, "insufficient_sample": count < minimum_sample,
-                "promotion": any(s.promotion for s in group), "causality": "not_established",
-            }
-            results.append({
-                "tenant_id": tenant_id, "case_id": case_id, "query_version": "improvement-v1",
-                "case_dedupe_version": "store-verified-order-work-case-v1", "metric_key": metric,
-                "period_start": lower.isoformat(), "period_end": upper.isoformat(),
-                "numerator": numerator, "denominator": {"value": count, "unit": unit},
-                "coverage": coverage, "evidence_refs": evidence,
-                "observed_facts": [{"source_ref": s.ref, "version": s.version, "status": s.status}
-                                   for s in group],
-                "hypotheses": [],
-            })
-    return results
+        cutoffs = [datetime.combine(day, datetime.min.time(), tz) for day in boundaries]
+        if kind == "order":
+            orders = _unique_rows(group, cutoffs[0], cutoffs[-1])
+        for results, lower, upper in zip(periods, cutoffs, cutoffs[1:]):
+            if kind == "order":
+                rows = [o for o in orders if lower <= parse_timestamp(o.at) < upper]
+            else:
+                rows = _unique_rows(group, lower, upper)
+            results.extend(_group_metrics(group, rows, lower, upper, tenant_id, store_id,
+                                          case_id, minimum_sample))
+    return periods
+
+
+def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, minimum_sample):
+    kind, zone = group[0].kind, group[0].timezone
+    evidence = [{"ref": s.ref, "version": s.version, "updated_at": s.updated_at,
+                 "status": s.status, "promotion": s.promotion} for s in group]
+    for axis, metric, unit, count, covered, numerator, details in _measures(kind, rows):
+        population = details.get("total_cases", count)
+        partial = (covered < population or details.get("minutes_covered", count) < count
+                   or any(s.status == "partial" for s in group))
+        failed = any(s.status == "failed" for s in group)
+        disconnected = any(s.status == "disconnected" for s in group)
+        partial |= bool(rows) and (failed or disconnected)
+        coverage = {
+            "axis": axis, "store_id": store_id, "timezone": zone, "date_basis": kind,
+            "population": population, "covered": covered, **details,
+            "complete": not (partial or failed or disconnected),
+            "partial": partial, "source_failed": failed, "disconnected": disconnected,
+            "empty": not rows and not (failed or disconnected or partial),
+            "minimum_sample": minimum_sample, "insufficient_sample": count < minimum_sample,
+            "promotion": any(s.promotion for s in group), "causality": "not_established",
+        }
+        yield {
+            "tenant_id": tenant_id, "case_id": case_id, "query_version": "improvement-v1",
+            "case_dedupe_version": "store-verified-order-work-case-v1", "metric_key": metric,
+            "period_start": lower.isoformat(), "period_end": upper.isoformat(),
+            "numerator": numerator, "denominator": {"value": count, "unit": unit},
+            "coverage": coverage, "evidence_refs": evidence,
+            "observed_facts": [{"source_ref": s.ref, "version": s.version, "status": s.status}
+                               for s in group],
+            "hypotheses": [],
+        }
