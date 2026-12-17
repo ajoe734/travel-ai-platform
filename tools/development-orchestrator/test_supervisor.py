@@ -2994,6 +2994,75 @@ class CheckWorkerTreeGuardTests(unittest.TestCase):
 
 
 
+class CandidateDriftDispatchTests(unittest.TestCase):
+    """PR #24 的兩版。只替換 GitHub、佇列輸出及日誌，保留同步與派工判斷。"""
+
+    def setUp(self):
+        import github_bus
+        self.bus = github_bus
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo = "ajoe734/travel-ai-platform"
+        self.config = {
+            "paths": {"github_bus_state": str(root / "bus.json"), "status_file": str(root / "board.json")},
+            "github_bus": {"enabled": True, "repo": self.repo, "default_branch": "dev",
+                           "poll_interval_seconds": 0, "auto_merge": {"enabled": True},
+                           "reviewers": {"Claude": ["trusted"]}},
+            "agents": {"codex": {"id": "codex", "display_name": "Codex", "provider": "codex"}},
+        }
+        self.old = "ff117ffffc38f431fe1b0b7f8daa52b173d81a2b"
+        self.head = "5212b3728296a516634e14ceba3a246f75242afb"
+        self.task = {
+            "id": "FV1-REUSE", "owner": "Codex", "reviewer": "Claude", "status": "integrating",
+            "candidate_sha": self.old, "candidate_branch": "codex/fv1-reuse", "candidate_generation": "g1",
+            "reviewed_sha": self.old, "ci_sha": self.old, "ci_status": "success",
+            "pr_url": f"https://github.com/{self.repo}/pull/24", "mutates_canonical": True,
+            "write_scopes": ["docs/verification/oss/FV1-REUSE.md"],
+        }
+        self.task["candidate_review_handoff"] = {k: self.task[k] for k in (
+            "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")}
+        self.obs = {"state": "OPEN", "isDraft": False, "isCrossRepository": False, "baseRefName": "dev",
+                    "url": self.task["pr_url"], "headRefName": self.task["candidate_branch"], "headRefOid": self.head}
+        self.message = "ci: 核對 OSS 清冊與追蹤程式的一致性\n\nLLM-Agent: codex\nTask-ID: OSS-02\nReviewer: pending"
+        self.state = {"workers": {}, "queue": {"events": {}}}
+        self.queue = self.enterContext(mock.patch.object(supervisor, "queue_delivery_event", return_value=True))
+        self.enterContext(mock.patch.object(supervisor, "load_event_queue", return_value=[]))
+        self.enterContext(mock.patch.object(github_bus, "write_activity_log"))
+        self.enterContext(mock.patch.object(github_bus, "gh_json", side_effect=self.github))
+        self.transaction = self.enterContext(mock.patch.object(github_bus, "run_ai_status"))
+
+    def github(self, args):
+        if args[:2] == ["pr", "view"]:
+            return self.obs
+        if args == ["api", f"repos/{self.repo}/compare/{self.old}...{self.head}"]:
+            return {"status": "ahead", "base_commit": {"sha": self.old}, "total_commits": 1,
+                    "commits": [{"sha": self.head, "commit": {"message": self.message}}],
+                    "files": [{"filename": path} for path in (
+                        ".github/pull_request_template.md", ".github/workflows/repository-validation.yml",
+                        "docs/verification/oss/FV1-REUSE.md", "tests/full_v1/inventory/test_inventory.py")]}
+        if "/reviews?" in args[-1]:
+            return []
+        self.fail(args)
+
+    def tick(self):
+        board = {"tasks": [self.task]}
+        Path(self.config["paths"]["status_file"]).write_text(json.dumps(board))
+        self.bus.sync_github_bus(self.config, self.state)
+        self.assertIsNone(self.bus.load_bus_state(self.config)["last_error"])
+        supervisor.dispatch_ready_tasks(self.config, self.state, provider_report={"healthy": True})
+
+    def test_cross_task_owner_once(self):
+        original = copy.deepcopy(self.task)
+        self.tick()
+        self.state = json.loads(json.dumps(self.state))
+        self.tick()
+        self.queue.assert_called_once()
+        event = self.queue.call_args.args[1]
+        self.assertEqual((event["target_agent"], event["reason"]), ("Codex", "owned_in_progress_dispatch"))
+        self.assertEqual(event["task"]["write_scopes"], original["write_scopes"])
+        self.assertEqual(self.bus.load_status(self.config)["tasks"], [original])
+        self.transaction.assert_not_called()
+
+
 class WorkerAttemptCooldownTests(unittest.TestCase):
     def test_ready_dispatch_skips_terminal_progress_attempt_before_redispatch(self) -> None:
         config = {
