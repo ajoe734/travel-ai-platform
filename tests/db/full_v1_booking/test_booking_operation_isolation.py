@@ -80,3 +80,22 @@ def test_timeout_isolated(fulfillment, connector, conn, tenant_a, tenant_b, book
             fulfillment.send_notification(worker, **args)
         notifier.assert_called_once_with()
         assert state(conn, tenant_a, work, order, task) == before
+
+
+def test_terminal_replay_requires_booking_root(fulfillment, connector, conn, tenant_a, booked):
+    work, order = booked
+    with db.tenant_transaction(conn, tenant_a):
+        booking_id, = conn.execute("""
+            SELECT id FROM execution_task WHERE tenant_id = %s AND work_id = %s AND operation = 'booking.create'
+        """, (tenant_a, work)).fetchone()
+        sent = fulfillment.send_notification(
+            conn, tenant_id=tenant_a, work_id=work, order_id=order, channel="SMS", now=NOW, notifier=lambda: True,
+        )
+        assert sent["status"] == "DONE"
+    with patch.object(connector, "lookup_booking", wraps=connector.lookup_booking) as lookup:
+        args = dict(tenant_id=tenant_a, holder="replay", now=NOW)
+        result = fulfillment.reconcile_booking(conn, task_id=str(booking_id), **args)
+        assert result["outcome"] == "ALREADY_TERMINAL_NO_OP"
+        with pytest.raises(WorkPhaseMismatchError):
+            fulfillment.reconcile_booking(conn, task_id=sent["id"], **args)
+        lookup.assert_not_called()
