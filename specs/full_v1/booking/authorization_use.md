@@ -139,3 +139,14 @@ scripts/validate_repository.py 退出 0。
 [3d0eee8 分支 CI 50122139284](https://github.com/ajoe734/travel-ai-platform/actions/runs/50122139284)
 三個 job 成功，非 DB 1208 passed、PostgreSQL 313 passed，日誌確認
 test_other_customer_leaves_decision_pending PASSED。此結果不含正式授權來源接入。
+
+## 2026-12-18 續作，未展示參數與完成條件變動
+
+基線 828951f1，重現 0ecf108，修正 6f8fa9b906908a309e7da50cdecaa448a5edd586。
+沿用上節 Python 環境及前述 importlib 合跑命令。此為 FV1-BOOKING 開發檢查點，尚不可接回。
+
+| 驗收項 | 觸發與依據 | 結果與限制 |
+| --- | --- | --- |
+| 首送錯綁 | test_dispatch_rejects_unapproved_booking_content 對請求加欄位並重算雜湊、對 scope 加帳號、在讀取或 claim 時更換完成條件或版本。原窄測退出 1，6 failed、16 passed。六例均到達模擬供應商成功後的故障點。 | service.py 的 approve_consent 與 _assert_dispatch_approval 共用 _booking_snapshot 和精確 scope，dispatch_booking 在 claim 後再比對完成條件雜湊及版本。修後六例及新增 true 換成 1 均零 attempt、零派送。僅適用現行 booking-v1 展示。 |
+| 報價、撤回與復原契約 | 同前述 booking、authorization、voice、recovery 及 DB 合跑，另執行 python3 scripts/validate_repository.py 和 git diff --check | 均退出 0。199 passed、68 skipped（無隔離 PG 連線）、7 warnings。未跑完整復原演練、供應商或部署。 |
+| 唯一 use、派送重驗及競爭重啟 | 828951f1 重跑 probe_root_binding 退出 1，consume 0。git grep 在 origin/dev 3c059cbb 的 services、db 僅找到 policy.py 的 permits 與 confirmation 協定。 | 仍缺可信寫入端和讀取端。現有快照只重建旅客批准的訂位參數，不能替代 repository._task 要求的完整 current。尚未接入商家授權、非零控制版本、唯一消耗及 mark_dispatched，無對應 PG 競爭或 UNKNOWN 重啟證據。需 Supervisor 協調前述 migration、repository、測試範圍與權威來源。 |
