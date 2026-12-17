@@ -1,10 +1,11 @@
 """只在專用本機測試叢集建立全新的資料庫，生命週期由外部環境負責。"""
 import json
+import os
 from pathlib import Path
 import secrets
 import subprocess
 import sys
-from uuid import uuid4
+from uuid import uuid4, uuid5
 
 import psycopg
 from psycopg import sql
@@ -26,7 +27,6 @@ def _migrated_schema():
 
 @pytest.fixture
 def sandbox():
-    import os
     url = os.environ.get("ENG02_ADMIN_DATABASE_URL")
     if not url:
         pytest.skip("需要隔離 PostgreSQL 的 ENG02_ADMIN_DATABASE_URL")
@@ -79,6 +79,12 @@ def test_bootstrap_and_two_restarts(sandbox):
                 original = snapshot
             assert len(snapshot) == 2 and snapshot == original
     with db.connect(make_conninfo(**app)) as client:
+        north, south = (seed.ids(seed.DEFAULT, label) for label in ("north", "south"))
+        with full_v1.store_transaction(client, tenant_id=north["store"],
+                                       actor_id=uuid5(seed.DEFAULT, "dev-actor")):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), client.transaction():
+                client.execute("INSERT INTO source_account VALUES (%s,%s,%s,'OTA')",
+                               (south["store"], uuid4(), uuid4()))
         with pytest.raises(PermissionError):
             with full_v1.store_transaction(client, tenant_id=seed.ids(seed.DEFAULT, "north")["store"],
                                            actor_id=uuid4()):
