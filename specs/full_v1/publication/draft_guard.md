@@ -76,3 +76,23 @@
 | 首次及重試前與領取後失效、跨租戶、原鍵及 ota-4 單獨改版 | bf1eb4df052b00bed2de8f4e950d778c806a8f02，沿用上方草稿專項及發布與洞察命令 | 專項 42 通過，相關回歸 83 通過。失效零送出，合法首次與重試沿原鍵，五渠道中另外四筆各送一次。`python -m pytest tests --ignore=tests/db -q` 本機與 hosted 各 665 通過，均退出 0 | 人工修改及到期的時間切換為模擬。正式耐久排程、跨程序恢復及真實渠道驗收保留給 FV1-PUBLISH |
 
 靜態檢查沿用 `python3 scripts/validate_repository.py`。本卡不更改母卡候選，不執行真實發布或上線。
+
+## Antigravity2 退修與再驗證（PR #75）
+
+退修候選為 `2ac2b0093f68498d921244d1063724428771637e`。同一提案可以只有 website 使用圖片，ota-1 僅更新文案。每個渠道只比對該渠道的批准素材與現行可用素材。兩者都空且沒有該渠道的必填素材時，仍須通過來源、批准及渠道檢查。有綁定的素材逐項經過 `marketing_asset` 驗權。
+
+以下窄測使用 `python -m pytest -q tests/full_v1/publication/test_draft_guard.py --disable-warnings` 加表中篩選條件。舊版均先只加入對應測試重現。正式服務與守衛實跑，SQL 回傳、repository、登入交易與渠道為模擬。
+
+| 退修情境 | 原始碼與修正版 | 重現及修正後結果 | 驗證邊界 |
+| --- | --- | --- | --- |
+| 其他渠道有素材時誤擋純文案 | `services/publication/draft_guard.py::_assets`，`9f9a6cd285ccd779402b4364aa5d44988af295dc` | `-k partial_channel_assets` 在 2ac2b00 準備階段 4 失敗，退出 1。修正後 4 通過，退出 0。兩渠道均可準備及領取，未變更時各沿原鍵送一次。領取後 website 撤權只擋 website，ota-1 新增綁定或缺必填素材只擋 ota-1。受阻渠道記錄 BLOCKED 且零送出 | 撤權模擬 usable_asset_uses 查詢排除已撤權項目。另由既有測試覆蓋查詢後驗權失敗 |
+| 批准內容型別錯誤 | `services/insights/service.py::create_and_prepare_publications` 呼叫 `services/publication/service.py::approved_sources`，`eee02f113ed9346da3bb8cddcb13ddf42007d340` | `-k invalid_approved_content` 在 9f9a6cd 的 null、陣列、字串、整數皆拋 AttributeError，4 失敗，退出 1。修正後 4 通過，退出 0，均回報 PublicationError(DRAFT_SCOPE_MISMATCH) | 0003 的 approved_payload 為 jsonb，測試直接替換其中的 content |
+
+修正版 `eee02f1` 的整體回歸如下。最後一筆僅更新本文件，候選完整 SHA 及同版 CI 另記於 handoff。
+
+| 驗收項 | 命令與結果（均退出 0） | 範圍 |
+| --- | --- | --- |
+| 同租戶、服務、渠道、來源、人工變更、撤權與到期 | 上述專項不加篩選，50 通過 | 模擬首次、失敗重試與送出前核對，失效零送出 |
+| 原鍵、五渠道續作與洞察 | `python -m pytest -q tests/full_v1/publication tests/publication_service_test.py tests/insight_service_test.py --disable-warnings` 91 通過，另 9 個子測試通過 | 模擬渠道，未呼叫外部供應商 |
+| 非 DB 與靜態檢查 | `python -m pytest -q tests --ignore=tests/db --disable-warnings` 673 通過，`python3 scripts/validate_repository.py` 通過 | 本機 |
+| PG 正式 schema 與 repository | 上述三份 PG 測試本機缺連線，20 跳過。[push](https://github.com/ajoe734/travel-ai-platform/actions/runs/50078770907) 與 [PR 整合](https://github.com/ajoe734/travel-ai-platform/actions/runs/50078783554) 的 `pytest tests/db -v` 各 152、180 通過，含 6 項 test_persisted_draft，migration lifecycle 通過 | PostgreSQL 16，合成資料。新增部分渠道與型別案例在非 DB 套件。FV1-PUBLISH 保留正式耐久排程、跨程序恢復與真實渠道驗收 |
