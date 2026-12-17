@@ -188,3 +188,15 @@ def test_booking_request_pinned_before_confirmation(monkeypatch):
     assert item["amount"] == dict(amount_minor_units=display["total_amount_minor_units"],
                                   currency=display["currency"],
                                   currency_scale_ref=display["quote"]["currency_scale_ref"])
+
+
+def test_takeover_before_consent_prevents_task(monkeypatch):
+    from services.fulfillment.errors import WorkPhaseMismatchError
+
+    booking = make_pending_booking(monkeypatch)
+    _, conn, connector, execution, _ = booking
+    conn.execute.return_value.fetchone.return_value = None
+    with pytest.raises(WorkPhaseMismatchError, match="owner revision"):
+        approve(booking, monkeypatch)
+    execution.create_execution_task.assert_not_called()
+    connector.create_booking.assert_not_called()
