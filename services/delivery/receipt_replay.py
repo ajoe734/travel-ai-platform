@@ -24,6 +24,9 @@ RECEIPT_SCHEMA = "notification.receipt.v1"
 RECEIPT_KINDS = frozenset({"UNKNOWN", "ACCEPTED", "FAILED", "DELIVERED", "READ"})
 NOTIFICATION_OPERATION = "notification.send"
 TRUSTED_STATUSES = frozenset({"RECEIVED", "PROCESSED"})
+ENVIRONMENTS = frozenset({"PRODUCTION", "SANDBOX", "MOCK"})
+# DISPATCH 事件須載明該次正式嘗試預期的回執來源；inbox 欄位逐項相符才採信。
+SOURCE_FIELDS = ("connector_account_id", "environment", "producer")
 
 
 @dataclass(frozen=True)
@@ -73,10 +76,22 @@ def _outbox_events(conn: Any, tenant_id: str, notification_id: str) -> list[dict
     return events
 
 
+def _expected_source(event: dict[str, Any]) -> tuple[str, str, str]:
+    account = _uuid(event.get("connector_account_id"))
+    environment, producer = event.get("environment"), event.get("producer")
+    if account is None or environment not in ENVIRONMENTS:
+        raise ValueError("dispatch lacks expected receipt source")
+    if not isinstance(producer, str) or not producer:
+        raise ValueError("dispatch lacks expected receipt source")
+    return account, environment, producer
+
+
 def _verify_dispatch_attempts(
     conn: Any, tenant_id: str, notification_id: str, events: list[dict[str, Any]]
-) -> None:
+) -> dict[str, tuple[str, str, str]]:
+    """核對 DISPATCH 與已落盤嘗試；回傳 attempt_id -> 預期回執來源。"""
     seen: set[str] = set()
+    sources: dict[str, tuple[str, str, str]] = {}
     for event in events:
         if event["event_type"] != "DISPATCH":
             continue
@@ -102,7 +117,24 @@ def _verify_dispatch_attempts(
         # 同租戶也須核對持久歸屬：task 快照的 notification_id 必須就是本通知，否則保留待查。
         if _uuid(found[0]) != notification_id:
             raise ValueError("dispatch attempt belongs to another or unknown notification")
-        event.pop("task_id")
+        sources[attempt] = _expected_source(event)
+        for key in ("task_id", *SOURCE_FIELDS):
+            event.pop(key, None)
+    # 反向核對：此通知所有已落盤的 DISPATCH 嘗試都必須有 outbox DISPATCH；缺口不得當作尚未發送。
+    persisted = conn.execute(
+        """
+        SELECT a.id
+        FROM execution_attempt a
+        JOIN execution_task t ON t.tenant_id = a.tenant_id AND t.id = a.task_id
+        WHERE a.tenant_id = %s AND a.attempt_kind = 'DISPATCH' AND t.operation = %s
+          AND t.request_snapshot->>'notification_id' = %s
+        """,
+        (tenant_id, NOTIFICATION_OPERATION, notification_id),
+    ).fetchall()
+    missing = {str(row[0]) for row in persisted} - seen
+    if missing:
+        raise ValueError("persisted notification attempt lacks dispatch outbox; reconcile required")
+    return sources
 
 
 def _interleave(events: list[dict[str, Any]], receipts: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -130,12 +162,12 @@ def replay_notification(conn: Any, *, tenant_id: str, notification_id: str) -> R
     events = _outbox_events(conn, tenant, notification)
     if not events:
         raise ValueError("missing original result")
-    _verify_dispatch_attempts(conn, tenant, notification, events)
-    attempts = {e["attempt_id"] for e in events if e["event_type"] == "DISPATCH"}
+    sources = _verify_dispatch_attempts(conn, tenant, notification, events)
+    attempts = set(sources)
 
     rows = conn.execute(
         """
-        SELECT id, processing_status, raw_payload
+        SELECT id, processing_status, raw_payload, connector_account_id, environment, producer
         FROM inbox_event
         WHERE tenant_id = %s AND raw_payload->>'schema' = %s
           AND (raw_payload->>'notification_id' = %s OR raw_payload->>'attempt_id' = ANY(%s))
@@ -147,7 +179,7 @@ def replay_notification(conn: Any, *, tenant_id: str, notification_id: str) -> R
     receipts: list[dict[str, Any]] = []
     unlinked: list[str] = []
     quarantined: list[str] = []
-    for inbox_id, status, payload in rows:
+    for inbox_id, status, payload, account, environment, producer in rows:
         inbox_id = str(inbox_id)
         if status == "QUARANTINED":
             quarantined.append(inbox_id)
@@ -163,6 +195,8 @@ def replay_notification(conn: Any, *, tenant_id: str, notification_id: str) -> R
             and isinstance(kind, str) and kind in RECEIPT_KINDS  # 先驗型別，避免不可雜湊值
             and _uuid(payload.get("notification_id")) == notification
             and _uuid(claimed) == tenant  # 外部自報不同租戶即拒絕
+            # 來源逐項對照該次嘗試預期；inbox 欄位缺失（NULL）或不符皆留待查。
+            and account is not None and sources[attempt] == (str(account), environment, producer)
         )
         if not linked:
             unlinked.append(inbox_id)

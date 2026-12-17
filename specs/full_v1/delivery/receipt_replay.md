@@ -10,9 +10,9 @@
 
 | 來源 | 內容 |
 | --- | --- |
-| `outbox_event` | `aggregate_type=notification`、`aggregate_id=notification_id`，依持久 `sequence`（須自 1 連續）。`schema_version=v1`；`RESULT` payload 含 transaction_id、voucher_ref、required；`DISPATCH` 含 attempt_id、task_id。其他類型、跳號即 ValueError。 |
-| `execution_attempt` / `execution_task` | 每個 DISPATCH 的 attempt_id 須是同租戶、同 task_id、`attempt_kind=DISPATCH`、operation=`notification.send` 的已落盤嘗試，否則 ValueError。 |
-| `inbox_event` | 渠道驗證後由 `record_inbound_event` 落盤；`raw_payload` 為 `{schema: notification.receipt.v1, notification_id, attempt_id, receipt_kind}`，receipt_kind ∈ UNKNOWN／ACCEPTED／FAILED／DELIVERED／READ。inbox id 作為 receipt_id。 |
+| `outbox_event` | `aggregate_type=notification`、`aggregate_id=notification_id`，依持久 `sequence`（須自 1 連續）。`schema_version=v1`；`RESULT` payload 含 transaction_id、voucher_ref、required；`DISPATCH` 含 attempt_id、task_id 與預期回執來源 connector_account_id、environment、producer（缺漏或不合法即 ValueError）。其他類型、跳號即 ValueError。 |
+| `execution_attempt` / `execution_task` | 每個 DISPATCH 的 attempt_id 須是同租戶、其 task `request_snapshot.notification_id` 等於本通知、同 task_id、`attempt_kind=DISPATCH`、operation=`notification.send` 的已落盤嘗試，否則 ValueError；反向亦核對：此通知所有已落盤 DISPATCH 嘗試都須有 outbox DISPATCH，缺口即 ValueError（保留查核，不得建議補送）。 |
+| `inbox_event` | 渠道驗證後由 `record_inbound_event` 落盤；`raw_payload` 為 `{schema: notification.receipt.v1, notification_id, attempt_id, receipt_kind}`，receipt_kind ∈ UNKNOWN／ACCEPTED／FAILED／DELIVERED／READ。inbox id 作為 receipt_id。`connector_account_id`、`environment`、`producer` 須與該次 DISPATCH 預期來源逐項相同（SD-C-05），NULL 或任一不符即列入 unlinked。 |
 
 租戶只取自資料列與呼叫端交易；payload 自報的 `tenant_id` 若不同即視為未關聯，outbox payload 內的 tenant_id 被忽略。
 
@@ -27,12 +27,16 @@
 - 相同回執重複由 inbox 去重為單筆；重播不建立 task／attempt／outbox／inbox 或訂單等價資料。
 - 只有 `DELIVERED` 滿足必要通知；ACCEPTED、READ 不滿足。
 
-## 既有結構缺口
+## 既有結構缺口／原卡須接回
 
-`execution_task` 沒有 notification_id 欄位；通知與嘗試的關聯只由 outbox `DISPATCH`（attempt_id＋task_id）
-加 execution_attempt 核對提供。原卡接回時，send_notification 必須在發送前同交易寫入 RESULT 與 DISPATCH
-outbox 事件（RESULT 的 voucher_ref 需不可變版本），並要求渠道回執帶 attempt_id。未做此關聯的歷史回執
-只能保留為未關聯，不猜測。
+`execution_task` 沒有 notification_id 欄位，歸屬只靠 `request_snapshot.notification_id`；目前
+`services/fulfillment/service.py:606` 建立 task 只寫 order_id／channel，**沒有 notification_id**，
+且尚未寫 RESULT／DISPATCH outbox。原卡接回時 send_notification 必須：
+1. task `request_snapshot` 寫入 `notification_id`（與 outbox aggregate_id 相同）；
+2. 發送前同交易寫 RESULT（voucher_ref 為不可變版本）與每次嘗試的 DISPATCH，DISPATCH 載明
+   `attempt_id`、`task_id`、預期 `connector_account_id`／`environment`／`producer`；
+3. 要求渠道回執帶 attempt_id，並以同一帳號、環境、producer 驗簽後落 inbox。
+未做此關聯的歷史回執只能保留為未關聯，不猜測。
 
 ## 原卡須接回
 
@@ -51,13 +55,23 @@ outbox 事件（RESULT 的 voucher_ref 需不可變版本），並要求渠道�
 | 3 | outbox payload 的 `**body` 可覆寫 `event_type` | 保留欄位置於 body 之後；payload 自報衝突的 `event_type`／`notification_id` 即 ValueError | `test_outbox_payload_cannot_override_event_type` |
 | 4 | 只核對 operation 與 task/attempt，同租戶 B 可引用 A 的嘗試 | 讀 `execution_task.request_snapshot.notification_id`，不等於本通知（或缺漏）即 ValueError 保留待查；同一 attempt 重複於同通知亦拒絕 | `test_same_tenant_dispatch_referencing_other_notification_attempt_is_held` |
 
+## 第二輪退修（Codex 審查 `11ed094`）
+
+| # | 重現 | 修正 | 回歸 |
+| --- | --- | --- | --- |
+| 1 | 模擬連線：DISPATCH 指定帳號 A／PRODUCTION／producer A，inbox 改為帳號 B／MOCK／producer B，兩次皆 DELIVERED | `_expected_source` 自 DISPATCH 取預期來源，inbox `connector_account_id`／`environment`／`producer` 逐項比對，NULL、缺失、不符留 unlinked；DISPATCH 缺來源則 ValueError | `test_receipt_source_must_match_expected_attempt_source_field_by_field`（正向＋帳號／環境×2／producer／全錯）、`test_null_receipt_source_and_missing_expected_source` |
+| 2 | 只寫 RESULT＋已落盤 attempt＋回執、無 DISPATCH outbox，得 unlinked=1 卻 PENDING/SEND_NOTIFICATION | 以 `request_snapshot.notification_id` 反查所有已落盤 DISPATCH 嘗試，任一缺 outbox DISPATCH 即 ValueError，不產生可補送狀態 | `test_persisted_attempt_without_dispatch_outbox_is_not_resendable`（首次與後續嘗試遺漏）、`test_notification_never_sent_still_pending_send`（確實未發送對照） |
+
+重現與修正後以模擬連線驗證（僅 Python）：來源一致→DELIVERED；帳號／環境／producer 皆異→UNKNOWN 且 unlinked=1；缺 DISPATCH outbox→ValueError。
+
 ## 驗證紀錄
 
 | 項目 | 命令 | 結果 |
 | --- | --- | --- |
 | 語法 | `python3 -m py_compile` 兩個 .py | 通過 |
 | 模擬連線（僅 Python 判定，非資料庫） | 本機一次性腳本 | DEAD_LETTER/DELIVERED→UNKNOWN；`receipt_kind=[]`→無 TypeError 且列入 unlinked；合法 RECEIVED/DELIVERED→DELIVERED；snapshot 錯接→ValueError；payload event_type 覆寫→ValueError |
+| 模擬連線（第二輪，僅 Python） | 本機一次性腳本 | 見上段，符合預期 |
 | 通知單測 | `python3 -m pytest tests/full_v1/delivery -q` | 本機 VM 無 pytest（No module named pytest），**未執行** |
 | 倉庫檢查 | `python3 scripts/validate_repository.py` | 通過 |
-| 隔離 PostgreSQL 測試 `tests/db/full_v1_delivery/test_receipt_replay.py`（10 項） | 本機 VM 無 psycopg／PostgreSQL | **未執行**；交由同版 CI `pytest tests/db` |
+| 隔離 PostgreSQL 測試 `tests/db/full_v1_delivery/test_receipt_replay.py`（14 項） | 本機 VM 無 psycopg／PostgreSQL | **未執行**；交由同版 CI `pytest tests/db` |
 | 真實供應商、上線 | — | 未執行 |

@@ -14,6 +14,8 @@ from db.repository import db, execution_repository as execution, outbox_inbox_re
 from services.delivery.receipt_replay import RECEIPT_SCHEMA, replay_notification
 
 CONNECTOR_ACCOUNT = "00000000-0000-4000-8000-0000000000a1"  # 穩定合成 UUID
+OTHER_ACCOUNT = "00000000-0000-4000-8000-0000000000b2"
+SOURCE = {"connector_account_id": CONNECTOR_ACCOUNT, "environment": "MOCK", "producer": "notify-channel"}
 NOW = "2026-01-01T00:00:00+00:00"
 TABLES = ("execution_task", "execution_attempt", "execution_attempt_observation", "outbox_event",
           "inbox_event", "order_record", "refund", "completion_evidence")
@@ -25,7 +27,7 @@ def _counts(conn, tenant):
                 for t in TABLES}
 
 
-def _notification(conn, tenant, work, *, required=True, attempts=1, tamper=None):
+def _notification(conn, tenant, work, *, required=True, attempts=1, tamper=None, omit_dispatch=(), source=None):
     """正式交易結果 RESULT 後依序 DISPATCH；回傳 (notification_id, [attempt_id])。"""
     notification, task = str(uuid4()), str(uuid4())
     ids = [str(uuid4()) for _ in range(attempts)]
@@ -42,28 +44,34 @@ def _notification(conn, tenant, work, *, required=True, attempts=1, tamper=None)
             payload={"transaction_id": "booking-1", "voucher_ref": "voucher-1@v1", "required": required},
             occurred_at=NOW,
         )
+        seq = 1
         for no, attempt in enumerate(ids, start=1):
             execution.record_attempt(
                 conn, tenant_id=tenant, attempt_id=attempt, task_id=task, attempt_no=no,
                 attempt_kind="DISPATCH", fence_token=1, request_hash="a" * 64, started_at=NOW,
             )
+            if no in omit_dispatch:
+                continue  # 只落盤嘗試、不寫 DISPATCH outbox（關聯缺口）
+            seq += 1
             box.append_outbox_event(
                 conn, tenant_id=tenant, event_id=str(uuid4()), aggregate_type="notification",
-                aggregate_id=notification, sequence=no + 1, event_type="DISPATCH", schema_version="v1",
-                payload={"attempt_id": attempt, "task_id": task, **((tamper or {}) if no == attempts else {})},
+                aggregate_id=notification, sequence=seq, event_type="DISPATCH", schema_version="v1",
+                payload={"attempt_id": attempt, "task_id": task, **(SOURCE if source is None else source),
+                         **((tamper or {}) if no == attempts else {})},
                 occurred_at=NOW,
             )
     return notification, ids
 
 
-def _receipt(conn, tenant, notification, attempt, kind, source=None, **extra):
+def _receipt(conn, tenant, notification, attempt, kind, source=None, origin=None, **extra):
+    origin = {**SOURCE, **(origin or {})}
     payload = {"schema": RECEIPT_SCHEMA, "notification_id": notification, "attempt_id": attempt,
                "receipt_kind": kind, **extra}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     with db.tenant_transaction(conn, tenant):
         return box.record_inbound_event(
-            conn, tenant_id=tenant, event_id=str(uuid4()), connector_account_id=CONNECTOR_ACCOUNT,
-            environment="MOCK", producer="notify-channel", source_event_id=source or str(uuid4()),
+            conn, tenant_id=tenant, event_id=str(uuid4()), connector_account_id=origin["connector_account_id"],
+            environment=origin["environment"], producer=origin["producer"], source_event_id=source or str(uuid4()),
             raw_hash=digest, raw_payload=payload,
         )
 
@@ -241,3 +249,75 @@ def test_same_tenant_dispatch_referencing_other_notification_attempt_is_held(set
     result = _replay(conn, tenant, note_a)
     assert result.state.status == "UNKNOWN" and not result.state.requirement_met
     assert result.applied_receipts == ()
+
+
+def test_receipt_source_must_match_expected_attempt_source_field_by_field(setup):
+    conn, tenant, work = setup
+    prod = {"connector_account_id": CONNECTOR_ACCOUNT, "environment": "PRODUCTION", "producer": "producer-a"}
+    notification, (attempt,) = _notification(conn, tenant, work, source=prod)
+    good = _receipt(conn, tenant, notification, attempt, "ACCEPTED", origin=prod).row["id"]
+    result = _replay(conn, tenant, notification)
+    assert result.applied_receipts == (str(good),) and result.state.status == "ACCEPTED"
+    mismatches = (
+        {"connector_account_id": OTHER_ACCOUNT},
+        {"environment": "MOCK"},
+        {"environment": "SANDBOX"},
+        {"producer": "producer-b"},
+        {"connector_account_id": OTHER_ACCOUNT, "environment": "MOCK", "producer": "producer-b"},
+    )
+    bad = [str(_receipt(conn, tenant, notification, attempt, "DELIVERED", origin={**prod, **m}).row["id"])
+           for m in mismatches]
+    result = _replay(conn, tenant, notification)
+    assert set(bad) == set(result.unlinked)
+    assert result.state.status == "ACCEPTED" and not result.state.requirement_met
+    assert result.applied_receipts == (str(good),)
+    ok = _receipt(conn, tenant, notification, attempt, "DELIVERED", origin=prod).row["id"]
+    final = _replay(conn, tenant, notification)
+    assert final.state.status == "DELIVERED" and final.state.requirement_met
+    assert str(ok) in final.applied_receipts
+
+
+def test_null_receipt_source_and_missing_expected_source(setup):
+    conn, tenant, work = setup
+    notification, (attempt,) = _notification(conn, tenant, work)
+    payload = {"schema": RECEIPT_SCHEMA, "notification_id": notification, "attempt_id": attempt,
+               "receipt_kind": "DELIVERED"}
+    with db.tenant_transaction(conn, tenant):  # 缺 connector_account_id／environment（欄位允許 NULL）
+        nulled = box.record_inbound_event(
+            conn, tenant_id=tenant, event_id=str(uuid4()), connector_account_id=None, environment=None,
+            producer="notify-channel", source_event_id=str(uuid4()),
+            raw_hash=hashlib.sha256(json.dumps(payload).encode()).hexdigest(), raw_payload=payload,
+        ).row["id"]
+    result = _replay(conn, tenant, notification)
+    assert result.unlinked == (str(nulled),) and result.state.status == "UNKNOWN"
+    # DISPATCH 沒有載明預期來源：無從核對，拒絕重播而非猜測。
+    note2, _ = _notification(conn, tenant, work, source={"producer": ""})
+    with pytest.raises(ValueError, match="expected receipt source"):
+        _replay(conn, tenant, note2)
+
+
+def test_persisted_attempt_without_dispatch_outbox_is_not_resendable(setup):
+    conn, tenant, work = setup
+    notification, (attempt,) = _notification(conn, tenant, work, omit_dispatch=(1,))
+    _receipt(conn, tenant, notification, attempt, "DELIVERED")
+    with pytest.raises(ValueError, match="lacks dispatch outbox"):
+        _replay(conn, tenant, notification)
+    # 後續嘗試遺漏：第一筆有 DISPATCH，第二筆只在 execution_attempt。
+    note2, (first, second) = _notification(conn, tenant, work, attempts=2, omit_dispatch=(2,))
+    _receipt(conn, tenant, note2, first, "FAILED")
+    _receipt(conn, tenant, note2, second, "DELIVERED")
+    with pytest.raises(ValueError, match="lacks dispatch outbox"):
+        _replay(conn, tenant, note2)
+
+
+def test_notification_never_sent_still_pending_send(setup):
+    conn, tenant, work = setup
+    notification = str(uuid4())
+    with db.tenant_transaction(conn, tenant):  # 只有 RESULT，確實沒有任何嘗試
+        box.append_outbox_event(
+            conn, tenant_id=tenant, event_id=str(uuid4()), aggregate_type="notification",
+            aggregate_id=notification, sequence=1, event_type="RESULT", schema_version="v1",
+            payload={"transaction_id": "t", "voucher_ref": "v@1", "required": True}, occurred_at=NOW,
+        )
+    result = _replay(conn, tenant, notification)
+    assert result.state.status == "PENDING" and result.state.next_action == "SEND_NOTIFICATION"
