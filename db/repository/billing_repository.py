@@ -83,6 +83,12 @@ def create_contract_version(
     return _row(_CONTRACT_COLUMNS, row)
 
 
+def _require_integer(field: str, value: object) -> None:
+    # Validate before replay comparisons or negation, since True == 1 == 1.0.
+    if type(value) is not int:
+        raise ValueError(f"{field} must be an integer")
+
+
 def record_business_fee(
     conn: psycopg.Connection, *, tenant_id: str, fee_id: str, contract_version_id: str,
     business_key: str, request_hash: str, usage_kind: str, usage_quantity: int,
@@ -90,10 +96,8 @@ def record_business_fee(
     occurred_at: str, evidence: dict[str, Any],
 ) -> dict[str, Any]:
     """Record a contract-versioned fee once per stable business operation."""
-    # Validate before replay compares values, since True == 1 and False == 0.
-    for field, value in (("usage_quantity", usage_quantity), ("amount_minor_units", amount_minor_units)):
-        if type(value) is not int:
-            raise ValueError(f"{field} must be an integer")
+    _require_integer("usage_quantity", usage_quantity)
+    _require_integer("amount_minor_units", amount_minor_units)
 
     # Use PostgreSQL's UUID identity for both advisory locks and replay comparisons.
     tenant_id, contract_version_id = conn.execute(
@@ -172,6 +176,7 @@ def record_settlement_entry(
     basis: dict[str, Any], occurred_at: str,
 ) -> dict[str, Any]:
     """Append original GMV/revenue/commission/payable rows, never a reversal."""
+    _require_integer("amount_minor_units", amount_minor_units)
     if amount_minor_units <= 0:
         raise ValueError("original settlement entries must be positive; use record_settlement_reversal")
     tenant_id, order_id, contract_version_id = conn.execute(
@@ -221,6 +226,9 @@ def record_settlement_reversal(
     The source entry is locked and the sum of prior reversals is checked, so
     duplicate refund delivery cannot over-reverse a commission or revenue row.
     """
+    _require_integer("amount_minor_units", amount_minor_units)
+    if amount_minor_units <= 0:
+        raise ValueError("reversal amount must be positive before its ledger sign is applied")
     # Use PostgreSQL's UUID identity for both advisory locks and replay comparisons.
     tenant_id, original_entry_id, refund_id = conn.execute(
         "SELECT %s::uuid::text, %s::uuid::text, %s::uuid::text",
@@ -239,8 +247,6 @@ def record_settlement_reversal(
                 or result["amount_minor_units"] != -amount_minor_units or not basis_matches):
             raise IdempotencyConflict("settlement reversal key was replayed with different content")
         return result
-    if amount_minor_units <= 0:
-        raise ValueError("reversal amount must be positive before its ledger sign is applied")
     refund = conn.execute(
         "SELECT p.order_id,p.currency,r.state FROM refund r JOIN payment p ON (p.tenant_id=r.tenant_id AND p.id=r.payment_id) "
         "WHERE r.tenant_id=%s AND r.id=%s",
