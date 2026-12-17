@@ -241,10 +241,14 @@ def record_settlement_reversal(
                 or result["basis"] != basis):
             raise IdempotencyConflict("refund reversal is already bound to different settlement content")
         return result
-    reversed_so_far = conn.execute(
-        "SELECT COALESCE(-SUM(amount_minor_units), 0) FROM settlement_entry "
-        "WHERE tenant_id=%s AND reversal_of=%s", (tenant_id, original_entry_id),
-    ).fetchone()[0]
+    # 排他截止快照只要看得到沖回，就必須也看得到不可變的原列。
+    precedes_original, reversed_so_far = conn.execute(
+        "SELECT %s::timestamptz < %s::timestamptz, COALESCE(-SUM(amount_minor_units), 0) "
+        "FROM settlement_entry WHERE tenant_id=%s AND reversal_of=%s",
+        (occurred_at, source["occurred_at"], tenant_id, original_entry_id),
+    ).fetchone()
+    if precedes_original:
+        raise RepositoryError("settlement reversal precedes original settlement entry")
     if reversed_so_far + amount_minor_units > source["amount_minor_units"]:
         raise RepositoryError("settlement reversal would exceed the original entry amount")
     row = conn.execute(
