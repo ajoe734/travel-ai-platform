@@ -114,6 +114,8 @@ class InsightService:
             binding = _binding(conn, tenant_id, proposal_id, revision)
             if binding["status"] not in ("DISCUSSING", "VALIDATED", "APPROVED"):
                 raise InsightError("PROPOSAL_STATE_INVALID")
+            if binding["status"] == "APPROVED" and decision["decision"] == "DEFER":
+                raise InsightError("PROPOSAL_STATE_INVALID")
             body = {**binding, **decision, "schema": "improvement-window-v1"}
             previous = _event(conn, binding, "decision")
             if previous and previous != body:
@@ -307,6 +309,10 @@ class InsightService:
                     or proposal["tenant_id"] != tenant_id or not service_id or not channels):
                 raise InsightError("DRAFT_SCOPE_MISMATCH")
             ctx.require("MANAGER", "OPERATOR")
+            binding = _binding(conn, tenant_id, proposal_id, expected_revision)
+            decision = _event(conn, binding, "decision")
+            if decision and decision["decision"] == "DEFER":
+                raise InsightError("PROPOSAL_DEFERRED")
             content["publication_sources"] = capture_sources(
                 ctx, service_id=service_id, work_id=proposal["work_id"], channels=channels)
             approved = repo.update_proposal_status(
