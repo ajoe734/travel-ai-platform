@@ -1,0 +1,112 @@
+"""在正式 0014、組織與來源 schema、app_role 上測試跨交易恢復。"""
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import psycopg
+import pytest
+
+from connectors.mocks.account import MockAccount
+from connectors.mocks.pms_nightly import PmsNightlyMock
+from connectors.types import AuthorizationState
+from db.seeds import full_v1 as seed
+from services.data_governance.access import withdraw
+from services.onboarding.progress import Milestone, ReadState, Scope, Source
+from services.onboarding.service import Onboarding
+from services.source_context.model import Fact
+from services.source_context.service import record
+from tests.db.full_v1_source_context.test_context import install, stores, permit
+
+
+@pytest.fixture(scope="module", autouse=True)
+def schema(install, admin_database_url):
+    folder = Path(__file__).resolve().parents[3] / "services/onboarding"
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        for filename in ("install.sql", "uninstall.sql", "install.sql"):
+            admin.execute((folder / filename).read_text())
+
+
+def publish(ctx, store, service, predicate, value, kind):
+    key = str(uuid4())
+    now = datetime.now(timezone.utc)
+    src = dict(seed.source(store), purpose="guest_terms", external_ref=service,
+               observed_at=(now - timedelta(seconds=5)).isoformat())
+    fact = Fact(service, "OTA", predicate, value, value, now-timedelta(days=1), now+timedelta(days=1))
+    record(ctx, src, source_id=key, expected_revision=0, fragment_ref="line:1",
+           confirmed=True, kind=kind, facts=[fact])
+    permit(ctx, key)
+    return key
+
+
+def test_document_only_and_supplier_references(stores):
+    session, a, b = stores
+    service = Onboarding({})
+    north = session.switch(a["store"])
+    with session.command(north) as ctx:
+        assert service.resume(ctx, "OTA")["state"] == "EMPTY"
+        service.change(ctx, "OTA", 0, "START", services=["lodging"], work=["faq", "room_availability"])
+        web = publish(ctx, a, "same", "description", "近車站", "WEB")
+        publish(ctx, a, "same", "breakfast", "含早", "DOCUMENT")
+        view = service.resume(ctx, "OTA")
+        assert not view["missing"] and {r["value"] for r in view["answers"]} == {"近車站", "含早"}
+        assert "NO_SOURCE" in view["operations"]["availability.read"]["gaps"]
+        withdraw(ctx, web, "guest_terms", revision=1, reason="過期")
+        assert [r["value"] for r in service.resume(ctx, "OTA")["answers"]] == ["含早"]
+    with session.command(session.switch(b["store"])) as ctx:
+        assert service.resume(ctx, "OTA")["revision"] == 0
+        service.change(ctx, "OTA", 0, "START", services=["agency"], work=["faq"])
+        for name, provider in (("same", "甲"), ("tour-2", "乙")):
+            publish(ctx, b, name, "fulfiller", provider, "TABLE")
+        view = service.resume(ctx, "OTA")
+        assert {(r["sources"][0]["external_ref"], r["value"]) for r in view["answers"]} == {
+            ("same", "甲"), ("tour-2", "乙")}
+        with pytest.raises(PermissionError):
+            service.change(ctx, "OTA", 1, "SOURCE", source=Source(
+                Scope(ctx.tenant, ctx.tenant), a["account"], "1", "2026-01-01T00:00:00Z",
+                "OTA", ReadState.READ, operations=("booking",)))
+    with pytest.raises(PermissionError), session.command(north):
+        pass
+
+
+def test_restore_rehearse_selectively_enable_pause(stores):
+    session, a, _ = stores
+    scope = session.switch(a["store"])
+    at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    account = MockAccount(a["store"], a["account"], at.isoformat())
+    pms = PmsNightlyMock({}, account=account)
+    service = Onboarding({account.account_id: pms})
+    operation = "availability.read"
+    with session.command(scope) as ctx:
+        service.change(ctx, "OTA", 0, "START", services=["lodging"], work=["room_availability", "booking"])
+        source = Source(Scope(ctx.tenant, ctx.tenant), account.account_id, "v1", at.isoformat(),
+                        "OTA", ReadState.READ, operations=("room_availability", "booking"))
+        service.change(ctx, "OTA", 1, "SOURCE", source=source)
+        service.change(ctx, "OTA", 2, "POLICY", operation=operation,
+                       expires_at=(at + timedelta(days=1)).isoformat())
+    for revision, stage in enumerate(Milestone, 3):
+        with session.command(scope) as ctx:
+            view = service.resume(ctx, "OTA")
+            assert view["milestone"] == stage and view["ready"] == [operation]
+            if stage != Milestone.REHEARSAL:
+                service.change(ctx, "OTA", revision, "ADVANCE")
+    with session.command(scope) as ctx:
+        result = service.change(ctx, "OTA", 7, "REHEARSE", operation=operation, input_ref="demo")
+        assert result["detail"]["expected"] == "SIMULATED_READ"
+        assert not service.resume(ctx, "OTA")["available"]
+        with pytest.raises(ValueError):
+            service.change(ctx, "OTA", 7, "ENABLE", operation=operation)
+        with pytest.raises(PermissionError):
+            service.change(ctx, "OTA", 8, "ENABLE", operation="booking.create")
+        service.change(ctx, "OTA", 8, "ENABLE", operation=operation)
+    with session.command(scope) as ctx:
+        assert service.resume(ctx, "OTA")["available"] == [operation]
+        pms.configure(operation, authorization=AuthorizationState.REVOKED)
+        assert not service.resume(ctx, "OTA")["available"]
+        service.change(ctx, "OTA", 9, "PAUSE", operation=operation)
+        pms.configure(operation, authorization=AuthorizationState.ACTIVE)
+        assert service.resume(ctx, "OTA")["operations"][operation]["state"] == "PAUSED"
+        service.change(ctx, "OTA", 10, "WITHDRAW", operation=operation)
+        assert not service.resume(ctx, "OTA")["ready"]
+        assert ctx.conn.execute("""SELECT action FROM onboarding_revision
+            WHERE tenant_id=%s AND revision IN (8,9) ORDER BY revision""",
+            (ctx.tenant,)).fetchall() == [("REHEARSE",), ("ENABLE",)]
