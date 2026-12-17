@@ -87,13 +87,18 @@ def observe_publication(conn: Any, *, tenant_id: str, publication_id: str, expec
                         status: str, submitted_version: int | None = None, observed_version: int | None = None,
                         external_reference: str | None = None, reconciliation_token: str | None = None,
                         observed_at: str | None = None, failure_reason: str | None = None) -> dict[str, Any] | None:
-    row=conn.execute("""UPDATE channel_publication SET status=%s,
+    row = conn.execute("""UPDATE channel_publication SET status=%s,
       submitted_version=COALESCE(%s,submitted_version), observed_version=COALESCE(%s,observed_version),
-      external_reference=COALESCE(%s,external_reference), reconciliation_token=COALESCE(%s,reconciliation_token),
-      observed_at=COALESCE(%s,observed_at), failure_reason=COALESCE(%s,failure_reason), revision=revision+1
-      WHERE tenant_id=%s AND id=%s AND revision=%s RETURNING """+", ".join(_PUBLICATION_COLUMNS),
-      (status,submitted_version,observed_version,external_reference,reconciliation_token,observed_at,failure_reason,tenant_id,publication_id,expected_revision)).fetchone()
-    return row_as_dict(_PUBLICATION_COLUMNS,row) if row else None
+      external_reference=COALESCE(%s,external_reference),
+      reconciliation_token=COALESCE(NULLIF(%s, ''), reconciliation_token, %s),
+      observed_at=COALESCE(%s,observed_at),
+      failure_reason=CASE WHEN %s IN ('LIVE','PENDING') THEN NULL ELSE COALESCE(%s,failure_reason) END,
+      revision=revision+1
+      WHERE tenant_id=%s AND id=%s AND revision=%s RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
+      (status, submitted_version, observed_version, external_reference, reconciliation_token,
+       reconciliation_token, observed_at, status, failure_reason,
+       tenant_id, publication_id, expected_revision)).fetchone()
+    return row_as_dict(_PUBLICATION_COLUMNS, row) if row else None
 
 def claim_publication_dispatch(conn: Any, *, tenant_id: str, publication_id: str,
                                expected_revision: int) -> dict[str, Any] | None:
@@ -109,13 +114,33 @@ def claim_publication_dispatch(conn: Any, *, tenant_id: str, publication_id: str
       (tenant_id, publication_id, expected_revision)).fetchone()
     return row_as_dict(_PUBLICATION_COLUMNS, row) if row else None
 
-def claim_publication_reconciliation(conn: Any, *, tenant_id: str, publication_id: str,
-                                     expected_revision: int) -> dict[str, Any] | None:
-    """CAS-reserve one PENDING/UNKNOWN readback without changing its meaning."""
-    row = conn.execute("""UPDATE channel_publication SET revision=revision+1
-      WHERE tenant_id=%s AND id=%s AND revision=%s AND status IN ('PENDING','UNKNOWN')
-      RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
-      (tenant_id, publication_id, expected_revision)).fetchone()
+def claim_publication_reconciliation(
+    conn: Any,
+    *,
+    tenant_id: str,
+    publication_id: str,
+    expected_revision: int,
+    dispatch_stale_before: str | None = None,
+) -> dict[str, Any] | None:
+    """CAS-reserve one PENDING/UNKNOWN row, or an expired DISPATCHING row."""
+    if dispatch_stale_before is None:
+        row = conn.execute("""UPDATE channel_publication SET revision=revision+1
+          WHERE tenant_id=%s AND id=%s AND revision=%s AND status IN ('PENDING','UNKNOWN')
+          RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
+          (tenant_id, publication_id, expected_revision)).fetchone()
+    else:
+        row = conn.execute("""UPDATE channel_publication SET revision=revision+1
+          WHERE tenant_id=%s AND id=%s AND revision=%s AND (
+            status IN ('PENDING','UNKNOWN')
+            OR (
+              status='DISPATCHING'
+              AND %s::timestamptz <= clock_timestamp()
+              AND updated_at <= %s::timestamptz
+            )
+          )
+          RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
+          (tenant_id, publication_id, expected_revision,
+           dispatch_stale_before, dispatch_stale_before)).fetchone()
     return row_as_dict(_PUBLICATION_COLUMNS, row) if row else None
 
 def has_newer_live_publication(conn: Any, *, tenant_id: str, publication_id: str) -> bool:
