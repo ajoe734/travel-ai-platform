@@ -37,6 +37,11 @@ class DispatchIntent:
     expected_revision: int
 
 
+def _capability_reason(descriptor):
+    return (f"CAPABILITY_UNAVAILABLE:{descriptor.support.value}:{descriptor.authorization_state.value}:"
+            f"{descriptor.merchant_consent.value}:{descriptor.operational_availability.value}")
+
+
 def _structured_diff(base: dict[str, Any] | None, current: dict[str, Any]) -> dict[str, Any]:
     """Small, stable audit diff; the immutable full content remains authoritative."""
     base = base or {}
@@ -100,6 +105,33 @@ def _assert_approval_integrity(conn: Any, *, tenant_id: str, approval_id: str, n
 @dataclass
 class PublicationService:
     context: Any = None
+
+    def channel_handoff(self, conn, *, tenant_id: str, publication_id: str) -> dict[str, Any]:
+        """Rebuild one channel view without dispatching or changing its durable status."""
+        from .channel_handoff import READ_ONLY, describe
+
+        ctx = self.context
+        if ctx is None or ctx.tenant != tenant_id or ctx.conn is not conn:
+            raise PublicationError("PUBLICATION_SCOPE_MISMATCH")
+        ctx.require("MANAGER", "OPERATOR")
+        row = publications.get_publication_service_version(conn, tenant_id=tenant_id,
+                                                            publication_id=publication_id)
+        if not row or row["tenant_id"] != tenant_id or row["id"] != publication_id:
+            raise PublicationError("PUBLICATION_NOT_FOUND")
+        access = publications.get_channel_access(conn, tenant_id=tenant_id, channel=row["channel"],
+            connector_account_id=row["connector_account_id"], environment=row["environment"])
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        if row["status"] == "BLOCKED" and row["failure_reason"] == READ_ONLY:
+            try:
+                _assert_approval_integrity(conn, tenant_id=tenant_id, approval_id=row["approval_id"],
+                    now=now.isoformat(), service_id=row["service_id"], version=row["desired_version"],
+                    content=row["content"], base_version=row["base_version"], channel=row["channel"],
+                    account=row["connector_account_id"])
+            except PublicationError as exc:
+                row = dict(row, failure_reason=str(exc))
+            if publications.has_newer_live_publication(conn, tenant_id=tenant_id, publication_id=publication_id):
+                row = dict(row, failure_reason="NEWER_VERSION_LIVE")
+        return describe(ctx, row, access, now)
 
     def approved_sources(self, conn, *, tenant_id, approval_id, service_id, proposal):
         """Only reuse the original approved references. Never refresh a stale draft."""
@@ -180,10 +212,13 @@ class PublicationService:
             descriptor = connector.describe_capability("publication.update") if connector else None
             if access is None or not access["publication_enabled"] or (descriptor is not None and not descriptor.is_callable()):
                 reason = (access or {}).get("reason") or "CHANNEL_PUBLICATION_ACCESS_UNAVAILABLE"
-                if descriptor is not None and not descriptor.is_callable():
-                    reason = f"CAPABILITY_UNAVAILABLE:{descriptor.support.value}:{descriptor.authorization_state.value}:{descriptor.merchant_consent.value}:{descriptor.operational_availability.value}"
+                if access and access["publication_enabled"] and descriptor is not None and not descriptor.is_callable():
+                    reason = _capability_reason(descriptor)
                 row = publications.observe_publication(conn, tenant_id=tenant_id, publication_id=publication_id,
                     expected_revision=publication["revision"], status="BLOCKED", failure_reason=reason)
+                if row and self.context is not None and descriptor is not None and not descriptor.is_callable():
+                    row = dict(row, handoff=self.channel_handoff(conn, tenant_id=tenant_id,
+                                                                publication_id=publication_id))
                 blocked.append(row or publication)
                 continue
             version_row = publications.get_service_version(conn, tenant_id=tenant_id, service_version_id=service_version_id)
@@ -225,7 +260,8 @@ class PublicationService:
             connector.ensure_capability("publication.update", SideEffect.WRITE)
         except (PublicationError, CapabilityUnavailableError) as exc:
             row = publications.observe_publication(conn, tenant_id=tenant_id, publication_id=intent.publication_id,
-                expected_revision=intent.expected_revision, status="BLOCKED", failure_reason=str(exc))
+                expected_revision=intent.expected_revision, status="BLOCKED",
+                failure_reason=_capability_reason(exc.descriptor) if isinstance(exc, CapabilityUnavailableError) else str(exc))
             if row is None:
                 raise PublicationError("PUBLICATION_VERSION_CONFLICT")
             return None
@@ -261,7 +297,7 @@ class PublicationService:
                           side_effect_disposition=SideEffectDisposition.NOT_APPLIED,
                           evidence_refs=(), observed_at=now)
         except CapabilityUnavailableError as exc:
-            return Failed(code="CAPABILITY_UNAVAILABLE", message=str(exc), retryable=False,
+            return Failed(code="CAPABILITY_UNAVAILABLE", message=_capability_reason(exc.descriptor), retryable=False,
                 side_effect_disposition=SideEffectDisposition.NOT_APPLIED,
                 evidence_refs=(), observed_at=now)
         return connector.submit_publication(tenant_id, intent.business_key, intent.channel, str(intent.service_version), now,
