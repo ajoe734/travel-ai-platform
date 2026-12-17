@@ -18,9 +18,13 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 import pytest
 
-from db.repository import db, execution_repository, publication_repository
+from connectors.idempotency import request_hash
+from db.repository import db, execution_repository, fulfillment_repository, publication_repository
 from scripts.full_v1_recovery import (
+    BOOKING_SOURCE_ACCOUNT,
+    PRODUCT_ID,
     ProviderCallRecorder,
+    SESSION_ID,
     SOURCE_MARKER,
     StepRecorder,
     StartupError,
@@ -302,9 +306,16 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
 
     report = _launch(env, 0)
     assert report["processes"]["source"] != report["processes"]["reconciliation"]
+    booking_calls = [c for c in report["provider_call_log"] if c["domain"] == "booking"]
+    booking_counts = {
+        phase: {kind: sum(c["phase"] == phase and c["kind"] == kind for c in booking_calls)
+                for kind in ("READ", "WRITE")}
+        for phase in ("pre_backup", "restart_first_check", "replay_1", "replay_2")
+    }
     # hosted pytest 預設擷取 stdout，僅公開去識別化步驟與耗時。
     with capsys.disabled():
         print(json.dumps({
+            "booking_calls": booking_counts, "tenant_counts": report["tenant_counts"],
             "processes": report["processes"], "summary": report["summary"],
             "steps": [{k: row[k] for k in ("step", "status", "elapsed_ms")} for row in report["steps"]],
         }), flush=True)
@@ -369,6 +380,10 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
     assert ops_report["notification"]["final_status"] == "DONE"
     assert ops_report["notification"]["external_write_count"] == 1
 
+    assert [(c["phase"], c["capability"], c["business_key"]) for c in booking_calls] == [
+        ("pre_backup", "booking.create", report["business_keys"]["tenant_a"]["booking"]),
+        ("restart_first_check", "booking.lookup", report["business_keys"]["tenant_a"]["booking"]),
+    ]
     calls = report["provider_call_log"]
     for phase in ("restart_first_check", "replay_1", "replay_2"):
         assert not [c for c in calls if c["phase"] == phase and c["kind"] == "WRITE"]
@@ -409,6 +424,22 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
                 business_key=report["business_keys"]["tenant_a"]["booking"],
             )
             assert booking_task["status"] == "DONE"
+            snapshot = booking_task["request_snapshot"]
+            assert booking_task["business_key"] == "booking.create:" + snapshot["quote_id"]
+            assert booking_task["request_hash"] == request_hash(snapshot)
+            assert (snapshot["session_id"], snapshot["party_size"]) == (SESSION_ID, 2)
+            quote = fulfillment_repository.get_quote_snapshot(
+                app_conn, tenant_id=tenant_a, quote_id=snapshot["quote_id"],
+            )
+            content = quote["content"]
+            assert snapshot["quote_hash"] == quote["content_hash"] == request_hash(content)
+            assert content["product_id"] == PRODUCT_ID
+            assert content["inventory_source"]["external_ref"] == SESSION_ID
+            assert content["inventory_source"]["account"] == {"tenant_id": tenant_a, "id": BOOKING_SOURCE_ACCOUNT}
+            assert content["price_source"]["account"]["tenant_id"] == tenant_a
+            assert snapshot["total_amount_minor_units"] == content["total_amount_minor_units"] == "2000"
+            assert content["currency"] == "TWD"
+            assert all(c["tenant_id"] == tenant_a for c in booking_calls)
             assert execution_repository.next_attempt_no(app_conn, tenant_id=tenant_a, task_id=booking_task["id"]) == 3
             refund_unknown_task = execution_repository.get_execution_task_by_business_key(
                 app_conn,
@@ -462,6 +493,9 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
             assert app_conn.execute("SELECT count(*) FROM refund WHERE tenant_id = %s", (tenant_b,)).fetchone() == (0,)
 
         with db.tenant_transaction(app_conn, tenant_b):
+            assert fulfillment_repository.get_quote_snapshot(
+                app_conn, tenant_id=tenant_a, quote_id=snapshot["quote_id"],
+            ) is None
             assert app_conn.execute(
                 "SELECT business_key, state, amount_minor_units FROM refund WHERE tenant_id = %s",
                 (tenant_b,),
@@ -476,6 +510,16 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
 
     # 來源資料庫在備份與重啟演練後仍保持原始 UNKNOWN/PENDING 狀態，未受目標重啟查核改動
     with psycopg.connect(**cfg["source_admin"]) as source_admin:
+        source_task = execution_repository.get_execution_task_by_business_key(
+            source_admin, tenant_id=tenant_a, operation="booking.create", business_key=booking_task["business_key"],
+        )
+        assert source_task["id"] == booking_task["id"]
+        assert source_task["request_snapshot"] == snapshot
+        assert fulfillment_repository.get_quote_snapshot(
+            source_admin, tenant_id=tenant_a, quote_id=snapshot["quote_id"],
+        ) == quote
+        with capsys.disabled():
+            print(json.dumps({"booking_snapshot": snapshot, "product_id": content["product_id"]}), flush=True)
         source_tasks = dict(
             source_admin.execute(
                 "SELECT operation, status FROM execution_task WHERE tenant_id = %s",
