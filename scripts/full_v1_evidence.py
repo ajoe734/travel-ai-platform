@@ -31,6 +31,7 @@ RESULT = re.compile(
 )
 PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+CHECKOUT_GROUP = re.compile(r"^##\[group\]Run actions/checkout\b")
 CHECKOUT_CMD = re.compile(r"^\[command\].*\bgit log -1 --format='?%H'?$")
 FULL_SHA = re.compile(r"'?([0-9a-f]{40})'?")
 RAW_SUFFIXES = (".log", ".txt")
@@ -70,18 +71,36 @@ def read_matrix(path=MATRIX, index=INDEX):
 
 
 def parse_ci_log(text):
-    """解析 GitHub Actions 原始紀錄：去時間前綴與 ANSI，取 checkout 的完整 %H。
+    """解析 GitHub Actions 原始紀錄：去時間前綴與 ANSI，取 checkout 群組內的完整 %H。
 
-    回傳 (去前綴文字, 依序出現的檢出 SHA)。不從 HEAD 短版或檔名推定版本。"""
+    只認 `##[group]Run actions/checkout` 到 `##[endgroup]` 之間的 git log 輸出；
+    群組外的 git log 不算。有檢出時，回傳的文字只含最後一次檢出群組之後的行，
+    先於檢出的結果不可認列。回傳 (文字, 依序出現的檢出 SHA)。"""
     lines = [ANSI.sub("", PREFIX.sub("", line, count=1)).rstrip("\r")
              for line in text.splitlines()]
     checkouts = []
-    for number, line in enumerate(lines):
-        if CHECKOUT_CMD.fullmatch(line.strip()):
-            following = next((x.strip() for x in lines[number + 1:] if x.strip()), "")
-            found = FULL_SHA.fullmatch(following)
-            checkouts.append(found[1] if found else None)
-    return "\n".join(lines), checkouts
+    last_end = None
+    number = 0
+    while number < len(lines):
+        if not CHECKOUT_GROUP.match(lines[number].strip()):
+            number += 1
+            continue
+        end = next((i for i in range(number + 1, len(lines))
+                    if lines[i].strip().startswith("##[endgroup]")), None)
+        if end is None:
+            number += 1  # 群組未結束，視為無法核實
+            continue
+        block = [x.strip() for x in lines[number + 1:end]]
+        for pos, line in enumerate(block):
+            if CHECKOUT_CMD.fullmatch(line):
+                following = next((x for x in block[pos + 1:] if x), "")
+                found = FULL_SHA.fullmatch(following)
+                checkouts.append(found[1] if found else None)
+        last_end = end
+        number = end + 1
+    if last_end is None:
+        return "\n".join(lines), checkouts
+    return "\n".join(lines[last_end + 1:]), checkouts
 
 
 def read_raw_receipt(path, binding):
@@ -117,7 +136,7 @@ def read_receipt(path, sha, binding=None):
     return data, results
 
 
-def check_row(row, spec, sha, directory, cache):
+def check_row(row, spec, sha, directory, cache, bindings=None):
     status = row.get("status")
     if status not in STATUSES:
         return "not_run", ["invalid_status"]
@@ -147,10 +166,11 @@ def check_row(row, spec, sha, directory, cache):
             if missing:
                 return "not_run", missing
             binding = {f: str(v).strip() for f, v in binding.items()}
-        key = (path, tuple(binding.values()) if binding else None)
-        if key not in cache:
-            cache[key] = read_receipt(path, sha, binding)
-        receipt, results = cache[key]
+            if bindings is not None and len(bindings.get(path, ())) > 1:
+                return "not_run", ["conflicting_receipt_binding"]
+        if path not in cache:
+            cache[path] = read_receipt(path, sha, binding)
+        receipt, results = cache[path]
     except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError):
         return "not_run", ["unreadable_receipt"]
     except ValueError as exc:
@@ -159,6 +179,9 @@ def check_row(row, spec, sha, directory, cache):
     for field in ("environment", "data_source", "entry"):
         if field in receipt and receipt[field] != row[field]:
             return "not_run", [f"{field}_mismatch"]
+    if "raw_sha256" in receipt:
+        cache.setdefault("trace", {}).setdefault(path, []).append(
+            {"id": row["id"], "case": row["case"]})
     outcomes = results.get(row["case"], [])
     if len(outcomes) != 1:
         return "not_run", ["ambiguous_result" if outcomes else "missing_result"]
@@ -202,27 +225,37 @@ def audit(rows, sha, directory, matrix):
         if present(row.get("case")) and row.get("status") in ("passed", "failed", "skipped"):
             cases[row["case"]] += 1
 
+    directory = directory.resolve()
     cache = {}
+    bindings = defaultdict(set)
+    for claims in grouped.values():
+        for row in claims:
+            if row.get("status") in ("passed", "failed", "skipped") and present(row.get("receipt")):
+                rpath = (directory / row["receipt"]).resolve()
+                if rpath.suffix.lower() in RAW_SUFFIXES:
+                    bound = tuple(str(row.get(f) or "").strip() for f in RAW_FIELDS)
+                    if all(bound) and bound[1].isdigit():
+                        bindings[rpath].add(bound)
     counts = dict.fromkeys(STATUSES, 0)
     gaps = []
-    directory = directory.resolve()
     for key, spec in matrix.items():
         claims = grouped[key]
         if len(claims) != 1:
             status, issues = "not_run", ["duplicate_id" if claims else "missing_id"]
         else:
             row = claims[0]
-            status, issues = check_row(row, spec, sha, directory, cache)
+            status, issues = check_row(row, spec, sha, directory, cache, bindings)
             if present(row.get("case")) and cases[row["case"]] > 1:
                 status = "not_run"
                 issues.append("duplicate_case")
         counts[status] += 1
         if issues:
             gaps.append({"id": key, **spec, "status": status, "issues": issues})
+    trace = cache.get("trace", {})
     receipts = [{k: v[0][k] for k in ("candidate_sha", "run_id", "run_attempt", "job",
                                       "raw_sha256", "checkout_count") if k in v[0]}
-                | {"receipt": str(k[0].relative_to(directory))}
-                for k, v in cache.items() if "raw_sha256" in v[0]]
+                | {"receipt": str(k.relative_to(directory)), "cases": trace.get(k, [])}
+                for k, v in cache.items() if isinstance(k, Path) and "raw_sha256" in v[0]]
     return {"candidate_sha": sha, "complete": not errors and not gaps,
             "counts": counts, "gaps": gaps, "errors": errors, "raw_receipts": receipts}
 

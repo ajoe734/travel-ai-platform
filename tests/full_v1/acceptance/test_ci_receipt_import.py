@@ -14,6 +14,7 @@ finally:
 
 CANDIDATE = "757d54da36fa25764064f15d7c8de757fdc9f731"
 MERGE = "fd0450e26e71e9b98255d8b5cdd875ca092bcf66"
+JOBS = {CANDIDATE: "154315247571", MERGE: "154315282301"}  # #50 job
 CASES = ["tests/test_flow.py::test_a", "tests/test_flow.py::test_b[x]"]
 T = "2026-12-17T10:00:{:02}.1234567Z "
 
@@ -46,7 +47,7 @@ def rows_for(sha, receipt="job.log", binding=True):
         row["case"] = case
     if binding:
         for row in rows[:2]:
-            row.update(run_id="154315247571", run_attempt=1, job="acceptance")
+            row.update(run_id=JOBS.get(sha, "154315247571"), run_attempt=1, job="acceptance")
     return rows
 
 
@@ -72,7 +73,7 @@ def test_both_checkouts_bind_and_preserve_raw(tmp_path, sha):
     assert "V1-AT-001" not in got and "V1-AT-002" not in got
     raw = report["raw_receipts"][0]
     assert (raw["candidate_sha"], raw["run_id"], raw["run_attempt"], raw["job"]) == (
-        sha, "154315247571", "1", "acceptance")
+        sha, JOBS[sha], "1", "acceptance")
     assert raw["raw_sha256"] == hashlib.sha256(before).hexdigest()
     assert (tmp_path / "job.log").read_bytes() == before
 
@@ -116,12 +117,47 @@ def test_binding_required(tmp_path, field, value, issue):
 
 
 def test_attempts_are_distinct_receipts(tmp_path):
-    write_log(tmp_path, log_text(CANDIDATE))
-    rows = rows_for(CANDIDATE)
-    rows[1]["run_attempt"] = 2
+    write_log(tmp_path, log_text(CANDIDATE), "a1.log")
+    write_log(tmp_path, log_text(CANDIDATE), "a2.log")
+    rows = rows_for(CANDIDATE, "a1.log")
+    rows[1].update(receipt="a2.log", run_attempt=2)
     report = audit(tmp_path, rows)
     assert report["counts"]["passed"] == 2
-    assert sorted(r["run_attempt"] for r in report["raw_receipts"]) == ["1", "2"]
+    got = sorted((r["receipt"], r["run_attempt"], [c["id"] for c in r["cases"]])
+                 for r in report["raw_receipts"])
+    assert got == [("a1.log", "1", ["V1-AT-001"]), ("a2.log", "2", ["V1-AT-002"])]
+    assert report["raw_receipts"][0]["cases"][0]["case"] == CASES[0]
+
+
+def test_same_log_with_contradicting_binding_rejected(tmp_path):
+    write_log(tmp_path, log_text(CANDIDATE))
+    old = audit(tmp_path, rows_for(CANDIDATE))
+    assert old["counts"]["passed"] == 2  # 一致綁定仍認列
+    rows = rows_for(CANDIDATE)
+    rows[1].update(run_id="other", run_attempt=2, job="other")
+    report = audit(tmp_path, rows)
+    assert report["counts"]["passed"] == 0 and report["raw_receipts"] == []
+    got = issues(report)
+    assert got["V1-AT-001"] == got["V1-AT-002"] == ["conflicting_receipt_binding"]
+
+
+def test_checkout_must_be_group_and_precede_results(tmp_path):
+    base = log_text(CANDIDATE).splitlines()
+    # 去掉 checkout 群組，只剩一般 git log
+    plain = base[:1] + base[2:4] + base[5:]
+    write_log(tmp_path, "\n".join(plain) + "\n")
+    report = audit(tmp_path, rows_for(CANDIDATE))
+    assert report["counts"]["passed"] == 0
+    assert issues(report)["V1-AT-001"] == ["missing_checkout_sha"]
+    # 測完才 checkout
+    late = base[:1] + base[5:] + base[1:5]
+    write_log(tmp_path, "\n".join(late) + "\n")
+    report = audit(tmp_path, rows_for(CANDIDATE))
+    assert report["counts"]["passed"] == 0
+    assert issues(report)["V1-AT-001"] == ["missing_log"]
+    # 合法格式回歸
+    write_log(tmp_path, "\n".join(base) + "\n")
+    assert audit(tmp_path, rows_for(CANDIDATE))["counts"]["passed"] == 2
 
 
 def test_failed_skipped_and_duplicate_results_kept(tmp_path):
