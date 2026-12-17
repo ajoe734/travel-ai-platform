@@ -6,7 +6,7 @@ import pytest
 
 from services.conversations.handoff import AiOutput, HandoffEvent, HandoffState, apply_event
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject, VerifiedLink
-from services.conversations.outbound import OrderTerms, prepare_reply
+from services.conversations.outbound import OrderTerms, ReplyAccess, prepare_reply
 
 
 STATE = HandoffState("tenant", "case")
@@ -24,7 +24,7 @@ def reply():
         lambda subject: VerifiedLink(subject, "traveler", "proof"),
         lambda *args: CaseView("tenant", "case", "traveler", ("order",), ()),
     )
-    return dict(subject=SUBJECT, read_state=lambda tenant, case: STATE, resolver=resolver,
+    return dict(subject=SUBJECT, access=ReplyAccess(resolver, lambda tenant, case: STATE),
                 output=AiOutput("tenant", "case", "REPLY", "turn", 0),
                 locale="zh-TW", purpose="ORDER_TERMS", order_id="order",
                 read_terms=lambda *args: TERMS, scale_for=lambda *args: 0)
@@ -45,7 +45,7 @@ def test_change_during_lookup(reply, lookup, give_back):
             current = apply_event(current, HandoffEvent("tenant", "case", "back", "RETURN", 1)).state
         return original(*args)
 
-    reply["read_state"] = lambda tenant, case: current
+    reply["access"] = ReplyAccess(reply["access"].resolver, lambda tenant, case: current)
     reply[lookup] = change
     result = prepare_reply(**reply, draft=draft)
     assert (current.mode, current.version) == (("AI", 2) if give_back else ("HUMAN", 1))
@@ -64,7 +64,7 @@ def forbidden(*args):
 def test_final_state(reply, complaint, latest):
     if complaint:
         reply.update(purpose="COMPLAINT", order_id=None, read_terms=forbidden,
-                     scale_for=forbidden, resolver=IdentityResolver(forbidden, forbidden))
+                     scale_for=forbidden, access=ReplyAccess(IdentityResolver(forbidden, forbidden), lambda *_: STATE))
     draft = prepare_reply(**reply)
     assert draft
     reads = []
@@ -73,18 +73,18 @@ def test_final_state(reply, complaint, latest):
         reads.append((tenant, case))
         return STATE if len(reads) == 1 else latest
 
-    reply["read_state"] = read_state
+    reply["access"] = ReplyAccess(reply["access"].resolver, read_state)
     result = prepare_reply(**reply, draft=draft)
-    assert reads == [("tenant", "case")] * 2
+    assert reads == [("tenant", "case")] * (3 if not complaint and latest == STATE else 2)
     assert result == (draft if latest == STATE else None)
 
 
 def test_missing_at_entry(reply):
-    reply.update(read_state=lambda tenant, case: None, read_terms=forbidden, scale_for=forbidden)
+    reply.update(access=ReplyAccess(reply["access"].resolver, lambda *_: None), read_terms=forbidden, scale_for=forbidden)
     assert prepare_reply(**reply) is None
 
 
-@pytest.mark.parametrize("failure_at", [1, 2])
+@pytest.mark.parametrize("failure_at", [1, 2, 3])
 def test_read_error_never_returns_draft(reply, failure_at):
     draft = prepare_reply(**reply)
     assert draft
@@ -97,6 +97,6 @@ def test_read_error_never_returns_draft(reply, failure_at):
             raise TimeoutError("接手來源逾時")
         return STATE
 
-    reply["read_state"] = read_state
+    reply["access"] = ReplyAccess(reply["access"].resolver, read_state)
     with pytest.raises(TimeoutError, match="接手來源逾時"):
         prepare_reply(**reply, draft=draft)
