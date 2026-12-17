@@ -159,3 +159,21 @@ def test_observation_gaps(fixture, check):
             check(trace[:index] + trace[index + 1:])
     with pytest.raises(AssertionError, match="多餘事件"):
         check(trace + [trace[-1]])
+
+
+def test_switch_while_original_grant_still_valid():
+    trace = mobile()
+    del trace[4:6]  # 原店授權仍有效，不能靠失效清除掩蓋切店洩漏。
+    assert_mobile_decision(trace, expired=False)
+    for index in (5, 7):
+        leaked = trace.copy()
+        leaked[index] = dict(trace[index], reason=trace[2]["reason"])
+        with pytest.raises(AssertionError, match=f"#{index + 1} view.reason"):
+            assert_mobile_decision(leaked, expired=False)
+
+
+def test_audio_only():
+    trace = silent()
+    trace[1].update(status_text=None, transcript=None, result_text=None, actions=["播放錄音"])
+    with pytest.raises(AssertionError, match="#2 view.status_text"):
+        assert_without_audio(trace)
