@@ -18,10 +18,12 @@ def lock_session_and_case(conn: psycopg.Connection, *, tenant_id: str, session_i
     session_row = conn.execute(f"SELECT {', '.join(_SESSION)} FROM voice_session WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_id)).fetchone()
     if session_row is None:
         return None
-    case_row = conn.execute("SELECT id,demand_revision,owner_revision FROM case_record WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_row[2])).fetchone()
+    case_row = conn.execute("SELECT tenant_id,id,demand_revision,owner_revision FROM case_record WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_row[2])).fetchone()
     if case_row is None:
         return None
-    return row_as_dict(_SESSION, session_row), {"id": str(case_row[0]), "demand_revision": case_row[1], "owner_revision": case_row[2]}
+    return row_as_dict(_SESSION, session_row), row_as_dict(
+        ["tenant_id", "id", "demand_revision", "owner_revision"], case_row,
+    )
 
 
 def create_session(conn: psycopg.Connection, *, tenant_id: str, session_id: str, case_id: str, transport: str, provider_session_ref: str, recording_policy: dict[str, Any], recording_status: str, case_owner_revision: int) -> dict[str, Any]:

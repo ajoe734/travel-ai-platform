@@ -73,7 +73,7 @@ def consent_evidence(
     ):
         return None
     if not (
-        proof.tenant_id == session["tenant_id"] == turn["tenant_id"] == quote["tenant_id"]
+        proof.tenant_id == session["tenant_id"] == case["tenant_id"] == turn["tenant_id"] == quote["tenant_id"]
         and proof.case_id == session["case_id"] == case["id"] == quote["case_id"]
         and proof.session_id == session["id"] == turn["session_id"]
         and proof.turn_no == turn["turn_no"]

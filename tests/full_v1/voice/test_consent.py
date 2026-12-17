@@ -23,7 +23,7 @@ def context():
     proof = Attestation("t", "c", "s", 2, 1, 0, quote_target(quote), "replay", "answer",
                         "EXPLICIT_ACCEPT", 0.95, now + timedelta(minutes=5))
     return dict(proof=proof, quote=quote, turn=turn, now=now, minimum_confidence=0.9,
-                case=dict(id="c", owner_revision=0, demand_revision=1),
+                case=dict(tenant_id="t", id="c", owner_revision=0, demand_revision=1),
                 session=dict(id="s", tenant_id="t", case_id="c", case_owner_revision=0, status="ACTIVE"))
 
 
@@ -72,4 +72,9 @@ def test_even_attested_incomplete_or_inconsistent_quote_fails(context, change):
     quote["content"].update(change)
     quote["content_hash"] = request_hash(quote["content"])
     context["proof"] = replace(context["proof"], target_hash=quote_target(quote))
+    assert consent_evidence(**context) is None
+
+
+def test_case_must_belong_to_same_tenant(context):
+    context["case"]["tenant_id"] = "other"
     assert consent_evidence(**context) is None
