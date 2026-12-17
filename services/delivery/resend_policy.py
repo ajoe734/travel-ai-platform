@@ -35,6 +35,12 @@ def _stream_id(*scope: str) -> str:
 
 
 def _history(conn: Any, tenant: str, stream: str, scope: dict, evidence: list[str]) -> list[dict]:
+    if stream == "notification.reminder":
+        key = _stream_id(scope["transaction_id"], scope["purpose"])
+    elif stream == "notification.consent":
+        key = _stream_id(scope["subject_id"], scope["channel_id"], scope["purpose"])
+    else:
+        key = _stream_id(scope["channel_id"])
     rows = conn.execute(
         """
         SELECT id, sequence, schema_version, event_type, resource_revision, payload
@@ -42,7 +48,7 @@ def _history(conn: Any, tenant: str, stream: str, scope: dict, evidence: list[st
         WHERE tenant_id = %s AND aggregate_type = %s AND aggregate_id = %s
         ORDER BY sequence
         """,
-        (tenant, stream, _stream_id(*scope.values())),
+        (tenant, stream, key),
     ).fetchall()
     events = []
     for index, (identity, sequence, schema, kind, revision, body) in enumerate(rows, 1):

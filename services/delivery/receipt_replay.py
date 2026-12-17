@@ -5,8 +5,8 @@
   * execution_attempt：每個 DISPATCH 的正式嘗試，用來核對 outbox 的 attempt_id。
   * inbox_event：渠道驗證後以 record_inbound_event 落盤的回執，id 即 receipt_id。
 
-本模組不寫入任何表、不呼叫渠道，也不另建狀態機；判定一律交給
-notification_state.project_notification。無法歸屬的回執保留在 inbox，
+本模組不寫入任何表、不呼叫渠道，也不另建狀態機；回執由
+notification_state.project_notification 重建，補送另查 outbox 的授權、渠道與提醒。無法歸屬的回執保留在 inbox，
 列入 ReplayResult.unlinked 等待查核，不猜測歸屬。
 """
 
