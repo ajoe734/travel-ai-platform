@@ -139,6 +139,15 @@ def pg_subprocess_env(password: str) -> dict[str, str]:
     return env
 
 
+def _sanitize_stderr(stderr: str, secrets_to_scrub: tuple[str, ...] = ()) -> str:
+    cleaned = stderr
+    for secret in secrets_to_scrub:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    collapsed = " ".join(cleaned.split())
+    return collapsed[:300]
+
+
 class ProviderCallRecorder:
     """記錄合成供應商的每次外部讀寫呼叫，用於驗證重啟先查核且無重複寫入。"""
 
@@ -157,12 +166,20 @@ class ProviderCallRecorder:
             "business_key": business_key,
         })
 
-    def count(self, *, phase: str | None = None, domain: str | None = None, kind: str | None = None) -> int:
+    def count(
+        self,
+        *,
+        phase: str | None = None,
+        domain: str | None = None,
+        kind: str | None = None,
+        business_key: str | None = None,
+    ) -> int:
         return sum(
             1 for entry in self.calls
             if (phase is None or entry["phase"] == phase)
             and (domain is None or entry["domain"] == domain)
             and (kind is None or entry["kind"] == kind)
+            and (business_key is None or entry["business_key"] == business_key)
         )
 
 
@@ -630,8 +647,12 @@ def _reconcile_refund_in_tx(
                 conn, tenant_id=tenant_id, task_id=task_id, expected_revision=current["revision"],
                 new_status="WAITING", fence_token=fence, next_run_at=T_NEXT_PENDING,
             )
+        refund_state = conn.execute(
+            "SELECT state FROM refund WHERE tenant_id = %s AND id = %s",
+            (tenant_id, refund_id),
+        ).fetchone()[0]
         execution_repository.release_lease(conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
-        return {"task": updated, "lookup": lookup}
+        return {"task": updated, "refund_state": refund_state, "lookup": lookup}
 
 
 def _reconcile_notification_in_tx(
@@ -712,24 +733,23 @@ def _run_replay_checks(
     def _forbid_notifier() -> bool:
         raise AssertionError("重播通知時不得重複發送外部通知")
 
+    # 1. 訂位：重播查核回傳 ALREADY_TERMINAL_NO_OP，重新派送被拒絕。
+    booking_replay = fresh_fulfillment.reconcile_booking(
+        None, tenant_id=tenant_a, task_id=state["booking"]["task_id"],
+        holder=f"reconciler-{phase}", now=now,
+    )
+    require(booking_replay["outcome"] == "ALREADY_TERMINAL_NO_OP", "訂位重播應為終態無操作")
+    require(booking_replay["task"]["status"] == "DONE", "訂位任務應維持 DONE")
+    try:
+        fresh_fulfillment.dispatch_booking(
+            None, tenant_id=tenant_a, task_id=state["booking"]["task_id"],
+            holder=f"dup-booking-{phase}", now=now,
+        )
+        raise AssertionError("DONE 訂位不應允許重派")
+    except WorkPhaseMismatchError:
+        pass
+
     with db.connect(target_app_dsn) as conn:
-        # 1. 訂位：重播查核回傳 ALREADY_TERMINAL_NO_OP，重新派送被拒絕。
-        with db.tenant_transaction(conn, tenant_a):
-            booking_replay = fresh_fulfillment.reconcile_booking(
-                conn, tenant_id=tenant_a, task_id=state["booking"]["task_id"],
-                holder=f"reconciler-{phase}", now=now,
-            )
-            require(booking_replay["outcome"] == "ALREADY_TERMINAL_NO_OP", "訂位重播應為終態無操作")
-            require(booking_replay["task"]["status"] == "DONE", "訂位任務應維持 DONE")
-        try:
-            with db.tenant_transaction(conn, tenant_a):
-                fresh_fulfillment.dispatch_booking(
-                    conn, tenant_id=tenant_a, task_id=state["booking"]["task_id"],
-                    holder=f"dup-booking-{phase}", now=now,
-                )
-            raise AssertionError("DONE 訂位不應允許重派")
-        except WorkPhaseMismatchError:
-            pass
 
         # 2. 退款：已結清的 UNKNOWN 退款重播傳回原 SUCCEEDED 列；外部審核中的 PENDING 維持獨立 PENDING。
         with db.tenant_transaction(conn, tenant_a):
@@ -828,7 +848,7 @@ def _run_replay_checks(
                 order_id=state["booking"]["order_id"], channel="SMS", now=now,
                 notifier=_forbid_notifier, holder=f"notif-{phase}",
             )
-            require(notif_replay["id"] == state["notification"]["task_id"], "通知重播任務 ID 改變")
+            require(str(notif_replay["id"]) == state["notification"]["task_id"], "通知重播任務 ID 改變")
             require(notif_replay["status"] == "DONE", "通知重播應維持 DONE")
             require(
                 execution_repository.acquire_lease(
@@ -980,10 +1000,10 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                 )
                 require(booking_res["outcome"] == "UNKNOWN" and booking_res["task"]["status"] == "UNKNOWN", "訂位應進入 UNKNOWN")
                 state["booking"] = {
-                    "case_id": booking_case,
-                    "work_id": accepted["work"]["id"],
-                    "order_id": accepted["order"]["id"],
-                    "task_id": approved["task"]["id"],
+                    "case_id": str(booking_case),
+                    "work_id": str(accepted["work"]["id"]),
+                    "order_id": str(accepted["order"]["id"]),
+                    "task_id": str(approved["task"]["id"]),
                     "business_key": approved["task"]["business_key"],
                 }
 
@@ -1072,13 +1092,13 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                         fence_token=task_pending_ctx["task"]["lease_fence_token"],
                     )
                 state["refund"] = {
-                    "work_id": refund_work,
-                    "payment_id": chain["payment_id"],
-                    "unknown_refund_id": refund_unknown_id,
-                    "unknown_task_id": task_unknown_ctx["task"]["id"],
+                    "work_id": str(refund_work),
+                    "payment_id": str(chain["payment_id"]),
+                    "unknown_refund_id": str(refund_unknown_id),
+                    "unknown_task_id": str(task_unknown_ctx["task"]["id"]),
                     "unknown_business_key": refund_unknown_key,
-                    "pending_refund_id": refund_pending_id,
-                    "pending_task_id": task_pending_ctx["task"]["id"],
+                    "pending_refund_id": str(refund_pending_id),
+                    "pending_task_id": str(task_pending_ctx["task"]["id"]),
                     "pending_business_key": refund_pending_key,
                 }
 
@@ -1150,10 +1170,10 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                     )
                 require(pub_u_row["status"] == "UNKNOWN" and pub_p_row["status"] == "PENDING", "發布初始狀態不符")
                 state["publication"] = {
-                    "version_id": version_id,
-                    "unknown_pub_id": pub_u_row["id"],
+                    "version_id": str(version_id),
+                    "unknown_pub_id": str(pub_u_row["id"]),
                     "unknown_business_key": pub_u_row["business_key"],
-                    "pending_pub_id": pub_p_row["id"],
+                    "pending_pub_id": str(pub_p_row["id"]),
                     "pending_business_key": pub_p_row["business_key"],
                 }
 
@@ -1195,7 +1215,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                         app_conn, tenant_id=tenant_a, task_id=notif_task["id"],
                         fence_token=notif_claimed["lease_fence_token"],
                     )
-                state["notification"] = {"task_id": notif_task["id"], "business_key": notif_key}
+                state["notification"] = {"task_id": str(notif_task["id"]), "business_key": notif_key}
 
                 # 3e. 第二租戶對照資料（刻意重用 refund business_key 驗證租戶隔離）
                 b_case, b_work = str(uuid4()), str(uuid4())
@@ -1271,7 +1291,14 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                 cmd, env=pg_subprocess_env(source_admin_cfg["password"]),
                 capture_output=True, text=True, timeout=120,
             )
-            require(proc.returncode == 0 and dump_path.is_file() and dump_path.stat().st_size > 0, "pg_dump 備份失敗")
+            detail = _sanitize_stderr(
+                proc.stderr,
+                (source_admin_cfg["password"], source_app_cfg["password"]),
+            )
+            require(
+                proc.returncode == 0 and dump_path.is_file() and dump_path.stat().st_size > 0,
+                f"pg_dump 備份失敗: {detail}" if detail else "pg_dump 備份失敗",
+            )
             digest = hashlib.sha256(dump_path.read_bytes()).hexdigest()
             state["backup"] = {"format": "custom", "bytes": dump_path.stat().st_size, "sha256": digest}
             return dict(state["backup"])
@@ -1300,7 +1327,11 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                 cmd, env=pg_subprocess_env(target_admin_cfg["password"]),
                 capture_output=True, text=True, timeout=120,
             )
-            require(proc.returncode == 0, "pg_restore 還原失敗")
+            detail = _sanitize_stderr(
+                proc.stderr,
+                (target_admin_cfg["password"], target_app_cfg["password"]),
+            )
+            require(proc.returncode == 0, f"pg_restore 還原失敗: {detail}" if detail else "pg_restore 還原失敗")
             return {"restored_to": target_admin_cfg["dbname"], "single_transaction": True}
 
         steps.run("pg_restore_target", "database", step_pg_restore)
@@ -1320,10 +1351,10 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
     # 8. 還原後沿用 #32 ops_repository 唯讀驗證租戶隔離與受影響操作
     def step_verify_ops_queries() -> dict[str, Any]:
         tenant_a, tenant_b = state["tenants"]["tenant_a"], state["tenants"]["tenant_b"]
-        stale_before = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
         with db.connect(target_app_dsn) as conn:
             conn.read_only = True
             with db.tenant_transaction(conn, tenant_a):
+                stale_before = conn.execute("SELECT (now() + interval '5 minutes')::text").fetchone()[0]
                 affected = ops_repository.affected_operations(
                     conn, tenant_id=tenant_a, source_kind="refund",
                     source_account=REFUND_CONNECTOR_ACCOUNT_ID, environment="MOCK",
@@ -1347,7 +1378,30 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                 )
                 require(len(alerts["overdue_reconciliation"]) == 4, f"待核對告警筆數應為 4: {alerts['overdue_reconciliation']}")
                 require(len(alerts["stuck_publications"]) == 2, f"未決發布告警筆數應為 2: {alerts['stuck_publications']}")
-        return {"affected_refund_rows": len(affected), "overdue_reconciliation": 4, "stuck_publications": 2}
+            with db.tenant_transaction(conn, tenant_b):
+                require(
+                    ops_repository.affected_operations(
+                        conn, tenant_id=tenant_a, source_kind="refund",
+                        source_account=REFUND_CONNECTOR_ACCOUNT_ID, environment="MOCK",
+                    ) == [],
+                    "租戶 B 不得查見租戶 A 操作",
+                )
+                alerts_b = ops_repository.operational_alerts(
+                    conn, tenant_id=tenant_b, now=T_RESTART, stale_before=stale_before,
+                )
+                require(
+                    len(alerts_b["overdue_reconciliation"]) == 0,
+                    f"租戶 B 待核對告警筆數應為 0: {alerts_b['overdue_reconciliation']}",
+                )
+                require(
+                    len(alerts_b["stuck_publications"]) == 1,
+                    f"租戶 B 未決發布告警筆數應為 1: {alerts_b['stuck_publications']}",
+                )
+        return {
+            "affected_refund_rows": len(affected),
+            "overdue_reconciliation": len(alerts["overdue_reconciliation"]),
+            "stuck_publications": len(alerts["stuck_publications"]),
+        }
 
     steps.run("verify_rls_and_affected_operations", "database", step_verify_ops_queries)
 
@@ -1361,18 +1415,17 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
         def _forbid_notifier() -> bool:
             raise AssertionError("UNKNOWN 通知尚未查核，禁止直接重送")
 
-        with db.connect(target_app_dsn) as conn:
-            # 9a. 驗證防重送保護
-            try:
-                with db.tenant_transaction(conn, tenant_a):
-                    fresh_fulfillment.dispatch_booking(
-                        conn, tenant_id=tenant_a, task_id=state["booking"]["task_id"],
-                        holder="dup-booking-guard", now=T_RESTART,
-                    )
-                raise AssertionError("UNKNOWN 訂位不應允許直接重派")
-            except WorkPhaseMismatchError:
-                pass
+        # 9a. 驗證防重送保護
+        try:
+            fresh_fulfillment.dispatch_booking(
+                None, tenant_id=tenant_a, task_id=state["booking"]["task_id"],
+                holder="dup-booking-guard", now=T_RESTART,
+            )
+            raise AssertionError("UNKNOWN 訂位不應允許直接重派")
+        except WorkPhaseMismatchError:
+            pass
 
+        with db.connect(target_app_dsn) as conn:
             with db.tenant_transaction(conn, tenant_a):
                 require(
                     execution_repository.claim_new_task_for_dispatch(
@@ -1425,7 +1478,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
             # 9b. 確認排程器依序找出所有到期任務並執行先唯讀查核
             with db.tenant_transaction(conn, tenant_a):
                 due_ids = {
-                    t["id"] for t in execution_repository.list_tasks_due_for_reconciliation(
+                    str(t["id"]) for t in execution_repository.list_tasks_due_for_reconciliation(
                         conn, tenant_id=tenant_a, now=T_RESTART,
                     )
                 }
@@ -1439,21 +1492,21 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                     f"到期查核任務不完整: {due_ids}",
                 )
 
-                booking_reconciled = fresh_fulfillment.reconcile_booking(
-                    conn, tenant_id=tenant_a, task_id=state["booking"]["task_id"],
-                    holder="booking-reconciler-restart", now=T_RESTART,
-                )
-                require(booking_reconciled["outcome"] == "SUCCEEDED", "訂位查核應成功")
-                require(booking_reconciled["task"]["status"] == "DONE", "訂位任務應轉為 DONE")
-                require(booking_reconciled["work"]["status"] == "COMPLETED", "訂位工作應轉為 COMPLETED")
+        booking_reconciled = fresh_fulfillment.reconcile_booking(
+            None, tenant_id=tenant_a, task_id=state["booking"]["task_id"],
+            holder="booking-reconciler-restart", now=T_RESTART,
+        )
+        require(booking_reconciled["outcome"] == "SUCCEEDED", "訂位查核應成功")
+        require(booking_reconciled["task"]["status"] == "DONE", "訂位任務應轉為 DONE")
+        require(booking_reconciled["work"]["status"] == "COMPLETED", "訂位工作應轉為 COMPLETED")
 
-        _reconcile_refund_in_tx(
+        refund_u_res = _reconcile_refund_in_tx(
             target_app_dsn, tenant_id=tenant_a, work_id=state["refund"]["work_id"],
             refund_id=state["refund"]["unknown_refund_id"], task_id=state["refund"]["unknown_task_id"],
             business_key=state["refund"]["unknown_business_key"], refund_mock=refund_mock,
             holder="refund-reconciler-restart", now=T_RESTART, lease_until=T_RESTART_LEASE,
         )
-        _reconcile_refund_in_tx(
+        refund_p_res = _reconcile_refund_in_tx(
             target_app_dsn, tenant_id=tenant_a, work_id=state["refund"]["work_id"],
             refund_id=state["refund"]["pending_refund_id"], task_id=state["refund"]["pending_task_id"],
             business_key=state["refund"]["pending_business_key"], refund_mock=refund_mock,
@@ -1497,7 +1550,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                 )
                 require(summary == {"LIVE": 1, "PENDING": 1}, f"發布摘要不符: {summary}")
 
-        _reconcile_notification_in_tx(
+        notif_res = _reconcile_notification_in_tx(
             target_app_dsn, tenant_id=tenant_a, work_id=state["booking"]["work_id"],
             task_id=state["notification"]["task_id"], business_key=state["notification"]["business_key"],
             notifier_mock=notifier_mock, holder="notif-reconciler-restart", now=T_RESTART, lease_until=T_RESTART_LEASE,
@@ -1506,12 +1559,12 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
         return {
             "writes_in_phase": recorder.count(phase="restart_first_check", kind="WRITE"),
             "reads_in_phase": recorder.count(phase="restart_first_check", kind="READ"),
-            "booking_status": "DONE",
-            "refund_unknown_status": "SUCCEEDED",
-            "refund_pending_status": "PENDING",
-            "publication_unknown_status": "LIVE",
-            "publication_pending_status": "PENDING",
-            "notification_status": "DONE",
+            "booking_status": booking_reconciled["task"]["status"],
+            "refund_unknown_status": refund_u_res["refund_state"],
+            "refund_pending_status": refund_p_res["refund_state"],
+            "publication_unknown_status": saved_u["status"],
+            "publication_pending_status": saved_p["status"],
+            "notification_status": notif_res["task"]["status"],
         }
 
     steps.run("restart_reconcile_first_check", "database_and_provider_mock", step_restart_reconcile)
@@ -1556,6 +1609,18 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
         require(refund_mock.write_count == 2, "退款模擬外部寫入數不為 2（UNKNOWN 與 PENDING 各 1）")
         require(len(ota_mock._backend) == 2, "發布模擬外部提交數不為 2（LIVE 與 PENDING 各 1）")
         require(notifier_mock.write_count == 1, "通知模擬外部發送數不為 1")
+        for domain, bkey in (
+            ("booking", state["booking"]["business_key"]),
+            ("refund", state["refund"]["unknown_business_key"]),
+            ("refund", state["refund"]["pending_business_key"]),
+            ("publication", state["publication"]["unknown_business_key"]),
+            ("publication", state["publication"]["pending_business_key"]),
+            ("notification", state["notification"]["business_key"]),
+        ):
+            require(
+                recorder.count(domain=domain, business_key=bkey, kind="WRITE") == 1,
+                f"{domain} ({bkey}) 外部寫入次數不為 1",
+            )
 
         final_snapshot = _snapshot_tenant_db(target_app_cfg, state["tenants"])
         require(
@@ -1571,6 +1636,15 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
         }
 
     steps.run("verify_invariants_and_tenant_b", "database_and_provider_mock", step_verify_invariants)
+
+    restored_keys = state["target_snapshot"]["keys"]["tenant_a"]
+    final_keys = state["final_snapshot"]["keys"]["tenant_a"]
+    restored_tasks = {(row[1], row[2]): row[3] for row in restored_keys["execution_task"]}
+    final_tasks = {(row[1], row[2]): row[3] for row in final_keys["execution_task"]}
+    restored_refunds = {row[2]: row[3] for row in restored_keys["refund"]}
+    final_refunds = {row[2]: row[3] for row in final_keys["refund"]}
+    restored_pubs = {row[3]: row[4] for row in restored_keys["channel_publication"]}
+    final_pubs = {row[3]: row[4] for row in final_keys["channel_publication"]}
 
     return {
         "mode": "offline",
@@ -1631,39 +1705,51 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
         "operations": {
             "booking": {
                 "business_key": state["booking"]["business_key"],
-                "restored_status": "UNKNOWN",
-                "final_status": "DONE",
-                "external_write_count": len(booking_mock._store._records),
+                "restored_status": restored_tasks[("booking.create", state["booking"]["business_key"])],
+                "final_status": final_tasks[("booking.create", state["booking"]["business_key"])],
+                "external_write_count": recorder.count(
+                    domain="booking", business_key=state["booking"]["business_key"], kind="WRITE",
+                ),
             },
             "refund_unknown": {
                 "business_key": state["refund"]["unknown_business_key"],
-                "restored_state": "UNKNOWN",
-                "final_state": "SUCCEEDED",
-                "external_write_count": 1,
+                "restored_state": restored_refunds[state["refund"]["unknown_business_key"]],
+                "final_state": final_refunds[state["refund"]["unknown_business_key"]],
+                "external_write_count": recorder.count(
+                    domain="refund", business_key=state["refund"]["unknown_business_key"], kind="WRITE",
+                ),
             },
             "refund_pending": {
                 "business_key": state["refund"]["pending_business_key"],
-                "restored_state": "PENDING",
-                "final_state": "PENDING",
-                "external_write_count": 1,
+                "restored_state": restored_refunds[state["refund"]["pending_business_key"]],
+                "final_state": final_refunds[state["refund"]["pending_business_key"]],
+                "external_write_count": recorder.count(
+                    domain="refund", business_key=state["refund"]["pending_business_key"], kind="WRITE",
+                ),
             },
             "publication_unknown": {
                 "business_key": state["publication"]["unknown_business_key"],
-                "restored_status": "UNKNOWN",
-                "final_status": "LIVE",
-                "external_write_count": 1,
+                "restored_status": restored_pubs[state["publication"]["unknown_business_key"]],
+                "final_status": final_pubs[state["publication"]["unknown_business_key"]],
+                "external_write_count": recorder.count(
+                    domain="publication", business_key=state["publication"]["unknown_business_key"], kind="WRITE",
+                ),
             },
             "publication_pending": {
                 "business_key": state["publication"]["pending_business_key"],
-                "restored_status": "PENDING",
-                "final_status": "PENDING",
-                "external_write_count": 1,
+                "restored_status": restored_pubs[state["publication"]["pending_business_key"]],
+                "final_status": final_pubs[state["publication"]["pending_business_key"]],
+                "external_write_count": recorder.count(
+                    domain="publication", business_key=state["publication"]["pending_business_key"], kind="WRITE",
+                ),
             },
             "notification": {
                 "business_key": state["notification"]["business_key"],
-                "restored_status": "UNKNOWN",
-                "final_status": "DONE",
-                "external_write_count": notifier_mock.write_count,
+                "restored_status": restored_tasks[("notification.send", state["notification"]["business_key"])],
+                "final_status": final_tasks[("notification.send", state["notification"]["business_key"])],
+                "external_write_count": recorder.count(
+                    domain="notification", business_key=state["notification"]["business_key"], kind="WRITE",
+                ),
             },
         },
         "provider_call_log": recorder.calls,

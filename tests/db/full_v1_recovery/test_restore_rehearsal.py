@@ -20,10 +20,12 @@ import pytest
 
 from db.repository import db, execution_repository, publication_repository
 from scripts.full_v1_recovery import (
+    ProviderCallRecorder,
     SOURCE_MARKER,
     StartupError,
     TARGET_MARKER,
     configuration,
+    find_pg_tool,
     offline,
 )
 
@@ -151,6 +153,27 @@ for call in (
     raise AssertionError("network allowed")
 """
     subprocess.run([sys.executable, "-c", probe], cwd=ROOT, check=True, timeout=10)
+
+
+def test_provider_call_recorder_and_missing_pg_tool():
+    recorder = ProviderCallRecorder()
+    recorder.phase = "pre_backup"
+    recorder.record(domain="refund", kind="WRITE", capability="refund.submit", tenant_id="ta", business_key="rk-u")
+    recorder.record(domain="refund", kind="WRITE", capability="refund.submit", tenant_id="ta", business_key="rk-p")
+    recorder.phase = "restart_first_check"
+    recorder.record(domain="refund", kind="READ", capability="refund.lookup", tenant_id="ta", business_key="rk-u")
+    recorder.record(domain="refund", kind="READ", capability="refund.lookup", tenant_id="ta", business_key="rk-p")
+    recorder.phase = "replay_1"
+    recorder.record(domain="refund", kind="READ", capability="refund.lookup", tenant_id="ta", business_key="rk-p")
+
+    assert recorder.count(domain="refund", kind="WRITE") == 2
+    assert recorder.count(domain="refund", business_key="rk-u", kind="WRITE") == 1
+    assert recorder.count(domain="refund", business_key="rk-p", kind="READ") == 2
+    assert recorder.count(phase="replay_1", domain="refund", business_key="rk-u") == 0
+    assert recorder.count(phase="replay_1", domain="refund", business_key="rk-p", kind="READ") == 1
+
+    with pytest.raises(StartupError, match="definitely_missing_pg_tool"):
+        find_pg_tool("definitely_missing_pg_tool")
 
 
 @pytest.fixture()
@@ -331,6 +354,13 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
             c for c in calls if c["phase"] == "restart_first_check" and c["domain"] == domain and c["business_key"] == bkey
         ]
         assert first_restart_calls and first_restart_calls[0]["kind"] == "READ"
+    for domain, key_name in (("refund", "refund_pending"), ("publication", "publication_pending")):
+        bkey = report["business_keys"]["tenant_a"][key_name]
+        for phase in ("restart_first_check", "replay_1", "replay_2"):
+            phase_calls = [
+                c for c in calls if c["phase"] == phase and c["domain"] == domain and c["business_key"] == bkey
+            ]
+            assert phase_calls and all(c["kind"] == "READ" for c in phase_calls)
 
     # 直接連線 target_db（app_role + RLS）與 source_db 覆核最終真實資料庫狀態
     with psycopg.connect(**cfg["target_admin"]) as target_admin:
@@ -350,6 +380,21 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
                 business_key=report["business_keys"]["tenant_a"]["booking"],
             )
             assert booking_task["status"] == "DONE"
+            assert execution_repository.next_attempt_no(app_conn, tenant_id=tenant_a, task_id=booking_task["id"]) == 3
+            refund_unknown_task = execution_repository.get_execution_task_by_business_key(
+                app_conn,
+                tenant_id=tenant_a,
+                operation="refund",
+                business_key=report["business_keys"]["tenant_a"]["refund_unknown"],
+            )
+            assert refund_unknown_task["status"] == "DONE"
+            refund_pending_task = execution_repository.get_execution_task_by_business_key(
+                app_conn,
+                tenant_id=tenant_a,
+                operation="refund",
+                business_key=report["business_keys"]["tenant_a"]["refund_pending"],
+            )
+            assert refund_pending_task["status"] == "WAITING"
             notif_task = execution_repository.get_execution_task_by_business_key(
                 app_conn,
                 tenant_id=tenant_a,
@@ -377,6 +422,14 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
                 (tenant_a,),
             ).fetchall()
             assert pub_rows == [("ota-review", "PENDING"), ("ota-unknown", "LIVE")]
+            pub_ids_a = [
+                str(r[0])
+                for r in app_conn.execute(
+                    "SELECT id FROM channel_publication WHERE tenant_id = %s ORDER BY channel",
+                    (tenant_a,),
+                ).fetchall()
+            ]
+            assert len(pub_ids_a) == 2
             assert app_conn.execute("SELECT count(*) FROM refund WHERE tenant_id = %s", (tenant_b,)).fetchone() == (0,)
 
         with db.tenant_transaction(app_conn, tenant_b):
@@ -386,10 +439,13 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
             ).fetchall() == [("rehearsal:refund:unknown", "RESERVED", 150)]
             assert app_conn.execute("SELECT count(*) FROM refund WHERE tenant_id = %s", (tenant_a,)).fetchone() == (0,)
             assert publication_repository.get_publication(
-                app_conn, tenant_id=tenant_b, publication_id=str(booking_task["id"])
+                app_conn, tenant_id=tenant_b, publication_id=pub_ids_a[0]
+            ) is None
+            assert publication_repository.get_publication(
+                app_conn, tenant_id=tenant_a, publication_id=pub_ids_a[0]
             ) is None
 
-    # 來源資料庫在備份與重啟演練後仍保持原始 UNKNOWN 狀態，未受目標重啟查核改動
+    # 來源資料庫在備份與重啟演練後仍保持原始 UNKNOWN/PENDING 狀態，未受目標重啟查核改動
     with psycopg.connect(**cfg["source_admin"]) as source_admin:
         source_tasks = dict(
             source_admin.execute(
@@ -404,6 +460,14 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
             (tenant_a,),
         ).fetchone() == ("UNKNOWN",)
         assert source_admin.execute(
+            "SELECT state FROM refund WHERE tenant_id = %s AND business_key = 'rehearsal:refund:pending'",
+            (tenant_a,),
+        ).fetchone() == ("PENDING",)
+        assert source_admin.execute(
             "SELECT status FROM channel_publication WHERE tenant_id = %s AND channel = 'ota-unknown'",
             (tenant_a,),
         ).fetchone() == ("UNKNOWN",)
+        assert source_admin.execute(
+            "SELECT status FROM channel_publication WHERE tenant_id = %s AND channel = 'ota-review'",
+            (tenant_a,),
+        ).fetchone() == ("PENDING",)
