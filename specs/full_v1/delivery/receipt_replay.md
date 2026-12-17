@@ -116,3 +116,30 @@
 `python3 scripts/validate_repository.py` 通過，三者退出碼均為 0。
 修正版完整 SHA、同版 hosted DB 逐項結果與 CI 連結記於本卡 PR 及 handoff，交 Antigravity2 獨審。
 未發送真實通知、未驗正式 Work 完成或上線。
+
+## FV1-DELIVERY-DEV-9 派送環境型別
+
+基線 dev `a3215d6f3c7ad612d86564442c2e8c22fba763ef`（含 `d725b003`）。
+`services/delivery/receipt_replay.py::_expected_source` 先確認 DISPATCH 的
+`environment` 是字串，再比對 `PRODUCTION`、`SANDBOX`、`MOCK`。缺欄、非字串或不在允許清單時，
+`replay_notification` 在讀取回執前拋出 `ValueError("dispatch lacks expected receipt source")`，
+不認列送達、不產生補送決定、不寫入。合法派送與 inbox 來源不符時仍依原規則列入 unlinked。
+原卡 FV1-DELIVERY 於上述 `send_notification` 接回，另驗 Work 與外部交付。
+
+### 修復與驗證證據
+
+[只加測試的 PostgreSQL 16 實跑](https://github.com/ajoe734/travel-ai-platform/actions/runs/50167080318/job/154705031027)
+（`fc395995fad308ba90c084e2ec2a3c334d720f0b`）執行 `pytest tests/db -v` 退出 1，511 通過、2 失敗、0 略過。
+`tests/db/full_v1_delivery/test_dispatch_source_types.py` 沿用正式任務、嘗試與合成渠道資料。
+
+| 觸發情境 | 舊版實測 | 修正版驗收 |
+| --- | --- | --- |
+| 帳號與 producer 合法，環境為陣列或物件 | 第 84 行查集合時分別拋出 list、dict 的 TypeError | 兩例均須拋出上述 ValueError，其他通知仍能送達 |
+| 缺欄、null、空字串、未知字串、布林或數字 | 6 例均拒絕 | 維持相同例外，八表筆數、任務與嘗試 ID、operation 及 business_key 不變 |
+| 三種合法環境 | 3 例均通過 | 無回執時 UNKNOWN 並 RECONCILE，來源相符的 DELIVERED 滿足必要通知，皆無補送目標 |
+
+修正版本機 `python3 -m pytest -q tests/full_v1/delivery` 65 通過，
+`python3 -m pytest -q tests/db/full_v1_delivery` 因未設隔離連線 84 略過，
+`python3 scripts/validate_repository.py` 與 `git diff --check` 通過，均退出 0。
+同版完整 SHA、隔離 PostgreSQL 及派送歸屬回歸結果見本卡 PR 與 handoff，交 Antigravity2 獨審。
+未執行真實通知、母卡整合驗收或上線。

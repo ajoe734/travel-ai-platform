@@ -81,7 +81,7 @@ def _outbox_events(conn: Any, tenant_id: str, notification_id: str) -> list[dict
 def _expected_source(event: dict[str, Any]) -> tuple[str, str, str]:
     account = _uuid(event.get("connector_account_id"))
     environment, producer = event.get("environment"), event.get("producer")
-    if account is None or environment not in ENVIRONMENTS:
+    if account is None or not isinstance(environment, str) or environment not in ENVIRONMENTS:
         raise ValueError("dispatch lacks expected receipt source")
     if not isinstance(producer, str) or not producer:
         raise ValueError("dispatch lacks expected receipt source")
