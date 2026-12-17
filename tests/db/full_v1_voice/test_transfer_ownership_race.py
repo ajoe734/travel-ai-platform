@@ -74,7 +74,41 @@ def test_connected_order(conn, tenant_a, tenant_b, app_database_url, call, human
             "SELECT status,provider_result_ref FROM voice_transfer WHERE tenant_id=%s AND id=%s",
             (tenant_a, transfer),
         ).fetchone() == ("CONNECTED", "answered")
+        assert conn.execute(
+            """SELECT payload FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s
+               AND aggregate_type='VoiceTransfer' AND event_type='VoiceTransferConnected'""",
+            (tenant_a, transfer),
+        ).fetchall() == [({
+            "case_id": case_key["case_id"], "session_id": scope["session_id"],
+            "case_owner_revision": revision, "owner_revision": revision + int(human_first),
+            "ownership": "SKIPPED_OWNER_CHANGED" if human_first else "TRANSFERRED",
+        },)]
     with db.tenant_transaction(conn, tenant_b):
+        assert not conn.execute(
+            "SELECT payload FROM outbox_event WHERE aggregate_id=%s", (transfer,),
+        ).fetchall()
         with pytest.raises(VoiceStateConflict):
             voice.apply_transfer_result(conn, **key, **receipt)
         assert case_repository.get_case(conn, **case_key) is None
+
+
+def test_connected_evidence_failure_rolls_back(conn, tenant_a, call):
+    voice, scope, case_key, _ = call
+    with db.tenant_transaction(conn, tenant_a):
+        before = case_repository.get_case(conn, **case_key)
+        transfer = voice.request_transfer(conn, **scope, destination_ref="desk")
+        key = dict(tenant_id=tenant_a, transfer_id=transfer)
+        voice.apply_transfer_result(conn, **key, status="RINGING", provider_result_ref="ring")
+
+        def unavailable():
+            raise RuntimeError("clock unavailable")
+
+        with pytest.raises(RuntimeError, match="clock unavailable"):
+            VoiceService(clock=unavailable).apply_transfer_result(conn, **key, status="CONNECTED")
+        assert voice_repository.get_session(conn, **scope)["status"] == "TRANSFERRING"
+        assert case_repository.get_case(conn, **case_key) == before
+        assert conn.execute(
+            "SELECT status,provider_result_ref FROM voice_transfer WHERE tenant_id=%s AND id=%s",
+            (tenant_a, transfer),
+        ).fetchone() == ("RINGING", "ring")
+        assert voice.apply_transfer_result(conn, **key, status="CONNECTED")["status"] == "CONNECTED"
