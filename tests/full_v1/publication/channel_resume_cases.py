@@ -45,5 +45,3 @@ GATES = {
     "stopped": {"publication_enabled": False},
     "expired": {"authorization_state": AuthorizationState.EXPIRED},
 }
-
-
