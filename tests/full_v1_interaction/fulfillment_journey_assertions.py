@@ -91,6 +91,7 @@ def assert_j06(events: Events) -> None:
     t.check(offer["terms"] in ("加價", "原條件"), "供應條件不符")
     change = dict(**new, hold=offer["hold"], currency="JPY",
                   fee=800 if offer["terms"] == "加價" else 0)
+    t.expect("supply_terms", **change, request=query)
     t.expect("impact_view", **impact, activity_status="需調整集合", fee=change["fee"],
              currency="JPY", hold=change["hold"], complete=False)
     grant = original["grant"]
@@ -132,7 +133,6 @@ def assert_j07(events: Events) -> None:
     order["order"] = t.expect("weather", "order", **order, cancelled=False)["order"]
     t.expect("weather_view", **order, status="待確認", complete=False)
 
-
     cancellation = t.expect("weather", "evidence", **order, cancelled=True)["evidence"]
     t.expect("weather_view", **order, evidence=cancellation, status="已取消", complete=False)
     option = dict(**order, evidence=cancellation, replacement="2027-01-05T10:00+08:00",
@@ -165,7 +165,7 @@ def assert_j07(events: Events) -> None:
 
 
 def assert_j08(events: Events, *, cancel: bool = False) -> None:
-    """查原出票操作，取回原票，換聯絡方式後補送。"""
+    """換聯絡方式後補送。cancel 由演練指定，要求完整觀測後續取消請求。"""
     t = _Trace("J-08", events)
     scope, report = _begin(t, "missing_ticket", "order")
     scope["order"] = report["order"]
@@ -178,6 +178,7 @@ def assert_j08(events: Events, *, cancel: bool = False) -> None:
     state = t.expect("issue_status", "status", **order)["status"]
     t.check(state in ("UNKNOWN", "NOT_ISSUED", "ISSUED"), "出票結果不符")
     if state != "ISSUED":
+        t.check(not cancel, "取消演練缺少已發行原票")
         label = "待查核" if state == "UNKNOWN" else "未出票"
         t.expect("ticket_view", **order, status=label, ticket=None, delivery=None,
                  usage=None, refund=None, complete=False)
@@ -193,6 +194,7 @@ def assert_j08(events: Events, *, cancel: bool = False) -> None:
     recipient = t.expect("change_contact", "recipient", **scope)["recipient"]
     target = dict(**issued, recipient=recipient, channel="電郵")
     verified = t.expect("verify_contact", "verification", **target, allowed=True)["verification"]
+    t.check(verified != proof, "新地址沿用查單驗身證據")
     send = dict(**target, credential=credential, verification=verified)
     sent = t.expect("redeliver", "key", "attempt", **send)
     t.check(sent["attempt"] != failed["attempt"] and sent["key"] != order["operation"],

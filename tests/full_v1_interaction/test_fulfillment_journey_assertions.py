@@ -136,6 +136,7 @@ def adjusted(fee=800, available=True):
     change = dict(**new, hold="new", fee=fee, currency="JPY")
     rows += [
         row("hold", **new, request="R", hold="new", terms="加價" if fee else "原條件", valid=True),
+        row("supply_terms", **change, request="R"),
         row("impact_view", **impact, activity_status="需調整集合", fee=fee, currency="JPY",
             hold="new", complete=False),
     ]
@@ -285,3 +286,68 @@ def test_ticket(rows):
                                   delivered("UNUSED", "REFUNDED")])
 def test_cancellation(rows):
     check_trace(partial(assert_j08, cancel=True), "J-08", rows)
+
+
+@pytest.mark.parametrize("check,journey,rows,kind,change", [
+    (assert_j05, "J-05", booked(), "availability_view", dict(status="無房")),
+    (assert_j05, "J-05", booked(), "offer", dict(request="R1")),
+    (assert_j05, "J-05", booked(), "offer_view", dict(total=5000)),
+    (assert_j05, "J-05", booked(), "book", dict(version=1)),
+    (assert_j05, "J-05", booked(), "confirmed", dict(order="別單")),
+    (assert_j05, "J-05", booked(), "stay_view", dict(mismatch=False)),
+    (assert_j05, "J-05", booked("到店付款"), "stay_view", dict(complete=True)),
+    (assert_j06, "J-06", adjusted(), "ride_view", dict(local="2027-01-03T23:30+08:00")),
+    (assert_j06, "J-06", adjusted(), "hold", dict(hold="old")),
+    (assert_j06, "J-06", adjusted(), "impact_view", dict(hotel_status="已取消")),
+    (assert_j06, "J-06", adjusted(), "decision", dict(grant="G")),
+    (assert_j06, "J-06", adjusted(), "adjust", dict(fee=0)),
+    (assert_j06, "J-06", adjusted(), "supplier_confirmation", dict(status="SENT")),
+    (assert_j07, "J-07", unavailable("FAILED", "查詢失敗", None), "session_view",
+     dict(status="額滿", seats=0)),
+    (assert_j07, "J-07", rescheduled(), "weather_view", dict(status="已取消")),
+    (assert_j07, "J-07", rescheduled(), "replacement_result", dict(valid=False)),
+    (assert_j07, "J-07", rescheduled(), "reschedule", dict(offer="舊報價")),
+    (assert_j07, "J-07", rescheduled(), "linked", dict(ticket="W1")),
+    (assert_j07, "J-07", rescheduled(), "activity_view", dict(complete=True)),
+    (assert_j08, "J-08", without_ticket(True), "reconcile", dict(kind="issue")),
+    (assert_j08, "J-08", without_ticket(True), "reconcile", dict(operation="新操作")),
+    (assert_j08, "J-08", delivered(), "retrieve", dict(ticket="別票")),
+    (assert_j08, "J-08", delivered(), "verify_contact", dict(allowed=False)),
+    (assert_j08, "J-08", delivered(), "redeliver", dict(recipient="同名他人")),
+    (assert_j08, "J-08", delivered(), "redeliver", dict(credential="新憑證")),
+    (assert_j08, "J-08", delivered(), "delivery_view", dict(complete=True)),
+    (partial(assert_j08, cancel=True), "J-08", delivered("UNUSED"), "refund",
+     dict(payment="別筆付款")),
+    (partial(assert_j08, cancel=True), "J-08", delivered("UNUSED"), "refund",
+     dict(route="抵用額度")),
+    (partial(assert_j08, cancel=True), "J-08", delivered("UNUSED"), "refund_result",
+     dict(key="別筆退款")),
+])
+def test_reject_wrong_transition(check, journey, rows, kind, change):
+    i = next(i for i, event in enumerate(rows) if event["kind"] == kind)
+    with pytest.raises(AssertionError, match=rf"^{journey} #{i + 1} "):
+        check(rows[:i] + [rows[i] | change] + rows[i + 1:])
+
+
+@pytest.mark.parametrize("action", ["charge", "issue"])
+def test_delivery_failure_cannot_repeat_sale(action):
+    rows = delivered()
+    i = next(i for i, event in enumerate(rows) if event["kind"] == "retrieve")
+    with pytest.raises(AssertionError, match=rf"^J-08 #{i + 1} "):
+        assert_j08(rows[:i] + [row(action, order="O", key="新鍵")] + rows[i:])
+
+
+def test_pending_refund_cannot_close():
+    rows = delivered("UNUSED")
+    rows[-1].update(complete=True, refund="已退款")
+    with pytest.raises(AssertionError, match=rf"^J-08 #{len(rows)} "):
+        assert_j08(rows, cancel=True)
+
+
+@pytest.mark.parametrize("position", ["重覆回覆後", "通知失敗後"])
+def test_never_rebook(position):
+    rows = booked()
+    i = -6 if position == "重覆回覆後" else -3
+    original = next(event for event in rows if event["kind"] == "book")
+    with pytest.raises(AssertionError, match=rf"^J-05 #{len(rows) + i + 1} "):
+        assert_j05(rows[:i] + [dict(original, key="新鍵")] + rows[i:])
