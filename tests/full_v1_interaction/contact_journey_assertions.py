@@ -88,7 +88,8 @@ def assert_j03(events: Events) -> None:
     quote = t.expect("quote_result", "quote", **query, **terms)["quote"]
     current = dict(**work, **new, change_of=target, quote=quote, **terms)
     t.expect("readback", **current, spoken=True)
-    t.expect("late_quote", **source, **old)
+    late = t.expect("late_quote", "quote", **source, **old)
+    t.check(late["quote"] != quote, "新舊報價識別重用")
     t.expect("quote_view", **current, consent=None, playback=False)
     for response in ("嗯", "沉默"):
         t.expect("response", **work, value=response)
@@ -125,6 +126,7 @@ def assert_j04(events: Events) -> None:
     t.expect("accepted", **route, source="電話系統")
     t.expect("transfer_view", **route, state="等待接手", owner="AI")
     agent = t.expect("brief", "agent", **pending, call=call, transfer=transfer, eligible=True)["agent"]
+    t.check(agent != "AI", "接手者須為真人")
     result = t.expect("transfer_result", "status", **route, source="電話系統", agent=agent)
     t.check(result["status"] in ("CONNECTED", "NO_ANSWER"), "缺少接通或無人接聽證據")
     if result["status"] == "CONNECTED":

@@ -105,7 +105,7 @@ def correction(status):
         event("query_view", **work, **new, status="查詢中", quote=None),
         event("quote_result", **source, **terms),
         event("readback", **work, **terms, spoken=True),
-        event("late_quote", **source, **old),
+        event("late_quote", **source, **old, quote="報價1"),
         event("quote_view", **work, **terms, consent=None, playback=False),
         event("response", **work, value="嗯"),
         event("consent_view", **work, version=2, quote="報價2", accepted=False),
@@ -166,3 +166,73 @@ def redial(method):
 @pytest.mark.parametrize("method", [None, "回撥", "原渠道回覆"])
 def test_j04(method):
     check_trace(assert_j04, "J-04", redial(method))
+
+
+@pytest.mark.parametrize(("check", "rows", "kind", "changes"), [
+    (assert_j02, inquiry("早餐"), "public_reply", dict(included=True)),
+    (assert_j02, inquiry("接送"), "terms_view", dict(source="官網")),
+    (assert_j02, inquiry("接送"), "identity_view", dict(order="O")),
+    (assert_j02, inquiry("接送"), "verified", dict(proof=" ")),
+    (assert_j02, inquiry("接送"), "linked", dict(reliable=False)),
+    (assert_j02, inquiry("接送"), "order_lookup", dict(subject="他人")),
+    (assert_j02, inquiry("接送"), "order_result", dict(shop="他店")),
+    (assert_j02, inquiry("接送"), "order_view", dict(case="新案")),
+    (assert_j02, inquiry("接送"), "addon_reply", dict(price=500)),
+    (assert_j02, inquiry("接送"), "addon_reply", dict(capacity=1)),
+    (assert_j02, inquiry("接送"), "reassess", dict(work="其他")),
+    (assert_j02, inquiry("接送"), "case_view", dict(order="O")),
+    (assert_j02, inquiry("接送"), "case_view", dict(public=True)),
+    (assert_j02, inquiry("接送"), "case_view", dict(transaction_complete=True)),
+    (assert_j03, correction("HELD"), "stop", dict(output="不同輸出")),
+    (assert_j03, correction("HELD"), "invalidate", dict(key="H")),
+    (assert_j03, correction("HELD"), "hold_result", dict(system="其他")),
+    (assert_j03, correction("HELD"), "change_policy", dict(allowed=False)),
+    (assert_j03, correction("HELD"), "quote_lookup", dict(change_of=None)),
+    (assert_j03, correction("ABSENT"), "quote_lookup", dict(people=2)),
+    (assert_j03, correction("ABSENT"), "wait", dict(spoken=False)),
+    (assert_j03, correction("ABSENT"), "readback", dict(total=2400)),
+    (assert_j03, correction("ABSENT"), "quote_view", dict(version=1)),
+    (assert_j03, correction("ABSENT"), "late_quote", dict(quote="報價2")),
+    (assert_j03, correction("ABSENT"), "quote_view", dict(quote="報價1")),
+    (assert_j03, correction("ABSENT"), "consent_view", dict(accepted=True)),
+    (assert_j03, correction("ABSENT"), "spoken_consent", dict(explicit=False)),
+    (assert_j03, correction("ABSENT"), "spoken_consent", dict(quote="報價1")),
+    (assert_j03, correction("HELD"), "spoken_consent", dict(version=1)),
+    (assert_j03, correction("HELD"), "spoken_consent", dict(click_required=True)),
+    (assert_j03, correction("HELD"), "summary_view", dict(playback=True)),
+    (assert_j03, correction("UNKNOWN"), "pending_view", dict(complete=True)),
+    (assert_j04, redial(None), "disconnect_view", dict(consent="失效版")),
+    (assert_j04, redial(None), "lookup", dict(key="新鍵")),
+    (assert_j04, redial(None), "caller_view", dict(private=True)),
+    (assert_j04, redial(None), "verified", dict(subject="他人")),
+    (assert_j04, redial(None), "resume", dict(case="另案")),
+    (assert_j04, redial(None), "transfer_view", dict(state="人員已接手")),
+    (assert_j04, redial(None), "brief", dict(agent="AI")),
+    (assert_j04, redial(None), "transfer_result", dict(source="轉接請求")),
+    (assert_j04, redial(None), "granted", dict(agent="其他人")),
+    (assert_j04, redial("回撥"), "contact_policy", dict(valid=False)),
+    (assert_j04, redial("原渠道回覆"), "todo", dict(method="回撥")),
+    (assert_j04, redial("回撥"), "todo", dict(duty="晚班")),
+    (assert_j04, redial("回撥"), "followup_view", dict(minutes=5)),
+    (assert_j04, redial("回撥"), "followup_view", dict(taken=True)),
+    (assert_j04, redial("回撥"), "case_view", dict(refund=None)),
+    (assert_j04, redial("回撥"), "case_view", dict(resolved=True)),
+])
+def test_wrong_observation(check, rows, kind, changes):
+    i = next(i for i, row in enumerate(rows) if row["kind"] == kind)
+    with pytest.raises(AssertionError, match=rf" #{i + 1} "):
+        check(rows[:i] + [rows[i] | changes] + rows[i + 1:])
+
+
+@pytest.mark.parametrize(("check", "rows", "action", "after"), [
+    (assert_j02, inquiry("接送"), "order_lookup", "split"),
+    (assert_j03, correction("UNKNOWN"), "hold", "hold_result"),
+    (assert_j04, redial(None), "send", "disconnect"),
+    (assert_j04, redial("回撥"), "transfer", "end_transfer"),
+])
+def test_replay(check, rows, action, after):
+    sent = next(row for row in rows if row["kind"] == action)
+    i = next(i for i, row in enumerate(rows) if row["kind"] == after) + 1
+    for repeat in (sent, sent | {"key": "新鍵"}):
+        with pytest.raises(AssertionError, match=rf" #{i + 1} "):
+            check(rows[:i] + [repeat] + rows[i:])
