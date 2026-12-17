@@ -307,13 +307,14 @@ class FulfillmentService:
             lock_booking_owner(conn, tenant_id, payload["case_id"], payload.get("owner_revision"))
             request_snapshot = _booking_snapshot(payload, decision_id)
             if (target_hash(request_snapshot) != payload.get("confirmation_target_hash")
-                    or request_snapshot["manifest_items"] != payload["manifest_items"]):
+                    or canonical_json.payload_hash(request_snapshot["manifest_items"])
+                    != canonical_json.payload_hash(payload["manifest_items"])):
                 raise WorkPhaseMismatchError("booking confirmation target changed")
             approval_repository.approve_decision(
                 conn, tenant_id=tenant_id, decision_id=decision_id, reviewed_revision=expected_revision,
                 selected_option_id=selected_option_id, approval_id=approval_id, approved_by=approved_by,
                 verified_actor_ref=verified_actor_ref, approved_payload=decision["display_payload"],
-                payload_hash=decision["payload_hash"], scope_manifest=scope_manifest, approved_at=approved_at,
+                payload_hash=decision["payload_hash"], scope_manifest=payload["manifest_items"], approved_at=approved_at,
                 expires_at=str(decision["expires_at"]),
             )
             task_id = _new_id()
@@ -724,7 +725,8 @@ class FulfillmentService:
         approval = approval_repository.get_approval_record(conn, tenant_id=tenant_id, approval_id=str(approval_id))
         if approval is None or approval["payload_hash"] != canonical_json.payload_hash(approval["approved_payload"]):
             raise WorkPhaseMismatchError("booking approval payload integrity check failed")
-        if not _booking_scope_matches(approval["scope_manifest"]):
+        if canonical_json.payload_hash(approval["scope_manifest"]) != canonical_json.payload_hash(
+                approval["approved_payload"].get("manifest_items")):
             raise WorkPhaseMismatchError("booking approval scope no longer matches the task")
         snapshot = task["request_snapshot"]
         payload = approval["approved_payload"]
@@ -746,7 +748,8 @@ class FulfillmentService:
         if payload.get("approval_id") != approval_id:
             raise WorkPhaseMismatchError("booking approval no longer binds the task request")
         expected = _booking_snapshot(payload, approval["decision_id"])
-        if (target_hash(expected) != payload.get("confirmation_target_hash")
+        if (canonical_json.payload_hash(expected["manifest_items"]) != canonical_json.payload_hash(approval["scope_manifest"])
+                or target_hash(expected) != payload.get("confirmation_target_hash")
                 or task["request_hash"] != canonical_json.payload_hash(expected)
                 or task["request_hash"] != canonical_json.payload_hash(snapshot)):
             raise WorkPhaseMismatchError("booking approval no longer binds the task request")
