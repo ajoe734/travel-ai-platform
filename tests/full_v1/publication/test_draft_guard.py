@@ -184,3 +184,13 @@ def test_change_after_claim(repo, draft):
     assert result.message == "DRAFT_SOURCE_CHANGED"
     assert not result.retryable
     ota.submit_publication.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["publication_sources", "eng11_proposal"])
+def test_proposal_cannot_supply_reserved_fields(repo, draft, field):
+    svc, conn, _, proposal, *_ = draft
+    # 即使合併後與已批准的欄位完全相符，也不能由提案提供可信引用。
+    proposal["content_diff"][field] = repo.get_service_version.return_value["content"][field]
+    intents, blocked = prepare(svc, conn)
+    assert not intents
+    assert blocked[0]["failure_reason"] == "DRAFT_RESERVED_FIELD"
