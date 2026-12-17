@@ -50,3 +50,15 @@
 `python3 -m unittest discover -s tests/full_v1/billing -v` 退出 0，8 通過、0 失敗、0 略過。
 `python3 scripts/validate_repository.py` 退出 0，靜態檢查通過。PG、成員授權、正式事件、供應商與部署未執行，
 保留母卡驗收。此處不代表同版 CI、獨立審查或合併已通過。
+
+## PR #51 共用 CI 失敗後複驗
+
+[原 validate](https://github.com/ajoe734/travel-ai-platform/actions/runs/50057637937/job/154319884076)
+與 [#57 定位紀錄](../../../support/unblock/FV1-BILLING-DEV-2/FV1-BILLING-DEV-2-UNBLOCK-MANUAL-UNBLOCK.md)
+指出訂位測試的批准讀回問題。以下使用 pytest 8.3.4，舊版由 git archive 解出，新版合入含 #53 的 dev
+`a6a7e83b65d56559692b30dce22cce63b6686d47`。對帳函式與測試均未改動。
+
+| 觸發情境 | 依據與修正 | 舊版 → 合併版 | 命令與結果 | 限制 |
+| --- | --- | --- | --- | --- |
+| 批准後派送與 UNKNOWN 重播 | tests/full_v1/booking/test_quote_revision.py 的 booking 替身經 #53 store_approval 讀回同版 APPROVED，保留 dispatch_booking 的正式檢查 | `414e1c6bd1696cf699b21780a4e42f6dbe224733` 14 通過、6 失敗、0 略過 → `9668a7119408c85249fa9c5b80a5ab6801c66b24` 訂位與帳務 37 通過、0 失敗、0 略過 | 舊版 `python -m pytest tests/full_v1/booking/test_quote_revision.py -q --tb=line` 退出 1，合併版 `python -m pytest tests/full_v1/booking tests/full_v1/billing -q --tb=line` 退出 0 | 訂位儲存與供應商使用替身 |
+| 上表五項與共用回歸 | 同一合併版，帳務直接呼叫 reconcile | 帳務 8 項全通過，非 DB 561 通過、0 失敗、0 略過、307 警告 | 前述 unittest、`python -m pytest tests --ignore=tests/db -q --tb=line`、`python3 scripts/validate_repository.py`、`git diff --check origin/dev` 均退出 0 | 最終文件版重跑結果見 handoff，PG 及外部驗收範圍同上 |
