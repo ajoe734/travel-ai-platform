@@ -17,7 +17,7 @@ def assert_j02(events: Events) -> None:
     source = t.expect("terms", "source", **plan, web="含", ota_a="不含", ota_b="依加購",
                       until="2027-06-30", historical_price=500)
     t.expect("terms_view", **plan, source=source["source"], until="2027-06-30")
-    t.expect("public_reply", **plan, included=False, private=False,
+    t.expect("public_reply", **plan, source=source["source"], included=False, private=False,
              meeting="碼頭集合" if ask["topic"] == "接送" else None)
     request = t.expect("private_request", "work", "photo", **case, channel="官網", evidence="姓名")
     work = dict(**case, work=request["work"])

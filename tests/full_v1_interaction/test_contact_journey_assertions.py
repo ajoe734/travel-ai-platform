@@ -19,7 +19,7 @@ def inquiry(topic):
         event("terms", **plan, source="S", web="含", ota_a="不含", ota_b="依加購",
               until="2027-06-30", historical_price=500),
         event("terms_view", **plan, source="S", until="2027-06-30"),
-        event("public_reply", **plan, included=False, private=False,
+        event("public_reply", **plan, source="S", included=False, private=False,
               meeting={"早餐": None, "接送": "碼頭集合"}[topic]),
         event("private_request", **work, photo="P", channel="官網", evidence="姓名"),
         event("identity_view", **work, verified=False, order=None),
@@ -236,3 +236,11 @@ def test_replay(check, rows, action, after):
     for repeat in (sent, sent | {"key": "新鍵"}):
         with pytest.raises(AssertionError, match=rf" #{i + 1} "):
             check(rows[:i] + [repeat] + rows[i:])
+
+
+def test_connected_without_control():
+    rows = redial(None)
+    i = next(i for i, row in enumerate(rows) if row["kind"] == "transfer_result") + 1
+    rows[i] = rows[i] | dict(state="人員已接手", owner="王")
+    with pytest.raises(AssertionError, match=rf"J-04 #{i + 1} transfer_view.state"):
+        assert_j04(rows)
