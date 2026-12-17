@@ -136,7 +136,7 @@ def test_dispatch_rejects_replaced_customer(monkeypatch):
 
 @pytest.mark.parametrize("fault", ["extra_parameter", "version", "condition", "claim_version", "claim_condition", "claim_numeric", "scope"])
 def test_dispatch_rejects_unapproved_booking_content(monkeypatch, fault):
-    from connectors.idempotency import request_hash
+    from services.authorization.canonical_json import payload_hash
     from services.fulfillment.errors import WorkPhaseMismatchError
     from tests.full_v1.booking.quote_revision_cases import SENT_AT
 
@@ -144,8 +144,8 @@ def test_dispatch_rejects_unapproved_booking_content(monkeypatch, fault):
     claimed = dict(task, status="EXECUTING", lease_fence_token=1)
     changed = claimed if fault.startswith("claim_") else task
     if fault == "extra_parameter":
-        changed["request_snapshot"] = dict(task["request_snapshot"], currency="USD")
-        changed["request_hash"] = request_hash(changed["request_snapshot"])
+        changed["request_snapshot"] = dict(task["request_snapshot"], extra="USD")
+        changed["request_hash"] = payload_hash(changed["request_snapshot"])
         claimed.update(request_snapshot=changed["request_snapshot"], request_hash=changed["request_hash"])
     elif fault == "scope":
         record["scope_manifest"][0]["account"] = "another-account"

@@ -92,7 +92,7 @@ def approve(pending_booking, monkeypatch):
     execution.get_execution_task.return_value = task
     work.get_work.return_value = {"status": "RUNNING", "revision": 3}
     assert record["payload_hash"] == canonical_json.payload_hash(record["approved_payload"])
-    assert task["request_hash"] == request_hash(task["request_snapshot"])
+    assert task["request_hash"] == canonical_json.payload_hash(task["request_snapshot"])
     assert task["business_key"] == "booking.create:" + record["approved_payload"]["quote_id"]
     connector.reset_mock()
     return svc, conn, connector, execution, task, record
@@ -146,7 +146,7 @@ def test_dispatch_approval(booking, name):
     if name in ("date", "party"):
         snapshot = task["request_snapshot"]
         snapshot.update(session_id=case.current.session_id, party_size=case.current.party_size)
-        task["request_hash"] = request_hash(snapshot)
+        task["request_hash"] = canonical_json.payload_hash(snapshot)
     if name == "amount":
         # 改寫已接受總額會破壞原雜湊。
         record["approved_payload"]["total_amount_minor_units"] = str(
