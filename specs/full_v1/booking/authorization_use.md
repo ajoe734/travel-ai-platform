@@ -68,3 +68,53 @@ python3 scripts/validate_repository.py
 | 唯一 use 與首送重驗 | 第一命令在修正版仍退出 1，consume 次數 0。claim 前後的 use 指標一致性無法證明授權存在或有效 | 尚缺商家授權、旅客證據與撤回、版本及期限的正式授權查核 |
 | 競爭及 UNKNOWN | 第二命令退出 0，28 skipped。另以 pytest -q -rs tests/db/full_v1_booking 確認缺隔離資料庫連線 | 尚無 PG 同鍵消耗、重播、派送競爭與重啟查核證據 |
 | 報價與復原 | 第二命令 134 passed、7 個 jsonschema 棄用警告。第三命令退出 0 | 僅模擬與靜態檢查。未跑完整復原演練、真實供應商、部署或候選 CI |
+
+## 2026-12-18 續作，交易內資源核對與持久來源盤點
+
+沿 71773beb 合併 origin/dev 5733b243（d10c9a9）。上輪第 2 項呼叫端已納入範圍。
+本輪只完成資源核對，仍不可接回 FV1-BOOKING。沒有建立正式授權候選。
+
+### 仍需 Supervisor 補入原卡的範圍
+
+已核對 db/migrations/0001 至 0014 的全部 up SQL 及共用授權讀寫路徑。
+
+- 0001、0002、0004 的 case_record、work、work_context、quote_snapshot、order_record
+  足以核對租戶、案件控制版本、原報價、訂單及金額。execution_repository.create_execution_task
+  寫死 owner_revision=0，因此既有非零控制版本會被攔截。完整接入時須在展示綁定當期版本，
+  在同交易對新建的無 use 根任務有條件設定該版並重讀，不能在派送時追認新版本。
+- 0014 的 store_membership 僅界定登入據點。identity_link 是渠道身分連結，ownership 是控制權沿革，
+  capability_evidence 只對帳號及操作記錄能力等狀態。均無法驗證指定 EMPLOYEE 的 verified_actor_ref
+  及對指定 decision 的 approve_decision、retain_approval 或對 Work 的 execute 權限。
+- 0003 approval_record 的 verified_actor_ref、confirmation_evidence 為文字欄位。customer_consent
+  是 record_consent 查證以後的不可變輸出，缺少原件 method、response、覆誦證據及撤回狀態。
+  approval_revocation 撤回的是批准。0006 voice_turn 與 services/voice/consent.py 的 Verifier
+  不能依同租戶 evidence_ref 讀出符合 validate_evidence 的持久證詞。0005 的冪等紀錄
+  不能由訂位服務自行填入作為身分驗證。0007 至 0013 亦無上述來源。
+- 請協調序號並增列 `db/migrations/0015_booking_authority_sources.up.sql`、
+  `db/migrations/0015_booking_authority_sources.down.sql`、
+  `db/repository/booking_authority_sources.py` 及 `tests/db/full_v1_booking/test_authority_sources.py`。
+  由可信驗證端寫入租戶、身分證據、資源、動作、時效及撤回，另保存以租戶和 evidence_ref
+  定位的明確確認原件、nonce、主體、案件、目標版本與雜湊、語音覆誦參照及撤回。
+  需隔離寫入權、租戶 RLS、可序列化的撤回與查核、跨租戶拒絕測試。訂位端只讀，
+  仍沿用 PostgresAuthorizationRepository 的簽發、消耗與派送判定。不得用申請參數補寫原件。
+
+### 驗證
+
+重現 79ba0f8594f2f2ae03ccc8028db79a09b11cf048，修正 946d487847af28a85779482d09eecd0cc410facc。
+窄測與 probe、靜態檢查沿用上節命令。合跑命令如下。
+
+```sh
+python3 -m pytest --import-mode=importlib -q --disable-warnings tests/full_v1/{booking,authorization,voice,ops/test_recovery_quote_contract.py} tests/db/{full_v1_booking,full_v1_authorization,full_v1_voice,test_fulfillment_workflow.py,test_voice_multimedia.py}
+```
+
+| 驗收項 | 位置、結果與限制 |
+| --- | --- |
+| 首送資源錯綁 | test_dispatch_requires_current_booking_resources 舊版三例均到模擬外呼後故障點，窄測 3 failed、8 passed。dispatch_booking 在 claim 後、attempt 前呼叫 booking_authority.check_booking_resources，鎖定同案可變資料並驗證不可變報價。修後窄測退出 0，11 passed，含先前六例。 |
+| 唯一 use 與首送重驗 | 合併後與修正版 probe 均退出 1，consume 0 次。仍有舊批准路徑，未完成 EMPLOYEE 逐筆批准、獨立 CUSTOMER 確認、mark_dispatched 及其撤回與失效查核。資源核對不能代替授權。 |
+| 競爭與重啟 | 新增 test_takeover_rolls_back_booking_claim，透過正式 Case 接手及獨立 worker 交易核對零派送和回滾。尚缺訂位同鍵唯一消耗及綁定後 UNKNOWN 重啟證據。 |
+| 報價、語音與復原 | 本機合跑退出 0，187 passed、67 skipped（無隔離 PG 連線）、7 warnings。validate_repository 退出 0。未跑完整復原演練、真實供應商或上線。 |
+
+[946d487 hosted run 50120450652](https://github.com/ajoe734/travel-ai-platform/actions/runs/50120450652)
+三個 job 均成功。非 DB 1203 passed，PostgreSQL 312 passed，日誌確認
+test_takeover_rolls_back_booking_claim 與 test_customer_record_is_not_a_verified_merchant_basis 均 PASSED。
+此為資源核對提交的分支 CI，未證明原始 probe 已修復。
