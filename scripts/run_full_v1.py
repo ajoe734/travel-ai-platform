@@ -1,0 +1,124 @@
+"""隔離 PostgreSQL 合成情境。只允許本機資料庫，無應用伺服器。"""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from uuid import uuid5
+
+ROOT = Path(__file__).resolve().parents[1]
+MARKER = "FV1-INTEGRATE-DEV-2 disposable"
+
+
+class StartupError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise StartupError(message)
+
+
+def configuration(env):
+    require(env.get("FV1_PROVIDER_MODE", "offline") == "offline", "只允許 offline")
+    require(not any(k.startswith("PG") or k.endswith("DATABASE_URL") for k in env),
+            "請移除 PG* 和共用 DATABASE_URL 設定")
+    name = env.get("FV1_DEV_DB", "")
+    require(re.fullmatch(r"fv1_dev_[0-9a-f]{16}", name), "缺少或無效的 FV1_DEV_DB")
+    port = env.get("FV1_DEV_PORT", "5432")
+    require(re.fullmatch("[0-9]{1,5}", port) and 0 < int(port) <= 65535, "FV1_DEV_PORT 無效")
+    common = dict(host="127.0.0.1", hostaddr="127.0.0.1", port=port, dbname=name,
+                  connect_timeout=5, sslmode="disable", gssencmode="disable")
+    admin = env.get("FV1_DEV_ADMIN_PASSWORD")
+    app = env.get("FV1_DEV_APP_PASSWORD")
+    require(admin and app and admin != app, "需要不同的管理與應用測試密碼")
+    return (dict(common, user="postgres", password=admin),
+            dict(common, user=name + "_app", password=app))
+
+
+def offline(event, args):
+    # libpq 使用上方固定的數字位址。Python 端不需要任何 DNS 或 socket 連線。
+    if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto"):
+        raise StartupError("已封鎖外連")
+
+
+def bootstrap(admin, app):
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+    from db import migrate
+    from db.repository import db, full_v1, work_repository
+    from db.seeds import full_v1 as seed
+
+    migrations = migrate.discover_migrations()
+    require([m.version for m in migrations[:14]] == [f"{i:04}" for i in range(1, 15)],
+            "缺少 0001–0014 遷移")
+    actor = uuid5(seed.DEFAULT, "dev-actor")
+    stores = [seed.ids(seed.DEFAULT, label) for label in ("north", "south")]
+    with psycopg.connect(**admin, autocommit=True) as conn:
+        target = conn.execute("""SELECT current_database(), shobj_description(oid,'pg_database')
+                                 FROM pg_database WHERE datname=current_database()""").fetchone()
+        require(target == (admin["dbname"], MARKER), "資料庫未標記為可拋棄")
+        require(conn.execute("SELECT pg_try_advisory_lock(41914)").fetchone()[0], "已有初始化進行中")
+        with psycopg.connect(**app) as login:
+            require(login.execute("""SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole
+                                    OR rolcreatedb) AND pg_has_role('app_role','MEMBER')
+                                    AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname='app_role'
+                                                    AND (rolsuper OR rolbypassrls OR rolcanlogin))
+                                    FROM pg_roles WHERE rolname=session_user""").fetchone() == (True,),
+                    "需要非管理員 app_role 成員")
+        fresh = not conn.execute("""SELECT EXISTS (SELECT FROM pg_class c JOIN pg_namespace n
+                                    ON n.oid=c.relnamespace WHERE n.nspname !~ '^pg_'
+                                    AND n.nspname <> 'information_schema')""").fetchone()[0]
+        if fresh:
+            migrate.upgrade(conn, migrations, None)
+        require(conn.execute("SELECT to_regclass('public.schema_migrations')").fetchone()[0]
+                and conn.execute("SELECT version,name FROM schema_migrations ORDER BY version").fetchall()
+                == [(m.version, m.name) for m in migrations], "非空資料庫遷移不符，停止寫入")
+        if fresh:
+            with conn.transaction():
+                seed.baseline(conn)
+                seed.enroll(conn, seed.DEFAULT, actor, app["user"])
+        require(set(conn.execute("SELECT id::text,environment,organization_id FROM tenant").fetchall())
+                == {(x["store"], "TEST", seed.DEFAULT) for x in stores}, "據點不符")
+        with db.connect(make_conninfo(**app)) as client:
+            for x, other in (stores, reversed(stores)):
+                with full_v1.store_transaction(client, tenant_id=x["store"], actor_id=actor):
+                    if fresh:
+                        seed.itinerary(client, x)
+                    require(work_repository.get_work(client, tenant_id=x["store"], work_id=x["work"])
+                            and client.execute("SELECT id::text FROM source_version").fetchall()
+                            == [(x["version"],)], "工作或來源不符")
+                    require(work_repository.get_work(client, tenant_id=other["store"],
+                                                     work_id=other["work"]) is None
+                            and full_v1.current_source(client, other["version"], "QUOTE") is None,
+                            "跨店資料可見")
+                    require(client.execute("SELECT count(*) FROM supply_item").fetchone() == (4,)
+                            and client.execute("SELECT count(*) FROM notification_condition").fetchone()
+                            == (1,), "分項或通知責任不完整")
+        counts = conn.execute("""SELECT (SELECT count(*) FROM tenant), (SELECT count(*) FROM work),
+                                 (SELECT count(*) FROM source_version)""").fetchone()
+        require(counts == (2, 2, 2), "資料筆數不符")
+        return dict(mode="offline", application_ready=False, seeded=fresh,
+                    stores=counts[0], works=counts[1], source_versions=counts[2])
+
+
+def main():
+    if len(sys.argv) != 1:
+        print("不接受命令列參數，請參閱 docs/operations/full-v1-dev.md", file=sys.stderr)
+        return 2
+    sys.path.insert(0, str(ROOT))
+    sys.addaudithook(offline)
+    try:
+        print(json.dumps(bootstrap(*configuration(os.environ))))
+        return 0
+    except StartupError as exc:
+        print(exc, file=sys.stderr)
+    except ImportError:
+        print("缺少依賴，請安裝 db/requirements.txt", file=sys.stderr)
+    except Exception as exc:
+        print(f"資料庫或情境檢查失敗 ({type(exc).__name__})，請檢查連線、權限及遷移", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
