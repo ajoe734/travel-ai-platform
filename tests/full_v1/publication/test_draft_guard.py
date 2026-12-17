@@ -10,7 +10,7 @@ from services.authorization.canonical_json import payload_hash
 from services.organization.context import ExecutionContext
 from services.organization.effective_scope import Principal, Scope
 from services.publication.draft_guard import capture_sources
-from services.publication.service import PublicationService
+from services.publication.service import PublicationError, PublicationService
 from tests.full_v1.publication.test_channel_resume import connector_for, record, repo
 from tests.full_v1.publication.channel_resume_cases import NOW, TARGETS, TENANT
 
@@ -362,3 +362,13 @@ def test_partial_channel_assets(repo, draft, change, rejected):
             assert result.status == "PENDING"
             ota.submit_publication.assert_called_once_with(TENANT, intent.business_key, intent.channel, "2", NOW,
                                                            simulate_response_lost=False)
+
+
+@pytest.mark.parametrize("content", [None, [], "invalid", 1])
+def test_invalid_approved_content(draft, content):
+    svc, conn, _, proposal, *_ = draft
+    approval = approval_repository.get_approval_record.return_value
+    approval["approved_payload"]["content"] = content
+    approval["payload_hash"] = payload_hash(approval["approved_payload"])
+    with pytest.raises(PublicationError, match="^DRAFT_SCOPE_MISMATCH$"):
+        svc.approved_sources(conn, tenant_id=TENANT, approval_id="a", service_id="tour", proposal=proposal)

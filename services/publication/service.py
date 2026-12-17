@@ -112,7 +112,10 @@ class PublicationService:
         approval = approval_repository.get_approval_record(conn, tenant_id=tenant_id, approval_id=approval_id)
         if not approval:
             raise PublicationError("APPROVAL_NOT_EFFECTIVE")
-        binding = approval["approved_payload"].get("content", {}).get("publication_sources")
+        content = approval["approved_payload"].get("content")
+        if not isinstance(content, dict):
+            raise PublicationError("DRAFT_SCOPE_MISMATCH")
+        binding = content.get("publication_sources")
         if (not isinstance(binding, dict) or binding.get("tenant_id") != tenant_id
                 or binding.get("service_id") != service_id or binding.get("work_id") != proposal["work_id"]
                 or binding.get("scope_revision") != str(ctx.scope.revision)):
