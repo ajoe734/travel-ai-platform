@@ -50,3 +50,53 @@ def test_change_during_lookup(reply, lookup, give_back):
     result = prepare_reply(**reply, draft=draft)
     assert (current.mode, current.version) == (("AI", 2) if give_back else ("HUMAN", 1))
     assert result is None
+
+
+def forbidden(*args):
+    pytest.fail("拒絕或無單號客訴不得查私單")
+
+
+@pytest.mark.parametrize("complaint", [False, True])
+@pytest.mark.parametrize("latest", [
+    None, replace(STATE, tenant_id="other"), replace(STATE, case_id="other"),
+    replace(STATE, mode="HUMAN"), replace(STATE, version=2), STATE,
+])
+def test_final_state(reply, complaint, latest):
+    if complaint:
+        reply.update(purpose="COMPLAINT", order_id=None, read_terms=forbidden,
+                     scale_for=forbidden, resolver=IdentityResolver(forbidden, forbidden))
+    draft = prepare_reply(**reply)
+    assert draft
+    reads = []
+
+    def read_state(tenant, case):
+        reads.append((tenant, case))
+        return STATE if len(reads) == 1 else latest
+
+    reply["read_state"] = read_state
+    result = prepare_reply(**reply, draft=draft)
+    assert reads == [("tenant", "case")] * 2
+    assert result == (draft if latest == STATE else None)
+
+
+def test_missing_at_entry(reply):
+    reply.update(read_state=lambda tenant, case: None, read_terms=forbidden, scale_for=forbidden)
+    assert prepare_reply(**reply) is None
+
+
+@pytest.mark.parametrize("failure_at", [1, 2])
+def test_read_error_never_returns_draft(reply, failure_at):
+    draft = prepare_reply(**reply)
+    assert draft
+    reads = 0
+
+    def read_state(tenant, case):
+        nonlocal reads
+        reads += 1
+        if reads == failure_at:
+            raise TimeoutError("接手來源逾時")
+        return STATE
+
+    reply["read_state"] = read_state
+    with pytest.raises(TimeoutError, match="接手來源逾時"):
+        prepare_reply(**reply, draft=draft)
