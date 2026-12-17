@@ -91,6 +91,14 @@ def reserve_credit_usage(
     Existing HELD reservations reduce the available amount before a checkout is
     dispatched, preventing two concurrent checkouts from overspending a grant.
     """
+    # FOR UPDATE 無法鎖住尚未出現的預留。先依唯一鍵等待，再讓
+    # READ COMMITTED 的下一句查詢取得首筆提交或回滾後的快照。
+    conn.execute(
+        """SELECT pg_advisory_xact_lock(
+               hashtextextended('credit_usage:' || %s::uuid::text || ':' || %s::text, 0)
+           )""",
+        (tenant_id, operation_key),
+    )
     existing = conn.execute(
         """SELECT id, account_id, grant_id, order_id, amount_minor_units, currency, state
              FROM credit_usage_reservation
