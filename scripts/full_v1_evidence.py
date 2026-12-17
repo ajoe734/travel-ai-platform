@@ -31,7 +31,7 @@ RESULT = re.compile(
 )
 PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-CHECKOUT_GROUP = re.compile(r"^##\[group\]Run actions/checkout@\S+$")
+CHECKOUT_GROUP = re.compile(r"^##\[group\]Run actions/checkout(?:@(?P<ref>\S*))?$", re.IGNORECASE)
 CHECKOUT_CMD = re.compile(r"^\[command\](?:/\S+/)?git log -1 --format='?%H'?$")
 FULL_SHA = re.compile(r"'?([0-9a-f]{40})'?")
 RAW_SUFFIXES = (".log", ".txt")
@@ -85,9 +85,11 @@ def parse_ci_log(text):
     first_end = None
     number = 0
     while number < len(lines):
-        if not CHECKOUT_GROUP.match(lines[number].strip()):
+        head = CHECKOUT_GROUP.match(lines[number].strip())
+        if not head:
             number += 1
             continue
+        bad_ref = not head.group("ref")
         end = next((i for i in range(number + 1, len(lines))
                     if lines[i].strip().startswith("##[group]Run ")), len(lines))
         step_found = []
@@ -99,12 +101,12 @@ def parse_ci_log(text):
                     nxt += 1
                 found = FULL_SHA.fullmatch(lines[nxt].strip()) if nxt < end else None
                 step_found.append(found[1] if found else None)
-                if first_end is None:
+                if first_end is None and not bad_ref:
                     first_end = nxt if found else pos
                 pos = nxt + 1 if found else pos + 1
             else:
                 pos += 1
-        checkouts.extend(step_found or [None])
+        checkouts.extend([None] if bad_ref else step_found or [None])
         number = end
     if first_end is None:
         return "\n".join(lines), checkouts

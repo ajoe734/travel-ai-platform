@@ -65,3 +65,12 @@
 
 `pytest tests/full_v1/acceptance`（語法／離線模擬）：58 通過；`python3 scripts/validate_repository.py` 通過。測試用 #50 工作 154315247571（候選 757d54da）／154315282301（合併版 fd0450e2）的檢出 SHA 與去識別化格式的合成紀錄，
 **不是業務實測**；未讀取秘密、未發外部請求、未新增 CI 工作流。資料庫、真實供應商、上線驗證：未執行。外部驗收未執行。
+
+## 退修（Codex 審查 f33fee8）逐項新舊結果
+
+| 項目 | 舊（f33fee8） | 新 |
+| --- | --- | --- |
+| 第二次檢出（異版 MERGE）標頭改 `actions/checkout@`、`actions/checkout`、`Actions/Checkout@v4` 等缺 ref 或大小寫變體 | 標頭不符被跳過，沿用第一次 SHA，錯認 2 passed、checkout_count=1 | 0 passed、無 `raw_receipts`，`ambiguous_checkout_sha`；action 名比對不分大小寫但須完整等於 `actions/checkout`（`-helper` 仍排除），ref 缺漏的步驟記為無法核實（None），不沿用前版 |
+| 同版多次、helper 排除、#50 正反例 | 通過 | 不變 |
+
+驗證：`pytest tests/full_v1/acceptance`、`validate_repository.py` 結果：64 passed、validate 與 diff --check exit 0（語法／離線模擬；資料庫、供應商、上線、外部驗收未執行）。

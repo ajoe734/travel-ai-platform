@@ -300,3 +300,23 @@ def test_checkout_command_and_ref_strict(tmp_path, old, new):
     report = audit(tmp_path, rows_for(s))
     assert report["counts"]["passed"] == 0
     assert report["raw_receipts"] == []
+
+
+@pytest.mark.parametrize("new", ["actions/checkout@", "actions/checkout", "Actions/Checkout@v4",
+                                 "ACTIONS/CHECKOUT", "actions/checkout@ "])
+def test_second_checkout_missing_ref_not_inherit_first(tmp_path, new):
+    s = CANDIDATE
+    lines = log_text(s, checkouts=[s, MERGE]).splitlines()
+    lines[5] = lines[5].replace("actions/checkout@v4", new)
+    write_log(tmp_path, "\n".join(lines) + "\n")
+    report = audit(tmp_path, rows_for(s))
+    assert report["counts"]["passed"] == 0
+    assert report["raw_receipts"] == []
+    assert issues(report)["V1-AT-001"] == ["ambiguous_checkout_sha"]
+
+
+def test_second_same_version_checkout_with_ref_still_ok(tmp_path):
+    s = CANDIDATE
+    write_log(tmp_path, log_text(s, checkouts=[s, s]))
+    report = audit(tmp_path, rows_for(s))
+    assert report["counts"]["passed"] == 2
