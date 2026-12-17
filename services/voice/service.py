@@ -85,7 +85,8 @@ class VoiceService:
         )
         return turn_id
 
-    def _verify(self, conn, session, case, turn, quote_id):
+    def _verify(self, conn: Any, session: dict[str, Any], case: dict[str, Any],
+                turn: dict[str, Any], quote_id: str) -> dict[str, Any] | None:
         if not self._verifier or not turn["transcript_ref"]:
             return None
         tenant_id = session["tenant_id"]
@@ -115,8 +116,8 @@ class VoiceService:
         if not locked:
             raise VoiceSessionNotFound("voice session not found")
         session, case = locked
-        if session["status"] != "ACTIVE":
-            raise VoiceStateConflict("only an ACTIVE session may interrupt for a correction")
+        if session["status"] != "ACTIVE" or session["case_owner_revision"] != case["owner_revision"]:
+            raise VoiceStateConflict("only an ACTIVE session with current ownership may interrupt")
         prior, next_revision = case_repository.revise_demand_with_prior(conn, tenant_id=tenant_id, case_id=session["case_id"])
         voice_repository.interrupt_for_new_demand(conn, tenant_id=tenant_id, session_id=session_id, prior_demand_revision=prior)
         return next_revision

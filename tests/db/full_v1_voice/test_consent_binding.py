@@ -58,10 +58,12 @@ def test_recheck_current_quote_and_scope(conn, tenant_a, tenant_b, case_factory,
             assert voice.verify_consent(conn, **dict(check, current_quote_id=quote["id"])) is None
         assert voice.verify_consent(conn, **dict(check, case_id=other)) is None
         assert voice.verify_consent(conn, **dict(check, turn_id=str(uuid4()))) is None
-        records.clear()
-        assert voice.verify_consent(conn, **check) is None
     with db.tenant_transaction(conn, tenant_b):
         assert voice.verify_consent(conn, **dict(check, tenant_id=tenant_b)) is None
+    with db.tenant_transaction(conn, tenant_a):
+        assert voice.verify_consent(conn, **check) == evidence
+        records.clear()
+        assert voice.verify_consent(conn, **check) is None
 
 
 @pytest.mark.parametrize("change", [dict(response="SILENCE"), dict(confidence=0.3),
@@ -97,7 +99,19 @@ def test_invalidation(conn, tenant_a, binding, event):
                                                 new_owner={"actor_kind": "HUMAN_MERCHANT", "actor_id": str(uuid4())})
             with pytest.raises(VoiceStateConflict):
                 voice.record_turn(conn, **params)
+            with pytest.raises(VoiceStateConflict):
+                voice.interrupt_for_correction(conn, **scope)
         else:
             ordinary = voice.record_turn(conn, **dict(params, quote_id=None))
             assert voice.verify_consent(conn, **dict(check, turn_id=ordinary)) is None
         assert voice.verify_consent(conn, **check) is None
+
+
+def test_foreign_quote_even_with_matching_target(conn, tenant_a, case_factory, binding):
+    voice, params, check, records = binding
+    other = case_factory(tenant_a)
+    with db.tenant_transaction(conn, tenant_a):
+        foreign = offer(conn, tenant_a, other)
+        records[tenant_a, "answer"] = replace(records[tenant_a, "answer"], target_hash=quote_target(foreign))
+        check["turn_id"] = voice.record_turn(conn, **dict(params, quote_id=foreign["id"]))
+        assert voice.verify_consent(conn, **dict(check, current_quote_id=foreign["id"])) is None
