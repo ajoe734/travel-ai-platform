@@ -31,6 +31,9 @@ class HandoffState:
     def __post_init__(self):
         _required(self.tenant_id, self.case_id)
         _require_version(self.version)
+        if type(self.applied_event_ids) is not frozenset:
+            raise ValueError("已套用事件識別必須為 frozenset")
+        _required(*self.applied_event_ids)
         if self.mode not in ("AI", "HUMAN"):
             raise ValueError("接手狀態不合法")
 

@@ -112,3 +112,35 @@
 | 完整回歸與靜態檢查 | 基線僅跑上述探測與單檔 | `python3 -m pytest -q tests/full_v1/conversations` 216 passed，無跳過。`python3 scripts/validate_repository.py`、`git diff --check origin/dev` 及測試均退出 0 |
 
 同版獨審與 CI 由候選流程記錄。未執行資料庫、跨程序、正式派送、真實渠道、供應商及上線驗收，仍由原卡接回。
+
+## FV1-CHANNELS-DEV-10 修訂 v1.3｜已套用事件的完整識別
+
+從 `05d577c9006185de3a4bc1ef5712538b3de87e81` 快轉到 dev
+`e58537ff924fa3c4c2012f1ca73771da8feef32c`。兩筆增量只涉及訂位與結算，未改 conversations。
+`services/conversations/handoff.py` 的 `HandoffState.__post_init__` 要求
+`applied_event_ids` 為內建 `frozenset`，允許空集合。每個成員沿用事件的 `_required`
+規則，須為非空白字串。非法輸入一律拋出 `ValueError`。呼叫端不得把單一字串拆成字元集合。
+`apply_event` 先核對租戶與案件，再以完整原值判斷重播，不裁切、不做子字串比對。
+
+以 `git grep -nE 'HandoffState|applied_event_ids' -- '*.py'` 查核基線。既有測試建構時均用預設空集合，
+含傳入 `ReplyAccess` 的建構函式。`outbound.py` 透過 `read_state` 取值。
+唯一更新路徑是 `apply_event` 用聯集保留歷史並經 `replace` 重建。母卡 FV1-CHANNELS
+於接回步驟 (2) 從同租戶同案的持久紀錄逐筆取得完整事件 ID，依本契約建構狀態。
+
+### 本機驗收紀錄
+
+基線如上，程式及測試版為 `646883801fe710124c7e9019dfc18bf4b8725f1b`，交審版另補本節。
+Python 3 探測依序令 ids 為 `"event-123"` 與 `frozenset({"event-123"})`，呼叫
+`apply_event(HandoffState("t", "c", "HUMAN", 1, ids), HandoffEvent("t", "c", "event-1", "RETURN", 1))`，
+捕捉建構錯誤。單檔命令為 `/tmp/fv1-ch9-env/bin/python -m pytest -q tests/full_v1/conversations/test_handoff_event_ids.py`
+（pytest 8.3.4），完整回歸以同一命令改跑目錄 `tests/full_v1/conversations`。
+
+| 觸發情境與位置 | 基線 | 修正版 |
+| --- | --- | --- |
+| 上述建構及轉移探測 | 字串誤判 DUPLICATE，合法集合 APPLIED，退出 0 | 字串拋出 ValueError，合法集合 APPLIED 至 AI 版本 2，退出 0 |
+| 單檔非法集合、混入非法成員、空集合與完整 ID | 同一測試 13 failed、2 passed，退出 1 | 15 passed，退出 0。新事件只轉移一次，新舊 ID 重播均回傳原狀態 |
+| 既有 test_handoff.py 跨租戶、舊版本與人工持有期間禁止 AI 回覆及操作 | 基線只跑探測與單檔 | 完整回歸 264 passed，無跳過，退出 0 |
+| 契約與靜態檢查 | 沿用 v1.2 | `python3 scripts/validate_repository.py` 與 `git diff --check origin/dev` 均退出 0 |
+
+同版獨審與 CI 由候選流程記錄。僅驗證本機純判定與合成資料。持久化、跨程序、授權、正式派送、
+真實渠道及上線驗收仍由母卡負責，本次未執行。
