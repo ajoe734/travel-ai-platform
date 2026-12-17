@@ -90,6 +90,11 @@ def record_business_fee(
     occurred_at: str, evidence: dict[str, Any],
 ) -> dict[str, Any]:
     """Record a contract-versioned fee once per stable business operation."""
+    # Validate before replay compares values, since True == 1 and False == 0.
+    for field, value in (("usage_quantity", usage_quantity), ("amount_minor_units", amount_minor_units)):
+        if type(value) is not int:
+            raise ValueError(f"{field} must be an integer")
+
     # Use PostgreSQL's UUID identity for both advisory locks and replay comparisons.
     tenant_id, contract_version_id = conn.execute(
         "SELECT %s::uuid::text, %s::uuid::text",
