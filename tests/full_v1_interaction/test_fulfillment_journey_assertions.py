@@ -1,5 +1,7 @@
 """J-05～08 合成觀測只驗斷言。正式畫面、來源與外送由 FV1-APP 收集。"""
 
+from functools import partial
+
 import pytest
 
 from fulfillment_journey_assertions import assert_j05, assert_j06, assert_j07, assert_j08
@@ -59,7 +61,8 @@ def activity():
     order = dict(**slot, order="O", policy="天候免費改期")
     return [
         row("capacity_lookup", **slot),
-        row("capacity", **slot, status="AVAILABLE", seats=2, minimum_age=10),
+        row("capacity", **slot, status="AVAILABLE"),
+        row("conditions", **slot, seats=2, minimum_age=10),
         row("session_view", **slot, status="可參加", seats=2, minimum_age=10),
         row("weather", **order, cancelled=False),
         row("weather_view", **order, status="待確認", complete=False),
@@ -68,13 +71,14 @@ def activity():
 
 def ticket():
     order = dict(order="O", seller="售方", issuer="發行方", operation="I")
-    issued = dict(**order, ticket="T", plan="單次", until="2027-01-31", status="ISSUED")
+    issued = dict(**order, ticket="T", plan="單次", until="2027-01-31", issuance="ISSUED")
     return [
         row("missing_ticket", order="O"),
         row("verified", order="O", proof="V"),
         row("order_lookup", order="O", proof="V", seller="售方"),
         row("order_result", **order, route="原金流", payment="P"),
         row("issue_lookup", **order),
+        row("issue_status", **order, status="ISSUED"),
         row("issue_result", **issued),
         row("delivery_result", **order, ticket="T", attempt="D1", status="FAILED"),
         row("ticket_view", **issued, delivery="待交付", usage="待查", refund=None, complete=False),
@@ -180,3 +184,104 @@ def test_stay(rows):
 @pytest.mark.parametrize("rows", [adjusted(), adjusted(0), adjusted(available=False)])
 def test_ride(rows):
     check_trace(assert_j06, "J-06", rows)
+
+
+def rescheduled():
+    order = dict(source="活動商", session="2027-01-04T10:00+08:00", people=2, age=12,
+                 order="O", policy="天候免費改期", evidence="E")
+    option = dict(**order, replacement="2027-01-05T10:00+08:00", content="原行程",
+                  fee=0, currency="TWD")
+    chosen = dict(**option, choice="C1")
+    services = dict(**chosen, proof="P", transfer="W1", ticket="W2")
+    return activity() + [
+        row("weather", **order, cancelled=True),
+        row("weather_view", **order, status="已取消", complete=False),
+        row("options_view", **option, status="等待選擇", complete=False),
+        row("select", **chosen),
+        row("recheck", **chosen, request="R"),
+        row("replacement_result", **chosen, request="R", offer="Q", valid=True,
+            seats=2, minimum_age=10),
+        row("reschedule", **chosen, offer="Q", key="K"),
+        row("rescheduled", **chosen, offer="Q", key="K", proof="P", status="CONFIRMED"),
+        row("linked", **services, exception="W3"),
+        row("escalate", **chosen, exception="W3", reason="政策外補償", role="有權決策人"),
+        row("change_transfer", **services, key="A"),
+        row("transfer_result", **services, key="A", status="CONFIRMED"),
+        row("activity_view", **services, transport="已確認", admission="待查核", complete=False),
+        row("ticket_result", **services, receipt="V", status="VALID"),
+        row("notify", **services, key="N"),
+        row("notice_result", **services, key="N", receipt="D", status="DELIVERED"),
+        row("activity_view", **services, transport="已確認", admission="已確認",
+            delivery="已送達", complete=True),
+    ]
+
+
+def unavailable(status, label, seats):
+    slot = dict(source="活動商", session="2027-01-04T10:00+08:00", people=2, age=12)
+    return [
+        row("capacity_lookup", **slot),
+        row("capacity", **slot, status=status),
+        row("session_view", **slot, status=label, seats=seats, complete=False),
+    ]
+
+
+@pytest.mark.parametrize("rows", [rescheduled(), unavailable("FAILED", "查詢失敗", None),
+                                  unavailable("FULL", "額滿", 0)])
+def test_activity(rows):
+    check_trace(assert_j07, "J-07", rows)
+
+
+def without_ticket(unknown):
+    order = dict(order="O", seller="售方", issuer="發行方", operation="I")
+    rows = ticket()[:5] + [
+        row("issue_status", **order, status="UNKNOWN" if unknown else "NOT_ISSUED"),
+        row("ticket_view", **order, status="待查核" if unknown else "未出票", ticket=None,
+            delivery=None, usage=None, refund=None, complete=False),
+    ]
+    if unknown:
+        rows.append(row("reconcile", **order))
+    return rows
+
+
+def delivered(usage=None, result="PENDING"):
+    issued = dict(order="O", seller="售方", issuer="發行方", operation="I", ticket="T",
+                  plan="單次", until="2027-01-31", issuance="ISSUED")
+    target = dict(**issued, recipient="新地址", channel="電郵")
+    send = dict(**target, credential="QR", verification="V2", attempt="D2", key="N")
+    view = dict(**issued, delivery="已送達", receipt="D")
+    rows = ticket() + [
+        row("retrieve", **issued, credential="QR"),
+        row("change_contact", order="O", recipient="新地址"),
+        row("verify_contact", **target, verification="V2", allowed=True),
+        row("redeliver", **send),
+        row("delivery_view", **send, status="補送中", complete=False),
+        row("delivery_result", **send, status="DELIVERED", receipt="D"),
+        row("ticket_view", **view, usage="待查", refund=None, complete=True),
+    ]
+    if usage is None:
+        return rows
+    rows += [
+        row("cancel_request", **issued),
+        row("usage_lookup", **issued, redemption="核銷方"),
+        row("usage_result", **issued, redemption="核銷方", usage=usage, policy="未用可全退"),
+    ]
+    if usage != "UNUSED":
+        return rows + [row("ticket_view", **view, usage=usage, refund="待人工處理", complete=False)]
+    refund = dict(**issued, usage="UNUSED", payment="P", route="原金流", policy="未用可全退", key="F")
+    return rows + [
+        row("refund", **refund),
+        row("refund_result", **refund, status=result, reference="F1"),
+        row("ticket_view", **view, usage="UNUSED", reference="F1",
+            refund="外部處理中" if result == "PENDING" else "已退款", complete=result == "REFUNDED"),
+    ]
+
+
+@pytest.mark.parametrize("rows", [without_ticket(True), without_ticket(False), delivered()])
+def test_ticket(rows):
+    check_trace(assert_j08, "J-08", rows)
+
+
+@pytest.mark.parametrize("rows", [delivered("PARTIAL"), delivered("USED"), delivered("UNUSED"),
+                                  delivered("UNUSED", "REFUNDED")])
+def test_cancellation(rows):
+    check_trace(partial(assert_j08, cancel=True), "J-08", rows)

@@ -102,16 +102,16 @@ def assert_j06(events: Events) -> None:
     proof = t.expect("supplier_confirmation", "proof", **change, key=sent["key"],
                      status="CONFIRMED")["proof"]
     t.expect("meeting_result", **new, proof=proof, status="ADJUSTED")
-    _delivery(t, new, proof, {key, sent["key"]})
+    _delivery(t, dict(**new, proof=proof), {key, sent["key"]})
     t.expect("ride_view", **new, proof=proof, status="已確認", hotel_status="已成立",
              activity_status="已調整", delivery="已送達", complete=True)
     t.end()
 
 
-def _delivery(t, scope, proof, used):
-    key = t.expect("notify", "key", **scope, proof=proof)["key"]
+def _delivery(t, scope, used):
+    key = t.expect("notify", "key", **scope)["key"]
     t.check(key not in used, "通知重用操作鍵")
-    t.expect("notice_result", "receipt", **scope, proof=proof, key=key, status="DELIVERED")
+    t.expect("notice_result", "receipt", **scope, key=key, status="DELIVERED")
 
 
 def assert_j07(events: Events) -> None:
@@ -119,14 +119,52 @@ def assert_j07(events: Events) -> None:
     t = _Trace("J-07", events)
     slot = dict(source="活動商", session="2027-01-04T10:00+08:00", people=2, age=12)
     scope, _ = _begin(t, "capacity_lookup", **slot)
-    t.expect("capacity", **scope, **slot, status="AVAILABLE", seats=2, minimum_age=10)
+    status = t.expect("capacity", "status", **scope, **slot)["status"]
+    t.check(status in ("FAILED", "FULL", "AVAILABLE"), "場次結果不符")
+    if status != "AVAILABLE":
+        label, seats = ("查詢失敗", None) if status == "FAILED" else ("額滿", 0)
+        t.expect("session_view", **scope, **slot, status=label, seats=seats, complete=False)
+        t.end()
+        return
+    t.expect("conditions", **scope, **slot, seats=2, minimum_age=10)
     t.expect("session_view", **scope, **slot, status="可參加", seats=2, minimum_age=10)
     order = dict(**scope, **slot, policy="天候免費改期")
     order["order"] = t.expect("weather", "order", **order, cancelled=False)["order"]
     t.expect("weather_view", **order, status="待確認", complete=False)
 
 
-def assert_j08(events: Events) -> None:
+    cancellation = t.expect("weather", "evidence", **order, cancelled=True)["evidence"]
+    t.expect("weather_view", **order, evidence=cancellation, status="已取消", complete=False)
+    option = dict(**order, evidence=cancellation, replacement="2027-01-05T10:00+08:00",
+                  content="原行程", fee=0, currency="TWD")
+    t.expect("options_view", **option, status="等待選擇", complete=False)
+    choice = t.expect("select", "choice", **option)["choice"]
+    selected = dict(**option, choice=choice)
+    request = t.expect("recheck", "request", **selected)["request"]
+    offer = t.expect("replacement_result", "offer", **selected, request=request,
+                     valid=True, seats=2, minimum_age=10)["offer"]
+    key = t.expect("reschedule", "key", **selected, offer=offer)["key"]
+    proof = t.expect("rescheduled", "proof", **selected, key=key, offer=offer,
+                     status="CONFIRMED")["proof"]
+    linked = t.expect("linked", "transfer", "ticket", "exception", **selected, proof=proof)
+    works = [linked[k] for k in ("work", "transfer", "ticket", "exception")]
+    t.check(len(set(works)) == 4, "關聯工作識別重用")
+    # 額外補償另案交決策者，標準改期仍繼續。
+    t.expect("escalate", **selected, exception=linked["exception"], reason="政策外補償",
+             role="有權決策人")
+    services = dict(**selected, proof=proof, transfer=linked["transfer"], ticket=linked["ticket"])
+    transfer = t.expect("change_transfer", "key", **services)["key"]
+    t.check(transfer != key, "接送重用改期鍵")
+    t.expect("transfer_result", **services, key=transfer, status="CONFIRMED")
+    t.expect("activity_view", **services, transport="已確認", admission="待查核", complete=False)
+    t.expect("ticket_result", "receipt", **services, status="VALID")
+    _delivery(t, services, {key, transfer})
+    t.expect("activity_view", **services, transport="已確認", admission="已確認",
+             delivery="已送達", complete=True)
+    t.end()
+
+
+def assert_j08(events: Events, *, cancel: bool = False) -> None:
     """查原出票操作，取回原票，換聯絡方式後補送。"""
     t = _Trace("J-08", events)
     scope, report = _begin(t, "missing_ticket", "order")
@@ -137,7 +175,49 @@ def assert_j08(events: Events) -> None:
     sale = t.expect("order_result", "operation", "payment", **order, route="原金流")
     order["operation"] = sale["operation"]
     t.expect("issue_lookup", **order)
-    issued = dict(**order, plan="單次", until="2027-01-31", status="ISSUED")
+    state = t.expect("issue_status", "status", **order)["status"]
+    t.check(state in ("UNKNOWN", "NOT_ISSUED", "ISSUED"), "出票結果不符")
+    if state != "ISSUED":
+        label = "待查核" if state == "UNKNOWN" else "未出票"
+        t.expect("ticket_view", **order, status=label, ticket=None, delivery=None,
+                 usage=None, refund=None, complete=False)
+        if state == "UNKNOWN":
+            t.expect("reconcile", **order)
+        t.end()
+        return
+    issued = dict(**order, plan="單次", until="2027-01-31", issuance="ISSUED")
     issued["ticket"] = t.expect("issue_result", "ticket", **issued)["ticket"]
     failed = t.expect("delivery_result", "attempt", **order, ticket=issued["ticket"], status="FAILED")
     t.expect("ticket_view", **issued, delivery="待交付", usage="待查", refund=None, complete=False)
+    credential = t.expect("retrieve", "credential", **issued)["credential"]
+    recipient = t.expect("change_contact", "recipient", **scope)["recipient"]
+    target = dict(**issued, recipient=recipient, channel="電郵")
+    verified = t.expect("verify_contact", "verification", **target, allowed=True)["verification"]
+    send = dict(**target, credential=credential, verification=verified)
+    sent = t.expect("redeliver", "key", "attempt", **send)
+    t.check(sent["attempt"] != failed["attempt"] and sent["key"] != order["operation"],
+            "補送重用舊嘗試或出票鍵")
+    delivery = dict(**send, attempt=sent["attempt"], key=sent["key"])
+    t.expect("delivery_view", **delivery, status="補送中", complete=False)
+    receipt = t.expect("delivery_result", "receipt", **delivery, status="DELIVERED")["receipt"]
+    ticket = dict(**issued, delivery="已送達", receipt=receipt)
+    t.expect("ticket_view", **ticket, usage="待查", refund=None, complete=True)
+    if cancel:
+        t.expect("cancel_request", **issued)
+        usage = dict(**issued, redemption="核銷方")
+        t.expect("usage_lookup", **usage)
+        result = t.expect("usage_result", "usage", **usage, policy="未用可全退")["usage"]
+        t.check(result in ("UNUSED", "PARTIAL", "USED"), "核銷結果不符")
+        if result != "UNUSED":
+            t.expect("ticket_view", **ticket, usage=result, refund="待人工處理", complete=False)
+        else:
+            refund = dict(**issued, payment=sale["payment"], route="原金流", usage=result,
+                          policy="未用可全退")
+            key = t.expect("refund", "key", **refund)["key"]
+            t.check(key not in (sent["key"], order["operation"]), "退款重用操作鍵")
+            state = t.expect("refund_result", "status", "reference", **refund, key=key)
+            t.check(state["status"] in ("PENDING", "REFUNDED"), "退款結果不符")
+            done = state["status"] == "REFUNDED"
+            t.expect("ticket_view", **ticket, usage=result, reference=state["reference"],
+                     refund="已退款" if done else "外部處理中", complete=done)
+    t.end()
