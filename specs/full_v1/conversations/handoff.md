@@ -144,3 +144,39 @@ Python 3 探測依序令 ids 為 `"event-123"` 與 `frozenset({"event-123"})`，
 
 同版獨審與 CI 由候選流程記錄。僅驗證本機純判定與合成資料。持久化、跨程序、授權、正式派送、
 真實渠道及上線驗收仍由母卡負責，本次未執行。
+
+## FV1-CHANNELS-DEV-11 修訂 v1.4｜未知操作集合
+
+基線為 dev `3898c648be85c7ff6928364eaa6fea76582b16fa`，實作與測試版為
+`62863bd923c813eb0cc291bb6517724854496863`，交審版另補本節。
+
+`services/conversations/handoff.py` 的 `_require_identifiers` 共用既有事件識別規則。
+`unknown_operations` 必須是內建 `frozenset`，可為空。每個鍵經 `_required` 確認是非空白字串，
+保留完整原值。容器或任一鍵非法即拋出 `ValueError`，不得拆字、轉型或回退為空集合。
+
+- `decide_output` 依序先拒絕跨租戶或跨案、人工持有、過期版本，再驗證集合。
+  預設值仍為空集合。合法集合只會阻擋完整鍵命中的 ACTION，REPLY 可正常送出。
+- `resume_plan` 先確認已交還且當下可見同租戶同案，再驗證集合。
+  `pending_checks` 依字串原值升冪排列，即使沒有可接續內容也保留全部鍵。
+
+以 `git grep -nE 'decide_output|resume_plan|unknown_operations' -- '*.py'` 核對呼叫端。
+基線的產品呼叫只有 `services/conversations/outbound.py::ReplyAccess.allows` 使用預設空集合判定文字回覆。
+其餘為測試，原有顯式清單均為 frozenset。母卡 FV1-CHANNELS 於步驟 (1) 操作送出前與
+(3) 交還接續時，須從執行層取得同租戶同案的權威 UNKNOWN 清單，讀取失敗不可視為空集合。
+
+### 本機驗收紀錄
+
+使用 `/tmp/fv1-ch9-env/bin` 的 Python 3、pytest 8.3.4 及合成資料呼叫正式函式。
+探測沿用新測試的 AI、ACTION、RETURNED、VIEW，依序傳入字串 `"op-123"`、
+`frozenset({"op-123"})`、`frozenset({"op-1"})`，捕捉 ValueError，兩版探測均退出 0。
+
+| 觸發情境與位置 | 基線結果 | 修正版結果 |
+| --- | --- | --- |
+| 同案 AI 的 `decide_output` 判定 ACTION op-1 | 依序 CHECK_REQUIRED、OK、CHECK_REQUIRED | ValueError、OK、CHECK_REQUIRED |
+| TAKEOVER、RETURN 後 `resume_plan` 可見案件 | 字串拆成 `('-', '1', '2', '3', 'o', 'p')`，兩集合各保留單鍵 | 字串拋出 ValueError，兩集合各保留單鍵，多鍵保留前後空白且排序穩定 |
+| `python3 -m pytest -q tests/full_v1/conversations/test_unknown_operations.py`，含可變集合、混入非法鍵、空集合、文字回覆及前置拒絕 | 加入同檔後 36 failed、3 passed，退出 1 | 39 passed，退出 0 |
+| `python3 -m pytest -q tests/full_v1/conversations`，含跨租戶、人工接手、過期版本及事件歷史 | 僅跑探測與單檔 | 303 passed，無跳過，退出 0 |
+| `python3 scripts/validate_repository.py` 與 `git diff --check origin/dev` | 未執行 | 均退出 0 |
+
+Antigravity2 同版獨審與 CI 由候選流程記錄。本次未驗證資料庫、跨程序、正式派送、真實渠道、
+供應商及上線，仍由母卡接回。
