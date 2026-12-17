@@ -101,6 +101,23 @@ def _assert_approval_integrity(conn: Any, *, tenant_id: str, approval_id: str, n
 class PublicationService:
     context: Any = None
 
+    def channel_handoff(self, conn, *, tenant_id: str, publication_id: str) -> dict[str, Any]:
+        """Rebuild one channel view without dispatching or changing its durable status."""
+        from .channel_handoff import describe
+
+        ctx = self.context
+        if ctx is None or ctx.tenant != tenant_id or ctx.conn is not conn:
+            raise PublicationError("PUBLICATION_SCOPE_MISMATCH")
+        ctx.require("MANAGER", "OPERATOR")
+        row = publications.get_publication_service_version(conn, tenant_id=tenant_id,
+                                                            publication_id=publication_id)
+        if not row or row["tenant_id"] != tenant_id or row["id"] != publication_id:
+            raise PublicationError("PUBLICATION_NOT_FOUND")
+        access = publications.get_channel_access(conn, tenant_id=tenant_id, channel=row["channel"],
+            connector_account_id=row["connector_account_id"], environment=row["environment"])
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        return describe(ctx, row, access, now)
+
     def approved_sources(self, conn, *, tenant_id, approval_id, service_id, proposal):
         """Only reuse the original approved references. Never refresh a stale draft."""
         from db.repository import approval_repository
@@ -180,10 +197,13 @@ class PublicationService:
             descriptor = connector.describe_capability("publication.update") if connector else None
             if access is None or not access["publication_enabled"] or (descriptor is not None and not descriptor.is_callable()):
                 reason = (access or {}).get("reason") or "CHANNEL_PUBLICATION_ACCESS_UNAVAILABLE"
-                if descriptor is not None and not descriptor.is_callable():
+                if access and access["publication_enabled"] and descriptor is not None and not descriptor.is_callable():
                     reason = f"CAPABILITY_UNAVAILABLE:{descriptor.support.value}:{descriptor.authorization_state.value}:{descriptor.merchant_consent.value}:{descriptor.operational_availability.value}"
                 row = publications.observe_publication(conn, tenant_id=tenant_id, publication_id=publication_id,
                     expected_revision=publication["revision"], status="BLOCKED", failure_reason=reason)
+                if row and self.context is not None:
+                    row = dict(row, handoff=self.channel_handoff(conn, tenant_id=tenant_id,
+                                                                publication_id=publication_id))
                 blocked.append(row or publication)
                 continue
             version_row = publications.get_service_version(conn, tenant_id=tenant_id, service_version_id=service_version_id)
