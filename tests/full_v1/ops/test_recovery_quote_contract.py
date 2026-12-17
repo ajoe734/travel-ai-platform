@@ -17,6 +17,8 @@ def booking(monkeypatch):
     for name in ("work_repository", "fulfillment_repository", "approval_repository", "execution_repository"):
         monkeypatch.setattr(service, name, Mock())
     monkeypatch.setattr(service.repository_db, "tenant_transaction", lambda conn, tenant: nullcontext())
+    from tests.full_v1.booking.test_quote_revision import authorization_storage
+    authorization_storage(monkeypatch, service.execution_repository)
     service.work_repository.create_work.return_value = {"revision": 1}
     tenant = str(uuid4())
     calls = recovery.ProviderCallRecorder()
