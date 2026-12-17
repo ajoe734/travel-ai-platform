@@ -186,8 +186,8 @@ def test_revoked_merchant_grant_rolls_back_claim(conn, tenant_a, case_factory, f
     source = fulfillment._authority_factory(conn, tenant_a)
     with db.tenant_transaction(conn, tenant_a):
         approval_repository.revoke_approval(
-            conn, tenant_id=tenant_a, revocation_id=str(uuid4()), approval_id=source.grant["id"],
-            revoked_by=source.employee, reason="撤回演練政策", effective_at=source.grant["approved_at"],
+            conn, tenant_id=tenant_a, revocation_id=str(uuid4()), approval_id=source.merchant_approval["id"],
+            revoked_by=source.employee, reason="撤回演練政策", effective_at=source.merchant_approval["approved_at"],
         )
     create = Mock(wraps=connector.create_booking)
     monkeypatch.setattr(connector, "create_booking", create)
@@ -218,7 +218,7 @@ def test_competing_customer_confirmations_create_one_root(conn, tenant_a, case_f
             conn, tenant_id=tenant_a, case_id=case, product_id=SESSION_ID, party_size=2, principal=customer,
             decision_expires_at=synthetic_booking_expiry(fulfillment.catalog), now=now,
         )
-        authority = SyntheticBookingAuthority(conn, tenant_a, accepted, "confirmation-race")
+        authority = SyntheticBookingAuthority(conn, tenant_a, accepted, "confirmation-race", one_off=True)
     fulfillment._authority_factory = lambda conn, tenant: authority
     work_id = accepted["work"]["id"]
     barrier = Barrier(2)
@@ -231,6 +231,7 @@ def test_competing_customer_confirmations_create_one_root(conn, tenant_a, case_f
                     return fulfillment.approve_consent(
                         other, tenant_id=tenant_a, work_id=work_id, decision_id=accepted["decision_id"],
                         expected_revision=1, selected_option_id="approve", approved_by=customer,
+                        merchant_approval_id=authority.merchant_approval["id"],
                         verified_actor_ref="confirmation-race", approved_at=now, now=now,
                         scope_manifest=[dict(item_id="booking", operation="booking.create")],
                     )["task"]["authorization_use_id"]

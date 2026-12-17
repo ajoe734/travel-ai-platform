@@ -57,6 +57,9 @@ TENANT_SCOPED_TABLES = (
     "work_event",
     "decision_request",
     "approval_record",
+    "customer_consent",
+    "execution_authorization",
+    "authorization_use",
     "quote_snapshot",
     "order_record",
     "payment",
@@ -235,7 +238,7 @@ def _booking_catalog(tenant_id: str, booking_mock: Any):
 class SyntheticBookingAuthority:
     """只供隔離演練與 DB 測試，替代外部身分及旅客確認服務。"""
 
-    def __init__(self, conn, tenant, accepted, evidence_ref):
+    def __init__(self, conn, tenant, accepted, evidence_ref, *, one_off=False):
         from db.repository import approval_repository
         from services.authorization.repository import PostgresAuthorizationRepository, ref
         from services.authorization.service import AuthorizationService
@@ -256,20 +259,24 @@ class SyntheticBookingAuthority:
             expires_at=p["expires_at"], method="TEXT_CONFIRMATION", response="EXPLICIT_ACCEPT",
         )
         auth = AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=self))
-        grant = dict(p, max_uses=1, principal_kind="CUSTOMER", root_business_key="policy:" + str(uuid4()))
+        consent = auth.record_customer_consent(tenant_id=tenant, evidence_ref=evidence_ref)
+        p["required_consent_refs"] = [ref(tenant, consent["id"])]
+        basis = p if one_off else dict(
+            p, max_uses=1, principal_kind="CUSTOMER", root_business_key="policy:" + str(uuid4()),
+            required_consent_refs=[],
+        )
         decision, nonce = auth.create_decision(
-            tenant_id=tenant, work_id=p["work_id"], decision_type="AUTHORITY_GRANT",
-            options=[dict(option_id="approve", description="同意演練訂位")], display_payload=grant,
+            tenant_id=tenant, work_id=p["work_id"],
+            decision_type="BOOKING_APPROVAL" if one_off else "AUTHORITY_GRANT",
+            options=[dict(option_id="approve", description="同意演練訂位")], display_payload=basis,
             target_revision=1, expires_at=p["expires_at"], requested_role="EMPLOYEE", created_at=now,
         )
         self.decision_id = decision["id"]
-        self.grant = auth.approve_decision(
+        self.merchant_approval = auth.approve_decision(
             tenant_id=tenant, decision_id=self.decision_id, expected_revision=1, selected_option_id="approve",
             nonce_id=nonce, approved_by=self.employee, verified_actor_ref="synthetic-merchant",
             scope_manifest=p["manifest_items"], approved_at=now, idempotency_key=str(uuid4()),
         )
-        consent = auth.record_customer_consent(tenant_id=tenant, evidence_ref=evidence_ref)
-        p["required_consent_refs"] = [ref(tenant, consent["id"])]
 
     def permits(self, tenant, actor, action, verified_ref, resource_id):
         if tenant != self.payload["tenant_id"]:

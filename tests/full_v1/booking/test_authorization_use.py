@@ -246,3 +246,16 @@ def test_dispatch_requires_bound_use_and_active_grant(monkeypatch, fault):
                              now=SENT_AT, simulate_crash_after_external=True)
     assert repo.mark_dispatched.call_count == execution.record_attempt.call_count == int(not fault)
     assert connector.create_booking.call_count == int(not fault)
+
+
+def test_unconfigured_authority_stops_before_customer_approval(monkeypatch):
+    from services.fulfillment import service
+    from services.fulfillment.booking_authority import booking_authorization
+    from services.fulfillment.errors import WorkPhaseMismatchError
+
+    pending = make_pending_booking(monkeypatch)
+    monkeypatch.setattr(service, "booking_authorization", booking_authorization)
+    with pytest.raises(WorkPhaseMismatchError, match="authority unavailable"):
+        approve(pending, monkeypatch)
+    service.approval_repository.approve_decision.assert_not_called()
+    pending[3].create_execution_task.assert_not_called()

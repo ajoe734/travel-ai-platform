@@ -73,19 +73,26 @@ def booking_authorization(conn, tenant_id, factory):
     ))
 
 
-def authorize_booking(service, snapshot, evidence_ref, now):
+def authorize_booking(service, snapshot, evidence_ref, now, merchant_approval_id):
     from services.authorization.errors import policy_approval_required
     from services.authorization.repository import ref
 
     tenant = snapshot["tenant_id"]
     consent = service.record_customer_consent(tenant_id=tenant, evidence_ref=evidence_ref)
     snapshot["required_consent_refs"] = [ref(tenant, consent["id"])]
-    authorization = service.try_issue_policy_covered_authorization(
+    request = dict(
         tenant_id=tenant, work_id=snapshot["work_id"], root_business_key=snapshot["root_business_key"],
         capabilities=["booking.create"], manifest=snapshot["manifest_items"],
         consent_refs=snapshot["required_consent_refs"], expiry=snapshot["expires_at"],
         issued_at=now, now=now,
     )
+    if merchant_approval_id is not None:
+        # 指標只選擇待核驗的逐筆依據。共用服務仍須驗證 EMPLOYEE、版本與完整內容。
+        authorization = service.issue_execution_authorization(
+            **request, approval_refs=[ref(tenant, merchant_approval_id)],
+        )
+    else:
+        authorization = service.try_issue_policy_covered_authorization(**request)
     if authorization is None:
         raise policy_approval_required("訂位缺少適用的商家政策，須取得商家批准")
     return authorization["id"]

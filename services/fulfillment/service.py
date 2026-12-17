@@ -10,7 +10,7 @@ instance pointed at the same database and given the same ``task_id``/``work_id``
 continues from the durable task/attempt rows (backlog ENG-05 acceptance:
 "Worker 重啟後可延續").
 
-Booking requires verified customer evidence and merchant policy coverage.
+Booking requires verified customer evidence and merchant authorization.
 
 Attempt/lease bookkeeping, business_key dedupe and Work status transitions
 are all real: this is the actual durable executor
@@ -262,6 +262,7 @@ class FulfillmentService:
         approved_at: str,
         now: str,
         booking_deadline_seconds: int = 3600,
+        merchant_approval_id: str | None = None,
     ) -> dict[str, Any]:
         approval_repository.lock_authority(conn, tenant_id)
         work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
@@ -310,6 +311,7 @@ class FulfillmentService:
                     or canonical_json.payload_hash(request_snapshot["manifest_items"])
                     != canonical_json.payload_hash(payload["manifest_items"])):
                 raise WorkPhaseMismatchError("booking confirmation target changed")
+            auth = booking_authorization(conn, tenant_id, self._authority_factory)
             approval_repository.approve_decision(
                 conn, tenant_id=tenant_id, decision_id=decision_id, reviewed_revision=expected_revision,
                 selected_option_id=selected_option_id, approval_id=approval_id, approved_by=approved_by,
@@ -320,8 +322,9 @@ class FulfillmentService:
             work = work_repository.update_work_status(
                 conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="RUNNING",
             )
-            auth = booking_authorization(conn, tenant_id, self._authority_factory)
-            authorization_id = authorize_booking(auth, request_snapshot, verified_actor_ref, now)
+            authorization_id = authorize_booking(
+                auth, request_snapshot, verified_actor_ref, now, merchant_approval_id,
+            )
             task_id = _new_id()
             business_key = request_snapshot["root_business_key"]
             task = execution_repository.create_execution_task(
