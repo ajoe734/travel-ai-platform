@@ -71,11 +71,14 @@ def read_matrix(path=MATRIX, index=INDEX):
 
 
 def parse_ci_log(text):
-    """解析 GitHub Actions 原始紀錄：去時間前綴與 ANSI，取 checkout 群組內的完整 %H。
+    """解析 GitHub Actions 原始紀錄：去時間前綴與 ANSI，逐次判定 checkout 步驟。
 
-    只認 `##[group]Run actions/checkout` 到 `##[endgroup]` 之間的 git log 輸出；
-    群組外的 git log 不算。有檢出時，回傳的文字只含最後一次檢出群組之後的行，
-    先於檢出的結果不可認列。回傳 (文字, 依序出現的檢出 SHA)。"""
+    每個 `##[group]Run actions/checkout` 開始一個檢出步驟，範圍到下一個 `##[group]Run ` 步驟
+    （含其他檢出）或檔尾；`Checking out the ref` 等子群組先結束、之後才輸出
+    `git log -1 --format=%H` 的原格式亦屬同一步驟。步驟內每個 git log 命令都須緊接完整 40 位 SHA，
+    步驟內沒有任何 git log 命令或輸出不完整者記為 None（無法核實，呼叫端拒絕）。
+    步驟外的一般 git log 不算。回傳的文字只含最後一次檢出 SHA 之後的行。
+    回傳 (文字, 依序出現的檢出 SHA，無法核實者為 None)。"""
     lines = [ANSI.sub("", PREFIX.sub("", line, count=1)).rstrip("\r")
              for line in text.splitlines()]
     checkouts = []
@@ -86,18 +89,22 @@ def parse_ci_log(text):
             number += 1
             continue
         end = next((i for i in range(number + 1, len(lines))
-                    if lines[i].strip().startswith("##[endgroup]")), None)
-        if end is None:
-            number += 1  # 群組未結束，視為無法核實
-            continue
-        block = [x.strip() for x in lines[number + 1:end]]
-        for pos, line in enumerate(block):
-            if CHECKOUT_CMD.fullmatch(line):
-                following = next((x for x in block[pos + 1:] if x), "")
-                found = FULL_SHA.fullmatch(following)
-                checkouts.append(found[1] if found else None)
-        last_end = end
-        number = end + 1
+                    if lines[i].strip().startswith("##[group]Run ")), len(lines))
+        step_found = []
+        pos = number + 1
+        while pos < end:
+            if CHECKOUT_CMD.fullmatch(lines[pos].strip()):
+                nxt = pos + 1
+                while nxt < end and not lines[nxt].strip():
+                    nxt += 1
+                found = FULL_SHA.fullmatch(lines[nxt].strip()) if nxt < end else None
+                step_found.append(found[1] if found else None)
+                last_end = nxt if found else pos
+                pos = nxt + 1 if found else pos + 1
+            else:
+                pos += 1
+        checkouts.extend(step_found or [None])
+        number = end
     if last_end is None:
         return "\n".join(lines), checkouts
     return "\n".join(lines[last_end + 1:]), checkouts

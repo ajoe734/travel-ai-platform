@@ -14,7 +14,8 @@ finally:
 
 CANDIDATE = "757d54da36fa25764064f15d7c8de757fdc9f731"
 MERGE = "fd0450e26e71e9b98255d8b5cdd875ca092bcf66"
-JOBS = {CANDIDATE: "154315247571", MERGE: "154315282301"}  # #50 job
+JOBS = {CANDIDATE: "154315247571", MERGE: "154315282301"}  # #50 job ID（去識別化）
+RUNS = {CANDIDATE: "900000000001", MERGE: "900000000002"}  # 獨立去識別化 run_id
 CASES = ["tests/test_flow.py::test_a", "tests/test_flow.py::test_b[x]"]
 T = "2026-12-17T10:00:{:02}.1234567Z "
 
@@ -47,7 +48,8 @@ def rows_for(sha, receipt="job.log", binding=True):
         row["case"] = case
     if binding:
         for row in rows[:2]:
-            row.update(run_id=JOBS.get(sha, "154315247571"), run_attempt=1, job="acceptance")
+            row.update(run_id=RUNS.get(sha, RUNS[CANDIDATE]), run_attempt=1,
+                       job=JOBS.get(sha, JOBS[CANDIDATE]))
     return rows
 
 
@@ -73,7 +75,7 @@ def test_both_checkouts_bind_and_preserve_raw(tmp_path, sha):
     assert "V1-AT-001" not in got and "V1-AT-002" not in got
     raw = report["raw_receipts"][0]
     assert (raw["candidate_sha"], raw["run_id"], raw["run_attempt"], raw["job"]) == (
-        sha, JOBS[sha], "1", "acceptance")
+        sha, RUNS[sha], "1", JOBS[sha])
     assert raw["raw_sha256"] == hashlib.sha256(before).hexdigest()
     assert (tmp_path / "job.log").read_bytes() == before
 
@@ -154,10 +156,51 @@ def test_checkout_must_be_group_and_precede_results(tmp_path):
     write_log(tmp_path, "\n".join(late) + "\n")
     report = audit(tmp_path, rows_for(CANDIDATE))
     assert report["counts"]["passed"] == 0
-    assert issues(report)["V1-AT-001"] == ["missing_log"]
+    assert issues(report)["V1-AT-001"] == ["missing_result"]
     # 合法格式回歸
     write_log(tmp_path, "\n".join(base) + "\n")
     assert audit(tmp_path, rows_for(CANDIDATE))["counts"]["passed"] == 2
+
+
+def test_every_checkout_step_must_be_verified(tmp_path):
+    L = log_text(CANDIDATE).splitlines()
+    for extra in ([L[1], "HEAD is now at fd0450e Merge", L[4]], [L[1]]):
+        write_log(tmp_path, "\n".join(L[:5] + extra + L[5:]) + "\n")
+        report = audit(tmp_path, rows_for(CANDIDATE))
+        assert report["counts"]["passed"] == 0 and report["raw_receipts"] == []
+        assert issues(report)["V1-AT-001"] == ["ambiguous_checkout_sha"]
+    # 第二次 checkout 有命令但輸出不完整
+    broken = L[:5] + [L[1], L[2], "'abc123'", L[4]] + L[5:]
+    write_log(tmp_path, "\n".join(broken) + "\n")
+    assert issues(audit(tmp_path, rows_for(CANDIDATE)))["V1-AT-001"] == ["ambiguous_checkout_sha"]
+    # 同版多次檢出仍認列
+    ok = L[:5] + L[1:5] + L[5:]
+    write_log(tmp_path, "\n".join(ok) + "\n")
+    report = audit(tmp_path, rows_for(CANDIDATE))
+    assert report["counts"]["passed"] == 2 and report["raw_receipts"][0]["checkout_count"] == 2
+
+
+def test_deidentified_50_step_boundary(tmp_path):
+    """輸入群組先結束，Checking out the ref 群組結束後才輸出 git log %H。"""
+    head = ["Current runner version: '2.0'",
+            "##[group]Run actions/checkout@v4", "with:", "  repository: x/y", "##[endgroup]",
+            "Syncing repository: x/y",
+            "##[group]Checking out the ref",
+            "[command]/usr/bin/git checkout --progress --force refs/remotes/pull/1/merge",
+            f"HEAD is now at {MERGE[:7]} Merge", "##[endgroup]",
+            "[command]/usr/bin/git log -1 --format='%H'", f"'{MERGE}'",
+            "##[group]Run python -m pytest -v"]
+    tail = ["============ test session starts ============"] + [
+        f"{c} PASSED [ 50%]" for c in CASES]
+    text = "\n".join(T.format(i % 60) + x for i, x in enumerate(head + tail)) + "\n"
+    write_log(tmp_path, text)
+    report = audit(tmp_path, rows_for(MERGE), MERGE)
+    assert report["counts"]["passed"] == 2
+    assert report["raw_receipts"][0]["candidate_sha"] == MERGE
+    # 沒有 checkout 步驟的一般 git log 仍拒絕
+    plain = [x for x in head if x not in head[1:5]]
+    write_log(tmp_path, "\n".join(plain + tail) + "\n")
+    assert issues(audit(tmp_path, rows_for(MERGE), MERGE))["V1-AT-001"] == ["missing_checkout_sha"]
 
 
 def test_failed_skipped_and_duplicate_results_kept(tmp_path):
