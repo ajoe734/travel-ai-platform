@@ -39,7 +39,7 @@ from services.authorization.policy import target_hash
 from services.authorization.repository import ref
 from services.authorization.temporal import is_at_or_before, parse_timestamp
 
-from .booking_authority import check_booking_resources
+from .booking_authority import bind_booking_owner, check_booking_resources, lock_booking_owner
 from .quote_availability import QuoteCatalog, Unavailable
 from .errors import (
     DecisionOptionUnknownError,
@@ -128,6 +128,7 @@ class FulfillmentService:
         principal: dict[str, Any],
         decision_expires_at: str,
         now: str,
+        expected_owner_revision: int = 0,
     ) -> dict[str, Any]:
         """SD §3 DRAFT->RUNNING->WAITING_DECISION: the caller (an existing
         Case) already supplied everything a Work needs to start RUNNING, so
@@ -141,6 +142,7 @@ class FulfillmentService:
         currency_scale_ref = quote_content["currency_scale_ref"]
         total_amount_minor_units = quote_content["total_amount_minor_units"]
 
+        lock_booking_owner(conn, tenant_id, case_id, expected_owner_revision)
         work_id = _new_id()
         work = work_repository.create_work(
             conn,
@@ -206,6 +208,7 @@ class FulfillmentService:
             "approval_id": _new_id(),
             # RUNNING → WAITING_DECISION → RUNNING，每次狀態轉移增加一版。
             "work_revision": work["revision"] + 2,
+            "owner_revision": expected_owner_revision,
             "customer_impact": f"預訂方案 {product_id}，{party_size} 人，金額 {total_amount_minor_units} {currency}",
             "required_consent_refs": [],
             "quote": quote_content,
@@ -301,6 +304,7 @@ class FulfillmentService:
             approval_id = payload.get("approval_id")
             if not approval_id or payload.get("work_revision") != work["revision"] + 1:
                 raise WorkPhaseMismatchError("booking requires a current confirmation target")
+            lock_booking_owner(conn, tenant_id, payload["case_id"], payload.get("owner_revision"))
             request_snapshot = _booking_snapshot(payload, decision_id)
             if (target_hash(request_snapshot) != payload.get("confirmation_target_hash")
                     or request_snapshot["manifest_items"] != payload["manifest_items"]):
@@ -321,6 +325,7 @@ class FulfillmentService:
                 postcondition={"booking_confirmed_with_evidence": True},
                 deadline=_add_seconds(now, booking_deadline_seconds),
             )
+            bind_booking_owner(conn, tenant_id, task_id, task, payload["owner_revision"])
             work = work_repository.update_work_status(
                 conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="RUNNING",
             )
@@ -784,6 +789,7 @@ class FulfillmentService:
             replacement = self.accept_order(
                 conn, tenant_id=tenant_id, case_id=str(work["case_id"]), product_id=product_id,
                 party_size=party_size, principal=principal, decision_expires_at=decision_expires_at, now=now,
+                expected_owner_revision=cancelled["task"]["owner_revision"],
             )
         except Unavailable:
             return {"cancelled": cancelled, "replacement": None}

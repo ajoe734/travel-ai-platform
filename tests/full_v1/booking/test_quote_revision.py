@@ -24,7 +24,11 @@ BY_NAME = {case.name: case for case in CASES}
 
 def make_pending_booking(monkeypatch):
     conn = MagicMock()
-    conn.execute.return_value.fetchone.return_value = None  # 無撤回紀錄
+    conn.execute.side_effect = lambda sql, *args: owner if "FROM case_record" in sql else records
+    owner = MagicMock()
+    owner.fetchone.return_value = (1,)
+    records = conn.execute.return_value
+    records.fetchone.return_value = None  # 無撤回紀錄
     source = ExperienceReservationMock({ORIGINAL.session_id: ORIGINAL.availability}, account=account(TENANT))
     connector = Mock(wraps=source, account=source.account)
     catalog = catalog_for(TENANT, source, ORIGINAL.session_id)

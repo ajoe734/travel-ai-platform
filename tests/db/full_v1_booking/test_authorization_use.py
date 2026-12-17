@@ -110,3 +110,25 @@ def test_new_running_work_revision_blocks_dispatch(conn, tenant_a, case_factory,
         current = execution_repository.get_execution_task(conn, tenant_id=tenant_a, task_id=task["id"])
         assert current["status"] == "NEW" and current["lease_holder"] is None
         assert execution_repository.next_attempt_no(conn, tenant_id=tenant_a, task_id=task["id"]) == 1
+
+
+def test_nonzero_owner_revision_persisted_before_first_dispatch(conn, tenant_a, case_factory, fulfillment):
+    from uuid import uuid4
+
+    import pytest
+
+    from db.repository import case_repository
+    from services.fulfillment.errors import WorkPhaseMismatchError
+
+    case_id = case_factory(tenant_a)
+    with db.tenant_transaction(conn, tenant_a):
+        revision = case_repository.take_over_ownership(
+            conn, tenant_id=tenant_a, case_id=case_id,
+            new_owner={"actor_kind": "EMPLOYEE", "actor_id": str(uuid4())},
+        )
+    with pytest.raises(WorkPhaseMismatchError, match="owner revision"):
+        _accept_and_approve(fulfillment, conn, tenant_a, case_id, expected_owner_revision=revision - 1)
+    _, approved = _accept_and_approve(fulfillment, conn, tenant_a, case_id, expected_owner_revision=revision)
+    with db.tenant_transaction(conn, tenant_a):
+        root = execution_repository.get_execution_task(conn, tenant_id=tenant_a, task_id=approved["task"]["id"])
+        assert root["owner_revision"] == root["request_snapshot"]["owner_revision"] == revision > 0

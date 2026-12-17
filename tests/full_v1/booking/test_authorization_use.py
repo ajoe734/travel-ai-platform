@@ -26,6 +26,7 @@ def probe_root_binding():
 
 def test_customer_decision_cannot_be_reused_as_merchant_approval(monkeypatch):
     _, conn, _, _, pending = make_pending_booking(monkeypatch)
+    conn.execute.reset_mock()
     repo = PostgresAuthorizationRepository(conn, tenant_id=TENANT, authority=Mock(spec=Authority))
     with pytest.raises(AuthorizationError) as rejected:
         repo.put_decision(dict(pending, work_id=ref(TENANT, pending["work_id"])))
@@ -195,6 +196,7 @@ def test_takeover_before_consent_prevents_task(monkeypatch):
 
     booking = make_pending_booking(monkeypatch)
     _, conn, connector, execution, _ = booking
+    conn.execute.side_effect = None
     conn.execute.return_value.fetchone.return_value = None
     with pytest.raises(WorkPhaseMismatchError, match="owner revision"):
         approve(booking, monkeypatch)

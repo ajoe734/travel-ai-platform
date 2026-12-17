@@ -45,7 +45,7 @@ def fulfillment(connector, app_database_url):
     )
 
 
-def _accept_and_approve(fulfillment, conn, tenant_id, case_id, *, party_size=2, session_id=SESSION_ID, now="2026-12-01T00:00:00+00:00"):
+def _accept_and_approve(fulfillment, conn, tenant_id, case_id, *, party_size=2, session_id=SESSION_ID, expected_owner_revision=0, now="2026-12-01T00:00:00+00:00"):
     # 語音回歸也以此 helper 建立合成來源，傳入的是包住無帳號 fixture 的 Mock。
     if not fulfillment.catalog.products:
         fulfillment._connector.account = account(tenant_id)
@@ -55,6 +55,7 @@ def _accept_and_approve(fulfillment, conn, tenant_id, case_id, *, party_size=2, 
             conn, tenant_id=tenant_id, case_id=case_id, product_id=session_id, party_size=party_size,
             principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
             decision_expires_at="2026-12-01T01:00:00+00:00", now=now,
+            expected_owner_revision=expected_owner_revision,
         )
     with repo_db.tenant_transaction(conn, tenant_id):
         approved = fulfillment.approve_consent(
