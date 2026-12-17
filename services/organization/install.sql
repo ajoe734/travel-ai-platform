@@ -61,6 +61,22 @@ CREATE POLICY record_action ON scope_event FOR INSERT TO app_role WITH CHECK
     (EXISTS (SELECT FROM store_membership m WHERE m.tenant_id=scope_event.tenant_id
              AND m.actor_id=scope_event.actor_id));
 
+-- 僅回傳本店名冊。權限屆期的責任由主管接續，不暴露資料庫登入名。
+CREATE FUNCTION store_roster() RETURNS TABLE(member uuid, role_name text, deadline timestamptz, active boolean)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+    SELECT m.actor_id,m.store_role,m.expires_at,
+           m.revoked_at IS NULL AND (m.expires_at IS NULL OR m.expires_at>statement_timestamp())
+    FROM store_membership m
+    WHERE m.tenant_id=current_setting('app.tenant_id')::uuid AND m.granted_at<=statement_timestamp()
+      AND EXISTS (SELECT FROM store_membership g WHERE g.tenant_id=m.tenant_id
+                  AND g.actor_id=current_setting('app.actor_id')::uuid AND g.login_role=session_user
+                  AND g.store_role='MANAGER' AND g.revoked_at IS NULL AND g.granted_at<=statement_timestamp()
+                  AND (g.expires_at IS NULL OR g.expires_at>statement_timestamp()))
+    ORDER BY m.granted_at DESC
+$$;
+REVOKE ALL ON FUNCTION store_roster FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION store_roster TO app_role;
+
 -- app_role 本身不能寫入成員表。僅能管理本店其他人，授權不沿用舊版本。
 CREATE FUNCTION change_member(target uuid, login name, new_role text, deadline timestamptz)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$

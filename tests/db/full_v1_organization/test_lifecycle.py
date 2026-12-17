@@ -16,7 +16,11 @@ from services.authorization.errors import AuthorizationError
 @pytest.fixture(scope="module", autouse=True)
 def install(admin_database_url):
     with psycopg.connect(admin_database_url, autocommit=True) as admin:
-        admin.execute((Path(__file__).resolve().parents[3] / "services/organization/install.sql").read_text())
+        directory = Path(__file__).resolve().parents[3] / "services/organization"
+        if admin.execute("SELECT to_regclass('public.scope_event')").fetchone()[0] is None:
+            admin.execute((directory / "install.sql").read_text())
+            admin.execute((directory / "uninstall.sql").read_text())
+            admin.execute((directory / "install.sql").read_text())
 
 
 @pytest.fixture
@@ -222,8 +226,15 @@ def test_deadlines(stores, conn):
 
     manager, a, _, login = stores
     scope = manager.switch(a["store"])
+    from services.organization.context import recover_expired, roster
+    former = str(uuid4())
     with manager.command(scope) as ctx:
         ticket = issue_ticket(ctx, a, login, str(uuid4()), seconds=1)
+        change_member(ctx, former, role="OPERATOR", login=login,
+                      expires_at=datetime.now(timezone.utc) + timedelta(seconds=1))
+        full_v1.take_over(conn, tenant_id=ctx.tenant, case_id=a["case"], work_id=a["work"],
+                          owner=dict(actor_kind="EMPLOYEE", actor_id=former))
+        assert any(m["actor_id"] == former and m["active"] for m in roster(ctx))
         now = datetime.now(timezone.utc)
         data.consent(ctx, a["version"], "QUOTE", revision=1, evidence_ref="同意:2",
                      allowed_until=now + timedelta(seconds=1), retain_until=now + timedelta(seconds=1),
@@ -238,6 +249,8 @@ def test_deadlines(stores, conn):
         support_action(conn, **ticket, action="INSPECT")
     support_action(conn, **ticket, action="EXIT")
     with manager.command(scope) as ctx:
+        assert recover_expired(ctx) == [a["work"]]
+        assert recover_expired(ctx) == []
         with pytest.raises(PermissionError):
             data.access(ctx, a["version"], "QUOTE")
         with pytest.raises(PermissionError):

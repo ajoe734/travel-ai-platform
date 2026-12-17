@@ -128,6 +128,24 @@ def change_member(ctx, actor_id, *, role=None, login=None, expires_at=None):
     ctx.conn.execute("SELECT change_member(%s,%s,%s,%s)", (target, login, role, expires_at))
     if role in ("MANAGER", "OPERATOR"):
         return []
+    return _take_pending(ctx, target)
+
+
+def roster(ctx):
+    ctx.require("MANAGER")
+    return [dict(actor_id=str(actor), role=role, expires_at=deadline, active=active)
+            for actor, role, deadline, active in ctx.conn.execute("SELECT * FROM store_roster()")]
+
+
+def recover_expired(ctx):
+    """主管接續到期或經管理端直接撤權的工作。重跑依最新 ownership 去重。"""
+    members = roster(ctx)
+    active = {m["actor_id"] for m in members if m["active"] and m["role"] in ("MANAGER", "OPERATOR")}
+    lost = {m["actor_id"] for m in members if not m["active"]} - active
+    return [work for target in sorted(lost) for work in _take_pending(ctx, target)]
+
+
+def _take_pending(ctx, target):
     owner = dict(actor_kind="EMPLOYEE", actor_id=ctx.actor)
     rows = ctx.conn.execute("""SELECT w.case_id,w.id FROM work w
         LEFT JOIN LATERAL (SELECT actor_id,actor_kind FROM ownership o WHERE o.tenant_id=w.tenant_id
@@ -136,7 +154,18 @@ def change_member(ctx, actor_id, *, role=None, login=None, expires_at=None):
           AND coalesce(last.actor_kind,w.principal->>'actor_kind')='EMPLOYEE'
           AND coalesce(last.actor_id::text,w.principal->>'actor_id')=%s
         ORDER BY w.case_id,w.id FOR UPDATE OF w""", (ctx.tenant, target)).fetchall()
+    # Case 回覆與 Work 執行可由不同人負責，保留其他仍有效的回覆人。
     for case, work in rows:
-        full_v1.take_over(ctx.conn, tenant_id=ctx.tenant, case_id=case, work_id=work, owner=owner)
+        revision = ctx.conn.execute("""UPDATE case_record SET owner_revision=owner_revision+1
+            WHERE tenant_id=%s AND id=%s RETURNING owner_revision""", (ctx.tenant, case)).fetchone()[0]
+        ctx.conn.execute("""INSERT INTO ownership(tenant_id,case_id,work_id,scope,owner_revision,actor_kind,actor_id)
+            VALUES(%s,%s,%s,'EXECUTION',%s,'EMPLOYEE',%s)""", (ctx.tenant, case, work, revision, ctx.actor))
         ctx.audit("REASSIGN", work, previous=target)
+    replies = ctx.conn.execute("""UPDATE case_record SET owner_revision=owner_revision+1,current_owner=%s
+        WHERE tenant_id=%s AND status='OPEN' AND current_owner->>'actor_kind'='EMPLOYEE'
+        AND current_owner->>'actor_id'=%s RETURNING id,owner_revision""", (Jsonb(owner), ctx.tenant, target))
+    for case, revision in replies.fetchall():
+        ctx.conn.execute("""INSERT INTO ownership(tenant_id,case_id,scope,owner_revision,actor_kind,actor_id)
+            VALUES(%s,%s,'REPLY',%s,'EMPLOYEE',%s)""", (ctx.tenant, case, revision, ctx.actor))
+        ctx.audit("REASSIGN_REPLY", case, previous=target)
     return [str(work) for _, work in rows]
