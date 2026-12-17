@@ -407,3 +407,36 @@ def cost_summary_by_outcome(
         ],
         "automatic_success_case_count": automatic,
     }
+
+
+def read_reconciliation_rows(ctx, *, before):
+    """在 StoreSession.command 內以同一 SQL 快照讀取兩組累計明細。"""
+    ctx.require("MANAGER")
+    rows = ctx.conn.execute(
+        """SELECT 'settlement', to_jsonb(s) FROM (
+               SELECT tenant_id, id, order_id, refund_id, contract_version_id, attribution_kind,
+                      entry_kind, business_key, amount_minor_units, currency, currency_scale_ref,
+                      reversal_of, occurred_at
+               FROM settlement_entry WHERE tenant_id=%s AND occurred_at < %s
+           ) s
+           UNION ALL
+           SELECT 'cost', to_jsonb(c) FROM (
+               SELECT tenant_id, id, case_id, order_id, business_key, request_hash, cost_kind,
+                      outcome, cost_status, manual_remediation, quantity::text AS quantity, unit,
+                      amount_minor_units, currency, currency_scale_ref, provider_usage_ref,
+                      occurred_at, supersedes_cost_id
+               FROM operational_cost_record WHERE tenant_id=%s AND occurred_at < %s
+           ) c""",
+        (ctx.tenant, before, ctx.tenant, before),
+    )
+    settlements, costs = [], []
+    for kind, row in rows:
+        if row["tenant_id"] != ctx.tenant:
+            raise PermissionError("帳務明細超出據點範圍")
+        if kind == "cost":
+            # JSON 浮點數會失去 numeric 精度，補正比對仍需保留 Decimal 語意。
+            row["quantity"] = Decimal(row["quantity"])
+            costs.append(row)
+        else:
+            settlements.append(row)
+    return settlements, costs
