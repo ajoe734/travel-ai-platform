@@ -62,7 +62,7 @@ def test_disputed_refund_and_silence(conn, complaint, work_factory, payment_chai
             VALUES (%s,%s,%s,%s,%s,'refund','REFUND',%s,'{}',%s)""",
             (tenant, action, preview, cid, work, action, state))
         with pytest.raises(ValueError):
-            repo.resolve_complaint(conn, **complaint, resolution_reason="僅收到退款回執",
+            repo.resolve_complaint(conn, **complaint, expected_revision=1, resolution_reason="僅收到退款回執",
                 unresolved_items=["仍爭議匯差"], customer_responded=False)
         repo.follow_up_complaint(conn, **complaint, expected_revision=1,
             unresolved_items=["仍爭議匯差"], due_at=due, customer_responded=False)

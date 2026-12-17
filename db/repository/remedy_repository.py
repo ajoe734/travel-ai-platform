@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
+from uuid import uuid4
 from typing import Any
 
 import psycopg
 
-from .errors import IdempotencyConflict
+from services.aftercare import complaint_lifecycle as lifecycle
+
+from .errors import IdempotencyConflict, VersionConflict
+from .outbox_inbox_repository import append_outbox_event
 
 
 def record_remedy_notification(
@@ -39,35 +44,107 @@ def record_remedy_notification(
     )
 
 
-def resolve_complaint(
-    conn: psycopg.Connection, *, tenant_id: str, complaint_id: str,
-    resolution_reason: str, unresolved_items: list[str], customer_responded: bool | None,
-) -> None:
-    """The only ENG-07 closeout command; remedy success never calls this."""
-    if not resolution_reason.strip():
-        raise ValueError("complaint resolution requires a reason")
-    if any(not isinstance(item, str) or not item.strip() for item in unresolved_items):
-        raise ValueError("unresolved_items must contain only non-empty descriptions")
-    if len(set(unresolved_items)) != len(unresolved_items):
-        raise ValueError("unresolved_items must not contain duplicates")
-    active_actions = conn.execute(
-        """SELECT count(*) FROM remedy_action
-             WHERE tenant_id = %s AND complaint_id = %s
-               AND state IN ('RESERVED', 'SUBMITTED', 'PENDING', 'UNKNOWN')""",
+def _lock(conn, tenant_id, complaint_id, expected_revision):
+    if type(expected_revision) is not int or expected_revision < 1:
+        raise ValueError("expected_revision must be a positive integer")
+    row = conn.execute(
+        """SELECT revision, status, resolution, verification_state FROM complaint
+            WHERE tenant_id=%s AND id=%s FOR UPDATE""", (tenant_id, complaint_id),
+    ).fetchone()
+    if row is None:
+        raise VersionConflict("complaint unavailable")
+    return row
+
+
+def _active_actions(conn, tenant_id, complaint_id):
+    rows = conn.execute(
+        """SELECT id::text, state FROM remedy_action
+            WHERE tenant_id=%s AND complaint_id=%s ORDER BY id FOR UPDATE""",
         (tenant_id, complaint_id),
-    ).fetchone()[0]
-    if active_actions and not unresolved_items:
-        raise ValueError("unresolved_items must identify outstanding remedy actions before closeout")
-    resolution = {"resolved_at": None, "resolution_reason": resolution_reason,
-                  "unresolved_items": unresolved_items}
-    if customer_responded is not None:
-        resolution["customer_responded"] = customer_responded
+    ).fetchall()
+    return [key for key, state in rows if state in ("RESERVED", "SUBMITTED", "PENDING", "UNKNOWN")]
+
+
+def _record(conn, tenant_id, complaint_id, revision, status, payload, now, resolution=None):
     updated = conn.execute(
-        """UPDATE complaint
-             SET status = 'RESOLVED', revision = revision + 1,
-                 resolution = jsonb_set(%s::jsonb, '{resolved_at}', to_jsonb(clock_timestamp()))
-             WHERE tenant_id = %s AND id = %s AND status NOT IN ('RESOLVED', 'CLOSED')""",
-        (json.dumps(resolution), tenant_id, complaint_id),
+        """UPDATE complaint SET status=%s, resolution=%s, revision=revision+1
+            WHERE tenant_id=%s AND id=%s AND revision=%s RETURNING revision""",
+        (status, json.dumps(resolution) if resolution is not None else None,
+         tenant_id, complaint_id, revision),
+    ).fetchone()
+    if not updated:
+        raise VersionConflict("complaint changed")
+    append_outbox_event(
+        conn, tenant_id=tenant_id, aggregate_type="Complaint", aggregate_id=complaint_id,
+        event_id=str(uuid4()), sequence=updated[0], resource_revision=updated[0],
+        event_type=f"Complaint.{status}", schema_version="1", occurred_at=now.isoformat(),
+        payload={"expected_revision": revision, **payload},
     )
-    if updated.rowcount == 0:
-        raise IdempotencyConflict("complaint is already resolved/closed or does not belong to this tenant")
+    return updated[0]
+
+
+def _open_actions(conn, tenant_id, complaint_id, expected_revision):
+    revision, status, _, _ = _lock(conn, tenant_id, complaint_id, expected_revision)
+    if revision != expected_revision or status in ("RESOLVED", "CLOSED"):
+        raise VersionConflict("expected an open complaint at this revision")
+    return _active_actions(conn, tenant_id, complaint_id)
+
+
+def resolve_complaint(
+    conn: psycopg.Connection, *, tenant_id: str, complaint_id: str, expected_revision: int,
+    resolution_reason: str, unresolved_items: list[str], customer_responded: bool | None,
+) -> int:
+    actions = _open_actions(conn, tenant_id, complaint_id, expected_revision)
+    now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    result = lifecycle.resolution(resolution_reason, unresolved_items, customer_responded, actions, now)
+    return _record(conn, tenant_id, complaint_id, expected_revision, "RESOLVED",
+                   {"resolution": result}, now, result)
+
+
+def follow_up_complaint(
+    conn: psycopg.Connection, *, tenant_id: str, complaint_id: str, expected_revision: int,
+    unresolved_items: list[str], due_at: datetime, customer_responded: bool | None,
+) -> int:
+    todo = lifecycle.follow_up(unresolved_items, due_at)
+    todo["customer_responded"] = lifecycle.response(customer_responded)
+    todo["active_actions"] = _open_actions(conn, tenant_id, complaint_id, expected_revision)
+    now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    if due_at <= now:
+        raise ValueError("follow-up deadline must be in the future")
+    status = "WAITING_CUSTOMER" if customer_responded is False else "RESOLVING"
+    return _record(conn, tenant_id, complaint_id, expected_revision, status, todo, now)
+
+
+def reopen_complaint(
+    conn: psycopg.Connection, *, tenant_id: str, complaint_id: str, expected_revision: int,
+    request_id: str, reason: str, evidence: str, unresolved_items: list[str], due_at: datetime,
+) -> int:
+    request = {
+        "request_id": lifecycle.required(request_id, "request_id"),
+        "reason": lifecycle.required(reason, "reason"),
+        "evidence": lifecycle.required(evidence, "evidence"),
+        "expected_revision": expected_revision,
+        **lifecycle.follow_up(unresolved_items, due_at),
+    }
+    revision, status, previous, verification = _lock(conn, tenant_id, complaint_id, expected_revision)
+    replay = conn.execute(
+        """SELECT sequence,payload FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s
+            AND aggregate_type='Complaint' AND event_type='Complaint.REOPENED'
+            AND payload->>'request_id'=%s""",
+        (tenant_id, complaint_id, request["request_id"]),
+    ).fetchone()
+    if replay:
+        if any(replay[1][key] != value for key, value in request.items()):
+            raise IdempotencyConflict("reopen request content changed")
+        return replay[0]
+    if revision != expected_revision or status not in ("RESOLVED", "CLOSED"):
+        raise VersionConflict("expected a resolved complaint at this revision")
+    if verification != "VERIFIED":
+        raise ValueError("reopening requires verification")
+    actions = _active_actions(conn, tenant_id, complaint_id)
+    now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    if due_at <= now:
+        raise ValueError("follow-up deadline must be in the future")
+    return _record(conn, tenant_id, complaint_id, revision, "REOPENED",
+                   {**request, "previous_status": status, "previous_resolution": previous,
+                    "active_actions": actions}, now)
