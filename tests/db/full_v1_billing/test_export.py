@@ -17,14 +17,26 @@ END = datetime(2027, 1, 1, tzinfo=timezone.utc)
 START = "2026-11-28T00:00:00+00:00"
 
 
+@pytest.fixture(scope="module")
+def organization_schema(admin_database_url):
+    directory = Path(__file__).resolve().parents[3] / "services/organization"
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        installed = admin.execute("SELECT to_regclass('public.scope_event')").fetchone()[0]
+        if installed is None:
+            admin.execute((directory / "install.sql").read_text())
+        try:
+            yield
+        finally:
+            if installed is None:
+                admin.execute((directory / "uninstall.sql").read_text())
+
+
 @pytest.fixture
-def stores(conn, admin_database_url):
+def stores(conn, admin_database_url, organization_schema):
     org, actor = uuid4(), uuid4()
     with conn.transaction():
         login = conn.execute("SELECT session_user").fetchone()[0]
     with psycopg.connect(admin_database_url) as admin:
-        if admin.execute("SELECT to_regclass('public.scope_event')").fetchone()[0] is None:
-            admin.execute((Path(__file__).resolve().parents[3] / "services/organization/install.sql").read_text())
         seed.baseline(admin, org)
         seed.enroll(admin, org, actor, login)
         admin.execute("UPDATE store_membership SET store_role='MANAGER' WHERE actor_id=%s", (actor,))

@@ -15,11 +15,8 @@ def _utc(value: datetime) -> str:
 
 
 def _details(rows, fields):
-    return [
-        {**{key: row[key] for key in ("id", "currency", "currency_scale_ref", *fields)},
-         "occurred_at": row["occurred_at"], "amount_minor_units": row["amount_minor_units"]}
-        for row in sorted(rows, key=lambda row: row["id"])
-    ]
+    columns = ("id", "currency", "currency_scale_ref", "occurred_at", "amount_minor_units", *fields)
+    return [{key: row[key] for key in columns} for row in sorted(rows, key=lambda row: row["id"])]
 
 
 def _wire(value):
