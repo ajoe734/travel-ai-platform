@@ -997,15 +997,19 @@ def drift_identity(task: dict[str, Any], repo: str, number: int, head: str) -> d
     return {**identity, "task_id": task["id"], "pr": number, "head_sha": head, "repo": repo}
 
 
+def verified_drift_source(config, task, observation):
+    return (observation.get("state") == "OPEN" and observation.get("isDraft") is False
+            and observation.get("isCrossRepository") is False and observation.get("url") == task["pr_url"]
+            and observation.get("headRefName") == task["candidate_branch"]
+            and observation.get("baseRefName") == default_branch(config))
+
+
 def observe_candidate_drift(config, entry, task, repo, number, observation):
     """差異是核實線索，不能用來替換候選、簽核或寫入範圍。"""
     head = str(observation.get("headRefOid") or "")
     identity = drift_identity(task, repo, number, head)
     previous = entry.get("owner_verification")
-    if (not identity or observation.get("state") != "OPEN" or observation.get("isDraft") is not False
-            or observation.get("isCrossRepository") is not False or observation.get("url") != task["pr_url"]
-            or observation.get("headRefName") != task["candidate_branch"]
-            or observation.get("baseRefName") != default_branch(config)):
+    if not identity or not verified_drift_source(config, task, observation):
         return entry.pop("owner_verification", None) is not None
     if previous and previous.get("identity") == identity:
         return False
@@ -1201,7 +1205,7 @@ def request_candidate_auto_merge(
             continue
         entry.pop("premerge_blocked_sha", None)
         try:
-            run_gh(["pr", "merge", str(number), "--repo", repo, "--auto", "--squash"])
+            run_gh(["pr", "merge", str(number), "--repo", repo, "--auto", "--squash", "--match-head-commit", candidate_sha])
         except GitHubBusError as exc:
             write_activity_log(
                 config,
@@ -1333,21 +1337,6 @@ def apply_bus_command(
         queue_resume_for_task(config, target_task)
         reply = f"Queued retry for `{task_id}`."
         changed = True
-    elif command.verb == "resume" and command.target and " " in command.target:
-        # /resume <task-id> <full-head-sha> 只請原 owner 核實，不替他 reopen。
-        requested, head = command.target.split(" ", 1)
-        _, current = resolve_task(status, requested)
-        entry = bus_state.get("tasks", {}).get(requested, {})
-        verification = entry.get("owner_verification") or {}
-        identity = verification.get("identity") or {}
-        if (current and actor and actor in allowed_logins(config, current)
-                and (task is None or task.get("id") == requested)
-                and identity and identity == drift_identity(current, repo, identity["pr"], head)):
-            changed = not verification.get("requested_by")
-            verification.setdefault("requested_by", actor)
-            reply = f"Requested original owner verification for `{requested}` at `{head}`."
-        else:
-            reply = "No verified matching candidate drift for this request."
     elif command.verb == "resume" and command.target:
         changed = queue_resume_for_agent(config, status, command.target)
         reply = f"Queued resume for `{command.target}`." if changed else f"No resumable task found for `{command.target}`."
@@ -1566,14 +1555,30 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 continue
             state_value = str(review.get("state") or "").upper()
             body = trim_text(review.get("body"), 240)
+            # 只有對此 HEAD 的指定 reviewer 才能用既有 /resume 原負責人。
+            # 一般 review 或對其他版本的裁決均不可改動原候選。
+            if review.get("commit_id") != task.get("candidate_sha"):
+                verification = entry.get("owner_verification") or {}
+                identity = verification.get("identity") or {}
+                command = parse_command(review.get("body") or "")
+                if (state_value == "COMMENTED" and actor and actor in reviewer_handles(config, task)
+                        and command and command.verb == "resume" and command.target == task.get("owner")
+                        and identity and identity == drift_identity(task, repo, number, str(review.get("commit_id") or ""))):
+                    verification.setdefault("requested_by", actor)
+                    changed = True
+                seen.add(key)
+                continue
             if state_value == "APPROVED":
+                if task.get("status") != "review" or not review.get("commit_id"):
+                    seen.add(key)
+                    continue
                 run_ai_status(
                     config,
                     "approve",
                     task["id"],
                     f"GitHub PR approved via PR #{number} by @{actor}.",
                     actor=str(task.get("reviewer") or "").strip() or None,
-                    extra_env={"REVIEWED_SHA": str(review.get("commit_id") or task.get("candidate_sha") or "")},
+                    extra_env={"REVIEWED_SHA": str(review["commit_id"])},
                 )
                 write_activity_log(config, {"type": "github_candidate_approved", "task_id": task["id"], "message": f"PR #{number} approved by @{actor}.", "github_pr": number})
                 changed = True

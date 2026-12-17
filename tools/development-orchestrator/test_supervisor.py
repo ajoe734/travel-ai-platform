@@ -3040,7 +3040,7 @@ class CandidateDriftDispatchTests(unittest.TestCase):
                         ".github/pull_request_template.md", ".github/workflows/repository-validation.yml",
                         "docs/verification/oss/FV1-REUSE.md", "tests/full_v1/inventory/test_inventory.py")]}
         if "/reviews?" in args[-1]:
-            return []
+            return getattr(self, "reviews", [])
         self.fail(args)
 
     def tick(self):
@@ -3061,6 +3061,76 @@ class CandidateDriftDispatchTests(unittest.TestCase):
         self.assertEqual(event["task"]["write_scopes"], original["write_scopes"])
         self.assertEqual(self.bus.load_status(self.config)["tasks"], [original])
         self.transaction.assert_not_called()
+
+
+    def test_wip_requires_matching_reviewer_request(self):
+        self.message = "wip(FV1-REUSE): anchor\n\nTask-ID: FV1-REUSE"
+        self.reviews = [
+            {"id": 1, "user": {"login": "untrusted"}, "commit_id": self.head,
+             "state": "COMMENTED", "body": "/resume Codex"},
+            {"id": 2, "user": {"login": "trusted"}, "commit_id": self.head,
+             "state": "APPROVED"},
+            {"id": 3, "user": {"login": "trusted"}, "commit_id": "a" * 40,
+             "state": "COMMENTED", "body": "/resume Codex"},
+        ]
+        self.tick()
+        self.tick()
+        self.queue.assert_not_called()
+        self.transaction.assert_not_called()
+        self.reviews.append({"id": 4, "user": {"login": "trusted"}, "commit_id": self.head,
+                             "state": "COMMENTED", "body": "/resume Codex"})
+        self.tick()
+        self.tick()
+        self.queue.assert_called_once()
+        self.transaction.assert_not_called()
+
+    def test_unverified_source_never_dispatches(self):
+        for field, value in (("headRefName", "other"), ("isCrossRepository", True),
+                             ("isCrossRepository", None), ("isDraft", True), ("state", "CLOSED"),
+                             ("baseRefName", "main"), ("url", "https://github.com/o/r/pull/24"),
+                             ("headRefOid", "unknown")):
+            with self.subTest(field=field), mock.patch.dict(self.obs, {field: value}):
+                self.tick()
+                self.queue.assert_not_called()
+                self.transaction.assert_not_called()
+
+    def test_pauses_leases_and_pending_decisions(self):
+        task_id = self.task["id"]
+        for held in ({"dispatch_pauses": [{"task_id": task_id}]},
+                     {"workers": {"lease": {"status": "suspended_approval", "agent_id": "claude", "task_id": task_id}}},
+                     {"workers": {"lease": {"status": "running", "agent_id": "codex", "task_id": task_id}}},
+                     {"failure_streaks": {supervisor.failure_streak_key(task_id, "owner"):
+                                          {"agent": "Codex", "awaiting_chair": True}}}):
+            with self.subTest(held=held), mock.patch.dict(self.state, held):
+                self.tick()
+                self.queue.assert_not_called()
+        with mock.patch.object(supervisor, "load_event_queue", return_value=[
+                {"task_id": task_id, "target_agent": "claude", "event_id": "other"}]):
+            self.tick()
+            self.queue.assert_not_called()
+        approvals = Path(self.config["paths"]["status_file"]).with_name("approvals.json")
+        self.config["paths"]["approval_queue"] = str(approvals)
+        approvals.write_text(json.dumps({"pending": [{"task_id": task_id, "status": "pending"}]}))
+        self.tick()
+        self.queue.assert_not_called()
+        approvals.unlink()
+        self.tick()
+        self.queue.assert_called_once()
+
+    def test_restored_head_expires_queued_work_and_resumes_merge(self):
+        self.tick()
+        raw = self.queue.call_args.args[1]
+        event = dict(raw, metadata={"task": raw["task"]}, target_display_name="Codex", event_key=raw["key"])
+        tasks = {self.task["id"]: self.task}
+        self.assertIsNone(supervisor.stale_dispatch_skip_message(self.config, event, tasks))
+        self.obs["headRefOid"] = self.old
+        with (mock.patch.object(self.bus, "integrates_cleanly_with_dev", return_value=(True, "")),
+              mock.patch.object(self.bus, "run_gh") as gh):
+            self.tick()
+            self.assertEqual(gh.call_args.args[0][-2:], ["--match-head-commit", self.old])
+        self.assertIsNotNone(supervisor.stale_dispatch_skip_message(self.config, event, tasks))
+        self.assertNotIn("owner_verification", self.bus.load_bus_state(self.config)["tasks"][self.task["id"]])
+        self.queue.assert_called_once()
 
 
 class WorkerAttemptCooldownTests(unittest.TestCase):
