@@ -12,6 +12,12 @@ from .progress import Milestone, Progress, ReadState, Scope, Source, _text
 from .readiness import OPERATIONS, evaluate, inspect_operation
 
 
+_PREDICATES = {
+    "collection": "collector", "fulfillment": "fulfiller", "notification": "notifier",
+    "transfer": "transfer", "meeting": "meeting",
+}
+
+
 def _load(ctx, channel):
     ctx.require("MANAGER")
     _text(channel)
@@ -40,9 +46,7 @@ def _account(ctx, channel, ref):
 def _answers(ctx, progress, questions, now):
     # 每次恢復重新套用用途、期間、同意和來源版本，快照不保存答案副本。
     wanted = {tuple(q) for q in questions}
-    predicates = {"collection": "collector", "fulfillment": "fulfiller",
-                  "notification": "notifier", "transfer": "transfer", "meeting": "meeting"}
-    if "faq" in progress.work or "agency" in progress.services or predicates.keys() & set(progress.work):
+    if "faq" in progress.work or "agency" in progress.services or _PREDICATES.keys() & set(progress.work):
         # 僅列舉當前可見的服務鍵，答案仍經 lookup 做優先序與治理查核。
         for service, predicate in ctx.conn.execute("""SELECT DISTINCT f.service,f.predicate
             FROM context_fact f JOIN source_version v
@@ -52,13 +56,13 @@ def _answers(ctx, progress, questions, now):
             AND f.valid_from<=%s AND %s<f.valid_to""", (ctx.tenant, progress.applies_to, now, now)):
             if predicate in STATIC:
                 for field in progress.work:
-                    if predicates.get(field) == predicate:
+                    if _PREDICATES.get(field) == predicate:
                         wanted.add((field, service, predicate))
                 if "faq" in progress.work:
                     wanted.add(("faq", service, predicate))
                 elif ("agency" in progress.services
                       and predicate in ("seller", "fulfiller", "collector", "issuer", "notifier")
-                      and not any(predicates.get(f) == predicate for f in progress.work)):
+                      and not any(_PREDICATES.get(f) == predicate for f in progress.work)):
                     wanted.add(("relationship", service, predicate))
     rows = []
     for field, service, predicate in sorted(wanted):
@@ -84,6 +88,9 @@ def _grant(ctx, authority, channel, item):
         grant = repo.get_grant(ctx.tenant, str(key))
         if grant and grant["budget_remaining"] > 0:
             payload = grant["payload"]
+            if (payload.get("principal_kind") != "AI_AGENT"
+                    or payload.get("resource_scope") != "TENANT_TARGET_TYPE"):
+                continue
             limits = payload["manifest_items"]
             if limits and all((m.get("account"), m.get("channel"), m.get("operation")) ==
                               (item["account"], channel, item["operation"]) for m in limits):
@@ -198,8 +205,8 @@ class Onboarding:
         elif action == "UNDERSTAND":
             for field, service, predicate in args["questions"]:
                 _text(service)
-                if (field not in p.work or field in OPERATIONS or predicate not in STATIC
-                        or (field != "faq" and field != predicate)):
+                if (service.strip() == "*" or field not in p.work or field in OPERATIONS or predicate not in STATIC
+                        or (field != "faq" and _PREDICATES.get(field) != predicate)):
                     raise ValueError("不適用的來源問題")
                 question = [field, service, predicate]
                 if question not in data["questions"]:
@@ -230,6 +237,8 @@ class Onboarding:
             detail = dict(operation=key, account=row["account"], mode="SIMULATION")
             if action == "POLICY":
                 expiry = datetime.fromisoformat(args["expires_at"])
+                if expiry.utcoffset() is None:
+                    raise ValueError("政策期限須含時區")
                 if not row["account"] or expiry <= ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]:
                     raise ValueError("缺少指定來源或政策已過期")
                 data["policies"][key] = dict(detail, version=revision+1, expires_at=expiry.isoformat())
