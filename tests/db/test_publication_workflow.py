@@ -17,6 +17,28 @@ from connectors.types import Succeeded, Unknown
 from db.repository import approval_repository, db as repo_db, publication_repository
 from services.authorization import canonical_json
 from services.publication.service import PublicationError, PublicationService
+from services.insights import InsightService
+from db.repository import insight_repository
+from tests.db.full_v1_source_context.test_context import install, stores
+from tests.db.test_insight_workflow import publication_fields
+
+
+def _draft(ctx, store, service_id, channels, title):
+    fields = publication_fields(ctx, store, service_id, channels)
+    svc = InsightService()
+    proposal = svc.propose_change(ctx.conn, tenant_id=ctx.tenant, case_id=store["case"], work_id=store["work"],
+        insight_id=None, evidence_refs=[{"ref": "merchant:brief"}], hypothesis_refs=[], content_diff={"title": title},
+        cost_impact={"labor": "10"}, shared_resource_impact={"guide": "shared"}, required_material=[])
+    return svc.approve_proposal_for_service_version(ctx.conn, tenant_id=ctx.tenant, proposal_id=proposal["id"],
+        expected_revision=1, now=datetime.now(timezone.utc).isoformat(), base_content={}, ctx=ctx,
+        service_id=service_id, channels=fields)
+
+
+def _approve_prepared(ctx, content):
+    snapshot = content["eng11_proposal"]
+    assert insight_repository.update_proposal_status(ctx.conn, tenant_id=ctx.tenant,
+        proposal_id=snapshot["proposal_id"], expected_revision=snapshot["proposal_revision"],
+        status="APPROVED", allowed_statuses=("AWAITING_APPROVAL",))
 
 
 def _approval(conn, tenant_id, work_id, service_id, version, content, targets=None, *, base_version=None,
@@ -69,19 +91,22 @@ def test_approved_version_is_immutable_and_keeps_old_order_untouched(conn, admin
             admin_conn.execute("UPDATE service_version SET content='{}'::jsonb WHERE tenant_id=%s AND id=%s", (tenant_a, version_id))
 
 
-def test_multi_channel_partial_publication_retry_and_summary(conn, tenant_a, case_factory, work_factory):
+def test_multi_channel_partial_publication_retry_and_summary(conn, stores):
     """Production repository path: each channel keeps its own outcome/retry boundary."""
-    case_id = case_factory(tenant_a)
-    work_id = work_factory(tenant_a, case_id)
+    session, store, _ = stores
+    tenant_a, work_id = store["store"], store["work"]
+    scope = session.switch(tenant_a)
     service_id, version_id = str(uuid.uuid4()), str(uuid.uuid4())
-    content = {"title": "v2"}
+    with session.command(scope) as ctx:
+        content = _draft(ctx, store, service_id, ["website", "ota-1", "ota-2"], "v2")
     # This is the full production boundary regression: approval binds base v1;
     # create -> prepare -> claim must all preserve that value during rechecks.
     approval_id, now = _approval(conn, tenant_a, work_id, service_id, 2, content,
         targets=[("website", "web"), ("ota-1", "ota-a"), ("ota-2", "ota-b")], base_version=1)
-    svc, ota = PublicationService(), OtaDelayedPublicationMock()
+    ota = OtaDelayedPublicationMock()
     pms = PmsNightlyMock({})
-    with repo_db.tenant_transaction(conn, tenant_a):
+    with session.command(scope) as ctx:
+        svc = PublicationService(ctx)
         svc.create_approved_version(conn, tenant_id=tenant_a, service_id=service_id, version=2, content=content,
             approval_id=approval_id, now=now, version_id=version_id, base_version=1)
         for channel, account in (("website", "web"), ("ota-1", "ota-a"), ("ota-2", "ota-b"), ("pms", "pms")):
@@ -93,30 +118,35 @@ def test_multi_channel_partial_publication_retry_and_summary(conn, tenant_a, cas
                 {"channel": "ota-2", "connector_account_id": "ota-b", "environment": "MOCK"},
                 {"channel": "pms", "connector_account_id": "pms", "environment": "MOCK"},
             ], now=now, connectors={("pms", "pms", "MOCK"): pms})
+        _approve_prepared(ctx, content)
     assert blocked[0]["status"] == "BLOCKED"
     assert pms.publication_call_count == 0
     by_channel = {intent.channel: intent for intent in intents}
-    with repo_db.tenant_transaction(conn, tenant_a):
+    with session.command(scope) as ctx:
+        svc = PublicationService(ctx)
         claimed = {channel: svc.claim_dispatch(conn, tenant_id=tenant_a, intent=intent, connector=ota, now=now)
                    for channel, intent in by_channel.items()}
     assert all(claimed.values())
-    dispatched = {channel: svc.dispatch_publication(tenant_id=tenant_a, intent=intent, connector=ota, now=now)
+    dispatched = {channel: PublicationService().dispatch_publication(session=session, scope=scope, tenant_id=tenant_a, intent=intent, connector=ota, now=now)
                   for channel, intent in claimed.items()}
-    with repo_db.tenant_transaction(conn, tenant_a):
+    with session.command(scope) as ctx:
+        svc = PublicationService(ctx)
         rows = {channel: svc.record_connector_result(conn, tenant_id=tenant_a, publication_id=intent.publication_id,
                  expected_revision=intent.expected_revision, result=dispatched[channel], now=now)
                 for channel, intent in claimed.items()}
     assert rows["website"]["status"] == rows["ota-1"]["status"] == rows["ota-2"]["status"] == "PENDING"
     ota.advance_review(tenant_a, by_channel["website"].business_key, "LIVE_VERIFIED")
     ota.advance_review(tenant_a, by_channel["ota-2"].business_key, "REJECTED")
-    with repo_db.tenant_transaction(conn, tenant_a):
+    with session.command(scope) as ctx:
+        svc = PublicationService(ctx)
         reconciliations = {channel: svc.claim_reconciliation(conn, tenant_id=tenant_a, publication_id=by_channel[channel].publication_id,
             expected_revision=rows[channel]["revision"]) for channel in ("website", "ota-2")}
         tokens = {channel: publication_repository.get_publication(conn, tenant_id=tenant_a, publication_id=by_channel[channel].publication_id)["reconciliation_token"]
                   for channel in reconciliations}
     readbacks = {channel: svc.reconcile_publication(tenant_id=tenant_a, intent=reconciliations[channel], reconciliation_token=tokens[channel], connector=ota, now=now)
                  for channel in reconciliations}
-    with repo_db.tenant_transaction(conn, tenant_a):
+    with session.command(scope) as ctx:
+        svc = PublicationService(ctx)
         live = svc.record_connector_result(conn, tenant_id=tenant_a, publication_id=by_channel["website"].publication_id,
                                            expected_revision=reconciliations["website"].expected_revision, result=readbacks["website"], now=now)
         failed = svc.record_connector_result(conn, tenant_id=tenant_a, publication_id=by_channel["ota-2"].publication_id,
@@ -125,7 +155,8 @@ def test_multi_channel_partial_publication_retry_and_summary(conn, tenant_a, cas
     assert live["status"] == "LIVE"
     assert failed["status"] == "FAILED"
     assert summary == {"LIVE": 1, "PENDING": 1, "FAILED": 1, "BLOCKED": 1}
-    with repo_db.tenant_transaction(conn, tenant_a):
+    with session.command(scope) as ctx:
+        svc = PublicationService(ctx)
         pending = publication_repository.get_publication(conn, tenant_id=tenant_a, publication_id=by_channel["ota-1"].publication_id)
         unknown = svc.record_connector_result(conn, tenant_id=tenant_a, publication_id=pending["id"], expected_revision=pending["revision"],
             result=Unknown("retry-token", "LOOKUP_DELAY", "test", now), now=now)
@@ -212,23 +243,30 @@ def test_approval_content_tenant_expiry_and_revocation_are_rechecked(conn, tenan
                 content=content, approval_id=expired_id, now=now)
 
 
-def test_unapproved_target_and_revocation_block_before_connector_write(conn, tenant_a, case_factory, work_factory):
-    case_id, service_id = case_factory(tenant_a), str(uuid.uuid4())
-    work_id, content, version_id = work_factory(tenant_a, case_id), {"title": "v1"}, str(uuid.uuid4())
+def test_unapproved_target_and_revocation_block_before_connector_write(conn, stores):
+    session, store, _ = stores
+    tenant_a, work_id = store["store"], store["work"]
+    scope = session.switch(tenant_a)
+    service_id, version_id = str(uuid.uuid4()), str(uuid.uuid4())
+    with session.command(scope) as ctx:
+        content = _draft(ctx, store, service_id, ["ota"], "v1")
     approval_id, now = _approval(conn, tenant_a, work_id, service_id, 1, content, targets=[("ota", "ota-a")])
-    svc, ota = PublicationService(), OtaDelayedPublicationMock()
-    with repo_db.tenant_transaction(conn, tenant_a):
+    ota = OtaDelayedPublicationMock()
+    with session.command(scope) as ctx:
+        svc = PublicationService(ctx)
         svc.create_approved_version(conn, tenant_id=tenant_a, service_id=service_id, version=1, content=content,
             approval_id=approval_id, now=now, version_id=version_id)
         publication_repository.set_channel_access(conn, tenant_id=tenant_a, channel="website", connector_account_id="web", environment="MOCK", publication_enabled=True, reason=None)
         _, blocked = svc.prepare_publications(conn, tenant_id=tenant_a, service_version_id=version_id, service_version=1,
             targets=[{"channel": "website", "connector_account_id": "web", "environment": "MOCK"}], now=now)
     assert blocked[0]["status"] == "BLOCKED"
-    with repo_db.tenant_transaction(conn, tenant_a):
+    with session.command(scope) as ctx:
+        svc = PublicationService(ctx)
         publication_repository.set_channel_access(conn, tenant_id=tenant_a, channel="ota", connector_account_id="ota-a", environment="MOCK", publication_enabled=True, reason=None)
         intents, blocked = svc.prepare_publications(conn, tenant_id=tenant_a, service_version_id=version_id, service_version=1,
             targets=[{"channel": "ota", "connector_account_id": "ota-a", "environment": "MOCK"}], now=now)
         assert not blocked
+        _approve_prepared(ctx, content)
         approval_repository.revoke_approval(conn, tenant_id=tenant_a, revocation_id=str(uuid.uuid4()), approval_id=approval_id,
             revoked_by={"actor_kind": "HUMAN_MERCHANT", "actor_id": "merchant"}, reason="withdrawn", effective_at=now)
         assert svc.claim_dispatch(conn, tenant_id=tenant_a, intent=intents[0], connector=ota, now=now) is None

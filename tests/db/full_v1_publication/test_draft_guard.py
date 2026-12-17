@@ -11,7 +11,6 @@ from db.repository import publication_repository as publications
 from db.seeds import full_v1 as seed
 from services.insights import InsightService
 from services.publication import PublicationService
-from services.publication.draft_guard import capture_sources
 from services.source_context import service as sources
 from services.source_context.model import Fact
 from tests.db.full_v1_source_context.test_context import install, permit, stores
@@ -40,8 +39,6 @@ def test_persisted_draft(stores, change):
     with session.command(scope) as ctx:
         conn = ctx.conn
         record(ctx, store, service_id, key, 1)
-        base = {"publication_sources": capture_sources(ctx, service_id=service_id, work_id=work,
-                                                       channels={"website": ["description"]})}
         usage = dict(channel="website", language="zh", purpose="MARKETING")
         proposal = insights.propose_change(conn, tenant_id=tenant, case_id=store["case"], work_id=work,
             insight_id=None, evidence_refs=[{"ref": key}], hypothesis_refs=[], content_diff={"title": "導覽"},
@@ -58,11 +55,11 @@ def test_persisted_draft(stores, change):
         insights.bind_asset_to_proposal(conn, tenant_id=tenant, proposal_id=proposal["id"], asset_id=asset["id"],
                                         rights_grant_id=grant["id"], **usage)
         content = insights.approve_proposal_for_service_version(conn, tenant_id=tenant, proposal_id=proposal["id"],
-            expected_revision=1, now=now.isoformat(), base_content=base)
+            expected_revision=1, now=now.isoformat(), base_content={}, ctx=ctx, service_id=service_id, channels={"website": ["description"]})
         approval, when = _approval(conn, tenant, work, service_id, 2, content, [("website", "web")])
         publications.set_channel_access(conn, tenant_id=tenant, **target, publication_enabled=True, reason=None)
         outcome = insights.create_and_prepare_publications(conn, tenant_id=tenant, proposal_id=proposal["id"],
-            expected_revision=2, now=when, base_content=base, service_id=service_id, version=2,
+            expected_revision=2, now=when, base_content={}, service_id=service_id, version=2,
             approval_id=approval, targets=[target], publication_service=PublicationService(ctx))
         assert not outcome["blocked_publications"]
         intent, = outcome["publication_intents"]
