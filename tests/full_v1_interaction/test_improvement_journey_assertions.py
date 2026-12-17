@@ -65,20 +65,22 @@ def revenue(linked=True, action="補成本", converted=False, **kwargs):
         return rows
     fx = dict(goal=goal, currency="USD", currency_scale_ref="USD-2", unit="minor",
               amount=10000, basis="銀行 2026-11-30 USD/TWD 32" if converted else None)
+    gaps = ["O1", "O2", "O3", "O4", "O5", "O6", "O7", "O8"]
     amounts = dict(**data, cost_ref="C", refund_adjusted_revenue=428600, known_cost=316200,
                    known_cost_contribution=112400, missing_fulfillment=8)
     channel, terms = {"補成本": ("成本系統", "取得八筆既有履約成本"),
                       "調價": ("web", "官網雙人房每晚 TWD 1800"),
                       "新承諾": ("web", "官網雙人房含早餐")}[action]
     plan = dict(goal=goal, source="訂單", cost_ref="C", unknown="八筆履約成本",
+                missing_orders=gaps,
                 method="比較已知貢獻與客訴", version=1, action=action, terms=terms)
     rows += [
         row("currency_source", **fx),
         row("currency_view", **fx, separate=not converted, twd=3200 if converted else None),
-        row("profit_source", **amounts),
+        row("profit_source", **amounts, missing_orders=gaps),
         row("profit_view", **amounts, label="已知成本後貢獻", adjacent=True),
         row("ask_costs", goal=goal, cost_ref="C"),
-        row("gap_view", goal=goal, cost_ref="C", missing_fulfillment=8, detail="缺履約成本的訂單"),
+        row("gap_view", goal=goal, cost_ref="C", missing_fulfillment=8, missing_orders=gaps),
         row("proposal_view", **plan, revenue=428600, contribution=112400,
             workload="現場需核對八筆", customer="維持原訂單條件"),
     ]
@@ -90,7 +92,7 @@ def operations(**kwargs):
     cases = dict(goal=goal, topic="接送", source="客服", inquiries=32, cases=160,
                  order_link=False, as_of="2026-12-01T00:00+08:00")
     sample = dict(sample_id="S", sample_channel="web", sample_text="有接送嗎？")
-    ops = dict(goal=goal, report="核對紀錄", eligible_work=158, verified_automatic=126,
+    ops = dict(goal=goal, as_of="2026-12-01T00:00+08:00", report="核對紀錄", eligible_work=158, verified_automatic=126,
                processing=18, needs_human=2, waiting=12, manual_recovery_in_numerator=0,
                human_minutes=80, ai_minutes=50, external_minutes=240,
                human_reason="接送例外", wait_reason="車行回覆")
@@ -102,9 +104,9 @@ def operations(**kwargs):
         row("case_source", **cases, **sample),
         row("customer_view", **cases, unanswered="未知", lost_revenue=None),
         row("sample_view", **cases, **sample),
-        row("work_source", **ops),
+        row("work_source", **ops, recovered_work="W-R"),
         row("operations_view", **ops, metric="fully_automated_rate",
-            rule="可驗收且全自動核對完成，排除人工補救"),
+            excluded_work="W-R", rule="可驗收且全自動核對完成，排除人工補救"),
         row("channel_source", **terms),
         row("proposal_view", **plan),
     ] + finish(plan, [("web", "含接送"), ("A", "不含接送")], **kwargs)
@@ -143,7 +145,10 @@ def test_trace_and_every_transition(check, fixture, options):
         if i:
             for field in ("tenant", "shop", "improvement", "period", "work"):
                 if field in event:
-                    reject(rows[:i] + [event | {field: "其他"}] + rows[i+1:], i + 1)
+                    # 工作建立後，下一筆外送才可比對首次出現的 work。
+                    first_work = field == "work" and event["kind"] == "work"
+                    reject(rows[:i] + [event | {field: "其他"}] + rows[i+1:],
+                               i + 2 if first_work else i + 1)
 
 
 @pytest.mark.parametrize("check,rows,kind,change", [
@@ -187,3 +192,20 @@ def test_no_repeat_or_premature_effect(check, fixture):
                           (-2, dict(comparable=False)), (-1, dict(sample=0))]:
         with pytest.raises(AssertionError, match=rf"#{len(rows) + index + 1} "):
             check(rows[:index] + [rows[index] | change] + rows[len(rows)+index+1:], effect="已觀察")
+
+
+def test_price_send_without_decision():
+    rows = revenue(action="調價")
+    i = next(i for i, event in enumerate(rows) if event["kind"] == "decision")
+    send = next(event for event in rows if event["kind"] == "send")
+    with pytest.raises(AssertionError, match=r"^J-12 #12 預期 decision，收到 send"):
+        assert_j12(rows[:i] + [send] + rows[i:], action="調價")
+
+
+@pytest.mark.parametrize("field,value", [("key", "K0"), ("content", "含接送"), ("work", "W2")])
+def test_ota_send_bound_to_distinct_operation_on_same_work(field, value):
+    rows = operations()
+    i = next(i for i, e in enumerate(rows) if e["kind"] == "send" and e["channel"] == "A")
+    rows[i][field] = value
+    with pytest.raises(AssertionError, match=rf"^J-13 #{i + 1} "):
+        assert_j13(rows)

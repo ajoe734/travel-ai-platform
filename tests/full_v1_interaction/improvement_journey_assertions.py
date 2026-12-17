@@ -78,21 +78,24 @@ def assert_j12(events: Events, *, linked=True, action="補成本", allowed=True,
     t.expect("currency_view", **fx, separate=not converted, twd=3200 if converted else None)
     profit = dict(**data, refund_adjusted_revenue=428600, known_cost=316200,
                   known_cost_contribution=112400, missing_fulfillment=8)
-    costs = t.expect("profit_source", "cost_ref", **profit)["cost_ref"]
+    gaps = [f"O{i}" for i in range(1, 9)]
+    costs = t.expect("profit_source", "cost_ref", **profit, missing_orders=gaps)["cost_ref"]
     t.expect("profit_view", **profit, cost_ref=costs, label="已知成本後貢獻", adjacent=True)
     t.expect("ask_costs", **scope, cost_ref=costs)
     t.expect("gap_view", **scope, cost_ref=costs, missing_fulfillment=8,
-             detail="缺履約成本的訂單")
+             missing_orders=gaps)
     options = {"補成本": "取得八筆既有履約成本", "調價": "官網雙人房每晚 TWD 1800",
                "新承諾": "官網雙人房含早餐"}
     plan = dict(**scope, source=data["source"], cost_ref=costs, unknown="八筆履約成本",
+                missing_orders=gaps,
                 method="比較已知貢獻與客訴", version=1, action=action, terms=options[action])
     t.expect("proposal_view", **plan, revenue=428600, contribution=112400,
              workload="現場需核對八筆", customer="維持原訂單條件")
     channel = "成本系統" if action == "補成本" else "web"
     _execute(t, plan, [(channel, options[action])], decision=action != "補成本",
-             allowed=allowed, effect=effect, baseline=dict(before_sample=100, before=112400,
-             currency="TWD", metric="known_cost_contribution", missing_fulfillment=8),
+             allowed=allowed, effect=effect,
+             baseline=dict(before_sample=100, before=112400, currency="TWD",
+                           metric="known_cost_contribution", missing_fulfillment=8),
              comparison=dict(sample=100, outcome=116000, complaints=2, before_complaints=2))
 
 
@@ -103,18 +106,18 @@ def assert_j13(events: Events, *, allowed=True, effect="待觀察") -> None:
     cases = dict(**scope, topic="接送", inquiries=32, cases=160, order_link=False,
                  as_of="2026-12-01T00:00+08:00")
     source = t.expect("case_source", "source", "sample_id", **cases,
-                               sample_channel="web", sample_text="有接送嗎？")
+                      sample_channel="web", sample_text="有接送嗎？")
     cases.update(source=source["source"])
     t.expect("customer_view", **cases, unanswered="未知", lost_revenue=None)
     t.expect("sample_view", **cases, sample_id=source["sample_id"], sample_channel="web",
              sample_text="有接送嗎？")
-    ops = dict(**scope, eligible_work=158, verified_automatic=126, processing=18,
+    ops = dict(**scope, as_of=cases["as_of"], eligible_work=158, verified_automatic=126, processing=18,
                needs_human=2, waiting=12, manual_recovery_in_numerator=0,
                human_minutes=80, ai_minutes=50, external_minutes=240,
                human_reason="接送例外", wait_reason="車行回覆")
-    report = t.expect("work_source", "report", **ops)["report"]
+    report = t.expect("work_source", "report", **ops, recovered_work="W-R")["report"]
     t.expect("operations_view", **ops, report=report, metric="fully_automated_rate",
-             rule="可驗收且全自動核對完成，排除人工補救")
+             excluded_work="W-R", rule="可驗收且全自動核對完成，排除人工補救")
     terms = dict(web="含接送", A="不含接送")
     policy = t.expect("channel_source", "policy_ref", **scope, **terms)["policy_ref"]
     plan = dict(**scope, **terms, policy_ref=policy, source=source["source"], report=report,
