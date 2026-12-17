@@ -91,3 +91,35 @@ def test_legacy_connected(conn, tenant_a, tenant_b, redial):
                 "case_owner_revision": revision, "owner_revision": revision,
                 "ownership": "SKIPPED_OWNER_CHANGED",
             },)]
+
+
+def test_handback_requires_fresh_session(conn, tenant_a, tenant_b, app_database_url, redial):
+    voice, case, stale, original, revision = redial
+    with db.connect(app_database_url) as other, db.tenant_transaction(other, tenant_a):
+        assert case_repository.take_over_ownership(other, **case, new_owner=original) == revision + 1
+    with db.tenant_transaction(conn, tenant_a):
+        with pytest.raises(TransferDestinationRejected):
+            voice.request_transfer(conn, **stale, destination_ref="desk")
+        fresh = active(conn, voice, case)
+    with db.tenant_transaction(conn, tenant_b):
+        with pytest.raises(VoiceSessionNotFound):
+            voice.request_transfer(conn, tenant_id=tenant_b, session_id=fresh["session_id"],
+                                   destination_ref="desk")
+    with db.tenant_transaction(conn, tenant_a):
+        transfer = voice.request_transfer(conn, **fresh, destination_ref="desk")
+        key = dict(tenant_id=tenant_a, transfer_id=transfer)
+        voice.apply_transfer_result(conn, **key, status="RINGING")
+    receipt = dict(status="CONNECTED", provider_result_ref="answered")
+    for _ in range(2):
+        with db.tenant_transaction(conn, tenant_a):
+            assert voice.apply_transfer_result(conn, **key, **receipt) == receipt
+            owner = case_repository.get_case(conn, **case)
+            assert owner["owner_revision"] == revision + 2
+            assert owner["current_owner"] == {
+                "actor_kind": "HUMAN_MERCHANT", "actor_id": "transfer:" + transfer,
+            }
+            assert events(conn, fresh) == [({
+                "case_id": case["case_id"], "session_id": fresh["session_id"],
+                "case_owner_revision": revision + 1, "owner_revision": revision + 1,
+                "ownership": "TRANSFERRED",
+            },)]
