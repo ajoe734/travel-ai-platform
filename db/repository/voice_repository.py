@@ -123,27 +123,29 @@ def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id
     if current is None:
         raise RuntimeError("voice transfer not found")
     locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=current[0])
-    if locked is None or (status != "CONNECTED" and status not in allowed[current[1]]):
-        raise RuntimeError("invalid transfer transition")
+    if locked is None:
+        raise RuntimeError("transfer session not found")
     session, case = locked
-    # Duplicate provider CONNECTED webhooks are a no-op once handoff completed;
-    # no second owner_revision bump is permitted.
-    if status == "CONNECTED" and current[1] == "CONNECTED":
-        return {"status": "CONNECTED", "provider_result_ref": current[2], "case_id": case["id"], "newly_connected": False}
-    if session["status"] != "TRANSFERRING":
-        raise RuntimeError("transfer result requires TRANSFERRING voice session")
-    if status == "CONNECTED" and (current[1] not in allowed or status not in allowed[current[1]] or session["status"] != "TRANSFERRING"):
+    result = {"case_id": case["id"], "session_id": session["id"], "status": status}
+    if current[1] == status and status in {"CONNECTED", "FAILED"}:
+        if status == "FAILED" and current[2] != provider_result_ref:
+            raise RuntimeError("conflicting transfer failure receipt")
+        return {**result, "provider_result_ref": current[2], "changed": False}
+    if status not in allowed[current[1]] or session["status"] != "TRANSFERRING":
         raise RuntimeError("invalid transfer/session transition")
-    if status == "FAILED" and session["status"] != "TRANSFERRING":
-        raise RuntimeError("transfer cannot reactivate a non-transferring session")
-    row = conn.execute("UPDATE voice_transfer SET status=%s, provider_result_ref=COALESCE(%s,provider_result_ref) WHERE tenant_id=%s AND id=%s RETURNING status,provider_result_ref", (status, provider_result_ref, tenant_id, transfer_id)).fetchone()
+    # 響鈴識別不能充當失敗回執。
+    row = conn.execute(
+        """UPDATE voice_transfer SET status=%s, provider_result_ref=%s
+           WHERE tenant_id=%s AND id=%s RETURNING provider_result_ref""",
+        (status, provider_result_ref, tenant_id, transfer_id),
+    ).fetchone()
     if row is None:
         raise ValueError("voice transfer not found")
     if status == "FAILED":
         conn.execute("UPDATE voice_session SET status='ACTIVE' WHERE tenant_id=%s AND id=%s", (tenant_id, current[0]))
     elif status == "CONNECTED":
         conn.execute("UPDATE voice_session SET status='CLOSED' WHERE tenant_id=%s AND id=%s", (tenant_id, current[0]))
-    return {"status": row[0], "provider_result_ref": row[1], "case_id": case["id"], "newly_connected": status == "CONNECTED"}
+    return {**result, "provider_result_ref": row[0], "changed": True}
 
 
 def receive_asynchronous_media(conn: psycopg.Connection, *, tenant_id: str, intake_id: str, case_id: str, producer_ref: str, source_event_id: str, media_kind: str, asset_ref: str) -> bool:
@@ -190,3 +192,16 @@ def payment_handoff_context_valid(conn: psycopg.Connection, *, tenant_id: str, s
 
 def create_payment_handoff(conn: psycopg.Connection, *, tenant_id: str, handoff_id: str, session_id: str, order_id: str | None, payment_link_ref: str) -> None:
     conn.execute("INSERT INTO voice_payment_handoff (tenant_id,id,session_id,order_id,payment_link_ref) VALUES (%s,%s,%s,%s,%s)", (tenant_id, handoff_id, session_id, order_id, payment_link_ref))
+
+
+def get_transfer_followup(conn: psycopg.Connection, *, tenant_id: str,
+                          transfer_id: str) -> dict[str, Any] | None:
+    """從原案工作載入首次失敗快照及目前待辦狀態。"""
+    row = conn.execute(
+        """SELECT w.status, e.payload
+           FROM work w JOIN work_event e ON e.tenant_id=w.tenant_id AND e.work_id=w.id
+           WHERE w.tenant_id=%s AND w.id=%s AND w.work_type='VOICE_TRANSFER_FOLLOWUP'
+             AND e.sequence=1 AND e.event_type='VoiceTransferFollowupRequested'""",
+        (tenant_id, transfer_id),
+    ).fetchone()
+    return {"work_status": row[0], **row[1]} if row else None
