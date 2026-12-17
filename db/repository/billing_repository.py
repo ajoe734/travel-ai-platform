@@ -363,6 +363,13 @@ def record_operational_cost(
                     if final_result["supersedes_cost_id"] == result["id"] and _same_cost(final_result, expected):
                         return final_result
                     raise IdempotencyConflict("final provider usage is already bound to different cost content")
+                # 排他截止快照若包含補正，也必須包含不可變的原始成本。
+                precedes_original = conn.execute(
+                    "SELECT %s::timestamptz < %s::timestamptz",
+                    (occurred_at, result["occurred_at"]),
+                ).fetchone()[0]
+                if precedes_original:
+                    raise RepositoryError("cost correction precedes original incomplete cost")
                 row = conn.execute(
                     f"""INSERT INTO operational_cost_record
                         (tenant_id,id,case_id,order_id,business_key,request_hash,cost_kind,outcome,cost_status,
