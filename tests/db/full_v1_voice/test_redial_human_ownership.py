@@ -53,12 +53,8 @@ def redial(conn, tenant_a, case_factory, app_database_url):
 def test_redial_queue(conn, tenant_a, redial):
     voice, scope, _, _ = redial
     with db.tenant_transaction(conn, tenant_a):
-        try:
+        with pytest.raises(VoiceStateConflict):
             voice.create_playback(conn, **scope, demand_revision=1)
-        except VoiceStateConflict:
-            pass
-        else:
-            pytest.fail(f"真人持有時仍可排隊 {snapshot(conn, scope)}")
         assert snapshot(conn, scope) == ([], [])
 
 
@@ -87,10 +83,8 @@ def test_legacy_start_and_handback(conn, tenant_a, redial):
     with db.tenant_transaction(conn, tenant_a):
         key = legacy_queue(conn, scope)
     with db.tenant_transaction(conn, tenant_a):
-        try:
+        with pytest.raises(VoiceStateConflict):
             voice.set_playback_status(conn, **key, status="PLAYING")
-        except VoiceStateConflict:
-            pass
         assert snapshot(conn, scope) == ([("QUEUED",)], [])
         case_repository.take_over_ownership(conn, **case, new_owner=original)
     with db.tenant_transaction(conn, tenant_a):
@@ -103,3 +97,59 @@ def test_legacy_start_and_handback(conn, tenant_a, redial):
         voice.set_playback_status(conn, tenant_id=tenant_a, playback_id=pid, status="PLAYING")
         assert snapshot(conn, fresh) == ([("PLAYING",)], [])
         assert snapshot(conn, scope) == ([("QUEUED",)], [])
+
+
+@pytest.mark.parametrize("owner", [
+    {"actor_kind": kind, "actor_id": str(uuid4())}
+    for kind in ("EMPLOYEE", "SYSTEM", "CUSTOMER", "CHANNEL_PRINCIPAL", "UNKNOWN")
+] + [{}, {"actor_kind": "AI_AGENT"}, {"actor_kind": "AI_AGENT", "actor_id": "invalid"}, None])
+def test_only_ai_actor_can_speak(conn, tenant_a, case_factory, owner):
+    voice = VoiceService()
+    case = dict(tenant_id=tenant_a, case_id=case_factory(tenant_a))
+    with db.tenant_transaction(conn, tenant_a):
+        case_repository.take_over_ownership(conn, **case, new_owner=owner)
+        scope = active(voice, conn, case)
+        with pytest.raises(VoiceStateConflict):
+            voice.create_playback(conn, **scope, demand_revision=1)
+        key = legacy_queue(conn, scope)
+        with pytest.raises(VoiceStateConflict):
+            voice.set_playback_status(conn, **key, status="PLAYING")
+        assert snapshot(conn, scope) == ([("QUEUED",)], [])
+
+
+def test_redial_transfer_and_tenant_boundary(conn, tenant_a, tenant_b, redial):
+    voice, scope, case, _ = redial
+    foreign = dict(tenant_id=tenant_b, session_id=scope["session_id"])
+    with db.tenant_transaction(conn, tenant_b):
+        with pytest.raises(VoiceSessionNotFound):
+            voice.create_playback(conn, **foreign, demand_revision=1)
+        with pytest.raises(VoiceSessionNotFound):
+            voice.query_progress(conn, **foreign, demand_revision=1, query_id="q", event="STARTED")
+    with db.tenant_transaction(conn, tenant_a):
+        transfer = voice.request_transfer(conn, **scope, destination_ref="desk")
+        key = dict(tenant_id=tenant_a, transfer_id=transfer)
+        voice.apply_transfer_result(conn, **key, status="RINGING", provider_result_ref="ring")
+        receipt = dict(status="CONNECTED", provider_result_ref="answered")
+        assert voice.apply_transfer_result(conn, **key, **receipt) == receipt
+    with db.tenant_transaction(conn, tenant_a):
+        assert case_repository.get_case(conn, **case)["current_owner"]["actor_id"] == "transfer:" + transfer
+        assert snapshot(conn, scope) == ([], [])
+
+
+def test_query_completion_after_disconnect(conn, tenant_a, case_factory):
+    now = datetime(2026, 12, 18, tzinfo=timezone.utc)
+    voice = VoiceService(clock=lambda: now)
+    case = dict(tenant_id=tenant_a, case_id=case_factory(tenant_a))
+    with db.tenant_transaction(conn, tenant_a):
+        scope = active(voice, conn, case)
+        query = dict(**scope, demand_revision=1, query_id="price")
+        voice.query_progress(conn, **query, event="STARTED")
+        now += timedelta(seconds=3)
+        prompt = voice.query_progress(conn, **query, event="WAITING")
+        voice.set_playback_status(conn, tenant_id=tenant_a, playback_id=prompt["playback_id"], status="PLAYING")
+        voice.disconnect_session(conn, **scope)
+    with db.tenant_transaction(conn, tenant_a):
+        assert voice.query_progress(conn, **query, event="COMPLETED") is None
+        assert snapshot(conn, scope) == (
+            [("INTERRUPTED",)], [("VoiceQueryStarted",), ("VoiceQueryWaiting",), ("VoiceQueryCompleted",)],
+        )
