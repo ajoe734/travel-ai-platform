@@ -62,6 +62,15 @@ def mark(conn, name):
         sql.Identifier(name), sql.Literal(MARKER)))
 
 
+def itinerary_snapshot(conn):
+    return (
+        conn.execute("""SELECT i.*, i.xmin::text FROM supply_item i
+                        ORDER BY tenant_id, id, revision""").fetchall(),
+        conn.execute("""SELECT n.*, n.xmin::text FROM notification_condition n
+                        ORDER BY tenant_id, id""").fetchall(),
+    )
+
+
 def test_bootstrap_and_two_restarts(sandbox):
     env, admin, app = sandbox
     assert "可拋棄" in launch(env, 1)
@@ -75,8 +84,12 @@ def test_bootstrap_and_two_restarts(sandbox):
             snapshot = conn.execute("""SELECT t.id,w.id,v.id,w.xmin::text,v.xmin::text
                                        FROM tenant t JOIN work w ON w.tenant_id=t.id
                                        JOIN source_version v ON v.tenant_id=t.id ORDER BY t.id""").fetchall()
+            itinerary = itinerary_snapshot(conn)
             if index == 0:
+                original_itinerary = itinerary
+                assert tuple(map(len, itinerary)) == (8, 2)
                 original = snapshot
+            assert itinerary == original_itinerary
             assert len(snapshot) == 2 and snapshot == original
     with db.connect(make_conninfo(**app)) as client:
         north, south = (seed.ids(seed.DEFAULT, label) for label in ("north", "south"))
