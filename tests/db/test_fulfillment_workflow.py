@@ -139,6 +139,8 @@ def test_restart_continuation_reconciles_an_unknown_task_via_lookup_not_a_new_cr
     assert timed_out["outcome"] == "UNKNOWN"
     assert timed_out["task"]["status"] == "UNKNOWN"
     assert timed_out["work"]["status"] == "WAITING_EXTERNAL"
+    use_id = approved["task"]["authorization_use_id"]
+    assert use_id and timed_out["task"]["authorization_use_id"] == use_id
 
     # "Restart": a brand-new connection/service, carrying no in-process
     # state from the dispatch above, continues purely from what is durable.
@@ -158,6 +160,13 @@ def test_restart_continuation_reconciles_an_unknown_task_via_lookup_not_a_new_cr
 
     assert reconciled["outcome"] == "SUCCEEDED"
     assert reconciled["work"]["status"] == "COMPLETED"
+    assert reconciled["task"]["authorization_use_id"] == use_id
+    with repo_db.tenant_transaction(conn, tenant_a):
+        attempts = conn.execute("""
+            SELECT attempt_kind FROM execution_attempt
+             WHERE tenant_id=%s AND task_id=%s ORDER BY attempt_no
+        """, (tenant_a, task_id)).fetchall()
+        assert attempts == [("DISPATCH",), ("RECONCILE",)]
     # Only one booking was ever created for this business_key: the mock's
     # own ledger has created_count == 1 (see connectors/idempotency.py), and
     # lookup_booking (a declared READ capability) is what found it, not a

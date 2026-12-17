@@ -263,6 +263,7 @@ class FulfillmentService:
         now: str,
         booking_deadline_seconds: int = 3600,
     ) -> dict[str, Any]:
+        approval_repository.lock_authority(conn, tenant_id)
         work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
         if work is None:
             raise TaskNotFoundError(f"no work {work_id}")
