@@ -118,3 +118,24 @@ python3 -m pytest --import-mode=importlib -q --disable-warnings tests/full_v1/{b
 三個 job 均成功。非 DB 1203 passed，PostgreSQL 312 passed，日誌確認
 test_takeover_rolls_back_booking_claim 與 test_customer_record_is_not_a_verified_merchant_basis 均 PASSED。
 此為資源核對提交的分支 CI，未證明原始 probe 已修復。
+
+## 2026-12-18 續作，旅客及案件錯綁
+
+基線 a8cdccce，重現 24411e6，修正 3d0eee89aac91e97672aaa4d7ab8b301f5d10d82。
+核對 origin/dev a863a0bc，授權來源與 migration 無新增。原卡 FV1-BOOKING 尚不可接回。
+
+| 驗收項 | 觸發、修改與驗證 |
+| --- | --- |
+| 其他旅客批准或拒絕 | 同租戶同角色換 actor_id，原先兩個選項都未拒絕。accept_order 將 CUSTOMER principal 及 Case 納入展示雜湊，approve_consent 在兩個分支前比對 Work、展示與回覆主體。修後均未寫批准、拒絕或任務。PG 案例 test_other_customer_leaves_decision_pending 另查待決狀態與空任務列表。 |
+| 首送錯綁 | test_dispatch_rejects_replaced_customer 在舊版已到模擬建單後故障點。修後 _assert_dispatch_approval 比對批准者、展示與快照，check_booking_resources 在 claim 後讀取鎖定的 Work 主體及案件。替換批准者、Work 主體或案件均未建立 attempt 或呼叫外部。缺少 subject 或 case_id 的舊待送資料也會拒絕，需重新展示確認。 |
+| 報價與復原 | test_fulfillment_workflow 及 full_v1_recovery 的合成批准使用接單時同一主體。報價、復原契約窄測 142 passed。未跑完整還原演練、真實供應商或部署。 |
+| 唯一消耗、競爭與重啟 | 原 probe_root_binding 仍退出 1，consume 0 次。此處只核對旅客資料一致性，無法驗證身分原件。既有批准路徑仍在，無綁定 use 後競爭與 UNKNOWN 證據。前節所列可信來源、非零 owner_revision 及正式授權接入仍待處理。 |
+
+以 /tmp/fv1booking4/bin/python 執行。pytest -q tests/full_v1/booking/test_authorization_use.py
+舊版退出 1，3 failed、11 passed。修後 pytest -q tests/full_v1/booking tests/full_v1/ops/test_recovery_quote_contract.py
+及前節合跑均退出 0，合跑 192 passed、68 skipped（本機缺隔離 PG 連線）、7 warnings。
+scripts/validate_repository.py 退出 0。
+
+[3d0eee8 分支 CI 50122139284](https://github.com/ajoe734/travel-ai-platform/actions/runs/50122139284)
+三個 job 成功，非 DB 1208 passed、PostgreSQL 313 passed，日誌確認
+test_other_customer_leaves_decision_pending PASSED。此結果不含正式授權來源接入。
