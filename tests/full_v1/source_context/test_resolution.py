@@ -12,7 +12,8 @@ Q = Question("room-1", "DIRECT", "breakfast", "PUBLIC", DEC)
 
 def cite(value, kind="WEB", **changes):
     fact = Fact("room-1", "DIRECT", "breakfast", value, "方案：" + value, DEC, FEB)
-    return Citation("a", str(uuid4()), 1, "etag", "line-1", DEC, "PUBLIC", kind, replace(fact, **changes))
+    return Citation("a", str(uuid4()), 1, "etag", "line-1", DEC, "PUBLIC", kind,
+                    replace(fact, **changes), "account", "origin", "room-1")
 
 
 @pytest.mark.parametrize("predicate", ["breakfast", "transfer"])

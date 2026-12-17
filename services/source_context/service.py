@@ -5,7 +5,7 @@ from psycopg.rows import dict_row
 
 from db.repository import full_v1
 from services.data_governance import access as governance
-from services.organization.effective_scope import ResourceKind
+from services.organization.effective_scope import ResourceKind, Scope
 from .model import AUTHORITY, STATIC, Citation, Fact, Question, resolve
 
 
@@ -45,6 +45,8 @@ def record(ctx, source, *, source_id, expected_revision, fragment_ref, confirmed
 
 
 def lookup(ctx, question, *, derive=False):
+    if not isinstance(question, Question) or type(derive) is not bool:
+        raise ValueError("查詢格式不符")
     if question.case_id:
         ctx.bind(ResourceKind.QUERY, question.case_id)
     if question.predicate not in STATIC:
@@ -58,9 +60,10 @@ def lookup(ctx, question, *, derive=False):
         purposes.append("case_terms")
     # context_fact 的 RLS 先排除撤回、未確認、逾期與沒有同意的版本。
     rows = ctx.conn.execute("""SELECT v.id,v.revision,v.source_revision,v.fragment_ref,v.observed_at,
-        v.purpose,f.kind,f.service,f.channel,f.predicate,f.value,f.excerpt,f.valid_from,f.valid_to,f.case_id
+        v.purpose,f.kind,v.account_id,a.source_id,v.external_ref,f.service,f.channel,f.predicate,f.value,f.excerpt,f.valid_from,f.valid_to,f.case_id
         FROM context_fact f JOIN source_version v
           ON (f.tenant_id,f.source_id,f.revision)=(v.tenant_id,v.id,v.revision)
+        JOIN source_account a ON (a.tenant_id,a.id)=(v.tenant_id,v.account_id)
         WHERE f.tenant_id=%s AND v.purpose=ANY(%s) AND f.predicate=%s
           AND f.service IN ('*',%s) AND f.channel IN ('*',%s)
           AND (f.case_id IS NULL OR f.case_id=%s)
@@ -68,9 +71,10 @@ def lookup(ctx, question, *, derive=False):
         (ctx.tenant, purposes, question.predicate, question.service, question.channel,
          question.case_id, question.at, question.at)).fetchall()
     candidates = []
-    for key, version, external, ref, observed, purpose, kind, *fields, case in rows:
+    for key, version, external, ref, observed, purpose, kind, account, origin, resource, *fields, case in rows:
         fact = Fact(*fields, str(case) if case else None)
-        candidates.append(Citation(ctx.tenant, str(key), version, external, ref, observed, purpose, kind, fact))
+        candidates.append(Citation(ctx.tenant, str(key), version, external, ref, observed, purpose, kind, fact,
+                                   str(account), str(origin), resource))
     answer = resolve(ctx.tenant, question, candidates)
     for c in answer.citations:
         actual = governance.access(ctx, c.source_id, c.purpose, use="DERIVE" if derive else "READ")
@@ -81,7 +85,7 @@ def lookup(ctx, question, *, derive=False):
 
 @dataclass(frozen=True)
 class Reference:
-    scope: object
+    scope: Scope
     question: Question
     versions: tuple[tuple[str, int], ...]
     derived: bool
@@ -163,3 +167,19 @@ def historical_evidence(ctx, order_id, source_id, revision, *, basis):
         raise PermissionError("非本單來源")
     proof = governance.evidence(ctx, source_id, revision=revision, basis=basis)
     return dict(proof, source_id=str(source_id), revision=revision, order_id=str(order_id), use="order_audit")
+
+
+def versions(ctx, source_id):
+    """管理端版本列表只含狀態與時間。舊版片段不透過此入口外洩。"""
+    ctx.require("MANAGER")
+    with ctx.conn.cursor(row_factory=dict_row) as cur:
+        return cur.execute("""SELECT revision,source_revision,observed_at,valid_until,usage,confirmed,
+            purpose, CASE WHEN usage='HISTORICAL_ONLY' THEN 'WITHDRAWN'
+              WHEN revision<max(revision) OVER () THEN 'SUPERSEDED'
+              WHEN NOT confirmed THEN 'UNCONFIRMED'
+              WHEN observed_at>statement_timestamp() THEN 'NOT_YET_OBSERVED'
+              WHEN valid_until<=statement_timestamp() THEN 'EXPIRED'
+              WHEN NOT source_allowed(id,revision,purpose,'READ') THEN 'NO_CONSENT'
+              ELSE 'AVAILABLE' END AS state
+            FROM source_version WHERE tenant_id=%s AND id=%s ORDER BY revision DESC""",
+            (ctx.tenant, source_id)).fetchall()

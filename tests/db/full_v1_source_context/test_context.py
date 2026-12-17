@@ -163,3 +163,94 @@ def test_roles_and_access(stores):
         assert str(service.impact(ctx, key, 1)[0]["case_id"]) == a["case"]
         with pytest.raises(PermissionError):
             service.reuse(ctx, ref)
+
+
+# 外部抽取器的合成輸入。只提供原文和已定位的字詞，不提供問題的答案或優先序。
+ANNOTATIONS = {
+    samples.PAGE.fragment: ("WEB", "含", "含"),
+    samples.OTHER.fragment: ("WEB", "含", "不含"),
+    samples.SHEET.fragment: ("TABLE", "不含", "不含"),
+    samples.DISPUTE.fragment: ("DOCUMENT", "不含", "含"),
+    samples.JAN.fragment: ("MERCHANT", "不含", "含"),
+    samples.EXCEPTION.fragment: ("MERCHANT", None, "加贈"),
+    samples.INSTRUCTION.fragment: ("DOCUMENT", None, None),
+    samples.PRICE.fragment: ("DOCUMENT", None, None),
+}
+
+
+def ingest_sample(ctx, x, item, key, account, revision):
+    src = dict(seed.source(x), purpose=item.purpose, external_ref=item.key.external_ref,
+               source_revision=item.key.source_revision, account=dict(id=account, tenant_id=ctx.tenant),
+               source=dict(id=item.key.source_id, tenant_id=ctx.tenant), observed_at=(datetime.fromisoformat(item.observed_at) - timedelta(days=365)).isoformat())
+    kind, breakfast, transfer = ANNOTATIONS[item.fragment]
+    if item.key == samples.NEW.key:
+        kind = "WEB"
+    if kind == "TABLE":
+        excerpt = fragment(kind, "方案\n" + item.fragment, field="方案", row=0)
+    else:
+        excerpt = fragment(kind, item.fragment)
+    values = {"breakfast": breakfast, "transfer": transfer}
+    if not breakfast and not transfer:
+        values = {"price" if item == samples.PRICE else "description": excerpt}
+    facts = [Fact(item.key.scope.service_id, item.key.scope.channel, name, value, excerpt,
+                  datetime.fromisoformat(item.valid_from),
+                  datetime.fromisoformat(item.valid_until) if item.valid_until else FEB + timedelta(days=90),
+                  x["case"] if item.case_id else None) for name, value in values.items() if value]
+    service.record(ctx, src, source_id=key, expected_revision=revision-1, fragment_ref="範例:1",
+                   confirmed=item.confirmed, kind=kind, facts=facts)
+    permit(ctx, key, revision, item.purpose)
+    if item.usage == "HISTORICAL_ONLY":
+        data.withdraw(ctx, key, item.purpose, revision=revision, reason="撤回")
+        assert service.versions(ctx, key)[0]["state"] == "WITHDRAWN"
+
+
+@pytest.mark.parametrize("name", [n for n in samples.CASES if n not in ("old_order", "audit", "marketing")])
+def test_sample_resolution(stores, name):
+    session, a, b = stores
+    scenario = samples.CASES[name]
+    q = scenario.query
+    streams = {}
+    for item in scenario.sources:
+        if item.order_id:
+            continue  # 成交快照另走 order_terms
+        x = b if item.key.scope == samples.SOUTH else a
+        with session.command(session.switch(x["store"])) as ctx:
+            stream = (x["store"], item.key.account_id, item.key.external_ref)
+            if stream not in streams:
+                ctx.conn.execute("INSERT INTO source_account VALUES (%s,%s,%s,%s)",
+                                 (ctx.tenant, item.key.account_id, item.key.source_id, item.key.scope.channel))
+                streams[stream] = (str(uuid4()), 0)
+            key, revision = streams[stream]
+            ingest_sample(ctx, x, item, key, item.key.account_id, revision+1)
+            streams[stream] = key, revision+1
+    x = b if q.scope == samples.SOUTH else a
+    citations, conflicts, values = set(), set(), {}
+    with session.command(session.switch(x["store"])) as ctx:
+        case_id = None
+        if q.case_id == samples.SPECIAL:
+            case_id = x["case"]
+        elif q.case_id:
+            from db.repository import case_repository
+            case_id = str(uuid4())
+            case_repository.create_case(ctx.conn, tenant_id=ctx.tenant, case_id=case_id,
+                                        case_type="BOOKING", demand_revision=1,
+                                        current_owner={"actor_kind": "EMPLOYEE", "actor_id": ctx.actor},
+                                        next_step={"summary": "一般案件"})
+        predicates = {"internal_note": ["description"], "live_quote": ["price"]}.get(
+            q.purpose, [k for k, term in (("breakfast", "早餐"), ("transfer", "接送")) if term in q.question])
+        for predicate in predicates:
+            answer = service.lookup(ctx, Question(q.scope.service_id, q.scope.channel, predicate,
+                                                  q.purpose, datetime.fromisoformat(q.as_of), case_id))
+            for c in answer.citations:
+                assert c.tenant == x["store"]
+                scope = replace(q.scope, service_id=c.fact.service, channel=c.fact.channel)
+                dest = conflicts if answer.state == "CLARIFY" else citations
+                dest.add(samples.Citation(scope, c.origin_id, c.account_id, c.external_ref, c.source_revision))
+            if predicate == "price":
+                values["needs_live_lookup"] = answer.state == "CHECK_DESIGNATED_SOURCE"
+            elif predicate == "description":
+                assert answer.value == samples.INSTRUCTION.fragment
+            elif answer.value:
+                values[predicate] = answer.value in ("含", "加贈")
+    samples.assert_result(scenario, samples.Observation(q, frozenset(citations), conflicts=frozenset(conflicts),
+                                                       **values))

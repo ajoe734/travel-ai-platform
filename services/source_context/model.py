@@ -116,6 +116,9 @@ class Citation:
     purpose: str
     kind: str
     fact: Fact
+    account_id: str
+    origin_id: str
+    external_ref: str
 
 
 @dataclass(frozen=True)
