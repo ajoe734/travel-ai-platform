@@ -165,3 +165,6 @@ class ImprovementTests(unittest.TestCase):
         self.assertEqual(len(baseline), 4)
         self.assertEqual(baseline, hashes(shuffled))
         self.assertNotEqual(baseline, hashes((ota, replace(pms, version="v3"), cases, work)))
+        scaled = replace(SALE, currency_scale_ref="twd-v2")
+        self.assertNotEqual(hashes((replace(OTA, rows=(SALE,)),)),
+                            hashes((replace(OTA, rows=(scaled,)),)))

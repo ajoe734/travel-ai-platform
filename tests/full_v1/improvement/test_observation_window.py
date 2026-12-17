@@ -3,7 +3,7 @@ from datetime import date
 
 import pytest
 
-from services.insights.improvement_metrics import Case, Source
+from services.insights.improvement_metrics import Case, Order, Source
 from services.insights.observation_window import observations, phase, window
 
 END = "2026-01-02T16:00:00Z"
@@ -61,3 +61,24 @@ def test_snapshot_cutoff_and_future_evidence():
     assert after["coverage"]["stale_sources"] == ["crm"]
     with pytest.raises(ValueError, match="FUTURE_SNAPSHOT"):
         observations(PLAN, [replace(SOURCE, updated_at="2026-01-03T00:00:00Z")], END)
+
+
+def test_window_keeps_source_scales_and_rejects_conflicting_link():
+    plan = dict(PLAN, sources=[["order", "ota"], ["order", "pms"]])
+    before = Order("a", SOURCE.rows[0].at, "TWD", 100, 10, {}, "one", currency_scale_ref="s1")
+    after = replace(before, id="b", at=SOURCE.rows[1].at, verified_order_id="two",
+                    currency_scale_ref="s2")
+    ota = replace(SOURCE, kind="order", ref="ota", rows=(before, after))
+    pms = replace(ota, ref="pms", version="v2", rows=(after,))
+    items = observations(plan, [ota, pms], END)
+    assert [(i["coverage"]["period"], i["numerator"]["currency_scale_ref"],
+             i["numerator"]["value"]) for i in items] == [
+        ("baseline", "s1", 90), ("baseline", "s1", None),
+        ("observation", "s2", 90), ("observation", "s2", None)]
+    for item in items:
+        assert item["query_version"] == "improvement-v2"
+        assert item["case_dedupe_version"] == "store-verified-order-work-case-v2"
+        assert [(e["ref"], e["version"]) for e in item["evidence_refs"]] == [
+            ("ota", "v1"), ("pms", "v2")]
+    with pytest.raises(ValueError, match="conflicting order currency_scale_ref"):
+        observations(plan, [ota, replace(pms, rows=(replace(after, currency_scale_ref="s1"),))], END)

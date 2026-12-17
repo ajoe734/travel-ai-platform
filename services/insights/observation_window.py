@@ -35,6 +35,7 @@ def phase(plan, now):
 
 
 def observations(plan, sources, now):
+    """保留兩期各自的金額尺度與來源版本，整批核對成功後才交付寫入。"""
     if phase(plan, now) != "DUE":
         raise ValueError("OBSERVATION_NOT_DUE")
     snapshots = tuple(sources)
