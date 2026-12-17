@@ -50,7 +50,7 @@ class VoiceService:
 
     def start_session(self, conn: Any, *, tenant_id: str, session_id: str) -> dict[str, Any]:
         try:
-            return voice_repository.set_session_status(conn, tenant_id=tenant_id, session_id=session_id, status="ACTIVE")
+            return voice_repository.apply_session_command(conn, tenant_id=tenant_id, session_id=session_id, command="start")
         except LookupError as exc:
             raise VoiceSessionNotFound(str(exc)) from exc
         except RuntimeError as exc:
@@ -142,28 +142,24 @@ class VoiceService:
         return challenge_id
 
     def resume_session(self, conn: Any, *, tenant_id: str, session_id: str, challenge_id: str, proof: str) -> dict[str, Any] | None:
-        locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
-        if not locked:
-            raise VoiceSessionNotFound("voice session not found")
-        session, _case = locked
-        if session["status"] != "DISCONNECTED":
-            return None
-        # Rejection returns a durable result instead of raising from the
-        # command transaction, so failed_attempts/locked_at are committed.
-        if not voice_repository.consume_resume_challenge(conn, tenant_id=tenant_id, challenge_id=challenge_id, session_id=session_id, proof=proof):
-            return None
         try:
-            return voice_repository.set_session_status(conn, tenant_id=tenant_id, session_id=session_id, status="ACTIVE")
+            with conn.transaction():
+                return voice_repository.resume_with_challenge(
+                    conn, tenant_id=tenant_id, session_id=session_id,
+                    challenge_id=challenge_id, proof=proof,
+                )
+        except LookupError as exc:
+            raise VoiceSessionNotFound(str(exc)) from exc
         except RuntimeError as exc:
             raise VoiceStateConflict(str(exc)) from exc
 
     def disconnect_session(self, conn: Any, *, tenant_id: str, session_id: str) -> dict[str, Any]:
-        try: return voice_repository.set_session_status(conn, tenant_id=tenant_id, session_id=session_id, status="DISCONNECTED")
+        try: return voice_repository.apply_session_command(conn, tenant_id=tenant_id, session_id=session_id, command="disconnect")
         except LookupError as exc: raise VoiceSessionNotFound(str(exc)) from exc
         except RuntimeError as exc: raise VoiceStateConflict(str(exc)) from exc
 
     def close_session(self, conn: Any, *, tenant_id: str, session_id: str) -> dict[str, Any]:
-        try: return voice_repository.set_session_status(conn, tenant_id=tenant_id, session_id=session_id, status="CLOSED")
+        try: return voice_repository.apply_session_command(conn, tenant_id=tenant_id, session_id=session_id, command="close")
         except LookupError as exc: raise VoiceSessionNotFound(str(exc)) from exc
         except RuntimeError as exc: raise VoiceStateConflict(str(exc)) from exc
 
