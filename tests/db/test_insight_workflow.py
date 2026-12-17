@@ -14,6 +14,23 @@ from services.authorization import canonical_json
 from services.insights import InsightError, InsightService
 from services.publication import PublicationService
 from services.publication.service import PublicationError
+from tests.db.full_v1_source_context.test_context import install, stores, permit
+from db.seeds import full_v1 as seed
+from services.source_context import service as sources
+from services.source_context.model import Fact
+
+
+def publication_fields(ctx, store, service_id, channels):
+    now = datetime.now(timezone.utc)
+    key = str(uuid.uuid4())
+    source = dict(seed.source(store), purpose="guest_terms", external_ref=key,
+                  source_revision="1", observed_at=now.isoformat())
+    facts = [Fact(service_id, channel, "description", "導覽", "導覽",
+                  now-timedelta(days=1), now+timedelta(days=1)) for channel in channels]
+    sources.record(ctx, source, source_id=key, expected_revision=0, fragment_ref="line:1",
+                   confirmed=True, kind="WEB", facts=facts)
+    permit(ctx, key)
+    return {channel: ["description"] for channel in channels}
 
 
 def _hash(value: str) -> str:
@@ -47,8 +64,8 @@ def _approval(conn, tenant_id, work_id, service_id, version, content, targets):
 def _proposal_with_two_assets(conn, tenant_id, case_id, work_id):
     svc = InsightService()
     requirements = [
-        {"requirement_id": "web-hero", "purpose": "marketing", "channel": "website", "language": "zh"},
-        {"requirement_id": "ota-hero", "purpose": "marketing", "channel": "ota", "language": "en"},
+        {"requirement_id": "web-hero", "purpose": "MARKETING", "channel": "website", "language": "zh"},
+        {"requirement_id": "ota-hero", "purpose": "MARKETING", "channel": "ota", "language": "en"},
     ]
     proposal = svc.propose_change(conn, tenant_id=tenant_id, case_id=case_id, work_id=work_id, insight_id=None,
         evidence_refs=[{"ref": "merchant:brief"}], hypothesis_refs=[], content_diff={"title": "two-channel revision"},
@@ -107,16 +124,18 @@ def test_asset_rights_expiry_blocks_proposal_service_content(conn, tenant_a, cas
             svc.approve_proposal_for_service_version(conn, tenant_id=tenant_a, proposal_id=proposal["id"], expected_revision=1, now="2026-01-03T00:00:00Z", base_content={"title": "old"})
 
 
-def test_proposal_uses_real_approval_and_two_independent_publications(conn, tenant_a, case_factory, work_factory):
+def test_proposal_uses_real_approval_and_two_independent_publications(conn, stores):
     """ENG-11 -> ENG-03 -> ENG-08 uses production repositories end-to-end."""
-    case_id, work_id, service_id = case_factory(tenant_a), None, str(uuid.uuid4())
-    work_id = work_factory(tenant_a, case_id)
+    session, store, _ = stores
+    tenant_a, case_id, work_id = store["store"], store["case"], store["work"]
+    scope, service_id = session.switch(tenant_a), str(uuid.uuid4())
     targets = [("website", "web-a"), ("ota", "ota-a")]
     web_connector, ota_connector = OtaDelayedPublicationMock(), OtaDelayedPublicationMock()
-    with repo_db.tenant_transaction(conn, tenant_a):
+    with session.command(scope) as ctx:
+        fields = publication_fields(ctx, store, service_id, ["website", "ota"])
         svc, proposal = _proposal_with_two_assets(conn, tenant_a, case_id, work_id)
         content = svc.approve_proposal_for_service_version(conn, tenant_id=tenant_a, proposal_id=proposal["id"],
-            expected_revision=1, now="2026-02-01T00:00:00Z", base_content={"title": "old"})
+            expected_revision=1, now="2026-02-01T00:00:00Z", base_content={"title": "old"}, ctx=ctx, service_id=service_id, channels=fields)
         assert content["eng11_proposal"]["cost_impact"] == {"labor": "10"}
         assert content["eng11_proposal"]["shared_resource_impact"] == {"guide": "shared"}
         asset_uses = content["eng11_proposal"]["asset_uses"]
@@ -135,47 +154,49 @@ def test_proposal_uses_real_approval_and_two_independent_publications(conn, tena
         outcome = svc.create_and_prepare_publications(conn, tenant_id=tenant_a, proposal_id=proposal["id"],
             expected_revision=2, now=now, base_content={"title": "old"}, service_id=service_id, version=2,
             approval_id=approval_id, targets=[{"channel": channel, "connector_account_id": account, "environment": "MOCK"}
-                                              for channel, account in targets], publication_service=PublicationService(),
+                                              for channel, account in targets], publication_service=PublicationService(ctx),
             connectors={("website", "web-a", "MOCK"): web_connector,
                         ("ota", "ota-a", "MOCK"): ota_connector})
         assert outcome["proposal"]["status"] == "APPROVED"
         assert len(outcome["publication_intents"]) == 2
         assert {intent.channel for intent in outcome["publication_intents"]} == {"website", "ota"}
         assert len({intent.publication_id for intent in outcome["publication_intents"]}) == 2
-        publication_service = PublicationService()
+        publication_service = PublicationService(ctx)
         claimed = {intent.channel: publication_service.claim_dispatch(conn, tenant_id=tenant_a, intent=intent,
                     connector={"website": web_connector, "ota": ota_connector}[intent.channel], now=now)
                    for intent in outcome["publication_intents"]}
         saved = conn.execute("SELECT content FROM service_version WHERE tenant_id=%s AND id=%s", (tenant_a, outcome["service_version_id"])).fetchone()[0]
     assert saved["eng11_proposal"]["asset_uses"] == content["eng11_proposal"]["asset_uses"]
-    dispatched = {channel: PublicationService().dispatch_publication(tenant_id=tenant_a, intent=intent,
+    dispatched = {channel: PublicationService().dispatch_publication(session=session, scope=scope, tenant_id=tenant_a, intent=intent,
                   connector={"website": web_connector, "ota": ota_connector}[channel], now=now)
                   for channel, intent in claimed.items()}
     assert set(dispatched) == {"website", "ota"}
     assert len(web_connector._backend) == len(ota_connector._backend) == 1
 
 
-def test_revised_proposal_rejects_old_approval_record(conn, tenant_a, case_factory, work_factory):
-    case_id, work_id, service_id = case_factory(tenant_a), None, str(uuid.uuid4())
-    work_id = work_factory(tenant_a, case_id)
+def test_revised_proposal_rejects_old_approval_record(conn, stores):
+    session, store, _ = stores
+    tenant_a, case_id, work_id = store["store"], store["case"], store["work"]
+    scope, service_id = session.switch(tenant_a), str(uuid.uuid4())
     targets = [("website", "web-a"), ("ota", "ota-a")]
-    with repo_db.tenant_transaction(conn, tenant_a):
+    with session.command(scope) as ctx:
+        fields = publication_fields(ctx, store, service_id, ["website", "ota"])
         svc, proposal = _proposal_with_two_assets(conn, tenant_a, case_id, work_id)
         old_content = svc.approve_proposal_for_service_version(conn, tenant_id=tenant_a, proposal_id=proposal["id"],
-            expected_revision=1, now="2026-02-01T00:00:00Z", base_content={"title": "old"})
+            expected_revision=1, now="2026-02-01T00:00:00Z", base_content={"title": "old"}, ctx=ctx, service_id=service_id, channels=fields)
         old_approval, now = _approval(conn, tenant_a, work_id, service_id, 3, old_content, targets)
         revised = svc.revise_proposal(conn, tenant_id=tenant_a, proposal_id=proposal["id"], expected_revision=2,
             content_diff={"title": "merchant changed it"}, cost_impact={"labor": "12"},
             shared_resource_impact={"guide": "shared"}, required_material=proposal["required_material"])
         assert revised["status"] == "DISCUSSING"
         new_content = svc.approve_proposal_for_service_version(conn, tenant_id=tenant_a, proposal_id=proposal["id"],
-            expected_revision=3, now=now, base_content={"title": "old"})
+            expected_revision=3, now=now, base_content={"title": "old"}, ctx=ctx, service_id=service_id, channels=fields)
         assert new_content != old_content
         with pytest.raises(PublicationError, match="APPROVAL_CONTENT_MISMATCH"):
             svc.create_and_prepare_publications(conn, tenant_id=tenant_a, proposal_id=proposal["id"], expected_revision=4,
                 now=now, base_content={"title": "old"}, service_id=service_id, version=3, approval_id=old_approval,
                 targets=[{"channel": channel, "connector_account_id": account, "environment": "MOCK"}
-                         for channel, account in targets], publication_service=PublicationService())
+                         for channel, account in targets], publication_service=PublicationService(ctx))
 
 
 def test_catalog_gap_discussion_and_asset_revocation_are_enforced_in_postgres(conn, tenant_a, tenant_b, case_factory, work_factory):
