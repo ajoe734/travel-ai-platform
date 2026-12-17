@@ -1,0 +1,186 @@
+"""FV1-DELIVERY-DEV-2：通知回執持久化重播。需隔離 PostgreSQL（見 tests/db/conftest.py）。
+
+資料皆為合成。僅使用正式的 execution/outbox/inbox repository 與
+services.delivery.receipt_replay.replay_notification；沒有任何真實渠道。
+"""
+import hashlib
+import json
+from uuid import uuid4
+
+import pytest
+from psycopg import sql
+
+from db.repository import db, execution_repository as execution, outbox_inbox_repository as box
+from services.delivery.receipt_replay import RECEIPT_SCHEMA, replay_notification
+
+NOW = "2026-01-01T00:00:00+00:00"
+TABLES = ("execution_task", "execution_attempt", "execution_attempt_observation", "outbox_event",
+          "inbox_event", "order_record", "refund", "completion_evidence")
+
+
+def _counts(conn, tenant):
+    with db.tenant_transaction(conn, tenant):
+        return {t: conn.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(t))).fetchone()[0]
+                for t in TABLES}
+
+
+def _notification(conn, tenant, work, *, required=True, attempts=1):
+    """正式交易結果 RESULT 後依序 DISPATCH；回傳 (notification_id, [attempt_id])。"""
+    notification, task = str(uuid4()), str(uuid4())
+    ids = [str(uuid4()) for _ in range(attempts)]
+    with db.tenant_transaction(conn, tenant):
+        execution.create_execution_task(
+            conn, tenant_id=tenant, task_id=task, work_id=work, kind="ACTION",
+            operation="notification.send", business_key=f"notification.send:{notification}",
+            request_hash="a" * 64, request_snapshot={"notification_id": notification},
+            postcondition_version="notification-v1", postcondition={},
+        )
+        box.append_outbox_event(
+            conn, tenant_id=tenant, event_id=str(uuid4()), aggregate_type="notification",
+            aggregate_id=notification, sequence=1, event_type="RESULT", schema_version="v1",
+            payload={"transaction_id": "booking-1", "voucher_ref": "voucher-1@v1", "required": required},
+            occurred_at=NOW,
+        )
+        for no, attempt in enumerate(ids, start=1):
+            execution.record_attempt(
+                conn, tenant_id=tenant, attempt_id=attempt, task_id=task, attempt_no=no,
+                attempt_kind="DISPATCH", fence_token=1, request_hash="a" * 64, started_at=NOW,
+            )
+            box.append_outbox_event(
+                conn, tenant_id=tenant, event_id=str(uuid4()), aggregate_type="notification",
+                aggregate_id=notification, sequence=no + 1, event_type="DISPATCH", schema_version="v1",
+                payload={"attempt_id": attempt, "task_id": task}, occurred_at=NOW,
+            )
+    return notification, ids
+
+
+def _receipt(conn, tenant, notification, attempt, kind, source=None, **extra):
+    payload = {"schema": RECEIPT_SCHEMA, "notification_id": notification, "attempt_id": attempt,
+               "receipt_kind": kind, **extra}
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    with db.tenant_transaction(conn, tenant):
+        return box.record_inbound_event(
+            conn, tenant_id=tenant, event_id=str(uuid4()), connector_account_id="acct-1",
+            environment="TEST", producer="notify-channel", source_event_id=source or str(uuid4()),
+            raw_hash=digest, raw_payload=payload,
+        )
+
+
+def _replay(conn, tenant, notification):
+    with db.tenant_transaction(conn, tenant):
+        return replay_notification(conn, tenant_id=tenant, notification_id=notification)
+
+
+@pytest.fixture()
+def setup(conn, tenant_a, case_factory, work_factory):
+    return conn, tenant_a, work_factory(tenant_a, case_factory(tenant_a))
+
+
+def test_commit_reconnect_and_replay_is_side_effect_free(setup, app_database_url):
+    conn, tenant, work = setup
+    notification, (attempt,) = _notification(conn, tenant, work)
+    _receipt(conn, tenant, notification, attempt, "ACCEPTED")
+    _receipt(conn, tenant, notification, attempt, "DELIVERED")
+    before = _counts(conn, tenant)
+    first = _replay(conn, tenant, notification)
+    assert first.state.status == "DELIVERED" and first.state.requirement_met
+    assert (first.state.transaction_id, first.state.voucher_ref) == ("booking-1", "voucher-1@v1")
+    fresh = db.connect(app_database_url)
+    try:
+        again = _replay(fresh, tenant, notification)
+        assert _counts(fresh, tenant) == before
+    finally:
+        fresh.close()
+    assert _counts(conn, tenant) == before
+    assert (again.state, again.applied_receipts) == (first.state, first.applied_receipts)
+    assert len(first.applied_receipts) == 2
+
+
+def test_duplicate_counts_once_and_same_id_different_content_is_quarantined(setup):
+    conn, tenant, work = setup
+    notification, (attempt,) = _notification(conn, tenant, work)
+    assert _receipt(conn, tenant, notification, attempt, "ACCEPTED", source="src-1").outcome == "created"
+    assert _receipt(conn, tenant, notification, attempt, "ACCEPTED", source="src-1").outcome == "duplicate"
+    result = _replay(conn, tenant, notification)
+    assert len(result.applied_receipts) == 1 and result.state.status == "ACCEPTED"
+    # 相同識別但內容不同：隔離，不得被視為送達證據。
+    assert _receipt(conn, tenant, notification, attempt, "DELIVERED", source="src-1").outcome == "conflict"
+    result = _replay(conn, tenant, notification)
+    assert result.state.status == "UNKNOWN"
+    assert not result.state.requirement_met
+    assert len(result.quarantined) == 1 and result.applied_receipts == ()
+
+
+def test_out_of_order_keeps_delivery_and_accepted_or_read_do_not_satisfy(setup):
+    conn, tenant, work = setup
+    notification, (attempt,) = _notification(conn, tenant, work)
+    _receipt(conn, tenant, notification, attempt, "ACCEPTED")
+    _receipt(conn, tenant, notification, attempt, "READ")
+    partial = _replay(conn, tenant, notification)
+    assert partial.state.status == "ACCEPTED" and partial.state.read
+    assert not partial.state.requirement_met and partial.state.next_action == "WAIT"
+    _receipt(conn, tenant, notification, attempt, "DELIVERED")
+    _receipt(conn, tenant, notification, attempt, "ACCEPTED")  # 晚到的較低證據
+    _receipt(conn, tenant, notification, attempt, "UNKNOWN")
+    final = _replay(conn, tenant, notification)
+    assert final.state.status == "DELIVERED" and final.state.requirement_met
+
+
+def test_unknown_result_keeps_reconcile_duty(setup):
+    conn, tenant, work = setup
+    notification, _ = _notification(conn, tenant, work)
+    result = _replay(conn, tenant, notification)
+    assert result.state.status == "UNKNOWN" and result.state.next_action == "RECONCILE"
+    assert not result.state.requirement_met
+
+
+def test_cross_tenant_and_unlinked_receipts_do_not_update(
+    setup, tenant_b, case_factory, work_factory
+):
+    conn, tenant, work = setup
+    notification, (attempt,) = _notification(conn, tenant, work)
+    # 其他租戶寫入指向本租戶通知／嘗試的回執：RLS 下本租戶看不到，也不可能被套用。
+    _receipt(conn, tenant_b, notification, attempt, "DELIVERED")
+    # 本租戶內：未知嘗試、外部自報他租戶、不合法種類，均保留未關聯。
+    stray = _receipt(conn, tenant, notification, str(uuid4()), "DELIVERED").row["id"]
+    spoof = _receipt(conn, tenant, notification, attempt, "DELIVERED", tenant_id=tenant_b).row["id"]
+    bad = _receipt(conn, tenant, notification, attempt, "SENT").row["id"]
+    result = _replay(conn, tenant, notification)
+    assert result.state.status == "UNKNOWN" and not result.state.requirement_met
+    assert set(map(str, (stray, spoof, bad))) == set(result.unlinked)
+    assert result.applied_receipts == ()
+    # 其他租戶沒有該通知的原結果，不能以回執憑空重建。
+    with pytest.raises(ValueError, match="missing original result"):
+        _replay(conn, tenant_b, notification)
+
+
+def test_dispatch_must_reference_persisted_notification_attempt(setup):
+    conn, tenant, work = setup
+    notification = str(uuid4())
+    with db.tenant_transaction(conn, tenant):
+        for seq, kind, payload in (
+            (1, "RESULT", {"transaction_id": "t", "voucher_ref": "v@1", "required": True}),
+            (2, "DISPATCH", {"attempt_id": str(uuid4()), "task_id": str(uuid4())}),
+        ):
+            box.append_outbox_event(
+                conn, tenant_id=tenant, event_id=str(uuid4()), aggregate_type="notification",
+                aggregate_id=notification, sequence=seq, event_type=kind, schema_version="v1",
+                payload=payload, occurred_at=NOW,
+            )
+    with pytest.raises(ValueError, match="persisted notification attempt"):
+        _replay(conn, tenant, notification)
+
+
+def test_resend_requires_confirmed_failure_and_late_first_proof_is_kept(setup):
+    conn, tenant, work = setup
+    notification, (first, second) = _notification(conn, tenant, work, attempts=2)
+    # 第一次結果未知就出現第二次 DISPATCH：不可盲目補送，停止套用。
+    with pytest.raises(ValueError, match="dispatch not allowed"):
+        _replay(conn, tenant, notification)
+    _receipt(conn, tenant, notification, first, "FAILED")
+    resent = _replay(conn, tenant, notification)
+    assert resent.state.status == "UNKNOWN" and resent.state.next_action == "RECONCILE"
+    _receipt(conn, tenant, notification, first, "DELIVERED")  # 第一次嘗試晚到的送達證據
+    _receipt(conn, tenant, notification, second, "FAILED")
+    final = _replay(conn, tenant, notification)
+    assert final.state.status == "DELIVERED" and final.state.requirement_met

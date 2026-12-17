@@ -1,0 +1,163 @@
+"""通知回執的持久化重播入口（唯讀）。
+
+事實來源只有三處，且都由呼叫端的 tenant_transaction 以 RLS 限定租戶：
+  * outbox_event：aggregate_type=notification、依持久 sequence 的 RESULT／DISPATCH。
+  * execution_attempt：每個 DISPATCH 的正式嘗試，用來核對 outbox 的 attempt_id。
+  * inbox_event：渠道驗證後以 record_inbound_event 落盤的回執，id 即 receipt_id。
+
+本模組不寫入任何表、不呼叫渠道，也不另建狀態機；判定一律交給
+notification_state.project_notification。無法歸屬的回執保留在 inbox，
+列入 ReplayResult.unlinked 等待查核，不猜測歸屬。
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+from services.delivery.notification_state import NotificationState, project_notification
+
+OUTBOX_AGGREGATE = "notification"
+OUTBOX_SCHEMA = "v1"
+RECEIPT_SCHEMA = "notification.receipt.v1"
+RECEIPT_KINDS = frozenset({"UNKNOWN", "ACCEPTED", "FAILED", "DELIVERED", "READ"})
+NOTIFICATION_OPERATION = "notification.send"
+
+
+@dataclass(frozen=True)
+class ReplayResult:
+    state: NotificationState
+    applied_receipts: tuple[str, ...]
+    # 已落盤但無法歸屬於本通知已記錄嘗試的回執（inbox id），保留待查核。
+    unlinked: tuple[str, ...]
+    # 同識別不同內容而被隔離的 inbox 記錄；不參與判定。
+    quarantined: tuple[str, ...]
+
+
+def _uuid(value: object) -> str | None:
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def _outbox_events(conn: Any, tenant_id: str, notification_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT sequence, event_type, schema_version, payload
+        FROM outbox_event
+        WHERE tenant_id = %s AND aggregate_type = %s AND aggregate_id = %s
+        ORDER BY sequence
+        """,
+        (tenant_id, OUTBOX_AGGREGATE, notification_id),
+    ).fetchall()
+    events: list[dict[str, Any]] = []
+    for expected, (sequence, kind, schema, payload) in enumerate(rows, start=1):
+        if sequence != expected:
+            raise ValueError("notification outbox sequence gap")
+        if schema != OUTBOX_SCHEMA or kind not in ("RESULT", "DISPATCH"):
+            raise ValueError("unsupported notification outbox event")
+        if not isinstance(payload, dict):
+            raise ValueError("invalid notification outbox payload")
+        body = {k: v for k, v in payload.items() if k != "tenant_id"}  # 租戶只取自資料列
+        events.append(
+            {"tenant_id": tenant_id, "notification_id": notification_id, "event_type": kind, **body}
+        )
+    return events
+
+
+def _verify_dispatch_attempts(conn: Any, tenant_id: str, events: list[dict[str, Any]]) -> None:
+    for event in events:
+        if event["event_type"] != "DISPATCH":
+            continue
+        attempt, task = _uuid(event.get("attempt_id")), _uuid(event.get("task_id"))
+        if attempt is None or task is None:
+            raise ValueError("dispatch lacks formal attempt reference")
+        event["attempt_id"] = attempt
+        found = conn.execute(
+            """
+            SELECT 1
+            FROM execution_attempt a
+            JOIN execution_task t ON t.tenant_id = a.tenant_id AND t.id = a.task_id
+            WHERE a.tenant_id = %s AND a.id = %s AND a.task_id = %s
+              AND a.attempt_kind = 'DISPATCH' AND t.operation = %s
+            """,
+            (tenant_id, attempt, task, NOTIFICATION_OPERATION),
+        ).fetchone()
+        if found is None:
+            raise ValueError("dispatch attempt is not a persisted notification attempt")
+        event.pop("task_id")
+
+
+def _interleave(events: list[dict[str, Any]], receipts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """依持久 sequence 排列 outbox；回執沒有領域 sequence，須排在其嘗試之後。
+
+    未送達類回執（UNKNOWN／ACCEPTED／FAILED）緊接所屬 DISPATCH，讓下一次補送能依
+    「確定失敗才可補送」判定；DELIVERED／READ 為可晚到的證據，統一排在最後，
+    不因較新的補送嘗試而被拒或倒退。同組內依 inbox 接收順序，結果與順序無關。
+    """
+    early = ("UNKNOWN", "ACCEPTED", "FAILED")
+    ordered: list[dict[str, Any]] = []
+    for event in events:
+        ordered.append(event)
+        if event["event_type"] == "DISPATCH":
+            ordered += [r for r in receipts
+                        if r["attempt_id"] == event["attempt_id"] and r["event_type"] in early]
+    return ordered + [r for r in receipts if r["event_type"] not in early]
+
+
+def replay_notification(conn: Any, *, tenant_id: str, notification_id: str) -> ReplayResult:
+    """在呼叫端已設定 app.tenant_id 的交易內，從持久資料重建通知結果。"""
+    tenant, notification = _uuid(tenant_id), _uuid(notification_id)
+    if tenant is None or notification is None:
+        raise ValueError("tenant_id and notification_id must be UUIDs")
+    events = _outbox_events(conn, tenant, notification)
+    if not events:
+        raise ValueError("missing original result")
+    _verify_dispatch_attempts(conn, tenant, events)
+    attempts = {e["attempt_id"] for e in events if e["event_type"] == "DISPATCH"}
+
+    rows = conn.execute(
+        """
+        SELECT id, processing_status, raw_payload
+        FROM inbox_event
+        WHERE tenant_id = %s AND raw_payload->>'schema' = %s
+          AND (raw_payload->>'notification_id' = %s OR raw_payload->>'attempt_id' = ANY(%s))
+        ORDER BY received_at, id
+        """,
+        (tenant, RECEIPT_SCHEMA, notification, sorted(attempts)),
+    ).fetchall()
+
+    receipts: list[dict[str, Any]] = []
+    unlinked: list[str] = []
+    quarantined: list[str] = []
+    for inbox_id, status, payload in rows:
+        inbox_id = str(inbox_id)
+        if status == "QUARANTINED":
+            quarantined.append(inbox_id)
+            continue
+        attempt = _uuid(payload.get("attempt_id")) if isinstance(payload, dict) else None
+        kind = payload.get("receipt_kind") if isinstance(payload, dict) else None
+        linked = (
+            attempt in attempts
+            and kind in RECEIPT_KINDS
+            and _uuid(payload.get("notification_id")) == notification
+            and payload.get("tenant_id", tenant) == tenant  # 外部自報不同租戶即拒絕
+        )
+        if not linked:
+            unlinked.append(inbox_id)
+            continue
+        receipts.append(
+            {
+                "tenant_id": tenant, "notification_id": notification, "event_type": kind,
+                "attempt_id": attempt, "receipt_id": inbox_id,
+            }
+        )
+
+    state = project_notification(
+        _interleave(events, receipts), tenant_id=tenant, notification_id=notification
+    )
+    return ReplayResult(
+        state, tuple(r["receipt_id"] for r in receipts), tuple(unlinked), tuple(quarantined)
+    )
