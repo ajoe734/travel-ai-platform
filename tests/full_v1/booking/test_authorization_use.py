@@ -183,6 +183,7 @@ def test_booking_request_pinned_before_confirmation(monkeypatch):
     assert snapshot["quote"] == display["quote"]
     assert target_hash(snapshot) == display["confirmation_target_hash"]
     item, = snapshot["manifest_items"]
+    assert approval["scope_manifest"] == snapshot["manifest_items"] == display["manifest_items"]
     schema_validation.validate("ManifestItem", item)
     assert item["resource_ref"] == snapshot["target_id"]
     assert item["account"] == display["quote"]["inventory_source"]["account"]["id"]
