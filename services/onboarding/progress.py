@@ -153,7 +153,10 @@ class Progress:
         _text(self.applies_to)
         _names(self.services)
         _names(self.work)
-        _names(self.rehearsals)
+        # 演練以修訂序號區分，補齊缺口後可重跑同一份輸入。
+        if not isinstance(self.rehearsals, tuple):
+            raise ValueError("演練紀錄格式錯誤")
+        _text(*self.rehearsals)
         if not self.services or not set(self.services) <= _QUESTIONS.keys():
             raise ValueError("服務範圍錯誤")
         allowed = _COMMON.union(*(_QUESTIONS[s] for s in self.services))
