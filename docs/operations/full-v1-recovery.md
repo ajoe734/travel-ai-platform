@@ -87,6 +87,12 @@ python3 scripts/full_v1_recovery.py
    - 對四項 `UNKNOWN` 先執行唯讀查核（`READ` lookup）：訂位轉 `DONE`/`COMPLETED`、退款轉 `SUCCEEDED`（付款餘額更新為 `captured=1000, refunded=300, reserved=200`）、渠道發布轉 `LIVE`、通知轉 `DONE`；同時兩項外部審核中（`PENDING` 退款與 `PENDING` 發布）維持獨立 `PENDING` 狀態。
    - 連續執行兩次重播反例（`replay_1`、`replay_2`），驗證重啟與兩次重播期間外部 `WRITE` 呼叫次數皆為 `0`，每項操作的外部寫入總數維持 `1`，且 `tenant_b` 資料全程不變、來源庫維持原 `UNKNOWN` 狀態。
 
+### 跨程序與失敗紀錄
+
+來源程序由 `spawn` 啟動，完成遷移、合成寫入及快照後結束。主程序等候來源程序退出，再執行備份、還原和查核。兩者只交換演練資料、識別碼、快照和模擬供應商帳本，服務實例、連線與鎖不沿用。報告以 `processes.source` 和 `processes.reconciliation` 記錄兩個 PID。此範圍未涵蓋作業系統重開機或正式應用部署。
+
+成功時 stdout 輸出 JSON。步驟內發生例外時 stderr 先列出 JSON 統計，再列出錯誤，程序以非零碼結束。失敗後未執行的步驟計為 `skipped`，耗時為零。`total_elapsed_ms` 是各步驟實測時間總和，不含程序啟動時間。連線前的設定拒絕只輸出錯誤。Hosted CI 在 `db-repository-tests` 的完整演練案例旁保留各步驟耗時、計數及 PID，不輸出密碼或業務內容。
+
 ### 資料庫實測與供應商模擬區分
 
 | 類別 | 涵蓋元件 | 證明範圍 | 不得因此宣稱 |
@@ -94,7 +100,18 @@ python3 scripts/full_v1_recovery.py
 | **資料庫實測（`database`）** | `db/migrate.py`（0001–0014）、`pg_dump`/`pg_restore`、`app_role` RLS、`ops_repository`、正式 repository 與 `FulfillmentService`/`PublicationService` 交易／租約／狀態機 | 隔離備份還原、租戶隔離、原 `business_key` 保留、重啟防重送與狀態收斂之持久化行為 | 正式環境叢集效能或人工維運演練已完成 |
 | **供應商模擬（`provider_mock`）** | `ExperienceReservationMock`、`OtaDelayedPublicationMock`、`SyntheticRefundCollectorMock`、`SyntheticNotificationMock` | 模擬外部逾時／審核中時本地重啟會先查核且不重複發起模擬寫入 | 真實訂位系統、金流、OTA 或簡訊閘道授權與行為已接通 |
 
-## 驗收與證據對照（AI Collaboration Guide §0.7）
+## 接手驗證（AI Collaboration Guide §0.7）
+
+保留 [#73](https://github.com/ajoe734/travel-ai-platform/pull/73) 的 `d7ed48e35b2c246ce29b431cdcc6bae5aa3f5fb9` 歷史。該版 [DB 工作](https://github.com/ajoe734/travel-ai-platform/actions/runs/50074847745/job/154379657535) 的 22 項專項通過，僅重建服務實例。以下以 `8defd25b7d69e42dc5879886817e584eef05fef2` 為跨程序驗證基線。最終版另由候選 SHA 對應的 CI 核對。
+
+| 驗收項 | 依據與修正 | 舊版與本版結果 | 命令與證據 | 未驗項 |
+| --- | --- | --- | --- | --- |
+| 隔離 | `configuration`、`_prepare_source`、雙庫標記與空庫守衛 | 沿用同庫、未確認、非空及標記錯置拒絕案例 | 本機 `python -m pytest tests/db/full_v1_recovery/test_restore_rehearsal.py -q -rs` 退出 0，21 通過、0 失敗、2 略過 | 本機缺 ENG02_ADMIN_DATABASE_URL，兩個資料庫案例由 hosted CI 執行 |
+| 還原 | `_snapshot_tenant_db`、`step_verify_restore` | 保留各租戶筆數、ID、鍵及版本核對，來源程序結束才備份 | 同上，hosted 執行 `pytest tests/db -v` | 未使用正式資料 |
+| 查核順序 | `run_rehearsal`、`step_restart_reconcile`、`_run_replay_checks` | 舊版同一程序內執行步驟 1–12，新版核對不同 PID、首筆 READ、兩輪重播無 WRITE 及兩項 PENDING | 同上，完整演練測試核對四類操作與來源不變 | 僅模擬供應商 |
+| 耗時與計數 | `StepRecorder.run` 與失敗反例 | 舊版首步拋例外的 probe 得 0 通過、1 失敗、0 略過。新版首步失敗應有 11 略過，第二步失敗應有 10 略過 | 本機上述專項及 `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py` 均退出 0 | 不能推估正式復原時間 |
+
+## #73 原始驗收紀錄（保留當時驗證狀態）
 
 對照 [AI_COLLABORATION_GUIDE.md §0.7](../../AI_COLLABORATION_GUIDE.md) 與 [tests/db/full_v1_recovery/test_restore_rehearsal.py](../../tests/db/full_v1_recovery/test_restore_rehearsal.py)：
 

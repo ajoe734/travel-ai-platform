@@ -258,7 +258,10 @@ def test_isolation_guards_reject_unmarked_swapped_and_nonempty_databases(recover
     target_db = cfg["target_admin"]["dbname"]
 
     # 1. 兩庫皆未標記時必須拒絕。
-    assert "未標記" in _launch(env, 1)
+    failure = _launch(env, 1)
+    assert "未標記" in failure
+    summary = json.loads(failure.splitlines()[0])["summary"]
+    assert (summary["passed"], summary["failed"], summary["skipped"]) == (0, 1, 11)
 
     # 2. 來源與目標標記對調時必須拒絕。
     _mark_db(maint_cfg, source_db, TARGET_MARKER)
@@ -290,7 +293,7 @@ def test_isolation_guards_reject_unmarked_swapped_and_nonempty_databases(recover
         assert source_conn.execute("SELECT value, to_regclass('tenant') FROM sentinel").fetchall() == [(99, None)]
 
 
-def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandbox):
+def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandbox, capsys):
     env, cfg, maint_cfg = recovery_sandbox
     source_db = cfg["source_admin"]["dbname"]
     target_db = cfg["target_admin"]["dbname"]
@@ -299,9 +302,12 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
 
     report = _launch(env, 0)
     assert report["processes"]["source"] != report["processes"]["reconciliation"]
-    print(json.dumps({"processes": report["processes"], "summary": report["summary"],
-                      "steps": [{k: row[k] for k in ("step", "status", "elapsed_ms")}
-                                for row in report["steps"]]}))
+    # hosted pytest 預設擷取 stdout，僅公開去識別化步驟與耗時。
+    with capsys.disabled():
+        print(json.dumps({
+            "processes": report["processes"], "summary": report["summary"],
+            "steps": [{k: row[k] for k in ("step", "status", "elapsed_ms")} for row in report["steps"]],
+        }), flush=True)
 
     # 驗收 1：隔離設定確認
     assert report["mode"] == "offline"
