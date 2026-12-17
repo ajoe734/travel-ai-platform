@@ -9,7 +9,7 @@
 | 定位阻塞 | tests/full_v1/booking/test_quote_revision.py 的 booking 批准後仍讀到 PENDING。services/fulfillment/service.py 的 dispatch_booking 經 _assert_dispatch_approval 呼叫 db/repository/approval_repository.py 的 approval_is_effective，要求同版 APPROVED | #51 為 14 通過、6 失敗、0 略過。unchanged、before_expiry、date、party、amount 及 UNKNOWN 重播案例均被提前攔截 | 下方第一輪退出 1 | 儲存與 connector 用替身 |
 | 最小修正邊界 | 僅在暫存副本覆蓋 #53 兩個測試檔。本卡只交付此文件 | 訂位與帳務 37 通過，非 DB 431 通過、291 警告，兩者皆 0 失敗、0 略過 | 下方後兩輪各退出 0 | 合成副本不代表 #51 新候選或 hosted CI |
 | 交付追溯 | 本文件由 FV1-BILLING-DEV-2-UNBLOCK-MANUAL-UNBLOCK 交審 | 文件無產品行為差異 | 以該卡 handoff 的 candidate_sha、candidate_branch、pr_url 核對遠端與 PR head | 合併與獨審另記 |
-| 父卡接回 | 以 ai-status.sh note 寫入 FV1-BILLING-DEV-2 的 next | 保留 #51 失敗紀錄及候選 | ai-status.sh show FV1-BILLING-DEV-2 | 等 #53 進 dev |
+| 父卡接回 | 父卡 next 已指定等訂位修復合併後同步重驗。ai-status.sh note 退出 1，回報 Dispatched worker cannot mutate a different task | 保留 #51 失敗紀錄及候選 | ai-status.sh show FV1-BILLING-DEV-2 | 請 Supervisor 補登下方結果與接回步驟，#53 合併前維持 blocked |
 
 ## 重跑方式
 
