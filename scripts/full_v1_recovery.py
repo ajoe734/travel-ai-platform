@@ -57,6 +57,9 @@ TENANT_SCOPED_TABLES = (
     "work_event",
     "decision_request",
     "approval_record",
+    "customer_consent",
+    "execution_authorization",
+    "authorization_use",
     "quote_snapshot",
     "order_record",
     "payment",
@@ -232,11 +235,82 @@ def _booking_catalog(tenant_id: str, booking_mock: Any):
     return catalog
 
 
-def _accept_booking(fulfillment, conn, tenant_id: str, case_id: str):
+class SyntheticBookingAuthority:
+    """只供隔離演練與 DB 測試，替代外部身分及旅客確認服務。"""
+
+    def __init__(self, conn, tenant, accepted, evidence_ref, *, one_off=False):
+        from db.repository import approval_repository
+        from services.authorization.repository import PostgresAuthorizationRepository, ref
+        from services.authorization.service import AuthorizationService
+        from services.fulfillment.service import _booking_snapshot
+
+        decision = approval_repository.get_decision_request(
+            conn, tenant_id=tenant, decision_id=accepted["decision_id"],
+        )
+        display = decision["display_payload"]
+        p = self.payload = _booking_snapshot(display, accepted["decision_id"])
+        self.employee = {"actor_kind": "EMPLOYEE", "actor_id": str(uuid4())}
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+        self.evidence = dict(
+            tenant_id=tenant, case_id=ref(tenant, p["case_id"]), subject=p["subject"],
+            target_type=p["target_type"], target_id=p["quote_id"], target_revision=p["target_revision"],
+            target_hash=display["confirmation_target_hash"], purpose=p["purpose"],
+            confirmation_nonce_id=str(uuid4()), evidence_ref=evidence_ref, issued_at=now,
+            expires_at=p["expires_at"], method="TEXT_CONFIRMATION", response="EXPLICIT_ACCEPT",
+        )
+        auth = AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=self))
+        consent = auth.record_customer_consent(tenant_id=tenant, evidence_ref=evidence_ref)
+        p["required_consent_refs"] = [ref(tenant, consent["id"])]
+        basis = p if one_off else dict(
+            p, max_uses=1, principal_kind="CUSTOMER", root_business_key="policy:" + str(uuid4()),
+            required_consent_refs=[],
+        )
+        decision, nonce = auth.create_decision(
+            tenant_id=tenant, work_id=p["work_id"],
+            decision_type="BOOKING_APPROVAL" if one_off else "AUTHORITY_GRANT",
+            options=[dict(option_id="approve", description="同意演練訂位")], display_payload=basis,
+            target_revision=1, expires_at=p["expires_at"], requested_role="EMPLOYEE", created_at=now,
+        )
+        self.decision_id = decision["id"]
+        self.merchant_approval = auth.approve_decision(
+            tenant_id=tenant, decision_id=self.decision_id, expected_revision=1, selected_option_id="approve",
+            nonce_id=nonce, approved_by=self.employee, verified_actor_ref="synthetic-merchant",
+            scope_manifest=p["manifest_items"], approved_at=now, idempotency_key=str(uuid4()),
+        )
+
+    def permits(self, tenant, actor, action, verified_ref, resource_id):
+        if tenant != self.payload["tenant_id"]:
+            return False
+        if action == "execute":
+            return actor == self.payload["subject"] and resource_id == self.payload["work_id"]["id"]
+        return (action in ("approve_decision", "retain_approval") and actor == self.employee
+                and verified_ref == "synthetic-merchant" and resource_id == self.decision_id)
+
+    def current(self, tenant, work_id, root):
+        p = self.payload
+        if (tenant, work_id, root) == (p["tenant_id"], p["work_id"]["id"], p["root_business_key"]):
+            return p
+
+    def confirmation(self, tenant, evidence_ref):
+        if (tenant, evidence_ref) == (self.evidence["tenant_id"], self.evidence["evidence_ref"]):
+            return self.evidence
+
+
+def synthetic_booking_expiry(catalog):
+    """合成報價須涵蓋共用授權命令使用的資料庫時鐘。"""
+    from dataclasses import replace
+
+    expiry = (max(datetime.now(timezone.utc), datetime.fromisoformat(T0)) + timedelta(days=1)).isoformat()
+    for key, reading in catalog.readings.items():
+        catalog.readings[key] = replace(reading, expires_at=expiry)
+    return expiry
+
+
+def _accept_booking(fulfillment, conn, tenant_id: str, case_id: str, *, expiry=T_EXPIRES):
     return fulfillment.accept_order(
         conn, tenant_id=tenant_id, case_id=case_id, product_id=PRODUCT_ID, party_size=2,
         principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid4())},
-        decision_expires_at=T_EXPIRES, now=T0,
+        decision_expires_at=expiry, now=T0,
     )
 
 
@@ -1095,13 +1169,18 @@ def _prepare_source(config: dict[str, dict[str, str]]):
                         demand_revision=1, current_owner={"actor_kind": "AI_AGENT", "actor_id": str(uuid4())},
                         next_step={"summary": "synthetic booking"},
                     )
-                    accepted = _accept_booking(fulfillment, app_conn, tenant_a, booking_case)
+                    accepted = _accept_booking(
+                        fulfillment, app_conn, tenant_a, booking_case,
+                        expiry=synthetic_booking_expiry(fulfillment.catalog),
+                    )
+                    authority = SyntheticBookingAuthority(app_conn, tenant_a, accepted, "rehearsal-customer")
+                    fulfillment._authority_factory = lambda conn, tenant: authority
                 with db.tenant_transaction(app_conn, tenant_a):
                     approved = fulfillment.approve_consent(
                         app_conn, tenant_id=tenant_a, work_id=accepted["work"]["id"],
                         decision_id=accepted["decision_id"], expected_revision=accepted["decision_revision"],
                         selected_option_id="approve",
-                        approved_by={"actor_kind": "CUSTOMER", "actor_id": str(uuid4())},
+                        approved_by=accepted["work"]["principal"],
                         verified_actor_ref="rehearsal-customer",
                         scope_manifest=[{"item_id": "booking", "operation": "booking.create"}],
                         approved_at=T_APPROVE, now=T_APPROVE,

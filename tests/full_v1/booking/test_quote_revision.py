@@ -22,14 +22,48 @@ ACTOR = {"actor_kind": "CUSTOMER", "actor_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaa
 BY_NAME = {case.name: case for case in CASES}
 
 
+def authorization_storage(monkeypatch, execution):
+    from uuid import uuid4
+    from services.authorization.service import AuthorizationService
+
+    repo = MagicMock()
+    grant = dict(id=str(uuid4()), capabilities=["booking.create"], expiry=EXPIRES_AT)
+    repo.find_covering_grant.return_value = repo.get_grant.return_value = grant
+    repo.record_consent.return_value = dict(id=str(uuid4()))
+    repo.validate_issue.return_value = None
+    repo.get_authorization_use.return_value = None
+
+    def issue(authorization):
+        repo.get_authorization.return_value = authorization
+
+    def bind(tenant, key, use):
+        repo.get_authorization_use.return_value = use
+        repo.get_idempotency.return_value = dict(result_ref=dict(id=key), request_hash=use["request_hash"])
+        row = dict(execution.create_execution_task.call_args.kwargs, status="NEW", revision=1,
+                   authorization_use_id=use["id"], manifest_item_id="booking", owner_revision=0)
+        row["id"] = row.pop("task_id")
+        execution.get_execution_task.return_value = row
+        return use, True
+
+    repo.put_authorization.side_effect = issue
+    repo.put_authorization_use_if_absent.side_effect = bind
+    monkeypatch.setattr(service, "booking_authorization", lambda *args: AuthorizationService(repo))
+    execution.auth_repo = repo
+
+
 def make_pending_booking(monkeypatch):
     conn = MagicMock()
-    conn.execute.return_value.fetchone.return_value = None  # 無撤回紀錄
+    conn.execute.side_effect = lambda sql, *args: owner if "FROM case_record" in sql else records
+    owner = MagicMock()
+    owner.fetchone.return_value = (1,)
+    records = conn.execute.return_value
+    records.fetchone.return_value = None  # 無撤回紀錄
     source = ExperienceReservationMock({ORIGINAL.session_id: ORIGINAL.availability}, account=account(TENANT))
     connector = Mock(wraps=source, account=source.account)
     catalog = catalog_for(TENANT, source, ORIGINAL.session_id)
     svc = service.FulfillmentService(connector, catalog=catalog, worker_connection_factory=lambda: conn)
     work, execution = Mock(), Mock()
+    authorization_storage(monkeypatch, execution)
     monkeypatch.setattr(service, "work_repository", work)
     monkeypatch.setattr(service, "execution_repository", execution)
     monkeypatch.setattr(service, "fulfillment_repository", Mock())
@@ -59,7 +93,10 @@ def make_pending_booking(monkeypatch):
 
     approval = Mock(side_effect=store_approval)
     monkeypatch.setattr(repo, "approve_decision", approval)
-    work.get_work.return_value = {"status": "WAITING_DECISION", "revision": 2}
+    work.get_work.return_value = {
+        "status": "WAITING_DECISION", "revision": 2, "principal": ACTOR,
+        "case_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac",
+    }
     return svc, conn, connector, execution, pending
 
 
@@ -79,12 +116,15 @@ def approve(pending_booking, monkeypatch):
     # 模擬兩份獨立儲存的 JSON，改寫批准內容不能連帶改寫展示內容。
     record = deepcopy(approval.call_args.kwargs)
     monkeypatch.setattr(repo, "get_approval_record", Mock(return_value=record))
-    task = dict(execution.create_execution_task.call_args.kwargs, status="NEW", revision=1)
-    task["id"] = task.pop("task_id")
+    task = execution.get_execution_task.return_value
+    conn.execute.return_value.fetchall.return_value = [
+        (0, deepcopy(record["approved_payload"]["quote"]), task["request_snapshot"]["quote_hash"],
+         ACTOR, record["approved_payload"]["case_id"])
+    ]
     execution.get_execution_task.return_value = task
     work.get_work.return_value = {"status": "RUNNING", "revision": 3}
     assert record["payload_hash"] == canonical_json.payload_hash(record["approved_payload"])
-    assert task["request_hash"] == request_hash(task["request_snapshot"])
+    assert task["request_hash"] == canonical_json.payload_hash(task["request_snapshot"])
     assert task["business_key"] == "booking.create:" + record["approved_payload"]["quote_id"]
     connector.reset_mock()
     return svc, conn, connector, execution, task, record
@@ -138,7 +178,7 @@ def test_dispatch_approval(booking, name):
     if name in ("date", "party"):
         snapshot = task["request_snapshot"]
         snapshot.update(session_id=case.current.session_id, party_size=case.current.party_size)
-        task["request_hash"] = request_hash(snapshot)
+        task["request_hash"] = canonical_json.payload_hash(snapshot)
     if name == "amount":
         # 改寫已接受總額會破壞原雜湊。
         record["approved_payload"]["total_amount_minor_units"] = str(
@@ -293,7 +333,10 @@ def test_unknown_inventory_before_consent_creates_no_intent(booking):
     svc, conn, connector, execution, task, record = booking
     repo = service.approval_repository
     repo.get_decision_request.return_value = dict(repo.create_decision_request.call_args.kwargs, status="PENDING")
-    service.work_repository.get_work.return_value = {"status": "WAITING_DECISION", "revision": 2}
+    service.work_repository.get_work.return_value = {
+        "status": "WAITING_DECISION", "revision": 2, "principal": ACTOR,
+        "case_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac",
+    }
     execution.create_execution_task.reset_mock()
     repo.approve_decision.reset_mock()
     provider = ExperienceReservationMock({ORIGINAL.session_id: None}, account=account(TENANT))

@@ -10,16 +10,7 @@ instance pointed at the same database and given the same ``task_id``/``work_id``
 continues from the durable task/attempt rows (backlog ENG-05 acceptance:
 "Worker 重啟後可延續").
 
-Scope boundary (disclosed per AI_COLLABORATION_GUIDE.md §0.7): consent here
-uses db/repository/approval_repository.py's DecisionRequest/ApprovalRecord
-tables directly (real SQL, real revision guards) as the durable consent
-gate. The full ExecutionAuthorization/AuthorizationUse manifest-consumption
-chain services/authorization/service.py implements against an in-memory
-repository (ENG-03) is not wired to this engine's ExecutionTask rows in this
-candidate -- ExecutionTask.authorization_use_id stays NULL throughout (the
-column and its CHECK constraint both already allow this). Wiring ENG-03's
-service onto db/repository's persisted authorization tables is its own
-follow-on, not duplicated here.
+Booking requires verified customer evidence and merchant authorization.
 
 Attempt/lease bookkeeping, business_key dedupe and Work status transitions
 are all real: this is the actual durable executor
@@ -41,8 +32,12 @@ from connectors.types import Failed, OperationResult, Succeeded
 from db.repository import approval_repository, db as repository_db, execution_repository, fulfillment_repository, outbox_inbox_repository, work_repository
 from db.repository.errors import VersionConflict
 from services.authorization import canonical_json
+from services.authorization.policy import target_hash
+from services.authorization.repository import ref
 from services.authorization.temporal import is_at_or_before, parse_timestamp
 
+from .booking_authority import (authorize_booking, bind_booking_owner, booking_authorization,
+                                check_booking_resources, lock_booking_owner, mark_booking_dispatched)
 from .quote_availability import QuoteCatalog, Unavailable
 from .errors import (
     DecisionOptionUnknownError,
@@ -56,6 +51,34 @@ VERIFIER_VERSION = "fulfillment-booking-verifier-v1"
 SYSTEM_ACTOR = {"actor_kind": "SYSTEM", "actor_id": "00000000-0000-4000-8000-000000000099"}
 
 
+def _booking_snapshot(payload, decision_id):
+    """從已展示內容重建確認標的。確認原件只可補入 required_consent_refs。"""
+    tenant = payload["tenant_id"]
+    quote = payload["quote"]
+    inventory = quote["inventory_source"]
+    target = ref(tenant, payload["quote_id"])
+    item = {
+        "item_id": "booking", "operation": payload["operation"], "purpose": payload["purpose"],
+        "resource_ref": target, "resource_revision": payload["target_revision"],
+        "channel": inventory["source"]["id"], "account": inventory["account"]["id"],
+        "expires_at": payload["expires_at"],
+        "amount": {"amount_minor_units": payload["total_amount_minor_units"],
+                   "currency": payload["currency"], "currency_scale_ref": quote["currency_scale_ref"]},
+    }
+    return {
+        **{key: value for key, value in payload.items() if key != "confirmation_target_hash"},
+        "work_id": ref(tenant, payload["work_id"]), "target_id": target,
+        "root_business_key": f"booking.create:{payload['quote_id']}",
+        "approval_option_id": "approve", "decision_id": str(decision_id),
+        "session_id": inventory["external_ref"], "quote_hash": _hash_snapshot(quote),
+        "manifest_items": [item],
+    }
+
+
+def _booking_scope_matches(manifest):
+    return manifest == [{"item_id": "booking", "operation": "booking.create"}]
+
+
 def _new_id() -> str:
     return str(uuid.uuid4())
 
@@ -66,7 +89,8 @@ def _add_seconds(timestamp: str, seconds: float) -> str:
 
 class FulfillmentService:
     def __init__(self, connector: Connector, *, catalog: QuoteCatalog | None = None,
-                 worker_connection_factory: Callable[[], Any] | None = None) -> None:
+                 authority_factory=None, worker_connection_factory: Callable[[], Any] | None = None) -> None:
+        self._authority_factory = authority_factory
         self._connector = connector
         self.catalog = catalog if catalog is not None else QuoteCatalog()
         self._worker_connection_factory = worker_connection_factory
@@ -103,6 +127,7 @@ class FulfillmentService:
         principal: dict[str, Any],
         decision_expires_at: str,
         now: str,
+        expected_owner_revision: int = 0,
     ) -> dict[str, Any]:
         """SD §3 DRAFT->RUNNING->WAITING_DECISION: the caller (an existing
         Case) already supplied everything a Work needs to start RUNNING, so
@@ -116,6 +141,7 @@ class FulfillmentService:
         currency_scale_ref = quote_content["currency_scale_ref"]
         total_amount_minor_units = quote_content["total_amount_minor_units"]
 
+        lock_booking_owner(conn, tenant_id, case_id, expected_owner_revision)
         work_id = _new_id()
         work = work_repository.create_work(
             conn,
@@ -168,6 +194,8 @@ class FulfillmentService:
             "canonicalization_version": "travel-canonical-json-v1",
             "tenant_id": tenant_id,
             "purpose": "BOOKING_QUOTE_CONSENT",
+            "subject": principal,
+            "case_id": str(case_id),
             "target_type": "QUOTE",
             "target_id": quote_id,
             "target_revision": 1,
@@ -176,7 +204,10 @@ class FulfillmentService:
             "service_or_policy_version": "booking-v1",
             "expires_at": decision_expires_at,
             "data_purpose": "fulfil the customer's booking request",
-            "manifest_items": ["booking"],
+            "approval_id": _new_id(),
+            # RUNNING → WAITING_DECISION → RUNNING，每次狀態轉移增加一版。
+            "work_revision": work["revision"] + 2,
+            "owner_revision": expected_owner_revision,
             "customer_impact": f"預訂方案 {product_id}，{party_size} 人，金額 {total_amount_minor_units} {currency}",
             "required_consent_refs": [],
             "quote": quote_content,
@@ -186,6 +217,9 @@ class FulfillmentService:
             "total_amount_minor_units": total_amount_minor_units,
             "currency": currency,
         }
+        target = _booking_snapshot(display_payload, decision_id)
+        display_payload["manifest_items"] = target["manifest_items"]
+        display_payload["confirmation_target_hash"] = target_hash(target)
         payload_hash = canonical_json.payload_hash(display_payload)
         approval_repository.create_decision_request(
             conn, tenant_id=tenant_id, decision_id=decision_id, revision=1, work_id=work_id,
@@ -228,7 +262,9 @@ class FulfillmentService:
         approved_at: str,
         now: str,
         booking_deadline_seconds: int = 3600,
+        merchant_approval_id: str | None = None,
     ) -> dict[str, Any]:
+        approval_repository.lock_authority(conn, tenant_id)
         work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
         if work is None:
             raise TaskNotFoundError(f"no work {work_id}")
@@ -251,48 +287,62 @@ class FulfillmentService:
             raise WorkPhaseMismatchError("decision has expired")
         if approved_by.get("actor_kind") != decision["requested_role"]:
             raise WorkPhaseMismatchError("approval actor does not hold the requested role")
+        payload = decision["display_payload"]
+        if decision["payload_hash"] != canonical_json.payload_hash(payload):
+            raise WorkPhaseMismatchError("decision payload integrity check failed")
+        if (not approved_by.get("actor_id") or approved_by.get("actor_kind") != "CUSTOMER"
+                or approved_by != payload.get("subject") or approved_by != work["principal"]
+                or payload.get("case_id") != str(work["case_id"])):
+            raise WorkPhaseMismatchError("booking subject or case changed")
         option_ids = {option["option_id"] for option in decision["options"]}
         if selected_option_id not in option_ids:
             raise DecisionOptionUnknownError(f"{selected_option_id!r} is not one of {sorted(option_ids)}")
 
         if selected_option_id == "approve":
-            payload = decision["display_payload"]
-            if decision["payload_hash"] != canonical_json.payload_hash(payload):
-                raise WorkPhaseMismatchError("decision payload integrity check failed")
             self._revalidate_quote(tenant_id, payload, now)
-            expected_manifest = {"booking": "booking.create"}
-            if len(scope_manifest) != 1 or {item.get("item_id"): item.get("operation") for item in scope_manifest} != expected_manifest:
+            if not _booking_scope_matches(scope_manifest):
                 raise WorkPhaseMismatchError("approval scope_manifest does not exactly bind booking.create")
-            approval_id = _new_id()
+            approval_id = payload.get("approval_id")
+            if not approval_id or payload.get("work_revision") != work["revision"] + 1:
+                raise WorkPhaseMismatchError("booking requires a current confirmation target")
+            lock_booking_owner(conn, tenant_id, payload["case_id"], payload.get("owner_revision"))
+            request_snapshot = _booking_snapshot(payload, decision_id)
+            if (target_hash(request_snapshot) != payload.get("confirmation_target_hash")
+                    or canonical_json.payload_hash(request_snapshot["manifest_items"])
+                    != canonical_json.payload_hash(payload["manifest_items"])):
+                raise WorkPhaseMismatchError("booking confirmation target changed")
+            auth = booking_authorization(conn, tenant_id, self._authority_factory)
             approval_repository.approve_decision(
                 conn, tenant_id=tenant_id, decision_id=decision_id, reviewed_revision=expected_revision,
                 selected_option_id=selected_option_id, approval_id=approval_id, approved_by=approved_by,
                 verified_actor_ref=verified_actor_ref, approved_payload=decision["display_payload"],
-                payload_hash=decision["payload_hash"], scope_manifest=scope_manifest, approved_at=approved_at,
+                payload_hash=decision["payload_hash"], scope_manifest=payload["manifest_items"], approved_at=approved_at,
                 expires_at=str(decision["expires_at"]),
-            )
-            task_id = _new_id()
-            business_key = f"booking.create:{payload['quote_id']}"
-            request_snapshot = {
-                "session_id": payload["quote"]["inventory_source"]["external_ref"],
-                "quote_hash": _hash_snapshot(payload["quote"]),
-                "total_amount_minor_units": payload["total_amount_minor_units"],
-                "party_size": payload["party_size"],
-                "order_id": payload["order_id"],
-                "quote_id": payload["quote_id"],
-                "approval_id": approval_id,
-                "decision_id": decision_id,
-            }
-            task = execution_repository.create_execution_task(
-                conn, tenant_id=tenant_id, task_id=task_id, work_id=work_id, kind="ACTION",
-                operation="booking.create", business_key=business_key, request_hash=_hash_snapshot(request_snapshot),
-                request_snapshot=request_snapshot, postcondition_version="booking-v1",
-                postcondition={"booking_confirmed_with_evidence": True},
-                deadline=_add_seconds(now, booking_deadline_seconds),
             )
             work = work_repository.update_work_status(
                 conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="RUNNING",
             )
+            authorization_id = authorize_booking(
+                auth, request_snapshot, verified_actor_ref, now, merchant_approval_id,
+            )
+            task_id = _new_id()
+            business_key = request_snapshot["root_business_key"]
+            task = execution_repository.create_execution_task(
+                conn, tenant_id=tenant_id, task_id=task_id, work_id=work_id, kind="ACTION",
+                operation="booking.create", business_key=business_key, request_hash=canonical_json.payload_hash(request_snapshot),
+                request_snapshot=request_snapshot, postcondition_version="booking-v1",
+                postcondition={"booking_confirmed_with_evidence": True},
+                deadline=_add_seconds(now, booking_deadline_seconds),
+            )
+            bind_booking_owner(conn, tenant_id, task_id, task, payload["owner_revision"])
+            use = auth.consume_authorization_use(
+                tenant_id=tenant_id, authorization_id=authorization_id, root_task_id=ref(tenant_id, task_id),
+                root_business_key=business_key, request_hash=canonical_json.payload_hash(request_snapshot),
+                used_at=now, now=now,
+            )
+            task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
+            if not task or str(task.get("authorization_use_id")) != use["id"] or task.get("manifest_item_id") != "booking":
+                raise WorkPhaseMismatchError("booking authorization use not bound")
             work_repository.append_work_event(
                 conn, tenant_id=tenant_id, work_id=work_id, event_type="execution.task_created", schema_version="1.0",
                 payload={"task_id": task_id, "operation": "booking.create", "business_key": business_key},
@@ -346,7 +396,13 @@ class FulfillmentService:
                 return {"task": task, "outcome": "CANCELLED_BEFORE_DISPATCH"}
             if task["status"] != "NEW":
                 raise WorkPhaseMismatchError(f"execution_task {task_id} is {task['status']}, not NEW")
+            if (task["kind"] != "ACTION" or task.get("parent_task_id") is not None
+                    or task["operation"] != "booking.create"
+                    or task["business_key"] != f"booking.create:{task['request_snapshot'].get('quote_id')}"):
+                raise WorkPhaseMismatchError("invalid booking root or business key")
+            approval_repository.lock_authority(worker_conn, tenant_id)
             self._assert_dispatch_approval(worker_conn, tenant_id=tenant_id, task=task, now=now)
+            checked = task
             task = execution_repository.claim_new_task_for_dispatch(
                 worker_conn, tenant_id=tenant_id, task_id=task_id, holder=holder, now=now,
                 lease_until=_add_seconds(now, lease_seconds),
@@ -356,6 +412,18 @@ class FulfillmentService:
                 if current is not None and current["status"] == "CANCELLED":
                     return {"task": current, "outcome": "CANCELLED_BEFORE_DISPATCH"}
                 raise TaskLeaseContendedError(f"execution_task {task_id} was claimed or changed by another worker")
+            # The conditional UPDATE locks the row. Roll back the claim if
+            # its returned operation differs from the one checked above.
+            binding = ("tenant_id", "id", "work_id", "kind", "parent_task_id", "operation",
+                       "business_key", "request_hash", "authorization_use_id", "manifest_item_id",
+                       "owner_revision", "postcondition_version")
+            if (any(task.get(key) != checked.get(key) for key in binding)
+                    or _hash_snapshot(task["postcondition"]) != _hash_snapshot(checked["postcondition"])
+                    or canonical_json.payload_hash(task["request_snapshot"]) != checked["request_hash"]):
+                raise WorkPhaseMismatchError("booking root changed during dispatch claim")
+            check_booking_resources(worker_conn, tenant_id, task)
+            auth = booking_authorization(worker_conn, tenant_id, self._authority_factory)
+            mark_booking_dispatched(auth, tenant_id, task, now)
             fence = task["lease_fence_token"]
             attempt_id = _new_id()
             execution_repository.record_attempt(
@@ -673,27 +741,37 @@ class FulfillmentService:
         approval = approval_repository.get_approval_record(conn, tenant_id=tenant_id, approval_id=str(approval_id))
         if approval is None or approval["payload_hash"] != canonical_json.payload_hash(approval["approved_payload"]):
             raise WorkPhaseMismatchError("booking approval payload integrity check failed")
-        manifest = approval["scope_manifest"]
-        if len(manifest) != 1 or {item.get("item_id"): item.get("operation") for item in manifest} != {"booking": "booking.create"}:
+        if canonical_json.payload_hash(approval["scope_manifest"]) != canonical_json.payload_hash(
+                approval["approved_payload"].get("manifest_items")):
             raise WorkPhaseMismatchError("booking approval scope no longer matches the task")
         snapshot = task["request_snapshot"]
         payload = approval["approved_payload"]
+        subject = payload.get("subject")
+        if (not subject or subject.get("actor_kind") != "CUSTOMER" or not subject.get("actor_id")
+                or subject != approval["approved_by"] or subject != snapshot.get("subject")
+                or not payload.get("case_id") or payload["case_id"] != snapshot.get("case_id")):
+            raise WorkPhaseMismatchError("booking subject or case does not match approval")
         if str(approval["decision_id"]) != str(snapshot.get("decision_id")):
             raise WorkPhaseMismatchError("booking approval decision does not match the task")
-        expected = {
-            "work_id": task["work_id"], "quote_id": snapshot.get("quote_id"),
-            "order_id": snapshot.get("order_id"),
-            "total_amount_minor_units": snapshot.get("total_amount_minor_units"),
-            "party_size": snapshot.get("party_size"), "operation": task["operation"],
-        }
-        if any(str(payload.get(field)) != str(value) for field, value in expected.items()):
+        if (str(payload.get("work_id")) != str(task["work_id"])
+                or payload.get("operation") != task["operation"]
+                or payload.get("service_or_policy_version") != "booking-v1"
+                or task["postcondition_version"] != "booking-v1"
+                or _hash_snapshot(task["postcondition"]) != _hash_snapshot({"booking_confirmed_with_evidence": True})):
             raise WorkPhaseMismatchError("booking approval payload no longer binds the task request")
 
         self._revalidate_quote(tenant_id, payload, now)
-        quote = payload["quote"]
-        if (snapshot.get("session_id") != quote["inventory_source"]["external_ref"]
-                or snapshot.get("quote_hash") != _hash_snapshot(quote)
-                or task["request_hash"] != _hash_snapshot(snapshot)):
+        if payload.get("approval_id") != approval_id:
+            raise WorkPhaseMismatchError("booking approval no longer binds the task request")
+        expected = _booking_snapshot(payload, approval["decision_id"])
+        refs = snapshot.get("required_consent_refs")
+        if not isinstance(refs, list) or len(refs) != 1 or refs[0].get("tenant_id") != tenant_id:
+            raise WorkPhaseMismatchError("booking consent missing or foreign")
+        expected["required_consent_refs"] = refs
+        if (canonical_json.payload_hash(expected["manifest_items"]) != canonical_json.payload_hash(approval["scope_manifest"])
+                or target_hash(expected) != payload.get("confirmation_target_hash")
+                or task["request_hash"] != canonical_json.payload_hash(expected)
+                or task["request_hash"] != canonical_json.payload_hash(snapshot)):
             raise WorkPhaseMismatchError("booking approval no longer binds the task request")
 
     def _revalidate_quote(self, tenant_id, payload, now):
@@ -722,6 +800,7 @@ class FulfillmentService:
             raise TaskNotFoundError(f"no work {work_id}")
         if work["work_type"] != "BOOKING":
             raise WorkPhaseMismatchError("revision requires a booking Work")
+        approval_repository.lock_authority(conn, tenant_id)
         reason = "旅客要求修訂，原報價不再適用"
         cancelled = self.cancel_booking(conn, tenant_id=tenant_id, work_id=work_id,
                                         task_id=task_id, reason=reason, now=now)
@@ -734,6 +813,7 @@ class FulfillmentService:
             replacement = self.accept_order(
                 conn, tenant_id=tenant_id, case_id=str(work["case_id"]), product_id=product_id,
                 party_size=party_size, principal=principal, decision_expires_at=decision_expires_at, now=now,
+                expected_owner_revision=cancelled["task"]["owner_revision"],
             )
         except Unavailable:
             return {"cancelled": cancelled, "replacement": None}
