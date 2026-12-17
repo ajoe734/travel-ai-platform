@@ -4,7 +4,7 @@ from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
 from services.authorization.temporal import parse_timestamp
-from .improvement_metrics import calculate_observations
+from .improvement_metrics import calculate_periods
 
 
 def event_id(binding, kind):
@@ -48,11 +48,11 @@ def observations(plan, sources, now):
     if any(parse_timestamp(s.updated_at) > instant for s in snapshots):
         raise ValueError("FUTURE_SNAPSHOT")
     start, end = date.fromisoformat(plan["start"]), date.fromisoformat(plan["end"])
+    baseline, observation = calculate_periods(
+        snapshots, tenant_id=tenant, store_id=tenant, case_id=plan["case_id"],
+        boundaries=(start - (end - start), start, end), minimum_sample=plan["minimum_sample"])
     results = []
-    for period, lower, upper in (("baseline", start - (end - start), start), ("observation", start, end)):
-        items = calculate_observations(snapshots, tenant_id=tenant, store_id=tenant,
-                                       case_id=plan["case_id"], start=lower, end=upper,
-                                       minimum_sample=plan["minimum_sample"])
+    for period, items in (("baseline", baseline), ("observation", observation)):
         for item in items:
             cutoff = parse_timestamp(item["period_end"])
             stale = [ref["ref"] for ref in item["evidence_refs"]
