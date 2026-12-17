@@ -20,3 +20,25 @@
 - B `python -m pytest -q tests/full_v1/improvement tests/insight_service_test.py` 退出 0，156 過，無略過。
 - C `python -m pytest -q tests/db/full_v1_improvement -rs` 退出 0，缺 ENG02_ADMIN_DATABASE_URL 或 DATABASE_URL，新增 1 項與既有 3 項全略過。由 db-repository-tests 使用隔離 PostgreSQL 16 執行 `pytest tests/db -v`。
 - D `python3 scripts/validate_repository.py` 退出 0。未部署、未呼叫供應商或執行外部驗收。
+
+## FV1-IMPROVEMENT-DEV-8 單期與多期共用時區檢查
+
+接續 DEV-7（#163），基線 `a3215d6f3c7ad612d86564442c2e8c22fba763ef`。母卡 FV1-IMPROVEMENT 的單期查詢從 `calculate_observations` 接回，多期仍走上述 InsightService 入口。原卡候選、正式來源與外部驗收不變。
+
+`calculate_periods` 先過濾租戶與店別，再對每個適用時區呼叫 `improvement_metrics.local_cutoffs`。每個當地午夜均須可轉為 UTC，且每對相鄰時刻嚴格遞增。任一時區不合格，整批在計算指標前拋出 `ValueError("invalid observation period or minimum sample")`。沒有適用來源時仍無觀察。合法期間使用原時區的午夜含起不含迄。`observation_window._boundaries` 回推前期後沿用同一檢查，維持 `INVALID_OBSERVATION_WINDOW`，已存結果讀取路徑未改。
+
+### DEV-8 驗收證據
+
+實作與[合成 Case 測試](../../../tests/full_v1/improvement/test_metric_period_boundaries.py)版本 `37eb9f49d28cf7afb0c030f63b2427d029a78dca`。Python 3.12.3、pytest 8.3.4。候選完整 SHA 由 handoff 記錄，交 Antigravity2 同版獨審。
+
+| 觸發與驗收 | 正式入口與測試 | 基線 → 修正 | 命令與限制 |
+| --- | --- | --- | --- |
+| Apia 2011-12-30 至 31、Etc/GMT-8 的 0001-01-01 午夜 | calculate_observations、test_invalid_period_is_not_an_empty_sample | 兩者均回 empty=true、分母 0 → 均拒絕 | E，合成空快照 |
+| 台北有資料但 Apia 跳日、三期中段重合 | calculate_observations、calculate_periods、test_one_invalid_zone_rejects_batch_after_scope_filtering、test_invalid_interior_period_rejects_all_periods | 兩者均放行 → 整批拒絕，異租戶或異店不影響台北分母 1 | E |
+| UTC 最早與最晚日期、台北閏日、紐約 23 與 25 小時日 | test_representable_utc_empty_period、test_local_period_and_known_resolution_denominator | 前後皆通過。空期分子為空、分母 0，非空母體 3、已知分母 2、解決 1 | E |
+| 建立前與歷史重算、保存與重播 | _boundaries、DEV-7 單元及 PG 案例 | 單元回歸通過，持久化尚未實測 | F、G、H，待同版 db-repository-tests |
+
+- E `python -m pytest -q tests/full_v1/improvement/test_metric_period_boundaries.py --tb=line`。基線加入相同測試退出 1，4 敗 5 過，均缺預期 ValueError。修正後退出 0，9 過。
+- F `python -m pytest -q tests/full_v1/improvement tests/insight_service_test.py` 退出 0，165 過，含 E，無略過。
+- G `python -m pytest -q tests/db/full_v1_improvement -rs` 退出 0，缺 ENG02_ADMIN_DATABASE_URL 或 DATABASE_URL，4 項全略過。
+- H `python3 scripts/validate_repository.py` 退出 0，僅靜態檢查。未執行真實供應商、部署或外部驗收。

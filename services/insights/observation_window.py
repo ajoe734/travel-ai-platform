@@ -1,10 +1,10 @@
 """提案觀察期。只比較相鄰兩期的觀察值，不推論因果。"""
-from datetime import date, datetime, time, timezone as dt_timezone
+from datetime import date, datetime, time
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
 from services.authorization.temporal import parse_timestamp
-from .improvement_metrics import calculate_periods
+from .improvement_metrics import calculate_periods, local_cutoffs
 
 
 def event_id(binding, kind):
@@ -18,13 +18,9 @@ def _boundaries(start: date, end: date, zone: ZoneInfo) -> tuple[date, date, dat
         raise ValueError("INVALID_OBSERVATION_WINDOW")
     try:
         days = (start - (end - start), start, end)
-        lower, split, upper = (
-            datetime.combine(day, time.min, zone).astimezone(dt_timezone.utc) for day in days
-        )
-    except OverflowError as exc:
+        local_cutoffs(days, zone)
+    except (OverflowError, ValueError) as exc:
         raise ValueError("INVALID_OBSERVATION_WINDOW") from exc
-    if not lower < split < upper:
-        raise ValueError("INVALID_OBSERVATION_WINDOW")
     return days
 
 
