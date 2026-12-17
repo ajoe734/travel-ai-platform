@@ -57,7 +57,7 @@ outbox 事件（RESULT 的 voucher_ref 需不可變版本），並要求渠道�
 | --- | --- | --- |
 | 語法 | `python3 -m py_compile` 兩個 .py | 通過 |
 | 模擬連線（僅 Python 判定，非資料庫） | 本機一次性腳本 | DEAD_LETTER/DELIVERED→UNKNOWN；`receipt_kind=[]`→無 TypeError 且列入 unlinked；合法 RECEIVED/DELIVERED→DELIVERED；snapshot 錯接→ValueError；payload event_type 覆寫→ValueError |
-| 通知單測 | `python3 -m pytest tests/full_v1/delivery -q` | 見提交訊息／handoff 實際輸出 |
+| 通知單測 | `python3 -m pytest tests/full_v1/delivery -q` | 本機 VM 無 pytest（No module named pytest），**未執行** |
 | 倉庫檢查 | `python3 scripts/validate_repository.py` | 通過 |
 | 隔離 PostgreSQL 測試 `tests/db/full_v1_delivery/test_receipt_replay.py`（10 項） | 本機 VM 無 psycopg／PostgreSQL | **未執行**；交由同版 CI `pytest tests/db` |
 | 真實供應商、上線 | — | 未執行 |
