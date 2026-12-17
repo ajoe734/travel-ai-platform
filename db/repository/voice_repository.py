@@ -368,6 +368,12 @@ def resume_with_challenge(conn: psycopg.Connection, *, tenant_id: str, session_i
     ).fetchone()
     if row is None:
         raise RuntimeError("voice session changed during resume")
+    # 會話與案件仍持鎖，新的排隊與起播須等續接提交。已起播者保留結果回報。
+    conn.execute(
+        """UPDATE voice_playback SET status='INTERRUPTED'
+           WHERE tenant_id=%s AND session_id=%s AND status='QUEUED'""",
+        (tenant_id, session_id),
+    )
     return row_as_dict(_SESSION, row)
 
 
