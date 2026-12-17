@@ -52,3 +52,13 @@
 | 專項 | `python -m pytest -q tests/full_v1/publication/test_draft_guard.py` 退出 0，32 通過 | 真實渠道及耐久排程由母卡接回 |
 | 發布與洞察 | `python -m pytest -q tests/full_v1/publication tests/publication_service_test.py tests/insight_service_test.py --tb=no --disable-warnings` 退出 1，65 通過，8 失敗，另 9 個子測試通過 | 上述五渠道 7 例與 ENG-08 1 例仍缺可信綁定，正式寫入與四份測試仍待 Supervisor 擴充範圍 |
 | PG 與靜態檢查 | 上表同三份 PG 測試退出 0，20 跳過。`python3 scripts/validate_repository.py` 退出 0 | 未設定 PG 連線，沒有資料庫實測結果 |
+
+## 五渠道各自核對來源
+
+在 `86d4da01f264f9c5890785e9ab843642ab89f25e` 重跑發布與洞察回歸，65 通過、8 失敗。檢查點 `cbed6df9bc824151e8af5db71657a2f892a02dd5` 的 `test_resume_only_blocks_channel_with_changed_source` 新增五個不同的來源鍵。準備後僅變更 ota-4 的來源版本，換用新的 PublicationService，模擬五筆 FAILED 重新領取。ota-4 記錄 BLOCKED、DRAFT_SOURCE_CHANGED，渠道呼叫零次。其他四筆各以原 business key 送出一次，回傳 PENDING。沿用正式 capture_sources、reuse、marketing_asset、retry_failed_publication 與 dispatch_publication。SQL、repository、登入交易、失敗快照與渠道為模擬，未模擬程序重啟或取代原五渠道情境。
+
+| 檢查 | 命令與結果 | 待驗 |
+| --- | --- | --- |
+| 草稿專項 | `python -m pytest -q tests/full_v1/publication/test_draft_guard.py --disable-warnings` 退出 0，33 通過 | 母卡保留排程與外部驗收 |
+| 發布與洞察 | 沿用上一節命令，退出 1，66 通過、8 失敗，另 9 個子測試通過 | 既有五渠道 7 例、ENG-08 1 例。仍需「未解範圍」列出的寫入端及四份測試 |
+| PG 與靜態檢查 | 同三份 PG 測試加 `--disable-warnings` 退出 0，20 跳過。依前述命令執行 repository validation 退出 0 | 缺 PG 連線，未實測資料庫 |
