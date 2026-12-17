@@ -3965,6 +3965,31 @@ class AntigravityModelRotationTests(unittest.TestCase):
             "metadata": {"rotation_slot": slot},
         }
 
+    def test_only_verified_warm_fallback_supersedes_stale_lane_quota(self):
+        from common import record_rotation_cooldown
+        model = "Claude Sonnet 4.6 (Thinking)"
+        info = {"verified": "verified", "auth_ready": True, "identity": {"fingerprint": "account"},
+                "supported_models": [model]}
+        report = {"providers": {"gemini": info}}
+        pause = {"scope": "lane", "kind": "quota", "lane_id": "gemini", "resume_at": None}
+        state = {"provider_pauses": {"gemini": pause}}
+        def paused():
+            return supervisor.is_agent_dispatch_paused(self.config, state, "gemini", provider_report=report)
+
+        self.assertTrue(paused())
+        until = datetime.now(timezone.utc).timestamp() + 900
+        record_rotation_cooldown(self.config, "gemini", "gemini", until)
+        self.assertFalse(paused())
+        for change in ({"auth_ready": False}, {"supported_models": []}, {"identity": {}}):
+            with mock.patch.dict(info, change):
+                self.assertTrue(paused())
+        for change in ({"kind": "auth"}, {"kind": "capacity"}, {"resume_at": until},
+                       {"scope": "identity", "identity_fingerprint": "account"}):
+            with mock.patch.dict(pause, change):
+                self.assertTrue(paused())
+        record_rotation_cooldown(self.config, "gemini", "claude", until)
+        self.assertTrue(paused())
+
     def test_rotation_flow(self) -> None:
         import contextlib
         # 1) Other pool warm -> cool gemini, redispatch, no lane pause.
