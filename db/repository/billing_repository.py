@@ -55,7 +55,7 @@ def _lock_keys(conn: psycopg.Connection, *keys: str) -> None:
 
 
 def _same_cost(result: dict[str, Any], expected: tuple[Any, ...]) -> bool:
-    actual = (str(result["case_id"]), str(result["order_id"]) if result["order_id"] else None,
+    actual = (result["case_id"], result["order_id"],
               result["request_hash"], result["cost_kind"], result["outcome"], result["cost_status"],
               result["manual_remediation"], Decimal(str(result["quantity"])), result["unit"],
               result["amount_minor_units"], result["currency"], result["currency_scale_ref"],
@@ -298,6 +298,11 @@ def record_operational_cost(
     currency: str | None, currency_scale_ref: str | None, provider_usage_ref: str | None,
     occurred_at: str, evidence: dict[str, Any],
 ) -> dict[str, Any]:
+    # Match PostgreSQL UUID identity for all locks, replays and corrections.
+    tenant_id, case_id, order_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text, %s::uuid::text",
+        (tenant_id, case_id, order_id),
+    ).fetchone()
     final_key = f"{business_key}:final"
     _lock_keys(
         conn,
@@ -325,12 +330,12 @@ def record_operational_cost(
             # by appending one linked ACTUAL row; it never rewrites or re-bills it.
             if result["cost_status"] == "INCOMPLETE" and cost_status == "ACTUAL":
                 correction_identity = (
-                    str(result["case_id"]), str(result["order_id"]) if result["order_id"] else None,
+                    result["case_id"], result["order_id"],
                     result["request_hash"], result["cost_kind"], result["outcome"],
                     result["manual_remediation"], Decimal(str(result["quantity"])), result["unit"],
                 )
                 incoming_identity = (
-                    str(case_id), str(order_id) if order_id else None, request_hash, cost_kind,
+                    case_id, order_id, request_hash, cost_kind,
                     outcome, manual_remediation, Decimal(str(quantity)), unit,
                 )
                 if (correction_identity != incoming_identity
