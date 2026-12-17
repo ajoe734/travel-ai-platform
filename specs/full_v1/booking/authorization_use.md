@@ -49,3 +49,22 @@ python3 scripts/validate_repository.py
 
 未使用 importlib 合併收集時同名檔案造成退出 2，分開執行模擬與 DB 均退出 0，DB 全跳過。
 本紀錄供缺口分派，未交付同版獨審或 CI。
+
+## 2026-12-18 續作，首送根任務錯綁
+
+上節為前一輪紀錄。本輪已更動派送檢查，仍未完成持久授權接入。
+核對 `origin/dev` 的 `a57b8801656679ebd98e5a66784a8d939e540c0b`，授權與履約服務自共同基線未變。
+`git grep -n 'def confirmation(' origin/dev -- '*.py'` 只找到 Authority 協定與
+`tests/db/full_v1_authorization/test_authorization.py` 的 Sources 替身。
+仍需上節第 1、2 項來源及寫入範圍協調。既有批准投影仍可放行無 use 的任務，不能據此接回 FV1-BOOKING。
+
+重現版 `c933b7194190b3e6d261c42d0c1be63e7b824e48`，修正版 `2850286399be5b53d2751966e4565ff36cde3434`。
+窄測命令為 `python3 -m pytest -q tests/full_v1/booking/test_authorization_use.py --disable-warnings`。
+其餘命令沿用上節編號。測試替換儲存回傳與外部供應商，沿用正式 approve_consent、dispatch_booking 與報價重讀。
+
+| 驗收項 | 修改位置與實際結果 | 驗證與限制 |
+| --- | --- | --- |
+| 原鍵與根任務 | test_dispatch_rejects_wrong_booking_root 在初讀或 claim 回傳換鍵、掛上父任務或換成 GROUP。舊版六例均到達模擬建單成功後的故障點。dispatch_booking 現在按原報價核鍵，限定根 ACTION，並在 claim 後比對綁定欄位及快照雜湊 | 窄測退出 1（6 failed、2 passed）轉退出 0（8 passed）。六例均未寫 attempt、未建單。未實測 PG 回滾 |
+| 唯一 use 與首送重驗 | 第一命令在修正版仍退出 1，consume 次數 0。claim 前後的 use 指標一致性無法證明授權存在或有效 | 尚缺商家授權、旅客證據與撤回、版本及期限的正式授權查核 |
+| 競爭及 UNKNOWN | 第二命令退出 0，28 skipped。另以 pytest -q -rs tests/db/full_v1_booking 確認缺隔離資料庫連線 | 尚無 PG 同鍵消耗、重播、派送競爭與重啟查核證據 |
+| 報價與復原 | 第二命令 134 passed、7 個 jsonschema 棄用警告。第三命令退出 0 | 僅模擬與靜態檢查。未跑完整復原演練、真實供應商、部署或候選 CI |
