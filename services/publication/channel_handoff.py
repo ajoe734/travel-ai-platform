@@ -1,5 +1,6 @@
 """從當前據點的已批准來源及不可變證據重建接續資訊。只供 PublicationService 呼叫。"""
 from db.repository import approval_repository
+from services.authorization.canonical_json import payload_hash
 from services.source_context import service as sources
 from services.source_context.model import Question, STATIC
 
@@ -34,10 +35,10 @@ def _source(ctx, row, fields, now):
     return refs.pop() if len(refs) == 1 else None
 
 
-def _evidence(ctx, row, work_id, source):
+def _evidence(ctx, row, work_id, source, now):
     # payload_ref 是此分項的穩定鍵。查回必須由獨立驗證器證明該原始項目已上架。
     records = ctx.conn.execute("""
-        SELECT id, evidence_type, external_ref, observed_at, verified_at, verifier_version
+        SELECT id, evidence_type, external_ref, observed_at, verified_at, verifier_version, payload_hash
         FROM completion_evidence
         WHERE tenant_id=%s AND work_id=%s AND payload_ref=%s AND source_account=%s
           AND environment=%s AND source_revision=%s AND observed_at >= %s
@@ -46,13 +47,15 @@ def _evidence(ctx, row, work_id, source):
         ORDER BY observed_at DESC, id DESC
     """, (ctx.tenant, work_id, row["business_key"], row["connector_account_id"],
           row["environment"], str(row["desired_version"]), row["created_at"])).fetchall()
+    expected = payload_hash(dict(publication_id=row["id"], channel=row["channel"],
+        external_reference=source, observed_sales_state="LIVE_VERIFIED", source_revision=str(row["desired_version"])))
     report = readback = None
-    for key, kind, ref, at, verified, verifier in records:
+    for key, kind, ref, at, verified, verifier, digest in records:
         if kind == "CHANNEL_PUBLICATION_MANUAL_REPORT":
             if report is None:
                 report = dict(id=str(key), ref=ref, reported_at=at.isoformat())
-        elif (readback is None and source and ref == source and verified and verified >= at
-              and verifier == "publication-live-v1"
+        elif (readback is None and source and ref == source and verified and at <= verified <= now
+              and verifier == "publication-live-v1" and digest == expected
               and row["external_reference"] in (None, ref)):
             readback = dict(id=str(key), ref=ref, observed_at=at.isoformat(), verified_at=verified.isoformat())
     return report, readback
@@ -70,6 +73,8 @@ def describe(ctx, row, access, now):
         return dict(view, state="RESTRICTED", reason=row["failure_reason"] if access and
                     access["publication_enabled"] else "CHANNEL_PUBLICATION_ACCESS_UNAVAILABLE")
     missing = dict(view, state="SOURCE_REQUIRED", reason="缺少已核實的原渠道入口")
+    if not isinstance(row["content"], dict):
+        return missing
     binding = row["content"].get("publication_sources")
     if (not isinstance(binding, dict) or binding.get("tenant_id") != ctx.tenant
             or binding.get("service_id") != row["service_id"]
@@ -85,7 +90,7 @@ def describe(ctx, row, access, now):
         return missing
     fields = binding["channels"].get(row["channel"])
     source = _source(ctx, row, fields, now) if isinstance(fields, dict) and fields else None
-    report, readback = _evidence(ctx, row, decision["work_id"], source)
+    report, readback = _evidence(ctx, row, decision["work_id"], source, now)
     result = dict(view if source else missing, source=source, report=report, readback=readback)
     if readback:
         return dict(result, state="VERIFIED", label="原渠道已核對")
