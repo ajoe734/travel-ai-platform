@@ -4,6 +4,7 @@ ENG-05 沒有最新報價／來源重查入口。日期、人數測已更新的�
 金額測批准內容完整性，期限測與報價同時到期的批准。取消及查核由測試
 明確呼叫，未驗證改口自動觸發、獨立報價期限、PG 競態或真實供應商。
 """
+from copy import deepcopy
 from dataclasses import asdict
 from datetime import timedelta
 from unittest.mock import MagicMock, Mock, call
@@ -35,10 +36,9 @@ def booking(monkeypatch):
     monkeypatch.setattr(service, "work_repository", work)
     monkeypatch.setattr(service, "execution_repository", execution)
     monkeypatch.setattr(service, "fulfillment_repository", Mock())
-    decision, approval = Mock(), Mock()
+    decision = Mock()
     repo = service.approval_repository
     monkeypatch.setattr(repo, "create_decision_request", decision)
-    monkeypatch.setattr(repo, "approve_decision", approval)
     work.create_work.return_value = {"revision": 1}
     svc.accept_order(
         conn, tenant_id=TENANT, case_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac",
@@ -48,7 +48,21 @@ def booking(monkeypatch):
         decision_expires_at=EXPIRES_AT, now="2026-12-01T00:00:00Z",
     )
     pending = dict(decision.call_args.kwargs, status="PENDING")
-    monkeypatch.setattr(repo, "get_decision_request", Mock(return_value=pending))
+    read_decision = Mock(return_value=pending)
+    monkeypatch.setattr(repo, "get_decision_request", read_decision)
+
+    def store_approval(connection, **values):
+        assert connection is conn
+        assert read_decision.return_value["status"] == "PENDING"
+        assert values["tenant_id"] == pending["tenant_id"]
+        assert values["decision_id"] == pending["decision_id"]
+        assert values["reviewed_revision"] == pending["revision"]
+        read_decision.return_value = dict(
+            pending, status="APPROVED", selected_option_id=values["selected_option_id"],
+        )
+
+    approval = Mock(side_effect=store_approval)
+    monkeypatch.setattr(repo, "approve_decision", approval)
     work.get_work.return_value = {"status": "WAITING_DECISION", "revision": 2}
     svc.approve_consent(
         conn, tenant_id=TENANT, work_id=pending["work_id"], decision_id=pending["decision_id"],
@@ -57,7 +71,9 @@ def booking(monkeypatch):
         scope_manifest=[{"item_id": "booking", "operation": "booking.create"}],
         approved_at=ACCEPTED_AT, now=ACCEPTED_AT,
     )
-    record = approval.call_args.kwargs
+    approval.assert_called_once()
+    # 模擬兩份獨立儲存的 JSON，改寫批准內容不能連帶改寫展示內容。
+    record = deepcopy(approval.call_args.kwargs)
     monkeypatch.setattr(repo, "get_approval_record", Mock(return_value=record))
     task = dict(execution.create_execution_task.call_args.kwargs, status="NEW", revision=1)
     task["id"] = task.pop("task_id")
