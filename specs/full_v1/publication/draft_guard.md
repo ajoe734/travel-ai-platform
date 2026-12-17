@@ -42,3 +42,13 @@
 | --- | --- | --- | --- |
 | 提案提供保留欄位 | `f541fad3beaba22ef99bc1c0ec7cf07769a6722f` 的 prepare_publications 兩例皆產生 intent，`ed45dc2455cbc369ceadc7debabeac1b03dd4299` 兩例皆阻擋 | `python -m pytest -q tests/full_v1/publication/test_draft_guard.py -k reserved` 舊版退出 1，修正版移除篩選執行整份專項，25 通過，退出 0 | 模擬範圍同上，未執行真實渠道 |
 | 五渠道、ENG-08 與 PG | 同一修正版，沿用上表兩組回歸命令 | 15 通過、8 失敗，退出 1。PG 20 跳過，退出 0 | 原有正例與正式寫入端的範圍未擴充，PG 連線未設定 |
+
+## 領取後至送出前的變更
+
+在 `53e9296a170ef77f86efd510952215932bceaec2`，`test_change_after_claim` 只驗證首次領取後來源改版。檢查點 `4b69ce20fe9f988488213f5127044548a6b51f44` 擴充測試，未改產品行為。首次及失敗重試各自成功領取後，才模擬來源改版、提案回到討論、撤權或權利到期。以新服務實例呼叫 `dispatch_publication`，再由 `record_connector_result` 記錄結果。八例均未呼叫渠道，且寫入 BLOCKED 和對應原因。交易、repository、渠道仍為模擬。
+
+| 檢查 | 命令與結果 | 尚未驗證 |
+| --- | --- | --- |
+| 專項 | `python -m pytest -q tests/full_v1/publication/test_draft_guard.py` 退出 0，32 通過 | 真實渠道及耐久排程由母卡接回 |
+| 發布與洞察 | `python -m pytest -q tests/full_v1/publication tests/publication_service_test.py tests/insight_service_test.py --tb=no --disable-warnings` 退出 1，65 通過，8 失敗，另 9 個子測試通過 | 上述五渠道 7 例與 ENG-08 1 例仍缺可信綁定，正式寫入與四份測試仍待 Supervisor 擴充範圍 |
+| PG 與靜態檢查 | 上表同三份 PG 測試退出 0，20 跳過。`python3 scripts/validate_repository.py` 退出 0 | 未設定 PG 連線，沒有資料庫實測結果 |
