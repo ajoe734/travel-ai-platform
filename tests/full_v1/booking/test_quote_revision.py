@@ -201,6 +201,8 @@ def test_unknown_cannot_be_unsent_or_replayed(booking):
 
     execution.get_execution_task.side_effect = None
     execution.get_execution_task.return_value = sent["task"]
+    # 重啟後即使尚未注入來源，也只能按原鍵查核。
+    svc = service.FulfillmentService(connector, worker_connection_factory=lambda: conn)
     with pytest.raises(TaskAlreadyDispatchedError):
         svc.cancel_booking(
             conn, tenant_id=TENANT, task_id=task["id"], work_id=task["work_id"],
