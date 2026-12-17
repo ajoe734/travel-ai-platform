@@ -63,3 +63,14 @@ UNKNOWN 查核、ACCEPTED 等待、DELIVERED 停止。FAILED 有隔離或未關�
 [隔離 PostgreSQL 16 正式 migration 與 repository](https://github.com/ajoe734/travel-ai-platform/actions/runs/50081197642/job/154402124831)
 執行 `pytest tests/db -v` 退出 0，178 通過、9 警告，含上述四個新案例。
 最終候選 SHA、PR 與同版 CI 見本卡 handoff 及 GitHub checks。未執行真實渠道或上線驗收。
+
+### PR #80 整合重驗
+
+依 [#83 解阻決議](../../../support/unblock/FV1-DELIVERY-DEV-3/FV1-DELIVERY-DEV-3-UNBLOCK-PLANNING-DECISION.md)
+保留 `c7590004`。其 [PR 資料庫檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/50081549380/job/154403379550)
+通知 21 項通過，整體 219 通過、1 失敗（exit 1）。失敗在還原演練
+`seed_synthetic_operations` 仍沿用舊接單參數，由 #88 修復。
+`fdf82e4e` 合併含 #88 的 dev `18292ac8`，通知程式與測試未變。
+以 /tmp/fvenv/bin/python 執行 `-m pytest tests/full_v1/delivery tests/full_v1/ops/test_recovery_quote_contract.py -q`
+共 46 通過、0 略過，repository validation 及 git diff --check 均 exit 0。
+本次僅追加重驗紀錄，最終同版 push 與 PR 的隔離 PostgreSQL 結果見 #80 checks 及本卡交接。
