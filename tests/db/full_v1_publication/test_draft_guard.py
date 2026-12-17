@@ -69,14 +69,16 @@ def test_persisted_draft(stores, change):
 
     with session.command(scope) as ctx:
         svc = PublicationService(ctx)
+        if change.startswith("retry"):
+            first = svc.claim_dispatch(ctx.conn, tenant_id=tenant, intent=intent, connector=ota, now=when)
+            failed = svc.record_connector_result(ctx.conn, tenant_id=tenant, publication_id=intent.publication_id,
+                expected_revision=first.expected_revision, result=Failed("BUSY", "稍後", True,
+                SideEffectDisposition.NOT_APPLIED, ("mock:busy",), when), now=when)
         if change in ("source", "retry_source"):
             record(ctx, store, service_id, key, 2)
         if change == "revoke":
             insights.revoke_rights(ctx.conn, tenant_id=tenant, rights_grant_id=grant["id"])
         if change.startswith("retry"):
-            failed = svc.record_connector_result(ctx.conn, tenant_id=tenant, publication_id=intent.publication_id,
-                expected_revision=intent.expected_revision, result=Failed("BUSY", "稍後", True,
-                SideEffectDisposition.NOT_APPLIED, ("mock:busy",), when), now=when)
             claimed = svc.retry_failed_publication(ctx.conn, tenant_id=tenant, publication_id=intent.publication_id,
                 expected_revision=failed["revision"], connector=ota, now=when)
         else:

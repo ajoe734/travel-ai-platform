@@ -1,7 +1,7 @@
 """發布草稿使用已批准的引用鍵，重新解析資料庫中的來源與權利。"""
 from uuid import UUID
 
-from db.repository import insight_repository as insights
+from db.repository import approval_repository, insight_repository as insights
 from services.authorization.canonical_json import payload_hash
 from services.data_governance.access import marketing_asset
 from services.source_context import service as sources
@@ -103,10 +103,18 @@ def check_draft(ctx, conn, *, tenant_id, row, channel, preparing):
                 or binding["scope_revision"] != str(ctx.scope.revision)):
             raise DraftRejected("DRAFT_SCOPE_MISMATCH")
         ctx.require("MANAGER", "OPERATOR")
+        approval = approval_repository.get_approval_record(conn, tenant_id=tenant_id, approval_id=row["approval_id"])
+        if not approval:
+            raise DraftRejected("DRAFT_DECISION_MISMATCH")
+        decision = approval_repository.get_decision_request(conn, tenant_id=tenant_id,
+            decision_id=approval["decision_id"], revision=approval["reviewed_revision"])
+        if not decision or decision["work_id"] != _id(binding["work_id"]):
+            raise DraftRejected("DRAFT_DECISION_MISMATCH")
         snapshot = content["eng11_proposal"]
         proposal = insights.get_proposal(conn, tenant_id=tenant_id, proposal_id=_id(snapshot["proposal_id"]))
         rev = snapshot["proposal_revision"]
-        if (not proposal or proposal["tenant_id"] != tenant_id or proposal["work_id"] != _id(binding["work_id"])
+        if (not proposal or proposal["tenant_id"] != tenant_id or proposal["work_id"] != binding["work_id"]
+                or proposal["id"] != snapshot["proposal_id"]
                 or type(rev) is not int or rev < 1
                 or proposal["status"] != ("AWAITING_APPROVAL" if preparing else "APPROVED")
                 or proposal["revision"] != (rev if preparing else rev + 1)

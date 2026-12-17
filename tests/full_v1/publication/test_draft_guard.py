@@ -9,6 +9,7 @@ from db.repository import approval_repository, full_v1, insight_repository as in
 from services.authorization.canonical_json import payload_hash
 from services.organization.context import ExecutionContext
 from services.organization.effective_scope import Principal, Scope
+from services.publication.draft_guard import capture_sources
 from services.publication.service import PublicationService
 from tests.full_v1.publication.test_channel_resume import connector_for, repo
 from tests.full_v1.publication.channel_resume_cases import NOW, TARGETS, TENANT
@@ -51,18 +52,18 @@ def draft(repo, monkeypatch):
     monkeypatch.setattr(insights, "get_rights_grant", Mock(return_value=grant))
     monkeypatch.setattr(insights, "asset_has_invalid_ancestor", Mock(return_value=False))
     monkeypatch.setattr(insights, "usable_asset_uses", Mock(return_value=[use.copy()]))
-    binding = dict(tenant_id=TENANT, service_id="tour", work_id=WORK,
-                   scope_revision="1", channels={"website": {"description": [[SOURCE, 1]]}})
+    binding = capture_sources(ctx, service_id="tour", work_id=WORK, channels={"website": ["description"]})
     content = dict(title="導覽", publication_sources=binding, eng11_proposal=dict(
         proposal_id=PROPOSAL, proposal_revision=2, asset_uses=[use]))
     row = repo.get_service_version.return_value
     row.update(content=content, tenant_id=TENANT)
     approval = approval_repository.get_approval_record.return_value
+    approval.update(decision_id="decision", reviewed_revision=1)
+    monkeypatch.setattr(approval_repository, "get_decision_request", Mock(return_value={"work_id": WORK}))
     approval["approved_payload"]["content"] = content
     approval["payload_hash"] = payload_hash(approval["approved_payload"])
     repo.observe_publication.side_effect = lambda conn, **kw: kw
-    svc = PublicationService()
-    svc.context = ctx
+    svc = PublicationService(ctx)
     return svc, conn, state, proposal, grant, binding
 
 
@@ -80,7 +81,7 @@ def ready(repo, draft):
                desired_version=2, business_key=intent.business_key, status="NOT_STARTED", revision=1)
     repo.get_publication_service_version.return_value = row
     repo.claim_publication_dispatch.return_value = dict(row, status="DISPATCHING", revision=2)
-    repo.retry_failed_publication.return_value = row
+    repo.retry_failed_publication.return_value = dict(row, revision=4)
     return intent
 
 
@@ -100,6 +101,7 @@ def test_source_changed_after_prepare(repo, draft):
 @pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize("change,reason", [
     ("revision", "DRAFT_SOURCE_CHANGED"), ("edit", "DRAFT_PROPOSAL_CHANGED"),
+    ("decision", "DRAFT_DECISION_MISMATCH"), ("content", "DRAFT_PROPOSAL_CHANGED"),
     ("revoke", "DRAFT_ASSET_RIGHTS_INVALID"), ("expiry", "DRAFT_ASSET_RIGHTS_INVALID"),
     ("scope", "DRAFT_SCOPE_MISMATCH"), ("unchanged", None),
 ])
@@ -111,6 +113,10 @@ def test_claim_and_retry(repo, draft, change, reason, retry):
     ota = connector_for()
     if change == "revision":
         state["revision"] += 1
+    elif change == "decision":
+        approval_repository.get_decision_request.return_value["work_id"] = str(uuid4())
+    elif change == "content":
+        proposal["content_diff"]["title"] = "人工修訂"
     elif change == "edit":
         proposal["revision"] += 1
     elif change == "revoke":
@@ -121,8 +127,10 @@ def test_claim_and_retry(repo, draft, change, reason, retry):
         svc.context = ExecutionContext(conn, Scope(Principal("other", "org", "actor"), 1,
                                                    frozenset({"other"})), "MANAGER")
     if retry:
+        repo.get_publication_service_version.return_value = repo.retry_failed_publication.return_value
+        repo.claim_publication_dispatch.return_value["revision"] = 5
         claimed = svc.retry_failed_publication(conn, tenant_id=TENANT, publication_id=intent.publication_id,
-                                               expected_revision=0, connector=ota, now=NOW)
+                                               expected_revision=3, connector=ota, now=NOW)
     else:
         claimed = svc.claim_dispatch(conn, tenant_id=TENANT, intent=intent, connector=ota, now=NOW)
     if reason:
