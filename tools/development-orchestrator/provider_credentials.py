@@ -2,9 +2,44 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 from pathlib import Path
 
-from common import load_json, runtime_env_overrides, to_bool
+from control_plane.domain.lane_health import identity_fingerprint
+from common import load_json, run_command, runtime_env_overrides, to_bool
+
+
+def _agy_output(binary: str, settings: dict, *args: str) -> str:
+    env = os.environ.copy()
+    env.update(runtime_env_overrides(settings))
+    try:
+        result = run_command([binary, *args], env=env, timeout=10)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError, ValueError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def antigravity_fingerprint(binary: str | None, settings: dict) -> str | None:
+    """Accept only a successful, unambiguous CLI login status for this profile."""
+    if not binary:
+        return None
+    status = _agy_output(binary, settings, "login", "--status")
+    match = re.fullmatch(
+        r"Signed in as ([a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+) \(Google OAuth\)\.",
+        status,
+    )
+    return identity_fingerprint("antigravity", match[1].lower()) if match else None
+
+
+def antigravity_models(binary: str, settings: dict) -> set[str]:
+    """agy models lists a model ID and display name separated by a tab."""
+    models = set()
+    for line in _agy_output(binary, settings, "models").splitlines():
+        model_id, sep, name = line.partition("\t")
+        if sep and model_id and name:
+            models.update((model_id, name))
+    return models
 
 
 def truthy_env(name: str, env: dict[str, str] | None = None) -> bool:

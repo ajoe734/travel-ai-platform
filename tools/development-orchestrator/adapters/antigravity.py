@@ -3,9 +3,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from provider_credentials import antigravity_fingerprint, antigravity_models
 from adapters.base import BaseAdapter, DeliveryCapability, DeliveryRequest, DeliveryResult
 from adapters.file_inbox import FileInboxAdapter
 from common import (
+    ROTATION_FALLBACK_SLOT,
     agent_config_for,
     antigravity_rotation_config,
     apply_orchestrator_runtime_env,
@@ -27,13 +29,7 @@ from common import (
 # The Antigravity CLI ("agy") is the terminal-first surface for Antigravity agents.
 # It runs the same Cascade language-server the IDE uses, headlessly, and supports a
 # non-interactive single-shot mode: `agy --print [flags] "<prompt>"`.
-# Auth is a one-time interactive sign-in (`agy` with no args -> browser OAuth); on
-# SSH/headless hosts it persists a file-based token under the app-data dir.
 DEFAULT_CLI = "agy"
-DEFAULT_APP_DATA_DIR = Path.home() / ".gemini" / "antigravity-cli"
-# Candidate token filenames written after sign-in (file-based token storage). The
-# exact name is locked in after the first real sign-in; `token_path` overrides.
-TOKEN_CANDIDATES = ("antigravity-oauth-token", "auth.json", "credentials.json", "token.json", "oauth_creds.json")
 
 
 def _provider_for_agent(config: dict, agent_id: str) -> tuple[str, dict, dict]:
@@ -57,32 +53,6 @@ def _runtime_env(settings: dict, *, ensure_dirs: bool = False) -> dict[str, str]
 def _cli_path(config: dict, settings: dict) -> str | None:
     workspace_root = config_path(config, "status_file").parents[0]
     return command_exists(settings.get("cli") or DEFAULT_CLI, search_roots=[workspace_root])
-
-
-def _app_data_dir(settings: dict) -> Path:
-    explicit = settings.get("app_data_dir")
-    if explicit:
-        return Path(str(explicit)).expanduser()
-    config_home = settings.get("config_home")
-    if config_home:
-        # agy stores app data under $HOME/.gemini/antigravity-cli; config_home maps to HOME.
-        return Path(str(config_home)).expanduser() / ".gemini" / "antigravity-cli"
-    return DEFAULT_APP_DATA_DIR
-
-
-def _auth_ready(settings: dict) -> bool:
-    if to_bool(settings.get("assume_authed")):
-        return True
-    explicit = settings.get("token_path")
-    if explicit:
-        path = Path(str(explicit)).expanduser()
-        return path.exists() and path.stat().st_size > 0
-    base = _app_data_dir(settings)
-    for name in TOKEN_CANDIDATES:
-        path = base / name
-        if path.exists() and path.stat().st_size > 0:
-            return True
-    return False
 
 
 def _include_directories(config: dict, settings: dict, workspace_root: Path) -> list[str]:
@@ -147,13 +117,17 @@ class AntigravityAdapter(BaseAdapter):
     def capability(self, agent_id: str) -> DeliveryCapability:
         provider_key, _, settings = _provider_for_agent(self.config, agent_id)
         cli = _cli_path(self.config, settings)
-        auth_ready = _auth_ready(settings)
-        supported = bool(cli and auth_ready)
-        if cli and auth_ready:
+        fingerprint = antigravity_fingerprint(cli, settings)
+        report = (self.provider_capabilities.get("providers") or {}).get(provider_key)
+        supported = bool(fingerprint and (report is None or (
+            report.get("auth_ready") is True
+            and (report.get("identity") or {}).get("fingerprint") == fingerprint
+        )))
+        if supported:
             notes = f"Uses the verified Antigravity CLI `agy --print` (Cascade agent) for provider `{provider_key}`."
         elif cli:
             notes = (
-                f"Antigravity CLI `agy` is installed but provider `{provider_key}` is not signed in "
+                f"Antigravity CLI `agy` is installed but provider `{provider_key}` has no matching verified account "
                 "(run `agy` once to sign in). Delivery falls back to inbox until then."
             )
         else:
@@ -221,6 +195,8 @@ class AntigravityAdapter(BaseAdapter):
                 )
                 return _fallback_to_inbox(self, request, note, hard_error=False)
             model = str(rotation_model or "").strip()
+            if rotation_slot == ROTATION_FALLBACK_SLOT and model not in antigravity_models(cli, settings):
+                return _fallback_to_inbox(self, request, "Unverified Antigravity fallback model.", hard_error=True)
         else:
             model = str(request.metadata.get("model_preference") or settings.get("model") or "").strip()
         if model:
