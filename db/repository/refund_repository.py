@@ -78,18 +78,29 @@ def reserve_refund(
             raise IdempotencyConflict(
                 f"business_key {business_key!r} already reserved against a different payment/amount/currency"
             )
+        # A legacy refund can match the request but disagree with its payment.
+        # Replays do not need fresh capacity and must never reserve twice.
+        payment = conn.execute(
+            """SELECT 1 FROM payment
+               WHERE tenant_id = %s AND id = %s AND currency = %s AND currency_scale_ref = %s
+               FOR SHARE""",
+            (tenant_id, payment_id, currency, currency_scale_ref),
+        ).fetchone()
+        if payment is None:
+            raise InsufficientRefundBalance("refund currency or scale does not match the payment")
         return row
 
     reserved = conn.execute(
         """
         UPDATE payment
         SET reserved_amount_minor_units = reserved_amount_minor_units + %s
-        WHERE tenant_id = %s AND id = %s AND currency = %s
+        WHERE tenant_id = %s AND id = %s AND currency = %s AND currency_scale_ref = %s
           AND %s > 0
           AND captured_amount_minor_units - refunded_amount_minor_units - reserved_amount_minor_units >= %s
         RETURNING id
         """,
-        (amount_minor_units, tenant_id, payment_id, currency, amount_minor_units, amount_minor_units),
+        (amount_minor_units, tenant_id, payment_id, currency, currency_scale_ref,
+         amount_minor_units, amount_minor_units),
     ).fetchone()
     if reserved is None:
         raise InsufficientRefundBalance(
@@ -210,31 +221,32 @@ def submit_refund_to_original_collector(
              WHERE r.tenant_id = %s AND r.id = %s AND r.state = 'RESERVED'
                AND p.tenant_id = r.tenant_id AND p.id = r.payment_id
                AND p.collector_account = %s AND p.environment = %s AND p.currency = r.currency
+               AND p.currency_scale_ref = r.currency_scale_ref
              RETURNING r.id""",
         (connector_account_id, environment, tenant_id, refund_id, collector_account, environment),
     ).fetchone()
     if row is not None:
         return
     existing = conn.execute(
-        """SELECT r.state, r.connector_account_id, r.environment, r.currency,
-                  p.collector_account, p.environment, p.currency
+        """SELECT r.state, r.connector_account_id, r.environment, p.collector_account, p.environment,
+                  p.currency = r.currency AND p.currency_scale_ref = r.currency_scale_ref
              FROM refund AS r JOIN payment AS p ON p.tenant_id = r.tenant_id AND p.id = r.payment_id
              WHERE r.tenant_id = %s AND r.id = %s FOR UPDATE""",
         (tenant_id, refund_id),
     ).fetchone()
     if existing is None:
         raise ValueError("refund does not exist for this tenant")
-    state, submitted_connector, submitted_environment, refund_currency, payment_collector, payment_environment, payment_currency = existing
+    state, submitted_connector, submitted_environment, payment_collector, payment_environment, money_matches = existing
     route_matches = (
         collector_account == payment_collector and environment == payment_environment
-        and refund_currency == payment_currency
+        and money_matches
     )
     if state == "SUBMITTED":
         if route_matches and str(submitted_connector) == str(connector_account_id) and submitted_environment == environment:
             return
         raise RefundRouteMismatch("refund replay route must match its captured payment and original submitted connector")
     if not route_matches:
-        raise RefundRouteMismatch("refund route must match the captured payment collector, environment and currency")
+        raise RefundRouteMismatch("refund must match the captured payment collector, environment, currency and scale")
     raise ValueError(f"refund in state {state!r} cannot be submitted")
 
 
