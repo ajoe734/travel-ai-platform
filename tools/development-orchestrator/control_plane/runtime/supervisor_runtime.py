@@ -222,6 +222,8 @@ from github_bus import (
     bound_task_pr,
     candidate_ci_status,
     candidate_pr_observation,
+    drift_identity,
+    load_bus_state,
     infer_repo_slug,
     latest_check_runs,
     latest_workflow_checks,
@@ -2222,6 +2224,22 @@ def start_worker_for_request(
     agent = agent_config_for(config, request.agent_id)
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
+    verification = (request_metadata.get("task") or {}).get("owner_verification")
+
+    def verification_error() -> str | None:
+        current_map = task_index_from_status(config, load_status(config))
+        current = current_map.get(request.task_id, {})
+        event = owner_verification_event(config, current, current_map)
+        if (not event or request.reason != event["reason"] or not verification_matches(event, request_metadata["task"])
+                or event["target_agent"] != display_name_for(config, agent["id"])):
+            return "dispatch_verification_changed"
+        if (verification_held(config, state, current)
+                or is_agent_dispatch_paused(config, state, agent["id"], provider_report=provider_report)):
+            return "resource_admission:verification_held"
+        return None
+
+    if verification and (error := verification_error()):
+        return False, error, None
     acceptance_review_dispatch = False
     if request.task_id and role:
         task_map = task_index_from_status(config, load_status(config))
@@ -2337,6 +2355,19 @@ def start_worker_for_request(
 
     task_payload = request_metadata.get("task")
     task_payload = task_payload if isinstance(task_payload, dict) else {}
+    if verification:
+        if error := verification_error():
+            return False, error, None
+        identity = verification["identity"]
+        if task_branch != identity["candidate_branch"] or workspace_root == config_path(config, "status_file").parent.resolve():
+            return False, "resource_admission:verification_workspace", None
+        foreign = ", ".join(verification["foreign_tasks"])
+        request.message += (
+            f"\n本次只核實 PR #{identity['pr']} 原候選 {identity['candidate_sha']} 與 HEAD {identity['head_sha']}。"
+            f"跨卡標記 {foreign or '無'}。先核對來源與原 write_scopes，禁止擴權、直接採納 HEAD 或操作其他卡。"
+            "歸屬未明或只是 WIP 時用 note 保留候選並交裁決，不要 start 或 progress。"
+            "只有確認需重做才由原 owner progress，驗證後正式 handoff，重新獨審及 CI。"
+        )
     if acceptance_review_dispatch and (
             workspace_root == config_path(config, "status_file").parent.resolve()
             or workspace_source not in {"existing_review_worktree", "created_review_worktree"}
@@ -2518,6 +2549,8 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
                 changed = True
             continue
         skip_message = stale_dispatch_skip_message(config, event, task_map)
+        if not skip_message and verification_delivered(state, event.get("task_id"), event.get("event_key")):
+            skip_message = "Owner already received this candidate verification."
         if skip_message:
             record["status"] = "completed"
             record["processed_at"] = utc_now()
@@ -2585,6 +2618,15 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             changed = True
             continue
 
+        delivered_task = (event.get("metadata") or {}).get("task") or {}
+        if delivered_task.get("owner_verification"):
+            # seen_event_keys 會輪替。保留當代已送達的 HEAD，暫停或送達失敗不消耗。
+            receipts = state.setdefault("ready_dispatcher", {}).setdefault("owner_verifications", {})
+            generation = delivered_task["candidate_generation"]
+            receipt = receipts.get(event["task_id"], {})
+            if receipt.get("generation") != generation:
+                receipt = receipts[event["task_id"]] = {"generation": generation, "keys": []}
+            receipt["keys"].append(event["event_key"])
         worker_run_id = outcome or event_id
         record["attempt_count"] = next_attempt
         record["last_attempt_at"] = utc_now()
@@ -6290,6 +6332,11 @@ def worker_matches_current_assignment(
         normalize_agent_id(agent_name),
     }
     agent_ids.discard("")
+    snapshot = ((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}
+    if "owner_verification" in snapshot and task.get("status") == "integrating":
+        current = owner_verification_event(config, task, task_map)
+        return bool(current and current["task"]["owner_verification"] == snapshot["owner_verification"]
+                    and normalize_agent_id(task["owner"]) in agent_ids)
     decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
     return decision is not None and normalize_agent_id(decision.target_agent) in agent_ids
 
@@ -6349,6 +6396,13 @@ def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], t
     if reason not in TASK_DISPATCH_REASONS:
         return orphaned_queue_event_skip_message(event, task_map)
 
+    payload = (event.get("metadata") or {}).get("task") or {}
+    if "owner_verification" in payload:
+        current = owner_verification_event(config, task_map.get(event.get("task_id"), {}), task_map)
+        if (not current or current["key"] != event.get("event_key") or reason != current["reason"]
+                or event.get("target_display_name") != current["target_agent"] or not verification_matches(current, payload)):
+            return "Skipped stale candidate owner verification."
+        return None
     expected_key = current_dispatch_event_key(config, event, task_map)
     task_id = str(event.get("task_id") or "unknown task")
     if expected_key is None:
@@ -9127,6 +9181,54 @@ def refresh_chair_review_state(
     )
 
 
+def verification_matches(event, payload):
+    # note 只更新摘要，不能讓尚未送達的核實事件無聲失效。
+    return {**payload, "next": event["task"]["next"]} == event["task"]
+
+
+def verification_delivered(state, task_id, key):
+    receipts = state.get("ready_dispatcher", {}).get("owner_verifications", {})
+    return key in receipts.get(task_id, {}).get("keys", [])
+
+
+def owner_verification_event(config, task, task_map, bus=None):
+    """重建原 owner 的核實事件。integrating 仍然不開放一般派工。"""
+    settings = config.get("github_bus") or {}
+    if (task.get("status") != "integrating" or not settings.get("enabled")
+            or not settings.get("candidate_reconcile_enabled", True) or task.get("external_gate")
+            or task.get("waiting_for") or (task.get("acceptance_review_request") or {}).get("state") == "pending"
+            or not dependencies_satisfied(task, task_map, ReadyDispatchPolicy.from_config(config).dependency_done_statuses)
+            or not task_is_dispatch_eligible_for_agent(task, task.get("owner"), "owner")):
+        return None
+    if bus is None:
+        bus = load_bus_state(config)
+    entry = bus["tasks"].get(task["id"], {})
+    verification = entry.get("owner_verification") or {}
+    identity = verification.get("identity") or {}
+    repo = settings.get("repo") or bus.get("repo")
+    if (not repo or bus.get("offline_until") or bus.get("last_error")
+            or not (verification.get("foreign_tasks") or verification.get("requested_by"))
+            or not identity or identity != drift_identity(task, repo, identity.get("pr"), identity.get("head_sha", ""))):
+        return None
+    event = build_dispatch_event(task, task["owner"], "owned_in_progress_dispatch", task_map)
+    # 不以輪詢時間、note 或 CI 更新重新武裝同一筆接續。
+    event["key"] = "dispatcher:owner-verification:" + hashlib.sha256(
+        json.dumps({k: v for k, v in identity.items() if k != "reviewer"}, sort_keys=True).encode()
+    ).hexdigest()
+    event["task"]["owner_verification"] = verification
+    return event
+
+
+def verification_held(config, state, task):
+    task_id = task["id"]
+    return (
+        any(item.get("task_id") == task_id for item in state.get("dispatch_pauses", []))
+        or any(item.get("task_id") == task_id for item in pending_approval_items(safe_load_approval_state(config)))
+        or any(w.get("task_id") == task_id and is_active_worker(w) for w in state.get("workers", {}).values())
+        or task_waiting_on_chair_reassignment(state, task, reason="owned_in_progress_dispatch", target_agent=task["owner"])
+    )
+
+
 def dispatch_ready_tasks(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -9148,6 +9250,13 @@ def dispatch_ready_tasks(
     tasks = [task for task in status.get(tasks_path, []) if task.get(task_id_field)]
     task_map = {task.get(task_id_field): task for task in tasks}
     domain_policy = ReadyDispatchPolicy.from_config(config)
+    verifications = {}
+    if (config.get("github_bus") or {}).get("enabled") and config.get("paths", {}).get("github_bus_state"):
+        bus = load_bus_state(config)
+        for task in tasks:
+            verification = owner_verification_event(config, task, task_map, bus)
+            if verification and not verification_held(config, state, task):
+                verifications[task["id"]] = verification
     active_statuses = set(ACTIVE_RUNTIME_STATUSES)
     max_dispatches_per_tick = max(1, int(settings.get("max_dispatches_per_tick", 4)))
     provider_report = provider_report or load_provider_report(config)
@@ -9230,7 +9339,11 @@ def dispatch_ready_tasks(
 
                 if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
                     continue
-                if pending_acceptance_review(task) and (task_id in active_task_ids or task_id in pending_task_ids):
+                verification = verifications.get(task_id)
+                if verification and (target_agent != task_owner or verification["key"] in seen
+                                     or verification_delivered(state, task_id, verification["key"])):
+                    continue
+                if (verification or pending_acceptance_review(task)) and (task_id in active_task_ids or task_id in pending_task_ids):
                     continue
                 if not task_is_dispatch_eligible_for_agent(task, target_agent):
                     continue
@@ -9249,6 +9362,8 @@ def dispatch_ready_tasks(
                 if decision is not None and decision.target_agent != target_agent:
                     decision = None
                 reason = decision.reason.value if decision is not None else None
+                if verification:
+                    reason = verification["reason"]
                 priority = dispatch_reason_priority(reason)
 
                 if reason and task_waiting_on_chair_reassignment(state, task, reason=reason, target_agent=target_agent):
@@ -9257,7 +9372,7 @@ def dispatch_ready_tasks(
                 helper_claim_allowed_statuses = {str(v).lower() for v in helper_settings.get("task_statuses", ["backlog", "todo", "in_progress", "review"])}
                 helper_claim_plan = None
                 if (
-                    task_status in helper_claim_allowed_statuses
+                    not verification and task_status in helper_claim_allowed_statuses
                     and task_id not in active_task_ids
                     and task_id not in pending_task_ids
                     and not task_waiting_on_chair_reassignment(state, task, reason=reason or "", target_agent=target_agent)
@@ -9339,7 +9454,7 @@ def dispatch_ready_tasks(
                 if reason is None or priority is None:
                     continue
 
-                event = build_dispatch_event(task, target_agent, reason, task_map)
+                event = verifications.get(task_id) or build_dispatch_event(task, target_agent, reason, task_map)
                 if event["key"] in pending_event_keys:
                     continue
                 candidates.append((priority, index, task, reason))
@@ -9352,7 +9467,7 @@ def dispatch_ready_tasks(
                 continue
             _priority, _index, task, reason = candidates[0]
             task_id = str(task.get(task_id_field) or "")
-            event = build_dispatch_event(task, target_agent, reason, task_map)
+            event = verifications.get(task_id) or build_dispatch_event(task, target_agent, reason, task_map)
             if queue_delivery_event(config, event):
                 record_pending_dispatch(agent_id, target_agent, task_id, reason, event["key"])
                 changed = True
