@@ -105,12 +105,18 @@ def record_business_fee(
         f"""INSERT INTO business_fee_charge
             (tenant_id,id,contract_version_id,operation,business_key,request_hash,usage_kind,usage_quantity,
              unit,amount_minor_units,currency,currency_scale_ref,occurred_at,evidence)
-            VALUES (%s,%s,%s,'ENTERPRISE_USAGE_FEE',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            SELECT c.tenant_id, %s, c.id, 'ENTERPRISE_USAGE_FEE', %s, %s, %s, %s,
+                   %s, %s, %s, %s, usage.occurred_at, %s
+            FROM billing_contract_version AS c
+            CROSS JOIN (VALUES (%s::timestamptz)) AS usage(occurred_at)
+            WHERE c.tenant_id=%s AND c.id=%s AND c.effective_at <= usage.occurred_at
             RETURNING {', '.join(_FEE_COLUMNS)}""",
-        (tenant_id, fee_id, contract_version_id, business_key, request_hash, usage_kind,
-         usage_quantity, unit, amount_minor_units, currency, currency_scale_ref, occurred_at,
-         json.dumps(evidence)),
+        (fee_id, business_key, request_hash, usage_kind, usage_quantity, unit,
+         amount_minor_units, currency, currency_scale_ref, json.dumps(evidence),
+         occurred_at, tenant_id, contract_version_id),
     ).fetchone()
+    if row is None:
+        raise RepositoryError("business fee contract version unavailable at occurrence time")
     return _row(_FEE_COLUMNS, row)
 
 
