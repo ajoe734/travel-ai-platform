@@ -197,6 +197,7 @@ from common import (
     command_exists,
     config_path,
     record_rotation_cooldown,
+    select_rotation_model,
     display_name_for,
     ensure_task_brief,
     load_config,
@@ -3096,7 +3097,8 @@ def maybe_rotate_antigravity_lane(
     slot_until = now + cooldown_seconds
     if hinted_resume is not None and float(hinted_resume) > slot_until:
         slot_until = float(hinted_resume)
-    cooldowns = record_rotation_cooldown(config, agent_id, slot, slot_until)
+    provider_key = provider_report_key_for_agent(config, agent_id)
+    cooldowns = record_rotation_cooldown(config, provider_key, slot, slot_until)
     other_until = float(cooldowns.get(f"{other}_until", 0) or 0)
 
     terminate_worker_pid(worker.get("pid"))
@@ -3239,6 +3241,28 @@ def pause_covers_lane(
         return False
     if str(pause.get("scope") or "lane") == "lane" and pause.get("lane_id") not in {None, normalized}:
         return False
+    # Legacy indefinite lane quota pauses predate per-model rotation. Only
+    # supersede one when the current account actually lists the warm fallback.
+    if (
+        pause.get("kind") == "quota"
+        and pause.get("scope") == "lane"
+        and pause.get("lane_id") == normalized
+        and pause.get("resume_at") is None
+        and not pause.get("resume_at_source")
+        and provider_info.get("verified") == "verified"
+        and provider_info.get("auth_ready") is True
+        and (identity or {}).get("fingerprint")
+    ):
+        rotation = _antigravity_rotation_for_worker(config, {"agent_id": normalized})
+        if rotation["enabled"]:
+            key = provider_report_key_for_agent(config, normalized)
+            slot, model, _ = select_rotation_model(config, key, rotation)
+            if (
+                slot == ROTATION_FALLBACK_SLOT
+                and model and model != rotation["primary"]
+                and model in (provider_info.get("supported_models") or [])
+            ):
+                return False
     return True
 
 

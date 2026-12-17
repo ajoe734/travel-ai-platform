@@ -14,6 +14,9 @@ from control_plane.domain.lane_health import identity_fingerprint, quota_pool_ke
 from common import (
     ROOT,
     SOURCE_ROOT,
+    ROTATION_FALLBACK_SLOT,
+    antigravity_rotation_config,
+    select_rotation_model,
     command_exists,
     config_path,
     load_config,
@@ -25,6 +28,8 @@ from common import (
     write_json,
 )
 from provider_credentials import (
+    antigravity_fingerprint,
+    antigravity_models,
     copilot_plaintext_token as _copilot_plaintext_token,
     gemini_settings as _gemini_settings,
     pi_agent_dir as _pi_agent_dir,
@@ -179,17 +184,6 @@ def _gemini_selected_auth_type(
     )
 
 
-# Mirrors adapters/antigravity.py: `agy` keeps its OAuth token under the app
-# data dir, and `config_home` maps to the HOME the CLI runs with.
-ANTIGRAVITY_TOKEN_CANDIDATES = (
-    "antigravity-oauth-token",
-    "auth.json",
-    "credentials.json",
-    "token.json",
-    "oauth_creds.json",
-)
-
-
 def _antigravity_app_data_dir(settings: dict[str, Any]) -> Path:
     explicit = settings.get("app_data_dir")
     if explicit:
@@ -200,63 +194,8 @@ def _antigravity_app_data_dir(settings: dict[str, Any]) -> Path:
     return Path.home() / ".gemini" / "antigravity-cli"
 
 
-def _antigravity_auth_ready(settings: dict[str, Any]) -> bool:
-    if str(settings.get("assume_authed") or "").strip().lower() in {"1", "true", "yes", "on"}:
-        return True
-    explicit = settings.get("token_path")
-    if explicit:
-        path = Path(str(explicit)).expanduser()
-        return path.exists() and path.stat().st_size > 0
-    base = _antigravity_app_data_dir(settings)
-    for name in ANTIGRAVITY_TOKEN_CANDIDATES:
-        path = base / name
-        if path.exists() and path.stat().st_size > 0:
-            return True
-    return False
-
-
-def _antigravity_identity(settings: dict[str, Any]) -> dict[str, Any]:
-    explicit = settings.get("token_path")
-    candidates = (
-        [Path(str(explicit)).expanduser()]
-        if explicit
-        else [_antigravity_app_data_dir(settings) / name for name in ANTIGRAVITY_TOKEN_CANDIDATES]
-    )
-    account_material = ""
-    for path in candidates:
-        try:
-            token = path.read_text(encoding="utf-8").strip()
-        except OSError:
-            continue
-        if not token:
-            continue
-        account_material = token
-        try:
-            payload = json.loads(token)
-        except json.JSONDecodeError:
-            payload = {}
-        if isinstance(payload, dict):
-            account_material = str(
-                payload.get("email")
-                or payload.get("account_id")
-                or payload.get("user_id")
-                or payload.get("sub")
-                or token
-            )
-            for value in payload.values():
-                if not isinstance(value, str):
-                    continue
-                claims = _jwt_claims(value)
-                account_material = str(
-                    claims.get("email") or claims.get("sub") or account_material
-                )
-                if account_material != token:
-                    break
-        else:
-            claims = _jwt_claims(token)
-            account_material = str(claims.get("email") or claims.get("sub") or token)
-        break
-    fingerprint = identity_fingerprint("antigravity", account_material)
+def _antigravity_identity(binary: str | None, settings: dict[str, Any]) -> dict[str, Any]:
+    fingerprint = antigravity_fingerprint(binary, settings)
     return {
         "state": "auth_ready" if fingerprint else "identity_unknown",
         "fingerprint": fingerprint,
@@ -557,6 +496,10 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
         identity: dict[str, Any] | None = None
         paths: dict[str, Any] = {}
         selected_model: str | None = None
+        model_ready = True
+        supported_models = [] if adapter == "antigravity" else list(
+            (provider_cfg.get("model_preference", {}) or {}).get("supported", []) or []
+        )
         host_layer = "File inbox"
         notes = "No configured automatic CLI delivery."
 
@@ -600,10 +543,18 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
             settings = provider_cfg.get("antigravity", {}) or {}
             binary = command_exists(settings.get("cli") or "agy", search_roots=search_roots)
             installed = bool(binary)
-            auth_ready = bool(binary and _antigravity_auth_ready(settings))
-            identity = _antigravity_identity(settings)
-            rotation = settings.get("model_rotation", {}) or {}
-            selected_model = str(rotation.get("primary") or settings.get("model") or "").strip() or None
+            identity = _antigravity_identity(binary, settings)
+            auth_ready = bool(identity["fingerprint"])
+            rotation = antigravity_rotation_config(settings)
+            selected_model = settings.get("model")
+            if rotation["enabled"]:
+                slot, selected_model, cooling = select_rotation_model(config, provider_key, rotation)
+                if binary and auth_ready:
+                    available = antigravity_models(binary, settings)
+                    supported_models = [m for m in (rotation["primary"], rotation["fallback"]) if m in available]
+                model_ready = not cooling and (
+                    slot != ROTATION_FALLBACK_SLOT or selected_model in supported_models
+                )
             app_data = _antigravity_app_data_dir(settings)
             paths = {
                 "binary": binary,
@@ -611,7 +562,7 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
                 "config_home": settings.get("config_home"),
             }
             host_layer = "Antigravity CLI"
-            notes = "Readiness requires agy plus the OAuth token in this lane's isolated app-data directory."
+            notes = "Requires a verified account from agy login --status in the worker environment."
 
         elif adapter == "pi" or mode == "pi":
             settings = provider_cfg.get("pi", {}) or {}
@@ -649,7 +600,7 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
                 else {}
             )
 
-        ready = bool(installed and auth_ready)
+        ready = bool(installed and auth_ready and model_ready)
         providers[provider_key] = {
             "installed": installed,
             "adapter": adapter,
@@ -660,9 +611,7 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
             "supports_defer_resume": adapter == "claude_cli" and installed,
             "auth_ready": auth_ready,
             "selected_model": selected_model,
-            "supported_models": list(
-                (provider_cfg.get("model_preference", {}) or {}).get("supported", []) or []
-            ),
+            "supported_models": supported_models,
             "verified": "verified" if ready else ("partial" if installed else "unavailable"),
             "paths": paths,
             "identity": identity,

@@ -3,9 +3,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from provider_credentials import antigravity_fingerprint, antigravity_models
 from adapters.base import BaseAdapter, DeliveryCapability, DeliveryRequest, DeliveryResult
 from adapters.file_inbox import FileInboxAdapter
 from common import (
+    ROTATION_FALLBACK_SLOT,
     agent_config_for,
     antigravity_rotation_config,
     apply_orchestrator_runtime_env,
@@ -27,13 +29,7 @@ from common import (
 # The Antigravity CLI ("agy") is the terminal-first surface for Antigravity agents.
 # It runs the same Cascade language-server the IDE uses, headlessly, and supports a
 # non-interactive single-shot mode: `agy --print [flags] "<prompt>"`.
-# Auth is a one-time interactive sign-in (`agy` with no args -> browser OAuth); on
-# SSH/headless hosts it persists a file-based token under the app-data dir.
 DEFAULT_CLI = "agy"
-DEFAULT_APP_DATA_DIR = Path.home() / ".gemini" / "antigravity-cli"
-# Candidate token filenames written after sign-in (file-based token storage). The
-# exact name is locked in after the first real sign-in; `token_path` overrides.
-TOKEN_CANDIDATES = ("antigravity-oauth-token", "auth.json", "credentials.json", "token.json", "oauth_creds.json")
 
 
 def _provider_for_agent(config: dict, agent_id: str) -> tuple[str, dict, dict]:
@@ -57,32 +53,6 @@ def _runtime_env(settings: dict, *, ensure_dirs: bool = False) -> dict[str, str]
 def _cli_path(config: dict, settings: dict) -> str | None:
     workspace_root = config_path(config, "status_file").parents[0]
     return command_exists(settings.get("cli") or DEFAULT_CLI, search_roots=[workspace_root])
-
-
-def _app_data_dir(settings: dict) -> Path:
-    explicit = settings.get("app_data_dir")
-    if explicit:
-        return Path(str(explicit)).expanduser()
-    config_home = settings.get("config_home")
-    if config_home:
-        # agy stores app data under $HOME/.gemini/antigravity-cli; config_home maps to HOME.
-        return Path(str(config_home)).expanduser() / ".gemini" / "antigravity-cli"
-    return DEFAULT_APP_DATA_DIR
-
-
-def _auth_ready(settings: dict) -> bool:
-    if to_bool(settings.get("assume_authed")):
-        return True
-    explicit = settings.get("token_path")
-    if explicit:
-        path = Path(str(explicit)).expanduser()
-        return path.exists() and path.stat().st_size > 0
-    base = _app_data_dir(settings)
-    for name in TOKEN_CANDIDATES:
-        path = base / name
-        if path.exists() and path.stat().st_size > 0:
-            return True
-    return False
 
 
 def _include_directories(config: dict, settings: dict, workspace_root: Path) -> list[str]:
@@ -145,20 +115,37 @@ class AntigravityAdapter(BaseAdapter):
     name = "antigravity"
 
     def capability(self, agent_id: str) -> DeliveryCapability:
+        return self._probe(agent_id)[0]
+
+    def _probe(self, agent_id: str) -> tuple[DeliveryCapability, str | None, str | None, str | None]:
+        """Bind the command to the CLI and rotation choice we actually checked."""
         provider_key, _, settings = _provider_for_agent(self.config, agent_id)
         cli = _cli_path(self.config, settings)
-        auth_ready = _auth_ready(settings)
-        supported = bool(cli and auth_ready)
-        if cli and auth_ready:
+        fingerprint = antigravity_fingerprint(cli, settings)
+        report = (self.provider_capabilities.get("providers") or {}).get(provider_key)
+        supported = bool(fingerprint)
+        if report is not None:
+            supported = (
+                supported
+                and report.get("auth_ready") is True
+                and (report.get("identity") or {}).get("fingerprint") == fingerprint
+            )
+        rotation = antigravity_rotation_config(settings)
+        slot = model = None
+        if supported and rotation["enabled"]:
+            slot, model, cooling = select_rotation_model(self.config, provider_key, rotation)
+            if cooling or (slot == ROTATION_FALLBACK_SLOT and model not in antigravity_models(cli, settings)):
+                supported = False
+        if supported:
             notes = f"Uses the verified Antigravity CLI `agy --print` (Cascade agent) for provider `{provider_key}`."
         elif cli:
             notes = (
-                f"Antigravity CLI `agy` is installed but provider `{provider_key}` is not signed in "
+                f"Antigravity CLI `agy` is installed but provider `{provider_key}` has no verified account or available model "
                 "(run `agy` once to sign in). Delivery falls back to inbox until then."
             )
         else:
             notes = "Antigravity CLI `agy` is not installed (curl -fsSL https://antigravity.google/cli/install.sh | bash)."
-        return DeliveryCapability(
+        capability = DeliveryCapability(
             adapter=self.name,
             supported=bool(cli),
             requires_manual_confirmation=not supported,
@@ -169,18 +156,14 @@ class AntigravityAdapter(BaseAdapter):
             host="Antigravity CLI" if cli else "Antigravity CLI + inbox fallback",
             notes=notes,
         )
+        return capability, cli, slot, model
 
     def deliver(self, request: DeliveryRequest) -> DeliveryResult:
-        capability = self.capability(request.agent_id)
-        if not capability.supported or not capability.can_auto_deliver:
+        capability, cli, rotation_slot, rotation_model = self._probe(request.agent_id)
+        if not cli or not capability.can_auto_deliver:
             return _fallback_to_inbox(self, request, capability.notes, hard_error=not capability.supported)
 
-        provider_key, provider, settings = _provider_for_agent(self.config, request.agent_id)
-        cli = _cli_path(self.config, settings)
-        if not cli:
-            note = "Antigravity CLI was available during capability probing but is no longer resolvable before dispatch."
-            return _fallback_to_inbox(self, request, note, hard_error=True)
-
+        provider_key, _, settings = _provider_for_agent(self.config, request.agent_id)
         command = [cli]
         # An unattended lane cannot answer a permission prompt, so auto-approval
         # stays on: without it the worker blocks forever on the first tool call.
@@ -207,19 +190,7 @@ class AntigravityAdapter(BaseAdapter):
         # uses. Primary ("") means the agy default (Gemini); the fallback is an
         # explicit model. Rotation owns model selection and overrides any
         # model_preference/model hint. See common.select_rotation_model.
-        rotation = antigravity_rotation_config(settings)
-        rotation_slot: str | None = None
-        rotation_model: str | None = None
-        if rotation["enabled"]:
-            rotation_slot, rotation_model, both_cooling = select_rotation_model(
-                self.config, provider_key, rotation
-            )
-            if both_cooling:
-                note = (
-                    "Antigravity model rotation: both the Gemini and fallback pools are "
-                    "cooling down; deferring to inbox until one frees."
-                )
-                return _fallback_to_inbox(self, request, note, hard_error=False)
+        if rotation_slot:
             model = str(rotation_model or "").strip()
         else:
             model = str(request.metadata.get("model_preference") or settings.get("model") or "").strip()
