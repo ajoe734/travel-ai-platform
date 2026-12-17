@@ -25,3 +25,12 @@ git archive e3f8dc384ac2b8828f3bbdf6f13f2555aeee2953 tests/full_v1/booking/test_
 ```
 
 #53 合併後由 Codex 在父卡工作樹 fetch 並確認 dev 含修正，核對 #51 head 與候選狀態，依失敗候選流程 merge origin/dev。重跑訂位、帳務、非 DB 回歸、validate_repository.py 及 git diff --check，普通推送新 SHA，交 Antigravity2 獨審及同版 CI。本輪未執行 PG、瀏覽器、正式事件、成員授權或真實供應商驗收，無交易或部署。
+
+## #53 合併後複驗（取代上方等待條件）
+
+[訂位 #53](https://github.com/ajoe734/travel-ai-platform/pull/53) 已合併至 dev `e32adaf9e07fd604cb931cffdc25837edbc50e88`。父卡可立即接回。請 Supervisor 更新 FV1-BILLING-DEV-2 並派 Codex 依上段步驟同步 #51，保留原失敗紀錄。本卡再次執行父卡 `ai-status.sh note` 仍遭跨卡限制拒絕，未變更父卡狀態。
+
+| 驗收項 | 依據與變更 | 重現與結果 | 命令與證據 | 限制 |
+| --- | --- | --- | --- | --- |
+| 解阻卡共用 CI | [#57](https://github.com/ajoe734/travel-ai-platform/pull/57) 舊候選 `df844853a4792f33f3a2380c59b739ba24116d10` 同樣缺少 store_approval | [validate](https://github.com/ajoe734/travel-ai-platform/actions/runs/50061120504/job/154331870507) 退出 1，538 通過、同六例失敗。合入 dev 後 `8c9d4a6375ab17df7cb5806a7b2764da6a8e8609` 訂位 29 通過、非 DB 553 通過及 307 警告，均無失敗或略過 | pytest 8.3.4，`python -m pytest tests/full_v1/booking -q --tb=line`、`python -m pytest tests --ignore=tests/db -q --tb=line`、`python3 scripts/validate_repository.py` 均退出 0 | 相對 dev 僅本文件。新候選另待獨審與 hosted CI |
+| 父卡接回依據 | #51 原候選與上述 dev 的 `git merge-tree --write-tree` 退出 0 | 上輪以合併樹 `05ef26a7f2662a85206e0f30aa6b3c7f3d5eced5` 暫存副本執行上方後兩條 pytest，專項 37、非 DB 561 通過，均退出 0。本輪核對樹 ID 一致 | 可將上述合併樹直接 git archive 至空目錄重跑 | #51 多含 8 個帳務測試。尚未推送父卡新候選，未在本機執行 DB 或外部驗收 |
