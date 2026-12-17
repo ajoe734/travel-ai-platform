@@ -224,6 +224,18 @@ def _can_transfer_case(session: dict[str, Any], case: dict[str, Any]) -> bool:
     return session["case_owner_revision"] == case["owner_revision"] and ai_owns_case(case)
 
 
+def _pending_transfer_id(conn: psycopg.Connection, tenant_id: str, session_id: str) -> UUID | None:
+    """呼叫端已鎖會話及案件。只讀未決操作，避免反向等待回執持有的轉接鎖。"""
+    rows = conn.execute(
+        """SELECT id FROM voice_transfer WHERE tenant_id=%s AND session_id=%s
+           AND status IN ('REQUESTED', 'RINGING') LIMIT 2""",
+        (tenant_id, session_id),
+    ).fetchall()
+    if len(rows) > 1:
+        raise RuntimeError("multiple unresolved voice transfers")
+    return rows[0][0] if rows else None
+
+
 def create_transfer_from_active(conn: psycopg.Connection, *, tenant_id: str, transfer_id: str, session_id: str, destination_ref: str) -> None:
     locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
     if locked is None or locked[0]["status"] != "ACTIVE":
@@ -231,12 +243,14 @@ def create_transfer_from_active(conn: psycopg.Connection, *, tenant_id: str, tra
     session, case = locked
     if not _can_transfer_case(session, case):
         raise RuntimeError("transfer requires current AI ownership")
+    if _pending_transfer_id(conn, tenant_id, session_id) is not None:
+        raise RuntimeError("voice transfer still unresolved")
     conn.execute("INSERT INTO voice_transfer (tenant_id,id,session_id,destination_ref,status) VALUES (%s,%s,%s,%s,'REQUESTED')", (tenant_id, transfer_id, session_id, destination_ref))
     conn.execute("UPDATE voice_session SET status='TRANSFERRING' WHERE tenant_id=%s AND id=%s", (tenant_id, session_id))
 
 
 def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id: str, status: str, provider_result_ref: str | None) -> dict[str, Any]:
-    current = conn.execute("SELECT session_id,status,provider_result_ref FROM voice_transfer WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, transfer_id)).fetchone()
+    current = conn.execute("SELECT session_id,status,provider_result_ref,id FROM voice_transfer WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, transfer_id)).fetchone()
     allowed = {"REQUESTED": {"RINGING", "FAILED"}, "RINGING": {"CONNECTED", "FAILED"}, "CONNECTED": set(), "FAILED": set()}
     if current is None:
         raise RuntimeError("voice transfer not found")
@@ -256,6 +270,8 @@ def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id
         return {**result, "provider_result_ref": current[2], "changed": False}
     if status not in allowed[current[1]] or session["status"] != "TRANSFERRING":
         raise RuntimeError("invalid transfer/session transition")
+    if _pending_transfer_id(conn, tenant_id, session["id"]) != current[3]:
+        raise RuntimeError("transfer is not current")
     # 響鈴識別不能充當終態回執，包含終態沒有提供回執的情況。
     row = conn.execute(
         """UPDATE voice_transfer SET status=%s, provider_result_ref=%s
@@ -337,6 +353,7 @@ def resume_with_challenge(conn: psycopg.Connection, *, tenant_id: str, session_i
             key,
         )
         return None
+    target = "TRANSFERRING" if _pending_transfer_id(conn, tenant_id, session_id) else "ACTIVE"
     consumed = conn.execute(
         """UPDATE voice_resume_challenge SET consumed_at=clock_timestamp()
            WHERE tenant_id=%s AND session_id=%s AND id=%s AND expires_at > clock_timestamp()
@@ -345,9 +362,9 @@ def resume_with_challenge(conn: psycopg.Connection, *, tenant_id: str, session_i
     if consumed is None:
         return None
     row = conn.execute(
-        f"""UPDATE voice_session SET status='ACTIVE'
+        f"""UPDATE voice_session SET status=%s
             WHERE tenant_id=%s AND id=%s AND status='DISCONNECTED'
-            RETURNING {', '.join(_SESSION)}""", (tenant_id, session_id),
+            RETURNING {', '.join(_SESSION)}""", (target, tenant_id, session_id),
     ).fetchone()
     if row is None:
         raise RuntimeError("voice session changed during resume")

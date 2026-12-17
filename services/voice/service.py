@@ -149,6 +149,7 @@ class VoiceService:
         return challenge_id
 
     def resume_session(self, conn: Any, *, tenant_id: str, session_id: str, challenge_id: str, proof: str) -> dict[str, Any] | None:
+        """續接原會話。若回傳 TRANSFERRING，沿用原轉接查核，不再要求轉接。"""
         try:
             with conn.transaction():
                 return voice_repository.resume_with_challenge(
