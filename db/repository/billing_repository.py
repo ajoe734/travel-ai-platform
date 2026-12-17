@@ -210,6 +210,20 @@ def record_settlement_entry(
         expected = (order_id, contract_version_id, attribution_kind, entry_kind, amount_minor_units, currency, currency_scale_ref)
         if not basis_matches or actual != expected:
             raise IdempotencyConflict("settlement business key was replayed with different content")
+
+    # Check both paths after replay conflicts, using the immutable contract snapshot.
+    if contract_version_id is not None:
+        occurrence = conn.execute(
+            """SELECT entry.occurred_at
+               FROM billing_contract_version AS c
+               CROSS JOIN (VALUES (%s::timestamptz)) AS entry(occurred_at)
+               WHERE c.tenant_id=%s AND c.id=%s AND c.effective_at <= entry.occurred_at""",
+            (occurred_at, tenant_id, contract_version_id),
+        ).fetchone()
+        if occurrence is None:
+            raise RepositoryError("settlement contract version not effective at occurrence time")
+        occurred_at = occurrence[0]
+    if existing is not None:
         return result
     row = conn.execute(
         f"""INSERT INTO settlement_entry
