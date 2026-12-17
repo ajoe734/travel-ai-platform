@@ -47,3 +47,9 @@ QuoteCatalog.matches_snapshot 先以原決策期限和當次時間重新執行 q
 | 撤回、錯帳號、金額、容量、版本、證據與期限 | 同檔 test_refresh_cannot_change_consent 在批准和派送各驗 12 種變動，均無外部寫入。原有到期瞬間、改版與新決策案例保留。 |
 | 重啟與 UNKNOWN | [test_unknown_cannot_be_unsent_or_replayed](../../../tests/full_v1/booking/test_quote_revision.py) 逾時後重建服務，拒絕重送，原鍵查核一次。以上 `python -m pytest -q tests/full_v1/booking` 119 通過，加入 tests/connector_contract_test.py 共 160 通過。`python -m pytest -q tests --ignore=tests/db` 854 通過，均退出 0、略過 0。 |
 | PostgreSQL 與外部邊界 | 本機 `python -m pytest -q tests/db/test_fulfillment_workflow.py` 退出 0，未設資料庫 URL，0 通過、19 略過。[隔離 PostgreSQL 16](https://github.com/ajoe734/travel-ai-platform/actions/runs/50087181805/job/154423339247) 正式 migration 及 fulfillment 工作流程 19 通過、0 略過。整體 `pytest tests/db -v` 退出 1，215 通過、1 失敗、0 略過。還原演練 scripts/full_v1_recovery.py 的 seed_synthetic_operations 仍用舊 session_id 等參數，基線產品碼亦失敗，另由 [PR #88](https://github.com/ajoe734/travel-ai-platform/pull/88) 處理。未操作真實供應商、授權、付款、通知或上線，原卡外部驗收保留。 |
+
+### PR #91 還原演練回歸
+
+[候選 ec8b3f50 的隔離工作](https://github.com/ajoe734/travel-ai-platform/actions/runs/50087525421/job/154424567200) 在 seed_synthetic_operations 發生 TypeError，退出 1，215 通過、1 失敗、0 略過。合入 #88 的 `d43d912` 後，scripts/full_v1_recovery.py 以 _booking_catalog 接入指定來源，移除接單舊參數。本卡未改動還原程式或訂位批准邏輯。
+
+合併版 `3f600944a97b7faebd84d130452ef1f61d1d384a` 執行 `python -m pytest -q tests/full_v1/booking tests/full_v1/ops/test_recovery_quote_contract.py tests/connector_contract_test.py`，167 通過、0 略過。前述本機 fulfillment 資料庫命令仍為 0 通過、19 略過，`python3 scripts/validate_repository.py` 通過，三項均退出 0。最終文件版的隔離資料庫與還原演練結果以 PR #91 同版 CI 及本卡 handoff 為準。
