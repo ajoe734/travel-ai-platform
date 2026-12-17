@@ -126,3 +126,51 @@ python3 scripts/full_v1_recovery.py
 
 - 本卡 `FV1-RECOVERY-DEV-2` 僅交付隔離資料庫備份還原與重啟查核順序演練（對應 `V1-AT-028`、`V1-AT-045`、`V1-AT-055`、`V1-AT-057` 的資料庫與模擬邊界基礎）。
 - 合併後由原卡 `FV1-RECOVERY`（待 `FV1-EXECUTION`、`FV1-DELIVERY`、`FV1-AFTERCARE`、`FV1-PUBLISH` 完成後）從 [scripts/full_v1_recovery.py](../../scripts/full_v1_recovery.py) 與 [docs/operations/full-v1-dev.md](./full-v1-dev.md) 接回完整產品流程、真實供應商測試環境查核與效能／維運演練驗收。
+
+---
+
+## FV1-RECOVERY-DEV-5：隔離 PostgreSQL 通知回執來源與重啟零重送還原測試
+
+本節對應開發子卡 `FV1-RECOVERY-DEV-5`（基線 `2519d4e7fcbbd255ce839b14c6a5273a75344c65`，包含 `#154` `d725b00` 與 `#148` `7cdac3d`），在不改動原卡 `FV1-RECOVERY`、既有四領域演練腳本 [scripts/full_v1_recovery.py](../../scripts/full_v1_recovery.py) 或既有 `send_notification` 契約的前提下，新增獨立的通知回執來源與重啟零重送隔離還原測試 [tests/db/full_v1_recovery/test_notification_receipt_restore.py](../../tests/db/full_v1_recovery/test_notification_receipt_restore.py)，並將可共用之隔離庫與標記初始化抽至 [tests/db/full_v1_recovery/test_restore_rehearsal.py](../../tests/db/full_v1_recovery/test_restore_rehearsal.py)（`isolated_recovery_sandbox`、`mark_db`、`mark_recovery_pair`）。
+
+> [!IMPORTANT]
+> 新測試已移除「以 mock `lookup_delivery` 成功直接推定通知送達」的做法：還原後僅透過正式 [services/delivery/receipt_replay.py](../../services/delivery/receipt_replay.py) 的 `replay_notification` 依 `outbox_event`（`RESULT`／`DISPATCH`）、`execution_attempt`、`execution_task` 與 `inbox_event` 重建狀態；不複製投影器，且不取代原卡 `FV1-RECOVERY` 的完整產品接續與真實外部環境驗收。
+
+### 隔離機制、控制變因對照與執行指標
+
+1. **隔離環境與網路封鎖**：
+   - 沿用 `FV1_RECOVERY_ISOLATED_CONFIRMED=yes`、`FV1_PROVIDER_MODE=offline`、隨機命名的可拋棄空庫（`fv1_rec_src_*`／`fv1_rec_dst_*`）、資料庫 `COMMENT ON DATABASE` 標記（`SOURCE_MARKER`／`TARGET_MARKER`）、非管理員 `app_role` 與雙子程序 `sys.addaudithook(offline)`（在 `seed_source` 與 `verify_target` 子程序內皆驗證 `socket.getaddrinfo`、`socket.connect`、`socket.sendto` 會觸發 `StartupError`）。
+   - 來源子程序以 [db/migrate.py](../../db/migrate.py) 執行 `0001`–`0014` 遷移後退出，由主程序執行 `pg_dump --format=custom --no-owner` 與 `pg_restore --exit-on-error --single-transaction --no-owner` 至目標空庫，再啟動獨立 `verify_target` 子程序連線目標庫驗證還原快照並執行首次查核與兩次跨連線重播（`replay_1`、`replay_2`）。
+2. **十組控制變因對照（`tenant_a`）與雙租戶隔離（`tenant_b`）**：
+   - 正式任務以 `request_snapshot` 含 `notification_id`、`kind='ACTION'`、`operation='notification.send'`、`business_key=f"notification.send:{notification_id}"` 與同雜湊的 `DISPATCH` 嘗試建立，並透過 [services/delivery/notification_events.py](../../services/delivery/notification_events.py)（`append_notification_result`、`append_notification_dispatch`）寫入正式 outbox；僅於模擬歷史異常派送（`mismatched_attempt_hash`、`non_action_task_kind`）改以 `outbox_inbox_repository.append_outbox_event` 還原舊資料，以對應 `#154` 守衛。
+   - | 情境名稱 | 單一控制變因 | 還原後 `replay_notification` 預期結果 | 任務狀態與完成證據 |
+   |---|---|---|---|
+   | `delivered_match` | 基準組：同租戶、同嘗試、來源三欄完全吻合、`DELIVERED` | `status=DELIVERED`、`requirement_met=True`、`applied_receipts=(receipt_id,)`、`resend=NONE` | 首次轉 `DONE` 並寫入 1 筆 `NOTIFICATION_DELIVERY_CONFIRMATION`；重播兩次不重寫 |
+   | `wrong_source_account` | 僅變更 `inbox_event.connector_account_id` 為 `ACCOUNT_B` | `status=UNKNOWN`、`requirement_met=False`、`unlinked=(receipt_id,)` | 維持 `UNKNOWN`、0 筆完成證據 |
+   | `wrong_source_environment` | 僅變更 `inbox_event.environment` 為 `SANDBOX` | `status=UNKNOWN`、`requirement_met=False`、`unlinked=(receipt_id,)` | 維持 `UNKNOWN`、0 筆完成證據 |
+   | `wrong_source_producer` | 僅變更 `inbox_event.producer` 為 `sms-gateway-b` | `status=UNKNOWN`、`requirement_met=False`、`unlinked=(receipt_id,)` | 維持 `UNKNOWN`、0 筆完成證據 |
+   | `wrong_attempt` | 僅變更 `raw_payload.attempt_id` 為另一 UUID | `status=UNKNOWN`、`requirement_met=False`、`unlinked=(receipt_id,)` | 維持 `UNKNOWN`、0 筆完成證據 |
+   | `accepted_only` | 僅變更 `raw_payload.receipt_kind` 為 `ACCEPTED` | `status=ACCEPTED`、`requirement_met=False`、`resend=WAIT` | 維持 `UNKNOWN`、0 筆完成證據 |
+   | `cross_tenant_receipt` | 同 `notification_id`/`attempt_id` 送達回執寫入 `tenant_b`，及 `tenant_a` 自報 `tenant_id=tenant_b` | `tenant_a` 不見 `tenant_b` 回執、自報列進 `unlinked`；`tenant_b` 重播拋 `missing original result` | 維持 `UNKNOWN`、0 筆完成證據 |
+   | `missing_dispatch_outbox` | 僅省略 `DISPATCH` outbox（保留任務與 `DISPATCH` 嘗試） | 拋 `ValueError("lacks dispatch outbox")` | 維持 `UNKNOWN`、0 筆完成證據 |
+   | `mismatched_attempt_hash` | 僅將 `execution_attempt.request_hash` 改為不相符雜湊（`#154`） | 拋 `ValueError("persisted notification attempt")` | 維持 `UNKNOWN`、0 筆完成證據 |
+   | `non_action_task_kind` | 僅將 `execution_task.kind` 改為 `GROUP`（`#154`） | 拋 `ValueError("persisted notification attempt")` | 維持 `UNKNOWN`、0 筆完成證據 |
+   - `tenant_b` 另設控制組通知任務，確認還原與 `tenant_a` 兩次重播後 `tenant_b` 全表筆數與識別完全不變；來源庫亦全程保持全部任務為 `UNKNOWN` 與 0 筆完成證據。
+3. **記錄欄位與限制**：
+   - 測試執行結束後於去識別化 JSON 輸出記錄 `processes`（`seed`/`verify` PID）、`dump`（`bytes`/`sha256`/`elapsed_ms`）、`restore`（`elapsed_ms`）、`seed_elapsed_ms`、`verify_elapsed_ms`（含 `restart_first_check`、`replay_1`、`replay_2` 分段耗時）、`pre_backup_writes`（11）、`write_counts`（`post_restore_external_writes=0`、`replay_1_db_deltas=0`、`replay_2_db_deltas=0`）、各階段 9 張表筆數快照與 10 組情境結果。
+   - **限制**：`pg_dump`/`pg_restore` 實跑、跨程序 PG 交易與 `replay_notification` 還原驗證須於具 PostgreSQL 16 與 `ENG02_ADMIN_DATABASE_URL` 的 hosted CI `db-repository-tests` 執行；本機沙盒無 PostgreSQL 伺服端、無 `pg_dump`/`pg_restore` 用戶端且受限不得啟動 Docker Compose，本機僅實跑離線單元與既有非 DB 回歸，不以離線檢查代替資料庫與外部渠道驗收。
+
+### 驗收與證據對照表（AI Collaboration Guide §0.7）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+|---|---|---|---|---|
+| 1. 使用隔離合成來源庫與目標庫實跑 `pg_dump` 及 `pg_restore` 並核對還原筆數與操作識別 | `tests/db/full_v1_recovery/test_restore_rehearsal.py`（`isolated_recovery_sandbox`、`mark_db`、`mark_recovery_pair`）；`tests/db/full_v1_recovery/test_notification_receipt_restore.py`（`_seed_source_worker`、`_verify_target_worker`、`_snapshot_notification_state`、`test_isolated_pg_restore_notification_receipt_source_and_zero_resend`） | 本卡新增獨立通知還原測試並抽取共用隔離庫初始化 → 以跨程序雙庫標記、`0001`–`0014` 遷移、`pg_dump --format=custom` 與 `pg_restore --single-transaction` 核對 9 張表筆數及 `execution_task`/`execution_attempt`/`outbox_event`/`inbox_event`/`completion_evidence` 操作識別 | 本機 `/tmp/v/bin/python -m pytest tests/db/full_v1_recovery/ -v -rs`（exit 0，36 passed, 6 skipped）；`python3 -m py_compile tests/db/full_v1_recovery/test_restore_rehearsal.py tests/db/full_v1_recovery/test_notification_receipt_restore.py`（exit 0） | 本 VM 無 PostgreSQL 16 與 `pg_dump`/`pg_restore`（未設 `ENG02_ADMIN_DATABASE_URL`），`test_isolated_pg_restore_notification_receipt_source_and_zero_resend` 本地略過（skip），待同版候選於 hosted CI `db-repository-tests` 實跑產出實測筆數與耗時 |
+| 2. 正式 `replay_notification` 在還原及重新連線後只認列同租戶同嘗試且來源吻合的送達回執 | `services/delivery/receipt_replay.py`（`replay_notification`、`_verify_dispatch_attempts`）；`tests/db/full_v1_recovery/test_notification_receipt_restore.py`（`_seed_case`、`_reconcile_restored_notification`、`_assert_scenario_outcomes`） | 移除以 mock `lookup_delivery` 推定送達的邏輯 → 還原後僅經 `replay_notification` 與 `_delivery_evidence_candidate` 核對，驗證同租戶、同嘗試且 `connector_account_id`/`environment`/`producer` 吻合的 `DELIVERED` 才寫入 `NOTIFICATION_DELIVERY_CONFIRMATION` | 離線單元驗證 `_delivery_evidence_candidate`（`test_delivery_evidence_candidate_requires_verified_delivered_state`）與 worker 隔離守衛（`test_worker_rejects_unsafe_env_and_enforces_offline_hook`）於 `pytest tests/db/full_v1_recovery/ -v -rs` 通過（exit 0） | 含 `pg_restore` 後跨連線實庫查詢待 hosted CI `db-repository-tests` 實跑 |
+| 3. 缺少派送關聯或來源不符及只有 `ACCEPTED` 時不得認列送達或生成送達完成證據 | `tests/db/full_v1_recovery/test_notification_receipt_restore.py`（`wrong_source_account`、`wrong_source_environment`、`wrong_source_producer`、`wrong_attempt`、`accepted_only`、`cross_tenant_receipt`、`missing_dispatch_outbox`、`mismatched_attempt_hash`、`non_action_task_kind`；`_delivery_evidence_candidate`） | 離線測試直接以正式 `project_notification` 產出之 `UNKNOWN`/`ACCEPTED`/`FAILED` 狀態驗證 `_delivery_evidence_candidate` 一律回傳 `None`；實庫整合則逐一比對 9 組反例均維持 `UNKNOWN` 且 `completion_evidence` 為 0 | `test_delivery_evidence_candidate_requires_verified_delivered_state` 本地通過；`test_isolated_pg_restore_notification_receipt_source_and_zero_resend` 待 hosted CI 實跑 | 實庫 RLS 跨租戶與 `#154` 反例整合執行待 hosted CI `db-repository-tests`；未測真實 webhook 驗簽 |
+| 4. 重播兩次不新增派送或外部寫入且保留原 business operation key | `tests/db/full_v1_recovery/test_notification_receipt_restore.py`（`_verify_target_worker` `replay_1`/`replay_2`、`_forbid_external_call`、`claim_new_task_for_dispatch`/`acquire_lease`/`append_notification_dispatch` 防重送反例） | 於兩次跨新連線重播前後比對全表快照、確認 `post_restore_external_writes=0`、`replay_1_db_deltas=0`、`replay_2_db_deltas=0`、保留原 `(operation, business_key, request_hash, notification_id)` 與單一 `DISPATCH` 嘗試 | 同上（本地靜態檢查與離線驗證通過；PG 雙重播案例本地 skip） | 實庫雙重播零寫入與 `tenant_b` 不變驗證待 hosted CI `db-repository-tests` |
+| 5. 保留原四領域復原回歸並分列實跑與略過及外部未驗項目 | `tests/db/full_v1_recovery/test_restore_rehearsal.py`、`tests/db/full_v1_recovery/test_restore_alert_identity.py`、`tests/db/full_v1_recovery/test_affected_operations.py`、`docs/operations/full-v1-recovery.md` | 抽離 `isolated_recovery_sandbox` 後維持原 21 項離線與 2 項 PG 演練測試結構不變 → 本地回歸全部通過且未觸及非本卡範圍 | 本機實跑：`pytest tests/db/full_v1_recovery/ -v -rs`（36 passed, 6 skipped, exit 0）、`pytest tests --ignore=tests/db -q`（exit 0）、`python3 scripts/validate_repository.py`（exit 0）、`python3 scripts/check_secret_hygiene.py`（exit 0）、`python3 scripts/eng09_preflight.py --env-file .env.example --example`（exit 0）、`git diff --check`（exit 0） | 本地略過 6 項 PG 測試（`test_affected_operations.py` 3 項、`test_restore_rehearsal.py` 2 項、`test_notification_receipt_restore.py` 1 項），待同版 hosted CI `db-repository-tests`；真實簡訊通道、供應商 API、正式部署與原母卡 `FV1-RECOVERY` 整體接續尚未執行 |
+
+### FV1-RECOVERY-DEV-5 原卡接回位置
+
+- 本卡僅交付通知回執來源核對與重啟零重送的隔離 PostgreSQL 還原驗證測試及營運驗證紀錄，未改動 [scripts/full_v1_recovery.py](../../scripts/full_v1_recovery.py) 的既有四領域演練或原卡 `FV1-RECOVERY` 狀態。
+- 待原母卡 `FV1-RECOVERY` 整合 `FV1-DELIVERY` 正式通知派送接線（將 `notification_id`、`RESULT`/`DISPATCH` outbox 寫入與 `replay_notification` 查核接入產品服務流程）時，可從 [tests/db/full_v1_recovery/test_notification_receipt_restore.py](../../tests/db/full_v1_recovery/test_notification_receipt_restore.py) 的 `_reconcile_restored_notification` 與對照矩陣接回完整產品流程與真實渠道測試環境驗收。
