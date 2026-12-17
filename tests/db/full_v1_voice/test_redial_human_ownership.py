@@ -5,7 +5,7 @@ from uuid import uuid4
 import pytest
 
 from db.repository import case_repository, db, voice_repository
-from services.voice.errors import VoiceSessionNotFound, VoiceStateConflict
+from services.voice.errors import TransferDestinationRejected, VoiceSessionNotFound, VoiceStateConflict
 from services.voice.service import VoiceService
 
 
@@ -125,14 +125,23 @@ def test_redial_transfer_and_tenant_boundary(conn, tenant_a, tenant_b, redial):
             voice.create_playback(conn, **foreign, demand_revision=1)
         with pytest.raises(VoiceSessionNotFound):
             voice.query_progress(conn, **foreign, demand_revision=1, query_id="q", event="STARTED")
+        with pytest.raises(VoiceSessionNotFound):
+            voice.request_transfer(conn, **foreign, destination_ref="desk")
     with db.tenant_transaction(conn, tenant_a):
-        transfer = voice.request_transfer(conn, **scope, destination_ref="desk")
-        key = dict(tenant_id=tenant_a, transfer_id=transfer)
-        voice.apply_transfer_result(conn, **key, status="RINGING", provider_result_ref="ring")
-        receipt = dict(status="CONNECTED", provider_result_ref="answered")
-        assert voice.apply_transfer_result(conn, **key, **receipt) == receipt
+        session = voice_repository.get_session(conn, **scope)
+        revision = session["case_owner_revision"]
+        assert session["status"] == "ACTIVE"
+        with pytest.raises(TransferDestinationRejected):
+            voice.request_transfer(conn, **scope, destination_ref="desk")
     with db.tenant_transaction(conn, tenant_a):
-        assert case_repository.get_case(conn, **case)["current_owner"]["actor_id"] == "transfer:" + transfer
+        owner = case_repository.get_case(conn, **case)
+        assert owner["current_owner"] == {"actor_kind": "HUMAN_MERCHANT", "actor_id": "desk"}
+        assert owner["owner_revision"] == revision
+        assert voice_repository.get_session(conn, **scope)["status"] == "ACTIVE"
+        assert conn.execute(
+            "SELECT id FROM voice_transfer WHERE tenant_id=%s AND session_id=%s",
+            (tenant_a, scope["session_id"]),
+        ).fetchall() == []
         assert snapshot(conn, scope) == ([], [])
 
 
