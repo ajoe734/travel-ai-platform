@@ -26,10 +26,10 @@ def schema(install, admin_database_url):
             admin.execute((folder / filename).read_text())
 
 
-def publish(ctx, store, service, predicate, value, kind):
+def publish(ctx, store, service, predicate, value, kind, *, external_ref):
     key = str(uuid4())
     now = datetime.now(timezone.utc)
-    src = dict(seed.source(store), purpose="guest_terms", external_ref=service,
+    src = dict(seed.source(store), purpose="guest_terms", external_ref=external_ref,
                observed_at=(now - timedelta(seconds=5)).isoformat())
     fact = Fact(service, "OTA", predicate, value, value, now-timedelta(days=1), now+timedelta(days=1))
     record(ctx, src, source_id=key, expected_revision=0, fragment_ref="line:1",
@@ -45,10 +45,12 @@ def test_document_only_and_supplier_references(stores):
     with session.command(north) as ctx:
         assert service.resume(ctx, "OTA")["state"] == "EMPTY"
         service.change(ctx, "OTA", 0, "START", services=["lodging"], work=["faq", "room_availability"])
-        web = publish(ctx, a, "same", "description", "近車站", "WEB")
-        publish(ctx, a, "same", "breakfast", "含早", "DOCUMENT")
+        web = publish(ctx, a, "same", "description", "近車站", "WEB", external_ref="same")
+        publish(ctx, a, "same", "breakfast", "含早", "DOCUMENT", external_ref="breakfast-policy")
         view = service.resume(ctx, "OTA")
         assert not view["missing"] and {r["value"] for r in view["answers"]} == {"近車站", "含早"}
+        assert {(r["service"], r["sources"][0]["external_ref"]) for r in view["answers"]} == {
+            ("same", "same"), ("same", "breakfast-policy")}
         assert "NO_SOURCE" in view["operations"]["availability.read"]["gaps"]
         for rev in range(1, 5):
             service.change(ctx, "OTA", rev, "ADVANCE")
@@ -66,7 +68,7 @@ def test_document_only_and_supplier_references(stores):
         assert service.resume(ctx, "OTA")["revision"] == 0
         service.change(ctx, "OTA", 0, "START", services=["agency"], work=["fulfillment"])
         for name, provider in (("same", "甲"), ("tour-2", "乙")):
-            publish(ctx, b, name, "fulfiller", provider, "TABLE")
+            publish(ctx, b, name, "fulfiller", provider, "TABLE", external_ref=name)
         view = service.resume(ctx, "OTA")
         assert not view["missing"]
         assert {(r["sources"][0]["external_ref"], r["value"]) for r in view["answers"]} == {
