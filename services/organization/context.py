@@ -11,9 +11,18 @@ from .effective_scope import Principal, Resource, ResourceKind, Scope, resolve_r
 
 @dataclass(frozen=True)
 class ExecutionContext:
-    conn: object
+    _connection: object
     scope: Scope
     role: str
+
+    @property
+    def conn(self):
+        if self._connection is None:
+            raise PermissionError("交易已結束")
+        if not self._connection.execute("""SELECT 1 FROM store_membership WHERE tenant_id=%s
+            AND actor_id=%s AND store_role=%s""", (self.tenant, self.actor, self.role)).fetchone():
+            raise PermissionError("據點或身分已失效")
+        return self._connection
 
     @property
     def tenant(self):
@@ -88,7 +97,11 @@ class StoreSession:
         with self._store(expected.principal.tenant_id) as membership:
             if self._selected != (expected, membership):
                 raise PermissionError("成員授權已變更")
-            yield ExecutionContext(self.conn, expected, membership[0])
+            ctx = ExecutionContext(self.conn, expected, membership[0])
+            try:
+                yield ctx
+            finally:
+                object.__setattr__(ctx, "_connection", None)
 
     def overview(self, locations):
         """只合看工作數，不將多店範圍交給寫入路徑。"""

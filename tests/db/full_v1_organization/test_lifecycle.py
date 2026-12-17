@@ -205,3 +205,40 @@ def test_controlled_support(stores, conn):
     with manager.command(scope):
         assert [r[0] for r in conn.execute("SELECT action FROM scope_event WHERE subject=%s ORDER BY seq",
                                           (ticket["approval_id"],))] == ["AUTHORIZE", "ENTER", "INSPECT", "EXIT"]
+
+
+def test_expired_context_cannot_reuse_active_connection(stores):
+    manager, a, b, _ = stores
+    with manager.command(manager.switch(a["store"])) as stale:
+        assert stale.bind(ResourceKind.QUERY, a["case"])
+    with manager.command(manager.switch(b["store"])):
+        with pytest.raises(PermissionError):
+            stale.bind(ResourceKind.QUERY, b["case"])
+
+
+def test_deadlines(stores, conn):
+    from services.data_governance import access as data
+    from services.organization.support import support_action
+
+    manager, a, _, login = stores
+    scope = manager.switch(a["store"])
+    with manager.command(scope) as ctx:
+        ticket = issue_ticket(ctx, a, login, str(uuid4()), seconds=1)
+        now = datetime.now(timezone.utc)
+        data.consent(ctx, a["version"], "QUOTE", revision=1, evidence_ref="同意:2",
+                     allowed_until=now + timedelta(seconds=1), retain_until=now + timedelta(seconds=1),
+                     retention_basis="LEGAL", allow_derivation=True)
+        assert data.access(ctx, a["version"], "QUOTE", use="DERIVE")
+        with pytest.raises(PermissionError):
+            data.access(ctx, a["version"], "QUOTE", use="EXPORT")
+    support_action(conn, **ticket, action="ENTER")
+    with conn.transaction():
+        conn.execute("SELECT pg_sleep(1.05)")
+    with pytest.raises(PermissionError):
+        support_action(conn, **ticket, action="INSPECT")
+    support_action(conn, **ticket, action="EXIT")
+    with manager.command(scope) as ctx:
+        with pytest.raises(PermissionError):
+            data.access(ctx, a["version"], "QUOTE")
+        with pytest.raises(PermissionError):
+            data.evidence(ctx, a["version"], revision=1, basis="LEGAL")

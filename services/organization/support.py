@@ -18,7 +18,13 @@ def authorize_support(ctx, approval_id):
     record = approvals.get_approval_record(ctx.conn, **args)
     decision = approvals.get_decision_request(ctx.conn, tenant_id=ctx.tenant, decision_id=record["decision_id"])
     p = record["approved_payload"]
-    if (decision["decision_type"] != "SUPPORT_ACCESS" or decision["display_payload"] != p
+    verified = ctx.conn.execute("""SELECT 1 FROM idempotency_key_record
+        WHERE tenant_id=%s AND actor_id=%s AND operation='authorization.verified'
+        AND idempotency_key=%s AND request_hash=%s AND response_snapshot->>'id'=%s""",
+        (ctx.tenant, decision["id"], str(decision["revision"]), record["payload_hash"], str(approval_id))).fetchone()
+    if (not verified or record["policy_version"] != "support-v1" or not record["expires_at"]
+            or p.get("data_purpose") != "CONNECTION_DIAGNOSTICS"
+            or decision["decision_type"] != "SUPPORT_ACCESS" or decision["display_payload"] != p
             or record["payload_hash"] != payload_hash(p) or decision["payload_hash"] != record["payload_hash"]
             or record["approved_by"] != {"actor_kind": "EMPLOYEE", "actor_id": ctx.actor}
             or p.get("tenant_id") != ctx.tenant or p.get("purpose") != "CONNECTION_DIAGNOSTICS"

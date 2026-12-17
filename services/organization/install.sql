@@ -108,6 +108,17 @@ BEGIN
         SELECT FROM approval_record a JOIN decision_request d ON d.tenant_id=a.tenant_id
             AND d.id=a.decision_id AND d.revision=a.reviewed_revision
         WHERE a.tenant_id=store AND a.id=ticket AND d.status='APPROVED'
+          AND d.decision_type='SUPPORT_ACCESS' AND a.policy_version='support-v1'
+          AND EXISTS (SELECT FROM store_membership m WHERE m.tenant_id=store
+                      AND m.actor_id=(a.approved_by->>'actor_id')::uuid AND m.store_role='MANAGER'
+                      AND m.granted_at<=a.approved_at AND m.revoked_at IS NULL
+                      AND (m.expires_at IS NULL OR m.expires_at>clock_timestamp()))
+          AND a.expires_at>clock_timestamp() AND d.expires_at>clock_timestamp()
+          AND a.approved_payload->'subject'->>'actor_id'=actor::text
+          AND a.approved_payload->'target_id'->>'id'=entry.account_id::text
+          AND a.scope_manifest->0->>'account'=session_user::text
+          AND a.approved_payload->>'operation'='support.inspect'
+          AND a.approved_payload->>'purpose'='CONNECTION_DIAGNOSTICS'
           AND NOT EXISTS (SELECT FROM decision_request n WHERE n.tenant_id=store AND n.id=d.id
                           AND n.revision>d.revision)
           AND NOT EXISTS (SELECT FROM approval_revocation r WHERE r.tenant_id=store
