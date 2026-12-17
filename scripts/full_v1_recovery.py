@@ -1431,6 +1431,26 @@ def _prepare_source(config: dict[str, dict[str, str]]):
                         external_reference="control-ref", reconciliation_token="control-token",
                     )
 
+                # 僅用來源建立時的識別與排程，核對資料不寫入演練報告。
+                due = datetime.fromisoformat(T_RECONCILE_DUE)
+                deadline = datetime.fromisoformat(T_DEADLINE)
+                booking = booking_res["task"]
+                state["expected_alerts"] = {
+                    tenant_a: {
+                        "tasks": {
+                            state["booking"]["task_id"]: ("UNKNOWN", approved["task"]["deadline"], booking["next_run_at"]),
+                            state["refund"]["unknown_task_id"]: ("UNKNOWN", deadline, due),
+                            state["refund"]["pending_task_id"]: ("WAITING", deadline, due),
+                            state["notification"]["task_id"]: ("UNKNOWN", deadline, due),
+                        },
+                        "publications": {
+                            state["publication"]["unknown_pub_id"]: "UNKNOWN",
+                            state["publication"]["pending_pub_id"]: "PENDING",
+                        },
+                    },
+                    tenant_b: {"tasks": {}, "publications": {b_pub["id"]: "PENDING"}},
+                }
+
             return {
                 "tenants": 2,
                 "pre_backup_mock_writes": recorder.count(phase="pre_backup", kind="WRITE"),
@@ -1450,6 +1470,17 @@ def _prepare_source(config: dict[str, dict[str, str]]):
     # 僅跨程序傳遞演練核對資料及模擬供應商帳本。連線、服務與鎖隨來源程序結束。
     return (os.getpid(), steps, state, recorder, booking_mock._store, booking_mock._booked,
             ota_mock._store, ota_mock._backend, refund_mock, notifier_mock)
+
+
+def _verify_restore_alerts(conn, tenant_id, stale_before, expected):
+    from db.repository import ops_repository
+
+    alerts = ops_repository.operational_alerts(
+        conn, tenant_id=tenant_id, now=T_RESTART, stale_before=stale_before,
+    )
+    require(len(alerts["overdue_reconciliation"]) == len(expected["tasks"]), "待核對告警筆數不符")
+    require(len(alerts["stuck_publications"]) == len(expected["publications"]), "未決發布告警筆數不符")
+    return alerts
 
 
 def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
@@ -1577,11 +1608,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                     ) == [],
                     "租戶 A 不得查見租戶 B 操作",
                 )
-                alerts = ops_repository.operational_alerts(
-                    conn, tenant_id=tenant_a, now=T_RESTART, stale_before=stale_before,
-                )
-                require(len(alerts["overdue_reconciliation"]) == 4, f"待核對告警筆數應為 4: {alerts['overdue_reconciliation']}")
-                require(len(alerts["stuck_publications"]) == 2, f"未決發布告警筆數應為 2: {alerts['stuck_publications']}")
+                alerts = _verify_restore_alerts(conn, tenant_a, stale_before, state["expected_alerts"][tenant_a])
             with db.tenant_transaction(conn, tenant_b):
                 require(
                     ops_repository.affected_operations(
@@ -1590,17 +1617,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                     ) == [],
                     "租戶 B 不得查見租戶 A 操作",
                 )
-                alerts_b = ops_repository.operational_alerts(
-                    conn, tenant_id=tenant_b, now=T_RESTART, stale_before=stale_before,
-                )
-                require(
-                    len(alerts_b["overdue_reconciliation"]) == 0,
-                    f"租戶 B 待核對告警筆數應為 0: {alerts_b['overdue_reconciliation']}",
-                )
-                require(
-                    len(alerts_b["stuck_publications"]) == 1,
-                    f"租戶 B 未決發布告警筆數應為 1: {alerts_b['stuck_publications']}",
-                )
+                _verify_restore_alerts(conn, tenant_b, stale_before, state["expected_alerts"][tenant_b])
         return {
             "affected_refund_rows": len(affected),
             "overdue_reconciliation": len(alerts["overdue_reconciliation"]),
