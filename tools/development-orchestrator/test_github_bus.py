@@ -84,7 +84,7 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
     def view_argv(self):
         return [
             "pr", "view", str(self.number), "--repo", self.REPO, "--json",
-            "url,state,isDraft,headRefName,headRefOid,mergeStateStatus,mergeCommit,statusCheckRollup",
+            "url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,statusCheckRollup",
         ]
 
     def ready_argv(self):
@@ -947,7 +947,7 @@ class GitHubBusCommandTests(unittest.TestCase):
 
         self.assertTrue(first)
         self.assertFalse(second)
-        run_gh.assert_called_once_with(["pr", "merge", "12", "--repo", "ajoe734/pantheon", "--auto", "--squash"])
+        run_gh.assert_called_once_with(["pr", "merge", "12", "--repo", "ajoe734/pantheon", "--auto", "--squash", "--match-head-commit", "abc123"])
 
 
 class GitHubBusProcessTests(unittest.TestCase):
