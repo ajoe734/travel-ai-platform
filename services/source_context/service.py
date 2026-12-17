@@ -48,6 +48,7 @@ def lookup(ctx, question, *, derive=False):
     if not isinstance(question, Question) or type(derive) is not bool:
         raise ValueError("查詢格式不符")
     if question.case_id:
+        ctx.require("OPERATOR", "MANAGER")
         ctx.bind(ResourceKind.QUERY, question.case_id)
     if question.predicate not in STATIC:
         return resolve(ctx.tenant, question, ())

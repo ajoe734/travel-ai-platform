@@ -27,7 +27,7 @@ CREATE POLICY register_fact ON context_fact FOR INSERT TO app_role WITH CHECK (
 CREATE POLICY read_fact ON context_fact FOR SELECT TO app_role USING (
     EXISTS (SELECT FROM source_version v
             WHERE (v.tenant_id,v.id,v.revision)=(context_fact.tenant_id,context_fact.source_id,context_fact.revision)
-              AND (v.purpose='guest_terms' OR EXISTS (
+              AND ((v.purpose='guest_terms' AND context_fact.case_id IS NULL) OR EXISTS (
                    SELECT FROM store_membership m WHERE m.tenant_id=v.tenant_id
                    AND m.store_role IN ('MANAGER','OPERATOR')))
               AND v.confirmed AND v.usage='ACTIVE' AND v.observed_at<=statement_timestamp()
