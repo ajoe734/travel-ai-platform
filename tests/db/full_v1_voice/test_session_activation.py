@@ -35,5 +35,6 @@ def test_start_only_connecting(conn, tenant_a, call, state):
             voice.close_session(conn, **scope)
     with db.tenant_transaction(conn, tenant_a):
         with pytest.raises(VoiceStateConflict):
-            voice.start_session(conn, **scope)
+            result = voice.start_session(conn, **scope)
+            pytest.fail(f"unexpected {state} -> {result['status']}")
         assert voice_repository.get_session(conn, **scope)["status"] == state

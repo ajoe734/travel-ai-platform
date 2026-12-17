@@ -40,17 +40,31 @@ def get_session(conn: psycopg.Connection, *, tenant_id: str, session_id: str) ->
     return row_as_dict(_SESSION, row) if row else None
 
 
-def set_session_status(conn: psycopg.Connection, *, tenant_id: str, session_id: str, status: str) -> dict[str, Any]:
-    current = conn.execute(f"SELECT {', '.join(_SESSION)} FROM voice_session WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_id)).fetchone()
-    if current is None:
+_SESSION_COMMANDS = {
+    "start": ({"CONNECTING"}, "ACTIVE"),
+    "disconnect": ({"ACTIVE", "TRANSFERRING"}, "DISCONNECTED"),
+    "close": ({"CONNECTING", "ACTIVE", "TRANSFERRING", "DISCONNECTED"}, "CLOSED"),
+}
+
+
+def apply_session_command(conn: psycopg.Connection, *, tenant_id: str, session_id: str,
+                          command: str) -> dict[str, Any]:
+    if command not in _SESSION_COMMANDS:
+        raise RuntimeError("invalid voice session command")
+    sources, target = _SESSION_COMMANDS[command]
+    locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
+    if locked is None:
         raise LookupError("voice session not found")
-    current_status = current[5]
-    allowed = {"CONNECTING": {"ACTIVE", "CLOSED"}, "ACTIVE": {"TRANSFERRING", "DISCONNECTED", "CLOSED"}, "TRANSFERRING": {"ACTIVE", "DISCONNECTED", "CLOSED"}, "DISCONNECTED": {"ACTIVE", "CLOSED"}, "CLOSED": set()}
-    if status not in allowed[current_status]:
-        raise RuntimeError(f"invalid voice session transition {current_status}->{status}")
-    row = conn.execute(f"UPDATE voice_session SET status=%s WHERE tenant_id=%s AND id=%s RETURNING {', '.join(_SESSION)}", (status, tenant_id, session_id)).fetchone()
+    current = locked[0]["status"]
+    if current not in sources:
+        raise RuntimeError(f"invalid voice session transition {current}->{target}")
+    row = conn.execute(
+        f"""UPDATE voice_session SET status=%s WHERE tenant_id=%s AND id=%s AND status=%s
+            RETURNING {', '.join(_SESSION)}""",
+        (target, tenant_id, session_id, current),
+    ).fetchone()
     if row is None:
-        raise ValueError("voice session not found")
+        raise RuntimeError("voice session changed during command")
     return row_as_dict(_SESSION, row)
 
 
@@ -184,12 +198,45 @@ def resume_challenge_can_issue(conn: psycopg.Connection, *, tenant_id: str, sess
     return row is None
 
 
-def consume_resume_challenge(conn: psycopg.Connection, *, tenant_id: str, challenge_id: str, session_id: str, proof: str) -> bool:
-    row = conn.execute("SELECT proof_hash,expires_at,failed_attempts,consumed_at,locked_at FROM voice_resume_challenge WHERE tenant_id=%s AND id=%s AND session_id=%s FOR UPDATE", (tenant_id, challenge_id, session_id)).fetchone()
-    if row is None or row[3] is not None or row[4] is not None or row[1] <= conn.execute("SELECT now()").fetchone()[0]: return False
-    if row[0] == hashlib.sha256(proof.encode()).hexdigest():
-        conn.execute("UPDATE voice_resume_challenge SET consumed_at=now() WHERE tenant_id=%s AND id=%s", (tenant_id, challenge_id)); return True
-    conn.execute("UPDATE voice_resume_challenge SET failed_attempts=failed_attempts+1, locked_at=CASE WHEN failed_attempts+1 >= 5 THEN now() END WHERE tenant_id=%s AND id=%s", (tenant_id, challenge_id)); return False
+def resume_with_challenge(conn: psycopg.Connection, *, tenant_id: str, session_id: str,
+                          challenge_id: str, proof: str) -> dict[str, Any] | None:
+    locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
+    if locked is None:
+        raise LookupError("voice session not found")
+    if locked[0]["status"] != "DISCONNECTED":
+        return None
+    key = (tenant_id, session_id, challenge_id)
+    challenge = conn.execute(
+        """SELECT proof_hash FROM voice_resume_challenge
+           WHERE tenant_id=%s AND session_id=%s AND id=%s
+             AND consumed_at IS NULL AND locked_at IS NULL FOR UPDATE""", key,
+    ).fetchone()
+    if challenge is None:
+        return None
+    # 等鎖後以資料庫實際時間判斷效期。拒絕以正常回傳保留錯誤次數。
+    if challenge[0] != hashlib.sha256(proof.encode()).hexdigest():
+        conn.execute(
+            """UPDATE voice_resume_challenge SET failed_attempts=failed_attempts+1,
+                      locked_at=CASE WHEN failed_attempts+1 >= 5 THEN clock_timestamp() END
+               WHERE tenant_id=%s AND session_id=%s AND id=%s AND expires_at > clock_timestamp()""",
+            key,
+        )
+        return None
+    consumed = conn.execute(
+        """UPDATE voice_resume_challenge SET consumed_at=clock_timestamp()
+           WHERE tenant_id=%s AND session_id=%s AND id=%s AND expires_at > clock_timestamp()
+           RETURNING id""", key,
+    ).fetchone()
+    if consumed is None:
+        return None
+    row = conn.execute(
+        f"""UPDATE voice_session SET status='ACTIVE'
+            WHERE tenant_id=%s AND id=%s AND status='DISCONNECTED'
+            RETURNING {', '.join(_SESSION)}""", (tenant_id, session_id),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("voice session changed during resume")
+    return row_as_dict(_SESSION, row)
 
 
 def payment_handoff_context_valid(conn: psycopg.Connection, *, tenant_id: str, session_id: str, order_id: str | None) -> bool:
