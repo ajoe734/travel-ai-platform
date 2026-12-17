@@ -84,15 +84,20 @@ def _render(terms: OrderTerms, locale: str, scale_for: ScaleLookup) -> str | Non
 
 
 def prepare_reply(
-    *, subject: Subject, state: HandoffState, output: AiOutput, resolver: IdentityResolver,
+    *, subject: Subject, output: AiOutput, resolver: IdentityResolver,
     locale: str, purpose: Literal["ORDER_TERMS", "COMPLAINT"],
+    read_state: Callable[[str, str], HandoffState | None],
     read_terms: Callable[[str, str, str, str], OrderTerms | None],
     scale_for: ScaleLookup, order_id: str | None = None, draft: str | None = None,
 ) -> str | None:
     """送出前重判。可比對不可信擬稿，僅回傳重新產生的文字，無送達副作用。"""
+    def allowed_now() -> bool:
+        state = read_state(output.tenant_id, output.case_id)
+        return state is not None and decide_output(state, output).allowed
+
     if (output.kind != "REPLY" or output.operation_key is not None
-            or subject.tenant_id != output.tenant_id or not decide_output(state, output).allowed
-            or type(locale) is not str or locale not in _COMPLAINT):
+            or subject.tenant_id != output.tenant_id
+            or type(locale) is not str or locale not in _COMPLAINT or not allowed_now()):
         return None
     if purpose == "COMPLAINT" and order_id is None:
         text = _COMPLAINT[locale]
@@ -105,8 +110,15 @@ def prepare_reply(
         if terms is None or (terms.tenant_id, terms.case_id, terms.traveler_id, terms.order_id) != scope:
             return None
         text = _render(terms, locale, scale_for)
+        if text is None:
+            return None
+        # 成交來源與幣別精度查詢期間都可能撤權。最後只核對本次輸出的範圍。
+        current = resolver.current_view(subject, output.case_id)
+        if (current is None or current.traveler_id != view.traveler_id
+                or order_id not in current.order_ids):
+            return None
     else:
         return None
     if draft is not None and (type(draft) is not str or draft != text):
         return None
-    return text
+    return text if allowed_now() else None

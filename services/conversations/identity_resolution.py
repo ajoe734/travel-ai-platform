@@ -105,7 +105,7 @@ class IdentityResolver:
             self._revoked.add((link.subject, link.evidence_ref))
 
     def current_view(self, subject: Subject, case_id: str) -> CaseView | None:
-        """讀取前重判，不沿用收件時的快照。"""
+        """鎖內核對主體、租戶、案件與旅客。回傳值是快照，外部查詢後須重查。"""
         _required(case_id)
         with self._lock:
             return self._resolve(subject, case_id)

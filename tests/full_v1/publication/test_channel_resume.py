@@ -18,7 +18,7 @@ from services.authorization import canonical_json
 from services.publication import service
 from services.publication.service import DispatchIntent, PublicationError, PublicationService
 from tests.full_v1.publication.channel_resume_cases import (
-    AWAITING_SOURCE, CHANNELS, GATES, LOST, NOW, READ_ONLY,
+    CHANNELS, GATES, LOST, NOW, READ_ONLY,
     SCENARIOS, TARGETS, TENANT, TRANSIENT,
 )
 
@@ -62,13 +62,16 @@ def bound_channels(monkeypatch, boundary):
     ctx = ExecutionContext(conn, Scope(Principal(TENANT, "org", "actor"), 1, frozenset({TENANT})), "MANAGER")
     keys = {channel: str(uuid4()) for channel in CHANNELS}
 
+    conn.evidence = []
     def execute(sql, params=()):
         result = Mock()
         result.fetchone.return_value = (at,) if "clock_timestamp()" in sql else (True,)
+        if "FROM completion_evidence" in sql:
+            result.fetchall.return_value = conn.evidence
         if "FROM context_fact" in sql:
             channel = params[4]
             result.fetchall.return_value = [(keys[channel], 1, "1", "line", at, "guest_terms",
-                "WEB", "account", "origin", "ref", "tour", channel, "description",
+                "SYSTEM", f"account-{channel}", "origin", f"offer-{channel}", "tour", channel, "description",
                 "導覽", "導覽", at - timedelta(days=1), at + timedelta(days=1), None)]
         return result
 
@@ -155,7 +158,7 @@ def test_five_channels_after_restart(repo, scenario, authorized):
     if cases["ota-4"] == READ_ONLY:
         adapters["ota-4"] = connector_for(support=SupportLevel.UNSUPPORTED)
         adapters["ota-4"].ensure_capability("publication.read", SideEffect.READ)
-    repo.observe_publication.side_effect = lambda conn, **values: values
+    persist_blocked(repo)
     intents, blocked = svc.prepare_publications(
         ctx.conn, tenant_id=TENANT, service_version_id="tour-v2", service_version=2,
         targets=list(TARGETS), now=NOW,
@@ -203,12 +206,16 @@ def test_five_channels_after_restart(repo, scenario, authorized):
         rows[name] = saved
 
     # 保留供應商與分項快照，清除呼叫計數。只重播指定事件，不實作排程器。
+    assert sum(row["status"] == "LIVE" for row in rows.values()) == 3
     resumed = PublicationService(ctx)
     for name, case in cases.items():
         ota = adapters[name]
         ota.reset_mock(side_effect=True)
         if case == READ_ONLY:
-            assert blocked[0]["status"] == case.after_restart
+            repo.get_publication_service_version.return_value = blocked[0]
+            view = resumed.channel_handoff(ctx.conn, tenant_id=TENANT, publication_id=blocked[0]["id"])
+            assert view == blocked[0]["handoff"]
+            assert view["status"] == case.after_restart
         else:
             row = rows[name]
             repo.get_publication_service_version.return_value = row
@@ -282,28 +289,37 @@ def test_restricted_retry_then_authorized_snapshot(repo, gate, authorized):
     )
 
 
-def test_manual_report_awaits_independent_channel_evidence():
-    # 合成原平台人工操作，平台接手時僅允許讀取。參照 Google 設計規格 UI-11。
-    handoff = AWAITING_SOURCE
-    source = OtaDelayedPublicationMock()
-    key = "publication:tour-v2:ota-4:account-ota-4:MOCK"
-    external = source.submit_publication(TENANT, key, "ota-4", "2", NOW)
-    reader = connector_for(source, support=SupportLevel.UNSUPPORTED)
-    assert not reader.describe_capability("publication.update").is_callable()
-    assert handoff.source == "mock://account-ota-4/offers/tour"
-    assert handoff.verification and handoff.reported_at and handoff.report_ref
-    assert handoff.readback_ref is None
-    assert handoff.expected_label == "人工回報完成，待核對"
-    intent = DispatchIntent("p4", "ota-4", "account-ota-4", "MOCK", key, 2, 1)
-    svc = PublicationService()
-    lookup = dict(tenant_id=TENANT, intent=intent, connector=reader,
-                  reconciliation_token=external.reconciliation_token, now=NOW)
-    assert svc.reconcile_publication(**lookup).status == "PENDING"
-    source.advance_review(TENANT, key, "LIVE_VERIFIED")
-    verified = svc.reconcile_publication(**lookup)
-    assert verified.status == "SUCCEEDED"
-    assert verified.external_reference == external.external_reference
-    assert verified.source_revision == str(handoff.target_version)
-    assert verified.data == {"channel": "ota-4", "observed_sales_state": "LIVE_VERIFIED"}
-    assert handoff.report_ref not in verified.evidence_refs
-    assert io_counts(reader) == (0, 2)
+def persist_blocked(repo):
+    repo.create_publication.side_effect = lambda conn, **kw: dict(kw, id=kw["publication_id"], revision=1)
+    target = TARGETS[-1]
+
+    def observe(conn, **kw):
+        row = dict(repo.get_service_version.return_value, **target, id=kw["publication_id"],
+                   status=kw["status"], failure_reason=kw["failure_reason"], desired_version=2,
+                   business_key="publication:tour-v2:ota-4:account-ota-4:MOCK", revision=2,
+                   created_at=datetime.fromisoformat(NOW), external_reference=None)
+        repo.get_publication_service_version.return_value = row
+        return row
+    repo.observe_publication.side_effect = observe
+
+
+def test_manual_report_awaits_independent_channel_evidence(repo, authorized):
+    ctx, _ = authorized
+    reader = connector_for(support=SupportLevel.UNSUPPORTED)
+    target = TARGETS[-1]
+    persist_blocked(repo)
+    intents, (blocked,) = PublicationService(ctx).prepare_publications(
+        ctx.conn, tenant_id=TENANT, service_version_id="tour-v2", service_version=2,
+        targets=[target], now=NOW, connectors={tuple(target.values()): reader})
+    assert not intents and blocked["status"] == "BLOCKED"
+    assert blocked["handoff"]["target_version"] == 2
+    assert blocked["handoff"]["verification"]
+    assert blocked["handoff"]["source"] == "offer-ota-4"
+    assert blocked["handoff"]["state"] == "MANUAL_REQUIRED"
+    ctx.conn.evidence.append((str(uuid4()), "CHANNEL_PUBLICATION_MANUAL_REPORT", "merchant:report",
+                              datetime.fromisoformat(NOW), None, "manual-v1", None))
+    view = PublicationService(ctx).channel_handoff(ctx.conn, tenant_id=TENANT, publication_id=blocked["id"])
+    assert view["label"] == "人工回報完成，待核對"
+    assert view["report"]["ref"] == "merchant:report" and view["report"]["reported_at"] == NOW.replace("Z", "+00:00")
+    assert view["readback"] is None
+    assert io_counts(reader) == (0, 0)
