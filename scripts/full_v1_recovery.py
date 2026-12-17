@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 import multiprocessing
@@ -1434,11 +1435,11 @@ def _prepare_source(config: dict[str, dict[str, str]]):
                 # 僅用來源建立時的識別與排程，核對資料不寫入演練報告。
                 due = datetime.fromisoformat(T_RECONCILE_DUE)
                 deadline = datetime.fromisoformat(T_DEADLINE)
-                booking = booking_res["task"]
+                require(booking_res["task"]["next_run_at"] == due, "訂位查核排程不符")
                 state["expected_alerts"] = {
                     tenant_a: {
                         "tasks": {
-                            state["booking"]["task_id"]: ("UNKNOWN", approved["task"]["deadline"], booking["next_run_at"]),
+                            state["booking"]["task_id"]: ("UNKNOWN", approved["task"]["deadline"], due),
                             state["refund"]["unknown_task_id"]: ("UNKNOWN", deadline, due),
                             state["refund"]["pending_task_id"]: ("WAITING", deadline, due),
                             state["notification"]["task_id"]: ("UNKNOWN", deadline, due),
@@ -1450,6 +1451,10 @@ def _prepare_source(config: dict[str, dict[str, str]]):
                     },
                     tenant_b: {"tasks": {}, "publications": {b_pub["id"]: "PENDING"}},
                 }
+
+                seeded = state["expected_alerts"][tenant_a]
+                require(len(seeded["tasks"]) == 4 and len(seeded["publications"]) == 2,
+                        "合成告警識別重複")
 
             return {
                 "tenants": 2,
@@ -1472,15 +1477,41 @@ def _prepare_source(config: dict[str, dict[str, str]]):
             ota_mock._store, ota_mock._backend, refund_mock, notifier_mock)
 
 
-def _verify_restore_alerts(conn, tenant_id, stale_before, expected):
+def _verify_restore_alerts(
+    conn: Any, tenant_id: str, stale_before: str, expected: dict[str, Any],
+) -> dict[str, list[dict[str, Any]]]:
+    """在呼叫端的租戶唯讀交易內核對告警，僅回傳重啟時的統計來源。"""
     from db.repository import ops_repository
 
-    alerts = ops_repository.operational_alerts(
-        conn, tenant_id=tenant_id, now=T_RESTART, stale_before=stale_before,
-    )
-    require(len(alerts["overdue_reconciliation"]) == len(expected["tasks"]), "待核對告警筆數不符")
-    require(len(alerts["stuck_publications"]) == len(expected["publications"]), "未決發布告警筆數不符")
-    return alerts
+    tasks = expected["tasks"]
+    publications = Counter(expected["publications"].items())
+    # 合成任務均有兩個時間，任一到期即應列入。固定發布截止點以隔離排程邊界。
+    boundaries = {min(deadline, next_run) for _, deadline, next_run in tasks.values()}
+    checkpoints = boundaries | {due - timedelta(microseconds=1) for due in boundaries}
+
+    def verify(now: datetime):
+        alerts = ops_repository.operational_alerts(
+            conn, tenant_id=tenant_id, now=now.isoformat(), stale_before=stale_before,
+        )
+        due_tasks = Counter(
+            (task_id, status, deadline, next_run)
+            for task_id, (status, deadline, next_run) in tasks.items()
+            if deadline <= now or next_run <= now
+        )
+        actual_tasks = Counter(
+            (row["task_id"], row["status"], row["deadline"], row["next_run_at"])
+            for row in alerts["overdue_reconciliation"]
+        )
+        actual_publications = Counter(
+            (row["publication_id"], row["status"]) for row in alerts["stuck_publications"]
+        )
+        require(actual_tasks == due_tasks, "待核對告警身分、狀態或期限不符")
+        require(actual_publications == publications, "未決發布告警身分或狀態不符")
+        return alerts
+
+    for checkpoint in sorted(checkpoints):
+        verify(checkpoint)
+    return verify(datetime.fromisoformat(T_RESTART))
 
 
 def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:

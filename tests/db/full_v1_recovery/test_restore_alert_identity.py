@@ -73,6 +73,10 @@ def test_reordered_rows_and_due_boundaries(query):
     ("a", lambda t, p: p[0].update(status="UNKNOWN")),
     ("b", lambda t, p: p[0].update(publication_id="review")),
     ("b", lambda t, p: t.append(dict(task_id="booking", status="UNKNOWN", deadline=LATER, next_run_at=DUE))),
+], ids=[
+    "foreign-task", "duplicate-task", "task-status", "deadline", "next-run",
+    "foreign-publication-a", "duplicate-publication", "publication-status",
+    "foreign-publication-b", "unexpected-task-b",
 ])
 def test_reject_wrong_rows_at_restart(query, tenant, corrupt):
     def mutate(now, tasks, pubs):
