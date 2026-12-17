@@ -198,3 +198,27 @@ def test_due_queue_tracks_current_revision(conn, complaint, tenant_b):
              "due_at": later.isoformat(), "unresolved_items": ["等待單據"], "active_actions": []}]
         close(conn, complaint, 3)
         assert repo.due_complaints(conn, tenant_id=tenant, as_of=later) == []
+
+
+def test_reopen_legacy_closed_requires_verification(conn, complaint):
+    tenant = complaint["tenant_id"]
+    cid = complaint["complaint_id"]
+    command = request()
+    with db.tenant_transaction(conn, tenant):
+        close(conn, complaint)
+        # 模擬歷史 CLOSED 資料，重開前須確認原案已驗證。
+        previous = conn.execute(
+            """UPDATE complaint SET status='CLOSED', verification_state='UNVERIFIED'
+                WHERE tenant_id=%s AND id=%s RETURNING resolution""", (tenant, cid),
+        ).fetchone()[0]
+        with pytest.raises(ValueError, match="verification"):
+            repo.reopen_complaint(conn, **complaint, **command)
+        conn.execute("""UPDATE complaint SET verification_state='VERIFIED'
+                        WHERE tenant_id=%s AND id=%s""", (tenant, cid))
+        assert repo.reopen_complaint(conn, **complaint, **command) == 3
+        assert repo.due_complaints(conn, tenant_id=tenant, as_of=command["due_at"])[0]["revision"] == 3
+    current, history = snapshot(conn, **complaint)
+    assert current == ("REOPENED", 3, None)
+    assert len(history) == 2
+    assert history[-1][1]["previous_status"] == "CLOSED"
+    assert history[-1][1]["previous_resolution"] == previous

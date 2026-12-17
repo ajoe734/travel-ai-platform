@@ -11,3 +11,16 @@ FV1-AFTERCARE-DEV-2 接回 FV1-AFTERCARE 的 SA FR-15、05、SM-04 與執行角�
 - reopen_complaint 僅接受 VERIFIED 的 RESOLVED 或 CLOSED 原案。提交非空 request_id、reason、evidence（去識別的證據摘要或索引）、待辦及期限。REOPENED 清空目前 resolution，同一事件保存 previous_status、previous_resolution、expected_revision。相同租戶、客訴、請求 ID 與正規化內容重播回傳原版本，後續再結案亦不覆寫。換內容拋 IdempotencyConflict。新請求須比對當前版本。
 
 沿用 migration 0001 的狀態限制、0009 的補救關聯及 0005 的不可變 outbox_event 業務欄位，無需新增 migration。Complaint.<狀態> 事件 schema_version 為 1，sequence 和 resource_revision 等於新版本。歷史與業務寫入共同提交或回滾。須保留事件以供到期查詢與重播。本流程不呼叫外部服務、不調整付款或 Credit 餘額。
+
+## 驗收紀錄
+
+以下 run 均在 GitHub Actions Repository validation 的 db-repository-tests 以 PostgreSQL 16、正式 migration、租戶角色執行 `pytest tests/db -v`。外部付款回應採 MOCK。完整 DB job 均退出 1，以下逐項區分結果。
+
+| 情境及依據 | 舊版重現 | 修正後與限制 |
+| --- | --- | --- |
+| 退款成功仍有主張、沉默與未完補救，resolve_complaint / follow_up_complaint | 2f4ea78，run 50067714101，三種狀態均未拒絕有爭議的結案 | 46964e6，run 50068282019，三例通過。due_complaints 只取當前期限，改期與結案後舊期限失效 |
+| 版本競爭、跨租戶、重播與保留原結案，reopen_complaint / _record | 同一舊 run 缺 expected_revision，未進入競爭，當時亦無重開入口 | 同一修正 run 客訴 7 過、0 略過，含獨立連線同版結案與重開各一勝、同請求並發只新增一筆、再結案後重播、回滾與跨租戶拒絕。#41 四例通過。全庫 134 過、2 敗、0 略過 |
+| 補救已成功但正式 refund 仍 PENDING，_active_actions | f9024ee，run 50069069841，LAGGING 未拒絕結案，151 過、3 敗、0 略過 | 3320658，run 50069221132，LAGGING 通過，152 過、2 敗、0 略過 |
+| 舊呼叫相容與 Credit 邊界 | tests/db/test_credit_remedy.py 的 test_notification_failure_does_not_close_complaint 與 test_delivered_notification_is_monotonic_and_closeout_rejects_unlisted_active_remedy | 3320658 兩例缺 expected_revision，三處呼叫待擴範圍。保留通知失敗、送達不可逆及未列待辦拒絕斷言，改驗 PENDING Credit 留待跟催 |
+
+本機 Python 3.12 執行 `python -m pytest tests/full_v1/aftercare -q` 10 過、0 略過，`python3 scripts/validate_repository.py` 通過，均退出 0。新增 CLOSED 驗證案例後本機 `python -m pytest tests/db -q` 因未設定隔離資料庫連線，155 略過、0 過。以對應提交的 hosted job 為準。
