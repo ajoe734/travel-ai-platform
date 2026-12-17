@@ -55,6 +55,7 @@ from services.delivery.policy_events import append_policy_event
 from services.delivery.receipt_replay import (
     RECEIPT_SCHEMA,
     ReplayResult,
+    _interleave,
     replay_notification,
 )
 from services.delivery.resend_policy import ResendDecision
@@ -869,7 +870,7 @@ def _verify_target_worker(cfg: dict[str, dict[str, str]], seed_report: dict[str,
                             attempt_id=second_attempt,
                         )
                     except ValueError as exc:
-                        require("prior dispatch has not failed" in str(exc), f"非預期補送錯誤: {exc}")
+                        require("dispatch not allowed" in str(exc), f"非預期補送錯誤: {exc}")
                         raise _RollbackProbe() from exc
                     raise AssertionError(f"{probe_name} 不應允許新增派送")
             except _RollbackProbe:
@@ -1028,6 +1029,29 @@ def test_delivery_evidence_candidate_requires_verified_delivered_state():
     assert _delivery_evidence_candidate(
         ReplayResult(delivered_state, ("r-acc", "r-del"), (), (), ResendDecision("NONE", "DELIVERED"))
     ) == ("r-del", "a-1")
+
+
+def test_second_dispatch_rejected_when_prior_attempt_not_failed():
+    base_result = {
+        "tenant_id": "t-a",
+        "notification_id": "n-1",
+        "event_type": "RESULT",
+        "transaction_id": "ord-1",
+        "voucher_ref": "v@1",
+        "required": True,
+    }
+    events = [
+        base_result,
+        {"tenant_id": "t-a", "notification_id": "n-1", "event_type": "DISPATCH", "attempt_id": "a-1"},
+        {"tenant_id": "t-a", "notification_id": "n-1", "event_type": "DISPATCH", "attempt_id": "a-2"},
+    ]
+    for receipts in (
+        [],
+        [{"tenant_id": "t-a", "notification_id": "n-1", "event_type": "ACCEPTED", "attempt_id": "a-1", "receipt_id": "r-acc"}],
+        [{"tenant_id": "t-a", "notification_id": "n-1", "event_type": "DELIVERED", "attempt_id": "a-1", "receipt_id": "r-del"}],
+    ):
+        with pytest.raises(ValueError, match="dispatch not allowed"):
+            project_notification(_interleave(events, receipts), tenant_id="t-a", notification_id="n-1")
 
 
 def test_worker_rejects_unsafe_env_and_enforces_offline_hook():
