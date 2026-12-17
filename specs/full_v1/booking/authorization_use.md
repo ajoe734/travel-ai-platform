@@ -252,3 +252,17 @@ DB 斷言仍待 Supervisor 擴入原檔。修正範圍僅匯入
 `from services.authorization import canonical_json`，第 429 行改用
 `canonical_json.payload_hash(snapshot)`，保留第 435 行的 `request_hash(content)`，
 再以同版 hosted PG 驗證。未變更正式雜湊、派送或復原資料。
+
+### 復原根任務斷言修正與同版驗證（FV1-BOOKING-DEV-5）
+
+已擴入復原測試，取代上節待擴檔狀態。保留 a64c30e0 的歷史，
+以 aede819a 合併 dev 37bb91a。下表的修正版為加入本節的提交。
+同版完整 SHA、各 job 與逐例結果見本卡 PR 的驗證紀錄及對應的
+[分支 CI](https://github.com/ajoe734/travel-ai-platform/actions/workflows/validate.yml?branch=codex%2Ffv1-booking-dev-5)。
+只接回 FV1-BOOKING 的根任務授權與復原回歸，原卡外部驗收仍獨立。
+
+| 情境 | 依據與修正 | 重現與驗證 |
+| --- | --- | --- |
+| 還原後根任務已 DONE，舊斷言仍失敗 | test_restore_rehearsal.py 改用 approve_consent 建立任務和 consume 時的 canonical_json.payload_hash(snapshot)，報價仍驗 request_hash(content) | [a64c30e0 的 50129881338](https://github.com/ajoe734/travel-ai-platform/actions/runs/50129881338) PG 317 過、1 敗、0 略過。aede819a 依上節將舊斷言插入暫存測試，僅跑 [None] 退出 1。修正後上節第一條命令 7 過、0 略過 |
+| 授權綁定、首送拒絕、重讀及改期 | 沿用上表各案例，未變更正式授權與復原邏輯 | 上節第二條命令分目錄執行，booking 154 過、ops 7 過，均退出 0、0 略過。python3 scripts/validate_repository.py 退出 0 |
+| 同鍵競爭、撤回、失效、UNKNOWN 重啟、派送競爭與實際還原 | tests/db/full_v1_booking、test_fulfillment_workflow.py 與 full_v1_recovery 的正式 repository 路徑 | 以同版 db-repository-tests 的 pytest -v 逐例輸出及總數核對，詳 PR 驗證紀錄。本機模擬不計作 PG，未呼叫真實供應商或上線 |
