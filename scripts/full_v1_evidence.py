@@ -10,7 +10,9 @@ receipt 若為 .log/.txt 的 CI 原始紀錄，改由紀錄內 actions/checkout 
 收據以 candidate_sha、run_id（可追查的執行識別）、log（既有 pytest -v
 輸出文字，不含 CI 時間前綴）封裝，可供多列共用。保留原始執行紀錄，不需重跑或改寫。
 清單可省略執行識別。雙方明列的 run_id、run_attempt、job 須逐欄相符。
-059 另需供應商測試或正式環境收據的 account_scope 和 operations。
+059 另需供應商測試或正式環境收據的 非空 account_scope。
+operations 陣列必須恰含 read、write、verify、transfer 各一次，順序不限。
+缺項逐一列為 missing_operation_<名稱>，重複、未知或格式錯誤亦保留 external_pending。
 清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕整份清單或該份收據。
 
 退出 0 僅表示同版逐列證據齊備，1 表示有缺件，2 表示輸入無法解析。
@@ -27,6 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX = ROOT / "docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md"
 INDEX = ROOT / "docs/verification/full-v1-traceability.json"
+EXTERNAL_OPERATIONS = ("read", "write", "verify", "transfer")
 STATUSES = ("passed", "failed", "skipped", "not_run", "external_pending")
 RESULT = re.compile(
     r"^(?P<case>\S+?\.py::.+?) +(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)"
@@ -266,13 +269,23 @@ def check_row(row, spec, sha, prepared, cache, bindings, trace):
     if issues:
         return "not_run", issues
     if row["id"] == "V1-AT-059":
-        operations = receipt.get("operations")
         if (row["environment"] not in ("supplier_test", "production")
                 or receipt.get("environment") != row["environment"]
-                or not present(receipt.get("account_scope"))
-                or not isinstance(operations, list) or not operations
-                or not all(map(present, operations))):
-            return "external_pending", ["missing_external_scope"]
+                or not present(receipt.get("account_scope"))):
+            issues.append("missing_external_scope")
+        operations = receipt.get("operations")
+        valid_list = isinstance(operations, list)
+        if not valid_list:
+            operations = []
+        counts = Counter(op for op in operations if op in EXTERNAL_OPERATIONS)
+        issues.extend(f"missing_operation_{op}" for op in EXTERNAL_OPERATIONS if not counts[op])
+        issues.extend(f"duplicate_operation_{op}" for op in EXTERNAL_OPERATIONS if counts[op] > 1)
+        if not valid_list:
+            issues.append("invalid_operations")
+        elif sum(counts.values()) != len(operations):
+            issues.append("invalid_operation")
+        if issues:
+            return "external_pending", issues
     return "passed", []
 
 
