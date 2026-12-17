@@ -33,3 +33,12 @@
 - `tests/db/test_publication_workflow.py`、`tests/db/test_insight_workflow.py` 直接建立舊版內容且送出時未帶登入命令，需接正式 fixture 與正確用途。保留所有既有撤回、查回與租戶測試。
 
 未解除上述回歸前不交 Antigravity2 鎖定候選。
+
+## 追加核對：提案覆寫保留欄位
+
+`services/insights/service.py` 的兩次 `content.update(proposal["content_diff"])` 會合併提案欄位。即使值和批准內容相同，提案也無權指定 `publication_sources` 或 `eng11_proposal`。共用的 `check_draft` 現在遇到任一保留鍵就以 `DRAFT_RESERVED_FIELD` 拒絕。寫入端仍須在合併前排除這種輸入，並接入可信引用。
+
+| 情境 | 版本與正式路徑 | 命令與結果 | 尚未驗證 |
+| --- | --- | --- | --- |
+| 提案提供保留欄位 | `f541fad3beaba22ef99bc1c0ec7cf07769a6722f` 的 prepare_publications 兩例皆產生 intent，`ed45dc2455cbc369ceadc7debabeac1b03dd4299` 兩例皆阻擋 | `python -m pytest -q tests/full_v1/publication/test_draft_guard.py -k reserved` 舊版退出 1，修正版移除篩選執行整份專項，25 通過，退出 0 | 模擬範圍同上，未執行真實渠道 |
+| 五渠道、ENG-08 與 PG | 同一修正版，沿用上表兩組回歸命令 | 15 通過、8 失敗，退出 1。PG 20 跳過，退出 0 | 原有正例與正式寫入端的範圍未擴充，PG 連線未設定 |
