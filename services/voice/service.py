@@ -7,10 +7,12 @@ accepted, so no mock result can be mistaken for a real telephone connection.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
-from db.repository import case_repository, voice_repository
+from db.repository import case_repository, fulfillment_repository, voice_repository
 
+from .consent import Verifier, consent_evidence
 from .errors import (PaymentHandoffOwnershipRejected, ResumeChallengeRejected,
                      TransferDestinationRejected, UnsafePaymentHandoff,
                      VoiceSessionNotFound, VoiceStateConflict)
@@ -22,8 +24,14 @@ def _id() -> str:
 
 
 class VoiceService:
-    def __init__(self, *, transfer_destinations: set[str] | None = None) -> None:
+    def __init__(self, *, transfer_destinations: set[str] | None = None,
+                 consent_verifier: Verifier | None = None, minimum_confidence: float = 1.0) -> None:
+        if type(minimum_confidence) not in (int, float) or not 0 < minimum_confidence <= 1:
+            raise ValueError("invalid confidence threshold")
+        self._verifier = consent_verifier
+        self._minimum_confidence = minimum_confidence
         self.transfer_destinations = transfer_destinations or set()
+
     def create_session(self, conn: Any, *, tenant_id: str, case_id: str, transport: str, provider_session_ref: str, recording_policy: dict[str, Any], recording_notice_given: bool) -> dict[str, Any]:
         if transport not in {"WEBRTC", "SIP_TEST"}:
             raise ValueError("only WEBRTC or explicitly test-scoped SIP_TEST are supported")
@@ -44,7 +52,13 @@ class VoiceService:
         try: voice_repository.set_recording_status(conn, tenant_id=tenant_id, session_id=session_id, status=status)
         except RuntimeError as exc: raise VoiceStateConflict(str(exc)) from exc
 
-    def record_turn(self, conn: Any, *, tenant_id: str, session_id: str, status: str, expected_demand_revision: int, expected_owner_revision: int, transcript_ref: str | None = None, confirmed_fields: dict[str, Any] | None = None) -> None:
+    def record_turn(self, conn: Any, *, tenant_id: str, session_id: str, status: str,
+                    expected_demand_revision: int, expected_owner_revision: int,
+                    transcript_ref: str | None = None, confirmed_fields: dict[str, Any] | None = None,
+                    quote_id: str | None = None) -> str:
+        """回傳回合 ID。即使成功記錄覆誦，也須另查同意證據。"""
+        if type(expected_demand_revision) is not int or type(expected_owner_revision) is not int:
+            raise VoiceStateConflict("invalid voice revision")
         if status == "CONFIRMED" and not confirmed_fields_are_valid(confirmed_fields):
             raise VoiceStateConflict("CONFIRMED voice turn requires date, IANA timezone, party size, and amount replay")
         if status != "CONFIRMED" and confirmed_fields is not None:
@@ -55,15 +69,55 @@ class VoiceService:
         session, case = locked
         if session["status"] != "ACTIVE" or case is None or case["demand_revision"] != expected_demand_revision or case["owner_revision"] != expected_owner_revision or session["case_owner_revision"] != expected_owner_revision:
             raise VoiceStateConflict("stale demand/owner revision or inactive voice session")
-        voice_repository.append_turn(conn, tenant_id=tenant_id, turn_id=_id(), session_id=session_id, demand_revision=expected_demand_revision, status=status, transcript_ref=transcript_ref, confirmed_fields=confirmed_fields)
+        turn_id = _id()
+        evidence = None
+        if quote_id and status == "CONFIRMED" and transcript_ref and self._verifier:
+            prior = voice_repository.latest_turn(conn, tenant_id=tenant_id, session_id=session_id)
+            turn = dict(tenant_id=tenant_id, session_id=session_id, id=turn_id,
+                        turn_no=prior["turn_no"] + 1 if prior else 1, status=status,
+                        demand_revision=expected_demand_revision, transcript_ref=transcript_ref,
+                        confirmed_fields=confirmed_fields)
+            evidence = self._verify(conn, session, case, turn, quote_id)
+        voice_repository.append_turn(
+            conn, tenant_id=tenant_id, turn_id=turn_id, session_id=session_id,
+            demand_revision=expected_demand_revision, status=status, transcript_ref=transcript_ref,
+            confirmed_fields=confirmed_fields, consent=evidence,
+        )
+        return turn_id
+
+    def _verify(self, conn: Any, session: dict[str, Any], case: dict[str, Any],
+                turn: dict[str, Any], quote_id: str) -> dict[str, Any] | None:
+        if not self._verifier or not turn["transcript_ref"]:
+            return None
+        tenant_id = session["tenant_id"]
+        proof = self._verifier(tenant_id, turn["transcript_ref"])
+        quote = fulfillment_repository.get_quote_snapshot(conn, tenant_id=tenant_id, quote_id=quote_id)
+        return consent_evidence(proof=proof, quote=quote, session=session, case=case, turn=turn,
+                                now=datetime.now(timezone.utc), minimum_confidence=self._minimum_confidence)
+
+    def verify_consent(self, conn: Any, *, tenant_id: str, case_id: str, session_id: str,
+                       turn_id: str, current_quote_id: str) -> dict[str, Any] | None:
+        """執行層在同一交易內提供當前報價。回傳證據，不能替代授權。"""
+        locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
+        if not locked or locked[1]["id"] != case_id:
+            return None
+        session, case = locked
+        turn = voice_repository.latest_turn(conn, tenant_id=tenant_id, session_id=session_id)
+        if not turn or turn["id"] != turn_id or not isinstance(turn["confirmed_fields"], dict):
+            return None
+        stored = turn["confirmed_fields"].pop("consent", None)
+        if not isinstance(stored, dict) or stored.get("quote_id") != current_quote_id:
+            return None
+        evidence = self._verify(conn, session, case, turn, current_quote_id)
+        return evidence if evidence == stored else None
 
     def interrupt_for_correction(self, conn: Any, *, tenant_id: str, session_id: str) -> int:
         locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
         if not locked:
             raise VoiceSessionNotFound("voice session not found")
         session, case = locked
-        if session["status"] != "ACTIVE":
-            raise VoiceStateConflict("only an ACTIVE session may interrupt for a correction")
+        if session["status"] != "ACTIVE" or session["case_owner_revision"] != case["owner_revision"]:
+            raise VoiceStateConflict("only an ACTIVE session with current ownership may interrupt")
         prior, next_revision = case_repository.revise_demand_with_prior(conn, tenant_id=tenant_id, case_id=session["case_id"])
         voice_repository.interrupt_for_new_demand(conn, tenant_id=tenant_id, session_id=session_id, prior_demand_revision=prior)
         return next_revision
