@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from db.repository import case_repository, fulfillment_repository, outbox_inbox_repository, voice_repository
+from db.repository.voice_repository import playback_allowed
 
 from .consent import Verifier, consent_evidence
 from .errors import (PaymentHandoffOwnershipRejected, ResumeChallengeRejected,
@@ -244,9 +245,9 @@ class VoiceService:
         if not locked:
             raise VoiceSessionNotFound("voice session not found")
         session, case = locked
-        return (type(revision) is int and case["demand_revision"] == revision
-                and session["case_owner_revision"] == case["owner_revision"]
-                and (completing or session["status"] == "ACTIVE"))
+        return playback_allowed(
+            session, case, revision, ai_owned=voice_repository.ai_owns_case(case), completing=completing,
+        )
 
     def _enqueue_locked(self, conn: Any, tenant_id: str, session_id: str, revision: int) -> str:
         playback_id = _id()
