@@ -10,6 +10,7 @@ import hashlib
 import json
 import threading
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import psycopg
 import pytest
@@ -275,6 +276,39 @@ def test_reverse_credit_redemption_business_key_races_preserve_outer_transaction
     assert set(conflict_results) == {"ok", "conflict"}
 
 
+def _assert_complaint_follow_up(conn, tenant_id, complaint_id, *, item, responded, status, active_actions):
+    def snapshot():
+        return conn.execute(
+            "SELECT status, revision, resolution FROM complaint WHERE tenant_id=%s AND id=%s",
+            (tenant_id, complaint_id),
+        ).fetchone()
+
+    initial = snapshot()
+    assert initial[0] == "RESOLVING" and initial[2] is None
+    revision = initial[1]
+    # 未完成的 Credit 即使未列入待辦，也不能結案。
+    for items in ([[], [item]] if active_actions else [[item]]):
+        with pytest.raises(ValueError, match="unresolved_items"):
+            remedy_repository.resolve_complaint(
+                conn, tenant_id=tenant_id, complaint_id=complaint_id, expected_revision=revision,
+                resolution_reason="explicit operator decision", unresolved_items=items,
+                customer_responded=responded,
+            )
+        assert snapshot() == initial
+
+    due = datetime.now(timezone.utc) + timedelta(days=1)
+    updated = remedy_repository.follow_up_complaint(
+        conn, tenant_id=tenant_id, complaint_id=complaint_id, expected_revision=revision,
+        unresolved_items=[item], due_at=due, customer_responded=responded,
+    )
+    assert updated == revision + 1
+    assert snapshot() == (status, updated, None)
+    assert {
+        "complaint_id": complaint_id, "revision": updated, "due_at": due.isoformat(),
+        "unresolved_items": [item], "active_actions": active_actions,
+    } in remedy_repository.due_complaints(conn, tenant_id=tenant_id, as_of=due)
+
+
 def test_notification_failure_does_not_close_complaint(
     conn, tenant_a, case_factory, work_factory, payment_chain_factory
 ):
@@ -312,22 +346,10 @@ def test_notification_failure_does_not_close_complaint(
             conn, tenant_id=tenant_a, notification_id=str(uuid.uuid4()), remedy_action_id=action_id,
             business_key="notify:refund-1", state="FAILED", evidence={"environment": "MOCK"},
         )
-        status = conn.execute(
-            "SELECT status, resolution FROM complaint WHERE tenant_id = %s AND id = %s",
-            (tenant_a, complaint_id),
-        ).fetchone()
-    assert status == ("RESOLVING", None)
-    with repo_db.tenant_transaction(conn, tenant_a):
-        remedy_repository.resolve_complaint(
-            conn, tenant_id=tenant_a, complaint_id=complaint_id, resolution_reason="explicit operator decision",
-            unresolved_items=["customer follow-up remains"], customer_responded=False,
+        _assert_complaint_follow_up(
+            conn, tenant_a, complaint_id, item="customer follow-up remains",
+            responded=False, status="WAITING_CUSTOMER", active_actions=[],
         )
-        resolved = conn.execute(
-            "SELECT status, resolution FROM complaint WHERE tenant_id = %s AND id = %s",
-            (tenant_a, complaint_id),
-        ).fetchone()
-    assert resolved[0] == "RESOLVED"
-    assert resolved[1]["customer_responded"] is False
 
 
 def test_delivered_notification_is_monotonic_and_closeout_rejects_unlisted_active_remedy(
@@ -353,14 +375,10 @@ def test_delivered_notification_is_monotonic_and_closeout_rejects_unlisted_activ
         remedy_repository.record_remedy_notification(conn, tenant_id=tenant_a, notification_id=str(uuid.uuid4()),
             remedy_action_id=action_id, business_key="monotonic-delivery", state="FAILED", evidence={"late": True})
         assert conn.execute("SELECT state FROM remedy_notification WHERE tenant_id=%s AND business_key='monotonic-delivery'", (tenant_a,)).fetchone()[0] == "DELIVERED"
-        with pytest.raises(ValueError, match="unresolved_items"):
-            remedy_repository.resolve_complaint(conn, tenant_id=tenant_a, complaint_id=complaint_id,
-                resolution_reason="cannot close an active remedy silently", unresolved_items=[], customer_responded=None)
-        remedy_repository.resolve_complaint(conn, tenant_id=tenant_a, complaint_id=complaint_id,
-            resolution_reason="explicit closure with follow-up", unresolved_items=["Credit action still pending"], customer_responded=None)
-        revision, resolution = conn.execute("SELECT revision, resolution FROM complaint WHERE tenant_id=%s AND id=%s", (tenant_a, complaint_id)).fetchone()
-    assert revision == 2
-    assert "T" in resolution["resolved_at"]
+        _assert_complaint_follow_up(
+            conn, tenant_a, complaint_id, item="Credit action still pending",
+            responded=None, status="RESOLVING", active_actions=[action_id],
+        )
 
 
 def test_revoke_reports_redeemed_disposition_and_rejects_held_usage(conn, tenant_a, case_factory, payment_chain_factory):
