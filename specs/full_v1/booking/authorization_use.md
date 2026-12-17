@@ -176,3 +176,54 @@ git diff --check 87e306d..HEAD
 的隔離 PostgreSQL 均為 314 passed、1 failed。test_new_running_work_revision_blocks_dispatch
 與 test_nonzero_owner_revision_persisted_before_first_dispatch 均通過。唯一失敗為上述復原雜湊斷言。
 747e671 非 DB 1217 passed，migration lifecycle 通過，整體分支 CI 失敗。
+
+## 2026-12-18 持久授權接入與復原演練待修
+
+本節取代前文關於「尚未消耗」的現況描述。原卡 FV1-BOOKING 的接回位置仍為
+`FulfillmentService.approve_consent` 和 `dispatch_booking`。未變更原候選及外部驗收。
+
+### 呼叫契約
+
+- 應用程式建構服務時注入 `authority_factory(conn, tenant_id)`，回傳
+  [Authority](../authorization/README.md) 的可信實作。它必須在當次租戶交易讀取現行權限、
+  完整商業內容和原始旅客確認。`verified_actor_ref` 是確認證據的查詢鍵，
+  由 `confirmation` 驗證。未設定來源即拒絕批准及首送。無須授權的唯讀查核仍可重啟。
+- `current` 以展示時的 `_booking_snapshot` 為基準，核對當期資源及版本，
+  補入由 `record_customer_consent` 寫入的唯一同租戶 `required_consent_refs`。
+  確認前的 `target_hash` 排除此欄位。簽發、根任務、use 三處的完整雜湊均包含此欄位。
+  商家逐筆批准時需先記錄確認，再展示完整內容。相同確認 nonce 只取回同一份同意。
+- 同意命令與外層 tenant transaction 一同提交或回滾。預設查找唯一涵蓋政策，
+  未涵蓋回傳 `POLICY_APPROVAL_REQUIRED`。有逐筆商家批准時可傳 `merchant_approval_id`，
+  共用服務核對 EMPLOYEE 的有效批准、完整內容與權限。不能用 CUSTOMER 批准代替。
+  同鍵競爭由交易鎖排序，後到的批准命令因 Work 已 RUNNING 被拒絕。
+  重播同一根任務的 consume 取回原 use。
+- 首送時在共用撤回鎖內讀取批准及報價，claim 後核對資源、資料庫時間下的旅客批准、
+  原鍵、issue、use 與根任務。共用 `mark_dispatched` 重查授權並和 DISPATCH attempt
+  一起提交。未知結果僅以原鍵 lookup，不再消耗授權。
+- `scripts/full_v1_recovery.py::SyntheticBookingAuthority` 限隔離演練和測試使用。
+  外部身分與確認證據由合成來源提供，商家決策、同意、授權及 use 走正式儲存。
+  尚未提供真實身分及確認服務的寫入端。分支未接入真實供應商，未部署。
+
+### 相鄰版本及驗收
+
+重現版 `30727c0` 執行本文第一條 probe 命令退出 1，consume 為 0。
+`3e2ee85` 接入服務，`3851794` 更新儲存替身，`70592b6` 接入隔離演練。
+`af4c04c` 補撤回鎖與資料庫時間，`607b589` 補雙連線競爭，
+`dfd0a5dbb26338f4e6e42d9b3f537a07b9207690` 加入逐筆商家批准及未配置拒絕。
+
+| 驗收 | 位置與結果 | 限制 |
+| --- | --- | --- |
+| 完整雜湊、原鍵、唯一 use | dfd0a5d 的 probe 退出 0，正式 consume 一次。test_root_binding 及 test_booking_request_pinned_before_confirmation 通過 | 本機替換儲存。雙連線驗證見 test_same_booking_use_replayed_on_two_connections |
+| 首送拒絕 | test_dispatch_requires_bound_use_and_active_grant 包含撤回、過期、錯綁、舊雜湊、空 use 及正向案例，拒絕時零 attempt、零建單。test_unconfigured_authority_stops_before_customer_approval 通過 | PG 撤回回滾見 test_revoked_merchant_grant_rolls_back_claim |
+| 競爭與 UNKNOWN | [70592b6 hosted](https://github.com/ajoe734/travel-ai-platform/actions/runs/50127492708) 的取消對派送、重啟查核、語音復接及 Work 改版測試通過。607b589 起另驗原 use 及 DISPATCH、RECONCILE 次序 | test_competing_customer_confirmations_create_one_root 在 dfd0a5d 改採逐筆商家批准，須以該版之後的 CI 核對 |
+| 同版重讀、改期與復原 | 70592b6 hosted 一般驗證及 migration 成功，PG 314 通過、1 失敗。復原已讀到 DONE，tests/db/full_v1_recovery/test_restore_rehearsal.py 第 429 行仍以 connector request_hash 驗根任務 | 需 Supervisor 擴入此檔，改驗 canonical_json.payload_hash(snapshot)。第 435 行報價維持 request_hash(content)。未通過前不接回原卡 |
+
+dfd0a5d 本機 Python 3.12，以下命令均退出 0。非 DB 1227 通過，DB 目錄 21 通過、72 跳過，
+沒有配置隔離 PG 連線。靜態檢查與密鑰檢查均通過。各次分支 CI 結果另由任務狀態依 SHA 記錄。
+
+```sh
+python -m pytest -q tests --ignore=tests/db --disable-warnings
+python -m pytest --import-mode=importlib -q --disable-warnings tests/db/full_v1_booking tests/db/test_fulfillment_workflow.py tests/db/full_v1_authorization tests/db/full_v1_recovery tests/db/full_v1_voice
+python scripts/validate_repository.py
+python scripts/check_secret_hygiene.py
+```
