@@ -37,3 +37,16 @@ A 為基線加[重現測試](../../../tests/db/full_v1_voice/test_case_wide_corr
 2. `python -m pytest --import-mode=importlib -q tests/db/full_v1_voice tests/db/test_voice_multimedia.py tests/full_v1/voice --tb=short -rs`
    B 退出 1，133 過、1 敗、0 略過，7 個 jsonschema 棄用警告。
 3. B 加本文件後執行 `python3 scripts/validate_repository.py`，退出 0，核對 12 個原始檔、593 個文件連結及 5 段 JavaScript。
+
+### Hosted PostgreSQL 回歸與修正邊界
+
+- A 的 [CI 50152738648](https://github.com/ajoe734/travel-ai-platform/actions/runs/50152738648)
+  重現三項失敗。起播先行時殘留 PLAYING，改口先行時殘留 QUEUED。
+- B 加驗收文件的 935d3fb216fbef9238391e587bbaacfc5a336f81 在
+  [CI 50152988817](https://github.com/ajoe734/travel-ai-platform/actions/runs/50152988817)
+  的 db-repository-tests 有 446 過、1 敗。可用 `gh run view 50152988817 --log-failed` 核對。
+  唯一失敗在 [test_other_session_correction](../../../tests/db/full_v1_voice/test_playback_start_guard.py#L82)。
+  同案另一通改口後，舊版起播已被拒絕，第 2 版亦可起播，但舊列實際為 INTERRUPTED，斷言仍要求 QUEUED。
+- 待 Supervisor 將該測試檔加入本卡寫入範圍後，僅同步上述舊列斷言。
+  保留起播拒絕與新版 PLAYING 查核。相鄰 test_committed_change 的斷線、關閉、轉接及接手
+  不涉及需求改版，仍須保留 QUEUED。修改後重跑命令 2 與同版 CI。
