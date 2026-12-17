@@ -64,6 +64,17 @@
 
 重現與修正後以模擬連線驗證（僅 Python）：來源一致→DELIVERED；帳號／環境／producer 皆異→UNKNOWN 且 unlinked=1；缺 DISPATCH outbox→ValueError。
 
+## 第三輪退修（Codex 審查 `d1a9628`）
+
+定位：反查已落盤嘗試與 inbox 篩選以 SQL `->>` 文字等值比對 UUID，而正向路徑用 `_uuid` 正規化；大小寫不同即漏列。修正邊界：只改 `receipt_replay.py` 的兩處查詢，不動 `notification_state.py`、migration 或 repository。
+
+| # | 重現 | 修正 | 回歸 |
+| --- | --- | --- | --- |
+| 1 | `request_snapshot.notification_id` 為大寫、缺 DISPATCH outbox，反查漏列，得 PENDING/SEND_NOTIFICATION | 反查改取 tenant 內 `notification.send` 的 DISPATCH 嘗試與快照文字，於 Python 以 `_uuid` 比對歸屬；缺口 ValueError | `test_uppercase_snapshot_missing_dispatch_is_held_not_resendable`（小寫／大寫對照、補齊後大寫被接受）、`test_uppercase_snapshot_later_attempt_missing_dispatch_is_held` |
+| 2 | 回執 `notification_id`／`attempt_id` 同時大寫，DELIVERED 變 UNKNOWN | inbox 僅以租戶與 schema 篩選，於 Python 以 `_uuid` 正規化後篩選；不在 SQL cast，畸形 ID 不致整體失敗 | `test_uppercase_receipt_ids_still_deliver_and_malformed_ids_do_not_break`（大寫、畸形 attempt／notification／雙畸形） |
+
+取捨：改為 Python 篩選後，單次重播會讀取該租戶符合條件的嘗試與同 schema 回執；以正確性優先，量大時再加正規化欄位或索引（另案）。
+
 ## 驗證紀錄
 
 | 項目 | 命令 | 結果 |
@@ -75,3 +86,5 @@
 | 倉庫檢查 | `python3 scripts/validate_repository.py` | 通過 |
 | 隔離 PostgreSQL 測試 `tests/db/full_v1_delivery/test_receipt_replay.py`（14 項） | 本機 VM 無 psycopg／PostgreSQL | **未執行**；交由同版 CI `pytest tests/db` |
 | 真實供應商、上線 | — | 未執行 |
+
+第三輪驗證：`py_compile` 兩個 .py、`git diff --check`、`python3 -B scripts/validate_repository.py` 皆通過；本 VM 無 pytest／psycopg，新增 3 項及既有 PG 測試**未執行**，交由同版 CI `pytest tests/db`；未做模擬連線重現。真實供應商、上線未執行。

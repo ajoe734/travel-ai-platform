@@ -123,15 +123,16 @@ def _verify_dispatch_attempts(
     # 反向核對：此通知所有已落盤的 DISPATCH 嘗試都必須有 outbox DISPATCH；缺口不得當作尚未發送。
     persisted = conn.execute(
         """
-        SELECT a.id
+        SELECT a.id, t.request_snapshot->>'notification_id'
         FROM execution_attempt a
         JOIN execution_task t ON t.tenant_id = a.tenant_id AND t.id = a.task_id
         WHERE a.tenant_id = %s AND a.attempt_kind = 'DISPATCH' AND t.operation = %s
-          AND t.request_snapshot->>'notification_id' = %s
         """,
-        (tenant_id, NOTIFICATION_OPERATION, notification_id),
+        (tenant_id, NOTIFICATION_OPERATION),
     ).fetchall()
-    missing = {str(row[0]) for row in persisted} - seen
+    # 歸屬比對在 Python 以 _uuid 正規化（大小寫、格式不同仍同一 UUID），不在 SQL 以文字等值或 cast，
+    # 避免漏列或因畸形 ID 使整個重播失敗；無法解析為 UUID 者無從歸屬，略過。
+    missing = {str(row[0]) for row in persisted if _uuid(row[1]) == notification_id} - seen
     if missing:
         raise ValueError("persisted notification attempt lacks dispatch outbox; reconcile required")
     return sources
@@ -170,11 +171,16 @@ def replay_notification(conn: Any, *, tenant_id: str, notification_id: str) -> R
         SELECT id, processing_status, raw_payload, connector_account_id, environment, producer
         FROM inbox_event
         WHERE tenant_id = %s AND raw_payload->>'schema' = %s
-          AND (raw_payload->>'notification_id' = %s OR raw_payload->>'attempt_id' = ANY(%s))
         ORDER BY received_at, id
         """,
-        (tenant, RECEIPT_SCHEMA, notification, sorted(attempts)),
+        (tenant, RECEIPT_SCHEMA),
     ).fetchall()
+    # 同上：以 _uuid 正規化後在 Python 篩選本通知相關的回執，避免大小寫不同被 SQL 文字等值漏掉。
+    rows = [
+        r for r in rows
+        if isinstance(r[2], dict)
+        and (_uuid(r[2].get("notification_id")) == notification or _uuid(r[2].get("attempt_id")) in attempts)
+    ]
 
     receipts: list[dict[str, Any]] = []
     unlinked: list[str] = []

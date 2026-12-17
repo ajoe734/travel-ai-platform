@@ -27,7 +27,7 @@ def _counts(conn, tenant):
                 for t in TABLES}
 
 
-def _notification(conn, tenant, work, *, required=True, attempts=1, tamper=None, omit_dispatch=(), source=None):
+def _notification(conn, tenant, work, *, required=True, attempts=1, tamper=None, omit_dispatch=(), source=None, snapshot_case=str):
     """正式交易結果 RESULT 後依序 DISPATCH；回傳 (notification_id, [attempt_id])。"""
     notification, task = str(uuid4()), str(uuid4())
     ids = [str(uuid4()) for _ in range(attempts)]
@@ -35,7 +35,7 @@ def _notification(conn, tenant, work, *, required=True, attempts=1, tamper=None,
         execution.create_execution_task(
             conn, tenant_id=tenant, task_id=task, work_id=work, kind="ACTION",
             operation="notification.send", business_key=f"notification.send:{notification}",
-            request_hash="a" * 64, request_snapshot={"notification_id": notification},
+            request_hash="a" * 64, request_snapshot={"notification_id": snapshot_case(notification)},
             postcondition_version="notification-v1", postcondition={},
         )
         box.append_outbox_event(
@@ -321,3 +321,55 @@ def test_notification_never_sent_still_pending_send(setup):
         )
     result = _replay(conn, tenant, notification)
     assert result.state.status == "PENDING" and result.state.next_action == "SEND_NOTIFICATION"
+
+
+def _dispatch_only(conn, tenant, notification, attempt, task, seq):
+    with db.tenant_transaction(conn, tenant):
+        box.append_outbox_event(
+            conn, tenant_id=tenant, event_id=str(uuid4()), aggregate_type="notification",
+            aggregate_id=notification, sequence=seq, event_type="DISPATCH", schema_version="v1",
+            payload={"attempt_id": attempt, "task_id": task, **SOURCE}, occurred_at=NOW,
+        )
+
+
+def test_uppercase_snapshot_missing_dispatch_is_held_not_resendable(setup):
+    conn, tenant, work = setup
+    # 小寫對照：快照大小寫與 UUID 同值，漏 DISPATCH 一律拒絕，不得回 PENDING/SEND_NOTIFICATION。
+    for case in (str, str.upper):
+        notification, (attempt,) = _notification(conn, tenant, work, omit_dispatch=(1,), snapshot_case=case)
+        with pytest.raises(ValueError, match="lacks dispatch outbox"):
+            _replay(conn, tenant, notification)
+    # 補齊 DISPATCH 後，大寫快照亦被正向接受。
+    with db.tenant_transaction(conn, tenant):
+        task = conn.execute(
+            "SELECT task_id FROM execution_attempt WHERE tenant_id = %s AND id = %s", (tenant, attempt)
+        ).fetchone()[0]
+    _dispatch_only(conn, tenant, notification, attempt, str(task), 2)
+    _receipt(conn, tenant, notification, attempt, "DELIVERED")
+    result = _replay(conn, tenant, notification)
+    assert result.state.status == "DELIVERED" and result.state.requirement_met
+
+
+def test_uppercase_snapshot_later_attempt_missing_dispatch_is_held(setup):
+    conn, tenant, work = setup
+    notification, (first, second) = _notification(
+        conn, tenant, work, attempts=2, omit_dispatch=(2,), snapshot_case=str.upper
+    )
+    _receipt(conn, tenant, notification, first, "FAILED")
+    with pytest.raises(ValueError, match="lacks dispatch outbox"):
+        _replay(conn, tenant, notification)
+
+
+def test_uppercase_receipt_ids_still_deliver_and_malformed_ids_do_not_break(setup):
+    conn, tenant, work = setup
+    notification, (attempt,) = _notification(conn, tenant, work)
+    upper = _receipt(conn, tenant, notification.upper(), attempt.upper(), "DELIVERED").row["id"]
+    # 畸形 ID：不得因 cast 例外使其他回執重播失敗；有效 attempt 者留待查，完全無法歸屬者不列入。
+    junk_attempt = _receipt(conn, tenant, notification, "not-a-uuid", "DELIVERED").row["id"]
+    junk_both = _receipt(conn, tenant, "zzz", ["x"], "DELIVERED").row["id"]
+    junk_note = _receipt(conn, tenant, "{bad", attempt, "DELIVERED").row["id"]
+    result = _replay(conn, tenant, notification)
+    assert result.state.status == "DELIVERED" and result.state.requirement_met
+    assert result.applied_receipts == (str(upper),)
+    assert str(junk_attempt) in result.unlinked and str(junk_note) in result.unlinked
+    assert str(junk_both) not in result.unlinked and str(junk_both) not in result.applied_receipts
