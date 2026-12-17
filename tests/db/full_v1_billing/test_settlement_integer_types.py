@@ -50,6 +50,10 @@ def test_integer_boundary(conn, tenant_a, case_factory, payment_chain_factory, k
     balance = int(replay) if kind == "sale" else 1 - int(replay)
     before = _ledger(conn, tenant_a, balance)
     assert len(before) == int(kind == "reversal") + int(replay)
+    for nonpositive in (0, -1):
+        with pytest.raises(ValueError, match="positive"):
+            record(nonpositive)
+        assert _ledger(conn, tenant_a, balance) == before
     with pytest.raises(ValueError, match="amount_minor_units"):
         record(invalid)
     assert _ledger(conn, tenant_a, balance) == before
