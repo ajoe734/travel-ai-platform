@@ -23,7 +23,7 @@ BY_NAME = {case.name: case for case in CASES}
 
 
 @pytest.fixture
-def booking(monkeypatch):
+def pending_booking(monkeypatch):
     conn = MagicMock()
     conn.execute.return_value.fetchone.return_value = None  # 無撤回紀錄
     source = ExperienceReservationMock({ORIGINAL.session_id: ORIGINAL.availability}, account=account(TENANT))
@@ -61,6 +61,14 @@ def booking(monkeypatch):
     approval = Mock(side_effect=store_approval)
     monkeypatch.setattr(repo, "approve_decision", approval)
     work.get_work.return_value = {"status": "WAITING_DECISION", "revision": 2}
+    return svc, conn, connector, execution, pending
+
+
+def approve(pending_booking, monkeypatch):
+    svc, conn, connector, execution, pending = pending_booking
+    repo = service.approval_repository
+    approval = repo.approve_decision
+    work = service.work_repository
     svc.approve_consent(
         conn, tenant_id=TENANT, work_id=pending["work_id"], decision_id=pending["decision_id"],
         expected_revision=1, selected_option_id="approve", approved_by=ACTOR,
@@ -81,6 +89,11 @@ def booking(monkeypatch):
     assert task["business_key"] == "booking.create:" + record["approved_payload"]["quote_id"]
     connector.reset_mock()
     return svc, conn, connector, execution, task, record
+
+
+@pytest.fixture
+def booking(pending_booking, monkeypatch):
+    return approve(pending_booking, monkeypatch)
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
