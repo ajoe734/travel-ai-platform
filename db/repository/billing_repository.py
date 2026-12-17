@@ -130,6 +130,10 @@ def record_order_attribution(
     source_channel: str | None, source_customer_ref: str | None, evidence: dict[str, Any],
     attributed_at: str,
 ) -> dict[str, Any]:
+    # Match the UUID identity of the composite primary key before locking.
+    tenant_id, order_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text", (tenant_id, order_id),
+    ).fetchone()
     _lock_keys(conn, f"{tenant_id}:attribution:{order_id}")
     existing = conn.execute(
         f"SELECT {', '.join(_ATTRIBUTION_COLUMNS)} FROM order_attribution "
