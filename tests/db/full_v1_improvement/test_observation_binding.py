@@ -6,7 +6,7 @@ import pytest
 
 from db.repository.db import tenant_transaction
 from services.insights import InsightError, InsightService
-from services.insights.improvement_metrics import Case, Source
+from services.insights.improvement_metrics import Case, Order, Source
 
 NOW = "2026-01-03T00:00:00Z"
 WINDOW = dict(start=date(2026, 1, 2), end=date(2026, 1, 3), timezone="UTC",
@@ -88,3 +88,30 @@ def test_defer_until_revision(conn, tenant_a, proposal):
             svc.evaluate_observation_window(conn, **key, expected_revision=1, now=NOW, sources=[])
         svc.revise_proposal(conn, **key, expected_revision=1, **CHANGE)
         assert svc.set_observation_window(conn, **key, expected_revision=2, **WINDOW)["revision"] == 2
+
+
+def test_scale_identity_and_replay(conn, tenant_a, proposal):
+    svc = InsightService()
+    key = dict(tenant_id=tenant_a, proposal_id=proposal["id"])
+    request = dict(key, expected_revision=1)
+    sale = Order("a", "2026-01-01T12:00:00Z", "TWD", 100, 10, {}, currency_scale_ref="s1")
+    rows = tuple(replace(sale, id=day + scale, at=f"2026-01-{day}T12:00:00Z", currency_scale_ref=scale)
+                 for day in ("01", "02") for scale in ("s1", "s2"))
+    source = Source(tenant_a, tenant_a, "ota", "7", NOW, "UTC", "order", rows)
+    with tenant_transaction(conn, tenant_a):
+        svc.set_observation_window(conn, **request, **dict(WINDOW, source_keys=[("order", "ota")]))
+        first = svc.evaluate_observation_window(conn, **request, now=NOW, sources=[source])
+        assert len({r["result_hash"] for r in first["results"]}) == 8
+        assert [(r["coverage"]["period"], r["numerator"]["currency_scale_ref"],
+                 r["numerator"]["value"]) for r in first["results"]] == [
+            (period, scale, value) for period in ("baseline", "observation")
+            for scale in ("s1", "s2") for value in (90, None)]
+    with tenant_transaction(conn, tenant_a):
+        replay = replace(source, rows=rows[::-1])
+        assert svc.evaluate_observation_window(conn, **request, now=NOW, sources=[replay]) == first
+        changed = replace(source, rows=(*rows[:-1], replace(rows[-1], currency_scale_ref="s3")))
+        with pytest.raises(InsightError, match="RESULT_CONFLICT"):
+            svc.evaluate_observation_window(conn, **request, now=NOW, sources=[changed])
+        assert svc.get_observation_window(conn, **key, revision=1, now=NOW) == first
+        assert conn.execute("SELECT count(*) FROM operating_insight").fetchone() == (8,)
+        assert conn.execute("SELECT count(*) FROM merchant_discussion_message").fetchone() == (2,)

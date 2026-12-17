@@ -177,7 +177,10 @@ def test_late_final_usage_appends_actual_cost_and_excludes_incomplete_placeholde
     assert actual["supersedes_cost_id"] == incomplete["id"]
     assert replay["id"] == actual["id"]
     assert not any(row["cost_status"] == "INCOMPLETE" for row in summary["by_outcome"])
-    assert any(row["currency"] == "JPY" and row["amount_minor_units"] == 12 for row in summary["by_outcome"])
+    assert summary["by_outcome"] == [{
+        "outcome": "FAILED", "cost_status": "ACTUAL", "currency": "JPY",
+        "currency_scale_ref": "iso4217-minor-unit-0", "amount_minor_units": 12, "record_count": 1,
+    }]
 
 
 def test_cost_finalization_rejects_cross_case_or_kind_and_decimal_replay(conn, tenant_a, case_factory):
@@ -363,10 +366,15 @@ def test_cost_summary_excludes_prior_human_but_keeps_currencies_separate(conn, t
                 provider_usage_ref=key, occurred_at=_NOW, evidence={},
             )
         summary = billing_repository.cost_summary_by_outcome(conn, tenant_id=tenant_a, period_start=_NOW, period_end=_END)
-    amounts = {(row["outcome"], row["currency"]): row["amount_minor_units"] for row in summary["by_outcome"]}
+    amounts = {
+        (row["outcome"], row["cost_status"], row["currency"], row["currency_scale_ref"]): row["amount_minor_units"]
+        for row in summary["by_outcome"]
+    }
     assert summary["automatic_success_case_count"] == 1
-    assert amounts[("SUCCEEDED", "TWD")] == 10
-    assert amounts[("SUCCEEDED", "JPY")] == 20
+    assert amounts == {
+        ("SUCCEEDED", "ACTUAL", "TWD", "iso4217-minor-unit-2"): 10,
+        ("SUCCEEDED", "ACTUAL", "JPY", "iso4217-minor-unit-0"): 20,
+    }
 
 
 def test_billing_schema_has_rls_and_immutable_records_for_all_eng12_tables(
