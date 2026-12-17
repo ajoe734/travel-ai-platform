@@ -204,6 +204,8 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
         if source.kind not in ("order", "work", "case") or source.status not in (
                 "ok", "partial", "failed", "disconnected"):
             raise ValueError("unknown source kind or status")
+        if type(source.promotion) is not bool:
+            raise ValueError("explicit promotion flag required")
         identity = (source.kind, source.ref)
         if identity in seen:
             raise ValueError("expected one snapshot per source")
@@ -246,7 +248,7 @@ def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, mini
             "partial": partial, "source_failed": failed, "disconnected": disconnected,
             "empty": not rows and not (failed or disconnected or partial),
             "minimum_sample": minimum_sample, "insufficient_sample": count < minimum_sample,
-            "promotion": any(s.promotion for s in group), "causality": "not_established",
+            "promotion": any(s.promotion is True for s in group), "causality": "not_established",
         }
         yield {
             "tenant_id": tenant_id, "case_id": case_id, "query_version": f"improvement-{version}",
