@@ -21,3 +21,10 @@
 | 重連、租戶隔離、插話與同意 | get_transfer_followup、[事件排序](event_ordering.md)、[同意](consent.md) | `python -m pytest -q tests/db/full_v1_voice` 17 通過，含新連線及跨租戶拒絕。另於 `371d862` 執行 `pg_ctl restart`，以 app_role 逐租戶重讀 5 筆合成事件，核對 transfer_id、session_id 與 get_case，退出 0。其後僅加回滾測試及文件。 |
 
 `python3 scripts/validate_repository.py` 為靜態檢查。全庫 CI 與 Antigravity2 獨審以 handoff 候選為準。未連真實供應商、執行外部聯絡或部署。
+
+## #79 還原演練退修與重驗
+
+[舊候選 d4ddb18 的 DB 檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/50081471690/job/154403105832) 退出 1，220 通過、1 失敗。還原演練的 seed_synthetic_operations 將舊參數 session_id 傳給 FulfillmentService.accept_order。依 [#90 決策](../../../support/unblock/FV1-VOICE-DEV-3/FV1-VOICE-DEV-3-UNBLOCK-PLANNING-DECISION.md) 普通合併 dev `1c1b7c3`，包含 #88 的 _accept_booking 與指定來源報價修復。合併版 `8900d26` 的樹為 `b6db1ce0`，上述語音實作及測試與舊候選一致。
+
+- 合併版執行前述語音單元測試 42 通過，`python -m pytest -q tests/full_v1/ops/test_recovery_quote_contract.py` 7 通過，均無失敗或略過。兩項與 repository validation 均退出 0。
+- 本輪 VM 未啟動資料庫。[#79 同版 CI](https://github.com/ajoe734/travel-ai-platform/pull/79/checks) 的 db-repository-tests 執行 `pytest tests/db -v`，須核對 full_v1_voice、test_voice_multimedia.py 與 test_full_backup_restore_and_restart_reconciliation_rehearsal。最終候選、run 與結果記於本卡 handoff。上表語音重啟證據沿用原實作版本，整體還原演練另驗。
