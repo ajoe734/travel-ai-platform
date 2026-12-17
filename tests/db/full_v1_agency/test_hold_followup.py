@@ -47,9 +47,9 @@ def _fixture(tenant, work, deadline=ROOM_DEADLINE, revision=1, quote_id="q1"):
     return quote, rows
 
 
-def _plan(tenant, work, now, **kw):
+def _plan(tenant, work, now, lead=LEAD, **kw):
     quote, rows = _fixture(tenant, work, **kw)
-    state = aggregate_itinerary(rows, quote=quote, now=now, lead=LEAD)
+    state = aggregate_itinerary(rows, quote=quote, now=now, lead=lead)
     return state, plan_work(state, case_id=CASE, origins=ORIGINS, now=now)
 
 
@@ -377,3 +377,160 @@ def test_pg_cross_quote_invalidation_and_rev1_replay_preserves_rev2(
             business_key=spec_q2_rev2.business_key,
         )
     assert rev2_row["status"] == "NEW"
+
+
+def test_pg_lead_adjustment_cancels_old_rebuilds_new_and_keeps_check_unique(
+    conn, tenant_a, case_factory, work_factory
+):
+    work = work_factory(tenant_a, case_factory(tenant_a))
+    t_0245 = ROOM_DEADLINE - LEAD
+    _, (old_15m,) = _plan(tenant_a, work, t_0245, lead=LEAD)
+    with db.tenant_transaction(conn, tenant_a):
+        persist_work(conn, [old_15m])
+
+    # 1) 02:45 將 lead 調整為 10m（新風險點 02:50 之前）：取消舊工作且尚無新工作
+    st_early_10m, empty_early = _plan(tenant_a, work, t_0245, lead=timedelta(minutes=10))
+    assert empty_early == []
+    auth_10m = projection_version(st_early_10m)
+    with db.tenant_transaction(conn, tenant_a):
+        create, stale = reconcile_work(
+            st_early_10m,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0245,
+            authoritative=auth_10m,
+        )
+        assert create == [] and stale == [old_15m]
+        cancel_res = cancel_stale(conn, stale)
+        assert cancel_res["cancelled"] == [old_15m.business_key]
+        old_row = tasks.get_execution_task_by_business_key(
+            conn, tenant_id=tenant_a, operation=old_15m.operation, business_key=old_15m.business_key
+        )
+        assert old_row["status"] == "CANCELLED"
+
+        # 2) 02:46 收到過時 lead=15m 喚醒重播，搭配 authoritative 不得重建舊工作
+        t_0246 = ROOM_DEADLINE - timedelta(minutes=14)
+        st_stale_0246, _ = _plan(tenant_a, work, t_0246, lead=LEAD)
+        c_replay, s_replay = reconcile_work(
+            st_stale_0246,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0246,
+            authoritative=auth_10m,
+        )
+        assert c_replay == [] and s_replay == []
+        assert _active_hold_specs(conn, tenant_a, work) == []
+
+    # 3) 02:50 到新風險點：reconcile_work 產出 new_10m 並可無衝突 persist 與回查
+    t_0250 = ROOM_DEADLINE - timedelta(minutes=10)
+    st_due_10m, (new_10m,) = _plan(tenant_a, work, t_0250, lead=timedelta(minutes=10))
+    assert new_10m.business_key != old_15m.business_key
+    with db.tenant_transaction(conn, tenant_a):
+        c_due, s_due = reconcile_work(
+            st_due_10m,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0250,
+            authoritative=projection_version(st_due_10m),
+        )
+        assert c_due == [new_10m] and s_due == []
+        persist_work(conn, c_due)
+
+        old_lookup = tasks.get_execution_task_by_business_key(
+            conn, tenant_id=tenant_a, operation=old_15m.operation, business_key=old_15m.business_key
+        )
+        new_lookup = tasks.get_execution_task_by_business_key(
+            conn, tenant_id=tenant_a, operation=new_10m.operation, business_key=new_10m.business_key
+        )
+        assert old_lookup["status"] == "CANCELLED"
+        assert new_lookup["status"] == "NEW"
+        assert new_lookup["request_snapshot"]["origin_operation"] == "op-room"
+
+        # 4) 02:55 收到舊喚醒 lead=15m 重播：不撤銷 new_10m 亦不補建 old_15m
+        t_0255 = ROOM_DEADLINE - timedelta(minutes=5)
+        st_stale_0255, _ = _plan(tenant_a, work, t_0255, lead=LEAD)
+        c_0255, s_0255 = reconcile_work(
+            st_stale_0255,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0255,
+            authoritative=auth_10m,
+        )
+        assert c_0255 == [] and s_0255 == []
+
+        # 5) new_10m 進入在途 (WAITING)，再於窗內調整 lead=20m：不改寫在途工作，另建 new_20m
+        tasks.update_task_status(
+            conn,
+            tenant_id=tenant_a,
+            task_id=new_lookup["id"],
+            expected_revision=new_lookup["revision"],
+            new_status="WAITING",
+        )
+        st_20m, (new_20m,) = _plan(tenant_a, work, t_0255, lead=timedelta(minutes=20))
+        c_20m, s_20m = reconcile_work(
+            st_20m,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0255,
+            authoritative=projection_version(st_20m),
+        )
+        assert c_20m == [new_20m] and s_20m == [new_10m]
+        cancel_in_flight = cancel_stale(conn, s_20m)
+        assert cancel_in_flight["left_in_flight"] == [new_10m.business_key]
+        persist_work(conn, c_20m)
+        assert (
+            tasks.get_execution_task(conn, tenant_id=tenant_a, task_id=new_lookup["id"])["status"]
+            == "WAITING"
+        )
+        assert (
+            tasks.get_execution_task_by_business_key(
+                conn, tenant_id=tenant_a, operation=new_20m.operation, business_key=new_20m.business_key
+            )["status"]
+            == "NEW"
+        )
+
+    # 6) 03:00 到期：不同 lead 皆產生同一筆唯一 CHECK，取消未領取的 new_20m，不改寫在途 new_10m
+    st_due_chk_10m, (chk_10m,) = _plan(
+        tenant_a, work, ROOM_DEADLINE, lead=timedelta(minutes=10)
+    )
+    _, (chk_15m,) = _plan(tenant_a, work, ROOM_DEADLINE, lead=LEAD)
+    assert chk_10m.business_key == chk_15m.business_key
+    assert chk_10m.request_hash == chk_15m.request_hash
+
+    with db.tenant_transaction(conn, tenant_a):
+        c_chk, s_chk = reconcile_work(
+            st_due_chk_10m,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=ROOM_DEADLINE,
+            authoritative=projection_version(st_due_chk_10m),
+        )
+        assert c_chk == [chk_10m]
+        assert {s.business_key for s in s_chk} == {new_10m.business_key, new_20m.business_key}
+        cancel_chk_res = cancel_stale(conn, s_chk)
+        assert cancel_chk_res["cancelled"] == [new_20m.business_key]
+        assert cancel_chk_res["left_in_flight"] == [new_10m.business_key]
+        persist_work(conn, c_chk)
+        # 以另一 lead 重播 CHECK 仍為等冪同一列
+        persist_work(conn, [chk_15m])
+
+        all_rows = tasks.list_tasks_for_work(conn, tenant_id=tenant_a, work_id=work)
+        check_rows = [r for r in all_rows if r["operation"] == "agency.hold_expiry_check"]
+        assert len(check_rows) == 1
+        assert check_rows[0]["business_key"] == chk_10m.business_key
+        assert (
+            tasks.get_execution_task_by_business_key(
+                conn, tenant_id=tenant_a, operation=new_20m.operation, business_key=new_20m.business_key
+            )["status"]
+            == "CANCELLED"
+        )
+        assert (
+            tasks.get_execution_task(conn, tenant_id=tenant_a, task_id=new_lookup["id"])["status"]
+            == "WAITING"
+        )

@@ -26,7 +26,7 @@ CHECK_OPERATION = "agency.hold_expiry_check"
 _KINDS = {"FOLLOWUP": FOLLOWUP_OPERATION, "CHECK": CHECK_OPERATION}
 HOLD_OPERATIONS = frozenset(_KINDS.values())
 _KIND_ORDER = {"FOLLOWUP": 1, "CHECK": 2}
-KEY_VERSION = "hold-followup-v2"
+KEY_VERSION = "hold-followup-v3"
 POSTCONDITION_VERSION = "hold-followup-v1"
 # 只取消尚未被執行層領取的工作；其餘（含在途）不改寫。
 CANCELLABLE_STATUS = frozenset({"NEW", "READY"})
@@ -62,10 +62,11 @@ def _state_scope(state: ItineraryState) -> Scope:
 
 @dataclass(frozen=True)
 class ProjectionVersion:
-    """權威投影版本快照，用於防止舊報價或舊觀察重播造成狀態倒退。"""
+    """權威投影版本快照，用於防止舊報價、舊觀察或舊排程重播造成狀態倒退。"""
 
     scope: Scope
     segment_revisions: Mapping[str, int]
+    segment_risk_at: Mapping[str, datetime | None] | None = None
 
     def __post_init__(self) -> None:
         _validate_scope(self.scope)
@@ -76,13 +77,27 @@ class ProjectionVersion:
                 raise ValueError(f"分段 {item} 的權威版本無效")
             normalized[item] = rev
         object.__setattr__(self, "segment_revisions", MappingProxyType(normalized))
+        if self.segment_risk_at is not None:
+            normalized_risks: dict[str, datetime | None] = {}
+            for item, risk in sorted(self.segment_risk_at.items()):
+                _require_non_empty(item, "分段")
+                if item not in normalized:
+                    raise ValueError(f"分段 {item} 缺少權威版本")
+                normalized_risks[item] = _utc(risk) if risk is not None else None
+            object.__setattr__(
+                self, "segment_risk_at", MappingProxyType(normalized_risks)
+            )
 
 
 def projection_version(state: ItineraryState) -> ProjectionVersion:
     """由當前最新 ItineraryState 萃取權威投影版本。"""
     scope = _state_scope(state)
     revs = {item: seg.source.revision for item, seg in sorted(state.segments.items())}
-    return ProjectionVersion(scope=scope, segment_revisions=revs)
+    risks = {
+        item: (_utc(seg.risk_at) if seg.risk_at is not None else None)
+        for item, seg in sorted(state.segments.items())
+    }
+    return ProjectionVersion(scope=scope, segment_revisions=revs, segment_risk_at=risks)
 
 
 @dataclass(frozen=True)
@@ -112,8 +127,14 @@ class WorkSpec:
             raise ValueError("觀察版本必須為正整數")
         if not isinstance(self.contact_sent, bool):
             raise ValueError("contact_sent 必須為布林值")
-        object.__setattr__(self, "hold_until", _utc(self.hold_until))
-        object.__setattr__(self, "run_at", _utc(self.run_at))
+        hold_utc = _utc(self.hold_until)
+        run_utc = _utc(self.run_at)
+        if self.kind == "CHECK" and run_utc != hold_utc:
+            raise ValueError("CHECK 工作的 run_at 必須等於 hold_until")
+        if self.kind == "FOLLOWUP" and run_utc >= hold_utc:
+            raise ValueError("FOLLOWUP 工作的 run_at 必須早於 hold_until")
+        object.__setattr__(self, "hold_until", hold_utc)
+        object.__setattr__(self, "run_at", run_utc)
 
     @property
     def operation(self) -> str:
@@ -134,6 +155,7 @@ class WorkSpec:
                 self.origin_operation,
                 self.observation_revision,
                 self.hold_until.isoformat(),
+                self.run_at.isoformat(),
                 self.kind,
             ],
             separators=(",", ":"),
@@ -143,7 +165,7 @@ class WorkSpec:
     @property
     def business_key(self) -> str:
         digest = hashlib.sha256(self._identity_canonical.encode("utf-8")).hexdigest()
-        return f"agency.hold.{self.kind.lower()}:v2:{digest}"
+        return f"agency.hold.{self.kind.lower()}:v3:{digest}"
 
     @property
     def identity_key(self) -> tuple[str, str]:
@@ -249,13 +271,30 @@ def plan_work(
     out: list[WorkSpec] = []
     for item, seg in _holds(state):
         row = seg.source
-        if (
+        auth_rev = (
+            authoritative.segment_revisions.get(item, 0)
+            if authoritative is not None
+            else 0
+        )
+        if authoritative is not None and row.revision < auth_rev:
+            continue
+        has_auth_risk = (
             authoritative is not None
-            and row.revision < authoritative.segment_revisions.get(item, 0)
-        ):
+            and authoritative.segment_risk_at is not None
+            and row.revision == auth_rev
+            and item in authoritative.segment_risk_at
+        )
+        auth_risk = (
+            authoritative.segment_risk_at[item]
+            if has_auth_risk and authoritative is not None and authoritative.segment_risk_at is not None
+            else None
+        )
+        if has_auth_risk and auth_risk is None:
             continue
         deadline = _utc(row.hold_until)  # type: ignore[arg-type]
         if seg.risk_at is not None and seg.risk_at <= now < deadline:
+            if has_auth_risk and _utc(seg.risk_at) != auth_risk:
+                continue
             out.append(
                 _spec(
                     "FOLLOWUP",
@@ -318,6 +357,16 @@ def is_actionable(
             return False
         if spec.observation_revision < authoritative.segment_revisions.get(spec.item, 0):
             return False
+        if (
+            authoritative.segment_risk_at is not None
+            and spec.item in authoritative.segment_risk_at
+            and spec.observation_revision == authoritative.segment_revisions.get(spec.item, 0)
+        ):
+            auth_risk = authoritative.segment_risk_at[spec.item]
+            if auth_risk is None:
+                return False
+            if spec.kind == "FOLLOWUP" and spec.run_at != auth_risk:
+                return False
     planned = plan_work(
         state, case_id=case_id, origins=origins, now=now, authoritative=authoritative
     )
@@ -387,6 +436,19 @@ def reconcile_work(
         if seg.source.revision < watermark.get(item, 0)
     }
 
+    stale_schedule_items: set[str] = set()
+    if authoritative is not None and authoritative.segment_risk_at is not None:
+        for item, seg in state.segments.items():
+            if item in regressed_items:
+                continue
+            if (
+                item in authoritative.segment_risk_at
+                and seg.source.revision == authoritative.segment_revisions.get(item, 0)
+            ):
+                seg_risk = _utc(seg.risk_at) if seg.risk_at is not None else None
+                if seg_risk != authoritative.segment_risk_at[item]:
+                    stale_schedule_items.add(item)
+
     wanted: dict[tuple[str, str], WorkSpec] = {}
     for spec in plan_work(
         state, case_id=case_id, origins=origins, now=now, authoritative=authoritative
@@ -399,6 +461,13 @@ def reconcile_work(
         if spec.identity_key in wanted:
             raise ValueError("規劃工作識別衝突")
         wanted[spec.identity_key] = spec
+
+    for key, spec in wanted.items():
+        existing_spec = have.get(key)
+        if existing_spec is not None and (
+            existing_spec.request_hash != spec.request_hash or existing_spec != spec
+        ):
+            raise ValueError("既有工作與規劃工作同鍵異內容衝突")
 
     create = [spec for key, spec in wanted.items() if key not in have]
 
@@ -414,6 +483,23 @@ def reconcile_work(
                 and spec.observation_revision >= watermark.get(spec.item, 0)
             ):
                 continue
+            slot = (spec.item, spec.observation_revision, spec.hold_until)
+            if (
+                spec.kind == "FOLLOWUP"
+                and spec.item in stale_schedule_items
+                and authoritative is not None
+                and authoritative.segment_risk_at is not None
+                and seg is not None
+                and seg.source.status == "HELD"
+                and seg.source.hold_until is not None
+                and spec.observation_revision == state_rev
+                and spec.hold_until == _utc(seg.source.hold_until)
+                and spec.origin_operation == (origins.get(spec.item) or "").strip()
+                and authoritative.segment_risk_at.get(spec.item) == spec.run_at
+                and _KIND_ORDER[spec.kind] >= existing_max_kind.get(slot, 0)
+                and now < spec.hold_until
+            ):
+                continue
             expected_run_at = (
                 _utc(seg.risk_at)
                 if spec.kind == "FOLLOWUP" and seg is not None and seg.risk_at is not None
@@ -423,7 +509,6 @@ def reconcile_work(
                     else None
                 )
             )
-            slot = (spec.item, spec.observation_revision, spec.hold_until)
             if (
                 seg is not None
                 and seg.source.status == "HELD"
@@ -434,6 +519,17 @@ def reconcile_work(
                 and expected_run_at == spec.run_at
                 and _KIND_ORDER[spec.kind] >= existing_max_kind.get(slot, 0)
                 and now < spec.run_at
+                and not (
+                    spec.item in stale_schedule_items
+                    and (
+                        spec.kind == "FOLLOWUP"
+                        or (
+                            authoritative is not None
+                            and authoritative.segment_risk_at is not None
+                            and authoritative.segment_risk_at.get(spec.item) is None
+                        )
+                    )
+                )
             ):
                 continue
         stale.append(spec)

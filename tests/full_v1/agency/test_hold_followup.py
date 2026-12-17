@@ -11,6 +11,8 @@ from services.agency.hold_followup import (
     CHECK_OPERATION,
     FOLLOWUP_OPERATION,
     HOLD_OPERATIONS,
+    ProjectionVersion,
+    WorkSpec,
     cancel_stale,
     is_actionable,
     next_wakeup,
@@ -442,7 +444,7 @@ def test_spec_from_task_rejects_mismatched_key_or_hash_or_facts():
         "request_snapshot": w.snapshot,
     }
     with pytest.raises(ValueError):
-        spec_from_task({**base_row, "business_key": "agency.hold.followup:v2:tampered"})
+        spec_from_task({**base_row, "business_key": "agency.hold.followup:v3:tampered"})
     with pytest.raises(ValueError):
         spec_from_task({**base_row, "request_hash": "0" * 64})
     with pytest.raises(ValueError):
@@ -533,3 +535,322 @@ def test_cancel_stale_rejects_mismatched_hash():
 
     with pytest.raises(IdempotencyConflict):
         cancel_stale(_DummyConn(), [w], repo=_MismatchRepo())
+
+
+# --- Finding 4：lead 調整導致 run_at 變更時之跟催辨識與舊排程防倒退 ---
+
+
+def test_lead_adjustment_in_window_replaces_followup_and_keeps_actionable():
+    # Codex 最小重現：lead=15m (02:45) 寫入後，於風險窗內 02:55 合法調為 lead=10m (02:50)
+    (old,) = plan(HOLD["room"] - LEAD)
+    now = HOLD["room"] - timedelta(minutes=5)
+    b = aggregate_itinerary(rows(), quote=BASE, now=now, lead=timedelta(minutes=10))
+    kw = dict(case_id=CASE, origins=ORIGINS, now=now, authoritative=projection_version(b))
+
+    (new,) = plan_work(b, **kw)
+    assert new.kind == "FOLLOWUP" and new.run_at == HOLD["room"] - timedelta(minutes=10)
+    assert old.business_key != new.business_key
+    assert old.task_id != new.task_id
+    assert not is_actionable(old, b, **kw)
+    assert is_actionable(new, b, **kw)
+    assert reconcile_work(b, [old], **kw) == ([new], [old])
+
+    # 窗內反向延長 lead (10m -> 20m，02:50 -> 02:40) 亦應替換為新版有效跟催
+    b_longer = aggregate_itinerary(rows(), quote=BASE, now=now, lead=timedelta(minutes=20))
+    kw_longer = dict(
+        case_id=CASE, origins=ORIGINS, now=now, authoritative=projection_version(b_longer)
+    )
+    (new_longer,) = plan_work(b_longer, **kw_longer)
+    assert new_longer.run_at == HOLD["room"] - timedelta(minutes=20)
+    assert new_longer.business_key != new.business_key
+    assert not is_actionable(new, b_longer, **kw_longer)
+    assert is_actionable(new_longer, b_longer, **kw_longer)
+    assert reconcile_work(b_longer, [new], **kw_longer) == ([new_longer], [new])
+
+
+def test_lead_adjustment_before_new_risk_cancels_old_then_creates_new_at_risk():
+    # 在 02:45 將 lead 從 15m 改為 10m（新風險點 02:50 尚未到達）
+    t_0245 = HOLD["room"] - LEAD
+    (old,) = plan(t_0245)
+    b_early = aggregate_itinerary(
+        rows(), quote=BASE, now=t_0245, lead=timedelta(minutes=10)
+    )
+    kw_early = dict(
+        case_id=CASE, origins=ORIGINS, now=t_0245, authoritative=projection_version(b_early)
+    )
+
+    assert plan_work(b_early, **kw_early) == []
+    assert next_wakeup(b_early, now=t_0245) == HOLD["room"] - timedelta(minutes=10)
+    assert not is_actionable(old, b_early, **kw_early)
+    assert reconcile_work(b_early, [old], **kw_early) == ([], [old])
+
+    # 到新風險點 02:50 與窗內 02:55 時可無衝突建立新跟催
+    for t_due in (
+        HOLD["room"] - timedelta(minutes=10),
+        HOLD["room"] - timedelta(minutes=5),
+    ):
+        b_due = aggregate_itinerary(
+            rows(), quote=BASE, now=t_due, lead=timedelta(minutes=10)
+        )
+        kw_due = dict(
+            case_id=CASE, origins=ORIGINS, now=t_due, authoritative=projection_version(b_due)
+        )
+        create, stale = reconcile_work(b_due, [], **kw_due)
+        assert len(create) == 1 and stale == []
+        new = create[0]
+        assert new.kind == "FOLLOWUP" and new.run_at == HOLD["room"] - timedelta(minutes=10)
+        assert new.business_key != old.business_key
+        assert is_actionable(new, b_due, **kw_due)
+
+
+def test_stale_lead_wakeup_replay_cannot_regress_schedule():
+    # 權威已改為 lead=10m (02:50)；舊喚醒仍帶 lead=15m (02:45)
+    (old_15m,) = plan(HOLD["room"] - LEAD)
+    t_0250 = HOLD["room"] - timedelta(minutes=10)
+    b_auth_10m = aggregate_itinerary(
+        rows(), quote=BASE, now=t_0250, lead=timedelta(minutes=10)
+    )
+    auth_10m = projection_version(b_auth_10m)
+    (new_10m,) = plan_work(
+        b_auth_10m, case_id=CASE, origins=ORIGINS, now=t_0250, authoritative=auth_10m
+    )
+
+    # 1) 新風險前 (02:46)：舊喚醒不得建立過時 02:45 FOLLOWUP，old_15m 不可執行
+    t_0246 = HOLD["room"] - timedelta(minutes=14)
+    st_stale_0246 = aggregate_itinerary(rows(), quote=BASE, now=t_0246, lead=LEAD)
+    assert (
+        plan_work(
+            st_stale_0246, case_id=CASE, origins=ORIGINS, now=t_0246, authoritative=auth_10m
+        )
+        == []
+    )
+    assert (
+        reconcile_work(
+            st_stale_0246, [], case_id=CASE, origins=ORIGINS, now=t_0246, authoritative=auth_10m
+        )
+        == ([], [])
+    )
+    assert not is_actionable(
+        old_15m, st_stale_0246, case_id=CASE, origins=ORIGINS, now=t_0246, authoritative=auth_10m
+    )
+
+    # 2) 窗內 (02:55)：舊喚醒不得撤銷已存在的新版 new_10m；若殘留混合僅清 old_15m
+    t_0255 = HOLD["room"] - timedelta(minutes=5)
+    st_stale_0255 = aggregate_itinerary(rows(), quote=BASE, now=t_0255, lead=LEAD)
+    assert (
+        reconcile_work(
+            st_stale_0255,
+            [new_10m],
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0255,
+            authoritative=auth_10m,
+        )
+        == ([], [])
+    )
+    assert (
+        reconcile_work(
+            st_stale_0255,
+            [old_15m, new_10m],
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0255,
+            authoritative=auth_10m,
+        )
+        == ([], [old_15m])
+    )
+
+    # 極早時鐘 (02:40) + 過時 lead=15m 重播：仍不可誤保留 old_15m，必須保留 new_10m
+    t_0240 = HOLD["room"] - timedelta(minutes=20)
+    st_stale_0240 = aggregate_itinerary(rows(), quote=BASE, now=t_0240, lead=LEAD)
+    assert (
+        reconcile_work(
+            st_stale_0240,
+            [old_15m, new_10m],
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0240,
+            authoritative=auth_10m,
+        )
+        == ([], [old_15m])
+    )
+
+    # 3) 反向延長：權威為 lead=20m (02:40)，舊喚醒帶 lead=10m (02:50)
+    b_auth_20m = aggregate_itinerary(
+        rows(), quote=BASE, now=t_0240, lead=timedelta(minutes=20)
+    )
+    auth_20m = projection_version(b_auth_20m)
+    (new_20m,) = plan_work(
+        b_auth_20m, case_id=CASE, origins=ORIGINS, now=t_0240, authoritative=auth_20m
+    )
+    for t_replay in (HOLD["room"] - timedelta(minutes=15), t_0255):
+        st_stale_10m = aggregate_itinerary(
+            rows(), quote=BASE, now=t_replay, lead=timedelta(minutes=10)
+        )
+        assert (
+            reconcile_work(
+                st_stale_10m,
+                [new_20m],
+                case_id=CASE,
+                origins=ORIGINS,
+                now=t_replay,
+                authoritative=auth_20m,
+            )
+            == ([], [])
+        )
+        assert (
+            reconcile_work(
+                st_stale_10m,
+                [new_10m, new_20m],
+                case_id=CASE,
+                origins=ORIGINS,
+                now=t_replay,
+                authoritative=auth_20m,
+            )
+            == ([], [new_10m])
+        )
+
+    # 4) 權威同版已非 HELD（segment_risk_at={"room": None}）：舊喚醒不建立亦清掉殘留 FOLLOWUP
+    auth_confirmed_same_rev = ProjectionVersion(
+        scope=SCOPE,
+        segment_revisions=auth_10m.segment_revisions,
+        segment_risk_at={**dict(auth_10m.segment_risk_at or {}), "room": None},
+    )
+    assert (
+        plan_work(
+            st_stale_0255,
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0255,
+            authoritative=auth_confirmed_same_rev,
+        )
+        == []
+    )
+    assert not is_actionable(
+        old_15m,
+        st_stale_0255,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=t_0255,
+        authoritative=auth_confirmed_same_rev,
+    )
+    assert (
+        reconcile_work(
+            st_stale_0255,
+            [old_15m],
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0255,
+            authoritative=auth_confirmed_same_rev,
+        )
+        == ([], [old_15m])
+    )
+
+
+def test_lead_adjustments_keep_expiry_check_unique():
+    leads = [
+        timedelta(minutes=15),
+        timedelta(minutes=10),
+        timedelta(minutes=20),
+        timedelta(minutes=1),
+    ]
+    checks = []
+    for instant in (HOLD["room"], HOLD["room"] + timedelta(minutes=5)):
+        for ld in leads:
+            st = aggregate_itinerary(rows(), quote=BASE, now=instant, lead=ld)
+            (chk,) = [
+                w
+                for w in plan_work(
+                    st,
+                    case_id=CASE,
+                    origins=ORIGINS,
+                    now=instant,
+                    authoritative=projection_version(st),
+                )
+                if w.item == "room"
+            ]
+            assert chk.kind == "CHECK" and chk.run_at == HOLD["room"]
+            checks.append(chk)
+
+    assert len({c.business_key for c in checks}) == 1
+    assert len({c.task_id for c in checks}) == 1
+    assert len({c.request_hash for c in checks}) == 1
+    canonical_check = checks[0]
+
+    # 到期時，不同 lead 遺留的多個 FOLLOWUP 皆轉 stale，只建立一筆唯一 CHECK
+    followups = []
+    for ld in leads:
+        t_f = HOLD["room"] - ld
+        st_f = aggregate_itinerary(rows(), quote=BASE, now=t_f, lead=ld)
+        followups.extend(plan_work(st_f, case_id=CASE, origins=ORIGINS, now=t_f))
+    assert len({f.business_key for f in followups}) == len(leads)
+
+    st_due = aggregate_itinerary(
+        rows(), quote=BASE, now=HOLD["room"], lead=timedelta(minutes=10)
+    )
+    create, stale = reconcile_work(
+        st_due,
+        followups,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=HOLD["room"],
+        authoritative=projection_version(st_due),
+    )
+    assert create == [canonical_check]
+    assert {s.business_key for s in stale} == {f.business_key for f in followups}
+
+    # 到期後收到舊 lead 喚醒（到期與未到期時鐘）皆保 CHECK 且不補建 FOLLOWUP
+    for replay_now in (HOLD["room"], HOLD["room"] - timedelta(minutes=5)):
+        st_replay = aggregate_itinerary(rows(), quote=BASE, now=replay_now, lead=LEAD)
+        assert (
+            reconcile_work(
+                st_replay,
+                [canonical_check],
+                case_id=CASE,
+                origins=ORIGINS,
+                now=replay_now,
+                authoritative=projection_version(st_due),
+            )
+            == ([], [])
+        )
+
+
+def test_reconcile_rejects_same_key_different_hash_conflict():
+    now = HOLD["room"] - LEAD
+    (w,) = plan(now)
+    mismatched = replace(w, contact_sent=True)
+    assert mismatched.business_key == w.business_key
+    assert mismatched.request_hash != w.request_hash
+    with pytest.raises(ValueError, match="同鍵異內容衝突"):
+        reconcile_work(state(now), [mismatched], case_id=CASE, origins=ORIGINS, now=now)
+
+
+def test_work_spec_validates_run_at_invariants():
+    now = HOLD["room"] - LEAD
+    (f,) = plan(now)
+    with pytest.raises(ValueError):
+        WorkSpec(
+            "FOLLOWUP",
+            f.tenant_id,
+            f.case_id,
+            f.work_id,
+            f.quote_id,
+            f.item,
+            f.origin_operation,
+            f.observation_revision,
+            f.hold_until,
+            f.hold_until,
+        )
+    with pytest.raises(ValueError):
+        WorkSpec(
+            "CHECK",
+            f.tenant_id,
+            f.case_id,
+            f.work_id,
+            f.quote_id,
+            f.item,
+            f.origin_operation,
+            f.observation_revision,
+            f.hold_until,
+            f.hold_until - timedelta(minutes=1),
+        )
