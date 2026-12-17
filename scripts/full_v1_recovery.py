@@ -33,6 +33,7 @@ REHEARSAL_LOCK_KEY = 41922
 
 SESSION_ID = "fv1-recovery-session-01"
 REFUND_CONNECTOR_ACCOUNT_ID = str(uuid5(NAMESPACE_DNS, "fv1-recovery-refund-connector"))
+REHEARSAL_ACTOR = str(uuid5(NAMESPACE_DNS, "fv1-recovery-operator"))
 PRODUCT_ID = "fv1-recovery-experience"
 BOOKING_SOURCE_ACCOUNT = str(uuid5(NAMESPACE_DNS, "fv1-recovery-inventory-account"))
 
@@ -110,11 +111,12 @@ def configuration(env: dict[str, str]) -> dict[str, dict[str, str]]:
         gssencmode="disable",
     )
     app_user = f"{source_db}_app"
+    app = dict(common, user=app_user, password=app_pw, options=f"-c app.actor_id={REHEARSAL_ACTOR}")
     return {
         "source_admin": dict(common, dbname=source_db, user="postgres", password=admin_pw),
-        "source_app": dict(common, dbname=source_db, user=app_user, password=app_pw),
+        "source_app": dict(app, dbname=source_db),
         "target_admin": dict(common, dbname=target_db, user="postgres", password=admin_pw),
-        "target_app": dict(common, dbname=target_db, user=app_user, password=app_pw),
+        "target_app": dict(app, dbname=target_db),
     }
 
 
@@ -549,7 +551,7 @@ def _create_order_chain(
 
 def _create_publication_approval(
     conn: Any, *, tenant_id: str, work_id: str, service_id: str, version: int, content: dict[str, Any],
-    targets: list[tuple[str, str]],
+    targets: list[tuple[str, str]], approved_at: str = T_APPROVE, expires_at: str = T_EXPIRES,
 ) -> str:
     from db.repository import approval_repository
     from services.authorization import canonical_json
@@ -560,13 +562,13 @@ def _create_publication_approval(
     approval_repository.create_decision_request(
         conn, tenant_id=tenant_id, decision_id=decision_id, revision=1, work_id=work_id,
         decision_type="SERVICE_VERSION_APPROVAL", options=[{"option_id": "approve"}],
-        payload_hash=payload_hash, target_revision=version, expires_at=T_EXPIRES,
+        payload_hash=payload_hash, target_revision=version, expires_at=expires_at,
         requested_role="MERCHANT_ADMIN", display_payload=payload,
     )
     approval_repository.approve_decision(
         conn, tenant_id=tenant_id, decision_id=decision_id, reviewed_revision=1,
         selected_option_id="approve", approval_id=approval_id,
-        approved_by={"actor_kind": "HUMAN_MERCHANT", "actor_id": "rehearsal-merchant"},
+        approved_by={"actor_kind": "HUMAN_MERCHANT", "actor_id": REHEARSAL_ACTOR},
         verified_actor_ref="rehearsal-merchant", approved_payload=payload,
         payload_hash=payload_hash,
         scope_manifest=[
@@ -580,9 +582,66 @@ def _create_publication_approval(
             }
             for channel, account in targets
         ],
-        approved_at=T_APPROVE, expires_at=T_EXPIRES,
+        approved_at=approved_at, expires_at=expires_at,
     )
     return approval_id
+
+
+def _prepare_publication_draft(ctx, case_id, work_id, service_id, targets):
+    """發布守衛以資料庫時鐘重新驗證同意與版本，與訂位的固定時鐘分開。"""
+    from db.repository import publication_repository
+    from db.seeds.full_v1 import source
+    from services.data_governance.access import consent
+    from services.insights import InsightService
+    from services.publication.service import PublicationService
+    from services.source_context import service as sources
+    from services.source_context.model import Fact
+
+    conn = ctx.conn
+    now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    until = now + timedelta(hours=1)
+    account_id, source_id, key = str(uuid4()), str(uuid4()), str(uuid4())
+    conn.execute("INSERT INTO source_account (tenant_id,id,source_id,channel) VALUES (%s,%s,%s,'OTA')",
+                 (ctx.tenant, account_id, source_id))
+    ref = source({"store": ctx.tenant, "account": account_id, "source": source_id})
+    ref.update(purpose="guest_terms", external_ref=key, source_revision="1", observed_at=now.isoformat())
+    title = "合歡山日出團"
+    sources.record(ctx, ref, source_id=key, expected_revision=0, fragment_ref="brief:1",
+                   confirmed=True, kind="MERCHANT", facts=[
+                       Fact(service_id, channel, "title", title, title, now, until) for channel, _ in targets
+                   ])
+    consent(ctx, key, "guest_terms", revision=1, evidence_ref="synthetic:brief", allowed_until=until,
+            retain_until=until, retention_basis="BUSINESS", allow_derivation=True)
+    insights = InsightService()
+    proposal = insights.propose_change(
+        conn, tenant_id=ctx.tenant, case_id=case_id, work_id=work_id, insight_id=None,
+        evidence_refs=[{"ref": key}], hypothesis_refs=[], content_diff={"title": title},
+        cost_impact={"labor": "0"}, shared_resource_impact={"guide": "unchanged"}, required_material=[],
+    )
+    content = insights.approve_proposal_for_service_version(
+        conn, tenant_id=ctx.tenant, proposal_id=proposal["id"], expected_revision=proposal["revision"],
+        now=now.isoformat(), base_content={}, ctx=ctx, service_id=service_id,
+        channels={channel: ["title"] for channel, _ in targets},
+    )
+    approval = _create_publication_approval(
+        conn, tenant_id=ctx.tenant, work_id=work_id, service_id=service_id, version=1, content=content,
+        targets=targets, approved_at=now.isoformat(), expires_at=until.isoformat(),
+    )
+    for channel, account in targets:
+        publication_repository.set_channel_access(
+            conn, tenant_id=ctx.tenant, channel=channel, connector_account_id=account,
+            environment="MOCK", publication_enabled=True, reason=None,
+        )
+    prepared = insights.create_and_prepare_publications(
+        conn, tenant_id=ctx.tenant, proposal_id=proposal["id"],
+        expected_revision=content["eng11_proposal"]["proposal_revision"], now=now.isoformat(),
+        base_content={}, service_id=service_id, version=1, approval_id=approval,
+        targets=[{"channel": ch, "connector_account_id": acct, "environment": "MOCK"} for ch, acct in targets],
+        publication_service=PublicationService(ctx),
+    )
+    require(not prepared["blocked_publications"] and len(prepared["publication_intents"]) == len(targets),
+            "準備發布項目失敗")
+    return prepared["service_version_id"], prepared["publication_intents"]
 
 
 def _seed_refund_task(
@@ -845,6 +904,7 @@ def _run_replay_checks(
 
         # 3. 發布：LIVE 不再認領或重送；PENDING 僅能唯讀查核並維持獨立 PENDING。
         with db.tenant_transaction(conn, tenant_a):
+            pub_now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
             live_pub = publication_repository.get_publication(
                 conn, tenant_id=tenant_a, publication_id=state["publication"]["unknown_pub_id"],
             )
@@ -859,7 +919,7 @@ def _run_replay_checks(
             try:
                 fresh_pub.retry_failed_publication(
                     conn, tenant_id=tenant_a, publication_id=live_pub["id"],
-                    expected_revision=live_pub["revision"], connector=ota_mock, now=now,
+                    expected_revision=live_pub["revision"], connector=ota_mock, now=pub_now,
                 )
                 raise AssertionError("LIVE 發布不應允許重送")
             except PublicationError:
@@ -876,12 +936,12 @@ def _run_replay_checks(
 
         pending_readback = fresh_pub.reconcile_publication(
             tenant_id=tenant_a, intent=pending_intent,
-            reconciliation_token=pending_token, connector=ota_mock, now=now,
+            reconciliation_token=pending_token, connector=ota_mock, now=pub_now,
         )
         with db.tenant_transaction(conn, tenant_a):
             saved_pending = fresh_pub.record_connector_result(
                 conn, tenant_id=tenant_a, publication_id=pending_intent.publication_id,
-                expected_revision=pending_intent.expected_revision, result=pending_readback, now=now,
+                expected_revision=pending_intent.expected_revision, result=pending_readback, now=pub_now,
             )
             require(saved_pending["status"] == "PENDING", "審核中發布重播後應維持 PENDING")
             summary = publication_repository.publication_summary(
@@ -994,6 +1054,8 @@ def _prepare_source(config: dict[str, dict[str, str]]):
             applied = source_admin.execute("SELECT version, name FROM schema_migrations ORDER BY version").fetchall()
             expected = [(m.version, m.name) for m in migrations]
             require(applied == expected, "來源資料庫遷移結果與正式遷移清單不符")
+            for module in ("organization", "source_context"):
+                source_admin.execute((ROOT / "services" / module / "install.sql").read_text())
             state["migrations"] = expected
             return {"applied_count": len(ran), "total_migrations": len(expected)}
 
@@ -1002,10 +1064,16 @@ def _prepare_source(config: dict[str, dict[str, str]]):
         # 3. 寫入雙租戶合成資料與待查核操作
         def step_seed_synthetic() -> dict[str, Any]:
             state["tenants"] = {"tenant_a": tenant_a, "tenant_b": tenant_b}
+            organization = str(uuid4())
+            source_admin.execute("INSERT INTO operating_organization (id,name) VALUES (%s,'合成演練')", (organization,))
             for label, tid in (("rehearsal-a", tenant_a), ("rehearsal-b", tenant_b)):
                 source_admin.execute(
-                    "INSERT INTO tenant (id, name, environment) VALUES (%s, %s, 'TEST')",
-                    (tid, f"fv1-recovery-{label}-{tid[:8]}"),
+                    "INSERT INTO tenant (id, name, environment, organization_id) VALUES (%s, %s, 'TEST', %s)",
+                    (tid, f"fv1-recovery-{label}-{tid[:8]}", organization),
+                )
+                source_admin.execute(
+                    "INSERT INTO store_membership (tenant_id,actor_id,login_role,store_role) VALUES (%s,%s,%s,%s)",
+                    (tid, REHEARSAL_ACTOR, source_app_cfg["user"], "MANAGER" if tid == tenant_a else "OPERATOR"),
                 )
             prod_count = source_admin.execute("SELECT count(*) FROM tenant WHERE environment = 'PRODUCTION'").fetchone()[0]
             require(prod_count == 0, "演練資料庫不得包含 PRODUCTION 租戶")
@@ -1147,9 +1215,12 @@ def _prepare_source(config: dict[str, dict[str, str]]):
                 }
 
                 # 3c. 發布（UNKNOWN 與外部審核 PENDING 各一）
-                pub_case, pub_work, service_id, version_id = str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
-                pub_content = {"title": "合歡山日出團", "price": "1200"}
-                with db.tenant_transaction(app_conn, tenant_a):
+                from services.organization.context import StoreSession
+
+                pub_case, pub_work, service_id = str(uuid4()), str(uuid4()), str(uuid4())
+                session = StoreSession(app_conn, organization_id=organization, actor_id=REHEARSAL_ACTOR)
+                scope = session.switch(tenant_a)
+                with session.command(scope) as ctx:
                     from db.repository import case_repository, work_repository
                     case_repository.create_case(
                         app_conn, tenant_id=tenant_a, case_id=pub_case, case_type="PUBLICATION",
@@ -1161,56 +1232,38 @@ def _prepare_source(config: dict[str, dict[str, str]]):
                         work_type="PUBLICATION", objective="合成多渠道發布演練",
                         completion_contract_version="publication-v1",
                         completion_conditions=[{"condition_id": "published", "satisfied": False}],
-                        principal={"actor_kind": "HUMAN_MERCHANT", "actor_id": "rehearsal-merchant"},
+                        principal={"actor_kind": "HUMAN_MERCHANT", "actor_id": REHEARSAL_ACTOR},
                         status="RUNNING",
                     )
-                    pub_approval = _create_publication_approval(
-                        app_conn, tenant_id=tenant_a, work_id=pub_work, service_id=service_id,
-                        version=1, content=pub_content,
-                        targets=[("ota-unknown", "ota-acct-1"), ("ota-review", "ota-acct-2")],
+                    version_id, intents = _prepare_publication_draft(
+                        ctx, pub_case, pub_work, service_id, [("ota-unknown", "ota-acct-1"), ("ota-review", "ota-acct-2")],
                     )
-                    pub_service.create_approved_version(
-                        app_conn, tenant_id=tenant_a, service_id=service_id, version=1,
-                        content=pub_content, approval_id=pub_approval, now=T_APPROVE, version_id=version_id,
-                    )
-                    for channel, account in (("ota-unknown", "ota-acct-1"), ("ota-review", "ota-acct-2")):
-                        publication_repository.set_channel_access(
-                            app_conn, tenant_id=tenant_a, channel=channel, connector_account_id=account,
-                            environment="MOCK", publication_enabled=True, reason=None,
-                        )
-                    intents, blocked = pub_service.prepare_publications(
-                        app_conn, tenant_id=tenant_a, service_version_id=version_id, service_version=1,
-                        targets=[
-                            {"channel": "ota-unknown", "connector_account_id": "ota-acct-1", "environment": "MOCK"},
-                            {"channel": "ota-review", "connector_account_id": "ota-acct-2", "environment": "MOCK"},
-                        ],
-                        now=T_APPROVE,
-                    )
-                    require(not blocked and len(intents) == 2, "準備發布項目失敗")
-                    by_ch = {i.channel: i for i in intents}
+                with session.command(scope) as ctx:
+                    pub_now = app_conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
                     claimed = {
-                        ch: pub_service.claim_dispatch(app_conn, tenant_id=tenant_a, intent=intent, connector=ota_mock, now=T_DISPATCH)
-                        for ch, intent in by_ch.items()
+                        intent.channel: PublicationService(ctx).claim_dispatch(
+                            app_conn, tenant_id=tenant_a, intent=intent, connector=ota_mock, now=pub_now,
+                        ) for intent in intents
                     }
                     require(all(claimed.values()), "無法認領發布派送")
 
                 unknown_pub_res = pub_service.dispatch_publication(
                     tenant_id=tenant_a, intent=claimed["ota-unknown"], connector=ota_mock,
-                    now=T_DISPATCH, simulate_response_lost=True,
+                    now=pub_now, simulate_response_lost=True, session=session, scope=scope,
                 )
                 pending_pub_res = pub_service.dispatch_publication(
                     tenant_id=tenant_a, intent=claimed["ota-review"], connector=ota_mock,
-                    now=T_DISPATCH, simulate_response_lost=False,
+                    now=pub_now, simulate_response_lost=False, session=session, scope=scope,
                 )
                 ota_mock.advance_review(tenant_a, claimed["ota-unknown"].business_key, "LIVE_VERIFIED")
                 with db.tenant_transaction(app_conn, tenant_a):
                     pub_u_row = pub_service.record_connector_result(
                         app_conn, tenant_id=tenant_a, publication_id=claimed["ota-unknown"].publication_id,
-                        expected_revision=claimed["ota-unknown"].expected_revision, result=unknown_pub_res, now=T_DISPATCH,
+                        expected_revision=claimed["ota-unknown"].expected_revision, result=unknown_pub_res, now=pub_now,
                     )
                     pub_p_row = pub_service.record_connector_result(
                         app_conn, tenant_id=tenant_a, publication_id=claimed["ota-review"].publication_id,
-                        expected_revision=claimed["ota-review"].expected_revision, result=pending_pub_res, now=T_DISPATCH,
+                        expected_revision=claimed["ota-review"].expected_revision, result=pending_pub_res, now=pub_now,
                     )
                 require(pub_u_row["status"] == "UNKNOWN" and pub_p_row["status"] == "PENDING", "發布初始狀態不符")
                 state["publication"] = {
@@ -1589,6 +1642,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
 
         with db.connect(target_app_dsn) as conn:
             with db.tenant_transaction(conn, tenant_a):
+                pub_now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
                 pub_u = publication_repository.get_publication(
                     conn, tenant_id=tenant_a, publication_id=state["publication"]["unknown_pub_id"],
                 )
@@ -1604,19 +1658,19 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                 token_u, token_p = pub_u["reconciliation_token"], pub_p["reconciliation_token"]
 
             readback_u = fresh_pub.reconcile_publication(
-                tenant_id=tenant_a, intent=intent_u, reconciliation_token=token_u, connector=ota_mock, now=T_RESTART,
+                tenant_id=tenant_a, intent=intent_u, reconciliation_token=token_u, connector=ota_mock, now=pub_now,
             )
             readback_p = fresh_pub.reconcile_publication(
-                tenant_id=tenant_a, intent=intent_p, reconciliation_token=token_p, connector=ota_mock, now=T_RESTART,
+                tenant_id=tenant_a, intent=intent_p, reconciliation_token=token_p, connector=ota_mock, now=pub_now,
             )
             with db.tenant_transaction(conn, tenant_a):
                 saved_u = fresh_pub.record_connector_result(
                     conn, tenant_id=tenant_a, publication_id=intent_u.publication_id,
-                    expected_revision=intent_u.expected_revision, result=readback_u, now=T_RESTART,
+                    expected_revision=intent_u.expected_revision, result=readback_u, now=pub_now,
                 )
                 saved_p = fresh_pub.record_connector_result(
                     conn, tenant_id=tenant_a, publication_id=intent_p.publication_id,
-                    expected_revision=intent_p.expected_revision, result=readback_p, now=T_RESTART,
+                    expected_revision=intent_p.expected_revision, result=readback_p, now=pub_now,
                 )
                 require(saved_u["status"] == "LIVE" and saved_p["status"] == "PENDING", "發布查核結果不符")
                 summary = publication_repository.publication_summary(
