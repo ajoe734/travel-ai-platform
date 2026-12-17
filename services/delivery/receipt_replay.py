@@ -23,6 +23,7 @@ OUTBOX_SCHEMA = "v1"
 RECEIPT_SCHEMA = "notification.receipt.v1"
 RECEIPT_KINDS = frozenset({"UNKNOWN", "ACCEPTED", "FAILED", "DELIVERED", "READ"})
 NOTIFICATION_OPERATION = "notification.send"
+TRUSTED_STATUSES = frozenset({"RECEIVED", "PROCESSED"})
 
 
 @dataclass(frozen=True)
@@ -61,23 +62,34 @@ def _outbox_events(conn: Any, tenant_id: str, notification_id: str) -> list[dict
         if not isinstance(payload, dict):
             raise ValueError("invalid notification outbox payload")
         body = {k: v for k, v in payload.items() if k != "tenant_id"}  # 租戶只取自資料列
+        # 保留欄位只能來自資料列；payload 若自報衝突值即拒絕，不得改寫事件類型或歸屬。
+        if "event_type" in body and body["event_type"] != kind:
+            raise ValueError("outbox payload conflicts with reserved event_type")
+        if "notification_id" in body and _uuid(body["notification_id"]) != notification_id:
+            raise ValueError("outbox payload conflicts with reserved notification_id")
         events.append(
-            {"tenant_id": tenant_id, "notification_id": notification_id, "event_type": kind, **body}
+            {**body, "tenant_id": tenant_id, "notification_id": notification_id, "event_type": kind}
         )
     return events
 
 
-def _verify_dispatch_attempts(conn: Any, tenant_id: str, events: list[dict[str, Any]]) -> None:
+def _verify_dispatch_attempts(
+    conn: Any, tenant_id: str, notification_id: str, events: list[dict[str, Any]]
+) -> None:
+    seen: set[str] = set()
     for event in events:
         if event["event_type"] != "DISPATCH":
             continue
         attempt, task = _uuid(event.get("attempt_id")), _uuid(event.get("task_id"))
         if attempt is None or task is None:
             raise ValueError("dispatch lacks formal attempt reference")
+        if attempt in seen:
+            raise ValueError("duplicate dispatch attempt reference")
+        seen.add(attempt)
         event["attempt_id"] = attempt
         found = conn.execute(
             """
-            SELECT 1
+            SELECT t.request_snapshot->>'notification_id'
             FROM execution_attempt a
             JOIN execution_task t ON t.tenant_id = a.tenant_id AND t.id = a.task_id
             WHERE a.tenant_id = %s AND a.id = %s AND a.task_id = %s
@@ -87,6 +99,9 @@ def _verify_dispatch_attempts(conn: Any, tenant_id: str, events: list[dict[str, 
         ).fetchone()
         if found is None:
             raise ValueError("dispatch attempt is not a persisted notification attempt")
+        # 同租戶也須核對持久歸屬：task 快照的 notification_id 必須就是本通知，否則保留待查。
+        if _uuid(found[0]) != notification_id:
+            raise ValueError("dispatch attempt belongs to another or unknown notification")
         event.pop("task_id")
 
 
@@ -115,7 +130,7 @@ def replay_notification(conn: Any, *, tenant_id: str, notification_id: str) -> R
     events = _outbox_events(conn, tenant, notification)
     if not events:
         raise ValueError("missing original result")
-    _verify_dispatch_attempts(conn, tenant, events)
+    _verify_dispatch_attempts(conn, tenant, notification, events)
     attempts = {e["attempt_id"] for e in events if e["event_type"] == "DISPATCH"}
 
     rows = conn.execute(
@@ -137,13 +152,17 @@ def replay_notification(conn: Any, *, tenant_id: str, notification_id: str) -> R
         if status == "QUARANTINED":
             quarantined.append(inbox_id)
             continue
-        attempt = _uuid(payload.get("attempt_id")) if isinstance(payload, dict) else None
-        kind = payload.get("receipt_kind") if isinstance(payload, dict) else None
+        # 只採信已接收／已處理；DEAD_LETTER 等其他狀態保留待查，不當成證據。
+        trusted = status in TRUSTED_STATUSES and isinstance(payload, dict)
+        attempt = _uuid(payload.get("attempt_id")) if trusted else None
+        kind = payload.get("receipt_kind") if trusted else None
+        claimed = payload.get("tenant_id", tenant) if trusted else None
         linked = (
-            attempt in attempts
-            and kind in RECEIPT_KINDS
+            trusted
+            and attempt in attempts
+            and isinstance(kind, str) and kind in RECEIPT_KINDS  # 先驗型別，避免不可雜湊值
             and _uuid(payload.get("notification_id")) == notification
-            and payload.get("tenant_id", tenant) == tenant  # 外部自報不同租戶即拒絕
+            and _uuid(claimed) == tenant  # 外部自報不同租戶即拒絕
         )
         if not linked:
             unlinked.append(inbox_id)

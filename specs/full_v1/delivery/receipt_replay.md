@@ -40,11 +40,24 @@ outbox 事件（RESULT 的 voucher_ref 需不可變版本），並要求渠道�
 舊判定，改用 `replay_notification`／`project_notification`，同步正式呼叫端與
 `tests/db/test_fulfillment_workflow.py`。本卡不修改其他寫入者。
 
+## 退修紀錄（Codex 審查 `684bd37` → 本修訂）
+
+舊候選 `684bd37cf98b32acc9672d7a2af054d2a8cf4ad6`；新候選見 handoff（本檔隨之提交）。
+
+| # | 缺陷 | 修正 | 回歸 |
+| --- | --- | --- | --- |
+| 1 | 測試傳 `acct-1`／`TEST`，違反 0005 的 uuid 與 PRODUCTION/SANDBOX/MOCK | `_receipt` 改用穩定合成 UUID `CONNECTOR_ACCOUNT` 與 `MOCK` | 全部 PG 專項 |
+| 2 | 只排除 QUARANTINED；DEAD_LETTER 被當證據、`receipt_kind=[]` 觸發 TypeError | 僅 `RECEIVED`／`PROCESSED` 可採信，其餘（DEAD_LETTER）列入 `unlinked` 待查；先驗 `isinstance(kind, str)` 與 tenant 自報型別；無效回執不阻斷合法證據 | `test_only_trusted_status_and_valid_types_count_and_do_not_block` |
+| 3 | outbox payload 的 `**body` 可覆寫 `event_type` | 保留欄位置於 body 之後；payload 自報衝突的 `event_type`／`notification_id` 即 ValueError | `test_outbox_payload_cannot_override_event_type` |
+| 4 | 只核對 operation 與 task/attempt，同租戶 B 可引用 A 的嘗試 | 讀 `execution_task.request_snapshot.notification_id`，不等於本通知（或缺漏）即 ValueError 保留待查；同一 attempt 重複於同通知亦拒絕 | `test_same_tenant_dispatch_referencing_other_notification_attempt_is_held` |
+
 ## 驗證紀錄
 
-| 項目 | 結果 |
-| --- | --- |
-| 語法（py_compile） | 通過 |
-| 以模擬連線演練重播邏輯（重複、亂序、未關聯、補送、自報他租戶） | 通過；僅驗證 Python 邏輯，非資料庫 |
-| 隔離 PostgreSQL 測試 `tests/db/full_v1_delivery/test_receipt_replay.py`（7 項） | 本機 VM 無 psycopg／PostgreSQL，**未執行**；交由同版 CI `pytest tests/db` |
-| 真實供應商、上線 | 未執行 |
+| 項目 | 命令 | 結果 |
+| --- | --- | --- |
+| 語法 | `python3 -m py_compile` 兩個 .py | 通過 |
+| 模擬連線（僅 Python 判定，非資料庫） | 本機一次性腳本 | DEAD_LETTER/DELIVERED→UNKNOWN；`receipt_kind=[]`→無 TypeError 且列入 unlinked；合法 RECEIVED/DELIVERED→DELIVERED；snapshot 錯接→ValueError；payload event_type 覆寫→ValueError |
+| 通知單測 | `python3 -m pytest tests/full_v1/delivery -q` | 見提交訊息／handoff 實際輸出 |
+| 倉庫檢查 | `python3 scripts/validate_repository.py` | 通過 |
+| 隔離 PostgreSQL 測試 `tests/db/full_v1_delivery/test_receipt_replay.py`（10 項） | 本機 VM 無 psycopg／PostgreSQL | **未執行**；交由同版 CI `pytest tests/db` |
+| 真實供應商、上線 | — | 未執行 |
