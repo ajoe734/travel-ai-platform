@@ -75,6 +75,13 @@ def _booking_snapshot(payload, decision_id):
     }
 
 
+def _require_single_session_write(quote):
+    # create_booking 只寫入主場次。可查到共同容量不代表可原子占用。
+    terms = quote.get("terms")
+    if not isinstance(terms, dict) or terms.get("shared") != []:
+        raise WorkPhaseMismatchError("booking.create cannot guarantee atomic shared resource reservation")
+
+
 def _booking_scope_matches(manifest):
     return manifest == [{"item_id": "booking", "operation": "booking.create"}]
 
@@ -419,7 +426,7 @@ class FulfillmentService:
 
         if selected_option_id == "approve":
             self._require_booking_source(tenant_id, payload)
-            self._revalidate_quote(tenant_id, payload, now)
+            self._require_dispatchable_quote(tenant_id, payload, now)
             if not _booking_scope_matches(scope_manifest):
                 raise WorkPhaseMismatchError("approval scope_manifest does not exactly bind booking.create")
             approval_id = payload.get("approval_id")
@@ -863,7 +870,7 @@ class FulfillmentService:
         ):
             raise WorkPhaseMismatchError("booking approval is expired, revoked, or unavailable")
         payload = self._assert_booking_binding(conn, tenant_id, task)
-        self._revalidate_quote(tenant_id, payload, now)
+        self._require_dispatchable_quote(tenant_id, payload, now)
 
     def _assert_booking_binding(self, conn, tenant_id, task):
         snapshot = task["request_snapshot"]
@@ -926,8 +933,9 @@ class FulfillmentService:
                 or self._booking_account_id(tenant_id) != source.get("id")):
             raise WorkPhaseMismatchError("booking connector account mismatch")
 
-    def _revalidate_quote(self, tenant_id, payload, now):
+    def _require_dispatchable_quote(self, tenant_id, payload, now):
         quote = payload["quote"]
+        _require_single_session_write(quote)
         try:
             matches = self.catalog.matches_snapshot(
                 tenant_id, quote, payload["party_size"], now, payload["expires_at"],
