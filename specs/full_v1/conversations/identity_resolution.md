@@ -52,3 +52,33 @@ FV1-CHANNELS 在正式收件端接入 `db/repository/outbox_inbox_repository.py`
 - `python3 scripts/validate_repository.py`，12 原檔、371 本機文件連結、5 段 JavaScript 通過。
 
 本機未跑 PG、瀏覽器、正式供應商或部署。候選 SHA、同版 CI 與 Claude 獨審以 PR 和任務交接紀錄為準。
+
+## FV1-CHANNELS-DEV-9 識別集合修訂 v1.1
+
+接續 #158，基線為 dev `1227d94190b71b02afbc20727f59ba91e80b921d`。
+FV1-CHANNELS 接回時，案件可見性查詢與交還查詢均須回傳正式 `CaseView` 或 None。
+`CaseView.__post_init__` 要求租戶、案件、旅客識別非空白，order_ids 與 work_ids
+各為內建 tuple，成員均為非空白的內建 str。允許空 tuple，保留原值，不裁切或轉型。
+任一欄不符即拋出 ValueError，查詢例外沿用收件失敗語意，修正後可重試同一事件。
+非 CaseView 的替代物件不可接續。讀取成交條件前及回傳文字前均以完整訂單識別重新比對。
+交還直接按種類比對完整引用。
+
+### 修復與驗收紀錄
+
+使用 Python 虛擬環境與 pytest 8.3.4，僅以合成資料模擬上游查詢。
+`ec855fe` 只在基線加入下列測試檔前兩例，`cff98ee` 修正正式程式，
+`d9eb9edcce95340e99bd325cd507edb490b56796` 補齊回歸。交審版僅再補本節，
+完整候選 SHA 見本卡 handoff 與 PR。
+
+| 驗收情境 | 正式路徑與測試定位 | 舊版與修正結果 |
+| --- | --- | --- |
+| 字串 order-123 誤授權 order-1 | outbound.prepare_reply、CaseView.allows_order、test_partial_order_never_reads_terms | 舊版讀取 order-1 並回傳 TWD 2480，新版建構即拒絕，成交查詢零次 |
+| 交還誤留單字元 | handoff.resume_plan、test_resume_never_splits_identifiers | 舊版由 o1、w1 留下 o、w，新版拒絕建立錯誤快照 |
+| 容器、成員及歷史 | CaseView.__post_init__、IdentityResolver.receive、test_invalid_collection_does_not_record_event | 新增雙欄拒絕回歸，原文保留，修正後可首次收件 |
+| 空集合、租戶及替代物件 | IdentityResolver._resolve、resume_plan、test_empty_or_out_of_scope_view | 空集合可接續但無可見引用，異租戶或替代物件無接續，皆不讀條件 |
+| 精確匹配、複核與拆分 | ReplyAccess.confirm、confirmed_view、split、test_confirm_rechecks_exact_order_after_authorized_read、test_cross_channel_exact_match_and_split | 合法完整訂單可跨渠道讀取，複核只剩長識別時不回傳文字。撤回後不可讀或交還，另一渠道與兩份原文保留 |
+
+- `python -m pytest -q tests/full_v1/conversations/test_case_view_identifiers.py` 在基線加測試後 2 失敗（退出 1），修正後 2 通過，補齊後 33 通過（均退出 0）。
+- `python -m pytest -q tests/full_v1/conversations/` 共 249 通過，無失敗或略過（退出 0）。
+- `python3 scripts/validate_repository.py` 通過（退出 0），核對 12 原檔、636 本機文件連結及 5 段 JavaScript。
+- Antigravity2 獨審及 hosted CI 由候選流程記錄。未跑資料庫、瀏覽器、真實供應商或部署，未發送訊息。正式持久化、派送與外部驗收仍由 FV1-CHANNELS 接回。
