@@ -22,8 +22,7 @@ ACTOR = {"actor_kind": "CUSTOMER", "actor_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaa
 BY_NAME = {case.name: case for case in CASES}
 
 
-@pytest.fixture
-def pending_booking(monkeypatch):
+def make_pending_booking(monkeypatch):
     conn = MagicMock()
     conn.execute.return_value.fetchone.return_value = None  # 無撤回紀錄
     source = ExperienceReservationMock({ORIGINAL.session_id: ORIGINAL.availability}, account=account(TENANT))
@@ -92,8 +91,8 @@ def approve(pending_booking, monkeypatch):
 
 
 @pytest.fixture
-def booking(pending_booking, monkeypatch):
-    return approve(pending_booking, monkeypatch)
+def booking(monkeypatch):
+    return approve(make_pending_booking(monkeypatch), monkeypatch)
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
