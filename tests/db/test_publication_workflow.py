@@ -99,10 +99,10 @@ def test_multi_channel_partial_publication_retry_and_summary(conn, stores):
     service_id, version_id = str(uuid.uuid4()), str(uuid.uuid4())
     with session.command(scope) as ctx:
         content = _draft(ctx, store, service_id, ["website", "ota-1", "ota-2"], "v2")
-    # This is the full production boundary regression: approval binds base v1;
-    # create -> prepare -> claim must all preserve that value during rechecks.
-    approval_id, now = _approval(conn, tenant_a, work_id, service_id, 2, content,
-        targets=[("website", "web"), ("ota-1", "ota-a"), ("ota-2", "ota-b")], base_version=1)
+        # This is the full production boundary regression: approval binds base v1;
+        # create -> prepare -> claim must all preserve that value during rechecks.
+        approval_id, now = _approval(conn, tenant_a, work_id, service_id, 2, content,
+            targets=[("website", "web"), ("ota-1", "ota-a"), ("ota-2", "ota-b")], base_version=1)
     ota = OtaDelayedPublicationMock()
     pms = PmsNightlyMock({})
     with session.command(scope) as ctx:
@@ -250,7 +250,7 @@ def test_unapproved_target_and_revocation_block_before_connector_write(conn, sto
     service_id, version_id = str(uuid.uuid4()), str(uuid.uuid4())
     with session.command(scope) as ctx:
         content = _draft(ctx, store, service_id, ["ota"], "v1")
-    approval_id, now = _approval(conn, tenant_a, work_id, service_id, 1, content, targets=[("ota", "ota-a")])
+        approval_id, now = _approval(conn, tenant_a, work_id, service_id, 1, content, targets=[("ota", "ota-a")])
     ota = OtaDelayedPublicationMock()
     with session.command(scope) as ctx:
         svc = PublicationService(ctx)
