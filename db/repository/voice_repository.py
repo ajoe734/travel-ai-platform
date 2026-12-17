@@ -19,11 +19,11 @@ def lock_session_and_case(conn: psycopg.Connection, *, tenant_id: str, session_i
     session_row = conn.execute(f"SELECT {', '.join(_SESSION)} FROM voice_session WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_id)).fetchone()
     if session_row is None:
         return None
-    case_row = conn.execute("SELECT tenant_id,id,demand_revision,owner_revision FROM case_record WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_row[2])).fetchone()
+    case_row = conn.execute("SELECT tenant_id,id,demand_revision,owner_revision,current_owner FROM case_record WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_row[2])).fetchone()
     if case_row is None:
         return None
     return row_as_dict(_SESSION, session_row), row_as_dict(
-        ["tenant_id", "id", "demand_revision", "owner_revision"], case_row,
+        ["tenant_id", "id", "demand_revision", "owner_revision", "current_owner"], case_row,
     )
 
 
@@ -166,6 +166,26 @@ def create_playback(conn: psycopg.Connection, *, tenant_id: str, playback_id: st
     conn.execute("INSERT INTO voice_playback (tenant_id,id,session_id,demand_revision,status) VALUES (%s,%s,%s,%s,'QUEUED')", (tenant_id, playback_id, session_id, demand_revision))
 
 
+def ai_owns_case(case: dict[str, Any]) -> bool:
+    """只接受鎖內讀取的 AI_AGENT，未知或不完整的角色不得發話。"""
+    owner = case.get("current_owner")
+    if not isinstance(owner, dict) or owner.get("actor_kind") != "AI_AGENT":
+        return False
+    actor_id = owner.get("actor_id")
+    try:
+        return isinstance(actor_id, str) and str(UUID(actor_id)) == actor_id
+    except ValueError:
+        return False
+
+
+def playback_allowed(session: dict[str, Any], case: dict[str, Any], revision: int,
+                     *, ai_owned: bool, completing: bool = False) -> bool:
+    """查詢收尾不會發話，仍須符合原會話的案件版本。"""
+    return (type(revision) is int and revision == case["demand_revision"]
+            and session["case_owner_revision"] == case["owner_revision"]
+            and (completing or (session["status"] == "ACTIVE" and ai_owned)))
+
+
 def start_playback(conn: psycopg.Connection, *, tenant_id: str, playback_id: str) -> None:
     # 先定位，不先鎖播放列。改口與等待提示完成也依會話、案件、播放順序取鎖。
     target = conn.execute(
@@ -179,8 +199,7 @@ def start_playback(conn: psycopg.Connection, *, tenant_id: str, playback_id: str
     if locked is None:
         raise RuntimeError("invalid playback transition")
     session, case = locked
-    if (session["status"] != "ACTIVE" or session["case_owner_revision"] != case["owner_revision"]
-            or revision != case["demand_revision"]):
+    if not playback_allowed(session, case, revision, ai_owned=ai_owns_case(case)):
         raise RuntimeError("stale demand/owner revision or inactive voice session")
     changed = conn.execute(
         """UPDATE voice_playback SET status='PLAYING'
