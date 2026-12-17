@@ -113,6 +113,8 @@ def check_draft(ctx, conn, *, tenant_id, row, channel, preparing):
         snapshot = content["eng11_proposal"]
         proposal = insights.get_proposal(conn, tenant_id=tenant_id, proposal_id=_id(snapshot["proposal_id"]))
         rev = snapshot["proposal_revision"]
+        if proposal and {"publication_sources", "eng11_proposal"}.intersection(proposal["content_diff"]):
+            raise DraftRejected("DRAFT_RESERVED_FIELD")
         if (not proposal or proposal["tenant_id"] != tenant_id or proposal["work_id"] != binding["work_id"]
                 or proposal["id"] != snapshot["proposal_id"]
                 or type(rev) is not int or rev < 1
