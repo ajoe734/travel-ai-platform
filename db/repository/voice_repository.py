@@ -27,6 +27,8 @@ def lock_session_and_case(conn: psycopg.Connection, *, tenant_id: str, session_i
 
 
 def create_session(conn: psycopg.Connection, *, tenant_id: str, session_id: str, case_id: str, transport: str, provider_session_ref: str, recording_policy: dict[str, Any], recording_status: str, case_owner_revision: int) -> dict[str, Any]:
+    if recording_status not in ("NOT_REQUESTED", "NOTICE_GIVEN"):
+        raise RuntimeError("invalid initial recording status")
     row = conn.execute(
         f"""INSERT INTO voice_session (tenant_id,id,case_id,transport,provider_session_ref,status,recording_policy,recording_status,case_owner_revision)
             VALUES (%s,%s,%s,%s,%s,'CONNECTING',%s,%s,%s) RETURNING {', '.join(_SESSION)}""",
@@ -69,11 +71,42 @@ def apply_session_command(conn: psycopg.Connection, *, tenant_id: str, session_i
 
 
 def set_recording_status(conn: psycopg.Connection, *, tenant_id: str, session_id: str, status: str) -> None:
-    row = conn.execute("SELECT recording_status FROM voice_session WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_id)).fetchone()
-    allowed = {"NOT_REQUESTED": {"NOTICE_GIVEN"}, "NOTICE_GIVEN": {"DECLINED", "RECORDING"}, "RECORDING": {"REDACTED"}, "DECLINED": set(), "REDACTED": set()}
-    if row is None or status not in allowed[row[0]]:
+    row = conn.execute(
+        """SELECT recording_status, recording_policy FROM voice_session
+           WHERE tenant_id=%s AND id=%s FOR UPDATE""",
+        (tenant_id, session_id),
+    ).fetchone()
+    if row is None:
+        raise LookupError("voice session not found")
+    current, policy = row
+    allowed = {
+        "NOT_REQUESTED": ("NOTICE_GIVEN",),
+        "NOTICE_GIVEN": ("DECLINED", "RECORDING"),
+        "RECORDING": ("REDACTED",),
+    }
+    if status not in allowed.get(current, ()):
         raise RuntimeError("invalid recording transition")
-    conn.execute("UPDATE voice_session SET recording_status=%s WHERE tenant_id=%s AND id=%s", (status, tenant_id, session_id))
+    if status == "RECORDING" and not _recording_permitted(policy):
+        raise RuntimeError("recording not authorized by session policy")
+    result = conn.execute(
+        """UPDATE voice_session SET recording_status=%s
+           WHERE tenant_id=%s AND id=%s AND recording_status=%s""",
+        (status, tenant_id, session_id, current),
+    )
+    if result.rowcount != 1:
+        raise RuntimeError("recording status changed during command")
+
+
+def _recording_permitted(policy: Any) -> bool:
+    """只接受已決定的布林授權，未知限制不得靜默忽略。"""
+    if not isinstance(policy, dict) or policy.get("recording") is not True:
+        return False
+    if policy.keys() - {"recording", "notice_version"}:
+        return False
+    if "notice_version" not in policy:
+        return True
+    version = policy["notice_version"]
+    return isinstance(version, str) and bool(version.strip())
 
 
 def latest_turn(conn: psycopg.Connection, *, tenant_id: str, session_id: str) -> dict[str, Any] | None:

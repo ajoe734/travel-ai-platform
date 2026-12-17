@@ -46,7 +46,7 @@ class VoiceService:
         case = case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id)
         if not case:
             raise VoiceSessionNotFound("case not found")
-        return voice_repository.create_session(conn, tenant_id=tenant_id, session_id=_id(), case_id=case_id, transport=transport, provider_session_ref=provider_session_ref, recording_policy=recording_policy, recording_status="NOTICE_GIVEN" if recording_notice_given else "NOT_REQUESTED", case_owner_revision=case["owner_revision"])
+        return voice_repository.create_session(conn, tenant_id=tenant_id, session_id=_id(), case_id=case_id, transport=transport, provider_session_ref=provider_session_ref, recording_policy=recording_policy, recording_status="NOTICE_GIVEN" if recording_notice_given is True else "NOT_REQUESTED", case_owner_revision=case["owner_revision"])
 
     def start_session(self, conn: Any, *, tenant_id: str, session_id: str) -> dict[str, Any]:
         try:
@@ -57,8 +57,12 @@ class VoiceService:
             raise VoiceStateConflict(str(exc)) from exc
 
     def set_recording_status(self, conn: Any, *, tenant_id: str, session_id: str, status: str) -> None:
-        try: voice_repository.set_recording_status(conn, tenant_id=tenant_id, session_id=session_id, status=status)
-        except RuntimeError as exc: raise VoiceStateConflict(str(exc)) from exc
+        try:
+            voice_repository.set_recording_status(conn, tenant_id=tenant_id, session_id=session_id, status=status)
+        except LookupError as exc:
+            raise VoiceSessionNotFound(str(exc)) from exc
+        except RuntimeError as exc:
+            raise VoiceStateConflict(str(exc)) from exc
 
     def record_turn(self, conn: Any, *, tenant_id: str, session_id: str, status: str,
                     expected_demand_revision: int, expected_owner_revision: int,

@@ -128,7 +128,7 @@ def test_media_recording_payment_ownership_and_transport_rejections(conn, tenant
         for transport in ("AUDIO_MESSAGE", "LINE_NATIVE_CALL", "SIP"):
             with pytest.raises(ValueError):
                 service.create_session(conn, tenant_id=tenant_a, case_id=case_id, transport=transport, provider_session_ref="rejected-" + transport, recording_policy={}, recording_notice_given=False)
-        session = service.create_session(conn, tenant_id=tenant_a, case_id=case_id, transport="WEBRTC", provider_session_ref="webrtc-media-1", recording_policy={}, recording_notice_given=False)
+        session = service.create_session(conn, tenant_id=tenant_a, case_id=case_id, transport="WEBRTC", provider_session_ref="webrtc-media-1", recording_policy={"recording": True}, recording_notice_given=False)
         service.set_recording_status(conn, tenant_id=tenant_a, session_id=session["id"], status="NOTICE_GIVEN")
         service.set_recording_status(conn, tenant_id=tenant_a, session_id=session["id"], status="RECORDING")
         service.set_recording_status(conn, tenant_id=tenant_a, session_id=session["id"], status="REDACTED")
