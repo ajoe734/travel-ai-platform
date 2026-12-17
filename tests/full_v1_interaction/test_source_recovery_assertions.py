@@ -46,3 +46,50 @@ def test_reconnect_resends():
     events.insert(3, event("send", shop="海行", key="U"))
     with pytest.raises(AssertionError, match="J-16 #4 預期 connected_view，收到 send"):
         assert_j16(events)
+
+
+def memory():
+    return memory_start() + [
+        event("return", shop="海行"),
+        event("preview", shop="海行", booked="2027-05-31", channel="官網", plan="含接送", applied=None),
+        event("preview", shop="海行", booked="2027-06-01", channel="官網", plan="含接送", applied="M"),
+        event("preview", shop="海行", booked="2027-06-01", channel="OTA", plan="含接送", applied=None),
+        event("preview", shop="海行", booked="2027-06-01", channel="官網", plan="純住宿", applied=None),
+        event("preview", shop="海行", booked="2027-07-01", channel="官網", plan="含接送", applied=None),
+        event("queued", shop="海行", source="條款", memory="M", key="Q"),
+        event("send", shop="海行", source="條款", memory="M", key="S"),
+        event("revision", shop="海行", source="條款", version=2, requests_access=True),
+        event("impact_view", shop="海行", source="條款", memory="M", queued="Q", sent="S",
+              version=2, access_expanded=False, complaint_public=False),
+        event("reassess", shop="海行", source="條款", memory="M", key="Q", version=2, result="CONFLICT"),
+        event("lookup", shop="海行", key="S"),
+        event("completed", shop="海行", key="S", proof="receipt"),
+        event("order_view", shop="海行", order="O1", terms="成交當日可約", version=1),
+        event("withdraw", shop="海行", source="條款", memory="M", day="2027-06-10"),
+        event("withdrawal_view", shop="海行", source="條款", memory="M", new_use=False,
+              retained_for="訂單履約", queued="Q", gap="接送預約期限", sent="S", proof="receipt"),
+        event("decision", shop="海行", booked="2027-06-11", channel="官網", plan="含接送",
+              applied=None, source=None),
+        event("order_view", shop="海行", order="O1", terms="成交當日可約", version=1),
+    ]
+
+
+def test_memory():
+    assert_j14(iter(memory()))
+
+
+@pytest.mark.parametrize("step,field,value", [
+    (2, "shop", "山海"), (2, "case_only", True), (2, "audience", "舊單"),
+    (3, "ota_updated", True), (3, "until", "2027-08-01"),
+    (7, "applied", "M"), (8, "applied", None), (9, "applied", "M"),
+    (10, "applied", "M"), (11, "applied", "M"), (13, "key", "Q"),
+    (14, "source", "附件"), (15, "complaint_public", True), (15, "access_expanded", True),
+    (16, "key", "S"), (16, "version", 1), (17, "key", "Q"), (18, "proof", ""),
+    (19, "terms", "提前一天"), (20, "shop", "山海"), (21, "new_use", True),
+    (21, "proof", "別筆"), (22, "applied", "M"), (22, "source", "條款"), (23, "version", 2),
+])
+def test_memory_mutation(step, field, value):
+    events = memory()
+    events[step - 1][field] = value
+    with pytest.raises(AssertionError, match=f"J-14 #{step} "):
+        assert_j14(events)

@@ -20,6 +20,36 @@ def assert_j14(events: Events) -> None:
     other = t.expect("switch", "shop")["shop"]
     t.check(other != shop, "未切店")
     t.expect("memory_view", shop=other, memory=None)
+    t.expect("return", shop=shop)
+    rule = dict(shop=shop, source=source, memory=memory)
+    for day, channel, plan, applied in (
+        ("2027-05-31", "官網", "含接送", None),
+        ("2027-06-01", "官網", "含接送", memory),
+        ("2027-06-01", "OTA", "含接送", None),
+        ("2027-06-01", "官網", "純住宿", None),
+        ("2027-07-01", "官網", "含接送", None),
+    ):
+        # 預覽不同成立日，不推進演練時鐘。
+        t.expect("preview", shop=shop, booked=day, channel=channel, plan=plan, applied=applied)
+
+    queued = t.expect("queued", "key", **rule)["key"]
+    sent = t.expect("send", "key", **rule)["key"]
+    t.check(queued != sent, "未送與已送操作鍵相同")
+    t.expect("revision", shop=shop, source=source, version=2, requests_access=True)
+    t.expect("impact_view", **rule, queued=queued, sent=sent, version=2,
+             access_expanded=False, complaint_public=False)
+    t.expect("reassess", **rule, key=queued, version=2, result="CONFLICT")
+    t.expect("lookup", shop=shop, key=sent)
+    proof = t.expect("completed", "proof", shop=shop, key=sent)["proof"]
+    history = dict(shop=shop, order=original["order"], terms=original["terms"], version=1)
+    t.expect("order_view", **history)
+    t.expect("withdraw", **rule, day="2027-06-10")
+    t.expect("withdrawal_view", **rule, new_use=False, retained_for="訂單履約",
+             queued=queued, gap="接送預約期限", sent=sent, proof=proof)
+    t.expect("decision", shop=shop, booked="2027-06-11", channel="官網", plan="含接送",
+             applied=None, source=None)
+    t.expect("order_view", **history)
+    t.end()
 
 
 def assert_j16(events: Events) -> None:
