@@ -34,3 +34,31 @@ def test_failed_without_policy():
     result = replay(EXPIRY)
     assert result.state.status == "FAILED"
     assert result.resend.target is None and result.resend.reason == "CONSENT_NOT_CURRENT"
+
+
+@pytest.mark.parametrize("first", ["GRANTED", "ACTIVE"])
+def test_exclusive_deadline(first):
+    from psycopg.pq import TransactionStatus
+    from services.delivery.policy_events import append_policy_event
+
+    rows = []
+    for kind in ("GRANTED", "ACTIVE"):
+        conn = Mock()
+        conn.info.transaction_status = TransactionStatus.INTRANS
+        conn.execute.return_value.fetchone.side_effect = [(TENANT, "read committed"), None]
+        conn.execute.return_value.fetchall.return_value = []
+        expiry = EXPIRY if kind == first else EXPIRY + timedelta(days=1)
+        identity = append_policy_event(
+            conn, tenant_id=TENANT, subject_id="guest", channel_id="contact", **SOURCE,
+            resource_revision=1, event_type=kind, purpose="SERVICE" if kind == "GRANTED" else None,
+            expires_at=expiry.isoformat(),
+        )
+        # 使用正式 repository 送到 SQL 邊界的值。
+        import json
+        params = conn.execute.call_args.args[1]
+        assert params[1] == identity
+        rows.append([(identity, params[4], params[6], params[5], params[9], json.loads(params[10]))])
+    assert replay(EXPIRY - timedelta(microseconds=1), *rows).resend.target.purpose == "SERVICE"
+    denied = replay(EXPIRY, *rows).resend
+    assert denied.target is None
+    assert denied.reason == ("CONSENT_NOT_CURRENT" if first == "GRANTED" else "CHANNEL_NOT_CURRENT")
