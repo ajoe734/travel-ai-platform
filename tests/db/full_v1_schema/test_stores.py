@@ -5,7 +5,7 @@ import psycopg
 import pytest
 from psycopg import errors
 
-from db.repository import case_repository, db, execution_repository, full_v1 as repo
+from db.repository import case_repository, db, execution_repository, full_v1 as repo, work_repository
 from db.seeds import full_v1 as seed
 
 
@@ -95,6 +95,9 @@ def test_recovery_and_withdrawal(conn, stores, app_database_url):
         repo.record_source(conn, dict(seed.source(a), usage="HISTORICAL_ONLY"), version_id=a["version"],
                            revision=2, fragment_ref="withdrawal", confirmed=True)
         assert not repo.current_source(conn, a["version"], "QUOTE")
+        with pytest.raises(errors.CheckViolation), conn.transaction():
+            repo.record_source(conn, seed.source(a), version_id=a["version"], revision=3,
+                               fragment_ref="stale", confirmed=True)
         assert conn.execute("SELECT count(*) FROM source_version").fetchone() == (2,)
     with db.connect(app_database_url) as fresh:
         with repo.store_transaction(fresh, tenant_id=a["store"], actor_id=actor):
@@ -114,16 +117,37 @@ def test_partial_supply_and_delivery(conn, stores):
         with pytest.raises(ValueError, match="conflict"):
             repo.queue_notification(conn, **dict(notice, channel="OTA"))
         conn.execute("UPDATE notification_condition SET status='ACCEPTED'")
-        complete = "UPDATE work SET status='COMPLETED',completion_record='{}'"
+
+        def complete():
+            return work_repository.update_work_status(
+                conn, tenant_id=a["store"], work_id=a["work"], expected_revision=1,
+                new_status="COMPLETED", completion_record={"summary": "合成行程已確認並送達"})
+
+
         with pytest.raises(errors.CheckViolation), conn.transaction():
-            conn.execute(complete)
+            complete()
         with pytest.raises(errors.CheckViolation), conn.transaction():
             conn.execute("""UPDATE notification_condition SET status='DELIVERED',
                             evidence_id=(SELECT evidence_id FROM supply_item WHERE revision=1
                                          AND status='CONFIRMED' LIMIT 1)""")
         item, supplier, external = conn.execute(
             "SELECT id,supplier_id,external_ref FROM supply_item WHERE status='PENDING'").fetchone()
-        for kind, ref in (("SUPPLY_CONFIRMED", external), ("NOTIFICATION_DELIVERED", "receipt-1")):
+        # 用 savepoint 分別隔離兩個獨立的完成條件。
+        with conn.transaction(force_rollback=True):
+            preview = uuid4()
+            work_repository.create_completion_evidence(
+                conn, tenant_id=a["store"], evidence_id=str(preview), work_id=a["work"],
+                evidence_type="SUPPLY_CONFIRMED", environment="MOCK", external_ref=external,
+                source_account=a["account"], source_revision="etag-1", observed_at=seed.OBSERVED,
+                verified_at=seed.OBSERVED, payload_hash="f"*64, verifier_version="v1")
+            repo.append_supply(conn, tenant_id=a["store"], item_id=item, revision=2,
+                               case_id=a["case"], work_id=a["work"], supplier_id=supplier,
+                               source_version_id=a["version"], source_version_revision=1,
+                               quote_id=a["quote"], quote_revision=1, external_ref=external,
+                               evidence_id=preview, status="CONFIRMED")
+            with pytest.raises(errors.CheckViolation), conn.transaction():
+                complete()  # 四段都已確認，必送通知僅受理
+        for kind, ref in (("NOTIFICATION_DELIVERED", "receipt-1"), ("SUPPLY_CONFIRMED", external)):
             evidence = uuid4()
             conn.execute("""INSERT INTO completion_evidence (tenant_id,id,work_id,evidence_type,
                          source_account,environment,external_ref,source_revision,observed_at,
@@ -136,12 +160,12 @@ def test_partial_supply_and_delivery(conn, stores):
                                    source_version_id=a["version"], source_version_revision=1,
                                    quote_id=a["quote"], quote_revision=1, external_ref=ref,
                                    evidence_id=evidence, status="CONFIRMED")
-                with pytest.raises(errors.CheckViolation), conn.transaction():
-                    conn.execute(complete)
             else:
                 conn.execute("UPDATE notification_condition SET status='DELIVERED', evidence_id=%s",
                              (evidence,))
-        assert conn.execute(complete).rowcount == 1
+                with pytest.raises(errors.CheckViolation), conn.transaction():
+                    complete()  # 已送達，仍有一段供應未確認
+        assert complete()["status"] == "COMPLETED"
 
 
 def test_account_capability(conn, stores):
