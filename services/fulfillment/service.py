@@ -340,7 +340,12 @@ class FulfillmentService:
                 return {"task": task, "outcome": "CANCELLED_BEFORE_DISPATCH"}
             if task["status"] != "NEW":
                 raise WorkPhaseMismatchError(f"execution_task {task_id} is {task['status']}, not NEW")
+            if (task["kind"] != "ACTION" or task.get("parent_task_id") is not None
+                    or task["operation"] != "booking.create"
+                    or task["business_key"] != f"booking.create:{task['request_snapshot'].get('quote_id')}"):
+                raise WorkPhaseMismatchError("invalid booking root or business key")
             self._assert_dispatch_approval(worker_conn, tenant_id=tenant_id, task=task, now=now)
+            checked = task
             task = execution_repository.claim_new_task_for_dispatch(
                 worker_conn, tenant_id=tenant_id, task_id=task_id, holder=holder, now=now,
                 lease_until=_add_seconds(now, lease_seconds),
@@ -350,6 +355,14 @@ class FulfillmentService:
                 if current is not None and current["status"] == "CANCELLED":
                     return {"task": current, "outcome": "CANCELLED_BEFORE_DISPATCH"}
                 raise TaskLeaseContendedError(f"execution_task {task_id} was claimed or changed by another worker")
+            # The conditional UPDATE locks the row. Roll back the claim if
+            # its returned operation differs from the one checked above.
+            binding = ("tenant_id", "id", "work_id", "kind", "parent_task_id", "operation",
+                       "business_key", "request_hash", "authorization_use_id", "manifest_item_id",
+                       "owner_revision")
+            if (any(task.get(key) != checked.get(key) for key in binding)
+                    or _hash_snapshot(task["request_snapshot"]) != checked["request_hash"]):
+                raise WorkPhaseMismatchError("booking root changed during dispatch claim")
             fence = task["lease_fence_token"]
             attempt_id = _new_id()
             execution_repository.record_attempt(
