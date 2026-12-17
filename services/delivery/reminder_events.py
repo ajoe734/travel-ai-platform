@@ -15,6 +15,8 @@ STREAM = "notification.reminder"
 
 def _verify_result(conn, tenant, notification, transaction, slot, revision, cancel):
     events = _outbox_events(conn, tenant, notification)
+    if events and events[0]["event_type"] != "RESULT":
+        raise ValueError("missing original result")
     results = [event for event in events if event["event_type"] == "RESULT"]
     state = project_notification(results, tenant_id=tenant, notification_id=notification)
     if state.transaction_id != transaction:
@@ -73,7 +75,11 @@ def append_reminder_event(
     latest = current_reminder(events, tenant_id=tenant, **scope)
     candidate = dict(body, tenant_id=tenant, resource_revision=resource_revision, event_type=event_type)
     duplicate = None
+    versions = {}
     for event, event_id in zip(events, evidence):
+        version = event["resource_revision"]
+        if versions.setdefault(version, event) != event:
+            raise ValueError(f"conflicting reminder revision {version}: {event_id}")
         if event["resource_revision"] == resource_revision:
             if event != candidate:
                 raise ValueError(f"conflicting reminder revision {resource_revision}: {event_id}")
@@ -89,7 +95,7 @@ def append_reminder_event(
             if str(original) != identity:
                 raise ValueError(f"conflicting cancellation: {duplicate}")
         return duplicate
-    if events and resource_revision < max(e["resource_revision"] for e in events):
+    if versions and resource_revision < max(versions):
         raise ValueError("obsolete reminder revision")
     if cancel and latest and latest.notification_id != identity:
         raise ValueError("cancellation target mismatch")

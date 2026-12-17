@@ -70,6 +70,8 @@ def test_concurrent_first_write(setup, app_database_url, conflict):
         else:
             assert future.result() == first
     with db.tenant_transaction(conn, tenant):
+        with pytest.raises(ValueError, match=first):
+            append_reminder_event(conn, **command(tenant, n, event_type="RESCHEDULED"))
         cancel = command(tenant, n, event_type="CANCELLED", due_at=None, resource_revision=3)
         second = append_reminder_event(conn, **cancel)
         assert append_reminder_event(conn, **cancel) == second
