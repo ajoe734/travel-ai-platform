@@ -215,3 +215,61 @@ def test_unknown_cannot_be_unsent_or_replayed(booking):
         call.create_booking(TENANT, key, ORIGINAL.session_id, ORIGINAL.party_size, SENT_AT),
         call.lookup_booking(TENANT, key),
     ]
+
+
+@pytest.mark.parametrize("name", ["date", "party", "amount", "revised_unsent", "unknown_inventory"])
+def test_revision_withdraws_previous_intent(booking, name, monkeypatch):
+    svc, conn, connector, execution, task, record = booking
+    case = BY_NAME[name]
+    revised = case.current
+    original = deepcopy(record)
+    old_quote = deepcopy(service.fulfillment_repository.create_quote_snapshot.call_args.kwargs)
+    service.work_repository.get_work.return_value.update(work_type="BOOKING", case_id=old_quote["case_id"])
+    execution.update_task_status.return_value = dict(task, status="CANCELLED", revision=2)
+    revoke = Mock()
+    monkeypatch.setattr(service.approval_repository, "revoke_approval", revoke)
+    provider = ExperienceReservationMock({revised.session_id: revised.availability}, account=account(TENANT))
+    svc.catalog = catalog_for(TENANT, provider, revised.session_id,
+                              amount=int(revised.unit_price_minor_units), revision="v2")
+    result = svc.revise_booking(
+        conn, tenant_id=TENANT, work_id=task["work_id"], task_id=task["id"],
+        product_id=revised.session_id, party_size=revised.party_size, principal=ACTOR,
+        decision_expires_at=EXPIRES_AT, now=case.now,
+    )
+    assert revoke.call_args.kwargs["approval_id"] == record["approval_id"]
+    assert record == original
+    creates = service.fulfillment_repository.create_quote_snapshot.call_args_list
+    assert creates[0].kwargs == old_quote
+    if revised.availability is None:
+        assert result["replacement"] is None and len(creates) == 1
+    else:
+        assert result["replacement"]["decision_id"] != record["decision_id"]
+        assert len(creates) == 2 and creates[1].kwargs["quote_id"] != old_quote["quote_id"]
+        assert creates[1].kwargs["content"]["product_id"] == revised.session_id
+        assert creates[1].kwargs["total_amount_minor_units"] == str(
+            int(revised.unit_price_minor_units) * revised.party_size
+        )
+    execution.create_execution_task.assert_called_once()
+    execution.get_execution_task.return_value = result["cancelled"]["task"]
+    outcome = svc.dispatch_booking(conn, tenant_id=TENANT, task_id=task["id"], holder="worker", now=case.now)
+    assert outcome["outcome"] == "CANCELLED_BEFORE_DISPATCH"
+    connector.create_booking.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["amount", "inventory", "account", "version"])
+def test_dispatch_rechecks_designated_readings(booking, change):
+    svc, conn, connector, execution, task, _ = booking
+    if change == "account":
+        connector.account = account("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+    else:
+        provider = ExperienceReservationMock(
+            {ORIGINAL.session_id: None if change == "inventory" else ORIGINAL.availability},
+            account=account(TENANT),
+        )
+        svc.catalog = catalog_for(TENANT, provider, ORIGINAL.session_id,
+                                  amount=100001 if change == "amount" else 100000, revision="v2")
+    with pytest.raises(WorkPhaseMismatchError):
+        svc.dispatch_booking(conn, tenant_id=TENANT, task_id=task["id"], holder="worker", now=SENT_AT)
+    execution.claim_new_task_for_dispatch.assert_not_called()
+    execution.record_attempt.assert_not_called()
+    connector.create_booking.assert_not_called()

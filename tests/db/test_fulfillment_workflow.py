@@ -543,3 +543,47 @@ def test_expired_revoked_and_cross_tenant_commands_cannot_authorize_dispatch(ful
                 verified_actor_ref="expired", scope_manifest=[{"item_id": "booking", "operation": "booking.create"}],
                 approved_at="2026-12-01T00:02:00+00:00", now="2026-12-01T00:02:00+00:00",
             )
+
+
+@pytest.mark.parametrize("change", ["date", "party", "amount", "unknown"])
+def test_revision_preserves_quote_and_revokes_unsent(fulfillment, conn, tenant_a, case_factory, change):
+    from db.repository import fulfillment_repository
+
+    accepted, approved = _accept_and_approve(fulfillment, conn, tenant_a, case_factory(tenant_a))
+    old = accepted["quote"]
+    now = "2026-12-01T00:10:00+00:00"
+    key = "tomorrow" if change == "date" else SESSION_ID
+    source = ExperienceReservationMock({key: None if change == "unknown" else 10}, account=account(tenant_a))
+    fulfillment.catalog = catalog_for(tenant_a, source, key, amount=110000 if change == "amount" else 100000,
+                                      revision="v2" if change == "amount" else "v1")
+    task_id = approved["task"]["id"]
+    with repo_db.tenant_transaction(conn, tenant_a):
+        result = fulfillment.revise_booking(
+            conn, tenant_id=tenant_a, work_id=accepted["work"]["id"], task_id=task_id,
+            product_id=key, party_size=3 if change == "party" else 2,
+            principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
+            decision_expires_at="2026-12-01T01:00:00+00:00", now=now,
+        )
+    with repo_db.tenant_transaction(conn, tenant_a):
+        assert not approval_repository.approval_is_effective(
+            conn, tenant_id=tenant_a, approval_id=approved["approval_id"], now=now,
+        )
+        assert fulfillment_repository.get_quote_snapshot(conn, tenant_id=tenant_a, quote_id=old["id"]) == old
+        assert fulfillment_repository.get_order(
+            conn, tenant_id=tenant_a, order_id=accepted["order"]["id"],
+        ) == accepted["order"]
+        replacement = result["replacement"]
+        if change == "unknown":
+            assert replacement is None
+        else:
+            assert replacement["work"]["status"] == "WAITING_DECISION"
+            assert replacement["quote"]["id"] != old["id"]
+            assert replacement["quote"]["total_amount_minor_units"] == {
+                "date": "200000", "party": "300000", "amount": "220000",
+            }[change]
+            assert not execution_repository.list_tasks_for_work(
+                conn, tenant_id=tenant_a, work_id=replacement["work"]["id"],
+            )
+    assert fulfillment.dispatch_booking(
+        conn, tenant_id=tenant_a, task_id=task_id, holder="worker", now=now,
+    )["outcome"] == "CANCELLED_BEFORE_DISPATCH"
