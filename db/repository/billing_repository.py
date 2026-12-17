@@ -86,6 +86,11 @@ def record_business_fee(
     occurred_at: str, evidence: dict[str, Any],
 ) -> dict[str, Any]:
     """Record a contract-versioned fee once per stable business operation."""
+    # Use PostgreSQL's UUID identity for both advisory locks and replay comparisons.
+    tenant_id, contract_version_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text",
+        (tenant_id, contract_version_id),
+    ).fetchone()
     _lock_keys(conn, f"{tenant_id}:business-fee:{business_key}")
     existing = conn.execute(
         f"SELECT {', '.join(_FEE_COLUMNS)} FROM business_fee_charge "
@@ -96,7 +101,7 @@ def record_business_fee(
         result = _row(_FEE_COLUMNS, existing)
         expected = (contract_version_id, request_hash, usage_kind, usage_quantity, unit,
                     amount_minor_units, currency, currency_scale_ref)
-        actual = (str(result["contract_version_id"]), result["request_hash"], result["usage_kind"], result["usage_quantity"], result["unit"],
+        actual = (result["contract_version_id"], result["request_hash"], result["usage_kind"], result["usage_quantity"], result["unit"],
                   result["amount_minor_units"], result["currency"], result["currency_scale_ref"])
         if actual != expected:
             raise IdempotencyConflict("business fee key was replayed with different contract or charge content")
