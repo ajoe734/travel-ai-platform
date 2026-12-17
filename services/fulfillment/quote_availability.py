@@ -78,6 +78,7 @@ def read_offer(connector, tenant, source, now):
     offer = result.data
     return Reading(source_ref(tenant, source, "PRICE", result.observed_at, result.source_revision),
                    offer.expires_at, {"amount_minor": offer.amount_minor, "currency": offer.currency,
+                                      "revision": offer.revision,
                                       "evidence_refs": list(result.evidence_refs)})
 
 
@@ -113,6 +114,8 @@ def _capacity(product, stock, party, deadlines):
         _check(_number(remaining, 0) >= required, "insufficient inventory")
 
     if product.kind == "experience":
+        _check(isinstance(terms["shared"], list) and all(_text(item) for item in terms["shared"]),
+               "invalid shared resources")
         for resource in (key, *terms["shared"]):
             row = stock[resource]
             _check(row["session_id"] == resource, "session mismatch")
@@ -141,7 +144,8 @@ def _capacity(product, stock, party, deadlines):
         enough(stock["remaining"], party)
         return party
     if product.kind == "travel_service":
-        _check(bool(terms["items"]), "missing supplier items")
+        _check(isinstance(terms["items"], list) and terms["items"] and all(_text(i) for i in terms["items"]),
+               "missing supplier items")
         for item in terms["items"]:
             row = stock[item]
             _check(row["status"] == "CONFIRMED" and _text(row["revision"]), "unconfirmed item")
@@ -186,6 +190,9 @@ class QuoteCatalog:
         if product.kind != "travel_service":
             _check(inventory.ref["source_revision"] == request_hash(inventory.data),
                    "inconsistent inventory version")
+        evidence = price.data["evidence_refs"]
+        _check(price.data["revision"] == price.ref["source_revision"] and isinstance(evidence, list)
+               and evidence and all(_text(ref) for ref in evidence), "inconsistent price evidence")
         amount = _number(price.data["amount_minor"])
         _check(re.fullmatch("[A-Z]{3}", product.currency) and price.data["currency"] == product.currency
                and _text(product.scale_ref), "currency mismatch")
@@ -198,7 +205,7 @@ class QuoteCatalog:
             "total_amount_minor_units": str(amount * units), "currency": product.currency,
             "currency_scale_ref": product.scale_ref, "expires_at": expiry,
             "price_source": price.ref, "inventory_source": inventory.ref,
-            "price_evidence": price.data["evidence_refs"],
+            "price_evidence": evidence,
             "availability": inventory.data, "price_expires_at": price.expires_at,
             "inventory_expires_at": inventory.expires_at,
         }

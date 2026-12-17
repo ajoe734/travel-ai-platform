@@ -273,3 +273,24 @@ def test_dispatch_rechecks_designated_readings(booking, change):
     execution.claim_new_task_for_dispatch.assert_not_called()
     execution.record_attempt.assert_not_called()
     connector.create_booking.assert_not_called()
+
+
+def test_unknown_inventory_before_consent_creates_no_intent(booking):
+    svc, conn, connector, execution, task, record = booking
+    repo = service.approval_repository
+    repo.get_decision_request.return_value = dict(repo.create_decision_request.call_args.kwargs, status="PENDING")
+    service.work_repository.get_work.return_value = {"status": "WAITING_DECISION", "revision": 2}
+    execution.create_execution_task.reset_mock()
+    repo.approve_decision.reset_mock()
+    provider = ExperienceReservationMock({ORIGINAL.session_id: None}, account=account(TENANT))
+    svc.catalog = catalog_for(TENANT, provider, ORIGINAL.session_id)
+    with pytest.raises(WorkPhaseMismatchError, match="unavailable"):
+        svc.approve_consent(
+            conn, tenant_id=TENANT, work_id=task["work_id"], decision_id=record["decision_id"],
+            expected_revision=1, selected_option_id="approve", approved_by=ACTOR,
+            verified_actor_ref="synthetic-text-confirmation", scope_manifest=record["scope_manifest"],
+            approved_at=ACCEPTED_AT, now=ACCEPTED_AT,
+        )
+    repo.approve_decision.assert_not_called()
+    execution.create_execution_task.assert_not_called()
+    connector.create_booking.assert_not_called()

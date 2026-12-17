@@ -177,3 +177,36 @@ def test_all_service_items_required(storage, state):
     else:
         accept(catalog, key)
         assert storage.call_args.kwargs["content"]["availability"]["transfer"]["revision"] == "r1"
+
+
+@pytest.mark.parametrize("fault", ["price_version", "stock_version", "currency", "price", "evidence", "assignment"])
+def test_inconsistent_evidence_cannot_start_work(storage, fault):
+    catalog = experience()
+    key = STOCK.external_ref
+    price = catalog.readings[TENANT, key, "PRICE"]
+    stock = catalog.readings[TENANT, key, "INVENTORY"]
+    if fault == "assignment":
+        product = catalog.products[TENANT, key]
+        catalog.products[TENANT, key] = replace(product, price=replace(product.price, account_id=STOCK.account_id))
+    elif fault == "price_version":
+        price.ref["source_revision"] = "v2"
+    elif fault == "stock_version":
+        stock.data["gear"]["capacity"] = 200
+    elif fault == "currency":
+        price.data["currency"] = "USD"
+    elif fault == "price":
+        del price.data["amount_minor"]
+    else:
+        price.data["evidence_refs"] = []
+    rejected(catalog, key)
+
+
+def test_inventory_expiry_limits_approval(storage):
+    catalog = experience()
+    key = TENANT, STOCK.external_ref, "INVENTORY"
+    expiry = "2026-12-01T08:01:00+08:00"
+    catalog.readings[key] = replace(catalog.readings[key], expires_at=expiry)
+    accept(catalog, STOCK.external_ref)
+    assert storage.call_args.kwargs["expires_at"] == expiry
+    decision = service.approval_repository.create_decision_request.call_args.kwargs
+    assert decision["expires_at"] == decision["display_payload"]["expires_at"] == expiry
