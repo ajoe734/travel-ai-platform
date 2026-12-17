@@ -87,7 +87,7 @@ def _expected_source(event: dict[str, Any]) -> tuple[str, str, str]:
     environment, producer = event.get("environment"), event.get("producer")
     if account is None or not isinstance(environment, str) or environment not in ENVIRONMENTS:
         raise ValueError("dispatch lacks expected receipt source")
-    if not isinstance(producer, str) or not producer:
+    if not isinstance(producer, str) or not producer.strip():
         raise ValueError("dispatch lacks expected receipt source")
     return account, environment, producer
 
