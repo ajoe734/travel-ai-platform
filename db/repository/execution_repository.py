@@ -359,3 +359,25 @@ def append_observation(
         """,
         (tenant_id, attempt_id, sequence, observed_at, transport_result, external_ref, evidence_ref, outcome),
     )
+
+
+def cancel_unsent_task(
+    conn: psycopg.Connection, *, tenant_id: str, task_id: str,
+) -> dict[str, Any] | None:
+    """停止：只取消尚未送出的任務，單一條件式寫入與派送競爭同一列。
+
+    `status` 已離開 NEW/VALIDATING/READY（含 EXECUTING）或持有租約時回傳 None；
+    呼叫端不得因此重送或改標失敗，只能改走查核。
+    """
+    row = conn.execute(
+        f"""
+        UPDATE execution_task
+        SET status = 'CANCELLED', revision = revision + 1, next_run_at = NULL
+        WHERE tenant_id = %s AND id = %s
+          AND status IN ('NEW', 'VALIDATING', 'READY')
+          AND lease_holder IS NULL
+        RETURNING {", ".join(_LEASE_COLUMNS)}
+        """,
+        (tenant_id, task_id),
+    ).fetchone()
+    return row_as_dict(_LEASE_COLUMNS, row) if row is not None else None
