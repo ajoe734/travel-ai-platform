@@ -92,3 +92,67 @@ class ReviewSourceTests(unittest.TestCase):
         settings = {"reviewer_fallbacks": {"Claude": ["Codex2", "Gone", "Codex2"]}}
         names = runtime.reviewer_candidates_for(self.cfg, settings, "Claude")
         self.assertEqual(names, ["Codex2", "Claude2", "Codex"])
+
+    def test_removed_reviewer_and_rechecking_expanded_reviewer(self):
+        self.task["reviewer"] = self.task["candidate_review_handoff"]["reviewer"] = "Retired"
+        state = dict(tasks=[self.task], blockers=[], handoffs=[], agents=[])
+        for message in ("Recover an orphaned review", "Keep the same valid reviewer"):
+            ai_status.command_reassign(state, ["T", "Codex", "Codex2", message])
+            self.assertEqual(self.task["candidate_review_handoff"]["reviewer"], "Codex2")
+            self.assertEqual(self.task["reviewer"], "Codex2")
+
+    def test_account_and_hold_checks_apply_to_current_reviewer(self):
+        for hold in ("human_hold", "waiting_for", "reviewed_sha", "non_dispatchable"):
+            self.assertFalse(ai_status.reviewer_eligible(dict(self.task, **{hold: True}), "Claude2"))
+        del self.task["candidate_review_handoff"]
+        self.task["previous_owners"].append("cLaUde2")
+        self.assertFalse(ai_status.reviewer_eligible(self.task, "Claude2"))
+        self.task["previous_owners"] = []
+        self.cfg["agents"]["claude2"]["provider"] = "codex"
+        self.assertFalse(ai_status.reviewer_eligible(self.task, "Claude2"))
+
+    def test_author_cannot_approve_even_when_assigned(self):
+        self.task["reviewer"] = self.task["candidate_review_handoff"]["reviewer"] = "Claude"
+        self.task["eligible_agents"]["reviewer"].append("Claude")
+        self.task["previous_owners"] = []
+        state = dict(tasks=[self.task], blockers=[], handoffs=[], agents=[])
+        with patch.dict(os.environ, AI_NAME="Claude", REVIEWED_SHA=self.task["candidate_sha"]), \
+                patch.object(ai_status, "candidate_required", return_value=True), \
+                patch.object(ai_status, "git_commit_exists", return_value=True), \
+                self.assertRaisesRegex(SystemExit, "not independent"):
+            ai_status.command_approve(state, ["T", "Reviewed this candidate"])
+        self.assertNotIn("reviewed_sha", self.task)
+
+    def test_assign_cannot_replace_review_roles(self):
+        state = dict(tasks=[self.task], blockers=[], handoffs=[], agents=[])
+        for owner, reviewer in (("Codex", "Claude"), ("Codex2", "Claude2")):
+            with self.assertRaises(SystemExit):
+                ai_status.command_assign(state, ["T", owner, reviewer])
+            self.assertEqual((self.task["owner"], self.task["reviewer"]), ("Codex", "Claude2"))
+
+    def test_manual_merge_resolution_needs_attribution(self):
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-qb", "topic", "HEAD~1")
+        self.commit("another branch\n\nLLM-Agent: Claude")
+        self.git("merge", "-q", "--no-ff", "--no-commit", head)
+        (self.root / "extra").write_text("unattributed resolution\n")
+        self.git("add", "extra")
+        self.commit("manual merge")
+        self.task["candidate_sha"] = self.task["candidate_review_handoff"]["candidate_sha"] = self.git("rev-parse", "HEAD")
+        self.assertFalse(ai_status.reviewer_eligible(self.task, "Codex2"))
+
+    def test_root_and_octopus_authors_rejected_even_when_listed(self):
+        self.task["previous_owners"] = []
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        parents = [self.git("commit-tree", tree, "-m", str(n)) for n in range(3)]
+        for refs in ([], [arg for parent in parents for arg in ("-p", parent)]):
+            sha = self.git("commit-tree", tree, *refs, "-m", "implementation\n\nLLM-Agent: Claude2")
+            self.task["candidate_sha"] = self.task["candidate_review_handoff"]["candidate_sha"] = sha
+            self.assertFalse(ai_status.reviewer_eligible(self.task, "Claude2"))
+
+    def test_cannot_change_both_roles_on_submission(self):
+        state = dict(tasks=[self.task], blockers=[], handoffs=[], agents=[])
+        with self.assertRaisesRegex(SystemExit, "Owner reassignment"):
+            ai_status.command_reassign(state, ["T", "Claude2", "Codex2", "Reassign both roles"])
+        self.assertEqual(self.task["owner"], "Codex")
+        self.assertEqual(self.task["candidate_review_handoff"]["reviewer"], "Claude2")

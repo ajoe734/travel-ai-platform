@@ -1907,7 +1907,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         validate_task_eligibility(task)
         state["tasks"].append(task)
     else:
-        if task.get("reviewer") != reviewer and task.get("status") == "review":
+        if task.get("status") == "review" and (task.get("reviewer") != reviewer or task.get("owner") != owner):
             raise SystemExit("Use reassign to check the implementation owner and preserve the submitted candidate")
         task["owner"] = owner
         task["reviewer"] = reviewer
@@ -1973,10 +1973,6 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     if expected_reviewer and expected_reviewer != old_reviewer:
         raise SystemExit(f"{task_id} reviewer changed before reassignment")
 
-    check_review = reviewer != old_reviewer
-    if check_review and not reviewer_eligible(task, reviewer):
-        raise SystemExit("Reviewer conflicts with this candidate or eligibility")
-    validate_task_eligibility({**task, "owner": owner, "reviewer": reviewer}, reviewer_checked=check_review)
     owner_changed = owner != old_owner
     reviewer_changed = reviewer != old_reviewer
     status = str(task.get("status") or "").lower()
@@ -1985,6 +1981,12 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     if reviewer_changed and status not in {"backlog", "todo", "in_progress", "review"}:
         raise SystemExit(f"Reviewer reassignment is not allowed while {task_id} is {status}")
 
+    # Owner changes during review have already been refused above. Even
+    # retaining a reviewer outside the old list requires current proof.
+    check_review = not owner_changed and (status == "review" or reviewer_changed)
+    if check_review and not reviewer_eligible(task, reviewer):
+        raise SystemExit("Reviewer conflicts with implementation owner or eligibility")
+    validate_task_eligibility({**task, "owner": owner, "reviewer": reviewer}, reviewer_checked=check_review)
     if status == "review" and reviewer_changed and candidate_review_handoff_is_current(task):
         task["candidate_review_handoff"] = {
             "owner": owner, "reviewer": reviewer, "candidate_sha": task["candidate_sha"],
