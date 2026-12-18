@@ -6,10 +6,11 @@ from journey_assertions import Events, _Trace
 def assert_keyboard_focus(events: Events, *, removed: bool) -> None:
     """鍵盤開關決策，分別演練原按鈕保留和消失。"""
     t = _Trace("UI-03/12", events)
-    origin = t.expect("open", "shop", "work", "trigger", "fallback", "entry", via="keyboard")
+    origin = t.expect("open", "shop", "work", "trigger", "fallback", "entry", "draft", via="keyboard")
     context = dict(shop=origin["shop"], work=origin["work"])
     trigger, fallback, entry = origin["trigger"], origin["fallback"], origin["entry"]
-    t.check(len({trigger, fallback, entry}) == 3, "焦點目標必須可區分")
+    draft = origin["draft"]
+    t.check(len({trigger, fallback, entry, draft}) == 4, "焦點目標必須可區分")
 
     def focus(target, inside):
         t.expect("focus", **context, target=target, inside=inside, visible=True)
@@ -20,10 +21,9 @@ def assert_keyboard_focus(events: Events, *, removed: bool) -> None:
         focus(entry, True)
     t.expect("close", **context, via="keyboard", trigger_present=not removed)
     focus(fallback if removed else trigger, False)
-    reading = t.expect("focus", "target", **context, inside=False, visible=True)["target"]
-    t.check(reading != entry and (not removed or reading != trigger), "焦點留在已移除元件")
+    focus(draft, False)
     t.expect("late", "request", **context, source="notification")
-    focus(reading, False)
+    focus(draft, False)
     t.end()
 
 

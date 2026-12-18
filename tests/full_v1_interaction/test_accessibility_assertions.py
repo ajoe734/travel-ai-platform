@@ -13,7 +13,7 @@ def keyboard(removed):
         return event("focus", target=target, inside=inside, visible=True)
 
     return [
-        event("open", trigger="待決定", fallback="待辦標題", entry="決策標題", via="keyboard"),
+        event("open", trigger="待決定", fallback="待辦標題", entry="決策標題", draft="草稿", via="keyboard"),
         focus("決策標題", True),
         *([event("removed", target="待決定"), focus("決策標題", True)] if removed else []),
         event("close", via="keyboard", trigger_present=not removed),
