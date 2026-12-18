@@ -31,6 +31,7 @@ import argparse
 import hashlib
 import json
 import re
+import shlex
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -47,7 +48,8 @@ PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RUN_GROUP = re.compile(r"^##\[group\]Run\s+", re.IGNORECASE)
 CHECKOUT_GROUP = re.compile(r"actions/checkout(?=@|\s|$)", re.IGNORECASE)
-GIT_LOG_CMD = re.compile(r"^\[command\](?:/\S+/)?git\s+log(?=\s|$)")
+GIT_CMD = re.compile(r"^\[command\](?:/\S+/)?git\s+")
+CHECKOUT_QUERY = re.compile(r"(?:-C\s+\.\s+)?log -1 --format=(?:%H|'%H')")
 FULL_SHA = re.compile(r"(?P<quote>'?)(?P<sha>[0-9a-f]{40})(?P=quote)")
 RAW_SUFFIXES = (".log", ".txt")
 BINDING_FIELDS = ("run_id", "run_attempt", "job")
@@ -93,6 +95,32 @@ def read_matrix(path=MATRIX, index=INDEX):
     return matrix
 
 
+def checkout_query(line):
+    """回傳 True（可核實）、False（不支援的 log）或 None（其他命令）。"""
+    git = GIT_CMD.match(line)
+    if not git:
+        return None
+    args = line[git.end():]
+    if CHECKOUT_QUERY.fullmatch(args):
+        return True
+    # 只讀至子命令，避免把 fetch 的分支名或 config 的值 log 當作查詢。
+    tokens = shlex.shlex(args, posix=True)
+    tokens.whitespace_split = True
+    tokens.commenters = ""
+    try:
+        for token in tokens:
+            if token in ("-C", "-c", "--git-dir", "--work-tree", "--namespace",
+                         "--super-prefix", "--config-env"):
+                next(tokens, None)
+            elif not token.startswith("-"):
+                return False if token == "log" else None
+    except ValueError:
+        # 全域選項引號不完整，無法可靠切分後續查詢。
+        if "log" in args.split():
+            return False
+    return None
+
+
 def parse_ci_log(text):
     """解析 GitHub Actions 原始紀錄：去時間前綴與 ANSI，逐次判定 checkout 步驟。
 
@@ -122,10 +150,10 @@ def parse_ci_log(text):
         pos = number + 1
         while pos < end:
             line = lines[pos].strip()
-            command = GIT_LOG_CMD.match(line)
-            if command:
+            query = checkout_query(line)
+            if query is not None:
                 # 不支援的參數也算一次檢出嘗試，不能沿用同一步驟的其他 SHA。
-                if line[command.end():] not in (" -1 --format=%H", " -1 --format='%H'"):
+                if not query:
                     step_found.append(None)
                     pos += 1
                     continue
