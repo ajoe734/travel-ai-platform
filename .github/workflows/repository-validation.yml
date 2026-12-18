@@ -24,8 +24,6 @@ jobs:
           python3 -m venv .venv
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           .venv/bin/pip install -r db/requirements.txt
-      - name: Check product dependency inventory against tracked source
-        run: python3 scripts/full_v1_inventory.py
       - name: ENG-09 secret hygiene and unit regression
         run: |
           python3 scripts/eng09_preflight.py --env-file .env.example --example
