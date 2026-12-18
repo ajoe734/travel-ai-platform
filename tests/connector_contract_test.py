@@ -45,6 +45,20 @@ ROOT = Path(__file__).resolve().parents[1]
 BUSINESS_OPERATION_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]*:[A-Za-z0-9_.:-]+$")
 
 
+class FailedRetryableTest(unittest.TestCase):
+    def test_rejects_non_boolean_retry_flags(self) -> None:
+        for flag in ("false", "true", 0, 1, None):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "retryable"):
+                Failed("DECLINED", "已拒絕", flag, SideEffectDisposition.NOT_APPLIED, ("proof",), fixtures.FIXED_NOW)
+
+    def test_preserves_boolean_retry_flags(self) -> None:
+        for flag in (True, False):
+            with self.subTest(flag=flag):
+                result = Failed("DECLINED", "已拒絕", flag, "NOT_APPLIED", (), fixtures.FIXED_NOW)
+                self.assertIs(result.retryable, flag)
+                self.assertEqual(result.side_effect_disposition, "NOT_APPLIED")
+
+
 class SuccessEvidenceTest(unittest.TestCase):
     def test_requires_nonempty_tuple_of_nonblank_strings(self) -> None:
         for refs in ("proof", {"proof": 1}, ["proof"], None, (), ("",), ("proof", " \t"), ("proof", 1)):

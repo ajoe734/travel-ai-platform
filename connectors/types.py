@@ -228,6 +228,12 @@ class Failed:
 
     def __post_init__(self) -> None:
         _validate_status(self.status, "FAILED")
+        if not isinstance(self.side_effect_disposition, str) or self.side_effect_disposition not in (
+            SideEffectDisposition.NOT_APPLIED, SideEffectDisposition.REVERSED
+        ):
+            raise ValueError("FAILED side_effect_disposition must be NOT_APPLIED or REVERSED (SD §3)")
+        if not isinstance(self.retryable, bool):
+            raise ValueError("FAILED retryable must be a boolean (SD §3)")
         if self.side_effect_disposition == SideEffectDisposition.REVERSED and (
             not isinstance(self.compensation_ref, str) or not self.compensation_ref.strip()
         ):
