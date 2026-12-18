@@ -1,0 +1,47 @@
+"""FV1-EXECUTION 接回點：查核與補償須保留可追溯的操作證據（SD §3）。"""
+import pytest
+
+from connectors.fixtures import FIXED_NOW
+from connectors.types import Failed, SideEffectDisposition, Unknown
+
+INVALID_REFS = [None, "", " \t\n　", True, 42, b"ref", ["ref"]]
+
+
+@pytest.mark.parametrize("ref", INVALID_REFS)
+def test_unknown_requires_dispatch_evidence(ref):
+    with pytest.raises(ValueError, match="dispatch_evidence_ref"):
+        Unknown("token", "RESPONSE_LOST", ref, FIXED_NOW)
+
+
+@pytest.mark.parametrize("ref", INVALID_REFS)
+def test_reversed_requires_compensation_reference(ref):
+    with pytest.raises(ValueError, match="compensation_ref"):
+        Failed("ROLLED_BACK", "已補償", False, SideEffectDisposition.REVERSED,
+               ("original-effect",), FIXED_NOW, compensation_ref=ref)
+
+
+def test_serialized_reversed_cannot_bypass_compensation_check():
+    with pytest.raises(ValueError, match="compensation_ref"):
+        Failed("ROLLED_BACK", "已補償", False, "REVERSED", ("original-effect",), FIXED_NOW)
+
+
+def test_unknown_preserves_opaque_references():
+    token, dispatch = " 查核:Ab/01　", " 派送:Ab/01　"
+    result = Unknown(token, "RESPONSE_LOST", dispatch, FIXED_NOW)
+    assert result.reconciliation_token == token
+    assert result.dispatch_evidence_ref == dispatch
+
+
+def test_reversed_preserves_original_effect_and_compensation():
+    compensation = " 補償:Ab/01　"
+    result = Failed("ROLLED_BACK", "已補償", False, SideEffectDisposition.REVERSED,
+                    ("original-effect",), FIXED_NOW, compensation_ref=compensation)
+    assert result.side_effect_disposition is SideEffectDisposition.REVERSED
+    assert result.evidence_refs == ("original-effect",)
+    assert result.compensation_ref == compensation
+
+
+def test_not_applied_needs_no_compensation():
+    result = Failed("DECLINED", "已拒絕", False, SideEffectDisposition.NOT_APPLIED, (), FIXED_NOW)
+    assert result.side_effect_disposition is SideEffectDisposition.NOT_APPLIED
+    assert result.compensation_ref is None

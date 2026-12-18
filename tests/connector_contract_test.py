@@ -14,6 +14,7 @@ import re
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 from connectors import fixtures
 from connectors.base import Connector
@@ -132,7 +133,9 @@ class ReconciliationClosureTest(unittest.TestCase):
         ota, token = self._submitted(business_key)
         ota.advance_review(fixtures.TENANT_ID, business_key, "LIVE_VERIFIED")
 
-        result = ota.reconcile(fixtures.TENANT_ID, business_key, token, fixtures.FIXED_NOW)
+        with patch.object(ota._store, "record_dispatch", wraps=ota._store.record_dispatch) as dispatch:
+            result = ota.reconcile(fixtures.TENANT_ID, business_key, token, fixtures.FIXED_NOW)
+        dispatch.assert_not_called()
 
         self.assertIsInstance(result, Succeeded)
         self.assertTrue(result.evidence_refs)
@@ -169,6 +172,7 @@ class ReconciliationClosureTest(unittest.TestCase):
 
         self.assertIsInstance(result, Unknown)
         self.assertEqual(result.reason_code, "NOT_FOUND_RETRY")
+        self.assertEqual(result.dispatch_evidence_ref, f"ota-mock:lookup-miss:{token}")
         self.assertEqual(result.reconciliation_token, token)
         self.assertEqual(len(ota._backend), 0)
 
@@ -260,9 +264,13 @@ class ResponseLostThenReconcileSameResourceTest(unittest.TestCase):
         # caller only saw UNKNOWN.
         self.assertEqual(len(ota._backend), 1)
         created_reference = ota._backend[(fixtures.TENANT_ID, business_key)].external_reference
+        self.assertEqual(lost.reconciliation_token, _reconciliation_token(fixtures.TENANT_ID, business_key))
+        self.assertEqual(lost.dispatch_evidence_ref, f"ota-mock:dispatch-intent:{created_reference}")
 
         ota.advance_review(fixtures.TENANT_ID, business_key, "LIVE_VERIFIED")
-        reconciled = ota.reconcile(fixtures.TENANT_ID, business_key, lost.reconciliation_token, fixtures.FIXED_NOW)
+        with patch.object(ota._store, "record_dispatch", wraps=ota._store.record_dispatch) as dispatch:
+            reconciled = ota.reconcile(fixtures.TENANT_ID, business_key, lost.reconciliation_token, fixtures.FIXED_NOW)
+        dispatch.assert_not_called()
 
         self.assertIsInstance(reconciled, Succeeded)
         self.assertEqual(reconciled.external_reference, created_reference)
