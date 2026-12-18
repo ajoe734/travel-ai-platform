@@ -156,3 +156,12 @@ class ReviewSourceTests(unittest.TestCase):
             ai_status.command_reassign(state, ["T", "Claude2", "Codex2", "Reassign both roles"])
         self.assertEqual(self.task["owner"], "Codex")
         self.assertEqual(self.task["candidate_review_handoff"]["reviewer"], "Claude2")
+
+    def test_reopen_does_not_grant_a_new_assignment_or_approval(self):
+        check = review_source.task_is_dispatch_eligible_for_agent
+        self.task["reviewed_sha"] = self.task["candidate_sha"]
+        self.assertFalse(check(self.task, "Claude2", "reviewer", root=self.root))
+        self.assertFalse(check(self.task, "Codex2", "reviewer", root=self.root, reopening=True))
+        self.assertTrue(check(self.task, "Claude2", "reviewer", root=self.root, reopening=True))
+        self.task["human_hold"] = True
+        self.assertFalse(check(self.task, "Claude2", "reviewer", root=self.root, reopening=True))
