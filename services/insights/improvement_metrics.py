@@ -1,0 +1,314 @@
+"""FV1-IMPROVEMENT 的受控查詢。每筆輸出可交給 record_observation(conn, **item)。
+
+每個來源提供一版快照。訂單日期、工作納入日期、案件建立日期各按來源
+當地日切分。verified_order_id 只接受上游已核實的同店訂單關聯，工作與
+案件 id 為店內正式識別碼。正式數值衝突須由上游主系統釐清。
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, time, timezone
+from typing import Iterable, Literal
+from zoneinfo import ZoneInfo
+
+from services.authorization.temporal import parse_timestamp
+
+
+@dataclass(frozen=True)
+class Order:
+    """同幣最小單位。成本須列出所有適用項，未取得填 None，空表表示未取得。"""
+
+    id: str
+    at: str
+    currency: str
+    currency_scale_ref: str = field(kw_only=True)
+    revenue: int
+    refund: int
+    costs: dict[str, int | None]
+    verified_order_id: str | None = None
+
+
+@dataclass(frozen=True)
+class Work:
+    id: str
+    at: str
+    eligible: bool
+    verified: bool
+    automated: bool
+    manual_recovery: bool
+    released_minutes: int | None = None
+
+
+@dataclass(frozen=True)
+class Case:
+    id: str
+    at: str
+    resolved: bool | None
+
+
+@dataclass(frozen=True)
+class Source:
+    tenant_id: str
+    store_id: str
+    ref: str
+    version: str
+    updated_at: str
+    timezone: str
+    kind: Literal["order", "work", "case"]
+    rows: tuple[Order | Work | Case, ...] = ()
+    status: Literal["ok", "partial", "failed", "disconnected"] = "ok"
+    promotion: bool = False
+
+
+_SOURCE_STATUSES = ("ok", "partial", "failed", "disconnected")
+
+
+def _require_text(*values):
+    if any(not isinstance(v, str) or not v.strip() for v in values):
+        raise ValueError("missing identity or source metadata")
+
+
+def _snapshot_index(entries, ref_key):
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("expected source snapshots")
+    index = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid source snapshot")
+        ref, version, status = entry.get(ref_key), entry.get("version"), entry.get("status")
+        _require_text(ref, version)
+        if ref in index or status not in _SOURCE_STATUSES:
+            raise ValueError("duplicate source or invalid status")
+        index[ref] = (version, status)
+    return index
+
+
+def validate_source_binding(observed_facts, evidence_refs):
+    """每筆量測只涵蓋一種來源類別。按原始識別比對，不改寫雜湊輸入。"""
+    if _snapshot_index(observed_facts, "source_ref") != _snapshot_index(evidence_refs, "ref"):
+        raise ValueError("inconsistent source snapshots")
+
+
+def _validate(row):
+    _require_text(row.id)
+    if isinstance(row, Order):
+        if row.verified_order_id is not None:
+            _require_text(row.verified_order_id)
+        _require_text(row.currency, *row.costs)
+        if not isinstance(row.currency_scale_ref, str) or not row.currency_scale_ref.strip():
+            raise ValueError("missing currency_scale_ref: verify source snapshot")
+        amounts = [row.revenue, row.refund, *(v for v in row.costs.values() if v is not None)]
+        if any(type(v) is not int or v < 0 for v in amounts):
+            raise ValueError("expected nonnegative integer minor units")
+    elif isinstance(row, Work):
+        if any(type(v) is not bool for v in
+               (row.eligible, row.verified, row.automated, row.manual_recovery)):
+            raise ValueError("explicit work flags required")
+        if row.released_minutes is not None and (
+                type(row.released_minutes) is not int or row.released_minutes < 0):
+            raise ValueError("invalid released minutes")
+    elif row.resolved is not None and type(row.resolved) is not bool:
+        raise ValueError("invalid case resolution")
+
+
+def _unique_rows(sources, start, end):
+    unique = {}
+    local_ids = {}
+    for source in sources:
+        if source.status in ("failed", "disconnected"):
+            continue  # 不重用失敗來源的舊快照
+        for row in source.rows:
+            if not isinstance(row, {"order": Order, "work": Work, "case": Case}[source.kind]):
+                raise ValueError("source kind mismatch")
+            instant = parse_timestamp(row.at)
+            if not start <= instant < end:
+                continue
+            _validate(row)
+            key = (row.id,)
+            if isinstance(row, Order):
+                local = (source.ref, row.id)
+                key = (row.verified_order_id,) if row.verified_order_id else local
+                if local_ids.setdefault(local, key) != key:
+                    raise ValueError("inconsistent order link")
+            if key not in unique:
+                unique[key] = row
+                continue
+            previous = unique[key]
+            if isinstance(row, Order):
+                if parse_timestamp(previous.at) != instant:
+                    raise ValueError("conflicting order timestamp")
+                if row.currency_scale_ref != previous.currency_scale_ref:
+                    raise ValueError("conflicting order currency_scale_ref: verify source snapshots")
+                if (row.currency, row.revenue, row.refund) != (
+                        previous.currency, previous.revenue, previous.refund):
+                    raise ValueError("conflicting order amounts")
+                costs = previous.costs.copy()
+                for name, amount in row.costs.items():
+                    if amount is not None and costs.get(name) not in (None, amount):
+                        raise ValueError("conflicting order costs")
+                    if costs.get(name) is None:
+                        costs[name] = amount
+                unique[key] = replace(previous, costs=costs)
+            elif parse_timestamp(previous.at) != instant or replace(previous, at=row.at) != row:
+                raise ValueError("conflicting work or case snapshot")
+    return list(unique.values())
+
+
+def _measures(kind, rows):
+    """各指標自行定義母體，無樣本時保留空值。"""
+    if kind == "work":
+        eligible = [w for w in rows if w.eligible]
+        count = len(eligible)
+        automatic = sum(w.verified and w.automated and not w.manual_recovery for w in eligible)
+        minutes = [w.released_minutes for w in eligible if w.released_minutes is not None]
+        yield ("Operations", "fully_automated_rate", "eligible_work", count, count,
+               {"value": automatic if count else None,
+                "released_minutes": sum(minutes) if minutes else None},
+               {"minutes_covered": len(minutes)})
+    elif kind == "case":
+        known = [c.resolved for c in rows if c.resolved is not None]
+        yield ("Customer", "resolution_rate", "cases_with_known_resolution", len(known),
+               len(known), {"value": sum(known) if known else None}, {"total_cases": len(rows)})
+    else:
+        by_unit = defaultdict(list)
+        for order in rows:
+            by_unit[order.currency, order.currency_scale_ref].append(order)
+        for currency, scale in sorted(by_unit) or [(None, None)]:
+            orders = by_unit[currency, scale]
+            count = len(orders)
+            links = {"unlinked_orders": sum(o.verified_order_id is None for o in orders)}
+            gross = sum(o.revenue for o in orders)
+            refunds = sum(o.refund for o in orders)
+            revenue = gross - refunds
+            unit = {"currency": currency, "currency_scale_ref": scale, "unit": "minor"}
+            yield ("Revenue", "refund_adjusted_revenue", "orders", count, count,
+                   {"value": revenue if count else None, "revenue": gross if count else None,
+                    "refund": refunds if count else None, **unit}, links)
+            missing = Counter()
+            known = []
+            for order in orders:
+                for name, amount in (order.costs or {"unspecified": None}).items():
+                    if amount is None:
+                        missing[name] += 1
+                    else:
+                        known.append(amount)
+            covered = sum(bool(o.costs) and None not in o.costs.values() for o in orders)
+            yield ("Profit", "known_cost_contribution", "orders", count, covered,
+                   {"value": revenue - sum(known) if known else None,
+                    "known_cost": sum(known) if known else None, **unit},
+                   {**links, "missing_costs": dict(sorted(missing.items()))})
+
+
+_INVALID_PERIOD = "invalid observation period or minimum sample"
+
+
+def source_zone(key: str, *, error: str = _INVALID_PERIOD) -> ZoneInfo:
+    """主機別名即使指向有效 TZif，也無法重現來源的當地日界線。"""
+    if type(key) is not str or key.rsplit("/", 1)[-1].lower() in ("localtime", "posixrules"):
+        raise ValueError(error)
+    return ZoneInfo(key)
+
+
+def local_cutoffs(days: tuple[date, ...], zone: ZoneInfo) -> tuple[datetime, ...]:
+    """保留當地午夜供分期，逐段確認 UTC 時刻可表示且嚴格遞增。"""
+    cutoffs = tuple(datetime.combine(day, time.min, zone) for day in days)
+    try:
+        instants = tuple(cutoff.astimezone(timezone.utc) for cutoff in cutoffs)
+    except OverflowError as exc:
+        raise ValueError(_INVALID_PERIOD) from exc
+    if any(a >= b for a, b in zip(instants, instants[1:])):
+        raise ValueError(_INVALID_PERIOD)
+    return cutoffs
+
+
+def calculate_observations(sources: Iterable[Source], *, tenant_id: str, store_id: str,
+                           case_id: str, start: date, end: date, minimum_sample: int = 1) -> list[dict]:
+    """依指定來源重算 [start, end) 當地日。未提供來源時沒有可歸屬的觀察。
+
+    比例使用精確分子與分母。coverage 的 covered / population 表示已取得
+    筆數與可見母體，來源失敗時不能推算未取得的總量。
+    """
+    return calculate_periods(sources, tenant_id=tenant_id, store_id=store_id, case_id=case_id,
+                             boundaries=(start, end), minimum_sample=minimum_sample)[0]
+
+
+def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: str, case_id: str,
+                      boundaries: tuple[date, ...], minimum_sample: int) -> list[list[dict]]:
+    """相鄰期間共用訂單身分索引。Work 與 Case 仍各期獨立核對。"""
+    _require_text(tenant_id, store_id, case_id)
+    if (len(boundaries) < 2 or any(type(day) is not date for day in boundaries)
+            or any(a >= b for a, b in zip(boundaries, boundaries[1:]))
+            or type(minimum_sample) is not int or minimum_sample < 1):
+        raise ValueError(_INVALID_PERIOD)
+    groups = defaultdict(list)
+    seen = set()
+    for source in sources:
+        if (source.tenant_id, source.store_id) != (tenant_id, store_id):
+            continue
+        _require_text(source.ref, source.version, source.timezone)
+        parse_timestamp(source.updated_at)
+        if source.kind not in ("order", "work", "case") or source.status not in _SOURCE_STATUSES:
+            raise ValueError("unknown source kind or status")
+        if type(source.promotion) is not bool:
+            raise ValueError("explicit promotion flag required")
+        identity = (source.kind, source.ref)
+        if identity in seen:
+            raise ValueError("expected one snapshot per source")
+        seen.add(identity)
+        groups[source.kind, source.timezone].append(source)
+
+    by_zone = {zone: local_cutoffs(boundaries, source_zone(zone))
+               for zone in sorted({zone for _, zone in groups})}
+    periods = [[] for _ in boundaries[1:]]
+    for (kind, zone), group in sorted(groups.items()):
+        group.sort(key=lambda s: s.ref)
+        cutoffs = by_zone[zone]
+        if kind == "order":
+            orders = _unique_rows(group, cutoffs[0], cutoffs[-1])
+        for results, lower, upper in zip(periods, cutoffs, cutoffs[1:]):
+            if kind == "order":
+                rows = [o for o in orders if lower <= parse_timestamp(o.at) < upper]
+            else:
+                rows = _unique_rows(group, lower, upper)
+            results.extend(_group_metrics(group, rows, lower, upper, tenant_id, store_id,
+                                          case_id, minimum_sample))
+    return periods
+
+
+def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, minimum_sample):
+    kind, zone = group[0].kind, group[0].timezone
+    cutoff = upper.astimezone(timezone.utc)
+    stale = [s.ref for s in group if s.status == "ok" and parse_timestamp(s.updated_at) < cutoff]
+    version = "v2" if kind == "order" else "v1"
+    for axis, metric, unit, count, covered, numerator, details in _measures(kind, rows):
+        evidence = [{"ref": s.ref, "version": s.version, "updated_at": s.updated_at,
+                     "status": s.status, "promotion": s.promotion} for s in group]
+        population = details.get("total_cases", count)
+        partial = (bool(stale) or covered < population or details.get("minutes_covered", count) < count
+                   or any(s.status == "partial" for s in group))
+        failed = any(s.status == "failed" for s in group)
+        disconnected = any(s.status == "disconnected" for s in group)
+        partial |= bool(rows) and (failed or disconnected)
+        coverage = {
+            "axis": axis, "store_id": store_id, "timezone": zone, "date_basis": kind,
+            "population": population, "covered": covered, **details,
+            "complete": not (partial or failed or disconnected),
+            "partial": partial, "source_failed": failed, "disconnected": disconnected,
+            "empty": not rows and not (failed or disconnected or partial),
+            "minimum_sample": minimum_sample, "insufficient_sample": count < minimum_sample,
+            "promotion": any(s.promotion is True for s in group), "causality": "not_established",
+        }
+        if stale:
+            coverage["stale_sources"] = stale.copy()
+        yield {
+            "tenant_id": tenant_id, "case_id": case_id, "query_version": f"improvement-{version}",
+            "case_dedupe_version": f"store-verified-order-work-case-{version}",
+            "metric_key": metric,
+            "period_start": lower.isoformat(), "period_end": upper.isoformat(),
+            "numerator": numerator, "denominator": {"value": count, "unit": unit},
+            "coverage": coverage, "evidence_refs": evidence,
+            "observed_facts": [{"source_ref": s.ref, "version": s.version, "status": s.status}
+                               for s in group],
+            "hypotheses": [],
+        }

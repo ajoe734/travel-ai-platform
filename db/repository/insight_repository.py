@@ -163,3 +163,48 @@ def revise_proposal(conn: Any, *, tenant_id: str, proposal_id: str, expected_rev
     return _one(conn, """UPDATE change_proposal SET content_diff=%s,cost_impact=%s,shared_resource_impact=%s,required_material=%s,status='DISCUSSING',revision=revision+1
        WHERE tenant_id=%s AND id=%s AND revision=%s AND status IN ('DISCUSSING','VALIDATED','AWAITING_APPROVAL')
        RETURNING tenant_id,id,case_id,work_id,insight_id,revision,status,evidence_refs,hypothesis_refs,content_diff,cost_impact,shared_resource_impact,required_material""", _PROPOSAL, (json.dumps(content_diff), json.dumps(cost_impact), json.dumps(shared_resource_impact), json.dumps(required_material), tenant_id, proposal_id, expected_revision))
+
+
+def lock_observation_binding(conn, *, tenant_id, proposal_id):
+    # 與 revise_proposal 及討論序號分配共用同一把提案列鎖。
+    return _one(conn, """
+        SELECT p.tenant_id,p.id,p.case_id,p.work_id,p.revision,p.status
+        FROM change_proposal p JOIN work w
+          ON (w.tenant_id,w.case_id,w.id)=(p.tenant_id,p.case_id,p.work_id)
+        WHERE p.tenant_id=%s AND p.id=%s FOR UPDATE OF p
+        """, ["tenant_id", "proposal_id", "case_id", "work_id", "revision", "status"],
+        (tenant_id, proposal_id))
+
+
+def observation_event(conn, binding, message_id):
+    row = conn.execute("""
+        SELECT body FROM merchant_discussion_message
+        WHERE tenant_id=%s AND proposal_id=%s AND id=%s
+          AND body->>'schema'='improvement-window-v1'
+        """, (binding["tenant_id"], binding["proposal_id"], message_id)).fetchone()
+    return row[0] if row else None
+
+
+def observation_results(conn, binding, ids):
+    if (not isinstance(ids, list) or not ids
+            or any(not isinstance(key, str) or not key for key in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError("OBSERVATION_LINEAGE_INVALID")
+    scope = {"proposal_id": binding["proposal_id"], "proposal_revision": binding["revision"],
+             "work_id": binding["work_id"]}
+    rows = conn.execute(f"""
+        SELECT {','.join(_INSIGHT)} FROM operating_insight
+        WHERE tenant_id=%s AND case_id=%s AND id=ANY(%s::uuid[])
+          AND coverage @> %s::jsonb
+        """, (binding["tenant_id"], binding["case_id"], ids, json.dumps(scope))).fetchall()
+    by_id = {}
+    for raw in rows:
+        row = row_as_dict(_INSIGHT, raw)
+        if (row["id"] in by_id or row["tenant_id"] != binding["tenant_id"]
+                or row["case_id"] != binding["case_id"]
+                or any(row["coverage"].get(key) != value for key, value in scope.items())):
+            raise ValueError("OBSERVATION_LINEAGE_INVALID")
+        by_id[row["id"]] = row
+    if len(by_id) != len(ids) or any(key not in by_id for key in ids):
+        raise ValueError("OBSERVATION_LINEAGE_INVALID")
+    return [by_id[key] for key in ids]

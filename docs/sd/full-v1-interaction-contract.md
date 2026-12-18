@@ -1,0 +1,297 @@
+# Full V1 互動觀測契約增補 v1.6
+
+FV1-INTERACTION-DEV-2 接回母卡 FV1-INTERACTION。基線為 dev 的
+`5be7dcd227cf34331f82fdbd6de5a422b781d347`，含 `b0f89cb`。依
+[Google 設計規格](../ux/google-design-specification.md) UI-03、05、12、23
+與 V1-AT-047、060，補充 [既有旅程](../../tests/full_v1_interaction/journey_assertions.py)
+J-01、11、15 未觀測的互動。這是新增演練，沒有改動原旅程或產品事件版本。
+
+## FV1-APP 接入
+
+由正式入口的測試收集器依時間輸出一次演練的 `Events`，交給
+[觀測斷言](../../tests/full_v1_interaction/accessibility_assertions.py)。
+每個事件為含 `kind` 的 mapping，完整欄位與順序見
+[測試樣本](../../tests/full_v1_interaction/test_accessibility_assertions.py)。
+沿用 `_Trace.expect` 和 `end`，識別取原值，漏項、錯序、重複與多餘事件均拒絕。
+保留中途出現舊內容、短暫搶焦及額外操作的觀測，不能只交最後穩定畫面。
+來源回應只供比對。畫面、焦點、有效控制項須各自從使用者端取證，不得用 API
+成功、預期文案或測試樣本填補。缺觀測時不可代填空值。
+
+### 鍵盤與通知
+
+`assert_keyboard_focus` 分別以 `removed=False` 和 `True` 執行。
+開啟前記錄實際觸發元件 `trigger`、同一來源區的返回點 `fallback`、決策入口 `entry`，
+並從同店同工作的草稿編輯元件獨立讀取 `draft`。四個識別在 `open` 均必填，
+須為非空白且彼此不同的字串。不得由當前焦點反推 `draft`，缺欄的舊樣本一律拒絕。
+開啟後讀取實際焦點、可見性及是否位於決策內。移除觸發元件時再次讀取。
+鍵盤關閉時查元件是否仍存在，隨即驗證焦點回到原元件或預先指定的返回點。
+接著以鍵盤移入草稿，在通知事件 `late` 前後分別讀取實際 `focus.target`。兩筆均須
+等於 `open.draft`、焦點可見且位於決策外。關閉後的返回紀錄不能代替移入觀測。
+
+### 手機決策
+
+`assert_mobile_decision` 以交通調價示例核對店家、工作、授權、決策版本及請求。
+手機實際展開後讀取完整原因、來源與價差摘要，逐一確認選項可操作。
+`expired=True` 時先驗證同店失效立即清除，再切店。另跑 `expired=False`
+直接切店。兩者都在新店尚未載入決策時讓舊回應晚到，抵達前後均不得露出舊資料。
+清除時仍可呈現權限說明。每筆手機 `view` 都必須另交 `controls`，規格見下方 v1.2。
+
+### 無音訊
+
+`assert_without_audio` 演練商家無法播放、旅客改口後舊保留尚待查核。
+通話中與音訊結束後都讀取狀態文字、需求文字、結果文字、可操作項及工作完成狀態。
+通話中可接手，結束後仍可查核。此例沒有完成證據，兩次均須未完成。
+兩筆 `view` 都須獨立收集 `actions` 和 `controls`，詳見下方 v1.3。
+兩組演練的文字及操作集合以測試樣本為固定輸入，操作按樣本順序列舉並保留重複與額外項，
+不限制 Google 版面順序，也不授予業務操作權。
+
+## 開發驗證與待驗邊界
+
+基線執行 `python3 -m pytest -q tests/full_v1_interaction` 得 63 項通過，退出碼 0。
+基線沒有這三個斷言，無舊版 UI 失敗紀錄。相同命令於
+`0a154c1d40418785a148053af71e3cf3207f389f` 得 109 項通過，退出碼 0。
+以下反例均由測試向正式斷言輸入模擬觀測，核對首個拒絕位置。文件提交後的同版回歸、
+`python3 scripts/validate_repository.py` 與 PR 證據記於本卡 handoff。
+
+| 觸發情境 | 斷言與測試位置 | 基線缺口與本版結果 | 未驗項 |
+| --- | --- | --- | --- |
+| 觸發元件消失、通知晚到 | `assert_keyboard_focus`、`test_wrong_focus` | 原無焦點觀測，錯返、不可見與搶焦均拒絕 | 瀏覽器鍵盤與焦點可見性 |
+| 手機內容截斷、授權失效、跨店晚到 | `assert_mobile_decision`、`test_wrong_mobile`、`test_switch_while_original_grant_still_valid` | 原 J-01 未核對決策內容，缺選項、舊版及殘留資料均拒絕 | 實機、縮放及正式授權 |
+| 僅有錄音、音訊結束誤結案 | `assert_without_audio`、`test_audio_only`、`test_wrong_audio` | 原無文字替代觀測，缺文字、缺操作與誤結案均拒絕 | 真實通話與操作 |
+| 漏欄位或事件、重複回報 | `test_observation_gaps` 與既有旅程測試 | 新增逐項刪除及尾端重複反例，原 63 項保留通過 | 正式收集器尚待 FV1-APP 接入 |
+
+本卡不啟動服務、不接資料庫或外部供應商。Google 設計、瀏覽器與實機驗收仍由母卡追蹤。
+
+### v1.1 草稿焦點驗證（FV1-INTERACTION-DEV-7）
+
+接回 FV1-INTERACTION 的 UI-03／12 鍵盤與通知演練。基線
+`878f50327464ecbc3020eb82cb793f7be19433e9` 上，對 `keyboard(False)`、`keyboard(True)`
+各設 `trace[-3]["target"] = trace[-1]["target"] = "待辦標題"`，再呼叫
+`assert_keyboard_focus(trace, removed=removed)`，兩者均誤收（退出碼 0）。
+保留觸發元件時，兩筆都停在「待決定」也誤收。舊版把首筆焦點直接當成下一筆預期值。
+
+下表對應[草稿回歸](../../tests/full_v1_interaction/test_draft_focus_identity.py)及實作
+`af4269835ca6f812ec8fe06983f79601be17856b`。在 `tests/full_v1_interaction/` 下的兩份
+測試以 `python3 -m pytest -q tests/full_v1_interaction/{test_draft_focus_identity,test_accessibility_assertions}.py`
+執行，74 項通過（退出碼 0）。
+
+| 觸發情境 | 斷言與測試 | 基線 → 修正結果 | 待驗 |
+| --- | --- | --- | --- |
+| 通知前後同錯 | `assert_keyboard_focus`、`test_same_wrong_focus` | 上述誤收 → 兩路徑均在通知前拒絕 | 正式鍵盤移入 |
+| 缺欄、無效識別或冒用返回點 | `_Trace.expect`、`test_missing_draft`、`test_invalid_draft`、`test_draft_cannot_reuse_navigation_target` | 原無獨立識別 → 首筆拒絕 | FV1-APP 收集器的元件來源 |
+| 正確移入、單筆偏離 | `focus`、`test_focus_moves_to_draft_and_stays` | 原僅比對前後 → 自訂草稿識別通過，偏離當筆拒絕 | 瀏覽器與實機通知 |
+
+實作版執行 `python3 -m pytest -q tests/full_v1_interaction` 379 項通過，
+`python3 scripts/validate_repository.py` 通過，退出碼均為 0。文件提交後的同版結果與 PR
+見本卡 handoff。僅驗證離線模擬觀測與倉庫完整性，母卡正式使用者端及實機驗收仍待執行。
+
+### v1.2 手機決策操作觀測（FV1-INTERACTION-DEV-9）
+
+接回 FV1-INTERACTION 的 UI-12 手機決策演練。FV1-APP 收集器保留 `options` 的
+完整畫面文字，另從同一畫面逐一讀取本案決策控制項，依下表順序輸出 `controls`
+清單。每筆只含下列四欄。`id` 為本演練的操作識別，由元件綁定的動作取得，
+`label` 取該控制項實際標籤。保留重複、額外、隱藏及停用的控制項，不得先篩選。
+
+| id | label | visible | operable |
+| --- | --- | --- | --- |
+| keep_original | 保留原案 | true | true |
+| requote_traveler | 改用新價並重新詢問旅客 | true | true |
+| request_details | 退回補充 | true | true |
+
+`visible` 記錄展開後實際可見性，`operable` 獨立記錄手機使用者能否操作該元件。
+兩者均須布林值，不能由標籤、API 回應或另一欄推算。授權到期當下、兩條切店路徑
+的舊結果晚到前後，都須查證 `options=[]` 且 `controls=[]`。未觀測不得填空清單。
+
+基線 `750920a09b1f53b4dda6c65644748eb7462232ef` 含 `126498ce`。在其獨立匯出目錄
+套用實作版 `1fc9bfda44eab9ee3cfabb9b84369d01fb5bd98f` 的兩份測試檔，保留舊斷言，
+執行 `python3 -m pytest -q tests/full_v1_interaction/test_mobile_decision_controls.py -k text_only`。
+下表對應 [獨立回歸](../../tests/full_v1_interaction/test_mobile_decision_controls.py)
+與 `assert_mobile_decision`。
+
+| 觸發情境 | 位置 | 基線 → 實作版 | 母卡待驗 |
+| --- | --- | --- | --- |
+| 純文案、無控制項觀測 | test_text_only | 兩例均未拋錯，測試退出 1 → 同命令兩例通過，退出 0 | 正式收集器接入 |
+| 缺欄、停用、不可見、冒用身分、重複或多出操作 | test_missing_control_field、test_unusable_or_unverified、test_control_identity | 原無逐項觀測 → 展開當筆拒絕 | 實機可見性及觸控 |
+| 失效或切店仍殘留操作 | cleared、test_cleared_controls | 原僅核對文字清空 → 五個檢查點均接受空清單，拒絕漏報、可用或停用的舊操作 | 正式授權及晚到回應 |
+
+實作版執行 `python3 -m pytest -q tests/full_v1_interaction/{test_mobile_decision_controls,test_accessibility_assertions}.py`
+104 項通過，`python3 -m pytest -q tests/full_v1_interaction` 500 項通過，
+`python3 scripts/validate_repository.py` 通過，退出碼均為 0。交審版結果與 PR 見本卡
+handoff。僅驗證合成觀測與倉庫完整性，未執行瀏覽器、實機、資料庫、供應商或上線驗收。
+
+### v1.3 無音訊接手與查核（FV1-INTERACTION-DEV-10）
+
+FV1-INTERACTION 的 UI-05 接回點為 `assert_without_audio`。FV1-APP 收集器在同一店、
+授權、工作與通話範圍內，保留 `actions` 的完整文字，並依 v1.2 四欄格式另交
+`controls`。下表依演練順序列出每筆操作，兩個觀測點都不接受純文字舊格式。
+
+| 觀測點 | id（元件實際綁定動作） | label（元件標籤） | visible | operable |
+| --- | --- | --- | --- | --- |
+| #2 通話中 | takeover | 接手 | true | true |
+| #2 通話中 | check_hold | 查核保留 | true | true |
+| #4 通話已結束 | check_hold | 查核保留 | true | true |
+
+`id` 是本演練識別。可見性與可操作性須分別從使用者端取得布林值，不可由文字、
+後端結果或另一欄推算。逐筆保留隱藏、停用、重複與額外控制項。結束後即使接手
+已停用或隱藏，仍有該控制項就不通過。查核保留仍須可操作，兩次均維持 `complete=false`。
+
+基線 `09de725016bfbab72ea91d2d9193ff8087194cd4` 的 `silent()` 兩筆畫面都只有
+操作文字，直接呼叫 `assert_without_audio(silent())` 通過。僅加入
+[專項測試](../../tests/full_v1_interaction/test_without_audio_controls.py)，執行
+`python3 -m pytest -q tests/full_v1_interaction/test_without_audio_controls.py -k text_only`，
+再於實作版 `6664aac9152cadca86dddb272bbcd03495f93651` 重跑。
+
+| 觸發情境 | 斷言與驗證位置 | 基線 → 實作版 | 母卡待驗 |
+| --- | --- | --- | --- |
+| 缺控制項觀測 | `view`、`test_text_only`、`test_observation_gaps` | 純文字未拋錯，專項篩選退出 1 → 於 #2 拒絕，退出 0，逐欄移除亦涵蓋 #4 | 正式收集器 |
+| 查核缺失、錯標、錯綁、重複或多出操作 | `test_hold_control`、`test_swapped_bindings` | 原只比對操作文字 → 在受影響的畫面拒絕 | 元件動作綁定 |
+| 不可見、停用或數字冒充布林 | `_check_control_flags`、`test_unusable_control` | 原未觀測 → 三筆操作逐欄拒絕 | 瀏覽器及實機操作 |
+| 通話後殘留接手 | `test_takeover_after_end`、`test_wrong_audio` | 原僅查文字與未完成狀態 → 保留既有核對並於 #4 拒絕殘留 | 實際通話結束流程 |
+
+實作版移除上述命令的 `-k text_only` 後 39 項通過。
+`python3 -m pytest -q tests/full_v1_interaction` 基線 500 項、實作版 539 項通過，
+兩版 `python3 scripts/validate_repository.py` 通過，以上均退出 0。交審版結果見本卡
+handoff，CI 與 Antigravity2 獨審依同版候選記錄。此處僅驗證離線合成觀測與倉庫完整性，
+未執行正式收集器、瀏覽器、實機、資料庫、真實供應商或上線驗收。
+
+### v1.4 J-01 同名服務切店與返回（FV1-INTERACTION-DEV-11）
+
+接回母卡 FV1-INTERACTION 的 J-01，依 Google 設計規格「同一工作與不同視圖」
+及「海岸半日體驗」兩店樣本。保留原 `assert_j01` 與可及性演練，另由 FV1-APP
+將一次完整操作的原序觀測交給
+[`assert_store_context`](../../tests/full_v1_interaction/store_context_assertions.py)。
+[專項測試](../../tests/full_v1_interaction/test_store_context_assertions.py) 的
+`observations()` 列出 29 筆事件與完整欄位。以下識別與內容均由收集器分別取得。
+
+- `open/switch/return` 取選店與服務元件的店家、服務識別及顯示名稱。
+  本演練指定兩店同名、識別不同，返回原服務。每次 `draft` 從草稿資料紀錄取得
+  `owner/service/draft/content`，使用三份識別與內容均可區分的合成草稿。
+- `query` 取實際送出的店家與請求識別，`late/result` 取回應原始關聯。
+  `view` 分別讀當下店家、服務、來源區的 `source_shop`、查詢元件的
+  `query_shop/request` 及結果區已套用的 `applied`。收到回應不代表已套用。
+- 由編輯器讀實際可見的 `visible_draft/visible_content`，不可抄錄草稿來源。
+  `granted/expired/denied` 取授權查核紀錄，另從當下操作綁定讀
+  `operation_shop/grant`。空值須實際觀測，不能省略欄位。保留切換中及回應
+  抵達前後的短暫錯誤畫面，禁止合併、排序或用隨後的正確畫面取代。
+- A 發出兩次查詢後切 B。第一筆 A 回應晚到及 A 授權到期都不能改變 B。
+  返回 A 時仍可查詢，本演練清空草稿與操作，B 晚到及 A 新結果均不恢復授權。
+  舊授權被拒後另取新授權並建立新草稿，再讓 A 第二筆舊回應抵達。
+  新草稿是本次演練輸入，撤權後沒有顯示原稿的要求。
+
+基線 `a107d7ab6cadbcccc759271dea613adaa3960f86` 的
+`test_journey_assertions.shops()` 第 5 筆分別附加 `visible_draft=b-draft` 或
+`a-draft`，依舊欄位投影移除此欄後，兩次 `assert_j01` 均通過。這只證明舊觀測
+無法分辨錯店，未重現正式應用缺陷。實作版 `9e65ff6d7853e45807a21af2cd938dbf7c32912e`
+以相同來源與授權、僅改可見草稿的反例核對新增斷言。
+
+| 驗收情境 | 專項測試與斷言位置 | 離線結果 | 母卡待驗 |
+| --- | --- | --- | --- |
+| 同名服務切店、返回與重新授權 | `test_switch_clear_and_reauthorize`、`authorize`、`query` | 全序通過，舊授權重用於 #25 拒絕 | 正式查詢及授權 |
+| 可見草稿錯店、歸屬漏報 | `test_wrong_visible_draft_with_correct_source_and_grant`、`test_missing_or_invalid_draft_observation`、`draft_for` | 舊投影無法區分 → #14 拒絕錯稿，#3、10、26 當筆拒絕缺欄 | 草稿紀錄與編輯器 |
+| 跨店及同店晚到、過期操作與短暫污染 | `view`、`test_first_invalid_event`、`test_transient_leak_before_correct_view`、`test_missing_or_extra_event` | #14、21、29 核對晚到後狀態，#19 起拒絕沿用失效範圍，修復前的首筆錯誤即拒絕 | 瀏覽器與實機時序 |
+| 原 J-01 及可及性回歸 | 完整互動目錄與倉庫檢查 | 基線 539 項 → 實作版 640 項通過 | Google 設計及正式應用入口 |
+
+實作版執行 `python3 -m pytest -q tests/full_v1_interaction/test_store_context_assertions.py`
+通過 101 項，`python3 -m pytest -q tests/full_v1_interaction` 與
+`python3 scripts/validate_repository.py` 均通過，三者退出碼皆為 0。交審 SHA 與重跑結果
+見本卡 handoff，Antigravity2 獨審與 CI 依同版候選記錄。僅實跑離線合成觀測與靜態檢查，
+未執行上述母卡驗收、資料庫、真實供應商或部署。
+
+### v1.5 J-15 接手後撤權（FV1-INTERACTION-DEV-12）
+
+接回母卡 FV1-INTERACTION 的 J-15 第四項與 V1-AT-043。FV1-APP 收集器對正常交還
+仍呼叫 `assert_j15(normal_events)`，另開一次接手後撤權演練，直接呼叫
+[`assert_handoff_revocation(revocation_events)`](../../tests/full_v1_interaction/handoff_revocation_assertions.py)。
+兩次都須通過，禁止失敗後改走另一分支。[專項測試](../../tests/full_v1_interaction/test_handoff_revocation_assertions.py)
+的 `observations()` 給出 27 筆完整欄位。這是指定演練，產品仍可另有其他合法安排。
+
+- 每筆從當次紀錄取得 `shop/work/actor/operation/key` 與適用的 `grant`。
+  #1–2、14、23 的識別都指向 AI 原送出的訂位，保留原授權作關聯。
+  從派送、未知結果、查核及驗證證據分開取樣。查核不得重送。
+- #3–10 從接手請求、控制權授予、實際畫面、原來源修改、未送草稿、在途查詢和
+  撤權生效紀錄取樣。剩餘通知使用獨立操作及業務鍵。接手前不可操作。
+- #11–16、20–21、27 從原人員端讀有效控制、資料套用及控制權歸屬。
+  `grant` 指被撤的授權，`active_grant` 才是目前生效的授權。`draft/sent` 取草稿及
+  派送紀錄，不要求撤權後顯示內容。撤權後實際嘗試讀取與送稿，分別記錄拒絕及
+  是否交付資料、是否派送。原查詢回應及原接手授權晚到時，分別觀測是否交付與
+  啟用，再核對畫面。保留所有短暫變化、額外讀取及發送，含換鍵重送。
+- #17–19、22、24–26 取重新指派紀錄、另一位人員的新授權與實際控制畫面。
+  此演練在來源無其他修改下，核對讀回版本、畫面套用版本及通知送出依據均為
+  人工修改版本。核對前不可發送。從送出內容獨立取 `draft`，本次通知未使用舊稿。
+
+基線 #216 `8426145662a98083483243e439989342235811b1` 的最小探針可在
+`tests/full_v1_interaction` 下以 Python 重跑。四次原投影都通過，只證明一般交還
+沒有觀測這些撤權事實。原斷言仍拒絕直接插入多餘事件，未證實正式 APP 有缺陷。
+
+```python
+from test_journey_assertions import takeover, assert_j15
+
+for field, value in [("can_operate", True), ("new_data", "v2"),
+                     ("sent_draft", "d1"), ("late_grant", "g1")]:
+    trace = takeover()
+    row = trace[7]
+    observed = {**row, "revoked": True, field: value}
+    trace[7] = {k: observed[k] for k in row}
+    assert_j15(trace)
+```
+
+| 驗收情境 | 實作與測試 | 實作版離線結果 | 母卡待驗 |
+| --- | --- | --- | --- |
+| 撤權後讀寫、草稿、晚到授權 | `isolated`、`test_transient_leak_before_correct_view`、`test_first_invalid_event` | #11 起拒絕短暫恢復、交付、誤送及污染，#20 拒絕舊授權啟用 | 實際權限、資料及派送 |
+| UNKNOWN 持續查核與識別 | `original`、`test_bound_identifiers`、`test_extra_dispatch` | #14、23 核對同筆查核與證據，拒絕原鍵及換鍵重送 | 供應商與查核紀錄 |
+| 重新安排及重新核對 | `current`、`test_reassigned_after_revocation`、`test_premature_control`、`test_missing_event` | 完整接續通過，漏指派、漏讀回或提前取得操作權在當筆拒絕 | 正式控制權與原來源 |
+| 原 J-15、J-01 與完整互動 | 全目錄回歸與倉庫檢查 | 基線 640 項 → 實作版 777 項通過 | Google 設計、瀏覽器、實機 |
+
+實作版 `743d46e6eabc87c07572497094f8862434ff2b7e` 執行
+`python3 -m pytest -q tests/full_v1_interaction/test_handoff_revocation_assertions.py`
+通過 137 項，`python3 -m pytest -q tests/full_v1_interaction` 及
+`python3 scripts/validate_repository.py` 通過，退出碼均為 0。交審版本與重跑結果見
+本卡 handoff，Antigravity2 獨審與 CI 依同版候選記錄。僅驗證合成觀測及倉庫完整性，
+未執行正式 APP、Google 設計、瀏覽器、實機、資料庫、真實供應商或部署驗收。
+
+### v1.6 J-11 週期工作到期與停止（FV1-INTERACTION-DEV-13）
+
+母卡 FV1-INTERACTION 於 UI-03、UI-10、UI-11、UI-12、UI-19、UI-20
+接回 [J-11 第 4 步](../ux/google-design-specification.md#j-11一次交代跨渠道更新處理部分成功與停止)。
+保留原本的一次性跨渠道演練。另由 FV1-APP 收集器將每次週期演練的完整有序
+`Events` 和預先選定的 `scenario` 交給
+[`assert_recurring_authorization`](../../tests/full_v1_interaction/recurring_authorization_assertions.py)，
+事件欄位及順序見 [observations](../../tests/full_v1_interaction/test_recurring_authorization_assertions.py)。
+
+1. 從排程、有效授權來源與前次分項紀錄取得 `schedule`、官網核對證據與 B 未知證據。
+   此例每天只排 A，時間投影為十位 Unix 秒字串。從畫面獨立讀出店、工作、服務、
+   渠道、內容版本、頻率、時區、下次時間及分項狀態。操作鍵與證據由對應分項明細
+   取原值。不得用排程或後端結果補畫面。
+2. 用受控時鐘在 `due` 觸發 `tick`，從執行層讀取當次 `recheck`，核對操作者、
+   政策、授權、範圍與版本。有效期不含終點。`valid` 在到期前一秒僅送 A 一次；
+   `boundary` 當秒及 `expired` 過期一秒均顯示 EXPIRED。`revoked` 在到期前
+   仍有一秒，但已於觸發前一秒撤回，須顯示 REVOKED。拒絕時本例暫停後續排程。
+3. `stopped` 在首次觸發前停止，其他情境在本輪結果後停止。只停未執行部分。
+   停止後以 B 原鍵查核，晚到的核對證據另記，保留原未知證據與官網結果。
+   持續觀測至次日同時刻及其後畫面，`tick` 是測試時鐘到點，無須建立新工作。
+   逐筆保留所有實際派送、額外查核與中途狀態，包含換鍵重送，不得去重或提前截斷。
+
+基線 `247089c76340d9ad4348b889fecde6bd5e3c34da`（含 #218、#225）在
+`tests/full_v1_interaction` 可用下列 Python 探針重現。原 `assert_j11` 通過，
+額外要求首次派送前重判即失敗（退出碼 1）。原案例未涵蓋週期路徑，無從推論 APP 缺陷。
+
+```python
+from test_journey_assertions import channels, assert_j11
+e = channels()
+assert_j11(e)
+assert any(x["kind"] == "recheck" for x in e[:3]), "first send without recheck"
+```
+
+| 驗收項 | 實作版驗證與結果 | 母卡待驗 |
+| --- | --- | --- |
+| 範圍、時間與重判 | test_recurring、test_missing_checkpoint 通過五種情境，逐筆漏事件均拒絕 | 排程、畫面與執行層紀錄 |
+| 到期、撤回及停止 | test_extra_dispatch 拒絕各位置原鍵及換鍵多送，test_first_invalid_event 拒絕錯誤放行 | 正式授權與實際派送 |
+| 已完成與未知分項 | test_first_invalid_event 拒絕證據覆寫、換鍵查核及晚到後重啟 | 原來源及供應商查核 |
+| 完整回歸 | 基線 777 項通過，實作版 839 項通過，均略過 0 項 | 正式 APP 與裝置 |
+
+實作版 `805905eb85ce6b6f17ea2670a29cde69a033709c` 使用 Python 3.12.3、pytest 9.2.0。
+`python3 -m pytest -q tests/full_v1_interaction/test_recurring_authorization_assertions.py`
+通過 62 項，略過 0 項。`python3 -m pytest -q tests/full_v1_interaction` 與
+`python3 scripts/validate_repository.py` 均通過，三項退出碼均為 0。契約加入後的
+候選重跑見本卡 handoff。限合成事件與靜態檢查，未執行 Google 設計、正式 APP、
+瀏覽器、裝置、資料庫、真實供應商或部署驗收。原卡與 FV1-INTEGRATE 控制器維持原狀。

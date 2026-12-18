@@ -15,8 +15,6 @@ from provider_permissions import (
     ROOT,
     SOURCE_ROOT,
     _antigravity_app_data_dir,
-    _antigravity_auth_ready,
-    _antigravity_identity,
     _codex_auth_ready,
     _copilot_auth_ready,
     desired_claude_local_settings,
@@ -552,39 +550,35 @@ class AntigravityCapabilityTest(unittest.TestCase):
                 Path(tmpdir) / ".gemini" / "antigravity-cli",
             )
 
-    def test_auth_ready_requires_a_non_empty_oauth_token(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            settings = {"cli": "agy", "config_home": tmpdir}
-            base = Path(tmpdir) / ".gemini" / "antigravity-cli"
-            base.mkdir(parents=True)
+    @patch("provider_permissions.command_exists", return_value="/bin/agy")
+    @patch("subprocess.run")
+    def test_cli_account_is_the_only_identity(self, run, _binary):
+        config = self._config(config_home="/profiles/second")
+        settings = config["providers"]["gemini"]["antigravity"]
+        settings.update(assume_authed=True, env={"XDG_CONFIG_HOME": "/custom"})
+        def probe(code, output):
+            run.return_value = subprocess.CompletedProcess([], code, output, "")
+            return provider_capabilities(config)["providers"]["gemini"]
 
-            self.assertFalse(_antigravity_auth_ready(settings))
-
-            token = base / "antigravity-oauth-token"
-            token.write_text("", encoding="utf-8")
-            self.assertFalse(_antigravity_auth_ready(settings))
-
-            token.write_text("token-material", encoding="utf-8")
-            self.assertTrue(_antigravity_auth_ready(settings))
-
-    def test_identity_follows_token_not_profile_directory(self) -> None:
-        with tempfile.TemporaryDirectory() as left, tempfile.TemporaryDirectory() as right:
-            for root in (left, right):
-                base = Path(root) / ".gemini" / "antigravity-cli"
-                base.mkdir(parents=True)
-                (base / "antigravity-oauth-token").write_text("shared-token", encoding="utf-8")
-
-            left_identity = _antigravity_identity({"config_home": left})
-            right_identity = _antigravity_identity({"config_home": right})
-
-        self.assertEqual(left_identity["fingerprint"], right_identity["fingerprint"])
-        self.assertEqual(left_identity["quota_pool"], right_identity["quota_pool"])
-
-    def test_assume_authed_short_circuits(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            self.assertTrue(
-                _antigravity_auth_ready({"config_home": tmpdir, "assume_authed": "true"})
-            )
+        signed = "Signed in as User@example.org (Google OAuth)."
+        for code, output in [(1, signed), (0, ""), (0, "Signed in"), (0, signed + "\n" + signed),
+                             (0, "Signed in as unknown (Google OAuth).")]:
+            info = probe(code, output)
+            self.assertFalse(info["auth_ready"])
+            self.assertIsNone(info["identity"]["fingerprint"])
+        settings.pop("assume_authed")
+        info = probe(0, signed)
+        self.assertTrue(info["auth_ready"])
+        self.assertNotIn("example.org", json.dumps(info))
+        self.assertEqual(run.call_args.args[0], ["/bin/agy", "login", "--status"])
+        self.assertEqual(run.call_args.kwargs["env"]["HOME"], "/profiles/second")
+        self.assertEqual(run.call_args.kwargs["env"]["XDG_CONFIG_HOME"], "/custom")
+        self.assertEqual(info["identity"], probe(0, signed.replace("User", "user"))["identity"])
+        self.assertNotEqual(info["identity"]["quota_pool"],
+                            probe(0, signed.replace("User", "other"))["identity"]["quota_pool"])
+        for error in [OSError(), subprocess.TimeoutExpired("agy", 5)]:
+            run.side_effect = error
+            self.assertFalse(probe(0, signed)["auth_ready"])
 
 
 class CompoundCommandClassificationTest(unittest.TestCase):

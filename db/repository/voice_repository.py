@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import hashlib
 from typing import Any
+from uuid import UUID
 
 import psycopg
 
@@ -18,13 +19,17 @@ def lock_session_and_case(conn: psycopg.Connection, *, tenant_id: str, session_i
     session_row = conn.execute(f"SELECT {', '.join(_SESSION)} FROM voice_session WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_id)).fetchone()
     if session_row is None:
         return None
-    case_row = conn.execute("SELECT id,demand_revision,owner_revision FROM case_record WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_row[2])).fetchone()
+    case_row = conn.execute("SELECT tenant_id,id,demand_revision,owner_revision,current_owner FROM case_record WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_row[2])).fetchone()
     if case_row is None:
         return None
-    return row_as_dict(_SESSION, session_row), {"id": case_row[0], "demand_revision": case_row[1], "owner_revision": case_row[2]}
+    return row_as_dict(_SESSION, session_row), row_as_dict(
+        ["tenant_id", "id", "demand_revision", "owner_revision", "current_owner"], case_row,
+    )
 
 
 def create_session(conn: psycopg.Connection, *, tenant_id: str, session_id: str, case_id: str, transport: str, provider_session_ref: str, recording_policy: dict[str, Any], recording_status: str, case_owner_revision: int) -> dict[str, Any]:
+    if recording_status not in ("NOT_REQUESTED", "NOTICE_GIVEN"):
+        raise RuntimeError("invalid initial recording status")
     row = conn.execute(
         f"""INSERT INTO voice_session (tenant_id,id,case_id,transport,provider_session_ref,status,recording_policy,recording_status,case_owner_revision)
             VALUES (%s,%s,%s,%s,%s,'CONNECTING',%s,%s,%s) RETURNING {', '.join(_SESSION)}""",
@@ -38,96 +43,274 @@ def get_session(conn: psycopg.Connection, *, tenant_id: str, session_id: str) ->
     return row_as_dict(_SESSION, row) if row else None
 
 
-def set_session_status(conn: psycopg.Connection, *, tenant_id: str, session_id: str, status: str) -> dict[str, Any]:
-    current = conn.execute(f"SELECT {', '.join(_SESSION)} FROM voice_session WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_id)).fetchone()
-    if current is None:
+_SESSION_COMMANDS = {
+    "start": ({"CONNECTING"}, "ACTIVE"),
+    "disconnect": ({"ACTIVE", "TRANSFERRING"}, "DISCONNECTED"),
+    "close": ({"CONNECTING", "ACTIVE", "TRANSFERRING", "DISCONNECTED"}, "CLOSED"),
+}
+
+
+def apply_session_command(conn: psycopg.Connection, *, tenant_id: str, session_id: str,
+                          command: str) -> dict[str, Any]:
+    if command not in _SESSION_COMMANDS:
+        raise RuntimeError("invalid voice session command")
+    sources, target = _SESSION_COMMANDS[command]
+    locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
+    if locked is None:
         raise LookupError("voice session not found")
-    current_status = current[5]
-    allowed = {"CONNECTING": {"ACTIVE", "CLOSED"}, "ACTIVE": {"TRANSFERRING", "DISCONNECTED", "CLOSED"}, "TRANSFERRING": {"ACTIVE", "DISCONNECTED", "CLOSED"}, "DISCONNECTED": {"ACTIVE", "CLOSED"}, "CLOSED": set()}
-    if status not in allowed[current_status]:
-        raise RuntimeError(f"invalid voice session transition {current_status}->{status}")
-    row = conn.execute(f"UPDATE voice_session SET status=%s WHERE tenant_id=%s AND id=%s RETURNING {', '.join(_SESSION)}", (status, tenant_id, session_id)).fetchone()
+    current = locked[0]["status"]
+    if current not in sources:
+        raise RuntimeError(f"invalid voice session transition {current}->{target}")
+    row = conn.execute(
+        f"""UPDATE voice_session SET status=%s WHERE tenant_id=%s AND id=%s AND status=%s
+            RETURNING {', '.join(_SESSION)}""",
+        (target, tenant_id, session_id, current),
+    ).fetchone()
     if row is None:
-        raise ValueError("voice session not found")
+        raise RuntimeError("voice session changed during command")
     return row_as_dict(_SESSION, row)
 
 
 def set_recording_status(conn: psycopg.Connection, *, tenant_id: str, session_id: str, status: str) -> None:
-    row = conn.execute("SELECT recording_status FROM voice_session WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_id)).fetchone()
-    allowed = {"NOT_REQUESTED": {"NOTICE_GIVEN"}, "NOTICE_GIVEN": {"DECLINED", "RECORDING"}, "RECORDING": {"REDACTED"}, "DECLINED": set(), "REDACTED": set()}
-    if row is None or status not in allowed[row[0]]:
+    row = conn.execute(
+        """SELECT recording_status, recording_policy, status FROM voice_session
+           WHERE tenant_id=%s AND id=%s FOR UPDATE""",
+        (tenant_id, session_id),
+    ).fetchone()
+    if row is None:
+        raise LookupError("voice session not found")
+    current = row[0]
+    allowed = {
+        "NOT_REQUESTED": ("NOTICE_GIVEN",),
+        "NOTICE_GIVEN": ("DECLINED", "RECORDING"),
+        "RECORDING": ("REDACTED",),
+    }
+    if status not in allowed.get(current, ()):
         raise RuntimeError("invalid recording transition")
-    conn.execute("UPDATE voice_session SET recording_status=%s WHERE tenant_id=%s AND id=%s", (status, tenant_id, session_id))
+    if status == "RECORDING":
+        if not _recording_permitted(row[1]):
+            raise RuntimeError("recording not authorized by session policy")
+        if row[2] not in ("CONNECTING", "ACTIVE", "TRANSFERRING"):
+            raise RuntimeError("voice session cannot start recording")
+    result = conn.execute(
+        """UPDATE voice_session SET recording_status=%s
+           WHERE tenant_id=%s AND id=%s AND recording_status=%s""",
+        (status, tenant_id, session_id, current),
+    )
+    if result.rowcount != 1:
+        raise RuntimeError("recording status changed during command")
 
 
-def append_turn(conn: psycopg.Connection, *, tenant_id: str, turn_id: str, session_id: str, demand_revision: int, status: str, transcript_ref: str | None, confirmed_fields: dict[str, Any] | None = None) -> None:
+def _recording_permitted(policy: Any) -> bool:
+    """只接受已決定的布林授權，未知限制不得靜默忽略。"""
+    if not isinstance(policy, dict) or policy.get("recording") is not True:
+        return False
+    if policy.keys() - {"recording", "notice_version"}:
+        return False
+    if "notice_version" not in policy:
+        return True
+    version = policy["notice_version"]
+    return isinstance(version, str) and bool(version.strip())
+
+
+def latest_turn(conn: psycopg.Connection, *, tenant_id: str, session_id: str) -> dict[str, Any] | None:
+    """在 session 與 case 鎖內取得最新回合，禁止向前搜尋舊同意。"""
+    columns = ["tenant_id", "id", "session_id", "turn_no", "demand_revision",
+               "status", "transcript_ref", "confirmed_fields"]
+    row = conn.execute(
+        f"""SELECT {', '.join(columns)} FROM voice_turn
+            WHERE tenant_id=%s AND session_id=%s ORDER BY turn_no DESC LIMIT 1 FOR UPDATE""",
+        (tenant_id, session_id),
+    ).fetchone()
+    return row_as_dict(columns, row) if row else None
+
+
+def append_turn(conn: psycopg.Connection, *, tenant_id: str, turn_id: str, session_id: str,
+                demand_revision: int, status: str, transcript_ref: str | None,
+                confirmed_fields: dict[str, Any] | None = None,
+                consent: dict[str, Any] | None = None) -> None:
     conn.execute("SELECT id FROM voice_session WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_id)).fetchone()
     turn_no = conn.execute("SELECT COALESCE(MAX(turn_no),0)+1 FROM voice_turn WHERE tenant_id=%s AND session_id=%s", (tenant_id, session_id)).fetchone()[0]
-    conn.execute("INSERT INTO voice_turn (tenant_id,id,session_id,turn_no,demand_revision,status,transcript_ref,confirmed_fields) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", (tenant_id, turn_id, session_id, turn_no, demand_revision, status, transcript_ref, json.dumps(confirmed_fields) if confirmed_fields is not None else None))
+    if consent is not None:
+        if not confirmed_fields or consent["turn_no"] != turn_no or consent["turn_id"] != turn_id:
+            raise RuntimeError("voice consent binding conflict")
+        confirmed_fields = dict(confirmed_fields, consent=consent)
+    conn.execute(
+        """INSERT INTO voice_turn (tenant_id,id,session_id,turn_no,demand_revision,status,transcript_ref,confirmed_fields)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (tenant_id, turn_id, session_id, turn_no, demand_revision, status, transcript_ref,
+         json.dumps(confirmed_fields) if confirmed_fields is not None else None),
+    )
 
 
-def interrupt_for_new_demand(conn: psycopg.Connection, *, tenant_id: str, session_id: str, prior_demand_revision: int) -> None:
-    conn.execute("UPDATE voice_playback SET status='INTERRUPTED' WHERE tenant_id=%s AND session_id=%s AND demand_revision=%s AND status IN ('QUEUED','PLAYING')", (tenant_id, session_id, prior_demand_revision))
-    conn.execute("UPDATE voice_turn SET status='SUPERSEDED' WHERE tenant_id=%s AND session_id=%s AND demand_revision<=%s AND status IN ('PARTIAL','FINAL','CONFIRMED')", (tenant_id, session_id, prior_demand_revision))
+def interrupt_for_new_demand(conn: psycopg.Connection, *, tenant_id: str, case_id: str,
+                             prior_demand_revision: int) -> None:
+    """呼叫端已鎖定發起會話與案件。只讀取其他會話的歸屬，避免反向鎖定。"""
+    params = (tenant_id, case_id, prior_demand_revision)
+    conn.execute(
+        """UPDATE voice_playback AS p SET status='INTERRUPTED'
+           FROM voice_session AS s
+           WHERE s.tenant_id=%s AND s.case_id=%s
+             AND p.tenant_id=s.tenant_id AND p.session_id=s.id
+             AND p.demand_revision<=%s AND p.status IN ('QUEUED','PLAYING')""",
+        params,
+    )
+    conn.execute(
+        """UPDATE voice_turn AS t SET status='SUPERSEDED'
+           FROM voice_session AS s
+           WHERE s.tenant_id=%s AND s.case_id=%s
+             AND t.tenant_id=s.tenant_id AND t.session_id=s.id
+             AND t.demand_revision<=%s AND t.status IN ('PARTIAL','FINAL','CONFIRMED')""",
+        params,
+    )
 
 
 def create_playback(conn: psycopg.Connection, *, tenant_id: str, playback_id: str, session_id: str, demand_revision: int) -> None:
     conn.execute("INSERT INTO voice_playback (tenant_id,id,session_id,demand_revision,status) VALUES (%s,%s,%s,%s,'QUEUED')", (tenant_id, playback_id, session_id, demand_revision))
 
 
+def ai_owns_case(case: dict[str, Any]) -> bool:
+    """只接受鎖內讀取的 AI_AGENT，未知或不完整的角色不得發話。"""
+    owner = case.get("current_owner")
+    if not isinstance(owner, dict) or owner.get("actor_kind") != "AI_AGENT":
+        return False
+    actor_id = owner.get("actor_id")
+    try:
+        return isinstance(actor_id, str) and str(UUID(actor_id)) == actor_id
+    except ValueError:
+        return False
+
+
+def playback_allowed(session: dict[str, Any], case: dict[str, Any], revision: int,
+                     *, ai_owned: bool, completing: bool = False) -> bool:
+    """查詢收尾不會發話，仍須符合原會話的案件版本。"""
+    return (type(revision) is int and revision == case["demand_revision"]
+            and session["case_owner_revision"] == case["owner_revision"]
+            and (completing or (session["status"] == "ACTIVE" and ai_owned)))
+
+
+def start_playback(conn: psycopg.Connection, *, tenant_id: str, playback_id: str) -> None:
+    # 先定位，不先鎖播放列。改口與等待提示完成也依會話、案件、播放順序取鎖。
+    target = conn.execute(
+        "SELECT session_id, demand_revision FROM voice_playback WHERE tenant_id=%s AND id=%s",
+        (tenant_id, playback_id),
+    ).fetchone()
+    if target is None:
+        raise RuntimeError("invalid playback transition")
+    session_id, revision = target
+    locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
+    if locked is None:
+        raise RuntimeError("invalid playback transition")
+    session, case = locked
+    if not playback_allowed(session, case, revision, ai_owned=ai_owns_case(case)):
+        raise RuntimeError("stale demand/owner revision or inactive voice session")
+    changed = conn.execute(
+        """UPDATE voice_playback SET status='PLAYING'
+           WHERE tenant_id=%s AND id=%s AND session_id=%s AND demand_revision=%s AND status='QUEUED'""",
+        (tenant_id, playback_id, session_id, revision),
+    )
+    if changed.rowcount != 1:
+        raise RuntimeError("invalid playback transition")
+
+
 def set_playback_status(conn: psycopg.Connection, *, tenant_id: str, playback_id: str, status: str) -> None:
+    """只記錄完成或中斷，起播必須經 start_playback。"""
     row = conn.execute("SELECT status FROM voice_playback WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, playback_id)).fetchone()
-    allowed = {"QUEUED": {"PLAYING", "INTERRUPTED"}, "PLAYING": {"PLAYED", "INTERRUPTED"}, "PLAYED": set(), "INTERRUPTED": set()}
+    allowed = {"QUEUED": {"INTERRUPTED"}, "PLAYING": {"PLAYED", "INTERRUPTED"}, "PLAYED": set(), "INTERRUPTED": set()}
     if row is None or status not in allowed[row[0]]:
         raise RuntimeError("invalid playback transition")
     conn.execute("UPDATE voice_playback SET status=%s WHERE tenant_id=%s AND id=%s", (status, tenant_id, playback_id))
+
+
+def _can_transfer_case(session: dict[str, Any], case: dict[str, Any]) -> bool:
+    """以鎖內的案件判定 AI 能否發起轉接或移交權屬。"""
+    return session["case_owner_revision"] == case["owner_revision"] and ai_owns_case(case)
+
+
+def _pending_transfer_id(conn: psycopg.Connection, tenant_id: str, session_id: str) -> UUID | None:
+    """呼叫端已鎖會話及案件。只讀未決操作，避免反向等待回執持有的轉接鎖。"""
+    rows = conn.execute(
+        """SELECT id FROM voice_transfer WHERE tenant_id=%s AND session_id=%s
+           AND status IN ('REQUESTED', 'RINGING') LIMIT 2""",
+        (tenant_id, session_id),
+    ).fetchall()
+    if len(rows) > 1:
+        raise RuntimeError("multiple unresolved voice transfers")
+    return rows[0][0] if rows else None
 
 
 def create_transfer_from_active(conn: psycopg.Connection, *, tenant_id: str, transfer_id: str, session_id: str, destination_ref: str) -> None:
     locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
     if locked is None or locked[0]["status"] != "ACTIVE":
         raise RuntimeError("transfer requires ACTIVE voice session")
+    session, case = locked
+    if not _can_transfer_case(session, case):
+        raise RuntimeError("transfer requires current AI ownership")
+    if _pending_transfer_id(conn, tenant_id, session_id) is not None:
+        raise RuntimeError("voice transfer still unresolved")
     conn.execute("INSERT INTO voice_transfer (tenant_id,id,session_id,destination_ref,status) VALUES (%s,%s,%s,%s,'REQUESTED')", (tenant_id, transfer_id, session_id, destination_ref))
     conn.execute("UPDATE voice_session SET status='TRANSFERRING' WHERE tenant_id=%s AND id=%s", (tenant_id, session_id))
 
 
 def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id: str, status: str, provider_result_ref: str | None) -> dict[str, Any]:
-    current = conn.execute("SELECT session_id,status,provider_result_ref FROM voice_transfer WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, transfer_id)).fetchone()
+    current = conn.execute("SELECT session_id,status,provider_result_ref,id FROM voice_transfer WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, transfer_id)).fetchone()
     allowed = {"REQUESTED": {"RINGING", "FAILED"}, "RINGING": {"CONNECTED", "FAILED"}, "CONNECTED": set(), "FAILED": set()}
     if current is None:
         raise RuntimeError("voice transfer not found")
     locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=current[0])
-    if locked is None or (status != "CONNECTED" and status not in allowed[current[1]]):
-        raise RuntimeError("invalid transfer transition")
+    if locked is None:
+        raise RuntimeError("transfer session not found")
     session, case = locked
-    # Duplicate provider CONNECTED webhooks are a no-op once handoff completed;
-    # no second owner_revision bump is permitted.
-    if status == "CONNECTED" and current[1] == "CONNECTED":
-        return {"status": "CONNECTED", "provider_result_ref": current[2], "case_id": case["id"], "newly_connected": False}
-    if session["status"] != "TRANSFERRING":
-        raise RuntimeError("transfer result requires TRANSFERRING voice session")
-    if status == "CONNECTED" and (current[1] not in allowed or status not in allowed[current[1]] or session["status"] != "TRANSFERRING"):
+    result = {
+        "case_id": case["id"], "session_id": session["id"], "status": status,
+        "case_owner_revision": session["case_owner_revision"],
+        "owner_revision": case["owner_revision"],
+    }
+    if current[1] == status and status in {"CONNECTED", "FAILED"}:
+        if current[2] != provider_result_ref:
+            kind = "failure" if status == "FAILED" else "connection"
+            raise RuntimeError(f"conflicting transfer {kind} receipt")
+        return {**result, "provider_result_ref": current[2], "changed": False}
+    if status not in allowed[current[1]] or session["status"] != "TRANSFERRING":
         raise RuntimeError("invalid transfer/session transition")
-    if status == "FAILED" and session["status"] != "TRANSFERRING":
-        raise RuntimeError("transfer cannot reactivate a non-transferring session")
-    row = conn.execute("UPDATE voice_transfer SET status=%s, provider_result_ref=COALESCE(%s,provider_result_ref) WHERE tenant_id=%s AND id=%s RETURNING status,provider_result_ref", (status, provider_result_ref, tenant_id, transfer_id)).fetchone()
+    if _pending_transfer_id(conn, tenant_id, session["id"]) != current[3]:
+        raise RuntimeError("transfer is not current")
+    # 響鈴識別不能充當終態回執，包含終態沒有提供回執的情況。
+    row = conn.execute(
+        """UPDATE voice_transfer SET status=%s, provider_result_ref=%s
+           WHERE tenant_id=%s AND id=%s RETURNING provider_result_ref""",
+        (status, provider_result_ref, tenant_id, transfer_id),
+    ).fetchone()
     if row is None:
         raise ValueError("voice transfer not found")
     if status == "FAILED":
         conn.execute("UPDATE voice_session SET status='ACTIVE' WHERE tenant_id=%s AND id=%s", (tenant_id, current[0]))
     elif status == "CONNECTED":
+        result["can_transfer_case"] = _can_transfer_case(session, case)
         conn.execute("UPDATE voice_session SET status='CLOSED' WHERE tenant_id=%s AND id=%s", (tenant_id, current[0]))
-    return {"status": row[0], "provider_result_ref": row[1], "case_id": case["id"], "newly_connected": status == "CONNECTED"}
+    return {**result, "provider_result_ref": row[0], "changed": True}
 
 
 def receive_asynchronous_media(conn: psycopg.Connection, *, tenant_id: str, intake_id: str, case_id: str, producer_ref: str, source_event_id: str, media_kind: str, asset_ref: str) -> bool:
-    payload_hash = hashlib.sha256(json.dumps({"asset_ref": asset_ref, "case_id": case_id, "media_kind": media_kind}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    row = conn.execute("""INSERT INTO asynchronous_media_intake (tenant_id,id,case_id,producer_ref,source_event_id,media_kind,asset_ref,payload_hash,status)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'RECEIVED') ON CONFLICT (tenant_id,producer_ref,source_event_id) DO NOTHING RETURNING id""", (tenant_id, intake_id, case_id, producer_ref, source_event_id, media_kind, asset_ref, payload_hash)).fetchone()
+    case_uuid = UUID(case_id)
+    payload = {"asset_ref": asset_ref, "case_id": str(case_uuid), "media_kind": media_kind}
+    payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    row = conn.execute(
+        """INSERT INTO asynchronous_media_intake
+           (tenant_id,id,case_id,producer_ref,source_event_id,media_kind,asset_ref,payload_hash,status)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'RECEIVED')
+           ON CONFLICT (tenant_id,producer_ref,source_event_id) DO NOTHING RETURNING id""",
+        (tenant_id, intake_id, case_uuid, producer_ref, source_event_id, media_kind, asset_ref, payload_hash),
+    ).fetchone()
     if row:
         return True
-    existing = conn.execute("SELECT payload_hash FROM asynchronous_media_intake WHERE tenant_id=%s AND producer_ref=%s AND source_event_id=%s FOR UPDATE", (tenant_id, producer_ref, source_event_id)).fetchone()
-    if existing and existing[0] == payload_hash:
+    # Historical hashes include the original UUID spelling. Compare the stored values directly.
+    existing = conn.execute(
+        """SELECT case_id, asset_ref, media_kind FROM asynchronous_media_intake
+           WHERE tenant_id=%s AND producer_ref=%s AND source_event_id=%s FOR UPDATE""",
+        (tenant_id, producer_ref, source_event_id),
+    ).fetchone()
+    if existing == (case_uuid, asset_ref, media_kind):
         return False
     raise IdempotencyConflict("producer/source event is already bound to a different media payload")
 
@@ -140,8 +323,21 @@ def set_media_status(conn: psycopg.Connection, *, tenant_id: str, intake_id: str
     conn.execute("UPDATE asynchronous_media_intake SET status=%s WHERE tenant_id=%s AND id=%s", (status, tenant_id, intake_id))
 
 
+class InvalidResumeProof(ValueError):
+    """簽發失敗，錯誤訊息不可包含證明。"""
+
+
+def _resume_proof_hash(proof: object) -> str | None:
+    if not isinstance(proof, str) or not proof or proof.isspace():
+        return None
+    return hashlib.sha256(proof.encode("utf-8")).hexdigest()
+
+
 def create_resume_challenge(conn: psycopg.Connection, *, tenant_id: str, challenge_id: str, session_id: str, proof: str, expires_at: str) -> None:
-    conn.execute("INSERT INTO voice_resume_challenge (tenant_id,id,session_id,proof_hash,expires_at) VALUES (%s,%s,%s,%s,%s)", (tenant_id, challenge_id, session_id, hashlib.sha256(proof.encode()).hexdigest(), expires_at))
+    digest = _resume_proof_hash(proof)
+    if digest is None:
+        raise InvalidResumeProof("invalid resume proof")
+    conn.execute("INSERT INTO voice_resume_challenge (tenant_id,id,session_id,proof_hash,expires_at) VALUES (%s,%s,%s,%s,%s)", (tenant_id, challenge_id, session_id, digest, expires_at))
 
 
 def resume_challenge_can_issue(conn: psycopg.Connection, *, tenant_id: str, session_id: str) -> bool:
@@ -149,12 +345,62 @@ def resume_challenge_can_issue(conn: psycopg.Connection, *, tenant_id: str, sess
     return row is None
 
 
-def consume_resume_challenge(conn: psycopg.Connection, *, tenant_id: str, challenge_id: str, session_id: str, proof: str) -> bool:
-    row = conn.execute("SELECT proof_hash,expires_at,failed_attempts,consumed_at,locked_at FROM voice_resume_challenge WHERE tenant_id=%s AND id=%s AND session_id=%s FOR UPDATE", (tenant_id, challenge_id, session_id)).fetchone()
-    if row is None or row[3] is not None or row[4] is not None or row[1] <= conn.execute("SELECT now()").fetchone()[0]: return False
-    if row[0] == hashlib.sha256(proof.encode()).hexdigest():
-        conn.execute("UPDATE voice_resume_challenge SET consumed_at=now() WHERE tenant_id=%s AND id=%s", (tenant_id, challenge_id)); return True
-    conn.execute("UPDATE voice_resume_challenge SET failed_attempts=failed_attempts+1, locked_at=CASE WHEN failed_attempts+1 >= 5 THEN now() END WHERE tenant_id=%s AND id=%s", (tenant_id, challenge_id)); return False
+def resume_count(conn: psycopg.Connection, *, tenant_id: str, session_id: str) -> int:
+    """持會話鎖讀取成功續接次數，避免用時鐘排序跨交易事件。"""
+    return conn.execute(
+        """SELECT count(*) FROM voice_resume_challenge
+           WHERE tenant_id=%s AND session_id=%s AND consumed_at IS NOT NULL""",
+        (tenant_id, session_id),
+    ).fetchone()[0]
+
+
+def resume_with_challenge(conn: psycopg.Connection, *, tenant_id: str, session_id: str,
+                          challenge_id: str, proof: str) -> dict[str, Any] | None:
+    locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
+    if locked is None:
+        raise LookupError("voice session not found")
+    if locked[0]["status"] != "DISCONNECTED":
+        return None
+    key = (tenant_id, session_id, challenge_id)
+    challenge = conn.execute(
+        """SELECT proof_hash FROM voice_resume_challenge
+           WHERE tenant_id=%s AND session_id=%s AND id=%s
+             AND consumed_at IS NULL AND locked_at IS NULL FOR UPDATE""", key,
+    ).fetchone()
+    if challenge is None:
+        return None
+    # 等鎖後以資料庫實際時間判斷效期。拒絕以正常回傳保留錯誤次數。
+    digest = _resume_proof_hash(proof)
+    if digest is None or challenge[0] != digest:
+        conn.execute(
+            """UPDATE voice_resume_challenge SET failed_attempts=failed_attempts+1,
+                      locked_at=CASE WHEN failed_attempts+1 >= 5 THEN clock_timestamp() END
+               WHERE tenant_id=%s AND session_id=%s AND id=%s AND expires_at > clock_timestamp()""",
+            key,
+        )
+        return None
+    target = "TRANSFERRING" if _pending_transfer_id(conn, tenant_id, session_id) else "ACTIVE"
+    consumed = conn.execute(
+        """UPDATE voice_resume_challenge SET consumed_at=clock_timestamp()
+           WHERE tenant_id=%s AND session_id=%s AND id=%s AND expires_at > clock_timestamp()
+           RETURNING id""", key,
+    ).fetchone()
+    if consumed is None:
+        return None
+    row = conn.execute(
+        f"""UPDATE voice_session SET status=%s
+            WHERE tenant_id=%s AND id=%s AND status='DISCONNECTED'
+            RETURNING {', '.join(_SESSION)}""", (target, tenant_id, session_id),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("voice session changed during resume")
+    # 會話與案件仍持鎖，新的排隊與起播須等續接提交。已起播者保留結果回報。
+    conn.execute(
+        """UPDATE voice_playback SET status='INTERRUPTED'
+           WHERE tenant_id=%s AND session_id=%s AND status='QUEUED'""",
+        (tenant_id, session_id),
+    )
+    return row_as_dict(_SESSION, row)
 
 
 def payment_handoff_context_valid(conn: psycopg.Connection, *, tenant_id: str, session_id: str, order_id: str | None) -> bool:
@@ -164,3 +410,16 @@ def payment_handoff_context_valid(conn: psycopg.Connection, *, tenant_id: str, s
 
 def create_payment_handoff(conn: psycopg.Connection, *, tenant_id: str, handoff_id: str, session_id: str, order_id: str | None, payment_link_ref: str) -> None:
     conn.execute("INSERT INTO voice_payment_handoff (tenant_id,id,session_id,order_id,payment_link_ref) VALUES (%s,%s,%s,%s,%s)", (tenant_id, handoff_id, session_id, order_id, payment_link_ref))
+
+
+def get_transfer_followup(conn: psycopg.Connection, *, tenant_id: str,
+                          transfer_id: str) -> dict[str, Any] | None:
+    """從原案工作載入首次失敗快照及目前待辦狀態。"""
+    row = conn.execute(
+        """SELECT w.status, e.payload
+           FROM work w JOIN work_event e ON e.tenant_id=w.tenant_id AND e.work_id=w.id
+           WHERE w.tenant_id=%s AND w.id=%s AND w.work_type='VOICE_TRANSFER_FOLLOWUP'
+             AND e.sequence=1 AND e.event_type='VoiceTransferFollowupRequested'""",
+        (tenant_id, transfer_id),
+    ).fetchone()
+    return {"work_status": row[0], **row[1]} if row else None

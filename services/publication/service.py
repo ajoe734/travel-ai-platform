@@ -37,6 +37,11 @@ class DispatchIntent:
     expected_revision: int
 
 
+def _capability_reason(descriptor):
+    return (f"CAPABILITY_UNAVAILABLE:{descriptor.support.value}:{descriptor.authorization_state.value}:"
+            f"{descriptor.merchant_consent.value}:{descriptor.operational_availability.value}")
+
+
 def _structured_diff(base: dict[str, Any] | None, current: dict[str, Any]) -> dict[str, Any]:
     """Small, stable audit diff; the immutable full content remains authoritative."""
     base = base or {}
@@ -97,7 +102,67 @@ def _assert_approval_integrity(conn: Any, *, tenant_id: str, approval_id: str, n
         raise PublicationError("APPROVAL_SCOPE_MISMATCH")
 
 
+@dataclass
 class PublicationService:
+    context: Any = None
+
+    def channel_handoff(self, conn, *, tenant_id: str, publication_id: str) -> dict[str, Any]:
+        """Rebuild one channel view without dispatching or changing its durable status."""
+        from .channel_handoff import READ_ONLY, describe
+
+        ctx = self.context
+        if ctx is None or ctx.tenant != tenant_id or ctx.conn is not conn:
+            raise PublicationError("PUBLICATION_SCOPE_MISMATCH")
+        ctx.require("MANAGER", "OPERATOR")
+        row = publications.get_publication_service_version(conn, tenant_id=tenant_id,
+                                                            publication_id=publication_id)
+        if not row or row["tenant_id"] != tenant_id or row["id"] != publication_id:
+            raise PublicationError("PUBLICATION_NOT_FOUND")
+        access = publications.get_channel_access(conn, tenant_id=tenant_id, channel=row["channel"],
+            connector_account_id=row["connector_account_id"], environment=row["environment"])
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        if row["status"] == "BLOCKED" and row["failure_reason"] == READ_ONLY:
+            try:
+                _assert_approval_integrity(conn, tenant_id=tenant_id, approval_id=row["approval_id"],
+                    now=now.isoformat(), service_id=row["service_id"], version=row["desired_version"],
+                    content=row["content"], base_version=row["base_version"], channel=row["channel"],
+                    account=row["connector_account_id"])
+            except PublicationError as exc:
+                row = dict(row, failure_reason=str(exc))
+            if publications.has_newer_live_publication(conn, tenant_id=tenant_id, publication_id=publication_id):
+                row = dict(row, failure_reason="NEWER_VERSION_LIVE")
+        return describe(ctx, row, access, now)
+
+    def approved_sources(self, conn, *, tenant_id, approval_id, service_id, proposal):
+        """Only reuse the original approved references. Never refresh a stale draft."""
+        from db.repository import approval_repository
+
+        ctx = self.context
+        if ctx is None or ctx.tenant != tenant_id or ctx.conn is not conn or proposal["tenant_id"] != tenant_id:
+            raise PublicationError("DRAFT_SCOPE_MISMATCH")
+        ctx.require("MANAGER", "OPERATOR")
+        approval = approval_repository.get_approval_record(conn, tenant_id=tenant_id, approval_id=approval_id)
+        if not approval:
+            raise PublicationError("APPROVAL_NOT_EFFECTIVE")
+        content = approval["approved_payload"].get("content")
+        if not isinstance(content, dict):
+            raise PublicationError("DRAFT_SCOPE_MISMATCH")
+        binding = content.get("publication_sources")
+        if (not isinstance(binding, dict) or binding.get("tenant_id") != tenant_id
+                or binding.get("service_id") != service_id or binding.get("work_id") != proposal["work_id"]
+                or binding.get("scope_revision") != str(ctx.scope.revision)):
+            raise PublicationError("DRAFT_SCOPE_MISMATCH")
+        return binding
+
+    def _check_draft(self, conn, tenant_id, row, channel, *, preparing=False):
+        if not isinstance(row["content"], dict) or not row["content"].get("publication_sources"):
+            raise PublicationError("DRAFT_BINDING_REQUIRED")
+        from .draft_guard import check_draft, DraftRejected
+        try:
+            check_draft(self.context, conn, tenant_id=tenant_id, row=row, channel=channel, preparing=preparing)
+        except DraftRejected as exc:
+            raise PublicationError(str(exc)) from exc
+
     def create_approved_version(self, conn: Any, *, tenant_id: str, service_id: str,
                                 version: int, content: dict[str, Any], approval_id: str, now: str,
                                 version_id: str | None = None, base_version: int | None = None,
@@ -147,10 +212,13 @@ class PublicationService:
             descriptor = connector.describe_capability("publication.update") if connector else None
             if access is None or not access["publication_enabled"] or (descriptor is not None and not descriptor.is_callable()):
                 reason = (access or {}).get("reason") or "CHANNEL_PUBLICATION_ACCESS_UNAVAILABLE"
-                if descriptor is not None and not descriptor.is_callable():
-                    reason = f"CAPABILITY_UNAVAILABLE:{descriptor.support.value}:{descriptor.authorization_state.value}:{descriptor.merchant_consent.value}:{descriptor.operational_availability.value}"
+                if access and access["publication_enabled"] and descriptor is not None and not descriptor.is_callable():
+                    reason = _capability_reason(descriptor)
                 row = publications.observe_publication(conn, tenant_id=tenant_id, publication_id=publication_id,
                     expected_revision=publication["revision"], status="BLOCKED", failure_reason=reason)
+                if row and self.context is not None and descriptor is not None and not descriptor.is_callable():
+                    row = dict(row, handoff=self.channel_handoff(conn, tenant_id=tenant_id,
+                                                                publication_id=publication_id))
                 blocked.append(row or publication)
                 continue
             version_row = publications.get_service_version(conn, tenant_id=tenant_id, service_version_id=service_version_id)
@@ -161,6 +229,7 @@ class PublicationService:
                                            now=now, service_id=version_row["service_id"],
                                            version=service_version, content=version_row["content"],
                                            base_version=version_row["base_version"], channel=channel, account=account)
+                self._check_draft(conn, tenant_id, version_row, channel, preparing=True)
             except PublicationError as exc:
                 row = publications.observe_publication(conn, tenant_id=tenant_id, publication_id=publication_id,
                     expected_revision=publication["revision"], status="BLOCKED", failure_reason=str(exc))
@@ -169,6 +238,17 @@ class PublicationService:
             intents.append(DispatchIntent(publication_id, channel, account, environment, business_key, service_version, publication["revision"]))
         return intents, blocked
 
+    def _check_dispatch(self, conn, tenant_id, current, now):
+        _assert_approval_integrity(conn, tenant_id=tenant_id, approval_id=current["approval_id"], now=now,
+                                   service_id=current["service_id"], version=current["desired_version"], content=current["content"],
+                                   base_version=current["base_version"], channel=current["channel"],
+                                   account=current["connector_account_id"])
+        access = publications.get_channel_access(conn, tenant_id=tenant_id, channel=current["channel"],
+                                                 connector_account_id=current["connector_account_id"], environment=current["environment"])
+        if access is None or not access["publication_enabled"]:
+            raise PublicationError((access or {}).get("reason") or "CHANNEL_PUBLICATION_ACCESS_UNAVAILABLE")
+        self._check_draft(conn, tenant_id, current, current["channel"])
+
     def claim_dispatch(self, conn: Any, *, tenant_id: str, intent: DispatchIntent, connector: Any,
                        now: str) -> DispatchIntent | None:
         """TX1: recheck access/approval and durably claim before any connector I/O."""
@@ -176,18 +256,12 @@ class PublicationService:
         if current is None or current["revision"] != intent.expected_revision or current["status"] != "NOT_STARTED":
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         try:
-            _assert_approval_integrity(conn, tenant_id=tenant_id, approval_id=current["approval_id"], now=now,
-                                       service_id=current["service_id"], version=current["desired_version"], content=current["content"],
-                                       base_version=current["base_version"], channel=current["channel"],
-                                       account=current["connector_account_id"])
-            access = publications.get_channel_access(conn, tenant_id=tenant_id, channel=current["channel"],
-                                                     connector_account_id=current["connector_account_id"], environment=current["environment"])
-            if access is None or not access["publication_enabled"]:
-                raise PublicationError((access or {}).get("reason") or "CHANNEL_PUBLICATION_ACCESS_UNAVAILABLE")
+            self._check_dispatch(conn, tenant_id, current, now)
             connector.ensure_capability("publication.update", SideEffect.WRITE)
         except (PublicationError, CapabilityUnavailableError) as exc:
             row = publications.observe_publication(conn, tenant_id=tenant_id, publication_id=intent.publication_id,
-                expected_revision=intent.expected_revision, status="BLOCKED", failure_reason=str(exc))
+                expected_revision=intent.expected_revision, status="BLOCKED",
+                failure_reason=_capability_reason(exc.descriptor) if isinstance(exc, CapabilityUnavailableError) else str(exc))
             if row is None:
                 raise PublicationError("PUBLICATION_VERSION_CONFLICT")
             return None
@@ -199,12 +273,31 @@ class PublicationService:
                               claimed["business_key"], claimed["desired_version"], claimed["revision"])
 
     def dispatch_publication(self, *, tenant_id: str, intent: DispatchIntent, connector: Any, now: str,
-                             simulate_response_lost: bool = False) -> OperationResult:
-        """Transaction-free connector I/O. Persist its result in a new TX via record_connector_result."""
+                             simulate_response_lost: bool = False, session=None, scope=None) -> OperationResult:
+        """Recheck the committed claim in a short command. Close it before connector I/O."""
         try:
+            if session is None or scope is None:
+                raise PublicationError("DRAFT_CONTEXT_REQUIRED")
+            with session.command(scope) as ctx:
+                if ctx.tenant != tenant_id:
+                    raise PublicationError("DRAFT_SCOPE_MISMATCH")
+                conn = ctx.conn
+                current = publications.get_publication_service_version(
+                    conn, tenant_id=tenant_id, publication_id=intent.publication_id)
+                if (not current or current["status"] != "DISPATCHING"
+                        or intent != DispatchIntent(current["id"], current["channel"], current["connector_account_id"],
+                                                    current["environment"], current["business_key"],
+                                                    current["desired_version"], current["revision"])):
+                    raise PublicationError("PUBLICATION_VERSION_CONFLICT")
+                checked_at = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+                PublicationService(ctx)._check_dispatch(conn, tenant_id, current, checked_at)
             connector.ensure_capability("publication.update", SideEffect.WRITE)
+        except (PermissionError, PublicationError) as exc:
+            return Failed(code="PUBLICATION_GUARD_REJECTED", message=str(exc), retryable=False,
+                          side_effect_disposition=SideEffectDisposition.NOT_APPLIED,
+                          evidence_refs=(), observed_at=now)
         except CapabilityUnavailableError as exc:
-            return Failed(code="CAPABILITY_UNAVAILABLE", message=str(exc), retryable=False,
+            return Failed(code="CAPABILITY_UNAVAILABLE", message=_capability_reason(exc.descriptor), retryable=False,
                 side_effect_disposition=SideEffectDisposition.NOT_APPLIED,
                 evidence_refs=(), observed_at=now)
         return connector.submit_publication(tenant_id, intent.business_key, intent.channel, str(intent.service_version), now,
@@ -247,7 +340,7 @@ class PublicationService:
         elif isinstance(result, Unknown):
             status, kwargs = "UNKNOWN", {"submitted_version": current["desired_version"], "reconciliation_token": result.reconciliation_token, "external_reference": result.external_reference}
         elif isinstance(result, Failed):
-            status = "BLOCKED" if result.code == "CAPABILITY_UNAVAILABLE" else "FAILED"
+            status = "BLOCKED" if result.code in ("CAPABILITY_UNAVAILABLE", "PUBLICATION_GUARD_REJECTED") else "FAILED"
             kwargs = {"failure_reason": result.message}
         elif isinstance(result, Succeeded):
             if current.get("external_reference") is not None and result.external_reference != current["external_reference"]:

@@ -42,7 +42,6 @@ class AntigravityAdapterTests(unittest.TestCase):
             tenant_repo.mkdir()
             config = _base_config(tmp, {
                 "cli": "agy",
-                "assume_authed": True,
                 "include_directories": True,
                 "extra_include_directories": [str(tenant_repo)],
             })
@@ -52,6 +51,8 @@ class AntigravityAdapterTests(unittest.TestCase):
             )
             process = mock.Mock(); process.pid = 51515
             with (
+                mock.patch("provider_credentials.run_command", return_value=mock.Mock(
+                    returncode=0, stdout="Signed in as worker@example.org (Google OAuth).")),
                 mock.patch("adapters.antigravity.command_exists", return_value="/usr/bin/agy"),
                 mock.patch("adapters.antigravity.spawn_background_process", return_value=(process, Path("/tmp/agy.log"))) as spawn,
                 mock.patch("adapters.antigravity.runtime_log_path", return_value=Path("/tmp/agy.log")),
@@ -81,7 +82,6 @@ class AntigravityAdapterTests(unittest.TestCase):
             stale_repo = tmp / "removed-tenant-repo"
             config = _base_config(tmp, {
                 "cli": "agy",
-                "assume_authed": True,
                 "include_directories": True,
                 "extra_include_directories": [str(stale_repo), str(tenant_repo)],
             })
@@ -91,6 +91,8 @@ class AntigravityAdapterTests(unittest.TestCase):
             )
             process = mock.Mock(); process.pid = 51516
             with (
+                mock.patch("provider_credentials.run_command", return_value=mock.Mock(
+                    returncode=0, stdout="Signed in as worker@example.org (Google OAuth).")),
                 mock.patch("adapters.antigravity.command_exists", return_value="/usr/bin/agy"),
                 mock.patch("adapters.antigravity.spawn_background_process", return_value=(process, Path("/tmp/agy.log"))) as spawn,
                 mock.patch("adapters.antigravity.runtime_log_path", return_value=Path("/tmp/agy.log")),
@@ -109,14 +111,15 @@ class AntigravityAdapterTests(unittest.TestCase):
             tmp = Path(tmpdir)
             config = _base_config(tmp, {
                 "cli": "agy",
-                # not signed in: no token, isolated empty app_data_dir
-                "app_data_dir": str(tmp / "no-antigravity-auth"),
+                "assume_authed": True,
             })
             request = DeliveryRequest(
                 agent_id="gemini2", provider="gemini2", delivery_mode="antigravity",
                 message="wake up", task_id="XREPO-001",
             )
             with (
+                mock.patch("provider_credentials.run_command", return_value=mock.Mock(
+                    returncode=1, stdout="Signed in as worker@example.org (Google OAuth).")),
                 mock.patch("adapters.antigravity.command_exists", return_value="/usr/bin/agy"),
                 mock.patch("adapters.antigravity.spawn_background_process") as spawn,
             ):
@@ -128,13 +131,71 @@ class AntigravityAdapterTests(unittest.TestCase):
             self.assertIn("sign in", (result.notes or "").lower())
             spawn.assert_not_called()
 
-    def test_config_home_isolates_auth_path(self) -> None:
-        from adapters import antigravity as ag
-        a = ag._app_data_dir({"config_home": "~/.antigravity2-home"})
-        self.assertTrue(str(a).endswith("/.antigravity2-home/.gemini/antigravity-cli"))
-        # distinct homes -> distinct token storage (two accounts)
-        b = ag._app_data_dir({"config_home": "~/.antigravity-home"})
-        self.assertNotEqual(str(a), str(b))
+    @mock.patch("adapters.antigravity.spawn_background_process")
+    @mock.patch("adapters.antigravity.command_exists", return_value="/bin/agy")
+    @mock.patch("provider_permissions.command_exists", return_value="/bin/agy")
+    @mock.patch("provider_credentials.run_command")
+    def test_only_listed_fallback_is_dispatched(self, run, _native, _cli, spawn):
+        from common import record_rotation_cooldown
+        from provider_permissions import provider_capabilities
+        import time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            config = _base_config(tmp, {"model_rotation": {
+                "enabled": True, "primary": "gemini-pro", "fallback": "claude-sonnet",
+            }})
+            config["paths"]["antigravity_rotation"] = str(tmp / "rotation.json")
+            record_rotation_cooldown(config, "gemini2", "gemini", time.time() + 900)
+            listing = "claude-sonnet\tClaude Sonnet"
+            def probe(command, **kwargs):
+                stdout = listing if command[1:] == ["models"] else "Signed in as a@example.org (Google OAuth)."
+                return mock.Mock(returncode=0, stdout=stdout)
+            run.side_effect = probe
+            report = provider_capabilities(config)
+            self.assertEqual(report["providers"]["gemini2"]["selected_model"], "claude-sonnet")
+            adapter = AntigravityAdapter(config=config, provider_capabilities=report)
+            spawn.return_value = (mock.Mock(pid=51516), tmp / "worker.log")
+            request = DeliveryRequest(agent_id="gemini2", provider="gemini2",
+                                      delivery_mode="antigravity", message="go")
+            with mock.patch("adapters.antigravity.runtime_log_path", return_value=tmp / "worker.log"):
+                self.assertTrue(adapter.deliver(request).auto_delivered)
+            command = spawn.call_args.args[0]
+            self.assertEqual(command[command.index("--model") + 1], "claude-sonnet")
+            listing = "claude-sonnet-other\tOther"
+            self.assertFalse(provider_capabilities(config)["agent_adapters"]["gemini2"]["can_auto_deliver"])
+            self.assertFalse(adapter.deliver(request).auto_delivered)
+            spawn.assert_called_once()
+
+    @mock.patch("adapters.antigravity.command_exists", return_value="/bin/agy")
+    @mock.patch("provider_credentials.run_command")
+    def test_dual_profiles_and_account_switch(self, run, _binary):
+        from provider_permissions import provider_capabilities
+        from control_plane.domain.resource_admission import decide
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = _base_config(Path(tmpdir), {})
+            lanes = ("antigravity", "antigravity2")
+            config["agents"] = {k: {"provider": k, "adapter": "antigravity"} for k in lanes}
+            config["providers"] = {k: {"antigravity": {"config_home": "/" + k}} for k in lanes}
+            config["ready_dispatcher"] = {"max_tasks_per_agent_by_lane": dict.fromkeys(lanes, 2)}
+            def status(command, *, env, timeout):
+                account = Path(env["HOME"]).name
+                return mock.Mock(returncode=0, stdout=f"Signed in as {account}@example.org (Google OAuth).")
+            run.side_effect = status
+            with mock.patch("provider_permissions.command_exists", return_value="/bin/agy"):
+                report = provider_capabilities(config)
+            adapter = AntigravityAdapter(config=config, provider_capabilities=report)
+            pools = [report["providers"][k]["identity"]["quota_pool"] for k in lanes]
+            self.assertNotEqual(*pools)
+            state = {"workers": {}}
+            for lane in lanes:
+                for i in range(2):
+                    self.assertTrue(adapter.capability(lane).can_auto_deliver)
+                    self.assertTrue(decide(config, state, {}, agent_id=lane).allowed)
+                    state["workers"][f"{lane}-{i}"] = {"status": "running", "agent_id": lane}
+                self.assertEqual(decide(config, state, {}, agent_id=lane).reason, "lane worker limit reached")
+            config["providers"][lanes[1]]["antigravity"]["config_home"] = "/" + lanes[0]
+            self.assertFalse(adapter.capability(lanes[1]).can_auto_deliver)
 
 
 if __name__ == "__main__":
@@ -159,13 +220,15 @@ class SandboxDefaultTests(unittest.TestCase):
     def _spawn_command(self, antigravity_settings: dict) -> list[str]:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            config = _base_config(tmp, {"cli": "agy", "assume_authed": True, **antigravity_settings})
+            config = _base_config(tmp, {"cli": "agy", **antigravity_settings})
             request = DeliveryRequest(
                 agent_id="gemini2", provider="gemini2", delivery_mode="antigravity",
                 message="wake up", task_id="SANDBOX-001",
             )
             process = mock.Mock(); process.pid = 4242
             with (
+                mock.patch("provider_credentials.run_command", return_value=mock.Mock(
+                    returncode=0, stdout="Signed in as worker@example.org (Google OAuth).")),
                 mock.patch("adapters.antigravity.command_exists", return_value="/usr/bin/agy"),
                 mock.patch("adapters.antigravity.spawn_background_process",
                            return_value=(process, Path("/tmp/agy.log"))) as spawn,

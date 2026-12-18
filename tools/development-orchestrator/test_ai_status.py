@@ -1022,6 +1022,7 @@ class CandidateLifecycleTest(unittest.TestCase):
     def test_reopen_clears_acceptance_evidence_and_new_candidate_waits_for_fresh_evidence(
         self, _exists: mock.Mock, _log: mock.Mock
     ) -> None:
+        next_sha = "2" * 40
         for initial_status in ("acceptance", "done"):
             with self.subTest(initial_status=initial_status):
                 state = self.state(required_acceptance=["staging_signoff"])
@@ -1052,7 +1053,7 @@ class CandidateLifecycleTest(unittest.TestCase):
                     os.environ,
                     {
                         "AI_NAME": "Codex",
-                        "CANDIDATE_SHA": "cand-222",
+                        "CANDIDATE_SHA": next_sha,
                         "CANDIDATE_BRANCH": "codex/task-001",
                         "PR_URL": "https://github.com/example/repo/pull/2",
                     },
@@ -1060,20 +1061,20 @@ class CandidateLifecycleTest(unittest.TestCase):
                 ):
                     ai_status.command_handoff(state, [task["id"], "Claude", "New candidate"])
                 self.assertEqual(task["status"], "review")
-                self.assertEqual(task["candidate_sha"], "cand-222")
+                self.assertEqual(task["candidate_sha"], next_sha)
 
                 with mock.patch.dict(
                     os.environ,
-                    {"AI_NAME": "Claude", "REVIEWED_SHA": "cand-222"},
+                    {"AI_NAME": "Claude", "REVIEWED_SHA": next_sha},
                     clear=True,
                 ):
                     ai_status.command_approve(state, [task["id"], "LGTM"])
                 self.assertEqual(task["status"], "integrating")
-                self.assertEqual(task["reviewed_sha"], "cand-222")
+                self.assertEqual(task["reviewed_sha"], next_sha)
 
                 env_reconcile = {
                     "AI_NAME": "Supervisor",
-                    "CANDIDATE_HEAD_SHA": "cand-222",
+                    "CANDIDATE_HEAD_SHA": next_sha,
                     "CANDIDATE_CI_STATUS": "success",
                     "MERGE_SHA": "merge-222",
                 }

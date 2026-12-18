@@ -7,17 +7,27 @@ proposal usable by ENG-08 only after its required asset uses remain valid.
 from __future__ import annotations
 
 import uuid
-from urllib.parse import urlparse
+from datetime import date, datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 from db.repository import insight_repository as repo
 from services.authorization import canonical_json
-from services.authorization.temporal import is_at_or_before
+from services.authorization.temporal import is_at_or_before, parse_timestamp
 from services.publication import PublicationService
+from . import observation_window as ow
+from .improvement_metrics import validate_source_binding
 
 
 class InsightError(ValueError):
     pass
+
+
+def _draft_content(base, proposal):
+    diff = proposal["content_diff"]
+    if any(key in base or key in diff for key in ("publication_sources", "eng11_proposal")):
+        raise InsightError("DRAFT_RESERVED_FIELD")
+    return {**base, **diff}
 
 
 def _id(value: str | None) -> str:
@@ -58,30 +68,159 @@ def _safe_source_ref(source_ref: str) -> bool:
         return True
 
 
+def _binding(conn, tenant_id, proposal_id, revision, historical=False):
+    binding = repo.lock_observation_binding(conn, tenant_id=tenant_id, proposal_id=proposal_id)
+    if binding is None:
+        raise InsightError("PROPOSAL_NOT_FOUND")
+    if (type(revision) is not int or revision < 1 or revision > binding["revision"]
+            or (not historical and revision != binding["revision"])):
+        raise InsightError("PROPOSAL_VERSION_CONFLICT")
+    return {**binding, "revision": revision}
+
+
+def _event(conn, binding, kind):
+    event = repo.observation_event(conn, binding, ow.event_id(binding, kind))
+    if event and any(event.get(key) != binding[key] for key in
+                     ("tenant_id", "proposal_id", "case_id", "work_id", "revision")):
+        raise InsightError("OBSERVATION_LINEAGE_INVALID")
+    return event
+
+
+def _append_event(conn, binding, kind, body, refs):
+    repo.append_discussion(conn, tenant_id=binding["tenant_id"], proposal_id=binding["proposal_id"],
+                           message_id=ow.event_id(binding, kind), speaker="ASSISTANT",
+                           message_kind="DECISION" if kind == "decision" else "FACT",
+                           body=body, source_refs=refs)
+
+
+def _result_hash(item):
+    # 單筆查詢結果排除歸屬與假說，整批事件摘要則包含三者。
+    fields = ("query_version", "metric_key", "period_start", "period_end", "numerator",
+              "denominator", "coverage", "case_dedupe_version", "observed_facts", "evidence_refs")
+    return canonical_json.payload_hash({key: item[key] for key in fields})
+
+
+def _read_results(conn, plan, event):
+    rows = repo.observation_results(conn, plan, event.get("ids"))
+    zone = ow.source_zone(plan["timezone"])
+    days = ow._boundaries(date.fromisoformat(plan["start"]), date.fromisoformat(plan["end"]), zone)
+    before, start, end = ow.local_cutoffs(days, zone)
+    periods = {"baseline": (before, start), "observation": (start, end)}
+    items = []
+    hashes = set()
+    for row in rows:
+        bounds = periods.get(row["coverage"].get("period"))
+        if not bounds or row["result_hash"] in hashes:
+            raise InsightError("OBSERVATION_LINEAGE_INVALID")
+        # timestamptz 只保留時刻。先驗證，再用寫入時的當地午夜重建摘要（含跳時日）。
+        item = {key: value for key, value in row.items() if key not in ("id", "result_hash")}
+        for key, cutoff in zip(("period_start", "period_end"), bounds):
+            value = row[key]
+            instant = value if isinstance(value, datetime) else parse_timestamp(value)
+            if instant != cutoff.astimezone(timezone.utc):
+                raise InsightError("OBSERVATION_LINEAGE_INVALID")
+            item[key] = cutoff.isoformat()
+        if _result_hash(item) != row["result_hash"]:
+            raise InsightError("OBSERVATION_LINEAGE_INVALID")
+        hashes.add(row["result_hash"])
+        items.append(item)
+    if ({item["coverage"]["period"] for item in items} != periods.keys()
+            or canonical_json.payload_hash(items) != event.get("digest")):
+        raise InsightError("OBSERVATION_LINEAGE_INVALID")
+    return {"plan": plan, "state": "RECORDED", "evaluated_at": event["evaluated_at"], "results": rows}
+
+
 class InsightService:
+    def set_observation_window(self, conn, *, tenant_id, proposal_id, expected_revision,
+                               start, end, timezone, source_keys, minimum_sample=1):
+        plan = ow.window(start, end, timezone, minimum_sample, source_keys)
+        return self._decide_window(conn, tenant_id, proposal_id, expected_revision,
+                                   {"decision": "OBSERVE", **plan})
+
+    def defer_proposal(self, conn, *, tenant_id, proposal_id, expected_revision, reason):
+        if not isinstance(reason, str) or not reason.strip():
+            raise InsightError("DEFER_REASON_REQUIRED")
+        return self._decide_window(conn, tenant_id, proposal_id, expected_revision,
+                                   {"decision": "DEFER", "reason": reason})
+
+    def _decide_window(self, conn, tenant_id, proposal_id, revision, decision):
+        with conn.transaction():
+            binding = _binding(conn, tenant_id, proposal_id, revision)
+            if binding["status"] not in ("DISCUSSING", "VALIDATED", "APPROVED"):
+                raise InsightError("PROPOSAL_STATE_INVALID")
+            if binding["status"] == "APPROVED" and decision["decision"] == "DEFER":
+                raise InsightError("PROPOSAL_STATE_INVALID")
+            body = {**binding, **decision, "schema": "improvement-window-v1"}
+            previous = _event(conn, binding, "decision")
+            if previous and previous != body:
+                raise InsightError("OBSERVATION_DECISION_CONFLICT")
+            if not previous:
+                _append_event(conn, binding, "decision", body, [])
+            return body
+
+    def evaluate_observation_window(self, conn, *, tenant_id, proposal_id, expected_revision,
+                                    now, sources):
+        with conn.transaction():
+            binding = _binding(conn, tenant_id, proposal_id, expected_revision)
+            plan = _event(conn, binding, "decision")
+            if not plan or plan["decision"] != "OBSERVE":
+                raise InsightError("OBSERVATION_NOT_SCHEDULED")
+            state = ow.phase(plan, now)
+            if state != "DUE":
+                return {"plan": plan, "state": state, "results": []}
+            items = ow.observations(plan, sources, now)
+            digest = canonical_json.payload_hash(items)
+            previous = _event(conn, binding, "result")
+            if previous:
+                if previous.get("digest") != digest:
+                    raise InsightError("OBSERVATION_RESULT_CONFLICT")
+                return _read_results(conn, plan, previous)
+            rows = [self.record_observation(conn, **item) for item in items]
+            result = {**binding, "schema": "improvement-window-v1", "evaluated_at": now,
+                      "digest": digest, "ids": [row["id"] for row in rows]}
+            refs = [{"insight_id": row["id"], "result_hash": row["result_hash"]} for row in rows]
+            _append_event(conn, binding, "result", result, refs)
+            return _read_results(conn, plan, result)
+
+    def get_observation_window(self, conn, *, tenant_id, proposal_id, revision, now):
+        with conn.transaction():
+            binding = _binding(conn, tenant_id, proposal_id, revision, historical=True)
+            plan = _event(conn, binding, "decision")
+            if not plan:
+                raise InsightError("OBSERVATION_NOT_SCHEDULED")
+            result = _event(conn, binding, "result")
+            if result:
+                return _read_results(conn, plan, result)
+            state = "DEFERRED" if plan["decision"] == "DEFER" else ow.phase(plan, now)
+            return {"plan": plan, "state": state, "results": []}
+
     def record_observation(self, conn: Any, *, tenant_id: str, case_id: str, query_version: str, metric_key: str,
                            period_start: str, period_end: str, numerator: dict[str, Any], denominator: dict[str, Any],
                            coverage: dict[str, Any], case_dedupe_version: str, observed_facts: list[dict[str, Any]],
                            hypotheses: list[dict[str, Any]], evidence_refs: list[dict[str, Any]], insight_id: str | None = None) -> dict[str, Any]:
         if is_at_or_before(period_end, period_start):
             raise InsightError("INSIGHT_PERIOD_INVALID")
-        if any(not fact.get("source_ref") for fact in observed_facts):
+        if not isinstance(observed_facts, list) or any(
+                not isinstance(fact, dict) or not isinstance(fact.get("source_ref"), str)
+                or not fact["source_ref"].strip() for fact in observed_facts):
             raise InsightError("OBSERVED_FACT_SOURCE_REQUIRED")
+        if query_version in ("improvement-v1", "improvement-v2"):
+            try:
+                validate_source_binding(observed_facts, evidence_refs)
+            except ValueError as exc:
+                raise InsightError("IMPROVEMENT_SOURCE_BINDING_INVALID") from exc
         if any("source_ref" in hypothesis for hypothesis in hypotheses):
             raise InsightError("HYPOTHESIS_MUST_NOT_MASQUERADE_AS_FACT")
         if any(not isinstance(value, str) or not value.strip() for value in (query_version, metric_key, case_dedupe_version)):
             raise InsightError("INSIGHT_REPRODUCIBILITY_METADATA_REQUIRED")
         if not all(isinstance(value, dict) and value for value in (numerator, denominator, coverage)):
             raise InsightError("INSIGHT_MEASURE_STRUCTURE_REQUIRED")
-        # Hypotheses are recorded alongside a result, but must not alter the
-        # identity of the controlled query result which they interpret.
-        result = {"query_version": query_version, "metric_key": metric_key, "period_start": period_start, "period_end": period_end,
-                  "numerator": numerator, "denominator": denominator, "coverage": coverage, "case_dedupe_version": case_dedupe_version,
-                  "observed_facts": observed_facts, "evidence_refs": evidence_refs}
-        return repo.create_insight(conn, tenant_id=tenant_id, insight_id=_id(insight_id), case_id=case_id, query_version=query_version,
-            metric_key=metric_key, period_start=period_start, period_end=period_end, numerator=numerator, denominator=denominator,
-            coverage=coverage, case_dedupe_version=case_dedupe_version, observed_facts=observed_facts, hypotheses=hypotheses,
-            evidence_refs=evidence_refs, result_hash=canonical_json.payload_hash(result))
+        item = dict(tenant_id=tenant_id, case_id=case_id, query_version=query_version,
+                    metric_key=metric_key, period_start=period_start, period_end=period_end,
+                    numerator=numerator, denominator=denominator, coverage=coverage,
+                    case_dedupe_version=case_dedupe_version, observed_facts=observed_facts,
+                    hypotheses=hypotheses, evidence_refs=evidence_refs)
+        return repo.create_insight(conn, **item, insight_id=_id(insight_id), result_hash=_result_hash(item))
 
     def propose_change(self, conn: Any, *, tenant_id: str, case_id: str, work_id: str, insight_id: str | None,
                        evidence_refs: list[dict[str, Any]], hypothesis_refs: list[dict[str, Any]], content_diff: dict[str, Any],
@@ -175,6 +314,8 @@ class InsightService:
         return row
 
     def append_discussion(self, conn: Any, *, tenant_id: str, proposal_id: str, speaker: str, message_kind: str, body: dict[str, Any], source_refs: list[dict[str, Any]], message_id: str | None = None) -> int:
+        if body.get("schema") == "improvement-window-v1":
+            raise InsightError("DISCUSSION_RESERVED_SCHEMA")
         return repo.append_discussion(conn, tenant_id=tenant_id, message_id=_id(message_id), proposal_id=proposal_id, speaker=speaker, message_kind=message_kind, body=body, source_refs=source_refs)
 
     def revise_proposal(self, conn: Any, *, tenant_id: str, proposal_id: str, expected_revision: int, content_diff: dict[str, Any], cost_impact: dict[str, Any], shared_resource_impact: dict[str, Any], required_material: list[dict[str, Any]]) -> dict[str, Any]:
@@ -188,7 +329,8 @@ class InsightService:
         return row
 
     def approve_proposal_for_service_version(self, conn: Any, *, tenant_id: str, proposal_id: str, expected_revision: int,
-                                             now: str, base_content: dict[str, Any]) -> dict[str, Any]:
+                                             now: str, base_content: dict[str, Any], ctx=None,
+                                             service_id=None, channels=None) -> dict[str, Any]:
         proposal = repo.get_proposal(conn, tenant_id=tenant_id, proposal_id=proposal_id)
         if proposal is None or proposal["revision"] != expected_revision:
             raise InsightError("PROPOSAL_VERSION_CONFLICT")
@@ -197,14 +339,30 @@ class InsightService:
             raise InsightError("PROPOSAL_STATE_INVALID")
         if any(not any(_asset_matches_requirement(use, required) for use in uses) for required in proposal["required_material"]):
             raise InsightError("REQUIRED_MATERIAL_RIGHTS_MISSING")
-        # This prepares exact version content; an ENG-03 ApprovalRecord and
-        # PublicationService still own the APPROVED state and channel dispatch.
-        approved = repo.update_proposal_status(conn, tenant_id=tenant_id, proposal_id=proposal_id, expected_revision=expected_revision, status="AWAITING_APPROVAL", allowed_statuses=("DISCUSSING", "VALIDATED"))
-        if approved is None:
-            raise InsightError("PROPOSAL_VERSION_CONFLICT")
-        content = dict(base_content)
-        content.update(proposal["content_diff"])
-        content["eng11_proposal"] = {"proposal_id": proposal_id, "proposal_revision": approved["revision"], "cost_impact": proposal["cost_impact"],
+        content = _draft_content(base_content, proposal)
+        # Without a publication target this is only an unbound content preview.
+        if ctx is not None or service_id is not None or channels is not None:
+            from services.publication.draft_guard import capture_sources
+            if (ctx is None or ctx.tenant != tenant_id or ctx.conn is not conn
+                    or proposal["tenant_id"] != tenant_id or not service_id or not channels):
+                raise InsightError("DRAFT_SCOPE_MISMATCH")
+            ctx.require("MANAGER", "OPERATOR")
+            binding = _binding(conn, tenant_id, proposal_id, expected_revision)
+            decision = _event(conn, binding, "decision")
+            if decision and decision["decision"] == "DEFER":
+                raise InsightError("PROPOSAL_DEFERRED")
+            content["publication_sources"] = capture_sources(
+                ctx, service_id=service_id, work_id=proposal["work_id"], channels=channels)
+            approved = repo.update_proposal_status(
+                conn, tenant_id=tenant_id, proposal_id=proposal_id, expected_revision=expected_revision,
+                status="AWAITING_APPROVAL", allowed_statuses=("DISCUSSING", "VALIDATED"))
+            if approved is None:
+                raise InsightError("PROPOSAL_VERSION_CONFLICT")
+            revision = approved["revision"]
+        else:
+            # Preview the prospective content without changing the stored proposal.
+            revision = expected_revision + 1
+        content["eng11_proposal"] = {"proposal_id": proposal_id, "proposal_revision": revision, "cost_impact": proposal["cost_impact"],
             "shared_resource_impact": proposal["shared_resource_impact"], "asset_uses": uses}
         return content
 
@@ -222,15 +380,16 @@ class InsightService:
         proposal = repo.get_proposal(conn, tenant_id=tenant_id, proposal_id=proposal_id)
         if proposal is None or proposal["revision"] != expected_revision or proposal.get("status") != "AWAITING_APPROVAL":
             raise InsightError("PROPOSAL_VERSION_CONFLICT")
+        content = _draft_content(base_content, proposal)
         uses = repo.usable_asset_uses(conn, tenant_id=tenant_id, proposal_id=proposal_id, now=now)
         if any(not any(_asset_matches_requirement(use, required) for use in uses) for required in proposal["required_material"]):
             raise InsightError("REQUIRED_MATERIAL_RIGHTS_MISSING")
-        content = dict(base_content)
-        content.update(proposal["content_diff"])
         content["eng11_proposal"] = {"proposal_id": proposal_id, "proposal_revision": proposal["revision"],
             "cost_impact": proposal["cost_impact"], "shared_resource_impact": proposal["shared_resource_impact"],
             "asset_uses": uses}
         publication_service = publication_service or PublicationService()
+        content["publication_sources"] = publication_service.approved_sources(
+            conn, tenant_id=tenant_id, approval_id=approval_id, service_id=service_id, proposal=proposal)
         version_id = publication_service.create_approved_version(conn, tenant_id=tenant_id, service_id=service_id,
             version=version, content=content, approval_id=approval_id, now=now, base_version=base_version, base_content=base_content)
         intents, blocked = publication_service.prepare_publications(conn, tenant_id=tenant_id, service_version_id=version_id,

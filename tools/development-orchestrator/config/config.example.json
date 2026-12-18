@@ -92,15 +92,6 @@
       "Codex": ["Claude2", "Claude", "Copilot", "Gemini", "Gemini2", "Pi"],
       "Copilot": ["Codex", "Claude2", "Claude", "Gemini", "Gemini2", "Pi"],
       "Pi": ["Codex", "Claude2", "Claude", "Gemini", "Gemini2"]
-    },
-    "reviewer_fallbacks": {
-      "Claude": ["Claude2", "Codex", "Copilot", "Gemini", "Gemini2", "Pi"],
-      "Claude2": ["Codex", "Claude", "Copilot", "Gemini", "Gemini2", "Pi"],
-      "Gemini": ["Gemini2", "Codex", "Claude", "Claude2", "Copilot", "Pi"],
-      "Gemini2": ["Gemini", "Codex", "Claude", "Claude2", "Copilot", "Pi"],
-      "Codex": ["Claude2", "Claude", "Copilot", "Gemini", "Gemini2", "Pi"],
-      "Copilot": ["Codex", "Claude2", "Claude", "Gemini", "Gemini2", "Pi"],
-      "Pi": ["Codex", "Claude2", "Claude", "Gemini", "Gemini2"]
     }
   },
   "chair_review": {

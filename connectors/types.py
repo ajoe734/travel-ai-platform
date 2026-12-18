@@ -148,6 +148,16 @@ class CapabilityDescriptor:
         )
 
 
+def _validate_status(status: str, expected: str) -> None:
+    if not isinstance(status, str) or status != expected:
+        raise ValueError(f"{expected} status must be {expected} (SD §3)")
+
+
+def _validate_external_reference(reference: str, status: str) -> None:
+    if not isinstance(reference, str) or not reference.strip():
+        raise ValueError(f"{status} external_reference must be a nonblank string (SD §3)")
+
+
 @dataclass(frozen=True)
 class Succeeded:
     external_reference: str
@@ -158,8 +168,17 @@ class Succeeded:
     status: Literal["SUCCEEDED"] = "SUCCEEDED"
 
     def __post_init__(self) -> None:
-        if not self.evidence_refs:
-            raise ValueError("SUCCEEDED must carry at least one evidence_ref (SD §3)")
+        _validate_status(self.status, "SUCCEEDED")
+        _validate_external_reference(self.external_reference, "SUCCEEDED")
+        if not isinstance(self.evidence_refs, tuple) or not self.evidence_refs:
+            raise ValueError("SUCCEEDED requires a nonempty tuple of evidence_refs (SD §3)")
+        if any(not isinstance(ref, str) or not ref.strip() for ref in self.evidence_refs):
+            raise ValueError("SUCCEEDED evidence_refs must be nonblank strings (SD §3)")
+
+
+def _validate_reconciliation_token(token: str) -> None:
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("reconciliation_token must be a nonblank string (SD §3)")
 
 
 @dataclass(frozen=True)
@@ -172,6 +191,11 @@ class Pending:
     next_check_at: str | None = None
     status: Literal["PENDING"] = "PENDING"
 
+    def __post_init__(self) -> None:
+        _validate_status(self.status, "PENDING")
+        _validate_reconciliation_token(self.reconciliation_token)
+        _validate_external_reference(self.external_reference, "PENDING")
+
 
 @dataclass(frozen=True)
 class Unknown:
@@ -181,6 +205,12 @@ class Unknown:
     observed_at: str
     external_reference: str | None = None
     status: Literal["UNKNOWN"] = "UNKNOWN"
+
+    def __post_init__(self) -> None:
+        _validate_status(self.status, "UNKNOWN")
+        _validate_reconciliation_token(self.reconciliation_token)
+        if self.external_reference is not None:
+            _validate_external_reference(self.external_reference, "UNKNOWN")
 
 
 @dataclass(frozen=True)
@@ -195,6 +225,7 @@ class Failed:
     status: Literal["FAILED"] = "FAILED"
 
     def __post_init__(self) -> None:
+        _validate_status(self.status, "FAILED")
         if self.side_effect_disposition is SideEffectDisposition.REVERSED and not self.compensation_ref:
             raise ValueError(
                 "REVERSED must carry compensation_ref: a verified compensation, not just the "

@@ -1,0 +1,643 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.travel-ai-platform.invalid/full_v1/shared/contract.schema.json",
+  "title": "Full V1 跨服務共用資料 1.0",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/SourceRef"
+    },
+    {
+      "$ref": "#/$defs/IdentityLink"
+    },
+    {
+      "$ref": "#/$defs/Ownership"
+    },
+    {
+      "$ref": "#/$defs/OperationContext"
+    },
+    {
+      "$ref": "#/$defs/NotificationCondition"
+    },
+    {
+      "$ref": "#/$defs/SupplyItem"
+    }
+  ],
+  "$defs": {
+    "SourceRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "source",
+        "account",
+        "scope",
+        "external_ref",
+        "source_revision",
+        "observed_at",
+        "purpose",
+        "usage"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantId"
+        },
+        "source": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "account": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "scope": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "external_ref": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "source_revision": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "observed_at": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Timestamp"
+        },
+        "purpose": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "usage": {
+          "enum": [
+            "ACTIVE",
+            "HISTORICAL_ONLY"
+          ]
+        }
+      }
+    },
+    "IdentityLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "link",
+        "revision",
+        "conversation",
+        "channel_identity",
+        "subject",
+        "status"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantId"
+        },
+        "link": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "revision": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Revision"
+        },
+        "conversation": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "channel_identity": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "subject": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "status": {
+          "enum": [
+            "UNVERIFIED",
+            "VERIFIED",
+            "REVOKED"
+          ]
+        },
+        "proof": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "revocation": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "VERIFIED",
+                  "REVOKED"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "proof"
+            ]
+          },
+          "else": {
+            "properties": {
+              "proof": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "REVOKED"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "revocation"
+            ]
+          },
+          "else": {
+            "properties": {
+              "revocation": false
+            }
+          }
+        }
+      ]
+    },
+    "Ownership": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "case",
+        "scope",
+        "owner",
+        "owner_revision"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantId"
+        },
+        "case": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "scope": {
+          "enum": [
+            "REPLY",
+            "EXECUTION"
+          ]
+        },
+        "owner": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/ActorRef"
+        },
+        "owner_revision": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/OwnerRevision"
+        },
+        "work": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        }
+      },
+      "if": {
+        "properties": {
+          "scope": {
+            "enum": [
+              "EXECUTION"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "work"
+        ]
+      },
+      "else": {
+        "properties": {
+          "work": false
+        }
+      }
+    },
+    "OperationContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "actor",
+        "ownership",
+        "task",
+        "resource",
+        "target_revision",
+        "demand_revision",
+        "operation",
+        "business_key",
+        "request_hash",
+        "policy_version",
+        "source"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantId"
+        },
+        "actor": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/ActorRef"
+        },
+        "ownership": {
+          "$ref": "#/$defs/Ownership",
+          "properties": {
+            "scope": {
+              "const": "EXECUTION"
+            }
+          }
+        },
+        "task": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "resource": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "target_revision": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Revision"
+        },
+        "demand_revision": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Revision"
+        },
+        "operation": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "business_key": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/BusinessOperationKey"
+        },
+        "request_hash": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/execution-task.schema.json#/properties/request_hash"
+        },
+        "policy_version": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "source": {
+          "$ref": "#/$defs/SourceRef",
+          "properties": {
+            "usage": {
+              "const": "ACTIVE"
+            }
+          }
+        },
+        "approval": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "consent": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "quote": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "quote_revision": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Revision"
+        }
+      },
+      "dependentRequired": {
+        "quote": [
+          "quote_revision"
+        ],
+        "quote_revision": [
+          "quote"
+        ]
+      }
+    },
+    "VerifiedEvidence": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/work.schema.json#/$defs/CompletionEvidence",
+      "required": [
+        "verified_at",
+        "source_account",
+        "source_revision",
+        "payload_hash"
+      ],
+      "properties": {
+        "source_account": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "source_revision": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "external_ref": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "verifier_version": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "NotificationCondition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "work",
+        "notification",
+        "condition_id",
+        "completion_contract_version",
+        "required_for_completion",
+        "status"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantId"
+        },
+        "work": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "notification": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "condition_id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "completion_contract_version": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "required_for_completion": {
+          "type": "boolean"
+        },
+        "status": {
+          "enum": [
+            "QUEUED",
+            "ACCEPTED",
+            "DELIVERED",
+            "FAILED",
+            "UNKNOWN"
+          ]
+        },
+        "evidence": {
+          "$ref": "#/$defs/VerifiedEvidence",
+          "properties": {
+            "evidence_type": {
+              "const": "NOTIFICATION_DELIVERED"
+            }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "DELIVERED"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "evidence"
+        ]
+      },
+      "else": {
+        "properties": {
+          "evidence": false
+        }
+      }
+    },
+    "SupplyItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "work",
+        "item",
+        "revision",
+        "supplier",
+        "source",
+        "quote",
+        "quote_revision",
+        "status"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantId"
+        },
+        "work": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "item": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "revision": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Revision"
+        },
+        "supplier": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "source": {
+          "$ref": "#/$defs/SourceRef"
+        },
+        "quote": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+        },
+        "quote_revision": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Revision"
+        },
+        "status": {
+          "enum": [
+            "REQUESTED",
+            "HELD",
+            "PENDING",
+            "UNKNOWN",
+            "CONFIRMED",
+            "DECLINED",
+            "EXPIRED",
+            "CANCELLED"
+          ]
+        },
+        "hold_until": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Timestamp"
+        },
+        "evidence": {
+          "$ref": "#/$defs/VerifiedEvidence"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "HELD"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "hold_until"
+            ]
+          },
+          "else": {
+            "properties": {
+              "hold_until": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "CONFIRMED",
+                  "CANCELLED",
+                  "HELD",
+                  "DECLINED",
+                  "EXPIRED"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "evidence"
+            ]
+          },
+          "else": {
+            "properties": {
+              "evidence": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "CONFIRMED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "$ref": "#/$defs/VerifiedEvidence",
+                "properties": {
+                  "evidence_type": {
+                    "const": "SUPPLY_CONFIRMED"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "CANCELLED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "$ref": "#/$defs/VerifiedEvidence",
+                "properties": {
+                  "evidence_type": {
+                    "const": "SUPPLY_CANCELLED"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "HELD"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "$ref": "#/$defs/VerifiedEvidence",
+                "properties": {
+                  "evidence_type": {
+                    "const": "SUPPLY_HELD"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "DECLINED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "$ref": "#/$defs/VerifiedEvidence",
+                "properties": {
+                  "evidence_type": {
+                    "const": "SUPPLY_DECLINED"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "EXPIRED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "$ref": "#/$defs/VerifiedEvidence",
+                "properties": {
+                  "evidence_type": {
+                    "const": "SUPPLY_EXPIRED"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

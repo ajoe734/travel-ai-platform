@@ -114,37 +114,33 @@ def task_index_from_status(config: dict[str, Any], status: dict[str, Any]) -> di
 
 
 def task_is_dispatch_eligible_for_agent(
-    task: dict[str, Any], agent_name: str, role: str | None = None,
+    task: dict[str, Any], agent_name: str, role: str | None = None, *, independent: bool = False,
 ) -> bool:
-    """Stable, role-aware eligibility shared by dispatch and reassignment.
-
-    Legacy lists constrain both roles. Explicit empty role lists permit nobody;
-    malformed maps fail closed rather than granting every lane access.
-    """
+    """Nonempty review lists yield only to verified, independent candidate reviewers."""
+    role = role or ("reviewer" if task.get("status") == "review" or pending_acceptance_review(task) else "owner")
     raw = task.get("eligible_agents")
     if raw is None:
         raw = task.get("eligibility")
     if raw is None:
         return True
-    if isinstance(raw, list):
-        allowed = {str(item).strip() for item in raw if str(item).strip()}
-        return not allowed or agent_name in allowed
-    if isinstance(raw, dict):
-        if set(raw) == {"owner", "reviewer"}:
-            if any(not isinstance(v, list) or any(not isinstance(a, str) or not a.strip() for a in v)
-                   for v in raw.values()):
-                return False
-            role = role or ("reviewer" if task.get("status") == "review" or pending_acceptance_review(task) else "owner")
-            allowed = raw.get(role)
-            return isinstance(allowed, list) and agent_name in allowed
-        allowed = raw.get("agents") if set(raw) == {"agents"} else None
-        if isinstance(allowed, list):
-            normalized = {str(item).strip() for item in allowed if str(item).strip()}
-            return not normalized or agent_name in normalized
-    return False
+    strict = isinstance(raw, dict) and set(raw) == {"owner", "reviewer"}
+    if strict:
+        if any(not isinstance(items, list) or any(not isinstance(v, str) or not v.strip() for v in items)
+               for items in raw.values()):
+            return False
+        raw = raw.get(role)
+    elif isinstance(raw, dict) and set(raw) == {"agents"}:
+        raw = raw["agents"]
+    if not isinstance(raw, list) or any(not isinstance(v, str) or not v.strip() for v in raw):
+        return False
+    if not raw:
+        return not strict
+    if role == "reviewer" and task.get("status") == "review" and independent:
+        return True
+    return agent_name in raw if strict else agent_name in {item.strip() for item in raw}
 
 
-def validate_task_eligibility(task: dict[str, Any]) -> None:
+def validate_task_eligibility(task: dict[str, Any], *, reviewer_checked: bool = False) -> None:
     """Validate new role contracts without changing legacy list semantics."""
     raw = task.get("eligible_agents")
     if raw is None:
@@ -158,6 +154,8 @@ def validate_task_eligibility(task: dict[str, Any]) -> None:
         raise ValueError("eligibility must contain agent-name lists")
     if set(raw) == {"owner", "reviewer"}:
         for role in ("owner", "reviewer"):
+            if role == "reviewer" and reviewer_checked:
+                continue
             if not task_is_dispatch_eligible_for_agent(task, str(task.get(role) or ""), role):
                 raise ValueError(f"assigned {role} is outside task eligibility")
 

@@ -168,6 +168,56 @@ class FixtureValidation(unittest.TestCase):
                     )
 
 
+class MoneyContract(unittest.TestCase):
+    schema_path = DOMAIN / "common" / "money.schema.json"
+
+    def test_canonical_strings(self) -> None:
+        cases = [
+            ("CurrencyCode", ("TWD", "JPY"), ("usd", "Usd", "TW", "TWDD", "T\nWD")),
+            ("MinorUnitsAmount", ("0", "9007199254740993"), ("-1", "-0", "01", "1.0", "1\n2", 1.5)),
+            ("SignedMinorUnitsAmount", ("0", "12", "-12"), ("-0", "-01", "01", "+1", "-1\n2", -1.5)),
+            ("NamedRatio", ("0.25", "10.00"), ("01.5", "-0.0", "1.", ".5", "0.2\n5", 0.25)),
+        ]
+        for name, valid, invalid in cases:
+            validator = validator_for(self.schema_path, f"#/$defs/{name}")
+            for value in valid:
+                for suffix in ("", "\n", "\r\n"):
+                    with self.subTest(definition=name, value=value, suffix=suffix):
+                        instance = value + suffix
+                        if name == "NamedRatio":
+                            instance = {"decimal_string": instance}
+                        self.assertEqual(validator.is_valid(instance), suffix == "")
+            for value in invalid:
+                with self.subTest(definition=name, invalid=value):
+                    instance = {"decimal_string": value} if name == "NamedRatio" else value
+                    self.assertFalse(validator.is_valid(instance))
+
+    def test_money_fields_reject_trailing_newlines(self) -> None:
+        validator = validator_for(self.schema_path, "#/$defs/Money")
+        money = {"currency": "TWD", "amount_minor_units": "100", "currency_scale_ref": "s" * 100}
+        validator.validate(money)
+        for field in ("currency", "amount_minor_units"):
+            for suffix in ("\n", "\r\n"):
+                with self.subTest(field=field, suffix=suffix):
+                    self.assertFalse(validator.is_valid({**money, field: money[field] + suffix}))
+
+    def test_currency_scale_ref(self) -> None:
+        scale = validator_for(self.schema_path, "#/$defs/CurrencyScaleRef")
+        money = validator_for(self.schema_path, "#/$defs/Money")
+        total = {"currency": "TWD", "amount_minor_units": "100"}
+        for ref in ("s", "twd-connector-v1", " twd-connector-v1 ", "s" * 100):
+            with self.subTest(valid=ref):
+                scale.validate(ref)
+                instance = {**total, "currency_scale_ref": ref}
+                money.validate(instance)
+                self.assertEqual(instance["currency_scale_ref"], ref)
+        for ref in ("", " ", "\t", "\n", " \t\r\n ", "s" * 101):
+            with self.subTest(invalid=ref, definition="CurrencyScaleRef"):
+                self.assertFalse(scale.is_valid(ref))
+            with self.subTest(invalid=ref, definition="Money"):
+                self.assertFalse(money.is_valid({**total, "currency_scale_ref": ref}))
+
+
 class CrossInstanceInvariants(unittest.TestCase):
     """Invariants JSON Schema's per-instance validation cannot express.
 
