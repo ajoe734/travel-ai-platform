@@ -166,6 +166,11 @@ class Succeeded:
             raise ValueError("SUCCEEDED evidence_refs must be nonblank strings (SD §3)")
 
 
+def _validate_reconciliation_token(token: str) -> None:
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("reconciliation_token must be a nonblank string (SD §3)")
+
+
 @dataclass(frozen=True)
 class Pending:
     external_reference: str
@@ -176,6 +181,9 @@ class Pending:
     next_check_at: str | None = None
     status: Literal["PENDING"] = "PENDING"
 
+    def __post_init__(self) -> None:
+        _validate_reconciliation_token(self.reconciliation_token)
+
 
 @dataclass(frozen=True)
 class Unknown:
@@ -185,6 +193,9 @@ class Unknown:
     observed_at: str
     external_reference: str | None = None
     status: Literal["UNKNOWN"] = "UNKNOWN"
+
+    def __post_init__(self) -> None:
+        _validate_reconciliation_token(self.reconciliation_token)
 
 
 @dataclass(frozen=True)
