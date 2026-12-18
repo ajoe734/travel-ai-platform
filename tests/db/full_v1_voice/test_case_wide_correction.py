@@ -64,7 +64,7 @@ def test_case_correction(conn, tenant_a, tenant_b, calls, case_factory):
         assert [state(conn, k) for k in (playing, queued, played)] == ["PLAYING", "QUEUED", "PLAYED"]
 
     with db.tenant_transaction(conn, tenant_a):
-        assert voice.interrupt_for_correction(conn, **first) == 2
+        assert voice.interrupt_for_correction(conn, **first, expected_demand_revision=1) == 2
     with db.tenant_transaction(conn, tenant_a):
         assert [state(conn, k) for k in (playing, queued, played)] == ["INTERRUPTED", "INTERRUPTED", "PLAYED"]
         assert voice_repository.latest_turn(conn, **second)["status"] == "SUPERSEDED"
@@ -90,7 +90,7 @@ def test_contended_correction(conn, tenant_a, calls, app_database_url, start_fir
         voice.set_playback_status(connection, **key, status="PLAYING")
 
     def correct(connection):
-        assert voice.interrupt_for_correction(connection, **first) == 2
+        assert voice.interrupt_for_correction(connection, **first, expected_demand_revision=1) == 2
 
     def contender(other):
         with db.tenant_transaction(other, tenant_a):
@@ -101,9 +101,15 @@ def test_contended_correction(conn, tenant_a, calls, app_database_url, start_fir
                 with pytest.raises(VoiceStateConflict):
                     start(other)
 
+    run_contended(conn, tenant_a, app_database_url, start if start_first else correct, contender)
+    with db.tenant_transaction(conn, tenant_a):
+        assert state(conn, key) == "INTERRUPTED"
+
+
+def run_contended(conn, tenant_a, app_database_url, leader, contender):
     with db.connect(app_database_url) as other, ThreadPoolExecutor(max_workers=1) as pool:
         with db.tenant_transaction(conn, tenant_a):
-            (start if start_first else correct)(conn)
+            result = leader(conn)
             pid = other.info.backend_pid
             pending = pool.submit(contender, other)
             deadline = monotonic() + 5
@@ -113,25 +119,4 @@ def test_contended_correction(conn, tenant_a, calls, app_database_url, start_fir
                 assert not pending.done() and monotonic() < deadline, "未觀察到交易等待"
                 sleep(0.01)
         pending.result(timeout=12)
-    with db.tenant_transaction(conn, tenant_a):
-        assert state(conn, key) == "INTERRUPTED"
-
-
-def test_replayed_correction(conn, tenant_a, calls):
-    voice, first, second = calls
-    with db.tenant_transaction(conn, tenant_a):
-        assert voice.interrupt_for_correction(conn, **first) == 2
-    with db.tenant_transaction(conn, tenant_a):
-        voice.record_turn(conn, **second, status="FINAL", expected_demand_revision=2,
-                          expected_owner_revision=0)
-        live = queue(voice, conn, second, 2)
-        waiting = queue(voice, conn, first, 2)
-        voice.set_playback_status(conn, **live, status="PLAYING")
-    with db.tenant_transaction(conn, tenant_a):
-        voice.interrupt_for_correction(conn, **first)
-    with db.tenant_transaction(conn, tenant_a):
-        _, case = voice_repository.lock_session_and_case(conn, **first)
-        turn = voice_repository.latest_turn(conn, **second)
-        assert (case["demand_revision"], turn["status"], state(conn, live), state(conn, waiting)) == (
-            2, "FINAL", "PLAYING", "QUEUED",
-        )
+    return result

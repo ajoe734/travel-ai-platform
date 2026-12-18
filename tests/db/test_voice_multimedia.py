@@ -33,7 +33,7 @@ def test_correction_supersedes_old_voice_turn_without_cancelling_the_case(conn, 
                         VALUES (%s,%s,%s,'ACTION','booking.create','voice-test-booking','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','{}'::jsonb,'WAITING','v1','{}'::jsonb)""", (tenant_a, task_id, work_id))
         playback_id = service.create_playback(conn, tenant_id=tenant_a, session_id=session["id"], demand_revision=1)
         service.set_playback_status(conn, tenant_id=tenant_a, playback_id=playback_id, status="PLAYING")
-        demand_revision = service.interrupt_for_correction(conn, tenant_id=tenant_a, session_id=session["id"])
+        demand_revision = service.interrupt_for_correction(conn, tenant_id=tenant_a, session_id=session["id"], expected_demand_revision=1)
         turn_status = conn.execute("SELECT status FROM voice_turn WHERE tenant_id=%s AND session_id=%s", (tenant_a, session["id"])).fetchone()[0]
         playback_status = conn.execute("SELECT status FROM voice_playback WHERE tenant_id=%s AND id=%s", (tenant_a, playback_id)).fetchone()[0]
         task_status = conn.execute("SELECT status FROM execution_task WHERE tenant_id=%s AND id=%s", (tenant_a, task_id)).fetchone()[0]
