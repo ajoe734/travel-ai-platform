@@ -158,6 +158,8 @@ class Succeeded:
     status: Literal["SUCCEEDED"] = "SUCCEEDED"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.external_reference, str) or not self.external_reference.strip():
+            raise ValueError("SUCCEEDED external_reference must be a nonblank string (SD §3)")
         if not isinstance(self.evidence_refs, tuple) or not self.evidence_refs:
             raise ValueError("SUCCEEDED requires a nonempty tuple of evidence_refs (SD §3)")
         if any(not isinstance(ref, str) or not ref.strip() for ref in self.evidence_refs):
