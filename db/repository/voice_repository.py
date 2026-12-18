@@ -73,13 +73,13 @@ def apply_session_command(conn: psycopg.Connection, *, tenant_id: str, session_i
 
 def set_recording_status(conn: psycopg.Connection, *, tenant_id: str, session_id: str, status: str) -> None:
     row = conn.execute(
-        """SELECT recording_status, recording_policy FROM voice_session
+        """SELECT recording_status, recording_policy, status FROM voice_session
            WHERE tenant_id=%s AND id=%s FOR UPDATE""",
         (tenant_id, session_id),
     ).fetchone()
     if row is None:
         raise LookupError("voice session not found")
-    current, policy = row
+    current = row[0]
     allowed = {
         "NOT_REQUESTED": ("NOTICE_GIVEN",),
         "NOTICE_GIVEN": ("DECLINED", "RECORDING"),
@@ -87,8 +87,11 @@ def set_recording_status(conn: psycopg.Connection, *, tenant_id: str, session_id
     }
     if status not in allowed.get(current, ()):
         raise RuntimeError("invalid recording transition")
-    if status == "RECORDING" and not _recording_permitted(policy):
-        raise RuntimeError("recording not authorized by session policy")
+    if status == "RECORDING":
+        if not _recording_permitted(row[1]):
+            raise RuntimeError("recording not authorized by session policy")
+        if row[2] not in ("CONNECTING", "ACTIVE", "TRANSFERRING"):
+            raise RuntimeError("voice session cannot start recording")
     result = conn.execute(
         """UPDATE voice_session SET recording_status=%s
            WHERE tenant_id=%s AND id=%s AND recording_status=%s""",
