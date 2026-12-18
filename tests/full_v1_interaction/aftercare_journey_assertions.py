@@ -28,8 +28,11 @@ def assert_j10(events: Events) -> None:
 
     t.expect("verified", "proof", **scope, purpose="訂單改退")
     refs = ("order", "payment", "collector", "policy", "decision", "snapshot")
-    source = t.expect("original", *refs, **scope, currency="TWD", terms="依成交版改退")
+    conditions = dict(service_date="2027-01-10", terms="改期費50，取消依餘額",
+                      as_of="2027-01-05T09:00+08:00")
+    source = t.expect("original", *refs, **scope, currency="TWD", **conditions)
     scope.update({k: source[k] for k in refs}, currency="TWD")
+    t.expect("original_view", **scope, **conditions)
     if goal == "改期":
         terms = dict(**scope, date="2027-01-12", difference=200, fee=50)
         t.expect("availability", **terms, available=True)
