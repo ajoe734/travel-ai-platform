@@ -1,4 +1,4 @@
-# Full V1 互動觀測契約增補 v1.3
+# Full V1 互動觀測契約增補 v1.4
 
 FV1-INTERACTION-DEV-2 接回母卡 FV1-INTERACTION。基線為 dev 的
 `5be7dcd227cf34331f82fdbd6de5a422b781d347`，含 `b0f89cb`。依
@@ -153,3 +153,46 @@ FV1-INTERACTION 的 UI-05 接回點為 `assert_without_audio`。FV1-APP 收集�
 兩版 `python3 scripts/validate_repository.py` 通過，以上均退出 0。交審版結果見本卡
 handoff，CI 與 Antigravity2 獨審依同版候選記錄。此處僅驗證離線合成觀測與倉庫完整性，
 未執行正式收集器、瀏覽器、實機、資料庫、真實供應商或上線驗收。
+
+### v1.4 J-01 同名服務切店與返回（FV1-INTERACTION-DEV-11）
+
+接回母卡 FV1-INTERACTION 的 J-01，依 Google 設計規格「同一工作與不同視圖」
+及「海岸半日體驗」兩店樣本。保留原 `assert_j01` 與可及性演練，另由 FV1-APP
+將一次完整操作的原序觀測交給
+[`assert_store_context`](../../tests/full_v1_interaction/store_context_assertions.py)。
+[專項測試](../../tests/full_v1_interaction/test_store_context_assertions.py) 的
+`observations()` 列出 29 筆事件與完整欄位。以下識別與內容均由收集器分別取得。
+
+- `open/switch/return` 取選店與服務元件的店家、服務識別及顯示名稱。
+  本演練指定兩店同名、識別不同，返回原服務。每次 `draft` 從草稿資料紀錄取得
+  `owner/service/draft/content`，使用三份識別與內容均可區分的合成草稿。
+- `query` 取實際送出的店家與請求識別，`late/result` 取回應原始關聯。
+  `view` 分別讀當下店家、服務、來源區的 `source_shop`、查詢元件的
+  `query_shop/request` 及結果區已套用的 `applied`。收到回應不代表已套用。
+- 由編輯器讀實際可見的 `visible_draft/visible_content`，不可抄錄草稿來源。
+  `granted/expired/denied` 取授權查核紀錄，另從當下操作綁定讀
+  `operation_shop/grant`。空值須實際觀測，不能省略欄位。保留切換中及回應
+  抵達前後的短暫錯誤畫面，禁止合併、排序或用隨後的正確畫面取代。
+- A 發出兩次查詢後切 B。第一筆 A 回應晚到及 A 授權到期都不能改變 B。
+  返回 A 時仍可查詢，本演練清空草稿與操作，B 晚到及 A 新結果均不恢復授權。
+  舊授權被拒後另取新授權並建立新草稿，再讓 A 第二筆舊回應抵達。
+  新草稿是本次演練輸入，撤權後沒有顯示原稿的要求。
+
+基線 `a107d7ab6cadbcccc759271dea613adaa3960f86` 的
+`test_journey_assertions.shops()` 第 5 筆分別附加 `visible_draft=b-draft` 或
+`a-draft`，依舊欄位投影移除此欄後，兩次 `assert_j01` 均通過。這只證明舊觀測
+無法分辨錯店，未重現正式應用缺陷。實作版 `9e65ff6d7853e45807a21af2cd938dbf7c32912e`
+以相同來源與授權、僅改可見草稿的反例核對新增斷言。
+
+| 驗收情境 | 專項測試與斷言位置 | 離線結果 | 母卡待驗 |
+| --- | --- | --- | --- |
+| 同名服務切店、返回與重新授權 | `test_switch_clear_and_reauthorize`、`authorize`、`query` | 全序通過，舊授權重用於 #25 拒絕 | 正式查詢及授權 |
+| 可見草稿錯店、歸屬漏報 | `test_wrong_visible_draft_with_correct_source_and_grant`、`test_missing_or_invalid_draft_observation`、`draft_for` | 舊投影無法區分 → #14 拒絕錯稿，#3、10、26 當筆拒絕缺欄 | 草稿紀錄與編輯器 |
+| 跨店及同店晚到、過期操作與短暫污染 | `view`、`test_first_invalid_event`、`test_transient_leak_before_correct_view`、`test_missing_or_extra_event` | #14、21、29 核對晚到後狀態，#19 起拒絕沿用失效範圍，修復前的首筆錯誤即拒絕 | 瀏覽器與實機時序 |
+| 原 J-01 及可及性回歸 | 完整互動目錄與倉庫檢查 | 基線 539 項 → 實作版 640 項通過 | Google 設計及正式應用入口 |
+
+實作版執行 `python3 -m pytest -q tests/full_v1_interaction/test_store_context_assertions.py`
+通過 101 項，`python3 -m pytest -q tests/full_v1_interaction` 與
+`python3 scripts/validate_repository.py` 均通過，三者退出碼皆為 0。交審 SHA 與重跑結果
+見本卡 handoff，Antigravity2 獨審與 CI 依同版候選記錄。僅實跑離線合成觀測與靜態檢查，
+未執行上述母卡驗收、資料庫、真實供應商或部署。
