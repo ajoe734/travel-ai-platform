@@ -17,6 +17,7 @@ operations 陣列必須恰含 read、write、verify、transfer 各一次，順�
 缺項逐一列為 missing_operation_<名稱>，重複、未知或格式錯誤亦保留 external_pending。
 清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕整份清單或該份收據。
 
+報告 rows 依矩陣列出每項 status、issues，核對一致的執行另附 evidence（不含日誌）。
 退出 0 僅表示同版逐列證據齊備，1 表示有缺件，2 表示輸入無法解析。
 離線工具不驗證收據來源真偽或判讀業務語意。原卡仍須獨審觀察結果、
 資料庫、模擬呼叫次數與外部操作證據，不能以此清單判定發布。
@@ -145,19 +146,18 @@ def normalize_binding(row):
     return {field: normalize_binding_field(field, row.get(field)) for field in BINDING_FIELDS}
 
 
-def read_raw_receipt(path, binding):
-    raw = path.read_bytes()
+def read_raw_receipt(raw, binding):
     log, checkouts = parse_ci_log(raw.decode("utf-8"))
     if not checkouts:
         raise ValueError("missing_checkout_sha")
     if None in checkouts or len(set(checkouts)) != 1:
         raise ValueError("ambiguous_checkout_sha")
-    data = dict(candidate_sha=checkouts[0], log=log, raw_sha256=hashlib.sha256(raw).hexdigest(),
+    data = dict(candidate_sha=checkouts[0], log=log,
                 checkout_count=len(checkouts), **binding)
     return data
 
 
-def read_evidence_json(path):
+def parse_evidence_json(raw):
     def unique_object(pairs):
         obj = {}
         for key, value in pairs:
@@ -166,23 +166,22 @@ def read_evidence_json(path):
             obj[key] = value
         return obj
 
-    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
 
 
 def read_receipt(path, sha, binding=None):
     if not path.is_file():
         raise ValueError("receipt_missing")
     is_raw = path.suffix.lower() in RAW_SUFFIXES
-    if is_raw:
-        data = read_raw_receipt(path, binding or {})
-    else:
-        data = read_evidence_json(path)
+    raw = path.read_bytes()
+    data = read_raw_receipt(raw, binding or {}) if is_raw else parse_evidence_json(raw)
     if not isinstance(data, dict) or not present(data.get("run_id")):
         raise ValueError("invalid_receipt")
     if data.get("candidate_sha") != sha:
         raise ValueError("receipt_sha_mismatch")
     if not present(data.get("log")):
         raise ValueError("missing_log")
+    data["raw_sha256"] = hashlib.sha256(raw).hexdigest()
     results = defaultdict(list)
     for line in data["log"].splitlines():
         match = RESULT.fullmatch(line.strip())
@@ -221,7 +220,7 @@ def prepare_receipt(row, sha, directory, cache, bindings, json_attempts):
         return None, [str(exc)]
 
 
-def check_row(row, spec, sha, prepared, cache, bindings, json_attempts, trace):
+def check_row(row, spec, sha, prepared, cache, bindings, json_attempts):
     status = row.get("status")
     if status not in STATUSES:
         return "not_run", ["invalid_status"]
@@ -259,9 +258,6 @@ def check_row(row, spec, sha, prepared, cache, bindings, json_attempts, trace):
     for field in ("environment", "data_source", "entry"):
         if field in receipt and receipt[field] != row[field]:
             return "not_run", [f"{field}_mismatch"]
-    if is_raw:
-        trace[path].append(
-            {"id": row["id"], "case": row["case"]})
     outcomes = results.get(row["case"], [])
     if len(outcomes) != 1:
         return "not_run", ["ambiguous_result" if outcomes else "missing_result"]
@@ -320,33 +316,48 @@ def audit(rows, sha, directory, matrix):
     bindings = defaultdict(set)
     json_attempts = defaultdict(set)
     prepared = {}
-    trace = defaultdict(list)
     for key, claims in grouped.items():
         for row in claims:
             source = prepare_receipt(row, sha, directory, cache, bindings, json_attempts)
             if len(claims) == 1:
                 prepared[key] = source
-    counts = dict.fromkeys(STATUSES, 0)
-    gaps = []
+    results = []
+    raw_receipts = {}
     for key, spec in matrix.items():
         claims = grouped[key]
         if len(claims) != 1:
             status, issues = "not_run", ["duplicate_id" if claims else "missing_id"]
         else:
             row = claims[0]
-            status, issues = check_row(row, spec, sha, prepared[key], cache, bindings, json_attempts, trace)
+            status, issues = check_row(row, spec, sha, prepared[key], cache, bindings, json_attempts)
             if present(row.get("case")) and cases[row["case"]] > 1:
                 status = "not_run"
                 issues.append("duplicate_case")
-        counts[status] += 1
-        if issues:
-            gaps.append({"id": key, **spec, "status": status, "issues": issues})
-    receipts = [{k: v[0][k] for k in ("candidate_sha", "run_id", "run_attempt", "job",
-                                      "raw_sha256", "checkout_count") if k in v[0]}
-                | {"receipt": str(k.relative_to(directory)), "cases": trace.get(k, [])}
-                for k, v in cache.items() if k in trace]
-    return {"candidate_sha": sha, "complete": not errors and not gaps,
-            "counts": counts, "gaps": gaps, "errors": errors, "raw_receipts": receipts}
+        result = {"id": key, **spec, "status": status, "issues": issues}
+        results.append(result)
+        # 只索引唯一且與申報一致的結果。失敗與略過仍保留其實際執行依據。
+        if status not in ("passed", "failed", "skipped") or issues not in ([], [status]):
+            continue
+        path, _ = prepared[key]
+        receipt, _, is_raw = cache[path]
+        source = {"receipt": str(path.relative_to(directory)),
+                  "candidate_sha": receipt["candidate_sha"], "raw_sha256": receipt["raw_sha256"]}
+        for field in BINDING_FIELDS:
+            if field in receipt or field in row:
+                source[field] = normalize_binding_field(field, receipt.get(field, row.get(field)))
+        if is_raw:
+            source["checkout_count"] = receipt["checkout_count"]
+            entry = raw_receipts.setdefault(path, {**source, "cases": []})
+            entry["cases"].append({"id": key, "case": row["case"]})
+        result["evidence"] = {**source, "case": row["case"]}
+
+    counts = Counter(dict.fromkeys(STATUSES, 0))
+    counts.update(result["status"] for result in results)
+    gaps = [{k: v for k, v in result.items() if k != "evidence"}
+            for result in results if result["issues"]]
+    return {"candidate_sha": sha, "complete": not errors and not gaps, "rows": results,
+            "counts": dict(counts), "gaps": gaps, "errors": errors,
+            "raw_receipts": list(raw_receipts.values())}
 
 
 def main():
@@ -356,7 +367,7 @@ def main():
     parser.add_argument("manifest", type=Path)
     args = parser.parse_args()
     try:
-        rows = read_evidence_json(args.manifest)
+        rows = parse_evidence_json(args.manifest.read_bytes())
         report = audit(rows, args.sha, args.manifest.parent, read_matrix())
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
