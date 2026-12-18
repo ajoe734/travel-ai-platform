@@ -31,10 +31,10 @@ def test_conflicting_dispatch(setup, app_database_url, change, kind):
             assert _counts(fresh, tenant) == before
 
 
-@pytest.mark.parametrize("missing", list(SOURCE))
+@pytest.mark.parametrize("missing", [*SOURCE, "all"])
 def test_partial_source_is_not_legacy(setup, missing):
     conn, tenant, work = setup
-    partial = {key: value for key, value in SOURCE.items() if key != missing}
+    partial = {key: value for key, value in SOURCE.items() if missing != "all" and key != missing}
     note, (attempt,) = _notification(conn, tenant, work, route=ROUTE, snapshot_source=partial)
     _receipt(conn, tenant, note, attempt, "DELIVERED")
     with pytest.raises(ValueError, match="expected receipt source"):
