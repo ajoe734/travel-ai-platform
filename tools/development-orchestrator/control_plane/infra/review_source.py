@@ -97,6 +97,7 @@ def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool
 
 def task_is_dispatch_eligible_for_agent(
     task: dict[str, Any], agent_name: str, role: str | None = None, *, root: Path = ROOT,
+    reopening: bool = False,
 ) -> bool:
     if task.get("status") != "review" or role not in (None, "reviewer"):
         return eligible(task, agent_name, role)
@@ -105,8 +106,14 @@ def task_is_dispatch_eligible_for_agent(
     if any(task.get(k) for k in (
         "human_hold", "waiting_for", "non_dispatchable", "approval_binding", "review_binding",
         "operator_hold", "operator_pause", "manual_hold", "dispatch_hold_reason",
-        "reviewed_sha", "merge_sha", "pending_review_decision", "review_decision_intent",
+        "pending_review_decision", "review_decision_intent",
     )):
+        return False
+    # Returning a submission for rework consumes prior review evidence.
+    # It grants no authority to approve, dispatch, or replace the reviewer.
+    if (task.get("reviewed_sha") or task.get("merge_sha")) and not (
+        reopening and agent_name == task.get("reviewer")
+    ):
         return False
     proof = _source_independent(task, agent_name, root)
     if proof is None and agent_name.strip().casefold() in {

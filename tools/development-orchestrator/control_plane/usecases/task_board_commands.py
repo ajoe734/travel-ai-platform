@@ -90,7 +90,9 @@ class TaskBoardCommandExecutor:
             raise SystemExit("Dispatched worker cannot mutate a different task")
         task = next((t for t in state.get("tasks", []) if t.get("id") == task_id), {})
         agent = os.environ.get("ORCH_DISPATCH_AGENT", "")
-        if task.get(role) != agent or not task_is_dispatch_eligible_for_agent(task, agent, role):
+        if task.get(role) != agent or not task_is_dispatch_eligible_for_agent(
+            task, agent, role, reopening=command == "reopen",
+        ):
             raise SystemExit("Worker assignment changed; discard stale attempt")
         request = task.get("acceptance_review_request")
         # Match command_reopen's request-consuming path, before it can append
