@@ -145,7 +145,13 @@ class VoiceService:
         if session["status"] != "DISCONNECTED" or not voice_repository.resume_challenge_can_issue(conn, tenant_id=tenant_id, session_id=session_id):
             raise ResumeChallengeRejected("resume challenge requires disconnected, unlocked session")
         challenge_id = _id()
-        voice_repository.create_resume_challenge(conn, tenant_id=tenant_id, challenge_id=challenge_id, session_id=session_id, proof=proof, expires_at=expires_at)
+        try:
+            voice_repository.create_resume_challenge(
+                conn, tenant_id=tenant_id, challenge_id=challenge_id,
+                session_id=session_id, proof=proof, expires_at=expires_at,
+            )
+        except voice_repository.InvalidResumeProof as exc:
+            raise ResumeChallengeRejected("invalid resume proof") from exc
         return challenge_id
 
     def resume_session(self, conn: Any, *, tenant_id: str, session_id: str, challenge_id: str, proof: str) -> dict[str, Any] | None:
