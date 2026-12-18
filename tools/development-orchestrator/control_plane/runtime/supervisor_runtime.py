@@ -76,6 +76,7 @@ from control_plane.domain.chair_policy import (
     open_blocker_fingerprint,
 )
 from control_plane.infra.approval_repo import load_approval_state
+from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
 from control_plane.domain.task_records import (
     _has_dispatchable_backlog,
     _task_branch,
@@ -86,7 +87,6 @@ from control_plane.domain.task_records import (
     outstanding_queue_event_references,
     ready_dispatch_signature,
     task_index_from_status,
-    task_is_dispatch_eligible_for_agent,
     task_is_noncanonical_report,
     task_role_for_dispatch_reason,
     workspace_baseline_cover_task_ids,
@@ -3430,7 +3430,6 @@ def worker_reassignment_settings(config: dict[str, Any]) -> dict[str, Any]:
         "Copilot": ["Codex", "Codex2", "Claude2", "Claude", "Gemini", "Gemini2"],
     }
     settings.setdefault("owner_fallbacks", default_fallbacks)
-    settings.setdefault("reviewer_fallbacks", default_fallbacks)
     return settings
 
 
@@ -3920,6 +3919,14 @@ def agent_supports_auto_delivery(
     return True
 
 
+def reviewer_candidates_for(config: dict[str, Any], settings: dict[str, Any], current: str) -> list[str]:
+    """Preserve configured order without losing newly registered reviewers."""
+    registered = known_agent_display_names(config)
+    preferred = normalized_mapping_values(settings.get("reviewer_fallbacks", {}), current)
+    return [name for name in dict.fromkeys([*preferred, *sorted(registered)])
+            if name in registered and name != current]
+
+
 def first_viable_agent(
     config: dict[str, Any],
     preferred: list[str],
@@ -4235,7 +4242,7 @@ def proactive_claim_plan_for_idle_agent(
         agent_loads,
     )
     if claim_role == "reviewer":
-        fallback_candidates = normalized_mapping_values(reassignment_settings.get("reviewer_fallbacks", {}), assigned_agent)
+        fallback_candidates = reviewer_candidates_for(config, reassignment_settings, assigned_agent)
     else:
         fallback_candidates = normalized_mapping_values(reassignment_settings.get("owner_fallbacks", {}), assigned_agent)
     candidate_order = list(fallback_candidates)
@@ -4267,7 +4274,7 @@ def proactive_claim_plan_for_idle_agent(
         reviewer_candidates.append(reviewer)
     if owner and owner != reviewer:
         reviewer_candidates.append(owner)
-    reviewer_candidates.extend(normalized_mapping_values(reassignment_settings.get("reviewer_fallbacks", {}), assigned_agent))
+    reviewer_candidates.extend(reviewer_candidates_for(config, reassignment_settings, assigned_agent))
     if helper_settings.get("availability_first", True) or helper_settings.get("allow_any_idle_lane", True):
         reviewer_candidates.extend(ordered_idle)
 
@@ -4428,7 +4435,7 @@ def maybe_reassign_task_after_worker_failure(
     reviewer = str(task.get("reviewer") or "")
 
     if task_status in review_statuses and reviewer == failing_agent:
-        candidates = normalized_mapping_values(settings.get("reviewer_fallbacks", {}), failing_agent)
+        candidates = reviewer_candidates_for(config, settings, failing_agent)
         new_reviewer = first_viable_agent(
             config,
             candidates,
@@ -4483,8 +4490,7 @@ def maybe_reassign_task_after_worker_failure(
         if not new_owner:
             return None
         reviewer_candidates = [reviewer]
-        reviewer_candidates.extend(normalized_mapping_values(settings.get("reviewer_fallbacks", {}), failing_agent))
-        reviewer_candidates.extend(normalized_mapping_values(settings.get("owner_fallbacks", {}), failing_agent))
+        reviewer_candidates.extend(reviewer_candidates_for(config, settings, failing_agent))
         new_reviewer = first_viable_agent(
             config,
             reviewer_candidates,
