@@ -7,12 +7,13 @@ proposal usable by ENG-08 only after its required asset uses remain valid.
 from __future__ import annotations
 
 import uuid
+from datetime import date, datetime, timezone
 from urllib.parse import urlparse
 from typing import Any
 
 from db.repository import insight_repository as repo
 from services.authorization import canonical_json
-from services.authorization.temporal import is_at_or_before
+from services.authorization.temporal import is_at_or_before, parse_timestamp
 from services.publication import PublicationService
 from . import observation_window as ow
 
@@ -91,8 +92,39 @@ def _append_event(conn, binding, kind, body, refs):
                            body=body, source_refs=refs)
 
 
+def _result_hash(item):
+    # 單筆查詢結果排除歸屬與假說，整批事件摘要則包含三者。
+    return canonical_json.payload_hash({
+        key: value for key, value in item.items() if key not in ("tenant_id", "case_id", "hypotheses")
+    })
+
+
 def _read_results(conn, plan, event):
-    rows = repo.observation_results(conn, plan, event["ids"])
+    rows = repo.observation_results(conn, plan, event.get("ids"))
+    zone = ow.source_zone(plan["timezone"])
+    days = ow._boundaries(date.fromisoformat(plan["start"]), date.fromisoformat(plan["end"]), zone)
+    before, start, end = ow.local_cutoffs(days, zone)
+    periods = {"baseline": (before, start), "observation": (start, end)}
+    items = []
+    hashes = set()
+    for row in rows:
+        bounds = periods.get(row["coverage"].get("period"))
+        if not bounds or row["result_hash"] in hashes:
+            raise InsightError("OBSERVATION_LINEAGE_INVALID")
+        # timestamptz 只保留時刻。先驗證，再用寫入時的當地午夜重建摘要（含跳時日）。
+        item = {key: value for key, value in row.items() if key not in ("id", "result_hash")}
+        for key, cutoff in zip(("period_start", "period_end"), bounds):
+            value = row[key]
+            instant = value if isinstance(value, datetime) else parse_timestamp(value)
+            if instant != cutoff.astimezone(timezone.utc):
+                raise InsightError("OBSERVATION_LINEAGE_INVALID")
+            item[key] = cutoff.isoformat()
+        if _result_hash(item) != row["result_hash"]:
+            raise InsightError("OBSERVATION_LINEAGE_INVALID")
+        hashes.add(row["result_hash"])
+        items.append(item)
+    if canonical_json.payload_hash(items) != event.get("digest"):
+        raise InsightError("OBSERVATION_LINEAGE_INVALID")
     return {"plan": plan, "state": "RECORDED", "evaluated_at": event["evaluated_at"], "results": rows}
 
 
@@ -138,7 +170,7 @@ class InsightService:
             digest = canonical_json.payload_hash(items)
             previous = _event(conn, binding, "result")
             if previous:
-                if previous["digest"] != digest:
+                if previous.get("digest") != digest:
                     raise InsightError("OBSERVATION_RESULT_CONFLICT")
                 return _read_results(conn, plan, previous)
             rows = [self.record_observation(conn, **item) for item in items]
@@ -182,7 +214,7 @@ class InsightService:
         return repo.create_insight(conn, tenant_id=tenant_id, insight_id=_id(insight_id), case_id=case_id, query_version=query_version,
             metric_key=metric_key, period_start=period_start, period_end=period_end, numerator=numerator, denominator=denominator,
             coverage=coverage, case_dedupe_version=case_dedupe_version, observed_facts=observed_facts, hypotheses=hypotheses,
-            evidence_refs=evidence_refs, result_hash=canonical_json.payload_hash(result))
+            evidence_refs=evidence_refs, result_hash=_result_hash(result))
 
     def propose_change(self, conn: Any, *, tenant_id: str, case_id: str, work_id: str, insight_id: str | None,
                        evidence_refs: list[dict[str, Any]], hypothesis_refs: list[dict[str, Any]], content_diff: dict[str, Any],
