@@ -110,12 +110,13 @@ def _verify_dispatch_attempts(
         event["attempt_id"] = attempt
         found = conn.execute(
             """
-            SELECT t.request_snapshot->'notification_id'
+            SELECT t.request_snapshot->'notification_id', t.request_snapshot - 'notification_id'
             FROM execution_attempt a
             JOIN execution_task t ON t.tenant_id = a.tenant_id AND t.id = a.task_id
             WHERE a.tenant_id = %s AND a.id = %s AND a.task_id = %s
               AND a.attempt_kind = 'DISPATCH' AND t.operation = %s
               AND t.kind = 'ACTION' AND a.request_hash = t.request_hash
+              AND jsonb_typeof(t.request_snapshot) = 'object'
             """,
             (tenant_id, attempt, task, NOTIFICATION_OPERATION),
         ).fetchone()
@@ -124,7 +125,11 @@ def _verify_dispatch_attempts(
         # 同租戶也須核對持久歸屬：task 快照的 notification_id 必須就是本通知，否則保留待查。
         if _uuid(found[0]) != notification_id:
             raise ValueError("dispatch attempt belongs to another or unknown notification")
-        sources[attempt] = _expected_source(event)
+        expected = _expected_source(event)
+        # 只有 notification_id 的歷史快照沒有其他欄位。其餘快照不得從事件補齊來源。
+        if any(found[1:]) and _expected_source(found[1]) != expected:
+            raise ValueError("dispatch conflicts with task snapshot source")
+        sources[attempt] = expected
         for key in ("task_id", *SOURCE_FIELDS):
             event.pop(key, None)
     # 反向核對：此通知所有已落盤的 DISPATCH 嘗試都必須有 outbox DISPATCH；缺口不得當作尚未發送。
