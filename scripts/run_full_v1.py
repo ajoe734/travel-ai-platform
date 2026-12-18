@@ -139,6 +139,10 @@ def bootstrap(admin, app):
                 with full_v1.store_transaction(client, tenant_id=x["store"], actor_id=actor):
                     if fresh:
                         seed.itinerary(client, x)
+                    link = client.execute("""SELECT 1 FROM case_conversation
+                                             WHERE tenant_id=%(store)s AND case_id=%(case)s
+                                             AND conversation_id=%(conversation)s""", x).fetchone()
+                    require(link is not None, "案件對話關聯不符")
                     work = work_repository.get_work(client, tenant_id=x["store"], work_id=x["work"])
                     require(work is not None and work["case_id"] == x["case"]
                             and work["completion_contract_version"] == "v1"
