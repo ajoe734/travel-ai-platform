@@ -19,7 +19,9 @@ from connectors.base import Connector
 def check():
     from jsonschema.validators import validate
 """
-        self.assertEqual(external_imports(source), {"psycopg", "jsonschema"})
+        tracked = inventory.tracked_modules([Path("connectors/base.py")])
+        self.assertEqual(external_imports(source, Path("services/example.py"), tracked),
+                         {"psycopg", "jsonschema"})
 
     def test_binary_extra_must_be_installed_at_requested_version(self):
         required = pins("psycopg[binary]==3.2.3 # CI")
@@ -110,3 +112,42 @@ class RepositoryInventoryGateTest(unittest.TestCase):
                 result = self.run_inventory()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("直接依賴、快照版本或 SBOM 不一致", result.stderr)
+
+    def track(self, path, content=""):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "add", "--", path], cwd=self.root, check=True)
+
+    def test_tracked_sibling_and_repository_namespace(self):
+        self.track("tests/ui/accessibility_assertions.py")
+        self.track("specs/full_v1/shared/validation.py")
+        self.track("tests/ui/test_page.py", "import accessibility_assertions as checks\n"
+                   "from specs.full_v1.shared.validation import validate\n")
+        result = self.run_inventory()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_other_directory_and_untracked_sibling_do_not_hide_imports(self):
+        self.track("tests/ui/helper.py")
+        (self.source.parent / "untracked.py").touch()
+        self.source.write_text("import helper, untracked\n")
+        result = self.run_inventory()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("['helper', 'untracked']", result.stderr)
+
+    def test_unknown_submodule_in_repository_namespace_is_rejected(self):
+        self.track("specs/full_v1/shared/validation.py")
+        self.source.write_text("import specs.vendor, services.missing\n")
+        result = self.run_inventory()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("['services', 'specs']", result.stderr)
+
+    def test_legacy_test_double_is_scoped_to_its_importer(self):
+        source = "from full_v1.authorization.memory import InMemoryAuthorizationRepository\n"
+        self.track("services/authorization/repository.py", source)
+        self.assertIn("full_v1", self.run_inventory().stderr)
+        self.track("tests/full_v1/authorization/memory.py")
+        result = self.run_inventory()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.source.write_text(source)
+        self.assertIn("full_v1", self.run_inventory().stderr)
