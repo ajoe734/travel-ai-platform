@@ -1,4 +1,4 @@
-# Full V1 互動觀測契約增補 v1
+# Full V1 互動觀測契約增補 v1.1
 
 FV1-INTERACTION-DEV-2 接回母卡 FV1-INTERACTION。基線為 dev 的
 `5be7dcd227cf34331f82fdbd6de5a422b781d347`，含 `b0f89cb`。依
@@ -20,10 +20,13 @@ J-01、11、15 未觀測的互動。這是新增演練，沒有改動原旅程�
 ### 鍵盤與通知
 
 `assert_keyboard_focus` 分別以 `removed=False` 和 `True` 執行。
-開啟前記錄實際觸發鍵所在元件、同一來源區的合理返回點與預定決策入口識別。
+開啟前記錄實際觸發元件 `trigger`、同一來源區的返回點 `fallback`、決策入口 `entry`，
+並從同店同工作的草稿編輯元件獨立讀取 `draft`。四個識別在 `open` 均必填，
+須為非空白且彼此不同的字串。不得由當前焦點反推 `draft`，缺欄的舊樣本一律拒絕。
 開啟後讀取實際焦點、可見性及是否位於決策內。移除觸發元件時再次讀取。
 鍵盤關閉時查元件是否仍存在，隨即驗證焦點回到原元件或預先指定的返回點。
-接著移至草稿，記錄通知抵達前後的焦點。兩次必須相同，不能用關閉時的焦點代替。
+接著以鍵盤移入草稿，在通知事件 `late` 前後分別讀取實際 `focus.target`。兩筆均須
+等於 `open.draft`、焦點可見且位於決策外。關閉後的返回紀錄不能代替移入觀測。
 
 ### 手機決策
 
@@ -57,3 +60,26 @@ J-01、11、15 未觀測的互動。這是新增演練，沒有改動原旅程�
 | 漏欄位或事件、重複回報 | `test_observation_gaps` 與既有旅程測試 | 新增逐項刪除及尾端重複反例，原 63 項保留通過 | 正式收集器尚待 FV1-APP 接入 |
 
 本卡不啟動服務、不接資料庫或外部供應商。Google 設計、瀏覽器與實機驗收仍由母卡追蹤。
+
+### v1.1 草稿焦點驗證（FV1-INTERACTION-DEV-7）
+
+接回 FV1-INTERACTION 的 UI-03／12 鍵盤與通知演練。基線
+`878f50327464ecbc3020eb82cb793f7be19433e9` 上，對 `keyboard(False)`、`keyboard(True)`
+各設 `trace[-3]["target"] = trace[-1]["target"] = "待辦標題"`，再呼叫
+`assert_keyboard_focus(trace, removed=removed)`，兩者均誤收（退出碼 0）。
+保留觸發元件時，兩筆都停在「待決定」也誤收。舊版把首筆焦點直接當成下一筆預期值。
+
+下表對應[草稿回歸](../../tests/full_v1_interaction/test_draft_focus_identity.py)及實作
+`af4269835ca6f812ec8fe06983f79601be17856b`。在 `tests/full_v1_interaction/` 下的兩份
+測試以 `python3 -m pytest -q tests/full_v1_interaction/{test_draft_focus_identity,test_accessibility_assertions}.py`
+執行，74 項通過（退出碼 0）。
+
+| 觸發情境 | 斷言與測試 | 基線 → 修正結果 | 待驗 |
+| --- | --- | --- | --- |
+| 通知前後同錯 | `assert_keyboard_focus`、`test_same_wrong_focus` | 上述誤收 → 兩路徑均在通知前拒絕 | 正式鍵盤移入 |
+| 缺欄、無效識別或冒用返回點 | `_Trace.expect`、`test_missing_draft`、`test_invalid_draft`、`test_draft_cannot_reuse_navigation_target` | 原無獨立識別 → 首筆拒絕 | FV1-APP 收集器的元件來源 |
+| 正確移入、單筆偏離 | `focus`、`test_focus_moves_to_draft_and_stays` | 原僅比對前後 → 自訂草稿識別通過，偏離當筆拒絕 | 瀏覽器與實機通知 |
+
+實作版執行 `python3 -m pytest -q tests/full_v1_interaction` 379 項通過，
+`python3 scripts/validate_repository.py` 通過，退出碼均為 0。文件提交後的同版結果與 PR
+見本卡 handoff。僅驗證離線模擬觀測與倉庫完整性，母卡正式使用者端及實機驗收仍待執行。
