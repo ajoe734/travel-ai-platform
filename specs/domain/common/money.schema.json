@@ -12,7 +12,7 @@
   "$defs": {
     "CurrencyCode": {
       "type": "string",
-      "pattern": "^[A-Z]{3}$",
+      "pattern": "^[A-Z]{3}(?![\\s\\S])",
       "description": "ISO 4217 alphabetic currency code. Precision/decimal places are NOT assumed to be 2; see CurrencyScaleRef."
     },
     "CurrencyScaleRef": {
@@ -23,12 +23,12 @@
     },
     "MinorUnitsAmount": {
       "type": "string",
-      "pattern": "^(0|[1-9][0-9]*)$",
+      "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])",
       "description": "Non-negative integer amount in the currency's minor unit, carried as a decimal string to avoid cross-language integer precision loss for large values (SD authorization-and-approval.md §3.1). No sign, no leading zero, no decimal point."
     },
     "SignedMinorUnitsAmount": {
       "type": "string",
-      "pattern": "^(0|-?[1-9][0-9]*)$",
+      "pattern": "^(0|-?[1-9][0-9]*)(?![\\s\\S])",
       "description": "Same encoding as MinorUnitsAmount but permits a leading '-' for ledger entries that must express direction explicitly in computation (e.g. reconciliation deltas). Domain ledgers still record entry_type rather than relying on sign alone (SD credit-and-refund.md §6.2). Zero has exactly one representation ('0'); '-0' is rejected because it would let two byte-distinct strings claim the same value, breaking canonical-hash determinism (SD authorization-and-approval.md §3.2)."
     },
     "Money": {
@@ -50,7 +50,7 @@
         "denominator": { "type": "integer", "minimum": 1 },
         "decimal_string": {
           "type": "string",
-          "pattern": "^(0|[1-9][0-9]*)\\.[0-9]+$"
+          "pattern": "^(0|[1-9][0-9]*)\\.[0-9]+(?![\\s\\S])"
         }
       },
       "additionalProperties": false,
