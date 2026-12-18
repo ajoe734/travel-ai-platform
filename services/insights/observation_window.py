@@ -4,7 +4,7 @@ from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
 from services.authorization.temporal import parse_timestamp
-from .improvement_metrics import calculate_periods, local_cutoffs
+from .improvement_metrics import calculate_periods, local_cutoffs, source_zone
 
 
 def event_id(binding, kind):
@@ -25,7 +25,7 @@ def _boundaries(start: date, end: date, zone: ZoneInfo) -> tuple[date, date, dat
 
 
 def window(start: date, end: date, timezone: str, minimum_sample: int, source_keys):
-    _boundaries(start, end, ZoneInfo(timezone))
+    _boundaries(start, end, source_zone(timezone, error="INVALID_OBSERVATION_WINDOW"))
     keys = [tuple(key) for key in source_keys]
     if (type(minimum_sample) is not int or minimum_sample < 1
             or not keys or any(kind not in ("case", "order", "work")
@@ -38,7 +38,7 @@ def window(start: date, end: date, timezone: str, minimum_sample: int, source_ke
 
 def phase(plan, now):
     instant = parse_timestamp(now)
-    zone = ZoneInfo(plan["timezone"])
+    zone = source_zone(plan["timezone"], error="INVALID_OBSERVATION_WINDOW")
     for boundary, state in (("start", "SCHEDULED"), ("end", "OBSERVING")):
         if instant < datetime.combine(date.fromisoformat(plan[boundary]), time.min, zone):
             return state
@@ -60,7 +60,7 @@ def observations(plan, sources, now):
     if any(parse_timestamp(s.updated_at) > instant for s in snapshots):
         raise ValueError("FUTURE_SNAPSHOT")
     boundaries = _boundaries(date.fromisoformat(plan["start"]), date.fromisoformat(plan["end"]),
-                             ZoneInfo(plan["timezone"]))
+                             source_zone(plan["timezone"], error="INVALID_OBSERVATION_WINDOW"))
     baseline, observation = calculate_periods(
         snapshots, tenant_id=tenant, store_id=tenant, case_id=plan["case_id"],
         boundaries=boundaries, minimum_sample=plan["minimum_sample"])
