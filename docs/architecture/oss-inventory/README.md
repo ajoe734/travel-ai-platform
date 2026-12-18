@@ -21,7 +21,13 @@ db/migrate.py、db/repository/*、services/publication/service.py → psycopg[bi
 
 `prepare_publications` 另以 tenant 查 channel access。映射鍵不提供租戶授權。三個 mock 分別覆蓋場次、房晚、延遲審核，未取得正式供應商註冊、帳號、同意或營運可用性證據。保留 `business_key`，UNKNOWN 先查核，外部審核中另追蹤。不得將 API 接受當成完成。
 
-用 `git ls-files` 核對 package.json、Node lock、SKILL.md、MCP 設定與 workflows。產品未見 npm 清單、可部署技能包或 MCP 註冊。既有 `tools/development-orchestrator/skills/` 的 candidate-lifecycle、worker-anchor-commit、chairman-operational-review，以及 `adapters/openclaw_drts_mcp.py`、`claude_permission_prompt_mcp.py` 屬工程協作，排除於產品 SBOM。未找到獨立產品 OSS 核准清單。`requirements-validation.txt` 只有註解。盤點腳本以 Git 追蹤的五個 Python 目錄做 AST 檢查，不解析動態載入、JS、原生碼或工具環境。新增 import 名稱與發行套件不同時須人工映射。
+用 `git ls-files` 核對 package.json、Node lock、SKILL.md、MCP 設定與 workflows。產品未見 npm 清單、可部署技能包或 MCP 註冊。既有 `tools/development-orchestrator/skills/` 的 candidate-lifecycle、worker-anchor-commit、chairman-operational-review，以及 `adapters/openclaw_drts_mcp.py`、`claude_permission_prompt_mcp.py` 屬工程協作，排除於產品 SBOM。未找到獨立產品 OSS 核准清單。`requirements-validation.txt` 只有註解。盤點腳本以 Git 追蹤的六個 Python 目錄（db、services、connectors、scripts、tests、specs）做 AST 檢查，不解析動態載入、JS、原生碼或工具環境。新增 import 名稱與發行套件不同時須人工映射。
+
+### 2026-12-18 增量核對
+
+相對上述基線，dev `2615ad40064cda0140ef119f16948577176fae00` 已含 migration 0014。db/repository/full_v1 與契約測試經 specs/full_v1/shared/validation.py 使用 jsonschema。connectors/mocks 的 AccountMock、OperationMock 支援 PaymentMock、MessagingMock、TransportMock、TicketMock 與 SupplierMock 等模擬入口。services/conversations 的 IdentityResolver 處理身分關聯，services/billing 增加 export_json 與 reconcile。這些內部實作沿用下表維護責任，登入供應商、正式金流與渠道授權仍待取證。核對 db/requirements.txt、兩支 CJS 的 require 與 repository-validation.yml，沿用原 Python 快照與 Node 內建模組清單。
+
+腳本以 Git 追蹤的 Python 檔與其父目錄比對完整模組路徑，搜尋 repo 根目錄及匯入檔所在目錄。舊授權測試的單一相容入口另核對 tests 下的實體模組。這是靜態來源判別，不能證明執行期 sys.path 順序、符號存在或套件已安裝。
 
 ## 授權與維護分工
 
