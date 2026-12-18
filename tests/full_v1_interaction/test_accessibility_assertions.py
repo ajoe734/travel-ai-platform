@@ -110,16 +110,21 @@ def test_wrong_mobile(index, change):
 def silent():
     scope = dict(shop="海行", grant="ga", work="改期", call="c1")
 
-    def view(status, actions):
+    def view(status, actions, controls):
         return dict(kind="view", **scope, audio_available=False, status_text=status,
                     transcript="旅客要求從週六改到週日", result_text="週六保留結果待確認",
-                    actions=actions, complete=False)
+                    actions=actions, controls=controls, complete=False)
 
     return [
         dict(kind="open", **scope, audio_available=False),
-        view("通話中", ["接手", "查核保留"]),
+        view("通話中", ["接手", "查核保留"], [
+            dict(id="takeover", label="接手", visible=True, operable=True),
+            dict(id="check_hold", label="查核保留", visible=True, operable=True),
+        ]),
         dict(kind="audio_ended", **scope),
-        view("通話已結束", ["查核保留"]),
+        view("通話已結束", ["查核保留"], [
+            dict(id="check_hold", label="查核保留", visible=True, operable=True),
+        ]),
     ]
 
 
