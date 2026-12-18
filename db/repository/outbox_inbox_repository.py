@@ -8,9 +8,10 @@ db.tenant_transaction(...).
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
-import psycopg
+if TYPE_CHECKING:
+    import psycopg
 from .rows import row_as_dict
 
 _INBOX_COLUMNS = [
@@ -142,3 +143,101 @@ def mark_inbox_processed(conn: psycopg.Connection, *, tenant_id: str, event_id: 
         """,
         (processed_at, tenant_id, event_id),
     )
+
+
+_OUTBOX_COLUMNS = [
+    "tenant_id", "id", "aggregate_type", "aggregate_id", "sequence", "event_type",
+    "schema_version", "causation_id", "correlation_id", "resource_revision",
+    "payload", "occurred_at", "created_at", "published_at", "dispatch_attempts",
+]
+
+
+def append_next_outbox_event(
+    conn: psycopg.Connection,
+    *,
+    tenant_id: str,
+    event_id: str,
+    aggregate_type: str,
+    aggregate_id: str,
+    event_type: str,
+    schema_version: str,
+    payload: dict[str, Any],
+    occurred_at: str,
+    causation_id: str | None = None,
+    correlation_id: str | None = None,
+    resource_revision: int | None = None,
+) -> int:
+    """Append an outbox event with the next sequence for (tenant, aggregate)."""
+    row = conn.execute(
+        """
+        INSERT INTO outbox_event
+            (tenant_id, id, aggregate_type, aggregate_id, sequence, event_type, schema_version,
+             causation_id, correlation_id, resource_revision, payload, occurred_at)
+        SELECT %s, %s, %s, %s, COALESCE(MAX(sequence), 0) + 1, %s, %s, %s, %s, %s, %s, %s
+        FROM outbox_event
+        WHERE tenant_id = %s AND aggregate_type = %s AND aggregate_id = %s
+        RETURNING sequence
+        """,
+        (
+            tenant_id, event_id, aggregate_type, aggregate_id, event_type, schema_version,
+            causation_id, correlation_id, resource_revision, json.dumps(payload, default=str), occurred_at,
+            tenant_id, aggregate_type, aggregate_id,
+        ),
+    ).fetchone()
+    return row[0]
+
+
+def list_outbox_events(
+    conn: psycopg.Connection,
+    *,
+    tenant_id: str,
+    aggregate_type: str | None = None,
+    aggregate_id: str | None = None,
+    unpublished_only: bool = False,
+) -> list[dict[str, Any]]:
+    clauses = ["tenant_id = %s"]
+    params: list[Any] = [tenant_id]
+    if aggregate_type is not None:
+        clauses.append("aggregate_type = %s")
+        params.append(aggregate_type)
+    if aggregate_id is not None:
+        clauses.append("aggregate_id = %s")
+        params.append(aggregate_id)
+    if unpublished_only:
+        clauses.append("published_at IS NULL")
+    rows = conn.execute(
+        f"""
+        SELECT {", ".join(_OUTBOX_COLUMNS)}
+        FROM outbox_event
+        WHERE {" AND ".join(clauses)}
+        ORDER BY created_at, sequence ASC
+        """,
+        params,
+    ).fetchall()
+    return [row_as_dict(_OUTBOX_COLUMNS, row) for row in rows]
+
+
+def list_inbox_events(
+    conn: psycopg.Connection, *, tenant_id: str, producer: str | None = None
+) -> list[dict[str, Any]]:
+    if producer is not None:
+        rows = conn.execute(
+            f"""
+            SELECT {", ".join(_INBOX_COLUMNS)}
+            FROM inbox_event
+            WHERE tenant_id = %s AND producer = %s
+            ORDER BY received_at, id
+            """,
+            (tenant_id, producer),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""
+            SELECT {", ".join(_INBOX_COLUMNS)}
+            FROM inbox_event
+            WHERE tenant_id = %s
+            ORDER BY received_at, id
+            """,
+            (tenant_id,),
+        ).fetchall()
+    return [row_as_dict(_INBOX_COLUMNS, row) for row in rows]

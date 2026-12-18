@@ -1,0 +1,136 @@
+"""FV1-EXECUTION 純規則：呼叫 services.execution.policy 的正式函式（不涉資料庫）。"""
+import pytest
+
+from services.execution import policy
+
+
+def child(i, status, **extra):
+    return {"id": i, "status": status, **extra}
+
+
+def test_all_required_done_completes_but_missing_notification_does_not():
+    ok = [child("book", "DONE"), child("notify", "DONE", required=True)]
+    assert policy.aggregate_children(ok).work_status == "COMPLETED"
+    for pending in ("NEW", "EXECUTING", "FAILED"):
+        agg = policy.aggregate_children([child("book", "DONE"), child("notify", pending)])
+        assert agg.work_status != "COMPLETED" and not agg.can_complete
+    optional = [child("book", "DONE"), child("n", "FAILED", required=False)]
+    assert policy.aggregate_children(optional).work_status == "COMPLETED"
+
+
+def test_partial_is_not_closed_and_waiting_wins_over_partial():
+    mix = policy.aggregate_children([child("A", "DONE"), child("B", "WAITING"), child("C", "FAILED")])
+    assert mix.work_status == "WAITING_EXTERNAL" and mix.waiting_reason == "KNOWN_PENDING"
+    assert mix.waiting_task_ids == ("B",)
+    unknown = policy.aggregate_children([child("A", "DONE"), child("B", "UNKNOWN")])
+    assert unknown.waiting_reason == "RESULT_UNKNOWN"
+    final = policy.aggregate_children([child("A", "DONE"), child("C", "FAILED", reason="rejected")])
+    assert final.work_status == "PARTIAL" and final.completed == ("A",)
+    assert final.incomplete == (("C", "rejected"),)
+
+
+def test_failed_and_cancelled_only_without_done():
+    assert policy.aggregate_children([child("A", "FAILED"), child("B", "FAILED")]).work_status == "FAILED"
+    assert policy.aggregate_children([child("A", "CANCELLED")]).work_status == "CANCELLED"
+
+
+def test_outstanding_obligations_block_completion():
+    done = [child("WEB", "DONE")]
+    pending_notif = [{"id": "n1", "status": "ACCEPTED", "label": "notification:ticket"}]
+    agg_wait = policy.aggregate_children(done, outstanding_obligations=pending_notif)
+    assert agg_wait.work_status == "WAITING_EXTERNAL"
+    assert agg_wait.waiting_reason == "KNOWN_PENDING"
+    assert not agg_wait.can_complete
+
+    unknown_notif = [{"id": "n2", "status": "UNKNOWN", "label": "notification:ticket"}]
+    agg_unk = policy.aggregate_children(done, outstanding_obligations=unknown_notif)
+    assert agg_unk.work_status == "WAITING_EXTERNAL"
+    assert agg_unk.waiting_reason == "RESULT_UNKNOWN"
+
+    failed_notif = [{"id": "n3", "status": "FAILED", "label": "notification:ticket", "reason": "bounce"}]
+    agg_part = policy.aggregate_children(done, outstanding_obligations=failed_notif)
+    assert agg_part.work_status == "PARTIAL"
+    assert not agg_part.can_complete
+
+
+def test_stop_cancels_only_unsent_and_keeps_sent_for_reconcile():
+    tasks = [
+        {"id": "g", "kind": "GROUP", "status": "EXECUTING"},
+        {"id": "a", "kind": "ACTION", "status": "NEW"},
+        {"id": "b", "kind": "ACTION", "status": "READY"},
+        {"id": "c", "kind": "ACTION", "status": "EXECUTING"},
+        {"id": "d", "kind": "ACTION", "status": "UNKNOWN"},
+        {"id": "e", "kind": "ACTION", "status": "DONE"},
+    ]
+    plan = policy.plan_stop(tasks)
+    assert plan.cancel == ("a", "b")
+    assert plan.reconcile == ("c", "d")
+    assert plan.untouched == ("e",)
+    # 已送出者仍未定，Work 不可直接 CANCELLED
+    after = [dict(t, status="CANCELLED") if t["id"] in plan.cancel else t for t in tasks]
+    assert policy.work_status_after_stop(after) == "WAITING_EXTERNAL"
+    only_executing = [
+        {"id": "a", "kind": "ACTION", "status": "CANCELLED"},
+        {"id": "c", "kind": "ACTION", "status": "EXECUTING"},
+    ]
+    assert policy.work_status_after_stop(only_executing) == "WAITING_EXTERNAL"
+    only_unsent = [{"id": "a", "kind": "ACTION", "status": "CANCELLED"}]
+    assert policy.work_status_after_stop(only_unsent) == "CANCELLED"
+
+
+@pytest.mark.parametrize(("status", "step"), [
+    ("UNKNOWN", "RECONCILE"), ("WAITING", "RECONCILE"), ("EXECUTING", "RECONCILE"),
+    ("NEW", "DISPATCH"), ("READY", "DISPATCH"), ("DONE", "NONE"), ("FAILED", "NONE"),
+])
+def test_unknown_and_pending_never_redispatch(status, step):
+    assert policy.next_step(status) == step
+
+
+def test_duplicate_stale_and_out_of_order_events():
+    f = policy.classify_event
+    assert f("WAITING", event_outcome="SUCCEEDED", event_sequence=5, last_sequence=4) == "APPLY"
+    assert f("WAITING", event_outcome="SUCCEEDED", event_sequence=4, last_sequence=4) == "STALE"
+    assert f("WAITING", event_outcome="PENDING", event_sequence=3, last_sequence=4) == "STALE"
+    assert f("DONE", event_outcome="PENDING", event_sequence=None, last_sequence=None) == "STALE"
+    assert f("DONE", event_outcome="SUCCEEDED", event_sequence=9, last_sequence=4) == "STALE"
+    assert f("DONE", event_outcome="FAILED", event_sequence=9, last_sequence=4) == "CONTRADICTION"
+
+
+BASE = dict(
+    task_status="NEW", schedule_state="SCHEDULED", authorization_valid=True,
+    approval_hash_matches=True, source_revision_current=True, owner_revision_matches=True,
+)
+
+
+@pytest.mark.parametrize(("override", "action", "reasons"), [
+    ({}, "DISPATCH", ()),
+    ({"authorization_valid": False}, "BLOCK", ("AUTHORIZATION_INVALID",)),
+    ({"approval_hash_matches": False}, "BLOCK", ("APPROVAL_CONTENT_CHANGED",)),
+    ({"owner_revision_matches": False}, "BLOCK", ("OWNER_REVISION_STALE",)),
+    ({"source_revision_current": False}, "REASSESS", ("SOURCE_VERSION_CHANGED",)),
+    ({"capability_available": False}, "BLOCK", ("CAPABILITY_UNAVAILABLE",)),
+    ({"task_status": "UNKNOWN", "authorization_valid": False, "capability_available": False}, "RECONCILE", ()),
+    ({"schedule_state": "SENT"}, "RECONCILE", ()),
+    ({"task_status": "DONE"}, "NONE", ()),
+])
+def test_schedule_revalidates_authorization_and_versions(override, action, reasons):
+    decision = policy.revalidate_schedule(**{**BASE, **override})
+    assert (decision.action, decision.reasons) == (action, reasons)
+
+
+def test_return_keeps_human_work_and_reports_conflicts():
+    at_takeover = {"price": 100, "note": "a", "title": "t"}
+    human = {"price": 120, "note": "a", "title": "t"}
+    plan = policy.plan_return_to_ai(
+        at_takeover=at_takeover, human_current=human, ai_proposal={"price": 100, "note": "b"},
+    )
+    assert plan.merged == {"price": 120, "note": "b", "title": "t"}
+    assert plan.conflicts == ("price",)
+    assert plan.reread_required
+    untouched = policy.plan_return_to_ai(at_takeover=at_takeover, human_current=at_takeover, ai_proposal={"price": 90})
+    assert untouched.merged["price"] == 90 and not untouched.reread_required and not untouched.conflicts
+
+
+def test_stale_ai_reply_rejected_after_takeover():
+    assert policy.may_emit_reply(case_owner_revision=3, request_owner_revision=3)
+    assert not policy.may_emit_reply(case_owner_revision=4, request_owner_revision=3)

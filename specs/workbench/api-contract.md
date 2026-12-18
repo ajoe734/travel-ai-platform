@@ -18,15 +18,15 @@
 | `POST /v1/workbench/works/{id}/request-decision` | `request_decision(tenant_id, work_id, now, expires_at)` | `{tenant_id, expires_at}` | `{work, decision}`（`status=WAITING_DECISION`） | `MISSING_REQUIRED_INPUT`、`WORK_PHASE_MISMATCH` |
 | `POST /v1/workbench/decisions/{id}/submit` | `submit_decision(tenant_id, decision_id, now, selected_option_id, if_match_revision, if_match_payload_hash)` | `{tenant_id, selected_option_id, if_match_revision, if_match_payload_hash}` | Work（`approve`→`RUNNING` 並建立 `ExecutionTask`；`defer`→`CANCELLED`） | `DECISION_NOT_PENDING`、`AUTHORIZATION_STALE`（revision／hash 不符）、`DECISION_OPTION_UNKNOWN`、`WORK_PHASE_MISMATCH` |
 
-## 不是商家端點
+## 不是商家端點（統一耐久執行與人機交接）
 
-以下方法只給 worker／測試呼叫，不應出現在任何商家可觸發的 UI 動作或 HTTP 路由上（backlog ENG-06 驗收：
-正常工作不用商家逐步按執行按鈕）：
+以下方法只給 worker／排程器／內部協作流程呼叫，不應出現在任何商家可觸發的執行按鈕上（backlog ENG-06 驗收：正常工作不用商家逐步按執行按鈕）。原記憶體簡化 tick `advance_execution()` 已於 FV1-EXECUTION 移除，改由 `services/execution/worker.py::ExecutionWorker` 統一處理：
 
-- `advance_execution(tenant_id, work_id, now)`：一次 worker tick；對每個尚未終態的 `ExecutionTask` 呼叫
-  connector 的 `submit_publication`／`reconcile`，並重新彙整 Work 的彙總狀態。
-- `simulate_channel_review_result(tenant_id, work_id, channel, outcome)`：對應 UX 2.1「示範情境切換」的
-  渠道審核完成，正式環境應由 webhook 或排程 `reconcile()` 觸發，不是一個商家可按的按鈕。
+- `run_worker_tick(tenant_id, work_id, now, holder=..., lease_seconds=...)`：委派 `ExecutionWorker.tick_work()` 以短交易 + lease/fence + outbox + FV1-AUTH 重查執行派送與唯讀查核，並透過 `services/execution/engine.py::aggregate_work` 彙整 Work 與 completion evidence。
+- `stop_work(tenant_id, work_id, reason=..., now=...)`：停止只取消尚未送出（`NEW/VALIDATING/READY`）的任務，已送出任務保留待查核。
+- `take_over`／`return_to_ai`／`assert_ai_reply_allowed`：原子接手同時取得回覆與操作權（`owner_revision`），交還先於交易外重讀來源而不覆蓋人工成果。
+- `process_inbound_event`／`check_overdue_deadlines`：透過 `inbox_event` 去重／隔離衝突、序列排序與逾期升級。
+- `simulate_channel_review_result(tenant_id, work_id, channel, outcome)`：對應 UX 2.1「示範情境切換」的渠道審核完成，正式環境應由 webhook 或排程 `reconcile()` 觸發，不是一個商家可按的按鈕。
 
 ## 前端呼叫慣例
 
