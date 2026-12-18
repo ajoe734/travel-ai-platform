@@ -18,6 +18,7 @@ from typing import Any
 
 from services.delivery.notification_state import NotificationState, project_notification
 from services.delivery.resend_policy import ResendDecision, _decide_resend
+from services.delivery.result_snapshot import original_result, snapshot_from
 
 OUTBOX_AGGREGATE = "notification"
 OUTBOX_SCHEMA = "v1"
@@ -98,6 +99,7 @@ def _verify_dispatch_attempts(
     """核對 DISPATCH 與已落盤嘗試；回傳 attempt_id -> 預期回執來源。"""
     seen: set[str] = set()
     sources: dict[str, tuple[str, str, str]] = {}
+    original = None
     for event in events:
         if event["event_type"] != "DISPATCH":
             continue
@@ -126,9 +128,15 @@ def _verify_dispatch_attempts(
         if _uuid(found[0]) != notification_id:
             raise ValueError("dispatch attempt belongs to another or unknown notification")
         expected = _expected_source(event)
-        # 只有 notification_id 的歷史快照沒有其他欄位。其餘快照不得從事件補齊來源。
-        if any(found[1:]) and _expected_source(found[1]) != expected:
-            raise ValueError("dispatch conflicts with task snapshot source")
+        # 僅識別的歷史快照可略過。其餘快照不能從事件補齊來源或原結果。
+        if any(found[1:]):
+            snapshot = found[1]
+            if _expected_source(snapshot) != expected:
+                raise ValueError("dispatch conflicts with task snapshot source")
+            if original is None:
+                original = original_result(events)
+            if snapshot_from(snapshot) != original:
+                raise ValueError("dispatch conflicts with task snapshot result")
         sources[attempt] = expected
         for key in ("task_id", *SOURCE_FIELDS):
             event.pop(key, None)

@@ -97,3 +97,16 @@ GRANTED、ACTIVE，且資料庫 clock_timestamp() 嚴格早於兩者期限。
 與[輸入測試](../../../tests/full_v1/delivery/test_notification_events.py)。
 渠道、交易及回執內容為合成資料。未發送通知、未驗真實供應商或部署。
 同版獨審、hosted CI 與合併由候選流程記錄。
+
+## FV1-DELIVERY-DEV-13 原結果驗證
+
+基線 dev `8426145662a98083483243e439989342235811b1`。事件仍為 v1。
+[共用驗證](../../../services/delivery/result_snapshot.py) 取代本模組原有的 `_result`。
+`append_notification_result` 以 `result_snapshot` 驗證輸入，`append_notification_dispatch`
+以 `snapshot_from` 提取任務的四個原結果欄位。兩入口讀取非空串流時，`original_result`
+核對唯一且位於首筆的 RESULT 及其型別。保留 `_original` 的 JSONB 全內容比對與重試事件 ID。
+
+交易、憑證、收件人及渠道均為非空白文字，保留原文。required 只接受布林值。
+NOTICE 不含提醒欄位，REMINDER 的 slot 為非空白文字，revision 限 1 至 2147483647 的整數。
+兩種路由都不得多欄或缺欄。寫入端不能建立僅識別快照的派送。
+歷史例外及 PostgreSQL 驗收見[回執重播](receipt_replay.md#fv1-delivery-dev-13-原交易與憑證快照)。

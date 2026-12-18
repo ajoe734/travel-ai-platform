@@ -222,3 +222,39 @@ repository 還原矛盾事件。回執為合成資料，FAILED 對照另寫入�
 `python3 -m pytest tests/db/full_v1_delivery -q --disable-warnings` 因未設隔離連線 118 略過，皆退出 0。
 交審版僅再更新本契約，`python3 scripts/validate_repository.py` 與 `git diff --check 09de725` 退出 0。
 最終候選與同版 CI 見本卡 PR 及 handoff。未向外部渠道發送、未部署或代驗母卡。
+
+## FV1-DELIVERY-DEV-13 原交易與憑證快照
+
+基線 dev `8426145662a98083483243e439989342235811b1`。依 migration 0002、0005，
+`_verify_dispatch_attempts` 沿用同租戶、ACTION、DISPATCH、相符 request_hash 與
+notification_id 的查詢。每次派送都要驗證來源。若任務 jsonb 除 notification_id
+還含任何欄位，就須有完整來源和[原結果](notification_events.md#fv1-delivery-dev-13-原結果驗證)。
+重播以 `original_result` 讀取首筆唯一 RESULT，再以 `snapshot_from` 核對各任務。
+兩邊先驗型別才比較，避免把 true 或 1.0 當作提醒版本 1。交易、憑證、必要性或路由
+任一矛盾、缺欄或型別錯誤都在讀 inbox 前拋出 ValueError，留待查核，不回傳送達或補送目標。
+只有 notification_id 的歷史任務仍依原規則重播，不推定缺失欄位。
+
+### 修復與驗證證據
+
+`tests/db/full_v1_delivery/test_result_snapshot_replay.py` 採正式 repository 與
+`replay_notification`，僅使用合成資料。兩次 hosted PostgreSQL 16 均執行 `pytest tests/db -v`。
+
+- [只加最小重現](https://github.com/ajoe734/travel-ai-platform/actions/runs/50216048927/job/154871910079)
+  `834059c5e4611163df40473c0dbc8921448a892a` 退出 1，14 失敗、686 通過、0 略過。
+  同一通知與來源，任務 voucher-B@v1 對 RESULT voucher-1@v1，渠道有效且已同意。
+- [修正版](https://github.com/ajoe734/travel-ai-platform/actions/runs/50216463067/job/154873278836)
+  `38ff3093c274749db85ce45ff1bcfbafb49faf9f` 退出 0，721 通過、0 略過，含通知 153 項及本檔 35 項。
+
+| 觸發情境 | 舊版實測 | 修正版實測 |
+| --- | --- | --- |
+| test_conflicting_result 逐一改憑證、交易、必要性、收件人、渠道、用途、種類 | 7 例 DELIVERED 且 requirement_met=True，7 例 FAILED 產生 RESEND_NOTIFICATION 及原交易憑證目標 | 14 例重連後唯讀重播兩次均拒絕，八表筆數不變 |
+| 缺單欄或僅有來源、錯誤型別、提醒時段或版本不同、RESULT 版本為布林或浮點數 | 舊版未跑此組 | 16 例同樣拒絕，不補欄 |
+| 完整與僅識別任務、通知及提醒、送達後晚到 UNKNOWN 和 ACCEPTED、合法失敗 | 舊版未跑此組 | 5 例維持必要送達或回傳正確的原交易、憑證及失敗嘗試，唯讀重播兩次八表筆數不變 |
+| 既有來源矛盾、未關聯回執、必要通知、派送寫入及提醒改期 | 既有通知 118 項通過 | 118 項仍通過 |
+
+修正版本機 `python3 -m pytest tests/full_v1/delivery -q` 65 通過，
+`python3 -m pytest tests --ignore=tests/db -q` 2,365 通過，
+`python3 -m pytest tests/db/full_v1_delivery -q --disable-warnings` 因無隔離連線 153 略過，
+均退出 0。交審版僅再補契約與證據，完整 SHA、同版 CI 及獨審見本卡 PR 與 handoff。
+原卡 FV1-DELIVERY 於 `services/fulfillment/service.py::send_notification` 接回。
+未執行真實通知、交易、部署或母卡外部驗收。

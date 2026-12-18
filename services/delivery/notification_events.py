@@ -15,6 +15,7 @@ from services.delivery.receipt_replay import (
     _expected_source, _outbox_events, _uuid, replay_notification,
 )
 from services.delivery.reminder_events import STREAM as REMINDER
+from services.delivery.result_snapshot import original_result, result_snapshot, snapshot_from
 
 
 def _identity(value):
@@ -22,26 +23,6 @@ def _identity(value):
     if not identity:
         raise ValueError("invalid UUID")
     return identity
-
-
-def _result(transaction_id, voucher_ref, required, route):
-    if type(required) is not bool or not isinstance(route, dict):
-        raise ValueError("invalid delivery policy or route")
-    fields = {"subject_id", "channel_id", "purpose", "kind"}
-    if route.get("kind") == "REMINDER":
-        fields.update(("slot", "revision"))
-        _text(route.get("slot"))
-        revision = route.get("revision")
-        if type(revision) is not int or not 1 <= revision <= 2147483647:
-            raise ValueError("invalid reminder revision")
-    elif route.get("kind") != "NOTICE":
-        raise ValueError("invalid route kind")
-    if set(route) != fields or route.get("purpose") not in ("SERVICE", "MARKETING"):
-        raise ValueError("invalid route")
-    _text(route["subject_id"])
-    _text(route["channel_id"])
-    return dict(transaction_id=_text(transaction_id), voucher_ref=_text(voucher_ref),
-                required=required, route=route.copy())
 
 
 def _stream(conn, tenant, notification):
@@ -57,9 +38,8 @@ def _stream(conn, tenant, notification):
     # 空串流也要序列化，等鎖後才取得新快照。
     _lock(conn, tenant, OUTBOX_AGGREGATE, notification)
     events = _outbox_events(conn, tenant, notification)
-    if events and (events[0]["event_type"] != "RESULT"
-                   or any(e["event_type"] != "DISPATCH" for e in events[1:])):
-        raise ValueError("invalid notification history")
+    if events:
+        original_result(events)
     return events
 
 
@@ -91,7 +71,7 @@ def append_notification_result(
 ) -> str:
     """原交易權威服務傳入已核實的不可變憑證版本與收件路由。"""
     notification = _identity(notification_id)
-    body = _result(transaction_id, voucher_ref, required, route)
+    body = result_snapshot(transaction_id, voucher_ref, required, route)
     events = _stream(conn, tenant_id, notification)
     if events:
         return _original(conn, tenant_id, notification, 1, body)
@@ -117,8 +97,7 @@ def append_notification_dispatch(
     if not row or not isinstance(row[0], dict) or _uuid(row[0].get("notification_id")) != notification:
         raise ValueError("notification attempt mismatch")
     snapshot = row[0]
-    result = _result(snapshot.get("transaction_id"), snapshot.get("voucher_ref"),
-                     snapshot.get("required"), snapshot.get("route"))
+    result = snapshot_from(snapshot)
     _original(conn, tenant_id, notification, 1, result)
     source = {key: _text(snapshot.get(key)) for key in SOURCE_FIELDS}
     expected = _expected_source(source)
