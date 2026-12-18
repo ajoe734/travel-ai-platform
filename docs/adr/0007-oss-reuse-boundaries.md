@@ -22,3 +22,12 @@
 本次修訂文件，不新增 runtime、資料庫 migration 或正式供應商連接，也不刪既有程式與原始附件。Google 工具仍按完整文字規格設計業務介面，無須讓商家管理 OSS 或重建商品資料。
 
 文件檢查應確認引用、需求與狀態一致；實際採用另附精確元件、授權、成本、測試及退出證據。設計覆蓋、模擬、資料庫、供應商測試與正式使用各自記錄，既有驗收不得因完成選型而改列通過。
+
+
+## 追加決策（2026-12-18）：DRTS 語音與 RAGFlow
+
+完整盤點見 [ADR 0008](0008-drts-voice-and-ragflow-adoption.md) 與 [17 跨專案重用／進度複核](../architecture/travel-ai-operating-heart/17-cross-project-reuse-and-progress-audit.md)。
+
+- Voice transport/runtime 優先重用 DRTS voice-media-worker／native voice／PBX／handoff／recording 架構與可抽取程式；Travel 只提供自己的 domain tool adapter。DRTS 的完整語音 E2E 尚有失敗與 ARI loopback 限制，不能宣稱已 production-ready。
+- 店家知識檢索優先整合 RAGFlow；不自行開發完整 RAG pipeline。Travel 保留租戶、來源、渠道、用途、有效期與授權；RAGFlow 只回 evidence。
+- 文字與原生語音使用同一 knowledge.search tool 與同一 LLM session；不另起第二個客服 Agent。
