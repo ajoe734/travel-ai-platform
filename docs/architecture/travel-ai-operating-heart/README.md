@@ -36,3 +36,6 @@
 - [契約對照](09-contracts-and-event-catalog.md)、[完整驗收要求](10-roadmap-and-acceptance.md)、[代表情境](11-end-to-end-reference-scenarios.md)
 
 前一輪交付詳細系統設計與模擬原型；本輪新增供Google工具設計的文字規格。Google產出、設計審查及正式API、資料庫、電話、OTA、支付或生產環境均須有各自證據；實際驗證依交付紀錄。
+
+- [跨專案重用與完整進度複核](17-cross-project-reuse-and-progress-audit.md)：DRTS 語音 runtime 重用、RAGFlow、Travel／DRTS 實際進度及後續工作。
+- [ADR 0008](../../adr/0008-drts-voice-and-ragflow-adoption.md)：正式記錄 DRTS 語音與成熟 RAG 引擎的採用方向。
