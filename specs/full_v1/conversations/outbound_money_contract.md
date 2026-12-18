@@ -35,3 +35,17 @@ B 為修正 `a9947c0b5f221812ccc3df12a1bb4653b936d951`。以下測試路徑相�
 
 待納入 `tests/full_v1/conversations/test_outbound.py` 後，將混入私有欄位的案例改驗拒絕，
 以合法三欄資料保留原雙語與擬稿比對，重跑渠道全套及靜態檢查再交 Antigravity2 獨審。
+
+### 舊案例拆分前核對
+
+在已推送的 `4239368dfa408db43d553e8c17ab1ed99bd589c4` 使用 pytest 9.2.0 重跑。
+`git diff HEAD 4683126475fefa114519662201d1a27ad571955c -- tests/full_v1/conversations/test_outbound.py`
+無差異，最新檢查的 dev 也有同一斷言。第 4 項改用 `--tb=line` 仍為 352 通過、
+僅第 45 行失敗（退出 1）。第 5 項通過 12 原檔、738 本機連結與 5 段 JavaScript（退出 0）。
+`python -m pytest -q tests/full_v1/conversations/test_outbound{_money_contract,_revocation,}.py -k 'money_contract or revocation or unverified_complaint_without_order'`
+在 Bash 下 21 通過、37 未選（退出 0）。
+
+另以 `python -` 在記憶體用 `runpy.run_path` 載入 `test_outbound.py`，每個語系各從
+`reply.__wrapped__()` 取得新參數，直接呼叫正式 `prepare_reply`。原始 TERMS 無稿與同語稿均回傳對應
+ZH 或 EN，異語稿回 None。再依舊案例第 41 至 44 行混入全部六個私有欄位，無稿與同語稿均回 None。
+兩語各五項斷言通過（退出 0）。這項探查確認拆分邊界，舊測試仍待納入範圍及修改。
