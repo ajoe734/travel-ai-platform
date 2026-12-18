@@ -27,6 +27,13 @@ def assert_keyboard_focus(events: Events, *, removed: bool) -> None:
     t.end()
 
 
+def _check_control_flags(t, view):
+    # 巢狀容器的相等比較會將 1 視為 True，觀測必須是布林值。
+    for control in view["controls"]:
+        for field in ("visible", "operable"):
+            t.check(control[field] is True, f"view.controls.{control['id']}.{field} 須為 true")
+
+
 def assert_mobile_decision(events: Events, *, expired: bool = True) -> None:
     """手機檢閱交通調價，授權有效或到期後切店，舊請求晚到。"""
     t = _Trace("UI-12", events)
@@ -43,10 +50,7 @@ def assert_mobile_decision(events: Events, *, expired: bool = True) -> None:
                         dict(id="requote_traveler", label="改用新價並重新詢問旅客", visible=True, operable=True),
                         dict(id="request_details", label="退回補充", visible=True, operable=True),
                     ])
-    # 巢狀容器的相等比較會將 1 視為 True，觀測必須是布林值。
-    for control in view["controls"]:
-        for field in ("visible", "operable"):
-            t.check(control[field] is True, f"view.controls.{control['id']}.{field} 須為 true")
+    _check_control_flags(t, view)
     stale = t.expect("refresh", "request", **scope)["request"]
     t.check(stale != request, "刷新重用請求")
 
@@ -72,12 +76,18 @@ def assert_without_audio(events: Events) -> None:
     opened = t.expect("open", "shop", "grant", "work", "call", audio_available=False)
     scope = {key: opened[key] for key in ("shop", "grant", "work", "call")}
 
-    def view(status, actions):
-        t.expect("view", **scope, audio_available=False, status_text=status,
-                 transcript="旅客要求從週六改到週日", result_text="週六保留結果待確認",
-                 actions=actions, complete=False)
+    def view(status, bindings):
+        observed = t.expect(
+            "view", **scope, audio_available=False, status_text=status,
+            transcript="旅客要求從週六改到週日", result_text="週六保留結果待確認",
+            actions=[label for _, label in bindings], complete=False,
+            controls=[dict(id=action, label=label, visible=True, operable=True)
+                      for action, label in bindings],
+        )
+        _check_control_flags(t, observed)
 
-    view("通話中", ["接手", "查核保留"])
+    hold = ("check_hold", "查核保留")
+    view("通話中", [("takeover", "接手"), hold])
     t.expect("audio_ended", **scope)
-    view("通話已結束", ["查核保留"])
+    view("通話已結束", [hold])
     t.end()
