@@ -158,6 +158,13 @@ def _validate_external_reference(reference: str, status: str) -> None:
         raise ValueError(f"{status} external_reference must be a nonblank string (SD §3)")
 
 
+def _validate_evidence_refs(refs: tuple[str, ...], status: str) -> None:
+    if not isinstance(refs, tuple):
+        raise ValueError(f"{status} evidence_refs must be a tuple (SD §3)")
+    if any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+        raise ValueError(f"{status} evidence_refs must be nonblank strings (SD §3)")
+
+
 @dataclass(frozen=True)
 class Succeeded:
     external_reference: str
@@ -170,10 +177,9 @@ class Succeeded:
     def __post_init__(self) -> None:
         _validate_status(self.status, "SUCCEEDED")
         _validate_external_reference(self.external_reference, "SUCCEEDED")
-        if not isinstance(self.evidence_refs, tuple) or not self.evidence_refs:
+        _validate_evidence_refs(self.evidence_refs, "SUCCEEDED")
+        if not self.evidence_refs:
             raise ValueError("SUCCEEDED requires a nonempty tuple of evidence_refs (SD §3)")
-        if any(not isinstance(ref, str) or not ref.strip() for ref in self.evidence_refs):
-            raise ValueError("SUCCEEDED evidence_refs must be nonblank strings (SD §3)")
 
 
 def _validate_reconciliation_token(token: str) -> None:
@@ -201,6 +207,7 @@ class Pending:
         _validate_reconciliation_token(self.reconciliation_token)
         _validate_external_reference(self.external_reference, "PENDING")
         _validate_operation_reason(self.pending_reason, "pending_reason")
+        _validate_evidence_refs(self.evidence_refs, "PENDING")
 
 
 @dataclass(frozen=True)
@@ -245,6 +252,7 @@ class Failed:
             not isinstance(self.compensation_ref, str) or not self.compensation_ref.strip()
         ):
             raise ValueError("REVERSED compensation_ref must be a nonblank string (SD §3)")
+        _validate_evidence_refs(self.evidence_refs, "FAILED")
 
 
 OperationResult = Union[Succeeded, Pending, Unknown, Failed]

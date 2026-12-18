@@ -134,6 +134,7 @@ class PendingVersusUnknownTest(unittest.TestCase):
         # caller-visible reference may be absent even though the backend
         # already created one (see the response-lost test below).
         self.assertIsNotNone(pending.external_reference)
+        self.assertEqual(pending.evidence_refs, (f"ota-mock:submission:{pending.external_reference}",))
         token = _reconciliation_token(fixtures.TENANT_ID, pending_key)
         self.assertEqual(pending.reconciliation_token, token)
         with patch.object(ota._store, "record_dispatch", wraps=ota._store.record_dispatch) as dispatch:
@@ -171,7 +172,8 @@ class ReconciliationClosureTest(unittest.TestCase):
         result = ota.reconcile(fixtures.TENANT_ID, business_key, token, fixtures.FIXED_NOW)
 
         self.assertIsInstance(result, Failed)
-        self.assertTrue(result.evidence_refs)
+        reference = ota._backend[(fixtures.TENANT_ID, business_key)].external_reference
+        self.assertEqual(result.evidence_refs, (f"ota-mock:review-evidence:{reference}",))
         self.assertEqual(result.side_effect_disposition, SideEffectDisposition.NOT_APPLIED)
         stored = ota._store.get(fixtures.TENANT_ID, "mock-ota-account", "sandbox", "publication.update", business_key)
         self.assertIsInstance(stored.result, Failed)
