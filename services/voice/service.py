@@ -267,10 +267,13 @@ class VoiceService:
         if not self._lock_playback(conn, tenant_id, session_id, demand_revision,
                                    completing=event == "COMPLETED"):
             return None
+        resumes = voice_repository.resume_count(
+            conn, tenant_id=tenant_id, session_id=session_id,
+        ) if event in {"STARTED", "WAITING"} else None
         return apply_progress(
             conn, tenant_id=tenant_id, session_id=session_id, demand_revision=demand_revision,
             query_id=query_id, event=event, now=self._clock(), audio_available=audio_available,
-            enqueue=lambda: self._enqueue_locked(conn, tenant_id, session_id, demand_revision),
+            resume_count=resumes, enqueue=lambda: self._enqueue_locked(conn, tenant_id, session_id, demand_revision),
         )
 
     def set_playback_status(self, conn: Any, *, tenant_id: str, playback_id: str, status: str) -> None:
