@@ -61,9 +61,33 @@ class Source:
     promotion: bool = False
 
 
+_SOURCE_STATUSES = ("ok", "partial", "failed", "disconnected")
+
+
 def _require_text(*values):
     if any(not isinstance(v, str) or not v.strip() for v in values):
         raise ValueError("missing identity or source metadata")
+
+
+def _snapshot_index(entries, ref_key):
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("expected source snapshots")
+    index = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid source snapshot")
+        ref, version, status = entry.get(ref_key), entry.get("version"), entry.get("status")
+        _require_text(ref, version)
+        if ref in index or status not in _SOURCE_STATUSES:
+            raise ValueError("duplicate source or invalid status")
+        index[ref] = (version, status)
+    return index
+
+
+def validate_source_binding(observed_facts, evidence_refs):
+    """每筆量測只涵蓋一種來源類別。按原始識別比對，不改寫雜湊輸入。"""
+    if _snapshot_index(observed_facts, "source_ref") != _snapshot_index(evidence_refs, "ref"):
+        raise ValueError("inconsistent source snapshots")
 
 
 def _validate(row):
@@ -224,8 +248,7 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
             continue
         _require_text(source.ref, source.version, source.timezone)
         parse_timestamp(source.updated_at)
-        if source.kind not in ("order", "work", "case") or source.status not in (
-                "ok", "partial", "failed", "disconnected"):
+        if source.kind not in ("order", "work", "case") or source.status not in _SOURCE_STATUSES:
             raise ValueError("unknown source kind or status")
         if type(source.promotion) is not bool:
             raise ValueError("explicit promotion flag required")
