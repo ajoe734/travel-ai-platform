@@ -148,6 +148,11 @@ class CapabilityDescriptor:
         )
 
 
+def _validate_status(status: str, expected: str) -> None:
+    if not isinstance(status, str) or status != expected:
+        raise ValueError(f"{expected} status must be {expected} (SD §3)")
+
+
 def _validate_external_reference(reference: str, status: str) -> None:
     if not isinstance(reference, str) or not reference.strip():
         raise ValueError(f"{status} external_reference must be a nonblank string (SD §3)")
@@ -163,8 +168,7 @@ class Succeeded:
     status: Literal["SUCCEEDED"] = "SUCCEEDED"
 
     def __post_init__(self) -> None:
-        if not isinstance(self.status, str) or self.status != "SUCCEEDED":
-            raise ValueError("Succeeded status must be SUCCEEDED (SD §3)")
+        _validate_status(self.status, "SUCCEEDED")
         _validate_external_reference(self.external_reference, "SUCCEEDED")
         if not isinstance(self.evidence_refs, tuple) or not self.evidence_refs:
             raise ValueError("SUCCEEDED requires a nonempty tuple of evidence_refs (SD §3)")
@@ -188,6 +192,7 @@ class Pending:
     status: Literal["PENDING"] = "PENDING"
 
     def __post_init__(self) -> None:
+        _validate_status(self.status, "PENDING")
         _validate_reconciliation_token(self.reconciliation_token)
         _validate_external_reference(self.external_reference, "PENDING")
 
@@ -202,6 +207,7 @@ class Unknown:
     status: Literal["UNKNOWN"] = "UNKNOWN"
 
     def __post_init__(self) -> None:
+        _validate_status(self.status, "UNKNOWN")
         _validate_reconciliation_token(self.reconciliation_token)
         if self.external_reference is not None:
             _validate_external_reference(self.external_reference, "UNKNOWN")
@@ -219,6 +225,7 @@ class Failed:
     status: Literal["FAILED"] = "FAILED"
 
     def __post_init__(self) -> None:
+        _validate_status(self.status, "FAILED")
         if self.side_effect_disposition is SideEffectDisposition.REVERSED and not self.compensation_ref:
             raise ValueError(
                 "REVERSED must carry compensation_ref: a verified compensation, not just the "
