@@ -103,9 +103,10 @@ class PendingVersusUnknownTest(unittest.TestCase):
     def test_normal_submission_is_pending_lost_response_is_unknown(self) -> None:
         ota = OtaDelayedPublicationMock()
 
+        pending_key = "publication.update:offer-pending-01"
         pending = ota.submit_publication(
             fixtures.TENANT_ID,
-            "publication.update:offer-pending-01",
+            pending_key,
             fixtures.OTA_CHANNEL_ACCEPTING,
             fixtures.OTA_SERVICE_VERSION,
             fixtures.FIXED_NOW,
@@ -123,14 +124,22 @@ class PendingVersusUnknownTest(unittest.TestCase):
         self.assertIsInstance(unknown, Unknown)
         self.assertNotIsInstance(pending, Unknown)
         self.assertNotIsInstance(unknown, Pending)
-        self.assertTrue(hasattr(pending, "pending_reason"))
+        self.assertEqual(pending.status, "PENDING")
+        self.assertEqual(pending.pending_reason, "WAITING_CHANNEL_REVIEW")
         self.assertFalse(hasattr(unknown, "pending_reason"))
-        self.assertTrue(hasattr(unknown, "reason_code"))
+        self.assertEqual(unknown.status, "UNKNOWN")
+        self.assertEqual(unknown.reason_code, "RESPONSE_LOST")
         self.assertFalse(hasattr(pending, "reason_code"))
         # PENDING always carries an external_reference already; UNKNOWN's
         # caller-visible reference may be absent even though the backend
         # already created one (see the response-lost test below).
         self.assertIsNotNone(pending.external_reference)
+        token = _reconciliation_token(fixtures.TENANT_ID, pending_key)
+        self.assertEqual(pending.reconciliation_token, token)
+        with patch.object(ota._store, "record_dispatch", wraps=ota._store.record_dispatch) as dispatch:
+            waiting = ota.reconcile(fixtures.TENANT_ID, pending_key, token, fixtures.FIXED_NOW)
+        dispatch.assert_not_called()
+        self.assertEqual(waiting, pending)
 
 
 # ENG-04 acceptance: "查核回 SUCCEEDED 或 FAILED 均有收尾"
@@ -185,6 +194,7 @@ class ReconciliationClosureTest(unittest.TestCase):
         dispatch.assert_not_called()
 
         self.assertIsInstance(result, Unknown)
+        self.assertEqual(result.status, "UNKNOWN")
         self.assertEqual(result.reason_code, "NOT_FOUND_RETRY")
         self.assertEqual(result.dispatch_evidence_ref, f"ota-mock:lookup-miss:{token}")
         self.assertEqual(result.reconciliation_token, token)
@@ -274,6 +284,7 @@ class ResponseLostThenReconcileSameResourceTest(unittest.TestCase):
             simulate_response_lost=True,
         )
         self.assertIsInstance(lost, Unknown)
+        self.assertEqual(lost.reason_code, "RESPONSE_LOST")
         # The backend already has exactly one record even though the
         # caller only saw UNKNOWN.
         self.assertEqual(len(ota._backend), 1)
