@@ -2,9 +2,29 @@
 import pytest
 
 from connectors.fixtures import FIXED_NOW
-from connectors.types import Failed, SideEffectDisposition, Unknown
+from connectors.types import Failed, Pending, SideEffectDisposition, Unknown
 
 INVALID_REFS = [None, "", " \t\n　", True, 42, b"ref", ["ref"]]
+
+
+@pytest.fixture(params=["FAILED", "PENDING"])
+def operation(request):
+    if request.param == "FAILED":
+        return lambda refs: Failed("DECLINED", "已拒絕", False, SideEffectDisposition.NOT_APPLIED,
+                                   refs, FIXED_NOW)
+    return lambda refs: Pending("ref", "token", "REVIEW", refs, FIXED_NOW)
+
+
+@pytest.mark.parametrize("refs", ["proof", b"proof", None, [], ["proof"], {"proof"}, {"proof": 1},
+                                  *(("proof", ref) for ref in INVALID_REFS)])
+def test_operation_rejects_malformed_evidence(operation, refs):
+    with pytest.raises(ValueError, match="evidence_refs"):
+        operation(refs)
+
+
+@pytest.mark.parametrize("refs", [(), (" 證據:B　", "proof:A", "proof:A")])
+def test_operation_preserves_optional_evidence(operation, refs):
+    assert operation(refs).evidence_refs == refs
 
 
 @pytest.mark.parametrize("ref", INVALID_REFS)
