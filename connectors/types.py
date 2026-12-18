@@ -158,8 +158,10 @@ class Succeeded:
     status: Literal["SUCCEEDED"] = "SUCCEEDED"
 
     def __post_init__(self) -> None:
-        if not self.evidence_refs:
-            raise ValueError("SUCCEEDED must carry at least one evidence_ref (SD §3)")
+        if not isinstance(self.evidence_refs, tuple) or not self.evidence_refs:
+            raise ValueError("SUCCEEDED requires a nonempty tuple of evidence_refs (SD §3)")
+        if any(not isinstance(ref, str) or not ref.strip() for ref in self.evidence_refs):
+            raise ValueError("SUCCEEDED evidence_refs must be nonblank strings (SD §3)")
 
 
 @dataclass(frozen=True)
