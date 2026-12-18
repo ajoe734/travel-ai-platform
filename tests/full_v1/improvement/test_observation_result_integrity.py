@@ -87,3 +87,11 @@ def test_corruption_rejected(recorded, damage):
     for call in (read, replay):
         with pytest.raises(ValueError, match="OBSERVATION_(LINEAGE_INVALID|RESULT_CONFLICT)"):
             call()
+
+
+def test_same_result_under_another_id(recorded):
+    rows, event, first, read, replay = recorded
+    rows[1] = dict(rows[0], id=rows[1]["id"])
+    for call in (read, replay):
+        with pytest.raises(ValueError, match="OBSERVATION_LINEAGE_INVALID"):
+            call()
