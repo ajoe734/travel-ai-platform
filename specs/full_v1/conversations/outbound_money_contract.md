@@ -25,16 +25,13 @@ B 為修正 `a9947c0b5f221812ccc3df12a1bb4653b936d951`。以下測試路徑相�
 | 缺任一欄 | `_render`、`test_missing_field_blocks_text_and_matching_draft` | 三例均維持 None，含同文擬稿 | 1，合成成交來源 |
 | 完整唯讀 Mapping | `_price`、`test_mapping_uses_versioned_precision` | 中英文均維持 JPY 7、USD 0.07、KWD 0.007，過期版本拒絕 | 1，合成設定 |
 | 撤權與無單號客訴 | `prepare_reply`、`test_outbound_revocation.py` 與 `test_unverified_complaint_without_order` | 八例持續通過 | 2、3，未驗跨程序 |
-| 舊測試與契約衝突 | `test_outbound.py:41-49::test_only_public_text` | 私有欄位混入 total 仍輸出 → 第 45 行收到 None，舊斷言失敗 | 2、4，待 Supervisor 擴充寫入範圍 |
+| 舊測試與契約衝突 | `test_outbound.py:41-49::test_only_public_text` | 私有欄位混入 total 仍輸出 → 第 45 行收到 None，舊斷言失敗 | 2、4，已拆分，見下方回歸紀錄 |
 
 1. `python -m pytest -q tests/full_v1/conversations/test_outbound_money_contract.py --tb=short`，A 4 失敗、9 通過（退出 1），B 13 通過（退出 0，省略 --tb=short）。
 2. `python -m pytest -q tests/full_v1/conversations/test_outbound_revocation.py tests/full_v1/conversations/test_outbound.py -k 'revocation or unverified_complaint_without_order or only_public_text'`，A 9 通過（退出 0），B 8 通過、1 失敗（退出 1，加 --tb=line），均 36 未選。
 3. 同上移除 `or only_public_text`，B 8 通過、37 未選（退出 0）。
 4. `python -m pytest -q tests/full_v1/conversations --tb=short`，B 352 通過、1 失敗（退出 1）。
 5. `python3 scripts/validate_repository.py`，B 通過 12 原檔、736 本機文件連結、5 段 JavaScript（退出 0）。
-
-待納入 `tests/full_v1/conversations/test_outbound.py` 後，將混入私有欄位的案例改驗拒絕，
-以合法三欄資料保留原雙語與擬稿比對，重跑渠道全套及靜態檢查再交 Antigravity2 獨審。
 
 ### 舊案例拆分前核對
 
@@ -48,4 +45,26 @@ B 為修正 `a9947c0b5f221812ccc3df12a1bb4653b936d951`。以下測試路徑相�
 另以 `python -` 在記憶體用 `runpy.run_path` 載入 `test_outbound.py`，每個語系各從
 `reply.__wrapped__()` 取得新參數，直接呼叫正式 `prepare_reply`。原始 TERMS 無稿與同語稿均回傳對應
 ZH 或 EN，異語稿回 None。再依舊案例第 41 至 44 行混入全部六個私有欄位，無稿與同語稿均回 None。
-兩語各五項斷言通過（退出 0）。這項探查確認拆分邊界，舊測試仍待納入範圍及修改。
+兩語各五項斷言通過（退出 0）。這項探查確認拆分邊界，當時尚未取得舊測試的修改範圍。
+
+### 擴充範圍後的回歸紀錄
+
+承接 `5eb7ef5738efab8ce983141fac7f3bc19f150080`，合併 dev 後的
+`01a3074e242b15ba091e7f96b01055dfc3ae7fb9` 為 C。
+D 為 `8b162b249e853c54758be1779617385aaf087c8d`，僅拆分舊案例，交審版再補本紀錄。
+沿用正式 `prepare_reply`、`_render` 和 `_price`。合法三欄以完整字串核對兩語無稿與同語稿，異語稿拒絕。
+混入底價、備註、附件、推理、工具與指令後，兩語無稿與同語稿皆回 None。
+
+Python 3.12.3、pytest 9.2.0。下表以 Bash 設定 `t=tests/full_v1/conversations`，
+測試參數前加 `python -m pytest -q`。A 以 git archive 匯出 services 和該測試目錄重跑。
+各列依序列出通過／失敗／略過與退出碼，專項已包含在全套內。
+
+| 驗收項 | 命令或測試參數 | 舊版 | D |
+| --- | --- | --- | --- |
+| 舊斷言與私有欄位隔離 | `$t/test_outbound.py::test_only_public_text --tb=line`，D 同跑 `$t/test_outbound.py::test_private_money_fields_block_public_text` | C 第 45 行 0/1/0，退出 1 | 4/0/0，退出 0 |
+| 額外欄、缺欄、唯讀 Mapping 與版本化精度 | `$t/test_outbound_money_contract.py` | A 加 `--tb=line`，額外欄仍產生 USD 0.07，9/4/0，退出 1 | 13/0/0，退出 0 |
+| 撤權與無單號客訴 | `$t/test_outbound_revocation.py $t/test_outbound.py::test_unverified_complaint_without_order` | 見上方 A、B | 8/0/0，退出 0 |
+| 渠道全套 | `$t --tb=line` | 見上方拆分前核對 | 356/0/0，退出 0 |
+| 靜態檢查 | `python3 scripts/validate_repository.py` | 見上方拆分前核對 | 12 原檔、763 本機連結、5 段 JavaScript 通過，退出 0 |
+
+外部驗收範圍沿用母卡，獨審與 hosted CI 由候選流程另記。
