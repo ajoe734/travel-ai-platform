@@ -148,6 +148,11 @@ class CapabilityDescriptor:
         )
 
 
+def _validate_external_reference(reference: str, status: str) -> None:
+    if not isinstance(reference, str) or not reference.strip():
+        raise ValueError(f"{status} external_reference must be a nonblank string (SD §3)")
+
+
 @dataclass(frozen=True)
 class Succeeded:
     external_reference: str
@@ -160,8 +165,7 @@ class Succeeded:
     def __post_init__(self) -> None:
         if not isinstance(self.status, str) or self.status != "SUCCEEDED":
             raise ValueError("Succeeded status must be SUCCEEDED (SD §3)")
-        if not isinstance(self.external_reference, str) or not self.external_reference.strip():
-            raise ValueError("SUCCEEDED external_reference must be a nonblank string (SD §3)")
+        _validate_external_reference(self.external_reference, "SUCCEEDED")
         if not isinstance(self.evidence_refs, tuple) or not self.evidence_refs:
             raise ValueError("SUCCEEDED requires a nonempty tuple of evidence_refs (SD §3)")
         if any(not isinstance(ref, str) or not ref.strip() for ref in self.evidence_refs):
@@ -185,6 +189,7 @@ class Pending:
 
     def __post_init__(self) -> None:
         _validate_reconciliation_token(self.reconciliation_token)
+        _validate_external_reference(self.external_reference, "PENDING")
 
 
 @dataclass(frozen=True)
@@ -198,6 +203,8 @@ class Unknown:
 
     def __post_init__(self) -> None:
         _validate_reconciliation_token(self.reconciliation_token)
+        if self.external_reference is not None:
+            _validate_external_reference(self.external_reference, "UNKNOWN")
 
 
 @dataclass(frozen=True)
