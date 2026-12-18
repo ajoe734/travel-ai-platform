@@ -220,12 +220,12 @@ def prepare_receipt(row, sha, directory, cache, bindings, json_attempts):
         return None, [str(exc)]
 
 
-def check_row(row, spec, sha, prepared, cache, bindings, json_attempts):
+def check_row(row, spec, sha, prepared, cache, bindings, json_attempts, directory):
     status = row.get("status")
     if status not in STATUSES:
-        return "not_run", ["invalid_status"]
+        return "not_run", ["invalid_status"], None
     if status in ("not_run", "external_pending"):
-        return status, [status]
+        return status, [status], None
 
     issues = [f"missing_{field}" for field in
               ("case", "entry", "environment", "data_source", "expected", "receipt")
@@ -235,14 +235,14 @@ def check_row(row, spec, sha, prepared, cache, bindings, json_attempts):
     if row.get("expected") != spec["expected"]:
         issues.append("expected_mismatch")
     if issues:
-        return "not_run", issues
+        return "not_run", issues, None
 
     path, receipt_issues = prepared
     if receipt_issues:
-        return "not_run", receipt_issues
+        return "not_run", receipt_issues, None
     receipt, results, is_raw = cache[path]
     if is_raw and len(bindings[receipt["raw_sha256"]]) > 1:
-        return "not_run", ["conflicting_receipt_binding"]
+        return "not_run", ["conflicting_receipt_binding"], None
 
     if not is_raw:
         for field in BINDING_FIELDS:
@@ -253,14 +253,14 @@ def check_row(row, spec, sha, prepared, cache, bindings, json_attempts):
             elif field == "run_attempt" and field in row and len(json_attempts[path]) > 1:
                 issues.append("conflicting_run_attempt")
         if issues:
-            return "not_run", issues
+            return "not_run", issues, None
 
     for field in ("environment", "data_source", "entry"):
         if field in receipt and receipt[field] != row[field]:
-            return "not_run", [f"{field}_mismatch"]
+            return "not_run", [f"{field}_mismatch"], None
     outcomes = results.get(row["case"], [])
     if len(outcomes) != 1:
-        return "not_run", ["ambiguous_result" if outcomes else "missing_result"]
+        return "not_run", ["ambiguous_result" if outcomes else "missing_result"], None
     actual = {"PASSED": "passed", "SKIPPED": "skipped", "XFAIL": "skipped"}.get(
         outcomes[0], "failed")
     if actual != "skipped" and not present(row.get("observed")):
@@ -268,12 +268,12 @@ def check_row(row, spec, sha, prepared, cache, bindings, json_attempts):
     if actual != status:
         issues.append("status_mismatch")
         if actual == "passed":
-            return status, issues
-    if actual != "passed":
-        return actual, issues + [actual]
+            return status, issues, None
+    if actual != "passed" and issues:
+        return actual, issues + [actual], None
     if issues:
-        return "not_run", issues
-    if row["id"] == "V1-AT-059":
+        return "not_run", issues, None
+    if actual == "passed" and row["id"] == "V1-AT-059":
         if (row["environment"] not in ("supplier_test", "production")
                 or receipt.get("environment") != row["environment"]
                 or not present(receipt.get("account_scope"))):
@@ -290,8 +290,16 @@ def check_row(row, spec, sha, prepared, cache, bindings, json_attempts):
         elif sum(counts.values()) != len(operations):
             issues.append("invalid_operation")
         if issues:
-            return "external_pending", issues
-    return "passed", []
+            return "external_pending", issues, None
+
+    source = {"receipt": str(path.relative_to(directory)), "candidate_sha": receipt["candidate_sha"],
+              "raw_sha256": receipt["raw_sha256"]}
+    for field in BINDING_FIELDS:
+        if field in receipt or field in row:
+            source[field] = normalize_binding_field(field, receipt.get(field, row.get(field)))
+    if is_raw:
+        source["checkout_count"] = receipt["checkout_count"]
+    return actual, [] if actual == "passed" else [actual], source
 
 
 def audit(rows, sha, directory, matrix):
@@ -325,31 +333,23 @@ def audit(rows, sha, directory, matrix):
     raw_receipts = {}
     for key, spec in matrix.items():
         claims = grouped[key]
+        source = None
         if len(claims) != 1:
             status, issues = "not_run", ["duplicate_id" if claims else "missing_id"]
         else:
             row = claims[0]
-            status, issues = check_row(row, spec, sha, prepared[key], cache, bindings, json_attempts)
+            status, issues, source = check_row(
+                row, spec, sha, prepared[key], cache, bindings, json_attempts, directory)
             if present(row.get("case")) and cases[row["case"]] > 1:
-                status = "not_run"
+                status, source = "not_run", None
                 issues.append("duplicate_case")
         result = {"id": key, **spec, "status": status, "issues": issues}
         results.append(result)
-        # 只索引唯一且與申報一致的結果。失敗與略過仍保留其實際執行依據。
-        if status not in ("passed", "failed", "skipped") or issues not in ([], [status]):
-            continue
-        path, _ = prepared[key]
-        receipt, _, is_raw = cache[path]
-        source = {"receipt": str(path.relative_to(directory)),
-                  "candidate_sha": receipt["candidate_sha"], "raw_sha256": receipt["raw_sha256"]}
-        for field in BINDING_FIELDS:
-            if field in receipt or field in row:
-                source[field] = normalize_binding_field(field, receipt.get(field, row.get(field)))
-        if is_raw:
-            source["checkout_count"] = receipt["checkout_count"]
-            entry = raw_receipts.setdefault(path, {**source, "cases": []})
-            entry["cases"].append({"id": key, "case": row["case"]})
-        result["evidence"] = {**source, "case": row["case"]}
+        if source is not None:
+            result["evidence"] = {**source, "case": row["case"]}
+            if "checkout_count" in source:
+                entry = raw_receipts.setdefault(source["receipt"], {**source, "cases": []})
+                entry["cases"].append({"id": key, "case": row["case"]})
 
     counts = Counter(dict.fromkeys(STATUSES, 0))
     counts.update(result["status"] for result in results)
