@@ -1,4 +1,4 @@
-# Full V1 互動觀測契約增補 v1.1
+# Full V1 互動觀測契約增補 v1.2
 
 FV1-INTERACTION-DEV-2 接回母卡 FV1-INTERACTION。基線為 dev 的
 `5be7dcd227cf34331f82fdbd6de5a422b781d347`，含 `b0f89cb`。依
@@ -34,7 +34,7 @@ J-01、11、15 未觀測的互動。這是新增演練，沒有改動原旅程�
 手機實際展開後讀取完整原因、來源與價差摘要，逐一確認選項可操作。
 `expired=True` 時先驗證同店失效立即清除，再切店。另跑 `expired=False`
 直接切店。兩者都在新店尚未載入決策時讓舊回應晚到，抵達前後均不得露出舊資料。
-清除畫面的空值代表已查證原決策不可見且無可用操作，仍可呈現權限說明。
+清除時仍可呈現權限說明。每筆手機 `view` 都必須另交 `controls`，規格見下方 v1.2。
 
 ### 無音訊
 
@@ -83,3 +83,37 @@ J-01、11、15 未觀測的互動。這是新增演練，沒有改動原旅程�
 實作版執行 `python3 -m pytest -q tests/full_v1_interaction` 379 項通過，
 `python3 scripts/validate_repository.py` 通過，退出碼均為 0。文件提交後的同版結果與 PR
 見本卡 handoff。僅驗證離線模擬觀測與倉庫完整性，母卡正式使用者端及實機驗收仍待執行。
+
+### v1.2 手機決策操作觀測（FV1-INTERACTION-DEV-9）
+
+接回 FV1-INTERACTION 的 UI-12 手機決策演練。FV1-APP 收集器保留 `options` 的
+完整畫面文字，另從同一畫面逐一讀取本案決策控制項，依下表順序輸出 `controls`
+清單。每筆只含下列四欄。`id` 為本演練的操作識別，由元件綁定的動作取得，
+`label` 取該控制項實際標籤。保留重複、額外、隱藏及停用的控制項，不得先篩選。
+
+| id | label | visible | operable |
+| --- | --- | --- | --- |
+| keep_original | 保留原案 | true | true |
+| requote_traveler | 改用新價並重新詢問旅客 | true | true |
+| request_details | 退回補充 | true | true |
+
+`visible` 記錄展開後實際可見性，`operable` 獨立記錄手機使用者能否操作該元件。
+兩者均須布林值，不能由標籤、API 回應或另一欄推算。授權到期當下、兩條切店路徑
+的舊結果晚到前後，都須查證 `options=[]` 且 `controls=[]`。未觀測不得填空清單。
+
+基線 `750920a09b1f53b4dda6c65644748eb7462232ef` 含 `126498ce`。在其獨立匯出目錄
+套用實作版 `1fc9bfda44eab9ee3cfabb9b84369d01fb5bd98f` 的兩份測試檔，保留舊斷言，
+執行 `python3 -m pytest -q tests/full_v1_interaction/test_mobile_decision_controls.py -k text_only`。
+下表對應 [獨立回歸](../../tests/full_v1_interaction/test_mobile_decision_controls.py)
+與 `assert_mobile_decision`。
+
+| 觸發情境 | 位置 | 基線 → 實作版 | 母卡待驗 |
+| --- | --- | --- | --- |
+| 純文案、無控制項觀測 | test_text_only | 兩例均未拋錯，測試退出 1 → 同命令兩例通過，退出 0 | 正式收集器接入 |
+| 缺欄、停用、不可見、冒用身分、重複或多出操作 | test_missing_control_field、test_unusable_or_unverified、test_control_identity | 原無逐項觀測 → 展開當筆拒絕 | 實機可見性及觸控 |
+| 失效或切店仍殘留操作 | cleared、test_cleared_controls | 原僅核對文字清空 → 五個檢查點均接受空清單，拒絕漏報、可用或停用的舊操作 | 正式授權及晚到回應 |
+
+實作版執行 `python3 -m pytest -q tests/full_v1_interaction/{test_mobile_decision_controls,test_accessibility_assertions}.py`
+104 項通過，`python3 -m pytest -q tests/full_v1_interaction` 500 項通過，
+`python3 scripts/validate_repository.py` 通過，退出碼均為 0。交審版結果與 PR 見本卡
+handoff。僅驗證合成觀測與倉庫完整性，未執行瀏覽器、實機、資料庫、供應商或上線驗收。
