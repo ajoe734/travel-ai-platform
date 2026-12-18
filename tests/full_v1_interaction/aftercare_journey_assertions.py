@@ -62,3 +62,56 @@ def _notify(t, result, keys, retry):
         attempt = second
     t.expect("notice_result", **notice, attempt=attempt, status="DELIVERED")
     t.expect("work_view", **notice, delivery="已送達", complete=True)
+
+
+def _cancel(t, scope, dispute):
+    terms = dict(**scope, refund_amount=600 if dispute else 300, credit_amount=100 if dispute else 0)
+    balance = dict(**terms, paid=1000, refunded=200, available=800, limit=400)
+    proof = t.expect("balance", "evidence", **balance)["evidence"]
+    t.expect("refund_view", **balance, evidence=proof)
+    if dispute:
+        t.expect("decision_view", **terms, evidence=proof, excess=200,
+                 options=("按上限", "本案加退"), impact="多退200")
+        approval = t.expect("approve", "approval", **terms, excess=200, case_only=True)
+        terms.update(approval=approval["approval"])
+    op = _authorize(t, terms)
+    cancel = t.expect("cancel", "key", **op)["key"]
+    t.expect("cancel_result", "evidence", **op, key=cancel, status="CONFIRMED")
+    sent = t.expect("refund", "refund", "key", **op)
+    keys = {cancel, sent["key"]}
+    t.check(len(keys) == 2, "退款沿用取消鍵")
+    refund = dict(**op, refund=sent["refund"], key=sent["key"])
+    t.expect("accepted", **refund, status="PENDING")
+    t.expect("pending_view", **refund, cancellation="已確認", status="處理中", complete=False)
+    if dispute:
+        t.expect("timeout", **refund, status="UNKNOWN")
+        t.expect("unknown_view", **refund, status="待查核", complete=False)
+        t.expect("lookup", **refund)
+    remaining = 200 if dispute else 500
+    t.expect("refund_result", "receipt", **refund, status="SUCCEEDED", available=remaining)
+    result = dict(**refund, result="原路退款成功", available=remaining)
+    if dispute:
+        t.expect("remedy_view", **result, complaint_status="RESOLVING", credit_status="待發放")
+        credit = t.expect("issue_credit", "credit", "key", **op)
+        t.check(credit["credit"] != sent["refund"] and credit["key"] not in keys,
+                "Credit 與退款須獨立")
+        keys.add(credit["key"])
+        t.expect("credit_result", "evidence", **op, credit=credit["credit"],
+                 key=credit["key"], status="ACTIVE")
+        result.update(credit=credit["credit"], credit_status="已發放")
+        t.expect("remedy_view", **result, complaint_status="RESOLVING")
+    _notify(t, result, keys, retry=dispute)
+    if dispute:
+        _complaint(t, dict(**scope, refund=sent["refund"], credit=credit["credit"]))
+
+
+def _complaint(t, refs):
+    follow = dict(**refs, unresolved="延誤說明", due="2027-01-13T10:00+08:00")
+    t.expect("follow_up", **follow, customer_responded=False)
+    t.expect("complaint_view", **follow, status="WAITING_CUSTOMER", resolution=None)
+    reason = t.expect("resolve", "reason", **refs, unresolved=(), customer_responded=True)["reason"]
+    t.expect("resolved_view", **refs, status="RESOLVED", resolution=reason, can_reopen=True)
+    reopened = t.expect("reopen", "reason", "evidence", "request", **refs, verified=True)
+    t.expect("reopened_view", **refs, status="REOPENED", resolution=None,
+             previous_resolution=reason, reason=reopened["reason"], evidence=reopened["evidence"],
+             unresolved="新證據待查", due="2027-01-15T10:00+08:00")
