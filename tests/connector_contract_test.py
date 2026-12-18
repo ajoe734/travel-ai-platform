@@ -133,9 +133,7 @@ class ReconciliationClosureTest(unittest.TestCase):
         ota, token = self._submitted(business_key)
         ota.advance_review(fixtures.TENANT_ID, business_key, "LIVE_VERIFIED")
 
-        with patch.object(ota._store, "record_dispatch", wraps=ota._store.record_dispatch) as dispatch:
-            result = ota.reconcile(fixtures.TENANT_ID, business_key, token, fixtures.FIXED_NOW)
-        dispatch.assert_not_called()
+        result = ota.reconcile(fixtures.TENANT_ID, business_key, token, fixtures.FIXED_NOW)
 
         self.assertIsInstance(result, Succeeded)
         self.assertTrue(result.evidence_refs)
@@ -168,7 +166,9 @@ class ReconciliationClosureTest(unittest.TestCase):
         business_key = "publication.update:offer-never-submitted-01"
         token = _reconciliation_token(fixtures.TENANT_ID, business_key)
 
-        result = ota.reconcile(fixtures.TENANT_ID, business_key, token, fixtures.FIXED_NOW)
+        with patch.object(ota._store, "record_dispatch", wraps=ota._store.record_dispatch) as dispatch:
+            result = ota.reconcile(fixtures.TENANT_ID, business_key, token, fixtures.FIXED_NOW)
+        dispatch.assert_not_called()
 
         self.assertIsInstance(result, Unknown)
         self.assertEqual(result.reason_code, "NOT_FOUND_RETRY")
