@@ -11,7 +11,7 @@ WAIT_DELAY = timedelta(seconds=2)
 
 def apply_progress(conn: Any, *, tenant_id: str, session_id: str, demand_revision: int,
                    query_id: str, event: str, now: datetime, audio_available: bool,
-                   enqueue: Callable[[], str]) -> dict[str, Any] | None:
+                   resume_count: int | None, enqueue: Callable[[], str]) -> dict[str, Any] | None:
     if event not in {"STARTED", "WAITING", "COMPLETED"}:
         raise ValueError("invalid query event")
     if not isinstance(query_id, str) or not query_id.strip() or type(audio_available) is not bool:
@@ -28,8 +28,13 @@ def apply_progress(conn: Any, *, tenant_id: str, session_id: str, demand_revisio
 
     prompt = None
     payload = {"session_id": session_id}
-    if event == "WAITING":
+    if event == "STARTED":
+        payload["resume_count"] = resume_count
+    elif event == "WAITING":
         if not prior or prior[1] != "VoiceQueryStarted" or now - prior[2] < WAIT_DELAY:
+            return None
+        # 舊事件未記錄次數，只能在從未成功續接的會話使用。
+        if prior[3].get("resume_count", 0) != resume_count:
             return None
         playback_id = enqueue() if audio_available else None
         payload["playback_id"] = playback_id

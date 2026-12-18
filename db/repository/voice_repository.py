@@ -332,6 +332,15 @@ def resume_challenge_can_issue(conn: psycopg.Connection, *, tenant_id: str, sess
     return row is None
 
 
+def resume_count(conn: psycopg.Connection, *, tenant_id: str, session_id: str) -> int:
+    """持會話鎖讀取成功續接次數，避免用時鐘排序跨交易事件。"""
+    return conn.execute(
+        """SELECT count(*) FROM voice_resume_challenge
+           WHERE tenant_id=%s AND session_id=%s AND consumed_at IS NOT NULL""",
+        (tenant_id, session_id),
+    ).fetchone()[0]
+
+
 def resume_with_challenge(conn: psycopg.Connection, *, tenant_id: str, session_id: str,
                           challenge_id: str, proof: str) -> dict[str, Any] | None:
     locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
