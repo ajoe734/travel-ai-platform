@@ -43,3 +43,11 @@
 ## 實作狀態
 
 前一輪已有詳細設計與模擬原型；本輪改為規格先行的Google設計交付，未新增UI畫面、未呼叫Google產圖或產生介面。這些文件不代表正式後端、資料庫、電話、OTA、支付整合或production部署完成。每項聲稱完成需有相應環境與結果證據。後續工程必須將SA／SD／API／事件對齊後實作；不能從研究報告或HTML成功訊息反推實際能力。
+
+
+## 2026-12-18 新增：跨專案重用與成熟 RAG
+
+- 旅行平台語音不重新開發 transport/runtime；以 DRTS voice-media-worker、native duplex、PBX、recording、handoff 等為重用來源，先完成固定 SHA 的模組與依賴盤點，再抽 shared package 或 Voice Gateway service。Travel 自己提供旅遊業 domain adapter，不複製 DRTS taxi domain。
+- 店家知識檢索以 RAGFlow 為第一優先成熟 RAG 引擎；不自行開發 production chunking／embedding／hybrid retrieval／reranking。Travel 保留租戶、渠道、用途、來源權威、有效期及授權；RAGFlow 只回 evidence。
+- 文字與語音共用同一 knowledge.search tool 與 Travel domain tools；不另起第二個客服 LLM。即時價格、庫存、訂單、付款與退款仍查正式系統。
+- DRTS 與 Travel 的目前程式／PR／CI／未完成項目見 [17 跨專案重用與進度複核](../architecture/travel-ai-operating-heart/17-cross-project-reuse-and-progress-audit.md)。
