@@ -139,8 +139,10 @@ def bootstrap(admin, app):
                 with full_v1.store_transaction(client, tenant_id=x["store"], actor_id=actor):
                     if fresh:
                         seed.itinerary(client, x)
-                    require(work_repository.get_work(client, tenant_id=x["store"], work_id=x["work"]),
-                            "工作不符")
+                    work = work_repository.get_work(client, tenant_id=x["store"], work_id=x["work"])
+                    require(work is not None and work["case_id"] == x["case"]
+                            and work["completion_contract_version"] == "v1"
+                            and work["status"] == "RUNNING", "工作不符")
                     require(work_repository.get_work(client, tenant_id=other["store"],
                                                      work_id=other["work"]) is None
                             and full_v1.current_source(client, other["version"], "QUOTE") is None,
