@@ -69,7 +69,7 @@ def test_late_confirmation_and_playback_after_correction(conn, tenant_a, call):
 
     stopped = [(pid, 1, "INTERRUPTED") for pid in (playing, queued)]
     with db.tenant_transaction(conn, tenant_a):
-        assert voice.interrupt_for_correction(conn, **scope) == 2
+        assert voice.interrupt_for_correction(conn, **scope, expected_demand_revision=1) == 2
         _check_call(conn, scope, case, 2)
         assert playbacks() == sorted(stopped)
         assert turns() == [(1, "SUPERSEDED", old)]

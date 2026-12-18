@@ -64,7 +64,7 @@ def test_case_correction(conn, tenant_a, tenant_b, calls, case_factory):
         assert [state(conn, k) for k in (playing, queued, played)] == ["PLAYING", "QUEUED", "PLAYED"]
 
     with db.tenant_transaction(conn, tenant_a):
-        assert voice.interrupt_for_correction(conn, **first) == 2
+        assert voice.interrupt_for_correction(conn, **first, expected_demand_revision=1) == 2
     with db.tenant_transaction(conn, tenant_a):
         assert [state(conn, k) for k in (playing, queued, played)] == ["INTERRUPTED", "INTERRUPTED", "PLAYED"]
         assert voice_repository.latest_turn(conn, **second)["status"] == "SUPERSEDED"
@@ -90,7 +90,7 @@ def test_contended_correction(conn, tenant_a, calls, app_database_url, start_fir
         voice.set_playback_status(connection, **key, status="PLAYING")
 
     def correct(connection):
-        assert voice.interrupt_for_correction(connection, **first) == 2
+        assert voice.interrupt_for_correction(connection, **first, expected_demand_revision=1) == 2
 
     def contender(other):
         with db.tenant_transaction(other, tenant_a):
@@ -101,9 +101,15 @@ def test_contended_correction(conn, tenant_a, calls, app_database_url, start_fir
                 with pytest.raises(VoiceStateConflict):
                     start(other)
 
+    run_contended(conn, tenant_a, app_database_url, start if start_first else correct, contender)
+    with db.tenant_transaction(conn, tenant_a):
+        assert state(conn, key) == "INTERRUPTED"
+
+
+def run_contended(conn, tenant_a, app_database_url, leader, contender):
     with db.connect(app_database_url) as other, ThreadPoolExecutor(max_workers=1) as pool:
         with db.tenant_transaction(conn, tenant_a):
-            (start if start_first else correct)(conn)
+            result = leader(conn)
             pid = other.info.backend_pid
             pending = pool.submit(contender, other)
             deadline = monotonic() + 5
@@ -113,5 +119,4 @@ def test_contended_correction(conn, tenant_a, calls, app_database_url, start_fir
                 assert not pending.done() and monotonic() < deadline, "未觀察到交易等待"
                 sleep(0.01)
         pending.result(timeout=12)
-    with db.tenant_transaction(conn, tenant_a):
-        assert state(conn, key) == "INTERRUPTED"
+    return result

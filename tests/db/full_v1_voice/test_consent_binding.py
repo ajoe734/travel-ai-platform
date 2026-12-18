@@ -88,7 +88,7 @@ def test_invalidation(conn, tenant_a, binding, event):
         check["turn_id"] = voice.record_turn(conn, **params)
         assert voice.verify_consent(conn, **check)
         if event == "correction":
-            assert voice.interrupt_for_correction(conn, **scope) == 2
+            assert voice.interrupt_for_correction(conn, **scope, expected_demand_revision=1) == 2
             updated = voice.record_turn(conn, **dict(params, expected_demand_revision=2))
             assert voice.verify_consent(conn, **dict(check, turn_id=updated)) is None
             with pytest.raises(VoiceStateConflict):
@@ -100,7 +100,7 @@ def test_invalidation(conn, tenant_a, binding, event):
             with pytest.raises(VoiceStateConflict):
                 voice.record_turn(conn, **params)
             with pytest.raises(VoiceStateConflict):
-                voice.interrupt_for_correction(conn, **scope)
+                voice.interrupt_for_correction(conn, **scope, expected_demand_revision=1)
         else:
             ordinary = voice.record_turn(conn, **dict(params, quote_id=None))
             assert voice.verify_consent(conn, **dict(check, turn_id=ordinary)) is None
