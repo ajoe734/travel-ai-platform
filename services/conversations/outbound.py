@@ -89,6 +89,8 @@ class ReplyAccess:
     read_state: Callable[[str, str], HandoffState | None]
 
     def allows(self, output: AiOutput) -> bool:
+        if output.kind != "REPLY" or output.operation_key is not None:
+            return False
         state = self.read_state(output.tenant_id, output.case_id)
         return state is not None and decide_output(state, output).allowed
 

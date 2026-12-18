@@ -14,7 +14,7 @@
 - `decide_output(state, output, unknown_operations)`：每次 AI 回覆（REPLY）或擬定操作（ACTION）送出前重判。
   人員處理中一律 HUMAN_HANDLING（舊回合、新回合皆同）；輸出所見版本與現版不同為 STALE_VERSION，
   故接手前的擬稿交還後也不能送出，須由 AI 依新版本重新產生；跨租戶或跨案為 TENANT_MISMATCH；
-  ACTION 的 operation_key 屬結果未知者為 CHECK_REQUIRED，先查核不重送。
+  ACTION 省略未知操作清單為 EVIDENCE_REQUIRED，完整 operation_key 命中為 CHECK_REQUIRED，均不得送出。
 - `resume_plan(state, items, unknown_operations, visible_view)`：交還後只保留已確認且 `visible_view`
   （如 `IdentityResolver.current_view`）當下仍可見的訂單與工作；NOTE 僅保留已確認者。原訊息不改寫，
   `pending_checks` 保留未知操作查核義務。仍由人員處理、尚未交還或不可見時回傳 None。
@@ -155,12 +155,12 @@ Python 3 探測依序令 ids 為 `"event-123"` 與 `frozenset({"event-123"})`，
 保留完整原值。容器或任一鍵非法即拋出 `ValueError`，不得拆字、轉型或回退為空集合。
 
 - `decide_output` 依序先拒絕跨租戶或跨案、人工持有、過期版本，再驗證集合。
-  預設值仍為空集合。合法集合只會阻擋完整鍵命中的 ACTION，REPLY 可正常送出。
+  v1.4 的隱式空集合已由 v1.5 取消。合法集合只會阻擋完整鍵命中的 ACTION，REPLY 可正常送出。
 - `resume_plan` 先確認已交還且當下可見同租戶同案，再驗證集合。
   `pending_checks` 依字串原值升冪排列，即使沒有可接續內容也保留全部鍵。
 
 以 `git grep -nE 'decide_output|resume_plan|unknown_operations' -- '*.py'` 核對呼叫端。
-基線的產品呼叫只有 `services/conversations/outbound.py::ReplyAccess.allows` 使用預設空集合判定文字回覆。
+在 v1.4 基線中，只有 `services/conversations/outbound.py::ReplyAccess.allows` 使用預設空集合判定文字回覆。
 其餘為測試，原有顯式清單均為 frozenset。母卡 FV1-CHANNELS 於步驟 (1) 操作送出前與
 (3) 交還接續時，須從執行層取得同租戶同案的權威 UNKNOWN 清單，讀取失敗不可視為空集合。
 
@@ -180,3 +180,30 @@ Python 3 探測依序令 ids 為 `"event-123"` 與 `frozenset({"event-123"})`，
 
 Antigravity2 同版獨審與 CI 由候選流程記錄。本次未驗證資料庫、跨程序、正式派送、真實渠道、
 供應商及上線，仍由母卡接回。
+
+## FV1-CHANNELS-DEV-12 修訂 v1.5｜操作送出前必須取得未知結果清單
+
+`decide_output` 保留同租戶同案、人工持有、版本的優先判定。其後若省略清單，
+ACTION 回傳 `Verdict(False, "EVIDENCE_REQUIRED")`，交還後的新版本亦同。REPLY 可以省略。
+明傳參數一律沿用 v1.4 驗證，包括 `None` 在內的非法值仍拋出 `ValueError`。
+執行層已確認沒有未知結果時才傳 `frozenset()`。非空集合須比對完整鍵，命中先查核，
+未命中可通過此項檢查。`OK` 不授予執行權限。
+
+以 `git grep -nE 'decide_output|unknown_operations|ReplyAccess' -- '*.py'` 核對，
+唯一產品呼叫端 `outbound.py::ReplyAccess.allows` 在讀狀態前拒絕 ACTION 和帶操作鍵的 REPLY，
+與 `prepare_reply` 一致。`confirm` 的重判沿用此入口。原卡 FV1-CHANNELS 在上述步驟 (1)、(3)
+仍須接入同租戶同案的權威清單，讀取失敗不得補空集合。純判定無派送副作用，無法驗證清單來源或時效。
+
+### 本機驗收紀錄
+
+基線 `77424030ae9b7d4ffe92d08393f19d339135e4fd`，實作與測試 `954c63f9b941f436217779c2941475959b163d90`。
+下列測試位於 `tests/full_v1/conversations/`，以 Python 3 執行。交審版另補契約，同版結果見 PR。
+
+| 驗收項與位置 | 基線 → 實作結果 | 證據與限制 |
+| --- | --- | --- |
+| handoff.py 的 decide_output，初始與交還後 ACTION | 初始省略與空集合均 OK → 省略 EVIDENCE_REQUIRED，明傳空集合 OK。交還後新版本亦拒絕缺證 | 新增 test_action_evidence_required.py，基線套用該檔以 python3 -m pytest -q 執行，3 failed，退出 1。修正後納入專項 |
+| 完整鍵與優先拒絕 | op-1 命中 CHECK_REQUIRED，op-10 未命中 OK。跨租戶或跨案、人工、舊版優先拒絕及非法集合例外維持 | test_handoff.py、test_unknown_operations.py 與新增檔合跑 55 passed，退出 0 |
+| outbound.py 的 ReplyAccess.allows | ACTION 可通過 → 只允許純文字回覆，拒絕時不讀狀態 | 新增檔 test_reply_access_only_reads_state_for_plain_replies，合成狀態 |
+| 呼叫端與整體回歸 | 更新舊斷言及預設值契約 | python3 -m pytest -q tests/full_v1/conversations 共 306 passed，python3 scripts/validate_repository.py、git diff --check 皆退出 0 |
+
+本卡未執行資料庫、跨程序派送、真實渠道或上線驗收。獨審及 CI 以交審 SHA 另行收錄。
