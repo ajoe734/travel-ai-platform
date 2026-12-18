@@ -323,8 +323,21 @@ def set_media_status(conn: psycopg.Connection, *, tenant_id: str, intake_id: str
     conn.execute("UPDATE asynchronous_media_intake SET status=%s WHERE tenant_id=%s AND id=%s", (status, tenant_id, intake_id))
 
 
+class InvalidResumeProof(ValueError):
+    """簽發失敗，錯誤訊息不可包含證明。"""
+
+
+def _resume_proof_hash(proof: object) -> str | None:
+    if not isinstance(proof, str) or not proof or proof.isspace():
+        return None
+    return hashlib.sha256(proof.encode("utf-8")).hexdigest()
+
+
 def create_resume_challenge(conn: psycopg.Connection, *, tenant_id: str, challenge_id: str, session_id: str, proof: str, expires_at: str) -> None:
-    conn.execute("INSERT INTO voice_resume_challenge (tenant_id,id,session_id,proof_hash,expires_at) VALUES (%s,%s,%s,%s,%s)", (tenant_id, challenge_id, session_id, hashlib.sha256(proof.encode()).hexdigest(), expires_at))
+    digest = _resume_proof_hash(proof)
+    if digest is None:
+        raise InvalidResumeProof("invalid resume proof")
+    conn.execute("INSERT INTO voice_resume_challenge (tenant_id,id,session_id,proof_hash,expires_at) VALUES (%s,%s,%s,%s,%s)", (tenant_id, challenge_id, session_id, digest, expires_at))
 
 
 def resume_challenge_can_issue(conn: psycopg.Connection, *, tenant_id: str, session_id: str) -> bool:
@@ -357,7 +370,8 @@ def resume_with_challenge(conn: psycopg.Connection, *, tenant_id: str, session_i
     if challenge is None:
         return None
     # 等鎖後以資料庫實際時間判斷效期。拒絕以正常回傳保留錯誤次數。
-    if challenge[0] != hashlib.sha256(proof.encode()).hexdigest():
+    digest = _resume_proof_hash(proof)
+    if digest is None or challenge[0] != digest:
         conn.execute(
             """UPDATE voice_resume_challenge SET failed_attempts=failed_attempts+1,
                       locked_at=CASE WHEN failed_attempts+1 >= 5 THEN clock_timestamp() END
