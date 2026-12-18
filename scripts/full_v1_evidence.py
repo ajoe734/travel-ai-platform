@@ -17,6 +17,7 @@ run_attempt 須為正整數或無前導零的正整數字串。雙方明列時�
 operations 陣列必須恰含 read、write、verify、transfer 各一次，順序不限。
 缺項逐一列為 missing_operation_<名稱>，重複、未知或格式錯誤亦保留 external_pending。
 歸屬索引、清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕該份輸入。
+三者均拒絕未加引號的 NaN、Infinity、-Infinity，包含巢狀欄位。
 
 報告 rows 依矩陣列出每項 status、issues，核對一致的執行另附 evidence（不含日誌）。
 evidence.raw_sha256 核對收據原始位元組，同行 manifest_row_sha256 核對清單申報。
@@ -178,7 +179,11 @@ def parse_evidence_json(raw):
             obj[key] = value
         return obj
 
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+    def reject_constant(_token):
+        raise ValueError("invalid_json_constant")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                      parse_constant=reject_constant)
 
 
 def read_receipt(path, sha, binding=None):
