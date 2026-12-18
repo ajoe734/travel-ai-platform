@@ -181,6 +181,11 @@ def _validate_reconciliation_token(token: str) -> None:
         raise ValueError("reconciliation_token must be a nonblank string (SD §3)")
 
 
+def _validate_operation_reason(reason: str, field: str) -> None:
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError(f"{field} must be a nonblank string (SD §3)")
+
+
 @dataclass(frozen=True)
 class Pending:
     external_reference: str
@@ -195,6 +200,7 @@ class Pending:
         _validate_status(self.status, "PENDING")
         _validate_reconciliation_token(self.reconciliation_token)
         _validate_external_reference(self.external_reference, "PENDING")
+        _validate_operation_reason(self.pending_reason, "pending_reason")
 
 
 @dataclass(frozen=True)
@@ -209,6 +215,7 @@ class Unknown:
     def __post_init__(self) -> None:
         _validate_status(self.status, "UNKNOWN")
         _validate_reconciliation_token(self.reconciliation_token)
+        _validate_operation_reason(self.reason_code, "reason_code")
         if not isinstance(self.dispatch_evidence_ref, str) or not self.dispatch_evidence_ref.strip():
             raise ValueError("UNKNOWN dispatch_evidence_ref must be a nonblank string (SD §3)")
         if self.external_reference is not None:
