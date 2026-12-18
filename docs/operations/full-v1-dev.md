@@ -54,3 +54,14 @@ done
 PG 專項沿用 CI 的 ENG02_ADMIN_DATABASE_URL，僅供本機可拋棄叢集的 postgres 維護庫，會另建隨機資料庫與登入，不清理。測試使用獨立子程序執行同一入口。
 
 合併後由 FV1-INTEGRATE 從 scripts/run_full_v1.py 接回正式應用與耐久處理，跑旅行社及五類服務的正式整合。在 tests/full_v1/integration/j09_assertions.py 接入真正畫面、供應結果和外部寫入紀錄後再驗 J-09。此處沒有驗證瀏覽器、真實供應商、通知送達或上線。
+
+### FV1-INTEGRATE-DEV-5 逐店核對 Work
+
+基線為 dev `346e8fc`。依 `db/seeds/full_v1/__init__.py` 的 `baseline`，每店的合成 Work 必須屬於該店的固定案件，完成契約版本為 `v1`，狀態為 `RUNNING`。若入口回報「工作不符」並退出 1，請保留資料庫供查核。這項限制只適用於隔離種子。原卡 FV1-INTEGRATE 仍從上述入口接回正式應用與外部驗收。
+
+| 驗收項 | 依據與驗證方式 | 結果與限制 |
+|---|---|---|
+| 正常初始化與兩次重啟 | `test_dev_bootstrap.py::test_bootstrap_and_two_restarts` 核對兩店識別、列版本、分項、通知和 `application_ready=false` | 舊版通過，修正版沿用同案 |
+| 任一店改成 DRAFT | `test_bootstrap_work_integrity.py` 分別改北店、南店，要求正式入口退出 1，再比對兩店 Work、供應分項和通知的整列與 xmin | 純測試提交 `5d126e5` 的 [PG 16 重現紀錄](https://github.com/ajoe734/travel-ai-platform/actions/runs/50199407138/job/154816638666) 顯示兩次皆誤退 0，`pytest tests/db -v` 退出 1，2 失敗、622 通過 |
+| 案件、契約、狀態與隔離 | `bootstrap` 在原 `store_transaction` 以 `get_work` 的字串欄位逐店核對，保留另一店不可見與 `check_itinerary` 檢查 | 0002 允許 DRAFT，0014 的完成觸發條件只限 COMPLETED。既有分項及通知的複合外鍵限制直接改案或改版，未停用約束製造反例 |
+| 修正版回歸與獨審 | `7f4dc0d` 執行 `python -m pytest tests/full_v1/integration -q` 退出 0，48 通過。相同命令改用 `tests/db/full_v1_integration` 退出 0，缺隔離連線，11 略過 | 最終版本的 PG 16 實跑見本卡 handoff 所列同 SHA 之 `db-repository-tests`，獨審由 Antigravity2 記錄 |
