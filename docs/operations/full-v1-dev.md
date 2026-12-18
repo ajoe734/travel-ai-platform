@@ -79,3 +79,23 @@ PG 專項沿用 CI 的 ENG02_ADMIN_DATABASE_URL，僅供本機可拋棄叢集的
 | 初始化及連續兩次重啟 | 同版 `test_fixed_conversations_survive_two_restarts` 三次退出 0，只有首次寫入種子，固定關聯與快照一致，`application_ready=false`。既有跨店隔離、Work、分項、確認證據及通知回歸一併通過。`pytest tests/db -v` 退出 0，629 通過。 |
 
 `1bb4721` 本機執行 `python -m pytest tests/full_v1/integration -q` 48 通過，`python3 scripts/validate_repository.py` 通過。執行 `python -m pytest tests/db/full_v1_integration -q` 因未設隔離連線而略過 16 項，三項命令均退出 0。最終候選的資料庫 CI 與 Antigravity2 獨審依本卡 handoff 的同一 SHA 核對。合併後由 FV1-INTEGRATE 從 `bootstrap` 接回，正式應用及跨渠道旅程另驗。
+
+### FV1-INTEGRATE-DEV-7 逐店核對報價與訂單
+
+基線為包含 #205、#206 的 dev `ea09ca0`。每次啟動時，`bootstrap` 在原有的 `store_transaction` 內呼叫 `check_itinerary`，由 `app_role` 依遷移 0004、0014 的 RLS 逐店讀取。每店只應看見 `seed.baseline` 建立的一筆報價及一筆訂單，兩者須指向該店固定案件，訂單須引用原報價。
+
+| 據點 | 報價與訂單最小貨幣單位金額 | 幣別 | 尺度 |
+|---|---|---|---|
+| 北店 | 1800 | TWD | `iso4217-TWD` |
+| 南店 | 1800 | JPY | `iso4217-JPY` |
+
+報價須保留原條件、合成雜湊與空到期時間。訂單版本為 1，訂單與供應狀態均為 `CONFIRMED`，付款狀態為 `CAPTURED`。這些值只用於離線種子核對。出現「訂單不符」或「報價不符」時，入口退出 1，請保留原庫查核，另用新叢集初始化。
+
+| 驗收項 | 正式入口與 PostgreSQL 16 證據 |
+|---|---|
+| 付款偏差重現 | [純測試提交 e26e999](https://github.com/ajoe734/travel-ai-platform/actions/runs/50204877620/job/154834792308) 將兩店各自改為 0004 允許的 `PENDING`，分項引用仍正確，兩次皆誤退 0。`pytest tests/db -v` 退出 1，2 失敗、629 通過。 |
+| 逐店拒絕與保留資料 | [修正版 ab2546d](https://github.com/ajoe734/travel-ai-platform/actions/runs/50205192298/job/154835839836) 同命令退出 0，648 通過。`test_order_drift` 分別變更付款、供應、訂單狀態、金額、幣別、尺度及訂單 ID。0004 的 `quote_snapshot_immutable` 禁止更新與刪除，故 `test_additional_quote` 新增同案報價，分別保留或改指訂單引用。各例退出 1，兩店案件、Work、報價、訂單、確認證據、分項與通知整列及 xmin 不變。 |
+| 合法重啟與隔離 | 同版 `test_orders_survive_two_restarts` 初始化及兩次重啟皆退出 0，只有首次寫入，快照不變，維持 `offline`、`application_ready=false`。既有跨店隔離、Work、案件對話、分項、確認證據與通知回歸一併通過。 |
+| 最終候選 | `tests/db/full_v1_integration/test_bootstrap_order_integrity.py` 再涵蓋同店改案及訂單版次偏差。完整 PG 16 回歸、`python3 scripts/validate_repository.py` 及 Antigravity2 獨審依本卡 handoff 的同一 SHA 查核。 |
+
+合併後由 FV1-INTEGRATE 從上述入口接回完整旅程，正式應用、供應商及真實交易未在此驗證。
