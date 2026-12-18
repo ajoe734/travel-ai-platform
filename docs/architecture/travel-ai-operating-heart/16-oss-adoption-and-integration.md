@@ -213,3 +213,43 @@ OSS-01／02 接續 PR #24 的 inventory／lock／SBOM；可機械驗證的 CI �
 | S09 | [OpenTelemetry overview](https://opentelemetry.io/docs/what-is-opentelemetry/)、[Python LICENSE](https://github.com/open-telemetry/opentelemetry-python/blob/main/LICENSE)、[Collector LICENSE](https://github.com/open-telemetry/opentelemetry-collector/blob/main/LICENSE) | 遙測產生、收集與輸出；與觀測儲存／視覺化後端及業務證據的責任分開 |
 
 本次文件與範圍檢查結果見 [交付驗證紀錄](../../verification/oss-adoption-specification.md)。
+
+
+## 10. 跨專案重用：DRTS Voice Runtime 與成熟 RAGFlow
+
+本節依 2026-12-18 的固定版本盤點補充。完整進度與程式位置見 [17 跨專案重用與進度複核](17-cross-project-reuse-and-progress-audit.md)，決策見 [ADR 0008](../../adr/0008-drts-voice-and-ragflow-adoption.md)。
+
+### 10.1 語音：DRTS 是主要重用來源
+
+Travel 已有 voice session／turn／consent／query progress／transfer follow-up 的業務持久化；但 specs/voice 明示正式 SIP、電話帳號、錄音保存、STT、WebRTC signaling 尚未完成。不要再造 transport/runtime。
+
+DRTS voice-media-worker、native duplex provider composition、PBX/Asterisk ARI、recording continuation、confirmation readback、tool result bridge、handoff 等作為主要重用來源。先固定 DRTS SHA、盤點 caller／dependencies／deploy／license，再決定抽成 shared package 或獨立 Voice Gateway service。
+
+Travel 只提供自己的 domain adapter：旅客身份、Travel Case/Work、PMS/OTA/供應商/支付 tools、授權及外部結果核對。不得接 DRTS taxi booking／dispatch／fare／Geo domain。語音與文字共用 Travel tools 及工作；同一原生語音 LLM session 接收知識搜尋與業務工具結果，不新增第二套客服 Agent。
+
+DRTS 的設計及程式仍不等於 production-ready：其 2026-12-16 最新進度文件記錄兩通完整叫車測試均未完成業務閉環，媒體路徑仍是 ARI loopback。Travel 必須有自己的真 provider／media／domain API 同版驗收。
+
+### 10.2 RAG：RAGFlow 作為首選成熟引擎
+
+不再以 PostgreSQL full-text／pgvector 自行拼裝完整 RAG pipeline。RAGFlow 為第一優先整合對象，負責文件解析、版面／表格理解、chunking、embedding、index、keyword/vector/hybrid retrieval、reranking、metadata condition 與來源引用。
+
+Travel 保留的責任只有業務來源與權限：tenant／store／channel／service／product／purpose／visibility／approval／effective date、server-side tenant-to-dataset mapping、來源版本／權威性／修正／撤回、即時交易事實查詢，以及把檢索證據送回同一個 LLM session。
+
+整合使用 RAGFlow retrieval API，不以 RAGFlow chat/agent completion 取代 Travel 主客服 LLM。模型不可自行傳 dataset_id、metadata condition、tenant 或 API key。至少 tenant 專屬 dataset；metadata filter 是第二層限制，不是唯一租戶安全邊界。跨租戶 leakage 必須為 0；高敏感租戶若無法證明隔離，採獨立 instance／credential boundary。
+
+RAGFlow repository 宣告 Apache-2.0；主程式 license 不代表全部傳遞依賴皆相同，採用時需產生 SBOM 與 license/security review。官方 quickstart 文件目前列出 x86、至少 4 CPU／16GB RAM／50GB disk，並指出其檢索依賴 Elasticsearch 或 Infinity；必須把部署成本與 GCP TCO 實測列入。官方 docs 與 repository release 版本顯示可能不一致，部署必須固定受支援 release 與 image digest，禁止浮動 latest。
+
+### 10.3 不採用的 RAG 替代
+
+- 不自行開發 production chunking、embedding、hybrid retrieval、reranker。
+- pgvector 只在確有需要時作底層向量元件，不等於完整 RAG 平台。
+- Haystack 是 RAG／Agent framework；本案先採 RAGFlow 完整引擎，不同時部署兩套 pipeline。只有 RAGFlow 不適合某個明確場景，才另開 ADR 評估 Haystack。
+- Dify Open Source License 有額外條件；未取得適用多租戶 SaaS 的書面商業授權前，不選作平台核心。
+
+### 10.4 RAGFlow 採用驗收
+
+固定 release/image digest、SBOM、license、CVE、備份復原、GCP TCO；用繁中／英文／混合語料、PDF／Word／HTML／表格／掃描文件測 ingestion；以人工 ground truth 測 recall@k、precision@k、MRR/nDCG、citation correctness、no-answer／conflict handling；測 tenant/store/channel/effective-date hard filter、撤回／更新傳播、cross-tenant leakage=0、p95 latency、每千次 query 成本與故障降級。
+
+### 10.5 單一知識工具契約
+
+文字與語音都使用同一個 read-only knowledge.search capability。平台先從可信登入／session／case context 取得 tenant 與適用範圍，再由 server 決定 dataset 和 metadata filters，向 RAGFlow 查詢。RAGFlow 回傳 source id、document/chunk id、version、hash、有效期、引用片段與 retrieval metadata。即時房價、可售狀態、名額、訂單、付款、退款一律不由此工具回答。
