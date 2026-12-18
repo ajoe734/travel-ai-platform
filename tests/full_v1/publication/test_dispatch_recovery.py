@@ -92,7 +92,7 @@ class BusinessKeyPublicationConnector(OtaDelayedPublicationMock):
         record = self._backend.get((tenant_id, business_key))
         if record is None:
             return Unknown(
-                reconciliation_token="",
+                reconciliation_token=business_key,
                 reason_code="NOT_FOUND_RETRY",
                 dispatch_evidence_ref=f"ota-mock:lookup-miss:{tenant_id}:{business_key}",
                 observed_at=now,
@@ -427,6 +427,7 @@ def test_dispatch_crash_recovers_pending_vs_unknown_semantics(env):
     )
     res_b = fresh.reconcile_publication(tenant_id=TENANT, intent=intent_b, reconciliation_token=None, connector=connector, now=T_NOW)
     assert isinstance(res_b, Unknown)
+    assert res_b.reconciliation_token == claimed_b.business_key
     assert res_b.reason_code == "NOT_FOUND_RETRY"
     unknown_row = fresh.record_connector_result(
         ctx.conn, tenant_id=TENANT, publication_id=claimed_b.publication_id,
@@ -441,17 +442,106 @@ def test_dispatch_crash_recovers_pending_vs_unknown_semantics(env):
             expected_revision=unknown_row["revision"], connector=connector, now=T_NOW,
         )
 
-    # UNKNOWN 無 token 可再次依 business_key 查核，若仍查無則持續 UNKNOWN；不完整 Pending 亦降級為 UNKNOWN。
+    # UNKNOWN 無 token 可再次依 business_key 查核，若收到缺證 Pending（缺 evidence_refs 或 observed_at）亦保守維持 UNKNOWN，
+    # 僅在收到完整 Pending 證據後轉 KNOWN PENDING。
     intent_b2 = fresh.claim_reconciliation(
         ctx.conn, tenant_id=TENANT, publication_id=unknown_row["id"], expected_revision=unknown_row["revision"],
     )
-    incomplete = Pending(external_reference="", reconciliation_token=" ", pending_reason="BAD", evidence_refs=("e",), observed_at=T_NOW)
-    still_unknown = fresh.record_connector_result(
-        ctx.conn, tenant_id=TENANT, publication_id=unknown_row["id"],
-        expected_revision=intent_b2.expected_revision, result=incomplete, now=T_NOW,
+    for incomplete in (
+        Pending(external_reference="ota-ref-b", reconciliation_token="recon-b", pending_reason="MISSING_EV", evidence_refs=(), observed_at=T_NOW),
+        Pending(external_reference="ota-ref-b", reconciliation_token="recon-b", pending_reason="BLANK_EV", evidence_refs=("   ",), observed_at=T_NOW),
+        Pending(external_reference="ota-ref-b", reconciliation_token="recon-b", pending_reason="MISSING_AT", evidence_refs=("ev-b",), observed_at=""),
+    ):
+        still_unknown = fresh.record_connector_result(
+            ctx.conn, tenant_id=TENANT, publication_id=unknown_row["id"],
+            expected_revision=intent_b2.expected_revision, result=incomplete, now=T_NOW,
+        )
+        assert still_unknown["status"] == "UNKNOWN"
+        assert still_unknown["failure_reason"] == "INCOMPLETE_PENDING_CONTEXT"
+        assert still_unknown["reconciliation_token"] == ""
+        intent_b2 = fresh.claim_reconciliation(
+            ctx.conn, tenant_id=TENANT, publication_id=still_unknown["id"], expected_revision=still_unknown["revision"],
+        )
+    complete_pending = Pending(
+        external_reference="ota-ref-b", reconciliation_token="recon-b", pending_reason="WAITING",
+        evidence_refs=("ev-b",), observed_at=T_NOW,
     )
-    assert still_unknown["status"] == "UNKNOWN"
-    assert still_unknown["failure_reason"] == "INCOMPLETE_PENDING_CONTEXT"
+    known_pending = fresh.record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=unknown_row["id"],
+        expected_revision=intent_b2.expected_revision, result=complete_pending, now=T_NOW,
+    )
+    assert known_pending["status"] == "PENDING"
+    assert known_pending["external_reference"] == "ota-ref-b"
+    assert known_pending["reconciliation_token"] == "recon-b"
+    assert known_pending["failure_reason"] is None
+    assert connector.write_calls == 1
+
+
+def test_connector_contract_rejections_vs_service_missing_evidence_handling(env):
+    ctx, session, repo, rows, clock, _ = env
+    # 1. 契約拒絕（connectors/types.py）：空白 external_reference、空白 reconciliation_token 或無效 Succeeded evidence_refs 必須在建構期即遭拒。
+    with pytest.raises(ValueError, match="external_reference"):
+        Pending("", "tok", "BAD", ("e",), T_NOW)
+    with pytest.raises(ValueError, match="reconciliation_token"):
+        Pending("ref", " ", "BAD", ("e",), T_NOW)
+    with pytest.raises(ValueError, match="reconciliation_token"):
+        Unknown("", "LOOKUP_DELAY", "ev", T_NOW)
+    with pytest.raises(ValueError, match="reconciliation_token"):
+        Unknown(" ", "LOOKUP_DELAY", "ev", T_NOW)
+    with pytest.raises(ValueError, match="external_reference"):
+        Unknown("tok", "LOOKUP_DELAY", "ev", T_NOW, external_reference=" ")
+    with pytest.raises(ValueError, match="external_reference"):
+        Succeeded("", {"observed_sales_state": "LIVE_VERIFIED"}, ("ev-1",), T_NOW, source_revision="2")
+    with pytest.raises(ValueError, match="evidence_refs"):
+        Succeeded("ota-ref", {"observed_sales_state": "LIVE_VERIFIED"}, ("   ",), T_NOW, source_revision="2")
+
+    # 2. 若故障連接器在 lookup_publication 構造出無效 Pending/Unknown，reconcile_publication 立即拋錯且不觸發 observe_publication，保留原查核列待後續正確回讀。
+    connector = BusinessKeyPublicationConnector()
+    claimed, _ = _prepare_and_claim_one(env, connector, target=TARGETS[1])
+    PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=claimed, connector=connector, now=T_CLAIM,
+    )
+    clock["now"] = T_NOW
+    fresh = PublicationService(ctx)
+    rec_intent = fresh.claim_reconciliation(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+        expected_revision=claimed.expected_revision, dispatch_stale_before=T_STALE, now=T_NOW,
+    )
+    real_lookup = connector.lookup_publication
+
+    def _malformed_pending_lookup(t, bk, n):
+        res = real_lookup(t, bk, n)
+        return replace(res, external_reference=" ")
+
+    def _malformed_unknown_lookup(t, bk, n):
+        return replace(
+            Unknown("tok", "NOT_FOUND_RETRY", "ev", n),
+            reconciliation_token=" ",
+        )
+
+    for bad_lookup, err_pattern in (
+        (_malformed_pending_lookup, "external_reference"),
+        (_malformed_unknown_lookup, "reconciliation_token"),
+    ):
+        connector.lookup_publication = bad_lookup
+        repo.observe_publication.reset_mock()
+        with pytest.raises(ValueError, match=err_pattern):
+            fresh.reconcile_publication(
+                tenant_id=TENANT, intent=rec_intent, reconciliation_token=None, connector=connector, now=T_NOW,
+            )
+        repo.observe_publication.assert_not_called()
+        assert rows[(TENANT, claimed.publication_id)]["status"] == "UNKNOWN"
+
+    connector.lookup_publication = real_lookup
+    connector.advance_review(TENANT, claimed.business_key, "LIVE_VERIFIED")
+    good = fresh.reconcile_publication(
+        tenant_id=TENANT, intent=rec_intent, reconciliation_token=None, connector=connector, now=T_NOW,
+    )
+    live = fresh.record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+        expected_revision=rec_intent.expected_revision, result=good, now=T_NOW,
+    )
+    assert live["status"] == "LIVE"
     assert connector.write_calls == 1
 
 
@@ -606,13 +696,11 @@ def test_live_requires_matching_source_revision_evidence_and_no_newer_live(env):
         expected_revision=claimed.expected_revision, dispatch_stale_before=T_STALE, now=T_NOW,
     )
 
-    # 1. 來源版本不符（v1 或 None）、缺 external_reference、缺 observed_at、缺證據均不得轉 LIVE。
+    # 1. 來源版本不符（v1 或 None）或缺少 observed_at 的契約合法 Succeeded 均不得轉 LIVE。
     for bad_result in (
         Succeeded("ota-ref", {"channel": TARGETS[1]["channel"], "observed_sales_state": "LIVE_VERIFIED"}, ("ev-1",), T_NOW, source_revision="1"),
         Succeeded("ota-ref", {"channel": TARGETS[1]["channel"], "observed_sales_state": "LIVE_VERIFIED"}, ("ev-1",), T_NOW, source_revision=None),
-        Succeeded("", {"channel": TARGETS[1]["channel"], "observed_sales_state": "LIVE_VERIFIED"}, ("ev-1",), T_NOW, source_revision="2"),
         Succeeded("ota-ref", {"channel": TARGETS[1]["channel"], "observed_sales_state": "LIVE_VERIFIED"}, ("ev-1",), "", source_revision="2"),
-        Succeeded("ota-ref", {"channel": TARGETS[1]["channel"], "observed_sales_state": "LIVE_VERIFIED"}, ("   ",), T_NOW, source_revision="2"),
     ):
         unchanged = svc.record_connector_result(
             ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
@@ -752,13 +840,13 @@ def test_late_response_cross_tenant_and_five_channel_partial_recovery(env):
             expected_revision=rows[(TENANT, claimed["ota-3"].publication_id)]["revision"],
         )
 
-    # 3. ota-3 轉 UNKNOWN 時不得覆寫既有 provider reconciliation_token；且五渠道終態符合預期。
+    # 3. ota-3 轉 UNKNOWN 時（即使回傳 business_key 作為查核 fallback）不得覆寫既有 provider reconciliation_token；且五渠道終態符合預期。
     ota3_row = rows[(TENANT, claimed["ota-3"].publication_id)]
     ota3_token = ota3_row["reconciliation_token"]
     rec_3 = fresh.claim_reconciliation(ctx.conn, tenant_id=TENANT, publication_id=ota3_row["id"], expected_revision=ota3_row["revision"])
     ota3_unknown = fresh.record_connector_result(
         ctx.conn, tenant_id=TENANT, publication_id=ota3_row["id"], expected_revision=rec_3.expected_revision,
-        result=Unknown("", "LOOKUP_DELAY", "ev", T_NOW), now=T_NOW,
+        result=Unknown(ota3_row["business_key"], "LOOKUP_DELAY", "ev", T_NOW), now=T_NOW,
     )
     assert ota3_unknown["status"] == "UNKNOWN"
     assert ota3_unknown["reconciliation_token"] == ota3_token
@@ -863,9 +951,22 @@ def test_reconciliation_claim_cannot_redispatch_via_dispatch_publication_and_sti
     assert forged_res.message == "PUBLICATION_VERSION_CONFLICT"
     assert connector.write_calls == 1
 
-    # 3. 復原 intent 亦不可傳入 claim_dispatch；原派送舊版回應與誤送阻擋結果都不得覆寫 UNKNOWN。
-    with pytest.raises(PublicationError, match="RECONCILIATION_INTENT_CANNOT_DISPATCH"):
+    # 3. 復原 intent 傳入 claim_dispatch 時：UNKNOWN 列依狀態衝突拒於 PUBLICATION_VERSION_CONFLICT；若為 NOT_STARTED 列則拒於 RECONCILIATION_INTENT_CANNOT_DISPATCH；
+    #    原派送舊版回應與誤送阻擋結果都不得覆寫 UNKNOWN。
+    with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
         fresh.claim_dispatch(ctx.conn, tenant_id=TENANT, intent=reconcile_intent, connector=connector, now=T_NOW)
+    not_started_row = repo.create_publication(
+        ctx.conn, tenant_id=TENANT, publication_id=str(uuid4()), service_version_id="tour-v2",
+        channel=TARGETS[0]["channel"], connector_account_id=TARGETS[0]["connector_account_id"],
+        environment=TARGETS[0]["environment"], business_key="publication:tour-v2:not-started", desired_version=2,
+    )
+    not_started_rec_intent = DispatchIntent(
+        not_started_row["id"], not_started_row["channel"], not_started_row["connector_account_id"],
+        not_started_row["environment"], not_started_row["business_key"], not_started_row["desired_version"],
+        not_started_row["revision"], purpose="RECONCILIATION",
+    )
+    with pytest.raises(PublicationError, match="RECONCILIATION_INTENT_CANNOT_DISPATCH"):
+        fresh.claim_dispatch(ctx.conn, tenant_id=TENANT, intent=not_started_rec_intent, connector=connector, now=T_NOW)
     with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
         fresh.record_connector_result(
             ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
