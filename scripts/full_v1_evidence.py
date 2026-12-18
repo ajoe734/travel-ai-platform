@@ -11,7 +11,8 @@ receipt 若為 .log/.txt 的 CI 原始紀錄，改由紀錄內 actions/checkout 
 輸出文字，不含 CI 時間前綴）封裝，可供多列共用。保留原始執行紀錄，不需重跑或改寫。
 清單可省略執行識別。任一方明列的 run_id、job 須為非空白字串，
 run_attempt 須為正整數或無前導零的正整數字串。雙方明列時須逐欄相符。
-同一 JSON 收據省略輪次時，共用該解析路徑的清單列明列的有效輪次須一致。
+每份 JSON 的 log 對應單一工作。收據省略 run_attempt 或 job 時，
+共用該解析路徑的清單列明列的有效值須逐欄一致。
 059 另需供應商測試或正式環境收據的 非空 account_scope。
 operations 陣列必須恰含 read、write、verify、transfer 各一次，順序不限。
 缺項逐一列為 missing_operation_<名稱>，重複、未知或格式錯誤亦保留 external_pending。
@@ -201,8 +202,8 @@ def read_receipt(path, sha, binding=None):
     return data, results, is_raw
 
 
-def prepare_receipt(row, sha, directory, cache, bindings, json_attempts):
-    """原始日誌依摘要收集綁定，未指定輪次的 JSON 依解析路徑收集有效輪次。"""
+def prepare_receipt(row, sha, directory, cache, bindings, json_claims):
+    """原始日誌依摘要收集綁定，JSON 依解析路徑收集收據未指定的有效識別。"""
     if row.get("status") not in ("passed", "failed", "skipped") or not present(row.get("receipt")):
         return None, []
     try:
@@ -220,10 +221,13 @@ def prepare_receipt(row, sha, directory, cache, bindings, json_attempts):
         if binding is not None:
             digest = cache[path][0]["raw_sha256"]
             bindings[digest].add(tuple(binding[f] for f in BINDING_FIELDS))
-        elif "run_attempt" not in cache[path][0]:
-            attempt = normalize_binding_field("run_attempt", row.get("run_attempt"))
-            if attempt is not None:
-                json_attempts[path].add(attempt)
+        else:
+            receipt = cache[path][0]
+            for field in BINDING_FIELDS:
+                if field in row and field not in receipt:
+                    value = normalize_binding_field(field, row[field])
+                    if value is not None:
+                        json_claims[path, field].add(value)
         return path, []
     except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError):
         return None, ["unreadable_receipt"]
@@ -231,7 +235,7 @@ def prepare_receipt(row, sha, directory, cache, bindings, json_attempts):
         return None, [str(exc)]
 
 
-def check_row(row, spec, sha, prepared, cache, bindings, json_attempts, directory):
+def check_row(row, spec, sha, prepared, cache, bindings, json_claims, directory):
     status = row.get("status")
     if status not in STATUSES:
         return "not_run", ["invalid_status"], None
@@ -261,8 +265,8 @@ def check_row(row, spec, sha, prepared, cache, bindings, json_attempts, director
                       for source in (row, receipt) if field in source]
             if None in values or len(set(values)) > 1:
                 issues.append(f"{field}_mismatch")
-            elif field == "run_attempt" and field in row and len(json_attempts[path]) > 1:
-                issues.append("conflicting_run_attempt")
+            elif field in row and len(json_claims.get((path, field), ())) > 1:
+                issues.append(f"conflicting_{field}")
         if issues:
             return "not_run", issues, None
 
@@ -333,11 +337,11 @@ def audit(rows, sha, directory, matrix):
     directory = directory.resolve()
     cache = {}
     bindings = defaultdict(set)
-    json_attempts = defaultdict(set)
+    json_claims = defaultdict(set)
     prepared = {}
     for key, claims in grouped.items():
         for row in claims:
-            source = prepare_receipt(row, sha, directory, cache, bindings, json_attempts)
+            source = prepare_receipt(row, sha, directory, cache, bindings, json_claims)
             if len(claims) == 1:
                 prepared[key] = source
     results = []
@@ -350,7 +354,7 @@ def audit(rows, sha, directory, matrix):
         else:
             row = claims[0]
             status, issues, source = check_row(
-                row, spec, sha, prepared[key], cache, bindings, json_attempts, directory)
+                row, spec, sha, prepared[key], cache, bindings, json_claims, directory)
             if present(row.get("case")) and cases[row["case"]] > 1:
                 status, source = "not_run", None
                 issues.append("duplicate_case")
