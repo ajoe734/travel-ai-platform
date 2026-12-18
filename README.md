@@ -33,3 +33,8 @@
     node tests/prototype-regression.cjs
 
 文件檢查、原型模擬、供應商測試與正式部署各自記錄。最新規格工作沒有變更HTML或後端實作。
+
+
+## DRTS 語音與 RAG 重用決策
+
+旅行平台語音客服以 DRTS voice runtime／PBX／native voice／handoff 作為重用來源；店家知識檢索以 RAGFlow 為第一優先成熟 RAG 引擎，不自行開發完整檢索 pipeline。完整程式盤點、目前進度與待驗收工作見 [跨專案重用與進度複核](docs/architecture/travel-ai-operating-heart/17-cross-project-reuse-and-progress-audit.md) 與 [ADR 0008](docs/adr/0008-drts-voice-and-ragflow-adoption.md)。
