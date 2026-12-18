@@ -35,6 +35,7 @@ from control_plane.usecases.task_board_commands import (  # noqa: E402
     TaskBoardCommandExecutor,
     TaskBoardCommandRuntime,
 )
+from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
 from control_plane.domain.task_records import validate_task_eligibility
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.dispatch_policy import (
@@ -1864,6 +1865,13 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
             handoff["status"] = "done"
             handoff["resolved_at"] = iso_now()
 
+def reviewer_eligible(task: dict[str, Any], reviewer: str) -> bool:
+    """Read-only preflight shared by management and the locked board writer."""
+    reviewer = canonical_agent_name(reviewer)
+    return (reviewer in KNOWN_AGENTS and
+            task_is_dispatch_eligible_for_agent(task, reviewer, "reviewer", root=ROOT))
+
+
 def command_assign(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 3:
         raise SystemExit("Usage: assign <task-id> <owner> <reviewer> [title]")
@@ -1899,6 +1907,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         validate_task_eligibility(task)
         state["tasks"].append(task)
     else:
+        if task.get("reviewer") != reviewer and task.get("status") == "review":
+            raise SystemExit("Use reassign to check the implementation owner and preserve the submitted candidate")
         task["owner"] = owner
         task["reviewer"] = reviewer
         if title:
@@ -1963,7 +1973,10 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     if expected_reviewer and expected_reviewer != old_reviewer:
         raise SystemExit(f"{task_id} reviewer changed before reassignment")
 
-    validate_task_eligibility({**task, "owner": owner, "reviewer": reviewer})
+    check_review = reviewer != old_reviewer
+    if check_review and not reviewer_eligible(task, reviewer):
+        raise SystemExit("Reviewer conflicts with this candidate or eligibility")
+    validate_task_eligibility({**task, "owner": owner, "reviewer": reviewer}, reviewer_checked=check_review)
     owner_changed = owner != old_owner
     reviewer_changed = reviewer != old_reviewer
     status = str(task.get("status") or "").lower()
@@ -1972,6 +1985,11 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     if reviewer_changed and status not in {"backlog", "todo", "in_progress", "review"}:
         raise SystemExit(f"Reviewer reassignment is not allowed while {task_id} is {status}")
 
+    if status == "review" and reviewer_changed and candidate_review_handoff_is_current(task):
+        task["candidate_review_handoff"] = {
+            "owner": owner, "reviewer": reviewer, "candidate_sha": task["candidate_sha"],
+            "candidate_branch": task["candidate_branch"], "candidate_generation": task["candidate_generation"],
+        }
     timestamp = iso_now()
     task["owner"] = owner
     task["reviewer"] = reviewer
@@ -2548,6 +2566,8 @@ def command_approve(state: dict[str, Any], args: list[str]) -> None:
     if not candidate_required(task):
         validate_completion_handoffs(state, task, message)
 
+    if not reviewer_eligible(task, actor):
+        raise SystemExit("Reviewer is not independent for this candidate")
     timestamp = iso_now()
     task["reviewed_sha"] = reviewed_sha
     task["last_update"] = timestamp

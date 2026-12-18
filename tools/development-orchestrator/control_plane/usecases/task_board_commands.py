@@ -13,7 +13,7 @@ from types import ModuleType
 from typing import Any, Callable, Iterator, Mapping
 
 from control_plane.infra.task_board_repo import task_board_transaction
-from control_plane.domain.task_records import task_is_dispatch_eligible_for_agent
+from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
 
 
 TaskBoardHandler = Callable[[dict[str, Any], list[str]], Any]
