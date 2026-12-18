@@ -242,3 +242,21 @@ PR #24 已將 inventory script 接入 CI，檢查直接依賴、版本快照、S
 4. DRTS 不是完成證據：最新記錄的語音整通測試仍有失敗及 loopback media 限制，需依其最新固定 SHA 再驗。
 5. Travel 也不是 production-ready：現有語音是業務持久化、外部渠道是 mock／contract，RAG engine 尚未整合。
 6. 下一步應先完成 DRTS 重用抽取與 RAGFlow integration design／部署評估，再接正式語音及知識工具；不要重新開發通用語音或 RAG 基礎設施。
+
+
+## 9. 固定來源與官方參考
+
+### DRTS 程式與進度
+- [DRTS target voice architecture](https://github.com/ajoe734/drts-fleet-platform/blob/main/docs/02-architecture/target-voice-customer-service-architecture.md)
+- [DRTS target voice dialogue/tool contracts](https://github.com/ajoe734/drts-fleet-platform/blob/main/docs/02-architecture/target-voice-dialogue-and-tool-contracts.md)
+- [DRTS voice-media-worker composition](https://github.com/ajoe734/drts-fleet-platform/blob/main/apps/voice-media-worker/src/server.ts)
+- [DRTS 2026-12-16 progress verification](https://github.com/ajoe734/drts-fleet-platform/blob/codex/supervisor-continuation-20261216/docs/04-uat/project-progress-verification-20261216.md)
+- [DRTS Supervisor continuation PR #4072](https://github.com/ajoe734/drts-fleet-platform/pull/4072)
+
+### RAGFlow 官方來源
+- [RAGFlow GitHub repository and declared Apache-2.0 license](https://github.com/infiniflow/ragflow)
+- [RAGFlow HTTP API reference](https://ragflow.io/docs/http_api_reference)
+- [RAGFlow quickstart and deployment prerequisites](https://ragflow.io/docs)
+- [RAGFlow repository LICENSE](https://github.com/infiniflow/ragflow/blob/main/LICENSE)
+
+官方 HTTP API 文件明列 dataset 建立、document parsing、retrieval API、dataset_ids、metadata_condition、rerank_id、keyword、cross_languages 及 reference metadata；這些是本案選擇 RAGFlow 作成熟 RAG 引擎的主要功能依據。Quickstart 的資源需求與 Elasticsearch／Infinity 依賴也必須納入正式 TCO。官方文件版本與 repository release 如有差異，實際採用時需固定 release/tag 與 image digest，不能使用浮動 latest。
