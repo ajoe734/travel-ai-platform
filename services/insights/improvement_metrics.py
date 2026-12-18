@@ -179,6 +179,13 @@ def _measures(kind, rows):
 _INVALID_PERIOD = "invalid observation period or minimum sample"
 
 
+def source_zone(key: str, *, error: str = _INVALID_PERIOD) -> ZoneInfo:
+    """主機別名即使指向有效 TZif，也無法重現來源的當地日界線。"""
+    if type(key) is not str or key.rsplit("/", 1)[-1].lower() in ("localtime", "posixrules"):
+        raise ValueError(error)
+    return ZoneInfo(key)
+
+
 def local_cutoffs(days: tuple[date, ...], zone: ZoneInfo) -> tuple[datetime, ...]:
     """保留當地午夜供分期，逐段確認 UTC 時刻可表示且嚴格遞增。"""
     cutoffs = tuple(datetime.combine(day, time.min, zone) for day in days)
@@ -228,7 +235,7 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
         seen.add(identity)
         groups[source.kind, source.timezone].append(source)
 
-    by_zone = {zone: local_cutoffs(boundaries, ZoneInfo(zone))
+    by_zone = {zone: local_cutoffs(boundaries, source_zone(zone))
                for zone in sorted({zone for _, zone in groups})}
     periods = [[] for _ in boundaries[1:]]
     for (kind, zone), group in sorted(groups.items()):
