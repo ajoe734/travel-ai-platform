@@ -1,4 +1,5 @@
 """提案觀察期。只比較相鄰兩期的觀察值，不推論因果。"""
+from collections.abc import Mapping, Sequence, Set
 from datetime import date, datetime, time
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
@@ -26,11 +27,24 @@ def _boundaries(start: date, end: date, zone: ZoneInfo) -> tuple[date, date, dat
 
 def window(start: date, end: date, timezone: str, minimum_sample: int, source_keys):
     _boundaries(start, end, source_zone(timezone, error="INVALID_OBSERVATION_WINDOW"))
-    keys = [tuple(key) for key in source_keys]
     if (type(minimum_sample) is not int or minimum_sample < 1
-            or not keys or any(kind not in ("case", "order", "work")
-                               or not isinstance(ref, str) or not ref.strip() for kind, ref in keys)
-            or len(set(keys)) != len(keys)):
+            or isinstance(source_keys, (Mapping, Set, str, bytes))):
+        raise ValueError("INVALID_OBSERVATION_WINDOW")
+    try:
+        pairs = iter(source_keys)
+    except TypeError as exc:
+        raise ValueError("INVALID_OBSERVATION_WINDOW") from exc
+
+    keys = set()
+    for pair in pairs:
+        if not isinstance(pair, Sequence) or isinstance(pair, (str, bytes)) or len(pair) != 2:
+            raise ValueError("INVALID_OBSERVATION_WINDOW")
+        kind, ref = pair
+        if (not isinstance(kind, str) or kind not in ("case", "order", "work")
+                or not isinstance(ref, str) or not ref.strip() or (kind, ref) in keys):
+            raise ValueError("INVALID_OBSERVATION_WINDOW")
+        keys.add((kind, ref))
+    if not keys:
         raise ValueError("INVALID_OBSERVATION_WINDOW")
     return {"start": start.isoformat(), "end": end.isoformat(), "timezone": timezone,
             "minimum_sample": minimum_sample, "sources": [[k, r] for k, r in sorted(keys)]}
