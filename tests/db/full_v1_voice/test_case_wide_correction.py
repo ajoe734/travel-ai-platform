@@ -115,3 +115,23 @@ def test_contended_correction(conn, tenant_a, calls, app_database_url, start_fir
         pending.result(timeout=12)
     with db.tenant_transaction(conn, tenant_a):
         assert state(conn, key) == "INTERRUPTED"
+
+
+def test_replayed_correction(conn, tenant_a, calls):
+    voice, first, second = calls
+    with db.tenant_transaction(conn, tenant_a):
+        assert voice.interrupt_for_correction(conn, **first) == 2
+    with db.tenant_transaction(conn, tenant_a):
+        voice.record_turn(conn, **second, status="FINAL", expected_demand_revision=2,
+                          expected_owner_revision=0)
+        live = queue(voice, conn, second, 2)
+        waiting = queue(voice, conn, first, 2)
+        voice.set_playback_status(conn, **live, status="PLAYING")
+    with db.tenant_transaction(conn, tenant_a):
+        voice.interrupt_for_correction(conn, **first)
+    with db.tenant_transaction(conn, tenant_a):
+        _, case = voice_repository.lock_session_and_case(conn, **first)
+        turn = voice_repository.latest_turn(conn, **second)
+        assert (case["demand_revision"], turn["status"], state(conn, live), state(conn, waiting)) == (
+            2, "FINAL", "PLAYING", "QUEUED",
+        )
