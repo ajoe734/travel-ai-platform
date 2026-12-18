@@ -86,7 +86,7 @@ def apply_event(state: HandoffState, event: HandoffEvent) -> Transition:
 @dataclass(frozen=True)
 class AiOutput:
     """AI 擬稿（REPLY）或擬定操作（ACTION）。state_version 是產生時讀到的接手版本。
-    operation_key 為 ACTION 的穩定商業操作鍵。"""
+    operation_key 為 ACTION 的穩定商業操作鍵，REPLY 送出時必須為 None。"""
     tenant_id: str
     case_id: str
     kind: Literal["REPLY", "ACTION"]
@@ -102,13 +102,17 @@ class AiOutput:
             _required(self.operation_key or "")
         _require_version(self.state_version)
 
+    @property
+    def is_plain_reply(self) -> bool:
+        return self.kind == "REPLY" and self.operation_key is None
+
 
 @dataclass(frozen=True)
 class Verdict:
     allowed: bool
     reason: Literal[
         "OK", "TENANT_MISMATCH", "HUMAN_HANDLING", "STALE_VERSION", "CHECK_REQUIRED",
-        "EVIDENCE_REQUIRED",
+        "EVIDENCE_REQUIRED", "REPLY_HAS_OPERATION_KEY",
     ]
 
 
@@ -128,12 +132,15 @@ def decide_output(
         return Verdict(False, "HUMAN_HANDLING")
     if output.state_version != state.version:
         return Verdict(False, "STALE_VERSION")
-    if unknown_operations is _Evidence.OMITTED:
-        if output.kind == "ACTION":
-            return Verdict(False, "EVIDENCE_REQUIRED")
+    if unknown_operations is not _Evidence.OMITTED:
+        _require_identifiers(unknown_operations, "未知操作識別")
+    if output.is_plain_reply:
         return Verdict(True, "OK")
-    _require_identifiers(unknown_operations, "未知操作識別")
-    if output.kind == "ACTION" and output.operation_key in unknown_operations:
+    if output.kind == "REPLY":
+        return Verdict(False, "REPLY_HAS_OPERATION_KEY")
+    if unknown_operations is _Evidence.OMITTED:
+        return Verdict(False, "EVIDENCE_REQUIRED")
+    if output.operation_key in unknown_operations:
         return Verdict(False, "CHECK_REQUIRED")
     return Verdict(True, "OK")
 

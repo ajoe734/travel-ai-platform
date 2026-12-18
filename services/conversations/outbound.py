@@ -89,7 +89,7 @@ class ReplyAccess:
     read_state: Callable[[str, str], HandoffState | None]
 
     def allows(self, output: AiOutput) -> bool:
-        if output.kind != "REPLY" or output.operation_key is not None:
+        if not output.is_plain_reply:
             return False
         state = self.read_state(output.tenant_id, output.case_id)
         return state is not None and decide_output(state, output).allowed
@@ -112,7 +112,7 @@ def prepare_reply(
     scale_for: ScaleLookup, order_id: str | None = None, draft: str | None = None,
 ) -> str | None:
     """送出前重判。可比對不可信擬稿，僅回傳重新產生的文字，無送達副作用。"""
-    if (output.kind != "REPLY" or output.operation_key is not None
+    if (not output.is_plain_reply
             or subject.tenant_id != output.tenant_id
             or type(locale) is not str or locale not in _COMPLAINT or not access.allows(output)):
         return None

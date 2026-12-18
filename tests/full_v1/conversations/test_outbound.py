@@ -85,6 +85,7 @@ def test_connector_precision(reply, scale, price):
     dict(access=ReplyAccess(IdentityResolver(forbidden, forbidden), lambda *_: replace(STATE, case_id="other"))), dict(locale="unknown"),
     dict(output=replace(OUTPUT, kind="ACTION", operation_key="refund")),
     dict(output=replace(OUTPUT, operation_key="refund")),
+    dict(output=replace(OUTPUT, operation_key="  "), access=ReplyAccess(IdentityResolver(forbidden, forbidden), forbidden)),
 ])
 def test_denied_before_lookup(reply, changes):
     reply.update(changes, read_terms=forbidden)
