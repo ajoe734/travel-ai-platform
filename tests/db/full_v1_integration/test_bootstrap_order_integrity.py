@@ -3,6 +3,7 @@ import psycopg
 from psycopg import sql
 import pytest
 
+from db.repository import case_repository
 from db.seeds import full_v1 as seed
 from test_dev_bootstrap import _migrated_schema, itinerary_snapshot, launch, mark, sandbox
 
@@ -26,6 +27,8 @@ def snapshot(admin):
     ("total_amount_minor_units", "1801"),
     ("total_currency", "USD"),
     ("total_currency_scale_ref", "iso4217-USD"),
+    ("revision", 2),
+    ("case_id", "00000000-0000-4000-8000-000000000002"),
     ("id", "00000000-0000-4000-8000-000000000001"),
 ])
 def test_order_drift(sandbox, label, field, value):
@@ -35,6 +38,12 @@ def test_order_drift(sandbox, label, field, value):
     assert launch(env)["seeded"]
     x = seed.ids(seed.DEFAULT, label)
     with psycopg.connect(**admin) as conn:
+        if field == "case_id":
+            case_repository.create_case(
+                conn, tenant_id=x["store"], case_id=value, case_type="BOOKING", demand_revision=1,
+                current_owner={"actor_kind": "AI_AGENT", "actor_id": str(seed.DEFAULT)},
+                next_step={"summary": "同店另一案件"},
+            )
         assert conn.execute(sql.SQL(
             "UPDATE order_record SET {}=%s WHERE tenant_id=%s AND id=%s"
         ).format(sql.Identifier(field)), (value, x["store"], x["order"])).rowcount == 1
