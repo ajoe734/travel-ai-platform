@@ -1,4 +1,4 @@
-# Full V1 互動觀測契約增補 v1.5
+# Full V1 互動觀測契約增補 v1.6
 
 FV1-INTERACTION-DEV-2 接回母卡 FV1-INTERACTION。基線為 dev 的
 `5be7dcd227cf34331f82fdbd6de5a422b781d347`，含 `b0f89cb`。依
@@ -248,3 +248,50 @@ for field, value in [("can_operate", True), ("new_data", "v2"),
 `python3 scripts/validate_repository.py` 通過，退出碼均為 0。交審版本與重跑結果見
 本卡 handoff，Antigravity2 獨審與 CI 依同版候選記錄。僅驗證合成觀測及倉庫完整性，
 未執行正式 APP、Google 設計、瀏覽器、實機、資料庫、真實供應商或部署驗收。
+
+### v1.6 J-11 週期工作到期與停止（FV1-INTERACTION-DEV-13）
+
+母卡 FV1-INTERACTION 於 UI-03、UI-10、UI-11、UI-12、UI-19、UI-20
+接回 [J-11 第 4 步](../ux/google-design-specification.md#j-11一次交代跨渠道更新處理部分成功與停止)。
+保留原本的一次性跨渠道演練。另由 FV1-APP 收集器將每次週期演練的完整有序
+`Events` 和預先選定的 `scenario` 交給
+[`assert_recurring_authorization`](../../tests/full_v1_interaction/recurring_authorization_assertions.py)，
+事件欄位及順序見 [observations](../../tests/full_v1_interaction/test_recurring_authorization_assertions.py)。
+
+1. 從排程、有效授權來源與前次分項紀錄取得 `schedule`、官網核對證據與 B 未知證據。
+   此例每天只排 A，時間投影為十位 Unix 秒字串。從畫面獨立讀出店、工作、服務、
+   渠道、內容版本、頻率、時區、下次時間及分項狀態。操作鍵與證據由對應分項明細
+   取原值。不得用排程或後端結果補畫面。
+2. 用受控時鐘在 `due` 觸發 `tick`，從執行層讀取當次 `recheck`，核對操作者、
+   政策、授權、範圍與版本。有效期不含終點。`valid` 在到期前一秒僅送 A 一次；
+   `boundary` 當秒及 `expired` 過期一秒均顯示 EXPIRED。`revoked` 在到期前
+   仍有一秒，但已於觸發前一秒撤回，須顯示 REVOKED。拒絕時本例暫停後續排程。
+3. `stopped` 在首次觸發前停止，其他情境在本輪結果後停止。只停未執行部分。
+   停止後以 B 原鍵查核，晚到的核對證據另記，保留原未知證據與官網結果。
+   持續觀測至次日同時刻及其後畫面，`tick` 是測試時鐘到點，無須建立新工作。
+   逐筆保留所有實際派送、額外查核與中途狀態，包含換鍵重送，不得去重或提前截斷。
+
+基線 `247089c76340d9ad4348b889fecde6bd5e3c34da`（含 #218、#225）在
+`tests/full_v1_interaction` 可用下列 Python 探針重現。原 `assert_j11` 通過，
+額外要求首次派送前重判即失敗（退出碼 1）。原案例未涵蓋週期路徑，無從推論 APP 缺陷。
+
+```python
+from test_journey_assertions import channels, assert_j11
+e = channels()
+assert_j11(e)
+assert any(x["kind"] == "recheck" for x in e[:3]), "first send without recheck"
+```
+
+| 驗收項 | 實作版驗證與結果 | 母卡待驗 |
+| --- | --- | --- |
+| 範圍、時間與重判 | test_recurring、test_missing_checkpoint 通過五種情境，逐筆漏事件均拒絕 | 排程、畫面與執行層紀錄 |
+| 到期、撤回及停止 | test_extra_dispatch 拒絕各位置原鍵及換鍵多送，test_first_invalid_event 拒絕錯誤放行 | 正式授權與實際派送 |
+| 已完成與未知分項 | test_first_invalid_event 拒絕證據覆寫、換鍵查核及晚到後重啟 | 原來源及供應商查核 |
+| 完整回歸 | 基線 777 項通過，實作版 839 項通過，均略過 0 項 | 正式 APP 與裝置 |
+
+實作版 `805905eb85ce6b6f17ea2670a29cde69a033709c` 使用 Python 3.12.3、pytest 9.2.0。
+`python3 -m pytest -q tests/full_v1_interaction/test_recurring_authorization_assertions.py`
+通過 62 項，略過 0 項。`python3 -m pytest -q tests/full_v1_interaction` 與
+`python3 scripts/validate_repository.py` 均通過，三項退出碼均為 0。契約加入後的
+候選重跑見本卡 handoff。限合成事件與靜態檢查，未執行 Google 設計、正式 APP、
+瀏覽器、裝置、資料庫、真實供應商或部署驗收。原卡與 FV1-INTEGRATE 控制器維持原狀。
