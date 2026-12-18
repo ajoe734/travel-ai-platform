@@ -16,7 +16,7 @@ run_attempt 須為正整數或無前導零的正整數字串。雙方明列時�
 059 另需供應商測試或正式環境收據的 非空 account_scope。
 operations 陣列必須恰含 read、write、verify、transfer 各一次，順序不限。
 缺項逐一列為 missing_operation_<名稱>，重複、未知或格式錯誤亦保留 external_pending。
-清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕整份清單或該份收據。
+歸屬索引、清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕該份輸入。
 
 報告 rows 依矩陣列出每項 status、issues，核對一致的執行另附 evidence（不含日誌）。
 evidence.raw_sha256 核對收據原始位元組，同行 manifest_row_sha256 核對清單申報。
@@ -76,9 +76,9 @@ def read_matrix(path=MATRIX, index=INDEX):
         matrix[key] = {"features": cells[2].split("、"), "expected": cells[4]}
     if set(matrix) != {f"V1-AT-{n:03}" for n in range(1, 61)}:
         raise ValueError("矩陣編號缺漏或未知")
-    # #23 的索引在基準 dev 尚未合併。存在時沿用歸屬，不能用它推定通過。
+    # 歸屬索引為選填，僅補充任務歸屬，不能用它推定通過。
     if index.exists():
-        owners = json.loads(index.read_text(encoding="utf-8"))["acceptance"]
+        owners = parse_evidence_json(index.read_bytes())["acceptance"]
         if not isinstance(owners, dict) or owners.keys() != matrix.keys():
             raise ValueError("歸屬索引編號不符")
         for key, spec in matrix.items():
