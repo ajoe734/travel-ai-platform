@@ -41,7 +41,7 @@ PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RUN_GROUP = re.compile(r"^##\[group\]Run\s+", re.IGNORECASE)
 CHECKOUT_GROUP = re.compile(r"actions/checkout(?=@|\s|$)", re.IGNORECASE)
-CHECKOUT_CMD = re.compile(r"^\[command\](?:/\S+/)?git log -1 --format=(.*)$")
+GIT_LOG_CMD = re.compile(r"^\[command\](?:/\S+/)?git\s+log(?=\s|$)")
 FULL_SHA = re.compile(r"(?P<quote>'?)(?P<sha>[0-9a-f]{40})(?P=quote)")
 RAW_SUFFIXES = (".log", ".txt")
 BINDING_FIELDS = ("run_id", "run_attempt", "job")
@@ -107,9 +107,11 @@ def parse_ci_log(text):
         step_found = []
         pos = number + 1
         while pos < end:
-            command = CHECKOUT_CMD.fullmatch(lines[pos].strip())
+            line = lines[pos].strip()
+            command = GIT_LOG_CMD.match(line)
             if command:
-                if command[1] not in ("%H", "'%H'"):
+                # 不支援的參數也算一次檢出嘗試，不能沿用同一步驟的其他 SHA。
+                if line[command.end():] not in (" -1 --format=%H", " -1 --format='%H'"):
                     step_found.append(None)
                     pos += 1
                     continue
