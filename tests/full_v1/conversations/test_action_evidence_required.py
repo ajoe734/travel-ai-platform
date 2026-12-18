@@ -41,5 +41,6 @@ def test_reply_access_only_reads_state_for_plain_replies():
     access = ReplyAccess(IdentityResolver(lambda *_: None, lambda *_: None), read_state)
     assert access.allows(REPLY)
     assert not access.allows(ACTION)
-    assert not access.allows(replace(REPLY, operation_key="op-1"))
+    for key in ("op-1", "", "  "):
+        assert not access.allows(replace(REPLY, operation_key=key))
     assert reads == [("t", "c")]
