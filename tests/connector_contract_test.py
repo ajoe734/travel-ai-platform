@@ -44,6 +44,17 @@ ROOT = Path(__file__).resolve().parents[1]
 BUSINESS_OPERATION_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]*:[A-Za-z0-9_.:-]+$")
 
 
+class SuccessEvidenceTest(unittest.TestCase):
+    def test_requires_nonempty_tuple_of_nonblank_strings(self) -> None:
+        for refs in ("proof", {"proof": 1}, ["proof"], None, (), ("",), ("proof", " \t"), ("proof", 1)):
+            with self.subTest(refs=refs), self.assertRaisesRegex(ValueError, "evidence"):
+                Succeeded("ref", {}, refs, fixtures.FIXED_NOW)
+
+    def test_preserves_order_duplicates_and_original_text(self) -> None:
+        refs = (" proof:B ", "proof:A", "proof:A")
+        self.assertEqual(Succeeded("ref", {}, refs, fixtures.FIXED_NOW).evidence_refs, refs)
+
+
 class BusinessKeyFixtureShapeTest(unittest.TestCase):
     def test_fixture_business_keys_match_domain_business_operation_key(self) -> None:
         for key in ("booking.create:case-exp-001", "booking.create:case-pms-001", "publication.update:offer-42-ota-a"):

@@ -26,7 +26,7 @@ def test_takeover_blocks_old_and_new_turn_outputs():
     for output in (REPLY, ACTION, replace(REPLY, turn_id="new", state_version=1),
                    replace(ACTION, turn_id="new", state_version=1)):
         assert decide_output(state, output).reason == "HUMAN_HANDLING"
-    assert decide_output(AI, REPLY).allowed and decide_output(AI, ACTION).allowed
+    assert decide_output(AI, REPLY).allowed and decide_output(AI, ACTION, frozenset()).allowed
 
 
 def test_other_case_unaffected():
@@ -84,7 +84,7 @@ def test_unknown_sent_operation_requires_check_first():
     returned = apply_event(human(), BACK).state
     action = replace(ACTION, state_version=2)
     assert decide_output(returned, action, frozenset({"op-1"})).reason == "CHECK_REQUIRED"
-    assert decide_output(returned, action).allowed
+    assert decide_output(returned, action, frozenset()).allowed
 
 
 def test_resume_keeps_only_confirmed_visible_context():
@@ -132,7 +132,7 @@ def test_dual_channel_visibility_rechecked_after_handback_and_tenant_split():
 
 def test_interleaved_send_and_takeover():
     # 送出前人員先接手：阻止；接手事件晚於送出判定：以送出當下權威狀態為準，已送者走查核。
-    sent_ok = decide_output(AI, ACTION)
+    sent_ok = decide_output(AI, ACTION, frozenset())
     assert sent_ok.allowed
     state = human()
     assert decide_output(state, ACTION).reason == "HUMAN_HANDLING"

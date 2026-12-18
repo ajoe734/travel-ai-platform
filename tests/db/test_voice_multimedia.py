@@ -33,7 +33,7 @@ def test_correction_supersedes_old_voice_turn_without_cancelling_the_case(conn, 
                         VALUES (%s,%s,%s,'ACTION','booking.create','voice-test-booking','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','{}'::jsonb,'WAITING','v1','{}'::jsonb)""", (tenant_a, task_id, work_id))
         playback_id = service.create_playback(conn, tenant_id=tenant_a, session_id=session["id"], demand_revision=1)
         service.set_playback_status(conn, tenant_id=tenant_a, playback_id=playback_id, status="PLAYING")
-        demand_revision = service.interrupt_for_correction(conn, tenant_id=tenant_a, session_id=session["id"])
+        demand_revision = service.interrupt_for_correction(conn, tenant_id=tenant_a, session_id=session["id"], expected_demand_revision=1)
         turn_status = conn.execute("SELECT status FROM voice_turn WHERE tenant_id=%s AND session_id=%s", (tenant_a, session["id"])).fetchone()[0]
         playback_status = conn.execute("SELECT status FROM voice_playback WHERE tenant_id=%s AND id=%s", (tenant_a, playback_id)).fetchone()[0]
         task_status = conn.execute("SELECT status FROM execution_task WHERE tenant_id=%s AND id=%s", (tenant_a, task_id)).fetchone()[0]
@@ -128,7 +128,7 @@ def test_media_recording_payment_ownership_and_transport_rejections(conn, tenant
         for transport in ("AUDIO_MESSAGE", "LINE_NATIVE_CALL", "SIP"):
             with pytest.raises(ValueError):
                 service.create_session(conn, tenant_id=tenant_a, case_id=case_id, transport=transport, provider_session_ref="rejected-" + transport, recording_policy={}, recording_notice_given=False)
-        session = service.create_session(conn, tenant_id=tenant_a, case_id=case_id, transport="WEBRTC", provider_session_ref="webrtc-media-1", recording_policy={}, recording_notice_given=False)
+        session = service.create_session(conn, tenant_id=tenant_a, case_id=case_id, transport="WEBRTC", provider_session_ref="webrtc-media-1", recording_policy={"recording": True}, recording_notice_given=False)
         service.set_recording_status(conn, tenant_id=tenant_a, session_id=session["id"], status="NOTICE_GIVEN")
         service.set_recording_status(conn, tenant_id=tenant_a, session_id=session["id"], status="RECORDING")
         service.set_recording_status(conn, tenant_id=tenant_a, session_id=session["id"], status="REDACTED")

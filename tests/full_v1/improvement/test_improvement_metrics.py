@@ -11,7 +11,7 @@ from services.insights.service import InsightService
 
 
 AT = "2026-01-01T10:00:00Z"
-OTA = Source("t", "shop", "ota", "v1", AT, "Asia/Taipei", "order")
+OTA = Source("t", "shop", "ota", "v1", "2026-01-02T00:00:00Z", "Asia/Taipei", "order")
 PMS = replace(OTA, ref="pms", version="v2")
 SALE = Order("a", AT, "TWD", 1200, 200, {"commission": 100, "service": 300}, "verified-1",
              currency_scale_ref="twd-v1")

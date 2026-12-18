@@ -7,14 +7,16 @@ proposal usable by ENG-08 only after its required asset uses remain valid.
 from __future__ import annotations
 
 import uuid
-from urllib.parse import urlparse
+from datetime import date, datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 from db.repository import insight_repository as repo
 from services.authorization import canonical_json
-from services.authorization.temporal import is_at_or_before
+from services.authorization.temporal import is_at_or_before, parse_timestamp
 from services.publication import PublicationService
 from . import observation_window as ow
+from .improvement_metrics import validate_source_binding
 
 
 class InsightError(ValueError):
@@ -91,8 +93,40 @@ def _append_event(conn, binding, kind, body, refs):
                            body=body, source_refs=refs)
 
 
+def _result_hash(item):
+    # 單筆查詢結果排除歸屬與假說，整批事件摘要則包含三者。
+    fields = ("query_version", "metric_key", "period_start", "period_end", "numerator",
+              "denominator", "coverage", "case_dedupe_version", "observed_facts", "evidence_refs")
+    return canonical_json.payload_hash({key: item[key] for key in fields})
+
+
 def _read_results(conn, plan, event):
-    rows = repo.observation_results(conn, plan, event["ids"])
+    rows = repo.observation_results(conn, plan, event.get("ids"))
+    zone = ow.source_zone(plan["timezone"])
+    days = ow._boundaries(date.fromisoformat(plan["start"]), date.fromisoformat(plan["end"]), zone)
+    before, start, end = ow.local_cutoffs(days, zone)
+    periods = {"baseline": (before, start), "observation": (start, end)}
+    items = []
+    hashes = set()
+    for row in rows:
+        bounds = periods.get(row["coverage"].get("period"))
+        if not bounds or row["result_hash"] in hashes:
+            raise InsightError("OBSERVATION_LINEAGE_INVALID")
+        # timestamptz 只保留時刻。先驗證，再用寫入時的當地午夜重建摘要（含跳時日）。
+        item = {key: value for key, value in row.items() if key not in ("id", "result_hash")}
+        for key, cutoff in zip(("period_start", "period_end"), bounds):
+            value = row[key]
+            instant = value if isinstance(value, datetime) else parse_timestamp(value)
+            if instant != cutoff.astimezone(timezone.utc):
+                raise InsightError("OBSERVATION_LINEAGE_INVALID")
+            item[key] = cutoff.isoformat()
+        if _result_hash(item) != row["result_hash"]:
+            raise InsightError("OBSERVATION_LINEAGE_INVALID")
+        hashes.add(row["result_hash"])
+        items.append(item)
+    if ({item["coverage"]["period"] for item in items} != periods.keys()
+            or canonical_json.payload_hash(items) != event.get("digest")):
+        raise InsightError("OBSERVATION_LINEAGE_INVALID")
     return {"plan": plan, "state": "RECORDED", "evaluated_at": event["evaluated_at"], "results": rows}
 
 
@@ -138,7 +172,7 @@ class InsightService:
             digest = canonical_json.payload_hash(items)
             previous = _event(conn, binding, "result")
             if previous:
-                if previous["digest"] != digest:
+                if previous.get("digest") != digest:
                     raise InsightError("OBSERVATION_RESULT_CONFLICT")
                 return _read_results(conn, plan, previous)
             rows = [self.record_observation(conn, **item) for item in items]
@@ -166,23 +200,27 @@ class InsightService:
                            hypotheses: list[dict[str, Any]], evidence_refs: list[dict[str, Any]], insight_id: str | None = None) -> dict[str, Any]:
         if is_at_or_before(period_end, period_start):
             raise InsightError("INSIGHT_PERIOD_INVALID")
-        if any(not fact.get("source_ref") for fact in observed_facts):
+        if not isinstance(observed_facts, list) or any(
+                not isinstance(fact, dict) or not isinstance(fact.get("source_ref"), str)
+                or not fact["source_ref"].strip() for fact in observed_facts):
             raise InsightError("OBSERVED_FACT_SOURCE_REQUIRED")
+        if query_version in ("improvement-v1", "improvement-v2"):
+            try:
+                validate_source_binding(observed_facts, evidence_refs)
+            except ValueError as exc:
+                raise InsightError("IMPROVEMENT_SOURCE_BINDING_INVALID") from exc
         if any("source_ref" in hypothesis for hypothesis in hypotheses):
             raise InsightError("HYPOTHESIS_MUST_NOT_MASQUERADE_AS_FACT")
         if any(not isinstance(value, str) or not value.strip() for value in (query_version, metric_key, case_dedupe_version)):
             raise InsightError("INSIGHT_REPRODUCIBILITY_METADATA_REQUIRED")
         if not all(isinstance(value, dict) and value for value in (numerator, denominator, coverage)):
             raise InsightError("INSIGHT_MEASURE_STRUCTURE_REQUIRED")
-        # Hypotheses are recorded alongside a result, but must not alter the
-        # identity of the controlled query result which they interpret.
-        result = {"query_version": query_version, "metric_key": metric_key, "period_start": period_start, "period_end": period_end,
-                  "numerator": numerator, "denominator": denominator, "coverage": coverage, "case_dedupe_version": case_dedupe_version,
-                  "observed_facts": observed_facts, "evidence_refs": evidence_refs}
-        return repo.create_insight(conn, tenant_id=tenant_id, insight_id=_id(insight_id), case_id=case_id, query_version=query_version,
-            metric_key=metric_key, period_start=period_start, period_end=period_end, numerator=numerator, denominator=denominator,
-            coverage=coverage, case_dedupe_version=case_dedupe_version, observed_facts=observed_facts, hypotheses=hypotheses,
-            evidence_refs=evidence_refs, result_hash=canonical_json.payload_hash(result))
+        item = dict(tenant_id=tenant_id, case_id=case_id, query_version=query_version,
+                    metric_key=metric_key, period_start=period_start, period_end=period_end,
+                    numerator=numerator, denominator=denominator, coverage=coverage,
+                    case_dedupe_version=case_dedupe_version, observed_facts=observed_facts,
+                    hypotheses=hypotheses, evidence_refs=evidence_refs)
+        return repo.create_insight(conn, **item, insight_id=_id(insight_id), result_hash=_result_hash(item))
 
     def propose_change(self, conn: Any, *, tenant_id: str, case_id: str, work_id: str, insight_id: str | None,
                        evidence_refs: list[dict[str, Any]], hypothesis_refs: list[dict[str, Any]], content_diff: dict[str, Any],

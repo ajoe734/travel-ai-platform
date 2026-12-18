@@ -58,6 +58,7 @@ def test_gap_then_repair_and_restart(setup, app_database_url):
     note = str(uuid4())
     with db.tenant_transaction(conn, tenant):
         write(conn, tenant, "ACTIVE")
+        write(conn, tenant, "GRANTED")
         args = attempt(conn, tenant, work, note)
         with pytest.raises(ValueError, match="missing original"):
             append_notification_dispatch(conn, **args)
@@ -113,6 +114,7 @@ def test_wrong_binding(setup, change):
     note = str(uuid4())
     with db.tenant_transaction(conn, tenant):
         write(conn, tenant, "ACTIVE")
+        write(conn, tenant, "GRANTED")
         first = result(conn, tenant, note)
     with pytest.raises(ValueError):
         with db.tenant_transaction(conn, tenant):
@@ -131,14 +133,16 @@ def test_rollback_and_retry(setup, tenant_b):
         with db.tenant_transaction(conn, tenant):
             result(conn, tenant, note)
             args = attempt(conn, tenant, work, note)
-            with pytest.raises(ValueError, match="missing channel"):
+            with pytest.raises(ValueError, match="CONSENT_NOT_CURRENT"):
                 append_notification_dispatch(conn, **args)
             write(conn, tenant, "ACTIVE")
+            write(conn, tenant, "GRANTED")
             append_notification_dispatch(conn, **args)
             raise RuntimeError("rollback")
     assert rows(conn, tenant, note) == []
     with db.tenant_transaction(conn, tenant):
         write(conn, tenant, "ACTIVE")
+        write(conn, tenant, "GRANTED")
         first = result(conn, tenant, note)
         args = attempt(conn, tenant, work, note)
         for change in (dict(task_id=str(uuid4())), dict(attempt_id=str(uuid4())), dict(tenant_id=tenant_b)):
@@ -157,8 +161,6 @@ def test_rollback_and_retry(setup, tenant_b):
     assert not _replay(conn, tenant_b, note).state.attempts
     assert rows(conn, tenant, note) == [(1, "RESULT", first), (2, "DISPATCH", second)]
     _receipt(conn, tenant, note, args["attempt_id"], "FAILED")
-    with db.tenant_transaction(conn, tenant):
-        write(conn, tenant, "GRANTED")
     assert _replay(conn, tenant, note).resend.action == "RESEND_NOTIFICATION"
     with db.tenant_transaction(conn, tenant):
         later = attempt(conn, tenant, work, note, task=args["task_id"], number=2)
@@ -185,6 +187,7 @@ def test_concurrent_retries(setup, app_database_url, case):
             expected = [(1, "RESULT", first)]
             if case == "DISPATCH":
                 write(conn, tenant, "ACTIVE")
+                write(conn, tenant, "GRANTED")
                 args = attempt(conn, tenant, work, note)
                 expected.append((2, "DISPATCH", append_notification_dispatch(conn, **args)))
             future = pool.submit(retry, other)
@@ -212,6 +215,7 @@ def test_optional_reminder_and_late_delivery(setup):
     snapshot = dict(required=False, route=ROUTE_V1)
     with db.tenant_transaction(conn, tenant):
         write(conn, tenant, "ACTIVE")
+        write(conn, tenant, "GRANTED")
         result(conn, tenant, note, **snapshot)
         append_reminder_event(conn, **command(tenant, note))
         args = attempt(conn, tenant, work, note, **snapshot)

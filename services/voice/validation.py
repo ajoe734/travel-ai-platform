@@ -40,9 +40,13 @@ def confirmed_fields_are_valid(fields: object) -> bool:
     required = {"service_date", "timezone", "party_size", "amount_minor_units", "currency"}
     if not required <= fields.keys() or set(fields) - required:
         return False
+    zone = fields["timezone"]
+    # Host-specific TZif files can load successfully without identifying a service zone.
+    if type(zone) is not str or zone.rsplit("/", 1)[-1].lower() in ("localtime", "posixrules"):
+        return False
     try:
         date.fromisoformat(fields["service_date"])
-        ZoneInfo(fields["timezone"])
+        ZoneInfo(zone)
     except (TypeError, ValueError, ZoneInfoNotFoundError):
         return False
     return (

@@ -36,6 +36,8 @@ def test_stale_request(conn, tenant_a, app_database_url, call):
     with db.tenant_transaction(conn, tenant_a):
         with pytest.raises(TransferDestinationRejected):
             voice.request_transfer(conn, **scope, destination_ref="desk")
+        case = case_repository.get_case(conn, **case_key)
+        assert (case["current_owner"], case["owner_revision"]) == (HUMAN, revision + 1)
         assert voice_repository.get_session(conn, **scope)["status"] == "ACTIVE"
         assert not conn.execute(
             "SELECT id FROM voice_transfer WHERE tenant_id=%s AND session_id=%s",
@@ -60,6 +62,11 @@ def test_connected_order(conn, tenant_a, tenant_b, app_database_url, call, human
         assert case["current_owner"] == (HUMAN if human_first else {
             "actor_kind": "HUMAN_MERCHANT", "actor_id": "transfer:" + transfer,
         })
+        assert conn.execute(
+            """SELECT count(*) FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s
+               AND aggregate_type='VoiceTransfer' AND event_type='VoiceTransferConnected'""",
+            (tenant_a, transfer),
+        ).fetchone() == (1,)
     if not human_first:
         assert take_over(app_database_url, case_key) == revision + 2
 

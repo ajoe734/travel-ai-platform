@@ -33,6 +33,7 @@ from scripts.full_v1_recovery import (
     find_pg_tool,
     offline,
 )
+from services.authorization import canonical_json
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "scripts/full_v1_recovery.py"
@@ -426,7 +427,7 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
             assert booking_task["status"] == "DONE"
             snapshot = booking_task["request_snapshot"]
             assert booking_task["business_key"] == "booking.create:" + snapshot["quote_id"]
-            assert booking_task["request_hash"] == request_hash(snapshot)
+            assert booking_task["request_hash"] == canonical_json.payload_hash(snapshot)
             assert (snapshot["session_id"], snapshot["party_size"]) == (SESSION_ID, 2)
             quote = fulfillment_repository.get_quote_snapshot(
                 app_conn, tenant_id=tenant_a, quote_id=snapshot["quote_id"],
