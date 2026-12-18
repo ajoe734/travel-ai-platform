@@ -1,4 +1,4 @@
-# Full V1 互動觀測契約增補 v1.2
+# Full V1 互動觀測契約增補 v1.3
 
 FV1-INTERACTION-DEV-2 接回母卡 FV1-INTERACTION。基線為 dev 的
 `5be7dcd227cf34331f82fdbd6de5a422b781d347`，含 `b0f89cb`。依
@@ -41,6 +41,7 @@ J-01、11、15 未觀測的互動。這是新增演練，沒有改動原旅程�
 `assert_without_audio` 演練商家無法播放、旅客改口後舊保留尚待查核。
 通話中與音訊結束後都讀取狀態文字、需求文字、結果文字、可操作項及工作完成狀態。
 通話中可接手，結束後仍可查核。此例沒有完成證據，兩次均須未完成。
+兩筆 `view` 都須獨立收集 `actions` 和 `controls`，詳見下方 v1.3。
 兩組演練的文字及操作集合以測試樣本為固定輸入，操作按樣本順序列舉並保留重複與額外項，
 不限制 Google 版面順序，也不授予業務操作權。
 
@@ -117,3 +118,38 @@ J-01、11、15 未觀測的互動。這是新增演練，沒有改動原旅程�
 104 項通過，`python3 -m pytest -q tests/full_v1_interaction` 500 項通過，
 `python3 scripts/validate_repository.py` 通過，退出碼均為 0。交審版結果與 PR 見本卡
 handoff。僅驗證合成觀測與倉庫完整性，未執行瀏覽器、實機、資料庫、供應商或上線驗收。
+
+### v1.3 無音訊接手與查核（FV1-INTERACTION-DEV-10）
+
+FV1-INTERACTION 的 UI-05 接回點為 `assert_without_audio`。FV1-APP 收集器在同一店、
+授權、工作與通話範圍內，保留 `actions` 的完整文字，並依 v1.2 四欄格式另交
+`controls`。下表依演練順序列出每筆操作，兩個觀測點都不接受純文字舊格式。
+
+| 觀測點 | id（元件實際綁定動作） | label（元件標籤） | visible | operable |
+| --- | --- | --- | --- | --- |
+| #2 通話中 | takeover | 接手 | true | true |
+| #2 通話中 | check_hold | 查核保留 | true | true |
+| #4 通話已結束 | check_hold | 查核保留 | true | true |
+
+`id` 是本演練識別。可見性與可操作性須分別從使用者端取得布林值，不可由文字、
+後端結果或另一欄推算。逐筆保留隱藏、停用、重複與額外控制項。結束後即使接手
+已停用或隱藏，仍有該控制項就不通過。查核保留仍須可操作，兩次均維持 `complete=false`。
+
+基線 `09de725016bfbab72ea91d2d9193ff8087194cd4` 的 `silent()` 兩筆畫面都只有
+操作文字，直接呼叫 `assert_without_audio(silent())` 通過。僅加入
+[專項測試](../../tests/full_v1_interaction/test_without_audio_controls.py)，執行
+`python3 -m pytest -q tests/full_v1_interaction/test_without_audio_controls.py -k text_only`，
+再於實作版 `6664aac9152cadca86dddb272bbcd03495f93651` 重跑。
+
+| 觸發情境 | 斷言與驗證位置 | 基線 → 實作版 | 母卡待驗 |
+| --- | --- | --- | --- |
+| 缺控制項觀測 | `view`、`test_text_only`、`test_observation_gaps` | 純文字未拋錯，專項篩選退出 1 → 於 #2 拒絕，退出 0，逐欄移除亦涵蓋 #4 | 正式收集器 |
+| 查核缺失、錯標、錯綁、重複或多出操作 | `test_hold_control`、`test_swapped_bindings` | 原只比對操作文字 → 在受影響的畫面拒絕 | 元件動作綁定 |
+| 不可見、停用或數字冒充布林 | `_check_control_flags`、`test_unusable_control` | 原未觀測 → 三筆操作逐欄拒絕 | 瀏覽器及實機操作 |
+| 通話後殘留接手 | `test_takeover_after_end`、`test_wrong_audio` | 原僅查文字與未完成狀態 → 保留既有核對並於 #4 拒絕殘留 | 實際通話結束流程 |
+
+實作版移除上述命令的 `-k text_only` 後 39 項通過。
+`python3 -m pytest -q tests/full_v1_interaction` 基線 500 項、實作版 539 項通過，
+兩版 `python3 scripts/validate_repository.py` 通過，以上均退出 0。交審版結果見本卡
+handoff，CI 與 Antigravity2 獨審依同版候選記錄。此處僅驗證離線合成觀測與倉庫完整性，
+未執行正式收集器、瀏覽器、實機、資料庫、真實供應商或上線驗收。
