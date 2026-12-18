@@ -42,11 +42,11 @@ ScaleLookup = Callable[[str, str], int | None]
 
 
 def _price(total: Mapping[str, str], scale_for: ScaleLookup) -> str | None:
-    if not isinstance(total, Mapping):
+    if not isinstance(total, Mapping) or set(total) != {"amount_minor_units", "currency", "currency_scale_ref"}:
         return None
-    units = total.get("amount_minor_units")
-    currency = total.get("currency")
-    ref = total.get("currency_scale_ref")
+    units = total["amount_minor_units"]
+    currency = total["currency"]
+    ref = total["currency_scale_ref"]
     if (type(units) is not str or not re.fullmatch(r"0|[1-9][0-9]*", units)
             or type(currency) is not str or not re.fullmatch("[A-Z]{3}", currency)
             or type(ref) is not str or not ref.strip() or len(ref) > 100):
