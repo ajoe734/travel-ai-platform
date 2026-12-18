@@ -62,8 +62,10 @@ def _price(total: Mapping[str, str], scale_for: ScaleLookup) -> str | None:
 
 def _render(terms: OrderTerms, locale: str, scale_for: ScaleLookup) -> str | None:
     zone = terms.time_zone
+    # 主機的本地時間與預設規則也可能是可載入的 TZif 檔。
     if (type(terms.service_date) is not date or type(zone) is not str
             or not re.fullmatch(r"[A-Za-z0-9_+/-]+", zone)
+            or zone.rsplit("/", 1)[-1].lower() in ("localtime", "posixrules")
             or type(terms.meeting_point) is not str or terms.meeting_point not in _POINTS
             or type(terms.restrictions) is not tuple or not terms.restrictions
             or any(type(code) is not str or code not in _LIMITS for code in terms.restrictions)):
