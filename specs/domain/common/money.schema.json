@@ -19,6 +19,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 100,
+      "pattern": "\\S",
       "description": "Reference to the versioned currency/connector configuration that defines minor-unit scale for a currency (SD credit-and-refund.md §2: 'not all currencies are two decimals'). Not a literal decimal count, because scale is a configured, versioned fact, not a constant baked into this schema."
     },
     "MinorUnitsAmount": {
