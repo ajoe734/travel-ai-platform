@@ -35,7 +35,7 @@ def test_resume_rejects_invalid_unknown_operations(keys):
 
 
 def test_only_exact_unknown_action_requires_check():
-    assert decide_output(AI, ACTION) == decide_output(AI, ACTION, frozenset()) == Verdict(True, "OK")
+    assert decide_output(AI, REPLY) == Verdict(True, "OK")
     assert decide_output(AI, ACTION, frozenset({"op-123"})).allowed
     assert decide_output(AI, ACTION, frozenset({" op-1 "})).allowed
     assert decide_output(AI, ACTION, frozenset({"op-1"})) == Verdict(False, "CHECK_REQUIRED")

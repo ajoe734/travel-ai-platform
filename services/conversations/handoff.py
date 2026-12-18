@@ -1,6 +1,7 @@
 """人工接手與交還判定。純函式，不保存狀態；權威狀態與版本由呼叫端自持久層讀入並以條件更新寫回。"""
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import Literal
 
 from services.conversations.identity_resolution import CaseView
@@ -107,20 +108,30 @@ class Verdict:
     allowed: bool
     reason: Literal[
         "OK", "TENANT_MISMATCH", "HUMAN_HANDLING", "STALE_VERSION", "CHECK_REQUIRED",
+        "EVIDENCE_REQUIRED",
     ]
 
 
+class _Evidence(Enum):
+    OMITTED = "omitted"
+
+
 def decide_output(
-    state: HandoffState, output: AiOutput, unknown_operations: frozenset[str] = frozenset(),
+    state: HandoffState, output: AiOutput,
+    unknown_operations: frozenset[str] | Literal[_Evidence.OMITTED] = _Evidence.OMITTED,
 ) -> Verdict:
     """送出前（含擬稿後、人員先接手的情況）以當下權威狀態重判；不信任輸出自帶的授權。
-    unknown_operations 由呼叫端自執行層讀入結果未知的 operation key。"""
+    unknown_operations 由呼叫端自執行層讀入結果未知的 operation key。ACTION 未取得清單時禁止送出。"""
     if (output.tenant_id, output.case_id) != (state.tenant_id, state.case_id):
         return Verdict(False, "TENANT_MISMATCH")
     if state.mode == "HUMAN":
         return Verdict(False, "HUMAN_HANDLING")
     if output.state_version != state.version:
         return Verdict(False, "STALE_VERSION")
+    if unknown_operations is _Evidence.OMITTED:
+        if output.kind == "ACTION":
+            return Verdict(False, "EVIDENCE_REQUIRED")
+        return Verdict(True, "OK")
     _require_identifiers(unknown_operations, "未知操作識別")
     if output.kind == "ACTION" and output.operation_key in unknown_operations:
         return Verdict(False, "CHECK_REQUIRED")
