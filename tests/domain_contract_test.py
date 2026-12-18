@@ -192,7 +192,7 @@ class MoneyContract(unittest.TestCase):
                     instance = {"decimal_string": value} if name == "NamedRatio" else value
                     self.assertFalse(validator.is_valid(instance))
 
-    def test_money_fields_and_scale_ref_length(self) -> None:
+    def test_money_fields_reject_trailing_newlines(self) -> None:
         validator = validator_for(self.schema_path, "#/$defs/Money")
         money = {"currency": "TWD", "amount_minor_units": "100", "currency_scale_ref": "s" * 100}
         validator.validate(money)
@@ -200,9 +200,22 @@ class MoneyContract(unittest.TestCase):
             for suffix in ("\n", "\r\n"):
                 with self.subTest(field=field, suffix=suffix):
                     self.assertFalse(validator.is_valid({**money, field: money[field] + suffix}))
-        for length in (0, 101):
-            with self.subTest(scale_ref_length=length):
-                self.assertFalse(validator.is_valid({**money, "currency_scale_ref": "s" * length}))
+
+    def test_currency_scale_ref(self) -> None:
+        scale = validator_for(self.schema_path, "#/$defs/CurrencyScaleRef")
+        money = validator_for(self.schema_path, "#/$defs/Money")
+        total = {"currency": "TWD", "amount_minor_units": "100"}
+        for ref in ("s", "twd-connector-v1", " twd-connector-v1 ", "s" * 100):
+            with self.subTest(valid=ref):
+                scale.validate(ref)
+                instance = {**total, "currency_scale_ref": ref}
+                money.validate(instance)
+                self.assertEqual(instance["currency_scale_ref"], ref)
+        for ref in ("", " ", "\t", "\n", " \t\r\n ", "s" * 101):
+            with self.subTest(invalid=ref, definition="CurrencyScaleRef"):
+                self.assertFalse(scale.is_valid(ref))
+            with self.subTest(invalid=ref, definition="Money"):
+                self.assertFalse(money.is_valid({**total, "currency_scale_ref": ref}))
 
 
 class CrossInstanceInvariants(unittest.TestCase):
