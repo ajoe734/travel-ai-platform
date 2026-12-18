@@ -180,3 +180,45 @@
 `python3 scripts/validate_repository.py` 與 `git diff --check 6909ac6` 通過，均退出 0。
 同版候選完整 SHA、hosted PostgreSQL 結果與連結記於本卡 PR 及 handoff。
 未執行真實通知、正式交易、部署或母卡外部驗收。
+
+## FV1-DELIVERY-DEV-12 任務快照與回執來源
+
+基線 dev `09de725016bfbab72ea91d2d9193ff8087194cd4`，含 #183 的 producer 精確比對。
+接回 FV1-DELIVERY 的 `services/fulfillment/service.py::send_notification` 時，依
+[派送寫入契約](notification_events.md) 建立正式任務並使用同一個 `replay_notification`。
+母卡仍負責正式 Work 完成條件與外部驗收。
+
+`_verify_dispatch_attempts` 在原租戶、任務、嘗試及雜湊查詢內讀取 migration 0002 的
+`request_snapshot` 物件。以 JSON 型別驗證 notification_id，另取移除此鍵後的欄位。
+
+- 僅含 notification_id 時沿用歷史契約，DISPATCH 仍須提供完整合法來源。
+- 快照含其他欄位時，依 `append_notification_dispatch` 的正式契約要求完整三欄。
+  缺任何一欄、null 或非法值都交由 `_expected_source` 拒絕。不可用事件或回執填補。
+- 快照及 DISPATCH 的 connector_account_id 以 UUID 等價比對，environment 限既有三種值，
+  producer 僅以 strip 判空，完整原文須相同。矛盾時在讀 inbox 前拋出 ValueError，
+  留待查核，不產生送達、完成或補送判定。兩者相符但 inbox 來源不符仍列 unlinked。
+
+### 修復與驗證證據
+
+`tests/db/full_v1_delivery/test_dispatch_snapshot_source.py` 使用
+`test_receipt_replay._notification` 寫入快照與相同請求雜湊的嘗試，以正式 outbox
+repository 還原矛盾事件。回執為合成資料，FAILED 對照另寫入有效渠道與同意。
+
+隔離 PostgreSQL 16 由 hosted workflow 執行 `pytest tests/db -v`，兩次皆無略過。
+
+- [只加測試](https://github.com/ajoe734/travel-ai-platform/actions/runs/50211976766/job/154858471090)
+  `18bab2c99c2646e664987ed88e511bca58b40ad3` 退出 1，11 失敗、671 通過。
+- [修正版](https://github.com/ajoe734/travel-ai-platform/actions/runs/50212211662/job/154859247853)
+  `92449c3e766735c857b75abda216ba5c57a717b8` 退出 0，683 通過，含通知 118 項。
+
+| 情境 | 舊版 | 修正版 |
+| --- | --- | --- |
+| test_conflicting_dispatch，帳號、環境、producer 或僅首尾空白不同，回執吻合 DISPATCH | 4 例 DELIVERED 且 requirement_met=True，4 例 FAILED 建議 RESEND_NOTIFICATION | 8 例重連後在唯讀交易重播兩次皆拒絕，八表筆數不變 |
+| test_partial_source_is_not_legacy | 逐欄缺漏 3 例未拋錯 | 3 例及新增的含 RESULT 但缺全部來源 1 例皆拒絕 |
+| test_matching_source_after_reconnect，完整快照與僅識別的歷史快照 | 兩例皆通過 | UUID 大小寫等價，producer 原文相同。跨租戶送達未採信，READ 與 UNKNOWN 不達標，DELIVERED 後晚到 ACCEPTED 不倒退。重連唯讀重播兩次結果相同，無補送目標，八表筆數不變 |
+
+修正版本機 `python3 -m pytest tests/full_v1/delivery -q` 65 通過，
+`python3 -m pytest tests --ignore=tests/db -q` 2,218 通過，
+`python3 -m pytest tests/db/full_v1_delivery -q --disable-warnings` 因未設隔離連線 118 略過，皆退出 0。
+交審版僅再更新本契約，`python3 scripts/validate_repository.py` 與 `git diff --check 09de725` 退出 0。
+最終候選與同版 CI 見本卡 PR 及 handoff。未向外部渠道發送、未部署或代驗母卡。
