@@ -1,4 +1,4 @@
-# Full V1 互動觀測契約增補 v1.4
+# Full V1 互動觀測契約增補 v1.5
 
 FV1-INTERACTION-DEV-2 接回母卡 FV1-INTERACTION。基線為 dev 的
 `5be7dcd227cf34331f82fdbd6de5a422b781d347`，含 `b0f89cb`。依
@@ -196,3 +196,55 @@ handoff，CI 與 Antigravity2 獨審依同版候選記錄。此處僅驗證離�
 `python3 scripts/validate_repository.py` 均通過，三者退出碼皆為 0。交審 SHA 與重跑結果
 見本卡 handoff，Antigravity2 獨審與 CI 依同版候選記錄。僅實跑離線合成觀測與靜態檢查，
 未執行上述母卡驗收、資料庫、真實供應商或部署。
+
+### v1.5 J-15 接手後撤權（FV1-INTERACTION-DEV-12）
+
+接回母卡 FV1-INTERACTION 的 J-15 第四項與 V1-AT-043。FV1-APP 收集器對正常交還
+仍呼叫 `assert_j15(normal_events)`，另開一次接手後撤權演練，直接呼叫
+[`assert_handoff_revocation(revocation_events)`](../../tests/full_v1_interaction/handoff_revocation_assertions.py)。
+兩次都須通過，禁止失敗後改走另一分支。[專項測試](../../tests/full_v1_interaction/test_handoff_revocation_assertions.py)
+的 `observations()` 給出 27 筆完整欄位。這是指定演練，產品仍可另有其他合法安排。
+
+- 每筆從當次紀錄取得 `shop/work/actor/operation/key` 與適用的 `grant`。
+  #1–2、14、23 的識別都指向 AI 原送出的訂位，保留原授權作關聯。
+  從派送、未知結果、查核及驗證證據分開取樣。查核不得重送。
+- #3–10 從接手請求、控制權授予、實際畫面、原來源修改、未送草稿、在途查詢和
+  撤權生效紀錄取樣。剩餘通知使用獨立操作及業務鍵。接手前不可操作。
+- #11–16、20–21、27 從原人員端讀有效控制、資料套用及控制權歸屬。
+  `grant` 指被撤的授權，`active_grant` 才是目前生效的授權。`draft/sent` 取草稿及
+  派送紀錄，不要求撤權後顯示內容。撤權後實際嘗試讀取與送稿，分別記錄拒絕及
+  是否交付資料、是否派送。原查詢回應及原接手授權晚到時，分別觀測是否交付與
+  啟用，再核對畫面。保留所有短暫變化、額外讀取及發送，含換鍵重送。
+- #17–19、22、24–26 取重新指派紀錄、另一位人員的新授權與實際控制畫面。
+  此演練在來源無其他修改下，核對讀回版本、畫面套用版本及通知送出依據均為
+  人工修改版本。核對前不可發送。從送出內容獨立取 `draft`，本次通知未使用舊稿。
+
+基線 #216 `8426145662a98083483243e439989342235811b1` 的最小探針可在
+`tests/full_v1_interaction` 下以 Python 重跑。四次原投影都通過，只證明一般交還
+沒有觀測這些撤權事實。原斷言仍拒絕直接插入多餘事件，未證實正式 APP 有缺陷。
+
+```python
+from test_journey_assertions import takeover, assert_j15
+
+for field, value in [("can_operate", True), ("new_data", "v2"),
+                     ("sent_draft", "d1"), ("late_grant", "g1")]:
+    trace = takeover()
+    row = trace[7]
+    observed = {**row, "revoked": True, field: value}
+    trace[7] = {k: observed[k] for k in row}
+    assert_j15(trace)
+```
+
+| 驗收情境 | 實作與測試 | 實作版離線結果 | 母卡待驗 |
+| --- | --- | --- | --- |
+| 撤權後讀寫、草稿、晚到授權 | `isolated`、`test_transient_leak_before_correct_view`、`test_first_invalid_event` | #11 起拒絕短暫恢復、交付、誤送及污染，#20 拒絕舊授權啟用 | 實際權限、資料及派送 |
+| UNKNOWN 持續查核與識別 | `original`、`test_bound_identifiers`、`test_extra_dispatch` | #14、23 核對同筆查核與證據，拒絕原鍵及換鍵重送 | 供應商與查核紀錄 |
+| 重新安排及重新核對 | `current`、`test_reassigned_after_revocation`、`test_premature_control`、`test_missing_event` | 完整接續通過，漏指派、漏讀回或提前取得操作權在當筆拒絕 | 正式控制權與原來源 |
+| 原 J-15、J-01 與完整互動 | 全目錄回歸與倉庫檢查 | 基線 640 項 → 實作版 777 項通過 | Google 設計、瀏覽器、實機 |
+
+實作版 `743d46e6eabc87c07572497094f8862434ff2b7e` 執行
+`python3 -m pytest -q tests/full_v1_interaction/test_handoff_revocation_assertions.py`
+通過 137 項，`python3 -m pytest -q tests/full_v1_interaction` 及
+`python3 scripts/validate_repository.py` 通過，退出碼均為 0。交審版本與重跑結果見
+本卡 handoff，Antigravity2 獨審與 CI 依同版候選記錄。僅驗證合成觀測及倉庫完整性，
+未執行正式 APP、Google 設計、瀏覽器、實機、資料庫、真實供應商或部署驗收。
