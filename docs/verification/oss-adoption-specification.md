@@ -28,3 +28,14 @@ CI gate 的程式變更接續 [PR #24](https://github.com/ajoe734/travel-ai-plat
 新增候選的精確正式版本、實際安裝、完整部署 SBOM、各模組及模型授權用途、安全掃描、負載、成本、備份復原、供應商帳號能力及正式部署仍須在相應實作取證。本次本機未跑完整 repository validator、全套資料庫回歸或真實電話／渠道／付款測試；文件 PR 的 hosted checks 應以該 PR 最新提交查看。
 
 沿用 PR #24 已做的盤點，不因它仍有上述邊界而重做相同工作；也不把掃描或測試尚未覆蓋的範圍寫為通過。完整第一版的全部業務情境與 Google 設計審查保持其原本待驗證狀態。
+
+
+## 2026-12-18 跨專案重用與 RAG 引擎複核
+
+新增 [17 跨專案重用與完整進度複核](../architecture/travel-ai-operating-heart/17-cross-project-reuse-and-progress-audit.md) 與 [ADR 0008](../adr/0008-drts-voice-and-ragflow-adoption.md)。
+
+- Travel 固定基線 dev 5b42f164...；DRTS main 35cf3d43...；DRTS PR #4072 仍 draft/open。
+- Travel 語音服務已有 durable session/turn/consent/query/transfer 業務紀錄，但 specs/voice 明示真實 SIP、電話帳號、錄音保存、STT、WebRTC signaling 尚未完成。
+- DRTS 有可重用 voice-media-worker/native duplex/PBX/recording/handoff 架構與程式，但 12/16 進度報告的最新整通測試仍失敗，媒體路徑為 ARI loopback；因此是重用來源，不是 Travel production 完成證據。
+- Travel source_context 有來源／用途／revision／authority 治理，但 repo 未見完整 RAG engine；正式 RAG 引擎改列 RAGFlow 優先整合，禁止自行建立 chunking／embedding／reranking pipeline。
+- 本次只新增／更新設計與進度文件；沒有安裝 RAGFlow、部署 Voice Gateway、改動資料庫 migration 或接通真實 provider。
