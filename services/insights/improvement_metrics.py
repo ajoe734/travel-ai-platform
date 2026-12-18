@@ -248,12 +248,12 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
 
 def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, minimum_sample):
     kind, zone = group[0].kind, group[0].timezone
-    evidence = [{"ref": s.ref, "version": s.version, "updated_at": s.updated_at,
-                 "status": s.status, "promotion": s.promotion} for s in group]
     cutoff = upper.astimezone(timezone.utc)
     stale = [s.ref for s in group if s.status == "ok" and parse_timestamp(s.updated_at) < cutoff]
     version = "v2" if kind == "order" else "v1"
     for axis, metric, unit, count, covered, numerator, details in _measures(kind, rows):
+        evidence = [{"ref": s.ref, "version": s.version, "updated_at": s.updated_at,
+                     "status": s.status, "promotion": s.promotion} for s in group]
         population = details.get("total_cases", count)
         partial = (bool(stale) or covered < population or details.get("minutes_covered", count) < count
                    or any(s.status == "partial" for s in group))
