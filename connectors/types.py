@@ -209,6 +209,8 @@ class Unknown:
     def __post_init__(self) -> None:
         _validate_status(self.status, "UNKNOWN")
         _validate_reconciliation_token(self.reconciliation_token)
+        if not isinstance(self.dispatch_evidence_ref, str) or not self.dispatch_evidence_ref.strip():
+            raise ValueError("UNKNOWN dispatch_evidence_ref must be a nonblank string (SD §3)")
         if self.external_reference is not None:
             _validate_external_reference(self.external_reference, "UNKNOWN")
 
@@ -226,11 +228,10 @@ class Failed:
 
     def __post_init__(self) -> None:
         _validate_status(self.status, "FAILED")
-        if self.side_effect_disposition is SideEffectDisposition.REVERSED and not self.compensation_ref:
-            raise ValueError(
-                "REVERSED must carry compensation_ref: a verified compensation, not just the "
-                "original effect (SD §3)"
-            )
+        if self.side_effect_disposition == SideEffectDisposition.REVERSED and (
+            not isinstance(self.compensation_ref, str) or not self.compensation_ref.strip()
+        ):
+            raise ValueError("REVERSED compensation_ref must be a nonblank string (SD §3)")
 
 
 OperationResult = Union[Succeeded, Pending, Unknown, Failed]
