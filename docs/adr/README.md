@@ -13,3 +13,4 @@
 
 變更 ADR 時，應列影響的欄位、命令、事件、驗收與相容策略；同一 PR 同步 SD，不以新名字另外建立第二套相同 domain。
 
+| [0008 DRTS 語音重用與 RAGFlow](0008-drts-voice-and-ragflow-adoption.md) | 以 DRTS Voice Gateway 作重用來源，RAGFlow 作首選 RAG 引擎，Travel 保留 domain adapter 與租戶授權 |
