@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:  # keep pure result-mapping tests dependency-light
@@ -19,7 +20,7 @@ from connectors.types import SideEffect, SideEffectDisposition
 from connectors.errors import CapabilityUnavailableError
 from db.repository import publication_repository as publications
 from services.authorization import canonical_json
-from services.authorization.temporal import is_at_or_before
+from services.authorization.temporal import is_at_or_before, parse_timestamp
 
 
 class PublicationError(ValueError):
@@ -40,6 +41,48 @@ class DispatchIntent:
 def _capability_reason(descriptor):
     return (f"CAPABILITY_UNAVAILABLE:{descriptor.support.value}:{descriptor.authorization_state.value}:"
             f"{descriptor.merchant_consent.value}:{descriptor.operational_availability.value}")
+
+
+def _parse_instant(value: Any) -> datetime:
+    """Normalize a timezone-aware datetime or ISO-8601 string to UTC."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise ValueError("timestamp is missing a UTC offset")
+        return value.astimezone(timezone.utc)
+    if isinstance(value, str) and value.strip():
+        return parse_timestamp(value)
+    raise ValueError("invalid timestamp")
+
+
+def _has_reliable_business_key_lookup(connector: Any) -> tuple[bool, str | None]:
+    """Verify read-only capability and deterministic business_key lookup contract."""
+    try:
+        connector.ensure_capability("publication.read", SideEffect.READ)
+    except CapabilityUnavailableError as exc:
+        return False, _capability_reason(exc.descriptor)
+    describe = getattr(connector, "describe_capability", None)
+    if not callable(describe):
+        return False, "RECONCILIATION_LOOKUP_UNSUPPORTED"
+    update_descriptor = describe("publication.update")
+    lookup = getattr(update_descriptor, "lookup", None) if update_descriptor is not None else None
+    if lookup is None:
+        return False, "RECONCILIATION_LOOKUP_UNSUPPORTED"
+    method = (getattr(lookup, "method", None) or "").strip()
+    uniqueness = (getattr(lookup, "uniqueness", None) or "").strip()
+    if not method or not uniqueness:
+        return False, "RECONCILIATION_LOOKUP_UNSUPPORTED"
+    if method == "business_key" or (method == "publication.update.lookup" and uniqueness == "business_key"):
+        return True, None
+    return False, "RECONCILIATION_LOOKUP_UNSUPPORTED"
+
+
+def _get_connector_method(connector: Any, name: str) -> Any | None:
+    """Resolve an explicit method without letting Mock(wraps=...) synthesize missing ones."""
+    wrapped = getattr(connector, "_mock_wraps", None)
+    if wrapped is not None and not hasattr(wrapped, name):
+        return None
+    method = getattr(connector, name, None)
+    return method if callable(method) else None
 
 
 def _structured_diff(base: dict[str, Any] | None, current: dict[str, Any]) -> dict[str, Any]:
@@ -303,22 +346,131 @@ class PublicationService:
         return connector.submit_publication(tenant_id, intent.business_key, intent.channel, str(intent.service_version), now,
                                             simulate_response_lost=simulate_response_lost)
 
-    def claim_reconciliation(self, conn: Any, *, tenant_id: str, publication_id: str, expected_revision: int) -> DispatchIntent:
-        """TX1: reserve a known submitted/unknown row before the read-only connector call."""
+    def claim_reconciliation(
+        self,
+        conn: Any,
+        *,
+        tenant_id: str,
+        publication_id: str,
+        expected_revision: int,
+        dispatch_stale_before: str | None = None,
+        now: str | None = None,
+    ) -> DispatchIntent:
+        """TX1: reserve a PENDING/UNKNOWN row or an expired DISPATCHING row before read-only I/O."""
         current = publications.get_publication(conn, tenant_id=tenant_id, publication_id=publication_id)
-        if current is None or current["revision"] != expected_revision or not current["reconciliation_token"]:
-            raise PublicationError("RECONCILIATION_CONTEXT_REQUIRED")
-        claimed = publications.claim_publication_reconciliation(conn, tenant_id=tenant_id, publication_id=publication_id,
-                                                                 expected_revision=expected_revision)
+        if current is None:
+            raise PublicationError("PUBLICATION_NOT_FOUND")
+        if current["revision"] != expected_revision:
+            raise PublicationError("PUBLICATION_VERSION_CONFLICT")
+        status = current["status"]
+        if status == "PENDING":
+            if not (current.get("reconciliation_token") or "").strip() or not (current.get("external_reference") or "").strip():
+                raise PublicationError("RECONCILIATION_CONTEXT_REQUIRED")
+            claimed = publications.claim_publication_reconciliation(
+                conn, tenant_id=tenant_id, publication_id=publication_id, expected_revision=expected_revision,
+            )
+        elif status == "UNKNOWN":
+            claimed = publications.claim_publication_reconciliation(
+                conn, tenant_id=tenant_id, publication_id=publication_id, expected_revision=expected_revision,
+            )
+        elif status == "DISPATCHING":
+            if dispatch_stale_before is None:
+                raise PublicationError("DISPATCH_IN_FLIGHT")
+            try:
+                cutoff = _parse_instant(dispatch_stale_before)
+                if now is not None and cutoff > _parse_instant(now):
+                    raise PublicationError("DISPATCH_STALE_BEFORE_INVALID")
+            except ValueError as exc:
+                raise PublicationError("DISPATCH_STALE_BEFORE_INVALID") from exc
+            try:
+                updated_at = _parse_instant(current.get("updated_at"))
+            except ValueError as exc:
+                raise PublicationError("DISPATCH_IN_FLIGHT") from exc
+            if updated_at > cutoff:
+                raise PublicationError("DISPATCH_IN_FLIGHT")
+            claimed = publications.claim_publication_reconciliation(
+                conn,
+                tenant_id=tenant_id,
+                publication_id=publication_id,
+                expected_revision=expected_revision,
+                dispatch_stale_before=cutoff.isoformat(),
+            )
+        else:
+            raise PublicationError("PUBLICATION_RECONCILIATION_NOT_ALLOWED")
         if claimed is None:
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         return DispatchIntent(claimed["id"], claimed["channel"], claimed["connector_account_id"], claimed["environment"],
                               claimed["business_key"], claimed["desired_version"], claimed["revision"])
 
-    def reconcile_publication(self, *, tenant_id: str, intent: DispatchIntent, reconciliation_token: str,
-                              connector: Any, now: str) -> OperationResult:
+    def reconcile_publication(
+        self,
+        *,
+        tenant_id: str,
+        intent: DispatchIntent,
+        reconciliation_token: str | None = None,
+        connector: Any,
+        now: str,
+    ) -> OperationResult:
         """Transaction-free connector readback; caller records in TX2."""
-        return connector.reconcile(tenant_id, intent.business_key, reconciliation_token, now)
+        token = (reconciliation_token or "").strip()
+        if token:
+            try:
+                connector.ensure_capability("publication.read", SideEffect.READ)
+                return connector.reconcile(tenant_id, intent.business_key, token, now)
+            except CapabilityUnavailableError as exc:
+                return Unknown(
+                    reconciliation_token=token,
+                    reason_code=_capability_reason(exc.descriptor),
+                    dispatch_evidence_ref=f"publication:reconcile-unavailable:{intent.business_key}",
+                    observed_at=now,
+                )
+
+        supported, reason = _has_reliable_business_key_lookup(connector)
+        if not supported:
+            return Unknown(
+                reconciliation_token="",
+                reason_code=reason or "RECONCILIATION_LOOKUP_UNSUPPORTED",
+                dispatch_evidence_ref=f"publication:lookup-unavailable:{intent.business_key}",
+                observed_at=now,
+            )
+
+        lookup_pub = _get_connector_method(connector, "lookup_publication")
+        if lookup_pub is not None:
+            try:
+                return lookup_pub(tenant_id, intent.business_key, now)
+            except CapabilityUnavailableError as exc:
+                return Unknown(
+                    reconciliation_token="",
+                    reason_code=_capability_reason(exc.descriptor),
+                    dispatch_evidence_ref=f"publication:lookup-unavailable:{intent.business_key}",
+                    observed_at=now,
+                )
+
+        generic_lookup = _get_connector_method(connector, "lookup")
+        if generic_lookup is not None:
+            try:
+                return generic_lookup(tenant_id, "publication.update", intent.business_key)
+            except KeyError:
+                return Unknown(
+                    reconciliation_token="",
+                    reason_code="NOT_FOUND_RETRY",
+                    dispatch_evidence_ref=f"publication:lookup-miss:{intent.business_key}",
+                    observed_at=now,
+                )
+            except CapabilityUnavailableError as exc:
+                return Unknown(
+                    reconciliation_token="",
+                    reason_code=_capability_reason(exc.descriptor),
+                    dispatch_evidence_ref=f"publication:lookup-unavailable:{intent.business_key}",
+                    observed_at=now,
+                )
+
+        return Unknown(
+            reconciliation_token="",
+            reason_code="RECONCILIATION_LOOKUP_UNAVAILABLE",
+            dispatch_evidence_ref=f"publication:lookup-unavailable:{intent.business_key}",
+            observed_at=now,
+        )
 
     def record_connector_result(self, conn: Any, *, tenant_id: str, publication_id: str,
                                 expected_revision: int, result: OperationResult, now: str) -> dict[str, Any]:
@@ -336,22 +488,70 @@ class PublicationService:
         if current["status"] in ("LIVE", "BLOCKED", "FAILED"):
             return current
         if isinstance(result, Pending):
-            status, kwargs = "PENDING", {"submitted_version": current["desired_version"], "external_reference": result.external_reference, "reconciliation_token": result.reconciliation_token}
+            if current.get("external_reference") is not None and result.external_reference != current["external_reference"]:
+                raise PublicationError("EXTERNAL_REFERENCE_MISMATCH")
+            if not (result.external_reference or "").strip() or not (result.reconciliation_token or "").strip():
+                token_to_save = "" if current.get("reconciliation_token") is None else None
+                status, kwargs = "UNKNOWN", {
+                    "submitted_version": current["desired_version"],
+                    "reconciliation_token": token_to_save,
+                    "failure_reason": "INCOMPLETE_PENDING_CONTEXT",
+                }
+            else:
+                status, kwargs = "PENDING", {
+                    "submitted_version": current["desired_version"],
+                    "external_reference": result.external_reference,
+                    "reconciliation_token": result.reconciliation_token,
+                }
         elif isinstance(result, Unknown):
-            status, kwargs = "UNKNOWN", {"submitted_version": current["desired_version"], "reconciliation_token": result.reconciliation_token, "external_reference": result.external_reference}
+            if (current.get("external_reference") is not None and result.external_reference is not None
+                    and result.external_reference != current["external_reference"]):
+                raise PublicationError("EXTERNAL_REFERENCE_MISMATCH")
+            raw_token = (result.reconciliation_token or "").strip()
+            token_to_save = raw_token if raw_token else ("" if current.get("reconciliation_token") is None else None)
+            status, kwargs = "UNKNOWN", {
+                "submitted_version": current["desired_version"],
+                "reconciliation_token": token_to_save,
+                "external_reference": result.external_reference,
+                "failure_reason": result.reason_code or None,
+            }
         elif isinstance(result, Failed):
-            status = "BLOCKED" if result.code in ("CAPABILITY_UNAVAILABLE", "PUBLICATION_GUARD_REJECTED") else "FAILED"
-            kwargs = {"failure_reason": result.message}
+            if result.code in ("CAPABILITY_UNAVAILABLE", "PUBLICATION_GUARD_REJECTED"):
+                status, kwargs = "BLOCKED", {"failure_reason": result.message}
+            else:
+                has_evidence = (isinstance(result.side_effect_disposition, SideEffectDisposition)
+                                and bool(result.evidence_refs)
+                                and all(isinstance(ref, str) and ref.strip() for ref in result.evidence_refs))
+                if has_evidence:
+                    status, kwargs = "FAILED", {"failure_reason": result.message}
+                else:
+                    token_to_save = "" if current.get("reconciliation_token") is None else None
+                    status, kwargs = "UNKNOWN", {
+                        "submitted_version": current["desired_version"],
+                        "reconciliation_token": token_to_save,
+                        "failure_reason": result.code or "UNVERIFIED_FAILURE",
+                    }
         elif isinstance(result, Succeeded):
             if current.get("external_reference") is not None and result.external_reference != current["external_reference"]:
                 raise PublicationError("EXTERNAL_REFERENCE_MISMATCH")
+            has_evidence = (isinstance(result.external_reference, str) and bool(result.external_reference.strip())
+                            and isinstance(result.observed_at, str) and bool(result.observed_at.strip())
+                            and bool(result.evidence_refs)
+                            and all(isinstance(ref, str) and ref.strip() for ref in result.evidence_refs))
+            if not has_evidence:
+                return current
             if str(result.source_revision) != str(current["desired_version"]):
                 # Older readback is evidence about an obsolete desired revision, not a failure of this one.
                 return current
             elif publications.has_newer_live_publication(conn, tenant_id=tenant_id, publication_id=publication_id):
                 return current
             else:
-                status, kwargs = "LIVE", {"submitted_version": current["desired_version"], "observed_version": current["desired_version"], "external_reference": result.external_reference, "observed_at": result.observed_at}
+                status, kwargs = "LIVE", {
+                    "submitted_version": current["desired_version"],
+                    "observed_version": current["desired_version"],
+                    "external_reference": result.external_reference,
+                    "observed_at": result.observed_at,
+                }
         else:
             raise TypeError(f"unsupported connector result: {type(result)!r}")
         row = publications.observe_publication(conn, tenant_id=tenant_id, publication_id=publication_id,
