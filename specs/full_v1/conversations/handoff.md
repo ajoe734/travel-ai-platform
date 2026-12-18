@@ -14,6 +14,7 @@
 - `decide_output(state, output, unknown_operations)`：每次 AI 回覆（REPLY）或擬定操作（ACTION）送出前重判。
   人員處理中一律 HUMAN_HANDLING（舊回合、新回合皆同）；輸出所見版本與現版不同為 STALE_VERSION，
   故接手前的擬稿交還後也不能送出，須由 AI 依新版本重新產生；跨租戶或跨案為 TENANT_MISMATCH；
+  REPLY 僅允許 operation_key 為 None，否則為 REPLY_HAS_OPERATION_KEY；
   ACTION 省略未知操作清單為 EVIDENCE_REQUIRED，完整 operation_key 命中為 CHECK_REQUIRED，均不得送出。
 - `resume_plan(state, items, unknown_operations, visible_view)`：交還後只保留已確認且 `visible_view`
   （如 `IdentityResolver.current_view`）當下仍可見的訂單與工作；NOTE 僅保留已確認者。原訊息不改寫，
@@ -207,3 +208,35 @@ ACTION 回傳 `Verdict(False, "EVIDENCE_REQUIRED")`，交還後的新版本亦�
 | 呼叫端與整體回歸 | 更新舊斷言及預設值契約 | python3 -m pytest -q tests/full_v1/conversations 共 306 passed，python3 scripts/validate_repository.py、git diff --check 皆退出 0 |
 
 本卡未執行資料庫、跨程序派送、真實渠道或上線驗收。獨審及 CI 以交審 SHA 另行收錄。
+
+## FV1-CHANNELS-DEV-13 修訂 v1.6｜純文字回覆不得帶操作鍵
+
+`AiOutput.is_plain_reply` 只在種類是 REPLY 且 `operation_key is None` 時成立。
+擬稿仍可建構，送出前由 `decide_output` 依序核對租戶與案件、人工接手、版本，
+並依 v1.4 驗證明傳的未知操作清單。帶鍵 REPLY 一律回傳
+`Verdict(False, "REPLY_HAS_OPERATION_KEY")`，包含空字串及全空白字串。
+省略清單、明傳空集合或鍵出現在集合內都不會改變此拒絕原因。
+ACTION 沿用 v1.5。只有純文字回覆可以省略清單通過。
+
+`outbound.py` 的 `ReplyAccess.allows` 和 `prepare_reply` 共用上述屬性，
+對 ACTION 或帶鍵回覆在讀狀態前分別回傳 False 與 None。`ReplyAccess.confirm` 透過
+`allows` 重判。以 `git grep -nE 'is_plain_reply|output.kind|operation_key is (not )?None|decide_output\(' -- services/conversations`
+核對，操作鍵是否為 None 的規則只在該屬性定義。
+
+### 本機驗收紀錄
+
+基線 dev `878f50327464ecbc3020eb82cb793f7be19433e9`，實作及測試
+`c63da2ee415011d8f334b718cb6db5276c6f4f07`，交審版另補本契約。
+使用 Python 3、pytest 8.3.4，以下測試檔位於 `tests/full_v1/conversations/`。
+基線加入相同的 `test_reply_operation_key.py`，以 `python3 -m pytest -q` 執行該檔，
+6 failed、3 passed，退出 1。合成資料呼叫正式判定，未模擬送達。
+
+| 觸發情境與位置 | 基線 → 修正結果 | 證據 |
+| --- | --- | --- |
+| AI 版本 0 與 TAKEOVER、RETURN 後版本 2，同案當版 REPLY 帶 op-1、空字串或空白 | 省略清單與明傳空集合均誤判 OK → REPLY_HAS_OPERATION_KEY，明傳含 op-1 集合亦拒絕 | test_reply_operation_key.py 的 test_reply_entries_agree |
+| 同一擬稿的存取及文字產生 | 兩版均拒絕且未讀狀態，無鍵回覆可產生客訴文字 | 同上及 test_outbound.py 的訂單路徑 |
+| 跨租戶、跨案、人工、舊版本、ACTION 缺清單或命中未知鍵 | 保留原拒絕順序，ACTION 明傳空集合可通過 | 新檔與 test_action_evidence_required.py、test_outbound.py、test_unknown_operations.py 合跑 89 passed，退出 0 |
+| 整體回歸與靜態檢查 | 修正後 316 passed，無跳過，儲存庫檢查通過 | `python3 -m pytest -q tests/full_v1/conversations`、`python3 scripts/validate_repository.py`、`git diff --check` 均退出 0 |
+
+Antigravity2 獨審與 CI 由候選流程按交審 SHA 記錄。FV1-CHANNELS 於上文步驟 (1)
+接回正式送出前判定。未驗證持久交易、跨程序執行、實際送達、真實渠道、供應商或上線。
