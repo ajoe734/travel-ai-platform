@@ -450,37 +450,35 @@ def cost_summary_by_outcome(
     therefore disqualifies this period, while later evidence cannot rewrite a
     closed reporting period.
     """
+    # READ COMMITTED 每個 statement 取得新快照，兩項聚合必須一起讀取。
     rows = conn.execute(
-        """SELECT outcome, cost_status, currency, currency_scale_ref, SUM(amount_minor_units), COUNT(*)
-           FROM operational_cost_record
-           WHERE tenant_id=%s AND occurred_at >= %s AND occurred_at < %s
-             AND NOT EXISTS (SELECT 1 FROM operational_cost_record final
-                             WHERE final.tenant_id=operational_cost_record.tenant_id
-                               AND final.supersedes_cost_id=operational_cost_record.id
-                               AND final.occurred_at < %s)
+        """WITH period_costs AS (
+               SELECT c.tenant_id, c.case_id, c.outcome, c.cost_status,
+                      c.currency, c.currency_scale_ref, c.amount_minor_units
+               FROM operational_cost_record c
+               WHERE c.tenant_id=%s AND c.occurred_at >= %s AND c.occurred_at < %s
+                 AND NOT EXISTS (
+                     SELECT 1 FROM operational_cost_record final
+                     WHERE final.tenant_id=c.tenant_id AND final.supersedes_cost_id=c.id
+                       AND final.occurred_at < %s
+                 )
+           )
+           SELECT outcome, cost_status, currency, currency_scale_ref,
+                  SUM(amount_minor_units), COUNT(*),
+                  (SELECT COUNT(DISTINCT p.case_id)
+                   FROM period_costs p
+                   WHERE p.outcome='SUCCEEDED'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM operational_cost_record human
+                         WHERE human.tenant_id=p.tenant_id AND human.case_id=p.case_id
+                           AND human.occurred_at < %s
+                           AND (human.manual_remediation OR human.cost_kind='HUMAN')
+                     )) AS automatic_success_case_count
+           FROM period_costs
            GROUP BY outcome, cost_status, currency, currency_scale_ref
            ORDER BY outcome, cost_status, currency, currency_scale_ref""",
-        (tenant_id, period_start, period_end, period_end),
-    ).fetchall()
-    automatic = conn.execute(
-        """SELECT COUNT(*) FROM (
-              SELECT case_id, bool_or(manual_remediation) AS had_manual,
-                     bool_or(outcome = 'SUCCEEDED') AS had_success
-              FROM operational_cost_record
-              WHERE tenant_id=%s AND occurred_at >= %s AND occurred_at < %s
-                AND NOT EXISTS (SELECT 1 FROM operational_cost_record final
-                                WHERE final.tenant_id=operational_cost_record.tenant_id
-                                  AND final.supersedes_cost_id=operational_cost_record.id
-                                  AND final.occurred_at < %s)
-                AND NOT EXISTS (SELECT 1 FROM operational_cost_record human
-                                WHERE human.tenant_id=operational_cost_record.tenant_id
-                                  AND human.case_id=operational_cost_record.case_id
-                                  AND human.occurred_at < %s
-                                  AND (human.manual_remediation OR human.cost_kind='HUMAN'))
-              GROUP BY case_id
-           ) cases WHERE had_success AND NOT had_manual""",
         (tenant_id, period_start, period_end, period_end, period_end),
-    ).fetchone()[0]
+    ).fetchall()
     return {
         "period_start": period_start,
         "period_end": period_end,
@@ -489,7 +487,7 @@ def cost_summary_by_outcome(
              "currency_scale_ref": row[3], "amount_minor_units": row[4], "record_count": row[5]}
             for row in rows
         ],
-        "automatic_success_case_count": automatic,
+        "automatic_success_case_count": rows[0][6] if rows else 0,
     }
 
 
