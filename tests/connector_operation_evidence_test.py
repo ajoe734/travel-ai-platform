@@ -13,6 +13,12 @@ def test_unknown_requires_dispatch_evidence(ref):
         Unknown("token", "RESPONSE_LOST", ref, FIXED_NOW)
 
 
+@pytest.mark.parametrize("disposition", ["UNKNOWN", None, "", "other", " REVERSED ", 1, []])
+def test_failed_rejects_undefined_disposition(disposition):
+    with pytest.raises(ValueError, match="side_effect_disposition"):
+        Failed("DECLINED", "已拒絕", False, disposition, ("proof",), FIXED_NOW)
+
+
 @pytest.mark.parametrize("ref", INVALID_REFS)
 def test_reversed_requires_compensation_reference(ref):
     with pytest.raises(ValueError, match="compensation_ref"):
@@ -32,11 +38,12 @@ def test_unknown_preserves_opaque_references():
     assert result.dispatch_evidence_ref == dispatch
 
 
-def test_reversed_preserves_original_effect_and_compensation():
+@pytest.mark.parametrize("disposition", [SideEffectDisposition.REVERSED, "REVERSED"])
+def test_reversed_preserves_original_effect_and_compensation(disposition):
     compensation = " 補償:Ab/01　"
-    result = Failed("ROLLED_BACK", "已補償", False, SideEffectDisposition.REVERSED,
+    result = Failed("ROLLED_BACK", "已補償", False, disposition,
                     ("original-effect",), FIXED_NOW, compensation_ref=compensation)
-    assert result.side_effect_disposition is SideEffectDisposition.REVERSED
+    assert result.side_effect_disposition is disposition
     assert result.evidence_refs == ("original-effect",)
     assert result.compensation_ref == compensation
 
