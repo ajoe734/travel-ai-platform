@@ -18,6 +18,9 @@ operations 陣列必須恰含 read、write、verify、transfer 各一次，順�
 清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕整份清單或該份收據。
 
 報告 rows 依矩陣列出每項 status、issues，核對一致的執行另附 evidence（不含日誌）。
+evidence.raw_sha256 核對收據原始位元組，同行 manifest_row_sha256 核對清單申報。
+後者取上述 10 欄及 run_id、run_attempt、job 中實際存在的原值，依鍵排序，
+以 json.dumps 的 ensure_ascii=True、separators=(",", ":") 編碼成 UTF-8 再算 SHA-256。
 退出 0 僅表示同版逐列證據齊備，1 表示有缺件，2 表示輸入無法解析。
 離線工具不驗證收據來源真偽或判讀業務語意。原卡仍須獨審觀察結果、
 資料庫、模擬呼叫次數與外部操作證據，不能以此清單判定發布。
@@ -46,6 +49,14 @@ GIT_LOG_CMD = re.compile(r"^\[command\](?:/\S+/)?git\s+log(?=\s|$)")
 FULL_SHA = re.compile(r"(?P<quote>'?)(?P<sha>[0-9a-f]{40})(?P=quote)")
 RAW_SUFFIXES = (".log", ".txt")
 BINDING_FIELDS = ("run_id", "run_attempt", "job")
+MANIFEST_FIELDS = ("id", "candidate_sha", "case", "entry", "environment", "data_source",
+                   "expected", "observed", "status", "receipt", *BINDING_FIELDS)
+
+
+def manifest_row_sha256(row):
+    claim = {key: row[key] for key in MANIFEST_FIELDS if key in row}
+    encoded = json.dumps(claim, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def present(value):
@@ -346,6 +357,7 @@ def audit(rows, sha, directory, matrix):
         result = {"id": key, **spec, "status": status, "issues": issues}
         results.append(result)
         if source is not None:
+            result["manifest_row_sha256"] = manifest_row_sha256(row)
             result["evidence"] = {**source, "case": row["case"]}
             if "checkout_count" in source:
                 entry = raw_receipts.setdefault(source["receipt"], {**source, "cases": []})
