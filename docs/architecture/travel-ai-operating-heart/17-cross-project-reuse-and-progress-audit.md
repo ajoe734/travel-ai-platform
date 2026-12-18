@@ -181,7 +181,7 @@ RAGFlow 的官方文件版本與 repository release 需在實際採用時再核�
 | #25 | PostgreSQL 授權消耗、政策與旅客同意 | 2026-12-17 已合併 | Repository validation success；不等於正式外部登入／付款 |
 | #26 | 逐帳號操作能力與五類服務 mock | 2026-12-17 已合併 | Repository validation success；五類 mock 不等於正式供應商 |
 | #24 | Full V1 dependency inventory、SBOM、OSS CI gate | open，非 draft | head 5212b372... 的 Repository validation success；尚未合併 |
-| #27 | OSS adoption／整合邊界文件 | open，draft | head a8ec242d... 的 Repository validation success；尚未合併 |
+| #27 | OSS adoption／整合邊界文件 | open，draft | head e871b749... 的 Repository validation 已排隊；尚未合併 |
 
 本次觀察的 dev HEAD 為 5b42f164...；main 為 e0908fb...，開發整合與近期 PR 以 dev 為準。PR merge、dev 整合、main 發布、部署及 production 驗收分開追蹤。
 
