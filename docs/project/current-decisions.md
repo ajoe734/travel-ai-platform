@@ -15,7 +15,7 @@
 3. [第一版完整系統](../architecture/travel-ai-operating-heart/12-first-release-complete-system.md)：產品能力與完成責任。
 4. [業務驗收與歷次交付](../architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)：60項正式情境、證據與實際狀態。
 5. [規格先行決策](../adr/0005-specification-first-google-design.md)、[產品設計決策](../architecture/travel-ai-operating-heart/0001-design-basis.md)：最新要求、相容與取捨。
-6. [OSS 優先選型與重用原則](../architecture/travel-ai-operating-heart/15-oss-first-architecture.md) 規定如何選擇技術。先盤點既有能力，再評估整合、採用或購買。自建通用基礎設施須有 ADR。候選清單不代表已核准採用，也不擴大產品範圍。
+6. [OSS 優先選型與重用原則](../architecture/travel-ai-operating-heart/15-oss-first-architecture.md) 規定如何選擇技術。先盤點既有能力，再評估整合、採用或購買。自建通用基礎設施須有 ADR。候選清單不代表已核准採用，也不擴大產品範圍。具體分工見 [OSS 選用與整合](../architecture/travel-ai-operating-heart/16-oss-adoption-and-integration.md)；[ADR 0007](../adr/0007-oss-reuse-boundaries.md) 提出以逐項證據取代任意總分門檻，沿用既有清冊及業務程式。
 
 業務規則、資料來源責任、授權、結果語意及完整範圍保持；視覺、布局、導航、頁面組合與元件交由Google工具提出。四個領域是任務分組，UI-01～23是需求索引，不是指定頁數。[前一輪互動摘要](../architecture/travel-ai-operating-heart/13-full-v1-uiux.md)及既有原型為參考，其色碼、欄寬和布局不作為定稿。
 
@@ -43,3 +43,11 @@
 ## 實作狀態
 
 前一輪已有詳細設計與模擬原型；本輪改為規格先行的Google設計交付，未新增UI畫面、未呼叫Google產圖或產生介面。這些文件不代表正式後端、資料庫、電話、OTA、支付整合或production部署完成。每項聲稱完成需有相應環境與結果證據。後續工程必須將SA／SD／API／事件對齊後實作；不能從研究報告或HTML成功訊息反推實際能力。
+
+
+## 2026-12-18 新增：跨專案重用與成熟 RAG
+
+- 旅行平台語音不重新開發 transport/runtime；以 DRTS voice-media-worker、native duplex、PBX、recording、handoff 等為重用來源，先完成固定 SHA 的模組與依賴盤點，再抽 shared package 或 Voice Gateway service。Travel 自己提供旅遊業 domain adapter，不複製 DRTS taxi domain。
+- 店家知識檢索以 RAGFlow 為第一優先成熟 RAG 引擎；不自行開發 production chunking／embedding／hybrid retrieval／reranking。Travel 保留租戶、渠道、用途、來源權威、有效期及授權；RAGFlow 只回 evidence。
+- 文字與語音共用同一 knowledge.search tool 與 Travel domain tools；不另起第二個客服 LLM。即時價格、庫存、訂單、付款與退款仍查正式系統。
+- DRTS 與 Travel 的目前程式／PR／CI／未完成項目見 [17 跨專案重用與進度複核](../architecture/travel-ai-operating-heart/17-cross-project-reuse-and-progress-audit.md)。

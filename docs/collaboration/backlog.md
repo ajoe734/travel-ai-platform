@@ -233,7 +233,7 @@
 
 **產出：**
 - 盤點 repository 目前程式、依賴、skills、MCP、connector、Agent runtime 及既有工具。
-- 讀取既有 GCP、Pantheon OSS 整合規範與 CI 相容性／安全報告，優先沿用已驗證基礎設施。
+- 已提供的跨專案能力須附版本、用途、權限與 CI／相容性證據再列可沿用；未核實的 GCP、Pantheon 或其他環境不作本版強制前置。
 - 對 workflow、agent runtime、model gateway、retrieval、identity、authorization、observability、browser、voice、secrets、billing 等類別標示已存在／已採用／候選／不採用。
 - 產出 dependency map、license inventory、SBOM、總持有成本比較及 ADR。
 - 找出重複自製功能；刪除前須證明無呼叫者、無資料依賴，並有遷移及回復方案。
@@ -251,3 +251,49 @@
 - 發現重複功能先提整併方案，不新增第二套入口。
 
 **驗收：** 新增自製基礎設施均有 ADR；source-available 或商業模組不誤標 OSS；沒有以「LLM 可以寫」作為自建理由；build/adopt/integrate/buy 決策可稽核。
+
+
+## 2026-12-16 OSS 盤點接續與整合規格
+
+OSS-01 的基線清冊、Python 快照、CycloneDX 與 ADR 已由 [PR #24](https://github.com/ajoe734/travel-ai-platform/pull/24) 提供，沿用其成果，不另建相同清冊。OSS-02 接續在該 PR 加入實際 CLI 的 CI 檢查、必要漂移測試與 PR 重用欄位；狀態以該 PR 的實際 head／checks 為準。清冊一致性不代表套件授權用途、安全掃描或正式整合均已驗證。
+
+本次文件接續項為 **OSS-ADOPTION-SPEC**：完成 [第 16 章](../architecture/travel-ai-operating-heart/16-oss-adoption-and-integration.md) 的有限選用、十二功能群分工、整合邊界、驗證及退出方式，並依 [ADR 0007](../adr/0007-oss-reuse-boundaries.md) 校正原第 15 章。這是規格交付，不是新增元件已部署或整個 OSS-01／02 的正式環境責任已結案。
+
+後續整合沿用 AOH-02～08 與 ENG-04～12 的責任，不新增另一套平行產品任務。先核對現有 PR #23 契約、#25 授權、#26 逐帳號能力的合併結果；差異檢索、文字／語音接續、耐久能力、正式渠道、經營及維運按實際缺口交付。各項仍需對應第一版驗收，不能以 OSS 候選跑起來代替完成業務工作。
+
+
+## DRTS-VOICE-REUSE-01：重用 DRTS 語音 runtime
+
+**依據：** [ADR 0008](../adr/0008-drts-voice-and-ragflow-adoption.md)、[跨專案盤點](../architecture/travel-ai-operating-heart/17-cross-project-reuse-and-progress-audit.md)。
+
+**依賴：** ENG-10、AOH-01、AOH-03、AOH-06；先完成 DRTS 固定 SHA／模組／caller／部署／license 盤點。
+
+**產出：** DRTS provider-neutral voice runtime、native duplex、PBX/media、barge-in、recording consent、tool result bridge、handoff 的重用矩陣；決定 shared package 或獨立 Voice Gateway service；建立 Travel domain adapter contract。
+
+**驗收：** 不複製 DRTS taxi domain；Travel 與 DRTS 使用各自 domain tools；同一 Voice Gateway 可注入兩套 tool catalog；tenant/session/operation 隔離測試通過；真實 provider、media、人工接手及故障恢復另有端到端證據。DRTS 現有測試不得替代 Travel 驗收。
+
+## RAG-ENGINE-01：採用 RAGFlow 作為成熟 RAG 引擎
+
+**依據：** [ADR 0008](../adr/0008-drts-voice-and-ragflow-adoption.md)、[第 17 章](../architecture/travel-ai-operating-heart/17-cross-project-reuse-and-progress-audit.md)。
+
+**依賴：** AOH-01、AOH-04、OSS-01；先核對 GCP 資源、租戶隔離、版本、license 與 SBOM。
+
+**產出：** 固定 RAGFlow release/image digest、GCP deployment topology、dataset mapping、ingestion／retrieval API adapter、metadata schema、backup/restore、TCO。
+
+**驗收：** 繁中／英文／混合語料、PDF／Word／HTML／表格 holdout；hybrid retrieval、rerank、citation、metadata filter；cross-tenant leakage=0；文件更新／撤回有效；p95 latency、每千次 query 成本、故障降級及復原有實測。不得以自行寫 chunking／embedding／reranker 代替。
+
+## RAG-VOICE-TOOL-01：文字與語音共用知識搜尋工具
+
+**依賴：** RAG-ENGINE-01、DRTS-VOICE-REUSE-01、AOH-06。
+
+**產出：** knowledge.search read-only tool contract；由 server 注入 tenant、store、channel、purpose、visibility、approval、effective scope；RAGFlow 回傳 source/chunk/version/hash/citation evidence package。
+
+**驗收：** LLM 不可指定 dataset_id、tenant、API key 或擴大 metadata scope；文字與語音使用同一 tool contract；不另起第二個 RAG chatbot LLM；即時價格、庫存、訂單、付款、退款仍查正式 domain API。
+
+## VOICE-E2E-TRAVEL-01：旅行平台語音端到端驗收
+
+**依賴：** DRTS-VOICE-REUSE-01、RAG-VOICE-TOOL-01、ENG-03、ENG-04、ENG-10。
+
+**產出：** 真實網站語音／電話路徑、持續對話、插話改口、知識檢索、報價／預訂／改期／取消、真人接手、斷線恢復、錄音告知與交易核對。
+
+**驗收：** 真實 provider/media/domain API 同版證據；未知結果先查原 operation；改口不重複交易；接手後 AI 不競爭性回覆；語音與文字共用同一 Case／Work；沒有以 loopback、fixture 或模擬 provider 冒稱 production。
