@@ -199,7 +199,8 @@ class InsightService:
                            hypotheses: list[dict[str, Any]], evidence_refs: list[dict[str, Any]], insight_id: str | None = None) -> dict[str, Any]:
         if is_at_or_before(period_end, period_start):
             raise InsightError("INSIGHT_PERIOD_INVALID")
-        if any(not fact.get("source_ref") for fact in observed_facts):
+        if any(not isinstance(fact.get("source_ref"), str) or not fact["source_ref"].strip()
+               for fact in observed_facts):
             raise InsightError("OBSERVED_FACT_SOURCE_REQUIRED")
         if any("source_ref" in hypothesis for hypothesis in hypotheses):
             raise InsightError("HYPOTHESIS_MUST_NOT_MASQUERADE_AS_FACT")
