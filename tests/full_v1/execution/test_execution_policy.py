@@ -589,3 +589,146 @@ def test_overlapping_expected_and_other_task_external_ref_still_rejected():
     )
     assert not ok
     assert "EXTERNAL_REF_MISMATCH" in reasons
+
+
+def test_extract_task_correlation_context_ignores_polluted_cross_task_token_events():
+    """e67bd591 回歸：舊版污染之 waiting_external/result_unknown 跨任務 token 不得改綁或污染兄弟任務。"""
+    events = [
+        {
+            "event_type": "execution.waiting_external",
+            "payload": {
+                "task_id": "t-web",
+                "external_reference": "ref-web",
+                "reconciliation_token": "tok-web",
+                "waiting_on": "WAITING_CHANNEL_REVIEW",
+                "bound_account_id": "acct-a",
+                "bound_environment": "SANDBOX",
+            },
+        },
+        {
+            "event_type": "execution.waiting_external",
+            "payload": {
+                "task_id": "t-partner",
+                "external_reference": "ref-partner",
+                "reconciliation_token": "tok-partner",
+                "waiting_on": "WAITING_CHANNEL_REVIEW",
+            },
+        },
+        # Legacy polluted waiting_external on WEB carrying PARTNER's token
+        {
+            "event_type": "execution.waiting_external",
+            "payload": {
+                "task_id": "t-web",
+                "external_reference": "ref-web",
+                "reconciliation_token": "tok-partner",
+                "waiting_on": "POISONED_WAIT",
+            },
+        },
+        # Legacy polluted result_unknown on WEB carrying PARTNER's token and ref
+        {
+            "event_type": "execution.result_unknown",
+            "payload": {
+                "task_id": "t-web",
+                "external_reference": "ref-partner",
+                "reconciliation_token": "tok-partner",
+                "waiting_on": "TIMEOUT",
+            },
+        },
+        # Unanchored task trying to claim PARTNER's token after PARTNER anchored it
+        {
+            "event_type": "execution.result_unknown",
+            "payload": {
+                "task_id": "t-other",
+                "external_reference": "ref-other",
+                "reconciliation_token": "tok-partner",
+                "waiting_on": "TIMEOUT",
+            },
+        },
+    ]
+
+    web_ctx = policy.extract_task_correlation_context(
+        target_task_id="t-web", events=events, trusted_obs_refs={"t-web": ["ref-web"], "t-partner": ["ref-partner"]}
+    )
+    assert web_ctx["external_reference"] == "ref-web"
+    assert web_ctx["reconciliation_token"] == "tok-web"
+    assert web_ctx["waiting_on"] == "WAITING_CHANNEL_REVIEW"
+    assert "ref-partner" in web_ctx["other_task_external_refs"]
+    assert "tok-partner" in web_ctx["other_task_reconciliation_tokens"]
+
+    partner_ctx = policy.extract_task_correlation_context(
+        target_task_id="t-partner", events=events, trusted_obs_refs={"t-web": ["ref-web"], "t-partner": ["ref-partner"]}
+    )
+    assert partner_ctx["external_reference"] == "ref-partner"
+    assert partner_ctx["reconciliation_token"] == "tok-partner"
+    assert "tok-partner" not in partner_ctx["other_task_reconciliation_tokens"]
+    assert "ref-partner" not in partner_ctx["other_task_external_refs"]
+
+    other_ctx = policy.extract_task_correlation_context(
+        target_task_id="t-other",
+        events=events,
+        trusted_obs_refs={"t-other": ["ref-other"]},
+    )
+    assert other_ctx["external_reference"] is None
+    assert other_ctx["reconciliation_token"] is None
+    assert "tok-partner" in other_ctx["other_task_reconciliation_tokens"]
+
+    # Legal submission -> listing mapping via execution.verified remains allowed
+    mapped_events = events + [
+        {
+            "event_type": "execution.verified",
+            "payload": {
+                "task_id": "t-web",
+                "external_reference": "listing-web-1",
+                "submission_ref": "ref-web",
+            },
+        }
+    ]
+    mapped_ctx = policy.extract_task_correlation_context(target_task_id="t-web", events=mapped_events)
+    assert mapped_ctx["external_reference"] == "ref-web"
+    assert "listing-web-1" in mapped_ctx["allowed_mapped_external_refs"]
+
+
+def test_other_task_reconciliation_token_rejected_even_without_expected_token():
+    """e67bd591 回歸：即使 expected_reconciliation_token 為 None 且 external_ref 相符，跨任務 token 仍必須拒收。"""
+    snap = {"channel": "WEB", "account": "acct-a", "resource_revision": 1}
+    pc = {"channel_live_with_evidence": True, "channel": "WEB"}
+
+    reasons = policy.verify_inbound_source_and_correlation(
+        operation="publication.update",
+        postcondition=pc,
+        request_snapshot=snap,
+        source_account="acct-a",
+        environment="SANDBOX",
+        external_ref="sub-web-1",
+        reconciliation_token="tok-partner-1",
+        expected_account_id="acct-a",
+        expected_environment="SANDBOX",
+        expected_external_ref="sub-web-1",
+        expected_reconciliation_token=None,
+        other_task_reconciliation_tokens=("tok-partner-1",),
+    )
+    assert "RECONCILIATION_TOKEN_MISMATCH" in reasons
+    assert "OPERATION_CORRELATION_MISMATCH" in reasons
+
+    ver = policy.verify_completion_postcondition(
+        operation="publication.update",
+        postcondition=pc,
+        request_snapshot=snap,
+        source_account="acct-a",
+        environment="SANDBOX",
+        external_ref="sub-web-1",
+        source_revision="1",
+        observed_payload={
+            "observed_sales_state": "LIVE_VERIFIED",
+            "channel": "WEB",
+            "reconciliation_token": "tok-partner-1",
+        },
+        expected_account_id="acct-a",
+        expected_environment="SANDBOX",
+        expected_external_ref="sub-web-1",
+        expected_reconciliation_token=None,
+        other_task_reconciliation_tokens=("tok-partner-1",),
+    )
+    assert not ver.valid
+    assert "RECONCILIATION_TOKEN_MISMATCH" in ver.reasons
+    assert "OPERATION_CORRELATION_MISMATCH" in ver.reasons

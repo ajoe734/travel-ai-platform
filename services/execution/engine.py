@@ -165,12 +165,7 @@ def _sync_completion_conditions(
     return updated if changed else None
 
 
-_TRUSTED_CORRELATION_EVENTS = frozenset({
-    "execution.dispatch_started",
-    "execution.waiting_external",
-    "execution.result_unknown",
-    "execution.verified",
-})
+_TRUSTED_CORRELATION_EVENTS = policy.TRUSTED_CORRELATION_EVENTS
 
 _UNTRUSTED_OR_UNATTRIBUTED_REASONS = frozenset({
     "SOURCE_ACCOUNT_MISMATCH",
@@ -183,13 +178,21 @@ _UNTRUSTED_OR_UNATTRIBUTED_REASONS = frozenset({
     "INVALID_LISTING_ID",
     "LISTING_ID_MISMATCH",
     "EXTERNAL_REF_MISMATCH",
+    "RECONCILIATION_TOKEN_MISMATCH",
+    "INVALID_RECONCILIATION_TOKEN",
     "CHANNEL_MISMATCH",
     "MISSING_CHANNEL",
 })
 
 
 def _task_expected_account_and_env(
-    conn, *, tenant_id: str, work_id: str, task_id: str, events: list[dict[str, Any]] | None = None
+    conn,
+    *,
+    tenant_id: str,
+    work_id: str,
+    task_id: str,
+    events: list[dict[str, Any]] | None = None,
+    extracted_ctx: dict[str, Any] | None = None,
 ) -> tuple[str | None, str | None]:
     env_row = conn.execute("SELECT environment FROM tenant WHERE id = %s", (tenant_id,)).fetchone()
     tenant_env = str(env_row[0]).upper() if env_row is not None and env_row[0] else None
@@ -206,19 +209,16 @@ def _task_expected_account_and_env(
     ).fetchone()
     expected_account = str(sched_row[0]) if sched_row is not None and sched_row[0] is not None else None
     expected_env = policy.normalize_evidence_environment(tenant_env)
-    if events:
-        for ev in events:
-            if ev.get("event_type") not in _TRUSTED_CORRELATION_EVENTS:
-                continue
-            p = ev.get("payload") or {}
-            if str(p.get("task_id") or "") != str(task_id):
-                continue
-            if expected_account is None and p.get("bound_account_id"):
-                expected_account = str(p["bound_account_id"])
-            if p.get("bound_environment"):
-                ev_env = policy.normalize_evidence_environment(p["bound_environment"])
-                if ev_env is not None:
-                    expected_env = ev_env
+    ctx = extracted_ctx
+    if ctx is None and events:
+        ctx = policy.extract_task_correlation_context(target_task_id=task_id, events=events)
+    if ctx:
+        if expected_account is None and ctx.get("bound_account_id"):
+            expected_account = str(ctx["bound_account_id"])
+        if ctx.get("bound_environment"):
+            ev_env = policy.normalize_evidence_environment(ctx["bound_environment"])
+            if ev_env is not None:
+                expected_env = ev_env
     return expected_account, expected_env
 
 
@@ -241,68 +241,24 @@ def _task_correlation_context(
         else r["execution"].list_trusted_external_refs_for_work(conn, tenant_id=tenant_id, work_id=work_id)
     )
     ev_rows = evidence if evidence is not None else r["work"].list_completion_evidence(conn, tenant_id=tenant_id, work_id=work_id)
-    exp_acc, exp_env = _task_expected_account_and_env(
-        conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id, events=ev_list
+    extracted = policy.extract_task_correlation_context(
+        target_task_id=task_id,
+        events=ev_list,
+        trusted_obs_refs=obs_refs,
+        evidence_rows=ev_rows,
     )
-    expected_external_ref: str | None = None
-    expected_recon_token: str | None = None
-    other_refs: set[str] = set()
-    allowed_mapped: set[str] = set()
-
-    for ev in ev_list:
-        ev_type = ev.get("event_type")
-        p = ev.get("payload") or {}
-        ev_tid = str(p.get("task_id") or "")
-        if not ev_tid:
-            continue
-        if ev_type in _TRUSTED_CORRELATION_EVENTS:
-            raw_ref = p.get("external_reference")
-            clean_ref = policy.validate_external_id(raw_ref)
-            if ev_tid == task_id:
-                if clean_ref is not None and expected_external_ref is None:
-                    expected_external_ref = clean_ref
-                if p.get("reconciliation_token") is not None:
-                    recon = policy._strict_str(p.get("reconciliation_token"))
-                    if recon is not None:
-                        expected_recon_token = recon
-                if ev_type == "execution.verified" and clean_ref is not None:
-                    allowed_mapped.add(clean_ref)
-            elif clean_ref is not None:
-                other_refs.add(clean_ref)
-        elif ev_type == "execution.inbound_event_applied" and p.get("outcome") == "SUCCEEDED":
-            clean_applied = policy.validate_external_id(p.get("external_ref"))
-            if clean_applied is not None:
-                if ev_tid == task_id:
-                    allowed_mapped.add(clean_applied)
-                else:
-                    other_refs.add(clean_applied)
-
-    for obs_tid, refs in obs_refs.items():
-        for raw in refs:
-            clean = policy.validate_external_id(raw)
-            if clean is None:
-                continue
-            if obs_tid == task_id:
-                if expected_external_ref is None:
-                    expected_external_ref = clean
-            else:
-                other_refs.add(clean)
-
-    for row in ev_rows:
-        row_tid = str(row["task_id"]) if row.get("task_id") is not None else ""
-        if row_tid and row_tid != task_id:
-            clean = policy.validate_external_id(row.get("external_ref"))
-            if clean is not None:
-                other_refs.add(clean)
-
+    exp_acc, exp_env = _task_expected_account_and_env(
+        conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id, events=ev_list, extracted_ctx=extracted
+    )
     return {
         "expected_account_id": exp_acc,
         "expected_environment": exp_env,
-        "expected_external_ref": expected_external_ref,
-        "expected_reconciliation_token": expected_recon_token,
+        "expected_external_ref": extracted["external_reference"],
+        "expected_reconciliation_token": extracted["reconciliation_token"],
         "expected_business_key": task.get("business_key"),
-        "other_task_external_refs": tuple(sorted(other_refs)),
-        "allowed_mapped_external_refs": tuple(sorted(allowed_mapped)),
+        "other_task_external_refs": extracted["other_task_external_refs"],
+        "other_task_reconciliation_tokens": extracted["other_task_reconciliation_tokens"],
+        "allowed_mapped_external_refs": extracted["allowed_mapped_external_refs"],
     }
 
 
@@ -312,66 +268,33 @@ def get_task_reconciliation_context(
     """Build reconciliation context from trusted events, observations, and evidence only.
 
     Rejected clues (``execution.verification_incomplete`` or unverified observations)
-    are excluded so they can never overwrite or establish a task's correlation anchor.
+    and conflicting cross-task tokens/refs are excluded so they can never overwrite or
+    rebind a task's correlation anchor.
     """
     r = _repos()
     events = r["work"].list_work_events(conn, tenant_id=tenant_id, work_id=work_id)
     obs_refs = r["execution"].list_trusted_external_refs_for_work(conn, tenant_id=tenant_id, work_id=work_id)
     ev_rows = r["work"].list_completion_evidence(conn, tenant_id=tenant_id, work_id=work_id)
-    target_tid = str(task_id)
+    extracted = policy.extract_task_correlation_context(
+        target_task_id=str(task_id),
+        events=events,
+        trusted_obs_refs=obs_refs,
+        evidence_rows=ev_rows,
+    )
     ctx: dict[str, Any] = {}
-    other_refs: set[str] = set()
-
-    for ev in events:
-        ev_type = ev.get("event_type")
-        p = ev.get("payload") or {}
-        ev_tid = str(p.get("task_id") or "")
-        if not ev_tid:
-            continue
-        if ev_type in _TRUSTED_CORRELATION_EVENTS:
-            clean_ref = policy.validate_external_id(p.get("external_reference"))
-            if ev_tid == target_tid:
-                if clean_ref is not None and "external_reference" not in ctx:
-                    ctx["external_reference"] = clean_ref
-                if p.get("reconciliation_token") is not None:
-                    recon = policy._strict_str(p.get("reconciliation_token"))
-                    if recon is not None:
-                        ctx["reconciliation_token"] = recon
-                for key in (
-                    "waiting_on",
-                    "bound_account_id",
-                    "bound_environment",
-                    "bound_contract_version",
-                    "bound_api_product_version",
-                ):
-                    if p.get(key) is not None:
-                        ctx[key] = p[key]
-            elif clean_ref is not None:
-                other_refs.add(clean_ref)
-        elif ev_type == "execution.inbound_event_applied" and p.get("outcome") == "SUCCEEDED" and ev_tid != target_tid:
-            clean_applied = policy.validate_external_id(p.get("external_ref"))
-            if clean_applied is not None:
-                other_refs.add(clean_applied)
-
-    for obs_tid, refs in obs_refs.items():
-        for raw in refs:
-            clean = policy.validate_external_id(raw)
-            if clean is None:
-                continue
-            if obs_tid == target_tid:
-                if "external_reference" not in ctx:
-                    ctx["external_reference"] = clean
-            else:
-                other_refs.add(clean)
-
-    for row in ev_rows:
-        row_tid = str(row["task_id"]) if row.get("task_id") is not None else ""
-        if row_tid and row_tid != target_tid:
-            clean = policy.validate_external_id(row.get("external_ref"))
-            if clean is not None:
-                other_refs.add(clean)
-
-    ctx["other_task_external_refs"] = tuple(sorted(other_refs))
+    for key in (
+        "external_reference",
+        "reconciliation_token",
+        "waiting_on",
+        "bound_account_id",
+        "bound_environment",
+        "bound_contract_version",
+        "bound_api_product_version",
+    ):
+        if extracted.get(key) is not None:
+            ctx[key] = extracted[key]
+    ctx["other_task_external_refs"] = extracted["other_task_external_refs"]
+    ctx["other_task_reconciliation_tokens"] = extracted["other_task_reconciliation_tokens"]
     return ctx
 
 
@@ -1026,6 +949,7 @@ def process_inbound_event(
             expected_reconciliation_token=corr["expected_reconciliation_token"],
             expected_business_key=corr["expected_business_key"],
             other_task_external_refs=corr["other_task_external_refs"],
+            other_task_reconciliation_tokens=corr["other_task_reconciliation_tokens"],
         )
         if not verified.valid:
             verification_reasons = verified.reasons
@@ -1049,6 +973,7 @@ def process_inbound_event(
             expected_reconciliation_token=corr["expected_reconciliation_token"],
             expected_business_key=corr["expected_business_key"],
             other_task_external_refs=corr["other_task_external_refs"],
+            other_task_reconciliation_tokens=corr["other_task_reconciliation_tokens"],
         )
 
     lease = r["execution"].acquire_lease(

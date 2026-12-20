@@ -1121,6 +1121,280 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
             sorted([u_refs["WEB"], u_refs["PARTNER"]]),
         )
 
+    def test_mismatched_reconciliation_token_isolated_and_restart_recovers(self) -> None:
+        """e67bd591 回歸：Pending/Unknown 跨任務 reconciliation_token 不得覆蓋上下文；重啟可完成且不重送。"""
+        # 1) Pending(web_ref, partner_token) on WEB
+        repo, connector, _svc, work = _setup_approved_work(("WEB", "PARTNER"))
+        actions = [t for t in repo.list_tasks_for_work(TENANT, work["id"]) if t["kind"] == "ACTION"]
+        by_ch = {t["request_snapshot"]["channel"]: t for t in actions}
+        web, partner = by_ch["WEB"], by_ch["PARTNER"]
+        worker = ExecutionWorker(repo.as_execution_storage(), connector)
+        worker.dispatch_task(TENANT, web["id"], holder="w", now=NOW)
+        worker.dispatch_task(TENANT, partner["id"], holder="w", now=NOW)
+        with repo.as_execution_storage().short_tx(TENANT) as conn:
+            wctx = repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=work["id"], task_id=web["id"]
+            )
+            pctx = repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=work["id"], task_id=partner["id"]
+            )
+        web_ref, web_token = wctx["external_reference"], wctx["reconciliation_token"]
+        partner_ref, partner_token = pctx["external_reference"], pctx["reconciliation_token"]
+
+        orig_reconcile = connector.reconcile
+        connector.reconcile = lambda t, b, tok, now: Pending(  # type: ignore[method-assign]
+            web_ref, partner_token, "WAITING_CHANNEL_REVIEW", ("ev-bad-tok",), now
+        )
+        r_bad_p = worker.reconcile_task(TENANT, web["id"], holder="w", now="2026-12-17T01:02:00Z")
+        self.assertEqual(r_bad_p["task"]["status"], "VERIFYING")
+        inc_p = [
+            e for e in repo.list_work_events(TENANT, work["id"])
+            if e["event_type"] == "execution.verification_incomplete"
+        ]
+        self.assertEqual(len(inc_p), 1)
+        self.assertNotIn("reconciliation_token", inc_p[0]["payload"])
+        self.assertNotIn("external_reference", inc_p[0]["payload"])
+        self.assertEqual(inc_p[0]["payload"]["rejected_reconciliation_token"], partner_token)
+        self.assertIn("RECONCILIATION_TOKEN_MISMATCH", inc_p[0]["payload"]["verification_reasons"])
+        web_rec_atts = [a for a in repo._attempts[(TENANT, web["id"])] if a["attempt_kind"] == "RECONCILE"]
+        self.assertEqual(len(web_rec_atts), 1)
+        self.assertIsNone(web_rec_atts[0]["observations"][0]["external_ref"])
+        with repo.as_execution_storage().short_tx(TENANT) as conn:
+            wctx_after = repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=work["id"], task_id=web["id"]
+            )
+        self.assertEqual(wctx_after["reconciliation_token"], web_token)
+        self.assertEqual(wctx_after["external_reference"], web_ref)
+
+        # Positive restore + restart completes without re-dispatching
+        connector.reconcile = orig_reconcile  # type: ignore[method-assign]
+        connector.advance_review(TENANT, web["business_key"], "LIVE_VERIFIED")
+        connector.advance_review(TENANT, partner["business_key"], "LIVE_VERIFIED")
+        restarted = ExecutionWorker(repo.as_execution_storage(), connector)
+        r_web_done = restarted.reconcile_task(TENANT, web["id"], holder="w", now="2026-12-17T01:04:00Z")
+        r_partner_done = restarted.reconcile_task(TENANT, partner["id"], holder="w", now="2026-12-17T01:05:00Z")
+        self.assertEqual(r_web_done["task"]["status"], "DONE")
+        self.assertEqual(r_partner_done["task"]["status"], "DONE")
+        self.assertEqual(r_partner_done["work"]["status"], "COMPLETED")
+        self.assertEqual(
+            len([a for a in repo._attempts[(TENANT, web["id"])] if a["attempt_kind"] == "DISPATCH"]),
+            1,
+        )
+
+        # 2) Unknown(partner_token, "TIMEOUT", "ev", now, partner_ref) on WEB
+        u_repo, u_conn, _u_svc, u_work = _setup_approved_work(("WEB", "PARTNER"))
+        u_by_ch = {
+            t["request_snapshot"]["channel"]: t
+            for t in u_repo.list_tasks_for_work(TENANT, u_work["id"])
+            if t["kind"] == "ACTION"
+        }
+        u_web, u_partner = u_by_ch["WEB"], u_by_ch["PARTNER"]
+        u_worker = ExecutionWorker(u_repo.as_execution_storage(), u_conn)
+        u_worker.dispatch_task(TENANT, u_web["id"], holder="w", now=NOW)
+        u_worker.dispatch_task(TENANT, u_partner["id"], holder="w", now=NOW)
+        with u_repo.as_execution_storage().short_tx(TENANT) as conn:
+            uw_ctx = u_repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=u_work["id"], task_id=u_web["id"]
+            )
+            up_ctx = u_repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=u_work["id"], task_id=u_partner["id"]
+            )
+        uw_ref, uw_tok = uw_ctx["external_reference"], uw_ctx["reconciliation_token"]
+        up_ref, up_tok = up_ctx["external_reference"], up_ctx["reconciliation_token"]
+
+        u_orig = u_conn.reconcile
+        u_conn.reconcile = lambda t, b, tok, now: Unknown(  # type: ignore[method-assign]
+            up_tok, "TIMEOUT", "ev-bad-unk", now, up_ref
+        )
+        ru = u_worker.reconcile_task(TENANT, u_web["id"], holder="w", now="2026-12-17T01:02:00Z")
+        self.assertEqual(ru["task"]["status"], "UNKNOWN")
+        u_inc = [
+            e for e in u_repo.list_work_events(TENANT, u_work["id"])
+            if e["event_type"] == "execution.verification_incomplete"
+        ]
+        self.assertEqual(len(u_inc), 1)
+        self.assertNotIn("reconciliation_token", u_inc[0]["payload"])
+        self.assertNotIn("external_reference", u_inc[0]["payload"])
+        self.assertEqual(u_inc[0]["payload"]["rejected_reconciliation_token"], up_tok)
+        self.assertEqual(u_inc[0]["payload"]["rejected_external_ref"], up_ref)
+        uw_rec_atts = [a for a in u_repo._attempts[(TENANT, u_web["id"])] if a["attempt_kind"] == "RECONCILE"]
+        self.assertEqual(uw_rec_atts[0]["observations"][0]["transport_result"], "TIMEOUT")
+        self.assertIsNone(uw_rec_atts[0]["observations"][0]["external_ref"])
+        with u_repo.as_execution_storage().short_tx(TENANT) as conn:
+            uw_ctx_after = u_repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=u_work["id"], task_id=u_web["id"]
+            )
+        self.assertEqual(uw_ctx_after["reconciliation_token"], uw_tok)
+        self.assertEqual(uw_ctx_after["external_reference"], uw_ref)
+
+        u_conn.reconcile = u_orig  # type: ignore[method-assign]
+        u_conn.advance_review(TENANT, u_web["business_key"], "LIVE_VERIFIED")
+        u_restarted = ExecutionWorker(u_repo.as_execution_storage(), u_conn)
+        self.assertEqual(
+            u_restarted.reconcile_task(TENANT, u_web["id"], holder="w", now="2026-12-17T01:06:00Z")["task"]["status"],
+            "DONE",
+        )
+        self.assertEqual(
+            len([a for a in u_repo._attempts[(TENANT, u_web["id"])] if a["attempt_kind"] == "DISPATCH"]),
+            1,
+        )
+
+        # 3) Positive controls: Pending(web_ref, web_token) and Unknown(web_token, "TIMEOUT")
+        c_repo, c_conn, _c_svc, c_work = _setup_approved_work(("WEB",))
+        c_web = [t for t in c_repo.list_tasks_for_work(TENANT, c_work["id"]) if t["kind"] == "ACTION"][0]
+        c_worker = ExecutionWorker(c_repo.as_execution_storage(), c_conn)
+        c_worker.dispatch_task(TENANT, c_web["id"], holder="w", now=NOW)
+        with c_repo.as_execution_storage().short_tx(TENANT) as conn:
+            cw_ctx = c_repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=c_work["id"], task_id=c_web["id"]
+            )
+        cw_ref, cw_tok = cw_ctx["external_reference"], cw_ctx["reconciliation_token"]
+        c_orig = c_conn.reconcile
+        c_conn.reconcile = lambda t, b, tok, now: Pending(  # type: ignore[method-assign]
+            cw_ref, cw_tok, "WAITING_CHANNEL_REVIEW", ("ev-ok-p",), now
+        )
+        self.assertEqual(
+            c_worker.reconcile_task(TENANT, c_web["id"], holder="w", now="2026-12-17T01:02:00Z")["task"]["status"],
+            "WAITING",
+        )
+        c_conn.reconcile = lambda t, b, tok, now: Unknown(  # type: ignore[method-assign]
+            cw_tok, "TIMEOUT", "ev-ok-u", now
+        )
+        self.assertEqual(
+            c_worker.reconcile_task(TENANT, c_web["id"], holder="w", now="2026-12-17T01:03:00Z")["task"]["status"],
+            "UNKNOWN",
+        )
+        self.assertEqual(
+            len([e for e in c_repo.list_work_events(TENANT, c_work["id"]) if e["event_type"] == "execution.result_unknown"]),
+            1,
+        )
+        c_conn.reconcile = c_orig  # type: ignore[method-assign]
+        c_conn.advance_review(TENANT, c_web["business_key"], "LIVE_VERIFIED")
+        c_restarted = ExecutionWorker(c_repo.as_execution_storage(), c_conn)
+        self.assertEqual(
+            c_restarted.reconcile_task(TENANT, c_web["id"], holder="w", now="2026-12-17T01:04:00Z")["task"]["status"],
+            "DONE",
+        )
+
+        # 4) Initial UNKNOWN (simulate_response_lost=True) rejects Pending(web_ref, partner_token) without binding
+        l_repo, l_conn, _l_svc, l_work = _setup_approved_work(("WEB", "PARTNER"))
+        l_by_ch = {
+            t["request_snapshot"]["channel"]: t
+            for t in l_repo.list_tasks_for_work(TENANT, l_work["id"])
+            if t["kind"] == "ACTION"
+        }
+        l_web, l_partner = l_by_ch["WEB"], l_by_ch["PARTNER"]
+        l_worker = ExecutionWorker(l_repo.as_execution_storage(), l_conn)
+        self.assertEqual(
+            l_worker.dispatch_task(TENANT, l_web["id"], holder="w", now=NOW, simulate_response_lost=True)["task"]["status"],
+            "UNKNOWN",
+        )
+        l_worker.dispatch_task(TENANT, l_partner["id"], holder="w", now=NOW)
+        lw_ref = l_conn._backend[(TENANT, l_web["business_key"])].external_reference
+        with l_repo.as_execution_storage().short_tx(TENANT) as conn:
+            lw_ctx = l_repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=l_work["id"], task_id=l_web["id"]
+            )
+            lp_ctx = l_repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=l_work["id"], task_id=l_partner["id"]
+            )
+        lw_tok, lp_tok = lw_ctx["reconciliation_token"], lp_ctx["reconciliation_token"]
+        l_orig = l_conn.reconcile
+        l_conn.reconcile = lambda t, b, tok, now: Pending(  # type: ignore[method-assign]
+            lw_ref, lp_tok, "WAITING_CHANNEL_REVIEW", ("ev-unk-bad",), now
+        )
+        rl_bad = l_worker.reconcile_task(TENANT, l_web["id"], holder="w", now="2026-12-17T01:02:00Z")
+        self.assertEqual(rl_bad["task"]["status"], "UNKNOWN")
+        with l_repo.as_execution_storage().short_tx(TENANT) as conn:
+            lw_ctx_after = l_repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=l_work["id"], task_id=l_web["id"]
+            )
+        self.assertIsNone(lw_ctx_after.get("external_reference"))
+        self.assertEqual(lw_ctx_after["reconciliation_token"], lw_tok)
+        l_conn.reconcile = l_orig  # type: ignore[method-assign]
+        l_conn.advance_review(TENANT, l_web["business_key"], "LIVE_VERIFIED")
+        l_restarted = ExecutionWorker(l_repo.as_execution_storage(), l_conn)
+        self.assertEqual(
+            l_restarted.reconcile_task(TENANT, l_web["id"], holder="w", now="2026-12-17T01:04:00Z")["task"]["status"],
+            "DONE",
+        )
+        self.assertEqual(
+            len([a for a in l_repo._attempts[(TENANT, l_web["id"])] if a["attempt_kind"] == "DISPATCH"]),
+            1,
+        )
+
+        # 5) Legacy polluted events re-read & inbound event consistency
+        p_repo, p_conn, p_svc, p_work = _setup_approved_work(("WEB", "PARTNER"))
+        p_by_ch = {
+            t["request_snapshot"]["channel"]: t
+            for t in p_repo.list_tasks_for_work(TENANT, p_work["id"])
+            if t["kind"] == "ACTION"
+        }
+        p_web, p_partner = p_by_ch["WEB"], p_by_ch["PARTNER"]
+        p_worker = ExecutionWorker(p_repo.as_execution_storage(), p_conn)
+        p_worker.dispatch_task(TENANT, p_web["id"], holder="w", now=NOW)
+        p_worker.dispatch_task(TENANT, p_partner["id"], holder="w", now=NOW)
+        with p_repo.as_execution_storage().short_tx(TENANT) as conn:
+            pw_ctx = p_repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=p_work["id"], task_id=p_web["id"]
+            )
+            pp_ctx = p_repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=p_work["id"], task_id=p_partner["id"]
+            )
+        pw_ref, pw_tok = pw_ctx["external_reference"], pw_ctx["reconciliation_token"]
+        pp_ref, pp_tok = pp_ctx["external_reference"], pp_ctx["reconciliation_token"]
+        with p_repo.as_execution_storage().short_tx(TENANT) as conn:
+            p_repo.as_execution_storage().append_work_event(
+                conn,
+                tenant_id=TENANT,
+                work_id=p_work["id"],
+                event_type="execution.waiting_external",
+                payload={"task_id": p_web["id"], "external_reference": pw_ref, "reconciliation_token": pp_tok},
+                occurred_at="2026-12-17T01:01:00Z",
+            )
+            p_repo.as_execution_storage().append_work_event(
+                conn,
+                tenant_id=TENANT,
+                work_id=p_work["id"],
+                event_type="execution.result_unknown",
+                payload={"task_id": p_web["id"], "external_reference": pp_ref, "reconciliation_token": pp_tok},
+                occurred_at="2026-12-17T01:01:30Z",
+            )
+        with p_repo.as_execution_storage().short_tx(TENANT) as conn:
+            pw_reread = p_repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=p_work["id"], task_id=p_web["id"]
+            )
+            pp_reread = p_repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=p_work["id"], task_id=p_partner["id"]
+            )
+        self.assertEqual(pw_reread["reconciliation_token"], pw_tok)
+        self.assertEqual(pw_reread["external_reference"], pw_ref)
+        self.assertEqual(pp_reread["reconciliation_token"], pp_tok)
+        self.assertNotIn(pp_tok, pp_reread["other_task_reconciliation_tokens"])
+
+        in_bad = p_svc.process_inbound_event(
+            tenant_id=TENANT, task_id=p_web["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-bad-tok", producer="ota", outcome="CONFIRMED",
+            connector_account_id="mock-ota-account", environment="SANDBOX",
+            external_ref=pw_ref, reconciliation_token=pp_tok,
+            source_revision="1", observed_sales_state="LIVE_VERIFIED", channel="WEB",
+            source_sequence=1, now="2026-12-17T01:02:00Z",
+        )
+        self.assertFalse(in_bad["applied"])
+        self.assertEqual(in_bad["classification"], "NEEDS_VERIFICATION")
+        self.assertIn("RECONCILIATION_TOKEN_MISMATCH", in_bad["verification_reasons"])
+
+        in_ok = p_svc.process_inbound_event(
+            tenant_id=TENANT, task_id=p_web["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-ok-tok", producer="ota", outcome="CONFIRMED",
+            connector_account_id="mock-ota-account", environment="SANDBOX",
+            external_ref=pw_ref, reconciliation_token=pw_tok,
+            source_revision="1", observed_sales_state="LIVE_VERIFIED", channel="WEB",
+            source_sequence=2, now="2026-12-17T01:03:00Z",
+        )
+        self.assertTrue(in_ok["applied"])
+        self.assertEqual(in_ok["task"]["status"], "DONE")
+
 
 if __name__ == "__main__":
     unittest.main()

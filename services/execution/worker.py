@@ -881,6 +881,7 @@ class ExecutionWorker:
             aggregate=aggregate,
             connector=selected_connector,
             bound_info=bound_info,
+            request_reconciliation_token=token,
         )
 
     def _commit_observation(
@@ -896,6 +897,7 @@ class ExecutionWorker:
         aggregate: bool,
         connector: Any = None,
         bound_info: dict[str, Any] | None = None,
+        request_reconciliation_token: str | None = None,
     ) -> dict[str, Any]:
         with self._storage.short_tx(tenant_id) as conn:
             current = self._storage.get_task(conn, tenant_id=tenant_id, task_id=task_id)
@@ -919,11 +921,13 @@ class ExecutionWorker:
             event_type = "execution.result_observed"
             event_payload: dict[str, Any] = {"task_id": task_id, "attempt_id": attempt_id, "fence_token": fence}
 
-            if isinstance(result, Pending):
+            if isinstance(result, (Pending, Unknown)):
                 recon_ctx = self._storage.get_reconciliation_context(
                     conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id
                 )
                 persisted_ext_ref = policy.validate_external_id(recon_ctx.get("external_reference"))
+                persisted_recon = policy._strict_str(recon_ctx.get("reconciliation_token"))
+                expected_recon = persisted_recon or policy._strict_str(request_reconciliation_token)
                 other_task_refs = {
                     r
                     for r in (
@@ -931,74 +935,109 @@ class ExecutionWorker:
                     )
                     if r is not None
                 }
-                pending_reasons: list[str] = []
+                other_task_tokens = {
+                    t
+                    for t in (
+                        policy._strict_str(x) for x in (recon_ctx.get("other_task_reconciliation_tokens") or ())
+                    )
+                    if t is not None
+                }
+                corr_reasons: list[str] = []
+                ref_rejected = False
+                token_rejected = False
                 clean_ext = (
                     policy.validate_external_id(result.external_reference)
                     if result.external_reference is not None
                     else None
                 )
                 if result.external_reference is not None and clean_ext is None:
-                    pending_reasons.append("INVALID_EXTERNAL_REF")
+                    corr_reasons.append("INVALID_EXTERNAL_REF")
+                    ref_rejected = True
                 elif clean_ext is not None:
                     if clean_ext in other_task_refs:
-                        pending_reasons.append("EXTERNAL_REF_MISMATCH")
-                        pending_reasons.append("OPERATION_CORRELATION_MISMATCH")
+                        corr_reasons.append("EXTERNAL_REF_MISMATCH")
+                        corr_reasons.append("OPERATION_CORRELATION_MISMATCH")
+                        ref_rejected = True
                     if persisted_ext_ref is not None and clean_ext != persisted_ext_ref:
-                        pending_reasons.append("EXTERNAL_REF_MISMATCH")
-                        pending_reasons.append("OPERATION_CORRELATION_MISMATCH")
-                if pending_reasons:
-                    keep_unknown = current.get("status") == "UNKNOWN"
-                    new_status = "UNKNOWN" if keep_unknown else "VERIFYING"
-                    obs_outcome = "UNKNOWN" if keep_unknown else "PENDING"
-                    external_ref = None
-                    next_run = _add_seconds(now, self._reconcile_after_seconds)
-                    event_type = "execution.verification_incomplete"
-                    event_payload.update({
-                        "rejected_external_ref": clean_ext,
-                        "verification_reasons": list(dict.fromkeys(pending_reasons)),
-                        "requires_reconcile": True,
-                    })
-                    sched_state = "UNKNOWN" if keep_unknown else "PENDING"
+                        corr_reasons.append("EXTERNAL_REF_MISMATCH")
+                        corr_reasons.append("OPERATION_CORRELATION_MISMATCH")
+                        ref_rejected = True
+                clean_recon = policy._strict_str(result.reconciliation_token)
+                if clean_recon is None:
+                    corr_reasons.append("INVALID_RECONCILIATION_TOKEN")
+                    corr_reasons.append("INVALID_OPERATION_CORRELATION")
+                    token_rejected = True
+                elif clean_recon in other_task_tokens or (
+                    expected_recon is not None and clean_recon != expected_recon
+                ):
+                    corr_reasons.append("RECONCILIATION_TOKEN_MISMATCH")
+                    corr_reasons.append("OPERATION_CORRELATION_MISMATCH")
+                    token_rejected = True
+
+                if isinstance(result, Pending):
+                    if corr_reasons:
+                        keep_unknown = current.get("status") == "UNKNOWN"
+                        new_status = "UNKNOWN" if keep_unknown else "VERIFYING"
+                        obs_outcome = "UNKNOWN" if keep_unknown else "PENDING"
+                        external_ref = None
+                        next_run = _add_seconds(now, self._reconcile_after_seconds)
+                        event_type = "execution.verification_incomplete"
+                        event_payload.update({
+                            "rejected_external_ref": clean_ext if ref_rejected else None,
+                            "rejected_reconciliation_token": clean_recon if token_rejected else None,
+                            "verification_reasons": list(dict.fromkeys(corr_reasons)),
+                            "requires_reconcile": True,
+                        })
+                        sched_state = "UNKNOWN" if keep_unknown else "PENDING"
+                    else:
+                        new_status = "WAITING"
+                        obs_outcome = "PENDING"
+                        external_ref = clean_ext
+                        next_run = _add_seconds(now, self._reconcile_after_seconds)
+                        event_type = "execution.waiting_external"
+                        event_payload.update({
+                            "reconciliation_token": clean_recon,
+                            "external_reference": clean_ext,
+                            "waiting_on": result.pending_reason,
+                            "bound_account_id": (bound_info or {}).get("account_id"),
+                            "bound_environment": (bound_info or {}).get("environment"),
+                            "bound_contract_version": (bound_info or {}).get("contract_version"),
+                            "bound_api_product_version": (bound_info or {}).get("api_product_version"),
+                        })
+                        sched_state = "PENDING"
                 else:
-                    clean_recon = policy._strict_str(result.reconciliation_token)
-                    new_status = "WAITING"
-                    obs_outcome = "PENDING"
-                    external_ref = clean_ext
+                    new_status = "UNKNOWN"
+                    obs_outcome = "UNKNOWN"
+                    external_ref = None
+                    reason_code = (result.reason_code or "").upper()
+                    if "TIMEOUT" in reason_code:
+                        transport_result = "TIMEOUT"
+                    elif any(key in reason_code for key in ("RESET", "LOST", "DISCONNECT")):
+                        transport_result = "CONNECTION_RESET"
+                    elif "PARSE" in reason_code:
+                        transport_result = "PARSE_ERROR"
                     next_run = _add_seconds(now, self._reconcile_after_seconds)
-                    event_type = "execution.waiting_external"
-                    event_payload.update({
-                        "reconciliation_token": clean_recon,
-                        "external_reference": clean_ext,
-                        "waiting_on": result.pending_reason,
-                        "bound_account_id": (bound_info or {}).get("account_id"),
-                        "bound_environment": (bound_info or {}).get("environment"),
-                        "bound_contract_version": (bound_info or {}).get("contract_version"),
-                        "bound_api_product_version": (bound_info or {}).get("api_product_version"),
-                    })
-                    sched_state = "PENDING"
-            elif isinstance(result, Unknown):
-                new_status = "UNKNOWN"
-                obs_outcome = "UNKNOWN"
-                external_ref = None
-                reason_code = (result.reason_code or "").upper()
-                if "TIMEOUT" in reason_code:
-                    transport_result = "TIMEOUT"
-                elif any(key in reason_code for key in ("RESET", "LOST", "DISCONNECT")):
-                    transport_result = "CONNECTION_RESET"
-                elif "PARSE" in reason_code:
-                    transport_result = "PARSE_ERROR"
-                next_run = _add_seconds(now, self._reconcile_after_seconds)
-                event_type = "execution.result_unknown"
-                event_payload.update({
-                    "reconciliation_token": result.reconciliation_token,
-                    "reason_code": result.reason_code,
-                    "waiting_on": result.reason_code,
-                    "bound_account_id": (bound_info or {}).get("account_id"),
-                    "bound_environment": (bound_info or {}).get("environment"),
-                    "bound_contract_version": (bound_info or {}).get("contract_version"),
-                    "bound_api_product_version": (bound_info or {}).get("api_product_version"),
-                })
-                sched_state = "UNKNOWN"
+                    if corr_reasons:
+                        event_type = "execution.verification_incomplete"
+                        event_payload.update({
+                            "reason_code": result.reason_code,
+                            "rejected_external_ref": clean_ext if ref_rejected else None,
+                            "rejected_reconciliation_token": clean_recon if token_rejected else None,
+                            "verification_reasons": list(dict.fromkeys(corr_reasons)),
+                            "requires_reconcile": True,
+                        })
+                    else:
+                        event_type = "execution.result_unknown"
+                        event_payload.update({
+                            "reconciliation_token": clean_recon,
+                            "reason_code": result.reason_code,
+                            "waiting_on": result.reason_code,
+                            "bound_account_id": (bound_info or {}).get("account_id"),
+                            "bound_environment": (bound_info or {}).get("environment"),
+                            "bound_contract_version": (bound_info or {}).get("contract_version"),
+                            "bound_api_product_version": (bound_info or {}).get("api_product_version"),
+                        })
+                    sched_state = "UNKNOWN"
             elif isinstance(result, Succeeded):
                 target_connector = connector if connector is not None else self._connector
                 conn_identity = _extract_connector_identity(target_connector)
@@ -1012,7 +1051,9 @@ class ExecutionWorker:
                 )
                 persisted_ext_ref = recon_ctx.get("external_reference")
                 persisted_recon = recon_ctx.get("reconciliation_token")
+                expected_recon = policy._strict_str(persisted_recon) or policy._strict_str(request_reconciliation_token)
                 other_task_refs = recon_ctx.get("other_task_external_refs") or ()
+                other_task_tokens = recon_ctx.get("other_task_reconciliation_tokens") or ()
                 # Worker reconcile/dispatch already looked up the provider by this task's
                 # persisted business_key and reconciliation_token under the bound connector.
                 # Only attach those context correlation fields when no external_ref was
@@ -1035,9 +1076,10 @@ class ExecutionWorker:
                     reconciliation_token=pass_recon,
                     business_key=pass_bkey,
                     expected_external_ref=persisted_ext_ref,
-                    expected_reconciliation_token=persisted_recon,
+                    expected_reconciliation_token=expected_recon,
                     expected_business_key=current.get("business_key"),
                     other_task_external_refs=other_task_refs,
+                    other_task_reconciliation_tokens=other_task_tokens,
                 )
                 if not ver.valid:
                     untrusted_source = bool(set(ver.reasons) & engine._UNTRUSTED_OR_UNATTRIBUTED_REASONS)
@@ -1053,6 +1095,17 @@ class ExecutionWorker:
                         "verification_reasons": list(ver.reasons),
                         "requires_reconcile": True,
                     })
+                    if (
+                        isinstance(result.data, dict)
+                        and "reconciliation_token" in result.data
+                        and (
+                            "RECONCILIATION_TOKEN_MISMATCH" in ver.reasons
+                            or "OPERATION_CORRELATION_MISMATCH" in ver.reasons
+                        )
+                    ):
+                        event_payload["rejected_reconciliation_token"] = policy._strict_str(
+                            result.data.get("reconciliation_token")
+                        )
                     sched_state = "UNKNOWN" if keep_unknown else "PENDING"
                 else:
                     new_status = "DONE"

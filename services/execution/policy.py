@@ -29,6 +29,156 @@ ACCEPTED_NOTIFICATION_STATES = frozenset({"ACCEPTED", "DELIVERED"})
 _INVALID_ID_LITERALS = frozenset(
     {"{}", "[]", "()", "null", "none", "undefined", "true", "false", "nan"}
 )
+TRUSTED_CORRELATION_EVENTS = frozenset({
+    "execution.dispatch_started",
+    "execution.waiting_external",
+    "execution.result_unknown",
+    "execution.verified",
+})
+_BOUND_CONTEXT_KEYS = (
+    "bound_account_id",
+    "bound_environment",
+    "bound_contract_version",
+    "bound_api_product_version",
+)
+
+
+def extract_task_correlation_context(
+    *,
+    target_task_id: str,
+    events: Iterable[Mapping[str, Any]],
+    trusted_obs_refs: Mapping[str, Iterable[str]] | None = None,
+    evidence_rows: Iterable[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Derive a task's correlation anchors from trusted events, observations, and evidence.
+
+    Walks events chronologically, establishes the first trusted ``external_reference`` and
+    ``reconciliation_token`` anchor per task, and skips any subsequent event whose token or
+    external reference conflicts with an established anchor or another task's ownership.
+    Polluted tokens/refs from skipped events are never added to sibling ``other_task_*`` sets,
+    so a legacy polluted event on task A can never poison task B either.
+    """
+    target_tid = str(target_task_id)
+    anchor_ref_by_task: dict[str, str] = {}
+    anchor_token_by_task: dict[str, str] = {}
+    ref_owner: dict[str, str] = {}
+    token_owner: dict[str, str] = {}
+    polluted_refs_by_task: dict[str, set[str]] = {}
+    other_refs: set[str] = set()
+    other_tokens: set[str] = set()
+    allowed_mapped: set[str] = set()
+    waiting_on: Any = None
+    bound_fields: dict[str, Any] = {}
+
+    for ev in events:
+        ev_type = ev.get("event_type")
+        p = ev.get("payload") or {}
+        ev_tid = str(p.get("task_id") or "")
+        if not ev_tid:
+            continue
+        if ev_type in TRUSTED_CORRELATION_EVENTS:
+            clean_ref = validate_external_id(p.get("external_reference"))
+            clean_tok = _strict_str(p.get("reconciliation_token"))
+            tok_conflict = clean_tok is not None and (
+                (ev_tid in anchor_token_by_task and anchor_token_by_task[ev_tid] != clean_tok)
+                or (clean_tok in token_owner and token_owner[clean_tok] != ev_tid)
+            )
+            ref_conflict = False
+            if clean_ref is not None:
+                if clean_ref in ref_owner and ref_owner[clean_ref] != ev_tid:
+                    ref_conflict = True
+                elif (
+                    ev_type != "execution.verified"
+                    and ev_tid in anchor_ref_by_task
+                    and anchor_ref_by_task[ev_tid] != clean_ref
+                ):
+                    ref_conflict = True
+            if ev_type == "execution.verified":
+                sub_ref = validate_external_id(p.get("submission_ref"))
+                if sub_ref is not None and (
+                    (sub_ref in ref_owner and ref_owner[sub_ref] != ev_tid)
+                    or (ev_tid in anchor_ref_by_task and anchor_ref_by_task[ev_tid] != sub_ref)
+                ):
+                    ref_conflict = True
+
+            if tok_conflict or ref_conflict:
+                if clean_ref is not None and anchor_ref_by_task.get(ev_tid) != clean_ref:
+                    polluted_refs_by_task.setdefault(ev_tid, set()).add(clean_ref)
+                continue
+
+            if clean_ref is not None:
+                if ev_tid not in anchor_ref_by_task:
+                    anchor_ref_by_task[ev_tid] = clean_ref
+                    ref_owner[clean_ref] = ev_tid
+                if ev_tid == target_tid:
+                    if ev_type == "execution.verified":
+                        allowed_mapped.add(clean_ref)
+                else:
+                    other_refs.add(clean_ref)
+            if clean_tok is not None:
+                if ev_tid not in anchor_token_by_task:
+                    anchor_token_by_task[ev_tid] = clean_tok
+                    token_owner[clean_tok] = ev_tid
+                if ev_tid != target_tid:
+                    other_tokens.add(clean_tok)
+            if ev_tid == target_tid:
+                if p.get("waiting_on") is not None:
+                    waiting_on = p["waiting_on"]
+                for key in _BOUND_CONTEXT_KEYS:
+                    if p.get(key) is not None and key not in bound_fields:
+                        bound_fields[key] = p[key]
+        elif ev_type == "execution.inbound_event_applied" and p.get("outcome") == "SUCCEEDED":
+            clean_applied = validate_external_id(p.get("external_ref"))
+            if clean_applied is not None:
+                if ev_tid == target_tid:
+                    allowed_mapped.add(clean_applied)
+                elif ref_owner.get(clean_applied) != target_tid:
+                    other_refs.add(clean_applied)
+
+    for obs_tid_raw, refs in (trusted_obs_refs or {}).items():
+        obs_tid = str(obs_tid_raw)
+        polluted = polluted_refs_by_task.get(obs_tid, ())
+        for raw in refs:
+            clean = validate_external_id(raw)
+            if clean is None or clean in polluted:
+                continue
+            if obs_tid == target_tid:
+                if target_tid not in anchor_ref_by_task and (
+                    clean not in ref_owner or ref_owner[clean] == target_tid
+                ):
+                    anchor_ref_by_task[target_tid] = clean
+                    ref_owner[clean] = target_tid
+            elif ref_owner.get(clean) != target_tid:
+                other_refs.add(clean)
+
+    for row in evidence_rows:
+        tid_ref = row.get("task_id")
+        if tid_ref is None:
+            continue
+        row_tid = str(tid_ref["id"] if isinstance(tid_ref, Mapping) else tid_ref)
+        if row_tid and row_tid != target_tid:
+            clean = validate_external_id(row.get("external_ref"))
+            if clean is not None and ref_owner.get(clean) != target_tid:
+                other_refs.add(clean)
+
+    for tid, ref in anchor_ref_by_task.items():
+        if tid != target_tid:
+            other_refs.add(ref)
+    for tid, tok in anchor_token_by_task.items():
+        if tid != target_tid:
+            other_tokens.add(tok)
+
+    result: dict[str, Any] = {
+        "external_reference": anchor_ref_by_task.get(target_tid),
+        "reconciliation_token": anchor_token_by_task.get(target_tid),
+        "other_task_external_refs": tuple(sorted(other_refs)),
+        "other_task_reconciliation_tokens": tuple(sorted(other_tokens)),
+        "allowed_mapped_external_refs": tuple(sorted(allowed_mapped)),
+    }
+    if waiting_on is not None:
+        result["waiting_on"] = waiting_on
+    result.update(bound_fields)
+    return result
 
 
 def _strict_str(value: Any) -> str | None:
@@ -263,6 +413,7 @@ def _verify_operation_correlation(
     expected_reconciliation_token: Any = None,
     expected_business_key: Any = None,
     other_task_external_refs: Iterable[str] = (),
+    other_task_reconciliation_tokens: Iterable[str] = (),
     require_ref: bool,
     require_correlation_when_bound: bool,
 ) -> tuple[list[str], str | None, str | None, str | None]:
@@ -280,6 +431,9 @@ def _verify_operation_correlation(
     exp_bkey = _strict_str(expected_business_key) if expected_business_key is not None else None
     other_refs = {
         r for r in (validate_external_id(x) for x in other_task_external_refs) if r is not None
+    }
+    other_tokens = {
+        t for t in (_strict_str(x) for x in other_task_reconciliation_tokens) if t is not None
     }
 
     ext_provided = external_ref is not None
@@ -333,6 +487,7 @@ def _verify_operation_correlation(
         else:
             recon_candidates.append(clean_p_recon)
     if len(set(recon_candidates)) > 1:
+        reasons.append("RECONCILIATION_TOKEN_MISMATCH")
         reasons.append("OPERATION_CORRELATION_MISMATCH")
     obs_recon_token = recon_candidates[0] if recon_candidates else None
 
@@ -365,8 +520,10 @@ def _verify_operation_correlation(
     # Explicit correlation mismatches against persisted task context
     if obs_submission_ref is not None and exp_dispatch_ref is not None and obs_submission_ref != exp_dispatch_ref:
         reasons.append("OPERATION_CORRELATION_MISMATCH")
-    if obs_recon_token is not None and exp_recon is not None and obs_recon_token != exp_recon:
-        reasons.append("OPERATION_CORRELATION_MISMATCH")
+    for tok_candidate in recon_candidates:
+        if tok_candidate in other_tokens or (exp_recon is not None and tok_candidate != exp_recon):
+            reasons.append("RECONCILIATION_TOKEN_MISMATCH")
+            reasons.append("OPERATION_CORRELATION_MISMATCH")
     if obs_business_key is not None and exp_bkey is not None and obs_business_key != exp_bkey:
         reasons.append("OPERATION_CORRELATION_MISMATCH")
 
@@ -412,7 +569,7 @@ def _verify_operation_correlation(
             if exp_dispatch_ref is not None and clean_ext is not None and clean_ext != exp_dispatch_ref:
                 reasons.append("EXTERNAL_REF_MISMATCH")
 
-    return reasons, resolved_ref, clean_ext, resolved_listing
+    return list(dict.fromkeys(reasons)), resolved_ref, clean_ext, resolved_listing
 
 
 def verify_inbound_source_and_correlation(
@@ -435,6 +592,7 @@ def verify_inbound_source_and_correlation(
     expected_reconciliation_token: Any = None,
     expected_business_key: Any = None,
     other_task_external_refs: Iterable[str] = (),
+    other_task_reconciliation_tokens: Iterable[str] = (),
 ) -> tuple[str, ...]:
     """Fail-closed source & operation correlation check for non-SUCCEEDED inbound events.
 
@@ -482,6 +640,7 @@ def verify_inbound_source_and_correlation(
         expected_reconciliation_token=expected_reconciliation_token,
         expected_business_key=expected_business_key,
         other_task_external_refs=other_task_external_refs,
+        other_task_reconciliation_tokens=other_task_reconciliation_tokens,
         require_ref=False,
         require_correlation_when_bound=True,
     )
@@ -524,6 +683,7 @@ def verify_completion_postcondition(
     expected_reconciliation_token: Any = None,
     expected_business_key: Any = None,
     other_task_external_refs: Iterable[str] = (),
+    other_task_reconciliation_tokens: Iterable[str] = (),
 ) -> PostconditionVerification:
     """Validate read-back/inbound evidence against the task postcondition (SD §7).
 
@@ -589,6 +749,7 @@ def verify_completion_postcondition(
         expected_reconciliation_token=expected_reconciliation_token,
         expected_business_key=expected_business_key,
         other_task_external_refs=other_task_external_refs,
+        other_task_reconciliation_tokens=other_task_reconciliation_tokens,
         require_ref=True,
         require_correlation_when_bound=True,
     )
