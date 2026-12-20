@@ -1,5 +1,43 @@
 # Full V1 隔離開發資料入口
 
+## FV1-INTEGRATE 操作方式
+
+本版以 dev `6d94a60` 為基線。請在允許啟動服務的開發機依下方「一次性準備」建立全新叢集，再執行以下命令。初始資料檢查仍沿用 DEV-2 的嚴格條件，只能在第一次操作之前重跑。既有 DEV-2 空間沒有本版新增的據點、來源、啟用設定，請另建隔離環境，保留原資料。
+
+```bash
+python scripts/run_full_v1.py || exit 1
+unset FV1_DEV_ADMIN_PASSWORD
+export FV1_DEV_STORE=north
+python scripts/run_full_v1.py tick || exit 1
+python scripts/run_full_v1.py serve &
+server_pid=$!
+trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+while kill -0 "$server_pid" 2>/dev/null; do
+  python scripts/run_full_v1.py tick || exit 1
+  sleep 5
+done
+wait "$server_pid"
+```
+
+啟動記錄會列出據點和初始 `work_id`。重啟從 `tick` 開始，沿用同一組 `FV1_DEV_DB`、`FV1_DEV_PORT`、`FV1_DEV_APP_PASSWORD` 與 `FV1_DEV_STORE`。切至 south 時先停止原程序，再用 south 啟動兩者。每店只啟動一個輪詢程序。前端透過同一個 WSGI 使用 `clients/full_v1/application.mjs` 與 `Interaction`，不需要啟動原型。使用者端負責提供已綁定登入的 fetchSession。
+
+另開終端機檢查回環入口。只在這個可拋棄環境使用合成登入。以下命令會列出工作，再以啟動時的識別試詢兩人組合。
+
+```bash
+base=http://127.0.0.1:8080/v1
+auth='Authorization: Bearer dev-merchant'
+curl -fsS -H "$auth" "$base/works"
+read -rp '初始 work_id ' work
+curl -fsS -H "$auth" "$base/journeys/$work/trace"
+curl -fsS -H "$auth" -H 'Content-Type: application/json'   -d '{"requirements":"agency","party_size":2}' "$base/journeys/$work/inquire"
+```
+
+依 [應用契約](../../specs/full_v1/application/README.md) 切換合成登入。三人詢價應顯示無位。初始工作有三段確認、一段待處理，新增工作的完成不會使它自動完成。各測試報價使用獨立合成庫存。合成成交、收款、送達與退回只在此庫記錄。沒有真實供應商、公開監聽或 Google 視覺介面。排程器中斷後由資料庫找回待處理項目，外部結果未知時查詢原鍵。請從 `support` 查閱仍待核對的責任，勿以新鍵重送。啟動或檢查失敗須停下查明錯誤，勿放寬角色或清空既有資料。
+
+## 初始資料基線與歷史紀錄
+
+以下 DEV-2 的「入口」限指不帶參數的初始化命令。歷史驗收數量不代表 FV1-INTEGRATE 複驗。
+
 FV1-INTEGRATE-DEV-2 以 dev 的 FV1-DATA（38114afe）和 J-09 斷言（c9194420）為基線。入口只初始化及檢查 PostgreSQL，執行一次即退出。現有靜態原型和記憶體工作台不參與。沒有啟動正式應用、耐久工作處理器或供應商。
 
 ## 一次性準備
@@ -146,3 +184,17 @@ TWD 的第二筆有效時間合法但業務鍵、用量、金額、幣別尺度�
 | #1／#4：三次啟動與既有資料回歸 | `test_billing_survives_two_restarts`；入口原有 Case／Work／報價／訂單及 RLS 檢查 | 修正版應三次退出 0，僅首輪 seeded，兩表及列版本不變 | 同上；本機未跑 PG | browser、真實供應商、通知與正式外部驗收不屬本卡；母卡 FV1-INTEGRATE 接回 |
 
 合併後由母卡 FV1-INTEGRATE 從此 `bootstrap` 接回正式應用與外部驗收；本卡不進行真實計費或對外呼叫。
+
+## FV1-INTEGRATE 驗收與修復紀錄
+
+本次新增的整合情境沒有可直接執行的舊版對照。以下列出實際失敗的中間版本與相同路徑的複驗。命令從專案根目錄執行。託管工作流程為 Repository validation，資料庫作業為 db-repository-tests，使用 PostgreSQL 16、正式遷移及 app_role。最後提交的完整 SHA、同版 CI、PR 和獨審以任務交接記錄為準。
+
+| 觸發情境或驗收 | 依據、修正與重跑方式 | 實際結果 | 限制 |
+|---|---|---|---|
+| 空庫、重啟、兩店與禁止外連 | scripts/run_full_v1.py 的 bootstrap、runtime、offline。tests/full_v1/integration/test_dev_startup.py 和 tests/db/full_v1_integration/test_dev_bootstrap.py | e2ed360 的 [50618784891](https://github.com/ajoe734/travel-ai-platform/actions/runs/50618784891) 通過資料庫與遷移。aa82f6c 移除 serve、tick 對管理員密碼的需求，應用與整合窄測 94 通過，退出 0 | VM 限制禁止啟動產品伺服器、瀏覽器和叢集。WSGI 在程序內呼叫，沒有驗證實際監聽 |
+| 開啟工作追溯時費用查詢參數型別衝突 | services/application/journey.py 的 trace。重跑 python -m pytest tests/db/full_v1_integration -q | 91d9d81 的 50616294218 失敗，UUID 先轉為 uuid 再轉 text，82acb8a 的 50616796449 通過，退出 0 | 費率、幣別與歸因為合成契約 |
+| 五類單項、組合與部分完成 | services/application/offers.py、booking.py、packages.py。tests/db/full_v1_integration/test_application_journey.py 以正式入口操作兩人、三人、同鍵重播、異內容、跨店、旅客與商家分權、五輪分項查核。tests/full_v1/integration/session.mjs 以 JSON 管線連接 Interaction 和 WSGI | cfd406c 的 50617179456 和 32f69cd 的 50617423808 通過單項派送、付款與送達。e2ed360 的 50618784891 通過五段核實，前四輪均未完成，原案件仍有缺項。PG 共 983 通過，退出 0 | 只驗合成供應查核，未建立真實訂單。原型與 Google 視覺不在本次範圍 |
+| 原付款退款、結算及重啟 | services/application/refunds.py 的 traveler 和 consume、receipts.OfflinePayment、runtime.tick。使用同一旅客 challenge 重現 | 458937c 的 50617846521 收款歸因通過。d4e77f4、3d3ff92、9100f2f、1ceb09a 在 50618023037、50618186881、50618364529、50618511889 均因唯讀 remedy_preview 的 FOR UPDATE 失敗。baa6941 改用 lock_authority，未放寬資料表權限。[50618581543](https://github.com/ajoe734/travel-ai-platform/actions/runs/50618581543) PG 983 通過，退出 0 | 只測合成全額原路退回。退款結果通知由售後責任清單另列，不視為已送達 |
+| 同案文字、SIP_TEST、人工、客訴、經營與維運 | channels.apply、Journey、runtime.record_improvements 與 review_improvement_effect。上述 test_application_journey 續接原案，核對 take-over、送審前後、任務與觀察狀態 | baa6941 和 e2ed360 託管 PG 均通過。9ef7151 再擴充 WEB、PARTNER 待審與拒絕偽造 nonce 的斷言 | 沒有接真實電話、發送訊息、驗證真實渠道或建立營運因果關係 |
+| 正式呼叫端、同意與狀態誠實性 | create_dev_application 使用 PostgresWorkbenchRepository。單項經 AuthorizationService 和 FulfillmentService。PackageConsent.confirm 核對當前身分、Work、nonce、全文雜湊、決策版、政策與期限，先由 AuthorizationService.record_customer_consent 保存，才在同交易寫入 agency._consent 要求的 CUSTOMER ApprovalRecord，空 scope_manifest 無派送權。控制器只顯示 RECEIVED，重新查核結果 | 69559d9 的 python -m pytest tests --ignore=tests/db -q --disable-warnings 通過 3179，node --test tests/full_v1_interaction/interaction.test.mjs 通過 48，均退出 0。python3 scripts/validate_repository.py 檢查 12 個原始檔及文件連結通過。未使用記憶體工作台或測試套件作為應用入口 | 合成登入不能用於正式部署，未做真實供應商、瀏覽器、視覺或上線驗收 |
+| WEB 與 PARTNER 批准後仍未派送 | 最小重現為 test_application_journey 內的雙渠道改版，經 nonce 送審後執行一輪 tick，重新讀取 workbench 工作詳情。保留兩渠道都要 pending 且工作未完成的斷言。核對 services/execution/worker.py 的 _validate_connector_binding、engine._default_capability_check、0014 的複合外鍵及 seed.itinerary | eb6f157 的 50619420602、50619450401 均回 not_started。54b743b 改用 TEST 時，50620038772、50620043728 在 capability_evidence 寫入時被 source_account 外鍵拒絕。8a56e7e 的 OfflinePublication 改用同店已登錄 OTA 帳號，新增能力、環境、帳號與跨店拒絕檢查。整合窄測 71、非 DB 回歸 3180、Node 48、validate_repository 皆退出 0。託管複驗見 [push 50620560813](https://github.com/ajoe734/travel-ai-platform/actions/runs/50620560813) 與 [PR 50620564238](https://github.com/ajoe734/travel-ai-platform/actions/runs/50620564238) | 未變更授權閘道、資料庫約束或上游流程。渠道待審不等於已上架，最終同版結論見 PR #277 與交接記錄 |

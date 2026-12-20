@@ -1,4 +1,4 @@
-"""隔離 PostgreSQL 合成情境。只允許本機資料庫，無應用伺服器。"""
+"""隔離 PostgreSQL 合成情境。預設只檢查資料庫，明確指定 serve 才監聽本機。"""
 from datetime import datetime
 import json
 import os
@@ -20,7 +20,7 @@ def require(condition, message):
         raise StartupError(message)
 
 
-def configuration(env):
+def configuration(env, *, bootstrap_mode=True):
     require(env.get("FV1_PROVIDER_MODE", "offline") == "offline", "只允許 offline")
     require(not any(k.startswith("PG") or k.endswith("DATABASE_URL") for k in env),
             "請移除 PG* 和共用 DATABASE_URL 設定")
@@ -32,7 +32,7 @@ def configuration(env):
                   connect_timeout=5, sslmode="disable", gssencmode="disable")
     admin = env.get("FV1_DEV_ADMIN_PASSWORD")
     app = env.get("FV1_DEV_APP_PASSWORD")
-    require(admin and app and admin != app, "需要不同的管理與應用測試密碼")
+    require((admin or not bootstrap_mode) and app and admin != app, "需要不同的管理與應用測試密碼")
     return (dict(common, user="postgres", password=admin),
             dict(common, user=name + "_app", password=app))
 
@@ -165,6 +165,8 @@ def bootstrap(admin, app):
                                     AND n.nspname <> 'information_schema')""").fetchone()[0]
         if fresh:
             migrate.upgrade(conn, migrations, None)
+            for domain in ("organization", "source_context", "onboarding"):
+                conn.execute((ROOT / "services" / domain / "install.sql").read_text())
         require(conn.execute("SELECT to_regclass('public.schema_migrations')").fetchone()[0]
                 and conn.execute("SELECT version,name FROM schema_migrations ORDER BY version").fetchall()
                 == [(m.version, m.name) for m in migrations], "非空資料庫遷移不符，停止寫入")
@@ -172,6 +174,8 @@ def bootstrap(admin, app):
             with conn.transaction():
                 seed.baseline(conn)
                 seed.enroll(conn, seed.DEFAULT, actor, app["user"])
+                conn.execute("""UPDATE store_membership SET store_role='MANAGER'
+                                WHERE actor_id=%s AND login_role=%s""", (actor, app["user"]))
         require(set(conn.execute("SELECT id::text,environment,organization_id FROM tenant").fetchall())
                 == {(x["store"], "TEST", seed.DEFAULT) for x in stores}, "據點不符")
         with db.connect(make_conninfo(**app)) as client:
@@ -206,14 +210,64 @@ def bootstrap(admin, app):
                     stores=counts[0], works=counts[1], source_versions=counts[2])
 
 
-def main():
-    if len(sys.argv) != 1:
-        print("不接受命令列參數，請參閱 docs/operations/full-v1-dev.md", file=sys.stderr)
+def runtime(app, mode, label):
+    from psycopg.conninfo import make_conninfo
+    from db.repository import db
+    from services.application.__main__ import create_dev_application
+    from services.application.runtime import prepare, tick
+
+    url = make_conninfo(**app)
+    with db.connect(url) as conn:
+        row = conn.execute("""SELECT current_database(),shobj_description(pg_database.oid,'pg_database'),
+                              NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb)
+                              AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname='app_role'
+                                              AND (rolsuper OR rolbypassrls OR rolcanlogin))
+                              AND to_regclass('public.onboarding_revision') IS NOT NULL
+                              FROM pg_database CROSS JOIN pg_roles
+                              WHERE datname=current_database() AND rolname=session_user""").fetchone()
+        require(row == (app["dbname"], MARKER, True), "需要隔離資料庫及非管理員登入")
+    store = prepare(url, label)
+    application = create_dev_application(url, store_label=label)
+    if mode == "tick":
+        from services.application.packages import consume, follow_up
+        from services.application.booking import dispatch
+        from services.application.receipts import collect
+        from services.application.runtime import ACTOR
+        count = consume(url, store, ACTOR, "TWD" if label == "north" else "JPY")
+        follow_up(url, store)
+        bookings = dispatch(url, store)
+        payments = collect(url, store)
+        from services.application import refunds
+        refunds_checked = refunds.consume(url, store)
+        return dict(tick(application._workbench._repo, application._workbench, store["store"]),
+                    refunds_checked=refunds_checked, agency_requests=count, bookings_checked=bookings, payments_checked=payments)
+    from socketserver import TCPServer
+    from wsgiref.simple_server import make_server, WSGIServer
+
+    class LocalServer(WSGIServer):
+        def server_bind(self):
+            # HTTPServer.server_bind 會做反向 DNS。此入口固定在同機數字位址。
+            TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address
+            self.setup_environ()
+
+    with make_server("127.0.0.1", 8080, application, server_class=LocalServer) as server:
+        print(json.dumps(dict(mode="offline", work_id=store["work"], store=label)), flush=True)
+        server.serve_forever()
+
+
+def main(args=None):
+    args = sys.argv[1:] if args is None else args
+    if args not in ([], ["serve"], ["tick"]):
+        print("僅接受 serve 或 tick，請參閱 docs/operations/full-v1-dev.md", file=sys.stderr)
         return 2
     sys.path.insert(0, str(ROOT))
     sys.addaudithook(offline)
     try:
-        print(json.dumps(bootstrap(*configuration(os.environ))))
+        admin, app = configuration(os.environ, bootstrap_mode=not args)
+        label = os.environ.get("FV1_DEV_STORE", "north")
+        require(label in ("north", "south"), "FV1_DEV_STORE 無效")
+        print(json.dumps(runtime(app, args[0], label) if args else bootstrap(admin, app)))
         return 0
     except StartupError as exc:
         print(exc, file=sys.stderr)

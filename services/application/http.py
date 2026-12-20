@@ -12,6 +12,7 @@ from urllib.parse import parse_qs
 
 from services.authorization.errors import AuthorizationError, unverified_approval_rejected
 from services.workbench.errors import WorkbenchError
+from services.fulfillment.errors import FulfillmentError
 
 _MAX_BODY_BYTES = 1_048_576
 _MERCHANT = "MERCHANT_USER"
@@ -73,6 +74,12 @@ class InvalidApplicationRequest(ValueError):
     """
 
 
+def _wire(value):
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError("不支援的 API 回應型別")
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -108,17 +115,23 @@ class Application:
                  ai_owner: Mapping[str, Any] | None = None,
                  onboarding_command: Callable[[AuthenticatedContext, Mapping[str, Any]], Mapping[str, Any]] | None = None,
                  inbound_event: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
+                 booking: Callable | None = None,
+                 store_view: Callable | None = None,
+                 journey: Callable | None = None,
                  notification_center: Callable[[str, str], list[Mapping[str, Any]]] | None = None) -> None:
         self._sessions, self._workbench, self._clock = sessions, workbench, clock
         self._traveler_work, self._source_reader, self._ai_owner = traveler_work, source_reader, ai_owner
         self._onboarding_command, self._inbound_event = onboarding_command, inbound_event
+        self._booking = booking
+        self._store_view = store_view
+        self._journey = journey
         self._notification_center = notification_center
 
     def __call__(self, environ: Mapping[str, Any], start_response: Callable[..., Any]):
         trace_id = str(uuid.uuid4())
         try:
             status, payload = self._dispatch(environ)
-        except WorkbenchError as exc:
+        except (WorkbenchError, FulfillmentError) as exc:
             status, payload = exc.http_status, self._problem(exc.http_status, exc.code, exc.detail, trace_id, retryable=False)
         except AuthorizationError as exc:
             status, payload = exc.http_status, self._problem(exc.http_status, exc.code, exc.detail, trace_id, retryable=exc.retryable)
@@ -130,7 +143,7 @@ class Application:
             status, payload = 403, self._problem(403, "SCOPE_DENIED", "目前身分沒有此工作範圍", trace_id, retryable=False)
         except (json.JSONDecodeError, UnicodeDecodeError):
             status, payload = 400, self._problem(400, "INVALID_REQUEST", "JSON body 格式無效", trace_id, retryable=False)
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(payload, default=_wire, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         start_response(f"{status} {HTTPStatus(status).phrase}", [("Content-Type", "application/problem+json" if status >= 400 else "application/json"), ("Content-Length", str(len(body))), ("X-Trace-Id", trace_id)])
         return [body]
 
@@ -218,7 +231,10 @@ class Application:
 
     def _rows(self, context: AuthenticatedContext, query: Mapping[str, str]) -> dict[str, Any]:
         self._require(context, "workbench:read")
-        rows = list(self._workbench.get_home_view(context.tenant_id))
+        if self._journey:
+            rows = self._journey.overview(context)
+        else:
+            rows = list(self._workbench.get_home_view(context.tenant_id))
         term = query.get("q", "").strip().casefold()
         if term:
             rows = [row for row in rows if term in str(row.get("objective", "")).casefold()]
@@ -226,6 +242,10 @@ class Application:
 
     def _work(self, context: AuthenticatedContext, work_id: str) -> dict[str, Any]:
         self._require(context, "workbench:read")
+        if self._journey:
+            view = self._journey(context, work_id, "trace", {}, "")
+            if view["work_type"] != "SERVICE_REVISION":
+                return dict(view, status=view["work_status"])
         return self._workbench.get_work_status(context.tenant_id, work_id)
 
     @staticmethod
@@ -253,6 +273,44 @@ class Application:
         context, query = self._context(environ), self._query(environ)
         if method == "GET" and parts == ("v1", "context"):
             return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind, "capabilities": sorted(context.capabilities)}
+        if (method == "POST" and len(parts) == 4 and parts[:2] == ("v1", "refunds")
+                and parts[3] in ("challenge", "confirm") and self._journey):
+            self._require(context, "traveler:refund:confirm", subject="TRAVELER")
+            if query:
+                raise InvalidApplicationRequest("不接受額外試算參數")
+            from .refunds import traveler
+            return 200, traveler(self._journey, context, parts[2], parts[3], self._body(environ),
+                                 environ.get("HTTP_X_APPROVAL_NONCE"), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
+        if (method == "POST" and len(parts) == 4 and parts[:2] == ("v1", "bookings")
+                and parts[3] in ("challenge", "confirm", "approve") and self._booking):
+            if context.subject_kind == "TRAVELER" and parts[3] != "approve":
+                self._require(context, "traveler:booking:confirm", subject="TRAVELER")
+            elif parts[3] != "confirm":
+                self._require(context, "workbench:write", subject=_MERCHANT)
+            else:
+                raise PermissionError
+            if query:
+                raise InvalidApplicationRequest("不接受額外決策參數")
+            return 200, self._booking(context, parts[2], parts[3], self._body(environ),
+                                      environ.get("HTTP_X_APPROVAL_NONCE"), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
+        if method == "GET" and parts in {("v1", "metrics"), ("v1", "support")} and self._store_view:
+            self._require(context, "workbench:read", subject=_MERCHANT)
+            if query:
+                raise InvalidApplicationRequest("目前僅提供據點預設範圍")
+            return 200, self._store_view(context, parts[1])
+        if len(parts) == 4 and parts[:2] == ("v1", "journeys") and (method, parts[3]) in {
+            ("GET", "trace"), ("POST", "inquire"), ("POST", "book"),
+            ("POST", "text"), ("POST", "call"), ("POST", "end"), ("POST", "complain"), ("POST", "refund"),
+        }:
+            self._require(context, "workbench:read", subject=_MERCHANT)
+            if method == "POST":
+                self._require(context, "workbench:write", subject=_MERCHANT)
+            if self._journey is None:
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝案件服務")
+            if query:
+                raise InvalidApplicationRequest("不接受額外案件參數")
+            body = self._body(environ) if method == "POST" else {}
+            return 200, self._journey(context, parts[2], parts[3], body, environ.get("HTTP_IDEMPOTENCY_KEY", ""))
         if method == "GET" and parts in {("v1", "workbench", "home"), ("v1", "works")}:
             self._require(context, "workbench:read", subject=_MERCHANT)
             return 200, self._rows(context, query)
@@ -333,6 +391,10 @@ class Application:
                     raise _HttpError(400, "INVALID_REQUEST", "limit 必須是整數或 null")
                 merged[key] = str(value)
             return 200, self._rows(context, merged)
+        if method == "GET" and parts == ("v1", "onboarding") and self._journey:
+            self._require(context, "workbench:read", subject=_MERCHANT)
+            return 200, self._onboarding_command(context, {"channel": query.get("channel", "DIRECT"),
+                                                          "action": "RESUME", "expected_revision": 0})
         if method == "POST" and parts == ("v1", "onboarding", "commands"):
             self._require(context, "workbench:write", subject=_MERCHANT)
             if self._onboarding_command is None:

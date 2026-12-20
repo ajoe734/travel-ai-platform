@@ -50,6 +50,62 @@ export function application(fetchSession, domains = {}) {
       const page = new URLSearchParams(query);
       let data, actions = [];
       switch (group) {
+        case 'decision':
+        case 'traveler': {
+          const customer = group === 'traveler';
+          if (customer && query.purpose === 'refund') {
+            requireAccess(context, 'TRAVELER', 'traveler:refund:confirm');
+            const { nonce, ...binding } = await request('refunds/' + segment(id) + '/challenge', {});
+            check(binding.id === id && text(nonce) && text(binding.payload_hash) && text(binding.order_id) &&
+              Number.isSafeInteger(binding.revision) && Number.isSafeInteger(binding.amount) && binding.amount > 0 &&
+              text(binding.currency) && Number.isFinite(Date.parse(binding.expires_at)), 'INVALID_PREVIEW');
+            return { data: { ...binding, quote: id, purpose: '原付款途徑全額退款' }, actions: ['accept'],
+              version: binding.payload_hash, confirmation: { nonce, id, revision: binding.revision,
+                payload_hash: binding.payload_hash } };
+          }
+          requireAccess(context, customer ? 'TRAVELER' : 'MERCHANT_USER',
+            customer ? 'traveler:booking:confirm' : 'workbench:write');
+          const challenge = await request('bookings/' + segment(id) + '/challenge', {});
+          check(challenge.work_id === id && text(challenge.id) && text(challenge.nonce) &&
+            text(challenge.payload_hash) && text(challenge.quote_id) && object(challenge.quote) &&
+            Number.isSafeInteger(challenge.revision) && Number.isFinite(Date.parse(challenge.expires_at)),
+            'INVALID_DECISION');
+          const { nonce, ...binding } = challenge;
+          const quote = binding.quote;
+          data = { ...binding, quote: binding.quote_id, terms: quote,
+            reason: quote.kind + ' · ' + quote.party_size + ' 人',
+            evidence_summary: quote.total_amount_minor_units + ' ' + quote.currency + '（最小單位）',
+            options: [{ option_id: 'approve', description: '核准這份訂位' }] };
+          return { data, actions: [customer ? 'accept' : 'choose'], version: binding.payload_hash,
+            confirmation: { nonce, id: binding.id, revision: binding.revision, payload_hash: binding.payload_hash } };
+        }
+        case 'support':
+        case 'metrics':
+          check(!page.size, 'UNSUPPORTED_FILTER');
+          data = await request(group);
+          break;
+        case 'quote':
+        case 'package':
+        case 'conversation':
+        case 'voice':
+        case 'aftercare':
+        case 'outcomes':
+        case 'plan':
+          data = await request('journeys/' + segment(id) + '/trace');
+          check(data.work_id === id && text(data.case_id) && text(data.work_status), 'INVALID_RESPONSE');
+          if (group === 'voice') {
+            data.status_text = data.voice.at(-1)?.status ?? '尚無語音工作階段';
+            data.requirement_text = data.objective;
+            data.result_text = data.view_state === 'PARTIAL' ? '仍有待確認項目' : data.work_status;
+          }
+          if (canWrite && data.synthetic_intake && group === 'quote') actions = ['inquire', 'book'];
+          if (canWrite && ['voice', 'conversation'].includes(group)) actions = ['take-over', 'return-to-ai'];
+          if (canWrite && data.synthetic_intake) {
+            if (group === 'conversation') actions.push('text');
+            if (group === 'aftercare') actions.push('complain', 'refund');
+            if (group === 'voice') actions.push(data.voice.at(-1)?.status === 'ACTIVE' ? 'end' : 'call');
+          }
+          return { data, actions, version: String(data.revision), view_state: data.view_state };
         case 'partner': data = await request('partner/workbench/query', query); break;
         case 'travelerWork': data = await request('traveler/works/' + segment(id)); break;
         case 'home':
@@ -72,10 +128,15 @@ export function application(fetchSession, domains = {}) {
         case 'work':
           data = await request('workbench/works/' + segment(id) + '/status');
           check(data.work_id === id && text(data.status), 'INVALID_RESPONSE');
-          if (canWrite) actions = ['input', 'request-decision', 'stop', 'take-over', 'return-to-ai'];
+          if (canWrite) actions = data.work_type === 'BOOKING' ? ['take-over', 'return-to-ai'] :
+            ['input', 'request-decision', 'stop', 'take-over', 'return-to-ai'];
           break;
         case 'onboarding':
-          // APP 尚無導入進度 GET。首次僅提供命令入口。
+          if (context.capabilities.includes('journeys:offline')) {
+            data = await request('onboarding?channel=' + segment(query.channel ?? 'DIRECT'));
+            check(Number.isSafeInteger(data.revision), 'INVALID_RESPONSE');
+            return { data, version: String(data.revision), actions: canWrite ? ['onboard'] : [] };
+          }
           return { data: null, view_state: 'UNAVAILABLE', actions: canWrite ? ['onboard'] : [] };
         default: throw { code: 'CAPABILITY_UNAVAILABLE' };
       }
@@ -89,6 +150,28 @@ export function application(fetchSession, domains = {}) {
       if (route.group !== 'traveler') requireAccess(context, 'MERCHANT_USER', 'workbench:write');
       if (domain) return domain.command(route, command);
       const headers = { 'Idempotency-Key': key };
+      if ((route.group === 'traveler' && action === 'accept') ||
+          (route.group === 'decision' && action === 'choose')) {
+        const customer = action === 'accept';
+        if (customer && route.query?.purpose === 'refund') {
+          requireAccess(context, 'TRAVELER', 'traveler:refund:confirm');
+          check(text(approval?.nonce) && approval.payload_hash === command.version && approval.id === route.id,
+            'STALE_PREVIEW');
+          const { nonce, ...binding } = approval;
+          return request('refunds/' + segment(route.id) + '/confirm',
+            { ...binding, option: 'accept' }, { ...headers, 'X-Approval-Nonce': nonce });
+        }
+        requireAccess(context, customer ? 'TRAVELER' : 'MERCHANT_USER',
+          customer ? 'traveler:booking:confirm' : 'workbench:write');
+        check(text(approval?.nonce) && approval.payload_hash === command.version, 'STALE_QUOTE');
+        const { nonce, ...binding } = approval;
+        return request('bookings/' + segment(route.id) + (customer ? '/confirm' : '/approve'),
+          { ...binding, option: customer ? 'accept' : body.option_id }, { ...headers, 'X-Approval-Nonce': nonce });
+      }
+      if (['quote', 'voice', 'conversation', 'aftercare'].includes(route.group) &&
+          ['inquire', 'book', 'text', 'call', 'end', 'complain', 'refund'].includes(action)) {
+        return request('journeys/' + segment(route.id) + '/' + action, body, headers);
+      }
       if (action === 'onboard') return request('onboarding/commands', body, headers);
       if (action === 'propose') return request('workbench/works', body, headers);
       if (action === 'submit') {
