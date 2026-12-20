@@ -218,3 +218,33 @@ python3 scripts/full_v1_recovery.py
 
 - 本卡僅交付通知回執來源核對與重啟零重送的隔離 PostgreSQL 還原驗證測試及營運驗證紀錄，未改動 [scripts/full_v1_recovery.py](../../scripts/full_v1_recovery.py) 的既有四領域演練或原卡 `FV1-RECOVERY` 狀態。
 - 待原母卡 `FV1-RECOVERY` 整合 `FV1-DELIVERY` 正式通知派送接線（將 `notification_id`、`RESULT`/`DISPATCH` outbox 寫入與 `replay_notification` 查核接入產品服務流程）時，可從 [tests/db/full_v1_recovery/test_notification_receipt_restore.py](../../tests/db/full_v1_recovery/test_notification_receipt_restore.py) 的 `_reconcile_restored_notification` 與對照矩陣接回完整產品流程與真實渠道測試環境驗收。
+
+## FV1-RECOVERY-DEV-8　正式通知未送達時的影響查詢
+
+接回母卡 `FV1-RECOVERY` 的還原後唯讀查核步驟。在 DEV-6 的正式通知還原後、接收回執前，用已獲授權的據點登入與 actor 上下文執行下列查詢。先核對原任務鍵與狀態，收到正式送達回執後再查一次。既有 [演練腳本](../../scripts/full_v1_recovery.py) 的 `step_verify_ops_queries` 只以退款呼叫此函式，其舊版通知資料不適用本查詢。DEV-6、DEV-7 的還原流程維持原樣。
+
+```python
+conn.read_only = True
+with db.tenant_transaction(conn, tenant_id):
+    rows = ops_repository.affected_operations(
+        conn, tenant_id=tenant_id, source_kind="notification",
+        source_account=connector_account_id, environment=environment,
+        operation="notification.send",
+    )
+```
+
+- 帳號使用通知適配器的標準 UUID 字串。環境沿用正式通知契約，測試據點對應 `MOCK`。可省略 `operation`。不傳 `channel` 或 `source_revision`，訂單版次及回執識別均不能當作來源修訂。
+- `QUEUED` 可尚無嘗試及觀察。`UNKNOWN` 保留原鍵先查核，不重送。`ACCEPTED` 仍待送達，最近觀察可為 `PENDING`。清單保留工作、任務、操作、原鍵、任務與通知狀態、最近觀察、期限和下次執行時間，不輸出收件路由、憑證、快照或事件內容。
+- [affected_operations](../../db/repository/ops_repository.py) 依 [plan_order](../../services/delivery/orders.py) 與 [通知服務的 _load、notification_center](../../services/delivery/service.py) 核對正式契約、據點、工作與訂單、通知條件、操作鍵、快照及原始 RESULT。已派送者逐筆比對 DISPATCH 與嘗試。無法確認來源、已送達或終態任務均排除。空清單不能證明送達，仍須回查原通知與送達證據。
+
+### 修復與驗證紀錄
+
+基線為 `aa9d7cb70c253cf4e430bf11026248be3f8f6725`。以正式 migration 及 DEV-6 的 `_seed_formal_unknown` 建立合成訂單，渠道模擬逾時。重現命令為 `python -m pytest tests/db/full_v1_recovery/test_notification_affected_operations.py -q --tb=short`，使用隔離 PostgreSQL 16.2 與 `ENG02_ADMIN_DATABASE_URL`。下表案例均見[通知查詢回歸](../../tests/db/full_v1_recovery/test_notification_affected_operations.py)。
+
+| 驗收情境 | 舊版結果與修正依據 | 修正後檢查 |
+| --- | --- | --- |
+| 無送達證據的 UNKNOWN | 基線套用首例，預設證據查詢為空，指定通知來源拋出「不支援的來源關聯」（退出 1） | `test_unknown_then_accepted_then_delivered` 查得唯一原任務，接受後仍列入，送達後排除 |
+| 同鍵異租戶、帳號與通知錯配 | `ca7a9ed` 套用第二例，同時替換兩個帳號欄位並重算摘要時誤列（退出 1）。補核對派送事件來源與嘗試摘要 | `test_same_key_other_store_and_unproven_bindings` 排除錯配，復原原值後查得正確期限。第三例另驗同一工作兩個帳號各查得自己的通知 |
+| 唯讀、最近觀察與輸出 | 沿用任務及最後嘗試投影，查詢不經會鎖列的服務入口 | PostgreSQL 唯讀交易重查，逐欄核對輸出、UNKNOWN 與 PENDING，模擬派送總數保持一次 |
+
+程式與測試版本 `31788c48d6a6ace6a3f6835cfb61e95009d6a70e` 實跑 `python -m pytest tests/db/full_v1_recovery/ -q -rs --tb=short`，退出 0，50 通過、0 失敗、0 略過、9 項既有棄用警告。包含新增 3 例、原影響查詢 3 例及 DEV-6、DEV-7 備份還原。文件補記後執行 `python3 scripts/validate_repository.py` 與 `git diff --check`，均退出 0。最終候選 SHA、Codex2 獨審及同版 CI 由本卡交接與 PR 追蹤。未執行真實渠道派送、正式資料庫操作或母卡整體復原實測。

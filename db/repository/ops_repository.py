@@ -11,6 +11,14 @@ from typing import Any
 
 import psycopg
 
+from connectors.idempotency import request_hash
+from services.delivery.dispatch_policy import _stream_id
+from services.delivery.orders import CONTRACT as DELIVERY_CONTRACT
+from services.delivery.receipt_replay import (
+    NOTIFICATION_OPERATION, OUTBOX_AGGREGATE, OUTBOX_SCHEMA, _expected_source,
+)
+from services.delivery.result_snapshot import snapshot_from
+
 from .rows import row_as_dict
 
 
@@ -86,6 +94,18 @@ def operational_alerts(
     return result
 
 
+def _valid_notification(tenant: str, snapshot: dict, digest: str, result: dict) -> bool:
+    """沿用正式通知的識別與來源規則，單筆損壞不能中斷整個帳號的查核。"""
+    try:
+        account, _, _ = _expected_source(snapshot)
+        note = _stream_id(tenant, snapshot["transaction_id"], snapshot["slot"],
+                          str(snapshot["order_revision"]))
+        return (snapshot["account_id"] == account and snapshot["notification_id"] == note
+                and request_hash(snapshot) == digest and snapshot_from(snapshot) == result)
+    except (KeyError, ValueError):
+        return False
+
+
 def affected_operations(
     conn: psycopg.Connection, *, tenant_id: str, source_account: str, environment: str,
     operation: str | None = None, source_revision: str | None = None,
@@ -97,10 +117,13 @@ def affected_operations(
     source_revision。這些條件由事故查核提供，不能從證據推定即時健康或
     連接器版本。各表的帳號分屬不同命名空間。沒有 task 關聯的來源、
     僅有 Case／Work 的訂單或證據，以及發布的來源修訂均無法判定。
+    notification 僅列正式排程且來源可核對的未送達通知，不支援來源修訂。
     回傳任務狀態與最近一次嘗試的觀察，保留沒有觀察的 WAITING。
     """
     if not source_account.strip() or (source_revision is not None and not source_revision.strip()):
         raise ValueError("來源帳號與指定的修訂不可空白")
+    extra_columns = ""
+    parameters = {}
     if source_kind == "channel_publication":
         if not channel or not channel.strip():
             raise ValueError("發布來源需指定渠道")
@@ -120,6 +143,58 @@ def affected_operations(
               )"""
     elif channel is not None:
         raise ValueError("僅發布來源支援渠道")
+    elif source_kind == "notification":
+        if source_revision is not None:
+            raise ValueError("通知訂單版本無法判定來源修訂")
+        parameters = dict(delivery=NOTIFICATION_OPERATION, contract=DELIVERY_CONTRACT,
+                          aggregate=OUTBOX_AGGREGATE, schema=OUTBOX_SCHEMA)
+        # _load 會鎖列，唯讀查核僅取同一 SQL 快照內的條件、訂單與原始 RESULT。
+        extra_columns = ", t.request_snapshot, t.request_hash, source.result"
+        binding = """
+            SELECT n.status, e.payload AS result FROM notification_condition n
+            JOIN tenant s ON s.id=n.tenant_id AND s.organization_id IS NOT NULL
+            JOIN work w ON (w.tenant_id,w.id)=(n.tenant_id,n.work_id)
+            JOIN outbox_event e ON e.tenant_id=n.tenant_id AND e.aggregate_id=n.id
+              AND e.aggregate_type=%(aggregate)s AND e.sequence=1
+              AND e.event_type='RESULT' AND e.schema_version=%(schema)s
+            WHERE (n.tenant_id,n.work_id,n.business_key)=(t.tenant_id,t.work_id,t.business_key)
+              AND t.operation=%(delivery)s AND t.postcondition_version=%(contract)s
+              AND t.postcondition='{"delivery_requirement":"DELIVERED"}'::jsonb
+              AND n.status IN ('QUEUED','UNKNOWN','ACCEPTED')
+              AND n.business_key=t.operation || ':' || n.id::text
+              AND n.id::text=t.request_snapshot->>'notification_id'
+              AND n.channel=t.request_snapshot#>>'{route,channel_id}'
+              AND n.external_ref=t.request_snapshot->>'voucher_ref'
+              AND to_jsonb(n.required_for_completion)=t.request_snapshot->'required'
+              AND t.request_snapshot->>'connector_account_id'=%(account)s
+              AND t.request_snapshot->>'environment'=%(environment)s
+              AND CASE WHEN s.environment='TEST' THEN 'MOCK' ELSE s.environment END=%(environment)s
+              AND w.principal=jsonb_build_object('actor_kind','CUSTOMER',
+                                                 'actor_id',t.request_snapshot#>>'{route,subject_id}')
+              AND (
+                  SELECT CASE WHEN count(*)=0 THEN n.status='QUEUED'
+                              ELSE max(d.sequence)=count(*)+1
+                                AND count(DISTINCT a.id)=count(*) AND bool_and((
+                                  d.event_type='DISPATCH' AND d.schema_version=%(schema)s
+                                  AND d.payload->>'task_id'=t.id::text
+                                  AND d.payload->>'connector_account_id'=%(account)s
+                                  AND d.payload->>'environment'=%(environment)s
+                                  AND d.payload->>'producer'=t.request_snapshot->>'producer'
+                                  AND a.id IS NOT NULL AND a.request_hash=t.request_hash
+                              ) IS TRUE) END
+                  FROM outbox_event d LEFT JOIN execution_attempt a
+                    ON a.tenant_id=d.tenant_id AND a.task_id=t.id AND a.attempt_kind='DISPATCH'
+                    AND a.id::text=d.payload->>'attempt_id'
+                  WHERE d.tenant_id=n.tenant_id AND d.aggregate_id=n.id
+                    AND d.aggregate_type=%(aggregate)s AND d.sequence>1
+              )
+              AND EXISTS (
+                  SELECT 1 FROM work_context x JOIN order_record o
+                    ON (o.tenant_id,o.case_id,o.id)=(w.tenant_id,w.case_id,x.target_id)
+                  WHERE (x.tenant_id,x.work_id)=(w.tenant_id,w.id)
+                    AND x.ref_kind='ORDER' AND x.target_tenant_id=w.tenant_id
+                    AND o.id::text=t.request_snapshot->>'transaction_id'
+              )"""
     elif source_kind == "refund":
         binding = """
             SELECT r.state FROM refund r
@@ -136,26 +211,28 @@ def affected_operations(
     else:
         raise ValueError("不支援的來源關聯")
 
-    return _rows(
-        ["work_id", "task_id", "operation", "business_key", "task_status",
-         "source_status", "last_outcome", "deadline", "next_run_at"],
-        conn.execute(
-            f"""SELECT t.work_id,t.id,t.operation,t.business_key,t.status,
-                       source.status,last_attempt.outcome,t.deadline,t.next_run_at
-                FROM execution_task t
-                JOIN LATERAL ({binding}) source(status) ON TRUE
-                LEFT JOIN LATERAL (
-                    SELECT o.outcome FROM execution_attempt a
-                    LEFT JOIN execution_attempt_observation o
-                      ON o.tenant_id=a.tenant_id AND o.attempt_id=a.id
-                    WHERE a.tenant_id=t.tenant_id AND a.task_id=t.id
-                    ORDER BY a.attempt_no DESC,o.sequence DESC LIMIT 1
-                ) last_attempt ON TRUE
-                WHERE t.tenant_id=%(tenant)s AND t.kind='ACTION'
-                  AND t.status NOT IN ('DONE','FAILED','CANCELLED')
-                  AND (%(operation)s::text IS NULL OR t.operation=%(operation)s)
-                ORDER BY t.work_id,t.id""",
-            {"tenant": tenant_id, "account": source_account, "environment": environment,
-             "operation": operation, "revision": source_revision, "channel": channel},
-        ),
+    columns = ["work_id", "task_id", "operation", "business_key", "task_status",
+               "source_status", "last_outcome", "deadline", "next_run_at"]
+    result = conn.execute(
+        f"""SELECT t.work_id,t.id,t.operation,t.business_key,t.status,
+                   source.status,last_attempt.outcome,t.deadline,t.next_run_at{extra_columns}
+            FROM execution_task t
+            JOIN LATERAL ({binding}) source(status) ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT o.outcome FROM execution_attempt a
+                LEFT JOIN execution_attempt_observation o
+                  ON o.tenant_id=a.tenant_id AND o.attempt_id=a.id
+                WHERE a.tenant_id=t.tenant_id AND a.task_id=t.id
+                ORDER BY a.attempt_no DESC,o.sequence DESC LIMIT 1
+            ) last_attempt ON TRUE
+            WHERE t.tenant_id=%(tenant)s AND t.kind='ACTION'
+              AND t.status NOT IN ('DONE','FAILED','CANCELLED')
+              AND (%(operation)s::text IS NULL OR t.operation=%(operation)s)
+            ORDER BY t.work_id,t.id""",
+        {"tenant": tenant_id, "account": source_account, "environment": environment,
+         "operation": operation, "revision": source_revision, "channel": channel, **parameters},
     )
+    if source_kind == "notification":
+        return [row_as_dict(columns, row) for *row, snapshot, digest, original in result
+                if _valid_notification(tenant_id, snapshot, digest, original)]
+    return _rows(columns, result)
