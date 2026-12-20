@@ -4,7 +4,7 @@
 `WorkbenchService` 與旅客投影，不重寫 Work、批准、執行、渠道或通知狀態。
 本版採 Python 標準庫 WSGI，避免在尚未完成 OSS 採用核對前另引入 web framework。
 正式部署由現有 ASGI／WSGI host 掛載；`python -m services.application` 只提供合成
-帳號與記憶體 repository 的開發演練，不能作為 production server。
+帳號與 PostgreSQL repository 的開發演練；它要求 `DATABASE_URL`，不能作為 production server。
 
 ## 信任邊界
 
@@ -29,9 +29,13 @@
 | `GET /v1/search?q=` | `workbench:read` | 在同一 tenant 的總覽投影搜尋。 |
 | `GET /v1/links/work/{id}` | `workbench:read` | 通知／搜尋／客服深連結讀取同一工作；跨店與不存在皆不揭露。 |
 | `GET /v1/works/{id}/notifications` | `workbench:read` | 先驗證同一 Work，再讀取 FV1-DELIVERY 的通知中心。 |
+| `GET /v1/workbench/works/{id}/status` | `workbench:read` | 讀取單一工作權威狀態。 |
 | `POST /v1/workbench/works` | `workbench:write` | 交代服務改版工作，委派 `propose_service_revision`。 |
 | `POST /v1/workbench/works/{id}/input` | `workbench:write` | 補齊素材／權利資料。 |
 | `POST /v1/workbench/works/{id}/request-decision` | `workbench:write` | 建立綁定當前內容版本的決策。 |
+| `POST /v1/workbench/works/{id}/stop` | `workbench:write` | 取消未完成工作並保留查核責任。 |
+| `POST /v1/workbench/works/{id}/take-over` | `workbench:write` | 將案件與工作控制權交給目前已驗證的人員。 |
+| `POST /v1/workbench/works/{id}/return-to-ai` | `workbench:write` | 重讀伺服器權威來源後交還 AI，不採信 payload 身分。 |
 | `POST /v1/workbench/decisions/{id}/submit` | `workbench:write` | 使用 revision/hash 提交決策，絕不由 HTTP 層執行外部操作。 |
 | `GET /v1/traveler/works/{id}` | `traveler:work:read` | 旅客安全投影。 |
 | `POST /v1/partner/workbench/query` | `partner:workbench:read` | 合作渠道唯讀查詢，走相同 read boundary。 |
@@ -47,6 +51,10 @@ path 採完整 segment 比對，query/body 任意巢狀出現 tenant、actor、r
 subject 或 capabilities 宣告皆回 `UNTRUSTED_CONTEXT_CLAIM`。登入成功但沒有 tenant
 scope 會回 `SCOPE_DENIED`；Static dev resolver 亦會拒絕過期或已撤回 token。
 `return-to-ai` 的 AI owner 是組裝時注入，不接受 request payload 自稱角色。
+
+深連結的 `expires_at` 已過期時回 `SESSION_INVALID`，且 session 撤銷後不會保留
+已驗證 context。連結讀取仍先走相同 tenant work lookup，跨店與不存在工作同為
+`WORK_NOT_FOUND`。
 
 `GET /v1/works` 的 `view_state` 為 `EMPTY` 或 `READY`；個別 work 的
 `WAITING_INPUT`、`WAITING_DECISION`、`WAITING_EXTERNAL`、`UNKNOWN`、`RUNNING`、

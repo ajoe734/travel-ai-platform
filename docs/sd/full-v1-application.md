@@ -7,11 +7,13 @@
 ## 組裝與範圍
 
 `services/application/http.py::Application` 是單一 WSGI application。啟動端
-`python -m services.application --port 8080` 可用 `dev-merchant`、`dev-partner` 合成
-opaque token 演練實際 HTTP 路由與真正 `WorkbenchService` 命令；它使用明示的
-`InMemoryWorkbenchRepository`，故只可作開發資料，不是假的前端、也不是 production
-持久化宣告。正式組裝必須傳入 PostgreSQL repository、登入 middleware 的
-`SessionResolver`、旅客可見投影，並交由既有受管 HTTP host 執行。
+`python -m services.application --port 8080` 可用 `dev-merchant`、`dev-partner`、
+`dev-traveler`、`dev-no-scope` 合成 opaque token 演練實際 HTTP 路由與真正
+`WorkbenchService` 命令；它要求 `DATABASE_URL` 並組裝 `PostgresWorkbenchRepository`、
+`Onboarding`／`StoreSession`、`WorkbenchService.process_inbound_event`、
+FV1-DELIVERY `notification_center` 與旅客安全投影。它不是假的前端，也不是 production
+持久化宣告；實際資料庫仍必須先由受管部署建立合成帳號的 membership 與資料。正式組裝
+由登入 middleware 的 `SessionResolver` 與既有受管 HTTP host 提供。
 
 Work 的建立、補件、決策與決策提交都直接委派 ENG-06 的正式 service method。批准後
 僅建立耐久任務，外部 I/O 仍由 FV1-EXECUTION worker 及各領域服務處理；不新增「立即
@@ -43,6 +45,10 @@ Work 的建立、補件、決策與決策提交都直接委派 ENG-06 的正式 
 | F3：搜尋、過期／撤權與無範圍 | 搜尋在完整同 tenant 投影過濾後再 cursor 分頁；`StaticSessionResolver` 檢查 expiry/revoke；`AuthenticatedContext.tenant_id` 可為 None 並明確拒絕 scope | 舊 SHA 搜尋硬截 100，dev token 無過期／撤權，無法表達 no scope → 新版失效／撤權是 `SESSION_INVALID`、no scope 是 `SCOPE_DENIED` | 同上 `test_expired_revoked_and_no_scope_sessions_are_not_fallbacks`：pass | 通知簽章／delivery receipt 由 FV1-DELIVERY adapter 與 hosted DB 驗證，沒有宣稱已完成 |
 | F4：嚴格路由、不可信 context、body／例外邊界 | `_segments` 精確比對；遞迴 `_untrusted`；`_body` 檢查 stream、長度和上限；僅預期 parse 例外映射 400 | 舊 SHA extra path 誤匹配且 nested/query tenant 被接受 → 新版 extra path 404、nested/query claim 400；非法 CONTENT_LENGTH 為 problem envelope | 同上 `test_strict_paths_and_nested_or_query_context_claims_are_rejected`、`test_input_status_stop_and_malformed_body_have_problem_semantics`：pass | registry 尚未新增 APP 專用碼；沿用既有 application contract 的 `INVALID_REQUEST` 等碼，需跨 scope registry owner 核對 |
 | F5：HTTP 回歸與檢查證據 | `tests/full_v1/application/test_http_entrypoint.py` 從 4 增至 10 tests，覆蓋 health/context、subject、nonce、input/status/stop、adapter、過期／撤權、strict route、nested/query claim | 舊候選僅 4 cases → 新候選 10 cases 全數通過 | 同上：10 passed, 20 warnings（既有 jsonschema deprecation）；`git diff --check`：exit 0 | 未執行本機 PG／server／browser；沒有將 scoped test 冒稱為外部驗收 |
+| F1（第 3 輪）：dev 組裝實際上游 adapters | `__main__.create_dev_application` | 舊版 adapters 全為 `None`、無 traveler/no-scope 身分 → 新版建立 PostgreSQL workbench、Onboarding、inbound、delivery、traveler 與 source adapters | `test_dev_application_requires_database_and_wires_real_adapters`；本機執行結果見本候選 handoff | 本 VM 無 `DATABASE_URL`，不啟動 server；hosted PG 須驗證實際 membership/schema |
+| F3（第 3 輪）：深連結效期、撤權、跨店 | `Application._dispatch` link route；`StaticSessionResolver` | 過期 query link 曾讀取 work → 現在 `SESSION_INVALID`；撤權後 session 為 `SESSION_INVALID`；異店實存 work 為 `WORK_NOT_FOUND` | `test_deep_link_expiry_revocation_and_cross_tenant_reads_are_isolated` | 僅模擬 session；正式 OIDC／通知簽章由 hosted 組裝驗證 |
+| F4（第 3 輪）：partner q、命令欄位與路由表 | `_rows`、`_required`、`_timestamp`；application contract | partner q 曾列出所有項目，缺欄／非法時間會拋例外 → 依 objective 過濾，皆回 `400 INVALID_REQUEST`；README 補 4 routes | `test_partner_query_filters_q_and_pages`、`test_command_required_fields_and_times_are_invalid_request` | 無 |
+| F5（第 3 輪）：PG Application 整合 | `tests/db/full_v1_application/` | 原先沒有 Application + PostgreSQL route 測試 → 本候選新增 hosted-only 整合 test（RLS／nonce／ApprovalRecord 路徑） | 本 VM 未設 `DATABASE_URL`，因此未執行；不可啟動產品 server | hosted CI 提供 admin/app DSN 後執行，不能以 in-memory nonce 代替 |
 
 靜態驗證與測試分開報告；不得把 WSGI route 測試視為 PostgreSQL、瀏覽器、電話、渠道
 或上線驗收。

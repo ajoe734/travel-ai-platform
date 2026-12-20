@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 from io import BytesIO
+import base64
 from wsgiref.util import setup_testing_defaults
 
+import pytest
+
+from services.application.__main__ import create_dev_application
 from services.application.http import Application, AuthenticatedContext, StaticSessionResolver
 from services.workbench.service import WorkbenchService
 from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
@@ -79,6 +83,22 @@ def test_expired_or_cross_tenant_links_do_not_disclose_work_and_use_problem_enve
     assert headers["Content-Type"] == "application/problem+json"
     status, error, _ = call(target, "GET", "/v1/links/work/unknown")
     assert status == 404 and error["code"] == "WORK_NOT_FOUND" and error["status"] == 404
+
+
+def test_deep_link_expiry_revocation_and_cross_tenant_reads_are_isolated():
+    target = app()
+    _, work, _ = call(target, "POST", "/v1/workbench/works", body=proposal())
+    work_id = work["id"]
+    assert call(target, "GET", f"/v1/links/work/{work_id}?expires_at=2020-01-01T00:00:00Z")[1]["code"] == "SESSION_INVALID"
+    resolver = StaticSessionResolver({
+        "merchant": AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read"})),
+        "other": AuthenticatedContext("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", ACTOR, "MERCHANT_USER", frozenset({"workbench:read"})),
+    })
+    isolated = Application(sessions=resolver, workbench=target._workbench, clock=lambda: NOW)
+    assert call(isolated, "GET", f"/v1/links/work/{work_id}", token="merchant")[0] == 200
+    assert call(isolated, "GET", f"/v1/works/{work_id}/notifications", token="other")[1]["code"] == "WORK_NOT_FOUND"
+    resolver.revoke("merchant")
+    assert call(isolated, "GET", f"/v1/links/work/{work_id}", token="merchant")[1]["code"] == "SESSION_INVALID"
 
 
 def test_traveler_projection_cannot_expose_merchant_internal_fields():
@@ -162,3 +182,35 @@ def test_injected_onboarding_inbound_and_notification_services_keep_context_serv
     status, notes, _ = call(target, "GET", f"/v1/works/{work['id']}/notifications")
     assert status == 200 and notes["items"][0]["tenant"] == TENANT
     assert [entry[0] for entry in seen] == ["onboard", "inbound"]
+
+
+def test_partner_query_filters_q_and_pages():
+    target = app()
+    item = proposal()
+    assert call(target, "POST", "/v1/workbench/works", body=item)[0] == 201
+    status, found, _ = call(target, "POST", "/v1/partner/workbench/query", token="partner", body={"q": "茶席", "limit": 1})
+    assert status == 200 and len(found["items"]) == 1 and "茶席" in found["items"][0]["objective"]
+    status, missing, _ = call(target, "POST", "/v1/partner/workbench/query", token="partner", body={"q": "完全不存在的關鍵字XYZ"})
+    assert status == 200 and missing["items"] == [] and missing["view_state"] == "EMPTY"
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/v1/workbench/works", {}),
+    ("/v1/workbench/works/x/request-decision", {}),
+    ("/v1/workbench/works/x/stop", {}),
+    ("/v1/workbench/works/x/take-over", {}),
+    ("/v1/workbench/decisions/x/submit", {}),
+    ("/v1/workbench/works", {**proposal(), "due_at": "not-a-timestamp"}),
+])
+def test_command_required_fields_and_times_are_invalid_request(path, body):
+    status, error, _ = call(app(), "POST", path, body=body)
+    assert status == 400 and error["code"] == "INVALID_REQUEST"
+
+
+def test_dev_application_requires_database_and_wires_real_adapters():
+    with pytest.raises(RuntimeError, match="DATABASE_URL"):
+        create_dev_application("")
+    target = create_dev_application("postgresql://unused@127.0.0.1:1/unused")
+    assert {"dev-merchant", "dev-partner", "dev-traveler", "dev-no-scope"} <= set(target._sessions._sessions)
+    assert all(value is not None for value in (target._traveler_work, target._source_reader, target._ai_owner,
+                                                target._onboarding_command, target._inbound_event, target._notification_center))

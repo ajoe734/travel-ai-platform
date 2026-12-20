@@ -207,11 +207,33 @@ class Application:
 
     def _rows(self, context: AuthenticatedContext, query: Mapping[str, str]) -> dict[str, Any]:
         self._require(context, "workbench:read")
-        return self._page(list(self._workbench.get_home_view(context.tenant_id)), query)
+        rows = list(self._workbench.get_home_view(context.tenant_id))
+        term = query.get("q", "").strip().casefold()
+        if term:
+            rows = [row for row in rows if term in str(row.get("objective", "")).casefold()]
+        return self._page(rows, query)
 
     def _work(self, context: AuthenticatedContext, work_id: str) -> dict[str, Any]:
         self._require(context, "workbench:read")
         return self._workbench.get_work_status(context.tenant_id, work_id)
+
+    @staticmethod
+    def _required(body: Mapping[str, Any], *fields: str) -> tuple[Any, ...]:
+        """Validate command shape at the HTTP boundary, before domain calls."""
+        missing = [field for field in fields if field not in body or body[field] is None]
+        if missing:
+            raise _HttpError(400, "INVALID_REQUEST", f"缺少必要欄位：{', '.join(missing)}")
+        return tuple(body[field] for field in fields)
+
+    @staticmethod
+    def _timestamp(value: Any, field: str) -> str:
+        if not isinstance(value, str):
+            raise _HttpError(400, "INVALID_REQUEST", f"{field} 必須是 ISO-8601 時間")
+        try:
+            _parse_timestamp(value)
+        except (TypeError, ValueError) as exc:
+            raise _HttpError(400, "INVALID_REQUEST", f"{field} 必須是 ISO-8601 時間") from exc
+        return value
 
     def _dispatch(self, environ: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
         method, parts = environ.get("REQUEST_METHOD", "GET"), _segments(environ.get("PATH_INFO", ""))
@@ -228,7 +250,7 @@ class Application:
             term = query.get("q", "").strip().casefold()
             if not term:
                 raise _HttpError(400, "INVALID_REQUEST", "搜尋文字不可空白")
-            return 200, self._page([row for row in self._workbench.get_home_view(context.tenant_id) if term in row.get("objective", "").casefold()], query)
+            return 200, self._rows(context, query)
         if method == "GET" and len(parts) == 4 and parts[:3] == ("v1", "traveler", "works"):
             self._require(context, "traveler:work:read", subject="TRAVELER")
             if self._traveler_work is None:
@@ -237,6 +259,8 @@ class Application:
             return 200, {key: value for key, value in projection.items() if key in {"status", "customer_message", "order_ref", "next_step", "updated_at"}}
         if method == "GET" and len(parts) == 4 and parts[:3] == ("v1", "links", "work"):
             self._require(context, "workbench:read", subject=_MERCHANT)
+            if "expires_at" in query and _parse_timestamp(self._timestamp(query["expires_at"], "expires_at")) <= _parse_timestamp(self._clock()):
+                raise _HttpError(401, "SESSION_INVALID", "深連結已過期")
             return 200, {"work": self._work(context, parts[3]), "source": query.get("source", "direct")}
         if method == "GET" and len(parts) == 4 and parts[:2] == ("v1", "works") and parts[3] == "notifications":
             self._require(context, "workbench:read", subject=_MERCHANT)
@@ -250,29 +274,35 @@ class Application:
         if method == "POST" and parts == ("v1", "workbench", "works"):
             self._require(context, "workbench:write", subject=_MERCHANT)
             body = self._body(environ)
-            return 201, self._workbench.propose_service_revision(context.tenant_id, {"tenant_id": context.tenant_id, "id": body["case_id"]}, dict(context.actor), self._clock(), body["due_at"], body["merchant_text"], body["fields"])
+            case_id, due_at, merchant_text, fields = self._required(body, "case_id", "due_at", "merchant_text", "fields")
+            return 201, self._workbench.propose_service_revision(context.tenant_id, {"tenant_id": context.tenant_id, "id": case_id}, dict(context.actor), self._clock(), self._timestamp(due_at, "due_at"), merchant_text, fields)
         if method == "POST" and len(parts) == 5 and parts[:3] == ("v1", "workbench", "works"):
             self._require(context, "workbench:write", subject=_MERCHANT)
             work_id, action, body = parts[3], parts[4], self._body(environ)
             if action == "input":
                 return 200, self._workbench.submit_missing_input(context.tenant_id, work_id, self._clock(), asset_ref=body.get("asset_ref"), asset_waived=body.get("asset_waived", False), rights_confirmed=body.get("rights_confirmed", False))
             if action == "request-decision":
-                work, decision, nonce = self._workbench.request_decision_with_nonce(context.tenant_id, work_id, self._clock(), body["expires_at"])
+                (expires_at,) = self._required(body, "expires_at")
+                work, decision, nonce = self._workbench.request_decision_with_nonce(context.tenant_id, work_id, self._clock(), self._timestamp(expires_at, "expires_at"))
                 return 200, {"work": work, "decision": decision, "approval_nonce_id": nonce}
             if action == "stop":
-                return 200, self._workbench.stop_work(context.tenant_id, work_id, reason=body["reason"], now=self._clock())
+                (reason,) = self._required(body, "reason")
+                return 200, self._workbench.stop_work(context.tenant_id, work_id, reason=reason, now=self._clock())
             if action == "take-over":
-                return 200, self._workbench.take_over(context.tenant_id, case_id=body["case_id"], work_id=work_id, new_owner=dict(context.actor), reason=body["reason"], now=self._clock(), at_takeover_snapshot=body.get("at_takeover_snapshot"))
+                case_id, reason = self._required(body, "case_id", "reason")
+                return 200, self._workbench.take_over(context.tenant_id, case_id=case_id, work_id=work_id, new_owner=dict(context.actor), reason=reason, now=self._clock(), at_takeover_snapshot=body.get("at_takeover_snapshot"))
             if action == "return-to-ai":
                 if self._source_reader is None or self._ai_owner is None:
                     raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝權威來源讀取器或 AI owner")
-                return 200, self._workbench.return_to_ai(context.tenant_id, case_id=body["case_id"], work_id=work_id, ai_owner=dict(self._ai_owner), source_reader=lambda: dict(self._source_reader(context, work_id)), ai_proposal=body["ai_proposal"], now=self._clock())
+                case_id, ai_proposal = self._required(body, "case_id", "ai_proposal")
+                return 200, self._workbench.return_to_ai(context.tenant_id, case_id=case_id, work_id=work_id, ai_owner=dict(self._ai_owner), source_reader=lambda: dict(self._source_reader(context, work_id)), ai_proposal=ai_proposal, now=self._clock())
         if method == "POST" and len(parts) == 5 and parts[:3] == ("v1", "workbench", "decisions") and parts[4] == "submit":
             self._require(context, "workbench:write", subject=_MERCHANT)
             body, nonce = self._body(environ), environ.get("HTTP_X_APPROVAL_NONCE")
+            selected, revision, payload_hash = self._required(body, "selected_option_id", "if_match_revision", "if_match_payload_hash")
             if not nonce:
                 raise unverified_approval_rejected("核准命令缺少受信任確認流程簽發的 nonce")
-            return 200, self._workbench.submit_decision(context.tenant_id, parts[3], self._clock(), body["selected_option_id"], body["if_match_revision"], body["if_match_payload_hash"], approved_by=dict(context.actor), verified_actor_ref=f"session:{context.session_id or context.actor['actor_id']}", nonce_id=nonce, idempotency_key=environ.get("HTTP_IDEMPOTENCY_KEY"))
+            return 200, self._workbench.submit_decision(context.tenant_id, parts[3], self._clock(), selected, revision, payload_hash, approved_by=dict(context.actor), verified_actor_ref=f"session:{context.session_id or context.actor['actor_id']}", nonce_id=nonce, idempotency_key=environ.get("HTTP_IDEMPOTENCY_KEY"))
         if method == "POST" and parts == ("v1", "partner", "workbench", "query"):
             self._require(context, "partner:workbench:read", subject="PARTNER")
             body = self._body(environ)
