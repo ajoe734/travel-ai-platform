@@ -54,16 +54,25 @@ def inspect_operation(progress, field, operation, connector, now):
     # for that store.  A connector must expose an independently verified
     # account store binding.  Do not manufacture it from tenant/account:
     # 0014 has no provider-account store field.  The legacy tenant-as-store
-    # shape has one explicit store identity, so there is no alternate store to
-    # infer or select in this offline compatibility path.
+    # shape remains compatible only while the connector has no independent
+    # store binding.  Once it supplies one, it is authoritative even when the
+    # requested store happens to have the same identifier as the tenant.
     store_binding_gap = False
-    if progress.scope.merchant_id != progress.scope.tenant_id:
-        account_store_id = getattr(account, "store_id", None)
-        if not isinstance(account_store_id, str) or not account_store_id.strip():
+    account_store_id = getattr(account, "store_id", None)
+    has_independent_store_binding = isinstance(account_store_id, str) and bool(account_store_id.strip())
+    if has_independent_store_binding:
+        if account_store_id != progress.scope.merchant_id:
+            gaps.append("WRONG_STORE_BINDING")
+            store_binding_gap = True
+    elif progress.scope.merchant_id != progress.scope.tenant_id:
+        if account_store_id is None:
             gaps.append("MISSING_STORE_BINDING")
             store_binding_gap = True
-        elif account_store_id != progress.scope.merchant_id:
-            gaps.append("WRONG_STORE_BINDING")
+        else:
+            # A connector that exposes an empty/non-text binding has supplied
+            # insufficient independent evidence; do not silently treat it as
+            # the legacy no-binding shape.
+            gaps.append("MISSING_STORE_BINDING")
             store_binding_gap = True
     descriptor = connector.describe_capability(operation)
     observation = CapabilityObservation.observe(descriptor)

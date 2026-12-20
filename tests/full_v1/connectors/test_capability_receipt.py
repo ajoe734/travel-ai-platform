@@ -11,7 +11,7 @@ from connectors.types import (
     AuthorizationState, MerchantConsentState, OperationalAvailability, SupportLevel,
 )
 from services.onboarding.progress import Progress, ReadState, Scope, Source
-from services.onboarding.readiness import evaluate
+from services.onboarding.readiness import evaluate, inspect_operation
 
 
 AT = "2026-01-01T00:00:00Z"
@@ -91,6 +91,46 @@ def test_initial_inspection_requires_independent_store_binding_without_external_
     assert item["evidence"] == accepted["evidence"]
     assert evaluate({"gaps": item["gaps"], "mode": "SIMULATION", "environment": "sandbox"},
                     {"version": 1}, None)["state"] == "BLOCKED"
+    assert connector._store._records == {}
+
+
+def test_explicit_store_binding_overrides_tenant_as_store_compatibility_without_external_call():
+    """F1/c7c1fea regression: first inspection must not reuse a bound account.
+
+    The previous candidate checked a store binding only when ``merchant_id``
+    differed from ``tenant_id``.  These are three independent first
+    inspections, not receipt replays: a connector bound to store-a may serve
+    store-a, but must reject store-b and tenant-a even though the latter uses
+    the legacy tenant-as-store spelling.
+    """
+    connector = StoreBoundPms("store-a")
+    policy = {"version": 1}
+    rows = []
+    for store, expected_gaps, expected_state in (
+        ("store-a", [], "READY"),
+        ("store-b", ["WRONG_STORE_BINDING"], "BLOCKED"),
+        ("tenant-a", ["WRONG_STORE_BINDING"], "BLOCKED"),
+    ):
+        progress = plan(store)
+        item = inspect_operation(progress, "booking", "booking.create", connector, NOW)
+        decision = evaluate(item, policy, None)
+        rows.append((item, decision, receipt(progress, connector)))
+        assert item["gaps"] == expected_gaps
+        assert item["next_step"] == ("ENABLE" if not expected_gaps else "VERIFY_STORE")
+        assert decision["state"] == expected_state
+
+    # All observations can share deidentified sandbox proof, but that proof is
+    # never a substitute for the account's independently verified store.
+    assert rows[0][2]["evidence"] == rows[1][2]["evidence"] == rows[2][2]["evidence"]
+    assert connector._store._records == {}
+
+
+def test_legacy_tenant_as_store_without_a_store_field_remains_compatible():
+    connector = PmsNightlyMock({}, account=ACCOUNT)
+    item = inspect_operation(plan("tenant-a"), "booking", "booking.create", connector, NOW)
+
+    assert item["gaps"] == []
+    assert evaluate(item, {"version": 1}, None)["state"] == "READY"
     assert connector._store._records == {}
 
 
