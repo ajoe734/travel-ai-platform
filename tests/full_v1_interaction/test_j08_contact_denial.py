@@ -27,6 +27,11 @@ def test_scenario_must_explicitly_select_denial_branch():
         assert_j08(denied_contact(), contact_authorized=True)
 
 
+def test_scenario_must_be_a_boolean_input_not_an_observed_outcome():
+    with pytest.raises(AssertionError, match=r"^J-08 #0 未指定聯絡方式授權情境"):
+        assert_j08(denied_contact(), contact_authorized=None)
+
+
 def test_same_named_alternate_contact_is_rejected():
     events = denied_contact()
     verify = next(i for i, event in enumerate(events) if event["kind"] == "verify_contact")

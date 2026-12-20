@@ -320,7 +320,7 @@ assert any(x["kind"] == "recheck" for x in e[:3]), "first send without recheck"
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 基線重現 → 修正版結果 | 命令、結果與未驗項 |
 | --- | --- | --- | --- |
-| 拒絕時原店、原單、原票與新收件人不變 | `assert_j08`、`test_contact_denial_stays_pending_with_original_ticket_and_requested_recipient` | 上述 #12 拒絕 → 拒絕情境通過，畫面維持待確認 | `/tmp/fv1-14-venv/bin/python -m pytest -q tests/full_v1_interaction/test_fulfillment_journey_assertions.py tests/full_v1_interaction/test_j08_contact_denial.py`：62 passed，exit 0；正式收集器仍由母卡接入 |
+| 拒絕時原店、原單、原票與新收件人不變 | `assert_j08`、`test_contact_denial_stays_pending_with_original_ticket_and_requested_recipient` | 上述 #12 拒絕 → 拒絕情境通過，畫面維持待確認 | `/tmp/fv1-14-venv/bin/python -m pytest -q tests/full_v1_interaction/test_fulfillment_journey_assertions.py tests/full_v1_interaction/test_j08_contact_denial.py`：63 passed，exit 0；正式收集器仍由母卡接入 |
 | 待確認且零補送／出票／扣款／送達 | `test_denial_rejects_every_additional_side_effect`、`test_denial_rejects_late_success_after_pending_view` | 舊版無拒絕分支 → 補送、換地址、發券、扣款、假送達與晚到成功皆於首筆額外事件拒絕 | 同上；未執行真實外送或金流 |
-| 同名替代地址與錯誤分支 | `test_same_named_alternate_contact_is_rejected`、`test_scenario_must_explicitly_select_denial_branch` | 舊版只保留顯示地址 → 修正版以 `contact` 拒絕同名替代，且錯選獲准分支失敗 | 同上；`contact` 須由正式元件／資料來源識別取得 |
-| 獲准補送與取消退款回歸 | `test_fulfillment_journey_assertions.py`、完整互動目錄 | 既有合法補送及退款情境維持通過 | `/tmp/fv1-14-venv/bin/python -m pytest -q tests/full_v1_interaction`：848 passed，exit 0；`python3 scripts/validate_repository.py`：859 links／12 originals／5 JS，exit 0；不把合成觀測算作正式 APP、瀏覽器、裝置、資料庫或供應商驗收 |
+| 同名替代地址與錯誤分支 | `test_same_named_alternate_contact_is_rejected`、`test_scenario_must_explicitly_select_denial_branch`、`test_scenario_must_be_a_boolean_input_not_an_observed_outcome` | 舊版只保留顯示地址 → 修正版以 `contact` 拒絕同名替代，且錯選或省略布林分支失敗 | 同上；`contact` 須由正式元件／資料來源識別取得 |
+| 獲准補送與取消退款回歸 | `test_fulfillment_journey_assertions.py`、完整互動目錄 | 既有合法補送及退款情境維持通過 | `/tmp/fv1-14-venv/bin/python -m pytest -q tests/full_v1_interaction`：849 passed，exit 0；`python3 scripts/validate_repository.py`：859 links／12 originals／5 JS，exit 0；不把合成觀測算作正式 APP、瀏覽器、裝置、資料庫或供應商驗收 |
