@@ -8,6 +8,7 @@ from datetime import timedelta
 from uuid import uuid5
 from db.seeds import full_v1 as seed
 from .journey import Journey
+from .provider import OfflinePublication
 
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from db.repository import db
@@ -47,7 +48,8 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
                                     "TRAVELER", frozenset({"traveler:work:read"} | ({"traveler:booking:confirm", "traveler:refund:confirm"} if store_label else set())))
     no_scope = AuthenticatedContext(None, merchant.actor, "MERCHANT_USER", frozenset({"workbench:read"}))
     repository = PostgresWorkbenchRepository(lambda: db.connect(database_url), actor_id=merchant.actor["actor_id"])
-    workbench = WorkbenchService(repository=repository, connector=OtaDelayedPublicationMock())
+    connector = OfflinePublication(database_url, tenant) if store_label else OtaDelayedPublicationMock()
+    workbench = WorkbenchService(repository=repository, connector=connector)
 
     def store_view(context, group):
         with db.connect(database_url) as conn:
