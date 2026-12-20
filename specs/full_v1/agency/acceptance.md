@@ -30,3 +30,25 @@
 - 未啟動開發伺服器、瀏覽器、第三方交易、外部通知或部署。畫面整合、真實供應商及外部驗收未執行。
 - `python3 -m pytest -q tests --ignore=tests/db` 退出 0，2988 通過、1327 則警告。外部讀值由測試合成。
 - `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`git diff --check` 均退出 0。
+
+## PR #255 首次退修紀錄
+
+Antigravity 獨審候選 `b377e13b77f744e8ec89b690f492488cc3d7e83b`。本輪行為修正與 PG 案例版本為 `e128f292928682cf305b77bc69e2afc26d1c2641`。最終提交另含本紀錄，精確候選以 handoff 為準。
+
+- 拒絕或過期後，只允許由同案、同操作、當前分項版本及完整事件雜湊相符的 `SUPPLY_CANCELLED` 證據結清。此時不需 channel，也不建立旅中異動或通知。已確認的安排取消仍須查影響並通知。換供應商須先結清，舊供應版鏈停在 CANCELLED，新供應另開 REQUESTED。
+- 升版時，仍在詢價、等待、查核或保留的分項沿用操作鍵，後續供應結果引用新版快照及其版號。已確認分項保留原快照和原版號。舊事件缺版號時由快照首次出現的組合版還原。取消未領取的期限工作時同步取消其 SCHEDULED 排程，保留在途工作。
+
+| Finding／驗收 | 正式路徑 | 舊版重現與修正結果 | 驗證及限制 |
+| --- | --- | --- | --- |
+| 1、020、036 | service.apply_result、_observe、_issue，0014 supply_item、check_work_completion | 舊版 DECLINED、EXPIRED 兩例都拒絕結清。修正後可結清，仍拒絕直接確認、空證據及重複取消 | 單元 test_close_unsuccessful_inquiry_without_travel_change。PG test_replace_supplier_after_verified_closure 涵蓋舊證據誤用、提前替換、舊段結清、新段接續與三段保留 |
+| 2、021、028 | package.detail、service._schedule | 舊版寫入 EXPIRED 後同意誤恢復。修正後期限到達和查核過期均要求同意 | 單元 test_verified_expiry_does_not_restore_consent。PG test_verified_supply_expiry_and_replay 另查兩筆排程均取消 |
+| 3、022、038 | service.process、_issue、_supply、_consent，0004 quote_snapshot | 舊版靜態核對為舊快照配新版號，未跑舊版 PG。新案例核對改價差 TWD 300、新版同意、待確認段新快照及已確認段原快照 | 單元 test_price_revision_and_current_consent，PG test_reprice_and_promise_gates |
+| 3、023、045 | service._observe、_source、_travel_change | 前版缺少 PROMISED 的 PG 回歸。新案例拒絕沿用舊批准、未查核異動及其他段來源撤回，查核完成且已重新批准時可留證 | PG test_reprice_and_promise_gates，原航班、天候、通知與重播案例保留 |
+
+本機使用 Python 3.12.3、pytest 8.3.4，外部讀值與回覆由合成資料提供。
+
+- `python3 -m pytest -q tests/full_v1/agency/test_package.py` 將新增案例套用在舊版，退出 1，3 失敗、6 通過。修正後退出 0，9 通過。
+- `python3 -m pytest -q tests/full_v1/agency` 退出 0，76 通過。`python3 -m pytest -q tests/db/full_v1_agency -rs` 退出 0，缺 ENG02_ADMIN_DATABASE_URL 或 DATABASE_URL，18 跳過。
+- 未啟動本機服務，未驗證真實供應商、實際通知送達、瀏覽器、部署及外部驗收。
+- `python3 -m pytest -q tests --ignore=tests/db` 退出 0，2991 通過、1327 警告。`python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py` 與 `git diff --check` 均退出 0。
+- PostgreSQL 16 正式遷移與 repository 結果以 [PR #255 的檢查](https://github.com/ajoe734/travel-ai-platform/pull/255/checks) 對應候選的 db-repository-tests 為準，具體 run 與結論記於交接。
