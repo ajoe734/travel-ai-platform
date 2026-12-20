@@ -14,18 +14,19 @@ def atomic(quote):
 
 def check_writer(connector, quote, check_single):
     kind = quote["kind"]
-    # 單場次接入端已在 create_booking 內核對寫入和查核能力。
-    if kind == "experience" and (not atomic(quote) or
-            connector.describe_capability("booking.create").inventory_model != "TIMESLOT_SHARED"):
-        check_single(quote)
-        return
+    if kind == "experience":
+        shared_writer = connector.describe_capability("booking.create").inventory_model == "TIMESLOT_SHARED"
+        if shared_writer and not atomic(quote):
+            raise WorkPhaseMismatchError("shared writer requires shared booking terms")
+        if not shared_writer:
+            check_single(quote)
     if kind == "transport":
         operation, lookup, model = "transport.reserve", "transport.reserve.lookup", "DEPARTURE_SEAT_OR_VEHICLE"
     else:
         operation, lookup = "booking.create", "booking.lookup"
         model = {"lodging": "ROOM_NIGHT", "experience": "TIMESLOT", "ticket": "TICKET_RESERVATION",
                  "travel_service": "SUPPLIER_CONFIRMATION"}[kind]
-        if kind == "experience":
+        if kind == "experience" and shared_writer:
             model = "TIMESLOT_SHARED"
         if kind == "lodging" and atomic(quote):
             model = "MULTI_ROOM_NIGHT"
@@ -33,7 +34,8 @@ def check_writer(connector, quote, check_single):
     read = connector.ensure_capability(lookup, SideEffect.READ)
     if (write.inventory_model != model or read.inventory_model != model or not write.lookup
             or not write.idempotency or not write.idempotency.supported
-            or (atomic(quote) and "quote" not in write.writable_fields)):
+            or (model in ("TIMESLOT_SHARED", "MULTI_ROOM_NIGHT", "TICKET_RESERVATION", "SUPPLIER_CONFIRMATION")
+                and ("quote" not in write.writable_fields or not callable(getattr(connector, "reserve_quote", None))))):
         raise WorkPhaseMismatchError("no compatible booking writer and lookup")
 
 

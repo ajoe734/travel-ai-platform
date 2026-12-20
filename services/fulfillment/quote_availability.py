@@ -10,6 +10,7 @@ from connectors.idempotency import request_hash
 from connectors.types import Succeeded
 from services.authorization.canonical_json import encode_canonical
 from services.authorization.temporal import parse_timestamp
+from .payment import validate_terms
 
 
 class Unavailable(ValueError):
@@ -103,8 +104,14 @@ def read_inventory(connector, tenant, product, now, expires_at):
         data = connector.availability(tenant, key)
     elif product.kind == "ticket":
         data = connector.read(tenant, key)
+    elif product.kind == "travel_service":
+        result = connector.read_confirmations(tenant, key, tuple(terms["items"]), now)
+        _check(isinstance(result, Succeeded) and result.external_reference == key
+               and _text(result.source_revision), "supplier confirmations missing")
+        return Reading(source_ref(tenant, source, "INVENTORY", result.observed_at, result.source_revision),
+                       expires_at, result.data)
     else:
-        raise Unavailable("supplier services require explicit confirmations")
+        raise Unavailable("unsupported capacity model")
     return Reading(source_ref(tenant, source, "INVENTORY", now, request_hash(data)), expires_at, data)
 
 
@@ -117,6 +124,7 @@ def _capacity(product, stock, party, deadlines):
     if product.kind == "experience":
         _check(isinstance(terms["shared"], list) and all(_text(item) for item in terms["shared"]),
                "invalid shared resources")
+        _check(len(set([key, *terms["shared"]])) == len(terms["shared"]) + 1, "duplicate resource")
         for resource in (key, *terms["shared"]):
             row = stock[resource]
             _check(row["session_id"] == resource, "session mismatch")
@@ -147,6 +155,7 @@ def _capacity(product, stock, party, deadlines):
     if product.kind == "travel_service":
         _check(isinstance(terms["items"], list) and terms["items"] and all(_text(i) for i in terms["items"]),
                "missing supplier items")
+        _check(len(set(terms["items"])) == len(terms["items"]), "duplicate supplier item")
         for item in terms["items"]:
             row = stock[item]
             _check(row["status"] == "CONFIRMED" and _text(row["revision"]), "unconfirmed item")
@@ -161,6 +170,19 @@ class QuoteCatalog:
     """可信接入端提供的本次讀取投影。來源指派獨立於讀回資料。"""
     products: dict[tuple[str, str], Product] = field(default_factory=dict)
     readings: dict[tuple[str, str, str], Reading] = field(default_factory=dict)
+
+    def refresh(self, tenant, product_id, price_connector, inventory_connector, now, inventory_expiry):
+        """交易外更新指定方案。任一查詢失敗均不可回退到前一次讀值。"""
+        key = tenant, product_id
+        for purpose in ("PRICE", "INVENTORY"):
+            self.readings.pop((*key, purpose), None)
+        try:
+            product = self.products[key]
+            offer = read_offer(price_connector, tenant, product.price, now)
+            stock = read_inventory(inventory_connector, tenant, product, now, inventory_expiry)
+        except (KeyError, AttributeError, TypeError, TimeoutError, ConnectionError) as exc:
+            raise Unavailable("designated source unavailable") from exc
+        self.readings.update({(*key, "PRICE"): offer, (*key, "INVENTORY"): stock})
 
     def quote(self, tenant, product_id, party, now, decision_expiry):
         try:
@@ -193,7 +215,6 @@ class QuoteCatalog:
         _number(party)
         _check(_text(product_id), "missing product")
         product = deepcopy(self.products[tenant, product_id])
-        from .payment import validate_terms
         validate_terms(product.terms)
         instant = parse_timestamp(now)
         deadlines = [decision_expiry]

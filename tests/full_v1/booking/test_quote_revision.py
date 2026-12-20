@@ -59,7 +59,9 @@ def make_pending_booking(monkeypatch):
     records = conn.execute.return_value
     records.fetchone.return_value = None  # 無撤回紀錄
     source = ExperienceReservationMock({ORIGINAL.session_id: ORIGINAL.availability}, account=account(TENANT))
-    connector = Mock(wraps=source, account=source.account)
+    # 能力描述讀取不做 I/O。保留原方法，呼叫追蹤只記錄供應商 I/O。
+    connector = Mock(wraps=source, account=source.account, describe_capability=source.describe_capability,
+                     ensure_capability=source.ensure_capability)
     catalog = catalog_for(TENANT, source, ORIGINAL.session_id)
     svc = service.FulfillmentService(connector, catalog=catalog, worker_connection_factory=lambda: conn)
     work, execution = Mock(), Mock()

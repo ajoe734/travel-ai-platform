@@ -618,14 +618,13 @@ class FulfillmentService:
         try:
             result: OperationResult = booking_provider.lookup(self._connector, tenant_id, task)
         except (KeyError, TimeoutError, ConnectionError):
-            # SD-C-03: a first not-found read is not a failure; stay UNKNOWN
-            # and schedule the next read-only reconciliation tick.
+            # 查詢失敗不推翻先前已取得的受理證據。
             with self._worker_transaction(tenant_id) as worker_conn:
                 task = self._task_held_by_fence(worker_conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
                 execution_repository.append_observation(worker_conn, tenant_id=tenant_id, attempt_id=attempt_id, sequence=1, observed_at=now, transport_result="RESPONSE_RECEIVED", outcome="UNKNOWN")
-                task, work = self._mark_unknown(worker_conn, tenant_id=tenant_id, work_id=task["work_id"], task=task, now=now, fence_token=fence, next_check_at=_add_seconds(now, lease_seconds))
+                task, work = self._mark_unknown(worker_conn, tenant_id=tenant_id, work_id=task["work_id"], task=task, now=now, fence_token=fence, next_check_at=_add_seconds(now, lease_seconds), pending=task["status"] == "WAITING")
                 execution_repository.release_lease(worker_conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
-                return {"task": task, "work": work, "outcome": "STILL_UNKNOWN"}
+                return {"task": task, "work": work, "outcome": "PENDING" if task["status"] == "WAITING" else "STILL_UNKNOWN"}
 
         with self._worker_transaction(tenant_id) as worker_conn:
             task = self._task_held_by_fence(worker_conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
@@ -1078,9 +1077,10 @@ class FulfillmentService:
             task, work = self._mark_unknown(
                 conn, tenant_id=tenant_id, work_id=work_id, task=task, now=now, fence_token=fence_token,
                 next_check_at=(result.next_check_at if pending else None) or _add_seconds(now, 60),
-                pending=pending, external_ref=result.external_reference, token=result.reconciliation_token,
+                pending=pending or task["status"] == "WAITING", external_ref=result.external_reference,
+                token=result.reconciliation_token,
             )
-            return {"task": task, "work": work, "outcome": result.status}
+            return {"task": task, "work": work, "outcome": "PENDING" if task["status"] == "WAITING" else "UNKNOWN"}
         if isinstance(result, Succeeded):
             execution_repository.append_observation(
                 conn, tenant_id=tenant_id, attempt_id=attempt_id, sequence=1, observed_at=now,
@@ -1121,7 +1121,8 @@ class FulfillmentService:
 
     def payment_handoff(self, conn, *, tenant_id, task_id):
         task, order, _ = self._payment_context(conn, tenant_id, task_id)
-        if (task["status"] not in ("DONE", "WAITING") or order["payment_status"] != "NOT_REQUESTED"
+        if (order["status"] not in ("PENDING", "CONFIRMED") or task["status"] not in ("DONE", "WAITING")
+                or order["payment_status"] != "NOT_REQUESTED"
                 or order["supplier_booking_status"] not in ("PENDING", "CONFIRMED")):
             raise WorkPhaseMismatchError("payment handoff not available")
         return payment.handoff(task["request_snapshot"])
@@ -1159,7 +1160,7 @@ class FulfillmentService:
                 )
                 if current["status"] == "FAILED":
                     self._paid_without_supply(conn, current, now)
-                elif order["supplier_booking_status"] == "CONFIRMED":
+                elif order["supplier_booking_status"] == "CONFIRMED" and order["status"] == "CONFIRMED":
                     work = work_repository.get_work(conn, **scope)
                     evidence = next(e for e in work_repository.list_completion_evidence(conn, **scope)
                                     if e["task_id"] == task_id and e["evidence_type"] == "SUPPLIER_BOOKING_CONFIRMATION"
@@ -1183,6 +1184,7 @@ class FulfillmentService:
         evidence = work_repository.create_completion_evidence(
             conn, tenant_id=tenant_id, evidence_id=_new_id(), work_id=work_id, task_id=task["id"],
             evidence_type="SUPPLIER_BOOKING_CONFIRMATION", environment="MOCK", external_ref=external_ref,
+            source_account=self._booking_account_id(tenant_id),
             observed_at=now, verifier_version=VERIFIER_VERSION, source_revision=source_revision,
             verified_at=now, payload_ref=evidence_ref,
         )

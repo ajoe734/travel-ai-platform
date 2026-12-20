@@ -141,3 +141,37 @@ def test_return_is_lookup_only(fault):
         for _ in range(2):
             assert payment.observe(psp, TENANT, snapshot)[0] == ("CAPTURED" if fault == "valid" else "UNKNOWN")
     psp.capture.assert_not_called()
+
+
+def test_supplier_read_failure_removes_old_offer():
+    from connectors.mocks.services import Offer, SupplierMock
+    from services.fulfillment.quote_availability import Unavailable
+
+    catalog = experience()
+    key = ORIGINAL.session_id
+    product = catalog.products[TENANT, key]
+    catalog.products[TENANT, key] = replace(product, kind="travel_service", terms=dict(items=["guide"]))
+    prices = SupplierMock(replace(account(TENANT), account_id=product.price.account_id), {
+        product.price.external_ref: Offer(150, "TWD", "new", EXPIRES_AT)})
+    inventory = Mock(account=account(TENANT))
+    data = {"guide": dict(remaining=2, revision="v3", expires_at=EXPIRES_AT, status="CONFIRMED")}
+    inventory.read_confirmations.return_value = Succeeded(key, data, ("guide",), NOW, "bundle-v4")
+    catalog.refresh(TENANT, key, prices, inventory, NOW, EXPIRES_AT)
+    quote = catalog.quote(TENANT, key, 2, NOW, EXPIRES_AT)
+    assert quote["total_amount_minor_units"] == "300"
+    assert quote["inventory_source"]["source_revision"] == "bundle-v4"
+    inventory.read_confirmations.side_effect = TimeoutError
+    with pytest.raises(Unavailable):
+        catalog.refresh(TENANT, key, prices, inventory, SENT_AT, EXPIRES_AT)
+    with pytest.raises(Unavailable):
+        catalog.quote(TENANT, key, 2, SENT_AT, EXPIRES_AT)
+
+
+def test_shared_conflict_cannot_partially_reserve(monkeypatch):
+    key = ORIGINAL.session_id
+    source = ReservationSource("TIMESLOT_SHARED", {key: 2, "gear": 0})
+    svc, conn, connector, execution, task = prepare(monkeypatch, source, experience())
+    result = svc.dispatch_booking(conn, tenant_id=TENANT, task_id=task["id"], holder="worker", now=SENT_AT)
+    assert result["outcome"] == "FAILED" and source.left[key] == 2
+    connector.reserve_quote.assert_called_once()
+    service.work_repository.create_completion_evidence.assert_not_called()

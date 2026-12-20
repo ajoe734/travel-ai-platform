@@ -10,7 +10,6 @@ from connectors.mocks.experience_reservation import ExperienceReservationMock
 from connectors.mocks.services import Offer, SupplierMock
 from services.fulfillment import service
 from services.fulfillment.errors import WorkPhaseMismatchError
-from services.fulfillment.quote_availability import read_inventory, read_offer
 from tests.full_v1.booking.quote_revision_cases import ACCEPTED_AT, EXPIRES_AT, ORIGINAL, SENT_AT
 from tests.full_v1.booking.test_quote_availability import NOW, account
 from tests.full_v1.booking.test_quote_revision import TENANT, approve, make_pending_booking
@@ -26,8 +25,7 @@ def refresh(catalog, now, *, capacity=8, amount=100000, revision="v1"):
         product.price.external_ref: Offer(amount, "TWD", revision, EXPIRES_AT),
     })
     provider = ExperienceReservationMock({key: capacity}, account=account(TENANT))
-    catalog.readings[TENANT, key, "PRICE"] = read_offer(supplier, TENANT, product.price, now)
-    catalog.readings[TENANT, key, "INVENTORY"] = read_inventory(provider, TENANT, product, now, EXPIRES_AT)
+    catalog.refresh(TENANT, key, supplier, provider, now, EXPIRES_AT)
 
 
 @pytest.mark.parametrize("refresh_consent", [True, False])
