@@ -50,8 +50,18 @@ def _evidence(ctx, row, work_id, source, now):
         ORDER BY observed_at DESC, id DESC
     """, (ctx.tenant, work_id, row["business_key"], row["connector_account_id"],
           row["environment"], str(row["desired_version"]), row["created_at"], now)).fetchall()
+    sales_state = "LIVE_VERIFIED"
+    if "channel_changes" in row["content"]:
+        from .plan import target
+        from .service import PublicationError
+        try:
+            plan = target(row)
+            if plan["patch"].get("listed") is False:
+                sales_state = "OFFLINE_VERIFIED"
+        except PublicationError:
+            source = None
     expected = payload_hash(dict(publication_id=row["id"], channel=row["channel"],
-        external_reference=source, observed_sales_state="LIVE_VERIFIED", source_revision=str(row["desired_version"])))
+        external_reference=source, observed_sales_state=sales_state, source_revision=str(row["desired_version"])))
     report = readback = latest = None
     disputed = False
     for key, kind, ref, at, verified, verifier, digest in records:
@@ -78,6 +88,8 @@ def describe(ctx, row, access, now):
                 target_version=row["desired_version"], status=row["status"], state=row["status"],
                 verification="核對原渠道帳號、環境、服務、目標版本與實際上架狀態",
                 source=None, report=None, readback=None)
+    if isinstance(row.get("content"), dict) and "channel_changes" in row["content"]:
+        view["verification"] = "核對原渠道帳號、環境、服務、內容、目標版本與實際上下架狀態"
     if row["status"] != "BLOCKED":
         return view
     if row["failure_reason"] != READ_ONLY or not access or not access["publication_enabled"]:

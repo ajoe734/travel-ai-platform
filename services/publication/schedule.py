@@ -12,7 +12,7 @@ from .service import PublicationError, PublicationService, _parse_instant
 def event(ctx, task, kind, now, **payload):
     works.append_work_event(ctx.conn, tenant_id=ctx.tenant, work_id=task["work_id"],
         correlation_id=task["id"], event_type=kind, schema_version="1.0",
-        payload=dict(payload, actor=str(ctx.actor)), occurred_at=now.isoformat())
+        payload=dict(payload, actor=str(ctx.actor), scope=str(ctx.scope.revision)), occurred_at=now.isoformat())
 
 
 def latest(ctx, task, kind):
@@ -43,7 +43,7 @@ def register(ctx, publication_id):
     source, revision = repo.channel_source(conn, tenant, row, plan)
     task = tasks.create_execution_task(conn, tenant_id=tenant, task_id=str(uuid4()), work_id=work,
         kind="ACTION", operation=operation, business_key=row["business_key"], request_hash=payload_hash(plan),
-        request_snapshot=plan, postcondition_version="v1", postcondition={"content": requested(plan)},
+        request_snapshot=plan, postcondition_version="v1", postcondition={"external_ref": plan["external_ref"], "content": requested(plan)},
         deadline=plan["expires_at"])
     conn.execute("""INSERT INTO operation_schedule VALUES (%s,%s,%s,%s,%s,%s,'SCHEDULED')""",
                  (tenant, work, task["id"], source, revision, plan["due_at"]))
@@ -97,9 +97,13 @@ def detail(ctx, task_id):
                 submitted_version=row["submitted_version"], observed_version=row["observed_version"],
                 last=last, recovery="NEW_APPROVAL_REQUIRED" if row["status"] == "LIVE" else None,
                 schedule_state=state, reason=view.get("reason") or row["failure_reason"])
-    if last.get("check"):
+    if last.get("reason") and last.get("action") and not last.get("attempt"):
+        view.update(reason=last["reason"])
+        if row["status"] not in ("PENDING", "UNKNOWN", "DISPATCHING", "BLOCKED"):
+            view.update(state="RESTRICTED")
+    if last.get("check") and row["status"] != "BLOCKED":
         view["state"] = last["check"]
-    if row["status"] == "LIVE" and plan["patch"].get("listed") is False and not last.get("check"):
+    if row["status"] == "LIVE" and plan["patch"].get("listed") is False and not last.get("check") and view["state"] == "LIVE":
         view["state"] = "VERIFIED"
     if view["state"] in ("MANUAL_REQUIRED", "AWAITING_VERIFICATION"):
         try:
@@ -111,6 +115,11 @@ def detail(ctx, task_id):
             view["copy"] = requested(plan)
         except PublicationError as exc:
             view.update(state="RESTRICTED", source=None, reason=str(exc))
+    if row["status"] == "BLOCKED" and last.get("check") == "DIFFERENT":
+        view.update(state="DIFFERENT", readback=None)
+        view.pop("copy", None)
+    if view["state"] == "NOT_STARTED" and (control_state == "STOPPED" or expired):
+        view["state"] = "STOPPED" if control_state == "STOPPED" else "EXPIRED"
     return view
 
 
