@@ -5,8 +5,9 @@
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+import dis
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -33,10 +34,12 @@ from db.repository import (
     work_repository,
 )
 from scripts.full_v1_recovery import (
+    ProviderCallRecorder,
     REHEARSAL_ACTOR,
     REHEARSAL_LOCK_KEY,
     SOURCE_MARKER,
     StartupError,
+    SyntheticNotificationMock,
     TARGET_MARKER,
     _check_empty_and_marker,
     _sanitize_stderr,
@@ -202,6 +205,168 @@ def _snapshot_notification_state(app_cfg: dict[str, str], tenants: dict[str, str
     return {"counts": counts, "keys": keys}
 
 
+class SyntheticNotificationBlockedError(AssertionError):
+    """合成通知送出邊界守衛攔截到未授權的 send 或 lookup_delivery 呼叫。"""
+
+
+class _SyntheticNotificationSendGuard:
+    """在 SyntheticNotificationMock 邊界攔截並可觀測記錄所有通知 WRITE／READ。"""
+
+    def __init__(
+        self,
+        *,
+        recorder: ProviderCallRecorder | None = None,
+        block_writes: bool = True,
+        block_reads: bool = True,
+    ) -> None:
+        self.recorder = recorder or ProviderCallRecorder()
+        self.notifier = SyntheticNotificationMock(self.recorder)
+        self.block_writes = block_writes
+        self.block_reads = block_reads
+        self._orig_send: Any = None
+        self._orig_lookup: Any = None
+
+    def set_phase(self, phase: str) -> None:
+        self.recorder.phase = phase
+
+    def write_count(self, phase: str | None = None) -> int:
+        return self.recorder.count(phase=phase, domain="notification", kind="WRITE")
+
+    def read_count(self, phase: str | None = None) -> int:
+        return self.recorder.count(phase=phase, domain="notification", kind="READ")
+
+    def __enter__(self) -> _SyntheticNotificationSendGuard:
+        guard = self
+        orig_send = SyntheticNotificationMock.send
+        orig_lookup = SyntheticNotificationMock.lookup_delivery
+        self._orig_send = orig_send
+        self._orig_lookup = orig_lookup
+
+        def guarded_send(
+            mock_self: SyntheticNotificationMock,
+            tenant_id: str,
+            business_key: str,
+            *,
+            order_id: str,
+            channel: str,
+            now: str,
+        ) -> dict[str, Any]:
+            if guard.block_writes:
+                guard.recorder.record(
+                    domain="notification",
+                    kind="WRITE",
+                    capability="notification.send",
+                    tenant_id=tenant_id,
+                    business_key=business_key,
+                )
+                if mock_self._recorder is not guard.recorder:
+                    mock_self._recorder.record(
+                        domain="notification",
+                        kind="WRITE",
+                        capability="notification.send",
+                        tenant_id=tenant_id,
+                        business_key=business_key,
+                    )
+                raise SyntheticNotificationBlockedError(
+                    f"階段 {guard.recorder.phase} 禁止呼叫 SyntheticNotificationMock.send: {business_key}"
+                )
+            result = orig_send(
+                mock_self,
+                tenant_id,
+                business_key,
+                order_id=order_id,
+                channel=channel,
+                now=now,
+            )
+            if mock_self._recorder is not guard.recorder:
+                guard.recorder.record(
+                    domain="notification",
+                    kind="WRITE",
+                    capability="notification.send",
+                    tenant_id=tenant_id,
+                    business_key=business_key,
+                )
+            return result
+
+        def guarded_lookup(
+            mock_self: SyntheticNotificationMock,
+            tenant_id: str,
+            business_key: str,
+        ) -> dict[str, Any]:
+            if guard.block_reads:
+                guard.recorder.record(
+                    domain="notification",
+                    kind="READ",
+                    capability="notification.lookup",
+                    tenant_id=tenant_id,
+                    business_key=business_key,
+                )
+                if mock_self._recorder is not guard.recorder:
+                    mock_self._recorder.record(
+                        domain="notification",
+                        kind="READ",
+                        capability="notification.lookup",
+                        tenant_id=tenant_id,
+                        business_key=business_key,
+                    )
+                raise SyntheticNotificationBlockedError(
+                    f"階段 {guard.recorder.phase} 禁止呼叫 SyntheticNotificationMock.lookup_delivery: {business_key}"
+                )
+            result = orig_lookup(mock_self, tenant_id, business_key)
+            if mock_self._recorder is not guard.recorder:
+                guard.recorder.record(
+                    domain="notification",
+                    kind="READ",
+                    capability="notification.lookup",
+                    tenant_id=tenant_id,
+                    business_key=business_key,
+                )
+            return result
+
+        SyntheticNotificationMock.send = guarded_send  # type: ignore[method-assign]
+        SyntheticNotificationMock.lookup_delivery = guarded_lookup  # type: ignore[method-assign]
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        SyntheticNotificationMock.send = self._orig_send  # type: ignore[method-assign]
+        SyntheticNotificationMock.lookup_delivery = self._orig_lookup  # type: ignore[method-assign]
+
+
+def _db_dispatch_counts(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """從資料庫快照核計 DISPATCH 嘗試與通知 DISPATCH outbox 筆數（非外部通道寫入）。"""
+    per_tenant: dict[str, dict[str, int]] = {}
+    total_attempts = 0
+    total_outbox = 0
+    for label, table_rows in snapshot["keys"].items():
+        attempts = sum(1 for row in table_rows["execution_attempt"] if row[3] == "DISPATCH")
+        outbox_dispatches = sum(
+            1 for row in table_rows["outbox_event"] if row[1] == "notification" and row[4] == "DISPATCH"
+        )
+        per_tenant[label] = {
+            "dispatch_attempts": attempts,
+            "dispatch_outbox_events": outbox_dispatches,
+        }
+        total_attempts += attempts
+        total_outbox += outbox_dispatches
+    return {
+        "per_tenant": per_tenant,
+        "total_dispatch_attempts": total_attempts,
+        "total_dispatch_outbox_events": total_outbox,
+    }
+
+
+def _snapshot_table_deltas(before: dict[str, Any], after: dict[str, Any]) -> int:
+    """計算兩個快照在各租戶追蹤表的總筆數差異（絕對值加總）。"""
+    tenants = set(before["counts"]) | set(after["counts"])
+    total = 0
+    for label in tenants:
+        before_counts = before["counts"].get(label, {})
+        after_counts = after["counts"].get(label, {})
+        for table in set(before_counts) | set(after_counts):
+            total += abs(after_counts.get(table, 0) - before_counts.get(table, 0))
+    return total
+
+
 def _reconcile_restored_notification(
     conn: Any,
     *,
@@ -213,10 +378,8 @@ def _reconcile_restored_notification(
     holder: str,
     now: str,
     lease_until: str,
-    forbidden_external_call: Callable[[], None],
 ) -> dict[str, Any]:
     """透過正式 replay_notification 重建狀態，絕不呼叫外部或 mock lookup 推定送達。"""
-    del forbidden_external_call
     with db.tenant_transaction(conn, tenant_id):
         try:
             replay = replay_notification(conn, tenant_id=tenant_id, notification_id=notification_id)
@@ -584,92 +747,99 @@ def _seed_source_worker(cfg: dict[str, dict[str, str]]) -> dict[str, Any]:
 
     tenants = {"tenant_a": tenant_a, "tenant_b": tenant_b}
     works: dict[str, str] = {}
-    with db.connect(source_app_dsn) as app_conn:
-        for label, tid in tenants.items():
-            case_id = str(uuid4())
-            work_id = str(uuid4())
-            with db.tenant_transaction(app_conn, tid):
-                case_repository.create_case(
-                    app_conn,
-                    tenant_id=tid,
-                    case_id=case_id,
-                    case_type="BOOKING",
-                    demand_revision=1,
-                    current_owner={"actor_kind": "AI_AGENT", "actor_id": str(uuid4())},
-                    next_step={"summary": "notification receipt restore rehearsal"},
-                )
-                work_repository.create_work(
-                    app_conn,
-                    tenant_id=tid,
-                    work_id=work_id,
-                    case_id=case_id,
-                    work_type="BOOKING",
-                    objective="合成通知回執還原驗證",
-                    completion_contract_version="notification-v1",
-                    completion_conditions=[{"condition_id": "notification_delivered", "satisfied": False}],
-                    principal={"actor_kind": "AI_AGENT", "actor_id": str(uuid4())},
-                    status="RUNNING",
-                )
-                append_policy_event(
-                    app_conn,
-                    tenant_id=tid,
-                    subject_id=ROUTE["subject_id"],
-                    channel_id=ROUTE["channel_id"],
-                    connector_account_id=ACCOUNT_A,
-                    environment="MOCK",
-                    producer=EXPECTED_SOURCE["producer"],
-                    resource_revision=1,
-                    event_type="ACTIVE",
-                    expires_at=POLICY_EXPIRES,
-                )
-                append_policy_event(
-                    app_conn,
-                    tenant_id=tid,
-                    subject_id=ROUTE["subject_id"],
-                    channel_id=ROUTE["channel_id"],
-                    connector_account_id=ACCOUNT_A,
-                    environment="MOCK",
-                    producer=EXPECTED_SOURCE["producer"],
-                    resource_revision=1,
-                    event_type="GRANTED",
-                    purpose="SERVICE",
-                    expires_at=POLICY_EXPIRES,
-                )
-            works[label] = work_id
+    with _SyntheticNotificationSendGuard() as seed_guard:
+        seed_guard.set_phase("pre_backup_seed")
+        with db.connect(source_app_dsn) as app_conn:
+            for label, tid in tenants.items():
+                case_id = str(uuid4())
+                work_id = str(uuid4())
+                with db.tenant_transaction(app_conn, tid):
+                    case_repository.create_case(
+                        app_conn,
+                        tenant_id=tid,
+                        case_id=case_id,
+                        case_type="BOOKING",
+                        demand_revision=1,
+                        current_owner={"actor_kind": "AI_AGENT", "actor_id": str(uuid4())},
+                        next_step={"summary": "notification receipt restore rehearsal"},
+                    )
+                    work_repository.create_work(
+                        app_conn,
+                        tenant_id=tid,
+                        work_id=work_id,
+                        case_id=case_id,
+                        work_type="BOOKING",
+                        objective="合成通知回執還原驗證",
+                        completion_contract_version="notification-v1",
+                        completion_conditions=[{"condition_id": "notification_delivered", "satisfied": False}],
+                        principal={"actor_kind": "AI_AGENT", "actor_id": str(uuid4())},
+                        status="RUNNING",
+                    )
+                    append_policy_event(
+                        app_conn,
+                        tenant_id=tid,
+                        subject_id=ROUTE["subject_id"],
+                        channel_id=ROUTE["channel_id"],
+                        connector_account_id=ACCOUNT_A,
+                        environment="MOCK",
+                        producer=EXPECTED_SOURCE["producer"],
+                        resource_revision=1,
+                        event_type="ACTIVE",
+                        expires_at=POLICY_EXPIRES,
+                    )
+                    append_policy_event(
+                        app_conn,
+                        tenant_id=tid,
+                        subject_id=ROUTE["subject_id"],
+                        channel_id=ROUTE["channel_id"],
+                        connector_account_id=ACCOUNT_A,
+                        environment="MOCK",
+                        producer=EXPECTED_SOURCE["producer"],
+                        resource_revision=1,
+                        event_type="GRANTED",
+                        purpose="SERVICE",
+                        expires_at=POLICY_EXPIRES,
+                    )
+                works[label] = work_id
 
-        scenario_specs: tuple[tuple[str, dict[str, Any]], ...] = (
-            ("delivered_match", {}),
-            ("wrong_source_account", {"receipt_source_overrides": {"connector_account_id": ACCOUNT_B}}),
-            ("wrong_source_environment", {"receipt_source_overrides": {"environment": "SANDBOX"}}),
-            ("wrong_source_producer", {"receipt_source_overrides": {"producer": "sms-gateway-b"}}),
-            ("wrong_attempt", {"use_wrong_attempt": True}),
-            ("accepted_only", {"receipt_kind": "ACCEPTED"}),
-            ("cross_tenant_receipt", {"cross_tenant_receipt": True}),
-            ("missing_dispatch_outbox", {"omit_dispatch": True}),
-            ("mismatched_attempt_hash", {"wrong_attempt_hash": True}),
-            ("non_action_task_kind", {"task_kind": "GROUP"}),
-        )
-        cases = {
-            name: _seed_case(
-                app_conn,
-                tenant_id=tenant_a,
-                other_tenant_id=tenant_b,
-                work_id=works["tenant_a"],
-                name=name,
-                **kwargs,
+            scenario_specs: tuple[tuple[str, dict[str, Any]], ...] = (
+                ("delivered_match", {}),
+                ("wrong_source_account", {"receipt_source_overrides": {"connector_account_id": ACCOUNT_B}}),
+                ("wrong_source_environment", {"receipt_source_overrides": {"environment": "SANDBOX"}}),
+                ("wrong_source_producer", {"receipt_source_overrides": {"producer": "sms-gateway-b"}}),
+                ("wrong_attempt", {"use_wrong_attempt": True}),
+                ("accepted_only", {"receipt_kind": "ACCEPTED"}),
+                ("cross_tenant_receipt", {"cross_tenant_receipt": True}),
+                ("missing_dispatch_outbox", {"omit_dispatch": True}),
+                ("mismatched_attempt_hash", {"wrong_attempt_hash": True}),
+                ("non_action_task_kind", {"task_kind": "GROUP"}),
             )
-            for name, kwargs in scenario_specs
-        }
-        tenant_b_case = _seed_case(
-            app_conn,
-            tenant_id=tenant_b,
-            other_tenant_id=tenant_a,
-            work_id=works["tenant_b"],
-            name="tenant_b_control",
-            include_receipt=False,
-        )
+            cases = {
+                name: _seed_case(
+                    app_conn,
+                    tenant_id=tenant_a,
+                    other_tenant_id=tenant_b,
+                    work_id=works["tenant_a"],
+                    name=name,
+                    **kwargs,
+                )
+                for name, kwargs in scenario_specs
+            }
+            tenant_b_case = _seed_case(
+                app_conn,
+                tenant_id=tenant_b,
+                other_tenant_id=tenant_a,
+                work_id=works["tenant_b"],
+                name="tenant_b_control",
+                include_receipt=False,
+            )
+
+        pre_backup_synthetic_sends = seed_guard.write_count("pre_backup_seed")
+        require(pre_backup_synthetic_sends == 0, "備份前僅寫入資料庫嘗試與事件，不應觸發合成通知送出")
+        require(seed_guard.read_count("pre_backup_seed") == 0, "備份前不應觸發合成通知查核")
 
     source_snapshot = _snapshot_notification_state(source_app_cfg, tenants)
+    pre_backup_db_dispatches = _db_dispatch_counts(source_snapshot)
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
     return {
         "pid": os.getpid(),
@@ -678,7 +848,8 @@ def _seed_source_worker(cfg: dict[str, dict[str, str]]) -> dict[str, Any]:
         "works": works,
         "cases": cases,
         "tenant_b_case": tenant_b_case,
-        "pre_backup_writes": len(cases) + 1,
+        "pre_backup_db_dispatches": pre_backup_db_dispatches,
+        "pre_backup_synthetic_sends": pre_backup_synthetic_sends,
         "source_snapshot": source_snapshot,
         "elapsed_ms": elapsed_ms,
     }
@@ -780,12 +951,6 @@ def _verify_target_worker(cfg: dict[str, dict[str, str]], seed_report: dict[str,
     restored_snapshot = _snapshot_notification_state(target_app_cfg, tenants)
     require(restored_snapshot == seed_report["source_snapshot"], "還原後筆數、操作識別或任務快照與來源不符")
 
-    external_calls: list[str] = []
-
-    def _forbid_external_call() -> None:
-        external_calls.append("unexpected")
-        raise AssertionError("還原及重播期間不得發起外部派送或模擬查詢")
-
     def _run_pass(phase: str, now: str) -> dict[str, dict[str, Any]]:
         with db.connect(target_app_dsn) as conn:
             outcomes = {
@@ -799,7 +964,6 @@ def _verify_target_worker(cfg: dict[str, dict[str, str]], seed_report: dict[str,
                     holder=f"reconciler-{phase}",
                     now=now,
                     lease_until=T_RESTART_LEASE,
-                    forbidden_external_call=_forbid_external_call,
                 )
                 for name, case in cases.items()
             }
@@ -815,101 +979,148 @@ def _verify_target_worker(cfg: dict[str, dict[str, str]], seed_report: dict[str,
                     raise AssertionError("租戶 B 不應能重建租戶 A 通知")
         return outcomes
 
-    # Pass 1: 還原後首次重連查核
-    t1 = time.perf_counter()
-    first_outcomes = _run_pass("restart_first_check", T_RESTART)
-    _assert_scenario_outcomes(first_outcomes, cases, is_first_pass=True)
-    after_first_snapshot = _snapshot_notification_state(target_app_cfg, tenants)
-    require(after_first_snapshot["counts"]["tenant_a"]["completion_evidence"] == 1, "僅應有 1 筆送達完成證據")
-    require(
-        after_first_snapshot["keys"]["tenant_a"]["completion_evidence"][0][2:]
-        == [
-            cases["delivered_match"]["task_id"],
-            "NOTIFICATION_DELIVERY_CONFIRMATION",
-            ACCOUNT_A,
-            "MOCK",
-            cases["delivered_match"]["receipt_ids"]["primary"],
-        ],
-        "送達完成證據內容不符",
-    )
-    first_elapsed_ms = round((time.perf_counter() - t1) * 1000.0, 3)
-
-    # Pass 2: 重新連線第一次重播 + 防重送寫入保護驗證
-    t2 = time.perf_counter()
-    replay_1_outcomes = _run_pass("replay_1", T_REPLAY_1)
-    _assert_scenario_outcomes(replay_1_outcomes, cases, is_first_pass=False)
-    for name in cases:
-        assert replay_1_outcomes[name]["replay"] == first_outcomes[name]["replay"]
-
-    with db.connect(target_app_dsn) as guard_conn, db.tenant_transaction(guard_conn, tenant_a):
-        for case in cases.values():
-            require(
-                execution_repository.claim_new_task_for_dispatch(
-                    guard_conn,
-                    tenant_id=tenant_a,
-                    task_id=case["task_id"],
-                    holder="dup-claim-replay",
-                    now=T_REPLAY_1,
-                    lease_until=T_RESTART_LEASE,
-                ) is None,
-                "已派送還原任務不應被重新 claim",
-            )
+    with _SyntheticNotificationSendGuard() as send_guard:
+        # Pass 1: 還原後首次重連查核
+        send_guard.set_phase("restart_first_check")
+        t1 = time.perf_counter()
+        first_outcomes = _run_pass("restart_first_check", T_RESTART)
+        _assert_scenario_outcomes(first_outcomes, cases, is_first_pass=True)
+        after_first_snapshot = _snapshot_notification_state(target_app_cfg, tenants)
+        require(after_first_snapshot["counts"]["tenant_a"]["completion_evidence"] == 1, "僅應有 1 筆送達完成證據")
         require(
-            execution_repository.acquire_lease(
-                guard_conn,
-                tenant_id=tenant_a,
-                task_id=cases["delivered_match"]["task_id"],
-                holder="dup-lease-done",
-                now=T_REPLAY_1,
-                lease_until=T_RESTART_LEASE,
-                allowed_statuses=("EXECUTING", "WAITING", "UNKNOWN"),
-            ) is None,
-            "DONE 通知任務不應再取得租約",
+            after_first_snapshot["keys"]["tenant_a"]["completion_evidence"][0][2:]
+            == [
+                cases["delivered_match"]["task_id"],
+                "NOTIFICATION_DELIVERY_CONFIRMATION",
+                ACCOUNT_A,
+                "MOCK",
+                cases["delivered_match"]["receipt_ids"]["primary"],
+            ],
+            "送達完成證據內容不符",
         )
-        for probe_name in ("delivered_match", "accepted_only", "wrong_source_account"):
-            case = cases[probe_name]
-            try:
-                with guard_conn.transaction():
-                    second_attempt = str(uuid4())
-                    execution_repository.record_attempt(
+        require(send_guard.write_count("restart_first_check") == 0, "首次重連查核發生合成通知送出")
+        require(send_guard.read_count("restart_first_check") == 0, "首次重連查核發生合成通知查詢")
+        first_elapsed_ms = round((time.perf_counter() - t1) * 1000.0, 3)
+
+        # Pass 2: 重新連線第一次重播 + 防重送寫入保護驗證
+        send_guard.set_phase("replay_1")
+        t2 = time.perf_counter()
+        replay_1_outcomes = _run_pass("replay_1", T_REPLAY_1)
+        _assert_scenario_outcomes(replay_1_outcomes, cases, is_first_pass=False)
+        for name in cases:
+            assert replay_1_outcomes[name]["replay"] == first_outcomes[name]["replay"]
+
+        with db.connect(target_app_dsn) as guard_conn, db.tenant_transaction(guard_conn, tenant_a):
+            for case in cases.values():
+                require(
+                    execution_repository.claim_new_task_for_dispatch(
                         guard_conn,
                         tenant_id=tenant_a,
-                        attempt_id=second_attempt,
                         task_id=case["task_id"],
-                        attempt_no=2,
-                        attempt_kind="DISPATCH",
-                        fence_token=1,
-                        request_hash=case["request_hash"],
-                        started_at=T_REPLAY_1,
-                    )
-                    try:
-                        append_notification_dispatch(
+                        holder="dup-claim-replay",
+                        now=T_REPLAY_1,
+                        lease_until=T_RESTART_LEASE,
+                    ) is None,
+                    "已派送還原任務不應被重新 claim",
+                )
+            require(
+                execution_repository.acquire_lease(
+                    guard_conn,
+                    tenant_id=tenant_a,
+                    task_id=cases["delivered_match"]["task_id"],
+                    holder="dup-lease-done",
+                    now=T_REPLAY_1,
+                    lease_until=T_RESTART_LEASE,
+                    allowed_statuses=("EXECUTING", "WAITING", "UNKNOWN"),
+                ) is None,
+                "DONE 通知任務不應再取得租約",
+            )
+            for probe_name in ("delivered_match", "accepted_only", "wrong_source_account"):
+                case = cases[probe_name]
+                try:
+                    with guard_conn.transaction():
+                        second_attempt = str(uuid4())
+                        execution_repository.record_attempt(
                             guard_conn,
                             tenant_id=tenant_a,
-                            notification_id=case["notification_id"],
-                            task_id=case["task_id"],
                             attempt_id=second_attempt,
+                            task_id=case["task_id"],
+                            attempt_no=2,
+                            attempt_kind="DISPATCH",
+                            fence_token=1,
+                            request_hash=case["request_hash"],
+                            started_at=T_REPLAY_1,
                         )
-                    except ValueError as exc:
-                        require("dispatch not allowed" in str(exc), f"非預期補送錯誤: {exc}")
-                        raise _RollbackProbe() from exc
-                    raise AssertionError(f"{probe_name} 不應允許新增派送")
-            except _RollbackProbe:
-                pass
+                        try:
+                            append_notification_dispatch(
+                                guard_conn,
+                                tenant_id=tenant_a,
+                                notification_id=case["notification_id"],
+                                task_id=case["task_id"],
+                                attempt_id=second_attempt,
+                            )
+                        except ValueError as exc:
+                            require("dispatch not allowed" in str(exc), f"非預期補送錯誤: {exc}")
+                            raise _RollbackProbe() from exc
+                        raise AssertionError(f"{probe_name} 不應允許新增派送")
+                except _RollbackProbe:
+                    pass
 
-    after_replay_1_snapshot = _snapshot_notification_state(target_app_cfg, tenants)
-    require(after_replay_1_snapshot == after_first_snapshot, "第一次重播不得新增任何派送或資料庫寫入")
-    replay_1_elapsed_ms = round((time.perf_counter() - t2) * 1000.0, 3)
+        after_replay_1_snapshot = _snapshot_notification_state(target_app_cfg, tenants)
+        replay_1_db_deltas = _snapshot_table_deltas(after_first_snapshot, after_replay_1_snapshot)
+        require(replay_1_db_deltas == 0, "第一次重播產生追蹤表筆數變化")
+        require(after_replay_1_snapshot == after_first_snapshot, "第一次重播不得新增任何派送或資料庫寫入")
+        require(send_guard.write_count("replay_1") == 0, "第一次重播發生合成通知送出")
+        require(send_guard.read_count("replay_1") == 0, "第一次重播發生合成通知查詢")
+        replay_1_elapsed_ms = round((time.perf_counter() - t2) * 1000.0, 3)
 
-    # Pass 3: 重新連線第二次重播
-    t3 = time.perf_counter()
-    replay_2_outcomes = _run_pass("replay_2", T_REPLAY_2)
-    _assert_scenario_outcomes(replay_2_outcomes, cases, is_first_pass=False)
-    for name in cases:
-        assert replay_2_outcomes[name]["replay"] == first_outcomes[name]["replay"]
-    after_replay_2_snapshot = _snapshot_notification_state(target_app_cfg, tenants)
-    require(after_replay_2_snapshot == after_first_snapshot, "第二次重播不得新增任何派送或資料庫寫入")
-    replay_2_elapsed_ms = round((time.perf_counter() - t3) * 1000.0, 3)
+        # Pass 3: 重新連線第二次重播
+        send_guard.set_phase("replay_2")
+        t3 = time.perf_counter()
+        replay_2_outcomes = _run_pass("replay_2", T_REPLAY_2)
+        _assert_scenario_outcomes(replay_2_outcomes, cases, is_first_pass=False)
+        for name in cases:
+            assert replay_2_outcomes[name]["replay"] == first_outcomes[name]["replay"]
+        after_replay_2_snapshot = _snapshot_notification_state(target_app_cfg, tenants)
+        replay_2_db_deltas = _snapshot_table_deltas(after_first_snapshot, after_replay_2_snapshot)
+        require(replay_2_db_deltas == 0, "第二次重播產生追蹤表筆數變化")
+        require(after_replay_2_snapshot == after_first_snapshot, "第二次重播不得新增任何派送或資料庫寫入")
+        require(send_guard.write_count("replay_2") == 0, "第二次重播發生合成通知送出")
+        require(send_guard.read_count("replay_2") == 0, "第二次重播發生合成通知查詢")
+        replay_2_elapsed_ms = round((time.perf_counter() - t3) * 1000.0, 3)
+
+        # 反例驗證：同一守衛必須攔截並計數一次刻意的合成通知送出（且不變更資料庫）。
+        send_guard.set_phase("counterexample_send")
+        try:
+            send_guard.notifier.send(
+                tenant_a,
+                cases["delivered_match"]["business_key"],
+                order_id=cases["delivered_match"]["notification_id"],
+                channel=ROUTE["channel_id"],
+                now=T_REPLAY_2,
+            )
+        except SyntheticNotificationBlockedError:
+            pass
+        else:
+            raise AssertionError("刻意合成通知送出反例未被守衛攔截")
+        require(send_guard.write_count("counterexample_send") == 1, "守衛應精確記錄 1 筆刻意合成送出反例")
+        require(send_guard.notifier.write_count == 0, "遭攔截的合成送出不得實際寫入模擬通道")
+        after_counterexample_snapshot = _snapshot_notification_state(target_app_cfg, tenants)
+        require(after_counterexample_snapshot == after_replay_2_snapshot, "刻意合成送出反例不應改動資料庫")
+
+        post_restore_synthetic_sends = (
+            send_guard.write_count("restart_first_check")
+            + send_guard.write_count("replay_1")
+            + send_guard.write_count("replay_2")
+        )
+        post_restore_synthetic_lookups = (
+            send_guard.read_count("restart_first_check")
+            + send_guard.read_count("replay_1")
+            + send_guard.read_count("replay_2")
+        )
+        require(post_restore_synthetic_sends == 0, "還原及重播期間發生合成通知送出")
+        require(post_restore_synthetic_lookups == 0, "還原及重播期間發生合成通知查詢")
+        counterexample_blocked_sends = send_guard.write_count("counterexample_send")
 
     # 驗證保留原 business operation key 與唯一 DISPATCH 嘗試，且租戶 B 完整不變
     require(
@@ -925,7 +1136,11 @@ def _verify_target_worker(cfg: dict[str, dict[str, str]], seed_report: dict[str,
         == seed_report["source_snapshot"]["keys"]["tenant_a"]["execution_attempt"],
         "重播後新增了未授權嘗試",
     )
-    require(not external_calls, "還原及重播期間發生外部寫入或模擬查詢")
+    post_replay_db_dispatches = _db_dispatch_counts(after_replay_2_snapshot)
+    require(
+        post_replay_db_dispatches == seed_report["pre_backup_db_dispatches"],
+        "重播後資料庫 DISPATCH 嘗試或 outbox 筆數與備份前不符",
+    )
 
     total_elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
     return {
@@ -942,10 +1157,16 @@ def _verify_target_worker(cfg: dict[str, dict[str, str]], seed_report: dict[str,
             "after_replay_1": after_replay_1_snapshot["counts"],
             "after_replay_2": after_replay_2_snapshot["counts"],
         },
+        "post_replay_db_dispatches": post_replay_db_dispatches,
         "write_counts": {
-            "post_restore_external_writes": len(external_calls),
-            "replay_1_db_deltas": 0,
-            "replay_2_db_deltas": 0,
+            "restart_first_check_synthetic_sends": send_guard.write_count("restart_first_check"),
+            "replay_1_synthetic_sends": send_guard.write_count("replay_1"),
+            "replay_2_synthetic_sends": send_guard.write_count("replay_2"),
+            "post_restore_synthetic_sends": post_restore_synthetic_sends,
+            "post_restore_synthetic_lookups": post_restore_synthetic_lookups,
+            "counterexample_blocked_synthetic_sends": counterexample_blocked_sends,
+            "replay_1_db_deltas": replay_1_db_deltas,
+            "replay_2_db_deltas": replay_2_db_deltas,
         },
         "business_keys_preserved": True,
         "scenario_outcomes": {
@@ -1108,6 +1329,128 @@ def test_worker_rejects_unsafe_env_and_enforces_offline_hook():
     assert "app-secret-value" not in proc.stderr
 
 
+def test_synthetic_notification_send_guard_detects_and_blocks_under_offline_hook():
+    probe = "\n".join(
+        [
+            "import sys",
+            f"sys.path.insert(0, {str(ROOT)!r})",
+            "from scripts.full_v1_recovery import offline",
+            "sys.addaudithook(offline)",
+            "from tests.db.full_v1_recovery.test_notification_receipt_restore import (",
+            "    ProviderCallRecorder,",
+            "    SyntheticNotificationBlockedError,",
+            "    SyntheticNotificationMock,",
+            "    T_DISPATCH,",
+            "    _SyntheticNotificationSendGuard,",
+            "    _assert_offline_hook_active,",
+            ")",
+            "_assert_offline_hook_active()",
+            "raw_recorder = ProviderCallRecorder()",
+            "raw_mock = SyntheticNotificationMock(raw_recorder)",
+            "raw_mock.send('t-a', 'notif:baseline', order_id='o-1', channel='SMS', now=T_DISPATCH)",
+            "assert raw_recorder.count(domain='notification', kind='WRITE') == 1",
+            "assert raw_mock.write_count == 1",
+            "with _SyntheticNotificationSendGuard() as guard:",
+            "    for phase in ('restart_first_check', 'replay_1', 'replay_2'):",
+            "        guard.set_phase(phase)",
+            "        assert guard.write_count(phase) == 0 and guard.read_count(phase) == 0",
+            "    guard.set_phase('counterexample_send')",
+            "    try:",
+            "        guard.notifier.send('t-a', 'notif:ce-1', order_id='o-1', channel='SMS', now=T_DISPATCH)",
+            "        raise AssertionError('guard.notifier.send was not blocked')",
+            "    except SyntheticNotificationBlockedError:",
+            "        pass",
+            "    other_recorder = ProviderCallRecorder()",
+            "    other_mock = SyntheticNotificationMock(other_recorder)",
+            "    try:",
+            "        other_mock.send('t-a', 'notif:ce-2', order_id='o-1', channel='SMS', now=T_DISPATCH)",
+            "        raise AssertionError('fresh SyntheticNotificationMock.send was not blocked')",
+            "    except SyntheticNotificationBlockedError:",
+            "        pass",
+            "    assert guard.write_count('counterexample_send') == 2",
+            "    assert guard.notifier.write_count == 0",
+            "    assert other_mock.write_count == 0",
+            "    assert other_recorder.count(domain='notification', kind='WRITE') == 1",
+            "    guard.set_phase('counterexample_lookup')",
+            "    try:",
+            "        guard.notifier.lookup_delivery('t-a', 'notif:ce-1')",
+            "        raise AssertionError('guard.notifier.lookup_delivery was not blocked')",
+            "    except SyntheticNotificationBlockedError:",
+            "        pass",
+            "    assert guard.read_count('counterexample_lookup') == 1",
+            "    for phase in ('restart_first_check', 'replay_1', 'replay_2'):",
+            "        assert guard.write_count(phase) == 0 and guard.read_count(phase) == 0",
+            "after_recorder = ProviderCallRecorder()",
+            "after_mock = SyntheticNotificationMock(after_recorder)",
+            "after_mock.send('t-a', 'notif:restored', order_id='o-2', channel='SMS', now=T_DISPATCH)",
+            "after_mock.lookup_delivery('t-a', 'notif:restored')",
+            "assert after_recorder.count(domain='notification', kind='WRITE') == 1",
+            "assert after_recorder.count(domain='notification', kind='READ') == 1",
+            "assert after_mock.write_count == 1",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_reconcile_guard_and_db_dispatch_count_helpers():
+    assert "forbidden_external_call" not in inspect.signature(_reconcile_restored_notification).parameters
+    deleted_args = [
+        instr.argval
+        for instr in dis.get_instructions(_reconcile_restored_notification)
+        if instr.opname == "DELETE_FAST"
+    ]
+    assert "forbidden_external_call" not in deleted_args
+
+    snapshot = {
+        "counts": {"tenant_a": {"execution_attempt": 3, "outbox_event": 4}, "tenant_b": {"execution_attempt": 1, "outbox_event": 2}},
+        "keys": {
+            "tenant_a": {
+                "execution_attempt": [
+                    ["a1", "t1", 1, "DISPATCH", "h1"],
+                    ["a2", "t1", 2, "RECONCILE", "h1"],
+                    ["a3", "t2", 1, "DISPATCH", "h2"],
+                ],
+                "outbox_event": [
+                    ["e1", "notification", "n1", 1, "RESULT", "v1"],
+                    ["e2", "notification", "n1", 2, "DISPATCH", "v1"],
+                    ["e3", "notification", "n2", 1, "RESULT", "v1"],
+                    ["e4", "other", "x1", 1, "DISPATCH", "v1"],
+                ],
+            },
+            "tenant_b": {
+                "execution_attempt": [["b1", "tb", 1, "DISPATCH", "hb"]],
+                "outbox_event": [
+                    ["eb1", "notification", "nb", 1, "RESULT", "v1"],
+                    ["eb2", "notification", "nb", 2, "DISPATCH", "v1"],
+                ],
+            },
+        },
+    }
+    assert _db_dispatch_counts(snapshot) == {
+        "per_tenant": {
+            "tenant_a": {"dispatch_attempts": 2, "dispatch_outbox_events": 1},
+            "tenant_b": {"dispatch_attempts": 1, "dispatch_outbox_events": 1},
+        },
+        "total_dispatch_attempts": 3,
+        "total_dispatch_outbox_events": 2,
+    }
+    assert _snapshot_table_deltas(snapshot, snapshot) == 0
+    changed = {
+        "counts": {
+            "tenant_a": {"execution_attempt": 4, "outbox_event": 3},
+            "tenant_b": {"execution_attempt": 1, "outbox_event": 2},
+        }
+    }
+    assert _snapshot_table_deltas(snapshot, changed) == 2
+
+
 def test_isolated_pg_restore_notification_receipt_source_and_zero_resend(recovery_sandbox, capsys):
     env, cfg, maint_cfg = recovery_sandbox
     source_admin_cfg = cfg["source_admin"]
@@ -1179,11 +1522,28 @@ def test_isolated_pg_restore_notification_receipt_source_and_zero_resend(recover
             restore_proc.stderr, (target_admin_cfg["password"], cfg["target_app"]["password"])
         )
 
+    expected_db_dispatches = {
+        "per_tenant": {
+            "tenant_a": {"dispatch_attempts": 10, "dispatch_outbox_events": 9},
+            "tenant_b": {"dispatch_attempts": 1, "dispatch_outbox_events": 1},
+        },
+        "total_dispatch_attempts": 11,
+        "total_dispatch_outbox_events": 10,
+    }
+    assert seed_report["pre_backup_synthetic_sends"] == 0
+    assert seed_report["pre_backup_db_dispatches"] == expected_db_dispatches
+
     verify_report = _launch_worker("verify_target", env, seed_report)
     assert seed_report["pid"] != verify_report["pid"]
     assert verify_report["business_keys_preserved"] is True
+    assert verify_report["post_replay_db_dispatches"] == seed_report["pre_backup_db_dispatches"]
     assert verify_report["write_counts"] == {
-        "post_restore_external_writes": 0,
+        "restart_first_check_synthetic_sends": 0,
+        "replay_1_synthetic_sends": 0,
+        "replay_2_synthetic_sends": 0,
+        "post_restore_synthetic_sends": 0,
+        "post_restore_synthetic_lookups": 0,
+        "counterexample_blocked_synthetic_sends": 1,
         "replay_1_db_deltas": 0,
         "replay_2_db_deltas": 0,
     }
@@ -1214,7 +1574,9 @@ def test_isolated_pg_restore_notification_receipt_source_and_zero_resend(recover
                     "restore": {"elapsed_ms": restore_ms},
                     "seed_elapsed_ms": seed_report["elapsed_ms"],
                     "verify_elapsed_ms": verify_report["elapsed_ms"],
-                    "pre_backup_writes": seed_report["pre_backup_writes"],
+                    "pre_backup_db_dispatches": seed_report["pre_backup_db_dispatches"],
+                    "pre_backup_synthetic_sends": seed_report["pre_backup_synthetic_sends"],
+                    "post_replay_db_dispatches": verify_report["post_replay_db_dispatches"],
                     "write_counts": verify_report["write_counts"],
                     "counts": verify_report["counts"],
                     "scenario_outcomes": verify_report["scenario_outcomes"],
