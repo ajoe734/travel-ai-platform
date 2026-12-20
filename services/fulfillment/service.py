@@ -126,7 +126,7 @@ def _add_seconds(timestamp: str, seconds: float) -> str:
     return (parse_timestamp(timestamp) + timedelta(seconds=seconds)).isoformat()
 
 
-def _notification_task(conn, tenant_id, work_id, order_id, channel):
+def _notification_task(conn, tenant_id, work_id, order_id, channel, *, allow_create=True):
     if not isinstance(order_id, (str, uuid.UUID)):
         raise ValueError("invalid notification order UUID")
     order = uuid.UUID(str(order_id))
@@ -156,6 +156,8 @@ def _notification_task(conn, tenant_id, work_id, order_id, channel):
         ) FOR UPDATE
     """, (tenant_id, channel, order.hex, suffix, suffix, suffix, f"notification.send:{order.hex}")).fetchall()
     if not matches:
+        if not allow_create:
+            raise WorkPhaseMismatchError("formal notification required")
         snapshot = {"order_id": str(order), "channel": channel}
         return execution_repository.create_execution_task(
             conn, tenant_id=tenant_id, task_id=_new_id(), work_id=work_id, kind="ACTION",
@@ -805,11 +807,19 @@ class FulfillmentService:
     ) -> dict[str, Any]:
         """據點任務只收識別。舊版未加入組織的合成測試保留原回放介面。"""
         if notification_id is None:
-            if self._delivery is not None or not conn.execute(
-                "SELECT 1 FROM tenant WHERE id=%s AND environment='TEST' AND organization_id IS NULL",
+            legacy_store = conn.execute(
+                "SELECT organization_id FROM tenant WHERE id=%s AND environment='TEST'",
                 (tenant_id,),
-            ).fetchone():
+            ).fetchone()
+            if self._delivery is not None or not legacy_store:
                 raise WorkPhaseMismatchError("formal notification required")
+            if legacy_store[0] is not None:
+                # 還原演練只讀回歷史 DONE。即使歷史明確失敗，也不開放舊渠道重送。
+                task = _notification_task(conn, tenant_id, work_id, legacy["order_id"], legacy["channel"],
+                                          allow_create=False)
+                if task["status"] != "DONE":
+                    raise TaskLeaseContendedError("historical notification requires reconciliation")
+                return task
             return self._legacy_test_notification(conn, tenant_id=tenant_id, work_id=work_id,
                                                   holder=holder, **legacy)
         if legacy or self._delivery is None:
@@ -821,12 +831,19 @@ class FulfillmentService:
             command = review(worker, **scope, dispatch=self._delivery, holder=holder)
         if "attempt_id" not in command:
             return command
+        transport = "PARSE_ERROR"
         try:
             receipt = self._delivery.send(tenant_id=tenant_id, **command)
-        except (TimeoutError, ConnectionError):
+        except (TimeoutError, ConnectionError) as exc:
+            transport = "TIMEOUT" if isinstance(exc, TimeoutError) else "CONNECTION_RESET"
             receipt = None
         with self._worker_transaction(tenant_id) as worker:
             if receipt is None:
+                execution_repository.append_observation(
+                    worker, tenant_id=tenant_id, attempt_id=command["attempt_id"], sequence=1,
+                    observed_at=worker.execute("SELECT clock_timestamp()").fetchone()[0],
+                    transport_result=transport, outcome="UNKNOWN",
+                )
                 return review(worker, **scope)
             return receive(worker, **scope, attempt_id=command["attempt_id"], **receipt)
 

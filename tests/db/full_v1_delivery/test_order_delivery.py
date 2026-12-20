@@ -48,3 +48,117 @@ def test_existing_required_condition_keeps_booking_verified(booking, fulfillment
     result = confirm(fulfillment, conn, tenant_a, task)
     assert result["work"]["status"] == "VERIFYING"
     assert result["task"]["status"] == "DONE"
+
+
+from dataclasses import replace
+from datetime import datetime
+from unittest.mock import Mock
+
+from db.repository import work_repository
+from services.delivery.orders import Notice, plan_order, CONTRACT
+from services.delivery.service import notification_center, receive
+from services.fulfillment.service import FulfillmentService
+from tests.db.full_v1_execution._helpers import make_mock_connector
+from test_policy_events import write
+
+
+@pytest.fixture
+def delivery(booking, store, tenant_a, conn, fulfillment, app_database_url):
+    accepted, task = booking
+    actor = store["actor"]
+    work = accepted["work"]
+    source = dict(connector_account_id=store["account_id"], environment="MOCK", producer="notify-channel")
+    with db.tenant_transaction(conn, tenant_a):
+        mock = make_mock_connector(tenant_a, store["account_id"], "2025-01-01T00:00:00Z",
+                                   contract_version=CONTRACT)
+        descriptor = replace(mock.describe_capability("publication.update"), capability_key="notification.send")
+        full_v1.record_capability(conn, tenant_id=tenant_a, descriptor=descriptor, contract_version=CONTRACT)
+        for kind in ("ACTIVE", "GRANTED"):
+            write(conn, tenant_a, kind, subject_id=work["principal"]["actor_id"], **source)
+    adapter = Mock()
+    adapter.authorize.return_value = True
+    voucher = Notice("VOUCHER", "contact", **source, voucher_ref="ticket@7", required=True)
+    reminder = Notice("PRE_TRIP", "contact", **source, due_at=datetime.fromisoformat("2090-01-01T06:00+08:00"),
+                      time_zone="Asia/Taipei")
+    adapter.plan.return_value = [voucher, reminder, Notice("CONFIRMATION", "contact", **source)]
+    fulfillment._delivery = adapter
+    fulfillment._worker_actor_id = actor
+    fulfillment._worker_connection_factory = lambda: db.connect(app_database_url)
+    result = confirm(fulfillment, conn, tenant_a, task)
+    assert result["work"]["status"] == "VERIFYING"
+    scope = dict(tenant_id=tenant_a, work_id=work["id"])
+    with db.tenant_transaction(conn, tenant_a):
+        notes = {n["slot"]: n["notification_id"] for n in notification_center(conn, **scope)}
+    return scope, notes, adapter, source
+
+
+def test_only_resend_original_then_late_delivery(delivery, conn, fulfillment, app_database_url, store):
+    scope, notes, adapter, source = delivery
+    args = dict(scope, notification_id=notes["VOUCHER"])
+    adapter.send.side_effect = [dict(source=source, source_event_id="f", kind="FAILED"),
+                                dict(source=source, source_event_id="a", kind="ACCEPTED")]
+    assert fulfillment.send_notification(**args)["status"] == "FAILED"
+    fresh = FulfillmentService(fulfillment._connector, delivery=adapter, worker_actor_id=store["actor"],
+                               worker_connection_factory=lambda: db.connect(app_database_url))
+    assert fresh.send_notification(**args)["status"] == "ACCEPTED"
+    assert fresh.send_notification(**args)["next_action"] == "WAIT"
+    first, second = [c.kwargs for c in adapter.send.call_args_list]
+    assert first["business_key"] == second["business_key"]
+    assert first["snapshot"] == second["snapshot"] and first["snapshot"]["voucher_ref"] == "ticket@7"
+    assert first["attempt_id"] != second["attempt_id"]
+    with db.tenant_transaction(conn, scope["tenant_id"]):
+        def receipt(kind):
+            return receive(conn, **args, attempt_id=first["attempt_id"], source=source,
+                           source_event_id=kind, kind=kind)
+
+        assert receipt("READ")["read"]
+        assert work_repository.get_work(conn, **scope)["status"] == "VERIFYING"
+        for kind in ("DELIVERED", "DELIVERED", "UNKNOWN"):
+            assert receipt(kind)["status"] == "DELIVERED"
+        work = work_repository.get_work(conn, **scope)
+        assert work["status"] == "COMPLETED" and len(work["completion_record"]["evidence_refs"]) == 2
+        assert len(work_repository.list_completion_evidence(conn, **scope)) == 2
+        assert conn.execute("""SELECT count(*) FROM execution_attempt a JOIN execution_task t
+            ON (t.tenant_id,t.id)=(a.tenant_id,a.task_id) WHERE t.work_id=%s AND t.operation='booking.create'""",
+            (scope["work_id"],)).fetchone() == (1,)
+    assert fresh.send_notification(**args)["next_action"] == "NONE"
+    assert adapter.send.call_count == 2
+
+
+def test_unknown_and_wrong_source_never_resend(delivery, conn, fulfillment):
+    scope, notes, adapter, source = delivery
+    args = dict(scope, notification_id=notes["CONFIRMATION"])
+    adapter.send.side_effect = TimeoutError()
+    assert fulfillment.send_notification(**args)["status"] == "UNKNOWN"
+    with db.tenant_transaction(conn, scope["tenant_id"]):
+        state = receive(conn, **args, attempt_id=adapter.send.call_args.kwargs["attempt_id"],
+                        source=dict(source, producer="other"), source_event_id="x", kind="DELIVERED")
+        assert state["unlinked"] and state["status"] == "UNKNOWN"
+    assert fulfillment.send_notification(**args)["next_action"] == "RECONCILE"
+    adapter.send.assert_called_once()
+
+
+def test_schedule_and_channel(delivery, booking, conn, fulfillment):
+    scope, notes, adapter, source = delivery
+    tenant = scope["tenant_id"]
+    accepted, _ = booking
+    order = accepted["order"]["id"]
+    args = dict(scope, order_id=order)
+    assert fulfillment.send_notification(**scope, notification_id=notes["PRE_TRIP"])["next_action"] == "SCHEDULED"
+    with db.tenant_transaction(conn, tenant):
+        assert plan_order(conn, **args, notices=adapter.plan.return_value) == notes
+        conn.execute("UPDATE order_record SET revision=2 WHERE id=%s", (order,))
+        reminder = replace(adapter.plan.return_value[1], due_at=datetime.fromisoformat("2020-01-02T06:00+08:00"))
+        changed = plan_order(conn, **args, notices=[reminder, Notice("CHANGE", "contact", **source)])
+        assert changed["PRE_TRIP"] != notes["PRE_TRIP"]
+        write(conn, tenant, "INVALID", revision=2, subject_id=accepted["work"]["principal"]["actor_id"], **source)
+    def action(note):
+        return fulfillment.send_notification(**scope, notification_id=note)["next_action"]
+    assert action(notes["PRE_TRIP"]) == "SUPERSEDED"
+    assert action(changed["PRE_TRIP"]) == "REVIEW_ALTERNATIVE"
+    with db.tenant_transaction(conn, tenant):
+        assert work_repository.list_escalations_for_work(conn, **scope)
+        conn.execute("UPDATE order_record SET revision=3,status='CANCELLED' WHERE id=%s", (order,))
+        plan_order(conn, **args, notices=[Notice("CANCELLATION", "contact", **source)])
+    assert action(changed["PRE_TRIP"]) == "SUPERSEDED"
+    adapter.send.assert_not_called()

@@ -75,6 +75,7 @@ def plan_order(conn, *, tenant_id, work_id, order_id, notices):
     subject = work["principal"]
     if subject.get("actor_kind") != "CUSTOMER":
         raise ValueError("missing customer binding")
+    notices = tuple(notices)
     scheduled = {}
     for item in notices:
         slot = item.slot
@@ -123,6 +124,12 @@ def plan_order(conn, *, tenant_id, work_id, order_id, notices):
         scope = dict(transaction_id=order_id, purpose=slot)
         events = _history(conn, tenant_id, STREAM, scope, [])
         old = current_reminder(events, tenant_id=tenant_id, **scope)
+        if old and old.revision < revision:
+            previous = tasks.get_execution_task_by_business_key(
+                conn, tenant_id=tenant_id, operation=NOTIFICATION_OPERATION,
+                business_key=f"{NOTIFICATION_OPERATION}:{old.notification_id}")
+            if previous and previous["work_id"] == work_id and previous["postcondition_version"] == CONTRACT:
+                tasks.cancel_unsent_task(conn, tenant_id=tenant_id, task_id=previous["id"])
         if slot in scheduled:
             kind = next((e["event_type"] for e in events if e["resource_revision"] == revision),
                         "RESCHEDULED" if events else "SCHEDULED")

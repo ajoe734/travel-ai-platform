@@ -51,6 +51,8 @@ def _action(conn, task, work, order, replay, now):
     snapshot = task["request_snapshot"]
     if state.status in ("DELIVERED", "UNKNOWN", "ACCEPTED"):
         return state.next_action
+    if task["status"] == "CANCELLED":
+        return "REVIEW_ALTERNATIVE" if state.required else "SUPERSEDED"
     if replay.unlinked or replay.quarantined:
         return "RECONCILE"
     if (not eligible(order, snapshot["slot"]) or snapshot["order_revision"] != order["revision"]
@@ -139,7 +141,7 @@ def _sync(conn, task, work, condition, replay, now):
         _finish_booking(conn, work, now.isoformat())
 
 
-def review(conn, *, tenant_id, work_id, notification_id, dispatch=None, holder="notification-worker"):
+def review(conn, *, tenant_id, work_id, notification_id, dispatch=None, holder="notification-worker", read_only=False):
     """重播並接續責任。只有明確的 worker 派送命令可保留一次新的外部操作。"""
     task, work, order, condition = _load(conn, tenant_id, work_id, notification_id)
     scope = dict(tenant_id=tenant_id, notification_id=notification_id)
@@ -148,14 +150,16 @@ def review(conn, *, tenant_id, work_id, notification_id, dispatch=None, holder="
     action = _action(conn, task, work, order, replay, now)
     if condition[0] == "DELIVERED" and replay.state.status != "DELIVERED":
         action = "RECONCILE"
-    _sync(conn, task, work, condition, replay, now)
-    if dispatch is not None and action in ("SEND", "RESEND_NOTIFICATION"):
+    if not read_only:
+        _sync(conn, task, work, condition, replay, now)
+    if not read_only and dispatch is not None and action in ("SEND", "RESEND_NOTIFICATION"):
         task = tasks.get_execution_task(conn, tenant_id=tenant_id, task_id=task["id"])
         if dispatch.authorize(conn, tenant_id=tenant_id, work=work, task=task, now=now) is not True:
             action = "REVIEW_ALTERNATIVE"
         else:
             return _reserve(conn, task, now, holder)
-    _follow_up(conn, task, action, now)
+    if not read_only:
+        _follow_up(conn, task, action, now)
     return dict(notification_id=notification_id, status=replay.state.status, next_action=action,
                 read=replay.state.read, attempts=dict(replay.state.attempts), receipts=dict(replay.state.receipts),
                 unlinked=replay.unlinked, quarantined=replay.quarantined, slot=task["request_snapshot"]["slot"],
@@ -203,4 +207,4 @@ def notification_center(conn, *, tenant_id, work_id):
         WHERE n.tenant_id=%s AND n.work_id=%s AND t.operation=%s AND t.postcondition_version=%s
         ORDER BY t.created_at,n.id
     """, (tenant_id, work_id, NOTIFICATION_OPERATION, CONTRACT)).fetchall()
-    return [review(conn, tenant_id=tenant_id, work_id=work_id, notification_id=str(row[0])) for row in rows]
+    return [review(conn, tenant_id=tenant_id, work_id=work_id, notification_id=str(row[0]), read_only=True) for row in rows]
