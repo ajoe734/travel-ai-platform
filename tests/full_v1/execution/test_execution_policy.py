@@ -791,3 +791,159 @@ def test_extract_task_correlation_context_anchors_dispatch_started_token_before_
     assert partner_ctx["external_reference"] == "ref-partner"
     assert "tok-partner" not in partner_ctx["other_task_reconciliation_tokens"]
     assert "tok-web" in partner_ctx["other_task_reconciliation_tokens"]
+
+
+def test_extract_task_correlation_context_authoritative_repair_releases_legacy_polluted_token():
+    """P1-A 回歸：舊版無 dispatch_started token 之污染 waiting_external 不得阻止權威修復與兄弟歸屬。"""
+    legacy_events = [
+        {
+            "event_type": "execution.dispatch_started",
+            "payload": {"task_id": "t-web", "business_key": "pub:web"},
+        },
+        {
+            "event_type": "execution.waiting_external",
+            "payload": {
+                "task_id": "t-web",
+                "external_reference": "ref-web",
+                "reconciliation_token": "tok-partner",
+                "waiting_on": "WAITING_CHANNEL_REVIEW",
+            },
+        },
+        {
+            "event_type": "execution.verified",
+            "payload": {
+                "task_id": "t-web",
+                "external_reference": "ref-web",
+                "reconciliation_token": "tok-web",
+            },
+        },
+        {
+            "event_type": "execution.dispatch_started",
+            "payload": {
+                "task_id": "t-partner",
+                "business_key": "pub:partner",
+                "reconciliation_token": "tok-partner",
+            },
+        },
+    ]
+
+    web_ctx = policy.extract_task_correlation_context(target_task_id="t-web", events=legacy_events)
+    assert web_ctx["reconciliation_token"] == "tok-web"
+    assert web_ctx["reconciliation_token_verified"] is True
+    assert web_ctx["external_reference"] == "ref-web"
+    assert web_ctx["external_reference_verified"] is True
+    assert "tok-partner" in web_ctx["other_task_reconciliation_tokens"]
+
+    partner_ctx = policy.extract_task_correlation_context(target_task_id="t-partner", events=legacy_events)
+    assert partner_ctx["reconciliation_token"] == "tok-partner"
+    assert partner_ctx["reconciliation_token_verified"] is True
+    assert "tok-partner" not in partner_ctx["other_task_reconciliation_tokens"]
+    assert "tok-web" in partner_ctx["other_task_reconciliation_tokens"]
+
+    # Forged later correlation_verified / waiting_external cannot hijack an existing dispatch_started anchor.
+    hijack_events = legacy_events + [
+        {
+            "event_type": "execution.correlation_verified",
+            "payload": {
+                "task_id": "t-web",
+                "reconciliation_token": "tok-partner",
+                "external_reference": "ref-forged",
+            },
+        },
+        {
+            "event_type": "execution.waiting_external",
+            "payload": {
+                "task_id": "t-partner",
+                "reconciliation_token": "tok-web",
+                "external_reference": "ref-web",
+                "ref_verified": True,
+                "reconciliation_token_verified": True,
+            },
+        },
+    ]
+    web_after = policy.extract_task_correlation_context(target_task_id="t-web", events=hijack_events)
+    assert web_after["reconciliation_token"] == "tok-web"
+    assert web_after["external_reference"] == "ref-web"
+    partner_after = policy.extract_task_correlation_context(target_task_id="t-partner", events=hijack_events)
+    assert partner_after["reconciliation_token"] == "tok-partner"
+    assert partner_after["external_reference"] is None
+
+
+def test_extract_task_correlation_context_distinguishes_initial_clue_and_superseded_ref():
+    """P1-B 回歸：區分初次線索與已核實歸屬，superseded_external_reference 排除舊觀察且保留合法映射。"""
+    initial_events = [
+        {
+            "event_type": "execution.dispatch_started",
+            "payload": {"task_id": "t-partner", "reconciliation_token": "tok-partner"},
+        },
+        {
+            "event_type": "execution.result_unknown",
+            "payload": {"task_id": "t-partner", "reconciliation_token": "tok-partner"},
+        },
+        {
+            "event_type": "execution.dispatch_started",
+            "payload": {"task_id": "t-web", "reconciliation_token": "tok-web"},
+        },
+        {
+            "event_type": "execution.waiting_external",
+            "payload": {
+                "task_id": "t-web",
+                "external_reference": "ref-partner",
+                "reconciliation_token": "tok-web",
+                "ref_verified": False,
+            },
+        },
+    ]
+    obs_refs = {"t-web": ["ref-partner"]}
+    w_init = policy.extract_task_correlation_context(
+        target_task_id="t-web", events=initial_events, trusted_obs_refs=obs_refs
+    )
+    assert w_init["external_reference"] == "ref-partner"
+    assert w_init["external_reference_verified"] is False
+    assert w_init["external_ref_owners"]["ref-partner"] == "t-web"
+    assert w_init["verified_external_ref_tasks"] == ()
+
+    repaired_events = initial_events + [
+        {
+            "event_type": "execution.correlation_verified",
+            "payload": {
+                "task_id": "t-web",
+                "reconciliation_token": "tok-web",
+                "external_reference": "ref-web",
+                "superseded_external_reference": "ref-partner",
+            },
+        },
+        {
+            "event_type": "execution.correlation_verified",
+            "payload": {
+                "task_id": "t-partner",
+                "reconciliation_token": "tok-partner",
+                "external_reference": "ref-partner",
+            },
+        },
+        {
+            "event_type": "execution.verified",
+            "payload": {
+                "task_id": "t-web",
+                "external_reference": "listing-web-99",
+                "submission_ref": "ref-web",
+                "reconciliation_token": "tok-web",
+            },
+        },
+    ]
+    w_rep = policy.extract_task_correlation_context(
+        target_task_id="t-web", events=repaired_events, trusted_obs_refs=obs_refs
+    )
+    assert w_rep["external_reference"] == "ref-web"
+    assert w_rep["external_reference_verified"] is True
+    assert "ref-partner" in w_rep["other_task_external_refs"]
+    assert "listing-web-99" in w_rep["allowed_mapped_external_refs"]
+
+    p_rep = policy.extract_task_correlation_context(
+        target_task_id="t-partner", events=repaired_events, trusted_obs_refs=obs_refs
+    )
+    assert p_rep["external_reference"] == "ref-partner"
+    assert p_rep["external_reference_verified"] is True
+    assert "ref-partner" not in p_rep["other_task_external_refs"]
+    assert "ref-web" in p_rep["other_task_external_refs"]
+    assert "listing-web-99" in p_rep["other_task_external_refs"]

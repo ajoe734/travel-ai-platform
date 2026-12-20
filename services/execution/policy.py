@@ -31,6 +31,7 @@ _INVALID_ID_LITERALS = frozenset(
 )
 TRUSTED_CORRELATION_EVENTS = frozenset({
     "execution.dispatch_started",
+    "execution.correlation_verified",
     "execution.waiting_external",
     "execution.result_unknown",
     "execution.verified",
@@ -52,17 +53,25 @@ def extract_task_correlation_context(
 ) -> dict[str, Any]:
     """Derive a task's correlation anchors from trusted events, observations, and evidence.
 
-    Walks events chronologically, establishes the first trusted ``external_reference`` and
-    ``reconciliation_token`` anchor per task, and skips any subsequent event whose token or
-    external reference conflicts with an established anchor or another task's ownership.
-    Polluted tokens/refs from skipped events are never added to sibling ``other_task_*`` sets,
-    so a legacy polluted event on task A can never poison task B either.
+    Runs two chronological passes:
+    1. Establish authoritative anchors first from ``execution.dispatch_started`` (token),
+       ``execution.correlation_verified`` (repaired token/ref and superseded refs),
+       ``execution.verified`` (verified ref/submission_ref/token), and verified
+       ``execution.waiting_external`` flags (``ref_verified`` / ``reconciliation_token_verified``).
+       First non-conflicting authoritative owner wins, so legacy polluted or later forged
+       events can never hijack an authoritative anchor.
+    2. Replay all trusted events chronologically for fallback anchors (for legacy records),
+       waiting/bound context, and ``allowed_mapped_external_refs``. Conflicting or superseded
+       refs/tokens are skipped and never poison sibling ``other_task_*`` sets.
     """
+    events_list = list(events)
     target_tid = str(target_task_id)
     anchor_ref_by_task: dict[str, str] = {}
     anchor_token_by_task: dict[str, str] = {}
     ref_owner: dict[str, str] = {}
     token_owner: dict[str, str] = {}
+    verified_ref_tasks: set[str] = set()
+    verified_token_tasks: set[str] = set()
     polluted_refs_by_task: dict[str, set[str]] = {}
     other_refs: set[str] = set()
     other_tokens: set[str] = set()
@@ -70,7 +79,102 @@ def extract_task_correlation_context(
     waiting_on: Any = None
     bound_fields: dict[str, Any] = {}
 
-    for ev in events:
+    # Pass 1: authoritative anchors only.
+    for ev in events_list:
+        ev_type = ev.get("event_type")
+        p = ev.get("payload") or {}
+        ev_tid = str(p.get("task_id") or "")
+        if not ev_tid:
+            continue
+        if ev_type == "execution.dispatch_started":
+            clean_tok = _strict_str(p.get("reconciliation_token"))
+            if (
+                clean_tok is not None
+                and ev_tid not in anchor_token_by_task
+                and (clean_tok not in token_owner or token_owner[clean_tok] == ev_tid)
+            ):
+                anchor_token_by_task[ev_tid] = clean_tok
+                token_owner[clean_tok] = ev_tid
+                verified_token_tasks.add(ev_tid)
+        elif ev_type == "execution.correlation_verified":
+            clean_tok = _strict_str(p.get("reconciliation_token"))
+            clean_ref = validate_external_id(p.get("external_reference"))
+            sup_ref = validate_external_id(p.get("superseded_external_reference"))
+            tok_conflict = clean_tok is not None and (
+                (ev_tid in anchor_token_by_task and anchor_token_by_task[ev_tid] != clean_tok)
+                or (clean_tok in token_owner and token_owner[clean_tok] != ev_tid)
+            )
+            ref_conflict = clean_ref is not None and (
+                (ev_tid in anchor_ref_by_task and anchor_ref_by_task[ev_tid] != clean_ref)
+                or (clean_ref in ref_owner and ref_owner[clean_ref] != ev_tid)
+            )
+            if tok_conflict or ref_conflict:
+                continue
+            if clean_tok is not None and ev_tid not in anchor_token_by_task:
+                anchor_token_by_task[ev_tid] = clean_tok
+                token_owner[clean_tok] = ev_tid
+                verified_token_tasks.add(ev_tid)
+            if clean_ref is not None and ev_tid not in anchor_ref_by_task:
+                anchor_ref_by_task[ev_tid] = clean_ref
+                ref_owner[clean_ref] = ev_tid
+                verified_ref_tasks.add(ev_tid)
+            if sup_ref is not None and sup_ref != anchor_ref_by_task.get(ev_tid):
+                polluted_refs_by_task.setdefault(ev_tid, set()).add(sup_ref)
+        elif ev_type == "execution.verified":
+            clean_tok = _strict_str(p.get("reconciliation_token"))
+            clean_ref = validate_external_id(p.get("external_reference"))
+            sub_ref = validate_external_id(p.get("submission_ref"))
+            anchor_candidate = sub_ref if sub_ref is not None else clean_ref
+            tok_conflict = clean_tok is not None and (
+                (ev_tid in anchor_token_by_task and anchor_token_by_task[ev_tid] != clean_tok)
+                or (clean_tok in token_owner and token_owner[clean_tok] != ev_tid)
+            )
+            ref_conflict = False
+            if anchor_candidate is not None and (
+                (ev_tid in anchor_ref_by_task and anchor_ref_by_task[ev_tid] != anchor_candidate)
+                or (anchor_candidate in ref_owner and ref_owner[anchor_candidate] != ev_tid)
+            ):
+                ref_conflict = True
+            if clean_ref is not None and clean_ref in ref_owner and ref_owner[clean_ref] != ev_tid:
+                ref_conflict = True
+            if tok_conflict or ref_conflict:
+                continue
+            if clean_tok is not None and ev_tid not in anchor_token_by_task:
+                anchor_token_by_task[ev_tid] = clean_tok
+                token_owner[clean_tok] = ev_tid
+                verified_token_tasks.add(ev_tid)
+            if anchor_candidate is not None and ev_tid not in anchor_ref_by_task:
+                anchor_ref_by_task[ev_tid] = anchor_candidate
+                ref_owner[anchor_candidate] = ev_tid
+                verified_ref_tasks.add(ev_tid)
+            if clean_ref is not None and clean_ref not in ref_owner:
+                ref_owner[clean_ref] = ev_tid
+        elif ev_type == "execution.waiting_external" and (
+            p.get("ref_verified") is True or p.get("reconciliation_token_verified") is True
+        ):
+            clean_tok = _strict_str(p.get("reconciliation_token"))
+            clean_ref = validate_external_id(p.get("external_reference"))
+            tok_conflict = clean_tok is not None and (
+                (ev_tid in anchor_token_by_task and anchor_token_by_task[ev_tid] != clean_tok)
+                or (clean_tok in token_owner and token_owner[clean_tok] != ev_tid)
+            )
+            ref_conflict = clean_ref is not None and (
+                (ev_tid in anchor_ref_by_task and anchor_ref_by_task[ev_tid] != clean_ref)
+                or (clean_ref in ref_owner and ref_owner[clean_ref] != ev_tid)
+            )
+            if tok_conflict or ref_conflict:
+                continue
+            if p.get("reconciliation_token_verified") is True and clean_tok is not None and ev_tid not in anchor_token_by_task:
+                anchor_token_by_task[ev_tid] = clean_tok
+                token_owner[clean_tok] = ev_tid
+                verified_token_tasks.add(ev_tid)
+            if p.get("ref_verified") is True and clean_ref is not None and ev_tid not in anchor_ref_by_task:
+                anchor_ref_by_task[ev_tid] = clean_ref
+                ref_owner[clean_ref] = ev_tid
+                verified_ref_tasks.add(ev_tid)
+
+    # Pass 2: chronological replay for fallback anchors, bound context, and mapped refs.
+    for ev in events_list:
         ev_type = ev.get("event_type")
         p = ev.get("payload") or {}
         ev_tid = str(p.get("task_id") or "")
@@ -174,6 +278,10 @@ def extract_task_correlation_context(
         "other_task_external_refs": tuple(sorted(other_refs)),
         "other_task_reconciliation_tokens": tuple(sorted(other_tokens)),
         "allowed_mapped_external_refs": tuple(sorted(allowed_mapped)),
+        "external_reference_verified": target_tid in verified_ref_tasks,
+        "reconciliation_token_verified": target_tid in verified_token_tasks,
+        "external_ref_owners": dict(ref_owner),
+        "verified_external_ref_tasks": tuple(sorted(verified_ref_tasks)),
     }
     if waiting_on is not None:
         result["waiting_on"] = waiting_on

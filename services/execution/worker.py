@@ -816,8 +816,268 @@ class ExecutionWorker:
             connector=selected_connector,
             bound_info=bound_info,
             request_reconciliation_token=dispatch_reconcile_token,
+            attempt_kind="DISPATCH",
         )
         return {**res, "action": "DISPATCH"}
+
+    def _extract_verified_probe_ref(
+        self, task: dict[str, Any], result: OperationResult, expected_token: str
+    ) -> str | None:
+        if not isinstance(result, (Pending, Succeeded)):
+            return None
+        clean_ext = policy.validate_external_id(result.external_reference)
+        if clean_ext is None:
+            return None
+        if isinstance(result, Pending):
+            if policy._strict_str(result.reconciliation_token) != expected_token:
+                return None
+            return clean_ext
+        if result.data is not None and not isinstance(result.data, dict):
+            return None
+        data = result.data if isinstance(result.data, dict) else {}
+        if str(task.get("operation") or "").startswith("publication."):
+            ch_reasons = policy._verify_channel_binding(
+                postcondition=task.get("postcondition") or {},
+                snapshot=task.get("request_snapshot") or {},
+                channel=None,
+                payload=data,
+                require_channel=True,
+            )
+            if ch_reasons:
+                return None
+        if "reconciliation_token" in data and data.get("reconciliation_token") is not None:
+            if policy._strict_str(data.get("reconciliation_token")) != expected_token:
+                return None
+        if "business_key" in data and data.get("business_key") is not None:
+            if policy._strict_str(data.get("business_key")) != policy._strict_str(task.get("business_key")):
+                return None
+        return clean_ext
+
+    def _resolve_unverified_ref_conflict(
+        self,
+        *,
+        tenant_id: str,
+        work_id: str,
+        task: dict[str, Any],
+        result: OperationResult,
+        expected_token: str,
+        bound_info: dict[str, Any],
+        recon_ctx: dict[str, Any],
+        now: str,
+    ) -> list[dict[str, Any]]:
+        """Read-only bound-source conflict check when an unverified initial external_ref conflicts.
+
+        Only runs outside DB transactions on reconcile when the target's response is internally
+        consistent with its own task/token/channel. Never writes or resends to any provider, and
+        fails closed (returns []) unless a sibling's bound source positively proves ownership.
+        """
+        if not isinstance(result, (Pending, Succeeded)):
+            return []
+        clean_ext = policy.validate_external_id(result.external_reference)
+        if clean_ext is None:
+            return []
+        target_tid = str(task["id"])
+        persisted_ext_ref = policy.validate_external_id(recon_ctx.get("external_reference"))
+        if isinstance(result, Pending):
+            if policy._strict_str(result.reconciliation_token) != expected_token:
+                return []
+        elif isinstance(result, Succeeded):
+            if result.data is not None and not isinstance(result.data, dict):
+                return []
+            data = result.data if isinstance(result.data, dict) else {}
+            if str(task.get("operation") or "").startswith("publication."):
+                ch_reasons = policy._verify_channel_binding(
+                    postcondition=task.get("postcondition") or {},
+                    snapshot=task.get("request_snapshot") or {},
+                    channel=None,
+                    payload=data,
+                    require_channel=True,
+                )
+                if ch_reasons:
+                    return []
+            if "reconciliation_token" in data and data.get("reconciliation_token") is not None:
+                if policy._strict_str(data.get("reconciliation_token")) != expected_token:
+                    return []
+            if "business_key" in data and data.get("business_key") is not None:
+                if policy._strict_str(data.get("business_key")) != policy._strict_str(task.get("business_key")):
+                    return []
+            if persisted_ext_ref is not None:
+                for sub_key in ("submission_ref", "operation_ref", "dispatch_ref"):
+                    if policy.validate_external_id(data.get(sub_key)) == persisted_ext_ref:
+                        return []
+
+        target_ref_verified = bool(recon_ctx.get("external_reference_verified"))
+        other_refs = {
+            r for r in (policy.validate_external_id(x) for x in (recon_ctx.get("other_task_external_refs") or ()))
+            if r is not None
+        }
+        ref_owners = dict(recon_ctx.get("external_ref_owners") or {})
+        verified_ref_tasks = {str(t) for t in (recon_ctx.get("verified_external_ref_tasks") or ())}
+
+        case_self = persisted_ext_ref is not None and clean_ext != persisted_ext_ref and not target_ref_verified
+        owner_tid = str(ref_owners.get(clean_ext)) if ref_owners.get(clean_ext) is not None else None
+        case_cross = (
+            clean_ext in other_refs
+            and owner_tid is not None
+            and owner_tid != target_tid
+            and owner_tid not in verified_ref_tasks
+            and (persisted_ext_ref is None or persisted_ext_ref == clean_ext or not target_ref_verified)
+        )
+        if not case_self and not case_cross:
+            return []
+
+        # Short read-only DB transaction to gather candidate siblings and their binding contexts.
+        candidates: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+        with self._storage.short_tx(tenant_id) as conn:
+            siblings = self._storage.list_tasks_for_work(conn, tenant_id=tenant_id, work_id=work_id)
+            for sib in siblings:
+                if sib.get("kind") != "ACTION":
+                    continue
+                sib_tid = str(sib["id"])
+                if sib_tid == target_tid or sib.get("status") not in policy.SENT_OPEN:
+                    continue
+                if case_cross and not case_self:
+                    if sib_tid != owner_tid:
+                        continue
+                elif sib_tid != owner_tid and sib_tid in verified_ref_tasks:
+                    continue
+                sib_binding_ctx = self._storage.get_task_binding_context(conn, tenant_id=tenant_id, task_id=sib_tid)
+                sib_ctx = self._storage.get_reconciliation_context(
+                    conn, tenant_id=tenant_id, work_id=work_id, task_id=sib_tid
+                )
+                candidates.append((sib, sib_binding_ctx, sib_ctx))
+
+        # Outside DB TX: read-only reconcile probe per candidate sibling using its bound connector.
+        for sib, sib_binding_ctx, sib_ctx in candidates:
+            sib_tid = str(sib["id"])
+            sib_conn = self._resolve_connector(tenant_id, sib)
+            sib_bind_reasons, sib_binfo = _validate_connector_binding(
+                sib_conn,
+                tenant_id=tenant_id,
+                task=sib,
+                binding_ctx=sib_binding_ctx,
+                reconcile_ctx=sib_ctx,
+            )
+            if sib_bind_reasons:
+                continue
+            sib_token = self._default_reconcile_token(tenant_id, sib, connector=sib_conn)
+            try:
+                sib_res = self._call_reconcile(tenant_id, sib, sib_token, now, connector=sib_conn)
+            except Exception:
+                continue
+            sib_ext = self._extract_verified_probe_ref(sib, sib_res, sib_token)
+            if sib_ext is None:
+                continue
+
+            if case_cross and sib_tid == owner_tid:
+                if (
+                    sib_ext != clean_ext
+                    and ref_owners.get(sib_ext) in (None, owner_tid)
+                    and (
+                        not case_self
+                        or persisted_ext_ref is None
+                        or sib_ext == persisted_ext_ref
+                        or persisted_ext_ref == clean_ext
+                    )
+                ):
+                    return [
+                        {
+                            "task_id": owner_tid,
+                            "external_reference": sib_ext,
+                            "reconciliation_token": sib_token,
+                            "superseded_external_reference": clean_ext,
+                            "bound_info": sib_binfo,
+                        },
+                        {
+                            "task_id": target_tid,
+                            "external_reference": clean_ext,
+                            "reconciliation_token": expected_token,
+                            "superseded_external_reference": (
+                                persisted_ext_ref if (persisted_ext_ref and persisted_ext_ref != clean_ext) else None
+                            ),
+                            "bound_info": bound_info,
+                        },
+                    ]
+            if case_self and persisted_ext_ref is not None and sib_ext == persisted_ext_ref:
+                if clean_ext != sib_ext and ref_owners.get(clean_ext) in (None, target_tid):
+                    return [
+                        {
+                            "task_id": sib_tid,
+                            "external_reference": sib_ext,
+                            "reconciliation_token": sib_token,
+                            "superseded_external_reference": None,
+                            "bound_info": sib_binfo,
+                        },
+                        {
+                            "task_id": target_tid,
+                            "external_reference": clean_ext,
+                            "reconciliation_token": expected_token,
+                            "superseded_external_reference": persisted_ext_ref,
+                            "bound_info": bound_info,
+                        },
+                    ]
+        return []
+
+    def _append_correlation_verified(
+        self,
+        conn,
+        *,
+        tenant_id: str,
+        work_id: str,
+        target_task_id: str,
+        verified_by_task_id: str,
+        attempt_id: str,
+        fence: int,
+        now: str,
+        reconciliation_token: str | None = None,
+        external_reference: str | None = None,
+        superseded_external_reference: str | None = None,
+        superseded_reconciliation_token: str | None = None,
+        bound_info: dict[str, Any] | None = None,
+        resource_revision: int | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "task_id": target_task_id,
+            "attempt_id": attempt_id,
+            "fence_token": fence,
+            "verified_by_task_id": verified_by_task_id,
+        }
+        if reconciliation_token is not None:
+            payload["reconciliation_token"] = reconciliation_token
+        if external_reference is not None:
+            payload["external_reference"] = external_reference
+        if superseded_external_reference is not None:
+            payload["superseded_external_reference"] = superseded_external_reference
+        if superseded_reconciliation_token is not None:
+            payload["superseded_reconciliation_token"] = superseded_reconciliation_token
+        binfo = bound_info or {}
+        for src_key, dst_key in (
+            ("account_id", "bound_account_id"),
+            ("environment", "bound_environment"),
+            ("contract_version", "bound_contract_version"),
+            ("api_product_version", "bound_api_product_version"),
+        ):
+            if binfo.get(src_key) is not None:
+                payload[dst_key] = binfo[src_key]
+        self._storage.append_work_event(
+            conn,
+            tenant_id=tenant_id,
+            work_id=work_id,
+            event_type="execution.correlation_verified",
+            payload=payload,
+            occurred_at=now,
+            resource_revision=resource_revision,
+        )
+        self._storage.append_outbox_event(
+            conn,
+            tenant_id=tenant_id,
+            aggregate_type="EXECUTION_TASK",
+            aggregate_id=target_task_id,
+            event_type="execution.correlation_verified",
+            payload=payload,
+            occurred_at=now,
+            resource_revision=resource_revision,
+        )
 
     def reconcile_task(
         self,
@@ -889,6 +1149,16 @@ class ExecutionWorker:
 
         # 外部唯讀查核在資料庫交易外執行。
         result = self._call_reconcile(tenant_id, task, token, now, connector=selected_connector)
+        verified_repairs = self._resolve_unverified_ref_conflict(
+            tenant_id=tenant_id,
+            work_id=_ref_id(task["work_id"]),
+            task=task,
+            result=result,
+            expected_token=token,
+            bound_info=bound_info,
+            recon_ctx=ctx,
+            now=now,
+        )
         return self._commit_observation(
             tenant_id=tenant_id,
             task_id=task_id,
@@ -901,7 +1171,58 @@ class ExecutionWorker:
             connector=selected_connector,
             bound_info=bound_info,
             request_reconciliation_token=token,
+            attempt_kind="RECONCILE",
+            verified_correlation_repairs=verified_repairs,
         )
+
+    def _apply_verified_correlation_repairs(
+        self,
+        conn,
+        *,
+        tenant_id: str,
+        work_id: str,
+        task_id: str,
+        attempt_id: str,
+        fence: int,
+        now: str,
+        recon_ctx: dict[str, Any],
+        repairs: list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        if not repairs:
+            return recon_ctx
+        live_owners = dict(recon_ctx.get("external_ref_owners") or {})
+        live_verified_tasks = {str(t) for t in (recon_ctx.get("verified_external_ref_tasks") or ())}
+        for entry in repairs:
+            entry_tid = str(entry["task_id"])
+            entry_ref = policy.validate_external_id(entry.get("external_reference"))
+            if entry_ref is None:
+                return recon_ctx
+            if entry_tid in live_verified_tasks:
+                entry_ctx = self._storage.get_reconciliation_context(
+                    conn, tenant_id=tenant_id, work_id=work_id, task_id=entry_tid
+                )
+                entry_verified_ref = policy.validate_external_id(entry_ctx.get("external_reference"))
+                if entry_verified_ref is not None and entry_verified_ref != entry_ref:
+                    return recon_ctx
+            owner = live_owners.get(entry_ref)
+            if owner is not None and str(owner) != entry_tid and str(owner) in live_verified_tasks:
+                return recon_ctx
+        for entry in repairs:
+            self._append_correlation_verified(
+                conn,
+                tenant_id=tenant_id,
+                work_id=work_id,
+                target_task_id=str(entry["task_id"]),
+                verified_by_task_id=task_id,
+                attempt_id=attempt_id,
+                fence=fence,
+                now=now,
+                reconciliation_token=entry.get("reconciliation_token"),
+                external_reference=entry.get("external_reference"),
+                superseded_external_reference=entry.get("superseded_external_reference"),
+                bound_info=entry.get("bound_info"),
+            )
+        return self._storage.get_reconciliation_context(conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id)
 
     def _commit_observation(
         self,
@@ -917,6 +1238,8 @@ class ExecutionWorker:
         connector: Any = None,
         bound_info: dict[str, Any] | None = None,
         request_reconciliation_token: str | None = None,
+        attempt_kind: str = "DISPATCH",
+        verified_correlation_repairs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         with self._storage.short_tx(tenant_id) as conn:
             current = self._storage.get_task(conn, tenant_id=tenant_id, task_id=task_id)
@@ -943,6 +1266,17 @@ class ExecutionWorker:
             if isinstance(result, (Pending, Unknown)):
                 recon_ctx = self._storage.get_reconciliation_context(
                     conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id
+                )
+                recon_ctx = self._apply_verified_correlation_repairs(
+                    conn,
+                    tenant_id=tenant_id,
+                    work_id=work_id,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    fence=fence,
+                    now=now,
+                    recon_ctx=recon_ctx,
+                    repairs=verified_correlation_repairs,
                 )
                 persisted_ext_ref = policy.validate_external_id(recon_ctx.get("external_reference"))
                 persisted_recon = policy._strict_str(recon_ctx.get("reconciliation_token"))
@@ -1025,11 +1359,33 @@ class ExecutionWorker:
                         obs_outcome = "PENDING"
                         external_ref = clean_ext
                         next_run = _add_seconds(now, self._reconcile_after_seconds)
+                        is_reconcile_verified_tok = (
+                            attempt_kind == "RECONCILE"
+                            and expected_recon is not None
+                            and clean_recon == expected_recon
+                        )
+                        if is_reconcile_verified_tok and persisted_recon != expected_recon:
+                            self._append_correlation_verified(
+                                conn,
+                                tenant_id=tenant_id,
+                                work_id=work_id,
+                                target_task_id=task_id,
+                                verified_by_task_id=task_id,
+                                attempt_id=attempt_id,
+                                fence=fence,
+                                now=now,
+                                reconciliation_token=expected_recon,
+                                external_reference=clean_ext,
+                                superseded_reconciliation_token=persisted_recon,
+                                bound_info=bound_info,
+                            )
                         event_type = "execution.waiting_external"
                         event_payload.update({
                             "reconciliation_token": clean_recon,
                             "external_reference": clean_ext,
                             "waiting_on": result.pending_reason,
+                            "ref_verified": attempt_kind == "RECONCILE",
+                            "reconciliation_token_verified": is_reconcile_verified_tok,
                             "bound_account_id": (bound_info or {}).get("account_id"),
                             "bound_environment": (bound_info or {}).get("environment"),
                             "bound_contract_version": (bound_info or {}).get("contract_version"),
@@ -1058,6 +1414,25 @@ class ExecutionWorker:
                             "requires_reconcile": True,
                         })
                     else:
+                        if (
+                            attempt_kind == "RECONCILE"
+                            and expected_recon is not None
+                            and clean_recon == expected_recon
+                            and persisted_recon != expected_recon
+                        ):
+                            self._append_correlation_verified(
+                                conn,
+                                tenant_id=tenant_id,
+                                work_id=work_id,
+                                target_task_id=task_id,
+                                verified_by_task_id=task_id,
+                                attempt_id=attempt_id,
+                                fence=fence,
+                                now=now,
+                                reconciliation_token=expected_recon,
+                                superseded_reconciliation_token=persisted_recon,
+                                bound_info=bound_info,
+                            )
                         event_type = "execution.result_unknown"
                         event_payload.update({
                             "reconciliation_token": clean_recon,
@@ -1079,6 +1454,17 @@ class ExecutionWorker:
                 )
                 recon_ctx = self._storage.get_reconciliation_context(
                     conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id
+                )
+                recon_ctx = self._apply_verified_correlation_repairs(
+                    conn,
+                    tenant_id=tenant_id,
+                    work_id=work_id,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    fence=fence,
+                    now=now,
+                    recon_ctx=recon_ctx,
+                    repairs=verified_correlation_repairs,
                 )
                 persisted_ext_ref = recon_ctx.get("external_reference")
                 persisted_recon = recon_ctx.get("reconciliation_token")
@@ -1170,12 +1556,41 @@ class ExecutionWorker:
                         payload_ref=result.evidence_refs[0] if result.evidence_refs else None,
                         verifier_version="service-revision-verifier-v1",
                     )
+                    if (
+                        attempt_kind == "RECONCILE"
+                        and expected_recon is not None
+                        and persisted_recon != expected_recon
+                    ):
+                        self._append_correlation_verified(
+                            conn,
+                            tenant_id=tenant_id,
+                            work_id=work_id,
+                            target_task_id=task_id,
+                            verified_by_task_id=task_id,
+                            attempt_id=attempt_id,
+                            fence=fence,
+                            now=now,
+                            reconciliation_token=expected_recon,
+                            external_reference=persisted_ext_ref or ver.external_ref,
+                            superseded_reconciliation_token=persisted_recon,
+                            bound_info=binfo,
+                        )
                     event_type = "execution.verified"
                     event_payload.update({
                         "external_reference": ver.external_ref,
                         "evidence_id": evidence_id,
                         "source_revision": ver.source_revision,
                     })
+                    if expected_recon is not None:
+                        event_payload["reconciliation_token"] = expected_recon
+                    for src_key, dst_key in (
+                        ("account_id", "bound_account_id"),
+                        ("environment", "bound_environment"),
+                        ("contract_version", "bound_contract_version"),
+                        ("api_product_version", "bound_api_product_version"),
+                    ):
+                        if binfo.get(src_key) is not None:
+                            event_payload[dst_key] = binfo[src_key]
                     if persisted_ext_ref is not None and ver.external_ref != persisted_ext_ref:
                         event_payload["submission_ref"] = persisted_ext_ref
                     sched_state = "DONE"

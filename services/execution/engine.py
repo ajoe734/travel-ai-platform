@@ -295,6 +295,10 @@ def get_task_reconciliation_context(
             ctx[key] = extracted[key]
     ctx["other_task_external_refs"] = extracted["other_task_external_refs"]
     ctx["other_task_reconciliation_tokens"] = extracted["other_task_reconciliation_tokens"]
+    ctx["external_reference_verified"] = extracted["external_reference_verified"]
+    ctx["reconciliation_token_verified"] = extracted["reconciliation_token_verified"]
+    ctx["external_ref_owners"] = extracted["external_ref_owners"]
+    ctx["verified_external_ref_tasks"] = extracted["verified_external_ref_tasks"]
     return ctx
 
 

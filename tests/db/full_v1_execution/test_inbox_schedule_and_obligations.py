@@ -1642,7 +1642,7 @@ def test_initial_dispatch_mismatched_reconciliation_token_isolated_and_restart_r
     tenant_id, actor_id, account_id = ctx["tenant_id"], ctx["actor"], ctx["account_id"]
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat()
-    exec_now = (now_dt + timedelta(seconds=5)).isoformat()
+    exec_now = (now_dt + timedelta(seconds=60)).isoformat()
     reconcile_now = (now_dt + timedelta(seconds=120)).isoformat()
     due = (now_dt + timedelta(hours=2)).isoformat()
     cap_t = (now_dt - timedelta(minutes=10)).isoformat()
@@ -1816,3 +1816,248 @@ def test_initial_dispatch_mismatched_reconciliation_token_isolated_and_restart_r
     assert rp_c["work"]["status"] == "COMPLETED"
     assert _dispatch_count(restarted_repo_c, tasks_c["WEB"]["id"]) == 1
     assert _dispatch_count(restarted_repo_c, tasks_c["PARTNER"]["id"]) == 1
+
+
+def test_legacy_polluted_token_and_mismatched_initial_external_ref_recover_in_pg(
+    app_database_url: str, admin_database_url: str
+) -> None:
+    """P1-A 與 P1-B 回歸（PG 16.2 + RLS）：舊污染 token 耐久修復不占兄弟；初次錯配 ref 以綁定來源核實恢復。"""
+    import dataclasses
+
+    from connectors.types import Pending
+    from db.repository import db, work_repository
+    from services.execution.worker import ExecutionWorker, _extract_connector_identity
+    from services.workbench.repository import PostgresWorkbenchRepository
+
+    ctx = setup_store(admin_database_url, app_database_url)
+    tenant_id, actor_id, account_id = ctx["tenant_id"], ctx["actor"], ctx["account_id"]
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    exec_now = (now_dt + timedelta(seconds=60)).isoformat()
+    due = (now_dt + timedelta(hours=2)).isoformat()
+    cap_t = (now_dt - timedelta(minutes=10)).isoformat()
+
+    connector = make_mock_connector(tenant_id, account_id, cap_t)
+    conn_ident = _extract_connector_identity(connector)
+    repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
+    with repo.short_tx(tenant_id) as conn:
+        record_publication_capability(conn, tenant_id=tenant_id, account_id=account_id, checked_at=cap_t)
+    orig_submit = connector.submit_publication
+
+    def _dispatch_count(target_repo: PostgresWorkbenchRepository, task_id: str) -> int:
+        with target_repo.short_tx(tenant_id) as conn:
+            return conn.execute(
+                "SELECT count(*) FROM execution_attempt WHERE tenant_id = %s AND task_id = %s AND attempt_kind = 'DISPATCH'",
+                (tenant_id, task_id),
+            ).fetchone()[0]
+
+    # --- P1-A in PG: legacy WEB dispatch_started without token + waiting_external with PARTNER token ---
+    # Construct legacy append-only work_event rows directly (no UPDATE on immutable work_event).
+    _, a_svc, a_work, a_tasks = _create_approved_dual_channel_work(
+        app_database_url=app_database_url, tenant_id=tenant_id,
+        case_id=create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id),
+        actor_id=actor_id, connector=connector, now=now, due=due,
+    )
+    a_web, a_partner = a_tasks["WEB"], a_tasks["PARTNER"]
+    a_web_tok = connector._token(tenant_id, a_web["business_key"])
+    a_partner_tok = connector._token(tenant_id, a_partner["business_key"])
+    a_storage = repo.as_execution_storage()
+    with a_storage.short_tx(tenant_id) as conn:
+        a_work_row = a_storage.get_work(conn, tenant_id=tenant_id, work_id=a_work["id"])
+        a_task_row = a_storage.get_task(conn, tenant_id=tenant_id, task_id=a_web["id"])
+        a_gate = a_storage.validate_dispatch_preconditions(
+            conn, tenant_id=tenant_id, work=a_work_row, task=a_task_row, now=exec_now, as_of=exec_now
+        )
+        assert a_gate["action"] == "DISPATCH"
+        a_storage.mark_dispatched_authorization(
+            conn, tenant_id=tenant_id, work=a_work_row, task=a_task_row, now=exec_now
+        )
+        a_claimed = a_storage.claim_unsent_task_for_dispatch(
+            conn, tenant_id=tenant_id, task_id=a_web["id"], holder="w-pg-p1a",
+            now=exec_now, as_of=exec_now, lease_until=(now_dt + timedelta(seconds=90)).isoformat(),
+            expected_owner_revision=a_gate.get("owner_revision"),
+        )
+        assert a_claimed is not None
+        a_att_id = str(uuid.uuid4())
+        a_storage.record_attempt(
+            conn, tenant_id=tenant_id, attempt_id=a_att_id, task_id=a_web["id"],
+            attempt_kind="DISPATCH", fence_token=a_claimed["lease_fence_token"],
+            request_hash=a_claimed["request_hash"], started_at=exec_now,
+        )
+        # Legacy dispatch_started without reconciliation_token
+        a_storage.append_work_event(
+            conn, tenant_id=tenant_id, work_id=a_work["id"],
+            event_type="execution.dispatch_started",
+            payload={
+                "task_id": a_web["id"],
+                "attempt_id": a_att_id,
+                "fence_token": a_claimed["lease_fence_token"],
+                "business_key": a_web["business_key"],
+                "bound_account_id": account_id,
+                "bound_environment": conn_ident["environment"],
+                "bound_contract_version": conn_ident["contract_version"],
+                "bound_api_product_version": conn_ident["api_product_version"],
+            },
+            occurred_at=exec_now,
+            resource_revision=a_claimed["revision"],
+        )
+    a_disp_res = connector.submit_publication(
+        tenant_id, a_web["business_key"], "WEB", str(a_claimed["request_snapshot"].get("resource_revision") or a_claimed["revision"]), exec_now
+    )
+    a_web_ref = connector._backend[(tenant_id, a_web["business_key"])].external_reference
+    with a_storage.short_tx(tenant_id) as conn:
+        a_storage.append_observation(
+            conn, tenant_id=tenant_id, attempt_id=a_att_id, observed_at=exec_now,
+            transport_result="RESPONSE_RECEIVED", outcome="PENDING", external_ref=a_web_ref, evidence_ref=None,
+        )
+        a_storage.update_task_status(
+            conn, tenant_id=tenant_id, task_id=a_web["id"],
+            expected_revision=a_claimed["revision"], new_status="WAITING",
+            fence_token=a_claimed["lease_fence_token"], next_run_at=(now_dt + timedelta(seconds=120)).isoformat(),
+        )
+        # Legacy waiting_external mistakenly persisted PARTNER's token
+        a_storage.append_work_event(
+            conn, tenant_id=tenant_id, work_id=a_work["id"],
+            event_type="execution.waiting_external",
+            payload={
+                "task_id": a_web["id"],
+                "attempt_id": a_att_id,
+                "fence_token": a_claimed["lease_fence_token"],
+                "reconciliation_token": a_partner_tok,
+                "external_reference": a_web_ref,
+                "waiting_on": a_disp_res.pending_reason,
+                "bound_account_id": account_id,
+                "bound_environment": conn_ident["environment"],
+                "bound_contract_version": conn_ident["contract_version"],
+                "bound_api_product_version": conn_ident["api_product_version"],
+            },
+            occurred_at=exec_now,
+        )
+        a_storage.release_lease(conn, tenant_id=tenant_id, task_id=a_web["id"], fence_token=a_claimed["lease_fence_token"])
+
+    connector.advance_review(tenant_id, a_web["business_key"], "LIVE_VERIFIED")
+    a_restarted_repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
+    a_restarted = ExecutionWorker(a_restarted_repo.as_execution_storage(), connector)
+    assert a_restarted.reconcile_task(
+        tenant_id, a_web["id"], holder="w-pg-p1a-r", now=(now_dt + timedelta(seconds=120)).isoformat(), aggregate=False
+    )["task"]["status"] == "DONE"
+    assert a_restarted.dispatch_task(
+        tenant_id, a_partner["id"], holder="w-pg-p1a-r", now=(now_dt + timedelta(seconds=125)).isoformat(), aggregate=False
+    )["task"]["status"] == "WAITING"
+
+    a_partner_ref = connector._backend[(tenant_id, a_partner["business_key"])].external_reference
+    in_bad = a_svc.process_inbound_event(
+        tenant_id=tenant_id, task_id=a_partner["id"], event_id=str(uuid.uuid4()),
+        source_event_id="evt-pg-p1a-bad", producer="ota", outcome="PENDING",
+        connector_account_id=account_id, environment="MOCK",
+        external_ref=a_partner_ref, reconciliation_token=a_web_tok,
+        channel="PARTNER", source_sequence=1, now=(now_dt + timedelta(seconds=130)).isoformat(),
+    )
+    assert not in_bad["applied"]
+    assert "RECONCILIATION_TOKEN_MISMATCH" in in_bad["verification_reasons"]
+    in_ok = a_svc.process_inbound_event(
+        tenant_id=tenant_id, task_id=a_partner["id"], event_id=str(uuid.uuid4()),
+        source_event_id="evt-pg-p1a-ok", producer="ota", outcome="PENDING",
+        connector_account_id=account_id, environment="MOCK",
+        external_ref=a_partner_ref, reconciliation_token=a_partner_tok,
+        channel="PARTNER", source_sequence=2, now=(now_dt + timedelta(seconds=135)).isoformat(),
+    )
+    assert in_ok["applied"]
+
+    connector.advance_review(tenant_id, a_partner["business_key"], "LIVE_VERIFIED")
+    a_restarted2_repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
+    a_restarted2 = ExecutionWorker(a_restarted2_repo.as_execution_storage(), connector)
+    a_p_done = a_restarted2.reconcile_task(
+        tenant_id, a_partner["id"], holder="w-pg-p1a-r2", now=(now_dt + timedelta(seconds=140)).isoformat()
+    )
+    assert a_p_done["task"]["status"] == "DONE"
+    assert a_p_done["work"]["status"] == "COMPLETED"
+    assert _dispatch_count(a_restarted2_repo, a_web["id"]) == 1
+    assert _dispatch_count(a_restarted2_repo, a_partner["id"]) == 1
+    with a_restarted2_repo.short_tx(tenant_id) as conn:
+        cv = work_repository.list_work_events(
+            conn, tenant_id=tenant_id, work_id=a_work["id"], event_type="execution.correlation_verified"
+        )
+        assert cv and cv[0]["payload"]["reconciliation_token"] == a_web_tok
+        assert cv[0]["payload"]["superseded_reconciliation_token"] == a_partner_tok
+
+    # --- P1-B in PG: both reconcile orders recover after WEB initial ref == PARTNER ref ---
+    for idx, order in enumerate(("WEB_FIRST", "PARTNER_FIRST"), start=1):
+        _, _b_svc, b_work, b_tasks = _create_approved_dual_channel_work(
+            app_database_url=app_database_url, tenant_id=tenant_id,
+            case_id=create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id),
+            actor_id=actor_id, connector=connector, now=now, due=due,
+        )
+        b_web, b_partner = b_tasks["WEB"], b_tasks["PARTNER"]
+        b_worker = ExecutionWorker(repo.as_execution_storage(), connector)
+        assert b_worker.dispatch_task(
+            tenant_id, b_partner["id"], holder=f"w-pg-p1b-{idx}", now=exec_now,
+            simulate_response_lost=True, aggregate=False,
+        )["task"]["status"] == "UNKNOWN"
+        b_partner_ref = connector._backend[(tenant_id, b_partner["business_key"])].external_reference
+
+        def _wrap_bad_ref(*args, _ref=b_partner_ref, **kwargs):
+            return dataclasses.replace(orig_submit(*args, **kwargs), external_reference=_ref)
+
+        connector.submit_publication = _wrap_bad_ref  # type: ignore[method-assign]
+        assert b_worker.dispatch_task(
+            tenant_id, b_web["id"], holder=f"w-pg-p1b-{idx}", now=exec_now, aggregate=False
+        )["task"]["status"] == "WAITING"
+        connector.submit_publication = orig_submit  # type: ignore[method-assign]
+        b_web_ref = connector._backend[(tenant_id, b_web["business_key"])].external_reference
+
+        connector.advance_review(tenant_id, b_web["business_key"], "LIVE_VERIFIED")
+        connector.advance_review(tenant_id, b_partner["business_key"], "LIVE_VERIFIED")
+        b_restarted_repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
+        b_restarted = ExecutionWorker(b_restarted_repo.as_execution_storage(), connector)
+        first_t, second_t = (b_web, b_partner) if order == "WEB_FIRST" else (b_partner, b_web)
+        assert b_restarted.reconcile_task(
+            tenant_id, first_t["id"], holder=f"w-pg-p1b-{idx}-r", now=(now_dt + timedelta(seconds=120)).isoformat()
+        )["task"]["status"] == "DONE"
+        r2 = b_restarted.reconcile_task(
+            tenant_id, second_t["id"], holder=f"w-pg-p1b-{idx}-r", now=(now_dt + timedelta(seconds=130)).isoformat()
+        )
+        assert r2["task"]["status"] == "DONE"
+        assert r2["work"]["status"] == "COMPLETED"
+        assert _dispatch_count(b_restarted_repo, b_web["id"]) == 1
+        assert _dispatch_count(b_restarted_repo, b_partner["id"]) == 1
+        with b_restarted_repo.short_tx(tenant_id) as conn:
+            evs = work_repository.list_completion_evidence(conn, tenant_id=tenant_id, work_id=b_work["id"])
+            assert sorted(e["external_ref"] for e in evs) == sorted([b_web_ref, b_partner_ref])
+            cv_b = work_repository.list_work_events(
+                conn, tenant_id=tenant_id, work_id=b_work["id"], event_type="execution.correlation_verified"
+            )
+            assert len(cv_b) == 2
+
+    # --- P1-B negative control in PG: genuine cross-task spoofing stays UNKNOWN ---
+    _, _n_svc, n_work, n_tasks = _create_approved_dual_channel_work(
+        app_database_url=app_database_url, tenant_id=tenant_id,
+        case_id=create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id),
+        actor_id=actor_id, connector=connector, now=now, due=due,
+    )
+    n_web, n_partner = n_tasks["WEB"], n_tasks["PARTNER"]
+    n_worker = ExecutionWorker(repo.as_execution_storage(), connector)
+    n_worker.dispatch_task(tenant_id, n_web["id"], holder="w-pg-neg", now=exec_now, simulate_response_lost=True, aggregate=False)
+    n_worker.dispatch_task(tenant_id, n_partner["id"], holder="w-pg-neg", now=exec_now, aggregate=False)
+    n_partner_ref = connector._backend[(tenant_id, n_partner["business_key"])].external_reference
+    orig_rec = connector.reconcile
+
+    def _spoof_rec(t, b, tok, ts):
+        if b == n_web["business_key"]:
+            return Pending(n_partner_ref, tok, "WAITING_CHANNEL_REVIEW", ("ev-pg-spoof",), ts)
+        return orig_rec(t, b, tok, ts)
+
+    connector.reconcile = _spoof_rec  # type: ignore[method-assign]
+    n_res = n_worker.reconcile_task(
+        tenant_id, n_web["id"], holder="w-pg-neg-r", now=(now_dt + timedelta(seconds=120)).isoformat()
+    )
+    connector.reconcile = orig_rec  # type: ignore[method-assign]
+    assert n_res["task"]["status"] == "UNKNOWN"
+    with repo.short_tx(tenant_id) as conn:
+        assert work_repository.list_work_events(
+            conn, tenant_id=tenant_id, work_id=n_work["id"], event_type="execution.correlation_verified"
+        ) == []
+        inc = work_repository.list_work_events(
+            conn, tenant_id=tenant_id, work_id=n_work["id"], event_type="execution.verification_incomplete"
+        )
+        assert inc and "EXTERNAL_REF_MISMATCH" in inc[-1]["payload"]["verification_reasons"]
