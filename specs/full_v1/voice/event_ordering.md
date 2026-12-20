@@ -59,3 +59,9 @@ Antigravity 審查 `fda2ecea92b11abf553ec5c3701d64a7ce795f42`。同步 dev `08a9
 | 建議補測，058 | case_actions、verify_consent、booking_confirmation | 原拒絕規則保留，已記 DISPATCH 的 EXECUTING、UNKNOWN、WAITING 均須在兩個入口回傳 None | test_dispatched_consent_cannot_be_reused | WAITING 由模擬供應商回覆 Pending |
 
 舊版 [push 執行紀錄](https://github.com/ajoe734/travel-ai-platform/actions/runs/50606437770) 與修正版 PR #270 head 的 Repository validation 分別執行 `pytest tests/db -v`。實際退出結果、候選 SHA 與 run 編號由本輪交接記錄對照，先前候選綠燈不沿用。本機無資料庫 URL，該檔案內 8 例均略過。修正版產品碼執行 `python -m pytest -q tests/full_v1/voice tests/voice_validation_test.py` 退出 0，95 通過。其餘驗收沿用上表範圍，未接真實電話、金流或通知，未執行瀏覽器及部署。
+
+| 本輪實測 | 原鎖序 6c4ce96 | 修正版 0d282de1d1d33ea2a9ab6ffe9f9c2a1720525ef5 |
+| --- | --- | --- |
+| Finding 1 與轉接回歸 | [push](https://github.com/ajoe734/travel-ai-platform/actions/runs/50606437770) 及 [PR](https://github.com/ajoe734/travel-ai-platform/actions/runs/50606442015) 的 db-repository-tests 均退出 1，942 通過、2 失敗。派送先行出現 DeadlockDetected，並行讀者出現 LockNotAvailable，改口先行通過 | [PR 50606586629](https://github.com/ajoe734/travel-ai-platform/actions/runs/50606586629) 的 db-repository-tests 退出 0，947 通過，含上述三例及轉接回歸。migration lifecycle 成功 |
+| 已派送三態 | 既有邏輯補測，舊版未含這三例 | 同一 PR run 的 test_dispatched_consent_cannot_be_reused 三例逐一通過，該檔案共 8 例通過 |
+| 非資料庫回歸 | 原鎖序 PR 的 validate 通過，無法驗證列鎖 | 本機及同一修正版 PR 的非資料庫 pytest 均為 3085 通過，退出 0。本機命令為 `python -m pytest tests --ignore=tests/db -q`。另執行 `python3 scripts/validate_repository.py`、`git diff --check origin/dev...HEAD`，均退出 0 |
