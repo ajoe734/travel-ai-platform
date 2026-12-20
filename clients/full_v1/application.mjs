@@ -50,6 +50,23 @@ export function application(fetchSession, domains = {}) {
       const page = new URLSearchParams(query);
       let data, actions = [];
       switch (group) {
+        case 'quote':
+        case 'package':
+        case 'conversation':
+        case 'voice':
+        case 'aftercare':
+        case 'outcomes':
+        case 'plan':
+          data = await request('journeys/' + segment(id) + '/trace');
+          check(data.work_id === id && text(data.case_id) && text(data.work_status), 'INVALID_RESPONSE');
+          if (group === 'voice') {
+            data.status_text = data.voice.at(-1)?.status ?? '尚無語音工作階段';
+            data.requirement_text = data.objective;
+            data.result_text = data.view_state === 'PARTIAL' ? '仍有待確認項目' : data.work_status;
+          }
+          if (canWrite && data.synthetic_intake && group === 'quote') actions = ['inquire', 'book'];
+          if (canWrite && ['voice', 'conversation'].includes(group)) actions = ['take-over', 'return-to-ai'];
+          return { data, actions, version: String(data.revision), view_state: data.view_state };
         case 'partner': data = await request('partner/workbench/query', query); break;
         case 'travelerWork': data = await request('traveler/works/' + segment(id)); break;
         case 'home':
@@ -89,6 +106,9 @@ export function application(fetchSession, domains = {}) {
       if (route.group !== 'traveler') requireAccess(context, 'MERCHANT_USER', 'workbench:write');
       if (domain) return domain.command(route, command);
       const headers = { 'Idempotency-Key': key };
+      if (route.group === 'quote' && ['inquire', 'book'].includes(action)) {
+        return request('journeys/' + segment(route.id) + '/' + action, body, headers);
+      }
       if (action === 'onboard') return request('onboarding/commands', body, headers);
       if (action === 'propose') return request('workbench/works', body, headers);
       if (action === 'submit') {

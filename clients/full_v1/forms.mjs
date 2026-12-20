@@ -6,7 +6,7 @@ export const groups = {
   conversation: { 'take-over': 'case_id reason', 'return-to-ai': 'case_id', reply: 'message', note: 'message', link: 'identity evidence', unlink: 'reason', transfer: 'recipient' },
   voice: { 'take-over': 'case_id reason', 'return-to-ai': 'case_id', end: '', interrupt: 'correction', transfer: 'recipient', resume: 'reference', callback: 'contact', verify: 'operation', text: 'message' },
   traveler: { ask: 'message', correct: 'message', attach: 'reference purpose', accept: 'quote', human: '', resume: 'reference' },
-  quote: { inquire: 'requirements', consent: 'quote', revise: 'requirements', verify: 'operation' },
+  quote: { book: 'requirements', inquire: 'requirements', consent: 'quote', revise: 'requirements', verify: 'operation' },
   package: { compare: 'item', select: 'item alternative', consent: 'quote', followUp: 'item', verify: 'operation' },
   aftercare: { change: 'request', cancel: 'reason', complain: 'message', remedy: 'proposal', redeliver: 'delivery', verify: 'operation', close: 'reason' },
   works: { schedule: 'rule', pause: 'schedule', resume: 'schedule', stopSchedule: 'schedule' },

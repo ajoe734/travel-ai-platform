@@ -108,10 +108,12 @@ class Application:
                  ai_owner: Mapping[str, Any] | None = None,
                  onboarding_command: Callable[[AuthenticatedContext, Mapping[str, Any]], Mapping[str, Any]] | None = None,
                  inbound_event: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
+                 journey: Callable | None = None,
                  notification_center: Callable[[str, str], list[Mapping[str, Any]]] | None = None) -> None:
         self._sessions, self._workbench, self._clock = sessions, workbench, clock
         self._traveler_work, self._source_reader, self._ai_owner = traveler_work, source_reader, ai_owner
         self._onboarding_command, self._inbound_event = onboarding_command, inbound_event
+        self._journey = journey
         self._notification_center = notification_center
 
     def __call__(self, environ: Mapping[str, Any], start_response: Callable[..., Any]):
@@ -253,6 +255,18 @@ class Application:
         context, query = self._context(environ), self._query(environ)
         if method == "GET" and parts == ("v1", "context"):
             return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind, "capabilities": sorted(context.capabilities)}
+        if len(parts) == 4 and parts[:2] == ("v1", "journeys") and (method, parts[3]) in {
+            ("GET", "trace"), ("POST", "inquire"), ("POST", "book"),
+        }:
+            self._require(context, "workbench:read", subject=_MERCHANT)
+            if method == "POST":
+                self._require(context, "workbench:write", subject=_MERCHANT)
+            if self._journey is None:
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝案件服務")
+            if query:
+                raise InvalidApplicationRequest("不接受額外案件參數")
+            body = self._body(environ) if method == "POST" else {}
+            return 200, self._journey(context, parts[2], parts[3], body, environ.get("HTTP_IDEMPOTENCY_KEY", ""))
         if method == "GET" and parts in {("v1", "workbench", "home"), ("v1", "works")}:
             self._require(context, "workbench:read", subject=_MERCHANT)
             return 200, self._rows(context, query)

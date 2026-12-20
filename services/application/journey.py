@@ -61,7 +61,7 @@ def trace(conn, tenant, work_id):
                              FROM channel_publication p JOIN service_version v
                              ON (v.tenant_id,v.id)=(p.tenant_id,p.service_version_id)
                              JOIN approval_record a ON (a.tenant_id,a.id)=(v.tenant_id,v.approval_id)
-                             JOIN decision_request d ON (d.tenant_id,d.id)=(a.tenant_id,a.decision_id)
+                             JOIN decision_request d ON (d.tenant_id,d.id)=(a.tenant_id,a.decision_id) AND d.revision=a.reviewed_revision
                              WHERE d.tenant_id=%(tenant)s AND d.work_id=%(work)s ORDER BY p.id"""),
         tasks=rows("""SELECT id,operation,status,business_key FROM execution_task
                       WHERE tenant_id=%(tenant)s AND work_id=%(work)s ORDER BY id"""),
@@ -87,7 +87,7 @@ class Journey:
             raise InvalidApplicationRequest("工作識別無效") from None
         with self.repository.short_tx(tenant) as conn:
             if action == "trace":
-                return trace(conn, tenant, work_id)
+                return dict(trace(conn, tenant, work_id), synthetic_intake=work_id == self.store["work"])
             if work_id != self.store["work"]:
                 raise WorkNotFoundError("非合成行程")
             if set(body) != {"requirements", "party_size"} or body["requirements"] not in (*KINDS, "agency"):

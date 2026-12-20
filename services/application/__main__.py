@@ -1,9 +1,10 @@
-"""開發入口：``python -m services.application --port 8080``。"""
+"""隔離開發入口共用 scripts.run_full_v1。"""
 from __future__ import annotations
 
-import argparse
 import os
-from wsgiref.simple_server import make_server
+from uuid import uuid5
+from db.seeds import full_v1 as seed
+from .journey import Journey
 
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from db.repository import db
@@ -17,14 +18,21 @@ from services.workbench.service import WorkbenchService
 from .http import Application, AuthenticatedContext, InvalidApplicationRequest, StaticSessionResolver
 
 
-def create_dev_application(database_url: str | None = None) -> Application:
+def create_dev_application(database_url: str | None = None, *, store_label: str | None = None) -> Application:
     """組裝合成登入與正式 PostgreSQL repository，絕不載入 tests 替身。"""
     database_url = database_url or os.environ.get("DATABASE_URL")
     if not database_url:
         raise RuntimeError("DATABASE_URL is required; dev application uses PostgresWorkbenchRepository")
     tenant = "00000000-0000-4000-8000-000000000001"
     organization = "00000000-0000-4000-8000-000000000000"
-    merchant = AuthenticatedContext(tenant, {"actor_kind": "EMPLOYEE", "actor_id": "00000000-0000-4000-8000-000000000002"},
+    employee = "00000000-0000-4000-8000-000000000002"
+    if store_label is not None:
+        if store_label not in ("north", "south"):
+            raise ValueError("未知合成據點")
+        store = seed.ids(seed.DEFAULT, store_label)
+        tenant, organization = store["store"], str(seed.DEFAULT)
+        employee = str(uuid5(seed.DEFAULT, "dev-actor"))
+    merchant = AuthenticatedContext(tenant, {"actor_kind": "EMPLOYEE", "actor_id": employee},
                                     "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
     partner = AuthenticatedContext(tenant, {"actor_kind": "PARTNER", "actor_id": "00000000-0000-4000-8000-000000000003"},
                                    "PARTNER", frozenset({"workbench:read", "partner:workbench:read"}))
@@ -85,21 +93,17 @@ def create_dev_application(database_url: str | None = None) -> Application:
     def source_reader(context: AuthenticatedContext, work_id: str) -> dict:
         return {"work": workbench.get_work_status(context.tenant_id, work_id)}
 
-    return Application(sessions=StaticSessionResolver({"dev-merchant": merchant, "dev-partner": partner,
+    journey = None
+    if store_label:
+        journey = Journey(repository, store, "TWD" if store_label == "north" else "JPY", traveler.actor)
+    return Application(journey=journey, sessions=StaticSessionResolver({"dev-merchant": merchant, "dev-partner": partner,
                                                         "dev-traveler": traveler, "dev-no-scope": no_scope}),
                        workbench=workbench, traveler_work=traveler_work, source_reader=source_reader,
                        ai_owner={"actor_kind": "AI_AGENT", "actor_id": "00000000-0000-4000-8000-000000000005"},
-                       onboarding_command=onboarding_command, inbound_event=inbound_event,
+                       onboarding_command=onboarding_command, inbound_event=None if store_label else inbound_event,
                        notification_center=notifications)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=8080)
-    args = parser.parse_args()
-    with make_server("127.0.0.1", args.port, create_dev_application()) as server:
-        server.serve_forever()
-
-
 if __name__ == "__main__":
-    main()
+    from scripts.run_full_v1 import main
+    raise SystemExit(main(["serve"]))

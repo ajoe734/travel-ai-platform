@@ -1,4 +1,4 @@
-"""隔離 PostgreSQL 合成情境。只允許本機資料庫，無應用伺服器。"""
+"""隔離 PostgreSQL 合成情境。預設只檢查資料庫，明確指定 serve 才監聽本機。"""
 from datetime import datetime
 import json
 import os
@@ -206,14 +206,41 @@ def bootstrap(admin, app):
                     stores=counts[0], works=counts[1], source_versions=counts[2])
 
 
-def main():
-    if len(sys.argv) != 1:
-        print("不接受命令列參數，請參閱 docs/operations/full-v1-dev.md", file=sys.stderr)
+def runtime(app, mode, label):
+    from psycopg.conninfo import make_conninfo
+    from db.repository import db
+    from services.application.__main__ import create_dev_application
+    from services.application.runtime import prepare, tick
+
+    url = make_conninfo(**app)
+    with db.connect(url) as conn:
+        row = conn.execute("""SELECT current_database(),shobj_description(pg_database.oid,'pg_database'),
+                              NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb)
+                              FROM pg_database CROSS JOIN pg_roles
+                              WHERE datname=current_database() AND rolname=session_user""").fetchone()
+        require(row == (app["dbname"], MARKER, True), "需要隔離資料庫及非管理員登入")
+    store = prepare(url, label)
+    application = create_dev_application(url, store_label=label)
+    if mode == "tick":
+        return tick(application._workbench._repo, application._workbench, store["store"])
+    from wsgiref.simple_server import make_server
+    with make_server("127.0.0.1", 8080, application) as server:
+        print(json.dumps(dict(mode="offline", work_id=store["work"], store=label)), flush=True)
+        server.serve_forever()
+
+
+def main(args=None):
+    args = sys.argv[1:] if args is None else args
+    if args not in ([], ["serve"], ["tick"]):
+        print("僅接受 serve 或 tick，請參閱 docs/operations/full-v1-dev.md", file=sys.stderr)
         return 2
     sys.path.insert(0, str(ROOT))
     sys.addaudithook(offline)
     try:
-        print(json.dumps(bootstrap(*configuration(os.environ))))
+        admin, app = configuration(os.environ)
+        label = os.environ.get("FV1_DEV_STORE", "north")
+        require(label in ("north", "south"), "FV1_DEV_STORE 無效")
+        print(json.dumps(runtime(app, args[0], label) if args else bootstrap(admin, app)))
         return 0
     except StartupError as exc:
         print(exc, file=sys.stderr)
