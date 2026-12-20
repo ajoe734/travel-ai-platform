@@ -56,7 +56,7 @@ def _remedy_action(conn, tenant_id, case_factory, work_factory, payment_chain_fa
             """INSERT INTO remedy_action
                     (tenant_id, id, preview_id, work_id, selected_item_id,
                      action_type, business_key, authorization_ref, state)
-                VALUES (%s, %s, %s, %s, 'credit', 'CREDIT', %s, '{}'::jsonb, 'RESERVED')""",
+                VALUES (%s, %s, %s, %s, 'credit', 'CREDIT_GRANT', %s, '{}'::jsonb, 'RESERVED')""",
             (tenant_id, action_id, preview_id, work_id, action_id),
         )
     return action_id
@@ -231,7 +231,8 @@ def test_reservation_conflicts_and_tenant_isolation_do_not_mutate_winner(
                     {"order_id": alternate_order}, {"amount_minor_units": 61}, {"currency": "USD"}):
         with db.tenant_transaction(conn, tenant_a), pytest.raises(IdempotencyConflict):
             credit_repository.reserve_credit_usage(conn, **dict(request, reservation_id=str(uuid4()), **changed))
-    assert _grant_balance(conn, tenant_a, grant_a["id"]) == 100
+    with db.tenant_transaction(conn, tenant_a):
+        assert _grant_balance(conn, tenant_a, grant_a["id"]) == 100
 
     account_b = _account(conn, tenant_b)
     grant_b = _grant(conn, tenant_b, account_b, key="uuid-reservation-fence")
@@ -242,7 +243,8 @@ def test_reservation_conflicts_and_tenant_isolation_do_not_mutate_winner(
             order_id=order_b, operation_key=request["operation_key"], amount_minor_units=60, currency="TWD",
         )
     assert isolated["id"] != winner["id"]
-    assert _ledger_count(conn, tenant_a, grant_a["id"], "ISSUE") == 1
+    with db.tenant_transaction(conn, tenant_a):
+        assert _ledger_count(conn, tenant_a, grant_a["id"], "ISSUE") == 1
 
 
 @pytest.mark.parametrize("operation", ["revoke", "expire"])
@@ -272,9 +274,11 @@ def test_zero_balance_terminal_replays_return_canonical_grant_id(
             conn, tenant_id=tenant_variant, grant_id=_variant(grant["id"], style),
             ledger_entry_id=str(uuid4()), operation_key=operation_key,
         )
-    assert replay["grant_id"] == grant["id"]
+    assert replay["grant_id"] == str(grant["id"])
+    assert replay["grant_id"] == original["grant_id"]
     assert replay["replayed"] is True
-    assert _ledger_count(conn, tenant_a, grant["id"], "REVOKE" if operation == "revoke" else "EXPIRE") == 0
+    with db.tenant_transaction(conn, tenant_a):
+        assert _ledger_count(conn, tenant_a, grant["id"], "REVOKE" if operation == "revoke" else "EXPIRE") == 0
 
 
 def test_replay_rejects_python_only_urn_uuid_syntax(conn, tenant_a):
@@ -282,10 +286,11 @@ def test_replay_rejects_python_only_urn_uuid_syntax(conn, tenant_a):
     request = _issue_request(tenant_a, account_id, operation_key="uuid-pg-syntax")
     with db.tenant_transaction(conn, tenant_a):
         credit_repository.issue_credit_grant(conn, **request)
-    with db.tenant_transaction(conn, tenant_a), pytest.raises(psycopg.errors.InvalidTextRepresentation):
-        credit_repository.issue_credit_grant(
-            conn, **dict(request, grant_id=str(uuid4()), ledger_entry_id=str(uuid4()), account_id=f"urn:uuid:{account_id}"),
-        )
+    with pytest.raises(psycopg.errors.InvalidTextRepresentation):
+        with db.tenant_transaction(conn, tenant_a):
+            credit_repository.issue_credit_grant(
+                conn, **dict(request, grant_id=str(uuid4()), ledger_entry_id=str(uuid4()), account_id=f"urn:uuid:{account_id}"),
+            )
 
 
 def test_reversal_key_rejects_different_redemption_uuid_without_second_reversal(
@@ -345,7 +350,8 @@ def test_concurrent_issue_uuid_alias_waits_on_canonical_tenant_lock(app_database
             pending = pool.submit(issue, other)
             _wait_for_block(conn, pending, other.info.backend_pid)
         assert pending.result(timeout=20) == winner
-    assert _ledger_count(conn, tenant_a, winner["id"], "ISSUE") == 1
+    with db.tenant_transaction(conn, tenant_a):
+        assert _ledger_count(conn, tenant_a, winner["id"], "ISSUE") == 1
 
 
 def test_concurrent_reservation_uuid_alias_waits_on_canonical_tenant_lock(
@@ -405,4 +411,5 @@ def test_concurrent_reversal_uuid_alias_waits_on_canonical_tenant_lock(
             pending = pool.submit(reverse, other)
             _wait_for_block(conn, pending, other.info.backend_pid)
         assert pending.result(timeout=20) is None
-    assert _ledger_count(conn, tenant_a, grant["id"], "REDEEM_REVERSAL") == 1
+    with db.tenant_transaction(conn, tenant_a):
+        assert _ledger_count(conn, tenant_a, grant["id"], "REDEEM_REVERSAL") == 1
