@@ -297,3 +297,32 @@ OSS-01 的基線清冊、Python 快照、CycloneDX 與 ADR 已由 [PR #24](https
 **產出：** 真實網站語音／電話路徑、持續對話、插話改口、知識檢索、報價／預訂／改期／取消、真人接手、斷線恢復、錄音告知與交易核對。
 
 **驗收：** 真實 provider/media/domain API 同版證據；未知結果先查原 operation；改口不重複交易；接手後 AI 不競爭性回覆；語音與文字共用同一 Case／Work；沒有以 loopback、fixture 或模擬 provider 冒稱 production。
+
+
+## UNIFIED-CONVERSATION：文字與語音統一對話架構
+
+**設計依據：** [ADR 0009](../adr/0009-unified-text-voice-conversation.md)、[第 18 章統一文字與語音客服架構](../architecture/travel-ai-operating-heart/18-unified-text-voice-conversation-architecture.md)。
+
+**工程 Tasks：** [UCV-01～12 統一對話實作規格](unified-conversation-implementation-tasks.md)。
+
+**重要：** UCV-01～12 是 task spec references，不是新的 runtime task IDs。Supervisor 必須先查現有 ENG/AOH/DRTS-VOICE-REUSE/RAG tasks，將規格映射到既有 canonical cards；不得建立第二套 task board。
+
+**目標：** LINE／Web／Email／電話等渠道共用同一 Conversation Thread、Case／Work／Execution、身份關聯、Travel Agent、knowledge.search、domain tools、授權、operation receipts 與 human handoff。各渠道只保留 transport/session/media/delivery 狀態。
+
+**任務依賴：**
+- UCV-01：現有資料、caller、DRTS reuse 盤點。
+- UCV-02：canonical Thread／Event contract。
+- UCV-03：跨渠道 identity link。
+- UCV-04：owner lease／handoff／response fencing。
+- UCV-05：canonical context 與單一 Agent/tool orchestration。
+- UCV-06：統一 ingress／event ordering／idempotency。
+- UCV-07：文字渠道接入。
+- UCV-08：DRTS Voice Gateway adapter。
+- UCV-09：RAGFlow 共用 knowledge.search。
+- UCV-10：統一真人工作台 timeline。
+- UCV-11：跨渠道 E2E／競態／故障驗收。
+- UCV-12：canary、observability、rollback、舊入口退役。
+
+**驗收底線：** LINE 開案→電話續談→LINE 收報價；電話詢價→LINE 修改條件→舊 proposal 失效；真人接手後 AI 晚到回覆被 fencing；交易已 accepted 後斷線由另一渠道查同一 receipt；未驗證 phone/email 不可讀私人訂單；文字與語音共用相同 RAG citation；跨租戶資料洩漏為零。
+
+**不重做：** 不複製 DRTS taxi domain；不另建 voice-only/text-only Agent、Case、booking、knowledge、authorization 或 workflow；不以 phone/email/name 自動合併身份；不讓 channel adapter 直接執行交易。
