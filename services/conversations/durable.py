@@ -32,6 +32,7 @@ class IdentityIds:
     channel_identity_id: str
     subject_id: str
     traveler_id: str
+    proof_id: str = ""
 
 
 def _identity_record(*, tenant_id: str, ids: IdentityIds, revision: int, status: str,
@@ -73,7 +74,8 @@ class PersistentIdentityResolver:
             (message.subject.tenant_id, ids.link_id, message.case_id, ids.conversation_id,
              ids.channel_identity_id, ids.subject_id),
         ).fetchone()
-        if link is None or link[0] != "VERIFIED" or str(link[1]) != ids.traveler_id:
+        if (message.conversation_id != ids.conversation_id or link is None
+                or link[0] != "VERIFIED" or str(link[1]) != ids.proof_id):
             return None
         case = case_repository.get_case(self._conn, tenant_id=message.subject.tenant_id, case_id=message.case_id)
         if case is None or case["status"] != "OPEN":
@@ -96,8 +98,8 @@ class PersistentIdentityResolver:
                         tuple(row[0] for row in orders), tuple(row[0] for row in works))
 
     def current_view(self, subject: Subject, case_id: str) -> CaseView | None:
-        return self.resolve(Message(subject, "durable-read", self._identity_ids(subject).conversation_id,
-                                    "", "", case_id)) if self._identity_ids(subject) else None
+        ids = self._identity_ids(subject)
+        return self.resolve(Message(subject, "durable-read", ids.conversation_id, "", "", case_id)) if ids else None
 
     def confirmed_view(self, subject: Subject, case_id: str, confirm: Callable[[], bool]) -> CaseView | None:
         # The durable transaction is the authority; check both before and
@@ -116,36 +118,54 @@ def append_verified_identity(conn: Any, *, tenant_id: str, case_id: str, ids: Id
     conn.execute("""INSERT INTO case_conversation (tenant_id,case_id,conversation_id)
                     VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
                  (tenant_id, case_id, ids.conversation_id))
-    full_v1.append_identity(conn, _identity_record(tenant_id=tenant_id, ids=ids, revision=1,
-                                                    status="VERIFIED", proof_id=ids.traveler_id), case_id=case_id)
+    if not ids.proof_id:
+        raise ValueError("verification proof is required")
+    row = conn.execute("SELECT COALESCE(MAX(revision),0) FROM identity_link WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                       (tenant_id, ids.link_id)).fetchone()
+    full_v1.append_identity(conn, _identity_record(tenant_id=tenant_id, ids=ids, revision=int(row[0]) + 1,
+                                                    status="VERIFIED", proof_id=ids.proof_id), case_id=case_id)
 
 
 def revoke_identity(conn: Any, *, tenant_id: str, case_id: str, ids: IdentityIds, revocation_id: str) -> None:
     """Append, never erase, a REVOKED revision so restart and other workers agree."""
-    row = conn.execute("""SELECT COALESCE(MAX(revision),0) FROM identity_link
-                          WHERE tenant_id=%s AND id=%s AND case_id=%s""",
+    row = conn.execute("""SELECT revision FROM identity_link
+                          WHERE tenant_id=%s AND id=%s AND case_id=%s
+                          ORDER BY revision DESC LIMIT 1 FOR UPDATE""",
                        (tenant_id, ids.link_id, case_id)).fetchone()
-    if row is None or row[0] == 0:
+    if row is None:
         raise ValueError("identity link not found")
     full_v1.append_identity(conn, _identity_record(tenant_id=tenant_id, ids=ids, revision=int(row[0]) + 1,
-                                                    status="REVOKED", proof_id=ids.traveler_id,
+                                                    status="REVOKED", proof_id=ids.proof_id,
                                                     revocation_id=revocation_id), case_id=case_id)
 
 
 def apply_handoff(conn: Any, *, event: HandoffEvent, work_id: str, owner: dict[str, Any],
                   occurred_at: str) -> HandoffState:
     """Apply handoff with Case owner_revision as the durable compare-and-set version."""
-    case = case_repository.get_case(conn, tenant_id=event.tenant_id, case_id=event.case_id)
+    case = case_repository.get_case(conn, tenant_id=event.tenant_id, case_id=event.case_id, for_update=True)
     if case is None:
         raise ValueError("case not found")
+    if (event.kind == "TAKEOVER") != (owner.get("actor_kind") == "HUMAN"):
+        raise ValueError("handoff owner actor_kind does not match event")
+    rows = conn.execute("""SELECT id::text FROM outbox_event WHERE tenant_id=%s AND aggregate_type='Case'
+                           AND aggregate_id=%s AND event_type IN ('Conversation.TAKEOVER','Conversation.RETURN')""",
+                        (event.tenant_id, event.case_id)).fetchall()
     current = HandoffState(event.tenant_id, event.case_id,
                            "AI" if case["current_owner"].get("actor_kind") == "AI_AGENT" else "HUMAN",
-                           int(case["owner_revision"]))
+                           int(case["owner_revision"]), frozenset(str(row[0]) for row in rows))
     transition = apply_event(current, event)
     if transition.outcome != "APPLIED":
         return current
-    revision = full_v1.take_over(conn, tenant_id=event.tenant_id, case_id=event.case_id,
-                                 work_id=work_id, owner=owner)
+    revision = case_repository.take_over_ownership(
+        conn, tenant_id=event.tenant_id, case_id=event.case_id, new_owner=owner,
+        expected_owner_revision=int(case["owner_revision"]),
+    )
+    conn.execute(
+        """INSERT INTO ownership (tenant_id,case_id,work_id,scope,owner_revision,actor_kind,actor_id)
+           VALUES (%s,%s,NULL,'REPLY',%s,%s,%s), (%s,%s,%s,'EXECUTION',%s,%s,%s)""",
+        (event.tenant_id, event.case_id, revision, owner["actor_kind"], owner["actor_id"],
+         event.tenant_id, event.case_id, work_id, revision, owner["actor_kind"], owner["actor_id"]),
+    )
     outbox_inbox_repository.append_next_outbox_event(
         conn, tenant_id=event.tenant_id, event_id=event.event_id, aggregate_type="Case",
         aggregate_id=event.case_id, event_type=f"Conversation.{event.kind}", schema_version="1.0",
@@ -153,14 +173,23 @@ def apply_handoff(conn: Any, *, event: HandoffEvent, work_id: str, owner: dict[s
         occurred_at=occurred_at, resource_revision=revision,
     )
     return HandoffState(event.tenant_id, event.case_id, transition.state.mode, revision,
-                        frozenset({event.event_id}))
+                        current.applied_event_ids | frozenset({event.event_id}))
 
 
 def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resolver: PersistentIdentityResolver,
                          read_state: Callable[[str, str], HandoffState | None], event_id: str,
                          occurred_at: str, reply_kwargs: dict[str, Any]) -> str | None:
     """Render public text and append delivery intent in one transaction; no channel I/O occurs here."""
+    # The Case row serializes a reply against a concurrent human take-over.
+    case = case_repository.get_case(conn, tenant_id=output.tenant_id, case_id=output.case_id, for_update=True)
+    if case is None:
+        return None
+    persisted = HandoffState(output.tenant_id, output.case_id,
+                             "AI" if case["current_owner"].get("actor_kind") == "AI_AGENT" else "HUMAN",
+                             int(case["owner_revision"]))
     state = read_state(output.tenant_id, output.case_id)
+    if state is None or state != persisted:
+        state = persisted
     if state is None or not decide_output(state, output).allowed:
         return None
     text = prepare_reply(subject=subject, output=output, access=ReplyAccess(resolver, read_state), **reply_kwargs)

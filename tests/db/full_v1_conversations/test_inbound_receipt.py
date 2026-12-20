@@ -20,9 +20,11 @@ def test_identity_link_revision_is_durable_across_resolvers(conn, admin_database
         admin.execute("INSERT INTO operating_organization (id,name) VALUES (%s,%s)",
                       (organization_id, f"conversation-{organization_id}"))
         admin.execute("UPDATE tenant SET organization_id=%s WHERE id=%s", (organization_id, tenant_a))
+        admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,'eng02_test_app_user')",
+                      (tenant_a, actor_id))
     case_id = str(uuid.uuid4())
     subject = Subject(tenant_a, "trusted-web", "opaque-channel-subject")
-    ids = IdentityIds(*(str(uuid.uuid4()) for _ in range(5)))
+    ids = IdentityIds(*(str(uuid.uuid4()) for _ in range(6)))
     with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
         case_repository.create_case(conn, tenant_id=tenant_a, case_id=case_id, case_type="BOOKING",
                                     demand_revision=1,
@@ -62,8 +64,6 @@ def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, tenan
                 "conversation_id": message.conversation_id,
                 "case_id": message.case_id,
             },
-            "inbox_event_id": event_id,
-            "processed_at": "2026-12-20T00:00:00+00:00",
         }
         with repo_db.tenant_transaction(conn, tenant_a):
             return receive_inbound_message(

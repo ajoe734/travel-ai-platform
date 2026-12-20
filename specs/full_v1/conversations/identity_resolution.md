@@ -144,6 +144,22 @@ python -m pytest -q tests/full_v1/conversations --tb=short
 | R1 Finding 3 / V1-AT-053 | `queue_customer_reply` 只接 `prepare_reply` 成功回傳值；既有 `insight_repository.asset_has_invalid_ancestor` 仍阻擋 `COMPLAINT_EVIDENCE` 行銷用途 | 無單號客訴維持公開固定引導，不讀私單；本模組沒有把附件升格為 MARKETING。 | complaint/asset 建檔與權利的 DB acceptance 屬既有 aftercare/sources suite，未以 mock 取代。 |
 | 新 receipt 綁定缺口 | `inbound.py::_validate_receipt`；`test_receipt_validates_schema_environment_hash_and_subject_binding` | 改 Case 或 conversation 的相同 capture 在 repository 前拒絕；空 inbox_event_id/processed_at 也拒絕。 | PG inbox suite同上。 |
 
+### 第 3 輪退修補充（候選待建）
+
+本輪先以正式 PG fixture 修正兩個可重現的阻斷條件：組織化 tenant 在
+`store_transaction` 前建立 `store_membership`，且 raw capture 不再把每次重送都會改變的
+`inbox_event_id`／`processed_at` 納入 SHA-256。`IdentityIds.proof_id` 現為獨立的驗證證據；
+`traveler_id` 不再寫到 `identity_link.proof_id`。`case_repository.take_over_ownership` 可帶
+`expected_owner_revision`，而 durable handoff 鎖定 Case、以條件式 CAS 更新並從耐久 outbox
+載入已套用事件。對客 reply 亦先鎖定 Case 並從同一列重讀 owner revision，避免人工接手與
+AI 回覆交錯。
+
+| Finding／驗收項 | 正式位置 | 本輪實測結果 | 未驗項與限制 |
+| --- | --- | --- | --- |
+| R3 PG fixture／重送 | `test_inbound_receipt.py` | 本機 command 收集 2 個 PG case，均因未設定 disposable PG URL 而 skip；fixture 已用 `eng02_test_app_user` membership，replay payload 僅雜湊穩定 capture。 | 必須由 hosted disposable PostgreSQL 執行 migrations 0001–0014。 |
+| R3 proof、revision 與耐久 resolver | `durable.py`、`test_durable.py` | `/tmp/fv1channels-venv/bin/python -m pytest -q tests/full_v1/conversations/test_durable.py --tb=short`：3 passed。涵蓋 proof/subject 分離、conversation mismatch 與撤權鎖定。 | SQL/RLS 並發行為只可由 PG acceptance 證明。 |
+| R3 owner CAS／reply lock | `case_repository.py::take_over_ownership`、`durable.py::{apply_handoff,queue_customer_reply}` | `python3 -m compileall -q services/conversations/durable.py db/repository/case_repository.py` exit 0；`python3 scripts/validate_repository.py` passed。 | 本 VM 未有 DB URL；需 hosted PG 併發測試與 OrderTerms/reply outbox 實測。 |
+
 本輪本機命令（Python 3、`/tmp/fv1channels-venv`）：
 
 ```text
