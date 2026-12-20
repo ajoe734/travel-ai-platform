@@ -87,3 +87,10 @@ Antigravity 退修基線為 ecacccee35d6d4d6558bc57ae5d73eb53496ba05。dc278ce17
 | 053、057 | 沿用上表 draft_guard、channel_source、if_match 與查回比對 | changed、stale 與既有素材及來源回歸，舊版不得覆寫 |
 
 執行授權的 manifest_hash 依 AuthorizationService.issue_execution_authorization 將 item_id 排序後計算。批准型授權可綁完整批准清單或當前渠道單項。若只持有其他子集的雜湊，無法證明該渠道包含在內，拒絕派送。執行任務和 attempt 仍保留含 publication_id 的計畫雜湊。批准型測試以既有 ENG-08 批准和 PostgresAuthorizationRepository.put_authorization 寫入授權，驗證範圍為排程重驗，未測外部授權簽發服務。
+
+### 退修前後證據
+
+- [舊程式加回歸案例 dc278ce](https://github.com/ajoe734/travel-ai-platform/actions/runs/50593474784/job/156112265008) 執行 pytest tests/db -v 退出 1，824 通過、12 失敗。F1 owner、F2 retry_guard、F4 auth_ok 卡在 BLOCKED。F3 empty 與 blank 誤判 MATCH，bad_time 拋 ValueError，readonly_diff 與 readonly_bad 待查時誤判 RESTRICTED。另四例因模擬渠道未提供 lookup_publication 及三個 LIVE 案例多等一次 PENDING，不能作為產品缺陷證據。前者於 c0aee16 補齊，後者於 84a6bad 修正。中間版 [657de76](https://github.com/ajoe734/travel-ai-platform/actions/runs/50593737130/job/156113069930) 與 [0c7752b](https://github.com/ajoe734/travel-ai-platform/actions/runs/50593872749/job/156113496053) 分別 834、837 通過，各有上述三例失敗，均退出 1。
+- F5 以 git archive 匯出 ecacccee，加入 84a6bad 的 tests/full_v1/publication/test_check_guard.py，執行 python -m pytest -q tests/full_v1/publication/test_check_guard.py 退出 1，正式 _save 與 event 將 POLICY_DENIED 遺失為 None。此單測以替身接收持久化呼叫，正式 PG 覆蓋見下。F3 在 c1d8fe7 加入 800e57e 的 test_periodic_plan.py 以相同 pytest 選項重跑，空引用仍命中 matches，1 失敗、13 通過，退出 1。
+- 84a6baddb6b379e774a51a578ed7c1cce1ffa1a5 的 [提交 CI](https://github.com/ajoe734/travel-ai-platform/actions/runs/50594325413/job/156114863686) 和 [PR CI](https://github.com/ajoe734/travel-ai-platform/actions/runs/50594332214) 均通過。提交的 pytest tests/db -v 退出 0，840 通過，含上述 30 個排程案例，無失敗或略過。validate 及 db-migration-lifecycle 均通過。本機 python -m pytest -q tests/full_v1/publication 為 110 通過，python -m pytest -q tests --ignore=tests/db 為 2957 通過，均退出 0。交審提交只補此驗收紀錄，最終 CI 以 PR 同版結果為準。
+- 本機未設定 ENG02_ADMIN_DATABASE_URL，排程單檔在 0c7752b 略過 30 例，未計入通過。未啟動本機資料庫、瀏覽器或產品服務，未執行真實渠道寫入、通知送達與部署。
