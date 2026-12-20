@@ -243,3 +243,35 @@ def test_refund_reversal_and_reply_owner(conn, tenant_a, setup):
         with pytest.raises(ValueError, match="回覆權"):
             delivery_target(conn, source, source.actor, action)
     assert len(source.calls) == 1
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_exception_requires_current_approval(conn, tenant_a, setup, revoked):
+    from db.repository import approval_repository as approvals
+
+    source, service, args, _ = setup
+    source.changes["limit"] = 50
+    request = approve(conn, tenant_a, setup)
+    preview = source.approved
+    assert preview["plan"]["decision"]["discretionary"] == "10"
+    with pytest.raises(ValueError, match="例外"):
+        service.execute(conn, **request)
+    with db.tenant_transaction(conn, tenant_a):
+        approval_id = uid()
+        by = dict(actor_kind="EMPLOYEE", actor_id=uid())
+        approvals.approve_decision(conn, tenant_id=tenant_a, decision_id=preview["id"], reviewed_revision=1,
+            selected_option_id="APPROVE_EXCEPTION", approval_id=approval_id, approved_by=by,
+            verified_actor_ref="verified", approved_payload=preview["plan"], policy_version="v1",
+            payload_hash=preview["hash"], scope_manifest=[{"item_id": source.item}],
+            approved_at="2020-01-01T00:00:00Z", expires_at="2100-01-01T00:00:00Z")
+        if revoked:
+            approvals.revoke_approval(conn, tenant_id=tenant_a, revocation_id=uid(), approval_id=approval_id,
+                revoked_by=by, reason="商家撤回", effective_at="2021-01-01T00:00:00Z")
+    source.replies = ["SUCCEEDED"]
+    if revoked:
+        with pytest.raises(ValueError, match="撤回"):
+            service.execute(conn, **request)
+        assert not source.calls and balance(conn, tenant_a, args) == (0, 0)
+    else:
+        assert service.execute(conn, **request)["state"] == "SUCCEEDED"
+        assert balance(conn, tenant_a, args) == (0, 60)
