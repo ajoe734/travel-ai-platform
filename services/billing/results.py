@@ -113,3 +113,42 @@ def charge_result(conn, *, contract_id: str, kind: str, source_id: str):
         usage_kind=kind, usage_quantity=1, unit=unit, amount_minor_units=rate,
         currency=currency, currency_scale_ref=scale, occurred_at=at.isoformat(), evidence=evidence,
     )
+
+
+def record_usage_cost(conn, *, work_id: str, usage_id: str, cost_kind: str, quantity: int,
+                      unit: str, observed_at: datetime, manual_remediation: bool,
+                      amount_minor_units=None, currency=None, currency_scale_ref=None,
+                      provider_usage_ref=None):
+    """可信成本收集器提供用量事件與供應商最終金額，案件及接手紀錄取自工作。"""
+    store = tenant(conn)
+    work, usage = str(UUID(work_id)), str(UUID(usage_id))
+    if (type(quantity) is not int or quantity < 0 or type(manual_remediation) is not bool
+            or not unit.strip() or observed_at.utcoffset() is None):
+        raise ValueError("用量或時間無效")
+    if amount_minor_units is None:
+        if currency is not None or currency_scale_ref is not None:
+            raise ValueError("未到成本不得帶幣別")
+        status = "INCOMPLETE"
+    else:
+        if (type(amount_minor_units) is not int or amount_minor_units < 0 or not currency
+                or not currency_scale_ref or not provider_usage_ref):
+            raise ValueError("缺少正式成本來源或金額")
+        status = "ACTUAL"
+    row = conn.execute(
+        """SELECT w.case_id::text,w.status,EXISTS (
+               SELECT 1 FROM work_event e WHERE e.tenant_id=w.tenant_id AND e.work_id=w.id
+                 AND e.event_type='work.taken_over')
+           FROM work w WHERE w.tenant_id=%s AND w.id=%s""", (store, work)
+    ).fetchone()
+    outcomes = {"COMPLETED": "SUCCEEDED", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}
+    if not row or row[1] not in outcomes:
+        raise RepositoryError("尚無工作終態")
+    return repo.record_operational_cost(
+        conn, tenant_id=store, cost_id=str(uuid4()), case_id=row[0], order_id=None,
+        business_key=f"usage:{usage}", request_hash=digest([work, usage, cost_kind, unit, quantity]),
+        cost_kind=cost_kind, outcome=outcomes[row[1]], cost_status=status,
+        manual_remediation=manual_remediation or row[2] or cost_kind == "HUMAN",
+        quantity=str(quantity), unit=unit, amount_minor_units=amount_minor_units,
+        currency=currency, currency_scale_ref=currency_scale_ref, provider_usage_ref=provider_usage_ref,
+        occurred_at=observed_at.isoformat(), evidence={"work_id": work, "usage_id": usage},
+    )
