@@ -116,9 +116,12 @@ PG 專項沿用 CI 的 ENG02_ADMIN_DATABASE_URL，僅供本機可拋棄叢集的
 初始化及兩次重啟則固定為三次退出 0、只首次 seeded、兩表各兩列與版本完全一致，持續維持
 `offline` 和 `application_ready=false`。既有 Case、Work、報價、訂單與跨店 RLS 檢查仍由同一入口回歸。
 
-本機只執行靜態／不需 PostgreSQL 的檢查；隔離 PostgreSQL 16 的實跑、同 SHA CI 與 Antigravity
-獨審結果須記入本卡 handoff。合併後由母卡 FV1-INTEGRATE 從此 `bootstrap` 接回正式應用與外部驗收；
-本卡不進行真實計費或對外呼叫。
+本機在候選前以 `python3 -m py_compile scripts/run_full_v1.py
+tests/db/full_v1_integration/test_bootstrap_billing_integrity.py` 與 `python3
+scripts/validate_repository.py` 通過；依 `db/requirements.txt` 的 VM 限制，未安裝 pytest／psycopg，
+故未在本機執行 PostgreSQL 或修正前後的動態退出碼。隔離 PostgreSQL 16 的實跑、同 SHA CI 與
+Antigravity 獨審結果須記入本卡 handoff，不能以此靜態結果替代。合併後由母卡 FV1-INTEGRATE 從此
+`bootstrap` 接回正式應用與外部驗收；本卡不進行真實計費或對外呼叫。
 
 ### FV1-INTEGRATE-DEV-8 逐店核對固定案件內容
 
