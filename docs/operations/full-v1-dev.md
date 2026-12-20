@@ -99,3 +99,18 @@ PG 專項沿用 CI 的 ENG02_ADMIN_DATABASE_URL，僅供本機可拋棄叢集的
 | 最終候選 | `tests/db/full_v1_integration/test_bootstrap_order_integrity.py` 再涵蓋同店改案及訂單版次偏差。完整 PG 16 回歸、`python3 scripts/validate_repository.py` 及 Antigravity2 獨審依本卡 handoff 的同一 SHA 查核。 |
 
 合併後由 FV1-INTEGRATE 從上述入口接回完整旅程，正式應用、供應商及真實交易未在此驗證。
+
+### FV1-INTEGRATE-DEV-8 逐店核對固定案件內容
+
+從包含 `f0d9da1` 的 dev `ef60cf9` 接續。每次啟動時，`scripts/run_full_v1.py` 的 `bootstrap` 在各店原有的 `store_transaction` 內以 `case_repository.get_case` 讀取案件。據點與案件識別須符合 `seed.ids`，類型與需求版本須符合 `seed.baseline` 的 `BOOKING` 與 `1`，狀態須為 `create_case` 寫入的 `OPEN`。缺件或內容不符時顯示「案件內容不符」並退出 1，不補種。請保留原庫供查核，另用新叢集初始化。這些固定值只適用於隔離種子。
+
+`tests/db/full_v1_integration/test_bootstrap_case_integrity.py` 透過既有 `launch` 執行正式入口。[純測試提交 626a39f 的 PostgreSQL 16 紀錄](https://github.com/ajoe734/travel-ai-platform/actions/runs/50598179168/job/156126887141) 中，`pytest tests/db -v` 退出 1，880 通過、6 失敗、0 略過。
+
+| 驗收情境 | 舊入口實測 | 修正版驗收方式 |
+|---|---|---|
+| 北店、南店各自將需求版本改為 2 | 均誤退 0。依據點 ID 排序的兩筆案件 xmin 分別為 5937／5934、5971／5974 | `test_case_drift` 要求退出 1 並回報案件內容不符 |
+| 各店分別改為 ARCHIVED 或將類型改為 APPROVAL | 四例皆誤退 0。六例重啟前後快照均一致 | 同案比對兩店案件、對話關聯、Work、報價、訂單、完成證據、分項與通知整列及 xmin |
+| 初始化及連續兩次重啟 | 三次退出 0 | `test_cases_survive_two_restarts` 要求僅首次寫入、快照一致、維持 `offline` 與 `application_ready=false` |
+| 缺件、識別與隔離 | 遷移 0001、0002、0004 的複合外鍵禁止保留關聯時直接刪除或改號 | 核對查無案件及識別不符的拒絕分支，不停用外鍵。保留固定對話、Work 與跨店不可見檢查 |
+
+修正版的同 SHA 實跑結果與 PR 見本卡 handoff。由 Antigravity 獨審入口、資料庫證據與離線限制。合併後由 FV1-INTEGRATE 從上述 `bootstrap` 接回，正式應用與外部驗收仍由原卡追蹤。
