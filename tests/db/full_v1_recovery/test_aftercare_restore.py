@@ -1,15 +1,17 @@
 """正式 Aftercare 逾時後備份，還原後只核對原收款方。"""
 import json
 from functools import partial
+from uuid import UUID
 
 import psycopg
 from psycopg.conninfo import make_conninfo
 
 from db import migrate
 from db.repository import db, ops_repository as ops
-from scripts.full_v1_recovery import SOURCE_MARKER, _check_empty_and_marker
+from scripts.full_v1_recovery import REHEARSAL_ACTOR, SOURCE_MARKER, _check_empty_and_marker
 from services.aftercare.service import Aftercare
 from tests.db import conftest as fixtures
+from tests.db.full_v1_execution._helpers import setup_store
 from tests.db.full_v1_aftercare import test_application as app
 from tests.db.full_v1_recovery.test_publication_worker_restore import _restore, _migrated_schema
 from tests.db.full_v1_recovery.test_restore_rehearsal import mark_recovery_pair, recovery_sandbox
@@ -22,7 +24,9 @@ def test_refund_lookup_after_restore(recovery_sandbox, capsys):
     with psycopg.connect(**admin, autocommit=True) as conn:
         _check_empty_and_marker(conn, admin["dbname"], SOURCE_MARKER, "來源未標記", "來源非空")
         migrate.upgrade(conn, migrate.discover_migrations(), None)
-    tenant = fixtures.make_tenant(make_conninfo(**admin))
+    store = setup_store(make_conninfo(**admin), make_conninfo(**cfg["source_app"]),
+                        actor_id=UUID(REHEARSAL_ACTOR))
+    tenant = store["tenant_id"]
     with db.connect(make_conninfo(**cfg["source_app"])) as conn:
         setup = app.setup.__wrapped__(
             conn, tenant, partial(fixtures._make_case, conn), partial(fixtures._make_work, conn),
