@@ -22,13 +22,14 @@ class Source:
         self.calls = []
         self.replies = []
         self.changes = {}
+        self.subject = dict(actor_kind="CUSTOMER", actor_id=uid())
         self.approved = None
 
     def permits(self, conn, actor, purpose, resource):
         return actor == self.actor
 
     def current(self, conn, actor, order, operation, option):
-        source = dict(order_revision=order["revision"], quote_hash=order["quote_hash"],
+        source = dict(subject=self.subject, order_revision=order["revision"], quote_hash=order["quote_hash"],
             order_id=order["order_id"], tenant_id=order["tenant_id"], operation=operation,
             segment="A", segments=["A"], impacts={}, owner="support", account="mock-collector",
             policy_version="v1", evidence="verified-source", enabled=True, conflict=False,
@@ -38,9 +39,17 @@ class Source:
             connector=self.connector, expires_at="2100-01-01T00:00:00Z")
         return dict(source, **self.changes)
 
-    def proofs(self, conn, actor, digest):
-        return dict(kind="CUSTOMER", hash=self.approved, accepted=True, revoked=False,
-                    issued_at="2020-01-01T00:00:00Z", expires_at="2100-01-01T00:00:00Z", ref="consent"), None
+    def consent_ref(self, conn, actor, digest):
+        return self.approved["id"]
+
+    def confirmation(self, tenant, evidence_ref):
+        plan = self.approved["plan"]
+        return dict(tenant_id=tenant, case_id=dict(tenant_id=tenant, id=plan["order"]["case_id"]),
+            subject=self.subject, target_type="RemedyPreview", target_id=self.approved["id"],
+            target_revision=plan["order"]["revision"], target_hash=self.approved["hash"],
+            purpose=plan["operation"], confirmation_nonce_id=evidence_ref, evidence_ref=evidence_ref,
+            method="TEXT_CONFIRMATION", response="EXPLICIT_ACCEPT", issued_at="2020-01-01T00:00:00Z",
+            expires_at="2100-01-01T00:00:00Z")
 
     def reply(self, cmd, method):
         assert self.conn.info.transaction_status == TransactionStatus.IDLE
@@ -79,7 +88,7 @@ def approve(conn, tenant, setup):
     source, service, args, _ = setup
     with db.tenant_transaction(conn, tenant):
         preview = service.preview(conn, **args)
-    source.approved = preview["hash"]
+    source.approved = preview
     return dict(tenant_id=tenant, actor=source.actor, preview=preview["id"])
 
 

@@ -8,7 +8,8 @@ from psycopg.pq import TransactionStatus
 
 from db.repository import credit_repository as credit, execution_repository as tasks
 from db.repository import refund_repository as refunds, remedy_repository as remedies
-from db.repository import db
+from db.repository import db, approval_repository as approvals
+from services.authorization.repository import PostgresAuthorizationRepository
 from db.repository.outbox_inbox_repository import append_outbox_event
 from services.authorization.canonical_json import payload_hash
 from services.billing.results import tenant
@@ -20,7 +21,8 @@ class Authority(Protocol):
     """以當前登入身分核對 actor、目的、資源歸屬。不存在、撤回或過期需拒絕。"""
     def permits(self, conn, actor, purpose, resource) -> bool: ...
     def current(self, conn, actor, order, operation, option) -> dict: ...
-    def proofs(self, conn, actor, digest) -> tuple[dict | None, dict | None]: ...
+    def consent_ref(self, conn, actor, digest) -> str: ...
+    def confirmation(self, tenant, evidence_ref) -> dict: ...
 
 
 def uid():
@@ -115,7 +117,41 @@ class Aftercare:
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                      (tenant(conn), preview, order["case_id"], complaint_id, order_id, payment_id,
                       work_id, order["revision"], source["policy_version"], digest, Jsonb(plan), source["expires_at"]))
+        if plan["decision"]:
+            approvals.create_decision_request(conn, tenant_id=tenant(conn), decision_id=preview,
+                revision=1, work_id=work_id, decision_type="AFTERCARE_EXCEPTION",
+                options=[dict(option_id="APPROVE_EXCEPTION", description="同意本次例外"),
+                         dict(option_id="KEEP_ORIGINAL", description="維持原條件")],
+                payload_hash=digest, target_revision=order["revision"], expires_at=source["expires_at"],
+                requested_role="MERCHANT", display_payload=plan)
         return dict(id=preview, hash=digest, plan=plan)
+
+    def _proofs(self, conn, actor, preview, plan, digest):
+        store, now = tenant(conn), clock(conn).isoformat()
+        order, source = plan["order"], plan["source"]
+        consent = exception = None
+        if plan["decision"]:
+            decision = approvals.get_decision_request(conn, tenant_id=store, decision_id=preview)
+            row = conn.execute("""SELECT id::text,approved_at,expires_at FROM approval_record
+                WHERE tenant_id=%s AND decision_id=%s AND payload_hash=%s AND policy_version=%s
+                AND reviewed_revision=%s AND approved_payload=%s""",
+                (store, preview, digest, source["policy_version"], decision["revision"], Jsonb(plan))).fetchone()
+            check(row and decision["selected_option_id"] == "APPROVE_EXCEPTION"
+                  and approvals.approval_is_effective(conn, tenant_id=store, approval_id=row[0], now=now),
+                  "例外尚未批准或已撤回")
+            exception = dict(kind="MERCHANT", hash=digest, ref=row[0], issued_at=row[1].isoformat(),
+                expires_at=row[2].isoformat() if row[2] else source["expires_at"], accepted=True, revoked=False)
+        if plan["operation"] not in MESSAGES:
+            repository = PostgresAuthorizationRepository(conn, tenant_id=store, authority=self.authority)
+            ref = self.authority.consent_ref(conn, actor, digest)
+            proof = repository.record_consent(ref, now)
+            check(proof["case_id"]["id"] == order["case_id"] and proof["subject"] == source["subject"]
+                  and proof["target_type"] == "RemedyPreview" and proof["target_id"] == str(UUID(preview))
+                  and proof["target_revision"] == order["revision"] and proof["purpose"] == plan["operation"]
+                  and proof["target_hash"] == digest, "旅客同意與試算不符")
+            consent = dict(kind="CUSTOMER", hash=digest, ref=proof["id"], issued_at=proof["issued_at"],
+                           expires_at=proof["expires_at"], accepted=True, revoked=False)
+        return consent, exception
 
     def _claim(self, conn, actor, preview):
         store = tenant(conn)
@@ -134,11 +170,12 @@ class Aftercare:
         if existing:
             check(existing[1] == digest, "相同操作內容不同")
             return dict(id=existing[0], state=existing[2])
+        approvals.lock_authority(conn, store)
         payment = order.get("payment", {})
         current = self._plan(conn, actor, order["order_id"], order["work_id"], op, plan["option"],
                              order["complaint_id"], payment.get("id"))
         check(payload_hash(current) == digest, "試算已變，需重新確認")
-        consent, exception = self.authority.proofs(conn, actor, digest)
+        consent, exception = self._proofs(conn, actor, preview, current, digest)
         authorize(current, consent, exception, clock(conn))
         if op in ("CANCEL", "RESCHEDULE") or op in MESSAGES:
             check(not conn.execute("""SELECT 1 FROM remedy_action a JOIN remedy_preview p
