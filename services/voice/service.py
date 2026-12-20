@@ -187,8 +187,10 @@ class VoiceService:
         return evidence if evidence == stored else None
 
     def interrupt_for_correction(self, conn: Any, *, tenant_id: str, session_id: str,
-                                 expected_demand_revision: int) -> int:
-        """只中斷事件所屬的需求版本，重送時不得改用最新版本。"""
+                                 expected_demand_revision: int, expected_resume_count: int) -> int:
+        """改口只適用於事件產生時的需求版本與通話續接代次。"""
+        if type(expected_resume_count) is not int or expected_resume_count < 0:
+            raise VoiceStateConflict("invalid resume count")
         if type(expected_demand_revision) is not int:
             raise VoiceStateConflict("invalid voice revision")
         locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
@@ -200,6 +202,8 @@ class VoiceService:
             raise VoiceStateConflict("only an ACTIVE session with current ownership may interrupt")
         if case["demand_revision"] != expected_demand_revision:
             raise VoiceStateConflict("stale demand revision")
+        if voice_repository.resume_count(conn, tenant_id=tenant_id, session_id=session_id) != expected_resume_count:
+            raise VoiceStateConflict("stale resume count")
         prior, next_revision = case_repository.revise_demand_with_prior(conn, tenant_id=tenant_id, case_id=case["id"])
         voice_repository.interrupt_for_new_demand(
             conn, tenant_id=tenant_id, case_id=case["id"], prior_demand_revision=prior,

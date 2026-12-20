@@ -206,7 +206,7 @@ class InsightService:
             raise InsightError("OBSERVED_FACT_SOURCE_REQUIRED")
         if query_version in ("improvement-v1", "improvement-v2"):
             try:
-                validate_source_binding(observed_facts, evidence_refs)
+                validate_source_binding(observed_facts, evidence_refs, coverage)
             except ValueError as exc:
                 raise InsightError("IMPROVEMENT_SOURCE_BINDING_INVALID") from exc
         if any("source_ref" in hypothesis for hypothesis in hypotheses):
