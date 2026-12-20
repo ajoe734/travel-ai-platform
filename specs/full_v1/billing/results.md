@@ -61,3 +61,17 @@
 - 未執行真實交易、通知、部署或外部驗收。
 - `python -m pytest tests --ignore=tests/db -q --tb=line` 退出 0，2951 通過，1327 警告。
 - `python3 scripts/validate_repository.py` 與 `git diff --check origin/dev` 退出 0，僅靜態檢查。
+
+### PR #247 首輪 CI 修正
+
+組織門市須由 `StoreSession.switch` 選店，在每次 `StoreSession.command` 內使用
+`ctx.conn`。底層 `store_transaction` 同時設定 tenant 和 actor。單獨使用
+`tenant_transaction` 僅適用未加入組織的舊租戶。本次只改測試與說明，未放寬 0014 的 RLS。
+
+| 觸發情境 | 原始碼依據與修改位置 | 舊版重現與修正版結果 | 命令與證據 | 未驗範圍 |
+| --- | --- | --- | --- | --- |
+| 組織門市工作計費與匯出 | [test_work_fee_and_cost_export](../../../tests/db/full_v1_billing/test_result_consumers.py) 原以 work_factory 在無 actor 的交易新增工作，觸發 fv1_store_guard。改用 seed.baseline 的北店工作，在門市命令內完成及重播，另驗已完成工作在缺 actor 時不可讀 | 2495a578f6e28d20319cd9cd5d7068e7be8b441d 於建立工作時失敗，812 通過、1 失敗。c1c237c9809786c05842085dcb040d806c852337 的 813 項全通過，含上表四項 PG 案例 | hosted PostgreSQL `pytest tests/db -v`，[退出 1](https://github.com/ajoe734/travel-ai-platform/actions/runs/50590954595/job/156104571637) → [退出 0](https://github.com/ajoe734/travel-ai-platform/actions/runs/50591541843/job/156106349040)，443 警告 | 合成資料，未連真實供應商或部署 |
+| 切店與多幣別查核 | 同案例依 fee.id、契約版本和 USD 選取明細，核對兩店各自原有費用與南店無北店成本 | 舊版在建立工作時即中止，未執行這些斷言。修正版同一 PG job 通過 | 同上，另有 [push 檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/50591536828) 通過 | 未使用真實匯率 |
+
+修正版沿用上列本機命令，帳務 20 通過、非 DB 2951 通過、DB 147 略過，
+靜態檢查退出 0。上述 hosted 結果對應測試修正版，文件收尾 SHA 及其 CI 另由原卡追蹤。
