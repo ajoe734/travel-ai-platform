@@ -204,6 +204,8 @@ def _unique_rows(sources, start=None, end=None):
                     missing_costs=tuple(sorted(set(previous.missing_costs) | set(row.missing_costs))),
                     missing_refund_allocation=(previous.missing_refund_allocation
                                                or row.missing_refund_allocation),
+                    unreconciled_order_snapshot=(previous.unreconciled_order_snapshot
+                                                 or row.unreconciled_order_snapshot),
                 )
             elif parse_timestamp(previous.at) != instant or replace(previous, at=row.at) != row:
                 raise ValueError("conflicting work or case snapshot")
@@ -273,10 +275,25 @@ def _reconcile_order_granularity(rows):
                 if carries_unallocated_cost or not (is_total_replica or is_slice_replica):
                     unresolved = True
 
+        # A whole-order snapshot can be an amount replica while still saying
+        # that its refund has no formal payment allocation.  Do not retain it
+        # as a second order, but carry that uncertainty to the authoritative
+        # payment slices: no slice may claim a known adjusted-revenue result.
+        missing_refund_allocation = any(
+            aggregate.missing_refund_allocation for aggregate in aggregates)
         if unresolved:
-            reconciled.extend(replace(row, unreconciled_order_snapshot=True) for row in allocations)
+            reconciled.extend(replace(
+                row,
+                missing_refund_allocation=(row.missing_refund_allocation
+                                           or missing_refund_allocation),
+                unreconciled_order_snapshot=True,
+            ) for row in allocations)
         else:
-            reconciled.extend(allocations)
+            reconciled.extend(replace(
+                row,
+                missing_refund_allocation=(row.missing_refund_allocation
+                                           or missing_refund_allocation),
+            ) for row in allocations)
     return reconciled
 
 
@@ -358,6 +375,7 @@ def _measures(kind, rows):
                     "estimated_cost": sum(estimates.values()) if estimates else None, **unit},
                    {**links, "missing_costs": dict(sorted(missing.items())),
                     "estimated_costs": dict(sorted(estimates.items())),
+                    "missing_refund_allocations": missing_refunds,
                     "unreconciled_order_snapshots": sum(
                         o.unreconciled_order_snapshot for o in orders)})
 

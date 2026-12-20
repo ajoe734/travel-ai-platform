@@ -472,6 +472,59 @@ def test_payment_reconciliation_precedes_window_and_profit_coverage_is_per_order
         130, 2)
 
 
+def test_refund_and_snapshot_gaps_survive_dedupe_in_both_source_orders():
+    """Replica reconciliation never turns refund/snapshot uncertainty into completeness."""
+    p1 = Order(id="p1", at="2026-01-01T10:00:00Z", currency="TWD",
+               currency_scale_ref="twd-v1", revenue=40, refund=0, costs={"model": 5},
+               verified_order_id="o", allocation_id="p1")
+    p2 = Order(id="p2", at="2026-01-01T11:00:00Z", currency="TWD",
+               currency_scale_ref="twd-v1", revenue=60, refund=0, costs={"model": 5},
+               verified_order_id="o", allocation_id="p2")
+    platform = Source(tenant_id="t", store_id="t", ref="platform", version="v1",
+                      updated_at="2026-01-04T00:00:00Z", timezone="UTC", kind="order",
+                      date_basis="payment", rows=(p1, p2))
+
+    def metrics(sources):
+        return {item["metric_key"]: item for item in calculate_observations(
+            sources, tenant_id="t", store_id="t", case_id="c", start=date(2026, 1, 1),
+            end=date(2026, 1, 2), minimum_sample=1,
+        )}
+
+    # A direct allocation gap leaves known actual cost visible but makes both
+    # adjusted revenue and post-known-cost contribution unknown.
+    direct = metrics((replace(platform, rows=(replace(p1, missing_refund_allocation=True),)),))
+    assert direct["refund_adjusted_revenue"]["numerator"]["value"] is None
+    assert (direct["known_cost_contribution"]["numerator"]["value"],
+            direct["known_cost_contribution"]["numerator"]["known_cost"],
+            direct["known_cost_contribution"]["coverage"]["missing_refund_allocations"],
+            direct["known_cost_contribution"]["coverage"]["partial"]) == (None, 5, 1, True)
+
+    # A whole-order replica must stay out of the amount/count, while its
+    # unallocated refund remains a gap on the authoritative payment slices.
+    aggregate = replace(p1, id="pms-o", revenue=100, allocation_id=None, costs={},
+                        missing_refund_allocation=True)
+    combined = metrics((platform, replace(platform, ref="pms", rows=(aggregate,))))
+    assert combined["refund_adjusted_revenue"]["numerator"]["value"] is None
+    assert (combined["refund_adjusted_revenue"]["denominator"]["value"],
+            combined["known_cost_contribution"]["numerator"]["known_cost"],
+            combined["known_cost_contribution"]["coverage"]["partial"]) == (1, 10, True)
+
+    # Same-allocation replicas retain their explicit reconciliation flag no
+    # matter whether that source sorts before or after the formal source.
+    for ref in ("aaa", "zzz"):
+        flagged = replace(platform, ref=ref, rows=(replace(
+            p1, unreconciled_order_snapshot=True),))
+        for item in metrics((platform, flagged)).values():
+            assert item["coverage"]["unreconciled_order_snapshots"] == 1
+            assert item["coverage"]["partial"] is True
+
+    clean = metrics((platform, replace(platform, ref="pms", rows=(replace(
+        p1, id="pms-o", revenue=100, allocation_id=None, costs={}),))))
+    assert all(item["coverage"]["complete"] is True for item in clean.values())
+    assert all(item["coverage"]["missing_refund_allocations"] == 0 for item in clean.values())
+    assert all(item["coverage"]["unreconciled_order_snapshots"] == 0 for item in clean.values())
+
+
 def test_workflow_validation_guards_fail_before_db_access():
     svc = InsightService()
     with pytest.raises(InsightError, match="CASH_SAVINGS_REQUIRES_EVIDENCE"):
