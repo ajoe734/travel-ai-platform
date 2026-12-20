@@ -160,3 +160,44 @@ class ConversationTest(unittest.TestCase):
         for change in (dict(environment="PRODUCTION"), dict(revision=2), dict(cases=[ref(2)])):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 validate(dict(thread(), **change), **SCOPE)
+
+    def test_delivery_history(self):
+        record = thread()
+        response = dict(record["events"][0], event_type="HUMAN_RESPONSE", sequence=4,
+                        aggregate_version=4, event_id=uid(44), channel_sequence=2,
+                        source_event_id="human", actor=dict(actor_kind="EMPLOYEE", actor_id=uid(52)))
+        accepted = dict(response, event_type="DELIVERY", sequence=5, aggregate_version=5,
+                        event_id=uid(45), channel_sequence=3, causation_id=uid(44),
+                        source_event_id="accepted", actor=dict(actor_kind="SYSTEM", actor_id=uid(53)),
+                        delivery=dict(BASE, attempt=1, status="ACCEPTED", external_ref="msg-1"))
+        delivered = dict(accepted, sequence=6, aggregate_version=6, event_id=uid(46),
+                         source_event_id="delivered", channel_sequence=4,
+                         delivery=dict(accepted["delivery"], status="DELIVERED"))
+        record["events"].extend([response, accepted, delivered])
+        record["revision"] = 6
+        events = validate(record, **SCOPE)["events"]
+        self.assertEqual([e["delivery"]["status"] for e in events[-2:]], ["ACCEPTED", "DELIVERED"])
+        delivered["delivery"]["external_ref"] = "other"
+        with self.assertRaisesRegex(ValueError, "delivery external_ref"):
+            validate(record, **SCOPE)
+        delivered["delivery"]["external_ref"] = "msg-1"
+        accepted["delivery"]["status"] = "FAILED"
+        with self.assertRaisesRegex(ValueError, "delivery status"):
+            validate(record, **SCOPE)
+
+    def test_source_scope_and_sequence(self):
+        record = thread()
+        record["conversations"][1]["account"] = ref(21)
+        with self.assertRaisesRegex(ValueError, "source_event_id"):
+            validate(record, **SCOPE)
+        record["events"][1]["producer"] = "other"
+        validate(record, **SCOPE)
+        record["events"][1]["session"] = ref(31)
+        with self.assertRaisesRegex(ValueError, "channel_sequence"):
+            validate(record, **SCOPE)
+        record["events"][1]["channel_sequence"] = 2
+        record["events"][1]["case"] = None
+        validate(record, **SCOPE)
+        record["events"][1]["actor"]["on_behalf_of_case_owner_revision"] = 1
+        with self.assertRaisesRegex(ValueError, "owner_revision"):
+            validate(record, **SCOPE)

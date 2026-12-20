@@ -89,7 +89,8 @@
           },
           "minItems": 1
         }
-      }
+      },
+      "description": "完整主線的 revision 等於唯一事件數。1.0 每個事件推進一版，aggregate_version 等於主線 sequence。channel_sequence 在 session 內唯一，允許晚到。"
     },
     "ChannelConversation": {
       "type": "object",
@@ -220,7 +221,8 @@
         "required": [
           "external_ref"
         ]
-      }
+      },
+      "description": "回執事件的 session 為目標渠道。同一次 attempt 可由受理進至送達，UNKNOWN 只供查核。送達不直接滿足 Work 的通知條件。"
     },
     "TranscriptSegment": {
       "type": "object",
@@ -579,12 +581,12 @@
               "task": false,
               "operation": false,
               "business_key": false,
-              "request_hash": false,
-              "owner_revision": false
+              "request_hash": false
             }
           }
         }
-      ]
+      ],
+      "description": "根事件 causation_id 為 null，尚未連案時 case 為 null。VOICE 沿用原 session 與案件。收件鍵沿用 0005，account 從 session 所屬 conversation 解析。相同事件可重播，來源鍵相同但內容或歸屬不同須隔離。"
     }
   }
 }

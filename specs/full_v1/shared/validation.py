@@ -10,8 +10,8 @@ from jsonschema import Draft202012Validator, FormatChecker, RefResolver
 HERE = Path(__file__).resolve().parent
 SCHEMA = json.loads((HERE / "contract.schema.json").read_text())
 STORE = {}
-conversation = json.loads((HERE / "conversation-event.schema.json").read_text())
-STORE[conversation["$id"]] = conversation
+CONVERSATION = json.loads((HERE / "conversation-event.schema.json").read_text())
+STORE[CONVERSATION["$id"]] = CONVERSATION
 for path in (HERE.parents[1] / "domain").rglob("*.schema.json"):
     schema = json.loads(path.read_text())
     STORE[schema["$id"]] = schema
@@ -45,6 +45,21 @@ def _index(rows, field):
 def _bind(index, key, value, field):
     if index.setdefault(key, value) != value:
         raise ValueError(field)
+
+
+def _record_delivery(attempts, event, cause):
+    if (not cause or cause["event_type"] not in ("AI_RESPONSE", "HUMAN_RESPONSE")
+            or cause["case"] != event["case"] or cause["visibility"] != "traveler_visible"):
+        raise ValueError("delivery causation_id")
+    delivery = event["delivery"]
+    key = (cause["event_id"], event["session"]["id"], delivery["attempt"])
+    previous, external_ref = attempts.get(key, (None, None))
+    if external_ref and delivery.get("external_ref", external_ref) != external_ref:
+        raise ValueError("delivery external_ref")
+    status = delivery["status"]
+    if previous in ("DELIVERED", "FAILED") or (previous and status == "QUEUED"):
+        raise ValueError("delivery status")
+    attempts[key] = (status, delivery.get("external_ref", external_ref))
 
 
 def _project_thread(record, environment):
@@ -99,14 +114,13 @@ def _project_thread(record, environment):
             raise ValueError("causation_id")
         kind = event["event_type"]
         expected_actor = {"AI_RESPONSE": "AI_AGENT", "HUMAN_RESPONSE": "EMPLOYEE"}.get(kind)
+        owner_revision = event["actor"].get("on_behalf_of_case_owner_revision")
+        if owner_revision is not None and event.get("owner_revision") != owner_revision:
+            raise ValueError("owner_revision")
         if expected_actor and event["actor"]["actor_kind"] != expected_actor:
             raise ValueError("actor")
         if kind == "DELIVERY":
-            if (not cause or cause["event_type"] not in ("AI_RESPONSE", "HUMAN_RESPONSE")
-                    or cause["case"] != case or cause["visibility"] != "traveler_visible"):
-                raise ValueError("delivery causation_id")
-            attempt = (cause["event_id"], sid, event["delivery"]["attempt"])
-            _bind(attempts, attempt, event_id, "delivery attempt")
+            _record_delivery(attempts, event, cause)
         elif kind == "TRANSCRIPT":
             segment = event["segment"]
             if channel["channel_type"] != "VOICE" or segment["start_ms"] >= segment["end_ms"]:
