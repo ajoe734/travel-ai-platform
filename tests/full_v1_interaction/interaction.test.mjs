@@ -347,3 +347,35 @@ test('工作與通知分開，接手、交回、停止及導入送往各自端�
   await ui.submit(ui.state.token, 'onboard', body);
   assert.deepEqual(sent.at(-1), ['/v1/onboarding/commands', body]);
 });
+
+test('切店未取得目標範圍時重新驗證原店，成功才載入新店總覽', async () => {
+  const ui = new Interaction();
+  const shops = tenant_id => api({ conversation, home: {
+    read: async () => view({ items: [tenant_id] }, []),
+  } }, { ...merchant, tenant_id });
+  await ui.connect(shops('A'), 'staff');
+  await ui.open(route);
+  ui.edit(ui.state.token, 'note', { message: '內部' });
+  await ui.switchStore(shops('C'), 'B');
+  assert.equal(ui.state.context.tenant_id, 'A');
+  assert.equal(ui.state.switchError, 'STORE_MISMATCH');
+  assert.equal(ui.draft('note').message, '內部');
+  await ui.switchStore(shops('B'), 'B');
+  assert.equal(ui.state.context.tenant_id, 'B');
+  assert.deepEqual(ui.state.data.items, ['B']);
+  assert.throws(() => ui.back());
+  await ui.open(route);
+  assert.equal(ui.draft('note'), undefined);
+});
+
+test('切換尚未完成就登出，不得再恢復店家', async () => {
+  const ui = new Interaction();
+  await ui.connect(api({}), 'staff');
+  const waiting = deferred();
+  const request = ui.switchStore({ context: () => waiting.promise }, 'B');
+  assert.equal(ui.state.context, undefined);
+  waiting.reject({ status: 403 });
+  ui.logout();
+  await request;
+  assert.equal(ui.state.phase, 'SIGNED_OUT');
+});

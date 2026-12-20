@@ -62,6 +62,12 @@ export class Interaction {
     this.#reset('DENIED');
   }
 
+  #activate(api, owner, context) {
+    check(text(context.tenant_id) && ['MERCHANT_USER', 'TRAVELER', 'PARTNER'].includes(context.subject_kind) &&
+      Array.isArray(context.capabilities), 'INVALID_CONTEXT');
+    this.#session = { api, context, identity: [owner, context.tenant_id, context.subject_kind] };
+  }
+
   async connect(api, owner) {
     this.#reset('LOADING');
     const token = this.#serial;
@@ -69,12 +75,42 @@ export class Interaction {
       check(text(owner), 'owner');
       const context = copy(await api.context());
       if (token !== this.#serial) return;
-      check(text(context.tenant_id) && ['MERCHANT_USER', 'TRAVELER', 'PARTNER'].includes(context.subject_kind) &&
-        Array.isArray(context.capabilities), 'INVALID_CONTEXT');
-      this.#session = { api, context, identity: [owner, context.tenant_id, context.subject_kind] };
+      this.#activate(api, owner, context);
       await this.open({ group: 'workspace' });
     } catch (error) {
       if (token === this.#serial) this.#fail(error);
+    }
+  }
+
+  // 同一使用者切店。原連線仍須通過驗證才可回復，不回填先前的畫面快照。
+  async switchStore(api, tenant) {
+    const original = this.#session;
+    check(original?.context.subject_kind === 'MERCHANT_USER' && text(tenant), 'INVALID_STORE');
+    const [owner, previous] = original.identity;
+    const route = this.#state.route;
+    this.#reset('LOADING');
+    const token = this.#serial;
+    try {
+      const next = copy(await api.context());
+      if (token !== this.#serial) return;
+      check(next.tenant_id === tenant && next.subject_kind === 'MERCHANT_USER', 'STORE_MISMATCH');
+      check(next.capabilities?.includes('workbench:read'), 'SCOPE_DENIED');
+      this.#activate(api, owner, next);
+      await this.open({ group: 'home' });
+    } catch (error) {
+      if (token !== this.#serial) return;
+      try {
+        const current = copy(await original.api.context());
+        if (token !== this.#serial) return;
+        check(current.tenant_id === previous && current.subject_kind === 'MERCHANT_USER', 'SCOPE_DENIED');
+        this.#activate(original.api, owner, current);
+        const reload = this.open(route);
+        const loading = this.#serial;
+        await reload;
+        if (loading === this.#serial) this.#state.switchError = error.code ?? 'STORE_UNAVAILABLE';
+      } catch (failure) {
+        if (token === this.#serial) this.#fail(failure);
+      }
     }
   }
 
