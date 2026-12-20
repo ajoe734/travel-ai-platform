@@ -184,3 +184,16 @@ TWD 的第二筆有效時間合法但業務鍵、用量、金額、幣別尺度�
 | #1／#4：三次啟動與既有資料回歸 | `test_billing_survives_two_restarts`；入口原有 Case／Work／報價／訂單及 RLS 檢查 | 修正版應三次退出 0，僅首輪 seeded，兩表及列版本不變 | 同上；本機未跑 PG | browser、真實供應商、通知與正式外部驗收不屬本卡；母卡 FV1-INTEGRATE 接回 |
 
 合併後由母卡 FV1-INTEGRATE 從此 `bootstrap` 接回正式應用與外部驗收；本卡不進行真實計費或對外呼叫。
+
+## FV1-INTEGRATE 驗收與修復紀錄
+
+本次新增的整合情境沒有可直接執行的舊版對照。以下列出實際失敗的中間版本與相同路徑的複驗。命令從專案根目錄執行。託管工作流程為 Repository validation，資料庫作業為 db-repository-tests，使用 PostgreSQL 16、正式遷移及 app_role。最後提交的完整 SHA、同版 CI、PR 和獨審以任務交接記錄為準。
+
+| 觸發情境或驗收 | 依據、修正與重跑方式 | 實際結果 | 限制 |
+|---|---|---|---|
+| 空庫、重啟、兩店與禁止外連 | scripts/run_full_v1.py 的 bootstrap、runtime、offline。tests/full_v1/integration/test_dev_startup.py 和 tests/db/full_v1_integration/test_dev_bootstrap.py | e2ed360 的 [50618784891](https://github.com/ajoe734/travel-ai-platform/actions/runs/50618784891) 通過資料庫與遷移。aa82f6c 移除 serve、tick 對管理員密碼的需求，應用與整合窄測 94 通過，退出 0 | VM 限制禁止啟動產品伺服器、瀏覽器和叢集。WSGI 在程序內呼叫，沒有驗證實際監聽 |
+| 開啟工作追溯時費用查詢參數型別衝突 | services/application/journey.py 的 trace。重跑 python -m pytest tests/db/full_v1_integration -q | 91d9d81 的 50616294218 失敗，UUID 先轉為 uuid 再轉 text，82acb8a 的 50616796449 通過，退出 0 | 費率、幣別與歸因為合成契約 |
+| 五類單項、組合與部分完成 | services/application/offers.py、booking.py、packages.py。tests/db/full_v1_integration/test_application_journey.py 以正式入口操作兩人、三人、同鍵重播、異內容、跨店、旅客與商家分權、五輪分項查核。tests/full_v1/integration/session.mjs 以 JSON 管線連接 Interaction 和 WSGI | cfd406c 的 50617179456 和 32f69cd 的 50617423808 通過單項派送、付款與送達。e2ed360 的 50618784891 通過五段核實，前四輪均未完成，原案件仍有缺項。PG 共 983 通過，退出 0 | 只驗合成供應查核，未建立真實訂單。原型與 Google 視覺不在本次範圍 |
+| 原付款退款、結算及重啟 | services/application/refunds.py 的 traveler 和 consume、receipts.OfflinePayment、runtime.tick。使用同一旅客 challenge 重現 | 458937c 的 50617846521 收款歸因通過。d4e77f4、3d3ff92、9100f2f、1ceb09a 在 50618023037、50618186881、50618364529、50618511889 均因唯讀 remedy_preview 的 FOR UPDATE 失敗。baa6941 改用 lock_authority，未放寬資料表權限。[50618581543](https://github.com/ajoe734/travel-ai-platform/actions/runs/50618581543) PG 983 通過，退出 0 | 只測合成全額原路退回。退款結果通知由售後責任清單另列，不視為已送達 |
+| 同案文字、SIP_TEST、人工、客訴、經營與維運 | channels.apply、Journey、runtime.record_improvements 與 review_improvement_effect。上述 test_application_journey 續接原案，核對 take-over、送審前後、任務與觀察狀態 | baa6941 和 e2ed360 託管 PG 均通過。9ef7151 再擴充 WEB、PARTNER 待審與拒絕偽造 nonce 的斷言 | 沒有接真實電話、發送訊息、驗證真實渠道或建立營運因果關係 |
+| 正式呼叫端、同意與狀態誠實性 | create_dev_application 使用 PostgresWorkbenchRepository。單項經 AuthorizationService 和 FulfillmentService。PackageConsent.confirm 核對當前身分、Work、nonce、全文雜湊、決策版、政策與期限，先由 AuthorizationService.record_customer_consent 保存，才在同交易寫入 agency._consent 要求的 CUSTOMER ApprovalRecord，空 scope_manifest 無派送權。控制器只顯示 RECEIVED，重新查核結果 | 69559d9 的 python -m pytest tests --ignore=tests/db -q --disable-warnings 通過 3179，node --test tests/full_v1_interaction/interaction.test.mjs 通過 48，均退出 0。python3 scripts/validate_repository.py 檢查 12 個原始檔及文件連結通過。未使用記憶體工作台或測試套件作為應用入口 | 合成登入不能用於正式部署，未做真實供應商、瀏覽器、視覺或上線驗收 |
