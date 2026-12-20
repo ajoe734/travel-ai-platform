@@ -30,3 +30,22 @@
 - D `tests/db/full_v1_improvement -rs` 退出 0，本機未設定隔離 DB URL，17 項全略過。
 - E [hosted PostgreSQL 16](https://github.com/ajoe734/travel-ai-platform/actions/runs/50218629430/job/154880459237) 在上述實作版執行 `pytest tests/db -v` 退出 0，727 過、9 警告、無略過。新增 case、order 各一項均通過，未額外寫入。test_replay_reread_and_revision 與 test_scale_identity_and_replay 也通過。
 - `python3 scripts/validate_repository.py` 退出 0，僅驗證儲存庫靜態內容。
+
+## FV1-IMPROVEMENT-DEV-17 同期促銷核對
+
+母卡 FV1-IMPROVEMENT 從 InsightService.record_observation 接回，觀察期仍由 evaluate_observation_window 逐筆呼叫。延續 DEV-16 的來源配對，validate_source_binding 必須同時收到 observed_facts、evidence_refs、coverage。兩版先按原識別配對，再逐筆要求 evidence_refs[].promotion 為布林值，即使已有一筆為真也要檢查其餘證據。coverage.promotion 必須是布林值，且僅在同組至少一筆為真時為真。失敗、斷線或無資料列的來源仍納入，與 _group_metrics 一致。缺欄、非布林或矛盾均在雜湊與寫入前回 IMPROVEMENT_SOURCE_BINDING_INVALID。
+
+保留證據原序、時間、狀態及完整雜湊輸入。同期促銷不推論因果，causality 維持 not_established。未改一般洞察、歷史讀取或既有資料。來源真實性、外部交付與驗收留在母卡。
+
+### DEV-17 驗收紀錄
+
+基線 `7d29de506ec12c889b8089111b6e73a299f00a60`，含測試的實作版 `c8d5264086bd5209606fbcbcdd7a7b4b73acf999`。下表使用 Python 3.12.3、pytest 8.3.4，以 `python -m pytest -q` 加所列路徑執行。最終文件版的 SHA、Antigravity 獨審與 CI 以本卡 handoff 和 PR 為準。
+
+| 觸發與驗收 | 原始碼與測試依據 | 基線 → 實作結果 | 範圍與限制 |
+| --- | --- | --- | --- |
+| 兩來源一真一假，單改彙總為假或單改唯一真證據為假 | calculate_observations → record_observation，[單元測試](../../../tests/full_v1/improvement/test_observation_promotion_binding.py) 的 test_reject_before_hash_and_write | 基線 case、order 各兩種修改均進 create_insight 一次。修正後四種都拒絕，雜湊與寫入各零次 | 合成來源，僅模擬寫入，追蹤真實雜湊呼叫 |
+| 缺欄、數字、字串、空值，首筆為真時次筆仍須核對 | validate_source_binding，同檔測試 | 含上一列及正例，`tests/full_v1/improvement/test_observation_promotion_binding.py --tb=line` 基線退出 1，20 敗、4 過。實作退出 0，24 過 | 兩版均驗證，未查外部來源 |
+| 全假、混合、證據反序、單期與兩期、一般洞察 | calculate_periods、test_single_and_adjacent_periods_preserve_evidence、DEV-16 及觀察期 | `tests/full_v1/improvement tests/insight_service_test.py` 退出 0，406 過，含來源配對與觀察期兩檔 39 過 | 既有固定雜湊與新案例原序核對通過 |
+| 拒絕後正常提交與重連、歷史重播 | [資料庫案例](../../../tests/db/full_v1_improvement/test_observation_promotion_binding.py) 及 test_observation_binding.py，沿用 0010、0012 | `tests/db/full_v1_improvement -rs` 本機退出 0，缺隔離資料庫 URL，19 項全略過 | PostgreSQL 結果另列 |
+
+實作版由 [GitHub Actions 的 PostgreSQL 16 工作](https://github.com/ajoe734/travel-ai-platform/actions/runs/50600987834/job/156135632794) 執行 `pytest tests/db -v`，逐案結果與退出狀態見該工作及本卡交接紀錄。文件版執行 `python3 scripts/validate_repository.py` 退出 0，僅涵蓋靜態檢查。
