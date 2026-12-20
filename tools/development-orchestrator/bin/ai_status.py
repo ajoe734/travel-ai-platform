@@ -7,10 +7,11 @@ import re
 import subprocess
 import sys
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 try:
     import fcntl
@@ -958,29 +959,66 @@ def _retention_keeps() -> dict[str, int]:
     }
 
 
-def archive_task_bodies(dropped: list[dict[str, Any]]) -> None:
-    """Append the full bodies of pruned done-tasks to ``ai-task-archive.jsonl``
-    so completed-task detail (summary/owner/review notes/artifacts) stays
-    auditable after the live status file drops them — ``archived_task_ids`` only
-    keeps the id. Append-only JSONL + O_APPEND is used deliberately: ai_status.py
-    is the dominant, highly concurrent writer (~153k invocations), so a
-    read-modify-write of a single JSON object would race and lose records. A task
-    is dropped from ``state["tasks"]`` exactly once, so no de-dup is needed here.
-    Best-effort: archival must never block or fail a status write."""
-    if not dropped:
-        return
+def _archive_bodies(handle: BinaryIO, wanted: set[str]) -> dict[str, dict[str, Any] | None]:
+    """Ignore only archive metadata when comparing retries. None marks a conflict."""
+    bodies = {}
+    for number, line in enumerate(handle, 1):
+        try:
+            record = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            record = None
+        if not isinstance(record, dict) or not isinstance(record.get("id"), str):
+            print(f"Malformed task archive line {number}", file=sys.stderr)
+            continue
+        key = record["id"]
+        if key not in wanted:
+            continue
+        record.pop("_archived_at", None)
+        record.pop("_archived_by", None)
+        if str(record.get("status")).lower() != "done" or bodies.get(key, record) != record:
+            bodies[key] = None
+        else:
+            bodies[key] = record
+    return bodies
+
+
+def archive_task_bodies(dropped: list[dict[str, Any]]) -> set[str]:
+    """Confirm the batch before pruning. A failed board save can replay the batch."""
+    confirmed = set()
     stamp = iso_now()
     try:
-        with TASK_ARCHIVE_FILE.open("a", encoding="utf-8") as handle:
+        with _hold_jsonl_lock(TASK_ARCHIVE_FILE), TASK_ARCHIVE_FILE.open("a+b") as handle:
+            handle.seek(0)
+            existing = _archive_bodies(handle, {task["id"] for task in dropped})
+            # Preserve an interrupted final line without joining it to the next record.
+            if handle.tell():
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    handle.write(b"\n")
             for task in dropped:
-                if not task.get("id"):
-                    continue
-                record = dict(task)
-                record["_archived_at"] = stamp
-                record["_archived_by"] = "ai_status.py"
-                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+                key = task["id"]
+                if key in existing:
+                    if existing[key] != task:
+                        print(f"Task archive conflict: {key}", file=sys.stderr)
+                        continue
+                else:
+                    record = dict(task, _archived_at=stamp, _archived_by="ai_status.py")
+                    data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+                    if handle.write(data) != len(data):
+                        raise OSError("short task archive write")
+                confirmed.add(key)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name == "posix":
+            directory = os.open(TASK_ARCHIVE_FILE.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    except OSError as exc:
+        print(f"Task archive unavailable, keeping tasks live: {exc}", file=sys.stderr)
+        return set()
+    return confirmed
 
 
 def prune_state_for_size(state: dict[str, Any]) -> None:
@@ -1007,21 +1045,17 @@ def prune_state_for_size(state: dict[str, Any]) -> None:
         done = [t for t in tasks if str(t.get("status") or "").lower() == "done"]
         if len(done) > keep:
             dropped = done[:-keep] if keep > 0 else done
-            dropped_ids = {t.get("id") for t in dropped if t.get("id")}
-            if dropped_ids:
-                archive_task_bodies(dropped)
-                state["tasks"] = [
-                    t
-                    for t in tasks
-                    if str(t.get("status") or "").lower() != "done" or t.get("id") not in dropped_ids
-                ]
-                archived = state.setdefault("archived_task_ids", [])
-                if isinstance(archived, list):
-                    already = set(archived)
-                    for tid in (t.get("id") for t in dropped):
-                        if tid and tid not in already:
-                            archived.append(tid)
-                            already.add(tid)
+            archived = state.get("archived_task_ids", [])
+            if isinstance(archived, list) and all(isinstance(key, str) for key in archived):
+                # Never prune another row sharing a candidate's ID.
+                counts = Counter(t.get("id") for t in tasks)
+                unique = [t for t in dropped if t.get("id") and counts[t["id"]] == 1]
+                confirmed = archive_task_bodies(unique) if unique else set()
+                if confirmed:
+                    state["tasks"] = [t for t in tasks if t.get("id") not in confirmed]
+                    new_ids = confirmed.difference(archived)
+                    archived.extend(t["id"] for t in unique if t["id"] in new_ids)
+                    state["archived_task_ids"] = archived
 
     blockers = state.get("blockers")
     if isinstance(blockers, list):
@@ -1887,6 +1921,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
     task = get_task(state, task_id)
     timestamp = iso_now()
     if task is None:
+        if task_id.strip() in _archived_ids(state):
+            raise SystemExit(f"Cannot assign archived task: {task_id}")
         task = {
             "id": task_id,
             "title": title,
@@ -2918,18 +2954,90 @@ def command_prompt(state: dict[str, Any], _args: list[str]) -> None:
     print(build_onboarding_prompt(state))
 
 
-def command_show(state: dict[str, Any], args: list[str]) -> None:
-    """Print ONE task as JSON. Cheap alternative to ``Read ai-status.json``
-    (which is ~2 MB and burns ~500K input tokens every time a worker reads
-    it). Usage: ``show <TASK-ID>``."""
+def _archived_ids(state: dict[str, Any]) -> set[str]:
+    index = state.get("archived_task_ids", [])
+    if isinstance(index, dict):
+        return {key for key, present in index.items() if present}
+    if not isinstance(index, list) or not all(isinstance(key, str) for key in index):
+        raise SystemExit("Invalid archived_task_ids")
+    return set(index)
+
+
+def _read_archived(ids: set[str]) -> dict[str, dict[str, Any]]:
+    """Only resolve IDs committed in the board snapshot, never orphan appends."""
+    if not ids:
+        return {}
+    try:
+        with TASK_ARCHIVE_FILE.open("rb") as handle:
+            bodies = _archive_bodies(handle, ids)
+    except OSError as exc:
+        raise SystemExit(f"Task archive unavailable: {exc}") from exc
+    result = {}
+    for key in sorted(ids):
+        if key not in bodies:
+            raise SystemExit(f"Missing task archive evidence: {key}")
+        body = bodies[key]
+        if body is None:
+            raise SystemExit(f"Task archive conflict: {key}")
+        result[key] = body
+    return result
+
+
+def command_show(state: dict[str, Any], args: list[str]) -> dict[str, Any]:
+    """show <task-id> returns one live task or its committed archive body."""
     if not args:
         raise SystemExit("Usage: show <task-id>")
     task_id = args[0].strip()
-    for task in state.get("tasks", []) or []:
-        if str(task.get("id") or "").strip() == task_id:
-            print(json.dumps(task, ensure_ascii=False, indent=2))
-            return
-    raise SystemExit(f"Task not found: {task_id}")
+    task = get_task(state, task_id)
+    if task is None:
+        if task_id not in _archived_ids(state):
+            raise SystemExit(f"Task not found: {task_id}")
+        task = _read_archived({task_id})[task_id]
+    return task
+
+
+def command_development_history(state: dict[str, Any], args: list[str]) -> list[dict[str, Any]]:
+    """Read the contiguous DEV, DEV-2, ... delivery chain in one board snapshot."""
+    if len(args) != 1 or not args[0].strip():
+        raise SystemExit("Usage: development-history <parent-task-id>")
+    parent = args[0].strip()
+    pattern = re.compile(re.escape(parent) + r"-DEV(?:-([0-9]+))?")
+    live = {}
+    for task in state["tasks"]:
+        key = task["id"]
+        if pattern.fullmatch(key):
+            if key in live:
+                raise SystemExit(f"Duplicate live task: {key}")
+            live[key] = task
+    archived = {key for key in _archived_ids(state) if pattern.fullmatch(key)}
+    children = {**_read_archived(archived - live.keys()), **live}
+    if not children:
+        raise SystemExit(f"No development history: {parent}")
+    deliveries = []
+    generations = set()
+    merges = set()
+    for n in range(1, len(children) + 1):
+        key = f"{parent}-DEV" + (f"-{n}" if n > 1 else "")
+        task = children.get(key)
+        if task is None:
+            raise SystemExit(f"Missing development generation: {key}")
+        generation = task.get("candidate_generation")
+        merge = task.get("merge_sha")
+        if (
+            task.get("development_for") != parent
+            or task.get("status") != "done"
+            or not isinstance(generation, str)
+            or not generation.strip()
+            or generation in generations
+            or not isinstance(merge, str)
+            or not re.fullmatch(r"[0-9a-fA-F]{40}", merge)
+            or merge.lower() in merges
+        ):
+            raise SystemExit(f"Invalid development evidence: {key}")
+        generations.add(generation)
+        merges.add(merge.lower())
+        deliveries.append(task)
+    return deliveries
 
 
 def command_list(state: dict[str, Any], args: list[str]) -> None:
@@ -2992,6 +3100,7 @@ def _command_runtime() -> TaskBoardCommandRuntime:
         "audit": command_audit,
         "prompt": command_prompt,
         "show": command_show,
+        "development-history": command_development_history,
         "list": command_list,
         },
         mutation_commands={
@@ -3025,7 +3134,9 @@ def execute_command(command: str, args: list[str]) -> Any:
 
 def main(argv: list[str]) -> int:
     command = argv[1] if len(argv) > 1 else "sync"
-    execute_command(command, argv[2:])
+    payload = execute_command(command, argv[2:])
+    if command in {"show", "development-history"}:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
 

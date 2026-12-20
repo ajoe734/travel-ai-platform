@@ -1206,7 +1206,7 @@ class CandidateLifecycleTest(unittest.TestCase):
         self.assertEqual(parent["waiting_for"], "Claude")
         self.assertFalse(any(h.get("status") == "pending" for h in state["handoffs"]))
 
-    @mock.patch.object(ai_status, "archive_task_bodies")
+    @mock.patch.object(ai_status, "archive_task_bodies", return_value={"B"})
     @mock.patch.object(ai_status, "_retention_keeps", return_value={"handoffs": 1, "tasks": 1, "blockers": 1})
     def test_canonical_writer_prunes_closed_history(
         self, _keeps: mock.Mock, archive: mock.Mock
@@ -1809,6 +1809,74 @@ class MergedBlockedAcceptanceResumeTests(unittest.TestCase):
         for status in ("in_progress", "todo", "backlog"):
             with self.subTest(status=status):
                 self.assert_rejected("resume-blocked", status, "Mismatched status", env=self.env)
+
+
+class ArchiveRetentionTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "archive.jsonl"
+        self.enterContext(mock.patch.object(ai_status, "TASK_ARCHIVE_FILE", self.path))
+        self.enterContext(mock.patch.object(ai_status, "_retention_keeps",
+                                            return_value={"tasks": 0, "handoffs": 0, "blockers": 0}))
+        self.tasks = [{"id": key, "status": "done", "title": "完成"} for key in ("A", "B")]
+        self.state = {"tasks": self.tasks.copy()}
+
+    def test_open_failure_preserves_bodies_and_index(self):
+        self.path.mkdir()
+        ai_status.prune_state_for_size(self.state)
+        self.assertEqual(self.state, {"tasks": self.tasks})
+        self.path.rmdir()
+        ai_status.prune_state_for_size(self.state)
+        self.assertEqual(self.state["archived_task_ids"], ["A", "B"])
+
+    def test_partial_batch_and_torn_utf8_retry(self):
+        self.path.write_bytes(json.dumps(self.tasks[0]).encode() + b'\n{"title":"\xe5')
+        with mock.patch.object(os, "fsync", side_effect=OSError("disk full")):
+            ai_status.prune_state_for_size(self.state)
+        self.assertEqual(self.state, {"tasks": self.tasks})
+        ai_status.prune_state_for_size(self.state)
+        self.assertEqual(self.state["tasks"], [])
+        self.assertEqual(self.state["archived_task_ids"], ["A", "B"])
+        lines = self.path.read_bytes().splitlines()
+        self.assertEqual([json.loads(line)["id"] for line in (lines[0], *lines[2:])], ["A", "B"])
+        self.assertEqual(ai_status.command_show(self.state, ["B"])["title"], "完成")
+
+    def test_second_write_fails_then_board_save_replays_without_duplicates(self):
+        real_open = Path.open
+
+        def failing_open(path, *args, **kwargs):
+            stream = real_open(path, *args, **kwargs)
+            if path != self.path:
+                return stream
+            write = stream.write
+
+            def interrupted(data):
+                if stream.tell():
+                    write(data[:8])
+                    raise OSError("interrupted second record")
+                return write(data)
+
+            stream.write = interrupted
+            return stream
+
+        with mock.patch.object(Path, "open", failing_open):
+            ai_status.prune_state_for_size(self.state)
+        self.assertEqual(self.state, {"tasks": self.tasks})
+        self.assertEqual(json.loads(self.path.read_bytes().splitlines()[0])["id"], "A")
+        retry = copy.deepcopy(self.state)
+        ai_status.prune_state_for_size(self.state)
+        saved = self.path.read_bytes()
+        ai_status.prune_state_for_size(retry)
+        self.assertEqual(self.path.read_bytes(), saved)
+        self.assertEqual(retry, {"tasks": [], "archived_task_ids": ["A", "B"]})
+        self.assertEqual([ai_status.command_show(retry, [key]) for key in ("A", "B")], self.tasks)
+
+    def test_conflicting_body_never_replaces_live_task(self):
+        self.path.write_text(json.dumps(dict(self.tasks[0], title="舊版")) + "\n")
+        ai_status.prune_state_for_size(self.state)
+        self.assertEqual(self.state["tasks"], self.tasks[:1])
+        self.assertEqual(self.state["archived_task_ids"], ["B"])
 
 
 if __name__ == "__main__":
