@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import hashlib
-from typing import Any
+from typing import Any, Callable
 from uuid import UUID
 
 import psycopg
@@ -189,7 +189,8 @@ def playback_allowed(session: dict[str, Any], case: dict[str, Any], revision: in
             and (completing or (session["status"] == "ACTIVE" and ai_owned)))
 
 
-def start_playback(conn: psycopg.Connection, *, tenant_id: str, playback_id: str) -> None:
+def start_playback(conn: psycopg.Connection, *, tenant_id: str, playback_id: str,
+                   check_live: Callable[[str, str], Any] | None = None) -> None:
     # 先定位，不先鎖播放列。改口與等待提示完成也依會話、案件、播放順序取鎖。
     target = conn.execute(
         "SELECT session_id, demand_revision FROM voice_playback WHERE tenant_id=%s AND id=%s",
@@ -202,6 +203,8 @@ def start_playback(conn: psycopg.Connection, *, tenant_id: str, playback_id: str
     if locked is None:
         raise RuntimeError("invalid playback transition")
     session, case = locked
+    if check_live:
+        check_live(tenant_id, case["id"])
     if not playback_allowed(session, case, revision, ai_owned=ai_owns_case(case)):
         raise RuntimeError("stale demand/owner revision or inactive voice session")
     changed = conn.execute(
@@ -361,6 +364,8 @@ def resume_with_challenge(conn: psycopg.Connection, *, tenant_id: str, session_i
         raise LookupError("voice session not found")
     if locked[0]["status"] != "DISCONNECTED":
         return None
+    if not resume_challenge_can_issue(conn, tenant_id=tenant_id, session_id=session_id):
+        return None
     key = (tenant_id, session_id, challenge_id)
     challenge = conn.execute(
         """SELECT proof_hash FROM voice_resume_challenge
@@ -394,6 +399,12 @@ def resume_with_challenge(conn: psycopg.Connection, *, tenant_id: str, session_i
     ).fetchone()
     if row is None:
         raise RuntimeError("voice session changed during resume")
+    # 同一輪其他核身碼失效，不能跨下次斷線使用或算入成功次數。
+    conn.execute(
+        """UPDATE voice_resume_challenge SET expires_at=clock_timestamp()
+           WHERE tenant_id=%s AND session_id=%s AND consumed_at IS NULL
+             AND expires_at > clock_timestamp()""", (tenant_id, session_id),
+    )
     # 會話與案件仍持鎖，新的排隊與起播須等續接提交。已起播者保留結果回報。
     conn.execute(
         """UPDATE voice_playback SET status='INTERRUPTED'
@@ -465,3 +476,15 @@ def media_events(conn: psycopg.Connection, *, tenant_id: str, case_id: str,
         (tenant_id, session_id) * 3 + (tenant_id, case_id),
     ).fetchall()
     return [row_as_dict(("kind", "id", "status", "demand_revision"), row) for row in rows]
+
+
+def case_actions(conn: psycopg.Connection, *, tenant_id: str, case_id: str) -> list[dict[str, Any]]:
+    """只查原案的正式任務，不將通話重連視同再次派送。"""
+    rows = conn.execute(
+        """SELECT t.work_id,t.id,t.operation,t.status,t.revision,t.business_key
+             FROM work w JOIN execution_task t ON (t.tenant_id,t.work_id)=(w.tenant_id,w.id)
+            WHERE w.tenant_id=%s AND w.case_id=%s AND t.kind='ACTION'
+            ORDER BY t.id""", (tenant_id, case_id),
+    ).fetchall()
+    return [row_as_dict(("work_id", "task_id", "operation", "status", "revision", "business_key"), row)
+            for row in rows]
