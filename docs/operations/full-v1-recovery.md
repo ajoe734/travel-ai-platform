@@ -248,3 +248,27 @@ with db.tenant_transaction(conn, tenant_id):
 | 唯讀、最近觀察與輸出 | 沿用任務及最後嘗試投影，查詢不經會鎖列的服務入口 | PostgreSQL 唯讀交易重查，逐欄核對輸出、UNKNOWN 與 PENDING，模擬派送總數保持一次 |
 
 程式與測試版本 `31788c48d6a6ace6a3f6835cfb61e95009d6a70e` 實跑 `python -m pytest tests/db/full_v1_recovery/ -q -rs --tb=short`，退出 0，50 通過、0 失敗、0 略過、9 項既有棄用警告。包含新增 3 例、原影響查詢 3 例及 DEV-6、DEV-7 備份還原。文件補記後執行 `python3 scripts/validate_repository.py` 與 `git diff --check`，均退出 0。最終候選 SHA、Codex2 獨審及同版 CI 由本卡交接與 PR 追蹤。未執行真實渠道派送、正式資料庫操作或母卡整體復原實測。
+
+## FV1-RECOVERY 母卡接續流程
+
+基線為 `dc960f8817a817c2a5da1198e57d000ce4f946ed`，包含 FV1-AFTERCARE。沿用 ENG-09、正式 migration 及上方隔離演練，不改原始附件。
+
+### 事故處理
+
+1. 在已選據點的 `StoreSession.command` 中，以管理者或營運人員呼叫 [incident_report](../../services/ops/recovery.py)。用 `source_kind` 指定 `approved_manifest`（工作授權與原批准逐項相符，使用據點環境 TEST／SANDBOX／PRODUCTION）、`refund`、`notification`、`channel_publication` 或 `completion_evidence`（使用各來源環境，模擬為 MOCK）。發布須帶渠道。優先看 `matched_source`、期限、租約、排程、最後觀察、退款及通知狀態。未匹配的積壓仍保留，不能據此推定未送出。另查 `operational_alerts` 的 inbox 例外及 outbox 筆數與最早時間。不要將原始追蹤、事件、業務鍵或路由寫入日誌。
+2. 以 [operation_status](../../services/ops/recovery.py) 核對每項讀寫、轉接能力。帳號與環境取自連接器，能力取自 SDK 與最新資料庫觀察。相同時間的衝突證據、過期、撤權、停用及不相容均停止該操作。取得新證據後重新判斷。唯讀帳號保留查詢，寫入需回原系統處理並查證結果。即時通話、音訊訊息及轉接須各有自身證據。
+3. 既有 ExecutionWorker 的發布路徑可使用下例。政策由部署端提供，例中數字僅為測試值。查核和派送分別限流。TX1 在同一租戶、帳號、環境與能力的交易鎖內計算滑動窗口，成功取得配額才一併提交 WorkEvent、嘗試與租約。拒絕會回滾，保留原任務。供應商指定的冷卻截止時間以帶時區的 `retry_after` 傳入，取其與配額釋放時間較晚者。排程器應於 `retry_at` 後重新判定。配額紀錄可跨程序保留，外部冷卻設定須由部署端保留。
+4. 復原連線時，對已送出工作用原識別先查來源。待審維持等待，未知繼續查核。未送出項目重新驗證來源、批准與版本。訂位用原 FulfillmentService，售後用 Aftercare.reconcile，通知用 delivery.review 與經驗證回執，正式渠道排程用 publication.worker。禁止將這些任務交給僅實作發布的 ExecutionWorker。退款成功後仍列出待送達或失敗的結果通知。
+5. 支援人員只可用已核准的一次性票呼叫 `inspect_connection`，結果限渠道及最後檢查時間。由既有 [支援授權](../../services/organization/support.py) 及資料庫函式核對登入、操作人、據點、目標、期限與撤回，按批准 ID 追蹤 AUTHORIZE、ENTER、INSPECT、EXIT。
+
+```python
+from datetime import timedelta
+from services.ops.recovery import OperationPolicy, RecoveryWorker
+
+scope = tenant_id, account_id, "TEST", "publication.update"
+worker = RecoveryWorker(connection_factory, actor_id=actor_id, connector=connector, policies={
+    (*scope, "DISPATCH"): OperationPolicy("publication.update", timedelta(hours=1), 1, timedelta(minutes=5)),
+    (*scope, "RECONCILE"): OperationPolicy("publication.read", timedelta(hours=1), 10, timedelta(minutes=5)),
+})
+result = worker.dispatch_task(tenant_id, task_id, holder="ops", now=now)
+```
