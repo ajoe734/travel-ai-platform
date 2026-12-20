@@ -159,12 +159,13 @@ AI 回覆交錯。
 | R3 PG fixture／重送 | `test_inbound_receipt.py` | 本機 command 收集 2 個 PG case，均因未設定 disposable PG URL 而 skip；fixture 已用 `eng02_test_app_user` membership，replay payload 僅雜湊穩定 capture。 | 必須由 hosted disposable PostgreSQL 執行 migrations 0001–0014。 |
 | R3 proof、revision 與耐久 resolver | `durable.py`、`test_durable.py` | `/tmp/fv1channels-venv/bin/python -m pytest -q tests/full_v1/conversations/test_durable.py --tb=short`：3 passed。涵蓋 proof/subject 分離、conversation mismatch 與撤權鎖定。 | SQL/RLS 並發行為只可由 PG acceptance 證明。 |
 | R3 owner CAS／reply lock | `case_repository.py::take_over_ownership`、`durable.py::{apply_handoff,queue_customer_reply}` | `python3 -m compileall -q services/conversations/durable.py db/repository/case_repository.py` exit 0；`python3 scripts/validate_repository.py` passed。 | 本 VM 未有 DB URL；需 hosted PG 併發測試與 OrderTerms/reply outbox 實測。 |
+| R3 對客訂單條件與交還 UNKNOWN | `durable.py::{read_order_terms,resume_after_return,queue_customer_reply}`、`test_durable.py::{test_order_terms_are_loaded_from_matching_accepted_snapshot,test_order_terms_fail_closed_when_order_and_quote_money_differ,test_resume_after_return_requires_durable_unknown_reconciliation}` | 合成 connection 直接呼叫正式 adapter：只接受同 tenant/case/order、同額同幣別同精度的 immutable quote；reply 覆寫呼叫端 `read_terms`；交還只將持久 `execution_task.UNKNOWN` 轉成 reconciliation。 | DB SQL/RLS、CASE lock 和 outbox 的合併證據仍需 hosted disposable PostgreSQL。 |
 
 本輪本機命令（Python 3、`/tmp/fv1channels-venv`）：
 
 ```text
 /tmp/fv1channels-venv/bin/python -m pytest -q tests/full_v1/conversations --tb=short
-# 359 passed
+# 371 passed
 /tmp/fv1channels-venv/bin/python -m pytest -q tests/db/full_v1_conversations/test_inbound_receipt.py -rs --tb=short
 # 2 skipped：VM 未設定 disposable PostgreSQL URL
 ```

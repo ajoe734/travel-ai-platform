@@ -9,13 +9,17 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from db.repository import case_repository, outbox_inbox_repository
 from db.repository import full_v1
-from services.conversations.handoff import AiOutput, HandoffEvent, HandoffState, apply_event, decide_output
+from services.conversations.handoff import (
+    AiOutput, ContextItem, HandoffEvent, HandoffState, ResumePlan, apply_event,
+    decide_output, resume_plan,
+)
 from services.conversations.identity_resolution import CaseView, Message, Subject, VerifiedLink
-from services.conversations.outbound import ReplyAccess, prepare_reply
+from services.conversations.outbound import OrderTerms, ReplyAccess, prepare_reply
 
 
 @dataclass(frozen=True)
@@ -111,6 +115,71 @@ class PersistentIdentityResolver:
         return final if final == view else None
 
 
+def read_order_terms(conn: Any, tenant_id: str, case_id: str, traveler_id: str, order_id: str) -> OrderTerms | None:
+    """Build public order terms from the immutable accepted quote, never a model draft.
+
+    ``traveler_id`` is deliberately checked by the resolver before this function
+    is reached.  The SQL still binds tenant/case/order together so a valid link
+    cannot be used to substitute an order from another Case.  The monetary
+    fields come from both order and quote and must agree; descriptive fields
+    only come from the immutable quote content.
+    """
+    row = conn.execute(
+        """SELECT o.case_id::text,o.id::text,o.total_amount_minor_units,o.total_currency,
+                  o.total_currency_scale_ref,q.content,q.total_amount_minor_units,
+                  q.total_currency,q.total_currency_scale_ref
+             FROM order_record o JOIN quote_snapshot q
+               ON (o.tenant_id,o.case_id,o.quote_id)=(q.tenant_id,q.case_id,q.id)
+             WHERE o.tenant_id=%s AND o.case_id=%s AND o.id=%s
+               AND o.status IN ('CONFIRMED','COMPLETED')""",
+        (tenant_id, case_id, order_id),
+    ).fetchone()
+    if row is None:
+        return None
+    actual_case, actual_order, amount, currency, scale_ref, content, quoted_amount, quoted_currency, quoted_scale = row
+    if (str(actual_case), str(actual_order)) != (case_id, order_id) or (amount, currency, scale_ref) != (quoted_amount, quoted_currency, quoted_scale):
+        return None
+    if not isinstance(content, dict):
+        return None
+    try:
+        service_date = date.fromisoformat(content["service_date"])
+        zone = content["timezone"]
+        point = content["meeting_point"]
+        restrictions = content["restrictions"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if type(zone) is not str or type(point) is not str or not isinstance(restrictions, list):
+        return None
+    return OrderTerms(
+        tenant_id, case_id, traveler_id, order_id, service_date, zone,
+        {"amount_minor_units": str(amount), "currency": str(currency), "currency_scale_ref": str(scale_ref)},
+        point, tuple(restrictions),
+    )
+
+
+def resume_after_return(conn: Any, *, subject: Subject, case_id: str, resolver: PersistentIdentityResolver,
+                        items: tuple[ContextItem, ...]) -> ResumePlan | None:
+    """Rebuild a returned AI turn from durable Case ownership and UNKNOWN tasks.
+
+    The original message/context objects are retained by the caller, but only
+    confirmed references that remain visible after the new identity query are
+    allowed back into the plan.  UNKNOWN operations become reconciliation work,
+    never a resend instruction.
+    """
+    case = case_repository.get_case(conn, tenant_id=subject.tenant_id, case_id=case_id, for_update=True)
+    if case is None:
+        return None
+    state = HandoffState(subject.tenant_id, case_id,
+                         "AI" if case["current_owner"].get("actor_kind") == "AI_AGENT" else "HUMAN",
+                         int(case["owner_revision"]))
+    rows = conn.execute(
+        "SELECT id::text FROM execution_task WHERE tenant_id=%s AND case_id=%s AND status='UNKNOWN'",
+        (subject.tenant_id, case_id),
+    ).fetchall()
+    return resume_plan(state, items, frozenset(str(row[0]) for row in rows),
+                       lambda: resolver.current_view(subject, case_id))
+
+
 def append_verified_identity(conn: Any, *, tenant_id: str, case_id: str, ids: IdentityIds) -> None:
     """Persist a verified link only after the Case/conversation relation exists."""
     if case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id) is None:
@@ -192,7 +261,14 @@ def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resol
         state = persisted
     if state is None or not decide_output(state, output).allowed:
         return None
-    text = prepare_reply(subject=subject, output=output, access=ReplyAccess(resolver, read_state), **reply_kwargs)
+    # A caller may choose locale and scale lookup but cannot substitute an
+    # untrusted read_terms callback.  Order facts are always reloaded here
+    # while the Case row remains locked against a handoff.
+    kwargs = dict(reply_kwargs)
+    if kwargs.get("purpose") == "ORDER_TERMS":
+        kwargs["read_terms"] = lambda tenant, case_id, traveler, order: read_order_terms(
+            conn, tenant, case_id, traveler, order)
+    text = prepare_reply(subject=subject, output=output, access=ReplyAccess(resolver, read_state), **kwargs)
     if text is None:
         return None
     outbox_inbox_repository.append_next_outbox_event(

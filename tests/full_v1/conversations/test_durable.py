@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from services.conversations.durable import (
     IdentityIds, PersistentIdentityResolver, append_verified_identity, apply_handoff,
-    queue_customer_reply, revoke_identity,
+    queue_customer_reply, read_order_terms, resume_after_return, revoke_identity,
 )
-from services.conversations.handoff import AiOutput, HandoffEvent, HandoffState
+from services.conversations.handoff import AiOutput, ContextItem, HandoffEvent, HandoffState, ResumePlan
 from services.conversations.identity_resolution import Message, Subject
 
 
@@ -85,3 +85,44 @@ def test_durable_reply_is_blocked_by_human(monkeypatch):
     assert queue_customer_reply(conn, subject=Subject("t", "web", "u"), output=output,
                                 resolver=object(), read_state=lambda *args: None, event_id="reply",
                                 occurred_at="now", reply_kwargs={}) is None
+
+
+def test_order_terms_are_loaded_from_matching_accepted_snapshot():
+    class TermsConn:
+        def execute(self, sql, args=()):
+            assert "JOIN quote_snapshot" in sql
+            assert args == ("t", "c", "o")
+            return _Result(("c", "o", "2480", "TWD", "scale", {
+                "service_date": "2026-12-22", "timezone": "Asia/Taipei",
+                "meeting_point": "LOBBY", "restrictions": ["NO_MEALS"],
+            }, "2480", "TWD", "scale"))
+
+    terms = read_order_terms(TermsConn(), "t", "c", "traveler", "o")
+    assert terms is not None and terms.total["amount_minor_units"] == "2480"
+    assert terms.traveler_id == "traveler"
+
+
+def test_order_terms_fail_closed_when_order_and_quote_money_differ():
+    class TermsConn:
+        def execute(self, sql, args=()):
+            return _Result(("c", "o", "2480", "TWD", "scale", {
+                "service_date": "2026-12-22", "timezone": "Asia/Taipei",
+                "meeting_point": "LOBBY", "restrictions": ["NO_MEALS"],
+            }, "2481", "TWD", "scale"))
+
+    assert read_order_terms(TermsConn(), "t", "c", "traveler", "o") is None
+
+
+def test_resume_after_return_requires_durable_unknown_reconciliation(monkeypatch):
+    conn = _Conn()
+    case = {"owner_revision": 2, "current_owner": {"actor_kind": "AI_AGENT"}}
+    subject = Subject("t", "web", "u")
+    monkeypatch.setattr("services.conversations.durable.case_repository.get_case", lambda *args, **kwargs: case)
+    monkeypatch.setattr("services.conversations.durable.resume_plan", lambda state, items, unknown, view:
+                        ResumePlan(items, tuple(sorted(unknown))))
+    # This isolates the repository query boundary: the resolver is not asked to
+    # infer unknown operations from a message or model state.
+    conn.execute = lambda sql, args=(): _Result(many=(("task-unknown",),))
+    result = resume_after_return(conn, subject=subject, case_id="c", resolver=object(),
+                                 items=(ContextItem("note", "NOTE", True),))
+    assert result == ResumePlan((ContextItem("note", "NOTE", True),), ("task-unknown",))
