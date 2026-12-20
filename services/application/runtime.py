@@ -40,7 +40,7 @@ def prepare(url, label):
         if row != ("TEST", seed.DEFAULT):
             raise PermissionError("合成工作或據點不符")
         from .provider import OfflinePublication
-        OfflinePublication(url, tenant).configure(conn)
+        OfflinePublication(url, store).configure(conn)
         ids = identity(store)
         if not conn.execute("SELECT 1 FROM identity_link WHERE tenant_id=%s AND id=%s",
                             (tenant, ids.link_id)).fetchone():

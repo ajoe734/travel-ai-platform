@@ -1,7 +1,6 @@
 """可重啟的離線來源。以來源帳號和操作鍵保存回執，查無原紀錄不執行操作。"""
 from dataclasses import asdict
 from datetime import datetime, timezone
-from uuid import UUID, uuid5
 
 from psycopg.types.json import Jsonb
 
@@ -37,10 +36,10 @@ def restore(cls, data):
 
 
 class OfflinePublication(OtaDelayedPublicationMock):
-    def __init__(self, url, tenant):
-        self.url, self.tenant = url, tenant
-        self.source = str(uuid5(UUID(tenant), "offline-publication"))
-        super().__init__(account=MockAccount(tenant, self.source, datetime.now(timezone.utc).isoformat(),
+    def __init__(self, url, store):
+        self.url, self.tenant = url, store["store"]
+        self.source = store["account"]
+        super().__init__(account=MockAccount(self.tenant, self.source, datetime.now(timezone.utc).isoformat(),
             contract_version="service-revision-publication-v1", environment="test"))
 
     def configure(self, conn):

@@ -50,11 +50,11 @@ def test_no_database_or_dispatch_before_checks(token, action, body, expected):
 def test_publication_connector_matches_test_store_and_service_contract():
     from services.application.provider import OfflinePublication
     store = ids(DEFAULT, "north")
-    source = OfflinePublication("unused", store["store"])
+    source = OfflinePublication("unused", store)
     evidence = source.describe_capability("publication.update").verification
     assert source.account.tenant_id == store["store"]
     assert evidence.environment == "test" and not evidence.production_enabled
     assert source.account.contract_version == "service-revision-publication-v1"
-    assert source.account.account_id == evidence.account_id
+    assert source.account.account_id == evidence.account_id == store["account"]
     with pytest.raises(PermissionError):
         source.reconcile(ids(DEFAULT, "south")["store"], "other", "wrong", "2026-12-20T00:00:00Z")
