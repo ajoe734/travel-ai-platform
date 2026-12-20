@@ -1,0 +1,182 @@
+"""Unit regressions for the durable adapter; SQL semantics are covered by DB acceptance."""
+from __future__ import annotations
+
+from services.conversations.durable import (
+    IdentityIds, PersistentIdentityResolver, append_verified_identity, apply_handoff,
+    queue_customer_reply, read_handoff_state, read_order_terms, resume_after_return, revoke_identity,
+)
+from services.conversations.handoff import AiOutput, ContextItem, HandoffEvent, HandoffState, ResumePlan
+from services.conversations.identity_resolution import Message, Subject
+
+
+class _Result:
+    def __init__(self, one=None, many=()): self.one, self.many = one, many
+    def fetchone(self): return self.one
+    def fetchall(self): return self.many
+
+
+class _Conn:
+    def __init__(self): self.calls = []
+    def execute(self, sql, args=()):
+        self.calls.append((sql, args))
+        if "SELECT status, proof_id" in sql:
+            return _Result(("VERIFIED", "proof"))
+        if "identity_link" in sql and "ORDER BY revision" in sql:
+            return _Result((1,))
+        if "FROM case_record" in sql: return _Result(("t", "c", 1, "BOOKING", "OPEN", 1, 0, {"actor_kind": "AI_AGENT"}, {}, None, None))
+        if "case_conversation" in sql and "SELECT" in sql: return _Result((1,))
+        if "order_record" in sql or "FROM work" in sql: return _Result(many=())
+        return _Result((0,))
+
+
+def test_persistent_resolver_rejects_conversation_or_proof_mismatch():
+    subject = Subject("t", "web", "u")
+    ids = IdentityIds("link", "conv", "channel", "subject", "traveler", "proof")
+    resolver = PersistentIdentityResolver(_Conn(), lambda value: ids if value == subject else None)
+    assert resolver.resolve(Message(subject, "e", "other", "", "", "c")) is None
+    assert resolver.resolve(Message(subject, "e", "conv", "", "", "c")) is not None
+
+
+def test_identity_append_requires_separate_proof(monkeypatch):
+    conn = _Conn()
+    subject_ids = IdentityIds("link", "conv", "channel", "subject", "traveler")
+    try:
+        append_verified_identity(conn, tenant_id="t", case_id="c", ids=subject_ids)
+    except ValueError as exc:
+        assert "proof" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("proof must not be replaced by traveler id")
+    written = []
+    monkeypatch.setattr("services.conversations.durable.full_v1.append_identity", lambda *args, **kwargs: written.append(args[1]))
+    append_verified_identity(conn, tenant_id="t", case_id="c", ids=IdentityIds("link", "conv", "channel", "subject", "traveler", "proof"))
+    assert written[0]["proof"]["id"] == "proof"
+    assert written[0]["subject"]["id"] == "subject"
+
+
+def test_revoke_uses_latest_locked_revision(monkeypatch):
+    conn = _Conn()
+    written = []
+    monkeypatch.setattr("services.conversations.durable.full_v1.append_identity", lambda *args, **kwargs: written.append(args[1]))
+    revoke_identity(conn, tenant_id="t", case_id="c", ids=IdentityIds("link", "conv", "channel", "subject", "traveler", "proof"), revocation_id="revoke")
+    assert written[0]["status"] == "REVOKED"
+    assert any("FOR UPDATE" in sql for sql, _ in conn.calls)
+
+
+def test_durable_handoff_writes_ownership_and_outbox(monkeypatch):
+    conn = _Conn()
+    case = {"owner_revision": 0, "current_owner": {"actor_kind": "AI_AGENT"}}
+    written = []
+    monkeypatch.setattr("services.conversations.durable.case_repository.get_case", lambda *args, **kwargs: case)
+    monkeypatch.setattr("services.conversations.durable.case_repository.take_over_ownership", lambda *args, **kwargs: 1)
+    monkeypatch.setattr("services.conversations.durable.outbox_inbox_repository.append_next_outbox_event", lambda *args, **kwargs: written.append(kwargs))
+    state = apply_handoff(conn, event=HandoffEvent("t", "c", "take", "TAKEOVER", 0), work_id="w",
+                          owner={"actor_kind": "HUMAN", "actor_id": "staff"}, occurred_at="now")
+    assert state == HandoffState("t", "c", "HUMAN", 1, frozenset({"take"}))
+    assert written[0]["event_type"] == "Conversation.TAKEOVER"
+    assert any("INSERT INTO ownership" in sql for sql, _ in conn.calls)
+
+
+def test_durable_handoff_rejects_wrong_return_owner_or_blank_actor(monkeypatch):
+    conn = _Conn()
+    case = {"owner_revision": 1, "current_owner": {"actor_kind": "HUMAN"}}
+    monkeypatch.setattr("services.conversations.durable.case_repository.get_case", lambda *args, **kwargs: case)
+    event = HandoffEvent("t", "c", "return", "RETURN", 1)
+    for owner in ({"actor_kind": "SYSTEM", "actor_id": "bot"},
+                  {"actor_kind": "AI_AGENT", "actor_id": "  "}):
+        try:
+            apply_handoff(conn, event=event, work_id="w", owner=owner, occurred_at="now")
+        except ValueError:
+            pass
+        else:  # pragma: no cover
+            raise AssertionError("invalid durable handoff owner was accepted")
+
+
+def test_handoff_state_is_read_from_case_and_durable_event_ids(monkeypatch):
+    conn = _Conn()
+    calls = []
+    monkeypatch.setattr("services.conversations.durable.case_repository.get_case", lambda *args, **kwargs:
+                        calls.append(kwargs) or {"owner_revision": 3, "current_owner": {"actor_kind": "HUMAN"}})
+    state = read_handoff_state(conn, tenant_id="t", case_id="c", for_update=True)
+    assert state == HandoffState("t", "c", "HUMAN", 3, frozenset())
+    assert calls == [{"tenant_id": "t", "case_id": "c", "for_update": True}]
+
+
+def test_durable_reply_is_blocked_by_human(monkeypatch):
+    conn = _Conn()
+    human = {"owner_revision": 1, "current_owner": {"actor_kind": "HUMAN"}}
+    monkeypatch.setattr("services.conversations.durable.case_repository.get_case", lambda *args, **kwargs: human)
+    monkeypatch.setattr("services.conversations.durable.prepare_reply", lambda **kwargs: (_ for _ in ()).throw(AssertionError("must not render while human owns reply")))
+    output = AiOutput("t", "c", "REPLY", "turn", 1)
+    assert queue_customer_reply(conn, subject=Subject("t", "web", "u"), output=output,
+                                resolver=object(), event_id="reply",
+                                occurred_at="now", reply_kwargs={}) is None
+
+
+def test_durable_reply_binds_server_read_terms_for_both_public_purposes(monkeypatch):
+    conn = _Conn()
+    ai = {"owner_revision": 1, "current_owner": {"actor_kind": "AI_AGENT"}}
+    monkeypatch.setattr("services.conversations.durable.case_repository.get_case", lambda *args, **kwargs: ai)
+    monkeypatch.setattr("services.conversations.durable.outbox_inbox_repository.append_next_outbox_event", lambda *args, **kwargs: None)
+    captured = []
+
+    def rendered(**kwargs):
+        captured.append(kwargs)
+        return "public reply"
+
+    monkeypatch.setattr("services.conversations.durable.prepare_reply", rendered)
+    monkeypatch.setattr("services.conversations.durable.read_order_terms", lambda *args: "server terms")
+    output = AiOutput("t", "c", "REPLY", "turn", 1)
+    for purpose in ("ORDER_TERMS", "COMPLAINT"):
+        assert queue_customer_reply(
+            conn, subject=Subject("t", "web", "u"), output=output, resolver=object(), event_id=f"reply-{purpose}",
+            occurred_at="now", reply_kwargs={"purpose": purpose, "read_terms": lambda *_: "untrusted"},
+        ) == "public reply"
+    assert [entry["read_terms"]("t", "c", "traveler", "order") for entry in captured] == ["server terms", "server terms"]
+
+
+def test_order_terms_are_loaded_from_matching_accepted_snapshot():
+    class TermsConn:
+        def execute(self, sql, args=()):
+            assert "JOIN quote_snapshot" in sql
+            assert args == ("t", "c", "o")
+            return _Result(("c", "o", "2480", "TWD", "scale", {
+                "service_date": "2026-12-22", "timezone": "Asia/Taipei",
+                "meeting_point": "LOBBY", "restrictions": ["NO_MEALS"],
+            }, "2480", "TWD", "scale"))
+
+    terms = read_order_terms(TermsConn(), "t", "c", "traveler", "o")
+    assert terms is not None and terms.total["amount_minor_units"] == "2480"
+    assert terms.traveler_id == "traveler"
+
+
+def test_order_terms_fail_closed_when_order_and_quote_money_differ():
+    class TermsConn:
+        def execute(self, sql, args=()):
+            return _Result(("c", "o", "2480", "TWD", "scale", {
+                "service_date": "2026-12-22", "timezone": "Asia/Taipei",
+                "meeting_point": "LOBBY", "restrictions": ["NO_MEALS"],
+            }, "2481", "TWD", "scale"))
+
+    assert read_order_terms(TermsConn(), "t", "c", "traveler", "o") is None
+
+
+def test_resume_after_return_requires_durable_unknown_reconciliation(monkeypatch):
+    conn = _Conn()
+    case = {"owner_revision": 2, "current_owner": {"actor_kind": "AI_AGENT"}}
+    subject = Subject("t", "web", "u")
+    monkeypatch.setattr("services.conversations.durable.case_repository.get_case", lambda *args, **kwargs: case)
+    monkeypatch.setattr("services.conversations.durable.resume_plan", lambda state, items, unknown, view:
+                        ResumePlan(items, tuple(sorted(unknown))))
+    # This isolates the repository query boundary: the resolver is not asked to
+    # infer unknown operations from a message or model state.  The actual SQL
+    # must follow execution_task.work_id to work.case_id and yield business keys.
+    def execute(sql, args=()):
+        conn.calls.append((sql, args))
+        return _Result(many=(("booking:unknown",),))
+    conn.execute = execute
+    result = resume_after_return(conn, subject=subject, case_id="c", resolver=object(),
+                                 items=(ContextItem("note", "NOTE", True),))
+    assert result == ResumePlan((ContextItem("note", "NOTE", True),), ("booking:unknown",))
+    sql, args = conn.calls[-1]
+    assert "JOIN work w" in sql and "t.business_key" in sql and "w.case_id=%s" in sql
+    assert args == ("t", "c")

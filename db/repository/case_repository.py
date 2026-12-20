@@ -34,14 +34,14 @@ def create_case(
     )
 
 
-def get_case(conn: psycopg.Connection, *, tenant_id: str, case_id: str) -> dict[str, Any] | None:
+def get_case(conn: psycopg.Connection, *, tenant_id: str, case_id: str, for_update: bool = False) -> dict[str, Any] | None:
     row = conn.execute(
         """
         SELECT tenant_id, id, revision, case_type, status, demand_revision,
                owner_revision, current_owner, next_step, created_at, updated_at
         FROM case_record
         WHERE tenant_id = %s AND id = %s
-        """,
+        """ + (" FOR UPDATE" if for_update else ""),
         (tenant_id, case_id),
     ).fetchone()
     if row is None:
@@ -54,7 +54,8 @@ def get_case(conn: psycopg.Connection, *, tenant_id: str, case_id: str) -> dict[
 
 
 def take_over_ownership(
-    conn: psycopg.Connection, *, tenant_id: str, case_id: str, new_owner: dict[str, Any]
+    conn: psycopg.Connection, *, tenant_id: str, case_id: str, new_owner: dict[str, Any],
+    expected_owner_revision: int | None = None,
 ) -> int:
     """Atomically bump owner_revision (SD §6.3 真人接手原子增加 owner_revision).
 
@@ -66,12 +67,13 @@ def take_over_ownership(
         UPDATE case_record
         SET owner_revision = owner_revision + 1, current_owner = %s
         WHERE tenant_id = %s AND id = %s
+        """ + (" AND owner_revision = %s" if expected_owner_revision is not None else "") + """
         RETURNING owner_revision
         """,
-        (json.dumps(new_owner), tenant_id, case_id),
+        (json.dumps(new_owner), tenant_id, case_id) + (() if expected_owner_revision is None else (expected_owner_revision,)),
     ).fetchone()
     if row is None:
-        raise ValueError(f"case {tenant_id}/{case_id} not found")
+        raise ValueError(f"case {tenant_id}/{case_id} not found or owner revision changed")
     return row[0]
 
 

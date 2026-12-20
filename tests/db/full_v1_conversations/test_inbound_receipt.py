@@ -1,0 +1,293 @@
+"""PostgreSQL acceptance for the durable multi-channel conversation inbox."""
+from __future__ import annotations
+
+import uuid
+
+import psycopg
+import pytest
+
+from db.repository import case_repository, execution_repository, fulfillment_repository, insight_repository, work_repository
+from db.repository import full_v1
+from services.conversations.case_intake import ingest_complaint_attachment, open_unverified_complaint
+from services.conversations.durable import (
+    IdentityIds, PersistentIdentityResolver, append_verified_identity, apply_handoff,
+    queue_customer_reply, resume_after_return, revoke_identity,
+)
+from services.conversations.handoff import AiOutput, ContextItem, HandoffEvent
+from services.conversations.identity_resolution import CaseView, Message, Subject
+from services.conversations.inbound import _canonical_hash, receive_inbound_message
+
+
+def _grant_store(admin_database_url, tenant_id):
+    """Create the organization and app-role membership required by 0014 RLS."""
+    organization_id = str(uuid.uuid4())
+    actor_id = str(uuid.uuid4())
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        admin.execute("INSERT INTO operating_organization (id,name) VALUES (%s,%s)",
+                      (organization_id, f"conversation-{organization_id}"))
+        admin.execute("UPDATE tenant SET organization_id=%s WHERE id=%s", (organization_id, tenant_id))
+        admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,'eng02_test_app_user')",
+                      (tenant_id, actor_id))
+    return actor_id
+
+
+def test_identity_link_revision_is_durable_across_resolvers(conn, admin_database_url, tenant_a):
+    """0014, not a process-local revocation set, is the split authority."""
+    actor_id = _grant_store(admin_database_url, tenant_a)
+    case_id = str(uuid.uuid4())
+    subject = Subject(tenant_a, "trusted-web", "opaque-channel-subject")
+    ids = IdentityIds(*(str(uuid.uuid4()) for _ in range(6)))
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        case_repository.create_case(conn, tenant_id=tenant_a, case_id=case_id, case_type="BOOKING",
+                                    demand_revision=1,
+                                    current_owner={"actor_kind": "AI_AGENT", "actor_id": actor_id},
+                                    next_step={"summary": "conversation fixture"})
+        append_verified_identity(conn, tenant_id=tenant_a, case_id=case_id, ids=ids)
+        resolver = PersistentIdentityResolver(conn, lambda value: ids if value == subject else None)
+        message = Message(subject, "event-1", ids.conversation_id, "same", "continue", case_id)
+        assert resolver.resolve(message) == CaseView(tenant_a, case_id, ids.traveler_id, (), ())
+        revoke_identity(conn, tenant_id=tenant_a, case_id=case_id, ids=ids, revocation_id=str(uuid.uuid4()))
+        # A fresh resolver observes the appended REVOKED revision as well.
+        assert PersistentIdentityResolver(conn, lambda value: ids if value == subject else None).resolve(message) is None
+
+
+def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, admin_database_url, tenant_a):
+    """F03/V1-AT-010--012,045: only proof joins channels; inbox owns replay."""
+    actor_id = _grant_store(admin_database_url, tenant_a)
+    web = Subject(tenant_a, "web-account", "web-user")
+    partner = Subject(tenant_a, "partner-account", "partner-user")
+    case_id = str(uuid.uuid4())
+    web_ids = IdentityIds(*(str(uuid.uuid4()) for _ in range(6)))
+    partner_ids = IdentityIds(*(str(uuid.uuid4()) for _ in range(4)), web_ids.traveler_id, str(uuid.uuid4()))
+    identities = {web: web_ids, partner: partner_ids}
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        case_repository.create_case(conn, tenant_id=tenant_a, case_id=case_id, case_type="BOOKING",
+                                    demand_revision=1,
+                                    current_owner={"actor_kind": "AI_AGENT", "actor_id": actor_id},
+                                    next_step={"summary": "conversation fixture"})
+        append_verified_identity(conn, tenant_id=tenant_a, case_id=case_id, ids=web_ids)
+        append_verified_identity(conn, tenant_id=tenant_a, case_id=case_id, ids=partner_ids)
+    resolver = PersistentIdentityResolver(conn, identities.get)
+    web_message = Message(web, "source-1", web_ids.conversation_id, "Same name", "continue", case_id)
+    partner_message = Message(partner, "source-1", partner_ids.conversation_id, "Same name", "continue", case_id)
+
+    def receive(message, *, producer, source, event_id=None):
+        event_id = event_id or str(uuid.uuid4())
+        payload = {
+            "source": source,
+            "receipt": {
+                "tenant_id": message.subject.tenant_id,
+                "channel": message.subject.channel,
+                "subject_id": message.subject.subject_id,
+                "source_event_id": message.source_event_id,
+                "conversation_id": message.conversation_id,
+                "case_id": message.case_id,
+            },
+        }
+        with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+            return receive_inbound_message(
+                conn,
+                resolver=resolver,
+                message=message,
+                inbox_event_id=event_id,
+                connector_account_id=None,
+                environment="MOCK",
+                producer=producer,
+                raw_hash=_canonical_hash(payload),
+                raw_payload=payload,
+                processed_at="2026-12-20T00:00:00+00:00",
+            )
+
+    web_first = receive(web_message, producer="web", source={"event": "web-1"})
+    partner_first = receive(partner_message, producer="partner", source={"event": "partner-1"})
+    assert web_first.outcome == partner_first.outcome == "CREATED"
+    assert web_first.continuation == partner_first.continuation == CaseView(tenant_a, case_id, web_ids.traveler_id, (), ())
+
+    replay = receive(web_message, producer="web", source={"event": "web-1"})
+    assert replay.outcome == "DUPLICATE" and replay.continuation is None
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        rows = conn.execute(
+            "SELECT producer, processing_status FROM inbox_event WHERE tenant_id=%s ORDER BY producer",
+            (tenant_a,),
+        ).fetchall()
+    assert rows == [("partner", "PROCESSED"), ("web", "PROCESSED")]
+
+    conflict = receive(web_message, producer="web", source={"event": "changed"})
+    assert conflict.outcome == "CONFLICT" and conflict.continuation is None
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        assert conn.execute(
+            "SELECT processing_status FROM inbox_event WHERE tenant_id=%s AND producer='web'",
+            (tenant_a,),
+        ).fetchone()[0] == "QUARANTINED"
+
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        revoke_identity(conn, tenant_id=tenant_a, case_id=case_id, ids=partner_ids, revocation_id=str(uuid.uuid4()))
+    later_partner = Message(partner, "source-2", partner_ids.conversation_id, "Same name", "continue", case_id)
+    split = receive(later_partner, producer="partner", source={"event": "partner-2"})
+    assert split.outcome == "CREATED" and split.continuation is None
+    # A newly constructed resolver sees the split, proving it was not held in
+    # a process-local revocation set.  Inbox rows retain the original messages.
+    fresh = PersistentIdentityResolver(conn, identities.get)
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        assert fresh.resolve(later_partner) is None
+
+
+def test_no_order_complaint_and_attachment_remain_durable_non_marketing(conn, admin_database_url, tenant_a):
+    """V1-AT-053 uses real 0001/0010 rows, not an aftercare mock."""
+    actor_id = _grant_store(admin_database_url, tenant_a)
+    case_id, complaint_id, asset_id = (str(uuid.uuid4()) for _ in range(3))
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        case_repository.create_case(conn, tenant_id=tenant_a, case_id=case_id, case_type="COMPLAINT",
+                                    demand_revision=1,
+                                    current_owner={"actor_kind": "AI_AGENT", "actor_id": actor_id},
+                                    next_step={"summary": "complaint fixture"})
+        receipt = open_unverified_complaint(
+            conn, tenant_id=tenant_a, case_id=case_id, complaint_id=complaint_id,
+            customer_statement="service was not delivered", requested_outcome={"kind": "CONTACT"},
+            event_id=str(uuid.uuid4()), occurred_at="2026-12-20T00:00:00+00:00",
+        )
+        assert receipt.verification_state == "UNVERIFIED"
+        asset = ingest_complaint_attachment(
+            conn, tenant_id=tenant_a, asset_id=asset_id, source_ref="inbox:complaint-1",
+            content=b"customer evidence", media_kind="DOCUMENT",
+        )
+        complaint = conn.execute(
+            "SELECT order_id,verification_state FROM complaint WHERE tenant_id=%s AND id=%s",
+            (tenant_a, complaint_id),
+        ).fetchone()
+        assert complaint == (None, "UNVERIFIED")
+        assert asset["source_scope"] == "COMPLAINT_EVIDENCE"
+        assert insight_repository.asset_has_invalid_ancestor(conn, tenant_id=tenant_a, asset_id=asset_id)
+        # The migration itself rejects any attempt to promote this evidence to
+        # a publicly available asset, independent of an AI/model decision.
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with conn.transaction():
+                conn.execute("UPDATE asset SET lifecycle_status='AVAILABLE' WHERE tenant_id=%s AND id=%s",
+                             (tenant_a, asset_id))
+
+
+def test_handoff_return_and_stale_replay_use_case_revision_and_outbox(conn, admin_database_url, tenant_a):
+    """V1-AT-033/049: real 0001/0002/0014 ownership cannot revive stale AI."""
+    actor_id = _grant_store(admin_database_url, tenant_a)
+    case_id, work_id = str(uuid.uuid4()), str(uuid.uuid4())
+    staff_id, ai_id = str(uuid.uuid4()), str(uuid.uuid4())
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        case_repository.create_case(conn, tenant_id=tenant_a, case_id=case_id, case_type="BOOKING",
+                                    demand_revision=1,
+                                    current_owner={"actor_kind": "AI_AGENT", "actor_id": ai_id},
+                                    next_step={"summary": "handoff fixture"})
+        conn.execute(
+            """INSERT INTO work (tenant_id,id,case_id,work_type,objective,completion_contract_version,
+                                   completion_conditions,principal,status)
+               VALUES (%s,%s,%s,'BOOKING','handoff fixture','v1','{}'::jsonb,%s,'RUNNING')""",
+            (tenant_a, work_id, case_id, '{"actor_kind":"AI_AGENT"}'),
+        )
+        taken = apply_handoff(
+            conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "TAKEOVER", 0), work_id=work_id,
+            owner={"actor_kind": "HUMAN", "actor_id": staff_id}, occurred_at="2026-12-20T00:00:00+00:00",
+        )
+        assert taken.mode == "HUMAN" and taken.version == 1
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        returned = apply_handoff(
+            conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "RETURN", 1), work_id=work_id,
+            owner={"actor_kind": "AI_AGENT", "actor_id": ai_id}, occurred_at="2026-12-20T00:01:00+00:00",
+        )
+        stale = apply_handoff(
+            conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "TAKEOVER", 0), work_id=work_id,
+            owner={"actor_kind": "HUMAN", "actor_id": staff_id}, occurred_at="2026-12-20T00:02:00+00:00",
+        )
+        owners = conn.execute(
+            "SELECT scope,owner_revision,actor_kind FROM ownership WHERE tenant_id=%s AND case_id=%s ORDER BY owner_revision,scope",
+            (tenant_a, case_id),
+        ).fetchall()
+        events = conn.execute(
+            "SELECT event_type,resource_revision FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s ORDER BY sequence",
+            (tenant_a, case_id),
+        ).fetchall()
+        assert returned.mode == stale.mode == "AI" and stale.version == 2
+        assert owners == [("EXECUTION", 1, "HUMAN"), ("REPLY", 1, "HUMAN"),
+                          ("EXECUTION", 2, "AI_AGENT"), ("REPLY", 2, "AI_AGENT")]
+        assert events == [("Conversation.TAKEOVER", 1), ("Conversation.RETURN", 2)]
+
+
+def test_return_resume_and_customer_replies_use_real_work_order_and_outbox(conn, admin_database_url, tenant_a):
+    """The durable adapter follows 0002 work/task and 0004 order/quote rows."""
+    actor_id = _grant_store(admin_database_url, tenant_a)
+    case_id, work_id, task_id = (str(uuid.uuid4()) for _ in range(3))
+    quote_id, order_id, staff_id = (str(uuid.uuid4()) for _ in range(3))
+    subject = Subject(tenant_a, "trusted-web", "customer")
+    ids = IdentityIds(*(str(uuid.uuid4()) for _ in range(6)))
+    resolver = PersistentIdentityResolver(conn, lambda value: ids if value == subject else None)
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        case_repository.create_case(conn, tenant_id=tenant_a, case_id=case_id, case_type="BOOKING",
+                                    demand_revision=1,
+                                    current_owner={"actor_kind": "AI_AGENT", "actor_id": actor_id},
+                                    next_step={"summary": "durable reply fixture"})
+        work_repository.create_work(
+            conn, tenant_id=tenant_a, work_id=work_id, case_id=case_id, work_type="BOOKING",
+            objective="reconcile unknown", completion_contract_version="v1", completion_conditions=[],
+            principal={"actor_kind": "AI_AGENT", "actor_id": actor_id},
+        )
+        execution_repository.create_execution_task(
+            conn, tenant_id=tenant_a, task_id=task_id, work_id=work_id, kind="ACTION",
+            operation="booking.create", business_key="booking:unknown", request_hash="a" * 64,
+            request_snapshot={}, postcondition_version="v1", postcondition={},
+        )
+        execution_repository.update_task_status(
+            conn, tenant_id=tenant_a, task_id=task_id, expected_revision=1, new_status="UNKNOWN",
+        )
+        append_verified_identity(conn, tenant_id=tenant_a, case_id=case_id, ids=ids)
+        fulfillment_repository.create_quote_snapshot(
+            conn, tenant_id=tenant_a, quote_id=quote_id, case_id=case_id,
+            content={"service_date": "2026-12-22", "timezone": "Asia/Taipei",
+                     "meeting_point": "LOBBY", "restrictions": ["NO_MEALS"]},
+            content_hash="b" * 64, total_amount_minor_units="2480", total_currency="TWD",
+            total_currency_scale_ref="scale-v1",
+        )
+        fulfillment_repository.create_order(
+            conn, tenant_id=tenant_a, order_id=order_id, case_id=case_id, quote_id=quote_id,
+            total_amount_minor_units="2480", total_currency="TWD", total_currency_scale_ref="scale-v1",
+        )
+        conn.execute("UPDATE order_record SET status='CONFIRMED' WHERE tenant_id=%s AND id=%s", (tenant_a, order_id))
+        apply_handoff(
+            conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "TAKEOVER", 0), work_id=work_id,
+            owner={"actor_kind": "HUMAN", "actor_id": staff_id}, occurred_at="2026-12-20T00:00:00+00:00",
+        )
+        returned = apply_handoff(
+            conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "RETURN", 1), work_id=work_id,
+            owner={"actor_kind": "AI_AGENT", "actor_id": actor_id}, occurred_at="2026-12-20T00:01:00+00:00",
+        )
+        plan = resume_after_return(
+            conn, subject=subject, case_id=case_id, resolver=resolver,
+            items=(ContextItem(work_id, "WORK", True), ContextItem("private", "NOTE", False)),
+        )
+        assert plan is not None and plan.pending_checks == ("booking:unknown",)
+        assert plan.context == (ContextItem(work_id, "WORK", True),)
+        output = AiOutput(tenant_a, case_id, "REPLY", "order-turn", returned.version)
+        order_text = queue_customer_reply(
+            conn, subject=subject, output=output, resolver=resolver, event_id=str(uuid.uuid4()),
+            occurred_at="2026-12-20T00:02:00+00:00",
+            reply_kwargs={"locale": "zh-TW", "purpose": "ORDER_TERMS", "order_id": order_id,
+                          "scale_for": lambda currency, ref: 0},
+        )
+        assert order_text is not None and "TWD 2480" in order_text
+        complaint_text = queue_customer_reply(
+            conn, subject=subject, output=AiOutput(tenant_a, case_id, "REPLY", "complaint-turn", returned.version),
+            resolver=resolver, event_id=str(uuid.uuid4()), occurred_at="2026-12-20T00:03:00+00:00",
+            reply_kwargs={"locale": "zh-TW", "purpose": "COMPLAINT", "scale_for": lambda *_: 0},
+        )
+        assert complaint_text is not None and "訂單號" in complaint_text
+        apply_handoff(
+            conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "TAKEOVER", 2), work_id=work_id,
+            owner={"actor_kind": "HUMAN", "actor_id": staff_id}, occurred_at="2026-12-20T00:04:00+00:00",
+        )
+        assert queue_customer_reply(
+            conn, subject=subject, output=AiOutput(tenant_a, case_id, "REPLY", "blocked-turn", 2),
+            resolver=resolver, event_id=str(uuid.uuid4()), occurred_at="2026-12-20T00:05:00+00:00",
+            reply_kwargs={"locale": "zh-TW", "purpose": "COMPLAINT", "scale_for": lambda *_: 0},
+        ) is None
+        reply_events = conn.execute(
+            "SELECT event_type FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s "
+            "AND event_type='Conversation.CustomerReplyRequested' ORDER BY sequence", (tenant_a, case_id),
+        ).fetchall()
+        assert reply_events == [("Conversation.CustomerReplyRequested",), ("Conversation.CustomerReplyRequested",)]
