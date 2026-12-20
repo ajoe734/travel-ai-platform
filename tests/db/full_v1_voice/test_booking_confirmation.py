@@ -1,5 +1,7 @@
 """使用正式報價、決策與 CustomerConsent，只有來源讀值與口語證詞為合成。"""
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
+from time import monotonic, sleep
 from dataclasses import replace
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -22,8 +24,8 @@ from tests.db.test_fulfillment_workflow import SESSION_ID
 from tests.full_v1.booking.test_quote_availability import NOW, account, catalog_for
 
 
-@pytest.mark.parametrize("correction", [True, False])
-def test_phone_to_customer_consent(conn, tenant_a, call, app_database_url, correction):
+@pytest.fixture
+def phone_booking(conn, tenant_a, call, app_database_url):
     _, scope, case = call
     connector = ExperienceReservationMock({SESSION_ID: 10}, account=account(tenant_a))
     terms = dict(shared=[], service_date="2027-01-10", timezone="Asia/Taipei")
@@ -86,12 +88,20 @@ def test_phone_to_customer_consent(conn, tenant_a, call, app_database_url, corre
             scope_manifest=[{"item_id": "booking", "operation": "booking.create"}],
             approved_at=NOW, now=NOW,
         )
+    dispatch = dict(tenant_id=tenant_a, task_id=approved["task"]["id"], holder="voice", now=NOW)
+    return voice, authority, turn, connector, catalog, factory, fulfillment, dispatch
+
+
+@pytest.mark.parametrize("correction", [True, False])
+def test_phone_to_customer_consent(conn, tenant_a, call, phone_booking, correction):
+    _, scope, case = call
+    _, authority, turn, connector, _, _, fulfillment, dispatch = phone_booking
+    with db.tenant_transaction(conn, tenant_a):
         if correction:
             # 其他入口先改了原案，即使通話尚未收到中斷，原 CONFIRMED 也不得派送。
             assert case_repository.revise_demand(conn, tenant_id=tenant_a, case_id=case["id"]) == 2
             assert voice_repository.latest_turn(conn, **scope)["status"] == "CONFIRMED"
             assert authority.confirmation(tenant_a, turn) is None
-    dispatch = dict(tenant_id=tenant_a, task_id=approved["task"]["id"], holder="voice", now=NOW)
     if correction:
         with pytest.raises(AuthorizationError):
             fulfillment.dispatch_booking(conn, **dispatch)
@@ -99,3 +109,82 @@ def test_phone_to_customer_consent(conn, tenant_a, call, app_database_url, corre
     else:
         assert fulfillment.dispatch_booking(conn, **dispatch)["outcome"] == "SUCCEEDED"
         assert connector.query_availability(SESSION_ID)["booked"] == 2
+
+
+def wait_for_blocker(owner, pid):
+    deadline = monotonic() + 10
+    while not owner.execute(
+        "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", (pid,),
+    ).fetchone()[0]:
+        assert monotonic() < deadline, "另一交易未等候目前持有的鎖"
+        sleep(0.01)
+
+
+def test_dispatch_first(conn, tenant_a, call, phone_booking, app_database_url):
+    _, scope, _ = call
+    voice, _, _, connector, catalog, factory, _, dispatch = phone_booking
+    pid = conn.info.backend_pid
+
+    def correct():
+        with db.tenant_transaction(conn, tenant_a):
+            return voice.interrupt_for_correction(
+                conn, **scope, expected_demand_revision=1, expected_resume_count=0,
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = None
+
+        def after_resource_lock(worker, tenant):
+            # TX1 已持有案件共享鎖，等待插話真正受阻才進入授權重驗。
+            nonlocal pending
+            assert pending is None
+            pending = pool.submit(correct)
+            wait_for_blocker(worker, pid)
+            return factory(worker, tenant)
+
+        service = FulfillmentService(
+            connector, catalog=catalog, authority_factory=after_resource_lock,
+            worker_connection_factory=lambda: db.connect(app_database_url),
+        )
+        # 固定停在 TX2 前，確保插話讀到已提交的 DISPATCH。
+        with pytest.raises(RuntimeError, match="simulated process crash"):
+            service.dispatch_booking(conn, **dispatch, simulate_crash_after_external=True)
+        assert pending.result(timeout=10) == 2
+
+    with db.tenant_transaction(conn, tenant_a):
+        (payload,) = conn.execute(
+            """SELECT payload FROM outbox_event WHERE tenant_id=%s AND correlation_id=%s
+               AND event_type='VoiceContinuationRequested'""", (tenant_a, scope["session_id"]),
+        ).fetchone()
+        action, = payload["actions"]
+        assert (action["task_id"], action["status"], action["dispatched"], action["next_step"]) == (
+            dispatch["task_id"], "EXECUTING", True, "RECONCILE",
+        )
+    assert connector.query_availability(SESSION_ID)["booked"] == 2
+
+
+def test_correction_first(conn, tenant_a, call, phone_booking, app_database_url):
+    _, scope, _ = call
+    voice, _, _, connector, catalog, factory, _, dispatch = phone_booking
+    with db.connect(app_database_url) as worker, ThreadPoolExecutor(max_workers=1) as pool:
+        service = FulfillmentService(connector, catalog=catalog, authority_factory=factory,
+                                     worker_connection_factory=lambda: worker)
+        pid = worker.info.backend_pid
+        with db.tenant_transaction(conn, tenant_a):
+            assert voice.interrupt_for_correction(
+                conn, **scope, expected_demand_revision=1, expected_resume_count=0,
+            ) == 2
+            pending = pool.submit(service.dispatch_booking, conn, **dispatch)
+            wait_for_blocker(conn, pid)
+        with pytest.raises(AuthorizationError):
+            pending.result(timeout=10)
+    assert connector.query_availability(SESSION_ID)["booked"] == 0
+
+
+def test_concurrent_confirmation_readers(conn, tenant_a, phone_booking, app_database_url):
+    _, authority, turn, _, _, factory, _, _ = phone_booking
+    with db.connect(app_database_url) as other, db.tenant_transaction(conn, tenant_a):
+        assert authority.confirmation(tenant_a, turn)
+        with db.tenant_transaction(other, tenant_a):
+            other.execute("SET LOCAL lock_timeout = '2s'")
+            assert factory(other, tenant_a).confirmation(tenant_a, turn)["method"] == "VOICE_CONFIRMATION"
