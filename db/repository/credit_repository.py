@@ -9,11 +9,21 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from typing import Any
-from uuid import UUID
-
 import psycopg
 
 from .errors import CreditTermsRequired, IdempotencyConflict, InsufficientCreditBalance
+
+
+def _canonical_uuids(conn: psycopg.Connection, *values: str | None) -> tuple[str | None, ...]:
+    """Use PostgreSQL's UUID parser and canonical text form for request IDs.
+
+    The database, rather than Python's more permissive UUID parser, is the
+    public contract for accepted spellings.  This also means the advisory-key
+    tenant identity and all replay comparisons use the same UUID value.
+    ``NULL`` remains ``None`` for nullable foreign keys such as remedy action.
+    """
+    columns = ", ".join("%s::uuid::text" for _ in values)
+    return tuple(conn.execute(f"SELECT {columns}", values).fetchone())
 
 
 def issue_credit_grant(
@@ -30,6 +40,9 @@ def issue_credit_grant(
     """
     if not terms_version.strip():
         raise CreditTermsRequired("a merchant Credit terms_version is required before issuing Credit")
+    tenant_id, grant_id, ledger_entry_id, account_id, remedy_action_id = _canonical_uuids(
+        conn, tenant_id, grant_id, ledger_entry_id, account_id, remedy_action_id,
+    )
     # 首次發放尚無列可鎖。依 0009 的唯一鍵等待，跨帳戶也須序列化。
     # READ COMMITTED 下另句查詢才看得到等待期間提交的 grant。
     conn.execute(
@@ -93,7 +106,10 @@ def _same_uuid(stored: Any, requested: Any) -> bool:
     """Compare UUID identities while preserving nullable-column semantics."""
     if stored is None or requested is None:
         return stored is None and requested is None
-    return UUID(str(stored)) == UUID(str(requested))
+    # ``requested`` was normalized by ``_canonical_uuids`` at the public
+    # repository boundary.  Do not use Python UUID(), which accepts spellings
+    # (for example ``urn:uuid:...``) PostgreSQL's ``uuid`` input rejects.
+    return str(stored) == requested
 
 
 def reserve_credit_usage(
@@ -107,6 +123,9 @@ def reserve_credit_usage(
     Existing HELD reservations reduce the available amount before a checkout is
     dispatched, preventing two concurrent checkouts from overspending a grant.
     """
+    tenant_id, reservation_id, account_id, grant_id, order_id = _canonical_uuids(
+        conn, tenant_id, reservation_id, account_id, grant_id, order_id,
+    )
     # FOR UPDATE 無法鎖住尚未出現的預留。先依唯一鍵等待，再讓
     # READ COMMITTED 的下一句查詢取得首筆提交或回滾後的快照。
     conn.execute(
@@ -170,6 +189,9 @@ def consume_credit_usage(
     conn: psycopg.Connection, *, tenant_id: str, reservation_id: str, ledger_entry_id: str,
 ) -> None:
     """Commit a HELD usage exactly once after a verified redemption result."""
+    tenant_id, reservation_id, ledger_entry_id = _canonical_uuids(
+        conn, tenant_id, reservation_id, ledger_entry_id,
+    )
     identity = conn.execute(
         "SELECT grant_id FROM credit_usage_reservation WHERE tenant_id = %s AND id = %s",
         (tenant_id, reservation_id),
@@ -198,6 +220,7 @@ def consume_credit_usage(
 
 def release_credit_usage(conn: psycopg.Connection, *, tenant_id: str, reservation_id: str) -> None:
     """Release only a proven-no-effect HELD redemption; UNKNOWN must stay HELD."""
+    tenant_id, reservation_id = _canonical_uuids(conn, tenant_id, reservation_id)
     identity = conn.execute(
         "SELECT grant_id FROM credit_usage_reservation WHERE tenant_id = %s AND id = %s",
         (tenant_id, reservation_id),
@@ -225,13 +248,18 @@ def reverse_credit_redemption(
     original REDEEM remains in the evidence trail and is offset by a linked
     REDEEM_REVERSAL.
     """
+    tenant_id, redemption_entry_id, reversal_entry_id = _canonical_uuids(
+        conn, tenant_id, redemption_entry_id, reversal_entry_id,
+    )
     # The account->grant lock intentionally does not serialize two redemptions
     # on different grants.  Serialize this stable operation key first, so a
     # losing concurrent request rechecks the committed binding rather than
     # treating a still-uncommitted ``DO NOTHING`` winner as its own success.
     conn.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-        (f"{tenant_id}:{reversal_business_key}",),
+        """SELECT pg_advisory_xact_lock(
+               hashtextextended('credit_reversal:' || %s::uuid::text || ':' || %s::text, 0)
+           )""",
+        (tenant_id, reversal_business_key),
     )
     existing = conn.execute(
         """SELECT reversal_of FROM credit_ledger_entry
@@ -308,7 +336,7 @@ def _existing_grant_operation(
         expected_state = "REVOKED" if entry_type == "REVOKE" else "EXPIRED"
         if terminal is not None:
             if _same_uuid(terminal[0], grant_id) and terminal[1] == expected_state:
-                return {"grant_id": str(grant_id), amount_key: 0, "replayed": True}
+                return {"grant_id": str(terminal[0]), amount_key: 0, "replayed": True}
             raise IdempotencyConflict("Credit terminal operation key is already bound to another operation")
         return None
     if not _same_uuid(row[0], grant_id):
@@ -370,6 +398,7 @@ def revoke_unused_credit(
     It refuses to guess around a HELD usage reservation, rather than expiring
     and consuming the same amount concurrently.
     """
+    tenant_id, grant_id, ledger_entry_id = _canonical_uuids(conn, tenant_id, grant_id, ledger_entry_id)
     replay = _existing_grant_operation(
         conn, tenant_id=tenant_id, grant_id=grant_id, operation_key=operation_key, entry_type="REVOKE",
     )
@@ -418,6 +447,7 @@ def expire_credit_grant(
     conn: psycopg.Connection, *, tenant_id: str, grant_id: str, ledger_entry_id: str, operation_key: str,
 ) -> dict[str, Any]:
     """Expire only an elapsed, unreserved grant; UNKNOWN/PENDING use remains HELD."""
+    tenant_id, grant_id, ledger_entry_id = _canonical_uuids(conn, tenant_id, grant_id, ledger_entry_id)
     replay = _existing_grant_operation(
         conn, tenant_id=tenant_id, grant_id=grant_id, operation_key=operation_key, entry_type="EXPIRE",
     )
