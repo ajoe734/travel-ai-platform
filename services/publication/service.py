@@ -764,6 +764,7 @@ class PublicationService:
                     "observed_version": current["desired_version"],
                     "external_reference": result.external_reference,
                     "observed_at": result.observed_at,
+                    "evidence_refs": result.evidence_refs,
                 }
         else:
             raise TypeError(f"unsupported connector result: {type(result)!r}")
@@ -772,6 +773,22 @@ class PublicationService:
         if row is None:
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         return row
+
+    def list_publication_evidence(
+        self,
+        conn: Any,
+        *,
+        tenant_id: str,
+        publication_id: str,
+    ) -> list[dict[str, Any]]:
+        """Return persisted LIVE verification evidence records for one tenant-owned publication."""
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise PublicationError("PUBLICATION_TENANT_MISMATCH")
+        return publications.list_publication_evidence(
+            conn,
+            tenant_id=tenant_id,
+            publication_id=publication_id,
+        )
 
     def retry_failed_publication(self, conn: Any, *, tenant_id: str, publication_id: str,
                                  expected_revision: int, connector: Any, now: str) -> DispatchIntent | None:

@@ -41,6 +41,7 @@ class ResultSafetyTest(unittest.TestCase):
         self.assertEqual(row["status"], "LIVE")
         self.assertEqual(row["publication_id"], "website-publication")
         self.assertEqual(row["observed_version"], 2)
+        self.assertEqual(row["evidence_refs"], ("evidence-1",))
         observe.assert_called_once()
 
     def test_source_revision_must_match_before_live(self):

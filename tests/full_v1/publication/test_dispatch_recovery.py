@@ -127,6 +127,7 @@ class BusinessKeyPublicationConnector(OtaDelayedPublicationMock):
 def _install_stateful_repo(monkeypatch, *, clock: dict[str, str]):
     base = make_repo(monkeypatch)
     rows: dict[tuple[str, str], dict] = {}
+    evidences: dict[tuple[str, str], list[dict]] = {}
 
     def _now_dt() -> datetime:
         return datetime.fromisoformat(clock["now"])
@@ -219,9 +220,14 @@ def _install_stateful_repo(monkeypatch, *, clock: dict[str, str]):
 
     def _observe(conn, *, tenant_id, publication_id, expected_revision, status,
                  submitted_version=None, observed_version=None, external_reference=None,
-                 reconciliation_token=None, observed_at=None, failure_reason=None):
+                 reconciliation_token=None, observed_at=None, failure_reason=None,
+                 evidence_refs=None):
+        normalized_refs = publication_repository._normalize_evidence_refs(
+            evidence_refs, required=(status == "LIVE"),
+        )
         row = rows.get((tenant_id, publication_id))
-        if row is None or row["revision"] != expected_revision:
+        if (row is None or row["revision"] != expected_revision
+                or row["status"] in ("LIVE", "BLOCKED", "FAILED")):
             return None
         row["status"] = status
         if submitted_version is not None:
@@ -243,7 +249,55 @@ def _install_stateful_repo(monkeypatch, *, clock: dict[str, str]):
             row["failure_reason"] = None
         row["revision"] += 1
         row["updated_at"] = _now_dt()
-        return dict(row)
+        updated = dict(row)
+        if normalized_refs is not None:
+            observed_at_val = updated.get("observed_at") or observed_at
+            if observed_at_val is None:
+                raise ValueError("PUBLICATION_EVIDENCE_OBSERVED_AT_REQUIRED")
+            observed_at_iso = (
+                observed_at_val.isoformat()
+                if hasattr(observed_at_val, "isoformat")
+                else str(observed_at_val)
+            )
+            event_type = (
+                publication_repository.PUBLICATION_EVIDENCE_EVENT_TYPE
+                if updated["status"] == "LIVE"
+                else f"ChannelPublication.{updated['status']}"
+            )
+            evidences.setdefault((tenant_id, publication_id), []).append({
+                "event_id": str(uuid4()),
+                "tenant_id": updated["tenant_id"],
+                "publication_id": updated["id"],
+                "service_version_id": updated["service_version_id"],
+                "business_key": updated["business_key"],
+                "channel": updated["channel"],
+                "connector_account_id": updated["connector_account_id"],
+                "environment": updated["environment"],
+                "desired_version": updated["desired_version"],
+                "observed_version": updated["observed_version"],
+                "source_revision": (
+                    str(updated["observed_version"])
+                    if updated["observed_version"] is not None
+                    else None
+                ),
+                "status": updated["status"],
+                "external_reference": updated["external_reference"],
+                "publication_revision": updated["revision"],
+                "evidence_refs": normalized_refs,
+                "observed_at": observed_at_iso,
+                "event_type": event_type,
+                "schema_version": publication_repository.PUBLICATION_EVIDENCE_SCHEMA_VERSION,
+                "created_at": _now_dt(),
+            })
+            updated["evidence_refs"] = normalized_refs
+        return updated
+
+    def _list_publication_evidence(conn, *, tenant_id, publication_id):
+        return [
+            dict(item)
+            for item in evidences.get((tenant_id, publication_id), [])
+            if item["event_type"] == publication_repository.PUBLICATION_EVIDENCE_EVENT_TYPE
+        ]
 
     def _retry(conn, *, tenant_id, publication_id, expected_revision):
         row = rows.get((tenant_id, publication_id))
@@ -279,6 +333,7 @@ def _install_stateful_repo(monkeypatch, *, clock: dict[str, str]):
     boundary.claim_publication_dispatch.side_effect = _claim_dispatch
     boundary.claim_publication_reconciliation.side_effect = _claim_reconciliation
     boundary.observe_publication.side_effect = _observe
+    boundary.list_publication_evidence.side_effect = _list_publication_evidence
     boundary.retry_failed_publication.side_effect = _retry
     boundary.has_newer_live_publication.side_effect = _has_newer_live
     monkeypatch.setattr(service, "publications", boundary)
@@ -373,7 +428,25 @@ def test_reproduce_dispatch_crash_without_token_recovers_to_live_without_extra_w
     assert saved["external_reference"] == dispatched.external_reference
     assert saved["observed_at"] == T_NOW
     assert saved["failure_reason"] is None
+    assert saved["evidence_refs"] == readback.evidence_refs
     assert connector.write_calls == 1
+    persisted_ev = fresh.list_publication_evidence(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+    )
+    assert len(persisted_ev) == 1
+    assert persisted_ev[0]["tenant_id"] == TENANT
+    assert persisted_ev[0]["publication_id"] == claimed.publication_id
+    assert persisted_ev[0]["business_key"] == claimed.business_key
+    assert persisted_ev[0]["desired_version"] == 2
+    assert persisted_ev[0]["observed_version"] == 2
+    assert persisted_ev[0]["source_revision"] == "2"
+    assert persisted_ev[0]["external_reference"] == dispatched.external_reference
+    assert persisted_ev[0]["observed_at"] == T_NOW
+    assert persisted_ev[0]["publication_revision"] == saved["revision"]
+    assert persisted_ev[0]["evidence_refs"] == readback.evidence_refs
+    assert fresh.list_publication_evidence(
+        ctx.conn, tenant_id="other-tenant", publication_id=claimed.publication_id,
+    ) == []
 
     # 轉 LIVE 後不可再領取派送、查核或重試。
     with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
@@ -800,6 +873,7 @@ def test_live_requires_matching_source_revision_evidence_and_no_newer_live(env):
     repo.observe_publication(
         ctx.conn, tenant_id=TENANT, publication_id=newer["id"], expected_revision=newer["revision"],
         status="LIVE", submitted_version=3, observed_version=3, external_reference="new-ref", observed_at=T_NOW,
+        evidence_refs=("seed:new-ref",),
     )
     rec_intent_2 = svc.claim_reconciliation(
         ctx.conn, tenant_id=TENANT, publication_id=saved_unknown["id"], expected_revision=saved_unknown["revision"],
@@ -1660,6 +1734,7 @@ def test_non_advancing_reconciliation_releases_inflight_marker_while_preserving_
             repo.observe_publication(
                 ctx.conn, tenant_id=TENANT, publication_id=newer["id"], expected_revision=newer["revision"],
                 status="LIVE", submitted_version=3, observed_version=3, external_reference="new-v3-ref", observed_at=T_NOW,
+                evidence_refs=("seed:new-v3-ref",),
             )
             newer_id = newer["id"]
             result = rb
@@ -1772,6 +1847,7 @@ def test_non_advancing_reconciliation_releases_inflight_marker_while_preserving_
                 repo.observe_publication(
                     ctx.conn, tenant_id=TENANT, publication_id=newer["id"], expected_revision=newer["revision"],
                     status="LIVE", submitted_version=3, observed_version=3, external_reference="new-v3-gen", observed_at=T_NOW,
+                    evidence_refs=("seed:new-v3-gen",),
                 )
                 newer_id = newer["id"]
                 result = rb
@@ -1858,6 +1934,7 @@ def test_non_advancing_reconciliation_releases_inflight_marker_while_preserving_
     repo.observe_publication(
         ctx.conn, tenant_id=TENANT, publication_id=newer_u["id"], expected_revision=newer_u["revision"],
         status="LIVE", submitted_version=3, observed_version=3, external_reference="new-v3-u", observed_at=T_NOW,
+        evidence_refs=("seed:new-v3-u",),
     )
     late_events = [
         Succeeded(u_pending["external_reference"], {"channel": u_pending["channel"], "observed_sales_state": "LIVE_VERIFIED"}, ("ev-1",), T_NOW, source_revision="1"),
@@ -2164,3 +2241,225 @@ def test_same_transaction_cutoff_rejected_and_valid_cutoff_cannot_be_reused_to_p
     assert worker_c.expected_revision == worker_a.expected_revision + 1
     assert row["updated_at"] == tx_ts
     assert row["updated_at"] > datetime.fromisoformat(T_NOW)
+
+
+def test_live_transition_persists_distinct_evidence_refs_and_rejects_stale_or_invalid_writes(env, monkeypatch):
+    """回歸 Codex 067af0b 退修（Probe 9）：TX2 必須持久區分並保存查核證據，且拒絕無效或舊版污染。"""
+    import json
+    from unittest.mock import patch
+
+    # 1. 模擬 repository 邊界直接重現 Probe 9：同 external_reference、同時間、同來源版本，
+    #    僅 evidence_refs 不同時，傳給 observe_publication 之參數必須保留各自原引用。
+    probe_row = {
+        "tenant_id": "tenant-a",
+        "id": "pub-probe",
+        "service_version_id": "sv-2",
+        "channel": "ota-1",
+        "connector_account_id": "account-ota-1",
+        "environment": "MOCK",
+        "business_key": "publication:v2:ota-1",
+        "desired_version": 2,
+        "submitted_version": 2,
+        "observed_version": None,
+        "status": "UNKNOWN",
+        "external_reference": None,
+        "reconciliation_token": "",
+        "observed_at": None,
+        "failure_reason": "DISPATCH_RECOVERY_REQUIRED",
+        "revision": 3,
+    }
+    captured = []
+
+    def _capture_observe(_conn, **kwargs):
+        captured.append(dict(kwargs))
+        return dict(probe_row, status=kwargs["status"], revision=4, evidence_refs=kwargs.get("evidence_refs"))
+
+    svc = PublicationService()
+    for refs in (("proof-A",), ("proof-B",)):
+        res = Succeeded(
+            external_reference="ota-123",
+            data={"channel": "ota-1", "observed_sales_state": "LIVE_VERIFIED"},
+            evidence_refs=refs,
+            observed_at=T_NOW,
+            source_revision="2",
+        )
+        with (
+            patch("services.publication.service.publications.get_publication", return_value=dict(probe_row)),
+            patch("services.publication.service.publications.has_newer_live_publication", return_value=False),
+            patch("services.publication.service.publications.observe_publication", side_effect=_capture_observe),
+        ):
+            out = svc.record_connector_result(
+                None, tenant_id="tenant-a", publication_id="pub-probe",
+                expected_revision=3, result=res, now=T_NOW,
+            )
+            assert out["evidence_refs"] == refs
+    assert captured[0] != captured[1]
+    assert captured[0]["evidence_refs"] == ("proof-A",)
+    assert captured[1]["evidence_refs"] == ("proof-B",)
+
+    # 2. 直呼正式 publication_repository.observe_publication 與 list_publication_evidence（SQL 記錄 fake conn）：
+    #    - 缺少／非法 evidence_refs 在任何 SQL 執行前即拋 ValueError；
+    #    - CAS 未命中（返回 None）不得寫入 outbox_event；
+    #    - CAS 命中時必須先 UPDATE channel_publication（含終態防護），再 INSERT INTO outbox_event。
+    class _SqlConn:
+        def __init__(self, update_row=None, select_rows=None):
+            self.calls = []
+            self.update_row = update_row
+            self.select_rows = select_rows or []
+
+        def execute(self, sql, params=()):
+            self.calls.append((sql, params))
+            r = Mock()
+            if sql.lstrip().startswith("UPDATE channel_publication"):
+                r.fetchone.return_value = self.update_row
+            elif sql.lstrip().startswith("SELECT "):
+                r.fetchall.return_value = self.select_rows
+            else:
+                r.fetchone.return_value = None
+            return r
+
+    for bad_refs in (None, (), ("   ",), "bare-str", [123]):
+        bad_conn = _SqlConn()
+        with pytest.raises(ValueError, match="EVIDENCE_REFS"):
+            publication_repository.observe_publication(
+                bad_conn, tenant_id="tenant-a", publication_id="pub-probe",
+                expected_revision=3, status="LIVE", submitted_version=2,
+                observed_version=2, external_reference="ota-123",
+                observed_at=T_NOW, evidence_refs=bad_refs,
+            )
+        assert bad_conn.calls == []
+
+    miss_conn = _SqlConn(update_row=None)
+    assert publication_repository.observe_publication(
+        miss_conn, tenant_id="tenant-a", publication_id="pub-probe",
+        expected_revision=3, status="LIVE", submitted_version=2,
+        observed_version=2, external_reference="ota-123",
+        observed_at=T_NOW, evidence_refs=("proof-miss",),
+    ) is None
+    assert len(miss_conn.calls) == 1
+    assert "UPDATE channel_publication" in miss_conn.calls[0][0]
+    assert "status NOT IN ('LIVE','BLOCKED','FAILED')" in miss_conn.calls[0][0]
+
+    updated_tuple = (
+        "tenant-a", "pub-probe", "sv-2", "ota-1", "account-ota-1", "MOCK",
+        "publication:v2:ota-1", 2, 2, 2, "LIVE", "ota-123", "", T_NOW, None, 4, T0, T_NOW,
+    )
+    ok_conn = _SqlConn(update_row=updated_tuple)
+    saved_repo = publication_repository.observe_publication(
+        ok_conn, tenant_id="tenant-a", publication_id="pub-probe",
+        expected_revision=3, status="LIVE", submitted_version=2,
+        observed_version=2, external_reference="ota-123",
+        observed_at=T_NOW, evidence_refs=("proof-A", " proof-opaque "),
+    )
+    assert saved_repo["evidence_refs"] == ("proof-A", " proof-opaque ")
+    assert len(ok_conn.calls) == 2
+    assert ok_conn.calls[0][0].lstrip().startswith("UPDATE channel_publication")
+    insert_sql, insert_params = ok_conn.calls[1]
+    assert insert_sql.lstrip().startswith("INSERT INTO outbox_event")
+    assert insert_params[0] == "tenant-a"
+    assert insert_params[2] == publication_repository.PUBLICATION_EVIDENCE_AGGREGATE_TYPE
+    assert insert_params[3] == "pub-probe"
+    assert insert_params[4] == 4
+    assert insert_params[5] == publication_repository.PUBLICATION_EVIDENCE_EVENT_TYPE
+    assert insert_params[8] == "sv-2"
+    assert insert_params[9] == 4
+    payload = json.loads(insert_params[10])
+    assert payload["tenant_id"] == "tenant-a"
+    assert payload["publication_id"] == "pub-probe"
+    assert payload["business_key"] == "publication:v2:ota-1"
+    assert payload["desired_version"] == 2
+    assert payload["observed_version"] == 2
+    assert payload["source_revision"] == "2"
+    assert payload["external_reference"] == "ota-123"
+    assert payload["publication_revision"] == 4
+    assert payload["evidence_refs"] == ["proof-A", " proof-opaque "]
+
+    read_conn = _SqlConn(select_rows=[(
+        "tenant-a", insert_params[1], "pub-probe", 4,
+        publication_repository.PUBLICATION_EVIDENCE_EVENT_TYPE,
+        publication_repository.PUBLICATION_EVIDENCE_SCHEMA_VERSION,
+        "sv-2", 4, payload, T_NOW, T_NOW,
+    )])
+    listed = publication_repository.list_publication_evidence(
+        read_conn, tenant_id="tenant-a", publication_id="pub-probe",
+    )
+    assert len(listed) == 1
+    assert listed[0]["evidence_refs"] == ("proof-A", " proof-opaque ")
+    assert listed[0]["publication_revision"] == 4
+    assert listed[0]["source_revision"] == "2"
+
+    # 3. 完整服務流程：非 LIVE_VERIFIED／source_revision 不符／舊版寫回／轉 LIVE 後晚到事件／跨租戶讀取皆不得污染證據。
+    ctx, session, repo, rows, clock, _ = env
+    c = BusinessKeyPublicationConnector()
+    claimed, row = _prepare_and_claim_one(env, c, target=TARGETS[1])
+    PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=claimed, connector=c, now=T_CLAIM,
+    )
+    c.advance_review(TENANT, claimed.business_key, "LIVE_VERIFIED")
+    clock["now"] = T_NOW
+    rec_intent = PublicationService(ctx).claim_reconciliation(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+        expected_revision=claimed.expected_revision, dispatch_stale_before=T_STALE, now=T_NOW,
+    )
+    # 來源版本不符與非 LIVE_VERIFIED 皆不得留下 LIVE 證據。
+    for bad_res in (
+        Succeeded("ota-123", {"channel": rec_intent.channel, "observed_sales_state": "LIVE_VERIFIED"}, ("proof-wrong-ver",), T_NOW, source_revision="1"),
+        Succeeded("ota-123", {"channel": rec_intent.channel, "observed_sales_state": "PENDING"}, ("proof-pending",), T_NOW, source_revision="2"),
+    ):
+        kept = PublicationService(ctx).record_connector_result(
+            ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+            expected_revision=rec_intent.expected_revision, result=bad_res, now=T_NOW,
+        )
+        assert kept["status"] == "UNKNOWN"
+        assert PublicationService(ctx).list_publication_evidence(
+            ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+        ) == []
+        rec_intent = PublicationService(ctx).claim_reconciliation(
+            ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+            expected_revision=kept["revision"],
+        )
+
+    winner = PublicationService(ctx).record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+        expected_revision=rec_intent.expected_revision,
+        result=Succeeded("ota-123", {"channel": rec_intent.channel, "observed_sales_state": "LIVE_VERIFIED"}, ("proof-A",), T_NOW, source_revision="2"),
+        now=T_NOW,
+    )
+    assert winner["status"] == "LIVE"
+    assert winner["evidence_refs"] == ("proof-A",)
+
+    # 舊版寫回、同版晚到覆寫與直呼 repository 皆不得污染證據。
+    with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
+        PublicationService(ctx).record_connector_result(
+            ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+            expected_revision=rec_intent.expected_revision,
+            result=Succeeded("ota-123", {"channel": rec_intent.channel, "observed_sales_state": "LIVE_VERIFIED"}, ("proof-B",), T_NOW, source_revision="2"),
+            now=T_NOW,
+        )
+    late_noop = PublicationService(ctx).record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+        expected_revision=winner["revision"],
+        result=Succeeded("ota-123", {"channel": rec_intent.channel, "observed_sales_state": "LIVE_VERIFIED"}, ("proof-C",), T_NOW, source_revision="2"),
+        now=T_NOW,
+    )
+    assert late_noop["status"] == "LIVE"
+    assert repo.observe_publication(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+        expected_revision=winner["revision"], status="LIVE",
+        submitted_version=2, observed_version=2, external_reference="ota-123",
+        observed_at=T_NOW, evidence_refs=("proof-D",),
+    ) is None
+
+    ev_after = PublicationService(ctx).list_publication_evidence(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+    )
+    assert len(ev_after) == 1
+    assert ev_after[0]["evidence_refs"] == ("proof-A",)
+    assert ev_after[0]["publication_revision"] == winner["revision"]
+    with pytest.raises(PublicationError, match="PUBLICATION_TENANT_MISMATCH"):
+        PublicationService(ctx).list_publication_evidence(
+            ctx.conn, tenant_id="   ", publication_id=claimed.publication_id,
+        )
+    assert PublicationService(ctx).list_publication_evidence(
+        ctx.conn, tenant_id="other-tenant", publication_id=claimed.publication_id,
+    ) == []

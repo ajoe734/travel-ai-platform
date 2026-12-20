@@ -156,6 +156,14 @@ def test_multi_channel_partial_publication_retry_and_summary(conn, stores):
     assert failed["status"] == "FAILED"
     assert summary == {"LIVE": 1, "PENDING": 1, "FAILED": 1, "BLOCKED": 1}
     with session.command(scope) as ctx:
+        live_evidence = publication_repository.list_publication_evidence(
+            conn, tenant_id=tenant_a, publication_id=by_channel["website"].publication_id,
+        )
+    assert len(live_evidence) == 1
+    assert live_evidence[0]["evidence_refs"] == readbacks["website"].evidence_refs
+    assert live_evidence[0]["external_reference"] == live["external_reference"]
+    assert live_evidence[0]["publication_revision"] == live["revision"]
+    with session.command(scope) as ctx:
         svc = PublicationService(ctx)
         pending = publication_repository.get_publication(conn, tenant_id=tenant_a, publication_id=by_channel["ota-1"].publication_id)
         unknown = svc.record_connector_result(conn, tenant_id=tenant_a, publication_id=pending["id"], expected_revision=pending["revision"],
@@ -214,7 +222,8 @@ def test_late_v1_readback_cannot_overwrite_real_newer_live_publication(conn, ten
         old = publication_repository.observe_publication(conn, tenant_id=tenant_a, publication_id=p1, expected_revision=old["revision"],
             status="PENDING", submitted_version=1, external_reference="old-ref", reconciliation_token="old-token")
         publication_repository.observe_publication(conn, tenant_id=tenant_a, publication_id=p2, expected_revision=new["revision"],
-            status="LIVE", submitted_version=2, observed_version=2, external_reference="new-ref", observed_at=now)
+            status="LIVE", submitted_version=2, observed_version=2, external_reference="new-ref", observed_at=now,
+            evidence_refs=("test:new-live-evidence",))
         assert publication_repository.has_newer_live_publication(conn, tenant_id=tenant_a, publication_id=p1)
         saved = svc.record_connector_result(conn, tenant_id=tenant_a, publication_id=p1, expected_revision=old["revision"],
             result=Succeeded("old-ref", {"observed_sales_state": "LIVE_VERIFIED"}, ("evidence",), now, source_revision="1"), now=now)

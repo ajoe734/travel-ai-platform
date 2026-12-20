@@ -315,6 +315,7 @@ def test_pg_dispatch_crash_reconnect_recovers_by_business_key_without_extra_writ
             assert live["external_reference"] == dispatched.external_reference
             assert live["observed_at"] is not None
             assert live["failure_reason"] is None
+            assert live["evidence_refs"] == readback.evidence_refs
 
             # 轉 LIVE 後晚到原回應不得覆蓋或推進版本。
             with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
@@ -326,6 +327,41 @@ def test_pg_dispatch_crash_reconnect_recovers_by_business_key_without_extra_writ
                     result=dispatched,
                     now=rec_now,
                 )
+
+    # 3. 再次重連全新 PostgreSQL 連線與 StoreSession：證據引用必須持久可取回且受 RLS 隔離。
+    with repo_db.connect(app_database_url) as verify_conn:
+        v_session = StoreSession(verify_conn, organization_id=session.org, actor_id=session.actor)
+        with v_session.command(v_session.switch(tenant)) as ctx:
+            repo_ev = publication_repository.list_publication_evidence(
+                ctx.conn, tenant_id=tenant, publication_id=claimed.publication_id,
+            )
+            svc_ev = PublicationService(ctx).list_publication_evidence(
+                ctx.conn, tenant_id=tenant, publication_id=claimed.publication_id,
+            )
+            assert repo_ev == svc_ev
+            assert len(svc_ev) == 1
+            ev = svc_ev[0]
+            assert ev["tenant_id"] == tenant
+            assert ev["publication_id"] == claimed.publication_id
+            assert ev["service_version_id"] == live["service_version_id"]
+            assert ev["business_key"] == claimed.business_key
+            assert ev["channel"] == claimed.channel
+            assert ev["connector_account_id"] == claimed.connector_account_id
+            assert ev["environment"] == claimed.environment
+            assert ev["desired_version"] == 2
+            assert ev["observed_version"] == 2
+            assert ev["source_revision"] == "2"
+            assert ev["status"] == "LIVE"
+            assert ev["external_reference"] == dispatched.external_reference
+            assert ev["publication_revision"] == live["revision"]
+            assert ev["evidence_refs"] == readback.evidence_refs
+        with v_session.command(v_session.switch(other["store"])) as other_ctx:
+            assert publication_repository.list_publication_evidence(
+                other_ctx.conn, tenant_id=other["store"], publication_id=claimed.publication_id,
+            ) == []
+            assert PublicationService(other_ctx).list_publication_evidence(
+                other_ctx.conn, tenant_id=tenant, publication_id=claimed.publication_id,
+            ) == []
     assert connector.write_calls == 1
 
 
@@ -1144,4 +1180,188 @@ def test_pg_same_transaction_cutoff_rejected_and_cross_connection_reuse_cannot_p
                 expected_revision=worker_c.expected_revision, result=readback_c, now=takeover_cutoff,
             )
             assert live["status"] == "LIVE"
+    assert connector.write_calls == 1
+
+
+def test_pg_live_evidence_atomic_with_cas_reconnect_and_stale_writeback_cannot_pollute(
+    conn, app_database_url, stores
+):
+    """隔離 PG 實測 TX2 證據留存與 LIVE CAS 同成敗、重連可取回原引用、雙連線競爭及舊版寫回不污染證據。"""
+    import psycopg
+
+    session, store, other = stores
+    tenant, scope, _, version_id, now, claimed_map, connectors = _setup_claimed_publication(
+        conn, session, store,
+    )
+    claimed = claimed_map["ota-1"]
+    connector = connectors[("ota-1", "account-ota-1", "MOCK")]
+    PublicationService().dispatch_publication(
+        session=session, scope=scope, tenant_id=tenant, intent=claimed, connector=connector, now=now,
+    )
+    connector.advance_review(tenant, claimed.business_key, "LIVE_VERIFIED")
+    time.sleep(0.05)
+
+    with repo_db.connect(app_database_url) as cut_conn:
+        with full_v1.store_transaction(cut_conn, tenant_id=tenant, actor_id=session.actor):
+            cutoff = cut_conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+    time.sleep(0.02)
+
+    with repo_db.connect(app_database_url) as rec_conn:
+        with full_v1.store_transaction(rec_conn, tenant_id=tenant, actor_id=session.actor):
+            rec_intent = PublicationService().claim_reconciliation(
+                rec_conn, tenant_id=tenant, publication_id=claimed.publication_id,
+                expected_revision=claimed.expected_revision, dispatch_stale_before=cutoff,
+            )
+            rec_now = rec_conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+            # 1. 缺乏 evidence_refs 之 LIVE 寫入必須拒絕且維持 UNKNOWN / rev 3 / 無證據。
+            for bad_refs in (None, ()):
+                with pytest.raises(ValueError, match="EVIDENCE_REFS"):
+                    publication_repository.observe_publication(
+                        rec_conn, tenant_id=tenant, publication_id=claimed.publication_id,
+                        expected_revision=rec_intent.expected_revision, status="LIVE",
+                        submitted_version=2, observed_version=2, external_reference="ota-123",
+                        observed_at=rec_now, evidence_refs=bad_refs,
+                    )
+            still = publication_repository.get_publication(
+                rec_conn, tenant_id=tenant, publication_id=claimed.publication_id,
+            )
+            assert still["status"] == "UNKNOWN"
+            assert still["revision"] == rec_intent.expected_revision
+
+    # 2. 同交易寫入 outbox_event 失敗時，LIVE CAS 必須一併回滾，重連後無 LIVE 亦無證據。
+    class _FailOutboxConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, params=()):
+            if "INSERT INTO outbox_event" in sql:
+                raise RuntimeError("simulated outbox write failure")
+            return self._inner.execute(sql, params)
+
+    failing_result = Succeeded(
+        external_reference="ota-123",
+        data={"channel": claimed.channel, "observed_sales_state": "LIVE_VERIFIED"},
+        evidence_refs=("proof-rolled-back",),
+        observed_at=rec_now,
+        source_revision="2",
+    )
+    with repo_db.connect(app_database_url) as fail_conn:
+        with pytest.raises(RuntimeError, match="simulated outbox write failure"):
+            with full_v1.store_transaction(fail_conn, tenant_id=tenant, actor_id=session.actor):
+                PublicationService().record_connector_result(
+                    _FailOutboxConn(fail_conn), tenant_id=tenant, publication_id=claimed.publication_id,
+                    expected_revision=rec_intent.expected_revision, result=failing_result, now=rec_now,
+                )
+
+    with repo_db.connect(app_database_url) as check_conn:
+        with full_v1.store_transaction(check_conn, tenant_id=tenant, actor_id=session.actor):
+            after_rollback = publication_repository.get_publication(
+                check_conn, tenant_id=tenant, publication_id=claimed.publication_id,
+            )
+            assert after_rollback["status"] == "UNKNOWN"
+            assert after_rollback["revision"] == rec_intent.expected_revision
+            assert publication_repository.list_publication_evidence(
+                check_conn, tenant_id=tenant, publication_id=claimed.publication_id,
+            ) == []
+
+    # 3. 雙連線並發競爭同版 TX2：同一 external_reference／時間／版本但不同 evidence_refs，
+    #    僅一方可提交 LIVE 並留存自己的證據引用，另一方必得 PUBLICATION_VERSION_CONFLICT。
+    barrier = threading.Barrier(2)
+
+    def _race(refs):
+        res = Succeeded(
+            external_reference="ota-123",
+            data={"channel": claimed.channel, "observed_sales_state": "LIVE_VERIFIED"},
+            evidence_refs=refs,
+            observed_at=rec_now,
+            source_revision="2",
+        )
+        with repo_db.connect(app_database_url) as worker_conn:
+            try:
+                with full_v1.store_transaction(worker_conn, tenant_id=tenant, actor_id=session.actor):
+                    barrier.wait(timeout=10)
+                    saved = PublicationService().record_connector_result(
+                        worker_conn, tenant_id=tenant, publication_id=claimed.publication_id,
+                        expected_revision=rec_intent.expected_revision, result=res, now=rec_now,
+                    )
+                    return ("ok", refs, saved["revision"])
+            except PublicationError as exc:
+                return ("err", refs, str(exc))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(_race, [("proof-A", "proof-A-2"), ("proof-B",)]))
+    winners = [item for item in outcomes if item[0] == "ok"]
+    losers = [item for item in outcomes if item[0] == "err"]
+    assert len(winners) == 1
+    assert len(losers) == 1
+    assert losers[0][2] == "PUBLICATION_VERSION_CONFLICT"
+    _, winner_refs, winner_rev = winners[0]
+    assert winner_rev == rec_intent.expected_revision + 1
+
+    # 4. 舊版寫回、已終態重複寫回與直呼 repository 皆不得污染證據；重連可取回唯一原引用且不可竄改。
+    with repo_db.connect(app_database_url) as stale_conn:
+        with full_v1.store_transaction(stale_conn, tenant_id=tenant, actor_id=session.actor):
+            stale_res = Succeeded(
+                external_reference="ota-123",
+                data={"channel": claimed.channel, "observed_sales_state": "LIVE_VERIFIED"},
+                evidence_refs=("proof-stale",),
+                observed_at=rec_now,
+                source_revision="2",
+            )
+            with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
+                PublicationService().record_connector_result(
+                    stale_conn, tenant_id=tenant, publication_id=claimed.publication_id,
+                    expected_revision=rec_intent.expected_revision, result=stale_res, now=rec_now,
+                )
+            late_noop = PublicationService().record_connector_result(
+                stale_conn, tenant_id=tenant, publication_id=claimed.publication_id,
+                expected_revision=winner_rev, result=stale_res, now=rec_now,
+            )
+            assert late_noop["status"] == "LIVE"
+            assert late_noop["revision"] == winner_rev
+            assert publication_repository.observe_publication(
+                stale_conn, tenant_id=tenant, publication_id=claimed.publication_id,
+                expected_revision=rec_intent.expected_revision, status="LIVE",
+                submitted_version=2, observed_version=2, external_reference="ota-123",
+                observed_at=rec_now, evidence_refs=("proof-direct-old",),
+            ) is None
+            assert publication_repository.observe_publication(
+                stale_conn, tenant_id=tenant, publication_id=claimed.publication_id,
+                expected_revision=winner_rev, status="LIVE",
+                submitted_version=2, observed_version=2, external_reference="ota-123",
+                observed_at=rec_now, evidence_refs=("proof-direct-same",),
+            ) is None
+
+    with repo_db.connect(app_database_url) as verify_conn:
+        with full_v1.store_transaction(verify_conn, tenant_id=tenant, actor_id=session.actor):
+            ev_list = publication_repository.list_publication_evidence(
+                verify_conn, tenant_id=tenant, publication_id=claimed.publication_id,
+            )
+            assert len(ev_list) == 1
+            ev = ev_list[0]
+            assert ev["tenant_id"] == tenant
+            assert ev["publication_id"] == claimed.publication_id
+            assert ev["service_version_id"] == version_id
+            assert ev["business_key"] == claimed.business_key
+            assert ev["desired_version"] == 2
+            assert ev["observed_version"] == 2
+            assert ev["source_revision"] == "2"
+            assert ev["status"] == "LIVE"
+            assert ev["external_reference"] == "ota-123"
+            assert ev["publication_revision"] == winner_rev
+            assert ev["evidence_refs"] == winner_refs
+            ev_id = ev["event_id"]
+        with pytest.raises(psycopg.Error, match="IMMUTABLE_RECORD"):
+            with full_v1.store_transaction(verify_conn, tenant_id=tenant, actor_id=session.actor):
+                verify_conn.execute(
+                    "UPDATE outbox_event SET payload='{}'::jsonb WHERE tenant_id=%s AND id=%s",
+                    (tenant, ev_id),
+                )
+        with full_v1.store_transaction(verify_conn, tenant_id=other["store"], actor_id=session.actor):
+            assert publication_repository.list_publication_evidence(
+                verify_conn, tenant_id=other["store"], publication_id=claimed.publication_id,
+            ) == []
+            assert publication_repository.list_publication_evidence(
+                verify_conn, tenant_id=tenant, publication_id=claimed.publication_id,
+            ) == []
     assert connector.write_calls == 1
