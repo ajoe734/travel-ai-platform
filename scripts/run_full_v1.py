@@ -115,7 +115,7 @@ def bootstrap(admin, app):
     import psycopg
     from psycopg.conninfo import make_conninfo
     from db import migrate
-    from db.repository import db, full_v1, work_repository
+    from db.repository import case_repository, db, full_v1, work_repository
     from db.seeds import full_v1 as seed
 
     migrations = migrate.discover_migrations()
@@ -155,6 +155,11 @@ def bootstrap(admin, app):
                 with full_v1.store_transaction(client, tenant_id=x["store"], actor_id=actor):
                     if fresh:
                         seed.itinerary(client, x)
+                    case = case_repository.get_case(client, tenant_id=x["store"], case_id=x["case"])
+                    require(case is not None and case["tenant_id"] == x["store"]
+                            and case["id"] == x["case"] and case["case_type"] == "BOOKING"
+                            and case["demand_revision"] == 1 and case["status"] == "OPEN",
+                            "案件內容不符")
                     link = client.execute("""SELECT 1 FROM case_conversation
                                              WHERE tenant_id=%(store)s AND case_id=%(case)s
                                              AND conversation_id=%(conversation)s""", x).fetchone()
