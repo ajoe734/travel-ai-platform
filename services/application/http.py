@@ -12,6 +12,7 @@ from urllib.parse import parse_qs
 
 from services.authorization.errors import AuthorizationError, unverified_approval_rejected
 from services.workbench.errors import WorkbenchError
+from services.fulfillment.errors import FulfillmentError
 
 _MAX_BODY_BYTES = 1_048_576
 _MERCHANT = "MERCHANT_USER"
@@ -114,12 +115,14 @@ class Application:
                  ai_owner: Mapping[str, Any] | None = None,
                  onboarding_command: Callable[[AuthenticatedContext, Mapping[str, Any]], Mapping[str, Any]] | None = None,
                  inbound_event: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
+                 booking: Callable | None = None,
                  store_view: Callable | None = None,
                  journey: Callable | None = None,
                  notification_center: Callable[[str, str], list[Mapping[str, Any]]] | None = None) -> None:
         self._sessions, self._workbench, self._clock = sessions, workbench, clock
         self._traveler_work, self._source_reader, self._ai_owner = traveler_work, source_reader, ai_owner
         self._onboarding_command, self._inbound_event = onboarding_command, inbound_event
+        self._booking = booking
         self._store_view = store_view
         self._journey = journey
         self._notification_center = notification_center
@@ -128,7 +131,7 @@ class Application:
         trace_id = str(uuid.uuid4())
         try:
             status, payload = self._dispatch(environ)
-        except WorkbenchError as exc:
+        except (WorkbenchError, FulfillmentError) as exc:
             status, payload = exc.http_status, self._problem(exc.http_status, exc.code, exc.detail, trace_id, retryable=False)
         except AuthorizationError as exc:
             status, payload = exc.http_status, self._problem(exc.http_status, exc.code, exc.detail, trace_id, retryable=exc.retryable)
@@ -270,6 +273,18 @@ class Application:
         context, query = self._context(environ), self._query(environ)
         if method == "GET" and parts == ("v1", "context"):
             return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind, "capabilities": sorted(context.capabilities)}
+        if (method == "POST" and len(parts) == 4 and parts[:2] == ("v1", "bookings")
+                and parts[3] in ("challenge", "confirm", "approve") and self._booking):
+            if context.subject_kind == "TRAVELER" and parts[3] != "approve":
+                self._require(context, "traveler:booking:confirm", subject="TRAVELER")
+            elif parts[3] != "confirm":
+                self._require(context, "workbench:write", subject=_MERCHANT)
+            else:
+                raise PermissionError
+            if query:
+                raise InvalidApplicationRequest("不接受額外決策參數")
+            return 200, self._booking(context, parts[2], parts[3], self._body(environ),
+                                      environ.get("HTTP_X_APPROVAL_NONCE"), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
         if method == "GET" and parts in {("v1", "metrics"), ("v1", "support")} and self._store_view:
             self._require(context, "workbench:read", subject=_MERCHANT)
             if query:

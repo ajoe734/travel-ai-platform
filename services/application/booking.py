@@ -1,0 +1,180 @@
+"""旅客確認、商家逐筆決策與派送各自重讀同一份不可變報價。"""
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from db.repository import approval_repository, db, full_v1
+from services.authorization.canonical_json import payload_hash
+from services.authorization.repository import PostgresAuthorizationRepository, ref
+from services.authorization.service import AuthorizationService
+from services.fulfillment.service import FulfillmentService, _booking_snapshot
+from services.workbench.errors import WorkNotFoundError, VersionConflictError
+from .http import InvalidApplicationRequest
+from .offers import offers
+from .reservation_source import ReservationSource
+from .runtime import ACTOR, CUSTOMER, identity
+from services.conversations.durable import PersistentIdentityResolver
+from services.conversations.identity_resolution import Subject
+
+EMPLOYEE = dict(actor_kind="EMPLOYEE", actor_id=ACTOR)
+TRAVELER = dict(actor_kind="CUSTOMER", actor_id=CUSTOMER)
+VERIFIED = "session:" + ACTOR
+
+
+class BookingAuthority:
+    def __init__(self, conn, store, work):
+        self.conn, self.store = conn, store
+        self.tenant = tenant = store["store"]
+        self.repo = PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=self)
+        self.service = AuthorizationService(self.repo)
+        row = conn.execute("""SELECT d.id::text FROM decision_request d JOIN work w
+            ON (w.tenant_id,w.id)=(d.tenant_id,d.work_id) WHERE d.tenant_id=%s AND w.id::text=%s
+            AND w.case_id=%s AND w.work_type='BOOKING' AND d.decision_type='BOOKING_QUOTE_APPROVAL'
+            ORDER BY d.created_at DESC LIMIT 1""", (tenant, work, store["case"])).fetchone()
+        if not row:
+            raise WorkNotFoundError("無此接單報價")
+        self.decision = self.repo.get_decision_latest(tenant, row[0])
+        display = self.decision["display_payload"]
+        self.target = _booking_snapshot(display, row[0])
+        if (self.target["subject"] != TRAVELER or self.target["work_id"] != ref(tenant, work)
+                or self.target["case_id"] != store["case"] or payload_hash(display) != self.decision["payload_hash"]):
+            raise PermissionError
+        ids = identity(store)
+        subject = Subject(tenant, "DIRECT", ids.subject_id)
+        resolver = PersistentIdentityResolver(conn, lambda who: ids if who == subject else None)
+        view = resolver.current_view(subject, store["case"])
+        if not view or view.traveler_id != CUSTOMER or work not in view.work_ids:
+            raise PermissionError
+        saved = self.repo.get_idempotency(tenant, row[0], "offline-consent", "1")
+        self.confirmed = saved["result_ref"] if saved else None
+        if self.confirmed:
+            self.target["required_consent_refs"] = [ref(tenant, self.confirmed["consent"])]
+
+    def current(self, tenant, work_id, root_business_key):
+        if (tenant == self.tenant and self.target["work_id"] == ref(tenant, work_id)
+                and self.target["root_business_key"] == root_business_key):
+            return self.target
+
+    def confirmation(self, tenant, evidence_ref):
+        if tenant == self.tenant and self.confirmed and self.confirmed["evidence"]["evidence_ref"] == evidence_ref:
+            return self.confirmed["evidence"]
+
+    def permits(self, tenant, actor, action, verified_ref, resource_id):
+        if tenant != self.tenant or not self.confirmed:
+            return False
+        if action == "execute":
+            return actor == TRAVELER and resource_id == self.target["work_id"]["id"]
+        return (action in {"approve_decision", "retain_approval"} and actor == EMPLOYEE
+                and resource_id == self.confirmed["merchant_decision"] and verified_ref == VERIFIED
+                and bool(self.conn.execute("""SELECT 1 FROM store_membership WHERE tenant_id=%s
+                    AND actor_id=%s AND store_role='MANAGER'""", (tenant, ACTOR)).fetchone()))
+
+    def challenge(self, customer):
+        d = self.decision
+        if customer:
+            if self.confirmed:
+                raise VersionConflictError("已收到旅客同意")
+        elif self.confirmed:
+            d = self.repo.get_decision_latest(self.tenant, self.confirmed["merchant_decision"])
+        else:
+            raise VersionConflictError("仍待旅客確認")
+        if d["status"] != "PENDING":
+            raise VersionConflictError("決策已處理")
+        nonce = self.repo.issue_nonce(self.tenant, d["id"], d["revision"], d["payload_hash"])
+        return dict(id=d["id"], revision=d["revision"], payload_hash=d["payload_hash"],
+                    quote_id=self.target["quote_id"], quote=self.target["quote"], nonce=nonce,
+                    expires_at=d["expires_at"], work_id=self.target["work_id"]["id"])
+
+    def confirm(self, nonce, now):
+        d, p = self.decision, self.target
+        record = self.repo.consume_nonce(nonce)
+        if (self.confirmed or not record or record["decision_id"] != d["id"] or d["status"] != "PENDING"
+                or record["payload_hash"] != d["payload_hash"] or record["revision"] != d["revision"]):
+            raise VersionConflictError("確認已失效")
+        evidence = dict(tenant_id=self.tenant, case_id=ref(self.tenant, p["case_id"]), subject=TRAVELER,
+            target_type=p["target_type"], target_id=p["quote_id"], target_revision=p["target_revision"],
+            target_hash=d["display_payload"]["confirmation_target_hash"], purpose=p["purpose"],
+            confirmation_nonce_id=nonce, evidence_ref=str(uuid4()), issued_at=now, expires_at=p["expires_at"],
+            method="TEXT_CONFIRMATION", response="EXPLICIT_ACCEPT")
+        self.confirmed = dict(evidence=evidence)
+        consent = self.service.record_customer_consent(tenant_id=self.tenant, evidence_ref=evidence["evidence_ref"])
+        p["required_consent_refs"] = [ref(self.tenant, consent["id"])]
+        decision, _ = self.service.create_decision(
+            tenant_id=self.tenant, work_id=p["work_id"], decision_type="BOOKING_APPROVAL",
+            options=[dict(option_id="approve", description="核准這份訂位")], display_payload=p,
+            target_revision=p["target_revision"], expires_at=p["expires_at"], requested_role="EMPLOYEE", created_at=now)
+        self.confirmed.update(consent=consent["id"], merchant_decision=decision["id"])
+        self.repo.put_idempotency(self.tenant, d["id"], "offline-consent", "1", d["payload_hash"], self.confirmed)
+        return dict(status="WAITING_DECISION", work_id=p["work_id"]["id"], decision_id=decision["id"])
+
+    def approve(self, nonce, key, now, url):
+        p = self.target
+        approval = self.service.approve_decision(
+            tenant_id=self.tenant, decision_id=self.confirmed["merchant_decision"], expected_revision=1,
+            selected_option_id="approve", nonce_id=nonce, approved_by=EMPLOYEE, verified_actor_ref=VERIFIED,
+            scope_manifest=p["manifest_items"], approved_at=now, idempotency_key=key)
+        result = fulfillment(url, self.store, p).approve_consent(
+            self.conn, tenant_id=self.tenant, work_id=p["work_id"]["id"], decision_id=self.decision["id"],
+            expected_revision=self.decision["revision"], selected_option_id="approve", approved_by=TRAVELER,
+            verified_actor_ref=self.confirmed["evidence"]["evidence_ref"], merchant_approval_id=approval["id"],
+            scope_manifest=[{"item_id": "booking", "operation": "booking.create"}], approved_at=now, now=now)
+        return dict(status=result["work"]["status"], work_id=result["work"]["id"], task_id=result["task"]["id"])
+
+
+def fulfillment(url, store, target):
+    quote = target["quote"]
+    instant = datetime.fromisoformat(quote["price_source"]["observed_at"])
+    catalog, _, _ = offers(store, instant, quote["currency"])
+    return FulfillmentService(
+        ReservationSource(url, store, quote, target["root_business_key"]), catalog=catalog,
+        authority_factory=lambda conn, tenant: BookingAuthority(conn, store, target["work_id"]["id"]),
+        worker_connection_factory=lambda: db.connect(url), worker_actor_id=ACTOR)
+
+
+def command(repository, url, store, context, work, action, body, nonce, key):
+    tenant = context.tenant_id
+    customer = context.subject_kind == "TRAVELER"
+    if tenant != store["store"] or context.actor != (TRAVELER if customer else EMPLOYEE):
+        raise PermissionError
+    with repository.short_tx(tenant) as conn:
+        approval_repository.lock_authority(conn, tenant)
+        auth = BookingAuthority(conn, store, work)
+        if action == "challenge":
+            if body:
+                raise InvalidApplicationRequest("確認請求不接受額外欄位")
+            return auth.challenge(customer)
+        if not nonce or not key.strip() or len(key) > 128 or set(body) != {"id", "revision", "payload_hash", "option"}:
+            raise InvalidApplicationRequest("缺少決策識別、版本、確認或冪等鍵")
+        actor = context.actor["actor_id"]
+        digest = payload_hash(dict(work=work, body=body, nonce=nonce))
+        saved = auth.repo.get_idempotency(tenant, actor, "offline-review", key)
+        if saved:
+            if saved["request_hash"] != digest:
+                raise VersionConflictError("同一請求識別內容不一致")
+            return saved["result_ref"]
+        if not customer and not auth.confirmed:
+            raise VersionConflictError("仍待旅客確認")
+        d = auth.decision if customer else auth.repo.get_decision_latest(tenant, auth.confirmed["merchant_decision"])
+        if (type(body["revision"]) is not int or body != dict(id=d["id"], revision=d["revision"],
+                payload_hash=d["payload_hash"], option="accept" if customer else "approve")):
+            raise VersionConflictError("決策內容已改變")
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+        result = auth.confirm(nonce, now) if customer else auth.approve(nonce, key, now, url)
+        auth.repo.put_idempotency(tenant, actor, "offline-review", key, digest, result)
+        return result
+
+
+def dispatch(url, store):
+    tenant = store["store"]
+    with db.connect(url) as conn, full_v1.store_transaction(conn, tenant_id=tenant, actor_id=ACTOR):
+        tasks = conn.execute("""SELECT t.id::text,t.status,t.request_snapshot FROM execution_task t
+            JOIN work w ON (w.tenant_id,w.id)=(t.tenant_id,t.work_id)
+            WHERE t.tenant_id=%s AND w.case_id=%s AND t.operation='booking.create'
+            AND t.parent_task_id IS NULL AND t.status IN ('NEW','EXECUTING','WAITING','UNKNOWN')
+            AND (t.lease_until IS NULL OR t.lease_until<=clock_timestamp())
+            AND (t.next_run_at IS NULL OR t.next_run_at<=clock_timestamp()) ORDER BY t.id""",
+            (tenant, store["case"])).fetchall()
+    for task, status, snapshot in tasks:
+        service = fulfillment(url, store, snapshot)
+        run = service.dispatch_booking if status == "NEW" else service.reconcile_booking
+        run(None, tenant_id=tenant, task_id=task, holder="offline-booking", now=datetime.now(timezone.utc).isoformat())
+    return len(tasks)

@@ -49,6 +49,7 @@ def test_application_journey(sandbox):
     call("trace", wid=seed.ids(seed.DEFAULT, "south")["work"], expected=404)
     for token in ("dev-traveler", "dev-partner"):
         call("trace", token=token, expected=403)
+    bookings = []
     for kind in (*KINDS, "agency"):
         request = dict(requirements=kind, party_size=2)
         assert call("inquire", request)["status"] == "QUOTED"
@@ -59,7 +60,29 @@ def test_application_journey(sandbox):
         call("book", dict(request, party_size=1), kind, expected=400)
         assert receipt["status"] == ("RUNNING" if kind == "agency" else "WAITING_DECISION")
         assert not call("trace", wid=receipt["work_id"])["completed"]
-    assert runtime(app, "tick", "north")["agency_requests"] == 1
+        if kind == "agency":
+            continue
+        wid = receipt["work_id"]
+        bookings.append(wid)
+        base = "/v1/bookings/" + wid + "/"
+        for token, step, option in (("dev-traveler", "confirm", "accept"), ("dev-merchant", "approve", "approve")):
+            status, d = _call(application, base + "challenge", token, method="POST", body={})
+            assert status == 200, d
+            args = dict(id=d["id"], revision=d["revision"], payload_hash=d["payload_hash"], option=option)
+            headers = {"HTTP_IDEMPOTENCY_KEY": wid, "HTTP_X_APPROVAL_NONCE": d["nonce"]}
+            assert _call(application, base + step, "dev-partner", method="POST", body=args, headers=headers)[0] == 403
+            assert _call(application, base + step, token, method="POST", body=dict(args, revision=2),
+                         headers=headers)[0] == 409
+            status, result = _call(application, base + step, token, method="POST", body=args, headers=headers)
+            assert status == 200, result
+            assert _call(application, base + step, token, method="POST", body=args, headers=headers) == (200, result)
+            assert result["status"] == ("WAITING_DECISION" if step == "confirm" else "RUNNING")
+    tick = runtime(app, "tick", "north")
+    assert tick["agency_requests"] == 1 and tick["bookings_checked"] == 5
+    for wid in bookings:
+        view = call("trace", wid=wid)
+        assert view["completed"] and view["evidence"] and len(view["fees"]) == 1
+        assert len(view["tasks"][0]["observations"]) == 1
     assert runtime(app, "tick", "north")["agency_requests"] == 0
     package = call("trace", wid=receipt["work_id"])
     assert len(package["segments"]) == 5 and package["decisions"][0]["status"] == "PENDING"

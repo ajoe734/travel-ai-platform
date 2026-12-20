@@ -230,10 +230,12 @@ def runtime(app, mode, label):
     application = create_dev_application(url, store_label=label)
     if mode == "tick":
         from services.application.packages import consume
+        from services.application.booking import dispatch
         from services.application.runtime import ACTOR
         count = consume(url, store, ACTOR, "TWD" if label == "north" else "JPY")
+        bookings = dispatch(url, store)
         return dict(tick(application._workbench._repo, application._workbench, store["store"]),
-                    agency_requests=count)
+                    agency_requests=count, bookings_checked=bookings)
     from wsgiref.simple_server import make_server
     with make_server("127.0.0.1", 8080, application) as server:
         print(json.dumps(dict(mode="offline", work_id=store["work"], store=label)), flush=True)

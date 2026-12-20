@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+from functools import partial
+from . import booking
 from datetime import timedelta
 from uuid import uuid5
 from db.seeds import full_v1 as seed
@@ -42,7 +44,7 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
     partner = AuthenticatedContext(tenant, {"actor_kind": "PARTNER", "actor_id": "00000000-0000-4000-8000-000000000003"},
                                    "PARTNER", frozenset({"workbench:read", "partner:workbench:read"}))
     traveler = AuthenticatedContext(tenant, {"actor_kind": "CUSTOMER", "actor_id": "00000000-0000-4000-8000-000000000004"},
-                                    "TRAVELER", frozenset({"traveler:work:read"}))
+                                    "TRAVELER", frozenset({"traveler:work:read"} | ({"traveler:booking:confirm"} if store_label else set())))
     no_scope = AuthenticatedContext(None, merchant.actor, "MERCHANT_USER", frozenset({"workbench:read"}))
     repository = PostgresWorkbenchRepository(lambda: db.connect(database_url), actor_id=merchant.actor["actor_id"])
     workbench = WorkbenchService(repository=repository, connector=OtaDelayedPublicationMock())
@@ -130,7 +132,8 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
     journey = None
     if store_label:
         journey = Journey(repository, store, "TWD" if store_label == "north" else "JPY", traveler.actor)
-    return Application(journey=journey, store_view=store_view if store_label else None, sessions=StaticSessionResolver({"dev-merchant": merchant, "dev-partner": partner,
+    return Application(booking=partial(booking.command, repository, database_url, store) if store_label else None,
+                       journey=journey, store_view=store_view if store_label else None, sessions=StaticSessionResolver({"dev-merchant": merchant, "dev-partner": partner,
                                                         "dev-traveler": traveler, "dev-no-scope": no_scope}),
                        workbench=workbench, traveler_work=traveler_work, source_reader=source_reader,
                        ai_owner={"actor_kind": "AI_AGENT", "actor_id": "00000000-0000-4000-8000-000000000005"},
