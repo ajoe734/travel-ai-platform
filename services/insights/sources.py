@@ -64,8 +64,16 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
         settlements_by_order[entry["order_id"]].append(entry)
 
     costs_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    # Reconciliation is the authority for a correction: final ACTUAL cost
+    # records name exactly the INCOMPLETE record they replace.  Never infer a
+    # replacement merely because cost_kind happens to match.
+    superseded_cost_ids = {
+        cost["supersedes_cost_id"]
+        for cost in data["costs"]
+        if cost.get("supersedes_cost_id") is not None
+    }
     for cost in data["costs"]:
-        if cost.get("order_id") is not None:
+        if cost.get("order_id") is not None and cost["id"] not in superseded_cost_ids:
             costs_by_order[cost["order_id"]].append(cost)
 
     result: list[Order] = []
@@ -297,6 +305,7 @@ def build_store_sources(
             rows=rows,
             status="ok",
             promotion=promotion,
+            date_basis=date_basis if kind == "order" else f"{kind}_created",
         ))
     return tuple(sources)
 

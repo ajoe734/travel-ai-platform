@@ -64,6 +64,10 @@ class Source:
     rows: tuple[Order | Work | Case, ...] = ()
     status: Literal["ok", "partial", "failed", "disconnected"] = "ok"
     promotion: bool = False
+    # Store builders record the actual timestamp semantics used for a source.
+    # ``None`` keeps older/external snapshots compatible; it may only join a
+    # group whose explicit sources agree on one basis.
+    date_basis: str | None = None
 
 
 _SOURCE_STATUSES = ("ok", "partial", "failed", "disconnected")
@@ -160,13 +164,12 @@ def _unique_rows(sources, start, end):
                         raise ValueError("conflicting order costs")
                     if costs.get(name) is None:
                         costs[name] = amount
-                estimates = {
-                    name: amount for name, amount in previous.estimated_costs.items()
-                    if name not in costs
-                }
+                # A same-kind ACTUAL amount is not proof that an ESTIMATED
+                # usage is the same usage.  The billing boundary removes only
+                # a formally superseded INCOMPLETE record, so independent
+                # estimates must remain visible as an incompleteness gap.
+                estimates = previous.estimated_costs.copy()
                 for name, amount in row.estimated_costs.items():
-                    if name in costs:
-                        continue  # A formal actual amount takes precedence over an estimate.
                     if name in estimates and estimates[name] != amount:
                         raise ValueError("conflicting estimated order costs")
                     estimates[name] = amount
@@ -304,6 +307,10 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
     periods = [[] for _ in boundaries[1:]]
     for (kind, zone), group in sorted(groups.items()):
         group.sort(key=lambda s: s.ref)
+        explicit_date_bases = {source.date_basis for source in group if source.date_basis is not None}
+        if len(explicit_date_bases) > 1:
+            raise ValueError("mixed source date_basis")
+        date_basis = next(iter(explicit_date_bases), kind)
         cutoffs = by_zone[zone]
         if kind == "order":
             orders = _unique_rows(group, cutoffs[0], cutoffs[-1])
@@ -313,11 +320,12 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
             else:
                 rows = _unique_rows(group, lower, upper)
             results.extend(_group_metrics(group, rows, lower, upper, tenant_id, store_id,
-                                          case_id, minimum_sample))
+                                          case_id, minimum_sample, date_basis))
     return periods
 
 
-def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, minimum_sample):
+def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, minimum_sample,
+                   date_basis):
     kind, zone = group[0].kind, group[0].timezone
     cutoff = upper.astimezone(timezone.utc)
     stale = [s.ref for s in group if s.status == "ok" and parse_timestamp(s.updated_at) < cutoff]
@@ -332,7 +340,7 @@ def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, mini
         disconnected = any(s.status == "disconnected" for s in group)
         partial |= bool(rows) and (failed or disconnected)
         coverage = {
-            "axis": axis, "store_id": store_id, "timezone": zone, "date_basis": kind,
+            "axis": axis, "store_id": store_id, "timezone": zone, "date_basis": date_basis,
             "population": population, "covered": covered, **details,
             "complete": not (partial or failed or disconnected),
             "partial": partial, "source_failed": failed, "disconnected": disconnected,

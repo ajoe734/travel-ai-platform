@@ -1,4 +1,5 @@
 """Unit tests for source snapshot builders and workflow validation guards."""
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -9,7 +10,7 @@ from services.insights.sources import (
     summarize_customer_breakdown,
     summarize_operations_breakdown,
 )
-from services.insights.improvement_metrics import Source, calculate_observations
+from services.insights.improvement_metrics import Source, calculate_observations, calculate_periods
 from datetime import date
 
 
@@ -167,6 +168,81 @@ def test_order_cost_status_keeps_actual_components_and_marks_incomplete_or_estim
                                "currency": "USD", "currency_scale_ref": "usd-v1"}])
     assert foreign["numerator"]["known_cost"] == 20
     assert foreign["coverage"]["missing_costs"] == {"model_currency_mismatch": 1}
+
+
+def test_deduplicated_snapshots_keep_independent_estimate_unless_formally_superseded():
+    """An ACTUAL MODEL cost does not silently settle a different estimate."""
+    data = _mock_order_data()
+    data["orders"][0]["created_at"] = "2026-01-01T10:00:00Z"
+    data["payments"][0]["captured_amount_minor_units"] = 100
+    data["payments"][0]["created_at"] = "2026-01-02T10:00:00Z"
+    data["refunds"] = []
+    data["attributions"] = []
+    data["settlements"] = []
+    actual = {"id": "actual", "case_id": "c1", "order_id": "ord-1", "cost_kind": "MODEL",
+              "cost_status": "ACTUAL", "manual_remediation": False, "amount_minor_units": 20,
+              "currency": "TWD", "currency_scale_ref": "twd-v1", "occurred_at": "2026-01-02T10:01:00Z"}
+    estimate = {**actual, "id": "estimate", "cost_status": "ESTIMATED", "amount_minor_units": 7}
+    data["costs"] = [actual, estimate]
+
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=data):
+        billing, = build_store_sources(
+            None, tenant_id="t", store_id="t", timezone="UTC", version="v1",
+            as_of="2026-01-03T00:00:00Z", include_kinds=("order",), date_basis="payment",
+        )
+    pms = replace(billing, ref="pms", rows=(replace(billing.rows[0], costs={}, estimated_costs={}),))
+
+    for sources in ((billing, pms), (pms, billing)):
+        profit = next(item for item in calculate_observations(
+            sources, tenant_id="t", store_id="t", case_id="c", start=date(2026, 1, 2),
+            end=date(2026, 1, 3), minimum_sample=1,
+        ) if item["metric_key"] == "known_cost_contribution")
+        assert profit["denominator"]["value"] == 1
+        assert profit["numerator"] == {
+            "value": 80, "known_cost": 20, "estimated_cost": 7,
+            "currency": "TWD", "currency_scale_ref": "twd-v1", "unit": "minor",
+        }
+        assert profit["coverage"]["complete"] is False
+        assert profit["coverage"]["date_basis"] == "payment"
+
+    # Only the formal pointer removes an incomplete predecessor; unrelated
+    # same-kind entries above deliberately remain independent.
+    finalized = {**actual, "id": "final", "supersedes_cost_id": "incomplete"}
+    incomplete = {**actual, "id": "incomplete", "cost_status": "INCOMPLETE",
+                  "amount_minor_units": None, "currency": None, "currency_scale_ref": None}
+    order, = _build_order_rows({**data, "costs": [incomplete, finalized]},
+                               date_basis="payment", required_cost_kinds=())
+    assert order.costs == {"model": 20}
+    assert order.missing_costs == ()
+
+
+def test_payment_date_basis_drives_cross_day_revenue_and_profit_coverage():
+    data = _mock_order_data()
+    data["orders"][0]["created_at"] = "2026-01-01T10:00:00Z"
+    data["payments"][0]["captured_amount_minor_units"] = 100
+    data["payments"][0]["created_at"] = "2026-01-02T10:00:00Z"
+    data["refunds"] = []
+    data["attributions"] = []
+    data["settlements"] = []
+    data["costs"] = []
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=data):
+        source, = build_store_sources(
+            None, tenant_id="t", store_id="t", timezone="UTC", version="v1",
+            as_of="2026-01-03T00:00:00Z", include_kinds=("order",), date_basis="payment",
+        )
+    first_period, payment_period = calculate_periods(
+        (source,), tenant_id="t", store_id="t", case_id="c",
+        boundaries=(date(2026, 1, 1), date(2026, 1, 2), date(2026, 1, 3)), minimum_sample=1,
+    )
+    observations = [*first_period, *payment_period]
+    for item in observations:
+        assert item["coverage"]["date_basis"] == "payment"
+    for metric_key in ("refund_adjusted_revenue", "known_cost_contribution"):
+        first, payment_day = [item for item in observations if item["metric_key"] == metric_key]
+        assert first["period_start"] == "2026-01-01T00:00:00+00:00"
+        assert first["numerator"]["value"] is None
+        assert payment_day["period_start"] == "2026-01-02T00:00:00+00:00"
+        assert payment_day["numerator"]["value"] == (100 if metric_key == "refund_adjusted_revenue" else None)
 
 
 def test_workflow_validation_guards_fail_before_db_access():
