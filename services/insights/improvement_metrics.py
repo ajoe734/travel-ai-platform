@@ -27,6 +27,22 @@ class Order:
     refund: int
     costs: dict[str, int | None]
     verified_order_id: str | None = None
+    # Actual costs, estimated costs and missing final usage have distinct
+    # accounting meanings.  In particular, an estimate must never make the
+    # known-cost contribution look complete.
+    estimated_costs: dict[str, int] = field(default_factory=dict, kw_only=True)
+    missing_costs: tuple[str, ...] = field(default=(), kw_only=True)
+    # A payment-basis snapshot may split one verified order into several
+    # captured-payment allocations. This formal payment id lets replicas
+    # deduplicate the same slice without inferring a proportion.
+    allocation_id: str | None = field(default=None, kw_only=True)
+    # A refund belongs to a payment in formal billing data. A legacy/external
+    # snapshot lacking that binding must leave adjusted revenue unknown.
+    missing_refund_allocation: bool = field(default=False, kw_only=True)
+    # Sources sometimes expose a whole-order snapshot alongside formally
+    # identified payment allocations.  A non-reconcilable whole-order
+    # snapshot must never become a second sale; retain the gap explicitly.
+    unreconciled_order_snapshot: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -59,6 +75,10 @@ class Source:
     rows: tuple[Order | Work | Case, ...] = ()
     status: Literal["ok", "partial", "failed", "disconnected"] = "ok"
     promotion: bool = False
+    # Store builders record the actual timestamp semantics used for a source.
+    # ``None`` keeps older/external snapshots compatible; it may only join a
+    # group whose explicit sources agree on one basis.
+    date_basis: str | None = None
 
 
 _SOURCE_STATUSES = ("ok", "partial", "failed", "disconnected")
@@ -100,10 +120,17 @@ def _validate(row):
     if isinstance(row, Order):
         if row.verified_order_id is not None:
             _require_text(row.verified_order_id)
-        _require_text(row.currency, *row.costs)
+        if row.allocation_id is not None:
+            _require_text(row.allocation_id)
+        if type(row.missing_refund_allocation) is not bool:
+            raise ValueError("explicit refund allocation state required")
+        if type(row.unreconciled_order_snapshot) is not bool:
+            raise ValueError("explicit order snapshot reconciliation state required")
+        _require_text(row.currency, *row.costs, *row.estimated_costs, *row.missing_costs)
         if not isinstance(row.currency_scale_ref, str) or not row.currency_scale_ref.strip():
             raise ValueError("missing currency_scale_ref: verify source snapshot")
-        amounts = [row.revenue, row.refund, *(v for v in row.costs.values() if v is not None)]
+        amounts = [row.revenue, row.refund, *(v for v in row.costs.values() if v is not None),
+                   *row.estimated_costs.values()]
         if any(type(v) is not int or v < 0 for v in amounts):
             raise ValueError("expected nonnegative integer minor units")
     elif isinstance(row, Work):
@@ -117,9 +144,21 @@ def _validate(row):
         raise ValueError("invalid case resolution")
 
 
-def _unique_rows(sources, start, end):
+def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
+                 aggregate_context_order_ids=()):
+    """Deduplicate rows in a measurement interval and needed payment context.
+
+    An in-interval aggregate admits its verified allocations as reconciliation
+    evidence; an in-interval allocation also admits its whole-order snapshot.
+    Context rows are never measurements until the caller applies the interval
+    after reconciliation.  This preserves an aggregate's explicit
+    refund/snapshot gap on a later payment without admitting an aggregate for
+    an order that has no in-interval formal allocation.
+    """
     unique = {}
     local_ids = {}
+    reconciliation_order_ids = frozenset(reconciliation_order_ids)
+    aggregate_context_order_ids = frozenset(aggregate_context_order_ids)
     for source in sources:
         if source.status in ("failed", "disconnected"):
             continue  # 不重用失敗來源的舊快照
@@ -127,13 +166,35 @@ def _unique_rows(sources, start, end):
             if not isinstance(row, {"order": Order, "work": Work, "case": Case}[source.kind]):
                 raise ValueError("source kind mismatch")
             instant = parse_timestamp(row.at)
-            if not start <= instant < end:
+            if start is not None and end is None:
+                raise ValueError("expected an upper period bound")
+            in_interval = not ((start is not None and instant < start)
+                              or (end is not None and instant >= end))
+            # Reconciliation context is restricted to a verified order with
+            # an in-interval formal row.  It includes both its allocations
+            # and aggregate snapshots: the latter can carry a refund or
+            # reconciliation gap that must survive when the payment is the
+            # only measured row.  Other out-of-window rows remain isolated.
+            reconciliation_context = isinstance(row, Order) and (
+                (row.allocation_id is not None
+                 and row.verified_order_id in reconciliation_order_ids)
+                or (row.allocation_id is None
+                    and row.verified_order_id in aggregate_context_order_ids)
+            )
+            if not in_interval and not reconciliation_context:
                 continue
             _validate(row)
             key = (row.id,)
             if isinstance(row, Order):
                 local = (source.ref, row.id)
-                key = (row.verified_order_id,) if row.verified_order_id else local
+                # Keep identity domains disjoint.  A source-local, unlinked
+                # row such as ("o", "p1") is evidence of a separate payment,
+                # not a replica of the formally linked (verified="o",
+                # allocation="p1") payment.
+                key = (("allocation", row.verified_order_id, row.allocation_id)
+                       if row.verified_order_id and row.allocation_id else
+                       (("verified", row.verified_order_id)
+                        if row.verified_order_id else ("local", *local)))
                 if local_ids.setdefault(local, key) != key:
                     raise ValueError("inconsistent order link")
             if key not in unique:
@@ -154,10 +215,121 @@ def _unique_rows(sources, start, end):
                         raise ValueError("conflicting order costs")
                     if costs.get(name) is None:
                         costs[name] = amount
-                unique[key] = replace(previous, costs=costs)
+                # A same-kind ACTUAL amount is not proof that an ESTIMATED
+                # usage is the same usage.  The billing boundary removes only
+                # a formally superseded INCOMPLETE record, so independent
+                # estimates must remain visible as an incompleteness gap.
+                estimates = previous.estimated_costs.copy()
+                for name, amount in row.estimated_costs.items():
+                    if name in estimates and estimates[name] != amount:
+                        raise ValueError("conflicting estimated order costs")
+                    estimates[name] = amount
+                # A distinct INCOMPLETE usage is not made whole by another
+                # usage of the same kind; only repository finalization removes it.
+                unique[key] = replace(
+                    previous,
+                    costs=costs,
+                    estimated_costs=estimates,
+                    missing_costs=tuple(sorted(set(previous.missing_costs) | set(row.missing_costs))),
+                    missing_refund_allocation=(previous.missing_refund_allocation
+                                               or row.missing_refund_allocation),
+                    unreconciled_order_snapshot=(previous.unreconciled_order_snapshot
+                                                 or row.unreconciled_order_snapshot),
+                )
             elif parse_timestamp(previous.at) != instant or replace(previous, at=row.at) != row:
                 raise ValueError("conflicting work or case snapshot")
-    return list(unique.values())
+    return _reconcile_order_granularity(list(unique.values()))
+
+
+def _same_order_amounts(left: Order, right: Order) -> bool:
+    """Compare quantities that identify an allocation without copying it."""
+    return (left.currency, left.currency_scale_ref, left.revenue, left.refund) == (
+        right.currency, right.currency_scale_ref, right.revenue, right.refund)
+
+
+def _reconcile_order_granularity(rows):
+    """Remove verified whole-order replicas when payment allocations prove them.
+
+    An allocation id is authoritative for a payment slice, but external PMS
+    snapshots can legitimately carry only the verified order id.  If that
+    snapshot equals all known slices, or exactly one same-time slice, it is a
+    replica rather than another order.  Anything else is excluded from sums
+    and leaves a visible reconciliation gap instead of inventing an allocation.
+    """
+    grouped = defaultdict(list)
+    passthrough = []
+    for row in rows:
+        if isinstance(row, Order) and row.verified_order_id:
+            grouped[row.verified_order_id].append(row)
+        else:
+            passthrough.append(row)
+
+    reconciled = list(passthrough)
+    for verified_order_id in sorted(grouped):
+        group = grouped[verified_order_id]
+        allocations = [row for row in group if row.allocation_id is not None]
+        aggregates = [row for row in group if row.allocation_id is None]
+        if not allocations or not aggregates:
+            reconciled.extend(group)
+            continue
+
+        # The formal payment slices are the only rows permitted to contribute
+        # when a second source has not proved an alternative whole-order view.
+        unresolved = False
+        allocation_units = {(row.currency, row.currency_scale_ref) for row in allocations}
+        if len(allocation_units) != 1:
+            unresolved = True
+        else:
+            currency, scale = next(iter(allocation_units))
+            total_revenue = sum(row.revenue for row in allocations)
+            total_refund = sum(row.refund for row in allocations)
+            for aggregate in aggregates:
+                # Order-scoped costs cannot be assigned to a payment date
+                # merely because a source also has payment allocations.  Do
+                # not lose those facts, but keep the allocation result
+                # partial until an upstream source supplies a formal link.
+                carries_unallocated_cost = bool(
+                    aggregate.costs or aggregate.estimated_costs
+                    or set(aggregate.missing_costs) - {"payment_cost_allocation"}
+                )
+                is_total_replica = (
+                    (aggregate.currency, aggregate.currency_scale_ref) == (currency, scale)
+                    and (aggregate.revenue, aggregate.refund) == (total_revenue, total_refund)
+                )
+                is_slice_replica = any(
+                    _same_order_amounts(aggregate, allocation)
+                    and parse_timestamp(aggregate.at) == parse_timestamp(allocation.at)
+                    for allocation in allocations
+                )
+                # A source may prove the amount is a replica while also
+                # explicitly reporting that its whole-order snapshot has not
+                # reconciled.  Retain that gap on the authoritative slices;
+                # otherwise amount equality would incorrectly claim complete
+                # coverage.
+                if (aggregate.unreconciled_order_snapshot or carries_unallocated_cost
+                        or not (is_total_replica or is_slice_replica)):
+                    unresolved = True
+
+        # A whole-order snapshot can be an amount replica while still saying
+        # that its refund has no formal payment allocation.  Do not retain it
+        # as a second order, but carry that uncertainty to the authoritative
+        # payment slices: no slice may claim a known adjusted-revenue result.
+        missing_refund_allocation = any(
+            aggregate.missing_refund_allocation for aggregate in aggregates)
+        if unresolved:
+            reconciled.extend(replace(
+                row,
+                missing_refund_allocation=(row.missing_refund_allocation
+                                           or missing_refund_allocation),
+                unreconciled_order_snapshot=True,
+            ) for row in allocations)
+        else:
+            reconciled.extend(replace(
+                row,
+                missing_refund_allocation=(row.missing_refund_allocation
+                                           or missing_refund_allocation),
+            ) for row in allocations)
+    return reconciled
 
 
 def _measures(kind, rows):
@@ -181,28 +353,66 @@ def _measures(kind, rows):
             by_unit[order.currency, order.currency_scale_ref].append(order)
         for currency, scale in sorted(by_unit) or [(None, None)]:
             orders = by_unit[currency, scale]
-            count = len(orders)
+            # A payment allocation is not another order.  Keep the order
+            # denominator stable for same-day split captures and across-period
+            # totals, while each allocation still contributes its own amount.
+            # Payment allocations carry amounts independently but remain one
+            # order for order-level coverage.  An external row with no
+            # verified link cannot be collapsed with another such row.
+            order_keys = [(("verified", order.verified_order_id)
+                           if order.verified_order_id else ("unlinked-row", index))
+                          for index, order in enumerate(orders)]
+            count = len(set(order_keys))
             links = {"unlinked_orders": sum(o.verified_order_id is None for o in orders)}
             gross = sum(o.revenue for o in orders)
             refunds = sum(o.refund for o in orders)
-            revenue = gross - refunds
+            missing_refunds = sum(o.missing_refund_allocation for o in orders)
+            unreconciled_snapshots = sum(o.unreconciled_order_snapshot for o in orders)
+            revenue = gross - refunds if not missing_refunds else None
             unit = {"currency": currency, "currency_scale_ref": scale, "unit": "minor"}
             yield ("Revenue", "refund_adjusted_revenue", "orders", count, count,
                    {"value": revenue if count else None, "revenue": gross if count else None,
-                    "refund": refunds if count else None, **unit}, links)
+                    "refund": refunds if count and not missing_refunds else None, **unit},
+                   {**links, "missing_refund_allocations": missing_refunds,
+                    "unreconciled_order_snapshots": unreconciled_snapshots})
             missing = Counter()
+            estimates = Counter()
             known = []
             for order in orders:
-                for name, amount in (order.costs or {"unspecified": None}).items():
+                for name, amount in order.costs.items():
                     if amount is None:
                         missing[name] += 1
                     else:
                         known.append(amount)
-            covered = sum(bool(o.costs) and None not in o.costs.values() for o in orders)
+                missing.update(order.missing_costs)
+                estimates.update(order.estimated_costs)
+                if not order.costs and not order.missing_costs and not order.estimated_costs:
+                    missing["unspecified"] += 1
+            # Coverage is an order-level claim, not a count of payments.  A
+            # split payment order is covered only when every included slice
+            # has final actual costs; known slices still contribute to the
+            # displayed known-cost contribution while incomplete ones keep
+            # the result partial.
+            order_costs = defaultdict(list)
+            for key, order in zip(order_keys, orders):
+                order_costs[key].append(order)
+            covered = sum(
+                all(bool(order.costs)
+                    and None not in order.costs.values()
+                    and not order.missing_costs
+                    and not order.estimated_costs
+                    for order in slices)
+                for slices in order_costs.values()
+            )
             yield ("Profit", "known_cost_contribution", "orders", count, covered,
-                   {"value": revenue - sum(known) if known else None,
-                    "known_cost": sum(known) if known else None, **unit},
-                   {**links, "missing_costs": dict(sorted(missing.items()))})
+                   {"value": revenue - sum(known) if revenue is not None and known else None,
+                    "known_cost": sum(known) if known else None,
+                    "estimated_cost": sum(estimates.values()) if estimates else None, **unit},
+                   {**links, "missing_costs": dict(sorted(missing.items())),
+                    "estimated_costs": dict(sorted(estimates.items())),
+                    "missing_refund_allocations": missing_refunds,
+                    "unreconciled_order_snapshots": sum(
+                        o.unreconciled_order_snapshot for o in orders)})
 
 
 _INVALID_PERIOD = "invalid observation period or minimum sample"
@@ -268,20 +478,54 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
     periods = [[] for _ in boundaries[1:]]
     for (kind, zone), group in sorted(groups.items()):
         group.sort(key=lambda s: s.ref)
+        explicit_date_bases = {source.date_basis for source in group if source.date_basis is not None}
+        if len(explicit_date_bases) > 1:
+            raise ValueError("mixed source date_basis")
+        date_basis = next(iter(explicit_date_bases), kind)
         cutoffs = by_zone[zone]
         if kind == "order":
-            orders = _unique_rows(group, cutoffs[0], cutoffs[-1])
+            # Identify every verified order with a formal row in the requested
+            # measurement range before measuring it.  Its allocations and
+            # whole-order rows can live outside the range, but are evidence in
+            # this same effective snapshot; reconcile first, then apply the
+            # interval filter so no out-of-range payment is measured.
+            lower, upper = cutoffs[0], cutoffs[-1]
+            allocation_order_ids = {
+                row.verified_order_id
+                for source in group
+                if source.status not in ("failed", "disconnected")
+                for row in source.rows
+                if isinstance(row, Order)
+                and row.verified_order_id is not None
+                and row.allocation_id is not None
+                and lower <= parse_timestamp(row.at) < upper
+            }
+            aggregate_order_ids = {
+                row.verified_order_id
+                for source in group
+                if source.status not in ("failed", "disconnected")
+                for row in source.rows
+                if isinstance(row, Order)
+                and row.verified_order_id is not None
+                and row.allocation_id is None
+                and lower <= parse_timestamp(row.at) < upper
+            }
+            orders = _unique_rows(group, lower, upper,
+                                  reconciliation_order_ids=(allocation_order_ids
+                                                            | aggregate_order_ids),
+                                  aggregate_context_order_ids=allocation_order_ids)
         for results, lower, upper in zip(periods, cutoffs, cutoffs[1:]):
             if kind == "order":
                 rows = [o for o in orders if lower <= parse_timestamp(o.at) < upper]
             else:
                 rows = _unique_rows(group, lower, upper)
             results.extend(_group_metrics(group, rows, lower, upper, tenant_id, store_id,
-                                          case_id, minimum_sample))
+                                          case_id, minimum_sample, date_basis))
     return periods
 
 
-def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, minimum_sample):
+def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, minimum_sample,
+                   date_basis):
     kind, zone = group[0].kind, group[0].timezone
     cutoff = upper.astimezone(timezone.utc)
     stale = [s.ref for s in group if s.status == "ok" and parse_timestamp(s.updated_at) < cutoff]
@@ -292,11 +536,13 @@ def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, mini
         population = details.get("total_cases", count)
         partial = (bool(stale) or covered < population or details.get("minutes_covered", count) < count
                    or any(s.status == "partial" for s in group))
+        partial |= bool(details.get("missing_refund_allocations"))
+        partial |= bool(details.get("unreconciled_order_snapshots"))
         failed = any(s.status == "failed" for s in group)
         disconnected = any(s.status == "disconnected" for s in group)
         partial |= bool(rows) and (failed or disconnected)
         coverage = {
-            "axis": axis, "store_id": store_id, "timezone": zone, "date_basis": kind,
+            "axis": axis, "store_id": store_id, "timezone": zone, "date_basis": date_basis,
             "population": population, "covered": covered, **details,
             "complete": not (partial or failed or disconnected),
             "partial": partial, "source_failed": failed, "disconnected": disconnected,
