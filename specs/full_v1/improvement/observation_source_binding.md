@@ -47,3 +47,5 @@
 | 缺欄、數字、字串、空值，首筆為真時次筆仍須核對 | validate_source_binding，同檔測試 | 含上一列及正例，`tests/full_v1/improvement/test_observation_promotion_binding.py --tb=line` 基線退出 1，20 敗、4 過。實作退出 0，24 過 | 兩版均驗證，未查外部來源 |
 | 全假、混合、證據反序、單期與兩期、一般洞察 | calculate_periods、test_single_and_adjacent_periods_preserve_evidence、DEV-16 及觀察期 | `tests/full_v1/improvement tests/insight_service_test.py` 退出 0，406 過，含來源配對與觀察期兩檔 39 過 | 既有固定雜湊與新案例原序核對通過 |
 | 拒絕後正常提交與重連、歷史重播 | [資料庫案例](../../../tests/db/full_v1_improvement/test_observation_promotion_binding.py) 及 test_observation_binding.py，沿用 0010、0012 | `tests/db/full_v1_improvement -rs` 本機退出 0，缺隔離資料庫 URL，19 項全略過 | PostgreSQL 結果另列 |
+
+實作版由 [GitHub Actions 的 PostgreSQL 16 工作](https://github.com/ajoe734/travel-ai-platform/actions/runs/50600987834/job/156135632794) 執行 `pytest tests/db -v`，逐案結果與退出狀態見該工作及本卡交接紀錄。文件版執行 `python3 scripts/validate_repository.py` 退出 0，僅涵蓋靜態檢查。
