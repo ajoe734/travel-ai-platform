@@ -63,3 +63,24 @@ def test_payment_replay_and_supply(fulfillment, connector, conn, tenant_a, case_
             quote_id=accepted["quote"]["id"]) == accepted["quote"]
         with pytest.raises(WorkPhaseMismatchError):
             worker.payment_handoff(conn, **scope)
+
+
+def test_repricing_invalidates_unsent_even_after_price_restored(
+        fulfillment, connector, conn, tenant_a, case_factory):
+    from db.repository import approval_repository
+    from tests.full_v1.booking.test_quote_availability import catalog_for
+
+    accepted, approved = _accept_and_approve(fulfillment, conn, tenant_a, case_factory(tenant_a))
+    args = dict(tenant_id=tenant_a, task_id=approved["task"]["id"], holder="worker", now=SENT_AT)
+    original = fulfillment.catalog
+    fulfillment.catalog = catalog_for(tenant_a, connector, SESSION_ID, amount=120000, revision="v2")
+    with pytest.raises(WorkPhaseMismatchError, match="quote changed"):
+        fulfillment.dispatch_booking(conn, **args)
+    fulfillment.catalog = original
+    assert fulfillment.dispatch_booking(conn, **args)["outcome"] == "CANCELLED_BEFORE_DISPATCH"
+    assert connector.query_availability(SESSION_ID)["booked"] == 0
+    with db.tenant_transaction(conn, tenant_a):
+        assert not approval_repository.approval_is_effective(
+            conn, tenant_id=tenant_a, approval_id=approved["approval_id"], now=CHECK_AT)
+        assert fulfillment_repository.get_quote_snapshot(
+            conn, tenant_id=tenant_a, quote_id=accepted["quote"]["id"]) == accepted["quote"]

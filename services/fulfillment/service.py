@@ -52,6 +52,10 @@ VERIFIER_VERSION = "fulfillment-booking-verifier-v1"
 SYSTEM_ACTOR = {"actor_kind": "SYSTEM", "actor_id": "00000000-0000-4000-8000-000000000099"}
 
 
+class _RequoteRequired(WorkPhaseMismatchError):
+    """指定來源已證實有效條件改版，不能再喚醒原意圖。"""
+
+
 def _booking_snapshot(payload, decision_id):
     """從已展示內容重建確認標的。確認原件只可補入 required_consent_refs。"""
     tenant = payload["tenant_id"]
@@ -536,31 +540,46 @@ class FulfillmentService:
             if task["status"] != "NEW":
                 raise WorkPhaseMismatchError(f"execution_task {task_id} is {task['status']}, not NEW")
             approval_repository.lock_authority(worker_conn, tenant_id)
-            self._assert_dispatch_approval(worker_conn, tenant_id=tenant_id, task=task, now=now)
-            checked = task
-            task = execution_repository.claim_new_task_for_dispatch(
-                worker_conn, tenant_id=tenant_id, task_id=task_id, holder=holder, now=now,
-                lease_until=_add_seconds(now, lease_seconds),
-            )
-            if task is None:
-                current = execution_repository.get_execution_task(worker_conn, tenant_id=tenant_id, task_id=task_id)
-                if current is not None and _is_booking_root(current) and current["status"] == "CANCELLED":
-                    return {"task": current, "outcome": "CANCELLED_BEFORE_DISPATCH"}
-                raise TaskLeaseContendedError(f"execution_task {task_id} was claimed or changed by another worker")
-            # The conditional UPDATE locks the row. Roll back the claim if
-            # its returned operation differs from the one checked above.
-            _require_same_booking(checked, task)
-            check_booking_resources(worker_conn, tenant_id, task)
-            auth = booking_authorization(worker_conn, tenant_id, self._authority_factory)
-            mark_booking_dispatched(auth, tenant_id, task, now)
-            fence = task["lease_fence_token"]
-            attempt_id = _new_id()
-            execution_repository.record_attempt(
-                worker_conn, tenant_id=tenant_id, attempt_id=attempt_id, task_id=task_id,
-                attempt_no=execution_repository.next_attempt_no(worker_conn, tenant_id=tenant_id, task_id=task_id),
-                attempt_kind="DISPATCH", fence_token=fence, request_hash=task["request_hash"], started_at=now,
-            )
-            snapshot = task["request_snapshot"]
+            try:
+                self._assert_dispatch_approval(worker_conn, tenant_id=tenant_id, task=task, now=now)
+            except _RequoteRequired as exc:
+                self.cancel_booking(worker_conn, tenant_id=tenant_id, task_id=task_id, work_id=task["work_id"],
+                                    reason=str(exc), now=now)
+                approval_repository.revoke_approval(
+                    worker_conn, tenant_id=tenant_id, approval_id=task["request_snapshot"]["approval_id"],
+                    revocation_id=_new_id(), revoked_by=SYSTEM_ACTOR, effective_at=now, reason=str(exc),
+                )
+                invalidated = exc
+            else:
+                invalidated = None
+                checked = task
+                task = execution_repository.claim_new_task_for_dispatch(
+                    worker_conn, tenant_id=tenant_id, task_id=task_id, holder=holder, now=now,
+                    lease_until=_add_seconds(now, lease_seconds),
+                )
+                if task is None:
+                    current = execution_repository.get_execution_task(worker_conn, tenant_id=tenant_id, task_id=task_id)
+                    if current is not None and _is_booking_root(current) and current["status"] == "CANCELLED":
+                        return {"task": current, "outcome": "CANCELLED_BEFORE_DISPATCH"}
+                    raise TaskLeaseContendedError(f"execution_task {task_id} was claimed or changed by another worker")
+                # The conditional UPDATE locks the row. Roll back the claim if
+                # its returned operation differs from the one checked above.
+                _require_same_booking(checked, task)
+                check_booking_resources(worker_conn, tenant_id, task)
+                auth = booking_authorization(worker_conn, tenant_id, self._authority_factory)
+                mark_booking_dispatched(auth, tenant_id, task, now)
+                fence = task["lease_fence_token"]
+                attempt_id = _new_id()
+                execution_repository.record_attempt(
+                    worker_conn, tenant_id=tenant_id, attempt_id=attempt_id, task_id=task_id,
+                    attempt_no=execution_repository.next_attempt_no(worker_conn, tenant_id=tenant_id, task_id=task_id),
+                    attempt_kind="DISPATCH", fence_token=fence, request_hash=task["request_hash"], started_at=now,
+                )
+                snapshot = task["request_snapshot"]
+
+        # 撤回必須先提交，呼叫端收到錯誤後重啟也不能沿用舊授權。
+        if invalidated:
+            raise invalidated
 
         # External I/O intentionally has no open database transaction.
         try:
@@ -1033,7 +1052,7 @@ class FulfillmentService:
             raise WorkPhaseMismatchError("quote unavailable or expired") from exc
         if (not matches or payload["total_amount_minor_units"] != quote["total_amount_minor_units"]
                 or payload["currency"] != quote["currency"] or payload["tenant_id"] != tenant_id):
-            raise WorkPhaseMismatchError("quote changed, new consent required")
+            raise _RequoteRequired("quote changed, new consent required")
 
     def revise_booking(self, conn, *, tenant_id, work_id, task_id, product_id, party_size,
                        principal, decision_expires_at, now):
