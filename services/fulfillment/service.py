@@ -214,7 +214,9 @@ def _check_notification_history(conn, task):
 
 class FulfillmentService:
     def __init__(self, connector: Connector, *, catalog: QuoteCatalog | None = None,
-                 authority_factory=None, worker_connection_factory: Callable[[], Any] | None = None) -> None:
+                 authority_factory=None, delivery=None, worker_actor_id=None, worker_connection_factory: Callable[[], Any] | None = None) -> None:
+        self._delivery = delivery
+        self._worker_actor_id = worker_actor_id
         self._authority_factory = authority_factory
         self._connector = connector
         self.catalog = catalog if catalog is not None else QuoteCatalog()
@@ -227,7 +229,12 @@ class FulfillmentService:
             raise RuntimeError("worker_connection_factory is required for dispatch/reconcile durability")
         worker_conn = self._worker_connection_factory()
         try:
-            with repository_db.tenant_transaction(worker_conn, tenant_id):
+            if self._worker_actor_id is not None:
+                from db.repository.full_v1 import store_transaction
+                transaction = store_transaction(worker_conn, tenant_id=tenant_id, actor_id=self._worker_actor_id)
+            else:
+                transaction = repository_db.tenant_transaction(worker_conn, tenant_id)
+            with transaction:
                 yield worker_conn
         finally:
             worker_conn.close()
@@ -793,13 +800,37 @@ class FulfillmentService:
     # -- 8. Notification: its own task, failure never reopens the booking ----
 
     def send_notification(
-        self, conn, *, tenant_id: str, work_id: str, order_id: str | uuid.UUID, channel: str, now: str,
-        notifier: Callable[[], bool], holder: str = "notification-worker",
+        self, conn=None, *, tenant_id: str, work_id: str, notification_id: str | None = None,
+        holder: str = "notification-worker", **legacy,
     ) -> dict[str, Any]:
-        """SD-W-09: a notification failure must only ever retry the
-        notification; it must never roll back the booking's own success or
-        its evidence. This is why notification is its own ExecutionTask with
-        its own business_key/postcondition, not a field on the booking task."""
+        """據點任務只收識別。舊版未加入組織的合成測試保留原回放介面。"""
+        if notification_id is None:
+            if self._delivery is not None or not conn.execute(
+                "SELECT 1 FROM tenant WHERE id=%s AND environment='TEST' AND organization_id IS NULL",
+                (tenant_id,),
+            ).fetchone():
+                raise WorkPhaseMismatchError("formal notification required")
+            return self._legacy_test_notification(conn, tenant_id=tenant_id, work_id=work_id,
+                                                  holder=holder, **legacy)
+        if legacy or self._delivery is None:
+            raise ValueError("configured delivery adapter required")
+        from services.delivery.service import review, receive
+
+        scope = dict(tenant_id=tenant_id, work_id=work_id, notification_id=notification_id)
+        with self._worker_transaction(tenant_id) as worker:
+            command = review(worker, **scope, dispatch=self._delivery, holder=holder)
+        if "attempt_id" not in command:
+            return command
+        try:
+            receipt = self._delivery.send(tenant_id=tenant_id, **command)
+        except (TimeoutError, ConnectionError):
+            receipt = None
+        with self._worker_transaction(tenant_id) as worker:
+            if receipt is None:
+                return review(worker, **scope)
+            return receive(worker, **scope, attempt_id=command["attempt_id"], **receipt)
+
+    def _legacy_test_notification(self, conn, *, tenant_id, work_id, order_id, channel, now, notifier, holder):
         task = _notification_task(conn, tenant_id, work_id, order_id, channel)
         business_key = task["business_key"]
         if task["status"] == "DONE":
@@ -1034,6 +1065,13 @@ class FulfillmentService:
             conn, tenant_id=tenant_id, work_id=work_id, event_type="execution.verified", schema_version="1.0",
             payload={"task_id": task["id"], "external_ref": external_ref}, occurred_at=now,
         )
+        if self._delivery is not None:
+            from services.delivery.orders import plan_order
+
+            order_id = task["request_snapshot"]["order_id"]
+            order = fulfillment_repository.get_order(conn, tenant_id=tenant_id, order_id=order_id)
+            notices = self._delivery.plan(conn, tenant_id=tenant_id, work=work, order=order)
+            plan_order(conn, tenant_id=tenant_id, work_id=work_id, order_id=order_id, notices=tuple(notices))
         obligations = work_repository.list_outstanding_obligations(conn, tenant_id=tenant_id, work_id=work_id)
         if any(obligations.values()) or not all(c.get("satisfied") is True for c in conditions):
             return {"task": task, "work": work, "evidence": evidence}
