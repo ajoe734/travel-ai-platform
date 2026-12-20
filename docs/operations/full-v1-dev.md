@@ -100,29 +100,6 @@ PG 專項沿用 CI 的 ENG02_ADMIN_DATABASE_URL，僅供本機可拋棄叢集的
 
 合併後由 FV1-INTEGRATE 從上述入口接回完整旅程，正式應用、供應商及真實交易未在此驗證。
 
-### FV1-INTEGRATE-DEV-9 逐店核對計費契約與業務費
-
-從包含 `74944f5ce20bcb02fbbc9cd9f82a0f322eb1e561` 的 dev 接續。`bootstrap` 仍在每店原有的
-`store_transaction` 內讀取，新增 `check_billing` 直接核對 `seed.ids` 的固定契約版本與業務費，
-不經由旁路或雙讀。北店固定為 TWD、南店固定為 JPY；兩店各有一版 `fixture`／版本 `1` 的契約，
-及一筆 `ENTERPRISE_USAGE_FEE`：業務鍵 `fee:1`、`MESSAGE` 1 `message`、金額 3、固定請求雜湊與
-`{"ref":"fixture-1"}` 證據。費用的契約版本、幣別與尺度都必須相符，並以資料庫保存的
-`effective_at <= occurred_at` 核對實際有效性；不以目前時間或模型推定費率。
-
-`tests/db/full_v1_integration/test_bootstrap_billing_integrity.py` 以既有 `launch` 執行正式入口。
-測試在已合法初始化的單店新增另一份完整的異幣別契約與費用，未更新、刪除或停用 0013 的不可變
-觸發器；舊入口未檢查計費資料而退出 0，修正版須顯示「計費契約不符」並退出 1。失敗前後會逐表比對
-`billing_contract_version`、`business_fee_charge` 的完整列及 `xmin`，確認入口不補寫或修復。正常
-初始化及兩次重啟則固定為三次退出 0、只首次 seeded、兩表各兩列與版本完全一致，持續維持
-`offline` 和 `application_ready=false`。既有 Case、Work、報價、訂單與跨店 RLS 檢查仍由同一入口回歸。
-
-本機在候選前以 `python3 -m py_compile scripts/run_full_v1.py
-tests/db/full_v1_integration/test_bootstrap_billing_integrity.py` 與 `python3
-scripts/validate_repository.py` 通過；依 `db/requirements.txt` 的 VM 限制，未安裝 pytest／psycopg，
-故未在本機執行 PostgreSQL 或修正前後的動態退出碼。隔離 PostgreSQL 16 的實跑、同 SHA CI 與
-Antigravity 獨審結果須記入本卡 handoff，不能以此靜態結果替代。合併後由母卡 FV1-INTEGRATE 從此
-`bootstrap` 接回正式應用與外部驗收；本卡不進行真實計費或對外呼叫。
-
 ### FV1-INTEGRATE-DEV-8 逐店核對固定案件內容
 
 從包含 `f0d9da1` 的 dev `ef60cf9` 接續。每次啟動時，`scripts/run_full_v1.py` 的 `bootstrap` 在各店原有的 `store_transaction` 內以 `case_repository.get_case` 讀取案件。據點與案件識別須符合 `seed.ids`，類型與需求版本須符合 `seed.baseline` 的 `BOOKING` 與 `1`，狀態須為 `create_case` 寫入的 `OPEN`。缺件或內容不符時顯示「案件內容不符」並退出 1，不補種。請保留原庫供查核，另用新叢集初始化。這些固定值只適用於隔離種子。
@@ -137,3 +114,33 @@ Antigravity 獨審結果須記入本卡 handoff，不能以此靜態結果替代
 | 缺件、識別與隔離 | 遷移 0001、0002、0004 的複合外鍵禁止保留關聯時直接刪除或改號 | 核對查無案件及識別不符的拒絕分支，不停用外鍵。保留固定對話、Work 與跨店不可見檢查 |
 
 修正版的同 SHA 實跑結果與 PR 見本卡 handoff。由 Antigravity 獨審入口、資料庫證據與離線限制。合併後由 FV1-INTEGRATE 從上述 `bootstrap` 接回，正式應用與外部驗收仍由原卡追蹤。
+
+### FV1-INTEGRATE-DEV-9 逐店核對計費契約與業務費
+
+從包含 `74944f5ce20bcb02fbbc9cd9f82a0f322eb1e561` 的 dev 接續。`bootstrap` 仍在每店原有的
+`store_transaction` 內讀取，新增 `check_billing` 直接核對 `seed.ids` 的固定契約版本與業務費，
+不經由旁路或雙讀。北店固定為 TWD、南店固定為 JPY；兩店各有一版 `fixture`／版本 `1` 的契約，
+及一筆 `ENTERPRISE_USAGE_FEE`：業務鍵 `fee:1`、`MESSAGE` 1 `message`、金額 3、固定請求雜湊與
+`{"ref":"fixture-1"}` 證據。費用的契約版本、幣別與尺度都必須相符，並以資料庫保存的
+`effective_at <= occurred_at` 核對實際有效性；不以目前時間或模型推定費率。
+
+`tests/db/full_v1_integration/test_bootstrap_billing_integrity.py` 使用既有 `launch` 執行修正版入口；
+`launch_legacy` 則由 Git 物件 `7d29de506ec12c889b8089111b6e73a299f00a60:scripts/run_full_v1.py`
+直接編譯執行修正前正式入口，沒有 reset、checkout 或改寫活躍工作樹。測試先以舊入口初始化，接著在
+0013 已遷移的既有固定契約下合法 `INSERT` 第二筆同幣別費用，未更新、刪除或停用不可變觸發器：北店
+TWD 的第二筆有效時間合法但業務鍵、用量、金額與證據錯配；南店 JPY 的第二筆另令
+`occurred_at < effective_at`。兩種反例的舊入口均錯誤退出 0；修正版須顯示「計費費用不符」並退出 1。
+另保留完整異幣契約／費用反例，以驗證「計費契約不符」分支。每次失敗前後都比對
+`billing_contract_version`、`business_fee_charge` 的完整列及 `xmin`，確認入口不補寫或修復。
+正常初始化及兩次重啟則固定為三次退出 0、只首次 seeded、兩表各兩列與版本完全一致，持續維持
+`offline` 和 `application_ready=false`。既有 Case、Work、報價、訂單與跨店 RLS 檢查仍由同一入口回歸。
+
+#### GUIDE §0.7 驗收對照
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| #3：原入口漏判計費費用；北 TWD／南 JPY | `scripts/run_full_v1.py:check_billing`；`test_bootstrap_billing_integrity.py::test_legacy_entrypoint_misses_fee_mismatch_but_fixed_entry_rejects_without_repair` | 舊 SHA `7d29de506ec12c889b8089111b6e73a299f00a60` 對兩個合法第二筆費用皆退出 0；修正 SHA `fe6139fdeaf4913344bf4fa3bbd457724859a08c` 的入口預期退出 1、訊息為「計費費用不符」 | `python -m pytest tests/db/full_v1_integration/test_bootstrap_billing_integrity.py -q`；PG 16 hosted [run 50601972708](https://github.com/ajoe734/travel-ai-platform/actions/runs/50601972708)，結果待 CI 結束後補記；本機 `py_compile` 退出 0 | 本機無 pytest／psycopg，未本機啟動 PG；尚未驗證真實供應商、應用或外部驗收 |
+| #2／#3：固定契約、費用欄位與有效時間 | 同檔 `check_billing` 的 fee 查詢與精確列比較；0013 immutable trigger 保持啟用 | 北店有效時間 true、欄位錯配；南店時間 false，修正版均拒絕且快照／`xmin` 不變 | 同上；CI 必須記錄實際退出碼與資料庫測試結果 | 同上 |
+| #1／#4：三次啟動與既有資料回歸 | `test_billing_survives_two_restarts`；入口原有 Case／Work／報價／訂單及 RLS 檢查 | 修正版應三次退出 0，僅首輪 seeded，兩表及列版本不變 | 同上；本機未跑 PG | browser、真實供應商、通知與正式外部驗收不屬本卡；母卡 FV1-INTEGRATE 接回 |
+
+合併後由母卡 FV1-INTEGRATE 從此 `bootstrap` 接回正式應用與外部驗收；本卡不進行真實計費或對外呼叫。
