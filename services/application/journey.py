@@ -80,7 +80,7 @@ def trace(conn, tenant, work_id):
                            WHERE tenant_id=%(tenant)s AND case_id=%(case)s ORDER BY id"""),
         fees=rows("""SELECT id,usage_kind,amount_minor_units,currency,evidence->>'source_id' AS source_id
                      FROM business_fee_charge WHERE tenant_id=%(tenant)s AND
-                     (business_key='result:WORK_COMPLETED:'||%(work)s::text OR business_key IN
+                     (business_key='result:WORK_COMPLETED:'||%(work)s::uuid::text OR business_key IN
                      (SELECT 'result:NOTIFICATION_DELIVERED:'||id::text FROM notification_condition
                       WHERE tenant_id=%(tenant)s AND work_id=%(work)s)) ORDER BY id"""),
         improvements=proposals,

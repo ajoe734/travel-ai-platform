@@ -35,6 +35,10 @@ def test_application_journey(sandbox):
         assert status == [expected], result
         return result
 
+    from tests.db.full_v1_application.test_application_postgres import _call
+    for path in ("onboarding", "metrics", "support", "works"):
+        status, data = _call(application, "/v1/" + path, "dev-merchant")
+        assert status == 200, data
     initial = call("trace")
     with db.connect(url) as conn, full_v1.store_transaction(conn, tenant_id=work["store"], actor_id=ACTOR):
         rows = conn.execute("SELECT id::text,status FROM supply_item WHERE tenant_id=%s AND work_id=%s",
@@ -69,4 +73,8 @@ def test_application_journey(sandbox):
     final = call("trace")
     assert final["case_id"] == voice["case_id"] == complaint["case_id"] == work["case"]
     assert final["complaints"][0]["id"] == complaint["complaint_id"]
+    status, result = _call(application, f"/v1/workbench/works/{work['work']}/take-over",
+                           "dev-merchant", method="POST", body=dict(case_id=work["case"], reason="原案查核"))
+    assert status == 200, result
+    assert call("trace")["owner"]["actor_id"] == ACTOR
     assert final["voice"][0]["status"] == "DISCONNECTED" and not final["completed"]
