@@ -44,3 +44,55 @@ OSS-01 沿用[清冊](../../architecture/oss-inventory/README.md)。OSS-02 採�
 |退役目標限 Travel 的平行決策入口。server.ts 同時組合 dialogue/call-turn-coordinator.ts:VoiceCallTurnCoordinator、createPbxBookingCompleter、createNativeBookingReceiptRenderer 和 native 路徑。|對話組保留媒體輪次，排除叫車、派車、地理、乘客記憶與第二個 Agent，無 DRTS 資料庫權限。|驗同輪只一次 tool effect，監測雙送。切回已驗 adapter，保留歷史與在途 receipt。來源專案不作刪改。|
 
 部署查 .github/workflows/deploy-dev.yml 的 build、resolve-voice-media-worker-secret-mounts.sh、私有 Cloud Run 與 health check。tests/unit/voice-media-worker-dev-deploy-20261208/deploy-dev-voice-media-worker.test.ts 涵蓋可選密鑰缺件與 Secret Manager 錯誤。沿用部署檢核思路，Travel 獨立服務身分、秘密管理和輪替。server/media-worker-server.ts 的 /healthz、/metrics/prometheus 與 native-provider-observation.ts 的 createNativeProviderProjection 只取去識別指標。參考 operations/verification/check-voice-runtime-deployment.sh 和 operations/deployment/rollback-voice-runtime.sh，回退前核 DB 相容、停止新通話、排空並對帳，再將 API／媒體流量導回健康 revision。未執行部署或回退。
+
+## 第 16 章與接續範圍
+
+下表保留 #27 第 16 章的多對多案例編號，數字省略 V1-AT- 前綴。UCV 編號只作規格索引。UCV-01 交付上列 OSS 和 DRTS 盤點。AOH-01 負責基線契約，AOH-03 負責日常文字語音操作，AOH-06 負責正式連接、接手與維運。
+
+|功能|既有交付（相對 services）|缺口與規格|V1-AT|
+|---|---|---|---|
+| F01 導入與工作範圍 |onboarding/service.py Onboarding、source_account|UCV-02／03 映射來源與已驗主體，補真帳號逐操作證據| 001～003、048、059 |
+| F02 店家理解與記憶 |source_context/service.py Reference、source_version|UCV-09 接 RAGFlow，按店、用途、有效期及撤權過濾並回查引用| 001～002、004～008、050～052、057 |
+| F03 多渠道文字客服 |conversations/inbound.py、durable.py|UCV-02 建 Thread 事件，UCV-03 驗身份，UCV-06 統一去重排序，UCV-07 接 LINE／Web／Email 與送達狀態| 005、010～013、045、049、053、060 |
+| F04 語音客服 |voice/service.py、ENG-10、FV1-VOICE|UCV-08 接 Gateway，補真媒體、回讀、轉接和錄音授權| 015～019、058～060 |
+| F05 詢價與接單 |fulfillment/service.py、voice/booking.py|UCV-05 共用 context、Agent 與工具，沿原報價版次和交易鍵| 005、007～009、013～015、022、058 |
+| F06 旅行社供應協作 |agency/package.py、supply_item|UCV-05 投影分項確認和異動，不以組合摘要替代供應回執| 002、020～023、036 |
+| F07 行前到售後 |aftercare/complaints.py、application/refunds.py|UCV-05／10 在同一時間線區分退款、Credit、通知與客訴| 007、023～027、035～036 |
+| F08 跨平台工作 |publication/service.py prepare_publications|UCV-06／07 分離渠道回執和旅客事件，部分成功逐項讀回| 029～031、046、053、057 |
+| F09 經營優化 |insights/service.py InsightService|UCV-05 只投影有來源的四面向觀察，缺資料不推論成效| 037～042、048、054、056 |
+| F10 執行與協作 |execution/worker.py、authorization/service.py|UCV-04 協調 reply lease 和執行權，UCV-10 工作台顯示在途狀態和真人交還| 006、012～014、017～018、021、024～030、032～035、039～040、043、045～047、049～050、055、057～058 |
+| F11 設定與組織 |organization/effective_scope.py、store_membership|UCV-03／09／10 驗撤權、店別及錄音與轉錄分權| 001、003、009～010、012、016、019、031～032、043～044、046～048、050～054、059～060 |
+| F12 必要維運 |ops/recovery.py、ops/logging.py|UCV-11 同版競態與故障測試，UCV-12 灰度、告警、回復及舊入口退役| 028、032、044～045、048、051、055 |
+
+### FV1-ACCEPT 與跨渠道驗收分界
+
+讀[逐列證據](../full-v1-evidence/rows.json)與同目錄 unit.json、db.json。以 Python 檢查 id 依序為 V1-AT-001..060、每列 candidate_sha 等於對應收據且 log 含完整 case 加 PASSED。原測試版 `799b1255bd56c1c2ee944976f32571be63a66ba5`、run 50622455167，與 #278 head 和 merge 分開。57 passed，3 external_pending。047 缺手機實際操作，059 缺正式供應商帳號逐操作收據，060 缺實機鍵盤、縮放與無音訊結果。合成斷言通過仍保留待驗。補測 tests/db/full_v1_acceptance/test_call_refund.py 和 tests/full_v1/acceptance/test_localized_handoff.py 不額外計分。
+
+[#27 第 14 章](https://github.com/ajoe734/travel-ai-platform/blob/20d55580c830a55f6616b92825ba7850fe0ca8d8/docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md) 新增下列 12 例，全數未在本卡執行。UCV-11 需以同版跨渠道證據核對，不能拿舊 60 例抵扣。
+
+|案例|現可沿用|還須證明|
+|---|---|---|
+|UCV-AT-001|identity_link、Case|LINE 驗證後來電仍在同 Thread 並保留需求|
+|UCV-AT-002|quote_snapshot|來電報價回 LINE 的版本、金額、期限、來源相同|
+|UCV-AT-003|demand_revision、booking_confirmation|LINE 改日期使語音舊報價與確認失效，重查且不重訂|
+|UCV-AT-004|PersistentIdentityResolver|只有同電話或信箱時拒合併、拒私人訂單|
+|UCV-AT-005|owner_revision、playback_allowed|文字接手後晚到語音回覆和工具寫入均被擋|
+|UCV-AT-006|ExecutionWorker.reconcile_task|accepted 斷線後文字查原收據，預訂與退款不重送|
+|UCV-AT-007|VoiceTransferConnected|真人接聽後同 Thread 留 actor 和接通證據，AI 禁言|
+|UCV-AT-008|resume_after_return|交還先讀真人新訊息、來源及未完 Work，再取得新 epoch|
+|UCV-AT-009|MediaPolicy|有權看轉錄仍不能越權播放錄音|
+|UCV-AT-010|source_context|兩渠道 knowledge.search 同 scope、版本和引用，交易查正式 API|
+|UCV-AT-011|inbox_event、business key|跨渠道重送只產生一次事件效果和回覆|
+|UCV-AT-012|tenant RLS|跨店 Thread、dataset 均拒，外洩為零|
+
+## 首輪驗證與交接
+
+無前輪退修，文件增量沒有舊版行為缺陷重現。完整交審 SHA、命令結果及退出碼另綁同版 PR 和 handoff。僅用合成資料與去識別收據。
+
+|驗收鍵|來源與修改位置|本輪核對與限制|
+|---|---|---|
+|travel_callers|[SD](../../sd/conversation-reuse.md) 全文，錨點 `353df44fb66e90093437dec4a3ca173fc2f10167`|git grep 呼叫端並讀實作、SQL 和測試，核對三條接手寫路。未跑 PG 鎖競態。|
+|drts_reuse_matrix|本頁 DRTS 表，錨點 `0cb3f341b908a737e7b927bfbe7ea8170b74485a`|gh api 讀固定來源、測試與部署定義，未取得跨專案散布核准或 Travel 部署收據。|
+|gap_trace|本頁 PR、F01–F12 與 12 例表|git show、gh pr view、gh api 與上列 Python 收據核對退出 0。原 57+3 保留，跨渠道未跑。|
+
+本機 Linux、Python 3.12.3、pytest 8.3.4、Node 24.22.3，暫存 venv 依 db/requirements.txt 安裝。未啟動服務。PostgreSQL 16 遷移與 repository 留 hosted CI。VOICE-E2E-TRAVEL-01 需另備隔離 Travel 帳號、真總機雙向媒體、模型及錄音儲存授權、渠道回執、RAGFlow 隔離資料集、真人與實機、同一 release 的觀測和復原紀錄。未操作供應商、部署、付款或退款。獨審和 CI 綁候選，合併後另核 merge SHA 及三鍵證據，才由 lifecycle 回填。
