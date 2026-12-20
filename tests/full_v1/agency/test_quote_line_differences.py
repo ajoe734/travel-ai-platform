@@ -25,3 +25,36 @@ def test_offsetting_prices_keep_both_lines_and_directions():
     assert state == project(reversed(ROWS), previous=BASE, quote=new, valid_consent=BASE)
     accepted = project(previous=BASE, quote=new, valid_consent=new)
     assert accepted == replace(state, required_consent=None)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"scope": replace(SCOPE, tenant_id="other")},
+        {"scope": replace(SCOPE, work_id="other")},
+        {"scope": replace(SCOPE, quote_id="other")},
+        {"revision": 3},
+        {"revision": 4},
+        {"content_hash": "snapshot-v3"},
+        {"lines": revise(item="other").lines},
+        {
+            "lines": frozenset(
+                replace(line, kind={"接送": "票券", "票券": "接送"}.get(line.kind, line.kind))
+                for line in BASE.lines
+            )
+        },
+    ],
+)
+def test_reject_unrelated_or_out_of_order_previous(change):
+    with pytest.raises(ValueError, match="同案同分項"):
+        project(previous=replace(BASE, **change), quote=revise(amount_minor=3900))
+
+
+def test_new_revision_without_line_changes_still_requires_new_consent():
+    new = revise()
+    state = project(previous=BASE, quote=new, valid_consent=BASE)
+    assert state.line_differences == {}
+    assert state.changed == frozenset()
+    assert state.delta_minor == {}
+    assert state.required_consent == new
+    assert state == project(quote=new, valid_consent=replace(new, revision=2))
