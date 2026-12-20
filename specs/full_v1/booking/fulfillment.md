@@ -35,3 +35,5 @@
 - `python -m pytest -q tests --ignore=tests/db --disable-warnings` 共 2959 通過，另有 298 subtests 通過、1327 warnings。
 - `python -m pytest -q tests/db/full_v1_booking tests/db/test_fulfillment_workflow.py --disable-warnings` 無 ENG02_ADMIN_DATABASE_URL 或 DATABASE_URL，0 通過、62 略過。
 - `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py` 與 `git diff --check 452fb0f` 通過。未在 VM 啟動基礎設施、瀏覽器或產品服務。未執行真實供應商、收退款、旅客通知或部署。合成接入端不能證明真實供應商具有相同能力。最終版本的 CI 與審查以同 SHA 的 PR 及 handoff 為準。
+
+前版 `723068cffb558692802fa995ca83b2ae5e0dcfe4` 的 [PostgreSQL 16 工作](https://github.com/ajoe734/travel-ai-platform/actions/runs/50592959340/job/156110697200) 執行 `pytest tests/db -v` 退出 0，819 通過、443 warnings，含收款在先、供應在先與供應拒絕三例。此版尚未包含後續改價撤回案例，不能代替最終候選的 CI。
