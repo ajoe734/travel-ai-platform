@@ -1,0 +1,233 @@
+"""短交易領取、交易外條件寫入或查回、以原 fence 保存結果。"""
+from dataclasses import dataclass
+from datetime import timedelta
+from uuid import uuid4
+
+from connectors.errors import CapabilityUnavailableError
+from connectors.types import Failed, SideEffect, SideEffectDisposition, Succeeded, Unknown
+from db.repository import execution_repository as tasks, publication_repository as repo, work_repository as works
+from services.authorization.canonical_json import payload_hash
+from services.execution import engine, policy
+from services.execution.worker import _validate_connector_binding
+from .channel_handoff import READ_ONLY
+from .plan import matches, next_action, observed, requested, result_state
+from .schedule import detail, event, load, summary
+from .service import DispatchIntent, PublicationError, PublicationService, _parse_instant
+
+LEASE = timedelta(minutes=5)
+
+
+@dataclass(frozen=True)
+class Claim:
+    task_id: str
+    attempt: str
+    fence: int
+    action: str
+    intent: DispatchIntent | None
+    token: str | None
+
+
+def _gate(ctx, task, row, now, connector, action, authorize):
+    plan = task["request_snapshot"]
+    work = works.get_work(ctx.conn, tenant_id=ctx.tenant, work_id=task["work_id"])
+    reasons, _ = _validate_connector_binding(connector, tenant_id=ctx.tenant, task=task,
+        reconcile_ctx={"bound_contract_version": plan["contract_version"]})
+    if reasons or str(getattr(getattr(connector, "account", None), "tenant_id", None)) != ctx.tenant:
+        raise PublicationError("CONNECTOR_BINDING_MISMATCH")
+    writing = action == "DISPATCH"
+    operation = "publication.update" if writing else "publication.read"
+    connector.ensure_capability(operation, SideEffect.WRITE if writing else SideEffect.READ)
+    if not engine._default_capability_check(ctx.conn, tenant_id=ctx.tenant, work=work,
+            task=dict(task, operation=operation), as_of=now.isoformat()):
+        raise PublicationError("CAPABILITY_EVIDENCE_REQUIRED")
+    if authorize(ctx, work, task, operation, now) is not True:
+        raise PublicationError("POLICY_DENIED")
+    if action == "RECONCILE":
+        return
+    if (now >= _parse_instant(plan["expires_at"]) or now < _parse_instant(plan["due_at"])
+            or work["status"] in ("CANCELLED", "FAILED") or writing and work["status"] == "COMPLETED"):
+        raise PublicationError("SCHEDULE_INACTIVE")
+    PublicationService(ctx)._check_dispatch(ctx.conn, ctx.tenant, row, now.isoformat())
+    if repo.has_newer_live_publication(ctx.conn, tenant_id=ctx.tenant, publication_id=row["id"]):
+        raise PublicationError("NEWER_VERSION_LIVE")
+    owner = ctx.conn.execute("SELECT owner_revision FROM case_record WHERE tenant_id=%s AND id=%s FOR SHARE",
+                             (ctx.tenant, work["case_id"])).fetchone()
+    if not owner or owner[0] != task["owner_revision"]:
+        raise PublicationError("OWNER_REVISION_STALE")
+
+
+def _claim(ctx, task_id, connector, authorize):
+    task, row, control, state, due, now = load(ctx, task_id)
+    plan = task["request_snapshot"]
+    action = next_action(row, plan["mode"], control, now, due, _parse_instant(plan["expires_at"]),
+                         task["status"] == "READY")
+    if action == "WAIT" or (task["lease_until"] and task["lease_until"] > now):
+        return None
+    if action == "HANDOFF":
+        action = "CHECK" if row["failure_reason"] == READ_ONLY else "DISPATCH"
+    conn, tenant = ctx.conn, ctx.tenant
+    svc = PublicationService(ctx)
+    key = dict(tenant_id=tenant, task_id=task_id)
+    lease = dict(key, holder=str(uuid4()), now=now.isoformat(), lease_until=(now+LEASE).isoformat())
+    intent = None
+    try:
+        _gate(ctx, task, row, now, connector, action, authorize)
+    except (PublicationError, CapabilityUnavailableError) as exc:
+        from .service import _capability_reason
+        reason = _capability_reason(exc.descriptor) if isinstance(exc, CapabilityUnavailableError) else str(exc)
+        if action == "DISPATCH" and row["status"] == "NOT_STARTED":
+            repo.observe_publication(conn, tenant_id=tenant, publication_id=row["id"],
+                expected_revision=row["revision"], status="BLOCKED", failure_reason=reason)
+        event(ctx, task, "publication.result", now, reason=reason, action=action)
+        repo.advance_schedule(conn, tenant, task_id, state, now+timedelta(seconds=plan["interval_seconds"]))
+        return None
+    if action == "DISPATCH":
+        work = works.get_work(conn, tenant_id=tenant, work_id=task["work_id"])
+        # ENG-08 批准的是完整 ServiceVersion。重讀同一交易驗過的批准與請求綁定。
+        def approved(current, parent):
+            return (parent["id"] == task["work_id"] and current["revision"] == task["revision"],
+                    current["request_hash"] == payload_hash(plan))
+        decision = engine.validate_dispatch_preconditions(conn, tenant_id=tenant, task=task, work=work,
+            now=now.isoformat(), auth_checker=approved)
+        if decision["action"] != "DISPATCH":
+            return None
+        if row["status"] == "BLOCKED":
+            reopened = repo.reopen_restricted(conn, tenant, row)
+            if not reopened:
+                return None
+            row["revision"] = reopened[0]
+        if row["status"] == "FAILED":
+            intent = svc.retry_failed_publication(conn, tenant_id=tenant, publication_id=row["id"],
+                expected_revision=row["revision"], connector=connector, now=now.isoformat())
+        else:
+            initial = DispatchIntent(row["id"], row["channel"], row["connector_account_id"],
+                row["environment"], row["business_key"], row["desired_version"], row["revision"], tenant_id=tenant)
+            intent = svc.claim_dispatch(conn, tenant_id=tenant, intent=initial, connector=connector, now=now.isoformat())
+        if not intent:
+            return None
+        leased = tasks.claim_unsent_task_for_dispatch(conn, **lease, expected_owner_revision=task["owner_revision"])
+        if not leased:
+            raise PublicationError("SCHEDULE_CONFLICT")
+        repo.advance_schedule(conn, tenant, task_id, "SENT", now+LEASE)
+    else:
+        if action == "RECONCILE":
+            if task["status"] not in policy.SENT_OPEN:
+                raise PublicationError("SCHEDULE_CONFLICT")
+            stale = row["status"] == "DISPATCHING" or row["failure_reason"] in repo.IN_FLIGHT_RECONCILIATION_REASONS
+            if stale and row["updated_at"] > now-LEASE:
+                return None
+            intent = svc.claim_reconciliation(conn, tenant_id=tenant, publication_id=row["id"],
+                expected_revision=row["revision"], now=now.isoformat(),
+                dispatch_stale_before=(now-LEASE).isoformat() if stale else None)
+        leased = tasks.acquire_lease(conn, **lease, allowed_statuses=(task["status"],))
+        if not leased:
+            raise PublicationError("SCHEDULE_CONFLICT")
+    attempt = str(uuid4())
+    tasks.record_attempt(conn, **key, attempt_id=attempt, attempt_no=tasks.next_attempt_no(conn, **key),
+        attempt_kind="VERIFY" if action == "CHECK" else action, fence_token=leased["lease_fence_token"],
+        request_hash=task["request_hash"], started_at=now.isoformat())
+    return Claim(task_id, attempt, leased["lease_fence_token"], action, intent, row["reconciliation_token"])
+
+
+def _owned(ctx, claim):
+    task, row, control, state, due, now = load(ctx, claim.task_id)
+    if (task["lease_fence_token"] != claim.fence or not task["lease_holder"]
+            or claim.intent and claim.intent.expected_revision != row["revision"]):
+        raise PublicationError("STALE_ATTEMPT")
+    return task, row, control, state, now
+
+
+def _perform(session, scope, claim, connector, authorize):
+    with session.command(scope) as ctx:
+        task, row, control, state, now = _owned(ctx, claim)
+        tenant, plan = ctx.tenant, task["request_snapshot"]
+        if task["lease_until"] <= now:
+            raise PublicationError("STALE_ATTEMPT")
+        try:
+            if claim.action != "RECONCILE" and control != "ACTIVE":
+                raise PublicationError("SCHEDULE_INACTIVE")
+            _gate(ctx, task, row, now, connector, claim.action, authorize)
+        except (PublicationError, CapabilityUnavailableError) as exc:
+            return Failed("PUBLICATION_GUARD_REJECTED", str(exc), False,
+                          SideEffectDisposition.NOT_APPLIED, (), now.isoformat())
+    try:
+        if claim.action == "DISPATCH":
+            return connector.submit_conditional(tenant, task["business_key"], plan["channel"],
+                plan["external_ref"], plan["if_match"], requested(plan), str(plan["resource_revision"]), now.isoformat())
+        if claim.action == "CHECK":
+            return connector.read_channel(tenant, plan["channel"], plan["external_ref"], now.isoformat())
+        return PublicationService().reconcile_publication(tenant_id=tenant, intent=claim.intent,
+            connector=connector, reconciliation_token=claim.token, now=now.isoformat())
+    except (TimeoutError, ConnectionError):
+        return Unknown(claim.token or task["business_key"], "TRANSPORT_UNKNOWN", claim.attempt, now.isoformat())
+
+
+def _save(ctx, claim, result):
+    task, row, control, state, now = _owned(ctx, claim)
+    plan, tenant, conn = task["request_snapshot"], ctx.tenant, ctx.conn
+    key = dict(tenant_id=tenant, task_id=task["id"], fence_token=claim.fence)
+    data = observed(result, plan, tenant)
+    valid = (matches(result, plan, tenant) and row["created_at"] <= _parse_instant(result.observed_at) <= now)
+    check = None
+    if claim.action == "CHECK":
+        check = "MATCH" if valid else "DIFFERENT" if data is not None else "UNVERIFIED"
+        due = now + timedelta(seconds=plan["interval_seconds"])
+        status = task["status"]
+        if valid and row["status"] == "BLOCKED":
+            status, state = "DONE", "DONE"
+    else:
+        if isinstance(result, Succeeded) and not valid:
+            result = Unknown(claim.token or task["business_key"], "UNVERIFIED_READBACK", claim.attempt,
+                             now.isoformat())
+        row = PublicationService(ctx).record_connector_result(conn, tenant_id=tenant, publication_id=row["id"],
+            expected_revision=claim.intent.expected_revision, result=result, now=now.isoformat())
+        (status, state), due = result_state(result, row, now, plan["interval_seconds"])
+        valid = valid and row["status"] == "LIVE"
+        if control == "STOPPED" and status == "READY":
+            status, state = "CANCELLED", "CANCELLED"
+    refs = getattr(result, "evidence_refs", ()) or (getattr(result, "dispatch_evidence_ref", None),)
+    tasks.append_observation(conn, tenant_id=tenant, attempt_id=claim.attempt, sequence=1,
+        observed_at=now.isoformat(), outcome=result.status, evidence_ref=refs[0],
+        transport_result="TIMEOUT" if getattr(result, "reason_code", None) == "TRANSPORT_UNKNOWN" else "RESPONSE_RECEIVED",
+        external_ref=getattr(result, "external_reference", None))
+    if valid:
+        works.create_completion_evidence(conn, tenant_id=tenant, work_id=task["work_id"], task_id=task["id"],
+            evidence_id=str(uuid4()), evidence_type="CHANNEL_PUBLICATION_READBACK",
+            source_account=plan["account"], environment=plan["environment"], external_ref=result.external_reference,
+            observed_at=result.observed_at, verified_at=now.isoformat(), verifier_version="publication-live-v1",
+            source_revision=str(result.source_revision), payload_ref=task["business_key"],
+            payload_hash=payload_hash(dict(publication_id=row["id"], channel=row["channel"],
+                external_reference=result.external_reference, observed_sales_state=result.data["observed_sales_state"],
+                source_revision=str(result.source_revision))))
+    event(ctx, task, "publication.result", now, action=claim.action, attempt=claim.attempt,
+          check=check, status=row["status"], observed=data, source_revision=getattr(result, "source_revision", None),
+          evidence=list(refs), submitted_version=row["submitted_version"], reason=row["failure_reason"])
+    tasks.update_task_status(conn, **key, expected_revision=task["revision"], new_status=status,
+        next_run_at=due.isoformat() if status not in policy.TERMINAL else None)
+    tasks.release_lease(conn, **key)
+    repo.advance_schedule(conn, tenant, task["id"], state, due)
+    engine.aggregate_work(conn, tenant_id=tenant, work_id=task["work_id"], now=now.isoformat())
+
+
+def tick(session, scope, task_id, connector, *, authorize):
+    with session.command(scope) as ctx:
+        claim = _claim(ctx, task_id, connector, authorize)
+        if not claim:
+            return detail(ctx, task_id)
+    result = _perform(session, scope, claim, connector, authorize)
+    with session.command(scope) as ctx:
+        _save(ctx, claim, result)
+        return detail(ctx, task_id)
+
+
+def run_due(session, scope, work_id, resolve, *, authorize):
+    with session.command(scope) as ctx:
+        ctx.require("MANAGER", "OPERATOR")
+        ids = repo.due_channels(ctx.conn, ctx.tenant, work_id)
+    for task_id in ids:
+        with session.command(scope) as ctx:
+            task, row, *_ = load(ctx, task_id)
+            binding = (ctx.tenant, row["channel"], row["connector_account_id"], row["environment"])
+        tick(session, scope, task_id, resolve(*binding), authorize=authorize)
+    with session.command(scope) as ctx:
+        return summary(ctx, work_id)
