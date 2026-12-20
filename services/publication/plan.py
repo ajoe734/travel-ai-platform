@@ -85,6 +85,7 @@ def requested(plan):
 def matches(result, plan, tenant):
     return (payload_hash(observed(result, plan, tenant)) == payload_hash(requested(plan))
             and str(result.source_revision) == str(plan["resource_revision"])
+            and str(result.data.get("observed_version", result.source_revision)) == str(plan["resource_revision"])
             and result.data.get("observed_sales_state") ==
             ("OFFLINE_VERIFIED" if plan["patch"].get("listed") is False else "LIVE_VERIFIED"))
 

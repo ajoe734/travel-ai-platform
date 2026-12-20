@@ -6,7 +6,7 @@ from db.repository import publication_repository as repo, work_repository as wor
 from services.authorization.canonical_json import payload_hash
 from services.source_context.service import order_terms
 from .plan import requested, summarize, target
-from .service import PublicationError, PublicationService, _parse_instant
+from .service import PublicationError, PublicationService, _assert_approval_integrity, _parse_instant
 
 
 def event(ctx, task, kind, now, **payload):
@@ -17,6 +17,21 @@ def event(ctx, task, kind, now, **payload):
 
 def latest(ctx, task, kind):
     return repo.last_channel_event(ctx.conn, ctx.tenant, task["work_id"], task["id"], kind)
+
+
+def prepare(ctx, **command):
+    """同一交易將已批准提案的可寫與受限渠道全部接入排程。"""
+    from services.insights import InsightService
+    ctx.require("MANAGER", "OPERATOR")
+    with ctx.conn.transaction():
+        result = InsightService().create_and_prepare_publications(ctx.conn, tenant_id=ctx.tenant,
+            publication_service=PublicationService(ctx), **command)
+        ids = [i.publication_id for i in result["publication_intents"]]
+        ids.extend(r["id"] for r in result["blocked_publications"])
+        if not ids:
+            raise PublicationError("CHANNEL_REQUIRED")
+        return dict(service_version_id=result["service_version_id"],
+                    tasks={pid: register(ctx, pid) for pid in ids})
 
 
 def register(ctx, publication_id):
@@ -39,7 +54,10 @@ def register(ctx, publication_id):
     if row["status"] not in ("NOT_STARTED", "BLOCKED"):
         raise PublicationError("ALREADY_DISPATCHED")
     now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
-    PublicationService(ctx)._check_dispatch(conn, tenant, row, now.isoformat())
+    _assert_approval_integrity(conn, tenant_id=tenant, approval_id=row["approval_id"], now=now.isoformat(),
+        service_id=row["service_id"], version=row["desired_version"], content=row["content"],
+        base_version=row["base_version"], channel=row["channel"], account=row["connector_account_id"])
+    PublicationService(ctx)._check_draft(conn, tenant, row, row["channel"])
     source, revision = repo.channel_source(conn, tenant, row, plan)
     task = tasks.create_execution_task(conn, tenant_id=tenant, task_id=str(uuid4()), work_id=work,
         kind="ACTION", operation=operation, business_key=row["business_key"], request_hash=payload_hash(plan),
@@ -107,7 +125,7 @@ def detail(ctx, task_id):
         view["state"] = "VERIFIED"
     if view["state"] in ("MANUAL_REQUIRED", "AWAITING_VERIFICATION"):
         try:
-            if control_state != "ACTIVE" or expired or due > now or plan["mode"] != "UPDATE":
+            if control_state != "ACTIVE" or expired or _parse_instant(plan["due_at"]) > now or plan["mode"] != "UPDATE":
                 raise PublicationError("SCHEDULE_INACTIVE")
             PublicationService(ctx)._check_dispatch(ctx.conn, ctx.tenant, row, now.isoformat())
             if view["source"] != plan["external_ref"]:
@@ -115,12 +133,38 @@ def detail(ctx, task_id):
             view["copy"] = requested(plan)
         except PublicationError as exc:
             view.update(state="RESTRICTED", source=None, reason=str(exc))
-    if row["status"] == "BLOCKED" and last.get("check") == "DIFFERENT":
+    if row["status"] == "BLOCKED" and view["state"] == "VERIFIED" and last.get("check") == "DIFFERENT":
         view.update(state="DIFFERENT", readback=None)
         view.pop("copy", None)
     if view["state"] == "NOT_STARTED" and (control_state == "STOPPED" or expired):
         view["state"] = "STOPPED" if control_state == "STOPPED" else "EXPIRED"
+    if not expired and control_state == "ACTIVE":
+        try:
+            PublicationService(ctx)._check_dispatch(ctx.conn, ctx.tenant, row, now.isoformat())
+            view["target"] = requested(plan)
+            if row["submitted_version"] is not None:
+                view["submitted"] = requested(plan)
+        except PublicationError:
+            view["last"] = {k: v for k, v in last.items() if k != "observed"}
+    else:
+        view["last"] = {k: v for k, v in last.items() if k != "observed"}
     return view
+
+
+def report_manual(ctx, task_id, evidence_ref):
+    task, row, _, state, due, now = load(ctx, task_id)
+    view = detail(ctx, task_id)
+    if (view["state"] != "MANUAL_REQUIRED" or not isinstance(evidence_ref, str)
+            or not evidence_ref.strip()):
+        raise PublicationError("MANUAL_REPORT_NOT_ALLOWED")
+    works.create_completion_evidence(ctx.conn, tenant_id=ctx.tenant, task_id=task_id, work_id=task["work_id"],
+        evidence_id=str(uuid4()), evidence_type="CHANNEL_PUBLICATION_MANUAL_REPORT",
+        source_account=row["connector_account_id"], environment=row["environment"], external_ref=evidence_ref,
+        source_revision=str(row["desired_version"]), observed_at=now.isoformat(), verifier_version="manual-v1",
+        payload_ref=row["business_key"])
+    event(ctx, task, "publication.reported", now, evidence_ref=evidence_ref)
+    repo.advance_schedule(ctx.conn, ctx.tenant, task_id, state, min(due, now))
+    return detail(ctx, task_id)
 
 
 def summary(ctx, work_id):

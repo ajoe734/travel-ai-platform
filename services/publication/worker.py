@@ -12,7 +12,7 @@ from services.execution.worker import _validate_connector_binding
 from .channel_handoff import READ_ONLY
 from .plan import matches, next_action, observed, requested, result_state
 from .schedule import detail, event, load, summary
-from .service import DispatchIntent, PublicationError, PublicationService, _parse_instant
+from .service import DispatchIntent, PublicationError, PublicationService, _parse_instant, _capability_reason
 
 LEASE = timedelta(minutes=5)
 
@@ -40,6 +40,10 @@ def _gate(ctx, task, row, now, connector, action, authorize):
     if not engine._default_capability_check(ctx.conn, tenant_id=ctx.tenant, work=work,
             task=dict(task, operation=operation), as_of=now.isoformat()):
         raise PublicationError("CAPABILITY_EVIDENCE_REQUIRED")
+    if writing and not callable(getattr(connector, "submit_conditional", None)):
+        raise PublicationError("CONDITIONAL_WRITE_REQUIRED")
+    if action == "CHECK" and not callable(getattr(connector, "read_channel", None)):
+        raise PublicationError("CHANNEL_READ_REQUIRED")
     if authorize(ctx, work, task, operation, now) is not True:
         raise PublicationError("POLICY_DENIED")
     if action == "RECONCILE":
@@ -73,7 +77,6 @@ def _claim(ctx, task_id, connector, authorize):
     try:
         _gate(ctx, task, row, now, connector, action, authorize)
     except (PublicationError, CapabilityUnavailableError) as exc:
-        from .service import _capability_reason
         reason = _capability_reason(exc.descriptor) if isinstance(exc, CapabilityUnavailableError) else str(exc)
         if action == "DISPATCH" and row["status"] == "NOT_STARTED":
             repo.observe_publication(conn, tenant_id=tenant, publication_id=row["id"],
@@ -166,6 +169,7 @@ def _save(ctx, claim, result):
     task, row, control, state, now = _owned(ctx, claim)
     plan, tenant, conn = task["request_snapshot"], ctx.tenant, ctx.conn
     key = dict(tenant_id=tenant, task_id=task["id"], fence_token=claim.fence)
+    original = result
     data = observed(result, plan, tenant)
     valid = (matches(result, plan, tenant) and row["created_at"] <= _parse_instant(result.observed_at) <= now)
     check = None
@@ -173,7 +177,7 @@ def _save(ctx, claim, result):
         check = "MATCH" if valid else "DIFFERENT" if data is not None else "UNVERIFIED"
         due = now + timedelta(seconds=plan["interval_seconds"])
         status = task["status"]
-        if valid and row["status"] == "BLOCKED":
+        if valid and (row["status"] == "BLOCKED" or plan["mode"] == "CHECK"):
             status, state = "DONE", "DONE"
     else:
         if isinstance(result, Succeeded) and not valid:
@@ -189,8 +193,8 @@ def _save(ctx, claim, result):
     tasks.append_observation(conn, tenant_id=tenant, attempt_id=claim.attempt, sequence=1,
         observed_at=now.isoformat(), outcome=result.status, evidence_ref=refs[0],
         transport_result="TIMEOUT" if getattr(result, "reason_code", None) == "TRANSPORT_UNKNOWN" else "RESPONSE_RECEIVED",
-        external_ref=getattr(result, "external_reference", None))
-    if valid:
+        external_ref=getattr(result, "external_reference", None) if valid else None)
+    if valid and task["status"] != "DONE":
         works.create_completion_evidence(conn, tenant_id=tenant, work_id=task["work_id"], task_id=task["id"],
             evidence_id=str(uuid4()), evidence_type="CHANNEL_PUBLICATION_READBACK",
             source_account=plan["account"], environment=plan["environment"], external_ref=result.external_reference,
@@ -200,7 +204,7 @@ def _save(ctx, claim, result):
                 external_reference=result.external_reference, observed_sales_state=result.data["observed_sales_state"],
                 source_revision=str(result.source_revision))))
     event(ctx, task, "publication.result", now, action=claim.action, attempt=claim.attempt,
-          check=check, status=row["status"], observed=data, source_revision=getattr(result, "source_revision", None),
+          check=check, status=row["status"], observed=data, source_revision=getattr(original, "source_revision", None),
           evidence=list(refs), submitted_version=row["submitted_version"], reason=row["failure_reason"])
     tasks.update_task_status(conn, **key, expected_revision=task["revision"], new_status=status,
         next_run_at=due.isoformat() if status not in policy.TERMINAL else None)
