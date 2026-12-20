@@ -1,5 +1,5 @@
 """短交易領取、交易外條件寫入或查回、以原 fence 保存結果。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from uuid import uuid4
 
@@ -181,8 +181,8 @@ def _save(ctx, claim, result):
             status, state = "DONE", "DONE"
     else:
         if isinstance(result, Succeeded) and not valid:
-            result = Unknown(claim.token or task["business_key"], "UNVERIFIED_READBACK", claim.attempt,
-                             now.isoformat())
+            # 讓原服務釋放查核中的標誌，保留既有 PENDING／UNKNOWN 與原查核鍵。
+            result = replace(result, data={})
         row = PublicationService(ctx, claim.task_id).record_connector_result(conn, tenant_id=tenant, publication_id=row["id"],
             expected_revision=claim.intent.expected_revision, result=result, now=now.isoformat())
         (status, state), due = result_state(result, row, now, plan["interval_seconds"])
@@ -191,7 +191,8 @@ def _save(ctx, claim, result):
             status, state = "CANCELLED", "CANCELLED"
     refs = getattr(result, "evidence_refs", ()) or (getattr(result, "dispatch_evidence_ref", None),)
     tasks.append_observation(conn, tenant_id=tenant, attempt_id=claim.attempt, sequence=1,
-        observed_at=now.isoformat(), outcome=result.status, evidence_ref=refs[0],
+        observed_at=now.isoformat(), evidence_ref=refs[0],
+        outcome="UNKNOWN" if isinstance(result, Succeeded) and not valid else result.status,
         transport_result="TIMEOUT" if getattr(result, "reason_code", None) == "TRANSPORT_UNKNOWN" else "RESPONSE_RECEIVED",
         external_ref=getattr(result, "external_reference", None) if valid else None)
     if valid and task["status"] != "DONE":
