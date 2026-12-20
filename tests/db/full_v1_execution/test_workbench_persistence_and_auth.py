@@ -214,3 +214,143 @@ def test_revoking_approval_blocks_unsent_dispatch_while_sent_task_reconciles(
     assert reconciled["outcome"] == "SUCCEEDED"
     assert repo.get_task(tenant_a, partner_task["id"])["status"] == "NEW"
     assert repo.get_task(tenant_a, web_task["id"])["status"] == "DONE"
+
+
+def test_unknown_reconcile_without_resend_and_pending_takeover_responsible_across_restart(
+    app_database_url, tenant_a, case_factory,
+):
+    from services.execution.worker import ExecutionWorker
+
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    due = (now_dt + timedelta(hours=2)).isoformat()
+    employee = {"actor_kind": "EMPLOYEE", "actor_id": str(uuid.uuid4())}
+
+    # 1) UNKNOWN + 重啟後僅查核不重送，直到查回 LIVE_VERIFIED 並取得證據後才 COMPLETED
+    unknown_case_id = case_factory(tenant_a)
+    submit_calls: list[str] = []
+    reconcile_calls: list[str] = []
+    connector = OtaDelayedPublicationMock()
+    orig_submit = connector.submit_publication
+    orig_reconcile = connector.reconcile
+
+    def counted_submit(*args, **kwargs):
+        submit_calls.append(args[1])
+        return orig_submit(*args, **kwargs)
+
+    def counted_reconcile(*args, **kwargs):
+        reconcile_calls.append(args[1])
+        return orig_reconcile(*args, **kwargs)
+
+    connector.submit_publication = counted_submit  # type: ignore[method-assign]
+    connector.reconcile = counted_reconcile  # type: ignore[method-assign]
+
+    repo1 = PostgresWorkbenchRepository(lambda: db.connect(app_database_url))
+    svc1 = WorkbenchService(repository=repo1, connector=connector)
+    u_work = svc1.propose_service_revision(
+        tenant_a, {"tenant_id": tenant_a, "id": unknown_case_id}, employee,
+        now=now, due_at=due, merchant_text=MERCHANT_TEXT, fields=_fields(("WEB",)),
+    )
+    svc1.submit_missing_input(tenant_a, u_work["id"], now=now, asset_waived=True)
+    u_work, u_dec, u_nonce = svc1.request_decision_with_nonce(tenant_a, u_work["id"], now=now, expires_at=due)
+    svc1.submit_decision(
+        tenant_a, u_dec["id"], now=now, selected_option_id="approve",
+        if_match_revision=u_dec["revision"], if_match_payload_hash=u_dec["payload_hash"],
+        approved_by=employee, verified_actor_ref="emp:unknown-1", nonce_id=u_nonce, idempotency_key=str(uuid.uuid4()),
+    )
+    u_task = next(t for t in repo1.list_tasks_for_work(tenant_a, u_work["id"]) if t["kind"] == "ACTION")
+    worker1 = ExecutionWorker(repo1.as_execution_storage(), connector)
+    first = worker1.dispatch_task(
+        tenant_a, u_task["id"], holder="w1", now=now, simulate_response_lost=True,
+    )
+    assert first["outcome"] == "UNKNOWN"
+    assert submit_calls == [u_task["business_key"]]
+    assert reconcile_calls == []
+    assert repo1.get_task(tenant_a, u_task["id"])["status"] == "UNKNOWN"
+    status1 = svc1.get_work_status(tenant_a, u_work["id"])
+    assert status1["status"] == "WAITING_EXTERNAL"
+    assert status1["waiting_external"]["waiting_reason"] == "RESULT_UNKNOWN"
+
+    # 模擬進程重啟：重建 repository 與 worker，再呼叫 dispatch_task 必須轉查核而非重送
+    repo_restarted = PostgresWorkbenchRepository(lambda: db.connect(app_database_url))
+    worker_restarted = ExecutionWorker(repo_restarted.as_execution_storage(), connector)
+    delegated = worker_restarted.dispatch_task(
+        tenant_a, u_task["id"], holder="w2", now=(now_dt + timedelta(seconds=30)).isoformat(),
+    )
+    assert delegated["outcome"] == "PENDING"
+    assert submit_calls == [u_task["business_key"]]
+    assert reconcile_calls == [u_task["business_key"]]
+
+    connector.advance_review(tenant_a, u_task["business_key"], "LIVE_VERIFIED")
+    verified = worker_restarted.reconcile_task(
+        tenant_a, u_task["id"], holder="w2", now=(now_dt + timedelta(minutes=1)).isoformat(),
+    )
+    assert verified["outcome"] == "SUCCEEDED"
+    assert verified["work"]["status"] == "COMPLETED"
+    assert submit_calls == [u_task["business_key"]]
+    assert len(repo_restarted.list_evidence_for_work(tenant_a, u_work["id"])) == 1
+
+    # 2) PENDING + 接手保留責任 + 重啟讀回 + 交還於交易外重讀來源
+    pending_case_id = case_factory(tenant_a)
+    open_conns = [0]
+    tracked_factory = _make_tracked_factory(app_database_url, open_conns)
+    repo2 = PostgresWorkbenchRepository(tracked_factory)
+    connector2 = OtaDelayedPublicationMock()
+    svc2 = WorkbenchService(repository=repo2, connector=connector2)
+    p_work = svc2.propose_service_revision(
+        tenant_a, {"tenant_id": tenant_a, "id": pending_case_id}, employee,
+        now=now, due_at=due, merchant_text=MERCHANT_TEXT, fields=_fields(("PARTNER",)),
+    )
+    svc2.submit_missing_input(tenant_a, p_work["id"], now=now, asset_waived=True)
+    p_work, p_dec, p_nonce = svc2.request_decision_with_nonce(tenant_a, p_work["id"], now=now, expires_at=due)
+    svc2.submit_decision(
+        tenant_a, p_dec["id"], now=now, selected_option_id="approve",
+        if_match_revision=p_dec["revision"], if_match_payload_hash=p_dec["payload_hash"],
+        approved_by=employee, verified_actor_ref="emp:pending-1", nonce_id=p_nonce, idempotency_key=str(uuid.uuid4()),
+    )
+    waiting = svc2.run_worker_tick(tenant_a, p_work["id"], now=now)
+    assert waiting["status"] == "WAITING_EXTERNAL"
+    assert waiting["waiting_external"]["waiting_reason"] == "KNOWN_PENDING"
+
+    human = {"actor_kind": "EMPLOYEE", "actor_id": str(uuid.uuid4())}
+    taken = svc2.take_over(
+        tenant_a,
+        case_id=pending_case_id,
+        work_id=p_work["id"],
+        new_owner=human,
+        reason="人工確認渠道審核進度",
+        now=(now_dt + timedelta(minutes=1)).isoformat(),
+        at_takeover_snapshot={"price": 680, "note": "orig"},
+    )
+    assert taken["owner_revision"] == 1
+    assert taken["work"]["waiting_external"]["responsible"] == human
+
+    svc2_restarted = WorkbenchService(
+        repository=PostgresWorkbenchRepository(tracked_factory), connector=connector2
+    )
+    restarted_status = svc2_restarted.get_work_status(tenant_a, p_work["id"])
+    assert restarted_status["status"] == "WAITING_EXTERNAL"
+    assert restarted_status["waiting_external"]["waiting_reason"] == "KNOWN_PENDING"
+    assert restarted_status["waiting_external"]["responsible"] == human
+
+    io_open_conns: list[int] = []
+
+    def source_reader():
+        io_open_conns.append(open_conns[0])
+        return {"price": 720, "note": "orig"}
+
+    ai_owner = {"actor_kind": "AI_AGENT", "actor_id": str(uuid.uuid4())}
+    returned = svc2_restarted.return_to_ai(
+        tenant_a,
+        case_id=pending_case_id,
+        work_id=p_work["id"],
+        ai_owner=ai_owner,
+        source_reader=source_reader,
+        ai_proposal={"price": 680, "note": "ai-updated"},
+        now=(now_dt + timedelta(minutes=2)).isoformat(),
+    )
+    assert io_open_conns == [0]
+    assert returned["owner_revision"] == 2
+    assert returned["conflicts"] == ("price",)
+    assert returned["merged"] == {"price": 720, "note": "ai-updated"}
+    assert svc2_restarted.assert_ai_reply_allowed(tenant_a, case_id=pending_case_id, request_owner_revision=2)

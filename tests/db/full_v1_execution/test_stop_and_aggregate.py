@@ -139,3 +139,84 @@ def test_partial_success_missing_evidence_and_notification_obligation_in_pg(
         completed = engine.aggregate_work(conn, tenant_id=tenant_id, work_id=work2_id, now=NOW)
         assert completed["status"] == "COMPLETED"
         assert completed["completion_record"]["evidence_refs"]
+
+
+def test_stop_blocks_worker_dispatch_for_cancelled_while_reconciling_sent_in_pg(
+    app_database_url, tenant_a, case_factory,
+):
+    from datetime import datetime, timedelta, timezone
+
+    from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
+    from services.execution.worker import ExecutionWorker
+    from services.workbench.repository import PostgresWorkbenchRepository
+    from services.workbench.service import WorkbenchService
+
+    case_id = case_factory(tenant_a)
+    employee = {"actor_kind": "EMPLOYEE", "actor_id": str(uuid4())}
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    due = (now_dt + timedelta(hours=2)).isoformat()
+    merchant_text = "平日下午 60 分鐘茶席體驗，每人 680 元，最多 6 人，附中文導覽。"
+
+    submit_calls: list[str] = []
+    connector = OtaDelayedPublicationMock()
+    orig_submit = connector.submit_publication
+
+    def counted_submit(*args, **kwargs):
+        submit_calls.append(args[1])
+        return orig_submit(*args, **kwargs)
+
+    connector.submit_publication = counted_submit  # type: ignore[method-assign]
+    repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url))
+    svc = WorkbenchService(repository=repo, connector=connector)
+
+    work = svc.propose_service_revision(
+        tenant_a, {"tenant_id": tenant_a, "id": case_id}, employee,
+        now=now, due_at=due, merchant_text=merchant_text,
+        fields={
+            "name": "60 分鐘茶席",
+            "content": merchant_text,
+            "price": {"amount_minor_units": "68000", "currency": "TWD", "currency_scale_ref": "twd-v1"},
+            "duration_minutes": 60,
+            "capacity": 6,
+            "available_times": "平日 14:00",
+            "onsite_note": "中文導覽",
+            "channels": ["WEB", "PARTNER"],
+        },
+    )
+    svc.submit_missing_input(tenant_a, work["id"], now=now, asset_waived=True)
+    work, decision, nonce_id = svc.request_decision_with_nonce(tenant_a, work["id"], now=now, expires_at=due)
+    svc.submit_decision(
+        tenant_a, decision["id"], now=now, selected_option_id="approve",
+        if_match_revision=decision["revision"], if_match_payload_hash=decision["payload_hash"],
+        approved_by=employee, verified_actor_ref="emp:stop-1", nonce_id=nonce_id, idempotency_key=str(uuid4()),
+    )
+
+    task_rows = repo.list_tasks_for_work(tenant_a, work["id"])
+    web_task = next(t for t in task_rows if t["kind"] == "ACTION" and t["request_snapshot"]["channel"] == "WEB")
+    partner_task = next(t for t in task_rows if t["kind"] == "ACTION" and t["request_snapshot"]["channel"] == "PARTNER")
+
+    worker = ExecutionWorker(repo.as_execution_storage(), connector)
+    dispatched = worker.dispatch_task(tenant_a, web_task["id"], holder="w1", now=now, aggregate=False)
+    assert dispatched["outcome"] == "PENDING"
+    assert submit_calls == [web_task["business_key"]]
+
+    stopped = svc.stop_work(tenant_a, work["id"], reason="商家暫停尚未送出渠道", now=now)
+    assert stopped["cancelled"] == [partner_task["id"]]
+    assert stopped["reconcile"] == [web_task["id"]]
+    assert stopped["work"]["status"] == "WAITING_EXTERNAL"
+
+    blocked = worker.dispatch_task(tenant_a, partner_task["id"], holder="w1", now=now)
+    assert blocked["outcome"] == "ALREADY_CANCELLED"
+    assert submit_calls == [web_task["business_key"]]
+
+    connector.advance_review(tenant_a, web_task["business_key"], "LIVE_VERIFIED")
+    reconciled = worker.reconcile_task(
+        tenant_a, web_task["id"], holder="w2", now=(now_dt + timedelta(minutes=1)).isoformat(),
+    )
+    assert reconciled["outcome"] == "SUCCEEDED"
+    assert reconciled["work"]["status"] == "PARTIAL"
+    assert reconciled["work"]["partial_summary"]["completed_items"] == ["WEB"]
+    assert reconciled["work"]["partial_summary"]["incomplete_items"][0]["item"] == "PARTNER"
+    assert repo.get_task(tenant_a, partner_task["id"])["status"] == "CANCELLED"
+    assert len(repo.list_evidence_for_work(tenant_a, work["id"])) == 1
