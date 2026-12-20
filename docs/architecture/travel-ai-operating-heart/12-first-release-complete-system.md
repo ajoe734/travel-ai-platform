@@ -300,3 +300,10 @@ AI可改進行前說明、減少重問、調整語言與交接、處理常見服
 本文件的服務對象、範圍、三核心、技術開放、盡量全自動及第一版完整要求，來自本專案對話。頁面配置、流程細節與驗收編排是依此提出的設計，不是使用者已逐項簽核的外部事實。
 
 延續 [原始執行角色規格](../../requirements/execution-role-v1.1.md)、[SA](../../sa/sa-v1.0.md)及[既有SD](../../sd/README.md)對語音、工作責任、客訴、來源、授權、結果查核與通知的語意；舊首輪限縮範圍由本次完整第一版要求補充。保留 [原檔與缺失附件紀錄](../../provenance/README.md)，不重寫歷史完成聲明。
+
+
+## 13. 文字與語音必須共用同一客服系統
+
+Full V1 的文字客服與語音客服採 Unified Conversation Architecture，不是兩套獨立 Agent。兩者共用 canonical Conversation Thread、Case／Work／Execution、身份關聯、Travel tool catalog、knowledge.search、授權、operation receipts 與真人接手控制權；各渠道只保留 provider/session/media/delivery 的差異。Thread 不取代 Case；通話結束不會結束未完成 Work。跨渠道身份必須有驗證證據，不能只靠 phone/email/name 合併。
+
+詳細設計見[第 18 章](18-unified-text-voice-conversation-architecture.md)，工程工作見[UCV-01～12 Tasks](../../collaboration/unified-conversation-implementation-tasks.md)。
