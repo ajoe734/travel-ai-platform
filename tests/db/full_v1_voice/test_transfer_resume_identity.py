@@ -157,7 +157,7 @@ def test_failure_races_new_request(conn, tenant_a, app_database_url, disconnecte
         return voice.request_transfer(worker, **scope, destination_ref="B")
 
     def reject(worker):
-        # 先取得會話鎖，讓回執持有 A 的鎖並等待會話。
+        # 先鎖定案件與會話，讓回執等待案件鎖。
         voice_repository.lock_session_and_case(worker, **scope)
         with pytest.raises(TransferDestinationRejected):
             request(worker)

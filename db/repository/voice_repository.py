@@ -14,13 +14,24 @@ from .rows import row_as_dict
 _SESSION = ["tenant_id", "id", "case_id", "transport", "provider_session_ref", "status", "recording_policy", "recording_status", "case_owner_revision", "created_at", "updated_at"]
 
 
-def lock_session_and_case(conn: psycopg.Connection, *, tenant_id: str, session_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """Lock in the same order for a turn, correction, and transfer result."""
-    session_row = conn.execute(f"SELECT {', '.join(_SESSION)} FROM voice_session WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_id)).fetchone()
-    if session_row is None:
-        return None
-    case_row = conn.execute("SELECT tenant_id,id,demand_revision,owner_revision,current_owner FROM case_record WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, session_row[2])).fetchone()
+def lock_session_and_case(conn: psycopg.Connection, *, tenant_id: str, session_id: str,
+                          shared: bool = False) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """與履約一致，先鎖案件，再鎖通話。唯讀重驗不可升級既有共享鎖。"""
+    lock = "FOR SHARE" if shared else "FOR UPDATE"
+    case_row = conn.execute(
+        f"""SELECT tenant_id,id,demand_revision,owner_revision,current_owner FROM case_record
+            WHERE tenant_id=%s AND id=(SELECT case_id FROM voice_session WHERE tenant_id=%s AND id=%s)
+            {lock}""",
+        (tenant_id, tenant_id, session_id),
+    ).fetchone()
     if case_row is None:
+        return None
+    session_row = conn.execute(
+        f"""SELECT {', '.join(_SESSION)} FROM voice_session
+            WHERE tenant_id=%s AND id=%s AND case_id=%s {lock}""",
+        (tenant_id, session_id, case_row[1]),
+    ).fetchone()
+    if session_row is None:
         return None
     return row_as_dict(_SESSION, session_row), row_as_dict(
         ["tenant_id", "id", "demand_revision", "owner_revision", "current_owner"], case_row,
@@ -119,13 +130,14 @@ def _recording_permitted(policy: Any) -> bool:
     return isinstance(version, str) and bool(version.strip())
 
 
-def latest_turn(conn: psycopg.Connection, *, tenant_id: str, session_id: str) -> dict[str, Any] | None:
+def latest_turn(conn: psycopg.Connection, *, tenant_id: str, session_id: str, shared: bool = False) -> dict[str, Any] | None:
     """在 session 與 case 鎖內取得最新回合，禁止向前搜尋舊同意。"""
+    lock = "FOR SHARE" if shared else "FOR UPDATE"
     columns = ["tenant_id", "id", "session_id", "turn_no", "demand_revision",
                "status", "transcript_ref", "confirmed_fields"]
     row = conn.execute(
         f"""SELECT {', '.join(columns)} FROM voice_turn
-            WHERE tenant_id=%s AND session_id=%s ORDER BY turn_no DESC LIMIT 1 FOR UPDATE""",
+            WHERE tenant_id=%s AND session_id=%s ORDER BY turn_no DESC LIMIT 1 {lock}""",
         (tenant_id, session_id),
     ).fetchone()
     return row_as_dict(columns, row) if row else None
@@ -237,7 +249,7 @@ def _ai_retains_case(session: dict[str, Any], case: dict[str, Any]) -> bool:
 
 
 def _pending_transfer_id(conn: psycopg.Connection, tenant_id: str, session_id: str) -> UUID | None:
-    """呼叫端已鎖會話及案件。只讀未決操作，避免反向等待回執持有的轉接鎖。"""
+    """呼叫端已鎖會話及案件。未決操作由同一案件與會話鎖保護。"""
     rows = conn.execute(
         """SELECT id FROM voice_transfer WHERE tenant_id=%s AND session_id=%s
            AND status IN ('REQUESTED', 'RINGING') LIMIT 2""",
@@ -262,13 +274,22 @@ def create_transfer_from_active(conn: psycopg.Connection, *, tenant_id: str, tra
 
 
 def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id: str, status: str, provider_result_ref: str | None) -> dict[str, Any]:
-    current = conn.execute("SELECT session_id,status,provider_result_ref,id FROM voice_transfer WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, transfer_id)).fetchone()
-    allowed = {"REQUESTED": {"RINGING", "FAILED"}, "RINGING": {"CONNECTED", "FAILED"}, "CONNECTED": set(), "FAILED": set()}
-    if current is None:
+    target = conn.execute(
+        "SELECT session_id FROM voice_transfer WHERE tenant_id=%s AND id=%s", (tenant_id, transfer_id),
+    ).fetchone()
+    if target is None:
         raise RuntimeError("voice transfer not found")
-    locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=current[0])
+    locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=target[0])
     if locked is None:
         raise RuntimeError("transfer session not found")
+    current = conn.execute(
+        """SELECT session_id,status,provider_result_ref,id FROM voice_transfer
+           WHERE tenant_id=%s AND id=%s AND session_id=%s FOR UPDATE""",
+        (tenant_id, transfer_id, target[0]),
+    ).fetchone()
+    if current is None:
+        raise RuntimeError("voice transfer not found")
+    allowed = {"REQUESTED": {"RINGING", "FAILED"}, "RINGING": {"CONNECTED", "FAILED"}, "CONNECTED": set(), "FAILED": set()}
     session, case = locked
     result = {
         "case_id": case["id"], "session_id": session["id"], "status": status,

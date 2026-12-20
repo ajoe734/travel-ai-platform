@@ -155,7 +155,7 @@ class VoiceService:
     def verify_consent(self, conn: Any, *, tenant_id: str, case_id: str, session_id: str,
                        turn_id: str, current_quote_id: str) -> dict[str, Any] | None:
         """執行層在同一交易內提供當前報價。回傳證據，不能替代授權。"""
-        locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
+        locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id, shared=True)
         if not locked or locked[1]["id"] != case_id:
             return None
         session, case = locked
@@ -171,7 +171,7 @@ class VoiceService:
                        or a["business_key"] != f"booking.create:{current_quote_id}"))
                for a in voice_repository.case_actions(conn, tenant_id=tenant_id, case_id=case_id)):
             return None
-        turn = voice_repository.latest_turn(conn, tenant_id=tenant_id, session_id=session_id)
+        turn = voice_repository.latest_turn(conn, tenant_id=tenant_id, session_id=session_id, shared=True)
         if not turn or turn["id"] != turn_id or not isinstance(turn["confirmed_fields"], dict):
             return None
         stored = turn["confirmed_fields"].pop("consent", None)
