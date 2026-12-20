@@ -178,6 +178,13 @@ AI 回覆交錯。
 | V1-AT-033、049 耐久接手／交還與 stale replay | `durable.py::apply_handoff`；`test_inbound_receipt.py::test_handoff_return_and_stale_replay_use_case_revision_and_outbox` | PG case 走 0001 Case、0002 Work、0014 ownership，驗證 TAKEOVER→RETURN 後舊 base revision 無法新增 ownership/outbox。 | scoped command：13 passed、4 skipped，exit 0；四個 DB tests 均因未設 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL` skipped。 | 本機無 disposable PostgreSQL；hosted `db-repository-tests` 必跑 0001–0014，不能列作本機 DB 通過。 |
 | V1-AT-053 無單號客訴與敏感附件 | `case_intake.py::{open_unverified_complaint,ingest_complaint_attachment}`；`test_inbound_receipt.py::test_no_order_complaint_and_attachment_remain_durable_non_marketing` | 先前僅有 unit mock；新版 PG case 直接寫入 `complaint`／`asset` 並驗證 schema 禁止 evidence 升為 AVAILABLE。 | scoped command：13 passed、4 skipped，exit 0；四個 DB tests 均因未設 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL` skipped。 | 本機無 disposable PostgreSQL；hosted `db-repository-tests` 必跑 0001–0014，不能列作本機 DB 通過。 |
 | 文件、引用與靜態內容 | 本文件、`scripts/validate_repository.py`、`git diff --check` | 不適用（內容及 repository 靜態核對）。 | `python3 scripts/validate_repository.py`：exit 0（12 originals、827 links、5 JavaScript）；`git diff --check`：exit 0。 | 不驗證真實渠道、身分提供者、送達或供應商。 |
+
+Hosted PG run `50598231937`（候選 `b6aad875`）已確實重現而非略過三個 SQL 缺陷：
+`append_verified_identity` 對 aggregate 使用 `FOR UPDATE`（PostgreSQL 拒絕），以及無單號客訴的
+`jsonb_build_object` 未定型參數（`IndeterminateDatatype`）。接手／交還 stale replay case 已通過。
+修正版改為先鎖定 Case（首個 identity row 也有序列化鎖），再鎖最新 identity row 取 revision；客訴
+statement 與 requested outcome 明確轉為 `text`／`jsonb`。此修正版仍待下一個 hosted disposable PG run，
+不得把前次 880 passed、3 failed 列為通過。
 | R3 owner CAS／reply lock | `case_repository.py::take_over_ownership`、`durable.py::{apply_handoff,queue_customer_reply}` | `python3 -m compileall -q services/conversations/durable.py db/repository/case_repository.py` exit 0；`python3 scripts/validate_repository.py` passed。 | 本 VM 未有 DB URL；需 hosted PG 併發測試與 OrderTerms/reply outbox 實測。 |
 | R3 對客訂單條件與交還 UNKNOWN | `durable.py::{read_order_terms,resume_after_return,queue_customer_reply}`、`test_durable.py::{test_order_terms_are_loaded_from_matching_accepted_snapshot,test_order_terms_fail_closed_when_order_and_quote_money_differ,test_resume_after_return_requires_durable_unknown_reconciliation}` | 合成 connection 直接呼叫正式 adapter：只接受同 tenant/case/order、同額同幣別同精度的 immutable quote；reply 覆寫呼叫端 `read_terms`；交還只將持久 `execution_task.UNKNOWN` 轉成 reconciliation。 | DB SQL/RLS、CASE lock 和 outbox 的合併證據仍需 hosted disposable PostgreSQL。 |
 

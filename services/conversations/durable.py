@@ -182,16 +182,20 @@ def resume_after_return(conn: Any, *, subject: Subject, case_id: str, resolver: 
 
 def append_verified_identity(conn: Any, *, tenant_id: str, case_id: str, ids: IdentityIds) -> None:
     """Persist a verified link only after the Case/conversation relation exists."""
-    if case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id) is None:
+    # The Case row serializes the empty-link case too; PostgreSQL cannot lock
+    # an aggregate and there is no identity row yet to lock on the first link.
+    if case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id, for_update=True) is None:
         raise ValueError("case not found")
     conn.execute("""INSERT INTO case_conversation (tenant_id,case_id,conversation_id)
                     VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
                  (tenant_id, case_id, ids.conversation_id))
     if not ids.proof_id:
         raise ValueError("verification proof is required")
-    row = conn.execute("SELECT COALESCE(MAX(revision),0) FROM identity_link WHERE tenant_id=%s AND id=%s FOR UPDATE",
+    row = conn.execute("""SELECT revision FROM identity_link WHERE tenant_id=%s AND id=%s
+                          ORDER BY revision DESC LIMIT 1 FOR UPDATE""",
                        (tenant_id, ids.link_id)).fetchone()
-    full_v1.append_identity(conn, _identity_record(tenant_id=tenant_id, ids=ids, revision=int(row[0]) + 1,
+    revision = int(row[0]) + 1 if row is not None else 1
+    full_v1.append_identity(conn, _identity_record(tenant_id=tenant_id, ids=ids, revision=revision,
                                                     status="VERIFIED", proof_id=ids.proof_id), case_id=case_id)
 
 

@@ -40,7 +40,7 @@ def open_unverified_complaint(
     conn.execute(
         """INSERT INTO complaint
            (tenant_id,id,case_id,order_id,status,verification_state,customer_statements,requested_outcome)
-           VALUES (%s,%s,%s,NULL,'OPEN','UNVERIFIED',jsonb_build_array(jsonb_build_object('text',%s)),%s)""",
+           VALUES (%s,%s,%s,NULL,'OPEN','UNVERIFIED',jsonb_build_array(jsonb_build_object('text',%s::text)),%s::jsonb)""",
         (tenant_id, complaint_id, case_id, customer_statement, json.dumps(requested_outcome)),
     )
     outbox_inbox_repository.append_next_outbox_event(
