@@ -144,19 +144,21 @@ def _validate(row):
         raise ValueError("invalid case resolution")
 
 
-def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=()):
+def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
+                 aggregate_context_order_ids=()):
     """Deduplicate rows in a measurement interval and needed payment context.
 
-    A whole-order row inside the interval can only be identified as a replica
-    when its formally allocated payments happen later.  Those allocations are
-    snapshot evidence, rather than measurements for the current interval: use
-    them for reconciliation, then let the caller apply the interval again.
-    Other out-of-interval rows remain isolated so a later unrelated snapshot
-    cannot change an earlier measurement or introduce an irrelevant conflict.
+    An in-interval aggregate admits its verified allocations as reconciliation
+    evidence; an in-interval allocation also admits its whole-order snapshot.
+    Context rows are never measurements until the caller applies the interval
+    after reconciliation.  This preserves an aggregate's explicit
+    refund/snapshot gap on a later payment without admitting an aggregate for
+    an order that has no in-interval formal allocation.
     """
     unique = {}
     local_ids = {}
     reconciliation_order_ids = frozenset(reconciliation_order_ids)
+    aggregate_context_order_ids = frozenset(aggregate_context_order_ids)
     for source in sources:
         if source.status in ("failed", "disconnected"):
             continue  # 不重用失敗來源的舊快照
@@ -168,14 +170,16 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=()):
                 raise ValueError("expected an upper period bound")
             in_interval = not ((start is not None and instant < start)
                               or (end is not None and instant >= end))
-            # Only formally allocated payments are safe reconciliation
-            # context.  An out-of-window aggregate has no place in the
-            # period's measurements and must not be allowed to conflict with
-            # an otherwise unrelated snapshot.
-            reconciliation_context = (
-                isinstance(row, Order)
-                and row.allocation_id is not None
-                and row.verified_order_id in reconciliation_order_ids
+            # Reconciliation context is restricted to a verified order with
+            # an in-interval formal row.  It includes both its allocations
+            # and aggregate snapshots: the latter can carry a refund or
+            # reconciliation gap that must survive when the payment is the
+            # only measured row.  Other out-of-window rows remain isolated.
+            reconciliation_context = isinstance(row, Order) and (
+                (row.allocation_id is not None
+                 and row.verified_order_id in reconciliation_order_ids)
+                or (row.allocation_id is None
+                    and row.verified_order_id in aggregate_context_order_ids)
             )
             if not in_interval and not reconciliation_context:
                 continue
@@ -480,12 +484,22 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
         date_basis = next(iter(explicit_date_bases), kind)
         cutoffs = by_zone[zone]
         if kind == "order":
-            # Identify a whole-order row in the requested measurement range
-            # before measuring it.  Its allocation rows can live after the
-            # range, but are still evidence in this same effective snapshot;
-            # retain only those allocations as reconciliation context.  The
-            # later interval filter means no future payment is measured.
+            # Identify every verified order with a formal row in the requested
+            # measurement range before measuring it.  Its allocations and
+            # whole-order rows can live outside the range, but are evidence in
+            # this same effective snapshot; reconcile first, then apply the
+            # interval filter so no out-of-range payment is measured.
             lower, upper = cutoffs[0], cutoffs[-1]
+            allocation_order_ids = {
+                row.verified_order_id
+                for source in group
+                if source.status not in ("failed", "disconnected")
+                for row in source.rows
+                if isinstance(row, Order)
+                and row.verified_order_id is not None
+                and row.allocation_id is not None
+                and lower <= parse_timestamp(row.at) < upper
+            }
             aggregate_order_ids = {
                 row.verified_order_id
                 for source in group
@@ -497,7 +511,9 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
                 and lower <= parse_timestamp(row.at) < upper
             }
             orders = _unique_rows(group, lower, upper,
-                                  reconciliation_order_ids=aggregate_order_ids)
+                                  reconciliation_order_ids=(allocation_order_ids
+                                                            | aggregate_order_ids),
+                                  aggregate_context_order_ids=allocation_order_ids)
         for results, lower, upper in zip(periods, cutoffs, cutoffs[1:]):
             if kind == "order":
                 rows = [o for o in orders if lower <= parse_timestamp(o.at) < upper]

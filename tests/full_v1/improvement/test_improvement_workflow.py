@@ -512,6 +512,43 @@ def test_early_pms_aggregate_uses_later_payment_snapshot_only_for_reconciliation
                  item["coverage"]["complete"]) for item in broad] == [
                      (None, 0, True), (40, 1, True), (60, 1, True)]
 
+    # A whole-order snapshot can be a replica by amount while still reporting
+    # an unallocated refund or an unresolved reconciliation.  Every narrow
+    # payment-day request must retain that fact after it uses the aggregate as
+    # reconciliation context, just as a broad request does.
+    for gap_field, coverage_key, refund_value in (
+            ("missing_refund_allocation", "missing_refund_allocations", None),
+            ("unreconciled_order_snapshot", "unreconciled_order_snapshots", "amount"),
+    ):
+        flagged_pms = replace(pms, rows=(replace(aggregate, **{gap_field: True}),))
+        for sources in ((platform, flagged_pms), (flagged_pms, platform)):
+            daily = [
+                calculate_periods(
+                    sources, tenant_id="t", store_id="t", case_id="c",
+                    boundaries=(date(2026, 1, day), date(2026, 1, day + 1)),
+                    minimum_sample=1,
+                )[0]
+                for day in (2, 3)
+            ]
+            broad = calculate_periods(
+                sources, tenant_id="t", store_id="t", case_id="c",
+                boundaries=(date(2026, 1, 1), date(2026, 1, 2),
+                            date(2026, 1, 3), date(2026, 1, 4)), minimum_sample=1,
+            )[1:]
+            for narrow_period, broad_period, amount in zip(daily, broad, (40, 60)):
+                for metric_key, expected_value in (
+                    ("refund_adjusted_revenue",
+                     amount if refund_value == "amount" else refund_value),
+                    ("known_cost_contribution", None),
+                ):
+                    narrow = next(item for item in narrow_period if item["metric_key"] == metric_key)
+                    wide = next(item for item in broad_period if item["metric_key"] == metric_key)
+                    assert [(item["numerator"]["value"], item["denominator"]["value"],
+                             item["coverage"]["complete"], item["coverage"][coverage_key])
+                            for item in (narrow, wide)] == [
+                                (expected_value, 1, False, 1),
+                                (expected_value, 1, False, 1)]
+
     # A genuine, unrelated order in the later window remains measurable and
     # does not make the early PMS aggregate reappear.
     with_independent = replace(platform, rows=(*platform.rows, independent))
