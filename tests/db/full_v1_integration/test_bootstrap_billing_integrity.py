@@ -71,14 +71,14 @@ def test_extra_legal_fee_is_rejected_without_repair(sandbox, label, wrong_curren
 
 
 @pytest.mark.parametrize(
-    "label,occurred_at",
+    "label,occurred_at,scale_ref",
     [
-        ("north", "c.effective_at + interval '1 microsecond'"),
-        ("south", "c.effective_at - interval '1 microsecond'"),
+        ("north", "c.effective_at + interval '1 microsecond'", "'iso4217-JPY'"),
+        ("south", "c.effective_at - interval '1 microsecond'", "c.currency_scale_ref"),
     ],
 )
 def test_legacy_entrypoint_misses_fee_mismatch_but_fixed_entry_rejects_without_repair(
-        sandbox, label, occurred_at):
+        sandbox, label, occurred_at, scale_ref):
     """第二筆合法費用覆蓋費用欄位與契約有效時間兩個 check_billing 分支。"""
     env, admin, _ = sandbox
     with psycopg.connect(**admin) as conn:
@@ -87,7 +87,7 @@ def test_legacy_entrypoint_misses_fee_mismatch_but_fixed_entry_rejects_without_r
     x = seed.ids(seed.DEFAULT, label)
     with psycopg.connect(**admin) as conn:
         # 0013 只允許 INSERT；這是在已遷移、既有固定契約下合法新增的第二筆費用。
-        # north 的時間有效但 business_key／用量／金額／證據錯配；south 還另驗
+        # north 的時間有效但 business_key／用量／金額／幣別尺度／證據錯配；south 還另驗
         # c.effective_at <= f.occurred_at 為 false，兩者都不關閉 immutable trigger。
         conn.execute(f"""INSERT INTO business_fee_charge
                          (tenant_id,id,contract_version_id,operation,business_key,request_hash,
@@ -95,7 +95,7 @@ def test_legacy_entrypoint_misses_fee_mismatch_but_fixed_entry_rejects_without_r
                           currency_scale_ref,occurred_at,evidence)
                          SELECT c.tenant_id,%s,c.id,'ENTERPRISE_USAGE_FEE','unexpected:fee',
                                 repeat('f',64),'MESSAGE',2,'message',4,c.currency,
-                                c.currency_scale_ref,{occurred_at},'{{"ref":"unexpected"}}'
+                                {scale_ref},{occurred_at},'{{"ref":"unexpected"}}'
                          FROM billing_contract_version c
                          WHERE c.tenant_id=%s AND c.id=%s""",
                      (str(uuid4()), x["store"], x["contract"]))

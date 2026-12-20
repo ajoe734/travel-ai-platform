@@ -128,7 +128,7 @@ PG 專項沿用 CI 的 ENG02_ADMIN_DATABASE_URL，僅供本機可拋棄叢集的
 `launch_legacy` 則由 Git 物件 `7d29de506ec12c889b8089111b6e73a299f00a60:scripts/run_full_v1.py`
 直接編譯執行修正前正式入口，沒有 reset、checkout 或改寫活躍工作樹。測試先以舊入口初始化，接著在
 0013 已遷移的既有固定契約下合法 `INSERT` 第二筆同幣別費用，未更新、刪除或停用不可變觸發器：北店
-TWD 的第二筆有效時間合法但業務鍵、用量、金額與證據錯配；南店 JPY 的第二筆另令
+TWD 的第二筆有效時間合法但業務鍵、用量、金額、幣別尺度與證據錯配；南店 JPY 的第二筆另令
 `occurred_at < effective_at`。兩種反例的舊入口均錯誤退出 0；修正版須顯示「計費費用不符」並退出 1。
 另保留完整異幣契約／費用反例，以驗證「計費契約不符」分支。每次失敗前後都比對
 `billing_contract_version`、`business_fee_charge` 的完整列及 `xmin`，確認入口不補寫或修復。
