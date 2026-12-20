@@ -89,7 +89,7 @@ def ticket():
     (assert_j05, "J-05", stay, {"complete": True}),
     (assert_j06, "J-06", ride, {"dispatched": True}),
     (assert_j07, "J-07", activity, {"kind": "reschedule"}),
-    (assert_j08, "J-08", ticket, {"kind": "issue", "operation": "I2"}),
+    (partial(assert_j08, contact_authorized=True), "J-08", ticket, {"kind": "issue", "operation": "I2"}),
 ])
 def test_first_rejection(check, journey, fixture, changes):
     rows = fixture()
@@ -247,12 +247,12 @@ def without_ticket(unknown):
 def delivered(usage=None, result="PENDING"):
     issued = dict(order="O", seller="售方", issuer="發行方", operation="I", ticket="T",
                   plan="單次", until="2027-01-31", issuance="ISSUED")
-    target = dict(**issued, recipient="新地址", channel="電郵")
+    target = dict(**issued, recipient="林旅客", contact="contact-new", channel="電郵")
     send = dict(**target, credential="QR", verification="V2", attempt="D2", key="N")
-    view = dict(**issued, delivery="已送達", receipt="D")
+    view = dict(**target, delivery="已送達", receipt="D")
     rows = ticket() + [
         row("retrieve", **issued, credential="QR"),
-        row("change_contact", order="O", recipient="新地址"),
+        row("change_contact", order="O", recipient="林旅客", contact="contact-new"),
         row("verify_contact", **target, verification="V2", allowed=True),
         row("redeliver", **send),
         row("delivery_view", **send, status="補送中", complete=False),
@@ -277,15 +277,19 @@ def delivered(usage=None, result="PENDING"):
     ]
 
 
-@pytest.mark.parametrize("rows", [without_ticket(True), without_ticket(False), delivered()])
-def test_ticket(rows):
-    check_trace(assert_j08, "J-08", rows)
+@pytest.mark.parametrize("rows", [without_ticket(True), without_ticket(False)])
+def test_ticket_not_issued(rows):
+    check_trace(partial(assert_j08, contact_authorized=None), "J-08", rows)
+
+
+def test_ticket_delivered():
+    check_trace(partial(assert_j08, contact_authorized=True), "J-08", delivered())
 
 
 @pytest.mark.parametrize("rows", [delivered("PARTIAL"), delivered("USED"), delivered("UNUSED"),
                                   delivered("UNUSED", "REFUNDED")])
 def test_cancellation(rows):
-    check_trace(partial(assert_j08, cancel=True), "J-08", rows)
+    check_trace(partial(assert_j08, contact_authorized=True, cancel=True), "J-08", rows)
 
 
 @pytest.mark.parametrize("check,journey,rows,kind,change", [
@@ -309,18 +313,18 @@ def test_cancellation(rows):
     (assert_j07, "J-07", rescheduled(), "reschedule", dict(offer="舊報價")),
     (assert_j07, "J-07", rescheduled(), "linked", dict(ticket="W1")),
     (assert_j07, "J-07", rescheduled(), "activity_view", dict(complete=True)),
-    (assert_j08, "J-08", without_ticket(True), "reconcile", dict(kind="issue")),
-    (assert_j08, "J-08", without_ticket(True), "reconcile", dict(operation="新操作")),
-    (assert_j08, "J-08", delivered(), "retrieve", dict(ticket="別票")),
-    (assert_j08, "J-08", delivered(), "verify_contact", dict(allowed=False)),
-    (assert_j08, "J-08", delivered(), "redeliver", dict(recipient="同名他人")),
-    (assert_j08, "J-08", delivered(), "redeliver", dict(credential="新憑證")),
-    (assert_j08, "J-08", delivered(), "delivery_view", dict(complete=True)),
-    (partial(assert_j08, cancel=True), "J-08", delivered("UNUSED"), "refund",
+    (partial(assert_j08, contact_authorized=None), "J-08", without_ticket(True), "reconcile", dict(kind="issue")),
+    (partial(assert_j08, contact_authorized=None), "J-08", without_ticket(True), "reconcile", dict(operation="新操作")),
+    (partial(assert_j08, contact_authorized=True), "J-08", delivered(), "retrieve", dict(ticket="別票")),
+    (partial(assert_j08, contact_authorized=True), "J-08", delivered(), "verify_contact", dict(allowed=False)),
+    (partial(assert_j08, contact_authorized=True), "J-08", delivered(), "redeliver", dict(recipient="同名他人")),
+    (partial(assert_j08, contact_authorized=True), "J-08", delivered(), "redeliver", dict(credential="新憑證")),
+    (partial(assert_j08, contact_authorized=True), "J-08", delivered(), "delivery_view", dict(complete=True)),
+    (partial(assert_j08, contact_authorized=True, cancel=True), "J-08", delivered("UNUSED"), "refund",
      dict(payment="別筆付款")),
-    (partial(assert_j08, cancel=True), "J-08", delivered("UNUSED"), "refund",
+    (partial(assert_j08, contact_authorized=True, cancel=True), "J-08", delivered("UNUSED"), "refund",
      dict(route="抵用額度")),
-    (partial(assert_j08, cancel=True), "J-08", delivered("UNUSED"), "refund_result",
+    (partial(assert_j08, contact_authorized=True, cancel=True), "J-08", delivered("UNUSED"), "refund_result",
      dict(key="別筆退款")),
 ])
 def test_reject_wrong_transition(check, journey, rows, kind, change):
@@ -334,14 +338,15 @@ def test_delivery_failure_cannot_repeat_sale(action):
     rows = delivered()
     i = next(i for i, event in enumerate(rows) if event["kind"] == "retrieve")
     with pytest.raises(AssertionError, match=rf"^J-08 #{i + 1} "):
-        assert_j08(rows[:i] + [row(action, order="O", key="新鍵")] + rows[i:])
+        assert_j08(rows[:i] + [row(action, order="O", key="新鍵")] + rows[i:],
+                   contact_authorized=True)
 
 
 def test_pending_refund_cannot_close():
     rows = delivered("UNUSED")
     rows[-1].update(complete=True, refund="已退款")
     with pytest.raises(AssertionError, match=rf"^J-08 #{len(rows)} "):
-        assert_j08(rows, cancel=True)
+        assert_j08(rows, contact_authorized=True, cancel=True)
 
 
 @pytest.mark.parametrize("position", ["重覆回覆後", "通知失敗後"])
