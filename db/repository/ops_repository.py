@@ -1,4 +1,4 @@
-"""Read-only, tenant-scoped operational trace and alert projections for ENG-09.
+"""Tenant-scoped operational projections and TX1 quota checks for ENG-09.
 
 Callers must use :func:`db.repository.db.tenant_transaction`; the queries do
 not set a tenant themselves.  That keeps the application role/RLS boundary
@@ -106,6 +106,21 @@ def _valid_notification(tenant: str, snapshot: dict, digest: str, result: dict) 
         return False
 
 
+# 正式售後的 task.operation 是 aftercare.refund，收款方操作仍是 refund。
+# 僅在同一補救動作、根任務、工作與業務鍵均吻合時跨操作關聯。
+_REFUND_BINDING = """
+    r.tenant_id=t.tenant_id AND r.business_key=t.business_key AND (
+        (r.operation=t.operation)
+        OR (t.operation='aftercare.refund' AND r.operation='refund'
+            AND r.id=r.remedy_action_id AND r.id=t.id AND EXISTS (
+                SELECT FROM remedy_action a
+                WHERE (a.tenant_id,a.id,a.root_task_id,a.work_id,a.business_key)=
+                      (t.tenant_id,r.id,t.id,t.work_id,t.business_key)
+                  AND a.action_type='REFUND'
+            ))
+    )"""
+
+
 def affected_operations(
     conn: psycopg.Connection, *, tenant_id: str, source_account: str, environment: str,
     operation: str | None = None, source_revision: str | None = None,
@@ -143,6 +158,26 @@ def affected_operations(
               )"""
     elif channel is not None:
         raise ValueError("僅發布來源支援渠道")
+    elif source_kind == "approved_manifest":
+        # 未派送的工作可能沒有完成證據。只採認原工作授權指向的批准清單。
+        if source_revision is not None:
+            raise ValueError("批准版本不能當作來源修訂")
+        binding = """
+            SELECT NULL::text FROM tenant s
+            WHERE s.id=t.tenant_id AND s.environment=%(environment)s
+              AND t.request_snapshot->>'account'=%(account)s
+              AND t.request_snapshot->>'operation'=t.operation
+              AND t.request_snapshot->'resource_ref'=jsonb_build_object('tenant_id',t.tenant_id,'id',t.work_id)
+              AND EXISTS (
+                  SELECT FROM work w JOIN execution_authorization x
+                    ON (x.tenant_id,x.work_id)=(w.tenant_id,w.id)
+                    AND w.authority_context->'execution_authorization_id'=
+                        jsonb_build_object('tenant_id',x.tenant_id,'id',x.id)
+                  JOIN approval_record p ON p.tenant_id=x.tenant_id
+                    AND x.approval_refs @> jsonb_build_array(jsonb_build_object('tenant_id',p.tenant_id,'id',p.id))
+                  CROSS JOIN LATERAL jsonb_array_elements(p.scope_manifest) item
+                  WHERE (w.tenant_id,w.id)=(t.tenant_id,t.work_id) AND item=t.request_snapshot
+              )"""
     elif source_kind == "notification":
         if source_revision is not None:
             raise ValueError("通知訂單版本無法判定來源修訂")
@@ -196,10 +231,9 @@ def affected_operations(
                     AND o.id::text=t.request_snapshot->>'transaction_id'
               )"""
     elif source_kind == "refund":
-        binding = """
+        binding = f"""
             SELECT r.state FROM refund r
-            WHERE r.tenant_id=t.tenant_id AND r.operation=t.operation
-              AND r.business_key=t.business_key AND r.connector_account_id=%(account)s::uuid
+            WHERE {_REFUND_BINDING} AND r.connector_account_id=%(account)s::uuid
               AND r.environment=%(environment)s
               AND (%(revision)s::text IS NULL OR r.source_revision=%(revision)s)"""
     elif source_kind == "completion_evidence":
@@ -236,3 +270,57 @@ def affected_operations(
         return [row_as_dict(columns, row) for *row, snapshot, digest, original in result
                 if _valid_notification(tenant_id, snapshot, digest, original)]
     return _rows(columns, result)
+
+
+def operation_health(conn, *, tenant_id, account_id, environment, operation):
+    """先選最新觀察再比版本，避免新版失效時退回舊的成功證據。"""
+    result = conn.execute("""
+        SELECT contract_version, api_product_version, checked_at, support,
+               authorization_state, merchant_consent, operational_availability,
+               production_enabled, btrim(evidence_ref) <> ''
+        FROM capability_evidence
+        WHERE tenant_id=%s AND account_id=%s AND environment=%s AND operation=%s
+          AND checked_at <= statement_timestamp()
+        ORDER BY checked_at DESC LIMIT 2
+    """, (tenant_id, account_id, environment, operation))
+    rows = _rows(["contract", "api", "checked_at", "support", "authorization",
+                  "consent", "availability", "production_enabled", "verified"], result)
+    if not rows or (len(rows) > 1 and rows[0]["checked_at"] == rows[1]["checked_at"]):
+        return None
+    return rows[0]
+
+
+def operation_window(conn, *, tenant_id, bucket, window, limit):
+    """在 worker TX1 序列化同一配額，等鎖後才讀取其他程序已提交的用量。"""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (bucket,))
+    now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    row = conn.execute("""
+        SELECT occurred_at FROM work_event
+        WHERE tenant_id=%s AND event_type='ops.operation_reserved'
+          AND payload->>'bucket'=%s AND occurred_at>%s
+        ORDER BY occurred_at DESC LIMIT 1 OFFSET %s
+    """, (tenant_id, bucket, now - window, limit - 1)).fetchone()
+    return now, row[0] + window if row else None
+
+
+def recovery_backlog(conn, *, tenant_id):
+    """商家維運用的責任清單，無法歸到來源的工作也保留。"""
+    result = conn.execute(f"""
+        SELECT t.tenant_id,t.work_id,t.id,t.operation,t.status,t.deadline,t.next_run_at,
+               t.lease_until,s.state,s.due_at,r.state,coalesce(n.status,m.state)
+        FROM execution_task t
+        LEFT JOIN operation_schedule s ON (s.tenant_id,s.work_id,s.task_id)=(t.tenant_id,t.work_id,t.id)
+        LEFT JOIN refund r ON {_REFUND_BINDING}
+        LEFT JOIN remedy_action a ON (a.tenant_id,a.id,a.root_task_id,a.work_id,a.business_key)=
+            (t.tenant_id,t.id,t.id,t.work_id,t.business_key) AND t.operation LIKE 'aftercare.%%'
+        LEFT JOIN remedy_notification m ON (m.tenant_id,m.remedy_action_id)=(a.tenant_id,a.id)
+            AND m.business_key='result:' || a.id::text
+        LEFT JOIN notification_condition n ON (n.tenant_id,n.work_id,n.business_key)=
+            (t.tenant_id,t.work_id,t.business_key) AND t.operation=%s
+        WHERE t.tenant_id=%s AND t.kind='ACTION'
+          AND (t.status NOT IN ('DONE','FAILED','CANCELLED') OR m.state IN ('PENDING','FAILED')
+               OR n.status IN ('QUEUED','ACCEPTED','UNKNOWN','FAILED'))
+        ORDER BY t.deadline,t.id
+    """, (NOTIFICATION_OPERATION, tenant_id))
+    return _rows(["tenant_id", "work_id", "task_id", "operation", "status", "deadline",
+                  "next_run_at", "lease_until", "schedule", "due_at", "refund", "notification"], result)

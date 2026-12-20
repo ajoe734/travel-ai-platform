@@ -248,3 +248,44 @@ with db.tenant_transaction(conn, tenant_id):
 | 唯讀、最近觀察與輸出 | 沿用任務及最後嘗試投影，查詢不經會鎖列的服務入口 | PostgreSQL 唯讀交易重查，逐欄核對輸出、UNKNOWN 與 PENDING，模擬派送總數保持一次 |
 
 程式與測試版本 `31788c48d6a6ace6a3f6835cfb61e95009d6a70e` 實跑 `python -m pytest tests/db/full_v1_recovery/ -q -rs --tb=short`，退出 0，50 通過、0 失敗、0 略過、9 項既有棄用警告。包含新增 3 例、原影響查詢 3 例及 DEV-6、DEV-7 備份還原。文件補記後執行 `python3 scripts/validate_repository.py` 與 `git diff --check`，均退出 0。最終候選 SHA、Codex2 獨審及同版 CI 由本卡交接與 PR 追蹤。未執行真實渠道派送、正式資料庫操作或母卡整體復原實測。
+
+## FV1-RECOVERY 母卡接續流程
+
+基線為 `dc960f8817a817c2a5da1198e57d000ce4f946ed`，包含 FV1-AFTERCARE。沿用 ENG-09、正式 migration 及上方隔離演練，不改原始附件。
+
+### 事故處理
+
+1. 在已選據點的 `StoreSession.command` 中，以管理者或營運人員呼叫 [incident_report](../../services/ops/recovery.py)。用 `source_kind` 指定 `approved_manifest`（工作授權與原批准逐項相符，使用據點環境 TEST／SANDBOX／PRODUCTION）、`refund`、`notification`、`channel_publication` 或 `completion_evidence`（使用各來源環境，模擬為 MOCK）。發布須帶渠道。優先看 `matched_source`、期限、租約、排程、最後觀察、退款及通知狀態。未匹配的積壓仍保留，不能據此推定未送出。另查 `operational_alerts` 的 inbox 例外及 outbox 筆數與最早時間。不要將原始追蹤、事件、業務鍵或路由寫入日誌。
+2. 以 [operation_status](../../services/ops/recovery.py) 核對每項讀寫、轉接能力。帳號與環境取自連接器，能力取自 SDK 與最新資料庫觀察。相同時間的衝突證據、過期、撤權、停用及不相容均停止該操作。取得新證據後重新判斷。唯讀帳號保留查詢，寫入需回原系統處理並查證結果。即時通話、音訊訊息及轉接須各有自身證據。
+3. 既有 ExecutionWorker 的發布路徑可使用下例。政策由部署端提供，例中數字僅為測試值。查核和派送分別限流。TX1 在同一租戶、帳號、環境與能力的交易鎖內計算滑動窗口，成功取得配額才一併提交 WorkEvent、嘗試與租約。拒絕會回滾，保留原任務。供應商指定的冷卻截止時間以帶時區的 `retry_after` 傳入，取其與配額釋放時間較晚者。排程器應於 `retry_at` 後重新判定。配額紀錄可跨程序保留，外部冷卻設定須由部署端保留。
+4. 復原連線時，對已送出工作用原識別先查來源。待審維持等待，未知繼續查核。未送出項目重新驗證來源、批准與版本。訂位用原 FulfillmentService，售後用 Aftercare.reconcile，通知用 delivery.review 與經驗證回執，正式渠道排程用 publication.worker。禁止將這些任務交給僅實作發布的 ExecutionWorker。退款成功後仍列出待送達或失敗的結果通知。
+5. 支援人員只可用已核准的一次性票呼叫 `inspect_connection`，結果限渠道及最後檢查時間。由既有 [支援授權](../../services/organization/support.py) 及資料庫函式核對登入、操作人、據點、目標、期限與撤回，按批准 ID 追蹤 AUTHORIZE、ENTER、INSPECT、EXIT。
+
+```python
+from datetime import timedelta
+from services.ops.recovery import OperationPolicy, RecoveryWorker
+
+scope = tenant_id, account_id, "TEST", "publication.update"
+worker = RecoveryWorker(connection_factory, actor_id=actor_id, connector=connector, policies={
+    (*scope, "DISPATCH"): OperationPolicy("publication.update", timedelta(hours=1), 1, timedelta(minutes=5)),
+    (*scope, "RECONCILE"): OperationPolicy("publication.read", timedelta(hours=1), 10, timedelta(minutes=5)),
+})
+result = worker.dispatch_task(tenant_id, task_id, holder="ops", now=now)
+```
+
+### 母卡驗收與演練實測
+
+程式與測試版本 `bf3e7891935a6edf84b05060e5a97e50c7f314cc`。[PostgreSQL 16 工作](https://github.com/ajoe734/travel-ai-platform/actions/runs/50609489024/job/156162358453) 執行 `pytest tests/db -v`，退出 0，977 通過、473 警告、無略過。[非 DB 工作](https://github.com/ajoe734/travel-ai-platform/actions/runs/50609489024/job/156162358673) 執行 `python3 -m pytest tests --ignore=tests/db -v`，退出 0，3111 通過、1358 警告。遷移、回滾與重建通過。後續只補本節，最終候選以 PR head 與同版 CI 為準。
+
+| 驗收與觸發情境 | 原始碼及基線差異 | 實測結果與證據 | 限制 |
+| --- | --- | --- | --- |
+| 031、032、057、059 改版、限流、唯讀 | 基線 ExecutionWorker 檢查綁定，未套用本卡的逐操作窗口。RecoveryWorker 在 record_attempt 前核對最新能力 | [worker 測試](../../tests/db/full_v1_recovery/test_ops_worker.py) 版本不合保留 NEW，恢復後派送一次，重建 worker 後第二筆受限，停寫仍能查核一次。[健康測試](../../tests/full_v1/ops/test_health.py) 驗證期限及四類拒絕 | 新增入口，無舊版同名入口。配額由使用此入口的發布 worker 共同遵守。未變更其他服務的派送入口，未實測真實電話、轉接或渠道授權 |
+| 044、積壓定位與支援 | 原有支援票及稽核保留。ops_repository 增加原批准清單關聯、售後與通知積壓，incident_report 不輸出快照、地址與原鍵 | 同一 worker 測試逐筆識別兩項發布、排除錯帳號與異租戶。錯店、重入被拒，合法票留下四項稽核。另見 [組織撤回測試](../../tests/db/full_v1_organization/test_lifecycle.py) | 只驗服務與資料庫，未操作瀏覽器 |
+| 028、032、055 售後退款逾時 | 基線 affected_operations 只比對相同 operation。Aftercare._claim 產生 aftercare.refund，refund_repository 寫 refund。新增 _REFUND_BINDING 以正式補救關聯匹配 | [售後還原測試](../../tests/db/full_v1_recovery/test_aftercare_restore.py) 原鍵還原、查核兩次只呼叫一次 lookup，保留額 60 轉已退 60，待通知仍可見 | [96302cc](https://github.com/ajoe734/travel-ai-platform/actions/runs/50608762115/job/156160092820) 與 [b19589d](https://github.com/ajoe734/travel-ai-platform/actions/runs/50609024817/job/156160898472) 各 1 失敗，退出 1。兩輪均在建立 case 時被 fv1_store_guard 拒絕，未重現舊查詢。改用 setup_store 註冊 REHEARSAL_ACTOR 後通過。舊版差異僅據原碼核對 |
+| 028、045、055 重啟、還原與重播 | 沿用 [演練入口](../../scripts/full_v1_recovery.py)，增加還原後積壓、來源與跨店核對 | [完整演練](../../tests/db/full_v1_recovery/test_restore_rehearsal.py) 及 [正式通知](../../tests/db/full_v1_recovery/test_delivery_service_restore.py)、[正式發布](../../tests/db/full_v1_recovery/test_publication_worker_restore.py) 同版通過 | 外部供應商與回執為合成，未執行正式交易、上線或生產 RPO／RTO 驗證 |
+
+在既有 hosted 隔離 PostgreSQL 工作中可用 `pytest tests/db/full_v1_recovery -v -s` 重跑專項。使用一次性維護庫連線設定 `ENG02_ADMIN_DATABASE_URL`，由 fixture 建立隨機雙庫、標記與應用角色，遷移後製造逾時與待審資料。來源程序結束後以 pg_dump 備份、pg_restore 還原至空庫，先比對原操作鍵與租戶，再查合成來源，重播兩次並清除雙庫。以上指令僅供隔離環境。
+
+- 四領域演練來源 PID 7423、查核 PID 7421，12 步皆通過，步驟耗時合計 1191.591 ms。備份 93.091 ms、還原 269.601 ms、首次查核 137.839 ms。追蹤表合計 A 店 46 筆、B 店 12 筆，還原逐表相同。查核後 A 店 59 筆，嘗試 4 → 8、觀察 4 → 8、證據 0 → 3、工作事件 4 → 6，B 店保持 12 筆。
+- 訂位與通知由 UNKNOWN 到 DONE，退款到 SUCCEEDED，發布到 LIVE。另各一筆待審退款及發布維持 PENDING。六筆原操作各寫一次，重啟及重播新增外部寫入 0 次。
+- 獨立正式服務演練的備份／還原耗時分別為售後 263.084／297.468 ms、通知 88.355／271.553 ms、發布 95.589／278.827 ms。售後合成收款方只見 submit、lookup；通知一次派送、一筆送達證據。各演練獨立計時，不能加總為服務停機時間。
