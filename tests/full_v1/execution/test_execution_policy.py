@@ -732,3 +732,62 @@ def test_other_task_reconciliation_token_rejected_even_without_expected_token():
     assert not ver.valid
     assert "RECONCILIATION_TOKEN_MISMATCH" in ver.reasons
     assert "OPERATION_CORRELATION_MISMATCH" in ver.reasons
+
+
+def test_extract_task_correlation_context_anchors_dispatch_started_token_before_polluted_first_response():
+    """c3601e6e 回歸：dispatch_started 先錨定任務 token，後續錯配初次回應不得改綁或占用兄弟 token。"""
+    events = [
+        {
+            "event_type": "execution.dispatch_started",
+            "payload": {
+                "task_id": "t-web",
+                "business_key": "pub:web",
+                "reconciliation_token": "tok-web",
+            },
+        },
+        {
+            "event_type": "execution.waiting_external",
+            "payload": {
+                "task_id": "t-web",
+                "external_reference": "ref-web",
+                "reconciliation_token": "tok-partner",
+                "waiting_on": "POISONED_WAIT",
+            },
+        },
+        {
+            "event_type": "execution.result_unknown",
+            "payload": {
+                "task_id": "t-web",
+                "reconciliation_token": "tok-partner",
+                "waiting_on": "RESPONSE_LOST",
+            },
+        },
+        {
+            "event_type": "execution.dispatch_started",
+            "payload": {
+                "task_id": "t-partner",
+                "business_key": "pub:partner",
+                "reconciliation_token": "tok-partner",
+            },
+        },
+        {
+            "event_type": "execution.waiting_external",
+            "payload": {
+                "task_id": "t-partner",
+                "external_reference": "ref-partner",
+                "reconciliation_token": "tok-partner",
+                "waiting_on": "WAITING_CHANNEL_REVIEW",
+            },
+        },
+    ]
+
+    web_ctx = policy.extract_task_correlation_context(target_task_id="t-web", events=events)
+    assert web_ctx["reconciliation_token"] == "tok-web"
+    assert web_ctx["external_reference"] is None
+    assert "tok-partner" in web_ctx["other_task_reconciliation_tokens"]
+
+    partner_ctx = policy.extract_task_correlation_context(target_task_id="t-partner", events=events)
+    assert partner_ctx["reconciliation_token"] == "tok-partner"
+    assert partner_ctx["external_reference"] == "ref-partner"
+    assert "tok-partner" not in partner_ctx["other_task_reconciliation_tokens"]
+    assert "tok-web" in partner_ctx["other_task_reconciliation_tokens"]

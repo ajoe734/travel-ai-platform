@@ -705,12 +705,13 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
         self.assertIsNone(r_bad_lst["evidence"])
         self.assertEqual(repo.list_evidence_for_work(TENANT, work["id"]), [])
 
-        # Valid inbound listing_id in observed_payload (external_ref=None) completes cleanly
+        # Valid inbound listing_id in observed_payload (external_ref=None) with bound reconciliation_token completes cleanly
         r_ok = svc.process_inbound_event(
             tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
             source_event_id="evt-valid-payload-id", producer="ota", outcome="CONFIRMED",
             connector_account_id="mock-ota-account", environment="SANDBOX",
-            external_ref=None, source_revision="1", observed_sales_state="LIVE_VERIFIED",
+            external_ref=None, reconciliation_token=connector._token(TENANT, action["business_key"]),
+            source_revision="1", observed_sales_state="LIVE_VERIFIED",
             observed_payload={"listing_id": "ota-real-1"}, channel="WEB",
             source_sequence=2, now="2026-12-17T01:03:00Z",
         )
@@ -1394,6 +1395,191 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
         )
         self.assertTrue(in_ok["applied"])
         self.assertEqual(in_ok["task"]["status"], "DONE")
+
+    def test_initial_dispatch_mismatched_reconciliation_token_isolated_both_orders_and_restart_recovers(self) -> None:
+        """c3601e6e 回歸：首次 dispatch 回傳錯配 token 不得成為錨點或占用兄弟 token，重啟後可唯讀恢復。"""
+        import dataclasses
+
+        def _wrap_replace_token(connector: Any, bad_token: str):
+            original = connector.submit_publication
+
+            def wrapped(*args, **kwargs):
+                return dataclasses.replace(original(*args, **kwargs), reconciliation_token=bad_token)
+
+            return original, wrapped
+
+        def _attempt_counts(repo: Any, task_id: str) -> tuple[int, int]:
+            attempts = repo._attempts[(TENANT, task_id)]
+            return (
+                len([a for a in attempts if a["attempt_kind"] == "DISPATCH"]),
+                len([a for a in attempts if a["attempt_kind"] == "RECONCILE"]),
+            )
+
+        # 1) & 2) WEB first with Pending (simulate_response_lost=False) and Unknown (True) mismatch, then PARTNER normal
+        for simulate_lost, expected_web_status in ((False, "VERIFYING"), (True, "UNKNOWN")):
+            with self.subTest(order="WEB_FIRST", simulate_response_lost=simulate_lost):
+                repo, connector, _svc, work = _setup_approved_work(("WEB", "PARTNER"))
+                by_ch = {
+                    t["request_snapshot"]["channel"]: t
+                    for t in repo.list_tasks_for_work(TENANT, work["id"])
+                    if t["kind"] == "ACTION"
+                }
+                web, partner = by_ch["WEB"], by_ch["PARTNER"]
+                web_tok = connector._token(TENANT, web["business_key"])
+                partner_tok = connector._token(TENANT, partner["business_key"])
+                worker = ExecutionWorker(repo.as_execution_storage(), connector)
+
+                orig_submit, wrapped_submit = _wrap_replace_token(connector, partner_tok)
+                connector.submit_publication = wrapped_submit  # type: ignore[method-assign]
+                r_web = worker.dispatch_task(
+                    TENANT, web["id"], holder="w", now=NOW, simulate_response_lost=simulate_lost
+                )
+                connector.submit_publication = orig_submit  # type: ignore[method-assign]
+
+                self.assertEqual(r_web["task"]["status"], expected_web_status)
+                events = repo.list_work_events(TENANT, work["id"])
+                ds = [e for e in events if e["event_type"] == "execution.dispatch_started" and e["payload"]["task_id"] == web["id"]]
+                self.assertEqual(len(ds), 1)
+                self.assertEqual(ds[0]["payload"]["reconciliation_token"], web_tok)
+                inc = [e for e in events if e["event_type"] == "execution.verification_incomplete" and e["payload"]["task_id"] == web["id"]]
+                self.assertEqual(len(inc), 1)
+                self.assertNotIn("reconciliation_token", inc[0]["payload"])
+                self.assertNotIn("external_reference", inc[0]["payload"])
+                self.assertEqual(inc[0]["payload"]["rejected_reconciliation_token"], partner_tok)
+                self.assertIn("RECONCILIATION_TOKEN_MISMATCH", inc[0]["payload"]["verification_reasons"])
+                if simulate_lost:
+                    self.assertEqual(inc[0]["payload"]["reason_code"], "RESPONSE_LOST")
+                w_obs = repo._attempts[(TENANT, web["id"])][0]["observations"]
+                self.assertEqual(len(w_obs), 1)
+                self.assertIsNone(w_obs[0]["external_ref"])
+                if simulate_lost:
+                    self.assertEqual(w_obs[0]["transport_result"], "CONNECTION_RESET")
+
+                with repo.as_execution_storage().short_tx(TENANT) as conn:
+                    w_ctx = repo.as_execution_storage().get_reconciliation_context(
+                        conn, tenant_id=TENANT, work_id=work["id"], task_id=web["id"]
+                    )
+                self.assertEqual(w_ctx["reconciliation_token"], web_tok)
+                self.assertIsNone(w_ctx.get("external_reference"))
+
+                # Normal sibling PARTNER dispatch must NOT be poisoned or mis-isolated
+                r_partner = worker.dispatch_task(TENANT, partner["id"], holder="w", now=NOW)
+                self.assertEqual(r_partner["task"]["status"], "WAITING")
+                with repo.as_execution_storage().short_tx(TENANT) as conn:
+                    p_ctx = repo.as_execution_storage().get_reconciliation_context(
+                        conn, tenant_id=TENANT, work_id=work["id"], task_id=partner["id"]
+                    )
+                self.assertEqual(p_ctx["reconciliation_token"], partner_tok)
+                self.assertEqual(
+                    p_ctx["external_reference"],
+                    connector._backend[(TENANT, partner["business_key"])].external_reference,
+                )
+                self.assertNotIn(partner_tok, p_ctx["other_task_reconciliation_tokens"])
+
+                connector.advance_review(TENANT, web["business_key"], "LIVE_VERIFIED")
+                connector.advance_review(TENANT, partner["business_key"], "LIVE_VERIFIED")
+                restarted = ExecutionWorker(repo.as_execution_storage(), connector)
+                rw_done = restarted.reconcile_task(TENANT, web["id"], holder="w-r", now="2026-12-17T01:05:00Z")
+                rp_done = restarted.reconcile_task(TENANT, partner["id"], holder="w-r", now="2026-12-17T01:05:00Z")
+                self.assertEqual(rw_done["task"]["status"], "DONE")
+                self.assertEqual(rp_done["task"]["status"], "DONE")
+                self.assertEqual(repo.get_work(TENANT, work["id"])["status"], "COMPLETED")
+                self.assertEqual(_attempt_counts(repo, web["id"])[0], 1)
+                self.assertEqual(_attempt_counts(repo, partner["id"])[0], 1)
+
+        # 3) PARTNER first normal -> WAITING, then WEB second with Pending/Unknown mismatch
+        for simulate_lost, expected_web_status in ((False, "VERIFYING"), (True, "UNKNOWN")):
+            with self.subTest(order="PARTNER_FIRST", simulate_response_lost=simulate_lost):
+                repo, connector, _svc, work = _setup_approved_work(("WEB", "PARTNER"))
+                by_ch = {
+                    t["request_snapshot"]["channel"]: t
+                    for t in repo.list_tasks_for_work(TENANT, work["id"])
+                    if t["kind"] == "ACTION"
+                }
+                web, partner = by_ch["WEB"], by_ch["PARTNER"]
+                partner_tok = connector._token(TENANT, partner["business_key"])
+                worker = ExecutionWorker(repo.as_execution_storage(), connector)
+
+                r_partner = worker.dispatch_task(TENANT, partner["id"], holder="w", now=NOW)
+                self.assertEqual(r_partner["task"]["status"], "WAITING")
+                orig_submit, wrapped_submit = _wrap_replace_token(connector, partner_tok)
+                connector.submit_publication = wrapped_submit  # type: ignore[method-assign]
+                r_web = worker.dispatch_task(
+                    TENANT, web["id"], holder="w", now=NOW, simulate_response_lost=simulate_lost
+                )
+                connector.submit_publication = orig_submit  # type: ignore[method-assign]
+                self.assertEqual(r_web["task"]["status"], expected_web_status)
+                self.assertEqual(repo.get_task(TENANT, partner["id"])["status"], "WAITING")
+
+                connector.advance_review(TENANT, web["business_key"], "LIVE_VERIFIED")
+                connector.advance_review(TENANT, partner["business_key"], "LIVE_VERIFIED")
+                restarted = ExecutionWorker(repo.as_execution_storage(), connector)
+                rw_done = restarted.reconcile_task(TENANT, web["id"], holder="w-r", now="2026-12-17T01:05:00Z")
+                rp_done = restarted.reconcile_task(TENANT, partner["id"], holder="w-r", now="2026-12-17T01:05:00Z")
+                self.assertEqual(rw_done["task"]["status"], "DONE")
+                self.assertEqual(rp_done["task"]["status"], "DONE")
+                self.assertEqual(repo.get_work(TENANT, work["id"])["status"], "COMPLETED")
+                self.assertEqual(_attempt_counts(repo, web["id"])[0], 1)
+                self.assertEqual(_attempt_counts(repo, partner["id"])[0], 1)
+
+        # 4) Positive controls: unmodified Pending and Unknown
+        for simulate_lost, expected_web_status in ((False, "WAITING"), (True, "UNKNOWN")):
+            with self.subTest(control=True, simulate_response_lost=simulate_lost):
+                repo, connector, _svc, work = _setup_approved_work(("WEB", "PARTNER"))
+                by_ch = {
+                    t["request_snapshot"]["channel"]: t
+                    for t in repo.list_tasks_for_work(TENANT, work["id"])
+                    if t["kind"] == "ACTION"
+                }
+                web, partner = by_ch["WEB"], by_ch["PARTNER"]
+                worker = ExecutionWorker(repo.as_execution_storage(), connector)
+                self.assertEqual(
+                    worker.dispatch_task(TENANT, web["id"], holder="w", now=NOW, simulate_response_lost=simulate_lost)["task"]["status"],
+                    expected_web_status,
+                )
+                self.assertEqual(
+                    worker.dispatch_task(TENANT, partner["id"], holder="w", now=NOW)["task"]["status"],
+                    "WAITING",
+                )
+                connector.advance_review(TENANT, web["business_key"], "LIVE_VERIFIED")
+                connector.advance_review(TENANT, partner["business_key"], "LIVE_VERIFIED")
+                restarted = ExecutionWorker(repo.as_execution_storage(), connector)
+                self.assertEqual(
+                    restarted.reconcile_task(TENANT, web["id"], holder="w-r", now="2026-12-17T01:05:00Z")["task"]["status"],
+                    "DONE",
+                )
+                self.assertEqual(
+                    restarted.reconcile_task(TENANT, partner["id"], holder="w-r", now="2026-12-17T01:05:00Z")["task"]["status"],
+                    "DONE",
+                )
+                self.assertEqual(repo.get_work(TENANT, work["id"])["status"], "COMPLETED")
+                self.assertEqual(_attempt_counts(repo, web["id"])[0], 1)
+                self.assertEqual(_attempt_counts(repo, partner["id"])[0], 1)
+
+        # 5) Legacy pre-fix polluted event without dispatch_started.reconciliation_token
+        l_repo, l_conn, _l_svc, l_work = _setup_approved_work(("WEB", "PARTNER"))
+        l_by_ch = {
+            t["request_snapshot"]["channel"]: t
+            for t in l_repo.list_tasks_for_work(TENANT, l_work["id"])
+            if t["kind"] == "ACTION"
+        }
+        l_web, l_partner = l_by_ch["WEB"], l_by_ch["PARTNER"]
+        l_partner_tok = l_conn._token(TENANT, l_partner["business_key"])
+        l_worker = ExecutionWorker(l_repo.as_execution_storage(), l_conn)
+        l_worker.dispatch_task(TENANT, l_web["id"], holder="w", now=NOW)
+        # Mutate stored events to simulate pre-fix DB state where dispatch_started lacked token
+        # and waiting_external mistakenly persisted partner's token.
+        with l_repo._lock:
+            for ev in l_repo._work_events[(TENANT, l_work["id"])]:
+                if ev["event_type"] == "execution.dispatch_started" and ev["payload"]["task_id"] == l_web["id"]:
+                    ev["payload"].pop("reconciliation_token", None)
+                if ev["event_type"] == "execution.waiting_external" and ev["payload"]["task_id"] == l_web["id"]:
+                    ev["payload"]["reconciliation_token"] = l_partner_tok
+        l_conn.advance_review(TENANT, l_web["business_key"], "LIVE_VERIFIED")
+        l_restarted = ExecutionWorker(l_repo.as_execution_storage(), l_conn)
+        l_done = l_restarted.reconcile_task(TENANT, l_web["id"], holder="w-r", now="2026-12-17T01:05:00Z")
+        self.assertEqual(l_done["task"]["status"], "DONE")
+        self.assertEqual(_attempt_counts(l_repo, l_web["id"])[0], 1)
 
 
 if __name__ == "__main__":

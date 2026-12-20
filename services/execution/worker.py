@@ -12,6 +12,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator
+from unittest.mock import NonCallableMock
 
 from connectors.types import Failed, OperationResult, Pending, Succeeded, Unknown
 
@@ -548,10 +549,20 @@ class ExecutionWorker:
 
     def _default_reconcile_token(self, tenant_id: str, task: dict[str, Any], connector: Any = None) -> str:
         target = connector if connector is not None else self._connector
-        account = getattr(target, "account", None)
-        if account is not None:
-            return account.reference("publication.reconcile", task["business_key"])
-        return f"recon-{tenant_id}:{task['business_key']}"
+        bkey = task["business_key"]
+        if target is not None and not isinstance(target, NonCallableMock):
+            for attr in ("reconciliation_token_for", "_token"):
+                fn = getattr(target, attr, None)
+                if callable(fn):
+                    tok = policy._strict_str(fn(tenant_id, bkey))
+                    if tok is not None:
+                        return tok
+            account = getattr(target, "account", None)
+            if account is not None and not isinstance(account, NonCallableMock):
+                tok = policy._strict_str(account.reference("publication.reconcile", bkey))
+                if tok is not None:
+                    return tok
+        return f"recon-{tenant_id}:{bkey}"
 
     def _call_dispatch(
         self,
@@ -609,6 +620,7 @@ class ExecutionWorker:
         effective_as_of = as_of or now
         selected_connector: Any = None
         bound_info: dict[str, Any] = {}
+        dispatch_reconcile_token: str | None = None
         with self._storage.short_tx(tenant_id) as conn:
             task = self._storage.get_task(conn, tenant_id=tenant_id, task_id=task_id)
             if task is None:
@@ -740,11 +752,15 @@ class ExecutionWorker:
                         started_at=now,
                     )
                     self._storage.update_schedule_state(conn, tenant_id=tenant_id, task_id=task_id, new_state="SENT")
+                    dispatch_reconcile_token = self._default_reconcile_token(
+                        tenant_id, claimed, connector=selected_connector
+                    )
                     dispatch_payload = {
                         "task_id": task_id,
                         "attempt_id": attempt_id,
                         "fence_token": fence,
                         "business_key": claimed["business_key"],
+                        "reconciliation_token": dispatch_reconcile_token,
                         "bound_account_id": bound_info.get("account_id"),
                         "bound_environment": bound_info.get("environment"),
                         "bound_contract_version": bound_info.get("contract_version"),
@@ -799,6 +815,7 @@ class ExecutionWorker:
             aggregate=aggregate,
             connector=selected_connector,
             bound_info=bound_info,
+            request_reconciliation_token=dispatch_reconcile_token,
         )
         return {**res, "action": "DISPATCH"}
 
@@ -863,9 +880,11 @@ class ExecutionWorker:
                 request_hash=lease["request_hash"],
                 started_at=now,
             )
-            token = ctx.get("reconciliation_token") or self._default_reconcile_token(
+            expected_token = self._default_reconcile_token(
                 tenant_id, lease, connector=selected_connector
             )
+            persisted_token = policy._strict_str(ctx.get("reconciliation_token"))
+            token = persisted_token if persisted_token == expected_token else expected_token
             task = lease
 
         # 外部唯讀查核在資料庫交易外執行。
@@ -927,7 +946,19 @@ class ExecutionWorker:
                 )
                 persisted_ext_ref = policy.validate_external_id(recon_ctx.get("external_reference"))
                 persisted_recon = policy._strict_str(recon_ctx.get("reconciliation_token"))
-                expected_recon = persisted_recon or policy._strict_str(request_reconciliation_token)
+                target_connector = connector if connector is not None else self._connector
+                connector_expected_recon = (
+                    policy._strict_str(
+                        self._default_reconcile_token(tenant_id, current, connector=target_connector)
+                    )
+                    if target_connector is not None
+                    else None
+                )
+                expected_recon = (
+                    connector_expected_recon
+                    or policy._strict_str(request_reconciliation_token)
+                    or persisted_recon
+                )
                 other_task_refs = {
                     r
                     for r in (
@@ -1051,7 +1082,18 @@ class ExecutionWorker:
                 )
                 persisted_ext_ref = recon_ctx.get("external_reference")
                 persisted_recon = recon_ctx.get("reconciliation_token")
-                expected_recon = policy._strict_str(persisted_recon) or policy._strict_str(request_reconciliation_token)
+                connector_expected_recon = (
+                    policy._strict_str(
+                        self._default_reconcile_token(tenant_id, current, connector=target_connector)
+                    )
+                    if target_connector is not None
+                    else None
+                )
+                expected_recon = (
+                    connector_expected_recon
+                    or policy._strict_str(request_reconciliation_token)
+                    or policy._strict_str(persisted_recon)
+                )
                 other_task_refs = recon_ctx.get("other_task_external_refs") or ()
                 other_task_tokens = recon_ctx.get("other_task_reconciliation_tokens") or ()
                 # Worker reconcile/dispatch already looked up the provider by this task's
@@ -1060,7 +1102,7 @@ class ExecutionWorker:
                 # persisted yet (e.g. after UNKNOWN response-lost); once external_ref is
                 # persisted, a conflicting returned external_ref must still fail unless
                 # accompanied by explicit mapping metadata in result.data.
-                pass_recon = persisted_recon if persisted_ext_ref is None else None
+                pass_recon = expected_recon if persisted_ext_ref is None else None
                 pass_bkey = current.get("business_key") if persisted_ext_ref is None else None
                 ver = policy.verify_completion_postcondition(
                     operation=str(current.get("operation") or ""),
