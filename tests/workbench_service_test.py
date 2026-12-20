@@ -20,8 +20,8 @@ from services.workbench.errors import (
     WorkNotFoundError,
     WorkPhaseMismatchError,
 )
-from services.workbench.repository import WorkbenchRepository
 from services.workbench.service import WorkbenchService
+from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
 
 TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 OTHER_TENANT = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -50,7 +50,7 @@ def _valid_fields(**overrides) -> dict:
 
 
 def _new_service() -> WorkbenchService:
-    return WorkbenchService(repository=WorkbenchRepository())
+    return WorkbenchService(repository=InMemoryWorkbenchRepository())
 
 
 def _propose_and_approve(service: WorkbenchService, channels=("WEB", "PARTNER")) -> tuple[dict, dict]:
@@ -162,39 +162,41 @@ class PendingNeverShownAsSuccess(unittest.TestCase):
     def test_channel_stays_pending_through_async_submission_not_live(self) -> None:
         service = _new_service()
         work, _ = _propose_and_approve(service)
-        work = service.advance_execution(TENANT, work["id"], now="2026-11-27T01:11:00Z")
+        work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
         status = service.get_work_status(TENANT, work["id"])
         self.assertEqual(status["status"], "WAITING_EXTERNAL")
         self.assertEqual(status["channels"], {"WEB": "pending", "PARTNER": "pending"})
         self.assertNotIn("live", status["channels"].values())
         # a second reconcile tick without any external review event must still not claim success
-        work = service.advance_execution(TENANT, work["id"], now="2026-11-27T01:12:00Z")
+        work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:12:00Z")
         status = service.get_work_status(TENANT, work["id"])
         self.assertEqual(status["channels"], {"WEB": "pending", "PARTNER": "pending"})
 
     def test_only_a_real_terminal_readback_turns_a_channel_live(self) -> None:
         service = _new_service()
         work, _ = _propose_and_approve(service, channels=("WEB",))
-        service.advance_execution(TENANT, work["id"], now="2026-11-27T01:11:00Z")  # dispatch -> WAITING
+        service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")  # dispatch -> WAITING
         status = service.get_work_status(TENANT, work["id"])
         self.assertEqual(status["channels"]["WEB"], "pending")
 
         service.simulate_channel_review_result(TENANT, work["id"], "WEB", "LIVE_VERIFIED")
-        work = service.advance_execution(TENANT, work["id"], now="2026-11-27T01:13:00Z")  # reconcile -> DONE
+        work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")  # reconcile -> DONE
         status = service.get_work_status(TENANT, work["id"])
         self.assertEqual(status["channels"]["WEB"], "live")
         self.assertEqual(status["status"], "COMPLETED")
         self.assertTrue(status["completion_record"]["evidence_refs"])
+        self.assertTrue(status["completion_evidence"])
+        self.assertTrue(any(atts for atts in status["attempts"].values()))
 
 
 class RefreshResumesWork(unittest.TestCase):
     """backlog ENG-06: 刷新可恢復工作."""
 
     def test_a_fresh_service_bound_to_the_same_store_reads_identical_state(self) -> None:
-        shared_repo = WorkbenchRepository()
+        shared_repo = InMemoryWorkbenchRepository()
         service = WorkbenchService(repository=shared_repo)
         work, _ = _propose_and_approve(service)
-        service.advance_execution(TENANT, work["id"], now="2026-11-27T01:11:00Z")
+        service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
 
         # "refresh" == a brand new request-scoped service object re-reading the
         # same durable store; no client timer or localStorage snapshot is
@@ -204,9 +206,10 @@ class RefreshResumesWork(unittest.TestCase):
         after = reloaded.get_work_status(TENANT, work["id"])
         self.assertEqual(before, after)
         self.assertEqual(after["status"], "WAITING_EXTERNAL")
+        self.assertTrue(any(atts for atts in after["attempts"].values()))
 
     def test_home_view_after_refresh_still_shows_the_decision_card_pending(self) -> None:
-        shared_repo = WorkbenchRepository()
+        shared_repo = InMemoryWorkbenchRepository()
         service = WorkbenchService(repository=shared_repo)
         fields = _valid_fields()
         work = service.propose_service_revision(
@@ -260,11 +263,11 @@ class PartialResultsAreHonest(unittest.TestCase):
     def test_one_channel_rejected_yields_partial_not_completed(self) -> None:
         service = _new_service()
         work, _ = _propose_and_approve(service, channels=("WEB", "PARTNER"))
-        service.advance_execution(TENANT, work["id"], now="2026-11-27T01:11:00Z")  # dispatch both
+        service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")  # dispatch both
 
         service.simulate_channel_review_result(TENANT, work["id"], "WEB", "LIVE_VERIFIED")
         service.simulate_channel_review_result(TENANT, work["id"], "PARTNER", "REJECTED")
-        work = service.advance_execution(TENANT, work["id"], now="2026-11-27T01:13:00Z")
+        work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")
 
         self.assertEqual(work["status"], "PARTIAL")
         status = service.get_work_status(TENANT, work["id"])
@@ -287,18 +290,15 @@ class NormalFlowNeedsNoPerStepExecuteButton(unittest.TestCase):
         self.assertEqual(work["status"], "RUNNING")
         self.assertEqual(decision["status"], "APPROVED")
 
-        # advance_execution is the only thing left to call, and it is a
-        # worker tick (not keyed to a channel) called an arbitrary number of
-        # times until the work reaches a terminal state -- a merchant never
-        # calls a distinct "execute WEB" / "execute PARTNER" action.
-        service.advance_execution(TENANT, work["id"], now="2026-11-27T01:11:00Z")  # dispatch both channels
+        # run_worker_tick delegates to the unified ExecutionWorker path.
+        service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")  # dispatch both channels
         for channel in ("WEB", "PARTNER"):
             service.simulate_channel_review_result(TENANT, work["id"], channel, "LIVE_VERIFIED")
         ticks = 0
         while service.get_work_status(TENANT, work["id"])["status"] not in ("COMPLETED", "PARTIAL", "FAILED"):
-            service.advance_execution(TENANT, work["id"], now="2026-11-27T01:2%d:00Z" % ticks)
+            service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:2%d:00Z" % ticks)
             ticks += 1
-            self.assertLess(ticks, 10, "advance_execution should converge within a handful of ticks")
+            self.assertLess(ticks, 10, "run_worker_tick should converge within a handful of ticks")
         self.assertEqual(service.get_work_status(TENANT, work["id"])["status"], "COMPLETED")
 
 
@@ -366,9 +366,9 @@ class StoredEntitiesMatchDomainSchemas(unittest.TestCase):
     def test_completed_work_and_tasks_revalidate_against_domain_schemas(self) -> None:
         service = _new_service()
         work, _ = _propose_and_approve(service, channels=("WEB",))
-        service.advance_execution(TENANT, work["id"], now="2026-11-27T01:11:00Z")
+        service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
         service.simulate_channel_review_result(TENANT, work["id"], "WEB", "LIVE_VERIFIED")
-        work = service.advance_execution(TENANT, work["id"], now="2026-11-27T01:13:00Z")
+        work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")
 
         schema_validation.validate_work(work)
         for task in service._repo.list_tasks_for_work(TENANT, work["id"]):
@@ -410,7 +410,7 @@ class TenantAndApprovalTimingGuards(unittest.TestCase):
 
 class ExecutionPhaseGuards(unittest.TestCase):
     """R1 review finding F2 (Antigravity, candidate d3aa041010e6):
-    advance_execution must reject Work phases it cannot tick (instead of an
+    run_worker_tick must reject Work phases it cannot tick (instead of an
     uncaught StopIteration) and must never rewrite a terminal Work's
     completion evidence/revision on a repeated tick."""
 
@@ -421,7 +421,7 @@ class ExecutionPhaseGuards(unittest.TestCase):
             merchant_text=MERCHANT_TEXT, fields=_valid_fields(),
         )
         with self.assertRaises(WorkPhaseMismatchError):
-            service.advance_execution(TENANT, work["id"], now="2026-11-27T01:05:00Z")
+            service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:05:00Z")
 
     def test_ticking_a_waiting_decision_work_is_rejected_not_a_crash(self) -> None:
         service = _new_service()
@@ -432,7 +432,7 @@ class ExecutionPhaseGuards(unittest.TestCase):
         service.submit_missing_input(TENANT, work["id"], now="2026-11-27T01:05:00Z", asset_ref="a1", rights_confirmed=True)
         service.request_decision(TENANT, work["id"], now="2026-11-27T01:06:00Z", expires_at="2026-11-28T01:06:00Z")
         with self.assertRaises(WorkPhaseMismatchError):
-            service.advance_execution(TENANT, work["id"], now="2026-11-27T01:07:00Z")
+            service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:07:00Z")
 
     def test_ticking_a_cancelled_work_is_rejected(self) -> None:
         service = _new_service()
@@ -447,23 +447,39 @@ class ExecutionPhaseGuards(unittest.TestCase):
             if_match_revision=decision["revision"], if_match_payload_hash=decision["payload_hash"],
         )
         with self.assertRaises(WorkPhaseMismatchError):
-            service.advance_execution(TENANT, work["id"], now="2026-11-27T01:11:00Z")
+            service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
 
     def test_ticking_a_completed_work_again_does_not_rewrite_its_completion_evidence(self) -> None:
         service = _new_service()
         work, _ = _propose_and_approve(service, channels=("WEB",))
-        service.advance_execution(TENANT, work["id"], now="2026-11-27T01:11:00Z")
+        service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
         service.simulate_channel_review_result(TENANT, work["id"], "WEB", "LIVE_VERIFIED")
-        work = service.advance_execution(TENANT, work["id"], now="2026-11-27T01:13:00Z")
+        work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")
         self.assertEqual(work["status"], "COMPLETED")
         first_completed_at = work["completion_record"]["completed_at"]
         first_revision = work["revision"]
 
         with self.assertRaises(WorkPhaseMismatchError):
-            service.advance_execution(TENANT, work["id"], now="2026-11-27T01:30:00Z")
+            service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:30:00Z")
         unchanged = service.get_work_status(TENANT, work["id"])
         self.assertEqual(unchanged["completion_record"]["completed_at"], first_completed_at)
         self.assertEqual(service._repo.get_work(TENANT, work["id"])["revision"], first_revision)
+
+    def test_legacy_advance_execution_removed_and_external_io_outside_tx(self) -> None:
+        repo = InMemoryWorkbenchRepository()
+        tx_states_during_io: list[int] = []
+        service = WorkbenchService(repository=repo)
+        orig_submit = service._connector.submit_publication
+
+        def spy_submit(*args, **kwargs):
+            tx_states_during_io.append(repo.active_tx_count)
+            return orig_submit(*args, **kwargs)
+
+        service._connector.submit_publication = spy_submit  # type: ignore[method-assign]
+        self.assertFalse(hasattr(service, "advance_execution"))
+        work, _ = _propose_and_approve(service, channels=("WEB",))
+        service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
+        self.assertEqual(tx_states_during_io, [0])
 
 
 class RightsConfirmationIsPerAsset(unittest.TestCase):
@@ -503,6 +519,28 @@ class RightsConfirmationIsPerAsset(unittest.TestCase):
         )
         with self.assertRaises(InvalidServiceRevisionFieldError):
             service.submit_missing_input(TENANT, work["id"], now="2026-11-27T01:05:00Z", asset_ref="asset-a", asset_waived=True)
+
+
+class ExplicitRepositoryRequirement(unittest.TestCase):
+    """FV1-EXECUTION: 禁止 __getattr__ 相容入口與測試脈絡隱性記憶體建構。"""
+
+    def test_workbench_service_rejects_missing_or_none_repository_even_in_tests(self) -> None:
+        with self.assertRaises(TypeError):
+            WorkbenchService()  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            WorkbenchService(None)
+        with self.assertRaises(TypeError):
+            WorkbenchService(repository=None)
+
+    def test_workbench_repository_module_exposes_no_getattr_or_inmemory_alias(self) -> None:
+        import services.workbench.repository as wb_repo
+        import services.workbench.service as wb_svc
+
+        self.assertFalse(hasattr(wb_repo, "__getattr__"))
+        self.assertFalse(hasattr(wb_repo, "WorkbenchRepository"))
+        with self.assertRaises(AttributeError):
+            getattr(wb_repo, "WorkbenchRepository")
+        self.assertFalse(hasattr(wb_svc, "_called_from_tests"))
 
 
 if __name__ == "__main__":

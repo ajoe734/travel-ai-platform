@@ -11,9 +11,10 @@ silently overwriting what a different client retry believed it was creating
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
-import psycopg
+if TYPE_CHECKING:
+    import psycopg
 
 from .errors import IdempotencyConflict, VersionConflict
 from .rows import row_as_dict
@@ -43,7 +44,13 @@ def create_execution_task(
     postcondition: dict[str, Any],
     parent_task_id: str | None = None,
     deadline: str | None = None,
+    owner_revision: int = 0,
+    status: str = "NEW",
+    next_run_at: str | None = None,
 ) -> dict[str, Any]:
+    allowed_initial = ("NEW", "VALIDATING", "READY", "EXECUTING") if kind == "GROUP" else ("NEW", "VALIDATING", "READY")
+    if status not in allowed_initial:
+        raise ValueError(f"invalid initial status {status!r} for kind={kind!r}")
     existing = conn.execute(
         """
         SELECT tenant_id, id, work_id, kind, parent_task_id, operation, business_key,
@@ -69,8 +76,8 @@ def create_execution_task(
         INSERT INTO execution_task
             (tenant_id, id, work_id, kind, parent_task_id, operation, business_key,
              request_hash, request_snapshot, status, revision, owner_revision,
-             postcondition_version, postcondition, deadline)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'NEW', 1, 0, %s, %s, %s)
+             postcondition_version, postcondition, deadline, next_run_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s)
         RETURNING tenant_id, id, work_id, kind, parent_task_id, operation, business_key,
                   request_hash, request_snapshot, status, revision, owner_revision,
                   postcondition_version, postcondition, authorization_use_id, manifest_item_id,
@@ -82,9 +89,9 @@ def create_execution_task(
             # uuid.UUID (for example notification order_id/work_id).  JSONB
             # persists the canonical wire representation, never driver
             # objects.
-            request_hash, json.dumps(request_snapshot, default=str), postcondition_version,
-            json.dumps(postcondition, default=str),
-            deadline,
+            request_hash, json.dumps(request_snapshot, default=str), status, owner_revision,
+            postcondition_version, json.dumps(postcondition, default=str),
+            deadline, next_run_at,
         ),
     ).fetchone()
     return row_as_dict(_COLUMNS, row)
@@ -359,3 +366,245 @@ def append_observation(
         """,
         (tenant_id, attempt_id, sequence, observed_at, transport_result, external_ref, evidence_ref, outcome),
     )
+
+
+def cancel_unsent_task(
+    conn: psycopg.Connection, *, tenant_id: str, task_id: str,
+) -> dict[str, Any] | None:
+    """停止：只取消尚未送出的任務，單一條件式寫入與派送競爭同一列。
+
+    `status` 已離開 NEW/VALIDATING/READY（含 EXECUTING）或持有租約時回傳 None；
+    呼叫端不得因此重送或改標失敗，只能改走查核。
+    """
+    row = conn.execute(
+        f"""
+        UPDATE execution_task
+        SET status = 'CANCELLED', revision = revision + 1, next_run_at = NULL
+        WHERE tenant_id = %s AND id = %s
+          AND status IN ('NEW', 'VALIDATING', 'READY')
+          AND lease_holder IS NULL
+        RETURNING {", ".join(_LEASE_COLUMNS)}
+        """,
+        (tenant_id, task_id),
+    ).fetchone()
+    return row_as_dict(_LEASE_COLUMNS, row) if row is not None else None
+
+
+def claim_unsent_task_for_dispatch(
+    conn: psycopg.Connection,
+    *,
+    tenant_id: str,
+    task_id: str,
+    holder: str,
+    now: str,
+    lease_until: str,
+    expected_owner_revision: int | None = None,
+    as_of: str | None = None,
+) -> dict[str, Any] | None:
+    """Atomically transition a still-unsent ACTION task (NEW/VALIDATING/READY)
+    to EXECUTING and acquire a monotonic lease fence token.
+
+    Enforces ``next_run_at <= effective_as_of`` and, when an ``operation_schedule``
+    row exists, requires ``state = 'SCHEDULED'``, ``due_at <= effective_as_of``,
+    and the bound ``source_version`` to still be the latest confirmed ACTIVE
+    version in the same SQL statement.
+    """
+    effective_as_of = as_of or now
+    row = conn.execute(
+        f"""
+        UPDATE execution_task
+        SET status = 'EXECUTING', revision = revision + 1,
+            lease_holder = %s,
+            lease_fence_token = COALESCE(lease_fence_token, 0) + 1,
+            lease_until = %s
+        WHERE tenant_id = %s AND id = %s
+          AND status IN ('NEW', 'VALIDATING', 'READY')
+          AND (lease_until IS NULL OR lease_until <= %s)
+          AND (%s::int IS NULL OR owner_revision = %s)
+          AND (next_run_at IS NULL OR next_run_at <= %s)
+          AND NOT EXISTS (
+              SELECT 1
+              FROM operation_schedule s
+              JOIN source_version v
+                ON (s.tenant_id, s.source_version_id, s.source_version_revision)
+                 = (v.tenant_id, v.id, v.revision)
+              WHERE s.tenant_id = execution_task.tenant_id
+                AND s.task_id = execution_task.id
+                AND (
+                    s.state <> 'SCHEDULED'
+                    OR s.due_at > %s
+                    OR v.usage <> 'ACTIVE'
+                    OR NOT v.confirmed
+                    OR (v.valid_until IS NOT NULL AND v.valid_until <= %s)
+                    OR v.observed_at > %s
+                    OR EXISTS (
+                        SELECT 1 FROM source_version n
+                        WHERE n.tenant_id = v.tenant_id
+                          AND n.id = v.id
+                          AND n.revision > v.revision
+                    )
+                )
+          )
+        RETURNING {", ".join(_LEASE_COLUMNS)}
+        """,
+        (
+            holder, lease_until, tenant_id, task_id, now,
+            expected_owner_revision, expected_owner_revision,
+            effective_as_of,
+            effective_as_of, effective_as_of, effective_as_of,
+        ),
+    ).fetchone()
+    return row_as_dict(_LEASE_COLUMNS, row) if row is not None else None
+
+
+def list_dispatchable_tasks(
+    conn: psycopg.Connection, *, tenant_id: str, now: str, work_id: str | None = None
+) -> list[dict[str, Any]]:
+    if work_id is not None:
+        rows = conn.execute(
+            f"""
+            SELECT {", ".join(_LEASE_COLUMNS)}
+            FROM execution_task
+            WHERE tenant_id = %s AND work_id = %s AND kind = 'ACTION'
+              AND status IN ('NEW', 'VALIDATING', 'READY')
+              AND (next_run_at IS NULL OR next_run_at <= %s)
+              AND (lease_until IS NULL OR lease_until <= %s)
+            ORDER BY created_at, id
+            """,
+            (tenant_id, work_id, now, now),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""
+            SELECT {", ".join(_LEASE_COLUMNS)}
+            FROM execution_task
+            WHERE tenant_id = %s AND kind = 'ACTION'
+              AND status IN ('NEW', 'VALIDATING', 'READY')
+              AND (next_run_at IS NULL OR next_run_at <= %s)
+              AND (lease_until IS NULL OR lease_until <= %s)
+            ORDER BY created_at, id
+            """,
+            (tenant_id, now, now),
+        ).fetchall()
+    return [row_as_dict(_LEASE_COLUMNS, row) for row in rows]
+
+
+_ATTEMPT_COLUMNS = [
+    "tenant_id", "id", "task_id", "attempt_no", "attempt_kind",
+    "fence_token", "request_hash", "request_ref", "started_at", "created_at",
+]
+
+_OBSERVATION_COLUMNS = [
+    "tenant_id", "attempt_id", "sequence", "observed_at", "transport_result",
+    "external_ref", "evidence_ref", "outcome", "created_at",
+]
+
+
+def list_attempts_for_task(
+    conn: psycopg.Connection, *, tenant_id: str, task_id: str
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        f"""
+        SELECT {", ".join(_ATTEMPT_COLUMNS)}
+        FROM execution_attempt
+        WHERE tenant_id = %s AND task_id = %s
+        ORDER BY attempt_no ASC
+        """,
+        (tenant_id, task_id),
+    ).fetchall()
+    return [row_as_dict(_ATTEMPT_COLUMNS, row) for row in rows]
+
+
+def list_observations_for_attempt(
+    conn: psycopg.Connection, *, tenant_id: str, attempt_id: str
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        f"""
+        SELECT {", ".join(_OBSERVATION_COLUMNS)}
+        FROM execution_attempt_observation
+        WHERE tenant_id = %s AND attempt_id = %s
+        ORDER BY sequence ASC
+        """,
+        (tenant_id, attempt_id),
+    ).fetchall()
+    return [row_as_dict(_OBSERVATION_COLUMNS, row) for row in rows]
+
+
+def get_last_applied_event_sequence(
+    conn: psycopg.Connection, *, tenant_id: str, work_id: str, task_id: str
+) -> int | None:
+    row = conn.execute(
+        """
+        SELECT MAX((payload->>'source_sequence')::bigint)
+        FROM work_event
+        WHERE tenant_id = %s AND work_id = %s
+          AND event_type = 'execution.inbound_event_applied'
+          AND payload->>'task_id' = %s
+          AND payload ? 'source_sequence'
+          AND payload->>'source_sequence' IS NOT NULL
+        """,
+        (tenant_id, work_id, task_id),
+    ).fetchone()
+    return row[0] if row is not None else None
+
+
+def list_trusted_external_refs_for_work(
+    conn: psycopg.Connection, *, tenant_id: str, work_id: str
+) -> dict[str, list[str]]:
+    """Return persisted external_refs from trusted DISPATCH/RECONCILE observations per task.
+
+    Excludes ``VERIFY`` attempts (inbound events), any attempt linked to
+    ``execution.verification_incomplete``, and unverified ``RECONCILE`` PENDING
+    observations without a matching ``execution.waiting_external`` event so rejected
+    or untrusted clues can never establish a task's correlation anchor.
+    """
+    rows = conn.execute(
+        """
+        SELECT a.task_id::text, o.external_ref
+        FROM execution_task t
+        JOIN execution_attempt a
+          ON a.tenant_id = t.tenant_id AND a.task_id = t.id
+        JOIN execution_attempt_observation o
+          ON o.tenant_id = a.tenant_id AND o.attempt_id = a.id
+        WHERE t.tenant_id = %s AND t.work_id = %s
+          AND o.external_ref IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1
+              FROM work_event we
+              WHERE we.tenant_id = t.tenant_id
+                AND we.work_id = t.work_id
+                AND we.event_type = 'execution.verification_incomplete'
+                AND we.payload->>'attempt_id' = a.id::text
+          )
+          AND (
+              (
+                  a.attempt_kind = 'DISPATCH'
+                  AND (o.outcome = 'PENDING' OR (o.outcome = 'SUCCEEDED' AND o.evidence_ref IS NOT NULL))
+              )
+              OR (
+                  a.attempt_kind = 'RECONCILE'
+                  AND (
+                      (o.outcome = 'SUCCEEDED' AND o.evidence_ref IS NOT NULL)
+                      OR (
+                          o.outcome = 'PENDING'
+                          AND EXISTS (
+                              SELECT 1
+                              FROM work_event we
+                              WHERE we.tenant_id = t.tenant_id
+                                AND we.work_id = t.work_id
+                                AND we.event_type = 'execution.waiting_external'
+                                AND we.payload->>'attempt_id' = a.id::text
+                          )
+                      )
+                  )
+              )
+          )
+        ORDER BY a.attempt_no ASC, o.sequence ASC
+        """,
+        (tenant_id, work_id),
+    ).fetchall()
+    out: dict[str, list[str]] = {}
+    for task_id, ext_ref in rows:
+        if ext_ref:
+            out.setdefault(str(task_id), []).append(str(ext_ref))
+    return out

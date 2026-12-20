@@ -60,3 +60,8 @@ class VersionConflictError(WorkbenchError):
 class AuthorizationStaleError(WorkbenchError):
     code = "AUTHORIZATION_STALE"
     http_status = 409
+
+
+class StaleOwnerRevisionError(WorkbenchError):
+    code = "VERSION_CONFLICT"
+    http_status = 409

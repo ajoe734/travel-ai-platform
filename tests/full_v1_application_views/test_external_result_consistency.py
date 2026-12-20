@@ -8,6 +8,7 @@ from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from connectors.types import Unknown
 from services.workbench.errors import WorkNotFoundError
 from services.workbench.service import WorkbenchService
+from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
 
 
 TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -24,12 +25,14 @@ class CountingChannel(OtaDelayedPublicationMock):
         self.lookups = Counter()
         self.lost = {}
 
-    def submit_publication(self, tenant_id, business_key, channel, service_version, now):
+    def submit_publication(
+        self, tenant_id, business_key, channel, service_version, now, simulate_response_lost: bool = False
+    ):
         key = (tenant_id, business_key)
         self.submissions[key] += 1
         result = super().submit_publication(
             tenant_id, business_key, channel, service_version, now,
-            simulate_response_lost=channel == "PARTNER",
+            simulate_response_lost=simulate_response_lost or channel == "PARTNER",
         )
         if isinstance(result, Unknown):
             self.lost[key] = result
@@ -101,9 +104,9 @@ def check_views(service, connector, work_id, channels, reason=None, record=None)
 @pytest.mark.parametrize("channel, reason", [("WEB", "KNOWN_PENDING"), ("PARTNER", "RESULT_UNKNOWN")])
 def test_external_wait_reason(channel, reason):
     connector = CountingChannel()
-    service = WorkbenchService(connector=connector)
+    service = WorkbenchService(repository=InMemoryWorkbenchRepository(), connector=connector)
     work_id = approve(service, [channel])
-    service.advance_execution(TENANT, work_id, "2026-12-18T01:04:00Z")
+    service.run_worker_tick(TENANT, work_id, "2026-12-18T01:04:00Z")
     assert connector.submissions == {(TENANT, f"publication.update:{work_id}:{channel.lower()}"): 1}
     assert not connector.lookups
     check_views(service, connector, work_id, {channel: "pending"}, reason)
@@ -111,23 +114,23 @@ def test_external_wait_reason(channel, reason):
 
 def test_mixed_channels_require_verified_readback_for_both():
     connector = CountingChannel()
-    service = WorkbenchService(connector=connector)
+    service = WorkbenchService(repository=InMemoryWorkbenchRepository(), connector=connector)
     work_id = approve(service, ["WEB", "PARTNER"])
     web = (TENANT, f"publication.update:{work_id}:web")
     partner = (TENANT, f"publication.update:{work_id}:partner")
-    service.advance_execution(TENANT, work_id, "2026-12-18T01:04:00Z")
+    service.run_worker_tick(TENANT, work_id, "2026-12-18T01:04:00Z")
     assert connector.submissions == {web: 1, partner: 1}
     assert not connector.lookups
     check_views(service, connector, work_id, {"WEB": "pending", "PARTNER": "pending"}, "RESULT_UNKNOWN")
 
     service.simulate_channel_review_result(TENANT, work_id, "WEB", "LIVE_VERIFIED")
-    waiting = service.advance_execution(TENANT, work_id, "2026-12-18T01:05:00Z")
+    waiting = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:05:00Z")
     assert connector.lookups == {web: 1, partner: 1}
     check_views(service, connector, work_id, {"WEB": "live", "PARTNER": "pending"}, "RESULT_UNKNOWN")
     (web_evidence,) = waiting["completion_evidence"]
 
     service.simulate_channel_review_result(TENANT, work_id, "PARTNER", "LIVE_VERIFIED")
-    completed = service.advance_execution(TENANT, work_id, "2026-12-18T01:06:00Z")
+    completed = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:06:00Z")
     assert connector.submissions == {web: 1, partner: 1}
     assert connector.lookups == {web: 1, partner: 2}
     evidence = completed["completion_evidence"]

@@ -13,9 +13,10 @@ race on the other six columns.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
-import psycopg
+if TYPE_CHECKING:
+    import psycopg
 
 from .errors import VersionConflict
 from .rows import row_as_dict
@@ -58,21 +59,27 @@ def create_work(
     principal: dict[str, Any],
     status: str = "RUNNING",
     authority_context: dict[str, Any] | None = None,
+    waiting_input: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Insert a Work directly into ``status`` (default RUNNING: the caller
     has already confirmed objective/principal/completion conditions/access
     scope, satisfying SD §3's DRAFT->RUNNING precondition before this call).
     ``status`` must be one with no required waiting_*/completion_record/...
-    column (RUNNING/VERIFYING/DRAFT); use update_work_status for any status
-    in _STATUS_FIELD."""
-    if status in _STATUS_FIELD:
+    column (RUNNING/VERIFYING/DRAFT), or WAITING_INPUT when ``waiting_input``
+    is supplied; use update_work_status for other statuses in _STATUS_FIELD."""
+    if status == "WAITING_INPUT":
+        if waiting_input is None:
+            raise ValueError("status='WAITING_INPUT' requires waiting_input")
+    elif status in _STATUS_FIELD:
         raise ValueError(f"create_work cannot create status={status!r} directly; use update_work_status after create")
+    elif waiting_input is not None:
+        raise ValueError(f"waiting_input is only valid when status='WAITING_INPUT', not {status!r}")
     row = conn.execute(
         """
         INSERT INTO work
             (tenant_id, id, case_id, work_type, objective, completion_contract_version,
-             completion_conditions, principal, authority_context, status, revision)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
+             completion_conditions, principal, authority_context, status, revision, waiting_input)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s)
         RETURNING tenant_id, id, case_id, work_type, objective, completion_contract_version,
                   completion_conditions, principal, authority_context, status, revision,
                   waiting_input, waiting_decision, waiting_external, completion_record,
@@ -83,9 +90,23 @@ def create_work(
             json.dumps(completion_conditions, default=str), json.dumps(principal, default=str),
             json.dumps(authority_context, default=str) if authority_context is not None else None,
             status,
+            json.dumps(waiting_input, default=str) if waiting_input is not None else None,
         ),
     ).fetchone()
     return row_as_dict(_WORK_COLUMNS, row)
+
+
+def list_works(conn: psycopg.Connection, *, tenant_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        f"""
+        SELECT {", ".join(_WORK_COLUMNS)}
+        FROM work
+        WHERE tenant_id = %s
+        ORDER BY created_at, id
+        """,
+        (tenant_id,),
+    ).fetchall()
+    return [row_as_dict(_WORK_COLUMNS, row) for row in rows]
 
 
 def get_work(conn: psycopg.Connection, *, tenant_id: str, work_id: str) -> dict[str, Any] | None:
@@ -110,6 +131,7 @@ def update_work_status(
     expected_revision: int,
     new_status: str,
     completion_conditions: list[dict[str, Any]] | None = None,
+    authority_context: dict[str, Any] | None = None,
     **status_payload: dict[str, Any],
 ) -> dict[str, Any]:
     """Transition Work.status, guarded by optimistic revision. Exactly the
@@ -140,7 +162,8 @@ def update_work_status(
         SET status = %s, revision = revision + 1,
             waiting_input = %s, waiting_decision = %s, waiting_external = %s,
             completion_record = %s, partial_summary = %s, failure = %s, cancellation = %s,
-            completion_conditions = COALESCE(%s, completion_conditions)
+            completion_conditions = COALESCE(%s, completion_conditions),
+            authority_context = COALESCE(%s, authority_context)
         WHERE tenant_id = %s AND id = %s AND revision = %s
         RETURNING {", ".join(_WORK_COLUMNS)}
         """,
@@ -148,6 +171,7 @@ def update_work_status(
             new_status,
             *[values[f] for f in _STATUS_PAYLOAD_FIELDS],
             json.dumps(completion_conditions, default=str) if completion_conditions is not None else None,
+            json.dumps(authority_context, default=str) if authority_context is not None else None,
             tenant_id, work_id, expected_revision,
         ),
     ).fetchone()
@@ -343,3 +367,108 @@ def resolve_escalation(
         """,
         (resolution_ref, tenant_id, escalation_id),
     )
+
+
+_EVIDENCE_COLUMNS = [
+    "tenant_id", "id", "work_id", "task_id", "evidence_type", "source_account", "environment",
+    "external_ref", "source_revision", "observed_at", "verified_at", "payload_ref", "payload_hash",
+    "verifier_version", "created_at",
+]
+
+_WORK_EVENT_COLUMNS = [
+    "tenant_id", "work_id", "sequence", "event_type", "schema_version",
+    "causation_id", "correlation_id", "resource_revision", "payload", "occurred_at", "created_at",
+]
+
+
+def list_completion_evidence(
+    conn: psycopg.Connection, *, tenant_id: str, work_id: str
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        f"""
+        SELECT {", ".join(_EVIDENCE_COLUMNS)}
+        FROM completion_evidence
+        WHERE tenant_id = %s AND work_id = %s
+        ORDER BY created_at, id
+        """,
+        (tenant_id, work_id),
+    ).fetchall()
+    return [row_as_dict(_EVIDENCE_COLUMNS, row) for row in rows]
+
+
+def list_work_events(
+    conn: psycopg.Connection, *, tenant_id: str, work_id: str, event_type: str | None = None
+) -> list[dict[str, Any]]:
+    if event_type is not None:
+        rows = conn.execute(
+            f"""
+            SELECT {", ".join(_WORK_EVENT_COLUMNS)}
+            FROM work_event
+            WHERE tenant_id = %s AND work_id = %s AND event_type = %s
+            ORDER BY sequence ASC
+            """,
+            (tenant_id, work_id, event_type),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""
+            SELECT {", ".join(_WORK_EVENT_COLUMNS)}
+            FROM work_event
+            WHERE tenant_id = %s AND work_id = %s
+            ORDER BY sequence ASC
+            """,
+            (tenant_id, work_id),
+        ).fetchall()
+    return [row_as_dict(_WORK_EVENT_COLUMNS, row) for row in rows]
+
+
+def list_escalations_for_work(
+    conn: psycopg.Connection, *, tenant_id: str, work_id: str
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        f"""
+        SELECT {", ".join(_ESCALATION_COLUMNS)}
+        FROM escalation
+        WHERE tenant_id = %s AND work_id = %s
+        ORDER BY created_at, id
+        """,
+        (tenant_id, work_id),
+    ).fetchall()
+    return [row_as_dict(_ESCALATION_COLUMNS, row) for row in rows]
+
+
+def list_outstanding_obligations(
+    conn: psycopg.Connection, *, tenant_id: str, work_id: str
+) -> dict[str, list[dict[str, Any]]]:
+    """Return unfulfilled required notifications and unconfirmed supply items
+    blocking Work completion (0014_full_v1 check_work_completion invariant)."""
+    notif_cols = ["id", "condition_id", "business_key", "channel", "status", "external_ref"]
+    notif_rows = conn.execute(
+        """
+        SELECT id, condition_id, business_key, channel, status, external_ref
+        FROM notification_condition
+        WHERE tenant_id = %s AND work_id = %s
+          AND required_for_completion AND status <> 'DELIVERED'
+        ORDER BY id
+        """,
+        (tenant_id, work_id),
+    ).fetchall()
+    supply_cols = ["id", "revision", "supplier_id", "status", "external_ref"]
+    supply_rows = conn.execute(
+        """
+        SELECT i.id, i.revision, i.supplier_id, i.status, i.external_ref
+        FROM supply_item i
+        WHERE i.tenant_id = %s AND i.work_id = %s
+          AND NOT EXISTS (
+              SELECT 1 FROM supply_item newer
+              WHERE newer.tenant_id = i.tenant_id AND newer.id = i.id AND newer.revision > i.revision
+          )
+          AND i.status NOT IN ('CONFIRMED', 'CANCELLED')
+        ORDER BY i.id
+        """,
+        (tenant_id, work_id),
+    ).fetchall()
+    return {
+        "notifications": [row_as_dict(notif_cols, row) for row in notif_rows],
+        "supply_items": [row_as_dict(supply_cols, row) for row in supply_rows],
+    }

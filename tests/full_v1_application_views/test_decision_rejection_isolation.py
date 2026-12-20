@@ -12,8 +12,8 @@ from services.workbench.errors import (
     DecisionNotPendingError,
     WorkNotFoundError,
 )
-from services.workbench.repository import WorkbenchRepository
 from services.workbench.service import WorkbenchService
+from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
 
 
 TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -68,14 +68,18 @@ def propose(service, tenant, name):
     assert pending["tenant_id"] == tenant
     assert pending["id"] == work["id"]
     assert decision["display_payload"]["name"] == name
-    assert decision["expires_at"] == EXPIRES
+    assert decision["expires_at"] == "2026-12-19T01:00:00+00:00"
     return Proposal(pending, decision)
 
 
 @pytest.fixture
-def scenario():
-    repo = WorkbenchRepository()
-    channel = Mock(wraps=OtaDelayedPublicationMock())
+def scenario(monkeypatch):
+    repo = InMemoryWorkbenchRepository()
+    channel = OtaDelayedPublicationMock()
+    submit = Mock(wraps=channel.submit_publication)
+    reconcile = Mock(wraps=channel.reconcile)
+    monkeypatch.setattr(channel, "submit_publication", submit)
+    monkeypatch.setattr(channel, "reconcile", reconcile)
     service = WorkbenchService(repository=repo, connector=channel)
     sibling = propose(service, TENANT, "午後茶席")
     target = propose(service, TENANT, "茶園走讀")
@@ -84,9 +88,9 @@ def scenario():
     assert len({work["id"] for work, _ in proposals}) == 3
     assert len({decision["payload_hash"] for _, decision in proposals}) == 3
     yield service, repo, proposals
-    # 批准只排入執行，須等 advance_execution 才能對外送出。
-    channel.submit_publication.assert_not_called()
-    channel.reconcile.assert_not_called()
+    # 批准只排入執行，須等 run_worker_tick 才能對外送出。
+    submit.assert_not_called()
+    reconcile.assert_not_called()
 
 
 def snapshot(scenario, running_id=None):
@@ -146,8 +150,13 @@ def snapshot(scenario, running_id=None):
                 for task in tasks:
                     assert task["work_id"] == decision["work_id"]
                     assert {"tenant_id": tenant, "id": task["id"]} in work["execution_task_refs"]
-                    if task["kind"] == "ACTION":
-                        assert task["request_snapshot"]["service_name"] == requested["display_payload"]["name"]
+                    if task["kind"] == "GROUP":
+                        assert task["request_snapshot"]["name"] == requested["display_payload"]["name"]
+                        assert task["request_snapshot"]["manifest_items"] == requested["display_payload"]["manifest_items"]
+                    elif task["kind"] == "ACTION":
+                        assert task["request_snapshot"] in requested["display_payload"]["manifest_items"]
+                        assert task["request_snapshot"]["channel"] == "WEB"
+                        assert task["request_snapshot"]["resource_ref"] == {"tenant_id": tenant, "id": work_id}
     return result
 
 

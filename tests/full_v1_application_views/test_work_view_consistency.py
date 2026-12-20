@@ -12,11 +12,16 @@ import pytest
 
 from services.workbench.errors import WorkNotFoundError
 from services.workbench.service import WorkbenchService
+from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
 
 
 TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 OTHER = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 DUE = "2026-12-17T01:00:00Z"
+
+
+def _new_service() -> WorkbenchService:
+    return WorkbenchService(repository=InMemoryWorkbenchRepository())
 
 
 def propose(service):
@@ -78,7 +83,7 @@ def assert_consistent(work_id, home, detail, missing, decision=None):
 
 
 def collect_views():
-    service = WorkbenchService()
+    service = _new_service()
     work_id = propose(service)["id"]
     initial = read_views(service, work_id)
 
@@ -107,7 +112,7 @@ def test_proposal_through_decision():
 
 
 def test_rejects_stale_detail():
-    service = WorkbenchService()
+    service = _new_service()
     work_id = propose(service)["id"]
     _, old_detail = read_views(service, work_id)
     service.submit_missing_input(TENANT, work_id, "2026-12-16T01:01:00Z", asset_ref="demo-tea")
@@ -122,13 +127,20 @@ def test_rejects_stale_detail():
 
 
 def test_rejects_wrong_work():
-    service = WorkbenchService()
+    service = _new_service()
     work_id = propose(service)["id"]
     home, _ = read_views(service, work_id)
     other_id = propose(service)["id"]
     other_detail = service.get_work_status(TENANT, other_id)
     with pytest.raises(AssertionError, match="工作識別不一致"):
         assert_consistent(work_id, home, other_detail, ["asset_ref", "rights_confirmed"])
+
+
+def test_requires_explicit_repository_even_in_pytest():
+    with pytest.raises(TypeError):
+        WorkbenchService()  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        WorkbenchService(repository=None)
 
 
 if __name__ == "__main__":
