@@ -249,11 +249,10 @@ def test_periodic_work(stores, case):
     assert first["status"] == ("FAILED" if case == "retry" else "PENDING")
     assert run()["status"] == first["status"] and len(channel.calls) == 1
 
-    if case in ("stop", "relogin", "stale"):
+    if case == "stop":
         with session.command(scope) as ctx:
-            if case == "stop":
-                control(ctx, tid, "STOPPED")
-    else:
+            control(ctx, tid, "STOPPED")
+    if case == "retry":
         due()
         assert run()["status"] == "PENDING"
     due()
