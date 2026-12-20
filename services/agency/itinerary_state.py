@@ -1,6 +1,6 @@
 """J-09 已驗證觀察值的唯讀投影。無外部操作、排程或授權能力。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
@@ -54,6 +54,12 @@ class Segment:
 
 
 @dataclass(frozen=True)
+class LineDifference:
+    before: Line
+    after: Line
+
+
+@dataclass(frozen=True)
 class ItineraryState:
     segments: dict[str, Segment]
     supply_label: str
@@ -62,6 +68,7 @@ class ItineraryState:
     affected: frozenset[str]
     required_consent: Quote | None
     delta_minor: dict[str, int]
+    line_differences: dict[str, LineDifference] = field(default_factory=dict)
 
 
 _ACTIONS = {
@@ -165,8 +172,7 @@ def aggregate_itinerary(
     if valid_consent is not None:
         _lines(valid_consent)
     rows = _latest(observations, quote.scope, set(lines))
-    changed = set()
-    delta = {}
+    differences = {}
     if previous is not None:
         old = _lines(previous)
         if (
@@ -177,13 +183,17 @@ def aggregate_itinerary(
             or any(old[i].kind != lines[i].kind for i in lines)
         ):
             raise ValueError("須為同案同分項的新版報價")
-        for item in sorted(lines):
-            if old[item] != lines[item]:
-                changed.add(item)
-                for line, sign in ((old[item], -1), (lines[item], 1)):
-                    delta[line.currency] = (
-                        delta.get(line.currency, 0) + sign * line.amount_minor
-                    )
+        differences = {
+            item: LineDifference(old[item], lines[item])
+            for item in sorted(lines)
+            if old[item] != lines[item]
+        }
+
+    changed = frozenset(differences)
+    delta = {}
+    for diff in differences.values():
+        for line, sign in ((diff.before, -1), (diff.after, 1)):
+            delta[line.currency] = delta.get(line.currency, 0) + sign * line.amount_minor
 
     segments = {}
     holds = []
@@ -218,8 +228,9 @@ def aggregate_itinerary(
         segments,
         label,
         min(holds, default=None),
-        frozenset(changed),
+        changed,
         frozenset(affected),
         None if valid_consent == quote else quote,
         delta,
+        differences,
     )
