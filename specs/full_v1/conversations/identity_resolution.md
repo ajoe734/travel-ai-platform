@@ -37,6 +37,30 @@ repository 隔離，兩者都不交出舊 CaseView。判定器與 inbox 結果�
 原卡仍須將證據撤回、原渠道完整紀錄、Case 關聯與接續結果納入耐久流程，處理未完成收件復原，
 並接入實際驗證與可見性查詢、人員接手、客訴、多語、附件及外部渠道驗收。
 
+## FV1-CHANNELS 耐久收件接線 v1.2
+
+本次以 `services/conversations/inbound.py::receive_inbound_message` 補回上述耐久入口。
+它沒有重作 inbox、Case、Work 或執行模型：同一個開啟中的 tenant transaction 先走正式
+`outbox_inbox_repository.record_inbound_event`，再走正式 `IdentityResolver.receive`，最後才
+`mark_inbox_processed`。因此重送不重新關聯案件；同 source identity 的不同內容會由既有
+conflict table 隔離；兩個渠道即使 source event ID 相同，仍以可信 producer 分開，僅在
+兩邊各有 VerifiedLink 時才接續同一 Case。split 後的新 partner 訊息會重新查核而沒有
+continuation，web 原訊息與 partner 原訊息都保留。
+
+`tests/db/full_v1_conversations/test_inbound_receipt.py` 以正式 repository、transaction、
+inbox table 與 conversation 判定涵蓋這條路徑；只以合成 VerifiedLink／CaseView 替代尚未配置的
+實際身分與案件查詢來源，沒有 mock 掉 inbox 或判定邏輯。2026-12-20 本機執行結果如下：
+
+| 驗收情境 | 正式位置與檢查 | 結果／限制 |
+| --- | --- | --- |
+| 跨渠道可靠關聯、同渠道重送、內容衝突、拆分後重核 | `receive_inbound_message`、`test_cross_channel_receipt_is_durable_deduped_and_rechecks_split` | PostgreSQL 測試因未設定 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL` 跳過；需由 hosted disposable PG 重跑，不能據此宣稱 DB 通過。 |
+| 同名未驗證者不得見私單、可見範圍與拆分重判 | `IdentityResolver`、`tests/full_v1/conversations` | 356 passed，0 failed。 |
+| 文件／來源與靜態內容 | `python3 scripts/validate_repository.py`、`git diff --check` | 均退出 0；repository validation 顯示 12 原檔、827 文件連結、5 JavaScript。 |
+
+未執行真實渠道、身分提供者、發訊、瀏覽器、供應商或部署。對客輸出、人工接手與控制權仍沿用
+`handoff.py`／`outbound.py` 的送出前重判，外部操作仍交由執行層授權與查核；來源內文不會取得
+新的工具權限。
+
 ## 驗收紀錄
 
 基線沒有此模組或同等雙渠道入口。先跑下列窄測試的前兩例，退出 2，收集時缺模組，
