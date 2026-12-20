@@ -13,16 +13,16 @@ from test_dev_bootstrap import _migrated_schema, launch, mark, sandbox
 
 
 ROOT = Path(__file__).resolve().parents[3]
-# f351d61 加入 check_billing；其父 commit 是本卡要保留的正式舊入口。
+# f351d61 加入 check_billing；其父 7d29de5 是本卡要保留的正式舊入口。
 LEGACY_RUNNER = """
 import subprocess
 import sys
 
 source = subprocess.check_output(
-    ("git", "show", "f351d61^:scripts/run_full_v1.py"), text=True
+    ("git", "show", "7d29de506ec12c889b8089111b6e73a299f00a60:scripts/run_full_v1.py"), text=True
 )
 namespace = {"__name__": "__main__", "__file__": "scripts/run_full_v1.py"}
-exec(compile(source, "f351d61^:scripts/run_full_v1.py", "exec"), namespace)
+exec(compile(source, "7d29de5:scripts/run_full_v1.py", "exec"), namespace)
 """
 
 
