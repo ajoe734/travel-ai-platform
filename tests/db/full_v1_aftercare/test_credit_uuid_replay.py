@@ -32,6 +32,15 @@ def _ledger_count(conn, tenant_id, grant_id, entry_type):
     ).fetchone()[0]
 
 
+def _grant_balance(conn, tenant_id, grant_id):
+    return conn.execute(
+        """SELECT COALESCE(SUM(CASE WHEN entry_type IN ('ISSUE', 'REDEEM_REVERSAL')
+                                     THEN amount_minor_units ELSE -amount_minor_units END), 0)
+             FROM credit_ledger_entry WHERE tenant_id = %s AND grant_id = %s""",
+        (tenant_id, grant_id),
+    ).fetchone()[0]
+
+
 def test_issue_credit_grant_replays_equivalent_account_uuid_once(conn, tenant_a):
     account_id = _account(conn, tenant_a)
     request = dict(
@@ -49,6 +58,7 @@ def test_issue_credit_grant_replays_equivalent_account_uuid_once(conn, tenant_a)
             )
             assert replay == original
             assert _ledger_count(conn, tenant_a, original["id"], "ISSUE") == 1
+            assert _grant_balance(conn, tenant_a, original["id"]) == 100
 
 
 def test_reserve_credit_usage_replays_equivalent_uuids_once(conn, tenant_a, case_factory, payment_chain_factory):
@@ -76,6 +86,7 @@ def test_reserve_credit_usage_replays_equivalent_uuids_once(conn, tenant_a, case
                 "SELECT count(*) FROM credit_usage_reservation WHERE tenant_id = %s AND grant_id = %s",
                 (tenant_a, grant["id"]),
             ).fetchone()[0] == 1
+            assert _grant_balance(conn, tenant_a, grant["id"]) == 100
 
     with db.tenant_transaction(conn, tenant_a), pytest.raises(IdempotencyConflict):
         credit_repository.reserve_credit_usage(conn, **dict(request, reservation_id=str(uuid4()), amount_minor_units=61))
@@ -113,3 +124,4 @@ def test_reverse_credit_redemption_replays_equivalent_uuid_once(conn, tenant_a, 
             )
             assert _ledger_count(conn, tenant_a, grant["id"], "REDEEM") == 1
             assert _ledger_count(conn, tenant_a, grant["id"], "REDEEM_REVERSAL") == 1
+            assert _grant_balance(conn, tenant_a, grant["id"]) == 100
