@@ -332,3 +332,99 @@ assert any(x["kind"] == "recheck" for x in e[:3]), "first send without recheck"
 | F3：拒絕停留與零副作用 | `test_contact_denial_stays_pending_with_original_ticket_and_requested_recipient`、`test_denial_rejects_success_verification_evidence`、`test_denial_rejects_pending_ticket_view_tampering`、`test_denial_rejects_every_additional_side_effect`、`test_denial_rejects_late_success_after_pending_view` | 舊版無拒絕分支；修正版以完整 trace 驗證待確認，拒絕成功驗證、替代地址、發券／扣款／補送，以及遲到 `delivery_result`／`ticket_view` 成功 | 同上；`contact` 須由正式元件／資料來源識別取得 |
 | F4：基線重現訊息 | `d667897:assert_j08` 與本節最小重現 | 有 `contact` 的拒絕輸入在 #11 是 `change_contact 欄位不符`；去除它才在 #12 是 `verify_contact 欄位不符` | `/tmp/fv1-14-venv/bin/python -c` 動態載入 `d667897` 的 `assert_j08` 並餵入 `denied_contact()`：`J-08 #11 change_contact 欄位不符`；不冒稱 APP 重現 |
 | 獲准補送與取消退款回歸 | `test_fulfillment_journey_assertions.py`、完整互動目錄 | 既有合法補送及退款情境維持通過 | `/tmp/fv1-14-venv/bin/python -m pytest -q tests/full_v1_interaction`：862 passed，exit 0；`python3 scripts/validate_repository.py`：859 links／12 originals／5 JS，exit 0；不把合成觀測算作正式 APP、瀏覽器、裝置、資料庫或供應商驗收 |
+
+## v2.0　FV1-INTERACTION 可呼叫互動層
+
+基線 `07f211b517f975ba53e0b47384890c7725a36f13`（FV1-APP）。保留上列觀測斷言與原型。
+依 [UI-01～23、J-01～16](../ux/google-design-specification.md) 補上 AOH-03、09 的應用端。
+沿用工作台交代原句、補件、核對版本、重讀工作的方式。依
+[應用入口](../../specs/full_v1/application/README.md) 改從已驗證的登入取得店家，捨棄舊原型的 tenant 查詢參數。
+
+### 接線與資料歸屬
+
+以下以工作詳情為例。登入層提供固定於單一登入與店家的 `fetchSession`，並提供非憑證的
+`owner` 識別。APP 的 context 只回傳店家、身分類型、能力，無法用店家代替使用者。
+切帳號要先 `logout()`，同一帳號換店用 `switchStore(nextApi, expectedTenant)`。
+目標店家須符合新 context。若取不到新範圍，重新驗證原連線並重讀原位置，失效即清空。
+每次登入與切換都捨棄舊的返回堆疊。授權事件接 `revoke()`，能力更新重接 `connect`。
+
+```js
+import { application } from '../../clients/full_v1/application.mjs'
+import { Interaction } from '../../clients/full_v1/interaction.mjs'
+
+const ui = new Interaction()
+await ui.connect(application(fetchSession, domains), owner)
+await ui.open({ group: 'works', query: { limit: 25 } })
+ui.remember({ row: workId })
+await ui.open({ group: 'work', id: workId }, {
+  entry: 'detail-heading', trigger: rowId, fallback: 'list-heading'
+})
+const { token, actions } = ui.state
+if (actions.includes('stop')) ui.edit(token, 'stop', { reason })
+```
+
+- [Interaction](../../clients/full_v1/interaction.mjs) 的 `state` 是副本。呼叫後立即讀取
+  `LOADING` 或 `SUBMITTING`，等待 Promise 後重讀。只以最新 `state` 繪製，舊請求不回傳舊資料。
+  `back(exists)` 重查原路徑、篩選、閱讀位置，`exists(trigger)` 判斷觸發元件是否仍在。
+  由視覺層消費一次 `focus`，決定實際聚焦、可見性與備援。背景重讀不發出移焦意圖。
+- `draft(action)` 依使用者、店家、身分類型、群組、資源、操作、選填的 `route.draftId`
+  及版本取回記憶體草稿。多份新工作請分配不同 draftId。僅以 edit 保存允許在本次登入期間暫存的欄位。
+  `EXPIRED` 時無法取用，原身分重新驗證後才能讀回。撤權或登出清除草稿。沒有跨裝置本機快取。
+- 明確送出用 `await ui.submit(token, action, fields)`，省略 fields 才使用草稿。表單或舊 token
+  錯誤會拒絕 Promise，取 `error.code`。網路與服務拒絕讀 `state.phase`、`state.error`。
+  `RECEIVED` 僅提供 `receipt`，使用 `refresh()` 或進入正式工作重讀執行、查核、通知及證據。
+  接手請求期間不宣告取得回覆權。未知送出保留 key，`CHECK_ORIGINAL` 後僅開放投影提供的
+  verify／reconcile。查核受理不解除鎖定，須讀回相符的 `resolved_key`。無此能力時維持待查。
+  前端 key 只用於該次提交，耐久 business operation key、授權、執行與重試由後端負責。
+- [application](../../clients/full_v1/application.mjs) 使用原生 Fetch 介面。
+  原生 work 操作清單代表具有寫入能力可呼叫的端點，實際階段由服務核定。
+  request-decision 收到的 nonce 留在控制器內，submit 僅取已展示的選項及原 revision、hash。
+  既有 APP 無一般決策詳情 GET，離開後重新取得待決定內容需接 decision adapter。
+  搜尋原生僅支援 q、limit、cursor，進階篩選需接 search adapter。
+  不提供 webhook 模擬、合作渠道寫入或旅客讀商家資料的捷徑。
+
+### UI 追溯與領域接點
+
+[groups 與 validate](../../clients/full_v1/forms.mjs) 列出各組操作與必要文字欄位。
+分組可組合或共用詳情。下列「接點」待領域綁定，沒有注入時回報能力不足。
+
+| UI | group | 操作與資料來源 |
+| --- | --- | --- |
+| 01 | workspace | context、切店、登出、撤權 |
+| 02 | onboarding | APP onboard 含 expected_revision，進度讀取、匯入與重試用接點 |
+| 03 | home | APP 總覽、propose，依服務改版契約檢查原文、價格、席次、時長與渠道 |
+| 04～06 | conversation、voice、traveler | 接點提供內外訊息、接手、改口、接續、文字替代及旅客同意。travelerWork 讀 APP 旅客投影 |
+| 07～09 | quote、package、aftercare | 接點提供整版同意、分項替代與跟催、改退、補送、客訴 |
+| 10～12 | works、work、decision | APP 工作列表、補件、停止、接手、交還及批准。排程、查核及其他商業決策用接點 |
+| 13～15 | metrics、plan、outcomes | 接點提供口徑、方案比較、交代與期間重算 |
+| 16～18 | knowledge、source、relationships | 接點提供適用範圍、版本、撤回及關係更正 |
+| 19～22 | connection、rules、settings、support | 接點提供恢復與查核、預覽及撤回、權限及費用、限時支援 |
+| 23 | search、notifications、link | APP 搜尋、工作通知及深連結。已讀與暫緩用接點，partner 走 APP 唯讀查詢 |
+
+`domains[group]` 替換該組讀寫。接點須綁同一已驗證 session，僅接收已過濾的權威資料。
+`read({group,id,query,position,draftId})` 回傳 `{data,actions,version,view_state,resolved_key?}`。
+可寫投影必須有非空字串 version。data 保留來源、時間、幣別、條件、分項與證據，
+未知值保留 null。READY、PARTIAL、EMPTY、UNAVAILABLE 與讀取失敗 ERROR 分開。
+提供 choose 時須含 reason、evidence_summary、options（唯一 option_id 與 description），
+提供 consent 或 accept 時須含整版 quote 識別。語音 READY／PARTIAL 必須有
+status_text、requirement_text、result_text。手機與桌面共用完整資料及操作。
+`command(route,{action,body,version,key})` 回傳服務收據或拋出含 status、code 的問題物件。
+接點須由服務重驗版本與權限。操作不能取自來源內文。測試僅替換外部接點。
+
+### 驗收證據
+
+實作 `d943ae719177acd537f5c05b6127003fe29af58a`。Node 24.22.3 執行
+`node --test tests/full_v1_interaction/interaction.test.mjs` 得 48 項通過，退出碼 0。
+Python 3.12.3 執行
+`/tmp/aftercare2env/bin/python -m pytest -q tests/full_v1_interaction tests/full_v1/application --disable-warnings`
+得 888 項通過、43 個警告，退出碼 0。pytest 包含 Node 套件入口，數量不相加。
+最終候選及全體非 DB 回歸另記於本卡 handoff。
+
+| 驗收／觸發 | 位置與可重跑證據 | 基線或開發中重現 → 結果 | 未驗項 |
+| --- | --- | --- | --- |
+| 23 組與 16 條旅程 | [旅程測試](../../tests/full_v1_interaction/interaction.test.mjs) journeys、其餘群組、J-09 | 基線只有觀測斷言。新增 16 組雙分支。9fa7c49 新 token 仍能附舊報價 → 拒絕且只送 v3 | 其他領域正式接線與全程外部結果 |
+| 切店、晚到、重複、權限、V1-AT-048 | 同檔切店、並行、逾時、查詢與草稿案例 | 956feca 會帶入舊選項、查核受理即解鎖 → 分版保存並等原 key。0cbb59e 同登入晚到 401 未清空、無案件 ID 可開啟 → EXPIRED 及拒絕 | 正式登入供應商與耐久查核 |
+| V1-AT-047、060 | 同檔搜尋返回、無文字、J-03、06，及 [APP 互通](../../tests/full_v1_interaction/application.mjs) | 基線缺控制器。現在驗證返回點、備援、文字、原因、證據、完整選項和實際送出版本 | Google 設計、鍵盤焦點可見性、縮放、手機實機與電話 |
+| V1-AT-049、驗證邊界 | J-08、09、15 及 [WSGI 橋接](../../tests/full_v1_interaction/test_client.py) | 正式 Application 與 WorkbenchService 經記憶體 repository 批准後重讀 RUNNING。接手互斥與通知未完成用領域投影演練 | 未驗正式 DB、真人接手、供應商、通知送達或上線 |
+
+以上沒有修改既有 HTML。正式畫面收集器、Google 設計與瀏覽器／實機驗收仍待整合。
