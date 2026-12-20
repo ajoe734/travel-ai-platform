@@ -12,7 +12,7 @@ receipt 若為 .log/.txt 的 CI 原始紀錄，改由紀錄內 actions/checkout 
 清單可省略執行識別。任一方明列的 run_id、job 須為非空白字串，
 run_attempt 須為正整數或無前導零的正整數字串。雙方明列時須逐欄相符。
 每份 JSON 的 log 對應單一工作。收據省略 run_attempt 或 job 時，
-共用該解析路徑的清單列明列的有效值須逐欄一致。
+原始位元組摘要相同的收據（即使分存不同路徑）之清單列明列的有效值須逐欄一致。
 059 另需供應商測試或正式環境收據的 非空 account_scope。
 operations 陣列必須恰含 read、write、verify、transfer 各一次，順序不限。
 缺項逐一列為 missing_operation_<名稱>，重複、未知或格式錯誤亦保留 external_pending。
@@ -277,7 +277,7 @@ def read_receipt(path, sha, binding=None):
 
 
 def prepare_receipt(row, sha, directory, cache, bindings, json_claims):
-    """原始日誌依摘要收集綁定，JSON 依解析路徑收集收據未指定的有效識別。"""
+    """原始日誌與 JSON 都依原始位元組摘要收集缺省執行識別。"""
     if row.get("status") not in ("passed", "failed", "skipped") or not present(row.get("receipt")):
         return None, []
     try:
@@ -297,11 +297,12 @@ def prepare_receipt(row, sha, directory, cache, bindings, json_claims):
             bindings[digest].add(tuple(binding[f] for f in BINDING_FIELDS))
         else:
             receipt = cache[path][0]
+            digest = receipt["raw_sha256"]
             for field in BINDING_FIELDS:
                 if field in row and field not in receipt:
                     value = normalize_binding_field(field, row[field])
                     if value is not None:
-                        json_claims[path, field].add(value)
+                        json_claims[digest, field].add(value)
         return path, []
     except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError):
         return None, ["unreadable_receipt"]
@@ -339,7 +340,7 @@ def check_row(row, spec, sha, prepared, cache, bindings, json_claims, directory)
                       for source in (row, receipt) if field in source]
             if None in values or len(set(values)) > 1:
                 issues.append(f"{field}_mismatch")
-            elif field in row and len(json_claims.get((path, field), ())) > 1:
+            elif field in row and len(json_claims.get((receipt["raw_sha256"], field), ())) > 1:
                 issues.append(f"conflicting_{field}")
         if issues:
             return "not_run", issues, None
