@@ -46,3 +46,16 @@ B 為 `3692cebc19b1e7fedc37b2f65d955af5db5b86ac` 的 [核身與政策修正](htt
 本機產品碼 `f3dd82fdb5020915709e2e1e14e8bb2d0d539e47` 執行 `python -m pytest -q tests/full_v1/voice tests/voice_validation_test.py` 退出 0，95 通過。`python -m pytest tests --ignore=tests/db -q` 退出 0，3038 通過，另有 298 個子測試通過、1358 個警告。單元與 DB 同時以預設 pytest 匯入模式收集會因同名模組衝突，改依 CI 分開執行。`python -m pytest -q tests/db/full_v1_voice tests/db/test_voice_multimedia.py` 本機未設定資料庫，158 略過，非通過證據。文件更新後 `python3 scripts/validate_repository.py` 與 `git diff --check` 均退出 0。未部署、未執行真實交易或商家／旅客聯絡。
 
 B 的 PostgreSQL 退出 1，910 通過、1 失敗。A 的三項反例全數轉綠。唯一失敗是新增測試對 ExperienceReservationMock.account 唯讀屬性賦值，未到同意判斷，不能視為產品缺陷重現。C 與 `0961221` 仍含該測試設定。後續改由建構函式傳入帳號，本機以同一合成帳號與 QuoteCatalog.quote、matches_snapshot 檢查 2 人報價 200000 最小單位及一致性，退出 0。派送反例使用正式 case_repository.revise_demand 模擬其他入口先改口，原回合仍是 CONFIRMED，單靠需求版本變更就須拒絕。通話本身的改口仍由 test_consent_binding、test_voice_event_ordering 覆蓋，避免與另案 FV1-VOICE-DEV-22 的改口代次介面並行增加呼叫端。
+
+### PR #270 退修第 2 輪，案件鎖與派送重驗
+
+Antigravity 審查 `fda2ecea92b11abf553ec5c3701d64a7ce795f42`。同步 dev `08a9334` 的續接代次後，以 `6c4ce96aee39cdc38b2bb144d651c11ed9a153b7` 保留原鎖序重現，修正在 `d696bddf51148e4f15243e964f0892d1277778ea`。以下案例位於 `tests/db/full_v1_voice/test_booking_confirmation.py`，使用正式 migration、app_role 和獨立 worker 交易。只合成電話證詞、媒體政策與供應商結果。
+
+| 觸發與驗收 | 實作依據 | 舊版風險與修正後判準 | 驗證位置 | 限制 |
+| --- | --- | --- | --- | --- |
+| Finding 1，015、016、058 | FulfillmentService.dispatch_booking 經 check_booking_resources、mark_booking_dispatched、booking_confirmation 到 VoiceService.verify_consent | TX1 持有案件共享鎖，舊版插話持有通話再等案件。lock_session_and_case 現以不加鎖子查詢定位案件，鎖案件後按租戶與案件重核通話。插話先提交須拒絕派送且名額不變，TX1 先提交則原任務須進 RECONCILE | test_dispatch_first、test_correction_first 以 pg_blocking_pids 驗證阻塞，派送先行時使用履約既有 TX2 前中斷點 | 不送真實訂單 |
+| Finding 1，058 | verify_consent、latest_turn | 原重驗要求排他鎖。改為案件、通話、最新回合一律 FOR SHARE，兩個讀者可同時重驗 | test_concurrent_confirmation_readers | 限同案同意讀取 |
+| 轉接，017、035、049 | set_transfer_status | 舊回執先鎖轉接。現先查歸屬，再依案件、通話、轉接取鎖並重核 session_id | test_transfer_resume_identity、test_connected_receipt_replay | 合成回執 |
+| 建議補測，058 | case_actions、verify_consent、booking_confirmation | 原拒絕規則保留，已記 DISPATCH 的 EXECUTING、UNKNOWN、WAITING 均須在兩個入口回傳 None | test_dispatched_consent_cannot_be_reused | WAITING 由模擬供應商回覆 Pending |
+
+舊版 [push 執行紀錄](https://github.com/ajoe734/travel-ai-platform/actions/runs/50606437770) 與修正版 PR #270 head 的 Repository validation 分別執行 `pytest tests/db -v`。實際退出結果、候選 SHA 與 run 編號由本輪交接記錄對照，先前候選綠燈不沿用。本機無資料庫 URL，該檔案內 8 例均略過。修正版產品碼執行 `python -m pytest -q tests/full_v1/voice tests/voice_validation_test.py` 退出 0，95 通過。其餘驗收沿用上表範圍，未接真實電話、金流或通知，未執行瀏覽器及部署。

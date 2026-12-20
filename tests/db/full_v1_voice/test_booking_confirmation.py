@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 
 from connectors.mocks.experience_reservation import ExperienceReservationMock
+from connectors.types import Pending
 from db.repository import approval_repository, case_repository, db, voice_repository
 from scripts.full_v1_recovery import SyntheticBookingAuthority, synthetic_booking_expiry
 from services.authorization.errors import AuthorizationError
@@ -188,3 +189,29 @@ def test_concurrent_confirmation_readers(conn, tenant_a, phone_booking, app_data
         with db.tenant_transaction(other, tenant_a):
             other.execute("SET LOCAL lock_timeout = '2s'")
             assert factory(other, tenant_a).confirmation(tenant_a, turn)["method"] == "VOICE_CONFIRMATION"
+
+
+@pytest.mark.parametrize("status", ["EXECUTING", "UNKNOWN", "WAITING"])
+def test_dispatched_consent_cannot_be_reused(conn, tenant_a, call, phone_booking, monkeypatch, status):
+    _, scope, case = call
+    voice, authority, turn, connector, _, _, fulfillment, dispatch = phone_booking
+    with db.tenant_transaction(conn, tenant_a):
+        quote_id = authority.confirmation(tenant_a, turn)["target_id"]
+    if status == "EXECUTING":
+        with pytest.raises(RuntimeError, match="simulated process crash"):
+            fulfillment.dispatch_booking(conn, **dispatch, simulate_crash_after_external=True)
+    else:
+        if status == "WAITING":
+            monkeypatch.setattr(connector, "create_booking", lambda *args: Pending(
+                "provider-ref", "lookup-ref", "審核中", ("received",), NOW,
+            ))
+        result = fulfillment.dispatch_booking(conn, **dispatch, simulate_timeout=status == "UNKNOWN")
+        assert result["task"]["status"] == status
+
+    with db.tenant_transaction(conn, tenant_a):
+        action, = voice_repository.case_actions(conn, tenant_id=tenant_a, case_id=case["id"])
+        assert (action["task_id"], action["status"], action["dispatched"]) == (dispatch["task_id"], status, True)
+        assert voice.verify_consent(
+            conn, **scope, case_id=case["id"], turn_id=turn, current_quote_id=quote_id,
+        ) is None
+        assert authority.confirmation(tenant_a, turn) is None
