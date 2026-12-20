@@ -152,30 +152,87 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
         worker = ExecutionWorker(repo.as_execution_storage(), connector)
         worker.dispatch_task(TENANT, action["id"], holder="w1", now="2026-12-17T01:00:00Z")
 
-        # 序列 2 到達，狀態變 DONE 並寫入不可變證據
-        r1 = svc.process_inbound_event(
+        # 0) 缺值／錯帳號／錯環境／錯版／非上架狀態的 CONFIRMED 不可結案（保留查核、0 證據）
+        r_missing = svc.process_inbound_event(
             tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
-            source_event_id="evt-1", producer="ota", outcome="CONFIRMED",
-            external_ref="ota-ext-1", source_sequence=2, now="2026-12-17T01:05:00Z",
+            source_event_id="evt-missing", producer="ota", outcome="CONFIRMED",
+            external_ref=None, source_sequence=1, now="2026-12-17T01:02:00Z",
         )
+        self.assertFalse(r_missing["applied"])
+        self.assertEqual(r_missing["classification"], "NEEDS_VERIFICATION")
+        self.assertIn("MISSING_EXTERNAL_REF", r_missing["verification_reasons"])
+        self.assertEqual(repo.list_evidence_for_work(TENANT, work["id"]), [])
+        self.assertNotEqual(repo.get_work(TENANT, work["id"])["status"], "COMPLETED")
+
+        # 缺值事件重播 -> DUPLICATE，仍不得結案
+        r_missing_dup = svc.process_inbound_event(
+            tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-missing", producer="ota", outcome="CONFIRMED",
+            external_ref=None, source_sequence=1, now="2026-12-17T01:02:30Z",
+        )
+        self.assertEqual(r_missing_dup["inbox_outcome"], "duplicate")
+        self.assertFalse(r_missing_dup["applied"])
+        self.assertEqual(repo.list_evidence_for_work(TENANT, work["id"]), [])
+
+        # 錯帳號 / 錯版 / 非上架狀態 -> NEEDS_VERIFICATION，0 證據，且不污染 source_sequence
+        r_bad_acc = svc.process_inbound_event(
+            tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-bad-acc", producer="ota", outcome="CONFIRMED",
+            connector_account_id="wrong-account", environment="SANDBOX",
+            external_ref="ota-ext-1", source_revision="1", observed_sales_state="LIVE_VERIFIED",
+            channel="WEB", source_sequence=99, now="2026-12-17T01:03:00Z",
+        )
+        self.assertEqual(r_bad_acc["classification"], "NEEDS_VERIFICATION")
+        self.assertIn("SOURCE_ACCOUNT_MISMATCH", r_bad_acc["verification_reasons"])
+        self.assertEqual(repo.list_evidence_for_work(TENANT, work["id"]), [])
+
+        r_bad_ver = svc.process_inbound_event(
+            tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-bad-ver", producer="ota", outcome="CONFIRMED",
+            connector_account_id="mock-ota-account", environment="SANDBOX",
+            external_ref="ota-ext-1", source_revision="999", observed_sales_state="LIVE_VERIFIED",
+            channel="WEB", source_sequence=2, now="2026-12-17T01:03:30Z",
+        )
+        self.assertEqual(r_bad_ver["classification"], "NEEDS_VERIFICATION")
+        self.assertIn("SOURCE_REVISION_MISMATCH", r_bad_ver["verification_reasons"])
+        self.assertEqual(repo.list_evidence_for_work(TENANT, work["id"]), [])
+
+        r_not_live = svc.process_inbound_event(
+            tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-not-live", producer="ota", outcome="CONFIRMED",
+            connector_account_id="mock-ota-account", environment="SANDBOX",
+            external_ref="ota-ext-1", source_revision="1", observed_sales_state="SUBMITTED",
+            channel="WEB", source_sequence=2, now="2026-12-17T01:04:00Z",
+        )
+        self.assertEqual(r_not_live["classification"], "NEEDS_VERIFICATION")
+        self.assertIn("MISSING_OR_INVALID_SALES_STATE", r_not_live["verification_reasons"])
+        self.assertEqual(repo.list_evidence_for_work(TENANT, work["id"]), [])
+
+        # 序列 2 合法讀回到達 -> DONE 並寫入不可變證據（未被錯帳號 sequence=99 阻塞）
+        valid_kwargs = dict(
+            tenant_id=TENANT, task_id=action["id"], source_event_id="evt-1",
+            producer="ota", outcome="CONFIRMED", connector_account_id="mock-ota-account",
+            environment="SANDBOX", external_ref="ota-ext-1", source_revision="1",
+            observed_sales_state="LIVE_VERIFIED", channel="WEB", source_sequence=2,
+        )
+        r1 = svc.process_inbound_event(event_id=str(uuid.uuid4()), now="2026-12-17T01:05:00Z", **valid_kwargs)
         self.assertTrue(r1["applied"])
         self.assertEqual(r1["work"]["status"], "COMPLETED")
-        self.assertEqual(len(repo.list_evidence_for_work(TENANT, work["id"])), 1)
+        evs = repo.list_evidence_for_work(TENANT, work["id"])
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["source_account"], "mock-ota-account")
+        self.assertEqual(evs[0]["external_ref"], "ota-ext-1")
+        self.assertEqual(evs[0]["source_revision"], "1")
 
         # 同一 source_event_id + 同 payload 重播 -> DUPLICATE no-op
-        r_dup = svc.process_inbound_event(
-            tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
-            source_event_id="evt-1", producer="ota", outcome="CONFIRMED",
-            external_ref="ota-ext-1", source_sequence=2, now="2026-12-17T01:06:00Z",
-        )
+        r_dup = svc.process_inbound_event(event_id=str(uuid.uuid4()), now="2026-12-17T01:06:00Z", **valid_kwargs)
         self.assertEqual(r_dup["inbox_outcome"], "duplicate")
         self.assertFalse(r_dup["applied"])
 
         # 同一 source_event_id + 不同 payload -> CONFLICT quarantined
         r_conf = svc.process_inbound_event(
-            tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
-            source_event_id="evt-1", producer="ota", outcome="REJECTED",
-            external_ref="ota-ext-1", source_sequence=2, now="2026-12-17T01:07:00Z",
+            event_id=str(uuid.uuid4()), now="2026-12-17T01:07:00Z",
+            **{**valid_kwargs, "outcome": "REJECTED"},
         )
         self.assertEqual(r_conf["inbox_outcome"], "conflict")
         self.assertEqual(len(repo.list_inbox_conflicts(TENANT)), 1)
@@ -184,6 +241,7 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
         r_stale = svc.process_inbound_event(
             tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
             source_event_id="evt-old", producer="ota", outcome="PENDING",
+            connector_account_id="mock-ota-account", environment="SANDBOX",
             external_ref="ota-ext-1", source_sequence=1, now="2026-12-17T01:08:00Z",
         )
         self.assertEqual(r_stale["classification"], "STALE")
@@ -192,6 +250,7 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
         r_contra = svc.process_inbound_event(
             tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
             source_event_id="evt-contra", producer="ota", outcome="FAILED",
+            connector_account_id="mock-ota-account", environment="SANDBOX",
             external_ref="ota-ext-1", source_sequence=3, now="2026-12-17T01:09:00Z",
             escalation_owner=HUMAN_OWNER,
         )
@@ -419,6 +478,123 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
         ok = worker.dispatch_task(TENANT, action["id"], holder="w1", now=NOW)
         self.assertEqual(ok["outcome"], "PENDING")
         self.assertEqual(calls, [action["business_key"]])
+
+    def test_connector_binding_rejects_mismatched_account_env_version_and_routes_correctly(self) -> None:
+        """Finding 1 回歸（77264aee 獨審）：實際 connector 錯帳號、錯環境、錯版本在消耗授權與 claim 前拒絕，重啟查核同綁。"""
+        from connectors.mocks.account import MockAccount
+
+        # 1) Codex 最小重現：批准 mock-ota-account，實際 account-B -> 0 寫入、action=BLOCK、任務維持 NEW
+        repo, correct_connector, _svc, work = _setup_approved_work(("WEB",))
+        t = next(x for x in repo.list_tasks_for_work(TENANT, work["id"]) if x["kind"] == "ACTION")
+        wrong_b = OtaDelayedPublicationMock(account=MockAccount(TENANT, "account-B", NOW))
+        blocked = ExecutionWorker(repo.as_execution_storage(), wrong_b).dispatch_task(
+            TENANT, t["id"], holder="wrong-worker", now=NOW
+        )
+        self.assertEqual(blocked["action"], "BLOCK")
+        self.assertEqual(blocked["outcome"], "CONNECTOR_MISMATCH")
+        self.assertIn("CONNECTOR_ACCOUNT_MISMATCH", blocked["reasons"])
+        self.assertEqual(len(wrong_b._backend), 0)
+        self.assertEqual(repo.get_task(TENANT, t["id"])["status"], "NEW")
+        self.assertEqual(repo.list_attempts_for_work(TENANT, work["id"])[t["id"]], [])
+
+        # 2) 使用 connector_resolver 動態路由至正確帳號；未知帳號仍被拒
+        routed = ExecutionWorker(
+            repo.as_execution_storage(),
+            wrong_b,
+            connector_resolver=lambda _ten, task: (
+                correct_connector if task["request_snapshot"].get("account") == "mock-ota-account" else None
+            ),
+        )
+        res = routed.dispatch_task(TENANT, t["id"], holder="router", now=NOW)
+        self.assertEqual(res["outcome"], "PENDING")
+        self.assertEqual(len(wrong_b._backend), 0)
+        self.assertEqual(len(correct_connector._backend), 1)
+
+        # 3) 重啟查核綁定錯帳號、錯環境、錯契約版、錯 API 版皆拒絕且不增加 attempt
+        attempts_before = len(repo.list_attempts_for_work(TENANT, work["id"])[t["id"]])
+        repo2 = InMemoryWorkbenchRepository()
+        repo2.seed_case(TENANT, CASE_ID["id"], owner_revision=0, owner=AI_OWNER)
+        repo2.seed_tenant_environment(TENANT, "TEST")
+        acct_ok = MockAccount(
+            TENANT, "acct-ok", NOW,
+            contract_version="service-revision-publication-v1", environment="test", api_product_version="mock-v1",
+        )
+        conn_ok = OtaDelayedPublicationMock(account=acct_ok)
+        svc2 = WorkbenchService(repository=repo2, connector=conn_ok)
+        w2 = svc2.propose_service_revision(
+            TENANT, CASE_ID, MERCHANT, now=NOW, due_at=EXPIRY, merchant_text=MERCHANT_TEXT, fields=_fields(("WEB",))
+        )
+        svc2.submit_missing_input(TENANT, w2["id"], now=NOW, asset_ref="asset-1", rights_confirmed=True)
+        _, d2 = svc2.request_decision(TENANT, w2["id"], now=NOW, expires_at=EXPIRY)
+        w2 = svc2.submit_decision(
+            TENANT, d2["id"], now=NOW, selected_option_id="approve",
+            if_match_revision=d2["revision"], if_match_payload_hash=d2["payload_hash"],
+        )
+        t2 = next(x for x in repo2.list_tasks_for_work(TENANT, w2["id"]) if x["kind"] == "ACTION")
+        worker_ok = ExecutionWorker(repo2.as_execution_storage(), conn_ok)
+        self.assertEqual(worker_ok.dispatch_task(TENANT, t2["id"], holder="w-ok", now=NOW)["outcome"], "PENDING")
+        att_after_dispatch = len(repo2.list_attempts_for_work(TENANT, w2["id"])[t2["id"]])
+
+        mismatches = [
+            ("CONNECTOR_ACCOUNT_MISMATCH", MockAccount(TENANT, "acct-other", NOW, contract_version="service-revision-publication-v1", environment="test", api_product_version="mock-v1")),
+            ("CONNECTOR_ENVIRONMENT_MISMATCH", MockAccount(TENANT, "acct-ok", NOW, contract_version="service-revision-publication-v1", environment="sandbox", api_product_version="mock-v1")),
+            ("CONNECTOR_CONTRACT_VERSION_MISMATCH", MockAccount(TENANT, "acct-ok", NOW, contract_version="wrong-v99", environment="test", api_product_version="mock-v1")),
+            ("CONNECTOR_API_VERSION_MISMATCH", MockAccount(TENANT, "acct-ok", NOW, contract_version="service-revision-publication-v1", environment="test", api_product_version="mock-v2")),
+        ]
+        for expected_reason, bad_acct in mismatches:
+            bad_conn = OtaDelayedPublicationMock(account=bad_acct)
+            bad_worker = ExecutionWorker(repo2.as_execution_storage(), bad_conn)
+            r_rec = bad_worker.reconcile_task(TENANT, t2["id"], holder="bad", now="2026-12-17T01:02:00Z")
+            self.assertEqual(r_rec["action"], "BLOCK")
+            self.assertIn(expected_reason, r_rec["reasons"])
+            r_disp = bad_worker.dispatch_task(TENANT, t2["id"], holder="bad", now="2026-12-17T01:02:00Z")
+            self.assertEqual(r_disp["action"], "BLOCK")
+            self.assertIn(expected_reason, r_disp["reasons"])
+        self.assertEqual(len(repo2.list_attempts_for_work(TENANT, w2["id"])[t2["id"]]), att_after_dispatch)
+        self.assertEqual(attempts_before, 1)
+
+        # 合法同帳號、同環境、同版本重啟查核一次完成
+        conn_ok.advance_review(TENANT, t2["business_key"], "LIVE_VERIFIED")
+        restarted_ok = ExecutionWorker(repo2.as_execution_storage(), conn_ok)
+        done = restarted_ok.reconcile_task(TENANT, t2["id"], holder="w-ok-2", now="2026-12-17T01:05:00Z")
+        self.assertEqual(done["outcome"], "SUCCEEDED")
+        self.assertEqual(done["work"]["status"], "COMPLETED")
+
+    def test_invalid_completion_evidence_keeps_work_verifying(self) -> None:
+        """Finding 2 回歸：即使 task 標 DONE，若證據缺值、錯帳號、錯版或偽造 inbox ref 皆不得 COMPLETED。"""
+        repo, _connector, _svc, work = _setup_approved_work(("WEB",))
+        action = next(t for t in repo.list_tasks_for_work(TENANT, work["id"]) if t["kind"] == "ACTION")
+        repo._tasks[(TENANT, action["id"])]["status"] = "DONE"
+        bad_ev = {
+            "tenant_id": TENANT,
+            "id": str(uuid.uuid4()),
+            "work_id": {"tenant_id": TENANT, "id": work["id"]},
+            "task_id": {"tenant_id": TENANT, "id": action["id"]},
+            "evidence_type": "CHANNEL_PUBLICATION_READBACK",
+            "source_account": "wrong-account",
+            "environment": "SANDBOX",
+            "external_ref": "inbox:fake",
+            "source_revision": "999",
+            "observed_at": NOW,
+            "verified_at": NOW,
+            "payload_hash": "a" * 64,
+            "verifier_version": "v1",
+        }
+        repo._evidence[(TENANT, work["id"])] = [bad_ev]
+        with repo.as_execution_storage().short_tx(TENANT) as conn:
+            still_verifying = repo.as_execution_storage().aggregate_work(conn, tenant_id=TENANT, work_id=work["id"], now=NOW)
+        self.assertEqual(still_verifying["status"], "VERIFYING")
+
+        repo._evidence[(TENANT, work["id"])] = [{
+            **bad_ev,
+            "id": str(uuid.uuid4()),
+            "source_account": "mock-ota-account",
+            "external_ref": "ota-real-listing-1",
+            "source_revision": "1",
+        }]
+        with repo.as_execution_storage().short_tx(TENANT) as conn:
+            done = repo.as_execution_storage().aggregate_work(conn, tenant_id=TENANT, work_id=work["id"], now=NOW)
+        self.assertEqual(done["status"], "COMPLETED")
 
 
 if __name__ == "__main__":

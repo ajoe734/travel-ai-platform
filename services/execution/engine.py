@@ -131,12 +131,16 @@ def _append_work_outbox(conn, *, tenant_id: str, work_id: str, event_type: str, 
 
 
 def _sync_completion_conditions(
-    work: dict[str, Any], tasks: list[dict[str, Any]], evidence: list[dict[str, Any]]
+    work: dict[str, Any],
+    tasks: list[dict[str, Any]],
+    valid_evidence: list[dict[str, Any]],
 ) -> list[dict[str, Any]] | None:
     conditions = work.get("completion_conditions")
     if not isinstance(conditions, list) or not conditions:
         return None
-    evidence_by_task = {str(e["task_id"]): str(e["id"]) for e in evidence if e.get("task_id") is not None}
+    evidence_by_task = {
+        str(e["task_id"]): str(e["id"]) for e in valid_evidence if e.get("task_id") is not None
+    }
     channel_to_evidence: dict[str, str] = {}
     for task in tasks:
         tid = str(task["id"])
@@ -159,6 +163,38 @@ def _sync_completion_conditions(
             changed = True
         updated.append(c)
     return updated if changed else None
+
+
+def _task_expected_account_and_env(
+    conn, *, tenant_id: str, work_id: str, task_id: str, events: list[dict[str, Any]] | None = None
+) -> tuple[str | None, str | None]:
+    env_row = conn.execute("SELECT environment FROM tenant WHERE id = %s", (tenant_id,)).fetchone()
+    tenant_env = str(env_row[0]).upper() if env_row is not None and env_row[0] else None
+    sched_row = conn.execute(
+        """
+        SELECT v.account_id
+        FROM operation_schedule s
+        JOIN source_version v
+          ON (s.tenant_id, s.source_version_id, s.source_version_revision)
+           = (v.tenant_id, v.id, v.revision)
+        WHERE s.tenant_id = %s AND s.task_id = %s
+        """,
+        (tenant_id, task_id),
+    ).fetchone()
+    expected_account = str(sched_row[0]) if sched_row is not None and sched_row[0] is not None else None
+    expected_env = policy.normalize_evidence_environment(tenant_env)
+    if events:
+        for ev in events:
+            p = ev.get("payload") or {}
+            if str(p.get("task_id") or "") != str(task_id):
+                continue
+            if expected_account is None and p.get("bound_account_id"):
+                expected_account = str(p["bound_account_id"])
+            if p.get("bound_environment"):
+                ev_env = policy.normalize_evidence_environment(p["bound_environment"])
+                if ev_env is not None:
+                    expected_env = ev_env
+    return expected_account, expected_env
 
 
 def aggregate_work(
@@ -195,12 +231,33 @@ def aggregate_work(
     target_work_status = agg.work_status
     target_group_status = agg.group_status
 
-    # SD-W-10：不得在沒有正式 CompletionEvidence 時把 Work 標為 COMPLETED。
+    # SD-W-10 / §7：不得在缺少符合 postcondition 的正式 CompletionEvidence 時把 Work 標為 COMPLETED。
+    tasks_by_id = {str(t["id"]): t for t in tasks if t["kind"] == "ACTION"}
+    valid_evidence: list[dict[str, Any]] = []
+    valid_task_ids: set[str] = set()
+    for ev in evidence:
+        tid = str(ev["task_id"]) if ev.get("task_id") is not None else None
+        if tid is None or tid not in tasks_by_id:
+            valid_evidence.append(ev)
+            continue
+        task_row = tasks_by_id[tid]
+        exp_acc, exp_env = _task_expected_account_and_env(
+            conn, tenant_id=tenant_id, work_id=work_id, task_id=tid, events=events
+        )
+        ok, _reasons = policy.verify_stored_completion_evidence(
+            task=task_row,
+            evidence=ev,
+            expected_account_id=exp_acc,
+            expected_environment=exp_env,
+        )
+        if ok:
+            valid_evidence.append(ev)
+            valid_task_ids.add(tid)
+
     if target_work_status == "COMPLETED":
-        evidenced_tasks = {str(e["task_id"]) for e in evidence if e.get("task_id") is not None}
         required_done_tasks = {c["id"] for c in children if c.get("required", True) and c["status"] == "DONE"}
-        missing_evidence = required_done_tasks - evidenced_tasks
-        if not evidence or missing_evidence:
+        missing_evidence = required_done_tasks - valid_task_ids
+        if not valid_evidence or missing_evidence:
             target_work_status = "VERIFYING"
             target_group_status = "VERIFYING"
 
@@ -214,7 +271,7 @@ def aggregate_work(
             new_status=target_group_status,
         )
 
-    synced_conditions = _sync_completion_conditions(work, tasks, evidence)
+    synced_conditions = _sync_completion_conditions(work, tasks, valid_evidence)
 
     if target_work_status == work["status"] and target_work_status in {"RUNNING", "VERIFYING"} and synced_conditions is None:
         return work
@@ -259,7 +316,7 @@ def aggregate_work(
         payload["cancellation"] = {"reason": "未送出的子項已停止"}
     elif target_work_status == "COMPLETED":
         payload["completion_record"] = {
-            "evidence_refs": [{"tenant_id": tenant_id, "id": str(e["id"])} for e in evidence],
+            "evidence_refs": [{"tenant_id": tenant_id, "id": str(e["id"])} for e in valid_evidence],
             "verifier_version": VERIFIER_VERSION,
             "completed_at": now,
             "completion_contract_version": work["completion_contract_version"],
@@ -610,16 +667,28 @@ def process_inbound_event(
     fail_reason: str | None = None,
     evidence_type: str | None = None,
     escalation_owner: dict[str, Any] | None = None,
+    observed_sales_state: str | None = None,
+    channel: str | None = None,
+    listing_id: str | None = None,
+    observed_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """透過 inbox 去重/衝突隔離、序列檢查及 lease/fence 套用外部事件。"""
+    """透過 inbox 去重/衝突隔離、序列檢查、postcondition 證據驗證及 lease/fence 套用外部事件。"""
     r = _repos()
     norm_outcome = _normalize_inbound_outcome(outcome)
+    inbox_env = policy.normalize_evidence_environment(environment)
     raw_payload = {
         "task_id": task_id,
         "outcome": norm_outcome,
+        "connector_account_id": connector_account_id,
+        "environment": environment,
         "external_ref": external_ref,
+        "listing_id": listing_id,
         "source_sequence": source_sequence,
         "source_revision": source_revision,
+        "observed_sales_state": observed_sales_state,
+        "channel": channel,
+        "evidence_type": evidence_type,
+        "observed_payload": dict(observed_payload) if observed_payload is not None else None,
         "waiting_on": waiting_on,
     }
     raw_hash = _canonical_hash(raw_payload)
@@ -628,7 +697,7 @@ def process_inbound_event(
         tenant_id=tenant_id,
         event_id=event_id,
         connector_account_id=connector_account_id,
-        environment=environment,
+        environment=inbox_env,
         producer=producer,
         source_event_id=source_event_id,
         raw_hash=raw_hash,
@@ -732,6 +801,45 @@ def process_inbound_event(
         r["outbox_inbox"].mark_inbox_processed(conn, tenant_id=tenant_id, event_id=inbox_event_id, processed_at=now)
         return {"inbox_outcome": inbox_result.outcome, "applied": False, "classification": "IGNORED_UNSENT"}
 
+    events = r["work"].list_work_events(conn, tenant_id=tenant_id, work_id=work_id)
+    expected_account_id, expected_environment = _task_expected_account_and_env(
+        conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id, events=events
+    )
+
+    verification_reasons: tuple[str, ...] = ()
+    verified: policy.PostconditionVerification | None = None
+    if norm_outcome == "SUCCEEDED":
+        verified = policy.verify_completion_postcondition(
+            operation=str(task.get("operation") or ""),
+            postcondition=task.get("postcondition") or {},
+            request_snapshot=task.get("request_snapshot") or {},
+            evidence_type=evidence_type,
+            source_account=connector_account_id,
+            environment=environment,
+            external_ref=external_ref,
+            listing_id=listing_id,
+            source_revision=source_revision,
+            observed_sales_state=observed_sales_state,
+            channel=channel,
+            observed_payload=observed_payload,
+            expected_account_id=expected_account_id,
+            expected_environment=expected_environment,
+        )
+        if not verified.valid:
+            verification_reasons = verified.reasons
+    else:
+        snap_acc = (task.get("request_snapshot") or {}).get("account") or (task.get("request_snapshot") or {}).get("account_id")
+        if isinstance(snap_acc, dict):
+            snap_acc = snap_acc.get("id")
+        exp_acc = expected_account_id or (str(snap_acc) if snap_acc else None)
+        non_ok_reasons: list[str] = []
+        if connector_account_id is not None and exp_acc is not None and str(connector_account_id).strip() != str(exp_acc).strip():
+            non_ok_reasons.append("SOURCE_ACCOUNT_MISMATCH")
+        if environment is not None and expected_environment is not None:
+            if inbox_env is None or inbox_env != expected_environment:
+                non_ok_reasons.append("ENVIRONMENT_MISMATCH")
+        verification_reasons = tuple(non_ok_reasons)
+
     lease = r["execution"].acquire_lease(
         conn,
         tenant_id=tenant_id,
@@ -758,22 +866,110 @@ def process_inbound_event(
         started_at=now,
         request_ref=inbox_event_id,
     )
+
+    if verification_reasons:
+        untrusted_source = bool(
+            set(verification_reasons)
+            & {"SOURCE_ACCOUNT_MISMATCH", "ENVIRONMENT_MISMATCH", "MISSING_SOURCE_ACCOUNT"}
+        )
+        safe_ext_ref = (
+            external_ref
+            if external_ref is not None and not str(external_ref).strip().lower().startswith("inbox:")
+            else None
+        )
+        if norm_outcome == "SUCCEEDED" and not untrusted_source and lease["status"] != "UNKNOWN":
+            new_task_status = "VERIFYING"
+        elif lease["status"] in ("UNKNOWN", "WAITING", "VERIFYING"):
+            new_task_status = lease["status"]
+        else:
+            new_task_status = "VERIFYING"
+        obs_outcome = "UNKNOWN" if new_task_status == "UNKNOWN" else "PENDING"
+        r["execution"].append_observation(
+            conn,
+            tenant_id=tenant_id,
+            attempt_id=attempt_id,
+            sequence=1,
+            observed_at=now,
+            transport_result="RESPONSE_RECEIVED",
+            outcome=obs_outcome,
+            external_ref=safe_ext_ref,
+            evidence_ref=None,
+        )
+        next_run = next_check_at or now
+        updated_task = r["execution"].update_task_status(
+            conn,
+            tenant_id=tenant_id,
+            task_id=task_id,
+            expected_revision=lease["revision"],
+            new_status=new_task_status,
+            fence_token=fence,
+            next_run_at=next_run,
+        )
+        sched_state = "UNKNOWN" if new_task_status == "UNKNOWN" else "PENDING"
+        conn.execute(
+            """
+            UPDATE operation_schedule SET state = %s
+            WHERE tenant_id = %s AND task_id = %s AND state NOT IN ('DONE', 'CANCELLED')
+            """,
+            (sched_state, tenant_id, task_id),
+        )
+        verify_payload = {
+            "task_id": task_id,
+            "inbox_event_id": inbox_event_id,
+            "source_sequence": source_sequence,
+            "outcome": norm_outcome,
+            "external_ref": safe_ext_ref,
+            "verification_reasons": list(verification_reasons),
+            "requires_reconcile": True,
+        }
+        r["work"].append_work_event(
+            conn,
+            tenant_id=tenant_id,
+            work_id=work_id,
+            event_type="execution.inbound_verification_required",
+            schema_version="1.0",
+            payload=verify_payload,
+            occurred_at=now,
+        )
+        _append_work_outbox(
+            conn,
+            tenant_id=tenant_id,
+            work_id=work_id,
+            event_type="execution.inbound_verification_required",
+            payload=verify_payload,
+            now=now,
+        )
+        r["outbox_inbox"].mark_inbox_processed(conn, tenant_id=tenant_id, event_id=inbox_event_id, processed_at=now)
+        r["execution"].release_lease(conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
+        work = aggregate_work(conn, tenant_id=tenant_id, work_id=work_id, now=now)
+        return {
+            "inbox_outcome": inbox_result.outcome,
+            "applied": False,
+            "classification": "NEEDS_VERIFICATION",
+            "verification_reasons": verification_reasons,
+            "task": updated_task,
+            "work": work,
+            "evidence": None,
+        }
+
     obs_outcome = "SUCCEEDED" if norm_outcome == "SUCCEEDED" else ("FAILED" if norm_outcome in ("FAILED", "CANCELLED") else norm_outcome)
     evidence_obj = None
     evidence_ref_str = None
-    if norm_outcome == "SUCCEEDED":
+    resolved_external_ref = external_ref
+    if norm_outcome == "SUCCEEDED" and verified is not None:
         ev_id = str(uuid.uuid4())
+        resolved_external_ref = verified.external_ref
         evidence_obj = r["work"].create_completion_evidence(
             conn,
             tenant_id=tenant_id,
             evidence_id=ev_id,
             work_id=work_id,
             task_id=task_id,
-            evidence_type=evidence_type or "CHANNEL_PUBLICATION_READBACK",
-            source_account=connector_account_id,
-            environment=environment,
-            external_ref=external_ref or f"inbox:{inbox_event_id}",
-            source_revision=source_revision,
+            evidence_type=verified.evidence_type or "CHANNEL_PUBLICATION_READBACK",
+            source_account=verified.source_account,
+            environment=verified.environment or "MOCK",
+            external_ref=verified.external_ref or "",
+            source_revision=verified.source_revision,
             observed_at=now,
             verified_at=now,
             payload_ref=f"inbox:{inbox_event_id}",
@@ -790,7 +986,7 @@ def process_inbound_event(
         observed_at=now,
         transport_result="RESPONSE_RECEIVED",
         outcome=obs_outcome,
-        external_ref=external_ref,
+        external_ref=resolved_external_ref,
         evidence_ref=evidence_ref_str,
     )
 

@@ -223,12 +223,27 @@ class InMemoryExecutionStorage:
     ) -> int:
         return conn._append_outbox_unlocked(tenant_id, aggregate_type, aggregate_id, event_type, payload, occurred_at, resource_revision)
 
+    def get_task_binding_context(self, conn, *, tenant_id: str, task_id: str) -> dict[str, Any]:
+        sched = conn._schedules.get((tenant_id, task_id))
+        return {
+            "tenant_environment": conn._tenant_environments.get(tenant_id),
+            "schedule_account_id": (sched or {}).get("account_id"),
+        }
+
     def get_reconciliation_context(self, conn, *, tenant_id: str, work_id: str, task_id: str) -> dict[str, Any]:
         ctx: dict[str, Any] = {}
         for ev in conn._work_events.get((tenant_id, work_id), []):
             p = ev.get("payload") or {}
             if str(p.get("task_id") or "") == str(task_id):
-                for key in ("reconciliation_token", "external_reference", "waiting_on"):
+                for key in (
+                    "reconciliation_token",
+                    "external_reference",
+                    "waiting_on",
+                    "bound_account_id",
+                    "bound_environment",
+                    "bound_contract_version",
+                    "bound_api_product_version",
+                ):
                     if p.get(key) is not None:
                         ctx[key] = p[key]
         return ctx
@@ -316,6 +331,7 @@ class InMemoryWorkbenchRepository:
         self._schedules: dict[tuple[str, str], dict[str, Any]] = {}
         self._auth_blocked: dict[tuple[str, str], tuple[bool, bool]] = {}
         self._capabilities: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+        self._tenant_environments: dict[str, str] = {}
 
     def as_execution_storage(self) -> InMemoryExecutionStorage:
         return InMemoryExecutionStorage(self)
@@ -378,6 +394,10 @@ class InMemoryWorkbenchRepository:
                 if ob["id"] == obligation_id:
                     ob["status"] = "DELIVERED"
 
+    def seed_tenant_environment(self, tenant_id: str, environment: str) -> None:
+        with self._lock:
+            self._tenant_environments[tenant_id] = str(environment).upper()
+
     def seed_schedule(
         self,
         tenant_id: str,
@@ -387,6 +407,7 @@ class InMemoryWorkbenchRepository:
         due_at: str,
         state: str = "SCHEDULED",
         source_revision_current: bool = True,
+        account_id: str | None = None,
     ) -> None:
         with self._lock:
             self._schedules[(tenant_id, task_id)] = {
@@ -396,6 +417,7 @@ class InMemoryWorkbenchRepository:
                 "due_at": due_at,
                 "state": state,
                 "source_revision_current": source_revision_current,
+                "account_id": account_id,
             }
 
     def set_schedule_auth(self, tenant_id: str, work_id: str, *, authorization_valid: bool, approval_hash_matches: bool = True) -> None:
@@ -586,10 +608,41 @@ class InMemoryWorkbenchRepository:
         target_work_status = agg.work_status
         target_group_status = agg.group_status
 
+        tasks_by_id = {str(t["id"]): t for t in tasks if t["kind"] == "ACTION"}
+        valid_evidence: list[dict[str, Any]] = []
+        valid_task_ids: set[str] = set()
+        for ev in evidence:
+            tid_ref = ev.get("task_id")
+            tid = str(tid_ref["id"] if isinstance(tid_ref, dict) else tid_ref) if tid_ref is not None else None
+            if tid is None or tid not in tasks_by_id:
+                valid_evidence.append(ev)
+                continue
+            sched = self._schedules.get((tenant_id, tid))
+            exp_acc = (sched or {}).get("account_id")
+            exp_env = policy.normalize_evidence_environment(self._tenant_environments.get(tenant_id))
+            for wev in evs:
+                p = wev.get("payload") or {}
+                if str(p.get("task_id") or "") != tid:
+                    continue
+                if exp_acc is None and p.get("bound_account_id"):
+                    exp_acc = str(p["bound_account_id"])
+                if p.get("bound_environment"):
+                    ev_env = policy.normalize_evidence_environment(p["bound_environment"])
+                    if ev_env is not None:
+                        exp_env = ev_env
+            ok, _reasons = policy.verify_stored_completion_evidence(
+                task=tasks_by_id[tid],
+                evidence=ev,
+                expected_account_id=exp_acc,
+                expected_environment=exp_env,
+            )
+            if ok:
+                valid_evidence.append(ev)
+                valid_task_ids.add(tid)
+
         if target_work_status == "COMPLETED":
-            evidenced = {e["task_id"]["id"] for e in evidence if e.get("task_id")}
             required_done = {c["id"] for c in children if c.get("required", True) and c["status"] == "DONE"}
-            if not evidence or (required_done - evidenced):
+            if not valid_evidence or (required_done - valid_task_ids):
                 target_work_status = "VERIFYING"
                 target_group_status = "VERIFYING"
 
@@ -599,9 +652,12 @@ class InMemoryWorkbenchRepository:
             group_task["revision"] += 1
             group_task["updated_at"] = now
 
-        # Sync completion_conditions
+        # Sync completion_conditions using verified evidence only
         cond_changed = False
-        ev_by_task = {e["task_id"]["id"]: e["id"] for e in evidence if e.get("task_id")}
+        ev_by_task = {
+            str(e["task_id"]["id"] if isinstance(e["task_id"], dict) else e["task_id"]): e["id"]
+            for e in valid_evidence if e.get("task_id")
+        }
         for t in tasks:
             if t["id"] in ev_by_task:
                 ch = (t.get("request_snapshot") or {}).get("channel")
@@ -989,23 +1045,36 @@ class InMemoryWorkbenchRepository:
         connector_account_id: str | None = None,
         waiting_on: str | None = None,
         fail_reason: str | None = None,
+        evidence_type: str | None = None,
         escalation_owner: dict[str, Any] | None = None,
+        observed_sales_state: str | None = None,
+        channel: str | None = None,
+        listing_id: str | None = None,
+        observed_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         upper = outcome.upper()
         norm_outcome = (
             "SUCCEEDED" if upper in ("CONFIRMED", "LIVE_VERIFIED", "SUCCEEDED")
             else ("FAILED" if upper in ("REJECTED", "FAILED") else ("PENDING" if upper in ("PENDING", "WAITING") else upper))
         )
+        inbox_env = policy.normalize_evidence_environment(environment)
         raw_payload = {
             "task_id": task_id,
             "outcome": norm_outcome,
+            "connector_account_id": connector_account_id,
+            "environment": environment,
             "external_ref": external_ref,
+            "listing_id": listing_id,
             "source_sequence": source_sequence,
             "source_revision": source_revision,
+            "observed_sales_state": observed_sales_state,
+            "channel": channel,
+            "evidence_type": evidence_type,
+            "observed_payload": dict(observed_payload) if observed_payload is not None else None,
             "waiting_on": waiting_on,
         }
         raw_hash = _canonical_hash(raw_payload)
-        key = (tenant_id, connector_account_id, environment, producer, source_event_id)
+        key = (tenant_id, connector_account_id, inbox_env, producer, source_event_id)
 
         with self._lock:
             existing = self._inbox.get(key)
@@ -1093,6 +1162,55 @@ class InMemoryWorkbenchRepository:
                     "escalation": copy.deepcopy(open_esc), "escalation_created": esc_created,
                 }
 
+            evs = self._work_events.get((tenant_id, work_id), [])
+            sched = self._schedules.get((tenant_id, task_id))
+            exp_acc = (sched or {}).get("account_id")
+            exp_env = policy.normalize_evidence_environment(self._tenant_environments.get(tenant_id))
+            for wev in evs:
+                p = wev.get("payload") or {}
+                if str(p.get("task_id") or "") != task_id:
+                    continue
+                if exp_acc is None and p.get("bound_account_id"):
+                    exp_acc = str(p["bound_account_id"])
+                if p.get("bound_environment"):
+                    ev_env = policy.normalize_evidence_environment(p["bound_environment"])
+                    if ev_env is not None:
+                        exp_env = ev_env
+
+            verification_reasons: tuple[str, ...] = ()
+            verified: policy.PostconditionVerification | None = None
+            if norm_outcome == "SUCCEEDED":
+                verified = policy.verify_completion_postcondition(
+                    operation=str(task.get("operation") or ""),
+                    postcondition=task.get("postcondition") or {},
+                    request_snapshot=task.get("request_snapshot") or {},
+                    evidence_type=evidence_type,
+                    source_account=connector_account_id,
+                    environment=environment,
+                    external_ref=external_ref,
+                    listing_id=listing_id,
+                    source_revision=source_revision,
+                    observed_sales_state=observed_sales_state,
+                    channel=channel,
+                    observed_payload=observed_payload,
+                    expected_account_id=exp_acc,
+                    expected_environment=exp_env,
+                )
+                if not verified.valid:
+                    verification_reasons = verified.reasons
+            else:
+                snap_acc = (task.get("request_snapshot") or {}).get("account") or (task.get("request_snapshot") or {}).get("account_id")
+                if isinstance(snap_acc, dict):
+                    snap_acc = snap_acc.get("id")
+                eff_acc = exp_acc or (str(snap_acc) if snap_acc else None)
+                non_ok_reasons: list[str] = []
+                if connector_account_id is not None and eff_acc is not None and str(connector_account_id).strip() != str(eff_acc).strip():
+                    non_ok_reasons.append("SOURCE_ACCOUNT_MISMATCH")
+                if environment is not None and exp_env is not None:
+                    if inbox_env is None or inbox_env != exp_env:
+                        non_ok_reasons.append("ENVIRONMENT_MISMATCH")
+                verification_reasons = tuple(non_ok_reasons)
+
             storage = self.as_execution_storage()
             lease = storage.acquire_lease(
                 self, tenant_id=tenant_id, task_id=task_id, holder=f"inbox:{producer}",
@@ -1106,22 +1224,86 @@ class InMemoryWorkbenchRepository:
                 attempt_kind="VERIFY", fence_token=fence, request_hash=lease["request_hash"],
                 started_at=now, request_ref=inbox_event_id,
             )
+            if verification_reasons:
+                untrusted = bool(
+                    set(verification_reasons)
+                    & {"SOURCE_ACCOUNT_MISMATCH", "ENVIRONMENT_MISMATCH", "MISSING_SOURCE_ACCOUNT"}
+                )
+                safe_ext_ref = (
+                    external_ref
+                    if external_ref is not None and not str(external_ref).strip().lower().startswith("inbox:")
+                    else None
+                )
+                if norm_outcome == "SUCCEEDED" and not untrusted and lease["status"] != "UNKNOWN":
+                    new_status = "VERIFYING"
+                elif lease["status"] in ("UNKNOWN", "WAITING", "VERIFYING"):
+                    new_status = lease["status"]
+                else:
+                    new_status = "VERIFYING"
+                obs_outcome = "UNKNOWN" if new_status == "UNKNOWN" else "PENDING"
+                storage.append_observation(
+                    self, tenant_id=tenant_id, attempt_id=att["id"], observed_at=now,
+                    transport_result="RESPONSE_RECEIVED", outcome=obs_outcome,
+                    external_ref=safe_ext_ref, evidence_ref=None,
+                )
+                updated_task = storage.update_task_status(
+                    self, tenant_id=tenant_id, task_id=task_id, expected_revision=lease["revision"],
+                    new_status=new_status, fence_token=fence, next_run_at=now,
+                )
+                storage.update_schedule_state(
+                    self, tenant_id=tenant_id, task_id=task_id,
+                    new_state="UNKNOWN" if new_status == "UNKNOWN" else "PENDING",
+                )
+                self._append_work_event_unlocked(
+                    tenant_id, work_id, "execution.inbound_verification_required",
+                    {
+                        "task_id": task_id,
+                        "inbox_event_id": inbox_event_id,
+                        "source_sequence": source_sequence,
+                        "outcome": norm_outcome,
+                        "external_ref": safe_ext_ref,
+                        "verification_reasons": list(verification_reasons),
+                        "requires_reconcile": True,
+                    },
+                    now,
+                )
+                self._inbox[key]["processing_status"] = "PROCESSED"
+                self._inbox[key]["processed_at"] = now
+                storage.release_lease(self, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
+                work = self._aggregate_work_unlocked(tenant_id, work_id, now)
+                return {
+                    "inbox_outcome": inbox_outcome,
+                    "applied": False,
+                    "classification": "NEEDS_VERIFICATION",
+                    "verification_reasons": verification_reasons,
+                    "task": updated_task,
+                    "work": work,
+                    "evidence": None,
+                }
+
             ev_obj = None
             ev_id = None
-            if norm_outcome == "SUCCEEDED":
+            resolved_external_ref = external_ref
+            if norm_outcome == "SUCCEEDED" and verified is not None:
                 ev_id = str(uuid.uuid4())
+                resolved_external_ref = verified.external_ref
                 ev_obj = storage.create_completion_evidence(
                     self, tenant_id=tenant_id, evidence_id=ev_id, work_id=work_id, task_id=task_id,
-                    evidence_type="CHANNEL_PUBLICATION_READBACK", environment=environment,
-                    external_ref=external_ref or f"inbox:{inbox_event_id}", source_account=connector_account_id,
-                    source_revision=source_revision, observed_at=now, verifier_version="execution-inbound-v1",
-                    payload_hash=raw_hash, payload_ref=f"inbox:{inbox_event_id}",
+                    evidence_type=verified.evidence_type or "CHANNEL_PUBLICATION_READBACK",
+                    environment=verified.environment or "MOCK",
+                    external_ref=verified.external_ref or "",
+                    source_account=verified.source_account,
+                    source_revision=verified.source_revision,
+                    observed_at=now,
+                    verifier_version="execution-inbound-v1",
+                    payload_hash=raw_hash,
+                    payload_ref=f"inbox:{inbox_event_id}",
                 )
             storage.append_observation(
                 self, tenant_id=tenant_id, attempt_id=att["id"], observed_at=now,
                 transport_result="RESPONSE_RECEIVED",
                 outcome="SUCCEEDED" if norm_outcome == "SUCCEEDED" else ("FAILED" if norm_outcome in ("FAILED", "CANCELLED") else norm_outcome),
-                external_ref=external_ref, evidence_ref=ev_id,
+                external_ref=resolved_external_ref, evidence_ref=ev_id,
             )
             new_status = {"SUCCEEDED": "DONE", "FAILED": "FAILED", "CANCELLED": "FAILED", "PENDING": "WAITING", "UNKNOWN": "UNKNOWN"}[norm_outcome]
             updated_task = storage.update_task_status(

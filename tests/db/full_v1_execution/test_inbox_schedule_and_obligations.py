@@ -33,12 +33,15 @@ def test_inbox_dedupe_conflict_stale_and_contradiction_in_pg(
     work_id = work_factory(tenant_a, case_factory(tenant_a))
     task_id = str(uuid.uuid4())
     owner = {"actor_kind": "EMPLOYEE", "actor_id": str(uuid.uuid4())}
+    acct_id = str(uuid.uuid4())
+    wrong_acct_id = str(uuid.uuid4())
 
     with db.tenant_transaction(conn, tenant_a):
         execution_repository.create_execution_task(
             conn, tenant_id=tenant_a, task_id=task_id, work_id=work_id, kind="ACTION",
             operation="publication.update", business_key=f"pub:{task_id}", request_hash=HASH,
-            request_snapshot={"channel": "WEB"}, postcondition_version="v1", postcondition={},
+            request_snapshot={"channel": "WEB", "account": acct_id, "resource_revision": 1},
+            postcondition_version="v1", postcondition={"channel_live_with_evidence": True},
             deadline="2026-12-16T01:00:00+00:00",
         )
         claimed = execution_repository.claim_unsent_task_for_dispatch(
@@ -59,27 +62,107 @@ def test_inbox_dedupe_conflict_stale_and_contradiction_in_pg(
         assert len(escs1) == 1 and escs2 == []
         assert execution_repository.get_execution_task(conn, tenant_id=tenant_a, task_id=task_id)["status"] == "UNKNOWN"
 
-        # 序列 2 到達 -> DONE + CompletionEvidence
-        applied = engine.process_inbound_event(
+        # 1) 缺 external_ref / 帳號 / 版本 / 上架狀態的 CONFIRMED -> NEEDS_VERIFICATION、0 證據、保留查核
+        inc = engine.process_inbound_event(
             conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
-            source_event_id="evt-2", producer="ota", outcome="CONFIRMED",
-            external_ref="ota-ext-1", source_sequence=2, now="2026-12-16T02:10:00+00:00",
+            source_event_id="evt-incomplete", producer="ota", outcome="CONFIRMED",
+            external_ref=None, source_sequence=1, now="2026-12-16T02:06:00+00:00",
+        )
+        assert not inc["applied"] and inc["classification"] == "NEEDS_VERIFICATION"
+        assert "MISSING_EXTERNAL_REF" in inc["verification_reasons"]
+        assert "MISSING_SOURCE_ACCOUNT" in inc["verification_reasons"]
+        assert "MISSING_SOURCE_REVISION" in inc["verification_reasons"]
+        assert "MISSING_OR_INVALID_SALES_STATE" in inc["verification_reasons"]
+        assert execution_repository.get_execution_task(conn, tenant_id=tenant_a, task_id=task_id)["status"] == "UNKNOWN"
+        assert work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=work_id) == []
+
+        # 缺值重播 -> DUPLICATE，仍不得結案
+        inc_dup = engine.process_inbound_event(
+            conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
+            source_event_id="evt-incomplete", producer="ota", outcome="CONFIRMED",
+            external_ref=None, source_sequence=1, now="2026-12-16T02:06:30+00:00",
+        )
+        assert inc_dup["inbox_outcome"] == "duplicate" and not inc_dup["applied"]
+        assert work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=work_id) == []
+
+        # 2) 錯帳號（帶高序號 99 不得污染 last_applied_event_sequence）
+        bad_acc = engine.process_inbound_event(
+            conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
+            source_event_id="evt-wrong-acct", producer="ota", outcome="CONFIRMED",
+            connector_account_id=wrong_acct_id, environment="MOCK",
+            external_ref="ota-listing-1", source_revision="1",
+            observed_sales_state="LIVE_VERIFIED", channel="WEB",
+            source_sequence=99, now="2026-12-16T02:07:00+00:00",
+        )
+        assert not bad_acc["applied"] and bad_acc["classification"] == "NEEDS_VERIFICATION"
+        assert "SOURCE_ACCOUNT_MISMATCH" in bad_acc["verification_reasons"]
+        assert work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=work_id) == []
+
+        # 3) 錯環境（tenant_a 為 TEST/MOCK，傳 SANDBOX）
+        bad_env = engine.process_inbound_event(
+            conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
+            source_event_id="evt-wrong-env", producer="ota", outcome="CONFIRMED",
+            connector_account_id=acct_id, environment="SANDBOX",
+            external_ref="ota-listing-1", source_revision="1",
+            observed_sales_state="LIVE_VERIFIED", channel="WEB",
+            source_sequence=2, now="2026-12-16T02:07:30+00:00",
+        )
+        assert not bad_env["applied"] and bad_env["classification"] == "NEEDS_VERIFICATION"
+        assert "ENVIRONMENT_MISMATCH" in bad_env["verification_reasons"]
+
+        # 4) 錯版本（期望 1，收到 999）
+        bad_rev = engine.process_inbound_event(
+            conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
+            source_event_id="evt-wrong-rev", producer="ota", outcome="CONFIRMED",
+            connector_account_id=acct_id, environment="MOCK",
+            external_ref="ota-listing-1", source_revision="999",
+            observed_sales_state="LIVE_VERIFIED", channel="WEB",
+            source_sequence=2, now="2026-12-16T02:08:00+00:00",
+        )
+        assert not bad_rev["applied"] and bad_rev["classification"] == "NEEDS_VERIFICATION"
+        assert "SOURCE_REVISION_MISMATCH" in bad_rev["verification_reasons"]
+
+        # 5) 非上架狀態（SUBMITTED）
+        bad_state = engine.process_inbound_event(
+            conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
+            source_event_id="evt-not-live", producer="ota", outcome="CONFIRMED",
+            connector_account_id=acct_id, environment="MOCK",
+            external_ref="ota-listing-1", source_revision="1",
+            observed_sales_state="SUBMITTED", channel="WEB",
+            source_sequence=2, now="2026-12-16T02:08:30+00:00",
+        )
+        assert not bad_state["applied"] and bad_state["classification"] == "NEEDS_VERIFICATION"
+        assert "MISSING_OR_INVALID_SALES_STATE" in bad_state["verification_reasons"]
+        assert work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=work_id) == []
+
+        # 6) 序列 2 合法讀回到達 -> DONE + CompletionEvidence + COMPLETED
+        valid_kwargs = dict(
+            tenant_id=tenant_a, task_id=task_id, source_event_id="evt-2", producer="ota",
+            outcome="CONFIRMED", connector_account_id=acct_id, environment="MOCK",
+            external_ref="ota-listing-1", source_revision="1",
+            observed_sales_state="LIVE_VERIFIED", channel="WEB", source_sequence=2,
+        )
+        applied = engine.process_inbound_event(
+            conn, event_id=str(uuid.uuid4()), now="2026-12-16T02:10:00+00:00", **valid_kwargs
         )
         assert applied["applied"] and applied["work"]["status"] == "COMPLETED"
+        evs = work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=work_id)
+        assert len(evs) == 1
+        assert evs[0]["source_account"] == acct_id
+        assert evs[0]["environment"] == "MOCK"
+        assert evs[0]["external_ref"] == "ota-listing-1"
+        assert evs[0]["source_revision"] == "1"
 
-        # 同 event_id + 同 payload 重播 -> DUPLICATE no-op
+        # 同 source_event_id + 同 payload 重播 -> DUPLICATE no-op
         dup = engine.process_inbound_event(
-            conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
-            source_event_id="evt-2", producer="ota", outcome="CONFIRMED",
-            external_ref="ota-ext-1", source_sequence=2, now="2026-12-16T02:11:00+00:00",
+            conn, event_id=str(uuid.uuid4()), now="2026-12-16T02:11:00+00:00", **valid_kwargs
         )
         assert dup["inbox_outcome"] == "duplicate" and not dup["applied"]
 
-        # 同 event_id + 不同 payload -> CONFLICT quarantined
+        # 同 source_event_id + 不同 payload -> CONFLICT quarantined
         conf = engine.process_inbound_event(
-            conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
-            source_event_id="evt-2", producer="ota", outcome="FAILED",
-            external_ref="ota-ext-1", source_sequence=2, now="2026-12-16T02:12:00+00:00",
+            conn, event_id=str(uuid.uuid4()), now="2026-12-16T02:12:00+00:00",
+            **{**valid_kwargs, "outcome": "FAILED"},
         )
         assert conf["inbox_outcome"] == "conflict"
         assert conn.execute("SELECT count(*) FROM inbox_event_conflict WHERE tenant_id = %s", (tenant_a,)).fetchone()[0] == 1
@@ -88,22 +171,62 @@ def test_inbox_dedupe_conflict_stale_and_contradiction_in_pg(
         stale = engine.process_inbound_event(
             conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
             source_event_id="evt-1", producer="ota", outcome="PENDING",
-            external_ref="ota-ext-1", source_sequence=1, now="2026-12-16T02:13:00+00:00",
+            connector_account_id=acct_id, environment="MOCK",
+            external_ref="ota-listing-1", source_sequence=1, now="2026-12-16T02:13:00+00:00",
         )
         assert stale["classification"] == "STALE" and not stale["applied"]
 
         # 終態後矛盾事件 -> CONTRADICTION（不回退 DONE、保留原證據、觸發查核/Escalation）
-        # 先把之前 UNKNOWN 逾期的 Escalation 解掉以觀察新的矛盾 Escalation
         work_repository.resolve_escalation(conn, tenant_id=tenant_a, escalation_id=escs1[0]["id"], resolution_ref="checked")
         contra = engine.process_inbound_event(
             conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
             source_event_id="evt-3", producer="ota", outcome="FAILED",
-            external_ref="ota-ext-1", source_sequence=3, now="2026-12-16T02:14:00+00:00",
+            connector_account_id=acct_id, environment="MOCK",
+            external_ref="ota-listing-1", source_sequence=3, now="2026-12-16T02:14:00+00:00",
             escalation_owner=owner,
         )
         assert contra["classification"] == "CONTRADICTION" and contra["escalation_created"]
         assert work_repository.get_work(conn, tenant_id=tenant_a, work_id=work_id)["status"] == "COMPLETED"
         assert len(work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=work_id)) == 1
+
+
+def test_invalid_stored_completion_evidence_keeps_work_verifying_in_pg(
+    conn, tenant_a, case_factory, work_factory,
+):
+    """Finding 2 回歸（PG）：aggregate_work 必須核對證據內容（帳號/環境/版號/非 inbox ref）。"""
+    work_id = work_factory(tenant_a, case_factory(tenant_a))
+    task_id = str(uuid.uuid4())
+    acct_id = str(uuid.uuid4())
+    with db.tenant_transaction(conn, tenant_a):
+        execution_repository.create_execution_task(
+            conn, tenant_id=tenant_a, task_id=task_id, work_id=work_id, kind="ACTION",
+            operation="publication.update", business_key=f"pub:{task_id}", request_hash=HASH,
+            request_snapshot={"channel": "WEB", "account": acct_id, "resource_revision": 2},
+            postcondition_version="v1", postcondition={"channel_live_with_evidence": True},
+        )
+        execution_repository.update_task_status(
+            conn, tenant_id=tenant_a, task_id=task_id, expected_revision=1, new_status="DONE"
+        )
+        # 寫入錯帳號 + 錯版號 + inbox 偽造 ref 的證據 -> aggregate 仍維持 VERIFYING
+        work_repository.create_completion_evidence(
+            conn, tenant_id=tenant_a, evidence_id=str(uuid.uuid4()), work_id=work_id, task_id=task_id,
+            evidence_type="CHANNEL_PUBLICATION_READBACK", source_account=str(uuid.uuid4()),
+            environment="MOCK", external_ref="inbox:fake", source_revision="1",
+            observed_at=NOW, verified_at=NOW, payload_hash="a" * 64, verifier_version="v1",
+        )
+        assert engine.aggregate_work(conn, tenant_id=tenant_a, work_id=work_id, now=NOW)["status"] == "VERIFYING"
+
+        # 補齊合法讀回證據後才 COMPLETED
+        good_ev_id = str(uuid.uuid4())
+        work_repository.create_completion_evidence(
+            conn, tenant_id=tenant_a, evidence_id=good_ev_id, work_id=work_id, task_id=task_id,
+            evidence_type="CHANNEL_PUBLICATION_READBACK", source_account=acct_id,
+            environment="MOCK", external_ref="ota-real-listing-2", source_revision="2",
+            observed_at=NOW, verified_at=NOW, payload_hash="b" * 64, verifier_version="v1",
+        )
+        done = engine.aggregate_work(conn, tenant_id=tenant_a, work_id=work_id, now=NOW)
+        assert done["status"] == "COMPLETED"
+        assert [r["id"] for r in done["completion_record"]["evidence_refs"]] == [good_ev_id]
 
 
 def _create_approved_publication_work(
@@ -303,8 +426,11 @@ def test_capability_account_version_and_missing_evidence_fail_closed_to_worker_b
     no_auth_ver = str(uuid.uuid4())
     conn_a = make_mock_connector(tenant_id, acc_a, t0)
     calls_a: list[str] = []
+    reconcile_calls_a: list[str] = []
     orig_submit_a = conn_a.submit_publication
+    orig_reconcile_a = conn_a.reconcile
     conn_a.submit_publication = lambda *a, **kw: (calls_a.append(a[1]), orig_submit_a(*a, **kw))[1]  # type: ignore[method-assign]
+    conn_a.reconcile = lambda *a, **kw: (reconcile_calls_a.append(a[1]), orig_reconcile_a(*a, **kw))[1]  # type: ignore[method-assign]
     repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
     worker_a = ExecutionWorker(repo.as_execution_storage(), conn_a)
 
@@ -378,8 +504,11 @@ def test_capability_account_version_and_missing_evidence_fail_closed_to_worker_b
     # D) 雙帳號隔離：A 先 GRANTED 後 WITHDRAWN，B 較新 GRANTED -> A 仍阻擋、B 合法派送、A 補新 GRANTED 後才派送
     conn_b = make_mock_connector(tenant_id, acc_b, t2)
     calls_b: list[str] = []
+    reconcile_calls_b: list[str] = []
     orig_submit_b = conn_b.submit_publication
+    orig_reconcile_b = conn_b.reconcile
     conn_b.submit_publication = lambda *a, **kw: (calls_b.append(a[1]), orig_submit_b(*a, **kw))[1]  # type: ignore[method-assign]
+    conn_b.reconcile = lambda *a, **kw: (reconcile_calls_b.append(a[1]), orig_reconcile_b(*a, **kw))[1]  # type: ignore[method-assign]
     worker_b = ExecutionWorker(repo.as_execution_storage(), conn_b)
 
     case_b = create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id)
@@ -403,16 +532,80 @@ def test_capability_account_version_and_missing_evidence_fail_closed_to_worker_b
     assert calls_a == []
     assert repo.get_task(tenant_id, task_a["id"])["status"] == "NEW"
 
-    # B 的任務經實際 worker 邊界合法派送並查核完成（避免 worker_a 誤用帳號 A 的 connector 查核帳號 B）
+    # 77264aee Finding 1 回歸：A 撤回 B 有效時，worker_a 跑全租戶排程與直接指定 B 皆不得用 A 寫入、消耗授權或搶 B lease
+    sched_by_a = worker_a.run_due_schedules(tenant_id, as_of=exec_now, holder="w-a-sched", now=exec_now)
+    entry_b_from_a = next(r for r in sched_by_a if r["task_id"] == task_b["id"])
+    assert entry_b_from_a["action"] == "BLOCK"
+    assert "CONNECTOR_ACCOUNT_MISMATCH" in entry_b_from_a["reasons"]
+    direct_b_from_a = worker_a.dispatch_task(tenant_id, task_b["id"], holder="w-a-direct", now=exec_now)
+    assert direct_b_from_a["action"] == "BLOCK"
+    assert direct_b_from_a["outcome"] == "CONNECTOR_MISMATCH"
+    assert calls_a == [] and reconcile_calls_a == [] and calls_b == []
+    assert repo.get_task(tenant_id, task_b["id"])["status"] == "NEW"
+    with repo.short_tx(tenant_id) as conn:
+        b_row = conn.execute(
+            "SELECT status, lease_holder, lease_fence_token, authorization_use_id FROM execution_task WHERE tenant_id = %s AND id = %s",
+            (tenant_id, task_b["id"]),
+        ).fetchone()
+        b_attempts = conn.execute(
+            "SELECT count(*) FROM execution_attempt WHERE tenant_id = %s AND task_id = %s",
+            (tenant_id, task_b["id"]),
+        ).fetchone()[0]
+        b_dispatch_events = conn.execute(
+            "SELECT count(*) FROM work_event WHERE tenant_id = %s AND work_id = %s AND event_type = 'execution.dispatch_started'",
+            (tenant_id, work_b["id"]),
+        ).fetchone()[0]
+        b_dispatch_outbox = conn.execute(
+            "SELECT count(*) FROM outbox_event WHERE tenant_id = %s AND aggregate_id = %s AND event_type = 'execution.dispatch_started'",
+            (tenant_id, task_b["id"]),
+        ).fetchone()[0]
+    assert b_row == ("NEW", None, None, None)
+    assert b_attempts == 0 and b_dispatch_events == 0 and b_dispatch_outbox == 0
+
+    # B 的任務經實際 worker_b 正常派送一次
     res_b = worker_b.dispatch_task(tenant_id, task_b["id"], holder="w-b", now=exec_now)
     assert res_b["outcome"] == "PENDING"
     assert calls_b == [task_b["business_key"]]
     assert repo.get_task(tenant_id, task_b["id"])["status"] == "WAITING"
-    assert calls_a == []
+    assert calls_a == [] and reconcile_calls_a == []
+
+    # B 已送出後，worker_a（全租戶排程/直接 dispatch/直接 reconcile）與錯環境/錯版本重啟 worker 皆不得查核 B
+    with repo.short_tx(tenant_id) as conn:
+        attempts_b_before = conn.execute(
+            "SELECT count(*) FROM execution_attempt WHERE tenant_id = %s AND task_id = %s",
+            (tenant_id, task_b["id"]),
+        ).fetchone()[0]
+    sched_after_b_sent = worker_a.run_due_schedules(tenant_id, as_of=exec_now, holder="w-a-sched2", now=exec_now)
+    assert next(r for r in sched_after_b_sent if r["task_id"] == task_b["id"])["action"] == "BLOCK"
+    assert worker_a.dispatch_task(tenant_id, task_b["id"], holder="w-a-disp2", now=exec_now)["action"] == "BLOCK"
+    assert worker_a.reconcile_task(tenant_id, task_b["id"], holder="w-a-rec", now=exec_now)["action"] == "BLOCK"
+    assert reconcile_calls_a == []
+
+    wrong_restarts = [
+        ("CONNECTOR_ENVIRONMENT_MISMATCH", make_mock_connector(tenant_id, acc_b, t2, environment="sandbox")),
+        ("CONNECTOR_CONTRACT_VERSION_MISMATCH", make_mock_connector(tenant_id, acc_b, t2, contract_version="wrong-v99")),
+        ("CONNECTOR_API_VERSION_MISMATCH", make_mock_connector(tenant_id, acc_b, t2, api_product_version="mock-v2")),
+    ]
+    for exp_reason, bad_conn in wrong_restarts:
+        bad_w = ExecutionWorker(repo.as_execution_storage(), bad_conn)
+        rr = bad_w.reconcile_task(tenant_id, task_b["id"], holder="bad-restart", now=(now_dt + timedelta(seconds=8)).isoformat())
+        assert rr["action"] == "BLOCK" and exp_reason in rr["reasons"]
+    with repo.short_tx(tenant_id) as conn:
+        attempts_b_after_blocks = conn.execute(
+            "SELECT count(*) FROM execution_attempt WHERE tenant_id = %s AND task_id = %s",
+            (tenant_id, task_b["id"]),
+        ).fetchone()[0]
+    assert attempts_b_after_blocks == attempts_b_before
+
+    # 重啟同帳號 B + 同環境 test + 同版本 worker 正常一次查核完成
     conn_b.advance_review(tenant_id, task_b["business_key"], "LIVE_VERIFIED")
-    done_b = worker_b.reconcile_task(tenant_id, task_b["id"], holder="w-b", now=(now_dt + timedelta(seconds=10)).isoformat())
+    worker_b_restarted = ExecutionWorker(repo.as_execution_storage(), conn_b)
+    done_b = worker_b_restarted.reconcile_task(tenant_id, task_b["id"], holder="w-b-restart", now=(now_dt + timedelta(seconds=10)).isoformat())
     assert done_b["outcome"] == "SUCCEEDED"
     assert done_b["work"]["status"] == "COMPLETED"
+    assert calls_b == [task_b["business_key"]]
+    assert reconcile_calls_b == [task_b["business_key"]]
+    assert len(repo.list_evidence_for_work(tenant_id, work_b["id"])) == 1
 
     # A 補回較新 GRANTED 後，經實際 worker 合法派送成功
     with repo.short_tx(tenant_id) as conn:

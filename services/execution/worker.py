@@ -45,6 +45,177 @@ def _ref_id(val: Any) -> str:
     return str(val)
 
 
+def _canonical_connector_env(value: Any) -> str | None:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    upper = raw.upper()
+    if upper in ("TEST", "MOCK"):
+        return "TEST"
+    if upper in ("SANDBOX", "PRODUCTION"):
+        return upper
+    return upper
+
+
+def _extract_snapshot_account_id(snapshot: dict[str, Any], *, tenant_id: str) -> tuple[str | None, bool]:
+    """Return ``(account_id, invalid)`` from task request_snapshot."""
+    for key in ("account", "account_id", "source_account_id"):
+        if key not in snapshot or snapshot.get(key) is None:
+            continue
+        raw = snapshot.get(key)
+        if isinstance(raw, dict):
+            ref_tenant = raw.get("tenant_id")
+            if ref_tenant is not None and str(ref_tenant) != str(tenant_id):
+                return None, True
+            acc = raw.get("id")
+        else:
+            acc = raw
+        if not isinstance(acc, str) or not acc.strip():
+            return None, True
+        return acc.strip(), False
+    return None, False
+
+
+def _extract_connector_identity(connector: Any) -> dict[str, Any]:
+    account = getattr(connector, "account", None)
+    tenant_id = getattr(account, "tenant_id", None) if account is not None else None
+    raw_acc = (
+        getattr(account, "account_id", None)
+        if account is not None
+        else getattr(connector, "_account_id", None)
+    )
+    account_id = raw_acc.strip() if isinstance(raw_acc, str) and raw_acc.strip() else None
+    raw_env = (
+        getattr(account, "environment", None)
+        if account is not None
+        else getattr(connector, "_environment", None)
+    )
+    environment = _canonical_connector_env(raw_env)
+    raw_contract = (
+        getattr(account, "contract_version", None)
+        if account is not None
+        else getattr(connector, "contract_version", None)
+    )
+    contract_version = raw_contract.strip() if isinstance(raw_contract, str) and raw_contract.strip() else None
+    raw_api = (
+        getattr(account, "api_product_version", None)
+        if account is not None
+        else getattr(connector, "api_product_version", None)
+    )
+    api_product_version = raw_api.strip() if isinstance(raw_api, str) and raw_api.strip() else None
+    return {
+        "tenant_id": str(tenant_id) if tenant_id is not None else None,
+        "account_id": account_id,
+        "environment": environment,
+        "contract_version": contract_version,
+        "api_product_version": api_product_version,
+    }
+
+
+def _validate_connector_binding(
+    connector: Any,
+    *,
+    tenant_id: str,
+    task: dict[str, Any],
+    binding_ctx: dict[str, Any] | None = None,
+    reconcile_ctx: dict[str, Any] | None = None,
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    """Verify the selected connector matches the task's approved account, environment, and versions."""
+    if connector is None:
+        return ("CONNECTOR_UNBOUND",), {}
+
+    bctx = binding_ctx or {}
+    rctx = reconcile_ctx or {}
+    reasons: list[str] = []
+    conn_id = _extract_connector_identity(connector)
+
+    task_tenant = str(task.get("tenant_id") or tenant_id)
+    if task_tenant != str(tenant_id):
+        reasons.append("CONNECTOR_TENANT_MISMATCH")
+    elif conn_id["tenant_id"] is not None and conn_id["tenant_id"] != str(tenant_id):
+        reasons.append("CONNECTOR_TENANT_MISMATCH")
+
+    snapshot = task.get("request_snapshot") if isinstance(task.get("request_snapshot"), dict) else {}
+    snap_acc, snap_acc_invalid = _extract_snapshot_account_id(snapshot, tenant_id=tenant_id)
+    sched_acc_raw = bctx.get("schedule_account_id")
+    sched_acc = str(sched_acc_raw).strip() if sched_acc_raw is not None and str(sched_acc_raw).strip() else None
+    bound_acc_raw = rctx.get("bound_account_id")
+    bound_acc = str(bound_acc_raw).strip() if bound_acc_raw is not None and str(bound_acc_raw).strip() else None
+
+    expected_accounts = [a for a in (snap_acc, sched_acc, bound_acc) if a is not None]
+    expected_account_id: str | None = None
+    if snap_acc_invalid:
+        reasons.append("CONNECTOR_ACCOUNT_MISMATCH")
+    elif len(set(expected_accounts)) > 1:
+        reasons.append("CONNECTOR_ACCOUNT_MISMATCH")
+    elif not expected_accounts:
+        reasons.append("CONNECTOR_ACCOUNT_MISSING")
+    else:
+        expected_account_id = expected_accounts[0]
+        if conn_id["account_id"] is None or conn_id["account_id"] != expected_account_id:
+            reasons.append("CONNECTOR_ACCOUNT_MISMATCH")
+
+    snap_env = _canonical_connector_env(snapshot.get("environment"))
+    tenant_env = _canonical_connector_env(bctx.get("tenant_environment"))
+    bound_env = _canonical_connector_env(rctx.get("bound_environment"))
+    expected_envs = [e for e in (snap_env, tenant_env, bound_env) if e is not None]
+    expected_environment: str | None = None
+    if len(set(expected_envs)) > 1:
+        reasons.append("CONNECTOR_ENVIRONMENT_MISMATCH")
+    elif conn_id["environment"] is None:
+        reasons.append("CONNECTOR_ENVIRONMENT_MISMATCH")
+    elif expected_envs:
+        expected_environment = expected_envs[0]
+        if conn_id["environment"] != expected_environment:
+            reasons.append("CONNECTOR_ENVIRONMENT_MISMATCH")
+
+    snap_contract_raw = (
+        snapshot.get("contract_version")
+        or snapshot.get("service_or_policy_version")
+        or task.get("postcondition_version")
+    )
+    snap_contract = (
+        snap_contract_raw.strip() if isinstance(snap_contract_raw, str) and snap_contract_raw.strip() else None
+    )
+    bound_contract_raw = rctx.get("bound_contract_version")
+    bound_contract = (
+        bound_contract_raw.strip() if isinstance(bound_contract_raw, str) and bound_contract_raw.strip() else None
+    )
+    if snap_contract is not None and bound_contract is not None and snap_contract != bound_contract:
+        reasons.append("CONNECTOR_CONTRACT_VERSION_MISMATCH")
+    elif bound_contract is not None:
+        if conn_id["contract_version"] != bound_contract:
+            reasons.append("CONNECTOR_CONTRACT_VERSION_MISMATCH")
+    elif conn_id["contract_version"] is not None and snap_contract is not None:
+        if conn_id["contract_version"] != snap_contract:
+            reasons.append("CONNECTOR_CONTRACT_VERSION_MISMATCH")
+
+    snap_api_raw = snapshot.get("api_product_version")
+    snap_api = snap_api_raw.strip() if isinstance(snap_api_raw, str) and snap_api_raw.strip() else None
+    bound_api_raw = rctx.get("bound_api_product_version")
+    bound_api = bound_api_raw.strip() if isinstance(bound_api_raw, str) and bound_api_raw.strip() else None
+    expected_apis = [a for a in (snap_api, bound_api) if a is not None]
+    if len(set(expected_apis)) > 1:
+        reasons.append("CONNECTOR_API_VERSION_MISMATCH")
+    elif expected_apis:
+        if conn_id["api_product_version"] != expected_apis[0]:
+            reasons.append("CONNECTOR_API_VERSION_MISMATCH")
+
+    bound_info = {
+        "account_id": conn_id["account_id"],
+        "environment": conn_id["environment"],
+        "evidence_environment": policy.normalize_evidence_environment(conn_id["environment"]),
+        "contract_version": conn_id["contract_version"],
+        "api_product_version": conn_id["api_product_version"],
+        "expected_account_id": expected_account_id,
+        "expected_environment": expected_environment,
+        "expected_evidence_environment": policy.normalize_evidence_environment(expected_environment),
+    }
+    return tuple(dict.fromkeys(reasons)), bound_info
+
+
 class PostgresExecutionStorage:
     """以 db/repository 實作 ExecutionWorker 的短交易儲存邊界。"""
 
@@ -236,6 +407,26 @@ class PostgresExecutionStorage:
             resource_revision=resource_revision,
         )
 
+    def get_task_binding_context(self, conn, *, tenant_id: str, task_id: str) -> dict[str, Any]:
+        env_row = conn.execute("SELECT environment FROM tenant WHERE id = %s", (tenant_id,)).fetchone()
+        tenant_env = str(env_row[0]).upper() if env_row is not None and env_row[0] else None
+        sched_row = conn.execute(
+            """
+            SELECT v.account_id
+            FROM operation_schedule s
+            JOIN source_version v
+              ON (s.tenant_id, s.source_version_id, s.source_version_revision)
+               = (v.tenant_id, v.id, v.revision)
+            WHERE s.tenant_id = %s AND s.task_id = %s
+            """,
+            (tenant_id, task_id),
+        ).fetchone()
+        sched_account_id = str(sched_row[0]) if sched_row is not None and sched_row[0] is not None else None
+        return {
+            "tenant_environment": tenant_env,
+            "schedule_account_id": sched_account_id,
+        }
+
     def get_reconciliation_context(self, conn, *, tenant_id: str, work_id: str, task_id: str) -> dict[str, Any]:
         from db.repository import work_repository
         events = work_repository.list_work_events(conn, tenant_id=tenant_id, work_id=work_id)
@@ -243,12 +434,17 @@ class PostgresExecutionStorage:
         for ev in events:
             p = ev.get("payload") or {}
             if str(p.get("task_id") or "") == str(task_id):
-                if p.get("reconciliation_token"):
-                    ctx["reconciliation_token"] = p["reconciliation_token"]
-                if p.get("external_reference"):
-                    ctx["external_reference"] = p["external_reference"]
-                if p.get("waiting_on"):
-                    ctx["waiting_on"] = p["waiting_on"]
+                for key in (
+                    "reconciliation_token",
+                    "external_reference",
+                    "waiting_on",
+                    "bound_account_id",
+                    "bound_environment",
+                    "bound_contract_version",
+                    "bound_api_product_version",
+                ):
+                    if p.get(key) is not None:
+                        ctx[key] = p[key]
         return ctx
 
     def update_schedule_state(self, conn, *, tenant_id: str, task_id: str, new_state: str) -> None:
@@ -354,6 +550,7 @@ class ExecutionWorker:
         reconcile_after_seconds: float = 60.0,
         dispatcher: Callable[[dict[str, Any], str], OperationResult] | None = None,
         reconciler: Callable[[dict[str, Any], str, str], OperationResult] | None = None,
+        connector_resolver: Callable[[str, dict[str, Any]], Any | None] | None = None,
     ) -> None:
         self._storage = storage
         self._connector = connector
@@ -361,20 +558,36 @@ class ExecutionWorker:
         self._reconcile_after_seconds = reconcile_after_seconds
         self._dispatcher = dispatcher
         self._reconciler = reconciler
+        self._connector_resolver = connector_resolver
 
-    def _default_reconcile_token(self, tenant_id: str, task: dict[str, Any]) -> str:
-        account = getattr(self._connector, "account", None)
+    def _resolve_connector(self, tenant_id: str, task: dict[str, Any]) -> Any:
+        if self._connector_resolver is not None:
+            return self._connector_resolver(tenant_id, task)
+        return self._connector
+
+    def _default_reconcile_token(self, tenant_id: str, task: dict[str, Any], connector: Any = None) -> str:
+        target = connector if connector is not None else self._connector
+        account = getattr(target, "account", None)
         if account is not None:
             return account.reference("publication.reconcile", task["business_key"])
         return f"recon-{tenant_id}:{task['business_key']}"
 
-    def _call_dispatch(self, tenant_id: str, task: dict[str, Any], now: str, *, simulate_response_lost: bool) -> OperationResult:
+    def _call_dispatch(
+        self,
+        tenant_id: str,
+        task: dict[str, Any],
+        now: str,
+        *,
+        simulate_response_lost: bool,
+        connector: Any = None,
+    ) -> OperationResult:
         if self._dispatcher is not None:
             return self._dispatcher(task, now)
+        target = connector if connector is not None else self._connector
         snap = task.get("request_snapshot") or {}
         channel = snap.get("channel") or "WEB"
         version = str(snap.get("resource_revision") or task["revision"])
-        return self._connector.submit_publication(
+        return target.submit_publication(
             tenant_id,
             task["business_key"],
             channel,
@@ -383,10 +596,19 @@ class ExecutionWorker:
             simulate_response_lost=simulate_response_lost,
         )
 
-    def _call_reconcile(self, tenant_id: str, task: dict[str, Any], token: str, now: str) -> OperationResult:
+    def _call_reconcile(
+        self,
+        tenant_id: str,
+        task: dict[str, Any],
+        token: str,
+        now: str,
+        *,
+        connector: Any = None,
+    ) -> OperationResult:
         if self._reconciler is not None:
             return self._reconciler(task, token, now)
-        return self._connector.reconcile(tenant_id, task["business_key"], token, now)
+        target = connector if connector is not None else self._connector
+        return target.reconcile(tenant_id, task["business_key"], token, now)
 
     def dispatch_task(
         self,
@@ -403,8 +625,11 @@ class ExecutionWorker:
         simulate_response_lost: bool = False,
         aggregate: bool = True,
     ) -> dict[str, Any]:
-        # TX1：共同閘道驗證狀態/到期/來源/歸屬/授權/能力、競爭取得 lease/fence、寫入不可變 attempt 與 outbox。
+        # TX1：先核對 connector 與批准帳號/環境/版本綁定，再驗證狀態/到期/來源/歸屬/授權/能力、
+        # 競爭取得 lease/fence、寫入不可變 attempt、work_event 綁定上下文與 outbox。
         effective_as_of = as_of or now
+        selected_connector: Any = None
+        bound_info: dict[str, Any] = {}
         with self._storage.short_tx(tenant_id) as conn:
             task = self._storage.get_task(conn, tenant_id=tenant_id, task_id=task_id)
             if task is None:
@@ -415,6 +640,22 @@ class ExecutionWorker:
             delegate_reconcile = step == "RECONCILE"
 
             if not delegate_reconcile:
+                binding_ctx = self._storage.get_task_binding_context(conn, tenant_id=tenant_id, task_id=task_id)
+                selected_connector = self._resolve_connector(tenant_id, task)
+                bind_reasons, bound_info = _validate_connector_binding(
+                    selected_connector,
+                    tenant_id=tenant_id,
+                    task=task,
+                    binding_ctx=binding_ctx,
+                )
+                if bind_reasons:
+                    return {
+                        "task": task,
+                        "outcome": "CONNECTOR_MISMATCH",
+                        "action": "BLOCK",
+                        "reasons": bind_reasons,
+                    }
+
                 work_id = _ref_id(task["work_id"])
                 work = self._storage.get_work(conn, tenant_id=tenant_id, work_id=work_id)
                 if work is None:
@@ -520,13 +761,32 @@ class ExecutionWorker:
                         started_at=now,
                     )
                     self._storage.update_schedule_state(conn, tenant_id=tenant_id, task_id=task_id, new_state="SENT")
+                    dispatch_payload = {
+                        "task_id": task_id,
+                        "attempt_id": attempt_id,
+                        "fence_token": fence,
+                        "business_key": claimed["business_key"],
+                        "bound_account_id": bound_info.get("account_id"),
+                        "bound_environment": bound_info.get("environment"),
+                        "bound_contract_version": bound_info.get("contract_version"),
+                        "bound_api_product_version": bound_info.get("api_product_version"),
+                    }
+                    self._storage.append_work_event(
+                        conn,
+                        tenant_id=tenant_id,
+                        work_id=_ref_id(claimed["work_id"]),
+                        event_type="execution.dispatch_started",
+                        payload=dispatch_payload,
+                        occurred_at=now,
+                        resource_revision=claimed["revision"],
+                    )
                     self._storage.append_outbox_event(
                         conn,
                         tenant_id=tenant_id,
                         aggregate_type="EXECUTION_TASK",
                         aggregate_id=task_id,
                         event_type="execution.dispatch_started",
-                        payload={"task_id": task_id, "attempt_id": attempt_id, "fence_token": fence, "business_key": claimed["business_key"]},
+                        payload=dispatch_payload,
                         occurred_at=now,
                         resource_revision=claimed["revision"],
                     )
@@ -534,10 +794,18 @@ class ExecutionWorker:
 
         if delegate_reconcile:
             res = self.reconcile_task(tenant_id, task_id, holder=holder, now=now, aggregate=aggregate)
+            if res.get("action") == "BLOCK":
+                return res
             return {**res, "action": "RECONCILE"}
 
         # 外部 I/O 在資料庫短交易外執行。
-        result = self._call_dispatch(tenant_id, task, now, simulate_response_lost=simulate_response_lost)
+        result = self._call_dispatch(
+            tenant_id,
+            task,
+            now,
+            simulate_response_lost=simulate_response_lost,
+            connector=selected_connector,
+        )
         if simulate_crash_after_external:
             raise RuntimeError("simulated worker crash after external dispatch before TX2")
 
@@ -550,6 +818,8 @@ class ExecutionWorker:
             result=result,
             now=now,
             aggregate=aggregate,
+            connector=selected_connector,
+            bound_info=bound_info,
         )
         return {**res, "action": "DISPATCH"}
 
@@ -562,7 +832,9 @@ class ExecutionWorker:
         now: str,
         aggregate: bool = True,
     ) -> dict[str, Any]:
-        # TX1：取得查核 lease/fence 並記錄唯讀 RECONCILE 嘗試。
+        # TX1：核對 connector 綁定（帳號、環境與版本）後，才取得查核 lease/fence 並記錄唯讀 RECONCILE 嘗試。
+        selected_connector: Any = None
+        bound_info: dict[str, Any] = {}
         with self._storage.short_tx(tenant_id) as conn:
             task = self._storage.get_task(conn, tenant_id=tenant_id, task_id=task_id)
             if task is None:
@@ -571,6 +843,24 @@ class ExecutionWorker:
                 return {"task": task, "outcome": f"ALREADY_{task['status']}"}
             if task["status"] not in policy.SENT_OPEN:
                 return {"task": task, "outcome": f"NOT_DISPATCHED_{task['status']}"}
+            work_id = _ref_id(task["work_id"])
+            binding_ctx = self._storage.get_task_binding_context(conn, tenant_id=tenant_id, task_id=task_id)
+            ctx = self._storage.get_reconciliation_context(conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id)
+            selected_connector = self._resolve_connector(tenant_id, task)
+            bind_reasons, bound_info = _validate_connector_binding(
+                selected_connector,
+                tenant_id=tenant_id,
+                task=task,
+                binding_ctx=binding_ctx,
+                reconcile_ctx=ctx,
+            )
+            if bind_reasons:
+                return {
+                    "task": task,
+                    "outcome": "CONNECTOR_MISMATCH",
+                    "action": "BLOCK",
+                    "reasons": bind_reasons,
+                }
             lease = self._storage.acquire_lease(
                 conn,
                 tenant_id=tenant_id,
@@ -594,12 +884,13 @@ class ExecutionWorker:
                 request_hash=lease["request_hash"],
                 started_at=now,
             )
-            ctx = self._storage.get_reconciliation_context(conn, tenant_id=tenant_id, work_id=_ref_id(lease["work_id"]), task_id=task_id)
-            token = ctx.get("reconciliation_token") or self._default_reconcile_token(tenant_id, lease)
+            token = ctx.get("reconciliation_token") or self._default_reconcile_token(
+                tenant_id, lease, connector=selected_connector
+            )
             task = lease
 
         # 外部唯讀查核在資料庫交易外執行。
-        result = self._call_reconcile(tenant_id, task, token, now)
+        result = self._call_reconcile(tenant_id, task, token, now, connector=selected_connector)
         return self._commit_observation(
             tenant_id=tenant_id,
             task_id=task_id,
@@ -609,6 +900,8 @@ class ExecutionWorker:
             result=result,
             now=now,
             aggregate=aggregate,
+            connector=selected_connector,
+            bound_info=bound_info,
         )
 
     def _commit_observation(
@@ -622,6 +915,8 @@ class ExecutionWorker:
         result: OperationResult,
         now: str,
         aggregate: bool,
+        connector: Any = None,
+        bound_info: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._storage.short_tx(tenant_id) as conn:
             current = self._storage.get_task(conn, tenant_id=tenant_id, task_id=task_id)
@@ -655,6 +950,10 @@ class ExecutionWorker:
                     "reconciliation_token": result.reconciliation_token,
                     "external_reference": result.external_reference,
                     "waiting_on": result.pending_reason,
+                    "bound_account_id": (bound_info or {}).get("account_id"),
+                    "bound_environment": (bound_info or {}).get("environment"),
+                    "bound_contract_version": (bound_info or {}).get("contract_version"),
+                    "bound_api_product_version": (bound_info or {}).get("api_product_version"),
                 })
                 sched_state = "PENDING"
             elif isinstance(result, Unknown):
@@ -674,53 +973,76 @@ class ExecutionWorker:
                     "reconciliation_token": result.reconciliation_token,
                     "reason_code": result.reason_code,
                     "waiting_on": result.reason_code,
+                    "bound_account_id": (bound_info or {}).get("account_id"),
+                    "bound_environment": (bound_info or {}).get("environment"),
+                    "bound_contract_version": (bound_info or {}).get("contract_version"),
+                    "bound_api_product_version": (bound_info or {}).get("api_product_version"),
                 })
                 sched_state = "UNKNOWN"
             elif isinstance(result, Succeeded):
-                new_status = "DONE"
-                obs_outcome = "SUCCEEDED"
-                external_ref = result.external_reference
-                evidence_id = str(uuid.uuid4())
-                account = getattr(self._connector, "account", None)
-                source_account = account.account_id if account is not None else getattr(self._connector, "_account_id", "mock-ota-account")
-                env = (getattr(self._connector, "_environment", "SANDBOX") or "SANDBOX").upper()
-                if env == "TEST":
-                    env = "MOCK"
-                op = str(current.get("operation") or "")
-                if op.startswith("notification."):
-                    evidence_type = "NOTIFICATION_DELIVERED"
-                elif op.startswith(("booking.", "supplier.")):
-                    evidence_type = "BOOKING_CONFIRMATION_READBACK"
-                elif op.startswith("refund."):
-                    evidence_type = "REFUND_RECEIPT"
-                else:
-                    evidence_type = "CHANNEL_PUBLICATION_READBACK"
-                source_revision = result.source_revision or str(
-                    (current.get("request_snapshot") or {}).get("resource_revision") or current["revision"]
+                target_connector = connector if connector is not None else self._connector
+                conn_identity = _extract_connector_identity(target_connector)
+                binfo = bound_info or {}
+                source_account = binfo.get("account_id") or conn_identity.get("account_id")
+                env = policy.normalize_evidence_environment(
+                    binfo.get("evidence_environment") or binfo.get("environment") or conn_identity.get("environment")
                 )
-                evidence = self._storage.create_completion_evidence(
-                    conn,
-                    tenant_id=tenant_id,
-                    evidence_id=evidence_id,
-                    work_id=work_id,
-                    task_id=task_id,
-                    evidence_type=evidence_type,
+                ver = policy.verify_completion_postcondition(
+                    operation=str(current.get("operation") or ""),
+                    postcondition=current.get("postcondition") or {},
+                    request_snapshot=current.get("request_snapshot") or {},
                     source_account=source_account,
                     environment=env,
                     external_ref=result.external_reference,
-                    source_revision=source_revision,
-                    observed_at=result.observed_at,
-                    payload_hash=_canonical_hash(result.data),
-                    payload_ref=result.evidence_refs[0] if result.evidence_refs else None,
-                    verifier_version="service-revision-verifier-v1",
+                    source_revision=result.source_revision,
+                    observed_payload=result.data if isinstance(result.data, dict) else None,
+                    expected_account_id=binfo.get("expected_account_id"),
+                    expected_environment=binfo.get("expected_evidence_environment") or binfo.get("expected_environment"),
                 )
-                event_type = "execution.verified"
-                event_payload.update({
-                    "external_reference": result.external_reference,
-                    "evidence_id": evidence_id,
-                    "source_revision": source_revision,
-                })
-                sched_state = "DONE"
+                if not ver.valid:
+                    new_status = "VERIFYING"
+                    obs_outcome = "PENDING"
+                    external_ref = (
+                        result.external_reference
+                        if result.external_reference and not result.external_reference.lower().startswith("inbox:")
+                        else None
+                    )
+                    next_run = _add_seconds(now, self._reconcile_after_seconds)
+                    event_type = "execution.verification_incomplete"
+                    event_payload.update({
+                        "external_reference": external_ref,
+                        "verification_reasons": list(ver.reasons),
+                        "requires_reconcile": True,
+                    })
+                    sched_state = "PENDING"
+                else:
+                    new_status = "DONE"
+                    obs_outcome = "SUCCEEDED"
+                    external_ref = ver.external_ref
+                    evidence_id = str(uuid.uuid4())
+                    evidence = self._storage.create_completion_evidence(
+                        conn,
+                        tenant_id=tenant_id,
+                        evidence_id=evidence_id,
+                        work_id=work_id,
+                        task_id=task_id,
+                        evidence_type=ver.evidence_type or "CHANNEL_PUBLICATION_READBACK",
+                        source_account=ver.source_account,
+                        environment=ver.environment or "MOCK",
+                        external_ref=ver.external_ref or "",
+                        source_revision=ver.source_revision,
+                        observed_at=result.observed_at,
+                        payload_hash=_canonical_hash(result.data),
+                        payload_ref=result.evidence_refs[0] if result.evidence_refs else None,
+                        verifier_version="service-revision-verifier-v1",
+                    )
+                    event_type = "execution.verified"
+                    event_payload.update({
+                        "external_reference": ver.external_ref,
+                        "evidence_id": evidence_id,
+                        "source_revision": ver.source_revision,
+                    })
+                    sched_state = "DONE"
             elif isinstance(result, Failed):
                 new_status = "FAILED"
                 obs_outcome = "FAILED"

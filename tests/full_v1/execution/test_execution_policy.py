@@ -134,3 +134,86 @@ def test_return_keeps_human_work_and_reports_conflicts():
 def test_stale_ai_reply_rejected_after_takeover():
     assert policy.may_emit_reply(case_owner_revision=3, request_owner_revision=3)
     assert not policy.may_emit_reply(case_owner_revision=4, request_owner_revision=3)
+
+
+def test_aggregate_children_reports_verifying_when_only_verifying_left():
+    agg = policy.aggregate_children([child("WEB", "DONE"), child("PARTNER", "VERIFYING")])
+    assert agg.work_status == "VERIFYING" and agg.group_status == "VERIFYING"
+    assert not agg.can_complete
+    stopped = policy.aggregate_children([child("WEB", "CANCELLED"), child("PARTNER", "VERIFYING")], stopped=True)
+    assert stopped.work_status == "WAITING_EXTERNAL"
+
+
+def test_verify_completion_postcondition_and_stored_evidence_rules():
+    snap = {"channel": "WEB", "account": "acct-a", "resource_revision": 1}
+    pc = {"channel_live_with_evidence": True}
+    ok = policy.verify_completion_postcondition(
+        operation="publication.update",
+        postcondition=pc,
+        request_snapshot=snap,
+        source_account="acct-a",
+        environment="SANDBOX",
+        external_ref="ota-listing-1",
+        source_revision="1",
+        observed_sales_state="LIVE_VERIFIED",
+        channel="WEB",
+        expected_account_id="acct-a",
+        expected_environment="SANDBOX",
+    )
+    assert ok.valid and ok.evidence_type == "CHANNEL_PUBLICATION_READBACK"
+    assert ok.external_ref == "ota-listing-1"
+
+    bad_cases = [
+        ({"external_ref": None}, "MISSING_EXTERNAL_REF"),
+        ({"external_ref": "inbox:123"}, "MISSING_EXTERNAL_REF"),
+        ({"source_account": None}, "MISSING_SOURCE_ACCOUNT"),
+        ({"source_account": "acct-b"}, "SOURCE_ACCOUNT_MISMATCH"),
+        ({"environment": "MOCK"}, "ENVIRONMENT_MISMATCH"),
+        ({"source_revision": None}, "MISSING_SOURCE_REVISION"),
+        ({"source_revision": "2"}, "SOURCE_REVISION_MISMATCH"),
+        ({"observed_sales_state": None}, "MISSING_OR_INVALID_SALES_STATE"),
+        ({"observed_sales_state": "SUBMITTED"}, "MISSING_OR_INVALID_SALES_STATE"),
+        ({"channel": "PARTNER"}, "CHANNEL_MISMATCH"),
+        ({"listing_id": "other-listing"}, "LISTING_ID_MISMATCH"),
+    ]
+    base = dict(
+        operation="publication.update",
+        postcondition=pc,
+        request_snapshot=snap,
+        source_account="acct-a",
+        environment="SANDBOX",
+        external_ref="ota-listing-1",
+        source_revision="1",
+        observed_sales_state="LIVE_VERIFIED",
+        channel="WEB",
+        expected_account_id="acct-a",
+        expected_environment="SANDBOX",
+    )
+    for override, expected_reason in bad_cases:
+        res = policy.verify_completion_postcondition(**{**base, **override})
+        assert not res.valid and expected_reason in res.reasons, (override, res)
+
+    task = {"operation": "publication.update", "postcondition": pc, "request_snapshot": snap}
+    good_ev = {
+        "evidence_type": "CHANNEL_PUBLICATION_READBACK",
+        "source_account": "acct-a",
+        "environment": "SANDBOX",
+        "external_ref": "ota-listing-1",
+        "source_revision": "1",
+        "verified_at": "2026-12-17T01:05:00Z",
+        "payload_hash": "a" * 64,
+        "verifier_version": "v1",
+    }
+    assert policy.verify_stored_completion_evidence(
+        task=task, evidence=good_ev, expected_account_id="acct-a", expected_environment="SANDBOX"
+    ) == (True, ())
+    for patch, reason in [
+        ({"external_ref": "inbox:1"}, "MISSING_EXTERNAL_REF"),
+        ({"source_account": "acct-b"}, "SOURCE_ACCOUNT_MISMATCH"),
+        ({"source_revision": "9"}, "SOURCE_REVISION_MISMATCH"),
+        ({"environment": "MOCK"}, "ENVIRONMENT_MISMATCH"),
+    ]:
+        ok_ev, reasons = policy.verify_stored_completion_evidence(
+            task=task, evidence={**good_ev, **patch}, expected_account_id="acct-a", expected_environment="SANDBOX"
+        )
+        assert not ok_ev and reason in reasons
