@@ -38,8 +38,10 @@ class StopDuringFirstDispatchChannel(CountingChannel):
         return result
 
 
-def assert_consistent_views(service, work_id, status, channels, waiting_reason=None):
+def assert_consistent_views(service, connector, work_id, status, channels, *, waiting_reason=None, task_refs=None):
     """兩個正式讀取入口必須反映同一停止後待查狀態，且不可跨租戶讀取。"""
+    submissions = connector.submissions.copy()
+    lookups = connector.lookups.copy()
     for _ in range(2):
         (home,) = service.get_home_view(TENANT)
         detail = service.get_work_status(TENANT, work_id)
@@ -50,42 +52,70 @@ def assert_consistent_views(service, work_id, status, channels, waiting_reason=N
             assert detail["waiting_external"] is None
         else:
             assert detail["waiting_external"]["waiting_reason"] == waiting_reason
+            assert detail["waiting_external"]["task_refs"] == task_refs
         assert detail["channels"] == channels
         assert service.get_home_view(OTHER) == []
         with pytest.raises(WorkNotFoundError):
             service.get_work_status(OTHER, work_id)
+        assert connector.submissions == submissions
+        assert connector.lookups == lookups
 
 
 def test_stop_mixed_channels_keeps_only_sent_operation_in_reconciliation():
     connector = StopDuringFirstDispatchChannel()
-    service = WorkbenchService(repository=InMemoryWorkbenchRepository(), connector=connector)
+    repository = InMemoryWorkbenchRepository()
+    service = WorkbenchService(repository=repository, connector=connector)
     connector.service = service
     work_id = approve(service, ["WEB", "PARTNER"])
     connector.work_id = work_id
     web = (TENANT, f"publication.update:{work_id}:web")
     partner = (TENANT, f"publication.update:{work_id}:partner")
+    tasks = repository.list_tasks_for_work(TENANT, work_id)
+    web_task = next(task for task in tasks if task.get("request_snapshot", {}).get("channel") == "WEB")
+    partner_task = next(task for task in tasks if task.get("request_snapshot", {}).get("channel") == "PARTNER")
+    partner_ref = [{"tenant_id": TENANT, "id": partner_task["id"]}]
 
     stopped = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:04:00Z")
     assert connector.stop_result is not None
-    assert len(connector.stop_result["reconcile"]) == 1
-    assert len(connector.stop_result["cancelled"]) == 1
-    assert connector.submissions == Counter({web: 1})
+    assert connector.stop_result["reconcile"] == [partner_task["id"]]
+    assert connector.stop_result["cancelled"] == [web_task["id"]]
+    assert connector.submissions == Counter({partner: 1})
     assert stopped["status"] == "WAITING_EXTERNAL"
     assert_consistent_views(
-        service, work_id, "WAITING_EXTERNAL", {"WEB": "pending", "PARTNER": "cancelled"}, "KNOWN_PENDING"
+        service, connector, work_id, "WAITING_EXTERNAL", {"WEB": "cancelled", "PARTNER": "pending"},
+        waiting_reason="RESULT_UNKNOWN", task_refs=partner_ref,
     )
 
-    service.simulate_channel_review_result(TENANT, work_id, "WEB", "LIVE_VERIFIED")
-    reconciled = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:05:00Z")
-    assert reconciled["status"] == "PARTIAL"
-    assert connector.submissions == Counter({web: 1})
-    assert connector.lookups == Counter({web: 1})
-    assert partner not in connector.submissions
-    assert_consistent_views(service, work_id, "PARTIAL", {"WEB": "live", "PARTNER": "cancelled"})
+    # PARTNER's response was lost at dispatch, so the connector must read it back twice:
+    # the first reconciliation remains unknown and the late verified result is observed on the second.
+    service.simulate_channel_review_result(TENANT, work_id, "PARTNER", "LIVE_VERIFIED")
+    waiting = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:05:00Z")
+    assert waiting["status"] == "WAITING_EXTERNAL"
+    assert connector.submissions == Counter({partner: 1})
+    assert connector.lookups == Counter({partner: 1})
+    assert_consistent_views(
+        service, connector, work_id, "WAITING_EXTERNAL", {"WEB": "cancelled", "PARTNER": "pending"},
+        waiting_reason="RESULT_UNKNOWN", task_refs=partner_ref,
+    )
 
+    reconciled = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:06:00Z")
+    assert reconciled["status"] == "PARTIAL"
+    assert reconciled["partial_summary"] == {
+        "completed_items": ["PARTNER"],
+        "incomplete_items": [{"item": "WEB", "reason": "CANCELLED"}],
+        "as_of": "2026-12-18T01:06:00+00:00",
+    }
+    assert len(reconciled["completion_evidence"]) == 1
+    assert reconciled["completion_evidence"][0]["task_id"] == {"tenant_id": TENANT, "id": partner_task["id"]}
+    assert connector.submissions == Counter({partner: 1})
+    assert connector.lookups == Counter({partner: 2})
+    assert web not in connector.submissions
+    assert_consistent_views(service, connector, work_id, "PARTIAL", {"WEB": "cancelled", "PARTNER": "live"})
+
+    lookups_before_terminal_retries = connector.lookups.copy()
     for now in ("2026-12-18T01:06:00Z", "2026-12-18T01:07:00Z"):
         with pytest.raises(WorkPhaseMismatchError):
             service.run_worker_tick(TENANT, work_id, now)
-    assert connector.submissions == Counter({web: 1})
-    assert connector.lookups == Counter({web: 3})
-    assert partner not in connector.submissions
+    assert connector.submissions == Counter({partner: 1})
+    assert connector.lookups == lookups_before_terminal_retries
+    assert web not in connector.submissions
