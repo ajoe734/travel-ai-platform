@@ -43,7 +43,9 @@ def test_invalid_attempt_is_local(tmp_path, sample, invalid):
 def test_resolved_path_and_independent_receipts(tmp_path, sample):
     rows, receipt = sample
     (tmp_path / "alias.json").symlink_to("run.json")
-    write(tmp_path / "other.json", receipt)
+    # A separate receipt needs a distinct execution identity; copying the same
+    # bytes would be a second claim about the original run, not independence.
+    write(tmp_path / "other.json", dict(receipt, run_id="synthetic-3"))
     rows[0]["run_attempt"] = 1
     rows[1].update(receipt="alias.json", run_attempt="2")
     rows[2].update(receipt="other.json", run_attempt=3)

@@ -27,7 +27,9 @@ def test_conflicting_jobs(tmp_path, sample):
 
 def test_equivalent_jobs_and_independent_files(tmp_path, sample):
     rows, receipt = sample
-    write(tmp_path / "other.json", receipt)
+    # This is an independent receipt, rather than a byte-identical duplicate
+    # claiming a conflicting job for the same execution.
+    write(tmp_path / "other.json", dict(receipt, run_id="synthetic-3"))
     rows[0]["job"], rows[1]["job"] = " unit ", "unit"
     rows[2].update(receipt="other.json", job="integration")
     report = audit(tmp_path, rows)
