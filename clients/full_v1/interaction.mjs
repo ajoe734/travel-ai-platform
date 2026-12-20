@@ -20,6 +20,7 @@ function projection(group, result, context) {
     (object(data) || (data === null && view_state === 'UNAVAILABLE')) &&
     Array.isArray(actions) && actions.every(a => text(a) && Object.hasOwn(groups[group], a)) &&
     new Set(actions).size === actions.length, 'INVALID_RESPONSE');
+  if (actions.includes('consent') || actions.includes('accept')) check(text(data?.quote), 'MISSING_QUOTE');
   if (group === 'decision' && actions.includes('choose')) {
     decisionInfo(data);
     check(text(version), 'MISSING_VERSION');
@@ -203,6 +204,10 @@ export class Interaction {
     check(token === this.#serial && actions.includes(action), 'STALE_FORM');
     const body = copy(fields);
     validate(route.group, action, body);
+    if (action === 'consent' || action === 'accept') {
+      check(body.quote === data.quote, 'STALE_QUOTE');
+      if (data.expires_at) check(Date.parse(data.expires_at) > Date.now(), 'EXPIRED_QUOTE');
+    }
     if (action === 'choose' || action === 'submit') {
       const decision = action === 'submit' ? this.#approval?.decision : data;
       check(decision?.options.some(o => o.option_id === (action === 'choose' ? body.option_id : body.selected_option_id)), 'INVALID_OPTION');
