@@ -274,3 +274,21 @@ def mark_refund_awaiting_reconciliation(
              WHERE tenant_id = %s AND id = %s AND state IN ('SUBMITTED', 'PENDING', 'UNKNOWN')""",
         (state, json.dumps(evidence), tenant_id, refund_id),
     )
+
+
+
+def confirm_refund_without_effect(conn: psycopg.Connection, *, tenant_id: str, refund_id: str,
+                                  evidence: dict[str, Any]) -> None:
+    """由已驗證的原路查核回執直接解除保留，保留原始失敗證據。"""
+    if (not isinstance(evidence.get("key"), str) or not evidence["key"].strip()
+            or evidence.get("verified") is not True or evidence.get("no_effect") is not True
+            or evidence.get("state") != "FAILED" or not evidence.get("evidence")):
+        raise ValueError("requires verified no-effect evidence")
+    row = conn.execute("""UPDATE refund SET state='FAILED',evidence=%s
+        WHERE tenant_id=%s AND id=%s AND business_key=%s AND state IN ('SUBMITTED','PENDING','UNKNOWN')
+        RETURNING payment_id,amount_minor_units""",
+        (json.dumps(evidence), tenant_id, refund_id, evidence["key"])).fetchone()
+    if not row:
+        raise ValueError("refund is not awaiting this result")
+    conn.execute("""UPDATE payment SET reserved_amount_minor_units=reserved_amount_minor_units-%s
+        WHERE tenant_id=%s AND id=%s""", (row[1], tenant_id, row[0]))
