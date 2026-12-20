@@ -178,6 +178,7 @@ def test_pg_dispatch_crash_reconnect_recovers_by_business_key_without_extra_writ
             assert rec_intent.business_key == claimed.business_key
             assert rec_intent.expected_revision == claimed.expected_revision + 1
             assert rec_intent.purpose == "RECONCILIATION"
+            assert rec_intent.tenant_id == tenant
             claimed_row = publication_repository.get_publication(
                 ctx.conn, tenant_id=tenant, publication_id=claimed.publication_id,
             )
@@ -201,6 +202,7 @@ def test_pg_dispatch_crash_reconnect_recovers_by_business_key_without_extra_writ
             rec_intent.business_key,
             rec_intent.service_version,
             rec_intent.expected_revision,
+            tenant_id=tenant,
         )
         forged_dispatch = PublicationService().dispatch_publication(
             session=re_session, scope=re_scope, tenant_id=tenant, intent=forged_intent, connector=connector, now=rec_now,
@@ -210,8 +212,19 @@ def test_pg_dispatch_crash_reconnect_recovers_by_business_key_without_extra_writ
         assert forged_dispatch.message == "PUBLICATION_VERSION_CONFLICT"
         assert connector.write_calls == 1
 
-        # 外部讀取必須發生在交易外（連線 IDLE）。
+        # 外部讀取必須發生在交易外（連線 IDLE）；跨租戶（含無 token 與具 token）必須在 I/O 前拒絕。
         assert reconn.info.transaction_status == TransactionStatus.IDLE
+        for tok in (None, "tok-other"):
+            with pytest.raises(PublicationError, match="PUBLICATION_TENANT_MISMATCH"):
+                PublicationService().reconcile_publication(
+                    tenant_id=other["store"],
+                    intent=rec_intent,
+                    reconciliation_token=tok,
+                    connector=connector,
+                    now=rec_now,
+                )
+        assert connector.read_calls == 0
+        assert connector.reconcile_calls == 0
         readback = PublicationService().reconcile_publication(
             tenant_id=tenant, intent=rec_intent, reconciliation_token=None, connector=connector, now=rec_now,
         )
@@ -329,9 +342,22 @@ def test_pg_dual_connection_concurrent_recovery_allows_only_one_winner(
     assert winner.expected_revision == claimed.expected_revision + 1
     assert winner.purpose == "RECONCILIATION"
 
-    # 勝出方提交後已轉 UNKNOWN 且 updated_at 已刷新；第三條交易不得以相同 stale_cutoff 搶占。
+    # 勝出方提交後已轉 UNKNOWN 且 updated_at 已刷新；第三條交易無論省略 cutoff、直接呼 repository 或重傳相同 stale_cutoff 都不得搶占。
     with repo_db.connect(app_database_url) as third_conn:
         with full_v1.store_transaction(third_conn, tenant_id=tenant, actor_id=session.actor):
+            with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+                PublicationService().claim_reconciliation(
+                    third_conn,
+                    tenant_id=tenant,
+                    publication_id=claimed.publication_id,
+                    expected_revision=winner.expected_revision,
+                )
+            assert publication_repository.claim_publication_reconciliation(
+                third_conn,
+                tenant_id=tenant,
+                publication_id=claimed.publication_id,
+                expected_revision=winner.expected_revision,
+            ) is None
             with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
                 PublicationService().claim_reconciliation(
                     third_conn,
@@ -341,7 +367,7 @@ def test_pg_dual_connection_concurrent_recovery_allows_only_one_winner(
                     dispatch_stale_before=stale_cutoff,
                 )
 
-    # 勝出方復原 intent 不得透過 dispatch_publication 重送寫入，且仍可於交易外完成唯讀查回轉 LIVE。
+    # 勝出方復原 intent 不得透過 dispatch_publication 重送寫入，且完成一輪回寫後可正常省略 cutoff 續查並轉 LIVE。
     misdispatch = PublicationService().dispatch_publication(
         session=session, scope=scope, tenant_id=tenant, intent=winner, connector=connector, now=now,
     )
@@ -349,17 +375,46 @@ def test_pg_dual_connection_concurrent_recovery_allows_only_one_winner(
     assert misdispatch.code == "PUBLICATION_GUARD_REJECTED"
     assert connector.write_calls == 1
 
-    # 勝出方於交易外完成唯讀查回並轉 LIVE，寫入次數不增加。
+    # 勝出方先寫入一筆非在途 Unknown（模擬暫時查無資料）-> 清除在途標記 -> 省略 cutoff 可正常續查。
     read_now = datetime.now(timezone.utc).isoformat()
+    with session.command(scope) as ctx:
+        after_round1 = PublicationService(ctx).record_connector_result(
+            ctx.conn,
+            tenant_id=tenant,
+            publication_id=claimed.publication_id,
+            expected_revision=winner.expected_revision,
+            result=Unknown(winner.business_key, "NOT_FOUND_RETRY", "ev-round1", read_now),
+            now=read_now,
+        )
+        assert after_round1["status"] == "UNKNOWN"
+        assert after_round1["failure_reason"] == "NOT_FOUND_RETRY"
+    with session.command(scope) as ctx:
+        resumed = PublicationService(ctx).claim_reconciliation(
+            ctx.conn,
+            tenant_id=tenant,
+            publication_id=claimed.publication_id,
+            expected_revision=after_round1["revision"],
+        )
+        assert resumed.expected_revision == after_round1["revision"] + 1
+    with repo_db.connect(app_database_url) as fourth_conn:
+        with full_v1.store_transaction(fourth_conn, tenant_id=tenant, actor_id=session.actor):
+            with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+                PublicationService().claim_reconciliation(
+                    fourth_conn,
+                    tenant_id=tenant,
+                    publication_id=claimed.publication_id,
+                    expected_revision=resumed.expected_revision,
+                )
+
     readback = PublicationService().reconcile_publication(
-        tenant_id=tenant, intent=winner, reconciliation_token=None, connector=connector, now=read_now,
+        tenant_id=tenant, intent=resumed, reconciliation_token=None, connector=connector, now=read_now,
     )
     with session.command(scope) as ctx:
         saved = PublicationService(ctx).record_connector_result(
             ctx.conn,
             tenant_id=tenant,
             publication_id=claimed.publication_id,
-            expected_revision=winner.expected_revision,
+            expected_revision=resumed.expected_revision,
             result=readback,
             now=read_now,
         )
@@ -565,3 +620,128 @@ def test_pg_five_channel_partial_recovery_and_semantics(conn, stores):
         )
     assert summary == {"LIVE": 4, "PENDING": 1}
     assert all(c.write_calls == 1 for c in connectors.values())
+
+
+def test_pg_inflight_recovery_timeout_takeover_and_cross_tenant_reconcile_guard(
+    conn, app_database_url, stores
+):
+    session, store, other = stores
+    tenant, scope, _, _, now, claimed_map, connectors = _setup_claimed_publication(conn, session, store)
+    claimed = claimed_map["ota-1"]
+    connector = connectors[("ota-1", "account-ota-1", "MOCK")]
+    PublicationService().dispatch_publication(
+        session=session, scope=scope, tenant_id=tenant, intent=claimed, connector=connector, now=now,
+    )
+    # 僅 other 租戶在同 business_key 有 LIVE_VERIFIED；驗證錯租戶於 I/O 前拒絕。
+    other_pending = connector.submit_publication(other["store"], claimed.business_key, claimed.channel, "2", now)
+    connector.advance_review(other["store"], claimed.business_key, "LIVE_VERIFIED")
+    connector.advance_review(tenant, claimed.business_key, "LIVE_VERIFIED")
+
+    time.sleep(0.05)
+    with session.command(scope) as ctx:
+        stale_cutoff = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+    time.sleep(0.02)
+
+    # Worker A 領取逾時 DISPATCHING -> UNKNOWN rev 3 並模擬中斷（未呼叫 record_connector_result）。
+    with session.command(scope) as ctx:
+        worker_a = PublicationService(ctx).claim_reconciliation(
+            ctx.conn,
+            tenant_id=tenant,
+            publication_id=claimed.publication_id,
+            expected_revision=claimed.expected_revision,
+            dispatch_stale_before=stale_cutoff,
+            now=stale_cutoff,
+        )
+    assert worker_a.tenant_id == tenant
+
+    # 跨租戶（含無 token 與具 token）於 I/O 前拒絕。
+    for tok in (None, other_pending.reconciliation_token):
+        with pytest.raises(PublicationError, match="PUBLICATION_TENANT_MISMATCH"):
+            PublicationService().reconcile_publication(
+                tenant_id=other["store"],
+                intent=worker_a,
+                reconciliation_token=tok,
+                connector=connector,
+                now=stale_cutoff,
+            )
+    assert connector.read_calls == 0
+    assert connector.reconcile_calls == 0
+
+    # 第二條連線省略 cutoff 或重傳舊 cutoff 皆不得搶占。
+    with repo_db.connect(app_database_url) as second_conn:
+        with full_v1.store_transaction(second_conn, tenant_id=tenant, actor_id=session.actor):
+            with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+                PublicationService().claim_reconciliation(
+                    second_conn,
+                    tenant_id=tenant,
+                    publication_id=claimed.publication_id,
+                    expected_revision=worker_a.expected_revision,
+                )
+            with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+                PublicationService().claim_reconciliation(
+                    second_conn,
+                    tenant_id=tenant,
+                    publication_id=claimed.publication_id,
+                    expected_revision=worker_a.expected_revision,
+                    dispatch_stale_before=stale_cutoff,
+                )
+
+    # 等待逾時後由第三條連線帶新 cutoff 接手（rev 4）。
+    time.sleep(0.05)
+    with session.command(scope) as ctx:
+        takeover_cutoff = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+    time.sleep(0.02)
+    with repo_db.connect(app_database_url) as third_conn:
+        with full_v1.store_transaction(third_conn, tenant_id=tenant, actor_id=session.actor):
+            takeover_now = third_conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+            worker_c = PublicationService().claim_reconciliation(
+                third_conn,
+                tenant_id=tenant,
+                publication_id=claimed.publication_id,
+                expected_revision=worker_a.expected_revision,
+                dispatch_stale_before=takeover_cutoff,
+                now=takeover_now,
+            )
+    assert worker_c.expected_revision == worker_a.expected_revision + 1
+    assert worker_c.tenant_id == tenant
+
+    # 接手後第四條連線省略 cutoff 仍不得搶占。
+    with repo_db.connect(app_database_url) as fourth_conn:
+        with full_v1.store_transaction(fourth_conn, tenant_id=tenant, actor_id=session.actor):
+            with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+                PublicationService().claim_reconciliation(
+                    fourth_conn,
+                    tenant_id=tenant,
+                    publication_id=claimed.publication_id,
+                    expected_revision=worker_c.expected_revision,
+                )
+
+    # 第三條連線完成讀取，Worker A 的晚到寫回遭拒，第三條連線寫回 LIVE 且零重送。
+    readback_c = PublicationService().reconcile_publication(
+        tenant_id=tenant,
+        intent=worker_c,
+        reconciliation_token=None,
+        connector=connector,
+        now=takeover_now,
+    )
+    with session.command(scope) as ctx:
+        with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
+            PublicationService(ctx).record_connector_result(
+                ctx.conn,
+                tenant_id=tenant,
+                publication_id=claimed.publication_id,
+                expected_revision=worker_a.expected_revision,
+                result=readback_c,
+                now=takeover_now,
+            )
+        live = PublicationService(ctx).record_connector_result(
+            ctx.conn,
+            tenant_id=tenant,
+            publication_id=claimed.publication_id,
+            expected_revision=worker_c.expected_revision,
+            result=readback_c,
+            now=takeover_now,
+        )
+        assert live["status"] == "LIVE"
+        assert live["external_reference"].startswith(f"ota-pub-{tenant}:")
+    assert connector.write_calls == 1

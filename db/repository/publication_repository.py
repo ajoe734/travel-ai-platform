@@ -18,6 +18,13 @@ _PUBLICATION_COLUMNS = [
     "created_at", "updated_at",
 ]
 
+DISPATCH_RECOVERY_IN_FLIGHT_REASON = "DISPATCH_RECOVERY_REQUIRED"
+RECONCILIATION_IN_FLIGHT_REASON = "RECONCILIATION_IN_FLIGHT"
+IN_FLIGHT_RECONCILIATION_REASONS = (
+    DISPATCH_RECOVERY_IN_FLIGHT_REASON,
+    RECONCILIATION_IN_FLIGHT_REASON,
+)
+
 def create_service_version(conn: Any, *, tenant_id: str, version_id: str, service_id: str,
                            version: int, base_version: int | None, content: dict[str, Any], change_diff: dict[str, Any],
                            content_hash: str, approval_id: str, approved_at: str) -> None:
@@ -92,7 +99,16 @@ def observe_publication(conn: Any, *, tenant_id: str, publication_id: str, expec
       external_reference=COALESCE(%s,external_reference),
       reconciliation_token=COALESCE(NULLIF(%s, ''), reconciliation_token, %s),
       observed_at=COALESCE(%s,observed_at),
-      failure_reason=CASE WHEN %s IN ('LIVE','PENDING') THEN NULL ELSE COALESCE(%s,failure_reason) END,
+      failure_reason=CASE
+        WHEN %s IN ('LIVE','PENDING') THEN NULL
+        ELSE COALESCE(
+          %s,
+          CASE
+            WHEN failure_reason IN ('DISPATCH_RECOVERY_REQUIRED','RECONCILIATION_IN_FLIGHT') THEN NULL
+            ELSE failure_reason
+          END
+        )
+      END,
       revision=revision+1
       WHERE tenant_id=%s AND id=%s AND revision=%s RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
       (status, submitted_version, observed_version, external_reference, reconciliation_token,
@@ -124,8 +140,12 @@ def claim_publication_reconciliation(
 ) -> dict[str, Any] | None:
     """CAS-reserve one PENDING/UNKNOWN row, or transition an expired DISPATCHING row to UNKNOWN."""
     if dispatch_stale_before is None:
-        row = conn.execute("""UPDATE channel_publication SET revision=revision+1
-          WHERE tenant_id=%s AND id=%s AND revision=%s AND status IN ('PENDING','UNKNOWN')
+        row = conn.execute("""UPDATE channel_publication
+          SET failure_reason='RECONCILIATION_IN_FLIGHT',
+              revision=revision+1
+          WHERE tenant_id=%s AND id=%s AND revision=%s
+            AND status IN ('PENDING','UNKNOWN')
+            AND COALESCE(failure_reason, '') NOT IN ('DISPATCH_RECOVERY_REQUIRED','RECONCILIATION_IN_FLIGHT')
           RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
           (tenant_id, publication_id, expected_revision)).fetchone()
     else:
@@ -133,7 +153,11 @@ def claim_publication_reconciliation(
           SET status=CASE WHEN status='DISPATCHING' THEN 'UNKNOWN' ELSE status END,
               submitted_version=CASE WHEN status='DISPATCHING' THEN COALESCE(submitted_version, desired_version) ELSE submitted_version END,
               reconciliation_token=CASE WHEN status='DISPATCHING' THEN COALESCE(reconciliation_token, '') ELSE reconciliation_token END,
-              failure_reason=CASE WHEN status='DISPATCHING' THEN COALESCE(failure_reason, 'DISPATCH_RECOVERY_REQUIRED') ELSE failure_reason END,
+              failure_reason=CASE
+                WHEN status='DISPATCHING' THEN 'DISPATCH_RECOVERY_REQUIRED'
+                WHEN failure_reason='DISPATCH_RECOVERY_REQUIRED' THEN 'DISPATCH_RECOVERY_REQUIRED'
+                ELSE 'RECONCILIATION_IN_FLIGHT'
+              END,
               revision=revision+1
           WHERE tenant_id=%s AND id=%s AND revision=%s
             AND %s::timestamptz <= clock_timestamp()

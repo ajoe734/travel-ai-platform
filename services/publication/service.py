@@ -27,6 +27,9 @@ class PublicationError(ValueError):
     pass
 
 
+_IN_FLIGHT_RECONCILIATION_REASONS = ("DISPATCH_RECOVERY_REQUIRED", "RECONCILIATION_IN_FLIGHT")
+
+
 @dataclass(frozen=True)
 class DispatchIntent:
     publication_id: str
@@ -37,6 +40,17 @@ class DispatchIntent:
     service_version: int
     expected_revision: int
     purpose: str = "DISPATCH"
+    tenant_id: str | None = None
+
+
+def _resolved_row_tenant(row: dict[str, Any], tenant_id: str) -> str:
+    """Validate that the requested tenant matches the persisted publication row."""
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        raise PublicationError("PUBLICATION_TENANT_MISMATCH")
+    row_tenant = row.get("tenant_id")
+    if row_tenant is not None and row_tenant != tenant_id:
+        raise PublicationError("PUBLICATION_TENANT_MISMATCH")
+    return row_tenant or tenant_id
 
 
 def _capability_reason(descriptor):
@@ -78,12 +92,18 @@ def _has_reliable_business_key_lookup(connector: Any) -> tuple[bool, str | None]
 
 
 def _is_verified_live_result(current: dict[str, Any], result: Succeeded) -> bool:
-    """Verify explicit LIVE_VERIFIED sales state and non-contradictory channel/version."""
+    """Verify explicit LIVE_VERIFIED sales state and non-contradictory tenant/channel/version."""
     if not isinstance(result.data, dict):
         return False
     sales_state = result.data.get("observed_sales_state")
     if not isinstance(sales_state, str) or sales_state.strip() != "LIVE_VERIFIED":
         return False
+    observed_tenant = result.data.get("tenant_id")
+    if observed_tenant is not None:
+        if not isinstance(observed_tenant, str) or not observed_tenant.strip():
+            return False
+        if current.get("tenant_id") is not None and observed_tenant != current["tenant_id"]:
+            return False
     observed_channel = result.data.get("channel")
     if observed_channel is not None:
         if not isinstance(observed_channel, str) or not observed_channel.strip():
@@ -299,7 +319,16 @@ class PublicationService:
                     expected_revision=publication["revision"], status="BLOCKED", failure_reason=str(exc))
                 blocked.append(row or publication)
                 continue
-            intents.append(DispatchIntent(publication_id, channel, account, environment, business_key, service_version, publication["revision"]))
+            intents.append(DispatchIntent(
+                publication_id,
+                channel,
+                account,
+                environment,
+                business_key,
+                service_version,
+                publication["revision"],
+                tenant_id=_resolved_row_tenant(publication, tenant_id),
+            ))
         return intents, blocked
 
     def _check_dispatch(self, conn, tenant_id, current, now):
@@ -316,9 +345,12 @@ class PublicationService:
     def claim_dispatch(self, conn: Any, *, tenant_id: str, intent: DispatchIntent, connector: Any,
                        now: str) -> DispatchIntent | None:
         """TX1: recheck access/approval and durably claim before any connector I/O."""
+        if intent.tenant_id is not None and intent.tenant_id != tenant_id:
+            raise PublicationError("PUBLICATION_TENANT_MISMATCH")
         current = publications.get_publication_service_version(conn, tenant_id=tenant_id, publication_id=intent.publication_id)
         if current is None or current["revision"] != intent.expected_revision or current["status"] != "NOT_STARTED":
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
+        _resolved_row_tenant(current, tenant_id)
         if intent.purpose != "DISPATCH":
             raise PublicationError("RECONCILIATION_INTENT_CANNOT_DISPATCH")
         try:
@@ -335,8 +367,17 @@ class PublicationService:
                                                            expected_revision=intent.expected_revision)
         if claimed is None:
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
-        return DispatchIntent(claimed["id"], claimed["channel"], claimed["connector_account_id"], claimed["environment"],
-                              claimed["business_key"], claimed["desired_version"], claimed["revision"])
+        claimed_tenant = _resolved_row_tenant(claimed, tenant_id)
+        return DispatchIntent(
+            claimed["id"],
+            claimed["channel"],
+            claimed["connector_account_id"],
+            claimed["environment"],
+            claimed["business_key"],
+            claimed["desired_version"],
+            claimed["revision"],
+            tenant_id=claimed_tenant,
+        )
 
     def dispatch_publication(self, *, tenant_id: str, intent: DispatchIntent, connector: Any, now: str,
                              simulate_response_lost: bool = False, session=None, scope=None) -> OperationResult:
@@ -344,6 +385,10 @@ class PublicationService:
         try:
             if intent.purpose != "DISPATCH":
                 raise PublicationError("RECONCILIATION_INTENT_CANNOT_DISPATCH")
+            if (not isinstance(tenant_id, str) or not tenant_id.strip()
+                    or not isinstance(intent.tenant_id, str) or not intent.tenant_id.strip()
+                    or intent.tenant_id != tenant_id):
+                raise PublicationError("PUBLICATION_TENANT_MISMATCH")
             if session is None or scope is None:
                 raise PublicationError("DRAFT_CONTEXT_REQUIRED")
             with session.command(scope) as ctx:
@@ -355,7 +400,8 @@ class PublicationService:
                 if (not current or current["status"] != "DISPATCHING"
                         or intent != DispatchIntent(current["id"], current["channel"], current["connector_account_id"],
                                                     current["environment"], current["business_key"],
-                                                    current["desired_version"], current["revision"])):
+                                                    current["desired_version"], current["revision"],
+                                                    tenant_id=_resolved_row_tenant(current, tenant_id))):
                     raise PublicationError("PUBLICATION_VERSION_CONFLICT")
                 checked_at = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
                 PublicationService(ctx)._check_dispatch(conn, tenant_id, current, checked_at)
@@ -394,12 +440,16 @@ class PublicationService:
         current = publications.get_publication(conn, tenant_id=tenant_id, publication_id=publication_id)
         if current is None:
             raise PublicationError("PUBLICATION_NOT_FOUND")
+        _resolved_row_tenant(current, tenant_id)
         if current["revision"] != expected_revision:
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         status = current["status"]
+        is_in_flight = current.get("failure_reason") in _IN_FLIGHT_RECONCILIATION_REASONS
         if status == "PENDING":
             if not (current.get("reconciliation_token") or "").strip() or not (current.get("external_reference") or "").strip():
                 raise PublicationError("RECONCILIATION_CONTEXT_REQUIRED")
+            if is_in_flight and cutoff is None:
+                raise PublicationError("RECONCILIATION_IN_FLIGHT")
             if cutoff is not None:
                 try:
                     updated_at = _parse_instant(current.get("updated_at"))
@@ -408,6 +458,8 @@ class PublicationService:
                 if updated_at > cutoff:
                     raise PublicationError("RECONCILIATION_IN_FLIGHT")
         elif status == "UNKNOWN":
+            if is_in_flight and cutoff is None:
+                raise PublicationError("RECONCILIATION_IN_FLIGHT")
             if cutoff is not None:
                 try:
                     updated_at = _parse_instant(current.get("updated_at"))
@@ -437,6 +489,7 @@ class PublicationService:
         claimed = publications.claim_publication_reconciliation(conn, **claim_kwargs)
         if claimed is None:
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
+        claimed_tenant = _resolved_row_tenant(claimed, tenant_id)
         return DispatchIntent(
             claimed["id"],
             claimed["channel"],
@@ -446,6 +499,7 @@ class PublicationService:
             claimed["desired_version"],
             claimed["revision"],
             purpose="RECONCILIATION",
+            tenant_id=claimed_tenant,
         )
 
     def reconcile_publication(
@@ -458,6 +512,10 @@ class PublicationService:
         now: str,
     ) -> OperationResult:
         """Transaction-free connector readback; caller records in TX2."""
+        if (not isinstance(tenant_id, str) or not tenant_id.strip()
+                or not isinstance(intent.tenant_id, str) or not intent.tenant_id.strip()
+                or intent.tenant_id != tenant_id):
+            raise PublicationError("PUBLICATION_TENANT_MISMATCH")
         has_provider_token = (
             isinstance(reconciliation_token, str)
             and bool(reconciliation_token.strip())
@@ -539,6 +597,7 @@ class PublicationService:
         current = publications.get_publication(conn, tenant_id=tenant_id, publication_id=publication_id)
         if current is None:
             raise PublicationError("publication not found for tenant")
+        _resolved_row_tenant(current, tenant_id)
         if current["revision"] != expected_revision:
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         if current["status"] in ("LIVE", "BLOCKED", "FAILED"):
@@ -581,11 +640,14 @@ class PublicationService:
                 if has_provider_token
                 else ("" if current.get("reconciliation_token") is None else None)
             )
+            reason_code = result.reason_code.strip() if isinstance(result.reason_code, str) else ""
+            if not reason_code or reason_code in _IN_FLIGHT_RECONCILIATION_REASONS:
+                reason_code = "UNKNOWN_RECONCILIATION_RESULT"
             status, kwargs = "UNKNOWN", {
                 "submitted_version": current["desired_version"],
                 "reconciliation_token": token_to_save,
                 "external_reference": result.external_reference,
-                "failure_reason": result.reason_code or None,
+                "failure_reason": reason_code,
             }
         elif isinstance(result, Failed):
             if result.code in ("CAPABILITY_UNAVAILABLE", "PUBLICATION_GUARD_REJECTED"):
@@ -601,10 +663,13 @@ class PublicationService:
                     status, kwargs = "FAILED", {"failure_reason": result.message}
                 else:
                     token_to_save = "" if current.get("reconciliation_token") is None else None
+                    fail_reason = result.code.strip() if isinstance(result.code, str) and result.code.strip() else "UNVERIFIED_FAILURE"
+                    if fail_reason in _IN_FLIGHT_RECONCILIATION_REASONS:
+                        fail_reason = "UNVERIFIED_FAILURE"
                     status, kwargs = "UNKNOWN", {
                         "submitted_version": current["desired_version"],
                         "reconciliation_token": token_to_save,
-                        "failure_reason": result.code or "UNVERIFIED_FAILURE",
+                        "failure_reason": fail_reason,
                     }
         elif isinstance(result, Succeeded):
             if current.get("external_reference") is not None and result.external_reference != current["external_reference"]:
@@ -651,6 +716,14 @@ class PublicationService:
                                                           expected_revision=expected_revision)
         if reopened is None:
             raise PublicationError("PUBLICATION_RETRY_NOT_ALLOWED")
-        intent = DispatchIntent(reopened["id"], reopened["channel"], reopened["connector_account_id"], reopened["environment"],
-                                reopened["business_key"], reopened["desired_version"], reopened["revision"])
+        intent = DispatchIntent(
+            reopened["id"],
+            reopened["channel"],
+            reopened["connector_account_id"],
+            reopened["environment"],
+            reopened["business_key"],
+            reopened["desired_version"],
+            reopened["revision"],
+            tenant_id=_resolved_row_tenant(reopened, tenant_id),
+        )
         return self.claim_dispatch(conn, tenant_id=tenant_id, intent=intent, connector=connector, now=now)

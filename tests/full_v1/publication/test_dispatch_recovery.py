@@ -190,7 +190,7 @@ def _install_stateful_repo(monkeypatch, *, clock: dict[str, str]):
             return None
         if dispatch_stale_before is not None:
             cutoff = datetime.fromisoformat(dispatch_stale_before)
-            if cutoff > _now_dt() or row["updated_at"] > cutoff:
+            if cutoff > _now_dt() or row["updated_at"] is None or row["updated_at"] > cutoff:
                 return None
             if row["status"] == "DISPATCHING":
                 row["status"] = "UNKNOWN"
@@ -198,12 +198,21 @@ def _install_stateful_repo(monkeypatch, *, clock: dict[str, str]):
                     row["submitted_version"] = row["desired_version"]
                 if row["reconciliation_token"] is None:
                     row["reconciliation_token"] = ""
-                if row["failure_reason"] is None:
-                    row["failure_reason"] = "DISPATCH_RECOVERY_REQUIRED"
-            elif row["status"] not in ("PENDING", "UNKNOWN"):
+                row["failure_reason"] = "DISPATCH_RECOVERY_REQUIRED"
+            elif row["status"] in ("PENDING", "UNKNOWN"):
+                row["failure_reason"] = (
+                    "DISPATCH_RECOVERY_REQUIRED"
+                    if row["failure_reason"] == "DISPATCH_RECOVERY_REQUIRED"
+                    else "RECONCILIATION_IN_FLIGHT"
+                )
+            else:
                 return None
-        elif row["status"] not in ("PENDING", "UNKNOWN"):
-            return None
+        else:
+            if row["status"] not in ("PENDING", "UNKNOWN"):
+                return None
+            if row["failure_reason"] in ("DISPATCH_RECOVERY_REQUIRED", "RECONCILIATION_IN_FLIGHT"):
+                return None
+            row["failure_reason"] = "RECONCILIATION_IN_FLIGHT"
         row["revision"] += 1
         row["updated_at"] = _now_dt()
         return dict(row)
@@ -230,6 +239,8 @@ def _install_stateful_repo(monkeypatch, *, clock: dict[str, str]):
             row["failure_reason"] = None
         elif failure_reason is not None:
             row["failure_reason"] = failure_reason
+        elif row["failure_reason"] in ("DISPATCH_RECOVERY_REQUIRED", "RECONCILIATION_IN_FLIGHT"):
+            row["failure_reason"] = None
         row["revision"] += 1
         row["updated_at"] = _now_dt()
         return dict(row)
@@ -896,7 +907,30 @@ def test_generic_lookup_fallback_and_key_error_handling(env):
             return self.outcomes[(tenant_id, business_key)]
 
     connector = _GenericLookupConnector()
-    intent = DispatchIntent("pub-generic", "ota-1", "account-ota-1", "MOCK", "publication:tour-v2:ota-1:account-ota-1:MOCK", 2, 3)
+    intent = DispatchIntent(
+        "pub-generic",
+        "ota-1",
+        "account-ota-1",
+        "MOCK",
+        "publication:tour-v2:ota-1:account-ota-1:MOCK",
+        2,
+        3,
+        purpose="RECONCILIATION",
+        tenant_id=TENANT,
+    )
+    for bad_intent, bad_tenant in (
+        (replace(intent, tenant_id=None), TENANT),
+        (intent, "merchant-other"),
+    ):
+        with pytest.raises(PublicationError, match="PUBLICATION_TENANT_MISMATCH"):
+            svc.reconcile_publication(
+                tenant_id=bad_tenant,
+                intent=bad_intent,
+                reconciliation_token=None,
+                connector=connector,
+                now=T_NOW,
+            )
+    assert connector.calls == []
 
     miss = svc.reconcile_publication(tenant_id=TENANT, intent=intent, reconciliation_token=None, connector=connector, now=T_NOW)
     assert isinstance(miss, Unknown)
@@ -950,14 +984,20 @@ def test_reconciliation_claim_cannot_redispatch_via_dispatch_publication_and_sti
     assert misdispatch.side_effect_disposition is SideEffectDisposition.NOT_APPLIED
     assert connector.write_calls == 1
 
-    # 2. 即使偽造為 DISPATCH purpose 且套用新版 revision，亦因持久化狀態已轉 UNKNOWN 而遭拒絕。
-    forged_dispatch = replace(reconcile_intent, purpose="DISPATCH")
+    # 2. 即使偽造為 DISPATCH purpose 且套用新版 revision（含同租戶與錯租戶），亦不得重送寫入。
+    forged_dispatch = replace(reconcile_intent, purpose="DISPATCH", tenant_id=TENANT)
     forged_res = PublicationService().dispatch_publication(
         session=session, scope=ctx.scope, tenant_id=TENANT, intent=forged_dispatch, connector=connector, now=T_NOW,
     )
     assert isinstance(forged_res, Failed)
     assert forged_res.code == "PUBLICATION_GUARD_REJECTED"
     assert forged_res.message == "PUBLICATION_VERSION_CONFLICT"
+    forged_wrong_tenant = PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id="merchant-other", intent=forged_dispatch, connector=connector, now=T_NOW,
+    )
+    assert isinstance(forged_wrong_tenant, Failed)
+    assert forged_wrong_tenant.code == "PUBLICATION_GUARD_REJECTED"
+    assert forged_wrong_tenant.message == "PUBLICATION_TENANT_MISMATCH"
     assert connector.write_calls == 1
 
     # 3. 復原 intent 傳入 claim_dispatch 時：UNKNOWN 列依狀態衝突拒於 PUBLICATION_VERSION_CONFLICT；若為 NOT_STARTED 列則拒於 RECONCILIATION_INTENT_CANNOT_DISPATCH；
@@ -1101,3 +1141,395 @@ def test_succeeded_requires_verified_live_sales_state_and_matching_channel(env):
     assert unverified_direct["status"] == "UNKNOWN"
     assert unverified_direct["failure_reason"] == "UNVERIFIED_LIVE_STATE"
     assert unverified_direct["reconciliation_token"] == ""
+
+
+def test_reconcile_publication_rejects_cross_tenant_and_unbound_intent_before_io(env):
+    ctx, session, repo, rows, clock, _ = env
+    svc = PublicationService(ctx)
+
+    # 1. 無 token 查核：merchant-a 領取後中斷，僅 merchant-other 在同 business_key 有 LIVE_VERIFIED。
+    connector = BusinessKeyPublicationConnector()
+    claimed, row = _prepare_and_claim_one(env, connector, target=TARGETS[1])
+    assert claimed.tenant_id == TENANT
+    connector.submit_publication("merchant-other", claimed.business_key, claimed.channel, "2", T_CLAIM)
+    connector.advance_review("merchant-other", claimed.business_key, "LIVE_VERIFIED")
+    clock["now"] = T_NOW
+    rec_intent = svc.claim_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed.publication_id,
+        expected_revision=claimed.expected_revision,
+        dispatch_stale_before=T_STALE,
+        now=T_NOW,
+    )
+    assert rec_intent.tenant_id == TENANT
+
+    for bad_tenant, bad_intent in (
+        ("merchant-other", rec_intent),
+        (TENANT, replace(rec_intent, tenant_id=None)),
+        (TENANT, replace(rec_intent, tenant_id="  ")),
+        ("  ", rec_intent),
+    ):
+        with pytest.raises(PublicationError, match="PUBLICATION_TENANT_MISMATCH"):
+            svc.reconcile_publication(
+                tenant_id=bad_tenant,
+                intent=bad_intent,
+                reconciliation_token=None,
+                connector=connector,
+                now=T_NOW,
+            )
+    assert connector.read_calls == 0
+    assert connector.reconcile_calls == 0
+    assert row["status"] == "UNKNOWN"
+
+    # 正向（無 token）：以原租戶查詢不會讀到 merchant-other；只有原租戶自身 LIVE_VERIFIED 才轉 LIVE。
+    miss = svc.reconcile_publication(
+        tenant_id=TENANT,
+        intent=rec_intent,
+        reconciliation_token=None,
+        connector=connector,
+        now=T_NOW,
+    )
+    assert isinstance(miss, Unknown)
+    assert miss.reason_code == "NOT_FOUND_RETRY"
+    kept_unknown = svc.record_connector_result(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed.publication_id,
+        expected_revision=rec_intent.expected_revision,
+        result=miss,
+        now=T_NOW,
+    )
+    assert kept_unknown["status"] == "UNKNOWN"
+    assert kept_unknown["external_reference"] is None
+
+    connector.submit_publication(TENANT, claimed.business_key, claimed.channel, "2", T_NOW)
+    connector.advance_review(TENANT, claimed.business_key, "LIVE_VERIFIED")
+    rec_intent_live = svc.claim_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed.publication_id,
+        expected_revision=kept_unknown["revision"],
+    )
+    readback_live = svc.reconcile_publication(
+        tenant_id=TENANT,
+        intent=rec_intent_live,
+        reconciliation_token=None,
+        connector=connector,
+        now=T_NOW,
+    )
+    saved_live = svc.record_connector_result(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed.publication_id,
+        expected_revision=rec_intent_live.expected_revision,
+        result=readback_live,
+        now=T_NOW,
+    )
+    assert saved_live["status"] == "LIVE"
+    assert saved_live["external_reference"].startswith(f"ota-pub-{TENANT}:")
+
+    # 2. 具 token 查核：跨租戶與未綁定 tenant 的 intent 必須在呼叫 connector.reconcile 前拒絕。
+    c_tok = BusinessKeyPublicationConnector()
+    claimed_tok, _ = _prepare_and_claim_one(env, c_tok, target=TARGETS[2])
+    pending_a = PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=claimed_tok, connector=c_tok, now=T_CLAIM,
+    )
+    pending_other = c_tok.submit_publication("merchant-other", claimed_tok.business_key, claimed_tok.channel, "2", T_CLAIM)
+    c_tok.advance_review("merchant-other", claimed_tok.business_key, "LIVE_VERIFIED")
+    pending_row = svc.record_connector_result(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed_tok.publication_id,
+        expected_revision=claimed_tok.expected_revision,
+        result=pending_a,
+        now=T_CLAIM,
+    )
+    rec_tok = svc.claim_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=pending_row["id"],
+        expected_revision=pending_row["revision"],
+    )
+    assert rec_tok.tenant_id == TENANT
+
+    for bad_tenant, bad_intent, tok in (
+        ("merchant-other", rec_tok, pending_other.reconciliation_token),
+        (TENANT, replace(rec_tok, tenant_id=None), pending_a.reconciliation_token),
+    ):
+        with pytest.raises(PublicationError, match="PUBLICATION_TENANT_MISMATCH"):
+            svc.reconcile_publication(
+                tenant_id=bad_tenant,
+                intent=bad_intent,
+                reconciliation_token=tok,
+                connector=c_tok,
+                now=T_NOW,
+            )
+    assert c_tok.read_calls == 0
+    assert c_tok.reconcile_calls == 0
+
+    c_tok.advance_review(TENANT, claimed_tok.business_key, "LIVE_VERIFIED")
+    rb_tok = svc.reconcile_publication(
+        tenant_id=TENANT,
+        intent=rec_tok,
+        reconciliation_token=pending_a.reconciliation_token,
+        connector=c_tok,
+        now=T_NOW,
+    )
+    assert c_tok.reconcile_calls == 1
+    live_tok = svc.record_connector_result(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=pending_row["id"],
+        expected_revision=rec_tok.expected_revision,
+        result=rb_tok,
+        now=T_NOW,
+    )
+    assert live_tok["status"] == "LIVE"
+    assert live_tok["external_reference"].startswith(f"ota-pub-{TENANT}:")
+
+    # 3. dispatch_publication 與 claim_dispatch 拒絕跨租戶 intent，且不觸發 I/O。
+    c_disp = BusinessKeyPublicationConnector()
+    claimed_d, _ = _prepare_and_claim_one(env, c_disp, target=TARGETS[3])
+    wrong_dispatch = PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id="merchant-other", intent=claimed_d, connector=c_disp, now=T_NOW,
+    )
+    assert isinstance(wrong_dispatch, Failed)
+    assert wrong_dispatch.code == "PUBLICATION_GUARD_REJECTED"
+    assert wrong_dispatch.message == "PUBLICATION_TENANT_MISMATCH"
+    assert wrong_dispatch.side_effect_disposition is SideEffectDisposition.NOT_APPLIED
+    assert c_disp.write_calls == 0
+    with pytest.raises(PublicationError, match="PUBLICATION_TENANT_MISMATCH"):
+        svc.claim_dispatch(ctx.conn, tenant_id="merchant-other", intent=claimed_d, connector=c_disp, now=T_NOW)
+    assert c_disp.write_calls == 0
+
+
+def test_inflight_recovery_blocks_omitted_cutoff_preemption_allows_resume_and_timeout_takeover(env):
+    ctx, session, repo, rows, clock, _ = env
+    svc = PublicationService(ctx)
+
+    # 1. 復原查核期間，省略 cutoff 的一般查核與直接 repo 呼叫都不得搶占；完成後可正常續查。
+    connector = BusinessKeyPublicationConnector()
+    claimed, row = _prepare_and_claim_one(env, connector, target=TARGETS[1])
+    PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=claimed, connector=connector, now=T_CLAIM,
+    )
+    clock["now"] = T_NOW
+    worker_a = svc.claim_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed.publication_id,
+        expected_revision=claimed.expected_revision,
+        dispatch_stale_before=T_STALE,
+        now=T_NOW,
+    )
+    assert row["status"] == "UNKNOWN"
+    assert row["failure_reason"] == "DISPATCH_RECOVERY_REQUIRED"
+
+    with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+        svc.claim_reconciliation(
+            ctx.conn,
+            tenant_id=TENANT,
+            publication_id=claimed.publication_id,
+            expected_revision=worker_a.expected_revision,
+        )
+    assert repo.claim_publication_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed.publication_id,
+        expected_revision=worker_a.expected_revision,
+    ) is None
+    with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+        svc.claim_reconciliation(
+            ctx.conn,
+            tenant_id=TENANT,
+            publication_id=claimed.publication_id,
+            expected_revision=worker_a.expected_revision,
+            dispatch_stale_before=T_STALE,
+            now=T_NOW,
+        )
+
+    # Worker A 回寫 Pending -> 清除在途標記 -> 可省略 cutoff 正常續查；續查期間再度保護在途。
+    rb_pending = svc.reconcile_publication(
+        tenant_id=TENANT,
+        intent=worker_a,
+        reconciliation_token=None,
+        connector=connector,
+        now=T_NOW,
+    )
+    assert isinstance(rb_pending, Pending)
+    pending_row = svc.record_connector_result(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed.publication_id,
+        expected_revision=worker_a.expected_revision,
+        result=rb_pending,
+        now=T_NOW,
+    )
+    assert pending_row["status"] == "PENDING"
+    assert pending_row["failure_reason"] is None
+
+    next_claim = svc.claim_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed.publication_id,
+        expected_revision=pending_row["revision"],
+    )
+    assert rows[(TENANT, claimed.publication_id)]["failure_reason"] == "RECONCILIATION_IN_FLIGHT"
+    with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+        svc.claim_reconciliation(
+            ctx.conn,
+            tenant_id=TENANT,
+            publication_id=claimed.publication_id,
+            expected_revision=next_claim.expected_revision,
+        )
+    connector.advance_review(TENANT, claimed.business_key, "LIVE_VERIFIED")
+    rb_live = svc.reconcile_publication(
+        tenant_id=TENANT,
+        intent=next_claim,
+        reconciliation_token=pending_row["reconciliation_token"],
+        connector=connector,
+        now=T_NOW,
+    )
+    live_row = svc.record_connector_result(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed.publication_id,
+        expected_revision=next_claim.expected_revision,
+        result=rb_live,
+        now=T_NOW,
+    )
+    assert live_row["status"] == "LIVE"
+    assert connector.write_calls == 1
+
+    # 2. 復原過程中斷後，未逾時前不可接手；逾時後帶新 cutoff 可接手，舊寫回遭拒，且接手後再度保護在途。
+    c2 = BusinessKeyPublicationConnector()
+    claimed_2, row_2 = _prepare_and_claim_one(env, c2, target=TARGETS[2])
+    PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=claimed_2, connector=c2, now=T_CLAIM,
+    )
+    c2.advance_review(TENANT, claimed_2.business_key, "LIVE_VERIFIED")
+    clock["now"] = T_NOW
+    crashed_recovery = svc.claim_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed_2.publication_id,
+        expected_revision=claimed_2.expected_revision,
+        dispatch_stale_before=T_STALE,
+        now=T_NOW,
+    )
+    with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+        svc.claim_reconciliation(
+            ctx.conn,
+            tenant_id=TENANT,
+            publication_id=claimed_2.publication_id,
+            expected_revision=crashed_recovery.expected_revision,
+        )
+    with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+        svc.claim_reconciliation(
+            ctx.conn,
+            tenant_id=TENANT,
+            publication_id=claimed_2.publication_id,
+            expected_revision=crashed_recovery.expected_revision,
+            dispatch_stale_before=T_STALE,
+            now=T_NOW,
+        )
+    t_takeover_stale = "2026-12-16T14:10:00+00:00"
+    t_takeover_now = "2026-12-16T14:10:10+00:00"
+    clock["now"] = t_takeover_now
+    worker_c = svc.claim_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed_2.publication_id,
+        expected_revision=crashed_recovery.expected_revision,
+        dispatch_stale_before=t_takeover_stale,
+        now=t_takeover_now,
+    )
+    assert worker_c.expected_revision == crashed_recovery.expected_revision + 1
+    assert row_2["failure_reason"] == "DISPATCH_RECOVERY_REQUIRED"
+    with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+        svc.claim_reconciliation(
+            ctx.conn,
+            tenant_id=TENANT,
+            publication_id=claimed_2.publication_id,
+            expected_revision=worker_c.expected_revision,
+        )
+    rb_c = svc.reconcile_publication(
+        tenant_id=TENANT,
+        intent=worker_c,
+        reconciliation_token=None,
+        connector=c2,
+        now=t_takeover_now,
+    )
+    with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
+        svc.record_connector_result(
+            ctx.conn,
+            tenant_id=TENANT,
+            publication_id=claimed_2.publication_id,
+            expected_revision=crashed_recovery.expected_revision,
+            result=rb_c,
+            now=t_takeover_now,
+        )
+    live_2 = svc.record_connector_result(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed_2.publication_id,
+        expected_revision=worker_c.expected_revision,
+        result=rb_c,
+        now=t_takeover_now,
+    )
+    assert live_2["status"] == "LIVE"
+    assert c2.write_calls == 1
+
+    # 3. 供應商回傳與在途標記同名的 Unknown.reason_code 或無證據 Failed.code 時，正規化以免永久鎖死查核。
+    c3 = BusinessKeyPublicationConnector()
+    claimed_3, _ = _prepare_and_claim_one(env, c3, target=TARGETS[3])
+    clock["now"] = t_takeover_now
+    rec_3 = svc.claim_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed_3.publication_id,
+        expected_revision=claimed_3.expected_revision,
+        dispatch_stale_before=t_takeover_stale,
+        now=t_takeover_now,
+    )
+    norm_unknown = svc.record_connector_result(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed_3.publication_id,
+        expected_revision=rec_3.expected_revision,
+        result=Unknown(claimed_3.business_key, "DISPATCH_RECOVERY_REQUIRED", "ev-norm", t_takeover_now),
+        now=t_takeover_now,
+    )
+    assert norm_unknown["status"] == "UNKNOWN"
+    assert norm_unknown["failure_reason"] == "UNKNOWN_RECONCILIATION_RESULT"
+    resumed_3 = svc.claim_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed_3.publication_id,
+        expected_revision=norm_unknown["revision"],
+    )
+    norm_failed = svc.record_connector_result(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed_3.publication_id,
+        expected_revision=resumed_3.expected_revision,
+        result=Failed(
+            code="RECONCILIATION_IN_FLIGHT",
+            message="unverified",
+            retryable=True,
+            side_effect_disposition=SideEffectDisposition.NOT_APPLIED,
+            evidence_refs=(),
+            observed_at=t_takeover_now,
+        ),
+        now=t_takeover_now,
+    )
+    assert norm_failed["status"] == "UNKNOWN"
+    assert norm_failed["failure_reason"] == "UNVERIFIED_FAILURE"
+    resumed_3b = svc.claim_reconciliation(
+        ctx.conn,
+        tenant_id=TENANT,
+        publication_id=claimed_3.publication_id,
+        expected_revision=norm_failed["revision"],
+    )
+    assert resumed_3b.expected_revision == norm_failed["revision"] + 1
