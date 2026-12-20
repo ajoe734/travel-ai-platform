@@ -4,8 +4,9 @@ from uuid import uuid4
 
 import pytest
 
+from connectors.types import SideEffect, SupportLevel
 from db.repository import db, ops_repository as ops
-from services.ops.recovery import OperationPolicy, RecoveryWorker, inspect_connection
+from services.ops.recovery import OperationPolicy, RecoveryWorker, inspect_connection, operation_status, incident_report
 from tests.db.full_v1_execution._helpers import (
     create_store_case, make_mock_connector, record_publication_capability, setup_store,
 )
@@ -17,6 +18,9 @@ def test_one_time_diagnostics(stores, conn):
     manager, a, b, login = stores
     scope = manager.switch(a["store"])
     with manager.command(scope) as ctx:
+        report = incident_report(ctx, source_account=str(a["account"]), environment="MOCK",
+                                 source_kind="completion_evidence")
+        assert all(row["tenant_id"] == ctx.tenant and "business_key" not in row for row in report)
         ticket = issue_ticket(ctx, a, login, str(uuid4()))
     with pytest.raises(PermissionError):
         inspect_connection(conn, **dict(ticket, tenant_id=b["store"]))
@@ -75,6 +79,14 @@ def test_restart_quota_and_read_only_recovery(admin_database_url, app_database_u
     assert blocked["outcome"] == "RATE_LIMITED" and blocked["retry_at"] > start
     assert second["business_key"] not in str(blocked)
     assert repo.get_task(tenant, second["id"])["status"] == "NEW"
+    with repo.short_tx(tenant) as conn:
+        record_publication_capability(conn, tenant_id=tenant, account_id=account,
+                                      checked_at=datetime.now(timezone.utc).isoformat(),
+                                      support=SupportLevel.UNSUPPORTED)
+        assert operation_status(conn, tenant_id=tenant, connector=connector,
+                                rule=policies[(*scope, "DISPATCH")], effect=SideEffect.WRITE)["reason"] == "UNSUPPORTED"
+        assert operation_status(conn, tenant_id=tenant, connector=connector,
+                                rule=policies[(*scope, "RECONCILE")], effect=SideEffect.READ)["reason"] is None
     restart(first)
     assert writes == reads == [first["business_key"]]
     with repo.short_tx(tenant) as conn:

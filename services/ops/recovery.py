@@ -45,6 +45,28 @@ def degradation(observation, identity, rule, now, quota_until):
     return ("RATE_LIMITED", until) if until else (None, None)
 
 
+def operation_status(conn, *, tenant_id, connector, rule, effect):
+    """查詢指定帳號單一讀、寫或轉接能力。結果只供診斷，不取代執行授權。"""
+    identity = _extract_connector_identity(connector)
+    account, env = identity["account_id"], identity["environment"]
+    if (identity["tenant_id"] != tenant_id or not account
+            or env not in ("TEST", "SANDBOX", "PRODUCTION")):
+        return {"reason": "UNVERIFIED", "retry_at": None}
+    descriptor = connector.describe_capability(rule.operation)
+    if (descriptor.capability_key != rule.operation or descriptor.side_effect != effect
+            or not descriptor.is_callable()):
+        return {"reason": "CAPABILITY_UNAVAILABLE", "retry_at": None}
+    bucket = str(uuid5(NAMESPACE_URL, f"{tenant_id}/{account}/{env}/{rule.operation}"))
+    now, until = ops.operation_window(conn, tenant_id=tenant_id, bucket=bucket,
+                                      window=rule.window, limit=rule.limit)
+    health = ops.operation_health(conn, tenant_id=tenant_id, account_id=account,
+                                  environment=env, operation=rule.operation)
+    reason, retry = degradation(health, identity, rule, now, until)
+    return {"reason": reason, "retry_at": retry, "bucket": bucket, "observed_at": now,
+            "checked_at": health["checked_at"] if health else None,
+            "contract": health["contract"] if health else None, "api": health["api"] if health else None}
+
+
 class _Hold(Exception):
     def __init__(self, tenant, task, reason, until=None):
         self.result = dict(action="BLOCK", outcome=reason, retry_at=until,
@@ -68,27 +90,17 @@ class _Storage(PostgresExecutionStorage):
         account, env = identity["account_id"], identity["environment"]
         rule = self.policies.get((tenant, account, env, task["operation"], kind))
         # ExecutionWorker 的 _call_dispatch 目前只實作 OTA 發布，其他領域保留原服務。
-        if (task["operation"] != "publication.update" or not rule or identity["tenant_id"] != tenant or not account
-                or env not in ("TEST", "SANDBOX", "PRODUCTION")
-                or rule.operation != {"DISPATCH": "publication.update", "RECONCILE": "publication.read"}.get(kind)):
+        expected = {"DISPATCH": "publication.update", "RECONCILE": "publication.read"}.get(kind)
+        if task["operation"] != "publication.update" or not rule or rule.operation != expected:
             raise _Hold(tenant, task, "UNVERIFIED")
-        descriptor = self.connector.describe_capability(rule.operation)
-        effect = SideEffect.READ if kind == "RECONCILE" else SideEffect.WRITE
-        if (descriptor.capability_key != rule.operation or descriptor.side_effect != effect
-                or not descriptor.is_callable()):
-            raise _Hold(tenant, task, "CAPABILITY_UNAVAILABLE")
-        bucket = str(uuid5(NAMESPACE_URL, f"{tenant}/{account}/{env}/{rule.operation}"))
-        now, until = ops.operation_window(conn, tenant_id=tenant, bucket=bucket,
-                                          window=rule.window, limit=rule.limit)
-        health = ops.operation_health(conn, tenant_id=tenant, account_id=account,
-                                      environment=env, operation=rule.operation)
-        reason, retry = degradation(health, identity, rule, now, until)
-        if reason:
-            raise _Hold(tenant, task, reason, retry)
+        status = operation_status(conn, tenant_id=tenant, connector=self.connector, rule=rule,
+                                  effect=SideEffect.READ if kind == "RECONCILE" else SideEffect.WRITE)
+        if status["reason"]:
+            raise _Hold(tenant, task, status["reason"], status["retry_at"])
         work_repository.append_work_event(
             conn, tenant_id=tenant, work_id=task["work_id"], event_type="ops.operation_reserved",
-            schema_version="1.0", occurred_at=now.isoformat(),
-            payload={"bucket": bucket, "task_id": task["id"], "attempt_id": args["attempt_id"]})
+            schema_version="1.0", occurred_at=status["observed_at"].isoformat(),
+            payload={"bucket": status["bucket"], "task_id": task["id"], "attempt_id": args["attempt_id"]})
         return super().record_attempt(conn, **args)
 
 

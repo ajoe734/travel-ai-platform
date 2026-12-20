@@ -1627,7 +1627,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                 )
                 by_key = {row["business_key"]: row for row in affected}
                 require(set(by_key) == {state["refund"]["unknown_business_key"], state["refund"]["pending_business_key"]},
-                        f"affected_operations 退款清單不符: {by_key}")
+                        "affected_operations 退款清單不符")
                 require(by_key[state["refund"]["unknown_business_key"]]["task_status"] == "UNKNOWN", "退款 UNKNOWN 狀態遺失")
                 require(by_key[state["refund"]["unknown_business_key"]]["source_status"] == "UNKNOWN", "退款 UNKNOWN 來源遺失")
                 require(by_key[state["refund"]["pending_business_key"]]["task_status"] == "WAITING", "退款審核中任務狀態遺失")
@@ -1639,6 +1639,12 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                     ) == [],
                     "租戶 A 不得查見租戶 B 操作",
                 )
+                backlog = ops_repository.recovery_backlog(conn, tenant_id=tenant_a)
+                refunds = {r["task_id"]: r["refund"] for r in backlog if r["refund"]}
+                require(refunds == {r["task_id"]: r["source_status"] for r in affected},
+                        "還原後積壓與退款來源不一致")
+                require(not ops_repository.recovery_backlog(conn, tenant_id=tenant_b),
+                        "跨租戶積壓清單未隔離")
                 alerts = _verify_restore_alerts(conn, tenant_a, stale_before, state["expected_alerts"][tenant_a])
             with db.tenant_transaction(conn, tenant_b):
                 require(
@@ -1650,6 +1656,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                 )
                 _verify_restore_alerts(conn, tenant_b, stale_before, state["expected_alerts"][tenant_b])
         return {
+            "backlog_rows": len(backlog),
             "affected_refund_rows": len(affected),
             "overdue_reconciliation": len(alerts["overdue_reconciliation"]),
             "stuck_publications": len(alerts["stuck_publications"]),
