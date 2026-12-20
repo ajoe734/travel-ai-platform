@@ -508,6 +508,13 @@ def launch_improvement_work(
                 used_at=now,
                 now=now,
             )
+            # ``consume_authorization_use`` durably binds the root task to the
+            # use under the authorization lock.  The task dictionaries above
+            # were created before that write, so return a fresh read rather
+            # than a stale, apparently-unbound execution task to callers.
+            tasks_created = execution_repository.list_tasks_for_work(
+                conn, tenant_id=tenant_id, work_id=work_id
+            )
             # Append event without bumping work.revision so subsequent prechecks match work_revision.
             work_repository.append_work_event(
                 conn,
