@@ -90,6 +90,11 @@ def test_restart_quota_and_read_only_recovery(admin_database_url, app_database_u
     restart(first)
     assert writes == reads == [first["business_key"]]
     with repo.short_tx(tenant) as conn:
+        filters = dict(tenant_id=tenant, source_account=account, environment="TEST",
+                       source_kind="approved_manifest", operation="publication.update")
+        matched = ops.affected_operations(conn, **filters)
+        assert {r["task_id"] for r in matched} == {first["id"], second["id"]}
+        assert not ops.affected_operations(conn, **dict(filters, source_account=str(uuid4())))
         rows = ops.recovery_backlog(conn, tenant_id=tenant)
         assert {first["id"], second["id"]} <= {r["task_id"] for r in rows}
         assert all(r["tenant_id"] == tenant and "business_key" not in r for r in rows)

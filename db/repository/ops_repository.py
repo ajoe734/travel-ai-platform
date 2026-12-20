@@ -158,6 +158,26 @@ def affected_operations(
               )"""
     elif channel is not None:
         raise ValueError("僅發布來源支援渠道")
+    elif source_kind == "approved_manifest":
+        # 未派送的工作可能沒有完成證據。只採認原工作授權指向的批准清單。
+        if source_revision is not None:
+            raise ValueError("批准版本不能當作來源修訂")
+        binding = """
+            SELECT NULL::text FROM tenant s
+            WHERE s.id=t.tenant_id AND s.environment=%(environment)s
+              AND t.request_snapshot->>'account'=%(account)s
+              AND t.request_snapshot->>'operation'=t.operation
+              AND t.request_snapshot->'resource_ref'=jsonb_build_object('tenant_id',t.tenant_id,'id',t.work_id)
+              AND EXISTS (
+                  SELECT FROM work w JOIN execution_authorization x
+                    ON (x.tenant_id,x.work_id)=(w.tenant_id,w.id)
+                    AND w.authority_context->'execution_authorization_id'=
+                        jsonb_build_object('tenant_id',x.tenant_id,'id',x.id)
+                  JOIN approval_record p ON p.tenant_id=x.tenant_id
+                    AND x.approval_refs @> jsonb_build_array(jsonb_build_object('tenant_id',p.tenant_id,'id',p.id))
+                  CROSS JOIN LATERAL jsonb_array_elements(p.scope_manifest) item
+                  WHERE (w.tenant_id,w.id)=(t.tenant_id,t.work_id) AND item=t.request_snapshot
+              )"""
     elif source_kind == "notification":
         if source_revision is not None:
             raise ValueError("通知訂單版本無法判定來源修訂")
