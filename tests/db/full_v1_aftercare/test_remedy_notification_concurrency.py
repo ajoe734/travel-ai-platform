@@ -7,6 +7,7 @@ from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
+import psycopg
 
 from db.repository import db, remedy_repository
 from db.repository.errors import IdempotencyConflict
@@ -163,6 +164,25 @@ def test_notification_conflicting_action_is_rejected_without_changing_original(
                  FROM remedy_notification WHERE tenant_id=%s AND business_key=%s""",
             (tenant_a, first["business_key"]),
         ).fetchone() == (action_id, "DELIVERED", {"attempt": "DELIVERED"})
+
+
+def test_notification_primary_key_conflict_is_not_treated_as_business_key_replay(
+    conn, tenant_a, case_factory, work_factory, payment_chain_factory,
+):
+    action_id = _remedy_action(conn, tenant_a, case_factory, work_factory, payment_chain_factory)
+    first = _request(tenant_a, action_id, key="notification-primary-key-one")
+    with db.tenant_transaction(conn, tenant_a):
+        remedy_repository.record_remedy_notification(conn, **first)
+        with conn.transaction():
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                remedy_repository.record_remedy_notification(
+                    conn,
+                    **dict(first, business_key="notification-primary-key-two", state="FAILED"),
+                )
+        assert conn.execute(
+            "SELECT business_key, state FROM remedy_notification WHERE tenant_id=%s AND id=%s",
+            (tenant_a, first["notification_id"]),
+        ).fetchone() == ("notification-primary-key-one", "PENDING")
 
 
 def test_delivered_keeps_first_evidence_after_late_pending_and_failed(
