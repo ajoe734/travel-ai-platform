@@ -175,3 +175,14 @@ def test_shared_conflict_cannot_partially_reserve(monkeypatch):
     assert result["outcome"] == "FAILED" and source.left[key] == 2
     connector.reserve_quote.assert_called_once()
     service.work_repository.create_completion_evidence.assert_not_called()
+
+
+def test_expired_unsent_intent_is_withdrawn(monkeypatch):
+    svc, conn, connector, execution, task, _ = fixtures.approve(fixtures.make_pending_booking(monkeypatch), monkeypatch)
+    revoke = Mock()
+    monkeypatch.setattr(service.approval_repository, "revoke_approval", revoke)
+    with pytest.raises(WorkPhaseMismatchError, match="expired"):
+        svc.dispatch_booking(conn, tenant_id=TENANT, task_id=task["id"], holder="worker", now=EXPIRES_AT)
+    assert execution.update_task_status.call_args.kwargs["new_status"] == "CANCELLED"
+    assert revoke.call_args.kwargs["approval_id"] == task["request_snapshot"]["approval_id"]
+    connector.create_booking.assert_not_called()

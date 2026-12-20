@@ -295,7 +295,8 @@ class FulfillmentService:
             completion_conditions=[
                 {
                     "condition_id": "booking_confirmed",
-                    "description": "供應商預訂已確認並有正式外部證據",
+                    "description": ("供應商預訂及指定金流收款均有正式證據"
+                                    if "payment" in quote_content["terms"] else "供應商預訂已確認並有正式外部證據"),
                     "satisfied": False,
                 }
             ],
@@ -543,6 +544,7 @@ class FulfillmentService:
             try:
                 self._assert_dispatch_approval(worker_conn, tenant_id=tenant_id, task=task, now=now)
             except _RequoteRequired as exc:
+                check_booking_resources(worker_conn, tenant_id, task)
                 self.cancel_booking(worker_conn, tenant_id=tenant_id, task_id=task_id, work_id=task["work_id"],
                                     reason=str(exc), now=now)
                 approval_repository.revoke_approval(
@@ -973,6 +975,9 @@ class FulfillmentService:
         before dispatch.  A UI flag or stale approval cannot authorize I/O.
         """
         approval_id = task["request_snapshot"].get("approval_id")
+        if is_at_or_before(task["request_snapshot"]["expires_at"], now):
+            self._assert_booking_binding(conn, tenant_id, task)
+            raise _RequoteRequired("booking approval is expired, revoked, or unavailable")
         if not _is_uuid(approval_id) or not approval_repository.approval_is_effective(
             conn, tenant_id=tenant_id, approval_id=str(approval_id), now=now
         ):
