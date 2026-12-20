@@ -174,3 +174,63 @@ def test_trip_services(conn, tenant_a, setup, operation):
         row = conn.execute("SELECT revision,status FROM order_record WHERE id=%s", (args["order_id"],)).fetchone()
         assert row == (2 if operation in ("CANCEL", "RESCHEDULE") else 1,
                        "CANCELLED" if operation == "CANCEL" else "CONFIRMED")
+
+
+def test_two_channels_cannot_overdraw(conn, tenant_a, setup, app_database_url):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    first, _, args, case = setup
+    second = Source(first.actor, None)
+    second.connector = first.connector
+    channels = [setup, (second, Aftercare(second, second), dict(args, option="phone"), case)]
+    requests = [approve(conn, tenant_a, channel) for channel in channels]
+    gate = Barrier(2)
+
+    def worker(i):
+        source, service, _, _ = channels[i]
+        with db.connect(app_database_url) as other:
+            source.conn = other
+            source.replies = ["TIMEOUT"]
+            gate.wait(timeout=10)
+            try:
+                return service.execute(other, **requests[i])["state"]
+            except ValueError as exc:
+                assert "可退餘額不足" in str(exc)
+                return "DENIED"
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(worker, range(2))) == ["DENIED", "UNKNOWN"]
+    assert balance(conn, tenant_a, args) == (60, 0)
+    assert len(first.calls + second.calls) == 1
+
+
+def test_refund_reversal_and_reply_owner(conn, tenant_a, setup):
+    from db.repository import billing_repository as billing
+    from services.billing.results import digest
+    from services.billing.settlement import settle_capture
+    from services.aftercare.service import settle
+
+    source, service, args, case = setup
+    request = approve(conn, tenant_a, setup)
+    terms = {"settlement_bps": {"CHANNEL_CUSTOMER": {"PLATFORM_REVENUE": 1200, "CHANNEL_COMMISSION": 700}}}
+    with db.tenant_transaction(conn, tenant_a):
+        billing.create_contract_version(conn, tenant_id=tenant_a, contract_version_id=uid(),
+            contract_id="original", version=1, terms=terms, terms_hash=digest(terms), currency="TWD",
+            currency_scale_ref="iso4217-minor-unit-2", effective_at="2000-01-01T00:00:00Z")
+        billing.record_order_attribution(conn, tenant_id=tenant_a, order_id=args["order_id"],
+            attribution_kind="CHANNEL_CUSTOMER", source_channel="partner", source_customer_ref=None,
+            evidence={"source": "booking"}, attributed_at="2020-01-01T00:00:00Z")
+        originals = settle_capture(conn, payment_id=args["payment_id"], contract_id="original")
+    source.replies = ["SUCCEEDED"]
+    action = service.execute(conn, **request)["id"]
+    with db.tenant_transaction(conn, tenant_a):
+        reversals = settle(conn, action)
+        assert reversals == settle(conn, action)
+        assert {r["reversal_of"] for r in reversals} <= {r["id"] for r in originals}
+        assert sum(r["amount_minor_units"] for r in reversals) == -120
+        conn.execute("""UPDATE case_record SET owner_revision=owner_revision+1,
+            current_owner='{"actor_kind":"HUMAN"}' WHERE id=%s""", (case,))
+        with pytest.raises(ValueError, match="回覆權"):
+            delivery_target(conn, source, source.actor, action)
+    assert len(source.calls) == 1
