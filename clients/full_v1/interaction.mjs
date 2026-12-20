@@ -159,6 +159,7 @@ export class Interaction {
       const result = copy(await api.read(context, copy(route)));
       if (token !== this.#serial) return;
       const view = projection(route.group, result, context);
+      if (result.confirmation) this.#approval = result.confirmation;
       this.#state = { route, focus, ...view };
       const resource = this.#resource();
       const pending = this.#pending.get(resource);

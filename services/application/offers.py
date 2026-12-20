@@ -1,5 +1,6 @@
 """隔離環境的合成來源。價格與容量仍由既有 connector 與 QuoteCatalog 判定。"""
 from datetime import timedelta
+from .receipts import payment_terms
 
 from connectors.mocks.account import MockAccount
 from connectors.mocks.experience_reservation import ExperienceReservationMock
@@ -37,6 +38,7 @@ def offers(store, instant, currency):
     for kind, (resource, provider, terms) in products.items():
         price = Source(store["source"], store["account"], "rate-" + kind)
         stock = Source(store["source"], store["account"], resource)
+        terms["payment"] = payment_terms(tenant)
         product = Product(kind, price, stock, currency, "iso4217-" + currency, terms)
         catalog.products[tenant, kind] = product
         supplier = SupplierMock(account, {price.external_ref: Offer(1800, currency, "v1", deadline)})

@@ -34,6 +34,8 @@ def prepare(url, label):
             append_verified_identity(conn, tenant_id=tenant, case_id=store["case"], ids=ids)
         if not conn.execute("SELECT 1 FROM billing_contract_version WHERE tenant_id=%s AND contract_id=%s",
                             (tenant, CONTRACT)).fetchone():
+            from .receipts import Delivery
+            Delivery(store).configure(conn)
             terms = {"rates": {"WORK_COMPLETED": {"unit": "work", "minor_units": 3},
                                "NOTIFICATION_DELIVERED": {"unit": "notification", "minor_units": 1}}}
             currency = "TWD" if label == "north" else "JPY"

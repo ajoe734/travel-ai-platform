@@ -11,6 +11,7 @@ from services.workbench.errors import WorkNotFoundError, VersionConflictError
 from .http import InvalidApplicationRequest
 from .offers import offers
 from .reservation_source import ReservationSource
+from .receipts import Delivery
 from .runtime import ACTOR, CUSTOMER, identity
 from services.conversations.durable import PersistentIdentityResolver
 from services.conversations.identity_resolution import Subject
@@ -120,13 +121,14 @@ class BookingAuthority:
         return dict(status=result["work"]["status"], work_id=result["work"]["id"], task_id=result["task"]["id"])
 
 
-def fulfillment(url, store, target):
+def fulfillment(url, store, target, payment_provider=None):
     quote = target["quote"]
     instant = datetime.fromisoformat(quote["price_source"]["observed_at"])
     catalog, _, _ = offers(store, instant, quote["currency"])
     return FulfillmentService(
         ReservationSource(url, store, quote, target["root_business_key"]), catalog=catalog,
         authority_factory=lambda conn, tenant: BookingAuthority(conn, store, target["work_id"]["id"]),
+        payment_provider=payment_provider, delivery=Delivery(store),
         worker_connection_factory=lambda: db.connect(url), worker_actor_id=ACTOR)
 
 

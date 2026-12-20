@@ -50,6 +50,25 @@ export function application(fetchSession, domains = {}) {
       const page = new URLSearchParams(query);
       let data, actions = [];
       switch (group) {
+        case 'decision':
+        case 'traveler': {
+          const customer = group === 'traveler';
+          requireAccess(context, customer ? 'TRAVELER' : 'MERCHANT_USER',
+            customer ? 'traveler:booking:confirm' : 'workbench:write');
+          const challenge = await request('bookings/' + segment(id) + '/challenge', {});
+          check(challenge.work_id === id && text(challenge.id) && text(challenge.nonce) &&
+            text(challenge.payload_hash) && text(challenge.quote_id) && object(challenge.quote) &&
+            Number.isSafeInteger(challenge.revision) && Number.isFinite(Date.parse(challenge.expires_at)),
+            'INVALID_DECISION');
+          const { nonce, ...binding } = challenge;
+          const quote = binding.quote;
+          data = { ...binding, quote: binding.quote_id, terms: quote,
+            reason: quote.kind + ' · ' + quote.party_size + ' 人',
+            evidence_summary: quote.total_amount_minor_units + ' ' + quote.currency + '（最小單位）',
+            options: [{ option_id: 'approve', description: '核准這份訂位' }] };
+          return { data, actions: [customer ? 'accept' : 'choose'], version: binding.payload_hash,
+            confirmation: { nonce, id: binding.id, revision: binding.revision, payload_hash: binding.payload_hash } };
+        }
         case 'support':
         case 'metrics':
           check(!page.size, 'UNSUPPORTED_FILTER');
@@ -121,6 +140,16 @@ export function application(fetchSession, domains = {}) {
       if (route.group !== 'traveler') requireAccess(context, 'MERCHANT_USER', 'workbench:write');
       if (domain) return domain.command(route, command);
       const headers = { 'Idempotency-Key': key };
+      if ((route.group === 'traveler' && action === 'accept') ||
+          (route.group === 'decision' && action === 'choose')) {
+        const customer = action === 'accept';
+        requireAccess(context, customer ? 'TRAVELER' : 'MERCHANT_USER',
+          customer ? 'traveler:booking:confirm' : 'workbench:write');
+        check(text(approval?.nonce) && approval.payload_hash === command.version, 'STALE_QUOTE');
+        const { nonce, ...binding } = approval;
+        return request('bookings/' + segment(route.id) + (customer ? '/confirm' : '/approve'),
+          { ...binding, option: customer ? 'accept' : body.option_id }, { ...headers, 'X-Approval-Nonce': nonce });
+      }
       if (['quote', 'voice', 'conversation', 'aftercare'].includes(route.group) &&
           ['inquire', 'book', 'text', 'call', 'end', 'complain'].includes(action)) {
         return request('journeys/' + segment(route.id) + '/' + action, body, headers);
