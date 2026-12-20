@@ -31,6 +31,27 @@ def _parse_ts(ts: str) -> datetime:
 SYSTEM_ACTOR = {"actor_kind": "SYSTEM", "actor_id": "00000000-0000-4000-8000-000000000099"}
 
 
+_TRUSTED_CORRELATION_EVENTS = frozenset({
+    "execution.dispatch_started",
+    "execution.waiting_external",
+    "execution.result_unknown",
+    "execution.verification_incomplete",
+    "execution.verified",
+})
+
+_UNTRUSTED_OR_UNATTRIBUTED_REASONS = frozenset({
+    "SOURCE_ACCOUNT_MISMATCH",
+    "ENVIRONMENT_MISMATCH",
+    "MISSING_SOURCE_ACCOUNT",
+    "OPERATION_CORRELATION_MISMATCH",
+    "MISSING_OPERATION_CORRELATION",
+    "INVALID_OPERATION_CORRELATION",
+    "EXTERNAL_REF_MISMATCH",
+    "CHANNEL_MISMATCH",
+    "MISSING_CHANNEL",
+})
+
+
 class InMemoryExecutionStorage:
     """配合 InMemoryWorkbenchRepository 實作與 PostgresExecutionStorage 相同介面，並追蹤交易邊界。"""
 
@@ -558,6 +579,90 @@ class InMemoryWorkbenchRepository:
         })
         return seq
 
+    def _task_correlation_context_unlocked(
+        self, tenant_id: str, work_id: str, task: dict[str, Any]
+    ) -> dict[str, Any]:
+        task_id = str(task["id"])
+        evs = self._work_events.get((tenant_id, work_id), [])
+        sched = self._schedules.get((tenant_id, task_id))
+        exp_acc = (sched or {}).get("account_id")
+        exp_env = policy.normalize_evidence_environment(self._tenant_environments.get(tenant_id))
+        exp_ext_ref: str | None = None
+        exp_recon: str | None = None
+        other_refs: set[str] = set()
+        allowed_mapped: set[str] = set()
+
+        for wev in evs:
+            ev_type = wev.get("event_type")
+            p = wev.get("payload") or {}
+            ev_tid = str(p.get("task_id") or "")
+            if not ev_tid:
+                continue
+            if ev_tid == task_id:
+                if exp_acc is None and p.get("bound_account_id"):
+                    exp_acc = str(p["bound_account_id"])
+                if p.get("bound_environment"):
+                    ev_env = policy.normalize_evidence_environment(p["bound_environment"])
+                    if ev_env is not None:
+                        exp_env = ev_env
+            if ev_type in _TRUSTED_CORRELATION_EVENTS:
+                clean_ref = policy.validate_external_id(p.get("external_reference"))
+                if ev_tid == task_id:
+                    if clean_ref is not None:
+                        exp_ext_ref = clean_ref
+                    if p.get("reconciliation_token") is not None:
+                        recon = policy._strict_str(p.get("reconciliation_token"))
+                        if recon is not None:
+                            exp_recon = recon
+                    if ev_type == "execution.verified" and clean_ref is not None:
+                        allowed_mapped.add(clean_ref)
+                elif clean_ref is not None:
+                    other_refs.add(clean_ref)
+            elif ev_type == "execution.inbound_event_applied" and p.get("outcome") == "SUCCEEDED" and ev_tid == task_id:
+                clean_applied = policy.validate_external_id(p.get("external_ref"))
+                if clean_applied is not None:
+                    allowed_mapped.add(clean_applied)
+
+        for (ten, att_tid), attempts in self._attempts.items():
+            if ten != tenant_id:
+                continue
+            att_task = self._tasks.get((tenant_id, att_tid))
+            if att_task is None or att_task["work_id"]["id"] != work_id:
+                continue
+            for att in attempts:
+                if att.get("attempt_kind") not in ("DISPATCH", "RECONCILE"):
+                    continue
+                for obs in att.get("observations", []):
+                    clean = policy.validate_external_id(obs.get("external_ref"))
+                    if clean is None:
+                        continue
+                    if str(att_tid) == task_id:
+                        if exp_ext_ref is None:
+                            exp_ext_ref = clean
+                    else:
+                        other_refs.add(clean)
+
+        for row in self._evidence.get((tenant_id, work_id), []):
+            tid_ref = row.get("task_id")
+            row_tid = str(tid_ref["id"] if isinstance(tid_ref, dict) else tid_ref) if tid_ref is not None else ""
+            if row_tid and row_tid != task_id:
+                clean = policy.validate_external_id(row.get("external_ref"))
+                if clean is not None:
+                    other_refs.add(clean)
+
+        if exp_ext_ref is not None:
+            other_refs.discard(exp_ext_ref)
+
+        return {
+            "expected_account_id": exp_acc,
+            "expected_environment": exp_env,
+            "expected_external_ref": exp_ext_ref,
+            "expected_reconciliation_token": exp_recon,
+            "expected_business_key": task.get("business_key"),
+            "other_task_external_refs": tuple(sorted(other_refs)),
+            "allowed_mapped_external_refs": tuple(sorted(allowed_mapped)),
+        }
+
     def _aggregate_work_unlocked(
         self,
         tenant_id: str,
@@ -617,24 +722,15 @@ class InMemoryWorkbenchRepository:
             if tid is None or tid not in tasks_by_id:
                 valid_evidence.append(ev)
                 continue
-            sched = self._schedules.get((tenant_id, tid))
-            exp_acc = (sched or {}).get("account_id")
-            exp_env = policy.normalize_evidence_environment(self._tenant_environments.get(tenant_id))
-            for wev in evs:
-                p = wev.get("payload") or {}
-                if str(p.get("task_id") or "") != tid:
-                    continue
-                if exp_acc is None and p.get("bound_account_id"):
-                    exp_acc = str(p["bound_account_id"])
-                if p.get("bound_environment"):
-                    ev_env = policy.normalize_evidence_environment(p["bound_environment"])
-                    if ev_env is not None:
-                        exp_env = ev_env
+            corr = self._task_correlation_context_unlocked(tenant_id, work_id, tasks_by_id[tid])
             ok, _reasons = policy.verify_stored_completion_evidence(
                 task=tasks_by_id[tid],
                 evidence=ev,
-                expected_account_id=exp_acc,
-                expected_environment=exp_env,
+                expected_account_id=corr["expected_account_id"],
+                expected_environment=corr["expected_environment"],
+                expected_external_ref=corr["expected_external_ref"],
+                other_task_external_refs=corr["other_task_external_refs"],
+                allowed_mapped_external_refs=corr["allowed_mapped_external_refs"],
             )
             if ok:
                 valid_evidence.append(ev)
@@ -702,7 +798,7 @@ class InMemoryWorkbenchRepository:
             work["cancellation"] = {"reason": "未送出的子項已停止"}
         elif target_work_status == "COMPLETED":
             work["completion_record"] = {
-                "evidence_refs": [{"tenant_id": tenant_id, "id": e["id"]} for e in evidence],
+                "evidence_refs": [{"tenant_id": tenant_id, "id": e["id"]} for e in valid_evidence],
                 "verifier_version": "service-revision-verifier-v1",
                 "completed_at": now,
                 "completion_contract_version": work["completion_contract_version"],
@@ -1051,6 +1147,9 @@ class InMemoryWorkbenchRepository:
         channel: str | None = None,
         listing_id: str | None = None,
         observed_payload: dict[str, Any] | None = None,
+        submission_ref: str | None = None,
+        reconciliation_token: str | None = None,
+        business_key: str | None = None,
     ) -> dict[str, Any]:
         upper = outcome.upper()
         norm_outcome = (
@@ -1073,6 +1172,12 @@ class InMemoryWorkbenchRepository:
             "observed_payload": dict(observed_payload) if isinstance(observed_payload, Mapping) else observed_payload,
             "waiting_on": waiting_on,
         }
+        if submission_ref is not None:
+            raw_payload["submission_ref"] = submission_ref
+        if reconciliation_token is not None:
+            raw_payload["reconciliation_token"] = reconciliation_token
+        if business_key is not None:
+            raw_payload["business_key"] = business_key
         raw_hash = _canonical_hash(raw_payload)
         key = (tenant_id, connector_account_id, inbox_env, producer, source_event_id)
 
@@ -1162,20 +1267,7 @@ class InMemoryWorkbenchRepository:
                     "escalation": copy.deepcopy(open_esc), "escalation_created": esc_created,
                 }
 
-            evs = self._work_events.get((tenant_id, work_id), [])
-            sched = self._schedules.get((tenant_id, task_id))
-            exp_acc = (sched or {}).get("account_id")
-            exp_env = policy.normalize_evidence_environment(self._tenant_environments.get(tenant_id))
-            for wev in evs:
-                p = wev.get("payload") or {}
-                if str(p.get("task_id") or "") != task_id:
-                    continue
-                if exp_acc is None and p.get("bound_account_id"):
-                    exp_acc = str(p["bound_account_id"])
-                if p.get("bound_environment"):
-                    ev_env = policy.normalize_evidence_environment(p["bound_environment"])
-                    if ev_env is not None:
-                        exp_env = ev_env
+            corr = self._task_correlation_context_unlocked(tenant_id, work_id, task)
 
             verification_reasons: tuple[str, ...] = ()
             verified: policy.PostconditionVerification | None = None
@@ -1193,25 +1285,39 @@ class InMemoryWorkbenchRepository:
                     observed_sales_state=observed_sales_state,
                     channel=channel,
                     observed_payload=observed_payload,
-                    expected_account_id=exp_acc,
-                    expected_environment=exp_env,
+                    expected_account_id=corr["expected_account_id"],
+                    expected_environment=corr["expected_environment"],
+                    submission_ref=submission_ref,
+                    reconciliation_token=reconciliation_token,
+                    business_key=business_key,
+                    expected_external_ref=corr["expected_external_ref"],
+                    expected_reconciliation_token=corr["expected_reconciliation_token"],
+                    expected_business_key=corr["expected_business_key"],
+                    other_task_external_refs=corr["other_task_external_refs"],
                 )
                 if not verified.valid:
                     verification_reasons = verified.reasons
             else:
-                snap_acc = (task.get("request_snapshot") or {}).get("account") or (task.get("request_snapshot") or {}).get("account_id")
-                if isinstance(snap_acc, dict):
-                    snap_acc = snap_acc.get("id")
-                eff_acc = exp_acc or (str(snap_acc) if snap_acc else None)
-                non_ok_reasons: list[str] = []
-                if connector_account_id is not None and eff_acc is not None and (
-                    not isinstance(connector_account_id, str) or connector_account_id.strip() != str(eff_acc).strip()
-                ):
-                    non_ok_reasons.append("SOURCE_ACCOUNT_MISMATCH")
-                if environment is not None and exp_env is not None:
-                    if inbox_env is None or inbox_env != exp_env:
-                        non_ok_reasons.append("ENVIRONMENT_MISMATCH")
-                verification_reasons = tuple(non_ok_reasons)
+                verification_reasons = policy.verify_inbound_source_and_correlation(
+                    operation=str(task.get("operation") or ""),
+                    postcondition=task.get("postcondition") or {},
+                    request_snapshot=task.get("request_snapshot") or {},
+                    source_account=connector_account_id,
+                    environment=environment,
+                    external_ref=external_ref,
+                    listing_id=listing_id,
+                    submission_ref=submission_ref,
+                    reconciliation_token=reconciliation_token,
+                    business_key=business_key,
+                    channel=channel,
+                    observed_payload=observed_payload,
+                    expected_account_id=corr["expected_account_id"],
+                    expected_environment=corr["expected_environment"],
+                    expected_external_ref=corr["expected_external_ref"],
+                    expected_reconciliation_token=corr["expected_reconciliation_token"],
+                    expected_business_key=corr["expected_business_key"],
+                    other_task_external_refs=corr["other_task_external_refs"],
+                )
 
             storage = self.as_execution_storage()
             lease = storage.acquire_lease(
@@ -1227,11 +1333,8 @@ class InMemoryWorkbenchRepository:
                 started_at=now, request_ref=inbox_event_id,
             )
             if verification_reasons:
-                untrusted = bool(
-                    set(verification_reasons)
-                    & {"SOURCE_ACCOUNT_MISMATCH", "ENVIRONMENT_MISMATCH", "MISSING_SOURCE_ACCOUNT"}
-                )
-                safe_ext_ref = policy.validate_external_id(external_ref)
+                untrusted = bool(set(verification_reasons) & _UNTRUSTED_OR_UNATTRIBUTED_REASONS)
+                safe_ext_ref = None if untrusted else policy.validate_external_id(external_ref)
                 if norm_outcome == "SUCCEEDED" and not untrusted and lease["status"] != "UNKNOWN":
                     new_status = "VERIFYING"
                 elif lease["status"] in ("UNKNOWN", "WAITING", "VERIFYING"):
@@ -1308,10 +1411,20 @@ class InMemoryWorkbenchRepository:
                 self, tenant_id=tenant_id, task_id=task_id, expected_revision=lease["revision"],
                 new_status=new_status, fence_token=fence, next_run_at=None if new_status in policy.TERMINAL else now,
             )
+            applied_payload = {
+                "task_id": task_id,
+                "source_sequence": source_sequence,
+                "outcome": norm_outcome,
+                "external_ref": resolved_external_ref,
+                "waiting_on": waiting_on,
+                "fail_reason": fail_reason,
+            }
+            if submission_ref is not None:
+                applied_payload["submission_ref"] = submission_ref
+            elif external_ref is not None and resolved_external_ref is not None and external_ref != resolved_external_ref:
+                applied_payload["submission_ref"] = external_ref
             self._append_work_event_unlocked(
-                tenant_id, work_id, "execution.inbound_event_applied",
-                {"task_id": task_id, "source_sequence": source_sequence, "outcome": norm_outcome, "external_ref": resolved_external_ref, "waiting_on": waiting_on, "fail_reason": fail_reason},
-                now,
+                tenant_id, work_id, "execution.inbound_event_applied", applied_payload, now,
             )
             self._inbox[key]["processing_status"] = "PROCESSED"
             self._inbox[key]["processed_at"] = now

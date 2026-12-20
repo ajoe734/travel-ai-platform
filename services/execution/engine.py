@@ -165,6 +165,27 @@ def _sync_completion_conditions(
     return updated if changed else None
 
 
+_TRUSTED_CORRELATION_EVENTS = frozenset({
+    "execution.dispatch_started",
+    "execution.waiting_external",
+    "execution.result_unknown",
+    "execution.verification_incomplete",
+    "execution.verified",
+})
+
+_UNTRUSTED_OR_UNATTRIBUTED_REASONS = frozenset({
+    "SOURCE_ACCOUNT_MISMATCH",
+    "ENVIRONMENT_MISMATCH",
+    "MISSING_SOURCE_ACCOUNT",
+    "OPERATION_CORRELATION_MISMATCH",
+    "MISSING_OPERATION_CORRELATION",
+    "INVALID_OPERATION_CORRELATION",
+    "EXTERNAL_REF_MISMATCH",
+    "CHANNEL_MISMATCH",
+    "MISSING_CHANNEL",
+})
+
+
 def _task_expected_account_and_env(
     conn, *, tenant_id: str, work_id: str, task_id: str, events: list[dict[str, Any]] | None = None
 ) -> tuple[str | None, str | None]:
@@ -195,6 +216,90 @@ def _task_expected_account_and_env(
                 if ev_env is not None:
                     expected_env = ev_env
     return expected_account, expected_env
+
+
+def _task_correlation_context(
+    conn,
+    *,
+    tenant_id: str,
+    work_id: str,
+    task: dict[str, Any],
+    events: list[dict[str, Any]] | None = None,
+    trusted_obs_refs: dict[str, list[str]] | None = None,
+    evidence: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    r = _repos()
+    task_id = str(task["id"])
+    ev_list = events if events is not None else r["work"].list_work_events(conn, tenant_id=tenant_id, work_id=work_id)
+    obs_refs = (
+        trusted_obs_refs
+        if trusted_obs_refs is not None
+        else r["execution"].list_trusted_external_refs_for_work(conn, tenant_id=tenant_id, work_id=work_id)
+    )
+    ev_rows = evidence if evidence is not None else r["work"].list_completion_evidence(conn, tenant_id=tenant_id, work_id=work_id)
+    exp_acc, exp_env = _task_expected_account_and_env(
+        conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id, events=ev_list
+    )
+    expected_external_ref: str | None = None
+    expected_recon_token: str | None = None
+    other_refs: set[str] = set()
+    allowed_mapped: set[str] = set()
+
+    for ev in ev_list:
+        ev_type = ev.get("event_type")
+        p = ev.get("payload") or {}
+        ev_tid = str(p.get("task_id") or "")
+        if not ev_tid:
+            continue
+        if ev_type in _TRUSTED_CORRELATION_EVENTS:
+            raw_ref = p.get("external_reference")
+            clean_ref = policy.validate_external_id(raw_ref)
+            if ev_tid == task_id:
+                if clean_ref is not None:
+                    expected_external_ref = clean_ref
+                if p.get("reconciliation_token") is not None:
+                    recon = policy._strict_str(p.get("reconciliation_token"))
+                    if recon is not None:
+                        expected_recon_token = recon
+                if ev_type == "execution.verified" and clean_ref is not None:
+                    allowed_mapped.add(clean_ref)
+            elif clean_ref is not None:
+                other_refs.add(clean_ref)
+        elif ev_type == "execution.inbound_event_applied" and p.get("outcome") == "SUCCEEDED" and ev_tid == task_id:
+            clean_applied = policy.validate_external_id(p.get("external_ref"))
+            if clean_applied is not None:
+                allowed_mapped.add(clean_applied)
+
+    for obs_tid, refs in obs_refs.items():
+        for raw in refs:
+            clean = policy.validate_external_id(raw)
+            if clean is None:
+                continue
+            if obs_tid == task_id:
+                if expected_external_ref is None:
+                    expected_external_ref = clean
+            else:
+                other_refs.add(clean)
+
+    for row in ev_rows:
+        row_tid = str(row["task_id"]) if row.get("task_id") is not None else ""
+        if row_tid and row_tid != task_id:
+            clean = policy.validate_external_id(row.get("external_ref"))
+            if clean is not None:
+                other_refs.add(clean)
+
+    if expected_external_ref is not None:
+        other_refs.discard(expected_external_ref)
+
+    return {
+        "expected_account_id": exp_acc,
+        "expected_environment": exp_env,
+        "expected_external_ref": expected_external_ref,
+        "expected_reconciliation_token": expected_recon_token,
+        "expected_business_key": task.get("business_key"),
+        "other_task_external_refs": tuple(sorted(other_refs)),
+        "allowed_mapped_external_refs": tuple(sorted(allowed_mapped)),
+    }
 
 
 def aggregate_work(
@@ -233,6 +338,7 @@ def aggregate_work(
 
     # SD-W-10 / §7：不得在缺少符合 postcondition 的正式 CompletionEvidence 時把 Work 標為 COMPLETED。
     tasks_by_id = {str(t["id"]): t for t in tasks if t["kind"] == "ACTION"}
+    trusted_obs_refs = r["execution"].list_trusted_external_refs_for_work(conn, tenant_id=tenant_id, work_id=work_id)
     valid_evidence: list[dict[str, Any]] = []
     valid_task_ids: set[str] = set()
     for ev in evidence:
@@ -241,14 +347,23 @@ def aggregate_work(
             valid_evidence.append(ev)
             continue
         task_row = tasks_by_id[tid]
-        exp_acc, exp_env = _task_expected_account_and_env(
-            conn, tenant_id=tenant_id, work_id=work_id, task_id=tid, events=events
+        corr = _task_correlation_context(
+            conn,
+            tenant_id=tenant_id,
+            work_id=work_id,
+            task=task_row,
+            events=events,
+            trusted_obs_refs=trusted_obs_refs,
+            evidence=evidence,
         )
         ok, _reasons = policy.verify_stored_completion_evidence(
             task=task_row,
             evidence=ev,
-            expected_account_id=exp_acc,
-            expected_environment=exp_env,
+            expected_account_id=corr["expected_account_id"],
+            expected_environment=corr["expected_environment"],
+            expected_external_ref=corr["expected_external_ref"],
+            other_task_external_refs=corr["other_task_external_refs"],
+            allowed_mapped_external_refs=corr["allowed_mapped_external_refs"],
         )
         if ok:
             valid_evidence.append(ev)
@@ -671,8 +786,11 @@ def process_inbound_event(
     channel: str | None = None,
     listing_id: str | None = None,
     observed_payload: dict[str, Any] | None = None,
+    submission_ref: str | None = None,
+    reconciliation_token: str | None = None,
+    business_key: str | None = None,
 ) -> dict[str, Any]:
-    """透過 inbox 去重/衝突隔離、序列檢查、postcondition 證據驗證及 lease/fence 套用外部事件。"""
+    """透過 inbox 去重/衝突隔離、序列檢查、來源與操作關聯、postcondition 證據驗證及 lease/fence 套用外部事件。"""
     r = _repos()
     norm_outcome = _normalize_inbound_outcome(outcome)
     inbox_env = policy.normalize_evidence_environment(environment)
@@ -691,6 +809,12 @@ def process_inbound_event(
         "observed_payload": dict(observed_payload) if isinstance(observed_payload, Mapping) else observed_payload,
         "waiting_on": waiting_on,
     }
+    if submission_ref is not None:
+        raw_payload["submission_ref"] = submission_ref
+    if reconciliation_token is not None:
+        raw_payload["reconciliation_token"] = reconciliation_token
+    if business_key is not None:
+        raw_payload["business_key"] = business_key
     raw_hash = _canonical_hash(raw_payload)
     inbox_result = r["outbox_inbox"].record_inbound_event(
         conn,
@@ -802,9 +926,7 @@ def process_inbound_event(
         return {"inbox_outcome": inbox_result.outcome, "applied": False, "classification": "IGNORED_UNSENT"}
 
     events = r["work"].list_work_events(conn, tenant_id=tenant_id, work_id=work_id)
-    expected_account_id, expected_environment = _task_expected_account_and_env(
-        conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id, events=events
-    )
+    corr = _task_correlation_context(conn, tenant_id=tenant_id, work_id=work_id, task=task, events=events)
 
     verification_reasons: tuple[str, ...] = ()
     verified: policy.PostconditionVerification | None = None
@@ -822,25 +944,39 @@ def process_inbound_event(
             observed_sales_state=observed_sales_state,
             channel=channel,
             observed_payload=observed_payload,
-            expected_account_id=expected_account_id,
-            expected_environment=expected_environment,
+            expected_account_id=corr["expected_account_id"],
+            expected_environment=corr["expected_environment"],
+            submission_ref=submission_ref,
+            reconciliation_token=reconciliation_token,
+            business_key=business_key,
+            expected_external_ref=corr["expected_external_ref"],
+            expected_reconciliation_token=corr["expected_reconciliation_token"],
+            expected_business_key=corr["expected_business_key"],
+            other_task_external_refs=corr["other_task_external_refs"],
         )
         if not verified.valid:
             verification_reasons = verified.reasons
     else:
-        snap_acc = (task.get("request_snapshot") or {}).get("account") or (task.get("request_snapshot") or {}).get("account_id")
-        if isinstance(snap_acc, dict):
-            snap_acc = snap_acc.get("id")
-        exp_acc = expected_account_id or (str(snap_acc) if snap_acc else None)
-        non_ok_reasons: list[str] = []
-        if connector_account_id is not None and exp_acc is not None and (
-            not isinstance(connector_account_id, str) or connector_account_id.strip() != str(exp_acc).strip()
-        ):
-            non_ok_reasons.append("SOURCE_ACCOUNT_MISMATCH")
-        if environment is not None and expected_environment is not None:
-            if inbox_env is None or inbox_env != expected_environment:
-                non_ok_reasons.append("ENVIRONMENT_MISMATCH")
-        verification_reasons = tuple(non_ok_reasons)
+        verification_reasons = policy.verify_inbound_source_and_correlation(
+            operation=str(task.get("operation") or ""),
+            postcondition=task.get("postcondition") or {},
+            request_snapshot=task.get("request_snapshot") or {},
+            source_account=connector_account_id,
+            environment=environment,
+            external_ref=external_ref,
+            listing_id=listing_id,
+            submission_ref=submission_ref,
+            reconciliation_token=reconciliation_token,
+            business_key=business_key,
+            channel=channel,
+            observed_payload=observed_payload,
+            expected_account_id=corr["expected_account_id"],
+            expected_environment=corr["expected_environment"],
+            expected_external_ref=corr["expected_external_ref"],
+            expected_reconciliation_token=corr["expected_reconciliation_token"],
+            expected_business_key=corr["expected_business_key"],
+            other_task_external_refs=corr["other_task_external_refs"],
+        )
 
     lease = r["execution"].acquire_lease(
         conn,
@@ -870,11 +1006,8 @@ def process_inbound_event(
     )
 
     if verification_reasons:
-        untrusted_source = bool(
-            set(verification_reasons)
-            & {"SOURCE_ACCOUNT_MISMATCH", "ENVIRONMENT_MISMATCH", "MISSING_SOURCE_ACCOUNT"}
-        )
-        safe_ext_ref = policy.validate_external_id(external_ref)
+        untrusted_source = bool(set(verification_reasons) & _UNTRUSTED_OR_UNATTRIBUTED_REASONS)
+        safe_ext_ref = None if untrusted_source else policy.validate_external_id(external_ref)
         if norm_outcome == "SUCCEEDED" and not untrusted_source and lease["status"] != "UNKNOWN":
             new_task_status = "VERIFYING"
         elif lease["status"] in ("UNKNOWN", "WAITING", "VERIFYING"):
@@ -1028,6 +1161,10 @@ def process_inbound_event(
         "waiting_on": waiting_on,
         "fail_reason": fail_reason or ("external rejected" if new_task_status == "FAILED" else None),
     }
+    if submission_ref is not None:
+        applied_payload["submission_ref"] = submission_ref
+    elif external_ref is not None and resolved_external_ref is not None and external_ref != resolved_external_ref:
+        applied_payload["submission_ref"] = external_ref
     r["work"].append_work_event(
         conn,
         tenant_id=tenant_id,

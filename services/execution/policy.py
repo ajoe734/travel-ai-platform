@@ -101,39 +101,75 @@ def normalize_evidence_environment(value: Any) -> str | None:
     return None
 
 
-def expected_evidence_type(
+def _canonical_evidence_type_for_operation(
     operation: str, postcondition: Mapping[str, Any] | None = None
-) -> str | None:
-    """Resolve the required CompletionEvidence type for an operation/postcondition."""
+) -> tuple[str | None, bool]:
+    """Return ``(canonical_evidence_type, is_known_operation)``.
+
+    The operation family (and notification ``delivery_requirement``) is authoritative;
+    caller-supplied ``postcondition["evidence_type"]`` can never override or downgrade it.
+    """
     pc = postcondition or {}
-    explicit = _strict_str(pc.get("evidence_type"))
-    if explicit is not None:
-        return explicit
     op = str(operation or "")
     if op.startswith("publication."):
-        return "CHANNEL_PUBLICATION_READBACK"
+        return "CHANNEL_PUBLICATION_READBACK", True
     if op.startswith(("booking.", "supplier.")):
-        return "BOOKING_CONFIRMATION_READBACK"
+        return "BOOKING_CONFIRMATION_READBACK", True
     if op.startswith("refund."):
-        return "REFUND_RECEIPT"
+        return "REFUND_RECEIPT", True
     if op.startswith("credit."):
-        return "CREDIT_GRANT_VERIFIED"
+        return "CREDIT_GRANT_VERIFIED", True
     if op.startswith("notification."):
         raw_req = pc.get("delivery_requirement")
         if raw_req is None:
-            return "NOTIFICATION_DELIVERED"
+            return "NOTIFICATION_DELIVERED", True
         req = _strict_str(raw_req)
         if req is None:
-            return None
+            return None, True
         upper = req.upper()
         if upper == "ACCEPTED":
-            return "NOTIFICATION_ACCEPTED"
+            return "NOTIFICATION_ACCEPTED", True
         if upper == "DELIVERED":
-            return "NOTIFICATION_DELIVERED"
-        return None
+            return "NOTIFICATION_DELIVERED", True
+        return None, True
     if op.startswith("service_revision."):
-        return "SERVICE_REVISION_VERIFIED"
-    return None
+        return "SERVICE_REVISION_VERIFIED", True
+    return None, False
+
+
+def _has_postcondition_evidence_type_conflict(
+    operation: str, postcondition: Mapping[str, Any] | None = None
+) -> bool:
+    pc = postcondition or {}
+    if "evidence_type" not in pc or pc.get("evidence_type") is None:
+        return False
+    explicit = _strict_str(pc.get("evidence_type"))
+    if explicit is None:
+        return True
+    canonical, is_known = _canonical_evidence_type_for_operation(operation, pc)
+    if is_known:
+        return canonical is None or explicit != canonical
+    return False
+
+
+def expected_evidence_type(
+    operation: str, postcondition: Mapping[str, Any] | None = None
+) -> str | None:
+    """Resolve the required CompletionEvidence type for an operation/postcondition.
+
+    For known operations, ``operation`` and ``delivery_requirement`` decide the required
+    type; a conflicting ``postcondition["evidence_type"]`` returns ``None`` (fail-closed).
+    """
+    pc = postcondition or {}
+    canonical, is_known = _canonical_evidence_type_for_operation(operation, pc)
+    if "evidence_type" in pc and pc.get("evidence_type") is not None:
+        explicit = _strict_str(pc.get("evidence_type"))
+        if explicit is None:
+            return None
+        if is_known:
+            return canonical if (canonical is not None and explicit == canonical) else None
+        return explicit
+    return canonical
 
 
 @dataclass(frozen=True)
@@ -175,60 +211,76 @@ def _expected_account_from_snapshot(snapshot: Mapping[str, Any]) -> str | None:
     return None
 
 
-def verify_completion_postcondition(
+def _verify_channel_binding(
     *,
-    operation: str,
-    postcondition: Mapping[str, Any] | None = None,
-    request_snapshot: Mapping[str, Any] | None = None,
-    evidence_type: str | None = None,
-    source_account: Any = None,
-    environment: Any = None,
+    postcondition: Mapping[str, Any],
+    snapshot: Mapping[str, Any],
+    channel: Any,
+    payload: Mapping[str, Any],
+    require_channel: bool,
+) -> list[str]:
+    """Verify publication channel without letting outer channel mask inner payload."""
+    reasons: list[str] = []
+    outer_provided = channel is not None
+    payload_provided = "channel" in payload and payload.get("channel") is not None
+    clean_outer = _strict_str(channel) if outer_provided else None
+    clean_payload = _strict_str(payload.get("channel")) if payload_provided else None
+    if (outer_provided and clean_outer is None) or (payload_provided and clean_payload is None):
+        reasons.append("CHANNEL_MISMATCH")
+    if clean_outer is not None and clean_payload is not None and clean_outer.upper() != clean_payload.upper():
+        reasons.append("CHANNEL_MISMATCH")
+
+    obs_ch = clean_outer or clean_payload
+
+    snap_ch_provided = "channel" in snapshot and snapshot.get("channel") is not None
+    pc_ch_provided = "channel" in postcondition and postcondition.get("channel") is not None
+    snap_ch = _strict_str(snapshot.get("channel")) if snap_ch_provided else None
+    pc_ch = _strict_str(postcondition.get("channel")) if pc_ch_provided else None
+    if (snap_ch_provided and snap_ch is None) or (pc_ch_provided and pc_ch is None):
+        reasons.append("CHANNEL_MISMATCH")
+    if snap_ch is not None and pc_ch is not None and snap_ch.upper() != pc_ch.upper():
+        reasons.append("CHANNEL_MISMATCH")
+    exp_ch = pc_ch or snap_ch
+
+    if exp_ch is not None:
+        if obs_ch is None:
+            if require_channel:
+                reasons.append("MISSING_CHANNEL")
+        elif obs_ch.upper() != exp_ch.upper():
+            reasons.append("CHANNEL_MISMATCH")
+    return reasons
+
+
+def _verify_operation_correlation(
+    *,
     external_ref: Any = None,
     listing_id: Any = None,
-    source_revision: Any = None,
-    observed_sales_state: Any = None,
-    channel: Any = None,
-    observed_payload: Mapping[str, Any] | None = None,
-    expected_account_id: Any = None,
-    expected_environment: Any = None,
-) -> PostconditionVerification:
-    """Validate read-back/inbound evidence against the task postcondition (SD §7).
+    submission_ref: Any = None,
+    reconciliation_token: Any = None,
+    business_key: Any = None,
+    payload: Mapping[str, Any],
+    expected_external_ref: Any = None,
+    expected_reconciliation_token: Any = None,
+    expected_business_key: Any = None,
+    other_task_external_refs: Iterable[str] = (),
+    require_ref: bool,
+    require_correlation_when_bound: bool,
+) -> tuple[list[str], str | None, str | None, str | None]:
+    """Validate external identifiers & operation correlation (SD connector-result §5).
 
-    Never treats bare CONFIRMED/SUCCEEDED or synthetic ``inbox:<id>`` references
-    as sufficient proof of completion.
+    Returns ``(reasons, resolved_ref, clean_ext, resolved_listing)``.
+    Preserves legal ``submission_ref -> listing_id`` mapping when ``external_ref``
+    matches the persisted ``expected_external_ref`` (or when ``submission_ref`` /
+    ``reconciliation_token`` / ``business_key`` correlates to the persisted task).
     """
-    pc = dict(postcondition or {})
-    snap = dict(request_snapshot or {})
     reasons: list[str] = []
-    if observed_payload is not None and not isinstance(observed_payload, Mapping):
-        reasons.append("INVALID_OBSERVED_PAYLOAD")
-        payload: dict[str, Any] = {}
-    else:
-        payload = dict(observed_payload or {})
 
-    req_ev_type = expected_evidence_type(operation, pc)
-    provided_ev_type = _strict_str(evidence_type)
-    if req_ev_type is None:
-        reasons.append("UNKNOWN_POSTCONDITION_EVIDENCE_TYPE")
-    elif provided_ev_type is not None and provided_ev_type != req_ev_type:
-        reasons.append("EVIDENCE_TYPE_MISMATCH")
-
-    src_account = _validate_identifier_str(source_account)
-    exp_account = _validate_identifier_str(expected_account_id) or _expected_account_from_snapshot(snap)
-    if src_account is None:
-        reasons.append("MISSING_SOURCE_ACCOUNT")
-    elif exp_account is not None and src_account != exp_account:
-        reasons.append("SOURCE_ACCOUNT_MISMATCH")
-
-    norm_env = normalize_evidence_environment(environment)
-    exp_env_raw = expected_environment if expected_environment is not None else snap.get("environment")
-    exp_env = normalize_evidence_environment(exp_env_raw) if exp_env_raw is not None else None
-    if norm_env is None:
-        reasons.append("MISSING_OR_INVALID_ENVIRONMENT")
-    elif exp_env_raw is not None and exp_env is None:
-        reasons.append("ENVIRONMENT_MISMATCH")
-    elif exp_env is not None and norm_env != exp_env:
-        reasons.append("ENVIRONMENT_MISMATCH")
+    exp_dispatch_ref = validate_external_id(expected_external_ref) if expected_external_ref is not None else None
+    exp_recon = _strict_str(expected_reconciliation_token) if expected_reconciliation_token is not None else None
+    exp_bkey = _strict_str(expected_business_key) if expected_business_key is not None else None
+    other_refs = {
+        r for r in (validate_external_id(x) for x in other_task_external_refs) if r is not None
+    } - ({exp_dispatch_ref} if exp_dispatch_ref is not None else set())
 
     ext_provided = external_ref is not None
     clean_ext = validate_external_id(external_ref) if ext_provided else None
@@ -248,13 +300,301 @@ def verify_completion_postcondition(
     if clean_listing is not None and clean_payload_listing is not None and clean_listing != clean_payload_listing:
         reasons.append("LISTING_ID_MISMATCH")
     resolved_listing = clean_listing or clean_payload_listing
-    if clean_ext is not None and resolved_listing is not None and clean_ext != resolved_listing:
-        reasons.append("LISTING_ID_MISMATCH")
 
-    resolved_ref = clean_ext or resolved_listing
-    if resolved_ref is None:
+    sub_candidates: list[str] = []
+    if submission_ref is not None:
+        clean_sub = validate_external_id(submission_ref)
+        if clean_sub is None:
+            reasons.append("INVALID_OPERATION_CORRELATION")
+        else:
+            sub_candidates.append(clean_sub)
+    for key in ("submission_ref", "operation_ref", "dispatch_ref"):
+        if key in payload and payload.get(key) is not None:
+            clean_p_sub = validate_external_id(payload.get(key))
+            if clean_p_sub is None:
+                reasons.append("INVALID_OPERATION_CORRELATION")
+            else:
+                sub_candidates.append(clean_p_sub)
+    if len(set(sub_candidates)) > 1:
+        reasons.append("OPERATION_CORRELATION_MISMATCH")
+    obs_submission_ref = sub_candidates[0] if sub_candidates else None
+
+    recon_candidates: list[str] = []
+    if reconciliation_token is not None:
+        clean_recon = _strict_str(reconciliation_token)
+        if clean_recon is None:
+            reasons.append("INVALID_OPERATION_CORRELATION")
+        else:
+            recon_candidates.append(clean_recon)
+    if "reconciliation_token" in payload and payload.get("reconciliation_token") is not None:
+        clean_p_recon = _strict_str(payload.get("reconciliation_token"))
+        if clean_p_recon is None:
+            reasons.append("INVALID_OPERATION_CORRELATION")
+        else:
+            recon_candidates.append(clean_p_recon)
+    if len(set(recon_candidates)) > 1:
+        reasons.append("OPERATION_CORRELATION_MISMATCH")
+    obs_recon_token = recon_candidates[0] if recon_candidates else None
+
+    bkey_candidates: list[str] = []
+    if business_key is not None:
+        clean_bkey = _strict_str(business_key)
+        if clean_bkey is None:
+            reasons.append("INVALID_OPERATION_CORRELATION")
+        else:
+            bkey_candidates.append(clean_bkey)
+    if "business_key" in payload and payload.get("business_key") is not None:
+        clean_p_bkey = _strict_str(payload.get("business_key"))
+        if clean_p_bkey is None:
+            reasons.append("INVALID_OPERATION_CORRELATION")
+        else:
+            bkey_candidates.append(clean_p_bkey)
+    if len(set(bkey_candidates)) > 1:
+        reasons.append("OPERATION_CORRELATION_MISMATCH")
+    obs_business_key = bkey_candidates[0] if bkey_candidates else None
+
+    # Cross-task external ref rejection
+    if (clean_ext is not None and clean_ext in other_refs) or (
+        resolved_listing is not None and resolved_listing in other_refs
+    ):
+        reasons.append("EXTERNAL_REF_MISMATCH")
+        reasons.append("OPERATION_CORRELATION_MISMATCH")
+    if obs_submission_ref is not None and obs_submission_ref in other_refs:
+        reasons.append("OPERATION_CORRELATION_MISMATCH")
+
+    # Explicit correlation mismatches against persisted task context
+    if obs_submission_ref is not None and exp_dispatch_ref is not None and obs_submission_ref != exp_dispatch_ref:
+        reasons.append("OPERATION_CORRELATION_MISMATCH")
+    if obs_recon_token is not None and exp_recon is not None and obs_recon_token != exp_recon:
+        reasons.append("OPERATION_CORRELATION_MISMATCH")
+    if obs_business_key is not None and exp_bkey is not None and obs_business_key != exp_bkey:
+        reasons.append("OPERATION_CORRELATION_MISMATCH")
+
+    # Legal submission -> listing mapping:
+    # external_ref == persisted dispatch/submission ref, while listing_id is the new channel listing ID.
+    submission_to_listing = False
+    if clean_ext is not None and resolved_listing is not None and clean_ext != resolved_listing:
+        if exp_dispatch_ref is not None and clean_ext == exp_dispatch_ref:
+            if obs_submission_ref is not None and obs_submission_ref != clean_ext:
+                reasons.append("OPERATION_CORRELATION_MISMATCH")
+            else:
+                submission_to_listing = True
+        else:
+            reasons.append("LISTING_ID_MISMATCH")
+
+    resolved_ref = resolved_listing if submission_to_listing else (clean_ext or resolved_listing)
+    if require_ref and resolved_ref is None:
         reasons.append("MISSING_EXTERNAL_REF")
+
+    has_bound_correlation = (exp_dispatch_ref is not None) or (exp_recon is not None)
+    if has_bound_correlation:
+        provided_any_corr = any(
+            v is not None
+            for v in (clean_ext, resolved_listing, obs_submission_ref, obs_recon_token, obs_business_key)
+        )
+        matched_dispatch_ref = (
+            exp_dispatch_ref is not None
+            and (
+                clean_ext == exp_dispatch_ref
+                or resolved_listing == exp_dispatch_ref
+                or obs_submission_ref == exp_dispatch_ref
+            )
+        )
+        matched_recon = exp_recon is not None and obs_recon_token == exp_recon
+        matched_bkey = exp_bkey is not None and obs_business_key == exp_bkey
+        correlated = matched_dispatch_ref or matched_recon or matched_bkey
+
+        if not provided_any_corr:
+            if require_correlation_when_bound:
+                reasons.append("MISSING_OPERATION_CORRELATION")
+        elif not correlated:
+            reasons.append("OPERATION_CORRELATION_MISMATCH")
+            if exp_dispatch_ref is not None and clean_ext is not None and clean_ext != exp_dispatch_ref:
+                reasons.append("EXTERNAL_REF_MISMATCH")
+
+    return reasons, resolved_ref, clean_ext, resolved_listing
+
+
+def verify_inbound_source_and_correlation(
+    *,
+    operation: str,
+    postcondition: Mapping[str, Any] | None = None,
+    request_snapshot: Mapping[str, Any] | None = None,
+    source_account: Any = None,
+    environment: Any = None,
+    external_ref: Any = None,
+    listing_id: Any = None,
+    submission_ref: Any = None,
+    reconciliation_token: Any = None,
+    business_key: Any = None,
+    channel: Any = None,
+    observed_payload: Mapping[str, Any] | None = None,
+    expected_account_id: Any = None,
+    expected_environment: Any = None,
+    expected_external_ref: Any = None,
+    expected_reconciliation_token: Any = None,
+    expected_business_key: Any = None,
+    other_task_external_refs: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """Fail-closed source & operation correlation check for non-SUCCEEDED inbound events.
+
+    Prevents unauthenticated/unattributed FAILED/CANCELLED/PENDING/UNKNOWN events
+    (e.g. NULL connector_account_id or missing external correlation) from changing
+    task state or advancing ``source_sequence``.
+    """
+    pc = dict(postcondition or {})
+    snap = dict(request_snapshot or {})
+    reasons: list[str] = []
+    if observed_payload is not None and not isinstance(observed_payload, Mapping):
+        reasons.append("INVALID_OBSERVED_PAYLOAD")
+        payload: dict[str, Any] = {}
     else:
+        payload = dict(observed_payload or {})
+
+    exp_account = _validate_identifier_str(expected_account_id) or _expected_account_from_snapshot(snap)
+    src_provided = source_account is not None
+    src_account = _validate_identifier_str(source_account) if src_provided else None
+    if exp_account is not None:
+        if not src_provided:
+            reasons.append("MISSING_SOURCE_ACCOUNT")
+        elif src_account is None or src_account != exp_account:
+            reasons.append("SOURCE_ACCOUNT_MISMATCH")
+    elif src_provided and src_account is None:
+        reasons.append("SOURCE_ACCOUNT_MISMATCH")
+
+    norm_env = normalize_evidence_environment(environment)
+    exp_env_raw = expected_environment if expected_environment is not None else snap.get("environment")
+    exp_env = normalize_evidence_environment(exp_env_raw) if exp_env_raw is not None else None
+    if exp_env_raw is not None:
+        if norm_env is None or exp_env is None or norm_env != exp_env:
+            reasons.append("ENVIRONMENT_MISMATCH")
+    elif environment is not None and norm_env is None:
+        reasons.append("ENVIRONMENT_MISMATCH")
+
+    corr_reasons, _resolved_ref, _clean_ext, _resolved_listing = _verify_operation_correlation(
+        external_ref=external_ref,
+        listing_id=listing_id,
+        submission_ref=submission_ref,
+        reconciliation_token=reconciliation_token,
+        business_key=business_key,
+        payload=payload,
+        expected_external_ref=expected_external_ref,
+        expected_reconciliation_token=expected_reconciliation_token,
+        expected_business_key=expected_business_key,
+        other_task_external_refs=other_task_external_refs,
+        require_ref=False,
+        require_correlation_when_bound=True,
+    )
+    reasons.extend(corr_reasons)
+
+    if str(operation or "").startswith("publication."):
+        reasons.extend(
+            _verify_channel_binding(
+                postcondition=pc,
+                snapshot=snap,
+                channel=channel,
+                payload=payload,
+                require_channel=False,
+            )
+        )
+
+    return tuple(dict.fromkeys(reasons))
+
+
+def verify_completion_postcondition(
+    *,
+    operation: str,
+    postcondition: Mapping[str, Any] | None = None,
+    request_snapshot: Mapping[str, Any] | None = None,
+    evidence_type: str | None = None,
+    source_account: Any = None,
+    environment: Any = None,
+    external_ref: Any = None,
+    listing_id: Any = None,
+    source_revision: Any = None,
+    observed_sales_state: Any = None,
+    channel: Any = None,
+    observed_payload: Mapping[str, Any] | None = None,
+    expected_account_id: Any = None,
+    expected_environment: Any = None,
+    submission_ref: Any = None,
+    reconciliation_token: Any = None,
+    business_key: Any = None,
+    expected_external_ref: Any = None,
+    expected_reconciliation_token: Any = None,
+    expected_business_key: Any = None,
+    other_task_external_refs: Iterable[str] = (),
+) -> PostconditionVerification:
+    """Validate read-back/inbound evidence against the task postcondition (SD §7).
+
+    Never treats bare CONFIRMED/SUCCEEDED, synthetic ``inbox:<id>`` references,
+    cross-channel/uncorrelated receipts, or conflicting ``postcondition.evidence_type``
+    overrides as sufficient proof of completion.
+    """
+    pc = dict(postcondition or {})
+    snap = dict(request_snapshot or {})
+    reasons: list[str] = []
+    if observed_payload is not None and not isinstance(observed_payload, Mapping):
+        reasons.append("INVALID_OBSERVED_PAYLOAD")
+        payload: dict[str, Any] = {}
+    else:
+        payload = dict(observed_payload or {})
+
+    canonical_ev_type, _is_known_op = _canonical_evidence_type_for_operation(operation, pc)
+    has_pc_conflict = _has_postcondition_evidence_type_conflict(operation, pc)
+    if has_pc_conflict:
+        reasons.append("POSTCONDITION_EVIDENCE_TYPE_CONFLICT")
+
+    req_ev_type = expected_evidence_type(operation, pc)
+    ev_type_provided = evidence_type is not None
+    provided_ev_type = _strict_str(evidence_type) if ev_type_provided else None
+    if req_ev_type is None:
+        if not has_pc_conflict:
+            reasons.append("UNKNOWN_POSTCONDITION_EVIDENCE_TYPE")
+    elif ev_type_provided and (provided_ev_type is None or provided_ev_type != req_ev_type):
+        reasons.append("EVIDENCE_TYPE_MISMATCH")
+    if (
+        ev_type_provided
+        and canonical_ev_type is not None
+        and provided_ev_type is not None
+        and provided_ev_type != canonical_ev_type
+    ):
+        reasons.append("EVIDENCE_TYPE_MISMATCH")
+
+    src_account = _validate_identifier_str(source_account)
+    exp_account = _validate_identifier_str(expected_account_id) or _expected_account_from_snapshot(snap)
+    if src_account is None:
+        reasons.append("MISSING_SOURCE_ACCOUNT")
+    elif exp_account is not None and src_account != exp_account:
+        reasons.append("SOURCE_ACCOUNT_MISMATCH")
+
+    norm_env = normalize_evidence_environment(environment)
+    exp_env_raw = expected_environment if expected_environment is not None else snap.get("environment")
+    exp_env = normalize_evidence_environment(exp_env_raw) if exp_env_raw is not None else None
+    if norm_env is None:
+        reasons.append("MISSING_OR_INVALID_ENVIRONMENT")
+    elif exp_env_raw is not None and exp_env is None:
+        reasons.append("ENVIRONMENT_MISMATCH")
+    elif exp_env is not None and norm_env != exp_env:
+        reasons.append("ENVIRONMENT_MISMATCH")
+
+    corr_reasons, resolved_ref, _clean_ext, _resolved_listing = _verify_operation_correlation(
+        external_ref=external_ref,
+        listing_id=listing_id,
+        submission_ref=submission_ref,
+        reconciliation_token=reconciliation_token,
+        business_key=business_key,
+        payload=payload,
+        expected_external_ref=expected_external_ref,
+        expected_reconciliation_token=expected_reconciliation_token,
+        expected_business_key=expected_business_key,
+        other_task_external_refs=other_task_external_refs,
+        require_ref=True,
+        require_correlation_when_bound=True,
+    )
+    reasons.extend(corr_reasons)
+
+    if resolved_ref is not None:
         exp_ref_raw = pc.get("listing_id") if pc.get("listing_id") is not None else pc.get("external_ref")
         if exp_ref_raw is not None:
             exp_ref = validate_external_id(exp_ref_raw)
@@ -270,26 +610,43 @@ def verify_completion_postcondition(
 
     op = str(operation or "")
     if op.startswith("publication."):
-        if observed_sales_state is not None:
-            raw_sales = observed_sales_state
-        elif "observed_sales_state" in payload and payload.get("observed_sales_state") is not None:
-            raw_sales = payload.get("observed_sales_state")
-        else:
-            raw_sales = payload.get("sales_state")
-        sales_state = _strict_str(raw_sales)
+        sales_candidates: list[str] = []
+        sales_invalid = False
+        for raw_val in (
+            observed_sales_state,
+            payload.get("observed_sales_state") if "observed_sales_state" in payload else None,
+            payload.get("sales_state") if "sales_state" in payload else None,
+        ):
+            if raw_val is None:
+                continue
+            cleaned_sales = _strict_str(raw_val)
+            if cleaned_sales is None:
+                sales_invalid = True
+            else:
+                sales_candidates.append(cleaned_sales.upper())
         allowed_raw = pc.get("required_sales_states")
         allowed_states = (
             frozenset(s.strip().upper() for s in allowed_raw if isinstance(s, str) and s.strip())
             if isinstance(allowed_raw, (list, tuple, set, frozenset)) and allowed_raw
             else LIVE_PUBLICATION_STATES
         )
-        if sales_state is None or sales_state.upper() not in allowed_states:
+        if (
+            sales_invalid
+            or not sales_candidates
+            or len(set(sales_candidates)) > 1
+            or sales_candidates[0] not in allowed_states
+        ):
             reasons.append("MISSING_OR_INVALID_SALES_STATE")
 
-        obs_ch = _strict_str(channel if channel is not None else payload.get("channel"))
-        exp_ch = _strict_str(snap.get("channel"))
-        if exp_ch is not None and obs_ch is not None and obs_ch.upper() != exp_ch.upper():
-            reasons.append("CHANNEL_MISMATCH")
+        reasons.extend(
+            _verify_channel_binding(
+                postcondition=pc,
+                snapshot=snap,
+                channel=channel,
+                payload=payload,
+                require_channel=True,
+            )
+        )
     elif op.startswith(("booking.", "supplier.")):
         raw_status = _strict_str(
             payload.get("booking_status")
@@ -319,20 +676,30 @@ def verify_completion_postcondition(
             else payload.get("status")
         )
         delivery_status = _strict_str(raw_delivery)
-        if req_ev_type == "NOTIFICATION_DELIVERED":
+        raw_req = pc.get("delivery_requirement")
+        if raw_req is None:
+            req_norm = "DELIVERED"
+        else:
+            cleaned_req = _strict_str(raw_req)
+            req_norm = cleaned_req.upper() if cleaned_req is not None else ""
+        if req_norm == "DELIVERED":
             if delivery_status is None or delivery_status.upper() not in DELIVERED_NOTIFICATION_STATES:
                 reasons.append("NOTIFICATION_NOT_DELIVERED")
-        elif req_ev_type == "NOTIFICATION_ACCEPTED":
+        elif req_norm == "ACCEPTED":
             if delivery_status is None or delivery_status.upper() not in ACCEPTED_NOTIFICATION_STATES:
                 reasons.append("NOTIFICATION_NOT_ACCEPTED")
+        else:
+            if not has_pc_conflict:
+                reasons.append("UNKNOWN_POSTCONDITION_EVIDENCE_TYPE")
 
+    unique_reasons = tuple(dict.fromkeys(reasons))
     return PostconditionVerification(
-        valid=not reasons,
-        reasons=tuple(reasons),
+        valid=not unique_reasons,
+        reasons=unique_reasons,
         evidence_type=req_ev_type,
         source_account=src_account,
         environment=norm_env,
-        external_ref=resolved_ref if not reasons else None,
+        external_ref=resolved_ref if not unique_reasons else None,
         source_revision=src_rev,
     )
 
@@ -343,13 +710,20 @@ def verify_stored_completion_evidence(
     evidence: Mapping[str, Any],
     expected_account_id: Any = None,
     expected_environment: Any = None,
+    expected_external_ref: Any = None,
+    other_task_external_refs: Iterable[str] = (),
+    allowed_mapped_external_refs: Iterable[str] = (),
 ) -> tuple[bool, tuple[str, ...]]:
     """Verify a persisted CompletionEvidence row satisfies its task postcondition."""
     pc = task.get("postcondition") or {}
     snap = task.get("request_snapshot") or {}
+    op = str(task.get("operation") or "")
     reasons: list[str] = []
 
-    req_ev_type = expected_evidence_type(str(task.get("operation") or ""), pc)
+    if _has_postcondition_evidence_type_conflict(op, pc):
+        reasons.append("POSTCONDITION_EVIDENCE_TYPE_CONFLICT")
+
+    req_ev_type = expected_evidence_type(op, pc)
     ev_type = _strict_str(evidence.get("evidence_type"))
     if req_ev_type is None or ev_type != req_ev_type:
         reasons.append("EVIDENCE_TYPE_MISMATCH")
@@ -380,6 +754,17 @@ def verify_stored_completion_evidence(
             exp_ref = validate_external_id(exp_ref_raw)
             if exp_ref is None or ext_ref != exp_ref:
                 reasons.append("EXTERNAL_REF_MISMATCH")
+        exp_dispatch_ref = validate_external_id(expected_external_ref) if expected_external_ref is not None else None
+        other_refs = {
+            r for r in (validate_external_id(x) for x in other_task_external_refs) if r is not None
+        } - ({exp_dispatch_ref} if exp_dispatch_ref is not None else set())
+        allowed_mapped = {
+            r for r in (validate_external_id(x) for x in allowed_mapped_external_refs) if r is not None
+        }
+        if ext_ref in other_refs:
+            reasons.append("EXTERNAL_REF_MISMATCH")
+        if exp_dispatch_ref is not None and ext_ref != exp_dispatch_ref and ext_ref not in allowed_mapped:
+            reasons.append("EXTERNAL_REF_MISMATCH")
 
     src_rev = _validate_identifier_str(evidence.get("source_revision"))
     exp_rev = _expected_source_revision(pc, snap)
@@ -395,7 +780,8 @@ def verify_stored_completion_evidence(
     if not _strict_str(evidence.get("verifier_version")):
         reasons.append("MISSING_VERIFIER_VERSION")
 
-    return (not reasons, tuple(reasons))
+    unique_reasons = tuple(dict.fromkeys(reasons))
+    return (not unique_reasons, unique_reasons)
 
 
 @dataclass(frozen=True)

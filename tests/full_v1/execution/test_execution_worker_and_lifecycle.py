@@ -224,11 +224,26 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
             self.assertEqual(repo.list_evidence_for_work(TENANT, work["id"]), [])
             self.assertNotEqual(repo.get_work(TENANT, work["id"])["status"], "COMPLETED")
 
-        # 序列 2 合法讀回到達 -> DONE 並寫入不可變證據（未被錯帳號 sequence=99 阻塞）
+        # 無關 external_ref -> NEEDS_VERIFICATION，0 證據，不推進序號
+        dispatched_ref = connector._backend[(TENANT, action["business_key"])].external_reference
+        r_unrel = svc.process_inbound_event(
+            tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-unrelated-ref", producer="ota", outcome="CONFIRMED",
+            connector_account_id="mock-ota-account", environment="SANDBOX",
+            external_ref="ota-ext-unrelated", source_revision="1",
+            observed_sales_state="LIVE_VERIFIED", channel="WEB",
+            source_sequence=99, now="2026-12-17T01:04:50Z",
+        )
+        self.assertFalse(r_unrel["applied"])
+        self.assertEqual(r_unrel["classification"], "NEEDS_VERIFICATION")
+        self.assertIn("OPERATION_CORRELATION_MISMATCH", r_unrel["verification_reasons"])
+        self.assertEqual(repo.list_evidence_for_work(TENANT, work["id"]), [])
+
+        # 序列 2 合法讀回到達 -> DONE 並寫入不可變證據（未被錯帳號/無關 ref sequence=99 阻塞）
         valid_kwargs = dict(
             tenant_id=TENANT, task_id=action["id"], source_event_id="evt-1",
             producer="ota", outcome="CONFIRMED", connector_account_id="mock-ota-account",
-            environment="SANDBOX", external_ref="ota-ext-1", source_revision="1",
+            environment="SANDBOX", external_ref=dispatched_ref, source_revision="1",
             observed_sales_state="LIVE_VERIFIED", channel="WEB", source_sequence=2,
         )
         r1 = svc.process_inbound_event(event_id=str(uuid.uuid4()), now="2026-12-17T01:05:00Z", **valid_kwargs)
@@ -237,7 +252,7 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
         evs = repo.list_evidence_for_work(TENANT, work["id"])
         self.assertEqual(len(evs), 1)
         self.assertEqual(evs[0]["source_account"], "mock-ota-account")
-        self.assertEqual(evs[0]["external_ref"], "ota-ext-1")
+        self.assertEqual(evs[0]["external_ref"], dispatched_ref)
         self.assertEqual(evs[0]["source_revision"], "1")
 
         # 同一 source_event_id + 同 payload 重播 -> DUPLICATE no-op
@@ -258,7 +273,7 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
             tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
             source_event_id="evt-old", producer="ota", outcome="PENDING",
             connector_account_id="mock-ota-account", environment="SANDBOX",
-            external_ref="ota-ext-1", source_sequence=1, now="2026-12-17T01:08:00Z",
+            external_ref=dispatched_ref, source_sequence=1, now="2026-12-17T01:08:00Z",
         )
         self.assertEqual(r_stale["classification"], "STALE")
 
@@ -267,7 +282,7 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
             tenant_id=TENANT, task_id=action["id"], event_id=str(uuid.uuid4()),
             source_event_id="evt-contra", producer="ota", outcome="FAILED",
             connector_account_id="mock-ota-account", environment="SANDBOX",
-            external_ref="ota-ext-1", source_sequence=3, now="2026-12-17T01:09:00Z",
+            external_ref=dispatched_ref, source_sequence=3, now="2026-12-17T01:09:00Z",
             escalation_owner=HUMAN_OWNER,
         )
         self.assertEqual(r_contra["classification"], "CONTRADICTION")
@@ -752,6 +767,189 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
             evs = n_repo.list_evidence_for_work(TENANT, n_work["id"])
             self.assertEqual(len(evs), 1)
             self.assertEqual(evs[0]["evidence_type"], exp_ev_type)
+
+    def test_cross_channel_and_missing_channel_receipts_rejected_while_mapping_passes(self) -> None:
+        """ed6b5866 Finding 1 回歸：跨渠道回執、外層遮蔽內層、缺渠道皆拒；合法 submission->listing 映射通過。"""
+        repo, connector, svc, work = _setup_approved_work(("WEB", "PARTNER"))
+        actions = [t for t in repo.list_tasks_for_work(TENANT, work["id"]) if t["kind"] == "ACTION"]
+        worker = ExecutionWorker(repo.as_execution_storage(), connector)
+        for t in actions:
+            res = worker.dispatch_task(TENANT, t["id"], holder="w", now=NOW)
+            self.assertEqual(res["outcome"], "PENDING")
+        refs = {v.channel: v.external_reference for v in connector._backend.values()}
+        by_ch = {t["request_snapshot"]["channel"]: t for t in actions}
+        web_t, partner_t = by_ch["WEB"], by_ch["PARTNER"]
+
+        # 1) PARTNER receives WEB ref + outer channel=PARTNER masking inner payload.channel=WEB (high seq 50)
+        r_cross = svc.process_inbound_event(
+            tenant_id=TENANT, task_id=partner_t["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-cross-partner", producer="ota", environment="SANDBOX",
+            connector_account_id="mock-ota-account", source_sequence=50,
+            now="2026-12-17T01:05:00Z", outcome="CONFIRMED", source_revision="1",
+            observed_sales_state="LIVE_VERIFIED", channel="PARTNER",
+            observed_payload={"channel": "WEB", "observed_sales_state": "LIVE_VERIFIED"},
+            external_ref=refs["WEB"],
+        )
+        self.assertFalse(r_cross["applied"])
+        self.assertEqual(r_cross["classification"], "NEEDS_VERIFICATION")
+        self.assertIn("EXTERNAL_REF_MISMATCH", r_cross["verification_reasons"])
+        self.assertIn("OPERATION_CORRELATION_MISMATCH", r_cross["verification_reasons"])
+        self.assertIn("CHANNEL_MISMATCH", r_cross["verification_reasons"])
+        self.assertEqual(repo.list_evidence_for_work(TENANT, work["id"]), [])
+        self.assertNotEqual(repo.get_work(TENANT, work["id"])["status"], "COMPLETED")
+
+        # 2) Omitting channel & payload on both tasks with WEB ref -> both NEEDS_VERIFICATION, 0 evidence
+        for ch, t in by_ch.items():
+            r_omitted = svc.process_inbound_event(
+                tenant_id=TENANT, task_id=t["id"], event_id=str(uuid.uuid4()),
+                source_event_id=f"evt-omit-{ch}", producer="ota", environment="SANDBOX",
+                connector_account_id="mock-ota-account", source_sequence=51,
+                now="2026-12-17T01:05:10Z", outcome="CONFIRMED", source_revision="1",
+                observed_sales_state="LIVE_VERIFIED", external_ref=refs["WEB"],
+            )
+            self.assertFalse(r_omitted["applied"])
+            self.assertEqual(r_omitted["classification"], "NEEDS_VERIFICATION")
+            self.assertIn("MISSING_CHANNEL", r_omitted["verification_reasons"])
+        self.assertEqual(repo.list_evidence_for_work(TENANT, work["id"]), [])
+        self.assertNotEqual(repo.get_work(TENANT, work["id"])["status"], "COMPLETED")
+
+        # 3) Valid receipts at low sequence 2 (WEB direct ref, PARTNER submission -> listing mapping)
+        r_web = svc.process_inbound_event(
+            tenant_id=TENANT, task_id=web_t["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-web-ok", producer="ota", environment="SANDBOX",
+            connector_account_id="mock-ota-account", source_sequence=2,
+            now="2026-12-17T01:06:00Z", outcome="CONFIRMED", source_revision="1",
+            observed_sales_state="LIVE_VERIFIED", channel="WEB",
+            observed_payload={"channel": "WEB", "observed_sales_state": "LIVE_VERIFIED"},
+            external_ref=refs["WEB"],
+        )
+        self.assertTrue(r_web["applied"])
+        self.assertNotEqual(r_web["work"]["status"], "COMPLETED")
+
+        r_partner = svc.process_inbound_event(
+            tenant_id=TENANT, task_id=partner_t["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-partner-ok", producer="ota", environment="SANDBOX",
+            connector_account_id="mock-ota-account", source_sequence=2,
+            now="2026-12-17T01:06:10Z", outcome="CONFIRMED", source_revision="1",
+            observed_sales_state="LIVE_VERIFIED", channel="PARTNER",
+            observed_payload={
+                "channel": "PARTNER",
+                "observed_sales_state": "LIVE_VERIFIED",
+                "listing_id": "ota-partner-listing-1",
+            },
+            external_ref=refs["PARTNER"],
+        )
+        self.assertTrue(r_partner["applied"])
+        self.assertEqual(r_partner["work"]["status"], "COMPLETED")
+        ev_refs = sorted(e["external_ref"] for e in repo.list_evidence_for_work(TENANT, work["id"]))
+        self.assertEqual(ev_refs, sorted([refs["WEB"], "ota-partner-listing-1"]))
+
+    def test_non_succeeded_inbound_requires_source_and_correlation(self) -> None:
+        """ed6b5866 Finding 2 回歸：缺帳號/缺關聯/錯 ref 之 FAILED/CANCELLED 拒收且不推進序號，合法低序號可收尾。"""
+        for term_outcome in ("FAILED", "CANCELLED"):
+            repo, connector, svc, work = _setup_approved_work(("WEB", "PARTNER"))
+            actions = [t for t in repo.list_tasks_for_work(TENANT, work["id"]) if t["kind"] == "ACTION"]
+            worker = ExecutionWorker(repo.as_execution_storage(), connector)
+            for t in actions:
+                worker.dispatch_task(TENANT, t["id"], holder="w", now=NOW)
+            refs = {v.channel: v.external_reference for v in connector._backend.values()}
+            by_ch = {t["request_snapshot"]["channel"]: t for t in actions}
+
+            # Missing connector_account_id & correlation at high sequence 50
+            for ch, t in by_ch.items():
+                r_no_acc = svc.process_inbound_event(
+                    tenant_id=TENANT, task_id=t["id"], event_id=str(uuid.uuid4()),
+                    source_event_id=f"evt-no-acc-{term_outcome}-{ch}", producer="ota",
+                    environment="SANDBOX", source_sequence=50,
+                    now="2026-12-17T01:05:00Z", outcome=term_outcome,
+                )
+                self.assertFalse(r_no_acc["applied"])
+                self.assertEqual(r_no_acc["classification"], "NEEDS_VERIFICATION")
+                self.assertIn("MISSING_SOURCE_ACCOUNT", r_no_acc["verification_reasons"])
+                self.assertIn("MISSING_OPERATION_CORRELATION", r_no_acc["verification_reasons"])
+
+            # Valid account but missing correlation at seq 51
+            r_no_corr = svc.process_inbound_event(
+                tenant_id=TENANT, task_id=by_ch["PARTNER"]["id"], event_id=str(uuid.uuid4()),
+                source_event_id=f"evt-no-corr-{term_outcome}", producer="ota",
+                environment="SANDBOX", connector_account_id="mock-ota-account",
+                source_sequence=51, now="2026-12-17T01:05:10Z", outcome=term_outcome,
+            )
+            self.assertFalse(r_no_corr["applied"])
+            self.assertIn("MISSING_OPERATION_CORRELATION", r_no_corr["verification_reasons"])
+
+            # Wrong channel ref (WEB ref sent to PARTNER) at seq 52
+            r_wrong_ref = svc.process_inbound_event(
+                tenant_id=TENANT, task_id=by_ch["PARTNER"]["id"], event_id=str(uuid.uuid4()),
+                source_event_id=f"evt-wrong-ref-{term_outcome}", producer="ota",
+                environment="SANDBOX", connector_account_id="mock-ota-account",
+                external_ref=refs["WEB"], source_sequence=52,
+                now="2026-12-17T01:05:20Z", outcome=term_outcome,
+            )
+            self.assertFalse(r_wrong_ref["applied"])
+            self.assertIn("OPERATION_CORRELATION_MISMATCH", r_wrong_ref["verification_reasons"])
+            self.assertEqual(repo.get_work(TENANT, work["id"])["status"], "WAITING_EXTERNAL")
+
+            # Legitimate low sequence 2 events close out Work cleanly
+            for ch, t in by_ch.items():
+                r_ok = svc.process_inbound_event(
+                    tenant_id=TENANT, task_id=t["id"], event_id=str(uuid.uuid4()),
+                    source_event_id=f"evt-ok-{term_outcome}-{ch}", producer="ota",
+                    environment="SANDBOX", connector_account_id="mock-ota-account",
+                    external_ref=refs[ch], source_sequence=2,
+                    now="2026-12-17T01:06:00Z", outcome=term_outcome,
+                )
+                self.assertTrue(r_ok["applied"])
+            self.assertEqual(repo.get_work(TENANT, work["id"])["status"], "FAILED")
+
+    def test_postcondition_evidence_type_cannot_downgrade_notification_delivery(self) -> None:
+        """ed6b5866 Finding 3 回歸：postcondition.evidence_type 不可降級或跳過必要通知送達驗證。"""
+        for override_type in ("NOTIFICATION_ACCEPTED", "CHANNEL_PUBLICATION_READBACK"):
+            n_repo, _n_conn, n_svc, n_work = _setup_approved_work(("WEB",))
+            n_task = next(t for t in n_repo.list_tasks_for_work(TENANT, n_work["id"]) if t["kind"] == "ACTION")
+            with n_repo._lock:
+                nt = n_repo._tasks[(TENANT, n_task["id"])]
+                nt["operation"] = "notification.send"
+                nt["postcondition"] = {"delivery_requirement": "DELIVERED", "evidence_type": override_type}
+                nt["status"] = "WAITING"
+            rr = n_svc.process_inbound_event(
+                tenant_id=TENANT, task_id=n_task["id"], event_id=str(uuid.uuid4()),
+                source_event_id=f"n-conflict-{override_type}", producer="notifier", outcome="SUCCEEDED",
+                connector_account_id="mock-ota-account", environment="SANDBOX",
+                external_ref="msg-1", source_revision="1",
+                observed_payload={"delivery_status": "ACCEPTED"},
+                source_sequence=50, now="2026-12-17T01:05:00Z",
+            )
+            self.assertFalse(rr["applied"])
+            self.assertEqual(rr["classification"], "NEEDS_VERIFICATION")
+            self.assertIn("POSTCONDITION_EVIDENCE_TYPE_CONFLICT", rr["verification_reasons"])
+            self.assertIn("NOTIFICATION_NOT_DELIVERED", rr["verification_reasons"])
+            self.assertEqual(rr["work"]["status"], "VERIFYING")
+            self.assertEqual(n_repo.list_evidence_for_work(TENANT, n_work["id"]), [])
+
+            # Even if a conflicting evidence row is persisted, aggregate_work refuses COMPLETED
+            with n_repo._lock:
+                n_repo._tasks[(TENANT, n_task["id"])]["status"] = "DONE"
+                n_repo._evidence[(TENANT, n_work["id"])] = [{
+                    "tenant_id": TENANT,
+                    "id": str(uuid.uuid4()),
+                    "work_id": {"tenant_id": TENANT, "id": n_work["id"]},
+                    "task_id": {"tenant_id": TENANT, "id": n_task["id"]},
+                    "evidence_type": override_type,
+                    "source_account": "mock-ota-account",
+                    "environment": "SANDBOX",
+                    "external_ref": "msg-1",
+                    "source_revision": "1",
+                    "observed_at": NOW,
+                    "verified_at": NOW,
+                    "payload_hash": "a" * 64,
+                    "verifier_version": "v1",
+                }]
+            with n_repo.as_execution_storage().short_tx(TENANT) as conn:
+                agg = n_repo.as_execution_storage().aggregate_work(
+                    conn, tenant_id=TENANT, work_id=n_work["id"], now="2026-12-17T01:06:00Z"
+                )
+            self.assertEqual(agg["status"], "VERIFYING")
 
 
 if __name__ == "__main__":

@@ -869,3 +869,316 @@ def test_dispatch_gate_blocks_undue_and_post_revalidation_source_change_across_e
     completed = svc2.run_worker_tick(tenant_id, w2["id"], now=(now_dt + timedelta(minutes=1)).isoformat())
     assert completed["status"] == "COMPLETED"
     assert len(repo.list_evidence_for_work(tenant_id, w2["id"])) == 1
+
+
+def _create_approved_dual_channel_work(
+    *,
+    app_database_url: str,
+    tenant_id: str,
+    case_id: str,
+    actor_id: str,
+    connector,
+    now: str,
+    due: str,
+):
+    merchant_text = "平日下午 60 分鐘茶席體驗，每人 680 元，最多 6 人，附中文導覽。"
+    employee = {"actor_kind": "EMPLOYEE", "actor_id": actor_id}
+    repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
+    svc = WorkbenchService(repository=repo, connector=connector)
+    work = svc.propose_service_revision(
+        tenant_id,
+        {"tenant_id": tenant_id, "id": case_id},
+        employee,
+        now=now,
+        due_at=due,
+        merchant_text=merchant_text,
+        fields={
+            "name": "60 分鐘茶席",
+            "content": merchant_text,
+            "price": {"amount_minor_units": "68000", "currency": "TWD", "currency_scale_ref": "twd-v1"},
+            "duration_minutes": 60,
+            "capacity": 6,
+            "available_times": "平日 14:00",
+            "onsite_note": "中文導覽",
+            "channels": ["WEB", "PARTNER"],
+        },
+    )
+    svc.submit_missing_input(tenant_id, work["id"], now=now, asset_ref="asset-1", rights_confirmed=True)
+    _, decision, nonce_id = svc.request_decision_with_nonce(
+        tenant_id, work["id"], now=now, expires_at=due
+    )
+    work = svc.submit_decision(
+        tenant_id,
+        decision["id"],
+        now=now,
+        selected_option_id="approve",
+        if_match_revision=decision["revision"],
+        if_match_payload_hash=decision["payload_hash"],
+        approved_by=employee,
+        verified_actor_ref=f"emp:{actor_id}",
+        nonce_id=nonce_id,
+        idempotency_key=f"approve-{work['id']}",
+    )
+    tasks = [t for t in repo.list_tasks_for_work(tenant_id, work["id"]) if t["kind"] == "ACTION"]
+    return repo, svc, work, {t["request_snapshot"]["channel"]: t for t in tasks}
+
+
+def test_cross_channel_and_unattributed_inbound_rejected_with_mapping_in_pg(
+    admin_database_url, app_database_url,
+):
+    """ed6b5866 Findings 1 & 2 回歸（PG）：跨渠道/缺渠道/缺帳號(NULL)/缺關聯拒收；合法映射與低序號正常收尾。"""
+    ctx = setup_store(admin_database_url, app_database_url)
+    tenant_id, actor_id, account_id = ctx["tenant_id"], ctx["actor"], ctx["account_id"]
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    exec_now = (now_dt + timedelta(seconds=5)).isoformat()
+    due = (now_dt + timedelta(hours=2)).isoformat()
+    cap_t = (now_dt - timedelta(minutes=10)).isoformat()
+
+    connector = make_mock_connector(tenant_id, account_id, cap_t)
+    repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
+    with repo.short_tx(tenant_id) as conn:
+        record_publication_capability(conn, tenant_id=tenant_id, account_id=account_id, checked_at=cap_t)
+
+    # --- Finding 1: Cross-channel & omitted channel rejected; legal submission->listing mapping completes ---
+    _, svc1, w1, tasks1 = _create_approved_dual_channel_work(
+        app_database_url=app_database_url, tenant_id=tenant_id,
+        case_id=create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id),
+        actor_id=actor_id, connector=connector, now=now, due=due,
+    )
+    worker = ExecutionWorker(repo.as_execution_storage(), connector)
+    for t in tasks1.values():
+        res = worker.dispatch_task(tenant_id, t["id"], holder="w-pg-1", now=exec_now, aggregate=False)
+        assert res["outcome"] == "PENDING"
+    with repo.short_tx(tenant_id) as conn:
+        assert engine.aggregate_work(conn, tenant_id=tenant_id, work_id=w1["id"], now=exec_now)["status"] == "WAITING_EXTERNAL"
+    web_ref = connector._backend[(tenant_id, tasks1["WEB"]["business_key"])].external_reference
+    partner_ref = connector._backend[(tenant_id, tasks1["PARTNER"]["business_key"])].external_reference
+
+    # PARTNER receives WEB ref + outer PARTNER masking inner payload WEB (high seq 50)
+    r_cross = svc1.process_inbound_event(
+        tenant_id=tenant_id, task_id=tasks1["PARTNER"]["id"], event_id=str(uuid.uuid4()),
+        source_event_id="pg-evt-cross", producer="ota", environment="MOCK",
+        connector_account_id=account_id, source_sequence=50,
+        now=(now_dt + timedelta(seconds=10)).isoformat(), outcome="CONFIRMED",
+        source_revision="1", observed_sales_state="LIVE_VERIFIED", channel="PARTNER",
+        observed_payload={"channel": "WEB", "observed_sales_state": "LIVE_VERIFIED"},
+        external_ref=web_ref,
+    )
+    assert not r_cross["applied"] and r_cross["classification"] == "NEEDS_VERIFICATION"
+    assert "EXTERNAL_REF_MISMATCH" in r_cross["verification_reasons"]
+    assert "OPERATION_CORRELATION_MISMATCH" in r_cross["verification_reasons"]
+    assert "CHANNEL_MISMATCH" in r_cross["verification_reasons"]
+
+    # Both tasks omit channel & payload with WEB ref (high seq 51)
+    for ch, t in tasks1.items():
+        r_omit = svc1.process_inbound_event(
+            tenant_id=tenant_id, task_id=t["id"], event_id=str(uuid.uuid4()),
+            source_event_id=f"pg-evt-omit-{ch}", producer="ota", environment="MOCK",
+            connector_account_id=account_id, source_sequence=51,
+            now=(now_dt + timedelta(seconds=15)).isoformat(), outcome="CONFIRMED",
+            source_revision="1", observed_sales_state="LIVE_VERIFIED", external_ref=web_ref,
+        )
+        assert not r_omit["applied"] and r_omit["classification"] == "NEEDS_VERIFICATION"
+        assert "MISSING_CHANNEL" in r_omit["verification_reasons"]
+    assert repo.list_evidence_for_work(tenant_id, w1["id"]) == []
+    assert repo.get_work(tenant_id, w1["id"])["status"] == "WAITING_EXTERNAL"
+
+    # Legal receipts at low seq 2 (PARTNER maps submission -> listing)
+    r_web_ok = svc1.process_inbound_event(
+        tenant_id=tenant_id, task_id=tasks1["WEB"]["id"], event_id=str(uuid.uuid4()),
+        source_event_id="pg-evt-web-ok", producer="ota", environment="MOCK",
+        connector_account_id=account_id, source_sequence=2,
+        now=(now_dt + timedelta(seconds=20)).isoformat(), outcome="CONFIRMED",
+        source_revision="1", observed_sales_state="LIVE_VERIFIED", channel="WEB",
+        observed_payload={"channel": "WEB", "observed_sales_state": "LIVE_VERIFIED"},
+        external_ref=web_ref,
+    )
+    assert r_web_ok["applied"] and r_web_ok["work"]["status"] != "COMPLETED"
+
+    r_partner_ok = svc1.process_inbound_event(
+        tenant_id=tenant_id, task_id=tasks1["PARTNER"]["id"], event_id=str(uuid.uuid4()),
+        source_event_id="pg-evt-partner-ok", producer="ota", environment="MOCK",
+        connector_account_id=account_id, source_sequence=2,
+        now=(now_dt + timedelta(seconds=25)).isoformat(), outcome="CONFIRMED",
+        source_revision="1", observed_sales_state="LIVE_VERIFIED", channel="PARTNER",
+        observed_payload={
+            "channel": "PARTNER",
+            "observed_sales_state": "LIVE_VERIFIED",
+            "listing_id": "pg-partner-listing-1",
+        },
+        external_ref=partner_ref,
+    )
+    assert r_partner_ok["applied"] and r_partner_ok["work"]["status"] == "COMPLETED"
+    assert sorted(e["external_ref"] for e in repo.list_evidence_for_work(tenant_id, w1["id"])) == sorted(
+        [web_ref, "pg-partner-listing-1"]
+    )
+
+    # --- Finding 1 stored evidence: cross-task external_ref keeps Work VERIFYING ---
+    _, _svc_e, we, tasks_e = _create_approved_dual_channel_work(
+        app_database_url=app_database_url, tenant_id=tenant_id,
+        case_id=create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id),
+        actor_id=actor_id, connector=connector, now=now, due=due,
+    )
+    for t in tasks_e.values():
+        assert worker.dispatch_task(tenant_id, t["id"], holder="w-pg-e", now=exec_now, aggregate=False)["outcome"] == "PENDING"
+    e_web_ref = connector._backend[(tenant_id, tasks_e["WEB"]["business_key"])].external_reference
+    with repo.short_tx(tenant_id) as conn:
+        for ch, t in tasks_e.items():
+            cur = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=t["id"])
+            execution_repository.update_task_status(
+                conn, tenant_id=tenant_id, task_id=t["id"], expected_revision=cur["revision"], new_status="DONE"
+            )
+            work_repository.create_completion_evidence(
+                conn, tenant_id=tenant_id, evidence_id=str(uuid.uuid4()), work_id=we["id"], task_id=t["id"],
+                evidence_type="CHANNEL_PUBLICATION_READBACK", source_account=account_id, environment="MOCK",
+                external_ref=e_web_ref, source_revision="1", observed_at=now, verified_at=now,
+                payload_hash="a" * 64, verifier_version="v1",
+            )
+        agg_cross = engine.aggregate_work(conn, tenant_id=tenant_id, work_id=we["id"], now=now)
+        assert agg_cross["status"] == "VERIFYING"
+
+    # --- Finding 2: NULL connector_account_id & missing/wrong correlation on FAILED/CANCELLED ---
+    for term_outcome in ("FAILED", "CANCELLED"):
+        _, svc2, w2, tasks2 = _create_approved_dual_channel_work(
+            app_database_url=app_database_url, tenant_id=tenant_id,
+            case_id=create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id),
+            actor_id=actor_id, connector=connector, now=now, due=due,
+        )
+        for t in tasks2.values():
+            assert worker.dispatch_task(tenant_id, t["id"], holder="w-pg-2", now=exec_now, aggregate=False)["outcome"] == "PENDING"
+        with repo.short_tx(tenant_id) as conn:
+            assert engine.aggregate_work(conn, tenant_id=tenant_id, work_id=w2["id"], now=exec_now)["status"] == "WAITING_EXTERNAL"
+        refs2 = {
+            ch: connector._backend[(tenant_id, t["business_key"])].external_reference
+            for ch, t in tasks2.items()
+        }
+        # High seq 50 without connector_account_id (stored as NULL in inbox_event) or correlation
+        for ch, t in tasks2.items():
+            null_ev_id = str(uuid.uuid4())
+            r_null = svc2.process_inbound_event(
+                tenant_id=tenant_id, task_id=t["id"], event_id=null_ev_id,
+                source_event_id=f"pg-null-{term_outcome}-{ch}", producer="ota", environment="MOCK",
+                source_sequence=50, now=(now_dt + timedelta(seconds=10)).isoformat(), outcome=term_outcome,
+            )
+            assert not r_null["applied"] and r_null["classification"] == "NEEDS_VERIFICATION"
+            assert "MISSING_SOURCE_ACCOUNT" in r_null["verification_reasons"]
+            assert "MISSING_OPERATION_CORRELATION" in r_null["verification_reasons"]
+            with repo.short_tx(tenant_id) as conn:
+                acct_row = conn.execute(
+                    "SELECT connector_account_id FROM inbox_event WHERE tenant_id = %s AND id = %s",
+                    (tenant_id, null_ev_id),
+                ).fetchone()
+                assert acct_row is not None and acct_row[0] is None
+
+        # Valid account, wrong channel ref at high seq 51
+        r_bad_ref = svc2.process_inbound_event(
+            tenant_id=tenant_id, task_id=tasks2["PARTNER"]["id"], event_id=str(uuid.uuid4()),
+            source_event_id=f"pg-badref-{term_outcome}", producer="ota", environment="MOCK",
+            connector_account_id=account_id, external_ref=refs2["WEB"], source_sequence=51,
+            now=(now_dt + timedelta(seconds=15)).isoformat(), outcome=term_outcome,
+        )
+        assert not r_bad_ref["applied"] and r_bad_ref["classification"] == "NEEDS_VERIFICATION"
+        assert "OPERATION_CORRELATION_MISMATCH" in r_bad_ref["verification_reasons"]
+        assert repo.get_work(tenant_id, w2["id"])["status"] == "WAITING_EXTERNAL"
+
+        # Valid low seq 2 closes out cleanly
+        for ch, t in tasks2.items():
+            r_ok = svc2.process_inbound_event(
+                tenant_id=tenant_id, task_id=t["id"], event_id=str(uuid.uuid4()),
+                source_event_id=f"pg-ok-{term_outcome}-{ch}", producer="ota", environment="MOCK",
+                connector_account_id=account_id, external_ref=refs2[ch], source_sequence=2,
+                now=(now_dt + timedelta(seconds=20)).isoformat(), outcome=term_outcome,
+            )
+            assert r_ok["applied"]
+        assert repo.get_work(tenant_id, w2["id"])["status"] == "FAILED"
+
+
+def test_postcondition_evidence_type_conflict_rejected_in_pg(
+    conn, tenant_a, case_factory, work_factory,
+):
+    """ed6b5866 Finding 3 回歸（PG）：postcondition.evidence_type 不可降級或跳過必要通知送達驗證。"""
+    acct_id = str(uuid.uuid4())
+    for override_type in ("NOTIFICATION_ACCEPTED", "CHANNEL_PUBLICATION_READBACK"):
+        work_id = work_factory(tenant_a, case_factory(tenant_a))
+        task_id = str(uuid.uuid4())
+        with db.tenant_transaction(conn, tenant_a):
+            execution_repository.create_execution_task(
+                conn, tenant_id=tenant_a, task_id=task_id, work_id=work_id, kind="ACTION",
+                operation="notification.send", business_key=f"notif-conflict:{task_id}", request_hash=HASH,
+                request_snapshot={"account": acct_id, "resource_revision": 1},
+                postcondition_version="v1",
+                postcondition={"delivery_requirement": "DELIVERED", "evidence_type": override_type},
+            )
+            claimed = execution_repository.claim_unsent_task_for_dispatch(
+                conn, tenant_id=tenant_a, task_id=task_id, holder="w1", now=NOW,
+                lease_until="2026-12-16T00:00:30+00:00",
+            )
+            execution_repository.update_task_status(
+                conn, tenant_id=tenant_a, task_id=task_id, expected_revision=claimed["revision"],
+                new_status="WAITING", fence_token=claimed["lease_fence_token"],
+                next_run_at="2026-12-16T00:01:00+00:00",
+            )
+            execution_repository.release_lease(
+                conn, tenant_id=tenant_a, task_id=task_id, fence_token=claimed["lease_fence_token"]
+            )
+            rr = engine.process_inbound_event(
+                conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
+                source_event_id=f"pg-notif-conflict-{override_type}", producer="notifier",
+                outcome="SUCCEEDED", connector_account_id=acct_id, environment="MOCK",
+                external_ref="msg-1", source_revision="1",
+                observed_payload={"delivery_status": "ACCEPTED"},
+                source_sequence=50, now="2026-12-16T00:02:00+00:00",
+            )
+            assert not rr["applied"] and rr["classification"] == "NEEDS_VERIFICATION"
+            assert "POSTCONDITION_EVIDENCE_TYPE_CONFLICT" in rr["verification_reasons"]
+            assert "NOTIFICATION_NOT_DELIVERED" in rr["verification_reasons"]
+            assert rr["work"]["status"] == "VERIFYING"
+            assert work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=work_id) == []
+
+            cur = execution_repository.get_execution_task(conn, tenant_id=tenant_a, task_id=task_id)
+            execution_repository.update_task_status(
+                conn, tenant_id=tenant_a, task_id=task_id, expected_revision=cur["revision"], new_status="DONE"
+            )
+            work_repository.create_completion_evidence(
+                conn, tenant_id=tenant_a, evidence_id=str(uuid.uuid4()), work_id=work_id, task_id=task_id,
+                evidence_type=override_type, source_account=acct_id, environment="MOCK",
+                external_ref="msg-1", source_revision="1", observed_at=NOW, verified_at=NOW,
+                payload_hash="a" * 64, verifier_version="v1",
+            )
+            assert engine.aggregate_work(conn, tenant_id=tenant_a, work_id=work_id, now=NOW)["status"] == "VERIFYING"
+
+    # Matching explicit postcondition.evidence_type + DELIVERED completes normally at low seq 2
+    ok_work_id = work_factory(tenant_a, case_factory(tenant_a))
+    ok_task_id = str(uuid.uuid4())
+    with db.tenant_transaction(conn, tenant_a):
+        execution_repository.create_execution_task(
+            conn, tenant_id=tenant_a, task_id=ok_task_id, work_id=ok_work_id, kind="ACTION",
+            operation="notification.send", business_key=f"notif-ok:{ok_task_id}", request_hash=HASH,
+            request_snapshot={"account": acct_id, "resource_revision": 1},
+            postcondition_version="v1",
+            postcondition={"delivery_requirement": "DELIVERED", "evidence_type": "NOTIFICATION_DELIVERED"},
+        )
+        claimed = execution_repository.claim_unsent_task_for_dispatch(
+            conn, tenant_id=tenant_a, task_id=ok_task_id, holder="w1", now=NOW,
+            lease_until="2026-12-16T00:00:30+00:00",
+        )
+        execution_repository.update_task_status(
+            conn, tenant_id=tenant_a, task_id=ok_task_id, expected_revision=claimed["revision"],
+            new_status="WAITING", fence_token=claimed["lease_fence_token"],
+            next_run_at="2026-12-16T00:01:00+00:00",
+        )
+        execution_repository.release_lease(
+            conn, tenant_id=tenant_a, task_id=ok_task_id, fence_token=claimed["lease_fence_token"]
+        )
+        ok = engine.process_inbound_event(
+            conn, tenant_id=tenant_a, task_id=ok_task_id, event_id=str(uuid.uuid4()),
+            source_event_id="pg-notif-consistent-ok", producer="notifier",
+            outcome="SUCCEEDED", connector_account_id=acct_id, environment="MOCK",
+            external_ref="msg-ok", source_revision="1",
+            observed_payload={"delivery_status": "DELIVERED"},
+            source_sequence=2, now="2026-12-16T00:03:00+00:00",
+        )
+        assert ok["applied"] and ok["work"]["status"] == "COMPLETED"
+        evs = work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=ok_work_id)
+        assert len(evs) == 1 and evs[0]["evidence_type"] == "NOTIFICATION_DELIVERED"

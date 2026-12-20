@@ -981,6 +981,19 @@ class ExecutionWorker:
                 env = policy.normalize_evidence_environment(
                     binfo.get("evidence_environment") or binfo.get("environment") or conn_identity.get("environment")
                 )
+                recon_ctx = self._storage.get_reconciliation_context(
+                    conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id
+                )
+                persisted_ext_ref = recon_ctx.get("external_reference")
+                persisted_recon = recon_ctx.get("reconciliation_token")
+                # Worker reconcile/dispatch already looked up the provider by this task's
+                # persisted business_key and reconciliation_token under the bound connector.
+                # Only attach those context correlation fields when no external_ref was
+                # persisted yet (e.g. after UNKNOWN response-lost); once external_ref is
+                # persisted, a conflicting returned external_ref must still fail unless
+                # accompanied by explicit mapping metadata in result.data.
+                pass_recon = persisted_recon if persisted_ext_ref is None else None
+                pass_bkey = current.get("business_key") if persisted_ext_ref is None else None
                 ver = policy.verify_completion_postcondition(
                     operation=str(current.get("operation") or ""),
                     postcondition=current.get("postcondition") or {},
@@ -992,6 +1005,11 @@ class ExecutionWorker:
                     observed_payload=result.data if isinstance(result.data, dict) else None,
                     expected_account_id=binfo.get("expected_account_id"),
                     expected_environment=binfo.get("expected_evidence_environment") or binfo.get("expected_environment"),
+                    reconciliation_token=pass_recon,
+                    business_key=pass_bkey,
+                    expected_external_ref=persisted_ext_ref,
+                    expected_reconciliation_token=persisted_recon,
+                    expected_business_key=current.get("business_key"),
                 )
                 if not ver.valid:
                     new_status = "VERIFYING"

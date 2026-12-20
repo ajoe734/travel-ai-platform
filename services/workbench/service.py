@@ -371,6 +371,12 @@ class WorkbenchService:
             child_tasks = []
             for item in display_payload["manifest_items"]:
                 channel = item["channel"]
+                child_postcondition: dict[str, Any] = {
+                    "channel_live_with_evidence": True,
+                    "channel": channel,
+                }
+                if item.get("listing_id") is not None:
+                    child_postcondition["listing_id"] = item["listing_id"]
                 child = {
                     "tenant_id": tenant_id,
                     "id": _new_id(),
@@ -385,7 +391,7 @@ class WorkbenchService:
                     "revision": 1,
                     "owner_revision": owner_revision,
                     "postcondition_version": "service-revision-publication-v1",
-                    "postcondition": {"channel_live_with_evidence": True},
+                    "postcondition": child_postcondition,
                     "created_at": now_iso,
                     "updated_at": now_iso,
                 }

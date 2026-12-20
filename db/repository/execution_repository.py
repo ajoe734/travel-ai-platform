@@ -546,3 +546,33 @@ def get_last_applied_event_sequence(
         (tenant_id, work_id, task_id),
     ).fetchone()
     return row[0] if row is not None else None
+
+
+def list_trusted_external_refs_for_work(
+    conn: psycopg.Connection, *, tenant_id: str, work_id: str
+) -> dict[str, list[str]]:
+    """Return persisted external_refs observed on DISPATCH/RECONCILE attempts per task.
+
+    Intentionally excludes ``VERIFY`` attempts (inbound events) so untrusted or
+    unverified inbound payloads can never establish a task's correlation anchor.
+    """
+    rows = conn.execute(
+        """
+        SELECT a.task_id::text, o.external_ref
+        FROM execution_task t
+        JOIN execution_attempt a
+          ON a.tenant_id = t.tenant_id AND a.task_id = t.id
+        JOIN execution_attempt_observation o
+          ON o.tenant_id = a.tenant_id AND o.attempt_id = a.id
+        WHERE t.tenant_id = %s AND t.work_id = %s
+          AND a.attempt_kind IN ('DISPATCH', 'RECONCILE')
+          AND o.external_ref IS NOT NULL
+        ORDER BY a.attempt_no ASC, o.sequence ASC
+        """,
+        (tenant_id, work_id),
+    ).fetchall()
+    out: dict[str, list[str]] = {}
+    for task_id, ext_ref in rows:
+        if ext_ref:
+            out.setdefault(str(task_id), []).append(str(ext_ref))
+    return out

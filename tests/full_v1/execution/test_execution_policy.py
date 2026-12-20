@@ -329,3 +329,218 @@ def test_notification_postcondition_requires_positive_delivery_or_acceptance():
             observed_payload={"delivery_status": "DELIVERED"},
         )
         assert not r_bad_req.valid and "UNKNOWN_POSTCONDITION_EVIDENCE_TYPE" in r_bad_req.reasons
+
+
+def test_postcondition_evidence_type_cannot_downgrade_or_bypass_requirements():
+    """Finding 3 回歸：operation 與 delivery_requirement 決定必要證據，衝突的 postcondition.evidence_type 必拒。"""
+    common = dict(
+        operation="notification.send",
+        source_account="acct-a",
+        environment="SANDBOX",
+        external_ref="msg-1",
+        source_revision="1",
+    )
+    for bad_pc, ev_type in (
+        ({"delivery_requirement": "DELIVERED", "evidence_type": "NOTIFICATION_ACCEPTED"}, "NOTIFICATION_ACCEPTED"),
+        ({"delivery_requirement": "DELIVERED", "evidence_type": "CHANNEL_PUBLICATION_READBACK"}, "CHANNEL_PUBLICATION_READBACK"),
+        ({"delivery_requirement": "ACCEPTED", "evidence_type": "NOTIFICATION_DELIVERED"}, "NOTIFICATION_DELIVERED"),
+        ({"delivery_requirement": "DELIVERED", "evidence_type": ""}, "NOTIFICATION_DELIVERED"),
+        ({"delivery_requirement": "DELIVERED", "evidence_type": {}}, "NOTIFICATION_DELIVERED"),
+    ):
+        assert policy.expected_evidence_type("notification.send", bad_pc) is None
+        for status in ("ACCEPTED", "DELIVERED"):
+            res = policy.verify_completion_postcondition(
+                **common, postcondition=bad_pc, observed_payload={"delivery_status": status}
+            )
+            assert not res.valid and "POSTCONDITION_EVIDENCE_TYPE_CONFLICT" in res.reasons, (bad_pc, status, res)
+        stored_ok, stored_reasons = policy.verify_stored_completion_evidence(
+            task={"operation": "notification.send", "postcondition": bad_pc, "request_snapshot": {}},
+            evidence={
+                "evidence_type": ev_type,
+                "source_account": "acct-a",
+                "environment": "SANDBOX",
+                "external_ref": "msg-1",
+                "source_revision": "1",
+                "verified_at": "2026-12-17T01:05:00Z",
+                "payload_hash": "a" * 64,
+                "verifier_version": "v1",
+            },
+            expected_account_id="acct-a",
+            expected_environment="SANDBOX",
+        )
+        assert not stored_ok and "POSTCONDITION_EVIDENCE_TYPE_CONFLICT" in stored_reasons, (bad_pc, stored_reasons)
+
+    # Matching explicit evidence_type remains valid when delivery status satisfies requirement
+    ok_deliv_pc = {"delivery_requirement": "DELIVERED", "evidence_type": "NOTIFICATION_DELIVERED"}
+    assert policy.expected_evidence_type("notification.send", ok_deliv_pc) == "NOTIFICATION_DELIVERED"
+    assert policy.verify_completion_postcondition(
+        **common, postcondition=ok_deliv_pc, observed_payload={"delivery_status": "DELIVERED"}
+    ).valid
+    assert not policy.verify_completion_postcondition(
+        **common, postcondition=ok_deliv_pc, observed_payload={"delivery_status": "ACCEPTED"}
+    ).valid
+
+    ok_acc_pc = {"delivery_requirement": "ACCEPTED", "evidence_type": "NOTIFICATION_ACCEPTED"}
+    assert policy.expected_evidence_type("notification.send", ok_acc_pc) == "NOTIFICATION_ACCEPTED"
+    assert policy.verify_completion_postcondition(
+        **common, postcondition=ok_acc_pc, observed_payload={"delivery_status": "ACCEPTED"}
+    ).valid
+
+    # publication.* also rejects conflicting postcondition.evidence_type
+    pub_conflict_pc = {"channel_live_with_evidence": True, "evidence_type": "NOTIFICATION_ACCEPTED"}
+    assert policy.expected_evidence_type("publication.update", pub_conflict_pc) is None
+    r_pub = policy.verify_completion_postcondition(
+        operation="publication.update",
+        postcondition=pub_conflict_pc,
+        request_snapshot={"channel": "WEB", "account": "acct-a", "resource_revision": 1},
+        source_account="acct-a",
+        environment="SANDBOX",
+        external_ref="ota-1",
+        source_revision="1",
+        observed_sales_state="LIVE_VERIFIED",
+        channel="WEB",
+    )
+    assert not r_pub.valid and "POSTCONDITION_EVIDENCE_TYPE_CONFLICT" in r_pub.reasons
+
+
+def test_channel_correlation_and_submission_to_listing_mapping():
+    """Finding 1 回歸：外層 channel 不得遮蔽內層、缺渠道拒收、擋跨任務 ref、保留合法 submission->listing 映射。"""
+    snap = {"channel": "PARTNER", "account": "acct-a", "resource_revision": 1}
+    pc = {"channel_live_with_evidence": True, "channel": "PARTNER"}
+    base = dict(
+        operation="publication.update",
+        postcondition=pc,
+        request_snapshot=snap,
+        source_account="acct-a",
+        environment="SANDBOX",
+        source_revision="1",
+        observed_sales_state="LIVE_VERIFIED",
+        expected_account_id="acct-a",
+        expected_environment="SANDBOX",
+        expected_external_ref="sub-partner-1",
+        expected_reconciliation_token="recon-partner-1",
+        expected_business_key="pub:w:partner",
+        other_task_external_refs=("sub-web-1",),
+    )
+
+    # Outer channel must not mask inner payload channel mismatch
+    r_masked = policy.verify_completion_postcondition(
+        **base, external_ref="sub-partner-1", channel="PARTNER",
+        observed_payload={"channel": "WEB", "observed_sales_state": "LIVE_VERIFIED"},
+    )
+    assert not r_masked.valid and "CHANNEL_MISMATCH" in r_masked.reasons
+
+    # Missing both channel and payload.channel rejected
+    r_missing_ch = policy.verify_completion_postcondition(**base, external_ref="sub-partner-1")
+    assert not r_missing_ch.valid and "MISSING_CHANNEL" in r_missing_ch.reasons
+
+    # Outer LIVE_VERIFIED cannot mask inner SUBMITTED
+    r_masked_sales = policy.verify_completion_postcondition(
+        **base, external_ref="sub-partner-1", channel="PARTNER",
+        observed_payload={"channel": "PARTNER", "observed_sales_state": "SUBMITTED"},
+    )
+    assert not r_masked_sales.valid and "MISSING_OR_INVALID_SALES_STATE" in r_masked_sales.reasons
+
+    # Cross-task ref and unrelated ref rejected
+    r_cross = policy.verify_completion_postcondition(
+        **base, external_ref="sub-web-1", channel="PARTNER",
+        observed_payload={"channel": "PARTNER"},
+    )
+    assert not r_cross.valid
+    assert "EXTERNAL_REF_MISMATCH" in r_cross.reasons
+    assert "OPERATION_CORRELATION_MISMATCH" in r_cross.reasons
+
+    r_unrel = policy.verify_completion_postcondition(
+        **base, external_ref="unrelated-ref-9", channel="PARTNER",
+        observed_payload={"channel": "PARTNER"},
+    )
+    assert not r_unrel.valid and "OPERATION_CORRELATION_MISMATCH" in r_unrel.reasons
+
+    # Legal submission -> listing mapping (3 forms)
+    r_map1 = policy.verify_completion_postcondition(
+        **base, external_ref="sub-partner-1", channel="PARTNER",
+        observed_payload={"channel": "PARTNER", "listing_id": "listing-partner-1"},
+    )
+    assert r_map1.valid and r_map1.external_ref == "listing-partner-1"
+
+    r_map2 = policy.verify_completion_postcondition(
+        **base, external_ref="listing-partner-2", channel="PARTNER",
+        observed_payload={"channel": "PARTNER", "submission_ref": "sub-partner-1"},
+    )
+    assert r_map2.valid and r_map2.external_ref == "listing-partner-2"
+
+    r_map3 = policy.verify_completion_postcondition(
+        **base, external_ref="listing-partner-3", channel="PARTNER",
+        reconciliation_token="recon-partner-1",
+        observed_payload={"channel": "PARTNER"},
+    )
+    assert r_map3.valid and r_map3.external_ref == "listing-partner-3"
+
+    # Stored evidence blocks cross-task ref and unmapped mismatch, allows recorded mapping
+    ev = {
+        "evidence_type": "CHANNEL_PUBLICATION_READBACK",
+        "source_account": "acct-a",
+        "environment": "SANDBOX",
+        "external_ref": "sub-web-1",
+        "source_revision": "1",
+        "verified_at": "2026-12-17T01:05:00Z",
+        "payload_hash": "a" * 64,
+        "verifier_version": "v1",
+    }
+    task = {"operation": "publication.update", "postcondition": pc, "request_snapshot": snap}
+    ok_cross, reasons_cross = policy.verify_stored_completion_evidence(
+        task=task, evidence=ev, expected_account_id="acct-a", expected_environment="SANDBOX",
+        expected_external_ref="sub-partner-1", other_task_external_refs=("sub-web-1",),
+    )
+    assert not ok_cross and "EXTERNAL_REF_MISMATCH" in reasons_cross
+
+    ok_mapped, reasons_mapped = policy.verify_stored_completion_evidence(
+        task=task, evidence={**ev, "external_ref": "listing-partner-1"},
+        expected_account_id="acct-a", expected_environment="SANDBOX",
+        expected_external_ref="sub-partner-1", other_task_external_refs=("sub-web-1",),
+        allowed_mapped_external_refs=("listing-partner-1",),
+    )
+    assert ok_mapped and reasons_mapped == ()
+
+
+def test_inbound_source_and_correlation_for_non_succeeded_events():
+    """Finding 2 回歸：非成功事件（FAILED/CANCELLED/PENDING/UNKNOWN）必驗來源與操作關聯。"""
+    snap = {"channel": "WEB", "account": "acct-a", "resource_revision": 1}
+    pc = {"channel_live_with_evidence": True, "channel": "WEB"}
+    common = dict(
+        operation="publication.update",
+        postcondition=pc,
+        request_snapshot=snap,
+        expected_account_id="acct-a",
+        expected_environment="SANDBOX",
+        expected_external_ref="sub-web-1",
+        expected_reconciliation_token="recon-web-1",
+        expected_business_key="pub:w:web",
+        other_task_external_refs=("sub-partner-1",),
+    )
+
+    assert "MISSING_SOURCE_ACCOUNT" in policy.verify_inbound_source_and_correlation(
+        **common, environment="SANDBOX", external_ref="sub-web-1"
+    )
+    assert "SOURCE_ACCOUNT_MISMATCH" in policy.verify_inbound_source_and_correlation(
+        **common, source_account="acct-b", environment="SANDBOX", external_ref="sub-web-1"
+    )
+    assert "ENVIRONMENT_MISMATCH" in policy.verify_inbound_source_and_correlation(
+        **common, source_account="acct-a", environment="PRODUCTION", external_ref="sub-web-1"
+    )
+    assert "MISSING_OPERATION_CORRELATION" in policy.verify_inbound_source_and_correlation(
+        **common, source_account="acct-a", environment="SANDBOX"
+    )
+    assert "OPERATION_CORRELATION_MISMATCH" in policy.verify_inbound_source_and_correlation(
+        **common, source_account="acct-a", environment="SANDBOX", external_ref="sub-partner-1"
+    )
+    assert "CHANNEL_MISMATCH" in policy.verify_inbound_source_and_correlation(
+        **common, source_account="acct-a", environment="SANDBOX", external_ref="sub-web-1",
+        channel="WEB", observed_payload={"channel": "PARTNER"},
+    )
+    assert policy.verify_inbound_source_and_correlation(
+        **common, source_account="acct-a", environment="SANDBOX", external_ref="sub-web-1"
+    ) == ()
+    assert policy.verify_inbound_source_and_correlation(
+        **common, source_account="acct-a", environment="SANDBOX", reconciliation_token="recon-web-1"
+    ) == ()
