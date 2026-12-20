@@ -51,3 +51,12 @@
 - 店家知識檢索以 RAGFlow 為第一優先成熟 RAG 引擎；不自行開發 production chunking／embedding／hybrid retrieval／reranking。Travel 保留租戶、渠道、用途、來源權威、有效期及授權；RAGFlow 只回 evidence。
 - 文字與語音共用同一 knowledge.search tool 與 Travel domain tools；不另起第二個客服 LLM。即時價格、庫存、訂單、付款與退款仍查正式系統。
 - DRTS 與 Travel 的目前程式／PR／CI／未完成項目見 [17 跨專案重用與進度複核](../architecture/travel-ai-operating-heart/17-cross-project-reuse-and-progress-audit.md)。
+
+
+## 2026-12-20 新增：文字與語音統一對話
+
+文字客服與語音客服不是兩套 Agent，而是同一客服系統的 channel adapters。共用 canonical Conversation Thread、Case／Work／Execution、旅客身份與授權、Travel tool catalog、knowledge.search、operation receipts 及人工接手控制權。各渠道保留自己的 provider message/session/media/delivery 狀態。
+
+Conversation Thread 是跨渠道互動聚合，不取代 Case；電話掛斷不結束未完成 Work。跨渠道身份只能以已驗證 account/link/grant 關聯，電話號碼、Email、姓名不能單獨合併。Thread owner 與 Case/Work execution owner 需協調，owner epoch 改變後舊 AI response/tool proposal 失效。
+
+語音媒體與 Voice Gateway 優先重用 DRTS；Travel 提供自己的 domain adapter。文字與語音共用 RAGFlow retrieval tool，不建立第二個客服 LLM。完整設計見 [第 18 章](../architecture/travel-ai-operating-heart/18-unified-text-voice-conversation-architecture.md)、[ADR 0009](../adr/0009-unified-text-voice-conversation.md)；工程拆解見 [UCV-01～12 Tasks](../collaboration/unified-conversation-implementation-tasks.md)。
