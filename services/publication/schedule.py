@@ -1,7 +1,7 @@
 """每渠道一筆 ExecutionTask。所有異動都在 StoreSession 的短交易內。"""
 from uuid import uuid4
 
-from db.repository import approval_repository, execution_repository as tasks
+from db.repository import approval_repository, execution_repository as tasks, outbox_inbox_repository as outbox
 from db.repository import publication_repository as repo, work_repository as works
 from services.authorization.canonical_json import payload_hash
 from services.source_context.service import order_terms
@@ -10,9 +10,21 @@ from .service import PublicationError, PublicationService, _assert_approval_inte
 
 
 def event(ctx, task, kind, now, **payload):
-    works.append_work_event(ctx.conn, tenant_id=ctx.tenant, work_id=task["work_id"],
+    sequence = works.append_work_event(ctx.conn, tenant_id=ctx.tenant, work_id=task["work_id"],
         correlation_id=task["id"], event_type=kind, schema_version="1.0",
         payload=dict(payload, actor=str(ctx.actor), scope=str(ctx.scope.revision)), occurred_at=now.isoformat())
+
+    # 分發端依 task、事件序號去重。只送引用，不複製內容、素材或交易條件。
+    exception = (kind == "publication.result" and task["request_snapshot"]["notify"] == "EXCEPTIONS"
+                 and (payload.get("check") in ("DIFFERENT", "UNVERIFIED")
+                      or payload.get("status") in ("UNKNOWN", "FAILED")
+                      or (payload.get("reason") and not payload.get("attempt"))))
+    if exception or kind == "publication.order_change":
+        outbox.append_next_outbox_event(ctx.conn, tenant_id=ctx.tenant, event_id=str(uuid4()),
+            aggregate_type="publication_schedule", aggregate_id=task["id"], correlation_id=task["work_id"],
+            event_type="publication.exception" if exception else kind, schema_version="1.0",
+            payload=dict(work_id=task["work_id"], task_id=task["id"], work_sequence=sequence),
+            occurred_at=now.isoformat())
 
 
 def latest(ctx, task, kind):
@@ -181,6 +193,11 @@ def follow_order_change(ctx, task_id, order_id, evidence_ref):
     order = order_terms(ctx, order_id)
     if str(order["case_id"]) != work["case_id"] or not isinstance(evidence_ref, str) or not evidence_ref.strip():
         raise PublicationError("ORDER_CHANGE_MISMATCH")
+    if ctx.conn.execute("""SELECT 1 FROM work_event WHERE tenant_id=%s AND work_id=%s
+            AND correlation_id=%s AND event_type='publication.order_change'
+            AND payload->>'order_id'=%s AND payload->>'evidence_ref'=%s""",
+            (ctx.tenant, task["work_id"], task_id, str(order["id"]), evidence_ref)).fetchone():
+        return order
     event(ctx, task, "publication.order_change", now, order_id=str(order["id"]),
           quote_id=str(order["quote_id"]), evidence_ref=evidence_ref, action="REVIEW_ORDER_AND_NOTIFY")
     return order

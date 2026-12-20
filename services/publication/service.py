@@ -734,6 +734,8 @@ class PublicationService:
                                 and all(isinstance(ref, str) and ref.strip() for ref in result.evidence_refs))
                 if has_evidence:
                     status, kwargs = "FAILED", {"failure_reason": result.message}
+                    if current.get("conditional"):
+                        kwargs["submitted_version"] = current["desired_version"]
                 else:
                     token_to_save = "" if current.get("reconciliation_token") is None else None
                     fail_reason = result.code.strip() if isinstance(result.code, str) and result.code.strip() else "UNVERIFIED_FAILURE"

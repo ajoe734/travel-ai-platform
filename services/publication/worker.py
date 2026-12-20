@@ -48,6 +48,11 @@ def _gate(ctx, task, row, now, connector, action, authorize):
         raise PublicationError("POLICY_DENIED")
     if action == "RECONCILE":
         return
+    if writing and (work.get("authority_context") or {}).get("execution_authorization_id"):
+        authorized, hash_ok = engine._default_schedule_auth_check(ctx.conn, tenant_id=ctx.tenant,
+            work=work, task=task, as_of=now.isoformat())
+        if not authorized or not hash_ok:
+            raise PublicationError("EXECUTION_AUTHORIZATION_INVALID")
     if (now >= _parse_instant(plan["expires_at"]) or now < _parse_instant(plan["due_at"])
             or work["status"] in ("CANCELLED", "FAILED") or writing and work["status"] == "COMPLETED"):
         raise PublicationError("SCHEDULE_INACTIVE")

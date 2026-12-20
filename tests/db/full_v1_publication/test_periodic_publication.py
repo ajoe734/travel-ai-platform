@@ -8,6 +8,7 @@ from connectors.mocks.account import MockAccount
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from connectors.types import Failed, Pending, SideEffectDisposition, Succeeded, SupportLevel
 from db.repository import execution_repository as tasks, full_v1, publication_repository as repo
+from db.repository.outbox_inbox_repository import list_outbox_events
 from services.insights import InsightService
 from services.publication.service import PublicationError, PublicationService
 from services.publication.schedule import control, follow_order_change, prepare, register, report_manual
@@ -82,6 +83,9 @@ def test_periodic_work(stores, case):
             PublicationService(ctx).record_connector_result(conn, tenant_id=tenant, publication_id=pid,
                 expected_revision=1, result=channel.read_channel(tenant, "OTA", source, when), now=when)
         assert follow_order_change(ctx, tid, store["order"], "ref")["purpose"] == "order_terms"
+        follow_order_change(ctx, tid, store["order"], "ref")
+        notice, = list_outbox_events(conn, tenant_id=tenant, aggregate_type="publication_schedule", aggregate_id=tid)
+        assert notice["event_type"] == "publication.order_change" and notice["payload"]["work_sequence"] > 0
         with pytest.raises(PermissionError):
             follow_order_change(ctx, tid, other["order"], "ref")
         control(ctx, tid, "PAUSED")
@@ -122,6 +126,12 @@ def test_periodic_work(stores, case):
     if case == "check":
         assert first["state"] == "MATCH" and not channel.calls
         return
+    if case in ("timeout", "retry"):
+        assert first["submitted_version"] == 2
+        with session.command(scope) as ctx:
+            notices = list_outbox_events(ctx.conn, tenant_id=tenant, aggregate_type="publication_schedule",
+                                         aggregate_id=tid)
+            assert [n["event_type"] for n in notices] == ["publication.order_change", "publication.exception"]
     if case == "timeout":
         assert first["status"] == "UNKNOWN" and len(channel.calls) == 1
         return
