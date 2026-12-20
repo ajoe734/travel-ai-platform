@@ -111,6 +111,31 @@ def check_itinerary(client, x, currency):
     require(set(confirmations) == expected_confirmations, "供應確認證據不符")
 
 
+def check_billing(client, x, currency):
+    """核對離線種子的契約版本與已入帳業務費，並以實際時間判斷有效性。"""
+    store = UUID(x["store"])
+    scale = "iso4217-" + currency
+    contracts = client.execute("""SELECT tenant_id, id::text, contract_id, version, terms,
+                                        terms_hash, currency, currency_scale_ref
+                                 FROM billing_contract_version ORDER BY id""").fetchall()
+    require(contracts == [
+        (store, x["contract"], "fixture", 1, {}, "c" * 64, currency, scale)
+    ], "計費契約不符")
+    fees = client.execute("""SELECT f.tenant_id, f.id::text, f.contract_version_id::text,
+                                  f.operation, f.business_key, f.request_hash, f.usage_kind,
+                                  f.usage_quantity, f.unit, f.amount_minor_units, f.currency,
+                                  f.currency_scale_ref, f.evidence,
+                                  c.effective_at <= f.occurred_at
+                           FROM business_fee_charge f
+                           JOIN billing_contract_version c
+                             ON c.tenant_id=f.tenant_id AND c.id=f.contract_version_id
+                           ORDER BY f.id""").fetchall()
+    require(fees == [
+        (store, x["fee"], x["contract"], "ENTERPRISE_USAGE_FEE", "fee:1", "d" * 64,
+         "MESSAGE", 1, "message", 3, currency, scale, {"ref": "fixture-1"}, True)
+    ], "計費費用不符")
+
+
 def bootstrap(admin, app):
     import psycopg
     from psycopg.conninfo import make_conninfo
@@ -173,6 +198,7 @@ def bootstrap(admin, app):
                             and full_v1.current_source(client, other["version"], "QUOTE") is None,
                             "跨店資料可見")
                     check_itinerary(client, x, currency)
+                    check_billing(client, x, currency)
         counts = conn.execute("""SELECT (SELECT count(*) FROM tenant), (SELECT count(*) FROM work),
                                  (SELECT count(*) FROM source_version)""").fetchone()
         require(counts == (2, 2, 2), "資料筆數不符")

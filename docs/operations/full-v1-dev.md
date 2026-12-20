@@ -100,6 +100,26 @@ PG 專項沿用 CI 的 ENG02_ADMIN_DATABASE_URL，僅供本機可拋棄叢集的
 
 合併後由 FV1-INTEGRATE 從上述入口接回完整旅程，正式應用、供應商及真實交易未在此驗證。
 
+### FV1-INTEGRATE-DEV-9 逐店核對計費契約與業務費
+
+從包含 `74944f5ce20bcb02fbbc9cd9f82a0f322eb1e561` 的 dev 接續。`bootstrap` 仍在每店原有的
+`store_transaction` 內讀取，新增 `check_billing` 直接核對 `seed.ids` 的固定契約版本與業務費，
+不經由旁路或雙讀。北店固定為 TWD、南店固定為 JPY；兩店各有一版 `fixture`／版本 `1` 的契約，
+及一筆 `ENTERPRISE_USAGE_FEE`：業務鍵 `fee:1`、`MESSAGE` 1 `message`、金額 3、固定請求雜湊與
+`{"ref":"fixture-1"}` 證據。費用的契約版本、幣別與尺度都必須相符，並以資料庫保存的
+`effective_at <= occurred_at` 核對實際有效性；不以目前時間或模型推定費率。
+
+`tests/db/full_v1_integration/test_bootstrap_billing_integrity.py` 以既有 `launch` 執行正式入口。
+測試在已合法初始化的單店新增另一份完整的異幣別契約與費用，未更新、刪除或停用 0013 的不可變
+觸發器；舊入口未檢查計費資料而退出 0，修正版須顯示「計費契約不符」並退出 1。失敗前後會逐表比對
+`billing_contract_version`、`business_fee_charge` 的完整列及 `xmin`，確認入口不補寫或修復。正常
+初始化及兩次重啟則固定為三次退出 0、只首次 seeded、兩表各兩列與版本完全一致，持續維持
+`offline` 和 `application_ready=false`。既有 Case、Work、報價、訂單與跨店 RLS 檢查仍由同一入口回歸。
+
+本機只執行靜態／不需 PostgreSQL 的檢查；隔離 PostgreSQL 16 的實跑、同 SHA CI 與 Antigravity
+獨審結果須記入本卡 handoff。合併後由母卡 FV1-INTEGRATE 從此 `bootstrap` 接回正式應用與外部驗收；
+本卡不進行真實計費或對外呼叫。
+
 ### FV1-INTEGRATE-DEV-8 逐店核對固定案件內容
 
 從包含 `f0d9da1` 的 dev `ef60cf9` 接續。每次啟動時，`scripts/run_full_v1.py` 的 `bootstrap` 在各店原有的 `store_transaction` 內以 `case_repository.get_case` 讀取案件。據點與案件識別須符合 `seed.ids`，類型與需求版本須符合 `seed.baseline` 的 `BOOKING` 與 `1`，狀態須為 `create_case` 寫入的 `OPEN`。缺件或內容不符時顯示「案件內容不符」並退出 1，不補種。請保留原庫供查核，另用新叢集初始化。這些固定值只適用於隔離種子。
