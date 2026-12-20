@@ -4,7 +4,7 @@ from datetime import datetime
 
 from jsonschema import Draft202012Validator, FormatChecker, RefResolver
 
-from .validation import HERE, SCHEMA, STORE, _check_scope, _check_timestamp
+from .validation import HERE, SCHEMA, STORE, _check_scope, _check_timestamp, validate
 
 SCOPE = json.loads((HERE / "thread-scope.schema.json").read_text())
 REGISTRY = {**STORE, SCHEMA["$id"]: SCHEMA, SCOPE["$id"]: SCOPE}
@@ -54,7 +54,8 @@ def check_lease(lease, *, tenant_id, now, previous=None):
         _validate("OwnerLease", previous, tenant_id)
         if previous["thread"] != lease["thread"] or previous["owner_epoch"] >= lease["owner_epoch"]:
             raise ValueError("owner_epoch")
-        if previous["state"] == "HUMAN_ACTIVE" and state == "AI_ACTIVE":
+        if previous["state"] == "HUMAN_ACTIVE" and state not in (
+                "HUMAN_ACTIVE", "AI_RESUME_PENDING", "SUSPENDED", "CLOSED"):
             raise ValueError("resume pending")
 
 
@@ -95,13 +96,13 @@ def check_proposal(proposed, *, current, context, lease, link, tenant_id, enviro
 
 def check_tool_result(result, *, accepted, operation, tenant_id, environment):
     """比對已受理的提案和正式執行紀錄，查核舊收據不重新取得回覆權。"""
-    from .validation import validate
 
     _validate("ToolResult", result, tenant_id)
     _validate("Proposal", accepted, tenant_id)
     validate(operation, tenant_id=tenant_id, environment=environment)
     binding = result["binding"]
     if (binding["environment"] != environment or "ownership" not in operation
+            or operation["operation"] != "book"
             or accepted["output"] != {"tool": "booking.propose"}
             or any(result[k] != accepted[k] for k in ("proposal", "proposal_revision", "binding", "request_hash"))
             or any(result[k] != operation[k] for k in ("task", "operation", "business_key", "request_hash"))

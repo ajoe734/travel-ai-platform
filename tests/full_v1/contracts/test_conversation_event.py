@@ -231,3 +231,19 @@ class EventUpgradeTest(unittest.TestCase):
             del record["events"][-1][key]
             with self.assertRaises(ValidationError):
                 validate(record, **SCOPE)
+
+    def test_citation_reference_is_scoped_and_versioned(self):
+        record = thread()
+        source = dict(BASE, source=ref(80), account=ref(21), scope=ref(81), external_ref="hotel-1",
+                      source_revision="v1", observed_at=NOW, purpose="POLICY", usage="ACTIVE")
+        link = dict(BASE, schema_version="1.1", source=source, evidence_ref=ref(88),
+                    payload_hash="c"*64, visibility="traveler_visible")
+        event = record["events"][0]
+        event["evidence_links"] = [link]
+        with self.assertRaises(ValidationError):
+            validate(record, **SCOPE)
+        record["schema_version"] = event["schema_version"] = "1.1"
+        self.assertEqual(validate(record, **SCOPE)["events"][0]["evidence_links"], [link])
+        link["evidence_ref"]["tenant_id"] = uid(7)
+        with self.assertRaisesRegex(ValueError, "tenant_id"):
+            validate(record, **SCOPE)

@@ -301,7 +301,10 @@
       ],
       "properties": {
         "schema_version": {
-          "const": "1.0"
+          "enum": [
+            "1.0",
+            "1.1"
+          ]
         },
         "tenant_id": {
           "$ref": "#/$defs/TenantId"
@@ -320,6 +323,26 @@
             "internal",
             "restricted"
           ]
+        },
+        "evidence_ref": {
+          "$ref": "#/$defs/TenantScopedRef"
+        }
+      },
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": "1.1"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "evidence_ref"
+        ]
+      },
+      "else": {
+        "properties": {
+          "evidence_ref": false
         }
       }
     },
@@ -636,7 +659,16 @@
             "properties": {
               "owner_epoch": false,
               "proposal": false,
-              "proposal_revision": false
+              "proposal_revision": false,
+              "evidence_links": {
+                "items": {
+                  "properties": {
+                    "schema_version": {
+                      "const": "1.0"
+                    }
+                  }
+                }
+              }
             }
           },
           "else": {

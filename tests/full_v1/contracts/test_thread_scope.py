@@ -101,6 +101,8 @@ class ScopeTest(unittest.TestCase):
         args = dict(accepted=PROPOSAL, operation=op, tenant_id=TENANT, environment="MOCK")
         for status in ("ACCEPTED", "UNKNOWN", "PENDING"):
             check_tool_result(dict(result, status=status), **args)
+        with self.assertRaises(ValueError):
+            check_tool_result(dict(result, operation="refund"), **dict(args, operation=dict(op, operation="refund")))
         for change in (dict(business_key="booking:create:46"), dict(task=ref(46)), dict(proposal_revision=1)):
             with self.assertRaises(ValueError):
                 check_tool_result(dict(result, **change), **args)
