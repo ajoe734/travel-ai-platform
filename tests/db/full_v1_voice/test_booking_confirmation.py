@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 
 from connectors.mocks.experience_reservation import ExperienceReservationMock
-from db.repository import approval_repository, db, voice_repository
+from db.repository import approval_repository, case_repository, db, voice_repository
 from scripts.full_v1_recovery import SyntheticBookingAuthority, synthetic_booking_expiry
 from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository
@@ -25,8 +25,7 @@ from tests.full_v1.booking.test_quote_availability import NOW, account, catalog_
 @pytest.mark.parametrize("correction", [True, False])
 def test_phone_to_customer_consent(conn, tenant_a, call, app_database_url, correction):
     _, scope, case = call
-    connector = ExperienceReservationMock({SESSION_ID: 10})
-    connector.account = account(tenant_a)
+    connector = ExperienceReservationMock({SESSION_ID: 10}, account=account(tenant_a))
     terms = dict(shared=[], service_date="2027-01-10", timezone="Asia/Taipei")
     catalog = catalog_for(tenant_a, connector, SESSION_ID, terms=terms)
     customer = dict(actor_kind="CUSTOMER", actor_id=str(uuid4()))
@@ -88,7 +87,9 @@ def test_phone_to_customer_consent(conn, tenant_a, call, app_database_url, corre
             approved_at=NOW, now=NOW,
         )
         if correction:
-            voice.interrupt_for_correction(conn, **scope, expected_demand_revision=1)
+            # 其他入口先改了原案，即使通話尚未收到中斷，原 CONFIRMED 也不得派送。
+            assert case_repository.revise_demand(conn, tenant_id=tenant_a, case_id=case["id"]) == 2
+            assert voice_repository.latest_turn(conn, **scope)["status"] == "CONFIRMED"
             assert authority.confirmation(tenant_a, turn) is None
     dispatch = dict(tenant_id=tenant_a, task_id=approved["task"]["id"], holder="voice", now=NOW)
     if correction:
