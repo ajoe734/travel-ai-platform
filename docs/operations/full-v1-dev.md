@@ -1,5 +1,43 @@
 # Full V1 隔離開發資料入口
 
+## FV1-INTEGRATE 操作方式
+
+本版以 dev `6d94a60` 為基線。請在允許啟動服務的開發機依下方「一次性準備」建立全新叢集，再執行以下命令。初始資料檢查仍沿用 DEV-2 的嚴格條件，只能在第一次操作之前重跑。既有 DEV-2 空間沒有本版新增的據點、來源、啟用設定，請另建隔離環境，保留原資料。
+
+```bash
+python scripts/run_full_v1.py || exit 1
+unset FV1_DEV_ADMIN_PASSWORD
+export FV1_DEV_STORE=north
+python scripts/run_full_v1.py tick || exit 1
+python scripts/run_full_v1.py serve &
+server_pid=$!
+trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+while kill -0 "$server_pid" 2>/dev/null; do
+  python scripts/run_full_v1.py tick || exit 1
+  sleep 5
+done
+wait "$server_pid"
+```
+
+啟動記錄會列出據點和初始 `work_id`。重啟從 `tick` 開始，沿用同一組 `FV1_DEV_DB`、`FV1_DEV_PORT`、`FV1_DEV_APP_PASSWORD` 與 `FV1_DEV_STORE`。切至 south 時先停止原程序，再用 south 啟動兩者。每店只啟動一個輪詢程序。前端透過同一個 WSGI 使用 `clients/full_v1/application.mjs` 與 `Interaction`，不需要啟動原型。使用者端負責提供已綁定登入的 fetchSession。
+
+另開終端機檢查回環入口。只在這個可拋棄環境使用合成登入。以下命令會列出工作，再以啟動時的識別試詢兩人組合。
+
+```bash
+base=http://127.0.0.1:8080/v1
+auth='Authorization: Bearer dev-merchant'
+curl -fsS -H "$auth" "$base/works"
+read -rp '初始 work_id ' work
+curl -fsS -H "$auth" "$base/journeys/$work/trace"
+curl -fsS -H "$auth" -H 'Content-Type: application/json'   -d '{"requirements":"agency","party_size":2}' "$base/journeys/$work/inquire"
+```
+
+依 [應用契約](../../specs/full_v1/application/README.md) 切換合成登入。三人詢價應顯示無位。初始工作有三段確認、一段待處理，新增工作的完成不會使它自動完成。各測試報價使用獨立合成庫存。合成成交、收款、送達與退回只在此庫記錄。沒有真實供應商、公開監聽或 Google 視覺介面。排程器中斷後由資料庫找回待處理項目，外部結果未知時查詢原鍵。請從 `support` 查閱仍待核對的責任，勿以新鍵重送。啟動或檢查失敗須停下查明錯誤，勿放寬角色或清空既有資料。
+
+## 初始資料基線與歷史紀錄
+
+以下 DEV-2 的「入口」限指不帶參數的初始化命令。歷史驗收數量不代表 FV1-INTEGRATE 複驗。
+
 FV1-INTEGRATE-DEV-2 以 dev 的 FV1-DATA（38114afe）和 J-09 斷言（c9194420）為基線。入口只初始化及檢查 PostgreSQL，執行一次即退出。現有靜態原型和記憶體工作台不參與。沒有啟動正式應用、耐久工作處理器或供應商。
 
 ## 一次性準備

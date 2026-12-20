@@ -1,10 +1,34 @@
 # FV1-APP 應用入口契約 v1
 
-`services.application.Application` 是唯一 HTTP／WSGI 邊界。它只組裝既有
-`WorkbenchService` 與旅客投影，不重寫 Work、批准、執行、渠道或通知狀態。
+`services.application.Application` 是唯一 HTTP／WSGI 邊界。它組裝既有
+`WorkbenchService`、案件領域服務與旅客投影，不重寫 Work、批准、執行、渠道或通知狀態。
 本版採 Python 標準庫 WSGI，避免在尚未完成 OSS 採用核對前另引入 web framework。
 正式部署由現有 ASGI／WSGI host 掛載；`python -m services.application` 只提供合成
-帳號與 PostgreSQL repository 的開發演練；它要求 `DATABASE_URL`，不能作為 production server。
+帳號與 PostgreSQL repository 的開發演練，委派至同一個離線 serve。啟動方式見
+[隔離操作文件](../../../docs/operations/full-v1-dev.md)。禁止使用共用 DATABASE_URL 或公開部署。
+
+## FV1-INTEGRATE 增補契約（基線 6d94a60）
+
+在隔離設定中，商家使用 dev-merchant、已連結旅客使用 dev-traveler、受限合作方使用 dev-partner。
+以 Bearer header 辨認。據點來自程序設定。命令使用 JSON，會寫入的案件及確認操作須附
+`Idempotency-Key`，重試沿用原鍵、內容與 nonce。同鍵異內容拒絕。下表路徑均以 `/v1` 起始。
+
+| 方法與相對路徑 | 輸入及結果 |
+|---|---|
+| GET journeys/{work}/trace | 商家查看工作事件、決策、任務、嘗試、分項、通知、證據與費用。對話、語音、訂單、付款、退款、結算、客訴與改善按同店同案關聯。completed 僅表示指定工作，未確認分段或必要通知未送達時為 false。 |
+| POST journeys/{初始工作}/inquire、book | requirements 為 lodging、transport、experience、ticket、travel_service 或 agency，party_size 為整數。詢價回 QUOTED 或 UNAVAILABLE。book 建立新工作，單項回 WAITING_DECISION，組合先回 RUNNING，待 tick 產生報價。 |
+| POST bookings/{新工作}/challenge | 空物件。旅客先讀取報價。單項在旅客同意後才由商家另取決策。 |
+| POST bookings/{新工作}/confirm、approve | 送回 challenge 的 id、revision、payload_hash 和 option。旅客 confirm 選 accept，商家 approve 選 approve。nonce 只放 X-Approval-Nonce。組合僅有旅客對整版同意，按分項核實合成供應，沒有商家批准捷徑。 |
+| POST journeys/{初始工作}/text、call、end、complain | 依序使用 message、空物件、session_id、以及 message 加 category 和 expectation。文字與語音是合成來訊。接管與交還沿用 workbench 工作命令。 |
+| POST journeys/{初始工作}/refund | 商家提供 order_id 與 payment_id，僅合成原單在報價有效期內可試算全退。回 preview_id、amount、currency 及 WAITING_CONSENT。 |
+| POST refunds/{preview_id}/challenge、confirm | 僅旅客。取空物件挑戰後按上述 confirm 格式核對。ACCEPTED 只表示收到同意。售後服務另核對餘額、政策及原收款。成功退款、結算沖回、通知及客訴各有狀態。 |
+| GET metrics、support、onboarding | 據點四軸指標、復原責任與啟用進度。onboarding 可帶 channel。服務改版經原工作台送審，tick 連結草稿版本至改善提案，未觀察時不得宣稱成效。 |
+
+無視覺控制器以初始工作開啟 quote、conversation、voice、aftercare 群組。以新工作開啟
+traveler 或 decision，旅客確認退款改用 preview_id 及 `query.purpose=refund`。
+package、plan、outcomes 可查案件與結果。RECEIVED 僅代表 API 受理，重新讀取工作取得查核狀態。
+合成單項確認通知是額外通知，必要通知仍依 completion contract 判定。旅行社組合詢價完成僅代表
+逐段供應已核實，不代表已付款、已出團或整案結案。
 
 ## 信任邊界
 
@@ -14,7 +38,7 @@
   `400 UNTRUSTED_CONTEXT_CLAIM` 拒絕；URL、query、模型工具參數也不會改變 context。
 - 合作模型走 `/v1/partner/workbench/query`，仍須是 `subject_kind=PARTNER` 且有
   `partner:workbench:read` 及 `workbench:read`；它不取得較高角色或跨店能力。
-- 旅客只走 `/v1/traveler/works/{id}` 的呼叫端已驗證投影。入口白名單只輸出
+- 旅客查詢工作走 `/v1/traveler/works/{id}` 的呼叫端已驗證投影。入口白名單只輸出
   `status`、`customer_message`、`order_ref`、`next_step`、`updated_at`，因此商家內部
   證據、成本、備註與執行嘗試不會因投影實作者疏忽而送出。
 
