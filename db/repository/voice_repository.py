@@ -61,6 +61,12 @@ def apply_session_command(conn: psycopg.Connection, *, tenant_id: str, session_i
     current = locked[0]["status"]
     if current not in sources:
         raise RuntimeError(f"invalid voice session transition {current}->{target}")
+    if command == "start" and conn.execute(
+        """SELECT 1 FROM voice_session WHERE tenant_id=%s AND case_id=%s
+           AND case_owner_revision=%s AND status='DISCONNECTED' LIMIT 1""",
+        (tenant_id, locked[1]["id"], locked[1]["owner_revision"]),
+    ).fetchone():
+        raise RuntimeError("redial requires verified resume of the disconnected session")
     row = conn.execute(
         f"""UPDATE voice_session SET status=%s WHERE tenant_id=%s AND id=%s AND status=%s
             RETURNING {', '.join(_SESSION)}""",
@@ -481,10 +487,12 @@ def media_events(conn: psycopg.Connection, *, tenant_id: str, case_id: str,
 def case_actions(conn: psycopg.Connection, *, tenant_id: str, case_id: str) -> list[dict[str, Any]]:
     """只查原案的正式任務，不將通話重連視同再次派送。"""
     rows = conn.execute(
-        """SELECT t.work_id,t.id,t.operation,t.status,t.revision,t.business_key
+        """SELECT t.work_id,t.id,t.operation,t.status,t.revision,t.business_key,
+                  EXISTS (SELECT 1 FROM execution_attempt a
+                           WHERE a.tenant_id=t.tenant_id AND a.task_id=t.id AND a.attempt_kind='DISPATCH')
              FROM work w JOIN execution_task t ON (t.tenant_id,t.work_id)=(w.tenant_id,w.id)
             WHERE w.tenant_id=%s AND w.case_id=%s AND t.kind='ACTION'
             ORDER BY t.id""", (tenant_id, case_id),
     ).fetchall()
-    return [row_as_dict(("work_id", "task_id", "operation", "status", "revision", "business_key"), row)
+    return [row_as_dict(("work_id", "task_id", "operation", "status", "revision", "business_key", "dispatched"), row)
             for row in rows]

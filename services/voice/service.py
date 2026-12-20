@@ -98,7 +98,7 @@ class VoiceService:
     def record_turn(self, conn: Any, *, tenant_id: str, session_id: str, status: str,
                     expected_demand_revision: int, expected_owner_revision: int,
                     transcript_ref: str | None = None, confirmed_fields: dict[str, Any] | None = None,
-                    quote_id: str | None = None) -> str:
+                    quote_id: str | None = None, confirmation_ref: str | None = None) -> str:
         """回傳回合 ID。即使成功記錄覆誦，也須另查同意證據。"""
         if type(expected_demand_revision) is not int or type(expected_owner_revision) is not int:
             raise VoiceStateConflict("invalid voice revision")
@@ -117,17 +117,21 @@ class VoiceService:
             raise VoiceStateConflict("AI no longer owns this case")
         turn_id = _id()
         evidence = None
-        if quote_id and status == "CONFIRMED" and transcript_ref and self._verifier:
+        response_ref = confirmation_ref or transcript_ref
+        if quote_id and status == "CONFIRMED" and response_ref and self._verifier:
             prior = voice_repository.latest_turn(conn, tenant_id=tenant_id, session_id=session_id)
             turn = dict(tenant_id=tenant_id, session_id=session_id, id=turn_id,
                         turn_no=prior["turn_no"] + 1 if prior else 1, status=status,
-                        demand_revision=expected_demand_revision, transcript_ref=transcript_ref,
+                        demand_revision=expected_demand_revision, transcript_ref=response_ref,
                         confirmed_fields=confirmed_fields)
             evidence = self._verify(conn, session, case, turn, quote_id)
         # 可信證詞只保留驗證事件識別。一般辨識參照必須另有保存授權。
-        if not policy.retain_transcript and (self._media_policy is not None or not evidence):
+        if not policy.retain_transcript:
             transcript_ref = None
-            evidence = None
+            if self._media_policy is not None and not confirmation_ref:
+                evidence = None
+        if evidence and (confirmation_ref or not policy.retain_transcript):
+            evidence["utterance_ref"] = evidence.pop("transcript_ref")
         voice_repository.append_turn(
             conn, tenant_id=tenant_id, turn_id=turn_id, session_id=session_id,
             demand_revision=expected_demand_revision, status=status, transcript_ref=transcript_ref,
@@ -156,9 +160,13 @@ class VoiceService:
             return None
         if self._media_policy is not None:
             policy = policy_for(self._media_policy, tenant_id, case_id)
-            if not policy.live or not policy.retain_transcript:
+            if not policy.live:
                 return None
-        if any(a["status"] in {"EXECUTING", "WAITING", "UNKNOWN", "VERIFYING"}
+        # 訂位執行層先取得 EXECUTING 租約才重驗同意。只有同筆、未送出的首次派送可通過。
+        if any(a["status"] in {"WAITING", "UNKNOWN", "VERIFYING"} or (
+                   a["status"] == "EXECUTING" and (
+                       a["dispatched"] or a["operation"] != "booking.create"
+                       or a["business_key"] != f"booking.create:{current_quote_id}"))
                for a in voice_repository.case_actions(conn, tenant_id=tenant_id, case_id=case_id)):
             return None
         turn = voice_repository.latest_turn(conn, tenant_id=tenant_id, session_id=session_id)
@@ -167,7 +175,13 @@ class VoiceService:
         stored = turn["confirmed_fields"].pop("consent", None)
         if not isinstance(stored, dict) or stored.get("quote_id") != current_quote_id:
             return None
+        if "utterance_ref" in stored:
+            turn["transcript_ref"] = stored["utterance_ref"]
+        elif self._media_policy is not None and not policy.retain_transcript:
+            return None
         evidence = self._verify(conn, session, case, turn, current_quote_id)
+        if evidence and "utterance_ref" in stored:
+            evidence["utterance_ref"] = evidence.pop("transcript_ref")
         return evidence if evidence == stored else None
 
     def interrupt_for_correction(self, conn: Any, *, tenant_id: str, session_id: str,

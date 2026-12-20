@@ -34,6 +34,6 @@ def booking_confirmation(conn: Any, voice: Any, *, tenant_id: str, session_id: s
         tenant_id=tenant_id, case_id=ref(tenant_id, proof["case_id"]), subject=payload["subject"],
         target_type=payload["target_type"], target_id=proof["quote_id"], target_revision=proof["quote_revision"],
         target_hash=digest, readback_hash=digest, purpose=payload["purpose"], method="VOICE_CONFIRMATION",
-        confirmation_nonce_id=evidence_ref, evidence_ref=evidence_ref, utterance_ref=proof["transcript_ref"],
+        confirmation_nonce_id=evidence_ref, evidence_ref=evidence_ref, utterance_ref=proof.get("utterance_ref") or proof["transcript_ref"],
         issued_at=proof["issued_at"], expires_at=proof["expires_at"], response=proof["response"],
     )

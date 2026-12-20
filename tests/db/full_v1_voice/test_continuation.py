@@ -53,3 +53,15 @@ def test_independent_media(conn, tenant_a, case_factory, retain):
             voice.create_session(conn, **dict(params, provider_session_ref=str(uuid4())))
         with pytest.raises(VoiceStateConflict):
             voice.set_playback_status(conn, tenant_id=tenant_a, playback_id=pid, status="PLAYING")
+
+
+def test_redial_cannot_skip_challenge(conn, tenant_a, call):
+    voice, scope, case = call
+    with db.tenant_transaction(conn, tenant_a):
+        resume = disconnect(voice, conn, scope)
+        fresh = voice.create_session(conn, tenant_id=tenant_a, case_id=case["id"], transport="WEBRTC",
+                                     provider_session_ref=str(uuid4()), recording_policy={},
+                                     recording_notice_given=False)
+        with pytest.raises(VoiceStateConflict, match="verified resume"):
+            voice.start_session(conn, tenant_id=tenant_a, session_id=fresh["id"])
+        assert voice.resume_session(conn, **resume)["status"] == "ACTIVE"

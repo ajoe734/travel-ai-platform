@@ -1,23 +1,29 @@
 """使用正式報價、決策與 CustomerConsent，只有來源讀值與口語證詞為合成。"""
+from copy import copy
 from dataclasses import replace
+
+import pytest
 from datetime import datetime, timezone
 from uuid import uuid4
 
 from connectors.mocks.experience_reservation import ExperienceReservationMock
-from db.repository import approval_repository, db
-from scripts.full_v1_recovery import synthetic_booking_expiry
+from db.repository import approval_repository, db, voice_repository
+from scripts.full_v1_recovery import SyntheticBookingAuthority, synthetic_booking_expiry
+from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository
 from services.authorization.service import AuthorizationService
 from services.fulfillment.service import FulfillmentService
 from services.voice.booking import booking_confirmation
 from services.voice.consent import BookingAttestation, quote_target
+from services.voice.media import MediaPolicy
 from services.voice.service import VoiceService
 from tests.db.full_v1_voice.test_voice_event_ordering import call
 from tests.db.test_fulfillment_workflow import SESSION_ID
 from tests.full_v1.booking.test_quote_availability import NOW, account, catalog_for
 
 
-def test_phone_to_customer_consent(conn, tenant_a, call):
+@pytest.mark.parametrize("correction", [True, False])
+def test_phone_to_customer_consent(conn, tenant_a, call, app_database_url, correction):
     _, scope, case = call
     connector = ExperienceReservationMock({SESSION_ID: 10})
     connector.account = account(tenant_a)
@@ -37,20 +43,35 @@ def test_phone_to_customer_consent(conn, tenant_a, call):
             tenant_a, case["id"], scope["session_id"], 1, 1, 0, quote_target(quote), "read", "answer",
             "EXPLICIT_ACCEPT", 1, quote["expires_at"], decision_id, digest, datetime.now(timezone.utc),
         )
-        voice = VoiceService(consent_verifier=lambda *_: proof)
+        voice = VoiceService(consent_verifier=lambda *_: proof,
+                             media_policy_lookup=lambda *_: MediaPolicy(live=True))
         turn = voice.record_turn(
             conn, **scope, status="CONFIRMED", expected_owner_revision=0, expected_demand_revision=1,
-            quote_id=quote["id"], transcript_ref="answer",
+            quote_id=quote["id"], confirmation_ref="answer", transcript_ref="private://discard",
             confirmed_fields=dict(service_date=terms["service_date"], timezone=terms["timezone"],
                                   party_size=2, amount_minor_units=200000, currency="TWD"),
         )
 
-    class Authority:
+        saved = voice_repository.latest_turn(conn, **scope)
+        assert saved["transcript_ref"] is None and "private://discard" not in repr(saved)
+
+    class Authority(SyntheticBookingAuthority):
+        connection = conn
+
         def confirmation(self, tenant, evidence_ref):
-            return booking_confirmation(conn, voice, tenant_id=tenant, session_id=scope["session_id"],
+            return booking_confirmation(self.connection, voice, tenant_id=tenant, session_id=scope["session_id"],
                                         decision_id=decision_id, evidence_ref=evidence_ref)
 
-    authority = Authority()
+    with db.tenant_transaction(conn, tenant_a):
+        authority = Authority(conn, tenant_a, result, turn)
+
+    def factory(connection, tenant):
+        bound = copy(authority)
+        bound.connection = connection
+        return bound
+
+    fulfillment = FulfillmentService(connector, catalog=catalog, authority_factory=factory,
+                                     worker_connection_factory=lambda: db.connect(app_database_url))
     auth = AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=tenant_a, authority=authority))
     consent = auth.record_customer_consent(tenant_id=tenant_a, evidence_ref=turn)
     assert consent["target_hash"] == digest and consent["subject"] == customer
@@ -60,5 +81,20 @@ def test_phone_to_customer_consent(conn, tenant_a, call):
         assert authority.confirmation(tenant_a, turn) is None
         proof = replace(proof, readback_hash=digest)
         assert authority.confirmation(tenant_a, turn)["method"] == "VOICE_CONFIRMATION"
-        voice.interrupt_for_correction(conn, **scope, expected_demand_revision=1)
-        assert authority.confirmation(tenant_a, turn) is None
+        approved = fulfillment.approve_consent(
+            conn, tenant_id=tenant_a, work_id=result["work"]["id"], decision_id=decision_id,
+            expected_revision=1, selected_option_id="approve", approved_by=customer, verified_actor_ref=turn,
+            scope_manifest=[{"item_id": "booking", "operation": "booking.create"}],
+            approved_at=NOW, now=NOW,
+        )
+        if correction:
+            voice.interrupt_for_correction(conn, **scope, expected_demand_revision=1)
+            assert authority.confirmation(tenant_a, turn) is None
+    dispatch = dict(tenant_id=tenant_a, task_id=approved["task"]["id"], holder="voice", now=NOW)
+    if correction:
+        with pytest.raises(AuthorizationError):
+            fulfillment.dispatch_booking(conn, **dispatch)
+        assert connector.query_availability(SESSION_ID)["booked"] == 0
+    else:
+        assert fulfillment.dispatch_booking(conn, **dispatch)["outcome"] == "SUCCEEDED"
+        assert connector.query_availability(SESSION_ID)["booked"] == 2
