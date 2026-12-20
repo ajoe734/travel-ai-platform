@@ -144,7 +144,7 @@ def _validate(row):
         raise ValueError("invalid case resolution")
 
 
-def _unique_rows(sources, start, end):
+def _unique_rows(sources, start=None, end=None):
     unique = {}
     local_ids = {}
     for source in sources:
@@ -154,7 +154,10 @@ def _unique_rows(sources, start, end):
             if not isinstance(row, {"order": Order, "work": Work, "case": Case}[source.kind]):
                 raise ValueError("source kind mismatch")
             instant = parse_timestamp(row.at)
-            if not start <= instant < end:
+            if start is not None and end is None:
+                raise ValueError("expected an upper period bound")
+            if ((start is not None and instant < start)
+                    or (end is not None and instant >= end)):
                 continue
             _validate(row)
             key = (row.id,)
@@ -301,9 +304,13 @@ def _measures(kind, rows):
             # A payment allocation is not another order.  Keep the order
             # denominator stable for same-day split captures and across-period
             # totals, while each allocation still contributes its own amount.
-            count = len({(order.verified_order_id or order.id) if order.allocation_id is not None
-                         else ("unallocated-row", index)
-                         for index, order in enumerate(orders)})
+            # Payment allocations carry amounts independently but remain one
+            # order for order-level coverage.  An external row with no
+            # verified link cannot be collapsed with another such row.
+            order_keys = [(("verified", order.verified_order_id)
+                           if order.verified_order_id else ("unlinked-row", index))
+                          for index, order in enumerate(orders)]
+            count = len(set(order_keys))
             links = {"unlinked_orders": sum(o.verified_order_id is None for o in orders)}
             gross = sum(o.revenue for o in orders)
             refunds = sum(o.refund for o in orders)
@@ -329,12 +336,21 @@ def _measures(kind, rows):
                 estimates.update(order.estimated_costs)
                 if not order.costs and not order.missing_costs and not order.estimated_costs:
                     missing["unspecified"] += 1
+            # Coverage is an order-level claim, not a count of payments.  A
+            # split payment order is covered only when every included slice
+            # has final actual costs; known slices still contribute to the
+            # displayed known-cost contribution while incomplete ones keep
+            # the result partial.
+            order_costs = defaultdict(list)
+            for key, order in zip(order_keys, orders):
+                order_costs[key].append(order)
             covered = sum(
-                bool(o.costs)
-                and None not in o.costs.values()
-                and not o.missing_costs
-                and not o.estimated_costs
-                for o in orders
+                all(bool(order.costs)
+                    and None not in order.costs.values()
+                    and not order.missing_costs
+                    and not order.estimated_costs
+                    for order in slices)
+                for slices in order_costs.values()
             )
             yield ("Profit", "known_cost_contribution", "orders", count, covered,
                    {"value": revenue - sum(known) if revenue is not None and known else None,
@@ -415,7 +431,11 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
         date_basis = next(iter(explicit_date_bases), kind)
         cutoffs = by_zone[zone]
         if kind == "order":
-            orders = _unique_rows(group, cutoffs[0], cutoffs[-1])
+            # Reconcile the complete source snapshots before applying the
+            # requested observation window.  Otherwise an aggregate PMS
+            # replica can look like an independent order when its formal
+            # payment allocations happen to fall outside a narrow query.
+            orders = _unique_rows(group, end=cutoffs[-1])
         for results, lower, upper in zip(periods, cutoffs, cutoffs[1:]):
             if kind == "order":
                 rows = [o for o in orders if lower <= parse_timestamp(o.at) < upper]

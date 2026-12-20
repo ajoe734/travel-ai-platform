@@ -10,7 +10,7 @@ from services.insights.sources import (
     summarize_customer_breakdown,
     summarize_operations_breakdown,
 )
-from services.insights.improvement_metrics import Source, calculate_observations, calculate_periods
+from services.insights.improvement_metrics import Order, Source, calculate_observations, calculate_periods
 from datetime import date
 
 
@@ -397,6 +397,79 @@ def test_payment_allocations_reconcile_whole_order_and_subset_pms_snapshots():
     )
     assert [next(item for item in period if item["metric_key"] == "refund_adjusted_revenue")
             ["numerator"]["value"] for period in periods] == [40, 60]
+
+
+def test_payment_reconciliation_precedes_window_and_profit_coverage_is_per_order():
+    """A narrow window cannot turn a whole-order replica into a sale."""
+    p1 = Order(id="p1", at="2026-01-01T10:00:00Z", currency="TWD",
+               currency_scale_ref="twd-v1", revenue=40, refund=0, costs={"model": 5},
+               verified_order_id="o", allocation_id="p1")
+    p2 = Order(id="p2", at="2026-01-02T11:00:00Z", currency="TWD",
+               currency_scale_ref="twd-v1", revenue=60, refund=0, costs={"model": None},
+               verified_order_id="o", allocation_id="p2")
+    aggregate = Order(id="pms-o", at="2026-01-03T09:00:00Z", currency="TWD",
+                      currency_scale_ref="twd-v1", revenue=100, refund=0, costs={},
+                      verified_order_id="o")
+    source = Source(tenant_id="t", store_id="t", ref="platform", version="v1",
+                    updated_at="2026-01-04T00:00:00Z", timezone="UTC", kind="order",
+                    date_basis="payment", rows=(p1, p2))
+    pms = replace(source, ref="pms", rows=(aggregate,))
+
+    for sources in ((source, pms), (pms, source)):
+        periods = calculate_periods(
+            sources, tenant_id="t", store_id="t", case_id="c",
+            boundaries=(date(2026, 1, 1), date(2026, 1, 2), date(2026, 1, 3),
+                        date(2026, 1, 4)), minimum_sample=1,
+        )
+        revenue = [next(item for item in period if item["metric_key"] == "refund_adjusted_revenue")
+                   for period in periods]
+        assert [(item["numerator"]["value"], item["denominator"]["value"])
+                for item in revenue] == [(40, 1), (60, 1), (None, 0)]
+        narrow = next(item for item in calculate_observations(
+            sources, tenant_id="t", store_id="t", case_id="c", start=date(2026, 1, 3),
+            end=date(2026, 1, 4), minimum_sample=1,
+        ) if item["metric_key"] == "refund_adjusted_revenue")
+        assert (narrow["numerator"]["value"], narrow["denominator"]["value"],
+                narrow["coverage"]["complete"]) == (None, 0, True)
+
+    profit = next(item for item in calculate_observations(
+        (source,), tenant_id="t", store_id="t", case_id="c", start=date(2026, 1, 1),
+        end=date(2026, 1, 3), minimum_sample=1,
+    ) if item["metric_key"] == "known_cost_contribution")
+    assert profit["numerator"]["value"] == 95
+    assert profit["coverage"]["missing_costs"] == {"model": 1}
+    assert (profit["coverage"]["covered"], profit["coverage"]["population"],
+            profit["coverage"]["partial"]) == (0, 1, True)
+
+    complete = replace(source, rows=(p1, replace(p2, costs={"model": 5})))
+    complete_profit = next(item for item in calculate_observations(
+        (complete,), tenant_id="t", store_id="t", case_id="c", start=date(2026, 1, 1),
+        end=date(2026, 1, 3), minimum_sample=1,
+    ) if item["metric_key"] == "known_cost_contribution")
+    assert (complete_profit["numerator"]["known_cost"], complete_profit["coverage"]["covered"],
+            complete_profit["coverage"]["population"], complete_profit["coverage"]["complete"]) == (
+                10, 1, 1, True)
+
+    estimated = replace(source, rows=(p1, replace(p2, costs={}, estimated_costs={"model": 5})))
+    estimated_profit = next(item for item in calculate_observations(
+        (estimated,), tenant_id="t", store_id="t", case_id="c", start=date(2026, 1, 1),
+        end=date(2026, 1, 3), minimum_sample=1,
+    ) if item["metric_key"] == "known_cost_contribution")
+    assert (estimated_profit["numerator"]["known_cost"],
+            estimated_profit["numerator"]["estimated_cost"],
+            estimated_profit["coverage"]["covered"], estimated_profit["coverage"]["partial"]) == (
+                5, 5, 0, True)
+
+    independent = replace(complete, rows=(*complete.rows, Order(
+        id="independent", at="2026-01-03T10:00:00Z", currency="TWD",
+        currency_scale_ref="twd-v1", revenue=30, refund=0, costs={"model": 3},
+        verified_order_id="other", allocation_id="p3")))
+    independent_revenue = next(item for item in calculate_observations(
+        (independent,), tenant_id="t", store_id="t", case_id="c", start=date(2026, 1, 1),
+        end=date(2026, 1, 4), minimum_sample=1,
+    ) if item["metric_key"] == "refund_adjusted_revenue")
+    assert (independent_revenue["numerator"]["value"], independent_revenue["denominator"]["value"]) == (
+        130, 2)
 
 
 def test_workflow_validation_guards_fail_before_db_access():
