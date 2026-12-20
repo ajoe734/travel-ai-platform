@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 from typing import Any
 
 import psycopg
@@ -20,27 +20,38 @@ def record_remedy_notification(
 ) -> None:
     if state not in ("PENDING", "DELIVERED", "FAILED"):
         raise ValueError("invalid remedy notification state")
-    existing = conn.execute(
-        "SELECT remedy_action_id, state FROM remedy_notification WHERE tenant_id = %s AND business_key = %s FOR UPDATE",
-        (tenant_id, business_key),
-    ).fetchone()
-    if existing is not None:
-        if str(existing[0]) != str(remedy_action_id):
-            raise IdempotencyConflict("notification key is already bound to another remedy action")
-        # Delivery is a terminal fact. A late retry/failure must never turn a
-        # successfully delivered notification back into a pending action.
-        if existing[1] == state or existing[1] == "DELIVERED":
-            return
-        conn.execute(
-            "UPDATE remedy_notification SET state = %s, evidence = %s WHERE tenant_id = %s AND business_key = %s",
-            (state, json.dumps(evidence) if evidence is not None else None, tenant_id, business_key),
-        )
-        return
-    conn.execute(
-        """INSERT INTO remedy_notification (tenant_id, id, remedy_action_id, business_key, state, evidence)
-            VALUES (%s, %s, %s, %s, %s, %s)""",
+    inserted = conn.execute(
+        """INSERT INTO remedy_notification
+                (tenant_id, id, remedy_action_id, business_key, state, evidence)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (tenant_id, business_key) DO NOTHING
+            RETURNING id""",
         (tenant_id, notification_id, remedy_action_id, business_key, state,
          json.dumps(evidence) if evidence is not None else None),
+    ).fetchone()
+    if inserted is not None:
+        return
+
+    # The named unique constraint arbitrates the first write.  If another
+    # transaction won it, lock and read its row only after the conflict has
+    # resolved.  Do not catch general integrity errors: a duplicate primary
+    # key, FK failure, or other malformed request must still abort normally.
+    existing = conn.execute(
+        """SELECT remedy_action_id, state FROM remedy_notification
+             WHERE tenant_id = %s AND business_key = %s FOR UPDATE""",
+        (tenant_id, business_key),
+    ).fetchone()
+    if existing is None:  # pragma: no cover - conflict winner cannot disappear in this transaction.
+        raise RuntimeError("remedy notification conflict row disappeared")
+    if UUID(str(existing[0])) != UUID(str(remedy_action_id)):
+        raise IdempotencyConflict("notification key is already bound to another remedy action")
+    # Delivery is a terminal fact. A late retry/failure must never turn a
+    # successfully delivered notification back into a pending action.
+    if existing[1] == state or existing[1] == "DELIVERED":
+        return
+    conn.execute(
+        "UPDATE remedy_notification SET state = %s, evidence = %s WHERE tenant_id = %s AND business_key = %s",
+        (state, json.dumps(evidence) if evidence is not None else None, tenant_id, business_key),
     )
 
 
