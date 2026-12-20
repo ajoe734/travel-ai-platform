@@ -85,7 +85,7 @@ def test_correction_and_out_of_order_completion(conn, tenant_a, scope):
         now += timedelta(seconds=3)
         old = emit("WAITING", 1)["playback_id"]
         voice.set_playback_status(conn, tenant_id=tenant_a, playback_id=old, status="PLAYING")
-        assert voice.interrupt_for_correction(conn, **scope, expected_demand_revision=1) == 2
+        assert voice.interrupt_for_correction(conn, **scope, expected_resume_count=0, expected_demand_revision=1) == 2
         assert emit("WAITING", 1, "late") is None
         with pytest.raises(VoiceStateConflict):
             voice.create_playback(conn, **scope, demand_revision=1)
