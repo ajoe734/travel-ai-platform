@@ -27,6 +27,11 @@ class Order:
     refund: int
     costs: dict[str, int | None]
     verified_order_id: str | None = None
+    # Actual costs, estimated costs and missing final usage have distinct
+    # accounting meanings.  In particular, an estimate must never make the
+    # known-cost contribution look complete.
+    estimated_costs: dict[str, int] = field(default_factory=dict, kw_only=True)
+    missing_costs: tuple[str, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -100,10 +105,11 @@ def _validate(row):
     if isinstance(row, Order):
         if row.verified_order_id is not None:
             _require_text(row.verified_order_id)
-        _require_text(row.currency, *row.costs)
+        _require_text(row.currency, *row.costs, *row.estimated_costs, *row.missing_costs)
         if not isinstance(row.currency_scale_ref, str) or not row.currency_scale_ref.strip():
             raise ValueError("missing currency_scale_ref: verify source snapshot")
-        amounts = [row.revenue, row.refund, *(v for v in row.costs.values() if v is not None)]
+        amounts = [row.revenue, row.refund, *(v for v in row.costs.values() if v is not None),
+                   *row.estimated_costs.values()]
         if any(type(v) is not int or v < 0 for v in amounts):
             raise ValueError("expected nonnegative integer minor units")
     elif isinstance(row, Work):
@@ -154,7 +160,24 @@ def _unique_rows(sources, start, end):
                         raise ValueError("conflicting order costs")
                     if costs.get(name) is None:
                         costs[name] = amount
-                unique[key] = replace(previous, costs=costs)
+                estimates = {
+                    name: amount for name, amount in previous.estimated_costs.items()
+                    if name not in costs
+                }
+                for name, amount in row.estimated_costs.items():
+                    if name in costs:
+                        continue  # A formal actual amount takes precedence over an estimate.
+                    if name in estimates and estimates[name] != amount:
+                        raise ValueError("conflicting estimated order costs")
+                    estimates[name] = amount
+                # A distinct INCOMPLETE usage is not made whole by another
+                # usage of the same kind; only repository finalization removes it.
+                unique[key] = replace(
+                    previous,
+                    costs=costs,
+                    estimated_costs=estimates,
+                    missing_costs=tuple(sorted(set(previous.missing_costs) | set(row.missing_costs))),
+                )
             elif parse_timestamp(previous.at) != instant or replace(previous, at=row.at) != row:
                 raise ValueError("conflicting work or case snapshot")
     return list(unique.values())
@@ -191,18 +214,31 @@ def _measures(kind, rows):
                    {"value": revenue if count else None, "revenue": gross if count else None,
                     "refund": refunds if count else None, **unit}, links)
             missing = Counter()
+            estimates = Counter()
             known = []
             for order in orders:
-                for name, amount in (order.costs or {"unspecified": None}).items():
+                for name, amount in order.costs.items():
                     if amount is None:
                         missing[name] += 1
                     else:
                         known.append(amount)
-            covered = sum(bool(o.costs) and None not in o.costs.values() for o in orders)
+                missing.update(order.missing_costs)
+                estimates.update(order.estimated_costs)
+                if not order.costs and not order.missing_costs and not order.estimated_costs:
+                    missing["unspecified"] += 1
+            covered = sum(
+                bool(o.costs)
+                and None not in o.costs.values()
+                and not o.missing_costs
+                and not o.estimated_costs
+                for o in orders
+            )
             yield ("Profit", "known_cost_contribution", "orders", count, covered,
                    {"value": revenue - sum(known) if known else None,
-                    "known_cost": sum(known) if known else None, **unit},
-                   {**links, "missing_costs": dict(sorted(missing.items()))})
+                    "known_cost": sum(known) if known else None,
+                    "estimated_cost": sum(estimates.values()) if estimates else None, **unit},
+                   {**links, "missing_costs": dict(sorted(missing.items())),
+                    "estimated_costs": dict(sorted(estimates.items()))})
 
 
 _INVALID_PERIOD = "invalid observation period or minimum sample"

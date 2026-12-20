@@ -14,6 +14,7 @@ _NON_COMPARABLE_CAVEATS = frozenset({
     "empty_data",
     "stale_sources",
 })
+_RATE_METRICS = frozenset({"fully_automated_rate", "resolution_rate"})
 
 
 def _iso_or_str(value: Any) -> str | None:
@@ -110,17 +111,33 @@ def _build_comparisons(
             observation[key] = row
 
     comparisons: list[dict[str, Any]] = []
-    for key in sorted(set(baseline) | set(observation)):
+    # Currency/scale are deliberately nullable for empty periods.  Do not let
+    # Python compare None and ISO currency strings while reporting that gap.
+    for key in sorted(set(baseline) | set(observation),
+                      key=lambda item: (item[0], item[1], item[2] is not None,
+                                        item[2] or "", item[3] is not None, item[3] or "")):
         metric_key, tz, currency, scale_ref = key
         base_row = baseline.get(key)
         obs_row = observation.get(key)
         base_val = base_row["numerator"].get("value") if base_row else None
         obs_val = obs_row["numerator"].get("value") if obs_row else None
-        delta = (
-            obs_val - base_val
-            if type(base_val) is int and type(obs_val) is int
-            else None
-        )
+        base_denominator = base_row["denominator"]["value"] if base_row else None
+        obs_denominator = obs_row["denominator"]["value"] if obs_row else None
+        count_delta = (obs_val - base_val if type(base_val) is int and type(obs_val) is int else None)
+        if metric_key in _RATE_METRICS:
+            # Counts are useful context, but the rate change itself must use
+            # each period's own denominator (e.g. 8/10 -> 9/20 is -35pp).
+            delta = (
+                (obs_val / obs_denominator - base_val / base_denominator) * 100
+                if count_delta is not None
+                and type(base_denominator) is int and base_denominator > 0
+                and type(obs_denominator) is int and obs_denominator > 0
+                else None
+            )
+            delta_unit = "percentage_points"
+        else:
+            delta = count_delta
+            delta_unit = "minor_units" if currency is not None else "count"
         caveat_set: set[str] = set()
         if base_row:
             caveat_set.update(_row_caveats(base_row))
@@ -130,6 +147,9 @@ def _build_comparisons(
             caveat_set.update(_row_caveats(obs_row))
         else:
             caveat_set.add("missing_observation")
+        if (base_row is not None and type(base_denominator) is int and base_denominator == 0
+                or obs_row is not None and type(obs_denominator) is int and obs_denominator == 0):
+            caveat_set.add("zero_denominator")
         if partial_execution:
             caveat_set.add("partial_execution")
         caveats = sorted(caveat_set)
@@ -165,6 +185,8 @@ def _build_comparisons(
                 if obs_row else None
             ),
             "delta": delta,
+            "delta_unit": delta_unit,
+            "count_delta": count_delta if metric_key in _RATE_METRICS else None,
             "comparable": comparable,
             "caveats": caveats,
             "causality": "not_established",

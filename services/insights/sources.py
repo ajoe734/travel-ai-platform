@@ -98,6 +98,8 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
             refunded += amt
 
         costs: dict[str, int | None] = {}
+        estimated_costs: dict[str, int] = {}
+        missing_costs: list[str] = []
         attribution = attribution_by_order.get(order_id)
         commissions = [
             e for e in settlements_by_order.get(order_id, ())
@@ -121,24 +123,36 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
         for cost in costs_by_order.get(order_id, ()):
             grouped_costs[cost["cost_kind"].lower()].append(cost)
         for kind_name, items in sorted(grouped_costs.items()):
-            if any(item["cost_status"] == "INCOMPLETE" for item in items):
-                costs[kind_name] = None
-                continue
-            if any((item["currency"], item["currency_scale_ref"]) != (currency, scale_ref) for item in items):
-                # Never add costs recorded in a different currency or scale.
-                costs[f"{kind_name}_currency_mismatch"] = None
-                continue
-            total_cost = 0
-            for item in items:
-                amt = item["amount_minor_units"]
-                if type(amt) is not int or amt < 0:
+            statuses = {item["cost_status"] for item in items}
+            if not statuses <= {"ACTUAL", "ESTIMATED", "INCOMPLETE"}:
+                raise ValueError(f"invalid operational cost status on order {order_id}")
+            if "INCOMPLETE" in statuses:
+                # Keep an independent ACTUAL usage usable, but do not hide the
+                # separate final-usage gap of the same cost kind.
+                missing_costs.append(kind_name)
+            actual_items = [item for item in items if item["cost_status"] == "ACTUAL"]
+            estimated_items = [item for item in items if item["cost_status"] == "ESTIMATED"]
+
+            def total_for(status_items: list[dict[str, Any]], *, target: dict[str, int]) -> None:
+                same_unit = [item for item in status_items
+                             if (item["currency"], item["currency_scale_ref"]) == (currency, scale_ref)]
+                if len(same_unit) != len(status_items):
+                    # Never add a foreign-currency amount to this order's unit.
+                    missing_costs.append(f"{kind_name}_currency_mismatch")
+                if not same_unit:
+                    return
+                amounts = [item["amount_minor_units"] for item in same_unit]
+                if any(type(amt) is not int or amt < 0 for amt in amounts):
                     raise ValueError(f"invalid operational cost on order {order_id}")
-                total_cost += amt
-            costs[kind_name] = total_cost
+                target[kind_name] = sum(amounts)
+
+            total_for(actual_items, target=costs)
+            total_for(estimated_items, target=estimated_costs)
 
         for required_name in required_cost_kinds:
             _require_text(required_name, "required_cost_kind")
-            costs.setdefault(required_name, None)
+            if required_name not in costs and required_name not in estimated_costs:
+                missing_costs.append(required_name)
 
         at_value = order_payments[0]["created_at"] if date_basis == "payment" else order["created_at"]
         result.append(Order(
@@ -150,6 +164,8 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
             refund=refunded,
             costs=costs,
             verified_order_id=order_id,
+            estimated_costs=estimated_costs,
+            missing_costs=tuple(sorted(missing_costs)),
         ))
     return tuple(result)
 

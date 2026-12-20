@@ -5,10 +5,12 @@ import pytest
 
 from services.insights import InsightError, InsightService
 from services.insights.sources import (
-    build_store_sources,
+    _build_order_rows, build_store_sources,
     summarize_customer_breakdown,
     summarize_operations_breakdown,
 )
+from services.insights.improvement_metrics import Source, calculate_observations
+from datetime import date
 
 
 def _mock_order_data():
@@ -99,10 +101,8 @@ def test_build_store_sources_and_breakdowns():
     assert order.revenue == 1200 and order.refund == 200
     assert order.costs == {
         "commission": 80,
-        "model": None,
-        "voice_currency_mismatch": None,
-        "fulfillment": None,
     }
+    assert order.missing_costs == ("fulfillment", "model", "voice_currency_mismatch")
 
     ops = summarize_operations_breakdown(_mock_work_rows())
     assert ops["eligible_count"] == 2
@@ -124,6 +124,49 @@ def test_build_store_sources_and_breakdowns():
     assert cust["unresolved_count"] == 1  # reopened complaint stays unresolved
     assert cust["unknown_outcome_count"] == 1  # silent case stays unknown
     assert cust["topic_counts"] == {"pickup": 2, "refund": 1}
+
+
+def test_order_cost_status_keeps_actual_components_and_marks_incomplete_or_estimated_gaps():
+    data = _mock_order_data()
+    data["payments"][0]["captured_amount_minor_units"] = 100
+    data["refunds"] = []
+    data["attributions"] = []
+    data["settlements"] = []
+    incomplete = {"id": "k-incomplete", "case_id": "c1", "order_id": "ord-1", "cost_kind": "MODEL",
+                  "cost_status": "INCOMPLETE", "manual_remediation": False, "amount_minor_units": None,
+                  "currency": None, "currency_scale_ref": None, "occurred_at": "2026-01-01T10:10:00Z"}
+    actual = {**incomplete, "id": "k-actual", "cost_status": "ACTUAL", "amount_minor_units": 20,
+              "currency": "TWD", "currency_scale_ref": "twd-v1"}
+
+    def profit(cost_rows):
+        order, = _build_order_rows({**data, "costs": cost_rows}, date_basis="order", required_cost_kinds=())
+        source = Source("t", "t", "billing", "v1", "2026-01-02T00:00:00Z", "UTC", "order", (order,))
+        return next(item for item in calculate_observations(
+            [source], tenant_id="t", store_id="t", case_id="c", start=date(2026, 1, 1),
+            end=date(2026, 1, 2), minimum_sample=1,
+        ) if item["metric_key"] == "known_cost_contribution")
+
+    partial = profit([actual, incomplete])
+    assert partial["numerator"]["known_cost"] == 20
+    assert partial["numerator"]["value"] == 80
+    assert partial["coverage"]["missing_costs"] == {"model": 1}
+    assert partial["coverage"]["complete"] is False
+
+    estimated = profit([{**actual, "cost_status": "ESTIMATED"}])
+    assert estimated["numerator"]["known_cost"] is None
+    assert estimated["numerator"]["estimated_cost"] == 20
+    assert estimated["numerator"]["value"] is None
+    assert estimated["coverage"]["complete"] is False
+
+    finalized = profit([actual])
+    assert finalized["numerator"]["known_cost"] == 20
+    assert finalized["numerator"]["value"] == 80
+    assert finalized["coverage"]["complete"] is True
+
+    foreign = profit([actual, {**actual, "id": "k-usd", "amount_minor_units": 20,
+                               "currency": "USD", "currency_scale_ref": "usd-v1"}])
+    assert foreign["numerator"]["known_cost"] == 20
+    assert foreign["coverage"]["missing_costs"] == {"model_currency_mismatch": 1}
 
 
 def test_workflow_validation_guards_fail_before_db_access():

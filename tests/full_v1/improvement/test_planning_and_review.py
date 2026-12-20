@@ -4,6 +4,7 @@ from datetime import date
 import pytest
 
 from services.insights.improvement_metrics import Case, Order, Source, Work, calculate_observations
+from services.insights.observation_window import observations
 from services.insights.planning import (
     ImprovementOption,
     build_four_axis_overview,
@@ -128,14 +129,15 @@ def test_option_comparison_tradeoffs_and_cash_savings_evidence_guard():
         compare_improvement_options([not_estimate])
 
 
-def _pair_results(base_val, obs_val, *, promotion=False, insufficient=False, partial=False):
+def _pair_results(base_val, obs_val, *, base_denominator=10, obs_denominator=10,
+                  metric_key="resolution_rate", promotion=False, insufficient=False, partial=False):
     def row(period, val):
         return {
-            "metric_key": "resolution_rate",
+            "metric_key": metric_key,
             "period_start": "2026-01-01T00:00:00+00:00" if period == "baseline" else "2026-01-02T00:00:00+00:00",
             "period_end": "2026-01-02T00:00:00+00:00" if period == "baseline" else "2026-01-03T00:00:00+00:00",
             "numerator": {"value": val},
-            "denominator": {"value": 10},
+            "denominator": {"value": base_denominator if period == "baseline" else obs_denominator},
             "coverage": {
                 "period": period,
                 "timezone": "UTC",
@@ -183,7 +185,9 @@ def test_effect_review_all_summary_states_and_attribution_limit():
     assert confounded["execution"]["live_channels"] == ["OTA"]
     assert confounded["execution"]["unfinished_channels"] == ["WEB"]
     comp = confounded["observation"]["comparisons"][0]
-    assert comp["delta"] == 4
+    assert comp["delta"] == 40
+    assert comp["delta_unit"] == "percentage_points"
+    assert comp["count_delta"] == 4
     assert comp["comparable"] is True
     assert "concurrent_promotion" in comp["caveats"]
     assert "partial_execution" in comp["caveats"]
@@ -195,3 +199,78 @@ def test_effect_review_all_summary_states_and_attribution_limit():
     assert clean["summary_state"] == "OBSERVED_CHANGE_ONLY"
     assert clean["causality"] == "not_established"
     assert clean["attribution_limit"] == ATTRIBUTION_LIMIT
+
+
+def test_effect_review_keeps_blank_currency_periods_and_compares_each_currency_direction():
+    proposal = {"id": "p1", "revision": 1, "status": "APPROVED"}
+    work = {"id": "w", "status": "COMPLETED", "revision": 1}
+    evidence = [{"id": "e", "evidence_type": "LIVE", "external_ref": "ext",
+                 "verified_at": "2026-01-01T00:00:00Z"}]
+    publications = [{"id": "pub", "channel": "WEB", "status": "LIVE",
+                     "desired_version": 1, "observed_version": 1}]
+
+    def review(results):
+        return build_effect_review(
+            proposal=proposal, work=work, tasks=[], evidence=evidence, publications=publications,
+            decisions=[], authorizations=[], observation_view={"state": "RECORDED", "results": results},
+        )["observation"]["comparisons"]
+
+    plan = {
+        "tenant_id": "t", "case_id": "c", "proposal_id": "p1", "revision": 1, "work_id": "w",
+        "start": "2026-01-02", "end": "2026-01-03", "timezone": "UTC", "minimum_sample": 1,
+        "sources": [["order", "ota"]],
+    }
+    blank_baseline = Source(
+        "t", "t", "ota", "v1", "2026-01-04T00:00:00Z", "UTC", "order",
+        (Order("usd-obs", "2026-01-02T10:00:00Z", "USD", 100, 0, {"model": 20},
+               verified_order_id="usd-obs", currency_scale_ref="usd-v1"),),
+    )
+    comparisons = review(observations(plan, [blank_baseline], "2026-01-04T00:00:00Z"))
+    # Empty baseline and USD observation are separate non-comparable facts;
+    # neither becomes a fabricated zero nor crashes on None-vs-USD sorting.
+    assert len(comparisons) == 4
+    assert all(not item["comparable"] for item in comparisons)
+    assert {item["currency"] for item in comparisons} == {None, "USD"}
+
+    directional = Source(
+        "t", "t", "ota", "v2", "2026-01-04T00:00:00Z", "UTC", "order",
+        (
+            Order("usd-base", "2026-01-01T10:00:00Z", "USD", 100, 0, {"model": 20}, verified_order_id="ub", currency_scale_ref="usd-v1"),
+            Order("twd-base", "2026-01-01T11:00:00Z", "TWD", 500, 0, {"model": 100}, verified_order_id="tb", currency_scale_ref="twd-v1"),
+            Order("usd-obs", "2026-01-02T10:00:00Z", "USD", 150, 0, {"model": 30}, verified_order_id="uo", currency_scale_ref="usd-v1"),
+            Order("twd-obs", "2026-01-02T11:00:00Z", "TWD", 400, 0, {"model": 80}, verified_order_id="to", currency_scale_ref="twd-v1"),
+        ),
+    )
+    currency_deltas = {
+        (item["metric_key"], item["currency"]): item["delta"]
+        for item in review(observations(plan, [directional], "2026-01-04T00:00:00Z"))
+    }
+    assert currency_deltas[("refund_adjusted_revenue", "USD")] == 50
+    assert currency_deltas[("refund_adjusted_revenue", "TWD")] == -100
+
+
+@pytest.mark.parametrize("metric_key", ["resolution_rate", "fully_automated_rate"])
+def test_effect_review_rate_delta_uses_each_period_denominator(metric_key):
+    results = _pair_results(8, 9, base_denominator=10, obs_denominator=20, metric_key=metric_key)
+    comparison = build_effect_review(
+        proposal={"id": "p", "revision": 1, "status": "APPROVED"},
+        work={"id": "w", "status": "COMPLETED", "revision": 1}, tasks=[],
+        evidence=[{"id": "e", "evidence_type": "LIVE", "external_ref": "x", "verified_at": "2026-01-01T00:00:00Z"}],
+        publications=[], decisions=[], authorizations=[],
+        observation_view={"state": "RECORDED", "results": results},
+    )["observation"]["comparisons"][0]
+    assert comparison["delta"] == -35
+    assert comparison["delta_unit"] == "percentage_points"
+    assert comparison["count_delta"] == 1
+    assert comparison["baseline"]["denominator"] == 10
+    assert comparison["observation"]["denominator"] == 20
+
+    zero = _pair_results(0, 1, base_denominator=0, obs_denominator=1, metric_key=metric_key)
+    zero_comparison = build_effect_review(
+        proposal={"id": "p", "revision": 1, "status": "APPROVED"},
+        work={"id": "w", "status": "COMPLETED", "revision": 1}, tasks=[],
+        evidence=[], publications=[], decisions=[], authorizations=[],
+        observation_view={"state": "RECORDED", "results": zero},
+    )["observation"]["comparisons"][0]
+    assert zero_comparison["delta"] is None
+    assert "zero_denominator" in zero_comparison["caveats"]
