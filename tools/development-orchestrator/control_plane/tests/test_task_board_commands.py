@@ -133,7 +133,8 @@ class DeliveryLookupTests(DispatchEnvironmentIsolation, unittest.TestCase):
         self.first = self.parent + "-DEV"
         self.children = [
             {"id": self.first + (f"-{n}" if n > 1 else ""), "development_for": self.parent,
-             "status": "done", "candidate_generation": f"generation-{n}", "merge_sha": f"{n:040x}"}
+             "status": "done", "owner": "Codex", "reviewer": "Antigravity",
+             "candidate_generation": f"generation-{n}", "merge_sha": f"{n:040x}"}
             for n in range(1, 19)
         ]
         self.state = {"tasks": [{"id": self.parent, "owner": "Codex", "reviewer": "Antigravity",
