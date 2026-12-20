@@ -1,0 +1,426 @@
+"""Controlled source snapshot builders for FV1-IMPROVEMENT.
+
+Reads formal persisted rows from billing/order, work and case/complaint tables
+within the caller's tenant-scoped transaction and converts them into immutable
+``Source`` snapshots accepted by ``calculate_observations`` /
+``calculate_periods``.  Missing costs stay ``None``, silent cases stay
+``None``, and released time is never inferred from elapsed wait time.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from datetime import datetime, timezone as dt_timezone
+from typing import Any
+
+from db.repository import insight_repository as repo
+from services.authorization.temporal import parse_timestamp
+from .improvement_metrics import Case, Order, Source, Work, source_zone
+
+_VALID_DATE_BASES = ("order", "payment")
+_VALID_KINDS = ("order", "work", "case")
+_RESOLVED_COMPLAINT_STATUSES = frozenset({"RESOLVED", "CLOSED"})
+
+
+def _require_text(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
+def _iso(value: Any) -> str:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise ValueError("timestamp is missing a timezone offset")
+        return value.astimezone(dt_timezone.utc).isoformat()
+    if isinstance(value, str) and value.strip():
+        parse_timestamp(value)
+        return value
+    raise ValueError("invalid timestamp")
+
+
+def _nonneg_int(value: Any) -> int | None:
+    if type(value) is int and value >= 0:
+        return value
+    return None
+
+
+def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
+                      date_basis: str,
+                      required_cost_kinds: tuple[str, ...]) -> tuple[Order, ...]:
+    payments_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for payment in data["payments"]:
+        payments_by_order[payment["order_id"]].append(payment)
+
+    refunds_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for refund in data["refunds"]:
+        refunds_by_order[refund["order_id"]].append(refund)
+
+    attribution_by_order: dict[str, dict[str, Any]] = {
+        row["order_id"]: row for row in data["attributions"]
+    }
+
+    settlements_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for entry in data["settlements"]:
+        settlements_by_order[entry["order_id"]].append(entry)
+
+    costs_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for cost in data["costs"]:
+        if cost.get("order_id") is not None:
+            costs_by_order[cost["order_id"]].append(cost)
+
+    result: list[Order] = []
+    for order in data["orders"]:
+        order_id = order["id"]
+        order_payments = payments_by_order.get(order_id, ())
+        if not order_payments:
+            continue
+        units = {(p["currency"], p["currency_scale_ref"]) for p in order_payments}
+        if len(units) != 1:
+            raise ValueError(f"conflicting payment currency/scale on order {order_id}")
+        currency, scale_ref = next(iter(units))
+        _require_text(currency, "currency")
+        _require_text(scale_ref, "currency_scale_ref")
+
+        captured = 0
+        for p in order_payments:
+            amt = p["captured_amount_minor_units"]
+            if type(amt) is not int or amt < 0:
+                raise ValueError(f"invalid captured amount on order {order_id}")
+            captured += amt
+
+        refunded = 0
+        for r in refunds_by_order.get(order_id, ()):
+            if (r["currency"], r["currency_scale_ref"]) != (currency, scale_ref):
+                raise ValueError(f"conflicting refund currency/scale on order {order_id}")
+            amt = r["amount_minor_units"]
+            if type(amt) is not int or amt < 0:
+                raise ValueError(f"invalid refund amount on order {order_id}")
+            refunded += amt
+
+        costs: dict[str, int | None] = {}
+        attribution = attribution_by_order.get(order_id)
+        commissions = [
+            e for e in settlements_by_order.get(order_id, ())
+            if e["entry_kind"] == "CHANNEL_COMMISSION"
+            and (e["currency"], e["currency_scale_ref"]) == (currency, scale_ref)
+        ]
+        if commissions:
+            net_commission = 0
+            for e in commissions:
+                amt = e["amount_minor_units"]
+                if type(amt) is not int:
+                    raise ValueError(f"invalid settlement commission on order {order_id}")
+                net_commission += amt
+            if net_commission < 0:
+                raise ValueError(f"negative net commission on order {order_id}")
+            costs["commission"] = net_commission
+        elif attribution and attribution["attribution_kind"] == "CHANNEL_CUSTOMER":
+            costs["commission"] = None
+
+        grouped_costs: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for cost in costs_by_order.get(order_id, ()):
+            grouped_costs[cost["cost_kind"].lower()].append(cost)
+        for kind_name, items in sorted(grouped_costs.items()):
+            if any(item["cost_status"] == "INCOMPLETE" for item in items):
+                costs[kind_name] = None
+                continue
+            if any((item["currency"], item["currency_scale_ref"]) != (currency, scale_ref) for item in items):
+                # Never add costs recorded in a different currency or scale.
+                costs[f"{kind_name}_currency_mismatch"] = None
+                continue
+            total_cost = 0
+            for item in items:
+                amt = item["amount_minor_units"]
+                if type(amt) is not int or amt < 0:
+                    raise ValueError(f"invalid operational cost on order {order_id}")
+                total_cost += amt
+            costs[kind_name] = total_cost
+
+        for required_name in required_cost_kinds:
+            _require_text(required_name, "required_cost_kind")
+            costs.setdefault(required_name, None)
+
+        at_value = order_payments[0]["created_at"] if date_basis == "payment" else order["created_at"]
+        result.append(Order(
+            id=order_id,
+            at=_iso(at_value),
+            currency=currency,
+            currency_scale_ref=scale_ref,
+            revenue=captured,
+            refund=refunded,
+            costs=costs,
+            verified_order_id=order_id,
+        ))
+    return tuple(result)
+
+
+def _is_manual_recovery(row: dict[str, Any]) -> bool:
+    return bool(
+        row.get("has_human_ownership")
+        or row.get("has_escalation")
+        or row.get("has_human_cost")
+        or row.get("has_manual_publication")
+    )
+
+
+def _build_work_rows(work_rows: list[dict[str, Any]]) -> tuple[Work, ...]:
+    result: list[Work] = []
+    for row in work_rows:
+        principal = row.get("principal") or {}
+        principal_kind = principal.get("actor_kind") if isinstance(principal, dict) else None
+        automated = (
+            principal_kind in ("AI", "AI_AGENT", "SYSTEM")
+            and not bool(row.get("has_human_ownership"))
+        )
+        verified = (
+            row["status"] == "COMPLETED"
+            and row.get("completion_record") is not None
+            and bool(row.get("has_verified_evidence"))
+        )
+        timing = row.get("timing_payload")
+        released = _nonneg_int(timing.get("released_minutes")) if isinstance(timing, dict) else None
+        result.append(Work(
+            id=row["id"],
+            at=_iso(row["created_at"]),
+            eligible=row["status"] != "DRAFT",
+            verified=verified,
+            automated=automated,
+            manual_recovery=_is_manual_recovery(row),
+            released_minutes=released,
+        ))
+    return tuple(result)
+
+
+def _case_resolution(row: dict[str, Any]) -> bool | None:
+    complaints = row.get("complaints") or []
+    if complaints:
+        all_resolved = all(
+            isinstance(c, dict)
+            and c.get("status") in _RESOLVED_COMPLAINT_STATUSES
+            and c.get("resolution") is not None
+            for c in complaints
+        )
+        return True if all_resolved else False
+    next_step = row.get("next_step")
+    if isinstance(next_step, dict):
+        state = next_step.get("resolution_state")
+        if state == "RESOLVED":
+            return True
+        if state == "UNRESOLVED":
+            return False
+        if state == "UNKNOWN":
+            return None
+    if row.get("status") == "ARCHIVED" and row.get("has_verified_completed_work"):
+        return True
+    return None
+
+
+def _build_case_rows(case_rows: list[dict[str, Any]]) -> tuple[Case, ...]:
+    return tuple(
+        Case(
+            id=row["id"],
+            at=_iso(row["created_at"]),
+            resolved=_case_resolution(row),
+        )
+        for row in case_rows
+    )
+
+
+def build_store_sources(
+    conn: Any,
+    *,
+    tenant_id: str,
+    store_id: str,
+    timezone: str,
+    as_of: str,
+    version: str,
+    promotion: bool = False,
+    required_cost_kinds: tuple[str, ...] = (),
+    date_basis: str = "order",
+    include_kinds: tuple[str, ...] = _VALID_KINDS,
+) -> tuple[Source, ...]:
+    """Assemble controlled ``Source`` snapshots from formal tenant-scoped DB tables."""
+    _require_text(tenant_id, "tenant_id")
+    _require_text(store_id, "store_id")
+    _require_text(version, "version")
+    source_zone(timezone)
+    parse_timestamp(as_of)
+    if type(promotion) is not bool:
+        raise ValueError("explicit promotion flag required")
+    if date_basis not in _VALID_DATE_BASES:
+        raise ValueError(f"unsupported date_basis: {date_basis!r}")
+    if not include_kinds or any(kind not in _VALID_KINDS for kind in include_kinds):
+        raise ValueError("include_kinds must be a non-empty subset of ('order', 'work', 'case')")
+    if len(set(include_kinds)) != len(include_kinds):
+        raise ValueError("duplicate kind in include_kinds")
+
+    sources: list[Source] = []
+    for kind in include_kinds:
+        if kind == "order":
+            order_data = repo.read_improvement_order_rows(conn, tenant_id=tenant_id, as_of=as_of)
+            rows: tuple[Order | Work | Case, ...] = _build_order_rows(
+                order_data, date_basis=date_basis, required_cost_kinds=required_cost_kinds,
+            )
+            ref = "platform:billing"
+        elif kind == "work":
+            work_data = repo.read_improvement_work_rows(conn, tenant_id=tenant_id, as_of=as_of)
+            rows = _build_work_rows(work_data)
+            ref = "platform:work"
+        else:
+            case_data = repo.read_improvement_case_rows(conn, tenant_id=tenant_id, as_of=as_of)
+            rows = _build_case_rows(case_data)
+            ref = "platform:case"
+        sources.append(Source(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            ref=ref,
+            version=version,
+            updated_at=as_of,
+            timezone=timezone,
+            kind=kind,
+            rows=rows,
+            status="ok",
+            promotion=promotion,
+        ))
+    return tuple(sources)
+
+
+def build_store_sources_for_context(
+    ctx: Any,
+    *,
+    timezone: str,
+    as_of: str,
+    version: str,
+    promotion: bool = False,
+    required_cost_kinds: tuple[str, ...] = (),
+    date_basis: str = "order",
+    include_kinds: tuple[str, ...] = _VALID_KINDS,
+) -> tuple[Source, ...]:
+    """Read controlled ``Source`` snapshots inside a validated ``StoreSession`` command."""
+    ctx.require("MANAGER", "OPERATOR")
+    return build_store_sources(
+        ctx.conn,
+        tenant_id=ctx.tenant,
+        store_id=ctx.tenant,
+        timezone=timezone,
+        as_of=as_of,
+        version=version,
+        promotion=promotion,
+        required_cost_kinds=required_cost_kinds,
+        date_basis=date_basis,
+        include_kinds=include_kinds,
+    )
+
+
+def summarize_operations_breakdown(work_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Separate denominators, manual-recovery reasons and timing categories."""
+    by_status: Counter[str] = Counter()
+    reasons: Counter[str] = Counter()
+    eligible_count = 0
+    excluded_draft_count = 0
+    automated_verified_count = 0
+    manual_recovery_excluded_count = 0
+
+    timing_sums: dict[str, int] = {
+        "ai_processing_minutes": 0,
+        "external_wait_minutes": 0,
+        "human_handling_minutes": 0,
+        "released_capacity_minutes": 0,
+    }
+    timing_counts: dict[str, int] = {key: 0 for key in timing_sums}
+    timing_keys = {
+        "ai_processing_minutes": "ai_processing_minutes",
+        "external_wait_minutes": "external_wait_minutes",
+        "human_handling_minutes": "human_handling_minutes",
+        "released_capacity_minutes": "released_minutes",
+    }
+
+    for row in work_rows:
+        status = row["status"]
+        by_status[status] += 1
+        if status == "DRAFT":
+            excluded_draft_count += 1
+            continue
+        eligible_count += 1
+        principal = row.get("principal") or {}
+        principal_kind = principal.get("actor_kind") if isinstance(principal, dict) else None
+        manual_flags = (
+            ("human_ownership", bool(row.get("has_human_ownership"))),
+            ("escalation", bool(row.get("has_escalation"))),
+            ("human_cost_or_remediation", bool(row.get("has_human_cost"))),
+            ("manual_publication_report", bool(row.get("has_manual_publication"))),
+        )
+        has_manual = any(flag for _, flag in manual_flags)
+        for label, flag in manual_flags:
+            if flag:
+                reasons[label] += 1
+        verified = (
+            status == "COMPLETED"
+            and row.get("completion_record") is not None
+            and bool(row.get("has_verified_evidence"))
+        )
+        automated = principal_kind in ("AI", "AI_AGENT", "SYSTEM") and not bool(row.get("has_human_ownership"))
+        if verified and automated and not has_manual:
+            automated_verified_count += 1
+        elif has_manual:
+            manual_recovery_excluded_count += 1
+
+        payload = row.get("timing_payload")
+        if isinstance(payload, dict):
+            for out_key, src_key in timing_keys.items():
+                value = _nonneg_int(payload.get(src_key))
+                if value is not None:
+                    timing_sums[out_key] += value
+                    timing_counts[out_key] += 1
+
+    return {
+        "eligible_count": eligible_count,
+        "excluded_draft_count": excluded_draft_count,
+        "automated_verified_count": automated_verified_count,
+        "manual_recovery_excluded_count": manual_recovery_excluded_count,
+        "by_status": dict(sorted(by_status.items())),
+        "manual_recovery_reasons": dict(sorted(reasons.items())),
+        "timings": {
+            key: (timing_sums[key] if timing_counts[key] else None)
+            for key in timing_sums
+        },
+        "timings_covered": timing_counts,
+        "capacity_note": "released_capacity_minutes_is_not_cash_savings",
+    }
+
+
+def summarize_customer_breakdown(case_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize case resolution outcomes without treating silence as satisfaction."""
+    topic_counts: Counter[str] = Counter()
+    resolved_count = 0
+    unresolved_count = 0
+    unknown_outcome_count = 0
+    complaint_case_count = 0
+
+    for row in case_rows:
+        if row.get("complaints"):
+            complaint_case_count += 1
+        next_step = row.get("next_step")
+        topic = next_step.get("topic") if isinstance(next_step, dict) else None
+        if isinstance(topic, str) and topic.strip():
+            topic_counts[topic.strip()] += 1
+        elif isinstance(row.get("case_type"), str) and row["case_type"].strip():
+            topic_counts[row["case_type"].strip()] += 1
+        outcome = _case_resolution(row)
+        if outcome is True:
+            resolved_count += 1
+        elif outcome is False:
+            unresolved_count += 1
+        else:
+            unknown_outcome_count += 1
+
+    return {
+        "case_denominator": len(case_rows),
+        "known_resolution_denominator": resolved_count + unresolved_count,
+        "resolved_count": resolved_count,
+        "unresolved_count": unresolved_count,
+        "unknown_outcome_count": unknown_outcome_count,
+        "complaint_case_count": complaint_case_count,
+        "topic_counts": dict(sorted(topic_counts.items())),
+        "not_counted_as_satisfied": True,
+    }
