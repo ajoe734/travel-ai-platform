@@ -249,10 +249,7 @@ def parse_pytest_result(line):
     outcomes = []
     for match in PYTEST_RESULT.finditer(text):
         case = text[:match.start()].rstrip()
-        if (
-            is_pytest_nodeid(case)
-            and is_pytest_result_tail(text[match.end():])
-        ):
+        if is_pytest_nodeid(case) and is_pytest_result_tail(text[match.end():]):
             outcomes.append((case, match["result"]))
     return outcomes[0] if len(outcomes) == 1 else None
 
