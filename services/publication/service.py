@@ -33,6 +33,10 @@ _RELIABLE_BUSINESS_KEY_LOOKUPS = frozenset({
     ("business_key", "one external resource per business_key"),
     ("publication.update.lookup", "business_key"),
 })
+_LOCAL_RECONCILE_UNAVAILABLE_PREFIXES = (
+    "publication:reconcile-unavailable:",
+    "publication:lookup-unavailable:",
+)
 
 
 @dataclass(frozen=True)
@@ -72,6 +76,23 @@ def _parse_instant(value: Any) -> datetime:
     if isinstance(value, str) and value.strip():
         return parse_timestamp(value)
     raise ValueError("invalid timestamp")
+
+
+def _transaction_timestamp(conn: Any) -> datetime | None:
+    """Read PostgreSQL's transaction_timestamp() when backed by a real DB connection."""
+    execute = getattr(conn, "execute", None)
+    if not callable(execute):
+        return None
+    try:
+        row = execute("SELECT transaction_timestamp()").fetchone()
+    except Exception:
+        return None
+    if not row or not isinstance(row[0], datetime):
+        return None
+    try:
+        return _parse_instant(row[0])
+    except ValueError:
+        return None
 
 
 def _has_reliable_business_key_lookup(connector: Any) -> tuple[bool, str | None]:
@@ -445,7 +466,7 @@ class PublicationService:
         if dispatch_stale_before is not None:
             try:
                 cutoff = _parse_instant(dispatch_stale_before)
-                if now is not None and cutoff > _parse_instant(now):
+                if now is not None and cutoff >= _parse_instant(now):
                     raise PublicationError("DISPATCH_STALE_BEFORE_INVALID")
             except ValueError as exc:
                 raise PublicationError("DISPATCH_STALE_BEFORE_INVALID") from exc
@@ -501,6 +522,10 @@ class PublicationService:
             claim_kwargs["dispatch_stale_before"] = cutoff.isoformat()
         claimed = publications.claim_publication_reconciliation(conn, **claim_kwargs)
         if claimed is None:
+            if cutoff is not None:
+                tx_now = _transaction_timestamp(conn)
+                if tx_now is not None and cutoff >= tx_now:
+                    raise PublicationError("DISPATCH_STALE_BEFORE_INVALID")
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         claimed_tenant = _resolved_row_tenant(claimed, tenant_id)
         return DispatchIntent(
@@ -539,10 +564,12 @@ class PublicationService:
                 connector.ensure_capability("publication.read", SideEffect.READ)
                 return connector.reconcile(tenant_id, intent.business_key, reconciliation_token, now)
             except CapabilityUnavailableError as exc:
-                return Unknown(
-                    reconciliation_token=reconciliation_token,
-                    reason_code=_capability_reason(exc.descriptor),
-                    dispatch_evidence_ref=f"publication:reconcile-unavailable:{intent.business_key}",
+                return Failed(
+                    code="CAPABILITY_UNAVAILABLE",
+                    message=_capability_reason(exc.descriptor),
+                    retryable=False,
+                    side_effect_disposition=SideEffectDisposition.NOT_APPLIED,
+                    evidence_refs=(),
                     observed_at=now,
                 )
 
@@ -646,26 +673,34 @@ class PublicationService:
             if (current.get("external_reference") is not None and result.external_reference is not None
                     and result.external_reference != current["external_reference"]):
                 raise PublicationError("EXTERNAL_REFERENCE_MISMATCH")
-            business_key = current.get("business_key")
-            has_provider_token = (
-                isinstance(result.reconciliation_token, str)
-                and bool(result.reconciliation_token.strip())
-                and result.reconciliation_token != business_key
-            )
-            token_to_save = (
-                result.reconciliation_token
-                if has_provider_token
-                else ("" if current.get("reconciliation_token") is None else None)
-            )
-            reason_code = result.reason_code.strip() if isinstance(result.reason_code, str) else ""
-            if not reason_code or reason_code in _IN_FLIGHT_RECONCILIATION_REASONS:
-                reason_code = "UNKNOWN_RECONCILIATION_RESULT"
-            status, kwargs = "UNKNOWN", {
-                "submitted_version": current["desired_version"],
-                "reconciliation_token": token_to_save,
-                "external_reference": result.external_reference,
-                "failure_reason": reason_code,
-            }
+            if (current["status"] == "PENDING"
+                    and isinstance(result.dispatch_evidence_ref, str)
+                    and result.dispatch_evidence_ref.startswith(_LOCAL_RECONCILE_UNAVAILABLE_PREFIXES)):
+                if is_in_flight_reconciliation:
+                    status, kwargs = _release_in_flight_kwargs(current)
+                else:
+                    return current
+            else:
+                business_key = current.get("business_key")
+                has_provider_token = (
+                    isinstance(result.reconciliation_token, str)
+                    and bool(result.reconciliation_token.strip())
+                    and result.reconciliation_token != business_key
+                )
+                token_to_save = (
+                    result.reconciliation_token
+                    if has_provider_token
+                    else ("" if current.get("reconciliation_token") is None else None)
+                )
+                reason_code = result.reason_code.strip() if isinstance(result.reason_code, str) else ""
+                if not reason_code or reason_code in _IN_FLIGHT_RECONCILIATION_REASONS:
+                    reason_code = "UNKNOWN_RECONCILIATION_RESULT"
+                status, kwargs = "UNKNOWN", {
+                    "submitted_version": current["desired_version"],
+                    "reconciliation_token": token_to_save,
+                    "external_reference": result.external_reference,
+                    "failure_reason": reason_code,
+                }
         elif isinstance(result, Failed):
             if result.code in ("CAPABILITY_UNAVAILABLE", "PUBLICATION_GUARD_REJECTED"):
                 if current["status"] in ("PENDING", "UNKNOWN"):

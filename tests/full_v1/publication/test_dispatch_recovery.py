@@ -190,7 +190,7 @@ def _install_stateful_repo(monkeypatch, *, clock: dict[str, str]):
             return None
         if dispatch_stale_before is not None:
             cutoff = datetime.fromisoformat(dispatch_stale_before)
-            if cutoff > _now_dt() or row["updated_at"] is None or row["updated_at"] > cutoff:
+            if cutoff >= _now_dt() or row["updated_at"] is None or row["updated_at"] > cutoff:
                 return None
             if row["status"] == "DISPATCHING":
                 row["status"] = "UNKNOWN"
@@ -583,8 +583,8 @@ def test_active_inflight_dispatch_cannot_be_preempted_and_invalid_cutoffs_reject
             expected_revision=row["revision"], dispatch_stale_before=T_TOO_EARLY, now=T_NOW,
         )
 
-    # 3. 未來 cutoff、naive 時間、無效字串與缺少 updated_at 一律拒絕。
-    for bad_cutoff in (T_FUTURE, "2026-12-16T14:05:00", "not-a-timestamp", ""):
+    # 3. 未來／等同現在 cutoff、naive 時間、無效字串與缺少 updated_at 一律拒絕。
+    for bad_cutoff in (T_FUTURE, T_NOW, "2026-12-16T14:05:00", "not-a-timestamp", ""):
         with pytest.raises(PublicationError, match="DISPATCH_STALE_BEFORE_INVALID"):
             svc.claim_reconciliation(
                 ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
@@ -1738,30 +1738,43 @@ def test_non_advancing_reconciliation_releases_inflight_marker_while_preserving_
     assert row_gen["failure_reason"] == "RECONCILIATION_IN_FLIGHT"
 
     for case in ("stale_source_revision", "pending_sales_state", "capability_unavailable", "guard_rejected", "newer_live_exists"):
-        rb = PublicationService(ctx).reconcile_publication(
-            tenant_id=TENANT, intent=gen_intent, reconciliation_token=orig_tok, connector=c_gen, now=T_NOW,
-        )
         newer_id = None
-        if case == "stale_source_revision":
-            result = replace(rb, source_revision="1")
-        elif case == "pending_sales_state":
-            result = replace(rb, data={"channel": gen_intent.channel, "observed_sales_state": "PENDING"})
-        elif case == "capability_unavailable":
-            result = Failed("CAPABILITY_UNAVAILABLE", "paused", False, SideEffectDisposition.NOT_APPLIED, (), T_NOW)
-        elif case == "guard_rejected":
-            result = Failed("PUBLICATION_GUARD_REJECTED", "blocked", False, SideEffectDisposition.NOT_APPLIED, (), T_NOW)
+        if case == "capability_unavailable":
+            prev_reads = c_gen.read_calls
+            prev_reconciles = c_gen.reconcile_calls
+            c_gen.configure("publication.read", health=OperationalAvailability.UNAVAILABLE)
+            try:
+                result = PublicationService(ctx).reconcile_publication(
+                    tenant_id=TENANT, intent=gen_intent, reconciliation_token=orig_tok, connector=c_gen, now=T_NOW,
+                )
+            finally:
+                c_gen.configure("publication.read", health=OperationalAvailability.AVAILABLE)
+            assert isinstance(result, Failed)
+            assert result.code == "CAPABILITY_UNAVAILABLE"
+            assert c_gen.read_calls == prev_reads
+            assert c_gen.reconcile_calls == prev_reconciles
         else:
-            newer = repo.create_publication(
-                ctx.conn, tenant_id=TENANT, publication_id=str(uuid4()), service_version_id="tour-v3",
-                channel=gen_intent.channel, connector_account_id=gen_intent.connector_account_id,
-                environment=gen_intent.environment, business_key="publication:tour-v3:gen-newer", desired_version=3,
+            rb = PublicationService(ctx).reconcile_publication(
+                tenant_id=TENANT, intent=gen_intent, reconciliation_token=orig_tok, connector=c_gen, now=T_NOW,
             )
-            repo.observe_publication(
-                ctx.conn, tenant_id=TENANT, publication_id=newer["id"], expected_revision=newer["revision"],
-                status="LIVE", submitted_version=3, observed_version=3, external_reference="new-v3-gen", observed_at=T_NOW,
-            )
-            newer_id = newer["id"]
-            result = rb
+            if case == "stale_source_revision":
+                result = replace(rb, source_revision="1")
+            elif case == "pending_sales_state":
+                result = replace(rb, data={"channel": gen_intent.channel, "observed_sales_state": "PENDING"})
+            elif case == "guard_rejected":
+                result = Failed("PUBLICATION_GUARD_REJECTED", "blocked", False, SideEffectDisposition.NOT_APPLIED, (), T_NOW)
+            else:
+                newer = repo.create_publication(
+                    ctx.conn, tenant_id=TENANT, publication_id=str(uuid4()), service_version_id="tour-v3",
+                    channel=gen_intent.channel, connector_account_id=gen_intent.connector_account_id,
+                    environment=gen_intent.environment, business_key="publication:tour-v3:gen-newer", desired_version=3,
+                )
+                repo.observe_publication(
+                    ctx.conn, tenant_id=TENANT, publication_id=newer["id"], expected_revision=newer["revision"],
+                    status="LIVE", submitted_version=3, observed_version=3, external_reference="new-v3-gen", observed_at=T_NOW,
+                )
+                newer_id = newer["id"]
+                result = rb
         released = PublicationService(ctx).record_connector_result(
             ctx.conn,
             tenant_id=TENANT,
@@ -1870,3 +1883,284 @@ def test_non_advancing_reconciliation_releases_inflight_marker_while_preserving_
             )
             assert unchanged == base_row
         repo.observe_publication.assert_not_called()
+
+
+def test_pending_local_read_unavailable_preserves_pending_and_resumes_while_real_unknown_transitions(env):
+    ctx, session, repo, rows, clock, _ = env
+
+    # 1. 已受理 PENDING 經正式 reconcile_publication(token=orig_tok) 遇四維能力拒絕或誤標 WRITE：
+    #    不得降為 UNKNOWN，保留原 reference/token/submitted_version 並 CAS 釋放在途標記；恢復能力後可續查轉 LIVE。
+    mutations = [
+        lambda c: c.configure("publication.read", health=OperationalAvailability.UNAVAILABLE),
+        lambda c: c.configure("publication.read", authorization=AuthorizationState.EXPIRED),
+        lambda c: c.configure("publication.read", consent=MerchantConsentState.WITHDRAWN),
+        lambda c: c.configure("publication.read", support=SupportLevel.UNSUPPORTED),
+        lambda c: setattr(c, "_capabilities", {
+            **c._capabilities,
+            "publication.read": replace(c._capabilities["publication.read"], side_effect=SideEffect.WRITE),
+        }),
+    ]
+    for idx, mutate in enumerate(mutations):
+        c = BusinessKeyPublicationConnector()
+        orig_read_cap = c._capabilities["publication.read"]
+        claimed, _ = _prepare_and_claim_one(env, c, target=TARGETS[idx % len(TARGETS)])
+        disp = PublicationService().dispatch_publication(
+            session=session, scope=ctx.scope, tenant_id=TENANT, intent=claimed, connector=c, now=T_CLAIM,
+        )
+        p_row = PublicationService(ctx).record_connector_result(
+            ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+            expected_revision=claimed.expected_revision, result=disp, now=T_CLAIM,
+        )
+        assert p_row["status"] == "PENDING"
+        orig_ref = p_row["external_reference"]
+        orig_tok = p_row["reconciliation_token"]
+        orig_sub = p_row["submitted_version"]
+
+        clock["now"] = T_NOW
+        rec = PublicationService(ctx).claim_reconciliation(
+            ctx.conn, tenant_id=TENANT, publication_id=p_row["id"], expected_revision=p_row["revision"],
+        )
+        mutate(c)
+        rb = PublicationService(ctx).reconcile_publication(
+            tenant_id=TENANT, intent=rec, reconciliation_token=orig_tok, connector=c, now=T_NOW,
+        )
+        assert isinstance(rb, Failed)
+        assert rb.code == "CAPABILITY_UNAVAILABLE"
+        assert rb.side_effect_disposition is SideEffectDisposition.NOT_APPLIED
+        assert c.read_calls == 0
+        assert c.reconcile_calls == 0
+        assert c.write_calls == 1
+
+        saved = PublicationService(ctx).record_connector_result(
+            ctx.conn, tenant_id=TENANT, publication_id=p_row["id"],
+            expected_revision=rec.expected_revision, result=rb, now=T_NOW,
+        )
+        assert saved["status"] == "PENDING"
+        assert saved["failure_reason"] is None
+        assert saved["external_reference"] == orig_ref
+        assert saved["reconciliation_token"] == orig_tok
+        assert saved["submitted_version"] == orig_sub
+        assert saved["revision"] == rec.expected_revision + 1
+        with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
+            PublicationService(ctx).record_connector_result(
+                ctx.conn, tenant_id=TENANT, publication_id=p_row["id"],
+                expected_revision=rec.expected_revision, result=rb, now=T_NOW,
+            )
+
+        # 恢復能力後新 worker 省略 cutoff 續查並轉 LIVE。
+        c._capabilities = {**c._capabilities, "publication.read": orig_read_cap}
+        c.advance_review(TENANT, claimed.business_key, "LIVE_VERIFIED")
+        resumed = PublicationService(ctx).claim_reconciliation(
+            ctx.conn, tenant_id=TENANT, publication_id=p_row["id"], expected_revision=saved["revision"],
+        )
+        rb_live = PublicationService(ctx).reconcile_publication(
+            tenant_id=TENANT, intent=resumed, reconciliation_token=orig_tok, connector=c, now=T_NOW,
+        )
+        live = PublicationService(ctx).record_connector_result(
+            ctx.conn, tenant_id=TENANT, publication_id=p_row["id"],
+            expected_revision=resumed.expected_revision, result=rb_live, now=T_NOW,
+        )
+        assert live["status"] == "LIVE"
+        assert c.write_calls == 1
+
+    # 2. 防禦護欄：已受理 PENDING 若收到本地拒查 Unknown（無 token 路徑），亦不得降為 UNKNOWN；
+    #    未領取列維持原狀不寫庫。
+    c_def = BusinessKeyPublicationConnector()
+    claimed_d, _ = _prepare_and_claim_one(env, c_def, target=TARGETS[1])
+    disp_d = PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=claimed_d, connector=c_def, now=T_CLAIM,
+    )
+    p_def = PublicationService(ctx).record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed_d.publication_id,
+        expected_revision=claimed_d.expected_revision, result=disp_d, now=T_CLAIM,
+    )
+    c_def.configure("publication.read", health=OperationalAvailability.UNAVAILABLE)
+    rec_d = PublicationService(ctx).claim_reconciliation(
+        ctx.conn, tenant_id=TENANT, publication_id=p_def["id"], expected_revision=p_def["revision"],
+    )
+    local_unk = PublicationService(ctx).reconcile_publication(
+        tenant_id=TENANT, intent=rec_d, reconciliation_token=None, connector=c_def, now=T_NOW,
+    )
+    assert isinstance(local_unk, Unknown)
+    assert local_unk.dispatch_evidence_ref.startswith("publication:lookup-unavailable:")
+    rel_d = PublicationService(ctx).record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=p_def["id"],
+        expected_revision=rec_d.expected_revision, result=local_unk, now=T_NOW,
+    )
+    assert rel_d["status"] == "PENDING"
+    assert rel_d["failure_reason"] is None
+    assert rel_d["external_reference"] == p_def["external_reference"]
+    assert rel_d["reconciliation_token"] == p_def["reconciliation_token"]
+    assert rel_d["revision"] == rec_d.expected_revision + 1
+    repo.observe_publication.reset_mock()
+    unchanged_d = PublicationService(ctx).record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=p_def["id"],
+        expected_revision=rel_d["revision"], result=local_unk, now=T_NOW,
+    )
+    assert unchanged_d == rel_d
+    repo.observe_publication.assert_not_called()
+
+    # 3. 真正供應端 Unknown：PENDING 仍須轉 UNKNOWN 並保留原 reference/token 與原因。
+    real_unk = Unknown(p_def["reconciliation_token"], "UPSTREAM_503", "ota:503", T_NOW)
+    rec_d2 = PublicationService(ctx).claim_reconciliation(
+        ctx.conn, tenant_id=TENANT, publication_id=p_def["id"], expected_revision=rel_d["revision"],
+    )
+    unk_saved = PublicationService(ctx).record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=p_def["id"],
+        expected_revision=rec_d2.expected_revision, result=real_unk, now=T_NOW,
+    )
+    assert unk_saved["status"] == "UNKNOWN"
+    assert unk_saved["failure_reason"] == "UPSTREAM_503"
+    assert unk_saved["external_reference"] == p_def["external_reference"]
+    assert unk_saved["reconciliation_token"] == p_def["reconciliation_token"]
+    c_def.configure("publication.read", health=OperationalAvailability.AVAILABLE)
+    c_def.advance_review(TENANT, claimed_d.business_key, "LIVE_VERIFIED")
+    rec_d3 = PublicationService(ctx).claim_reconciliation(
+        ctx.conn, tenant_id=TENANT, publication_id=p_def["id"], expected_revision=unk_saved["revision"],
+    )
+    rb_d3 = PublicationService(ctx).reconcile_publication(
+        tenant_id=TENANT, intent=rec_d3, reconciliation_token=unk_saved["reconciliation_token"], connector=c_def, now=T_NOW,
+    )
+    live_d3 = PublicationService(ctx).record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=p_def["id"],
+        expected_revision=rec_d3.expected_revision, result=rb_d3, now=T_NOW,
+    )
+    assert live_d3["status"] == "LIVE"
+    assert c_def.write_calls == 1
+
+    # 4. 具 provider token 之 UNKNOWN 遇本地讀取停用：保持 UNKNOWN 與原 token，CAS 釋放標記，恢復後可續查轉 LIVE。
+    c_unk = BusinessKeyPublicationConnector()
+    claimed_u, _ = _prepare_and_claim_one(env, c_unk, target=TARGETS[2])
+    lost_res = PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=claimed_u,
+        connector=c_unk, now=T_CLAIM, simulate_response_lost=True,
+    )
+    assert isinstance(lost_res, Unknown)
+    u_row = PublicationService(ctx).record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed_u.publication_id,
+        expected_revision=claimed_u.expected_revision, result=lost_res, now=T_CLAIM,
+    )
+    assert u_row["status"] == "UNKNOWN"
+    u_tok = u_row["reconciliation_token"]
+    assert u_tok and u_tok != claimed_u.business_key
+    c_unk.configure("publication.read", health=OperationalAvailability.UNAVAILABLE)
+    rec_u = PublicationService(ctx).claim_reconciliation(
+        ctx.conn, tenant_id=TENANT, publication_id=u_row["id"], expected_revision=u_row["revision"],
+    )
+    rb_u = PublicationService(ctx).reconcile_publication(
+        tenant_id=TENANT, intent=rec_u, reconciliation_token=u_tok, connector=c_unk, now=T_NOW,
+    )
+    assert isinstance(rb_u, Failed)
+    assert rb_u.code == "CAPABILITY_UNAVAILABLE"
+    rel_u = PublicationService(ctx).record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=u_row["id"],
+        expected_revision=rec_u.expected_revision, result=rb_u, now=T_NOW,
+    )
+    assert rel_u["status"] == "UNKNOWN"
+    assert rel_u["failure_reason"] is None
+    assert rel_u["reconciliation_token"] == u_tok
+    c_unk.configure("publication.read", health=OperationalAvailability.AVAILABLE)
+    c_unk.advance_review(TENANT, claimed_u.business_key, "LIVE_VERIFIED")
+    rec_u2 = PublicationService(ctx).claim_reconciliation(
+        ctx.conn, tenant_id=TENANT, publication_id=u_row["id"], expected_revision=rel_u["revision"],
+    )
+    rb_u2 = PublicationService(ctx).reconcile_publication(
+        tenant_id=TENANT, intent=rec_u2, reconciliation_token=u_tok, connector=c_unk, now=T_NOW,
+    )
+    live_u2 = PublicationService(ctx).record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=u_row["id"],
+        expected_revision=rec_u2.expected_revision, result=rb_u2, now=T_NOW,
+    )
+    assert live_u2["status"] == "LIVE"
+    assert c_unk.write_calls == 1
+
+    # 5. 無 token 復原（DISPATCHING -> UNKNOWN）遇本地讀取停用仍保留 UNKNOWN 與空字串 token 及 CAPABILITY_UNAVAILABLE 原因。
+    c_notok = BusinessKeyPublicationConnector()
+    claimed_nt, _ = _prepare_and_claim_one(env, c_notok, target=TARGETS[3])
+    PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=claimed_nt, connector=c_notok, now=T_CLAIM,
+    )
+    c_notok.configure("publication.read", health=OperationalAvailability.UNAVAILABLE)
+    clock["now"] = T_NOW
+    rec_nt = PublicationService(ctx).claim_reconciliation(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed_nt.publication_id,
+        expected_revision=claimed_nt.expected_revision, dispatch_stale_before=T_STALE, now=T_NOW,
+    )
+    rb_nt = PublicationService(ctx).reconcile_publication(
+        tenant_id=TENANT, intent=rec_nt, reconciliation_token=None, connector=c_notok, now=T_NOW,
+    )
+    assert isinstance(rb_nt, Unknown)
+    assert rb_nt.reason_code.startswith("CAPABILITY_UNAVAILABLE:")
+    saved_nt = PublicationService(ctx).record_connector_result(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed_nt.publication_id,
+        expected_revision=rec_nt.expected_revision, result=rb_nt, now=T_NOW,
+    )
+    assert saved_nt["status"] == "UNKNOWN"
+    assert saved_nt["reconciliation_token"] == ""
+    assert saved_nt["failure_reason"].startswith("CAPABILITY_UNAVAILABLE:")
+    assert c_notok.write_calls == 1
+    assert c_notok.read_calls == 0
+
+
+def test_same_transaction_cutoff_rejected_and_valid_cutoff_cannot_be_reused_to_preempt(env):
+    ctx, session, _, rows, clock, _ = env
+    orig_exec = ctx.conn.execute.side_effect
+    tx_ts = datetime.fromisoformat(T_NOW)
+    same_tx_clock = "2026-12-16T14:05:11+00:00"
+    later_same_tx_clock = "2026-12-16T14:05:12+00:00"
+
+    def _exec(sql, params=()):
+        if "transaction_timestamp()" in sql:
+            r = Mock()
+            r.fetchone.return_value = (tx_ts,)
+            return r
+        return orig_exec(sql, params)
+
+    ctx.conn.execute.side_effect = _exec
+
+    c = BusinessKeyPublicationConnector()
+    claimed, row = _prepare_and_claim_one(env, c, target=TARGETS[1])
+    PublicationService().dispatch_publication(
+        session=session, scope=ctx.scope, tenant_id=TENANT, intent=claimed, connector=c, now=T_CLAIM,
+    )
+    clock["now"] = T_NOW
+
+    # 1. 同交易 cutoff == now() 或取自同交易較晚的 clock_timestamp() 一律拒絕。
+    for bad_cutoff, bad_now in (
+        (T_NOW, T_NOW),
+        (same_tx_clock, None),
+        (same_tx_clock, later_same_tx_clock),
+    ):
+        with pytest.raises(PublicationError, match="DISPATCH_STALE_BEFORE_INVALID"):
+            PublicationService(ctx).claim_reconciliation(
+                ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+                expected_revision=claimed.expected_revision,
+                dispatch_stale_before=bad_cutoff, now=bad_now,
+            )
+    assert row["status"] == "DISPATCHING"
+    assert row["revision"] == claimed.expected_revision
+
+    # 2. 合法 cutoff < now() 領取後 updated_at == now() > cutoff，跨連線重用同 cutoff 不得搶占。
+    worker_a = PublicationService(ctx).claim_reconciliation(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+        expected_revision=claimed.expected_revision, dispatch_stale_before=T_STALE, now=T_NOW,
+    )
+    assert row["updated_at"] == tx_ts
+    assert row["updated_at"] > datetime.fromisoformat(T_STALE)
+    with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+        PublicationService(ctx).claim_reconciliation(
+            ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+            expected_revision=worker_a.expected_revision, dispatch_stale_before=T_STALE, now=T_NOW,
+        )
+
+    # 3. 合法逾時接手（new_cutoff >= updated_at 且 < new_now）成功推進版號。
+    t_takeover_now = "2026-12-16T14:05:20+00:00"
+    tx_ts = datetime.fromisoformat(t_takeover_now)
+    clock["now"] = t_takeover_now
+    worker_c = PublicationService(ctx).claim_reconciliation(
+        ctx.conn, tenant_id=TENANT, publication_id=claimed.publication_id,
+        expected_revision=worker_a.expected_revision, dispatch_stale_before=T_NOW, now=t_takeover_now,
+    )
+    assert worker_c.expected_revision == worker_a.expected_revision + 1
+    assert row["updated_at"] == tx_ts
+    assert row["updated_at"] > datetime.fromisoformat(T_NOW)

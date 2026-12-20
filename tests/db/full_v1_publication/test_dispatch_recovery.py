@@ -15,7 +15,15 @@ import pytest
 from psycopg.pq import TransactionStatus
 
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
-from connectors.types import Failed, LookupSupport, Pending, SideEffectDisposition, Succeeded, Unknown
+from connectors.types import (
+    Failed,
+    LookupSupport,
+    OperationalAvailability,
+    Pending,
+    SideEffectDisposition,
+    Succeeded,
+    Unknown,
+)
 from db.repository import db as repo_db, full_v1, publication_repository
 from services.organization.context import StoreSession
 from services.publication.service import DispatchIntent, PublicationError, PublicationService
@@ -135,14 +143,19 @@ def test_pg_dispatch_crash_reconnect_recovers_by_business_key_without_extra_writ
                     expected_revision=persisted["revision"], dispatch_stale_before=too_early,
                     now=pg_now.isoformat(),
                 )
+            for bad_cutoff in (future, pg_now.isoformat()):
+                with pytest.raises(PublicationError, match="DISPATCH_STALE_BEFORE_INVALID"):
+                    fresh.claim_reconciliation(
+                        ctx.conn, tenant_id=tenant, publication_id=claimed.publication_id,
+                        expected_revision=persisted["revision"], dispatch_stale_before=bad_cutoff,
+                        now=pg_now.isoformat(),
+                    )
+            # 即使省略 service 層 now，PostgreSQL SQL（< now()）與 service 皆必須拒絕未來／同交易截止時間。
+            assert publication_repository.claim_publication_reconciliation(
+                ctx.conn, tenant_id=tenant, publication_id=claimed.publication_id,
+                expected_revision=persisted["revision"], dispatch_stale_before=future,
+            ) is None
             with pytest.raises(PublicationError, match="DISPATCH_STALE_BEFORE_INVALID"):
-                fresh.claim_reconciliation(
-                    ctx.conn, tenant_id=tenant, publication_id=claimed.publication_id,
-                    expected_revision=persisted["revision"], dispatch_stale_before=future,
-                    now=pg_now.isoformat(),
-                )
-            # 即使省略 service 層 now，PostgreSQL SQL 也必須拒絕未來截止時間。
-            with pytest.raises(PublicationError, match="PUBLICATION_VERSION_CONFLICT"):
                 fresh.claim_reconciliation(
                     ctx.conn, tenant_id=tenant, publication_id=claimed.publication_id,
                     expected_revision=persisted["revision"], dispatch_stale_before=future,
@@ -470,13 +483,14 @@ def test_pg_unknown_vs_pending_no_lookup_and_stale_source_revision_constraints(
 
     with session.command(scope) as ctx:
         fresh = PublicationService(ctx)
+        rec_now = ctx.conn.execute("SELECT now()").fetchone()[0].isoformat()
         i1 = fresh.claim_reconciliation(
             ctx.conn, tenant_id=tenant, publication_id=c1.publication_id,
-            expected_revision=c1.expected_revision, dispatch_stale_before=stale_cutoff, now=stale_cutoff,
+            expected_revision=c1.expected_revision, dispatch_stale_before=stale_cutoff, now=rec_now,
         )
         i2 = fresh.claim_reconciliation(
             ctx.conn, tenant_id=tenant, publication_id=c2.publication_id,
-            expected_revision=c2.expected_revision, dispatch_stale_before=stale_cutoff, now=stale_cutoff,
+            expected_revision=c2.expected_revision, dispatch_stale_before=stale_cutoff, now=rec_now,
         )
 
     r1 = PublicationService().reconcile_publication(
@@ -622,10 +636,11 @@ def test_pg_five_channel_partial_recovery_and_semantics(conn, stores):
     time.sleep(0.02)
 
     with session.command(scope) as ctx:
+        rec_now = ctx.conn.execute("SELECT now()").fetchone()[0].isoformat()
         rec4 = PublicationService(ctx).claim_reconciliation(
             ctx.conn, tenant_id=tenant, publication_id=claimed_map["ota-4"].publication_id,
             expected_revision=claimed_map["ota-4"].expected_revision,
-            dispatch_stale_before=stale_cutoff, now=stale_cutoff,
+            dispatch_stale_before=stale_cutoff, now=rec_now,
         )
     rb4 = PublicationService().reconcile_publication(
         tenant_id=tenant, intent=rec4, reconciliation_token=None,
@@ -667,13 +682,14 @@ def test_pg_inflight_recovery_timeout_takeover_and_cross_tenant_reconcile_guard(
 
     # Worker A 領取逾時 DISPATCHING -> UNKNOWN rev 3 並模擬中斷（未呼叫 record_connector_result）。
     with session.command(scope) as ctx:
+        rec_now = ctx.conn.execute("SELECT now()").fetchone()[0].isoformat()
         worker_a = PublicationService(ctx).claim_reconciliation(
             ctx.conn,
             tenant_id=tenant,
             publication_id=claimed.publication_id,
             expected_revision=claimed.expected_revision,
             dispatch_stale_before=stale_cutoff,
-            now=stale_cutoff,
+            now=rec_now,
         )
     assert worker_a.tenant_id == tenant
 
@@ -800,9 +816,10 @@ def test_pg_non_advancing_readback_releases_inflight_for_reconnect_resume_and_pr
         stale_cutoff = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
     time.sleep(0.02)
     with session.command(scope) as ctx:
+        rec_now_weak = ctx.conn.execute("SELECT now()").fetchone()[0].isoformat()
         rec_weak = PublicationService(ctx).claim_reconciliation(
             ctx.conn, tenant_id=tenant, publication_id=claimed_weak.publication_id,
-            expected_revision=claimed_weak.expected_revision, dispatch_stale_before=stale_cutoff, now=stale_cutoff,
+            expected_revision=claimed_weak.expected_revision, dispatch_stale_before=stale_cutoff, now=rec_now_weak,
         )
     weak_rb = PublicationService().reconcile_publication(
         tenant_id=tenant, intent=rec_weak, reconciliation_token=None, connector=c_weak, now=stale_cutoff,
@@ -846,9 +863,10 @@ def test_pg_non_advancing_readback_releases_inflight_for_reconnect_resume_and_pr
     )
     c1.advance_review(tenant, claimed_1.business_key, "LIVE_VERIFIED")
     with session.command(scope) as ctx:
+        rec_now_1 = ctx.conn.execute("SELECT now()").fetchone()[0].isoformat()
         rec_1 = PublicationService(ctx).claim_reconciliation(
             ctx.conn, tenant_id=tenant, publication_id=claimed_1.publication_id,
-            expected_revision=claimed_1.expected_revision, dispatch_stale_before=stale_cutoff, now=stale_cutoff,
+            expected_revision=claimed_1.expected_revision, dispatch_stale_before=stale_cutoff, now=rec_now_1,
         )
     rb_1 = PublicationService().reconcile_publication(
         tenant_id=tenant, intent=rec_1, reconciliation_token=None, connector=c1, now=stale_cutoff,
@@ -897,17 +915,20 @@ def test_pg_non_advancing_readback_releases_inflight_for_reconnect_resume_and_pr
         gen_intent = PublicationService(ctx).claim_reconciliation(
             ctx.conn, tenant_id=tenant, publication_id=p2["id"], expected_revision=p2["revision"],
         )
-    # 建立真實同 service_id 的 v3 LIVE 列觸發 has_newer_live_publication。
-    _, _, _, _, v3_now, v3_claimed_map, v3_connectors = _setup_claimed_publication(
-        conn, session, store, channels=["ota-2"], service_id=service_id, version=3,
+    # 建立真實同 service_id 的 v3 LIVE 列觸發 has_newer_live_publication；
+    # 使用獨立 StoreSession 避免 session.switch() 使既有 scope 失效。
+    v3_session = StoreSession(conn, organization_id=session.org, actor_id=session.actor)
+    _, v3_scope, _, _, v3_now, v3_claimed_map, v3_connectors = _setup_claimed_publication(
+        conn, v3_session, store, channels=["ota-2"], service_id=service_id, version=3,
     )
     c2_v3 = v3_connectors[("ota-2", "account-ota-2", "MOCK")]
     claimed_2_v3 = v3_claimed_map["ota-2"]
     disp_2_v3 = PublicationService().dispatch_publication(
-        session=session, scope=scope, tenant_id=tenant, intent=claimed_2_v3, connector=c2_v3, now=v3_now,
+        session=v3_session, scope=v3_scope, tenant_id=tenant, intent=claimed_2_v3, connector=c2_v3, now=v3_now,
     )
+    assert isinstance(disp_2_v3, Pending)
     c2_v3.advance_review(tenant, claimed_2_v3.business_key, "LIVE_VERIFIED")
-    with session.command(scope) as ctx:
+    with v3_session.command(v3_scope) as ctx:
         p2_v3 = PublicationService(ctx).record_connector_result(
             ctx.conn, tenant_id=tenant, publication_id=claimed_2_v3.publication_id,
             expected_revision=claimed_2_v3.expected_revision, result=disp_2_v3, now=v3_now,
@@ -919,17 +940,31 @@ def test_pg_non_advancing_readback_releases_inflight_for_reconnect_resume_and_pr
         tenant_id=tenant, intent=rec_v3, reconciliation_token=p2_v3["reconciliation_token"],
         connector=c2_v3, now=v3_now,
     )
-    with session.command(scope) as ctx:
+    with v3_session.command(v3_scope) as ctx:
         live_v3 = PublicationService(ctx).record_connector_result(
             ctx.conn, tenant_id=tenant, publication_id=p2_v3["id"],
             expected_revision=rec_v3.expected_revision, result=rb_v3, now=v3_now,
         )
         assert live_v3["status"] == "LIVE"
 
+    # 正式路徑驗證：PENDING 遇本地 publication.read 停用不得降為 UNKNOWN，並以 CAS 釋放標記允許 PG 重連續查。
+    prev_reconciles = c2.reconcile_calls
+    c2.configure("publication.read", health=OperationalAvailability.UNAVAILABLE)
+    try:
+        res_unavail = PublicationService().reconcile_publication(
+            tenant_id=tenant, intent=gen_intent, reconciliation_token=p2["reconciliation_token"],
+            connector=c2, now=now,
+        )
+    finally:
+        c2.configure("publication.read", health=OperationalAvailability.AVAILABLE)
+    assert isinstance(res_unavail, Failed)
+    assert res_unavail.code == "CAPABILITY_UNAVAILABLE"
+    assert c2.reconcile_calls == prev_reconciles
+
     for res in (
         Succeeded(p2["external_reference"], {"channel": "ota-2", "observed_sales_state": "LIVE_VERIFIED"}, ("ev-1",), now, source_revision="1"),
         Succeeded(p2["external_reference"], {"channel": "ota-2", "observed_sales_state": "PENDING"}, ("ev-2",), now, source_revision="2"),
-        Failed("CAPABILITY_UNAVAILABLE", "paused", False, SideEffectDisposition.NOT_APPLIED, (), now),
+        res_unavail,
         Succeeded(p2["external_reference"], {"channel": "ota-2", "observed_sales_state": "LIVE_VERIFIED"}, ("ev-3",), now, source_revision="2"),
     ):
         with repo_db.connect(app_database_url) as reconn:
@@ -981,3 +1016,132 @@ def test_pg_non_advancing_readback_releases_inflight_for_reconnect_resume_and_pr
             assert unchanged["revision"] == p3["revision"]
             assert unchanged["failure_reason"] is None
     assert c3.write_calls == 1
+
+
+def test_pg_same_transaction_cutoff_rejected_and_cross_connection_reuse_cannot_preempt(
+    conn, app_database_url, stores
+):
+    session, store, _ = stores
+    tenant, scope, _, _, now, claimed_map, connectors = _setup_claimed_publication(conn, session, store)
+    claimed = claimed_map["ota-1"]
+    connector = connectors[("ota-1", "account-ota-1", "MOCK")]
+    PublicationService().dispatch_publication(
+        session=session, scope=scope, tenant_id=tenant, intent=claimed, connector=connector, now=now,
+    )
+    assert connector.write_calls == 1
+    connector.advance_review(tenant, claimed.business_key, "LIVE_VERIFIED")
+    time.sleep(0.05)
+
+    # 1. 同交易內取得 clock_timestamp() 或 now() 作為 cutoff（即便晚於交易起點），
+    #    SQL 與 service 皆必須拒絕，防止提交後 updated_at = now() <= cutoff 被同 cutoff 搶占。
+    with repo_db.connect(app_database_url) as conn_a:
+        with full_v1.store_transaction(conn_a, tenant_id=tenant, actor_id=session.actor):
+            time.sleep(0.02)
+            same_tx_clock = conn_a.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+            same_tx_now = conn_a.execute("SELECT now()").fetchone()[0].isoformat()
+            time.sleep(0.01)
+            later_same_tx_clock = conn_a.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+
+            assert publication_repository.claim_publication_reconciliation(
+                conn_a, tenant_id=tenant, publication_id=claimed.publication_id,
+                expected_revision=claimed.expected_revision, dispatch_stale_before=same_tx_clock,
+            ) is None
+            assert publication_repository.claim_publication_reconciliation(
+                conn_a, tenant_id=tenant, publication_id=claimed.publication_id,
+                expected_revision=claimed.expected_revision, dispatch_stale_before=same_tx_now,
+            ) is None
+            with pytest.raises(PublicationError, match="DISPATCH_STALE_BEFORE_INVALID"):
+                PublicationService().claim_reconciliation(
+                    conn_a, tenant_id=tenant, publication_id=claimed.publication_id,
+                    expected_revision=claimed.expected_revision, dispatch_stale_before=same_tx_clock,
+                )
+            with pytest.raises(PublicationError, match="DISPATCH_STALE_BEFORE_INVALID"):
+                PublicationService().claim_reconciliation(
+                    conn_a, tenant_id=tenant, publication_id=claimed.publication_id,
+                    expected_revision=claimed.expected_revision,
+                    dispatch_stale_before=same_tx_clock, now=later_same_tx_clock,
+                )
+            still_disp = publication_repository.get_publication(
+                conn_a, tenant_id=tenant, publication_id=claimed.publication_id,
+            )
+            assert still_disp["status"] == "DISPATCHING"
+            assert still_disp["revision"] == claimed.expected_revision
+
+    # 2. 合法 cutoff 嚴格早於交易起點：提交後 updated_at = now() > valid_cutoff，
+    #    跨連線 B 在 A 外部讀取期間重用同 cutoff 或省略 cutoff 皆不得搶占。
+    with repo_db.connect(app_database_url) as cut_conn:
+        with full_v1.store_transaction(cut_conn, tenant_id=tenant, actor_id=session.actor):
+            valid_cutoff = cut_conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+    time.sleep(0.02)
+
+    with repo_db.connect(app_database_url) as conn_a:
+        with full_v1.store_transaction(conn_a, tenant_id=tenant, actor_id=session.actor):
+            worker_a = PublicationService().claim_reconciliation(
+                conn_a, tenant_id=tenant, publication_id=claimed.publication_id,
+                expected_revision=claimed.expected_revision, dispatch_stale_before=valid_cutoff,
+            )
+            claimed_row = publication_repository.get_publication(
+                conn_a, tenant_id=tenant, publication_id=claimed.publication_id,
+            )
+            assert worker_a.expected_revision == claimed.expected_revision + 1
+            assert claimed_row["updated_at"] > datetime.fromisoformat(valid_cutoff)
+
+    with repo_db.connect(app_database_url) as conn_b:
+        with full_v1.store_transaction(conn_b, tenant_id=tenant, actor_id=session.actor):
+            with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+                PublicationService().claim_reconciliation(
+                    conn_b, tenant_id=tenant, publication_id=claimed.publication_id,
+                    expected_revision=worker_a.expected_revision, dispatch_stale_before=valid_cutoff,
+                )
+            assert publication_repository.claim_publication_reconciliation(
+                conn_b, tenant_id=tenant, publication_id=claimed.publication_id,
+                expected_revision=worker_a.expected_revision, dispatch_stale_before=valid_cutoff,
+            ) is None
+            with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+                PublicationService().claim_reconciliation(
+                    conn_b, tenant_id=tenant, publication_id=claimed.publication_id,
+                    expected_revision=worker_a.expected_revision,
+                )
+
+    # 3. 合法逾時接手：等待後另取 cutoff 嚴格早於新交易起點，連線 C 接手且連線 D 重用 takeover_cutoff 仍不得搶占。
+    time.sleep(0.05)
+    with repo_db.connect(app_database_url) as cut_conn2:
+        with full_v1.store_transaction(cut_conn2, tenant_id=tenant, actor_id=session.actor):
+            takeover_cutoff = cut_conn2.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+    time.sleep(0.02)
+
+    with repo_db.connect(app_database_url) as conn_c:
+        with full_v1.store_transaction(conn_c, tenant_id=tenant, actor_id=session.actor):
+            worker_c = PublicationService().claim_reconciliation(
+                conn_c, tenant_id=tenant, publication_id=claimed.publication_id,
+                expected_revision=worker_a.expected_revision, dispatch_stale_before=takeover_cutoff,
+            )
+            takeover_row = publication_repository.get_publication(
+                conn_c, tenant_id=tenant, publication_id=claimed.publication_id,
+            )
+            assert worker_c.expected_revision == worker_a.expected_revision + 1
+            assert takeover_row["updated_at"] > datetime.fromisoformat(takeover_cutoff)
+
+    with repo_db.connect(app_database_url) as conn_d:
+        with full_v1.store_transaction(conn_d, tenant_id=tenant, actor_id=session.actor):
+            with pytest.raises(PublicationError, match="RECONCILIATION_IN_FLIGHT"):
+                PublicationService().claim_reconciliation(
+                    conn_d, tenant_id=tenant, publication_id=claimed.publication_id,
+                    expected_revision=worker_c.expected_revision, dispatch_stale_before=takeover_cutoff,
+                )
+            assert publication_repository.claim_publication_reconciliation(
+                conn_d, tenant_id=tenant, publication_id=claimed.publication_id,
+                expected_revision=worker_c.expected_revision, dispatch_stale_before=takeover_cutoff,
+            ) is None
+
+    readback_c = PublicationService().reconcile_publication(
+        tenant_id=tenant, intent=worker_c, reconciliation_token=None, connector=connector, now=takeover_cutoff,
+    )
+    with repo_db.connect(app_database_url) as conn_c:
+        with full_v1.store_transaction(conn_c, tenant_id=tenant, actor_id=session.actor):
+            live = PublicationService().record_connector_result(
+                conn_c, tenant_id=tenant, publication_id=claimed.publication_id,
+                expected_revision=worker_c.expected_revision, result=readback_c, now=takeover_cutoff,
+            )
+            assert live["status"] == "LIVE"
+    assert connector.write_calls == 1

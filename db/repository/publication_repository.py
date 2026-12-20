@@ -138,7 +138,14 @@ def claim_publication_reconciliation(
     expected_revision: int,
     dispatch_stale_before: str | None = None,
 ) -> dict[str, Any] | None:
-    """CAS-reserve one PENDING/UNKNOWN row, or transition an expired DISPATCHING row to UNKNOWN."""
+    """CAS-reserve one PENDING/UNKNOWN row, or transition an expired DISPATCHING row to UNKNOWN.
+
+    When ``dispatch_stale_before`` is provided, it must be strictly earlier
+    than PostgreSQL's transaction timestamp ``now()`` (the same value written
+    by ``set_updated_at()`` in migration 0001), guaranteeing that every newly
+    claimed row commits with ``updated_at > dispatch_stale_before`` and cannot
+    be preempted by reusing the same cutoff.
+    """
     if dispatch_stale_before is None:
         row = conn.execute("""UPDATE channel_publication
           SET failure_reason='RECONCILIATION_IN_FLIGHT',
@@ -160,7 +167,7 @@ def claim_publication_reconciliation(
               END,
               revision=revision+1
           WHERE tenant_id=%s AND id=%s AND revision=%s
-            AND %s::timestamptz <= clock_timestamp()
+            AND %s::timestamptz < now()
             AND updated_at <= %s::timestamptz
             AND status IN ('DISPATCHING','PENDING','UNKNOWN')
           RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
