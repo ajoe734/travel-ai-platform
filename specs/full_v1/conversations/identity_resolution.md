@@ -28,8 +28,14 @@
 FV1-CHANNELS 在正式收件端接入 `db/repository/outbox_inbox_repository.py` 的 record_inbound_event，
 按 connector_account_id、environment、producer 對應渠道，沿用原始雜湊、衝突隔離及處理狀態。
 本模組只在同一實例內保存原訊息、去重與撤回，重啟或多程序間不共享。
-原卡須將證據撤回、原渠道完整紀錄、Case 關聯與接續結果納入耐久流程，處理未完成收件復原，
-並接入實際驗證與可見性查詢、人員接手、客訴、多語、附件及外部渠道驗收。此版無正式呼叫端或資料庫變更。
+耐久入口 `services/conversations/inbound.py::receive_inbound_message` 先以可信
+`producer`、帳號／環境和原始 source event 寫入同交易的 inbox；只有 `CREATED` 才呼叫本
+判定器，完成後才標示 `PROCESSED`。同雜湊重送回 `DUPLICATE`，不同雜湊回 `CONFLICT` 並由
+repository 隔離，兩者都不交出舊 CaseView。判定器與 inbox 結果不一致會保留 `RECEIVED` 並拋錯，
+不假裝已處理。它不把 message 內文當身分或授權，也不自行建立 Work、批准或工具操作。
+
+原卡仍須將證據撤回、原渠道完整紀錄、Case 關聯與接續結果納入耐久流程，處理未完成收件復原，
+並接入實際驗證與可見性查詢、人員接手、客訴、多語、附件及外部渠道驗收。
 
 ## 驗收紀錄
 
