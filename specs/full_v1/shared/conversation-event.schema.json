@@ -1,0 +1,592 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.travel-ai-platform.invalid/full_v1/shared/conversation-event.schema.json",
+  "title": "FV1-CONTRACT-THREAD-DEV｜完整主線重播 1.0",
+  "description": "每份紀錄是一條主線。渠道與會話隸屬本主線，事件沿 session 取得渠道及帳號。事件 schema_version 同時固定內含資料格式。segment、delivery、evidence_links 以所屬事件為唯一父項。DELIVERY 由 causation_id 指向回覆。原文留在外部，METADATA_ONLY 只留摘要，已到期的外部內容不得由重播恢復。引用不授權執行。",
+  "$ref": "#/$defs/ConversationThread",
+  "$defs": {
+    "TenantId": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantId"
+    },
+    "TenantScopedRef": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+    },
+    "Id": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Id"
+    },
+    "Revision": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Revision"
+    },
+    "Timestamp": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Timestamp"
+    },
+    "ActorRef": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/ActorRef"
+    },
+    "OwnerRevision": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/OwnerRevision"
+    },
+    "BusinessOperationKey": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/BusinessOperationKey"
+    },
+    "ConversationThread": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "thread",
+        "revision",
+        "environment",
+        "cases",
+        "conversations",
+        "sessions",
+        "events"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId"
+        },
+        "thread": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "environment": {
+          "enum": [
+            "MOCK",
+            "SANDBOX",
+            "PRODUCTION"
+          ]
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TenantScopedRef"
+          },
+          "uniqueItems": true
+        },
+        "conversations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChannelConversation"
+          }
+        },
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChannelSession"
+          }
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConversationEvent"
+          },
+          "minItems": 1
+        }
+      },
+      "description": "完整主線的 revision 等於唯一事件數。1.0 每個事件推進一版，aggregate_version 等於主線 sequence。channel_sequence 在 session 內唯一，允許晚到。"
+    },
+    "ChannelConversation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "conversation",
+        "channel_type",
+        "external_ref",
+        "account"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId"
+        },
+        "conversation": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "channel_type": {
+          "enum": [
+            "LINE",
+            "WEB",
+            "VOICE"
+          ]
+        },
+        "external_ref": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "account": {
+          "$ref": "#/$defs/TenantScopedRef"
+        }
+      }
+    },
+    "ChannelSession": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "session",
+        "conversation",
+        "provider_session_ref",
+        "status"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId"
+        },
+        "session": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "conversation": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "provider_session_ref": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "status": {
+          "enum": [
+            "CONNECTING",
+            "ACTIVE",
+            "TRANSFERRING",
+            "DISCONNECTED",
+            "CLOSED"
+          ]
+        },
+        "case": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "consent": {
+          "$ref": "#/$defs/TenantScopedRef"
+        }
+      }
+    },
+    "ResponseDelivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "attempt",
+        "status"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId"
+        },
+        "attempt": {
+          "$ref": "#/$defs/Revision"
+        },
+        "status": {
+          "enum": [
+            "QUEUED",
+            "ACCEPTED",
+            "DELIVERED",
+            "FAILED",
+            "UNKNOWN"
+          ]
+        },
+        "external_ref": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "ACCEPTED",
+              "DELIVERED"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "external_ref"
+        ]
+      },
+      "description": "回執事件的 session 為目標渠道。同一次 attempt 可由受理進至送達，UNKNOWN 只供查核。送達不直接滿足 Work 的通知條件。"
+    },
+    "TranscriptSegment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "turn",
+        "sequence",
+        "start_ms",
+        "end_ms",
+        "confidence",
+        "language"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId"
+        },
+        "turn": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "sequence": {
+          "$ref": "#/$defs/Revision"
+        },
+        "start_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_ms": {
+          "$ref": "#/$defs/Revision"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "language": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "EvidenceLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "source",
+        "payload_hash",
+        "visibility"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId"
+        },
+        "source": {
+          "$ref": "contract.schema.json#/$defs/SourceRef"
+        },
+        "payload_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "visibility": {
+          "enum": [
+            "traveler_visible",
+            "internal",
+            "restricted"
+          ]
+        }
+      }
+    },
+    "ConversationEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "event_id",
+        "session",
+        "case",
+        "sequence",
+        "aggregate_version",
+        "channel_sequence",
+        "occurred_at",
+        "received_at",
+        "causation_id",
+        "correlation_id",
+        "actor",
+        "visibility",
+        "event_type",
+        "content_ref",
+        "content_hash",
+        "retention"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId"
+        },
+        "event_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "session": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "case": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TenantScopedRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sequence": {
+          "$ref": "#/$defs/Revision"
+        },
+        "aggregate_version": {
+          "$ref": "#/$defs/Revision"
+        },
+        "channel_sequence": {
+          "$ref": "#/$defs/Revision"
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "received_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "causation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "correlation_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "actor": {
+          "$ref": "#/$defs/ActorRef"
+        },
+        "visibility": {
+          "enum": [
+            "traveler_visible",
+            "internal",
+            "restricted"
+          ]
+        },
+        "event_type": {
+          "enum": [
+            "INBOUND_MESSAGE",
+            "TRANSCRIPT",
+            "AI_RESPONSE",
+            "HUMAN_RESPONSE",
+            "DELIVERY",
+            "TOOL_RECEIPT"
+          ]
+        },
+        "content_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TenantScopedRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "retention": {
+          "enum": [
+            "RETAINED",
+            "METADATA_ONLY"
+          ]
+        },
+        "producer": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "source_event_id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "segment": {
+          "$ref": "#/$defs/TranscriptSegment"
+        },
+        "delivery": {
+          "$ref": "#/$defs/ResponseDelivery"
+        },
+        "evidence_links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EvidenceLink"
+          }
+        },
+        "identity_grant": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "consent": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "approval": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "owner_revision": {
+          "$ref": "#/$defs/OwnerRevision"
+        },
+        "work": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "task": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "operation": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "business_key": {
+          "$ref": "#/$defs/BusinessOperationKey"
+        },
+        "request_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        }
+      },
+      "dependentRequired": {
+        "producer": [
+          "source_event_id"
+        ],
+        "source_event_id": [
+          "producer"
+        ]
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "retention": {
+                "const": "RETAINED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "content_ref": {
+                "$ref": "#/$defs/TenantScopedRef"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "content_ref": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event_type": {
+                "enum": [
+                  "INBOUND_MESSAGE",
+                  "TRANSCRIPT",
+                  "DELIVERY"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "producer",
+              "source_event_id"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event_type": {
+                "const": "TRANSCRIPT"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "segment"
+            ]
+          },
+          "else": {
+            "properties": {
+              "segment": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event_type": {
+                "const": "DELIVERY"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "delivery"
+            ]
+          },
+          "else": {
+            "properties": {
+              "delivery": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event_type": {
+                "const": "TOOL_RECEIPT"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "work",
+              "task",
+              "operation",
+              "business_key",
+              "request_hash",
+              "owner_revision"
+            ]
+          },
+          "else": {
+            "properties": {
+              "work": false,
+              "task": false,
+              "operation": false,
+              "business_key": false,
+              "request_hash": false
+            }
+          }
+        }
+      ],
+      "description": "根事件 causation_id 為 null，尚未連案時 case 為 null。VOICE 沿用原 session 與案件。收件鍵沿用 0005，account 從 session 所屬 conversation 解析。相同事件可重播，來源鍵相同但內容或歸屬不同須隔離。"
+    }
+  }
+}

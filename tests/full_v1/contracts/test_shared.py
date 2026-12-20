@@ -4,7 +4,7 @@ from uuid import UUID
 from jsonschema import Draft202012Validator, ValidationError
 
 from specs.full_v1.shared.validation import (
-    SCHEMA, check_operation_snapshot, notification_blocks_completion, validate,
+    CONVERSATION, SCHEMA, check_operation_snapshot, notification_blocks_completion, validate,
 )
 
 TENANT = str(UUID(int=1))
@@ -41,6 +41,7 @@ class SharedTest(unittest.TestCase):
 
     def test_context(self):
         Draft202012Validator.check_schema(SCHEMA)
+        Draft202012Validator.check_schema(CONVERSATION)
         for record in (SOURCE, OWNER, OP, dict(SOURCE, usage="HISTORICAL_ONLY")):
             validate(record, **SCOPE)
         self.reject(dict(OP, schema_version="2.0"), dict(OP, demand_revision=0),
