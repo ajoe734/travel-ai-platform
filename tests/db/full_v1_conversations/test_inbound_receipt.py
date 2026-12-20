@@ -9,7 +9,8 @@ import pytest
 from db.repository import case_repository, insight_repository
 from db.repository import full_v1
 from services.conversations.case_intake import ingest_complaint_attachment, open_unverified_complaint
-from services.conversations.durable import IdentityIds, PersistentIdentityResolver, append_verified_identity, revoke_identity
+from services.conversations.durable import IdentityIds, PersistentIdentityResolver, append_verified_identity, apply_handoff, revoke_identity
+from services.conversations.handoff import HandoffEvent
 from services.conversations.identity_resolution import CaseView, Message, Subject
 from services.conversations.inbound import _canonical_hash, receive_inbound_message
 
@@ -160,3 +161,47 @@ def test_no_order_complaint_and_attachment_remain_durable_non_marketing(conn, ad
             with conn.transaction():
                 conn.execute("UPDATE asset SET lifecycle_status='AVAILABLE' WHERE tenant_id=%s AND id=%s",
                              (tenant_a, asset_id))
+
+
+def test_handoff_return_and_stale_replay_use_case_revision_and_outbox(conn, admin_database_url, tenant_a):
+    """V1-AT-033/049: real 0001/0002/0014 ownership cannot revive stale AI."""
+    actor_id = _grant_store(admin_database_url, tenant_a)
+    case_id, work_id = str(uuid.uuid4()), str(uuid.uuid4())
+    staff_id, ai_id = str(uuid.uuid4()), str(uuid.uuid4())
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        case_repository.create_case(conn, tenant_id=tenant_a, case_id=case_id, case_type="BOOKING",
+                                    demand_revision=1,
+                                    current_owner={"actor_kind": "AI_AGENT", "actor_id": ai_id},
+                                    next_step={"summary": "handoff fixture"})
+        conn.execute(
+            """INSERT INTO work (tenant_id,id,case_id,work_type,objective,completion_contract_version,
+                                   completion_conditions,principal,status)
+               VALUES (%s,%s,%s,'BOOKING','handoff fixture','v1','{}'::jsonb,%s,'RUNNING')""",
+            (tenant_a, work_id, case_id, '{"actor_kind":"AI_AGENT"}'),
+        )
+        taken = apply_handoff(
+            conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "TAKEOVER", 0), work_id=work_id,
+            owner={"actor_kind": "HUMAN", "actor_id": staff_id}, occurred_at="2026-12-20T00:00:00+00:00",
+        )
+        assert taken.mode == "HUMAN" and taken.version == 1
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        returned = apply_handoff(
+            conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "RETURN", 1), work_id=work_id,
+            owner={"actor_kind": "AI_AGENT", "actor_id": ai_id}, occurred_at="2026-12-20T00:01:00+00:00",
+        )
+        stale = apply_handoff(
+            conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "TAKEOVER", 0), work_id=work_id,
+            owner={"actor_kind": "HUMAN", "actor_id": staff_id}, occurred_at="2026-12-20T00:02:00+00:00",
+        )
+        owners = conn.execute(
+            "SELECT scope,owner_revision,actor_kind FROM ownership WHERE tenant_id=%s AND case_id=%s ORDER BY owner_revision,scope",
+            (tenant_a, case_id),
+        ).fetchall()
+        events = conn.execute(
+            "SELECT event_type,resource_revision FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s ORDER BY sequence",
+            (tenant_a, case_id),
+        ).fetchall()
+        assert returned.mode == stale.mode == "AI" and stale.version == 2
+        assert owners == [("EXECUTION", 1, "HUMAN"), ("REPLY", 1, "HUMAN"),
+                          ("EXECUTION", 2, "AI_AGENT"), ("REPLY", 2, "AI_AGENT")]
+        assert events == [("Conversation.TAKEOVER", 1), ("Conversation.RETURN", 2)]
