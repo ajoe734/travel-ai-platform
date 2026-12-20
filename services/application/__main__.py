@@ -55,6 +55,8 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
             scope = session.switch(context.tenant_id)
             with session.command(scope) as command:
                 try:
+                    if action == "RESUME":
+                        return Onboarding({}).resume(command, channel)
                     return Onboarding({}).change(command, channel, revision, action, **args)
                 except (KeyError, TypeError, ValueError) as exc:
                     raise InvalidApplicationRequest(str(exc)) from exc
@@ -91,6 +93,8 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
         return {"status": work["status"], "order_ref": work_id, "next_step": "請依通知接續"}
 
     def source_reader(context: AuthenticatedContext, work_id: str) -> dict:
+        if journey:
+            return {"work": journey(context, work_id, "trace", {}, "")}
         return {"work": workbench.get_work_status(context.tenant_id, work_id)}
 
     journey = None

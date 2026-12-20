@@ -73,6 +73,12 @@ class InvalidApplicationRequest(ValueError):
     """
 
 
+def _wire(value):
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError("不支援的 API 回應型別")
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -132,7 +138,7 @@ class Application:
             status, payload = 403, self._problem(403, "SCOPE_DENIED", "目前身分沒有此工作範圍", trace_id, retryable=False)
         except (json.JSONDecodeError, UnicodeDecodeError):
             status, payload = 400, self._problem(400, "INVALID_REQUEST", "JSON body 格式無效", trace_id, retryable=False)
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(payload, default=_wire, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         start_response(f"{status} {HTTPStatus(status).phrase}", [("Content-Type", "application/problem+json" if status >= 400 else "application/json"), ("Content-Length", str(len(body))), ("X-Trace-Id", trace_id)])
         return [body]
 
@@ -220,7 +226,10 @@ class Application:
 
     def _rows(self, context: AuthenticatedContext, query: Mapping[str, str]) -> dict[str, Any]:
         self._require(context, "workbench:read")
-        rows = list(self._workbench.get_home_view(context.tenant_id))
+        if self._journey:
+            rows = self._journey.overview(context)
+        else:
+            rows = list(self._workbench.get_home_view(context.tenant_id))
         term = query.get("q", "").strip().casefold()
         if term:
             rows = [row for row in rows if term in str(row.get("objective", "")).casefold()]
@@ -228,6 +237,10 @@ class Application:
 
     def _work(self, context: AuthenticatedContext, work_id: str) -> dict[str, Any]:
         self._require(context, "workbench:read")
+        if self._journey:
+            view = self._journey(context, work_id, "trace", {}, "")
+            if view["work_type"] != "SERVICE_REVISION":
+                return dict(view, status=view["work_status"])
         return self._workbench.get_work_status(context.tenant_id, work_id)
 
     @staticmethod
@@ -348,6 +361,10 @@ class Application:
                     raise _HttpError(400, "INVALID_REQUEST", "limit 必須是整數或 null")
                 merged[key] = str(value)
             return 200, self._rows(context, merged)
+        if method == "GET" and parts == ("v1", "onboarding") and self._journey:
+            self._require(context, "workbench:read", subject=_MERCHANT)
+            return 200, self._onboarding_command(context, {"channel": query.get("channel", "DIRECT"),
+                                                          "action": "RESUME", "expected_revision": 0})
         if method == "POST" and parts == ("v1", "onboarding", "commands"):
             self._require(context, "workbench:write", subject=_MERCHANT)
             if self._onboarding_command is None:

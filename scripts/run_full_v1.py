@@ -165,6 +165,8 @@ def bootstrap(admin, app):
                                     AND n.nspname <> 'information_schema')""").fetchone()[0]
         if fresh:
             migrate.upgrade(conn, migrations, None)
+            for domain in ("organization", "source_context", "onboarding"):
+                conn.execute((ROOT / "services" / domain / "install.sql").read_text())
         require(conn.execute("SELECT to_regclass('public.schema_migrations')").fetchone()[0]
                 and conn.execute("SELECT version,name FROM schema_migrations ORDER BY version").fetchall()
                 == [(m.version, m.name) for m in migrations], "非空資料庫遷移不符，停止寫入")
@@ -172,6 +174,8 @@ def bootstrap(admin, app):
             with conn.transaction():
                 seed.baseline(conn)
                 seed.enroll(conn, seed.DEFAULT, actor, app["user"])
+                conn.execute("""UPDATE store_membership SET store_role='MANAGER'
+                                WHERE actor_id=%s AND login_role=%s""", (actor, app["user"]))
         require(set(conn.execute("SELECT id::text,environment,organization_id FROM tenant").fetchall())
                 == {(x["store"], "TEST", seed.DEFAULT) for x in stores}, "據點不符")
         with db.connect(make_conninfo(**app)) as client:
@@ -216,6 +220,9 @@ def runtime(app, mode, label):
     with db.connect(url) as conn:
         row = conn.execute("""SELECT current_database(),shobj_description(pg_database.oid,'pg_database'),
                               NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb)
+                              AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname='app_role'
+                                              AND (rolsuper OR rolbypassrls OR rolcanlogin))
+                              AND to_regclass('public.onboarding_revision') IS NOT NULL
                               FROM pg_database CROSS JOIN pg_roles
                               WHERE datname=current_database() AND rolname=session_user""").fetchone()
         require(row == (app["dbname"], MARKER, True), "需要隔離資料庫及非管理員登入")

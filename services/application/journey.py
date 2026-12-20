@@ -2,6 +2,8 @@
 import json
 from uuid import UUID
 
+from db.repository import ops_repository
+from services.insights.workflow import review_improvement_effect
 from connectors.idempotency import request_hash
 from services.fulfillment.service import FulfillmentService
 from services.fulfillment.quote_availability import Unavailable
@@ -35,6 +37,17 @@ def trace(conn, tenant, work_id):
         n["required_for_completion"] and (n["status"] != "DELIVERED" or not n["evidence_id"]) for n in notes)
     confirmed = sum(s["status"] == "CONFIRMED" and bool(s["evidence_id"]) for s in segments)
     partial = 0 < confirmed < len(segments)
+    tasks = rows("""SELECT id,operation,status,business_key FROM execution_task
+                    WHERE tenant_id=%(tenant)s AND work_id=%(work)s ORDER BY id""")
+    for task in tasks:
+        audit = ops_repository.assemble_trace(conn, tenant_id=tenant, task_id=task["id"])
+        task["observations"] = audit["attempt_observations"]
+    proposals = rows("""SELECT id,work_id,status,revision FROM change_proposal WHERE tenant_id=%(tenant)s
+                        AND case_id=%(case)s ORDER BY id""")
+    for proposal in proposals:
+        proposal["effect"] = review_improvement_effect(
+            conn, tenant_id=tenant, proposal_id=proposal["id"], revision=proposal["revision"],
+            now=conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat())
     return dict(
         supply_label="部分確認" if partial else None,
         impacts={s["id"]: "尚未確認，須查核銜接與取消條件" for s in segments if s["status"] != "CONFIRMED"},
@@ -70,16 +83,16 @@ def trace(conn, tenant, work_id):
                      (business_key='result:WORK_COMPLETED:'||%(work)s::text OR business_key IN
                      (SELECT 'result:NOTIFICATION_DELIVERED:'||id::text FROM notification_condition
                       WHERE tenant_id=%(tenant)s AND work_id=%(work)s)) ORDER BY id"""),
-        improvements=rows("""SELECT id,work_id,status FROM change_proposal WHERE tenant_id=%(tenant)s
-                             AND case_id=%(case)s ORDER BY id"""),
+        improvements=proposals,
+        recovery=[item for item in ops_repository.recovery_backlog(conn, tenant_id=tenant)
+                  if item["work_id"] == work_id],
         publications=rows("""SELECT p.id,p.channel,p.status,p.observed_version,p.desired_version
                              FROM channel_publication p JOIN service_version v
                              ON (v.tenant_id,v.id)=(p.tenant_id,p.service_version_id)
                              JOIN approval_record a ON (a.tenant_id,a.id)=(v.tenant_id,v.approval_id)
                              JOIN decision_request d ON (d.tenant_id,d.id)=(a.tenant_id,a.decision_id) AND d.revision=a.reviewed_revision
                              WHERE d.tenant_id=%(tenant)s AND d.work_id=%(work)s ORDER BY p.id"""),
-        tasks=rows("""SELECT id,operation,status,business_key FROM execution_task
-                      WHERE tenant_id=%(tenant)s AND work_id=%(work)s ORDER BY id"""),
+        tasks=tasks,
         events=rows("""SELECT sequence,event_type,schema_version,correlation_id FROM work_event
                        WHERE tenant_id=%(tenant)s AND work_id=%(work)s ORDER BY sequence"""),
         evidence=rows("""SELECT id,task_id,evidence_type,external_ref,source_revision FROM completion_evidence
@@ -91,6 +104,17 @@ class Journey:
     def __init__(self, repository, store, currency, customer):
         self.repository, self.store, self.currency, self.customer = repository, store, currency, customer
 
+    def overview(self, context):
+        # 合作渠道僅能讀取工作識別與狀態，不能從列表取得商家決策或內部證據。
+        items = []
+        for work in self.repository.list_works(context.tenant_id):
+            item = dict(work_id=work["id"], status=work["status"])
+            if context.subject_kind == "MERCHANT_USER":
+                item.update(objective=work["objective"], work_type=work["work_type"],
+                            case_id=work["case_id"]["id"])
+            items.append(item)
+        return items
+
     def __call__(self, context, work_id, action, body, key):
         tenant, actor = context.tenant_id, context.actor["actor_id"]
         if tenant != self.store["store"]:
@@ -101,6 +125,11 @@ class Journey:
         except ValueError:
             raise InvalidApplicationRequest("工作識別無效") from None
         with self.repository.short_tx(tenant) as conn:
+            if action != "trace" and not conn.execute(
+                """SELECT 1 FROM store_membership WHERE tenant_id=%s AND actor_id=%s
+                   AND store_role IN ('MANAGER','OPERATOR')""", (tenant, actor)
+            ).fetchone():
+                raise PermissionError
             if action == "trace":
                 return dict(trace(conn, tenant, work_id), synthetic_intake=work_id == self.store["work"])
             if work_id != self.store["work"]:
