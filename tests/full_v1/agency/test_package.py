@@ -126,3 +126,21 @@ def test_two_segments_cannot_be_reported_as_four_or_require_four():
     package = quote(params)
     results = {k: dict(status="CONFIRMED", revision=1, evidence_id=k, operation=k) for k in package["lines"]}
     assert detail(package, results, NOW, LEAD)[0].supply_label == "全部確認"
+
+
+def test_contact_during_hold_keeps_expiry_lookup_and_latest_contact_evidence():
+    params = inputs()
+    params["requirements"] = {"ride": params["requirements"]["ride"]}
+    package = quote(params)
+    rows = {"ride": dict(status="REQUESTED", revision=1, operation="ride")}
+    base = dict(operation="ride", item="ride", quote_hash=request_hash(package))
+    rows["ride"] = apply_result(package, rows, dict(
+        base, revision=1, kind="HELD", hold_until="2026-12-01T00:15:00Z", evidence_id="hold"))
+    before = detail(package, rows, NOW, LEAD)[2]
+    rows["ride"] = apply_result(package, rows, dict(
+        base, revision=2, kind="CONTACT_SENT", evidence_id="contact"))
+    assert rows["ride"]["contact"] == "contact"
+    assert detail(package, rows, NOW, LEAD, existing=before)[2:] == ([], [])
+    state, _, tasks, _ = detail(package, rows, "2026-12-01T00:15:00Z", LEAD,
+                                consent_hash=request_hash(package))
+    assert tasks[0].kind == "CHECK" and state.required_consent

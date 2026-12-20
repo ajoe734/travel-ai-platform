@@ -115,6 +115,8 @@ def apply_result(package, results, event):
     """只接受已驗證的事實。重播去重、證據與儲存在交易邊界處理。"""
     item, kind = event["item"], event["kind"]
     result = results[item].copy()
+    if type(event["revision"]) is not int or not event["evidence_id"].strip():
+        raise ValueError("無效分項版本或證據")
     if (kind not in SUPPLY | FACTS | CHANGES or event["operation"] != result["operation"]
             or event["revision"] != result["revision"] or event["quote_hash"] != request_hash(package)):
         raise ValueError("事件不屬目前組合或分項")
@@ -126,8 +128,11 @@ def apply_result(package, results, event):
     if kind in SUPPLY or kind == "WEATHER_CANCELLED":
         if status in {"CANCELLED", "DECLINED", "EXPIRED"} or (
             status == "CONFIRMED" and kind not in {"CANCELLED", "WEATHER_CANCELLED"}
-        ) or (status == "UNKNOWN" and not event.get("lookup_ref")):
+        ) or (status == "UNKNOWN" and (not (event.get("lookup_ref") or "").strip() or kind == "PENDING")):
             raise ValueError("不可覆寫已知結果或跳過查核")
+        result.pop("contact_at_hold", None)
+        if kind == "HELD":
+            result["contact_at_hold"] = bool(result.get("contact"))
         result.update(status="CANCELLED" if kind == "WEATHER_CANCELLED" else kind,
                       revision=result["revision"] + 1, hold_until=event.get("hold_until"),
                       evidence_id=None if kind in {"PENDING", "UNKNOWN"} else event["evidence_id"])
@@ -141,8 +146,14 @@ def apply_result(package, results, event):
 def _observe(conn, work, package, results, event, now, consent):
     item, kind = event["item"], event["kind"]
     result = apply_result(package, results, event)
-    if kind == "PROMISED" and not consent:
-        raise ValueError("缺少本版旅客同意")
+    if kind == "PROMISED":
+        if not consent or any(r["status"] != "CONFIRMED" for r in results.values()):
+            raise ValueError("缺少本版旅客同意或完整供應確認")
+        for line in package["lines"].values():
+            _source(conn, line["offer"]["price_source"])
+            _source(conn, line["offer"]["inventory_source"])
+    if kind in CHANGES and not event["channel"].strip():
+        raise ValueError("缺少異動通知渠道")
     evidence_type = "SUPPLY_" + result["status"] if kind in SUPPLY | {"WEATHER_CANCELLED"} else kind
     ref = package["lines"][item]["offer"]["inventory_source"]["external_ref"]
     if not conn.execute("""
@@ -160,6 +171,7 @@ def _observe(conn, work, package, results, event, now, consent):
     payload = dict(event=event, result=result)
     if kind in CHANGES:
         payload["impacts"] = impacts(package, item)
+        payload["affected_results"] = {key: results[key] for key in payload["impacts"]}
         key = "agency.change:" + request_hash([work["tenant_id"], work["id"], event["event_id"]])
         payload["notification"] = full_v1.queue_notification(
             conn, tenant_id=work["tenant_id"], work_id=work["id"], notification_id=_id(key),
@@ -224,7 +236,8 @@ def _schedule(conn, work, state, results, now):
             ON CONFLICT (tenant_id,task_id) DO UPDATE SET due_at=EXCLUDED.due_at,state='SCHEDULED'""",
                      (work["tenant_id"], work["id"], task["id"], result["source_id"],
                       result["source_revision"], spec.run_at))
-    return cancelled
+    due = holds.plan_work(state, case_id=work["case_id"], origins=origins, now=now)
+    return cancelled, due
 
 
 def process(conn, *, tenant_id, actor_id, case_id, work_id, lead, issue=None, event=None):
@@ -271,7 +284,12 @@ def process(conn, *, tenant_id, actor_id, case_id, work_id, lead, issue=None, ev
                 history[eid] = _observe(conn, work, package, results, event, now, consent)
                 results[event["item"]] = history[eid]["result"]
         state, wake, _, _ = detail(package, results, now, lead, previous=previous, consent_hash=consent)
-        cancelled = {} if closed else _schedule(conn, work, state, results, parse_timestamp(now))
+        cancelled, due = ({}, []) if closed else _schedule(conn, work, state, results, parse_timestamp(now))
+        notifications = {str(nid): {"status": status, "evidence_id": str(proof) if proof else None}
+                         for nid, status, proof in conn.execute(
+                             """SELECT id,status,evidence_id FROM notification_condition
+                                WHERE tenant_id=%s AND work_id=%s""", (tenant_id, work_id))}
         return dict(package=package, previous=previous, decision_id=decision, results=results,
                     history=history, state=state, next_wakeup=wake, stale=cancelled,
+                    notifications=notifications, due=due,
                     completion_conditions=work["completion_conditions"])

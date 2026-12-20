@@ -90,11 +90,19 @@ def compose(catalog, scope: Scope, case_id, requirements, party, now, deadline,
                 reason=reason, expires_at=expiry)
 
 
+def _line_terms(row):
+    # 只刷新相同版本的觀察時間不算單段改約，整份報價仍綁定完整來源。
+    offer = row["offer"].copy()
+    for field in ("price_source", "inventory_source"):
+        offer[field] = {key: value for key, value in offer[field].items() if key != "observed_at"}
+    return request_hash(dict(detail=row["detail"], offer=offer))
+
+
 def quotation(package):
     binding = package["binding"]
     scope = Scope(binding["tenant_id"], binding["work_id"], binding["quote_id"])
     lines = frozenset(Line(item, row["offer"]["kind"], row["offer"]["currency"],
-                           int(row["offer"]["total_amount_minor_units"]), request_hash(row))
+                           int(row["offer"]["total_amount_minor_units"]), _line_terms(row))
                       for item, row in package["lines"].items())
     return Quote(scope, package["revision"], request_hash(package), lines)
 
@@ -123,8 +131,9 @@ def detail(package, results, now, lead: timedelta, *, previous=None, consent_has
             parse_timestamp(info["due_at"]), info["connection_impact"], info["cancellation_impact"],
             frozenset(info["depends_on"]), parse_timestamp(result["hold_until"])
             if result.get("hold_until") else None, result.get("evidence_id"),
-            bool(result.get("contact"))))
-    valid = consent_hash == current.content_hash and instant < parse_timestamp(package["expires_at"])
+            result.get("contact_at_hold", bool(result.get("contact")))))
+    expired_hold = any(row.hold_until and row.hold_until <= instant for row in rows)
+    valid = not expired_hold and consent_hash == current.content_hash and instant < parse_timestamp(package["expires_at"])
     state = aggregate_itinerary(rows, quote=current, now=instant, lead=lead,
                                 previous=quotation(previous) if previous else None,
                                 valid_consent=current if valid else None)
