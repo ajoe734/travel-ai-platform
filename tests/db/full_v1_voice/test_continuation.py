@@ -1,0 +1,55 @@
+"""正式 PostgreSQL 會話及執行資料，媒體與外部操作採合成資料。"""
+from uuid import uuid4
+
+import pytest
+
+from db.repository import db, voice_repository
+from services.voice.errors import VoiceStateConflict
+from services.voice.media import MediaPolicy
+from services.voice.service import VoiceService
+from tests.db.full_v1_voice.test_resume_playback_fence import disconnect
+from tests.db.full_v1_voice.test_voice_event_ordering import call
+
+
+def test_unused_challenge_from_previous_disconnect(conn, tenant_a, call):
+    voice, scope, _ = call
+    with db.tenant_transaction(conn, tenant_a):
+        first = disconnect(voice, conn, scope)
+        sibling = voice.issue_resume_challenge(conn, **scope, proof="second", expires_at="infinity")
+        assert voice.resume_session(conn, **first)["status"] == "ACTIVE"
+    with db.tenant_transaction(conn, tenant_a):
+        fresh = disconnect(voice, conn, scope)
+        assert voice.resume_session(conn, **scope, challenge_id=sibling, proof="second") is None
+        assert voice.resume_session(conn, **fresh)["status"] == "ACTIVE"
+
+
+@pytest.mark.parametrize("retain", [False, True])
+def test_independent_media(conn, tenant_a, case_factory, retain):
+    case = dict(tenant_id=tenant_a, case_id=case_factory(tenant_a))
+    policy = MediaPolicy(live=True, retain_transcript=retain)
+    voice = VoiceService(media_policy_lookup=lambda *_: policy)
+    params = dict(**case, transport="WEBRTC", provider_session_ref=str(uuid4()),
+                  recording_policy={"recording": False}, recording_notice_given=False)
+    media = dict(**case, producer_ref="chat", source_event_id="one",
+                 media_kind="AUDIO_MESSAGE", asset_ref="private://audio")
+    with db.tenant_transaction(conn, tenant_a):
+        session = voice.create_session(conn, **params)
+        scope = dict(tenant_id=tenant_a, session_id=session["id"])
+        voice.start_session(conn, **scope)
+        voice.record_turn(conn, **scope, status="FINAL", expected_owner_revision=0,
+                          expected_demand_revision=1, transcript_ref="private://answer")
+        turn = voice_repository.latest_turn(conn, **scope)
+        assert turn["transcript_ref"] == ("private://answer" if retain else None)
+        pid = voice.create_playback(conn, **scope, demand_revision=1)
+        with pytest.raises(VoiceStateConflict):
+            voice.receive_asynchronous_media(conn, **media)
+        policy = MediaPolicy(audio_message=True)
+        assert voice.receive_asynchronous_media(conn, **media)
+        assert not voice.receive_asynchronous_media(conn, **media)
+        events = voice.media_events(conn, **scope)
+        assert {e["kind"] for e in events} == {"session", "recognition", "playback", "audio_message"}
+        assert all(e["text"] for e in events) and "private://" not in repr(events)
+        with pytest.raises(VoiceStateConflict):
+            voice.create_session(conn, **dict(params, provider_session_ref=str(uuid4())))
+        with pytest.raises(VoiceStateConflict):
+            voice.set_playback_status(conn, tenant_id=tenant_a, playback_id=pid, status="PLAYING")
