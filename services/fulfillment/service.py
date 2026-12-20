@@ -1142,8 +1142,12 @@ class FulfillmentService:
                     reason="訂單已確認，待核對通知計畫與聯絡方式", owner=SYSTEM_ACTOR, due_at=_add_seconds(now, 3600),
                 )
                 return {"task": task, "work": work, "evidence": evidence}
-        obligations = work_repository.list_outstanding_obligations(conn, tenant_id=tenant_id, work_id=work_id)
-        if any(obligations.values()) or not all(c.get("satisfied") is True for c in conditions):
+        # 舊版 v1 只有原完成條件。現行訂位契約另含據點通知與供應責任。
+        if work["completion_contract_version"] == "booking-completion-v1":
+            obligations = work_repository.list_outstanding_obligations(conn, tenant_id=tenant_id, work_id=work_id)
+            if any(obligations.values()):
+                return {"task": task, "work": work, "evidence": evidence}
+        if not all(c.get("satisfied") is True for c in conditions):
             return {"task": task, "work": work, "evidence": evidence}
         work = work_repository.update_work_status(
             conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="COMPLETED",
