@@ -28,12 +28,25 @@
 | `GET /v1/workbench/home` | `workbench:read` | 與 `/v1/works` 共用同一 Workbench 投影。 |
 | `GET /v1/search?q=` | `workbench:read` | 在同一 tenant 的總覽投影搜尋。 |
 | `GET /v1/links/work/{id}` | `workbench:read` | 通知／搜尋／客服深連結讀取同一工作；跨店與不存在皆不揭露。 |
+| `GET /v1/works/{id}/notifications` | `workbench:read` | 先驗證同一 Work，再讀取 FV1-DELIVERY 的通知中心。 |
 | `POST /v1/workbench/works` | `workbench:write` | 交代服務改版工作，委派 `propose_service_revision`。 |
 | `POST /v1/workbench/works/{id}/input` | `workbench:write` | 補齊素材／權利資料。 |
 | `POST /v1/workbench/works/{id}/request-decision` | `workbench:write` | 建立綁定當前內容版本的決策。 |
 | `POST /v1/workbench/decisions/{id}/submit` | `workbench:write` | 使用 revision/hash 提交決策，絕不由 HTTP 層執行外部操作。 |
 | `GET /v1/traveler/works/{id}` | `traveler:work:read` | 旅客安全投影。 |
 | `POST /v1/partner/workbench/query` | `partner:workbench:read` | 合作渠道唯讀查詢，走相同 read boundary。 |
+| `POST /v1/onboarding/commands` | `workbench:write` | 注入 FV1-ONBOARD 的命令 adapter；context 不由 payload 指定。 |
+| `POST /v1/conversations/inbound` | `workbench:write` | 注入 FV1-CHANNELS 的耐久收件 adapter，回覆 202 不等於外部結果完成。 |
+
+決策建立一律呼叫 `request_decision_with_nonce`，回傳的 nonce 必須由受信任
+確認流程以 `X-Approval-Nonce` 送回；提交同時傳入 session 導出的 actor、verified
+actor reference 與 `Idempotency-Key`。沒有 nonce 時回 `UNVERIFIED_APPROVAL_REJECTED`，
+不得退回既有六參數的直接 UPDATE 路徑。
+
+path 採完整 segment 比對，query/body 任意巢狀出現 tenant、actor、role、scope、
+subject 或 capabilities 宣告皆回 `UNTRUSTED_CONTEXT_CLAIM`。登入成功但沒有 tenant
+scope 會回 `SCOPE_DENIED`；Static dev resolver 亦會拒絕過期或已撤回 token。
+`return-to-ai` 的 AI owner 是組裝時注入，不接受 request payload 自稱角色。
 
 `GET /v1/works` 的 `view_state` 為 `EMPTY` 或 `READY`；個別 work 的
 `WAITING_INPUT`、`WAITING_DECISION`、`WAITING_EXTERNAL`、`UNKNOWN`、`RUNNING`、
