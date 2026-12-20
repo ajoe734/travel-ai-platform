@@ -6,6 +6,7 @@ channel. A successful website readback never updates an OTA row.
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any, TYPE_CHECKING
 if TYPE_CHECKING:
     import psycopg
@@ -17,6 +18,33 @@ _PUBLICATION_COLUMNS = [
     "external_reference", "reconciliation_token", "observed_at", "failure_reason", "revision",
     "created_at", "updated_at",
 ]
+
+DISPATCH_RECOVERY_IN_FLIGHT_REASON = "DISPATCH_RECOVERY_REQUIRED"
+RECONCILIATION_IN_FLIGHT_REASON = "RECONCILIATION_IN_FLIGHT"
+IN_FLIGHT_RECONCILIATION_REASONS = (
+    DISPATCH_RECOVERY_IN_FLIGHT_REASON,
+    RECONCILIATION_IN_FLIGHT_REASON,
+)
+PUBLICATION_EVIDENCE_AGGREGATE_TYPE = "channel_publication"
+PUBLICATION_EVIDENCE_EVENT_TYPE = "ChannelPublication.LIVE_VERIFIED"
+PUBLICATION_EVIDENCE_SCHEMA_VERSION = "v1"
+
+
+def _normalize_evidence_refs(
+    evidence_refs: tuple[str, ...] | list[str] | None,
+    *,
+    required: bool,
+) -> tuple[str, ...] | None:
+    """Validate opaque verification evidence references without stripping them."""
+    if evidence_refs is None:
+        if required:
+            raise ValueError("LIVE_EVIDENCE_REFS_REQUIRED")
+        return None
+    if not isinstance(evidence_refs, (tuple, list)) or not evidence_refs:
+        raise ValueError("INVALID_EVIDENCE_REFS")
+    if not all(isinstance(ref, str) and ref.strip() for ref in evidence_refs):
+        raise ValueError("INVALID_EVIDENCE_REFS")
+    return tuple(evidence_refs)
 
 def create_service_version(conn: Any, *, tenant_id: str, version_id: str, service_id: str,
                            version: int, base_version: int | None, content: dict[str, Any], change_diff: dict[str, Any],
@@ -86,14 +114,154 @@ def get_publication_service_version(conn: Any, *, tenant_id: str, publication_id
 def observe_publication(conn: Any, *, tenant_id: str, publication_id: str, expected_revision: int,
                         status: str, submitted_version: int | None = None, observed_version: int | None = None,
                         external_reference: str | None = None, reconciliation_token: str | None = None,
-                        observed_at: str | None = None, failure_reason: str | None = None) -> dict[str, Any] | None:
-    row=conn.execute("""UPDATE channel_publication SET status=%s,
+                        observed_at: str | None = None, failure_reason: str | None = None,
+                        evidence_refs: tuple[str, ...] | list[str] | None = None) -> dict[str, Any] | None:
+    normalized_refs = _normalize_evidence_refs(evidence_refs, required=(status == "LIVE"))
+    row = conn.execute("""UPDATE channel_publication SET status=%s,
       submitted_version=COALESCE(%s,submitted_version), observed_version=COALESCE(%s,observed_version),
-      external_reference=COALESCE(%s,external_reference), reconciliation_token=COALESCE(%s,reconciliation_token),
-      observed_at=COALESCE(%s,observed_at), failure_reason=COALESCE(%s,failure_reason), revision=revision+1
-      WHERE tenant_id=%s AND id=%s AND revision=%s RETURNING """+", ".join(_PUBLICATION_COLUMNS),
-      (status,submitted_version,observed_version,external_reference,reconciliation_token,observed_at,failure_reason,tenant_id,publication_id,expected_revision)).fetchone()
-    return row_as_dict(_PUBLICATION_COLUMNS,row) if row else None
+      external_reference=COALESCE(%s,external_reference),
+      reconciliation_token=COALESCE(NULLIF(%s, ''), reconciliation_token, %s),
+      observed_at=COALESCE(%s,observed_at),
+      failure_reason=CASE
+        WHEN %s IN ('LIVE','PENDING') THEN NULL
+        ELSE COALESCE(
+          %s,
+          CASE
+            WHEN failure_reason IN ('DISPATCH_RECOVERY_REQUIRED','RECONCILIATION_IN_FLIGHT') THEN NULL
+            ELSE failure_reason
+          END
+        )
+      END,
+      revision=revision+1
+      WHERE tenant_id=%s AND id=%s AND revision=%s
+        AND status NOT IN ('LIVE','BLOCKED','FAILED')
+      RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
+      (status, submitted_version, observed_version, external_reference, reconciliation_token,
+       reconciliation_token, observed_at, status, failure_reason,
+       tenant_id, publication_id, expected_revision)).fetchone()
+    if not row:
+        return None
+    updated = row_as_dict(_PUBLICATION_COLUMNS, row)
+    if normalized_refs is not None:
+        observed_at_val = updated.get("observed_at") or observed_at
+        if observed_at_val is None:
+            raise ValueError("PUBLICATION_EVIDENCE_OBSERVED_AT_REQUIRED")
+        observed_at_iso = (
+            observed_at_val.isoformat()
+            if hasattr(observed_at_val, "isoformat")
+            else str(observed_at_val)
+        )
+        event_type = (
+            PUBLICATION_EVIDENCE_EVENT_TYPE
+            if updated["status"] == "LIVE"
+            else f"ChannelPublication.{updated['status']}"
+        )
+        payload = {
+            "tenant_id": updated["tenant_id"],
+            "publication_id": updated["id"],
+            "service_version_id": updated["service_version_id"],
+            "business_key": updated["business_key"],
+            "channel": updated["channel"],
+            "connector_account_id": updated["connector_account_id"],
+            "environment": updated["environment"],
+            "desired_version": updated["desired_version"],
+            "observed_version": updated["observed_version"],
+            "source_revision": (
+                str(updated["observed_version"])
+                if updated["observed_version"] is not None
+                else None
+            ),
+            "status": updated["status"],
+            "external_reference": updated["external_reference"],
+            "observed_at": observed_at_iso,
+            "publication_revision": updated["revision"],
+            "evidence_refs": list(normalized_refs),
+        }
+        conn.execute(
+            """INSERT INTO outbox_event
+               (tenant_id, id, aggregate_type, aggregate_id, sequence, event_type,
+                schema_version, causation_id, correlation_id, resource_revision, payload, occurred_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (
+                updated["tenant_id"],
+                str(uuid.uuid4()),
+                PUBLICATION_EVIDENCE_AGGREGATE_TYPE,
+                updated["id"],
+                updated["revision"],
+                event_type,
+                PUBLICATION_EVIDENCE_SCHEMA_VERSION,
+                None,
+                updated["service_version_id"],
+                updated["revision"],
+                json.dumps(payload, default=str),
+                observed_at_iso,
+            ),
+        )
+        updated["evidence_refs"] = normalized_refs
+    return updated
+
+
+def list_publication_evidence(
+    conn: Any,
+    *,
+    tenant_id: str,
+    publication_id: str,
+) -> list[dict[str, Any]]:
+    """Return immutable LIVE verification evidence records linked to one publication."""
+    columns = [
+        "tenant_id", "id", "aggregate_id", "sequence", "event_type",
+        "schema_version", "correlation_id", "resource_revision", "payload",
+        "occurred_at", "created_at",
+    ]
+    rows = conn.execute(
+        """SELECT tenant_id, id, aggregate_id, sequence, event_type,
+                  schema_version, correlation_id, resource_revision, payload,
+                  occurred_at, created_at
+           FROM outbox_event
+           WHERE tenant_id=%s
+             AND aggregate_type=%s
+             AND aggregate_id=%s
+             AND event_type=%s
+           ORDER BY sequence ASC, id ASC""",
+        (
+            tenant_id,
+            PUBLICATION_EVIDENCE_AGGREGATE_TYPE,
+            publication_id,
+            PUBLICATION_EVIDENCE_EVENT_TYPE,
+        ),
+    ).fetchall()
+    records: list[dict[str, Any]] = []
+    for raw in rows:
+        item = row_as_dict(columns, raw)
+        payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+        refs = payload.get("evidence_refs")
+        normalized_refs = tuple(refs) if isinstance(refs, (list, tuple)) else ()
+        records.append({
+            "event_id": item["id"],
+            "tenant_id": item["tenant_id"],
+            "publication_id": item["aggregate_id"],
+            "service_version_id": item["correlation_id"],
+            "business_key": payload.get("business_key"),
+            "channel": payload.get("channel"),
+            "connector_account_id": payload.get("connector_account_id"),
+            "environment": payload.get("environment"),
+            "desired_version": payload.get("desired_version"),
+            "observed_version": payload.get("observed_version"),
+            "source_revision": payload.get("source_revision"),
+            "status": payload.get("status"),
+            "external_reference": payload.get("external_reference"),
+            "publication_revision": (
+                item["resource_revision"]
+                if item["resource_revision"] is not None
+                else item["sequence"]
+            ),
+            "evidence_refs": normalized_refs,
+            "observed_at": item["occurred_at"],
+            "event_type": item["event_type"],
+            "schema_version": item["schema_version"],
+            "created_at": item["created_at"],
+        })
+    return records
 
 def claim_publication_dispatch(conn: Any, *, tenant_id: str, publication_id: str,
                                expected_revision: int) -> dict[str, Any] | None:
@@ -109,13 +277,49 @@ def claim_publication_dispatch(conn: Any, *, tenant_id: str, publication_id: str
       (tenant_id, publication_id, expected_revision)).fetchone()
     return row_as_dict(_PUBLICATION_COLUMNS, row) if row else None
 
-def claim_publication_reconciliation(conn: Any, *, tenant_id: str, publication_id: str,
-                                     expected_revision: int) -> dict[str, Any] | None:
-    """CAS-reserve one PENDING/UNKNOWN readback without changing its meaning."""
-    row = conn.execute("""UPDATE channel_publication SET revision=revision+1
-      WHERE tenant_id=%s AND id=%s AND revision=%s AND status IN ('PENDING','UNKNOWN')
-      RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
-      (tenant_id, publication_id, expected_revision)).fetchone()
+def claim_publication_reconciliation(
+    conn: Any,
+    *,
+    tenant_id: str,
+    publication_id: str,
+    expected_revision: int,
+    dispatch_stale_before: str | None = None,
+) -> dict[str, Any] | None:
+    """CAS-reserve one PENDING/UNKNOWN row, or transition an expired DISPATCHING row to UNKNOWN.
+
+    When ``dispatch_stale_before`` is provided, it must be strictly earlier
+    than PostgreSQL's transaction timestamp ``now()`` (the same value written
+    by ``set_updated_at()`` in migration 0001), guaranteeing that every newly
+    claimed row commits with ``updated_at > dispatch_stale_before`` and cannot
+    be preempted by reusing the same cutoff.
+    """
+    if dispatch_stale_before is None:
+        row = conn.execute("""UPDATE channel_publication
+          SET failure_reason='RECONCILIATION_IN_FLIGHT',
+              revision=revision+1
+          WHERE tenant_id=%s AND id=%s AND revision=%s
+            AND status IN ('PENDING','UNKNOWN')
+            AND COALESCE(failure_reason, '') NOT IN ('DISPATCH_RECOVERY_REQUIRED','RECONCILIATION_IN_FLIGHT')
+          RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
+          (tenant_id, publication_id, expected_revision)).fetchone()
+    else:
+        row = conn.execute("""UPDATE channel_publication
+          SET status=CASE WHEN status='DISPATCHING' THEN 'UNKNOWN' ELSE status END,
+              submitted_version=CASE WHEN status='DISPATCHING' THEN COALESCE(submitted_version, desired_version) ELSE submitted_version END,
+              reconciliation_token=CASE WHEN status='DISPATCHING' THEN COALESCE(reconciliation_token, '') ELSE reconciliation_token END,
+              failure_reason=CASE
+                WHEN status='DISPATCHING' THEN 'DISPATCH_RECOVERY_REQUIRED'
+                WHEN failure_reason='DISPATCH_RECOVERY_REQUIRED' THEN 'DISPATCH_RECOVERY_REQUIRED'
+                ELSE 'RECONCILIATION_IN_FLIGHT'
+              END,
+              revision=revision+1
+          WHERE tenant_id=%s AND id=%s AND revision=%s
+            AND %s::timestamptz < now()
+            AND updated_at <= %s::timestamptz
+            AND status IN ('DISPATCHING','PENDING','UNKNOWN')
+          RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
+          (tenant_id, publication_id, expected_revision,
+           dispatch_stale_before, dispatch_stale_before)).fetchone()
     return row_as_dict(_PUBLICATION_COLUMNS, row) if row else None
 
 def has_newer_live_publication(conn: Any, *, tenant_id: str, publication_id: str) -> bool:

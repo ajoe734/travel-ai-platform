@@ -31,7 +31,7 @@ class ResultSafetyTest(unittest.TestCase):
                 expected_revision=1,
                 result=Succeeded(
                     external_reference="website-listing",
-                    data={},
+                    data={"observed_sales_state": "LIVE_VERIFIED"},
                     evidence_refs=("evidence-1",),
                     observed_at="2026-11-27T00:00:00Z",
                     source_revision="2",
@@ -41,6 +41,7 @@ class ResultSafetyTest(unittest.TestCase):
         self.assertEqual(row["status"], "LIVE")
         self.assertEqual(row["publication_id"], "website-publication")
         self.assertEqual(row["observed_version"], 2)
+        self.assertEqual(row["evidence_refs"], ("evidence-1",))
         observe.assert_called_once()
 
     def test_source_revision_must_match_before_live(self):
@@ -50,7 +51,7 @@ class ResultSafetyTest(unittest.TestCase):
         repo=_Repo(); svc=PublicationService()
         with patch("services.publication.service.publications.get_publication", return_value=repo.row), patch("services.publication.service.publications.observe_publication", side_effect=lambda _conn, **kw: kw) as observe:
             row=svc.record_connector_result(None, tenant_id="t", publication_id="p", expected_revision=1,
-                result=Succeeded(external_reference="x", data={}, evidence_refs=("evidence-1",), observed_at="2026-11-27T00:00:00Z", source_revision="1"), now="2026-11-27T00:00:00Z")
+                result=Succeeded(external_reference="x", data={"observed_sales_state": "LIVE_VERIFIED"}, evidence_refs=("evidence-1",), observed_at="2026-11-27T00:00:00Z", source_revision="1"), now="2026-11-27T00:00:00Z")
         self.assertEqual(row, repo.row)
         observe.assert_not_called()
 
@@ -59,8 +60,8 @@ class ResultSafetyTest(unittest.TestCase):
         from unittest.mock import patch
         current = {"revision": 1, "desired_version": 2, "status": "PENDING", "external_reference": "ota-2"}
         svc = PublicationService()
-        stale = Succeeded("ota-2", {}, ("old-evidence",), "2026-11-27T00:00:00Z", source_revision="1")
-        fresh = Succeeded("ota-2", {}, ("new-evidence",), "2026-11-27T00:00:01Z", source_revision="2")
+        stale = Succeeded("ota-2", {"observed_sales_state": "LIVE_VERIFIED"}, ("old-evidence",), "2026-11-27T00:00:00Z", source_revision="1")
+        fresh = Succeeded("ota-2", {"observed_sales_state": "LIVE_VERIFIED"}, ("new-evidence",), "2026-11-27T00:00:01Z", source_revision="2")
         with patch("services.publication.service.publications.get_publication", return_value=current), patch(
             "services.publication.service.publications.observe_publication", side_effect=lambda _conn, **kw: kw
         ) as observe, patch("services.publication.service.publications.has_newer_live_publication", return_value=False):
@@ -120,13 +121,14 @@ class ResultSafetyTest(unittest.TestCase):
     def test_late_old_version_readback_cannot_overwrite_newer_live_target(self):
         from unittest.mock import patch
         current = {"revision": 4, "desired_version": 1, "status": "PENDING", "external_reference": "ota-1"}
-        result = Succeeded("ota-1", {}, ("evidence",), "now", source_revision="1")
+        result = Succeeded("ota-1", {"observed_sales_state": "LIVE_VERIFIED"}, ("evidence",), "now", source_revision="1")
         with patch("services.publication.service.publications.get_publication", return_value=current), patch(
             "services.publication.service.publications.has_newer_live_publication", return_value=True
-        ), patch("services.publication.service.publications.observe_publication") as observe:
+        ) as newer_live, patch("services.publication.service.publications.observe_publication") as observe:
             saved = PublicationService().record_connector_result(None, tenant_id="t", publication_id="v1", expected_revision=4,
                                                                  result=result, now="now")
         self.assertEqual(saved, current)
+        newer_live.assert_called_once()
         observe.assert_not_called()
 
 
