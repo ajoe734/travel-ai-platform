@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import NAMESPACE_URL, uuid5
 
+from connectors.types import SideEffect
 from db.repository import ops_repository as ops, work_repository
 from services.execution.worker import ExecutionWorker, PostgresExecutionStorage, _extract_connector_identity
 from services.ops.logging import structured_operation_log
@@ -66,10 +67,16 @@ class _Storage(PostgresExecutionStorage):
         identity = _extract_connector_identity(self.connector)
         account, env = identity["account_id"], identity["environment"]
         rule = self.policies.get((tenant, account, env, task["operation"], kind))
-        if (not rule or identity["tenant_id"] != tenant or not account
+        # ExecutionWorker 的 _call_dispatch 目前只實作 OTA 發布，其他領域保留原服務。
+        if (task["operation"] != "publication.update" or not rule or identity["tenant_id"] != tenant or not account
                 or env not in ("TEST", "SANDBOX", "PRODUCTION")
-                or (kind == "DISPATCH") != (rule.operation == task["operation"])):
+                or rule.operation != {"DISPATCH": "publication.update", "RECONCILE": "publication.read"}.get(kind)):
             raise _Hold(tenant, task, "UNVERIFIED")
+        descriptor = self.connector.describe_capability(rule.operation)
+        effect = SideEffect.READ if kind == "RECONCILE" else SideEffect.WRITE
+        if (descriptor.capability_key != rule.operation or descriptor.side_effect != effect
+                or not descriptor.is_callable()):
+            raise _Hold(tenant, task, "CAPABILITY_UNAVAILABLE")
         bucket = str(uuid5(NAMESPACE_URL, f"{tenant}/{account}/{env}/{rule.operation}"))
         now, until = ops.operation_window(conn, tenant_id=tenant, bucket=bucket,
                                           window=rule.window, limit=rule.limit)
@@ -88,6 +95,8 @@ class _Storage(PostgresExecutionStorage):
 class RecoveryWorker(ExecutionWorker):
     """每個連線獨立設定，沿用 dispatch_task、reconcile_task、tick_work 與到期排程。"""
     def __init__(self, connection_factory, *, actor_id, connector, policies):
+        if not actor_id:
+            raise ValueError("需要據點執行身分")
         super().__init__(_Storage(connection_factory, actor_id, connector, policies), connector)
 
     def dispatch_task(self, *args, **kwargs):
@@ -101,6 +110,25 @@ class RecoveryWorker(ExecutionWorker):
             return super().reconcile_task(*args, **kwargs)
         except _Hold as hold:
             return hold.result
+
+
+def incident_report(ctx, *, source_account, environment, source_kind, operation=None,
+                    channel=None, source_revision=None):
+    """據點管理者及營運人員檢視。支援票不得進入此入口。"""
+    ctx.require("MANAGER", "OPERATOR")
+    conn = ctx.conn
+    affected = ops.affected_operations(
+        conn, tenant_id=ctx.tenant, source_account=source_account, environment=environment,
+        source_kind=source_kind, channel=channel, operation=operation, source_revision=source_revision)
+    impacted = {row["task_id"]: row for row in affected}
+    backlog = ops.recovery_backlog(conn, tenant_id=ctx.tenant)
+    for row in backlog:
+        match = impacted.get(row["task_id"])
+        row["matched_source"] = match is not None
+        if match:
+            row["source_status"] = match["source_status"]
+            row["last_outcome"] = match["last_outcome"]
+    return backlog
 
 
 def inspect_connection(conn, *, tenant_id, actor_id, approval_id):

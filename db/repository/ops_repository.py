@@ -1,4 +1,4 @@
-"""Read-only, tenant-scoped operational trace and alert projections for ENG-09.
+"""Tenant-scoped operational projections and TX1 quota checks for ENG-09.
 
 Callers must use :func:`db.repository.db.tenant_transaction`; the queries do
 not set a tenant themselves.  That keeps the application role/RLS boundary
@@ -106,6 +106,21 @@ def _valid_notification(tenant: str, snapshot: dict, digest: str, result: dict) 
         return False
 
 
+# 正式售後的 task.operation 是 aftercare.refund，收款方操作仍是 refund。
+# 僅在同一補救動作、根任務、工作與業務鍵均吻合時跨操作關聯。
+_REFUND_BINDING = """
+    r.tenant_id=t.tenant_id AND r.business_key=t.business_key AND (
+        (r.operation=t.operation)
+        OR (t.operation='aftercare.refund' AND r.operation='refund'
+            AND r.id=r.remedy_action_id AND r.id=t.id AND EXISTS (
+                SELECT FROM remedy_action a
+                WHERE (a.tenant_id,a.id,a.root_task_id,a.work_id,a.business_key)=
+                      (t.tenant_id,r.id,t.id,t.work_id,t.business_key)
+                  AND a.action_type='REFUND'
+            ))
+    )"""
+
+
 def affected_operations(
     conn: psycopg.Connection, *, tenant_id: str, source_account: str, environment: str,
     operation: str | None = None, source_revision: str | None = None,
@@ -196,10 +211,9 @@ def affected_operations(
                     AND o.id::text=t.request_snapshot->>'transaction_id'
               )"""
     elif source_kind == "refund":
-        binding = """
+        binding = f"""
             SELECT r.state FROM refund r
-            WHERE r.tenant_id=t.tenant_id AND r.operation=t.operation
-              AND r.business_key=t.business_key AND r.connector_account_id=%(account)s::uuid
+            WHERE {_REFUND_BINDING} AND r.connector_account_id=%(account)s::uuid
               AND r.environment=%(environment)s
               AND (%(revision)s::text IS NULL OR r.source_revision=%(revision)s)"""
     elif source_kind == "completion_evidence":
@@ -271,15 +285,21 @@ def operation_window(conn, *, tenant_id, bucket, window, limit):
 
 def recovery_backlog(conn, *, tenant_id):
     """商家維運用的責任清單，無法歸到來源的工作也保留。"""
-    result = conn.execute("""
+    result = conn.execute(f"""
         SELECT t.tenant_id,t.work_id,t.id,t.operation,t.status,t.deadline,t.next_run_at,
-               t.lease_until,s.state,s.due_at,r.state,n.status
+               t.lease_until,s.state,s.due_at,r.state,coalesce(n.status,m.state)
         FROM execution_task t
         LEFT JOIN operation_schedule s ON (s.tenant_id,s.work_id,s.task_id)=(t.tenant_id,t.work_id,t.id)
-        LEFT JOIN refund r ON (r.tenant_id,r.operation,r.business_key)=(t.tenant_id,t.operation,t.business_key)
+        LEFT JOIN refund r ON {_REFUND_BINDING}
+        LEFT JOIN remedy_action a ON (a.tenant_id,a.id,a.root_task_id,a.work_id,a.business_key)=
+            (t.tenant_id,t.id,t.id,t.work_id,t.business_key) AND t.operation LIKE 'aftercare.%%'
+        LEFT JOIN remedy_notification m ON (m.tenant_id,m.remedy_action_id)=(a.tenant_id,a.id)
+            AND m.business_key='result:' || a.id::text
         LEFT JOIN notification_condition n ON (n.tenant_id,n.work_id,n.business_key)=
             (t.tenant_id,t.work_id,t.business_key) AND t.operation=%s
-        WHERE t.tenant_id=%s AND t.kind='ACTION' AND t.status NOT IN ('DONE','FAILED','CANCELLED')
+        WHERE t.tenant_id=%s AND t.kind='ACTION'
+          AND (t.status NOT IN ('DONE','FAILED','CANCELLED') OR m.state IN ('PENDING','FAILED')
+               OR n.status IN ('QUEUED','ACCEPTED','UNKNOWN','FAILED'))
         ORDER BY t.deadline,t.id
     """, (NOTIFICATION_OPERATION, tenant_id))
     return _rows(["tenant_id", "work_id", "task_id", "operation", "status", "deadline",
