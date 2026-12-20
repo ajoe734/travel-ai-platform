@@ -39,3 +39,6 @@
 
 - [跨專案重用與完整進度複核](17-cross-project-reuse-and-progress-audit.md)：DRTS 語音 runtime 重用、RAGFlow、Travel／DRTS 實際進度及後續工作。
 - [ADR 0008](../../adr/0008-drts-voice-and-ragflow-adoption.md)：正式記錄 DRTS 語音與成熟 RAG 引擎的採用方向。
+
+- [統一文字與語音客服架構](18-unified-text-voice-conversation-architecture.md)：共用 Conversation Thread、Case／Work、Agent、知識搜尋、授權、跨渠道身份及真人接手。
+- [統一對話工程 Tasks](../../collaboration/unified-conversation-implementation-tasks.md)：UCV-01～12 的依賴、交付、write scope、測試與 Definition of Done。
