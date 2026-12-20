@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 from io import BytesIO
-import base64
 from wsgiref.util import setup_testing_defaults
 
 import pytest
 
 from services.application.__main__ import create_dev_application
-from services.application.http import Application, AuthenticatedContext, StaticSessionResolver
+from services.application.http import Application, AuthenticatedContext, InvalidApplicationRequest, StaticSessionResolver
 from services.workbench.service import WorkbenchService
 from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
 
@@ -192,6 +191,9 @@ def test_partner_query_filters_q_and_pages():
     assert status == 200 and len(found["items"]) == 1 and "茶席" in found["items"][0]["objective"]
     status, missing, _ = call(target, "POST", "/v1/partner/workbench/query", token="partner", body={"q": "完全不存在的關鍵字XYZ"})
     assert status == 200 and missing["items"] == [] and missing["view_state"] == "EMPTY"
+    status, unfiltered, _ = call(target, "POST", "/v1/partner/workbench/query", token="partner", body={"q": None, "cursor": None})
+    assert status == 200 and len(unfiltered["items"]) == 1
+    assert call(target, "POST", "/v1/partner/workbench/query", token="partner", body={"q": 3})[1]["code"] == "INVALID_REQUEST"
 
 
 @pytest.mark.parametrize("path,body", [
@@ -205,6 +207,74 @@ def test_partner_query_filters_q_and_pages():
 def test_command_required_fields_and_times_are_invalid_request(path, body):
     status, error, _ = call(app(), "POST", path, body=body)
     assert status == 400 and error["code"] == "INVALID_REQUEST"
+
+
+def test_proposal_fields_must_be_object_not_an_internal_attribute_error():
+    status, error, _ = call(app(), "POST", "/v1/workbench/works", body={**proposal(), "fields": "bad"})
+    assert status == 400 and error["code"] == "INVALID_REQUEST"
+
+
+def test_adapter_validation_errors_are_problem_responses_without_global_valueerror_masking():
+    merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
+    target = Application(
+        sessions=StaticSessionResolver({"merchant": merchant}), workbench=WorkbenchService(repository=InMemoryWorkbenchRepository()),
+        onboarding_command=lambda _context, _body: (_ for _ in ()).throw(InvalidApplicationRequest("導入內容無效")),
+        inbound_event=lambda _tenant, _body: (_ for _ in ()).throw(InvalidApplicationRequest("收件內容無效")),
+    )
+    assert call(target, "POST", "/v1/onboarding/commands", body={})[1]["code"] == "INVALID_REQUEST"
+    assert call(target, "POST", "/v1/conversations/inbound", body={})[1]["code"] == "INVALID_REQUEST"
+
+
+def test_dev_traveler_projection_requires_matching_customer_principal(monkeypatch):
+    target = create_dev_application("postgresql://unused@127.0.0.1:1/unused")
+    repository = target._workbench._repo
+    merchant_work = {"id": "merchant-work", "status": "WAITING_INPUT", "principal": ACTOR}
+    traveler_actor = {"actor_kind": "CUSTOMER", "actor_id": "00000000-0000-4000-8000-000000000004"}
+    traveler_work = {"id": "traveler-work", "status": "WAITING_EXTERNAL", "principal": traveler_actor}
+    monkeypatch.setattr(repository, "get_work", lambda _tenant, work_id: merchant_work if work_id == "merchant-work" else traveler_work)
+    assert call(target, "GET", "/v1/traveler/works/merchant-work", token="dev-traveler")[1]["code"] == "WORK_NOT_FOUND"
+    status, view, _ = call(target, "GET", "/v1/traveler/works/traveler-work", token="dev-traveler")
+    assert status == 200 and view == {"status": "WAITING_EXTERNAL", "order_ref": "traveler-work", "next_step": "請依通知接續"}
+
+
+class _RouteContractWorkbench:
+    """Small formal-double: routes, not domain transitions, are under test."""
+    def __init__(self):
+        self.rows = [{"work_id": f"w-{number:03}", "objective": f"工作 {number}"} for number in range(101)]
+
+    def get_home_view(self, _tenant):
+        return list(self.rows)
+
+    def get_work_status(self, _tenant, work_id):
+        return {"work_id": work_id, "status": work_id.removeprefix("status-")}
+
+    def take_over(self, _tenant, **kwargs):
+        return {"work": {"work_id": kwargs["work_id"], "status": "WAITING_HUMAN"}}
+
+    def return_to_ai(self, _tenant, **kwargs):
+        return {"work_id": kwargs["work_id"], "returned": True}
+
+
+def test_home_search_cursor_and_complete_status_contracts_are_not_truncated_at_100():
+    merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
+    target = Application(sessions=StaticSessionResolver({"merchant": merchant}), workbench=_RouteContractWorkbench())
+    status, first, _ = call(target, "GET", "/v1/workbench/home?limit=100")
+    assert status == 200 and len(first["items"]) == 100 and first["next_cursor"]
+    status, second, _ = call(target, "GET", f"/v1/search?q=%E5%B7%A5%E4%BD%9C&cursor={first['next_cursor']}")
+    assert status == 200 and [item["work_id"] for item in second["items"]] == ["w-100"] and second["next_cursor"] is None
+    for state in ("WAITING_EXTERNAL", "PARTIAL", "UNKNOWN", "COMPLETED", "FAILED", "CANCELLED"):
+        status, work, _ = call(target, "GET", f"/v1/workbench/works/status-{state}/status")
+        assert status == 200 and work["status"] == state
+
+
+def test_takeover_return_to_ai_and_missing_adapters_have_explicit_contracts():
+    merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
+    target = Application(sessions=StaticSessionResolver({"merchant": merchant}), workbench=_RouteContractWorkbench(),
+                         source_reader=lambda _ctx, _work: {"source": "authoritative"}, ai_owner={"actor_kind": "AI_AGENT", "actor_id": "ai-1"})
+    assert call(target, "POST", "/v1/workbench/works/work-1/take-over", body={"case_id": "case-1", "reason": "need human"})[1]["work"]["status"] == "WAITING_HUMAN"
+    assert call(target, "POST", "/v1/workbench/works/work-1/return-to-ai", body={"case_id": "case-1", "ai_proposal": {}})[1]["returned"] is True
+    unavailable = Application(sessions=StaticSessionResolver({"merchant": merchant}), workbench=_RouteContractWorkbench())
+    assert call(unavailable, "POST", "/v1/workbench/works/work-1/return-to-ai", body={"case_id": "case-1", "ai_proposal": {}})[1]["code"] == "CAPABILITY_UNAVAILABLE"
 
 
 def test_dev_application_requires_database_and_wires_real_adapters():

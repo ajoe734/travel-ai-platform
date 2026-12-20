@@ -40,7 +40,7 @@
 | `GET /v1/traveler/works/{id}` | `traveler:work:read` | 旅客安全投影。 |
 | `POST /v1/partner/workbench/query` | `partner:workbench:read` | 合作渠道唯讀查詢，走相同 read boundary。 |
 | `POST /v1/onboarding/commands` | `workbench:write` | 注入 FV1-ONBOARD 的命令 adapter；context 不由 payload 指定。 |
-| `POST /v1/conversations/inbound` | `workbench:write` | 注入 FV1-CHANNELS 的耐久收件 adapter，回覆 202 不等於外部結果完成。 |
+| `POST /v1/conversations/inbound` | `workbench:write` | 注入已驗證的執行結果 webhook；欄位經白名單驗證後委派 `WorkbenchService.process_inbound_event`，回覆 202 不等於外部結果完成。FV1-CHANNELS 的旅客訊息收件由其受驗證渠道 adapter 直接呼叫 `services.conversations.inbound.receive_inbound_message`，不讓商家 HTTP payload 偽造渠道身分。 |
 
 決策建立一律呼叫 `request_decision_with_nonce`，回傳的 nonce 必須由受信任
 確認流程以 `X-Approval-Nonce` 送回；提交同時傳入 session 導出的 actor、verified

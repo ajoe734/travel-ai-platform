@@ -10,7 +10,8 @@
 `python -m services.application --port 8080` 可用 `dev-merchant`、`dev-partner`、
 `dev-traveler`、`dev-no-scope` 合成 opaque token 演練實際 HTTP 路由與真正
 `WorkbenchService` 命令；它要求 `DATABASE_URL` 並組裝 `PostgresWorkbenchRepository`、
-`Onboarding`／`StoreSession`、`WorkbenchService.process_inbound_event`、
+`Onboarding`／`StoreSession`、經驗證渠道 adapter 的耐久收件（FV1-CHANNELS；執行結果 webhook
+仍委派 `WorkbenchService.process_inbound_event`）、
 FV1-DELIVERY `notification_center` 與旅客安全投影。它不是假的前端，也不是 production
 持久化宣告；實際資料庫仍必須先由受管部署建立合成帳號的 membership 與資料。正式組裝
 由登入 middleware 的 `SessionResolver` 與既有受管 HTTP host 提供。
@@ -49,6 +50,8 @@ Work 的建立、補件、決策與決策提交都直接委派 ENG-06 的正式 
 | F3（第 3 輪）：深連結效期、撤權、跨店 | `Application._dispatch` link route；`StaticSessionResolver` | 過期 query link 曾讀取 work → 現在 `SESSION_INVALID`；撤權後 session 為 `SESSION_INVALID`；異店實存 work 為 `WORK_NOT_FOUND` | `test_deep_link_expiry_revocation_and_cross_tenant_reads_are_isolated` | 僅模擬 session；正式 OIDC／通知簽章由 hosted 組裝驗證 |
 | F4（第 3 輪）：partner q、命令欄位與路由表 | `_rows`、`_required`、`_timestamp`；application contract | partner q 曾列出所有項目，缺欄／非法時間會拋例外 → 依 objective 過濾，皆回 `400 INVALID_REQUEST`；README 補 4 routes | `test_partner_query_filters_q_and_pages`、`test_command_required_fields_and_times_are_invalid_request` | 無 |
 | F5（第 3 輪）：PG Application 整合 | `tests/db/full_v1_application/` | 原先沒有 Application + PostgreSQL route 測試 → 本候選新增 hosted-only 整合 test（RLS／nonce／ApprovalRecord 路徑） | 本 VM 未設 `DATABASE_URL`，因此未執行；不可啟動產品 server | hosted CI 提供 admin/app DSN 後執行，不能以 in-memory nonce 代替 |
+| F1（第 4 輪）：旅客越權與 adapter 輸入例外 | `__main__.traveler_work` 改經 `repository.get_work` 驗證 `principal == context.actor` 與 CUSTOMER；`InvalidApplicationRequest`、onboarding／webhook adapter 與 proposal fields 邊界 | 舊候選以 `get_work_status` 直接讀商家 SERVICE_REVISION work，且 `fields="bad"`、adapter `ValueError` 可逸出為 500 → 商家 work 對 dev traveler 為 `404 WORK_NOT_FOUND`；錯誤輸入皆為 `400 INVALID_REQUEST` | `/tmp/fv1app6env/bin/python -m pytest -q tests/full_v1/application/test_http_entrypoint.py --tb=short`：24 passed；`test_dev_traveler_projection_requires_matching_customer_principal`、`test_proposal_fields_must_be_object_not_an_internal_attribute_error`、`test_adapter_validation_errors_are_problem_responses_without_global_valueerror_masking` | 上游渠道 middleware 仍須先驗證來源後才呼叫耐久 FV1-CHANNELS receipt；本入口不將 payload 身分視為可信 context |
+| F5（第 4 輪）：seed、HTTP 完整決策與非 DB 路由回歸 | `tests/db/full_v1_application/test_application_postgres.py`、`tests/full_v1/application/test_http_entrypoint.py` | 舊 PG test 錯把 seed 的 RUNNING work 斷言 `EMPTY`，且只讀三個 GET；新版斷言 north READY／south 不可見，另建無 work tenant 為 EMPTY，走 HTTP create→input→decision→submit，偽 nonce 403、真 nonce 後核對 `approval_record`／`execution_authorization`。非 DB 補 home、101 筆 cursor 搜尋、take-over/return-to-ai、adapter 缺席 422 與六種狀態 | 本機 HTTP：同上 24 passed；`python3 -m py_compile services/application/http.py services/application/__main__.py tests/full_v1/application/test_http_entrypoint.py tests/db/full_v1_application/test_application_postgres.py`：exit 0；PG case 為 hosted-only、未在本 VM 執行 | 本 VM 沒有 `DATABASE_URL`，不可啟動產品 server；需 hosted `pytest tests/db -v` 實跑 PostgreSQL assertion |
 
 靜態驗證與測試分開報告；不得把 WSGI route 測試視為 PostgreSQL、瀏覽器、電話、渠道
 或上線驗收。

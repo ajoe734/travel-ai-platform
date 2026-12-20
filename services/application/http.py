@@ -64,6 +64,15 @@ class _HttpError(Exception):
         self.status, self.code, self.detail, self.retryable = status, code, detail, retryable
 
 
+class InvalidApplicationRequest(ValueError):
+    """An injected adapter rejected a syntactically valid, but unusable command.
+
+    This is deliberately narrower than catching ``ValueError`` at the WSGI
+    boundary: adapters use it only after validating their public payload.
+    Unexpected programming errors must still be visible to the host.
+    """
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -115,6 +124,8 @@ class Application:
             status, payload = exc.http_status, self._problem(exc.http_status, exc.code, exc.detail, trace_id, retryable=exc.retryable)
         except _HttpError as exc:
             status, payload = exc.status, self._problem(exc.status, exc.code, exc.detail, trace_id, retryable=exc.retryable)
+        except InvalidApplicationRequest as exc:
+            status, payload = 400, self._problem(400, "INVALID_REQUEST", str(exc), trace_id, retryable=False)
         except PermissionError:
             status, payload = 403, self._problem(403, "SCOPE_DENIED", "目前身分沒有此工作範圍", trace_id, retryable=False)
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -275,6 +286,8 @@ class Application:
             self._require(context, "workbench:write", subject=_MERCHANT)
             body = self._body(environ)
             case_id, due_at, merchant_text, fields = self._required(body, "case_id", "due_at", "merchant_text", "fields")
+            if not isinstance(case_id, str) or not isinstance(merchant_text, str) or not isinstance(fields, dict):
+                raise _HttpError(400, "INVALID_REQUEST", "case_id、merchant_text 與 fields 必須分別為字串、字串及物件")
             return 201, self._workbench.propose_service_revision(context.tenant_id, {"tenant_id": context.tenant_id, "id": case_id}, dict(context.actor), self._clock(), self._timestamp(due_at, "due_at"), merchant_text, fields)
         if method == "POST" and len(parts) == 5 and parts[:3] == ("v1", "workbench", "works"):
             self._require(context, "workbench:write", subject=_MERCHANT)
@@ -308,7 +321,17 @@ class Application:
             body = self._body(environ)
             if set(body) - {"q", "limit", "cursor"}:
                 raise _HttpError(400, "INVALID_REQUEST", "合作渠道查詢包含未核准欄位")
-            merged = {**query, **{key: str(value) for key, value in body.items()}}
+            # JSON null means the optional filter was omitted.  It must not
+            # become the literal search term "None" or an invalid cursor.
+            merged = dict(query)
+            for key, value in body.items():
+                if value is None:
+                    continue
+                if key in {"q", "cursor"} and not isinstance(value, str):
+                    raise _HttpError(400, "INVALID_REQUEST", f"{key} 必須是字串或 null")
+                if key == "limit" and (type(value) is not int or isinstance(value, bool)):
+                    raise _HttpError(400, "INVALID_REQUEST", "limit 必須是整數或 null")
+                merged[key] = str(value)
             return 200, self._rows(context, merged)
         if method == "POST" and parts == ("v1", "onboarding", "commands"):
             self._require(context, "workbench:write", subject=_MERCHANT)

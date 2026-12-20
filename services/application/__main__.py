@@ -10,10 +10,11 @@ from db.repository import db
 from services.delivery.service import notification_center
 from services.onboarding.service import Onboarding
 from services.organization.context import StoreSession
+from services.workbench.errors import WorkNotFoundError
 from services.workbench.repository import PostgresWorkbenchRepository
 from services.workbench.service import WorkbenchService
 
-from .http import Application, AuthenticatedContext, StaticSessionResolver
+from .http import Application, AuthenticatedContext, InvalidApplicationRequest, StaticSessionResolver
 
 
 def create_dev_application(database_url: str | None = None) -> Application:
@@ -35,26 +36,50 @@ def create_dev_application(database_url: str | None = None) -> Application:
 
     def onboarding_command(context: AuthenticatedContext, payload: dict) -> dict:
         # StoreSession rechecks membership and establishes RLS from the verified actor.
+        if not isinstance(payload, dict):
+            raise InvalidApplicationRequest("導入命令必須是物件")
+        action, channel, revision, args = (payload.get("action"), payload.get("channel"),
+                                            payload.get("expected_revision"), payload.get("args", {}))
+        if not isinstance(action, str) or not action.strip() or not isinstance(channel, str) or not channel.strip() or type(revision) is not int or not isinstance(args, dict):
+            raise InvalidApplicationRequest("action、channel、expected_revision 與 args 必須完整且型別正確")
         with db.connect(database_url) as conn:
             session = StoreSession(conn, organization_id=organization, actor_id=context.actor["actor_id"])
             scope = session.switch(context.tenant_id)
             with session.command(scope) as command:
-                action, channel, revision = payload.get("action"), payload.get("channel"), payload.get("expected_revision")
-                if not isinstance(action, str) or not isinstance(channel, str) or type(revision) is not int:
-                    raise ValueError("action、channel 與 expected_revision 為必要欄位")
-                return Onboarding({}).change(command, channel, revision, action, **dict(payload.get("args", {})))
+                try:
+                    return Onboarding({}).change(command, channel, revision, action, **args)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise InvalidApplicationRequest(str(exc)) from exc
 
     def inbound_event(tenant_id: str, payload: dict) -> dict:
-        # The HTTP layer supplies tenant_id; payload cannot substitute it.
-        return workbench.process_inbound_event(tenant_id=tenant_id, **payload)
+        # This endpoint is a narrowly validated execution-result webhook.
+        # Channel-message receipt is handled by FV1-CHANNELS' durable
+        # ``receive_inbound_message`` adapter before it reaches application.
+        # Keep the contract explicit rather than splatting an untrusted body.
+        required = {"task_id", "event_id", "source_event_id", "producer", "outcome", "now"}
+        if not isinstance(payload, dict) or set(payload) - {
+            *required, "external_ref", "source_sequence", "source_revision", "environment",
+            "connector_account_id", "waiting_on", "next_check_at", "fail_reason", "evidence_type",
+            "escalation_owner", "observed_sales_state", "channel", "listing_id", "observed_payload",
+            "submission_ref", "reconciliation_token", "business_key",
+        } or any(not isinstance(payload.get(key), str) or not payload[key].strip() for key in required):
+            raise InvalidApplicationRequest("收件 webhook 欄位不完整或格式無效")
+        try:
+            return workbench.process_inbound_event(tenant_id=tenant_id, **payload)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise InvalidApplicationRequest(str(exc)) from exc
 
     def notifications(tenant_id: str, work_id: str) -> list[dict]:
         with repository.short_tx(tenant_id) as conn:
             return notification_center(conn, tenant_id=tenant_id, work_id=work_id)
 
     def traveler_work(context: AuthenticatedContext, work_id: str) -> dict:
-        # This dev projection intentionally derives only non-internal state from the same RLS work read.
-        work = workbench.get_work_status(context.tenant_id, work_id)
+        # Reading the merchant-safe status first would disclose a merchant's
+        # work to every traveler in the tenant.  Verify the durable principal
+        # from the repository before constructing any projection.
+        work = repository.get_work(context.tenant_id, work_id)
+        if work is None or work.get("principal") != dict(context.actor) or context.actor.get("actor_kind") != "CUSTOMER":
+            raise WorkNotFoundError("旅客不可存取此工作")
         return {"status": work["status"], "order_ref": work_id, "next_step": "請依通知接續"}
 
     def source_reader(context: AuthenticatedContext, work_id: str) -> dict:
