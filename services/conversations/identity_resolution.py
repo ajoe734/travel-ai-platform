@@ -56,6 +56,15 @@ class CaseView:
     order_ids: tuple[str, ...]
     work_ids: tuple[str, ...]
 
+    def __post_init__(self):
+        _required(self.tenant_id, self.case_id, self.traveler_id)
+        for ids in (self.order_ids, self.work_ids):
+            if type(ids) is not tuple or any(type(ref) is not str or not ref.strip() for ref in ids):
+                raise ValueError("訂單與工作識別集合必須是非空白字串組成的 tuple")
+
+    def allows_order(self, order_id: str) -> bool:
+        return type(order_id) is str and order_id in self.order_ids
+
 
 @dataclass(frozen=True)
 class Receipt:
@@ -86,7 +95,7 @@ class IdentityResolver:
             return None
         scope = (subject.tenant_id, case_id, link.traveler_id)
         view = self._visible_case(*scope)
-        if view and (view.tenant_id, view.case_id, view.traveler_id) == scope:
+        if type(view) is CaseView and (view.tenant_id, view.case_id, view.traveler_id) == scope:
             return view
         return None
 

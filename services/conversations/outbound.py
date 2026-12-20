@@ -42,11 +42,11 @@ ScaleLookup = Callable[[str, str], int | None]
 
 
 def _price(total: Mapping[str, str], scale_for: ScaleLookup) -> str | None:
-    if not isinstance(total, Mapping):
+    if not isinstance(total, Mapping) or set(total) != {"amount_minor_units", "currency", "currency_scale_ref"}:
         return None
-    units = total.get("amount_minor_units")
-    currency = total.get("currency")
-    ref = total.get("currency_scale_ref")
+    units = total["amount_minor_units"]
+    currency = total["currency"]
+    ref = total["currency_scale_ref"]
     if (type(units) is not str or not re.fullmatch(r"0|[1-9][0-9]*", units)
             or type(currency) is not str or not re.fullmatch("[A-Z]{3}", currency)
             or type(ref) is not str or not ref.strip() or len(ref) > 100):
@@ -62,8 +62,10 @@ def _price(total: Mapping[str, str], scale_for: ScaleLookup) -> str | None:
 
 def _render(terms: OrderTerms, locale: str, scale_for: ScaleLookup) -> str | None:
     zone = terms.time_zone
+    # 主機的本地時間與預設規則也可能是可載入的 TZif 檔。
     if (type(terms.service_date) is not date or type(zone) is not str
             or not re.fullmatch(r"[A-Za-z0-9_+/-]+", zone)
+            or zone.rsplit("/", 1)[-1].lower() in ("localtime", "posixrules")
             or type(terms.meeting_point) is not str or terms.meeting_point not in _POINTS
             or type(terms.restrictions) is not tuple or not terms.restrictions
             or any(type(code) is not str or code not in _LIMITS for code in terms.restrictions)):
@@ -89,6 +91,8 @@ class ReplyAccess:
     read_state: Callable[[str, str], HandoffState | None]
 
     def allows(self, output: AiOutput) -> bool:
+        if not output.is_plain_reply:
+            return False
         state = self.read_state(output.tenant_id, output.case_id)
         return state is not None and decide_output(state, output).allowed
 
@@ -100,7 +104,7 @@ class ReplyAccess:
             return True
         traveler_id, order_id = order
         view = self.resolver.confirmed_view(subject, output.case_id, lambda: self.allows(output))
-        return view is not None and view.traveler_id == traveler_id and order_id in view.order_ids
+        return view is not None and view.traveler_id == traveler_id and view.allows_order(order_id)
 
 
 def prepare_reply(
@@ -110,7 +114,7 @@ def prepare_reply(
     scale_for: ScaleLookup, order_id: str | None = None, draft: str | None = None,
 ) -> str | None:
     """送出前重判。可比對不可信擬稿，僅回傳重新產生的文字，無送達副作用。"""
-    if (output.kind != "REPLY" or output.operation_key is not None
+    if (not output.is_plain_reply
             or subject.tenant_id != output.tenant_id
             or type(locale) is not str or locale not in _COMPLAINT or not access.allows(output)):
         return None
@@ -119,7 +123,7 @@ def prepare_reply(
         text = _COMPLAINT[locale]
     elif purpose == "ORDER_TERMS" and type(order_id) is str and order_id.strip():
         view = access.resolver.current_view(subject, output.case_id)
-        if view is None or order_id not in view.order_ids:
+        if view is None or not view.allows_order(order_id):
             return None
         scope = (subject.tenant_id, output.case_id, view.traveler_id, order_id)
         terms = read_terms(*scope)
