@@ -61,6 +61,61 @@ inbox table 與 conversation 判定涵蓋這條路徑；只以合成 VerifiedLin
 `handoff.py`／`outbound.py` 的送出前重判，外部操作仍交由執行層授權與查核；來源內文不會取得
 新的工具權限。
 
+## FV1-CHANNELS review reopen 修正 v1.3
+
+此節針對 reviewer 對候選
+`8caa0afa7c5af9da7293e39adb83d1856d7d15df` 的三項阻斷 finding 留下可重跑的修正邊界。
+舊版先呼叫會修改 `_events` 的 `IdentityResolver.receive`，再寫 `PROCESSED`；任一後續 SQL
+或外層交易 rollback 都能留下不存在的 inbox 與已被記憶的 event。新版
+`receive_inbound_message` 只呼叫 `IdentityResolver.resolve` 的唯讀可見性判定。耐久
+`inbox_event` 是唯一重播與原渠道記錄；`PROCESSED` 才是已完成的 receipt，重送 `RECEIVED`
+會以同一筆 row 的 ID 重新判定與標記，`QUARANTINED` 則回 `CONFLICT`，絕不包裝為一般
+`DUPLICATE`。
+
+渠道 adapter 在邊界前封裝不可變的 capture：
+
+```json
+{
+  "source": { "...": "untouched channel body" },
+  "receipt": {
+    "tenant_id": "trusted tenant", "channel": "trusted channel",
+    "subject_id": "trusted subject", "source_event_id": "trusted event"
+  }
+}
+```
+
+`source` 不改寫來源內容；`receipt` 是 adapter 驗簽／tenant 路由後複寫的可信欄位，不能採用
+來源本身提供的同名值。入口只接受 migration 0005 支援的 `PRODUCTION`、`SANDBOX`、`MOCK`
+或 null environment、非空白 authenticated producer，以及上述整個 capture 的 canonical JSON
+SHA-256（UTF-8、鍵排序、無空白、拒絕 NaN）。所以相同 inbox 唯一鍵但不同 Subject 會在寫入前
+拒絕，不能靜默當作 duplicate；同一 Subject 換 producer/environment 則由各自 inbox scope
+獨立收件，不受 volatile resolver key 影響。
+
+Case／Conversation、identity proof、控制權與對客輸出各自保留原有權威來源：
+`case_repository.get_case`／migration 0001 的 case-record and case-conversation 關聯只供可見性
+查詢核實；0014 的 identity_link 是驗證／撤回的來源；`handoff.py` 以 owner revision 擋住人員
+接手後的 AI output；`outbound.py` 只從重新查得的 OrderTerms 產生公開文字，無單號客訴只回
+固定公開引導；0010 asset-rights 的 MARKETING 用途檢查不會因客訴附件或來源正文取得繞過。這個
+receipt 邊界不建立 Work、不提升附件用途、不賦予工具或執行權；ACTION 仍由 execution layer
+核對批准、所有權、operation key 與外部結果。
+
+### §0.7 finding／驗收證據表
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| Finding 1：migration 0005 environment CHECK 與新入口未執行 | `inbound.py::_validate_receipt`；`test_inbound.py::test_receipt_validates_schema_environment_hash_and_subject_binding`；`test_inbound_receipt.py` | 舊候選 PG case 傳 `TEST`，違反 `inbox_event.environment` CHECK；改用 `MOCK`。`TEST`、空 producer、錯 hash 或不同 subject receipt 現於 SQL 前拒絕。 | `/tmp/fv1channels-venv/bin/python -m pytest -q tests/full_v1/conversations/test_inbound.py tests/full_v1/conversations/test_identity_resolution.py tests/db/full_v1_conversations/test_inbound_receipt.py --tb=short -rs`：19 passed、1 skipped（無 DB URL）；`py_compile` exit 0。舊候選 SHA 如本節開頭。 | hosted `db-repository-tests` 必須以 migrations 0001–0014 執行 PG case，不能列為本地 DB 通過。 |
+| Finding 2：volatile resolver 與 durable inbox rollback／狀態不一致 | `IdentityResolver.resolve`、`receive_inbound_message`；`test_mark_failure_does_not_mutate_resolver_and_received_replay_recovers`、`test_quarantined_replay_is_conflict_not_duplicate` | 舊版 mark/outer rollback 後 `_events` 已留下 key，後續 CREATED 變 resolver duplicate。新版 mark 失敗後 resolver history 仍空；同一 RECEIVED row 可復原並標記，QUARANTINED 重送回 CONFLICT。 | 同一命令實際執行；`tests/full_v1/conversations` 另為 359 passed。 | 交易 rollback 與 row lock 的最終證據需 hosted PostgreSQL；沒有真實渠道。 |
+| V1-AT-005、010–012、045：跨渠道、同名、拆分、原文 | `identity_resolution.py`、0005 `inbox_event`、`test_identity_resolution.py`、`test_inbound_receipt.py` | 同名未驗證不給 CaseView；驗證後可跨渠道；split 後重查無 continuation；完整原渠道 capture 存 inbox，不依 process memory。 | 上述 PG case 直接呼叫正式 receipt + repository；identity unit suite同列目標命令。 | verified_link／visible_case 仍為注入查詢；未接真實 IdP。 |
+| V1-AT-013、033、034、049、050：人員接手、交還、受控動作與多語對客輸出 | `handoff.py::decide_output/resume_plan`、`outbound.py::prepare_reply/ReplyAccess.confirm` 及既有 conversation tests | receipt 只提出 continuation，不把訊息正文轉成 authority。HUMAN／stale owner version 都在輸出前拒絕；交還重查可見範圍；日期、金額、幣別、時區與限制由服務端 OrderTerms 重建。 | `/tmp/fv1channels-venv/bin/python -m pytest -q tests/full_v1/conversations --tb=short`：359 passed。 | 外部送達、execution authorization 與 connector 查核屬相依 task；此卡未發訊或操作。 |
+| V1-AT-053：無單號客訴、內部備註與敏感附件 | `outbound.py::_COMPLAINT/prepare_reply`、0010 asset rights、`test_outbound*.py` | 無單號只可獲公開客訴引導，不讀訂單；internal notes 不是對客 render input；客訴附件不是 MARKETING asset 權利。 | 同上 conversations suite：359 passed；asset-rights 由其既有 DB suite驗證。 | receipt 不新建 complaint／asset；正式客訴寫入由 aftercare repository。 |
+
+建議 hosted command（使用 repository 已有 disposable PostgreSQL fixture）：
+
+```text
+python -m pytest -q tests/db/full_v1_conversations/test_inbound_receipt.py --tb=short -rs
+python -m pytest -q tests/full_v1/conversations --tb=short
+```
+
 ## 驗收紀錄
 
 基線沒有此模組或同等雙渠道入口。先跑下列窄測試的前兩例，退出 2，收集時缺模組，

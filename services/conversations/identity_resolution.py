@@ -110,6 +110,19 @@ class IdentityResolver:
             self._events[key] = message
             return Receipt("CREATED", view)
 
+    def resolve(self, message: Message) -> CaseView | None:
+        """Resolve a newly durable receipt without changing local replay state.
+
+        ``receive`` predates the durable inbox and is still useful to callers
+        that explicitly own an in-process receipt log.  A database transaction
+        cannot atomically commit that log, however.  The durable inbound path
+        must therefore use this read-only decision: the inbox is its replay
+        authority and remains the complete original-channel record after a
+        process restart or a transaction rollback.
+        """
+        with self._lock:
+            return self._resolve(message.subject, message.case_id)
+
     @contextmanager
     def visibility_change(self) -> Iterator[None]:
         """綁定與案件可見性寫入共用此邊界。鎖內只更新本機資料。"""

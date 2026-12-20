@@ -8,6 +8,9 @@ does not turn message text into identity proof, ownership, or tool authority.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
+import re
 from typing import Any, Literal
 
 from db.repository import outbox_inbox_repository
@@ -28,6 +31,53 @@ class InboundReceipt:
     continuation: CaseView | None = None
 
 
+_ENVIRONMENTS = frozenset({"PRODUCTION", "SANDBOX", "MOCK"})
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _canonical_hash(payload: dict[str, Any]) -> str:
+    """Hash the precise durable capture, rather than a parsed message field."""
+    try:
+        encoded = json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("raw_payload must be canonical JSON data") from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _validate_receipt(
+    *, message: Message, environment: str | None, producer: str,
+    raw_hash: str, raw_payload: dict[str, Any],
+) -> None:
+    """Reject an adapter envelope that cannot be tied to its stored event.
+
+    ``raw_payload`` is an immutable capture envelope.  Its ``source`` member
+    is the untouched channel body; ``receipt`` is adapter-authenticated
+    routing metadata, copied before this boundary.  Binding it here prevents
+    the inbox unique key from silently deduplicating a different Subject.
+    """
+    if environment is not None and environment not in _ENVIRONMENTS:
+        raise ValueError("unsupported inbox environment")
+    if type(producer) is not str or not producer.strip():
+        raise ValueError("producer must be a non-blank authenticated adapter id")
+    if type(raw_payload) is not dict:
+        raise ValueError("raw_payload must be an object")
+    expected = {
+        "tenant_id": message.subject.tenant_id,
+        "channel": message.subject.channel,
+        "subject_id": message.subject.subject_id,
+        "source_event_id": message.source_event_id,
+    }
+    if raw_payload.get("receipt") != expected or "source" not in raw_payload:
+        raise ValueError("raw_payload receipt binding does not match authenticated message")
+    if type(raw_hash) is not str or _SHA256.fullmatch(raw_hash) is None:
+        raise ValueError("raw_hash must be a lower-case SHA-256 digest")
+    if raw_hash != _canonical_hash(raw_payload):
+        raise ValueError("raw_hash does not match raw_payload")
+
+
 def receive_inbound_message(
     conn: Any,
     *,
@@ -45,11 +95,15 @@ def receive_inbound_message(
 
     ``producer`` must identify the authenticated channel adapter/account, not
     an untrusted message field.  The repository provides durable dedupe and
-    conflict quarantine across processes; the resolver applies the verified
-    identity/case rule only for a newly accepted inbox row.  Exceptions from
-    either step propagate so the surrounding transaction rolls back and a
+    conflict quarantine across processes.  The resolver is deliberately
+    read-only here: a caller transaction can roll back after this function,
+    whereas a process-local replay cache cannot.  Exceptions propagate so a
     RECEIVED event is never falsely marked processed.
     """
+    _validate_receipt(
+        message=message, environment=environment, producer=producer,
+        raw_hash=raw_hash, raw_payload=raw_payload,
+    )
     result = outbox_inbox_repository.record_inbound_event(
         conn,
         tenant_id=message.subject.tenant_id,
@@ -62,20 +116,24 @@ def receive_inbound_message(
         raw_payload=raw_payload,
     )
     if result.outcome == outbox_inbox_repository.InboxOutcome.DUPLICATE:
-        return InboundReceipt("DUPLICATE", str(result.row["id"]))
-    if result.outcome == outbox_inbox_repository.InboxOutcome.CONFLICT:
+        # A replay of quarantined content is still a conflict; a RECEIVED row
+        # is an interrupted application and is safely recovered below.
+        if result.row["processing_status"] == "QUARANTINED":
+            return InboundReceipt("CONFLICT", str(result.row["id"]))
+        if result.row["processing_status"] == "PROCESSED":
+            return InboundReceipt("DUPLICATE", str(result.row["id"]))
+        if result.row["processing_status"] != "RECEIVED":
+            raise RuntimeError("inbox event is not eligible for recovery")
+    elif result.outcome == outbox_inbox_repository.InboxOutcome.CONFLICT:
         return InboundReceipt("CONFLICT", str(result.row["id"]))
+    elif result.outcome != outbox_inbox_repository.InboxOutcome.CREATED:
+        raise RuntimeError("unknown inbox outcome")
 
-    receipt = resolver.receive(message)
-    if receipt.outcome != "CREATED":
-        # A resolver conflict means the process has inconsistent volatile
-        # state.  Leave the durable inbox row RECEIVED for explicit recovery;
-        # never acknowledge it as a successfully applied message.
-        raise RuntimeError(f"inbox/resolver receipt mismatch: {receipt.outcome}")
+    continuation = resolver.resolve(message)
     outbox_inbox_repository.mark_inbox_processed(
         conn,
         tenant_id=message.subject.tenant_id,
-        event_id=inbox_event_id,
+        event_id=str(result.row["id"]),
         processed_at=processed_at,
     )
-    return InboundReceipt("CREATED", inbox_event_id, receipt.continuation)
+    return InboundReceipt("CREATED", str(result.row["id"]), continuation)

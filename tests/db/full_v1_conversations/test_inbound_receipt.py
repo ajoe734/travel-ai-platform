@@ -5,7 +5,7 @@ import uuid
 
 from db.repository import db as repo_db
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Message, Subject, VerifiedLink
-from services.conversations.inbound import receive_inbound_message
+from services.conversations.inbound import _canonical_hash, receive_inbound_message
 
 
 def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, tenant_a):
@@ -21,7 +21,16 @@ def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, tenan
     web_message = Message(web, "source-1", "web-conversation", "Same name", "continue", case_id)
     partner_message = Message(partner, "source-1", "partner-conversation", "Same name", "continue", case_id)
 
-    def receive(message, *, producer, payload, event_id=None, digest="a" * 64):
+    def receive(message, *, producer, source, event_id=None):
+        payload = {
+            "source": source,
+            "receipt": {
+                "tenant_id": message.subject.tenant_id,
+                "channel": message.subject.channel,
+                "subject_id": message.subject.subject_id,
+                "source_event_id": message.source_event_id,
+            },
+        }
         with repo_db.tenant_transaction(conn, tenant_a):
             return receive_inbound_message(
                 conn,
@@ -29,19 +38,19 @@ def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, tenan
                 message=message,
                 inbox_event_id=event_id or str(uuid.uuid4()),
                 connector_account_id=None,
-                environment="TEST",
+                environment="MOCK",
                 producer=producer,
-                raw_hash=digest,
+                raw_hash=_canonical_hash(payload),
                 raw_payload=payload,
                 processed_at="2026-12-20T00:00:00+00:00",
             )
 
-    web_first = receive(web_message, producer="web", payload={"event": "web-1"})
-    partner_first = receive(partner_message, producer="partner", payload={"event": "partner-1"})
+    web_first = receive(web_message, producer="web", source={"event": "web-1"})
+    partner_first = receive(partner_message, producer="partner", source={"event": "partner-1"})
     assert web_first.outcome == partner_first.outcome == "CREATED"
     assert web_first.continuation == partner_first.continuation == view
 
-    replay = receive(web_message, producer="web", payload={"event": "web-1"})
+    replay = receive(web_message, producer="web", source={"event": "web-1"})
     assert replay.outcome == "DUPLICATE" and replay.continuation is None
     with repo_db.tenant_transaction(conn, tenant_a):
         rows = conn.execute(
@@ -50,7 +59,7 @@ def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, tenan
         ).fetchall()
     assert rows == [("partner", "PROCESSED"), ("web", "PROCESSED")]
 
-    conflict = receive(web_message, producer="web", payload={"event": "changed"}, digest="b" * 64)
+    conflict = receive(web_message, producer="web", source={"event": "changed"})
     assert conflict.outcome == "CONFLICT" and conflict.continuation is None
     with repo_db.tenant_transaction(conn, tenant_a):
         assert conn.execute(
@@ -60,7 +69,8 @@ def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, tenan
 
     resolver.split(partner_link)
     later_partner = Message(partner, "source-2", "partner-conversation", "Same name", "continue", case_id)
-    split = receive(later_partner, producer="partner", payload={"event": "partner-2"})
+    split = receive(later_partner, producer="partner", source={"event": "partner-2"})
     assert split.outcome == "CREATED" and split.continuation is None
-    assert resolver.history(web) == (web_message,)
-    assert resolver.history(partner) == (partner_message, later_partner)
+    # Durable inbox is the authoritative original-channel history.  The
+    # in-memory resolver is only a read-only visibility decision at this edge.
+    assert resolver.history(web) == resolver.history(partner) == ()
