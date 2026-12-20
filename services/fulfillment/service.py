@@ -27,7 +27,8 @@ from typing import Any, Callable, Iterator
 
 from connectors.base import Connector
 from connectors.idempotency import request_hash as _hash_snapshot
-from connectors.types import Failed, OperationResult, Succeeded
+from connectors.types import Failed, OperationResult, Pending, Succeeded, Unknown
+from . import booking_provider
 
 from db.repository import approval_repository, db as repository_db, execution_repository, fulfillment_repository, outbox_inbox_repository, work_repository
 from db.repository.errors import VersionConflict
@@ -561,12 +562,11 @@ class FulfillmentService:
             snapshot = task["request_snapshot"]
 
         # External I/O intentionally has no open database transaction.
+        try:
+            result = booking_provider.reserve(self._connector, tenant_id, task["business_key"], snapshot, now)
+        except (TimeoutError, ConnectionError):
+            simulate_timeout = True
         if simulate_timeout:
-            # The external side effect genuinely happens -- the mock's own
-            # dispatch ledger really records this booking -- but this worker
-            # never observes the response, so the outcome must stay UNKNOWN
-            # rather than being inferred either way (SD-C-01).
-            self._connector.create_booking(tenant_id, task["business_key"], snapshot["session_id"], snapshot["party_size"], now)
             with self._worker_transaction(tenant_id) as worker_conn:
                 task = self._task_held_by_fence(worker_conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
                 execution_repository.append_observation(worker_conn, tenant_id=tenant_id, attempt_id=attempt_id, sequence=1, observed_at=now, transport_result="TIMEOUT", outcome="UNKNOWN")
@@ -574,7 +574,6 @@ class FulfillmentService:
                 execution_repository.release_lease(worker_conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
                 return {"task": task, "work": work, "outcome": "UNKNOWN"}
 
-        result = self._connector.create_booking(tenant_id, task["business_key"], snapshot["session_id"], snapshot["party_size"], now)
         if simulate_crash_after_external:
             raise RuntimeError("simulated process crash after connector success and before TX2")
         # TX2: persist result/evidence after the external side effect.
@@ -616,8 +615,8 @@ class FulfillmentService:
             execution_repository.record_attempt(worker_conn, tenant_id=tenant_id, attempt_id=attempt_id, task_id=task_id, attempt_no=execution_repository.next_attempt_no(worker_conn, tenant_id=tenant_id, task_id=task_id), attempt_kind="RECONCILE", fence_token=fence, request_hash=task["request_hash"], started_at=now)
 
         try:
-            result: OperationResult = self._connector.lookup_booking(tenant_id, task["business_key"])
-        except KeyError:
+            result: OperationResult = booking_provider.lookup(self._connector, tenant_id, task)
+        except (KeyError, TimeoutError, ConnectionError):
             # SD-C-03: a first not-found read is not a failure; stay UNKNOWN
             # and schedule the next read-only reconciliation tick.
             with self._worker_transaction(tenant_id) as worker_conn:
@@ -1012,7 +1011,7 @@ class FulfillmentService:
 
     def _require_booking_source(self, tenant_id, payload):
         quote = payload.get("quote")
-        if not isinstance(quote, dict) or quote.get("kind") != "experience":
+        if not isinstance(quote, dict) or quote.get("kind") not in ("experience", "lodging", "transport", "ticket", "travel_service"):
             raise WorkPhaseMismatchError("no booking.create dispatch adapter for this quote")
         inventory = quote.get("inventory_source")
         source = inventory.get("account") if isinstance(inventory, dict) else None
@@ -1023,7 +1022,7 @@ class FulfillmentService:
 
     def _require_dispatchable_quote(self, tenant_id, payload, now):
         quote = payload["quote"]
-        _require_single_session_write(quote)
+        booking_provider.check_writer(self._connector, quote, _require_single_session_write)
         try:
             matches = self.catalog.matches_snapshot(
                 tenant_id, quote, payload["party_size"], now, payload["expires_at"],
@@ -1065,6 +1064,20 @@ class FulfillmentService:
         self, conn, *, tenant_id: str, work_id: str, task: dict[str, Any], attempt_id: str,
         result: OperationResult, now: str, fence_token: int,
     ) -> dict[str, Any]:
+        if isinstance(result, (Pending, Unknown)):
+            pending = isinstance(result, Pending)
+            evidence = (next(iter(result.evidence_refs), None) if pending else result.dispatch_evidence_ref)
+            execution_repository.append_observation(
+                conn, tenant_id=tenant_id, attempt_id=attempt_id, sequence=1, observed_at=now,
+                transport_result="RESPONSE_RECEIVED", outcome=result.status,
+                external_ref=result.external_reference, evidence_ref=evidence,
+            )
+            task, work = self._mark_unknown(
+                conn, tenant_id=tenant_id, work_id=work_id, task=task, now=now, fence_token=fence_token,
+                next_check_at=(result.next_check_at if pending else None) or _add_seconds(now, 60),
+                pending=pending, external_ref=result.external_reference, token=result.reconciliation_token,
+            )
+            return {"task": task, "work": work, "outcome": result.status}
         if isinstance(result, Succeeded):
             execution_repository.append_observation(
                 conn, tenant_id=tenant_id, attempt_id=attempt_id, sequence=1, observed_at=now,
@@ -1101,6 +1114,7 @@ class FulfillmentService:
         fulfillment_repository.update_order_supplier_booking(
             conn, tenant_id=tenant_id, order_id=task["request_snapshot"]["order_id"],
             supplier_booking_status="CONFIRMED", external_ref=external_ref,
+            connector_account_id=self._booking_account_id(tenant_id),
         )
         evidence = work_repository.create_completion_evidence(
             conn, tenant_id=tenant_id, evidence_id=_new_id(), work_id=work_id, task_id=task["id"],
@@ -1183,23 +1197,28 @@ class FulfillmentService:
 
     def _mark_unknown(
         self, conn, *, tenant_id: str, work_id: str, task: dict[str, Any], now: str, fence_token: int,
-        next_check_at: str,
+        next_check_at: str, pending=False, external_ref=None, token=None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         task = execution_repository.update_task_status(
-            conn, tenant_id=tenant_id, task_id=task["id"], expected_revision=task["revision"], new_status="UNKNOWN",
+            conn, tenant_id=tenant_id, task_id=task["id"], expected_revision=task["revision"], new_status="WAITING" if pending else "UNKNOWN",
             fence_token=fence_token, next_run_at=next_check_at,
+        )
+        fulfillment_repository.update_order_supplier_booking(
+            conn, tenant_id=tenant_id, order_id=task["request_snapshot"]["order_id"],
+            supplier_booking_status="PENDING" if pending else "UNKNOWN", external_ref=external_ref,
+            connector_account_id=self._booking_account_id(tenant_id),
         )
         work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
         work = work_repository.update_work_status(
             conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="WAITING_EXTERNAL",
             waiting_external={
                 "task_refs": [{"tenant_id": tenant_id, "id": task["id"]}],
-                "waiting_reason": "RESULT_UNKNOWN",
+                "waiting_reason": "SUPPLIER_PENDING" if pending else "RESULT_UNKNOWN",
                 "responsible": SYSTEM_ACTOR,
             },
         )
         work_repository.append_work_event(
-            conn, tenant_id=tenant_id, work_id=work_id, event_type="execution.result_unknown", schema_version="1.0",
-            payload={"task_id": task["id"]}, occurred_at=now,
+            conn, tenant_id=tenant_id, work_id=work_id, event_type="execution.pending" if pending else "execution.result_unknown", schema_version="1.0",
+            payload={"task_id": task["id"], "reconciliation_token": token}, occurred_at=now,
         )
         return task, work
