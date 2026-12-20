@@ -49,3 +49,111 @@ def consume(url, store, actor, currency):
             with full_v1.store_transaction(conn, **scope):
                 outbox_inbox_repository.mark_outbox_published(conn, tenant_id=tenant, event_id=event)
     return len(requests)
+
+
+def _observe_supplier(url, store, view, item):
+    from connectors.idempotency import request_hash
+    from connectors.mocks.account import MockAccount
+    from connectors.mocks.services import Offer, SupplierMock
+    from connectors.types import Pending, Succeeded
+    from .provider import journal
+    from .runtime import ACTOR
+    from db.repository import db
+
+    tenant = store["store"]
+    package, result = view["package"], view["results"][item]
+    work = package["binding"]["work_id"]
+    offer = package["lines"][item]["offer"]
+    key, supplier = result["operation"], result["supplier"]
+    external = offer["inventory_source"]["external_ref"]
+    now = datetime.now(timezone.utc).isoformat()
+
+    def contact():
+        price = Offer(int(offer["unit_price_minor_units"]), offer["currency"], "v1", offer["expires_at"])
+        source = SupplierMock(MockAccount(tenant, supplier, now), {external: price})
+        if not isinstance(source.request(tenant, key, external, price.revision, now), Pending):
+            raise ValueError("分項報價失效")
+        source.respond(tenant, key, True, now)
+        verified = source.lookup(tenant, "supplier.request", key)
+        if (not isinstance(verified, Succeeded) or verified.data != dict(service=external, offer=price)
+                or verified.source_revision != price.revision):
+            raise ValueError("分項查核未通過")
+        event = dict(event_id=str(uuid4()), item=item, kind="CONFIRMED", operation=key,
+                     revision=result["revision"], evidence_id=str(uuid4()), quote_hash=request_hash(package))
+        return dict(event=event, ref=verified.evidence_refs[0], observed=verified.observed_at,
+                    revision=verified.source_revision)
+
+    proof = journal(url, tenant, supplier, "agency", key, package, contact)
+    event = proof["event"]
+    with db.connect(url) as conn, full_v1.store_transaction(conn, tenant_id=tenant, actor_id=ACTOR):
+        conn.execute("SELECT id FROM work WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant, work))
+        if not conn.execute("SELECT 1 FROM completion_evidence WHERE tenant_id=%s AND id=%s",
+                            (tenant, event["evidence_id"])).fetchone():
+            work_repository.create_completion_evidence(
+                conn, tenant_id=tenant, work_id=work, evidence_id=event["evidence_id"],
+                evidence_type="SUPPLY_CONFIRMED", environment="MOCK", external_ref=external,
+                observed_at=proof["observed"], verifier_version="offline-v1", source_account=supplier,
+                source_revision=proof["revision"], verified_at=datetime.now(timezone.utc).isoformat(),
+                payload_ref=proof["ref"], payload_hash=request_hash(event))
+    return event
+
+
+def follow_up(url, store):
+    """每輪處理一個待詢分項，保留部分確認。僅完成詢價工作，不代表出團或案件結案。"""
+    from db.repository import db
+    from .runtime import ACTOR
+    tenant = store["store"]
+    scope = dict(tenant_id=tenant, actor_id=ACTOR)
+    with db.connect(url) as conn:
+        with full_v1.store_transaction(conn, **scope):
+            rows = conn.execute("""SELECT DISTINCT w.id::text FROM work w JOIN decision_request d
+                ON (w.tenant_id,w.id)=(d.tenant_id,d.work_id) JOIN outbox_event o
+                ON (o.tenant_id,o.aggregate_id)=(w.tenant_id,w.id)
+                WHERE w.tenant_id=%s AND w.case_id=%s AND w.status='RUNNING' AND o.event_type=%s
+                AND d.decision_type='AGENCY_QUOTE_APPROVAL' AND d.status='APPROVED'
+                AND d.expires_at>clock_timestamp() ORDER BY 1""", (tenant, store["case"], REQUEST)).fetchall()
+        for (wid,) in rows:
+            args = dict(**scope, case_id=store["case"], work_id=wid, lead=timedelta(minutes=5))
+            view = service.process(conn, **args)
+            if view["state"].required_consent is not None:
+                continue
+            item = next((k for k, r in view["results"].items() if r["status"] == "REQUESTED"), None)
+            if item:
+                event = _observe_supplier(url, store, view, item)
+                view = service.process(conn, **args, event=event)
+            if any(r["status"] != "CONFIRMED" or not r.get("evidence_id") or r.get("change_evidence")
+                   for r in view["results"].values()):
+                continue
+            _finish_inquiry(conn, scope, wid, view)
+
+
+def _finish_inquiry(conn, scope, wid, view):
+    from db.repository import approval_repository
+    tenant = scope["tenant_id"]
+    args = dict(tenant_id=tenant, work_id=wid)
+    with full_v1.store_transaction(conn, **scope):
+        conn.execute("SELECT id FROM work WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant, wid))
+        approval_repository.lock_authority(conn, tenant)
+        work = work_repository.get_work(conn, **args)
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+        events = work_repository.list_work_events(conn, **args)
+        current = [e["payload"] for e in events if e["event_type"] == service.PACKAGE][-1]
+        if (work["status"] != "RUNNING" or current["decision"] != view["decision_id"]
+                or len([e for e in events if e["event_type"] == service.RESULT]) != len(view["history"])
+                or not service._consent(conn, work, current["package"], current["decision"], now)
+                or any(work_repository.list_outstanding_obligations(conn, **args).values())):
+            return
+        refs = [dict(tenant_id=tenant, id=r["evidence_id"]) for r in view["results"].values()]
+        if len(refs) != len(current["package"]["lines"]) or len({r["id"] for r in refs}) != len(refs):
+            return
+        conditions = work["completion_conditions"]
+        if [c["condition_id"] for c in conditions] != ["itinerary"]:
+            return
+        verifying = work_repository.update_work_status(conn, **args, expected_revision=work["revision"],
+            new_status="VERIFYING", completion_conditions=[dict(conditions[0], satisfied=True)])
+        record = dict(evidence_refs=refs, verifier_version="offline-v1", completed_at=now,
+                      completion_contract_version=work["completion_contract_version"])
+        work_repository.update_work_status(conn, **args, expected_revision=verifying["revision"],
+            new_status="COMPLETED", completion_record=record)
+        work_repository.append_work_event(conn, **args, event_type="work.completed", schema_version="1.0",
+            payload={"completion_record": record}, occurred_at=now)

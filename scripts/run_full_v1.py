@@ -229,11 +229,12 @@ def runtime(app, mode, label):
     store = prepare(url, label)
     application = create_dev_application(url, store_label=label)
     if mode == "tick":
-        from services.application.packages import consume
+        from services.application.packages import consume, follow_up
         from services.application.booking import dispatch
         from services.application.receipts import collect
         from services.application.runtime import ACTOR
         count = consume(url, store, ACTOR, "TWD" if label == "north" else "JPY")
+        follow_up(url, store)
         bookings = dispatch(url, store)
         payments = collect(url, store)
         from services.application import refunds
