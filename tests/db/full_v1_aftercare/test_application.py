@@ -26,6 +26,8 @@ class Source:
         self.approved = None
 
     def permits(self, conn, actor, purpose, resource):
+        if purpose == "VERIFY_ORDER_PROJECTION":
+            return actor == self.actor and resource == getattr(self, "projection", None)
         if purpose == "retain_approval":
             return (actor, resource) == getattr(self, "merchant", None)
         return actor == self.actor
@@ -412,3 +414,34 @@ def test_success_after_order_change(conn, tenant_a, setup, operation):
         assert payload["receipt"]["verified"] and payload["receipt"]["state"] == "SUCCEEDED"
         assert not payload["notify"] and payload["owner"] == "support"
         assert not service.progress(conn, actor=source.actor, action=action)["complete"]
+
+        assert conn.execute("""SELECT obs.outcome FROM execution_attempt_observation obs
+            JOIN execution_attempt a ON a.tenant_id=obs.tenant_id AND a.id=obs.attempt_id
+            WHERE a.task_id=%s""", (action,)).fetchall() == [("SUCCEEDED",)]
+        proof = dict(actor=source.actor, action=action, evidence_ref="merged")
+        with pytest.raises(ValueError, match="未驗證"):
+            service.confirm_projection(conn, **proof)
+        if operation == "CANCEL":
+            conn.execute("""UPDATE order_record SET revision=3,status='CANCELLED',
+                supplier_booking_status='CANCELLED' WHERE id=%s""", (args["order_id"],))
+        source.projection = (action, args["order_id"], 3 if operation == "CANCEL" else 2,
+                             payload["receipt"]["provider_id"], source.approved["hash"], "merged")
+        assert service.confirm_projection(conn, **proof)["state"] == "SUCCEEDED"
+        with pytest.raises(ValueError, match="無待核對"):
+            service.confirm_projection(conn, **proof)
+    assert len(source.calls) == 1
+
+
+def test_replay_when_remaining_is_insufficient(conn, tenant_a, setup):
+    source, service, args, _ = setup
+    source.replies = ["TIMEOUT"]
+    action = service.execute(conn, **approve(conn, tenant_a, setup))
+    source.actor = uid()
+    args.update(actor=source.actor, option="phone")
+    source.changes.update(available_balance=40)
+    assert service.execute(conn, **approve(conn, tenant_a, setup))["id"] == action["id"]
+    assert not source.approved["plan"]["decision"]
+    source.item = uid()
+    with pytest.raises(ValueError, match="可退餘額不足"):
+        approve(conn, tenant_a, setup)
+    assert balance(conn, tenant_a, args) == (60, 0) and len(source.calls) == 1
