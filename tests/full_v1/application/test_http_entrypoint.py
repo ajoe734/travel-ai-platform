@@ -1,0 +1,286 @@
+"""FV1-APP：WSGI 入口只接受驗證後的 context，並共用 Workbench 讀模型。"""
+from __future__ import annotations
+
+from io import BytesIO
+from wsgiref.util import setup_testing_defaults
+
+import pytest
+
+from services.application.__main__ import create_dev_application
+from services.application.http import Application, AuthenticatedContext, InvalidApplicationRequest, StaticSessionResolver
+from services.workbench.service import WorkbenchService
+from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
+
+
+TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+ACTOR = {"actor_kind": "EMPLOYEE", "actor_id": "00000000-0000-4000-8000-000000000002"}
+NOW = "2026-12-20T01:00:00+00:00"
+
+
+def app() -> Application:
+    merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
+    partner = AuthenticatedContext(TENANT, {"actor_kind": "PARTNER", "actor_id": "p-1"}, "PARTNER",
+                                   frozenset({"workbench:read", "partner:workbench:read"}))
+    traveler = AuthenticatedContext(TENANT, {"actor_kind": "CUSTOMER", "actor_id": "guest-1"}, "TRAVELER",
+                                    frozenset({"traveler:work:read"}))
+    return Application(sessions=StaticSessionResolver({"merchant": merchant, "partner": partner, "traveler": traveler}),
+                       workbench=WorkbenchService(repository=InMemoryWorkbenchRepository()), clock=lambda: NOW,
+                       traveler_work=lambda _ctx, _id: {"status": "WAITING_EXTERNAL", "customer_message": "正在向供應商確認",
+                           "order_ref": "booking-1", "internal_cost": "不能外洩", "completion_evidence": ["internal"]})
+
+
+def call(target, method, path, *, token="merchant", body=None, headers=None):
+    raw = b"" if body is None else __import__("json").dumps(body).encode()
+    pathname, _, query = path.partition("?")
+    env = {"REQUEST_METHOD": method, "PATH_INFO": pathname, "QUERY_STRING": query,
+           "wsgi.input": BytesIO(raw), "CONTENT_LENGTH": str(len(raw))}
+    setup_testing_defaults(env)
+    if token is not None:
+        env["HTTP_AUTHORIZATION"] = f"Bearer {token}"
+    env.update(headers or {})
+    captured = {}
+    result = b"".join(target(env, lambda status, headers: captured.update(status=status, headers=dict(headers))))
+    return int(captured["status"].split()[0]), __import__("json").loads(result), captured["headers"]
+
+
+def proposal():
+    text = "平日下午兩點新增四人茶席，提供中文導覽。"
+    return {"case_id": "00000000-0000-4000-8000-000000000001", "due_at": "2026-12-21T01:00:00Z",
+            "merchant_text": text, "fields": {"name": "午後茶席", "content": text,
+                "price": {"amount_minor_units": "68000", "currency": "TWD", "currency_scale_ref": "twd-v1"},
+                "duration_minutes": 60, "capacity": 4, "available_times": "平日 14:00", "onsite_note": "中文導覽",
+                "channels": ["WEB"]}}
+
+
+def test_authenticated_commands_and_all_read_entries_share_one_work():
+    target = app()
+    status, work, _ = call(target, "POST", "/v1/workbench/works", body=proposal())
+    assert status == 201
+    work_id = work["id"]
+    status, home, _ = call(target, "GET", "/v1/works?limit=1")
+    assert status == 200 and home["items"][0]["work_id"] == work_id and home["view_state"] == "READY"
+    status, search, _ = call(target, "GET", "/v1/search?q=%E8%8C%B6%E5%B8%AD")
+    assert status == 200 and [row["work_id"] for row in search["items"]] == [work_id]
+    status, link, _ = call(target, "GET", f"/v1/links/work/{work_id}?source=notification")
+    assert status == 200 and link["work"]["work_id"] == work_id and link["source"] == "notification"
+
+
+def test_request_context_cannot_escalate_tenant_role_or_partner_scope():
+    target = app()
+    status, error, _ = call(target, "POST", "/v1/workbench/works", body={**proposal(), "tenant_id": "other"})
+    assert status == 400 and error["code"] == "UNTRUSTED_CONTEXT_CLAIM"
+    status, error, _ = call(target, "POST", "/v1/partner/workbench/query", token="merchant", body={})
+    assert status == 403 and error["code"] == "SCOPE_DENIED"
+    status, result, _ = call(target, "POST", "/v1/partner/workbench/query", token="partner", body={})
+    assert status == 200 and result["view_state"] == "EMPTY"
+
+
+def test_expired_or_cross_tenant_links_do_not_disclose_work_and_use_problem_envelope():
+    target = app()
+    status, error, headers = call(target, "GET", "/v1/works", token=None)
+    assert status == 401 and error["code"] == "SESSION_INVALID" and error["status"] == 401
+    assert headers["Content-Type"] == "application/problem+json"
+    status, error, _ = call(target, "GET", "/v1/links/work/unknown")
+    assert status == 404 and error["code"] == "WORK_NOT_FOUND" and error["status"] == 404
+
+
+def test_deep_link_expiry_revocation_and_cross_tenant_reads_are_isolated():
+    target = app()
+    _, work, _ = call(target, "POST", "/v1/workbench/works", body=proposal())
+    work_id = work["id"]
+    assert call(target, "GET", f"/v1/links/work/{work_id}?expires_at=2020-01-01T00:00:00Z")[1]["code"] == "SESSION_INVALID"
+    resolver = StaticSessionResolver({
+        "merchant": AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read"})),
+        "other": AuthenticatedContext("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", ACTOR, "MERCHANT_USER", frozenset({"workbench:read"})),
+    })
+    isolated = Application(sessions=resolver, workbench=target._workbench, clock=lambda: NOW)
+    assert call(isolated, "GET", f"/v1/links/work/{work_id}", token="merchant")[0] == 200
+    assert call(isolated, "GET", f"/v1/works/{work_id}/notifications", token="other")[1]["code"] == "WORK_NOT_FOUND"
+    resolver.revoke("merchant")
+    assert call(isolated, "GET", f"/v1/links/work/{work_id}", token="merchant")[1]["code"] == "SESSION_INVALID"
+
+
+def test_traveler_projection_cannot_expose_merchant_internal_fields():
+    status, view, _ = call(app(), "GET", "/v1/traveler/works/booking-1", token="traveler")
+    assert status == 200 and view == {"status": "WAITING_EXTERNAL", "customer_message": "正在向供應商確認", "order_ref": "booking-1"}
+
+
+def test_health_context_and_subject_boundaries_are_explicit():
+    target = app()
+    assert call(target, "GET", "/healthz", token=None)[0] == 200
+    status, context, _ = call(target, "GET", "/v1/context")
+    assert status == 200 and context["subject_kind"] == "MERCHANT_USER"
+    status, error, _ = call(target, "GET", "/v1/works", token="partner")
+    assert status == 403 and error["code"] == "SCOPE_DENIED"
+
+
+def test_strict_paths_and_nested_or_query_context_claims_are_rejected():
+    target = app()
+    status, error, _ = call(target, "GET", "/v1/links/work/evil/extra/nope")
+    assert status == 404 and error["code"] == "RESOURCE_NOT_FOUND"
+    status, error, _ = call(target, "GET", "/v1/workbench/works/status")
+    assert status == 404 and error["code"] == "RESOURCE_NOT_FOUND"
+    status, error, _ = call(target, "GET", "/v1/works?tenant_id=other")
+    assert status == 400 and error["code"] == "UNTRUSTED_CONTEXT_CLAIM"
+    status, error, _ = call(target, "POST", "/v1/partner/workbench/query", token="partner", body={"filter": {"tenant_id": "other"}})
+    assert status == 400 and error["code"] == "UNTRUSTED_CONTEXT_CLAIM"
+
+
+def test_expired_revoked_and_no_scope_sessions_are_not_fallbacks():
+    merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read"}), expires_at="2026-12-19T00:00:00Z")
+    no_scope = AuthenticatedContext(None, ACTOR, "MERCHANT_USER", frozenset({"workbench:read"}))
+    resolver = StaticSessionResolver({"expired": merchant, "no-scope": no_scope}, clock=lambda: NOW)
+    target = Application(sessions=resolver, workbench=WorkbenchService(repository=InMemoryWorkbenchRepository()), clock=lambda: NOW)
+    assert call(target, "GET", "/v1/works", token="expired")[1]["code"] == "SESSION_INVALID"
+    assert call(target, "GET", "/v1/works", token="no-scope")[1]["code"] == "SCOPE_DENIED"
+    resolver.revoke("expired")
+    assert call(target, "GET", "/v1/works", token="expired")[1]["code"] == "SESSION_INVALID"
+
+
+def test_decision_http_path_uses_nonce_actor_and_idempotency_boundary():
+    target = app()
+    _, work, _ = call(target, "POST", "/v1/workbench/works", body=proposal())
+    work_id = work["id"]
+    assert call(target, "POST", f"/v1/workbench/works/{work_id}/input", body={"asset_ref": "tea", "rights_confirmed": True})[0] == 200
+    _, card, _ = call(target, "POST", f"/v1/workbench/works/{work_id}/request-decision", body={"expires_at": "2026-12-21T02:00:00Z"})
+    decision = card["decision"]
+    payload = {"selected_option_id": "approve", "if_match_revision": decision["revision"], "if_match_payload_hash": decision["payload_hash"]}
+    status, error, _ = call(target, "POST", f"/v1/workbench/decisions/{decision['id']}/submit", body=payload)
+    assert status == 403 and error["code"] == "UNVERIFIED_APPROVAL_REJECTED"
+    status, updated, _ = call(target, "POST", f"/v1/workbench/decisions/{decision['id']}/submit", body=payload, headers={"HTTP_X_APPROVAL_NONCE": card["approval_nonce_id"], "HTTP_IDEMPOTENCY_KEY": "approval-1"})
+    assert status == 200 and updated["status"] == "RUNNING"
+
+
+def test_input_status_stop_and_malformed_body_have_problem_semantics():
+    target = app()
+    _, work, _ = call(target, "POST", "/v1/workbench/works", body=proposal())
+    work_id = work["id"]
+    assert call(target, "GET", f"/v1/workbench/works/{work_id}/status")[1]["status"] == "WAITING_INPUT"
+    status, result, _ = call(target, "POST", f"/v1/workbench/works/{work_id}/stop", body={"reason": "merchant request"})
+    assert status == 200 and "work" in result
+    env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/v1/workbench/works", "CONTENT_LENGTH": "not-an-int", "wsgi.input": BytesIO()}
+    setup_testing_defaults(env)
+    env["HTTP_AUTHORIZATION"] = "Bearer merchant"
+    captured = {}
+    payload = __import__("json").loads(b"".join(target(env, lambda status, headers: captured.update(status=status))).decode())
+    assert captured["status"].startswith("400") and payload["code"] == "INVALID_REQUEST"
+
+
+def test_injected_onboarding_inbound_and_notification_services_keep_context_server_side():
+    seen = []
+    merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
+    target = Application(
+        sessions=StaticSessionResolver({"merchant": merchant}), workbench=WorkbenchService(repository=InMemoryWorkbenchRepository()), clock=lambda: NOW,
+        onboarding_command=lambda ctx, body: seen.append(("onboard", ctx.tenant_id, body)) or {"state": "STARTED"},
+        inbound_event=lambda tenant, body: seen.append(("inbound", tenant, body)) or {"status": "ACCEPTED"},
+        notification_center=lambda tenant, work_id: [{"tenant": tenant, "work_id": work_id, "state": "PENDING"}],
+    )
+    assert call(target, "POST", "/v1/onboarding/commands", body={"action": "START"})[1]["state"] == "STARTED"
+    assert call(target, "POST", "/v1/conversations/inbound", body={"message_ref": "m-1"})[0] == 202
+    _, work, _ = call(target, "POST", "/v1/workbench/works", body=proposal())
+    status, notes, _ = call(target, "GET", f"/v1/works/{work['id']}/notifications")
+    assert status == 200 and notes["items"][0]["tenant"] == TENANT
+    assert [entry[0] for entry in seen] == ["onboard", "inbound"]
+
+
+def test_partner_query_filters_q_and_pages():
+    target = app()
+    item = proposal()
+    assert call(target, "POST", "/v1/workbench/works", body=item)[0] == 201
+    status, found, _ = call(target, "POST", "/v1/partner/workbench/query", token="partner", body={"q": "茶席", "limit": 1})
+    assert status == 200 and len(found["items"]) == 1 and "茶席" in found["items"][0]["objective"]
+    status, missing, _ = call(target, "POST", "/v1/partner/workbench/query", token="partner", body={"q": "完全不存在的關鍵字XYZ"})
+    assert status == 200 and missing["items"] == [] and missing["view_state"] == "EMPTY"
+    status, unfiltered, _ = call(target, "POST", "/v1/partner/workbench/query", token="partner", body={"q": None, "cursor": None})
+    assert status == 200 and len(unfiltered["items"]) == 1
+    assert call(target, "POST", "/v1/partner/workbench/query", token="partner", body={"q": 3})[1]["code"] == "INVALID_REQUEST"
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/v1/workbench/works", {}),
+    ("/v1/workbench/works/x/request-decision", {}),
+    ("/v1/workbench/works/x/stop", {}),
+    ("/v1/workbench/works/x/take-over", {}),
+    ("/v1/workbench/decisions/x/submit", {}),
+    ("/v1/workbench/works", {**proposal(), "due_at": "not-a-timestamp"}),
+])
+def test_command_required_fields_and_times_are_invalid_request(path, body):
+    status, error, _ = call(app(), "POST", path, body=body)
+    assert status == 400 and error["code"] == "INVALID_REQUEST"
+
+
+def test_proposal_fields_must_be_object_not_an_internal_attribute_error():
+    status, error, _ = call(app(), "POST", "/v1/workbench/works", body={**proposal(), "fields": "bad"})
+    assert status == 400 and error["code"] == "INVALID_REQUEST"
+
+
+def test_adapter_validation_errors_are_problem_responses_without_global_valueerror_masking():
+    merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
+    target = Application(
+        sessions=StaticSessionResolver({"merchant": merchant}), workbench=WorkbenchService(repository=InMemoryWorkbenchRepository()),
+        onboarding_command=lambda _context, _body: (_ for _ in ()).throw(InvalidApplicationRequest("導入內容無效")),
+        inbound_event=lambda _tenant, _body: (_ for _ in ()).throw(InvalidApplicationRequest("收件內容無效")),
+    )
+    assert call(target, "POST", "/v1/onboarding/commands", body={})[1]["code"] == "INVALID_REQUEST"
+    assert call(target, "POST", "/v1/conversations/inbound", body={})[1]["code"] == "INVALID_REQUEST"
+
+
+def test_dev_traveler_projection_requires_matching_customer_principal(monkeypatch):
+    target = create_dev_application("postgresql://unused@127.0.0.1:1/unused")
+    repository = target._workbench._repo
+    merchant_work = {"id": "merchant-work", "status": "WAITING_INPUT", "principal": ACTOR}
+    traveler_actor = {"actor_kind": "CUSTOMER", "actor_id": "00000000-0000-4000-8000-000000000004"}
+    traveler_work = {"id": "traveler-work", "status": "WAITING_EXTERNAL", "principal": traveler_actor}
+    monkeypatch.setattr(repository, "get_work", lambda _tenant, work_id: merchant_work if work_id == "merchant-work" else traveler_work)
+    assert call(target, "GET", "/v1/traveler/works/merchant-work", token="dev-traveler")[1]["code"] == "WORK_NOT_FOUND"
+    status, view, _ = call(target, "GET", "/v1/traveler/works/traveler-work", token="dev-traveler")
+    assert status == 200 and view == {"status": "WAITING_EXTERNAL", "order_ref": "traveler-work", "next_step": "請依通知接續"}
+
+
+class _RouteContractWorkbench:
+    """Small formal-double: routes, not domain transitions, are under test."""
+    def __init__(self):
+        self.rows = [{"work_id": f"w-{number:03}", "objective": f"工作 {number}"} for number in range(101)]
+
+    def get_home_view(self, _tenant):
+        return list(self.rows)
+
+    def get_work_status(self, _tenant, work_id):
+        return {"work_id": work_id, "status": work_id.removeprefix("status-")}
+
+    def take_over(self, _tenant, **kwargs):
+        return {"work": {"work_id": kwargs["work_id"], "status": "WAITING_HUMAN"}}
+
+    def return_to_ai(self, _tenant, **kwargs):
+        return {"work_id": kwargs["work_id"], "returned": True}
+
+
+def test_home_search_cursor_and_complete_status_contracts_are_not_truncated_at_100():
+    merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
+    target = Application(sessions=StaticSessionResolver({"merchant": merchant}), workbench=_RouteContractWorkbench())
+    status, first, _ = call(target, "GET", "/v1/workbench/home?limit=100")
+    assert status == 200 and len(first["items"]) == 100 and first["next_cursor"]
+    status, second, _ = call(target, "GET", f"/v1/search?q=%E5%B7%A5%E4%BD%9C&cursor={first['next_cursor']}")
+    assert status == 200 and [item["work_id"] for item in second["items"]] == ["w-100"] and second["next_cursor"] is None
+    for state in ("WAITING_EXTERNAL", "PARTIAL", "UNKNOWN", "COMPLETED", "FAILED", "CANCELLED"):
+        status, work, _ = call(target, "GET", f"/v1/workbench/works/status-{state}/status")
+        assert status == 200 and work["status"] == state
+
+
+def test_takeover_return_to_ai_and_missing_adapters_have_explicit_contracts():
+    merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
+    target = Application(sessions=StaticSessionResolver({"merchant": merchant}), workbench=_RouteContractWorkbench(),
+                         source_reader=lambda _ctx, _work: {"source": "authoritative"}, ai_owner={"actor_kind": "AI_AGENT", "actor_id": "ai-1"})
+    assert call(target, "POST", "/v1/workbench/works/work-1/take-over", body={"case_id": "case-1", "reason": "need human"})[1]["work"]["status"] == "WAITING_HUMAN"
+    assert call(target, "POST", "/v1/workbench/works/work-1/return-to-ai", body={"case_id": "case-1", "ai_proposal": {}})[1]["returned"] is True
+    unavailable = Application(sessions=StaticSessionResolver({"merchant": merchant}), workbench=_RouteContractWorkbench())
+    assert call(unavailable, "POST", "/v1/workbench/works/work-1/return-to-ai", body={"case_id": "case-1", "ai_proposal": {}})[1]["code"] == "CAPABILITY_UNAVAILABLE"
+
+
+def test_dev_application_requires_database_and_wires_real_adapters():
+    with pytest.raises(RuntimeError, match="DATABASE_URL"):
+        create_dev_application("")
+    target = create_dev_application("postgresql://unused@127.0.0.1:1/unused")
+    assert {"dev-merchant", "dev-partner", "dev-traveler", "dev-no-scope"} <= set(target._sessions._sessions)
+    assert all(value is not None for value in (target._traveler_work, target._source_reader, target._ai_owner,
+                                                target._onboarding_command, target._inbound_event, target._notification_center))
