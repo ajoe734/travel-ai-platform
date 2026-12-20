@@ -139,7 +139,17 @@ def command(repository, url, store, context, work, action, body, nonce, key):
         raise PermissionError
     with repository.short_tx(tenant) as conn:
         approval_repository.lock_authority(conn, tenant)
-        auth = BookingAuthority(conn, store, work)
+        package = conn.execute("""SELECT e.payload->>'decision' FROM work_event e JOIN work w
+            ON (w.tenant_id,w.id)=(e.tenant_id,e.work_id) WHERE w.tenant_id=%s AND w.case_id=%s
+            AND w.id::text=%s AND e.event_type='AgencyQuoteIssued' ORDER BY e.sequence DESC LIMIT 1""",
+            (tenant, store["case"], work)).fetchone()
+        if package:
+            from .package_consent import PackageConsent
+            if not customer:
+                raise PermissionError
+            auth = PackageConsent(conn, store, work, package[0])
+        else:
+            auth = BookingAuthority(conn, store, work)
         if action == "challenge":
             if body:
                 raise InvalidApplicationRequest("確認請求不接受額外欄位")
