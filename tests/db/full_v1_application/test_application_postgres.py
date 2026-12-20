@@ -34,7 +34,7 @@ def _proposal(case_id):
             "name": "資料庫茶席", "content": text,
             "price": {"amount_minor_units": "68000", "currency": "TWD", "currency_scale_ref": "twd-v1"},
             "duration_minutes": 60, "capacity": 4, "available_times": "平日 14:00",
-            "onsite_note": "中文導覽", "channels": ["OTA"],
+            "onsite_note": "中文導覽", "channels": ["WEB"],
         },
     }
 
@@ -54,14 +54,17 @@ def test_application_postgres_context_and_rls_work_read(admin_database_url, app_
     assert ctx["work_id"] in {row["work_id"] for row in home["items"]}
     assert ctx["south"]["work"] not in {row["work_id"] for row in home["items"]}
     empty_tenant = str(uuid.uuid4())
+    with db.connect(app_database_url) as app_connection:
+        login_role = app_connection.execute("SELECT session_user").fetchone()[0]
     with psycopg.connect(admin_database_url, autocommit=True) as admin:
         admin.execute("INSERT INTO tenant (id,name,environment,organization_id) VALUES (%s,%s,'TEST',%s)",
                       (empty_tenant, "empty-application-store", str(ctx["namespace"])))
         admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,%s)",
-                      (empty_tenant, ctx["actor"], "app_role"))
+                      (empty_tenant, ctx["actor"], login_role))
     empty = AuthenticatedContext(empty_tenant, owner, "MERCHANT_USER", capability)
     app._sessions = StaticSessionResolver({"north": north, "south": south, "empty": empty})
-    assert _call(app, "/v1/works", "empty")[1]["view_state"] == "EMPTY"
+    status, empty_home = _call(app, "/v1/works", "empty")
+    assert status == 200 and empty_home["view_state"] == "EMPTY"
     # The foreign UUID is a real seeded work reference, but its tenant is not visible to north.
     status, error = _call(app, f"/v1/links/work/{ctx['south']['work']}", "north")
     assert status == 404 and error["code"] == "WORK_NOT_FOUND"
