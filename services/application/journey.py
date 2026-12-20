@@ -37,7 +37,8 @@ def trace(conn, tenant, work_id):
         n["required_for_completion"] and (n["status"] != "DELIVERED" or not n["evidence_id"]) for n in notes)
     confirmed = sum(s["status"] == "CONFIRMED" and bool(s["evidence_id"]) for s in segments)
     partial = 0 < confirmed < len(segments)
-    tasks = rows("""SELECT id,operation,status,business_key FROM execution_task
+    tasks = rows("""SELECT id,operation,status,business_key,
+                    request_snapshot->>'channel' AS channel FROM execution_task
                     WHERE tenant_id=%(tenant)s AND work_id=%(work)s ORDER BY id""")
     for task in tasks:
         audit = ops_repository.assemble_trace(conn, tenant_id=tenant, task_id=task["id"])

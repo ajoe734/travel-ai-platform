@@ -117,6 +117,9 @@ def test_application_journey(sandbox):
     headers = {"HTTP_X_APPROVAL_NONCE": card["nonce"], "HTTP_IDEMPOTENCY_KEY": package_id}
     assert _call(application, base + "confirm", "dev-traveler", method="POST",
                  headers=headers, body=dict(args, payload_hash="wrong"))[0] == 409
+    assert _call(application, base + "confirm", "dev-traveler", method="POST",
+                 headers=dict(headers, HTTP_X_APPROVAL_NONCE="not-issued"), body=args)[0] == 409
+    assert call("trace", wid=package_id)["decisions"][0]["status"] == "PENDING"
     status, accepted = _call(application, base + "confirm", "dev-traveler", method="POST", headers=headers, body=args)
     assert status == 200 and accepted["status"] == "WAITING_SUPPLY", accepted
     for count in range(1, 6):
@@ -149,8 +152,9 @@ def test_application_journey(sandbox):
     assert trace["refunds"][0]["payment_id"] == payment["id"]
     assert len(trace["settlements"]) == 18
     from tests.db.full_v1_application.test_application_postgres import _proposal
-    status, revision = _call(application, "/v1/workbench/works", "dev-merchant", method="POST",
-                             body=_proposal(work["case"]))
+    draft = _proposal(work["case"])
+    draft["fields"]["channels"] = ["WEB", "PARTNER"]
+    status, revision = _call(application, "/v1/workbench/works", "dev-merchant", method="POST", body=draft)
     assert status == 201, revision
     base = "/v1/workbench/works/" + revision["id"] + "/"
     assert _call(application, base + "input", "dev-merchant", method="POST",
@@ -168,8 +172,11 @@ def test_application_journey(sandbox):
         if_match_revision=d["revision"], if_match_payload_hash=d["payload_hash"]))
     assert status == 200 and running["status"] == "RUNNING", running
     assert runtime(app, "tick", "north")["publications_checked"] == 1
+    status, detail = _call(application, base + "status", "dev-merchant")
+    assert status == 200 and detail["channels"] == {"WEB": "pending", "PARTNER": "pending"}, detail
     published = call("trace", wid=revision["id"])
-    assert published["tasks"] and len(published["improvements"]) == 1
+    assert not published["completed"] and len(published["improvements"]) == 1
+    assert {t["channel"] for t in published["tasks"] if t["channel"]} == {"WEB", "PARTNER"}
     assert published["improvements"][0]["effect"]["causality"] == "not_established"
     assert call("text", {"message": "確認行程"})["conversation_id"] == work["conversation"]
     voice = call("call", {})
