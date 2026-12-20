@@ -167,3 +167,111 @@ def _observe(conn, work, package, results, event, now, consent):
             required=True, business_key=key, channel=event["channel"], external_ref=event["event_id"])
     _append(conn, work, RESULT, payload, now)
     return payload
+
+
+def _consent(conn, work, package, decision, now):
+    tenant = work["tenant_id"]
+    row = conn.execute("""SELECT id FROM approval_record WHERE tenant_id=%s AND decision_id=%s
+                          AND reviewed_revision=1""", (tenant, decision)).fetchone()
+    if not row:
+        return None
+    key = dict(tenant_id=tenant, approval_id=str(row[0]))
+    approval = approvals.get_approval_record(conn, **key)
+    request = approvals.get_decision_request(conn, tenant_id=tenant, decision_id=decision)
+    subject = work["principal"]
+    if (subject.get("actor_kind") == "CUSTOMER" and subject.get("actor_id")
+            and approval["approved_by"] == subject and approval["verified_actor_ref"]
+            and approval["policy_version"] == package["policy_ref"]
+            and approval["payload_hash"] == payload_hash(package) == request["payload_hash"]
+            and request["selected_option_id"] == "approve" and request["work_id"] == work["id"]
+            and request["target_revision"] == package["revision"]
+            and parse_timestamp(now) < parse_timestamp(package["expires_at"])
+            and approvals.approval_is_effective(conn, now=now, **key)):
+        return request_hash(package)
+    return None
+
+
+def _schedule(conn, work, state, results, now):
+    """依各段風險點及到期點預排，執行前仍須用最新投影核對 is_actionable。"""
+    origins = {i: row["operation"] for i, row in results.items()}
+    wanted = {}
+    for item, segment in state.segments.items():
+        if segment.risk_at is None:
+            continue
+        for at in (segment.risk_at, segment.source.hold_until):
+            if at == segment.risk_at and now >= segment.source.hold_until:
+                continue
+            for spec in holds.plan_work(state, case_id=work["case_id"], origins=origins, now=at):
+                if spec.item == item:
+                    wanted[spec.identity_key] = spec
+    existing = execution_repository.list_tasks_for_work(
+        conn, tenant_id=work["tenant_id"], work_id=work["id"])
+    stale = []
+    for task in existing:
+        if task["operation"] in holds.HOLD_OPERATIONS and task["status"] != "CANCELLED":
+            spec = holds.spec_from_task(task)
+            if spec.identity_key in wanted:
+                # 任務快照保存產生時的聯絡事實，事後送達不重建同一工作。
+                del wanted[spec.identity_key]
+            else:
+                stale.append(spec)
+    cancelled = holds.cancel_stale(conn, stale)
+    for spec, task in zip(wanted.values(), holds.persist_work(conn, wanted.values()), strict=True):
+        result = results[spec.item]
+        conn.execute("""INSERT INTO operation_schedule
+            (tenant_id,work_id,task_id,source_version_id,source_version_revision,due_at,state)
+            VALUES (%s,%s,%s,%s,%s,%s,'SCHEDULED')
+            ON CONFLICT (tenant_id,task_id) DO UPDATE SET due_at=EXCLUDED.due_at,state='SCHEDULED'""",
+                     (work["tenant_id"], work["id"], task["id"], result["source_id"],
+                      result["source_revision"], spec.run_at))
+    return cancelled
+
+
+def process(conn, *, tenant_id, actor_id, case_id, work_id, lead, issue=None, event=None):
+    """可信後端入口。issue 為伺服器選定的詢價參數，event 為查核流程回傳的事實。"""
+    if issue is not None and event is not None:
+        raise ValueError("一次處理一項變更")
+    with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+        if not conn.execute("""SELECT 1 FROM work WHERE tenant_id=%s AND case_id=%s AND id=%s
+                               AND work_type='BOOKING' FOR UPDATE""", (tenant_id, case_id, work_id)).fetchone():
+            raise PermissionError("無此案件工作")
+        key = dict(tenant_id=tenant_id, work_id=work_id)
+        work = work_repository.get_work(conn, **key)
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+        package = previous = decision = None
+        results, history = {}, {}
+        for entry in work_repository.list_work_events(conn, **key):
+            data = entry["payload"]
+            if entry["event_type"] == PACKAGE:
+                previous, package = package, data["package"]
+                results, decision = data["results"].copy(), data["decision"]
+            elif entry["event_type"] == RESULT:
+                fact = data["event"]
+                history[fact["event_id"]] = data
+                results[fact["item"]] = data["result"]
+        closed = work["status"] in {"COMPLETED", "CANCELLED", "FAILED"}
+        if issue is not None:
+            if closed:
+                raise ValueError("工作已結束")
+            previous = package
+            package, decision = _issue(conn, work, previous, results, now, **issue)
+        if not package:
+            raise ValueError("尚無組合報價")
+        consent = _consent(conn, work, package, decision, now)
+        if event is not None:
+            eid = event["event_id"]
+            if not eid.strip():
+                raise ValueError("缺少事件識別")
+            if eid in history:
+                if request_hash(history[eid]["event"]) != request_hash(event):
+                    raise ValueError("同一事件內容衝突")
+            else:
+                if closed:
+                    raise ValueError("工作已結束")
+                history[eid] = _observe(conn, work, package, results, event, now, consent)
+                results[event["item"]] = history[eid]["result"]
+        state, wake, _, _ = detail(package, results, now, lead, previous=previous, consent_hash=consent)
+        cancelled = {} if closed else _schedule(conn, work, state, results, parse_timestamp(now))
+        return dict(package=package, previous=previous, decision_id=decision, results=results,
+                    history=history, state=state, next_wakeup=wake, stale=cancelled,
+                    completion_conditions=work["completion_conditions"])
