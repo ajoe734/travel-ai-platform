@@ -34,7 +34,7 @@ class Source:
             policy_version="v1", evidence="verified-source", enabled=True, conflict=False,
             budget="2026-Q4", budget_limit=100, limit=60, amount=60, fee=0,
             ticket=dict(state="PARTIAL", issuer_evidence="issued", allowed=[operation], refundable=60),
-            item=self.item, route=order.get("payment"), available_balance=100,
+            item=self.item, route=order.get("payment"), available_balance=100, balance_reconciled=True, cap_enforced=True,
             connector=self.connector, expires_at="2100-01-01T00:00:00Z")
         return dict(source, **self.changes)
 
@@ -48,7 +48,9 @@ class Source:
         state = self.replies.pop(0)
         if state == "TIMEOUT":
             raise TimeoutError
-        return dict(state=state, key=cmd["key"], hash=cmd["hash"], evidence="psp",
+        order, source = cmd["plan"]["order"], cmd["plan"]["source"]
+        return dict(payment=order.get("payment"), connector=self.connector, amount=str(source["amount"]),
+                    currency=order["currency"], scale=order["scale"], state=state, key=cmd["key"], hash=cmd["hash"], evidence="psp",
                     provider_id=uid(), revision="1", verified=True, delivered=True,
                     occurred_at="2026-12-19T00:00:00Z", no_effect=state == "FAILED")
 
@@ -161,7 +163,7 @@ def test_trip_services(conn, tenant_a, setup, operation):
     source, service, args, _ = setup
     args.update(payment_id=None, operation=operation)
     source.changes.update(amount=0, available=True, new_slot="later", original_price=100, new_price=100,
-        due_at="2020-01-01T00:00:00Z", purpose="SERVICE", channel="direct", content_ref="info",
+        due_at="2020-01-01T00:00:00Z", purpose="SERVICE", channel="direct", content_ref="existing",
         ticket=dict(issued=True, voucher_ref="existing", allowed=[operation], state="UNUSED", issuer_evidence="v1"))
     source.replies = ["SUCCEEDED"]
     request = approve(conn, tenant_a, setup)

@@ -249,10 +249,7 @@ def refund_result(conn, action, state, receipt):
         refunds.mark_refund_succeeded(conn, **args, provider_refund_id=receipt["provider_id"],
                                       source_revision=receipt["revision"], evidence=receipt)
     elif state == "FAILED":
-        # 已以原鍵查明無副作用才允許解除 UNKNOWN。
-        if current == "UNKNOWN":
-            refunds.mark_refund_awaiting_reconciliation(conn, **args, state="PENDING", evidence=receipt)
-        refunds.release_refund_reservation(conn, **args, terminal_state="FAILED")
+        refunds.confirm_refund_without_effect(conn, **args, evidence=receipt)
     else:
         refunds.mark_refund_awaiting_reconciliation(conn, **args, state=state, evidence=receipt)
 
@@ -288,10 +285,12 @@ def finish(conn, command, attempt, receipt):
     if op in ("RESCHEDULE", "CANCEL") and state == "SUCCEEDED":
         whole = op == "CANCEL" and len(plan["source"]["segments"]) == 1
         check(conn.execute("""UPDATE order_record SET revision=revision+1,
+              total_amount_minor_units=COALESCE(%s::text,total_amount_minor_units),
               status=CASE WHEN %s THEN 'CANCELLED' ELSE status END,
               supplier_booking_status=CASE WHEN %s THEN 'CANCELLED' ELSE supplier_booking_status END
               WHERE tenant_id=%s AND id=%s AND revision=%s RETURNING id""",
-              (whole, whole, store, order["order_id"], order["revision"])).fetchone(), "原單異動，需查核")
+              (str(int(order["total"]) + int(plan["difference"])) if op == "RESCHEDULE" else None,
+               whole, whole, store, order["order_id"], order["revision"])).fetchone(), "原單異動，需查核")
     conn.execute("UPDATE remedy_action SET state=%s WHERE tenant_id=%s AND id=%s", (state, store, action))
     if not retry:
         delivery = ("DELIVERED" if state == "SUCCEEDED" else "FAILED") if op in MESSAGES else "PENDING"

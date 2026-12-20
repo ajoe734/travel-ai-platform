@@ -52,6 +52,7 @@ def evaluate(order, operation, source, now):
         if operation == "REFUND":
             check(amount <= money(ticket["refundable"]), "超出發行方可退餘額")
         if operation == "RESEND":
+            check(source["content_ref"] == ticket["voucher_ref"], "僅可補送原憑證")
             check(ticket["state"] != "NOT_TICKETED" and ticket["issued"] is True, "尚未出票")
             required(ticket["voucher_ref"], "voucher_ref")
     if operation in MESSAGES:
@@ -60,6 +61,8 @@ def evaluate(order, operation, source, now):
         required(source["content_ref"], "content_ref")
         check(instant(source["due_at"]) <= now, "未到通知時間")
     if operation == "RESCHEDULE":
+        if len(source["segments"]) == 1:
+            check(money(source["original_price"]) == int(order["total"]), "原成交金額不符")
         check(source["available"] is True, "新日期不可售")
         required(source["new_slot"], "new_slot")
         delta = money(source["new_price"]) - money(source["original_price"]) + fee
@@ -68,6 +71,7 @@ def evaluate(order, operation, source, now):
         p = order["payment"]
         required(p["transaction"], "transaction")
         UUID(source["connector"])
+        check(source["balance_reconciled"] is True and source["cap_enforced"] is True, "付款來源待核對")
         check(source["route"] == p and source["account"] == p["collector"], "原收款或餘額不符")
         check(0 < amount <= min(money(source["available_balance"]),
                                 p["captured"] - p["refunded"] - p["reserved"]), "可退餘額不足")
@@ -108,15 +112,27 @@ def observe(command, receipt):
         receipt.get("hash") != command["hash"] or not receipt.get("evidence")
     ):
         return "UNKNOWN"
+    if command["operation"] == "REFUND":
+        plan = command["plan"]
+        order, source = plan["order"], plan["source"]
+        if receipt.get("payment") != order["payment"] or receipt.get("connector") != source["connector"] or (
+            receipt.get("amount") != str(source["amount"]) or receipt.get("currency") != order["currency"]
+            or receipt.get("scale") != order["scale"]
+        ):
+            return "UNKNOWN"
     state = receipt.get("state")
     if state in ("ACCEPTED", "PENDING"):
         return "PENDING"
-    if state == "FAILED" and receipt.get("no_effect") is True:
+    if state == "FAILED" and receipt.get("no_effect") is True and receipt.get("verified") is True:
         return "FAILED"
     if state != "SUCCEEDED" or receipt.get("verified") is not True:
         return "UNKNOWN"
     if not all(isinstance(receipt.get(k), str) and receipt[k].strip()
                for k in ("provider_id", "revision", "occurred_at")):
+        return "UNKNOWN"
+    try:
+        instant(receipt["occurred_at"])
+    except ValueError:
         return "UNKNOWN"
     if command["operation"] in MESSAGES and receipt.get("delivered") is not True:
         return "PENDING"
