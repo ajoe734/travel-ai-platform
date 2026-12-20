@@ -17,3 +17,30 @@
 - 本機執行 `pytest tests/db/full_v1_voice -q -rs` 退出 0，無資料庫連線，0 通過、0 失敗、2 略過。`python3 -m pytest tests/voice_validation_test.py -q` 退出 0，3 通過、0 失敗、0 略過。
 - 測試提交 `6efc3cc62926e60d9fc8883dffe54f8eac941468` 在 [PostgreSQL 16 工作 153508080773](https://github.com/ajoe734/travel-ai-platform/actions/runs/49822394444/job/153508080773) 執行 `pytest tests/db -v` 退出 0。上表兩例均 PASSED，專項 2 通過、0 失敗、0 略過，既有語音 6 通過，整套 DB 73 通過、0 失敗、0 略過。
 - 本文件提交沿用測試 blob `be8b8c52d26b536a2424d9693a3ecc2209150e24`。最終候選以 PR head 的 Repository validation → db-repository-tests 逐例日誌與 FV1-VOICE-DEV handoff 為準。文件及連結由 `python3 scripts/validate_repository.py` 檢查，退出 0。
+
+## FV1-VOICE 接回 v1.0
+
+基線 `7b2c0053dcc40f57fb26f301e8fe1334fb344f70`，依[第一版 §7](../../../docs/architecture/travel-ai-operating-heart/12-first-release-complete-system.md)與[驗收表](../../../docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)補齊跨流程接續。沿用 0002、0005、0006 與 ENG-10，不新增通話資料表。下列服務方法由已核對身分與案件存取權的組裝端，在原租戶交易內呼叫。模型不得提供政策、證詞或權限查詢實作。
+
+### 介面契約
+
+- [MediaPolicy](../../../services/voice/media.py) 由本地 `media_policy_lookup(tenant_id, case_id)` 提供。只接受布林值，已配置但查無政策即拒絕。未配置時沿用 ENG-10 合成即時及音訊訊息入口，普通逐字稿預設不留存。錄音仍依 [recording_policy](recording_policy.md) 與告知狀態獨立判定。合成即時僅 WEBRTC、SIP_TEST，音訊訊息沿用非同步隔離、掃描及去重。
+- `record_turn` 接收合成辨識 PARTIAL、FINAL、CONFIRMED。商家端 `media_events` 回傳原通話的辨識、播放、轉接、付款交接、錄音、通話狀態及同案音訊訊息的當前文字投影，不提供檔案、逐字稿、付款網址或實際付款保證。它不是歷次狀態轉換的稽核日誌。查詢以 `VoiceQuery` outbox 保存各次事件。`query_progress` 在 STARTED 指定 GENERAL、PRICE、AVAILABILITY、RESULT，等待滿兩秒才提示一次。無音訊時只回文字。
+- [電話證詞](../../../services/voice/consent.py) 的 BookingAttestation 由獨立驗證端提供，必須包含完整報價摘要、決策 ID、完整交易覆誦摘要、需求與權屬版本、有效時間及可信明示回答。正式 QuoteCatalog 使用 terms.service_date、terms.timezone，缺少時不推測。獨立確認事件使用 `confirmation_ref`，可關閉逐字稿，僅存事件識別。舊合成驗證器在未配置政策時沿用 transcript_ref 作為證詞事件鍵，該鍵不得含逐字稿內容。
+- 授權端的 `confirmation(tenant, evidence_ref)` 以同一交易、通話、決策與回合 ID 呼叫 [booking_confirmation](../../../services/voice/booking.py)。由最新決策與原報價重建交易摘要，交由共用授權層另驗主體、nonce、商家授權與派送。授權前及派送前均重驗。任何未決外部操作阻止新同意執行，僅允許當前報價首次派送於取得租約且尚無 DISPATCH 時完成重驗。
+- `interrupt_for_correction` 使原案舊播放、回合與同意失效。同權屬版本有斷線通話時，新連線啟動不能代替 `resume_session` 核身。成功核身使同輪其他碼過期。斷線及核身成功回傳內部 `continuation`，含原任務、操作鍵、責任、授權回覆安排及下一步。有任務時，改口與斷線另存 `VoiceContinuationRequested`。REVALIDATE 要求重驗，RECONCILE 沿用原鍵查核，WAIT_SOURCE 等來源回覆，READ_RESULT 讀取終態。此事件不授予重送或聯絡權限，接續方須重讀當前狀態與有效授權。無值班者沿用 [transfer_followup](transfer_followup.md) 的原案 Work 及送達條件。
+
+### 驗收與證據
+
+| 驗收 | 來源與修改位置 | 重現與回歸 | 命令及證據 | 限制 |
+| --- | --- | --- | --- | --- |
+| 015、016、033、034、049 | VoiceService、voice_repository、query_progress | 既有跨會話改口、真人接手及交還版本測試，新增 test_query_topic_and_durable_text | A 至候選，test_voice_event_ordering、test_case_wide_correction、test_redial_human_ownership、test_continuation | 來源人工修改由履約層重讀，未接真實渠道 |
+| 058 | consent、booking、AuthorizationService、FulfillmentService | 新增 test_phone_to_customer_consent 以同意與改口兩路核對實際模擬名額，既有沉默及低信心反例保留 | test_booking_confirmation、test_consent_binding 與本機單元 | 商家身分、電話證詞與供應商為合成 |
+| 017、018、035、049 | resume_with_challenge、continuation、transfer_followup | A 同輪第二碼能跨斷線，B 起失效。新增同案新建通話防繞過，UNKNOWN 查核保留唯一操作，未接保留送達責任 | test_continuation、test_voice_event_ordering、test_transfer_followup | 無真實外呼、退款或通知，履約查核由測試明確喚醒 |
+| 019、059、060 | MediaPolicy、start_playback、media_events | A 撤權後仍能起播，B 起拒絕。查驗分流、兩種逐字稿設定、關閉錄音及付款連結不外洩 | test_continuation、test_recording_policy、test_payment_handoff_session | 僅後端文字替代，未驗瀏覽器、真實音訊與電信能力 |
+
+A 為 `f4639929cd9e835d548e0da37e5bf33228373798` 的 [hosted 重現](https://github.com/ajoe734/travel-ai-platform/actions/runs/50603325022)。正式 PostgreSQL 執行 `pytest tests/db -v` 退出 1，907 通過、3 失敗，均為上述核身碼及兩種逐字稿設定下的撤權起播。其餘新增驗收屬功能擴充，無舊版同名案例。
+
+B 為 `3692cebc19b1e7fedc37b2f65d955af5db5b86ac` 的 [核身與政策修正](https://github.com/ajoe734/travel-ai-platform/actions/runs/50603663252)。C 為 `a149854e123424fa405f44eb87fcfdb2c853af68` 的 [派送驗收](https://github.com/ajoe734/travel-ai-platform/actions/runs/50603863703)。候選以 PR head 的 Repository validation 為準，逐例 PostgreSQL 結果見 db-repository-tests，機器交接引用對應 run。
+
+本機產品碼 `f3dd82fdb5020915709e2e1e14e8bb2d0d539e47` 執行 `python -m pytest -q tests/full_v1/voice tests/voice_validation_test.py` 退出 0，95 通過。`python -m pytest tests --ignore=tests/db -q` 退出 0，3038 通過，另有 298 個子測試通過、1358 個警告。單元與 DB 同時以預設 pytest 匯入模式收集會因同名模組衝突，改依 CI 分開執行。`python -m pytest -q tests/db/full_v1_voice tests/db/test_voice_multimedia.py` 本機未設定資料庫，158 略過，非通過證據。文件更新後 `python3 scripts/validate_repository.py` 與 `git diff --check` 均退出 0。未部署、未執行真實交易或商家／旅客聯絡。
