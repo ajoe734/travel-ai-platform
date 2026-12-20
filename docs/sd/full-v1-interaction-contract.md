@@ -1,4 +1,4 @@
-# Full V1 互動觀測契約增補 v1.6
+# Full V1 互動觀測契約增補 v1.7
 
 FV1-INTERACTION-DEV-2 接回母卡 FV1-INTERACTION。基線為 dev 的
 `5be7dcd227cf34331f82fdbd6de5a422b781d347`，含 `b0f89cb`。依
@@ -295,3 +295,32 @@ assert any(x["kind"] == "recheck" for x in e[:3]), "first send without recheck"
 `python3 scripts/validate_repository.py` 均通過，三項退出碼均為 0。契約加入後的
 候選重跑見本卡 handoff。限合成事件與靜態檢查，未執行 Google 設計、正式 APP、
 瀏覽器、裝置、資料庫、真實供應商或部署驗收。原卡與 FV1-INTEGRATE 控制器維持原狀。
+
+### v1.7 J-08 新聯絡方式未獲授權（FV1-INTERACTION-DEV-14）
+
+接回母卡 FV1-INTERACTION 的 J-08 票券補送。FV1-APP 收集器把完整有序 `Events`
+與演練開始前選定的 `contact_authorized` 布林值，一起交給
+[`assert_j08`](../../tests/full_v1_interaction/fulfillment_journey_assertions.py)。此參數是
+預期分支，不得從 `verify_contact.allowed`、補送結果或最終畫面反推；獲准與拒絕都由相同
+缺票、原店、原單、原票及新收件人前置序列開始。
+
+`change_contact` 必須交出顯示用 `recipient` 與新聯絡方式的唯一 `contact`。後續
+`verify_contact` 與 `ticket_view` 都保留兩者，並同時帶原 `shop/case/work/subject`、`order`
+與 `ticket`。這讓同名但不同 `contact` 的替代地址不能冒充原請求。`contact_authorized=False`
+時，驗證事件不得含成功 `verification`，下一筆且唯一的畫面為 `delivery="待確認"`、
+`complete=false`；不產生 `redeliver`、新 `issue`、`charge`、假 `delivery_result` 或任何額外
+聯絡方式變更。晚到成功事件也屬多餘事件而拒絕。此停留不是送達、出票、收款或外送完成。
+
+獲准分支仍要求獨立 `verification`、新的補送鍵與嘗試，並維持既有取消／原金流退款驗證；
+拒絕分支不可藉 `cancel=True` 進入該流程。
+
+基線 `d667897` 的最小重現以同一拒絕事件呼叫舊版 `assert_j08`，在 #12 得
+`verify_contact.allowed 預期 True，收到 False`：舊入口只接受補送成功，沒有可驗的拒絕
+停留分支。這是合成觀測契約的缺口定位，不代表已重現正式 APP 缺陷。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 基線重現 → 修正版結果 | 命令、結果與未驗項 |
+| --- | --- | --- | --- |
+| 拒絕時原店、原單、原票與新收件人不變 | `assert_j08`、`test_contact_denial_stays_pending_with_original_ticket_and_requested_recipient` | 上述 #12 拒絕 → 拒絕情境通過，畫面維持待確認 | `/tmp/fv1-14-venv/bin/python -m pytest -q tests/full_v1_interaction/test_fulfillment_journey_assertions.py tests/full_v1_interaction/test_j08_contact_denial.py`：62 passed，exit 0；正式收集器仍由母卡接入 |
+| 待確認且零補送／出票／扣款／送達 | `test_denial_rejects_every_additional_side_effect`、`test_denial_rejects_late_success_after_pending_view` | 舊版無拒絕分支 → 補送、換地址、發券、扣款、假送達與晚到成功皆於首筆額外事件拒絕 | 同上；未執行真實外送或金流 |
+| 同名替代地址與錯誤分支 | `test_same_named_alternate_contact_is_rejected`、`test_scenario_must_explicitly_select_denial_branch` | 舊版只保留顯示地址 → 修正版以 `contact` 拒絕同名替代，且錯選獲准分支失敗 | 同上；`contact` 須由正式元件／資料來源識別取得 |
+| 獲准補送與取消退款回歸 | `test_fulfillment_journey_assertions.py`、完整互動目錄 | 既有合法補送及退款情境維持通過 | `/tmp/fv1-14-venv/bin/python -m pytest -q tests/full_v1_interaction`：848 passed，exit 0；`python3 scripts/validate_repository.py`：859 links／12 originals／5 JS，exit 0；不把合成觀測算作正式 APP、瀏覽器、裝置、資料庫或供應商驗收 |

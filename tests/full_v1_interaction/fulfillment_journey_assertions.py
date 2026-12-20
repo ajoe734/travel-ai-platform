@@ -164,9 +164,11 @@ def assert_j07(events: Events) -> None:
     t.end()
 
 
-def assert_j08(events: Events, *, cancel: bool = False) -> None:
-    """換聯絡方式後補送。cancel 由演練指定，要求完整觀測後續取消請求。"""
+def assert_j08(events: Events, *, contact_authorized: bool = True,
+               cancel: bool = False) -> None:
+    """換聯絡方式後補送或停留；分支由演練指定，不能由觀測結果決定。"""
     t = _Trace("J-08", events)
+    t.check(type(contact_authorized) is bool, "未指定聯絡方式授權情境")
     scope, report = _begin(t, "missing_ticket", "order")
     scope["order"] = report["order"]
     proof = t.expect("verified", "proof", **scope)["proof"]
@@ -191,8 +193,15 @@ def assert_j08(events: Events, *, cancel: bool = False) -> None:
     failed = t.expect("delivery_result", "attempt", **order, ticket=issued["ticket"], status="FAILED")
     t.expect("ticket_view", **issued, delivery="待交付", usage="待查", refund=None, complete=False)
     credential = t.expect("retrieve", "credential", **issued)["credential"]
-    recipient = t.expect("change_contact", "recipient", **scope)["recipient"]
-    target = dict(**issued, recipient=recipient, channel="電郵")
+    change = t.expect("change_contact", "recipient", "contact", **scope)
+    target = dict(**issued, recipient=change["recipient"], contact=change["contact"], channel="電郵")
+    if not contact_authorized:
+        t.expect("verify_contact", **target, allowed=False)
+        t.check(not cancel, "未獲授權補送不可接續取消退款演練")
+        t.expect("ticket_view", **target, delivery="待確認", usage="待查", refund=None,
+                 complete=False)
+        t.end()
+        return
     verified = t.expect("verify_contact", "verification", **target, allowed=True)["verification"]
     t.check(verified != proof, "新地址沿用查單驗身證據")
     send = dict(**target, credential=credential, verification=verified)
@@ -202,7 +211,7 @@ def assert_j08(events: Events, *, cancel: bool = False) -> None:
     delivery = dict(**send, attempt=sent["attempt"], key=sent["key"])
     t.expect("delivery_view", **delivery, status="補送中", complete=False)
     receipt = t.expect("delivery_result", "receipt", **delivery, status="DELIVERED")["receipt"]
-    ticket = dict(**issued, delivery="已送達", receipt=receipt)
+    ticket = dict(**target, delivery="已送達", receipt=receipt)
     t.expect("ticket_view", **ticket, usage="待查", refund=None, complete=True)
     if cancel:
         t.expect("cancel_request", **issued)

@@ -247,12 +247,12 @@ def without_ticket(unknown):
 def delivered(usage=None, result="PENDING"):
     issued = dict(order="O", seller="售方", issuer="發行方", operation="I", ticket="T",
                   plan="單次", until="2027-01-31", issuance="ISSUED")
-    target = dict(**issued, recipient="新地址", channel="電郵")
+    target = dict(**issued, recipient="林旅客", contact="contact-new", channel="電郵")
     send = dict(**target, credential="QR", verification="V2", attempt="D2", key="N")
-    view = dict(**issued, delivery="已送達", receipt="D")
+    view = dict(**target, delivery="已送達", receipt="D")
     rows = ticket() + [
         row("retrieve", **issued, credential="QR"),
-        row("change_contact", order="O", recipient="新地址"),
+        row("change_contact", order="O", recipient="林旅客", contact="contact-new"),
         row("verify_contact", **target, verification="V2", allowed=True),
         row("redeliver", **send),
         row("delivery_view", **send, status="補送中", complete=False),
