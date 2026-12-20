@@ -208,3 +208,117 @@ class Aftercare:
             receipt = None
         with db.tenant_transaction(conn, command["plan"]["order"]["tenant_id"]):
             return finish(conn, command, attempt, receipt)
+
+
+def claim_attempt(conn, command, lookup):
+    now = clock(conn)
+    args = dict(tenant_id=tenant(conn), task_id=command["id"], holder=uid(), now=now.isoformat(),
+                lease_until=(now + timedelta(minutes=2)).isoformat())
+    if lookup:
+        task = tasks.acquire_lease(conn, **args, allowed_statuses=("WAITING", "EXECUTING", "UNKNOWN"))
+    else:
+        task = tasks.claim_new_task_for_dispatch(conn, **args)
+    check(task and task["request_hash"] == command["hash"] == payload_hash(command["plan"]),
+          "操作已被領取或內容不符")
+    identity = dict(tenant_id=tenant(conn), task_id=command["id"])
+    attempt = uid()
+    tasks.record_attempt(conn, **identity, attempt_id=attempt,
+        attempt_no=tasks.next_attempt_no(conn, **identity), attempt_kind="RECONCILE" if lookup else "DISPATCH",
+        fence_token=task["lease_fence_token"], request_hash=command["hash"], started_at=now.isoformat())
+    return attempt, task["lease_fence_token"], task["revision"]
+
+
+def refund_result(conn, action, state, receipt):
+    args = dict(tenant_id=tenant(conn), refund_id=action)
+    current = conn.execute("SELECT state FROM refund WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                           (tenant(conn), action)).fetchone()[0]
+    if current in ("SUCCEEDED", "FAILED", "CANCELLED"):
+        check(current == state, "退款來源衝突，需查核")
+        return
+    if state == "SUCCEEDED":
+        refunds.mark_refund_succeeded(conn, **args, provider_refund_id=receipt["provider_id"],
+                                      source_revision=receipt["revision"], evidence=receipt)
+    elif state == "FAILED":
+        # 已以原鍵查明無副作用才允許解除 UNKNOWN。
+        if current == "UNKNOWN":
+            refunds.mark_refund_awaiting_reconciliation(conn, **args, state="PENDING", evidence=receipt)
+        refunds.release_refund_reservation(conn, **args, terminal_state="FAILED")
+    else:
+        refunds.mark_refund_awaiting_reconciliation(conn, **args, state=state, evidence=receipt)
+
+
+def notification(conn, action, state, evidence):
+    remedies.record_remedy_notification(conn, tenant_id=tenant(conn), notification_id=uid(),
+        remedy_action_id=action, business_key="result:" + action, state=state, evidence=evidence)
+
+
+def finish(conn, command, attempt, receipt):
+    action, op, plan = command["id"], command["operation"], command["plan"]
+    store, now = tenant(conn), clock(conn)
+    attempt_id, fence, revision = attempt
+    state = observe(command, receipt)
+    order = plan["order"]
+    if op in ("CANCEL", "RESCHEDULE"):
+        conn.execute("SELECT 1 FROM order_record WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                     (store, order["order_id"]))
+    check(conn.execute("""SELECT 1 FROM remedy_action WHERE tenant_id=%s AND id=%s
+          AND state IN ('SUBMITTED','UNKNOWN','PENDING') FOR UPDATE""", (store, action)).fetchone(),
+          "動作已終止")
+    retry = state in ("UNKNOWN", "PENDING")
+    due = (now + timedelta(minutes=5)).isoformat() if retry else None
+    identity = dict(tenant_id=store, task_id=action, fence_token=fence)
+    task = tasks.update_task_status(conn, **identity, expected_revision=revision,
+        new_status={"PENDING": "WAITING", "SUCCEEDED": "DONE"}.get(state, state), next_run_at=due)
+    evidence = receipt if isinstance(receipt, dict) else {"error": "NO_RESPONSE"}
+    tasks.append_observation(conn, tenant_id=store, attempt_id=attempt_id, sequence=1,
+        observed_at=now.isoformat(), transport_result="TIMEOUT" if receipt is None else "RESPONSE_RECEIVED",
+        outcome=state, evidence_ref=str(evidence.get("evidence", attempt_id)))
+    if op == "REFUND":
+        refund_result(conn, action, state, evidence)
+    if op in ("RESCHEDULE", "CANCEL") and state == "SUCCEEDED":
+        whole = op == "CANCEL" and len(plan["source"]["segments"]) == 1
+        check(conn.execute("""UPDATE order_record SET revision=revision+1,
+              status=CASE WHEN %s THEN 'CANCELLED' ELSE status END,
+              supplier_booking_status=CASE WHEN %s THEN 'CANCELLED' ELSE supplier_booking_status END
+              WHERE tenant_id=%s AND id=%s AND revision=%s RETURNING id""",
+              (whole, whole, store, order["order_id"], order["revision"])).fetchone(), "原單異動，需查核")
+    conn.execute("UPDATE remedy_action SET state=%s WHERE tenant_id=%s AND id=%s", (state, store, action))
+    if not retry:
+        delivery = ("DELIVERED" if state == "SUCCEEDED" else "FAILED") if op in MESSAGES else "PENDING"
+        notification(conn, action, delivery, evidence)
+    event(conn, action, task["revision"], state,
+          dict(operation=op, receipt=evidence, next_run_at=due, owner=plan["source"]["owner"],
+               notify=not retry and op not in MESSAGES, settle=op == "REFUND" and state == "SUCCEEDED"))
+    tasks.release_lease(conn, **identity)
+    return dict(id=action, state=state, next_run_at=due)
+
+
+def settle(conn, action):
+    """成功事件的獨立消費者。原收款未入帳時可單獨重跑。"""
+    return settle_refund(conn, refund_id=action)
+
+
+def delivery_target(conn, authority, actor, action):
+    """交付 worker 送出前核對回覆權，原動作不得再送。"""
+    row = conn.execute("""SELECT c.current_owner,c.owner_revision,p.preview_payload,a.state
+        FROM remedy_action a JOIN remedy_preview p ON p.tenant_id=a.tenant_id AND p.id=a.preview_id
+        JOIN case_record c ON c.tenant_id=p.tenant_id AND c.id=p.case_id
+        JOIN remedy_notification n ON n.tenant_id=a.tenant_id AND n.remedy_action_id=a.id
+        WHERE a.tenant_id=%s AND a.id=%s AND n.business_key=%s AND n.state<>'DELIVERED'
+        FOR UPDATE OF c,n""", (tenant(conn), action, "result:" + action)).fetchone()
+    check(row, "沒有待送通知")
+    owner, revision, plan, state = row
+    check(owner == {"actor_kind": "AI_AGENT", "actor_id": actor}
+          and revision == plan["order"]["owner_revision"]
+          and authority.permits(conn, actor, "NOTIFY", action) is True, "回覆權已變更")
+    return dict(key="result:" + action, action=action, state=state, owner_revision=revision)
+
+
+def delivery_receipt(conn, action, receipt):
+    """限已驗證的回執 consumer。受理仍未送達。"""
+    check(receipt["key"] == "result:" + action and receipt["tenant_id"] == tenant(conn)
+          and receipt["evidence"] and receipt["verified"] is True, "通知回執不符")
+    check(conn.execute("""SELECT 1 FROM remedy_notification WHERE tenant_id=%s
+          AND business_key=%s AND remedy_action_id=%s FOR UPDATE""",
+          (tenant(conn), receipt["key"], action)).fetchone(), "通知不存在")
+    notification(conn, action, receipt["state"], receipt)
