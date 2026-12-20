@@ -100,6 +100,27 @@ def test_application_journey(sandbox):
         assert view["notifications"][0]["status"] == "DELIVERED"
         assert len(view["tasks"][0]["observations"]) == 1
     assert runtime(app, "tick", "north")["agency_requests"] == 0
+    package_id = receipt["work_id"]
+    package = call("trace", wid=package_id)
+    assert len(package["segments"]) == 5 and package["decisions"][0]["status"] == "PENDING"
+    assert len(package["orders"]) == 6
+    base = "/v1/bookings/" + package_id + "/"
+    assert _call(application, base + "challenge", "dev-merchant", method="POST", body={})[0] == 403
+    status, card = _call(application, base + "challenge", "dev-traveler", method="POST", body={})
+    assert status == 200 and set(card["quote"]["lines"]) == set(KINDS)
+    args = dict(id=card["id"], revision=card["revision"], payload_hash=card["payload_hash"], option="accept")
+    headers = {"HTTP_X_APPROVAL_NONCE": card["nonce"], "HTTP_IDEMPOTENCY_KEY": package_id}
+    assert _call(application, base + "confirm", "dev-traveler", method="POST",
+                 headers=headers, body=dict(args, payload_hash="wrong"))[0] == 409
+    status, accepted = _call(application, base + "confirm", "dev-traveler", method="POST", headers=headers, body=args)
+    assert status == 200 and accepted["status"] == "WAITING_SUPPLY", accepted
+    for count in range(1, 6):
+        runtime(app, "tick", "north")
+        progress = call("trace", wid=package_id)
+        assert sum(r["status"] == "CONFIRMED" for r in progress["segments"]) == count
+        assert progress["completed"] == (count == 5)
+        assert len(progress["fees"]) == int(count == 5)
+    assert not call("trace")["completed"]
     payment = view["payments"][0]
     args = dict(order_id=payment["order_id"], payment_id=payment["id"])
     call("refund", dict(args, payment_id=view["payments"][1]["id"]), expected=400)
@@ -122,9 +143,6 @@ def test_application_journey(sandbox):
     assert len(trace["refunds"]) == 1 and trace["refunds"][0]["state"] == "SUCCEEDED"
     assert trace["refunds"][0]["payment_id"] == payment["id"]
     assert len(trace["settlements"]) == 18
-    package = call("trace", wid=receipt["work_id"])
-    assert len(package["segments"]) == 5 and package["decisions"][0]["status"] == "PENDING"
-    assert len(package["orders"]) == 6
     from tests.db.full_v1_application.test_application_postgres import _proposal
     status, revision = _call(application, "/v1/workbench/works", "dev-merchant", method="POST",
                              body=_proposal(work["case"]))

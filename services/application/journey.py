@@ -49,7 +49,7 @@ def trace(conn, tenant, work_id):
             conn, tenant_id=tenant, proposal_id=proposal["id"], revision=proposal["revision"],
             now=conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat())
     return dict(
-        supply_label="部分確認" if partial else None,
+        supply_label="部分確認" if partial else ("全部確認" if confirmed else "未確認") if segments else None,
         impacts={s["id"]: "尚未確認，須查核銜接與取消條件" for s in segments if s["status"] != "CONFIRMED"},
         completed=status == "COMPLETED" and not incomplete,
         decisions=rows("""SELECT id,revision,status,decision_type,expires_at FROM decision_request
