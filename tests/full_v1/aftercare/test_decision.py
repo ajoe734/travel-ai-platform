@@ -104,8 +104,11 @@ def test_multisegment_price_exceeds_order(trip):
 
 
 def test_missing_no_effect_key():
+    from unittest.mock import Mock
     from db.repository.refund_repository import confirm_refund_without_effect
 
+    conn = Mock(spec=["execute"])
     with pytest.raises(ValueError):
-        confirm_refund_without_effect(None, tenant_id="tenant", refund_id="id",
+        confirm_refund_without_effect(conn, tenant_id="tenant", refund_id="id",
             evidence=dict(verified=True, no_effect=True, state="FAILED", evidence="receipt"))
+    conn.execute.assert_not_called()

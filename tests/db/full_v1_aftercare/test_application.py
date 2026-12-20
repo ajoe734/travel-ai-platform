@@ -266,8 +266,9 @@ def test_refund_reversal_and_reply_owner(conn, tenant_a, setup):
     assert len(source.calls) == 1
 
 
-@pytest.mark.parametrize("invalid", [None, "revoke", "role", "actor", "proof", "scope", "permission"])
-def test_exception_requires_current_approval(conn, tenant_a, setup, invalid):
+@pytest.mark.parametrize("invalid", [None, "revoke", "role", "actor", "proof", "scope", "permission",
+                                     "work", "target"])
+def test_exception_requires_current_approval(conn, tenant_a, setup, invalid, work_factory):
     from db.repository import approval_repository as approvals
 
     source, service, args, _ = setup
@@ -278,13 +279,24 @@ def test_exception_requires_current_approval(conn, tenant_a, setup, invalid):
     with pytest.raises(ValueError, match="例外"):
         service.execute(conn, **request)
     with db.tenant_transaction(conn, tenant_a):
+        revision = 1
+        if invalid in ("work", "target"):
+            revision = 2
+            approvals.reject_decision(conn, tenant_id=tenant_a, decision_id=preview["id"],
+                                      reviewed_revision=1, selected_option_id="KEEP_ORIGINAL")
+            approvals.create_decision_request(conn, tenant_id=tenant_a, decision_id=preview["id"],
+                revision=revision, decision_type="AFTERCARE_EXCEPTION",
+                work_id=work_factory(tenant_a, preview["plan"]["order"]["case_id"]) if invalid == "work" else args["work_id"],
+                options=[dict(option_id="APPROVE_EXCEPTION", description="同意本次例外")],
+                payload_hash=preview["hash"], target_revision=2 if invalid == "target" else 1,
+                expires_at="2100-01-01T00:00:00Z", requested_role="MERCHANT", display_payload=preview["plan"])
         approval_id = uid()
         by = dict(actor_kind="CUSTOMER" if invalid == "role" else "EMPLOYEE",
                   actor_id=" " if invalid == "actor" else uid())
         ref = " " if invalid == "proof" else "verified"
         if invalid != "permission":
             source.merchant = (by, (ref, preview["id"], source.item))
-        approvals.approve_decision(conn, tenant_id=tenant_a, decision_id=preview["id"], reviewed_revision=1,
+        approvals.approve_decision(conn, tenant_id=tenant_a, decision_id=preview["id"], reviewed_revision=revision,
             selected_option_id="APPROVE_EXCEPTION", approval_id=approval_id, approved_by=by,
             verified_actor_ref=ref, approved_payload=preview["plan"], policy_version="v1",
             payload_hash=preview["hash"], scope_manifest=[{"item_id": uid() if invalid == "scope" else source.item}],
