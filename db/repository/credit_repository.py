@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 import psycopg
 
@@ -46,9 +47,9 @@ def issue_credit_grant(
     if existing is not None:
         row = dict(zip(("id", "account_id", "remedy_action_id", "issued_amount_minor_units", "currency", "terms_version",
                         "scope", "valid_from", "expires_at", "state", "provider_grant_id", "evidence"), existing))
-        if (str(row["account_id"]) != str(account_id) or row["issued_amount_minor_units"] != amount_minor_units
+        if (not _same_uuid(row["account_id"], account_id) or row["issued_amount_minor_units"] != amount_minor_units
                 or row["currency"] != currency or row["terms_version"] != terms_version
-                or str(row["remedy_action_id"]) != str(remedy_action_id)
+                or not _same_uuid(row["remedy_action_id"], remedy_action_id)
                 or row["scope"] != scope
                 or _same_timestamp(row["valid_from"], valid_from) is False
                 or _same_timestamp(row["expires_at"], expires_at) is False):
@@ -88,6 +89,13 @@ def _same_timestamp(stored: Any, requested: str) -> bool:
     return stored == datetime.fromisoformat(requested.replace("Z", "+00:00"))
 
 
+def _same_uuid(stored: Any, requested: Any) -> bool:
+    """Compare UUID identities while preserving nullable-column semantics."""
+    if stored is None or requested is None:
+        return stored is None and requested is None
+    return UUID(str(stored)) == UUID(str(requested))
+
+
 def reserve_credit_usage(
     conn: psycopg.Connection, *, tenant_id: str, reservation_id: str, account_id: str,
     grant_id: str, order_id: str, operation_key: str, amount_minor_units: int, currency: str,
@@ -115,8 +123,8 @@ def reserve_credit_usage(
     ).fetchone()
     if existing is not None:
         row = dict(zip(("id", "account_id", "grant_id", "order_id", "amount_minor_units", "currency", "state"), existing))
-        if (str(row["account_id"]) != str(account_id) or str(row["grant_id"]) != str(grant_id)
-                or str(row["order_id"]) != str(order_id) or row["amount_minor_units"] != amount_minor_units
+        if (not _same_uuid(row["account_id"], account_id) or not _same_uuid(row["grant_id"], grant_id)
+                or not _same_uuid(row["order_id"], order_id) or row["amount_minor_units"] != amount_minor_units
                 or row["currency"] != currency):
             raise IdempotencyConflict("Credit redemption key is already bound to different usage")
         return row
@@ -231,7 +239,7 @@ def reverse_credit_redemption(
         (tenant_id, reversal_business_key),
     ).fetchone()
     if existing is not None:
-        if str(existing[0]) != str(redemption_entry_id):
+        if not _same_uuid(existing[0], redemption_entry_id):
             raise IdempotencyConflict("Credit reversal key is already bound to another redemption")
         return
     original = conn.execute(
@@ -267,7 +275,7 @@ def reverse_credit_redemption(
             "SELECT reversal_of FROM credit_ledger_entry WHERE tenant_id = %s AND business_key = %s",
             (tenant_id, reversal_business_key),
         ).fetchone()
-        if replay is not None and str(replay[0]) == str(redemption_entry_id):
+        if replay is not None and _same_uuid(replay[0], redemption_entry_id):
             return
         if replay is not None:
             raise IdempotencyConflict("Credit reversal key is already bound to another redemption")
@@ -299,11 +307,11 @@ def _existing_grant_operation(
         ).fetchone()
         expected_state = "REVOKED" if entry_type == "REVOKE" else "EXPIRED"
         if terminal is not None:
-            if str(terminal[0]) == str(grant_id) and terminal[1] == expected_state:
+            if _same_uuid(terminal[0], grant_id) and terminal[1] == expected_state:
                 return {"grant_id": str(grant_id), amount_key: 0, "replayed": True}
             raise IdempotencyConflict("Credit terminal operation key is already bound to another operation")
         return None
-    if str(row[0]) != str(grant_id):
+    if not _same_uuid(row[0], grant_id):
         raise IdempotencyConflict("Credit operation key is already bound to another grant")
     recorded_type = conn.execute(
         "SELECT entry_type FROM credit_ledger_entry WHERE tenant_id = %s AND business_key = %s",
