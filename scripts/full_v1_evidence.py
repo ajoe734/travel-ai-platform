@@ -40,11 +40,10 @@ MATRIX = ROOT / "docs/architecture/travel-ai-operating-heart/14-full-v1-acceptan
 INDEX = ROOT / "docs/verification/full-v1-traceability.json"
 EXTERNAL_OPERATIONS = ("read", "write", "verify", "transfer")
 STATUSES = ("passed", "failed", "skipped", "not_run", "external_pending")
-PYTEST_NODEID = re.compile(
-    r"\S+\.py::[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*"
-    r"(?:\[[^\]\r\n]*\])?"
+PYTEST_RESULT = re.compile(r"(?<!\S)(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?=$|\s)")
+PYTEST_PARAMETER_RESULT = re.compile(
+    r"(?<!\S)(?:PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+\("
 )
-PYTEST_RESULT = re.compile(r"(?<!\S)(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?=$|\s|\()")
 PYTEST_PROGRESS = re.compile(r"\s+\[\s*\d+%\]\s*$")
 PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -216,6 +215,40 @@ def parse_evidence_json(raw):
                       parse_constant=reject_constant)
 
 
+def is_pytest_nodeid(case):
+    """pytest -v 的 nodeid 結構；參數 ID 原樣保留，包括其中的 `]`。"""
+    if "[" in case:
+        base, _parameter = case.split("[", 1)
+        if not case.endswith("]"):
+            return False
+    else:
+        base = case
+    parts = base.split("::")
+    return (
+        len(parts) >= 2
+        and parts[0].endswith(".py")
+        and not any(character.isspace() for character in base)
+        and all(part.isidentifier() for part in parts[1:])
+    )
+
+
+def is_pytest_result_tail(tail):
+    """只接受 pytest 的空白／單一 reason 括號，以及最多一次行尾進度。"""
+    tail = PYTEST_PROGRESS.sub("", tail)
+    stripped = tail.strip()
+    return not stripped or (
+        tail[:1].isspace() and stripped.startswith("(") and stripped.endswith(")")
+    )
+
+
+def has_ambiguous_parameter_result(case):
+    """括號內的 `PASSED (reason)` 外觀與結果列無法可靠分界時，拒絕認列。"""
+    if "[" not in case:
+        return False
+    parameter = case.split("[", 1)[1][:-1]
+    return bool(PYTEST_PARAMETER_RESULT.search(parameter))
+
+
 def parse_pytest_result(line):
     """讀取一行 pytest -v 結果，不把參數 ID 或略過原因內的結果詞當成結果。
 
@@ -224,11 +257,14 @@ def parse_pytest_result(line):
     pytest nodeid 的唯一切分，避免將 ID／原因中的詞誤認為結果。
     """
     text = line.strip()
-    text = PYTEST_PROGRESS.sub("", text)
     outcomes = []
     for match in PYTEST_RESULT.finditer(text):
         case = text[:match.start()].rstrip()
-        if PYTEST_NODEID.fullmatch(case):
+        if (
+            is_pytest_nodeid(case)
+            and not has_ambiguous_parameter_result(case)
+            and is_pytest_result_tail(text[match.end():])
+        ):
             outcomes.append((case, match["result"]))
     return outcomes[0] if len(outcomes) == 1 else None
 

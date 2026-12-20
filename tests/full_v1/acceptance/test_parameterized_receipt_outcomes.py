@@ -14,7 +14,7 @@ finally:
 
 SHA = "a" * 40
 CASE = "tests/a.py::test_x[id PASSED (abc)]"
-PREFIX_CASE = "tests/a.py::test_x[id PASSED (abc)-same]"
+PREFIX_CASE = "tests/a.py::test_x[id-same]"
 LOG = "\n".join((
     f"{CASE} SKIPPED (reason FAILED (nested PASSED)) [ 50%]",
     f"{PREFIX_CASE} PASSED [100%]",
@@ -48,8 +48,9 @@ def test_read_receipt_preserves_parameterized_case_and_actual_outcome(tmp_path, 
     _, results, read_as_raw = write_receipt(path, is_raw, LOG)
 
     assert read_as_raw is is_raw
-    assert dict(results) == {CASE: ["SKIPPED"], PREFIX_CASE: ["PASSED"]}
-    assert CASE in results and results[CASE] != ["PASSED"]
+    # `PASSED` 在參數 ID 中讓此行有兩個合法切分，不能截短認列為通過。
+    assert dict(results) == {PREFIX_CASE: ["PASSED"]}
+    assert CASE not in results
 
 
 @pytest.mark.parametrize("name,is_raw", (("edge.json", False), ("edge.log", True)))
@@ -62,12 +63,21 @@ def test_read_receipt_uses_a_unique_structured_nodeid_cut(tmp_path, name, is_raw
         "tests/a.py::test_pass[a) (b]",
     )
     log = "\n".join((
-        f"{CASE} SKIPPED (reason) [ 50%]",
-        f"{CASE} SKIPPED (a) PASSED (b) [ 50%]",
+        "tests/a.py::test_pass[a[0]] PASSED [ 50%]",
+        "tests/a.py::test_pass[a]b] PASSED [ 50%]",
+        "tests/a.py::test_普通[tests/test_flow.py::test_flow[V1-AT-001] XPASS] PASSED [ 50%]",
+        "tests/a.py::test_x[id PASSED (abc)] SKIPPED (reason) [ 50%]",
         f"{plain_case} SKIPPED (a) PASSED (b) [ 50%]",
         f"{plain_case}  PASSED [ 50%]",
         *(f"{case} PASSED [ 50%]" for case in unbalanced_cases),
         f"{PREFIX_CASE} SKIPPED (reason [ 50%]) [100%]",
+        f"{plain_case} PASSED FAILED",
+        "tests/a.py::test_a PASSED tests/a.py::test_b FAILED [100%]",
+        f"{plain_case} PASSED (note) FAILED",
+        f"{plain_case} PASSED unexpected trailing text",
+        f"{plain_case} PASSED [not a percent]",
+        f"{plain_case} PASSED (unclosed",
+        f"{plain_case} SKIPPED (reason) [ 50%] extra",
         "E       AssertionError: tests/a.py::test_x[id] PASSED",
     ))
 
@@ -75,7 +85,9 @@ def test_read_receipt_uses_a_unique_structured_nodeid_cut(tmp_path, name, is_raw
 
     assert read_as_raw is is_raw
     assert dict(results) == {
-        CASE: ["SKIPPED", "SKIPPED"],
+        "tests/a.py::test_pass[a[0]]": ["PASSED"],
+        "tests/a.py::test_pass[a]b]": ["PASSED"],
+        "tests/a.py::test_普通[tests/test_flow.py::test_flow[V1-AT-001] XPASS]": ["PASSED"],
         plain_case: ["SKIPPED", "PASSED"],
         **{case: ["PASSED"] for case in unbalanced_cases},
         PREFIX_CASE: ["SKIPPED"],
