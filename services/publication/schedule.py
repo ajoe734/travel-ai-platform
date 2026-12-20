@@ -15,7 +15,8 @@ def event(ctx, task, kind, now, **payload):
         payload=dict(payload, actor=str(ctx.actor), scope=str(ctx.scope.revision)), occurred_at=now.isoformat())
 
     # 分發端依 task、事件序號去重。只送引用，不複製內容、素材或交易條件。
-    exception = (kind == "publication.result" and task["request_snapshot"]["notify"] == "EXCEPTIONS"
+    exception = (kind == "publication.result" and not payload.get("guard_rejected")
+                 and task["request_snapshot"]["notify"] == "EXCEPTIONS"
                  and (payload.get("check") in ("DIFFERENT", "UNVERIFIED")
                       or payload.get("status") in ("UNKNOWN", "FAILED")
                       or (payload.get("reason") and not payload.get("attempt"))))
@@ -132,7 +133,9 @@ def detail(ctx, task_id):
                 submitted_version=row["submitted_version"], observed_version=row["observed_version"],
                 last=last, recovery="NEW_APPROVAL_REQUIRED" if row["status"] == "LIVE" else None,
                 schedule_state=state, reason=view.get("reason") or row["failure_reason"])
-    if last.get("reason") and last.get("action") and not last.get("attempt"):
+    if last.get("guard_rejected"):
+        view.update(reason=last["reason"])
+    elif last.get("reason") and last.get("action") and not last.get("attempt"):
         view.update(reason=last["reason"])
         if row["status"] not in ("PENDING", "UNKNOWN", "DISPATCHING", "BLOCKED"):
             view.update(state="RESTRICTED")

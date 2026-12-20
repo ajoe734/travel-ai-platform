@@ -12,7 +12,7 @@ from services.execution.worker import _validate_connector_binding
 from .channel_handoff import READ_ONLY
 from .plan import matches, next_action, observed, requested, result_state
 from .schedule import detail, event, load, summary
-from .service import DispatchIntent, PublicationError, PublicationService, _parse_instant, _capability_reason
+from .service import DispatchIntent, PublicationError, PublicationService, _parse_instant, _capability_reason, _scope_matches
 
 LEASE = timedelta(minutes=5)
 
@@ -25,6 +25,29 @@ class Claim:
     action: str
     intent: DispatchIntent | None
     token: str | None
+
+
+def _authorization_task(ctx, work, task, row, now):
+    """執行快照含事後分配的 publication_id，批准雜湊則以原渠道項目為準。"""
+    tenant = ctx.tenant
+    ref = work["authority_context"]["execution_authorization_id"]
+    auth_id = engine._extract_scoped_ref_id(ref, tenant_id=tenant)
+    basis = ctx.conn.execute("""SELECT a.approval_refs, p.scope_manifest
+        FROM execution_authorization a JOIN approval_record p ON p.tenant_id=a.tenant_id
+        WHERE a.tenant_id=%s AND a.work_id=%s AND a.id=%s AND p.id=%s""",
+        (tenant, work["id"], auth_id, row["approval_id"])).fetchone()
+    if not basis:
+        raise PublicationError("EXECUTION_AUTHORIZATION_INVALID")
+    refs, manifest = basis
+    if not refs:
+        return task  # grant 仍用原執行快照
+    if not any(engine._extract_scoped_ref_id(r, tenant_id=tenant) == row["approval_id"] for r in refs):
+        raise PublicationError("EXECUTION_AUTHORIZATION_INVALID")
+    for item in manifest:
+        if _scope_matches(item, tenant_id=tenant, service_id=row["service_id"], version=row["desired_version"],
+                          now=now.isoformat(), channel=row["channel"], account=row["connector_account_id"]):
+            return dict(task, request_snapshot=item, request_hash=payload_hash(item))
+    raise PublicationError("EXECUTION_AUTHORIZATION_INVALID")
 
 
 def _gate(ctx, task, row, now, connector, action, authorize):
@@ -50,7 +73,7 @@ def _gate(ctx, task, row, now, connector, action, authorize):
         return
     if writing and (work.get("authority_context") or {}).get("execution_authorization_id"):
         authorized, hash_ok = engine._default_schedule_auth_check(ctx.conn, tenant_id=ctx.tenant,
-            work=work, task=task, as_of=now.isoformat())
+            work=work, task=_authorization_task(ctx, work, task, row, now), as_of=now.isoformat())
         if not authorized or not hash_ok:
             raise PublicationError("EXECUTION_AUTHORIZATION_INVALID")
     if (now >= _parse_instant(plan["expires_at"]) or now < _parse_instant(plan["due_at"])
@@ -174,6 +197,14 @@ def _save(ctx, claim, result):
     task, row, control, state, now = _owned(ctx, claim)
     plan, tenant, conn = task["request_snapshot"], ctx.tenant, ctx.conn
     key = dict(tenant_id=tenant, task_id=task["id"], fence_token=claim.fence)
+    if (claim.action == "CHECK" and isinstance(result, Failed)
+            and result.code == "PUBLICATION_GUARD_REJECTED"):
+        # 閘門在渠道 I/O 前拒絕，不建立渠道觀測或異常通知。
+        event(ctx, task, "publication.result", now, action=claim.action, attempt=claim.attempt,
+              reason=result.message, guard_rejected=True, status=row["status"])
+        tasks.release_lease(conn, **key)
+        repo.advance_schedule(conn, tenant, task["id"], state, now+timedelta(seconds=plan["interval_seconds"]))
+        return
     original = result
     data = observed(result, plan, tenant)
     stale = data is not None and not row["created_at"] <= _parse_instant(result.observed_at) <= now
