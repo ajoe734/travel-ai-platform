@@ -222,8 +222,8 @@ def set_playback_status(conn: psycopg.Connection, *, tenant_id: str, playback_id
     conn.execute("UPDATE voice_playback SET status=%s WHERE tenant_id=%s AND id=%s", (status, tenant_id, playback_id))
 
 
-def _can_transfer_case(session: dict[str, Any], case: dict[str, Any]) -> bool:
-    """以鎖內的案件判定 AI 能否發起轉接或移交權屬。"""
+def _ai_retains_case(session: dict[str, Any], case: dict[str, Any]) -> bool:
+    """以鎖內的責任版本與現任角色判定 AI 是否仍持有原案。"""
     return session["case_owner_revision"] == case["owner_revision"] and ai_owns_case(case)
 
 
@@ -244,7 +244,7 @@ def create_transfer_from_active(conn: psycopg.Connection, *, tenant_id: str, tra
     if locked is None or locked[0]["status"] != "ACTIVE":
         raise RuntimeError("transfer requires ACTIVE voice session")
     session, case = locked
-    if not _can_transfer_case(session, case):
+    if not _ai_retains_case(session, case):
         raise RuntimeError("transfer requires current AI ownership")
     if _pending_transfer_id(conn, tenant_id, session_id) is not None:
         raise RuntimeError("voice transfer still unresolved")
@@ -286,7 +286,7 @@ def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id
     if status == "FAILED":
         conn.execute("UPDATE voice_session SET status='ACTIVE' WHERE tenant_id=%s AND id=%s", (tenant_id, current[0]))
     elif status == "CONNECTED":
-        result["can_transfer_case"] = _can_transfer_case(session, case)
+        result["can_transfer_case"] = _ai_retains_case(session, case)
         conn.execute("UPDATE voice_session SET status='CLOSED' WHERE tenant_id=%s AND id=%s", (tenant_id, current[0]))
     return {**result, "provider_result_ref": row[0], "changed": True}
 
@@ -403,13 +403,32 @@ def resume_with_challenge(conn: psycopg.Connection, *, tenant_id: str, session_i
     return row_as_dict(_SESSION, row)
 
 
-def payment_handoff_context_valid(conn: psycopg.Connection, *, tenant_id: str, session_id: str, order_id: str | None) -> bool:
-    row = conn.execute("SELECT s.case_id, o.case_id FROM voice_session s LEFT JOIN order_record o ON o.tenant_id=s.tenant_id AND o.id=%s WHERE s.tenant_id=%s AND s.id=%s", (order_id, tenant_id, session_id)).fetchone()
-    return row is not None and (order_id is None or row[0] == row[1])
-
-
-def create_payment_handoff(conn: psycopg.Connection, *, tenant_id: str, handoff_id: str, session_id: str, order_id: str | None, payment_link_ref: str) -> None:
-    conn.execute("INSERT INTO voice_payment_handoff (tenant_id,id,session_id,order_id,payment_link_ref) VALUES (%s,%s,%s,%s,%s)", (tenant_id, handoff_id, session_id, order_id, payment_link_ref))
+def create_payment_handoff_from_active(
+    conn: psycopg.Connection, *, tenant_id: str, handoff_id: str, session_id: str,
+    order_id: str | None, payment_link_ref: str,
+) -> bool:
+    """依斷線命令的鎖序取得會話、原案，再保護選填訂單的案件歸屬。"""
+    with conn.transaction():
+        locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
+        if locked is None:
+            return False
+        session, case = locked
+        if session["status"] != "ACTIVE" or not _ai_retains_case(session, case):
+            return False
+        if order_id is not None:
+            order = conn.execute(
+                """SELECT 1 FROM order_record
+                   WHERE tenant_id=%s AND id=%s AND case_id=%s FOR SHARE""",
+                (tenant_id, order_id, case["id"]),
+            ).fetchone()
+            if order is None:
+                return False
+        conn.execute(
+            """INSERT INTO voice_payment_handoff
+               (tenant_id,id,session_id,order_id,payment_link_ref) VALUES (%s,%s,%s,%s,%s)""",
+            (tenant_id, handoff_id, session_id, order_id, payment_link_ref),
+        )
+        return True
 
 
 def get_transfer_followup(conn: psycopg.Connection, *, tenant_id: str,
