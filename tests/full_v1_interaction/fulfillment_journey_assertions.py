@@ -164,11 +164,11 @@ def assert_j07(events: Events) -> None:
     t.end()
 
 
-def assert_j08(events: Events, *, contact_authorized: bool = True,
+def assert_j08(events: Events, *, contact_authorized: bool | None = None,
                cancel: bool = False) -> None:
     """換聯絡方式後補送或停留；分支由演練指定，不能由觀測結果決定。"""
     t = _Trace("J-08", events)
-    t.check(type(contact_authorized) is bool, "未指定聯絡方式授權情境")
+    t.check(not (contact_authorized is False and cancel), "未獲授權補送不可接續取消退款演練")
     scope, report = _begin(t, "missing_ticket", "order")
     scope["order"] = report["order"]
     proof = t.expect("verified", "proof", **scope)["proof"]
@@ -180,6 +180,7 @@ def assert_j08(events: Events, *, contact_authorized: bool = True,
     state = t.expect("issue_status", "status", **order)["status"]
     t.check(state in ("UNKNOWN", "NOT_ISSUED", "ISSUED"), "出票結果不符")
     if state != "ISSUED":
+        t.check(contact_authorized is None, "未出票情境不得指定聯絡方式授權")
         t.check(not cancel, "取消演練缺少已發行原票")
         label = "待查核" if state == "UNKNOWN" else "未出票"
         t.expect("ticket_view", **order, status=label, ticket=None, delivery=None,
@@ -188,6 +189,7 @@ def assert_j08(events: Events, *, contact_authorized: bool = True,
             t.expect("reconcile", **order)
         t.end()
         return
+    t.check(type(contact_authorized) is bool, "未指定聯絡方式授權情境")
     issued = dict(**order, plan="單次", until="2027-01-31", issuance="ISSUED")
     issued["ticket"] = t.expect("issue_result", "ticket", **issued)["ticket"]
     failed = t.expect("delivery_result", "attempt", **order, ticket=issued["ticket"], status="FAILED")
@@ -197,7 +199,6 @@ def assert_j08(events: Events, *, contact_authorized: bool = True,
     target = dict(**issued, recipient=change["recipient"], contact=change["contact"], channel="電郵")
     if not contact_authorized:
         t.expect("verify_contact", **target, allowed=False)
-        t.check(not cancel, "未獲授權補送不可接續取消退款演練")
         t.expect("ticket_view", **target, delivery="待確認", usage="待查", refund=None,
                  complete=False)
         t.end()
