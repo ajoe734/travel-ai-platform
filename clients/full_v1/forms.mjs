@@ -1,0 +1,71 @@
+// UI 編號只作追溯。多個區塊可共用同一個 controller 與返回堆疊。
+export const groups = {
+  workspace: {}, // UI-01 connect / logout
+  onboarding: { onboard: 'action channel', importSource: 'source', retry: 'source' },
+  home: { propose: 'case_id due_at merchant_text' },
+  conversation: { 'take-over': 'case_id reason', 'return-to-ai': 'case_id', reply: 'message', note: 'message', link: 'identity evidence', unlink: 'reason', transfer: 'recipient' },
+  voice: { 'take-over': 'case_id reason', 'return-to-ai': 'case_id', end: '', interrupt: 'correction', transfer: 'recipient', resume: 'reference', callback: 'contact', verify: 'operation', text: 'message' },
+  traveler: { ask: 'message', correct: 'message', attach: 'reference purpose', accept: 'quote', human: '', resume: 'reference' },
+  quote: { inquire: 'requirements', consent: 'quote', revise: 'requirements', verify: 'operation' },
+  package: { compare: 'item', select: 'item alternative', consent: 'quote', followUp: 'item', verify: 'operation' },
+  aftercare: { change: 'request', cancel: 'reason', complain: 'message', remedy: 'proposal', redeliver: 'delivery', verify: 'operation', close: 'reason' },
+  works: { schedule: 'rule', pause: 'schedule', resume: 'schedule', stopSchedule: 'schedule' },
+  work: { verify: 'operation', report: 'result', input: '', 'request-decision': 'expires_at', stop: 'reason', 'take-over': 'case_id reason', 'return-to-ai': 'case_id', submit: 'selected_option_id' },
+  decision: { choose: 'option_id', clarify: 'message', alternative: 'message' },
+  metrics: { explain: 'metric', improve: 'metric goal' },
+  plan: { compare: 'option', adjust: 'goal', delegate: 'option', defer: 'reason', explain: 'question' },
+  outcomes: { recalculate: 'period', followUp: 'goal' },
+  knowledge: { correct: 'value applies_to', supplement: 'message', withdraw: 'reason' },
+  source: { reread: '', withdraw: 'reason', replace: 'reference' },
+  relationships: { compare: 'item', report: 'reason', correct: 'item evidence' },
+  connection: { connect: 'channel', renew: 'channel', inspect: 'operation', pause: 'operation', reconcile: 'operation' },
+  rules: { preview: 'rule', save: 'rule', pause: 'rule', withdraw: 'rule' },
+  settings: { permissions: 'member change', export: 'purpose range', correct: 'request', erase: 'reason', notify: 'preference', dispute: 'charge reason' },
+  support: { verify: 'operation', resume: 'step', redeliver: 'delivery', open: 'purpose expires_at' },
+  search: { markRead: 'notification', snooze: 'notification until' }, // UI-23
+  notifications: { markRead: 'notification', snooze: 'notification until' },
+  link: {}, travelerWork: {}, partner: {},
+};
+
+export const text = v => typeof v === 'string' && v.trim().length > 0;
+export const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+export function check(ok, code = 'INVALID_REQUEST') {
+  if (!ok) throw Object.assign(new Error(code), { code });
+}
+const within = (v, min, max) => Number.isSafeInteger(v) && v >= min && v <= max;
+const bounded = (s, min, max) => text(s) && within([...s].length, min, max);
+
+export function validate(group, action, body) {
+  check(Object.hasOwn(groups, group) && Object.hasOwn(groups[group], action) && object(body));
+  for (const field of groups[group][action].split(' ').filter(Boolean)) {
+    check(text(body[field]), field);
+    if (['expires_at', 'due_at', 'until'].includes(field)) {
+      check(/T.*(Z|[+-]\d\d:\d\d)$/.test(body[field]) && Number.isFinite(Date.parse(body[field])), field);
+    }
+  }
+  if (action === 'propose') {
+    const f = body.fields;
+    check(object(f) && f.content === body.merchant_text && bounded(f.content, 10, 4000), 'content');
+    for (const key of ['name', 'available_times', 'onsite_note']) check(bounded(f[key], 1, 200), key);
+    check(within(f.duration_minutes, 15, 300), 'duration_minutes');
+    check(within(f.capacity, 1, 8), 'capacity');
+    check(Array.isArray(f.channels) && f.channels.length && new Set(f.channels).size === f.channels.length &&
+      f.channels.every(c => ['WEB', 'PARTNER'].includes(c)), 'channels');
+    const p = f.price;
+    check(object(p) && text(p.amount_minor_units) && /^[1-9]\d*$/.test(p.amount_minor_units) &&
+      text(p.currency) && /^[A-Z]{3}$/.test(p.currency) && bounded(p.currency_scale_ref, 1, 100), 'price');
+    check(Object.keys(f).length === 8 && Object.keys(p).length === 3, 'fields');
+  }
+  if (action === 'input') {
+    for (const field of ['asset_waived', 'rights_confirmed']) {
+      if (field in body) check(typeof body[field] === 'boolean', field);
+    }
+    check(body.asset_waived ? !('asset_ref' in body) :
+      'asset_ref' in body ? text(body.asset_ref) : body.rights_confirmed === true, 'asset_ref');
+  }
+  if (action === 'return-to-ai') check(object(body.ai_proposal), 'ai_proposal');
+  if (action === 'onboard') {
+    check(within(body.expected_revision, 0, Number.MAX_SAFE_INTEGER) && object(body.args ?? {}), 'expected_revision');
+    check('START ADVANCE SOURCE UNDERSTAND SELECT CONFIRM REHEARSE POLICY WITHDRAW ENABLE PAUSE'.split(' ').includes(body.action), 'action');
+  }
+}

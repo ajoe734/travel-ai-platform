@@ -1,0 +1,257 @@
+import { check, groups, object, text, validate } from './forms.mjs';
+
+const copy = structuredClone;
+const sessionError = error => [401, 403].includes(error.status) ||
+  ['SESSION_INVALID', 'SCOPE_DENIED'].includes(error.code);
+const scoped = new Set(['conversation', 'voice', 'traveler', 'quote', 'package', 'aftercare',
+  'work', 'decision', 'plan', 'outcomes', 'knowledge', 'source', 'relationships',
+  'notifications', 'link', 'travelerWork']);
+const list = values => Array.isArray(values) && values.length && values.every(text);
+function decisionInfo(value) {
+  check(text(value?.reason) && text(value.evidence_summary) && list(value.options?.map(o => o.option_id)) &&
+    value.options.every(o => text(o.description)) &&
+    new Set(value.options.map(o => o.option_id)).size === value.options.length, 'INCOMPLETE_DECISION');
+  return value;
+}
+
+function projection(group, result, context) {
+  const { data, actions, view_state = 'READY', version } = result;
+  check(['READY', 'EMPTY', 'PARTIAL', 'UNAVAILABLE'].includes(view_state) &&
+    (object(data) || (data === null && view_state === 'UNAVAILABLE')) &&
+    Array.isArray(actions) && actions.every(a => text(a) && Object.hasOwn(groups[group], a)) &&
+    new Set(actions).size === actions.length, 'INVALID_RESPONSE');
+  if (actions.includes('consent') || actions.includes('accept')) check(text(data?.quote), 'MISSING_QUOTE');
+  if (group === 'decision' && actions.includes('choose')) {
+    decisionInfo(data);
+    check(text(version), 'MISSING_VERSION');
+  }
+  if (group === 'voice' && ['READY', 'PARTIAL'].includes(view_state)) {
+    check(list([data.status_text, data.requirement_text, data.result_text]), 'MISSING_TEXT');
+  }
+  const writable = context.subject_kind === 'TRAVELER' || context.capabilities.includes('workbench:write');
+  return { phase: view_state, data, version, actions: writable ? actions : [] };
+}
+
+// 每個瀏覽上下文一份。登入介面提供不含憑證、可跨店識別同一使用者的 owner。
+export class Interaction {
+  #session;
+  #history = [];
+  #drafts = new Map();
+  #pending = new Map();
+  #approval;
+  #serial = 0;
+  #state = { phase: 'SIGNED_OUT', actions: [] };
+
+  get state() {
+    return copy({ ...this.#state, context: this.#session?.context, token: this.#serial });
+  }
+
+  #reset(phase) {
+    ++this.#serial;
+    this.#history = [];
+    this.#session = this.#approval = undefined;
+    this.#state = { phase, actions: [] };
+  }
+
+  logout() {
+    this.#drafts.clear();
+    this.#reset('SIGNED_OUT');
+  }
+
+  revoke() {
+    this.#drafts.clear();
+    this.#reset('DENIED');
+  }
+
+  #activate(api, owner, context) {
+    check(text(context.tenant_id) && ['MERCHANT_USER', 'TRAVELER', 'PARTNER'].includes(context.subject_kind) &&
+      Array.isArray(context.capabilities), 'INVALID_CONTEXT');
+    this.#session = { api, context, identity: [owner, context.tenant_id, context.subject_kind] };
+  }
+
+  async connect(api, owner) {
+    this.#reset('LOADING');
+    const token = this.#serial;
+    try {
+      check(text(owner), 'owner');
+      const context = copy(await api.context());
+      if (token !== this.#serial) return;
+      this.#activate(api, owner, context);
+      await this.open({ group: 'workspace' });
+    } catch (error) {
+      if (token === this.#serial) this.#fail(error);
+    }
+  }
+
+  // 同一使用者切店。原連線仍須通過驗證才可回復，不回填先前的畫面快照。
+  async switchStore(api, tenant) {
+    const original = this.#session;
+    check(original?.context.subject_kind === 'MERCHANT_USER' && text(tenant), 'INVALID_STORE');
+    const [owner, previous] = original.identity;
+    const route = this.#state.route;
+    this.#reset('LOADING');
+    const token = this.#serial;
+    try {
+      const next = copy(await api.context());
+      if (token !== this.#serial) return;
+      check(next.tenant_id === tenant && next.subject_kind === 'MERCHANT_USER', 'STORE_MISMATCH');
+      check(next.capabilities?.includes('workbench:read'), 'SCOPE_DENIED');
+      this.#activate(api, owner, next);
+      await this.open({ group: 'home' });
+    } catch (error) {
+      if (token !== this.#serial) return;
+      try {
+        const current = copy(await original.api.context());
+        if (token !== this.#serial) return;
+        check(current.tenant_id === previous && current.subject_kind === 'MERCHANT_USER', 'SCOPE_DENIED');
+        this.#activate(original.api, owner, current);
+        const reload = this.open(route);
+        const loading = this.#serial;
+        await reload;
+        if (loading === this.#serial) this.#state.switchError = error.code ?? 'STORE_UNAVAILABLE';
+      } catch (failure) {
+        if (token === this.#serial) this.#fail(failure);
+      }
+    }
+  }
+
+  #fail(error) {
+    if (error.status === 401 || error.code === 'SESSION_INVALID') return this.#reset('EXPIRED');
+    if (error.status === 403 || error.code === 'SCOPE_DENIED') return this.revoke();
+    this.#approval = undefined;
+    this.#state = { route: this.#state.route, phase: 'ERROR', actions: [],
+      error: { code: error.code ?? 'NETWORK', detail: error.detail, trace_id: error.trace_id, retryable: error.retryable } };
+  }
+
+  open(route, focus) {
+    check(this.#session && text(route.group) && Object.hasOwn(groups, route.group), 'INVALID_ROUTE');
+    if (scoped.has(route.group) || route.id !== undefined) check(text(route.id), 'id');
+    if (route.draftId !== undefined) check(text(route.draftId), 'draftId');
+    if (focus) check(list([focus.entry, focus.trigger, focus.fallback]) &&
+      new Set([focus.entry, focus.trigger, focus.fallback]).size === 3, 'focus');
+    if (this.#state.route) this.#history.push(copy({ route: this.#state.route, focus }));
+    return this.#load(copy(route), focus?.entry);
+  }
+
+  remember(position) {
+    check(this.#state.route, 'INVALID_ROUTE');
+    this.#state.route.position = copy(position);
+  }
+
+  back(exists = () => true) {
+    const previous = this.#history.pop();
+    check(previous, 'NO_HISTORY');
+    const { route, focus } = previous;
+    return this.#load(route, focus && (exists(focus.trigger) ? focus.trigger : focus.fallback));
+  }
+
+  refresh() {
+    check(this.#state.route, 'INVALID_ROUTE');
+    return this.#load(this.#state.route);
+  }
+
+  async #load(route, focus) {
+    const token = ++this.#serial;
+    const { api, context } = this.#session;
+    this.#approval = undefined;
+    this.#state = { phase: 'LOADING', route, actions: [] };
+    try {
+      const result = copy(await api.read(context, copy(route)));
+      if (token !== this.#serial) return;
+      const view = projection(route.group, result, context);
+      this.#state = { route, focus, ...view };
+      const resource = this.#resource();
+      const pending = this.#pending.get(resource);
+      if (pending?.unknown && result.resolved_key === pending.key) {
+        this.#pending.delete(resource);
+        return;
+      }
+      if (pending) {
+        this.#state.actions = pending.unknown ? view.actions.filter(a => ['verify', 'reconcile'].includes(a)) : [];
+        this.#state.pending = pending;
+      }
+    } catch (error) {
+      if (token === this.#serial || (context === this.#session?.context && sessionError(error))) {
+        this.#fail(error);
+      }
+    }
+  }
+
+  #resource() {
+    const { group, id } = this.#state.route;
+    return JSON.stringify([...this.#session.identity, group, id]);
+  }
+
+  #draftKey(action) {
+    check(this.#session && this.#state.route && Object.hasOwn(groups[this.#state.route.group], action), 'INVALID_DRAFT');
+    const { route, version, data } = this.#state;
+    const binding = action === 'submit' ? [data.id, data.revision, data.payload_hash] : version;
+    return JSON.stringify([this.#resource(), action, route.draftId, binding]);
+  }
+
+  edit(token, action, fields) {
+    check(token === this.#serial && this.#state.actions.includes(action) && object(fields), 'STALE_FORM');
+    this.#drafts.set(this.#draftKey(action), copy(fields));
+  }
+
+  draft(action) {
+    check(this.#state.actions.includes(action), 'STALE_FORM');
+    return copy(this.#drafts.get(this.#draftKey(action)));
+  }
+
+  async submit(token, action, fields = this.draft(action)) {
+    const { route, actions, version, data } = this.#state;
+    check(token === this.#serial && actions.includes(action), 'STALE_FORM');
+    const body = copy(fields);
+    validate(route.group, action, body);
+    if (action === 'consent' || action === 'accept') {
+      check(body.quote === data.quote, 'STALE_QUOTE');
+      if (data.expires_at) check(Date.parse(data.expires_at) > Date.now(), 'EXPIRED_QUOTE');
+    }
+    if (action === 'choose' || action === 'submit') {
+      const decision = action === 'submit' ? this.#approval?.decision : data;
+      check(decision?.options.some(o => o.option_id === (action === 'choose' ? body.option_id : body.selected_option_id)), 'INVALID_OPTION');
+      if (decision.expires_at) check(Date.parse(decision.expires_at) > Date.now(), 'EXPIRED_DECISION');
+    }
+    const { api, context } = this.#session;
+    const resource = this.#resource();
+    const previous = this.#pending.get(resource);
+    check(!previous || (previous.unknown && ['verify', 'reconcile'].includes(action)), 'CHECK_ORIGINAL');
+    const draft = this.#draftKey(action);
+    const command = { action, body, version, key: crypto.randomUUID() };
+    const pending = { action, key: command.key };
+    this.#pending.set(resource, pending);
+    const current = ++this.#serial;
+    this.#state = { route, data, version, phase: 'SUBMITTING', actions: [], pending };
+    try {
+      const receipt = copy(await api.command(context, copy(route), command, this.#approval));
+      check(object(receipt), 'INVALID_RESPONSE');
+      if (previous) this.#pending.set(resource, previous);
+      else this.#pending.delete(resource);
+      if (current !== this.#serial) return;
+      ++this.#serial;
+      if (action === 'request-decision') {
+        const { decision: d, approval_nonce_id: nonce } = receipt;
+        check(text(nonce) && text(d?.id) && d.tenant_id === context.tenant_id &&
+          d.work_id?.id === route.id && d.work_id.tenant_id === context.tenant_id &&
+          Number.isSafeInteger(d.revision) && text(d.payload_hash) && text(d.expires_at), 'INVALID_DECISION');
+        const info = decisionInfo({ ...d, reason: d.display_payload.customer_impact,
+          evidence_summary: d.display_payload.content });
+        this.#approval = { decision: d, nonce };
+        this.#state = { route, data: info, version: d.revision, phase: 'READY', actions: ['submit'] };
+      } else {
+        this.#approval = undefined;
+        this.#state = { route, phase: 'RECEIVED', receipt, actions: [] };
+      }
+      this.#drafts.delete(draft);
+    } catch (error) {
+      const unknown = !error.status || error.status >= 500 || error.status === 408;
+      if (previous) this.#pending.set(resource, previous);
+      else if (unknown) this.#pending.set(resource, { ...pending, unknown: true });
+      else this.#pending.delete(resource);
+      if (current !== this.#serial && !(context === this.#session?.context && sessionError(error))) return;
+      this.#fail(error);
+      if (unknown && this.#session) Object.assign(this.#state, { phase: 'CHECK_ORIGINAL', pending });
+    }
+  }
+}
