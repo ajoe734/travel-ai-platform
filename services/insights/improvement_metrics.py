@@ -84,10 +84,15 @@ def _snapshot_index(entries, ref_key):
     return index
 
 
-def validate_source_binding(observed_facts, evidence_refs):
+def validate_source_binding(observed_facts, evidence_refs, coverage):
     """每筆量測只涵蓋一種來源類別。按原始識別比對，不改寫雜湊輸入。"""
     if _snapshot_index(observed_facts, "source_ref") != _snapshot_index(evidence_refs, "ref"):
         raise ValueError("inconsistent source snapshots")
+    if any(type(entry.get("promotion")) is not bool for entry in evidence_refs):
+        raise ValueError("explicit promotion flag required")
+    if not isinstance(coverage, dict) or coverage.get("promotion") is not any(
+            entry["promotion"] for entry in evidence_refs):
+        raise ValueError("inconsistent promotion coverage")
 
 
 def _validate(row):
