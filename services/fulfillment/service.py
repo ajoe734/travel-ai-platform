@@ -126,7 +126,7 @@ def _add_seconds(timestamp: str, seconds: float) -> str:
     return (parse_timestamp(timestamp) + timedelta(seconds=seconds)).isoformat()
 
 
-def _notification_task(conn, tenant_id, work_id, order_id, channel):
+def _notification_task(conn, tenant_id, work_id, order_id, channel, *, allow_create=True):
     if not isinstance(order_id, (str, uuid.UUID)):
         raise ValueError("invalid notification order UUID")
     order = uuid.UUID(str(order_id))
@@ -156,6 +156,8 @@ def _notification_task(conn, tenant_id, work_id, order_id, channel):
         ) FOR UPDATE
     """, (tenant_id, channel, order.hex, suffix, suffix, suffix, f"notification.send:{order.hex}")).fetchall()
     if not matches:
+        if not allow_create:
+            raise WorkPhaseMismatchError("formal notification required")
         snapshot = {"order_id": str(order), "channel": channel}
         return execution_repository.create_execution_task(
             conn, tenant_id=tenant_id, task_id=_new_id(), work_id=work_id, kind="ACTION",
@@ -214,7 +216,9 @@ def _check_notification_history(conn, task):
 
 class FulfillmentService:
     def __init__(self, connector: Connector, *, catalog: QuoteCatalog | None = None,
-                 authority_factory=None, worker_connection_factory: Callable[[], Any] | None = None) -> None:
+                 authority_factory=None, delivery=None, worker_actor_id=None, worker_connection_factory: Callable[[], Any] | None = None) -> None:
+        self._delivery = delivery
+        self._worker_actor_id = worker_actor_id
         self._authority_factory = authority_factory
         self._connector = connector
         self.catalog = catalog if catalog is not None else QuoteCatalog()
@@ -227,7 +231,12 @@ class FulfillmentService:
             raise RuntimeError("worker_connection_factory is required for dispatch/reconcile durability")
         worker_conn = self._worker_connection_factory()
         try:
-            with repository_db.tenant_transaction(worker_conn, tenant_id):
+            if self._worker_actor_id is not None:
+                from db.repository.full_v1 import store_transaction
+                transaction = store_transaction(worker_conn, tenant_id=tenant_id, actor_id=self._worker_actor_id)
+            else:
+                transaction = repository_db.tenant_transaction(worker_conn, tenant_id)
+            with transaction:
                 yield worker_conn
         finally:
             worker_conn.close()
@@ -792,14 +801,93 @@ class FulfillmentService:
 
     # -- 8. Notification: its own task, failure never reopens the booking ----
 
+    def resume_notification_plan(self, conn, *, tenant_id: str, work_id: str):
+        """來源恢復後只重建尚未成功的計畫，沒有訂位操作。"""
+        from services.delivery.orders import order_context, plan_order
+        from services.delivery.service import _finish_booking
+
+        scope = dict(tenant_id=tenant_id, work_id=work_id)
+        conn.execute("SELECT id FROM work WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                     (tenant_id, work_id))
+        events = [e for e in work_repository.list_work_events(conn, **scope)
+                  if e["event_type"] in ("notification.plan_pending", "notification.planned")]
+        if not events or events[-1]["event_type"] != "notification.plan_pending":
+            raise ValueError("no pending notification plan")
+        pending = events[-1]["payload"]
+        order_id = pending["order_id"]
+        work, _ = order_context(conn, tenant_id, work_id, order_id)
+        if work["status"] != "VERIFYING" or self._delivery is None:
+            raise WorkPhaseMismatchError("cannot resume notification plan")
+        order = fulfillment_repository.get_order(conn, tenant_id=tenant_id, order_id=order_id)
+        notices = self._delivery.plan(conn, tenant_id=tenant_id, work=work, order=order)
+        planned = plan_order(conn, **scope, order_id=order_id, notices=notices)
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+        work_repository.append_work_event(conn, **scope, event_type="notification.planned",
+            schema_version="1.0", payload={"order_id": order_id, "notifications": planned}, occurred_at=now)
+        opened = work_repository.get_open_escalation_for_task(conn, tenant_id=tenant_id, task_id=pending["task_id"])
+        if opened and opened["reason"] == "訂單已確認，待核對通知計畫與聯絡方式":
+            work_repository.resolve_escalation(conn, tenant_id=tenant_id, escalation_id=opened["id"],
+                                               resolution_ref=f"notification.planned:{order_id}")
+        _finish_booking(conn, work, now)
+        return planned
+
+    def dispatch_due_notifications(self, *, tenant_id: str):
+        from services.delivery.service import due_notifications
+
+        with self._worker_transaction(tenant_id) as worker:
+            due = due_notifications(worker, tenant_id=tenant_id)
+        return [self.send_notification(**scope) for scope in due]
+
     def send_notification(
-        self, conn, *, tenant_id: str, work_id: str, order_id: str | uuid.UUID, channel: str, now: str,
-        notifier: Callable[[], bool], holder: str = "notification-worker",
+        self, conn=None, *, tenant_id: str, work_id: str, notification_id: str | None = None,
+        holder: str = "notification-worker", **legacy,
     ) -> dict[str, Any]:
-        """SD-W-09: a notification failure must only ever retry the
-        notification; it must never roll back the booking's own success or
-        its evidence. This is why notification is its own ExecutionTask with
-        its own business_key/postcondition, not a field on the booking task."""
+        """據點任務只收識別。舊版未加入組織的合成測試保留原回放介面。"""
+        if notification_id is None:
+            legacy_store = conn.execute(
+                "SELECT organization_id FROM tenant WHERE id=%s AND environment='TEST'",
+                (tenant_id,),
+            ).fetchone()
+            if self._delivery is not None or not legacy_store:
+                raise WorkPhaseMismatchError("formal notification required")
+            if legacy_store[0] is not None:
+                # 還原演練只讀回歷史 DONE。即使歷史明確失敗，也不開放舊渠道重送。
+                task = _notification_task(conn, tenant_id, work_id, legacy["order_id"], legacy["channel"],
+                                          allow_create=False)
+                if task["status"] != "DONE":
+                    raise TaskLeaseContendedError("historical notification requires reconciliation")
+                return task
+            return self._legacy_test_notification(conn, tenant_id=tenant_id, work_id=work_id,
+                                                  holder=holder, **legacy)
+        if legacy or self._delivery is None:
+            raise ValueError("configured delivery adapter required")
+        from services.delivery.service import review, receive
+
+        scope = dict(tenant_id=tenant_id, work_id=work_id, notification_id=notification_id)
+        with self._worker_transaction(tenant_id) as worker:
+            command = review(worker, **scope, dispatch=self._delivery, holder=holder)
+        if "attempt_id" not in command:
+            return command
+        transport = "PARSE_ERROR"
+        try:
+            receipt = self._delivery.send(tenant_id=tenant_id, **command)
+        except (TimeoutError, ConnectionError) as exc:
+            transport = "TIMEOUT" if isinstance(exc, TimeoutError) else "CONNECTION_RESET"
+            receipt = None
+        with self._worker_transaction(tenant_id) as worker:
+            if receipt is None:
+                result = review(worker, **scope)
+                prior = execution_repository.list_observations_for_attempt(
+                    worker, tenant_id=tenant_id, attempt_id=command["attempt_id"])
+                execution_repository.append_observation(
+                    worker, tenant_id=tenant_id, attempt_id=command["attempt_id"], sequence=len(prior) + 1,
+                    observed_at=worker.execute("SELECT clock_timestamp()").fetchone()[0],
+                    transport_result=transport, outcome="UNKNOWN",
+                )
+                return result
+            return receive(worker, **scope, attempt_id=command["attempt_id"], **receipt)
+
+    def _legacy_test_notification(self, conn, *, tenant_id, work_id, order_id, channel, now, notifier, holder):
         task = _notification_task(conn, tenant_id, work_id, order_id, channel)
         business_key = task["business_key"]
         if task["status"] == "DONE":
@@ -1034,6 +1122,33 @@ class FulfillmentService:
             conn, tenant_id=tenant_id, work_id=work_id, event_type="execution.verified", schema_version="1.0",
             payload={"task_id": task["id"], "external_ref": external_ref}, occurred_at=now,
         )
+        if self._delivery is not None:
+            from services.delivery.orders import plan_order
+
+            order_id = task["request_snapshot"]["order_id"]
+            order = fulfillment_repository.get_order(conn, tenant_id=tenant_id, order_id=order_id)
+            try:
+                with conn.transaction():
+                    notices = self._delivery.plan(conn, tenant_id=tenant_id, work=work, order=order)
+                    plan_order(conn, tenant_id=tenant_id, work_id=work_id, order_id=order_id, notices=notices)
+            except (ValueError, LookupError, TimeoutError, ConnectionError):
+                # 來源缺漏不回滾供應商成功，也不能推定沒有必要通知。
+                work_repository.append_work_event(
+                    conn, tenant_id=tenant_id, work_id=work_id, event_type="notification.plan_pending",
+                    schema_version="1.0", payload={"order_id": order_id, "task_id": task["id"]}, occurred_at=now,
+                )
+                work_repository.create_escalation_if_absent(
+                    conn, tenant_id=tenant_id, escalation_id=_new_id(), work_id=work_id, task_id=task["id"],
+                    reason="訂單已確認，待核對通知計畫與聯絡方式", owner=SYSTEM_ACTOR, due_at=_add_seconds(now, 3600),
+                )
+                return {"task": task, "work": work, "evidence": evidence}
+        # 舊版 v1 只有原完成條件。現行訂位契約另含據點通知與供應責任。
+        if work["completion_contract_version"] == "booking-completion-v1":
+            obligations = work_repository.list_outstanding_obligations(conn, tenant_id=tenant_id, work_id=work_id)
+            if any(obligations.values()):
+                return {"task": task, "work": work, "evidence": evidence}
+        if not all(c.get("satisfied") is True for c in conditions):
+            return {"task": task, "work": work, "evidence": evidence}
         work = work_repository.update_work_status(
             conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="COMPLETED",
             completion_record={
