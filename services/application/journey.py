@@ -2,7 +2,7 @@
 import json
 from uuid import UUID
 
-from db.repository import ops_repository
+from db.repository import billing_repository, ops_repository
 from services.insights.workflow import review_improvement_effect
 from connectors.idempotency import request_hash
 from services.fulfillment.service import FulfillmentService
@@ -178,6 +178,10 @@ class Journey:
                 receipt = dict(work_id=str(result["work"]["id"]), status=result["work"]["status"],
                                order_id=str(result["order"]["id"]), decision_id=result["decision_id"],
                                quote_id=str(result["quote"]["id"]))
+                billing_repository.record_order_attribution(
+                    conn, tenant_id=tenant, order_id=receipt["order_id"], attribution_kind="DIRECT_CUSTOMER",
+                    source_channel="DIRECT", source_customer_ref=self.customer["actor_id"],
+                    evidence={"case_id": str(case), "quote_id": receipt["quote_id"]}, attributed_at=now.isoformat())
             conn.execute("""INSERT INTO idempotency_key_record
                             (tenant_id,actor_id,operation,idempotency_key,request_hash,response_snapshot)
                             VALUES (%s,%s,%s,%s,%s,%s)""", (*binding, digest, json.dumps(receipt)))

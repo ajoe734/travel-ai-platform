@@ -83,6 +83,7 @@ def test_application_journey(sandbox):
         view = call("trace", wid=wid)
         assert view["completed"] and view["evidence"] and len(view["fees"]) == 2
         assert len(view["payments"]) == 5
+        assert len(view["settlements"]) == 15
         assert view["notifications"][0]["status"] == "DELIVERED"
         assert len(view["tasks"][0]["observations"]) == 1
     assert runtime(app, "tick", "north")["agency_requests"] == 0

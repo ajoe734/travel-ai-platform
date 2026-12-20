@@ -36,7 +36,8 @@ def prepare(url, label):
                             (tenant, CONTRACT)).fetchone():
             from .receipts import Delivery
             Delivery(store).configure(conn)
-            terms = {"rates": {"WORK_COMPLETED": {"unit": "work", "minor_units": 3},
+            terms = {"settlement_bps": {"DIRECT_CUSTOMER": {"PLATFORM_REVENUE": 500, "CHANNEL_COMMISSION": 0}},
+                     "rates": {"WORK_COMPLETED": {"unit": "work", "minor_units": 3},
                                "NOTIFICATION_DELIVERED": {"unit": "notification", "minor_units": 1}}}
             currency = "TWD" if label == "north" else "JPY"
             billing_repository.create_contract_version(
@@ -57,6 +58,22 @@ def tick(repository, workbench, tenant):
     for note in due:
         with repository.short_tx(tenant) as conn:
             review(conn, **note)
+    from services.billing.settlement import settle_capture, settle_refund
+    from .receipts import payment_account
+    with repository.short_tx(tenant) as conn:
+        rows = conn.execute("""SELECT p.id::text,r.id::text FROM payment p
+            JOIN order_attribution a USING (tenant_id,order_id)
+            LEFT JOIN refund r ON (r.tenant_id,r.payment_id)=(p.tenant_id,p.id) AND r.state='SUCCEEDED'
+            WHERE p.tenant_id=%s AND p.collector_account=%s AND p.environment='MOCK'
+            AND a.attribution_kind='DIRECT_CUSTOMER' AND NOT EXISTS (
+                SELECT FROM settlement_entry s WHERE s.tenant_id=p.tenant_id AND s.order_id=p.order_id
+                AND ((r.id IS NULL AND s.business_key='capture:'||p.id::text||':GMV') OR s.refund_id=r.id))
+            ORDER BY p.id,r.updated_at,r.id""", (tenant, payment_account(tenant))).fetchall()
+    for payment, refund in rows:
+        with repository.short_tx(tenant) as conn:
+            settle_capture(conn, payment_id=payment, contract_id=CONTRACT)
+            if refund:
+                settle_refund(conn, refund_id=refund)
     # 計費事件只喚醒既有結果核驗。已收費的業務鍵就是重啟水位。
     with repository.short_tx(tenant) as conn:
         events = conn.execute("""
