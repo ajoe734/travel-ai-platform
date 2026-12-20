@@ -40,10 +40,8 @@ MATRIX = ROOT / "docs/architecture/travel-ai-operating-heart/14-full-v1-acceptan
 INDEX = ROOT / "docs/verification/full-v1-traceability.json"
 EXTERNAL_OPERATIONS = ("read", "write", "verify", "transfer")
 STATUSES = ("passed", "failed", "skipped", "not_run", "external_pending")
-RESULT = re.compile(
-    r"^(?P<case>\S+?\.py::.+?) +(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)"
-    r"(?: +\(.*\))?(?: +\[ *\d+%\])? *$"
-)
+PYTEST_RESULT = re.compile(r"(?<!\S)(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?=$|\s)")
+PYTEST_PROGRESS = re.compile(r"\s+\[\s*\d+%\]\s*$")
 PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RUN_GROUP = re.compile(r"^##\[group\]Run\s+", re.IGNORECASE)
@@ -214,6 +212,48 @@ def parse_evidence_json(raw):
                       parse_constant=reject_constant)
 
 
+def is_pytest_nodeid(case):
+    """pytest -v 的 nodeid 結構；參數 ID 原樣保留，包括其中的 `]`。"""
+    if "[" in case:
+        base, _parameter = case.split("[", 1)
+        if not case.endswith("]"):
+            return False
+    else:
+        base = case
+    parts = base.split("::")
+    return (
+        len(parts) >= 2
+        and parts[0].endswith(".py")
+        and not any(character.isspace() for character in base)
+        and all(part.isidentifier() for part in parts[1:])
+    )
+
+
+def is_pytest_result_tail(tail):
+    """只接受 pytest 的空白／單一 reason 括號，以及最多一次行尾進度。"""
+    tail = PYTEST_PROGRESS.sub("", tail)
+    stripped = tail.strip()
+    return not stripped or (
+        tail[:1].isspace() and stripped.startswith("(") and stripped.endswith(")")
+    )
+
+
+def parse_pytest_result(line):
+    """讀取一行 pytest -v 結果，不把參數 ID 或略過原因內的結果詞當成結果。
+
+    pytest 將可包含空白、結果詞與不平衡括號的參數 ID 原樣輸出；SKIPPED/XFAIL
+    的原因也可含結果詞、括號或百分比。列舉每一個結果詞，僅接受其前綴恰為
+    pytest nodeid 的唯一切分，避免將 ID／原因中的詞誤認為結果。
+    """
+    text = line.strip()
+    outcomes = []
+    for match in PYTEST_RESULT.finditer(text):
+        case = text[:match.start()].rstrip()
+        if is_pytest_nodeid(case) and is_pytest_result_tail(text[match.end():]):
+            outcomes.append((case, match["result"]))
+    return outcomes[0] if len(outcomes) == 1 else None
+
+
 def read_receipt(path, sha, binding=None):
     if not path.is_file():
         raise ValueError("receipt_missing")
@@ -229,9 +269,10 @@ def read_receipt(path, sha, binding=None):
     data["raw_sha256"] = hashlib.sha256(raw).hexdigest()
     results = defaultdict(list)
     for line in data["log"].splitlines():
-        match = RESULT.fullmatch(line.strip())
-        if match:
-            results[match["case"]].append(match["result"])
+        outcome = parse_pytest_result(line)
+        if outcome:
+            case, result = outcome
+            results[case].append(result)
     return data, results, is_raw
 
 
