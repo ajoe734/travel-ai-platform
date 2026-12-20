@@ -26,8 +26,13 @@ def inspect_operation(progress, field, operation, connector, now):
     if field not in progress.work or operation not in OPERATIONS.get(field, ()):
         raise ValueError("操作不屬於此工作")
     ref = progress.operation_source(field)
-    result = dict(field=field, operation=operation, account=ref, mode="SIMULATION",
-                  gaps=[], next_step="ENABLE")
+    # `Scope.merchant_id` is the onboarding store boundary.  Keep it in the
+    # inspected value rather than letting a same-tenant account be silently
+    # reused for another store when an offline result is later replayed.
+    result = dict(field=field, operation=operation, account=ref,
+                  scope=dict(tenant_id=progress.scope.tenant_id,
+                             store_id=progress.scope.merchant_id),
+                  mode="SIMULATION", gaps=[], next_step="ENABLE")
     if not ref:
         result.update(gaps=["CONFLICT" if field in progress.conflicts else "NO_SOURCE"],
                       next_step="SELECT_SOURCE" if field in progress.conflicts else "CONNECT")
@@ -73,6 +78,10 @@ def inspect_operation(progress, field, operation, connector, now):
 def evaluate(item, policy, activation):
     """只在版本、帳號、證據和政策均相符時保留啟用狀態。"""
     row = dict(item, policy=policy, gaps=list(item["gaps"]))
+    # Onboarding is an offline rehearsal only.  A receipt from it must never
+    # become an activation token for a production account.
+    if item.get("mode") != "SIMULATION" or item.get("environment") not in ("test", "sandbox"):
+        row["gaps"].append("SIMULATION_ONLY")
     if not policy:
         row["gaps"].append("MISSING_POLICY")
         if not item["gaps"]:
