@@ -125,12 +125,12 @@ def _release_in_flight_kwargs(current: dict[str, Any]) -> tuple[str, dict[str, A
     return current["status"], kwargs
 
 
-def _is_verified_live_result(current: dict[str, Any], result: Succeeded) -> bool:
+def _is_verified_live_result(current: dict[str, Any], result: Succeeded, expected="LIVE_VERIFIED") -> bool:
     """Verify explicit LIVE_VERIFIED sales state and non-contradictory tenant/channel/version."""
     if not isinstance(result.data, dict):
         return False
     sales_state = result.data.get("observed_sales_state")
-    if not isinstance(sales_state, str) or sales_state.strip() != "LIVE_VERIFIED":
+    if not isinstance(sales_state, str) or sales_state.strip() != expected:
         return False
     observed_tenant = result.data.get("tenant_id")
     if observed_tenant is not None:
@@ -437,6 +437,8 @@ class PublicationService:
                                                     current["desired_version"], current["revision"],
                                                     tenant_id=_resolved_row_tenant(current, tenant_id))):
                     raise PublicationError("PUBLICATION_VERSION_CONFLICT")
+                if "channel_changes" in current["content"]:
+                    raise PublicationError("CONDITIONAL_DISPATCH_REQUIRED")
                 checked_at = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
                 PublicationService(ctx)._check_dispatch(conn, tenant_id, current, checked_at)
             connector.ensure_capability("publication.update", SideEffect.WRITE)
@@ -735,7 +737,14 @@ class PublicationService:
                             and isinstance(result.evidence_refs, tuple)
                             and bool(result.evidence_refs)
                             and all(isinstance(ref, str) and ref.strip() for ref in result.evidence_refs))
-            if not has_evidence or not _is_verified_live_result(current, result):
+            expected = "LIVE_VERIFIED"
+            if isinstance(result.data, dict) and result.data.get("observed_sales_state") == "OFFLINE_VERIFIED":
+                from .plan import matches, target
+                version = publications.get_publication_service_version(conn, tenant_id=tenant_id,
+                                                                        publication_id=publication_id)
+                if version and "channel_changes" in version["content"] and matches(result, target(version), tenant_id):
+                    expected = "OFFLINE_VERIFIED"
+            if not has_evidence or not _is_verified_live_result(current, result, expected):
                 if current["status"] == "DISPATCHING":
                     token_to_save = "" if current.get("reconciliation_token") is None else None
                     status, kwargs = "UNKNOWN", {

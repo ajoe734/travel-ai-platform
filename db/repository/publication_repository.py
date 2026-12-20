@@ -387,3 +387,21 @@ def last_channel_event(conn, tenant, work, task, kind):
         AND correlation_id=%s AND event_type=%s ORDER BY sequence DESC LIMIT 1""",
         (tenant, work, task, kind)).fetchone()
     return row[0] if row else {}
+
+
+def reopen_restricted(conn, tenant, row):
+    """呼叫端已重驗批准、版本、帳號及能力。唯讀人工分項不可自動改走寫入。"""
+    return conn.execute("""UPDATE channel_publication SET status='NOT_STARTED',
+        failure_reason=NULL, revision=revision+1 WHERE tenant_id=%s AND id=%s AND revision=%s
+        AND status='BLOCKED' AND submitted_version IS NULL
+        AND failure_reason NOT LIKE 'CAPABILITY_UNAVAILABLE:UNSUPPORTED:%%'
+        RETURNING revision""", (tenant, row["id"], row["revision"])).fetchone()
+
+
+def due_channels(conn, tenant, work):
+    return [str(r[0]) for r in conn.execute("""SELECT t.id FROM execution_task t
+        JOIN operation_schedule s ON (t.tenant_id,t.id)=(s.tenant_id,s.task_id)
+        WHERE t.tenant_id=%s AND t.work_id=%s AND t.operation IN ('publication.update','publication.read')
+          AND t.request_snapshot ? 'publication_id' AND s.state <> 'CANCELLED' AND s.due_at<=clock_timestamp()
+        ORDER BY CASE s.state WHEN 'UNKNOWN' THEN 0 WHEN 'SENT' THEN 1 WHEN 'PENDING' THEN 2 ELSE 3 END,
+            s.due_at,t.id""", (tenant, work)).fetchall()]
