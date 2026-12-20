@@ -6,7 +6,7 @@ import re
 import psycopg
 import pytest
 
-from db.repository.errors import IdempotencyConflict
+from db.repository.errors import IdempotencyConflict, VersionConflict
 from services.agency.hold_followup import (
     CHECK_OPERATION,
     FOLLOWUP_OPERATION,
@@ -971,3 +971,506 @@ def test_room_lead_shortened_from_15m_to_5m_single_followup_no_stale_cancel_and_
     )
     assert create_due == [chk_5m]
     assert {s.business_key for s in stale_due} == {old_15m.business_key, new_5m.business_key}
+
+
+# --- Finding 5a：同版延期 hold_until 獨立比對（887e3280 退修 ①） ---
+
+
+def test_same_rev_deadline_extension_blocks_old_check_and_preserves_new_followup():
+    lead15 = timedelta(minutes=15)
+    t_0300 = T0 + timedelta(minutes=60)
+    t_0310 = T0 + timedelta(minutes=70)
+    t_0330 = T0 + timedelta(minutes=90)
+    holds_0300 = {**HOLD, "room": t_0300}
+    holds_0310 = {**HOLD, "room": t_0310}
+    holds_0330 = {**HOLD, "room": t_0330}
+
+    st_old_0300 = aggregate_itinerary(
+        rows(revision=1, holds=holds_0300), quote=BASE, now=t_0300, lead=lead15
+    )
+    (old_check,) = plan_work(
+        st_old_0300,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=t_0300,
+        authoritative=projection_version(st_old_0300),
+    )
+    assert old_check.kind == "CHECK" and old_check.hold_until == t_0300
+
+    # 1) 同版延期 03:00 -> 03:10，now=03:00 最新僅有 FOLLOWUP
+    st_new_0310 = aggregate_itinerary(
+        rows(revision=1, holds=holds_0310), quote=BASE, now=t_0300, lead=lead15
+    )
+    auth_0310 = projection_version(st_new_0310)
+    (new_followup,) = plan_work(
+        st_new_0310, case_id=CASE, origins=ORIGINS, now=t_0300, authoritative=auth_0310
+    )
+    assert new_followup.kind == "FOLLOWUP" and new_followup.hold_until == t_0310
+
+    assert (
+        plan_work(
+            st_old_0300,
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0300,
+            authoritative=auth_0310,
+        )
+        == []
+    )
+    assert (
+        reconcile_work(
+            st_old_0300,
+            [new_followup],
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0300,
+            authoritative=auth_0310,
+        )
+        == ([], [])
+    )
+    assert (
+        reconcile_work(
+            st_old_0300,
+            [old_check, new_followup],
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0300,
+            authoritative=auth_0310,
+        )
+        == ([], [old_check])
+    )
+    assert not is_actionable(
+        old_check,
+        st_old_0300,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=t_0300,
+        authoritative=auth_0310,
+    )
+    assert is_actionable(
+        new_followup,
+        st_new_0310,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=t_0300,
+        authoritative=auth_0310,
+    )
+
+    # 2) 同版延期 03:00 -> 03:30，now=03:00 最新 plan=[] 亦不得補建舊 CHECK
+    st_new_0330 = aggregate_itinerary(
+        rows(revision=1, holds=holds_0330), quote=BASE, now=t_0300, lead=lead15
+    )
+    auth_0330 = projection_version(st_new_0330)
+    assert (
+        plan_work(
+            st_new_0330, case_id=CASE, origins=ORIGINS, now=t_0300, authoritative=auth_0330
+        )
+        == []
+    )
+    assert (
+        plan_work(
+            st_old_0300, case_id=CASE, origins=ORIGINS, now=t_0300, authoritative=auth_0330
+        )
+        == []
+    )
+    assert (
+        reconcile_work(
+            st_old_0300, [], case_id=CASE, origins=ORIGINS, now=t_0300, authoritative=auth_0330
+        )
+        == ([], [])
+    )
+    assert (
+        reconcile_work(
+            st_old_0300,
+            [old_check],
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0300,
+            authoritative=auth_0330,
+        )
+        == ([], [old_check])
+    )
+    assert not is_actionable(
+        old_check,
+        st_old_0300,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=t_0300,
+        authoritative=auth_0330,
+    )
+
+    # 3) 同時延期並拉長 lead 使 risk_at 相同 (02:45) 但 hold_until 不同 (03:00 vs 03:10)
+    st_same_risk_new_hold = aggregate_itinerary(
+        rows(revision=1, holds=holds_0310),
+        quote=BASE,
+        now=t_0300,
+        lead=timedelta(minutes=25),
+    )
+    auth_same_risk = projection_version(st_same_risk_new_hold)
+    (new_same_risk_fu,) = plan_work(
+        st_same_risk_new_hold,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=t_0300,
+        authoritative=auth_same_risk,
+    )
+    assert new_same_risk_fu.run_at == T0 + timedelta(minutes=45)
+    assert new_same_risk_fu.hold_until == t_0310
+    (old_0300_fu,) = plan_work(
+        aggregate_itinerary(
+            rows(revision=1, holds=holds_0300),
+            quote=BASE,
+            now=T0 + timedelta(minutes=50),
+            lead=lead15,
+        ),
+        case_id=CASE,
+        origins=ORIGINS,
+        now=T0 + timedelta(minutes=50),
+    )
+    assert old_0300_fu.run_at == new_same_risk_fu.run_at
+    assert not is_actionable(
+        old_0300_fu,
+        st_old_0300,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=T0 + timedelta(minutes=50),
+        authoritative=auth_same_risk,
+    )
+    assert (
+        reconcile_work(
+            st_old_0300,
+            [old_0300_fu, old_check, new_same_risk_fu],
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0300,
+            authoritative=auth_same_risk,
+        )
+        == ([], [old_0300_fu, old_check])
+    )
+
+    # 4) 同版提前 03:10 -> 03:00，now=03:00 重播舊 03:10 投影仍保留最新 CHECK(03:00)
+    auth_0300 = projection_version(st_old_0300)
+    assert (
+        reconcile_work(
+            st_new_0310,
+            [old_check],
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0300,
+            authoritative=auth_0300,
+        )
+        == ([], [])
+    )
+    assert (
+        reconcile_work(
+            st_new_0310,
+            [new_followup, old_check],
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0300,
+            authoritative=auth_0300,
+        )
+        == ([], [new_followup])
+    )
+
+    # 5) 僅改 lead（15m -> 5m，hold_until=03:00 不變）：到期仍唯一 CHECK 且可執行
+    st_due_5m = aggregate_itinerary(
+        rows(revision=1, holds=holds_0300),
+        quote=BASE,
+        now=t_0300,
+        lead=timedelta(minutes=5),
+    )
+    auth_due_5m = projection_version(st_due_5m)
+    assert plan_work(
+        st_old_0300,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=t_0300,
+        authoritative=auth_due_5m,
+    ) == [old_check]
+    assert is_actionable(
+        old_check,
+        st_old_0300,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=t_0300,
+        authoritative=auth_due_5m,
+    )
+
+
+def test_projection_version_validates_segment_hold_until():
+    naive = datetime(2026, 12, 16, 3, 0)
+    with pytest.raises(ValueError, match="時區"):
+        ProjectionVersion(
+            scope=SCOPE,
+            segment_revisions={"room": 1},
+            segment_hold_until={"room": naive},
+        )
+    with pytest.raises(ValueError, match="缺少權威版本"):
+        ProjectionVersion(
+            scope=SCOPE,
+            segment_revisions={"room": 1},
+            segment_hold_until={"tour": HOLD["tour"]},
+        )
+    with pytest.raises(ValueError, match="無權威期限"):
+        ProjectionVersion(
+            scope=SCOPE,
+            segment_revisions={"room": 1},
+            segment_risk_at={"room": HOLD["room"] - LEAD},
+            segment_hold_until={"room": None},
+        )
+    with pytest.raises(ValueError, match="必須早於期限"):
+        ProjectionVersion(
+            scope=SCOPE,
+            segment_revisions={"room": 1},
+            segment_risk_at={"room": HOLD["room"]},
+            segment_hold_until={"room": HOLD["room"]},
+        )
+
+
+# --- Finding 5b：15m -> 5m -> 15m 改回原值重啟未派送 CANCELLED 列（887e3280 退修 ②） ---
+
+
+class _FakeResult:
+    def __init__(self, row):
+        self._row = row
+
+    def fetchone(self):
+        return self._row
+
+
+class _FakeExecutionRepoConn:
+    """模擬正式 execution_repository SQL 邊界：保留 _COLUMNS 與 _LEASE_COLUMNS 差異。"""
+
+    def __init__(self, row: dict, *, attempt_count: int = 0):
+        self.row = dict(row)
+        self.attempt_count = attempt_count
+        self.queries: list[str] = []
+        self.updates: int = 0
+
+    def transaction(self):
+        return _DummyTx()
+
+    def _base_tuple(self):
+        r = self.row
+        return (
+            r["tenant_id"],
+            r["id"],
+            r["work_id"],
+            r["kind"],
+            r["parent_task_id"],
+            r["operation"],
+            r["business_key"],
+            r["request_hash"],
+            r["request_snapshot"],
+            r["status"],
+            r["revision"],
+            r["owner_revision"],
+            r["postcondition_version"],
+            r["postcondition"],
+            r["authorization_use_id"],
+            r["manifest_item_id"],
+            r["deadline"],
+            r["next_run_at"],
+            r["created_at"],
+            r["updated_at"],
+        )
+
+    def _lease_tuple(self):
+        r = self.row
+        return self._base_tuple() + (
+            r["lease_holder"],
+            r["lease_fence_token"],
+            r["lease_until"],
+        )
+
+    def execute(self, sql, params=None):
+        norm = " ".join(sql.split())
+        self.queries.append(norm)
+        if "FROM execution_task" in norm and "FOR UPDATE" in norm:
+            tenant_id, op, bkey = params
+            if (tenant_id, op, bkey) == (
+                self.row["tenant_id"],
+                self.row["operation"],
+                self.row["business_key"],
+            ):
+                return _FakeResult(self._base_tuple())
+            return _FakeResult(None)
+        if "FROM execution_task" in norm and "lease_fence_token" in norm:
+            return _FakeResult(self._lease_tuple())
+        if "FROM execution_attempt" in norm:
+            return _FakeResult((self.attempt_count + 1,))
+        if norm.startswith("UPDATE execution_task"):
+            new_status, next_run_at, deadline, tenant_id, task_id, expected_rev, fence1, fence2 = params
+            if (
+                tenant_id != self.row["tenant_id"]
+                or task_id != self.row["id"]
+                or expected_rev != self.row["revision"]
+                or (fence1 is not None and fence1 != self.row["lease_fence_token"])
+            ):
+                return _FakeResult(None)
+            self.row["status"] = new_status
+            self.row["revision"] += 1
+            self.row["next_run_at"] = next_run_at
+            if deadline is not None:
+                self.row["deadline"] = deadline
+            self.updates += 1
+            return _FakeResult(self._base_tuple())
+        raise AssertionError(f"未預期的 SQL：{norm}")
+
+
+def _task_row_from_spec(spec: WorkSpec, *, status: str, revision: int, **extra):
+    base = {
+        "tenant_id": spec.tenant_id,
+        "id": spec.task_id,
+        "work_id": spec.work_id,
+        "kind": "ACTION",
+        "parent_task_id": None,
+        "operation": spec.operation,
+        "business_key": spec.business_key,
+        "request_hash": spec.request_hash,
+        "request_snapshot": spec.snapshot,
+        "status": status,
+        "revision": revision,
+        "owner_revision": 0,
+        "postcondition_version": "hold-followup-v1",
+        "postcondition": {"requires": "contact_logged"},
+        "authorization_use_id": None,
+        "manifest_item_id": None,
+        "deadline": spec.hold_until.isoformat(),
+        "next_run_at": None,
+        "created_at": T0.isoformat(),
+        "updated_at": T0.isoformat(),
+        "lease_holder": None,
+        "lease_fence_token": None,
+        "lease_until": None,
+    }
+    base.update(extra)
+    return base
+
+
+def test_lead_revert_15m_to_5m_to_15m_reactivates_cancelled_task_via_execution_repository():
+    t_0245 = T0 + timedelta(minutes=45)
+    t_0250 = T0 + timedelta(minutes=50)
+    t_0252 = T0 + timedelta(minutes=52)
+    lead15 = timedelta(minutes=15)
+    lead5 = timedelta(minutes=5)
+
+    st_0245 = aggregate_itinerary(rows(), quote=BASE, now=t_0245, lead=lead15)
+    (old_15m,) = plan_work(
+        st_0245,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=t_0245,
+        authoritative=projection_version(st_0245),
+    )
+
+    st_0250 = aggregate_itinerary(rows(), quote=BASE, now=t_0250, lead=lead5)
+    create_50, stale_50 = reconcile_work(
+        st_0250,
+        [old_15m],
+        case_id=CASE,
+        origins=ORIGINS,
+        now=t_0250,
+        authoritative=projection_version(st_0250),
+    )
+    assert create_50 == [] and stale_50 == [old_15m]
+
+    st_0252 = aggregate_itinerary(rows(), quote=BASE, now=t_0252, lead=lead15)
+    auth_0252 = projection_version(st_0252)
+    create_52, stale_52 = reconcile_work(
+        st_0252, [], case_id=CASE, origins=ORIGINS, now=t_0252, authoritative=auth_0252
+    )
+    assert stale_52 == [] and len(create_52) == 1
+    assert create_52[0].business_key == old_15m.business_key
+    assert create_52[0].request_hash == old_15m.request_hash
+    assert is_actionable(
+        create_52[0], st_0252, case_id=CASE, origins=ORIGINS, now=t_0252, authoritative=auth_0252
+    )
+
+    # 1) 透過正式 execution_repository 將未派送 CANCELLED(rev=2) 轉回 NEW(rev=3)
+    conn = _FakeExecutionRepoConn(
+        _task_row_from_spec(old_15m, status="CANCELLED", revision=2), attempt_count=0
+    )
+    (reactivated,) = persist_work(conn, create_52)
+    assert reactivated["id"] == old_15m.task_id
+    assert reactivated["status"] == "NEW"
+    assert reactivated["revision"] == 3
+    assert conn.updates == 1
+
+    # 2) 重播維持 NEW 且不重複 UPDATE
+    (replayed,) = persist_work(conn, create_52)
+    assert replayed["status"] == "NEW" and replayed["revision"] == 3
+    assert conn.updates == 1
+
+    # 3) 在途（WAITING/EXECUTING）與其他終態（DONE/FAILED）皆不改寫
+    for status in ("WAITING", "EXECUTING", "DONE", "FAILED"):
+        c_keep = _FakeExecutionRepoConn(
+            _task_row_from_spec(old_15m, status=status, revision=4)
+        )
+        (kept,) = persist_work(c_keep, create_52)
+        assert kept["status"] == status and kept["revision"] == 4
+        assert c_keep.updates == 0
+
+    # 4) 曾經取得租約、已有 attempt 或 hash 不符的 CANCELLED 列皆必須拒絕
+    leased_conn = _FakeExecutionRepoConn(
+        _task_row_from_spec(
+            old_15m,
+            status="CANCELLED",
+            revision=3,
+            lease_holder="worker-1",
+            lease_fence_token=1,
+            lease_until=t_0252.isoformat(),
+        )
+    )
+    with pytest.raises(IdempotencyConflict):
+        persist_work(leased_conn, create_52)
+    assert leased_conn.updates == 0
+
+    attempted_conn = _FakeExecutionRepoConn(
+        _task_row_from_spec(old_15m, status="CANCELLED", revision=3), attempt_count=1
+    )
+    with pytest.raises(IdempotencyConflict):
+        persist_work(attempted_conn, create_52)
+    assert attempted_conn.updates == 0
+
+    mismatched_conn = _FakeExecutionRepoConn(
+        _task_row_from_spec(
+            old_15m, status="CANCELLED", revision=2, request_hash="0" * 64
+        )
+    )
+    with pytest.raises(IdempotencyConflict):
+        persist_work(mismatched_conn, create_52)
+    assert mismatched_conn.updates == 0
+
+
+def test_persist_work_reactivation_handles_concurrent_version_conflict():
+    (w,) = plan(HOLD["room"] - LEAD)
+    cancelled_row = _task_row_from_spec(w, status="CANCELLED", revision=2)
+    reactivated_row = _task_row_from_spec(w, status="NEW", revision=3)
+
+    class _RaceRepo:
+        def __init__(self, final_row):
+            self.final_row = final_row
+
+        def create_execution_task(self, *args, **kwargs):
+            return cancelled_row
+
+        def get_execution_task(self, *args, **kwargs):
+            return cancelled_row
+
+        def next_attempt_no(self, *args, **kwargs):
+            return 1
+
+        def update_task_status(self, *args, **kwargs):
+            raise VersionConflict("concurrent reactivation")
+
+        def get_execution_task_by_business_key(self, *args, **kwargs):
+            return self.final_row
+
+    assert persist_work(_DummyConn(), [w], repo=_RaceRepo(reactivated_row)) == [
+        reactivated_row
+    ]
+
+    with pytest.raises(VersionConflict):
+        persist_work(_DummyConn(), [w], repo=_RaceRepo(cancelled_row))

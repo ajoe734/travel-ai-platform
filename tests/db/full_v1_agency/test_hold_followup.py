@@ -14,6 +14,7 @@ from db.repository.errors import IdempotencyConflict
 from services.agency.hold_followup import (
     HOLD_OPERATIONS,
     cancel_stale,
+    is_actionable,
     persist_work,
     plan_work,
     projection_version,
@@ -631,3 +632,269 @@ def test_pg_room_lead_15m_to_5m_single_followup_and_origin_check(
         assert checks[0]["request_snapshot"]["origin_operation"] == "op-room"
         assert checks[0]["request_snapshot"]["supply_confirmed"] is False
         assert _active_hold_specs(conn, tenant_a, work) == [chk_5m]
+
+
+def test_pg_same_rev_deadline_extension_blocks_old_check_and_keeps_new_followup(
+    conn, tenant_a, case_factory, work_factory
+):
+    work = work_factory(tenant_a, case_factory(tenant_a))
+    t_0245 = T0 + timedelta(minutes=45)
+    t_0300 = T0 + timedelta(minutes=60)
+    t_0310 = T0 + timedelta(minutes=70)
+    t_0330 = T0 + timedelta(minutes=90)
+    lead15 = timedelta(minutes=15)
+
+    st_old_0245, (old_fu,) = _plan(tenant_a, work, t_0245, deadline=t_0300, revision=1, lead=lead15)
+    st_old_0300, (old_chk,) = _plan(tenant_a, work, t_0300, deadline=t_0300, revision=1, lead=lead15)
+    assert st_old_0245.segments["room"].source.revision == 1
+    with db.tenant_transaction(conn, tenant_a):
+        persist_work(conn, [old_fu])
+
+    # 1) 同版延期 03:00 -> 03:10，於 03:00 取消 old_fu 並建立 new_fu
+    st_0310, (new_fu,) = _plan(tenant_a, work, t_0300, deadline=t_0310, revision=1, lead=lead15)
+    auth_0310 = projection_version(st_0310)
+    with db.tenant_transaction(conn, tenant_a):
+        create, stale = reconcile_work(
+            st_0310,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0300,
+            authoritative=auth_0310,
+        )
+        assert create == [new_fu] and stale == [old_fu]
+        assert cancel_stale(conn, stale)["cancelled"] == [old_fu.business_key]
+        persist_work(conn, create)
+
+        # 重播舊 03:00 投影：不得建立舊 CHECK、不得撤銷 new_fu
+        c_rep, s_rep = reconcile_work(
+            st_old_0300,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0300,
+            authoritative=auth_0310,
+        )
+        assert c_rep == [] and s_rep == []
+        assert not is_actionable(
+            old_chk, st_old_0300, case_id=CASE, origins=ORIGINS, now=t_0300, authoritative=auth_0310
+        )
+        assert _active_hold_specs(conn, tenant_a, work) == [new_fu]
+        all_rows = tasks.list_tasks_for_work(conn, tenant_id=tenant_a, work_id=work)
+        assert [r for r in all_rows if r["operation"] == "agency.hold_expiry_check"] == []
+
+    # 2) 再延至 03:30：now=03:00 最新 plan=[]，取消 new_fu 後重播舊 03:00 仍不補 CHECK
+    st_0330, empty_plan = _plan(tenant_a, work, t_0300, deadline=t_0330, revision=1, lead=lead15)
+    assert empty_plan == []
+    auth_0330 = projection_version(st_0330)
+    with db.tenant_transaction(conn, tenant_a):
+        c_ext, s_ext = reconcile_work(
+            st_0330,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0300,
+            authoritative=auth_0330,
+        )
+        assert c_ext == [] and s_ext == [new_fu]
+        assert cancel_stale(conn, s_ext)["cancelled"] == [new_fu.business_key]
+        assert (
+            reconcile_work(
+                st_old_0300,
+                _active_hold_specs(conn, tenant_a, work),
+                case_id=CASE,
+                origins=ORIGINS,
+                now=t_0300,
+                authoritative=auth_0330,
+            )
+            == ([], [])
+        )
+        assert _active_hold_specs(conn, tenant_a, work) == []
+
+    # 3) 於 03:10 到期（lead=15m 與 lead=5m）仍產生同一唯一 CHECK
+    st_due_15, (chk_15,) = _plan(tenant_a, work, t_0310, deadline=t_0310, revision=1, lead=lead15)
+    _, (chk_5,) = _plan(tenant_a, work, t_0310, deadline=t_0310, revision=1, lead=timedelta(minutes=5))
+    assert chk_15.business_key == chk_5.business_key
+    with db.tenant_transaction(conn, tenant_a):
+        c_due, s_due = reconcile_work(
+            st_due_15,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0310,
+            authoritative=projection_version(st_due_15),
+        )
+        assert c_due == [chk_15] and s_due == []
+        persist_work(conn, c_due)
+        persist_work(conn, [chk_5])
+        all_rows = tasks.list_tasks_for_work(conn, tenant_id=tenant_a, work_id=work)
+        checks = [r for r in all_rows if r["operation"] == "agency.hold_expiry_check"]
+        assert len(checks) == 1
+        assert checks[0]["request_snapshot"]["origin_operation"] == "op-room"
+
+
+def test_pg_room_lead_15m_to_5m_to_15m_reactivates_cancelled_and_preserves_in_flight(
+    conn, app_database_url, tenant_a, case_factory, work_factory
+):
+    work = work_factory(tenant_a, case_factory(tenant_a))
+    t_0245 = ROOM_DEADLINE - timedelta(minutes=15)
+    t_0250 = ROOM_DEADLINE - timedelta(minutes=10)
+    t_0252 = ROOM_DEADLINE - timedelta(minutes=8)
+    t_0253 = ROOM_DEADLINE - timedelta(minutes=7)
+    t_0255 = ROOM_DEADLINE - timedelta(minutes=5)
+    t_0257 = ROOM_DEADLINE - timedelta(minutes=3)
+    lead15 = timedelta(minutes=15)
+    lead5 = timedelta(minutes=5)
+
+    # 1) 02:45 以 lead=15m 建立 NEW(rev=1)
+    _, (old_15m,) = _plan(tenant_a, work, t_0245, lead=lead15)
+    with db.tenant_transaction(conn, tenant_a):
+        (created,) = persist_work(conn, [old_15m])
+        assert created["status"] == "NEW" and created["revision"] == 1
+
+    # 2) 02:50 縮短為 lead=5m 並取消 old_15m -> CANCELLED(rev=2)
+    st_0250, empty_50 = _plan(tenant_a, work, t_0250, lead=lead5)
+    assert empty_50 == []
+    with db.tenant_transaction(conn, tenant_a):
+        c_50, s_50 = reconcile_work(
+            st_0250,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0250,
+            authoritative=projection_version(st_0250),
+        )
+        assert c_50 == [] and s_50 == [old_15m]
+        assert cancel_stale(conn, s_50)["cancelled"] == [old_15m.business_key]
+        assert _active_hold_specs(conn, tenant_a, work) == []
+
+    # 3) 02:52 權威改回 15m：並發 4 執行緒重新生效，僅一筆 NEW(rev=3)
+    st_0252, (recreated,) = _plan(tenant_a, work, t_0252, lead=lead15)
+    auth_0252 = projection_version(st_0252)
+    assert recreated.business_key == old_15m.business_key
+    assert recreated.request_hash == old_15m.request_hash
+    with db.tenant_transaction(conn, tenant_a):
+        c_52, s_52 = reconcile_work(
+            st_0252,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0252,
+            authoritative=auth_0252,
+        )
+        assert c_52 == [recreated] and s_52 == []
+        assert is_actionable(
+            recreated, st_0252, case_id=CASE, origins=ORIGINS, now=t_0252, authoritative=auth_0252
+        )
+
+    barrier = Barrier(4, timeout=10)
+    dsn = make_conninfo(app_database_url, connect_timeout=5)
+
+    def reactivate(_):
+        with db.connect(dsn) as worker, db.tenant_transaction(worker, tenant_a):
+            barrier.wait()
+            (row,) = persist_work(worker, c_52)
+            return (row["id"], row["status"], row["revision"])
+
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(reactivate, range(4)))
+    assert set(results) == {(old_15m.task_id, "NEW", 3)}
+
+    with db.tenant_transaction(conn, tenant_a):
+        # 02:53 重播保持唯一 NEW(rev=3)
+        (replayed,) = persist_work(conn, [old_15m])
+        assert (replayed["id"], replayed["status"], replayed["revision"]) == (
+            old_15m.task_id,
+            "NEW",
+            3,
+        )
+        assert _active_hold_specs(conn, tenant_a, work) == [old_15m]
+        assert len(tasks.list_tasks_for_work(conn, tenant_id=tenant_a, work_id=work)) == 1
+        assert (
+            tasks.get_execution_task(conn, tenant_id=tenant_a, task_id=old_15m.task_id)[
+                "request_snapshot"
+            ]["origin_operation"]
+            == "op-room"
+        )
+
+        # 4) 轉為在途 WAITING 後再做 5m -> 15m，不得改寫 WAITING
+        waiting = tasks.update_task_status(
+            conn,
+            tenant_id=tenant_a,
+            task_id=old_15m.task_id,
+            expected_revision=3,
+            new_status="WAITING",
+            next_run_at=(t_0253 + timedelta(minutes=1)).isoformat(),
+        )
+        st_0255, (new_5m,) = _plan(tenant_a, work, t_0255, lead=lead5)
+        c_55, s_55 = reconcile_work(
+            st_0255,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0255,
+            authoritative=projection_version(st_0255),
+        )
+        assert c_55 == [new_5m] and s_55 == [old_15m]
+        assert cancel_stale(conn, s_55)["left_in_flight"] == [old_15m.business_key]
+        persist_work(conn, c_55)
+
+        st_0257, _ = _plan(tenant_a, work, t_0257, lead=lead15)
+        c_57, s_57 = reconcile_work(
+            st_0257,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0257,
+            authoritative=projection_version(st_0257),
+        )
+        assert c_57 == [] and s_57 == [new_5m]
+        assert cancel_stale(conn, s_57)["cancelled"] == [new_5m.business_key]
+        (kept,) = persist_work(conn, [old_15m])
+        assert kept["status"] == "WAITING" and kept["revision"] == waiting["revision"]
+
+    # 5) 另一筆工作：曾被派送領取（有 lease_fence_token）後取消，不可重新啟用
+    leased_work = work_factory(tenant_a, case_factory(tenant_a))
+    _, (leased_spec,) = _plan(tenant_a, leased_work, t_0245, lead=lead15)
+    with db.tenant_transaction(conn, tenant_a):
+        persist_work(conn, [leased_spec])
+        claimed = tasks.claim_new_task_for_dispatch(
+            conn,
+            tenant_id=tenant_a,
+            task_id=leased_spec.task_id,
+            holder="worker-1",
+            now=t_0245.isoformat(),
+            lease_until=(t_0245 + timedelta(minutes=5)).isoformat(),
+        )
+        assert claimed is not None and claimed["lease_fence_token"] == 1
+        tasks.update_task_status(
+            conn,
+            tenant_id=tenant_a,
+            task_id=leased_spec.task_id,
+            expected_revision=claimed["revision"],
+            new_status="CANCELLED",
+            fence_token=claimed["lease_fence_token"],
+            next_run_at=None,
+        )
+        with pytest.raises(IdempotencyConflict):
+            persist_work(conn, [leased_spec])
+
+    # 6) 到期 03:00：僅產生唯一 CHECK（origin=op-room, supply_confirmed=False）
+    st_due, (chk,) = _plan(tenant_a, work, ROOM_DEADLINE, lead=lead15)
+    with db.tenant_transaction(conn, tenant_a):
+        c_due, s_due = reconcile_work(
+            st_due,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=ROOM_DEADLINE,
+            authoritative=projection_version(st_due),
+        )
+        assert c_due == [chk] and s_due == [old_15m]
+        assert cancel_stale(conn, s_due)["left_in_flight"] == [old_15m.business_key]
+        persist_work(conn, c_due)
+        all_rows = tasks.list_tasks_for_work(conn, tenant_id=tenant_a, work_id=work)
+        checks = [r for r in all_rows if r["operation"] == "agency.hold_expiry_check"]
+        assert len(checks) == 1
+        assert checks[0]["request_snapshot"]["origin_operation"] == "op-room"
+        assert checks[0]["request_snapshot"]["supply_confirmed"] is False

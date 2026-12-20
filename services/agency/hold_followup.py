@@ -5,7 +5,9 @@
 - 識別採用無歧義結構編碼並綁定完整 scope（tenant_id, case_id, work_id, quote_id）。
 - persist_work / cancel_stale 只經既有 db.repository.execution_repository 寫入
   execution_task，沿用 (tenant, operation, business_key) 唯一約束去重；
-  唯一衝突後僅接受查得且 request_hash／scope 相符的勝者。
+  唯一衝突後僅接受查得且 request_hash／scope 相符的勝者；
+  若同鍵工作係尚未派送（無租約且無 execution_attempt）的 CANCELLED 列，
+  於重新生效時安全轉回 NEW 並保留原 task_id。
 - 不呼叫供應商、不通知、不取消、不訂位；「聯絡已送」不代表供應確認。
 """
 
@@ -62,11 +64,12 @@ def _state_scope(state: ItineraryState) -> Scope:
 
 @dataclass(frozen=True)
 class ProjectionVersion:
-    """權威投影版本快照，用於防止舊報價、舊觀察或舊排程重播造成狀態倒退。"""
+    """權威投影版本快照，用於防止舊報價、舊觀察、舊期限或舊排程重播造成狀態倒退。"""
 
     scope: Scope
     segment_revisions: Mapping[str, int]
     segment_risk_at: Mapping[str, datetime | None] | None = None
+    segment_hold_until: Mapping[str, datetime | None] | None = None
 
     def __post_init__(self) -> None:
         _validate_scope(self.scope)
@@ -77,8 +80,9 @@ class ProjectionVersion:
                 raise ValueError(f"分段 {item} 的權威版本無效")
             normalized[item] = rev
         object.__setattr__(self, "segment_revisions", MappingProxyType(normalized))
+        normalized_risks: dict[str, datetime | None] | None = None
         if self.segment_risk_at is not None:
-            normalized_risks: dict[str, datetime | None] = {}
+            normalized_risks = {}
             for item, risk in sorted(self.segment_risk_at.items()):
                 _require_non_empty(item, "分段")
                 if item not in normalized:
@@ -87,17 +91,81 @@ class ProjectionVersion:
             object.__setattr__(
                 self, "segment_risk_at", MappingProxyType(normalized_risks)
             )
+        normalized_holds: dict[str, datetime | None] | None = None
+        if self.segment_hold_until is not None:
+            normalized_holds = {}
+            for item, hold in sorted(self.segment_hold_until.items()):
+                _require_non_empty(item, "分段")
+                if item not in normalized:
+                    raise ValueError(f"分段 {item} 缺少權威版本")
+                normalized_holds[item] = _utc(hold) if hold is not None else None
+            object.__setattr__(
+                self, "segment_hold_until", MappingProxyType(normalized_holds)
+            )
+        if normalized_risks is not None and normalized_holds is not None:
+            for item in set(normalized_risks) & set(normalized_holds):
+                risk = normalized_risks[item]
+                hold = normalized_holds[item]
+                if hold is None and risk is not None:
+                    raise ValueError(f"分段 {item} 無權威期限卻有風險時點")
+                if hold is not None and risk is not None and risk >= hold:
+                    raise ValueError(f"分段 {item} 的權威風險時點必須早於期限")
 
 
 def projection_version(state: ItineraryState) -> ProjectionVersion:
     """由當前最新 ItineraryState 萃取權威投影版本。"""
     scope = _state_scope(state)
     revs = {item: seg.source.revision for item, seg in sorted(state.segments.items())}
-    risks = {
-        item: (_utc(seg.risk_at) if seg.risk_at is not None else None)
+    holds = {
+        item: (
+            _utc(seg.source.hold_until)
+            if seg.source.status == "HELD" and seg.source.hold_until is not None
+            else None
+        )
         for item, seg in sorted(state.segments.items())
     }
-    return ProjectionVersion(scope=scope, segment_revisions=revs, segment_risk_at=risks)
+    risks = {
+        item: (
+            _utc(seg.risk_at)
+            if seg.source.status == "HELD"
+            and seg.source.hold_until is not None
+            and seg.risk_at is not None
+            else None
+        )
+        for item, seg in sorted(state.segments.items())
+    }
+    return ProjectionVersion(
+        scope=scope,
+        segment_revisions=revs,
+        segment_risk_at=risks,
+        segment_hold_until=holds,
+    )
+
+
+def _auth_segment_schedule(
+    authoritative: ProjectionVersion | None, item: str, revision: int
+) -> tuple[bool, datetime | None, bool, datetime | None]:
+    if authoritative is None or revision != authoritative.segment_revisions.get(item, 0):
+        return False, None, False, None
+    has_auth_hold = (
+        authoritative.segment_hold_until is not None
+        and item in authoritative.segment_hold_until
+    )
+    auth_hold = (
+        authoritative.segment_hold_until[item]
+        if has_auth_hold and authoritative.segment_hold_until is not None
+        else None
+    )
+    has_auth_risk = (
+        authoritative.segment_risk_at is not None
+        and item in authoritative.segment_risk_at
+    )
+    auth_risk = (
+        authoritative.segment_risk_at[item]
+        if has_auth_risk and authoritative.segment_risk_at is not None
+        else None
+    )
+    return has_auth_hold, auth_hold, has_auth_risk, auth_risk
 
 
 @dataclass(frozen=True)
@@ -278,20 +346,14 @@ def plan_work(
         )
         if authoritative is not None and row.revision < auth_rev:
             continue
-        has_auth_risk = (
-            authoritative is not None
-            and authoritative.segment_risk_at is not None
-            and row.revision == auth_rev
-            and item in authoritative.segment_risk_at
+        has_auth_hold, auth_hold, has_auth_risk, auth_risk = _auth_segment_schedule(
+            authoritative, item, row.revision
         )
-        auth_risk = (
-            authoritative.segment_risk_at[item]
-            if has_auth_risk and authoritative is not None and authoritative.segment_risk_at is not None
-            else None
-        )
+        deadline = _utc(row.hold_until)  # type: ignore[arg-type]
+        if has_auth_hold and (auth_hold is None or deadline != auth_hold):
+            continue
         if has_auth_risk and auth_risk is None:
             continue
-        deadline = _utc(row.hold_until)  # type: ignore[arg-type]
         if seg.risk_at is not None and seg.risk_at <= now < deadline:
             if has_auth_risk and _utc(seg.risk_at) != auth_risk:
                 continue
@@ -357,12 +419,12 @@ def is_actionable(
             return False
         if spec.observation_revision < authoritative.segment_revisions.get(spec.item, 0):
             return False
-        if (
-            authoritative.segment_risk_at is not None
-            and spec.item in authoritative.segment_risk_at
-            and spec.observation_revision == authoritative.segment_revisions.get(spec.item, 0)
-        ):
-            auth_risk = authoritative.segment_risk_at[spec.item]
+        has_auth_hold, auth_hold, has_auth_risk, auth_risk = _auth_segment_schedule(
+            authoritative, spec.item, spec.observation_revision
+        )
+        if has_auth_hold and (auth_hold is None or spec.hold_until != auth_hold):
+            return False
+        if has_auth_risk:
             if auth_risk is None:
                 return False
             if spec.kind == "FOLLOWUP" and spec.run_at != auth_risk:
@@ -436,18 +498,32 @@ def reconcile_work(
         if seg.source.revision < watermark.get(item, 0)
     }
 
-    stale_schedule_items: set[str] = set()
-    if authoritative is not None and authoritative.segment_risk_at is not None:
+    stale_hold_items: set[str] = set()
+    stale_risk_items: set[str] = set()
+    if authoritative is not None:
         for item, seg in state.segments.items():
             if item in regressed_items:
                 continue
-            if (
-                item in authoritative.segment_risk_at
-                and seg.source.revision == authoritative.segment_revisions.get(item, 0)
-            ):
-                seg_risk = _utc(seg.risk_at) if seg.risk_at is not None else None
-                if seg_risk != authoritative.segment_risk_at[item]:
-                    stale_schedule_items.add(item)
+            has_auth_hold, auth_hold, has_auth_risk, auth_risk = _auth_segment_schedule(
+                authoritative, item, seg.source.revision
+            )
+            seg_hold = (
+                _utc(seg.source.hold_until)
+                if seg.source.status == "HELD" and seg.source.hold_until is not None
+                else None
+            )
+            seg_risk = (
+                _utc(seg.risk_at)
+                if seg.source.status == "HELD"
+                and seg.source.hold_until is not None
+                and seg.risk_at is not None
+                else None
+            )
+            if has_auth_hold and seg_hold != auth_hold:
+                stale_hold_items.add(item)
+            if has_auth_risk and seg_risk != auth_risk:
+                stale_risk_items.add(item)
+    stale_schedule_items = stale_hold_items | stale_risk_items
 
     wanted: dict[tuple[str, str], WorkSpec] = {}
     for spec in plan_work(
@@ -484,22 +560,41 @@ def reconcile_work(
             ):
                 continue
             slot = (spec.item, spec.observation_revision, spec.hold_until)
+            has_auth_hold, auth_hold, has_auth_risk, auth_risk = _auth_segment_schedule(
+                authoritative, spec.item, spec.observation_revision
+            )
             if (
-                spec.kind == "FOLLOWUP"
-                and spec.item in stale_schedule_items
+                spec.item in stale_schedule_items
                 and authoritative is not None
-                and authoritative.segment_risk_at is not None
-                and seg is not None
-                and seg.source.status == "HELD"
-                and seg.source.hold_until is not None
                 and spec.observation_revision == state_rev
-                and spec.hold_until == _utc(seg.source.hold_until)
                 and spec.origin_operation == (origins.get(spec.item) or "").strip()
-                and authoritative.segment_risk_at.get(spec.item) == spec.run_at
                 and _KIND_ORDER[spec.kind] >= existing_max_kind.get(slot, 0)
-                and now < spec.hold_until
             ):
-                continue
+                hold_matches = (
+                    (auth_hold is not None and spec.hold_until == auth_hold)
+                    if has_auth_hold
+                    else (
+                        seg is not None
+                        and seg.source.status == "HELD"
+                        and seg.source.hold_until is not None
+                        and spec.hold_until == _utc(seg.source.hold_until)
+                    )
+                )
+                if hold_matches:
+                    if (
+                        spec.kind == "FOLLOWUP"
+                        and (
+                            (auth_risk is not None and spec.run_at == auth_risk)
+                            if has_auth_risk
+                            else True
+                        )
+                        and now < spec.hold_until
+                    ):
+                        continue
+                    if spec.kind == "CHECK" and (
+                        not has_auth_risk or auth_risk is not None
+                    ):
+                        continue
             expected_run_at = (
                 _utc(seg.risk_at)
                 if spec.kind == "FOLLOWUP" and seg is not None and seg.risk_at is not None
@@ -513,6 +608,7 @@ def reconcile_work(
                 seg is not None
                 and seg.source.status == "HELD"
                 and seg.source.hold_until is not None
+                and spec.item not in stale_hold_items
                 and spec.observation_revision == state_rev
                 and spec.hold_until == _utc(seg.source.hold_until)
                 and spec.origin_operation == (origins.get(spec.item) or "").strip()
@@ -520,14 +616,10 @@ def reconcile_work(
                 and _KIND_ORDER[spec.kind] >= existing_max_kind.get(slot, 0)
                 and now < spec.run_at
                 and not (
-                    spec.item in stale_schedule_items
+                    spec.item in stale_risk_items
                     and (
                         spec.kind == "FOLLOWUP"
-                        or (
-                            authoritative is not None
-                            and authoritative.segment_risk_at is not None
-                            and authoritative.segment_risk_at.get(spec.item) is None
-                        )
+                        or (has_auth_risk and auth_risk is None)
                     )
                 )
             ):
@@ -589,13 +681,74 @@ def _matches_stored_row(spec: WorkSpec, row: Mapping[str, Any]) -> bool:
     )
 
 
+def _reactivate_cancelled_task(
+    conn, repo, spec: WorkSpec, row: Mapping[str, Any]
+) -> dict[str, Any]:
+    """將尚未派送（無租約、無 attempt）且範圍與 request_hash 相符的 CANCELLED 列轉回 NEW。"""
+    from db.repository.errors import IdempotencyConflict, VersionConflict
+
+    details: Mapping[str, Any] = row
+    if "lease_fence_token" not in row and hasattr(repo, "get_execution_task"):
+        fetched = repo.get_execution_task(
+            conn, tenant_id=spec.tenant_id, task_id=row["id"]
+        )
+        if fetched is None or not _matches_stored_row(spec, fetched):
+            raise IdempotencyConflict(
+                f"business_key {spec.business_key!r} does not match stored task request_hash or scope"
+            )
+        details = fetched
+    if details["status"] != "CANCELLED":
+        return dict(details)
+    if (
+        details.get("lease_fence_token") is not None
+        or details.get("lease_holder") is not None
+        or details.get("lease_until") is not None
+    ):
+        raise IdempotencyConflict(
+            f"business_key {spec.business_key!r} was leased before cancellation and cannot be reactivated"
+        )
+    if (
+        hasattr(repo, "next_attempt_no")
+        and repo.next_attempt_no(conn, tenant_id=spec.tenant_id, task_id=details["id"])
+        > 1
+    ):
+        raise IdempotencyConflict(
+            f"business_key {spec.business_key!r} already has execution attempts and cannot be reactivated"
+        )
+    try:
+        return repo.update_task_status(
+            conn,
+            tenant_id=spec.tenant_id,
+            task_id=details["id"],
+            expected_revision=details["revision"],
+            new_status="NEW",
+            next_run_at=None,
+        )
+    except VersionConflict:
+        current = repo.get_execution_task_by_business_key(
+            conn,
+            tenant_id=spec.tenant_id,
+            operation=spec.operation,
+            business_key=spec.business_key,
+        )
+        if (
+            current is not None
+            and _matches_stored_row(spec, current)
+            and current["status"] != "CANCELLED"
+        ):
+            return current
+        raise
+
+
 def persist_work(conn, specs: Iterable[WorkSpec], *, repo=None) -> list[dict[str, Any]]:
     """以既有 create_execution_task 建立工作。需在 tenant_transaction 內呼叫。
 
-    同 key 同內容回傳既有列；並發競爭落敗者遇唯一約束時，回頭依
-    (tenant_id, operation, business_key) 查核勝者。僅當確實查得該列且
-    scope 與 request_hash 完全相符時才視為等冪重播；內容不同或查無對應列
-    皆必須拒絕，不可吞掉 UniqueViolation。
+    - 同 key 同內容且非 CANCELLED 者（含在途與 DONE/FAILED）直接回傳既有列，不改寫狀態。
+    - 並發競爭落敗者遇唯一約束時，回頭依 (tenant_id, operation, business_key) 查核勝者。
+      僅當確實查得該列且 scope 與 request_hash 完全相符時才視為等冪重播；內容不同或查無對應列
+      皆必須拒絕，不可吞掉 UniqueViolation。
+    - 若同 key 同內容的既有列處於 CANCELLED，僅在未曾取得租約（lease_* 皆為 NULL）且無
+      execution_attempt（next_attempt_no == 1）時，透過樂觀版本鎖安全轉回 NEW，保留原 task_id。
     """
     if repo is None:
         from db.repository import execution_repository as repo
@@ -606,24 +759,29 @@ def persist_work(conn, specs: Iterable[WorkSpec], *, repo=None) -> list[dict[str
     for spec in specs:
         try:
             with conn.transaction():  # savepoint：唯一衝突不污染外層交易
-                rows.append(
-                    repo.create_execution_task(
-                        conn,
-                        tenant_id=spec.tenant_id,
-                        task_id=spec.task_id,
-                        work_id=spec.work_id,
-                        kind="ACTION",
-                        operation=spec.operation,
-                        business_key=spec.business_key,
-                        request_hash=spec.request_hash,
-                        request_snapshot=spec.snapshot,
-                        postcondition_version=POSTCONDITION_VERSION,
-                        postcondition={
-                            "requires": "readback" if spec.kind == "CHECK" else "contact_logged"
-                        },
-                        deadline=spec.hold_until.isoformat(),
-                    )
+                row = repo.create_execution_task(
+                    conn,
+                    tenant_id=spec.tenant_id,
+                    task_id=spec.task_id,
+                    work_id=spec.work_id,
+                    kind="ACTION",
+                    operation=spec.operation,
+                    business_key=spec.business_key,
+                    request_hash=spec.request_hash,
+                    request_snapshot=spec.snapshot,
+                    postcondition_version=POSTCONDITION_VERSION,
+                    postcondition={
+                        "requires": "readback" if spec.kind == "CHECK" else "contact_logged"
+                    },
+                    deadline=spec.hold_until.isoformat(),
                 )
+                if not _matches_stored_row(spec, row):
+                    raise IdempotencyConflict(
+                        f"business_key {spec.business_key!r} already bound to a different request_hash"
+                    )
+                if row.get("status") == "CANCELLED":
+                    row = _reactivate_cancelled_task(conn, repo, spec, row)
+                rows.append(row)
         except psycopg.errors.UniqueViolation as exc:
             winner = repo.get_execution_task_by_business_key(
                 conn,
@@ -637,6 +795,8 @@ def persist_work(conn, specs: Iterable[WorkSpec], *, repo=None) -> list[dict[str
                 raise IdempotencyConflict(
                     f"business_key {spec.business_key!r} already bound to a different request_hash"
                 ) from exc
+            if winner.get("status") == "CANCELLED":
+                winner = _reactivate_cancelled_task(conn, repo, spec, winner)
             rows.append(winner)
     return rows
 
