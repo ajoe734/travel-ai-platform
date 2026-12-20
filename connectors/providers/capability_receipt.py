@@ -47,6 +47,7 @@ def issue_capability_receipt(progress, field, operation, connector, now) -> dict
             "tenant": _digest(scope["tenant_id"]),
             "store": _digest(scope["store_id"]),
             "source_account": _digest(item["account"]) if item["account"] else None,
+            "source_version": item.get("source_version"),
             "operation": item["operation"],
             "environment": item.get("environment"),
         },

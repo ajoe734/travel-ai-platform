@@ -49,6 +49,22 @@ def inspect_operation(progress, field, operation, connector, now):
         return result
     if (account.tenant_id, account.account_id) != (progress.scope.tenant_id, ref):
         raise PermissionError("帳號歸屬不符")
+    # Source.scope only identifies the onboarding snapshot and is constrained
+    # to progress.scope; it cannot prove this external account was connected
+    # for that store.  A connector must expose an independently verified
+    # account store binding.  Do not manufacture it from tenant/account:
+    # 0014 has no provider-account store field.  The legacy tenant-as-store
+    # shape has one explicit store identity, so there is no alternate store to
+    # infer or select in this offline compatibility path.
+    store_binding_gap = False
+    if progress.scope.merchant_id != progress.scope.tenant_id:
+        account_store_id = getattr(account, "store_id", None)
+        if not isinstance(account_store_id, str) or not account_store_id.strip():
+            gaps.append("MISSING_STORE_BINDING")
+            store_binding_gap = True
+        elif account_store_id != progress.scope.merchant_id:
+            gaps.append("WRONG_STORE_BINDING")
+            store_binding_gap = True
     descriptor = connector.describe_capability(operation)
     observation = CapabilityObservation.observe(descriptor)
     result.update(capability=asdict(observation), contract_version=account.contract_version,
@@ -69,7 +85,9 @@ def inspect_operation(progress, field, operation, connector, now):
         gaps.append("UNVERIFIED")
     else:
         result["verification"] = asdict(proof)
-    if gaps:
+    if store_binding_gap:
+        result["next_step"] = "VERIFY_STORE"
+    elif gaps:
         result["next_step"] = ("AUTHORIZE" if any(g.startswith(("AUTHORIZATION_", "CONSENT_"))
                                or g == "MISSING_AUTHORIZATION" for g in gaps) else "USE_DESIGNATED_SOURCE")
     return result

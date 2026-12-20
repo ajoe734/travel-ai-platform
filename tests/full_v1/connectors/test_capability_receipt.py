@@ -1,5 +1,5 @@
 """FV1-CAPABILITY-PROVIDERS-DEV: 離線逐帳號能力收據。"""
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 import pytest
@@ -28,7 +28,27 @@ def plan(store="store-a"):
 
 def receipt(progress, connector=None):
     return issue_capability_receipt(progress, "booking", "booking.create",
-                                    connector or PmsNightlyMock({}, account=ACCOUNT), NOW)
+                                    connector or StoreBoundPms(progress.scope.merchant_id), NOW)
+
+
+@dataclass(frozen=True)
+class StoreBoundAccount:
+    """合成的連接器帳號紀錄；store_id 代表帳號連接流程已核對的店點。"""
+    account: MockAccount
+    store_id: str | None
+
+    def __getattr__(self, name):
+        return getattr(self.account, name)
+
+
+class StoreBoundPms(PmsNightlyMock):
+    def __init__(self, store_id, account=ACCOUNT):
+        super().__init__({}, account=account)
+        self._bound_account = StoreBoundAccount(account, store_id)
+
+    @property
+    def account(self):
+        return self._bound_account
 
 
 def test_receipt_is_deidentified_and_offline_replayable():
@@ -37,6 +57,7 @@ def test_receipt_is_deidentified_and_offline_replayable():
 
     assert result["mode"] == "SIMULATION"
     assert result["contract_version"] == "v1"
+    assert result["binding"]["source_version"] == "v1"
     assert result["evidence"]["source"]
     assert result["gaps"] == []
     assert result["capability"] == {
@@ -46,14 +67,31 @@ def test_receipt_is_deidentified_and_offline_replayable():
     }
     assert "tenant-a" not in repr(result) and "store-a" not in repr(result) and "shared-pms" not in repr(result)
     assert replay_capability_receipt(result, progress, "booking", "booking.create",
-                                     PmsNightlyMock({}, account=ACCOUNT), NOW) == result
+                                     StoreBoundPms("store-a"), NOW) == result
 
 
 def test_same_account_cannot_replay_at_another_store():
     result = receipt(plan("store-a"))
     with pytest.raises(PermissionError, match="scope binding"):
         replay_capability_receipt(result, plan("store-b"), "booking", "booking.create",
-                                    PmsNightlyMock({}, account=ACCOUNT), NOW)
+                                    StoreBoundPms("store-a"), NOW)
+
+
+@pytest.mark.parametrize("store_binding, expected_gap", [
+    (None, "MISSING_STORE_BINDING"),
+    ("store-a", "WRONG_STORE_BINDING"),
+])
+def test_initial_inspection_requires_independent_store_binding_without_external_call(store_binding, expected_gap):
+    connector = StoreBoundPms(store_binding)
+    accepted = receipt(plan("store-a"), StoreBoundPms("store-a"))
+    item = receipt(plan("store-b"), connector)
+
+    assert item["gaps"] == [expected_gap]
+    assert item["next_step"] == "VERIFY_STORE"
+    assert item["evidence"] == accepted["evidence"]
+    assert evaluate({"gaps": item["gaps"], "mode": "SIMULATION", "environment": "sandbox"},
+                    {"version": 1}, None)["state"] == "BLOCKED"
+    assert connector._store._records == {}
 
 
 @pytest.mark.parametrize("change, expected_gap, next_step", [
@@ -63,7 +101,7 @@ def test_same_account_cannot_replay_at_another_store():
     (dict(health=OperationalAvailability.DEGRADED), "DEGRADED", "USE_DESIGNATED_SOURCE"),
 ])
 def test_each_capability_gate_rejects_without_an_external_call(change, expected_gap, next_step):
-    connector = PmsNightlyMock({}, account=ACCOUNT)
+    connector = StoreBoundPms("store-a")
     connector.configure("booking.create", **change)
     result = receipt(plan(), connector)
     assert expected_gap in result["gaps"]
@@ -76,7 +114,7 @@ def test_each_capability_gate_rejects_without_an_external_call(change, expected_
 def test_operation_or_evidence_change_invalidates_replay_without_external_call():
     progress = plan()
     result = receipt(progress)
-    connector = PmsNightlyMock({}, account=ACCOUNT)
+    connector = StoreBoundPms("store-a")
     connector.configure("booking.create", consent=MerchantConsentState.WITHDRAWN)
     with pytest.raises(ValueError, match="no longer current"):
         replay_capability_receipt(result, progress, "booking", "booking.create", connector, NOW)
@@ -84,17 +122,28 @@ def test_operation_or_evidence_change_invalidates_replay_without_external_call()
     altered = replace(ACCOUNT, checked_at="2026-01-01T00:00:01Z")
     with pytest.raises(ValueError, match="no longer current"):
         replay_capability_receipt(result, progress, "booking", "booking.create",
-                                    PmsNightlyMock({}, account=altered), NOW)
+                                    StoreBoundPms("store-a", altered), NOW)
 
 
 def test_environment_and_operation_cannot_reuse_a_receipt():
     result = receipt(plan())
     with pytest.raises(PermissionError, match="scope binding"):
         replay_capability_receipt(result, plan(), "booking", "booking.create",
-                                    PmsNightlyMock({}, account=replace(ACCOUNT, environment="test")), NOW)
+                                    StoreBoundPms("store-a", replace(ACCOUNT, environment="test")), NOW)
     with pytest.raises(PermissionError, match="scope binding"):
         replay_capability_receipt(result, plan(), "booking", "booking.lookup",
-                                    PmsNightlyMock({}, account=ACCOUNT), NOW)
+                                    StoreBoundPms("store-a"), NOW)
+
+
+def test_source_version_change_invalidates_replay_without_external_call():
+    progress = plan()
+    result = receipt(progress)
+    changed_source = replace(progress, sources=(replace(progress.sources[0], version="v2"),))
+    connector = StoreBoundPms("store-a")
+
+    with pytest.raises(PermissionError, match="scope binding"):
+        replay_capability_receipt(result, changed_source, "booking", "booking.create", connector, NOW)
+    assert connector._store._records == {}
 
 
 def test_simulation_result_cannot_enable_production():
