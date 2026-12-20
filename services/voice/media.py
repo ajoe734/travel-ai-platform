@@ -28,6 +28,12 @@ def policy_for(lookup: PolicyLookup | None, tenant_id: str, case_id: str) -> Med
 
 
 TEXT = {
+    "LINK_CREATED": "已建立安全付款連結交接，付款結果須另行核對。",
+    "NOT_REQUESTED": "未要求錄音。",
+    "NOTICE_GIVEN": "已告知錄音政策，尚未開始錄音。",
+    "DECLINED": "已拒絕錄音。",
+    "RECORDING": "已啟動錄音。",
+    "REDACTED": "錄音已遮蔽。",
     "PARTIAL": "正在聆聽，尚未確認。",
     "FINAL": "已辨識語音，請核對內容。",
     "CONFIRMED": "已覆誦關鍵條件，仍須核對同意。",

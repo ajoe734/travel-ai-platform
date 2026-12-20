@@ -68,6 +68,7 @@ class VoiceService:
         events = voice_repository.media_events(
             conn, tenant_id=tenant_id, case_id=session["case_id"], session_id=session_id,
         )
+        events.append(dict(kind="recording", id=session["id"], status=session["recording_status"]))
         events.append(dict(kind="session", id=session["id"], status=session["status"]))
         return [dict(event, text=TEXT[event["status"]]) for event in events]
 
@@ -385,6 +386,7 @@ class VoiceService:
     def create_payment_link_handoff(self, conn: Any, *, tenant_id: str, session_id: str, payment_link_ref: str, order_id: str | None = None) -> str:
         if not payment_link_is_safe(payment_link_ref):
             raise UnsafePaymentHandoff("voice flow may hand off a payment link, never card data")
+        self._check_live_session(conn, tenant_id, session_id)
         handoff_id = _id()
         if not voice_repository.create_payment_handoff_from_active(
             conn, tenant_id=tenant_id, handoff_id=handoff_id, session_id=session_id,

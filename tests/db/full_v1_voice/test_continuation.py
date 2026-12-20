@@ -41,13 +41,18 @@ def test_independent_media(conn, tenant_a, case_factory, retain):
         turn = voice_repository.latest_turn(conn, **scope)
         assert turn["transcript_ref"] == ("private://answer" if retain else None)
         pid = voice.create_playback(conn, **scope, demand_revision=1)
+        voice.create_payment_link_handoff(conn, **scope, payment_link_ref="payment-link://checkout/demo")
         with pytest.raises(VoiceStateConflict):
             voice.receive_asynchronous_media(conn, **media)
         policy = MediaPolicy(audio_message=True)
         assert voice.receive_asynchronous_media(conn, **media)
         assert not voice.receive_asynchronous_media(conn, **media)
         events = voice.media_events(conn, **scope)
-        assert {e["kind"] for e in events} == {"session", "recognition", "playback", "audio_message"}
+        assert {e["kind"] for e in events} == {
+            "session", "recognition", "playback", "audio_message", "recording", "payment_handoff",
+        }
+        assert "checkout" not in repr(events)
+        assert any(e["status"] == "NOT_REQUESTED" for e in events)
         assert all(e["text"] for e in events) and "private://" not in repr(events)
         with pytest.raises(VoiceStateConflict):
             voice.create_session(conn, **dict(params, provider_session_ref=str(uuid4())))

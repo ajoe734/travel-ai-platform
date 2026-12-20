@@ -475,11 +475,14 @@ def media_events(conn: psycopg.Connection, *, tenant_id: str, case_id: str,
              SELECT 'transfer', id, status, NULL, created_at
                FROM voice_transfer WHERE tenant_id=%s AND session_id=%s
              UNION ALL
+             SELECT 'payment_handoff', id, 'LINK_CREATED', NULL, created_at
+               FROM voice_payment_handoff WHERE tenant_id=%s AND session_id=%s
+             UNION ALL
              SELECT 'audio_message', id, status, NULL, created_at
                FROM asynchronous_media_intake
               WHERE tenant_id=%s AND case_id=%s AND media_kind='AUDIO_MESSAGE'
            ) AS media ORDER BY created_at, id""",
-        (tenant_id, session_id) * 3 + (tenant_id, case_id),
+        (tenant_id, session_id) * 4 + (tenant_id, case_id),
     ).fetchall()
     return [row_as_dict(("kind", "id", "status", "demand_revision"), row) for row in rows]
 
