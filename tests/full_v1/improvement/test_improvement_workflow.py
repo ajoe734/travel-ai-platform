@@ -472,6 +472,62 @@ def test_payment_reconciliation_precedes_window_and_profit_coverage_is_per_order
         130, 2)
 
 
+def test_early_pms_aggregate_uses_later_payment_snapshot_only_for_reconciliation():
+    """A narrow payment day cannot count an early aggregate before its slices."""
+    aggregate = Order(id="pms-o", at="2026-01-01T10:00:00Z", currency="TWD",
+                      currency_scale_ref="twd-v1", revenue=100, refund=0, costs={},
+                      verified_order_id="o")
+    p1 = Order(id="p1", at="2026-01-02T10:00:00Z", currency="TWD",
+               currency_scale_ref="twd-v1", revenue=40, refund=0, costs={},
+               verified_order_id="o", allocation_id="p1")
+    p2 = Order(id="p2", at="2026-01-03T10:00:00Z", currency="TWD",
+               currency_scale_ref="twd-v1", revenue=60, refund=0, costs={},
+               verified_order_id="o", allocation_id="p2")
+    independent = Order(id="independent", at="2026-01-03T11:00:00Z", currency="TWD",
+                        currency_scale_ref="twd-v1", revenue=30, refund=0, costs={},
+                        verified_order_id="independent", allocation_id="p3")
+    platform = Source("t", "t", "platform", "v1", "2026-01-04T00:00:00Z", "UTC", "order",
+                      rows=(p1, p2), date_basis="payment")
+    pms = replace(platform, ref="pms", rows=(aggregate,))
+
+    def revenue(sources, boundaries):
+        return [next(item for item in period if item["metric_key"] == "refund_adjusted_revenue")
+                for period in calculate_periods(
+                    sources, tenant_id="t", store_id="t", case_id="c", boundaries=boundaries,
+                    minimum_sample=1,
+                )]
+
+    for sources in ((platform, pms), (pms, platform)):
+        # Separate daily requests must agree with the same days in one broad
+        # request.  The later payment records identify the PMS row as a
+        # replica, but are not themselves included in the earlier day.
+        daily = [revenue(sources, (date(2026, 1, day), date(2026, 1, day + 1)))[0]
+                 for day in (1, 2, 3)]
+        broad = revenue(sources, (date(2026, 1, 1), date(2026, 1, 2),
+                                  date(2026, 1, 3), date(2026, 1, 4)))
+        assert [(item["numerator"]["value"], item["denominator"]["value"],
+                 item["coverage"]["complete"]) for item in daily] == [
+                     (None, 0, True), (40, 1, True), (60, 1, True)]
+        assert [(item["numerator"]["value"], item["denominator"]["value"],
+                 item["coverage"]["complete"]) for item in broad] == [
+                     (None, 0, True), (40, 1, True), (60, 1, True)]
+
+    # A genuine, unrelated order in the later window remains measurable and
+    # does not make the early PMS aggregate reappear.
+    with_independent = replace(platform, rows=(*platform.rows, independent))
+    for sources in ((with_independent, pms), (pms, with_independent)):
+        daily = [revenue(sources, (date(2026, 1, day), date(2026, 1, day + 1)))[0]
+                 for day in (1, 2, 3)]
+        broad = revenue(sources, (date(2026, 1, 1), date(2026, 1, 2),
+                                  date(2026, 1, 3), date(2026, 1, 4)))
+        assert [(item["numerator"]["value"], item["denominator"]["value"],
+                 item["coverage"]["complete"]) for item in daily] == [
+                     (None, 0, True), (40, 1, True), (90, 2, True)]
+        assert [(item["numerator"]["value"], item["denominator"]["value"],
+                 item["coverage"]["complete"]) for item in broad] == [
+                     (None, 0, True), (40, 1, True), (90, 2, True)]
+
+
 def test_refund_and_snapshot_gaps_survive_dedupe_in_both_source_orders():
     """Replica reconciliation never turns refund/snapshot uncertainty into completeness."""
     p1 = Order(id="p1", at="2026-01-01T10:00:00Z", currency="TWD",

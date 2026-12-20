@@ -144,9 +144,19 @@ def _validate(row):
         raise ValueError("invalid case resolution")
 
 
-def _unique_rows(sources, start=None, end=None):
+def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=()):
+    """Deduplicate rows in a measurement interval and needed payment context.
+
+    A whole-order row inside the interval can only be identified as a replica
+    when its formally allocated payments happen later.  Those allocations are
+    snapshot evidence, rather than measurements for the current interval: use
+    them for reconciliation, then let the caller apply the interval again.
+    Other out-of-interval rows remain isolated so a later unrelated snapshot
+    cannot change an earlier measurement or introduce an irrelevant conflict.
+    """
     unique = {}
     local_ids = {}
+    reconciliation_order_ids = frozenset(reconciliation_order_ids)
     for source in sources:
         if source.status in ("failed", "disconnected"):
             continue  # 不重用失敗來源的舊快照
@@ -156,8 +166,18 @@ def _unique_rows(sources, start=None, end=None):
             instant = parse_timestamp(row.at)
             if start is not None and end is None:
                 raise ValueError("expected an upper period bound")
-            if ((start is not None and instant < start)
-                    or (end is not None and instant >= end)):
+            in_interval = not ((start is not None and instant < start)
+                              or (end is not None and instant >= end))
+            # Only formally allocated payments are safe reconciliation
+            # context.  An out-of-window aggregate has no place in the
+            # period's measurements and must not be allowed to conflict with
+            # an otherwise unrelated snapshot.
+            reconciliation_context = (
+                isinstance(row, Order)
+                and row.allocation_id is not None
+                and row.verified_order_id in reconciliation_order_ids
+            )
+            if not in_interval and not reconciliation_context:
                 continue
             _validate(row)
             key = (row.id,)
@@ -460,11 +480,24 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
         date_basis = next(iter(explicit_date_bases), kind)
         cutoffs = by_zone[zone]
         if kind == "order":
-            # Reconcile the complete source snapshots before applying the
-            # requested observation window.  Otherwise an aggregate PMS
-            # replica can look like an independent order when its formal
-            # payment allocations happen to fall outside a narrow query.
-            orders = _unique_rows(group, end=cutoffs[-1])
+            # Identify a whole-order row in the requested measurement range
+            # before measuring it.  Its allocation rows can live after the
+            # range, but are still evidence in this same effective snapshot;
+            # retain only those allocations as reconciliation context.  The
+            # later interval filter means no future payment is measured.
+            lower, upper = cutoffs[0], cutoffs[-1]
+            aggregate_order_ids = {
+                row.verified_order_id
+                for source in group
+                if source.status not in ("failed", "disconnected")
+                for row in source.rows
+                if isinstance(row, Order)
+                and row.verified_order_id is not None
+                and row.allocation_id is None
+                and lower <= parse_timestamp(row.at) < upper
+            }
+            orders = _unique_rows(group, lower, upper,
+                                  reconciliation_order_ids=aggregate_order_ids)
         for results, lower, upper in zip(periods, cutoffs, cutoffs[1:]):
             if kind == "order":
                 rows = [o for o in orders if lower <= parse_timestamp(o.at) < upper]
