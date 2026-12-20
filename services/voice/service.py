@@ -10,12 +10,14 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from db.repository import case_repository, fulfillment_repository, voice_repository
+from db.repository import case_repository, fulfillment_repository, outbox_inbox_repository, voice_repository
+from db.repository.voice_repository import playback_allowed
 
 from .consent import Verifier, consent_evidence
 from .errors import (PaymentHandoffOwnershipRejected, ResumeChallengeRejected,
                      TransferDestinationRejected, UnsafePaymentHandoff,
                      VoiceSessionNotFound, VoiceStateConflict)
+from .query_progress import apply_progress
 from .transfer_followup import GrantLookup, retain_followup
 from .validation import confirmed_fields_are_valid, payment_link_is_safe
 
@@ -25,12 +27,14 @@ def _id() -> str:
 
 
 class VoiceService:
-    def __init__(self, *, transfer_destinations: set[str] | None = None,
+    def __init__(self, *, clock: Callable[[], datetime] | None = None,
+                 transfer_destinations: set[str] | None = None,
                  on_duty: Callable[[str, str], bool] | None = None,
                  contact_grant_lookup: GrantLookup | None = None,
                  consent_verifier: Verifier | None = None, minimum_confidence: float = 1.0) -> None:
         if type(minimum_confidence) not in (int, float) or not 0 < minimum_confidence <= 1:
             raise ValueError("invalid confidence threshold")
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._on_duty = on_duty
         self._contact_grant_lookup = contact_grant_lookup
         self._verifier = consent_verifier
@@ -43,19 +47,23 @@ class VoiceService:
         case = case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id)
         if not case:
             raise VoiceSessionNotFound("case not found")
-        return voice_repository.create_session(conn, tenant_id=tenant_id, session_id=_id(), case_id=case_id, transport=transport, provider_session_ref=provider_session_ref, recording_policy=recording_policy, recording_status="NOTICE_GIVEN" if recording_notice_given else "NOT_REQUESTED", case_owner_revision=case["owner_revision"])
+        return voice_repository.create_session(conn, tenant_id=tenant_id, session_id=_id(), case_id=case_id, transport=transport, provider_session_ref=provider_session_ref, recording_policy=recording_policy, recording_status="NOTICE_GIVEN" if recording_notice_given is True else "NOT_REQUESTED", case_owner_revision=case["owner_revision"])
 
     def start_session(self, conn: Any, *, tenant_id: str, session_id: str) -> dict[str, Any]:
         try:
-            return voice_repository.set_session_status(conn, tenant_id=tenant_id, session_id=session_id, status="ACTIVE")
+            return voice_repository.apply_session_command(conn, tenant_id=tenant_id, session_id=session_id, command="start")
         except LookupError as exc:
             raise VoiceSessionNotFound(str(exc)) from exc
         except RuntimeError as exc:
             raise VoiceStateConflict(str(exc)) from exc
 
     def set_recording_status(self, conn: Any, *, tenant_id: str, session_id: str, status: str) -> None:
-        try: voice_repository.set_recording_status(conn, tenant_id=tenant_id, session_id=session_id, status=status)
-        except RuntimeError as exc: raise VoiceStateConflict(str(exc)) from exc
+        try:
+            voice_repository.set_recording_status(conn, tenant_id=tenant_id, session_id=session_id, status=status)
+        except LookupError as exc:
+            raise VoiceSessionNotFound(str(exc)) from exc
+        except RuntimeError as exc:
+            raise VoiceStateConflict(str(exc)) from exc
 
     def record_turn(self, conn: Any, *, tenant_id: str, session_id: str, status: str,
                     expected_demand_revision: int, expected_owner_revision: int,
@@ -116,15 +124,23 @@ class VoiceService:
         evidence = self._verify(conn, session, case, turn, current_quote_id)
         return evidence if evidence == stored else None
 
-    def interrupt_for_correction(self, conn: Any, *, tenant_id: str, session_id: str) -> int:
+    def interrupt_for_correction(self, conn: Any, *, tenant_id: str, session_id: str,
+                                 expected_demand_revision: int) -> int:
+        """只中斷事件所屬的需求版本，重送時不得改用最新版本。"""
+        if type(expected_demand_revision) is not int:
+            raise VoiceStateConflict("invalid voice revision")
         locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
         if not locked:
             raise VoiceSessionNotFound("voice session not found")
         session, case = locked
         if session["status"] != "ACTIVE" or session["case_owner_revision"] != case["owner_revision"]:
             raise VoiceStateConflict("only an ACTIVE session with current ownership may interrupt")
-        prior, next_revision = case_repository.revise_demand_with_prior(conn, tenant_id=tenant_id, case_id=session["case_id"])
-        voice_repository.interrupt_for_new_demand(conn, tenant_id=tenant_id, session_id=session_id, prior_demand_revision=prior)
+        if case["demand_revision"] != expected_demand_revision:
+            raise VoiceStateConflict("stale demand revision")
+        prior, next_revision = case_repository.revise_demand_with_prior(conn, tenant_id=tenant_id, case_id=case["id"])
+        voice_repository.interrupt_for_new_demand(
+            conn, tenant_id=tenant_id, case_id=case["id"], prior_demand_revision=prior,
+        )
         return next_revision
 
     def issue_resume_challenge(self, conn: Any, *, tenant_id: str, session_id: str, proof: str, expires_at: str) -> str:
@@ -135,32 +151,35 @@ class VoiceService:
         if session["status"] != "DISCONNECTED" or not voice_repository.resume_challenge_can_issue(conn, tenant_id=tenant_id, session_id=session_id):
             raise ResumeChallengeRejected("resume challenge requires disconnected, unlocked session")
         challenge_id = _id()
-        voice_repository.create_resume_challenge(conn, tenant_id=tenant_id, challenge_id=challenge_id, session_id=session_id, proof=proof, expires_at=expires_at)
+        try:
+            voice_repository.create_resume_challenge(
+                conn, tenant_id=tenant_id, challenge_id=challenge_id,
+                session_id=session_id, proof=proof, expires_at=expires_at,
+            )
+        except voice_repository.InvalidResumeProof as exc:
+            raise ResumeChallengeRejected("invalid resume proof") from exc
         return challenge_id
 
     def resume_session(self, conn: Any, *, tenant_id: str, session_id: str, challenge_id: str, proof: str) -> dict[str, Any] | None:
-        locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
-        if not locked:
-            raise VoiceSessionNotFound("voice session not found")
-        session, _case = locked
-        if session["status"] != "DISCONNECTED":
-            return None
-        # Rejection returns a durable result instead of raising from the
-        # command transaction, so failed_attempts/locked_at are committed.
-        if not voice_repository.consume_resume_challenge(conn, tenant_id=tenant_id, challenge_id=challenge_id, session_id=session_id, proof=proof):
-            return None
+        """成功續接時取消原會話未起播音訊。TRANSFERRING 沿用原轉接查核。"""
         try:
-            return voice_repository.set_session_status(conn, tenant_id=tenant_id, session_id=session_id, status="ACTIVE")
+            with conn.transaction():
+                return voice_repository.resume_with_challenge(
+                    conn, tenant_id=tenant_id, session_id=session_id,
+                    challenge_id=challenge_id, proof=proof,
+                )
+        except LookupError as exc:
+            raise VoiceSessionNotFound(str(exc)) from exc
         except RuntimeError as exc:
             raise VoiceStateConflict(str(exc)) from exc
 
     def disconnect_session(self, conn: Any, *, tenant_id: str, session_id: str) -> dict[str, Any]:
-        try: return voice_repository.set_session_status(conn, tenant_id=tenant_id, session_id=session_id, status="DISCONNECTED")
+        try: return voice_repository.apply_session_command(conn, tenant_id=tenant_id, session_id=session_id, command="disconnect")
         except LookupError as exc: raise VoiceSessionNotFound(str(exc)) from exc
         except RuntimeError as exc: raise VoiceStateConflict(str(exc)) from exc
 
     def close_session(self, conn: Any, *, tenant_id: str, session_id: str) -> dict[str, Any]:
-        try: return voice_repository.set_session_status(conn, tenant_id=tenant_id, session_id=session_id, status="CLOSED")
+        try: return voice_repository.apply_session_command(conn, tenant_id=tenant_id, session_id=session_id, command="close")
         except LookupError as exc: raise VoiceSessionNotFound(str(exc)) from exc
         except RuntimeError as exc: raise VoiceStateConflict(str(exc)) from exc
 
@@ -191,15 +210,36 @@ class VoiceService:
             outcome = voice_repository.set_transfer_status(conn, tenant_id=tenant_id, transfer_id=transfer_id, status=status, provider_result_ref=provider_result_ref)
         except RuntimeError as exc:
             raise VoiceStateConflict(str(exc)) from exc
-        if status == "FAILED" and outcome["changed"]:
+        result = {"status": outcome["status"], "provider_result_ref": outcome["provider_result_ref"]}
+        if not outcome["changed"]:
+            return result
+        if status == "FAILED":
             retain_followup(
                 conn, tenant_id=tenant_id, case_id=outcome["case_id"], session_id=outcome["session_id"],
-                transfer_id=transfer_id, reason=reason, provider_result_ref=provider_result_ref,
+                transfer_id=transfer_id, reason=reason, provider_result_ref=outcome["provider_result_ref"],
                 lookup=self._contact_grant_lookup,
             )
-        elif status == "CONNECTED" and outcome["changed"]:
-            case_repository.take_over_ownership(conn, tenant_id=tenant_id, case_id=outcome["case_id"], new_owner={"actor_kind": "HUMAN_MERCHANT", "actor_id": "transfer:" + transfer_id})
-        return {"status": outcome["status"], "provider_result_ref": outcome["provider_result_ref"]}
+        elif status == "CONNECTED":
+            # 保留鎖內判定，後續人工接手不能改寫這次接通的權屬證據。
+            transferred = outcome["can_transfer_case"]
+            if transferred:
+                case_repository.take_over_ownership(
+                    conn, tenant_id=tenant_id, case_id=outcome["case_id"],
+                    new_owner={"actor_kind": "HUMAN_MERCHANT", "actor_id": "transfer:" + transfer_id},
+                )
+            outbox_inbox_repository.append_outbox_event(
+                conn, tenant_id=tenant_id, event_id=_id(), aggregate_type="VoiceTransfer",
+                aggregate_id=transfer_id, sequence=1, event_type="VoiceTransferConnected",
+                schema_version="1", correlation_id=outcome["session_id"],
+                occurred_at=self._clock().isoformat(),
+                payload={
+                    "case_id": outcome["case_id"], "session_id": outcome["session_id"],
+                    "case_owner_revision": outcome["case_owner_revision"],
+                    "owner_revision": outcome["owner_revision"],
+                    "ownership": "TRANSFERRED" if transferred else "SKIPPED_OWNER_CHANGED",
+                },
+            )
+        return result
 
     def receive_asynchronous_media(self, conn: Any, *, tenant_id: str, case_id: str, producer_ref: str, source_event_id: str, media_kind: str, asset_ref: str) -> bool:
         if media_kind not in {"AUDIO_MESSAGE", "IMAGE", "VIDEO", "DOCUMENT"}:
@@ -212,12 +252,52 @@ class VoiceService:
         except RuntimeError as exc:
             raise VoiceStateConflict(str(exc)) from exc
 
+    def _lock_playback(self, conn: Any, tenant_id: str, session_id: str, revision: int,
+                       *, completing: bool = False) -> bool:
+        locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
+        if not locked:
+            raise VoiceSessionNotFound("voice session not found")
+        session, case = locked
+        return playback_allowed(
+            session, case, revision, ai_owned=voice_repository.ai_owns_case(case), completing=completing,
+        )
+
+    def _enqueue_locked(self, conn: Any, tenant_id: str, session_id: str, revision: int) -> str:
+        playback_id = _id()
+        voice_repository.create_playback(conn, tenant_id=tenant_id, playback_id=playback_id,
+                                         session_id=session_id, demand_revision=revision)
+        return playback_id
+
     def create_playback(self, conn: Any, *, tenant_id: str, session_id: str, demand_revision: int) -> str:
-        playback_id = _id(); voice_repository.create_playback(conn, tenant_id=tenant_id, playback_id=playback_id, session_id=session_id, demand_revision=demand_revision); return playback_id
+        if not self._lock_playback(conn, tenant_id, session_id, demand_revision):
+            raise VoiceStateConflict("stale demand/owner revision or inactive voice session")
+        return self._enqueue_locked(conn, tenant_id, session_id, demand_revision)
+
+    def query_progress(self, conn: Any, *, tenant_id: str, session_id: str, demand_revision: int,
+                       query_id: str, event: str, audio_available: bool = True) -> dict[str, Any] | None:
+        """只有首次到期的等待事件回傳即時提示，舊事件靜默丟棄。"""
+        if not self._lock_playback(conn, tenant_id, session_id, demand_revision,
+                                   completing=event == "COMPLETED"):
+            return None
+        resumes = voice_repository.resume_count(
+            conn, tenant_id=tenant_id, session_id=session_id,
+        ) if event in {"STARTED", "WAITING"} else None
+        return apply_progress(
+            conn, tenant_id=tenant_id, session_id=session_id, demand_revision=demand_revision,
+            query_id=query_id, event=event, now=self._clock(), audio_available=audio_available,
+            resume_count=resumes, enqueue=lambda: self._enqueue_locked(conn, tenant_id, session_id, demand_revision),
+        )
 
     def set_playback_status(self, conn: Any, *, tenant_id: str, playback_id: str, status: str) -> None:
-        try: voice_repository.set_playback_status(conn, tenant_id=tenant_id, playback_id=playback_id, status=status)
-        except RuntimeError as exc: raise VoiceStateConflict(str(exc)) from exc
+        try:
+            if status == "PLAYING":
+                voice_repository.start_playback(conn, tenant_id=tenant_id, playback_id=playback_id)
+            else:
+                voice_repository.set_playback_status(
+                    conn, tenant_id=tenant_id, playback_id=playback_id, status=status,
+                )
+        except RuntimeError as exc:
+            raise VoiceStateConflict(str(exc)) from exc
 
     def create_payment_link_handoff(self, conn: Any, *, tenant_id: str, session_id: str, payment_link_ref: str, order_id: str | None = None) -> str:
         if not payment_link_is_safe(payment_link_ref):

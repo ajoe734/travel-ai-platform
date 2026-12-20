@@ -27,6 +27,7 @@ from db.repository import db as repo_db
 from db.repository import approval_repository, execution_repository, work_repository
 from services.fulfillment.errors import TaskAlreadyDispatchedError, TaskNotFoundError, WorkPhaseMismatchError
 from services.fulfillment.service import FulfillmentService
+from scripts.full_v1_recovery import SyntheticBookingAuthority, synthetic_booking_expiry
 
 SESSION_ID = "fulfillment-test-session"
 SESSION_CAPACITY = 10
@@ -45,7 +46,7 @@ def fulfillment(connector, app_database_url):
     )
 
 
-def _accept_and_approve(fulfillment, conn, tenant_id, case_id, *, party_size=2, session_id=SESSION_ID, now="2026-12-01T00:00:00+00:00"):
+def _accept_and_approve(fulfillment, conn, tenant_id, case_id, *, party_size=2, session_id=SESSION_ID, expected_owner_revision=0, now="2026-12-01T00:00:00+00:00"):
     # 語音回歸也以此 helper 建立合成來源，傳入的是包住無帳號 fixture 的 Mock。
     if not fulfillment.catalog.products:
         fulfillment._connector.account = account(tenant_id)
@@ -54,13 +55,16 @@ def _accept_and_approve(fulfillment, conn, tenant_id, case_id, *, party_size=2, 
         accepted = fulfillment.accept_order(
             conn, tenant_id=tenant_id, case_id=case_id, product_id=session_id, party_size=party_size,
             principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
-            decision_expires_at="2026-12-01T01:00:00+00:00", now=now,
+            decision_expires_at=synthetic_booking_expiry(fulfillment.catalog), now=now,
+            expected_owner_revision=expected_owner_revision,
         )
     with repo_db.tenant_transaction(conn, tenant_id):
+        authority = SyntheticBookingAuthority(conn, tenant_id, accepted, "confirmation-flow-probe")
+        fulfillment._authority_factory = lambda conn, tenant: authority
         approved = fulfillment.approve_consent(
             conn, tenant_id=tenant_id, work_id=accepted["work"]["id"], decision_id=accepted["decision_id"],
             expected_revision=accepted["decision_revision"], selected_option_id="approve",
-            approved_by={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
+            approved_by=accepted["work"]["principal"],
             verified_actor_ref="confirmation-flow-probe", scope_manifest=[
                 {"item_id": "booking", "operation": "booking.create"}
             ],
@@ -112,7 +116,7 @@ def test_declining_the_quote_cancels_the_work_without_creating_a_task(fulfillmen
         declined = fulfillment.approve_consent(
             conn, tenant_id=tenant_a, work_id=accepted["work"]["id"], decision_id=accepted["decision_id"],
             expected_revision=accepted["decision_revision"], selected_option_id="decline",
-            approved_by={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
+            approved_by=accepted["work"]["principal"],
             verified_actor_ref="confirmation-flow-probe", scope_manifest=[],
             approved_at="2026-12-01T00:05:00+00:00", now="2026-12-01T00:05:00+00:00",
         )
@@ -135,6 +139,8 @@ def test_restart_continuation_reconciles_an_unknown_task_via_lookup_not_a_new_cr
     assert timed_out["outcome"] == "UNKNOWN"
     assert timed_out["task"]["status"] == "UNKNOWN"
     assert timed_out["work"]["status"] == "WAITING_EXTERNAL"
+    use_id = approved["task"]["authorization_use_id"]
+    assert use_id and timed_out["task"]["authorization_use_id"] == use_id
 
     # "Restart": a brand-new connection/service, carrying no in-process
     # state from the dispatch above, continues purely from what is durable.
@@ -154,6 +160,13 @@ def test_restart_continuation_reconciles_an_unknown_task_via_lookup_not_a_new_cr
 
     assert reconciled["outcome"] == "SUCCEEDED"
     assert reconciled["work"]["status"] == "COMPLETED"
+    assert reconciled["task"]["authorization_use_id"] == use_id
+    with repo_db.tenant_transaction(conn, tenant_a):
+        attempts = conn.execute("""
+            SELECT attempt_kind FROM execution_attempt
+             WHERE tenant_id=%s AND task_id=%s ORDER BY attempt_no
+        """, (tenant_a, task_id)).fetchall()
+        assert attempts == [("DISPATCH",), ("RECONCILE",)]
     # Only one booking was ever created for this business_key: the mock's
     # own ledger has created_count == 1 (see connectors/idempotency.py), and
     # lookup_booking (a declared READ capability) is what found it, not a
@@ -274,7 +287,7 @@ def test_cancel_vs_dispatch_race_has_exactly_one_deterministic_winner(
         connection = repo_db.connect(app_database_url)
         try:
             service = FulfillmentService(
-                connector, catalog=fulfillment.catalog,
+                connector, catalog=fulfillment.catalog, authority_factory=fulfillment._authority_factory,
                 worker_connection_factory=lambda: repo_db.connect(app_database_url),
             )
             barrier.wait()
@@ -291,7 +304,7 @@ def test_cancel_vs_dispatch_race_has_exactly_one_deterministic_winner(
         connection = repo_db.connect(app_database_url)
         try:
             service = FulfillmentService(
-                connector, catalog=fulfillment.catalog,
+                connector, catalog=fulfillment.catalog, authority_factory=fulfillment._authority_factory,
                 worker_connection_factory=lambda: repo_db.connect(app_database_url),
             )
             barrier.wait()
@@ -521,12 +534,13 @@ def test_expired_revoked_and_cross_tenant_commands_cannot_authorize_dispatch(ful
     with pytest.raises(TaskNotFoundError):
         with repo_db.tenant_transaction(conn, tenant_b):
             fulfillment.dispatch_booking(conn, tenant_id=tenant_b, task_id=approved["task"]["id"], holder="cross", now="2026-12-01T00:11:00+00:00")
-    with repo_db.tenant_transaction(conn, tenant_b):
-        cross_webhook = fulfillment.process_booking_webhook(
-            conn, tenant_id=tenant_b, task_id=approved["task"]["id"], event_id=str(uuid.uuid4()), source_event_id="cross-tenant-event",
-            producer="experience-mock", outcome="REJECTED", external_ref="irrelevant", now="2026-12-01T00:11:00+00:00",
-        )
-    assert cross_webhook["applied"] is False
+    with pytest.raises(WorkPhaseMismatchError, match="connector account mismatch"):
+        with repo_db.tenant_transaction(conn, tenant_b):
+            fulfillment.process_booking_webhook(
+                conn, tenant_id=tenant_b, task_id=approved["task"]["id"], event_id=str(uuid.uuid4()),
+                source_event_id="cross-tenant-event", producer="experience-mock", outcome="REJECTED",
+                external_ref="irrelevant", now="2026-12-01T00:11:00+00:00",
+            )
 
     expired_case = case_factory(tenant_a)
     with repo_db.tenant_transaction(conn, tenant_a):

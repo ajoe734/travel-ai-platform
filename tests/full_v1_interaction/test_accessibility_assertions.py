@@ -13,7 +13,7 @@ def keyboard(removed):
         return event("focus", target=target, inside=inside, visible=True)
 
     return [
-        event("open", trigger="待決定", fallback="待辦標題", entry="決策標題", via="keyboard"),
+        event("open", trigger="待決定", fallback="待辦標題", entry="決策標題", draft="草稿", via="keyboard"),
         focus("決策標題", True),
         *([event("removed", target="待決定"), focus("決策標題", True)] if removed else []),
         event("close", via="keyboard", trigger_present=not removed),
@@ -55,7 +55,7 @@ def mobile():
 
     def cleared(shop, grant):
         return dict(kind="view", device="mobile", shop=shop, grant=grant, source_shop=None,
-                    applied=None, work=None, version=None, reason=None, evidence=None, options=[])
+                    applied=None, work=None, version=None, reason=None, evidence=None, options=[], controls=[])
 
     return [
         dict(kind="open", **scope, request="a1", device="mobile"),
@@ -63,7 +63,12 @@ def mobile():
         dict(kind="view", **scope, applied="a1", device="mobile", source_shop="海行",
              reason="交通調價超出原同意範圍，需重新確認本案價格",
              evidence="交通供應商調價，整案由 18,600 元變為 18,900 元，增加 300 元",
-             options=["保留原案", "改用新價並重新詢問旅客", "退回補充"]),
+             options=["保留原案", "改用新價並重新詢問旅客", "退回補充"],
+                 controls=[
+                     dict(id="keep_original", label="保留原案", visible=True, operable=True),
+                     dict(id="requote_traveler", label="改用新價並重新詢問旅客", visible=True, operable=True),
+                     dict(id="request_details", label="退回補充", visible=True, operable=True),
+                 ]),
         dict(kind="refresh", **scope, request="a2"),
         dict(kind="expired", shop="海行", grant="ga"),
         cleared("海行", None),
@@ -105,16 +110,21 @@ def test_wrong_mobile(index, change):
 def silent():
     scope = dict(shop="海行", grant="ga", work="改期", call="c1")
 
-    def view(status, actions):
+    def view(status, actions, controls):
         return dict(kind="view", **scope, audio_available=False, status_text=status,
                     transcript="旅客要求從週六改到週日", result_text="週六保留結果待確認",
-                    actions=actions, complete=False)
+                    actions=actions, controls=controls, complete=False)
 
     return [
         dict(kind="open", **scope, audio_available=False),
-        view("通話中", ["接手", "查核保留"]),
+        view("通話中", ["接手", "查核保留"], [
+            dict(id="takeover", label="接手", visible=True, operable=True),
+            dict(id="check_hold", label="查核保留", visible=True, operable=True),
+        ]),
         dict(kind="audio_ended", **scope),
-        view("通話已結束", ["查核保留"]),
+        view("通話已結束", ["查核保留"], [
+            dict(id="check_hold", label="查核保留", visible=True, operable=True),
+        ]),
     ]
 
 

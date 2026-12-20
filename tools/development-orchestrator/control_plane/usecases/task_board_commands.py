@@ -13,7 +13,7 @@ from types import ModuleType
 from typing import Any, Callable, Iterator, Mapping
 
 from control_plane.infra.task_board_repo import task_board_transaction
-from control_plane.domain.task_records import task_is_dispatch_eligible_for_agent
+from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
 
 
 TaskBoardHandler = Callable[[dict[str, Any], list[str]], Any]
@@ -90,7 +90,9 @@ class TaskBoardCommandExecutor:
             raise SystemExit("Dispatched worker cannot mutate a different task")
         task = next((t for t in state.get("tasks", []) if t.get("id") == task_id), {})
         agent = os.environ.get("ORCH_DISPATCH_AGENT", "")
-        if task.get(role) != agent or not task_is_dispatch_eligible_for_agent(task, agent, role):
+        if task.get(role) != agent or not task_is_dispatch_eligible_for_agent(
+            task, agent, role, reopening=command == "reopen",
+        ):
             raise SystemExit("Worker assignment changed; discard stale attempt")
         request = task.get("acceptance_review_request")
         # Match command_reopen's request-consuming path, before it can append

@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -33,6 +35,7 @@ from scripts.full_v1_recovery import (
     find_pg_tool,
     offline,
 )
+from services.authorization import canonical_json
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "scripts/full_v1_recovery.py"
@@ -199,8 +202,8 @@ def test_provider_call_recorder_and_missing_pg_tool():
         find_pg_tool("definitely_missing_pg_tool")
 
 
-@pytest.fixture()
-def recovery_sandbox():
+@contextmanager
+def isolated_recovery_sandbox() -> Iterator[tuple[dict[str, str], dict[str, dict[str, str]], dict[str, str]]]:
     url = os.environ.get("ENG02_ADMIN_DATABASE_URL")
     if not url:
         pytest.skip("需要隔離 PostgreSQL 的 ENG02_ADMIN_DATABASE_URL")
@@ -251,9 +254,20 @@ def recovery_sandbox():
             cleanup.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(app_role_login))
 
 
-def _mark_db(maint_cfg: dict[str, str], dbname: str, marker: str) -> None:
+@pytest.fixture()
+def recovery_sandbox():
+    with isolated_recovery_sandbox() as sandbox:
+        yield sandbox
+
+
+def mark_db(maint_cfg: dict[str, str], dbname: str, marker: str) -> None:
     with psycopg.connect(**maint_cfg, autocommit=True) as conn:
         conn.execute(sql.SQL("COMMENT ON DATABASE {} IS {}").format(sql.Identifier(dbname), sql.Literal(marker)))
+
+
+def mark_recovery_pair(maint_cfg: dict[str, str], cfg: dict[str, dict[str, str]]) -> None:
+    mark_db(maint_cfg, cfg["source_admin"]["dbname"], SOURCE_MARKER)
+    mark_db(maint_cfg, cfg["target_admin"]["dbname"], TARGET_MARKER)
 
 
 def test_isolation_guards_reject_unmarked_swapped_and_nonempty_databases(recovery_sandbox):
@@ -268,13 +282,12 @@ def test_isolation_guards_reject_unmarked_swapped_and_nonempty_databases(recover
     assert (summary["passed"], summary["failed"], summary["skipped"]) == (0, 1, 11)
 
     # 2. 來源與目標標記對調時必須拒絕。
-    _mark_db(maint_cfg, source_db, TARGET_MARKER)
-    _mark_db(maint_cfg, target_db, SOURCE_MARKER)
+    mark_db(maint_cfg, source_db, TARGET_MARKER)
+    mark_db(maint_cfg, target_db, SOURCE_MARKER)
     assert "未標記" in _launch(env, 1)
 
     # 3. 標記正確但目標非空庫時必須拒絕且不覆蓋既有 sentinel 表。
-    _mark_db(maint_cfg, source_db, SOURCE_MARKER)
-    _mark_db(maint_cfg, target_db, TARGET_MARKER)
+    mark_recovery_pair(maint_cfg, cfg)
     with psycopg.connect(**cfg["target_admin"], autocommit=True) as target_conn:
         target_conn.execute("CREATE TABLE sentinel AS SELECT 42 AS value")
     assert "全新空庫" in _launch(env, 1)
@@ -289,7 +302,7 @@ def test_isolation_guards_reject_unmarked_swapped_and_nonempty_databases(recover
         )
         maint.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(target_db)))
         maint.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(target_db)))
-    _mark_db(maint_cfg, target_db, TARGET_MARKER)
+    mark_db(maint_cfg, target_db, TARGET_MARKER)
     with psycopg.connect(**cfg["source_admin"], autocommit=True) as source_conn:
         source_conn.execute("CREATE TABLE sentinel AS SELECT 99 AS value")
     assert "全新空庫" in _launch(env, 1)
@@ -301,8 +314,7 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
     env, cfg, maint_cfg = recovery_sandbox
     source_db = cfg["source_admin"]["dbname"]
     target_db = cfg["target_admin"]["dbname"]
-    _mark_db(maint_cfg, source_db, SOURCE_MARKER)
-    _mark_db(maint_cfg, target_db, TARGET_MARKER)
+    mark_recovery_pair(maint_cfg, cfg)
 
     report = _launch(env, 0)
     assert report["processes"]["source"] != report["processes"]["reconciliation"]
@@ -426,7 +438,7 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
             assert booking_task["status"] == "DONE"
             snapshot = booking_task["request_snapshot"]
             assert booking_task["business_key"] == "booking.create:" + snapshot["quote_id"]
-            assert booking_task["request_hash"] == request_hash(snapshot)
+            assert booking_task["request_hash"] == canonical_json.payload_hash(snapshot)
             assert (snapshot["session_id"], snapshot["party_size"]) == (SESSION_ID, 2)
             quote = fulfillment_repository.get_quote_snapshot(
                 app_conn, tenant_id=tenant_a, quote_id=snapshot["quote_id"],

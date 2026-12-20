@@ -889,7 +889,7 @@ class ChairmanFlowTests(unittest.TestCase):
             path.write_text(json.dumps(cached), encoding="utf-8")
             config = {
                 "paths": {"provider_capabilities": str(path)},
-                "supervisor": {"auto_refresh_provider_capabilities": False},
+                "supervisor": {"auto_refresh_provider_capabilities": True},
             }
             with mock.patch.object(supervisor, "build_provider_capabilities") as build:
                 report = supervisor.load_provider_report(config)

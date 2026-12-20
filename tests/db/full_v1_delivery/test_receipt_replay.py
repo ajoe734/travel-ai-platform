@@ -27,28 +27,36 @@ def _counts(conn, tenant):
                 for t in TABLES}
 
 
-def _notification(conn, tenant, work, *, required=True, attempts=1, tamper=None, omit_dispatch=(), source=None, snapshot_case=str, route=None):
+def _notification(conn, tenant, work, *, required=True, attempts=1, tamper=None, omit_dispatch=(), source=None,
+                  snapshot_case=str, route=None, snapshot_source=None):
     """正式交易結果 RESULT 後依序 DISPATCH；回傳 (notification_id, [attempt_id])。"""
     notification, task = str(uuid4()), str(uuid4())
     ids = [str(uuid4()) for _ in range(attempts)]
+    result = {"transaction_id": "booking-1", "voucher_ref": "voucher-1@v1", "required": required}
+    if route:
+        result["route"] = route
+    snapshot = {"notification_id": snapshot_case(notification)}
+    if snapshot_source is not None:
+        snapshot.update(result, **snapshot_source)
+    digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
     with db.tenant_transaction(conn, tenant):
         execution.create_execution_task(
             conn, tenant_id=tenant, task_id=task, work_id=work, kind="ACTION",
             operation="notification.send", business_key=f"notification.send:{notification}",
-            request_hash="a" * 64, request_snapshot={"notification_id": snapshot_case(notification)},
+            request_hash=digest, request_snapshot=snapshot,
             postcondition_version="notification-v1", postcondition={},
         )
         box.append_outbox_event(
             conn, tenant_id=tenant, event_id=str(uuid4()), aggregate_type="notification",
             aggregate_id=notification, sequence=1, event_type="RESULT", schema_version="v1",
-            payload={"transaction_id": "booking-1", "voucher_ref": "voucher-1@v1", "required": required, **({"route": route} if route else {})},
+            payload=result,
             occurred_at=NOW,
         )
         seq = 1
         for no, attempt in enumerate(ids, start=1):
             execution.record_attempt(
                 conn, tenant_id=tenant, attempt_id=attempt, task_id=task, attempt_no=no,
-                attempt_kind="DISPATCH", fence_token=1, request_hash="a" * 64, started_at=NOW,
+                attempt_kind="DISPATCH", fence_token=1, request_hash=digest, started_at=NOW,
             )
             if no in omit_dispatch:
                 continue  # 只落盤嘗試、不寫 DISPATCH outbox（關聯缺口）

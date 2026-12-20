@@ -29,6 +29,14 @@ def issue_credit_grant(
     """
     if not terms_version.strip():
         raise CreditTermsRequired("a merchant Credit terms_version is required before issuing Credit")
+    # 首次發放尚無列可鎖。依 0009 的唯一鍵等待，跨帳戶也須序列化。
+    # READ COMMITTED 下另句查詢才看得到等待期間提交的 grant。
+    conn.execute(
+        """SELECT pg_advisory_xact_lock(
+               hashtextextended('credit_issue:' || %s::uuid::text || ':' || %s::text, 0)
+           )""",
+        (tenant_id, operation_key),
+    )
     existing = conn.execute(
         """SELECT id, account_id, remedy_action_id, issued_amount_minor_units, currency, terms_version,
                   scope, valid_from, expires_at, state, provider_grant_id, evidence
@@ -91,6 +99,14 @@ def reserve_credit_usage(
     Existing HELD reservations reduce the available amount before a checkout is
     dispatched, preventing two concurrent checkouts from overspending a grant.
     """
+    # FOR UPDATE 無法鎖住尚未出現的預留。先依唯一鍵等待，再讓
+    # READ COMMITTED 的下一句查詢取得首筆提交或回滾後的快照。
+    conn.execute(
+        """SELECT pg_advisory_xact_lock(
+               hashtextextended('credit_usage:' || %s::uuid::text || ':' || %s::text, 0)
+           )""",
+        (tenant_id, operation_key),
+    )
     existing = conn.execute(
         """SELECT id, account_id, grant_id, order_id, amount_minor_units, currency, state
              FROM credit_usage_reservation

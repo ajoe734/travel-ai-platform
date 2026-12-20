@@ -36,6 +36,10 @@ _SETTLEMENT_COLUMNS = [
     "attribution_kind", "entry_kind", "business_key", "amount_minor_units",
     "currency", "currency_scale_ref", "basis", "reversal_of", "occurred_at", "created_at",
 ]
+# 直接比較儲存的 JSONB，避免 Python 將巢狀布林值與 0、1 視為相同。
+_SETTLEMENT_REPLAY_SELECT = (
+    f"SELECT basis = %s::jsonb, {', '.join(_SETTLEMENT_COLUMNS)} FROM settlement_entry "
+)
 _COST_COLUMNS = [
     "tenant_id", "id", "case_id", "order_id", "business_key", "request_hash",
     "cost_kind", "outcome", "cost_status", "manual_remediation", "quantity", "unit",
@@ -55,7 +59,7 @@ def _lock_keys(conn: psycopg.Connection, *keys: str) -> None:
 
 
 def _same_cost(result: dict[str, Any], expected: tuple[Any, ...]) -> bool:
-    actual = (str(result["case_id"]), str(result["order_id"]) if result["order_id"] else None,
+    actual = (result["case_id"], result["order_id"],
               result["request_hash"], result["cost_kind"], result["outcome"], result["cost_status"],
               result["manual_remediation"], Decimal(str(result["quantity"])), result["unit"],
               result["amount_minor_units"], result["currency"], result["currency_scale_ref"],
@@ -79,6 +83,12 @@ def create_contract_version(
     return _row(_CONTRACT_COLUMNS, row)
 
 
+def _require_integer(field: str, value: object) -> None:
+    # Validate before replay comparisons or negation, since True == 1 == 1.0.
+    if type(value) is not int:
+        raise ValueError(f"{field} must be an integer")
+
+
 def record_business_fee(
     conn: psycopg.Connection, *, tenant_id: str, fee_id: str, contract_version_id: str,
     business_key: str, request_hash: str, usage_kind: str, usage_quantity: int,
@@ -86,6 +96,14 @@ def record_business_fee(
     occurred_at: str, evidence: dict[str, Any],
 ) -> dict[str, Any]:
     """Record a contract-versioned fee once per stable business operation."""
+    _require_integer("usage_quantity", usage_quantity)
+    _require_integer("amount_minor_units", amount_minor_units)
+
+    # Use PostgreSQL's UUID identity for both advisory locks and replay comparisons.
+    tenant_id, contract_version_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text",
+        (tenant_id, contract_version_id),
+    ).fetchone()
     _lock_keys(conn, f"{tenant_id}:business-fee:{business_key}")
     existing = conn.execute(
         f"SELECT {', '.join(_FEE_COLUMNS)} FROM business_fee_charge "
@@ -96,11 +114,24 @@ def record_business_fee(
         result = _row(_FEE_COLUMNS, existing)
         expected = (contract_version_id, request_hash, usage_kind, usage_quantity, unit,
                     amount_minor_units, currency, currency_scale_ref)
-        actual = (str(result["contract_version_id"]), result["request_hash"], result["usage_kind"], result["usage_quantity"], result["unit"],
+        actual = (result["contract_version_id"], result["request_hash"], result["usage_kind"], result["usage_quantity"], result["unit"],
                   result["amount_minor_units"], result["currency"], result["currency_scale_ref"])
         if actual != expected:
             raise IdempotencyConflict("business fee key was replayed with different contract or charge content")
+
+    # Preserve conflict precedence, then validate both paths against the immutable version.
+    occurrence = conn.execute(
+        """SELECT usage.occurred_at
+           FROM billing_contract_version AS c
+           CROSS JOIN (VALUES (%s::timestamptz)) AS usage(occurred_at)
+           WHERE c.tenant_id=%s AND c.id=%s AND c.effective_at <= usage.occurred_at""",
+        (occurred_at, tenant_id, contract_version_id),
+    ).fetchone()
+    if occurrence is None:
+        raise RepositoryError("business fee contract version unavailable at occurrence time")
+    if existing is not None:
         return result
+
     row = conn.execute(
         f"""INSERT INTO business_fee_charge
             (tenant_id,id,contract_version_id,operation,business_key,request_hash,usage_kind,usage_quantity,
@@ -108,8 +139,8 @@ def record_business_fee(
             VALUES (%s,%s,%s,'ENTERPRISE_USAGE_FEE',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING {', '.join(_FEE_COLUMNS)}""",
         (tenant_id, fee_id, contract_version_id, business_key, request_hash, usage_kind,
-         usage_quantity, unit, amount_minor_units, currency, currency_scale_ref, occurred_at,
-         json.dumps(evidence)),
+         usage_quantity, unit, amount_minor_units, currency, currency_scale_ref,
+         occurrence[0], json.dumps(evidence)),
     ).fetchone()
     return _row(_FEE_COLUMNS, row)
 
@@ -119,6 +150,10 @@ def record_order_attribution(
     source_channel: str | None, source_customer_ref: str | None, evidence: dict[str, Any],
     attributed_at: str,
 ) -> dict[str, Any]:
+    # Match the UUID identity of the composite primary key before locking.
+    tenant_id, order_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text", (tenant_id, order_id),
+    ).fetchone()
     _lock_keys(conn, f"{tenant_id}:attribution:{order_id}")
     existing = conn.execute(
         f"SELECT {', '.join(_ATTRIBUTION_COLUMNS)} FROM order_attribution "
@@ -148,8 +183,13 @@ def record_settlement_entry(
     basis: dict[str, Any], occurred_at: str,
 ) -> dict[str, Any]:
     """Append original GMV/revenue/commission/payable rows, never a reversal."""
+    _require_integer("amount_minor_units", amount_minor_units)
     if amount_minor_units <= 0:
         raise ValueError("original settlement entries must be positive; use record_settlement_reversal")
+    tenant_id, order_id, contract_version_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text, %s::uuid::text",
+        (tenant_id, order_id, contract_version_id),
+    ).fetchone()
     _lock_keys(conn, f"{tenant_id}:settlement:{business_key}")
     attribution = conn.execute(
         "SELECT attribution_kind FROM order_attribution WHERE tenant_id=%s AND order_id=%s",
@@ -157,17 +197,33 @@ def record_settlement_entry(
     ).fetchone()
     if attribution is None or attribution[0] != attribution_kind:
         raise RepositoryError("settlement entry must use the persisted order attribution")
+    basis_json = json.dumps(basis)
     existing = conn.execute(
-        f"SELECT {', '.join(_SETTLEMENT_COLUMNS)} FROM settlement_entry "
-        "WHERE tenant_id=%s AND business_key=%s", (tenant_id, business_key),
+        _SETTLEMENT_REPLAY_SELECT + "WHERE tenant_id=%s AND business_key=%s",
+        (basis_json, tenant_id, business_key),
     ).fetchone()
     if existing is not None:
-        result = _row(_SETTLEMENT_COLUMNS, existing)
+        basis_matches, *values = existing
+        result = _row(_SETTLEMENT_COLUMNS, values)
         actual = (str(result["order_id"]), str(result["contract_version_id"]) if result["contract_version_id"] else None,
-                  result["attribution_kind"], result["entry_kind"], result["amount_minor_units"], result["currency"], result["currency_scale_ref"], result["basis"])
-        expected = (order_id, contract_version_id, attribution_kind, entry_kind, amount_minor_units, currency, currency_scale_ref, basis)
-        if actual != expected:
+                  result["attribution_kind"], result["entry_kind"], result["amount_minor_units"], result["currency"], result["currency_scale_ref"])
+        expected = (order_id, contract_version_id, attribution_kind, entry_kind, amount_minor_units, currency, currency_scale_ref)
+        if not basis_matches or actual != expected:
             raise IdempotencyConflict("settlement business key was replayed with different content")
+
+    # Check both paths after replay conflicts, using the immutable contract snapshot.
+    if contract_version_id is not None:
+        occurrence = conn.execute(
+            """SELECT entry.occurred_at
+               FROM billing_contract_version AS c
+               CROSS JOIN (VALUES (%s::timestamptz)) AS entry(occurred_at)
+               WHERE c.tenant_id=%s AND c.id=%s AND c.effective_at <= entry.occurred_at""",
+            (occurred_at, tenant_id, contract_version_id),
+        ).fetchone()
+        if occurrence is None:
+            raise RepositoryError("settlement contract version not effective at occurrence time")
+        occurred_at = occurrence[0]
+    if existing is not None:
         return result
     row = conn.execute(
         f"""INSERT INTO settlement_entry
@@ -176,7 +232,7 @@ def record_settlement_entry(
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING {', '.join(_SETTLEMENT_COLUMNS)}""",
         (tenant_id, entry_id, order_id, contract_version_id, attribution_kind, entry_kind,
-         business_key, amount_minor_units, currency, currency_scale_ref, json.dumps(basis), occurred_at),
+         business_key, amount_minor_units, currency, currency_scale_ref, basis_json, occurred_at),
     ).fetchone()
     return _row(_SETTLEMENT_COLUMNS, row)
 
@@ -191,19 +247,27 @@ def record_settlement_reversal(
     The source entry is locked and the sum of prior reversals is checked, so
     duplicate refund delivery cannot over-reverse a commission or revenue row.
     """
-    _lock_keys(conn, f"{tenant_id}:settlement:{business_key}", f"{tenant_id}:settlement-source:{original_entry_id}")
-    existing = conn.execute(
-        f"SELECT {', '.join(_SETTLEMENT_COLUMNS)} FROM settlement_entry "
-        "WHERE tenant_id=%s AND business_key=%s", (tenant_id, business_key),
-    ).fetchone()
-    if existing is not None:
-        result = _row(_SETTLEMENT_COLUMNS, existing)
-        if (str(result["refund_id"]) != str(refund_id) or str(result["reversal_of"]) != str(original_entry_id)
-                or result["amount_minor_units"] != -amount_minor_units or result["basis"] != basis):
-            raise IdempotencyConflict("settlement reversal key was replayed with different content")
-        return result
+    _require_integer("amount_minor_units", amount_minor_units)
     if amount_minor_units <= 0:
         raise ValueError("reversal amount must be positive before its ledger sign is applied")
+    # Use PostgreSQL's UUID identity for both advisory locks and replay comparisons.
+    tenant_id, original_entry_id, refund_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text, %s::uuid::text",
+        (tenant_id, original_entry_id, refund_id),
+    ).fetchone()
+    _lock_keys(conn, f"{tenant_id}:settlement:{business_key}", f"{tenant_id}:settlement-source:{original_entry_id}")
+    basis_json = json.dumps(basis)
+    existing = conn.execute(
+        _SETTLEMENT_REPLAY_SELECT + "WHERE tenant_id=%s AND business_key=%s",
+        (basis_json, tenant_id, business_key),
+    ).fetchone()
+    if existing is not None:
+        basis_matches, *values = existing
+        result = _row(_SETTLEMENT_COLUMNS, values)
+        if (result["refund_id"] != refund_id or result["reversal_of"] != original_entry_id
+                or result["amount_minor_units"] != -amount_minor_units or not basis_matches):
+            raise IdempotencyConflict("settlement reversal key was replayed with different content")
+        return result
     refund = conn.execute(
         "SELECT p.order_id,p.currency,r.state FROM refund r JOIN payment p ON (p.tenant_id=r.tenant_id AND p.id=r.payment_id) "
         "WHERE r.tenant_id=%s AND r.id=%s",
@@ -224,21 +288,32 @@ def record_settlement_reversal(
     # business key.  The database's tuple uniqueness is the final concurrency
     # guard, but inspect it first so the public repository contract never
     # leaks a raw UniqueViolation.
-    prior_refund_reversal = conn.execute(
-        f"SELECT {', '.join(_SETTLEMENT_COLUMNS)} FROM settlement_entry "
-        "WHERE tenant_id=%s AND reversal_of=%s AND refund_id=%s",
-        (tenant_id, original_entry_id, refund_id),
-    ).fetchone()
-    if prior_refund_reversal is not None:
-        result = _row(_SETTLEMENT_COLUMNS, prior_refund_reversal)
-        if (result["business_key"] != business_key or result["amount_minor_units"] != -amount_minor_units
-                or result["basis"] != basis):
+
+    def read_refund_reversal() -> dict[str, Any] | None:
+        prior = conn.execute(
+            _SETTLEMENT_REPLAY_SELECT + "WHERE tenant_id=%s AND reversal_of=%s AND refund_id=%s",
+            (basis_json, tenant_id, original_entry_id, refund_id),
+        ).fetchone()
+        if prior is None:
+            return None
+        basis_matches, *values = prior
+        result = _row(_SETTLEMENT_COLUMNS, values)
+        if (not basis_matches or result["business_key"] != business_key
+                or result["amount_minor_units"] != -amount_minor_units):
             raise IdempotencyConflict("refund reversal is already bound to different settlement content")
         return result
-    reversed_so_far = conn.execute(
-        "SELECT COALESCE(-SUM(amount_minor_units), 0) FROM settlement_entry "
-        "WHERE tenant_id=%s AND reversal_of=%s", (tenant_id, original_entry_id),
-    ).fetchone()[0]
+
+    prior_refund_reversal = read_refund_reversal()
+    if prior_refund_reversal is not None:
+        return prior_refund_reversal
+    # 排他截止快照只要看得到沖回，就必須也看得到不可變的原列。
+    precedes_original, reversed_so_far = conn.execute(
+        "SELECT %s::timestamptz < %s::timestamptz, COALESCE(-SUM(amount_minor_units), 0) "
+        "FROM settlement_entry WHERE tenant_id=%s AND reversal_of=%s",
+        (occurred_at, source["occurred_at"], tenant_id, original_entry_id),
+    ).fetchone()
+    if precedes_original:
+        raise RepositoryError("settlement reversal precedes original settlement entry")
     if reversed_so_far + amount_minor_units > source["amount_minor_units"]:
         raise RepositoryError("settlement reversal would exceed the original entry amount")
     row = conn.execute(
@@ -250,20 +325,13 @@ def record_settlement_reversal(
             RETURNING {', '.join(_SETTLEMENT_COLUMNS)}""",
         (tenant_id, reversal_id, source["order_id"], refund_id, source["contract_version_id"],
          source["attribution_kind"], source["entry_kind"], business_key, -amount_minor_units,
-         source["currency"], source["currency_scale_ref"], json.dumps(basis), original_entry_id, occurred_at),
+         source["currency"], source["currency_scale_ref"], basis_json, original_entry_id, occurred_at),
     ).fetchone()
     if row is not None:
         return _row(_SETTLEMENT_COLUMNS, row)
-    raced = conn.execute(
-        f"SELECT {', '.join(_SETTLEMENT_COLUMNS)} FROM settlement_entry "
-        "WHERE tenant_id=%s AND reversal_of=%s AND refund_id=%s",
-        (tenant_id, original_entry_id, refund_id),
-    ).fetchone()
+    raced = read_refund_reversal()
     if raced is not None:
-        result = _row(_SETTLEMENT_COLUMNS, raced)
-        if (result["business_key"] == business_key and result["amount_minor_units"] == -amount_minor_units
-                and result["basis"] == basis):
-            return result
+        return raced
     raise IdempotencyConflict("refund reversal is already bound to different settlement content")
 
 
@@ -274,6 +342,11 @@ def record_operational_cost(
     currency: str | None, currency_scale_ref: str | None, provider_usage_ref: str | None,
     occurred_at: str, evidence: dict[str, Any],
 ) -> dict[str, Any]:
+    # Match PostgreSQL UUID identity for all locks, replays and corrections.
+    tenant_id, case_id, order_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text, %s::uuid::text",
+        (tenant_id, case_id, order_id),
+    ).fetchone()
     final_key = f"{business_key}:final"
     _lock_keys(
         conn,
@@ -301,12 +374,12 @@ def record_operational_cost(
             # by appending one linked ACTUAL row; it never rewrites or re-bills it.
             if result["cost_status"] == "INCOMPLETE" and cost_status == "ACTUAL":
                 correction_identity = (
-                    str(result["case_id"]), str(result["order_id"]) if result["order_id"] else None,
+                    result["case_id"], result["order_id"],
                     result["request_hash"], result["cost_kind"], result["outcome"],
                     result["manual_remediation"], Decimal(str(result["quantity"])), result["unit"],
                 )
                 incoming_identity = (
-                    str(case_id), str(order_id) if order_id else None, request_hash, cost_kind,
+                    case_id, order_id, request_hash, cost_kind,
                     outcome, manual_remediation, Decimal(str(quantity)), unit,
                 )
                 if (correction_identity != incoming_identity
@@ -322,6 +395,13 @@ def record_operational_cost(
                     if final_result["supersedes_cost_id"] == result["id"] and _same_cost(final_result, expected):
                         return final_result
                     raise IdempotencyConflict("final provider usage is already bound to different cost content")
+                # 排他截止快照若包含補正，也必須包含不可變的原始成本。
+                precedes_original = conn.execute(
+                    "SELECT %s::timestamptz < %s::timestamptz",
+                    (occurred_at, result["occurred_at"]),
+                ).fetchone()[0]
+                if precedes_original:
+                    raise RepositoryError("cost correction precedes original incomplete cost")
                 row = conn.execute(
                     f"""INSERT INTO operational_cost_record
                         (tenant_id,id,case_id,order_id,business_key,request_hash,cost_kind,outcome,cost_status,
@@ -364,48 +444,50 @@ def cost_summary_by_outcome(
 ) -> dict[str, Any]:
     """Return one period's cost evidence without treating incomplete usage as zero.
 
+    Only corrections occurring before ``period_end`` replace incomplete rows.
     ``automatic_success_case_count`` excludes every case that had a HUMAN or
     manual-remediation record before ``period_end``.  Earlier remediation
     therefore disqualifies this period, while later evidence cannot rewrite a
     closed reporting period.
     """
+    # READ COMMITTED 每個 statement 取得新快照，兩項聚合必須一起讀取。
     rows = conn.execute(
-        """SELECT outcome, cost_status, currency, SUM(amount_minor_units), COUNT(*)
-           FROM operational_cost_record
-           WHERE tenant_id=%s AND occurred_at >= %s AND occurred_at < %s
-             AND NOT EXISTS (SELECT 1 FROM operational_cost_record final
-                             WHERE final.tenant_id=operational_cost_record.tenant_id
-                               AND final.supersedes_cost_id=operational_cost_record.id)
-           GROUP BY outcome, cost_status, currency ORDER BY outcome, cost_status, currency""",
-        (tenant_id, period_start, period_end),
+        """WITH period_costs AS (
+               SELECT c.tenant_id, c.case_id, c.outcome, c.cost_status,
+                      c.currency, c.currency_scale_ref, c.amount_minor_units
+               FROM operational_cost_record c
+               WHERE c.tenant_id=%s AND c.occurred_at >= %s AND c.occurred_at < %s
+                 AND NOT EXISTS (
+                     SELECT 1 FROM operational_cost_record final
+                     WHERE final.tenant_id=c.tenant_id AND final.supersedes_cost_id=c.id
+                       AND final.occurred_at < %s
+                 )
+           )
+           SELECT outcome, cost_status, currency, currency_scale_ref,
+                  SUM(amount_minor_units), COUNT(*),
+                  (SELECT COUNT(DISTINCT p.case_id)
+                   FROM period_costs p
+                   WHERE p.outcome='SUCCEEDED'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM operational_cost_record human
+                         WHERE human.tenant_id=p.tenant_id AND human.case_id=p.case_id
+                           AND human.occurred_at < %s
+                           AND (human.manual_remediation OR human.cost_kind='HUMAN')
+                     )) AS automatic_success_case_count
+           FROM period_costs
+           GROUP BY outcome, cost_status, currency, currency_scale_ref
+           ORDER BY outcome, cost_status, currency, currency_scale_ref""",
+        (tenant_id, period_start, period_end, period_end, period_end),
     ).fetchall()
-    automatic = conn.execute(
-        """SELECT COUNT(*) FROM (
-              SELECT case_id, bool_or(manual_remediation) AS had_manual,
-                     bool_or(outcome = 'SUCCEEDED') AS had_success
-              FROM operational_cost_record
-              WHERE tenant_id=%s AND occurred_at >= %s AND occurred_at < %s
-                AND NOT EXISTS (SELECT 1 FROM operational_cost_record final
-                                WHERE final.tenant_id=operational_cost_record.tenant_id
-                                  AND final.supersedes_cost_id=operational_cost_record.id)
-                AND NOT EXISTS (SELECT 1 FROM operational_cost_record human
-                                WHERE human.tenant_id=operational_cost_record.tenant_id
-                                  AND human.case_id=operational_cost_record.case_id
-                                  AND human.occurred_at < %s
-                                  AND (human.manual_remediation OR human.cost_kind='HUMAN'))
-              GROUP BY case_id
-           ) cases WHERE had_success AND NOT had_manual""",
-        (tenant_id, period_start, period_end, period_end),
-    ).fetchone()[0]
     return {
         "period_start": period_start,
         "period_end": period_end,
         "by_outcome": [
             {"outcome": row[0], "cost_status": row[1], "currency": row[2],
-             "amount_minor_units": row[3], "record_count": row[4]}
+             "currency_scale_ref": row[3], "amount_minor_units": row[4], "record_count": row[5]}
             for row in rows
         ],
-        "automatic_success_case_count": automatic,
+        "automatic_success_case_count": rows[0][6] if rows else 0,
     }
 
 

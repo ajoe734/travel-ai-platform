@@ -1,5 +1,6 @@
 """雙渠道收件判定。可信查詢由服務端注入，訊息不能提供身分證據或授權。"""
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Lock
 from typing import Literal
@@ -55,6 +56,15 @@ class CaseView:
     order_ids: tuple[str, ...]
     work_ids: tuple[str, ...]
 
+    def __post_init__(self):
+        _required(self.tenant_id, self.case_id, self.traveler_id)
+        for ids in (self.order_ids, self.work_ids):
+            if type(ids) is not tuple or any(type(ref) is not str or not ref.strip() for ref in ids):
+                raise ValueError("訂單與工作識別集合必須是非空白字串組成的 tuple")
+
+    def allows_order(self, order_id: str) -> bool:
+        return type(order_id) is str and order_id in self.order_ids
+
 
 @dataclass(frozen=True)
 class Receipt:
@@ -75,6 +85,7 @@ class IdentityResolver:
         self._events: dict[tuple[str, str, str], Message] = {}
         self._revoked: set[tuple[Subject, str]] = set()
         self._lock = Lock()
+        self._visibility_version = 0
 
     def _resolve(self, subject: Subject, case_id: str | None) -> CaseView | None:
         if case_id is None:
@@ -84,7 +95,7 @@ class IdentityResolver:
             return None
         scope = (subject.tenant_id, case_id, link.traveler_id)
         view = self._visible_case(*scope)
-        if view and (view.tenant_id, view.case_id, view.traveler_id) == scope:
+        if type(view) is CaseView and (view.tenant_id, view.case_id, view.traveler_id) == scope:
             return view
         return None
 
@@ -99,16 +110,38 @@ class IdentityResolver:
             self._events[key] = message
             return Receipt("CREATED", view)
 
+    @contextmanager
+    def visibility_change(self) -> Iterator[None]:
+        """綁定與案件可見性寫入共用此邊界。鎖內只更新本機資料。"""
+        with self._lock:
+            try:
+                yield
+            finally:
+                self._visibility_version += 1
+
     def split(self, link: VerifiedLink) -> None:
         """撤回指定證據，保留原始訊息與其他獨立證據。"""
-        with self._lock:
+        with self.visibility_change():
             self._revoked.add((link.subject, link.evidence_ref))
 
     def current_view(self, subject: Subject, case_id: str) -> CaseView | None:
-        """讀取前重判，不沿用收件時的快照。"""
+        """鎖內核對主體、租戶、案件與旅客。回傳值是快照，外部查詢後須重查。"""
         _required(case_id)
         with self._lock:
             return self._resolve(subject, case_id)
+
+    def confirmed_view(
+        self, subject: Subject, case_id: str, confirm: Callable[[], bool],
+    ) -> CaseView | None:
+        """讀取可見範圍後在鎖外確認接手版本。中途有可見性寫入即放棄。"""
+        _required(case_id)
+        with self._lock:
+            version = self._visibility_version
+            view = self._resolve(subject, case_id)
+        if view is None or not confirm():
+            return None
+        with self._lock:
+            return view if version == self._visibility_version else None
 
     def history(self, subject: Subject) -> tuple[Message, ...]:
         """供內部核對原渠道收件，禁止依旅客合併歷史。"""
