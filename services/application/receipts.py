@@ -1,4 +1,5 @@
 """合成金流與文字渠道。只接受正式 worker 建立的 HANDOFF 與派送命令。"""
+from dataclasses import asdict
 from datetime import datetime, timezone
 from uuid import UUID, uuid5
 
@@ -10,6 +11,7 @@ from db.repository import db, full_v1
 from services.delivery.orders import CONTRACT, Notice
 from services.delivery.policy_events import append_policy_event
 from services.fulfillment.service import FulfillmentService
+from .provider import journal, restore
 from .runtime import ACTOR, CUSTOMER, identity
 
 
@@ -20,6 +22,44 @@ def payment_account(tenant):
 def payment_terms(tenant):
     return dict(account_id=payment_account(tenant), environment="test", route="original",
                 link_ref="payment-link://approved/checkout")
+
+
+class OfflinePayment(PaymentMock):
+    def __init__(self, url, tenant, now):
+        super().__init__(MockAccount(tenant, payment_account(tenant), now, environment="test"))
+        self.url = url
+
+    def receive(self, handoff, now):
+        tenant = self.account.tenant_id
+        def capture():
+            result = super(OfflinePayment, self).capture(tenant, handoff["business_key"], handoff["order_id"],
+                handoff["amount_minor"], handoff["currency"], handoff["route"], now)
+            if not isinstance(result, Succeeded):
+                raise ConnectionError
+            return asdict(result)
+        journal(self.url, tenant, self.account.account_id, "capture", handoff["business_key"], handoff, capture)
+
+    def lookup(self, tenant, operation, key):
+        if tenant != self.account.tenant_id or operation != "payment.capture":
+            raise PermissionError
+        data = journal(self.url, tenant, self.account.account_id, "capture", key)
+        if not data:
+            raise KeyError(key)
+        return restore(Succeeded, data)
+
+    def refund_original(self, order, key, amount, now):
+        tenant = self.account.tenant_id
+        original = self.lookup(tenant, "payment.capture", "payment.capture:" + order["order_id"])
+        payment = order["payment"]
+        if (original.external_reference != payment["transaction"] or original.data["order_id"] != order["order_id"]
+                or original.data["currency"] != order["currency"] or original.data["amount_minor"] != amount):
+            raise PermissionError
+        # 只還原合成來源已入帳的交易。原單保留額與併發上限由售後 repository 鎖定。
+        self._payments[original.external_reference] = dict(original.data, remaining=amount)
+        result = self.refund(tenant, key, order["order_id"], payment["transaction"], amount, now)
+        if not isinstance(result, Succeeded) or result.data["route"] != original.data["route"]:
+            raise ConnectionError
+        return result
 
 
 class Delivery:
@@ -83,13 +123,12 @@ def collect(url, store):
             IS NOT NULL ORDER BY t.id""", (tenant, store["case"])).fetchall()
     for task, snapshot in tasks:
         now = datetime.now(timezone.utc).isoformat()
-        provider = PaymentMock(MockAccount(tenant, payment_account(tenant), now, environment="test"))
+        provider = OfflinePayment(url, tenant, now)
         service = fulfillment(url, store, snapshot, payment_provider=provider)
         with db.connect(url) as conn, full_v1.store_transaction(conn, tenant_id=tenant, actor_id=ACTOR):
             handoff = service.payment_handoff(conn, tenant_id=tenant, task_id=task)
         # 只在隔離合成收款端產生原交易，應用仍須經原鍵查核，不能相信返回畫面。
-        provider.capture(tenant, handoff["business_key"], handoff["order_id"], handoff["amount_minor"],
-                         handoff["currency"], handoff["route"], now)
+        provider.receive(handoff, now)
         service.process_payment_return(tenant_id=tenant, task_id=task, now=now)
     notifier = FulfillmentService(None, delivery=Delivery(store), worker_actor_id=ACTOR,
                                    worker_connection_factory=lambda: db.connect(url))

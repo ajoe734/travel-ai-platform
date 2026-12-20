@@ -2,8 +2,6 @@
 from datetime import datetime, timezone
 from uuid import UUID, uuid4, uuid5
 
-from psycopg.types.json import Jsonb
-
 from db.repository import db, full_v1
 from services.aftercare.service import Aftercare
 from services.authorization.canonical_json import payload_hash
@@ -13,7 +11,8 @@ from services.conversations.identity_resolution import Subject
 from services.workbench.errors import VersionConflictError, WorkNotFoundError
 from .booking import TRAVELER
 from .http import InvalidApplicationRequest
-from .receipts import payment_account
+from .receipts import OfflinePayment, payment_account
+from .provider import journal
 from .runtime import ACTOR, CUSTOMER, identity
 
 POLICY = "offline-full-refund-v1"
@@ -72,24 +71,17 @@ class OriginalPayment:
 
     def submit(self, cmd):
         order, source = cmd["plan"]["order"], cmd["plan"]["source"]
-        provider_id = str(uuid5(UUID(self.tenant), cmd["key"]))
-        reply = dict(payment=order["payment"], connector=source["connector"], amount=str(source["amount"]),
-            currency=order["currency"], scale=order["scale"], state="SUCCEEDED", key=cmd["key"], hash=cmd["hash"],
-            evidence="mock:" + provider_id, provider_id=provider_id, revision="1", verified=True,
-            occurred_at=datetime.now(timezone.utc).isoformat())
-        with db.connect(self.url) as conn, full_v1.store_transaction(conn, tenant_id=self.tenant, actor_id=ACTOR):
-            conn.execute("""INSERT INTO idempotency_key_record
-                (tenant_id,actor_id,operation,idempotency_key,request_hash,response_snapshot)
-                VALUES (%s,%s,'offline.provider.refund',%s,%s,%s) ON CONFLICT DO NOTHING""",
-                (self.tenant, payment_account(self.tenant), cmd["key"], cmd["hash"], Jsonb(reply)))
-        return self.lookup(cmd)
+        def refund():
+            now = datetime.now(timezone.utc).isoformat()
+            receipt = OfflinePayment(self.url, self.tenant, now).refund_original(order, cmd["key"], source["amount"], now)
+            return dict(payment=order["payment"], connector=source["connector"], amount=str(receipt.data["amount_minor"]),
+                currency=receipt.data["currency"], scale=order["scale"], state=receipt.status, key=cmd["key"],
+                hash=cmd["hash"], evidence=receipt.evidence_refs[0], provider_id=receipt.external_reference,
+                revision="1", verified=True, occurred_at=receipt.observed_at)
+        return journal(self.url, self.tenant, payment_account(self.tenant), "refund", cmd["key"], cmd["plan"], refund)
 
     def lookup(self, cmd):
-        with db.connect(self.url) as conn, full_v1.store_transaction(conn, tenant_id=self.tenant, actor_id=ACTOR):
-            row = conn.execute("""SELECT response_snapshot FROM idempotency_key_record WHERE tenant_id=%s
-                AND actor_id=%s AND operation='offline.provider.refund' AND idempotency_key=%s AND request_hash=%s""",
-                (self.tenant, payment_account(self.tenant), cmd["key"], cmd["hash"])).fetchone()
-            return row[0] if row else None
+        return journal(self.url, self.tenant, payment_account(self.tenant), "refund", cmd["key"], cmd["plan"])
 
 
 def preview(conn, store, actor, body):
