@@ -193,6 +193,8 @@ class QuoteCatalog:
         _number(party)
         _check(_text(product_id), "missing product")
         product = deepcopy(self.products[tenant, product_id])
+        from .payment import validate_terms
+        validate_terms(product.terms)
         instant = parse_timestamp(now)
         deadlines = [decision_expiry]
 

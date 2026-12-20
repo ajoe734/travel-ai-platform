@@ -28,7 +28,7 @@ from typing import Any, Callable, Iterator
 from connectors.base import Connector
 from connectors.idempotency import request_hash as _hash_snapshot
 from connectors.types import Failed, OperationResult, Pending, Succeeded, Unknown
-from . import booking_provider
+from . import booking_provider, payment
 
 from db.repository import approval_repository, db as repository_db, execution_repository, fulfillment_repository, outbox_inbox_repository, work_repository
 from db.repository.errors import VersionConflict
@@ -217,7 +217,8 @@ def _check_notification_history(conn, task):
 
 class FulfillmentService:
     def __init__(self, connector: Connector, *, catalog: QuoteCatalog | None = None,
-                 authority_factory=None, delivery=None, worker_actor_id=None, worker_connection_factory: Callable[[], Any] | None = None) -> None:
+                 authority_factory=None, payment_provider=None, delivery=None, worker_actor_id=None, worker_connection_factory: Callable[[], Any] | None = None) -> None:
+        self._payment_provider = payment_provider
         self._delivery = delivery
         self._worker_actor_id = worker_actor_id
         self._authority_factory = authority_factory
@@ -1103,6 +1104,65 @@ class FulfillmentService:
             return {"task": task2, "work": work2, "outcome": "FAILED"}
         raise TypeError(f"unhandled OperationResult from booking.create/lookup: {result!r}")
 
+    def _payment_context(self, conn, tenant, task_id):
+        task = execution_repository.get_execution_task(conn, tenant_id=tenant, task_id=task_id)
+        if not task:
+            raise TaskNotFoundError("no booking task")
+        _require_booking_root(task)
+        snapshot = self._assert_booking_binding(conn, tenant, task)
+        route = snapshot["quote"]["terms"].get("payment")
+        if not route:
+            raise WorkPhaseMismatchError("no payment handoff for booking")
+        payment.check_account(self._payment_provider, tenant, route)
+        order = fulfillment_repository.lock_payment_order(conn, tenant_id=tenant, task=task)
+        return task, order, route
+
+    def payment_handoff(self, conn, *, tenant_id, task_id):
+        task, order, _ = self._payment_context(conn, tenant_id, task_id)
+        if (task["status"] not in ("DONE", "WAITING") or order["payment_status"] != "NOT_REQUESTED"
+                or order["supplier_booking_status"] not in ("PENDING", "CONFIRMED")):
+            raise WorkPhaseMismatchError("payment handoff not available")
+        return payment.handoff(task["request_snapshot"])
+
+    def process_payment_return(self, *, tenant_id, task_id, now):
+        with self._worker_transaction(tenant_id) as conn:
+            task, order, route = self._payment_context(conn, tenant_id, task_id)
+            if order["payment_status"] == "CAPTURED":
+                return order
+        status, result = payment.observe(self._payment_provider, tenant_id, task["request_snapshot"])
+        with self._worker_transaction(tenant_id) as conn:
+            current, order, route = self._payment_context(conn, tenant_id, task_id)
+            _require_same_booking(task, current)
+            if order["payment_status"] == "CAPTURED":
+                return order
+            scope = dict(tenant_id=tenant_id, work_id=current["work_id"])
+            environment = {"test": "MOCK", "sandbox": "SANDBOX", "production": "PRODUCTION"}[route["environment"]]
+            order = fulfillment_repository.record_payment_lookup(
+                conn, tenant_id=tenant_id, order=order, account=route["account_id"], environment=environment,
+                status=status, transaction_id=result.external_reference if status == "CAPTURED" else None,
+            )
+            work_repository.append_work_event(
+                conn, **scope, event_type="payment.checked", schema_version="1.0", occurred_at=now,
+                payload=dict(order_id=order["id"], status=status, task_id=task_id,
+                             external_ref=getattr(result, "external_reference", None),
+                             evidence_refs=getattr(result, "evidence_refs", ())),
+            )
+            payment.track(conn, tenant_id, current, order, now, SYSTEM_ACTOR)
+            if status == "CAPTURED":
+                work_repository.create_completion_evidence(
+                    conn, **scope, evidence_id=_new_id(), task_id=task_id, evidence_type="PAYMENT_CAPTURE",
+                    environment=environment, source_account=route["account_id"], external_ref=result.external_reference,
+                    observed_at=result.observed_at, verified_at=now, verifier_version=VERIFIER_VERSION,
+                    payload_ref=result.evidence_refs[0],
+                )
+                if order["supplier_booking_status"] == "CONFIRMED":
+                    work = work_repository.get_work(conn, **scope)
+                    evidence = next(e for e in work_repository.list_completion_evidence(conn, **scope)
+                                    if e["task_id"] == task_id and e["evidence_type"] == "SUPPLIER_BOOKING_CONFIRMATION"
+                                    and e["external_ref"] == order["supplier_booking_external_ref"] and e["verified_at"])
+                    self._verify_booking(conn, **scope, work=work, task=current, evidence=evidence, now=now)
+            return order
+
     def _complete_booking(
         self, conn, *, tenant_id: str, work_id: str, task: dict[str, Any], external_ref: str, evidence_ref: str,
         now: str, fence_token: int, source_revision: str | None = None,
@@ -1111,7 +1171,7 @@ class FulfillmentService:
             conn, tenant_id=tenant_id, task_id=task["id"], expected_revision=task["revision"], new_status="DONE",
             fence_token=fence_token, next_run_at=None,
         )
-        fulfillment_repository.update_order_supplier_booking(
+        order = fulfillment_repository.update_order_supplier_booking(
             conn, tenant_id=tenant_id, order_id=task["request_snapshot"]["order_id"],
             supplier_booking_status="CONFIRMED", external_ref=external_ref,
             connector_account_id=self._booking_account_id(tenant_id),
@@ -1123,6 +1183,22 @@ class FulfillmentService:
             verified_at=now, payload_ref=evidence_ref,
         )
         work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
+        work_repository.append_work_event(
+            conn, tenant_id=tenant_id, work_id=work_id, event_type="execution.verified", schema_version="1.0",
+            payload={"task_id": task["id"], "external_ref": external_ref}, occurred_at=now,
+        )
+        if "payment" in task["request_snapshot"]["quote"]["terms"]:
+            payment.track(conn, tenant_id, task, order, now, SYSTEM_ACTOR)
+            if order["payment_status"] != "CAPTURED":
+                work = work_repository.update_work_status(
+                    conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"],
+                    new_status="VERIFYING",
+                )
+                return {"task": task, "work": work, "evidence": evidence}
+        return self._verify_booking(conn, tenant_id=tenant_id, work_id=work_id, task=task,
+                                    work=work, evidence=evidence, now=now)
+
+    def _verify_booking(self, conn, *, tenant_id, work_id, task, work, evidence, now):
         conditions = work["completion_conditions"]
         for condition in conditions:
             if condition["condition_id"] == "booking_confirmed":
@@ -1131,10 +1207,6 @@ class FulfillmentService:
         work = work_repository.update_work_status(
             conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="VERIFYING",
             completion_conditions=conditions,
-        )
-        work_repository.append_work_event(
-            conn, tenant_id=tenant_id, work_id=work_id, event_type="execution.verified", schema_version="1.0",
-            payload={"task_id": task["id"], "external_ref": external_ref}, occurred_at=now,
         )
         if self._delivery is not None:
             from services.delivery.orders import plan_order
@@ -1213,7 +1285,7 @@ class FulfillmentService:
             conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="WAITING_EXTERNAL",
             waiting_external={
                 "task_refs": [{"tenant_id": tenant_id, "id": task["id"]}],
-                "waiting_reason": "SUPPLIER_PENDING" if pending else "RESULT_UNKNOWN",
+                "waiting_reason": "KNOWN_PENDING" if pending else "RESULT_UNKNOWN",
                 "responsible": SYSTEM_ACTOR,
             },
         )

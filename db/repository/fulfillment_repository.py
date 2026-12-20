@@ -130,3 +130,60 @@ def update_order_supplier_booking(
         ),
     ).fetchone()
     return row_as_dict(_ORDER_COLUMNS, row)
+
+
+def lock_payment_order(conn, *, tenant_id, task):
+    """依已送根任務鎖定原單。不得用返回頁指定的訂單或金額。"""
+    snapshot = task["request_snapshot"]
+    row = conn.execute("""
+        SELECT o.id FROM execution_task t
+        JOIN work w ON (w.tenant_id,w.id)=(t.tenant_id,t.work_id)
+        JOIN work_context c ON (c.tenant_id,c.work_id)=(w.tenant_id,w.id) AND c.ref_kind='ORDER'
+        JOIN order_record o ON (o.tenant_id,o.case_id,o.id)=(w.tenant_id,w.case_id,c.target_id)
+        JOIN quote_snapshot q ON (q.tenant_id,q.case_id,q.id)=(o.tenant_id,o.case_id,o.quote_id)
+        WHERE t.tenant_id=%s AND t.id=%s AND t.request_hash=%s AND t.authorization_use_id IS NOT NULL
+          AND t.status IN ('EXECUTING','WAITING','UNKNOWN','DONE','FAILED')
+          AND w.work_type='BOOKING' AND w.case_id=%s AND o.id=%s AND q.id=%s AND q.content_hash=%s
+          AND (o.total_amount_minor_units,o.total_currency,o.total_currency_scale_ref)
+            =(q.content->>'total_amount_minor_units',q.content->>'currency',q.content->>'currency_scale_ref')
+        FOR UPDATE OF t,o,w
+    """, (tenant_id, task["id"], task["request_hash"], snapshot["case_id"], snapshot["order_id"],
+          snapshot["quote_id"], snapshot["quote_hash"])).fetchone()
+    if not row:
+        raise ValueError("payment requires a dispatched booking and original order")
+    return get_order(conn, tenant_id=tenant_id, order_id=str(row[0]))
+
+
+def record_payment_lookup(conn, *, tenant_id, order, account, environment, status, transaction_id=None):
+    """呼叫端持有原單鎖。同一收款帳號的外部交易也不能入帳到另一張訂單。"""
+    if order["payment_status"] == "CAPTURED":
+        return order
+    captured = status == "CAPTURED"
+    amount = order["total_amount_minor_units"] if captured else None
+    currency = order["total_currency"] if captured else None
+    if captured:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                     (json.dumps([tenant_id, account, environment, transaction_id]),))
+        if conn.execute("""
+            SELECT 1 FROM payment WHERE tenant_id=%s AND
+              (order_id=%s OR (collector_account=%s AND environment=%s AND external_transaction_id=%s))
+        """, (tenant_id, order["id"], account, environment, transaction_id)).fetchone():
+            raise ValueError("payment already attributed")
+        conn.execute("""
+            INSERT INTO payment (tenant_id,id,order_id,collector_account,environment,currency,
+                                 currency_scale_ref,captured_amount_minor_units,external_transaction_id)
+            VALUES (%s,gen_random_uuid(),%s,%s,%s,%s,%s,%s,%s)
+        """, (tenant_id, order["id"], account, environment, currency,
+              order["total_currency_scale_ref"], int(amount), transaction_id))
+    row = conn.execute(f"""
+        UPDATE order_record SET payment_status=%s, payment_collector_account=%s,
+            payment_external_transaction_id=%s, payment_captured_amount_minor_units=%s,
+            payment_captured_currency=%s, revision=revision+1
+        WHERE tenant_id=%s AND id=%s AND payment_status IN ('NOT_REQUESTED','PENDING','UNKNOWN')
+          AND (payment_collector_account IS NULL OR payment_collector_account=%s)
+          AND payment_external_transaction_id IS NULL
+        RETURNING {', '.join(_ORDER_COLUMNS)}
+    """, (status, account, transaction_id, amount, currency, tenant_id, order["id"], account)).fetchone()
+    if not row:
+        raise ValueError("payment route or state changed")
+    return row_as_dict(_ORDER_COLUMNS, row)
