@@ -1,10 +1,10 @@
 """使用正式 migration、事件 repository 與 app_role，資料皆為合成。"""
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
-from test_export import END, organization_schema, stores  # noqa: F401
+from test_export import organization_schema, stores  # noqa: F401
 
 from db.repository import billing_repository as repo, refund_repository, work_repository
 from db.repository.db import tenant_transaction
@@ -30,12 +30,14 @@ def contract(conn, store, version=1):
         effective_at=AT if version == 2 else "2000-01-01T00:00:00Z")
 
 
-def test_work_fee_and_cost_export(conn, stores, work_factory):
+def test_work_fee_and_cost_export(conn, stores):
     manager, north, south, _ = stores
     store = north["store"]
-    work = work_factory(store, north["case"])
+    work = north["work"]
+    scope = manager.switch(store)
     args = dict(contract_id="plan", kind="WORK_COMPLETED", source_id=work)
-    with tenant_transaction(conn, store):
+    with manager.command(scope) as ctx:
+        conn = ctx.conn
         contract(conn, store)
         version = contract(conn, store, 2)
         with pytest.raises(RepositoryError):
@@ -57,18 +59,30 @@ def test_work_fee_and_cost_export(conn, stores, work_factory):
         cost = dict(work_id=work, usage_id=str(uuid4()), cost_kind="MODEL", quantity=4, unit="token",
                     observed_at=datetime.fromisoformat(AT), manual_remediation=True)
         pending = record_usage_cost(conn, **cost)
-    with tenant_transaction(conn, store):
+    with tenant_transaction(conn, store), pytest.raises(RepositoryError, match="尚無已完成工作"):
+        charge_result(conn, **args)
+    with manager.command(scope) as ctx:
+        conn = ctx.conn
         assert charge_result(conn, **dict(args, source_id=work.upper())) == fee
         final = record_usage_cost(conn, **cost, amount_minor_units=6, currency="USD",
                                   currency_scale_ref="usd-2", provider_usage_ref="secret-provider")
         assert final["supersedes_cost_id"] == pending["id"]
-    data = json.loads(export_json(manager, manager.switch(store), before=END))
-    assert data["fees"][0]["issues"] == []
-    assert data["fees"][0]["source_id"] == work
-    assert data["usage"][0]["amount_minor_units"] == "20"
+    # baseline 兩店各有一筆 now() 的舊費用，不能依 UUID 排序或固定日期排除它。
+    cutoff = datetime.max.replace(tzinfo=timezone.utc)
+    data = json.loads(export_json(manager, scope, before=cutoff))
+    assert sorted(row["id"] for row in data["fees"]) == sorted([north["fee"], fee["id"]])
+    detail = next(row for row in data["fees"] if row["id"] == fee["id"])
+    assert detail["issues"] == []
+    assert detail["source_id"] == work
+    usage, = (row for row in data["usage"] if row["contract_version_id"] == version["id"])
+    assert usage["source_ids"] == [fee["id"]]
+    assert usage["amount_minor_units"] == "20"
     assert data["automation"]["automatic_success_case_count"] == 0
-    assert data["groups"][0]["metrics"]["AI_COST"]["amount_minor_units"] == "6"
-    assert not json.loads(export_json(manager, manager.switch(south["store"]), before=END))["fees"]
+    usd, = (row for row in data["groups"] if row["currency"] == "USD")
+    assert usd["metrics"]["AI_COST"]["amount_minor_units"] == "6"
+    other = json.loads(export_json(manager, manager.switch(south["store"]), before=cutoff))
+    assert [row["id"] for row in other["fees"]] == [south["fee"]]
+    assert not other["costs"]
 
 
 def test_delivery_requires_confirmed_receipt(conn, tenant_a, tenant_b, case_factory, work_factory):
