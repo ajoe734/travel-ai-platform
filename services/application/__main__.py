@@ -9,6 +9,7 @@ from uuid import uuid5
 from db.seeds import full_v1 as seed
 from .journey import Journey
 from .provider import OfflinePublication
+from .runtime import require_traveler
 
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from db.repository import db
@@ -119,6 +120,7 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
             raise WorkNotFoundError("旅客不可存取此工作")
         if store_label:
             with repository.short_tx(context.tenant_id) as conn:
+                require_traveler(conn, store, work_id)
                 row = conn.execute("""SELECT o.id::text FROM work_context x JOIN order_record o
                     ON (o.tenant_id,o.id)=(x.target_tenant_id,x.target_id) WHERE x.tenant_id=%s
                     AND x.work_id=%s AND x.ref_kind='ORDER' AND o.case_id=%s""",

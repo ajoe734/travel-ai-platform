@@ -12,9 +12,7 @@ from .http import InvalidApplicationRequest
 from .offers import offers
 from .reservation_source import ReservationSource
 from .receipts import Delivery
-from .runtime import ACTOR, CUSTOMER, identity
-from services.conversations.durable import PersistentIdentityResolver
-from services.conversations.identity_resolution import Subject
+from .runtime import ACTOR, CUSTOMER, require_traveler
 
 EMPLOYEE = dict(actor_kind="EMPLOYEE", actor_id=ACTOR)
 TRAVELER = dict(actor_kind="CUSTOMER", actor_id=CUSTOMER)
@@ -39,12 +37,7 @@ class BookingAuthority:
         if (self.target["subject"] != TRAVELER or self.target["work_id"] != ref(tenant, work)
                 or self.target["case_id"] != store["case"] or payload_hash(display) != self.decision["payload_hash"]):
             raise PermissionError
-        ids = identity(store)
-        subject = Subject(tenant, "DIRECT", ids.subject_id)
-        resolver = PersistentIdentityResolver(conn, lambda who: ids if who == subject else None)
-        view = resolver.current_view(subject, store["case"])
-        if not view or view.traveler_id != CUSTOMER or work not in view.work_ids:
-            raise PermissionError
+        require_traveler(conn, store, work)
         saved = self.repo.get_idempotency(tenant, row[0], "offline-consent", "1")
         self.confirmed = saved["result_ref"] if saved else None
         if self.confirmed:
@@ -80,9 +73,15 @@ class BookingAuthority:
             raise VersionConflictError("仍待旅客確認")
         if d["status"] != "PENDING":
             raise VersionConflictError("決策已處理")
+        quote = self.target["quote"]
+        if customer:
+            public = {k: quote[k] for k in ("product_id", "kind", "party_size", "units", "unit_price_minor_units",
+                                           "total_amount_minor_units", "currency", "currency_scale_ref", "expires_at")}
+            terms = {k: v for k, v in quote["terms"].items() if k != "payment"}
+            quote = dict(public, terms=terms, payment_route=quote["terms"]["payment"]["route"])
         nonce = self.repo.issue_nonce(self.tenant, d["id"], d["revision"], d["payload_hash"])
         return dict(id=d["id"], revision=d["revision"], payload_hash=d["payload_hash"],
-                    quote_id=self.target["quote_id"], quote=self.target["quote"], nonce=nonce,
+                    quote_id=self.target["quote_id"], quote=quote, nonce=nonce,
                     expires_at=d["expires_at"], work_id=self.target["work_id"]["id"])
 
     def confirm(self, nonce, now):

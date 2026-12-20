@@ -77,10 +77,15 @@ def test_application_journey(sandbox):
             continue
         wid = receipt["work_id"]
         bookings.append(wid)
+        status, traveler = _call(application, "/v1/traveler/works/" + wid, "dev-traveler")
+        assert status == 200 and traveler["order_ref"] == receipt["order_id"]
+        assert set(traveler) == {"order_ref", "status", "next_step"}
         base = "/v1/bookings/" + wid + "/"
         for token, step, option in (("dev-traveler", "confirm", "accept"), ("dev-merchant", "approve", "approve")):
             status, d = _call(application, base + "challenge", token, method="POST", body={})
             assert status == 200, d
+            if step == "confirm":
+                assert "inventory_source" not in d["quote"] and "account_id" not in json.dumps(d["quote"])
             args = dict(id=d["id"], revision=d["revision"], payload_hash=d["payload_hash"], option=option)
             headers = {"HTTP_IDEMPOTENCY_KEY": wid, "HTTP_X_APPROVAL_NONCE": d["nonce"]}
             assert _call(application, base + step, "dev-partner", method="POST", body=args, headers=headers)[0] == 403

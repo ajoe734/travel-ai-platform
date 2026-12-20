@@ -19,6 +19,17 @@ def identity(store):
     return IdentityIds(ref("link"), store["conversation"], ref("direct"), ref("subject"), CUSTOMER, ref("proof"))
 
 
+def require_traveler(conn, store, work):
+    from services.conversations.durable import PersistentIdentityResolver
+    from services.conversations.identity_resolution import Subject
+    ids = identity(store)
+    subject = Subject(store["store"], "DIRECT", ids.subject_id)
+    resolver = PersistentIdentityResolver(conn, lambda who: ids if who == subject else None)
+    view = resolver.current_view(subject, store["case"])
+    if not view or view.traveler_id != CUSTOMER or work not in view.work_ids:
+        raise PermissionError
+
+
 def prepare(url, label):
     store = seed.ids(seed.DEFAULT, label)
     tenant = store["store"]

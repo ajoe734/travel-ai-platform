@@ -7,13 +7,12 @@ from services.authorization.repository import PostgresAuthorizationRepository, r
 from services.authorization.service import AuthorizationService
 from services.workbench.errors import VersionConflictError
 from .booking import TRAVELER
-from .runtime import identity
+from .runtime import identity, require_traveler
 
 
 class PackageConsent:
     def __init__(self, conn, store, work, decision):
-        from .refunds import OriginalPayment
-        OriginalPayment(store).verify_customer(conn)
+        require_traveler(conn, store, work)
         self.tenant = tenant = store["store"]
         self.store = store
         self.repo = PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=self)

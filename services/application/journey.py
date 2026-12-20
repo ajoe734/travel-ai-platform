@@ -33,7 +33,7 @@ def trace(conn, tenant, work_id):
                        AND work_id=%(work)s ORDER BY id,revision DESC""")
     notes = rows("""SELECT id,channel,status,required_for_completion,evidence_id FROM notification_condition
                     WHERE tenant_id=%(tenant)s AND work_id=%(work)s ORDER BY id""")
-    incomplete = any(s["status"] != "CONFIRMED" or not s["evidence_id"] for s in segments) or any(
+    incomplete = status == "PARTIAL" or any(s["status"] != "CONFIRMED" or not s["evidence_id"] for s in segments) or any(
         n["required_for_completion"] and (n["status"] != "DELIVERED" or not n["evidence_id"]) for n in notes)
     confirmed = sum(s["status"] == "CONFIRMED" and bool(s["evidence_id"]) for s in segments)
     partial = 0 < confirmed < len(segments)

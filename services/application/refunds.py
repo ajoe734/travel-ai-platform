@@ -6,14 +6,12 @@ from db.repository import approval_repository, db, full_v1
 from services.aftercare.service import Aftercare
 from services.authorization.canonical_json import payload_hash
 from services.authorization.repository import PostgresAuthorizationRepository, ref
-from services.conversations.durable import PersistentIdentityResolver
-from services.conversations.identity_resolution import Subject
 from services.workbench.errors import VersionConflictError, WorkNotFoundError
 from .booking import TRAVELER
 from .http import InvalidApplicationRequest
 from .receipts import OfflinePayment, payment_account
 from .provider import journal
-from .runtime import ACTOR, CUSTOMER, identity
+from .runtime import ACTOR, CUSTOMER, require_traveler
 
 POLICY = "offline-full-refund-v1"
 CONSENT = "offline-refund"
@@ -35,16 +33,8 @@ class OriginalPayment:
             AND a.source_customer_ref=%s AND o.payment_status='CAPTURED'""",
             (self.tenant, resource, self.store["case"], actor, CUSTOMER)).fetchone())
 
-    def verify_customer(self, conn):
-        ids = identity(self.store)
-        subject = Subject(self.tenant, "DIRECT", ids.subject_id)
-        resolver = PersistentIdentityResolver(conn, lambda who: ids if who == subject else None)
-        view = resolver.current_view(subject, self.store["case"])
-        if not view or view.traveler_id != CUSTOMER or self.store["work"] not in view.work_ids:
-            raise PermissionError
-
     def current(self, conn, actor, order, operation, option):
-        self.verify_customer(conn)
+        require_traveler(conn, self.store, self.store["work"])
         p = order["payment"]
         if (option != "FULL" or order["work_id"] != self.store["work"] or p["environment"] != "MOCK"
                 or p["collector"] != payment_account(self.tenant) or not p["transaction"]):
@@ -105,7 +95,7 @@ def traveler(journey, context, preview_id, step, body, nonce, key):
     if tenant != source.tenant or dict(context.actor) != TRAVELER:
         raise PermissionError
     with journey.repository.short_tx(tenant) as conn:
-        source.verify_customer(conn)
+        require_traveler(conn, journey.store, journey.store["work"])
         approval_repository.lock_authority(conn, tenant)
         row = conn.execute("""SELECT preview_payload,payload_hash,clock_timestamp() FROM remedy_preview
             WHERE tenant_id=%s AND id::text=%s AND case_id=%s AND work_id=%s AND policy_version=%s""",
