@@ -18,11 +18,16 @@ LEGACY_RUNNER = """
 import subprocess
 import sys
 
-source = subprocess.check_output(
-    ("git", "show", "7d29de506ec12c889b8089111b6e73a299f00a60:scripts/run_full_v1.py"), text=True
-)
+legacy = "7d29de506ec12c889b8089111b6e73a299f00a60"
+path = legacy + ":scripts/run_full_v1.py"
+source = subprocess.run(("git", "show", path), text=True, capture_output=True)
+if source.returncode:
+    # actions/checkout 的預設 fetch-depth=1 不會帶入舊入口。只補取該正式
+    # commit，再編譯其原始碼；不以目前入口刪除 check_billing 來模擬舊行為。
+    subprocess.run(("git", "fetch", "--no-tags", "--depth=1", "origin", legacy), check=True)
+    source = subprocess.run(("git", "show", path), text=True, capture_output=True, check=True)
 namespace = {"__name__": "__main__", "__file__": "scripts/run_full_v1.py"}
-exec(compile(source, "7d29de5:scripts/run_full_v1.py", "exec"), namespace)
+exec(compile(source.stdout, "7d29de5:scripts/run_full_v1.py", "exec"), namespace)
 """
 
 

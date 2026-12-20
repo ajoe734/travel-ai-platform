@@ -126,7 +126,9 @@ PG 專項沿用 CI 的 ENG02_ADMIN_DATABASE_URL，僅供本機可拋棄叢集的
 
 `tests/db/full_v1_integration/test_bootstrap_billing_integrity.py` 使用既有 `launch` 執行修正版入口；
 `launch_legacy` 則由 Git 物件 `7d29de506ec12c889b8089111b6e73a299f00a60:scripts/run_full_v1.py`
-直接編譯執行修正前正式入口，沒有 reset、checkout 或改寫活躍工作樹。測試先以舊入口初始化，接著在
+直接編譯執行修正前正式入口。GitHub Actions 的 `actions/checkout` 未指定 `fetch-depth`，正式 CI checkout
+因而預設只有一層歷史；若該 blob 不在 worktree，測試只會以 `git fetch --depth=1 origin 7d29de5...` 補取該
+正式 commit 後重讀同一 blob，沒有 reset、checkout、改寫活躍工作樹，也不以刪除修正版核對來模擬舊行為。測試先以舊入口初始化，接著在
 0013 已遷移的既有固定契約下合法 `INSERT` 第二筆同幣別費用，未更新、刪除或停用不可變觸發器：北店
 TWD 的第二筆有效時間合法但業務鍵、用量、金額、幣別尺度與證據錯配；南店 JPY 的第二筆另令
 `occurred_at < effective_at`。兩種反例的舊入口均錯誤退出 0；修正版須顯示「計費費用不符」並退出 1。
@@ -139,7 +141,7 @@ TWD 的第二筆有效時間合法但業務鍵、用量、金額、幣別尺度�
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| #3：原入口漏判計費費用；北 TWD／南 JPY | `scripts/run_full_v1.py:check_billing`；`test_bootstrap_billing_integrity.py::test_legacy_entrypoint_misses_fee_mismatch_but_fixed_entry_rejects_without_repair` | 舊 SHA `7d29de506ec12c889b8089111b6e73a299f00a60` 對兩個合法第二筆費用皆退出 0；修正入口 SHA `f351d617f8e523b7f920fafe06ee22e866337556` 預期退出 1、訊息為「計費費用不符」 | `python -m pytest tests/db/full_v1_integration/test_bootstrap_billing_integrity.py -q`；PG 16 hosted [run 50602551491](https://github.com/ajoe734/travel-ai-platform/actions/runs/50602551491)，結果待 CI 結束後補記；本機 `py_compile` 退出 0 | 本機無 pytest／psycopg，未本機啟動 PG；尚未驗證真實供應商、應用或外部驗收 |
+| #3：原入口漏判計費費用；北 TWD／南 JPY | `scripts/run_full_v1.py:check_billing`；`test_bootstrap_billing_integrity.py::test_legacy_entrypoint_misses_fee_mismatch_but_fixed_entry_rejects_without_repair` | 舊 SHA `7d29de506ec12c889b8089111b6e73a299f00a60` 對兩個合法第二筆費用皆退出 0；修正入口 SHA `f351d617f8e523b7f920fafe06ee22e866337556` 預期退出 1、訊息為「計費費用不符」 | `python -m pytest tests/db/full_v1_integration/test_bootstrap_billing_integrity.py -q`；前次 PG 16 [run 50602884910](https://github.com/ajoe734/travel-ai-platform/actions/runs/50602884910) 因 shallow checkout 缺 blob 而未執行舊入口，修正後候選需以同版新 run 記錄實際退出碼；本機 `py_compile` 退出 0 | 本機無 pytest／psycopg，未本機啟動 PG；尚未驗證真實供應商、應用或外部驗收 |
 | #2／#3：固定契約、費用欄位與有效時間 | 同檔 `check_billing` 的 fee 查詢與精確列比較；0013 immutable trigger 保持啟用 | 北店有效時間 true、欄位錯配；南店時間 false，修正版均拒絕且快照／`xmin` 不變 | 同上；CI 必須記錄實際退出碼與資料庫測試結果 | 同上 |
 | #1／#4：三次啟動與既有資料回歸 | `test_billing_survives_two_restarts`；入口原有 Case／Work／報價／訂單及 RLS 檢查 | 修正版應三次退出 0，僅首輪 seeded，兩表及列版本不變 | 同上；本機未跑 PG | browser、真實供應商、通知與正式外部驗收不屬本卡；母卡 FV1-INTEGRATE 接回 |
 
