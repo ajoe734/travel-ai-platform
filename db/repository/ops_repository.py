@@ -236,3 +236,51 @@ def affected_operations(
         return [row_as_dict(columns, row) for *row, snapshot, digest, original in result
                 if _valid_notification(tenant_id, snapshot, digest, original)]
     return _rows(columns, result)
+
+
+def operation_health(conn, *, tenant_id, account_id, environment, operation):
+    """先選最新觀察再比版本，避免新版失效時退回舊的成功證據。"""
+    result = conn.execute("""
+        SELECT contract_version, api_product_version, checked_at, support,
+               authorization_state, merchant_consent, operational_availability,
+               production_enabled, btrim(evidence_ref) <> ''
+        FROM capability_evidence
+        WHERE tenant_id=%s AND account_id=%s AND environment=%s AND operation=%s
+          AND checked_at <= statement_timestamp()
+        ORDER BY checked_at DESC LIMIT 2
+    """, (tenant_id, account_id, environment, operation))
+    rows = _rows(["contract", "api", "checked_at", "support", "authorization",
+                  "consent", "availability", "production_enabled", "verified"], result)
+    if not rows or (len(rows) > 1 and rows[0]["checked_at"] == rows[1]["checked_at"]):
+        return None
+    return rows[0]
+
+
+def operation_window(conn, *, tenant_id, bucket, window, limit):
+    """在 worker TX1 序列化同一配額，等鎖後才讀取其他程序已提交的用量。"""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (bucket,))
+    now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    row = conn.execute("""
+        SELECT occurred_at FROM work_event
+        WHERE tenant_id=%s AND event_type='ops.operation_reserved'
+          AND payload->>'bucket'=%s AND occurred_at>%s
+        ORDER BY occurred_at DESC LIMIT 1 OFFSET %s
+    """, (tenant_id, bucket, now - window, limit - 1)).fetchone()
+    return now, row[0] + window if row else None
+
+
+def recovery_backlog(conn, *, tenant_id):
+    """商家維運用的責任清單，無法歸到來源的工作也保留。"""
+    result = conn.execute("""
+        SELECT t.tenant_id,t.work_id,t.id,t.operation,t.status,t.deadline,t.next_run_at,
+               t.lease_until,s.state,s.due_at,r.state,n.status
+        FROM execution_task t
+        LEFT JOIN operation_schedule s ON (s.tenant_id,s.work_id,s.task_id)=(t.tenant_id,t.work_id,t.id)
+        LEFT JOIN refund r ON (r.tenant_id,r.operation,r.business_key)=(t.tenant_id,t.operation,t.business_key)
+        LEFT JOIN notification_condition n ON (n.tenant_id,n.work_id,n.business_key)=
+            (t.tenant_id,t.work_id,t.business_key) AND t.operation=%s
+        WHERE t.tenant_id=%s AND t.kind='ACTION' AND t.status NOT IN ('DONE','FAILED','CANCELLED')
+        ORDER BY t.deadline,t.id
+    """, (NOTIFICATION_OPERATION, tenant_id))
+    return _rows(["tenant_id", "work_id", "task_id", "operation", "status", "deadline",
+                  "next_run_at", "lease_until", "schedule", "due_at", "refund", "notification"], result)
