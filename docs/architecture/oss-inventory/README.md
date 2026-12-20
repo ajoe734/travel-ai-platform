@@ -2,6 +2,22 @@
 
 2026-12-16，基線 `06d487cb9944cb23a52bc35e0ec949a3c37529d0`。本頁的「採用」指程式引用或 CI 實際使用。正式部署、客戶授權、商用及再散布權各自取證。候選與不採用理由見 [ADR 0006](../../adr/0006-full-v1-dependency-selection.md)，功能 PR 可直接複製該頁檢核。
 
+## 清冊範圍、可用性與缺件
+
+這是唯一的 Full V1 清冊入口；Python 直接與傳遞依賴由 `environment.lock` 和
+[CycloneDX SBOM](python.cdx.json) 固定，其他實際工作樹成分以下表連回同一清冊。每列分開
+「可用於本 repository／CI」、「授權與 NOTICE 證據」和「正式營運可用」；前兩者不推定後者。
+「未取得」不是零風險或已拒用，而是後續採用 PR 必須補的正式證據。
+
+| 類別／實際範圍 | 版本／digest 與來源 | 授權／NOTICE、維護與既有供應鏈報告 | 可用性、範圍與缺項／退出 |
+| --- | --- | --- | --- |
+| Python product、DB 與驗證依賴 | 精確版本見 `db/requirements.txt`、[environment.lock](environment.lock) 與 [CycloneDX](python.cdx.json)；CLI 在 Git 追蹤的 Python 檔執行 AST 核對 | SBOM 含每個 component 的 PURL、license 與來源；NOTICE 依各 wheel 的 METADATA／LICENSE 或 COPYING 核對。維護與回退責任見下表；尚未有 CVE 掃描、wheel hash／簽章報告 | 可在本機與 hosted CI 的 Python venv 使用；不等同正式部署。升退先重建 lock/SBOM、跑領域回歸；保留舊 wheel 組與資料備份，必要時替換 driver／validator。 |
+| JS／TS | `git ls-files` 未見產品 `package.json`、lockfile 或 TS build；兩支 tracked CJS 回歸只使用 Node 內建 `fs`、`path`、`vm` | Node 本體授權／第三方條款見下表；無 npm component、NOTICE 或 JS/TS SBOM，因沒有產品 JS/TS dependency manifest | 僅為 prototype／驗證腳本，不能宣稱有 JS/TS runtime。新增 JS/TS 依賴前須固定 lock、產出 SBOM／NOTICE 並核對授權；退出為移除呼叫端和 lock 後重跑 CJS。 |
+| CI 容器與 OS | `.github/workflows/repository-validation.yml` 使用 `postgres:16` 與 `ubuntu-24.04`；既有基線記錄的拉取摘要是 `sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811`，workflow 仍是可變 tag，非正式 image pin | PostgreSQL License；runner 與 image 內含的 OS／傳遞套件需由正式 image SBOM／NOTICE 核對。維護責任是 DB／CI 組；既有報告只有 [FV1-REUSE 基線 hosted run](../../verification/oss/FV1-REUSE.md)，沒有本候選 image SBOM 或 CVE 報告 | 僅供 hosted test。正式映像 digest、base OS、SBOM、CVE、NOTICE、備份與演練均未取得；退出為保留邏輯匯出／WAL、停 mutation 後查核 UNKNOWN，再在已驗證舊叢集或替代 image 重建。 |
+| 模型與外部服務 | 現行 Python／CJS 沒有模型 SDK、API key 或外部服務 client。Chatwoot、LiveKit、RAGFlow、Temporal、OpenTelemetry 及 DRTS 是規格中的候選／重用評估，詳細邊界見 [PR #27 reuse 記錄](../../verification/oss/pr27-reuse.md) | 未取得任何正式模型版本、權重／model license、provider 條款、帳號能力、服務映像 digest、NOTICE、SBOM 或 CVE 報告；維護者待採用 PR 指定 | 不可當作已接通或已授權。採用前由整合 owner 以 ADR、同負載首年 TCO、tenant 隔離、回復／退出和真實環境收據逐項補證；退出保留 Travel 的 Case／Work／operation key 與可匯出來源／設定，不讓 vendor ID 成為業務唯一識別。 |
+
+新元件按 [OSS-02](../../collaboration/backlog.md#oss-02) 在同一列補上精確版本或 image digest、適用授權和 NOTICE、具名維護責任、SBOM／來源掃描、成本與負載假設、正式測試範圍，以及可操作的復原與退出。PR 的必填欄位在 [PR template](../../../.github/pull_request_template.md)；ADR 0007 仍屬草稿時，需列明相對現行 ADR 0006 的差異，不能用比較總分取代採用證據。
+
 ## 依賴圖與整合入口
 
 箭頭指向被呼叫或依賴的一方。以下為不同入口，沒有假設它們已串成一個正式服務。
