@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 from uuid import UUID, uuid4, uuid5
 
-from db.repository import db, full_v1
+from db.repository import approval_repository, db, full_v1
 from services.aftercare.service import Aftercare
 from services.authorization.canonical_json import payload_hash
 from services.authorization.repository import PostgresAuthorizationRepository, ref
@@ -106,8 +106,9 @@ def traveler(journey, context, preview_id, step, body, nonce, key):
         raise PermissionError
     with journey.repository.short_tx(tenant) as conn:
         source.verify_customer(conn)
+        approval_repository.lock_authority(conn, tenant)
         row = conn.execute("""SELECT preview_payload,payload_hash,clock_timestamp() FROM remedy_preview
-            WHERE tenant_id=%s AND id::text=%s AND case_id=%s AND work_id=%s AND policy_version=%s FOR UPDATE""",
+            WHERE tenant_id=%s AND id::text=%s AND case_id=%s AND work_id=%s AND policy_version=%s""",
             (tenant, preview_id, journey.store["case"], journey.store["work"], POLICY)).fetchone()
         if not row:
             raise WorkNotFoundError("無此試算")
