@@ -1,11 +1,18 @@
 """以正式據點、履約、通知條件與 RLS 驗證，只替換外部連接。"""
+from dataclasses import replace
+from datetime import datetime
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 
-from db.repository import db, full_v1
-from tests.db.full_v1_execution._helpers import setup_store, create_store_case
-from tests.db.test_fulfillment_workflow import _accept_and_approve, fulfillment, connector
+from db.repository import db, full_v1, work_repository
+from services.delivery.orders import CONTRACT, Notice, plan_order
+from services.delivery.service import notification_center, receive
+from services.fulfillment.service import FulfillmentService
+from tests.db.full_v1_execution._helpers import create_store_case, make_mock_connector, setup_store
+from tests.db.test_fulfillment_workflow import _accept_and_approve, connector, fulfillment
+from test_policy_events import write
 
 
 @pytest.fixture
@@ -48,18 +55,6 @@ def test_existing_required_condition_keeps_booking_verified(booking, fulfillment
     result = confirm(fulfillment, conn, tenant_a, task)
     assert result["work"]["status"] == "VERIFYING"
     assert result["task"]["status"] == "DONE"
-
-
-from dataclasses import replace
-from datetime import datetime
-from unittest.mock import Mock
-
-from db.repository import work_repository
-from services.delivery.orders import Notice, plan_order, CONTRACT
-from services.delivery.service import notification_center, receive
-from services.fulfillment.service import FulfillmentService
-from tests.db.full_v1_execution._helpers import make_mock_connector
-from test_policy_events import write
 
 
 @pytest.fixture
@@ -162,3 +157,41 @@ def test_schedule_and_channel(delivery, booking, conn, fulfillment):
         plan_order(conn, **args, notices=[Notice("CANCELLATION", "contact", **source)])
     assert action(changed["PRE_TRIP"]) == "SUPERSEDED"
     adapter.send.assert_not_called()
+
+
+def test_due_and_takeover(delivery, booking, conn, fulfillment, store):
+    scope, notes, adapter, source = delivery
+    adapter.authorize.return_value = False
+    results = fulfillment.dispatch_due_notifications(tenant_id=scope["tenant_id"])
+    assert {r["notification_id"] for r in results} == {notes["VOUCHER"], notes["CONFIRMATION"]}
+    assert {r["next_action"] for r in results} == {"REVIEW_ALTERNATIVE"}
+    with db.tenant_transaction(conn, scope["tenant_id"]):
+        full_v1.take_over(conn, **scope, case_id=booking[0]["work"]["case_id"],
+                          owner={"actor_kind": "EMPLOYEE", "actor_id": store["actor"]})
+    adapter.authorize.return_value = True
+    assert fulfillment.send_notification(**scope, notification_id=notes["VOUCHER"])["next_action"] == "REVIEW_ALTERNATIVE"
+    adapter.send.assert_not_called()
+    with pytest.raises(ValueError):
+        fulfillment.send_notification(**dict(scope, work_id=str(uuid4())), notification_id=notes["VOUCHER"])
+    with pytest.raises(ValueError):
+        fulfillment.send_notification(**dict(scope, tenant_id=store["south_tenant_id"]), notification_id=notes["VOUCHER"])
+
+
+def test_plan_unavailable_does_not_undo_booking(booking, conn, tenant_a, fulfillment):
+    fulfillment._delivery = Mock()
+    fulfillment._delivery.plan.side_effect = TimeoutError()
+    result = confirm(fulfillment, conn, tenant_a, booking[1])
+    assert result["work"]["status"] == "VERIFYING" and result["task"]["status"] == "DONE"
+    with db.tenant_transaction(conn, tenant_a):
+        scope = dict(tenant_id=tenant_a, work_id=result["work"]["id"])
+        assert work_repository.list_escalations_for_work(conn, **scope)[0]["status"] == "OPEN"
+        assert work_repository.list_work_events(conn, **scope)[-1]["event_type"] == "notification.plan_pending"
+        fulfillment._delivery.plan.side_effect = None
+        fulfillment._delivery.plan.return_value = [
+            Notice("CONFIRMATION", "contact", str(uuid4()), "MOCK", "notify-channel", required=True)]
+        planned = fulfillment.resume_notification_plan(conn, **scope)
+        assert set(planned) == {"CONFIRMATION"}
+        assert work_repository.get_work(conn, **scope)["status"] == "VERIFYING"
+        assert work_repository.list_escalations_for_work(conn, **scope)[0]["status"] == "RESOLVED"
+        with pytest.raises(ValueError):
+            fulfillment.resume_notification_plan(conn, **scope)

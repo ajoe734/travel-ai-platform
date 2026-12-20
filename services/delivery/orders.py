@@ -1,7 +1,7 @@
 """正式訂單的通知計畫。僅供已驗證來源的內部服務在訂單異動交易呼叫。"""
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from connectors.idempotency import request_hash
@@ -70,6 +70,8 @@ def eligible(order, slot):
 
 def plan_order(conn, *, tenant_id, work_id, order_id, notices):
     """notices 是本版完整排程。未保留的舊提醒寫入撤銷事件。"""
+    order_id = str(UUID(str(order_id)))
+    work_id = str(UUID(str(work_id)))
     work, order = order_context(conn, tenant_id, work_id, order_id)
     revision = order["revision"]
     subject = work["principal"]

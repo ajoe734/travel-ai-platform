@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from connectors.idempotency import request_hash
-from db.repository import execution_repository as tasks, work_repository as works
+from db.repository import approval_repository, execution_repository as tasks, work_repository as works
 from db.repository.outbox_inbox_repository import record_inbound_event
 from services.execution.engine import _default_capability_check
 from services.delivery.dispatch_policy import dispatch_denial, _stream_id
@@ -143,6 +143,8 @@ def _sync(conn, task, work, condition, replay, now):
 
 def review(conn, *, tenant_id, work_id, notification_id, dispatch=None, holder="notification-worker", read_only=False):
     """重播並接續責任。只有明確的 worker 派送命令可保留一次新的外部操作。"""
+    if dispatch is not None:
+        approval_repository.lock_authority(conn, tenant_id)
     task, work, order, condition = _load(conn, tenant_id, work_id, notification_id)
     scope = dict(tenant_id=tenant_id, notification_id=notification_id)
     replay = replay_notification(conn, **scope)
@@ -193,10 +195,19 @@ def receive(conn, *, tenant_id, work_id, notification_id, attempt_id, source_eve
     _load(conn, tenant_id, work_id, notification_id)
     account, environment, producer = _expected_source(source)
     payload = dict(schema=RECEIPT_SCHEMA, notification_id=notification_id, attempt_id=attempt_id, receipt_kind=kind)
-    record_inbound_event(conn, tenant_id=tenant_id, event_id=str(uuid4()), connector_account_id=account,
+    inbox = record_inbound_event(conn, tenant_id=tenant_id, event_id=str(uuid4()), connector_account_id=account,
         environment=environment, producer=producer, source_event_id=source_event_id,
         raw_hash=request_hash(payload), raw_payload=payload)
-    return review(conn, tenant_id=tenant_id, work_id=work_id, notification_id=notification_id)
+    result = review(conn, tenant_id=tenant_id, work_id=work_id, notification_id=notification_id)
+    receipt = inbox.row["id"]
+    if inbox.outcome == inbox.CREATED and receipt in result["receipts"]:
+        attempt, event = result["receipts"][receipt]
+        observations = tasks.list_observations_for_attempt(conn, tenant_id=tenant_id, attempt_id=attempt)
+        tasks.append_observation(conn, tenant_id=tenant_id, attempt_id=attempt, sequence=len(observations) + 1,
+            observed_at=inbox.row["received_at"], transport_result="RESPONSE_RECEIVED",
+            outcome={"ACCEPTED": "PENDING", "DELIVERED": "SUCCEEDED"}.get(event, event),
+            external_ref=source_event_id, evidence_ref=receipt)
+    return result
 
 
 def notification_center(conn, *, tenant_id, work_id):
@@ -208,3 +219,16 @@ def notification_center(conn, *, tenant_id, work_id):
         ORDER BY t.created_at,n.id
     """, (tenant_id, work_id, NOTIFICATION_OPERATION, CONTRACT)).fetchall()
     return [review(conn, tenant_id=tenant_id, work_id=work_id, notification_id=str(row[0]), read_only=True) for row in rows]
+
+
+def due_notifications(conn, *, tenant_id):
+    """排程器只選未送且已到期項目。失敗須另經補送命令，未知只查核。"""
+    rows = conn.execute("""
+        SELECT n.work_id, n.id FROM notification_condition n JOIN execution_task t
+        ON (t.tenant_id,t.work_id,t.business_key)=(n.tenant_id,n.work_id,n.business_key)
+        WHERE n.tenant_id=%s AND t.operation=%s AND t.postcondition_version=%s
+          AND n.status='QUEUED' AND t.status='NEW'
+          AND (t.next_run_at IS NULL OR t.next_run_at<=clock_timestamp())
+        ORDER BY t.next_run_at NULLS FIRST,t.id
+    """, (tenant_id, NOTIFICATION_OPERATION, CONTRACT)).fetchall()
+    return [dict(tenant_id=tenant_id, work_id=str(work), notification_id=str(note)) for work, note in rows]
