@@ -220,6 +220,13 @@ def submit_refund_to_original_collector(
     commits; its result must then go through ``mark_refund_succeeded`` or the
     explicit PENDING/UNKNOWN transition below.
     """
+    # Match the reserve_refund replay rule: connector_account_id is a UUID
+    # identity, not a spelling.  PostgreSQL accepts equivalent UUID input
+    # forms, but a later Python string comparison would otherwise reject an
+    # uppercase or compact replay after the first submission was canonicalized.
+    (connector_account_id,) = conn.execute(
+        "SELECT %s::uuid::text", (connector_account_id,)
+    ).fetchone()
     row = conn.execute(
         """UPDATE refund AS r
              SET state = 'SUBMITTED', connector_account_id = %s, environment = %s
@@ -234,7 +241,7 @@ def submit_refund_to_original_collector(
     if row is not None:
         return
     existing = conn.execute(
-        """SELECT r.state, r.connector_account_id, r.environment, p.collector_account, p.environment,
+        """SELECT r.state, r.connector_account_id::text, r.environment, p.collector_account, p.environment,
                   p.currency = r.currency AND p.currency_scale_ref = r.currency_scale_ref
              FROM refund AS r JOIN payment AS p ON p.tenant_id = r.tenant_id AND p.id = r.payment_id
              WHERE r.tenant_id = %s AND r.id = %s FOR UPDATE""",
@@ -248,7 +255,7 @@ def submit_refund_to_original_collector(
         and money_matches
     )
     if state == "SUBMITTED":
-        if route_matches and str(submitted_connector) == str(connector_account_id) and submitted_environment == environment:
+        if route_matches and submitted_connector == connector_account_id and submitted_environment == environment:
             return
         raise RefundRouteMismatch("refund replay route must match its captured payment and original submitted connector")
     if not route_matches:
