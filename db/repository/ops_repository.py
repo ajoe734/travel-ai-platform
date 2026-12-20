@@ -94,7 +94,7 @@ def operational_alerts(
     return result
 
 
-def _valid_notification(tenant, snapshot, digest, result):
+def _valid_notification(tenant: str, snapshot: dict, digest: str, result: dict) -> bool:
     """沿用正式通知的識別與來源規則，單筆損壞不能中斷整個帳號的查核。"""
     try:
         account, _, _ = _expected_source(snapshot)
@@ -117,6 +117,7 @@ def affected_operations(
     source_revision。這些條件由事故查核提供，不能從證據推定即時健康或
     連接器版本。各表的帳號分屬不同命名空間。沒有 task 關聯的來源、
     僅有 Case／Work 的訂單或證據，以及發布的來源修訂均無法判定。
+    notification 僅列正式排程且來源可核對的未送達通知，不支援來源修訂。
     回傳任務狀態與最近一次嘗試的觀察，保留沒有觀察的 WAITING。
     """
     if not source_account.strip() or (source_revision is not None and not source_revision.strip()):
@@ -170,6 +171,23 @@ def affected_operations(
               AND CASE WHEN s.environment='TEST' THEN 'MOCK' ELSE s.environment END=%(environment)s
               AND w.principal=jsonb_build_object('actor_kind','CUSTOMER',
                                                  'actor_id',t.request_snapshot#>>'{route,subject_id}')
+              AND (
+                  SELECT CASE WHEN count(*)=0 THEN n.status='QUEUED'
+                              ELSE max(d.sequence)=count(*)+1
+                                AND count(DISTINCT a.id)=count(*) AND bool_and((
+                                  d.event_type='DISPATCH' AND d.schema_version=%(schema)s
+                                  AND d.payload->>'task_id'=t.id::text
+                                  AND d.payload->>'connector_account_id'=%(account)s
+                                  AND d.payload->>'environment'=%(environment)s
+                                  AND d.payload->>'producer'=t.request_snapshot->>'producer'
+                                  AND a.id IS NOT NULL AND a.request_hash=t.request_hash
+                              ) IS TRUE) END
+                  FROM outbox_event d LEFT JOIN execution_attempt a
+                    ON a.tenant_id=d.tenant_id AND a.task_id=t.id AND a.attempt_kind='DISPATCH'
+                    AND a.id::text=d.payload->>'attempt_id'
+                  WHERE d.tenant_id=n.tenant_id AND d.aggregate_id=n.id
+                    AND d.aggregate_type=%(aggregate)s AND d.sequence>1
+              )
               AND EXISTS (
                   SELECT 1 FROM work_context x JOIN order_record o
                     ON (o.tenant_id,o.case_id,o.id)=(w.tenant_id,w.case_id,x.target_id)
@@ -196,23 +214,23 @@ def affected_operations(
     columns = ["work_id", "task_id", "operation", "business_key", "task_status",
                "source_status", "last_outcome", "deadline", "next_run_at"]
     result = conn.execute(
-            f"""SELECT t.work_id,t.id,t.operation,t.business_key,t.status,
-                       source.status,last_attempt.outcome,t.deadline,t.next_run_at{extra_columns}
-                FROM execution_task t
-                JOIN LATERAL ({binding}) source(status) ON TRUE
-                LEFT JOIN LATERAL (
-                    SELECT o.outcome FROM execution_attempt a
-                    LEFT JOIN execution_attempt_observation o
-                      ON o.tenant_id=a.tenant_id AND o.attempt_id=a.id
-                    WHERE a.tenant_id=t.tenant_id AND a.task_id=t.id
-                    ORDER BY a.attempt_no DESC,o.sequence DESC LIMIT 1
-                ) last_attempt ON TRUE
-                WHERE t.tenant_id=%(tenant)s AND t.kind='ACTION'
-                  AND t.status NOT IN ('DONE','FAILED','CANCELLED')
-                  AND (%(operation)s::text IS NULL OR t.operation=%(operation)s)
-                ORDER BY t.work_id,t.id""",
-            {"tenant": tenant_id, "account": source_account, "environment": environment,
-             "operation": operation, "revision": source_revision, "channel": channel, **parameters},
+        f"""SELECT t.work_id,t.id,t.operation,t.business_key,t.status,
+                   source.status,last_attempt.outcome,t.deadline,t.next_run_at{extra_columns}
+            FROM execution_task t
+            JOIN LATERAL ({binding}) source(status) ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT o.outcome FROM execution_attempt a
+                LEFT JOIN execution_attempt_observation o
+                  ON o.tenant_id=a.tenant_id AND o.attempt_id=a.id
+                WHERE a.tenant_id=t.tenant_id AND a.task_id=t.id
+                ORDER BY a.attempt_no DESC,o.sequence DESC LIMIT 1
+            ) last_attempt ON TRUE
+            WHERE t.tenant_id=%(tenant)s AND t.kind='ACTION'
+              AND t.status NOT IN ('DONE','FAILED','CANCELLED')
+              AND (%(operation)s::text IS NULL OR t.operation=%(operation)s)
+            ORDER BY t.work_id,t.id""",
+        {"tenant": tenant_id, "account": source_account, "environment": environment,
+         "operation": operation, "revision": source_revision, "channel": channel, **parameters},
     )
     if source_kind == "notification":
         return [row_as_dict(columns, row) for *row, snapshot, digest, original in result
