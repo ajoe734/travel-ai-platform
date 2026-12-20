@@ -45,3 +45,29 @@ resolve 依租戶、渠道、帳號、環境取得可信 adapter。authorize(ctx
 1. 在短交易內用 operation_schedule、execution_task 與渠道 CAS 同步領取，寫入 execution_attempt。五分鐘租約到期後，仍在派送中的分項只允許查核。第二個短交易重查 fence、控制狀態、批准與能力，離開交易才呼叫渠道。
 2. submit_conditional(tenant, business_key, channel, external_ref, if_match, patch, version, now) 必須由渠道原子比對版號與套用差異，重播沿用原鍵。人工異動造成不符時回覆有證據的不可重試 NOT_APPLIED。沒有條件寫入能力即拒絕。交易逾時轉 UNKNOWN，透過原 token 或有唯一性保證的業務鍵查回。PENDING 遵守 next_check_at。只有帶證據、可重試且確定未套用的失敗才重新領取。
 3. read_channel(tenant, channel, external_ref, now) 與原 reconcile 使用 Succeeded 查回，external_reference 為原商品識別，source_revision 為目標版號。data 須含 tenant_id、account、environment、channel、content 與 observed_sales_state。上架使用 LIVE_VERIFIED，下架使用 OFFLINE_VERIFIED。只比較本次指定欄位，保留其他渠道差異。工作事件保留分項結果與證據引用，工作完成由統一彙整核對其他既有責任。
+
+若 Work 已綁定 execution_authorization_id，寫入還須通過統一執行的授權與請求雜湊重驗。
+異常與訂單異動分別追加 publication.exception、publication.order_change 到 publication_schedule
+outbox，僅攜帶工作、任務與工作事件序號。相同分項、原單與證據引用重播不重建通知。
+排程頻率由批准內容決定，呼叫 run_due 的外部時鐘、真實渠道 adapter 與通知投遞由組裝端提供。
+
+## FV1-PUBLISH 驗收與重跑
+
+此為母卡新增功能，沒有前輪退修。5d5814f 的 ENG-08 有獨立分項、核對與人工證據，
+缺少本版 prepare、register、run_due 與條件異動介面，舊版無可重跑的相同入口。
+下表對應測試檔位於 tests/full_v1/publication 與 tests/db/full_v1_publication。
+政策端點與渠道 SDK 使用模擬，資料庫測試走正式 migration、app_role、StoreSession 與 repository。
+
+| 情境 | 正式位置與修正 | 驗證案例 |
+| --- | --- | --- |
+| 028、029、032 寫入逾時、三成功兩失敗及授權恢復 | worker._claim、_perform、_save，plan.next_action、result_state，service.claim_reconciliation 保留原鍵、租約及既有結果 | test_periodic_plan 的五渠道案例、test_channel_resume、test_dispatch_recovery、test_periodic_work 的 retry、timeout、revoked |
+| 030 停止與部分生效 | schedule.control、detail 及 worker._owned，未送出取消，已送出持續查回，復原須另批准 | stop_before、stop，test_in_flight_reconcile_even_after_expiry |
+| 031 唯讀原系統及人工證據 | schedule.report_manual、channel_handoff._evidence，人工與渠道查回分存 | manual、check、test_channel_handoff |
+| 046 到期、政策與登入切換 | worker._gate、engine.validate_dispatch_preconditions、draft_guard._resumed，每輪及送出前重查 | policy、relogin、test_periodic_plan 的到期案例 |
+| 053、057 素材撤權、來源改版及人工異動 | draft_guard.check_draft、publication_repository.channel_source、plan.target、matches 與渠道 if_match | test_draft_guard、changed、stale、test_offline_requires_the_exact_channel_content_and_evidence |
+| 訂單異動與彙整 | schedule.follow_order_change、event、summary，未變更原成交條件 | test_periodic_work 核對同案、跨租戶拒絕、重播及異常 outbox |
+
+- 5b3fc93 [初版 PostgreSQL 16](https://github.com/ajoe734/travel-ai-platform/actions/runs/50590838977/job/156104214733) 的 pytest tests/db -v 退出 0，816 通過。dd335a9 [擴充批次與人工接續](https://github.com/ajoe734/travel-ai-platform/actions/runs/50591269416/job/156105548923) 同命令退出 0，821 通過，含全部 11 個排程情境。
+- d7eb1dab75f8cb324a7544cfb2ac8f800d3ed1a8 加入 outbox 與已綁定執行授權的核對。Python 虛擬環境採 db/requirements.txt。python -m pytest -q tests/full_v1/publication 為 109 通過，python -m pytest -q tests --ignore=tests/db 為 2956 通過，以上均退出 0。python3 scripts/validate_repository.py 通過，原件 12、連結 827、JavaScript 5。git diff --check origin/dev 退出 0。
+- VM 未設定 ENG02_ADMIN_DATABASE_URL，本機先前 DB 專項 40 略過，擴充後單檔 11 略過，均不計入通過。未執行瀏覽器、真實渠道寫入、通知送達或正式部署。真實供應商的條件寫入及查回語意仍需外部驗收。
+- d7eb1da 的 [PostgreSQL 16 與 outbox 重播檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/50591586187/job/156106487503) 以 pytest tests/db -v 退出 0，821 通過，包含上述 11 例。該次 validate、db-migration-lifecycle 也通過。交審提交僅續補本節證據，候選 SHA 的 CI 以同版 PR 為準。
