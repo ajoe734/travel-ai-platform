@@ -157,8 +157,40 @@ class DeliveryLookupTests(DispatchEnvironmentIsolation, unittest.TestCase):
             self.assertTrue(history.ok, history.error)
             self.assertEqual(history.payload, self.children)
         self.assertIsNone(self.board.get_task(self.state, self.first))
-        self.assertFalse(self.query("start", self.first).ok)
+        start = run_task_board_command(self.config, "start", [self.first, "Restart"],
+                                       environ={"AI_NAME": "Codex"})
+        self.assertIn("Unknown task", start.error)
+        assign = run_task_board_command(self.config, "assign", [self.first, "Codex", "Antigravity"])
+        self.assertIn("Cannot assign archived task", assign.error)
         self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_next_read_sees_new_generation_after_retention_moves_again(self):
+        first = self.query("development-history", self.parent)
+        self.assertEqual(first.payload, self.children)
+        new = dict(self.children[-1], id=self.first + "-19", candidate_generation="new", merge_sha="a" * 40)
+        self.state["tasks"].append(new)
+        self.board.save_state(self.state)
+        self.assertIn(self.first + "-3", self.state["archived_task_ids"])
+        second = self.query("development-history", self.parent)
+        self.assertEqual(second.payload, self.children + [new])
+        self.assertEqual(self.query("development-history", self.parent).payload, second.payload)
+        self.assertEqual(self.query("show", self.parent).payload, self.state["tasks"][0])
+
+    def test_live_shadow_and_incomplete_evidence(self):
+        # Simulate a live ID that also occurs in an older archive snapshot.
+        live = dict(self.children[0], status="acceptance", merge_sha="c" * 40)
+        self.state["tasks"].append(live)
+        self.board.STATUS_FILE.write_text(json.dumps(self.state))
+        self.assertEqual(self.query("show", self.first).payload, live)
+        self.assertIn("Invalid development evidence", self.query("development-history", self.parent).error)
+        live["status"] = "done"
+        self.board.STATUS_FILE.write_text(json.dumps(self.state))
+        self.assertEqual(self.query("development-history", self.parent).payload[0], live)
+        for field, value in (("merge_sha", "short"), ("candidate_generation", ""),
+                             ("development_for", "OTHER"), ("merge_sha", self.children[1]["merge_sha"])):
+            self.state["tasks"][-1] = dict(live, **{field: value})
+            self.board.STATUS_FILE.write_text(json.dumps(self.state))
+            self.assertIn("Invalid development evidence", self.query("development-history", self.parent).error)
 
     def test_missing_conflicting_and_wrong_parent_evidence(self):
         archive = self.board.TASK_ARCHIVE_FILE

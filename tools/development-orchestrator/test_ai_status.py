@@ -1840,8 +1840,37 @@ class ArchiveRetentionTests(unittest.TestCase):
         self.assertEqual(self.state["archived_task_ids"], ["A", "B"])
         lines = self.path.read_bytes().splitlines()
         self.assertEqual([json.loads(line)["id"] for line in (lines[0], *lines[2:])], ["A", "B"])
-        with mock.patch("builtins.print"):
-            self.assertEqual(ai_status.command_show(self.state, ["B"])["title"], "完成")
+        self.assertEqual(ai_status.command_show(self.state, ["B"])["title"], "完成")
+
+    def test_second_write_fails_then_board_save_replays_without_duplicates(self):
+        real_open = Path.open
+
+        def failing_open(path, *args, **kwargs):
+            stream = real_open(path, *args, **kwargs)
+            if path != self.path:
+                return stream
+            write = stream.write
+
+            def interrupted(data):
+                if stream.tell():
+                    write(data[:8])
+                    raise OSError("interrupted second record")
+                return write(data)
+
+            stream.write = interrupted
+            return stream
+
+        with mock.patch.object(Path, "open", failing_open):
+            ai_status.prune_state_for_size(self.state)
+        self.assertEqual(self.state, {"tasks": self.tasks})
+        self.assertEqual(json.loads(self.path.read_bytes().splitlines()[0])["id"], "A")
+        retry = copy.deepcopy(self.state)
+        ai_status.prune_state_for_size(self.state)
+        saved = self.path.read_bytes()
+        ai_status.prune_state_for_size(retry)
+        self.assertEqual(self.path.read_bytes(), saved)
+        self.assertEqual(retry, {"tasks": [], "archived_task_ids": ["A", "B"]})
+        self.assertEqual([ai_status.command_show(retry, [key]) for key in ("A", "B")], self.tasks)
 
     def test_conflicting_body_never_replaces_live_task(self):
         self.path.write_text(json.dumps(dict(self.tasks[0], title="舊版")) + "\n")

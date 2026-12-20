@@ -1046,15 +1046,15 @@ def prune_state_for_size(state: dict[str, Any]) -> None:
         if len(done) > keep:
             dropped = done[:-keep] if keep > 0 else done
             archived = state.get("archived_task_ids", [])
-            if isinstance(archived, list):
+            if isinstance(archived, list) and all(isinstance(key, str) for key in archived):
                 # Never prune another row sharing a candidate's ID.
                 counts = Counter(t.get("id") for t in tasks)
                 unique = [t for t in dropped if t.get("id") and counts[t["id"]] == 1]
                 confirmed = archive_task_bodies(unique) if unique else set()
                 if confirmed:
                     state["tasks"] = [t for t in tasks if t.get("id") not in confirmed]
-                    known = set(archived)
-                    archived.extend(t["id"] for t in unique if t["id"] in confirmed and t["id"] not in known)
+                    new_ids = confirmed.difference(archived)
+                    archived.extend(t["id"] for t in unique if t["id"] in new_ids)
                     state["archived_task_ids"] = archived
 
     blockers = state.get("blockers")
@@ -2993,7 +2993,6 @@ def command_show(state: dict[str, Any], args: list[str]) -> dict[str, Any]:
         if task_id not in _archived_ids(state):
             raise SystemExit(f"Task not found: {task_id}")
         task = _read_archived({task_id})[task_id]
-    print(json.dumps(task, ensure_ascii=False, indent=2))
     return task
 
 
@@ -3016,6 +3015,7 @@ def command_development_history(state: dict[str, Any], args: list[str]) -> list[
         raise SystemExit(f"No development history: {parent}")
     deliveries = []
     generations = set()
+    merges = set()
     for n in range(1, len(children) + 1):
         key = f"{parent}-DEV" + (f"-{n}" if n > 1 else "")
         task = children.get(key)
@@ -3023,13 +3023,20 @@ def command_development_history(state: dict[str, Any], args: list[str]) -> list[
             raise SystemExit(f"Missing development generation: {key}")
         generation = task.get("candidate_generation")
         merge = task.get("merge_sha")
-        if (task.get("development_for") != parent or task.get("status") != "done"
-                or not isinstance(generation, str) or not generation.strip() or generation in generations
-                or not isinstance(merge, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", merge)):
+        if (
+            task.get("development_for") != parent
+            or task.get("status") != "done"
+            or not isinstance(generation, str)
+            or not generation.strip()
+            or generation in generations
+            or not isinstance(merge, str)
+            or not re.fullmatch(r"[0-9a-fA-F]{40}", merge)
+            or merge.lower() in merges
+        ):
             raise SystemExit(f"Invalid development evidence: {key}")
         generations.add(generation)
+        merges.add(merge.lower())
         deliveries.append(task)
-    print(json.dumps(deliveries, ensure_ascii=False, indent=2))
     return deliveries
 
 
@@ -3127,7 +3134,9 @@ def execute_command(command: str, args: list[str]) -> Any:
 
 def main(argv: list[str]) -> int:
     command = argv[1] if len(argv) > 1 else "sync"
-    execute_command(command, argv[2:])
+    payload = execute_command(command, argv[2:])
+    if command in {"show", "development-history"}:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
 
