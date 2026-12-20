@@ -209,6 +209,13 @@ def test_verify_completion_postcondition_and_stored_evidence_rules():
     ) == (True, ())
     for patch, reason in [
         ({"external_ref": "inbox:1"}, "MISSING_EXTERNAL_REF"),
+        ({"external_ref": "{}"}, "MISSING_EXTERNAL_REF"),
+        ({"external_ref": "[]"}, "MISSING_EXTERNAL_REF"),
+        ({"external_ref": "True"}, "MISSING_EXTERNAL_REF"),
+        ({"external_ref": "False"}, "MISSING_EXTERNAL_REF"),
+        ({"external_ref": {}}, "MISSING_EXTERNAL_REF"),
+        ({"external_ref": []}, "MISSING_EXTERNAL_REF"),
+        ({"external_ref": True}, "MISSING_EXTERNAL_REF"),
         ({"source_account": "acct-b"}, "SOURCE_ACCOUNT_MISMATCH"),
         ({"source_revision": "9"}, "SOURCE_REVISION_MISMATCH"),
         ({"environment": "MOCK"}, "ENVIRONMENT_MISMATCH"),
@@ -216,4 +223,109 @@ def test_verify_completion_postcondition_and_stored_evidence_rules():
         ok_ev, reasons = policy.verify_stored_completion_evidence(
             task=task, evidence={**good_ev, **patch}, expected_account_id="acct-a", expected_environment="SANDBOX"
         )
-        assert not ok_ev and reason in reasons
+        assert not ok_ev and reason in reasons, (patch, reasons)
+
+    from datetime import datetime, timezone
+
+    assert policy.verify_stored_completion_evidence(
+        task=task,
+        evidence={**good_ev, "verified_at": datetime(2026, 12, 17, 1, 5, tzinfo=timezone.utc)},
+        expected_account_id="acct-a",
+        expected_environment="SANDBOX",
+    ) == (True, ())
+
+    # Strict ID validation on external_ref, listing_id, and observed_payload.listing_id
+    invalid_ids = [{}, [], True, False, 123, "", "   ", "{}", "[]", "null", "true", "false", "inbox:1", "bad id"]
+    for bad_id in invalid_ids:
+        r_ext = policy.verify_completion_postcondition(**{**base, "external_ref": bad_id})
+        assert not r_ext.valid and r_ext.external_ref is None, (bad_id, r_ext)
+        r_lst = policy.verify_completion_postcondition(**{**base, "external_ref": None, "listing_id": bad_id})
+        assert not r_lst.valid and r_lst.external_ref is None, (bad_id, r_lst)
+        r_pay = policy.verify_completion_postcondition(
+            **{**base, "external_ref": None, "observed_payload": {"listing_id": bad_id}}
+        )
+        assert not r_pay.valid and r_pay.external_ref is None, (bad_id, r_pay)
+
+    # Valid listing_id in observed_payload passes; valid external_ref + invalid payload listing_id fails
+    r_valid_payload_id = policy.verify_completion_postcondition(
+        **{**base, "external_ref": None, "observed_payload": {"listing_id": "ota-listing-1"}}
+    )
+    assert r_valid_payload_id.valid and r_valid_payload_id.external_ref == "ota-listing-1"
+
+    r_mixed_invalid = policy.verify_completion_postcondition(
+        **{**base, "external_ref": "ota-listing-1", "observed_payload": {"listing_id": {}}}
+    )
+    assert not r_mixed_invalid.valid and "INVALID_LISTING_ID" in r_mixed_invalid.reasons
+    assert r_mixed_invalid.external_ref is None
+
+
+def test_notification_postcondition_requires_positive_delivery_or_acceptance():
+    common = dict(
+        operation="notification.send",
+        source_account="acct-a",
+        environment="MOCK",
+        external_ref="msg-1",
+        source_revision="1",
+    )
+    for pc in ({"delivery_requirement": "DELIVERED"}, {}):
+        for bad_payload in (
+            None,
+            {},
+            {"delivery_status": "UNDELIVERED"},
+            {"delivery_status": "ACCEPTED"},
+            {"delivery_status": "QUEUED"},
+            {"delivery_status": "PENDING"},
+            {"delivery_status": "FAILED"},
+            {"delivery_status": "UNKNOWN_CUSTOM"},
+            {"delivery_status": {}},
+            {"delivery_status": []},
+            {"delivery_status": True},
+        ):
+            res = policy.verify_completion_postcondition(**common, postcondition=pc, observed_payload=bad_payload)
+            assert not res.valid and "NOTIFICATION_NOT_DELIVERED" in res.reasons, (pc, bad_payload, res)
+        ok_deliv = policy.verify_completion_postcondition(
+            **common, postcondition=pc, observed_payload={"delivery_status": "DELIVERED"}
+        )
+        assert ok_deliv.valid and ok_deliv.evidence_type == "NOTIFICATION_DELIVERED"
+        wrong_ev = policy.verify_completion_postcondition(
+            **common,
+            postcondition=pc,
+            evidence_type="NOTIFICATION_ACCEPTED",
+            observed_payload={"delivery_status": "DELIVERED"},
+        )
+        assert not wrong_ev.valid and "EVIDENCE_TYPE_MISMATCH" in wrong_ev.reasons
+
+    acc_pc = {"delivery_requirement": "ACCEPTED"}
+    for bad_payload in (
+        None,
+        {},
+        {"delivery_status": "QUEUED"},
+        {"delivery_status": "PENDING"},
+        {"delivery_status": "UNDELIVERED"},
+        {"delivery_status": "FAILED"},
+        {"delivery_status": "UNKNOWN_CUSTOM"},
+        {"delivery_status": {}},
+        {"delivery_status": True},
+    ):
+        res = policy.verify_completion_postcondition(**common, postcondition=acc_pc, observed_payload=bad_payload)
+        assert not res.valid and "NOTIFICATION_NOT_ACCEPTED" in res.reasons, (bad_payload, res)
+    for good_status in ("ACCEPTED", "DELIVERED"):
+        ok_acc = policy.verify_completion_postcondition(
+            **common, postcondition=acc_pc, observed_payload={"delivery_status": good_status}
+        )
+        assert ok_acc.valid and ok_acc.evidence_type == "NOTIFICATION_ACCEPTED"
+    wrong_acc_ev = policy.verify_completion_postcondition(
+        **common,
+        postcondition=acc_pc,
+        evidence_type="NOTIFICATION_DELIVERED",
+        observed_payload={"delivery_status": "ACCEPTED"},
+    )
+    assert not wrong_acc_ev.valid and "EVIDENCE_TYPE_MISMATCH" in wrong_acc_ev.reasons
+
+    for bad_req in ("BOGUS", {}):
+        r_bad_req = policy.verify_completion_postcondition(
+            **common,
+            postcondition={"delivery_requirement": bad_req},
+            observed_payload={"delivery_status": "DELIVERED"},
+        )
+        assert not r_bad_req.valid and "UNKNOWN_POSTCONDITION_EVIDENCE_TYPE" in r_bad_req.reasons

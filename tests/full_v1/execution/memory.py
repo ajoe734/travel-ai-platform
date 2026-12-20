@@ -11,7 +11,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Mapping
 
 from services.execution import policy
 
@@ -1070,7 +1070,7 @@ class InMemoryWorkbenchRepository:
             "observed_sales_state": observed_sales_state,
             "channel": channel,
             "evidence_type": evidence_type,
-            "observed_payload": dict(observed_payload) if observed_payload is not None else None,
+            "observed_payload": dict(observed_payload) if isinstance(observed_payload, Mapping) else observed_payload,
             "waiting_on": waiting_on,
         }
         raw_hash = _canonical_hash(raw_payload)
@@ -1204,7 +1204,9 @@ class InMemoryWorkbenchRepository:
                     snap_acc = snap_acc.get("id")
                 eff_acc = exp_acc or (str(snap_acc) if snap_acc else None)
                 non_ok_reasons: list[str] = []
-                if connector_account_id is not None and eff_acc is not None and str(connector_account_id).strip() != str(eff_acc).strip():
+                if connector_account_id is not None and eff_acc is not None and (
+                    not isinstance(connector_account_id, str) or connector_account_id.strip() != str(eff_acc).strip()
+                ):
                     non_ok_reasons.append("SOURCE_ACCOUNT_MISMATCH")
                 if environment is not None and exp_env is not None:
                     if inbox_env is None or inbox_env != exp_env:
@@ -1229,11 +1231,7 @@ class InMemoryWorkbenchRepository:
                     set(verification_reasons)
                     & {"SOURCE_ACCOUNT_MISMATCH", "ENVIRONMENT_MISMATCH", "MISSING_SOURCE_ACCOUNT"}
                 )
-                safe_ext_ref = (
-                    external_ref
-                    if external_ref is not None and not str(external_ref).strip().lower().startswith("inbox:")
-                    else None
-                )
+                safe_ext_ref = policy.validate_external_id(external_ref)
                 if norm_outcome == "SUCCEEDED" and not untrusted and lease["status"] != "UNKNOWN":
                     new_status = "VERIFYING"
                 elif lease["status"] in ("UNKNOWN", "WAITING", "VERIFYING"):
@@ -1312,7 +1310,7 @@ class InMemoryWorkbenchRepository:
             )
             self._append_work_event_unlocked(
                 tenant_id, work_id, "execution.inbound_event_applied",
-                {"task_id": task_id, "source_sequence": source_sequence, "outcome": norm_outcome, "waiting_on": waiting_on, "fail_reason": fail_reason},
+                {"task_id": task_id, "source_sequence": source_sequence, "outcome": norm_outcome, "external_ref": resolved_external_ref, "waiting_on": waiting_on, "fail_reason": fail_reason},
                 now,
             )
             self._inbox[key]["processing_status"] = "PROCESSED"

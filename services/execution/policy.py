@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Iterable, Mapping
 
 TERMINAL = frozenset({"DONE", "FAILED", "CANCELLED"})
@@ -23,24 +24,73 @@ _NON_CONFIRMED_BOOKING_STATES = frozenset(
     {"PENDING", "SUBMITTED", "WAITING", "UNKNOWN", "FAILED", "REJECTED", "CANCELLED", "DRAFT"}
 )
 _REFUND_TERMINAL_STATES = frozenset({"REFUNDED", "SUCCEEDED", "SETTLED", "COMPLETED"})
-_NON_DELIVERED_NOTIFICATION_STATES = frozenset(
-    {"ACCEPTED", "QUEUED", "PENDING", "SUBMITTED", "SENDING", "UNKNOWN", "FAILED", "BOUNCED", "REJECTED"}
+DELIVERED_NOTIFICATION_STATES = frozenset({"DELIVERED"})
+ACCEPTED_NOTIFICATION_STATES = frozenset({"ACCEPTED", "DELIVERED"})
+_INVALID_ID_LITERALS = frozenset(
+    {"{}", "[]", "()", "null", "none", "undefined", "true", "false", "nan"}
 )
 
 
-def _clean_str(value: Any) -> str | None:
-    if value is None:
+def _strict_str(value: Any) -> str | None:
+    """Accept only non-blank str; never stringify objects, containers, booleans, or numbers."""
+    if not isinstance(value, str):
         return None
+    stripped = value.strip()
+    return stripped if stripped else None
+
+
+def _clean_expected_revision(value: Any) -> str | None:
+    """Expected revision from task postcondition/snapshot: accepts non-blank str or non-bool int."""
     if isinstance(value, str):
         stripped = value.strip()
         return stripped if stripped else None
-    stripped = str(value).strip()
-    return stripped if stripped else None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return None
+
+
+def _is_timestamp_present(value: Any) -> bool:
+    """Accept psycopg datetime or non-blank ISO string for persisted timestamp columns."""
+    if isinstance(value, datetime):
+        return True
+    return _strict_str(value) is not None
+
+
+def validate_external_id(value: Any) -> str | None:
+    """Strictly validate an external_ref / listing_id (SD §7 & VerifiedEvidence schema).
+
+    Requires a non-blank str without whitespace/control characters, not starting with
+    synthetic ``inbox:``, not an empty/placeholder container/bool/null literal, and
+    containing at least one alphanumeric character.
+    """
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+        return None
+    lower = stripped.lower()
+    if lower.startswith("inbox:") or lower in _INVALID_ID_LITERALS:
+        return None
+    if not any(ch.isalnum() for ch in stripped):
+        return None
+    return stripped
+
+
+def _validate_identifier_str(value: Any) -> str | None:
+    """Strict non-placeholder identifier string (used for source_account / source_revision)."""
+    cleaned = _strict_str(value)
+    if cleaned is None:
+        return None
+    if cleaned.lower() in _INVALID_ID_LITERALS or not any(ch.isalnum() for ch in cleaned):
+        return None
+    return cleaned
 
 
 def normalize_evidence_environment(value: Any) -> str | None:
     """Normalize evidence/connector environment to DB-canonical PRODUCTION/SANDBOX/MOCK."""
-    raw = _clean_str(value)
+    raw = _strict_str(value)
     if raw is None:
         return None
     upper = raw.upper()
@@ -56,7 +106,7 @@ def expected_evidence_type(
 ) -> str | None:
     """Resolve the required CompletionEvidence type for an operation/postcondition."""
     pc = postcondition or {}
-    explicit = _clean_str(pc.get("evidence_type"))
+    explicit = _strict_str(pc.get("evidence_type"))
     if explicit is not None:
         return explicit
     op = str(operation or "")
@@ -69,8 +119,18 @@ def expected_evidence_type(
     if op.startswith("credit."):
         return "CREDIT_GRANT_VERIFIED"
     if op.startswith("notification."):
-        req = (_clean_str(pc.get("delivery_requirement")) or "DELIVERED").upper()
-        return "NOTIFICATION_ACCEPTED" if req == "ACCEPTED" else "NOTIFICATION_DELIVERED"
+        raw_req = pc.get("delivery_requirement")
+        if raw_req is None:
+            return "NOTIFICATION_DELIVERED"
+        req = _strict_str(raw_req)
+        if req is None:
+            return None
+        upper = req.upper()
+        if upper == "ACCEPTED":
+            return "NOTIFICATION_ACCEPTED"
+        if upper == "DELIVERED":
+            return "NOTIFICATION_DELIVERED"
+        return None
     if op.startswith("service_revision."):
         return "SERVICE_REVISION_VERIFIED"
     return None
@@ -95,7 +155,7 @@ def _expected_source_revision(
         snapshot.get("service_version"),
         snapshot.get("resource_revision"),
     ):
-        cleaned = _clean_str(candidate)
+        cleaned = _clean_expected_revision(candidate)
         if cleaned is not None:
             return cleaned
     return None
@@ -107,9 +167,9 @@ def _expected_account_from_snapshot(snapshot: Mapping[str, Any]) -> str | None:
         if raw is None:
             continue
         if isinstance(raw, Mapping):
-            cleaned = _clean_str(raw.get("id"))
+            cleaned = _validate_identifier_str(raw.get("id"))
         else:
-            cleaned = _clean_str(raw)
+            cleaned = _validate_identifier_str(raw)
         if cleaned is not None:
             return cleaned
     return None
@@ -139,18 +199,22 @@ def verify_completion_postcondition(
     """
     pc = dict(postcondition or {})
     snap = dict(request_snapshot or {})
-    payload = dict(observed_payload or {})
     reasons: list[str] = []
+    if observed_payload is not None and not isinstance(observed_payload, Mapping):
+        reasons.append("INVALID_OBSERVED_PAYLOAD")
+        payload: dict[str, Any] = {}
+    else:
+        payload = dict(observed_payload or {})
 
     req_ev_type = expected_evidence_type(operation, pc)
-    provided_ev_type = _clean_str(evidence_type)
+    provided_ev_type = _strict_str(evidence_type)
     if req_ev_type is None:
         reasons.append("UNKNOWN_POSTCONDITION_EVIDENCE_TYPE")
     elif provided_ev_type is not None and provided_ev_type != req_ev_type:
         reasons.append("EVIDENCE_TYPE_MISMATCH")
 
-    src_account = _clean_str(source_account)
-    exp_account = _clean_str(expected_account_id) or _expected_account_from_snapshot(snap)
+    src_account = _validate_identifier_str(source_account)
+    exp_account = _validate_identifier_str(expected_account_id) or _expected_account_from_snapshot(snap)
     if src_account is None:
         reasons.append("MISSING_SOURCE_ACCOUNT")
     elif exp_account is not None and src_account != exp_account:
@@ -166,19 +230,38 @@ def verify_completion_postcondition(
     elif exp_env is not None and norm_env != exp_env:
         reasons.append("ENVIRONMENT_MISMATCH")
 
-    clean_ext = _clean_str(external_ref)
-    clean_listing = _clean_str(listing_id or payload.get("listing_id"))
-    if clean_ext is not None and clean_listing is not None and clean_ext != clean_listing:
+    ext_provided = external_ref is not None
+    clean_ext = validate_external_id(external_ref) if ext_provided else None
+    if ext_provided and clean_ext is None:
+        reasons.append("INVALID_EXTERNAL_REF")
+
+    listing_provided = listing_id is not None
+    payload_listing_provided = "listing_id" in payload and payload.get("listing_id") is not None
+    clean_listing = validate_external_id(listing_id) if listing_provided else None
+    clean_payload_listing = (
+        validate_external_id(payload.get("listing_id")) if payload_listing_provided else None
+    )
+    if (listing_provided and clean_listing is None) or (
+        payload_listing_provided and clean_payload_listing is None
+    ):
+        reasons.append("INVALID_LISTING_ID")
+    if clean_listing is not None and clean_payload_listing is not None and clean_listing != clean_payload_listing:
         reasons.append("LISTING_ID_MISMATCH")
-    resolved_ref = clean_ext or clean_listing
-    if resolved_ref is None or resolved_ref.lower().startswith("inbox:"):
+    resolved_listing = clean_listing or clean_payload_listing
+    if clean_ext is not None and resolved_listing is not None and clean_ext != resolved_listing:
+        reasons.append("LISTING_ID_MISMATCH")
+
+    resolved_ref = clean_ext or resolved_listing
+    if resolved_ref is None:
         reasons.append("MISSING_EXTERNAL_REF")
     else:
-        exp_ref = _clean_str(pc.get("listing_id") or pc.get("external_ref"))
-        if exp_ref is not None and resolved_ref != exp_ref:
-            reasons.append("EXTERNAL_REF_MISMATCH")
+        exp_ref_raw = pc.get("listing_id") if pc.get("listing_id") is not None else pc.get("external_ref")
+        if exp_ref_raw is not None:
+            exp_ref = validate_external_id(exp_ref_raw)
+            if exp_ref is None or resolved_ref != exp_ref:
+                reasons.append("EXTERNAL_REF_MISMATCH")
 
-    src_rev = _clean_str(source_revision)
+    src_rev = _validate_identifier_str(source_revision)
     exp_rev = _expected_source_revision(pc, snap)
     if src_rev is None:
         reasons.append("MISSING_SOURCE_REVISION")
@@ -187,44 +270,61 @@ def verify_completion_postcondition(
 
     op = str(operation or "")
     if op.startswith("publication."):
-        raw_sales = (
-            observed_sales_state
-            if observed_sales_state is not None
-            else (payload.get("observed_sales_state") or payload.get("sales_state"))
-        )
-        sales_state = _clean_str(raw_sales)
+        if observed_sales_state is not None:
+            raw_sales = observed_sales_state
+        elif "observed_sales_state" in payload and payload.get("observed_sales_state") is not None:
+            raw_sales = payload.get("observed_sales_state")
+        else:
+            raw_sales = payload.get("sales_state")
+        sales_state = _strict_str(raw_sales)
         allowed_raw = pc.get("required_sales_states")
         allowed_states = (
-            frozenset(str(s).strip().upper() for s in allowed_raw if str(s).strip())
+            frozenset(s.strip().upper() for s in allowed_raw if isinstance(s, str) and s.strip())
             if isinstance(allowed_raw, (list, tuple, set, frozenset)) and allowed_raw
             else LIVE_PUBLICATION_STATES
         )
         if sales_state is None or sales_state.upper() not in allowed_states:
             reasons.append("MISSING_OR_INVALID_SALES_STATE")
 
-        obs_ch = _clean_str(channel if channel is not None else payload.get("channel"))
-        exp_ch = _clean_str(snap.get("channel"))
+        obs_ch = _strict_str(channel if channel is not None else payload.get("channel"))
+        exp_ch = _strict_str(snap.get("channel"))
         if exp_ch is not None and obs_ch is not None and obs_ch.upper() != exp_ch.upper():
             reasons.append("CHANNEL_MISMATCH")
     elif op.startswith(("booking.", "supplier.")):
-        raw_status = _clean_str(payload.get("booking_status") or payload.get("status"))
-        req_status = _clean_str(pc.get("required_status"))
+        raw_status = _strict_str(
+            payload.get("booking_status")
+            if "booking_status" in payload and payload.get("booking_status") is not None
+            else payload.get("status")
+        )
+        req_status = _strict_str(pc.get("required_status"))
         if req_status is not None and (raw_status is None or raw_status.upper() != req_status.upper()):
             reasons.append("BOOKING_STATUS_MISMATCH")
         elif raw_status is not None and raw_status.upper() in _NON_CONFIRMED_BOOKING_STATES:
             reasons.append("BOOKING_STATUS_NOT_CONFIRMED")
     elif op.startswith("refund."):
-        raw_status = _clean_str(payload.get("refund_status") or payload.get("status"))
+        raw_status = _strict_str(
+            payload.get("refund_status")
+            if "refund_status" in payload and payload.get("refund_status") is not None
+            else payload.get("status")
+        )
         if raw_status is not None and raw_status.upper() not in _REFUND_TERMINAL_STATES:
             reasons.append("REFUND_STATUS_NOT_FINAL")
         for key in ("payment_id", "amount", "currency"):
             if key in pc and pc[key] is not None and payload.get(key) != pc[key]:
                 reasons.append(f"REFUND_{key.upper()}_MISMATCH")
     elif op.startswith("notification."):
+        raw_delivery = (
+            payload.get("delivery_status")
+            if "delivery_status" in payload and payload.get("delivery_status") is not None
+            else payload.get("status")
+        )
+        delivery_status = _strict_str(raw_delivery)
         if req_ev_type == "NOTIFICATION_DELIVERED":
-            raw_status = _clean_str(payload.get("delivery_status") or payload.get("status"))
-            if raw_status is not None and raw_status.upper() in _NON_DELIVERED_NOTIFICATION_STATES:
+            if delivery_status is None or delivery_status.upper() not in DELIVERED_NOTIFICATION_STATES:
                 reasons.append("NOTIFICATION_NOT_DELIVERED")
+        elif req_ev_type == "NOTIFICATION_ACCEPTED":
+            if delivery_status is None or delivery_status.upper() not in ACCEPTED_NOTIFICATION_STATES:
+                reasons.append("NOTIFICATION_NOT_ACCEPTED")
 
     return PostconditionVerification(
         valid=not reasons,
@@ -232,7 +332,7 @@ def verify_completion_postcondition(
         evidence_type=req_ev_type,
         source_account=src_account,
         environment=norm_env,
-        external_ref=resolved_ref if (resolved_ref and not resolved_ref.lower().startswith("inbox:")) else None,
+        external_ref=resolved_ref if not reasons else None,
         source_revision=src_rev,
     )
 
@@ -250,12 +350,12 @@ def verify_stored_completion_evidence(
     reasons: list[str] = []
 
     req_ev_type = expected_evidence_type(str(task.get("operation") or ""), pc)
-    ev_type = _clean_str(evidence.get("evidence_type"))
+    ev_type = _strict_str(evidence.get("evidence_type"))
     if req_ev_type is None or ev_type != req_ev_type:
         reasons.append("EVIDENCE_TYPE_MISMATCH")
 
-    src_account = _clean_str(evidence.get("source_account"))
-    exp_account = _clean_str(expected_account_id) or _expected_account_from_snapshot(snap)
+    src_account = _validate_identifier_str(evidence.get("source_account"))
+    exp_account = _validate_identifier_str(expected_account_id) or _expected_account_from_snapshot(snap)
     if src_account is None:
         reasons.append("MISSING_SOURCE_ACCOUNT")
     elif exp_account is not None and src_account != exp_account:
@@ -271,26 +371,28 @@ def verify_stored_completion_evidence(
     elif exp_env is not None and norm_env != exp_env:
         reasons.append("ENVIRONMENT_MISMATCH")
 
-    ext_ref = _clean_str(evidence.get("external_ref"))
-    if ext_ref is None or ext_ref.lower().startswith("inbox:"):
+    ext_ref = validate_external_id(evidence.get("external_ref"))
+    if ext_ref is None:
         reasons.append("MISSING_EXTERNAL_REF")
     else:
-        exp_ref = _clean_str(pc.get("listing_id") or pc.get("external_ref"))
-        if exp_ref is not None and ext_ref != exp_ref:
-            reasons.append("EXTERNAL_REF_MISMATCH")
+        exp_ref_raw = pc.get("listing_id") if pc.get("listing_id") is not None else pc.get("external_ref")
+        if exp_ref_raw is not None:
+            exp_ref = validate_external_id(exp_ref_raw)
+            if exp_ref is None or ext_ref != exp_ref:
+                reasons.append("EXTERNAL_REF_MISMATCH")
 
-    src_rev = _clean_str(evidence.get("source_revision"))
+    src_rev = _validate_identifier_str(evidence.get("source_revision"))
     exp_rev = _expected_source_revision(pc, snap)
     if src_rev is None:
         reasons.append("MISSING_SOURCE_REVISION")
     elif exp_rev is not None and src_rev != exp_rev:
         reasons.append("SOURCE_REVISION_MISMATCH")
 
-    if not _clean_str(evidence.get("verified_at")):
+    if not _is_timestamp_present(evidence.get("verified_at")):
         reasons.append("MISSING_VERIFIED_AT")
-    if not _clean_str(evidence.get("payload_hash")):
+    if not _strict_str(evidence.get("payload_hash")):
         reasons.append("MISSING_PAYLOAD_HASH")
-    if not _clean_str(evidence.get("verifier_version")):
+    if not _strict_str(evidence.get("verifier_version")):
         reasons.append("MISSING_VERIFIER_VERSION")
 
     return (not reasons, tuple(reasons))

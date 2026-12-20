@@ -8,7 +8,7 @@ import hashlib
 import json
 import uuid
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from . import policy
 
@@ -688,7 +688,7 @@ def process_inbound_event(
         "observed_sales_state": observed_sales_state,
         "channel": channel,
         "evidence_type": evidence_type,
-        "observed_payload": dict(observed_payload) if observed_payload is not None else None,
+        "observed_payload": dict(observed_payload) if isinstance(observed_payload, Mapping) else observed_payload,
         "waiting_on": waiting_on,
     }
     raw_hash = _canonical_hash(raw_payload)
@@ -833,7 +833,9 @@ def process_inbound_event(
             snap_acc = snap_acc.get("id")
         exp_acc = expected_account_id or (str(snap_acc) if snap_acc else None)
         non_ok_reasons: list[str] = []
-        if connector_account_id is not None and exp_acc is not None and str(connector_account_id).strip() != str(exp_acc).strip():
+        if connector_account_id is not None and exp_acc is not None and (
+            not isinstance(connector_account_id, str) or connector_account_id.strip() != str(exp_acc).strip()
+        ):
             non_ok_reasons.append("SOURCE_ACCOUNT_MISMATCH")
         if environment is not None and expected_environment is not None:
             if inbox_env is None or inbox_env != expected_environment:
@@ -872,11 +874,7 @@ def process_inbound_event(
             set(verification_reasons)
             & {"SOURCE_ACCOUNT_MISMATCH", "ENVIRONMENT_MISMATCH", "MISSING_SOURCE_ACCOUNT"}
         )
-        safe_ext_ref = (
-            external_ref
-            if external_ref is not None and not str(external_ref).strip().lower().startswith("inbox:")
-            else None
-        )
+        safe_ext_ref = policy.validate_external_id(external_ref)
         if norm_outcome == "SUCCEEDED" and not untrusted_source and lease["status"] != "UNKNOWN":
             new_task_status = "VERIFYING"
         elif lease["status"] in ("UNKNOWN", "WAITING", "VERIFYING"):
@@ -1026,7 +1024,7 @@ def process_inbound_event(
         "inbox_event_id": inbox_event_id,
         "source_sequence": source_sequence,
         "outcome": norm_outcome,
-        "external_ref": external_ref,
+        "external_ref": resolved_external_ref,
         "waiting_on": waiting_on,
         "fail_reason": fail_reason or ("external rejected" if new_task_status == "FAILED" else None),
     }

@@ -135,12 +135,29 @@ def test_inbox_dedupe_conflict_stale_and_contradiction_in_pg(
         assert "MISSING_OR_INVALID_SALES_STATE" in bad_state["verification_reasons"]
         assert work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=work_id) == []
 
-        # 6) 序列 2 合法讀回到達 -> DONE + CompletionEvidence + COMPLETED
+        # 5b) 無效 listing_id 型別（空物件、陣列、布林，含高序號 98）-> NEEDS_VERIFICATION、0 證據、不推進序號
+        for idx, bad_id in enumerate(({}, [], True, False)):
+            r_bad_id = engine.process_inbound_event(
+                conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
+                source_event_id=f"evt-bad-id-{idx}", producer="ota", outcome="CONFIRMED",
+                connector_account_id=acct_id, environment="MOCK",
+                external_ref=None, source_revision="1", observed_sales_state="LIVE_VERIFIED",
+                observed_payload={"listing_id": bad_id},
+                channel="WEB", source_sequence=98, now=f"2026-12-16T02:09:{10 + idx:02d}+00:00",
+            )
+            assert not r_bad_id["applied"] and r_bad_id["classification"] == "NEEDS_VERIFICATION"
+            assert "INVALID_LISTING_ID" in r_bad_id["verification_reasons"]
+            assert execution_repository.get_execution_task(conn, tenant_id=tenant_a, task_id=task_id)["status"] == "UNKNOWN"
+            assert work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=work_id) == []
+
+        # 6) 序列 2 合法讀回到達（listing_id 透過 observed_payload 提供）-> DONE + CompletionEvidence + COMPLETED
         valid_kwargs = dict(
             tenant_id=tenant_a, task_id=task_id, source_event_id="evt-2", producer="ota",
             outcome="CONFIRMED", connector_account_id=acct_id, environment="MOCK",
-            external_ref="ota-listing-1", source_revision="1",
-            observed_sales_state="LIVE_VERIFIED", channel="WEB", source_sequence=2,
+            external_ref=None, source_revision="1",
+            observed_sales_state="LIVE_VERIFIED",
+            observed_payload={"listing_id": "ota-listing-1"},
+            channel="WEB", source_sequence=2,
         )
         applied = engine.process_inbound_event(
             conn, event_id=str(uuid.uuid4()), now="2026-12-16T02:10:00+00:00", **valid_kwargs
@@ -215,6 +232,16 @@ def test_invalid_stored_completion_evidence_keeps_work_verifying_in_pg(
             observed_at=NOW, verified_at=NOW, payload_hash="a" * 64, verifier_version="v1",
         )
         assert engine.aggregate_work(conn, tenant_id=tenant_a, work_id=work_id, now=NOW)["status"] == "VERIFYING"
+
+        # 寫入合法帳號/環境/版號但為字串化空物件/陣列/布林 external_ref -> aggregate 仍維持 VERIFYING
+        for bad_ref in ("{}", "[]", "True", "False"):
+            work_repository.create_completion_evidence(
+                conn, tenant_id=tenant_a, evidence_id=str(uuid.uuid4()), work_id=work_id, task_id=task_id,
+                evidence_type="CHANNEL_PUBLICATION_READBACK", source_account=acct_id,
+                environment="MOCK", external_ref=bad_ref, source_revision="2",
+                observed_at=NOW, verified_at=NOW, payload_hash="a" * 64, verifier_version="v1",
+            )
+            assert engine.aggregate_work(conn, tenant_id=tenant_a, work_id=work_id, now=NOW)["status"] == "VERIFYING"
 
         # 補齊合法讀回證據後才 COMPLETED
         good_ev_id = str(uuid.uuid4())
@@ -537,6 +564,31 @@ def test_capability_account_version_and_missing_evidence_fail_closed_to_worker_b
     entry_b_from_a = next(r for r in sched_by_a if r["task_id"] == task_b["id"])
     assert entry_b_from_a["action"] == "BLOCK"
     assert "CONNECTOR_ACCOUNT_MISMATCH" in entry_b_from_a["reasons"]
+    # 驗證已移除替代 I/O 參數 dispatcher=/reconciler=（011997a 獨審 Finding 1）
+    with pytest.raises(TypeError):
+        ExecutionWorker(
+            repo.as_execution_storage(),
+            conn_a,
+            dispatcher=lambda task, now: conn_b.submit_publication(tenant_id, task["business_key"], "WEB", "1", now),
+        )
+    with pytest.raises(TypeError):
+        ExecutionWorker(
+            repo.as_execution_storage(),
+            conn_a,
+            reconciler=lambda task, token, now: conn_b.reconcile(tenant_id, task["business_key"], token, now),
+        )
+    assert calls_a == [] and reconcile_calls_a == [] and calls_b == []
+
+    # 驗證 connector_resolver 錯路由至 A 亦在消耗授權與 claim 前拒絕任務 B
+    bad_router_a = ExecutionWorker(
+        repo.as_execution_storage(), conn_b, connector_resolver=lambda _t, _tk: conn_a
+    )
+    bad_route_res = bad_router_a.dispatch_task(tenant_id, task_b["id"], holder="w-bad-route", now=exec_now)
+    assert bad_route_res["action"] == "BLOCK"
+    assert bad_route_res["outcome"] == "CONNECTOR_MISMATCH"
+    assert "CONNECTOR_ACCOUNT_MISMATCH" in bad_route_res["reasons"]
+    assert calls_a == [] and reconcile_calls_a == [] and calls_b == []
+
     direct_b_from_a = worker_a.dispatch_task(tenant_id, task_b["id"], holder="w-a-direct", now=exec_now)
     assert direct_b_from_a["action"] == "BLOCK"
     assert direct_b_from_a["outcome"] == "CONNECTOR_MISMATCH"
@@ -579,6 +631,10 @@ def test_capability_account_version_and_missing_evidence_fail_closed_to_worker_b
     assert next(r for r in sched_after_b_sent if r["task_id"] == task_b["id"])["action"] == "BLOCK"
     assert worker_a.dispatch_task(tenant_id, task_b["id"], holder="w-a-disp2", now=exec_now)["action"] == "BLOCK"
     assert worker_a.reconcile_task(tenant_id, task_b["id"], holder="w-a-rec", now=exec_now)["action"] == "BLOCK"
+    bad_rec_router = ExecutionWorker(
+        repo.as_execution_storage(), conn_b, connector_resolver=lambda _t, _tk: conn_a
+    )
+    assert bad_rec_router.reconcile_task(tenant_id, task_b["id"], holder="w-bad-rec-route", now=exec_now)["action"] == "BLOCK"
     assert reconcile_calls_a == []
 
     wrong_restarts = [
@@ -615,6 +671,74 @@ def test_capability_account_version_and_missing_evidence_fail_closed_to_worker_b
     assert entry_a["action"] == "DISPATCH"
     assert calls_a == [task_a["business_key"]]
     assert repo.get_task(tenant_id, task_a["id"])["status"] == "WAITING"
+
+
+def test_notification_postcondition_delivered_and_accepted_in_pg(
+    conn, tenant_a, case_factory, work_factory,
+):
+    """Finding 3 回歸（PG）：通知 DELIVERED / ACCEPTED 均須正向驗證，缺狀態/未送達/未知值不建證據且不推進序號。"""
+    acct_id = str(uuid.uuid4())
+    for req_mode, rejected_payloads, accepted_status, exp_ev_type, exp_reason in (
+        (
+            "DELIVERED",
+            [None, {}, {"delivery_status": "UNDELIVERED"}, {"delivery_status": "ACCEPTED"}, {"delivery_status": "UNKNOWN_STATE"}],
+            "DELIVERED",
+            "NOTIFICATION_DELIVERED",
+            "NOTIFICATION_NOT_DELIVERED",
+        ),
+        (
+            "ACCEPTED",
+            [None, {}, {"delivery_status": "UNDELIVERED"}, {"delivery_status": "QUEUED"}, {"delivery_status": "UNKNOWN_STATE"}],
+            "ACCEPTED",
+            "NOTIFICATION_ACCEPTED",
+            "NOTIFICATION_NOT_ACCEPTED",
+        ),
+    ):
+        work_id = work_factory(tenant_a, case_factory(tenant_a))
+        task_id = str(uuid.uuid4())
+        with db.tenant_transaction(conn, tenant_a):
+            execution_repository.create_execution_task(
+                conn, tenant_id=tenant_a, task_id=task_id, work_id=work_id, kind="ACTION",
+                operation="notification.send", business_key=f"notif:{req_mode}:{task_id}", request_hash=HASH,
+                request_snapshot={"channel": "SMS", "account": acct_id, "resource_revision": 1},
+                postcondition_version="v1", postcondition={"delivery_requirement": req_mode},
+            )
+            claimed = execution_repository.claim_unsent_task_for_dispatch(
+                conn, tenant_id=tenant_a, task_id=task_id, holder="w1", now=NOW,
+                lease_until="2026-12-16T00:00:30+00:00",
+            )
+            execution_repository.update_task_status(
+                conn, tenant_id=tenant_a, task_id=task_id, expected_revision=claimed["revision"],
+                new_status="WAITING", fence_token=claimed["lease_fence_token"],
+                next_run_at="2026-12-16T00:01:00+00:00",
+            )
+            execution_repository.release_lease(
+                conn, tenant_id=tenant_a, task_id=task_id, fence_token=claimed["lease_fence_token"]
+            )
+            for idx, payload in enumerate(rejected_payloads):
+                rr = engine.process_inbound_event(
+                    conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
+                    source_event_id=f"notif-{req_mode}-bad-{idx}", producer="notifier", outcome="SUCCEEDED",
+                    connector_account_id=acct_id, environment="MOCK",
+                    external_ref="msg-1", source_revision="1", observed_payload=payload,
+                    source_sequence=50, now=f"2026-12-16T00:02:{idx:02d}+00:00",
+                )
+                assert not rr["applied"] and rr["classification"] == "NEEDS_VERIFICATION"
+                assert exp_reason in rr["verification_reasons"]
+                assert work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=work_id) == []
+                assert work_repository.get_work(conn, tenant_id=tenant_a, work_id=work_id)["status"] != "COMPLETED"
+
+            ok = engine.process_inbound_event(
+                conn, tenant_id=tenant_a, task_id=task_id, event_id=str(uuid.uuid4()),
+                source_event_id=f"notif-{req_mode}-ok", producer="notifier", outcome="SUCCEEDED",
+                connector_account_id=acct_id, environment="MOCK",
+                external_ref="msg-1", source_revision="1",
+                observed_payload={"delivery_status": accepted_status},
+                source_sequence=2, now="2026-12-16T00:03:00+00:00",
+            )
+            assert ok["applied"] and ok["work"]["status"] == "COMPLETED"
+            evs = work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=work_id)
+            assert len(evs) == 1 and evs[0]["evidence_type"] == exp_ev_type
 
 
 def test_dispatch_gate_blocks_undue_and_post_revalidation_source_change_across_entrypoints_in_pg(

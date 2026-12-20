@@ -548,16 +548,12 @@ class ExecutionWorker:
         *,
         lease_seconds: float = 30.0,
         reconcile_after_seconds: float = 60.0,
-        dispatcher: Callable[[dict[str, Any], str], OperationResult] | None = None,
-        reconciler: Callable[[dict[str, Any], str, str], OperationResult] | None = None,
         connector_resolver: Callable[[str, dict[str, Any]], Any | None] | None = None,
     ) -> None:
         self._storage = storage
         self._connector = connector
         self._lease_seconds = lease_seconds
         self._reconcile_after_seconds = reconcile_after_seconds
-        self._dispatcher = dispatcher
-        self._reconciler = reconciler
         self._connector_resolver = connector_resolver
 
     def _resolve_connector(self, tenant_id: str, task: dict[str, Any]) -> Any:
@@ -579,15 +575,14 @@ class ExecutionWorker:
         now: str,
         *,
         simulate_response_lost: bool,
-        connector: Any = None,
+        connector: Any,
     ) -> OperationResult:
-        if self._dispatcher is not None:
-            return self._dispatcher(task, now)
-        target = connector if connector is not None else self._connector
+        if connector is None:
+            raise RuntimeError("validated connector is required for dispatch")
         snap = task.get("request_snapshot") or {}
         channel = snap.get("channel") or "WEB"
         version = str(snap.get("resource_revision") or task["revision"])
-        return target.submit_publication(
+        return connector.submit_publication(
             tenant_id,
             task["business_key"],
             channel,
@@ -603,12 +598,11 @@ class ExecutionWorker:
         token: str,
         now: str,
         *,
-        connector: Any = None,
+        connector: Any,
     ) -> OperationResult:
-        if self._reconciler is not None:
-            return self._reconciler(task, token, now)
-        target = connector if connector is not None else self._connector
-        return target.reconcile(tenant_id, task["business_key"], token, now)
+        if connector is None:
+            raise RuntimeError("validated connector is required for reconcile")
+        return connector.reconcile(tenant_id, task["business_key"], token, now)
 
     def dispatch_task(
         self,
@@ -1002,11 +996,7 @@ class ExecutionWorker:
                 if not ver.valid:
                     new_status = "VERIFYING"
                     obs_outcome = "PENDING"
-                    external_ref = (
-                        result.external_reference
-                        if result.external_reference and not result.external_reference.lower().startswith("inbox:")
-                        else None
-                    )
+                    external_ref = policy.validate_external_id(result.external_reference)
                     next_run = _add_seconds(now, self._reconcile_after_seconds)
                     event_type = "execution.verification_incomplete"
                     event_payload.update({
