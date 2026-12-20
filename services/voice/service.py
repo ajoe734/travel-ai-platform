@@ -17,6 +17,7 @@ from .consent import Verifier, consent_evidence
 from .errors import (PaymentHandoffOwnershipRejected, ResumeChallengeRejected,
                      TransferDestinationRejected, UnsafePaymentHandoff,
                      VoiceSessionNotFound, VoiceStateConflict)
+from .media import TEXT, PolicyLookup, policy_for
 from .query_progress import apply_progress
 from .transfer_followup import GrantLookup, retain_followup
 from .validation import confirmed_fields_are_valid, payment_link_is_safe
@@ -31,10 +32,12 @@ class VoiceService:
                  transfer_destinations: set[str] | None = None,
                  on_duty: Callable[[str, str], bool] | None = None,
                  contact_grant_lookup: GrantLookup | None = None,
+                 media_policy_lookup: PolicyLookup | None = None,
                  consent_verifier: Verifier | None = None, minimum_confidence: float = 1.0) -> None:
         if type(minimum_confidence) not in (int, float) or not 0 < minimum_confidence <= 1:
             raise ValueError("invalid confidence threshold")
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._media_policy = media_policy_lookup
         self._on_duty = on_duty
         self._contact_grant_lookup = contact_grant_lookup
         self._verifier = consent_verifier
@@ -47,7 +50,25 @@ class VoiceService:
         case = case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id)
         if not case:
             raise VoiceSessionNotFound("case not found")
+        self._require_live(tenant_id, case["id"])
         return voice_repository.create_session(conn, tenant_id=tenant_id, session_id=_id(), case_id=case_id, transport=transport, provider_session_ref=provider_session_ref, recording_policy=recording_policy, recording_status="NOTICE_GIVEN" if recording_notice_given is True else "NOT_REQUESTED", case_owner_revision=case["owner_revision"])
+
+    def _require_live(self, tenant_id: str, case_id: str):
+        policy = policy_for(self._media_policy, tenant_id, case_id)
+        if not policy.live:
+            raise VoiceStateConflict("live voice disabled")
+        return policy
+
+    def media_events(self, conn: Any, *, tenant_id: str, session_id: str) -> list[dict[str, Any]]:
+        """供已授權的商家工作區讀取原案合成媒體狀態。"""
+        session = voice_repository.get_session(conn, tenant_id=tenant_id, session_id=session_id)
+        if not session:
+            raise VoiceSessionNotFound("voice session not found")
+        events = voice_repository.media_events(
+            conn, tenant_id=tenant_id, case_id=session["case_id"], session_id=session_id,
+        )
+        events.append(dict(kind="session", id=session["id"], status=session["status"]))
+        return [dict(event, text=TEXT[event["status"]]) for event in events]
 
     def start_session(self, conn: Any, *, tenant_id: str, session_id: str) -> dict[str, Any]:
         try:
@@ -82,6 +103,9 @@ class VoiceService:
         session, case = locked
         if session["status"] != "ACTIVE" or case is None or case["demand_revision"] != expected_demand_revision or case["owner_revision"] != expected_owner_revision or session["case_owner_revision"] != expected_owner_revision:
             raise VoiceStateConflict("stale demand/owner revision or inactive voice session")
+        policy = self._require_live(tenant_id, case["id"])
+        if not voice_repository.ai_owns_case(case):
+            raise VoiceStateConflict("AI no longer owns this case")
         turn_id = _id()
         evidence = None
         if quote_id and status == "CONFIRMED" and transcript_ref and self._verifier:
@@ -91,6 +115,10 @@ class VoiceService:
                         demand_revision=expected_demand_revision, transcript_ref=transcript_ref,
                         confirmed_fields=confirmed_fields)
             evidence = self._verify(conn, session, case, turn, quote_id)
+        # 可信證詞只保留驗證事件識別。一般辨識參照必須另有保存授權。
+        if not policy.retain_transcript and (self._media_policy is not None or not evidence):
+            transcript_ref = None
+            evidence = None
         voice_repository.append_turn(
             conn, tenant_id=tenant_id, turn_id=turn_id, session_id=session_id,
             demand_revision=expected_demand_revision, status=status, transcript_ref=transcript_ref,
@@ -244,6 +272,8 @@ class VoiceService:
     def receive_asynchronous_media(self, conn: Any, *, tenant_id: str, case_id: str, producer_ref: str, source_event_id: str, media_kind: str, asset_ref: str) -> bool:
         if media_kind not in {"AUDIO_MESSAGE", "IMAGE", "VIDEO", "DOCUMENT"}:
             raise VoiceStateConflict("unsupported asynchronous media kind")
+        if media_kind == "AUDIO_MESSAGE" and not policy_for(self._media_policy, tenant_id, case_id).audio_message:
+            raise VoiceStateConflict("audio message disabled")
         return voice_repository.receive_asynchronous_media(conn, tenant_id=tenant_id, intake_id=_id(), case_id=case_id, producer_ref=producer_ref, source_event_id=source_event_id, media_kind=media_kind, asset_ref=asset_ref)
 
     def set_media_status(self, conn: Any, *, tenant_id: str, intake_id: str, status: str) -> None:
@@ -258,6 +288,8 @@ class VoiceService:
         if not locked:
             raise VoiceSessionNotFound("voice session not found")
         session, case = locked
+        if not completing and self._media_policy is not None:
+            self._require_live(tenant_id, case["id"])
         return playback_allowed(
             session, case, revision, ai_owned=voice_repository.ai_owns_case(case), completing=completing,
         )
