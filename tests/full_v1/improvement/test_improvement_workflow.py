@@ -322,6 +322,83 @@ def test_payment_basis_splits_captures_without_early_amount_or_unfounded_cost_re
                for item in uncertain_revenue)
 
 
+def test_payment_allocations_reconcile_whole_order_and_subset_pms_snapshots():
+    """A PMS whole-order or single-slice replica cannot become another order."""
+    data = _mock_order_data()
+    data["payments"] = [
+        {**data["payments"][0], "id": "p1", "captured_amount_minor_units": 40,
+         "created_at": "2026-01-01T10:05:00Z"},
+        {**data["payments"][0], "id": "p2", "captured_amount_minor_units": 60,
+         "created_at": "2026-01-01T11:05:00Z"},
+    ]
+    data["refunds"] = []
+    data["attributions"] = []
+    data["settlements"] = []
+    data["costs"] = []
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=data):
+        platform, = build_store_sources(
+            None, tenant_id="t", store_id="t", timezone="UTC", version="v1",
+            as_of="2026-01-03T00:00:00Z", include_kinds=("order",), date_basis="payment",
+        )
+
+    aggregate = replace(platform.rows[0], id="pms-order", revenue=100, allocation_id=None)
+    subset = replace(platform.rows[0], id="pms-p1", allocation_id=None)
+    for pms_rows in ((aggregate,), (subset,)):
+        pms = replace(platform, ref="pms", rows=pms_rows)
+        for sources in ((platform, pms), (pms, platform)):
+            revenue = next(item for item in calculate_observations(
+                sources, tenant_id="t", store_id="t", case_id="c", start=date(2026, 1, 1),
+                end=date(2026, 1, 2), minimum_sample=2,
+            ) if item["metric_key"] == "refund_adjusted_revenue")
+            assert revenue["numerator"]["value"] == 100
+            assert revenue["denominator"]["value"] == 1
+            assert revenue["coverage"]["insufficient_sample"] is True
+            assert revenue["coverage"]["complete"] is True
+
+    # A whole-order view that cannot be matched to all slices or one
+    # same-time slice is not added; the formal allocations stay usable and
+    # the conflict remains visible to the merchant.
+    conflict = replace(aggregate, revenue=99)
+    revenue = next(item for item in calculate_observations(
+        (platform, replace(platform, ref="pms", rows=(conflict,))), tenant_id="t", store_id="t",
+        case_id="c", start=date(2026, 1, 1), end=date(2026, 1, 2), minimum_sample=1,
+    ) if item["metric_key"] == "refund_adjusted_revenue")
+    assert revenue["numerator"]["value"] == 100
+    assert revenue["denominator"]["value"] == 1
+    assert revenue["coverage"]["unreconciled_order_snapshots"] == 2
+    assert revenue["coverage"]["partial"] is True
+
+    # A PMS refund or cost without a formal payment allocation is likewise a
+    # gap, not a reason to repeat it on every capture or treat it as zero.
+    unresolved_financials = replace(aggregate, refund=10, costs={"model": 20},
+                                    missing_costs=())
+    results = calculate_observations(
+        (platform, replace(platform, ref="pms", rows=(unresolved_financials,))),
+        tenant_id="t", store_id="t", case_id="c", start=date(2026, 1, 1),
+        end=date(2026, 1, 2), minimum_sample=1,
+    )
+    revenue = next(item for item in results if item["metric_key"] == "refund_adjusted_revenue")
+    profit = next(item for item in results if item["metric_key"] == "known_cost_contribution")
+    assert revenue["numerator"]["value"] == 100
+    assert revenue["coverage"]["partial"] is True
+    assert profit["numerator"]["known_cost"] is None
+    assert profit["coverage"]["partial"] is True
+
+    # The full-order replica also stays out of the first day when captures
+    # cross days; existing refund/cost allocation gaps still remain explicit.
+    cross_day = replace(platform, rows=(
+        platform.rows[0], replace(platform.rows[1], at="2026-01-02T11:05:00Z"),
+    ))
+    pms = replace(cross_day, ref="pms", rows=(replace(cross_day.rows[0], id="pms-order",
+                                                        revenue=100, allocation_id=None),))
+    periods = calculate_periods(
+        (cross_day, pms), tenant_id="t", store_id="t", case_id="c",
+        boundaries=(date(2026, 1, 1), date(2026, 1, 2), date(2026, 1, 3)), minimum_sample=1,
+    )
+    assert [next(item for item in period if item["metric_key"] == "refund_adjusted_revenue")
+            ["numerator"]["value"] for period in periods] == [40, 60]
+
+
 def test_workflow_validation_guards_fail_before_db_access():
     svc = InsightService()
     with pytest.raises(InsightError, match="CASH_SAVINGS_REQUIRES_EVIDENCE"):
