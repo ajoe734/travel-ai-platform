@@ -100,6 +100,16 @@ def extract_task_correlation_context(
             clean_tok = _strict_str(p.get("reconciliation_token"))
             clean_ref = validate_external_id(p.get("external_reference"))
             sup_ref = validate_external_id(p.get("superseded_external_reference"))
+            raw_mapped = p.get("mapped_external_references")
+            mapped_refs = (
+                tuple(
+                    dict.fromkeys(
+                        m for m in (validate_external_id(x) for x in raw_mapped) if m is not None
+                    )
+                )
+                if isinstance(raw_mapped, (list, tuple))
+                else ()
+            )
             tok_conflict = clean_tok is not None and (
                 (ev_tid in anchor_token_by_task and anchor_token_by_task[ev_tid] != clean_tok)
                 or (clean_tok in token_owner and token_owner[clean_tok] != ev_tid)
@@ -108,6 +118,11 @@ def extract_task_correlation_context(
                 (ev_tid in anchor_ref_by_task and anchor_ref_by_task[ev_tid] != clean_ref)
                 or (clean_ref in ref_owner and ref_owner[clean_ref] != ev_tid)
             )
+            if not ref_conflict:
+                for m_ref in mapped_refs:
+                    if m_ref in ref_owner and ref_owner[m_ref] != ev_tid:
+                        ref_conflict = True
+                        break
             if tok_conflict or ref_conflict:
                 continue
             if clean_tok is not None and ev_tid not in anchor_token_by_task:
@@ -118,6 +133,9 @@ def extract_task_correlation_context(
                 anchor_ref_by_task[ev_tid] = clean_ref
                 ref_owner[clean_ref] = ev_tid
                 verified_ref_tasks.add(ev_tid)
+            for m_ref in mapped_refs:
+                if m_ref not in ref_owner:
+                    ref_owner[m_ref] = ev_tid
             if sup_ref is not None and sup_ref != anchor_ref_by_task.get(ev_tid):
                 polluted_refs_by_task.setdefault(ev_tid, set()).add(sup_ref)
         elif ev_type == "execution.verified":
@@ -172,6 +190,26 @@ def extract_task_correlation_context(
                 anchor_ref_by_task[ev_tid] = clean_ref
                 ref_owner[clean_ref] = ev_tid
                 verified_ref_tasks.add(ev_tid)
+        elif ev_type == "execution.inbound_event_applied" and p.get("outcome") == "SUCCEEDED":
+            clean_ref = validate_external_id(p.get("external_ref"))
+            sub_ref = validate_external_id(p.get("submission_ref"))
+            anchor_candidate = sub_ref if sub_ref is not None else clean_ref
+            ref_conflict = False
+            if anchor_candidate is not None and (
+                (ev_tid in anchor_ref_by_task and anchor_ref_by_task[ev_tid] != anchor_candidate)
+                or (anchor_candidate in ref_owner and ref_owner[anchor_candidate] != ev_tid)
+            ):
+                ref_conflict = True
+            if clean_ref is not None and clean_ref in ref_owner and ref_owner[clean_ref] != ev_tid:
+                ref_conflict = True
+            if ref_conflict:
+                continue
+            if anchor_candidate is not None and ev_tid not in anchor_ref_by_task:
+                anchor_ref_by_task[ev_tid] = anchor_candidate
+                ref_owner[anchor_candidate] = ev_tid
+                verified_ref_tasks.add(ev_tid)
+            if clean_ref is not None and clean_ref not in ref_owner:
+                ref_owner[clean_ref] = ev_tid
 
     # Pass 2: chronological replay for fallback anchors, bound context, and mapped refs.
     for ev in events_list:
@@ -219,6 +257,13 @@ def extract_task_correlation_context(
                         allowed_mapped.add(clean_ref)
                 else:
                     other_refs.add(clean_ref)
+            if ev_type == "execution.correlation_verified" and ev_tid != target_tid:
+                raw_mapped = p.get("mapped_external_references")
+                if isinstance(raw_mapped, (list, tuple)):
+                    for m_raw in raw_mapped:
+                        m_ref = validate_external_id(m_raw)
+                        if m_ref is not None and ref_owner.get(m_ref) != target_tid:
+                            other_refs.add(m_ref)
             if clean_tok is not None:
                 if ev_tid not in anchor_token_by_task:
                     anchor_token_by_task[ev_tid] = clean_tok
@@ -233,11 +278,14 @@ def extract_task_correlation_context(
                         bound_fields[key] = p[key]
         elif ev_type == "execution.inbound_event_applied" and p.get("outcome") == "SUCCEEDED":
             clean_applied = validate_external_id(p.get("external_ref"))
+            clean_sub = validate_external_id(p.get("submission_ref"))
             if clean_applied is not None:
                 if ev_tid == target_tid:
                     allowed_mapped.add(clean_applied)
                 elif ref_owner.get(clean_applied) != target_tid:
                     other_refs.add(clean_applied)
+            if clean_sub is not None and ev_tid != target_tid and ref_owner.get(clean_sub) != target_tid:
+                other_refs.add(clean_sub)
 
     for obs_tid_raw, refs in (trusted_obs_refs or {}).items():
         obs_tid = str(obs_tid_raw)
@@ -312,6 +360,28 @@ def _is_timestamp_present(value: Any) -> bool:
     if isinstance(value, datetime):
         return True
     return _strict_str(value) is not None
+
+
+def extract_submission_ref(
+    payload: Mapping[str, Any] | None, *, submission_ref: Any = None
+) -> str | None:
+    """Extract a single consistent submission/operation/dispatch ref from explicit args/payload."""
+    candidates: list[str] = []
+    if submission_ref is not None:
+        clean_sub = validate_external_id(submission_ref)
+        if clean_sub is None:
+            return None
+        candidates.append(clean_sub)
+    if isinstance(payload, Mapping):
+        for key in ("submission_ref", "operation_ref", "dispatch_ref"):
+            if key in payload and payload.get(key) is not None:
+                clean_p_sub = validate_external_id(payload.get(key))
+                if clean_p_sub is None:
+                    return None
+                candidates.append(clean_p_sub)
+    if len(set(candidates)) > 1:
+        return None
+    return candidates[0] if candidates else None
 
 
 def validate_external_id(value: Any) -> str | None:

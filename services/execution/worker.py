@@ -10,8 +10,9 @@ import hashlib
 import json
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 from unittest.mock import NonCallableMock
 
 from connectors.types import Failed, OperationResult, Pending, Succeeded, Unknown
@@ -19,6 +20,15 @@ from connectors.types import Failed, OperationResult, Pending, Succeeded, Unknow
 from . import engine, policy
 
 SYSTEM_ACTOR = {"actor_kind": "SYSTEM", "actor_id": "00000000-0000-4000-8000-000000000099"}
+
+
+@dataclass(frozen=True)
+class _ProbeCorrelationClaim:
+    anchor_ref: str
+    external_ref: str
+    listing_id: str | None
+    submission_ref: str | None
+    all_refs: frozenset[str]
 
 
 def _add_seconds(timestamp: str, seconds: float) -> str:
@@ -820,9 +830,14 @@ class ExecutionWorker:
         )
         return {**res, "action": "DISPATCH"}
 
-    def _extract_verified_probe_ref(
-        self, task: dict[str, Any], result: OperationResult, expected_token: str
-    ) -> str | None:
+    def _extract_verified_probe_claim(
+        self,
+        task: dict[str, Any],
+        result: OperationResult,
+        expected_token: str,
+        *,
+        persisted_ref: str | None = None,
+    ) -> _ProbeCorrelationClaim | None:
         if not isinstance(result, (Pending, Succeeded)):
             return None
         clean_ext = policy.validate_external_id(result.external_reference)
@@ -831,7 +846,13 @@ class ExecutionWorker:
         if isinstance(result, Pending):
             if policy._strict_str(result.reconciliation_token) != expected_token:
                 return None
-            return clean_ext
+            return _ProbeCorrelationClaim(
+                anchor_ref=clean_ext,
+                external_ref=clean_ext,
+                listing_id=None,
+                submission_ref=None,
+                all_refs=frozenset({clean_ext}),
+            )
         if result.data is not None and not isinstance(result.data, dict):
             return None
         data = result.data if isinstance(result.data, dict) else {}
@@ -851,7 +872,36 @@ class ExecutionWorker:
         if "business_key" in data and data.get("business_key") is not None:
             if policy._strict_str(data.get("business_key")) != policy._strict_str(task.get("business_key")):
                 return None
-        return clean_ext
+        clean_listing: str | None = None
+        if "listing_id" in data and data.get("listing_id") is not None:
+            clean_listing = policy.validate_external_id(data.get("listing_id"))
+            if clean_listing is None:
+                return None
+        sub_candidates: list[str] = []
+        for sub_key in ("submission_ref", "operation_ref", "dispatch_ref"):
+            if sub_key in data and data.get(sub_key) is not None:
+                clean_sub = policy.validate_external_id(data.get(sub_key))
+                if clean_sub is None:
+                    return None
+                sub_candidates.append(clean_sub)
+        if len(set(sub_candidates)) > 1:
+            return None
+        obs_sub = sub_candidates[0] if sub_candidates else None
+        if clean_listing is not None and clean_ext != clean_listing:
+            if obs_sub is not None:
+                if obs_sub != clean_ext:
+                    return None
+            elif persisted_ref is None or clean_ext != persisted_ref:
+                return None
+        anchor_ref = obs_sub if obs_sub is not None else clean_ext
+        all_refs = frozenset(r for r in (clean_ext, clean_listing, obs_sub) if r is not None)
+        return _ProbeCorrelationClaim(
+            anchor_ref=anchor_ref,
+            external_ref=clean_ext,
+            listing_id=clean_listing,
+            submission_ref=obs_sub,
+            all_refs=all_refs,
+        )
 
     def _resolve_unverified_ref_conflict(
         self,
@@ -869,42 +919,17 @@ class ExecutionWorker:
 
         Only runs outside DB transactions on reconcile when the target's response is internally
         consistent with its own task/token/channel. Never writes or resends to any provider, and
-        fails closed (returns []) unless a sibling's bound source positively proves ownership.
+        fails closed (returns []) unless a sibling's bound source positively proves ownership
+        with fully disjoint correlation sets (including submission_ref/operation_ref/dispatch_ref
+        and listing_id mappings).
         """
-        if not isinstance(result, (Pending, Succeeded)):
-            return []
-        clean_ext = policy.validate_external_id(result.external_reference)
-        if clean_ext is None:
-            return []
         target_tid = str(task["id"])
         persisted_ext_ref = policy.validate_external_id(recon_ctx.get("external_reference"))
-        if isinstance(result, Pending):
-            if policy._strict_str(result.reconciliation_token) != expected_token:
-                return []
-        elif isinstance(result, Succeeded):
-            if result.data is not None and not isinstance(result.data, dict):
-                return []
-            data = result.data if isinstance(result.data, dict) else {}
-            if str(task.get("operation") or "").startswith("publication."):
-                ch_reasons = policy._verify_channel_binding(
-                    postcondition=task.get("postcondition") or {},
-                    snapshot=task.get("request_snapshot") or {},
-                    channel=None,
-                    payload=data,
-                    require_channel=True,
-                )
-                if ch_reasons:
-                    return []
-            if "reconciliation_token" in data and data.get("reconciliation_token") is not None:
-                if policy._strict_str(data.get("reconciliation_token")) != expected_token:
-                    return []
-            if "business_key" in data and data.get("business_key") is not None:
-                if policy._strict_str(data.get("business_key")) != policy._strict_str(task.get("business_key")):
-                    return []
-            if persisted_ext_ref is not None:
-                for sub_key in ("submission_ref", "operation_ref", "dispatch_ref"):
-                    if policy.validate_external_id(data.get(sub_key)) == persisted_ext_ref:
-                        return []
+        target_claim = self._extract_verified_probe_claim(
+            task, result, expected_token, persisted_ref=persisted_ext_ref
+        )
+        if target_claim is None:
+            return []
 
         target_ref_verified = bool(recon_ctx.get("external_reference_verified"))
         other_refs = {
@@ -914,15 +939,31 @@ class ExecutionWorker:
         ref_owners = dict(recon_ctx.get("external_ref_owners") or {})
         verified_ref_tasks = {str(t) for t in (recon_ctx.get("verified_external_ref_tasks") or ())}
 
-        case_self = persisted_ext_ref is not None and clean_ext != persisted_ext_ref and not target_ref_verified
-        owner_tid = str(ref_owners.get(clean_ext)) if ref_owners.get(clean_ext) is not None else None
-        case_cross = (
-            clean_ext in other_refs
-            and owner_tid is not None
-            and owner_tid != target_tid
-            and owner_tid not in verified_ref_tasks
-            and (persisted_ext_ref is None or persisted_ext_ref == clean_ext or not target_ref_verified)
+        case_self = (
+            persisted_ext_ref is not None
+            and not target_ref_verified
+            and persisted_ext_ref not in target_claim.all_refs
         )
+        cross_refs = target_claim.all_refs & other_refs
+        if cross_refs:
+            for r in cross_refs:
+                owner = ref_owners.get(r)
+                if owner is None or str(owner) == target_tid or str(owner) in verified_ref_tasks:
+                    return []
+            cross_owners = {str(ref_owners[r]) for r in cross_refs}
+            if len(cross_owners) != 1:
+                return []
+            owner_tid = next(iter(cross_owners))
+            if (
+                persisted_ext_ref is not None
+                and persisted_ext_ref not in target_claim.all_refs
+                and target_ref_verified
+            ):
+                return []
+            case_cross = True
+        else:
+            owner_tid = None
+            case_cross = False
         if not case_self and not case_cross:
             return []
 
@@ -936,10 +977,10 @@ class ExecutionWorker:
                 sib_tid = str(sib["id"])
                 if sib_tid == target_tid or sib.get("status") not in policy.SENT_OPEN:
                     continue
-                if case_cross and not case_self:
+                if case_cross:
                     if sib_tid != owner_tid:
                         continue
-                elif sib_tid != owner_tid and sib_tid in verified_ref_tasks:
+                elif sib_tid in verified_ref_tasks:
                     continue
                 sib_binding_ctx = self._storage.get_task_binding_context(conn, tenant_id=tenant_id, task_id=sib_tid)
                 sib_ctx = self._storage.get_reconciliation_context(
@@ -965,57 +1006,93 @@ class ExecutionWorker:
                 sib_res = self._call_reconcile(tenant_id, sib, sib_token, now, connector=sib_conn)
             except Exception:
                 continue
-            sib_ext = self._extract_verified_probe_ref(sib, sib_res, sib_token)
-            if sib_ext is None:
+            sib_persisted_ref = policy.validate_external_id(sib_ctx.get("external_reference"))
+            sib_claim = self._extract_verified_probe_claim(
+                sib, sib_res, sib_token, persisted_ref=sib_persisted_ref
+            )
+            if sib_claim is None:
+                continue
+            if not sib_claim.all_refs.isdisjoint(target_claim.all_refs):
                 continue
 
             if case_cross and sib_tid == owner_tid:
-                if (
-                    sib_ext != clean_ext
-                    and ref_owners.get(sib_ext) in (None, owner_tid)
-                    and (
-                        not case_self
-                        or persisted_ext_ref is None
-                        or sib_ext == persisted_ext_ref
-                        or persisted_ext_ref == clean_ext
+                if sib_persisted_ref is None or cross_refs != {sib_persisted_ref}:
+                    continue
+                if isinstance(sib_res, Succeeded):
+                    sib_corr_reasons, _r, _c, _l = policy._verify_operation_correlation(
+                        external_ref=sib_res.external_reference,
+                        payload=sib_res.data if isinstance(sib_res.data, dict) else {},
+                        expected_external_ref=sib_persisted_ref,
+                        expected_reconciliation_token=sib_token,
+                        expected_business_key=sib.get("business_key"),
+                        require_ref=True,
+                        require_correlation_when_bound=True,
                     )
+                    if not sib_corr_reasons:
+                        continue
+                if any(
+                    ref_owners.get(r) not in (None, owner_tid)
+                    and not (case_self and r == persisted_ext_ref)
+                    for r in sib_claim.all_refs
                 ):
-                    return [
-                        {
-                            "task_id": owner_tid,
-                            "external_reference": sib_ext,
-                            "reconciliation_token": sib_token,
-                            "superseded_external_reference": clean_ext,
-                            "bound_info": sib_binfo,
-                        },
-                        {
-                            "task_id": target_tid,
-                            "external_reference": clean_ext,
-                            "reconciliation_token": expected_token,
-                            "superseded_external_reference": (
-                                persisted_ext_ref if (persisted_ext_ref and persisted_ext_ref != clean_ext) else None
-                            ),
-                            "bound_info": bound_info,
-                        },
-                    ]
-            if case_self and persisted_ext_ref is not None and sib_ext == persisted_ext_ref:
-                if clean_ext != sib_ext and ref_owners.get(clean_ext) in (None, target_tid):
-                    return [
-                        {
-                            "task_id": sib_tid,
-                            "external_reference": sib_ext,
-                            "reconciliation_token": sib_token,
-                            "superseded_external_reference": None,
-                            "bound_info": sib_binfo,
-                        },
-                        {
-                            "task_id": target_tid,
-                            "external_reference": clean_ext,
-                            "reconciliation_token": expected_token,
-                            "superseded_external_reference": persisted_ext_ref,
-                            "bound_info": bound_info,
-                        },
-                    ]
+                    continue
+                if case_self and persisted_ext_ref is not None and persisted_ext_ref not in sib_claim.all_refs:
+                    continue
+                return [
+                    {
+                        "task_id": owner_tid,
+                        "external_reference": sib_claim.anchor_ref,
+                        "all_refs": tuple(sorted(sib_claim.all_refs)),
+                        "reconciliation_token": sib_token,
+                        "superseded_external_reference": sib_persisted_ref,
+                        "bound_info": sib_binfo,
+                    },
+                    {
+                        "task_id": target_tid,
+                        "external_reference": target_claim.anchor_ref,
+                        "all_refs": tuple(sorted(target_claim.all_refs)),
+                        "reconciliation_token": expected_token,
+                        "superseded_external_reference": (
+                            persisted_ext_ref
+                            if (case_self and persisted_ext_ref != target_claim.anchor_ref)
+                            else None
+                        ),
+                        "bound_info": bound_info,
+                    },
+                ]
+            if (
+                case_self
+                and not case_cross
+                and persisted_ext_ref is not None
+                and persisted_ext_ref in sib_claim.all_refs
+            ):
+                if sib_persisted_ref is not None and sib_persisted_ref not in sib_claim.all_refs:
+                    continue
+                if any(ref_owners.get(r) not in (None, target_tid) for r in target_claim.all_refs):
+                    continue
+                if any(
+                    ref_owners.get(r) not in (None, sib_tid) and r != persisted_ext_ref
+                    for r in sib_claim.all_refs
+                ):
+                    continue
+                return [
+                    {
+                        "task_id": sib_tid,
+                        "external_reference": sib_claim.anchor_ref,
+                        "all_refs": tuple(sorted(sib_claim.all_refs)),
+                        "reconciliation_token": sib_token,
+                        "superseded_external_reference": None,
+                        "bound_info": sib_binfo,
+                    },
+                    {
+                        "task_id": target_tid,
+                        "external_reference": target_claim.anchor_ref,
+                        "all_refs": tuple(sorted(target_claim.all_refs)),
+                        "reconciliation_token": expected_token,
+                        "superseded_external_reference": persisted_ext_ref,
+                        "bound_info": bound_info,
+                    },
+                ]
         return []
 
     def _append_correlation_verified(
@@ -1033,6 +1110,7 @@ class ExecutionWorker:
         external_reference: str | None = None,
         superseded_external_reference: str | None = None,
         superseded_reconciliation_token: str | None = None,
+        mapped_external_references: Iterable[str] = (),
         bound_info: dict[str, Any] | None = None,
         resource_revision: int | None = None,
     ) -> None:
@@ -1050,6 +1128,15 @@ class ExecutionWorker:
             payload["superseded_external_reference"] = superseded_external_reference
         if superseded_reconciliation_token is not None:
             payload["superseded_reconciliation_token"] = superseded_reconciliation_token
+        mapped_refs = sorted(
+            {
+                m
+                for m in (policy.validate_external_id(x) for x in mapped_external_references)
+                if m is not None and m != external_reference
+            }
+        )
+        if mapped_refs:
+            payload["mapped_external_references"] = mapped_refs
         binfo = bound_info or {}
         for src_key, dst_key in (
             ("account_id", "bound_account_id"),
@@ -1175,7 +1262,90 @@ class ExecutionWorker:
             verified_correlation_repairs=verified_repairs,
         )
 
-    def _apply_verified_correlation_repairs(
+    def _check_and_project_correlation_repairs(
+        self,
+        conn,
+        *,
+        tenant_id: str,
+        work_id: str,
+        task_id: str,
+        recon_ctx: dict[str, Any],
+        repairs: list[dict[str, Any]] | None,
+    ) -> dict[str, Any] | None:
+        """Validate live TOCTOU invariants without DB writes and return a projected context."""
+        if not repairs:
+            return None
+        live_owners = dict(recon_ctx.get("external_ref_owners") or {})
+        live_verified_tasks = {str(t) for t in (recon_ctx.get("verified_external_ref_tasks") or ())}
+        superseded_map: dict[str, str] = {}
+        seen_all_refs: set[str] = set()
+        parsed_entries: list[tuple[str, str, set[str], str | None, str | None]] = []
+
+        for entry in repairs:
+            entry_tid = str(entry["task_id"])
+            entry_ref = policy.validate_external_id(entry.get("external_reference"))
+            if entry_ref is None:
+                return None
+            raw_all = entry.get("all_refs") or (entry_ref,)
+            entry_all = {
+                r for r in (policy.validate_external_id(x) for x in raw_all) if r is not None
+            }
+            entry_all.add(entry_ref)
+            if not entry_all.isdisjoint(seen_all_refs):
+                return None
+            seen_all_refs.update(entry_all)
+            sup_raw = entry.get("superseded_external_reference")
+            sup_ref = policy.validate_external_id(sup_raw) if sup_raw is not None else None
+            if sup_raw is not None and sup_ref is None:
+                return None
+            if sup_ref is not None:
+                if entry_tid in live_verified_tasks or sup_ref in entry_all:
+                    return None
+                superseded_map[entry_tid] = sup_ref
+            if entry_tid in live_verified_tasks:
+                entry_ctx = self._storage.get_reconciliation_context(
+                    conn, tenant_id=tenant_id, work_id=work_id, task_id=entry_tid
+                )
+                entry_verified_ref = policy.validate_external_id(entry_ctx.get("external_reference"))
+                if entry_verified_ref is not None and entry_verified_ref != entry_ref:
+                    return None
+            entry_tok = policy._strict_str(entry.get("reconciliation_token"))
+            parsed_entries.append((entry_tid, entry_ref, entry_all, sup_ref, entry_tok))
+
+        for entry_tid, _entry_ref, entry_all, _sup_ref, _entry_tok in parsed_entries:
+            for r in entry_all:
+                owner = live_owners.get(r)
+                if owner is not None and str(owner) != entry_tid:
+                    if str(owner) in live_verified_tasks or superseded_map.get(str(owner)) != r:
+                        return None
+
+        superseded_refs = set(superseded_map.values())
+        projected_other_refs = {
+            r
+            for r in (policy.validate_external_id(x) for x in (recon_ctx.get("other_task_external_refs") or ()))
+            if r is not None and r not in superseded_refs
+        }
+        projected_other_tokens = {
+            t
+            for t in (policy._strict_str(x) for x in (recon_ctx.get("other_task_reconciliation_tokens") or ()))
+            if t is not None
+        }
+        projected = dict(recon_ctx)
+        for entry_tid, entry_ref, entry_all, _sup_ref, entry_tok in parsed_entries:
+            if entry_tid == str(task_id):
+                projected["external_reference"] = entry_ref
+                if entry_tok is not None:
+                    projected["reconciliation_token"] = entry_tok
+                projected_other_refs.difference_update(entry_all)
+            else:
+                projected_other_refs.update(entry_all)
+                if entry_tok is not None:
+                    projected_other_tokens.add(entry_tok)
+        projected["other_task_external_refs"] = tuple(sorted(projected_other_refs))
+        projected["other_task_reconciliation_tokens"] = tuple(sorted(projected_other_tokens))
+        return projected
+
+    def _persist_verified_correlation_repairs(
         self,
         conn,
         *,
@@ -1185,29 +1355,16 @@ class ExecutionWorker:
         attempt_id: str,
         fence: int,
         now: str,
-        recon_ctx: dict[str, Any],
-        repairs: list[dict[str, Any]] | None,
+        repairs: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        if not repairs:
-            return recon_ctx
-        live_owners = dict(recon_ctx.get("external_ref_owners") or {})
-        live_verified_tasks = {str(t) for t in (recon_ctx.get("verified_external_ref_tasks") or ())}
         for entry in repairs:
-            entry_tid = str(entry["task_id"])
             entry_ref = policy.validate_external_id(entry.get("external_reference"))
-            if entry_ref is None:
-                return recon_ctx
-            if entry_tid in live_verified_tasks:
-                entry_ctx = self._storage.get_reconciliation_context(
-                    conn, tenant_id=tenant_id, work_id=work_id, task_id=entry_tid
-                )
-                entry_verified_ref = policy.validate_external_id(entry_ctx.get("external_reference"))
-                if entry_verified_ref is not None and entry_verified_ref != entry_ref:
-                    return recon_ctx
-            owner = live_owners.get(entry_ref)
-            if owner is not None and str(owner) != entry_tid and str(owner) in live_verified_tasks:
-                return recon_ctx
-        for entry in repairs:
+            entry_all = {
+                r
+                for r in (policy.validate_external_id(x) for x in (entry.get("all_refs") or ()))
+                if r is not None
+            }
+            mapped = sorted(entry_all - ({entry_ref} if entry_ref is not None else set()))
             self._append_correlation_verified(
                 conn,
                 tenant_id=tenant_id,
@@ -1218,11 +1375,93 @@ class ExecutionWorker:
                 fence=fence,
                 now=now,
                 reconciliation_token=entry.get("reconciliation_token"),
-                external_reference=entry.get("external_reference"),
+                external_reference=entry_ref,
                 superseded_external_reference=entry.get("superseded_external_reference"),
+                mapped_external_references=mapped,
                 bound_info=entry.get("bound_info"),
             )
         return self._storage.get_reconciliation_context(conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id)
+
+    def _evaluate_pending_unknown_correlation(
+        self,
+        *,
+        tenant_id: str,
+        current: dict[str, Any],
+        result: Pending | Unknown,
+        recon_ctx: dict[str, Any],
+        connector: Any,
+        request_reconciliation_token: str | None,
+    ) -> tuple[str | None, str | None, str | None, str | None, str | None, list[str], bool, bool]:
+        persisted_ext_ref = policy.validate_external_id(recon_ctx.get("external_reference"))
+        persisted_recon = policy._strict_str(recon_ctx.get("reconciliation_token"))
+        target_connector = connector if connector is not None else self._connector
+        connector_expected_recon = (
+            policy._strict_str(
+                self._default_reconcile_token(tenant_id, current, connector=target_connector)
+            )
+            if target_connector is not None
+            else None
+        )
+        expected_recon = (
+            connector_expected_recon
+            or policy._strict_str(request_reconciliation_token)
+            or persisted_recon
+        )
+        other_task_refs = {
+            r
+            for r in (
+                policy.validate_external_id(x) for x in (recon_ctx.get("other_task_external_refs") or ())
+            )
+            if r is not None
+        }
+        other_task_tokens = {
+            t
+            for t in (
+                policy._strict_str(x) for x in (recon_ctx.get("other_task_reconciliation_tokens") or ())
+            )
+            if t is not None
+        }
+        corr_reasons: list[str] = []
+        ref_rejected = False
+        token_rejected = False
+        clean_ext = (
+            policy.validate_external_id(result.external_reference)
+            if result.external_reference is not None
+            else None
+        )
+        if result.external_reference is not None and clean_ext is None:
+            corr_reasons.append("INVALID_EXTERNAL_REF")
+            ref_rejected = True
+        elif clean_ext is not None:
+            if clean_ext in other_task_refs:
+                corr_reasons.append("EXTERNAL_REF_MISMATCH")
+                corr_reasons.append("OPERATION_CORRELATION_MISMATCH")
+                ref_rejected = True
+            if persisted_ext_ref is not None and clean_ext != persisted_ext_ref:
+                corr_reasons.append("EXTERNAL_REF_MISMATCH")
+                corr_reasons.append("OPERATION_CORRELATION_MISMATCH")
+                ref_rejected = True
+        clean_recon = policy._strict_str(result.reconciliation_token)
+        if clean_recon is None:
+            corr_reasons.append("INVALID_RECONCILIATION_TOKEN")
+            corr_reasons.append("INVALID_OPERATION_CORRELATION")
+            token_rejected = True
+        elif clean_recon in other_task_tokens or (
+            expected_recon is not None and clean_recon != expected_recon
+        ):
+            corr_reasons.append("RECONCILIATION_TOKEN_MISMATCH")
+            corr_reasons.append("OPERATION_CORRELATION_MISMATCH")
+            token_rejected = True
+        return (
+            persisted_ext_ref,
+            persisted_recon,
+            expected_recon,
+            clean_ext,
+            clean_recon,
+            corr_reasons,
+            ref_rejected,
+            token_rejected,
+        )
 
     def _commit_observation(
         self,
@@ -1267,77 +1506,71 @@ class ExecutionWorker:
                 recon_ctx = self._storage.get_reconciliation_context(
                     conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id
                 )
-                recon_ctx = self._apply_verified_correlation_repairs(
-                    conn,
+                (
+                    persisted_ext_ref,
+                    persisted_recon,
+                    expected_recon,
+                    clean_ext,
+                    clean_recon,
+                    corr_reasons,
+                    ref_rejected,
+                    token_rejected,
+                ) = self._evaluate_pending_unknown_correlation(
                     tenant_id=tenant_id,
-                    work_id=work_id,
-                    task_id=task_id,
-                    attempt_id=attempt_id,
-                    fence=fence,
-                    now=now,
+                    current=current,
+                    result=result,
                     recon_ctx=recon_ctx,
-                    repairs=verified_correlation_repairs,
+                    connector=connector,
+                    request_reconciliation_token=request_reconciliation_token,
                 )
-                persisted_ext_ref = policy.validate_external_id(recon_ctx.get("external_reference"))
-                persisted_recon = policy._strict_str(recon_ctx.get("reconciliation_token"))
-                target_connector = connector if connector is not None else self._connector
-                connector_expected_recon = (
-                    policy._strict_str(
-                        self._default_reconcile_token(tenant_id, current, connector=target_connector)
+                if corr_reasons and isinstance(result, Pending) and verified_correlation_repairs:
+                    projected_ctx = self._check_and_project_correlation_repairs(
+                        conn,
+                        tenant_id=tenant_id,
+                        work_id=work_id,
+                        task_id=task_id,
+                        recon_ctx=recon_ctx,
+                        repairs=verified_correlation_repairs,
                     )
-                    if target_connector is not None
-                    else None
-                )
-                expected_recon = (
-                    connector_expected_recon
-                    or policy._strict_str(request_reconciliation_token)
-                    or persisted_recon
-                )
-                other_task_refs = {
-                    r
-                    for r in (
-                        policy.validate_external_id(x) for x in (recon_ctx.get("other_task_external_refs") or ())
-                    )
-                    if r is not None
-                }
-                other_task_tokens = {
-                    t
-                    for t in (
-                        policy._strict_str(x) for x in (recon_ctx.get("other_task_reconciliation_tokens") or ())
-                    )
-                    if t is not None
-                }
-                corr_reasons: list[str] = []
-                ref_rejected = False
-                token_rejected = False
-                clean_ext = (
-                    policy.validate_external_id(result.external_reference)
-                    if result.external_reference is not None
-                    else None
-                )
-                if result.external_reference is not None and clean_ext is None:
-                    corr_reasons.append("INVALID_EXTERNAL_REF")
-                    ref_rejected = True
-                elif clean_ext is not None:
-                    if clean_ext in other_task_refs:
-                        corr_reasons.append("EXTERNAL_REF_MISMATCH")
-                        corr_reasons.append("OPERATION_CORRELATION_MISMATCH")
-                        ref_rejected = True
-                    if persisted_ext_ref is not None and clean_ext != persisted_ext_ref:
-                        corr_reasons.append("EXTERNAL_REF_MISMATCH")
-                        corr_reasons.append("OPERATION_CORRELATION_MISMATCH")
-                        ref_rejected = True
-                clean_recon = policy._strict_str(result.reconciliation_token)
-                if clean_recon is None:
-                    corr_reasons.append("INVALID_RECONCILIATION_TOKEN")
-                    corr_reasons.append("INVALID_OPERATION_CORRELATION")
-                    token_rejected = True
-                elif clean_recon in other_task_tokens or (
-                    expected_recon is not None and clean_recon != expected_recon
-                ):
-                    corr_reasons.append("RECONCILIATION_TOKEN_MISMATCH")
-                    corr_reasons.append("OPERATION_CORRELATION_MISMATCH")
-                    token_rejected = True
+                    if projected_ctx is not None:
+                        (_pe, _pr, _er, _ce, _cr, projected_reasons, _rr, _tr) = (
+                            self._evaluate_pending_unknown_correlation(
+                                tenant_id=tenant_id,
+                                current=current,
+                                result=result,
+                                recon_ctx=projected_ctx,
+                                connector=connector,
+                                request_reconciliation_token=request_reconciliation_token,
+                            )
+                        )
+                        if not projected_reasons:
+                            recon_ctx = self._persist_verified_correlation_repairs(
+                                conn,
+                                tenant_id=tenant_id,
+                                work_id=work_id,
+                                task_id=task_id,
+                                attempt_id=attempt_id,
+                                fence=fence,
+                                now=now,
+                                repairs=verified_correlation_repairs,
+                            )
+                            (
+                                persisted_ext_ref,
+                                persisted_recon,
+                                expected_recon,
+                                clean_ext,
+                                clean_recon,
+                                corr_reasons,
+                                ref_rejected,
+                                token_rejected,
+                            ) = self._evaluate_pending_unknown_correlation(
+                                tenant_id=tenant_id,
+                                current=current,
+                                result=result,
+                                recon_ctx=recon_ctx,
+                                connector=connector,
+                                request_reconciliation_token=request_reconciliation_token,
+                            )
 
                 if isinstance(result, Pending):
                     if corr_reasons:
@@ -1455,19 +1688,6 @@ class ExecutionWorker:
                 recon_ctx = self._storage.get_reconciliation_context(
                     conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id
                 )
-                recon_ctx = self._apply_verified_correlation_repairs(
-                    conn,
-                    tenant_id=tenant_id,
-                    work_id=work_id,
-                    task_id=task_id,
-                    attempt_id=attempt_id,
-                    fence=fence,
-                    now=now,
-                    recon_ctx=recon_ctx,
-                    repairs=verified_correlation_repairs,
-                )
-                persisted_ext_ref = recon_ctx.get("external_reference")
-                persisted_recon = recon_ctx.get("reconciliation_token")
                 connector_expected_recon = (
                     policy._strict_str(
                         self._default_reconcile_token(tenant_id, current, connector=target_connector)
@@ -1475,40 +1695,68 @@ class ExecutionWorker:
                     if target_connector is not None
                     else None
                 )
-                expected_recon = (
-                    connector_expected_recon
-                    or policy._strict_str(request_reconciliation_token)
-                    or policy._strict_str(persisted_recon)
-                )
-                other_task_refs = recon_ctx.get("other_task_external_refs") or ()
-                other_task_tokens = recon_ctx.get("other_task_reconciliation_tokens") or ()
-                # Worker reconcile/dispatch already looked up the provider by this task's
-                # persisted business_key and reconciliation_token under the bound connector.
-                # Only attach those context correlation fields when no external_ref was
-                # persisted yet (e.g. after UNKNOWN response-lost); once external_ref is
-                # persisted, a conflicting returned external_ref must still fail unless
-                # accompanied by explicit mapping metadata in result.data.
-                pass_recon = expected_recon if persisted_ext_ref is None else None
-                pass_bkey = current.get("business_key") if persisted_ext_ref is None else None
-                ver = policy.verify_completion_postcondition(
-                    operation=str(current.get("operation") or ""),
-                    postcondition=current.get("postcondition") or {},
-                    request_snapshot=current.get("request_snapshot") or {},
-                    source_account=source_account,
-                    environment=env,
-                    external_ref=result.external_reference,
-                    source_revision=result.source_revision,
-                    observed_payload=result.data if isinstance(result.data, dict) else None,
-                    expected_account_id=binfo.get("expected_account_id"),
-                    expected_environment=binfo.get("expected_evidence_environment") or binfo.get("expected_environment"),
-                    reconciliation_token=pass_recon,
-                    business_key=pass_bkey,
-                    expected_external_ref=persisted_ext_ref,
-                    expected_reconciliation_token=expected_recon,
-                    expected_business_key=current.get("business_key"),
-                    other_task_external_refs=other_task_refs,
-                    other_task_reconciliation_tokens=other_task_tokens,
-                )
+
+                def _verify_succeeded(ctx: dict[str, Any]):
+                    p_ext = ctx.get("external_reference")
+                    p_recon = ctx.get("reconciliation_token")
+                    exp_recon = (
+                        connector_expected_recon
+                        or policy._strict_str(request_reconciliation_token)
+                        or policy._strict_str(p_recon)
+                    )
+                    # Worker reconcile/dispatch already looked up the provider by this task's
+                    # persisted business_key and reconciliation_token under the bound connector.
+                    # Only attach those context correlation fields when no external_ref was
+                    # persisted yet (e.g. after UNKNOWN response-lost); once external_ref is
+                    # persisted, a conflicting returned external_ref must still fail unless
+                    # accompanied by explicit mapping metadata in result.data.
+                    pass_recon = exp_recon if p_ext is None else None
+                    pass_bkey = current.get("business_key") if p_ext is None else None
+                    v_res = policy.verify_completion_postcondition(
+                        operation=str(current.get("operation") or ""),
+                        postcondition=current.get("postcondition") or {},
+                        request_snapshot=current.get("request_snapshot") or {},
+                        source_account=source_account,
+                        environment=env,
+                        external_ref=result.external_reference,
+                        source_revision=result.source_revision,
+                        observed_payload=result.data if isinstance(result.data, dict) else None,
+                        expected_account_id=binfo.get("expected_account_id"),
+                        expected_environment=binfo.get("expected_evidence_environment") or binfo.get("expected_environment"),
+                        reconciliation_token=pass_recon,
+                        business_key=pass_bkey,
+                        expected_external_ref=p_ext,
+                        expected_reconciliation_token=exp_recon,
+                        expected_business_key=current.get("business_key"),
+                        other_task_external_refs=ctx.get("other_task_external_refs") or (),
+                        other_task_reconciliation_tokens=ctx.get("other_task_reconciliation_tokens") or (),
+                    )
+                    return p_ext, p_recon, exp_recon, v_res
+
+                persisted_ext_ref, persisted_recon, expected_recon, ver = _verify_succeeded(recon_ctx)
+                if not ver.valid and verified_correlation_repairs:
+                    projected_ctx = self._check_and_project_correlation_repairs(
+                        conn,
+                        tenant_id=tenant_id,
+                        work_id=work_id,
+                        task_id=task_id,
+                        recon_ctx=recon_ctx,
+                        repairs=verified_correlation_repairs,
+                    )
+                    if projected_ctx is not None:
+                        _p_ext, _p_recon, _exp_recon, projected_ver = _verify_succeeded(projected_ctx)
+                        if projected_ver.valid:
+                            recon_ctx = self._persist_verified_correlation_repairs(
+                                conn,
+                                tenant_id=tenant_id,
+                                work_id=work_id,
+                                task_id=task_id,
+                                attempt_id=attempt_id,
+                                fence=fence,
+                                now=now,
+                                repairs=verified_correlation_repairs,
+                            )
+                            persisted_ext_ref, persisted_recon, expected_recon, ver = _verify_succeeded(recon_ctx)
                 if not ver.valid:
                     untrusted_source = bool(set(ver.reasons) & engine._UNTRUSTED_OR_UNATTRIBUTED_REASONS)
                     keep_unknown = current.get("status") == "UNKNOWN" and untrusted_source
@@ -1556,11 +1804,20 @@ class ExecutionWorker:
                         payload_ref=result.evidence_refs[0] if result.evidence_refs else None,
                         verifier_version="service-revision-verifier-v1",
                     )
+                    obs_sub_ref = policy.extract_submission_ref(
+                        result.data if isinstance(result.data, dict) else None
+                    )
                     if (
                         attempt_kind == "RECONCILE"
                         and expected_recon is not None
                         and persisted_recon != expected_recon
                     ):
+                        anchor_ref = persisted_ext_ref or obs_sub_ref or ver.external_ref
+                        mapped_refs = (
+                            [ver.external_ref]
+                            if (ver.external_ref is not None and ver.external_ref != anchor_ref)
+                            else ()
+                        )
                         self._append_correlation_verified(
                             conn,
                             tenant_id=tenant_id,
@@ -1571,8 +1828,9 @@ class ExecutionWorker:
                             fence=fence,
                             now=now,
                             reconciliation_token=expected_recon,
-                            external_reference=persisted_ext_ref or ver.external_ref,
+                            external_reference=anchor_ref,
                             superseded_reconciliation_token=persisted_recon,
+                            mapped_external_references=mapped_refs,
                             bound_info=binfo,
                         )
                     event_type = "execution.verified"
@@ -1591,8 +1849,9 @@ class ExecutionWorker:
                     ):
                         if binfo.get(src_key) is not None:
                             event_payload[dst_key] = binfo[src_key]
-                    if persisted_ext_ref is not None and ver.external_ref != persisted_ext_ref:
-                        event_payload["submission_ref"] = persisted_ext_ref
+                    recorded_sub_ref = persisted_ext_ref or obs_sub_ref
+                    if recorded_sub_ref is not None and ver.external_ref != recorded_sub_ref:
+                        event_payload["submission_ref"] = recorded_sub_ref
                     sched_state = "DONE"
             elif isinstance(result, Failed):
                 new_status = "FAILED"

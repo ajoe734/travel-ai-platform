@@ -947,3 +947,73 @@ def test_extract_task_correlation_context_distinguishes_initial_clue_and_superse
     assert "ref-partner" not in p_rep["other_task_external_refs"]
     assert "ref-web" in p_rep["other_task_external_refs"]
     assert "listing-web-99" in p_rep["other_task_external_refs"]
+
+
+def test_extract_submission_ref_and_mapped_correlation_ownership():
+    assert policy.extract_submission_ref({"submission_ref": "sub-1"}) == "sub-1"
+    assert policy.extract_submission_ref({"operation_ref": "op-1"}) == "op-1"
+    assert policy.extract_submission_ref({"dispatch_ref": "disp-1"}) == "disp-1"
+    assert policy.extract_submission_ref({"submission_ref": "same-1", "operation_ref": "same-1"}) == "same-1"
+    assert policy.extract_submission_ref({"submission_ref": "sub-1", "operation_ref": "op-2"}) is None
+    assert policy.extract_submission_ref({"operation_ref": "   "}) is None
+    assert policy.extract_submission_ref({"dispatch_ref": {}}) is None
+    assert policy.extract_submission_ref({"operation_ref": "op-1"}, submission_ref="sub-2") is None
+    assert policy.extract_submission_ref({"operation_ref": "op-1"}, submission_ref="op-1") == "op-1"
+    assert policy.extract_submission_ref(None, submission_ref="sub-only") == "sub-only"
+
+    events = [
+        {
+            "event_type": "execution.dispatch_started",
+            "payload": {"task_id": "t-web", "reconciliation_token": "tok-web"},
+        },
+        {
+            "event_type": "execution.dispatch_started",
+            "payload": {"task_id": "t-partner", "reconciliation_token": "tok-partner"},
+        },
+        {
+            "event_type": "execution.correlation_verified",
+            "payload": {
+                "task_id": "t-partner",
+                "reconciliation_token": "tok-partner",
+                "external_reference": "sub-partner-1",
+                "mapped_external_references": ["listing-partner-123"],
+            },
+        },
+        {
+            "event_type": "execution.inbound_event_applied",
+            "payload": {
+                "task_id": "t-web",
+                "outcome": "SUCCEEDED",
+                "external_ref": "listing-web-456",
+                "submission_ref": "sub-web-1",
+            },
+        },
+        # Forged sibling claim reusing PARTNER's mapped listing must be ignored.
+        {
+            "event_type": "execution.correlation_verified",
+            "payload": {
+                "task_id": "t-web",
+                "reconciliation_token": "tok-web",
+                "external_reference": "sub-web-1",
+                "mapped_external_references": ["listing-partner-123"],
+            },
+        },
+    ]
+
+    w_ctx = policy.extract_task_correlation_context(target_task_id="t-web", events=events)
+    assert w_ctx["external_reference"] == "sub-web-1"
+    assert w_ctx["external_reference_verified"] is True
+    assert "sub-partner-1" in w_ctx["other_task_external_refs"]
+    assert "listing-partner-123" in w_ctx["other_task_external_refs"]
+    assert w_ctx["external_ref_owners"]["listing-partner-123"] == "t-partner"
+    assert w_ctx["external_ref_owners"]["sub-partner-1"] == "t-partner"
+    assert "t-web" in w_ctx["verified_external_ref_tasks"]
+    assert "t-partner" in w_ctx["verified_external_ref_tasks"]
+
+    p_ctx = policy.extract_task_correlation_context(target_task_id="t-partner", events=events)
+    assert p_ctx["external_reference"] == "sub-partner-1"
+    assert p_ctx["external_reference_verified"] is True
+    assert "sub-web-1" in p_ctx["other_task_external_refs"]
+    assert "listing-web-456" in p_ctx["other_task_external_refs"]
+    assert p_ctx["external_ref_owners"]["sub-web-1"] == "t-web"
+    assert p_ctx["external_ref_owners"]["listing-web-456"] == "t-web"

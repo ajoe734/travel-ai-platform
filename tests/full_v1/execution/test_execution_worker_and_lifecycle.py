@@ -1932,6 +1932,326 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
         self.assertEqual(_attempt_counts(ct_repo, ct_web["id"])[0], 1)
         self.assertEqual(_attempt_counts(ct_repo, ct_partner["id"])[0], 1)
 
+    def test_sibling_submission_to_listing_mapping_protects_submission_ref_and_persists_only_after_verify(self) -> None:
+        """P1 新反例回歸：兄弟合法 submission_ref/operation_ref/dispatch_ref→listing_id 映射不得釋放 P。"""
+        import dataclasses
+
+        def _attempt_counts(repo: Any, task_id: str) -> tuple[int, int]:
+            attempts = repo._attempts[(TENANT, task_id)]
+            return (
+                len([a for a in attempts if a["attempt_kind"] == "DISPATCH"]),
+                len([a for a in attempts if a["attempt_kind"] == "RECONCILE"]),
+            )
+
+        # 1) Exact Codex counterexample variants across both reconcile orders with fresh worker per call
+        spoof_variants = (
+            "bare_P",
+            "with_listing_P",
+            "with_partner_listing",
+            "with_operation_ref_P",
+            "with_dispatch_ref_P",
+        )
+        sibling_ref_keys = ("submission_ref", "operation_ref", "dispatch_ref")
+        for variant in spoof_variants:
+            for order in ("WEB_FIRST", "PARTNER_FIRST"):
+                sib_key = sibling_ref_keys[0] if variant in ("bare_P", "with_listing_P", "with_partner_listing") else (
+                    "operation_ref" if variant == "with_operation_ref_P" else "dispatch_ref"
+                )
+                with self.subTest(variant=variant, order=order, sib_key=sib_key):
+                    repo, connector, svc, work = _setup_approved_work(("WEB", "PARTNER"))
+                    by_ch = {
+                        t["request_snapshot"]["channel"]: t
+                        for t in repo.list_tasks_for_work(TENANT, work["id"])
+                        if t["kind"] == "ACTION"
+                    }
+                    web, partner = by_ch["WEB"], by_ch["PARTNER"]
+                    w0 = ExecutionWorker(repo.as_execution_storage(), connector)
+                    self.assertEqual(
+                        w0.dispatch_task(TENANT, web["id"], holder="w0", now=NOW, simulate_response_lost=True)["task"]["status"],
+                        "UNKNOWN",
+                    )
+                    self.assertEqual(
+                        w0.dispatch_task(TENANT, partner["id"], holder="w0", now=NOW)["task"]["status"],
+                        "WAITING",
+                    )
+                    p_sub = connector._backend[(TENANT, partner["business_key"])].external_reference
+                    w_sub = connector._backend[(TENANT, web["business_key"])].external_reference
+                    connector.advance_review(TENANT, web["business_key"], "LIVE_VERIFIED")
+                    connector.advance_review(TENANT, partner["business_key"], "LIVE_VERIFIED")
+
+                    orig_reconcile = connector.reconcile
+                    web_calls = {"n": 0}
+
+                    def _wrapped_rec(tenant_id, bkey, token, now, _orig=orig_reconcile, _p=p_sub, _web_bk=web["business_key"], _par_bk=partner["business_key"], _var=variant, _skey=sib_key, _wc=web_calls):
+                        z = _orig(tenant_id, bkey, token, now)
+                        if bkey == _par_bk:
+                            return dataclasses.replace(
+                                z,
+                                external_reference="listing-partner-123",
+                                data={**z.data, _skey: _p, "listing_id": "listing-partner-123"},
+                            )
+                        if bkey == _web_bk:
+                            _wc["n"] += 1
+                            if _wc["n"] == 1:
+                                if _var == "bare_P":
+                                    return dataclasses.replace(z, external_reference=_p)
+                                if _var == "with_listing_P":
+                                    return dataclasses.replace(z, external_reference=_p, data={**z.data, "listing_id": _p})
+                                if _var == "with_partner_listing":
+                                    return dataclasses.replace(
+                                        z,
+                                        external_reference=_p,
+                                        data={**z.data, "listing_id": "listing-partner-123"},
+                                    )
+                                if _var == "with_operation_ref_P":
+                                    return dataclasses.replace(
+                                        z,
+                                        external_reference=_p,
+                                        data={**z.data, "operation_ref": _p},
+                                    )
+                                if _var == "with_dispatch_ref_P":
+                                    return dataclasses.replace(
+                                        z,
+                                        external_reference=_p,
+                                        data={**z.data, "dispatch_ref": _p},
+                                    )
+                        return z
+
+                    connector.reconcile = _wrapped_rec  # type: ignore[method-assign]
+                    if order == "WEB_FIRST":
+                        r_w1 = ExecutionWorker(repo.as_execution_storage(), connector).reconcile_task(
+                            TENANT, web["id"], holder="w1", now="2026-12-17T01:10:00Z"
+                        )
+                        self.assertEqual(r_w1["task"]["status"], "UNKNOWN")
+                        self.assertEqual(
+                            [e for e in repo.list_evidence_for_work(TENANT, work["id"]) if e["task_id"]["id"] == web["id"]],
+                            [],
+                        )
+                        self.assertEqual(
+                            [e for e in repo.list_work_events(TENANT, work["id"]) if e["event_type"] == "execution.correlation_verified"],
+                            [],
+                        )
+                        r_p1 = ExecutionWorker(repo.as_execution_storage(), connector).reconcile_task(
+                            TENANT, partner["id"], holder="w2", now="2026-12-17T01:11:00Z"
+                        )
+                        self.assertEqual(r_p1["task"]["status"], "DONE")
+                        r_p2 = ExecutionWorker(repo.as_execution_storage(), connector).reconcile_task(
+                            TENANT, partner["id"], holder="w3", now="2026-12-17T01:12:00Z"
+                        )
+                        self.assertEqual(r_p2["task"]["status"], "DONE")
+                    else:
+                        r_p1 = ExecutionWorker(repo.as_execution_storage(), connector).reconcile_task(
+                            TENANT, partner["id"], holder="w1", now="2026-12-17T01:10:00Z"
+                        )
+                        self.assertEqual(r_p1["task"]["status"], "DONE")
+                        r_w1 = ExecutionWorker(repo.as_execution_storage(), connector).reconcile_task(
+                            TENANT, web["id"], holder="w2", now="2026-12-17T01:11:00Z"
+                        )
+                        self.assertEqual(r_w1["task"]["status"], "UNKNOWN")
+                        self.assertEqual(
+                            [e for e in repo.list_evidence_for_work(TENANT, work["id"]) if e["task_id"]["id"] == web["id"]],
+                            [],
+                        )
+                        self.assertEqual(
+                            [e for e in repo.list_work_events(TENANT, work["id"]) if e["event_type"] == "execution.correlation_verified"],
+                            [],
+                        )
+
+                    # Inbox cross-task spoofing referencing either P or listing-partner-123 must stay rejected
+                    in_bad_p = svc.process_inbound_event(
+                        tenant_id=TENANT, task_id=web["id"], event_id=str(uuid.uuid4()),
+                        source_event_id=f"evt-map-bad-p-{variant}-{order}", producer="ota", outcome="PENDING",
+                        connector_account_id="mock-ota-account", environment="SANDBOX",
+                        external_ref=p_sub, reconciliation_token=connector._token(TENANT, web["business_key"]),
+                        channel="WEB", source_sequence=1, now="2026-12-17T01:12:30Z",
+                    )
+                    self.assertFalse(in_bad_p["applied"])
+                    self.assertIn("EXTERNAL_REF_MISMATCH", in_bad_p["verification_reasons"])
+                    in_bad_l = svc.process_inbound_event(
+                        tenant_id=TENANT, task_id=web["id"], event_id=str(uuid.uuid4()),
+                        source_event_id=f"evt-map-bad-l-{variant}-{order}", producer="ota", outcome="PENDING",
+                        connector_account_id="mock-ota-account", environment="SANDBOX",
+                        external_ref="listing-partner-123", reconciliation_token=connector._token(TENANT, web["business_key"]),
+                        channel="WEB", source_sequence=2, now="2026-12-17T01:12:40Z",
+                    )
+                    self.assertFalse(in_bad_l["applied"])
+                    self.assertIn("EXTERNAL_REF_MISMATCH", in_bad_l["verification_reasons"])
+
+                    # Real WEB readback recovers cleanly with zero resends
+                    r_w2 = ExecutionWorker(repo.as_execution_storage(), connector).reconcile_task(
+                        TENANT, web["id"], holder="w4", now="2026-12-17T01:13:00Z"
+                    )
+                    self.assertEqual(r_w2["task"]["status"], "DONE")
+                    self.assertEqual(repo.get_work(TENANT, work["id"])["status"], "COMPLETED")
+                    self.assertEqual(_attempt_counts(repo, web["id"])[0], 1)
+                    self.assertEqual(_attempt_counts(repo, partner["id"])[0], 1)
+                    self.assertEqual(
+                        [e for e in repo.list_work_events(TENANT, work["id"]) if e["event_type"] == "execution.correlation_verified"],
+                        [],
+                    )
+                    evs_by_ch = {
+                        ("WEB" if e["task_id"]["id"] == web["id"] else "PARTNER"): e["external_ref"]
+                        for e in repo.list_evidence_for_work(TENANT, work["id"])
+                    }
+                    self.assertEqual(evs_by_ch, {"WEB": w_sub, "PARTNER": "listing-partner-123"})
+
+        # 2) Positive control without WEB spoofing
+        c_repo, c_conn, _c_svc, c_work = _setup_approved_work(("WEB", "PARTNER"))
+        c_by_ch = {t["request_snapshot"]["channel"]: t for t in c_repo.list_tasks_for_work(TENANT, c_work["id"]) if t["kind"] == "ACTION"}
+        c_web, c_partner = c_by_ch["WEB"], c_by_ch["PARTNER"]
+        c_w0 = ExecutionWorker(c_repo.as_execution_storage(), c_conn)
+        c_w0.dispatch_task(TENANT, c_web["id"], holder="w0", now=NOW, simulate_response_lost=True)
+        c_w0.dispatch_task(TENANT, c_partner["id"], holder="w0", now=NOW)
+        c_p = c_conn._backend[(TENANT, c_partner["business_key"])].external_reference
+        c_w = c_conn._backend[(TENANT, c_web["business_key"])].external_reference
+        c_conn.advance_review(TENANT, c_web["business_key"], "LIVE_VERIFIED")
+        c_conn.advance_review(TENANT, c_partner["business_key"], "LIVE_VERIFIED")
+        c_orig = c_conn.reconcile
+
+        def _c_rec(t, b, tok, ts):
+            z = c_orig(t, b, tok, ts)
+            if b == c_partner["business_key"]:
+                return dataclasses.replace(z, external_reference="listing-partner-123", data={**z.data, "submission_ref": c_p, "listing_id": "listing-partner-123"})
+            return z
+
+        c_conn.reconcile = _c_rec  # type: ignore[method-assign]
+        self.assertEqual(ExecutionWorker(c_repo.as_execution_storage(), c_conn).reconcile_task(TENANT, c_web["id"], holder="w1", now="2026-12-17T01:10:00Z")["task"]["status"], "DONE")
+        self.assertEqual(ExecutionWorker(c_repo.as_execution_storage(), c_conn).reconcile_task(TENANT, c_partner["id"], holder="w2", now="2026-12-17T01:11:00Z")["task"]["status"], "DONE")
+        self.assertEqual(c_repo.get_work(TENANT, c_work["id"])["status"], "COMPLETED")
+        self.assertEqual(
+            {("WEB" if e["task_id"]["id"] == c_web["id"] else "PARTNER"): e["external_ref"] for e in c_repo.list_evidence_for_work(TENANT, c_work["id"])},
+            {"WEB": c_w, "PARTNER": "listing-partner-123"},
+        )
+
+        # 3) Validate-before-persist: corrupted initial ref + Succeeded failing postcondition writes NO correlation_verified
+        vp_repo, vp_conn, _vp_svc, vp_work = _setup_approved_work(("WEB", "PARTNER"))
+        vp_by_ch = {t["request_snapshot"]["channel"]: t for t in vp_repo.list_tasks_for_work(TENANT, vp_work["id"]) if t["kind"] == "ACTION"}
+        vp_web, vp_partner = vp_by_ch["WEB"], vp_by_ch["PARTNER"]
+        vp_w0 = ExecutionWorker(vp_repo.as_execution_storage(), vp_conn)
+        vp_w0.dispatch_task(TENANT, vp_partner["id"], holder="w0", now=NOW, simulate_response_lost=True)
+        vp_p = vp_conn._backend[(TENANT, vp_partner["business_key"])].external_reference
+        vp_orig_sub = vp_conn.submit_publication
+        vp_conn.submit_publication = lambda *a, **kw: dataclasses.replace(vp_orig_sub(*a, **kw), external_reference=vp_p)  # type: ignore[method-assign]
+        vp_w0.dispatch_task(TENANT, vp_web["id"], holder="w0", now=NOW)
+        vp_conn.submit_publication = vp_orig_sub  # type: ignore[method-assign]
+        vp_w = vp_conn._backend[(TENANT, vp_web["business_key"])].external_reference
+        vp_conn.advance_review(TENANT, vp_web["business_key"], "LIVE_VERIFIED")
+        vp_conn.advance_review(TENANT, vp_partner["business_key"], "LIVE_VERIFIED")
+        vp_orig_rec = vp_conn.reconcile
+
+        def _vp_bad_state_rec(t, b, tok, ts):
+            z = vp_orig_rec(t, b, tok, ts)
+            if b == vp_web["business_key"]:
+                return dataclasses.replace(z, data={**z.data, "observed_sales_state": "SUBMITTED"})
+            return z
+
+        vp_conn.reconcile = _vp_bad_state_rec  # type: ignore[method-assign]
+        vp_res = ExecutionWorker(vp_repo.as_execution_storage(), vp_conn).reconcile_task(
+            TENANT, vp_web["id"], holder="w1", now="2026-12-17T01:10:00Z"
+        )
+        self.assertEqual(vp_res["task"]["status"], "VERIFYING")
+        self.assertEqual(
+            [e for e in vp_repo.list_work_events(TENANT, vp_work["id"]) if e["event_type"] == "execution.correlation_verified"],
+            [],
+        )
+        vp_conn.reconcile = vp_orig_rec  # type: ignore[method-assign]
+        # Once WEB returns a valid postcondition readback, both recover cleanly
+        self.assertEqual(ExecutionWorker(vp_repo.as_execution_storage(), vp_conn).reconcile_task(TENANT, vp_web["id"], holder="w2", now="2026-12-17T01:11:00Z")["task"]["status"], "DONE")
+        self.assertEqual(ExecutionWorker(vp_repo.as_execution_storage(), vp_conn).reconcile_task(TENANT, vp_partner["id"], holder="w3", now="2026-12-17T01:12:00Z")["task"]["status"], "DONE")
+        self.assertEqual(vp_repo.get_work(TENANT, vp_work["id"])["status"], "COMPLETED")
+        self.assertEqual(
+            sorted(e["external_ref"] for e in vp_repo.list_evidence_for_work(TENANT, vp_work["id"])),
+            sorted([vp_w, vp_p]),
+        )
+
+        # 4) Legitimate P1-B recovery WITH submission_ref -> listing_id mapping (both orders)
+        for order in ("WEB_FIRST", "PARTNER_FIRST"):
+            with self.subTest(legit_mapped_p1b=order):
+                lm_repo, lm_conn, _lm_svc, lm_work = _setup_approved_work(("WEB", "PARTNER"))
+                lm_by_ch = {t["request_snapshot"]["channel"]: t for t in lm_repo.list_tasks_for_work(TENANT, lm_work["id"]) if t["kind"] == "ACTION"}
+                lm_web, lm_partner = lm_by_ch["WEB"], lm_by_ch["PARTNER"]
+                lm_w0 = ExecutionWorker(lm_repo.as_execution_storage(), lm_conn)
+                lm_w0.dispatch_task(TENANT, lm_partner["id"], holder="w0", now=NOW, simulate_response_lost=True)
+                lm_p = lm_conn._backend[(TENANT, lm_partner["business_key"])].external_reference
+                lm_orig_sub = lm_conn.submit_publication
+                lm_conn.submit_publication = lambda *a, **kw: dataclasses.replace(lm_orig_sub(*a, **kw), external_reference=lm_p)  # type: ignore[method-assign]
+                lm_w0.dispatch_task(TENANT, lm_web["id"], holder="w0", now=NOW)
+                lm_conn.submit_publication = lm_orig_sub  # type: ignore[method-assign]
+                lm_w = lm_conn._backend[(TENANT, lm_web["business_key"])].external_reference
+                lm_conn.advance_review(TENANT, lm_web["business_key"], "LIVE_VERIFIED")
+                lm_conn.advance_review(TENANT, lm_partner["business_key"], "LIVE_VERIFIED")
+                lm_orig_rec = lm_conn.reconcile
+
+                def _lm_rec(t, b, tok, ts, _orig=lm_orig_rec, _w=lm_w, _p=lm_p, _wb=lm_web["business_key"], _pb=lm_partner["business_key"]):
+                    z = _orig(t, b, tok, ts)
+                    if b == _wb:
+                        return dataclasses.replace(z, external_reference=_w, data={**z.data, "submission_ref": _w, "listing_id": "listing-web-mapped"})
+                    if b == _pb:
+                        return dataclasses.replace(z, external_reference=_p, data={**z.data, "submission_ref": _p, "listing_id": "listing-partner-mapped"})
+                    return z
+
+                lm_conn.reconcile = _lm_rec  # type: ignore[method-assign]
+                first_t, second_t = (lm_web, lm_partner) if order == "WEB_FIRST" else (lm_partner, lm_web)
+                self.assertEqual(ExecutionWorker(lm_repo.as_execution_storage(), lm_conn).reconcile_task(TENANT, first_t["id"], holder="w1", now="2026-12-17T01:10:00Z")["task"]["status"], "DONE")
+                self.assertEqual(ExecutionWorker(lm_repo.as_execution_storage(), lm_conn).reconcile_task(TENANT, second_t["id"], holder="w2", now="2026-12-17T01:11:00Z")["task"]["status"], "DONE")
+                self.assertEqual(lm_repo.get_work(TENANT, lm_work["id"])["status"], "COMPLETED")
+                self.assertEqual(
+                    sorted(e["external_ref"] for e in lm_repo.list_evidence_for_work(TENANT, lm_work["id"])),
+                    sorted(["listing-web-mapped", "listing-partner-mapped"]),
+                )
+                self.assertEqual(_attempt_counts(lm_repo, lm_web["id"])[0], 1)
+                self.assertEqual(_attempt_counts(lm_repo, lm_partner["id"])[0], 1)
+
+        # 5) Inbox SUCCEEDED mapping (operation_ref -> listing_id) anchors both refs against sibling
+        ib_repo, ib_conn, ib_svc, ib_work = _setup_approved_work(("WEB", "PARTNER"))
+        ib_by_ch = {t["request_snapshot"]["channel"]: t for t in ib_repo.list_tasks_for_work(TENANT, ib_work["id"]) if t["kind"] == "ACTION"}
+        ib_web, ib_partner = ib_by_ch["WEB"], ib_by_ch["PARTNER"]
+        ib_w0 = ExecutionWorker(ib_repo.as_execution_storage(), ib_conn)
+        ib_w0.dispatch_task(TENANT, ib_web["id"], holder="w0", now=NOW, simulate_response_lost=True)
+        ib_w0.dispatch_task(TENANT, ib_partner["id"], holder="w0", now=NOW)
+        ib_p = ib_conn._backend[(TENANT, ib_partner["business_key"])].external_reference
+        ib_w = ib_conn._backend[(TENANT, ib_web["business_key"])].external_reference
+        in_p_ok = ib_svc.process_inbound_event(
+            tenant_id=TENANT, task_id=ib_partner["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-ib-map-p-ok", producer="ota", outcome="SUCCEEDED",
+            connector_account_id="mock-ota-account", environment="SANDBOX",
+            external_ref=ib_p, listing_id="listing-ib-partner-9", source_revision="1",
+            observed_sales_state="LIVE_VERIFIED", channel="PARTNER",
+            observed_payload={"operation_ref": ib_p, "listing_id": "listing-ib-partner-9"},
+            reconciliation_token=ib_conn._token(TENANT, ib_partner["business_key"]),
+            source_sequence=1, now="2026-12-17T01:10:00Z",
+        )
+        self.assertTrue(in_p_ok["applied"])
+        in_w_bad = ib_svc.process_inbound_event(
+            tenant_id=TENANT, task_id=ib_web["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-ib-map-w-bad", producer="ota", outcome="PENDING",
+            connector_account_id="mock-ota-account", environment="SANDBOX",
+            external_ref=ib_p, reconciliation_token=ib_conn._token(TENANT, ib_web["business_key"]),
+            channel="WEB", source_sequence=1, now="2026-12-17T01:10:30Z",
+        )
+        self.assertFalse(in_w_bad["applied"])
+        self.assertIn("EXTERNAL_REF_MISMATCH", in_w_bad["verification_reasons"])
+        in_w_bad_l = ib_svc.process_inbound_event(
+            tenant_id=TENANT, task_id=ib_web["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-ib-map-w-bad-l", producer="ota", outcome="PENDING",
+            connector_account_id="mock-ota-account", environment="SANDBOX",
+            external_ref="listing-ib-partner-9", reconciliation_token=ib_conn._token(TENANT, ib_web["business_key"]),
+            channel="WEB", source_sequence=2, now="2026-12-17T01:10:40Z",
+        )
+        self.assertFalse(in_w_bad_l["applied"])
+        self.assertIn("EXTERNAL_REF_MISMATCH", in_w_bad_l["verification_reasons"])
+        in_w_ok = ib_svc.process_inbound_event(
+            tenant_id=TENANT, task_id=ib_web["id"], event_id=str(uuid.uuid4()),
+            source_event_id="evt-ib-map-w-ok", producer="ota", outcome="SUCCEEDED",
+            connector_account_id="mock-ota-account", environment="SANDBOX",
+            external_ref=ib_w, source_revision="1",
+            observed_sales_state="LIVE_VERIFIED", channel="WEB",
+            reconciliation_token=ib_conn._token(TENANT, ib_web["business_key"]),
+            source_sequence=3, now="2026-12-17T01:11:00Z",
+        )
+        self.assertTrue(in_w_ok["applied"])
+        self.assertEqual(ib_repo.get_work(TENANT, ib_work["id"])["status"], "COMPLETED")
+
 
 if __name__ == "__main__":
     unittest.main()

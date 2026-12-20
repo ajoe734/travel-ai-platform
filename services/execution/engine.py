@@ -1163,10 +1163,14 @@ def process_inbound_event(
         "waiting_on": waiting_on,
         "fail_reason": fail_reason or ("external rejected" if new_task_status == "FAILED" else None),
     }
-    if submission_ref is not None:
-        applied_payload["submission_ref"] = submission_ref
+    recorded_sub_ref = policy.extract_submission_ref(
+        observed_payload if isinstance(observed_payload, Mapping) else None,
+        submission_ref=submission_ref,
+    )
+    if recorded_sub_ref is not None:
+        applied_payload["submission_ref"] = recorded_sub_ref
     elif external_ref is not None and resolved_external_ref is not None and external_ref != resolved_external_ref:
-        applied_payload["submission_ref"] = external_ref
+        applied_payload["submission_ref"] = policy.validate_external_id(external_ref) or external_ref
     r["work"].append_work_event(
         conn,
         tenant_id=tenant_id,
