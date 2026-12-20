@@ -236,8 +236,10 @@ def runtime(app, mode, label):
         count = consume(url, store, ACTOR, "TWD" if label == "north" else "JPY")
         bookings = dispatch(url, store)
         payments = collect(url, store)
+        from services.application import refunds
+        refunds_checked = refunds.consume(url, store)
         return dict(tick(application._workbench._repo, application._workbench, store["store"]),
-                    agency_requests=count, bookings_checked=bookings, payments_checked=payments)
+                    refunds_checked=refunds_checked, agency_requests=count, bookings_checked=bookings, payments_checked=payments)
     from wsgiref.simple_server import make_server
     with make_server("127.0.0.1", 8080, application) as server:
         print(json.dumps(dict(mode="offline", work_id=store["work"], store=label)), flush=True)

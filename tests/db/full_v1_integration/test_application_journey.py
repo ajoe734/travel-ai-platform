@@ -87,6 +87,28 @@ def test_application_journey(sandbox):
         assert view["notifications"][0]["status"] == "DELIVERED"
         assert len(view["tasks"][0]["observations"]) == 1
     assert runtime(app, "tick", "north")["agency_requests"] == 0
+    payment = view["payments"][0]
+    args = dict(order_id=payment["order_id"], payment_id=payment["id"])
+    call("refund", dict(args, payment_id=view["payments"][1]["id"]), expected=400)
+    preview = call("refund", args)
+    assert preview["status"] == "WAITING_CONSENT"
+    base = "/v1/refunds/" + preview["preview_id"] + "/"
+    assert _call(application, base + "challenge", "dev-merchant", method="POST", body={})[0] == 403
+    status, d = _call(application, base + "challenge", "dev-traveler", method="POST", body={})
+    assert status == 200 and d["amount"] == payment["captured_amount_minor_units"]
+    assert not call("trace")["refunds"]
+    body = dict(id=d["id"], revision=d["revision"], payload_hash=d["payload_hash"], option="accept")
+    headers = {"HTTP_IDEMPOTENCY_KEY": "refund", "HTTP_X_APPROVAL_NONCE": d["nonce"]}
+    for _ in range(2):
+        status, accepted = _call(application, base + "confirm", "dev-traveler", method="POST",
+                                 body=body, headers=headers)
+        assert status == 200 and accepted["status"] == "ACCEPTED"
+    assert runtime(app, "tick", "north")["refunds_checked"] == 1
+    assert runtime(app, "tick", "north")["refunds_checked"] == 0
+    trace = call("trace")
+    assert len(trace["refunds"]) == 1 and trace["refunds"][0]["state"] == "SUCCEEDED"
+    assert trace["refunds"][0]["payment_id"] == payment["id"]
+    assert len(trace["settlements"]) == 18
     package = call("trace", wid=receipt["work_id"])
     assert len(package["segments"]) == 5 and package["decisions"][0]["status"] == "PENDING"
     assert len(package["orders"]) == 6

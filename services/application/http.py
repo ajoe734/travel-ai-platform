@@ -273,6 +273,14 @@ class Application:
         context, query = self._context(environ), self._query(environ)
         if method == "GET" and parts == ("v1", "context"):
             return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind, "capabilities": sorted(context.capabilities)}
+        if (method == "POST" and len(parts) == 4 and parts[:2] == ("v1", "refunds")
+                and parts[3] in ("challenge", "confirm") and self._journey):
+            self._require(context, "traveler:refund:confirm", subject="TRAVELER")
+            if query:
+                raise InvalidApplicationRequest("不接受額外試算參數")
+            from .refunds import traveler
+            return 200, traveler(self._journey, context, parts[2], parts[3], self._body(environ),
+                                 environ.get("HTTP_X_APPROVAL_NONCE"), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
         if (method == "POST" and len(parts) == 4 and parts[:2] == ("v1", "bookings")
                 and parts[3] in ("challenge", "confirm", "approve") and self._booking):
             if context.subject_kind == "TRAVELER" and parts[3] != "approve":
@@ -292,7 +300,7 @@ class Application:
             return 200, self._store_view(context, parts[1])
         if len(parts) == 4 and parts[:2] == ("v1", "journeys") and (method, parts[3]) in {
             ("GET", "trace"), ("POST", "inquire"), ("POST", "book"),
-            ("POST", "text"), ("POST", "call"), ("POST", "end"), ("POST", "complain"),
+            ("POST", "text"), ("POST", "call"), ("POST", "end"), ("POST", "complain"), ("POST", "refund"),
         }:
             self._require(context, "workbench:read", subject=_MERCHANT)
             if method == "POST":

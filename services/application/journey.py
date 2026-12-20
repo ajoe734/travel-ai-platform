@@ -67,7 +67,9 @@ def trace(conn, tenant, work_id):
         payments=rows("""SELECT p.id,p.order_id,p.currency,p.captured_amount_minor_units,p.refunded_amount_minor_units
                          FROM payment p JOIN order_record o ON (o.tenant_id,o.id)=(p.tenant_id,p.order_id)
                          WHERE o.tenant_id=%(tenant)s AND o.case_id=%(case)s ORDER BY p.id"""),
-        refunds=rows("""SELECT r.id,r.payment_id,r.state,r.currency,r.amount_minor_units FROM refund r
+        refunds=rows("""SELECT r.id,r.payment_id,r.state,r.currency,r.amount_minor_units,
+                        n.state AS notification FROM refund r LEFT JOIN remedy_notification n
+                        ON (n.tenant_id,n.remedy_action_id)=(r.tenant_id,r.id) AND n.business_key='result:'||r.id::text
                         JOIN payment p ON (p.tenant_id,p.id)=(r.tenant_id,r.payment_id)
                         JOIN order_record o ON (o.tenant_id,o.id)=(p.tenant_id,p.order_id)
                         WHERE o.tenant_id=%(tenant)s AND o.case_id=%(case)s ORDER BY r.id"""),
@@ -161,7 +163,11 @@ class Journey:
                 if prior[0] != digest:
                     raise InvalidApplicationRequest("同一請求識別內容不一致")
                 return prior[1]
-            receipt = channels.apply(conn, self.store, context, action, body, key, now)
+            if action == "refund":
+                from .refunds import preview
+                receipt = preview(conn, self.store, actor, body)
+            else:
+                receipt = channels.apply(conn, self.store, context, action, body, key, now)
             if action == "book" and kind == "agency":
                 if inquire(self.store, now, self.currency, kind, party)["status"] != "QUOTED":
                     raise InvalidApplicationRequest("組合無法報價")

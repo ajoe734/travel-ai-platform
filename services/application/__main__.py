@@ -44,7 +44,7 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
     partner = AuthenticatedContext(tenant, {"actor_kind": "PARTNER", "actor_id": "00000000-0000-4000-8000-000000000003"},
                                    "PARTNER", frozenset({"workbench:read", "partner:workbench:read"}))
     traveler = AuthenticatedContext(tenant, {"actor_kind": "CUSTOMER", "actor_id": "00000000-0000-4000-8000-000000000004"},
-                                    "TRAVELER", frozenset({"traveler:work:read"} | ({"traveler:booking:confirm"} if store_label else set())))
+                                    "TRAVELER", frozenset({"traveler:work:read"} | ({"traveler:booking:confirm", "traveler:refund:confirm"} if store_label else set())))
     no_scope = AuthenticatedContext(None, merchant.actor, "MERCHANT_USER", frozenset({"workbench:read"}))
     repository = PostgresWorkbenchRepository(lambda: db.connect(database_url), actor_id=merchant.actor["actor_id"])
     workbench = WorkbenchService(repository=repository, connector=OtaDelayedPublicationMock())
