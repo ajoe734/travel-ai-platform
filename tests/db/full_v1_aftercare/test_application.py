@@ -26,6 +26,8 @@ class Source:
         self.approved = None
 
     def permits(self, conn, actor, purpose, resource):
+        if purpose == "retain_approval":
+            return (actor, resource) == getattr(self, "merchant", None)
         return actor == self.actor
 
     def current(self, conn, actor, order, operation, option):
@@ -142,8 +144,9 @@ def test_complaint_credit_waits_for_delivery(conn, tenant_a, setup):
         intake = dict(**base, case_id=case, claim="未接送", category="交通",
                       expectation="補救", source="VOICE", attachments=[uid()])
         assert complaints.intake(conn, **intake) == complaints.intake(conn, **intake) == cid
+        first_fact = uid()
         assert complaints.investigate(conn, **base, expected_revision=1, order_id=args["order_id"],
-            merchant_statement="已派車", facts=[uid()], evidence="行車紀錄") == 2
+            merchant_statement="已派車", facts=[first_fact], evidence="行車紀錄") == 2
     payment = args.pop("payment_id")
     args.update(complaint_id=cid, operation="CREDIT_GRANT")
     source.changes["credit"] = dict(terms_version="v1", issuer="merchant-credit-mock",
@@ -171,6 +174,15 @@ def test_complaint_credit_waits_for_delivery(conn, tenant_a, setup):
         assert complaints.transition(conn, **close) == 4
         assert complaints.transition(conn, **base, operation="REOPEN", expected_revision=4,
             reason="另有費用", evidence="收據", request_id=uid(), unresolved_items=["查核"], due_at=due) == 5
+        second_fact = uid()
+        for revision, facts in [(5, [first_fact, second_fact]), (6, [])]:
+            assert complaints.investigate(conn, actor=source.actor, complaint_id=cid.upper(),
+                order_id=args["order_id"].upper(), expected_revision=revision,
+                merchant_statement="補查", facts=facts, evidence="新收據") == revision + 1
+        assert conn.execute("SELECT confirmed_facts FROM complaint WHERE id=%s", (cid,)).fetchone()[0] == [
+            dict(tenant_id=tenant_a, id=f) for f in (first_fact, second_fact)]
+        assert conn.execute("""SELECT payload->>'order_id' FROM outbox_event
+            WHERE aggregate_id=%s AND sequence=7""", (cid,)).fetchone()[0] == args["order_id"]
 
 
 @pytest.mark.parametrize("operation", ["RESCHEDULE", "CANCEL", "REMINDER", "IN_TRIP", "RESEND"])
@@ -252,8 +264,8 @@ def test_refund_reversal_and_reply_owner(conn, tenant_a, setup):
     assert len(source.calls) == 1
 
 
-@pytest.mark.parametrize("revoked", [False, True])
-def test_exception_requires_current_approval(conn, tenant_a, setup, revoked):
+@pytest.mark.parametrize("invalid", [None, "revoke", "role", "actor", "proof", "scope", "permission"])
+def test_exception_requires_current_approval(conn, tenant_a, setup, invalid):
     from db.repository import approval_repository as approvals
 
     source, service, args, _ = setup
@@ -265,20 +277,138 @@ def test_exception_requires_current_approval(conn, tenant_a, setup, revoked):
         service.execute(conn, **request)
     with db.tenant_transaction(conn, tenant_a):
         approval_id = uid()
-        by = dict(actor_kind="EMPLOYEE", actor_id=uid())
+        by = dict(actor_kind="CUSTOMER" if invalid == "role" else "EMPLOYEE",
+                  actor_id=" " if invalid == "actor" else uid())
+        ref = " " if invalid == "proof" else "verified"
+        if invalid != "permission":
+            source.merchant = (by, (ref, preview["id"], source.item))
         approvals.approve_decision(conn, tenant_id=tenant_a, decision_id=preview["id"], reviewed_revision=1,
             selected_option_id="APPROVE_EXCEPTION", approval_id=approval_id, approved_by=by,
-            verified_actor_ref="verified", approved_payload=preview["plan"], policy_version="v1",
-            payload_hash=preview["hash"], scope_manifest=[{"item_id": source.item}],
+            verified_actor_ref=ref, approved_payload=preview["plan"], policy_version="v1",
+            payload_hash=preview["hash"], scope_manifest=[{"item_id": uid() if invalid == "scope" else source.item}],
             approved_at="2020-01-01T00:00:00Z", expires_at="2100-01-01T00:00:00Z")
-        if revoked:
+        if invalid == "revoke":
             approvals.revoke_approval(conn, tenant_id=tenant_a, revocation_id=uid(), approval_id=approval_id,
                 revoked_by=by, reason="商家撤回", effective_at="2021-01-01T00:00:00Z")
     source.replies = ["SUCCEEDED"]
-    if revoked:
-        with pytest.raises(ValueError, match="撤回"):
+    if invalid:
+        with pytest.raises(ValueError, match="例外"):
             service.execute(conn, **request)
         assert not source.calls and balance(conn, tenant_a, args) == (0, 0)
     else:
         assert service.execute(conn, **request)["state"] == "SUCCEEDED"
         assert balance(conn, tenant_a, args) == (0, 60)
+
+
+def test_budget_race_timeout_and_exception(conn, tenant_a, setup, app_database_url,
+                                           case_factory, work_factory, payment_chain_factory):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from db.repository import approval_repository as approvals
+
+    case = case_factory(tenant_a)
+    chain = payment_chain_factory(tenant_a, case, 100)
+    with db.tenant_transaction(conn, tenant_a):
+        conn.execute("UPDATE payment SET external_transaction_id='second' WHERE id=%s", (chain["payment_id"],))
+    other = Source(uid(), conn)
+    args = dict(setup[2], actor=other.actor, order_id=chain["order_id"],
+                payment_id=chain["payment_id"], work_id=work_factory(tenant_a, case))
+    channels = [setup, (other, Aftercare(other, other), args, case)]
+    requests = [approve(conn, tenant_a, channel) for channel in channels]
+    gate = Barrier(2)
+
+    def worker(i):
+        source, service, _, _ = channels[i]
+        with db.connect(app_database_url) as connection:
+            source.conn = connection
+            source.replies = ["TIMEOUT"]
+            gate.wait(timeout=10)
+            try:
+                return service.execute(connection, **requests[i])["state"]
+            except ValueError as exc:
+                assert "預算" in str(exc) or "試算" in str(exc)
+                return "DENIED"
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(worker, range(2)))
+    assert sorted(results) == ["DENIED", "UNKNOWN"]
+    assert balance(conn, tenant_a, channels[results.index("UNKNOWN")][2]) == (60, 0)
+    loser = channels[results.index("DENIED")]
+    source, service, args, _ = loser
+    source.conn = conn
+    assert not source.calls and balance(conn, tenant_a, args) == (0, 0)
+    request = approve(conn, tenant_a, loser)
+    preview = source.approved
+    assert preview["plan"]["decision"]["discretionary"] == "20"
+    by = dict(actor_kind="EMPLOYEE", actor_id=uid())
+    source.merchant = (by, ("verified", preview["id"], source.item))
+    with db.tenant_transaction(conn, tenant_a):
+        approvals.approve_decision(conn, tenant_id=tenant_a, decision_id=preview["id"], reviewed_revision=1,
+            selected_option_id="APPROVE_EXCEPTION", approval_id=uid(), approved_by=by,
+            verified_actor_ref="verified", approved_payload=preview["plan"], policy_version="v1",
+            payload_hash=preview["hash"], scope_manifest=[{"item_id": source.item}],
+            approved_at="2020-01-01T00:00:00Z", expires_at="2100-01-01T00:00:00Z")
+    source.replies = ["SUCCEEDED"]
+    assert service.execute(conn, **request)["state"] == "SUCCEEDED"
+    assert balance(conn, tenant_a, args) == (0, 60)
+
+
+def test_surcharge_not_spent(conn, tenant_a, setup):
+    source, service, args, _ = setup
+    args.update(operation="RESCHEDULE", payment_id=None)
+    source.changes.update(available=True, new_slot="later", original_price=100, new_price=160,
+                          budget_limit=-1)
+    with pytest.raises(ValueError):
+        approve(conn, tenant_a, setup)
+    source.changes.update(budget_limit=0)
+    source.replies = ["SUCCEEDED"]
+    assert service.execute(conn, **approve(conn, tenant_a, setup))["state"] == "SUCCEEDED"
+    source.item = uid()
+    source.changes.update(original_price=160, new_price=100, budget_limit=60)
+    approve(conn, tenant_a, setup)
+    assert source.approved["plan"]["decision"] is None
+
+
+@pytest.mark.parametrize("state", ["TIMEOUT", "SUCCEEDED"])
+def test_cross_channel_item(conn, tenant_a, setup, state):
+    source, service, args, _ = setup
+    source.changes.update(amount=30)
+    source.replies = [state]
+    action = service.execute(conn, **approve(conn, tenant_a, setup))
+    source.actor = uid()
+    args.update(actor=source.actor, option="phone")
+    source.changes.update(available_balance=70)
+    replay = service.execute(conn, **approve(conn, tenant_a, setup))
+    assert replay["id"] == action["id"] and replay["state"] == action["state"]
+    source.changes.update(amount=29)
+    with pytest.raises(ValueError, match="內容不同"):
+        service.execute(conn, **approve(conn, tenant_a, setup))
+    assert len(source.calls) == 1
+
+
+@pytest.mark.parametrize("operation", ["CANCEL", "RESCHEDULE"])
+def test_success_after_order_change(conn, tenant_a, setup, operation):
+    source, service, args, _ = setup
+    args.update(operation=operation, payment_id=None)
+    source.changes.update(amount=0, available=True, new_slot="later", original_price=100, new_price=100)
+    source.replies = ["SUCCEEDED"]
+
+    def submit(command):
+        with db.tenant_transaction(conn, tenant_a):
+            conn.execute("UPDATE order_record SET revision=revision+1 WHERE id=%s", (args["order_id"],))
+        return source.reply(command, "submit")
+
+    source.submit = submit
+    result = service.execute(conn, **approve(conn, tenant_a, setup))
+    action = result["id"]
+    assert result["state"] == "PENDING" and result["next_run_at"] is None
+    assert service.reconcile(conn, tenant_id=tenant_a, action=action)["state"] == "PENDING"
+    assert len(source.calls) == 1
+    with db.tenant_transaction(conn, tenant_a):
+        assert conn.execute("SELECT revision,status FROM order_record WHERE id=%s",
+                            (args["order_id"],)).fetchone() == (2, "CONFIRMED")
+        payload = conn.execute("""SELECT payload FROM outbox_event WHERE aggregate_id=%s
+            AND event_type='Aftercare.ORDER_REVISION_CONFLICT'""", (action,)).fetchone()[0]
+        assert payload["receipt"]["verified"] and payload["receipt"]["state"] == "SUCCEEDED"
+        assert not payload["notify"] and payload["owner"] == "support"
+        assert not service.progress(conn, actor=source.actor, action=action)["complete"]

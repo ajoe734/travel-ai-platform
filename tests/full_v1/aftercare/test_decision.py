@@ -93,3 +93,19 @@ def test_receipt_binding(trip):
                     dict(verified=False), dict(state="FAILED"), dict(occurred_at="invalid")]:
         assert observe(cmd, dict(receipt, **changes)) == "UNKNOWN"
     assert observe(dict(cmd, operation="RESEND"), receipt) == "PENDING"
+
+
+def test_multisegment_price_exceeds_order(trip):
+    order, source = trip
+    for price in (10, 120):
+        with pytest.raises(ValueError, match="原成交"):
+            evaluate(order, "RESCHEDULE", dict(source, original_price=150, new_price=price,
+                     amount=150-price, fee=0), NOW)
+
+
+def test_missing_no_effect_key():
+    from db.repository.refund_repository import confirm_refund_without_effect
+
+    with pytest.raises(ValueError):
+        confirm_refund_without_effect(None, tenant_id="tenant", refund_id="id",
+            evidence=dict(verified=True, no_effect=True, state="FAILED", evidence="receipt"))
