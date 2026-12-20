@@ -1,10 +1,10 @@
 """使用正式報價、決策與 CustomerConsent，只有來源讀值與口語證詞為合成。"""
 from copy import copy
 from dataclasses import replace
-
-import pytest
 from datetime import datetime, timezone
 from uuid import uuid4
+
+import pytest
 
 from connectors.mocks.experience_reservation import ExperienceReservationMock
 from db.repository import approval_repository, db, voice_repository

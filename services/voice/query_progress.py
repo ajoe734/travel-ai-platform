@@ -6,12 +6,17 @@ from uuid import UUID, uuid4, uuid5
 from db.repository import outbox_inbox_repository, voice_repository
 
 WAIT_TEXT = "正在查詢，請稍候。"
+WAIT_TOPICS = {"GENERAL": WAIT_TEXT, "PRICE": "正在查詢最新報價，請稍候。",
+               "AVAILABILITY": "正在確認可用名額，請稍候。",
+               "RESULT": "正在向原系統核對處理結果，請稍候。"}
 WAIT_DELAY = timedelta(seconds=2)
 
 
 def apply_progress(conn: Any, *, tenant_id: str, session_id: str, demand_revision: int,
-                   query_id: str, event: str, now: datetime, audio_available: bool,
+                   query_id: str, event: str, topic: str, now: datetime, audio_available: bool,
                    resume_count: int | None, enqueue: Callable[[], str]) -> dict[str, Any] | None:
+    if topic not in WAIT_TOPICS:
+        raise ValueError("invalid query topic")
     if event not in {"STARTED", "WAITING", "COMPLETED"}:
         raise ValueError("invalid query event")
     if not isinstance(query_id, str) or not query_id.strip() or type(audio_available) is not bool:
@@ -27,7 +32,10 @@ def apply_progress(conn: Any, *, tenant_id: str, session_id: str, demand_revisio
         return None
 
     prompt = None
-    payload = {"session_id": session_id}
+    # 由開始事件固定主題，不將工具參數、供應商回應或原始問題寫入播報。
+    topic = prior[3].get("topic", "GENERAL") if prior else topic
+    payload = {"session_id": session_id, "topic": topic,
+               "text": "已開始查詢。" if event == "STARTED" else "查詢已結束。"}
     if event == "STARTED":
         payload["resume_count"] = resume_count
     elif event == "WAITING":
@@ -37,9 +45,9 @@ def apply_progress(conn: Any, *, tenant_id: str, session_id: str, demand_revisio
         if prior[3].get("resume_count", 0) != resume_count:
             return None
         playback_id = enqueue() if audio_available else None
-        payload["playback_id"] = playback_id
-        prompt = {"text": WAIT_TEXT, "speech": WAIT_TEXT if playback_id else None,
-                  "playback_id": playback_id}
+        text = WAIT_TOPICS[topic]
+        prompt = {"text": text, "speech": text if playback_id else None, "playback_id": playback_id}
+        payload.update(prompt)
     elif event == "COMPLETED" and prior and prior[3].get("playback_id"):
         playback_id = prior[3]["playback_id"]
         row = conn.execute(

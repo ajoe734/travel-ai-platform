@@ -65,3 +65,26 @@ def test_redial_cannot_skip_challenge(conn, tenant_a, call):
         with pytest.raises(VoiceStateConflict, match="verified resume"):
             voice.start_session(conn, tenant_id=tenant_a, session_id=fresh["id"])
         assert voice.resume_session(conn, **resume)["status"] == "ACTIVE"
+
+
+def test_query_topic_and_durable_text(conn, tenant_a, call):
+    from datetime import datetime, timedelta, timezone
+
+    _, scope, _ = call
+    now = datetime.now(timezone.utc)
+    service = VoiceService(clock=lambda: now)
+    query = dict(**scope, query_id="sensitive-input", demand_revision=1)
+    with db.tenant_transaction(conn, tenant_a):
+        service.query_progress(conn, **query, event="STARTED", topic="AVAILABILITY")
+        now += timedelta(seconds=3)
+        prompt = service.query_progress(conn, **query, event="WAITING")
+        assert "名額" in prompt["text"] == prompt["speech"]
+        service.query_progress(conn, **query, event="COMPLETED")
+    with db.tenant_transaction(conn, tenant_a):
+        events = conn.execute(
+            """SELECT payload FROM outbox_event WHERE tenant_id=%s AND correlation_id=%s
+               AND aggregate_type='VoiceQuery' ORDER BY sequence""", (tenant_a, scope["session_id"]),
+        ).fetchall()
+        assert len(events) == 3 and all(e[0]["text"] for e in events)
+        assert prompt.items() <= events[1][0].items() and "sensitive-input" not in repr(events)
+        assert any(event["status"] == "INTERRUPTED" for event in service.media_events(conn, **scope))

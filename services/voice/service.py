@@ -89,6 +89,8 @@ class VoiceService:
 
     def set_recording_status(self, conn: Any, *, tenant_id: str, session_id: str, status: str) -> None:
         try:
+            if status == "RECORDING":
+                self._check_live_session(conn, tenant_id, session_id)
             voice_repository.set_recording_status(conn, tenant_id=tenant_id, session_id=session_id, status=status)
         except LookupError as exc:
             raise VoiceSessionNotFound(str(exc)) from exc
@@ -158,10 +160,9 @@ class VoiceService:
         session, case = locked
         if not voice_repository.ai_owns_case(case):
             return None
-        if self._media_policy is not None:
-            policy = policy_for(self._media_policy, tenant_id, case_id)
-            if not policy.live:
-                return None
+        policy = policy_for(self._media_policy, tenant_id, case_id)
+        if not policy.live:
+            return None
         # 訂位執行層先取得 EXECUTING 租約才重驗同意。只有同筆、未送出的首次派送可通過。
         if any(a["status"] in {"WAITING", "UNKNOWN", "VERIFYING"} or (
                    a["status"] == "EXECUTING" and (
@@ -202,7 +203,7 @@ class VoiceService:
         voice_repository.interrupt_for_new_demand(
             conn, tenant_id=tenant_id, case_id=case["id"], prior_demand_revision=prior,
         )
-        continuation(conn, session, "CORRECTED", self._contact_grant_lookup)
+        continuation(conn, session, "CORRECTED", None)
         return next_revision
 
     def issue_resume_challenge(self, conn: Any, *, tenant_id: str, session_id: str, proof: str, expires_at: str) -> str:
@@ -259,6 +260,7 @@ class VoiceService:
     def request_transfer(self, conn: Any, *, tenant_id: str, session_id: str, destination_ref: str) -> str:
         if destination_ref not in self.transfer_destinations:
             raise TransferDestinationRejected("transfer requires ACTIVE session and configured destination")
+        self._check_live_session(conn, tenant_id, session_id)
         transfer_id = _id()
         with conn.transaction():
             try:
@@ -267,7 +269,7 @@ class VoiceService:
                 if voice_repository.get_session(conn, tenant_id=tenant_id, session_id=session_id) is None:
                     raise VoiceSessionNotFound("voice session not found") from exc
                 raise TransferDestinationRejected(str(exc)) from exc
-            if self._on_duty is not None and not self._on_duty(tenant_id, destination_ref):
+            if self._on_duty is not None and self._on_duty(tenant_id, destination_ref) is not True:
                 self._transfer_result(conn, tenant_id, transfer_id, "FAILED", None, "NO_ON_DUTY")
         return transfer_id
 
@@ -317,7 +319,9 @@ class VoiceService:
     def receive_asynchronous_media(self, conn: Any, *, tenant_id: str, case_id: str, producer_ref: str, source_event_id: str, media_kind: str, asset_ref: str) -> bool:
         if media_kind not in {"AUDIO_MESSAGE", "IMAGE", "VIDEO", "DOCUMENT"}:
             raise VoiceStateConflict("unsupported asynchronous media kind")
-        if media_kind == "AUDIO_MESSAGE" and not policy_for(self._media_policy, tenant_id, case_id).audio_message:
+        if media_kind == "AUDIO_MESSAGE" and not policy_for(
+            self._media_policy, tenant_id, str(uuid.UUID(case_id)),
+        ).audio_message:
             raise VoiceStateConflict("audio message disabled")
         return voice_repository.receive_asynchronous_media(conn, tenant_id=tenant_id, intake_id=_id(), case_id=case_id, producer_ref=producer_ref, source_event_id=source_event_id, media_kind=media_kind, asset_ref=asset_ref)
 
@@ -351,7 +355,8 @@ class VoiceService:
         return self._enqueue_locked(conn, tenant_id, session_id, demand_revision)
 
     def query_progress(self, conn: Any, *, tenant_id: str, session_id: str, demand_revision: int,
-                       query_id: str, event: str, audio_available: bool = True) -> dict[str, Any] | None:
+                       query_id: str, event: str, audio_available: bool = True,
+                       topic: str = "GENERAL") -> dict[str, Any] | None:
         """只有首次到期的等待事件回傳即時提示，舊事件靜默丟棄。"""
         if not self._lock_playback(conn, tenant_id, session_id, demand_revision,
                                    completing=event == "COMPLETED"):
@@ -361,7 +366,7 @@ class VoiceService:
         ) if event in {"STARTED", "WAITING"} else None
         return apply_progress(
             conn, tenant_id=tenant_id, session_id=session_id, demand_revision=demand_revision,
-            query_id=query_id, event=event, now=self._clock(), audio_available=audio_available,
+            query_id=query_id, event=event, topic=topic, now=self._clock(), audio_available=audio_available,
             resume_count=resumes, enqueue=lambda: self._enqueue_locked(conn, tenant_id, session_id, demand_revision),
         )
 
