@@ -1,0 +1,170 @@
+"""Unit tests for source snapshot builders and workflow validation guards."""
+from unittest.mock import patch
+
+import pytest
+
+from services.insights import InsightError, InsightService
+from services.insights.sources import (
+    build_store_sources,
+    summarize_customer_breakdown,
+    summarize_operations_breakdown,
+)
+
+
+def _mock_order_data():
+    return {
+        "orders": [
+            {"id": "ord-1", "case_id": "c1", "status": "CONFIRMED", "created_at": "2026-01-01T10:00:00Z"},
+            {"id": "ord-2", "case_id": "c2", "status": "PENDING", "created_at": "2026-01-01T11:00:00Z"},
+        ],
+        "payments": [
+            {"id": "p1", "order_id": "ord-1", "currency": "TWD", "currency_scale_ref": "twd-v1",
+             "captured_amount_minor_units": 1200, "created_at": "2026-01-01T10:05:00Z"},
+        ],
+        "refunds": [
+            {"id": "r1", "order_id": "ord-1", "amount_minor_units": 200,
+             "currency": "TWD", "currency_scale_ref": "twd-v1", "updated_at": "2026-01-01T12:00:00Z"},
+        ],
+        "attributions": [
+            {"order_id": "ord-1", "attribution_kind": "CHANNEL_CUSTOMER", "source_channel": "ota"},
+        ],
+        "settlements": [
+            {"id": "s1", "order_id": "ord-1", "entry_kind": "CHANNEL_COMMISSION",
+             "amount_minor_units": 100, "currency": "TWD", "currency_scale_ref": "twd-v1",
+             "reversal_of": None, "occurred_at": "2026-01-01T10:05:00Z"},
+            {"id": "s2", "order_id": "ord-1", "entry_kind": "CHANNEL_COMMISSION",
+             "amount_minor_units": -20, "currency": "TWD", "currency_scale_ref": "twd-v1",
+             "reversal_of": "s1", "occurred_at": "2026-01-01T12:00:00Z"},
+        ],
+        "costs": [
+            {"id": "k1", "case_id": "c1", "order_id": "ord-1", "cost_kind": "MODEL",
+             "cost_status": "INCOMPLETE", "manual_remediation": False,
+             "amount_minor_units": None, "currency": None, "currency_scale_ref": None,
+             "occurred_at": "2026-01-01T10:10:00Z"},
+            {"id": "k2", "case_id": "c1", "order_id": "ord-1", "cost_kind": "VOICE",
+             "cost_status": "ACTUAL", "manual_remediation": False,
+             "amount_minor_units": 5, "currency": "USD", "currency_scale_ref": "usd-v1",
+             "occurred_at": "2026-01-01T10:15:00Z"},
+        ],
+    }
+
+
+def _mock_work_rows():
+    return [
+        {"id": "w-auto", "case_id": "c1", "work_type": "BOOKING", "status": "COMPLETED",
+         "principal": {"actor_kind": "AI_AGENT"}, "completion_record": {"completed_at": "2026-01-01T10:05:00Z"},
+         "created_at": "2026-01-01T10:00:00Z", "has_verified_evidence": True,
+         "has_human_ownership": False, "has_escalation": False, "has_human_cost": False,
+         "has_manual_publication": False,
+         "timing_payload": {"ai_processing_minutes": 2, "external_wait_minutes": 30, "released_minutes": 15}},
+        {"id": "w-rescued", "case_id": "c2", "work_type": "REFUND", "status": "COMPLETED",
+         "principal": {"actor_kind": "AI_AGENT"}, "completion_record": {"completed_at": "2026-01-01T11:05:00Z"},
+         "created_at": "2026-01-01T11:00:00Z", "has_verified_evidence": True,
+         "has_human_ownership": True, "has_escalation": True, "has_human_cost": True,
+         "has_manual_publication": False,
+         "timing_payload": {"human_handling_minutes": 10}},
+        {"id": "w-draft", "case_id": "c3", "work_type": "IMPROVEMENT", "status": "DRAFT",
+         "principal": {"actor_kind": "AI_AGENT"}, "completion_record": None,
+         "created_at": "2026-01-01T12:00:00Z", "has_verified_evidence": False,
+         "has_human_ownership": False, "has_escalation": False, "has_human_cost": False,
+         "has_manual_publication": False, "timing_payload": None},
+    ]
+
+
+def _mock_case_rows():
+    return [
+        {"id": "c1", "case_type": "BOOKING", "status": "ARCHIVED", "next_step": {"topic": "pickup"},
+         "created_at": "2026-01-01T10:00:00Z", "complaints": [], "has_verified_completed_work": True},
+        {"id": "c2", "case_type": "COMPLAINT", "status": "OPEN", "next_step": {"topic": "refund"},
+         "created_at": "2026-01-01T11:00:00Z",
+         "complaints": [{"id": "cp1", "status": "REOPENED", "resolution": None}],
+         "has_verified_completed_work": True},
+        {"id": "c3", "case_type": "INQUIRY", "status": "OPEN", "next_step": {"topic": "pickup"},
+         "created_at": "2026-01-01T12:00:00Z", "complaints": [], "has_verified_completed_work": False},
+    ]
+
+
+def test_build_store_sources_and_breakdowns():
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=_mock_order_data()), \
+         patch("services.insights.sources.repo.read_improvement_work_rows", return_value=_mock_work_rows()), \
+         patch("services.insights.sources.repo.read_improvement_case_rows", return_value=_mock_case_rows()):
+        sources = build_store_sources(
+            None, tenant_id="t", store_id="t", timezone="Asia/Taipei",
+            as_of="2026-01-02T00:00:00Z", version="snap-1",
+            required_cost_kinds=("fulfillment",),
+        )
+    by_kind = {s.kind: s for s in sources}
+    order, = by_kind["order"].rows
+    assert order.verified_order_id == "ord-1"
+    assert order.revenue == 1200 and order.refund == 200
+    assert order.costs == {
+        "commission": 80,
+        "model": None,
+        "voice_currency_mismatch": None,
+        "fulfillment": None,
+    }
+
+    ops = summarize_operations_breakdown(_mock_work_rows())
+    assert ops["eligible_count"] == 2
+    assert ops["excluded_draft_count"] == 1
+    assert ops["automated_verified_count"] == 1
+    assert ops["manual_recovery_excluded_count"] == 1
+    assert ops["timings"] == {
+        "ai_processing_minutes": 2,
+        "external_wait_minutes": 30,
+        "human_handling_minutes": 10,
+        "released_capacity_minutes": 15,
+    }
+    assert ops["capacity_note"] == "released_capacity_minutes_is_not_cash_savings"
+
+    cust = summarize_customer_breakdown(_mock_case_rows())
+    assert cust["case_denominator"] == 3
+    assert cust["known_resolution_denominator"] == 2
+    assert cust["resolved_count"] == 1
+    assert cust["unresolved_count"] == 1  # reopened complaint stays unresolved
+    assert cust["unknown_outcome_count"] == 1  # silent case stays unknown
+    assert cust["topic_counts"] == {"pickup": 2, "refund": 1}
+
+
+def test_workflow_validation_guards_fail_before_db_access():
+    svc = InsightService()
+    with pytest.raises(InsightError, match="CASH_SAVINGS_REQUIRES_EVIDENCE"):
+        svc.launch_improvement_work(
+            None, tenant_id="t", case_id="c", business_key="bk", objective="obj",
+            insight_id=None, evidence_refs=[{"ref": "r"}], hypothesis_refs=[],
+            content_diff={"description": "x"},
+            cost_impact={"verified_cash_savings_minor_units": 100},
+            shared_resource_impact={"guide": "shared"},
+            required_material=[], principal={"actor_kind": "AI_AGENT"},
+            operation="publication.update", purpose="CONTENT_UPDATE",
+            data_purpose="channel_update", target_type="SERVICE",
+            target_id={"tenant_id": "t", "id": "svc-1"}, target_revision=1,
+            service_or_policy_version="v1",
+            manifest_items=[{
+                "item_id": "i1", "operation": "publication.update", "purpose": "CONTENT_UPDATE",
+                "resource_ref": {"tenant_id": "t", "id": "svc-1"}, "resource_revision": 1,
+                "expires_at": "2027-01-01T00:00:00Z",
+            }],
+            expires_at="2027-01-01T00:00:00Z", now="2026-01-01T00:00:00Z",
+            customer_impact="clearer info",
+        )
+
+    with pytest.raises(InsightError, match="OBSERVED_FACT_SOURCE_REQUIRED"):
+        svc.record_followup_answer(
+            None, tenant_id="t", proposal_id="p", expected_revision=1,
+            answer_facts=[{"text": "no source"}], analysis_scope={"store": "t"},
+        )
+
+    with pytest.raises(InsightError, match="HYPOTHESIS_MUST_NOT_MASQUERADE_AS_FACT"):
+        svc.record_followup_answer(
+            None, tenant_id="t", proposal_id="p", expected_revision=1,
+            answer_facts=[{"source_ref": "insight:1", "value": 1}],
+            hypotheses=[{"source_ref": "bad"}],
+            analysis_scope={"store": "t"},
+        )
+
+    with pytest.raises(InsightError, match="FOLLOWUP_SCOPE_REQUIRED"):
+        svc.record_followup_question(
+            None, tenant_id="t", proposal_id="p", expected_revision=1,
+            question="Where is the missing cost?", analysis_scope={},
+        )

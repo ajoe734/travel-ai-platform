@@ -399,3 +399,19 @@ class InsightService:
         if approved is None:
             raise InsightError("PROPOSAL_VERSION_CONFLICT")
         return {"service_version_id": version_id, "publication_intents": intents, "blocked_publications": blocked, "proposal": approved}
+
+    def launch_improvement_work(self, conn: Any, **kwargs: Any) -> dict[str, Any]:
+        from .workflow import launch_improvement_work as _launch
+        return _launch(conn, service=self, **kwargs)
+
+    def record_followup_question(self, conn: Any, **kwargs: Any) -> int:
+        from .workflow import record_followup_question as _ask
+        return _ask(conn, service=self, **kwargs)
+
+    def record_followup_answer(self, conn: Any, **kwargs: Any) -> int:
+        from .workflow import record_followup_answer as _answer
+        return _answer(conn, service=self, **kwargs)
+
+    def review_improvement_effect(self, conn: Any, **kwargs: Any) -> dict[str, Any]:
+        from .workflow import review_improvement_effect as _review
+        return _review(conn, service=self, **kwargs)

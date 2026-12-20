@@ -208,3 +208,347 @@ def observation_results(conn, binding, ids):
     if len(by_id) != len(ids) or any(key not in by_id for key in ids):
         raise ValueError("OBSERVATION_LINEAGE_INVALID")
     return [by_id[key] for key in ids]
+
+
+# ---------------------------------------------------------------------------
+# FV1-IMPROVEMENT controlled snapshot readers & workflow persistence helpers
+# ---------------------------------------------------------------------------
+
+def _lock_key(conn: Any, key: str) -> None:
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+
+
+def read_improvement_order_rows(conn: Any, *, tenant_id: str, as_of: str) -> dict[str, list[dict[str, Any]]]:
+    """Read tenant-scoped billing/order rows as of ``as_of`` inside the caller transaction."""
+    order_cols = [
+        "id", "case_id", "status", "total_amount_minor_units", "total_currency",
+        "total_currency_scale_ref", "supplier_booking_external_ref", "created_at",
+    ]
+    orders = [
+        row_as_dict(order_cols, row)
+        for row in conn.execute(
+            """SELECT id::text, case_id::text, status, total_amount_minor_units,
+                      total_currency, total_currency_scale_ref,
+                      supplier_booking_external_ref, created_at
+               FROM order_record
+               WHERE tenant_id = %s AND created_at <= %s::timestamptz
+               ORDER BY created_at, id""",
+            (tenant_id, as_of),
+        ).fetchall()
+    ]
+    payment_cols = [
+        "id", "order_id", "currency", "currency_scale_ref",
+        "captured_amount_minor_units", "created_at",
+    ]
+    payments = [
+        row_as_dict(payment_cols, row)
+        for row in conn.execute(
+            """SELECT id::text, order_id::text, currency, currency_scale_ref,
+                      captured_amount_minor_units, created_at
+               FROM payment
+               WHERE tenant_id = %s AND captured_amount_minor_units > 0
+                 AND created_at <= %s::timestamptz
+               ORDER BY created_at, id""",
+            (tenant_id, as_of),
+        ).fetchall()
+    ]
+    refund_cols = [
+        "id", "order_id", "amount_minor_units", "currency",
+        "currency_scale_ref", "updated_at",
+    ]
+    refunds = [
+        row_as_dict(refund_cols, row)
+        for row in conn.execute(
+            """SELECT r.id::text, p.order_id::text, r.amount_minor_units,
+                      r.currency, r.currency_scale_ref, r.updated_at
+               FROM refund r
+               JOIN payment p ON (p.tenant_id, p.id) = (r.tenant_id, r.payment_id)
+               WHERE r.tenant_id = %s AND r.state = 'SUCCEEDED'
+                 AND r.updated_at <= %s::timestamptz
+               ORDER BY r.updated_at, r.id""",
+            (tenant_id, as_of),
+        ).fetchall()
+    ]
+    attribution_cols = ["order_id", "attribution_kind", "source_channel"]
+    attributions = [
+        row_as_dict(attribution_cols, row)
+        for row in conn.execute(
+            """SELECT order_id::text, attribution_kind, source_channel
+               FROM order_attribution
+               WHERE tenant_id = %s AND attributed_at <= %s::timestamptz
+               ORDER BY order_id""",
+            (tenant_id, as_of),
+        ).fetchall()
+    ]
+    settlement_cols = [
+        "id", "order_id", "entry_kind", "amount_minor_units", "currency",
+        "currency_scale_ref", "reversal_of", "occurred_at",
+    ]
+    settlements = [
+        row_as_dict(settlement_cols, row)
+        for row in conn.execute(
+            """SELECT id::text, order_id::text, entry_kind, amount_minor_units,
+                      currency, currency_scale_ref, reversal_of::text, occurred_at
+               FROM settlement_entry
+               WHERE tenant_id = %s AND occurred_at <= %s::timestamptz
+               ORDER BY occurred_at, id""",
+            (tenant_id, as_of),
+        ).fetchall()
+    ]
+    cost_cols = [
+        "id", "case_id", "order_id", "cost_kind", "cost_status",
+        "manual_remediation", "amount_minor_units", "currency",
+        "currency_scale_ref", "occurred_at",
+    ]
+    costs = [
+        row_as_dict(cost_cols, row)
+        for row in conn.execute(
+            """SELECT c.id::text, c.case_id::text, c.order_id::text, c.cost_kind,
+                      c.cost_status, c.manual_remediation, c.amount_minor_units,
+                      c.currency, c.currency_scale_ref, c.occurred_at
+               FROM operational_cost_record c
+               WHERE c.tenant_id = %s AND c.occurred_at <= %s::timestamptz
+                 AND NOT EXISTS (
+                     SELECT 1 FROM operational_cost_record f
+                     WHERE f.tenant_id = c.tenant_id AND f.supersedes_cost_id = c.id
+                       AND f.occurred_at <= %s::timestamptz
+                 )
+               ORDER BY c.occurred_at, c.id""",
+            (tenant_id, as_of, as_of),
+        ).fetchall()
+    ]
+    return {
+        "orders": orders,
+        "payments": payments,
+        "refunds": refunds,
+        "attributions": attributions,
+        "settlements": settlements,
+        "costs": costs,
+    }
+
+
+def read_improvement_work_rows(conn: Any, *, tenant_id: str, as_of: str) -> list[dict[str, Any]]:
+    """Read tenant-scoped Work rows with explicit verification and manual-recovery signals."""
+    cols = [
+        "id", "case_id", "work_type", "status", "principal", "completion_record",
+        "created_at", "has_verified_evidence", "has_human_ownership", "has_escalation",
+        "has_human_cost", "has_manual_publication", "timing_payload",
+    ]
+    rows = conn.execute(
+        """SELECT w.id::text, w.case_id::text, w.work_type, w.status, w.principal,
+                  w.completion_record, w.created_at,
+                  EXISTS (
+                      SELECT 1 FROM completion_evidence e
+                      WHERE e.tenant_id = w.tenant_id AND e.work_id = w.id
+                        AND e.verified_at IS NOT NULL AND e.verified_at <= %s::timestamptz
+                  ) AS has_verified_evidence,
+                  EXISTS (
+                      SELECT 1 FROM ownership o
+                      WHERE o.tenant_id = w.tenant_id AND o.work_id = w.id
+                        AND o.scope = 'EXECUTION'
+                        AND o.actor_kind IN ('HUMAN', 'EMPLOYEE')
+                        AND o.recorded_at <= %s::timestamptz
+                  ) AS has_human_ownership,
+                  EXISTS (
+                      SELECT 1 FROM escalation esc
+                      WHERE esc.tenant_id = w.tenant_id AND esc.work_id = w.id
+                        AND esc.created_at <= %s::timestamptz
+                  ) AS has_escalation,
+                  EXISTS (
+                      SELECT 1 FROM operational_cost_record c
+                      WHERE c.tenant_id = w.tenant_id AND c.case_id = w.case_id
+                        AND c.occurred_at <= %s::timestamptz
+                        AND (c.manual_remediation OR c.cost_kind = 'HUMAN')
+                  ) AS has_human_cost,
+                  EXISTS (
+                      SELECT 1 FROM work_event ev
+                      WHERE ev.tenant_id = w.tenant_id AND ev.work_id = w.id
+                        AND ev.event_type IN ('publication.reported', 'work.manual_remediation')
+                        AND ev.occurred_at <= %s::timestamptz
+                  ) AS has_manual_publication,
+                  (
+                      SELECT ev.payload FROM work_event ev
+                      WHERE ev.tenant_id = w.tenant_id AND ev.work_id = w.id
+                        AND ev.event_type = 'work.timing_measured'
+                        AND ev.occurred_at <= %s::timestamptz
+                      ORDER BY ev.sequence DESC LIMIT 1
+                  ) AS timing_payload
+           FROM work w
+           WHERE w.tenant_id = %s AND w.created_at <= %s::timestamptz
+           ORDER BY w.created_at, w.id""",
+        (as_of, as_of, as_of, as_of, as_of, as_of, tenant_id, as_of),
+    ).fetchall()
+    return [row_as_dict(cols, row) for row in rows]
+
+
+def read_improvement_case_rows(conn: Any, *, tenant_id: str, as_of: str) -> list[dict[str, Any]]:
+    """Read tenant-scoped Case rows with complaint statuses and verified completion signal."""
+    cols = [
+        "id", "case_type", "status", "next_step", "created_at",
+        "complaints", "has_verified_completed_work",
+    ]
+    rows = conn.execute(
+        """SELECT c.id::text, c.case_type, c.status, c.next_step, c.created_at,
+                  COALESCE((
+                      SELECT jsonb_agg(
+                          jsonb_build_object('id', cp.id::text, 'status', cp.status, 'resolution', cp.resolution)
+                          ORDER BY cp.created_at, cp.id
+                      )
+                      FROM complaint cp
+                      WHERE cp.tenant_id = c.tenant_id AND cp.case_id = c.id
+                        AND cp.created_at <= %s::timestamptz
+                  ), '[]'::jsonb) AS complaints,
+                  EXISTS (
+                      SELECT 1 FROM work w
+                      JOIN completion_evidence e ON (e.tenant_id, e.work_id) = (w.tenant_id, w.id)
+                      WHERE w.tenant_id = c.tenant_id AND w.case_id = c.id
+                        AND w.status = 'COMPLETED'
+                        AND e.verified_at IS NOT NULL AND e.verified_at <= %s::timestamptz
+                  ) AS has_verified_completed_work
+           FROM case_record c
+           WHERE c.tenant_id = %s AND c.created_at <= %s::timestamptz
+           ORDER BY c.created_at, c.id""",
+        (as_of, as_of, tenant_id, as_of),
+    ).fetchall()
+    return [row_as_dict(cols, row) for row in rows]
+
+
+def lock_launch_idempotency(conn: Any, *, tenant_id: str, business_key: str) -> dict[str, Any] | None:
+    """Serialize improvement launch per (tenant_id, business_key) and read any prior snapshot."""
+    _lock_key(conn, f"{tenant_id}:improvement-launch:{business_key}")
+    row = conn.execute(
+        """SELECT request_hash, response_snapshot, resource_ref
+           FROM idempotency_key_record
+           WHERE tenant_id = %s AND actor_id = %s
+             AND operation = 'improvement.launch_work' AND idempotency_key = %s""",
+        (tenant_id, tenant_id, business_key),
+    ).fetchone()
+    if row is None:
+        return None
+    return {"request_hash": row[0], "response_snapshot": row[1], "resource_ref": row[2]}
+
+
+def record_launch_idempotency(
+    conn: Any,
+    *,
+    tenant_id: str,
+    business_key: str,
+    request_hash: str,
+    response_snapshot: dict[str, Any],
+    resource_ref: dict[str, Any],
+) -> None:
+    """Persist the immutable idempotency record for an improvement launch."""
+    conn.execute(
+        """INSERT INTO idempotency_key_record
+               (tenant_id, actor_id, operation, idempotency_key, request_hash, response_snapshot, resource_ref)
+           VALUES (%s, %s, 'improvement.launch_work', %s, %s, %s, %s)""",
+        (
+            tenant_id, tenant_id, business_key, request_hash,
+            json.dumps(response_snapshot, default=str),
+            json.dumps(resource_ref, default=str),
+        ),
+    )
+
+
+def read_proposal_execution_state(conn: Any, *, tenant_id: str, proposal_id: str) -> dict[str, Any] | None:
+    """Load the durable proposal, Work, tasks, evidence, decisions, authorizations and publications."""
+    from . import execution_repository, work_repository
+
+    proposal = get_proposal(conn, tenant_id=tenant_id, proposal_id=proposal_id)
+    if proposal is None:
+        return None
+    work_id = proposal["work_id"]
+    work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
+    tasks = execution_repository.list_tasks_for_work(conn, tenant_id=tenant_id, work_id=work_id)
+    evidence = work_repository.list_completion_evidence(conn, tenant_id=tenant_id, work_id=work_id)
+    decision_cols = [
+        "tenant_id", "id", "revision", "work_id", "decision_type", "status",
+        "options", "selected_option_id", "payload_hash", "target_revision",
+        "expires_at", "requested_role", "created_at",
+    ]
+    decisions = [
+        row_as_dict(decision_cols, row)
+        for row in conn.execute(
+            """SELECT tenant_id::text, id::text, revision, work_id::text, decision_type,
+                      status, options, selected_option_id, payload_hash, target_revision,
+                      expires_at, requested_role, created_at
+               FROM decision_request
+               WHERE tenant_id = %s AND work_id = %s
+               ORDER BY created_at, id, revision""",
+            (tenant_id, work_id),
+        ).fetchall()
+    ]
+    auth_cols = [
+        "tenant_id", "id", "work_id", "root_business_key", "capabilities",
+        "grant_refs", "approval_refs", "consent_refs", "policy_versions",
+        "manifest_hash", "expiry", "issued_at",
+    ]
+    authorizations = [
+        row_as_dict(auth_cols, row)
+        for row in conn.execute(
+            """SELECT tenant_id::text, id::text, work_id::text, root_business_key,
+                      capabilities, grant_refs, approval_refs, consent_refs,
+                      policy_versions, manifest_hash, expiry, issued_at
+               FROM execution_authorization
+               WHERE tenant_id = %s AND work_id = %s
+               ORDER BY issued_at, id""",
+            (tenant_id, work_id),
+        ).fetchall()
+    ]
+    pub_cols = [
+        "id", "service_version_id", "channel", "connector_account_id", "environment",
+        "desired_version", "submitted_version", "observed_version", "status",
+        "external_reference", "observed_at", "failure_reason", "revision",
+    ]
+    publications = [
+        row_as_dict(pub_cols, row)
+        for row in conn.execute(
+            """SELECT cp.id::text, cp.service_version_id::text, cp.channel,
+                      cp.connector_account_id, cp.environment, cp.desired_version,
+                      cp.submitted_version, cp.observed_version, cp.status,
+                      cp.external_reference, cp.observed_at, cp.failure_reason, cp.revision
+               FROM channel_publication cp
+               JOIN service_version sv
+                 ON (sv.tenant_id, sv.id) = (cp.tenant_id, cp.service_version_id)
+               WHERE cp.tenant_id = %s
+                 AND sv.content->'eng11_proposal'->>'proposal_id' = %s
+               ORDER BY cp.channel, cp.connector_account_id, cp.id""",
+            (tenant_id, proposal_id),
+        ).fetchall()
+    ]
+    return {
+        "proposal": proposal,
+        "work": work,
+        "tasks": tasks,
+        "evidence": evidence,
+        "decisions": decisions,
+        "authorizations": authorizations,
+        "publications": publications,
+    }
+
+
+def list_proposal_discussion(
+    conn: Any, *, tenant_id: str, proposal_id: str, include_internal: bool = False
+) -> list[dict[str, Any]]:
+    """Read merchant/assistant discussion messages in sequence order."""
+    cols = ["id", "proposal_id", "sequence", "speaker", "message_kind", "body", "source_refs", "created_at"]
+    if include_internal:
+        rows = conn.execute(
+            """SELECT id::text, proposal_id::text, sequence, speaker, message_kind,
+                      body, source_refs, created_at
+               FROM merchant_discussion_message
+               WHERE tenant_id = %s AND proposal_id = %s
+               ORDER BY sequence ASC""",
+            (tenant_id, proposal_id),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """SELECT id::text, proposal_id::text, sequence, speaker, message_kind,
+                      body, source_refs, created_at
+               FROM merchant_discussion_message
+               WHERE tenant_id = %s AND proposal_id = %s
+                 AND COALESCE(body->>'schema', '') <> 'improvement-window-v1'
+               ORDER BY sequence ASC""",
+            (tenant_id, proposal_id),
+        ).fetchall()
+    return [row_as_dict(cols, row) for row in rows]
