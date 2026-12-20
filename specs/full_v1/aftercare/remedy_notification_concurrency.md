@@ -14,6 +14,14 @@
 
 ## 驗收與證據
 
+前一候選 `347b01a6336536d84391dc83502ebd03fcc41530` 的 hosted
+`db-repository-tests` 已跑完：917 項通過，唯一失敗是本表的主鍵衝突證明。
+失敗並非 repository 吞掉完整性錯誤，而是測試在 `pytest.raises` 中先吃掉
+`UniqueViolation`，使巢狀 savepoint 在 `RELEASE` 時仍處於 aborted 狀態。
+後續候選把例外捕捉移到 savepoint 外，讓其先 rollback；保留同一正式 repository
+呼叫、主鍵衝突與勝出列不變的斷言。來源：GitHub Actions run
+`50603530011`、job `156143626542`。
+
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、結果與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
 | 首次同鍵同動作只留一列，兩交易均可繼續使用 | `remedy_notification` 的 `(tenant_id, business_key)` 唯一鍵；`record_remedy_notification`；`test_first_same_key_insert_keeps_one_row_and_both_connections_continue` | 舊版靜態路徑：兩次 `SELECT ... FOR UPDATE` 均為空後，第二個裸 `INSERT` 會報唯一鍵違反並中止其交易。修正版以指定鍵衝突仲裁，兩個實際 `app_role` 連線都在呼叫後執行 `SELECT 1`，且只斷言一列。 | `pytest tests/db/full_v1_aftercare/test_remedy_notification_concurrency.py -v`；正式 PostgreSQL fixture 的執行待 hosted CI。 | 此 VM 沒有本機 PostgreSQL，不能在此執行兩連線案例。 |
