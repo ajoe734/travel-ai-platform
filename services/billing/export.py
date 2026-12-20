@@ -2,7 +2,8 @@
 import json
 from datetime import datetime, timezone
 
-from db.repository.billing_repository import read_reconciliation_rows
+from db.repository.billing_repository import read_billing_snapshot
+from services.billing.audit import audit_usage, case_counts
 from services.billing.reconciliation import reconcile
 from services.organization.context import StoreSession
 from services.organization.effective_scope import Scope
@@ -32,14 +33,16 @@ def read_details(session: StoreSession, scope: Scope, *, before: datetime) -> di
     """明細及其對帳結果共用一次讀取，截止點不含本身。"""
     cutoff = _utc(before)
     with session.command(scope) as ctx:
-        entries, costs = read_reconciliation_rows(ctx, before=before)
+        entries, costs, charges = read_billing_snapshot(ctx, before=before)
         for row in entries + costs:
             row["occurred_at"] = _utc(datetime.fromisoformat(row["occurred_at"]))
         report = reconcile(entries, costs).get(ctx.tenant, {
             "groups": {}, "missing_count": 0, "missing_ids": [],
         })
+        fees, usage = audit_usage(charges)
         return _wire({
             "tenant_id": ctx.tenant, "before": cutoff,
+            "fees": fees, "usage": usage, "automation": case_counts(costs),
             "settlements": _details(entries, ("entry_kind", "reversal_of", "refund_id")),
             "costs": _details(costs, ("cost_kind", "cost_status", "supersedes_cost_id")),
             "missing_count": report["missing_count"], "missing_ids": report["missing_ids"],

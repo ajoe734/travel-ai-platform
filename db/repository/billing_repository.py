@@ -491,8 +491,8 @@ def cost_summary_by_outcome(
     }
 
 
-def read_reconciliation_rows(ctx, *, before):
-    """在 StoreSession.command 內以同一 SQL 快照讀取兩組累計明細。"""
+def read_billing_snapshot(ctx, *, before):
+    """在 StoreSession.command 內以同一 SQL 快照讀取結算、成本及契約用量。"""
     ctx.require("MANAGER")
     rows = ctx.conn.execute(
         """SELECT 'settlement', to_jsonb(s) FROM (
@@ -508,10 +508,23 @@ def read_reconciliation_rows(ctx, *, before):
                       amount_minor_units, currency, currency_scale_ref, provider_usage_ref,
                       occurred_at, supersedes_cost_id
                FROM operational_cost_record WHERE tenant_id=%s AND occurred_at < %s
-           ) c""",
-        (ctx.tenant, before, ctx.tenant, before),
+            ) c
+           UNION ALL
+           SELECT 'fee', to_jsonb(f) FROM (
+               SELECT b.tenant_id,b.id,b.contract_version_id,b.usage_kind,b.usage_quantity,b.unit,
+                      b.amount_minor_units,b.currency,b.currency_scale_ref,b.occurred_at,b.business_key,
+                      b.evidence,b.request_hash,v.version,v.effective_at,v.terms,v.terms_hash,
+                      v.currency_scale_ref AS contract_scale,
+                      (SELECT min(n.effective_at) FROM billing_contract_version n
+                       WHERE n.tenant_id=v.tenant_id AND n.contract_id=v.contract_id
+                         AND (n.effective_at,n.version) > (v.effective_at,v.version)) AS replaced_at
+               FROM business_fee_charge b JOIN billing_contract_version v
+                 ON b.tenant_id=v.tenant_id AND b.contract_version_id=v.id
+               WHERE b.tenant_id=%s AND b.occurred_at < %s
+           ) f""",
+        (ctx.tenant, before, ctx.tenant, before, ctx.tenant, before),
     )
-    settlements, costs = [], []
+    settlements, costs, fees = [], [], []
     for kind, row in rows:
         if row["tenant_id"] != ctx.tenant:
             raise PermissionError("帳務明細超出據點範圍")
@@ -519,6 +532,26 @@ def read_reconciliation_rows(ctx, *, before):
             # JSON 浮點數會失去 numeric 精度，補正比對仍需保留 Decimal 語意。
             row["quantity"] = Decimal(row["quantity"])
             costs.append(row)
+        elif kind == "fee":
+            fees.append(row)
         else:
             settlements.append(row)
+    return settlements, costs, fees
+
+
+def read_reconciliation_rows(ctx, *, before):
+    settlements, costs, _ = read_billing_snapshot(ctx, before=before)
     return settlements, costs
+
+
+def usage_position(conn, *, tenant_id, version_id, kind, key):
+    """契約內按入帳順序消耗包含量，重播維持原順位。呼叫端須在同一交易寫費用。"""
+    _lock_keys(conn, f"{tenant_id}:usage:{version_id}:{kind}")
+    total, previous = conn.execute(
+        """SELECT COALESCE(sum(usage_quantity),0),
+                  max(evidence->>'position') FILTER (WHERE business_key=%s)
+           FROM business_fee_charge
+           WHERE tenant_id=%s AND contract_version_id=%s AND usage_kind=%s""",
+        (key, tenant_id, version_id, kind)
+    ).fetchone()
+    return int(previous) if previous is not None else int(total) + 1
