@@ -28,6 +28,11 @@ class PublicationError(ValueError):
 
 
 _IN_FLIGHT_RECONCILIATION_REASONS = ("DISPATCH_RECOVERY_REQUIRED", "RECONCILIATION_IN_FLIGHT")
+_RELIABLE_BUSINESS_KEY_LOOKUPS = frozenset({
+    ("business_key", "one external submission per business_key"),
+    ("business_key", "one external resource per business_key"),
+    ("publication.update.lookup", "business_key"),
+})
 
 
 @dataclass(frozen=True)
@@ -82,13 +87,21 @@ def _has_reliable_business_key_lookup(connector: Any) -> tuple[bool, str | None]
     lookup = getattr(update_descriptor, "lookup", None) if update_descriptor is not None else None
     if lookup is None:
         return False, "RECONCILIATION_LOOKUP_UNSUPPORTED"
-    method = (getattr(lookup, "method", None) or "").strip()
-    uniqueness = (getattr(lookup, "uniqueness", None) or "").strip()
-    if not method or not uniqueness:
-        return False, "RECONCILIATION_LOOKUP_UNSUPPORTED"
-    if method == "business_key" or (method == "publication.update.lookup" and uniqueness == "business_key"):
+    raw_method = getattr(lookup, "method", None)
+    raw_uniqueness = getattr(lookup, "uniqueness", None)
+    method = raw_method.strip() if isinstance(raw_method, str) else ""
+    uniqueness = raw_uniqueness.strip() if isinstance(raw_uniqueness, str) else ""
+    if (method, uniqueness) in _RELIABLE_BUSINESS_KEY_LOOKUPS:
         return True, None
     return False, "RECONCILIATION_LOOKUP_UNSUPPORTED"
+
+
+def _release_in_flight_kwargs(current: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Release an in-flight reconciliation marker via CAS while preserving status and context."""
+    kwargs: dict[str, Any] = {}
+    if current["status"] == "UNKNOWN" and current.get("reconciliation_token") is None:
+        kwargs["reconciliation_token"] = ""
+    return current["status"], kwargs
 
 
 def _is_verified_live_result(current: dict[str, Any], result: Succeeded) -> bool:
@@ -602,6 +615,10 @@ class PublicationService:
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         if current["status"] in ("LIVE", "BLOCKED", "FAILED"):
             return current
+        is_in_flight_reconciliation = (
+            current["status"] in ("PENDING", "UNKNOWN")
+            and current.get("failure_reason") in _IN_FLIGHT_RECONCILIATION_REASONS
+        )
         if isinstance(result, Pending):
             if current.get("external_reference") is not None and result.external_reference != current["external_reference"]:
                 raise PublicationError("EXTERNAL_REFERENCE_MISMATCH")
@@ -652,8 +669,12 @@ class PublicationService:
         elif isinstance(result, Failed):
             if result.code in ("CAPABILITY_UNAVAILABLE", "PUBLICATION_GUARD_REJECTED"):
                 if current["status"] in ("PENDING", "UNKNOWN"):
-                    return current
-                status, kwargs = "BLOCKED", {"failure_reason": result.message}
+                    if is_in_flight_reconciliation:
+                        status, kwargs = _release_in_flight_kwargs(current)
+                    else:
+                        return current
+                else:
+                    status, kwargs = "BLOCKED", {"failure_reason": result.message}
             else:
                 has_evidence = (isinstance(result.side_effect_disposition, SideEffectDisposition)
                                 and isinstance(result.evidence_refs, tuple)
@@ -687,13 +708,21 @@ class PublicationService:
                         "reconciliation_token": token_to_save,
                         "failure_reason": "UNVERIFIED_LIVE_STATE",
                     }
+                elif is_in_flight_reconciliation:
+                    status, kwargs = _release_in_flight_kwargs(current)
                 else:
                     return current
             elif str(result.source_revision) != str(current["desired_version"]):
                 # Older readback is evidence about an obsolete desired revision, not a failure of this one.
-                return current
+                if is_in_flight_reconciliation:
+                    status, kwargs = _release_in_flight_kwargs(current)
+                else:
+                    return current
             elif publications.has_newer_live_publication(conn, tenant_id=tenant_id, publication_id=publication_id):
-                return current
+                if is_in_flight_reconciliation:
+                    status, kwargs = _release_in_flight_kwargs(current)
+                else:
+                    return current
             else:
                 status, kwargs = "LIVE", {
                     "submitted_version": current["desired_version"],
