@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -130,14 +131,26 @@ def test_concurrent_alias_replays_and_cross_tenant_request_keep_one_submission(
 
     def replay(other, connector_id: str) -> None:
         with db.tenant_transaction(other, tenant_a):
+            other.execute("SET LOCAL statement_timeout = '15s'")
             refund_repository.submit_refund_to_original_collector(
                 other, **_route(tenant_a, refund_id, connector_id)
             )
 
     with db.connect(app_database_url) as other, ThreadPoolExecutor(max_workers=1) as pool:
+        other_pid = other.info.backend_pid
+        assert other_pid != conn.info.backend_pid
         with db.tenant_transaction(conn, tenant_a):
             refund_repository.submit_refund_to_original_collector(conn, **_route(tenant_a, refund_id))
-        pool.submit(replay, other, CONNECTOR_ID.replace("-", "").upper()).result(timeout=15)
+            pending = pool.submit(replay, other, CONNECTOR_ID.replace("-", "").upper())
+            deadline = monotonic() + 8
+            while not conn.execute(
+                "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", (other_pid,)
+            ).fetchone()[0]:
+                if pending.done():
+                    pytest.fail(f"alias replay finished before submission committed: {pending.result()}")
+                assert monotonic() < deadline, "alias replay did not wait for submitted refund"
+                sleep(0.01)
+        pending.result(timeout=15)
 
     original = _snapshot(conn, tenant_a, payment_id, refund_id)
     with db.tenant_transaction(conn, tenant_b):
