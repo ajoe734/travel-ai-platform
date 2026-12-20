@@ -1,0 +1,72 @@
+"""使用隔離 migration、正式 WSGI、兩個 app_role 據點及重啟後的 worker。"""
+from io import BytesIO
+import json
+
+import psycopg
+from psycopg.conninfo import make_conninfo
+from test_dev_bootstrap import _migrated_schema, launch, mark, sandbox
+
+from db.repository import db, full_v1
+from db.seeds import full_v1 as seed
+from scripts.run_full_v1 import runtime
+from services.application.__main__ import create_dev_application
+from services.application.offers import KINDS
+from services.application.runtime import ACTOR
+from tests.full_v1.integration.j09_assertions import assert_partial_confirmation
+
+
+def test_application_journey(sandbox):
+    env, admin, app = sandbox
+    with psycopg.connect(**admin) as conn:
+        mark(conn, admin["dbname"])
+    launch(env)
+    url = make_conninfo(**app)
+    work = seed.ids(seed.DEFAULT, "north")
+    assert runtime(app, "tick", "north")["agency_requests"] == 0
+    application = create_dev_application(url, store_label="north")
+
+    def call(action, body=None, key="key", token="dev-merchant", wid=work["work"], expected=200):
+        data = json.dumps(body).encode() if body is not None else b""
+        env = dict(REQUEST_METHOD="GET" if body is None else "POST", PATH_INFO=f"/v1/journeys/{wid}/{action}",
+                   CONTENT_LENGTH=str(len(data)), HTTP_AUTHORIZATION="Bearer " + token, HTTP_IDEMPOTENCY_KEY=key)
+        env["wsgi.input"] = BytesIO(data)
+        status = []
+        result = json.loads(b"".join(application(env, lambda s, h: status.append(int(s.split()[0])))))
+        assert status == [expected], result
+        return result
+
+    initial = call("trace")
+    with db.connect(url) as conn, full_v1.store_transaction(conn, tenant_id=work["store"], actor_id=ACTOR):
+        rows = conn.execute("SELECT id::text,status FROM supply_item WHERE tenant_id=%s AND work_id=%s",
+                            (work["store"], work["work"])).fetchall()
+    assert_partial_confirmation(statuses=dict(rows), displayed={r["id"]: r["status"] for r in initial["segments"]},
+        supply_label=initial["supply_label"], impacts=initial["impacts"], completed=initial["completed"])
+    assert initial["view_state"] == "PARTIAL"
+    call("trace", wid=seed.ids(seed.DEFAULT, "south")["work"], expected=404)
+    for token in ("dev-traveler", "dev-partner"):
+        call("trace", token=token, expected=403)
+    for kind in (*KINDS, "agency"):
+        request = dict(requirements=kind, party_size=2)
+        assert call("inquire", request)["status"] == "QUOTED"
+        assert call("inquire", dict(request, party_size=3))["status"] == "UNAVAILABLE"
+        call("book", dict(request, party_size=3), kind, expected=400)
+        receipt = call("book", request, kind)
+        assert receipt == call("book", request, kind)
+        call("book", dict(request, party_size=1), kind, expected=400)
+        assert receipt["status"] == ("RUNNING" if kind == "agency" else "WAITING_DECISION")
+        assert not call("trace", wid=receipt["work_id"])["completed"]
+    assert runtime(app, "tick", "north")["agency_requests"] == 1
+    assert runtime(app, "tick", "north")["agency_requests"] == 0
+    package = call("trace", wid=receipt["work_id"])
+    assert len(package["segments"]) == 5 and package["decisions"][0]["status"] == "PENDING"
+    assert len(package["orders"]) == 6
+    assert call("text", {"message": "確認行程"})["conversation_id"] == work["conversation"]
+    voice = call("call", {})
+    assert voice["status"] == "ACTIVE"
+    assert call("end", {"session_id": voice["session_id"]})["status"] == "DISCONNECTED"
+    complaint = call("complain", dict(message="未收到票", category="票券", expectation="請查核"))
+    application = create_dev_application(url, store_label="north")
+    final = call("trace")
+    assert final["case_id"] == voice["case_id"] == complaint["case_id"] == work["case"]
+    assert final["complaints"][0]["id"] == complaint["complaint_id"]
+    assert final["voice"][0]["status"] == "DISCONNECTED" and not final["completed"]

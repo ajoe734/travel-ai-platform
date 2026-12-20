@@ -6,7 +6,7 @@ from connectors.idempotency import request_hash
 from services.fulfillment.service import FulfillmentService
 from services.fulfillment.quote_availability import Unavailable
 from services.workbench.errors import WorkNotFoundError
-from . import channels
+from . import channels, packages
 from .http import InvalidApplicationRequest
 from .offers import KINDS, inquire, offers
 
@@ -33,7 +33,14 @@ def trace(conn, tenant, work_id):
                     WHERE tenant_id=%(tenant)s AND work_id=%(work)s ORDER BY id""")
     incomplete = any(s["status"] != "CONFIRMED" or not s["evidence_id"] for s in segments) or any(
         n["required_for_completion"] and (n["status"] != "DELIVERED" or not n["evidence_id"]) for n in notes)
+    confirmed = sum(s["status"] == "CONFIRMED" and bool(s["evidence_id"]) for s in segments)
+    partial = 0 < confirmed < len(segments)
     return dict(
+        supply_label="部分確認" if partial else None,
+        impacts={s["id"]: "尚未確認，須查核銜接與取消條件" for s in segments if s["status"] != "CONFIRMED"},
+        completed=status == "COMPLETED" and not incomplete,
+        decisions=rows("""SELECT id,revision,status,decision_type,expires_at FROM decision_request
+                          WHERE tenant_id=%(tenant)s AND work_id=%(work)s ORDER BY id,revision"""),
         work_id=work_id, case_id=str(case), work_status=status, work_type=work_type, objective=objective,
         revision=revision, owner_revision=owner_revision, owner=owner, segments=segments, notifications=notes,
         view_state="PARTIAL" if incomplete else "READY",
@@ -126,9 +133,11 @@ class Journey:
                     raise InvalidApplicationRequest("同一請求識別內容不一致")
                 return prior[1]
             receipt = channels.apply(conn, self.store, context, action, body, key, now)
-            if action == "book":
-                if kind == "agency":
-                    raise InvalidApplicationRequest("組合請走旅行社詢價")
+            if action == "book" and kind == "agency":
+                if inquire(self.store, now, self.currency, kind, party)["status"] != "QUOTED":
+                    raise InvalidApplicationRequest("組合無法報價")
+                receipt = packages.enqueue(conn, self.store, self.customer, party, now)
+            elif action == "book":
                 catalog, _, expiry = offers(self.store, now, self.currency)
                 try:
                     result = FulfillmentService(None, catalog=catalog).accept_order(
