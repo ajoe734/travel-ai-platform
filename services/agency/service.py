@@ -1,0 +1,169 @@
+"""同一 Work 一條組合報價鏈。所有寫入共用據點交易及 Work 列鎖。"""
+from uuid import NAMESPACE_URL, uuid5
+
+from connectors.idempotency import request_hash
+from db.repository import approval_repository as approvals, execution_repository, full_v1
+from db.repository import fulfillment_repository, work_repository
+from services.authorization.canonical_json import payload_hash
+from services.authorization.temporal import parse_timestamp
+from services.agency import hold_followup as holds
+from services.agency.itinerary_state import Scope
+from services.agency.package import compose, detail, impacts
+
+PACKAGE = "AgencyQuoteIssued"
+RESULT = "AgencyObservation"
+SUPPLY = {"CONFIRMED", "HELD", "CANCELLED", "DECLINED", "EXPIRED", "PENDING", "UNKNOWN"}
+CHANGES = {"FLIGHT_CHANGED", "WEATHER_CANCELLED", "CANCELLED"}
+FACTS = {"CONTACT_SENT", "VERBAL", "FULFILLED", "PAYMENT", "VOUCHER", "PROMISED"}
+
+
+def _id(*parts):
+    return str(uuid5(NAMESPACE_URL, "agency:" + request_hash(parts)))
+
+
+def _source(conn, ref):
+    row = conn.execute("""
+        SELECT v.id, v.revision FROM source_version v JOIN source_account a
+          ON (a.tenant_id,a.id)=(v.tenant_id,v.account_id)
+        WHERE v.tenant_id=%s AND a.source_id=%s AND v.account_id=%s AND v.external_ref=%s
+          AND v.purpose=%s AND v.source_revision=%s AND v.observed_at=%s
+          AND v.confirmed AND v.usage='ACTIVE'
+          AND (v.valid_until IS NULL OR v.valid_until>statement_timestamp())
+          AND NOT EXISTS (SELECT FROM source_version n WHERE n.tenant_id=v.tenant_id
+                          AND n.id=v.id AND n.revision>v.revision)
+        """, (ref["tenant_id"], ref["source"]["id"], ref["account"]["id"], ref["external_ref"],
+              ref["purpose"], ref["source_revision"], ref["observed_at"])).fetchone()
+    if not row:
+        raise ValueError("來源已失效或不屬本據點")
+    return str(row[0]), row[1]
+
+
+def _append(conn, work, kind, payload, now):
+    work_repository.append_work_event(conn, tenant_id=work["tenant_id"], work_id=work["id"],
+                                      event_type=kind, schema_version="1.0", payload=payload,
+                                      occurred_at=now, correlation_id=work["case_id"])
+
+
+def _supply(conn, package, item, result):
+    binding = package["binding"]
+    full_v1.append_supply(
+        conn, tenant_id=binding["tenant_id"], work_id=binding["work_id"], case_id=binding["case_id"],
+        supplier_id=result["supplier"], item_id=result["id"], revision=result["revision"],
+        source_version_id=result["source_id"], source_version_revision=result["source_revision"],
+        quote_id=result["snapshot"], quote_revision=package["revision"], status=result["status"],
+        evidence_id=result.get("evidence_id"), hold_until=result.get("hold_until"),
+        external_ref=package["lines"][item]["offer"]["inventory_source"]["external_ref"])
+
+
+def _issue(conn, work, previous, results, now, catalog, requirements, party, deadline,
+           policy_ref, reason, expected_revision):
+    tenant, case, wid = work["tenant_id"], work["case_id"], work["id"]
+    if expected_revision != (previous["revision"] if previous else 0):
+        raise ValueError("報價版本已更新")
+    scope = Scope(tenant, wid, _id(tenant, case, wid))
+    package = compose(catalog, scope, case, requirements, party, now, deadline,
+                      policy_ref=policy_ref, reason=reason, previous=previous)
+    for item, line in package["lines"].items():
+        offer = line["offer"]
+        _source(conn, offer["price_source"])
+        source_id, revision = _source(conn, offer["inventory_source"])
+        snapshot = _id(scope.quote_id, package["revision"], item)
+        fulfillment_repository.create_quote_snapshot(
+            conn, tenant_id=tenant, quote_id=snapshot, case_id=case, content=line,
+            content_hash=request_hash(line), total_amount_minor_units=offer["total_amount_minor_units"],
+            total_currency=offer["currency"], total_currency_scale_ref=offer["currency_scale_ref"],
+            expires_at=offer["expires_at"])
+        old = results.get(item)
+        if old:
+            before = previous["lines"][item]
+            if before == line:
+                continue
+            if old["status"] not in {"DECLINED", "CANCELLED", "EXPIRED"}:
+                if (before["offer"]["product_id"] != offer["product_id"]
+                        or before["offer"]["inventory_source"]["account"] != offer["inventory_source"]["account"]
+                        or before["offer"]["inventory_source"]["external_ref"] != offer["inventory_source"]["external_ref"]
+                        or before["offer"]["party_size"] != party
+                        or before["offer"]["terms"] != offer["terms"]
+                        or before["detail"] != line["detail"]):
+                    raise ValueError("先查核原安排，再更換供應")
+                # 既有接受只對應原供應安排，保留其原快照與操作鍵。
+                continue
+        supplier = offer["inventory_source"]["account"]["id"]
+        new_id = _id(snapshot, supplier)
+        results[item] = dict(id=new_id, supplier=supplier, source_id=source_id,
+                             source_revision=revision, snapshot=snapshot, revision=1,
+                             operation="agency.inquiry:" + new_id, status="REQUESTED")
+        # DECLINED、EXPIRED 改由新詢價接續時，同供應商沿用原分段版鏈。
+        if old and old["supplier"] == supplier:
+            results[item].update(id=old["id"], revision=old["revision"] + 1)
+        elif old and old["status"] != "CANCELLED":
+            raise ValueError("跨供應商替代前須核實舊段已取消")
+        _supply(conn, package, item, results[item])
+    decision = _id(scope.quote_id, package["revision"])
+    approvals.create_decision_request(
+        conn, tenant_id=tenant, work_id=wid, decision_id=decision, revision=1,
+        decision_type="AGENCY_QUOTE_APPROVAL", requested_role="CUSTOMER",
+        options=[{"option_id": "approve", "description": "接受組合報價"},
+                 {"option_id": "decline", "description": "不同意"}],
+        display_payload=package, payload_hash=payload_hash(package),
+        target_revision=package["revision"], expires_at=package["expires_at"])
+    _append(conn, work, PACKAGE, dict(package=package, results=results, decision=decision), now)
+    return package, decision
+
+
+def apply_result(package, results, event):
+    """只接受已驗證的事實。重播去重、證據與儲存在交易邊界處理。"""
+    item, kind = event["item"], event["kind"]
+    result = results[item].copy()
+    if (kind not in SUPPLY | FACTS | CHANGES or event["operation"] != result["operation"]
+            or event["revision"] != result["revision"] or event["quote_hash"] != request_hash(package)):
+        raise ValueError("事件不屬目前組合或分項")
+    if (kind == "HELD") != (event.get("hold_until") is not None):
+        raise ValueError("保留期限不符")
+    if kind == "HELD":
+        parse_timestamp(event["hold_until"])
+    status = result["status"]
+    if kind in SUPPLY or kind == "WEATHER_CANCELLED":
+        if status in {"CANCELLED", "DECLINED", "EXPIRED"} or (
+            status == "CONFIRMED" and kind not in {"CANCELLED", "WEATHER_CANCELLED"}
+        ) or (status == "UNKNOWN" and not event.get("lookup_ref")):
+            raise ValueError("不可覆寫已知結果或跳過查核")
+        result.update(status="CANCELLED" if kind == "WEATHER_CANCELLED" else kind,
+                      revision=result["revision"] + 1, hold_until=event.get("hold_until"),
+                      evidence_id=None if kind in {"PENDING", "UNKNOWN"} else event["evidence_id"])
+    elif kind in FACTS:
+        if kind in {"FULFILLED", "PROMISED"} and status != "CONFIRMED":
+            raise ValueError("供應未確認")
+        result["contact" if kind == "CONTACT_SENT" else kind] = event["evidence_id"]
+    return result
+
+
+def _observe(conn, work, package, results, event, now, consent):
+    item, kind = event["item"], event["kind"]
+    result = apply_result(package, results, event)
+    if kind == "PROMISED" and not consent:
+        raise ValueError("缺少本版旅客同意")
+    evidence_type = "SUPPLY_" + result["status"] if kind in SUPPLY | {"WEATHER_CANCELLED"} else kind
+    ref = package["lines"][item]["offer"]["inventory_source"]["external_ref"]
+    if not conn.execute("""
+        SELECT 1 FROM completion_evidence e JOIN tenant t ON t.id=e.tenant_id
+        WHERE e.tenant_id=%s AND e.work_id=%s AND e.id=%s AND e.evidence_type=%s
+        AND e.external_ref=%s AND e.source_account=%s AND e.payload_hash=%s
+        AND e.source_revision<>'' AND e.verifier_version<>'' AND e.observed_at<=e.verified_at
+        AND e.verified_at<=%s AND e.environment=CASE WHEN t.environment='TEST' THEN 'MOCK'
+                                                   ELSE t.environment END
+        """, (work["tenant_id"], work["id"], event["evidence_id"], evidence_type, ref,
+              result["supplier"], request_hash(event), now)).fetchone():
+        raise ValueError("缺少同案分項核實證據")
+    if result["revision"] != results[item]["revision"]:
+        _supply(conn, package, item, result)
+    payload = dict(event=event, result=result)
+    if kind in CHANGES:
+        payload["impacts"] = impacts(package, item)
+        key = "agency.change:" + request_hash([work["tenant_id"], work["id"], event["event_id"]])
+        payload["notification"] = full_v1.queue_notification(
+            conn, tenant_id=work["tenant_id"], work_id=work["id"], notification_id=_id(key),
+            contract_version=work["completion_contract_version"], condition_id=key,
+            required=True, business_key=key, channel=event["channel"], external_ref=event["event_id"])
+    _append(conn, work, RESULT, payload, now)
+    return payload
