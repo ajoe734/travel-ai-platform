@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 import multiprocessing
@@ -57,6 +58,9 @@ TENANT_SCOPED_TABLES = (
     "work_event",
     "decision_request",
     "approval_record",
+    "customer_consent",
+    "execution_authorization",
+    "authorization_use",
     "quote_snapshot",
     "order_record",
     "payment",
@@ -232,11 +236,82 @@ def _booking_catalog(tenant_id: str, booking_mock: Any):
     return catalog
 
 
-def _accept_booking(fulfillment, conn, tenant_id: str, case_id: str):
+class SyntheticBookingAuthority:
+    """只供隔離演練與 DB 測試，替代外部身分及旅客確認服務。"""
+
+    def __init__(self, conn, tenant, accepted, evidence_ref, *, one_off=False):
+        from db.repository import approval_repository
+        from services.authorization.repository import PostgresAuthorizationRepository, ref
+        from services.authorization.service import AuthorizationService
+        from services.fulfillment.service import _booking_snapshot
+
+        decision = approval_repository.get_decision_request(
+            conn, tenant_id=tenant, decision_id=accepted["decision_id"],
+        )
+        display = decision["display_payload"]
+        p = self.payload = _booking_snapshot(display, accepted["decision_id"])
+        self.employee = {"actor_kind": "EMPLOYEE", "actor_id": str(uuid4())}
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+        self.evidence = dict(
+            tenant_id=tenant, case_id=ref(tenant, p["case_id"]), subject=p["subject"],
+            target_type=p["target_type"], target_id=p["quote_id"], target_revision=p["target_revision"],
+            target_hash=display["confirmation_target_hash"], purpose=p["purpose"],
+            confirmation_nonce_id=str(uuid4()), evidence_ref=evidence_ref, issued_at=now,
+            expires_at=p["expires_at"], method="TEXT_CONFIRMATION", response="EXPLICIT_ACCEPT",
+        )
+        auth = AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=self))
+        consent = auth.record_customer_consent(tenant_id=tenant, evidence_ref=evidence_ref)
+        p["required_consent_refs"] = [ref(tenant, consent["id"])]
+        basis = p if one_off else dict(
+            p, max_uses=1, principal_kind="CUSTOMER", root_business_key="policy:" + str(uuid4()),
+            required_consent_refs=[],
+        )
+        decision, nonce = auth.create_decision(
+            tenant_id=tenant, work_id=p["work_id"],
+            decision_type="BOOKING_APPROVAL" if one_off else "AUTHORITY_GRANT",
+            options=[dict(option_id="approve", description="同意演練訂位")], display_payload=basis,
+            target_revision=1, expires_at=p["expires_at"], requested_role="EMPLOYEE", created_at=now,
+        )
+        self.decision_id = decision["id"]
+        self.merchant_approval = auth.approve_decision(
+            tenant_id=tenant, decision_id=self.decision_id, expected_revision=1, selected_option_id="approve",
+            nonce_id=nonce, approved_by=self.employee, verified_actor_ref="synthetic-merchant",
+            scope_manifest=p["manifest_items"], approved_at=now, idempotency_key=str(uuid4()),
+        )
+
+    def permits(self, tenant, actor, action, verified_ref, resource_id):
+        if tenant != self.payload["tenant_id"]:
+            return False
+        if action == "execute":
+            return actor == self.payload["subject"] and resource_id == self.payload["work_id"]["id"]
+        return (action in ("approve_decision", "retain_approval") and actor == self.employee
+                and verified_ref == "synthetic-merchant" and resource_id == self.decision_id)
+
+    def current(self, tenant, work_id, root):
+        p = self.payload
+        if (tenant, work_id, root) == (p["tenant_id"], p["work_id"]["id"], p["root_business_key"]):
+            return p
+
+    def confirmation(self, tenant, evidence_ref):
+        if (tenant, evidence_ref) == (self.evidence["tenant_id"], self.evidence["evidence_ref"]):
+            return self.evidence
+
+
+def synthetic_booking_expiry(catalog):
+    """合成報價須涵蓋共用授權命令使用的資料庫時鐘。"""
+    from dataclasses import replace
+
+    expiry = (max(datetime.now(timezone.utc), datetime.fromisoformat(T0)) + timedelta(days=1)).isoformat()
+    for key, reading in catalog.readings.items():
+        catalog.readings[key] = replace(reading, expires_at=expiry)
+    return expiry
+
+
+def _accept_booking(fulfillment, conn, tenant_id: str, case_id: str, *, expiry=T_EXPIRES):
     return fulfillment.accept_order(
         conn, tenant_id=tenant_id, case_id=case_id, product_id=PRODUCT_ID, party_size=2,
         principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid4())},
-        decision_expires_at=T_EXPIRES, now=T0,
+        decision_expires_at=expiry, now=T0,
     )
 
 
@@ -1095,13 +1170,18 @@ def _prepare_source(config: dict[str, dict[str, str]]):
                         demand_revision=1, current_owner={"actor_kind": "AI_AGENT", "actor_id": str(uuid4())},
                         next_step={"summary": "synthetic booking"},
                     )
-                    accepted = _accept_booking(fulfillment, app_conn, tenant_a, booking_case)
+                    accepted = _accept_booking(
+                        fulfillment, app_conn, tenant_a, booking_case,
+                        expiry=synthetic_booking_expiry(fulfillment.catalog),
+                    )
+                    authority = SyntheticBookingAuthority(app_conn, tenant_a, accepted, "rehearsal-customer")
+                    fulfillment._authority_factory = lambda conn, tenant: authority
                 with db.tenant_transaction(app_conn, tenant_a):
                     approved = fulfillment.approve_consent(
                         app_conn, tenant_id=tenant_a, work_id=accepted["work"]["id"],
                         decision_id=accepted["decision_id"], expected_revision=accepted["decision_revision"],
                         selected_option_id="approve",
-                        approved_by={"actor_kind": "CUSTOMER", "actor_id": str(uuid4())},
+                        approved_by=accepted["work"]["principal"],
                         verified_actor_ref="rehearsal-customer",
                         scope_manifest=[{"item_id": "booking", "operation": "booking.create"}],
                         approved_at=T_APPROVE, now=T_APPROVE,
@@ -1352,6 +1432,30 @@ def _prepare_source(config: dict[str, dict[str, str]]):
                         external_reference="control-ref", reconciliation_token="control-token",
                     )
 
+                # 僅用來源建立時的識別與排程，核對資料不寫入演練報告。
+                due = datetime.fromisoformat(T_RECONCILE_DUE)
+                deadline = datetime.fromisoformat(T_DEADLINE)
+                require(booking_res["task"]["next_run_at"] == due, "訂位查核排程不符")
+                state["expected_alerts"] = {
+                    tenant_a: {
+                        "tasks": {
+                            state["booking"]["task_id"]: ("UNKNOWN", approved["task"]["deadline"], due),
+                            state["refund"]["unknown_task_id"]: ("UNKNOWN", deadline, due),
+                            state["refund"]["pending_task_id"]: ("WAITING", deadline, due),
+                            state["notification"]["task_id"]: ("UNKNOWN", deadline, due),
+                        },
+                        "publications": {
+                            state["publication"]["unknown_pub_id"]: "UNKNOWN",
+                            state["publication"]["pending_pub_id"]: "PENDING",
+                        },
+                    },
+                    tenant_b: {"tasks": {}, "publications": {b_pub["id"]: "PENDING"}},
+                }
+
+                seeded = state["expected_alerts"][tenant_a]
+                require(len(seeded["tasks"]) == 4 and len(seeded["publications"]) == 2,
+                        "合成告警識別重複")
+
             return {
                 "tenants": 2,
                 "pre_backup_mock_writes": recorder.count(phase="pre_backup", kind="WRITE"),
@@ -1371,6 +1475,43 @@ def _prepare_source(config: dict[str, dict[str, str]]):
     # 僅跨程序傳遞演練核對資料及模擬供應商帳本。連線、服務與鎖隨來源程序結束。
     return (os.getpid(), steps, state, recorder, booking_mock._store, booking_mock._booked,
             ota_mock._store, ota_mock._backend, refund_mock, notifier_mock)
+
+
+def _verify_restore_alerts(
+    conn: Any, tenant_id: str, stale_before: str, expected: dict[str, Any],
+) -> dict[str, list[dict[str, Any]]]:
+    """在呼叫端的租戶唯讀交易內核對告警，僅回傳重啟時的統計來源。"""
+    from db.repository import ops_repository
+
+    tasks = expected["tasks"]
+    publications = Counter(expected["publications"].items())
+    # 合成任務均有兩個時間，任一到期即應列入。固定發布截止點以隔離排程邊界。
+    boundaries = {min(deadline, next_run) for _, deadline, next_run in tasks.values()}
+    checkpoints = boundaries | {due - timedelta(microseconds=1) for due in boundaries}
+
+    def verify(now: datetime):
+        alerts = ops_repository.operational_alerts(
+            conn, tenant_id=tenant_id, now=now.isoformat(), stale_before=stale_before,
+        )
+        due_tasks = Counter(
+            (task_id, status, deadline, next_run)
+            for task_id, (status, deadline, next_run) in tasks.items()
+            if deadline <= now or next_run <= now
+        )
+        actual_tasks = Counter(
+            (row["task_id"], row["status"], row["deadline"], row["next_run_at"])
+            for row in alerts["overdue_reconciliation"]
+        )
+        actual_publications = Counter(
+            (row["publication_id"], row["status"]) for row in alerts["stuck_publications"]
+        )
+        require(actual_tasks == due_tasks, "待核對告警身分、狀態或期限不符")
+        require(actual_publications == publications, "未決發布告警身分或狀態不符")
+        return alerts
+
+    for checkpoint in sorted(checkpoints):
+        verify(checkpoint)
+    return verify(datetime.fromisoformat(T_RESTART))
 
 
 def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
@@ -1498,11 +1639,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                     ) == [],
                     "租戶 A 不得查見租戶 B 操作",
                 )
-                alerts = ops_repository.operational_alerts(
-                    conn, tenant_id=tenant_a, now=T_RESTART, stale_before=stale_before,
-                )
-                require(len(alerts["overdue_reconciliation"]) == 4, f"待核對告警筆數應為 4: {alerts['overdue_reconciliation']}")
-                require(len(alerts["stuck_publications"]) == 2, f"未決發布告警筆數應為 2: {alerts['stuck_publications']}")
+                alerts = _verify_restore_alerts(conn, tenant_a, stale_before, state["expected_alerts"][tenant_a])
             with db.tenant_transaction(conn, tenant_b):
                 require(
                     ops_repository.affected_operations(
@@ -1511,17 +1648,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                     ) == [],
                     "租戶 B 不得查見租戶 A 操作",
                 )
-                alerts_b = ops_repository.operational_alerts(
-                    conn, tenant_id=tenant_b, now=T_RESTART, stale_before=stale_before,
-                )
-                require(
-                    len(alerts_b["overdue_reconciliation"]) == 0,
-                    f"租戶 B 待核對告警筆數應為 0: {alerts_b['overdue_reconciliation']}",
-                )
-                require(
-                    len(alerts_b["stuck_publications"]) == 1,
-                    f"租戶 B 未決發布告警筆數應為 1: {alerts_b['stuck_publications']}",
-                )
+                _verify_restore_alerts(conn, tenant_b, stale_before, state["expected_alerts"][tenant_b])
         return {
             "affected_refund_rows": len(affected),
             "overdue_reconciliation": len(alerts["overdue_reconciliation"]),

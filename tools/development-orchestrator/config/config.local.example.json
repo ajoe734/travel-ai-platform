@@ -1,11 +1,6 @@
 {
   // Local-only overrides for this machine.
   // Copy to `.orchestrator/config.local.json` if you want a fresh personal override file.
-  "supervisor": {
-    // Refresh provider capabilities on each supervisor loop so dashboard state updates
-    // automatically after local CLI authentication changes.
-    "auto_refresh_provider_capabilities": true
-  },
   "providers": {
     "codex": {
       "codex": {

@@ -17,10 +17,8 @@ from common import (
     ROOT,
     agent_config_for,
     build_task_brief,
-    config_path,
     display_name_for,
     load_config,
-    load_json,
     load_status,
     new_runtime_id,
     relpath,
@@ -175,7 +173,6 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
     watcher = previous.get("watcher") if isinstance(previous.get("watcher"), dict) else {}
     previous_tasks = watcher.get("task_snapshots") or previous.get("tasks", {})
     current_tasks = current.get("tasks", {})
-    review_statuses = {value.lower() for value in config.get("events", {}).get("review_statuses", ["review"])}
 
     for task_id, task in current_tasks.items():
         old_task = previous_tasks.get(task_id)
@@ -546,7 +543,7 @@ def trim_seen_events(state: dict[str, Any], max_entries: int) -> None:
     state["seen_event_keys"] = dict(ordered[-max_entries:])
 
 
-def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool, provider_capabilities: dict[str, Any]) -> bool:
+def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> bool:
     status = load_status(config)
     snapshot = build_snapshot(config, status)
     is_first_run = not state.get("initialized_at")
@@ -595,17 +592,16 @@ def main() -> int:
     args = parse_args()
     config = load_config(args.config)
     state = load_runtime_state(config)
-    provider_capabilities = load_json(config_path(config, "provider_capabilities"), default={})
 
     poll_interval = args.poll_interval or float(config.get("watcher", {}).get("poll_interval_seconds", 2.0))
-    run_scan(config, state, replay=args.replay, provider_capabilities=provider_capabilities)
+    run_scan(config, state, replay=args.replay)
     if args.once:
         return 0
 
     while True:
         time.sleep(poll_interval)
         state = load_runtime_state(config)
-        run_scan(config, state, replay=False, provider_capabilities=provider_capabilities)
+        run_scan(config, state, replay=False)
 
 
 if __name__ == "__main__":

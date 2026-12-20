@@ -43,11 +43,26 @@ def offline(event, args):
         raise StartupError("已封鎖外連")
 
 
-def check_itinerary(client, x):
+def check_itinerary(client, x, currency):
     """在既有 store_transaction 內核對 seed.itinerary 的固定識別與責任。"""
     from db.seeds import full_v1 as seed
 
     store = UUID(x["store"])
+    money = ("1800", currency, "iso4217-" + currency)
+    orders = client.execute("""SELECT tenant_id, id::text, case_id::text, quote_id::text,
+                              total_amount_minor_units, total_currency, total_currency_scale_ref,
+                              status, supplier_booking_status, payment_status, revision
+                              FROM order_record""").fetchall()
+    require(orders == [
+        (store, x["order"], x["case"], x["quote"], *money, "CONFIRMED", "CONFIRMED", "CAPTURED", 1)
+    ], "訂單不符")
+    quotes = client.execute("""SELECT tenant_id, id::text, case_id::text, total_amount_minor_units,
+                              total_currency, total_currency_scale_ref, content, content_hash, expires_at
+                              FROM quote_snapshot""").fetchall()
+    require(quotes == [
+        (store, x["quote"], x["case"], *money, {"promise": "原條件"}, "a" * 64, None)
+    ], "報價不符")
+
     accounts = client.execute("""SELECT tenant_id, id, source_id::text, channel
                                  FROM source_account""").fetchall()
     require(set(accounts) == {
@@ -66,10 +81,14 @@ def check_itinerary(client, x):
     ], "來源版本不符")
 
     expected = set()
+    expected_confirmations = set()
     for index in range(4):
         supplier = uuid5(store, f"supplier-{index}")
         item = uuid5(supplier, "segment")
         evidence = uuid5(item, "confirmation") if index < 3 else None
+        if evidence is not None:
+            expected_confirmations.add((store, evidence, x["work"], str(item), x["account"],
+                                        "SUPPLY_CONFIRMED", "MOCK", source["source_revision"], "v1"))
         expected.add((store, item, 1, x["case"], x["work"], supplier, x["version"], 1,
                       x["quote"], 1, str(item), "CONFIRMED" if evidence else "PENDING", evidence))
     items = client.execute("""SELECT tenant_id, id, revision, case_id::text, work_id::text,
@@ -83,6 +102,13 @@ def check_itinerary(client, x):
         (store, x["notification"], x["work"], "v1", "ticket", True, "notice:1", "DIRECT",
          "receipt-1", "QUEUED", None)
     ], "分項或通知責任不符")
+
+    confirmations = client.execute("""SELECT tenant_id, id, work_id::text, external_ref,
+                                       source_account, evidence_type, environment,
+                                       source_revision, verifier_version
+                                       FROM completion_evidence
+                                       WHERE evidence_type = 'SUPPLY_CONFIRMED'""").fetchall()
+    require(set(confirmations) == expected_confirmations, "供應確認證據不符")
 
 
 def bootstrap(admin, app):
@@ -124,17 +150,24 @@ def bootstrap(admin, app):
         require(set(conn.execute("SELECT id::text,environment,organization_id FROM tenant").fetchall())
                 == {(x["store"], "TEST", seed.DEFAULT) for x in stores}, "據點不符")
         with db.connect(make_conninfo(**app)) as client:
-            for x, other in (stores, reversed(stores)):
+            north, south = stores
+            for x, other, currency in ((north, south, "TWD"), (south, north, "JPY")):
                 with full_v1.store_transaction(client, tenant_id=x["store"], actor_id=actor):
                     if fresh:
                         seed.itinerary(client, x)
-                    require(work_repository.get_work(client, tenant_id=x["store"], work_id=x["work"]),
-                            "工作不符")
+                    link = client.execute("""SELECT 1 FROM case_conversation
+                                             WHERE tenant_id=%(store)s AND case_id=%(case)s
+                                             AND conversation_id=%(conversation)s""", x).fetchone()
+                    require(link is not None, "案件對話關聯不符")
+                    work = work_repository.get_work(client, tenant_id=x["store"], work_id=x["work"])
+                    require(work is not None and work["case_id"] == x["case"]
+                            and work["completion_contract_version"] == "v1"
+                            and work["status"] == "RUNNING", "工作不符")
                     require(work_repository.get_work(client, tenant_id=other["store"],
                                                      work_id=other["work"]) is None
                             and full_v1.current_source(client, other["version"], "QUOTE") is None,
                             "跨店資料可見")
-                    check_itinerary(client, x)
+                    check_itinerary(client, x, currency)
         counts = conn.execute("""SELECT (SELECT count(*) FROM tenant), (SELECT count(*) FROM work),
                                  (SELECT count(*) FROM source_version)""").fetchone()
         require(counts == (2, 2, 2), "資料筆數不符")
