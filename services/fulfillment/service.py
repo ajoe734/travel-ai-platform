@@ -1034,6 +1034,9 @@ class FulfillmentService:
             conn, tenant_id=tenant_id, work_id=work_id, event_type="execution.verified", schema_version="1.0",
             payload={"task_id": task["id"], "external_ref": external_ref}, occurred_at=now,
         )
+        obligations = work_repository.list_outstanding_obligations(conn, tenant_id=tenant_id, work_id=work_id)
+        if any(obligations.values()) or not all(c.get("satisfied") is True for c in conditions):
+            return {"task": task, "work": work, "evidence": evidence}
         work = work_repository.update_work_status(
             conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="COMPLETED",
             completion_record={
