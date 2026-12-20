@@ -176,7 +176,10 @@ def _save(ctx, claim, result):
     key = dict(tenant_id=tenant, task_id=task["id"], fence_token=claim.fence)
     original = result
     data = observed(result, plan, tenant)
-    valid = (matches(result, plan, tenant) and row["created_at"] <= _parse_instant(result.observed_at) <= now)
+    stale = data is not None and not row["created_at"] <= _parse_instant(result.observed_at) <= now
+    if stale:
+        data = None
+    valid = data is not None and matches(result, plan, tenant)
     check = None
     if claim.action == "CHECK":
         check = "MATCH" if valid else "DIFFERENT" if data is not None else "UNVERIFIED"
@@ -185,7 +188,7 @@ def _save(ctx, claim, result):
         if valid and (row["status"] == "BLOCKED" or plan["mode"] == "CHECK"):
             status, state = "DONE", "DONE"
     else:
-        if isinstance(result, Succeeded) and not valid:
+        if stale:
             # 讓原服務釋放查核中的標誌，保留既有 PENDING／UNKNOWN 與原查核鍵。
             result = replace(result, data={})
         row = PublicationService(ctx, claim.task_id).record_connector_result(conn, tenant_id=tenant, publication_id=row["id"],
@@ -194,9 +197,13 @@ def _save(ctx, claim, result):
         valid = valid and row["status"] == "LIVE"
         if control == "STOPPED" and status == "READY":
             status, state = "CANCELLED", "CANCELLED"
-    refs = getattr(result, "evidence_refs", ()) or (getattr(result, "dispatch_evidence_ref", None),)
+    refs = getattr(result, "evidence_refs", ())
+    if isinstance(result, Succeeded) and data is None:
+        refs = ()
+    if isinstance(result, Unknown):
+        refs = (result.dispatch_evidence_ref,)
     tasks.append_observation(conn, tenant_id=tenant, attempt_id=claim.attempt, sequence=1,
-        observed_at=now.isoformat(), evidence_ref=refs[0],
+        observed_at=now.isoformat(), evidence_ref=refs[0] if refs else None,
         outcome="UNKNOWN" if isinstance(result, Succeeded) and not valid else result.status,
         transport_result="TIMEOUT" if getattr(result, "reason_code", None) == "TRANSPORT_UNKNOWN" else "RESPONSE_RECEIVED",
         external_ref=getattr(result, "external_reference", None) if valid else None)

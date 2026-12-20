@@ -140,9 +140,16 @@ def detail(ctx, task_id):
         view["state"] = last["check"]
     if row["status"] == "LIVE" and plan["patch"].get("listed") is False and not last.get("check") and view["state"] == "LIVE":
         view["state"] = "VERIFIED"
-    if view["state"] in ("MANUAL_REQUIRED", "AWAITING_VERIFICATION"):
+    if plan["mode"] == "CHECK" and view["state"] in ("MANUAL_REQUIRED", "AWAITING_VERIFICATION", "VERIFIED"):
+        check = last.get("check")
+        view.update(state=check or "AWAITING_VERIFICATION", source=None,
+                    reason=last.get("reason") if last.get("reason") != row["failure_reason"] else None)
+        view.pop("label", None)
+        if check != "MATCH":
+            view["readback"] = None
+    elif view["state"] in ("MANUAL_REQUIRED", "AWAITING_VERIFICATION"):
         try:
-            if control_state != "ACTIVE" or expired or _parse_instant(plan["due_at"]) > now or plan["mode"] != "UPDATE":
+            if control_state != "ACTIVE" or expired or _parse_instant(plan["due_at"]) > now:
                 raise PublicationError("SCHEDULE_INACTIVE")
             PublicationService(ctx)._check_dispatch(ctx.conn, ctx.tenant, row, now.isoformat())
             if view["source"] != plan["external_ref"]:

@@ -42,6 +42,12 @@ def test_offline_requires_the_exact_channel_content_and_evidence():
 
     assert matches(result(), plan, "tenant")
     assert observed(result(), plan, "tenant") == patch
+    for field, value in (("evidence_refs", ()), ("evidence_refs", ("ref", " ")),
+                         ("evidence_refs", (123,)), ("observed_at", "bad")):
+        malformed = result()
+        object.__setattr__(malformed, field, value)
+        assert not matches(malformed, plan, "tenant")
+        assert observed(malformed, plan, "tenant") is None
     for change in ({"account": "ota"}, {"tenant_id": "other"}, {"observed_sales_state": "LIVE_VERIFIED"},
                    {"content": dict(patch, listed=0)}, {"content": dict(patch, description="人工修改")}):
         assert not matches(result(**change), plan, "tenant")

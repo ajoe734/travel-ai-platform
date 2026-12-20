@@ -67,6 +67,14 @@ def observed(result, plan, tenant):
     """只保留本次核准欄位。回應必須指向同一個外部商品與帳號。"""
     if not isinstance(result, Succeeded) or not isinstance(result.data, dict):
         return None
+    if (not isinstance(result.evidence_refs, tuple) or not result.evidence_refs
+            or not all(isinstance(ref, str) and ref.strip() for ref in result.evidence_refs)
+            or not isinstance(result.observed_at, str)):
+        return None
+    try:
+        _parse_instant(result.observed_at)
+    except (ValueError, OverflowError):
+        return None
     data = result.data
     if (result.external_reference != plan["external_ref"] or data.get("tenant_id") != tenant
             or any(data.get(k) != plan[k] for k in ("account", "environment", "channel"))
