@@ -235,7 +235,18 @@ def parse_pytest_result(line):
                         text = text[:index].rstrip()
                     break
     match = PYTEST_RESULT.fullmatch(text)
-    return (match["case"], match["result"]) if match else None
+    if not match:
+        return None
+    # 無法配對的左括號代表可能把未完的原因誤當作參數 ID，不能回復成通過。
+    depth = 0
+    for char in match["case"]:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+    return (match["case"], match["result"]) if depth == 0 else None
 
 
 def read_receipt(path, sha, binding=None):

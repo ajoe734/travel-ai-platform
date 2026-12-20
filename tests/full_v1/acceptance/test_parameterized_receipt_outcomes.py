@@ -47,3 +47,17 @@ def test_read_receipt_preserves_parameterized_case_and_actual_outcome(tmp_path, 
     assert read_as_raw is is_raw
     assert dict(results) == {CASE: ["SKIPPED"], PREFIX_CASE: ["PASSED"]}
     assert CASE in results and results[CASE] != ["PASSED"]
+
+
+def test_read_receipt_does_not_recover_a_result_from_an_unbalanced_reason(tmp_path):
+    """不能唯一判讀時，內層結果詞不能變成另一個截短案例的通過。"""
+    path = tmp_path / "ambiguous.json"
+    path.write_text(json.dumps({
+        "candidate_sha": SHA,
+        "run_id": "run-17",
+        "log": f"{CASE} SKIPPED (reason PASSED (unfinished) [ 50%]",
+    }), encoding="utf-8")
+
+    _, results, _ = evidence.read_receipt(path, SHA)
+
+    assert dict(results) == {}
