@@ -64,13 +64,33 @@ class InMemoryExecutionStorage:
         ]
 
     def claim_unsent_task_for_dispatch(
-        self, conn, *, tenant_id: str, task_id: str, holder: str, now: str, lease_until: str, expected_owner_revision: int | None
+        self,
+        conn,
+        *,
+        tenant_id: str,
+        task_id: str,
+        holder: str,
+        now: str,
+        lease_until: str,
+        expected_owner_revision: int | None,
+        as_of: str | None = None,
     ) -> dict[str, Any] | None:
+        effective_as_of = as_of or now
         t = conn._tasks.get((tenant_id, task_id))
         if t is None or t["status"] not in ("NEW", "VALIDATING", "READY"):
             return None
         if expected_owner_revision is not None and t["owner_revision"] != expected_owner_revision:
             return None
+        if t.get("next_run_at") and _parse_ts(t["next_run_at"]) > _parse_ts(effective_as_of):
+            return None
+        sched = conn._schedules.get((tenant_id, task_id))
+        if sched is not None:
+            if sched["state"] != "SCHEDULED":
+                return None
+            if _parse_ts(sched["due_at"]) > _parse_ts(effective_as_of):
+                return None
+            if not sched.get("source_revision_current", True):
+                return None
         lease = t.get("lease")
         if lease is not None and _parse_ts(lease["leased_until"]) > _parse_ts(now):
             return None
@@ -219,8 +239,48 @@ class InMemoryExecutionStorage:
             sched["state"] = new_state
 
     def mark_dispatched_authorization(self, conn, *, tenant_id: str, work: dict[str, Any], task: dict[str, Any], now: str) -> None:
+        from services.authorization.errors import unverified_approval_rejected
+
+        auth_ref = (work.get("authority_context") or {}).get("execution_authorization_id")
+        if not auth_ref or not isinstance(auth_ref, dict) or auth_ref.get("tenant_id") != tenant_id or not auth_ref.get("id"):
+            raise unverified_approval_rejected("missing or invalid execution_authorization_id on work")
         if conn._auth_blocked.get((tenant_id, work["id"])):
-            raise PermissionError("authorization revoked or blocked")
+            raise unverified_approval_rejected("authorization revoked or blocked")
+
+    def validate_dispatch_preconditions(
+        self,
+        conn,
+        *,
+        tenant_id: str,
+        work: dict[str, Any],
+        task: dict[str, Any],
+        now: str,
+        as_of: str | None = None,
+        capability_checker=None,
+        escalation_owner=None,
+    ) -> dict[str, Any]:
+        return conn._validate_dispatch_preconditions_unlocked(
+            tenant_id=tenant_id,
+            work=work,
+            task=task,
+            now=now,
+            as_of=as_of,
+            capability_checker=capability_checker,
+            escalation_owner=escalation_owner,
+        )
+
+    def list_due_schedule_candidates(self, conn, *, tenant_id: str, as_of: str) -> list[dict[str, Any]]:
+        out = []
+        for (ten, tid), sched in sorted(conn._schedules.items(), key=lambda kv: kv[1]["due_at"]):
+            if ten != tenant_id or sched["state"] in ("DONE", "CANCELLED"):
+                continue
+            if _parse_ts(sched["due_at"]) > _parse_ts(as_of):
+                continue
+            task = conn._tasks.get((tenant_id, tid))
+            if task is None or task["status"] in policy.TERMINAL:
+                continue
+            out.append({"task_id": tid, "work_id": sched["work_id"], "business_key": task["business_key"]})
+        return out
 
     def aggregate_work(self, conn, *, tenant_id: str, work_id: str, now: str) -> dict[str, Any]:
         return conn._aggregate_work_unlocked(tenant_id, work_id, now)
@@ -255,11 +315,47 @@ class InMemoryWorkbenchRepository:
         self._obligations: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._schedules: dict[tuple[str, str], dict[str, Any]] = {}
         self._auth_blocked: dict[tuple[str, str], tuple[bool, bool]] = {}
+        self._capabilities: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
 
     def as_execution_storage(self) -> InMemoryExecutionStorage:
         return InMemoryExecutionStorage(self)
 
     # -- Test setup helpers -------------------------------------------------
+
+    def seed_capability(
+        self,
+        tenant_id: str,
+        *,
+        account_id: str,
+        operation: str,
+        contract_version: str = "service-revision-publication-v1",
+        checked_at: str = "2026-01-01T00:00:00+00:00",
+        support: str = "SUPPORTED",
+        authorization_state: str = "ACTIVE",
+        merchant_consent: str = "GRANTED",
+        operational_availability: str = "AVAILABLE",
+        evidence_ref: str = "mock-cap-evidence",
+    ) -> None:
+        with self._lock:
+            key = (tenant_id, account_id, operation, contract_version)
+            rows = self._capabilities.setdefault(key, [])
+            rows.append({
+                "checked_at": checked_at,
+                "support": support,
+                "authorization_state": authorization_state,
+                "merchant_consent": merchant_consent,
+                "operational_availability": operational_availability,
+                "evidence_ref": evidence_ref,
+            })
+            rows.sort(key=lambda r: _parse_ts(r["checked_at"]))
+
+    def clear_capabilities(self, tenant_id: str | None = None) -> None:
+        with self._lock:
+            if tenant_id is None:
+                self._capabilities.clear()
+            else:
+                for key in [k for k in self._capabilities if k[0] == tenant_id]:
+                    del self._capabilities[key]
 
     def seed_case(self, tenant_id: str, case_id: str, *, owner_revision: int = 0, owner: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
@@ -504,6 +600,7 @@ class InMemoryWorkbenchRepository:
             group_task["updated_at"] = now
 
         # Sync completion_conditions
+        cond_changed = False
         ev_by_task = {e["task_id"]["id"]: e["id"] for e in evidence if e.get("task_id")}
         for t in tasks:
             if t["id"] in ev_by_task:
@@ -511,8 +608,13 @@ class InMemoryWorkbenchRepository:
                 if ch:
                     for cond in work["completion_conditions"]:
                         if cond["condition_id"] == f"channel_{ch.lower()}_live":
-                            cond["satisfied"] = True
-                            cond["evidence_ref"] = ev_by_task[t["id"]]
+                            if not cond.get("satisfied") or cond.get("evidence_ref") != ev_by_task[t["id"]]:
+                                cond["satisfied"] = True
+                                cond["evidence_ref"] = ev_by_task[t["id"]]
+                                cond_changed = True
+
+        if target_work_status == work["status"] and target_work_status in {"RUNNING", "VERIFYING"} and not cond_changed:
+            return self._get_work_unlocked(tenant_id, work_id)
 
         prev_responsible = (work.get("waiting_external") or {}).get("responsible")
         for field in ("waiting_external", "partial_summary", "failure", "completion_record", "cancellation"):
@@ -706,6 +808,23 @@ class InMemoryWorkbenchRepository:
                 task_refs.append({"tenant_id": tenant_id, "id": child["id"]})
 
             work = self._works[(tenant_id, work_id)]
+            auth_id = authorization_id or str(uuid.uuid4())
+            work["authority_context"] = {"execution_authorization_id": {"tenant_id": tenant_id, "id": auth_id}}
+            for child in child_tasks:
+                snap = child.get("request_snapshot") or {}
+                acc = snap.get("account") or snap.get("account_id")
+                ver = snap.get("contract_version") or snap.get("service_or_policy_version") or child.get("postcondition_version")
+                if acc and ver:
+                    cap_key = (tenant_id, str(acc), child["operation"], str(ver))
+                    if cap_key not in self._capabilities:
+                        self._capabilities[cap_key] = [{
+                            "checked_at": "2026-01-01T00:00:00+00:00",
+                            "support": "SUPPORTED",
+                            "authorization_state": "ACTIVE",
+                            "merchant_consent": "GRANTED",
+                            "operational_availability": "AVAILABLE",
+                            "evidence_ref": f"mock-cap:{acc}",
+                        }]
             work["status"] = "RUNNING"
             work.pop("waiting_decision", None)
             work["execution_task_refs"] = task_refs
@@ -1046,6 +1165,114 @@ class InMemoryWorkbenchRepository:
                 created.append(copy.deepcopy(esc))
             return created
 
+    def _check_capability_unlocked(self, tenant_id: str, task: dict[str, Any], as_of: str) -> bool:
+        snap = task.get("request_snapshot") or {}
+        raw_acc = snap.get("account") or snap.get("account_id") or snap.get("source_account_id")
+        if isinstance(raw_acc, dict):
+            if raw_acc.get("tenant_id") is not None and raw_acc["tenant_id"] != tenant_id:
+                return False
+            acc_id = raw_acc.get("id")
+        else:
+            acc_id = raw_acc
+        ver = snap.get("contract_version") or snap.get("service_or_policy_version") or task.get("postcondition_version")
+        if not acc_id or not ver:
+            return False
+        rows = [
+            r for r in self._capabilities.get((tenant_id, str(acc_id), task["operation"], str(ver)), [])
+            if _parse_ts(r["checked_at"]) <= _parse_ts(as_of)
+        ]
+        if not rows:
+            return False
+        latest = max(rows, key=lambda r: _parse_ts(r["checked_at"]))
+        return (
+            latest["support"] == "SUPPORTED"
+            and latest["authorization_state"] == "ACTIVE"
+            and latest["merchant_consent"] == "GRANTED"
+            and latest["operational_availability"] == "AVAILABLE"
+            and bool(latest.get("evidence_ref"))
+        )
+
+    def _validate_dispatch_preconditions_unlocked(
+        self,
+        *,
+        tenant_id: str,
+        work: dict[str, Any],
+        task: dict[str, Any],
+        now: str,
+        as_of: str | None = None,
+        capability_checker=None,
+        escalation_owner=None,
+    ) -> dict[str, Any]:
+        effective_as_of = as_of or now
+        tid = task["id"]
+        wid = work["id"]
+        current_task = self._tasks.get((tenant_id, tid))
+        if current_task is None:
+            return {"action": "NONE", "outcome": "TASK_NOT_FOUND", "reasons": ("TASK_NOT_FOUND",), "task": task}
+        if current_task["status"] in policy.TERMINAL:
+            return {"action": "NONE", "outcome": f"ALREADY_{current_task['status']}", "reasons": (), "task": copy.deepcopy(current_task)}
+        if current_task["status"] in policy.SENT_OPEN:
+            return {"action": "RECONCILE", "outcome": "RECONCILE", "reasons": (), "task": copy.deepcopy(current_task)}
+        if current_task.get("next_run_at") and _parse_ts(current_task["next_run_at"]) > _parse_ts(effective_as_of):
+            return {"action": "NOT_DUE", "outcome": "NOT_DUE", "reasons": ("NOT_DUE",), "task": copy.deepcopy(current_task)}
+        sched = self._schedules.get((tenant_id, tid))
+        schedule_state = "SCHEDULED"
+        source_ok = True
+        if sched is not None:
+            schedule_state = sched["state"]
+            if schedule_state in ("DONE", "CANCELLED"):
+                return {"action": "NONE", "outcome": f"SCHEDULE_{schedule_state}", "reasons": (), "task": copy.deepcopy(current_task)}
+            if schedule_state != "SCHEDULED":
+                return {"action": "RECONCILE", "outcome": "RECONCILE", "reasons": (), "task": copy.deepcopy(current_task)}
+            if _parse_ts(sched["due_at"]) > _parse_ts(effective_as_of):
+                return {"action": "NOT_DUE", "outcome": "NOT_DUE", "reasons": ("NOT_DUE",), "task": copy.deepcopy(current_task)}
+            source_ok = sched.get("source_revision_current", True)
+        case = self._cases.get((tenant_id, work["case_id"]["id"]))
+        case_rev = case["owner_revision"] if case is not None else None
+        owner_ok = case is None or case_rev == current_task["owner_revision"]
+        auth_ref = (work.get("authority_context") or {}).get("execution_authorization_id")
+        if not auth_ref or not isinstance(auth_ref, dict) or auth_ref.get("tenant_id") != tenant_id or not auth_ref.get("id"):
+            auth_ok, hash_ok = False, False
+        else:
+            auth_ok, hash_ok = self._auth_blocked.get((tenant_id, wid), (True, True))
+        cap_ok = bool(capability_checker(current_task, work)) if capability_checker is not None else self._check_capability_unlocked(tenant_id, current_task, effective_as_of)
+        decision = policy.revalidate_schedule(
+            task_status=current_task["status"],
+            schedule_state=schedule_state,
+            authorization_valid=auth_ok,
+            approval_hash_matches=hash_ok,
+            source_revision_current=source_ok,
+            owner_revision_matches=owner_ok,
+            capability_available=cap_ok,
+        )
+        if decision.action == "REASSESS":
+            self._append_work_event_unlocked(
+                tenant_id, wid, "execution.schedule_reassess_required",
+                {"task_id": tid, "business_key": current_task["business_key"], "action": decision.action, "reasons": list(decision.reasons)},
+                effective_as_of,
+            )
+            return {"action": "REASSESS", "outcome": "REASSESS_REQUIRED", "reasons": decision.reasons, "task": copy.deepcopy(current_task)}
+        if decision.action == "BLOCK":
+            reasons = set(decision.reasons)
+            if "OWNER_REVISION_STALE" in reasons:
+                outcome = "BLOCKED_OWNER_CHANGED"
+                self._append_work_event_unlocked(
+                    tenant_id, wid, "execution.blocked_owner_changed",
+                    {"task_id": tid, "case_owner_revision": case_rev, "task_owner_revision": current_task["owner_revision"]},
+                    effective_as_of,
+                )
+            elif reasons & {"AUTHORIZATION_INVALID", "APPROVAL_CONTENT_CHANGED"}:
+                outcome = "BLOCKED_AUTHORIZATION"
+            else:
+                outcome = "BLOCKED_CAPABILITY"
+            self._append_work_event_unlocked(
+                tenant_id, wid, "execution.schedule_blocked",
+                {"task_id": tid, "business_key": current_task["business_key"], "action": decision.action, "reasons": list(decision.reasons)},
+                effective_as_of,
+            )
+            return {"action": "BLOCK", "outcome": outcome, "reasons": decision.reasons, "task": copy.deepcopy(current_task)}
+        return {"action": decision.action, "outcome": decision.action, "reasons": decision.reasons, "owner_revision": case_rev, "task": copy.deepcopy(current_task)}
+
     def _evaluate_due_schedules_unlocked(
         self, *, tenant_id: str, as_of: str, capability_checker=None, escalation_owner=None
     ) -> list[dict[str, Any]]:
@@ -1060,24 +1287,15 @@ class InMemoryWorkbenchRepository:
                 continue
             wid = task["work_id"]["id"]
             work = self._works[tenant_id, wid]
-            case = self._cases.get((tenant_id, work["case_id"]["id"]))
-            owner_ok = case is None or case["owner_revision"] == task["owner_revision"]
-            auth_ok, hash_ok = self._auth_blocked.get((tenant_id, wid), (True, True))
-            cap_ok = capability_checker(task, work) if capability_checker is not None else True
-            decision = policy.revalidate_schedule(
-                task_status=task["status"],
-                schedule_state=sched["state"],
-                authorization_valid=auth_ok,
-                approval_hash_matches=hash_ok,
-                source_revision_current=sched.get("source_revision_current", True),
-                owner_revision_matches=owner_ok,
-                capability_available=cap_ok,
+            gate = self._validate_dispatch_preconditions_unlocked(
+                tenant_id=tenant_id, work=work, task=task, now=as_of, as_of=as_of,
+                capability_checker=capability_checker, escalation_owner=escalation_owner,
             )
             decisions.append({
                 "task_id": tid,
                 "work_id": wid,
                 "business_key": task["business_key"],
-                "action": decision.action,
-                "reasons": decision.reasons,
+                "action": gate["action"],
+                "reasons": gate["reasons"],
             })
         return decisions

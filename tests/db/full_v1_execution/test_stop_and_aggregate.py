@@ -142,24 +142,33 @@ def test_partial_success_missing_evidence_and_notification_obligation_in_pg(
 
 
 def test_stop_blocks_worker_dispatch_for_cancelled_while_reconciling_sent_in_pg(
-    app_database_url, tenant_a, case_factory,
+    admin_database_url, app_database_url,
 ):
     from datetime import datetime, timedelta, timezone
 
-    from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
     from services.execution.worker import ExecutionWorker
     from services.workbench.repository import PostgresWorkbenchRepository
     from services.workbench.service import WorkbenchService
+    from tests.db.full_v1_execution._helpers import (
+        create_store_case,
+        make_mock_connector,
+        record_publication_capability,
+        setup_store,
+    )
 
-    case_id = case_factory(tenant_a)
-    employee = {"actor_kind": "EMPLOYEE", "actor_id": str(uuid4())}
+    ctx = setup_store(admin_database_url, app_database_url)
+    tenant_a, actor_id, account_id = ctx["tenant_id"], ctx["actor"], ctx["account_id"]
+    case_id = create_store_case(app_database_url, tenant_id=tenant_a, actor_id=actor_id)
+    employee = {"actor_kind": "EMPLOYEE", "actor_id": actor_id}
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat()
+    dispatch_now = (now_dt + timedelta(seconds=5)).isoformat()
     due = (now_dt + timedelta(hours=2)).isoformat()
+    cap_time = (now_dt - timedelta(minutes=5)).isoformat()
     merchant_text = "平日下午 60 分鐘茶席體驗，每人 680 元，最多 6 人，附中文導覽。"
 
     submit_calls: list[str] = []
-    connector = OtaDelayedPublicationMock()
+    connector = make_mock_connector(tenant_a, account_id, cap_time)
     orig_submit = connector.submit_publication
 
     def counted_submit(*args, **kwargs):
@@ -167,7 +176,9 @@ def test_stop_blocks_worker_dispatch_for_cancelled_while_reconciling_sent_in_pg(
         return orig_submit(*args, **kwargs)
 
     connector.submit_publication = counted_submit  # type: ignore[method-assign]
-    repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url))
+    repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
+    with repo.short_tx(tenant_a) as setup_conn:
+        record_publication_capability(setup_conn, tenant_id=tenant_a, account_id=account_id, checked_at=cap_time)
     svc = WorkbenchService(repository=repo, connector=connector)
 
     work = svc.propose_service_revision(
@@ -197,7 +208,7 @@ def test_stop_blocks_worker_dispatch_for_cancelled_while_reconciling_sent_in_pg(
     partner_task = next(t for t in task_rows if t["kind"] == "ACTION" and t["request_snapshot"]["channel"] == "PARTNER")
 
     worker = ExecutionWorker(repo.as_execution_storage(), connector)
-    dispatched = worker.dispatch_task(tenant_a, web_task["id"], holder="w1", now=now, aggregate=False)
+    dispatched = worker.dispatch_task(tenant_a, web_task["id"], holder="w1", now=dispatch_now, aggregate=False)
     assert dispatched["outcome"] == "PENDING"
     assert submit_calls == [web_task["business_key"]]
 

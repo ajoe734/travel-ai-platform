@@ -399,9 +399,17 @@ def claim_unsent_task_for_dispatch(
     now: str,
     lease_until: str,
     expected_owner_revision: int | None = None,
+    as_of: str | None = None,
 ) -> dict[str, Any] | None:
     """Atomically transition a still-unsent ACTION task (NEW/VALIDATING/READY)
-    to EXECUTING and acquire a monotonic lease fence token."""
+    to EXECUTING and acquire a monotonic lease fence token.
+
+    Enforces ``next_run_at <= effective_as_of`` and, when an ``operation_schedule``
+    row exists, requires ``state = 'SCHEDULED'``, ``due_at <= effective_as_of``,
+    and the bound ``source_version`` to still be the latest confirmed ACTIVE
+    version in the same SQL statement.
+    """
+    effective_as_of = as_of or now
     row = conn.execute(
         f"""
         UPDATE execution_task
@@ -413,9 +421,38 @@ def claim_unsent_task_for_dispatch(
           AND status IN ('NEW', 'VALIDATING', 'READY')
           AND (lease_until IS NULL OR lease_until <= %s)
           AND (%s::int IS NULL OR owner_revision = %s)
+          AND (next_run_at IS NULL OR next_run_at <= %s)
+          AND NOT EXISTS (
+              SELECT 1
+              FROM operation_schedule s
+              JOIN source_version v
+                ON (s.tenant_id, s.source_version_id, s.source_version_revision)
+                 = (v.tenant_id, v.id, v.revision)
+              WHERE s.tenant_id = execution_task.tenant_id
+                AND s.task_id = execution_task.id
+                AND (
+                    s.state <> 'SCHEDULED'
+                    OR s.due_at > %s
+                    OR v.usage <> 'ACTIVE'
+                    OR NOT v.confirmed
+                    OR (v.valid_until IS NOT NULL AND v.valid_until <= %s)
+                    OR v.observed_at > %s
+                    OR EXISTS (
+                        SELECT 1 FROM source_version n
+                        WHERE n.tenant_id = v.tenant_id
+                          AND n.id = v.id
+                          AND n.revision > v.revision
+                    )
+                )
+          )
         RETURNING {", ".join(_LEASE_COLUMNS)}
         """,
-        (holder, lease_until, tenant_id, task_id, now, expected_owner_revision, expected_owner_revision),
+        (
+            holder, lease_until, tenant_id, task_id, now,
+            expected_owner_revision, expected_owner_revision,
+            effective_as_of,
+            effective_as_of, effective_as_of, effective_as_of,
+        ),
     ).fetchone()
     return row_as_dict(_LEASE_COLUMNS, row) if row is not None else None
 

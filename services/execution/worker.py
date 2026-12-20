@@ -91,7 +91,16 @@ class PostgresExecutionStorage:
         return execution_repository.list_tasks_for_work(conn, tenant_id=tenant_id, work_id=work_id)
 
     def claim_unsent_task_for_dispatch(
-        self, conn, *, tenant_id: str, task_id: str, holder: str, now: str, lease_until: str, expected_owner_revision: int | None
+        self,
+        conn,
+        *,
+        tenant_id: str,
+        task_id: str,
+        holder: str,
+        now: str,
+        lease_until: str,
+        expected_owner_revision: int | None,
+        as_of: str | None = None,
     ) -> dict[str, Any] | None:
         from db.repository import execution_repository
         return execution_repository.claim_unsent_task_for_dispatch(
@@ -102,6 +111,7 @@ class PostgresExecutionStorage:
             now=now,
             lease_until=lease_until,
             expected_owner_revision=expected_owner_revision,
+            as_of=as_of,
         )
 
     def acquire_lease(
@@ -251,9 +261,18 @@ class PostgresExecutionStorage:
         )
 
     def mark_dispatched_authorization(self, conn, *, tenant_id: str, work: dict[str, Any], task: dict[str, Any], now: str) -> None:
-        auth_id = ((work.get("authority_context") or {}).get("execution_authorization_id") or {}).get("id")
-        if not auth_id:
-            return
+        from services.authorization.errors import unverified_approval_rejected
+
+        auth_ref = (work.get("authority_context") or {}).get("execution_authorization_id")
+        if not auth_ref:
+            raise unverified_approval_rejected(
+                "missing execution_authorization_id on work; refusing to dispatch without authorization"
+            )
+        auth_id = engine._extract_scoped_ref_id(auth_ref, tenant_id=tenant_id)
+        if auth_id is None:
+            raise unverified_approval_rejected(
+                "invalid or cross-tenant execution_authorization_id on work; refusing to dispatch"
+            )
         if self._authorization_factory is not None:
             auth_service = self._authorization_factory(conn, tenant_id)
         else:
@@ -272,6 +291,44 @@ class PostgresExecutionStorage:
             now=now,
             child_task_id={"tenant_id": tenant_id, "id": str(task["id"])},
         )
+
+    def validate_dispatch_preconditions(
+        self,
+        conn,
+        *,
+        tenant_id: str,
+        work: dict[str, Any],
+        task: dict[str, Any],
+        now: str,
+        as_of: str | None = None,
+        capability_checker=None,
+        escalation_owner=None,
+    ) -> dict[str, Any]:
+        return engine.validate_dispatch_preconditions(
+            conn,
+            tenant_id=tenant_id,
+            work=work,
+            task=task,
+            now=now,
+            as_of=as_of,
+            capability_checker=capability_checker,
+            escalation_owner=escalation_owner,
+            lock_rows=True,
+            record_events=True,
+        )
+
+    def list_due_schedule_candidates(self, conn, *, tenant_id: str, as_of: str) -> list[dict[str, Any]]:
+        from db.repository import full_v1
+
+        rows = full_v1.due_operations(conn, as_of=as_of)
+        return [
+            {
+                "task_id": str(row["task_id"]),
+                "work_id": str(row["work_id"]),
+                "business_key": row["business_key"],
+            }
+            for row in rows
+        ]
 
     def aggregate_work(self, conn, *, tenant_id: str, work_id: str, now: str) -> dict[str, Any]:
         return engine.aggregate_work(conn, tenant_id=tenant_id, work_id=work_id, now=now)
@@ -338,91 +395,153 @@ class ExecutionWorker:
         *,
         holder: str,
         now: str,
+        as_of: str | None = None,
+        capability_checker: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
+        escalation_owner: dict[str, Any] | None = None,
+        raise_on_auth_error: bool = True,
         simulate_crash_after_external: bool = False,
         simulate_response_lost: bool = False,
         aggregate: bool = True,
     ) -> dict[str, Any]:
-        # TX1：驗證狀態/歸屬/授權、競爭取得 lease/fence、寫入不可變 attempt 與 outbox。
+        # TX1：共同閘道驗證狀態/到期/來源/歸屬/授權/能力、競爭取得 lease/fence、寫入不可變 attempt 與 outbox。
+        effective_as_of = as_of or now
         with self._storage.short_tx(tenant_id) as conn:
             task = self._storage.get_task(conn, tenant_id=tenant_id, task_id=task_id)
             if task is None:
                 raise LookupError(f"execution_task {task_id} not found")
             step = policy.next_step(task["status"])
             if step == "NONE":
-                return {"task": task, "outcome": f"ALREADY_{task['status']}"}
-            if step == "RECONCILE":
-                # 已送出／UNKNOWN／WAITING 絕對不重送，只能轉唯讀查核。
-                delegate_reconcile = True
-            else:
-                delegate_reconcile = False
+                return {"task": task, "outcome": f"ALREADY_{task['status']}", "action": "NONE", "reasons": ()}
+            delegate_reconcile = step == "RECONCILE"
 
             if not delegate_reconcile:
                 work_id = _ref_id(task["work_id"])
                 work = self._storage.get_work(conn, tenant_id=tenant_id, work_id=work_id)
                 if work is None:
                     raise LookupError(f"work {work_id} not found")
-                case = self._storage.get_case(conn, tenant_id=tenant_id, case_id=_ref_id(work["case_id"]))
-                if case is not None and case["owner_revision"] != task["owner_revision"]:
-                    self._storage.append_work_event(
+
+                gate = self._storage.validate_dispatch_preconditions(
+                    conn,
+                    tenant_id=tenant_id,
+                    work=work,
+                    task=task,
+                    now=now,
+                    as_of=effective_as_of,
+                    capability_checker=capability_checker,
+                    escalation_owner=escalation_owner,
+                )
+                task = gate.get("task", task)
+                action = gate["action"]
+                if action == "RECONCILE":
+                    delegate_reconcile = True
+                elif action in ("NONE", "NOT_DUE", "REASSESS"):
+                    return {
+                        "task": task,
+                        "outcome": gate["outcome"],
+                        "action": action,
+                        "reasons": tuple(gate.get("reasons", ())),
+                    }
+                elif action == "BLOCK":
+                    if raise_on_auth_error and gate["outcome"] == "BLOCKED_AUTHORIZATION":
+                        from services.authorization.errors import unverified_approval_rejected
+
+                        self._storage.mark_dispatched_authorization(
+                            conn, tenant_id=tenant_id, work=work, task=task, now=now
+                        )
+                        raise unverified_approval_rejected(
+                            f"dispatch authorization blocked: {','.join(gate.get('reasons', ()))}"
+                        )
+                    return {
+                        "task": task,
+                        "outcome": gate["outcome"],
+                        "action": "BLOCK",
+                        "reasons": tuple(gate.get("reasons", ())),
+                    }
+
+                if not delegate_reconcile:
+                    expected_owner_rev = gate.get("owner_revision")
+                    claimed = None
+
+                    class _RollbackClaim(Exception):
+                        pass
+
+                    if hasattr(conn, "transaction"):
+                        try:
+                            with conn.transaction():
+                                self._storage.mark_dispatched_authorization(
+                                    conn, tenant_id=tenant_id, work=work, task=task, now=now
+                                )
+                                claimed = self._storage.claim_unsent_task_for_dispatch(
+                                    conn,
+                                    tenant_id=tenant_id,
+                                    task_id=task_id,
+                                    holder=holder,
+                                    now=now,
+                                    lease_until=_add_seconds(now, self._lease_seconds),
+                                    expected_owner_revision=expected_owner_rev,
+                                    as_of=effective_as_of,
+                                )
+                                if claimed is None:
+                                    raise _RollbackClaim()
+                        except _RollbackClaim:
+                            claimed = None
+                    else:
+                        self._storage.mark_dispatched_authorization(
+                            conn, tenant_id=tenant_id, work=work, task=task, now=now
+                        )
+                        claimed = self._storage.claim_unsent_task_for_dispatch(
+                            conn,
+                            tenant_id=tenant_id,
+                            task_id=task_id,
+                            holder=holder,
+                            now=now,
+                            lease_until=_add_seconds(now, self._lease_seconds),
+                            expected_owner_revision=expected_owner_rev,
+                            as_of=effective_as_of,
+                        )
+                    if claimed is None:
+                        current = self._storage.get_task(conn, tenant_id=tenant_id, task_id=task_id)
+                        if current is not None and current["status"] == "CANCELLED":
+                            return {"task": current, "outcome": "CANCELLED_BEFORE_DISPATCH", "action": "NONE", "reasons": ()}
+                        if current is not None and current["status"] in policy.SENT_OPEN:
+                            return {"task": current, "outcome": "LEASE_CONTENDED", "action": "RECONCILE", "reasons": ()}
+                        return {"task": current, "outcome": "LEASE_CONTENDED", "action": "NONE", "reasons": ()}
+
+                    fence = claimed["lease_fence_token"]
+                    attempt_id = str(uuid.uuid4())
+                    self._storage.record_attempt(
                         conn,
                         tenant_id=tenant_id,
-                        work_id=str(work["id"]),
-                        event_type="execution.blocked_owner_changed",
-                        payload={"task_id": task_id, "case_owner_revision": case["owner_revision"], "task_owner_revision": task["owner_revision"]},
-                        occurred_at=now,
+                        attempt_id=attempt_id,
+                        task_id=task_id,
+                        attempt_kind="DISPATCH",
+                        fence_token=fence,
+                        request_hash=claimed["request_hash"],
+                        started_at=now,
                     )
-                    return {"task": task, "outcome": "BLOCKED_OWNER_CHANGED"}
-
-                self._storage.mark_dispatched_authorization(conn, tenant_id=tenant_id, work=work, task=task, now=now)
-                claimed = self._storage.claim_unsent_task_for_dispatch(
-                    conn,
-                    tenant_id=tenant_id,
-                    task_id=task_id,
-                    holder=holder,
-                    now=now,
-                    lease_until=_add_seconds(now, self._lease_seconds),
-                    expected_owner_revision=case["owner_revision"] if case is not None else None,
-                )
-                if claimed is None:
-                    current = self._storage.get_task(conn, tenant_id=tenant_id, task_id=task_id)
-                    if current is not None and current["status"] == "CANCELLED":
-                        return {"task": current, "outcome": "CANCELLED_BEFORE_DISPATCH"}
-                    return {"task": current, "outcome": "LEASE_CONTENDED"}
-
-                fence = claimed["lease_fence_token"]
-                attempt_id = str(uuid.uuid4())
-                self._storage.record_attempt(
-                    conn,
-                    tenant_id=tenant_id,
-                    attempt_id=attempt_id,
-                    task_id=task_id,
-                    attempt_kind="DISPATCH",
-                    fence_token=fence,
-                    request_hash=claimed["request_hash"],
-                    started_at=now,
-                )
-                self._storage.update_schedule_state(conn, tenant_id=tenant_id, task_id=task_id, new_state="SENT")
-                self._storage.append_outbox_event(
-                    conn,
-                    tenant_id=tenant_id,
-                    aggregate_type="EXECUTION_TASK",
-                    aggregate_id=task_id,
-                    event_type="execution.dispatch_started",
-                    payload={"task_id": task_id, "attempt_id": attempt_id, "fence_token": fence, "business_key": claimed["business_key"]},
-                    occurred_at=now,
-                    resource_revision=claimed["revision"],
-                )
-                task = claimed
+                    self._storage.update_schedule_state(conn, tenant_id=tenant_id, task_id=task_id, new_state="SENT")
+                    self._storage.append_outbox_event(
+                        conn,
+                        tenant_id=tenant_id,
+                        aggregate_type="EXECUTION_TASK",
+                        aggregate_id=task_id,
+                        event_type="execution.dispatch_started",
+                        payload={"task_id": task_id, "attempt_id": attempt_id, "fence_token": fence, "business_key": claimed["business_key"]},
+                        occurred_at=now,
+                        resource_revision=claimed["revision"],
+                    )
+                    task = claimed
 
         if delegate_reconcile:
-            return self.reconcile_task(tenant_id, task_id, holder=holder, now=now, aggregate=aggregate)
+            res = self.reconcile_task(tenant_id, task_id, holder=holder, now=now, aggregate=aggregate)
+            return {**res, "action": "RECONCILE"}
 
         # 外部 I/O 在資料庫短交易外執行。
         result = self._call_dispatch(tenant_id, task, now, simulate_response_lost=simulate_response_lost)
         if simulate_crash_after_external:
             raise RuntimeError("simulated worker crash after external dispatch before TX2")
 
-        return self._commit_observation(
+        res = self._commit_observation(
             tenant_id=tenant_id,
             task_id=task_id,
             work_id=_ref_id(task["work_id"]),
@@ -432,6 +551,7 @@ class ExecutionWorker:
             now=now,
             aggregate=aggregate,
         )
+        return {**res, "action": "DISPATCH"}
 
     def reconcile_task(
         self,
@@ -663,8 +783,10 @@ class ExecutionWorker:
         *,
         holder: str,
         now: str,
+        capability_checker: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
+        escalation_owner: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """取代舊簡化 tick：對非終態子任務逐一以短交易 + 外部 I/O 執行派送或查核，最後統一彙整 Work。"""
+        """取代舊簡化 tick：對非終態子任務逐一以共同 TX1 閘道 + 外部 I/O 執行派送或查核，最後統一彙整 Work。"""
         with self._storage.short_tx(tenant_id) as conn:
             work = self._storage.get_work(conn, tenant_id=tenant_id, work_id=work_id)
             if work is None:
@@ -679,7 +801,16 @@ class ExecutionWorker:
         for child in children:
             step = policy.next_step(child["status"])
             if step == "DISPATCH":
-                self.dispatch_task(tenant_id, str(child["id"]), holder=holder, now=now, aggregate=False)
+                self.dispatch_task(
+                    tenant_id,
+                    str(child["id"]),
+                    holder=holder,
+                    now=now,
+                    as_of=now,
+                    capability_checker=capability_checker,
+                    escalation_owner=escalation_owner,
+                    aggregate=False,
+                )
             elif step == "RECONCILE":
                 self.reconcile_task(tenant_id, str(child["id"]), holder=holder, now=now, aggregate=False)
 
@@ -696,25 +827,44 @@ class ExecutionWorker:
         capability_checker: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
         escalation_owner: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """先重驗排程授權與版本；通過才派送，已送出先查核，不成立則阻擋或重估。"""
+        """只先讀取到期候選清單；到期、來源版本、授權與能力重驗、記派送與 claim 全部在共同 TX1 內完成。"""
         with self._storage.short_tx(tenant_id) as conn:
-            decisions = self._storage.evaluate_due_schedules(
-                conn,
-                tenant_id=tenant_id,
+            candidates = self._storage.list_due_schedule_candidates(conn, tenant_id=tenant_id, as_of=as_of)
+
+        results: list[dict[str, Any]] = []
+        for item in candidates:
+            res = self.dispatch_task(
+                tenant_id,
+                item["task_id"],
+                holder=holder,
+                now=now,
                 as_of=as_of,
                 capability_checker=capability_checker,
                 escalation_owner=escalation_owner,
+                aggregate=True,
+                raise_on_auth_error=False,
             )
-
-        results: list[dict[str, Any]] = []
-        for item in decisions:
-            action = item["action"]
-            if action == "DISPATCH":
-                res = self.dispatch_task(tenant_id, item["task_id"], holder=holder, now=now, aggregate=True)
-                results.append({**item, "execution": res})
+            action = res.get("action")
+            reasons = tuple(res.get("reasons", ()))
+            if action in ("BLOCK", "REASSESS", "NOT_DUE", "NONE"):
+                results.append({
+                    **item,
+                    "action": action,
+                    "reasons": reasons,
+                    "execution": None,
+                })
             elif action == "RECONCILE":
-                res = self.reconcile_task(tenant_id, item["task_id"], holder=holder, now=now, aggregate=True)
-                results.append({**item, "execution": res})
+                results.append({
+                    **item,
+                    "action": "RECONCILE",
+                    "reasons": reasons,
+                    "execution": res,
+                })
             else:
-                results.append({**item, "execution": None})
+                results.append({
+                    **item,
+                    "action": "DISPATCH",
+                    "reasons": reasons,
+                    "execution": res,
+                })
         return results

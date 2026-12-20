@@ -498,19 +498,45 @@ def return_work_to_ai(
 
     with conn_factory() as conn:
         with _open_tx(conn):
-            current_case = r["case"].get_case(conn, tenant_id=tenant_id, case_id=case_id)
-            if current_case is None or current_case["owner_revision"] != takeover_rev:
+            locked = conn.execute(
+                """
+                SELECT owner_revision
+                FROM case_record
+                WHERE tenant_id = %s AND id = %s
+                FOR UPDATE
+                """,
+                (tenant_id, case_id),
+            ).fetchone()
+            if locked is None or locked[0] != takeover_rev:
                 raise r["VersionConflict"](
                     f"case {case_id} owner_revision changed during return_to_ai"
                 )
+            updated_case = conn.execute(
+                """
+                UPDATE case_record
+                SET owner_revision = owner_revision + 1, current_owner = %s
+                WHERE tenant_id = %s AND id = %s AND owner_revision = %s
+                RETURNING owner_revision
+                """,
+                (json.dumps(ai_owner), tenant_id, case_id, takeover_rev),
+            ).fetchone()
+            if updated_case is None:
+                raise r["VersionConflict"](
+                    f"case {case_id} owner_revision changed during return_to_ai"
+                )
+            new_rev = updated_case[0]
             org_row = conn.execute("SELECT organization_id FROM tenant WHERE id = %s", (tenant_id,)).fetchone()
             if org_row is not None and org_row[0] is not None:
-                new_rev = r["full_v1"].take_over(
-                    conn, tenant_id=tenant_id, case_id=case_id, work_id=work_id, owner=ai_owner
-                )
-            else:
-                new_rev = r["case"].take_over_ownership(
-                    conn, tenant_id=tenant_id, case_id=case_id, new_owner=ai_owner
+                conn.execute(
+                    """
+                    INSERT INTO ownership (tenant_id, case_id, work_id, scope, owner_revision, actor_kind, actor_id)
+                    VALUES (%s, %s, NULL, 'REPLY', %s, %s, %s),
+                           (%s, %s, %s, 'EXECUTION', %s, %s, %s)
+                    """,
+                    (
+                        tenant_id, case_id, new_rev, ai_owner["actor_kind"], ai_owner["actor_id"],
+                        tenant_id, case_id, work_id, new_rev, ai_owner["actor_kind"], ai_owner["actor_id"],
+                    ),
                 )
 
             payload = {
@@ -838,8 +864,14 @@ def process_inbound_event(
     }
 
 
-def _extract_ref_id(ref: Any) -> str | None:
-    raw = ref.get("id") if isinstance(ref, dict) else ref
+def _extract_scoped_ref_id(ref: Any, *, tenant_id: str) -> str | None:
+    if isinstance(ref, dict):
+        ref_tenant = ref.get("tenant_id")
+        if ref_tenant is not None and str(ref_tenant) != str(tenant_id):
+            return None
+        raw = ref.get("id")
+    else:
+        raw = ref
     if raw is None:
         return None
     try:
@@ -848,7 +880,15 @@ def _extract_ref_id(ref: Any) -> str | None:
         return None
 
 
-def _default_schedule_auth_check(conn, *, tenant_id: str, work: dict[str, Any], task: dict[str, Any], as_of: str) -> tuple[bool, bool]:
+def _default_schedule_auth_check(
+    conn,
+    *,
+    tenant_id: str,
+    work: dict[str, Any],
+    task: dict[str, Any],
+    as_of: str,
+) -> tuple[bool, bool]:
+    """Fail-closed 授權與批准內容核對：缺 authorization、跨租戶、過期、撤回或內容不符皆拒絕。"""
     from services.authorization import canonical_json
     from services.authorization.temporal import is_at_or_before
 
@@ -856,13 +896,13 @@ def _default_schedule_auth_check(conn, *, tenant_id: str, work: dict[str, Any], 
     auth_ctx = work.get("authority_context") or {}
     auth_ref = auth_ctx.get("execution_authorization_id")
     if not auth_ref:
-        return True, True
-    auth_id = _extract_ref_id(auth_ref)
+        return False, False
+    auth_id = _extract_scoped_ref_id(auth_ref, tenant_id=tenant_id)
     if auth_id is None:
         return False, False
     row = conn.execute(
         """
-        SELECT approval_refs, grant_refs, expiry, manifest_hash
+        SELECT work_id, capabilities, approval_refs, grant_refs, expiry, manifest_hash, policy_versions
         FROM execution_authorization
         WHERE tenant_id = %s AND id = %s
         """,
@@ -870,55 +910,406 @@ def _default_schedule_auth_check(conn, *, tenant_id: str, work: dict[str, Any], 
     ).fetchone()
     if row is None:
         return False, False
-    approval_refs, grant_refs, expiry, _manifest_hash = row
+    auth_work_id, capabilities, approval_refs, grant_refs, expiry, _manifest_hash, policy_versions = row
+    if str(auth_work_id) != str(work["id"]):
+        return False, False
+    if not isinstance(capabilities, list) or task.get("operation") not in capabilities:
+        return False, False
+    approval_list = list(approval_refs or [])
+    grant_list = list(grant_refs or [])
+    if not approval_list and not grant_list:
+        return False, False
     if expiry is not None and is_at_or_before(_iso(expiry), as_of):
         return False, True
-    for ref in approval_refs or []:
-        ref_id = _extract_ref_id(ref)
+
+    snapshot = task.get("request_snapshot")
+    if not isinstance(snapshot, dict):
+        return True, False
+    if canonical_json.payload_hash(snapshot) != task.get("request_hash"):
+        return True, False
+    if snapshot.get("expires_at") is not None and is_at_or_before(_iso(snapshot["expires_at"]), as_of):
+        return False, True
+    if policy_versions and snapshot.get("service_or_policy_version") is not None:
+        if snapshot["service_or_policy_version"] not in policy_versions:
+            return False, False
+
+    for ref in approval_list:
+        ref_id = _extract_scoped_ref_id(ref, tenant_id=tenant_id)
         if ref_id is None or not r["approval"].approval_is_effective(conn, tenant_id=tenant_id, approval_id=ref_id, now=as_of):
             return False, True
-    for ref in grant_refs or []:
-        ref_id = _extract_ref_id(ref)
+    for ref in grant_list:
+        ref_id = _extract_scoped_ref_id(ref, tenant_id=tenant_id)
         if ref_id is None or not r["approval"].approval_is_effective(conn, tenant_id=tenant_id, approval_id=ref_id, now=as_of):
             return False, True
 
-    snapshot = task.get("request_snapshot")
-    if isinstance(snapshot, dict):
-        if canonical_json.payload_hash(snapshot) != task.get("request_hash"):
-            return True, False
-    for ref in approval_refs or []:
-        ref_id = _extract_ref_id(ref)
-        if ref_id is None:
-            return False, False
-        approval = r["approval"].get_approval_record(conn, tenant_id=tenant_id, approval_id=ref_id)
-        if approval is None:
-            return False, False
-        scope_manifest = approval.get("scope_manifest")
-        if isinstance(scope_manifest, list) and scope_manifest and isinstance(scope_manifest[0], dict):
-            if task.get("kind") == "GROUP":
-                if task.get("request_hash") != approval.get("payload_hash"):
-                    return True, False
+    if approval_list:
+        for ref in approval_list:
+            ref_id = _extract_scoped_ref_id(ref, tenant_id=tenant_id)
+            if ref_id is None:
+                return False, False
+            approval = r["approval"].get_approval_record(conn, tenant_id=tenant_id, approval_id=ref_id)
+            if approval is None:
+                return False, False
+            scope_manifest = approval.get("scope_manifest")
+            if isinstance(scope_manifest, list) and scope_manifest and isinstance(scope_manifest[0], dict):
+                if task.get("kind") == "GROUP":
+                    if task.get("request_hash") != approval.get("payload_hash"):
+                        return True, False
+                else:
+                    allowed_hashes = {canonical_json.payload_hash(item) for item in scope_manifest}
+                    if task.get("request_hash") not in allowed_hashes:
+                        return True, False
             else:
-                allowed_hashes = {canonical_json.payload_hash(item) for item in scope_manifest}
-                if task.get("request_hash") not in allowed_hashes:
-                    return True, False
+                return False, False
+    else:
+        for ref in grant_list:
+            ref_id = _extract_scoped_ref_id(ref, tenant_id=tenant_id)
+            if ref_id is None:
+                return False, False
+            grant = r["approval"].get_approval_record(conn, tenant_id=tenant_id, approval_id=ref_id)
+            if grant is None:
+                return False, False
+            approved_payload = grant.get("approved_payload") or {}
+            if approved_payload.get("operation") != task.get("operation"):
+                return False, False
     return True, True
 
 
-def _default_capability_check(conn, *, tenant_id: str, operation: str) -> bool:
+def _resolve_target_account_id(
+    *, tenant_id: str, task: dict[str, Any], schedule_account_id: str | None = None
+) -> str | None:
+    snapshot = task.get("request_snapshot")
+    snap_account_id: str | None = None
+    if isinstance(snapshot, dict):
+        raw_account = None
+        for key in ("account", "account_id", "source_account_id"):
+            if key in snapshot and snapshot.get(key) is not None:
+                raw_account = snapshot.get(key)
+                break
+        if raw_account is not None:
+            snap_account_id = _extract_scoped_ref_id(raw_account, tenant_id=tenant_id)
+            if snap_account_id is None:
+                return None
+    sched_id: str | None = None
+    if schedule_account_id is not None:
+        sched_id = _extract_scoped_ref_id(schedule_account_id, tenant_id=tenant_id)
+        if sched_id is None:
+            return None
+    if snap_account_id is not None and sched_id is not None and snap_account_id != sched_id:
+        return None
+    return snap_account_id or sched_id
+
+
+def _default_capability_check(
+    conn,
+    *,
+    tenant_id: str,
+    work: dict[str, Any],
+    task: dict[str, Any],
+    as_of: str,
+    schedule_account_id: str | None = None,
+) -> bool:
+    """Fail-closed 能力證據核對：依租戶、目標帳號、操作、環境、適用版本與 checked_at<=as_of 查詢，缺證據一律拒絕。"""
+    target_account_id = _resolve_target_account_id(
+        tenant_id=tenant_id, task=task, schedule_account_id=schedule_account_id
+    )
+    if target_account_id is None:
+        return False
+
+    snapshot = task.get("request_snapshot") if isinstance(task.get("request_snapshot"), dict) else {}
+    contract_version = (
+        snapshot.get("contract_version")
+        or snapshot.get("service_or_policy_version")
+        or task.get("postcondition_version")
+    )
+    if not isinstance(contract_version, str) or not contract_version.strip():
+        return False
+    api_product_version = snapshot.get("api_product_version")
+    if api_product_version is not None and (not isinstance(api_product_version, str) or not api_product_version.strip()):
+        return False
+
+    env_row = conn.execute("SELECT environment FROM tenant WHERE id = %s", (tenant_id,)).fetchone()
+    if env_row is None or not env_row[0]:
+        return False
+    tenant_env = str(env_row[0]).upper()
+
     row = conn.execute(
         """
-        SELECT support, authorization_state, merchant_consent, operational_availability
+        SELECT support, authorization_state, merchant_consent, operational_availability,
+               production_enabled, environment, evidence_ref
         FROM capability_evidence
-        WHERE tenant_id = %s AND operation = %s
+        WHERE tenant_id = %s
+          AND account_id = %s
+          AND operation = %s
+          AND environment = %s
+          AND contract_version = %s
+          AND checked_at <= %s
+          AND (%s::text IS NULL OR api_product_version = %s)
         ORDER BY checked_at DESC
         LIMIT 1
         """,
-        (tenant_id, operation),
+        (
+            tenant_id,
+            target_account_id,
+            task["operation"],
+            tenant_env,
+            contract_version,
+            as_of,
+            api_product_version,
+            api_product_version,
+        ),
     ).fetchone()
     if row is None:
-        return True
-    return row == ("SUPPORTED", "ACTIVE", "GRANTED", "AVAILABLE")
+        return False
+    support, auth_state, consent, availability, prod_enabled, env, evidence_ref = row
+    if (support, auth_state, consent, availability) != ("SUPPORTED", "ACTIVE", "GRANTED", "AVAILABLE"):
+        return False
+    if not evidence_ref or not str(evidence_ref).strip():
+        return False
+    if str(env).upper() == "PRODUCTION" and not bool(prod_enabled):
+        return False
+    return True
+
+
+def _record_gate_event(
+    conn,
+    *,
+    tenant_id: str,
+    work_id: str,
+    event_type: str,
+    payload: dict[str, Any],
+    occurred_at: str,
+) -> None:
+    r = _repos()
+    r["work"].append_work_event(
+        conn,
+        tenant_id=tenant_id,
+        work_id=work_id,
+        event_type=event_type,
+        schema_version="1.0",
+        payload=payload,
+        occurred_at=occurred_at,
+    )
+    _append_work_outbox(
+        conn,
+        tenant_id=tenant_id,
+        work_id=work_id,
+        event_type=event_type,
+        payload=payload,
+        now=occurred_at,
+    )
+
+
+def validate_dispatch_preconditions(
+    conn,
+    *,
+    tenant_id: str,
+    work: dict[str, Any],
+    task: dict[str, Any],
+    now: str,
+    as_of: str | None = None,
+    auth_checker: Callable[[dict[str, Any], dict[str, Any]], tuple[bool, bool]] | None = None,
+    capability_checker: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
+    escalation_owner: dict[str, Any] | None = None,
+    lock_rows: bool = True,
+    record_events: bool = True,
+) -> dict[str, Any]:
+    """共同派送前驗證閘道（TX1 與排程重驗共用）。
+
+    驗證順序：
+    1. （lock_rows=True 時）取得 tenant authorization advisory lock 並重讀 task/work，
+       避免與並發派送或撤權產生 TOCTOU 與錯誤鎖序。
+    2. 終態回 NONE，已送出（EXECUTING/WAITING/UNKNOWN/VERIFYING）一律回 RECONCILE。
+    3. 確認 task.next_run_at <= as_of。
+    4. 若有 operation_schedule（不鎖排程列以免與 stop_work 死鎖），確認 state/due_at 與最新有效 source_version。
+    5. 核對 Case owner_revision（lock_rows=True 時 FOR SHARE）。
+    6. 核對授權/批准內容 hash 與目標帳號+版本 capability_evidence（缺證據一律 fail-closed）。
+    """
+    from services.authorization.temporal import is_at_or_before
+
+    r = _repos()
+    effective_as_of = as_of or now
+    task_id = str(task["id"])
+    work_id = str(work["id"])
+
+    if lock_rows:
+        r["approval"].lock_authority(conn, tenant_id)
+        reloaded_task = r["execution"].get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
+        if reloaded_task is None:
+            return {"action": "NONE", "outcome": "TASK_NOT_FOUND", "reasons": ("TASK_NOT_FOUND",), "task": task}
+        task = reloaded_task
+        reloaded_work = r["work"].get_work(conn, tenant_id=tenant_id, work_id=work_id)
+        if reloaded_work is None:
+            return {"action": "NONE", "outcome": "WORK_NOT_FOUND", "reasons": ("WORK_NOT_FOUND",), "task": task}
+        work = reloaded_work
+
+    if task["status"] in policy.TERMINAL:
+        return {"action": "NONE", "outcome": f"ALREADY_{task['status']}", "reasons": (), "task": task}
+    if task["status"] in policy.SENT_OPEN:
+        return {"action": "RECONCILE", "outcome": "RECONCILE", "reasons": (), "task": task}
+
+    next_run_at = _iso(task.get("next_run_at"))
+    if next_run_at is not None and not is_at_or_before(next_run_at, effective_as_of):
+        return {"action": "NOT_DUE", "outcome": "NOT_DUE", "reasons": ("NOT_DUE",), "task": task}
+
+    sched_row = conn.execute(
+        """
+        SELECT s.state, s.due_at, v.account_id, v.usage, v.confirmed, v.valid_until, v.observed_at,
+               EXISTS (
+                   SELECT 1 FROM source_version n
+                   WHERE n.tenant_id = v.tenant_id AND n.id = v.id AND n.revision > v.revision
+               ) AS has_newer_version
+        FROM operation_schedule s
+        JOIN source_version v
+          ON (s.tenant_id, s.source_version_id, s.source_version_revision)
+           = (v.tenant_id, v.id, v.revision)
+        WHERE s.tenant_id = %s AND s.task_id = %s
+        """,
+        (tenant_id, task_id),
+    ).fetchone()
+
+    schedule_state = "SCHEDULED"
+    source_ok = True
+    schedule_account_id: str | None = None
+    if sched_row is not None:
+        s_state, s_due_at, v_account_id, v_usage, v_confirmed, v_valid_until, v_observed_at, has_newer = sched_row
+        schedule_state = str(s_state)
+        schedule_account_id = str(v_account_id)
+        if schedule_state in ("DONE", "CANCELLED"):
+            return {"action": "NONE", "outcome": f"SCHEDULE_{schedule_state}", "reasons": (), "task": task}
+        if schedule_state != "SCHEDULED":
+            return {"action": "RECONCILE", "outcome": "RECONCILE", "reasons": (), "task": task}
+        due_iso = _iso(s_due_at)
+        if due_iso is not None and not is_at_or_before(due_iso, effective_as_of):
+            return {"action": "NOT_DUE", "outcome": "NOT_DUE", "reasons": ("NOT_DUE",), "task": task}
+        valid_until_iso = _iso(v_valid_until)
+        observed_iso = _iso(v_observed_at)
+        source_ok = (
+            v_usage == "ACTIVE"
+            and bool(v_confirmed)
+            and (valid_until_iso is None or not is_at_or_before(valid_until_iso, effective_as_of))
+            and (observed_iso is None or is_at_or_before(observed_iso, effective_as_of))
+            and not bool(has_newer)
+        )
+
+    case_id = str(work["case_id"])
+    if lock_rows:
+        case_row = conn.execute(
+            """
+            SELECT owner_revision
+            FROM case_record
+            WHERE tenant_id = %s AND id = %s
+            FOR SHARE
+            """,
+            (tenant_id, case_id),
+        ).fetchone()
+        case_rev = case_row[0] if case_row is not None else None
+    else:
+        case = r["case"].get_case(conn, tenant_id=tenant_id, case_id=case_id)
+        case_rev = case["owner_revision"] if case is not None else None
+
+    owner_ok = case_rev is not None and case_rev == task["owner_revision"]
+    if auth_checker is not None:
+        auth_ok, hash_ok = auth_checker(task, work)
+    else:
+        auth_ok, hash_ok = _default_schedule_auth_check(
+            conn, tenant_id=tenant_id, work=work, task=task, as_of=effective_as_of
+        )
+    if capability_checker is not None:
+        cap_ok = bool(capability_checker(task, work))
+    else:
+        cap_ok = _default_capability_check(
+            conn,
+            tenant_id=tenant_id,
+            work=work,
+            task=task,
+            as_of=effective_as_of,
+            schedule_account_id=schedule_account_id,
+        )
+
+    decision = policy.revalidate_schedule(
+        task_status=task["status"],
+        schedule_state=schedule_state,
+        authorization_valid=auth_ok,
+        approval_hash_matches=hash_ok,
+        source_revision_current=source_ok,
+        owner_revision_matches=owner_ok,
+        capability_available=cap_ok,
+    )
+
+    if decision.action == "REASSESS":
+        if record_events:
+            _record_gate_event(
+                conn,
+                tenant_id=tenant_id,
+                work_id=work_id,
+                event_type="execution.schedule_reassess_required",
+                payload={
+                    "task_id": task_id,
+                    "business_key": task["business_key"],
+                    "action": decision.action,
+                    "reasons": list(decision.reasons),
+                },
+                occurred_at=effective_as_of,
+            )
+        return {"action": "REASSESS", "outcome": "REASSESS_REQUIRED", "reasons": decision.reasons, "task": task}
+
+    if decision.action == "BLOCK":
+        reasons = set(decision.reasons)
+        if "OWNER_REVISION_STALE" in reasons:
+            outcome = "BLOCKED_OWNER_CHANGED"
+        elif reasons & {"AUTHORIZATION_INVALID", "APPROVAL_CONTENT_CHANGED"}:
+            outcome = "BLOCKED_AUTHORIZATION"
+        else:
+            outcome = "BLOCKED_CAPABILITY"
+        if record_events:
+            if "OWNER_REVISION_STALE" in reasons:
+                r["work"].append_work_event(
+                    conn,
+                    tenant_id=tenant_id,
+                    work_id=work_id,
+                    event_type="execution.blocked_owner_changed",
+                    schema_version="1.0",
+                    payload={
+                        "task_id": task_id,
+                        "case_owner_revision": case_rev,
+                        "task_owner_revision": task["owner_revision"],
+                    },
+                    occurred_at=effective_as_of,
+                )
+            _record_gate_event(
+                conn,
+                tenant_id=tenant_id,
+                work_id=work_id,
+                event_type="execution.schedule_blocked",
+                payload={
+                    "task_id": task_id,
+                    "business_key": task["business_key"],
+                    "action": decision.action,
+                    "reasons": list(decision.reasons),
+                },
+                occurred_at=effective_as_of,
+            )
+            if escalation_owner is not None:
+                r["work"].create_escalation_if_absent(
+                    conn,
+                    tenant_id=tenant_id,
+                    escalation_id=str(uuid.uuid4()),
+                    work_id=work_id,
+                    task_id=task_id,
+                    reason=f"排程任務 {task['business_key']} 因 {','.join(decision.reasons)} 停止自動派送",
+                    owner=escalation_owner,
+                    due_at=effective_as_of,
+                )
+        return {"action": "BLOCK", "outcome": outcome, "reasons": decision.reasons, "task": task}
+
+    return {
+        "action": decision.action,
+        "outcome": decision.action,
+        "reasons": decision.reasons,
+        "owner_revision": case_rev,
+        "task": task,
+    }
 
 
 def evaluate_due_schedules(
@@ -930,7 +1321,7 @@ def evaluate_due_schedules(
     capability_checker: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
     escalation_owner: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """對 operation_schedule 到期項目重新驗證授權、owner_revision、能力及來源版本。"""
+    """對 operation_schedule 到期項目重新驗證授權、owner_revision、目標帳號與版本能力及來源版本。"""
     r = _repos()
     due_rows = r["full_v1"].due_operations(conn, as_of=as_of)
     decisions: list[dict[str, Any]] = []
@@ -941,70 +1332,25 @@ def evaluate_due_schedules(
         work = r["work"].get_work(conn, tenant_id=tenant_id, work_id=work_id)
         if task is None or work is None:
             continue
-        case = r["case"].get_case(conn, tenant_id=tenant_id, case_id=str(work["case_id"]))
-        owner_ok = case is not None and case["owner_revision"] == task["owner_revision"]
-        source_ok = row["next_action"] != "REASSESS"
-        if auth_checker is not None:
-            auth_ok, hash_ok = auth_checker(task, work)
-        else:
-            auth_ok, hash_ok = _default_schedule_auth_check(conn, tenant_id=tenant_id, work=work, task=task, as_of=as_of)
-        cap_ok = (
-            capability_checker(task, work)
-            if capability_checker is not None
-            else _default_capability_check(conn, tenant_id=tenant_id, operation=task["operation"])
+        gate = validate_dispatch_preconditions(
+            conn,
+            tenant_id=tenant_id,
+            work=work,
+            task=task,
+            now=as_of,
+            as_of=as_of,
+            auth_checker=auth_checker,
+            capability_checker=capability_checker,
+            escalation_owner=escalation_owner,
+            lock_rows=False,
+            record_events=True,
         )
-
-        decision = policy.revalidate_schedule(
-            task_status=task["status"],
-            schedule_state=row["state"],
-            authorization_valid=auth_ok,
-            approval_hash_matches=hash_ok,
-            source_revision_current=source_ok,
-            owner_revision_matches=owner_ok,
-            capability_available=cap_ok,
-        )
-        if decision.action in ("REASSESS", "BLOCK"):
-            ev_type = "execution.schedule_blocked" if decision.action == "BLOCK" else "execution.schedule_reassess_required"
-            ev_payload = {
-                "task_id": task_id,
-                "business_key": task["business_key"],
-                "action": decision.action,
-                "reasons": list(decision.reasons),
-            }
-            r["work"].append_work_event(
-                conn,
-                tenant_id=tenant_id,
-                work_id=work_id,
-                event_type=ev_type,
-                schema_version="1.0",
-                payload=ev_payload,
-                occurred_at=as_of,
-            )
-            _append_work_outbox(
-                conn,
-                tenant_id=tenant_id,
-                work_id=work_id,
-                event_type=ev_type,
-                payload=ev_payload,
-                now=as_of,
-            )
-            if decision.action == "BLOCK" and escalation_owner is not None:
-                r["work"].create_escalation_if_absent(
-                    conn,
-                    tenant_id=tenant_id,
-                    escalation_id=str(uuid.uuid4()),
-                    work_id=work_id,
-                    task_id=task_id,
-                    reason=f"排程任務 {task['business_key']} 因 {','.join(decision.reasons)} 停止自動派送",
-                    owner=escalation_owner,
-                    due_at=as_of,
-                )
         decisions.append({
             "task_id": task_id,
             "work_id": work_id,
             "business_key": task["business_key"],
-            "action": decision.action,
-            "reasons": decision.reasons,
+            "action": gate["action"],
+            "reasons": gate["reasons"],
         })
     return decisions
 

@@ -299,6 +299,127 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
         self.assertEqual(agg_work["status"], "VERIFYING")
         self.assertNotEqual(agg_work["status"], "COMPLETED")
 
+    def test_undue_next_run_at_not_dispatched_until_due(self) -> None:
+        """Finding 1 回歸：未到期 ACTION 不得由 run_worker_tick 或 dispatch_task 送出，到期後才送出一次。"""
+        repo, connector, svc, work = _setup_approved_work(channels=("WEB",))
+        action = next(t for t in repo._tasks.values() if t["kind"] == "ACTION")
+        future_due = "2099-01-01T00:00:00+00:00"
+        action["next_run_at"] = future_due
+
+        calls: list[str] = []
+        orig_submit = connector.submit_publication
+
+        def spy_submit(*args, **kwargs):
+            calls.append(args[1])
+            return orig_submit(*args, **kwargs)
+
+        connector.submit_publication = spy_submit  # type: ignore[method-assign]
+
+        # 一般 tick 未到期不送出，Work 與 Task 維持原狀態
+        work_before = svc.run_worker_tick(TENANT, work["id"], NOW)
+        self.assertEqual(calls, [])
+        self.assertEqual(repo.get_task(TENANT, action["id"])["status"], "NEW")
+        self.assertEqual(work_before["status"], "RUNNING")
+
+        # 直接 dispatch_task 未到期亦攔截為 NOT_DUE
+        worker = ExecutionWorker(repo.as_execution_storage(), connector)
+        direct = worker.dispatch_task(TENANT, action["id"], holder="w1", now=NOW)
+        self.assertEqual(direct["outcome"], "NOT_DUE")
+        self.assertEqual(calls, [])
+        self.assertEqual(repo.get_task(TENANT, action["id"])["status"], "NEW")
+
+        # 到期後才合法送出一次
+        work_after = svc.run_worker_tick(TENANT, work["id"], future_due)
+        self.assertEqual(calls, [action["business_key"]])
+        self.assertEqual(repo.get_task(TENANT, action["id"])["status"], "WAITING")
+        self.assertEqual(work_after["status"], "WAITING_EXTERNAL")
+
+    def test_undue_schedule_and_stale_source_blocked_on_regular_tick_while_sent_reconciles(self) -> None:
+        """Finding 1 回歸：一般 tick 與 dispatch_task 也必須尊重 operation_schedule 到期與來源版本；已送出只查核。"""
+        repo, connector, svc, work = _setup_approved_work(channels=("WEB", "PARTNER"))
+        tasks = repo.list_tasks_for_work(TENANT, work["id"])
+        web = next(t for t in tasks if t["kind"] == "ACTION" and t["request_snapshot"]["channel"] == "WEB")
+        partner = next(t for t in tasks if t["kind"] == "ACTION" and t["request_snapshot"]["channel"] == "PARTNER")
+
+        submit_calls: list[str] = []
+        reconcile_calls: list[str] = []
+        orig_submit = connector.submit_publication
+        orig_reconcile = connector.reconcile
+
+        def spy_submit(*args, **kwargs):
+            submit_calls.append(args[1])
+            return orig_submit(*args, **kwargs)
+
+        def spy_reconcile(*args, **kwargs):
+            reconcile_calls.append(args[1])
+            return orig_reconcile(*args, **kwargs)
+
+        connector.submit_publication = spy_submit  # type: ignore[method-assign]
+        connector.reconcile = spy_reconcile  # type: ignore[method-assign]
+
+        # WEB 先正常送出，PARTNER 排程在未來
+        worker = ExecutionWorker(repo.as_execution_storage(), connector)
+        worker.dispatch_task(TENANT, web["id"], holder="w1", now=NOW, aggregate=False)
+        repo.seed_schedule(TENANT, work_id=work["id"], task_id=partner["id"], due_at="2099-01-01T00:00:00+00:00")
+
+        svc.run_worker_tick(TENANT, work["id"], now="2026-12-17T01:02:00Z")
+        self.assertEqual(submit_calls, [web["business_key"]])
+        self.assertEqual(reconcile_calls, [web["business_key"]])
+        self.assertEqual(repo.get_task(TENANT, partner["id"])["status"], "NEW")
+
+        # 排程到期但來源已改版 -> 仍不得送出（REASSESS）
+        repo.seed_schedule(
+            TENANT,
+            work_id=work["id"],
+            task_id=partner["id"],
+            due_at="2026-12-17T01:03:00Z",
+            source_revision_current=False,
+        )
+        res = worker.dispatch_task(TENANT, partner["id"], holder="w1", now="2026-12-17T01:04:00Z")
+        self.assertEqual(res["action"], "REASSESS")
+        self.assertEqual(submit_calls, [web["business_key"]])
+        self.assertEqual(repo.get_task(TENANT, partner["id"])["status"], "NEW")
+
+    def test_missing_auth_or_capability_and_cross_account_evidence_block_dispatch(self) -> None:
+        """Finding 2 回歸：缺授權、缺能力證據、雙帳號撤回皆阻擋派送。"""
+        from services.authorization.errors import AuthorizationError
+
+        repo, connector, _svc, work = _setup_approved_work(channels=("WEB",))
+        action = next(t for t in repo.list_tasks_for_work(TENANT, work["id"]) if t["kind"] == "ACTION")
+        calls: list[str] = []
+        orig_submit = connector.submit_publication
+        connector.submit_publication = lambda *a, **kw: (calls.append(a[1]), orig_submit(*a, **kw))[1]  # type: ignore[method-assign]
+        worker = ExecutionWorker(repo.as_execution_storage(), connector)
+
+        # 1) 缺 execution_authorization_id -> 拒絕
+        saved_auth = repo._works[(TENANT, work["id"])].pop("authority_context")
+        with self.assertRaises(AuthorizationError):
+            worker.dispatch_task(TENANT, action["id"], holder="w1", now=NOW)
+        self.assertEqual(calls, [])
+        repo._works[(TENANT, work["id"])]["authority_context"] = saved_auth
+
+        # 2) 缺 capability_evidence -> 拒絕
+        repo.clear_capabilities(TENANT)
+        blocked_missing = worker.dispatch_task(TENANT, action["id"], holder="w1", now=NOW)
+        self.assertEqual(blocked_missing["outcome"], "BLOCKED_CAPABILITY")
+        self.assertEqual(calls, [])
+
+        # 3) 帳號 A 已撤回同意，帳號 B 較新 GRANTED -> 不可放行 A
+        acc_a = action["request_snapshot"]["account"]
+        acc_b = "00000000-0000-4000-8000-0000000000bb"
+        repo.seed_capability(TENANT, account_id=acc_a, operation="publication.update", checked_at="2026-12-17T00:00:00Z", merchant_consent="GRANTED")
+        repo.seed_capability(TENANT, account_id=acc_a, operation="publication.update", checked_at="2026-12-17T00:30:00Z", merchant_consent="WITHDRAWN")
+        repo.seed_capability(TENANT, account_id=acc_b, operation="publication.update", checked_at="2026-12-17T00:45:00Z", merchant_consent="GRANTED")
+        blocked_a = worker.dispatch_task(TENANT, action["id"], holder="w1", now=NOW)
+        self.assertEqual(blocked_a["outcome"], "BLOCKED_CAPABILITY")
+        self.assertEqual(calls, [])
+
+        # 4) 帳號 A 恢復較新 GRANTED 後才可送出
+        repo.seed_capability(TENANT, account_id=acc_a, operation="publication.update", checked_at="2026-12-17T00:50:00Z", merchant_consent="GRANTED")
+        ok = worker.dispatch_task(TENANT, action["id"], holder="w1", now=NOW)
+        self.assertEqual(ok["outcome"], "PENDING")
+        self.assertEqual(calls, [action["business_key"]])
+
 
 if __name__ == "__main__":
     unittest.main()
