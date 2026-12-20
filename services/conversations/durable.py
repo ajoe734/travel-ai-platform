@@ -192,7 +192,7 @@ def append_verified_identity(conn: Any, *, tenant_id: str, case_id: str, ids: Id
     if not ids.proof_id:
         raise ValueError("verification proof is required")
     row = conn.execute("""SELECT revision FROM identity_link WHERE tenant_id=%s AND id=%s
-                          ORDER BY revision DESC LIMIT 1 FOR UPDATE""",
+                          ORDER BY revision DESC LIMIT 1""",
                        (tenant_id, ids.link_id)).fetchone()
     revision = int(row[0]) + 1 if row is not None else 1
     full_v1.append_identity(conn, _identity_record(tenant_id=tenant_id, ids=ids, revision=revision,
@@ -201,9 +201,14 @@ def append_verified_identity(conn: Any, *, tenant_id: str, case_id: str, ids: Id
 
 def revoke_identity(conn: Any, *, tenant_id: str, case_id: str, ids: IdentityIds, revocation_id: str) -> None:
     """Append, never erase, a REVOKED revision so restart and other workers agree."""
+    # identity_link is append-only and app_role deliberately has no UPDATE
+    # privilege; the parent Case lock serializes revisions without requiring
+    # SELECT FOR UPDATE on immutable evidence history.
+    if case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id, for_update=True) is None:
+        raise ValueError("case not found")
     row = conn.execute("""SELECT revision FROM identity_link
                           WHERE tenant_id=%s AND id=%s AND case_id=%s
-                          ORDER BY revision DESC LIMIT 1 FOR UPDATE""",
+                          ORDER BY revision DESC LIMIT 1""",
                        (tenant_id, ids.link_id, case_id)).fetchone()
     if row is None:
         raise ValueError("identity link not found")
