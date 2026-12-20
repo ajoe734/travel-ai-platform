@@ -449,7 +449,6 @@ def test_dispatch_crash_recovers_pending_vs_unknown_semantics(env):
     )
     for incomplete in (
         Pending(external_reference="ota-ref-b", reconciliation_token="recon-b", pending_reason="MISSING_EV", evidence_refs=(), observed_at=T_NOW),
-        Pending(external_reference="ota-ref-b", reconciliation_token="recon-b", pending_reason="BLANK_EV", evidence_refs=("   ",), observed_at=T_NOW),
         Pending(external_reference="ota-ref-b", reconciliation_token="recon-b", pending_reason="MISSING_AT", evidence_refs=("ev-b",), observed_at=""),
     ):
         still_unknown = fresh.record_connector_result(
@@ -484,12 +483,22 @@ def test_connector_contract_rejections_vs_service_missing_evidence_handling(env)
         Pending("", "tok", "BAD", ("e",), T_NOW)
     with pytest.raises(ValueError, match="reconciliation_token"):
         Pending("ref", " ", "BAD", ("e",), T_NOW)
+    with pytest.raises(ValueError, match="evidence_refs"):
+        Pending("ota-ref-b", "recon-b", "BLANK_EV", ("   ",), T_NOW)
+    with pytest.raises(ValueError, match="pending_reason"):
+        Pending("ota-ref-b", "recon-b", "   ", ("ev-b",), T_NOW)
     with pytest.raises(ValueError, match="reconciliation_token"):
         Unknown("", "LOOKUP_DELAY", "ev", T_NOW)
     with pytest.raises(ValueError, match="reconciliation_token"):
         Unknown(" ", "LOOKUP_DELAY", "ev", T_NOW)
+    with pytest.raises(ValueError, match="reason_code"):
+        Unknown("tok", "   ", "ev", T_NOW)
+    with pytest.raises(ValueError, match="dispatch_evidence_ref"):
+        Unknown("tok", "LOOKUP_DELAY", "   ", T_NOW)
     with pytest.raises(ValueError, match="external_reference"):
         Unknown("tok", "LOOKUP_DELAY", "ev", T_NOW, external_reference=" ")
+    with pytest.raises(ValueError, match="evidence_refs"):
+        Failed("ERR", "msg", False, SideEffectDisposition.NOT_APPLIED, ("   ",), T_NOW)
     with pytest.raises(ValueError, match="external_reference"):
         Succeeded("", {"observed_sales_state": "LIVE_VERIFIED"}, ("ev-1",), T_NOW, source_revision="2")
     with pytest.raises(ValueError, match="evidence_refs"):
