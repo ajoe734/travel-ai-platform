@@ -108,6 +108,11 @@ def test_receipt_replay_and_lookup(conn, tenant_a, tenant_b, setup, final):
     result = service.execute(conn, **request)
     assert result["state"] == "PENDING" and result["next_run_at"]
     action = result["id"]
+    with db.tenant_transaction(conn, tenant_a):
+        progress = service.progress(conn, actor=source.actor, action=action)
+        assert progress["refund"] == "PENDING" and not progress["complete"] and progress["next_run_at"]
+        with pytest.raises(ValueError):
+            service.progress(conn, actor=uid(), action=action)
     assert service.execute(conn, **request)["id"] == action
     assert service.reconcile(conn, tenant_id=tenant_a, action=action)["state"] == "UNKNOWN"
     assert balance(conn, tenant_a, args) == (60, 0)
@@ -162,6 +167,7 @@ def test_complaint_credit_waits_for_delivery(conn, tenant_a, setup):
             if state == "FAILED":
                 with pytest.raises(ValueError):
                     complaints.transition(conn, **close)
+        assert service.progress(conn, actor=source.actor, action=result["id"])["complete"]
         assert complaints.transition(conn, **close) == 4
         assert complaints.transition(conn, **base, operation="REOPEN", expected_revision=4,
             reason="另有費用", evidence="收據", request_id=uid(), unresolved_items=["查核"], due_at=due) == 5
@@ -234,6 +240,7 @@ def test_refund_reversal_and_reply_owner(conn, tenant_a, setup):
     source.replies = ["SUCCEEDED"]
     action = service.execute(conn, **request)["id"]
     with db.tenant_transaction(conn, tenant_a):
+        assert not service.progress(conn, actor=source.actor, action=action)["complete"]
         reversals = settle(conn, action)
         assert reversals == settle(conn, action)
         assert {r["reversal_of"] for r in reversals} <= {r["id"] for r in originals}

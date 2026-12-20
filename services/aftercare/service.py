@@ -14,7 +14,7 @@ from db.repository.outbox_inbox_repository import append_outbox_event
 from services.authorization.canonical_json import payload_hash
 from services.billing.results import tenant
 from services.billing.settlement import settle_refund
-from .decision import MESSAGES, authorize, check, evaluate, observe
+from .decision import MESSAGES, authorize, check, evaluate, instant, observe
 
 
 class Authority(Protocol):
@@ -176,7 +176,6 @@ class Aftercare:
                              order["complaint_id"], payment.get("id"))
         check(payload_hash(current) == digest, "試算已變，需重新確認")
         consent, exception = self._proofs(conn, actor, preview, current, digest)
-        authorize(current, consent, exception, clock(conn))
         if op in ("CANCEL", "RESCHEDULE") or op in MESSAGES:
             check(not conn.execute("""SELECT 1 FROM remedy_action a JOIN remedy_preview p
                 ON p.tenant_id=a.tenant_id AND p.id=a.preview_id WHERE a.tenant_id=%s AND p.order_id=%s
@@ -196,6 +195,9 @@ class Aftercare:
                 (store, terms["account_id"], terms["issuer"], Jsonb(terms["beneficiary"]),
                  order["currency"])).fetchone(), "抵用帳戶不符")
         budget(conn, plan)
+        now = clock(conn)
+        check(now < instant(source["expires_at"]), "等待資源期間試算已失效")
+        authorize(current, consent, exception, now)
         conn.execute("""INSERT INTO remedy_action (tenant_id,id,preview_id,complaint_id,work_id,
             root_task_id,selected_item_id,action_type,business_key,authorization_ref,customer_consent_ref,state)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'SUBMITTED')""",
@@ -233,6 +235,28 @@ class Aftercare:
         if isinstance(result, dict):
             return result
         return self._call(conn, *result, lookup=False)
+
+    def progress(self, conn, *, actor, action):
+        """跨對話接續。只投影已核對狀態，不回傳原付款識別或客訴附件。"""
+        action = str(UUID(action))
+        check(self.authority.permits(conn, actor, "AFTERCARE_STATUS", action) is True, "無權查閱")
+        row = conn.execute("""SELECT a.state,t.next_run_at,n.state,r.state,p.preview_payload,
+                    EXISTS (SELECT 1 FROM settlement_entry s WHERE s.tenant_id=a.tenant_id
+                            AND s.refund_id=r.id AND s.entry_kind='GMV' AND s.reversal_of IS NOT NULL)
+                FROM remedy_action a JOIN remedy_preview p ON p.tenant_id=a.tenant_id AND p.id=a.preview_id
+                JOIN execution_task t ON t.tenant_id=a.tenant_id AND t.id=a.root_task_id
+                LEFT JOIN remedy_notification n ON n.tenant_id=a.tenant_id AND n.remedy_action_id=a.id
+                    AND n.business_key='result:' || a.id::text
+                LEFT JOIN refund r ON r.tenant_id=a.tenant_id AND r.remedy_action_id=a.id AND r.id=a.id
+                WHERE a.tenant_id=%s AND a.id=%s AND t.operation LIKE 'aftercare.%%'""",
+                (tenant(conn), action)).fetchone()
+        check(row, "查無操作")
+        state, due, delivery, refund, plan, reversed_entry = row
+        return dict(id=action, operation=plan["operation"], state=state, refund=refund, delivery=delivery,
+                    settlement_reversed=reversed_entry if refund else None,
+                    next_run_at=due.isoformat() if due else None, owner=plan["source"]["owner"],
+                    complete=state == "SUCCEEDED" and delivery == "DELIVERED"
+                    and (plan["operation"] != "REFUND" or (refund == "SUCCEEDED" and reversed_entry)))
 
     def reconcile(self, conn, *, tenant_id, action):
         check(conn.info.transaction_status == TransactionStatus.IDLE, "查核需要獨立交易")
