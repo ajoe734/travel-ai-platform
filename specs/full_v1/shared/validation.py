@@ -7,6 +7,8 @@ from jsonschema import Draft202012Validator, FormatChecker, RefResolver
 HERE = Path(__file__).resolve().parent
 SCHEMA = json.loads((HERE / "contract.schema.json").read_text())
 STORE = {}
+conversation = json.loads((HERE / "conversation-event.schema.json").read_text())
+STORE[conversation["$id"]] = conversation
 for path in (HERE.parents[1] / "domain").rglob("*.schema.json"):
     schema = json.loads(path.read_text())
     STORE[schema["$id"]] = schema
