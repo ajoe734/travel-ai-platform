@@ -67,6 +67,9 @@ def _project_thread(record, environment):
     if record["environment"] != environment:
         raise ValueError("environment")
     cases = record["cases"]
+    if record["schema_version"] == "1.0" and any(
+            row["schema_version"] != "1.0" for key in ("conversations", "events") for row in record[key]):
+        raise ValueError("schema_version")
     conversations = _index(record["conversations"], "conversation")
     sessions = _index(record["sessions"], "session")
     rooms, providers = {}, {}
@@ -146,6 +149,10 @@ def _project_thread(record, environment):
 
 
 def _check_append(previous, current):
+    if previous["schema_version"] == "1.1" and current["schema_version"] != "1.1":
+        raise ValueError("schema_version")
+    if any(case not in current["cases"] for case in previous["cases"]):
+        raise ValueError("case history")
     if previous.get("thread") != current["thread"]:
         raise ValueError("thread")
     if current["events"][:len(previous["events"])] != previous["events"]:

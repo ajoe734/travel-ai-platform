@@ -201,3 +201,33 @@ class ConversationTest(unittest.TestCase):
         record["events"][1]["actor"]["on_behalf_of_case_owner_revision"] = 1
         with self.assertRaisesRegex(ValueError, "owner_revision"):
             validate(record, **SCOPE)
+
+
+class EventUpgradeTest(unittest.TestCase):
+    def test_append_email_and_fenced_response(self):
+        prior = thread()
+        record = thread()
+        record["schema_version"] = "1.1"
+        record["conversations"].append(dict(record["conversations"][0], schema_version="1.1",
+                                            conversation=ref(14), channel_type="EMAIL", account=ref(24)))
+        record["sessions"].append(dict(record["sessions"][0], session=ref(34), conversation=ref(14)))
+        response = dict(record["events"][0], schema_version="1.1", session=ref(34),
+                        event_type="AI_RESPONSE", actor=dict(actor_kind="AI_AGENT", actor_id=uid(81)),
+                        sequence=4, aggregate_version=4, causation_id=uid(41), event_id=uid(44),
+                        owner_epoch=2, proposal=ref(90), proposal_revision=1)
+        del response["producer"], response["source_event_id"]
+        record["events"].append(response)
+        record["revision"] = 4
+        self.assertEqual(validate(record, previous_thread=prior, **SCOPE)["events"][-1], response)
+        for change in (dict(schema_version="1.0"), dict(owner_epoch=0), dict(confirmed=True)):
+            record["events"][-1] = dict(response, **change)
+            with self.assertRaises(ValidationError):
+                validate(record, **SCOPE)
+        record["events"][-1] = response
+        with self.assertRaises(ValueError):
+            validate(dict(record, schema_version="1.0"), **SCOPE)
+        for key in ("owner_epoch", "proposal_revision"):
+            record["events"][-1] = response.copy()
+            del record["events"][-1][key]
+            with self.assertRaises(ValidationError):
+                validate(record, **SCOPE)

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://contracts.travel-ai-platform.invalid/full_v1/shared/conversation-event.schema.json",
-  "title": "FV1-CONTRACT-THREAD-DEV｜完整主線重播 1.0",
+  "title": "FV1-CONTRACT-THREAD｜完整主線重播 1.0 / 1.1",
   "description": "每份紀錄是一條主線。渠道與會話隸屬本主線，事件沿 session 取得渠道及帳號。事件 schema_version 同時固定內含資料格式。segment、delivery、evidence_links 以所屬事件為唯一父項。DELIVERY 由 causation_id 指向回覆。原文留在外部，METADATA_ONLY 只留摘要，已到期的外部內容不得由重播恢復。引用不授權執行。",
   "$ref": "#/$defs/ConversationThread",
   "$defs": {
@@ -45,7 +45,10 @@
       ],
       "properties": {
         "schema_version": {
-          "const": "1.0"
+          "enum": [
+            "1.0",
+            "1.1"
+          ]
         },
         "tenant_id": {
           "$ref": "#/$defs/TenantId"
@@ -105,7 +108,10 @@
       ],
       "properties": {
         "schema_version": {
-          "const": "1.0"
+          "enum": [
+            "1.0",
+            "1.1"
+          ]
         },
         "tenant_id": {
           "$ref": "#/$defs/TenantId"
@@ -117,7 +123,8 @@
           "enum": [
             "LINE",
             "WEB",
-            "VOICE"
+            "VOICE",
+            "EMAIL"
           ]
         },
         "external_ref": {
@@ -126,6 +133,20 @@
         },
         "account": {
           "$ref": "#/$defs/TenantScopedRef"
+        }
+      },
+      "if": {
+        "properties": {
+          "channel_type": {
+            "const": "EMAIL"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "schema_version": {
+            "const": "1.1"
+          }
         }
       }
     },
@@ -327,7 +348,10 @@
       ],
       "properties": {
         "schema_version": {
-          "const": "1.0"
+          "enum": [
+            "1.0",
+            "1.1"
+          ]
         },
         "tenant_id": {
           "$ref": "#/$defs/TenantId"
@@ -466,6 +490,15 @@
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
           "maxLength": 64
+        },
+        "owner_epoch": {
+          "$ref": "#/$defs/Revision"
+        },
+        "proposal": {
+          "$ref": "#/$defs/TenantScopedRef"
+        },
+        "proposal_revision": {
+          "$ref": "#/$defs/Revision"
         }
       },
       "dependentRequired": {
@@ -474,6 +507,12 @@
         ],
         "source_event_id": [
           "producer"
+        ],
+        "proposal": [
+          "proposal_revision"
+        ],
+        "proposal_revision": [
+          "proposal"
         ]
       },
       "allOf": [
@@ -582,6 +621,40 @@
               "operation": false,
               "business_key": false,
               "request_hash": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "schema_version": {
+                "const": "1.0"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "owner_epoch": false,
+              "proposal": false,
+              "proposal_revision": false
+            }
+          },
+          "else": {
+            "if": {
+              "properties": {
+                "event_type": {
+                  "enum": [
+                    "AI_RESPONSE",
+                    "HUMAN_RESPONSE",
+                    "TOOL_RECEIPT"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "owner_epoch"
+              ]
             }
           }
         }
