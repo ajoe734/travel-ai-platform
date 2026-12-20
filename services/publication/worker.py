@@ -70,7 +70,7 @@ def _claim(ctx, task_id, connector, authorize):
     if action == "HANDOFF":
         action = "CHECK" if row["failure_reason"] == READ_ONLY else "DISPATCH"
     conn, tenant = ctx.conn, ctx.tenant
-    svc = PublicationService(ctx)
+    svc = PublicationService(ctx, task_id)
     key = dict(tenant_id=tenant, task_id=task_id)
     lease = dict(key, holder=str(uuid4()), now=now.isoformat(), lease_until=(now+LEASE).isoformat())
     intent = None
@@ -183,7 +183,7 @@ def _save(ctx, claim, result):
         if isinstance(result, Succeeded) and not valid:
             result = Unknown(claim.token or task["business_key"], "UNVERIFIED_READBACK", claim.attempt,
                              now.isoformat())
-        row = PublicationService(ctx).record_connector_result(conn, tenant_id=tenant, publication_id=row["id"],
+        row = PublicationService(ctx, claim.task_id).record_connector_result(conn, tenant_id=tenant, publication_id=row["id"],
             expected_revision=claim.intent.expected_revision, result=result, now=now.isoformat())
         (status, state), due = result_state(result, row, now, plan["interval_seconds"])
         valid = valid and row["status"] == "LIVE"

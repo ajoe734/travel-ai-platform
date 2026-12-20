@@ -90,8 +90,16 @@ def create_publication(conn: Any, *, tenant_id: str, publication_id: str, servic
     return row_as_dict(_PUBLICATION_COLUMNS,row)
 
 def get_publication(conn: Any, *, tenant_id: str, publication_id: str) -> dict[str, Any] | None:
-    row=conn.execute("SELECT "+", ".join(_PUBLICATION_COLUMNS)+" FROM channel_publication WHERE tenant_id=%s AND id=%s",(tenant_id,publication_id)).fetchone()
-    return row_as_dict(_PUBLICATION_COLUMNS,row) if row else None
+    row = conn.execute("SELECT " + ", ".join(_PUBLICATION_COLUMNS) + """,
+        EXISTS (SELECT FROM service_version v WHERE v.tenant_id=p.tenant_id
+                AND v.id=p.service_version_id AND v.content ? 'channel_changes')
+        FROM channel_publication p WHERE tenant_id=%s AND id=%s""", (tenant_id, publication_id)).fetchone()
+    if not row:
+        return None
+    result = row_as_dict(_PUBLICATION_COLUMNS, row)
+    if row[-1]:
+        result["conditional"] = True
+    return result
 
 def get_publication_service_version(conn: Any, *, tenant_id: str, publication_id: str) -> dict[str, Any] | None:
     """Read the immutable version and its approval alongside a publication.

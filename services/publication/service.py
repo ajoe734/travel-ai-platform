@@ -223,6 +223,18 @@ def _assert_approval_integrity(conn: Any, *, tenant_id: str, approval_id: str, n
 @dataclass
 class PublicationService:
     context: Any = None
+    schedule_task_id: str | None = None
+
+    def _require_schedule(self, conn, tenant_id, row):
+        if not row.get("conditional") and "channel_changes" not in (row.get("content") or {}):
+            return
+        if (not self.schedule_task_id or not self.context or self.context.conn is not conn
+                or self.context.tenant != tenant_id):
+            raise PublicationError("CONDITIONAL_DISPATCH_REQUIRED")
+        from .schedule import load
+        task, bound, *_ = load(self.context, self.schedule_task_id)
+        if bound["id"] != row["id"] or task["operation"] != "publication.update":
+            raise PublicationError("SCHEDULE_CONFLICT")
 
     def channel_handoff(self, conn, *, tenant_id: str, publication_id: str) -> dict[str, Any]:
         """Rebuild one channel view without dispatching or changing its durable status."""
@@ -385,6 +397,7 @@ class PublicationService:
         if current is None or current["revision"] != intent.expected_revision or current["status"] != "NOT_STARTED":
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         _resolved_row_tenant(current, tenant_id)
+        self._require_schedule(conn, tenant_id, current)
         if intent.purpose != "DISPATCH":
             raise PublicationError("RECONCILIATION_INTENT_CANNOT_DISPATCH")
         try:
@@ -477,6 +490,7 @@ class PublicationService:
         if current is None:
             raise PublicationError("PUBLICATION_NOT_FOUND")
         _resolved_row_tenant(current, tenant_id)
+        self._require_schedule(conn, tenant_id, current)
         if current["revision"] != expected_revision:
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         status = current["status"]
@@ -640,6 +654,7 @@ class PublicationService:
         if current is None:
             raise PublicationError("publication not found for tenant")
         _resolved_row_tenant(current, tenant_id)
+        self._require_schedule(conn, tenant_id, current)
         if current["revision"] != expected_revision:
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         if current["status"] in ("LIVE", "BLOCKED", "FAILED"):
@@ -738,12 +753,14 @@ class PublicationService:
                             and bool(result.evidence_refs)
                             and all(isinstance(ref, str) and ref.strip() for ref in result.evidence_refs))
             expected = "LIVE_VERIFIED"
-            if isinstance(result.data, dict) and result.data.get("observed_sales_state") == "OFFLINE_VERIFIED":
+            if current.get("conditional"):
                 from .plan import matches, target
                 version = publications.get_publication_service_version(conn, tenant_id=tenant_id,
                                                                         publication_id=publication_id)
-                if version and "channel_changes" in version["content"] and matches(result, target(version), tenant_id):
-                    expected = "OFFLINE_VERIFIED"
+                if not version or not matches(result, target(version), tenant_id):
+                    has_evidence = False
+                else:
+                    expected = result.data["observed_sales_state"]
             if not has_evidence or not _is_verified_live_result(current, result, expected):
                 if current["status"] == "DISPATCHING":
                     token_to_save = "" if current.get("reconciliation_token") is None else None
