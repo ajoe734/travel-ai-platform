@@ -51,8 +51,10 @@ class Complaints:
         self.require(conn, actor, "VERIFY", (complaint_id, order_id))
         row = repo._lock(conn, store, complaint_id, expected_revision)
         check(row[0] == expected_revision and row[1] in ("OPEN", "CHECKING", "REOPENED"), "非目前調查版本")
-        confirmed = conn.execute("SELECT confirmed_facts FROM complaint WHERE tenant_id=%s AND id=%s",
-                                 (store, complaint_id)).fetchone()[0]
+        confirmed, previous = conn.execute("""SELECT c.confirmed_facts,e.payload FROM complaint c
+            LEFT JOIN outbox_event e ON e.tenant_id=c.tenant_id AND e.aggregate_id=c.id
+                AND e.aggregate_type='Complaint' AND e.sequence=c.revision
+            WHERE c.tenant_id=%s AND c.id=%s""", (store, complaint_id)).fetchone()
         for fact in facts:
             ref = str(UUID(fact))
             self.require(conn, actor, "CONFIRMED_FACT", (complaint_id, order_id, ref))
@@ -62,6 +64,9 @@ class Complaints:
         payload = dict(actor=actor, merchant_statement=required(merchant_statement, "merchant_statement"),
                        evidence=required(evidence, "evidence"), confirmed_facts=confirmed,
                        purpose="COMPLAINT_ONLY", order_id=order_id)
+        if previous and previous.get("due_at"):
+            payload.update(due_at=previous["due_at"], unresolved_items=previous["unresolved_items"],
+                           active_actions=repo._active_actions(conn, store, complaint_id))
         check(conn.execute("""UPDATE complaint c SET order_id=o.id,verification_state='VERIFIED',
             confirmed_facts=%s FROM order_record o WHERE c.tenant_id=%s AND c.id=%s
             AND o.tenant_id=c.tenant_id AND o.case_id=c.case_id AND o.id=%s

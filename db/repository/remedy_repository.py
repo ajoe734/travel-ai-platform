@@ -175,7 +175,7 @@ def due_complaints(conn: psycopg.Connection, *, tenant_id: str, as_of: datetime)
              FROM complaint c JOIN outbox_event e
                ON e.tenant_id=c.tenant_id AND e.aggregate_id=c.id
               AND e.aggregate_type='Complaint' AND e.sequence=c.revision
-            WHERE c.tenant_id=%s AND c.status IN ('WAITING_CUSTOMER','RESOLVING','REOPENED')
+            WHERE c.tenant_id=%s AND c.status IN ('WAITING_CUSTOMER','RESOLVING','REOPENED','CHECKING')
               AND (e.payload->>'due_at')::timestamptz <= %s
             ORDER BY (e.payload->>'due_at')::timestamptz, c.id""",
         (tenant_id, as_of),

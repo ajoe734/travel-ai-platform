@@ -176,11 +176,16 @@ def test_complaint_credit_waits_for_delivery(conn, tenant_a, setup):
         assert complaints.transition(conn, **close) == 4
         assert complaints.transition(conn, **base, operation="REOPEN", expected_revision=4,
             reason="另有費用", evidence="收據", request_id=uid(), unresolved_items=["查核"], due_at=due) == 5
+        from db.repository.remedy_repository import due_complaints
+
         second_fact = uid()
         for revision, facts in [(5, [first_fact, second_fact]), (6, [])]:
             assert complaints.investigate(conn, actor=source.actor, complaint_id=cid.upper(),
                 order_id=args["order_id"].upper(), expected_revision=revision,
                 merchant_statement="補查", facts=facts, evidence="新收據") == revision + 1
+        due_items = due_complaints(conn, tenant_id=tenant_a, as_of=due)
+        assert [(item["complaint_id"], item["revision"], item["unresolved_items"])
+                for item in due_items] == [(cid, 7, ["查核"])]
         assert conn.execute("SELECT confirmed_facts FROM complaint WHERE id=%s", (cid,)).fetchone()[0] == [
             dict(tenant_id=tenant_a, id=f) for f in (first_fact, second_fact)]
         assert conn.execute("""SELECT payload->>'order_id' FROM outbox_event
