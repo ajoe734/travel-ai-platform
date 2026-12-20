@@ -99,7 +99,11 @@ def test_transfer_outcome_and_payment_link_are_recorded_without_card_data(conn, 
         with pytest.raises(UnsafePaymentHandoff):
             service.create_payment_link_handoff(conn, tenant_id=tenant_a, session_id=session["id"], payment_link_ref="pan:4111111111111111")
     assert outcome == {"status": "FAILED", "provider_result_ref": "provider-failed-1"}
-    assert handoff_id
+    with repo_db.tenant_transaction(conn, tenant_a):
+        assert conn.execute(
+            """SELECT id::text,order_id,payment_link_ref FROM voice_payment_handoff
+               WHERE tenant_id=%s AND session_id=%s""", (tenant_a, session["id"]),
+        ).fetchall() == [(handoff_id, None, "payment-link://checkout/1")]
 
 
 def test_transfer_connected_takes_over_and_terminal_state_cannot_regress(conn, tenant_a, case_factory):
@@ -143,7 +147,11 @@ def test_media_recording_payment_ownership_and_transport_rejections(conn, tenant
         with pytest.raises(Exception):
             with conn.transaction():
                 conn.execute("DELETE FROM asynchronous_media_intake WHERE tenant_id=%s AND id=%s", (tenant_a, intake_id))
-        with pytest.raises(PaymentHandoffOwnershipRejected): service.create_payment_link_handoff(conn, tenant_id=tenant_a, session_id=session["id"], payment_link_ref="https://pay.example.com/a", order_id=order_id)
+        with pytest.raises(PaymentHandoffOwnershipRejected):
+            service.create_payment_link_handoff(conn, tenant_id=tenant_a, session_id=session["id"], payment_link_ref="payment-link://checkout/connecting")
+        service.start_session(conn, tenant_id=tenant_a, session_id=session["id"])
+        with pytest.raises(PaymentHandoffOwnershipRejected):
+            service.create_payment_link_handoff(conn, tenant_id=tenant_a, session_id=session["id"], payment_link_ref="https://pay.example.com/a", order_id=order_id)
         with pytest.raises(PaymentHandoffOwnershipRejected): service.create_payment_link_handoff(conn, tenant_id=tenant_a, session_id="00000000-0000-4000-8000-000000000777", payment_link_ref="https://pay.example.com/a")
         for link in ("https://pay.example.com/?ref=4111-1111-1111-1111", "https://pay.example.com/#pan=4111-1111-1111-1111&cvv=123", "https://pay.example.com/?security_code=123", "https://:secret@pay.example.com/a", "https:///no-host"):
             with pytest.raises(UnsafePaymentHandoff): service.create_payment_link_handoff(conn, tenant_id=tenant_a, session_id=session["id"], payment_link_ref=link)

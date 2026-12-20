@@ -302,8 +302,10 @@ class VoiceService:
     def create_payment_link_handoff(self, conn: Any, *, tenant_id: str, session_id: str, payment_link_ref: str, order_id: str | None = None) -> str:
         if not payment_link_is_safe(payment_link_ref):
             raise UnsafePaymentHandoff("voice flow may hand off a payment link, never card data")
-        if not voice_repository.payment_handoff_context_valid(conn, tenant_id=tenant_id, session_id=session_id, order_id=order_id):
-            raise PaymentHandoffOwnershipRejected("session must exist and order must belong to its case")
         handoff_id = _id()
-        voice_repository.create_payment_handoff(conn, tenant_id=tenant_id, handoff_id=handoff_id, session_id=session_id, order_id=order_id, payment_link_ref=payment_link_ref)
+        if not voice_repository.create_payment_handoff_from_active(
+            conn, tenant_id=tenant_id, handoff_id=handoff_id, session_id=session_id,
+            order_id=order_id, payment_link_ref=payment_link_ref,
+        ):
+            raise PaymentHandoffOwnershipRejected("active AI session and matching case order required")
         return handoff_id
