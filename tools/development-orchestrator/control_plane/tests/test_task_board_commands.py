@@ -8,6 +8,8 @@ from pathlib import Path
 from orchestrator_test_support import DispatchEnvironmentIsolation
 
 from control_plane.usecases.task_board_commands import (
+    TASK_BOARD_SCRIPT,
+    _load_task_board_module,
     TaskBoardCommandExecutor,
     TaskBoardCommandRuntime,
     run_task_board_command,
@@ -115,6 +117,64 @@ class TaskBoardGatewayTests(unittest.TestCase):
 
         self.assertFalse(result.ok)
         self.assertIn("Unknown command", result.error)
+
+
+class DeliveryLookupTests(DispatchEnvironmentIsolation, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.board = _load_task_board_module(root, TASK_BOARD_SCRIPT)
+        self.config = {"paths": {"status_file": str(self.board.STATUS_FILE)}}
+        (root / ".orchestrator").mkdir()
+        (root / ".orchestrator/config.json").write_text('{"supervisor":{"task_keep_count":16}}')
+        self.parent = "FV1-BILLING"
+        self.first = self.parent + "-DEV"
+        self.children = [
+            {"id": self.first + (f"-{n}" if n > 1 else ""), "development_for": self.parent,
+             "status": "done", "candidate_generation": f"generation-{n}", "merge_sha": f"{n:040x}"}
+            for n in range(1, 19)
+        ]
+        self.state = {"tasks": [{"id": self.parent, "owner": "Codex", "reviewer": "Antigravity",
+                                 "status": "acceptance", "required_acceptance": ["external"]},
+                                *self.children]}
+        self.board.save_state(self.state)
+        self.assertEqual(self.state["archived_task_ids"], [self.first, self.first + "-2"])
+
+    def query(self, command, key):
+        return run_task_board_command(self.config, command, [key])
+
+    def test_two_reads_include_all_versions_without_dispatch_or_mutation(self):
+        paths = (self.board.STATUS_FILE, self.board.TASK_ARCHIVE_FILE)
+        before = [path.read_bytes() for path in paths]
+        for _ in range(2):
+            result = self.query("show", self.first)
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.payload["merge_sha"], self.children[0]["merge_sha"])
+            history = self.query("development-history", self.parent)
+            self.assertTrue(history.ok, history.error)
+            self.assertEqual(history.payload, self.children)
+        self.assertIsNone(self.board.get_task(self.state, self.first))
+        self.assertFalse(self.query("start", self.first).ok)
+        self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_missing_conflicting_and_wrong_parent_evidence(self):
+        archive = self.board.TASK_ARCHIVE_FILE
+        original = archive.read_bytes()
+        for change in ({"development_for": "OTHER"}, {"candidate_generation": "different"},
+                       {"merge_sha": "f" * 40}):
+            record = dict(self.children[0], **change)
+            archive.write_bytes(original + json.dumps(record).encode() + b"\n")
+            self.assertIn("conflict", self.query("show", self.first).error)
+            self.assertFalse(self.query("development-history", self.parent).ok)
+        archive.write_text(json.dumps(dict(self.children[0], development_for="OTHER")) + "\n")
+        self.assertFalse(self.query("development-history", self.parent).ok)
+        archive.unlink()
+        self.assertFalse(self.query("show", self.first).ok)
+        self.assertFalse(self.query("development-history", self.parent).ok)
+        live = self.query("show", self.children[-1]["id"])
+        self.assertEqual(live.payload, self.children[-1])
 
 
 class DispatchedWorkerAcceptanceTests(DispatchEnvironmentIsolation, unittest.TestCase):
