@@ -173,8 +173,11 @@ def test_notification_primary_key_conflict_is_not_treated_as_business_key_replay
     first = _request(tenant_a, action_id, key="notification-primary-key-one")
     with db.tenant_transaction(conn, tenant_a):
         remedy_repository.record_remedy_notification(conn, **first)
-        with conn.transaction():
-            with pytest.raises(psycopg.errors.UniqueViolation):
+        # Let the transaction context observe the expected database error so
+        # it rolls back its savepoint before pytest catches it.  Catching it
+        # inside the context would make RELEASE run in an aborted transaction.
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            with conn.transaction():
                 remedy_repository.record_remedy_notification(
                     conn,
                     **dict(first, business_key="notification-primary-key-two", state="FAILED"),
