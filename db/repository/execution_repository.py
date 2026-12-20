@@ -551,10 +551,12 @@ def get_last_applied_event_sequence(
 def list_trusted_external_refs_for_work(
     conn: psycopg.Connection, *, tenant_id: str, work_id: str
 ) -> dict[str, list[str]]:
-    """Return persisted external_refs observed on DISPATCH/RECONCILE attempts per task.
+    """Return persisted external_refs from trusted DISPATCH/RECONCILE observations per task.
 
-    Intentionally excludes ``VERIFY`` attempts (inbound events) so untrusted or
-    unverified inbound payloads can never establish a task's correlation anchor.
+    Excludes ``VERIFY`` attempts (inbound events), any attempt linked to
+    ``execution.verification_incomplete``, and unverified ``RECONCILE`` PENDING
+    observations without a matching ``execution.waiting_external`` event so rejected
+    or untrusted clues can never establish a task's correlation anchor.
     """
     rows = conn.execute(
         """
@@ -565,8 +567,38 @@ def list_trusted_external_refs_for_work(
         JOIN execution_attempt_observation o
           ON o.tenant_id = a.tenant_id AND o.attempt_id = a.id
         WHERE t.tenant_id = %s AND t.work_id = %s
-          AND a.attempt_kind IN ('DISPATCH', 'RECONCILE')
           AND o.external_ref IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1
+              FROM work_event we
+              WHERE we.tenant_id = t.tenant_id
+                AND we.work_id = t.work_id
+                AND we.event_type = 'execution.verification_incomplete'
+                AND we.payload->>'attempt_id' = a.id::text
+          )
+          AND (
+              (
+                  a.attempt_kind = 'DISPATCH'
+                  AND (o.outcome = 'PENDING' OR (o.outcome = 'SUCCEEDED' AND o.evidence_ref IS NOT NULL))
+              )
+              OR (
+                  a.attempt_kind = 'RECONCILE'
+                  AND (
+                      (o.outcome = 'SUCCEEDED' AND o.evidence_ref IS NOT NULL)
+                      OR (
+                          o.outcome = 'PENDING'
+                          AND EXISTS (
+                              SELECT 1
+                              FROM work_event we
+                              WHERE we.tenant_id = t.tenant_id
+                                AND we.work_id = t.work_id
+                                AND we.event_type = 'execution.waiting_external'
+                                AND we.payload->>'attempt_id' = a.id::text
+                          )
+                      )
+                  )
+              )
+          )
         ORDER BY a.attempt_no ASC, o.sequence ASC
         """,
         (tenant_id, work_id),

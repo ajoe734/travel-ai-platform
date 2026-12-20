@@ -428,24 +428,9 @@ class PostgresExecutionStorage:
         }
 
     def get_reconciliation_context(self, conn, *, tenant_id: str, work_id: str, task_id: str) -> dict[str, Any]:
-        from db.repository import work_repository
-        events = work_repository.list_work_events(conn, tenant_id=tenant_id, work_id=work_id)
-        ctx: dict[str, Any] = {}
-        for ev in events:
-            p = ev.get("payload") or {}
-            if str(p.get("task_id") or "") == str(task_id):
-                for key in (
-                    "reconciliation_token",
-                    "external_reference",
-                    "waiting_on",
-                    "bound_account_id",
-                    "bound_environment",
-                    "bound_contract_version",
-                    "bound_api_product_version",
-                ):
-                    if p.get(key) is not None:
-                        ctx[key] = p[key]
-        return ctx
+        return engine.get_task_reconciliation_context(
+            conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id
+        )
 
     def update_schedule_state(self, conn, *, tenant_id: str, task_id: str, new_state: str) -> None:
         conn.execute(
@@ -935,21 +920,62 @@ class ExecutionWorker:
             event_payload: dict[str, Any] = {"task_id": task_id, "attempt_id": attempt_id, "fence_token": fence}
 
             if isinstance(result, Pending):
-                new_status = "WAITING"
-                obs_outcome = "PENDING"
-                external_ref = result.external_reference
-                next_run = _add_seconds(now, self._reconcile_after_seconds)
-                event_type = "execution.waiting_external"
-                event_payload.update({
-                    "reconciliation_token": result.reconciliation_token,
-                    "external_reference": result.external_reference,
-                    "waiting_on": result.pending_reason,
-                    "bound_account_id": (bound_info or {}).get("account_id"),
-                    "bound_environment": (bound_info or {}).get("environment"),
-                    "bound_contract_version": (bound_info or {}).get("contract_version"),
-                    "bound_api_product_version": (bound_info or {}).get("api_product_version"),
-                })
-                sched_state = "PENDING"
+                recon_ctx = self._storage.get_reconciliation_context(
+                    conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id
+                )
+                persisted_ext_ref = policy.validate_external_id(recon_ctx.get("external_reference"))
+                other_task_refs = {
+                    r
+                    for r in (
+                        policy.validate_external_id(x) for x in (recon_ctx.get("other_task_external_refs") or ())
+                    )
+                    if r is not None
+                }
+                pending_reasons: list[str] = []
+                clean_ext = (
+                    policy.validate_external_id(result.external_reference)
+                    if result.external_reference is not None
+                    else None
+                )
+                if result.external_reference is not None and clean_ext is None:
+                    pending_reasons.append("INVALID_EXTERNAL_REF")
+                elif clean_ext is not None:
+                    if clean_ext in other_task_refs:
+                        pending_reasons.append("EXTERNAL_REF_MISMATCH")
+                        pending_reasons.append("OPERATION_CORRELATION_MISMATCH")
+                    if persisted_ext_ref is not None and clean_ext != persisted_ext_ref:
+                        pending_reasons.append("EXTERNAL_REF_MISMATCH")
+                        pending_reasons.append("OPERATION_CORRELATION_MISMATCH")
+                if pending_reasons:
+                    keep_unknown = current.get("status") == "UNKNOWN"
+                    new_status = "UNKNOWN" if keep_unknown else "VERIFYING"
+                    obs_outcome = "UNKNOWN" if keep_unknown else "PENDING"
+                    external_ref = None
+                    next_run = _add_seconds(now, self._reconcile_after_seconds)
+                    event_type = "execution.verification_incomplete"
+                    event_payload.update({
+                        "rejected_external_ref": clean_ext,
+                        "verification_reasons": list(dict.fromkeys(pending_reasons)),
+                        "requires_reconcile": True,
+                    })
+                    sched_state = "UNKNOWN" if keep_unknown else "PENDING"
+                else:
+                    clean_recon = policy._strict_str(result.reconciliation_token)
+                    new_status = "WAITING"
+                    obs_outcome = "PENDING"
+                    external_ref = clean_ext
+                    next_run = _add_seconds(now, self._reconcile_after_seconds)
+                    event_type = "execution.waiting_external"
+                    event_payload.update({
+                        "reconciliation_token": clean_recon,
+                        "external_reference": clean_ext,
+                        "waiting_on": result.pending_reason,
+                        "bound_account_id": (bound_info or {}).get("account_id"),
+                        "bound_environment": (bound_info or {}).get("environment"),
+                        "bound_contract_version": (bound_info or {}).get("contract_version"),
+                        "bound_api_product_version": (bound_info or {}).get("api_product_version"),
+                    })
+                    sched_state = "PENDING"
             elif isinstance(result, Unknown):
                 new_status = "UNKNOWN"
                 obs_outcome = "UNKNOWN"
@@ -986,6 +1012,7 @@ class ExecutionWorker:
                 )
                 persisted_ext_ref = recon_ctx.get("external_reference")
                 persisted_recon = recon_ctx.get("reconciliation_token")
+                other_task_refs = recon_ctx.get("other_task_external_refs") or ()
                 # Worker reconcile/dispatch already looked up the provider by this task's
                 # persisted business_key and reconciliation_token under the bound connector.
                 # Only attach those context correlation fields when no external_ref was
@@ -1010,19 +1037,23 @@ class ExecutionWorker:
                     expected_external_ref=persisted_ext_ref,
                     expected_reconciliation_token=persisted_recon,
                     expected_business_key=current.get("business_key"),
+                    other_task_external_refs=other_task_refs,
                 )
                 if not ver.valid:
-                    new_status = "VERIFYING"
-                    obs_outcome = "PENDING"
-                    external_ref = policy.validate_external_id(result.external_reference)
+                    untrusted_source = bool(set(ver.reasons) & engine._UNTRUSTED_OR_UNATTRIBUTED_REASONS)
+                    keep_unknown = current.get("status") == "UNKNOWN" and untrusted_source
+                    new_status = "UNKNOWN" if keep_unknown else "VERIFYING"
+                    obs_outcome = "UNKNOWN" if keep_unknown else "PENDING"
+                    external_ref = None
+                    rejected_ext = policy.validate_external_id(result.external_reference)
                     next_run = _add_seconds(now, self._reconcile_after_seconds)
                     event_type = "execution.verification_incomplete"
                     event_payload.update({
-                        "external_reference": external_ref,
+                        "rejected_external_ref": rejected_ext,
                         "verification_reasons": list(ver.reasons),
                         "requires_reconcile": True,
                     })
-                    sched_state = "PENDING"
+                    sched_state = "UNKNOWN" if keep_unknown else "PENDING"
                 else:
                     new_status = "DONE"
                     obs_outcome = "SUCCEEDED"
@@ -1050,6 +1081,8 @@ class ExecutionWorker:
                         "evidence_id": evidence_id,
                         "source_revision": ver.source_revision,
                     })
+                    if persisted_ext_ref is not None and ver.external_ref != persisted_ext_ref:
+                        event_payload["submission_ref"] = persisted_ext_ref
                     sched_state = "DONE"
             elif isinstance(result, Failed):
                 new_status = "FAILED"

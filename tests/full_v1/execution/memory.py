@@ -35,7 +35,6 @@ _TRUSTED_CORRELATION_EVENTS = frozenset({
     "execution.dispatch_started",
     "execution.waiting_external",
     "execution.result_unknown",
-    "execution.verification_incomplete",
     "execution.verified",
 })
 
@@ -46,6 +45,9 @@ _UNTRUSTED_OR_UNATTRIBUTED_REASONS = frozenset({
     "OPERATION_CORRELATION_MISMATCH",
     "MISSING_OPERATION_CORRELATION",
     "INVALID_OPERATION_CORRELATION",
+    "INVALID_EXTERNAL_REF",
+    "INVALID_LISTING_ID",
+    "LISTING_ID_MISMATCH",
     "EXTERNAL_REF_MISMATCH",
     "CHANNEL_MISMATCH",
     "MISSING_CHANNEL",
@@ -252,21 +254,61 @@ class InMemoryExecutionStorage:
         }
 
     def get_reconciliation_context(self, conn, *, tenant_id: str, work_id: str, task_id: str) -> dict[str, Any]:
+        target_tid = str(task_id)
         ctx: dict[str, Any] = {}
+        other_refs: set[str] = set()
         for ev in conn._work_events.get((tenant_id, work_id), []):
+            ev_type = ev.get("event_type")
             p = ev.get("payload") or {}
-            if str(p.get("task_id") or "") == str(task_id):
-                for key in (
-                    "reconciliation_token",
-                    "external_reference",
-                    "waiting_on",
-                    "bound_account_id",
-                    "bound_environment",
-                    "bound_contract_version",
-                    "bound_api_product_version",
-                ):
-                    if p.get(key) is not None:
-                        ctx[key] = p[key]
+            ev_tid = str(p.get("task_id") or "")
+            if not ev_tid:
+                continue
+            if ev_type in _TRUSTED_CORRELATION_EVENTS:
+                clean_ref = policy.validate_external_id(p.get("external_reference"))
+                if ev_tid == target_tid:
+                    if clean_ref is not None and "external_reference" not in ctx:
+                        ctx["external_reference"] = clean_ref
+                    if p.get("reconciliation_token") is not None:
+                        recon = policy._strict_str(p.get("reconciliation_token"))
+                        if recon is not None:
+                            ctx["reconciliation_token"] = recon
+                    for key in (
+                        "waiting_on",
+                        "bound_account_id",
+                        "bound_environment",
+                        "bound_contract_version",
+                        "bound_api_product_version",
+                    ):
+                        if p.get(key) is not None:
+                            ctx[key] = p[key]
+                elif clean_ref is not None:
+                    other_refs.add(clean_ref)
+            elif ev_type == "execution.inbound_event_applied" and p.get("outcome") == "SUCCEEDED" and ev_tid != target_tid:
+                clean_applied = policy.validate_external_id(p.get("external_ref"))
+                if clean_applied is not None:
+                    other_refs.add(clean_applied)
+
+        obs_refs = conn._trusted_obs_refs_for_work_unlocked(tenant_id, work_id)
+        for obs_tid, refs in obs_refs.items():
+            for raw in refs:
+                clean = policy.validate_external_id(raw)
+                if clean is None:
+                    continue
+                if obs_tid == target_tid:
+                    if "external_reference" not in ctx:
+                        ctx["external_reference"] = clean
+                else:
+                    other_refs.add(clean)
+
+        for row in conn._evidence.get((tenant_id, work_id), []):
+            tid_ref = row.get("task_id")
+            row_tid = str(tid_ref["id"] if isinstance(tid_ref, dict) else tid_ref) if tid_ref is not None else ""
+            if row_tid and row_tid != target_tid:
+                clean = policy.validate_external_id(row.get("external_ref"))
+                if clean is not None:
+                    other_refs.add(clean)
+
+        ctx["other_task_external_refs"] = tuple(sorted(other_refs))
         return ctx
 
     def update_schedule_state(self, conn, *, tenant_id: str, task_id: str, new_state: str) -> None:
@@ -579,6 +621,46 @@ class InMemoryWorkbenchRepository:
         })
         return seq
 
+    def _trusted_obs_refs_for_work_unlocked(self, tenant_id: str, work_id: str) -> dict[str, list[str]]:
+        evs = self._work_events.get((tenant_id, work_id), [])
+        incomplete_attempts = {
+            str((ev.get("payload") or {}).get("attempt_id") or "")
+            for ev in evs
+            if ev.get("event_type") == "execution.verification_incomplete"
+        }
+        waiting_attempts = {
+            str((ev.get("payload") or {}).get("attempt_id") or "")
+            for ev in evs
+            if ev.get("event_type") == "execution.waiting_external"
+        }
+        out: dict[str, list[str]] = {}
+        for (ten, att_tid), attempts in self._attempts.items():
+            if ten != tenant_id:
+                continue
+            att_task = self._tasks.get((tenant_id, att_tid))
+            if att_task is None or att_task["work_id"]["id"] != work_id:
+                continue
+            for att in sorted(attempts, key=lambda a: a.get("attempt_no", 0)):
+                att_id = str(att.get("id") or "")
+                kind = att.get("attempt_kind")
+                if kind not in ("DISPATCH", "RECONCILE") or att_id in incomplete_attempts:
+                    continue
+                for obs in sorted(att.get("observations", []), key=lambda o: o.get("sequence", 0)):
+                    ext_ref = obs.get("external_ref")
+                    if not ext_ref:
+                        continue
+                    outcome = obs.get("outcome")
+                    has_ev = obs.get("evidence_ref") is not None
+                    if kind == "DISPATCH":
+                        trusted = outcome == "PENDING" or (outcome == "SUCCEEDED" and has_ev)
+                    else:
+                        trusted = (outcome == "SUCCEEDED" and has_ev) or (
+                            outcome == "PENDING" and att_id in waiting_attempts
+                        )
+                    if trusted:
+                        out.setdefault(str(att_tid), []).append(str(ext_ref))
+        return out
+
     def _task_correlation_context_unlocked(
         self, tenant_id: str, work_id: str, task: dict[str, Any]
     ) -> dict[str, Any]:
@@ -598,17 +680,17 @@ class InMemoryWorkbenchRepository:
             ev_tid = str(p.get("task_id") or "")
             if not ev_tid:
                 continue
-            if ev_tid == task_id:
-                if exp_acc is None and p.get("bound_account_id"):
-                    exp_acc = str(p["bound_account_id"])
-                if p.get("bound_environment"):
-                    ev_env = policy.normalize_evidence_environment(p["bound_environment"])
-                    if ev_env is not None:
-                        exp_env = ev_env
             if ev_type in _TRUSTED_CORRELATION_EVENTS:
+                if ev_tid == task_id:
+                    if exp_acc is None and p.get("bound_account_id"):
+                        exp_acc = str(p["bound_account_id"])
+                    if p.get("bound_environment"):
+                        ev_env = policy.normalize_evidence_environment(p["bound_environment"])
+                        if ev_env is not None:
+                            exp_env = ev_env
                 clean_ref = policy.validate_external_id(p.get("external_reference"))
                 if ev_tid == task_id:
-                    if clean_ref is not None:
+                    if clean_ref is not None and exp_ext_ref is None:
                         exp_ext_ref = clean_ref
                     if p.get("reconciliation_token") is not None:
                         recon = policy._strict_str(p.get("reconciliation_token"))
@@ -618,29 +700,25 @@ class InMemoryWorkbenchRepository:
                         allowed_mapped.add(clean_ref)
                 elif clean_ref is not None:
                     other_refs.add(clean_ref)
-            elif ev_type == "execution.inbound_event_applied" and p.get("outcome") == "SUCCEEDED" and ev_tid == task_id:
+            elif ev_type == "execution.inbound_event_applied" and p.get("outcome") == "SUCCEEDED":
                 clean_applied = policy.validate_external_id(p.get("external_ref"))
                 if clean_applied is not None:
-                    allowed_mapped.add(clean_applied)
-
-        for (ten, att_tid), attempts in self._attempts.items():
-            if ten != tenant_id:
-                continue
-            att_task = self._tasks.get((tenant_id, att_tid))
-            if att_task is None or att_task["work_id"]["id"] != work_id:
-                continue
-            for att in attempts:
-                if att.get("attempt_kind") not in ("DISPATCH", "RECONCILE"):
-                    continue
-                for obs in att.get("observations", []):
-                    clean = policy.validate_external_id(obs.get("external_ref"))
-                    if clean is None:
-                        continue
-                    if str(att_tid) == task_id:
-                        if exp_ext_ref is None:
-                            exp_ext_ref = clean
+                    if ev_tid == task_id:
+                        allowed_mapped.add(clean_applied)
                     else:
-                        other_refs.add(clean)
+                        other_refs.add(clean_applied)
+
+        obs_refs = self._trusted_obs_refs_for_work_unlocked(tenant_id, work_id)
+        for obs_tid, refs in obs_refs.items():
+            for raw in refs:
+                clean = policy.validate_external_id(raw)
+                if clean is None:
+                    continue
+                if obs_tid == task_id:
+                    if exp_ext_ref is None:
+                        exp_ext_ref = clean
+                else:
+                    other_refs.add(clean)
 
         for row in self._evidence.get((tenant_id, work_id), []):
             tid_ref = row.get("task_id")
@@ -649,9 +727,6 @@ class InMemoryWorkbenchRepository:
                 clean = policy.validate_external_id(row.get("external_ref"))
                 if clean is not None:
                     other_refs.add(clean)
-
-        if exp_ext_ref is not None:
-            other_refs.discard(exp_ext_ref)
 
         return {
             "expected_account_id": exp_acc,

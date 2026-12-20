@@ -951,6 +951,176 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
                 )
             self.assertEqual(agg["status"], "VERIFYING")
 
+    def test_repeated_rejected_reconcile_refs_never_poison_correlation_and_preserve_recovery(self) -> None:
+        """d0fac7a5 回歸：連續 RECONCILE 拒收 ref（跨任務或 unrelated-999）不得污染可信關聯。"""
+        # 1) Dual-channel: WEB reconcile returns PARTNER ref twice without mapping
+        repo, connector, svc, work = _setup_approved_work(("WEB", "PARTNER"))
+        actions = [t for t in repo.list_tasks_for_work(TENANT, work["id"]) if t["kind"] == "ACTION"]
+        by_ch = {t["request_snapshot"]["channel"]: t for t in actions}
+        worker = ExecutionWorker(repo.as_execution_storage(), connector)
+        self.assertEqual(
+            worker.dispatch_task(TENANT, by_ch["WEB"]["id"], holder="w", now="2026-12-17T01:00:00Z")["outcome"],
+            "PENDING",
+        )
+        self.assertEqual(
+            worker.dispatch_task(TENANT, by_ch["PARTNER"]["id"], holder="w", now="2026-12-17T01:00:10Z")["outcome"],
+            "PENDING",
+        )
+        refs = {v.channel: v.external_reference for v in connector._backend.values()}
+        orig_reconcile = connector.reconcile
+
+        connector.reconcile = lambda *a, **kw: Succeeded(  # type: ignore[method-assign]
+            external_reference=refs["PARTNER"],
+            data={"observed_sales_state": "LIVE_VERIFIED", "channel": "WEB"},
+            evidence_refs=("ev-1",),
+            observed_at=a[3],
+            source_revision="1",
+        )
+        for ts in ("2026-12-17T01:02:00Z", "2026-12-17T01:04:00Z"):
+            rr = worker.reconcile_task(TENANT, by_ch["WEB"]["id"], holder="w", now=ts)
+            self.assertEqual(rr["task"]["status"], "VERIFYING")
+            self.assertIsNone(rr["evidence"])
+            self.assertEqual(repo.list_evidence_for_work(TENANT, work["id"]), [])
+
+        # PARTNER completes normally -> Work must still NOT be COMPLETED
+        connector.reconcile = orig_reconcile  # type: ignore[method-assign]
+        connector.advance_review(TENANT, by_ch["PARTNER"]["business_key"], "LIVE_VERIFIED")
+        rp = worker.reconcile_task(TENANT, by_ch["PARTNER"]["id"], holder="w", now="2026-12-17T01:06:00Z")
+        self.assertEqual(rp["task"]["status"], "DONE")
+        self.assertNotEqual(rp["work"]["status"], "COMPLETED")
+        self.assertEqual([e["external_ref"] for e in repo.list_evidence_for_work(TENANT, work["id"])], [refs["PARTNER"]])
+
+        # Rejected work_events isolate clue in rejected_external_ref (never external_reference), observations have None
+        inc_events = [
+            e for e in repo.list_work_events(TENANT, work["id"])
+            if e["event_type"] == "execution.verification_incomplete"
+        ]
+        self.assertEqual(len(inc_events), 2)
+        for ev in inc_events:
+            self.assertNotIn("external_reference", ev["payload"])
+            self.assertEqual(ev["payload"]["rejected_external_ref"], refs["PARTNER"])
+        web_reconcile_atts = [
+            a for a in repo._attempts[(TENANT, by_ch["WEB"]["id"])] if a["attempt_kind"] == "RECONCILE"
+        ]
+        self.assertEqual(len(web_reconcile_atts), 2)
+        for att in web_reconcile_atts:
+            for obs in att["observations"]:
+                self.assertIsNone(obs["external_ref"])
+
+        # Simulate worker/service restart: original WEB ref is still preserved
+        restarted_worker = ExecutionWorker(repo.as_execution_storage(), connector)
+        with repo.as_execution_storage().short_tx(TENANT) as conn:
+            rctx = repo.as_execution_storage().get_reconciliation_context(
+                conn, tenant_id=TENANT, work_id=work["id"], task_id=by_ch["WEB"]["id"]
+            )
+        self.assertEqual(rctx["external_reference"], refs["WEB"])
+        self.assertIn(refs["PARTNER"], rctx["other_task_external_refs"])
+
+        # Legal submission -> listing mapping on WEB completes cleanly
+        connector.reconcile = lambda *a, **kw: Succeeded(  # type: ignore[method-assign]
+            external_reference=refs["WEB"],
+            data={"observed_sales_state": "LIVE_VERIFIED", "channel": "WEB", "listing_id": "web-listing-mapped-1"},
+            evidence_refs=("ev-web-ok",),
+            observed_at=a[3],
+            source_revision="1",
+        )
+        rw_ok = restarted_worker.reconcile_task(TENANT, by_ch["WEB"]["id"], holder="w-restarted", now="2026-12-17T01:08:00Z")
+        self.assertEqual(rw_ok["task"]["status"], "DONE")
+        self.assertEqual(rw_ok["work"]["status"], "COMPLETED")
+        self.assertEqual(
+            sorted(e["external_ref"] for e in repo.list_evidence_for_work(TENANT, work["id"])),
+            sorted([refs["PARTNER"], "web-listing-mapped-1"]),
+        )
+
+        # 2) Single WEB: unrelated-999 twice (Succeeded) + Pending(unrelated-999) all rejected; original ref completes
+        s_repo, s_conn, _s_svc, s_work = _setup_approved_work(("WEB",))
+        s_action = next(t for t in s_repo.list_tasks_for_work(TENANT, s_work["id"]) if t["kind"] == "ACTION")
+        s_worker = ExecutionWorker(s_repo.as_execution_storage(), s_conn)
+        s_worker.dispatch_task(TENANT, s_action["id"], holder="w", now="2026-12-17T01:00:00Z")
+        web_ref = next(iter(s_conn._backend.values())).external_reference
+
+        s_conn.reconcile = lambda *a, **kw: Succeeded(  # type: ignore[method-assign]
+            external_reference="unrelated-999",
+            data={"observed_sales_state": "LIVE_VERIFIED", "channel": "WEB"},
+            evidence_refs=("ev-u",),
+            observed_at=a[3],
+            source_revision="1",
+        )
+        for ts in ("2026-12-17T01:02:00Z", "2026-12-17T01:04:00Z"):
+            ru = s_worker.reconcile_task(TENANT, s_action["id"], holder="w", now=ts)
+            self.assertEqual(ru["task"]["status"], "VERIFYING")
+            self.assertIsNone(ru["evidence"])
+        # Pending with conflicting unrelated-999 also rejected and does not overwrite anchor
+        s_conn.reconcile = lambda *a, **kw: Pending(  # type: ignore[method-assign]
+            external_reference="unrelated-999",
+            reconciliation_token=a[2],
+            pending_reason="WAITING_CHANNEL_REVIEW",
+            evidence_refs=("ev-p",),
+            observed_at=a[3],
+        )
+        rup = s_worker.reconcile_task(TENANT, s_action["id"], holder="w", now="2026-12-17T01:05:00Z")
+        self.assertEqual(rup["task"]["status"], "VERIFYING")
+        # Returning original web_ref succeeds cleanly
+        s_conn.reconcile = lambda *a, **kw: Succeeded(  # type: ignore[method-assign]
+            external_reference=web_ref,
+            data={"observed_sales_state": "LIVE_VERIFIED", "channel": "WEB"},
+            evidence_refs=("ev-ok",),
+            observed_at=a[3],
+            source_revision="1",
+        )
+        rok = s_worker.reconcile_task(TENANT, s_action["id"], holder="w", now="2026-12-17T01:06:00Z")
+        self.assertEqual(rok["task"]["status"], "DONE")
+        self.assertEqual(rok["work"]["status"], "COMPLETED")
+        self.assertEqual([e["external_ref"] for e in s_repo.list_evidence_for_work(TENANT, s_work["id"])], [web_ref])
+
+        # 3) UNKNOWN recovery: cross-task Succeeded/Pending rejected keeping UNKNOWN; valid recovery completes
+        u_repo, u_conn, _u_svc, u_work = _setup_approved_work(("WEB", "PARTNER"))
+        u_actions = [t for t in u_repo.list_tasks_for_work(TENANT, u_work["id"]) if t["kind"] == "ACTION"]
+        u_by_ch = {t["request_snapshot"]["channel"]: t for t in u_actions}
+        u_worker = ExecutionWorker(u_repo.as_execution_storage(), u_conn)
+        r_unk = u_worker.dispatch_task(
+            TENANT, u_by_ch["WEB"]["id"], holder="w", now="2026-12-17T01:00:00Z", simulate_response_lost=True
+        )
+        self.assertEqual(r_unk["task"]["status"], "UNKNOWN")
+        u_worker.dispatch_task(TENANT, u_by_ch["PARTNER"]["id"], holder="w", now="2026-12-17T01:00:10Z")
+        u_refs = {v.channel: v.external_reference for v in u_conn._backend.values()}
+        u_orig_rec = u_conn.reconcile
+
+        u_conn.reconcile = lambda *a, **kw: Succeeded(  # type: ignore[method-assign]
+            external_reference=u_refs["PARTNER"],
+            data={"observed_sales_state": "LIVE_VERIFIED", "channel": "WEB"},
+            evidence_refs=("ev-u-bad",),
+            observed_at=a[3],
+            source_revision="1",
+        )
+        ru1 = u_worker.reconcile_task(TENANT, u_by_ch["WEB"]["id"], holder="w", now="2026-12-17T01:02:00Z")
+        self.assertEqual(ru1["task"]["status"], "UNKNOWN")
+        self.assertIsNone(ru1["evidence"])
+
+        u_conn.reconcile = lambda *a, **kw: Pending(  # type: ignore[method-assign]
+            external_reference=u_refs["PARTNER"],
+            reconciliation_token=a[2],
+            pending_reason="WAITING_CHANNEL_REVIEW",
+            evidence_refs=("ev-u-bad-p",),
+            observed_at=a[3],
+        )
+        ru2 = u_worker.reconcile_task(TENANT, u_by_ch["WEB"]["id"], holder="w", now="2026-12-17T01:03:00Z")
+        self.assertEqual(ru2["task"]["status"], "UNKNOWN")
+
+        u_conn.reconcile = u_orig_rec  # type: ignore[method-assign]
+        u_conn.advance_review(TENANT, u_by_ch["WEB"]["business_key"], "LIVE_VERIFIED")
+        u_conn.advance_review(TENANT, u_by_ch["PARTNER"]["business_key"], "LIVE_VERIFIED")
+        self.assertEqual(
+            u_worker.reconcile_task(TENANT, u_by_ch["WEB"]["id"], holder="w", now="2026-12-17T01:04:00Z")["task"]["status"],
+            "DONE",
+        )
+        ru_done = u_worker.reconcile_task(TENANT, u_by_ch["PARTNER"]["id"], holder="w", now="2026-12-17T01:05:00Z")
+        self.assertEqual(ru_done["work"]["status"], "COMPLETED")
+        self.assertEqual(
+            sorted(e["external_ref"] for e in u_repo.list_evidence_for_work(TENANT, u_work["id"])),
+            sorted([u_refs["WEB"], u_refs["PARTNER"]]),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -379,19 +379,27 @@ class PostgresWorkbenchRepository:
 
     def get_task_context(self, tenant_id: str, task_id: str) -> dict[str, Any] | None:
         from db.repository import execution_repository, work_repository
+        from services.execution import engine
 
         with self.short_tx(tenant_id) as conn:
             task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
             if task is None:
                 return None
-            events = work_repository.list_work_events(conn, tenant_id=tenant_id, work_id=str(task["work_id"]))
+            work_id = str(task["work_id"])
+            recon = engine.get_task_reconciliation_context(
+                conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id
+            )
             ctx: dict[str, Any] = {}
+            for key in ("reconciliation_token", "external_reference", "waiting_on"):
+                if recon.get(key) is not None:
+                    ctx[key] = recon[key]
+            events = work_repository.list_work_events(conn, tenant_id=tenant_id, work_id=work_id)
             for ev in events:
+                if ev.get("event_type") not in ("execution.failed", "execution.inbound_event_applied"):
+                    continue
                 p = ev.get("payload") or {}
-                if str(p.get("task_id") or "") == str(task_id):
-                    for key in ("reconciliation_token", "external_reference", "fail_reason", "waiting_on"):
-                        if p.get(key) is not None:
-                            ctx[key] = p[key]
+                if str(p.get("task_id") or "") == str(task_id) and p.get("fail_reason") is not None:
+                    ctx["fail_reason"] = p["fail_reason"]
             return ctx
 
     # -- Writes (transactional) --------------------------------------------

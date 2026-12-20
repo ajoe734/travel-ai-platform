@@ -1182,3 +1182,222 @@ def test_postcondition_evidence_type_conflict_rejected_in_pg(
         assert ok["applied"] and ok["work"]["status"] == "COMPLETED"
         evs = work_repository.list_completion_evidence(conn, tenant_id=tenant_a, work_id=ok_work_id)
         assert len(evs) == 1 and evs[0]["evidence_type"] == "NOTIFICATION_DELIVERED"
+
+
+def test_repeated_rejected_reconcile_refs_isolated_in_pg(
+    admin_database_url, app_database_url,
+):
+    """d0fac7a5 回歸（PG）：連續 RECONCILE 拒收 ref 不污染可信關聯、observation 及讀側防禦。"""
+    from connectors.types import Pending, Succeeded
+
+    ctx = setup_store(admin_database_url, app_database_url)
+    tenant_id, actor_id, account_id = ctx["tenant_id"], ctx["actor"], ctx["account_id"]
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    exec_now = (now_dt + timedelta(seconds=5)).isoformat()
+    due = (now_dt + timedelta(hours=2)).isoformat()
+    cap_t = (now_dt - timedelta(minutes=10)).isoformat()
+
+    connector = make_mock_connector(tenant_id, account_id, cap_t)
+    repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
+    with repo.short_tx(tenant_id) as conn:
+        record_publication_capability(conn, tenant_id=tenant_id, account_id=account_id, checked_at=cap_t)
+
+    # 1) Dual-channel: WEB reconcile returns PARTNER ref twice without mapping -> rejected, isolated, restart-safe
+    _, _svc1, w1, tasks1 = _create_approved_dual_channel_work(
+        app_database_url=app_database_url, tenant_id=tenant_id,
+        case_id=create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id),
+        actor_id=actor_id, connector=connector, now=now, due=due,
+    )
+    worker = ExecutionWorker(repo.as_execution_storage(), connector)
+    for t in tasks1.values():
+        assert worker.dispatch_task(tenant_id, t["id"], holder="w-pg-r1", now=exec_now, aggregate=False)["outcome"] == "PENDING"
+    web_ref = connector._backend[(tenant_id, tasks1["WEB"]["business_key"])].external_reference
+    partner_ref = connector._backend[(tenant_id, tasks1["PARTNER"]["business_key"])].external_reference
+    orig_reconcile = connector.reconcile
+
+    connector.reconcile = lambda *a, **kw: Succeeded(  # type: ignore[method-assign]
+        external_reference=partner_ref,
+        data={"observed_sales_state": "LIVE_VERIFIED", "channel": "WEB"},
+        evidence_refs=("pg-ev-bad",),
+        observed_at=a[3],
+        source_revision="1",
+    )
+    for delta in (60, 120):
+        rr = worker.reconcile_task(
+            tenant_id, tasks1["WEB"]["id"], holder="w-pg-r1", now=(now_dt + timedelta(seconds=delta)).isoformat()
+        )
+        assert rr["task"]["status"] == "VERIFYING"
+        assert rr["evidence"] is None
+    assert repo.list_evidence_for_work(tenant_id, w1["id"]) == []
+
+    # Verify DB rows: RECONCILE observations have NULL external_ref; incomplete events omit external_reference
+    with repo.short_tx(tenant_id) as conn:
+        obs_rows = conn.execute(
+            """
+            SELECT o.external_ref
+            FROM execution_attempt a
+            JOIN execution_attempt_observation o
+              ON o.tenant_id = a.tenant_id AND o.attempt_id = a.id
+            WHERE a.tenant_id = %s AND a.task_id = %s AND a.attempt_kind = 'RECONCILE'
+            """,
+            (tenant_id, tasks1["WEB"]["id"]),
+        ).fetchall()
+        assert len(obs_rows) == 2 and all(r[0] is None for r in obs_rows)
+        inc_events = work_repository.list_work_events(
+            conn, tenant_id=tenant_id, work_id=w1["id"], event_type="execution.verification_incomplete"
+        )
+        assert len(inc_events) == 2
+        for ev in inc_events:
+            assert "external_reference" not in ev["payload"]
+            assert ev["payload"]["rejected_external_ref"] == partner_ref
+
+        # Read-side defense: legacy polluted incomplete event & unverified RECONCILE/PENDING obs are ignored
+        poison_att_id = str(uuid.uuid4())
+        execution_repository.record_attempt(
+            conn, tenant_id=tenant_id, attempt_id=poison_att_id, task_id=tasks1["WEB"]["id"],
+            attempt_no=execution_repository.next_attempt_no(conn, tenant_id=tenant_id, task_id=tasks1["WEB"]["id"]),
+            attempt_kind="RECONCILE", fence_token=1, request_hash=tasks1["WEB"]["request_hash"],
+            started_at=(now_dt + timedelta(seconds=130)).isoformat(),
+        )
+        execution_repository.append_observation(
+            conn, tenant_id=tenant_id, attempt_id=poison_att_id, sequence=1,
+            observed_at=(now_dt + timedelta(seconds=131)).isoformat(),
+            transport_result="RESPONSE_RECEIVED", outcome="PENDING",
+            external_ref="legacy-poison-ref", evidence_ref=None,
+        )
+        work_repository.append_work_event(
+            conn, tenant_id=tenant_id, work_id=w1["id"],
+            event_type="execution.verification_incomplete", schema_version="1.0",
+            payload={"task_id": tasks1["WEB"]["id"], "external_reference": "legacy-poison-ref", "attempt_id": poison_att_id},
+            occurred_at=(now_dt + timedelta(seconds=132)).isoformat(),
+        )
+        trusted_refs = execution_repository.list_trusted_external_refs_for_work(conn, tenant_id=tenant_id, work_id=w1["id"])
+        assert trusted_refs[tasks1["WEB"]["id"]] == [web_ref]
+        rctx = engine.get_task_reconciliation_context(
+            conn, tenant_id=tenant_id, work_id=w1["id"], task_id=tasks1["WEB"]["id"]
+        )
+        assert rctx["external_reference"] == web_ref
+        assert partner_ref in rctx["other_task_external_refs"]
+
+    # Check workbench get_task_context across restart too
+    restarted_repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
+    assert restarted_repo.get_task_context(tenant_id, tasks1["WEB"]["id"])["external_reference"] == web_ref
+
+    # PARTNER completes normally -> Work not COMPLETED yet
+    connector.reconcile = orig_reconcile  # type: ignore[method-assign]
+    connector.advance_review(tenant_id, tasks1["PARTNER"]["business_key"], "LIVE_VERIFIED")
+    restarted_worker = ExecutionWorker(restarted_repo.as_execution_storage(), connector)
+    rp = restarted_worker.reconcile_task(
+        tenant_id, tasks1["PARTNER"]["id"], holder="w-pg-r2", now=(now_dt + timedelta(seconds=150)).isoformat()
+    )
+    assert rp["task"]["status"] == "DONE" and rp["work"]["status"] != "COMPLETED"
+
+    # Legal submission -> listing mapping on WEB completes Work with distinct evidence refs
+    connector.reconcile = lambda *a, **kw: Succeeded(  # type: ignore[method-assign]
+        external_reference=web_ref,
+        data={"observed_sales_state": "LIVE_VERIFIED", "channel": "WEB", "listing_id": "pg-web-mapped-1"},
+        evidence_refs=("pg-ev-web-ok",),
+        observed_at=a[3],
+        source_revision="1",
+    )
+    rw = restarted_worker.reconcile_task(
+        tenant_id, tasks1["WEB"]["id"], holder="w-pg-r2", now=(now_dt + timedelta(seconds=180)).isoformat()
+    )
+    assert rw["task"]["status"] == "DONE" and rw["work"]["status"] == "COMPLETED"
+    assert sorted(e["external_ref"] for e in restarted_repo.list_evidence_for_work(tenant_id, w1["id"])) == sorted(
+        [partner_ref, "pg-web-mapped-1"]
+    )
+
+    # 2) Single WEB: unrelated-999 twice then original ref completes
+    _, _svc2, w2, tasks2 = _create_approved_dual_channel_work(
+        app_database_url=app_database_url, tenant_id=tenant_id,
+        case_id=create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id),
+        actor_id=actor_id, connector=connector, now=now, due=due,
+    )
+    # Mark PARTNER optional/cancel? Use WEB + PARTNER: dispatch both, test WEB unrelated-999 x2 then original
+    connector.reconcile = orig_reconcile  # type: ignore[method-assign]
+    for t in tasks2.values():
+        assert worker.dispatch_task(tenant_id, t["id"], holder="w-pg-u", now=exec_now, aggregate=False)["outcome"] == "PENDING"
+    w2_web_ref = connector._backend[(tenant_id, tasks2["WEB"]["business_key"])].external_reference
+    connector.reconcile = lambda *a, **kw: Succeeded(  # type: ignore[method-assign]
+        external_reference="unrelated-999",
+        data={"observed_sales_state": "LIVE_VERIFIED", "channel": "WEB"},
+        evidence_refs=("pg-ev-u",),
+        observed_at=a[3],
+        source_revision="1",
+    )
+    for delta in (60, 120):
+        ru = worker.reconcile_task(
+            tenant_id, tasks2["WEB"]["id"], holder="w-pg-u", now=(now_dt + timedelta(seconds=delta)).isoformat()
+        )
+        assert ru["task"]["status"] == "VERIFYING" and ru["evidence"] is None
+    connector.reconcile = lambda *a, **kw: Succeeded(  # type: ignore[method-assign]
+        external_reference=w2_web_ref,
+        data={"observed_sales_state": "LIVE_VERIFIED", "channel": "WEB"},
+        evidence_refs=("pg-ev-w2-ok",),
+        observed_at=a[3],
+        source_revision="1",
+    )
+    assert worker.reconcile_task(
+        tenant_id, tasks2["WEB"]["id"], holder="w-pg-u", now=(now_dt + timedelta(seconds=150)).isoformat()
+    )["task"]["status"] == "DONE"
+    connector.reconcile = orig_reconcile  # type: ignore[method-assign]
+    connector.advance_review(tenant_id, tasks2["PARTNER"]["business_key"], "LIVE_VERIFIED")
+    r_w2 = worker.reconcile_task(
+        tenant_id, tasks2["PARTNER"]["id"], holder="w-pg-u", now=(now_dt + timedelta(seconds=180)).isoformat()
+    )
+    assert r_w2["work"]["status"] == "COMPLETED"
+
+    # 3) UNKNOWN recovery in PG: rejected cross-task Succeeded/Pending keep UNKNOWN; original ref recovers
+    _, _svc3, w3, tasks3 = _create_approved_dual_channel_work(
+        app_database_url=app_database_url, tenant_id=tenant_id,
+        case_id=create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id),
+        actor_id=actor_id, connector=connector, now=now, due=due,
+    )
+    r_unk = worker.dispatch_task(
+        tenant_id, tasks3["WEB"]["id"], holder="w-pg-unk", now=exec_now,
+        aggregate=False, simulate_response_lost=True,
+    )
+    assert r_unk["task"]["status"] == "UNKNOWN"
+    assert worker.dispatch_task(
+        tenant_id, tasks3["PARTNER"]["id"], holder="w-pg-unk", now=exec_now, aggregate=False
+    )["outcome"] == "PENDING"
+    w3_partner_ref = connector._backend[(tenant_id, tasks3["PARTNER"]["business_key"])].external_reference
+    w3_web_ref = connector._backend[(tenant_id, tasks3["WEB"]["business_key"])].external_reference
+
+    connector.reconcile = lambda *a, **kw: Succeeded(  # type: ignore[method-assign]
+        external_reference=w3_partner_ref,
+        data={"observed_sales_state": "LIVE_VERIFIED", "channel": "WEB"},
+        evidence_refs=("pg-ev-unk-bad",),
+        observed_at=a[3],
+        source_revision="1",
+    )
+    assert worker.reconcile_task(
+        tenant_id, tasks3["WEB"]["id"], holder="w-pg-unk", now=(now_dt + timedelta(seconds=60)).isoformat()
+    )["task"]["status"] == "UNKNOWN"
+
+    connector.reconcile = lambda *a, **kw: Pending(  # type: ignore[method-assign]
+        external_reference=w3_partner_ref,
+        reconciliation_token=a[2],
+        pending_reason="WAITING_CHANNEL_REVIEW",
+        evidence_refs=("pg-ev-unk-bad-p",),
+        observed_at=a[3],
+    )
+    assert worker.reconcile_task(
+        tenant_id, tasks3["WEB"]["id"], holder="w-pg-unk", now=(now_dt + timedelta(seconds=90)).isoformat()
+    )["task"]["status"] == "UNKNOWN"
+
+    connector.reconcile = orig_reconcile  # type: ignore[method-assign]
+    connector.advance_review(tenant_id, tasks3["WEB"]["business_key"], "LIVE_VERIFIED")
+    connector.advance_review(tenant_id, tasks3["PARTNER"]["business_key"], "LIVE_VERIFIED")
+    assert worker.reconcile_task(
+        tenant_id, tasks3["WEB"]["id"], holder="w-pg-unk", now=(now_dt + timedelta(seconds=120)).isoformat()
+    )["task"]["status"] == "DONE"
+    r_w3 = worker.reconcile_task(
+        tenant_id, tasks3["PARTNER"]["id"], holder="w-pg-unk", now=(now_dt + timedelta(seconds=150)).isoformat()
+    )
+    assert r_w3["work"]["status"] == "COMPLETED"
+    assert sorted(e["external_ref"] for e in repo.list_evidence_for_work(tenant_id, w3["id"])) == sorted(
+        [w3_web_ref, w3_partner_ref]
+    )

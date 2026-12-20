@@ -544,3 +544,48 @@ def test_inbound_source_and_correlation_for_non_succeeded_events():
     assert policy.verify_inbound_source_and_correlation(
         **common, source_account="acct-a", environment="SANDBOX", reconciliation_token="recon-web-1"
     ) == ()
+
+
+def test_overlapping_expected_and_other_task_external_ref_still_rejected():
+    """d0fac7a5 回歸：即使 expected_external_ref 與其他任務 ref 重疊，也不可將該 ref 從 other_refs 丟棄。"""
+    snap = {"channel": "WEB", "account": "acct-a", "resource_revision": 1}
+    pc = {"channel_live_with_evidence": True, "channel": "WEB"}
+    ver = policy.verify_completion_postcondition(
+        operation="publication.update",
+        postcondition=pc,
+        request_snapshot=snap,
+        source_account="acct-a",
+        environment="SANDBOX",
+        external_ref="shared-ref-1",
+        source_revision="1",
+        observed_payload={"observed_sales_state": "LIVE_VERIFIED", "channel": "WEB"},
+        expected_account_id="acct-a",
+        expected_environment="SANDBOX",
+        expected_external_ref="shared-ref-1",
+        other_task_external_refs=("shared-ref-1",),
+    )
+    assert not ver.valid
+    assert "EXTERNAL_REF_MISMATCH" in ver.reasons
+    assert "OPERATION_CORRELATION_MISMATCH" in ver.reasons
+
+    ev = {
+        "evidence_type": "CHANNEL_PUBLICATION_READBACK",
+        "source_account": "acct-a",
+        "environment": "SANDBOX",
+        "external_ref": "shared-ref-1",
+        "source_revision": "1",
+        "verified_at": "2026-12-17T01:05:00Z",
+        "payload_hash": "a" * 64,
+        "verifier_version": "v1",
+    }
+    task = {"operation": "publication.update", "postcondition": pc, "request_snapshot": snap}
+    ok, reasons = policy.verify_stored_completion_evidence(
+        task=task,
+        evidence=ev,
+        expected_account_id="acct-a",
+        expected_environment="SANDBOX",
+        expected_external_ref="shared-ref-1",
+        other_task_external_refs=("shared-ref-1",),
+    )
+    assert not ok
+    assert "EXTERNAL_REF_MISMATCH" in reasons

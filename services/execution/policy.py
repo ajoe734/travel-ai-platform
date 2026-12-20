@@ -280,7 +280,7 @@ def _verify_operation_correlation(
     exp_bkey = _strict_str(expected_business_key) if expected_business_key is not None else None
     other_refs = {
         r for r in (validate_external_id(x) for x in other_task_external_refs) if r is not None
-    } - ({exp_dispatch_ref} if exp_dispatch_ref is not None else set())
+    }
 
     ext_provided = external_ref is not None
     clean_ext = validate_external_id(external_ref) if ext_provided else None
@@ -757,7 +757,7 @@ def verify_stored_completion_evidence(
         exp_dispatch_ref = validate_external_id(expected_external_ref) if expected_external_ref is not None else None
         other_refs = {
             r for r in (validate_external_id(x) for x in other_task_external_refs) if r is not None
-        } - ({exp_dispatch_ref} if exp_dispatch_ref is not None else set())
+        }
         allowed_mapped = {
             r for r in (validate_external_id(x) for x in allowed_mapped_external_refs) if r is not None
         }
