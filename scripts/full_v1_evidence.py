@@ -40,10 +40,10 @@ MATRIX = ROOT / "docs/architecture/travel-ai-operating-heart/14-full-v1-acceptan
 INDEX = ROOT / "docs/verification/full-v1-traceability.json"
 EXTERNAL_OPERATIONS = ("read", "write", "verify", "transfer")
 STATUSES = ("passed", "failed", "skipped", "not_run", "external_pending")
-RESULT = re.compile(
-    r"^(?P<case>\S+?\.py::.+?) +(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)"
-    r"(?: +\(.*\))?(?: +\[ *\d+%\])? *$"
+PYTEST_RESULT = re.compile(
+    r"^(?P<case>.+\.py::.+)\s+(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s*$"
 )
+PYTEST_PROGRESS = re.compile(r"\s+\[\s*\d+%\]\s*$")
 PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RUN_GROUP = re.compile(r"^##\[group\]Run\s+", re.IGNORECASE)
@@ -214,6 +214,30 @@ def parse_evidence_json(raw):
                       parse_constant=reject_constant)
 
 
+def parse_pytest_result(line):
+    """讀取一行 pytest -v 結果，不把參數 ID 或略過原因內的結果詞當成結果。
+
+    pytest 將可包含空白與括號的參數 ID 原樣輸出；SKIPPED/XFAIL 的原因也可含
+    巢狀括號。因此先從行尾移除 pytest 的進度與原因註記，再只接受最後一個結果詞。
+    """
+    text = line.strip()
+    text = PYTEST_PROGRESS.sub("", text)
+    if text.endswith(")"):
+        depth = 0
+        for index in range(len(text) - 1, -1, -1):
+            char = text[index]
+            if char == ")":
+                depth += 1
+            elif char == "(":
+                depth -= 1
+                if depth == 0:
+                    if index and text[index - 1].isspace():
+                        text = text[:index].rstrip()
+                    break
+    match = PYTEST_RESULT.fullmatch(text)
+    return (match["case"], match["result"]) if match else None
+
+
 def read_receipt(path, sha, binding=None):
     if not path.is_file():
         raise ValueError("receipt_missing")
@@ -229,9 +253,10 @@ def read_receipt(path, sha, binding=None):
     data["raw_sha256"] = hashlib.sha256(raw).hexdigest()
     results = defaultdict(list)
     for line in data["log"].splitlines():
-        match = RESULT.fullmatch(line.strip())
-        if match:
-            results[match["case"]].append(match["result"])
+        outcome = parse_pytest_result(line)
+        if outcome:
+            case, result = outcome
+            results[case].append(result)
     return data, results, is_raw
 
 
