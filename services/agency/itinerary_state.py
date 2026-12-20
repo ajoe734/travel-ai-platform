@@ -93,9 +93,9 @@ def _utc(value: datetime) -> datetime:
 def _lines(quote: Quote) -> dict[str, Line]:
     lines = {line.item: line for line in quote.lines}
     if (
-        len(quote.lines) != 4
-        or len(lines) != 4
-        or {line.kind for line in quote.lines} != {"住宿", "接送", "體驗", "票券"}
+        not lines
+        or len(lines) != len(quote.lines)
+        or any(not line.kind.strip() for line in quote.lines)
         or type(quote.revision) is not int
         or quote.revision < 1
         or not quote.content_hash.strip()
@@ -104,7 +104,7 @@ def _lines(quote: Quote) -> dict[str, Line]:
             for v in (quote.scope.tenant_id, quote.scope.work_id, quote.scope.quote_id)
         )
     ):
-        raise ValueError("需同案四段完整報價")
+        raise ValueError("需同案完整報價")
     for line in lines.values():
         if (
             not line.item.strip()
@@ -223,7 +223,7 @@ def aggregate_itinerary(
     ):
         affected.update(downstream)
     confirmed = sum(s.effective_status == "CONFIRMED" for s in segments.values())
-    label = "全部確認" if confirmed == 4 else "部分確認" if confirmed else "未確認"
+    label = "全部確認" if confirmed == len(segments) else "部分確認" if confirmed else "未確認"
     return ItineraryState(
         segments,
         label,

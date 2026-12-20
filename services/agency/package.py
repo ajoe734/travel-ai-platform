@@ -1,0 +1,133 @@
+"""旅行社組合。只使用本次 QuoteCatalog 的指定來源，不建立商品或推算匯率。"""
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+from datetime import timedelta
+from zoneinfo import ZoneInfo
+
+from connectors.idempotency import request_hash
+from services.authorization.temporal import parse_timestamp
+from services.fulfillment.quote_availability import QuoteCatalog, Unavailable
+from services.agency.itinerary_state import Line, Observation, Quote, Scope, aggregate_itinerary
+from services.agency.hold_followup import next_wakeup, reconcile_work
+
+
+@dataclass(frozen=True)
+class Requirement:
+    product_id: str
+    seller: str
+    fulfiller: str
+    collector: str
+    notifier: str
+    owner: str
+    due_at: str
+    service_at: str
+    timezone: str
+    includes: str
+    excludes: str
+    cancellation: str
+    connection_impact: str
+    cancellation_impact: str
+    depends_on: tuple[str, ...] = ()
+
+
+def inquire(catalog: QuoteCatalog, tenant, requirement, party, now, deadline):
+    """單項詢價與替代比較共用。查不到正式結果就保留 Unavailable 原因。"""
+    info = asdict(requirement)
+    deps = info.pop("depends_on")
+    if not all(isinstance(v, str) and v.strip() for v in info.values()):
+        raise ValueError("分項資訊不完整")
+    parse_timestamp(requirement.due_at)
+    local = parse_timestamp(requirement.service_at).astimezone(ZoneInfo(requirement.timezone))
+    if local <= parse_timestamp(now):
+        raise ValueError("服務時間已過")
+    info["depends_on"] = sorted(set(deps))
+    info["service_at"] = local.isoformat()
+    offer = catalog.quote(tenant, requirement.product_id, party, now, deadline)
+    return {"detail": info, "offer": offer}
+
+
+def alternatives(catalog, tenant, candidates, party, now, deadline, kind):
+    """candidates 來自既有政策篩選後的供應方案。只讀，無自動替換。"""
+    for requirement in candidates:
+        try:
+            option = inquire(catalog, tenant, requirement, party, now, deadline)
+        except Unavailable:
+            continue
+        if option["offer"]["kind"] == kind:
+            yield option
+
+
+def compose(catalog, scope: Scope, case_id, requirements, party, now, deadline,
+            *, policy_ref, reason, previous=None):
+    if not requirements or not all(v.strip() for v in (case_id, policy_ref, reason)):
+        raise ValueError("缺少案件、行程、變更原因或成交政策")
+    binding = dict(asdict(scope), case_id=case_id)
+    if previous and (previous["binding"] != binding or previous["lines"].keys() != requirements.keys()):
+        raise ValueError("不同報價鏈")
+    lines = {}
+    totals = defaultdict(int)
+    scales = {}
+    for item, requirement in sorted(requirements.items()):
+        if not item.strip() or set(requirement.depends_on) - (requirements.keys() - {item}):
+            raise ValueError("無效銜接")
+        row = inquire(catalog, scope.tenant_id, requirement, party, now, deadline)
+        offer = row["offer"]
+        currency, scale = offer["currency"], offer["currency_scale_ref"]
+        if scales.setdefault(currency, scale) != scale:
+            raise ValueError("同幣別計量單位不一致")
+        if previous:
+            old = previous["lines"][item]["offer"]
+            if old["kind"] != offer["kind"] or (
+                old["currency"] == currency and old["currency_scale_ref"] != scale
+            ):
+                raise ValueError("不可跨類別或量尺比較")
+        totals[currency] += int(offer["total_amount_minor_units"])
+        lines[item] = row
+    expiry = min((r["offer"]["expires_at"] for r in lines.values()), key=parse_timestamp)
+    return dict(binding=binding, revision=previous["revision"] + 1 if previous else 1,
+                previous_hash=request_hash(previous) if previous else None,
+                lines=lines, totals_minor=dict(totals), policy_ref=policy_ref,
+                reason=reason, expires_at=expiry)
+
+
+def quotation(package):
+    binding = package["binding"]
+    scope = Scope(binding["tenant_id"], binding["work_id"], binding["quote_id"])
+    lines = frozenset(Line(item, row["offer"]["kind"], row["offer"]["currency"],
+                           int(row["offer"]["total_amount_minor_units"]), request_hash(row))
+                      for item, row in package["lines"].items())
+    return Quote(scope, package["revision"], request_hash(package), lines)
+
+
+def impacts(package, item):
+    """只有受事件波及的段，與整案原有待辦分開。"""
+    affected = {item}
+    while more := {k for k, line in package["lines"].items()
+                   if affected.intersection(line["detail"]["depends_on"])} - affected:
+        affected.update(more)
+    return {k: package["lines"][k]["detail"] for k in sorted(affected)}
+
+
+def detail(package, results, now, lead: timedelta, *, previous=None, consent_hash=None, existing=()):
+    current = quotation(package)
+    instant = parse_timestamp(now)
+    if package["previous_hash"] != (request_hash(previous) if previous else None):
+        raise ValueError("缺少正確前版")
+    rows = []
+    origins = {}
+    for item, line in package["lines"].items():
+        info, result = line["detail"], results[item]
+        origins[item] = result["operation"]
+        rows.append(Observation(
+            current.scope, item, result["revision"], result["status"], info["owner"],
+            parse_timestamp(info["due_at"]), info["connection_impact"], info["cancellation_impact"],
+            frozenset(info["depends_on"]), parse_timestamp(result["hold_until"])
+            if result.get("hold_until") else None, result.get("evidence_id"),
+            bool(result.get("contact"))))
+    valid = consent_hash == current.content_hash and instant < parse_timestamp(package["expires_at"])
+    state = aggregate_itinerary(rows, quote=current, now=instant, lead=lead,
+                                previous=quotation(previous) if previous else None,
+                                valid_consent=current if valid else None)
+    create, stale = reconcile_work(state, existing, case_id=package["binding"]["case_id"],
+                                   origins=origins, now=instant)
+    return state, next_wakeup(state, now=instant), create, stale
