@@ -32,18 +32,22 @@ def _authorization_task(ctx, work, task, row, now):
     tenant = ctx.tenant
     ref = work["authority_context"]["execution_authorization_id"]
     auth_id = engine._extract_scoped_ref_id(ref, tenant_id=tenant)
-    basis = ctx.conn.execute("""SELECT a.approval_refs, p.scope_manifest
+    basis = ctx.conn.execute("""SELECT a.approval_refs, p.scope_manifest, a.manifest_hash
         FROM execution_authorization a JOIN approval_record p ON p.tenant_id=a.tenant_id
         WHERE a.tenant_id=%s AND a.work_id=%s AND a.id=%s AND p.id=%s""",
         (tenant, work["id"], auth_id, row["approval_id"])).fetchone()
     if not basis:
         raise PublicationError("EXECUTION_AUTHORIZATION_INVALID")
-    refs, manifest = basis
+    refs, manifest, digest = basis
     if not refs:
         return task  # grant 仍用原執行快照
     if not any(engine._extract_scoped_ref_id(r, tenant_id=tenant) == row["approval_id"] for r in refs):
         raise PublicationError("EXECUTION_AUTHORIZATION_INVALID")
+    # 只接受完整批准清單或本渠道單項。其他子集無法由雜湊證明包含本項。
+    full_digest = payload_hash(sorted(manifest, key=lambda item: item["item_id"]))
     for item in manifest:
+        if digest not in (full_digest, payload_hash([item])):
+            continue
         if _scope_matches(item, tenant_id=tenant, service_id=row["service_id"], version=row["desired_version"],
                           now=now.isoformat(), channel=row["channel"], account=row["connector_account_id"]):
             return dict(task, request_snapshot=item, request_hash=payload_hash(item))

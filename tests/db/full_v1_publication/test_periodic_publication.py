@@ -13,6 +13,8 @@ from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from connectors.types import Failed, Pending, SideEffectDisposition, Succeeded, SupportLevel
 from db.repository import execution_repository as tasks, full_v1, publication_repository as repo
 from db.repository.outbox_inbox_repository import list_outbox_events
+from services.authorization.canonical_json import payload_hash
+from services.authorization.repository import PostgresAuthorizationRepository
 from services.insights import InsightService
 from services.publication.service import PublicationError, PublicationService
 from services.publication.schedule import control, follow_order_change, prepare, register, report_manual
@@ -70,7 +72,7 @@ CHECKS = ("check", "empty", "blank", "bad_time", "readonly_diff", "readonly_bad"
 
 @pytest.mark.parametrize("case", ["retry", "stop", "timeout", "revoked", "policy", *CHECKS,
     "owner", "owner_stale", "retry_guard", "live_denied", "live_pause", "live_stop",
-    "auth_ok", "auth_mismatch", "auth_expired", "auth_revoked", "manual", "relogin", "changed", "stale", "stop_before"])
+    "auth_ok", "auth_mismatch", "auth_hash", "auth_expired", "auth_revoked", "manual", "relogin", "changed", "stale", "stop_before"])
 def test_periodic_work(stores, case):
     session, store, other = stores
     tenant, work, account = store["store"], store["work"], store["account"]
@@ -119,10 +121,13 @@ def test_periodic_work(stores, case):
                 ref, _ = _approval(conn, tenant, work, service_id, 2, content, [("OTHER", account)])
             auth = str(uuid4())
             expiry = now + timedelta(minutes=-1 if case == "auth_expired" else 30)
-            conn.execute("""INSERT INTO execution_authorization
-                (tenant_id,id,work_id,root_business_key,capabilities,approval_refs,manifest_hash,expiry,issued_at)
-                VALUES (%s,%s,%s,'publish','["publication.update"]',%s,repeat('a',64),%s,%s)""",
-                (tenant, auth, work, Jsonb([dict(tenant_id=tenant, id=ref)]), expiry, now-timedelta(minutes=2)))
+            manifest = approval_repository.get_approval_record(conn, tenant_id=tenant, approval_id=ref)["scope_manifest"]
+            digest = payload_hash([dict(manifest[0], channel="OTHER")] if case == "auth_hash" else manifest)
+            PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=None).put_authorization(dict(
+                id=auth, work_id=dict(tenant_id=tenant, id=work), root_business_key="publish",
+                capabilities=["publication.update"], resource_refs=[manifest[0]["resource_ref"]],
+                approval_refs=[dict(tenant_id=tenant, id=ref)], manifest_hash=digest, policy_versions=[],
+                expiry=expiry, issued_at=now-timedelta(minutes=2)))
             conn.execute("UPDATE work SET authority_context=%s WHERE tenant_id=%s AND id=%s",
                 (Jsonb(dict(execution_authorization_id=dict(tenant_id=tenant, id=auth))), tenant, work))
         key = repo.get_publication(conn, tenant_id=tenant, publication_id=pid)["business_key"]
