@@ -183,7 +183,7 @@ marketing purpose 或 proposal；0010 的 schema 與 `insight_repository` 因而
 
 | Finding／驗收項 | 正式位置與修改邊界 | 命令與結果 | 未驗項與限制 |
 | --- | --- | --- | --- |
-| R3 單元 C / V1-AT-053 | `case_intake::{open_unverified_complaint,ingest_complaint_attachment}`；`test_case_intake.py::test_no_order_complaint_never_looks_up_an_order` | `/tmp/fv1channels-venv/bin/python -m pytest -q tests/full_v1/conversations --tb=short`：365 passed。最小測試核對 complaint INSERT 固定 NULL order 與 UNVERIFIED，附件固定 COMPLAINT_EVIDENCE。 | SQL/RLS 與 asset 實際寫入須由 hosted disposable PG 跑 0001/0010/0014；本機無 URL。 |
+| R3 單元 C / V1-AT-053 | `case_intake::{open_unverified_complaint,ingest_complaint_attachment}`；`test_case_intake.py::test_no_order_complaint_never_looks_up_an_order` | `/tmp/fv1channels-venv/bin/python -m pytest -q tests/full_v1/conversations --tb=short`：368 passed。最小測試核對 complaint INSERT 固定 NULL order 與 UNVERIFIED，附件固定 COMPLAINT_EVIDENCE。 | SQL/RLS 與 asset 實際寫入須由 hosted disposable PG 跑 0001/0010/0014；本機無 URL。 |
 | R3 單元 C / V1-AT-005、050 | `case_intake::{channel_answer,accept_model_intent}`；`test_case_intake.py::{test_channel_answer_only_uses_guest_terms,test_model_cannot_turn_source_or_intent_into_operation}` | 同上：只允許 `guest_terms` 進 source lookup；內部備註與退款／發布等模型 intent 均拒絕。 | 真實渠道 adapter、來源授權與 UI 發送不在本 VM 執行。 |
 
 ## 驗收紀錄
