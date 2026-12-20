@@ -14,6 +14,7 @@ import re
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 from connectors import fixtures
 from connectors.base import Connector
@@ -42,6 +43,20 @@ ROOT = Path(__file__).resolve().parents[1]
 # (ENG-01); connector business keys must stay compatible with the domain
 # layer's persisted business_key column.
 BUSINESS_OPERATION_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]*:[A-Za-z0-9_.:-]+$")
+
+
+class FailedRetryableTest(unittest.TestCase):
+    def test_rejects_non_boolean_retry_flags(self) -> None:
+        for flag in ("false", "true", 0, 1, None):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "retryable"):
+                Failed("DECLINED", "已拒絕", flag, SideEffectDisposition.NOT_APPLIED, ("proof",), fixtures.FIXED_NOW)
+
+    def test_preserves_boolean_retry_flags(self) -> None:
+        for flag in (True, False):
+            with self.subTest(flag=flag):
+                result = Failed("DECLINED", "已拒絕", flag, "NOT_APPLIED", (), fixtures.FIXED_NOW)
+                self.assertIs(result.retryable, flag)
+                self.assertEqual(result.side_effect_disposition, "NOT_APPLIED")
 
 
 class SuccessEvidenceTest(unittest.TestCase):
@@ -88,9 +103,10 @@ class PendingVersusUnknownTest(unittest.TestCase):
     def test_normal_submission_is_pending_lost_response_is_unknown(self) -> None:
         ota = OtaDelayedPublicationMock()
 
+        pending_key = "publication.update:offer-pending-01"
         pending = ota.submit_publication(
             fixtures.TENANT_ID,
-            "publication.update:offer-pending-01",
+            pending_key,
             fixtures.OTA_CHANNEL_ACCEPTING,
             fixtures.OTA_SERVICE_VERSION,
             fixtures.FIXED_NOW,
@@ -108,14 +124,23 @@ class PendingVersusUnknownTest(unittest.TestCase):
         self.assertIsInstance(unknown, Unknown)
         self.assertNotIsInstance(pending, Unknown)
         self.assertNotIsInstance(unknown, Pending)
-        self.assertTrue(hasattr(pending, "pending_reason"))
+        self.assertEqual(pending.status, "PENDING")
+        self.assertEqual(pending.pending_reason, "WAITING_CHANNEL_REVIEW")
         self.assertFalse(hasattr(unknown, "pending_reason"))
-        self.assertTrue(hasattr(unknown, "reason_code"))
+        self.assertEqual(unknown.status, "UNKNOWN")
+        self.assertEqual(unknown.reason_code, "RESPONSE_LOST")
         self.assertFalse(hasattr(pending, "reason_code"))
         # PENDING always carries an external_reference already; UNKNOWN's
         # caller-visible reference may be absent even though the backend
         # already created one (see the response-lost test below).
         self.assertIsNotNone(pending.external_reference)
+        self.assertEqual(pending.evidence_refs, (f"ota-mock:submission:{pending.external_reference}",))
+        token = _reconciliation_token(fixtures.TENANT_ID, pending_key)
+        self.assertEqual(pending.reconciliation_token, token)
+        with patch.object(ota._store, "record_dispatch", wraps=ota._store.record_dispatch) as dispatch:
+            waiting = ota.reconcile(fixtures.TENANT_ID, pending_key, token, fixtures.FIXED_NOW)
+        dispatch.assert_not_called()
+        self.assertEqual(waiting, pending)
 
 
 # ENG-04 acceptance: "查核回 SUCCEEDED 或 FAILED 均有收尾"
@@ -147,7 +172,8 @@ class ReconciliationClosureTest(unittest.TestCase):
         result = ota.reconcile(fixtures.TENANT_ID, business_key, token, fixtures.FIXED_NOW)
 
         self.assertIsInstance(result, Failed)
-        self.assertTrue(result.evidence_refs)
+        reference = ota._backend[(fixtures.TENANT_ID, business_key)].external_reference
+        self.assertEqual(result.evidence_refs, (f"ota-mock:review-evidence:{reference}",))
         self.assertEqual(result.side_effect_disposition, SideEffectDisposition.NOT_APPLIED)
         stored = ota._store.get(fixtures.TENANT_ID, "mock-ota-account", "sandbox", "publication.update", business_key)
         self.assertIsInstance(stored.result, Failed)
@@ -165,10 +191,14 @@ class ReconciliationClosureTest(unittest.TestCase):
         business_key = "publication.update:offer-never-submitted-01"
         token = _reconciliation_token(fixtures.TENANT_ID, business_key)
 
-        result = ota.reconcile(fixtures.TENANT_ID, business_key, token, fixtures.FIXED_NOW)
+        with patch.object(ota._store, "record_dispatch", wraps=ota._store.record_dispatch) as dispatch:
+            result = ota.reconcile(fixtures.TENANT_ID, business_key, token, fixtures.FIXED_NOW)
+        dispatch.assert_not_called()
 
         self.assertIsInstance(result, Unknown)
+        self.assertEqual(result.status, "UNKNOWN")
         self.assertEqual(result.reason_code, "NOT_FOUND_RETRY")
+        self.assertEqual(result.dispatch_evidence_ref, f"ota-mock:lookup-miss:{token}")
         self.assertEqual(result.reconciliation_token, token)
         self.assertEqual(len(ota._backend), 0)
 
@@ -256,13 +286,18 @@ class ResponseLostThenReconcileSameResourceTest(unittest.TestCase):
             simulate_response_lost=True,
         )
         self.assertIsInstance(lost, Unknown)
+        self.assertEqual(lost.reason_code, "RESPONSE_LOST")
         # The backend already has exactly one record even though the
         # caller only saw UNKNOWN.
         self.assertEqual(len(ota._backend), 1)
         created_reference = ota._backend[(fixtures.TENANT_ID, business_key)].external_reference
+        self.assertEqual(lost.reconciliation_token, _reconciliation_token(fixtures.TENANT_ID, business_key))
+        self.assertEqual(lost.dispatch_evidence_ref, f"ota-mock:dispatch-intent:{created_reference}")
 
         ota.advance_review(fixtures.TENANT_ID, business_key, "LIVE_VERIFIED")
-        reconciled = ota.reconcile(fixtures.TENANT_ID, business_key, lost.reconciliation_token, fixtures.FIXED_NOW)
+        with patch.object(ota._store, "record_dispatch", wraps=ota._store.record_dispatch) as dispatch:
+            reconciled = ota.reconcile(fixtures.TENANT_ID, business_key, lost.reconciliation_token, fixtures.FIXED_NOW)
+        dispatch.assert_not_called()
 
         self.assertIsInstance(reconciled, Succeeded)
         self.assertEqual(reconciled.external_reference, created_reference)

@@ -46,12 +46,18 @@ def reserve_refund(
     proposed refund_id is ignored on replay. Conflicts fail before touching
     payment. A fresh key must pass the guarded balance UPDATE below.
     """
+    # Use PostgreSQL's canonical uuid::text representation for lock key and
+    # replay identity checks so equivalent UUID spellings match consistently.
+    tenant_id, payment_id, remedy_action_id = conn.execute(
+        "SELECT %s::uuid::text, %s::uuid::text, %s::uuid::text",
+        (tenant_id, payment_id, remedy_action_id),
+    ).fetchone()
     # FOR UPDATE cannot lock an absent refund. Wait in a separate statement
     # so READ COMMITTED sees the winner's row (or its rollback) on lookup.
     # Use the unique key's scope even when the two payment IDs differ.
     conn.execute(
         """SELECT pg_advisory_xact_lock(
-               hashtextextended('refund:' || %s::uuid::text || ':' || %s::text, 0)
+               hashtextextended('refund:' || %s::text || ':' || %s::text, 0)
            )""",
         (tenant_id, business_key),
     )
@@ -69,11 +75,11 @@ def reserve_refund(
     if existing is not None:
         row = row_as_dict(_REFUND_COLUMNS, existing)
         if (
-            str(row["payment_id"]) != str(payment_id)
+            row["payment_id"] != payment_id
             or row["amount_minor_units"] != amount_minor_units
             or row["currency"] != currency
             or row["currency_scale_ref"] != currency_scale_ref
-            or str(row.get("remedy_action_id")) != str(remedy_action_id)
+            or row["remedy_action_id"] != remedy_action_id
         ):
             raise IdempotencyConflict(
                 f"business_key {business_key!r} already reserved against a different payment/amount/currency"
