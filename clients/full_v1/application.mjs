@@ -41,7 +41,11 @@ export function application(fetchSession, domains = {}) {
       } else requireAccess(context, 'MERCHANT_USER', 'workbench:read');
 
       const domain = domains[group];
-      if (domain) return domain.read(route);
+      if (domain) {
+        const result = await domain.read(route);
+        if (result.actions?.length) check(text(result.version), 'MISSING_VERSION');
+        return result;
+      }
       const canWrite = context.capabilities.includes('workbench:write');
       const page = new URLSearchParams(query);
       let data, actions = [];

@@ -291,3 +291,59 @@ test('其餘群組可讀寫並保留版本和必要欄位，不能靠來源文�
     assert.equal(actual.version, '1');
   }
 });
+
+test('同登入的並行請求回報失效，已開啟的新內容也須清除', async () => {
+  const ui = new Interaction();
+  const result = deferred();
+  await ui.connect(api({ conversation, source: { read: () => result.promise } }), 'staff');
+  const old = ui.open({ group: 'source', id: 's' });
+  await ui.open(route);
+  result.reject({ status: 401 });
+  await old;
+  assert.equal(ui.state.phase, 'EXPIRED');
+  assert.equal(ui.state.data, undefined);
+});
+
+test('失敗可重讀原草稿，無識別的不同案件不得共享草稿', async () => {
+  const ui = new Interaction();
+  await ui.connect(api({ conversation: { ...conversation, command: async () => {
+    throw { status: 409, code: 'OWNER_CHANGED' };
+  } } }), 'staff');
+  await ui.open(route);
+  ui.edit(ui.state.token, 'reply', { message: '待補件' });
+  await ui.submit(ui.state.token, 'reply');
+  assert.equal(ui.state.error.code, 'OWNER_CHANGED');
+  await ui.refresh();
+  assert.equal(ui.draft('reply').message, '待補件');
+  assert.throws(() => ui.open({ group: 'conversation' }));
+});
+
+test('工作與通知分開，接手、交回、停止及導入送往各自端點', async () => {
+  const ui = new Interaction();
+  const sent = [];
+  const client = application(async (path, options) => {
+    if (path === '/v1/context') return response(merchant);
+    if (path === '/v1/works/w/notifications') return response({ work_id: 'w', items: [{ status: 'FAILED' }] });
+    if (path.endsWith('/status')) return response({ work_id: 'w', status: 'WAITING_EXTERNAL', completion_record: null });
+    sent.push([path, JSON.parse(options.body)]);
+    return response({ accepted: true });
+  });
+  await ui.connect(client, 'staff');
+  await ui.open({ group: 'notifications', id: 'w' });
+  assert.equal(ui.state.data.items[0].status, 'FAILED');
+  await ui.open({ group: 'work', id: 'w' });
+  for (const [action, body] of [
+    ['take-over', { case_id: 'c', reason: '旅客要求' }],
+    ['return-to-ai', { case_id: 'c', ai_proposal: {} }],
+    ['stop', { reason: '停止後續' }],
+  ]) {
+    await ui.submit(ui.state.token, action, body);
+    assert.deepEqual(sent.at(-1), ['/v1/workbench/works/w/' + action, body]);
+    await ui.refresh();
+    assert.equal(ui.state.data.completion_record, null);
+  }
+  await ui.open({ group: 'onboarding' });
+  const body = { action: 'START', channel: 'OTA', expected_revision: 0, args: { services: ['hotel'], work: ['faq'] } };
+  await ui.submit(ui.state.token, 'onboard', body);
+  assert.deepEqual(sent.at(-1), ['/v1/onboarding/commands', body]);
+});

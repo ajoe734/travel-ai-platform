@@ -1,6 +1,11 @@
 import { check, groups, object, text, validate } from './forms.mjs';
 
 const copy = structuredClone;
+const sessionError = error => [401, 403].includes(error.status) ||
+  ['SESSION_INVALID', 'SCOPE_DENIED'].includes(error.code);
+const scoped = new Set(['conversation', 'voice', 'traveler', 'quote', 'package', 'aftercare',
+  'work', 'decision', 'plan', 'outcomes', 'knowledge', 'source', 'relationships',
+  'notifications', 'link', 'travelerWork']);
 const list = values => Array.isArray(values) && values.length && values.every(text);
 function decisionInfo(value) {
   check(text(value?.reason) && text(value.evidence_summary) && list(value.options?.map(o => o.option_id)) &&
@@ -82,7 +87,9 @@ export class Interaction {
   }
 
   open(route, focus) {
-    check(this.#session && Object.hasOwn(groups, route.group), 'INVALID_ROUTE');
+    check(this.#session && text(route.group) && Object.hasOwn(groups, route.group), 'INVALID_ROUTE');
+    if (scoped.has(route.group) || route.id !== undefined) check(text(route.id), 'id');
+    if (route.draftId !== undefined) check(text(route.draftId), 'draftId');
     if (focus) check(list([focus.entry, focus.trigger, focus.fallback]) &&
       new Set([focus.entry, focus.trigger, focus.fallback]).size === 3, 'focus');
     if (this.#state.route) this.#history.push(copy({ route: this.#state.route, focus }));
@@ -127,7 +134,9 @@ export class Interaction {
         this.#state.pending = pending;
       }
     } catch (error) {
-      if (token === this.#serial) this.#fail(error);
+      if (token === this.#serial || (context === this.#session?.context && sessionError(error))) {
+        this.#fail(error);
+      }
     }
   }
 
@@ -179,6 +188,7 @@ export class Interaction {
       if (previous) this.#pending.set(resource, previous);
       else this.#pending.delete(resource);
       if (current !== this.#serial) return;
+      ++this.#serial;
       if (action === 'request-decision') {
         const { decision: d, approval_nonce_id: nonce } = receipt;
         check(text(nonce) && text(d?.id) && d.tenant_id === context.tenant_id &&
@@ -198,7 +208,7 @@ export class Interaction {
       if (previous) this.#pending.set(resource, previous);
       else if (unknown) this.#pending.set(resource, { ...pending, unknown: true });
       else this.#pending.delete(resource);
-      if (current !== this.#serial) return;
+      if (current !== this.#serial && !(context === this.#session?.context && sessionError(error))) return;
       this.#fail(error);
       if (unknown && this.#session) Object.assign(this.#state, { phase: 'CHECK_ORIGINAL', pending });
     }
