@@ -49,7 +49,10 @@ def rate_for(terms, kind):
     rate = rule.get("minor_units")
     if type(rate) is not int or not 0 <= rate < 2**63:
         raise ValueError("費率必須是非負最小單位整數")
-    return unit, rate
+    included = rule.get("included", 0)
+    if type(included) is not int or included < 0:
+        raise ValueError("契約包含量無效")
+    return unit, rate, included
 
 
 def _work(conn, store, identity):
@@ -104,13 +107,15 @@ def charge_result(conn, *, contract_id: str, kind: str, source_id: str):
         raise ValueError("不支援的計費事件")
     at, proof = reader(conn, store, identity)
     version, terms, fingerprint, currency, scale = contract_at(conn, store, contract_id, at)
-    unit, rate = rate_for(terms, kind)
+    unit, rate, included = rate_for(terms, kind)
     key = f"result:{kind}:{identity}"
-    evidence = dict(proof, source_id=identity, terms_hash=fingerprint, rate_minor_units=rate)
+    position = repo.usage_position(conn, tenant_id=store, version_id=version, kind=kind, key=key)
+    evidence = dict(proof, source_id=identity, terms_hash=fingerprint, rate_minor_units=rate,
+                    position=position, included=included)
     return repo.record_business_fee(
         conn, tenant_id=store, fee_id=str(uuid4()), contract_version_id=version, business_key=key,
         request_hash=digest([key, version, at.astimezone(timezone.utc).isoformat(), evidence]),
-        usage_kind=kind, usage_quantity=1, unit=unit, amount_minor_units=rate,
+        usage_kind=kind, usage_quantity=1, unit=unit, amount_minor_units=rate if position > included else 0,
         currency=currency, currency_scale_ref=scale, occurred_at=at.isoformat(), evidence=evidence,
     )
 

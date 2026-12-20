@@ -21,7 +21,7 @@ SCALE = "iso4217-minor-unit-2"
 def contract(conn, store, version=1):
     terms = {
         "rates": {"WORK_COMPLETED": {"unit": "work", "minor_units": version * 10},
-                  "NOTIFICATION_DELIVERED": {"unit": "notification", "minor_units": 3}},
+                  "NOTIFICATION_DELIVERED": {"unit": "notification", "minor_units": 3, "included": 1}},
         "settlement_bps": {"CHANNEL_CUSTOMER": {"PLATFORM_REVENUE": 1200, "CHANNEL_COMMISSION": 700}},
     }
     return repo.create_contract_version(
@@ -83,7 +83,11 @@ def test_delivery_requires_confirmed_receipt(conn, tenant_a, tenant_b, case_fact
     _receipt(conn, tenant_a, notification, attempt, "DELIVERED")
     with tenant_transaction(conn, tenant_a):
         first = charge_result(conn, **args)
-        assert first["amount_minor_units"] == 3
+        assert first["amount_minor_units"] == 0
+    second, (other,) = _notification(conn, tenant_a, work)
+    _receipt(conn, tenant_a, second, other, "DELIVERED")
+    with tenant_transaction(conn, tenant_a):
+        assert charge_result(conn, **dict(args, source_id=second))["amount_minor_units"] == 3
     _receipt(conn, tenant_a, notification, attempt, "DELIVERED")
     with tenant_transaction(conn, tenant_a):
         assert charge_result(conn, **args) == first

@@ -38,7 +38,7 @@ def test_audit_rate_quantity_period_and_case_denominator():
     source = str(uuid4())
     key = f"result:{KIND}:{source}"
     at = "2026-12-01T00:00:00+00:00"
-    proof = dict(terms_hash=digest(TERMS), rate_minor_units=27, source_id=source)
+    proof = dict(position=1, included=0, terms_hash=digest(TERMS), rate_minor_units=27, source_id=source)
     row = dict(id="a", contract_version_id="v", version=1, terms=TERMS, terms_hash=digest(TERMS),
                evidence=proof, business_key=key, usage_quantity=1, usage_kind=KIND,
                occurred_at=at, effective_at=at, replaced_at=None, currency="TWD",

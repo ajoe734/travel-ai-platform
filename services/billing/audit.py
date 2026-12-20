@@ -21,15 +21,18 @@ def audit_usage(rows):
         quantity = row["usage_quantity"]
         start, at = _utc(row["effective_at"]), _utc(row["occurred_at"])
         end = row["replaced_at"]
-        source = rate = expected = None
+        source = rate = expected = included = position = None
         issues = []
         try:
             ends = [_utc(v) for v in (end, terms.get("expires_at")) if v is not None]
             end = min(ends, default=None)
             if at < start or (end and at >= end):
                 issues.append("OUTSIDE_CONTRACT")
-            unit, rate = rate_for(terms, kind)
-            expected = rate * quantity
+            unit, rate, included = rate_for(terms, kind)
+            position = proof["position"]
+            if type(position) is not int or position < 1 or proof["included"] != included:
+                raise ValueError("無法核對契約包含量")
+            expected = rate * quantity if position > included else 0
             if row["unit"] != unit or row["contract_scale"] != row["currency_scale_ref"]:
                 issues.append("UNIT_OR_SCALE")
             if expected != row["amount_minor_units"]:
@@ -48,6 +51,8 @@ def audit_usage(rows):
             **{k: row[k] for k in ("id", "contract_version_id", "version", "currency",
                                    "currency_scale_ref", "usage_kind", "unit", "amount_minor_units")},
             "occurred_at": at, "effective_at": start, "expires_at": end, "source_id": source,
+            "included": None if included is None else str(included),
+            "position": str(position) if type(position) is int else None,
             "usage_quantity": str(quantity), "rate_minor_units": None if rate is None else str(rate),
             "expected_minor_units": None if expected is None else str(expected), "issues": issues,
         })

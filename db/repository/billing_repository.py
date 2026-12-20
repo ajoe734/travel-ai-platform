@@ -542,3 +542,16 @@ def read_billing_snapshot(ctx, *, before):
 def read_reconciliation_rows(ctx, *, before):
     settlements, costs, _ = read_billing_snapshot(ctx, before=before)
     return settlements, costs
+
+
+def usage_position(conn, *, tenant_id, version_id, kind, key):
+    """契約內按入帳順序消耗包含量，重播維持原順位。呼叫端須在同一交易寫費用。"""
+    _lock_keys(conn, f"{tenant_id}:usage:{version_id}:{kind}")
+    total, previous = conn.execute(
+        """SELECT COALESCE(sum(usage_quantity),0),
+                  max(evidence->>'position') FILTER (WHERE business_key=%s)
+           FROM business_fee_charge
+           WHERE tenant_id=%s AND contract_version_id=%s AND usage_kind=%s""",
+        (key, tenant_id, version_id, kind)
+    ).fetchone()
+    return int(previous) if previous is not None else int(total) + 1
