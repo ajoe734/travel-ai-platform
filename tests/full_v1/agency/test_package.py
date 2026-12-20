@@ -166,3 +166,31 @@ def test_partial_inquiry_keeps_other_offers_without_issuing_incomplete_quote():
     assert board["room"]["line"]["offer"]["total_amount_minor_units"] == "10400"
     with pytest.raises(ValueError, match="SOLD_OUT"):
         quote(params)
+
+
+@pytest.mark.parametrize("status", ["DECLINED", "EXPIRED"])
+def test_close_unsuccessful_inquiry_without_travel_change(status):
+    package = quote(inputs())
+    rows = {"ride": dict(status=status, revision=2, operation="ride", evidence_id="original")}
+    event = dict(item="ride", revision=2, operation="ride", quote_hash=request_hash(package),
+                 evidence_id="closure", kind="CANCELLED")
+    for invalid in ({"kind": "CONFIRMED"}, {"kind": "HELD", "hold_until": END}, {"evidence_id": ""}):
+        with pytest.raises(ValueError):
+            apply_result(package, rows, event | invalid)
+    closed = apply_result(package, rows, event)
+    assert closed["status"] == "CANCELLED" and closed["revision"] == 3
+    assert closed["evidence_id"] == "closure" and "change_evidence" not in closed
+    with pytest.raises(ValueError):
+        apply_result(package, {"ride": closed}, event | {"revision": 3})
+
+
+def test_verified_expiry_does_not_restore_consent():
+    package = quote(inputs())
+    rows = {k: dict(status="CONFIRMED", revision=1, evidence_id=k, operation=k) for k in package["lines"]}
+    rows["ride"] = dict(status="HELD", revision=2, operation="ride", hold_until=NOW, evidence_id="hold")
+    consent = request_hash(package)
+    assert detail(package, rows, NOW, LEAD, consent_hash=consent)[0].required_consent
+    rows["ride"] = apply_result(package, rows, dict(
+        item="ride", revision=2, operation="ride", quote_hash=consent, evidence_id="expiry", kind="EXPIRED"))
+    assert rows["ride"]["hold_until"] is None
+    assert detail(package, rows, NOW, LEAD, consent_hash=consent)[0].required_consent

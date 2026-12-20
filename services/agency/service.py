@@ -113,6 +113,11 @@ def _issue(conn, work, previous, results, now, catalog, requirements, party, dea
     return package, decision
 
 
+def _travel_change(kind, status):
+    # 拒絕或到期後的核實結清只解除舊詢價責任。
+    return kind in CHANGES and not (kind == "CANCELLED" and status in {"DECLINED", "EXPIRED"})
+
+
 def apply_result(package, results, event):
     """只接受已驗證的事實。重播去重、證據與儲存在交易邊界處理。"""
     item, kind = event["item"], event["kind"]
@@ -128,7 +133,9 @@ def apply_result(package, results, event):
         parse_timestamp(event["hold_until"])
     status = result["status"]
     if kind in SUPPLY or kind == "WEATHER_CANCELLED":
-        if status in {"CANCELLED", "DECLINED", "EXPIRED"} or (
+        if status == "CANCELLED" or (
+            status in {"DECLINED", "EXPIRED"} and kind != "CANCELLED"
+        ) or (
             status == "CONFIRMED" and kind not in {"CANCELLED", "WEATHER_CANCELLED"}
         ) or (status == "UNKNOWN" and (not (event.get("lookup_ref") or "").strip() or kind == "PENDING")):
             raise ValueError("不可覆寫已知結果或跳過查核")
@@ -146,7 +153,7 @@ def apply_result(package, results, event):
         if kind in {"FULFILLED", "PROMISED"} and status != "CONFIRMED":
             raise ValueError("供應未確認")
         result["contact" if kind == "CONTACT_SENT" else kind] = event["evidence_id"]
-    if kind in CHANGES:
+    if _travel_change(kind, status):
         result["change_evidence"] = event["evidence_id"]
     return result
 
@@ -160,7 +167,8 @@ def _observe(conn, work, package, results, event, now, consent):
         for line in package["lines"].values():
             _source(conn, line["offer"]["price_source"])
             _source(conn, line["offer"]["inventory_source"])
-    if kind in CHANGES and not event["channel"].strip():
+    travel_change = _travel_change(kind, results[item]["status"])
+    if travel_change and not event.get("channel", "").strip():
         raise ValueError("缺少異動通知渠道")
     evidence_type = "SUPPLY_" + result["status"] if kind in SUPPLY | {"WEATHER_CANCELLED"} else kind
     ref = package["lines"][item]["offer"]["inventory_source"]["external_ref"]
@@ -177,7 +185,7 @@ def _observe(conn, work, package, results, event, now, consent):
     if result["revision"] != results[item]["revision"]:
         _supply(conn, package, item, result)
     payload = dict(event=event, result=result)
-    if kind in CHANGES:
+    if travel_change:
         payload["impacts"] = impacts(package, item)
         payload["affected_results"] = {key: results[key] for key in payload["impacts"]}
         key = "agency.change:" + request_hash([work["tenant_id"], work["id"], event["event_id"]])

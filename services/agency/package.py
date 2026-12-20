@@ -154,7 +154,7 @@ def detail(package, results, now, lead: timedelta, *, previous=None, consent_has
             frozenset(info["depends_on"]), parse_timestamp(result["hold_until"])
             if result.get("hold_until") else None, result.get("evidence_id"),
             result.get("contact_at_hold", bool(result.get("contact")))))
-    expired_hold = any(row.hold_until and row.hold_until <= instant for row in rows)
+    expired_hold = any(row.status == "EXPIRED" or (row.hold_until and row.hold_until <= instant) for row in rows)
     valid = not expired_hold and consent_hash == current.content_hash and instant < parse_timestamp(package["expires_at"])
     state = aggregate_itinerary(rows, quote=current, now=instant, lead=lead,
                                 previous=quotation(previous) if previous else None,
