@@ -53,6 +53,16 @@ export function application(fetchSession, domains = {}) {
         case 'decision':
         case 'traveler': {
           const customer = group === 'traveler';
+          if (customer && query.purpose === 'refund') {
+            requireAccess(context, 'TRAVELER', 'traveler:refund:confirm');
+            const { nonce, ...binding } = await request('refunds/' + segment(id) + '/challenge', {});
+            check(binding.id === id && text(nonce) && text(binding.payload_hash) && text(binding.order_id) &&
+              Number.isSafeInteger(binding.revision) && Number.isSafeInteger(binding.amount) && binding.amount > 0 &&
+              text(binding.currency) && Number.isFinite(Date.parse(binding.expires_at)), 'INVALID_PREVIEW');
+            return { data: { ...binding, quote: id, purpose: '原付款途徑全額退款' }, actions: ['accept'],
+              version: binding.payload_hash, confirmation: { nonce, id, revision: binding.revision,
+                payload_hash: binding.payload_hash } };
+          }
           requireAccess(context, customer ? 'TRAVELER' : 'MERCHANT_USER',
             customer ? 'traveler:booking:confirm' : 'workbench:write');
           const challenge = await request('bookings/' + segment(id) + '/challenge', {});
@@ -92,7 +102,7 @@ export function application(fetchSession, domains = {}) {
           if (canWrite && ['voice', 'conversation'].includes(group)) actions = ['take-over', 'return-to-ai'];
           if (canWrite && data.synthetic_intake) {
             if (group === 'conversation') actions.push('text');
-            if (group === 'aftercare') actions.push('complain');
+            if (group === 'aftercare') actions.push('complain', 'refund');
             if (group === 'voice') actions.push(data.voice.at(-1)?.status === 'ACTIVE' ? 'end' : 'call');
           }
           return { data, actions, version: String(data.revision), view_state: data.view_state };
@@ -143,6 +153,14 @@ export function application(fetchSession, domains = {}) {
       if ((route.group === 'traveler' && action === 'accept') ||
           (route.group === 'decision' && action === 'choose')) {
         const customer = action === 'accept';
+        if (customer && route.query?.purpose === 'refund') {
+          requireAccess(context, 'TRAVELER', 'traveler:refund:confirm');
+          check(text(approval?.nonce) && approval.payload_hash === command.version && approval.id === route.id,
+            'STALE_PREVIEW');
+          const { nonce, ...binding } = approval;
+          return request('refunds/' + segment(route.id) + '/confirm',
+            { ...binding, option: 'accept' }, { ...headers, 'X-Approval-Nonce': nonce });
+        }
         requireAccess(context, customer ? 'TRAVELER' : 'MERCHANT_USER',
           customer ? 'traveler:booking:confirm' : 'workbench:write');
         check(text(approval?.nonce) && approval.payload_hash === command.version, 'STALE_QUOTE');
@@ -151,7 +169,7 @@ export function application(fetchSession, domains = {}) {
           { ...binding, option: customer ? 'accept' : body.option_id }, { ...headers, 'X-Approval-Nonce': nonce });
       }
       if (['quote', 'voice', 'conversation', 'aftercare'].includes(route.group) &&
-          ['inquire', 'book', 'text', 'call', 'end', 'complain'].includes(action)) {
+          ['inquire', 'book', 'text', 'call', 'end', 'complain', 'refund'].includes(action)) {
         return request('journeys/' + segment(route.id) + '/' + action, body, headers);
       }
       if (action === 'onboard') return request('onboarding/commands', body, headers);

@@ -8,7 +8,7 @@ export const groups = {
   traveler: { ask: 'message', correct: 'message', attach: 'reference purpose', accept: 'quote', human: '', resume: 'reference' },
   quote: { book: 'requirements', inquire: 'requirements', consent: 'quote', revise: 'requirements', verify: 'operation' },
   package: { compare: 'item', select: 'item alternative', consent: 'quote', followUp: 'item', verify: 'operation' },
-  aftercare: { change: 'request', cancel: 'reason', complain: 'message', remedy: 'proposal', redeliver: 'delivery', verify: 'operation', close: 'reason' },
+  aftercare: { refund: 'order_id payment_id', change: 'request', cancel: 'reason', complain: 'message', remedy: 'proposal', redeliver: 'delivery', verify: 'operation', close: 'reason' },
   works: { schedule: 'rule', pause: 'schedule', resume: 'schedule', stopSchedule: 'schedule' },
   work: { verify: 'operation', report: 'result', input: '', 'request-decision': 'expires_at', stop: 'reason', 'take-over': 'case_id reason', 'return-to-ai': 'case_id', submit: 'selected_option_id' },
   decision: { choose: 'option_id', clarify: 'message', alternative: 'message' },

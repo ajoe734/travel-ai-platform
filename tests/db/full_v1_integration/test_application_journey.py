@@ -1,6 +1,7 @@
 """使用隔離 migration、正式 WSGI、兩個 app_role 據點及重啟後的 worker。"""
 from io import BytesIO
 import json
+import subprocess
 
 import psycopg
 from psycopg.conninfo import make_conninfo
@@ -39,6 +40,18 @@ def test_application_journey(sandbox):
     for path in ("onboarding", "metrics", "support", "works"):
         status, data = _call(application, "/v1/" + path, "dev-merchant")
         assert status == 200, data
+    with subprocess.Popen(["node", "tests/full_v1/integration/session.mjs", work["work"]],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as controller:
+        try:
+            for line in controller.stdout:
+                request = json.loads(line)
+                headers = {"HTTP_" + k.upper().replace("-", "_"): v for k, v in request.get("headers", {}).items()}
+                status, result = _call(application, request["path"], "dev-merchant", method=request["method"],
+                                       body=json.loads(request.get("body", "null")), headers=headers)
+                print(json.dumps(dict(status=status, result=result)), file=controller.stdin, flush=True)
+            assert controller.wait(timeout=10) == 0
+        finally:
+            controller.stdin.close()
     initial = call("trace")
     with db.connect(url) as conn, full_v1.store_transaction(conn, tenant_id=work["store"], actor_id=ACTOR):
         rows = conn.execute("SELECT id::text,status FROM supply_item WHERE tenant_id=%s AND work_id=%s",
