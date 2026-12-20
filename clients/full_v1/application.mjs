@@ -66,6 +66,11 @@ export function application(fetchSession, domains = {}) {
           }
           if (canWrite && data.synthetic_intake && group === 'quote') actions = ['inquire', 'book'];
           if (canWrite && ['voice', 'conversation'].includes(group)) actions = ['take-over', 'return-to-ai'];
+          if (canWrite && data.synthetic_intake) {
+            if (group === 'conversation') actions.push('text');
+            if (group === 'aftercare') actions.push('complain');
+            if (group === 'voice') actions.push(data.voice.at(-1)?.status === 'ACTIVE' ? 'end' : 'call');
+          }
           return { data, actions, version: String(data.revision), view_state: data.view_state };
         case 'partner': data = await request('partner/workbench/query', query); break;
         case 'travelerWork': data = await request('traveler/works/' + segment(id)); break;
@@ -106,7 +111,8 @@ export function application(fetchSession, domains = {}) {
       if (route.group !== 'traveler') requireAccess(context, 'MERCHANT_USER', 'workbench:write');
       if (domain) return domain.command(route, command);
       const headers = { 'Idempotency-Key': key };
-      if (route.group === 'quote' && ['inquire', 'book'].includes(action)) {
+      if (['quote', 'voice', 'conversation', 'aftercare'].includes(route.group) &&
+          ['inquire', 'book', 'text', 'call', 'end', 'complain'].includes(action)) {
         return request('journeys/' + segment(route.id) + '/' + action, body, headers);
       }
       if (action === 'onboard') return request('onboarding/commands', body, headers);

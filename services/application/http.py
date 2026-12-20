@@ -257,6 +257,7 @@ class Application:
             return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind, "capabilities": sorted(context.capabilities)}
         if len(parts) == 4 and parts[:2] == ("v1", "journeys") and (method, parts[3]) in {
             ("GET", "trace"), ("POST", "inquire"), ("POST", "book"),
+            ("POST", "text"), ("POST", "call"), ("POST", "end"), ("POST", "complain"),
         }:
             self._require(context, "workbench:read", subject=_MERCHANT)
             if method == "POST":

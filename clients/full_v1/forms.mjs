@@ -3,8 +3,8 @@ export const groups = {
   workspace: {}, // UI-01 connect / logout
   onboarding: { onboard: 'action channel', importSource: 'source', retry: 'source' },
   home: { propose: 'case_id due_at merchant_text' },
-  conversation: { 'take-over': 'case_id reason', 'return-to-ai': 'case_id', reply: 'message', note: 'message', link: 'identity evidence', unlink: 'reason', transfer: 'recipient' },
-  voice: { 'take-over': 'case_id reason', 'return-to-ai': 'case_id', end: '', interrupt: 'correction', transfer: 'recipient', resume: 'reference', callback: 'contact', verify: 'operation', text: 'message' },
+  conversation: { text: 'message', 'take-over': 'case_id reason', 'return-to-ai': 'case_id', reply: 'message', note: 'message', link: 'identity evidence', unlink: 'reason', transfer: 'recipient' },
+  voice: { call: '', 'take-over': 'case_id reason', 'return-to-ai': 'case_id', end: '', interrupt: 'correction', transfer: 'recipient', resume: 'reference', callback: 'contact', verify: 'operation', text: 'message' },
   traveler: { ask: 'message', correct: 'message', attach: 'reference purpose', accept: 'quote', human: '', resume: 'reference' },
   quote: { book: 'requirements', inquire: 'requirements', consent: 'quote', revise: 'requirements', verify: 'operation' },
   package: { compare: 'item', select: 'item alternative', consent: 'quote', followUp: 'item', verify: 'operation' },

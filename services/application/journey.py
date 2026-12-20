@@ -6,6 +6,7 @@ from connectors.idempotency import request_hash
 from services.fulfillment.service import FulfillmentService
 from services.fulfillment.quote_availability import Unavailable
 from services.workbench.errors import WorkNotFoundError
+from . import channels
 from .http import InvalidApplicationRequest
 from .offers import KINDS, inquire, offers
 
@@ -55,6 +56,13 @@ def trace(conn, tenant, work_id):
                             WHERE o.tenant_id=%(tenant)s AND o.case_id=%(case)s ORDER BY s.id"""),
         costs=rows("""SELECT id,order_id,cost_kind,outcome,cost_status FROM operational_cost_record
                       WHERE tenant_id=%(tenant)s AND case_id=%(case)s ORDER BY id"""),
+        complaints=rows("""SELECT id,order_id,status,verification_state FROM complaint
+                           WHERE tenant_id=%(tenant)s AND case_id=%(case)s ORDER BY id"""),
+        fees=rows("""SELECT id,usage_kind,amount_minor_units,currency,evidence->>'source_id' AS source_id
+                     FROM business_fee_charge WHERE tenant_id=%(tenant)s AND
+                     (business_key='result:WORK_COMPLETED:'||%(work)s::text OR business_key IN
+                     (SELECT 'result:NOTIFICATION_DELIVERED:'||id::text FROM notification_condition
+                      WHERE tenant_id=%(tenant)s AND work_id=%(work)s)) ORDER BY id"""),
         improvements=rows("""SELECT id,work_id,status FROM change_proposal WHERE tenant_id=%(tenant)s
                              AND case_id=%(case)s ORDER BY id"""),
         publications=rows("""SELECT p.id,p.channel,p.status,p.observed_version,p.desired_version
@@ -90,11 +98,12 @@ class Journey:
                 return dict(trace(conn, tenant, work_id), synthetic_intake=work_id == self.store["work"])
             if work_id != self.store["work"]:
                 raise WorkNotFoundError("非合成行程")
-            if set(body) != {"requirements", "party_size"} or body["requirements"] not in (*KINDS, "agency"):
-                raise InvalidApplicationRequest("需要指定方案及人數")
-            kind, party = body["requirements"], body["party_size"]
-            if type(party) is not int or not 1 <= party <= 100:
-                raise InvalidApplicationRequest("人數必須為 1 至 100")
+            if action in ("book", "inquire"):
+                if set(body) != {"requirements", "party_size"} or body["requirements"] not in (*KINDS, "agency"):
+                    raise InvalidApplicationRequest("需要指定方案及人數")
+                kind, party = body["requirements"], body["party_size"]
+                if type(party) is not int or not 1 <= party <= 100:
+                    raise InvalidApplicationRequest("人數必須為 1 至 100")
             row = conn.execute("""SELECT c.id,c.owner_revision,clock_timestamp() FROM work w
                                   JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
                                   WHERE w.tenant_id=%s AND w.id=%s AND c.id=%s AND c.status='OPEN'
@@ -105,10 +114,10 @@ class Journey:
             case, revision, now = row
             if action == "inquire":
                 return inquire(self.store, now, self.currency, kind, party)
-            if action != "book" or kind == "agency" or not key.strip() or len(key) > 128:
-                raise InvalidApplicationRequest("單項接單需要 Idempotency-Key")
-            binding = (tenant, actor, "dev.booking.accept", key)
-            digest = request_hash(dict(work_id=work_id, **body))
+            if not key.strip() or len(key) > 128:
+                raise InvalidApplicationRequest("寫入需要 Idempotency-Key")
+            binding = (tenant, actor, "dev.journey." + action, key)
+            digest = request_hash(dict(work_id=work_id, body=body))
             prior = conn.execute("""SELECT request_hash,response_snapshot FROM idempotency_key_record
                                     WHERE tenant_id=%s AND actor_id=%s AND operation=%s AND idempotency_key=%s""",
                                  binding).fetchone()
@@ -116,17 +125,21 @@ class Journey:
                 if prior[0] != digest:
                     raise InvalidApplicationRequest("同一請求識別內容不一致")
                 return prior[1]
-            catalog, _, expiry = offers(self.store, now, self.currency)
-            try:
-                result = FulfillmentService(None, catalog=catalog).accept_order(
-                    conn, tenant_id=tenant, case_id=str(case), product_id=kind, party_size=party,
-                    principal=dict(self.customer), decision_expires_at=expiry, now=now.isoformat(),
-                    expected_owner_revision=revision)
-            except Unavailable as exc:
-                raise InvalidApplicationRequest(str(exc)) from exc
-            receipt = dict(work_id=str(result["work"]["id"]), status=result["work"]["status"],
-                           order_id=str(result["order"]["id"]), decision_id=result["decision_id"],
-                           quote_id=str(result["quote"]["id"]))
+            receipt = channels.apply(conn, self.store, context, action, body, key, now)
+            if action == "book":
+                if kind == "agency":
+                    raise InvalidApplicationRequest("組合請走旅行社詢價")
+                catalog, _, expiry = offers(self.store, now, self.currency)
+                try:
+                    result = FulfillmentService(None, catalog=catalog).accept_order(
+                        conn, tenant_id=tenant, case_id=str(case), product_id=kind, party_size=party,
+                        principal=dict(self.customer), decision_expires_at=expiry, now=now.isoformat(),
+                        expected_owner_revision=revision)
+                except Unavailable as exc:
+                    raise InvalidApplicationRequest(str(exc)) from exc
+                receipt = dict(work_id=str(result["work"]["id"]), status=result["work"]["status"],
+                               order_id=str(result["order"]["id"]), decision_id=result["decision_id"],
+                               quote_id=str(result["quote"]["id"]))
             conn.execute("""INSERT INTO idempotency_key_record
                             (tenant_id,actor_id,operation,idempotency_key,request_hash,response_snapshot)
                             VALUES (%s,%s,%s,%s,%s,%s)""", (*binding, digest, json.dumps(receipt)))
