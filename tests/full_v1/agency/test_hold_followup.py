@@ -854,3 +854,120 @@ def test_work_spec_validates_run_at_invariants():
             f.hold_until,
             f.hold_until - timedelta(minutes=1),
         )
+
+
+def test_room_lead_shortened_from_15m_to_5m_single_followup_no_stale_cancel_and_unique_check():
+    t_0245 = HOLD["room"] - timedelta(minutes=15)
+    t_0250 = HOLD["room"] - timedelta(minutes=10)
+    t_0255 = HOLD["room"] - timedelta(minutes=5)
+    t_0257 = HOLD["room"] - timedelta(minutes=3)
+
+    (old_15m,) = plan(t_0245)
+    assert old_15m.kind == "FOLLOWUP" and old_15m.run_at == t_0245
+
+    # 1) 提前量由 15 分鐘改為 5 分鐘：新風險點 (02:55) 之前取消舊跟催且尚無新工作
+    st_5m_early = aggregate_itinerary(
+        rows(), quote=BASE, now=t_0250, lead=timedelta(minutes=5)
+    )
+    auth_5m = projection_version(st_5m_early)
+    kw_early = dict(case_id=CASE, origins=ORIGINS, now=t_0250, authoritative=auth_5m)
+    assert plan_work(st_5m_early, **kw_early) == []
+    assert next_wakeup(st_5m_early, now=t_0250) == t_0255
+    assert not is_actionable(old_15m, st_5m_early, **kw_early)
+    assert reconcile_work(st_5m_early, [old_15m], **kw_early) == ([], [old_15m])
+
+    # 2) 新風險點 (02:55) 與窗內 (02:57)：僅一筆有效新版跟催
+    new_5m = None
+    for t_win in (t_0255, t_0257):
+        st_5m = aggregate_itinerary(
+            rows(), quote=BASE, now=t_win, lead=timedelta(minutes=5)
+        )
+        kw_win = dict(
+            case_id=CASE, origins=ORIGINS, now=t_win, authoritative=projection_version(st_5m)
+        )
+        create, stale = reconcile_work(st_5m, [old_15m], **kw_win)
+        assert len(create) == 1 and stale == [old_15m]
+        new_5m = create[0]
+        assert new_5m.kind == "FOLLOWUP" and new_5m.run_at == t_0255
+        assert new_5m.business_key != old_15m.business_key
+        assert new_5m.task_id != old_15m.task_id
+        assert is_actionable(new_5m, st_5m, **kw_win)
+        assert not is_actionable(old_15m, st_5m, **kw_win)
+
+    assert new_5m is not None
+
+    # 3) 舊喚醒 (lead=15m) 重播：不補建 old_15m、不撤銷新版 new_5m
+    for t_replay in (t_0250, t_0257):
+        st_replay = aggregate_itinerary(
+            rows(), quote=BASE, now=t_replay, lead=timedelta(minutes=15)
+        )
+        assert (
+            plan_work(
+                st_replay,
+                case_id=CASE,
+                origins=ORIGINS,
+                now=t_replay,
+                authoritative=auth_5m,
+            )
+            == []
+        )
+        assert (
+            reconcile_work(
+                st_replay,
+                [new_5m],
+                case_id=CASE,
+                origins=ORIGINS,
+                now=t_replay,
+                authoritative=auth_5m,
+            )
+            == ([], [])
+        )
+        assert (
+            reconcile_work(
+                st_replay,
+                [old_15m, new_5m],
+                case_id=CASE,
+                origins=ORIGINS,
+                now=t_replay,
+                authoritative=auth_5m,
+            )
+            == ([], [old_15m])
+        )
+
+    # 4) 到期 (03:00)：兩種提前量產生同一筆唯一原操作 CHECK，舊跟催皆失效
+    st_due_5m = aggregate_itinerary(
+        rows(), quote=BASE, now=HOLD["room"], lead=timedelta(minutes=5)
+    )
+    st_due_15m = aggregate_itinerary(
+        rows(), quote=BASE, now=HOLD["room"], lead=timedelta(minutes=15)
+    )
+    (chk_5m,) = plan_work(
+        st_due_5m,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=HOLD["room"],
+        authoritative=projection_version(st_due_5m),
+    )
+    (chk_15m,) = plan_work(
+        st_due_15m,
+        case_id=CASE,
+        origins=ORIGINS,
+        now=HOLD["room"],
+        authoritative=projection_version(st_due_15m),
+    )
+    assert chk_5m.kind == "CHECK" and chk_5m.origin_operation == "op-room"
+    assert chk_5m.run_at == HOLD["room"] and chk_5m.snapshot["supply_confirmed"] is False
+    assert chk_5m.business_key == chk_15m.business_key
+    assert chk_5m.task_id == chk_15m.task_id
+    assert chk_5m.request_hash == chk_15m.request_hash
+
+    create_due, stale_due = reconcile_work(
+        st_due_5m,
+        [old_15m, new_5m],
+        case_id=CASE,
+        origins=ORIGINS,
+        now=HOLD["room"],
+        authoritative=projection_version(st_due_5m),
+    )
+    assert create_due == [chk_5m]
+    assert {s.business_key for s in stale_due} == {old_15m.business_key, new_5m.business_key}

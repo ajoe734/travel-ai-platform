@@ -534,3 +534,100 @@ def test_pg_lead_adjustment_cancels_old_rebuilds_new_and_keeps_check_unique(
             tasks.get_execution_task(conn, tenant_id=tenant_a, task_id=new_lookup["id"])["status"]
             == "WAITING"
         )
+
+
+def test_pg_room_lead_15m_to_5m_single_followup_and_origin_check(
+    conn, tenant_a, case_factory, work_factory
+):
+    work = work_factory(tenant_a, case_factory(tenant_a))
+    t_0245 = ROOM_DEADLINE - timedelta(minutes=15)
+    t_0255 = ROOM_DEADLINE - timedelta(minutes=5)
+    t_0257 = ROOM_DEADLINE - timedelta(minutes=3)
+
+    _, (old_15m,) = _plan(tenant_a, work, t_0245, lead=timedelta(minutes=15))
+    with db.tenant_transaction(conn, tenant_a):
+        persist_work(conn, [old_15m])
+
+    # 1) 02:55 將房段提前量縮短為 5 分鐘：取消 old_15m，只保留唯一有效新版 new_5m
+    st_5m, (new_5m,) = _plan(tenant_a, work, t_0255, lead=timedelta(minutes=5))
+    auth_5m = projection_version(st_5m)
+    assert new_5m.business_key != old_15m.business_key
+    with db.tenant_transaction(conn, tenant_a):
+        create, stale = reconcile_work(
+            st_5m,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0255,
+            authoritative=auth_5m,
+        )
+        assert create == [new_5m] and stale == [old_15m]
+        assert cancel_stale(conn, stale)["cancelled"] == [old_15m.business_key]
+        persist_work(conn, create)
+        assert _active_hold_specs(conn, tenant_a, work) == [new_5m]
+        assert (
+            tasks.get_execution_task_by_business_key(
+                conn,
+                tenant_id=tenant_a,
+                operation=old_15m.operation,
+                business_key=old_15m.business_key,
+            )["status"]
+            == "CANCELLED"
+        )
+        assert (
+            tasks.get_execution_task_by_business_key(
+                conn,
+                tenant_id=tenant_a,
+                operation=new_5m.operation,
+                business_key=new_5m.business_key,
+            )["status"]
+            == "NEW"
+        )
+
+        # 2) 02:57 收到舊 lead=15m 喚醒重播：不撤銷 new_5m，亦不補建 old_15m
+        st_replay, _ = _plan(tenant_a, work, t_0257, lead=timedelta(minutes=15))
+        c_rep, s_rep = reconcile_work(
+            st_replay,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=t_0257,
+            authoritative=auth_5m,
+        )
+        assert c_rep == [] and s_rep == []
+        assert (
+            tasks.get_execution_task_by_business_key(
+                conn,
+                tenant_id=tenant_a,
+                operation=new_5m.operation,
+                business_key=new_5m.business_key,
+            )["status"]
+            == "NEW"
+        )
+
+    # 3) 03:00 到期：取消 new_5m，僅建立一筆原操作查核 CHECK（5m 與 15m 重播等冪）
+    st_due_5m, (chk_5m,) = _plan(tenant_a, work, ROOM_DEADLINE, lead=timedelta(minutes=5))
+    _, (chk_15m,) = _plan(tenant_a, work, ROOM_DEADLINE, lead=timedelta(minutes=15))
+    assert chk_5m.business_key == chk_15m.business_key
+    assert chk_5m.request_hash == chk_15m.request_hash
+    with db.tenant_transaction(conn, tenant_a):
+        c_due, s_due = reconcile_work(
+            st_due_5m,
+            _active_hold_specs(conn, tenant_a, work),
+            case_id=CASE,
+            origins=ORIGINS,
+            now=ROOM_DEADLINE,
+            authoritative=projection_version(st_due_5m),
+        )
+        assert c_due == [chk_5m] and s_due == [new_5m]
+        assert cancel_stale(conn, s_due)["cancelled"] == [new_5m.business_key]
+        persist_work(conn, c_due)
+        persist_work(conn, [chk_15m])
+
+        all_rows = tasks.list_tasks_for_work(conn, tenant_id=tenant_a, work_id=work)
+        checks = [r for r in all_rows if r["operation"] == "agency.hold_expiry_check"]
+        assert len(checks) == 1
+        assert checks[0]["business_key"] == chk_5m.business_key
+        assert checks[0]["request_snapshot"]["origin_operation"] == "op-room"
+        assert checks[0]["request_snapshot"]["supply_confirmed"] is False
+        assert _active_hold_specs(conn, tenant_a, work) == [chk_5m]
