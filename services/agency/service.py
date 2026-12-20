@@ -14,7 +14,7 @@ PACKAGE = "AgencyQuoteIssued"
 RESULT = "AgencyObservation"
 SUPPLY = {"CONFIRMED", "HELD", "CANCELLED", "DECLINED", "EXPIRED", "PENDING", "UNKNOWN"}
 CHANGES = {"FLIGHT_CHANGED", "WEATHER_CANCELLED", "CANCELLED"}
-FACTS = {"CONTACT_SENT", "VERBAL", "FULFILLED", "PAYMENT", "VOUCHER", "PROMISED"}
+FACTS = {"IMPACT_VERIFIED", "CONTACT_SENT", "VERBAL", "FULFILLED", "PAYMENT", "VOUCHER", "PROMISED"}
 
 
 def _id(*parts):
@@ -75,6 +75,8 @@ def _issue(conn, work, previous, results, now, catalog, requirements, party, dea
             expires_at=offer["expires_at"])
         old = results.get(item)
         if old:
+            results[item] = old = old.copy()
+            old.pop("PROMISED", None)  # 舊承諾保留在原版事件，不繼承到新版本。
             before = previous["lines"][item]
             if before == line:
                 continue
@@ -137,9 +139,15 @@ def apply_result(package, results, event):
                       revision=result["revision"] + 1, hold_until=event.get("hold_until"),
                       evidence_id=None if kind in {"PENDING", "UNKNOWN"} else event["evidence_id"])
     elif kind in FACTS:
+        if kind == "IMPACT_VERIFIED":
+            if not result.get("change_evidence") or event.get("change_ref") != result["change_evidence"]:
+                raise ValueError("查核不屬目前異動")
+            del result["change_evidence"]
         if kind in {"FULFILLED", "PROMISED"} and status != "CONFIRMED":
             raise ValueError("供應未確認")
         result["contact" if kind == "CONTACT_SENT" else kind] = event["evidence_id"]
+    if kind in CHANGES:
+        result["change_evidence"] = event["evidence_id"]
     return result
 
 
@@ -147,7 +155,7 @@ def _observe(conn, work, package, results, event, now, consent):
     item, kind = event["item"], event["kind"]
     result = apply_result(package, results, event)
     if kind == "PROMISED":
-        if not consent or any(r["status"] != "CONFIRMED" for r in results.values()):
+        if not consent or any(r["status"] != "CONFIRMED" or r.get("change_evidence") for r in results.values()):
             raise ValueError("缺少本版旅客同意或完整供應確認")
         for line in package["lines"].values():
             _source(conn, line["offer"]["price_source"])
@@ -270,6 +278,8 @@ def process(conn, *, tenant_id, actor_id, case_id, work_id, lead, issue=None, ev
             package, decision = _issue(conn, work, previous, results, now, **issue)
         if not package:
             raise ValueError("尚無組合報價")
+        if event is not None and event["kind"] == "PROMISED":
+            approvals.lock_authority(conn, tenant_id)
         consent = _consent(conn, work, package, decision, now)
         if event is not None:
             eid = event["event_id"]

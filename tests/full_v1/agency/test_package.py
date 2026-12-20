@@ -1,13 +1,13 @@
 """正式 QuoteCatalog 與行程函式，僅合成接入端 Reading。"""
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 import pytest
 
 from connectors.idempotency import request_hash
 from services.agency.itinerary_state import Scope
-from services.agency.package import Requirement, alternatives, compose, detail, impacts
+from services.agency.package import Requirement, alternatives, compose, detail, impacts, inquiry_board
 from services.agency.service import apply_result
 from services.fulfillment.quote_availability import Product, QuoteCatalog, Reading, Source, source_ref
 
@@ -20,13 +20,15 @@ SCOPE = Scope(TENANT, "work", "chain")
 
 def inputs(tenant=TENANT, now=NOW, end=END, service_at="2027-03-01T03:00:00Z"):
     catalog = QuoteCatalog()
+    check_in = (datetime.fromisoformat(service_at) + timedelta(hours=8)).date()
+    check_out = check_in + timedelta(days=1)
     requirements = {}
     for name, amount in (("room", 10400), ("ride", 3600), ("tour", 3200), ("pass", 1400)):
         account = Source(str(uuid4()), str(uuid4()), name)
         price = replace(account, external_ref=name + "-price")
         kind, terms, stock = {
-            "room": ("lodging", dict(check_in="2027-03-01", check_out="2027-03-02",
-                                     rooms=1, guests_per_room=2), {"2027-03-01": 1}),
+            "room": ("lodging", dict(check_in=str(check_in), check_out=str(check_out),
+                                     rooms=1, guests_per_room=2), {str(check_in): 1}),
             "ride": ("transport", {"kind": "seats"}, {"seats": 1}),
             "tour": ("experience", {"shared": []},
                      {"tour": {"session_id": "tour", "capacity": 2, "booked": 1}}),
@@ -111,7 +113,12 @@ def test_contact_unknown_lookup_hold_and_disruption():
     change("CONFIRMED")
     before = rows.copy()
     change("FLIGHT_CHANGED")
-    assert rows == before
+    assert rows["ride"]["change_evidence"] == "e-FLIGHT_CHANGED"
+    assert rows["ride"]["status"] == "CONFIRMED"
+    with pytest.raises(ValueError):
+        change("IMPACT_VERIFIED", change_ref="different")
+    change("IMPACT_VERIFIED", change_ref="e-FLIGHT_CHANGED")
+    assert "change_evidence" not in rows["ride"]
     change("WEATHER_CANCELLED")
     assert impacts(package, "ride").keys() == {"ride", "tour"}
     assert rows["ride"]["status"] == "CANCELLED"
@@ -144,3 +151,18 @@ def test_contact_during_hold_keeps_expiry_lookup_and_latest_contact_evidence():
     state, _, tasks, _ = detail(package, rows, "2026-12-01T00:15:00Z", LEAD,
                                 consent_hash=request_hash(package))
     assert tasks[0].kind == "CHECK" and state.required_consent
+
+
+def test_partial_inquiry_keeps_other_offers_without_issuing_incomplete_quote():
+    params = inputs()
+    catalog = params["catalog"]
+    del catalog.readings[TENANT, "tour", "PRICE"]
+    stock = catalog.readings[TENANT, "ride", "INVENTORY"]
+    stock.data["seats"] = 0
+    stock.ref["source_revision"] = request_hash(stock.data)
+    board = inquiry_board(catalog, TENANT, params["requirements"], 1, NOW, END)
+    assert board["ride"]["status"] == "SOLD_OUT"
+    assert board["tour"]["status"] == "UNAVAILABLE"
+    assert board["room"]["line"]["offer"]["total_amount_minor_units"] == "10400"
+    with pytest.raises(ValueError, match="SOLD_OUT"):
+        quote(params)

@@ -42,8 +42,27 @@ def inquire(catalog: QuoteCatalog, tenant, requirement, party, now, deadline):
         raise ValueError("服務時間已過")
     info["depends_on"] = sorted(set(deps))
     info["service_at"] = local.isoformat()
-    offer = catalog.quote(tenant, requirement.product_id, party, now, deadline)
+    offer = catalog.quote(tenant, requirement.product_id, party, now, min(
+        (deadline, local.isoformat()), key=parse_timestamp))
+    if offer["kind"] == "lodging" and offer["terms"]["check_in"] != local.date().isoformat():
+        raise ValueError("入住日期與指定來源不符")
     return {"detail": info, "offer": offer}
+
+
+def inquiry_board(catalog, tenant, requirements, party, now, deadline):
+    """未成報價前也能逐段查價，缺價或無位不影響其他來源的回讀。"""
+    board = {}
+    for item, requirement in requirements.items():
+        try:
+            line = inquire(catalog, tenant, requirement, party, now, deadline)
+        except Unavailable as exc:
+            status = {"insufficient inventory": "SOLD_OUT", "unconfirmed item": "PENDING",
+                      "expired quote": "EXPIRED"}.get(str(exc), "UNAVAILABLE")
+            board[item] = dict(status=status, reason=str(exc), owner=requirement.owner,
+                               due_at=requirement.due_at)
+        else:
+            board[item] = dict(status="QUOTED", line=line)
+    return board
 
 
 def alternatives(catalog, tenant, candidates, party, now, deadline, kind):
@@ -67,10 +86,13 @@ def compose(catalog, scope: Scope, case_id, requirements, party, now, deadline,
     lines = {}
     totals = defaultdict(int)
     scales = {}
+    board = inquiry_board(catalog, scope.tenant_id, requirements, party, now, deadline)
     for item, requirement in sorted(requirements.items()):
         if not item.strip() or set(requirement.depends_on) - (requirements.keys() - {item}):
             raise ValueError("無效銜接")
-        row = inquire(catalog, scope.tenant_id, requirement, party, now, deadline)
+        if board[item]["status"] != "QUOTED":
+            raise Unavailable(f"{item} {board[item]['status']}")
+        row = board[item]["line"]
         offer = row["offer"]
         currency, scale = offer["currency"], offer["currency_scale_ref"]
         if scales.setdefault(currency, scale) != scale:
