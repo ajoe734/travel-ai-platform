@@ -125,6 +125,29 @@ def test_application_journey(sandbox):
     package = call("trace", wid=receipt["work_id"])
     assert len(package["segments"]) == 5 and package["decisions"][0]["status"] == "PENDING"
     assert len(package["orders"]) == 6
+    from tests.db.full_v1_application.test_application_postgres import _proposal
+    status, revision = _call(application, "/v1/workbench/works", "dev-merchant", method="POST",
+                             body=_proposal(work["case"]))
+    assert status == 201, revision
+    base = "/v1/workbench/works/" + revision["id"] + "/"
+    assert _call(application, base + "input", "dev-merchant", method="POST",
+                 body=dict(asset_ref="offline-asset", rights_confirmed=True))[0] == 200
+    status, card = _call(application, base + "request-decision", "dev-merchant", method="POST",
+                         body=dict(expires_at="2099-12-21T02:00:00Z"))
+    assert status == 200, card
+    runtime(app, "tick", "north")
+    impact = call("trace", wid=revision["id"])["improvements"]
+    assert len(impact) == 1 and impact[0]["effect"]["observation"]["state"] == "NOT_SCHEDULED"
+    d = card["decision"]
+    status, running = _call(application, "/v1/workbench/decisions/" + d["id"] + "/submit",
+        "dev-merchant", method="POST", headers={"HTTP_X_APPROVAL_NONCE": card["approval_nonce_id"],
+        "HTTP_IDEMPOTENCY_KEY": "publish"}, body=dict(selected_option_id="approve",
+        if_match_revision=d["revision"], if_match_payload_hash=d["payload_hash"]))
+    assert status == 200 and running["status"] == "RUNNING", running
+    assert runtime(app, "tick", "north")["publications_checked"] == 1
+    published = call("trace", wid=revision["id"])
+    assert published["tasks"] and len(published["improvements"]) == 1
+    assert published["improvements"][0]["effect"]["causality"] == "not_established"
     assert call("text", {"message": "確認行程"})["conversation_id"] == work["conversation"]
     voice = call("call", {})
     assert voice["status"] == "ACTIVE"

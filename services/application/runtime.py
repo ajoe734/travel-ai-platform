@@ -47,8 +47,33 @@ def prepare(url, label):
     return store
 
 
+def record_improvements(conn, tenant):
+    """只連結有本人提交草稿的工作。營運成效仍需後續觀察。"""
+    from services.insights.service import InsightService
+    rows = conn.execute("""SELECT w.id::text,w.case_id::text,d.sequence,d.payload->'draft'
+        FROM work w CROSS JOIN LATERAL (
+          SELECT e.sequence,e.payload FROM work_event e
+          WHERE (e.tenant_id,e.work_id)=(w.tenant_id,w.id)
+          AND e.event_type='work.proposal_draft_updated' AND e.schema_version='1.0'
+          ORDER BY e.sequence DESC LIMIT 1
+        ) d WHERE w.tenant_id=%s AND w.work_type='SERVICE_REVISION'
+        AND w.status IN ('WAITING_DECISION','RUNNING','WAITING_EXTERNAL','VERIFYING','COMPLETED','PARTIAL')
+        AND NOT EXISTS (SELECT FROM change_proposal p WHERE (p.tenant_id,p.work_id)=(w.tenant_id,w.id))
+        ORDER BY w.id FOR UPDATE OF w""", (tenant,)).fetchall()
+    for work, case, sequence, draft in rows:
+        if conn.execute("SELECT 1 FROM change_proposal WHERE tenant_id=%s AND work_id=%s",
+                        (tenant, work)).fetchone():
+            continue
+        InsightService().propose_change(conn, tenant_id=tenant, case_id=case, work_id=work, insight_id=None,
+            evidence_refs=[{"ref": f"work:{work}:{sequence}"}], hypothesis_refs=[],
+            content_diff={"content": draft["content"], "channels": draft["channels"]},
+            cost_impact={"estimate": "尚無成本證據"}, shared_resource_impact={"capacity": draft["capacity"]},
+            required_material=[])
+
+
 def tick(repository, workbench, tenant):
     with repository.short_tx(tenant) as conn:
+        record_improvements(conn, tenant)
         works = conn.execute("""SELECT id::text FROM work WHERE tenant_id=%s AND work_type='SERVICE_REVISION'
                                 AND status IN ('RUNNING','WAITING_EXTERNAL','VERIFYING') ORDER BY id""",
                              (tenant,)).fetchall()
