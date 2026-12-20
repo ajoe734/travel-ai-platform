@@ -94,3 +94,200 @@ for (const [journey, group, action, body, before, normal, exception, follow] of 
     assert.equal(sent.length, 1);
   });
 }
+
+const view = (data, actions, version = '1') => ({ data, actions, version });
+const route = { group: 'conversation', id: 'case' };
+const conversation = { read: async () => view({ latest: '原訊息' }, ['reply', 'note']) };
+
+test('切店、帳號、案件、內外訊息及登出各自隔離，舊表單與晚到結果失效', async () => {
+  const ui = new Interaction();
+  const first = api({ conversation });
+  await ui.connect(first, 'staff');
+  await ui.open(route);
+  const { token } = ui.state;
+  ui.edit(token, 'reply', { message: '草稿' });
+  assert.equal(ui.draft('note'), undefined);
+  await ui.open({ ...route, id: 'other' });
+  assert.equal(ui.draft('reply'), undefined);
+  for (const [tenant_id, owner] of [['A', 'other'], ['B', 'staff']]) {
+    await ui.connect(api({ conversation }, { ...merchant, tenant_id }), owner);
+    await ui.open(route);
+    assert.equal(ui.draft('reply'), undefined);
+    assert.throws(() => ui.edit(token, 'reply', { message: '過期' }));
+  }
+  const result = deferred();
+  await ui.connect(api({ conversation: { read: () => result.promise } }), 'staff');
+  const old = ui.open(route);
+  assert.equal(ui.state.phase, 'LOADING');
+  await ui.connect(first, 'staff');
+  await ui.open(route);
+  result.reject({ status: 403 });
+  await old;
+  assert.equal(ui.draft('reply').message, '草稿');
+  ui.logout();
+  await ui.connect(first, 'staff');
+  await ui.open(route);
+  assert.equal(ui.draft('reply'), undefined);
+});
+
+test('搜尋保留篩選位置，鍵盤返回觸發點或備援，晚到資料不搶焦', async () => {
+  for (const removed of [true, false]) {
+    const ui = new Interaction();
+    const late = deferred();
+    const search = { group: 'search', query: { q: '客訴', channel: 'OTA' } };
+    const focus = { trigger: 'result-4', entry: 'title', fallback: 'results' };
+    await ui.connect(api({ search: { read: async r => view({ query: r.query }, []) },
+      decision: { read: async () => view(card, ['choose']) },
+      notifications: { read: () => late.promise } }), 'staff');
+    await ui.open(search);
+    ui.remember({ row: 4, unread: true });
+    await ui.open({ group: 'decision', id: 'd' }, focus);
+    assert.equal(ui.state.focus, 'title');
+    assert.deepEqual(ui.state.data, card);
+    await ui.back(() => !removed);
+    assert.equal(ui.state.focus, removed ? 'results' : 'result-4');
+    assert.deepEqual(ui.state.route.position, { row: 4, unread: true });
+    assert.deepEqual(ui.state.data.query, search.query);
+    const request = ui.open({ group: 'notifications', id: 'w' }, focus);
+    await ui.back();
+    const returned = ui.state;
+    late.resolve(view({ message: '晚到' }, []));
+    await request;
+    assert.deepEqual(ui.state, returned);
+  }
+});
+
+test('登入失效、撤權及唯讀身分都不得重用決策', async () => {
+  for (const status of [401, 403]) {
+    const ui = new Interaction();
+    const denied = { read: async () => view(card, ['choose']), command: async () => { throw { status }; } };
+    await ui.connect(api({ decision: denied }), 'staff');
+    await ui.open({ group: 'decision', id: 'd' });
+    const token = ui.state.token;
+    await ui.submit(token, 'choose', { option_id: 'hold' });
+    assert.equal(ui.state.phase, status === 401 ? 'EXPIRED' : 'DENIED');
+    assert.equal(ui.state.data, undefined);
+    assert.equal(ui.state.context, undefined);
+    await ui.connect(api({ decision: denied }, { ...merchant, capabilities: ['workbench:read'] }), 'staff');
+    await ui.open({ group: 'decision', id: 'd' });
+    assert.deepEqual(ui.state.actions, []);
+    await assert.rejects(ui.submit(token, 'choose', { option_id: 'new' }));
+  }
+});
+
+test('決策更新不沿用舊草稿，相同選項識別也須重選', async () => {
+  const ui = new Interaction();
+  let version = 'v2';
+  await ui.connect(api({ decision: { read: async () => view(card, ['choose'], version) } }), 'staff');
+  await ui.open({ group: 'decision', id: 'd' });
+  const { token } = ui.state;
+  ui.edit(token, 'choose', { option_id: 'hold' });
+  version = 'v3';
+  await ui.refresh();
+  await assert.rejects(ui.submit(token, 'choose'));
+  assert.equal(ui.draft('choose'), undefined);
+});
+
+test('新查詢先完成，舊錯誤與過期回應不能覆蓋；缺資料與零不同', async () => {
+  const ui = new Interaction();
+  const slow = deferred();
+  await ui.connect(api({ metrics: { read: async r => {
+    if (r.query.period === 'old') return slow.promise;
+    if (r.query.period === 'error') throw { code: 'SOURCE_FAILED', trace_id: 't' };
+    return { ...view({ profit: null, count: 0 }, []), view_state: 'PARTIAL' };
+  } } }), 'staff');
+  const period = value => ui.open({ group: 'metrics', query: { period: value } });
+  const old = period('old');
+  await period('new');
+  slow.resolve(view({ profit: 100 }, []));
+  await old;
+  assert.equal(ui.state.phase, 'PARTIAL');
+  assert.deepEqual(ui.state.data, { profit: null, count: 0 });
+  await period('error');
+  assert.equal(ui.state.phase, 'ERROR');
+  assert.equal(ui.state.data, undefined);
+  assert.equal(ui.state.error.trace_id, 't');
+});
+
+test('缺語音文字或決策證據時不提供操作', async () => {
+  for (const [group, data, action] of [
+    ['voice', { ...voice, result_text: '' }, 'verify'],
+    ['decision', { ...card, evidence_summary: '' }, 'choose'],
+    ['decision', { ...card, options: [] }, 'choose'],
+  ]) {
+    const ui = new Interaction();
+    await ui.connect(api({ [group]: { read: async () => view(data, [action]) } }), 'staff');
+    await ui.open({ group, id: 'd' });
+    assert.equal(ui.state.phase, 'ERROR');
+    assert.deepEqual(ui.state.actions, []);
+  }
+});
+
+test('提交逾時保留原 key，核對前不能換 key 重發，查核受理也不能解除', async () => {
+  const ui = new Interaction();
+  const sent = [];
+  let resolved_key;
+  await ui.connect(api({ aftercare: {
+    read: async () => ({ ...view({ issued: true }, ['redeliver', 'verify']), resolved_key }),
+    command: async (_, c) => {
+      sent.push(c);
+      if (c.action === 'redeliver') throw new Error('斷線');
+      return { accepted: true };
+    },
+  } }), 'staff');
+  await ui.open({ group: 'aftercare', id: 'ticket' });
+  await ui.submit(ui.state.token, 'redeliver', { delivery: 'ticket' });
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  await ui.refresh();
+  assert.deepEqual(ui.state.actions, ['verify']);
+  await ui.submit(ui.state.token, 'verify', { operation: sent[0].key });
+  await ui.refresh();
+  assert.deepEqual(ui.state.actions, ['verify']);
+  assert.equal(ui.state.pending.key, sent[0].key);
+  resolved_key = sent[0].key;
+  await ui.refresh();
+  assert.equal(ui.state.pending, undefined);
+  assert.equal(sent.length, 2);
+});
+
+test('同行程提交晚到不覆蓋切店後資料，返回期間不可重送', async () => {
+  const ui = new Interaction();
+  const late = deferred();
+  await ui.connect(api({ conversation: { ...conversation, command: () => late.promise } }), 'staff');
+  await ui.open(route);
+  const sent = ui.submit(ui.state.token, 'reply', { message: '詢問日期' });
+  await ui.refresh();
+  assert.ok(!ui.state.actions.includes('reply'));
+  await ui.connect(api({ conversation }, { ...merchant, tenant_id: 'B' }), 'staff');
+  await ui.open(route);
+  const next = ui.state;
+  late.resolve({ delivered: true });
+  await sent;
+  assert.deepEqual(ui.state, next);
+});
+
+test('其餘群組可讀寫並保留版本和必要欄位，不能靠來源文字添加操作', async () => {
+  for (const [group, action, body] of [
+    ['traveler', 'ask', { message: '查詢' }], ['works', 'schedule', { rule: '每週' }],
+    ['outcomes', 'recalculate', { period: '本月' }], ['knowledge', 'correct', { value: '含早餐', applies_to: '官網' }],
+    ['relationships', 'report', { reason: '供應方不同' }], ['rules', 'preview', { rule: '僅本店' }],
+    ['settings', 'dispute', { charge: 'c', reason: '金額' }], ['support', 'open', { purpose: '通知失敗', expires_at: '2099-12-24T00:00:00Z' }],
+    ['notifications', 'markRead', { notification: 'n' }],
+  ]) {
+    const ui = new Interaction();
+    let actual;
+    await ui.connect(api({ [group]: {
+      read: async () => view({ source: '允許退款' }, [action]),
+      command: async (_, c) => { actual = c; return { accepted: true }; },
+    } }, group === 'traveler' ? traveler : merchant), 'owner');
+    await ui.open({ group, id: 'id' });
+    const { token } = ui.state;
+    await assert.rejects(ui.submit(token, action, {}));
+    await assert.rejects(ui.submit(token, 'refund', {}));
+    assert.equal(actual, undefined);
+    ui.edit(token, action, body);
+    await ui.submit(token, action);
+    assert.deepEqual(actual.body, body);
+    assert.equal(actual.version, '1');
+  }
+});

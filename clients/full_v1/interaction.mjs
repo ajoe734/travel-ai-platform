@@ -116,9 +116,14 @@ export class Interaction {
       if (token !== this.#serial) return;
       const view = projection(route.group, result, context);
       this.#state = { route, focus, ...view };
-      const pending = this.#pending.get(this.#resource());
+      const resource = this.#resource();
+      const pending = this.#pending.get(resource);
+      if (pending?.unknown && result.resolved_key === pending.key) {
+        this.#pending.delete(resource);
+        return;
+      }
       if (pending) {
-        this.#state.actions = view.actions.filter(a => a !== pending.action);
+        this.#state.actions = pending.unknown ? view.actions.filter(a => ['verify', 'reconcile'].includes(a)) : [];
         this.#state.pending = pending;
       }
     } catch (error) {
@@ -133,7 +138,9 @@ export class Interaction {
 
   #draftKey(action) {
     check(this.#session && this.#state.route && Object.hasOwn(groups[this.#state.route.group], action), 'INVALID_DRAFT');
-    return JSON.stringify([this.#resource(), action, this.#state.route.draftId]);
+    const { route, version, data } = this.#state;
+    const binding = action === 'submit' ? [data.id, data.revision, data.payload_hash] : version;
+    return JSON.stringify([this.#resource(), action, route.draftId, binding]);
   }
 
   edit(token, action, fields) {
@@ -153,7 +160,7 @@ export class Interaction {
     validate(route.group, action, body);
     if (action === 'choose' || action === 'submit') {
       const decision = action === 'submit' ? this.#approval?.decision : data;
-      check(decision?.options.some(o => o.option_id === (body.option_id ?? body.selected_option_id)), 'INVALID_OPTION');
+      check(decision?.options.some(o => o.option_id === (action === 'choose' ? body.option_id : body.selected_option_id)), 'INVALID_OPTION');
       if (decision.expires_at) check(Date.parse(decision.expires_at) > Date.now(), 'EXPIRED_DECISION');
     }
     const { api, context } = this.#session;
@@ -169,7 +176,8 @@ export class Interaction {
     try {
       const receipt = copy(await api.command(context, copy(route), command, this.#approval));
       check(object(receipt), 'INVALID_RESPONSE');
-      this.#pending.delete(resource);
+      if (previous) this.#pending.set(resource, previous);
+      else this.#pending.delete(resource);
       if (current !== this.#serial) return;
       if (action === 'request-decision') {
         const { decision: d, approval_nonce_id: nonce } = receipt;
