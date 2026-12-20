@@ -26,7 +26,11 @@ def _payload(message=MESSAGE, source=None):
             "channel": message.subject.channel,
             "subject_id": message.subject.subject_id,
             "source_event_id": message.source_event_id,
+            "conversation_id": message.conversation_id,
+            "case_id": message.case_id,
         },
+        "inbox_event_id": "inbox-1",
+        "processed_at": "2026-12-20T00:00:00+00:00",
     }
 
 
@@ -54,10 +58,18 @@ def test_receipt_validates_schema_environment_hash_and_subject_binding(monkeypat
     with pytest.raises(ValueError, match="environment"):
         _receive(monkeypatch, result=created, environment="TEST")
     with pytest.raises(ValueError, match="raw_hash"):
-        receive_inbound_message(object(), resolver=_resolver(), message=MESSAGE, inbox_event_id="inbox-1", connector_account_id=None, environment="MOCK", producer="web", raw_hash="0" * 64, raw_payload=payload, processed_at="now")
+        receive_inbound_message(object(), resolver=_resolver(), message=MESSAGE, inbox_event_id="inbox-1", connector_account_id=None, environment="MOCK", producer="web", raw_hash="0" * 64, raw_payload=payload, processed_at="2026-12-20T00:00:00+00:00")
     changed = Message(Subject("tenant", "web-account", "other-user"), "evt-1", "thread-1", "Same", "hello", "case-1")
     with pytest.raises(ValueError, match="binding"):
         _receive(monkeypatch, result=created, message=changed, payload=payload)
+    changed_route = Message(SUBJECT, "evt-1", "other-thread", "Same", "hello", "case-1")
+    with pytest.raises(ValueError, match="binding"):
+        _receive(monkeypatch, result=created, message=changed_route, payload=payload)
+    changed_case = Message(SUBJECT, "evt-1", "thread-1", "Same", "hello", "other-case")
+    with pytest.raises(ValueError, match="binding"):
+        _receive(monkeypatch, result=created, message=changed_case, payload=payload)
+    with pytest.raises(ValueError, match="processed_at"):
+        receive_inbound_message(object(), resolver=_resolver(), message=MESSAGE, inbox_event_id="inbox-1", connector_account_id=None, environment="MOCK", producer="web", raw_hash=_canonical_hash(payload), raw_payload=payload, processed_at="")
 
 
 def test_mark_failure_does_not_mutate_resolver_and_received_replay_recovers(monkeypatch):
@@ -67,14 +79,14 @@ def test_mark_failure_does_not_mutate_resolver_and_received_replay_recovers(monk
     monkeypatch.setattr(outbox_inbox_repository, "record_inbound_event", lambda *args, **kwargs: created)
     monkeypatch.setattr(outbox_inbox_repository, "mark_inbox_processed", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("rollback")))
     with pytest.raises(RuntimeError, match="rollback"):
-        receive_inbound_message(object(), resolver=resolver, message=MESSAGE, inbox_event_id="inbox-1", connector_account_id=None, environment="MOCK", producer="web", raw_hash=_canonical_hash(payload), raw_payload=payload, processed_at="now")
+        receive_inbound_message(object(), resolver=resolver, message=MESSAGE, inbox_event_id="inbox-1", connector_account_id=None, environment="MOCK", producer="web", raw_hash=_canonical_hash(payload), raw_payload=payload, processed_at="2026-12-20T00:00:00+00:00")
     assert resolver.history(SUBJECT) == ()
 
     received = outbox_inbox_repository.InboxOutcome("duplicate", {"id": "inbox-1", "processing_status": "RECEIVED"})
     marked = []
     monkeypatch.setattr(outbox_inbox_repository, "record_inbound_event", lambda *args, **kwargs: received)
     monkeypatch.setattr(outbox_inbox_repository, "mark_inbox_processed", lambda *args, **kwargs: marked.append(kwargs["event_id"]))
-    recovered = receive_inbound_message(object(), resolver=resolver, message=MESSAGE, inbox_event_id="ignored", connector_account_id=None, environment="MOCK", producer="web", raw_hash=_canonical_hash(payload), raw_payload=payload, processed_at="now")
+    recovered = receive_inbound_message(object(), resolver=resolver, message=MESSAGE, inbox_event_id="inbox-1", connector_account_id=None, environment="MOCK", producer="web", raw_hash=_canonical_hash(payload), raw_payload=payload, processed_at="2026-12-20T00:00:00+00:00")
     assert recovered.outcome == "CREATED" and recovered.continuation == VIEW
     assert marked == ["inbox-1"]
 

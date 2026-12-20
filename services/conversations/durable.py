@@ -1,0 +1,175 @@
+"""PostgreSQL-backed conversation orchestration.
+
+This is deliberately a small adapter over the existing Case, Full V1 and
+inbox/outbox repositories.  It is the process boundary missing from the
+original conversation helpers: a resolver instance is no longer the source of
+identity, revocation, ownership, order visibility, or a customer reply.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from db.repository import case_repository, outbox_inbox_repository
+from db.repository import full_v1
+from services.conversations.handoff import AiOutput, HandoffEvent, HandoffState, apply_event, decide_output
+from services.conversations.identity_resolution import CaseView, Message, Subject, VerifiedLink
+from services.conversations.outbound import ReplyAccess, prepare_reply
+
+
+@dataclass(frozen=True)
+class IdentityIds:
+    """Trusted UUID references supplied by the authenticated channel adapter.
+
+    Display name, message text and a channel's untrusted subject string are
+    intentionally absent.  ``traveler_id`` is the verified person reference
+    used when resolving cross-channel links.
+    """
+
+    link_id: str
+    conversation_id: str
+    channel_identity_id: str
+    subject_id: str
+    traveler_id: str
+
+
+def _identity_record(*, tenant_id: str, ids: IdentityIds, revision: int, status: str,
+                     proof_id: str | None = None, revocation_id: str | None = None) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "schema_version": "1.0", "tenant_id": tenant_id,
+        "link": {"tenant_id": tenant_id, "id": ids.link_id}, "revision": revision,
+        "conversation": {"tenant_id": tenant_id, "id": ids.conversation_id},
+        "channel_identity": {"tenant_id": tenant_id, "id": ids.channel_identity_id},
+        "subject": {"tenant_id": tenant_id, "id": ids.subject_id}, "status": status,
+    }
+    if proof_id is not None:
+        record["proof"] = {"tenant_id": tenant_id, "id": proof_id}
+    if revocation_id is not None:
+        record["revocation"] = {"tenant_id": tenant_id, "id": revocation_id}
+    return record
+
+
+class PersistentIdentityResolver:
+    """Resolver protocol implementation whose decisions come from migrations 0001/0014."""
+
+    def __init__(self, conn: Any, identity_ids: Callable[[Subject], IdentityIds | None]):
+        self._conn = conn
+        self._identity_ids = identity_ids
+
+    def resolve(self, message: Message) -> CaseView | None:
+        if message.case_id is None:
+            return None
+        ids = self._identity_ids(message.subject)
+        if ids is None:
+            return None
+        # Lock-free read is sufficient here: caller remains in the same short
+        # transaction and all externally visible output is rechecked below.
+        link = self._conn.execute(
+            """SELECT status, proof_id::text FROM identity_link
+               WHERE tenant_id=%s AND id=%s AND case_id=%s AND conversation_id=%s
+                 AND channel_identity_id=%s AND subject_id=%s
+               ORDER BY revision DESC LIMIT 1""",
+            (message.subject.tenant_id, ids.link_id, message.case_id, ids.conversation_id,
+             ids.channel_identity_id, ids.subject_id),
+        ).fetchone()
+        if link is None or link[0] != "VERIFIED" or str(link[1]) != ids.traveler_id:
+            return None
+        case = case_repository.get_case(self._conn, tenant_id=message.subject.tenant_id, case_id=message.case_id)
+        if case is None or case["status"] != "OPEN":
+            return None
+        joined = self._conn.execute(
+            "SELECT 1 FROM case_conversation WHERE tenant_id=%s AND case_id=%s AND conversation_id=%s",
+            (message.subject.tenant_id, message.case_id, ids.conversation_id),
+        ).fetchone()
+        if joined is None:
+            return None
+        orders = self._conn.execute(
+            "SELECT id::text FROM order_record WHERE tenant_id=%s AND case_id=%s "
+            "AND status <> 'CANCELLED' ORDER BY id", (message.subject.tenant_id, message.case_id),
+        ).fetchall()
+        works = self._conn.execute(
+            "SELECT id::text FROM work WHERE tenant_id=%s AND case_id=%s "
+            "AND status <> 'CANCELLED' ORDER BY id", (message.subject.tenant_id, message.case_id),
+        ).fetchall()
+        return CaseView(message.subject.tenant_id, message.case_id, ids.traveler_id,
+                        tuple(row[0] for row in orders), tuple(row[0] for row in works))
+
+    def current_view(self, subject: Subject, case_id: str) -> CaseView | None:
+        return self.resolve(Message(subject, "durable-read", self._identity_ids(subject).conversation_id,
+                                    "", "", case_id)) if self._identity_ids(subject) else None
+
+    def confirmed_view(self, subject: Subject, case_id: str, confirm: Callable[[], bool]) -> CaseView | None:
+        # The durable transaction is the authority; check both before and
+        # after the caller's ownership/version confirmation.
+        view = self.current_view(subject, case_id)
+        if view is None or not confirm():
+            return None
+        final = self.current_view(subject, case_id)
+        return final if final == view else None
+
+
+def append_verified_identity(conn: Any, *, tenant_id: str, case_id: str, ids: IdentityIds) -> None:
+    """Persist a verified link only after the Case/conversation relation exists."""
+    if case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id) is None:
+        raise ValueError("case not found")
+    conn.execute("""INSERT INTO case_conversation (tenant_id,case_id,conversation_id)
+                    VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
+                 (tenant_id, case_id, ids.conversation_id))
+    full_v1.append_identity(conn, _identity_record(tenant_id=tenant_id, ids=ids, revision=1,
+                                                    status="VERIFIED", proof_id=ids.traveler_id), case_id=case_id)
+
+
+def revoke_identity(conn: Any, *, tenant_id: str, case_id: str, ids: IdentityIds, revocation_id: str) -> None:
+    """Append, never erase, a REVOKED revision so restart and other workers agree."""
+    row = conn.execute("""SELECT COALESCE(MAX(revision),0) FROM identity_link
+                          WHERE tenant_id=%s AND id=%s AND case_id=%s""",
+                       (tenant_id, ids.link_id, case_id)).fetchone()
+    if row is None or row[0] == 0:
+        raise ValueError("identity link not found")
+    full_v1.append_identity(conn, _identity_record(tenant_id=tenant_id, ids=ids, revision=int(row[0]) + 1,
+                                                    status="REVOKED", proof_id=ids.traveler_id,
+                                                    revocation_id=revocation_id), case_id=case_id)
+
+
+def apply_handoff(conn: Any, *, event: HandoffEvent, work_id: str, owner: dict[str, Any],
+                  occurred_at: str) -> HandoffState:
+    """Apply handoff with Case owner_revision as the durable compare-and-set version."""
+    case = case_repository.get_case(conn, tenant_id=event.tenant_id, case_id=event.case_id)
+    if case is None:
+        raise ValueError("case not found")
+    current = HandoffState(event.tenant_id, event.case_id,
+                           "AI" if case["current_owner"].get("actor_kind") == "AI_AGENT" else "HUMAN",
+                           int(case["owner_revision"]))
+    transition = apply_event(current, event)
+    if transition.outcome != "APPLIED":
+        return current
+    revision = full_v1.take_over(conn, tenant_id=event.tenant_id, case_id=event.case_id,
+                                 work_id=work_id, owner=owner)
+    outbox_inbox_repository.append_next_outbox_event(
+        conn, tenant_id=event.tenant_id, event_id=event.event_id, aggregate_type="Case",
+        aggregate_id=event.case_id, event_type=f"Conversation.{event.kind}", schema_version="1.0",
+        payload={"case_id": event.case_id, "owner_revision": revision, "kind": event.kind},
+        occurred_at=occurred_at, resource_revision=revision,
+    )
+    return HandoffState(event.tenant_id, event.case_id, transition.state.mode, revision,
+                        frozenset({event.event_id}))
+
+
+def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resolver: PersistentIdentityResolver,
+                         read_state: Callable[[str, str], HandoffState | None], event_id: str,
+                         occurred_at: str, reply_kwargs: dict[str, Any]) -> str | None:
+    """Render public text and append delivery intent in one transaction; no channel I/O occurs here."""
+    state = read_state(output.tenant_id, output.case_id)
+    if state is None or not decide_output(state, output).allowed:
+        return None
+    text = prepare_reply(subject=subject, output=output, access=ReplyAccess(resolver, read_state), **reply_kwargs)
+    if text is None:
+        return None
+    outbox_inbox_repository.append_next_outbox_event(
+        conn, tenant_id=output.tenant_id, event_id=event_id, aggregate_type="Case", aggregate_id=output.case_id,
+        event_type="Conversation.CustomerReplyRequested", schema_version="1.0",
+        payload={"case_id": output.case_id, "turn_id": output.turn_id, "text": text},
+        occurred_at=occurred_at, resource_revision=state.version,
+    )
+    return text

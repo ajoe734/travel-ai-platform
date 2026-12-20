@@ -69,6 +69,11 @@ def _validate_receipt(
         "channel": message.subject.channel,
         "subject_id": message.subject.subject_id,
         "source_event_id": message.source_event_id,
+        # These values are not identity proof.  They bind an interrupted
+        # RECEIVED replay to the exact case/conversation routing decision
+        # which was durably captured by the authenticated adapter.
+        "conversation_id": message.conversation_id,
+        "case_id": message.case_id,
     }
     if raw_payload.get("receipt") != expected or "source" not in raw_payload:
         raise ValueError("raw_payload receipt binding does not match authenticated message")
@@ -100,6 +105,10 @@ def receive_inbound_message(
     whereas a process-local replay cache cannot.  Exceptions propagate so a
     RECEIVED event is never falsely marked processed.
     """
+    if type(inbox_event_id) is not str or not inbox_event_id.strip():
+        raise ValueError("inbox_event_id must be non-blank")
+    if type(processed_at) is not str or not processed_at.strip():
+        raise ValueError("processed_at must be non-blank")
     _validate_receipt(
         message=message, environment=environment, producer=producer,
         raw_hash=raw_hash, raw_payload=raw_payload,

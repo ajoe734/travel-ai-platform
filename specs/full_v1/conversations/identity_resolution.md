@@ -116,6 +116,43 @@ python -m pytest -q tests/db/full_v1_conversations/test_inbound_receipt.py --tb=
 python -m pytest -q tests/full_v1/conversations --tb=short
 ```
 
+## 第 2 輪退修：耐久 conversation 接線 v1.4
+
+候選 `c39bf7271f1460bbf01fc25d545146b49eb4f912` 的 receipt 修正並沒有把
+0014 `identity_link`、0001 `case_conversation`／`case_record` 與對客 outbox 接到服務端。
+本節的 `services/conversations/durable.py` 是其實際呼叫端，而非另一份純函式說明。
+所有方法要求已開啟且已核對 actor 的 `full_v1.store_transaction`；不自行開交易或做外部 I/O。
+
+- `append_verified_identity` 先由 `case_repository.get_case` 核對 tenant 和 Case，再建立
+  `case_conversation`，最後以 `full_v1.append_identity` 追加 `VERIFIED` revision。可信 adapter
+  必須提供 UUID 型 `IdentityIds`；訊息 display name、text 和渠道內不透明 subject 都不會成為資料庫身分。
+- `PersistentIdentityResolver` 每次由最新 `identity_link` revision、開放的 Case、conversation
+  join、`order_record` 與 `work` 重查 `CaseView`。`revoke_identity` 以新 `REVOKED` revision
+  追加撤權，從另一 resolver 實例讀取也立即無 continuation；既有 inbox 原文不被更改。
+- `apply_handoff` 將 `handoff.apply_event` 的判定與 `full_v1.take_over`（Case `owner_revision`
+  與 `ownership`）放在同一交易，並追加 Case outbox。`queue_customer_reply` 於同一交易重新
+  執行 `decide_output` 和正式 `prepare_reply`，只把重新產生的公開 text 放進 outbox；內部備註、
+  成本、附件、CaseView、模型推理和 ACTION 都不在 payload。
+- `inbound._validate_receipt` 現同時綁定 conversation_id、case_id；inbox_event_id 和
+  processed_at 在入口均拒絕空白。故同一 raw hash 的 `RECEIVED` recovery 不能換 Case 或
+  conversation 而取得先前 continuation。
+
+| Finding／驗收項 | 正式位置與最小重現 | 本輪結果 | 未驗項與限制 |
+| --- | --- | --- | --- |
+| R1 Finding 3 / V1-AT-005、010–013、045 | `durable.py::{append_verified_identity,PersistentIdentityResolver,revoke_identity}`；`test_identity_link_revision_is_durable_across_resolvers` | 測試直接使用 0001/0014 schema、`full_v1.append_identity` 和新 resolver；VERIFIED → REVOKED 後新 resolver 拒絕 continuation。 | 本機沒有 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL`，PG case 已收集但 2 skipped；hosted disposable PG 必跑。 |
+| R1 Finding 3 / V1-AT-033、034、049、050 | `durable.py::{apply_handoff,queue_customer_reply}`，呼叫 `full_v1.take_over`、`handoff.apply_event/decide_output`、`outbox_inbox_repository.append_next_outbox_event`、`outbound.prepare_reply` | 人工接手與公開回覆現在有耐久服務呼叫端；reply payload 僅為已重建公開文字。 | 本輪 VM 只跑純函式 conversations suite；handoff/outbox 的真實 PG transaction 由 hosted DB 驗。 |
+| R1 Finding 3 / V1-AT-053 | `queue_customer_reply` 只接 `prepare_reply` 成功回傳值；既有 `insight_repository.asset_has_invalid_ancestor` 仍阻擋 `COMPLAINT_EVIDENCE` 行銷用途 | 無單號客訴維持公開固定引導，不讀私單；本模組沒有把附件升格為 MARKETING。 | complaint/asset 建檔與權利的 DB acceptance 屬既有 aftercare/sources suite，未以 mock 取代。 |
+| 新 receipt 綁定缺口 | `inbound.py::_validate_receipt`；`test_receipt_validates_schema_environment_hash_and_subject_binding` | 改 Case 或 conversation 的相同 capture 在 repository 前拒絕；空 inbox_event_id/processed_at 也拒絕。 | PG inbox suite同上。 |
+
+本輪本機命令（Python 3、`/tmp/fv1channels-venv`）：
+
+```text
+/tmp/fv1channels-venv/bin/python -m pytest -q tests/full_v1/conversations --tb=short
+# 359 passed
+/tmp/fv1channels-venv/bin/python -m pytest -q tests/db/full_v1_conversations/test_inbound_receipt.py -rs --tb=short
+# 2 skipped：VM 未設定 disposable PostgreSQL URL
+```
+
 ## 驗收紀錄
 
 基線沒有此模組或同等雙渠道入口。先跑下列窄測試的前兩例，退出 2，收集時缺模組，

@@ -3,9 +3,38 @@ from __future__ import annotations
 
 import uuid
 
-from db.repository import db as repo_db
+import psycopg
+
+from db.repository import case_repository, db as repo_db
+from db.repository import full_v1
+from services.conversations.durable import IdentityIds, PersistentIdentityResolver, append_verified_identity, revoke_identity
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Message, Subject, VerifiedLink
 from services.conversations.inbound import _canonical_hash, receive_inbound_message
+
+
+def test_identity_link_revision_is_durable_across_resolvers(conn, admin_database_url, tenant_a):
+    """0014, not a process-local revocation set, is the split authority."""
+    organization_id = str(uuid.uuid4())
+    actor_id = str(uuid.uuid4())
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        admin.execute("INSERT INTO operating_organization (id,name) VALUES (%s,%s)",
+                      (organization_id, f"conversation-{organization_id}"))
+        admin.execute("UPDATE tenant SET organization_id=%s WHERE id=%s", (organization_id, tenant_a))
+    case_id = str(uuid.uuid4())
+    subject = Subject(tenant_a, "trusted-web", "opaque-channel-subject")
+    ids = IdentityIds(*(str(uuid.uuid4()) for _ in range(5)))
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        case_repository.create_case(conn, tenant_id=tenant_a, case_id=case_id, case_type="BOOKING",
+                                    demand_revision=1,
+                                    current_owner={"actor_kind": "AI_AGENT", "actor_id": actor_id},
+                                    next_step={"summary": "conversation fixture"})
+        append_verified_identity(conn, tenant_id=tenant_a, case_id=case_id, ids=ids)
+        resolver = PersistentIdentityResolver(conn, lambda value: ids if value == subject else None)
+        message = Message(subject, "event-1", ids.conversation_id, "same", "continue", case_id)
+        assert resolver.resolve(message) == CaseView(tenant_a, case_id, ids.traveler_id, (), ())
+        revoke_identity(conn, tenant_id=tenant_a, case_id=case_id, ids=ids, revocation_id=str(uuid.uuid4()))
+        # A fresh resolver observes the appended REVOKED revision as well.
+        assert PersistentIdentityResolver(conn, lambda value: ids if value == subject else None).resolve(message) is None
 
 
 def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, tenant_a):
@@ -22,6 +51,7 @@ def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, tenan
     partner_message = Message(partner, "source-1", "partner-conversation", "Same name", "continue", case_id)
 
     def receive(message, *, producer, source, event_id=None):
+        event_id = event_id or str(uuid.uuid4())
         payload = {
             "source": source,
             "receipt": {
@@ -29,14 +59,18 @@ def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, tenan
                 "channel": message.subject.channel,
                 "subject_id": message.subject.subject_id,
                 "source_event_id": message.source_event_id,
+                "conversation_id": message.conversation_id,
+                "case_id": message.case_id,
             },
+            "inbox_event_id": event_id,
+            "processed_at": "2026-12-20T00:00:00+00:00",
         }
         with repo_db.tenant_transaction(conn, tenant_a):
             return receive_inbound_message(
                 conn,
                 resolver=resolver,
                 message=message,
-                inbox_event_id=event_id or str(uuid.uuid4()),
+                inbox_event_id=event_id,
                 connector_account_id=None,
                 environment="MOCK",
                 producer=producer,
