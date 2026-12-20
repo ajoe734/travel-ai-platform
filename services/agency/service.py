@@ -50,7 +50,7 @@ def _supply(conn, package, item, result):
         conn, tenant_id=binding["tenant_id"], work_id=binding["work_id"], case_id=binding["case_id"],
         supplier_id=result["supplier"], item_id=result["id"], revision=result["revision"],
         source_version_id=result["source_id"], source_version_revision=result["source_revision"],
-        quote_id=result["snapshot"], quote_revision=package["revision"], status=result["status"],
+        quote_id=result["snapshot"], quote_revision=result["quote_revision"], status=result["status"],
         evidence_id=result.get("evidence_id"), hold_until=result.get("hold_until"),
         external_ref=package["lines"][item]["offer"]["inventory_source"]["external_ref"])
 
@@ -78,6 +78,10 @@ def _issue(conn, work, previous, results, now, catalog, requirements, party, dea
             results[item] = old = old.copy()
             old.pop("PROMISED", None)  # 舊承諾保留在原版事件，不繼承到新版本。
             before = previous["lines"][item]
+            if old["status"] in {"REQUESTED", "PENDING", "UNKNOWN", "HELD"}:
+                # 新結果對應目前的完整報價，原查核與跟催仍使用同一操作鍵。
+                old.update(snapshot=snapshot, quote_revision=package["revision"],
+                           source_id=source_id, source_revision=revision)
             if before == line:
                 continue
             if old["status"] not in {"DECLINED", "CANCELLED", "EXPIRED"}:
@@ -94,6 +98,7 @@ def _issue(conn, work, previous, results, now, catalog, requirements, party, dea
         new_id = _id(snapshot, supplier)
         results[item] = dict(id=new_id, supplier=supplier, source_id=source_id,
                              source_revision=revision, snapshot=snapshot, revision=1,
+                             quote_revision=package["revision"],
                              operation="agency.inquiry:" + new_id, status="REQUESTED")
         # DECLINED、EXPIRED 改由新詢價接續時，同供應商沿用原分段版鏈。
         if old and old["supplier"] == supplier:
@@ -244,6 +249,11 @@ def _schedule(conn, work, state, results, now):
             else:
                 stale.append(spec)
     cancelled = holds.cancel_stale(conn, stale)
+    for spec in stale:
+        if spec.business_key in cancelled["cancelled"]:
+            conn.execute("""UPDATE operation_schedule SET state='CANCELLED'
+                            WHERE tenant_id=%s AND work_id=%s AND task_id=%s AND state='SCHEDULED'""",
+                         (work["tenant_id"], work["id"], spec.task_id))
     for spec, task in zip(wanted.values(), holds.persist_work(conn, wanted.values()), strict=True):
         result = results[spec.item]
         conn.execute("""INSERT INTO operation_schedule
@@ -268,16 +278,21 @@ def process(conn, *, tenant_id, actor_id, case_id, work_id, lead, issue=None, ev
         work = work_repository.get_work(conn, **key)
         now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
         package = previous = decision = None
-        results, history = {}, {}
+        results, history, snapshot_versions = {}, {}, {}
         for entry in work_repository.list_work_events(conn, **key):
             data = entry["payload"]
             if entry["event_type"] == PACKAGE:
                 previous, package = package, data["package"]
                 results, decision = data["results"].copy(), data["decision"]
+                for row in results.values():
+                    snapshot_versions.setdefault(row["snapshot"], package["revision"])
             elif entry["event_type"] == RESULT:
                 fact = data["event"]
                 history[fact["event_id"]] = data
                 results[fact["item"]] = data["result"]
+        # 舊事件未記錄快照版號，以該快照首次出現的組合版還原。
+        results = {item: dict(row, quote_revision=snapshot_versions[row["snapshot"]])
+                   for item, row in results.items()}
         closed = work["status"] in {"COMPLETED", "CANCELLED", "FAILED"}
         if issue is not None:
             if closed:
