@@ -163,9 +163,14 @@ def _unique_rows(sources, start=None, end=None):
             key = (row.id,)
             if isinstance(row, Order):
                 local = (source.ref, row.id)
-                key = ((row.verified_order_id, row.allocation_id)
+                # Keep identity domains disjoint.  A source-local, unlinked
+                # row such as ("o", "p1") is evidence of a separate payment,
+                # not a replica of the formally linked (verified="o",
+                # allocation="p1") payment.
+                key = (("allocation", row.verified_order_id, row.allocation_id)
                        if row.verified_order_id and row.allocation_id else
-                       ((row.verified_order_id,) if row.verified_order_id else local))
+                       (("verified", row.verified_order_id)
+                        if row.verified_order_id else ("local", *local)))
                 if local_ids.setdefault(local, key) != key:
                     raise ValueError("inconsistent order link")
             if key not in unique:
@@ -272,7 +277,13 @@ def _reconcile_order_granularity(rows):
                     and parse_timestamp(aggregate.at) == parse_timestamp(allocation.at)
                     for allocation in allocations
                 )
-                if carries_unallocated_cost or not (is_total_replica or is_slice_replica):
+                # A source may prove the amount is a replica while also
+                # explicitly reporting that its whole-order snapshot has not
+                # reconciled.  Retain that gap on the authoritative slices;
+                # otherwise amount equality would incorrectly claim complete
+                # coverage.
+                if (aggregate.unreconciled_order_snapshot or carries_unallocated_cost
+                        or not (is_total_replica or is_slice_replica)):
                     unresolved = True
 
         # A whole-order snapshot can be an amount replica while still saying

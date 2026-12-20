@@ -509,6 +509,31 @@ def test_refund_and_snapshot_gaps_survive_dedupe_in_both_source_orders():
             combined["known_cost_contribution"]["numerator"]["known_cost"],
             combined["known_cost_contribution"]["coverage"]["partial"]) == (1, 10, True)
 
+    # Even an amount-matching whole-order or single-slice replica can state
+    # that reconciliation is unresolved.  It does not add another sale, but
+    # it makes both financial axes partial.  A clean matching replica remains
+    # complete so this does not turn normal cross-channel dedupe into a gap.
+    clean = metrics((platform, replace(platform, ref="pms", rows=(replace(
+        aggregate, missing_refund_allocation=False),))))
+    assert (clean["refund_adjusted_revenue"]["numerator"]["value"],
+            clean["refund_adjusted_revenue"]["denominator"]["value"],
+            clean["known_cost_contribution"]["numerator"]["value"],
+            clean["refund_adjusted_revenue"]["coverage"]["complete"],
+            clean["known_cost_contribution"]["coverage"]["complete"]) == (100, 1, 90, True, True)
+    for replica in (
+        replace(aggregate, missing_refund_allocation=False, unreconciled_order_snapshot=True),
+        replace(p1, id="pms-p1", allocation_id=None, costs={},
+                unreconciled_order_snapshot=True),
+    ):
+        flagged_replica = metrics((platform, replace(platform, ref="pms", rows=(replica,))))
+        assert (flagged_replica["refund_adjusted_revenue"]["numerator"]["value"],
+                flagged_replica["refund_adjusted_revenue"]["denominator"]["value"],
+                flagged_replica["known_cost_contribution"]["numerator"]["value"],
+                flagged_replica["known_cost_contribution"]["coverage"]["partial"]) == (100, 1, 90, True)
+        assert all(item["coverage"]["unreconciled_order_snapshots"] == 2
+                   and item["coverage"]["complete"] is False
+                   for item in flagged_replica.values())
+
     # Same-allocation replicas retain their explicit reconciliation flag no
     # matter whether that source sorts before or after the formal source.
     for ref in ("aaa", "zzz"):
@@ -517,6 +542,17 @@ def test_refund_and_snapshot_gaps_survive_dedupe_in_both_source_orders():
         for item in metrics((platform, flagged)).values():
             assert item["coverage"]["unreconciled_order_snapshots"] == 1
             assert item["coverage"]["partial"] is True
+
+    # An unlinked local row must never share the formal allocation key space.
+    # This catches the accidental collision between local ("o", "p1") and
+    # formal verified_order_id="o", allocation_id="p1".
+    unlinked = replace(p1, verified_order_id=None, allocation_id=None)
+    for ref in ("o", "other"):
+        local = metrics((platform, replace(platform, ref=ref, rows=(unlinked,))))
+        assert (local["refund_adjusted_revenue"]["numerator"]["value"],
+                local["known_cost_contribution"]["numerator"]["value"],
+                local["refund_adjusted_revenue"]["denominator"]["value"],
+                local["refund_adjusted_revenue"]["coverage"]["unlinked_orders"]) == (140, 125, 2, 1)
 
     clean = metrics((platform, replace(platform, ref="pms", rows=(replace(
         p1, id="pms-o", revenue=100, allocation_id=None, costs={}),))))
