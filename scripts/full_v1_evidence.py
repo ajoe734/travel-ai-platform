@@ -41,9 +41,6 @@ INDEX = ROOT / "docs/verification/full-v1-traceability.json"
 EXTERNAL_OPERATIONS = ("read", "write", "verify", "transfer")
 STATUSES = ("passed", "failed", "skipped", "not_run", "external_pending")
 PYTEST_RESULT = re.compile(r"(?<!\S)(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?=$|\s)")
-PYTEST_PARAMETER_RESULT = re.compile(
-    r"(?<!\S)(?:PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+\("
-)
 PYTEST_PROGRESS = re.compile(r"\s+\[\s*\d+%\]\s*$")
 PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -241,14 +238,6 @@ def is_pytest_result_tail(tail):
     )
 
 
-def has_ambiguous_parameter_result(case):
-    """括號內的 `PASSED (reason)` 外觀與結果列無法可靠分界時，拒絕認列。"""
-    if "[" not in case:
-        return False
-    parameter = case.split("[", 1)[1][:-1]
-    return bool(PYTEST_PARAMETER_RESULT.search(parameter))
-
-
 def parse_pytest_result(line):
     """讀取一行 pytest -v 結果，不把參數 ID 或略過原因內的結果詞當成結果。
 
@@ -262,7 +251,6 @@ def parse_pytest_result(line):
         case = text[:match.start()].rstrip()
         if (
             is_pytest_nodeid(case)
-            and not has_ambiguous_parameter_result(case)
             and is_pytest_result_tail(text[match.end():])
         ):
             outcomes.append((case, match["result"]))

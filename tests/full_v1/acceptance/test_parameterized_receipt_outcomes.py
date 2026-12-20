@@ -14,7 +14,8 @@ finally:
 
 SHA = "a" * 40
 CASE = "tests/a.py::test_x[id PASSED (abc)]"
-PREFIX_CASE = "tests/a.py::test_x[id-same]"
+PREFIX_CASE = "tests/a.py::test_x[id PASSED (abc)-same]"
+AMBIGUOUS_CASE = "tests/a.py::test_skip[a] PASSED (abc)]"
 LOG = "\n".join((
     f"{CASE} SKIPPED (reason FAILED (nested PASSED)) [ 50%]",
     f"{PREFIX_CASE} PASSED [100%]",
@@ -42,15 +43,14 @@ def write_receipt(path, is_raw, log):
 
 
 @pytest.mark.parametrize("name,is_raw", (("receipt.json", False), ("receipt.log", True)))
-def test_read_receipt_rejects_ambiguous_parameter_result_without_truncating(tmp_path, name, is_raw):
+def test_read_receipt_preserves_parameterized_case_and_actual_outcome(tmp_path, name, is_raw):
     """JSON 與 CI 原始日誌都必須走 read_receipt 的同一條判讀路徑。"""
     path = tmp_path / name
     _, results, read_as_raw = write_receipt(path, is_raw, LOG)
 
     assert read_as_raw is is_raw
-    # `PASSED` 在參數 ID 中讓此行有兩個合法切分，不能截短認列為通過。
-    assert dict(results) == {PREFIX_CASE: ["PASSED"]}
-    assert CASE not in results
+    assert dict(results) == {CASE: ["SKIPPED"], PREFIX_CASE: ["PASSED"]}
+    assert CASE in results and results[CASE] != ["PASSED"]
 
 
 @pytest.mark.parametrize("name,is_raw", (("edge.json", False), ("edge.log", True)))
@@ -66,7 +66,8 @@ def test_read_receipt_uses_a_unique_structured_nodeid_cut(tmp_path, name, is_raw
         "tests/a.py::test_pass[a[0]] PASSED [ 50%]",
         "tests/a.py::test_pass[a]b] PASSED [ 50%]",
         "tests/a.py::test_普通[tests/test_flow.py::test_flow[V1-AT-001] XPASS] PASSED [ 50%]",
-        "tests/a.py::test_x[id PASSED (abc)] SKIPPED (reason) [ 50%]",
+        f"{CASE} SKIPPED (reason) [ 50%]",
+        f"{AMBIGUOUS_CASE} SKIPPED (reason) [ 50%]",
         f"{plain_case} SKIPPED (a) PASSED (b) [ 50%]",
         f"{plain_case}  PASSED [ 50%]",
         *(f"{case} PASSED [ 50%]" for case in unbalanced_cases),
@@ -88,8 +89,11 @@ def test_read_receipt_uses_a_unique_structured_nodeid_cut(tmp_path, name, is_raw
         "tests/a.py::test_pass[a[0]]": ["PASSED"],
         "tests/a.py::test_pass[a]b]": ["PASSED"],
         "tests/a.py::test_普通[tests/test_flow.py::test_flow[V1-AT-001] XPASS]": ["PASSED"],
+        CASE: ["SKIPPED"],
         plain_case: ["SKIPPED", "PASSED"],
         **{case: ["PASSED"] for case in unbalanced_cases},
         PREFIX_CASE: ["SKIPPED"],
     }
+    assert AMBIGUOUS_CASE not in results
+    assert "tests/a.py::test_skip[a]" not in results
     assert "E       AssertionError: tests/a.py::test_x[id]" not in results
