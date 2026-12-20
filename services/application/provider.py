@@ -1,10 +1,12 @@
 """可重啟的離線來源。以來源帳號和操作鍵保存回執，查無原紀錄不執行操作。"""
 from dataclasses import asdict
+from datetime import datetime, timezone
 from uuid import UUID, uuid5
 
 from psycopg.types.json import Jsonb
 
 from connectors.idempotency import request_hash
+from connectors.mocks.account import MockAccount
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from connectors.types import Pending, Succeeded, Unknown
 from db.repository import db, full_v1
@@ -36,16 +38,23 @@ def restore(cls, data):
 
 class OfflinePublication(OtaDelayedPublicationMock):
     def __init__(self, url, tenant):
-        super().__init__()
         self.url, self.tenant = url, tenant
         self.source = str(uuid5(UUID(tenant), "offline-publication"))
+        super().__init__(account=MockAccount(tenant, self.source, datetime.now(timezone.utc).isoformat(),
+            contract_version="service-revision-publication-v1", environment="test"))
+
+    def configure(self, conn):
+        if not conn.execute("""SELECT 1 FROM capability_evidence WHERE tenant_id=%s AND account_id=%s
+                AND operation='publication.update' AND environment='TEST'""", (self.tenant, self.source)).fetchone():
+            full_v1.record_capability(conn, tenant_id=self.tenant, descriptor=self.describe_capability("publication.update"),
+                                      contract_version=self.account.contract_version)
 
     def submit_publication(self, tenant_id, business_key, channel, service_version, now, simulate_response_lost=False):
         if tenant_id != self.tenant:
             raise PermissionError
 
         def submit():
-            mock = OtaDelayedPublicationMock()
+            mock = OtaDelayedPublicationMock(account=self.account)
             pending = mock.submit_publication(tenant_id, business_key, channel, service_version, now)
             mock.advance_review(tenant_id, business_key, "LIVE_VERIFIED")
             verified = mock.reconcile(tenant_id, business_key, pending.reconciliation_token, now)

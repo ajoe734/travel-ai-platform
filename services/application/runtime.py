@@ -39,6 +39,8 @@ def prepare(url, label):
                               FOR UPDATE OF w""", (tenant, store["work"], store["case"])).fetchone()
         if row != ("TEST", seed.DEFAULT):
             raise PermissionError("合成工作或據點不符")
+        from .provider import OfflinePublication
+        OfflinePublication(url, tenant).configure(conn)
         ids = identity(store)
         if not conn.execute("SELECT 1 FROM identity_link WHERE tenant_id=%s AND id=%s",
                             (tenant, ids.link_id)).fetchone():
