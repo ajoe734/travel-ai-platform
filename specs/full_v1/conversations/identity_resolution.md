@@ -158,6 +158,25 @@ AI 回覆交錯。
 | --- | --- | --- | --- |
 | R3 PG fixture／重送 | `test_inbound_receipt.py` | 本機 command 收集 2 個 PG case，均因未設定 disposable PG URL 而 skip；fixture 已用 `eng02_test_app_user` membership，cross-channel receipt 已改由 `PersistentIdentityResolver`、0014 identity_link 的 VERIFIED→REVOKED 與 fresh resolver 驗證，replay payload 僅雜湊穩定 capture。 | 必須由 hosted disposable PostgreSQL 執行 migrations 0001–0014。 |
 | R3 proof、revision 與耐久 resolver | `durable.py`、`test_durable.py` | `/tmp/fv1channels-venv/bin/python -m pytest -q tests/full_v1/conversations/test_durable.py --tb=short`：3 passed。涵蓋 proof/subject 分離、conversation mismatch 與撤權鎖定。 | SQL/RLS 並發行為只可由 PG acceptance 證明。 |
+
+### 第 3 輪持續修正：耐久所有權與客訴證據
+
+`queue_customer_reply` 不再接受呼叫端的記憶體 `read_state` 作為送出前權威。
+`read_handoff_state` 以鎖定的 `case_record.current_owner`／`owner_revision` 加上同案
+`Conversation.TAKEOVER`／`Conversation.RETURN` outbox ids 重建 `HandoffState`；Case lock 持續到
+公開文字寫入 outbox 的同一交易結束。因此人工接手不會被過期 callback 覆蓋，且 reply payload
+仍只有重新產生的公開文字。
+
+`test_no_order_complaint_and_attachment_remain_durable_non_marketing` 直接走 migration 0001 的
+`complaint`、0010 的 `asset` 與正式 `insight_repository.asset_has_invalid_ancestor`：無訂單客訴
+保留 `order_id IS NULL`、`UNVERIFIED`，附件固定為 `COMPLAINT_EVIDENCE`，schema 拒絕將其更新為
+`AVAILABLE`。這不是模型或前端的用途限制。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| R3 durable reply 權威讀取／V1-AT-049 | `durable.py::read_handoff_state`、`queue_customer_reply`；`test_durable.py::test_handoff_state_is_read_from_case_and_durable_event_ids` | 舊路徑可採用外部 `read_state` callback；新版只以已鎖 Case/outbox 重建 state，callback 不再是輸出授權來源。 | `/tmp/fv1channels-venv/bin/python -m pytest -q tests/full_v1/conversations --tb=short`：372 passed，exit 0（pytest 8.3.4）。 | READ COMMITTED 並發排程仍須 hosted disposable PG 以正式 RLS schema 證明。 |
+| V1-AT-053 無單號客訴與敏感附件 | `case_intake.py::{open_unverified_complaint,ingest_complaint_attachment}`；`test_inbound_receipt.py::test_no_order_complaint_and_attachment_remain_durable_non_marketing` | 先前僅有 unit mock；新版 PG case 直接寫入 `complaint`／`asset` 並驗證 schema 禁止 evidence 升為 AVAILABLE。 | scoped command：13 passed、3 skipped，exit 0；三個 DB tests 均因未設 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL` skipped。 | 本機無 disposable PostgreSQL；hosted `db-repository-tests` 必跑 0001–0014，不能列作本機 DB 通過。 |
+| 文件、引用與靜態內容 | 本文件、`scripts/validate_repository.py`、`git diff --check` | 不適用（內容及 repository 靜態核對）。 | `python3 scripts/validate_repository.py`：exit 0（12 originals、827 links、5 JavaScript）；`git diff --check`：exit 0。 | 不驗證真實渠道、身分提供者、送達或供應商。 |
 | R3 owner CAS／reply lock | `case_repository.py::take_over_ownership`、`durable.py::{apply_handoff,queue_customer_reply}` | `python3 -m compileall -q services/conversations/durable.py db/repository/case_repository.py` exit 0；`python3 scripts/validate_repository.py` passed。 | 本 VM 未有 DB URL；需 hosted PG 併發測試與 OrderTerms/reply outbox 實測。 |
 | R3 對客訂單條件與交還 UNKNOWN | `durable.py::{read_order_terms,resume_after_return,queue_customer_reply}`、`test_durable.py::{test_order_terms_are_loaded_from_matching_accepted_snapshot,test_order_terms_fail_closed_when_order_and_quote_money_differ,test_resume_after_return_requires_durable_unknown_reconciliation}` | 合成 connection 直接呼叫正式 adapter：只接受同 tenant/case/order、同額同幣別同精度的 immutable quote；reply 覆寫呼叫端 `read_terms`；交還只將持久 `execution_task.UNKNOWN` 轉成 reconciliation。 | DB SQL/RLS、CASE lock 和 outbox 的合併證據仍需 hosted disposable PostgreSQL。 |
 

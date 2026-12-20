@@ -4,24 +4,32 @@ from __future__ import annotations
 import uuid
 
 import psycopg
+import pytest
 
-from db.repository import case_repository
+from db.repository import case_repository, insight_repository
 from db.repository import full_v1
+from services.conversations.case_intake import ingest_complaint_attachment, open_unverified_complaint
 from services.conversations.durable import IdentityIds, PersistentIdentityResolver, append_verified_identity, revoke_identity
 from services.conversations.identity_resolution import CaseView, Message, Subject
 from services.conversations.inbound import _canonical_hash, receive_inbound_message
 
 
-def test_identity_link_revision_is_durable_across_resolvers(conn, admin_database_url, tenant_a):
-    """0014, not a process-local revocation set, is the split authority."""
+def _grant_store(admin_database_url, tenant_id):
+    """Create the organization and app-role membership required by 0014 RLS."""
     organization_id = str(uuid.uuid4())
     actor_id = str(uuid.uuid4())
     with psycopg.connect(admin_database_url, autocommit=True) as admin:
         admin.execute("INSERT INTO operating_organization (id,name) VALUES (%s,%s)",
                       (organization_id, f"conversation-{organization_id}"))
-        admin.execute("UPDATE tenant SET organization_id=%s WHERE id=%s", (organization_id, tenant_a))
+        admin.execute("UPDATE tenant SET organization_id=%s WHERE id=%s", (organization_id, tenant_id))
         admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,'eng02_test_app_user')",
-                      (tenant_a, actor_id))
+                      (tenant_id, actor_id))
+    return actor_id
+
+
+def test_identity_link_revision_is_durable_across_resolvers(conn, admin_database_url, tenant_a):
+    """0014, not a process-local revocation set, is the split authority."""
+    actor_id = _grant_store(admin_database_url, tenant_a)
     case_id = str(uuid.uuid4())
     subject = Subject(tenant_a, "trusted-web", "opaque-channel-subject")
     ids = IdentityIds(*(str(uuid.uuid4()) for _ in range(6)))
@@ -41,14 +49,7 @@ def test_identity_link_revision_is_durable_across_resolvers(conn, admin_database
 
 def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, admin_database_url, tenant_a):
     """F03/V1-AT-010--012,045: only proof joins channels; inbox owns replay."""
-    organization_id = str(uuid.uuid4())
-    actor_id = str(uuid.uuid4())
-    with psycopg.connect(admin_database_url, autocommit=True) as admin:
-        admin.execute("INSERT INTO operating_organization (id,name) VALUES (%s,%s)",
-                      (organization_id, f"conversation-{organization_id}"))
-        admin.execute("UPDATE tenant SET organization_id=%s WHERE id=%s", (organization_id, tenant_a))
-        admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,'eng02_test_app_user')",
-                      (tenant_a, actor_id))
+    actor_id = _grant_store(admin_database_url, tenant_a)
     web = Subject(tenant_a, "web-account", "web-user")
     partner = Subject(tenant_a, "partner-account", "partner-user")
     case_id = str(uuid.uuid4())
@@ -125,3 +126,37 @@ def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, admin
     fresh = PersistentIdentityResolver(conn, identities.get)
     with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
         assert fresh.resolve(later_partner) is None
+
+
+def test_no_order_complaint_and_attachment_remain_durable_non_marketing(conn, admin_database_url, tenant_a):
+    """V1-AT-053 uses real 0001/0010 rows, not an aftercare mock."""
+    actor_id = _grant_store(admin_database_url, tenant_a)
+    case_id, complaint_id, asset_id = (str(uuid.uuid4()) for _ in range(3))
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        case_repository.create_case(conn, tenant_id=tenant_a, case_id=case_id, case_type="COMPLAINT",
+                                    demand_revision=1,
+                                    current_owner={"actor_kind": "AI_AGENT", "actor_id": actor_id},
+                                    next_step={"summary": "complaint fixture"})
+        receipt = open_unverified_complaint(
+            conn, tenant_id=tenant_a, case_id=case_id, complaint_id=complaint_id,
+            customer_statement="service was not delivered", requested_outcome={"kind": "CONTACT"},
+            event_id=str(uuid.uuid4()), occurred_at="2026-12-20T00:00:00+00:00",
+        )
+        assert receipt.verification_state == "UNVERIFIED"
+        asset = ingest_complaint_attachment(
+            conn, tenant_id=tenant_a, asset_id=asset_id, source_ref="inbox:complaint-1",
+            content=b"customer evidence", media_kind="DOCUMENT",
+        )
+        complaint = conn.execute(
+            "SELECT order_id,verification_state FROM complaint WHERE tenant_id=%s AND id=%s",
+            (tenant_a, complaint_id),
+        ).fetchone()
+        assert complaint == (None, "UNVERIFIED")
+        assert asset["source_scope"] == "COMPLAINT_EVIDENCE"
+        assert insight_repository.asset_has_invalid_ancestor(conn, tenant_id=tenant_a, asset_id=asset_id)
+        # The migration itself rejects any attempt to promote this evidence to
+        # a publicly available asset, independent of an AI/model decision.
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with conn.transaction():
+                conn.execute("UPDATE asset SET lifecycle_status='AVAILABLE' WHERE tenant_id=%s AND id=%s",
+                             (tenant_a, asset_id))

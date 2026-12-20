@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from services.conversations.durable import (
     IdentityIds, PersistentIdentityResolver, append_verified_identity, apply_handoff,
-    queue_customer_reply, read_order_terms, resume_after_return, revoke_identity,
+    queue_customer_reply, read_handoff_state, read_order_terms, resume_after_return, revoke_identity,
 )
 from services.conversations.handoff import AiOutput, ContextItem, HandoffEvent, HandoffState, ResumePlan
 from services.conversations.identity_resolution import Message, Subject
@@ -76,6 +76,16 @@ def test_durable_handoff_writes_ownership_and_outbox(monkeypatch):
     assert any("INSERT INTO ownership" in sql for sql, _ in conn.calls)
 
 
+def test_handoff_state_is_read_from_case_and_durable_event_ids(monkeypatch):
+    conn = _Conn()
+    calls = []
+    monkeypatch.setattr("services.conversations.durable.case_repository.get_case", lambda *args, **kwargs:
+                        calls.append(kwargs) or {"owner_revision": 3, "current_owner": {"actor_kind": "HUMAN"}})
+    state = read_handoff_state(conn, tenant_id="t", case_id="c", for_update=True)
+    assert state == HandoffState("t", "c", "HUMAN", 3, frozenset())
+    assert calls == [{"tenant_id": "t", "case_id": "c", "for_update": True}]
+
+
 def test_durable_reply_is_blocked_by_human(monkeypatch):
     conn = _Conn()
     human = {"owner_revision": 1, "current_owner": {"actor_kind": "HUMAN"}}
@@ -83,7 +93,7 @@ def test_durable_reply_is_blocked_by_human(monkeypatch):
     monkeypatch.setattr("services.conversations.durable.prepare_reply", lambda **kwargs: (_ for _ in ()).throw(AssertionError("must not render while human owns reply")))
     output = AiOutput("t", "c", "REPLY", "turn", 1)
     assert queue_customer_reply(conn, subject=Subject("t", "web", "u"), output=output,
-                                resolver=object(), read_state=lambda *args: None, event_id="reply",
+                                resolver=object(), event_id="reply",
                                 occurred_at="now", reply_kwargs={}) is None
 
 

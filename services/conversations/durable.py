@@ -208,26 +208,42 @@ def revoke_identity(conn: Any, *, tenant_id: str, case_id: str, ids: IdentityIds
                                                     revocation_id=revocation_id), case_id=case_id)
 
 
+def read_handoff_state(conn: Any, *, tenant_id: str, case_id: str, for_update: bool = False) -> HandoffState | None:
+    """Reconstruct reply ownership from durable Case and handoff events only.
+
+    Outbox event ids are the replay record for handoffs.  Callers that will
+    write a reply or another handoff must request ``for_update`` so a staff
+    take-over cannot pass between this read and the following write.
+    """
+    case = case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id, for_update=for_update)
+    if case is None:
+        return None
+    rows = conn.execute(
+        """SELECT id::text FROM outbox_event WHERE tenant_id=%s AND aggregate_type='Case'
+           AND aggregate_id=%s AND event_type IN ('Conversation.TAKEOVER','Conversation.RETURN')""",
+        (tenant_id, case_id),
+    ).fetchall()
+    return HandoffState(
+        tenant_id, case_id,
+        "AI" if case["current_owner"].get("actor_kind") == "AI_AGENT" else "HUMAN",
+        int(case["owner_revision"]), frozenset(str(row[0]) for row in rows),
+    )
+
+
 def apply_handoff(conn: Any, *, event: HandoffEvent, work_id: str, owner: dict[str, Any],
                   occurred_at: str) -> HandoffState:
     """Apply handoff with Case owner_revision as the durable compare-and-set version."""
-    case = case_repository.get_case(conn, tenant_id=event.tenant_id, case_id=event.case_id, for_update=True)
-    if case is None:
+    current = read_handoff_state(conn, tenant_id=event.tenant_id, case_id=event.case_id, for_update=True)
+    if current is None:
         raise ValueError("case not found")
     if (event.kind == "TAKEOVER") != (owner.get("actor_kind") == "HUMAN"):
         raise ValueError("handoff owner actor_kind does not match event")
-    rows = conn.execute("""SELECT id::text FROM outbox_event WHERE tenant_id=%s AND aggregate_type='Case'
-                           AND aggregate_id=%s AND event_type IN ('Conversation.TAKEOVER','Conversation.RETURN')""",
-                        (event.tenant_id, event.case_id)).fetchall()
-    current = HandoffState(event.tenant_id, event.case_id,
-                           "AI" if case["current_owner"].get("actor_kind") == "AI_AGENT" else "HUMAN",
-                           int(case["owner_revision"]), frozenset(str(row[0]) for row in rows))
     transition = apply_event(current, event)
     if transition.outcome != "APPLIED":
         return current
     revision = case_repository.take_over_ownership(
         conn, tenant_id=event.tenant_id, case_id=event.case_id, new_owner=owner,
-        expected_owner_revision=int(case["owner_revision"]),
+        expected_owner_revision=current.version,
     )
     conn.execute(
         """INSERT INTO ownership (tenant_id,case_id,work_id,scope,owner_revision,actor_kind,actor_id)
@@ -246,19 +262,11 @@ def apply_handoff(conn: Any, *, event: HandoffEvent, work_id: str, owner: dict[s
 
 
 def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resolver: PersistentIdentityResolver,
-                         read_state: Callable[[str, str], HandoffState | None], event_id: str,
+                         event_id: str,
                          occurred_at: str, reply_kwargs: dict[str, Any]) -> str | None:
     """Render public text and append delivery intent in one transaction; no channel I/O occurs here."""
     # The Case row serializes a reply against a concurrent human take-over.
-    case = case_repository.get_case(conn, tenant_id=output.tenant_id, case_id=output.case_id, for_update=True)
-    if case is None:
-        return None
-    persisted = HandoffState(output.tenant_id, output.case_id,
-                             "AI" if case["current_owner"].get("actor_kind") == "AI_AGENT" else "HUMAN",
-                             int(case["owner_revision"]))
-    state = read_state(output.tenant_id, output.case_id)
-    if state is None or state != persisted:
-        state = persisted
+    state = read_handoff_state(conn, tenant_id=output.tenant_id, case_id=output.case_id, for_update=True)
     if state is None or not decide_output(state, output).allowed:
         return None
     # A caller may choose locale and scale lookup but cannot substitute an
@@ -268,7 +276,10 @@ def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resol
     if kwargs.get("purpose") == "ORDER_TERMS":
         kwargs["read_terms"] = lambda tenant, case_id, traveler, order: read_order_terms(
             conn, tenant, case_id, traveler, order)
-    text = prepare_reply(subject=subject, output=output, access=ReplyAccess(resolver, read_state), **kwargs)
+    # The Case lock stays held to commit.  Reusing this durable snapshot for
+    # both confirmation checks prevents a process-local handoff cache from
+    # reviving an AI turn after a staff take-over.
+    text = prepare_reply(subject=subject, output=output, access=ReplyAccess(resolver, lambda *_: state), **kwargs)
     if text is None:
         return None
     outbox_inbox_repository.append_next_outbox_event(
