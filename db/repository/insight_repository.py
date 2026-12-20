@@ -253,13 +253,13 @@ def read_improvement_order_rows(conn: Any, *, tenant_id: str, as_of: str) -> dic
         ).fetchall()
     ]
     refund_cols = [
-        "id", "order_id", "amount_minor_units", "currency",
+        "id", "payment_id", "order_id", "amount_minor_units", "currency",
         "currency_scale_ref", "updated_at",
     ]
     refunds = [
         row_as_dict(refund_cols, row)
         for row in conn.execute(
-            """SELECT r.id::text, p.order_id::text, r.amount_minor_units,
+            """SELECT r.id::text, r.payment_id::text, p.order_id::text, r.amount_minor_units,
                       r.currency, r.currency_scale_ref, r.updated_at
                FROM refund r
                JOIN payment p ON (p.tenant_id, p.id) = (r.tenant_id, r.payment_id)

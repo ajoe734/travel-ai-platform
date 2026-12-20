@@ -32,6 +32,13 @@ class Order:
     # known-cost contribution look complete.
     estimated_costs: dict[str, int] = field(default_factory=dict, kw_only=True)
     missing_costs: tuple[str, ...] = field(default=(), kw_only=True)
+    # A payment-basis snapshot may split one verified order into several
+    # captured-payment allocations. This formal payment id lets replicas
+    # deduplicate the same slice without inferring a proportion.
+    allocation_id: str | None = field(default=None, kw_only=True)
+    # A refund belongs to a payment in formal billing data. A legacy/external
+    # snapshot lacking that binding must leave adjusted revenue unknown.
+    missing_refund_allocation: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -109,6 +116,10 @@ def _validate(row):
     if isinstance(row, Order):
         if row.verified_order_id is not None:
             _require_text(row.verified_order_id)
+        if row.allocation_id is not None:
+            _require_text(row.allocation_id)
+        if type(row.missing_refund_allocation) is not bool:
+            raise ValueError("explicit refund allocation state required")
         _require_text(row.currency, *row.costs, *row.estimated_costs, *row.missing_costs)
         if not isinstance(row.currency_scale_ref, str) or not row.currency_scale_ref.strip():
             raise ValueError("missing currency_scale_ref: verify source snapshot")
@@ -143,7 +154,9 @@ def _unique_rows(sources, start, end):
             key = (row.id,)
             if isinstance(row, Order):
                 local = (source.ref, row.id)
-                key = (row.verified_order_id,) if row.verified_order_id else local
+                key = ((row.verified_order_id, row.allocation_id)
+                       if row.verified_order_id and row.allocation_id else
+                       ((row.verified_order_id,) if row.verified_order_id else local))
                 if local_ids.setdefault(local, key) != key:
                     raise ValueError("inconsistent order link")
             if key not in unique:
@@ -180,6 +193,8 @@ def _unique_rows(sources, start, end):
                     costs=costs,
                     estimated_costs=estimates,
                     missing_costs=tuple(sorted(set(previous.missing_costs) | set(row.missing_costs))),
+                    missing_refund_allocation=(previous.missing_refund_allocation
+                                               or row.missing_refund_allocation),
                 )
             elif parse_timestamp(previous.at) != instant or replace(previous, at=row.at) != row:
                 raise ValueError("conflicting work or case snapshot")
@@ -207,15 +222,22 @@ def _measures(kind, rows):
             by_unit[order.currency, order.currency_scale_ref].append(order)
         for currency, scale in sorted(by_unit) or [(None, None)]:
             orders = by_unit[currency, scale]
-            count = len(orders)
+            # A payment allocation is not another order.  Keep the order
+            # denominator stable for same-day split captures and across-period
+            # totals, while each allocation still contributes its own amount.
+            count = len({(order.verified_order_id or order.id) if order.allocation_id is not None
+                         else ("unallocated-row", index)
+                         for index, order in enumerate(orders)})
             links = {"unlinked_orders": sum(o.verified_order_id is None for o in orders)}
             gross = sum(o.revenue for o in orders)
             refunds = sum(o.refund for o in orders)
-            revenue = gross - refunds
+            missing_refunds = sum(o.missing_refund_allocation for o in orders)
+            revenue = gross - refunds if not missing_refunds else None
             unit = {"currency": currency, "currency_scale_ref": scale, "unit": "minor"}
             yield ("Revenue", "refund_adjusted_revenue", "orders", count, count,
                    {"value": revenue if count else None, "revenue": gross if count else None,
-                    "refund": refunds if count else None, **unit}, links)
+                    "refund": refunds if count and not missing_refunds else None, **unit},
+                   {**links, "missing_refund_allocations": missing_refunds})
             missing = Counter()
             estimates = Counter()
             known = []
@@ -237,7 +259,7 @@ def _measures(kind, rows):
                 for o in orders
             )
             yield ("Profit", "known_cost_contribution", "orders", count, covered,
-                   {"value": revenue - sum(known) if known else None,
+                   {"value": revenue - sum(known) if revenue is not None and known else None,
                     "known_cost": sum(known) if known else None,
                     "estimated_cost": sum(estimates.values()) if estimates else None, **unit},
                    {**links, "missing_costs": dict(sorted(missing.items())),
@@ -336,6 +358,7 @@ def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, mini
         population = details.get("total_cases", count)
         partial = (bool(stale) or covered < population or details.get("minutes_covered", count) < count
                    or any(s.status == "partial" for s in group))
+        partial |= bool(details.get("missing_refund_allocations"))
         failed = any(s.status == "failed" for s in group)
         disconnected = any(s.status == "disconnected" for s in group)
         partial |= bool(rows) and (failed or disconnected)

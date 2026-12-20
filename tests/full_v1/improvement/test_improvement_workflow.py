@@ -245,6 +245,83 @@ def test_payment_date_basis_drives_cross_day_revenue_and_profit_coverage():
         assert payment_day["numerator"]["value"] == (100 if metric_key == "refund_adjusted_revenue" else None)
 
 
+def test_payment_basis_splits_captures_without_early_amount_or_unfounded_cost_refund_allocation():
+    """Payment periods use formal captures; order totals retain the order view."""
+    data = _mock_order_data()
+    data["payments"] = [
+        {**data["payments"][0], "id": "p1", "captured_amount_minor_units": 40,
+         "created_at": "2026-01-01T10:05:00Z"},
+        {**data["payments"][0], "id": "p2", "captured_amount_minor_units": 60,
+         "created_at": "2026-01-02T10:05:00Z"},
+    ]
+    data["refunds"] = []
+    data["attributions"] = []
+    data["settlements"] = []
+    data["costs"] = []
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=data):
+        payment_source, = build_store_sources(
+            None, tenant_id="t", store_id="t", timezone="UTC", version="v1",
+            as_of="2026-01-03T00:00:00Z", include_kinds=("order",), date_basis="payment",
+        )
+        order_source, = build_store_sources(
+            None, tenant_id="t", store_id="t", timezone="UTC", version="v1",
+            as_of="2026-01-03T00:00:00Z", include_kinds=("order",), date_basis="order",
+        )
+    assert [(row.id, row.revenue, row.allocation_id) for row in payment_source.rows] == [
+        ("p1", 40, "p1"), ("p2", 60, "p2"),
+    ]
+    assert [(row.id, row.revenue) for row in order_source.rows] == [("ord-1", 100)]
+
+    periods = calculate_periods(
+        (payment_source,), tenant_id="t", store_id="t", case_id="c",
+        boundaries=(date(2026, 1, 1), date(2026, 1, 2), date(2026, 1, 3)), minimum_sample=1,
+    )
+    revenue = [[item for item in period if item["metric_key"] == "refund_adjusted_revenue"][0]
+               for period in periods]
+    assert [item["numerator"]["value"] for item in revenue] == [40, 60]
+    assert [item["denominator"]["value"] for item in revenue] == [1, 1]
+    assert all(item["coverage"]["complete"] for item in revenue)
+
+    # The same formal allocation copied by PMS deduplicates across periods.
+    pms = replace(payment_source, ref="pms", rows=payment_source.rows)
+    total = calculate_observations(
+        (payment_source, pms), tenant_id="t", store_id="t", case_id="c",
+        start=date(2026, 1, 1), end=date(2026, 1, 3), minimum_sample=1,
+    )
+    total_revenue = next(item for item in total if item["metric_key"] == "refund_adjusted_revenue")
+    assert total_revenue["numerator"]["value"] == 100
+    assert total_revenue["denominator"]["value"] == 1
+
+    same_day = replace(payment_source, rows=(
+        payment_source.rows[0], replace(payment_source.rows[1], at="2026-01-01T11:05:00Z"),
+    ))
+    same_day_revenue = next(item for item in calculate_observations(
+        (same_day,), tenant_id="t", store_id="t", case_id="c",
+        start=date(2026, 1, 1), end=date(2026, 1, 2), minimum_sample=1,
+    ) if item["metric_key"] == "refund_adjusted_revenue")
+    assert (same_day_revenue["numerator"]["value"], same_day_revenue["denominator"]["value"]) == (100, 1)
+
+    # Refunds lacking a formal payment link and order-scoped costs are gaps,
+    # never repeated on both days or assigned to the first capture.
+    data["refunds"] = [{"id": "r1", "order_id": "ord-1", "amount_minor_units": 10,
+                        "currency": "TWD", "currency_scale_ref": "twd-v1",
+                        "updated_at": "2026-01-02T11:00:00Z"}]
+    data["costs"] = [{"id": "cost", "order_id": "ord-1", "cost_kind": "MODEL",
+                      "cost_status": "ACTUAL", "amount_minor_units": 20,
+                      "currency": "TWD", "currency_scale_ref": "twd-v1"}]
+    split = _build_order_rows(data, date_basis="payment", required_cost_kinds=())
+    assert all(row.refund == 0 and row.missing_refund_allocation is True for row in split)
+    assert all(row.costs == {} and row.missing_costs == ("payment_cost_allocation",) for row in split)
+    uncertain_refunds = calculate_periods(
+        (replace(payment_source, rows=split),), tenant_id="t", store_id="t", case_id="c",
+        boundaries=(date(2026, 1, 1), date(2026, 1, 2), date(2026, 1, 3)), minimum_sample=1,
+    )
+    uncertain_revenue = [next(item for item in period if item["metric_key"] == "refund_adjusted_revenue")
+                         for period in uncertain_refunds]
+    assert all(item["numerator"]["value"] is None and item["coverage"]["partial"]
+               for item in uncertain_revenue)
+
+
 def test_workflow_validation_guards_fail_before_db_access():
     svc = InsightService()
     with pytest.raises(InsightError, match="CASH_SAVINGS_REQUIRES_EVIDENCE"):

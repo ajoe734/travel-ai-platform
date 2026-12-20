@@ -162,19 +162,40 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
             if required_name not in costs and required_name not in estimated_costs:
                 missing_costs.append(required_name)
 
-        at_value = order_payments[0]["created_at"] if date_basis == "payment" else order["created_at"]
-        result.append(Order(
-            id=order_id,
-            at=_iso(at_value),
-            currency=currency,
-            currency_scale_ref=scale_ref,
-            revenue=captured,
-            refund=refunded,
-            costs=costs,
-            verified_order_id=order_id,
-            estimated_costs=estimated_costs,
-            missing_costs=tuple(sorted(missing_costs)),
-        ))
+        if date_basis == "order" or len(order_payments) == 1:
+            at_value = order_payments[0]["created_at"] if date_basis == "payment" else order["created_at"]
+            result.append(Order(
+                id=order_id, at=_iso(at_value), currency=currency, currency_scale_ref=scale_ref,
+                revenue=captured, refund=refunded, costs=costs, verified_order_id=order_id,
+                estimated_costs=estimated_costs, missing_costs=tuple(sorted(missing_costs)),
+            ))
+            continue
+
+        # A payment-basis period recognizes each capture when it happened.
+        # Refunds are safely allocable only when their formal payment_id is
+        # present; costs and settlements remain order-scoped, so do not divide
+        # or repeat them across captures.
+        refunds_by_payment: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        unallocated_refunds = False
+        for refund in refunds_by_order.get(order_id, ()):
+            payment_id = refund.get("payment_id")
+            if payment_id is None or payment_id not in {payment["id"] for payment in order_payments}:
+                unallocated_refunds = True
+            else:
+                refunds_by_payment[payment_id].append(refund)
+        for payment in order_payments:
+            allocated_refunds = 0
+            for refund in refunds_by_payment[payment["id"]]:
+                if (refund["currency"], refund["currency_scale_ref"]) != (currency, scale_ref):
+                    raise ValueError(f"conflicting refund currency/scale on order {order_id}")
+                allocated_refunds += refund["amount_minor_units"]
+            result.append(Order(
+                id=payment["id"], at=_iso(payment["created_at"]), currency=currency,
+                currency_scale_ref=scale_ref, revenue=payment["captured_amount_minor_units"],
+                refund=allocated_refunds, costs={}, verified_order_id=order_id,
+                estimated_costs={}, missing_costs=("payment_cost_allocation",),
+                allocation_id=payment["id"], missing_refund_allocation=unallocated_refunds,
+            ))
     return tuple(result)
 
 
