@@ -401,7 +401,12 @@ def reopen_restricted(conn, tenant, row):
     """呼叫端已重驗批准、版本、帳號及能力。唯讀人工分項不可自動改走寫入。"""
     return conn.execute("""UPDATE channel_publication SET status='NOT_STARTED',
         failure_reason=NULL, revision=revision+1 WHERE tenant_id=%s AND id=%s AND revision=%s
-        AND status='BLOCKED' AND submitted_version IS NULL
+        AND status='BLOCKED' AND (submitted_version IS NULL OR (
+            submitted_version=desired_version AND observed_version IS NULL AND reconciliation_token IS NULL
+            AND EXISTS (SELECT 1 FROM execution_task t
+                WHERE t.tenant_id=channel_publication.tenant_id AND t.operation='publication.update'
+                  AND t.business_key=channel_publication.business_key AND t.status='READY'
+                  AND t.request_snapshot->>'publication_id'=channel_publication.id::text)))
         AND failure_reason NOT LIKE 'CAPABILITY_UNAVAILABLE:UNSUPPORTED:%%'
         RETURNING revision""", (tenant, row["id"], row["revision"])).fetchone()
 

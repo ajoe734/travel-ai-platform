@@ -71,10 +71,15 @@ def register(ctx, publication_id):
         base_version=row["base_version"], channel=row["channel"], account=row["connector_account_id"])
     PublicationService(ctx)._check_draft(conn, tenant, row, row["channel"])
     source, revision = repo.channel_source(conn, tenant, row, plan)
+    owner = conn.execute("""SELECT c.owner_revision FROM work w
+        JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
+        WHERE w.tenant_id=%s AND w.id=%s FOR SHARE OF w,c""", (tenant, work)).fetchone()
+    if owner is None:
+        raise PublicationError("OWNER_REVISION_STALE")
     task = tasks.create_execution_task(conn, tenant_id=tenant, task_id=str(uuid4()), work_id=work,
         kind="ACTION", operation=operation, business_key=row["business_key"], request_hash=payload_hash(plan),
         request_snapshot=plan, postcondition_version="v1", postcondition={"external_ref": plan["external_ref"], "content": requested(plan)},
-        deadline=plan["expires_at"])
+        deadline=plan["expires_at"], owner_revision=owner[0])
     conn.execute("""INSERT INTO operation_schedule VALUES (%s,%s,%s,%s,%s,%s,'SCHEDULED')""",
                  (tenant, work, task["id"], source, revision, plan["due_at"]))
     event(ctx, task, "publication.control", now, control="ACTIVE")
