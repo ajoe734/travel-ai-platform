@@ -1,8 +1,12 @@
 """以正式來源、批准、ExecutionTask 及排程重啟，僅渠道和政策端點採模擬。"""
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
+from psycopg.types.json import Jsonb
+
+from db.repository import approval_repository, case_repository, work_repository
 
 from connectors.mocks.account import MockAccount
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
@@ -12,7 +16,8 @@ from db.repository.outbox_inbox_repository import list_outbox_events
 from services.insights import InsightService
 from services.publication.service import PublicationError, PublicationService
 from services.publication.schedule import control, follow_order_change, prepare, register, report_manual
-from services.publication.worker import run_due
+from services.publication.worker import run_due, _claim, _perform, _save
+from services.publication.schedule import detail
 from tests.db.full_v1_source_context.test_context import fact, install, put, stores
 from tests.db.test_insight_workflow import _approval
 
@@ -28,7 +33,7 @@ class Channel(OtaDelayedPublicationMock):
         self.calls.append(("write", key))
         if self.case == "timeout":
             raise TimeoutError
-        if self.case == "retry" and len(self.calls) == 1:
+        if self.case in ("retry", "retry_guard") and len(self.calls) == 1:
             return Failed("BUSY", "稍後", True, SideEffectDisposition.NOT_APPLIED, ("ref",), now)
         return Pending(external, "review", "審核中", ("ref",), now)
 
@@ -37,12 +42,31 @@ class Channel(OtaDelayedPublicationMock):
         return self.read_channel(tenant, "OTA", self.source, now)
 
     def read_channel(self, tenant, channel, external, now):
-        return Succeeded(external, dict(tenant_id=tenant, channel=channel, account=self.account.account_id,
-            environment="MOCK", content={"description": "人工異動" if self.case == "stale" else "新版"}, observed_sales_state="LIVE_VERIFIED"),
+        result = Succeeded(external, dict(tenant_id=tenant, channel=channel, account=self.account.account_id,
+            environment="MOCK", content={"description": "人工異動" if self.case in ("stale", "readonly_diff") else "新版"}, observed_sales_state="LIVE_VERIFIED"),
             ("readback",), now, "2")
+        # 模擬不經 dataclass 建構驗證的外部反序列化結果。
+        if self.case in ("empty", "blank", "readonly_bad"):
+            object.__setattr__(result, "evidence_refs", () if self.case == "empty" else (" ",))
+        if self.case == "bad_time":
+            return replace(result, observed_at="invalid")
+        return result
 
 
-@pytest.mark.parametrize("case", ["retry", "stop", "timeout", "revoked", "policy", "check", "manual", "relogin", "changed", "stale", "stop_before"])
+def make_due(session, scope, tenant, tid, now):
+    with session.command(scope) as ctx:
+        state, _, _ = repo.schedule_row(ctx.conn, tenant, tid)
+        repo.advance_schedule(ctx.conn, tenant, tid, state, now)
+        task = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=tid)
+        tasks.update_task_status(ctx.conn, tenant_id=tenant, task_id=tid, expected_revision=task["revision"],
+                                 new_status=task["status"], next_run_at=now.isoformat())
+
+CHECKS = ("check", "empty", "blank", "bad_time", "readonly_diff", "readonly_bad")
+
+
+@pytest.mark.parametrize("case", ["retry", "stop", "timeout", "revoked", "policy", *CHECKS,
+    "owner", "owner_stale", "retry_guard", "live_denied", "live_pause", "live_stop",
+    "auth_ok", "auth_mismatch", "auth_expired", "auth_revoked", "manual", "relogin", "changed", "stale", "stop_before"])
 def test_periodic_work(stores, case):
     session, store, other = stores
     tenant, work, account = store["store"], store["work"], store["account"]
@@ -53,7 +77,7 @@ def test_periodic_work(stores, case):
         source = put(ctx, store, [fact("舊版", service=service_id, channel="OTA", predicate="description",
             valid_from=now-timedelta(days=1), valid_to=now+timedelta(days=1))], kind="SYSTEM")
         channel = Channel(MockAccount(tenant, account, now.isoformat(), environment="test"), case, source)
-        if case == "manual":
+        if case == "manual" or case.startswith("readonly"):
             channel.configure("publication.update", support=SupportLevel.UNSUPPORTED)
         for op in ("publication.update", "publication.read"):
             full_v1.record_capability(conn, tenant_id=tenant, descriptor=channel.describe_capability(op),
@@ -61,7 +85,7 @@ def test_periodic_work(stores, case):
         change = dict(account=account, environment="MOCK", external_ref=source, if_match="1",
             interval_seconds=60, due_at=now.isoformat(), expires_at=(now+timedelta(hours=1)).isoformat(),
             contract_version="v1", api_product_version="mock-v1", patch={"description": "新版"},
-            mode="CHECK" if case == "check" else "UPDATE", notify="EXCEPTIONS")
+            mode="CHECK" if case in CHECKS else "UPDATE", notify="EXCEPTIONS")
         insights = InsightService()
         proposal = insights.propose_change(conn, tenant_id=tenant, case_id=store["case"], work_id=work,
             insight_id=None, evidence_refs=[{"ref": source}], hypothesis_refs=[],
@@ -73,11 +97,30 @@ def test_periodic_work(stores, case):
         approval, when = _approval(conn, tenant, work, service_id, 2, content, [("OTA", account)])
         target = dict(channel="OTA", connector_account_id=account, environment="MOCK")
         repo.set_channel_access(conn, tenant_id=tenant, **target, publication_enabled=True, reason=None)
+        if case.startswith("owner"):
+            for actor in ("HUMAN", "AI"):
+                case_repository.take_over_ownership(conn, tenant_id=tenant, case_id=store["case"],
+                                                    new_owner={"actor_kind": actor})
         outcome = prepare(ctx, proposal_id=proposal["id"],
             expected_revision=2, now=when, base_content={}, service_id=service_id, version=2,
             approval_id=approval, targets=[target], connectors={("OTA", account, "MOCK"): channel})
         (pid, tid), = outcome["tasks"].items()
         assert register(ctx, pid) == tid
+        if case == "owner_stale":
+            case_repository.take_over_ownership(conn, tenant_id=tenant, case_id=store["case"],
+                                                new_owner={"actor_kind": "HUMAN"})
+        if case.startswith("auth_"):
+            ref = approval
+            if case == "auth_mismatch":
+                ref, _ = _approval(conn, tenant, work, service_id, 2, content, [("OTHER", account)])
+            auth = str(uuid4())
+            expiry = now + timedelta(minutes=-1 if case == "auth_expired" else 30)
+            conn.execute("""INSERT INTO execution_authorization
+                (tenant_id,id,work_id,root_business_key,capabilities,approval_refs,manifest_hash,expiry,issued_at)
+                VALUES (%s,%s,%s,'publish','["publication.update"]',%s,repeat('a',64),%s,%s)""",
+                (tenant, auth, work, Jsonb([dict(tenant_id=tenant, id=ref)]), expiry, now-timedelta(minutes=2)))
+            conn.execute("UPDATE work SET authority_context=%s WHERE tenant_id=%s AND id=%s",
+                (Jsonb(dict(execution_authorization_id=dict(tenant_id=tenant, id=auth))), tenant, work))
         key = repo.get_publication(conn, tenant_id=tenant, publication_id=pid)["business_key"]
         with pytest.raises(PublicationError, match="CONDITIONAL_DISPATCH_REQUIRED"):
             PublicationService(ctx).record_connector_result(conn, tenant_id=tenant, publication_id=pid,
@@ -112,7 +155,54 @@ def test_periodic_work(stores, case):
                 valid_from=now-timedelta(days=1), valid_to=now+timedelta(days=1))], kind="SYSTEM", key=source, rev=2)
         if case == "revoked":
             repo.set_channel_access(ctx.conn, tenant_id=tenant, **target, publication_enabled=False, reason="撤回")
+        if case == "auth_revoked":
+            approval_repository.revoke_approval(ctx.conn, tenant_id=tenant, revocation_id=str(uuid4()),
+                approval_id=approval, revoked_by={"actor_kind": "HUMAN_MERCHANT", "actor_id": "merchant"},
+                reason="撤回", effective_at=when)
+        if case.startswith("readonly"):
+            pending = detail(ctx, tid)
+            assert pending["state"] == "AWAITING_VERIFICATION" and "copy" not in pending
     first = run()
+    if case in ("owner", "auth_ok"):
+        assert first["status"] == "PENDING" and channel.calls == [("write", key)]
+        return
+    if case.startswith("auth_") or case == "owner_stale":
+        reason = "OWNER_REVISION_STALE" if case == "owner_stale" else "EXECUTION_AUTHORIZATION_INVALID"
+        assert first["last"]["reason"] == reason and not channel.calls
+        return
+    if case in CHECKS and case != "check":
+        assert first["state"] == ("DIFFERENT" if case == "readonly_diff" else "UNVERIFIED")
+        assert not first["readback"] and first["schedule_state"] == "SCHEDULED"
+        with session.command(scope) as ctx:
+            task = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=tid)
+            assert not task["lease_holder"] and task["status"] != "DONE"
+            assert not any(e["task_id"] == tid for e in work_repository.list_completion_evidence(
+                ctx.conn, tenant_id=tenant, work_id=work))
+        return
+
+    def due():
+        make_due(session, scope, tenant, tid, now)
+
+    def reject_after_claim(command=None):
+        with session.command(scope) as ctx:
+            claim = _claim(ctx, tid, channel, lambda *args: True)
+            assert claim
+        if command:
+            with session.command(scope) as ctx:
+                control(ctx, tid, command)
+        result = _perform(session, scope, claim, channel, lambda *args: False)
+        assert result.code == "PUBLICATION_GUARD_REJECTED"
+        with session.command(scope) as ctx:
+            _save(ctx, claim, result)
+            return detail(ctx, tid)
+
+    if case == "retry_guard":
+        assert first["status"] == "FAILED" and first["submitted_version"] == 2
+        due()
+        assert reject_after_claim()["status"] == "BLOCKED"
+        due()
+        assert run()["status"] == "PENDING" and channel.calls == [("write", key)] * 2
+        return
     if case == "manual":
         assert first["report"]["ref"] == "merchant:reported" and first["readback"]["ref"] == source
         assert first["status"] == "BLOCKED" and first["state"] == "VERIFIED" and not channel.calls
@@ -134,17 +224,11 @@ def test_periodic_work(stores, case):
             assert [n["event_type"] for n in notices] == ["publication.order_change", "publication.exception"]
     if case == "timeout":
         assert first["status"] == "UNKNOWN" and len(channel.calls) == 1
+        due()
+        assert run()["status"] == "LIVE" and channel.calls == [("write", key), ("read", key)]
         return
     assert first["status"] == ("FAILED" if case == "retry" else "PENDING")
     assert run()["status"] == first["status"] and len(channel.calls) == 1
-
-    def due():
-        with session.command(scope) as ctx:
-            state, _, _ = repo.schedule_row(ctx.conn, tenant, tid)
-            repo.advance_schedule(ctx.conn, tenant, tid, state, now)
-            task = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=tid)
-            tasks.update_task_status(ctx.conn, tenant_id=tenant, task_id=tid, expected_revision=task["revision"],
-                                     new_status=task["status"], next_run_at=now.isoformat())
 
     if case in ("stop", "relogin", "stale"):
         with session.command(scope) as ctx:
@@ -159,6 +243,16 @@ def test_periodic_work(stores, case):
         return
     assert run()["status"] == "LIVE"
     due()
+    if case.startswith("live_"):
+        command = {"live_pause": "PAUSED", "live_stop": "STOPPED"}.get(case)
+        view = reject_after_claim(command)
+        assert view["state"] == "LIVE" and not view["last"].get("check")
+        assert view["reason"] == ("SCHEDULE_INACTIVE" if command else "POLICY_DENIED")
+        with session.command(scope) as ctx:
+            notices = list_outbox_events(ctx.conn, tenant_id=tenant, aggregate_type="publication_schedule",
+                                         aggregate_id=tid)
+            assert [n["event_type"] for n in notices] == ["publication.order_change"]
+        return
     assert run()["status"] == "LIVE"
     assert channel.calls == [("write", key)] * (2 if case == "retry" else 1) + [
         ("read", key)]
