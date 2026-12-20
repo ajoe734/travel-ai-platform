@@ -125,12 +125,12 @@ def _release_in_flight_kwargs(current: dict[str, Any]) -> tuple[str, dict[str, A
     return current["status"], kwargs
 
 
-def _is_verified_live_result(current: dict[str, Any], result: Succeeded) -> bool:
+def _is_verified_live_result(current: dict[str, Any], result: Succeeded, expected="LIVE_VERIFIED") -> bool:
     """Verify explicit LIVE_VERIFIED sales state and non-contradictory tenant/channel/version."""
     if not isinstance(result.data, dict):
         return False
     sales_state = result.data.get("observed_sales_state")
-    if not isinstance(sales_state, str) or sales_state.strip() != "LIVE_VERIFIED":
+    if not isinstance(sales_state, str) or sales_state.strip() != expected:
         return False
     observed_tenant = result.data.get("tenant_id")
     if observed_tenant is not None:
@@ -223,6 +223,18 @@ def _assert_approval_integrity(conn: Any, *, tenant_id: str, approval_id: str, n
 @dataclass
 class PublicationService:
     context: Any = None
+    schedule_task_id: str | None = None
+
+    def _require_schedule(self, conn, tenant_id, row):
+        if not row.get("conditional") and "channel_changes" not in (row.get("content") or {}):
+            return
+        if (not self.schedule_task_id or not self.context or self.context.conn is not conn
+                or self.context.tenant != tenant_id):
+            raise PublicationError("CONDITIONAL_DISPATCH_REQUIRED")
+        from .schedule import load
+        task, bound, *_ = load(self.context, self.schedule_task_id)
+        if bound["id"] != row["id"] or task["operation"] != "publication.update":
+            raise PublicationError("SCHEDULE_CONFLICT")
 
     def channel_handoff(self, conn, *, tenant_id: str, publication_id: str) -> dict[str, Any]:
         """Rebuild one channel view without dispatching or changing its durable status."""
@@ -385,6 +397,7 @@ class PublicationService:
         if current is None or current["revision"] != intent.expected_revision or current["status"] != "NOT_STARTED":
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         _resolved_row_tenant(current, tenant_id)
+        self._require_schedule(conn, tenant_id, current)
         if intent.purpose != "DISPATCH":
             raise PublicationError("RECONCILIATION_INTENT_CANNOT_DISPATCH")
         try:
@@ -437,6 +450,8 @@ class PublicationService:
                                                     current["desired_version"], current["revision"],
                                                     tenant_id=_resolved_row_tenant(current, tenant_id))):
                     raise PublicationError("PUBLICATION_VERSION_CONFLICT")
+                if "channel_changes" in current["content"]:
+                    raise PublicationError("CONDITIONAL_DISPATCH_REQUIRED")
                 checked_at = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
                 PublicationService(ctx)._check_dispatch(conn, tenant_id, current, checked_at)
             connector.ensure_capability("publication.update", SideEffect.WRITE)
@@ -475,6 +490,7 @@ class PublicationService:
         if current is None:
             raise PublicationError("PUBLICATION_NOT_FOUND")
         _resolved_row_tenant(current, tenant_id)
+        self._require_schedule(conn, tenant_id, current)
         if current["revision"] != expected_revision:
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         status = current["status"]
@@ -638,6 +654,7 @@ class PublicationService:
         if current is None:
             raise PublicationError("publication not found for tenant")
         _resolved_row_tenant(current, tenant_id)
+        self._require_schedule(conn, tenant_id, current)
         if current["revision"] != expected_revision:
             raise PublicationError("PUBLICATION_VERSION_CONFLICT")
         if current["status"] in ("LIVE", "BLOCKED", "FAILED"):
@@ -717,6 +734,8 @@ class PublicationService:
                                 and all(isinstance(ref, str) and ref.strip() for ref in result.evidence_refs))
                 if has_evidence:
                     status, kwargs = "FAILED", {"failure_reason": result.message}
+                    if current.get("conditional"):
+                        kwargs["submitted_version"] = current["desired_version"]
                 else:
                     token_to_save = "" if current.get("reconciliation_token") is None else None
                     fail_reason = result.code.strip() if isinstance(result.code, str) and result.code.strip() else "UNVERIFIED_FAILURE"
@@ -735,7 +754,16 @@ class PublicationService:
                             and isinstance(result.evidence_refs, tuple)
                             and bool(result.evidence_refs)
                             and all(isinstance(ref, str) and ref.strip() for ref in result.evidence_refs))
-            if not has_evidence or not _is_verified_live_result(current, result):
+            expected = "LIVE_VERIFIED"
+            if current.get("conditional"):
+                from .plan import matches, target
+                version = publications.get_publication_service_version(conn, tenant_id=tenant_id,
+                                                                        publication_id=publication_id)
+                if not version or not matches(result, target(version), tenant_id):
+                    has_evidence = False
+                else:
+                    expected = result.data["observed_sales_state"]
+            if not has_evidence or not _is_verified_live_result(current, result, expected):
                 if current["status"] == "DISPATCHING":
                     token_to_save = "" if current.get("reconciliation_token") is None else None
                     status, kwargs = "UNKNOWN", {

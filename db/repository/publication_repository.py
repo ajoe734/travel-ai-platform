@@ -90,8 +90,16 @@ def create_publication(conn: Any, *, tenant_id: str, publication_id: str, servic
     return row_as_dict(_PUBLICATION_COLUMNS,row)
 
 def get_publication(conn: Any, *, tenant_id: str, publication_id: str) -> dict[str, Any] | None:
-    row=conn.execute("SELECT "+", ".join(_PUBLICATION_COLUMNS)+" FROM channel_publication WHERE tenant_id=%s AND id=%s",(tenant_id,publication_id)).fetchone()
-    return row_as_dict(_PUBLICATION_COLUMNS,row) if row else None
+    row = conn.execute("SELECT " + ", ".join(_PUBLICATION_COLUMNS) + """,
+        EXISTS (SELECT FROM service_version v WHERE v.tenant_id=p.tenant_id
+                AND v.id=p.service_version_id AND v.content ? 'channel_changes')
+        FROM channel_publication p WHERE tenant_id=%s AND id=%s""", (tenant_id, publication_id)).fetchone()
+    if not row:
+        return None
+    result = row_as_dict(_PUBLICATION_COLUMNS, row)
+    if row[-1]:
+        result["conditional"] = True
+    return result
 
 def get_publication_service_version(conn: Any, *, tenant_id: str, publication_id: str) -> dict[str, Any] | None:
     """Read the immutable version and its approval alongside a publication.
@@ -347,3 +355,66 @@ def retry_failed_publication(conn: Any, *, tenant_id: str, publication_id: str, 
        RETURNING """ + ", ".join(_PUBLICATION_COLUMNS),
        (tenant_id, publication_id, expected_revision)).fetchone()
     return row_as_dict(_PUBLICATION_COLUMNS, row) if row else None
+
+
+def channel_source(conn, tenant, row, plan):
+    """原系統版本必須來自該渠道已引用的 SYSTEM 來源。"""
+    fields = row["content"]["publication_sources"]["channels"][row["channel"]]
+    refs = [pair for pairs in fields.values() for pair in pairs]
+    records = conn.execute("""
+        SELECT DISTINCT v.id::text, v.revision FROM source_version v
+        JOIN source_account a ON (a.tenant_id,a.id)=(v.tenant_id,v.account_id)
+        JOIN tenant t ON t.id=v.tenant_id
+        JOIN context_fact f ON (f.tenant_id,f.source_id,f.revision)=(v.tenant_id,v.id,v.revision)
+        WHERE v.tenant_id=%s AND a.id::text=%s AND a.channel=%s AND v.external_ref=%s
+          AND v.source_revision=%s AND f.kind='SYSTEM'
+          AND CASE WHEN t.environment='TEST' THEN 'MOCK' ELSE t.environment END=%s
+        """, (tenant, plan["account"], plan["channel"], plan["external_ref"],
+              plan["if_match"], plan["environment"])).fetchall()
+    selected = [pair for pair in records if list(pair) in refs]
+    if len(selected) != 1:
+        raise ValueError("CHANNEL_SOURCE_MISMATCH")
+    return selected[0]
+
+
+def schedule_row(conn, tenant, task_id):
+    row = conn.execute("""SELECT state,due_at,clock_timestamp() FROM operation_schedule
+        WHERE tenant_id=%s AND task_id=%s FOR UPDATE""", (tenant, task_id)).fetchone()
+    if not row:
+        raise ValueError("SCHEDULE_NOT_FOUND")
+    return row
+
+
+def advance_schedule(conn, tenant, task_id, state, due):
+    conn.execute("""UPDATE operation_schedule SET state=%s,due_at=%s
+        WHERE tenant_id=%s AND task_id=%s""", (state, due, tenant, task_id))
+
+
+def last_channel_event(conn, tenant, work, task, kind):
+    row = conn.execute("""SELECT payload FROM work_event WHERE tenant_id=%s AND work_id=%s
+        AND correlation_id=%s AND event_type=%s ORDER BY sequence DESC LIMIT 1""",
+        (tenant, work, task, kind)).fetchone()
+    return row[0] if row else {}
+
+
+def reopen_restricted(conn, tenant, row):
+    """呼叫端已重驗批准、版本、帳號及能力。唯讀人工分項不可自動改走寫入。"""
+    return conn.execute("""UPDATE channel_publication SET status='NOT_STARTED',
+        failure_reason=NULL, revision=revision+1 WHERE tenant_id=%s AND id=%s AND revision=%s
+        AND status='BLOCKED' AND (submitted_version IS NULL OR (
+            submitted_version=desired_version AND observed_version IS NULL AND reconciliation_token IS NULL
+            AND EXISTS (SELECT 1 FROM execution_task t
+                WHERE t.tenant_id=channel_publication.tenant_id AND t.operation='publication.update'
+                  AND t.business_key=channel_publication.business_key AND t.status='READY'
+                  AND t.request_snapshot->>'publication_id'=channel_publication.id::text)))
+        AND failure_reason NOT LIKE 'CAPABILITY_UNAVAILABLE:UNSUPPORTED:%%'
+        RETURNING revision""", (tenant, row["id"], row["revision"])).fetchone()
+
+
+def due_channels(conn, tenant, work):
+    return [str(r[0]) for r in conn.execute("""SELECT t.id FROM execution_task t
+        JOIN operation_schedule s ON (t.tenant_id,t.id)=(s.tenant_id,s.task_id)
+        WHERE t.tenant_id=%s AND t.work_id=%s AND t.operation IN ('publication.update','publication.read')
+          AND t.request_snapshot ? 'publication_id' AND s.state <> 'CANCELLED' AND s.due_at<=clock_timestamp()
+        ORDER BY CASE s.state WHEN 'UNKNOWN' THEN 0 WHEN 'SENT' THEN 1 WHEN 'PENDING' THEN 2 ELSE 3 END,
+            s.due_at,t.id""", (tenant, work)).fetchall()]

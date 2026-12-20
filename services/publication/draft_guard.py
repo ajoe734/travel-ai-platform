@@ -99,7 +99,8 @@ def check_draft(ctx, conn, *, tenant_id, row, channel, preparing):
         binding = content["publication_sources"]
         if (ctx.tenant != tenant_id or ctx.conn is not conn or row["tenant_id"] != tenant_id
                 or binding["tenant_id"] != tenant_id or binding["service_id"] != row["service_id"]
-                or binding["scope_revision"] != str(ctx.scope.revision)):
+                or (binding["scope_revision"] != str(ctx.scope.revision)
+                    and (preparing or not _resumed(ctx, row, binding)))):
             raise DraftRejected("DRAFT_SCOPE_MISMATCH")
         ctx.require("MANAGER", "OPERATOR")
         approval = approval_repository.get_approval_record(conn, tenant_id=tenant_id, approval_id=row["approval_id"])
@@ -131,3 +132,20 @@ def check_draft(ctx, conn, *, tenant_id, row, channel, preparing):
         raise DraftRejected("DRAFT_CONTEXT_INVALID") from exc
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise DraftRejected("DRAFT_BINDING_INVALID") from exc
+
+
+def _resumed(ctx, row, binding):
+    """新登入必須由同據點主管重新接回排程。仍以原批准逐項核對來源及素材。"""
+    if "channel_changes" not in row["content"] or "business_key" not in row:
+        return False
+    from db.repository import execution_repository as tasks, publication_repository as repo
+    from .plan import target
+    plan = target(row)
+    task = tasks.get_execution_task_by_business_key(ctx.conn, tenant_id=ctx.tenant,
+        operation="publication.update" if plan["mode"] == "UPDATE" else "publication.read",
+        business_key=row["business_key"])
+    if not task or task["work_id"] != binding["work_id"] or task["request_hash"] != payload_hash(plan):
+        return False
+    control = repo.last_channel_event(ctx.conn, ctx.tenant, task["work_id"], task["id"], "publication.control")
+    return (control.get("control") == "ACTIVE" and control.get("actor") == str(ctx.actor)
+            and control.get("scope") == str(ctx.scope.revision))
