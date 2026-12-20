@@ -37,6 +37,10 @@ class Channel(OtaDelayedPublicationMock):
             return Failed("BUSY", "稍後", True, SideEffectDisposition.NOT_APPLIED, ("ref",), now)
         return Pending(external, "review", "審核中", ("ref",), now)
 
+    def lookup_publication(self, tenant, key, now):
+        assert self.calls == [("write", key)]
+        return self.reconcile(tenant, key, None, now)
+
     def reconcile(self, tenant, key, token, now):
         self.calls.append(("read", key))
         return self.read_channel(tenant, "OTA", self.source, now)
@@ -256,3 +260,66 @@ def test_periodic_work(stores, case):
     assert run()["status"] == "LIVE"
     assert channel.calls == [("write", key)] * (2 if case == "retry" else 1) + [
         ("read", key)]
+
+
+class ImmediateChannel(Channel):
+    def submit_conditional(self, tenant, key, channel, external, etag, patch, version, now):
+        result = super().submit_conditional(tenant, key, channel, external, etag, patch, version, now)
+        if isinstance(result, Failed):
+            return result
+        return self.read_channel(tenant, channel, external, now)
+
+
+def test_five_channels_resume_only_two_failed(stores):
+    session, store, _ = stores
+    tenant, work = store["store"], store["work"]
+    scope = session.switch(tenant)
+    now, service = datetime.now(timezone.utc), str(uuid4())
+    adapters, changes, targets = {}, {}, []
+    with session.command(scope) as ctx:
+        conn = ctx.conn
+        for i in range(5):
+            name, account = f"CHANNEL_{i}", str(uuid4())
+            conn.execute("INSERT INTO source_account VALUES (%s,%s,%s,%s)",
+                         (tenant, account, store["source"], name))
+            source = put(ctx, dict(store, account=account), [fact("原版", service=service, channel=name,
+                predicate="description", valid_from=now-timedelta(days=1), valid_to=now+timedelta(days=1))],
+                kind="SYSTEM")
+            adapter = ImmediateChannel(MockAccount(tenant, account, now.isoformat(), environment="test"),
+                                       "retry" if i >= 3 else "ok", source)
+            adapters[name, account, "MOCK"] = adapter
+            for op in ("publication.update", "publication.read"):
+                full_v1.record_capability(conn, tenant_id=tenant, descriptor=adapter.describe_capability(op),
+                                          contract_version="v1")
+            changes[name] = dict(account=account, environment="MOCK", external_ref=source, if_match="1",
+                interval_seconds=3600, due_at=now.isoformat(), expires_at=(now+timedelta(hours=2)).isoformat(),
+                contract_version="v1", api_product_version="mock-v1", patch={"description": "新版"},
+                mode="UPDATE", notify="EXCEPTIONS")
+            targets.append(dict(channel=name, connector_account_id=account, environment="MOCK"))
+            repo.set_channel_access(conn, tenant_id=tenant, **targets[-1], publication_enabled=True, reason=None)
+        insights = InsightService()
+        proposal = insights.propose_change(conn, tenant_id=tenant, case_id=store["case"], work_id=work,
+            insight_id=None, evidence_refs=[{"ref": c["external_ref"]} for c in changes.values()], hypothesis_refs=[],
+            content_diff={"channel_changes": changes}, cost_impact={"labor": "10"},
+            shared_resource_impact={"guide": "shared"}, required_material=[])
+        content = insights.approve_proposal_for_service_version(conn, tenant_id=tenant, proposal_id=proposal["id"],
+            expected_revision=1, now=now.isoformat(), base_content={}, ctx=ctx, service_id=service,
+            channels={name: ["description"] for name in changes})
+        approval, when = _approval(conn, tenant, work, service, 2, content,
+                                   [(name, account) for name, account, _ in adapters])
+        prepare(ctx, proposal_id=proposal["id"], expected_revision=2, now=when, base_content={},
+                service_id=service, version=2, approval_id=approval, targets=targets, connectors=adapters)
+
+    def run():
+        return run_due(session, scope, work, lambda tenant_id, *binding: adapters[binding],
+                       authorize=lambda *args: True)
+
+    first = run()
+    assert first["status"] == "PARTIAL" and first["completed"] == 3
+    assert sorted(item["status"] for item in first["items"]) == ["FAILED"]*2 + ["LIVE"]*3
+    for item in first["items"]:
+        if item["status"] == "FAILED":
+            make_due(session, scope, tenant, item["task_id"], now)
+    assert run()["completed"] == 5
+    for adapter in adapters.values():
+        assert adapter.calls == [("write", adapter.calls[0][1])] * (2 if adapter.case == "retry" else 1)
