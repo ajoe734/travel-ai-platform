@@ -71,3 +71,19 @@ outbox，僅攜帶工作、任務與工作事件序號。相同分項、原單�
 - d7eb1dab75f8cb324a7544cfb2ac8f800d3ed1a8 加入 outbox 與已綁定執行授權的核對。Python 虛擬環境採 db/requirements.txt。python -m pytest -q tests/full_v1/publication 為 109 通過，python -m pytest -q tests --ignore=tests/db 為 2956 通過，以上均退出 0。python3 scripts/validate_repository.py 通過，原件 12、連結 827、JavaScript 5。git diff --check origin/dev 退出 0。
 - VM 未設定 ENG02_ADMIN_DATABASE_URL，本機先前 DB 專項 40 略過，擴充後單檔 11 略過，均不計入通過。未執行瀏覽器、真實渠道寫入、通知送達或正式部署。真實供應商的條件寫入及查回語意仍需外部驗收。
 - d7eb1da 的 [PostgreSQL 16 與 outbox 重播檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/50591586187/job/156106487503) 以 pytest tests/db -v 退出 0，821 通過，包含上述 11 例。該次 validate、db-migration-lifecycle 也通過。交審提交僅續補本節證據，候選 SHA 的 CI 以同版 PR 為準。
+
+## PR #250 第一輪退修與驗收
+
+Antigravity 退修基線為 ecacccee35d6d4d6558bc57ae5d73eb53496ba05。dc278ce17d2d407920ee7a64a9b592d61610e0c3 只加測試，保留原服務、repository 與 migration。下表案例均在 tests/db/full_v1_publication/test_periodic_publication.py，除五渠道外均為 test_periodic_work 的參數。CI 使用 PostgreSQL 16、正式 app_role、StoreSession、repository 與 worker，外部渠道和政策端點模擬。make_due 只移動排程與任務的下次執行時間。
+
+| 退修與驗收 | 觸發與修改位置 | 驗收案例與判準 |
+| --- | --- | --- |
+| F1、046 | schedule.register 以同租戶 Work 與 Case 讀鎖取得 owner_revision，重播不刷新舊任務 | owner 接手交還後首次送出，owner_stale 註冊後又接手則拒絕 |
+| F2、029、032 | publication_repository.reopen_restricted 保留送出版本。重試遭拒後限同渠道業務鍵、同分項 READY 任務、同目標、無查回版本或在途 token 才重開 | retry_guard 先有證據確認 NOT_APPLIED，重試領取後政策拒絕，恢復時沿用原鍵 |
+| F3、031 | plan.observed、worker._save 拒絕缺證據、空白引用、時間無效或越界。schedule.detail 將 CHECK 與人工 UPDATE 分開 | empty、blank、bad_time 不寫完成證據並釋放租約。readonly_diff、readonly_bad、readonly_match 分別顯示 DIFFERENT、UNVERIFIED、MATCH，查前為 AWAITING_VERIFICATION。manual 仍分列人工與系統證據 |
+| F4、046 | worker._authorization_task 取同 Work 的執行授權及原批准，依服務、版本、渠道與帳號選出原項目，交 engine._default_schedule_auth_check 重驗。schedule.load 仍核對完整執行快照，_check_dispatch 重驗批准內容 | auth_ok 可送出。auth_expired、auth_revoked、auth_mismatch、auth_hash 分別拒絕過期、撤回、不同批准、錯誤清單雜湊 |
+| F5、030 | worker._save 在渠道 I/O 前遭拒時保存原因並釋放租約，schedule.event 不產生渠道異常，detail 保留 LIVE | live_pause、live_stop、live_denied 核對原因及 outbox，check_stop 在首次唯讀領取後仍能停止 |
+| 028、029、032 | worker.run_due 由正式排程接續 | timeout 用原 business_key 查回 UNKNOWN，僅寫一次。test_five_channels_resume_only_two_failed 同 Work 五個帳號與來源，首輪三 LIVE 兩 FAILED，次輪只重試兩筆並核對每個寫入鍵 |
+| 053、057 | 沿用上表 draft_guard、channel_source、if_match 與查回比對 | changed、stale 與既有素材及來源回歸，舊版不得覆寫 |
+
+執行授權的 manifest_hash 依 AuthorizationService.issue_execution_authorization 將 item_id 排序後計算。批准型授權可綁完整批准清單或當前渠道單項。若只持有其他子集的雜湊，無法證明該渠道包含在內，拒絕派送。執行任務和 attempt 仍保留含 publication_id 的計畫雜湊。批准型測試以既有 ENG-08 批准和 PostgresAuthorizationRepository.put_authorization 寫入授權，驗證範圍為排程重驗，未測外部授權簽發服務。
