@@ -72,7 +72,7 @@ def _check_identity(link, binding, now):
             raise ValueError(key)
     if identity["revision"] != binding["link_revision"]:
         raise ValueError("link_revision")
-    for key in ("identity_grant", "resource", "purpose"):
+    for key in ("identity_grant", "case", "resource", "purpose"):
         if link[key] != binding[key]:
             raise ValueError(key)
 

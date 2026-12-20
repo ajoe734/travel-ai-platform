@@ -48,7 +48,7 @@
     "ChannelIdentityLink": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schema_version", "tenant_id", "identity", "challenge", "identity_grant", "resource", "purpose", "expires_at", "revoked_at"],
+      "required": ["schema_version", "tenant_id", "identity", "challenge", "identity_grant", "case", "resource", "purpose", "expires_at", "revoked_at"],
       "properties": {
         "schema_version": {"const": "1.1"},
         "tenant_id": {"$ref": "#/$defs/TenantId"},
@@ -57,6 +57,7 @@
         },
         "challenge": {"$ref": "#/$defs/IdentityChallenge"},
         "identity_grant": {"$ref": "#/$defs/TenantScopedRef"},
+        "case": {"$ref": "#/$defs/TenantScopedRef"},
         "resource": {"$ref": "#/$defs/TenantScopedRef"},
         "purpose": {"$ref": "#/$defs/Text"},
         "expires_at": {"$ref": "#/$defs/Timestamp"},

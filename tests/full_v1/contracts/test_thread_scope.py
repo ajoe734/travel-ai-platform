@@ -22,7 +22,7 @@ IDENTITY = dict(OLD, link=ref(2), revision=1, conversation=ref(3), subject=ref(4
                 channel_identity=ref(5), proof=ref(6), status="VERIFIED")
 CHALLENGE = dict(BASE, challenge=ref(7), conversation=ref(3), subject=ref(4), channel_identity=ref(5),
                  method="OTP", issued_at=START, verified_at=NOW, expires_at=END, evidence_ref=ref(6))
-LINK = dict(BASE, identity=IDENTITY, challenge=CHALLENGE, identity_grant=ref(8),
+LINK = dict(BASE, identity=IDENTITY, challenge=CHALLENGE, identity_grant=ref(8), case=ref(13),
             resource=ref(9), purpose="BOOK", expires_at=END, revoked_at=None)
 LEASE = dict(BASE, thread=ref(10), owner=ref(11), owner_epoch=3, expires_at=END, state="AI_ACTIVE",
              handoff_attempt=None, accepted_evidence=None, connected_evidence=None)
@@ -130,3 +130,9 @@ class ScopeTest(unittest.TestCase):
             bad = dict(source, **change)
             with self.assertRaises(ValueError):
                 check_knowledge(dict(result, citations=[dict(item, mapping=bad)]), **dict(args, mapping=[bad]))
+
+    def test_grant_cannot_move_between_cases(self):
+        other = dict(BINDING, case=ref(99))
+        proposed = dict(PROPOSAL, binding=other)
+        with self.assertRaisesRegex(ValueError, "case"):
+            check_proposal(proposed, **dict(TRUST, current=proposed, context=dict(CONTEXT, binding=other)))
