@@ -139,7 +139,7 @@ TWD 的第二筆有效時間合法但業務鍵、用量、金額、幣別尺度�
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| #3：原入口漏判計費費用；北 TWD／南 JPY | `scripts/run_full_v1.py:check_billing`；`test_bootstrap_billing_integrity.py::test_legacy_entrypoint_misses_fee_mismatch_but_fixed_entry_rejects_without_repair` | 舊 SHA `7d29de506ec12c889b8089111b6e73a299f00a60` 對兩個合法第二筆費用皆退出 0；修正 SHA `fe6139fdeaf4913344bf4fa3bbd457724859a08c` 的入口預期退出 1、訊息為「計費費用不符」 | `python -m pytest tests/db/full_v1_integration/test_bootstrap_billing_integrity.py -q`；PG 16 hosted [run 50601972708](https://github.com/ajoe734/travel-ai-platform/actions/runs/50601972708)，結果待 CI 結束後補記；本機 `py_compile` 退出 0 | 本機無 pytest／psycopg，未本機啟動 PG；尚未驗證真實供應商、應用或外部驗收 |
+| #3：原入口漏判計費費用；北 TWD／南 JPY | `scripts/run_full_v1.py:check_billing`；`test_bootstrap_billing_integrity.py::test_legacy_entrypoint_misses_fee_mismatch_but_fixed_entry_rejects_without_repair` | 舊 SHA `7d29de506ec12c889b8089111b6e73a299f00a60` 對兩個合法第二筆費用皆退出 0；修正入口 SHA `f351d617f8e523b7f920fafe06ee22e866337556` 預期退出 1、訊息為「計費費用不符」 | `python -m pytest tests/db/full_v1_integration/test_bootstrap_billing_integrity.py -q`；PG 16 hosted [run 50602551491](https://github.com/ajoe734/travel-ai-platform/actions/runs/50602551491)，結果待 CI 結束後補記；本機 `py_compile` 退出 0 | 本機無 pytest／psycopg，未本機啟動 PG；尚未驗證真實供應商、應用或外部驗收 |
 | #2／#3：固定契約、費用欄位與有效時間 | 同檔 `check_billing` 的 fee 查詢與精確列比較；0013 immutable trigger 保持啟用 | 北店有效時間 true、欄位錯配；南店時間 false，修正版均拒絕且快照／`xmin` 不變 | 同上；CI 必須記錄實際退出碼與資料庫測試結果 | 同上 |
 | #1／#4：三次啟動與既有資料回歸 | `test_billing_survives_two_restarts`；入口原有 Case／Work／報價／訂單及 RLS 檢查 | 修正版應三次退出 0，僅首輪 seeded，兩表及列版本不變 | 同上；本機未跑 PG | browser、真實供應商、通知與正式外部驗收不屬本卡；母卡 FV1-INTEGRATE 接回 |
 
