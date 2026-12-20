@@ -40,9 +40,11 @@ MATRIX = ROOT / "docs/architecture/travel-ai-operating-heart/14-full-v1-acceptan
 INDEX = ROOT / "docs/verification/full-v1-traceability.json"
 EXTERNAL_OPERATIONS = ("read", "write", "verify", "transfer")
 STATUSES = ("passed", "failed", "skipped", "not_run", "external_pending")
-PYTEST_RESULT = re.compile(
-    r"^(?P<case>.+\.py::.+)\s+(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s*$"
+PYTEST_NODEID = re.compile(
+    r"\S+\.py::[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*"
+    r"(?:\[[^\]\r\n]*\])?"
 )
+PYTEST_RESULT = re.compile(r"(?<!\S)(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?=$|\s|\()")
 PYTEST_PROGRESS = re.compile(r"\s+\[\s*\d+%\]\s*$")
 PREFIX = re.compile(r"^(?:\ufeff)?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -217,36 +219,18 @@ def parse_evidence_json(raw):
 def parse_pytest_result(line):
     """讀取一行 pytest -v 結果，不把參數 ID 或略過原因內的結果詞當成結果。
 
-    pytest 將可包含空白與括號的參數 ID 原樣輸出；SKIPPED/XFAIL 的原因也可含
-    巢狀括號。因此先從行尾移除 pytest 的進度與原因註記，再只接受最後一個結果詞。
+    pytest 將可包含空白、結果詞與不平衡括號的參數 ID 原樣輸出；SKIPPED/XFAIL
+    的原因也可含結果詞、括號或百分比。列舉每一個結果詞，僅接受其前綴恰為
+    pytest nodeid 的唯一切分，避免將 ID／原因中的詞誤認為結果。
     """
     text = line.strip()
     text = PYTEST_PROGRESS.sub("", text)
-    if text.endswith(")"):
-        depth = 0
-        for index in range(len(text) - 1, -1, -1):
-            char = text[index]
-            if char == ")":
-                depth += 1
-            elif char == "(":
-                depth -= 1
-                if depth == 0:
-                    if index and text[index - 1].isspace():
-                        text = text[:index].rstrip()
-                    break
-    match = PYTEST_RESULT.fullmatch(text)
-    if not match:
-        return None
-    # 無法配對的左括號代表可能把未完的原因誤當作參數 ID，不能回復成通過。
-    depth = 0
-    for char in match["case"]:
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth < 0:
-                return None
-    return (match["case"], match["result"]) if depth == 0 else None
+    outcomes = []
+    for match in PYTEST_RESULT.finditer(text):
+        case = text[:match.start()].rstrip()
+        if PYTEST_NODEID.fullmatch(case):
+            outcomes.append((case, match["result"]))
+    return outcomes[0] if len(outcomes) == 1 else None
 
 
 def read_receipt(path, sha, binding=None):

@@ -21,43 +21,63 @@ LOG = "\n".join((
 ))
 
 
-def raw_log():
+def raw_log(log=LOG):
     return "\n".join((
         "##[group]Run actions/checkout@v4",
         "[command]/usr/bin/git log -1 --format='%H'",
         f"'{SHA}'",
         "##[endgroup]",
-        LOG,
+        log,
     ))
+
+
+def write_receipt(path, is_raw, log):
+    if is_raw:
+        path.write_text(raw_log(log), encoding="utf-8")
+        return evidence.read_receipt(
+            path, SHA, {"run_id": "run-17", "run_attempt": 1, "job": "pytest"})
+    path.write_text(json.dumps({"candidate_sha": SHA, "run_id": "run-17", "log": log}),
+                    encoding="utf-8")
+    return evidence.read_receipt(path, SHA)
 
 
 @pytest.mark.parametrize("name,is_raw", (("receipt.json", False), ("receipt.log", True)))
 def test_read_receipt_preserves_parameterized_case_and_actual_outcome(tmp_path, name, is_raw):
     """JSON 與 CI 原始日誌都必須走 read_receipt 的同一條判讀路徑。"""
     path = tmp_path / name
-    if is_raw:
-        path.write_text(raw_log(), encoding="utf-8")
-        _, results, read_as_raw = evidence.read_receipt(
-            path, SHA, {"run_id": "run-17", "run_attempt": 1, "job": "pytest"})
-    else:
-        path.write_text(json.dumps({"candidate_sha": SHA, "run_id": "run-17", "log": LOG}),
-                        encoding="utf-8")
-        _, results, read_as_raw = evidence.read_receipt(path, SHA)
+    _, results, read_as_raw = write_receipt(path, is_raw, LOG)
 
     assert read_as_raw is is_raw
     assert dict(results) == {CASE: ["SKIPPED"], PREFIX_CASE: ["PASSED"]}
     assert CASE in results and results[CASE] != ["PASSED"]
 
 
-def test_read_receipt_does_not_recover_a_result_from_an_unbalanced_reason(tmp_path):
-    """不能唯一判讀時，內層結果詞不能變成另一個截短案例的通過。"""
-    path = tmp_path / "ambiguous.json"
-    path.write_text(json.dumps({
-        "candidate_sha": SHA,
-        "run_id": "run-17",
-        "log": f"{CASE} SKIPPED (reason PASSED (unfinished) [ 50%]",
-    }), encoding="utf-8")
+@pytest.mark.parametrize("name,is_raw", (("edge.json", False), ("edge.log", True)))
+def test_read_receipt_uses_a_unique_structured_nodeid_cut(tmp_path, name, is_raw):
+    """結果詞、括號與百分比只能由完整 nodeid 後的唯一結果切分認列。"""
+    plain_case = "tests/a.py::test_x[id]"
+    unbalanced_cases = (
+        "tests/a.py::test_pass[unbalanced (paren]",
+        "tests/a.py::test_pass[close ) paren]",
+        "tests/a.py::test_pass[a) (b]",
+    )
+    log = "\n".join((
+        f"{CASE} SKIPPED (reason) [ 50%]",
+        f"{CASE} SKIPPED (a) PASSED (b) [ 50%]",
+        f"{plain_case} SKIPPED (a) PASSED (b) [ 50%]",
+        f"{plain_case}  PASSED [ 50%]",
+        *(f"{case} PASSED [ 50%]" for case in unbalanced_cases),
+        f"{PREFIX_CASE} SKIPPED (reason [ 50%]) [100%]",
+        "E       AssertionError: tests/a.py::test_x[id] PASSED",
+    ))
 
-    _, results, _ = evidence.read_receipt(path, SHA)
+    _, results, read_as_raw = write_receipt(tmp_path / name, is_raw, log)
 
-    assert dict(results) == {}
+    assert read_as_raw is is_raw
+    assert dict(results) == {
+        CASE: ["SKIPPED", "SKIPPED"],
+        plain_case: ["SKIPPED", "PASSED"],
+        **{case: ["PASSED"] for case in unbalanced_cases},
+        PREFIX_CASE: ["SKIPPED"],
+    }
+    assert "E       AssertionError: tests/a.py::test_x[id]" not in results
