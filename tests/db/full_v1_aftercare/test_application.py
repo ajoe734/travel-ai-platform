@@ -1,0 +1,174 @@
+"""正式交易與 repository。只模擬可信來源、身分證據及外部回執。"""
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+import pytest
+from psycopg.pq import TransactionStatus
+
+from db.repository import db
+from services.aftercare.complaints import Complaints
+from services.aftercare.service import Aftercare, delivery_receipt, delivery_target
+from tests.db.test_credit_remedy import _account
+
+
+def uid():
+    return str(uuid4())
+
+
+class Source:
+    def __init__(self, actor, conn):
+        self.actor, self.conn = actor, conn
+        self.connector, self.item = uid(), uid()
+        self.calls = []
+        self.replies = []
+        self.changes = {}
+        self.approved = None
+
+    def permits(self, conn, actor, purpose, resource):
+        return actor == self.actor
+
+    def current(self, conn, actor, order, operation, option):
+        source = dict(order_revision=order["revision"], quote_hash=order["quote_hash"],
+            order_id=order["order_id"], tenant_id=order["tenant_id"], operation=operation,
+            segment="A", segments=["A"], impacts={}, owner="support", account="mock-collector",
+            policy_version="v1", evidence="verified-source", enabled=True, conflict=False,
+            budget="2026-Q4", budget_limit=100, limit=60, amount=60, fee=0,
+            ticket=dict(state="PARTIAL", issuer_evidence="issued", allowed=[operation], refundable=60),
+            item=self.item, route=order.get("payment"), available_balance=100,
+            connector=self.connector, expires_at="2100-01-01T00:00:00Z")
+        return dict(source, **self.changes)
+
+    def proofs(self, conn, actor, digest):
+        return dict(kind="CUSTOMER", hash=self.approved, accepted=True, revoked=False,
+                    issued_at="2020-01-01T00:00:00Z", expires_at="2100-01-01T00:00:00Z", ref="consent"), None
+
+    def reply(self, cmd, method):
+        assert self.conn.info.transaction_status == TransactionStatus.IDLE
+        self.calls.append((method, cmd["key"]))
+        state = self.replies.pop(0)
+        if state == "TIMEOUT":
+            raise TimeoutError
+        return dict(state=state, key=cmd["key"], hash=cmd["hash"], evidence="psp",
+                    provider_id=uid(), revision="1", verified=True, delivered=True,
+                    occurred_at="2026-12-19T00:00:00Z", no_effect=state == "FAILED")
+
+    def submit(self, cmd):
+        return self.reply(cmd, "submit")
+
+    def lookup(self, cmd):
+        return self.reply(cmd, "lookup")
+
+
+@pytest.fixture
+def setup(conn, tenant_a, case_factory, work_factory, payment_chain_factory):
+    case = case_factory(tenant_a)
+    work = work_factory(tenant_a, case)
+    chain = payment_chain_factory(tenant_a, case, 100)
+    with db.tenant_transaction(conn, tenant_a):
+        actor = conn.execute("SELECT current_owner->>'actor_id' FROM case_record WHERE id=%s", (case,)).fetchone()[0]
+        conn.execute("UPDATE payment SET external_transaction_id='original' WHERE id=%s", (chain["payment_id"],))
+    source = Source(actor, conn)
+    args = dict(actor=actor, order_id=chain["order_id"], work_id=work,
+                payment_id=chain["payment_id"], operation="REFUND", option="standard")
+    return source, Aftercare(source, source), args, case
+
+
+def approve(conn, tenant, setup):
+    source, service, args, _ = setup
+    with db.tenant_transaction(conn, tenant):
+        preview = service.preview(conn, **args)
+    source.approved = preview["hash"]
+    return dict(tenant_id=tenant, actor=source.actor, preview=preview["id"])
+
+
+def balance(conn, tenant, args):
+    with db.tenant_transaction(conn, tenant):
+        return conn.execute("""SELECT reserved_amount_minor_units,refunded_amount_minor_units
+            FROM payment WHERE id=%s""", (args["payment_id"],)).fetchone()
+
+
+@pytest.mark.parametrize("final", ["SUCCEEDED", "FAILED"])
+def test_receipt_replay_and_lookup(conn, tenant_a, tenant_b, setup, final):
+    source, service, args, _ = setup
+    request = approve(conn, tenant_a, setup)
+    source.replies = ["ACCEPTED", "TIMEOUT", final]
+    with pytest.raises(ValueError):
+        service.execute(conn, **dict(request, tenant_id=tenant_b))
+    result = service.execute(conn, **request)
+    assert result["state"] == "PENDING" and result["next_run_at"]
+    action = result["id"]
+    assert service.execute(conn, **request)["id"] == action
+    assert service.reconcile(conn, tenant_id=tenant_a, action=action)["state"] == "UNKNOWN"
+    assert balance(conn, tenant_a, args) == (60, 0)
+    assert service.reconcile(conn, tenant_id=tenant_a, action=action)["state"] == final
+    assert service.reconcile(conn, tenant_id=tenant_a, action=action)["state"] == final
+    assert balance(conn, tenant_a, args) == (0, 60 if final == "SUCCEEDED" else 0)
+    assert [method for method, key in source.calls] == ["submit", "lookup", "lookup"]
+    assert len({key for method, key in source.calls}) == 1
+
+
+def test_changed_preview(conn, tenant_a, setup):
+    source, service, args, _ = setup
+    request = approve(conn, tenant_a, setup)
+    source.changes["policy_version"] = "v2"
+    with pytest.raises(ValueError, match="試算"):
+        service.execute(conn, **request)
+    assert balance(conn, tenant_a, args) == (0, 0)
+    assert not source.calls
+
+
+def test_complaint_credit_waits_for_delivery(conn, tenant_a, setup):
+    source, service, args, case = setup
+    complaints = Complaints(source)
+    cid = uid()
+    base = dict(actor=source.actor, complaint_id=cid)
+    with db.tenant_transaction(conn, tenant_a):
+        intake = dict(**base, case_id=case, claim="未接送", category="交通",
+                      expectation="補救", source="VOICE", attachments=[uid()])
+        assert complaints.intake(conn, **intake) == complaints.intake(conn, **intake) == cid
+        assert complaints.investigate(conn, **base, expected_revision=1, order_id=args["order_id"],
+            merchant_statement="已派車", facts=[uid()], evidence="行車紀錄") == 2
+    payment = args.pop("payment_id")
+    args.update(complaint_id=cid, operation="CREDIT_GRANT")
+    source.changes["credit"] = dict(terms_version="v1", issuer="merchant-credit-mock",
+        account_id=_account(conn, tenant_a), beneficiary={"subject": "customer-1"}, payer="merchant",
+        scope={"channel": "DIRECT"}, valid_from="2020-01-01T00:00:00Z", expires_at="2100-01-01T00:00:00Z")
+    request = approve(conn, tenant_a, setup)
+    result = service.execute(conn, **request)
+    assert service.execute(conn, **request)["id"] == result["id"]
+    assert result["state"] == "SUCCEEDED" and not source.calls
+    assert balance(conn, tenant_a, {"payment_id": payment}) == (0, 0)
+    due = datetime.now(timezone.utc) + timedelta(days=1)
+    with db.tenant_transaction(conn, tenant_a):
+        assert complaints.transition(conn, **base, operation="FOLLOW_UP", expected_revision=2,
+            unresolved_items=["尚未送達"], customer_responded=False, due_at=due) == 3
+        close = dict(**base, operation="RESOLVE", expected_revision=3, resolution_reason="旅客確認",
+                     unresolved_items=[], customer_responded=True)
+        target = delivery_target(conn, source, source.actor, result["id"])
+        for state in ["FAILED", "DELIVERED"]:
+            delivery_receipt(conn, result["id"], dict(key=target["key"], tenant_id=tenant_a,
+                evidence="channel", verified=True, state=state))
+            if state == "FAILED":
+                with pytest.raises(ValueError):
+                    complaints.transition(conn, **close)
+        assert complaints.transition(conn, **close) == 4
+        assert complaints.transition(conn, **base, operation="REOPEN", expected_revision=4,
+            reason="另有費用", evidence="收據", request_id=uid(), unresolved_items=["查核"], due_at=due) == 5
+
+
+@pytest.mark.parametrize("operation", ["RESCHEDULE", "CANCEL", "REMINDER", "IN_TRIP", "RESEND"])
+def test_trip_services(conn, tenant_a, setup, operation):
+    source, service, args, _ = setup
+    args.update(payment_id=None, operation=operation)
+    source.changes.update(amount=0, available=True, new_slot="later", original_price=100, new_price=100,
+        due_at="2020-01-01T00:00:00Z", purpose="SERVICE", channel="direct", content_ref="info",
+        ticket=dict(issued=True, voucher_ref="existing", allowed=[operation], state="UNUSED", issuer_evidence="v1"))
+    source.replies = ["SUCCEEDED"]
+    request = approve(conn, tenant_a, setup)
+    assert service.execute(conn, **request)["state"] == "SUCCEEDED"
+    assert service.execute(conn, **request)["state"] == "SUCCEEDED"
+    assert len(source.calls) == 1
+    with db.tenant_transaction(conn, tenant_a):
+        row = conn.execute("SELECT revision,status FROM order_record WHERE id=%s", (args["order_id"],)).fetchone()
+        assert row == (2 if operation in ("CANCEL", "RESCHEDULE") else 1,
+                       "CANCELLED" if operation == "CANCEL" else "CONFIRMED")
