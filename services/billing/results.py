@@ -85,7 +85,7 @@ def _delivery(conn, store, identity):
     replay = replay_notification(conn, tenant_id=store, notification_id=identity)
     if replay.state.status != "DELIVERED" or replay.quarantined or replay.unlinked:
         raise RepositoryError("通知尚未確認送達或回執待查核")
-    ids = [key for key, (_, kind) in replay.state.receipts.items() if kind in ("DELIVERED", "READ")]
+    ids = [key for key, (_, kind) in replay.state.receipts.items() if kind == "DELIVERED"]
     row = conn.execute(
         """SELECT received_at, id::text FROM inbox_event
            WHERE tenant_id=%s AND id=ANY(%s::uuid[]) ORDER BY received_at,id LIMIT 1""", (store, ids)
