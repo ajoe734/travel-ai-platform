@@ -173,7 +173,9 @@ def resume_after_return(conn: Any, *, subject: Subject, case_id: str, resolver: 
                          "AI" if case["current_owner"].get("actor_kind") == "AI_AGENT" else "HUMAN",
                          int(case["owner_revision"]))
     rows = conn.execute(
-        "SELECT id::text FROM execution_task WHERE tenant_id=%s AND case_id=%s AND status='UNKNOWN'",
+        """SELECT t.business_key FROM execution_task t
+           JOIN work w ON (t.tenant_id,t.work_id)=(w.tenant_id,w.id)
+           WHERE t.tenant_id=%s AND w.case_id=%s AND t.status='UNKNOWN'""",
         (subject.tenant_id, case_id),
     ).fetchall()
     return resume_plan(state, items, frozenset(str(row[0]) for row in rows),
@@ -245,8 +247,12 @@ def apply_handoff(conn: Any, *, event: HandoffEvent, work_id: str, owner: dict[s
     current = read_handoff_state(conn, tenant_id=event.tenant_id, case_id=event.case_id, for_update=True)
     if current is None:
         raise ValueError("case not found")
-    if (event.kind == "TAKEOVER") != (owner.get("actor_kind") == "HUMAN"):
+    expected_actor_kind = "HUMAN" if event.kind == "TAKEOVER" else "AI_AGENT"
+    if owner.get("actor_kind") != expected_actor_kind:
         raise ValueError("handoff owner actor_kind does not match event")
+    actor_id = owner.get("actor_id")
+    if not isinstance(actor_id, str) or not actor_id.strip():
+        raise ValueError("handoff owner actor_id is required")
     transition = apply_event(current, event)
     if transition.outcome != "APPLIED":
         return current
@@ -282,9 +288,8 @@ def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resol
     # untrusted read_terms callback.  Order facts are always reloaded here
     # while the Case row remains locked against a handoff.
     kwargs = dict(reply_kwargs)
-    if kwargs.get("purpose") == "ORDER_TERMS":
-        kwargs["read_terms"] = lambda tenant, case_id, traveler, order: read_order_terms(
-            conn, tenant, case_id, traveler, order)
+    kwargs["read_terms"] = lambda tenant, case_id, traveler, order: read_order_terms(
+        conn, tenant, case_id, traveler, order)
     # The Case lock stays held to commit.  Reusing this durable snapshot for
     # both confirmation checks prevents a process-local handoff cache from
     # reviving an AI turn after a staff take-over.

@@ -6,11 +6,14 @@ import uuid
 import psycopg
 import pytest
 
-from db.repository import case_repository, insight_repository
+from db.repository import case_repository, execution_repository, fulfillment_repository, insight_repository, work_repository
 from db.repository import full_v1
 from services.conversations.case_intake import ingest_complaint_attachment, open_unverified_complaint
-from services.conversations.durable import IdentityIds, PersistentIdentityResolver, append_verified_identity, apply_handoff, revoke_identity
-from services.conversations.handoff import HandoffEvent
+from services.conversations.durable import (
+    IdentityIds, PersistentIdentityResolver, append_verified_identity, apply_handoff,
+    queue_customer_reply, resume_after_return, revoke_identity,
+)
+from services.conversations.handoff import AiOutput, ContextItem, HandoffEvent
 from services.conversations.identity_resolution import CaseView, Message, Subject
 from services.conversations.inbound import _canonical_hash, receive_inbound_message
 
@@ -205,3 +208,86 @@ def test_handoff_return_and_stale_replay_use_case_revision_and_outbox(conn, admi
         assert owners == [("EXECUTION", 1, "HUMAN"), ("REPLY", 1, "HUMAN"),
                           ("EXECUTION", 2, "AI_AGENT"), ("REPLY", 2, "AI_AGENT")]
         assert events == [("Conversation.TAKEOVER", 1), ("Conversation.RETURN", 2)]
+
+
+def test_return_resume_and_customer_replies_use_real_work_order_and_outbox(conn, admin_database_url, tenant_a):
+    """The durable adapter follows 0002 work/task and 0004 order/quote rows."""
+    actor_id = _grant_store(admin_database_url, tenant_a)
+    case_id, work_id, task_id = (str(uuid.uuid4()) for _ in range(3))
+    quote_id, order_id, staff_id = (str(uuid.uuid4()) for _ in range(3))
+    subject = Subject(tenant_a, "trusted-web", "customer")
+    ids = IdentityIds(*(str(uuid.uuid4()) for _ in range(6)))
+    resolver = PersistentIdentityResolver(conn, lambda value: ids if value == subject else None)
+    with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
+        case_repository.create_case(conn, tenant_id=tenant_a, case_id=case_id, case_type="BOOKING",
+                                    demand_revision=1,
+                                    current_owner={"actor_kind": "AI_AGENT", "actor_id": actor_id},
+                                    next_step={"summary": "durable reply fixture"})
+        work_repository.create_work(
+            conn, tenant_id=tenant_a, work_id=work_id, case_id=case_id, work_type="BOOKING",
+            objective="reconcile unknown", completion_contract_version="v1", completion_conditions=[],
+            principal={"actor_kind": "AI_AGENT", "actor_id": actor_id},
+        )
+        execution_repository.create_execution_task(
+            conn, tenant_id=tenant_a, task_id=task_id, work_id=work_id, kind="ACTION",
+            operation="booking.create", business_key="booking:unknown", request_hash="a" * 64,
+            request_snapshot={}, postcondition_version="v1", postcondition={},
+        )
+        execution_repository.update_task_status(
+            conn, tenant_id=tenant_a, task_id=task_id, expected_revision=1, new_status="UNKNOWN",
+        )
+        append_verified_identity(conn, tenant_id=tenant_a, case_id=case_id, ids=ids)
+        fulfillment_repository.create_quote_snapshot(
+            conn, tenant_id=tenant_a, quote_id=quote_id, case_id=case_id,
+            content={"service_date": "2026-12-22", "timezone": "Asia/Taipei",
+                     "meeting_point": "LOBBY", "restrictions": ["NO_MEALS"]},
+            content_hash="b" * 64, total_amount_minor_units="2480", total_currency="TWD",
+            total_currency_scale_ref="scale-v1",
+        )
+        fulfillment_repository.create_order(
+            conn, tenant_id=tenant_a, order_id=order_id, case_id=case_id, quote_id=quote_id,
+            total_amount_minor_units="2480", total_currency="TWD", total_currency_scale_ref="scale-v1",
+        )
+        conn.execute("UPDATE order_record SET status='CONFIRMED' WHERE tenant_id=%s AND id=%s", (tenant_a, order_id))
+        apply_handoff(
+            conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "TAKEOVER", 0), work_id=work_id,
+            owner={"actor_kind": "HUMAN", "actor_id": staff_id}, occurred_at="2026-12-20T00:00:00+00:00",
+        )
+        returned = apply_handoff(
+            conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "RETURN", 1), work_id=work_id,
+            owner={"actor_kind": "AI_AGENT", "actor_id": actor_id}, occurred_at="2026-12-20T00:01:00+00:00",
+        )
+        plan = resume_after_return(
+            conn, subject=subject, case_id=case_id, resolver=resolver,
+            items=(ContextItem(work_id, "WORK", True), ContextItem("private", "NOTE", False)),
+        )
+        assert plan is not None and plan.pending_checks == ("booking:unknown",)
+        assert plan.context == (ContextItem(work_id, "WORK", True),)
+        output = AiOutput(tenant_a, case_id, "REPLY", "order-turn", returned.version)
+        order_text = queue_customer_reply(
+            conn, subject=subject, output=output, resolver=resolver, event_id=str(uuid.uuid4()),
+            occurred_at="2026-12-20T00:02:00+00:00",
+            reply_kwargs={"locale": "zh-TW", "purpose": "ORDER_TERMS", "order_id": order_id,
+                          "scale_for": lambda currency, ref: 0},
+        )
+        assert order_text is not None and "TWD 2480" in order_text
+        complaint_text = queue_customer_reply(
+            conn, subject=subject, output=AiOutput(tenant_a, case_id, "REPLY", "complaint-turn", returned.version),
+            resolver=resolver, event_id=str(uuid.uuid4()), occurred_at="2026-12-20T00:03:00+00:00",
+            reply_kwargs={"locale": "zh-TW", "purpose": "COMPLAINT", "scale_for": lambda *_: 0},
+        )
+        assert complaint_text is not None and "訂單號" in complaint_text
+        apply_handoff(
+            conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "TAKEOVER", 2), work_id=work_id,
+            owner={"actor_kind": "HUMAN", "actor_id": staff_id}, occurred_at="2026-12-20T00:04:00+00:00",
+        )
+        assert queue_customer_reply(
+            conn, subject=subject, output=AiOutput(tenant_a, case_id, "REPLY", "blocked-turn", 2),
+            resolver=resolver, event_id=str(uuid.uuid4()), occurred_at="2026-12-20T00:05:00+00:00",
+            reply_kwargs={"locale": "zh-TW", "purpose": "COMPLAINT", "scale_for": lambda *_: 0},
+        ) is None
+        reply_events = conn.execute(
+            "SELECT event_type FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s "
+            "AND event_type='Conversation.CustomerReplyRequested' ORDER BY sequence", (tenant_a, case_id),
+        ).fetchall()
+        assert reply_events == [("Conversation.CustomerReplyRequested",), ("Conversation.CustomerReplyRequested",)]

@@ -191,8 +191,21 @@ statement 與 requested outcome 明確轉為 `text`／`jsonb`。此修正版仍�
 `SELECT … FOR UPDATE` 不可作為鎖。候選 `b1e0538` 改為先鎖 parent Case，再讀 immutable identity
 history 的最新 revision；此鎖也涵蓋首次沒有 identity row 的情況。下一個 hosted run 仍待驗，
 不得將此描述當作已通過證據。
-| R3 owner CAS／reply lock | `case_repository.py::take_over_ownership`、`durable.py::{apply_handoff,queue_customer_reply}` | `python3 -m compileall -q services/conversations/durable.py db/repository/case_repository.py` exit 0；`python3 scripts/validate_repository.py` passed。 | 本 VM 未有 DB URL；需 hosted PG 併發測試與 OrderTerms/reply outbox 實測。 |
-| R3 對客訂單條件與交還 UNKNOWN | `durable.py::{read_order_terms,resume_after_return,queue_customer_reply}`、`test_durable.py::{test_order_terms_are_loaded_from_matching_accepted_snapshot,test_order_terms_fail_closed_when_order_and_quote_money_differ,test_resume_after_return_requires_durable_unknown_reconciliation}` | 合成 connection 直接呼叫正式 adapter：只接受同 tenant/case/order、同額同幣別同精度的 immutable quote；reply 覆寫呼叫端 `read_terms`；交還只將持久 `execution_task.UNKNOWN` 轉成 reconciliation。 | DB SQL/RLS、CASE lock 和 outbox 的合併證據仍需 hosted disposable PostgreSQL。 |
+
+### 第 4 輪退修：交還查核與公開回覆
+
+修正前的 `resume_after_return` 直接查詢不存在的 `execution_task.case_id` 並回傳 task UUID，
+不符合 0002 的 `execution_task.work_id → work.case_id` 關聯與 handoff `operation_key` 契約。
+現在查詢以同 tenant 的 composite join 連至 `work`，只取 `execution_task.business_key`。
+`apply_handoff` 對 TAKEOVER 僅接受非空白 HUMAN，對 RETURN 僅接受非空白 AI_AGENT；
+`queue_customer_reply` 無論輸出用途均覆寫呼叫端 `read_terms`，使 COMPLAINT 可正常走
+`prepare_reply`，也不會採用不可信 callback。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| R4-1 交還 UNKNOWN 取錯欄位／operation key | `durable.py::resume_after_return`；`test_durable.py::test_resume_after_return_requires_durable_unknown_reconciliation` | 舊 SQL 讀 `execution_task.case_id`／`id`，正式 0002 schema 會 `UndefinedColumn` 且違反 operation key 契約；新版 JOIN `work` 並回傳 `business_key`。 | `/tmp/fv1channels-venv/bin/python -m pytest -q tests/full_v1/conversations tests/db/full_v1_conversations/test_inbound_receipt.py -rs --tb=short`：374 passed、5 skipped、exit 0（pytest 8.3.4）。單元例直接核對正式 SQL 片段與 `booking:unknown`。 | 新增 PG 例必須由 hosted `db-repository-tests`（0001–0014）跑完；本 VM 無 disposable PostgreSQL URL。 |
+| R4-2 RETURN actor 類型與 actor id | `durable.py::apply_handoff`；`test_durable.py::test_durable_handoff_rejects_wrong_return_owner_or_blank_actor` | 舊條件接受 RETURN + SYSTEM；新版拒絕 SYSTEM 與空白 AI actor id，避免持久 owner 與回傳 mode 不一致。 | 同上 scoped pytest；11 個 durable adapter 單元皆通過。 | 真實 PG transaction 由下列 hosted case 一併驗。 |
+| R4-3 ORDER_TERMS／COMPLAINT 回覆、read_order_terms 與人工接手 | `durable.py::queue_customer_reply`、`read_order_terms`；`test_durable.py::test_durable_reply_binds_server_read_terms_for_both_public_purposes`；`test_inbound_receipt.py::test_return_resume_and_customer_replies_use_real_work_order_and_outbox` | 舊 COMPLAINT 未帶 `read_terms` 導致 `prepare_reply` TypeError；新版兩種 purpose 都綁定服務端 lookup。新增 PG case 建立正式 Case/Work/UNKNOWN task/quote/order，驗證 OrderTerms outbox、無單號 COMPLAINT reply 及 TAKEOVER 後阻擋 AI。 | 同上 scoped pytest：本機 PG case 因無 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL` skip（5 cases）；靜態驗證 `python3 scripts/validate_repository.py`、`git diff --check` exit 0。 | hosted run 尚待本候選觸發並讀取結果；不列為本機 PG 通過。 |
 
 本輪本機命令（Python 3、`/tmp/fv1channels-venv`）：
 
