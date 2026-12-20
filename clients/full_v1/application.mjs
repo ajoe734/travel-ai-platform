@@ -50,6 +50,11 @@ export function application(fetchSession, domains = {}) {
       const page = new URLSearchParams(query);
       let data, actions = [];
       switch (group) {
+        case 'support':
+        case 'metrics':
+          check(!page.size, 'UNSUPPORTED_FILTER');
+          data = await request(group);
+          break;
         case 'quote':
         case 'package':
         case 'conversation':
@@ -94,10 +99,15 @@ export function application(fetchSession, domains = {}) {
         case 'work':
           data = await request('workbench/works/' + segment(id) + '/status');
           check(data.work_id === id && text(data.status), 'INVALID_RESPONSE');
-          if (canWrite) actions = ['input', 'request-decision', 'stop', 'take-over', 'return-to-ai'];
+          if (canWrite) actions = data.work_type === 'BOOKING' ? ['take-over', 'return-to-ai'] :
+            ['input', 'request-decision', 'stop', 'take-over', 'return-to-ai'];
           break;
         case 'onboarding':
-          // APP 尚無導入進度 GET。首次僅提供命令入口。
+          if (context.capabilities.includes('journeys:offline')) {
+            data = await request('onboarding?channel=' + segment(query.channel ?? 'DIRECT'));
+            check(Number.isSafeInteger(data.revision), 'INVALID_RESPONSE');
+            return { data, version: String(data.revision), actions: canWrite ? ['onboard'] : [] };
+          }
           return { data: null, view_state: 'UNAVAILABLE', actions: canWrite ? ['onboard'] : [] };
         default: throw { code: 'CAPABILITY_UNAVAILABLE' };
       }
