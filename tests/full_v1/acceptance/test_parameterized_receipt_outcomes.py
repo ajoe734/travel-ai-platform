@@ -42,7 +42,7 @@ def write_receipt(path, is_raw, log):
 
 
 @pytest.mark.parametrize("name,is_raw", (("receipt.json", False), ("receipt.log", True)))
-def test_read_receipt_preserves_parameterized_case_and_actual_outcome(tmp_path, name, is_raw):
+def test_read_receipt_rejects_ambiguous_parameter_result_without_truncating(tmp_path, name, is_raw):
     """JSON 與 CI 原始日誌都必須走 read_receipt 的同一條判讀路徑。"""
     path = tmp_path / name
     _, results, read_as_raw = write_receipt(path, is_raw, LOG)
