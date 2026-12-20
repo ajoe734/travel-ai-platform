@@ -64,7 +64,7 @@ def test_case_correction(conn, tenant_a, tenant_b, calls, case_factory):
         assert [state(conn, k) for k in (playing, queued, played)] == ["PLAYING", "QUEUED", "PLAYED"]
 
     with db.tenant_transaction(conn, tenant_a):
-        assert voice.interrupt_for_correction(conn, **first, expected_demand_revision=1) == 2
+        assert voice.interrupt_for_correction(conn, **first, expected_resume_count=0, expected_demand_revision=1) == 2
     with db.tenant_transaction(conn, tenant_a):
         assert [state(conn, k) for k in (playing, queued, played)] == ["INTERRUPTED", "INTERRUPTED", "PLAYED"]
         assert voice_repository.latest_turn(conn, **second)["status"] == "SUPERSEDED"
@@ -90,7 +90,7 @@ def test_contended_correction(conn, tenant_a, calls, app_database_url, start_fir
         voice.set_playback_status(connection, **key, status="PLAYING")
 
     def correct(connection):
-        assert voice.interrupt_for_correction(connection, **first, expected_demand_revision=1) == 2
+        assert voice.interrupt_for_correction(connection, **first, expected_resume_count=0, expected_demand_revision=1) == 2
 
     def contender(other):
         with db.tenant_transaction(other, tenant_a):
