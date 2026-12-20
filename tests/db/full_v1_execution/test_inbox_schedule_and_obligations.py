@@ -2211,3 +2211,131 @@ def test_sibling_submission_to_listing_mapping_protects_submission_ref_in_pg(
                 ) == []
         finally:
             connector.reconcile = orig_reconcile  # type: ignore[method-assign]
+
+
+def test_invalid_sibling_succeeded_probe_cannot_release_ref_in_pg(
+    app_database_url: str, admin_database_url: str
+) -> None:
+    """PG 16.2 回歸（5fb8e256 P1）：兄弟 Succeeded 缺失/過期來源版本或後置條件未通過，不得釋放 P。"""
+    import dataclasses
+
+    from db.repository import db, work_repository
+    from services.execution.worker import ExecutionWorker
+    from services.workbench.repository import PostgresWorkbenchRepository
+
+    ctx = setup_store(admin_database_url, app_database_url)
+    tenant_id, actor_id, account_id = ctx["tenant_id"], ctx["actor"], ctx["account_id"]
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    exec_now = (now_dt + timedelta(seconds=60)).isoformat()
+    due = (now_dt + timedelta(hours=2)).isoformat()
+    cap_t = (now_dt - timedelta(minutes=10)).isoformat()
+    t_conflict = (now_dt + timedelta(seconds=120)).isoformat()
+    t_recover_1 = (now_dt + timedelta(seconds=130)).isoformat()
+    t_recover_2 = (now_dt + timedelta(seconds=140)).isoformat()
+
+    connector = make_mock_connector(tenant_id, account_id, cap_t)
+    repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
+    with repo.short_tx(tenant_id) as conn:
+        record_publication_capability(conn, tenant_id=tenant_id, account_id=account_id, checked_at=cap_t)
+    orig_reconcile = connector.reconcile
+
+    def _dispatch_count(wb_repo: PostgresWorkbenchRepository, task_id: str) -> int:
+        with wb_repo.short_tx(tenant_id) as conn:
+            return int(
+                conn.execute(
+                    "SELECT count(*) FROM execution_attempt WHERE tenant_id = %s AND task_id = %s AND attempt_kind = 'DISPATCH'",
+                    (tenant_id, task_id),
+                ).fetchone()[0]
+            )
+
+    for variant in ("missing_rev", "stale_rev", "bad_sales_state"):
+        for order in ("WEB_FIRST", "PARTNER_FIRST"):
+            repo, _svc, work, tasks = _create_approved_dual_channel_work(
+                app_database_url=app_database_url,
+                tenant_id=tenant_id,
+                case_id=create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id),
+                actor_id=actor_id,
+                connector=connector,
+                now=now,
+                due=due,
+            )
+            web, partner = tasks["WEB"], tasks["PARTNER"]
+            w0 = ExecutionWorker(repo.as_execution_storage(), connector)
+            assert w0.dispatch_task(
+                tenant_id, web["id"], holder=f"w0-{variant}-{order}", now=exec_now, simulate_response_lost=True, aggregate=False
+            )["task"]["status"] == "UNKNOWN"
+            assert w0.dispatch_task(
+                tenant_id, partner["id"], holder=f"w0-{variant}-{order}", now=exec_now, aggregate=False
+            )["task"]["status"] == "WAITING"
+            p_ref = connector._backend[(tenant_id, partner["business_key"])].external_reference
+            w_ref = connector._backend[(tenant_id, web["business_key"])].external_reference
+            connector.advance_review(tenant_id, web["business_key"], "LIVE_VERIFIED")
+            connector.advance_review(tenant_id, partner["business_key"], "LIVE_VERIFIED")
+
+            def _wrapped(t, b, tok, ts, _orig=orig_reconcile, _p=p_ref, _wb=web["business_key"], _pb=partner["business_key"], _var=variant):
+                z = _orig(t, b, tok, ts)
+                if ts == t_conflict:
+                    if b == _wb:
+                        return dataclasses.replace(z, external_reference=_p)
+                    if b == _pb:
+                        if _var == "missing_rev":
+                            return dataclasses.replace(z, external_reference="unrelated-123", source_revision=None)
+                        if _var == "stale_rev":
+                            return dataclasses.replace(z, external_reference="unrelated-123", source_revision="stale")
+                        return dataclasses.replace(
+                            z, external_reference="unrelated-123", data={**z.data, "observed_sales_state": "SUBMITTED"}
+                        )
+                return z
+
+            connector.reconcile = _wrapped  # type: ignore[method-assign]
+            try:
+                if order == "WEB_FIRST":
+                    r_w1 = ExecutionWorker(
+                        PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id).as_execution_storage(),
+                        connector,
+                    ).reconcile_task(tenant_id, web["id"], holder="w1", now=t_conflict)
+                    assert r_w1["task"]["status"] == "UNKNOWN"
+                else:
+                    r_p1 = ExecutionWorker(
+                        PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id).as_execution_storage(),
+                        connector,
+                    ).reconcile_task(tenant_id, partner["id"], holder="w1", now=t_conflict)
+                    assert r_p1["task"]["status"] == "VERIFYING"
+                    r_w1 = ExecutionWorker(
+                        PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id).as_execution_storage(),
+                        connector,
+                    ).reconcile_task(tenant_id, web["id"], holder="w2", now=t_conflict)
+                    assert r_w1["task"]["status"] == "UNKNOWN"
+
+                check_repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
+                with check_repo.short_tx(tenant_id) as conn:
+                    assert work_repository.list_work_events(
+                        conn, tenant_id=tenant_id, work_id=work["id"], event_type="execution.correlation_verified"
+                    ) == []
+                    assert [
+                        e for e in work_repository.list_completion_evidence(conn, tenant_id=tenant_id, work_id=work["id"])
+                        if str(e["task_id"]) == web["id"]
+                    ] == []
+
+                r_p2 = ExecutionWorker(
+                    PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id).as_execution_storage(),
+                    connector,
+                ).reconcile_task(tenant_id, partner["id"], holder="w3", now=t_recover_1)
+                assert r_p2["task"]["status"] == "DONE"
+                final_repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
+                r_w2 = ExecutionWorker(final_repo.as_execution_storage(), connector).reconcile_task(
+                    tenant_id, web["id"], holder="w4", now=t_recover_2
+                )
+                assert r_w2["task"]["status"] == "DONE"
+                assert r_w2["work"]["status"] == "COMPLETED"
+                assert _dispatch_count(final_repo, web["id"]) == 1
+                assert _dispatch_count(final_repo, partner["id"]) == 1
+                with final_repo.short_tx(tenant_id) as conn:
+                    evs_end = work_repository.list_completion_evidence(conn, tenant_id=tenant_id, work_id=work["id"])
+                    assert sorted(e["external_ref"] for e in evs_end) == sorted([w_ref, p_ref])
+                    assert work_repository.list_work_events(
+                        conn, tenant_id=tenant_id, work_id=work["id"], event_type="execution.correlation_verified"
+                    ) == []
+            finally:
+                connector.reconcile = orig_reconcile  # type: ignore[method-assign]

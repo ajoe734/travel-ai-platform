@@ -2252,6 +2252,341 @@ class ExecutionWorkerAndLifecycleTests(unittest.TestCase):
         self.assertTrue(in_w_ok["applied"])
         self.assertEqual(ib_repo.get_work(TENANT, ib_work["id"])["status"], "COMPLETED")
 
+        # 6) Invalid sibling Succeeded probe (missing/stale source_revision or bad postcondition)
+        #    must NEVER release P to another task (5fb8e256 P1 regression).
+        def _apply_bad_sibling_succeeded(z, variant: str):
+            if variant == "missing_rev":
+                return dataclasses.replace(z, external_reference="unrelated-123", source_revision=None)
+            if variant == "stale_rev":
+                return dataclasses.replace(z, external_reference="unrelated-123", source_revision="stale")
+            if variant == "bad_observed_sales_state":
+                return dataclasses.replace(
+                    z, external_reference="unrelated-123", data={**z.data, "observed_sales_state": "SUBMITTED"}
+                )
+            if variant == "conflicting_sales_state":
+                return dataclasses.replace(
+                    z, external_reference="unrelated-123", data={**z.data, "sales_state": "SUBMITTED"}
+                )
+            if variant == "mismatched_channel":
+                return dataclasses.replace(
+                    z, external_reference="unrelated-123", data={**z.data, "channel": "WEB"}
+                )
+            raise AssertionError(f"unknown variant: {variant}")
+
+        invalid_sib_variants = (
+            "missing_rev",
+            "stale_rev",
+            "bad_observed_sales_state",
+            "conflicting_sales_state",
+            "mismatched_channel",
+        )
+        for bad_var in invalid_sib_variants:
+            for order in ("WEB_FIRST", "PARTNER_FIRST"):
+                with self.subTest(invalid_sibling=bad_var, order=order):
+                    s_repo, s_conn, _s_svc, s_work = _setup_approved_work(("WEB", "PARTNER"))
+                    s_by_ch = {
+                        t["request_snapshot"]["channel"]: t
+                        for t in s_repo.list_tasks_for_work(TENANT, s_work["id"])
+                        if t["kind"] == "ACTION"
+                    }
+                    s_web, s_partner = s_by_ch["WEB"], s_by_ch["PARTNER"]
+                    sw0 = ExecutionWorker(s_repo.as_execution_storage(), s_conn)
+                    self.assertEqual(
+                        sw0.dispatch_task(TENANT, s_web["id"], holder="w0", now=NOW, simulate_response_lost=True)["task"]["status"],
+                        "UNKNOWN",
+                    )
+                    self.assertEqual(
+                        sw0.dispatch_task(TENANT, s_partner["id"], holder="w0", now=NOW)["task"]["status"],
+                        "WAITING",
+                    )
+                    s_p = s_conn._backend[(TENANT, s_partner["business_key"])].external_reference
+                    s_w = s_conn._backend[(TENANT, s_web["business_key"])].external_reference
+                    s_conn.advance_review(TENANT, s_web["business_key"], "LIVE_VERIFIED")
+                    s_conn.advance_review(TENANT, s_partner["business_key"], "LIVE_VERIFIED")
+                    s_orig = s_conn.reconcile
+
+                    def _bad_sib_rec(t, b, tok, ts, _orig=s_orig, _p=s_p, _wb=s_web["business_key"], _pb=s_partner["business_key"], _bv=bad_var):
+                        z = _orig(t, b, tok, ts)
+                        if ts == "2026-12-17T01:10:00Z":
+                            if b == _wb:
+                                return dataclasses.replace(z, external_reference=_p)
+                            if b == _pb:
+                                return _apply_bad_sibling_succeeded(z, _bv)
+                        return z
+
+                    s_conn.reconcile = _bad_sib_rec  # type: ignore[method-assign]
+                    if order == "WEB_FIRST":
+                        rw1 = ExecutionWorker(s_repo.as_execution_storage(), s_conn).reconcile_task(
+                            TENANT, s_web["id"], holder="w1", now="2026-12-17T01:10:00Z"
+                        )
+                        self.assertEqual(rw1["task"]["status"], "UNKNOWN")
+                        self.assertEqual(
+                            [e for e in s_repo.list_work_events(TENANT, s_work["id"]) if e["event_type"] == "execution.correlation_verified"],
+                            [],
+                        )
+                        self.assertEqual(
+                            [e for e in s_repo.list_evidence_for_work(TENANT, s_work["id"]) if e["task_id"]["id"] == s_web["id"]],
+                            [],
+                        )
+                        rp1 = ExecutionWorker(s_repo.as_execution_storage(), s_conn).reconcile_task(
+                            TENANT, s_partner["id"], holder="w2", now="2026-12-17T01:11:00Z"
+                        )
+                        self.assertEqual(rp1["task"]["status"], "DONE")
+                        rw2 = ExecutionWorker(s_repo.as_execution_storage(), s_conn).reconcile_task(
+                            TENANT, s_web["id"], holder="w3", now="2026-12-17T01:12:00Z"
+                        )
+                        self.assertEqual(rw2["task"]["status"], "DONE")
+                    else:
+                        # Inject bad PARTNER reply on 01:10:00Z (PARTNER first) and WEB spoof on 01:10:00Z
+                        rp1 = ExecutionWorker(s_repo.as_execution_storage(), s_conn).reconcile_task(
+                            TENANT, s_partner["id"], holder="w1", now="2026-12-17T01:10:00Z"
+                        )
+                        self.assertEqual(rp1["task"]["status"], "VERIFYING")
+                        rw1 = ExecutionWorker(s_repo.as_execution_storage(), s_conn).reconcile_task(
+                            TENANT, s_web["id"], holder="w2", now="2026-12-17T01:10:00Z"
+                        )
+                        self.assertEqual(rw1["task"]["status"], "UNKNOWN")
+                        self.assertEqual(
+                            [e for e in s_repo.list_work_events(TENANT, s_work["id"]) if e["event_type"] == "execution.correlation_verified"],
+                            [],
+                        )
+                        self.assertEqual(
+                            [e for e in s_repo.list_evidence_for_work(TENANT, s_work["id"]) if e["task_id"]["id"] == s_web["id"]],
+                            [],
+                        )
+                        rp2 = ExecutionWorker(s_repo.as_execution_storage(), s_conn).reconcile_task(
+                            TENANT, s_partner["id"], holder="w3", now="2026-12-17T01:11:00Z"
+                        )
+                        self.assertEqual(rp2["task"]["status"], "DONE")
+                        rw2 = ExecutionWorker(s_repo.as_execution_storage(), s_conn).reconcile_task(
+                            TENANT, s_web["id"], holder="w4", now="2026-12-17T01:12:00Z"
+                        )
+                        self.assertEqual(rw2["task"]["status"], "DONE")
+                    self.assertEqual(s_repo.get_work(TENANT, s_work["id"])["status"], "COMPLETED")
+                    self.assertEqual(_attempt_counts(s_repo, s_web["id"])[0], 1)
+                    self.assertEqual(_attempt_counts(s_repo, s_partner["id"])[0], 1)
+                    self.assertEqual(
+                        {
+                            ("WEB" if e["task_id"]["id"] == s_web["id"] else "PARTNER"): e["external_ref"]
+                            for e in s_repo.list_evidence_for_work(TENANT, s_work["id"])
+                        },
+                        {"WEB": s_w, "PARTNER": s_p},
+                    )
+                    self.assertEqual(
+                        [e for e in s_repo.list_work_events(TENANT, s_work["id"]) if e["event_type"] == "execution.correlation_verified"],
+                        [],
+                    )
+
+        # 6b) Positive control (only remove PARTNER abnormal reply)
+        pc_repo, pc_conn, _pc_svc, pc_work = _setup_approved_work(("WEB", "PARTNER"))
+        pc_by_ch = {
+            t["request_snapshot"]["channel"]: t
+            for t in pc_repo.list_tasks_for_work(TENANT, pc_work["id"])
+            if t["kind"] == "ACTION"
+        }
+        pc_web, pc_partner = pc_by_ch["WEB"], pc_by_ch["PARTNER"]
+        pc_w0 = ExecutionWorker(pc_repo.as_execution_storage(), pc_conn)
+        pc_w0.dispatch_task(TENANT, pc_web["id"], holder="w0", now=NOW, simulate_response_lost=True)
+        pc_w0.dispatch_task(TENANT, pc_partner["id"], holder="w0", now=NOW)
+        pc_p = pc_conn._backend[(TENANT, pc_partner["business_key"])].external_reference
+        pc_w = pc_conn._backend[(TENANT, pc_web["business_key"])].external_reference
+        pc_conn.advance_review(TENANT, pc_web["business_key"], "LIVE_VERIFIED")
+        pc_conn.advance_review(TENANT, pc_partner["business_key"], "LIVE_VERIFIED")
+        pc_orig = pc_conn.reconcile
+        pc_conn.reconcile = lambda t, b, tok, ts: (  # type: ignore[method-assign]
+            dataclasses.replace(pc_orig(t, b, tok, ts), external_reference=pc_p)
+            if (ts == "2026-12-17T01:10:00Z" and b == pc_web["business_key"])
+            else pc_orig(t, b, tok, ts)
+        )
+        self.assertEqual(
+            ExecutionWorker(pc_repo.as_execution_storage(), pc_conn).reconcile_task(
+                TENANT, pc_web["id"], holder="w1", now="2026-12-17T01:10:00Z"
+            )["task"]["status"],
+            "UNKNOWN",
+        )
+        self.assertEqual(
+            [e for e in pc_repo.list_work_events(TENANT, pc_work["id"]) if e["event_type"] == "execution.correlation_verified"],
+            [],
+        )
+        self.assertEqual(pc_repo.list_evidence_for_work(TENANT, pc_work["id"]), [])
+        self.assertEqual(
+            ExecutionWorker(pc_repo.as_execution_storage(), pc_conn).reconcile_task(
+                TENANT, pc_partner["id"], holder="w2", now="2026-12-17T01:11:00Z"
+            )["task"]["status"],
+            "DONE",
+        )
+        self.assertEqual(
+            ExecutionWorker(pc_repo.as_execution_storage(), pc_conn).reconcile_task(
+                TENANT, pc_web["id"], holder="w3", now="2026-12-17T01:12:00Z"
+            )["task"]["status"],
+            "DONE",
+        )
+        self.assertEqual(pc_repo.get_work(TENANT, pc_work["id"])["status"], "COMPLETED")
+        self.assertEqual(
+            {
+                ("WEB" if e["task_id"]["id"] == pc_web["id"] else "PARTNER"): e["external_ref"]
+                for e in pc_repo.list_evidence_for_work(TENANT, pc_work["id"])
+            },
+            {"WEB": pc_w, "PARTNER": pc_p},
+        )
+
+        # 6c) Target returns Pending(P) while sibling returns invalid Succeeded
+        for bad_var in ("missing_rev", "stale_rev", "bad_observed_sales_state"):
+            with self.subTest(pending_target_invalid_sibling=bad_var):
+                pt_repo, pt_conn, _pt_svc, pt_work = _setup_approved_work(("WEB", "PARTNER"))
+                pt_by_ch = {
+                    t["request_snapshot"]["channel"]: t
+                    for t in pt_repo.list_tasks_for_work(TENANT, pt_work["id"])
+                    if t["kind"] == "ACTION"
+                }
+                pt_web, pt_partner = pt_by_ch["WEB"], pt_by_ch["PARTNER"]
+                pt_w0 = ExecutionWorker(pt_repo.as_execution_storage(), pt_conn)
+                pt_w0.dispatch_task(TENANT, pt_web["id"], holder="w0", now=NOW, simulate_response_lost=True)
+                pt_w0.dispatch_task(TENANT, pt_partner["id"], holder="w0", now=NOW)
+                pt_p = pt_conn._backend[(TENANT, pt_partner["business_key"])].external_reference
+                pt_conn.advance_review(TENANT, pt_partner["business_key"], "LIVE_VERIFIED")
+                pt_orig = pt_conn.reconcile
+
+                def _pt_rec(t, b, tok, ts, _orig=pt_orig, _p=pt_p, _wb=pt_web["business_key"], _pb=pt_partner["business_key"], _bv=bad_var):
+                    if ts == "2026-12-17T01:10:00Z":
+                        if b == _wb:
+                            return Pending(_p, tok, "WAITING_CHANNEL_REVIEW", ("ev-pend-p",), ts)
+                        if b == _pb:
+                            return _apply_bad_sibling_succeeded(_orig(t, b, tok, ts), _bv)
+                    return _orig(t, b, tok, ts)
+
+                pt_conn.reconcile = _pt_rec  # type: ignore[method-assign]
+                pt_rw = ExecutionWorker(pt_repo.as_execution_storage(), pt_conn).reconcile_task(
+                    TENANT, pt_web["id"], holder="w1", now="2026-12-17T01:10:00Z"
+                )
+                self.assertEqual(pt_rw["task"]["status"], "UNKNOWN")
+                self.assertEqual(
+                    [e for e in pt_repo.list_work_events(TENANT, pt_work["id"]) if e["event_type"] == "execution.correlation_verified"],
+                    [],
+                )
+
+        # 6d) case_self (P1-B): corrupted initial refs; sibling probe returns invalid Succeeded -> blocked until valid
+        for bad_var in ("missing_rev", "stale_rev", "bad_observed_sales_state"):
+            with self.subTest(case_self_invalid_sibling=bad_var):
+                cs_repo, cs_conn, _cs_svc, cs_work = _setup_approved_work(("WEB", "PARTNER"))
+                cs_by_ch = {
+                    t["request_snapshot"]["channel"]: t
+                    for t in cs_repo.list_tasks_for_work(TENANT, cs_work["id"])
+                    if t["kind"] == "ACTION"
+                }
+                cs_web, cs_partner = cs_by_ch["WEB"], cs_by_ch["PARTNER"]
+                cs_orig_submit = cs_conn.submit_publication
+
+                def _swap_submit(t, b, payload, ts, *args, _orig=cs_orig_submit, _wb=cs_web["business_key"], _pb=cs_partner["business_key"], **kwargs):
+                    res = _orig(t, b, payload, ts, *args, **kwargs)
+                    if b == _wb and isinstance(res, Pending):
+                        other_rec = cs_conn._backend.get((t, _pb))
+                        if other_rec is not None:
+                            return dataclasses.replace(res, external_reference=other_rec.external_reference)
+                    return res
+
+                cs_conn.submit_publication = _swap_submit  # type: ignore[method-assign]
+                cs_w0 = ExecutionWorker(cs_repo.as_execution_storage(), cs_conn)
+                cs_w0.dispatch_task(TENANT, cs_partner["id"], holder="w0", now=NOW, simulate_response_lost=True)
+                cs_w0.dispatch_task(TENANT, cs_web["id"], holder="w0", now=NOW)
+                cs_conn.submit_publication = cs_orig_submit  # type: ignore[method-assign]
+                cs_conn.advance_review(TENANT, cs_web["business_key"], "LIVE_VERIFIED")
+                cs_conn.advance_review(TENANT, cs_partner["business_key"], "LIVE_VERIFIED")
+                cs_orig_rec = cs_conn.reconcile
+
+                def _cs_bad_sib_rec(t, b, tok, ts, _orig=cs_orig_rec, _pb=cs_partner["business_key"], _bv=bad_var):
+                    z = _orig(t, b, tok, ts)
+                    if ts == "2026-12-17T01:10:00Z" and b == _pb:
+                        if _bv == "missing_rev":
+                            return dataclasses.replace(z, source_revision=None)
+                        if _bv == "stale_rev":
+                            return dataclasses.replace(z, source_revision="stale")
+                        return dataclasses.replace(z, data={**z.data, "observed_sales_state": "SUBMITTED"})
+                    return z
+
+                cs_conn.reconcile = _cs_bad_sib_rec  # type: ignore[method-assign]
+                cs_rw1 = ExecutionWorker(cs_repo.as_execution_storage(), cs_conn).reconcile_task(
+                    TENANT, cs_web["id"], holder="w1", now="2026-12-17T01:10:00Z"
+                )
+                self.assertEqual(cs_rw1["task"]["status"], "VERIFYING")
+                self.assertEqual(
+                    [e for e in cs_repo.list_work_events(TENANT, cs_work["id"]) if e["event_type"] == "execution.correlation_verified"],
+                    [],
+                )
+                # Once PARTNER returns valid Succeeded, P1-B recovers cleanly
+                cs_rw2 = ExecutionWorker(cs_repo.as_execution_storage(), cs_conn).reconcile_task(
+                    TENANT, cs_web["id"], holder="w2", now="2026-12-17T01:11:00Z"
+                )
+                self.assertEqual(cs_rw2["task"]["status"], "DONE")
+                cs_rp2 = ExecutionWorker(cs_repo.as_execution_storage(), cs_conn).reconcile_task(
+                    TENANT, cs_partner["id"], holder="w3", now="2026-12-17T01:12:00Z"
+                )
+                self.assertEqual(cs_rp2["task"]["status"], "DONE")
+                self.assertEqual(cs_repo.get_work(TENANT, cs_work["id"])["status"], "COMPLETED")
+                self.assertEqual(_attempt_counts(cs_repo, cs_web["id"])[0], 1)
+                self.assertEqual(_attempt_counts(cs_repo, cs_partner["id"])[0], 1)
+
+        # 6e) Direct TX2 defense-in-depth: _check_and_project_correlation_repairs rejects invalid sibling probe_result
+        for bad_var in ("missing_rev", "stale_rev", "bad_observed_sales_state"):
+            with self.subTest(tx2_direct_reject=bad_var):
+                tx_repo, tx_conn, _tx_svc, tx_work = _setup_approved_work(("WEB", "PARTNER"))
+                tx_by_ch = {
+                    t["request_snapshot"]["channel"]: t
+                    for t in tx_repo.list_tasks_for_work(TENANT, tx_work["id"])
+                    if t["kind"] == "ACTION"
+                }
+                tx_web, tx_partner = tx_by_ch["WEB"], tx_by_ch["PARTNER"]
+                tx_w0 = ExecutionWorker(tx_repo.as_execution_storage(), tx_conn)
+                tx_w0.dispatch_task(TENANT, tx_web["id"], holder="w0", now=NOW, simulate_response_lost=True)
+                tx_w0.dispatch_task(TENANT, tx_partner["id"], holder="w0", now=NOW)
+                tx_p = tx_conn._backend[(TENANT, tx_partner["business_key"])].external_reference
+                tx_conn.advance_review(TENANT, tx_web["business_key"], "LIVE_VERIFIED")
+                tx_conn.advance_review(TENANT, tx_partner["business_key"], "LIVE_VERIFIED")
+                tx_worker = ExecutionWorker(tx_repo.as_execution_storage(), tx_conn)
+                p_tok = tx_conn._token(TENANT, tx_partner["business_key"])
+                w_tok = tx_conn._token(TENANT, tx_web["business_key"])
+                bad_p_res = _apply_bad_sibling_succeeded(
+                    tx_conn.reconcile(TENANT, tx_partner["business_key"], p_tok, "2026-12-17T01:10:00Z"),
+                    bad_var,
+                )
+                synth_repairs = [
+                    {
+                        "task_id": tx_partner["id"],
+                        "external_reference": "unrelated-123",
+                        "all_refs": ("unrelated-123",),
+                        "reconciliation_token": p_tok,
+                        "superseded_external_reference": tx_p,
+                        "probe_result": bad_p_res,
+                        "connector": tx_conn,
+                    },
+                    {
+                        "task_id": tx_web["id"],
+                        "external_reference": tx_p,
+                        "all_refs": (tx_p,),
+                        "reconciliation_token": w_tok,
+                        "superseded_external_reference": None,
+                        "connector": tx_conn,
+                    },
+                ]
+                with tx_repo.as_execution_storage().short_tx(TENANT) as conn:
+                    w_ctx = tx_repo.as_execution_storage().get_reconciliation_context(
+                        conn, tenant_id=TENANT, work_id=tx_work["id"], task_id=tx_web["id"]
+                    )
+                    self.assertIsNone(
+                        tx_worker._check_and_project_correlation_repairs(
+                            conn,
+                            tenant_id=TENANT,
+                            work_id=tx_work["id"],
+                            task_id=tx_web["id"],
+                            recon_ctx=w_ctx,
+                            repairs=synth_repairs,
+                        )
+                    )
+                self.assertEqual(
+                    [e for e in tx_repo.list_work_events(TENANT, tx_work["id"]) if e["event_type"] == "execution.correlation_verified"],
+                    [],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
