@@ -169,6 +169,23 @@ AI 回覆交錯。
 # 2 skipped：VM 未設定 disposable PostgreSQL URL
 ```
 
+### 第 3 輪單元 C（候選待建）
+
+`services/conversations/case_intake.py` 現將原先只有純輸出判定的邊界接到正式
+repository：`open_unverified_complaint` 只允許既有 Case 下建立 `complaint`，明確以
+`order_id=NULL`、`UNVERIFIED` 寫入並在同交易追加 outbox；它不查詢姓名、訂單或
+付款資料。`ingest_complaint_attachment` 一律寫成 `COMPLAINT_EVIDENCE`，不接受
+marketing purpose 或 proposal；0010 的 schema 與 `insight_repository` 因而繼續阻止
+它進入可發布資產集合。渠道回答只允許 `source_context.lookup` 的
+`guest_terms` Question；內部備註拒絕成為旅客輸入。模型只可提出
+`ASK_MISSING_INFO`、`OPEN_COMPLAINT` 或 `REQUEST_HUMAN`，不能藉由來源文字或 intent
+帶入退款、發布或其他操作。
+
+| Finding／驗收項 | 正式位置與修改邊界 | 命令與結果 | 未驗項與限制 |
+| --- | --- | --- | --- |
+| R3 單元 C / V1-AT-053 | `case_intake::{open_unverified_complaint,ingest_complaint_attachment}`；`test_case_intake.py::test_no_order_complaint_never_looks_up_an_order` | `/tmp/fv1channels-venv/bin/python -m pytest -q tests/full_v1/conversations --tb=short`：365 passed。最小測試核對 complaint INSERT 固定 NULL order 與 UNVERIFIED，附件固定 COMPLAINT_EVIDENCE。 | SQL/RLS 與 asset 實際寫入須由 hosted disposable PG 跑 0001/0010/0014；本機無 URL。 |
+| R3 單元 C / V1-AT-005、050 | `case_intake::{channel_answer,accept_model_intent}`；`test_case_intake.py::{test_channel_answer_only_uses_guest_terms,test_model_cannot_turn_source_or_intent_into_operation}` | 同上：只允許 `guest_terms` 進 source lookup；內部備註與退款／發布等模型 intent 均拒絕。 | 真實渠道 adapter、來源授權與 UI 發送不在本 VM 執行。 |
+
 ## 驗收紀錄
 
 基線沒有此模組或同等雙渠道入口。先跑下列窄測試的前兩例，退出 2，收集時缺模組，
