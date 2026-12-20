@@ -115,7 +115,11 @@ def control(ctx, task_id, command):
     if command not in ("PAUSED", "ACTIVE", "STOPPED") or previous == "STOPPED":
         raise PublicationError("INVALID_SCHEDULE_TRANSITION")
     if command == "STOPPED" and state == "SCHEDULED":
-        if not tasks.cancel_unsent_task(ctx.conn, tenant_id=ctx.tenant, task_id=task_id):
+        if task["lease_holder"] and task["operation"] == "publication.read":
+            # 唯讀查核已領取仍可停止，保留原 fence 供 worker 記錄拒絕及釋放。
+            tasks.update_task_status(ctx.conn, tenant_id=ctx.tenant, task_id=task_id,
+                expected_revision=task["revision"], fence_token=task["lease_fence_token"], new_status="CANCELLED")
+        elif not tasks.cancel_unsent_task(ctx.conn, tenant_id=ctx.tenant, task_id=task_id):
             raise PublicationError("SCHEDULE_CONFLICT")
         repo.advance_schedule(ctx.conn, ctx.tenant, task_id, "CANCELLED", due)
     event(ctx, task, "publication.control", now, control=command, previous=previous)

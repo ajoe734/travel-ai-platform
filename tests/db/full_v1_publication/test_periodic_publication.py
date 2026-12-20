@@ -67,7 +67,7 @@ def make_due(session, scope, tenant, tid, now):
         tasks.update_task_status(ctx.conn, tenant_id=tenant, task_id=tid, expected_revision=task["revision"],
                                  new_status=task["status"], next_run_at=now.isoformat())
 
-CHECKS = ("check", "empty", "blank", "bad_time", "readonly_diff", "readonly_bad")
+CHECKS = ("check", "check_stop", "readonly_match", "empty", "blank", "bad_time", "readonly_diff", "readonly_bad")
 
 
 @pytest.mark.parametrize("case", ["retry", "stop", "timeout", "revoked", "policy", *CHECKS,
@@ -171,7 +171,30 @@ def test_periodic_work(stores, case):
         if case.startswith("readonly"):
             pending = detail(ctx, tid)
             assert pending["state"] == "AWAITING_VERIFICATION" and "copy" not in pending
+
+    def reject_after_claim(command=None):
+        with session.command(scope) as ctx:
+            claim = _claim(ctx, tid, channel, lambda *args: True)
+            assert claim
+        if command:
+            with session.command(scope) as ctx:
+                control(ctx, tid, command)
+        result = _perform(session, scope, claim, channel, lambda *args: False)
+        assert result.code == "PUBLICATION_GUARD_REJECTED"
+        with session.command(scope) as ctx:
+            _save(ctx, claim, result)
+            return detail(ctx, tid)
+
+    if case == "check_stop":
+        view = reject_after_claim("STOPPED")
+        assert view["state"] == "STOPPED" and view["schedule_state"] == "CANCELLED"
+        assert view["reason"] == "SCHEDULE_INACTIVE" and not channel.calls
+        return
     first = run()
+    if case == "readonly_match":
+        assert first["state"] == "MATCH" and first["readback"]["ref"] == source
+        assert "copy" not in first and first["report"] is None and not channel.calls
+        return
     if case in ("owner", "auth_ok"):
         assert first["status"] == "PENDING" and channel.calls == [("write", key)]
         return
@@ -191,19 +214,6 @@ def test_periodic_work(stores, case):
 
     def due():
         make_due(session, scope, tenant, tid, now)
-
-    def reject_after_claim(command=None):
-        with session.command(scope) as ctx:
-            claim = _claim(ctx, tid, channel, lambda *args: True)
-            assert claim
-        if command:
-            with session.command(scope) as ctx:
-                control(ctx, tid, command)
-        result = _perform(session, scope, claim, channel, lambda *args: False)
-        assert result.code == "PUBLICATION_GUARD_REJECTED"
-        with session.command(scope) as ctx:
-            _save(ctx, claim, result)
-            return detail(ctx, tid)
 
     if case == "retry_guard":
         assert first["status"] == "FAILED" and first["submitted_version"] == 2

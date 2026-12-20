@@ -44,6 +44,9 @@ def _authorization_task(ctx, work, task, row, now):
     if not any(engine._extract_scoped_ref_id(r, tenant_id=tenant) == row["approval_id"] for r in refs):
         raise PublicationError("EXECUTION_AUTHORIZATION_INVALID")
     # 只接受完整批准清單或本渠道單項。其他子集無法由雜湊證明包含本項。
+    if not isinstance(manifest, list) or not all(
+            isinstance(item, dict) and isinstance(item.get("item_id"), str) for item in manifest):
+        raise PublicationError("EXECUTION_AUTHORIZATION_INVALID")
     full_digest = payload_hash(sorted(manifest, key=lambda item: item["item_id"]))
     for item in manifest:
         if digest not in (full_digest, payload_hash([item])):
@@ -220,7 +223,7 @@ def _save(ctx, claim, result):
         check = "MATCH" if valid else "DIFFERENT" if data is not None else "UNVERIFIED"
         due = now + timedelta(seconds=plan["interval_seconds"])
         status = task["status"]
-        if valid and (row["status"] == "BLOCKED" or plan["mode"] == "CHECK"):
+        if valid and state != "CANCELLED" and (row["status"] == "BLOCKED" or plan["mode"] == "CHECK"):
             status, state = "DONE", "DONE"
     else:
         if stale:
@@ -242,7 +245,7 @@ def _save(ctx, claim, result):
         outcome="UNKNOWN" if isinstance(result, Succeeded) and not valid else result.status,
         transport_result="TIMEOUT" if getattr(result, "reason_code", None) == "TRANSPORT_UNKNOWN" else "RESPONSE_RECEIVED",
         external_ref=getattr(result, "external_reference", None) if valid else None)
-    if valid and task["status"] != "DONE":
+    if valid and task["status"] not in ("DONE", "CANCELLED"):
         works.create_completion_evidence(conn, tenant_id=tenant, work_id=task["work_id"], task_id=task["id"],
             evidence_id=str(uuid4()), evidence_type="CHANNEL_PUBLICATION_READBACK",
             source_account=plan["account"], environment=plan["environment"], external_ref=result.external_reference,
