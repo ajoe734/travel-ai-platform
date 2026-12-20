@@ -35,9 +35,9 @@ Work 的建立、補件、決策與決策提交都直接委派 ENG-06 的正式 
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、結果與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| AOH-03、05、08；UI-01、03、11、12、23；V1-AT-003、043、047、051 | `Application`、`StaticSessionResolver`；既有 `WorkbenchService` | 舊版僅有假定 REST 契約、沒有可呼叫 HTTP app → 新入口從驗證 session 導出 context，總覽／搜尋／深連結共用 work ID | `tests/full_v1/application/test_http_entrypoint.py::test_authenticated_commands_and_all_read_entries_share_one_work`；本 VM 缺 pytest 未執行；以相同正式 WSGI 路由的無框架 probe 通過（建立 work、三個讀入口、拒絕升權、partner 與失效 session） | 未啟動受限 VM 的 server、瀏覽器與 PG；由 hosted workflow 驗證 |
-| 合作模型與自有入口同一授權邊界 | `_body` 拒絕 context claims、partner route capability gate | 舊版無 HTTP boundary → body 指定 tenant／角色拒絕；merchant 不能呼叫 partner route | `test_request_context_cannot_escalate_tenant_role_or_partner_scope`；待可用 pytest 重跑 | 正式 OIDC／合作 credential middleware 由部署組裝提供 |
-| 旅客不揭露內部資料；登入失效與深連結 | traveler 白名單、`_context`、`WorkbenchError` 映射 | 舊版無入口 → 旅客投影移除 internal fields；失效／跨 tenant 使用 problem envelope | `test_expired_or_cross_tenant_links_do_not_disclose_work_and_use_problem_envelope`、`test_traveler_projection_cannot_expose_merchant_internal_fields`；待可用 pytest 重跑 | 真實旅客 identity proof、通知 delivery、瀏覽器與真實供應商未驗 |
+| AOH-03、05、08；UI-01、03、11、12、23；V1-AT-003、043、047、051 | `Application`、`StaticSessionResolver`；既有 `WorkbenchService` | 舊版僅有假定 REST 契約、沒有可呼叫 HTTP app → 新入口從驗證 session 導出 context，總覽／搜尋／深連結共用 work ID | `PYTHONPATH=/tmp/fv1-app-pytest:$PYTHONPATH python3 -m pytest -q tests/full_v1/application tests/full_v1_application_views --tb=short`：21 passed；同一路由無框架 probe 亦通過 | 未啟動受限 VM 的 server、瀏覽器與 PG；由 hosted workflow 驗證 |
+| 合作模型與自有入口同一授權邊界 | `_body` 拒絕 context claims、partner route capability gate | 舊版無 HTTP boundary → body 指定 tenant／角色拒絕；merchant 不能呼叫 partner route | 同上測試的 `test_request_context_cannot_escalate_tenant_role_or_partner_scope` 通過 | 正式 OIDC／合作 credential middleware 由部署組裝提供 |
+| 旅客不揭露內部資料；登入失效與深連結 | traveler 白名單、`_context`、`WorkbenchError` 映射 | 舊版無入口 → 旅客投影移除 internal fields；失效／跨 tenant 使用 problem envelope | 同上測試的 `test_expired_or_cross_tenant_links_do_not_disclose_work_and_use_problem_envelope`、`test_traveler_projection_cannot_expose_merchant_internal_fields` 通過 | 真實旅客 identity proof、通知 delivery、瀏覽器與真實供應商未驗 |
 
 靜態驗證與測試分開報告；不得把 WSGI route 測試視為 PostgreSQL、瀏覽器、電話、渠道
 或上線驗收。
