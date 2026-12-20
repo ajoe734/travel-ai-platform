@@ -770,6 +770,8 @@ class FulfillmentService:
             started_at=now, request_ref=inbox_event_id,
         )
         if outcome == "CONFIRMED":
+            if not isinstance(external_ref, str) or not external_ref.strip():
+                raise ValueError("missing booking reference")
             execution_repository.append_observation(
                 conn, tenant_id=tenant_id, attempt_id=attempt_id, sequence=1, observed_at=now,
                 transport_result="RESPONSE_RECEIVED", outcome="SUCCEEDED", external_ref=external_ref,
@@ -1155,7 +1157,9 @@ class FulfillmentService:
                     observed_at=result.observed_at, verified_at=now, verifier_version=VERIFIER_VERSION,
                     payload_ref=result.evidence_refs[0],
                 )
-                if order["supplier_booking_status"] == "CONFIRMED":
+                if current["status"] == "FAILED":
+                    self._paid_without_supply(conn, current, now)
+                elif order["supplier_booking_status"] == "CONFIRMED":
                     work = work_repository.get_work(conn, **scope)
                     evidence = next(e for e in work_repository.list_completion_evidence(conn, **scope)
                                     if e["task_id"] == task_id and e["evidence_type"] == "SUPPLIER_BOOKING_CONFIRMATION"
@@ -1249,6 +1253,15 @@ class FulfillmentService:
         )
         return {"task": task, "work": work, "evidence": evidence}
 
+    def _paid_without_supply(self, conn, task, now):
+        scope = dict(tenant_id=task["tenant_id"], work_id=task["work_id"])
+        work = work_repository.get_work(conn, **scope)
+        return work_repository.update_work_status(
+            conn, **scope, expected_revision=work["revision"], new_status="PARTIAL",
+            partial_summary=dict(completed_items=["payment.capture"], as_of=now,
+                                 incomplete_items=[dict(item="booking.create", reason=payment.REASON)]),
+        )
+
     def _fail_booking(
         self, conn, *, tenant_id: str, work_id: str, task: dict[str, Any], message: str, now: str, fence_token: int,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1256,6 +1269,14 @@ class FulfillmentService:
             conn, tenant_id=tenant_id, task_id=task["id"], expected_revision=task["revision"], new_status="FAILED",
             fence_token=fence_token, next_run_at=None,
         )
+        if "payment" in task["request_snapshot"]["quote"]["terms"]:
+            order = fulfillment_repository.mark_supplier_rejected(
+                conn, tenant_id=tenant_id, order_id=task["request_snapshot"]["order_id"],
+                account=self._booking_account_id(tenant_id),
+            )
+            if order["payment_status"] == "CAPTURED":
+                payment.track(conn, tenant_id, task, order, now, SYSTEM_ACTOR)
+                return task, self._paid_without_supply(conn, task, now)
         work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
         work = work_repository.update_work_status(
             conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="FAILED",

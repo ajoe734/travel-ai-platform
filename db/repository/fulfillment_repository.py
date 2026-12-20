@@ -187,3 +187,15 @@ def record_payment_lookup(conn, *, tenant_id, order, account, environment, statu
     if not row:
         raise ValueError("payment route or state changed")
     return row_as_dict(_ORDER_COLUMNS, row)
+
+
+def mark_supplier_rejected(conn, *, tenant_id, order_id, account):
+    row = conn.execute(f"""
+        UPDATE order_record SET status='EXCEPTION', supplier_booking_status='CANCELLED',
+            supplier_booking_connector_account_id=%s, revision=revision+1
+        WHERE tenant_id=%s AND id=%s AND status='PENDING'
+        RETURNING {', '.join(_ORDER_COLUMNS)}
+    """, (account, tenant_id, order_id)).fetchone()
+    if not row:
+        raise ValueError("booking no longer pending")
+    return row_as_dict(_ORDER_COLUMNS, row)
