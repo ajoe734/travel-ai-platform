@@ -140,6 +140,12 @@ class Aftercare:
         check(payload_hash(current) == digest, "試算已變，需重新確認")
         consent, exception = self.authority.proofs(conn, actor, digest)
         authorize(current, consent, exception, clock(conn))
+        if op in ("CANCEL", "RESCHEDULE") or op in MESSAGES:
+            check(not conn.execute("""SELECT 1 FROM remedy_action a JOIN remedy_preview p
+                ON p.tenant_id=a.tenant_id AND p.id=a.preview_id WHERE a.tenant_id=%s AND p.order_id=%s
+                AND a.state IN ('SUBMITTED','UNKNOWN','PENDING')
+                AND p.preview_payload->>'operation' IN ('CANCEL','RESCHEDULE')""",
+                (store, order["order_id"])).fetchone(), "原單異動待查核")
         action = uid()
         command = dict(key=key, hash=digest, operation=op, plan=plan, id=action)
         tasks.create_execution_task(conn, tenant_id=store, task_id=action, work_id=order["work_id"],
@@ -160,6 +166,10 @@ class Aftercare:
              op if op in ("REFUND", "CREDIT_GRANT") else "OTHER", key,
              Jsonb(dict(policy=source["policy_version"], exception=exception, hash=digest, actor=actor)),
              Jsonb(consent) if consent else None))
+        if order["complaint_id"]:
+            conn.execute("""UPDATE complaint SET remedy_action_refs=remedy_action_refs || %s
+                WHERE tenant_id=%s AND id=%s""",
+                (Jsonb([dict(tenant_id=store, id=action)]), store, order["complaint_id"]))
         if op == "REFUND":
             refunds.reserve_refund(conn, tenant_id=store, refund_id=action, payment_id=payment["id"],
                 business_key=key, amount_minor_units=source["amount"], currency=order["currency"],

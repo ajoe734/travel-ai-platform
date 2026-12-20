@@ -105,6 +105,12 @@ def resolve_complaint(
     resolution_reason: str, unresolved_items: list[str], customer_responded: bool | None,
 ) -> int:
     actions = _open_actions(conn, tenant_id, complaint_id, expected_revision)
+    # 售後結果通知是必要條件，不能由空白待辦覆蓋。
+    pending = conn.execute("""SELECT a.id::text FROM remedy_action a
+        JOIN remedy_notification n ON n.tenant_id=a.tenant_id AND n.remedy_action_id=a.id
+        WHERE a.tenant_id=%s AND a.complaint_id=%s AND n.business_key='result:' || a.id::text
+          AND n.state<>'DELIVERED' FOR UPDATE OF n""", (tenant_id, complaint_id)).fetchall()
+    actions.extend(key for key, in pending)
     now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
     result = lifecycle.resolution(resolution_reason, unresolved_items, customer_responded, actions, now)
     return _record(conn, tenant_id, complaint_id, expected_revision, "RESOLVED",
