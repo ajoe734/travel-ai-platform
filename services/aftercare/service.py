@@ -14,7 +14,7 @@ from db.repository.outbox_inbox_repository import append_outbox_event
 from services.authorization.canonical_json import payload_hash
 from services.billing.results import tenant
 from services.billing.settlement import settle_refund
-from .decision import MESSAGES, authorize, check, evaluate, instant, observe
+from .decision import MESSAGES, apply_policy, authorize, check, evaluate, instant, observe
 
 
 class Authority(Protocol):
@@ -74,20 +74,36 @@ def original(conn, order_id, work_id, complaint_id, payment_id):
 
 def budget(conn, plan):
     source, order = plan["source"], plan["order"]
-    if not source["amount"]:
+    if "budget_limit" in source:
+        check(type(source["budget_limit"]) is int and source["budget_limit"] >= 0, "無效政策預算")
+    if not source["amount"] or (plan["operation"] == "RESCHEDULE" and int(plan["difference"]) > 0):
         return
-    bucket = source["budget"]
-    check(isinstance(bucket, str) and bucket.strip() and type(source["budget_limit"]) is int,
+    bucket = source.get("budget")
+    check(isinstance(bucket, str) and bucket.strip() and "budget_limit" in source,
           "缺少政策期間或預算")
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                  (f'aftercare:{tenant(conn)}:{bucket}',))
     used = conn.execute("""SELECT COALESCE(sum((p.preview_payload#>>'{source,amount}')::numeric),0)
         FROM remedy_action a JOIN remedy_preview p ON p.tenant_id=a.tenant_id AND p.id=a.preview_id
         WHERE a.tenant_id=%s AND a.state NOT IN ('FAILED','CANCELLED')
+          AND NOT (p.preview_payload->>'operation'='RESCHEDULE'
+                   AND (p.preview_payload->>'difference')::numeric > 0)
           AND p.preview_payload#>>'{source,budget}'=%s AND p.preview_payload#>>'{order,currency}'=%s
           AND p.preview_payload#>>'{order,scale}'=%s""",
                         (tenant(conn), bucket, order["currency"], order["scale"])).fetchone()[0]
-    check(used + source["amount"] <= source["budget_limit"], "政策預算不足，需裁量")
+    return max(0, source["budget_limit"] - int(used))
+
+
+def business_hash(plan):
+    """只用於找回已提交動作。授權及新提交仍比對完整 plan。"""
+    order, source = dict(plan["order"]), dict(plan["source"])
+    for parent, field in ((order, "payment"), (source, "route")):
+        if parent.get(field):
+            parent[field] = {k: v for k, v in parent[field].items() if k not in ("reserved", "refunded")}
+    if plan["operation"] == "REFUND":
+        source.pop("available_balance", None)
+        source["ticket"] = {k: v for k, v in source["ticket"].items() if k != "refundable"}
+    return payload_hash([plan["operation"], order, source, plan["difference"]])
 
 
 class Aftercare:
@@ -111,6 +127,7 @@ class Aftercare:
                           str(UUID(complaint_id)) if complaint_id else None,
                           str(UUID(payment_id)) if payment_id else None)
         order, source = plan["order"], plan["source"]
+        plan = apply_policy(plan, budget(conn, plan))
         digest, preview = payload_hash(plan), uid()
         conn.execute("""INSERT INTO remedy_preview (tenant_id,id,case_id,complaint_id,order_id,
             payment_id,work_id,order_revision,policy_version,payload_hash,preview_payload,expires_at)
@@ -132,11 +149,22 @@ class Aftercare:
         consent = exception = None
         if plan["decision"]:
             decision = approvals.get_decision_request(conn, tenant_id=store, decision_id=preview)
-            row = conn.execute("""SELECT id::text,approved_at,expires_at FROM approval_record
+            check(decision and decision["work_id"] == order["work_id"]
+                  and decision["target_revision"] == order["revision"]
+                  and decision["decision_type"] == "AFTERCARE_EXCEPTION"
+                  and decision["payload_hash"] == digest and decision["display_payload"] == plan
+                  and decision["selected_option_id"] == "APPROVE_EXCEPTION", "例外決策不符或尚未批准")
+            row = conn.execute("""SELECT id::text,approved_at,expires_at,approved_by,verified_actor_ref,
+                       scope_manifest FROM approval_record
                 WHERE tenant_id=%s AND decision_id=%s AND payload_hash=%s AND policy_version=%s
                 AND reviewed_revision=%s AND approved_payload=%s""",
                 (store, preview, digest, source["policy_version"], decision["revision"], Jsonb(plan))).fetchone()
-            check(row and decision["selected_option_id"] == "APPROVE_EXCEPTION"
+            check(row and isinstance(row[3], dict) and row[3].get("actor_kind") == "EMPLOYEE"
+                  and isinstance(row[3].get("actor_id"), str) and row[3]["actor_id"].strip()
+                  and row[4].strip() and isinstance(row[5], list)
+                  and any(isinstance(item, dict) and item.get("item_id") == source["item"] for item in row[5])
+                  and self.authority.permits(conn, row[3], "retain_approval",
+                                             (row[4], str(UUID(preview)), source["item"])) is True
                   and approvals.approval_is_effective(conn, tenant_id=store, approval_id=row[0], now=now),
                   "例外尚未批准或已撤回")
             exception = dict(kind="MERCHANT", hash=digest, ref=row[0], issued_at=row[1].isoformat(),
@@ -164,16 +192,23 @@ class Aftercare:
               "無權操作")
         key = "aftercare:" + payload_hash([store, order["order_id"], op, source["item"]])
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (key,))
-        existing = conn.execute("""SELECT a.id::text,p.payload_hash,a.state FROM remedy_action a
+        existing = conn.execute("""SELECT a.id::text,p.preview_payload,a.state FROM remedy_action a
             JOIN remedy_preview p ON p.tenant_id=a.tenant_id AND p.id=a.preview_id
             WHERE a.tenant_id=%s AND a.business_key=%s""", (store, key)).fetchone()
         if existing:
-            check(existing[1] == digest, "相同操作內容不同")
+            check(business_hash(existing[1]) == business_hash(plan), "相同操作內容不同")
             return dict(id=existing[0], state=existing[2])
         approvals.lock_authority(conn, store)
         payment = order.get("payment", {})
         current = self._plan(conn, actor, order["order_id"], order["work_id"], op, plan["option"],
                              order["complaint_id"], payment.get("id"))
+        if op == "CREDIT_GRANT":
+            terms = current["source"]["credit"]
+            check(conn.execute("""SELECT 1 FROM credit_account WHERE tenant_id=%s AND id=%s
+                AND issuer=%s AND beneficiary_ref=%s AND currency=%s FOR UPDATE""",
+                (store, terms["account_id"], terms["issuer"], Jsonb(terms["beneficiary"]),
+                 order["currency"])).fetchone(), "抵用帳戶不符")
+        current = apply_policy(current, budget(conn, current))
         check(payload_hash(current) == digest, "試算已變，需重新確認")
         consent, exception = self._proofs(conn, actor, preview, current, digest)
         if op in ("CANCEL", "RESCHEDULE") or op in MESSAGES:
@@ -188,13 +223,6 @@ class Aftercare:
             operation="aftercare." + op.lower(), business_key=key, kind="ACTION", request_hash=digest,
             request_snapshot=command, postcondition_version="1", postcondition={"verified": True},
             owner_revision=order["owner_revision"])
-        if op == "CREDIT_GRANT":
-            terms = source["credit"]
-            check(conn.execute("""SELECT 1 FROM credit_account WHERE tenant_id=%s AND id=%s
-                AND issuer=%s AND beneficiary_ref=%s AND currency=%s FOR UPDATE""",
-                (store, terms["account_id"], terms["issuer"], Jsonb(terms["beneficiary"]),
-                 order["currency"])).fetchone(), "抵用帳戶不符")
-        budget(conn, plan)
         now = clock(conn)
         check(now < instant(source["expires_at"]), "等待資源期間試算已失效")
         authorize(current, consent, exception, now)
@@ -261,13 +289,13 @@ class Aftercare:
     def reconcile(self, conn, *, tenant_id, action):
         check(conn.info.transaction_status == TransactionStatus.IDLE, "查核需要獨立交易")
         with db.tenant_transaction(conn, tenant_id):
-            row = conn.execute("""SELECT a.state,t.request_snapshot FROM remedy_action a
+            row = conn.execute("""SELECT a.state,t.request_snapshot,t.status FROM remedy_action a
                 JOIN execution_task t ON t.tenant_id=a.tenant_id AND t.id=a.root_task_id
                 WHERE a.tenant_id=%s AND a.id=%s AND t.operation LIKE 'aftercare.%%' FOR UPDATE OF a""",
                                (tenant_id, action)).fetchone()
             check(row, "查無操作")
-            state, command = row
-            if state in ("SUCCEEDED", "FAILED"):
+            state, command, task_status = row
+            if state in ("SUCCEEDED", "FAILED") or task_status == "VERIFYING":
                 return dict(id=action, state=state)
             attempt = claim_attempt(conn, command, True)
         return self._call(conn, command, attempt, lookup=True)
@@ -326,9 +354,11 @@ def finish(conn, command, attempt, receipt):
     attempt_id, fence, revision = attempt
     state = observe(command, receipt)
     order = plan["order"]
+    conflict = False
     if op in ("CANCEL", "RESCHEDULE"):
-        conn.execute("SELECT 1 FROM order_record WHERE tenant_id=%s AND id=%s FOR UPDATE",
-                     (store, order["order_id"]))
+        current = conn.execute("SELECT revision FROM order_record WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                               (store, order["order_id"])).fetchone()
+        conflict = state == "SUCCEEDED" and (not current or current[0] != order["revision"])
     check(conn.execute("""SELECT 1 FROM remedy_action WHERE tenant_id=%s AND id=%s
           AND state IN ('SUBMITTED','UNKNOWN','PENDING') FOR UPDATE""", (store, action)).fetchone(),
           "動作已終止")
@@ -336,11 +366,20 @@ def finish(conn, command, attempt, receipt):
     due = (now + timedelta(minutes=5)).isoformat() if retry else None
     identity = dict(tenant_id=store, task_id=action, fence_token=fence)
     task = tasks.update_task_status(conn, **identity, expected_revision=revision,
-        new_status={"PENDING": "WAITING", "SUCCEEDED": "DONE"}.get(state, state), next_run_at=due)
+        new_status="VERIFYING" if conflict else {"PENDING": "WAITING", "SUCCEEDED": "DONE"}.get(state, state), next_run_at=due)
     evidence = receipt if isinstance(receipt, dict) else {"error": "NO_RESPONSE"}
     tasks.append_observation(conn, tenant_id=store, attempt_id=attempt_id, sequence=1,
         observed_at=now.isoformat(), transport_result="TIMEOUT" if receipt is None else "RESPONSE_RECEIVED",
         outcome=state, evidence_ref=str(evidence.get("evidence", attempt_id)))
+    if conflict:
+        # 已知供應商成功。保留待核對動作，停止自動查詢與通知。
+        conn.execute("UPDATE remedy_action SET state='PENDING' WHERE tenant_id=%s AND id=%s", (store, action))
+        event(conn, action, task["revision"], "ORDER_REVISION_CONFLICT",
+              dict(operation=op, receipt=evidence, owner=plan["source"]["owner"], notify=False,
+                   settle=False, order_id=order["order_id"], expected_revision=order["revision"],
+                   current_revision=current[0] if current else None))
+        tasks.release_lease(conn, **identity)
+        return dict(id=action, state="PENDING", next_run_at=None)
     if op == "REFUND":
         refund_result(conn, action, state, evidence)
     if op in ("RESCHEDULE", "CANCEL") and state == "SUCCEEDED":

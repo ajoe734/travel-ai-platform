@@ -280,7 +280,8 @@ def mark_refund_awaiting_reconciliation(
 def confirm_refund_without_effect(conn: psycopg.Connection, *, tenant_id: str, refund_id: str,
                                   evidence: dict[str, Any]) -> None:
     """由已驗證的原路查核回執直接解除保留，保留原始失敗證據。"""
-    if (evidence.get("verified") is not True or evidence.get("no_effect") is not True
+    if (not isinstance(evidence.get("key"), str) or not evidence["key"].strip()
+            or evidence.get("verified") is not True or evidence.get("no_effect") is not True
             or evidence.get("state") != "FAILED" or not evidence.get("evidence")):
         raise ValueError("requires verified no-effect evidence")
     row = conn.execute("""UPDATE refund SET state='FAILED',evidence=%s

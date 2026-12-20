@@ -66,6 +66,8 @@ def evaluate(order, operation, source, now):
         check(source["available"] is True, "新日期不可售")
         required(source["new_slot"], "new_slot")
         delta = money(source["new_price"]) - money(source["original_price"]) + fee
+        check(source["original_price"] <= int(order["total"]) and int(order["total"]) + delta >= 0,
+              "原成交分項超出訂單總額")
         check(amount == abs(delta), "價差與費用不符")
     if operation == "REFUND":
         p = order["payment"]
@@ -81,15 +83,26 @@ def evaluate(order, operation, source, now):
             required(terms[field], field)
         check(amount > 0 and terms["beneficiary"] and terms["scope"]
               and instant(terms["valid_from"]) <= now < instant(terms["expires_at"]), "缺少有效抵用條款")
+    plan = dict(order=order, operation=operation, source=source, difference=str(delta))
+    return apply_policy(plan)
+
+
+def apply_policy(plan, remaining=None):
+    source, order = plan["source"], plan["order"]
     limit = money(source["limit"])
+    amount = source["amount"]
+    over_budget = remaining is not None and amount > remaining
+    automatic = min(limit, remaining) if over_budget else limit
     decision = None
-    if source["conflict"] or amount > limit:
-        decision = dict(reason="POLICY_CONFLICT" if source["conflict"] else "OVER_LIMIT",
-                        discretionary=str(amount if source["conflict"] else amount - limit),
+    if source["conflict"] or amount > automatic:
+        decision = dict(reason="POLICY_CONFLICT" if source["conflict"] else ("OVER_BUDGET" if over_budget else "OVER_LIMIT"),
+                        discretionary=str(amount if source["conflict"] else amount - automatic),
                         total=str(amount), currency=order["currency"], limit=str(limit),
                         options=["APPROVE_EXCEPTION", "KEEP_ORIGINAL"], evidence=source["evidence"],
                         policy=source["policy_version"], segment=source["segment"])
-    return dict(order=order, operation=operation, source=source, difference=str(delta), decision=decision)
+        if over_budget:
+            decision.update(budget_remaining=str(remaining), budget_limit=str(source["budget_limit"]))
+    return dict(plan, decision=decision)
 
 
 def authorize(plan, consent, exception, now):

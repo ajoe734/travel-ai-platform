@@ -47,14 +47,18 @@ class Complaints:
     def investigate(self, conn, *, actor, complaint_id, expected_revision, order_id, merchant_statement,
                     facts, evidence):
         store = tenant(conn)
+        complaint_id, order_id = str(UUID(complaint_id)), str(UUID(order_id))
         self.require(conn, actor, "VERIFY", (complaint_id, order_id))
         row = repo._lock(conn, store, complaint_id, expected_revision)
-        check(row[0] == expected_revision and row[1] in ("OPEN", "CHECKING"), "非目前調查版本")
-        confirmed = []
+        check(row[0] == expected_revision and row[1] in ("OPEN", "CHECKING", "REOPENED"), "非目前調查版本")
+        confirmed = conn.execute("SELECT confirmed_facts FROM complaint WHERE tenant_id=%s AND id=%s",
+                                 (store, complaint_id)).fetchone()[0]
         for fact in facts:
             ref = str(UUID(fact))
             self.require(conn, actor, "CONFIRMED_FACT", (complaint_id, order_id, ref))
-            confirmed.append(dict(tenant_id=store, id=ref))
+            entry = dict(tenant_id=store, id=ref)
+            if entry not in confirmed:
+                confirmed.append(entry)
         payload = dict(actor=actor, merchant_statement=required(merchant_statement, "merchant_statement"),
                        evidence=required(evidence, "evidence"), confirmed_facts=confirmed,
                        purpose="COMPLAINT_ONLY", order_id=order_id)
@@ -66,6 +70,7 @@ class Complaints:
         return repo._record(conn, store, complaint_id, expected_revision, "CHECKING", payload, clock(conn))
 
     def transition(self, conn, *, actor, complaint_id, operation, **fields):
+        complaint_id = str(UUID(complaint_id))
         commands = {"FOLLOW_UP": repo.follow_up_complaint, "RESOLVE": repo.resolve_complaint,
                     "REOPEN": repo.reopen_complaint}
         check(operation in commands, "未知客訴操作")
