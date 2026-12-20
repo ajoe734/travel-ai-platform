@@ -14,12 +14,13 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
+from uuid import uuid4
 
 import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
 
-from db.repository import db, execution_repository, work_repository
+from db.repository import db, execution_repository, full_v1, work_repository
 from scripts.full_v1_recovery import (
     SOURCE_MARKER,
     TARGET_MARKER,
@@ -40,6 +41,12 @@ from tests.db.full_v1_execution._helpers import (
 from tests.db.full_v1_recovery.test_restore_rehearsal import mark_recovery_pair, recovery_sandbox
 from tests.db.test_fulfillment_workflow import _accept_and_approve, connector
 from tests.full_v1.booking.test_quote_availability import catalog_for
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _migrated_schema():
+    """不要讓 tests/db/conftest.py 對維護庫先行遷移或建立角色。"""
+    pass
 
 
 def _connect_store(dsn: str, actor: str):
@@ -89,8 +96,21 @@ def _seed_formal_unknown(source_admin: dict[str, str], source_app: dict[str, str
             note = conn.execute("SELECT id FROM notification_condition WHERE tenant_id=%s AND work_id=%s", (tenant, accepted["work"]["id"])).fetchone()[0]
         unknown = service.send_notification(tenant_id=tenant, work_id=accepted["work"]["id"], notification_id=str(note))
         assert unknown["status"] == "UNKNOWN" and delivery.send.call_count == 1
+        with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+            task = conn.execute("""SELECT id, business_key FROM execution_task
+                                   WHERE tenant_id=%s AND work_id=%s AND operation='notification.send'
+                                   ORDER BY created_at""", (tenant, accepted["work"]["id"])).fetchone()
+            assert task
+            attempt = conn.execute("""SELECT id FROM execution_attempt WHERE tenant_id=%s AND task_id=%s
+                                      AND attempt_kind='DISPATCH' ORDER BY attempt_no""", (tenant, task[0])).fetchone()
+            assert attempt
+    other_actor = str(uuid4())
+    with psycopg.connect(**source_admin, autocommit=True) as admin:
+        admin.execute("INSERT INTO store_membership (tenant_id, actor_id, login_role) VALUES (%s, %s, %s)",
+                      (store["south"], other_actor, source_app["user"]))
     return {"tenant": tenant, "work": accepted["work"]["id"], "notification": str(note), "source": source,
-            "business_key": unknown.get("business_key"), "external_writes": delivery.send.call_count}
+            "actor": actor, "other_actor": other_actor, "task_id": str(task[0]), "business_key": task[1],
+            "attempt_id": str(attempt[0]), "delivery": delivery}
 
 
 def test_formal_delivery_service_restore_review_receipt_and_replay(recovery_sandbox, capsys):
@@ -125,26 +145,47 @@ def test_formal_delivery_service_restore_review_receipt_and_replay(recovery_sand
 
     scope = dict(tenant_id=seeded["tenant"], work_id=seeded["work"], notification_id=seeded["notification"])
     app_dsn = make_conninfo(**cfg["target_app"])
+    # 另一據點即使使用同一 app login，也不能讀取或完成原通知。
+    with _connect_store(app_dsn, seeded["other_actor"]) as conn:
+        with pytest.raises(PermissionError, match="store access denied"):
+            with full_v1.store_transaction(conn, tenant_id=scope["tenant_id"], actor_id=seeded["other_actor"]):
+                review(conn, **scope)
+
     # 重新建立 target app 連線後，兩次正式 review 都保持 UNKNOWN，沒有派送入口。
-    with db.connect(app_dsn) as conn:
-        with db.tenant_transaction(conn, scope["tenant_id"]):
+    with _connect_store(app_dsn, seeded["actor"]) as conn:
+        with full_v1.store_transaction(conn, tenant_id=scope["tenant_id"], actor_id=seeded["actor"]):
             first, second = review(conn, **scope), review(conn, **scope)
             assert (first["status"], second["status"], first["next_action"], second["next_action"]) == ("UNKNOWN", "UNKNOWN", "RECONCILE", "RECONCILE")
-            task = execution_repository.get_execution_task_by_business_key(conn, tenant_id=scope["tenant_id"], operation="notification.send", business_key=f"notification.send:{scope['notification_id']}")
+            assert seeded["attempt_id"] in first["attempts"] and seeded["attempt_id"] in second["attempts"]
+            task = execution_repository.get_execution_task_by_business_key(
+                conn, tenant_id=scope["tenant_id"], operation="notification.send", business_key=seeded["business_key"])
+            assert str(task["id"]) == seeded["task_id"]
             assert task["status"] == "UNKNOWN" and task["postcondition_version"] == CONTRACT
             assert conn.execute("SELECT count(*) FROM execution_attempt WHERE tenant_id=%s AND task_id=%s AND attempt_kind='DISPATCH'", (scope["tenant_id"], task["id"])).fetchone()[0] == 1
             with pytest.raises(ValueError, match="unknown delivery task"):
                 review(conn, **dict(scope, work_id="00000000-0000-4000-8000-000000000001"))
-            wrong = receive(conn, **scope, attempt_id=next(iter(first["attempts"])), source_event_id="wrong-source", kind="DELIVERED", source=dict(seeded["source"], producer="wrong"))
+            wrong = receive(conn, **scope, attempt_id=seeded["attempt_id"], source_event_id="wrong-source", kind="DELIVERED", source=dict(seeded["source"], producer="wrong"))
             assert wrong["status"] == "UNKNOWN" and wrong["unlinked"]
-            delivered = receive(conn, **scope, attempt_id=next(iter(first["attempts"])), source_event_id="delivered-source", kind="DELIVERED", source=seeded["source"])
-            replayed = receive(conn, **scope, attempt_id=next(iter(first["attempts"])), source_event_id="delivered-source", kind="DELIVERED", source=seeded["source"])
-            evidence = conn.execute("SELECT count(*) FROM completion_evidence WHERE tenant_id=%s AND task_id=%s AND evidence_type='NOTIFICATION_DELIVERED'", (scope["tenant_id"], task["id"])).fetchone()[0]
+            unresolved_work = work_repository.get_work(conn, tenant_id=scope["tenant_id"], work_id=scope["work_id"])
+            after_wrong = execution_repository.get_execution_task(conn, tenant_id=scope["tenant_id"], task_id=task["id"])
             condition = conn.execute("SELECT status, evidence_id FROM notification_condition WHERE tenant_id=%s AND id=%s", (scope["tenant_id"], scope["notification_id"])).fetchone()
+            assert after_wrong["status"] == "UNKNOWN" and unresolved_work["status"] != "COMPLETED"
+            assert condition == ("UNKNOWN", None)
+            assert conn.execute("SELECT count(*) FROM completion_evidence WHERE tenant_id=%s AND task_id=%s AND evidence_type='NOTIFICATION_DELIVERED'", (scope["tenant_id"], task["id"])).fetchone()[0] == 0
+            delivered = receive(conn, **scope, attempt_id=seeded["attempt_id"], source_event_id="delivered-source", kind="DELIVERED", source=seeded["source"])
+            replayed = receive(conn, **scope, attempt_id=seeded["attempt_id"], source_event_id="delivered-source", kind="DELIVERED", source=seeded["source"])
+            evidence = conn.execute("""SELECT id, work_id, task_id FROM completion_evidence
+                                       WHERE tenant_id=%s AND task_id=%s AND evidence_type='NOTIFICATION_DELIVERED'""", (scope["tenant_id"], task["id"])).fetchall()
+            condition = conn.execute("SELECT status, evidence_id FROM notification_condition WHERE tenant_id=%s AND id=%s", (scope["tenant_id"], scope["notification_id"])).fetchone()
+            completed_task = execution_repository.get_execution_task(conn, tenant_id=scope["tenant_id"], task_id=task["id"])
             assert delivered["status"] == replayed["status"] == "DELIVERED"
-            assert evidence == 1 and condition[0] == "DELIVERED" and condition[1]
+            assert len(evidence) == 1 and tuple(map(str, evidence[0][1:])) == (scope["work_id"], seeded["task_id"])
+            assert condition == ("DELIVERED", evidence[0][0])
+            assert completed_task["status"] == "DONE"
+            assert conn.execute("SELECT count(*) FROM execution_attempt WHERE tenant_id=%s AND task_id=%s AND attempt_kind='DISPATCH'", (scope["tenant_id"], task["id"])).fetchone()[0] == 1
             assert work_repository.get_work(conn, tenant_id=scope["tenant_id"], work_id=scope["work_id"])["status"] == "COMPLETED"
+    assert seeded["delivery"].send.call_count == 1
     with capsys.disabled():
         print(json.dumps({"task": "FV1-RECOVERY-DEV-6", "dump": {**dump_info, "elapsed_ms": dump_ms},
-            "restore": {"elapsed_ms": restore_ms}, "external_simulated_writes": seeded["external_writes"],
+            "restore": {"elapsed_ms": restore_ms}, "external_simulated_writes": seeded["delivery"].send.call_count,
             "skipped": ["real provider channel", "production database"]}), flush=True)
