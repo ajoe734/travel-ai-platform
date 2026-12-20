@@ -119,7 +119,12 @@ def test_resume_unknown_booking_only_reconciles_original_dispatch(conn, tenant_a
     with db.tenant_transaction(conn, tenant_a):
         sent, = check_operation("UNKNOWN")
         assert sent[1:] == ("DISPATCH", "TIMEOUT", "UNKNOWN")
-        voice.disconnect_session(conn, **scope)
+        disconnected = voice.disconnect_session(conn, **scope)
+        summary = disconnected["continuation"]
+        assert summary["reply_plan"] == {"mode": "IN_SESSION_ONLY"}
+        original, = summary["actions"]
+        assert original["task_id"] == task["id"] and original["next_step"] == "RECONCILE"
+        assert original["business_key"] == task["business_key"]
         _check_call(conn, scope, case, 1, "DISCONNECTED")
         challenge = voice.issue_resume_challenge(
             conn, **scope, proof="synthetic", expires_at=(datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
@@ -129,6 +134,11 @@ def test_resume_unknown_booking_only_reconciles_original_dispatch(conn, tenant_a
         assert check_operation("UNKNOWN") == [sent]
         resumed = VoiceService().resume_session(conn, **scope, challenge_id=challenge, proof="synthetic")
         assert resumed["id"] == scope["session_id"]
+        assert resumed["continuation"]["actions"] == [original]
+        assert conn.execute(
+            """SELECT payload FROM outbox_event WHERE tenant_id=%s AND correlation_id=%s
+               AND event_type='VoiceContinuationRequested'""", (tenant_a, scope["session_id"]),
+        ).fetchall() == [(summary,)]
         _check_call(conn, scope, case, 1)
         assert check_operation("UNKNOWN") == [sent]
 
