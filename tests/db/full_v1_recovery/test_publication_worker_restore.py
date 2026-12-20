@@ -140,8 +140,7 @@ def _counts(snapshot):
     return {table: len(rows) for table, rows in snapshot.items()}
 
 
-def _run(session, store, channel, tid):
-    scope = session.switch(store["store"])
+def _run(session, scope, store, channel, tid):
     # 依資料庫時鐘等候實際排程，不覆寫 due_at、任務或發布狀態。
     with session.command(scope) as ctx:
         _, due, now = repo.schedule_row(ctx.conn, ctx.tenant, tid)
@@ -176,12 +175,14 @@ def test_publication_worker_restore_lookup_before_replay(recovery_sandbox, capsy
         with session.command(session.switch(south["store"])) as ctx:
             _prepare(ctx, south)
         other = _snapshot(session, south)
-        with session.command(session.switch(north["store"])) as ctx:
+        # prepare 與首次派送共用同一次選店，重新 switch 會使草稿的 scope_revision 失效。
+        scope = session.switch(north["store"])
+        with session.command(scope) as ctx:
             channel, pid, tid, key = _prepare(ctx, north)
-        first = _run(session, north, channel, tid)
-        assert channel.calls == [("write", key)]
+        first = _run(session, scope, north, channel, tid)
+        assert channel.calls == [("write", key)], first
         assert first["status"] == first["schedule_state"] == "UNKNOWN"
-        with session.command(session.switch(north["store"])) as ctx:
+        with session.command(scope) as ctx:
             task, row, *_ = schedule.load(ctx, tid)
             assert task["status"] == "UNKNOWN" and task["business_key"] == key
             assert row["desired_version"] == row["submitted_version"] == 2
@@ -199,7 +200,9 @@ def test_publication_worker_restore_lookup_before_replay(recovery_sandbox, capsy
     with db.connect(make_conninfo(**cfg["target_app"])) as conn:
         session = StoreSession(conn, **identity)
         restored = _snapshot(session, north)
-        assert restored == before and _snapshot(session, south) == other
+        observer = StoreSession(conn, **identity)
+        assert restored == before and _snapshot(observer, south) == other
+        scope = session.switch(north["store"])
         expected_calls = [("write", key)]
         attempts = ["DISPATCH"]
         evidence, live_events = [], []
@@ -212,13 +215,13 @@ def test_publication_worker_restore_lookup_before_replay(recovery_sandbox, capsy
             ("replay_2", "check", "LIVE", "DONE"),
         ):
             channel.case = case
-            item = _run(session, north, channel, tid)
+            item = _run(session, scope, north, channel, tid)
             expected_calls.append((method, channel.source if method == "check" else key))
-            assert channel.calls == expected_calls
+            assert channel.calls == expected_calls, item
             assert item["status"] == status
             assert item["schedule_state"] == ("DONE" if status == "LIVE" else "PENDING")
             attempts.append("VERIFY" if method == "check" else "RECONCILE")
-            with session.command(session.switch(north["store"])) as ctx:
+            with session.command(scope) as ctx:
                 current, publication, *_ = schedule.load(ctx, tid)
                 assert current["id"] == tid and current["status"] == task_status
                 assert current["request_snapshot"] == task["request_snapshot"]
@@ -244,7 +247,10 @@ def test_publication_worker_restore_lookup_before_replay(recovery_sandbox, capsy
                     live_events = events
                     evidence = records
                 assert records == evidence and events == live_events
-            assert _snapshot(session, south) == other
+                if case == "verified":
+                    # 查核不需重啟派送。跨登入後的例行 CHECK 則須同據點主管接回。
+                    schedule.control(ctx, tid, "ACTIVE")
+            assert _snapshot(observer, south) == other
         after = _snapshot(session, north)
     with capsys.disabled():
         print(json.dumps(dict(task="FV1-RECOVERY-DEV-7", elapsed_ms=timings, before=_counts(before),
