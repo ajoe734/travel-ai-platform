@@ -30,3 +30,22 @@ Python 3.12.3、pytest 8.3.4。下列命令退出碼均為 0。
 - `git diff --check origin/dev...HEAD` 無空白錯誤。
 
 未執行 DB、瀏覽器、真實供應商或部署驗收。CI 與 Antigravity 獨審另依候選紀錄確認。
+
+## FV1-AGENCY-DEV-3 逐段報價差異 v1.1
+
+基線 `dcf0a7ef8cb092252fd414da7267b6a829793a8d` 已含 DEV-2（#101）。FV1-AGENCY 的案件供應明細可直接讀取 `ItineraryState.line_differences[item]`。每筆 `LineDifference` 的 `before`、`after` 是完整且不可變的 `Line`，保留 item、kind、currency、amount_minor 與 terms_hash。鍵按 item 排序，只列直接異動段。未提供 previous 或各段相同時回傳空字典。
+
+`aggregate_itinerary` 先核對同租戶、同 Work、同報價鏈、版次遞增、內容雜湊不同及分項身分與類型一致，再比較一次各段。差異鍵形成 changed。delta_minor 依同一批明細扣除原幣舊額、加入新幣新額，保留零合計。同幣別可用新額減舊額判讀方向，換幣只分列金額。條件異動可比對兩版 terms_hash。供應確認、保留期限及跟催仍讀 segments，僅受銜接影響的下游不列入差異。即使差額為零或分項相同，仍須整份新版與可信同意相符。
+
+### 本卡驗收證據
+
+[逐段案例](../../../tests/full_v1/agency/test_quote_line_differences.py)與[行程回歸](../../../tests/full_v1/agency/test_itinerary_state.py)以合成四段資料呼叫正式投影。Python 3.12.3、pytest 8.3.4。修正版程式與測試為 `8cbfd8a0fd19224ee26f0dc130224a7c2fadd756`，最終含規格的候選與檢查結果見本卡 PR 及 handoff。
+
+| 驗收與實作位置 | 基線重現或既有行為 | 修正版驗證 | 未驗範圍 |
+| --- | --- | --- | --- |
+| 反向變價，line_differences、changed、delta_minor | 基線執行下列單例退出 1，JPY 合計 0 且有兩個異動鍵，但讀明細發生 AttributeError | test_offsetting_prices_keep_both_lines_and_directions 保留接送 3600→3900、票券 1400→1100，反序觀察結果一致 | 正式報價簽發 |
+| 換幣與條件，LineDifference | 原投影只提供鍵與幣別合計 | test_price_change_keeps_supply_and_requires_full_snapshot 分列 JPY −3600、USD +2500，test_terms_change_and_connection_chain_do_not_overwrite_suppliers 保留同價兩版條件 | 實際條款來源 |
+| 同意與隔離，required_consent、_lines、previous 檢查 | 沿用完整快照判定 | 反向變價案例核對新舊同意，test_new_revision_without_line_changes_still_requires_new_consent 拒絕異版，test_reject_unrelated_or_out_of_order_previous 拒絕跨案、錯版與錯項 | 身分及同意來源查驗 |
+| 部分確認、期限、銜接，segments、affected | 保留 DEV-2 路徑 | test_contact_is_not_supply、test_earliest_hold_boundary_and_fresh_result 及條件相依鏈回歸通過 | 實際排程與供應商查核 |
+
+單例命令為 `python3 -m pytest -q tests/full_v1/agency/test_quote_line_differences.py::test_offsetting_prices_keep_both_lines_and_directions`（基線僅此一例，執行整檔）。修正版 `python3 -m pytest -q tests/full_v1/agency` 67 通過，退出 0。BOOKING 整合、DB、瀏覽器、真實供應商及部署驗收留給原卡與對應流程。

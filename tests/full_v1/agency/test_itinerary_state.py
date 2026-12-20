@@ -5,6 +5,7 @@ import pytest
 
 from services.agency.itinerary_state import (
     Line,
+    LineDifference,
     Observation,
     Quote,
     Scope,
@@ -131,6 +132,9 @@ def test_price_change_keeps_supply_and_requires_full_snapshot():
         assert state.segments == baseline.segments
     assert project(quote=new, previous=BASE, valid_consent=new).required_consent is None
     switched = project(quote=revise(currency="USD", amount_minor=2500), previous=BASE)
+    assert switched.line_differences == {
+        "ride": LineDifference(RIDE, replace(RIDE, currency="USD", amount_minor=2500))
+    }
     assert switched.delta_minor == {"JPY": -3600, "USD": 2500}
 
 
@@ -190,4 +194,7 @@ def test_terms_change_and_connection_chain_do_not_overwrite_suppliers():
     assert state.changed == {"ride"}
     assert state.affected == {"ride", "tour", "pass"}
     assert state.segments == project(rows).segments
+    assert state.line_differences == {
+        "ride": LineDifference(RIDE, replace(RIDE, terms_hash="new-time"))
+    }
     assert state.delta_minor == {"JPY": 0}
