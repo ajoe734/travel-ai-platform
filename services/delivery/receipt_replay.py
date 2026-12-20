@@ -18,6 +18,7 @@ from typing import Any
 
 from services.delivery.notification_state import NotificationState, project_notification
 from services.delivery.resend_policy import ResendDecision, _decide_resend
+from services.delivery.result_snapshot import original_result, snapshot_from
 
 OUTBOX_AGGREGATE = "notification"
 OUTBOX_SCHEMA = "v1"
@@ -42,9 +43,13 @@ class ReplayResult:
 
 
 def _uuid(value: object) -> str | None:
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if not isinstance(value, str):
+        return None
     try:
-        return str(uuid.UUID(str(value)))
-    except (ValueError, AttributeError, TypeError):
+        return str(uuid.UUID(value))
+    except ValueError:
         return None
 
 
@@ -81,9 +86,9 @@ def _outbox_events(conn: Any, tenant_id: str, notification_id: str) -> list[dict
 def _expected_source(event: dict[str, Any]) -> tuple[str, str, str]:
     account = _uuid(event.get("connector_account_id"))
     environment, producer = event.get("environment"), event.get("producer")
-    if account is None or environment not in ENVIRONMENTS:
+    if account is None or not isinstance(environment, str) or environment not in ENVIRONMENTS:
         raise ValueError("dispatch lacks expected receipt source")
-    if not isinstance(producer, str) or not producer:
+    if not isinstance(producer, str) or not producer.strip():
         raise ValueError("dispatch lacks expected receipt source")
     return account, environment, producer
 
@@ -94,6 +99,7 @@ def _verify_dispatch_attempts(
     """核對 DISPATCH 與已落盤嘗試；回傳 attempt_id -> 預期回執來源。"""
     seen: set[str] = set()
     sources: dict[str, tuple[str, str, str]] = {}
+    original = None
     for event in events:
         if event["event_type"] != "DISPATCH":
             continue
@@ -106,12 +112,13 @@ def _verify_dispatch_attempts(
         event["attempt_id"] = attempt
         found = conn.execute(
             """
-            SELECT t.request_snapshot->>'notification_id'
+            SELECT t.request_snapshot->'notification_id', t.request_snapshot - 'notification_id'
             FROM execution_attempt a
             JOIN execution_task t ON t.tenant_id = a.tenant_id AND t.id = a.task_id
             WHERE a.tenant_id = %s AND a.id = %s AND a.task_id = %s
               AND a.attempt_kind = 'DISPATCH' AND t.operation = %s
               AND t.kind = 'ACTION' AND a.request_hash = t.request_hash
+              AND jsonb_typeof(t.request_snapshot) = 'object'
             """,
             (tenant_id, attempt, task, NOTIFICATION_OPERATION),
         ).fetchone()
@@ -120,7 +127,17 @@ def _verify_dispatch_attempts(
         # 同租戶也須核對持久歸屬：task 快照的 notification_id 必須就是本通知，否則保留待查。
         if _uuid(found[0]) != notification_id:
             raise ValueError("dispatch attempt belongs to another or unknown notification")
-        sources[attempt] = _expected_source(event)
+        expected = _expected_source(event)
+        # 僅識別的歷史快照可略過。其餘快照不能從事件補齊來源或原結果。
+        if any(found[1:]):
+            snapshot = found[1]
+            if _expected_source(snapshot) != expected:
+                raise ValueError("dispatch conflicts with task snapshot source")
+            if original is None:
+                original = original_result(events)
+            if snapshot_from(snapshot) != original:
+                raise ValueError("dispatch conflicts with task snapshot result")
+        sources[attempt] = expected
         for key in ("task_id", *SOURCE_FIELDS):
             event.pop(key, None)
     # 反向核對：此通知所有已落盤的 DISPATCH 嘗試都必須有 outbox DISPATCH；缺口不得當作尚未發送。
@@ -133,9 +150,8 @@ def _verify_dispatch_attempts(
         """,
         (tenant_id, NOTIFICATION_OPERATION),
     ).fetchall()
-    # 歸屬比對在 Python 以 _uuid 正規化（大小寫、格式不同仍同一 UUID），不在 SQL 以文字等值或 cast，
-    # 避免漏列或因畸形 ID 使整個重播失敗；無法解析為 UUID 者無從歸屬，略過。
-    missing = {str(row[0]) for row in persisted if _uuid(row[1]) == notification_id} - seen
+    # 僅反向查漏使用 ->>，讓同值數字快照也能觸發查核。此處不能建立派送歸屬或送達證據。
+    missing = {_uuid(row[0]) for row in persisted if _uuid(row[1]) == notification_id} - seen
     if missing:
         raise ValueError("persisted notification attempt lacks dispatch outbox; reconcile required")
     return sources
@@ -158,7 +174,9 @@ def _interleave(events: list[dict[str, Any]], receipts: list[dict[str, Any]]) ->
     return ordered + [r for r in receipts if r["event_type"] not in early]
 
 
-def replay_notification(conn: Any, *, tenant_id: str, notification_id: str) -> ReplayResult:
+def replay_notification(
+    conn: Any, *, tenant_id: str | uuid.UUID, notification_id: str | uuid.UUID
+) -> ReplayResult:
     """在呼叫端已設定 app.tenant_id 的交易內，從持久資料重建通知結果。"""
     tenant, notification = _uuid(tenant_id), _uuid(notification_id)
     if tenant is None or notification is None:
@@ -205,7 +223,7 @@ def replay_notification(conn: Any, *, tenant_id: str, notification_id: str) -> R
             and _uuid(payload.get("notification_id")) == notification
             and _uuid(claimed) == tenant  # 外部自報不同租戶即拒絕
             # 來源逐項對照該次嘗試預期；inbox 欄位缺失（NULL）或不符皆留待查。
-            and account is not None and sources[attempt] == (str(account), environment, producer)
+            and sources[attempt] == (_uuid(account), environment, producer)
         )
         if not linked:
             unlinked.append(inbox_id)

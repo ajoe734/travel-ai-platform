@@ -75,6 +75,13 @@ def _booking_snapshot(payload, decision_id):
     }
 
 
+def _require_single_session_write(quote):
+    # create_booking 只寫入主場次。可查到共同容量不代表可原子占用。
+    terms = quote.get("terms")
+    if not isinstance(terms, dict) or terms.get("shared") != []:
+        raise WorkPhaseMismatchError("booking.create cannot guarantee atomic shared resource reservation")
+
+
 def _booking_scope_matches(manifest):
     return manifest == [{"item_id": "booking", "operation": "booking.create"}]
 
@@ -92,6 +99,23 @@ def _is_booking_root(task: dict[str, Any]) -> bool:
 def _require_booking_root(task: dict[str, Any]) -> None:
     if not _is_booking_root(task):
         raise WorkPhaseMismatchError("invalid booking root or business key")
+
+
+def _require_same_booking(checked, task):
+    binding = ("tenant_id", "id", "work_id", "kind", "parent_task_id", "operation",
+               "business_key", "request_hash", "authorization_use_id", "manifest_item_id",
+               "owner_revision", "postcondition_version")
+    if (any(task.get(key) != checked.get(key) for key in binding)
+            or _hash_snapshot(task["postcondition"]) != _hash_snapshot(checked["postcondition"])
+            or canonical_json.payload_hash(task["request_snapshot"]) != checked["request_hash"]):
+        raise WorkPhaseMismatchError("booking root changed during claim")
+
+
+def _is_uuid(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
 
 
 def _new_id() -> str:
@@ -401,7 +425,8 @@ class FulfillmentService:
             raise DecisionOptionUnknownError(f"{selected_option_id!r} is not one of {sorted(option_ids)}")
 
         if selected_option_id == "approve":
-            self._revalidate_quote(tenant_id, payload, now)
+            self._require_booking_source(tenant_id, payload)
+            self._require_dispatchable_quote(tenant_id, payload, now)
             if not _booking_scope_matches(scope_manifest):
                 raise WorkPhaseMismatchError("approval scope_manifest does not exactly bind booking.create")
             approval_id = payload.get("approval_id")
@@ -513,13 +538,7 @@ class FulfillmentService:
                 raise TaskLeaseContendedError(f"execution_task {task_id} was claimed or changed by another worker")
             # The conditional UPDATE locks the row. Roll back the claim if
             # its returned operation differs from the one checked above.
-            binding = ("tenant_id", "id", "work_id", "kind", "parent_task_id", "operation",
-                       "business_key", "request_hash", "authorization_use_id", "manifest_item_id",
-                       "owner_revision", "postcondition_version")
-            if (any(task.get(key) != checked.get(key) for key in binding)
-                    or _hash_snapshot(task["postcondition"]) != _hash_snapshot(checked["postcondition"])
-                    or canonical_json.payload_hash(task["request_snapshot"]) != checked["request_hash"]):
-                raise WorkPhaseMismatchError("booking root changed during dispatch claim")
+            _require_same_booking(checked, task)
             check_booking_resources(worker_conn, tenant_id, task)
             auth = booking_authorization(worker_conn, tenant_id, self._authority_factory)
             mark_booking_dispatched(auth, tenant_id, task, now)
@@ -572,13 +591,16 @@ class FulfillmentService:
                 return {"task": task, "outcome": "ALREADY_TERMINAL_NO_OP"}
             if task["status"] not in ("EXECUTING", "WAITING", "UNKNOWN"):
                 raise WorkPhaseMismatchError(f"execution_task {task_id} is {task['status']}, not EXECUTING/WAITING/UNKNOWN")
+            # 已送出的訂位依原批准標的查核，不要求報價或寫入授權仍有效。
+            self._assert_booking_binding(worker_conn, tenant_id, task)
             lease = execution_repository.acquire_lease(
                 worker_conn, tenant_id=tenant_id, task_id=task_id, holder=holder, now=now,
                 lease_until=_add_seconds(now, lease_seconds), allowed_statuses=("EXECUTING", "WAITING", "UNKNOWN"),
             )
             if lease is None:
                 raise TaskLeaseContendedError(f"execution_task {task_id} lease is held by another worker")
-            _require_booking_root(lease)
+            _require_same_booking(task, lease)
+            self._require_booking_source(tenant_id, lease["request_snapshot"])
             task = lease
             fence = task["lease_fence_token"]
             attempt_id = _new_id()
@@ -689,10 +711,15 @@ class FulfillmentService:
         record_inbound_event itself; and a webhook arriving after the task is
         already DONE/FAILED/CANCELLED is acknowledged into the inbox but
         never allowed to change task/Work state."""
+        task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
+        account_id = self._booking_account_id(tenant_id)
+        if task is not None and _is_booking_root(task):
+            self._assert_booking_binding(conn, tenant_id, task)
+
         raw_payload = {"task_id": task_id, "outcome": outcome, "external_ref": external_ref}
         raw_hash = _hash_snapshot(raw_payload)
         inbox_result = outbox_inbox_repository.record_inbound_event(
-            conn, tenant_id=tenant_id, event_id=event_id, connector_account_id=None, environment="MOCK",
+            conn, tenant_id=tenant_id, event_id=event_id, connector_account_id=account_id, environment="MOCK",
             producer=producer, source_event_id=source_event_id, raw_hash=raw_hash, raw_payload=raw_payload,
         )
         if inbox_result.outcome == outbox_inbox_repository.InboxOutcome.CONFLICT:
@@ -707,7 +734,6 @@ class FulfillmentService:
         else:
             inbox_event_id = event_id
 
-        task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
         if task is None or not _is_booking_root(task) or task["status"] not in ("WAITING", "UNKNOWN"):
             outbox_inbox_repository.mark_inbox_processed(conn, tenant_id=tenant_id, event_id=inbox_event_id, processed_at=now)
             return {
@@ -723,7 +749,8 @@ class FulfillmentService:
             # Leave the inbox RECEIVED: a scheduler can safely replay it once
             # the holder finishes, rather than applying under a stale fence.
             return {"inbox_outcome": inbox_result.outcome, "applied": False, "task_status": task["status"]}
-        _require_booking_root(lease)
+        _require_same_booking(task, lease)
+        self._require_booking_source(tenant_id, lease["request_snapshot"])
         task = lease
 
         attempt_id = _new_id()
@@ -838,17 +865,24 @@ class FulfillmentService:
         before dispatch.  A UI flag or stale approval cannot authorize I/O.
         """
         approval_id = task["request_snapshot"].get("approval_id")
-        if not approval_id or not approval_repository.approval_is_effective(
+        if not _is_uuid(approval_id) or not approval_repository.approval_is_effective(
             conn, tenant_id=tenant_id, approval_id=str(approval_id), now=now
         ):
             raise WorkPhaseMismatchError("booking approval is expired, revoked, or unavailable")
-        approval = approval_repository.get_approval_record(conn, tenant_id=tenant_id, approval_id=str(approval_id))
+        payload = self._assert_booking_binding(conn, tenant_id, task)
+        self._require_dispatchable_quote(tenant_id, payload, now)
+
+    def _assert_booking_binding(self, conn, tenant_id, task):
+        snapshot = task["request_snapshot"]
+        approval_id = snapshot.get("approval_id")
+        if not _is_uuid(approval_id):
+            raise WorkPhaseMismatchError("invalid booking approval reference")
+        approval = approval_repository.get_approval_record(conn, tenant_id=tenant_id, approval_id=approval_id)
         if approval is None or approval["payload_hash"] != canonical_json.payload_hash(approval["approved_payload"]):
             raise WorkPhaseMismatchError("booking approval payload integrity check failed")
         if canonical_json.payload_hash(approval["scope_manifest"]) != canonical_json.payload_hash(
                 approval["approved_payload"].get("manifest_items")):
             raise WorkPhaseMismatchError("booking approval scope no longer matches the task")
-        snapshot = task["request_snapshot"]
         payload = approval["approved_payload"]
         subject = payload.get("subject")
         if (not subject or subject.get("actor_kind") != "CUSTOMER" or not subject.get("actor_id")
@@ -864,12 +898,13 @@ class FulfillmentService:
                 or _hash_snapshot(task["postcondition"]) != _hash_snapshot({"booking_confirmed_with_evidence": True})):
             raise WorkPhaseMismatchError("booking approval payload no longer binds the task request")
 
-        self._revalidate_quote(tenant_id, payload, now)
+        self._require_booking_source(tenant_id, payload)
         if payload.get("approval_id") != approval_id:
             raise WorkPhaseMismatchError("booking approval no longer binds the task request")
         expected = _booking_snapshot(payload, approval["decision_id"])
         refs = snapshot.get("required_consent_refs")
-        if not isinstance(refs, list) or len(refs) != 1 or refs[0].get("tenant_id") != tenant_id:
+        if (not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], dict)
+                or refs[0].get("tenant_id") != tenant_id):
             raise WorkPhaseMismatchError("booking consent missing or foreign")
         expected["required_consent_refs"] = refs
         if (canonical_json.payload_hash(expected["manifest_items"]) != canonical_json.payload_hash(approval["scope_manifest"])
@@ -878,14 +913,29 @@ class FulfillmentService:
                 or task["request_hash"] != canonical_json.payload_hash(snapshot)):
             raise WorkPhaseMismatchError("booking approval no longer binds the task request")
 
-    def _revalidate_quote(self, tenant_id, payload, now):
-        quote = payload.get("quote")
-        if not quote or quote["kind"] != "experience":
-            raise WorkPhaseMismatchError("no booking.create dispatch adapter for this quote")
-        account = self._connector.account
-        if (not account or account.tenant_id != tenant_id
-                or account.account_id != quote["inventory_source"]["account"]["id"]):
+        return payload
+
+    def _booking_account_id(self, tenant_id):
+        account = getattr(self._connector, "account", None)
+        account_id = getattr(account, "account_id", None)
+        if getattr(account, "tenant_id", None) != tenant_id or not _is_uuid(account_id):
             raise WorkPhaseMismatchError("booking connector account mismatch")
+        return account_id
+
+    def _require_booking_source(self, tenant_id, payload):
+        quote = payload.get("quote")
+        if not isinstance(quote, dict) or quote.get("kind") != "experience":
+            raise WorkPhaseMismatchError("no booking.create dispatch adapter for this quote")
+        inventory = quote.get("inventory_source")
+        source = inventory.get("account") if isinstance(inventory, dict) else None
+        if (payload.get("tenant_id") != tenant_id or not isinstance(source, dict)
+                or inventory.get("tenant_id") != tenant_id or source.get("tenant_id") != tenant_id
+                or self._booking_account_id(tenant_id) != source.get("id")):
+            raise WorkPhaseMismatchError("booking connector account mismatch")
+
+    def _require_dispatchable_quote(self, tenant_id, payload, now):
+        quote = payload["quote"]
+        _require_single_session_write(quote)
         try:
             matches = self.catalog.matches_snapshot(
                 tenant_id, quote, payload["party_size"], now, payload["expires_at"],

@@ -217,7 +217,6 @@ def prune_worker_records(state: dict[str, Any]) -> None:
     keep: dict[str, Any] = {}
     for run_id, worker in workers.items():
         status = str(worker.get("status") or "")
-        task_id = str(worker.get("task_id") or "")
         event_id = worker.get("queue_event_id")
         if is_active_worker(worker):
             keep[run_id] = worker

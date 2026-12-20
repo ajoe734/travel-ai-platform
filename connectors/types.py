@@ -148,6 +148,23 @@ class CapabilityDescriptor:
         )
 
 
+def _validate_status(status: str, expected: str) -> None:
+    if not isinstance(status, str) or status != expected:
+        raise ValueError(f"{expected} status must be {expected} (SD §3)")
+
+
+def _validate_external_reference(reference: str, status: str) -> None:
+    if not isinstance(reference, str) or not reference.strip():
+        raise ValueError(f"{status} external_reference must be a nonblank string (SD §3)")
+
+
+def _validate_evidence_refs(refs: tuple[str, ...], status: str) -> None:
+    if not isinstance(refs, tuple):
+        raise ValueError(f"{status} evidence_refs must be a tuple (SD §3)")
+    if any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+        raise ValueError(f"{status} evidence_refs must be nonblank strings (SD §3)")
+
+
 @dataclass(frozen=True)
 class Succeeded:
     external_reference: str
@@ -158,8 +175,21 @@ class Succeeded:
     status: Literal["SUCCEEDED"] = "SUCCEEDED"
 
     def __post_init__(self) -> None:
+        _validate_status(self.status, "SUCCEEDED")
+        _validate_external_reference(self.external_reference, "SUCCEEDED")
+        _validate_evidence_refs(self.evidence_refs, "SUCCEEDED")
         if not self.evidence_refs:
-            raise ValueError("SUCCEEDED must carry at least one evidence_ref (SD §3)")
+            raise ValueError("SUCCEEDED requires a nonempty tuple of evidence_refs (SD §3)")
+
+
+def _validate_reconciliation_token(token: str) -> None:
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("reconciliation_token must be a nonblank string (SD §3)")
+
+
+def _validate_operation_reason(reason: str, field: str) -> None:
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError(f"{field} must be a nonblank string (SD §3)")
 
 
 @dataclass(frozen=True)
@@ -172,6 +202,13 @@ class Pending:
     next_check_at: str | None = None
     status: Literal["PENDING"] = "PENDING"
 
+    def __post_init__(self) -> None:
+        _validate_status(self.status, "PENDING")
+        _validate_reconciliation_token(self.reconciliation_token)
+        _validate_external_reference(self.external_reference, "PENDING")
+        _validate_operation_reason(self.pending_reason, "pending_reason")
+        _validate_evidence_refs(self.evidence_refs, "PENDING")
+
 
 @dataclass(frozen=True)
 class Unknown:
@@ -181,6 +218,15 @@ class Unknown:
     observed_at: str
     external_reference: str | None = None
     status: Literal["UNKNOWN"] = "UNKNOWN"
+
+    def __post_init__(self) -> None:
+        _validate_status(self.status, "UNKNOWN")
+        _validate_reconciliation_token(self.reconciliation_token)
+        _validate_operation_reason(self.reason_code, "reason_code")
+        if not isinstance(self.dispatch_evidence_ref, str) or not self.dispatch_evidence_ref.strip():
+            raise ValueError("UNKNOWN dispatch_evidence_ref must be a nonblank string (SD §3)")
+        if self.external_reference is not None:
+            _validate_external_reference(self.external_reference, "UNKNOWN")
 
 
 @dataclass(frozen=True)
@@ -195,11 +241,18 @@ class Failed:
     status: Literal["FAILED"] = "FAILED"
 
     def __post_init__(self) -> None:
-        if self.side_effect_disposition is SideEffectDisposition.REVERSED and not self.compensation_ref:
-            raise ValueError(
-                "REVERSED must carry compensation_ref: a verified compensation, not just the "
-                "original effect (SD §3)"
-            )
+        _validate_status(self.status, "FAILED")
+        if not isinstance(self.side_effect_disposition, str) or self.side_effect_disposition not in (
+            SideEffectDisposition.NOT_APPLIED, SideEffectDisposition.REVERSED
+        ):
+            raise ValueError("FAILED side_effect_disposition must be NOT_APPLIED or REVERSED (SD §3)")
+        if not isinstance(self.retryable, bool):
+            raise ValueError("FAILED retryable must be a boolean (SD §3)")
+        if self.side_effect_disposition == SideEffectDisposition.REVERSED and (
+            not isinstance(self.compensation_ref, str) or not self.compensation_ref.strip()
+        ):
+            raise ValueError("REVERSED compensation_ref must be a nonblank string (SD §3)")
+        _validate_evidence_refs(self.evidence_refs, "FAILED")
 
 
 OperationResult = Union[Succeeded, Pending, Unknown, Failed]

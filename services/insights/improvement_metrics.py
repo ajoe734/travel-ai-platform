@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
+from datetime import date, datetime, time, timezone
 from typing import Iterable, Literal
 from zoneinfo import ZoneInfo
 
@@ -61,9 +61,33 @@ class Source:
     promotion: bool = False
 
 
+_SOURCE_STATUSES = ("ok", "partial", "failed", "disconnected")
+
+
 def _require_text(*values):
     if any(not isinstance(v, str) or not v.strip() for v in values):
         raise ValueError("missing identity or source metadata")
+
+
+def _snapshot_index(entries, ref_key):
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("expected source snapshots")
+    index = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid source snapshot")
+        ref, version, status = entry.get(ref_key), entry.get("version"), entry.get("status")
+        _require_text(ref, version)
+        if ref in index or status not in _SOURCE_STATUSES:
+            raise ValueError("duplicate source or invalid status")
+        index[ref] = (version, status)
+    return index
+
+
+def validate_source_binding(observed_facts, evidence_refs):
+    """每筆量測只涵蓋一種來源類別。按原始識別比對，不改寫雜湊輸入。"""
+    if _snapshot_index(observed_facts, "source_ref") != _snapshot_index(evidence_refs, "ref"):
+        raise ValueError("inconsistent source snapshots")
 
 
 def _validate(row):
@@ -176,6 +200,28 @@ def _measures(kind, rows):
                    {**links, "missing_costs": dict(sorted(missing.items()))})
 
 
+_INVALID_PERIOD = "invalid observation period or minimum sample"
+
+
+def source_zone(key: str, *, error: str = _INVALID_PERIOD) -> ZoneInfo:
+    """主機別名即使指向有效 TZif，也無法重現來源的當地日界線。"""
+    if type(key) is not str or key.rsplit("/", 1)[-1].lower() in ("localtime", "posixrules"):
+        raise ValueError(error)
+    return ZoneInfo(key)
+
+
+def local_cutoffs(days: tuple[date, ...], zone: ZoneInfo) -> tuple[datetime, ...]:
+    """保留當地午夜供分期，逐段確認 UTC 時刻可表示且嚴格遞增。"""
+    cutoffs = tuple(datetime.combine(day, time.min, zone) for day in days)
+    try:
+        instants = tuple(cutoff.astimezone(timezone.utc) for cutoff in cutoffs)
+    except OverflowError as exc:
+        raise ValueError(_INVALID_PERIOD) from exc
+    if any(a >= b for a, b in zip(instants, instants[1:])):
+        raise ValueError(_INVALID_PERIOD)
+    return cutoffs
+
+
 def calculate_observations(sources: Iterable[Source], *, tenant_id: str, store_id: str,
                            case_id: str, start: date, end: date, minimum_sample: int = 1) -> list[dict]:
     """依指定來源重算 [start, end) 當地日。未提供來源時沒有可歸屬的觀察。
@@ -191,9 +237,10 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
                       boundaries: tuple[date, ...], minimum_sample: int) -> list[list[dict]]:
     """相鄰期間共用訂單身分索引。Work 與 Case 仍各期獨立核對。"""
     _require_text(tenant_id, store_id, case_id)
-    if (len(boundaries) < 2 or any(a >= b for a, b in zip(boundaries, boundaries[1:]))
+    if (len(boundaries) < 2 or any(type(day) is not date for day in boundaries)
+            or any(a >= b for a, b in zip(boundaries, boundaries[1:]))
             or type(minimum_sample) is not int or minimum_sample < 1):
-        raise ValueError("invalid observation period or minimum sample")
+        raise ValueError(_INVALID_PERIOD)
     groups = defaultdict(list)
     seen = set()
     for source in sources:
@@ -201,8 +248,7 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
             continue
         _require_text(source.ref, source.version, source.timezone)
         parse_timestamp(source.updated_at)
-        if source.kind not in ("order", "work", "case") or source.status not in (
-                "ok", "partial", "failed", "disconnected"):
+        if source.kind not in ("order", "work", "case") or source.status not in _SOURCE_STATUSES:
             raise ValueError("unknown source kind or status")
         if type(source.promotion) is not bool:
             raise ValueError("explicit promotion flag required")
@@ -212,11 +258,12 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
         seen.add(identity)
         groups[source.kind, source.timezone].append(source)
 
+    by_zone = {zone: local_cutoffs(boundaries, source_zone(zone))
+               for zone in sorted({zone for _, zone in groups})}
     periods = [[] for _ in boundaries[1:]]
     for (kind, zone), group in sorted(groups.items()):
         group.sort(key=lambda s: s.ref)
-        tz = ZoneInfo(zone)
-        cutoffs = [datetime.combine(day, datetime.min.time(), tz) for day in boundaries]
+        cutoffs = by_zone[zone]
         if kind == "order":
             orders = _unique_rows(group, cutoffs[0], cutoffs[-1])
         for results, lower, upper in zip(periods, cutoffs, cutoffs[1:]):
@@ -231,12 +278,14 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
 
 def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, minimum_sample):
     kind, zone = group[0].kind, group[0].timezone
-    evidence = [{"ref": s.ref, "version": s.version, "updated_at": s.updated_at,
-                 "status": s.status, "promotion": s.promotion} for s in group]
+    cutoff = upper.astimezone(timezone.utc)
+    stale = [s.ref for s in group if s.status == "ok" and parse_timestamp(s.updated_at) < cutoff]
     version = "v2" if kind == "order" else "v1"
     for axis, metric, unit, count, covered, numerator, details in _measures(kind, rows):
+        evidence = [{"ref": s.ref, "version": s.version, "updated_at": s.updated_at,
+                     "status": s.status, "promotion": s.promotion} for s in group]
         population = details.get("total_cases", count)
-        partial = (covered < population or details.get("minutes_covered", count) < count
+        partial = (bool(stale) or covered < population or details.get("minutes_covered", count) < count
                    or any(s.status == "partial" for s in group))
         failed = any(s.status == "failed" for s in group)
         disconnected = any(s.status == "disconnected" for s in group)
@@ -250,6 +299,8 @@ def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, mini
             "minimum_sample": minimum_sample, "insufficient_sample": count < minimum_sample,
             "promotion": any(s.promotion is True for s in group), "causality": "not_established",
         }
+        if stale:
+            coverage["stale_sources"] = stale.copy()
         yield {
             "tenant_id": tenant_id, "case_id": case_id, "query_version": f"improvement-{version}",
             "case_dedupe_version": f"store-verified-order-work-case-{version}",

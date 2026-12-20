@@ -186,15 +186,25 @@ def observation_event(conn, binding, message_id):
 
 
 def observation_results(conn, binding, ids):
+    if (not isinstance(ids, list) or not ids
+            or any(not isinstance(key, str) or not key for key in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError("OBSERVATION_LINEAGE_INVALID")
+    scope = {"proposal_id": binding["proposal_id"], "proposal_revision": binding["revision"],
+             "work_id": binding["work_id"]}
     rows = conn.execute(f"""
         SELECT {','.join(_INSIGHT)} FROM operating_insight
         WHERE tenant_id=%s AND case_id=%s AND id=ANY(%s::uuid[])
           AND coverage @> %s::jsonb
-        """, (binding["tenant_id"], binding["case_id"], ids, json.dumps({
-            "proposal_id": binding["proposal_id"], "proposal_revision": binding["revision"],
-            "work_id": binding["work_id"]}))).fetchall()
-    results = [row_as_dict(_INSIGHT, row) for row in rows]
-    by_id = {row["id"]: row for row in results}
-    if set(ids) != by_id.keys():
+        """, (binding["tenant_id"], binding["case_id"], ids, json.dumps(scope))).fetchall()
+    by_id = {}
+    for raw in rows:
+        row = row_as_dict(_INSIGHT, raw)
+        if (row["id"] in by_id or row["tenant_id"] != binding["tenant_id"]
+                or row["case_id"] != binding["case_id"]
+                or any(row["coverage"].get(key) != value for key, value in scope.items())):
+            raise ValueError("OBSERVATION_LINEAGE_INVALID")
+        by_id[row["id"]] = row
+    if len(by_id) != len(ids) or any(key not in by_id for key in ids):
         raise ValueError("OBSERVATION_LINEAGE_INVALID")
     return [by_id[key] for key in ids]

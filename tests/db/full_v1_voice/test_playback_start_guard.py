@@ -73,13 +73,13 @@ def test_other_session_correction(conn, tenant_a, queued):
     voice, case, scope, key = queued
     with db.tenant_transaction(conn, tenant_a):
         other = active(voice, conn, case)
-        assert voice.interrupt_for_correction(conn, **other) == 2
+        assert voice.interrupt_for_correction(conn, **other, expected_demand_revision=1) == 2
     with db.tenant_transaction(conn, tenant_a):
         with pytest.raises(VoiceStateConflict):
             voice.set_playback_status(conn, **key, status="PLAYING")
         current = voice.create_playback(conn, **scope, demand_revision=2)
         voice.set_playback_status(conn, tenant_id=tenant_a, playback_id=current, status="PLAYING")
-        assert state(conn, key) == "QUEUED"
+        assert state(conn, key) == "INTERRUPTED"
         assert state(conn, dict(tenant_id=tenant_a, playback_id=current)) == "PLAYING"
 
 

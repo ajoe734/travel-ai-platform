@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from db.repository import case_repository, fulfillment_repository, outbox_inbox_repository, voice_repository
+from db.repository.voice_repository import playback_allowed
 
 from .consent import Verifier, consent_evidence
 from .errors import (PaymentHandoffOwnershipRejected, ResumeChallengeRejected,
@@ -123,15 +124,23 @@ class VoiceService:
         evidence = self._verify(conn, session, case, turn, current_quote_id)
         return evidence if evidence == stored else None
 
-    def interrupt_for_correction(self, conn: Any, *, tenant_id: str, session_id: str) -> int:
+    def interrupt_for_correction(self, conn: Any, *, tenant_id: str, session_id: str,
+                                 expected_demand_revision: int) -> int:
+        """只中斷事件所屬的需求版本，重送時不得改用最新版本。"""
+        if type(expected_demand_revision) is not int:
+            raise VoiceStateConflict("invalid voice revision")
         locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
         if not locked:
             raise VoiceSessionNotFound("voice session not found")
         session, case = locked
         if session["status"] != "ACTIVE" or session["case_owner_revision"] != case["owner_revision"]:
             raise VoiceStateConflict("only an ACTIVE session with current ownership may interrupt")
-        prior, next_revision = case_repository.revise_demand_with_prior(conn, tenant_id=tenant_id, case_id=session["case_id"])
-        voice_repository.interrupt_for_new_demand(conn, tenant_id=tenant_id, session_id=session_id, prior_demand_revision=prior)
+        if case["demand_revision"] != expected_demand_revision:
+            raise VoiceStateConflict("stale demand revision")
+        prior, next_revision = case_repository.revise_demand_with_prior(conn, tenant_id=tenant_id, case_id=case["id"])
+        voice_repository.interrupt_for_new_demand(
+            conn, tenant_id=tenant_id, case_id=case["id"], prior_demand_revision=prior,
+        )
         return next_revision
 
     def issue_resume_challenge(self, conn: Any, *, tenant_id: str, session_id: str, proof: str, expires_at: str) -> str:
@@ -142,10 +151,17 @@ class VoiceService:
         if session["status"] != "DISCONNECTED" or not voice_repository.resume_challenge_can_issue(conn, tenant_id=tenant_id, session_id=session_id):
             raise ResumeChallengeRejected("resume challenge requires disconnected, unlocked session")
         challenge_id = _id()
-        voice_repository.create_resume_challenge(conn, tenant_id=tenant_id, challenge_id=challenge_id, session_id=session_id, proof=proof, expires_at=expires_at)
+        try:
+            voice_repository.create_resume_challenge(
+                conn, tenant_id=tenant_id, challenge_id=challenge_id,
+                session_id=session_id, proof=proof, expires_at=expires_at,
+            )
+        except voice_repository.InvalidResumeProof as exc:
+            raise ResumeChallengeRejected("invalid resume proof") from exc
         return challenge_id
 
     def resume_session(self, conn: Any, *, tenant_id: str, session_id: str, challenge_id: str, proof: str) -> dict[str, Any] | None:
+        """成功續接時取消原會話未起播音訊。TRANSFERRING 沿用原轉接查核。"""
         try:
             with conn.transaction():
                 return voice_repository.resume_with_challenge(
@@ -205,7 +221,7 @@ class VoiceService:
             )
         elif status == "CONNECTED":
             # 保留鎖內判定，後續人工接手不能改寫這次接通的權屬證據。
-            transferred = outcome["case_owner_revision"] == outcome["owner_revision"]
+            transferred = outcome["can_transfer_case"]
             if transferred:
                 case_repository.take_over_ownership(
                     conn, tenant_id=tenant_id, case_id=outcome["case_id"],
@@ -242,9 +258,9 @@ class VoiceService:
         if not locked:
             raise VoiceSessionNotFound("voice session not found")
         session, case = locked
-        return (type(revision) is int and case["demand_revision"] == revision
-                and session["case_owner_revision"] == case["owner_revision"]
-                and (completing or session["status"] == "ACTIVE"))
+        return playback_allowed(
+            session, case, revision, ai_owned=voice_repository.ai_owns_case(case), completing=completing,
+        )
 
     def _enqueue_locked(self, conn: Any, tenant_id: str, session_id: str, revision: int) -> str:
         playback_id = _id()
@@ -263,10 +279,13 @@ class VoiceService:
         if not self._lock_playback(conn, tenant_id, session_id, demand_revision,
                                    completing=event == "COMPLETED"):
             return None
+        resumes = voice_repository.resume_count(
+            conn, tenant_id=tenant_id, session_id=session_id,
+        ) if event in {"STARTED", "WAITING"} else None
         return apply_progress(
             conn, tenant_id=tenant_id, session_id=session_id, demand_revision=demand_revision,
             query_id=query_id, event=event, now=self._clock(), audio_available=audio_available,
-            enqueue=lambda: self._enqueue_locked(conn, tenant_id, session_id, demand_revision),
+            resume_count=resumes, enqueue=lambda: self._enqueue_locked(conn, tenant_id, session_id, demand_revision),
         )
 
     def set_playback_status(self, conn: Any, *, tenant_id: str, playback_id: str, status: str) -> None:

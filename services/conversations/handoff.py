@@ -1,6 +1,7 @@
 """人工接手與交還判定。純函式，不保存狀態；權威狀態與版本由呼叫端自持久層讀入並以條件更新寫回。"""
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import Literal
 
 from services.conversations.identity_resolution import CaseView
@@ -9,6 +10,12 @@ from services.conversations.identity_resolution import CaseView
 def _required(*values: str) -> None:
     if any(not isinstance(value, str) or not value.strip() for value in values):
         raise ValueError("識別不可空白")
+
+
+def _require_identifiers(values: frozenset[str], label: str) -> None:
+    if type(values) is not frozenset:
+        raise ValueError(f"{label}必須為 frozenset")
+    _required(*values)
 
 
 def _require_version(value: int) -> None:
@@ -31,6 +38,7 @@ class HandoffState:
     def __post_init__(self):
         _required(self.tenant_id, self.case_id)
         _require_version(self.version)
+        _require_identifiers(self.applied_event_ids, "已套用事件識別")
         if self.mode not in ("AI", "HUMAN"):
             raise ValueError("接手狀態不合法")
 
@@ -78,7 +86,7 @@ def apply_event(state: HandoffState, event: HandoffEvent) -> Transition:
 @dataclass(frozen=True)
 class AiOutput:
     """AI 擬稿（REPLY）或擬定操作（ACTION）。state_version 是產生時讀到的接手版本。
-    operation_key 為 ACTION 的穩定商業操作鍵。"""
+    operation_key 為 ACTION 的穩定商業操作鍵，REPLY 送出時必須為 None。"""
     tenant_id: str
     case_id: str
     kind: Literal["REPLY", "ACTION"]
@@ -94,27 +102,45 @@ class AiOutput:
             _required(self.operation_key or "")
         _require_version(self.state_version)
 
+    @property
+    def is_plain_reply(self) -> bool:
+        return self.kind == "REPLY" and self.operation_key is None
+
 
 @dataclass(frozen=True)
 class Verdict:
     allowed: bool
     reason: Literal[
         "OK", "TENANT_MISMATCH", "HUMAN_HANDLING", "STALE_VERSION", "CHECK_REQUIRED",
+        "EVIDENCE_REQUIRED", "REPLY_HAS_OPERATION_KEY",
     ]
 
 
+class _Evidence(Enum):
+    OMITTED = "omitted"
+
+
 def decide_output(
-    state: HandoffState, output: AiOutput, unknown_operations: frozenset[str] = frozenset(),
+    state: HandoffState, output: AiOutput,
+    unknown_operations: frozenset[str] | Literal[_Evidence.OMITTED] = _Evidence.OMITTED,
 ) -> Verdict:
     """送出前（含擬稿後、人員先接手的情況）以當下權威狀態重判；不信任輸出自帶的授權。
-    unknown_operations 由呼叫端自執行層讀入結果未知的 operation key。"""
+    unknown_operations 由呼叫端自執行層讀入結果未知的 operation key。ACTION 未取得清單時禁止送出。"""
     if (output.tenant_id, output.case_id) != (state.tenant_id, state.case_id):
         return Verdict(False, "TENANT_MISMATCH")
     if state.mode == "HUMAN":
         return Verdict(False, "HUMAN_HANDLING")
     if output.state_version != state.version:
         return Verdict(False, "STALE_VERSION")
-    if output.kind == "ACTION" and output.operation_key in unknown_operations:
+    if unknown_operations is not _Evidence.OMITTED:
+        _require_identifiers(unknown_operations, "未知操作識別")
+    if output.is_plain_reply:
+        return Verdict(True, "OK")
+    if output.kind == "REPLY":
+        return Verdict(False, "REPLY_HAS_OPERATION_KEY")
+    if unknown_operations is _Evidence.OMITTED:
+        return Verdict(False, "EVIDENCE_REQUIRED")
+    if output.operation_key in unknown_operations:
         return Verdict(False, "CHECK_REQUIRED")
     return Verdict(True, "OK")
 
@@ -129,6 +155,8 @@ class ContextItem:
         _required(self.ref)
         if self.kind not in ("ORDER", "WORK", "NOTE"):
             raise ValueError("上下文種類不合法")
+        if type(self.confirmed) is not bool:
+            raise ValueError("確認值必須為布林值")
 
 
 @dataclass(frozen=True)
@@ -149,10 +177,11 @@ def resume_plan(
     if state.mode != "AI" or state.version == 0:
         return None
     view = visible_view()
-    if view is None or (view.tenant_id, view.case_id) != (state.tenant_id, state.case_id):
+    if type(view) is not CaseView or (view.tenant_id, view.case_id) != (state.tenant_id, state.case_id):
         return None
-    visible = {"ORDER": set(view.order_ids), "WORK": set(view.work_ids)}
+    _require_identifiers(unknown_operations, "未知操作識別")
+    visible = {"ORDER": view.order_ids, "WORK": view.work_ids}
     kept = tuple(
         item for item in items
-        if item.confirmed and (item.kind == "NOTE" or item.ref in visible[item.kind]))
+        if item.confirmed is True and (item.kind == "NOTE" or item.ref in visible[item.kind]))
     return ResumePlan(kept, tuple(sorted(unknown_operations)))

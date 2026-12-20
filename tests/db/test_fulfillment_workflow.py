@@ -534,12 +534,13 @@ def test_expired_revoked_and_cross_tenant_commands_cannot_authorize_dispatch(ful
     with pytest.raises(TaskNotFoundError):
         with repo_db.tenant_transaction(conn, tenant_b):
             fulfillment.dispatch_booking(conn, tenant_id=tenant_b, task_id=approved["task"]["id"], holder="cross", now="2026-12-01T00:11:00+00:00")
-    with repo_db.tenant_transaction(conn, tenant_b):
-        cross_webhook = fulfillment.process_booking_webhook(
-            conn, tenant_id=tenant_b, task_id=approved["task"]["id"], event_id=str(uuid.uuid4()), source_event_id="cross-tenant-event",
-            producer="experience-mock", outcome="REJECTED", external_ref="irrelevant", now="2026-12-01T00:11:00+00:00",
-        )
-    assert cross_webhook["applied"] is False
+    with pytest.raises(WorkPhaseMismatchError, match="connector account mismatch"):
+        with repo_db.tenant_transaction(conn, tenant_b):
+            fulfillment.process_booking_webhook(
+                conn, tenant_id=tenant_b, task_id=approved["task"]["id"], event_id=str(uuid.uuid4()),
+                source_event_id="cross-tenant-event", producer="experience-mock", outcome="REJECTED",
+                external_ref="irrelevant", now="2026-12-01T00:11:00+00:00",
+            )
 
     expired_case = case_factory(tenant_a)
     with repo_db.tenant_transaction(conn, tenant_a):
