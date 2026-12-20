@@ -43,3 +43,13 @@ for call in (lambda: socket.getaddrinfo('supplier.invalid', 443),
     raise AssertionError('network allowed')
 """
     subprocess.run([sys.executable, "-c", probe], cwd=ROOT, check=True, timeout=5)
+
+
+def test_runtime_needs_only_application_password():
+    from scripts.run_full_v1 import configuration, StartupError
+    env = {k: v for k, v in ENV.items() if k != "FV1_DEV_ADMIN_PASSWORD"}
+    with pytest.raises(StartupError):
+        configuration(env)
+    _, app = configuration(env, bootstrap_mode=False)
+    assert app["user"] == env["FV1_DEV_DB"] + "_app"
+    assert app["host"] == app["hostaddr"] == "127.0.0.1"

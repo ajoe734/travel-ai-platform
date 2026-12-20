@@ -20,7 +20,7 @@ def require(condition, message):
         raise StartupError(message)
 
 
-def configuration(env):
+def configuration(env, *, bootstrap_mode=True):
     require(env.get("FV1_PROVIDER_MODE", "offline") == "offline", "只允許 offline")
     require(not any(k.startswith("PG") or k.endswith("DATABASE_URL") for k in env),
             "請移除 PG* 和共用 DATABASE_URL 設定")
@@ -32,7 +32,7 @@ def configuration(env):
                   connect_timeout=5, sslmode="disable", gssencmode="disable")
     admin = env.get("FV1_DEV_ADMIN_PASSWORD")
     app = env.get("FV1_DEV_APP_PASSWORD")
-    require(admin and app and admin != app, "需要不同的管理與應用測試密碼")
+    require((admin or not bootstrap_mode) and app and admin != app, "需要不同的管理與應用測試密碼")
     return (dict(common, user="postgres", password=admin),
             dict(common, user=name + "_app", password=app))
 
@@ -241,8 +241,17 @@ def runtime(app, mode, label):
         refunds_checked = refunds.consume(url, store)
         return dict(tick(application._workbench._repo, application._workbench, store["store"]),
                     refunds_checked=refunds_checked, agency_requests=count, bookings_checked=bookings, payments_checked=payments)
-    from wsgiref.simple_server import make_server
-    with make_server("127.0.0.1", 8080, application) as server:
+    from socketserver import TCPServer
+    from wsgiref.simple_server import make_server, WSGIServer
+
+    class LocalServer(WSGIServer):
+        def server_bind(self):
+            # HTTPServer.server_bind 會做反向 DNS。此入口固定在同機數字位址。
+            TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address
+            self.setup_environ()
+
+    with make_server("127.0.0.1", 8080, application, server_class=LocalServer) as server:
         print(json.dumps(dict(mode="offline", work_id=store["work"], store=label)), flush=True)
         server.serve_forever()
 
@@ -255,7 +264,7 @@ def main(args=None):
     sys.path.insert(0, str(ROOT))
     sys.addaudithook(offline)
     try:
-        admin, app = configuration(os.environ)
+        admin, app = configuration(os.environ, bootstrap_mode=not args)
         label = os.environ.get("FV1_DEV_STORE", "north")
         require(label in ("north", "south"), "FV1_DEV_STORE 無效")
         print(json.dumps(runtime(app, args[0], label) if args else bootstrap(admin, app)))
