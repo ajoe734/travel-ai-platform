@@ -59,3 +59,17 @@ class TraceabilityTest(unittest.TestCase):
                     for name in fragment.strip("/").split("/"):
                         value = value[name]
                     self.assertTrue(value, ref)
+
+    def test_unified_conversation_supplement(self):
+        supplement = INDEX["unified_conversation"]
+        rows = supplement["acceptance"]
+        self.assertEqual(set(rows), {f"UCV-AT-{i:03}" for i in range(1, 13)})
+        definitions = set()
+        for path in supplement["schemas"]:
+            definitions.update(json.loads((ROOT / path).read_text())["$defs"])
+        for key, row in rows.items():
+            self.assertTrue(row["scenario"] and row["expected"] and row["features"], key)
+            self.assertTrue(row["definitions"], key)
+            self.assertLessEqual(set(row["definitions"]), definitions, key)
+        self.assertEqual({f for row in rows.values() for f in row["features"]},
+                         {"F03", "F04", "F05", "F07", "F10", "F11", "F12"})

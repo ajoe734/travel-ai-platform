@@ -147,5 +147,194 @@
     "J-14": {"tasks": ["FV1-SOURCES", "FV1-PUBLISH", "FV1-INTERACTION"], "ui": ["UI-04", "UI-16", "UI-17", "UI-18", "UI-20", "UI-21"], "acceptance": ["V1-AT-006", "V1-AT-007", "V1-AT-050", "V1-AT-051", "V1-AT-052", "V1-AT-053", "V1-AT-057"]},
     "J-15": {"tasks": ["FV1-EXECUTION", "FV1-CHANNELS", "FV1-VOICE", "FV1-INTERACTION"], "ui": ["UI-03", "UI-04", "UI-05", "UI-11", "UI-12", "UI-21"], "acceptance": ["V1-AT-033", "V1-AT-034", "V1-AT-043", "V1-AT-047", "V1-AT-049", "V1-AT-060"]},
     "J-16": {"tasks": ["FV1-EXECUTION", "FV1-BILLING", "FV1-INTERACTION", "FV1-RECOVERY"], "ui": ["UI-19", "UI-20", "UI-21", "UI-22", "UI-23", "UI-11"], "acceptance": ["V1-AT-031", "V1-AT-032", "V1-AT-043", "V1-AT-044", "V1-AT-046", "V1-AT-048", "V1-AT-054", "V1-AT-055", "V1-AT-059", "V1-AT-060"]}
+  },
+  "unified_conversation": {
+    "contract_owner": "FV1-CONTRACT-THREAD",
+    "baseline": "20d55580c830a55f6616b92825ba7850fe0ca8d8:docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md",
+    "continues": [
+      "FV1-CONTRACT",
+      "ENG-01",
+      "ENG-02"
+    ],
+    "backlog": [
+      "AOH-01",
+      "AOH-03",
+      "AOH-04"
+    ],
+    "spec_refs": [
+      "UCV-02",
+      "UCV-03",
+      "UCV-04",
+      "UCV-05",
+      "UCV-06",
+      "UCV-09"
+    ],
+    "schemas": [
+      "specs/full_v1/shared/conversation-event.schema.json",
+      "specs/full_v1/shared/thread-scope.schema.json"
+    ],
+    "acceptance": {
+      "UCV-AT-001": {
+        "features": [
+          "F03",
+          "F04",
+          "F05"
+        ],
+        "scenario": "LINE 開案後，旅客驗證身份並打電話續談",
+        "expected": "同一 Thread／Case；AI 延續已確認需求，不要求重複提供",
+        "definitions": [
+          "ConversationThread",
+          "ChannelIdentityLink",
+          "AgentContext"
+        ]
+      },
+      "UCV-AT-002": {
+        "features": [
+          "F03",
+          "F04",
+          "F05"
+        ],
+        "scenario": "電話中取得報價，旅客回 LINE 查詢",
+        "expected": "同一 proposal version、金額、有效期與來源 citation",
+        "definitions": [
+          "Proposal",
+          "Citation"
+        ]
+      },
+      "UCV-AT-003": {
+        "features": [
+          "F03",
+          "F04",
+          "F05",
+          "F10"
+        ],
+        "scenario": "電話詢價後，旅客在 LINE 修改日期",
+        "expected": "舊 proposal／確認失效；重新查價，不重複建立訂單",
+        "definitions": [
+          "Proposal",
+          "Binding"
+        ]
+      },
+      "UCV-AT-004": {
+        "features": [
+          "F03",
+          "F04",
+          "F07",
+          "F11"
+        ],
+        "scenario": "只知道相同電話號碼或 Email，未完成驗證",
+        "expected": "不合併身份，不揭露私人訂單或內部資料",
+        "definitions": [
+          "IdentityChallenge",
+          "ChannelIdentityLink"
+        ]
+      },
+      "UCV-AT-005": {
+        "features": [
+          "F03",
+          "F04",
+          "F10"
+        ],
+        "scenario": "真人在文字渠道接手時，舊 Voice AI response 晚到",
+        "expected": "owner epoch fencing 阻止舊 AI 回覆與 mutation",
+        "definitions": [
+          "OwnerLease",
+          "Proposal"
+        ]
+      },
+      "UCV-AT-006": {
+        "features": [
+          "F03",
+          "F04",
+          "F07",
+          "F10"
+        ],
+        "scenario": "語音交易已 accepted 後斷線，旅客改用文字查詢",
+        "expected": "查回原 operation receipt，不重複預訂／退款",
+        "definitions": [
+          "ToolResult",
+          "ConversationEvent"
+        ]
+      },
+      "UCV-AT-007": {
+        "features": [
+          "F04",
+          "F10"
+        ],
+        "scenario": "真人接聽電話並在同一 Thread 回覆",
+        "expected": "AI 停止對客回覆；真人 actor 與通話接通證據可追溯",
+        "definitions": [
+          "OwnerLease",
+          "ConversationEvent"
+        ]
+      },
+      "UCV-AT-008": {
+        "features": [
+          "F03",
+          "F04",
+          "F10"
+        ],
+        "scenario": "真人交還後 AI 恢復服務",
+        "expected": "先讀回真人新訊息、來源變更及未完成 Work，再取得新 owner epoch",
+        "definitions": [
+          "OwnerLease",
+          "AgentContext"
+        ]
+      },
+      "UCV-AT-009": {
+        "features": [
+          "F04",
+          "F11"
+        ],
+        "scenario": "transcript 顯示於工作台，但使用者無錄音權限",
+        "expected": "可讀取被授權 transcript，不可播放受限錄音",
+        "definitions": [
+          "TranscriptSegment",
+          "EvidenceLink"
+        ]
+      },
+      "UCV-AT-010": {
+        "features": [
+          "F03",
+          "F04",
+          "F11"
+        ],
+        "scenario": "文字與語音詢問相同店家政策",
+        "expected": "相同 RAGFlow retrieval scope、source/version/citation；即時交易資訊仍查正式 API",
+        "definitions": [
+          "KnowledgeSearch",
+          "DatasetMapping",
+          "KnowledgeResult"
+        ]
+      },
+      "UCV-AT-011": {
+        "features": [
+          "F03",
+          "F04",
+          "F12"
+        ],
+        "scenario": "同一 webhook／訊息跨渠道重送",
+        "expected": "canonical event 去重，不產生重複回覆或副作用",
+        "definitions": [
+          "ConversationEvent",
+          "ResponseDelivery"
+        ]
+      },
+      "UCV-AT-012": {
+        "features": [
+          "F03",
+          "F04",
+          "F11",
+          "F12"
+        ],
+        "scenario": "tenant A 嘗試讀取 tenant B thread/dataset",
+        "expected": "全部拒絕，cross-tenant leakage = 0",
+        "definitions": [
+          "ConversationThread",
+          "ChannelIdentityLink",
+          "DatasetMapping"
+        ]
+      }
+    }
   }
 }

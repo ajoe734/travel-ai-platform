@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.travel-ai-platform.invalid/full_v1/shared/thread-scope.schema.json",
+  "title": "跨渠道伺服器紀錄 1.1。模型輸出只適用 AgentOutput。",
+  "oneOf": [{"$ref": "#/$defs/IdentityChallenge"}, {"$ref": "#/$defs/ChannelIdentityLink"}, {"$ref": "#/$defs/OwnerLease"}, {"$ref": "#/$defs/Binding"}, {"$ref": "#/$defs/AgentContext"}, {"$ref": "#/$defs/Proposal"}, {"$ref": "#/$defs/ToolResult"}, {"$ref": "#/$defs/DatasetMapping"}, {"$ref": "#/$defs/KnowledgeResult"}],
+  "$defs": {
+    "TenantScopedRef": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/full_v1/shared/conversation-event.schema.json#/$defs/TenantScopedRef"
+    },
+    "TenantId": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/full_v1/shared/conversation-event.schema.json#/$defs/TenantId"
+    },
+    "Revision": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/full_v1/shared/conversation-event.schema.json#/$defs/Revision"
+    },
+    "Timestamp": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/full_v1/shared/conversation-event.schema.json#/$defs/Timestamp"
+    },
+    "Id": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/full_v1/shared/conversation-event.schema.json#/$defs/Id"
+    },
+    "OwnerRevision": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/full_v1/shared/conversation-event.schema.json#/$defs/OwnerRevision"
+    },
+    "BusinessOperationKey": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/full_v1/shared/conversation-event.schema.json#/$defs/BusinessOperationKey"
+    },
+    "Text": {"type": "string", "pattern": "\\S"},
+    "Hash": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+    "IdentityChallenge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "tenant_id", "challenge", "conversation", "channel_identity", "subject", "method", "issued_at", "expires_at", "verified_at", "evidence_ref"],
+      "properties": {
+        "schema_version": {"const": "1.1"},
+        "tenant_id": {"$ref": "#/$defs/TenantId"},
+        "challenge": {"$ref": "#/$defs/TenantScopedRef"},
+        "conversation": {"$ref": "#/$defs/TenantScopedRef"},
+        "channel_identity": {"$ref": "#/$defs/TenantScopedRef"},
+        "subject": {"$ref": "#/$defs/TenantScopedRef"},
+        "method": {"enum": ["OTP", "AUTHENTICATED_SESSION", "BOOKING_CONTACT"]},
+        "issued_at": {"$ref": "#/$defs/Timestamp"},
+        "expires_at": {"$ref": "#/$defs/Timestamp"},
+        "verified_at": {"anyOf": [{"$ref": "#/$defs/Timestamp"}, {"type": "null"}]},
+        "evidence_ref": {"anyOf": [{"$ref": "#/$defs/TenantScopedRef"}, {"type": "null"}]}
+      }
+    },
+    "ChannelIdentityLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "tenant_id", "identity", "challenge", "identity_grant", "case", "resource", "purpose", "expires_at", "revoked_at"],
+      "properties": {
+        "schema_version": {"const": "1.1"},
+        "tenant_id": {"$ref": "#/$defs/TenantId"},
+        "identity": {
+          "$ref": "https://contracts.travel-ai-platform.invalid/full_v1/shared/contract.schema.json#/$defs/IdentityLink"
+        },
+        "challenge": {"$ref": "#/$defs/IdentityChallenge"},
+        "identity_grant": {"$ref": "#/$defs/TenantScopedRef"},
+        "case": {"$ref": "#/$defs/TenantScopedRef"},
+        "resource": {"$ref": "#/$defs/TenantScopedRef"},
+        "purpose": {"$ref": "#/$defs/Text"},
+        "expires_at": {"$ref": "#/$defs/Timestamp"},
+        "revoked_at": {"anyOf": [{"$ref": "#/$defs/Timestamp"}, {"type": "null"}]}
+      }
+    },
+    "OwnerLease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "tenant_id", "thread", "owner", "owner_epoch", "expires_at", "state", "handoff_attempt", "accepted_evidence", "connected_evidence"],
+      "properties": {
+        "schema_version": {"const": "1.1"},
+        "tenant_id": {"$ref": "#/$defs/TenantId"},
+        "thread": {"$ref": "#/$defs/TenantScopedRef"},
+        "owner": {"$ref": "#/$defs/TenantScopedRef"},
+        "owner_epoch": {"$ref": "#/$defs/Revision"},
+        "expires_at": {"$ref": "#/$defs/Timestamp"},
+        "state": {
+          "enum": ["AI_ACTIVE", "HUMAN_REQUESTED", "HUMAN_QUEUED", "HUMAN_ACTIVE", "AI_RESUME_PENDING", "CLOSED", "SUSPENDED"]
+        },
+        "handoff_attempt": {"anyOf": [{"$ref": "#/$defs/TenantScopedRef"}, {"type": "null"}]},
+        "accepted_evidence": {"anyOf": [{"$ref": "#/$defs/TenantScopedRef"}, {"type": "null"}]},
+        "connected_evidence": {"anyOf": [{"$ref": "#/$defs/TenantScopedRef"}, {"type": "null"}]}
+      }
+    },
+    "Binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "tenant_id", "environment", "thread", "thread_revision", "session", "conversation", "channel_identity", "subject", "identity_grant", "link_revision", "case", "case_revision", "demand_revision", "work", "work_revision", "owner", "owner_epoch", "owner_revision", "resource", "purpose"],
+      "properties": {
+        "schema_version": {"const": "1.1"},
+        "tenant_id": {"$ref": "#/$defs/TenantId"},
+        "environment": {"enum": ["MOCK", "SANDBOX", "PRODUCTION"]},
+        "thread": {"$ref": "#/$defs/TenantScopedRef"},
+        "thread_revision": {"$ref": "#/$defs/Revision"},
+        "session": {"$ref": "#/$defs/TenantScopedRef"},
+        "conversation": {"$ref": "#/$defs/TenantScopedRef"},
+        "channel_identity": {"$ref": "#/$defs/TenantScopedRef"},
+        "subject": {"$ref": "#/$defs/TenantScopedRef"},
+        "identity_grant": {"$ref": "#/$defs/TenantScopedRef"},
+        "link_revision": {"$ref": "#/$defs/Revision"},
+        "case": {"$ref": "#/$defs/TenantScopedRef"},
+        "case_revision": {"$ref": "#/$defs/Revision"},
+        "demand_revision": {"$ref": "#/$defs/Revision"},
+        "work": {"$ref": "#/$defs/TenantScopedRef"},
+        "work_revision": {"$ref": "#/$defs/Revision"},
+        "owner": {"$ref": "#/$defs/TenantScopedRef"},
+        "owner_epoch": {"$ref": "#/$defs/Revision"},
+        "owner_revision": {"$ref": "#/$defs/OwnerRevision"},
+        "resource": {"$ref": "#/$defs/TenantScopedRef"},
+        "purpose": {"$ref": "#/$defs/Text"}
+      }
+    },
+    "AgentContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "tenant_id", "binding", "latest_events", "open_proposals", "receipts", "evidence_links"],
+      "properties": {
+        "schema_version": {"const": "1.1"},
+        "tenant_id": {"$ref": "#/$defs/TenantId"},
+        "binding": {"$ref": "#/$defs/Binding"},
+        "latest_events": {"type": "array", "items": {"$ref": "#/$defs/Id"}, "uniqueItems": true},
+        "open_proposals": {"type": "array", "items": {"$ref": "#/$defs/TenantScopedRef"}, "uniqueItems": true},
+        "receipts": {"type": "array", "items": {"$ref": "#/$defs/TenantScopedRef"}, "uniqueItems": true},
+        "evidence_links": {"type": "array", "items": {"$ref": "#/$defs/TenantScopedRef"}, "uniqueItems": true}
+      }
+    },
+    "KnowledgeSearch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "query"],
+      "properties": {"tool": {"const": "knowledge.search"}, "query": {"$ref": "#/$defs/Text"}}
+    },
+    "AgentOutput": {
+      "oneOf": [{"type": "object", "additionalProperties": false, "required": ["response"], "properties": {"response": {"$ref": "#/$defs/Text"}}}, {"$ref": "#/$defs/KnowledgeSearch"}, {"type": "object", "additionalProperties": false, "required": ["tool"], "properties": {"tool": {"enum": ["quote.lookup", "booking.propose", "receipt.lookup"]}}}]
+    },
+    "Proposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "tenant_id", "binding", "proposal", "proposal_revision", "expires_at", "output", "request_hash"],
+      "properties": {
+        "schema_version": {"const": "1.1"},
+        "tenant_id": {"$ref": "#/$defs/TenantId"},
+        "binding": {"$ref": "#/$defs/Binding"},
+        "proposal": {"$ref": "#/$defs/TenantScopedRef"},
+        "proposal_revision": {"$ref": "#/$defs/Revision"},
+        "expires_at": {"$ref": "#/$defs/Timestamp"},
+        "output": {"$ref": "#/$defs/AgentOutput"},
+        "request_hash": {"$ref": "#/$defs/Hash"}
+      }
+    },
+    "ToolResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "tenant_id", "binding", "proposal", "proposal_revision", "task", "operation", "business_key", "request_hash", "receipt", "status", "evidence_ref"],
+      "properties": {
+        "schema_version": {"const": "1.1"},
+        "tenant_id": {"$ref": "#/$defs/TenantId"},
+        "binding": {"$ref": "#/$defs/Binding"},
+        "proposal": {"$ref": "#/$defs/TenantScopedRef"},
+        "proposal_revision": {"$ref": "#/$defs/Revision"},
+        "task": {"$ref": "#/$defs/TenantScopedRef"},
+        "operation": {"$ref": "#/$defs/Text"},
+        "business_key": {"$ref": "#/$defs/BusinessOperationKey"},
+        "request_hash": {"$ref": "#/$defs/Hash"},
+        "receipt": {"$ref": "#/$defs/TenantScopedRef"},
+        "status": {"enum": ["ACCEPTED", "PENDING", "UNKNOWN", "SUCCEEDED", "FAILED"]},
+        "evidence_ref": {"$ref": "#/$defs/TenantScopedRef"}
+      }
+    },
+    "DatasetMapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "tenant_id", "store", "channel", "purpose", "visibility", "dataset_id", "source", "document", "source_revision", "source_hash", "approval", "approved_at", "effective_from", "effective_until", "revoked_at"],
+      "properties": {
+        "schema_version": {"const": "1.1"},
+        "tenant_id": {"$ref": "#/$defs/TenantId"},
+        "store": {"$ref": "#/$defs/TenantScopedRef"},
+        "channel": {"enum": ["LINE", "WEB", "EMAIL", "VOICE"]},
+        "purpose": {"enum": ["POLICY", "FAQ"]},
+        "visibility": {"enum": ["traveler_visible", "internal", "restricted"]},
+        "dataset_id": {"$ref": "#/$defs/Text"},
+        "source": {"$ref": "#/$defs/TenantScopedRef"},
+        "document": {"$ref": "#/$defs/Text"},
+        "source_revision": {"$ref": "#/$defs/Text"},
+        "source_hash": {"$ref": "#/$defs/Hash"},
+        "approval": {"$ref": "#/$defs/TenantScopedRef"},
+        "approved_at": {"$ref": "#/$defs/Timestamp"},
+        "effective_from": {"$ref": "#/$defs/Timestamp"},
+        "effective_until": {"$ref": "#/$defs/Timestamp"},
+        "revoked_at": {"anyOf": [{"$ref": "#/$defs/Timestamp"}, {"type": "null"}]}
+      }
+    },
+    "Citation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mapping", "chunk", "chunk_hash", "citation", "evidence_ref", "retrieved_at"],
+      "properties": {
+        "mapping": {"$ref": "#/$defs/DatasetMapping"},
+        "chunk": {"$ref": "#/$defs/Text"},
+        "chunk_hash": {"$ref": "#/$defs/Hash"},
+        "citation": {"$ref": "#/$defs/Text"},
+        "evidence_ref": {"$ref": "#/$defs/TenantScopedRef"},
+        "retrieved_at": {"$ref": "#/$defs/Timestamp"}
+      }
+    },
+    "KnowledgeResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "tenant_id", "status", "citations"],
+      "properties": {
+        "schema_version": {"const": "1.1"},
+        "tenant_id": {"$ref": "#/$defs/TenantId"},
+        "status": {"enum": ["FOUND", "CONFLICT", "NO_ANSWER", "UNKNOWN"]},
+        "citations": {"type": "array", "items": {"$ref": "#/$defs/Citation"}, "uniqueItems": true}
+      }
+    }
+  }
+}
