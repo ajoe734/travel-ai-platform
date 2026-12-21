@@ -17,7 +17,7 @@ from connectors.messaging import (
     default_text_capabilities,
 )
 from db.repository import db, outbox_inbox_repository
-from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject, VerifiedLink
+from services.conversations.identity_resolution import CaseView, IdentityResolver, Message, Subject, VerifiedLink
 from services.conversations.ingress import (
     ChannelAccount,
     NormalizedInbound,
@@ -25,7 +25,7 @@ from services.conversations.ingress import (
     receive_verified_inbound,
     receive_verified_text_inbound,
 )
-from services.conversations.inbound import InboundReceipt
+from services.conversations.inbound import InboundReceipt, _canonical_hash, receive_inbound_message
 from services.conversations.text import TextThreadBinding, ingest_text_inbound
 
 
@@ -237,8 +237,15 @@ class SharedAdapter:
     def normalize_event(self, verified_event):
         self.calls.append("normalize")
         assert verified_event == {"server_verified": True}
-        message = SimpleNamespace(subject=Subject(TENANT, f"{self.channel}:trusted", "customer"))
-        return NormalizedInbound(message, {"source": {"channel": self.channel}}, "a" * 64,
+        message = Message(Subject(TENANT, f"{self.channel}:trusted", "customer"), "shared-event",
+                          CONVERSATION, "customer", "合成測試", None)
+        raw_payload = {
+            "source": {"channel": self.channel},
+            "receipt": {"tenant_id": TENANT, "channel": message.subject.channel,
+                        "subject_id": "customer", "source_event_id": "shared-event",
+                        "conversation_id": CONVERSATION, "case_id": None},
+        }
+        return NormalizedInbound(message, raw_payload, _canonical_hash(raw_payload),
                                  "2026-12-21T09:59:00Z", NOW)
 
     def resolve_channel_account(self, normalized):
@@ -249,7 +256,17 @@ class SharedAdapter:
         self.calls.append("persist")
         assert account.producer == f"trusted-{self.channel.lower()}"
         assert normalized.occurred_at < normalized.received_at
-        return InboundReceipt(self.outcome, inbox_event_id)
+        if self.outcome == "CONFLICT":
+            # This represents an adapter-local canonical projection conflict
+            # after its source capture was already quarantined by the shared
+            # inbox path; the receiver must not ACK it.
+            return InboundReceipt("CONFLICT", inbox_event_id)
+        return receive_inbound_message(
+            conn, resolver=resolver, message=normalized.message, inbox_event_id=inbox_event_id,
+            connector_account_id=account.connector_account_id, environment=account.environment,
+            producer=account.producer, raw_hash=normalized.raw_hash,
+            raw_payload=normalized.raw_payload, processed_at=normalized.received_at,
+        )
 
     def acknowledge_provider(self, receipt):
         self.calls.append(f"ack:{receipt.outcome}")
