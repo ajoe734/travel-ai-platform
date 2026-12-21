@@ -36,6 +36,17 @@ reply_owner_epoch 取自 Thread 事件與租約各自的 owner_epoch，與閘道
 connected_evidence_ref 為同租戶引用，轉接與接通憑證分別映射至 transfer_id 和
 provider_result_ref。以真人活動當下 checked_at 核對 expires_at。HUMAN_ACTIVE
 表示當時 AI 無回覆權，實際通話、真人活動來源及禁言效果仍待母卡實測。
+UCV-AT-011 每份收據追蹤一個已驗證來源。verified_ingress 的 event_id 是各次
+投遞紀錄 ID，須有一次 CREATED 及至少一次 DUPLICATE，均為 commit 後 ACK。
+依 ADR 0007，租戶、環境沿用本列，SOURCE_FIELDS 取自相同 inbox capture，
+canonical_event_id 指向唯一 INBOUND_MESSAGE.event_id。另一渠道的
+cross_channel_replay 摘錄 conversation_repository.replay 讀回的 ID、sequence
+與原操作查核資料，不把另一個 provider 帳號的訊息當作重送。TOOL_RECEIPT
+沿用 006 原收據 ID 約定，operation_calls、reply_calls 是 refs.worker_log
+對本旅程所有鍵的業務與回覆實際派送總次數。AI_RESPONSE 以原操作為因，
+兩筆 Conversation.DeliveryAttempt* 取 submit_customer_reply 的 outbox 摘要，
+共用回覆、嘗試與關聯 ID。Recorded 的 provider_message_id 對 refs.provider_receipt，
+只收已送達的正例。各類必填欄位見 REPLAY_FIELDS，順序不限。
 canary_recovery 收據除決策引用外，另填 retirement_decision。KEEP_LEGACY
 保留舊入口，不附退役資料。REQUEST_REVIEW 僅申請人工覆核，須在清單列獨立填
 deployment_inventory（candidate_sha、tenant_id、environment、assessment_id、
@@ -317,6 +328,108 @@ def check_transfer(events, refs):
     return issues
 
 
+SOURCE_FIELDS = {"connector_account_id", "producer", "source_event_id", "raw_hash", "inbox_event_id"}
+ATTEMPT_FIELDS = {"schema_version", "aggregate_type", "aggregate_id", "causation_id",
+                  "reply_event_id", "attempt_id", "retry_key", "correlation_id", "payload_hash"}
+STARTED = "Conversation.DeliveryAttemptStarted"
+RECORDED = "Conversation.DeliveryAttemptRecorded"
+REPLAY_FIELDS = {
+    "verified_ingress": {*SOURCE_FIELDS, "canonical_event_id", "outcome", "acknowledged"},
+    "INBOUND_MESSAGE": {*SOURCE_FIELDS, "sequence", "channel_sequence", "aggregate_version"},
+    "cross_channel_replay": {"canonical_event_id", "sequence", "original_receipt_ref",
+                             "operation", "business_key", "request_hash"},
+    "TOOL_RECEIPT": {"causation_id", "work_id", "task_id", "operation", "business_key",
+                     "request_hash", "status", "worker_log_ref", "operation_calls", "reply_calls"},
+    "AI_RESPONSE": {"causation_id", "actor_kind", "visibility", "correlation_id"},
+    STARTED: ATTEMPT_FIELDS,
+    RECORDED: {*ATTEMPT_FIELDS, "status", "provider_message_id"},
+}
+
+
+def check_replay(events, refs):
+    """核對同一個 inbox 的重送與另一個 session 讀回的唯一投影。"""
+    issues = []
+    refs = refs if isinstance(refs, dict) else {}
+    groups = {role: [] for role in REPLAY_FIELDS if role != "verified_ingress"}
+    groups.update(CREATED=[], DUPLICATE=[])
+    for event in events:
+        role = event["event_type"]
+        for field in sorted(REPLAY_FIELDS[role]):
+            value = event.get(field)
+            if field in ("sequence", "channel_sequence", "aggregate_version", "operation_calls", "reply_calls"):
+                valid = type(value) is int and value > 0
+            elif field == "acknowledged":
+                valid = value is True
+            elif field in ("raw_hash", "request_hash", "payload_hash"):
+                valid = shared.present(value) and re.fullmatch("[0-9a-f]{64}", value)
+            else:
+                valid = shared.present(value)
+            if not valid:
+                issues.append(f"{role}.invalid_{field}")
+        if role == "verified_ingress":
+            role = event.get("outcome")
+            if role not in ("CREATED", "DUPLICATE"):
+                issues.append("invalid_ingress_outcome")
+                continue
+        groups[role].append(event)
+
+    for role, rows in groups.items():
+        if not rows:
+            issues.append("missing_" + role)
+        elif role != "DUPLICATE" and len(rows) != 1:
+            issues.append("duplicate_" + role)
+    if issues:
+        return issues
+
+    canonical = groups["INBOUND_MESSAGE"][0]
+    replay = groups["cross_channel_replay"][0]
+    tool = groups["TOOL_RECEIPT"][0]
+    reply = groups["AI_RESPONSE"][0]
+    started, recorded = groups[STARTED][0], groups[RECORDED][0]
+    if (canonical["aggregate_version"] != canonical["sequence"]
+            or canonical["channel_sequence"] > canonical["sequence"]):
+        issues.append("invalid_projection_version")
+    for delivery in groups["CREATED"] + groups["DUPLICATE"]:
+        if (delivery["canonical_event_id"] != canonical.get("event_id")
+                or any(delivery.get(k) != canonical.get(k)
+                       for k in (*SOURCE_FIELDS, "channel", "channel_session_id", "media_source"))):
+            issues.append("invalid_ingress_binding")
+    if (replay["channel"] == canonical["channel"]
+            or replay["canonical_event_id"] != canonical.get("event_id")
+            or replay["sequence"] != canonical["sequence"]):
+        issues.append("invalid_cross_channel_replay")
+
+    if (tool["causation_id"] != canonical.get("event_id") or tool["status"] != "ACCEPTED"
+            or tool.get("event_id") != tool["task_id"] or tool["task_id"] != refs.get("operation_receipt")
+            or replay["original_receipt_ref"] != tool["task_id"]
+            or any(tool[k] != replay[k] for k in ("operation", "business_key", "request_hash"))
+            or len(tool["business_key"]) > 200
+            or not re.fullmatch(r"[a-z][a-z0-9_.-]*:[A-Za-z0-9_.:-]+", tool["business_key"])):
+        issues.append("invalid_original_receipt")
+    if (tool["worker_log_ref"] != refs.get("worker_log")
+            or tool["operation_calls"] != 1 or tool["reply_calls"] != 1):
+        issues.append("invalid_dispatch_counts")
+    if (reply["causation_id"] != tool.get("event_id") or reply["actor_kind"] != "AI_AGENT"
+            or reply["visibility"] != "traveler_visible" or reply.get("owner_epoch") == 0):
+        issues.append("invalid_replay_reply")
+    for attempt in (started, recorded):
+        if (attempt["schema_version"] != "1.0" or attempt["reply_event_id"] != reply.get("event_id")
+                or attempt["causation_id"] != reply.get("event_id")
+                or any(attempt.get(k) != reply.get(k) for k in
+                       ("correlation_id", "channel", "channel_session_id", "owner_epoch", "media_source"))):
+            issues.append("invalid_reply_binding")
+    if (started["aggregate_type"] != "CustomerReplyDispatch"
+            or started["aggregate_id"] != started["attempt_id"]
+            or recorded["aggregate_type"] != "CustomerReplyDelivery"
+            or recorded["aggregate_id"] != reply.get("event_id")
+            or recorded.get("event_id") != recorded["attempt_id"]
+            or any(started[k] != recorded[k] for k in ("attempt_id", "retry_key", "payload_hash"))
+            or recorded["status"] != "DELIVERED"
+            or recorded["provider_message_id"] != refs.get("provider_receipt")):
+        issues.append("invalid_reply_receipt")
+    return issues
+
+
 def check_events(key, receipt, simulated):
     issues = []
     for field in LINKS:
@@ -327,7 +440,10 @@ def check_events(key, receipt, simulated):
         issues.append("missing_events")
         if key == "UCV-AT-002":
             issues.extend(check_quotes({}))
+        if key == "UCV-AT-011":
+            issues.extend(check_replay([], receipt.get("refs")))
         return issues
+    replay_events = []
     reconciliation_events = {}
     transfer_events = {}
     quote_events = {}
@@ -377,6 +493,13 @@ def check_events(key, receipt, simulated):
                 if role in transfer_events:
                     issues.append("duplicate_" + role)
                 transfer_events[role] = event
+        if key == "UCV-AT-011":
+            role = event.get("event_type")
+            if not isinstance(role, str) or role not in REPLAY_FIELDS:
+                issues.append(prefix + "invalid_replay_event")
+            else:
+                allowed_fields.update({"event_type", *REPLAY_FIELDS[role]})
+                replay_events.append(event)
         if event.keys() - allowed_fields:
             issues.append(prefix + "unexpected_field")
         channels.add(channel)
@@ -408,8 +531,8 @@ def check_events(key, receipt, simulated):
         issues.extend(check_transfer(transfer_events, receipt.get("refs")))
     elif key in ("UCV-AT-008", "UCV-AT-009") and not channels.intersection(MEDIA):
         issues.append("missing_voice")
-    elif key == "UCV-AT-011" and len(channels) < 2:
-        issues.append("missing_second_channel")
+    elif key == "UCV-AT-011":
+        issues.extend(check_replay(replay_events, receipt.get("refs")))
     return issues
 
 

@@ -100,6 +100,35 @@ def bundle(directory, simulated=False):
                      handoff_attempt_ref="handoff-a", accepted_evidence_ref="claim-a",
                      connected_evidence_ref=refs["provider_receipt"], expires_at="2026-12-21T12:01:00Z"),
             ]
+        if key == "UCV-AT-011":
+            line = data["events"][0]
+            web = dict(line, channel="web", channel_session_id="web", owner_epoch=2)
+            source = dict(line, connector_account_id="account-a", producer="line-adapter",
+                          source_event_id="source-a", raw_hash="a" * 64, inbox_event_id="inbox-a")
+            ingress = dict(source, event_type="verified_ingress", acknowledged=True,
+                           canonical_event_id="canonical")
+            operation = dict(operation="book", business_key="booking:create:quote-a", request_hash="b" * 64)
+            attempt = dict(web, schema_version="1.0", reply_event_id="reply", causation_id="reply",
+                           correlation_id="correlation", attempt_id="attempt", retry_key="send-a",
+                           payload_hash="c" * 64)
+            data["events"] = [
+                dict(ingress, event_id="delivery-a", outcome="CREATED"),
+                dict(ingress, event_id="delivery-b", outcome="DUPLICATE"),
+                dict(source, event_type="INBOUND_MESSAGE", event_id="canonical",
+                     sequence=4, channel_sequence=2, aggregate_version=4),
+                dict(web, **operation, event_type="cross_channel_replay", event_id="read",
+                     canonical_event_id="canonical", sequence=4, original_receipt_ref=refs["operation_receipt"]),
+                dict(line, **operation, event_type="TOOL_RECEIPT", event_id=refs["operation_receipt"],
+                     causation_id="canonical", work_id="work-a", task_id=refs["operation_receipt"],
+                     status="ACCEPTED", worker_log_ref=refs["worker_log"], operation_calls=1, reply_calls=1),
+                dict(web, event_type="AI_RESPONSE", event_id="reply", causation_id=refs["operation_receipt"],
+                     actor_kind="AI_AGENT", visibility="traveler_visible", correlation_id="correlation"),
+                dict(attempt, event_type="Conversation.DeliveryAttemptStarted", event_id="started",
+                     aggregate_type="CustomerReplyDispatch", aggregate_id="attempt"),
+                dict(attempt, event_type="Conversation.DeliveryAttemptRecorded", event_id="attempt",
+                     aggregate_type="CustomerReplyDelivery", aggregate_id="reply", status="DELIVERED",
+                     provider_message_id=refs["provider_receipt"]),
+            ]
         write(directory / f"{key}.json", data)
     write(directory / "rows.json", rows)
     return directory / "rows.json"
