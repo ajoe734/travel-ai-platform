@@ -1,0 +1,52 @@
+"""FV1-RECOVERY-CANARY 的 UCV-12 telemetry，僅量測派送嘗試。"""
+from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+import psycopg
+
+from db.repository import ops_repository
+from services.ops.delivery_metrics import _require_tenant_transaction
+
+
+@dataclass(frozen=True)
+class OperationMetrics:
+    """額外派送無法證明外部重複成交。輸出僅含次數。"""
+
+    initial_dispatches: int
+    additional_dispatches: int
+    unavailable_tasks: int
+    tasks_without_dispatch: int
+
+
+def measure_operation_metrics(
+    conn: psycopg.Connection, *, tenant_id: str, task_ids: Iterable[str]
+) -> OperationMetrics:
+    """在既有 tenant_transaction 內量測，查無與不可見任務合併計數。
+
+    LEFT JOIN 即使尚無 observation 也保留 attempt。每個業務操作的首次
+    派送只計一次，其餘不同派送各計一次，不依查詢順序或外部結果判定。
+    """
+    _require_tenant_transaction(conn, tenant_id)
+    groups: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+    unavailable = without_dispatch = 0
+    for task_id in dict.fromkeys(task_ids):
+        trace = ops_repository.assemble_trace(conn, tenant_id=tenant_id, task_id=task_id)
+        if trace is None:
+            unavailable += 1
+            continue
+        attempts = {
+            row["attempt_id"] for row in trace["attempt_observations"]
+            if row["attempt_kind"] == "DISPATCH" and row.get("attempt_id")
+        }
+        if not attempts:
+            without_dispatch += 1
+            continue
+        groups[tenant_id, trace["operation"], trace["business_key"]].update(attempts)
+
+    return OperationMetrics(
+        initial_dispatches=len(groups),
+        additional_dispatches=sum(len(ids) - 1 for ids in groups.values()),
+        unavailable_tasks=unavailable,
+        tasks_without_dispatch=without_dispatch,
+    )
