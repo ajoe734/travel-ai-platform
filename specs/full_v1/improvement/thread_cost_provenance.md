@@ -1,7 +1,7 @@
 # FV1-IMPROVEMENT-COST：Thread／渠道成本溯源與四面向經營改善 §0.7 驗收紀錄
 
 - **基線 SHA**：`2b16298e811df8fd602446ef667fa43c5f9218e6`（`origin/dev`）
-- **修訂沿革**：初版候選 `8af8c3e3db4c2358bf0615fb1f4c6d48a9e49915`（Codex 唯讀獨審退修 3 項）→ 修復提交 `7607acd7851ab711158acfab616707a55224a675`
+- **修訂沿革**：初版候選 `8af8c3e3db4c2358bf0615fb1f4c6d48a9e49915`（Codex 唯讀獨審退修 3 項）→ 修復提交 `7607acd7851ab711158acfab616707a55224a675` / 文件 `6b27252bffc2dda17c0aa5f8efc0473fb9fd2181`（Codex 退修 2 項 + PR #399 hosted PG16 CI run `50815011555` 失敗 2 項）→ 本輪修復提交 `661944c6a9e325c624ea14b67078b1e8a488851d`
 - **對應規格**：UCV-05、UCV-12、ADR 0007–0009、F09、F11、`V1-AT-037..042`、`V1-AT-048`、`V1-AT-054`、`V1-AT-056`、`ENG-11`、`ENG-12`、`AOH-07`、`AOH-08`
 - **無新增外部元件**：本次未新增任何第三方套件、服務或 migration（符合 OSS-02 既有邊界）。
 - **接回原則**：沿用既有 `services/insights/`、`services/billing/`、`db/repository/{insight,billing}_repository.py` 單一分析與計費帳本，保留 #27 草稿及 `FV1-IMPROVEMENT-COST-DEV*` 全部既有契約與回歸歷史。
@@ -31,7 +31,18 @@
 ### 1.3 `services/billing/results.py` 與 `db/repository/billing_repository.py`
 - 契約與 `REPLY_DELIVERY` 穩定起點、`_verify_session_for_case` 詳見 [thread_usage_cost.md](../billing/thread_usage_cost.md)。
 
-## 2. §0.7 驗收與 Codex 退修核對表（`8af8c3e3` → `7607acd7`）
+## 2. §0.7 驗收與退修核對表
+
+### 2.1 本輪修復（`6b27252bffc2dda17c0aa5f8efc0473fb9fd2181` → `661944c6a9e325c624ea14b67078b1e8a488851d`）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`6b27252b`）→ 修正版結果（`661944c6`） | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 本輪 Finding 1 / `[improvement_work]`（F09、V1-AT-039/040）：`_extract_single_ref_entities` 使用 `elif` 忽略第二種別名引用，導致矛盾別名繞過核實 | [insight_repository.py](../../../db/repository/insight_repository.py) `_extract_direct_uuid_field`／`_extract_nested_entity_id`／`_resolve_unique_alias`／`_extract_single_ref_entities`；共用入口 `verify_proposal_evidence_refs`／`classify_proposal_evidence_refs`／`create_proposal`／`create_insight`／`workflow.py::launch_improvement_work`／`read_proposal_execution_state` | 舊版 `6b27252b` probe：`[{"thread":{"id":B}}]` 拋 `IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH`，但 `[{"thread_id":A,"thread":{"id":B}}]` 回 `PASSED (BUG)`，`classify_proposal_evidence_refs` 得 `verified=[{'thread_id': A, 'thread': {'id': B}}]`, `unverified=[]`。修正版 `661944c6` 移除 `elif`，同時檢查 `thread_id`/`thread.id`、`session_id`/`session.id`、`cost_id`/`id`、`settlement_id`/`id`、`insight_id`/`operating_insight.id`/`id`；正規化後同值通過，異值或畸形拋 `ValueError("IMPROVEMENT_EVIDENCE_INVALID")` 零寫入，歷史混雜引用整筆隔離：`PROBE1_MIXED_AB: ValueError IMPROVEMENT_EVIDENCE_INVALID`、`unverified=[...]`、`PROBE1_SAME_UPPER: ACCEPTED` | `tests/full_v1/improvement/test_thread_cost_provenance.py`（`6 passed in 0.21s`, exit 0）；`tests/full_v1/billing/ tests/full_v1/improvement/ tests/insight_service_test.py`（`514 passed, 2 warnings in 1.96s`, exit 0）；PG16 擴充見 [test_thread_cost_improvement_e2e.py](../../../tests/db/full_v1_improvement/test_thread_cost_improvement_e2e.py)（本機 `199 skipped`） | 本機 VM 無 PostgreSQL 環境變數，PG16 實跑交 PR #399 hosted CI `db-repository-tests` |
+| 本輪 Finding 2 / `[metric_provenance]`（F09、V1-AT-037/038/041/042/048/056）：`summarize_cost_provenance` 將所有非 `SUCCEEDED` 或無 `order_id` 耗用混入 `unconverted_cost_ids` | [sources.py](../../../services/insights/sources.py) `summarize_cost_provenance`；對照 [results.py](../../../services/billing/results.py) 正式 `outcome` 定義 | 舊版 `6b27252b` probe：合成三筆 `MESSAGE`／`INCOMPLETE`（`FAILED` 帶 `order_id="ord-1"`、`SUCCEEDED` 無 `order_id`、`UNCONVERTED` 無 `order_id`），實得 `unconverted_cost_ids=['FAILED', 'SUCCEEDED', 'UNCONVERTED']`。修正版 `661944c6` 依 `outcome` 與 `order_id` 分開列示，保留全部成本與缺價：`unconverted_cost_ids=['UNCONVERTED']`、`failed_cost_ids=['FAILED']`、`cancelled_cost_ids=[]`、`unlinked_order_cost_ids=['SUCCEEDED', 'UNCONVERTED']`、`cost_ids_by_outcome={'FAILED': ['FAILED'], 'SUCCEEDED': ['SUCCEEDED'], 'UNCONVERTED': ['UNCONVERTED']}`、`missing_cost_ids=['FAILED', 'SUCCEEDED', 'UNCONVERTED']` | 同上 `test_thread_cost_provenance.py`（`6 passed`, exit 0）與 scoped `514 passed`, exit 0；PG16 新增 `test_cost_provenance_separates_failed_non_order_and_unconverted_pg` | 本機 VM 無 PG16；真實供應商帳單／電信實價待 `VOICE-E2E-TRAVEL-01` |
+| Hosted PG16 CI #1（run `50815011555`）：`test_improvement_work_traces_back_to_source_channels_and_cross_tenant_fails_closed` 因 `root_business_key='bk-policy'` 不符 `ExecutionAuthorization` schema regex 失敗 | [test_thread_cost_improvement_e2e.py](../../../tests/db/full_v1_improvement/test_thread_cost_improvement_e2e.py)；[test_thread_cost_provenance.py](../../../tests/full_v1/improvement/test_thread_cost_provenance.py) | 舊版 CI run `50815011555` 失敗：`ContractShapeError: ExecutionAuthorization failed its own schema: ["['root_business_key']: 'bk-policy' does not match '^[a-z][a-z0-9_.-]*:[A-Za-z0-9_.:-]+$'"]`。修正版 `661944c6` 將測試 `business_key` 改為 `imp:bk-policy`、`imp:bk-over`、`imp:bk-bad-*`、`imp:bk-1`（並確認無改動契約本身） | `tests/db/full_v1_billing/ tests/db/full_v1_improvement/`（本機無 PG：`199 skipped, 11 warnings in 1.49s`, exit 0）；待 PR #399 新候選 hosted CI 實跑 | 需 hosted PG16 CI 確認綠燈 |
+| Hosted PG16 CI #2（run `50815011555`）：`test_cross_tenant_isolation_for_cost_observations_and_improvement_work` 期望 `ForeignKeyViolation` 卻被新增前置 `IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH` 先攔截 | [test_cost_evidence_work.py](../../../tests/db/full_v1_improvement/test_cost_evidence_work.py#L1747-L1762) | 舊版 CI run `50815011555` 失敗：同時在 `evidence_refs` 與 `insight_id` 傳入 Store A `insight_a_twd["id"]`，提早拋 `InsightError: IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH`。修正版 `661944c6` 將 `ForeignKeyViolation` 斷言改帶合法 Store B `evidence_refs` 以持續驗證 DB 複合外鍵，並另行新增斷言確認跨租戶 `evidence_refs` 被 `IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH` fail-closed 拒絕且零寫入 | 同上（本機 `199 skipped`, exit 0）；待 PR #399 新候選 hosted CI 實跑 | 需 hosted PG16 CI 確認綠燈 |
+
+### 2.2 前輪修復紀錄（`8af8c3e3` → `7607acd7` / `6b27252b`，保留歷史）
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`8af8c3e3`）→ 修正版結果（`7607acd7`） | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
@@ -41,7 +52,16 @@
 
 ## 3. 本機驗證紀錄（VM 環境）
 
-### 3.1 修復版 `7607acd7851ab711158acfab616707a55224a675` 檢查結果
+### 3.0 本輪修復版 `661944c6a9e325c624ea14b67078b1e8a488851d` 檢查結果
+- 執行環境：Python 3.12.3（`/tmp/aftercare2env/bin/python`）；依 VM 限制不啟動 Docker Compose、dev server、Playwright 或本地 PostgreSQL。
+- `python3 -m py_compile db/repository/insight_repository.py services/insights/sources.py tests/full_v1/improvement/test_thread_cost_provenance.py tests/db/full_v1_improvement/test_thread_cost_improvement_e2e.py tests/db/full_v1_improvement/test_cost_evidence_work.py && git diff --check && python3 scripts/validate_repository.py`：exit 0（`Repository checks: passed`，12 original files verified，1211 local documentation links checked，5 JavaScript scripts checked）。
+- `PYTHONPATH=. /tmp/aftercare2env/bin/python -m pytest -p no:cacheprovider -q tests/full_v1/improvement/test_thread_cost_provenance.py`：exit 0，`6 passed in 0.21s`。
+- `PYTHONPATH=. /tmp/aftercare2env/bin/python -m pytest -p no:cacheprovider -q tests/full_v1/billing/ tests/full_v1/improvement/ tests/insight_service_test.py`：exit 0，`514 passed, 2 warnings in 1.96s`。
+- `PYTHONPATH=. /tmp/aftercare2env/bin/python -m pytest -p no:cacheprovider -q tests/db/full_v1_billing/ tests/db/full_v1_improvement/`：exit 0，`199 skipped, 11 warnings in 1.49s`（無 PG 連線環境變數）。
+- 兩項 Codex 最小 Probe 重跑（同 `/tmp/aftercare2env/bin/python`）：exit 0，`PROBE1_SINGLE_B: ValueError IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH`、`PROBE1_MIXED_AB: ValueError IMPROVEMENT_EVIDENCE_INVALID`、`PROBE1_MIXED_AB_CLASSIFY: verified=[] unverified=[...]`、`PROBE1_SAME_UPPER: ACCEPTED`；`PROBE2_RESULT: unconverted_cost_ids=['UNCONVERTED'], failed_cost_ids=['FAILED'], cancelled_cost_ids=[], unlinked_order_cost_ids=['SUCCEEDED', 'UNCONVERTED'], missing_cost_ids=['FAILED', 'SUCCEEDED', 'UNCONVERTED']`。
+- 未執行項：完整非 DB 全量回歸（本輪未重新執行 4124 項全跑，僅跑作用域 `514 passed`）、本地 PG16（交 PR #399 hosted CI）、瀏覽器 E2E 與真實供應商／電信／RAGFlow／金流交易（交 `VOICE-E2E-TRAVEL-01`）。
+
+### 3.1 前輪修復版 `7607acd7851ab711158acfab616707a55224a675` 檢查結果（保留歷史）
 - 執行環境：Python 3.12.3（`/tmp/aftercare2env/bin/python`，含 `pytest 8.3.4`、`psycopg 3.2.3`）；系統 `python3` 缺 pytest。依 VM 限制不啟動 Docker Compose、dev server、Playwright 或本地 PostgreSQL。
 - `python3 -m py_compile services/billing/results.py db/repository/billing_repository.py db/repository/insight_repository.py services/insights/service.py services/insights/workflow.py services/insights/review.py tests/full_v1/billing/test_thread_usage_cost.py tests/full_v1/improvement/test_thread_cost_provenance.py tests/db/full_v1_improvement/test_thread_cost_improvement_e2e.py`：exit 0。
 - `PYTHONPATH=. /tmp/aftercare2env/bin/python -m pytest -p no:cacheprovider -q tests/full_v1/billing/test_thread_usage_cost.py`：exit 0，`3 passed in 0.22s`。
