@@ -179,7 +179,9 @@ class ControlledProviderAdapter(Connector):
         result = self._transport.dispatch(capability_key, business_key, dict(payload), now)
         if not isinstance(result, (Succeeded, Pending, Unknown, Failed)):
             raise ProviderProtocolError("dispatch must return OperationResult")
-        return self._ledger.update_result(*scope[:5], result, store_id=scope[5]).result
+        return self._ledger.update_result(
+            *scope[:5], result, store_id=scope[5], update_external_reference=True
+        ).result
 
     def query(self, tenant_id: str, store_id: str, capability_key: str, payload: dict, now) -> OperationResult:
         """Execute a declared READ (quote, availability, or provider read-back)."""
@@ -214,4 +216,6 @@ class ControlledProviderAdapter(Connector):
         result = self._transport.lookup(capability_key, business_key, record.external_reference, now)
         if not isinstance(result, (Succeeded, Pending, Unknown, Failed)):
             raise ProviderProtocolError("lookup must return OperationResult")
-        return self._ledger.update_result(*scope[:5], result, store_id=scope[5]).result
+        return self._ledger.update_result(
+            *scope[:5], result, store_id=scope[5], update_external_reference=True
+        ).result
