@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from test_full_v1_evidence import audit, run, sample, write  # noqa: F401
+from test_full_v1_evidence import audit, evidence, run, sample, write  # noqa: F401
 
 
 def test_conflicting_jobs(tmp_path, sample):
@@ -16,7 +16,7 @@ def test_conflicting_jobs(tmp_path, sample):
         cli = run(tmp_path, order)
         assert cli.returncode == 1, cli.stderr
         assert json.loads(cli.stdout) == report
-    assert not report["complete"] and report["counts"]["passed"] == 58
+    assert not report["complete"] and report["counts"]["passed"] == len(evidence.read_matrix()) - 2
     assert [(g["id"], g["status"], g["issues"]) for g in report["gaps"]] == [
         ("V1-AT-001", "not_run", ["conflicting_job"]),
         ("V1-AT-002", "not_run", ["conflicting_job"])]
@@ -43,7 +43,7 @@ def test_invalid_job_is_local(tmp_path, sample, invalid):
     rows, _ = sample
     rows[0]["job"], rows[1]["job"] = invalid, "unit"
     report = audit(tmp_path, rows)
-    assert report["counts"]["passed"] == 59
+    assert report["counts"]["passed"] == len(evidence.read_matrix()) - 1
     assert report["rows"][0]["issues"] == ["job_mismatch"]
     assert report["rows"][1]["evidence"]["job"] == "unit"
 
@@ -53,7 +53,7 @@ def test_explicit_receipt_job(tmp_path, sample):
     write(tmp_path / "run.json", dict(receipt, job=" unit "))
     rows[0]["job"], rows[1]["job"] = "integration", "unit"
     report = audit(tmp_path, rows)
-    assert report["counts"]["passed"] == 59
+    assert report["counts"]["passed"] == len(evidence.read_matrix()) - 1
     assert report["rows"][0]["issues"] == ["job_mismatch"]
     assert all(r["evidence"]["job"] == "unit" for r in report["rows"][1:3])
 

@@ -50,22 +50,23 @@ def test_mixed_matrix(tmp_path, sample):
     rows[9]["run_id"] = "wrong"
     receipt["log"] += "\n" + rows[10]["case"] + " PASSED"
     write(tmp_path / "run.json", receipt)
-    rows[58].update(environment="mock", receipt="run.json")
+    next(row for row in rows if row["id"] == "V1-AT-059").update(environment="mock", receipt="run.json")
     process = run(tmp_path, rows[::-1])
     assert process.returncode == 1
     report = json.loads(process.stdout)
     assert report == audit(tmp_path, rows)
     results = report["rows"]
     assert [r["id"] for r in results] == list(evidence.read_matrix())
-    assert len(results) == 60
+    assert len(results) == len(evidence.read_matrix())
     assert report["counts"] == Counter(r["status"] for r in results) == dict(
-        passed=50, failed=1, skipped=1, not_run=7, external_pending=1)
+        passed=len(evidence.read_matrix()) - 10, failed=1, skipped=1, not_run=7,
+        external_pending=1)
     assert report["gaps"] == [{k: v for k, v in r.items() if k != "evidence"}
                               for r in results if r["status"] != "passed"]
     assert [r["issues"] for r in results[2:11]] == [
         ["failed"], ["skipped"], ["missing_id"], ["duplicate_id"], ["duplicate_case"],
         ["duplicate_case"], ["candidate_sha_mismatch"], ["run_id_mismatch"], ["ambiguous_result"]]
-    assert "missing_external_scope" in results[58]["issues"]
+    assert "missing_external_scope" in next(row for row in results if row["id"] == "V1-AT-059")["issues"]
     assert results[0]["evidence"]["job"] == "build"
     assert results[0]["evidence"]["run_attempt"] == "3"
     assert "run_attempt" not in results[2]["evidence"]
@@ -81,7 +82,7 @@ def test_raw_ambiguous_and_json_receipt_binding(tmp_path, sample):
     process = run(tmp_path, rows)
     assert process.returncode == 0
     report = json.loads(process.stdout)
-    assert len(report["rows"]) == report["counts"]["passed"] == 60
+    assert len(report["rows"]) == report["counts"]["passed"] == len(evidence.read_matrix())
     assert all(r["status"] == "passed" and not r["issues"] for r in report["rows"])
     assert report["rows"][0]["evidence"]["run_attempt"] == "4"
     assert report["rows"][0]["evidence"]["job"] == "suite"
