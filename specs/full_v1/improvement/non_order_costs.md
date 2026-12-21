@@ -103,3 +103,17 @@ PostgreSQL skip、hosted CI、merge 或真實外部說成已驗。
 `tests/db/full_v1_improvement/test_non_order_costs.py::test_unpaid_order_cost_is_visible_before_capture_without_a_sale`
 在本機因未設 PG URL 而正確 skip，完整受影響範圍 pytest 為 437 passed、3 skipped、9 subtests
 passed，exit 0。skip 不代表 PG 驗收通過；hosted PG／CI、merge 與真實外部仍待驗。
+
+## Hosted PostgreSQL 退修邊界（待擴權）
+
+候選 `d78b864546446e6599712445da71ac143d81e59e` 的 Repository validation hosted PostgreSQL
+run `50715169897`、job `156494548544` 已完成：`1020 passed, 1 failed`。唯一失敗是
+`tests/db/full_v1_improvement/test_improvement_end_to_end.py:202` 仍斷言 TWD
+`known_cost_contribution.value == 900`。該正式端對端情境已建立未成交案件
+`c_rescued` 的 `HUMAN`／`ACTUAL`／TWD `50`，現行正式來源與計算入口正確得到
+`850`（收入淨額 `1000` 減 commission `100` 和未成交人工補救 `50`），訂單分母仍是
+`1`。這不是成本路徑漏計，而是舊期望值未把新納入的正式成本扣除。
+
+本 task 目前的 `write_scopes` 不含該端對端測試，故在 Supervisor 擴權前不修改它；
+所需修正邊界僅為更新該斷言與相鄰說明為 `850`／包含人工補救成本，並重新跑 hosted
+PostgreSQL CI。此紀錄不把失敗 CI、PG skip 或未執行的真實外部驗收描述為通過。
