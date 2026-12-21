@@ -1086,18 +1086,15 @@ def check_isolation(events, receipt):
     binding = {k: receipt[k] for k in ("candidate_sha", "environment", "tenant_id",
                                        *shared.BINDING_FIELDS) if k in receipt}
     tokens = [refs.get("negative_result")]
-    target = None
+    if events.keys() != ISOLATION_REFS.keys():
+        return ["missing_" + name for kind, name in ISOLATION_REFS.items() if kind not in events]
+    target = events["Thread"]["read_access"].get("target_tenant_ref")
     for kind, name in ISOLATION_REFS.items():
-        if kind not in events:
-            issues.append("missing_" + name)
-            continue
         event = events[kind]
         access = event["read_access"]
         tenant = access.get("target_tenant_ref")
         resource = access.get("resource_ref")
-        if target is None:
-            target = tenant
-        if tenant != target or tenant == receipt.get("tenant_id"):
+        if tenant != target or tenant == str(receipt.get("tenant_id")).lower():
             issues.append("invalid_isolation_target")
         if event.get("event_id") != refs.get(name):
             issues.append(name + "_mismatch")
@@ -1109,7 +1106,7 @@ def check_isolation(events, receipt):
     tokens.append(target)
     if (any(not isinstance(t, str) or not IDENTITY_TOKEN.fullmatch(t) for t in tokens)
             or len(set(tokens)) != len(tokens)
-            or any(t in tokens for t in (receipt.get(k) for k in LINKS))):
+            or any(receipt.get(k) in tokens for k in LINKS)):
         issues.append("invalid_isolation_ref")
     return issues
 
