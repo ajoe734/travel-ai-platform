@@ -1153,7 +1153,8 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         source_context_purpose: str = "guest_terms",
         visibility: str = "traveler_visible",
         status: str | int | None = "1",
-        run: str = "DONE",
+        run: str | None = None,
+        ingestion_status: str | None = None,
         size: int | None = None,
         source_type: str | None = None,
         content_sha256: str | None = None,
@@ -1185,11 +1186,16 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             "id": doc_id,
             "dataset_id": dataset_id or self.dataset_id,
             "name": document_name or ragflow_sync.build_remote_document_name(self.payload.document_name, op_key),
-            "run": run,
             "size": len(self.content) if size is None else size,
             "chunk_count": 2,
             "meta_fields": meta,
         }
+        if ingestion_status is not None:
+            doc["ingestion_status"] = ingestion_status
+            if run is not None:
+                doc["run"] = run
+        else:
+            doc["run"] = "DONE" if run is None else run
         if source_type is not None:
             doc["source_type"] = source_type
         if content_sha256 is not None:
@@ -4948,6 +4954,319 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     )
         finally:
             self.db.datasets[(self.tenant_a, new_inst, self.dataset_id)]["base_url"] = new_url
+
+    def test_3bca70e5_p1_v1_1_0_ingestion_status_full_lifecycle_reconcile_and_recovery(self) -> None:
+        """回歸 3bca70e5 P1：官方 v1.1.0 docs[].ingestion_status（無 run）全路徑正規化與舊 run 相容。"""
+        self._register_default_dataset()
+
+        def _base_kw(src: str, aid: str, *, trigger_parse: bool = True) -> dict:
+            return dict(
+                source_id=src,
+                revision=1,
+                instance_id=self.instance_id,
+                dataset_id=self.dataset_id,
+                channel="LINE",
+                service_id="room-deluxe",
+                language="zh-TW",
+                purpose="POLICY",
+                source_context_purpose="guest_terms",
+                visibility="traveler_visible",
+                document_payload=self.payload,
+                approval_id=aid,
+                approved_at=EFF_FROM,
+                effective_from=EFF_FROM,
+                effective_until=EFF_UNTIL,
+                trigger_parse=trigger_parse,
+                now=BASE_TIME,
+            )
+
+        # 1. 官方 COMPLETED → provenance 複核 → INDEXED → FOUND 1 citation；停用/漂移則阻擋引用
+        src_ok = str(uuid4())
+        self._seed_source(src_ok, 1, allow_derivation=True)
+        aid_ok = self._seed_approval(source_id=src_ok, revision=1)
+        doc_ok = "doc-v11-ok"
+        sync_tr = _SyncFakeTransport([_sync_ok([{"id": doc_ok}]), _sync_ok({}), _sync_ok({})])
+        synced = ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            ingestion_connector=RagflowIngestionConnector(self._boundary(), transport=sync_tr),
+            **_base_kw(src_ok, aid_ok),
+        )
+        self.assertEqual((synced["status"], synced["parse_state"], synced["index_state"]), ("SUCCEEDED", "SCHEDULED", "PENDING"))
+
+        reconciled_ok = ragflow_sync.reconcile_document_index(
+            self.session_a,
+            self.scope_a,
+            source_id=src_ok,
+            revision=1,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(),
+                transport=_SyncFakeTransport([
+                    _sync_ok({"docs": [self._remote_doc(doc_ok, source_id=src_ok, ingestion_status="COMPLETED")]})
+                ]),
+            ),
+            now=BASE_TIME,
+        )
+        self.assertEqual((reconciled_ok["status"], reconciled_ok["parse_state"], reconciled_ok["index_state"]), ("SUCCEEDED", "DONE", "INDEXED"))
+        good_chunk = {
+            "id": "chunk-v11-1",
+            "content": "入住時間為 15:00。",
+            "document_id": doc_ok,
+            "document_keyword": self._remote_name(source_id=src_ok),
+            "dataset_id": self.dataset_id,
+            "similarity": 0.92,
+        }
+        found = ragflow_sync.knowledge_search(
+            self.viewer_a,
+            channel="LINE",
+            purpose="POLICY",
+            visibility="traveler_visible",
+            service_id="room-deluxe",
+            language="zh-TW",
+            query="幾點入住",
+            config=self.config,
+            transport=_RetrievalFakeTransport([_ret_ok([good_chunk])]),
+        )
+        self.assertEqual(found.status, "FOUND")
+        self.assertEqual(len(found.verified_citations), 1)
+
+        # COMPLETED 但遠端停用（status="0"）或 metadata 漂移 → 阻擋引用且回 INDEX_LAG
+        for drift_label, bad_doc in (
+            ("disabled", self._remote_doc(doc_ok, source_id=src_ok, ingestion_status="COMPLETED", status="0")),
+            ("hash-drift", self._remote_doc(doc_ok, source_id=src_ok, ingestion_status="COMPLETED", meta_override={"source_hash": "0" * 64})),
+        ):
+            with self.subTest(drift=drift_label):
+                bad_rec = ragflow_sync.reconcile_document_index(
+                    self.session_a,
+                    self.scope_a,
+                    source_id=src_ok,
+                    revision=1,
+                    ingestion_connector=RagflowIngestionConnector(
+                        self._boundary(), transport=_SyncFakeTransport([_sync_ok({"docs": [bad_doc]})])
+                    ),
+                    now=BASE_TIME,
+                )
+                self.assertEqual((bad_rec["status"], bad_rec["parse_state"], bad_rec["index_state"]), ("FAILED", "DONE", "LAGGING"))
+                lag = ragflow_sync.knowledge_search(
+                    self.viewer_a,
+                    channel="LINE",
+                    purpose="POLICY",
+                    visibility="traveler_visible",
+                    service_id="room-deluxe",
+                    language="zh-TW",
+                    query="幾點入住",
+                    config=self.config,
+                    transport=_RetrievalFakeTransport([]),
+                )
+                self.assertEqual((lag.status, lag.reason_code, len(lag.verified_citations)), ("UNKNOWN", "INDEX_LAG", 0))
+
+        # 2. RECONCILE_PARSE：官方狀態全覆蓋（進行中不重送、COMPLETED 待 provenance、STOPPING 不重送後轉 STOPPED 可重試、UNSTART/UNKNOWN 維持 UNKNOWN）
+        rp_cases = [
+            ("CREATED", "SUCCEEDED", "PARSE_ALREADY_RUNNING", "SCHEDULED", "PENDING"),
+            ("SCHEDULED", "SUCCEEDED", "PARSE_ALREADY_RUNNING", "SCHEDULED", "PENDING"),
+            ("RUNNING", "SUCCEEDED", "PARSE_ALREADY_RUNNING", "SCHEDULED", "PENDING"),
+            ("COMPLETED", "SUCCEEDED", "PARSE_ALREADY_DONE", "DONE", "PENDING"),
+            ("STOPPING", "UNKNOWN", "PARSE_STOPPING", "UNKNOWN", "LAGGING"),
+            ("UNSTART", "UNKNOWN", "PARSE_STATUS_UNCONFIRMED", "UNKNOWN", "LAGGING"),
+            ("MYSTERY", "UNKNOWN", "PARSE_STATUS_UNCONFIRMED", "UNKNOWN", "LAGGING"),
+            ("FAILED", "FAILED", "REMOTE_PARSE_FAILED", "FAILED", "FAILED"),
+            ("STOPPED", "FAILED", "REMOTE_PARSE_CANCELLED", "FAILED", "FAILED"),
+        ]
+        for ing_status, exp_st, exp_reason, exp_parse, exp_idx in rp_cases:
+            with self.subTest(reconcile_parse=ing_status):
+                src = str(uuid4())
+                self._seed_source(src, 1, allow_derivation=True)
+                aid = self._seed_approval(source_id=src, revision=1)
+                doc_id = f"doc-rp-{ing_status.lower()}"
+                tr = _SyncFakeTransport([
+                    _sync_ok([{"id": doc_id}]),
+                    _sync_ok({}),
+                    SyncHttpResponse(504, b""),
+                    _sync_ok({"docs": [self._remote_doc(doc_id, source_id=src, ingestion_status=ing_status)]}),
+                ])
+                ing = RagflowIngestionConnector(self._boundary(), transport=tr)
+                r1 = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing, **_base_kw(src, aid))
+                self.assertEqual((r1["status"], r1["parse_state"]), ("UNKNOWN", "UNKNOWN"))
+                r2 = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing, **_base_kw(src, aid))
+                self.assertEqual(
+                    (r2["status"], r2["reason"], r2["parse_state"], r2["index_state"]),
+                    (exp_st, exp_reason, exp_parse, exp_idx),
+                )
+                self.assertEqual(
+                    [(r.method, r.url.split("?")[0].split("/")[-1]) for r in tr.requests],
+                    [("POST", "documents"), ("PATCH", doc_id), ("POST", "chunks"), ("GET", "documents")],
+                )
+
+        # STOPPING → 維持 UNKNOWN（零重送）→ STOPPED → 重試 POST /chunks → COMPLETED → INDEXED
+        src_stop = str(uuid4())
+        self._seed_source(src_stop, 1, allow_derivation=True)
+        aid_stop = self._seed_approval(source_id=src_stop, revision=1)
+        doc_stop = "doc-stop-rec"
+        stop_tr = _SyncFakeTransport([
+            _sync_ok([{"id": doc_stop}]),
+            _sync_ok({}),
+            SyncHttpResponse(504, b""),
+            _sync_ok({"docs": [self._remote_doc(doc_stop, source_id=src_stop, ingestion_status="STOPPING")]}),
+            _sync_ok({"docs": [self._remote_doc(doc_stop, source_id=src_stop, ingestion_status="STOPPED")]}),
+            _sync_ok({}),
+        ])
+        stop_ing = RagflowIngestionConnector(self._boundary(), transport=stop_tr)
+        ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=stop_ing, **_base_kw(src_stop, aid_stop))
+        r_stopping = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=stop_ing, **_base_kw(src_stop, aid_stop))
+        self.assertEqual((r_stopping["status"], r_stopping["reason"], r_stopping["parse_state"]), ("UNKNOWN", "PARSE_STOPPING", "UNKNOWN"))
+        r_stopped = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=stop_ing, **_base_kw(src_stop, aid_stop))
+        self.assertEqual((r_stopped["status"], r_stopped["reason"], r_stopped["parse_state"]), ("FAILED", "REMOTE_PARSE_CANCELLED", "FAILED"))
+        r_retry = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=stop_ing, **_base_kw(src_stop, aid_stop))
+        self.assertEqual((r_retry["status"], r_retry["parse_state"], r_retry["index_state"], r_retry["parse_attempt"]), ("SUCCEEDED", "SCHEDULED", "PENDING", 2))
+        self.assertEqual(
+            [(r.method, r.url.split("?")[0].split("/")[-1]) for r in stop_tr.requests],
+            [
+                ("POST", "documents"),
+                ("PATCH", doc_stop),
+                ("POST", "chunks"),
+                ("GET", "documents"),
+                ("GET", "documents"),
+                ("POST", "chunks"),
+            ],
+        )
+
+        # 3. RECONCILE_UPLOAD（list_documents）：覆蓋全部官方狀態、parse_attempt>=1 與 trigger_parse 開關
+        ru_cases = [
+            ("CREATED", True, "SUCCEEDED", "SCHEDULED", "PENDING", 0, False),
+            ("SCHEDULED", True, "SUCCEEDED", "SCHEDULED", "PENDING", 0, False),
+            ("RUNNING", True, "SUCCEEDED", "SCHEDULED", "PENDING", 0, False),
+            ("COMPLETED", True, "SUCCEEDED", "DONE", "PENDING", 0, False),
+            ("STOPPING", True, "UNKNOWN", "UNKNOWN", "LAGGING", 1, False),
+            ("MYSTERY", True, "UNKNOWN", "UNKNOWN", "LAGGING", 1, False),
+            ("FAILED", False, "SUCCEEDED", "FAILED", "FAILED", 0, False),
+            ("STOPPED", False, "SUCCEEDED", "FAILED", "LAGGING", 0, False),
+            ("FAILED", True, "SUCCEEDED", "SCHEDULED", "PENDING", 1, True),
+            ("STOPPED", True, "SUCCEEDED", "SCHEDULED", "PENDING", 1, True),
+            ("UNSTART", True, "SUCCEEDED", "SCHEDULED", "PENDING", 1, True),
+        ]
+        for ing_status, trig, exp_st, exp_parse, exp_idx, exp_attempt, exp_chunks_post in ru_cases:
+            with self.subTest(reconcile_upload=ing_status, trigger_parse=trig):
+                src = str(uuid4())
+                self._seed_source(src, 1, allow_derivation=True)
+                aid = self._seed_approval(source_id=src, revision=1)
+                doc_id = f"doc-ru-{ing_status.lower()}-{int(trig)}"
+                resps = [
+                    TimeoutError("upload response lost"),
+                    _sync_ok({"docs": [self._remote_doc(doc_id, source_id=src, ingestion_status=ing_status)]}),
+                    _sync_ok({}),
+                ]
+                if exp_chunks_post:
+                    resps.append(_sync_ok({}))
+                tr = _SyncFakeTransport(resps)
+                ing = RagflowIngestionConnector(self._boundary(), transport=tr)
+                u1 = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing, **_base_kw(src, aid, trigger_parse=trig))
+                self.assertEqual((u1["status"], u1["upload_state"]), ("UNKNOWN", "UNKNOWN"))
+                u2 = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing, **_base_kw(src, aid, trigger_parse=trig))
+                self.assertEqual(
+                    (u2["status"], u2["parse_state"], u2["index_state"], u2["parse_attempt"]),
+                    (exp_st, exp_parse, exp_idx, exp_attempt),
+                )
+                expected_seq = [("POST", "documents"), ("GET", "documents"), ("PATCH", doc_id)]
+                if exp_chunks_post:
+                    expected_seq.append(("POST", "chunks"))
+                self.assertEqual([(r.method, r.url.split("?")[0].split("/")[-1]) for r in tr.requests], expected_seq)
+
+        # 4. reconcile_document_index：官方非完成狀態與未知狀態絕不誤判 INDEXED，並同步衍生 parse_state
+        idx_cases = [
+            ("CREATED", "PENDING", "SCHEDULED"),
+            ("SCHEDULED", "PENDING", "SCHEDULED"),
+            ("RUNNING", "PENDING", "SCHEDULED"),
+            ("UNSTART", "PENDING", "SCHEDULED"),
+            ("STOPPING", "LAGGING", "SCHEDULED"),
+            ("STOPPED", "LAGGING", "FAILED"),
+            ("FAILED", "FAILED", "FAILED"),
+            ("FUTURE_STATUS", "LAGGING", "FAILED"),
+        ]
+        src_idx = str(uuid4())
+        self._seed_source(src_idx, 1, allow_derivation=True)
+        aid_idx = self._seed_approval(source_id=src_idx, revision=1)
+        doc_idx = "doc-idx-states"
+        ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(), transport=_SyncFakeTransport([_sync_ok([{"id": doc_idx}]), _sync_ok({}), _sync_ok({})])
+            ),
+            **_base_kw(src_idx, aid_idx),
+        )
+        for ing_status, exp_idx, exp_parse in idx_cases:
+            with self.subTest(reconcile_index=ing_status):
+                rec = ragflow_sync.reconcile_document_index(
+                    self.session_a,
+                    self.scope_a,
+                    source_id=src_idx,
+                    revision=1,
+                    ingestion_connector=RagflowIngestionConnector(
+                        self._boundary(),
+                        transport=_SyncFakeTransport([
+                            _sync_ok({"docs": [self._remote_doc(doc_idx, source_id=src_idx, ingestion_status=ing_status)]})
+                        ]),
+                    ),
+                    now=BASE_TIME,
+                )
+                self.assertEqual((rec["status"], rec["index_state"], rec["parse_state"]), ("SUCCEEDED", exp_idx, exp_parse))
+
+        # 5. 舊版 run 格式相容（DONE/3, RUNNING/1, FAIL/4, CANCEL/2, UNSTART/0）與衝突優先序
+        src_leg = str(uuid4())
+        self._seed_source(src_leg, 1, allow_derivation=True)
+        aid_leg = self._seed_approval(source_id=src_leg, revision=1)
+        doc_leg = "doc-legacy-compat"
+        ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(), transport=_SyncFakeTransport([_sync_ok([{"id": doc_leg}]), _sync_ok({}), _sync_ok({})])
+            ),
+            **_base_kw(src_leg, aid_leg),
+        )
+        for legacy_run, exp_idx, exp_parse in (
+            ("UNSTART", "PENDING", "SCHEDULED"),
+            ("0", "PENDING", "SCHEDULED"),
+            ("RUNNING", "PENDING", "SCHEDULED"),
+            ("1", "PENDING", "SCHEDULED"),
+            ("FAIL", "FAILED", "FAILED"),
+            ("4", "FAILED", "FAILED"),
+            ("CANCEL", "LAGGING", "FAILED"),
+            ("2", "LAGGING", "FAILED"),
+            ("DONE", "INDEXED", "DONE"),
+            ("3", "INDEXED", "DONE"),
+        ):
+            with self.subTest(legacy_run=legacy_run):
+                rec = ragflow_sync.reconcile_document_index(
+                    self.session_a,
+                    self.scope_a,
+                    source_id=src_leg,
+                    revision=1,
+                    ingestion_connector=RagflowIngestionConnector(
+                        self._boundary(),
+                        transport=_SyncFakeTransport([
+                            _sync_ok({"docs": [self._remote_doc(doc_leg, source_id=src_leg, run=legacy_run)]})
+                        ]),
+                    ),
+                    now=BASE_TIME,
+                )
+                self.assertEqual((rec["status"], rec["index_state"], rec["parse_state"]), ("SUCCEEDED", exp_idx, exp_parse))
+
+        # 衝突回傳：ingestion_status="RUNNING" 且 run="DONE" 必維持 PENDING（絕不採信 run="DONE"）
+        conflict_rec = ragflow_sync.reconcile_document_index(
+            self.session_a,
+            self.scope_a,
+            source_id=src_leg,
+            revision=1,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(),
+                transport=_SyncFakeTransport([
+                    _sync_ok({"docs": [self._remote_doc(doc_leg, source_id=src_leg, ingestion_status="RUNNING", run="DONE")]})
+                ]),
+            ),
+            now=BASE_TIME,
+        )
+        self.assertEqual((conflict_rec["status"], conflict_rec["index_state"], conflict_rec["parse_state"]), ("SUCCEEDED", "PENDING", "SCHEDULED"))
 
 
 if __name__ == "__main__":

@@ -271,6 +271,37 @@
 | `tests/db/full_v1_source_context/test_ragflow_isolation.py`（PG16） | 未於本機執行 | 本機無 PostgreSQL / `psycopg` / `pytest`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
 | Docker Compose 實際啟動、容器健康檢查、RAGFlow 實體服務、Syft/Trivy 掃描、TCO 與部署 | 未於本機執行 | VM 禁啟 Docker Compose 與常駐服務；交允許環境與 `VOICE-E2E-TRAVEL-01` 驗收 |
 
+## Codex 獨審 `3bca70e57eac3c86acf935a28340856b0bbc2ec5` 退修逐項重現、修正與回歸表（§0.7）
+
+前輪 `f3bf8360` 之 Kvrocks／NATS 啟動設定靜態與 stub 回歸已確認通過，`dataset_isolation`／`holdout_runner` 本輪無新增阻擋；本輪針對 `3bca70e5` P1 `[retrieval_contract / engine_pin]`（`GET /api/v1/datasets/:dataset_id/documents` 於固定版本 `infiniflow/ragflow@43ee1ef65c11b15f6979c7a487fed7cc47a3da98` 回傳 `docs[].ingestion_status` 而非舊版 `run`）於 connector 與 `ragflow_sync` 全路徑統一正規化並保留全部歷史驗證紀錄（僅改動 `write_scopes` 內檔案）：
+
+- **上游原始碼依據**（`infiniflow/ragflow@43ee1ef65c11b15f6979c7a487fed7cc47a3da98`）：
+  - `internal/handler/document.go`（`ListDocuments`、`mapDocumentListItem`、`runStatusMap`）輸出 `data.docs[].ingestion_status`（未輸出舊版 `run`）。
+  - `internal/common/constants.go`（`ValidRunStatuses`、`ActiveTaskStatuses`、`IsTerminalTaskStatus`）定義封閉 8 狀態：`UNSTART`、`CREATED`、`SCHEDULED`、`RUNNING`、`STOPPING`、`STOPPED`、`COMPLETED`、`FAILED`。
+  - `internal/dao/document.go`（`buildDocumentListIngestionStatusExpression`）組裝文件列顯示狀態；`internal/handler/document_test.go:1513` 驗證回傳欄位為 `ingestion_status`。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`3bca70e5`） → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| P1 `[retrieval_contract / engine_pin]` 固定版本 `v1.1.0` `docs[].ingestion_status` 無法被辨識（`COMPLETED`/`RUNNING`/`FAILED`/`CREATED`/`SCHEDULED`/`STOPPING`/`STOPPED`/`UNSTART` 全被判為 `run=''`、`index_state='LAGGING'`） | `connectors/ragflow/ingestion.py`（新增 `RAGFLOW_V1_1_0_INGESTION_STATUSES`、`NormalizedIngestionStatus`、`normalize_ingestion_status_value`、`normalize_document_ingestion_status`；`list_documents` 與 `get_document_status` 統一寫入 `ingestion_status`/`raw_ingestion_status`/`status_source`/`run`/`index_state`，`ingestion_status` 權威優先於 `run` 且非 `None` 時絕不回退至 `run`，忽略原始回傳偽造 `status_source`，未知／空值／非法型別一律映射 `UNKNOWN`/`LAGGING`；保留舊版 `run` `DONE/3`、`RUNNING/1`、`UNSTART/0`、`CANCEL/2`、`FAIL/4` 相容）、`connectors/ragflow/__init__.py`（匯出新常數／型別／函式）、`services/source_context/ragflow_sync.py`（`_read_normalized_ingestion_status` 複核 `index_state`；`ReconcileIndexIoOutcome.remote_ingestion_status`；更新 `execute_source_document_sync_io` 之 `RECONCILE_PARSE`／`RECONCILE_UPLOAD`、`commit_source_document_sync_result` 於 `parse_state='UNKNOWN'` 保證 `parse_attempt>=1` 符合 CHECK 且 `RECONCILE_UPLOAD` 發現終態 `FAILED`/`STOPPED` 於 `trigger_parse=True` 可重試解析、`execute_document_index_reconcile_io`、`commit_document_index_reconcile_result`）、`specs/full_v1/source_context/ragflow.md`、`tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py::test_3bca70e5_v1_1_0_ingestion_status_normalization_and_legacy_compat`、`tests/full_v1/source_context/test_ragflow_sync_unit.py::test_3bca70e5_p1_v1_1_0_ingestion_status_full_lifecycle_reconcile_and_recovery`、`tests/db/full_v1_source_context/test_ragflow_isolation.py::test_v1_1_0_ingestion_status_lifecycle_reconcile_and_unknown_recovery` | 舊版 `3bca70e5` probe（Python 3.12.3 `-B`，exit 0）：8 個官方狀態全輸出 `run='' index_state='LAGGING'`（`COMPLETED` 永無法進入 provenance 複核、`RECONCILE_PARSE`/`RECONCILE_UPLOAD`/`commit_document_index_reconcile_result` 皆漏判） → 修正版 probe（exit 0）：`COMPLETED -> ('COMPLETED','INDEXED','ingestion_status')`、`UNSTART/CREATED/SCHEDULED/RUNNING -> PENDING`、`STOPPING/STOPPED -> LAGGING`、`FAILED -> FAILED`、`MYSTERY -> ('UNKNOWN','','LAGGING','ingestion_status')`、`CONFLICT_RUN_DONE (ingestion_status='RUNNING', run='DONE') -> ('RUNNING','PENDING','ingestion_status')`、`CONFLICT_BOGUS_RUN_DONE (ingestion_status='BOGUS', run='DONE') -> ('UNKNOWN','','LAGGING','ingestion_status')`、`LEGACY_DONE (run='DONE') -> ('COMPLETED','INDEXED','run')`；端到端單測驗證官方 `COMPLETED` 經 provenance 複核後 `INDEXED` + `FOUND`（1 citation），停用／hash 漂移阻擋引用（`INDEX_LAG`），`RECONCILE_PARSE` 進行中不重送、`STOPPING` 維持 `UNKNOWN/PARSE_STOPPING` 後轉 `STOPPED` 可重試、`UNSTART`/`MYSTERY` 維持 `UNKNOWN`，`RECONCILE_UPLOAD` 遇 `STOPPING`/`MYSTERY` 寫入 `parse_state='UNKNOWN', parse_attempt=1` | Python 3.12.3；probe exit 0；`test_ragflow_pin_and_ingestion.py` 15/15 OK、`test_ragflow_sync_unit.py` 20/20 OK、完整 `test_ragflow_*.py` 68/68 OK（exit 0）；`test_inventory.py` 11/11 OK（exit 0）；`py_compile`／AST stale-scope audit（`AST_AUDIT_TESTS=13 STALE_SCOPE_HITS=0`）／`validate_repository.py`／`check_secret_hygiene.py`／`full_v1_inventory.py`／`eng09_preflight.py`／`git diff --check` 皆 exit 0 | 本機無 PostgreSQL / `psycopg` / `pytest` 且 VM 禁啟 Docker Compose；PG16 `tests/db/full_v1_source_context/test_ragflow_isolation.py`（含新 `test_v1_1_0_ingestion_status_lifecycle_reconcile_and_unknown_recovery` CHECK 驗證）交由新候選 SHA 之 PR #314 hosted CI `db-repository-tests` 執行；真實 RAGFlow `v1.1.0` 服務、Compose、Syft/Trivy 掃描與 TCO 交允許環境／`VOICE-E2E-TRAVEL-01` |
+
+## 本機驗證總表（`3bca70e5` 退修修正版，Python 3.12.3）
+
+| 命令 | 退出碼 | 結果摘要 |
+| --- | --- | --- |
+| `PYTHONPATH=tests/full_v1/source_context python3 -B -c "..."`（固定狀態 probe） | `0` | 8 種官方 `v1.1.0` `ingestion_status`、`MYSTERY`、兩組 `ingestion_status` vs `run="DONE"` 衝突及 `LEGACY_DONE` 全數符合契約 |
+| `python3 -B -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_*.py' -v` | `0` | 68 passed（17 `test_ragflow_holdout.py` + 15 `test_ragflow_pin_and_ingestion.py` + 16 `test_ragflow_retrieval.py` + 20 `test_ragflow_sync_unit.py`） |
+| `python3 -B -m unittest discover -s tests/full_v1/inventory -p 'test_inventory.py' -v` | `0` | 11 passed |
+| `python3 -m py_compile connectors/ragflow/__init__.py connectors/ragflow/pin.py connectors/ragflow/ingestion.py connectors/ragflow/retrieval.py services/source_context/ragflow_sync.py tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py tests/full_v1/source_context/test_ragflow_sync_unit.py tests/db/full_v1_source_context/test_ragflow_isolation.py` | `0` | `py_compile OK` |
+| `python3 -B -c "..."`（per-session AST stale scope audit） | `0` | `AST_AUDIT_TESTS=13 STALE_SCOPE_HITS=0` |
+| `python3 scripts/validate_repository.py` | `0` | `Repository checks: passed`（12 original files, 1114 local doc links, 5 JS scripts） |
+| `python3 scripts/check_secret_hygiene.py` | `0` | `secret hygiene passed` |
+| `python3 scripts/full_v1_inventory.py` | `0` | 無未登錄外部 Python import |
+| `python3 scripts/eng09_preflight.py --env-file .env.example --example` | `0` | `ENG-09 preflight passed (configuration values intentionally redacted)` |
+| `git diff --check origin/dev...HEAD && git diff --check` | `0` | 無空白／格式錯誤 |
+| `tests/full_v1/source_context/test_resolution.py`、`test_source_cases.py` | 未於本機執行 | 本機缺 `pytest`（非本輪改動範圍） |
+| `tests/db/full_v1_source_context/test_ragflow_isolation.py`（PG16） | 未於本機執行 | 本機無 PostgreSQL / `psycopg` / `pytest`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
+| Docker Compose 實際啟動、容器健康檢查、RAGFlow 實體服務、Syft/Trivy 掃描、TCO 與部署 | 未於本機執行 | VM 禁啟 Docker Compose 與常駐服務；交允許環境與 `VOICE-E2E-TRAVEL-01` 驗收 |
+
 ## 交給 `VOICE-E2E-TRAVEL-01` 的環境缺件
 
 1. 隔離 GCP 專案與私有 VPC（Zero public IP）上的 RAGFlow `v1.1.0`（`@sha256:98de5858...`）與 OpenSearch `3.9.0`／Cloud SQL MySQL 8.0／GCS／Kvrocks／NATS 實例。

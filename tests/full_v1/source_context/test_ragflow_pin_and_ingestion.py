@@ -13,12 +13,15 @@ from uuid import uuid4
 
 from connectors.ragflow.ingestion import (
     DocumentPayload,
+    RAGFLOW_V1_1_0_INGESTION_STATUSES,
     RagflowIngestionConnector,
     SyncHttpRequest,
     SyncHttpResponse,
     TenantInstanceBoundary,
     UnsafeSourceUrlError,
     UnverifiedWebSnapshotError,
+    normalize_document_ingestion_status,
+    normalize_ingestion_status_value,
     validate_external_web_url,
 )
 from connectors.ragflow.pin import (
@@ -1037,6 +1040,141 @@ class TestHoldoutBridgeAndPromptInjectionBoundary(unittest.TestCase):
         self.assertNotEqual(tr_alpha.requests[0].url, tr_beta.requests[0].url)
         self.assertEqual(tr_alpha.requests[0].url, "https://ragflow-alpha.internal/api/v1/datasets/ds-common/documents")
         self.assertEqual(tr_beta.requests[0].url, "https://ragflow-beta.internal/api/v1/datasets/ds-common/documents")
+
+    def test_3bca70e5_v1_1_0_ingestion_status_normalization_and_legacy_compat(self) -> None:
+        # 1. 官方 v1.1.0 全部 8 種 docs[].ingestion_status（無 run 鍵）：get_document_status 與 list_documents 必須一致
+        expected_map = {
+            "UNSTART": "PENDING",
+            "CREATED": "PENDING",
+            "SCHEDULED": "PENDING",
+            "RUNNING": "PENDING",
+            "STOPPING": "LAGGING",
+            "STOPPED": "LAGGING",
+            "COMPLETED": "INDEXED",
+            "FAILED": "FAILED",
+        }
+        self.assertEqual(set(expected_map.keys()), set(RAGFLOW_V1_1_0_INGESTION_STATUSES))
+        for raw_status, expected_index in expected_map.items():
+            for wire_val in (raw_status, f"  {raw_status.lower()}  "):
+                doc = {
+                    "id": "doc-1",
+                    "dataset_id": "ds-tenant-a",
+                    "status": "1",
+                    "chunk_count": 3,
+                    "ingestion_status": wire_val,
+                }
+                tr = FakeTransport([
+                    _json_response({"code": 0, "data": {"docs": [doc]}}),
+                    _json_response({"code": 0, "data": {"docs": [doc]}}),
+                ])
+                conn = RagflowIngestionConnector(_boundary(), transport=tr)
+                st = conn.get_document_status("ds-tenant-a", "doc-1")
+                self.assertEqual(st.status, "SUCCEEDED")
+                self.assertEqual(st.data["ingestion_status"], raw_status)
+                self.assertEqual(st.data["raw_ingestion_status"], raw_status)
+                self.assertEqual(st.data["status_source"], "ingestion_status")
+                self.assertEqual(st.data["run"], raw_status)
+                self.assertEqual(st.data["index_state"], expected_index)
+
+                listed = conn.list_documents("ds-tenant-a")
+                self.assertEqual(listed.status, "SUCCEEDED")
+                row = listed.data["docs"][0]
+                self.assertEqual(row["ingestion_status"], raw_status)
+                self.assertEqual(row["raw_ingestion_status"], raw_status)
+                self.assertEqual(row["status_source"], "ingestion_status")
+                self.assertEqual(row["run"], raw_status)
+                self.assertEqual(row["index_state"], expected_index)
+
+        # 2. 未知、空字串、非法型別與缺欄一律對應 UNKNOWN / LAGGING（絕不判完成）
+        for bad_val in ("", "   ", "MYSTERY", "DONE", "3", 3, True, False, 1.5, [], {}):
+            doc = {"id": "doc-1", "dataset_id": "ds-tenant-a", "status": "1", "ingestion_status": bad_val}
+            conn = RagflowIngestionConnector(
+                _boundary(),
+                transport=FakeTransport([
+                    _json_response({"code": 0, "data": {"docs": [doc]}}),
+                    _json_response({"code": 0, "data": {"docs": [doc]}}),
+                ]),
+            )
+            st = conn.get_document_status("ds-tenant-a", "doc-1")
+            listed = conn.list_documents("ds-tenant-a")
+            for view in (st.data, listed.data["docs"][0]):
+                self.assertEqual(view["ingestion_status"], "UNKNOWN", f"bad_val={bad_val!r}")
+                self.assertEqual(view["index_state"], "LAGGING", f"bad_val={bad_val!r}")
+                self.assertEqual(view["run"], "", f"bad_val={bad_val!r}")
+                self.assertEqual(view["status_source"], "ingestion_status", f"bad_val={bad_val!r}")
+
+        missing_doc = {"id": "doc-1", "dataset_id": "ds-tenant-a", "status": "1"}
+        miss_conn = RagflowIngestionConnector(
+            _boundary(), transport=FakeTransport([_json_response({"code": 0, "data": {"docs": [missing_doc]}})])
+        )
+        miss_data = miss_conn.get_document_status("ds-tenant-a", "doc-1").data
+        self.assertEqual(
+            (miss_data["ingestion_status"], miss_data["index_state"], miss_data["status_source"], miss_data["run"]),
+            ("UNKNOWN", "LAGGING", "missing", ""),
+        )
+
+        # 3. ingestion_status 權威優先於 run：非 None 時絕不回退至 run="DONE"；僅 None 時相容舊 run
+        conflict_cases = [
+            ({"ingestion_status": "RUNNING", "run": "DONE"}, "RUNNING", "PENDING", "ingestion_status"),
+            ({"ingestion_status": "BOGUS", "run": "DONE"}, "UNKNOWN", "LAGGING", "ingestion_status"),
+            ({"ingestion_status": "", "run": "DONE"}, "UNKNOWN", "LAGGING", "ingestion_status"),
+            ({"ingestion_status": True, "run": "DONE"}, "UNKNOWN", "LAGGING", "ingestion_status"),
+            ({"ingestion_status": 3, "run": "DONE"}, "UNKNOWN", "LAGGING", "ingestion_status"),
+            ({"ingestion_status": None, "run": "DONE"}, "COMPLETED", "INDEXED", "run"),
+        ]
+        for doc_fields, exp_canon, exp_idx, exp_src in conflict_cases:
+            doc = {"id": "doc-1", "dataset_id": "ds-tenant-a", "status": "1", **doc_fields}
+            conn = RagflowIngestionConnector(
+                _boundary(),
+                transport=FakeTransport([_json_response({"code": 0, "data": {"docs": [doc]}})]),
+            )
+            data = conn.get_document_status("ds-tenant-a", "doc-1").data
+            self.assertEqual(data["ingestion_status"], exp_canon, f"doc_fields={doc_fields!r}")
+            self.assertEqual(data["index_state"], exp_idx, f"doc_fields={doc_fields!r}")
+            self.assertEqual(data["status_source"], exp_src, f"doc_fields={doc_fields!r}")
+
+        # 4. 舊版 run 相容映射（含字串與整數；拒絕 bool / 未知值）
+        legacy_cases = [
+            ("DONE", "COMPLETED", "INDEXED"),
+            ("3", "COMPLETED", "INDEXED"),
+            (3, "COMPLETED", "INDEXED"),
+            ("RUNNING", "RUNNING", "PENDING"),
+            ("1", "RUNNING", "PENDING"),
+            (1, "RUNNING", "PENDING"),
+            ("UNSTART", "UNSTART", "PENDING"),
+            ("0", "UNSTART", "PENDING"),
+            (0, "UNSTART", "PENDING"),
+            ("CANCEL", "STOPPED", "LAGGING"),
+            ("2", "STOPPED", "LAGGING"),
+            (2, "STOPPED", "LAGGING"),
+            ("FAIL", "FAILED", "FAILED"),
+            ("4", "FAILED", "FAILED"),
+            (4, "FAILED", "FAILED"),
+            ("", "UNKNOWN", "LAGGING"),
+            ("BOGUS", "UNKNOWN", "LAGGING"),
+            (True, "UNKNOWN", "LAGGING"),
+        ]
+        for legacy_val, exp_canon, exp_idx in legacy_cases:
+            doc = {"id": "doc-1", "dataset_id": "ds-tenant-a", "status": "1", "run": legacy_val}
+            conn = RagflowIngestionConnector(
+                _boundary(),
+                transport=FakeTransport([_json_response({"code": 0, "data": {"docs": [doc]}})]),
+            )
+            data = conn.get_document_status("ds-tenant-a", "doc-1").data
+            self.assertEqual(data["ingestion_status"], exp_canon, f"legacy_val={legacy_val!r}")
+            self.assertEqual(data["index_state"], exp_idx, f"legacy_val={legacy_val!r}")
+            self.assertEqual(data["status_source"], "run", f"legacy_val={legacy_val!r}")
+
+        # 5. 原始回傳偽造 status_source 不得繞過正規化
+        spoofed = normalize_document_ingestion_status(
+            {"status_source": "missing", "ingestion_status": "COMPLETED"}
+        )
+        self.assertEqual((spoofed.ingestion_status, spoofed.index_state, spoofed.status_source), ("COMPLETED", "INDEXED", "ingestion_status"))
+        spoofed_bad = normalize_document_ingestion_status(
+            {"status_source": "ingestion_status", "ingestion_status": "DONE", "index_state": "INDEXED"}
+        )
+        self.assertEqual((spoofed_bad.ingestion_status, spoofed_bad.index_state, spoofed_bad.status_source), ("UNKNOWN", "LAGGING", "ingestion_status"))
+        self.assertEqual(normalize_ingestion_status_value(None).index_state, "LAGGING")
 
 
 if __name__ == "__main__":

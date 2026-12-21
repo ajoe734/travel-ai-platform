@@ -5,10 +5,12 @@
 """
 from .ingestion import (
     CAPABILITY_KNOWLEDGE_SYNC,
+    RAGFLOW_V1_1_0_INGESTION_STATUSES,
     SUPPORTED_ISOLATION_MODES,
     SUPPORTED_PARSER_IDS,
     DeletePropagationReceipt,
     DocumentPayload,
+    NormalizedIngestionStatus,
     RagflowIngestionConnector,
     RagflowIngestionError,
     SyncHttpRequest,
@@ -21,6 +23,8 @@ from .ingestion import (
     UrllibSyncTransport,
     build_remote_document_name,
     default_sync_capability,
+    normalize_document_ingestion_status,
+    normalize_ingestion_status_value,
     validate_external_web_url,
 )
 from .pin import (
@@ -90,6 +94,7 @@ __all__ = [
     "RAGFLOW_ENGINE_RELEASE",
     "RAGFLOW_IMAGE_DIGEST",
     "RAGFLOW_RETRIEVAL_PATH",
+    "RAGFLOW_V1_1_0_INGESTION_STATUSES",
     "RAGFLOW_V1_1_0_PIN",
     "RETRIEVABLE_SOURCE_CONTEXT_PURPOSES",
     "SUPPORTED_ACTOR_ROLES",
@@ -109,6 +114,7 @@ __all__ = [
     "ImagePin",
     "IndexedDocumentVersion",
     "LiveSourceBoundaryError",
+    "NormalizedIngestionStatus",
     "RagflowConfig",
     "RagflowError",
     "RagflowHttpRequest",
@@ -140,6 +146,8 @@ __all__ = [
     "build_remote_document_name",
     "default_read_capability",
     "default_sync_capability",
+    "normalize_document_ingestion_status",
+    "normalize_ingestion_status_value",
     "normalize_ragflow_base_url",
     "parse_env_file",
     "render_dedicated_tenant_compose_config",

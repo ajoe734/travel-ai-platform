@@ -45,6 +45,8 @@ from connectors.ragflow import (
     CAPABILITY_KNOWLEDGE_SEARCH,
     DocumentPayload,
     IndexedDocumentVersion,
+    NormalizedIngestionStatus,
+    RAGFLOW_V1_1_0_INGESTION_STATUSES,
     RAGFLOW_V1_1_0_PIN,
     RagflowConfig,
     RagflowHttpRequest,
@@ -67,6 +69,8 @@ from connectors.ragflow import (
     UrllibRagflowTransport,
     build_remote_document_name,
     default_read_capability,
+    normalize_document_ingestion_status,
+    normalize_ingestion_status_value,
     normalize_ragflow_base_url,
     validate_external_web_url,
 )
@@ -251,6 +255,29 @@ class ReconcileIndexIoOutcome:
     verified: dict[str, Any]
     provenance_mismatch: bool = False
     remote_run: str = ""
+    remote_ingestion_status: str = ""
+
+
+def _read_normalized_ingestion_status(doc: Mapping[str, Any]) -> NormalizedIngestionStatus:
+    """讀取 connector 正規化結果並複核 ``index_state``；若尚未正規化則直接委派 connector。"""
+    source = doc.get("status_source")
+    canonical = doc.get("ingestion_status")
+    if (
+        source in ("ingestion_status", "run", "missing")
+        and isinstance(canonical, str)
+        and (canonical in RAGFLOW_V1_1_0_INGESTION_STATUSES or canonical == "UNKNOWN")
+    ):
+        checked = normalize_ingestion_status_value(canonical, allow_legacy_aliases=False)
+        raw_status = doc.get("raw_ingestion_status")
+        if not isinstance(raw_status, str):
+            raw_status = "" if canonical == "UNKNOWN" else canonical
+        return NormalizedIngestionStatus(
+            ingestion_status=checked.ingestion_status,
+            index_state=checked.index_state,
+            raw_status=raw_status,
+            status_source=source,
+        )
+    return normalize_document_ingestion_status(doc)
 
 
 def _require_non_empty(value: Any, field: str) -> str:
@@ -1665,8 +1692,8 @@ def execute_source_document_sync_io(
                 metadata_synced=plan.metadata_synced,
                 parse_state="UNKNOWN",
             )
-        run_raw = str(status_res.data.get("run", "")).upper()
-        if run_raw in ("RUNNING", "1"):
+        canonical_status = _read_normalized_ingestion_status(status_res.data).ingestion_status
+        if canonical_status in ("CREATED", "SCHEDULED", "RUNNING"):
             return SyncIoOutcome(
                 status="SUCCEEDED",
                 reason="PARSE_ALREADY_RUNNING",
@@ -1677,7 +1704,7 @@ def execute_source_document_sync_io(
                 metadata_synced=plan.metadata_synced,
                 parse_state="SCHEDULED",
             )
-        if run_raw in ("DONE", "3"):
+        if canonical_status == "COMPLETED":
             return SyncIoOutcome(
                 status="SUCCEEDED",
                 reason="PARSE_ALREADY_DONE",
@@ -1688,7 +1715,7 @@ def execute_source_document_sync_io(
                 metadata_synced=plan.metadata_synced,
                 parse_state="DONE",
             )
-        if run_raw in ("FAIL", "4"):
+        if canonical_status == "FAILED":
             return SyncIoOutcome(
                 status="FAILED",
                 reason="REMOTE_PARSE_FAILED",
@@ -1699,7 +1726,7 @@ def execute_source_document_sync_io(
                 metadata_synced=plan.metadata_synced,
                 parse_state="FAILED",
             )
-        if run_raw in ("CANCEL", "2"):
+        if canonical_status == "STOPPED":
             return SyncIoOutcome(
                 status="FAILED",
                 reason="REMOTE_PARSE_CANCELLED",
@@ -1709,6 +1736,17 @@ def execute_source_document_sync_io(
                 ragflow_document_id=plan.ragflow_document_id,
                 metadata_synced=plan.metadata_synced,
                 parse_state="FAILED",
+            )
+        if canonical_status == "STOPPING":
+            return SyncIoOutcome(
+                status="UNKNOWN",
+                reason="PARSE_STOPPING",
+                retryable=True,
+                upload_state="UPLOADED",
+                index_state="LAGGING",
+                ragflow_document_id=plan.ragflow_document_id,
+                metadata_synced=plan.metadata_synced,
+                parse_state="UNKNOWN",
             )
         return SyncIoOutcome(
             status="UNKNOWN",
@@ -1723,6 +1761,8 @@ def execute_source_document_sync_io(
 
     ragflow_doc_id: str | None = None
     remote_parse_state = plan.parse_state
+    remote_parse_unconfirmed_reason: str | None = None
+    remote_failed_index_state = "LAGGING"
     if plan.action == "FINALIZE_UPLOADED":
         ragflow_doc_id = plan.ragflow_document_id
     elif plan.action == "RECONCILE_UPLOAD":
@@ -1778,11 +1818,23 @@ def execute_source_document_sync_io(
         ragflow_doc_id = matches[0]
         matched_doc = next((item for item in docs if str(item.get("id", "")).strip() == ragflow_doc_id), None)
         if isinstance(matched_doc, Mapping):
-            run_raw = str(matched_doc.get("run", "")).upper()
-            if run_raw in ("RUNNING", "1"):
+            norm_status = _read_normalized_ingestion_status(matched_doc)
+            if norm_status.ingestion_status in ("CREATED", "SCHEDULED", "RUNNING"):
                 remote_parse_state = "SCHEDULED"
-            elif run_raw in ("DONE", "3"):
+            elif norm_status.ingestion_status == "COMPLETED":
                 remote_parse_state = "DONE"
+            elif norm_status.ingestion_status == "FAILED":
+                remote_parse_state = "FAILED"
+                remote_failed_index_state = "FAILED"
+            elif norm_status.ingestion_status == "STOPPED":
+                remote_parse_state = "FAILED"
+                remote_failed_index_state = "LAGGING"
+            elif norm_status.ingestion_status == "STOPPING":
+                remote_parse_state = "UNKNOWN"
+                remote_parse_unconfirmed_reason = "PARSE_STOPPING"
+            elif norm_status.ingestion_status == "UNKNOWN" and norm_status.status_source != "missing":
+                remote_parse_state = "UNKNOWN"
+                remote_parse_unconfirmed_reason = "PARSE_STATUS_UNCONFIRMED"
     elif plan.action == "UPLOAD":
         upload_res = ingestion_connector.upload_document(
             plan.dataset_id,
@@ -1879,13 +1931,24 @@ def execute_source_document_sync_io(
             metadata_synced=True,
             parse_state=remote_parse_state,
         )
+    if remote_parse_state == "UNKNOWN":
+        return SyncIoOutcome(
+            status="UNKNOWN",
+            reason=remote_parse_unconfirmed_reason or "PARSE_STATUS_UNCONFIRMED",
+            retryable=True,
+            upload_state="UPLOADED",
+            index_state="LAGGING",
+            ragflow_document_id=ragflow_doc_id,
+            metadata_synced=True,
+            parse_state="UNKNOWN",
+        )
     if not plan.trigger_parse or defer_parse:
         return SyncIoOutcome(
             status="SUCCEEDED",
             reason="UPLOADED_PARSE_NOT_REQUESTED",
             retryable=False,
             upload_state="UPLOADED",
-            index_state="LAGGING",
+            index_state=remote_failed_index_state if remote_parse_state == "FAILED" else "LAGGING",
             ragflow_document_id=ragflow_doc_id,
             metadata_synced=True,
             parse_state=remote_parse_state,
@@ -2161,6 +2224,9 @@ def commit_source_document_sync_result(
                     else (cur_parse_state if outcome.parse_state == "NOT_REQUESTED" else outcome.parse_state)
                 )
 
+        if new_parse_state == "UNKNOWN" and new_parse_attempt < 1:
+            new_parse_attempt = 1
+
         if (
             prepare_parse_dispatch
             and new_status == "SUCCEEDED"
@@ -2210,11 +2276,13 @@ def commit_source_document_sync_result(
     elif outcome.upload_state == "UPLOADED" and outcome.ragflow_document_id:
         new_parse_state = outcome.parse_state
         new_metadata_synced = bool(outcome.metadata_synced)
+        if new_parse_state == "UNKNOWN" and new_parse_attempt < 1:
+            new_parse_attempt = 1
         if (
             prepare_parse_dispatch
             and new_status == "SUCCEEDED"
             and new_metadata_synced
-            and new_parse_state == "NOT_REQUESTED"
+            and new_parse_state in ("NOT_REQUESTED", "FAILED")
         ):
             new_parse_state = "DISPATCHING"
             new_parse_attempt = cur_parse_attempt + 1
@@ -2860,8 +2928,10 @@ def execute_document_index_reconcile_io(
             provenance_mismatch=True,
         )
 
-    remote_run = str(status_res.data.get("run", "")).upper()
-    remote_state = str(status_res.data.get("index_state", "LAGGING"))
+    norm_status = _read_normalized_ingestion_status(status_res.data)
+    remote_ingestion_status = norm_status.ingestion_status
+    remote_run = remote_ingestion_status if remote_ingestion_status != "UNKNOWN" else ""
+    remote_state = norm_status.index_state
     if remote_state == "INDEXED":
         drift_reason, drift_fields, verified = _verify_remote_indexed_evidence(
             status_res.data,
@@ -2895,6 +2965,7 @@ def execute_document_index_reconcile_io(
                 drift_fields=tuple(drift_fields),
                 verified={},
                 remote_run=remote_run,
+                remote_ingestion_status=remote_ingestion_status,
             )
         return ReconcileIndexIoOutcome(
             status="SUCCEEDED",
@@ -2904,6 +2975,7 @@ def execute_document_index_reconcile_io(
             drift_fields=(),
             verified=verified,
             remote_run=remote_run,
+            remote_ingestion_status=remote_ingestion_status,
         )
 
     if remote_state not in ("PENDING", "LAGGING", "FAILED"):
@@ -2916,6 +2988,7 @@ def execute_document_index_reconcile_io(
         drift_fields=(),
         verified={},
         remote_run=remote_run,
+        remote_ingestion_status=remote_ingestion_status,
     )
 
 
@@ -3081,6 +3154,7 @@ def commit_document_index_reconcile_result(
             ignored_outcome_reason=outcome.reason,
             ignored_index_state=outcome.new_index_state,
             ignored_remote_run=outcome.remote_run,
+            ignored_remote_ingestion_status=outcome.remote_ingestion_status,
         )
         return {
             "status": resolved_status,
@@ -3167,12 +3241,16 @@ def commit_document_index_reconcile_result(
             new_state=outcome.new_index_state,
             bump_reconcile_version=True,
         )
+        norm_remote = normalize_ingestion_status_value(
+            outcome.remote_ingestion_status or outcome.remote_run,
+            allow_legacy_aliases=True,
+        )
         derived_parse_state: str | None = None
-        if outcome.remote_run in ("FAIL", "4", "CANCEL", "2"):
+        if norm_remote.ingestion_status in ("FAILED", "STOPPED"):
             derived_parse_state = "FAILED"
-        elif outcome.remote_run in ("RUNNING", "1"):
+        elif norm_remote.ingestion_status in ("CREATED", "SCHEDULED", "RUNNING"):
             derived_parse_state = "SCHEDULED"
-        elif outcome.remote_run in ("DONE", "3"):
+        elif norm_remote.ingestion_status == "COMPLETED":
             derived_parse_state = "DONE"
         if derived_parse_state is not None:
             final_parse_state = derived_parse_state

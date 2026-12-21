@@ -61,19 +61,103 @@ SUPPORTED_PARSER_IDS = frozenset(
         "email",
     }
 )
-_RUN_STATE_MAP = {
-    "DONE": "INDEXED",
-    "UNSTART": "PENDING",
-    "RUNNING": "PENDING",
-    "CANCEL": "LAGGING",
-    "FAIL": "FAILED",
-    "0": "PENDING",
-    "1": "PENDING",
-    "2": "LAGGING",
-    "3": "INDEXED",
+RAGFLOW_V1_1_0_INGESTION_STATUSES = frozenset(
+    {
+        "UNSTART",
+        "CREATED",
+        "SCHEDULED",
+        "RUNNING",
+        "STOPPING",
+        "STOPPED",
+        "COMPLETED",
+        "FAILED",
+    }
+)
+_LEGACY_RUN_TO_INGESTION_STATUS: dict[str, str] = {
+    **{status: status for status in RAGFLOW_V1_1_0_INGESTION_STATUSES},
+    "DONE": "COMPLETED",
+    "0": "UNSTART",
+    "1": "RUNNING",
+    "2": "STOPPED",
+    "3": "COMPLETED",
     "4": "FAILED",
+    "CANCEL": "STOPPED",
+    "FAIL": "FAILED",
+}
+_INGESTION_STATUS_TO_INDEX_STATE: dict[str, str] = {
+    "COMPLETED": "INDEXED",
+    "UNSTART": "PENDING",
+    "CREATED": "PENDING",
+    "SCHEDULED": "PENDING",
+    "RUNNING": "PENDING",
+    "STOPPING": "LAGGING",
+    "STOPPED": "LAGGING",
+    "FAILED": "FAILED",
 }
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+@dataclass(frozen=True)
+class NormalizedIngestionStatus:
+    """RAGFlow v1.1.0 ``docs[].ingestion_status`` 與舊版 ``run`` 正規化結果。"""
+
+    ingestion_status: str  # RAGFLOW_V1_1_0_INGESTION_STATUSES | "UNKNOWN"
+    index_state: str  # "INDEXED" | "PENDING" | "LAGGING" | "FAILED"
+    raw_status: str
+    status_source: str  # "ingestion_status" | "run" | "missing"
+
+
+def normalize_ingestion_status_value(
+    value: Any,
+    *,
+    allow_legacy_aliases: bool = True,
+) -> NormalizedIngestionStatus:
+    """正規化單一狀態值；未知、空值或非預期型別一律對應 ``UNKNOWN``／``LAGGING``。"""
+    if value is None:
+        return NormalizedIngestionStatus("UNKNOWN", "LAGGING", "", "missing")
+    source = "run" if allow_legacy_aliases else "ingestion_status"
+    if allow_legacy_aliases:
+        if type(value) is int:
+            token = str(value)
+        elif isinstance(value, str):
+            token = value.strip().upper()
+            if not token:
+                return NormalizedIngestionStatus("UNKNOWN", "LAGGING", "", "missing")
+        else:
+            return NormalizedIngestionStatus("UNKNOWN", "LAGGING", "", source)
+        canonical = _LEGACY_RUN_TO_INGESTION_STATUS.get(token)
+        if canonical is None:
+            return NormalizedIngestionStatus("UNKNOWN", "LAGGING", token, source)
+        return NormalizedIngestionStatus(
+            canonical, _INGESTION_STATUS_TO_INDEX_STATE[canonical], token, source
+        )
+    if not isinstance(value, str):
+        return NormalizedIngestionStatus("UNKNOWN", "LAGGING", "", source)
+    token = value.strip().upper()
+    if token not in RAGFLOW_V1_1_0_INGESTION_STATUSES:
+        return NormalizedIngestionStatus("UNKNOWN", "LAGGING", token, source)
+    return NormalizedIngestionStatus(
+        token, _INGESTION_STATUS_TO_INDEX_STATE[token], token, source
+    )
+
+
+def normalize_document_ingestion_status(doc: Mapping[str, Any]) -> NormalizedIngestionStatus:
+    """依 v1.1.0 權威順序正規化文件狀態：``ingestion_status`` 優先於舊版 ``run``。
+
+    一旦 ``ingestion_status`` 鍵存在且非 ``None``（即使為空字串、未知值或錯誤型別），
+    絕不回退至 ``run``，防止過期或衝突的 ``run="DONE"`` 誤判完成。
+    亦不採信原始回傳中的任何 ``status_source`` 欄位。
+    """
+    if "ingestion_status" in doc and doc.get("ingestion_status") is not None:
+        return normalize_ingestion_status_value(
+            doc.get("ingestion_status"), allow_legacy_aliases=False
+        )
+    if "run" in doc and doc.get("run") is not None:
+        norm = normalize_ingestion_status_value(doc.get("run"), allow_legacy_aliases=True)
+        if norm.status_source == "missing":
+            return NormalizedIngestionStatus("UNKNOWN", "LAGGING", "", "run")
+        return norm
+    return NormalizedIngestionStatus("UNKNOWN", "LAGGING", "", "missing")
 
 
 class RagflowIngestionError(RuntimeError):
@@ -651,7 +735,14 @@ class RagflowIngestionConnector(Connector):
                 return SyncOperationResult(
                     "UNKNOWN", "INVALID_DOCUMENT_ROW", True, http_status=result.http_status
                 )
-            normalized_docs.append(dict(item))
+            norm = normalize_document_ingestion_status(item)
+            row = dict(item)
+            row["ingestion_status"] = norm.ingestion_status
+            row["raw_ingestion_status"] = norm.raw_status
+            row["status_source"] = norm.status_source
+            row["run"] = norm.ingestion_status if norm.ingestion_status != "UNKNOWN" else ""
+            row["index_state"] = norm.index_state
+            normalized_docs.append(row)
         return SyncOperationResult(
             "SUCCEEDED",
             "OK",
@@ -681,8 +772,8 @@ class RagflowIngestionConnector(Connector):
         doc = docs[0]
         if not isinstance(doc, Mapping):
             return SyncOperationResult("UNKNOWN", "INVALID_DOCUMENT_ROW", True, http_status=result.http_status)
-        run_raw = str(doc.get("run", "")).upper()
-        mapped_state = _RUN_STATE_MAP.get(run_raw, "LAGGING")
+        norm = normalize_document_ingestion_status(doc)
+        canonical_run = norm.ingestion_status if norm.ingestion_status != "UNKNOWN" else ""
         raw_doc_id = doc.get("id")
         raw_ds = doc.get("dataset_id") if doc.get("dataset_id") is not None else doc.get("kb_id")
         enabled_val = doc.get("status") if "status" in doc else doc.get("enabled")
@@ -696,8 +787,11 @@ class RagflowIngestionConnector(Connector):
                 "document_id": str(raw_doc_id) if raw_doc_id is not None else "",
                 "dataset_id": str(raw_ds) if raw_ds is not None else "",
                 "document_name": str(doc.get("name", "")),
-                "run": run_raw,
-                "index_state": mapped_state,
+                "ingestion_status": norm.ingestion_status,
+                "raw_ingestion_status": norm.raw_status,
+                "status_source": norm.status_source,
+                "run": canonical_run,
+                "index_state": norm.index_state,
                 "enabled": enabled_val,
                 "chunk_count": doc.get("chunk_count", 0),
                 "size": doc.get("size"),
@@ -791,6 +885,8 @@ __all__ = [
     "CAPABILITY_KNOWLEDGE_SYNC",
     "DeletePropagationReceipt",
     "DocumentPayload",
+    "NormalizedIngestionStatus",
+    "RAGFLOW_V1_1_0_INGESTION_STATUSES",
     "RagflowIngestionConnector",
     "RagflowIngestionError",
     "SUPPORTED_ISOLATION_MODES",
@@ -805,6 +901,8 @@ __all__ = [
     "UrllibSyncTransport",
     "build_remote_document_name",
     "default_sync_capability",
+    "normalize_document_ingestion_status",
+    "normalize_ingestion_status_value",
     "normalize_ragflow_base_url",
     "validate_external_web_url",
 ]
