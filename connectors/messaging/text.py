@@ -521,6 +521,24 @@ class ReadReceiptEvidence:
 
 
 @dataclass(frozen=True)
+class ReadReceiptReplay:
+    """已讀回執的不可變重播鍵。
+
+    ``ReadReceiptEvidence`` 是供呼叫端顯示的結果，不能單獨當成冪等判定。
+    此快照保留映射時已計算的完整 payload 雜湊，以及該回執實際綁定的 session、
+    回覆事件與投遞次數；持久化 inbox 可用 ``source_key`` 作索引並保存此值。
+    """
+
+    source_key: tuple[str, str, str, str, str]
+    payload_hash: str
+    session_id: str
+    response_event_id: str
+    attempt: int
+    external_ref: str
+    read_evidence: ReadReceiptEvidence
+
+
+@dataclass(frozen=True)
 class InboundCapture:
     """相容 ``services/conversations/inbound.py::receive_inbound_message`` 的不可變封包。"""
 
@@ -550,6 +568,7 @@ class MappedDeliveryReceipt:
     next_action: str
     source_key: tuple[str, str, str, str, str]
     payload_hash: str
+    read_replay: ReadReceiptReplay | None = None
 
 
 class TextChannelAdapter(Connector):
@@ -933,6 +952,15 @@ class TextChannelAdapter(Connector):
                 external_ref=envelope.external_ref,
                 evidence_ref=_tenant_ref(self._tenant_id, envelope.read_evidence_ref_id),  # type: ignore[arg-type]
             )
+            replay = ReadReceiptReplay(
+                source_key=source_key,
+                payload_hash=payload_hash,
+                session_id=session_id,
+                response_event_id=envelope.response_event_id,
+                attempt=envelope.attempt,
+                external_ref=envelope.external_ref,
+                read_evidence=read_evidence,
+            )
             return MappedDeliveryReceipt(
                 event=None,
                 delivery_status=None,
@@ -941,6 +969,7 @@ class TextChannelAdapter(Connector):
                 next_action="NONE",
                 source_key=source_key,
                 payload_hash=payload_hash,
+                read_replay=replay,
             )
 
         if envelope.receipt_kind == "DELIVERED":

@@ -376,10 +376,11 @@ def test_web_read_receipt_requires_delivered_match_and_callable_capability():
         event_id=uid(417),
         correlation_id=CORRELATION_ID,
         actor_id=ACTOR_CHANNEL,
-        known_read_receipts={source_key: read_res.read_evidence},
+        known_read_receipts={source_key: read_res.read_replay},
     )
     assert read_dup.outcome == "DUPLICATE"
     assert read_dup.read_evidence == read_res.read_evidence
+    assert read_dup.read_replay == read_res.read_replay
 
     with pytest.raises(ReplayConflictError):
         apply_text_delivery_receipt(
@@ -397,7 +398,7 @@ def test_web_read_receipt_requires_delivered_match_and_callable_capability():
             event_id=uid(418),
             correlation_id=CORRELATION_ID,
             actor_id=ACTOR_CHANNEL,
-            known_read_receipts={source_key: read_res.read_evidence},
+            known_read_receipts={source_key: read_res.read_replay},
         )
 
 

@@ -24,6 +24,7 @@ from connectors.messaging.text import (
     EnvelopeValidationError,
     InboundCapture,
     ReadReceiptEvidence,
+    ReadReceiptReplay,
     ReplayConflictError,
     ScopeMismatchError,
     TextChannelAdapter,
@@ -152,6 +153,7 @@ class TextDeliveryResult:
     next_action: str
     delivery_confirmed: bool
     work_notification_verified: bool = False
+    read_replay: ReadReceiptReplay | None = None
 
 
 def _index_by_ref(rows: list[dict[str, Any]], field: str) -> dict[str, dict[str, Any]]:
@@ -829,7 +831,7 @@ def apply_text_delivery_receipt(
     actor_id: str,
     actor_kind: str = "CHANNEL_PRINCIPAL",
     channel_sequence: int | None = None,
-    known_read_receipts: Mapping[tuple[str, str, str, str, str], ReadReceiptEvidence] | None = None,
+    known_read_receipts: Mapping[tuple[str, str, str, str, str], ReadReceiptReplay] | None = None,
 ) -> TextDeliveryResult:
     """套用已驗證投遞／已讀回執至共用主線。
 
@@ -873,29 +875,9 @@ def apply_text_delivery_receipt(
     )
 
     if envelope.receipt_kind == "READ":
-        if known_read_receipts is not None and mapped.source_key in known_read_receipts:
-            existing_read = known_read_receipts[mapped.source_key]
-            if existing_read == mapped.read_evidence:
-                current_status, _ = _attempt_state(
-                    prior_projection, envelope.response_event_id, session_id, envelope.attempt
-                )
-                return TextDeliveryResult(
-                    outcome="DUPLICATE",
-                    thread=deepcopy(thread),
-                    event=None,
-                    delivery_status=current_status or "UNKNOWN",
-                    read_evidence=existing_read,
-                    reconciliation_required=(current_status != "DELIVERED"),
-                    can_auto_resend=False,
-                    next_action=_NEXT_ACTION_BY_STATUS.get(current_status or "UNKNOWN", "RECONCILE"),
-                    delivery_confirmed=(current_status == "DELIVERED"),
-                    work_notification_verified=False,
-                )
-            raise ReplayConflictError(
-                "same read receipt source_event_id replayed with different evidence",
-                source_event_id=envelope.source_event_id,
-            )
-
+        # ``map_delivery_receipt`` has just rechecked current read capability.  Check the
+        # present thread too before treating a source-key replay as harmless: an old READ
+        # receipt must not confirm a later attempt, reply, session, or revoked account.
         current_status, current_external_ref = _attempt_state(
             prior_projection, envelope.response_event_id, session_id, envelope.attempt
         )
@@ -903,6 +885,28 @@ def apply_text_delivery_receipt(
             raise EnvelopeValidationError(
                 "read receipt requires a matching DELIVERED attempt with the same external_ref"
             )
+        assert mapped.read_replay is not None
+        if known_read_receipts is not None and mapped.source_key in known_read_receipts:
+            existing_read = known_read_receipts[mapped.source_key]
+            if existing_read == mapped.read_replay:
+                return TextDeliveryResult(
+                    outcome="DUPLICATE",
+                    thread=deepcopy(thread),
+                    event=None,
+                    delivery_status=current_status or "UNKNOWN",
+                    read_evidence=existing_read.read_evidence,
+                    reconciliation_required=False,
+                    can_auto_resend=False,
+                    next_action="NONE",
+                    delivery_confirmed=True,
+                    work_notification_verified=False,
+                    read_replay=existing_read,
+                )
+            raise ReplayConflictError(
+                "same read receipt source_event_id replayed with different evidence",
+                source_event_id=envelope.source_event_id,
+            )
+
         return TextDeliveryResult(
             outcome="APPLIED",
             thread=deepcopy(thread),
@@ -914,6 +918,7 @@ def apply_text_delivery_receipt(
             next_action="NONE",
             delivery_confirmed=True,
             work_notification_verified=False,
+            read_replay=mapped.read_replay,
         )
 
     assert mapped.event is not None and mapped.delivery_status is not None
