@@ -266,8 +266,11 @@ def parse_evidence_json(raw):
     def reject_constant(_token):
         raise ValueError("invalid_json_constant")
 
-    document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
-                          parse_constant=reject_constant)
+    try:
+        document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                              parse_constant=reject_constant)
+    except RecursionError:
+        raise ValueError("invalid_json_depth") from None
     # 原始 UTF-8 合法仍可能含跳脫的孤立代理碼。解析後合法代理對已合為單一字元。
     # 指數溢位的數字字面量（如 1e999）屬合法 JSON 數字語法，不會呼叫
     # parse_constant，需在解析後統一檢查非有限浮點值，與顯式常數同一分類。
