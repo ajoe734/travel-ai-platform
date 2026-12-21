@@ -1,0 +1,173 @@
+"""DEV-FIX-23F68CDBDF10D8DE：GatewayStore.transfer_id 唯讀解析遠端 Gateway
+transfer_id 時的完整歸屬核對。
+
+原卡 FV1-ACCEPT-CROSS 保留原交付與外部驗收；本檔案只做可獨立驗證的回歸，
+不發起轉接、不重送、不操作真實供應商，也不臆測 UNKNOWN 為成功。
+
+舊版 GatewayStore.transfer_id 只取 outbox_event.payload->>'local'，未核對
+tenant、Thread、Case、session、事件類型、版本或關聯識別，也未核對該 local
+是否真的屬於同一筆轉接。本檔案以隔離 PG 合成資料重現：遠端識別與事件內容
+不一致，或 payload.local 指向其他租戶／其他 session 的轉接時，舊查詢仍會
+取出該 local 值。修正版改為重用 services.conversations.transfer_evidence.
+read_transfer_attempt_evidence 做完整驗證，缺失或矛盾一律拒絕。
+"""
+from dataclasses import replace
+from uuid import UUID, uuid4, uuid5
+
+import psycopg
+import pytest
+
+from connectors.voice_gateway.types import TransferState
+from db.repository import case_repository, outbox_inbox_repository
+from services.conversations.transfer_evidence import read_transfer_attempt_evidence
+from tests.db.full_v1_acceptance.test_gateway_handback_atomicity import _bridge_to_human_active
+from tests.db.full_v1_schema.test_thread import ref, room
+from tests.db.full_v1_voice.test_travel_gateway_pg import call
+
+OCCURRED_AT = "2026-12-21T00:00:00Z"
+
+
+def uid():
+    return str(uuid4())
+
+
+def _forge_transfer_requested(conn, *, tenant_id, session_id, thread_id,
+                              event_key_transfer_id, payload_transfer_id, local):
+    """以 link_transfer 相同形狀插入一筆 VoiceGatewayTransfer 事件，但內容可由
+    呼叫端指定，藉此模擬遠端識別碼與事件內容不一致，或 payload.local 指向錯誤
+    轉接的情形——而非走正常 request_transfer/link_transfer 路徑。"""
+    outbox_inbox_repository.append_next_outbox_event(
+        conn, tenant_id=tenant_id, event_id=str(uuid5(UUID(session_id), event_key_transfer_id)),
+        aggregate_type="VoiceGatewayTransfer", aggregate_id=session_id,
+        event_type="VoiceGateway.TransferRequested", schema_version="1.0",
+        payload=dict(local=local, transfer_id=payload_transfer_id),
+        occurred_at=OCCURRED_AT, correlation_id=thread_id)
+
+
+def test_transfer_id_resolves_same_local_attempt_and_status(call):
+    """正常查核：遠端 transfer_id 唯讀解析出同一筆本地轉接及其目前持久化狀態。"""
+    gateway, route = call
+    args = (route.binding.tenant_id, route.binding.provider_ref)
+    transfer = gateway.request_transfer(*args, "desk")
+    gateway.transfer_result(*args, transfer.transfer_id, TransferState.RINGING)
+    with gateway.store.control(route) as (conn, _):
+        local = gateway.store.transfer_id(conn, route, transfer.transfer_id)
+        status, = conn.execute(
+            "SELECT status FROM voice_transfer WHERE tenant_id=%s AND id=%s",
+            (route.binding.tenant_id, local)).fetchone()
+        assert status == "RINGING"
+        evidence = read_transfer_attempt_evidence(
+            conn, tenant_id=route.binding.tenant_id, thread_id=route.binding.thread_id,
+            case_id=route.binding.case_id, session_id=route.session_id, transfer_id=local)
+        assert evidence.transfer_id == local and evidence.status == "RINGING" and evidence.connection is None
+
+
+def test_transfer_id_repeat_lookup_has_no_side_effect(call):
+    """重複查核無副作用：同一遠端識別重複解析不寫入新事件、兩次結果一致。"""
+    gateway, route = call
+    args = (route.binding.tenant_id, route.binding.provider_ref)
+    transfer = gateway.request_transfer(*args, "desk")
+    with gateway.store.control(route) as (conn, _):
+        before, = conn.execute(
+            "SELECT count(*) FROM outbox_event WHERE tenant_id=%s", (route.binding.tenant_id,)).fetchone()
+        first = gateway.store.transfer_id(conn, route, transfer.transfer_id)
+        second = gateway.store.transfer_id(conn, route, transfer.transfer_id)
+        after, = conn.execute(
+            "SELECT count(*) FROM outbox_event WHERE tenant_id=%s", (route.binding.tenant_id,)).fetchone()
+        assert first == second
+        assert before == after
+
+
+def test_transfer_id_rejects_payload_content_mismatch(call):
+    """矛盾證據：事件 id 的雜湊與要求的遠端 transfer_id 相符，但 payload.transfer_id
+    本身與要求不同時必須拒絕；舊查詢只取 payload.local，不會發現這項矛盾。"""
+    gateway, route = call
+    args = (route.binding.tenant_id, route.binding.provider_ref)
+    transfer = gateway.request_transfer(*args, "desk")
+    forged_remote = uid()
+    with gateway.store.transaction(route) as conn:
+        _forge_transfer_requested(
+            conn, tenant_id=route.binding.tenant_id, session_id=route.session_id,
+            thread_id=route.binding.thread_id, event_key_transfer_id=forged_remote,
+            payload_transfer_id=uid(), local=transfer.transfer_id)
+        with pytest.raises(PermissionError, match="unknown transfer"):
+            gateway.store.transfer_id(conn, route, forged_remote)
+
+
+def test_transfer_id_rejects_local_from_a_different_session(call):
+    """錯誤關聯：payload.local 指向同租戶、同 Case，但屬於另一條 Thread／session
+    的轉接時必須拒絕，不得沿用舊查詢對 payload.local 的盲目信任。"""
+    gateway, route = call
+    b = route.binding
+    x = {"store": b.tenant_id}
+    with gateway.store.transaction(route) as conn:
+        other_session, _, _ = room(conn, x, "VOICE", uid(), [b.case_id])
+        other_local = gateway.store.voice.request_transfer(
+            conn, tenant_id=b.tenant_id, session_id=other_session, destination_ref="desk")
+    forged_remote = uid()
+    with gateway.store.transaction(route) as conn:
+        _forge_transfer_requested(
+            conn, tenant_id=b.tenant_id, session_id=route.session_id, thread_id=b.thread_id,
+            event_key_transfer_id=forged_remote, payload_transfer_id=forged_remote, local=other_local)
+        with pytest.raises(PermissionError, match="unverified transfer"):
+            gateway.store.transfer_id(conn, route, forged_remote)
+
+
+def test_transfer_id_rejects_local_from_a_different_tenant(call, tenant_b, admin_database_url):
+    """跨租戶拒絕：payload.local 指向另一租戶真實存在的轉接 id 時必須拒絕。"""
+    gateway, route = call
+    b = route.binding
+    foreign_case, foreign_session, foreign_local = uid(), uid(), uid()
+    with psycopg.connect(admin_database_url) as admin:
+        case_repository.create_case(
+            admin, tenant_id=tenant_b, case_id=foreign_case, case_type="BOOKING", demand_revision=1,
+            current_owner={"actor_kind": "AI_AGENT", "actor_id": uid()}, next_step={"summary": "foreign"})
+        admin.execute(
+            """INSERT INTO voice_session (tenant_id,id,case_id,transport,provider_session_ref,
+               status,recording_policy,recording_status,case_owner_revision)
+               VALUES (%s,%s,%s,'WEBRTC',%s,'ACTIVE','{}','NOT_REQUESTED',1)""",
+            (tenant_b, foreign_session, foreign_case, uid()))
+        admin.execute(
+            """INSERT INTO voice_transfer (tenant_id,id,session_id,destination_ref,status)
+               VALUES (%s,%s,%s,'desk','REQUESTED')""",
+            (tenant_b, foreign_local, foreign_session))
+    forged_remote = uid()
+    with gateway.store.transaction(route) as conn:
+        _forge_transfer_requested(
+            conn, tenant_id=b.tenant_id, session_id=route.session_id, thread_id=b.thread_id,
+            event_key_transfer_id=forged_remote, payload_transfer_id=forged_remote, local=foreign_local)
+        with pytest.raises(PermissionError, match="unverified transfer"):
+            gateway.store.transfer_id(conn, route, forged_remote)
+
+
+def test_new_transfer_after_handback_excludes_prior_connected_evidence(call):
+    """既有轉接與交還回歸：沿用 test_gateway_handback_atomicity 的 handback 情境。
+    同一通話先接通再交還後，在同一 session 發起的新轉接，真正接通前唯讀解析
+    不得帶出前一次轉接留下的接通證據。"""
+    ctx = _bridge_to_human_active(call)
+    gateway, route, b, args = ctx["gateway"], ctx["route"], ctx["b"], ctx["args"]
+
+    def good_reader(name, current, epoch):
+        return ref(ctx["x"], uid())
+
+    gateway.store.resume_reader = good_reader
+    record = gateway.release(*args, ctx["transfer"].transfer_id)
+    route = replace(route, owner_epoch=record.owner_epoch, thread_epoch=5)
+    gateway.resolve = lambda *_: route
+
+    next_transfer = gateway.request_transfer(*args, "desk")
+    assert next_transfer.transfer_id != ctx["transfer"].transfer_id
+    with gateway.store.control(route) as (conn, _):
+        next_local = gateway.store.transfer_id(conn, route, next_transfer.transfer_id)
+        assert next_local != ctx["local"]
+        evidence = read_transfer_attempt_evidence(
+            conn, tenant_id=b.tenant_id, thread_id=b.thread_id, case_id=b.case_id,
+            session_id=route.session_id, transfer_id=next_local)
+        assert evidence.status == "REQUESTED" and evidence.connection is None
+
+    gateway.transfer_result(*args, next_transfer.transfer_id, TransferState.RINGING)
+    with gateway.store.control(route) as (conn, _):
+        evidence = read_transfer_attempt_evidence(
+            conn, tenant_id=b.tenant_id, thread_id=b.thread_id, case_id=b.case_id,
+            session_id=route.session_id, transfer_id=next_local)
+        assert evidence.status == "RINGING" and evidence.connection is None
