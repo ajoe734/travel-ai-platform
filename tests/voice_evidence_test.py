@@ -68,6 +68,20 @@ def bundle(directory, simulated=False):
                 total_currency_scale_ref="twd-connector-v1", source_id="source-a",
                 source_revision="rev-2", source_hash="d" * 64, citation="citation-a")
             line["line_query"] = dict(phone["phone_quote"], quote_event_id=phone["event_id"])
+        if key == "UCV-AT-006":
+            line, phone = data["events"]
+            phone.update(event_id=refs["operation_receipt"], owner_epoch=1)
+            line.update(owner_epoch=2)
+            operation = dict(schema_version="1.1", work_id="work-a", task_id=phone["event_id"],
+                             operation="book", business_key="booking:create:quote-a", request_hash="c" * 64,
+                             proposal_id="proposal-a", proposal_revision=2)
+            data["events"].append(dict(phone, schema_version="1.1", event_type="DISCONNECTED",
+                                       sequence=4, event_id="disconnect", accepted_event_id=phone["event_id"]))
+            phone.update(operation, event_type="TOOL_RECEIPT", sequence=3, status="ACCEPTED")
+            line.update(operation, event_type="receipt.lookup", sequence=6, disconnected_event_id="disconnect",
+                        original_receipt_ref=phone["event_id"], result_receipt_ref="attempt-a",
+                        evidence_ref=refs["provider_receipt"], attempt_kind="RECONCILE",
+                        status="SUCCEEDED", worker_log_ref=refs["worker_log"], booking_calls=1, refund_calls=0)
         if key == "UCV-AT-007":
             phone = dict(data["events"][1], transfer_id="handoff-a")
             data["events"] = [
@@ -219,7 +233,7 @@ def test_conflicting_provenance(tmp_path, field, value):
 @pytest.mark.parametrize(("field", "value", "issue"), [
     ("channel_session_id", "text", "invalid_channel_session_id"),
     ("event_id", "e1", "invalid_event_id"),
-    ("channel", "web", "missing_text_voice"),
+    ("channel", "web", "invalid_reconciliation_channel"),
     ("owner_epoch", True, "invalid_owner_epoch"),
 ])
 def test_channel_event_integrity(tmp_path, field, value, issue):

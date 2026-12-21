@@ -14,6 +14,14 @@ line_query.quote_event_id 指向該電話 event_id，events 陣列可亂序。�
 QUOTE_FIELDS，沿用所在事件的租戶及案件。proposal_id、source_id、citation
 只存去識別代碼。proposal_revision 為正整數，expires_at 為含時區的 RFC3339，
 金額為最小單位十進位整數字串，幣別為三碼大寫，精度與來源版本均須保留。
+UCV-AT-006 使用三筆去識別摘要，依 Thread sequence 判序。event_type 在此標示
+語音 TOOL_RECEIPT、同一通話 DISCONNECTED 快照與文字 receipt.lookup。
+受理與查回均攤平 ToolResult 1.1 的原操作欄位，租戶引用沿用事件 tenant_id。
+受理 event_id 即原 receipt.id、task.id 和 refs.operation_receipt。文字列以
+original_receipt_ref 查回它，另列查核結果 result_receipt_ref 與 evidence_ref。
+worker_log_ref 對 refs.worker_log。booking_calls、refund_calls 為該紀錄中
+本旅程所有鍵的累計實際派送次數，
+不含唯讀 RECONCILE。UNKNOWN 仍待查核，不能作為已查明結果。
 UCV-AT-007 在 events 各放一列 TRANSFER_FIELDS 所列的電話證據，順序不限。
 四列共用轉接 transfer_id、channel_session_id 與接通後的閘道 owner_epoch。
 transfer_result 為供應商及案件鎖內前後快照，provider_result_ref 對 refs.provider_receipt。
@@ -158,6 +166,78 @@ def check_quotes(events):
     return issues
 
 
+OPERATION_FIELDS = {"work_id", "task_id", "operation", "business_key", "request_hash",
+                    "proposal_id", "proposal_revision"}
+RECONCILIATION_FIELDS = {
+    "TOOL_RECEIPT": {*OPERATION_FIELDS, "status"},
+    "DISCONNECTED": {"accepted_event_id"},
+    "receipt.lookup": {*OPERATION_FIELDS, "disconnected_event_id", "original_receipt_ref",
+                       "result_receipt_ref", "evidence_ref", "status", "attempt_kind",
+                       "worker_log_ref", "booking_calls", "refund_calls"},
+}
+
+
+def check_reconciliation(events, refs):
+    issues = ["missing_" + role for role in RECONCILIATION_FIELDS if role not in events]
+    if issues:
+        return issues
+    accepted = events["TOOL_RECEIPT"]
+    disconnected = events["DISCONNECTED"]
+    lookup = events["receipt.lookup"]
+    if (accepted.get("channel") not in MEDIA or lookup.get("channel") in MEDIA
+            or disconnected.get("channel") != accepted.get("channel")):
+        issues.append("invalid_reconciliation_channel")
+    for field in ("channel_session_id", "media_source", "owner_epoch"):
+        if disconnected.get(field) != accepted.get(field):
+            issues.append("disconnect." + field + "_mismatch")
+    sequence = [events[role].get("sequence") for role in RECONCILIATION_FIELDS]
+    if (any(type(n) is not int or n < 1 for n in sequence)
+            or not sequence[0] < sequence[1] < sequence[2]
+            or disconnected.get("accepted_event_id") != accepted.get("event_id")
+            or lookup.get("disconnected_event_id") != disconnected.get("event_id")):
+        issues.append("invalid_reconciliation_chain")
+    for role, event in events.items():
+        if event.get("owner_epoch") == 0:
+            issues.append(role + ".invalid_owner_epoch")
+        if event.get("schema_version") != "1.1":
+            issues.append(role + ".invalid_schema_version")
+    for field in sorted(OPERATION_FIELDS):
+        value = accepted.get(field)
+        if field == "proposal_revision":
+            valid = type(value) is int and value > 0 and type(lookup.get(field)) is int
+        else:
+            valid = shared.present(value)
+        if not valid or lookup.get(field) != value:
+            issues.append("reconciliation.invalid_" + field)
+    key = accepted.get("business_key")
+    digest = accepted.get("request_hash")
+    if shared.present(key) and (len(key) > 200 or not re.fullmatch(r"[a-z][a-z0-9_.-]*:[A-Za-z0-9_.:-]+", key)):
+        issues.append("invalid_business_key")
+    if shared.present(digest) and not re.fullmatch("[0-9a-f]{64}", digest):
+        issues.append("invalid_request_hash")
+
+    # thread_receipts._project 以 task id 查原 ACCEPTED，觀察結果另有收據。
+    original = refs.get("operation_receipt")
+    if (accepted.get("status") != "ACCEPTED" or not shared.present(original)
+            or accepted.get("event_id") != original or accepted.get("task_id") != original
+            or lookup.get("original_receipt_ref") != original):
+        issues.append("invalid_original_receipt")
+    result = lookup.get("result_receipt_ref")
+    if (lookup.get("attempt_kind") != "RECONCILE" or lookup.get("status") != "SUCCEEDED"
+            or not shared.present(result) or result == original
+            or not shared.present(lookup.get("evidence_ref"))
+            or lookup["evidence_ref"] != refs.get("provider_receipt")):
+        issues.append("invalid_reconciliation_result")
+    calls = (lookup.get("booking_calls"), lookup.get("refund_calls"))
+    expected = {"book": (1, 0), "aftercare.refund": (0, 1)}
+    operation = accepted.get("operation")
+    if (not shared.present(lookup.get("worker_log_ref")) or lookup["worker_log_ref"] != refs.get("worker_log")
+            or not shared.present(operation) or any(type(n) is not int for n in calls)
+            or calls != expected.get(operation)):
+        issues.append("invalid_dispatch_counts")
+    return issues
+
+
 TRANSFER_FIELDS = {
     "transfer_result": {"status", "provider_result_ref", "owner_epoch_before",
                         "owner_before_ref", "owner_after_ref", "case_owner_revision"},
@@ -248,6 +328,7 @@ def check_events(key, receipt, simulated):
         if key == "UCV-AT-002":
             issues.extend(check_quotes({}))
         return issues
+    reconciliation_events = {}
     transfer_events = {}
     quote_events = {}
     channels = set()
@@ -278,6 +359,15 @@ def check_events(key, receipt, simulated):
                 if role in quote_events:
                     issues.append("duplicate_" + role)
                 quote_events[role] = event
+        if key == "UCV-AT-006":
+            role = event.get("event_type")
+            if not isinstance(role, str) or role not in RECONCILIATION_FIELDS:
+                issues.append(prefix + "invalid_reconciliation_event")
+            else:
+                allowed_fields.update({"event_type", "schema_version", "sequence", *RECONCILIATION_FIELDS[role]})
+                if role in reconciliation_events:
+                    issues.append("duplicate_" + role)
+                reconciliation_events[role] = event
         if key == "UCV-AT-007":
             role = event.get("event_type")
             if channel != "phone" or not isinstance(role, str) or role not in TRANSFER_FIELDS:
@@ -308,7 +398,10 @@ def check_events(key, receipt, simulated):
     elif key in ("UCV-AT-001", "UCV-AT-003"):
         if not {"line", "phone"} <= channels:
             issues.append("missing_line_phone")
-    elif key in ("UCV-AT-005", "UCV-AT-006", "UCV-AT-010"):
+    elif key == "UCV-AT-006":
+        refs = receipt.get("refs")
+        issues.extend(check_reconciliation(reconciliation_events, refs if isinstance(refs, dict) else {}))
+    elif key in ("UCV-AT-005", "UCV-AT-010"):
         if not channels.intersection(MEDIA) or not channels.difference(MEDIA):
             issues.append("missing_text_voice")
     elif key == "UCV-AT-007":
