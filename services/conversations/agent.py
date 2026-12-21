@@ -1,4 +1,4 @@
-"""FV1-EXECUTION-TOOLS 接回點。各渠道只提供服務端投影與模型，交易由既有訂位 worker 負責。"""
+"""FV1-EXECUTION-TOOLS 接回點。各渠道只提供服務端投影與模型，交易由既有訂位與售後服務負責。"""
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
@@ -9,7 +9,7 @@ from services.authorization.canonical_json import payload_hash
 from services.authorization.identity_link_reader import PostgresIdentityLinkReader
 from services.authorization.temporal import parse_timestamp
 from services.fulfillment import service as fulfillment
-from specs.full_v1.shared.thread_scope import check_agent_output, check_tool_result
+from specs.full_v1.shared.thread_scope import PROPOSAL_TOOL_BY_OPERATION, check_agent_output, check_tool_result
 from specs.full_v1.shared.validation import check_operation_snapshot
 from . import ownership
 from .context import ScopedEvent, ScopedReceipt, build_agent_context
@@ -55,9 +55,9 @@ def _only(items):
     return values[0]
 
 
-def _proposal(view, context):
+def _proposal(view, context, tool):
     return _only(p for p in view.proposals if p["binding"] == view.binding
-                 and p["proposal"] in context["open_proposals"] and p["output"] == {"tool": "booking.propose"})
+                 and p["proposal"] in context["open_proposals"] and p["output"] == {"tool": tool})
 
 
 def _receipt(view, context):
@@ -166,7 +166,7 @@ def _append_receipt(conn, row):
                  content_ref=result["receipt"], content_hash=digest, sequence=sequence,
                  aggregate_version=sequence, channel_sequence=position + 1, occurred_at=now, received_at=now,
                  actor=dict(actor_kind="AI_AGENT", actor_id=b["owner"]["id"]), causation_id=None,
-                 correlation_id=result["task"]["id"], operation="booking.create",
+                 correlation_id=result["task"]["id"], operation="booking.create" if result["operation"] == "book" else result["operation"],
                  **{k: b[k] for k in ("session", "case", "work", "identity_grant", "owner_epoch", "owner_revision")},
                  **{k: result[k] for k in ("task", "business_key", "request_hash", "proposal", "proposal_revision")})
     if threads.append_event(conn, thread_id=thread, account_id=account["id"],
@@ -197,6 +197,8 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
             raise ValueError("read tool unavailable")
         return read_tool(context, output)
 
+    if tool != "receipt.lookup" and tool != "booking.propose":
+        raise PermissionError("unavailable transaction")
     scope = dict(tenant_id=b["tenant_id"], environment=b["environment"])
     # 新提案不能繞過同範圍內仍未決的操作。多筆無法唯一選取時拒絕。
     unresolved = any(r.read_binding == b and r.result["receipt"] in context["receipts"]
@@ -215,8 +217,8 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
             return verify()
         service_type = _Reconcile
     else:
-        proposal, operation = _proposal(view, context), view.operation
-        if not operation or operation["actor"] != operation["ownership"]["owner"]:
+        proposal, operation = _proposal(view, context, tool), view.operation
+        if not operation or PROPOSAL_TOOL_BY_OPERATION.get(operation["operation"]) != tool or operation["actor"] != operation["ownership"]["owner"]:
             raise ValueError("missing booking authority")
 
         def reload_authority(conn, binding):
@@ -225,7 +227,7 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
                 raise ValueError("stale booking context")
             check_operation_snapshot(operation, current.operation, **scope)
             return dict(context=rebuilt, link=fresh.link, ownership=current.operation["ownership"],
-                        proposal=_proposal(current, rebuilt))
+                        proposal=_proposal(current, rebuilt, tool))
 
         def guard(conn, task, verify):
             _match(task, proposal, operation)

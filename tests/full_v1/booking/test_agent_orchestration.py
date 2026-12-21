@@ -308,3 +308,16 @@ def test_tx1_wait_exhausts_dispatch_lease(run):
     execution.claim_new_task_for_dispatch.assert_not_called()
     execution.record_attempt.assert_not_called()
     assert not writes and (connector.create_booking.call_count, connector.lookup_booking.call_count) == (0, 0)
+
+
+@pytest.mark.parametrize("action", ["reschedule", "cancel", "refund"])
+def test_aftercare_never_consumes_booking_authority(run, action):
+    turn, switch, state, writes, connector, execution, _ = run
+    switch(True)
+    connector.create_booking.side_effect = TimeoutError
+    with pytest.raises((ValueError, PermissionError)):
+        turn({"tool": f"aftercare.{action}.propose"})
+    connector.create_booking.assert_not_called()
+    execution.claim_new_task_for_dispatch.assert_not_called()
+    state["read_tool"].assert_not_called()
+    assert not writes
