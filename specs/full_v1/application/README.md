@@ -105,7 +105,7 @@ POST 另需 workbench:write。逐次核對據點、環境與資源授權。禁�
 | GET receipts | 無 | 可見的 TOOL_RECEIPT、DELIVERY 及對應投遞嘗試與補查，不回傳供應商原始內容 |
 | POST inbound | provider、payload、signature，文字可加 timestamp | 受管轉送者保留原 UTF-8 字串。provider 只選伺服器目錄。驗簽後寫入，commit 後 ACK。202 CREATED 或 DUPLICATE，409 CONFLICT 無 ACK |
 | POST turn | session_id | 共用 Agent，回傳草稿狀態、報價摘要、知識結果、交易收據或投遞觀察。伺服器重讀 Work、授權與版本。不得指定工具、批准或交易鍵 |
-| POST claim、release | expected_epoch | 另需 UUID Idempotency-Key。claim 以此查核該次 INBOX 或 PBX 證據。release 僅由本人交還至 AI_RESUME_PENDING，延用既有工作台 return-to-ai 重讀 |
+| POST claim、release | expected_epoch | 另需 UUID Idempotency-Key。claim 以此查核該次 INBOX 或 PBX 證據。release 僅由本人交還至 AI_RESUME_PENDING，沿用既有工作台 return-to-ai 重讀 |
 | POST reply | expected_epoch、causation_id、text | UUID Idempotency-Key 即事件 ID。從來源事件及 PG 收件人決定目標，核對真人租約與聯繫同意。QUEUED 不表示已送達 |
 | POST transfer | session_id | 由有效語音路由及允許的目的地提出轉接。REQUESTED 不代表接通，待 gateway 回寫證據 |
 
