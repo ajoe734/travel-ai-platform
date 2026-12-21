@@ -1,0 +1,154 @@
+{
+  "schema_version": "1.0",
+  "pinned_drts_repo": "https://github.com/ajoe734/drts-fleet-platform",
+  "pinned_drts_sha": "5dc60feff7d3b0c087433b3a985906cf35c091de",
+  "integration_mode": "independent_gateway_api_boundary",
+  "extracted_upstream": false,
+  "production_enabled": false,
+  "drts_license_audit": {
+    "root_license_file_present": false,
+    "package_private": true,
+    "status": "INTERNAL_UNLICENSED_CLEARANCE_REQUIRED",
+    "note": "DRTS repo 根目錄無 LICENSE 檔案，且 packages/contracts 與 apps/voice-media-worker 皆標記 private: true；正式抽取或重用二進位映像前須取得內部跨專案授權書面確認。apps/api/assets/fonts/LICENSE 僅涵蓋字型資源。",
+    "transitive_runtime_dependencies": [
+      {
+        "name": "@aws-sdk/client-s3",
+        "version": "^3.1094.0",
+        "license": "Apache-2.0"
+      },
+      {
+        "name": "zod",
+        "version": "^4.6.6",
+        "license": "MIT"
+      }
+    ],
+    "external_process_dependencies": [
+      {
+        "name": "asterisk",
+        "pinned_version": "22.6.0",
+        "license": "GPL-2.0",
+        "boundary": "獨立 PBX 程序，透過 ARI HTTP/WS 與 ExternalMedia WebSocket 通訊，不靜態連結至 Travel Python 服務"
+      }
+    ]
+  },
+  "transport_matrix": [
+    {
+      "transport": "PBX_ARI_EXTERNAL_MEDIA",
+      "upstream_status": "CODE_PRESENT_LOOPBACK_ONLY",
+      "upstream_evidence": [
+        "apps/voice-media-worker/src/pbx/pbx-gateway.ts",
+        "apps/voice-media-worker/src/pbx/external-media-protocol.ts",
+        "apps/voice-media-worker/src/pbx/stasis-call-controller.ts"
+      ],
+      "codecs": ["ulaw", "alaw"],
+      "ptime_ms": [10, 20, 30],
+      "real_carrier_verified": false,
+      "production_enabled": false
+    },
+    {
+      "transport": "SIP_TRUNK",
+      "upstream_status": "REQUIRES_EXTERNAL_CARRIER_AND_PJSIP",
+      "upstream_evidence": [
+        "apps/voice-media-worker/src/pbx/external-media-protocol.ts",
+        "apps/voice-media-worker/src/pbx/pbx-gateway.ts"
+      ],
+      "codecs": ["ulaw", "alaw"],
+      "ptime_ms": [10, 20, 30],
+      "real_carrier_verified": false,
+      "production_enabled": false
+    },
+    {
+      "transport": "WEBRTC",
+      "upstream_status": "UPSTREAM_GAP",
+      "upstream_evidence": [
+        "apps/voice-media-worker/"
+      ],
+      "note": "在 DRTS 5dc60fef 的 apps/voice-media-worker/ 下無 WebRTC 實作；本契約保留 WEBRTC 欄位與事件定義，正式 runtime 須待上游擴充或獨立評估 LiveKit bridge。",
+      "codecs": ["opus", "pcm16"],
+      "ptime_ms": [],
+      "real_carrier_verified": false,
+      "production_enabled": false
+    }
+  ],
+  "upstream_gaps": [
+    {
+      "id": "UPSTREAM-GAP-01",
+      "title": "工具註冊表與系統提示詞耦合叫車領域 19 個工具",
+      "drts_evidence_paths": [
+        "packages/contracts/src/voice-agent-tools.ts",
+        "apps/voice-media-worker/src/providers/native-voice/shared-gate-bridge.ts"
+      ],
+      "blocking_reason": "VOICE_AGENT_TOOL_REGISTRY 與 VOICE_BASELINE_SYSTEM_INSTRUCTIONS 硬編碼 DRTS 叫車 19 工具與提示詞，無法直接註冊 Travel catalog。",
+      "required_contract_interface": "CatalogManifest / injectable domain ToolDefinition registry 與 per-session system instructions 注入介面。",
+      "owner_boundary": "DRTS upstream extraction owner"
+    },
+    {
+      "id": "UPSTREAM-GAP-02",
+      "title": "VoiceApiClient 綁定 DRTS /callcenter/voice/* 路徑與叫車資料型別",
+      "drts_evidence_paths": [
+        "apps/voice-media-worker/src/server/voice-api-client.ts",
+        "apps/voice-media-worker/src/server/native-provider-recovery.ts"
+      ],
+      "blocking_reason": "worker 直接呼叫 DRTS 固定 REST 路徑並內含 taskPrefix/operationPrefix（op_book/op_chg/op_cancel 等）與 booking/geo/fare 型別。",
+      "required_contract_interface": "可注入的 domain callback endpoint 與中立 ToolExecutionRequest/ToolExecutionResult/CallbackEnvelope 契約。",
+      "owner_boundary": "DRTS upstream extraction owner"
+    },
+    {
+      "id": "UPSTREAM-GAP-03",
+      "title": "呼叫端驗證使用單一全域共用密鑰 header x-drts-internal-key",
+      "drts_evidence_paths": [
+        "apps/voice-media-worker/src/server/internal-auth.ts",
+        "apps/voice-media-worker/src/server/session-authority.ts"
+      ],
+      "blocking_reason": "單一全域密鑰無法區分 Travel 與 DRTS 兩個呼叫端，也未強制綁定 (tenant_id, catalog_id)。",
+      "required_contract_interface": "Per-caller / per-catalog scoped mTLS 或 OIDC/workload token，並在 admission 時綁定 (tenant_id, catalog_id, admission_epoch)。",
+      "owner_boundary": "DRTS upstream extraction owner + Travel security boundary"
+    },
+    {
+      "id": "UPSTREAM-GAP-04",
+      "title": "Session 與工具執行信封缺乏中立 tenant_id / catalog_id / conversation_thread_id 欄位",
+      "drts_evidence_paths": [
+        "packages/contracts/src/voice-agent-tools.ts",
+        "apps/voice-media-worker/src/server/media-worker-server.ts"
+      ],
+      "blocking_reason": "DRTS TrustedExecutionContext 僅含 resourceScopeId，與 Travel 的 tenant_id、catalog_id、conversation_thread_id、case_id 隔離模型無法直接一一對應。",
+      "required_contract_interface": "中立 SessionAdmission 與 TrustedExecutionContext 信封，顯式攜帶 tenant_id、catalog_id、conversation_thread_id、case_id。",
+      "owner_boundary": "DRTS upstream + Travel FV1-VOICE-GATEWAY"
+    },
+    {
+      "id": "UPSTREAM-GAP-05",
+      "title": "DRTS voice-media-worker 缺乏 WebRTC 媒體傳輸實作",
+      "drts_evidence_paths": [
+        "apps/voice-media-worker/src/pbx/",
+        "apps/voice-media-worker/src/providers/native-voice/"
+      ],
+      "blocking_reason": "5dc60fef 僅實作 Asterisk ARI ExternalMedia (ulaw/alaw)；無瀏覽器或 App 端 WebRTC signaling/ICE/Opus 路徑。",
+      "required_contract_interface": "實作 WebRtcTransportPayload 對應之 signaling/peer adapter，或明確選型獨立 LiveKit bridge 並維持同一 MediaEventEnvelope 1.0。",
+      "owner_boundary": "DRTS upstream / VOICE-E2E-TRAVEL-01"
+    },
+    {
+      "id": "UPSTREAM-GAP-06",
+      "title": "Native duplex 實際網路 WebSocket client 與真供應商／電信帳號尚未完成生產驗收",
+      "drts_evidence_paths": [
+        "apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session.ts",
+        "apps/voice-media-worker/src/providers/native-voice/duplex-transport.ts",
+        "apps/voice-media-worker/src/server.ts"
+      ],
+      "blocking_reason": "DRTS 文件與實碼標記 accountCapabilityVerified=false，且既有整通驗證限於 ari_loopback；Travel 端尚未具備真實 provider 與 SIP trunk 帳號。",
+      "required_contract_interface": "注入具 Authorization header 能力的受控 client transport 並完成 VOICE-E2E-TRAVEL-01 真媒體驗收。",
+      "owner_boundary": "VOICE-E2E-TRAVEL-01"
+    },
+    {
+      "id": "UPSTREAM-GAP-07",
+      "title": "DRTS repository 缺乏正式根目錄 LICENSE 與可公開發布之套件封裝",
+      "drts_evidence_paths": [
+        "package.json",
+        "packages/contracts/package.json",
+        "apps/voice-media-worker/package.json"
+      ],
+      "blocking_reason": "所有套件皆為 private: true 且無 root LICENSE；Travel 無法合法宣稱已直接抽取並重用上游 NPM 套件。",
+      "required_contract_interface": "確認跨專案授權範圍，並以獨立版本化 Gateway API 服務映像 Digest 或內部簽核套件方式交付。",
+      "owner_boundary": "Legal / Architecture governance (OSS-02)"
+    }
+  ]
+}

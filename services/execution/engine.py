@@ -544,6 +544,24 @@ def take_over_work(
 ) -> dict[str, Any]:
     """原子接手：同一交易取得 REPLY 與 EXECUTION 控制權、增加 owner_revision，取消未送出任務並保留已送出查核。"""
     r = _repos()
+    leases = r["work"].lock_case_leases(conn, tenant_id, case_id)
+    if leases:
+        from services.conversations.ownership import database_now
+        from specs.full_v1.shared.thread_scope import check_lease
+        from services.conversations.handoff import HandoffEvent, apply_event
+        from services.conversations.durable import read_handoff_state
+
+        lease = leases[0]
+        check_lease(lease, tenant_id=tenant_id, now=database_now(conn))
+        if (len(leases) != 1 or lease["state"] != "HUMAN_ACTIVE"
+                or new_owner.get("actor_kind") != "EMPLOYEE"
+                or lease["owner"]["id"] != new_owner.get("actor_id")
+                or conn.execute("SELECT current_setting('app.actor_id',true)").fetchone()[0] != new_owner["actor_id"]):
+            raise PermissionError("verified claim required")
+        state = read_handoff_state(conn, tenant_id=tenant_id, case_id=case_id, for_update=True)
+        event = HandoffEvent(tenant_id, case_id, lease["handoff_attempt"]["id"], "TAKEOVER", state.version)
+        if apply_event(state, event).outcome != "APPLIED":
+            raise PermissionError("case takeover")
     org_row = conn.execute("SELECT organization_id FROM tenant WHERE id = %s", (tenant_id,)).fetchone()
     if org_row is not None and org_row[0] is not None:
         new_rev = r["full_v1"].take_over(
@@ -575,6 +593,8 @@ def take_over_work(
     event_payload = {
         "owner_revision": new_rev,
         "new_owner": new_owner,
+        **({"thread": lease["thread"], "owner_epoch": lease["owner_epoch"],
+            "handoff_attempt": lease["handoff_attempt"]} if leases else {}),
         "scopes": ["REPLY", "EXECUTION"],
         "reason": reason,
         "at_takeover_snapshot": dict(at_takeover_snapshot or {}),
@@ -617,6 +637,9 @@ def assert_ai_reply_allowed(
 ) -> bool:
     """檢查過期 AI 回合不得於真人接手後送出（SD-W-05）。"""
     r = _repos()
+    if r["work"].lock_case_leases(conn, tenant_id, case_id):
+        # 沒有擬稿 epoch 的舊入口無法授予主線回覆權。
+        return False
     case = r["case"].get_case(conn, tenant_id=tenant_id, case_id=case_id)
     if case is None:
         return False
@@ -654,11 +677,25 @@ def return_work_to_ai(
             case = r["case"].get_case(conn, tenant_id=tenant_id, case_id=case_id)
             if case is None:
                 raise LookupError(f"case {case_id} not found")
+            leases = r["work"].lock_case_leases(conn, tenant_id, case_id)
+            if leases:
+                pending = leases[0]
+                if (len(leases) != 1 or pending["state"] != "AI_RESUME_PENDING"
+                        or pending["owner"]["id"] != actor_id
+                        or case["current_owner"] != {"actor_kind": "EMPLOYEE", "actor_id": actor_id}
+                        or ai_owner.get("actor_kind") != "AI_AGENT"):
+                    raise PermissionError("pending handoff required")
             takeover_rev = case["owner_revision"]
             taken_events = r["work"].list_work_events(
                 conn, tenant_id=tenant_id, work_id=work_id, event_type="work.taken_over"
             )
-            at_takeover = (taken_events[-1]["payload"].get("at_takeover_snapshot") or {}) if taken_events else {}
+            taken = taken_events[-1]["payload"] if taken_events else {}
+            if leases and (taken.get("owner_revision") != takeover_rev
+                           or taken.get("thread") != pending["thread"]
+                           or taken.get("handoff_attempt") != pending["handoff_attempt"]
+                           or taken.get("owner_epoch") != pending["owner_epoch"] - 1):
+                raise PermissionError("work takeover mismatch")
+            at_takeover = taken.get("at_takeover_snapshot") or {}
 
     # 外部讀取必須在資料庫交易外進行。
     human_current = source_reader()
@@ -670,6 +707,9 @@ def return_work_to_ai(
 
     with conn_factory() as conn:
         with _open_tx(conn):
+            r["approval"].lock_authority(conn, tenant_id)
+            if r["work"].lock_case_leases(conn, tenant_id, case_id) != leases:
+                raise r["VersionConflict"]("thread changed during return")
             locked = conn.execute(
                 """
                 SELECT owner_revision
@@ -683,6 +723,26 @@ def return_work_to_ai(
                 raise r["VersionConflict"](
                     f"case {case_id} owner_revision changed during return_to_ai"
                 )
+            resume = {}
+            if leases:
+                from services.conversations.ownership import LeaseEvent, apply_thread_event
+
+                snapshot = r["work"].resume_snapshot(conn, tenant_id, case_id, pending["thread"]["id"])
+                if not human_current:
+                    raise ValueError("source read required")
+                refs = {}
+
+                def record_read(name, thread, epoch):
+                    ref = {"tenant_id": tenant_id, "id": str(uuid.uuid4())}
+                    refs[name] = ref
+                    return ref
+
+                resumed = apply_thread_event(conn, LeaseEvent(
+                    event_id=str(uuid.uuid4()), thread=pending["thread"], kind="RESUME",
+                    actor={"tenant_id": tenant_id, "id": ai_owner["actor_id"]},
+                    attempt=pending["handoff_attempt"], expected_epoch=pending["owner_epoch"]),
+                    resume_reader=record_read)
+                resume = {"owner_epoch": resumed["owner_epoch"], "reads": refs, "snapshot": snapshot}
             updated_case = conn.execute(
                 """
                 UPDATE case_record
@@ -713,6 +773,7 @@ def return_work_to_ai(
 
             payload = {
                 "owner_revision": new_rev,
+                **resume,
                 "ai_owner": ai_owner,
                 "human_current": dict(human_current),
                 "merged": plan.merged,
@@ -740,6 +801,7 @@ def return_work_to_ai(
             )
     return {
         "owner_revision": new_rev,
+        **resume,
         "merged": plan.merged,
         "conflicts": plan.conflicts,
         "reread_required": plan.reread_required,
@@ -1530,6 +1592,10 @@ def validate_dispatch_preconditions(
         )
 
     case_id = str(work["case_id"])
+    try:
+        r["work"].check_work_fence(conn, tenant_id, work_id)
+    except PermissionError:
+        return {"action": "BLOCK", "outcome": "STALE_OWNER", "reasons": ("REPLY_LEASE",), "task": task}
     if lock_rows:
         case_row = conn.execute(
             """

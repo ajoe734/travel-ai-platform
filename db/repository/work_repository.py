@@ -472,3 +472,90 @@ def list_outstanding_obligations(
         "notifications": [row_as_dict(notif_cols, row) for row in notif_rows],
         "supply_items": [row_as_dict(supply_cols, row) for row in supply_rows],
     }
+
+
+def lock_case_leases(conn, tenant_id, case_id):
+    """依固定順序鎖主線，再讀最新 epoch。與首次建立租約也必須互斥。"""
+    from services.conversations.ownership import locked_lease
+
+    threads = conn.execute(
+        "SELECT thread_id::text FROM thread_case WHERE tenant_id=%s AND case_id=%s ORDER BY thread_id",
+        (tenant_id, case_id)).fetchall()
+    leases = []
+    for (thread_id,) in threads:
+        lease = locked_lease(conn, thread_id, required=False)
+        if lease:
+            leases.append(lease)
+    return leases
+
+
+def proposal_fence(conn, tenant_id, case_id, binding):
+    """只有已啟用 Thread 租約的案子要求擬稿時保存的版本。禁止在批准時補綁。"""
+    from services.conversations.ownership import check_ai_reply, database_now
+
+    leases = lock_case_leases(conn, tenant_id, case_id)
+    if not leases and binding is None:
+        return
+    if (not isinstance(binding, dict) or set(binding) != {"case", "thread", "owner_epoch", "owner_revision"}
+            or len(leases) != 1):
+        raise PermissionError("missing or ambiguous proposal lease")
+    case = conn.execute(
+        "SELECT current_owner,owner_revision FROM case_record WHERE tenant_id=%s AND id=%s FOR SHARE",
+        (tenant_id, case_id)).fetchone()
+    if (not case or binding.get("case") != dict(tenant_id=tenant_id, id=case_id)
+            or type(binding.get("owner_revision")) is not int or case[1] != binding["owner_revision"]
+            or case[0].get("actor_kind") != "AI_AGENT"):
+        raise PermissionError("proposal owner revision")
+    try:
+        check_ai_reply(leases[0], tenant_id=tenant_id, now=database_now(conn),
+                       thread=binding.get("thread"), owner=dict(tenant_id=tenant_id, id=case[0]["actor_id"]),
+                       expected_epoch=binding.get("owner_epoch"))
+    except ValueError as exc:
+        raise PermissionError("proposal lease") from exc
+
+
+def check_work_fence(conn, tenant_id, work_id):
+    row = conn.execute(
+        """SELECT w.case_id::text, (SELECT payload->'reply_binding' FROM work_event e
+             WHERE e.tenant_id=w.tenant_id AND e.work_id=w.id AND e.event_type='work.accepted'
+             ORDER BY sequence LIMIT 1)
+           FROM work w WHERE w.tenant_id=%s AND w.id=%s""", (tenant_id, work_id)).fetchone()
+    if not row:
+        raise LookupError("work")
+    proposal_fence(conn, tenant_id, *row)
+
+
+def resume_snapshot(conn, tenant_id, case_id, thread_id):
+    """同一 SQL 快照重讀交還資料；事件證據只保存版本、原操作鍵及收據參照。"""
+    return conn.execute(
+        """WITH works AS (SELECT id,revision,status FROM work WHERE tenant_id=%(t)s AND case_id=%(c)s),
+           tasks AS (SELECT id,work_id,business_key,status,revision FROM execution_task
+                     WHERE tenant_id=%(t)s AND work_id IN (SELECT id FROM works))
+           SELECT jsonb_build_object(
+             'updates', (SELECT jsonb_agg(jsonb_build_array(id,sequence,event_type,envelope->>'content_hash')
+                                           ORDER BY sequence) FROM conversation_event
+                         WHERE tenant_id=%(t)s AND thread_id=%(th)s AND (case_id=%(c)s OR case_id IS NULL)),
+             'grants', (SELECT jsonb_agg(jsonb_build_array(g.id,g.revision,g.expires_at,l.revision,l.status)
+                                         ORDER BY g.id) FROM session_grant g
+                 JOIN channel_session s ON (s.tenant_id,s.id)=(g.tenant_id,g.session_id)
+                 JOIN LATERAL (SELECT revision,status FROM identity_link
+                     WHERE tenant_id=g.tenant_id AND id=g.link_id ORDER BY revision DESC LIMIT 1) l ON true
+                 WHERE g.tenant_id=%(t)s AND g.case_id=%(c)s AND s.thread_id=%(th)s),
+             'work', (SELECT jsonb_agg(w ORDER BY id) FROM works w
+                      WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')),
+             'work_events', (SELECT jsonb_object_agg(id,seq) FROM (
+                 SELECT work_id AS id,max(sequence) AS seq FROM work_event
+                 WHERE tenant_id=%(t)s AND work_id IN (SELECT id FROM works) GROUP BY work_id) e),
+             'authorization', (SELECT jsonb_agg(jsonb_build_array(id,expiry) ORDER BY id)
+                 FROM execution_authorization WHERE tenant_id=%(t)s AND work_id IN (SELECT id FROM works)),
+             'revocations', (SELECT jsonb_agg(r.id ORDER BY r.id) FROM approval_revocation r
+                 JOIN approval_record a ON (a.tenant_id,a.id)=(r.tenant_id,r.approval_id)
+                 JOIN decision_request d ON (d.tenant_id,d.id)=(a.tenant_id,a.decision_id)
+                 WHERE r.tenant_id=%(t)s AND d.work_id IN (SELECT id FROM works)),
+             'tasks', (SELECT jsonb_agg(t ORDER BY id) FROM tasks t),
+             'receipts', (SELECT jsonb_agg(jsonb_build_array(a.task_id,a.id,o.sequence,o.outcome,o.evidence_ref)
+                                          ORDER BY a.id,o.sequence)
+                 FROM execution_attempt a JOIN execution_attempt_observation o
+                   ON (o.tenant_id,o.attempt_id)=(a.tenant_id,a.id)
+                 WHERE a.tenant_id=%(t)s AND a.task_id IN (SELECT id FROM tasks)))""",
+        {"t": tenant_id, "c": case_id, "th": thread_id}).fetchone()[0]
