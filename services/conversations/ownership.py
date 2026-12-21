@@ -82,7 +82,6 @@ def transition_lease(current, event: LeaseEvent, *, tenant_id: str, now: str,
     elif kind == "RESUME" and state == "AI_RESUME_PENDING":
         if (not event.actor or not current["handoff_attempt"] or not current["accepted_evidence"]
                 or not current["connected_evidence"] or event.actor == current["owner"]
-                or event.attempt in (event.accepted_evidence, event.connected_evidence)
                 or not (event.updates_read and event.work_read and event.authorization_read)):
             raise ValueError("resume evidence")
         result.update(state="AI_ACTIVE", owner=event.actor, handoff_attempt=None,

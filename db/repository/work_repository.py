@@ -524,3 +524,32 @@ def check_work_fence(conn, tenant_id, work_id):
     if not row:
         raise LookupError("work")
     proposal_fence(conn, tenant_id, *row)
+
+
+def resume_snapshot(conn, tenant_id, case_id, thread_id):
+    """同一 SQL 快照重讀交還資料；事件證據只保存版本、原操作鍵及收據參照。"""
+    return conn.execute(
+        """WITH works AS (SELECT id,revision,status FROM work WHERE tenant_id=%(t)s AND case_id=%(c)s),
+           tasks AS (SELECT id,work_id,business_key,status,revision FROM execution_task
+                     WHERE tenant_id=%(t)s AND work_id IN (SELECT id FROM works))
+           SELECT jsonb_build_object(
+             'updates', (SELECT max(sequence) FROM conversation_event
+                         WHERE tenant_id=%(t)s AND thread_id=%(th)s),
+             'work', (SELECT jsonb_agg(w ORDER BY id) FROM works w
+                      WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')),
+             'work_events', (SELECT jsonb_object_agg(id,seq) FROM (
+                 SELECT work_id AS id,max(sequence) AS seq FROM work_event
+                 WHERE tenant_id=%(t)s AND work_id IN (SELECT id FROM works) GROUP BY work_id) e),
+             'authorization', (SELECT jsonb_agg(jsonb_build_array(id,expiry) ORDER BY id)
+                 FROM execution_authorization WHERE tenant_id=%(t)s AND work_id IN (SELECT id FROM works)),
+             'revocations', (SELECT jsonb_agg(r.id ORDER BY r.id) FROM approval_revocation r
+                 JOIN approval_record a ON (a.tenant_id,a.id)=(r.tenant_id,r.approval_id)
+                 JOIN decision_request d ON (d.tenant_id,d.id)=(a.tenant_id,a.decision_id)
+                 WHERE r.tenant_id=%(t)s AND d.work_id IN (SELECT id FROM works)),
+             'tasks', (SELECT jsonb_agg(t ORDER BY id) FROM tasks t),
+             'receipts', (SELECT jsonb_agg(jsonb_build_array(a.task_id,a.id,o.sequence,o.outcome,o.evidence_ref)
+                                          ORDER BY a.id,o.sequence)
+                 FROM execution_attempt a JOIN execution_attempt_observation o
+                   ON (o.tenant_id,o.attempt_id)=(a.tenant_id,a.id)
+                 WHERE a.tenant_id=%(t)s AND a.task_id IN (SELECT id FROM tasks)))""",
+        {"t": tenant_id, "c": case_id, "th": thread_id}).fetchone()[0]
