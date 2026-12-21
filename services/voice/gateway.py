@@ -206,6 +206,9 @@ class TravelGateway:
         except Exception:
             # The gateway is outside the PG transaction. An uncertain commit
             # cannot authorize capture or retention, even with live voice enabled.
+            # 撤回可能在取得資料庫連線前失敗，仍須停止先前已啟用的保存。
+            if applied is None and decision is RecordingDecision.REVOKED:
+                applied = self.boundary.get_recording_state(**route.gateway())
             if applied is not None and (applied.recording_active or applied.transcript_retention_allowed):
                 self.boundary.apply_recording_consent(
                     **route.gateway(), decision=RecordingDecision.REVOKED,

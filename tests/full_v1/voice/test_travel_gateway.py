@@ -224,3 +224,34 @@ def test_recording_commit_failure_disables_retention_but_keeps_call(native, monk
     assert not state.transcript_retention_allowed
     assert state.live_voice_allowed
     assert gw.ingest(event(route, 1, "input_transcript"))["status"] == "ok"
+
+
+@pytest.mark.parametrize("initial", ["GRANTED", "DECLINED"])
+def test_revocation_stops_capture_even_when_store_unavailable(native, monkeypatch, initial):
+    from connectors.voice_gateway.types import RecordingDecision, RecordingProofKind
+
+    gw, store, route = native
+    args = route.binding.tenant_id, route.binding.provider_ref
+
+    class Voice:
+        def set_recording_status(self, conn, **kwargs):
+            pass
+
+    monkeypatch.setattr(store, "control", lambda _: nullcontext((None, Voice())), raising=False)
+    gw.notice(*args, notice_ref="travel:notice", played_ref="played")
+    active = gw.recording(*args, decision=RecordingDecision(initial), proof=RecordingProofKind.DTMF,
+                          retain_transcript=True)
+    assert active.recording_active == (initial == "GRANTED")
+    assert active.transcript_retention_allowed
+
+    def unavailable(route):
+        raise ConnectionError("store unavailable")
+
+    monkeypatch.setattr(store, "control", unavailable)
+    with pytest.raises(ConnectionError, match="store unavailable"):
+        gw.recording(*args, decision=RecordingDecision.REVOKED, proof=RecordingProofKind.DTMF)
+    state = gw.boundary.get_recording_state(**route.gateway())
+    assert not state.recording_active and state.manifest_ref is None
+    assert not state.transcript_retention_allowed
+    assert state.channel_proof is RecordingProofKind.POLICY_DISABLED
+    assert state.live_voice_allowed
