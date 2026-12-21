@@ -302,8 +302,13 @@ def _normalize_connection_snapshot(entry: ConnectionEvidence, tenant_id: str) ->
     }
 
 
-def _evaluate_audio_access(record: dict[str, Any] | None, viewer: ViewerAccess,
-                           now_dt: datetime) -> dict[str, Any]:
+def _evaluate_audio_access(
+    record: dict[str, Any] | None,
+    viewer: ViewerAccess,
+    now_dt: datetime,
+    *,
+    revoked_consent_ids: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     if record is None:
         return {"playable": False, "audio_ref": None, "access_status": "UNKNOWN"}
     status = record["recording_status"]
@@ -316,10 +321,14 @@ def _evaluate_audio_access(record: dict[str, Any] | None, viewer: ViewerAccess,
         return {"playable": False, "audio_ref": None, "access_status": "EXPIRED"}
     if retention == "METADATA_ONLY":
         return {"playable": False, "audio_ref": None, "access_status": "METADATA_ONLY"}
+    consent_ref = record["recording_consent_ref"]
+    consent_revoked = record["consent_revoked"] or (
+        consent_ref is not None and consent_ref["id"] in revoked_consent_ids
+    )
     if (
         not _recording_policy_permitted(record["recording_policy"])
-        or record["recording_consent_ref"] is None
-        or record["consent_revoked"]
+        or consent_ref is None
+        or consent_revoked
     ):
         return {"playable": False, "audio_ref": None, "access_status": "CONSENT_REQUIRED"}
     if (
@@ -349,6 +358,7 @@ def _resolve_audio_access(
     recording_by_key: Mapping[tuple[str, str | None], dict[str, Any]],
     recordings_by_session: Mapping[str, list[dict[str, Any]]],
     recordings_by_audio_id: Mapping[str, list[dict[str, Any]]],
+    revoked_consent_ids: frozenset[str],
     viewer: ViewerAccess,
     now_dt: datetime,
 ) -> dict[str, Any]:
@@ -362,35 +372,18 @@ def _resolve_audio_access(
     governing: dict[tuple[str, str | None], dict[str, Any]] = {
         (primary["session_id"], primary["event_id"]): primary,
     }
-    rec_sess = recording_by_key.get((session_id, None))
-    if rec_sess is not None:
-        governing[(rec_sess["session_id"], rec_sess["event_id"])] = rec_sess
-
-    consent_anchors = [
-        ref for ref in (
-            primary["recording_consent_ref"],
-            rec_sess["recording_consent_ref"] if rec_sess is not None else None,
-        )
-        if ref is not None
-    ]
-    for rec in recordings_by_session.get(session_id, ()):
-        same_consent_restricted = (
-            rec["recording_consent_ref"] is not None
-            and any(rec["recording_consent_ref"] == anchor for anchor in consent_anchors)
-            and (
-                rec["consent_revoked"]
-                or not _recording_policy_permitted(rec["recording_policy"])
-                or rec["recording_status"] in ("NOT_REQUESTED", "NOTICE_GIVEN", "DECLINED", "REDACTED")
-                or rec["retention"] == "REDACTED"
-            )
-        )
-        if same_consent_restricted:
-            governing[(rec["session_id"], rec["event_id"])] = rec
-
     expanded_sessions: set[str] = set()
+    expanded_session_consents: set[tuple[str, str]] = set()
     expanded_audio_ids: set[str] = set()
     while True:
         added = False
+        for rec in list(governing.values()):
+            if rec["event_id"] is not None:
+                sess_key = (rec["session_id"], None)
+                rec_sess = recording_by_key.get(sess_key)
+                if rec_sess is not None and sess_key not in governing:
+                    governing[sess_key] = rec_sess
+                    added = True
         session_anchors = [
             rec
             for rec in list(governing.values())
@@ -405,6 +398,30 @@ def _resolve_audio_access(
                     or anchor["audio_ref"] is None
                     or rec["audio_ref"] == anchor["audio_ref"]
                 ):
+                    rec_key = (rec["session_id"], rec["event_id"])
+                    if rec_key not in governing:
+                        governing[rec_key] = rec
+                        added = True
+        new_session_consents = {
+            (rec["session_id"], rec["recording_consent_ref"]["id"])
+            for rec in governing.values()
+            if rec["recording_consent_ref"] is not None
+            and (rec["session_id"], rec["recording_consent_ref"]["id"]) not in expanded_session_consents
+        }
+        for consent_session_id, consent_id in new_session_consents:
+            expanded_session_consents.add((consent_session_id, consent_id))
+            for rec in recordings_by_session.get(consent_session_id, ()):
+                same_consent_restricted = (
+                    rec["recording_consent_ref"] is not None
+                    and rec["recording_consent_ref"]["id"] == consent_id
+                    and (
+                        rec["consent_revoked"]
+                        or not _recording_policy_permitted(rec["recording_policy"])
+                        or rec["recording_status"] in ("NOT_REQUESTED", "NOTICE_GIVEN", "DECLINED", "REDACTED")
+                        or rec["retention"] == "REDACTED"
+                    )
+                )
+                if same_consent_restricted:
                     rec_key = (rec["session_id"], rec["event_id"])
                     if rec_key not in governing:
                         governing[rec_key] = rec
@@ -424,11 +441,14 @@ def _resolve_audio_access(
         if not added:
             break
 
-    results = [_evaluate_audio_access(rec, viewer, now_dt) for rec in governing.values()]
+    results = [
+        _evaluate_audio_access(rec, viewer, now_dt, revoked_consent_ids=revoked_consent_ids)
+        for rec in governing.values()
+    ]
     strictest = min(results, key=lambda item: _AUDIO_STATUS_SEVERITY[item["access_status"]])
     if strictest["access_status"] != "PLAYABLE":
         return strictest
-    return _evaluate_audio_access(primary, viewer, now_dt)
+    return _evaluate_audio_access(primary, viewer, now_dt, revoked_consent_ids=revoked_consent_ids)
 
 
 def _project_ownership(lease: Mapping[str, Any] | None, validated: dict[str, Any],
@@ -870,6 +890,7 @@ def project_workbench_timeline(
     recording_by_key: dict[tuple[str, str | None], dict[str, Any]] = {}
     recordings_by_session: dict[str, list[dict[str, Any]]] = {}
     recordings_by_audio_id: dict[str, list[dict[str, Any]]] = {}
+    revoked_consent_ids_mut: set[str] = set()
     for entry in recording_access:
         if not isinstance(entry, RecordingAccess):
             raise ValueError("recording_access items must be RecordingAccess instances")
@@ -894,6 +915,9 @@ def project_workbench_timeline(
             recordings_by_session.setdefault(entry.session_id, []).append(normalized)
             if normalized["audio_ref"] is not None:
                 recordings_by_audio_id.setdefault(normalized["audio_ref"]["id"], []).append(normalized)
+            if normalized["consent_revoked"] and normalized["recording_consent_ref"] is not None:
+                revoked_consent_ids_mut.add(normalized["recording_consent_ref"]["id"])
+    revoked_consent_ids = frozenset(revoked_consent_ids_mut)
 
     connection_by_session: dict[str, dict[str, Any]] = {}
     for entry in connection_evidences:
@@ -1005,6 +1029,7 @@ def project_workbench_timeline(
                 recording_by_key=recording_by_key,
                 recordings_by_session=recordings_by_session,
                 recordings_by_audio_id=recordings_by_audio_id,
+                revoked_consent_ids=revoked_consent_ids,
                 viewer=viewer,
                 now_dt=now_dt,
             )
@@ -1157,6 +1182,7 @@ def project_workbench_timeline(
                 recording_by_key=recording_by_key,
                 recordings_by_session=recordings_by_session,
                 recordings_by_audio_id=recordings_by_audio_id,
+                revoked_consent_ids=revoked_consent_ids,
                 viewer=viewer,
                 now_dt=now_dt,
             )

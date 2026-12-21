@@ -1703,6 +1703,276 @@ class TimelineProjectionTest(unittest.TestCase):
             self.assertNotIn(hidden_id, cust_del_ids)
         self.assertTrue(cust_del["has_omitted_items"])
 
+    def test_cross_voice_session_shared_recording_restriction_consistency(self):
+        def _make_two_voice_thread(s35_case=None):
+            t = make_mixed_thread_11()
+            s35 = dict(t["sessions"][-1], session=ref(35), provider_session_ref="voice-2")
+            if s35_case is not None:
+                s35["case"] = s35_case
+            t["sessions"].append(s35)
+            return t
+
+        def _make_transcript_event(base_thread, *, event_id: int, session_id: int,
+                                   source_event_id: str, content_ref_id: int, seg_seq: int = 2,
+                                   turn_id: int | None = None):
+            ev = deepcopy(base_thread["events"][1])
+            ev.update(
+                event_id=uid(event_id),
+                session=ref(session_id),
+                sequence=9,
+                aggregate_version=9,
+                channel_sequence=seg_seq,
+                source_event_id=source_event_id,
+                content_ref=ref(content_ref_id),
+            )
+            seg_update = dict(sequence=seg_seq, start_ms=1200, end_ms=2400)
+            if turn_id is not None:
+                seg_update["turn"] = ref(turn_id)
+            ev["segment"].update(seg_update)
+            return ev
+
+        def _extract_audios(proj, *event_ids):
+            sess_map = {s["session_id"]: s["audio"] for s in proj["sessions"] if "audio" in s}
+            ev_map = {e["event_id"]: e["audio"] for e in proj["events"] if e["event_type"] == "TRANSCRIPT"}
+            return sess_map, ev_map
+
+        # 1. Codex minimal repro (forward & reverse input order)
+        for label, flag, expected_status in (
+            ("consent_revoked", dict(consent_revoked=True), "CONSENT_REQUIRED"),
+            ("expires_at_now", dict(expires_at=NOW), "EXPIRED"),
+            ("redacted", dict(retention="REDACTED"), "REDACTED"),
+            ("metadata_only", dict(retention="METADATA_ONLY"), "METADATA_ONLY"),
+            ("declined", dict(recording_status="DECLINED"), "NOT_RECORDED"),
+            ("purpose_mismatch", dict(allowed_purposes=frozenset({"COMPLIANCE"})), "DENIED"),
+        ):
+            recs = [
+                valid_recording(event_id=None, audio_ref=None, **flag),
+                valid_recording(),
+                valid_recording(session_id=uid(35), event_id=None),
+            ]
+            expected = {"playable": False, "audio_ref": None, "access_status": expected_status}
+            projs = []
+            for order_name, ordered in (("fwd", recs), ("rev", list(reversed(recs)))):
+                with self.subTest(repro=label, order=order_name):
+                    proj = project_workbench_timeline(
+                        _make_two_voice_thread(), viewer=full_operator(), environment="MOCK",
+                        now=NOW, recording_access=ordered,
+                    )
+                    sess_map, ev_map = _extract_audios(proj)
+                    self.assertEqual(sess_map[uid(33)], expected)
+                    self.assertEqual(ev_map[uid(42)], expected)
+                    self.assertEqual(sess_map[uid(35)], expected)
+                    projs.append(proj)
+            self.assertEqual(projs[0], projs[1])
+
+        # Independent consent on session 35 sharing the same audio_ref(802) is still blocked
+        for label, flag, expected_status in (
+            ("consent_revoked", dict(consent_revoked=True), "CONSENT_REQUIRED"),
+            ("expires_at_now", dict(expires_at=NOW), "EXPIRED"),
+            ("redacted", dict(retention="REDACTED"), "REDACTED"),
+        ):
+            recs = [
+                valid_recording(event_id=None, audio_ref=None, **flag),
+                valid_recording(),
+                valid_recording(session_id=uid(35), event_id=None, recording_consent_ref=ref(809)),
+            ]
+            expected = {"playable": False, "audio_ref": None, "access_status": expected_status}
+            for order_name, ordered in (("fwd", recs), ("rev", list(reversed(recs)))):
+                with self.subTest(shared_audio_indep_consent=label, order=order_name):
+                    proj = project_workbench_timeline(
+                        _make_two_voice_thread(), viewer=full_operator(), environment="MOCK",
+                        now=NOW, recording_access=ordered,
+                    )
+                    sess_map, ev_map = _extract_audios(proj)
+                    self.assertEqual(sess_map[uid(33)], expected)
+                    self.assertEqual(ev_map[uid(42)], expected)
+                    self.assertEqual(sess_map[uid(35)], expected)
+
+        # 2. Reverse direction: restriction on session 35 (with its own transcript uid(49))
+        for label, flag, expected_status in (
+            ("consent_revoked", dict(consent_revoked=True), "CONSENT_REQUIRED"),
+            ("expires_at_now", dict(expires_at=NOW), "EXPIRED"),
+            ("redacted", dict(retention="REDACTED"), "REDACTED"),
+        ):
+            t_rev = _make_two_voice_thread()
+            t_rev["events"].append(
+                _make_transcript_event(
+                    t_rev, event_id=49, session_id=35, source_event_id="asr-v2-1",
+                    content_ref_id=69, seg_seq=1, turn_id=71,
+                )
+            )
+            t_rev["revision"] = 9
+            recs = [
+                valid_recording(session_id=uid(35), event_id=None, audio_ref=None, **flag),
+                valid_recording(session_id=uid(35), event_id=uid(49)),
+                valid_recording(event_id=None),
+                valid_recording(),
+            ]
+            expected = {"playable": False, "audio_ref": None, "access_status": expected_status}
+            for order_name, ordered in (("fwd", recs), ("rev", list(reversed(recs)))):
+                with self.subTest(reverse_dir=label, order=order_name):
+                    proj = project_workbench_timeline(
+                        t_rev, viewer=full_operator(), environment="MOCK",
+                        now=NOW, recording_access=ordered,
+                    )
+                    sess_map, ev_map = _extract_audios(proj)
+                    self.assertEqual(sess_map[uid(33)], expected)
+                    self.assertEqual(ev_map[uid(42)], expected)
+                    self.assertEqual(sess_map[uid(35)], expected)
+                    self.assertEqual(ev_map[uid(49)], expected)
+
+        # 3. Same-session consent restriction without session-level (33, None)
+        t_same_sess = _make_two_voice_thread()
+        t_same_sess["events"].append(
+            _make_transcript_event(
+                t_same_sess, event_id=49, session_id=33, source_event_id="asr-2",
+                content_ref_id=69, seg_seq=2,
+            )
+        )
+        t_same_sess["revision"] = 9
+        recs_no_sess_row = [
+            valid_recording(event_id=uid(49), audio_ref=None, retention="REDACTED"),
+            valid_recording(),
+            valid_recording(session_id=uid(35), event_id=None),
+        ]
+        expected_red = {"playable": False, "audio_ref": None, "access_status": "REDACTED"}
+        for order_name, ordered in (("fwd", recs_no_sess_row), ("rev", list(reversed(recs_no_sess_row)))):
+            with self.subTest(same_session_no_session_row=order_name):
+                proj = project_workbench_timeline(
+                    t_same_sess, viewer=full_operator(), environment="MOCK",
+                    now=NOW, recording_access=ordered,
+                )
+                sess_map, ev_map = _extract_audios(proj)
+                self.assertEqual(ev_map[uid(42)], expected_red)
+                self.assertEqual(ev_map[uid(49)], expected_red)
+                self.assertEqual(sess_map[uid(35)], expected_red)
+
+        # 4A. Different recording AND independent consent remain unaffected
+        expected_803 = {"playable": True, "audio_ref": ref(803), "access_status": "PLAYABLE"}
+        for label, flag, expected_status in (
+            ("consent_revoked", dict(consent_revoked=True), "CONSENT_REQUIRED"),
+            ("expires_at_now", dict(expires_at=NOW), "EXPIRED"),
+            ("redacted", dict(retention="REDACTED"), "REDACTED"),
+        ):
+            recs = [
+                valid_recording(event_id=None, audio_ref=None, **flag),
+                valid_recording(),
+                valid_recording(
+                    session_id=uid(35), event_id=None,
+                    audio_ref=ref(803), recording_consent_ref=ref(809),
+                ),
+            ]
+            expected_33 = {"playable": False, "audio_ref": None, "access_status": expected_status}
+            for order_name, ordered in (("fwd", recs), ("rev", list(reversed(recs)))):
+                with self.subTest(different_audio_and_consent=label, order=order_name):
+                    proj = project_workbench_timeline(
+                        _make_two_voice_thread(), viewer=full_operator(), environment="MOCK",
+                        now=NOW, recording_access=ordered,
+                    )
+                    sess_map, ev_map = _extract_audios(proj)
+                    self.assertEqual(sess_map[uid(33)], expected_33)
+                    self.assertEqual(ev_map[uid(42)], expected_33)
+                    self.assertEqual(sess_map[uid(35)], expected_803)
+
+        # 4B. Cross-session shared consent_ref(801) with different audio_ref(803)
+        recs_shared_consent_revoked = [
+            valid_recording(event_id=None, audio_ref=None, consent_revoked=True),
+            valid_recording(),
+            valid_recording(
+                session_id=uid(35), event_id=None,
+                audio_ref=ref(803), recording_consent_ref=ref(801),
+            ),
+        ]
+        expected_consent = {"playable": False, "audio_ref": None, "access_status": "CONSENT_REQUIRED"}
+        for order_name, ordered in (("fwd", recs_shared_consent_revoked), ("rev", list(reversed(recs_shared_consent_revoked)))):
+            with self.subTest(shared_consent_revoked=order_name):
+                proj = project_workbench_timeline(
+                    _make_two_voice_thread(), viewer=full_operator(), environment="MOCK",
+                    now=NOW, recording_access=ordered,
+                )
+                sess_map, ev_map = _extract_audios(proj)
+                self.assertEqual(sess_map[uid(33)], expected_consent)
+                self.assertEqual(ev_map[uid(42)], expected_consent)
+                self.assertEqual(sess_map[uid(35)], expected_consent)
+
+        recs_shared_consent_expired = [
+            valid_recording(event_id=None, audio_ref=None, expires_at=NOW),
+            valid_recording(),
+            valid_recording(
+                session_id=uid(35), event_id=None,
+                audio_ref=ref(803), recording_consent_ref=ref(801),
+            ),
+        ]
+        expected_exp = {"playable": False, "audio_ref": None, "access_status": "EXPIRED"}
+        for order_name, ordered in (("fwd", recs_shared_consent_expired), ("rev", list(reversed(recs_shared_consent_expired)))):
+            with self.subTest(shared_consent_expired_diff_audio=order_name):
+                proj = project_workbench_timeline(
+                    _make_two_voice_thread(), viewer=full_operator(), environment="MOCK",
+                    now=NOW, recording_access=ordered,
+                )
+                sess_map, ev_map = _extract_audios(proj)
+                self.assertEqual(sess_map[uid(33)], expected_exp)
+                self.assertEqual(ev_map[uid(42)], expected_exp)
+                self.assertEqual(sess_map[uid(35)], expected_803)
+
+        # 5. Full-authorized positive cases
+        recs_ok = [
+            valid_recording(event_id=None),
+            valid_recording(),
+            valid_recording(session_id=uid(35), event_id=None),
+        ]
+        expected_802 = {"playable": True, "audio_ref": ref(802), "access_status": "PLAYABLE"}
+        for order_name, ordered in (("fwd", recs_ok), ("rev", list(reversed(recs_ok)))):
+            with self.subTest(all_authorized=order_name):
+                proj = project_workbench_timeline(
+                    _make_two_voice_thread(), viewer=full_operator(), environment="MOCK",
+                    now=NOW, recording_access=ordered,
+                )
+                sess_map, ev_map = _extract_audios(proj)
+                self.assertEqual(sess_map[uid(33)], expected_802)
+                self.assertEqual(ev_map[uid(42)], expected_802)
+                self.assertEqual(sess_map[uid(35)], expected_802)
+
+        proj_tr_only = project_workbench_timeline(
+            _make_two_voice_thread(), viewer=full_operator(can_play_audio=False),
+            environment="MOCK", now=NOW, recording_access=recs_ok,
+        )
+        tr_ev = next(e for e in proj_tr_only["events"] if e["event_id"] == uid(42))
+        self.assertEqual(tr_ev["content_ref"], ref(62))
+        expected_denied = {"playable": False, "audio_ref": None, "access_status": "DENIED"}
+        sess_map, ev_map = _extract_audios(proj_tr_only)
+        self.assertEqual(sess_map[uid(33)], expected_denied)
+        self.assertEqual(ev_map[uid(42)], expected_denied)
+        self.assertEqual(sess_map[uid(35)], expected_denied)
+
+        # 6. Hidden out-of-case session restriction still blocks visible session sharing audio_ref(802)
+        for label, flag, expected_status in (
+            ("consent_revoked", dict(consent_revoked=True), "CONSENT_REQUIRED"),
+            ("expires_at_now", dict(expires_at=NOW), "EXPIRED"),
+            ("redacted", dict(retention="REDACTED"), "REDACTED"),
+        ):
+            with self.subTest(hidden_out_of_case=label):
+                t_case = _make_two_voice_thread(s35_case=ref(3))
+                proj = project_workbench_timeline(
+                    t_case,
+                    viewer=full_operator(allowed_case_ids=frozenset({uid(3)})),
+                    environment="MOCK",
+                    now=NOW,
+                    recording_access=[
+                        valid_recording(event_id=None, audio_ref=None, **flag),
+                        valid_recording(),
+                        valid_recording(session_id=uid(35), event_id=None),
+                    ],
+                )
+                sess_map, ev_map = _extract_audios(proj)
+                self.assertNotIn(uid(33), sess_map)
+                self.assertNotIn(uid(42), ev_map)
+                self.assertEqual(
+                    sess_map[uid(35)],
+                    {"playable": False, "audio_ref": None, "access_status": expected_status},
+                )
+                self.assertTrue(proj["has_omitted_items"])
+
 
 if __name__ == "__main__":
     unittest.main()
