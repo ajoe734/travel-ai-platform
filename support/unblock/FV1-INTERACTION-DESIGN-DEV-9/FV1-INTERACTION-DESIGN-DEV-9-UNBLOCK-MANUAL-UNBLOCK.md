@@ -108,10 +108,26 @@ task，即 `FV1-INTERACTION-DESIGN-DEV-9-UNBLOCK-MANUAL-UNBLOCK`），寫回**�
 歷史快照**——本輪 Codex reopen 後重新查詢，父任務 `last_update` 已前進為
 `2026-12-21T22:19:24Z`（`status` 仍為 `in_progress`），其 `next` 顯示父卡已自行
 完成 `git merge origin/dev`（`d134530`，與本卡 `validate_design_receipt.py`／
-`test_validate_design_receipt.py` 兩檔案無衝突），並已在同步後自行排查到本節所述
-同一次 CI 失敗（run `50908713722` 的 `validate` job ENG-09 步驟），初步記錄為本機
-VM 資源競爭造成的環境性假陽性、非本卡變更引入的回歸，但尚待可讀 traceback 佐證
-定論。本記錄不重複或縮減父卡 `next` 欄位內容，亦不對父任務重推分支或跨卡寫入
+`test_validate_design_receipt.py` 兩檔案無衝突），並在合併後另於**本機 VM**對
+**合併後的新 SHA** 執行一次完整 `pytest tests --ignore=tests/db -v`，出現 301 項
+與本卡無關的 voice evidence 測試失敗（`test_travel_voice_takeover_evidence.py`
+等），初步記錄為本機 VM 資源競爭造成的環境性假陽性、非本卡變更引入的回歸，但
+尚待可讀 traceback 佐證定論。訂正：此為與本節所述**不同**的一次執行——本節
+hosted CI run `50908713722` 是在**原 SHA**
+`088ec9d8ae2c8dbac1fcfe3167723574f55ff1e4`（代推時觸發）上、於 **GitHub Actions
+hosted runner** 執行，單一測試失敗
+`tests/full_v1/voice/gateway_contract/test_gateway_boundary.py::GatewayBoundaryContractTest::test_tool_execution_result_schema_version_and_contract_enforced`
+（`1 failed, 4904 passed`，`AssertionError: '2.0' unexpectedly found`，
+`occurred_at` 含 `2026-12-21T21:57:52.004598Z`）；父卡本機這次執行則是在
+**合併 `d134530` 後的新 SHA**、於**本機 VM** 上跑出 301 項不同測試檔
+（voice evidence）的失敗。環境（hosted runner／本機 VM）、版本（原 SHA／合併後新
+SHA）與失敗案例（單一 `test_gateway_boundary.py` 測試／301 項 voice evidence
+測試）三者均不同，不是同一次失敗，本機 VM 資源競爭假說僅限父卡這次本機 301 項
+執行，不得套用或延伸至 hosted CI run `50908713722` 的該筆 gateway boundary
+失敗；待查事項亦分列：本機 301 項需要父卡補可讀 traceback 佐證假說，hosted CI
+的這筆失敗則已有完整 traceback（見上段），尚待確認的是合併後新 SHA 重新觸發
+hosted CI 時這筆測試是否仍失敗。本記錄不重複或縮減父卡 `next` 欄位內容，亦不對
+父任務重推分支或跨卡寫入
 （見下節「父任務下一步」小節標題下方說明），僅在下方依父卡 `acceptance` 第四項
 （「正式驗證入口及設計收據回歸實跑並附同版獨審與 CI 證據」）逐項列出哪些已由本
 unblock task 以原 SHA 離線／CI 核實、哪些仍待 Claude2 在同步後的新 SHA 上補做：
@@ -121,7 +137,7 @@ unblock task 以原 SHA 離線／CI 核實、哪些仍待 Claude2 在同步後�
 | 設計收據回歸（23 項單元測試） | 已重跑 `python3 docs/ux/unified-conversation/test_validate_design_receipt.py -v`，23 tests OK，exit 0（見上節驗證表） | 與 `origin/dev` 合併／rebase 後須在新 SHA 上重跑，確認合併未改變行為 |
 | 正式驗證入口（CLI `validate_design_receipt.py` 的 `main()`／`argparse` 入口，直接以收據檔案或 stdin 呼叫，非僅呼叫測試檔） | **未執行**：本 unblock task 僅重跑單元測試與 `scripts/validate_repository.py`，未以實際合成或既有收據檔直接呼叫 CLI 入口驗證七種非布林拒收與布林正反例的實際輸出／exit code | 待補：Claude2 需在同步後的 SHA 上另以 CLI 直接呼叫（例如餵入 `mobile_scaled_desktop_only` 為 `"true"`、`1`、`null`、`{}` 等收據），核對 `report["exit_code"]` 與拒收定位欄位，區分「單元測試覆蓋」與「正式入口實跑」 |
 | 同版獨審（Codex 對同一 `CANDIDATE_SHA` 審查） | **未取得**（訂正：非「不適用」）：原 SHA 已由本 unblock task 代推至 remote（見「採取的 unblock 動作」節，非「從未 push」），但尚未建立 PR、尚未以該 SHA 向 Codex 正式 `handoff`；Codex 迄今僅審查過本 unblock helper task 的文件變更，未審查過父任務程式碼本身 | 待補：合併／同步後以新 `CANDIDATE_SHA` 正式 `handoff`，由 Codex 對該確切 SHA 獨立審查 |
-| CI 證據 | **已有結果，且為失敗**（訂正：非「無 CI run」）：代推動作以 push 事件觸發 run `50908713722`（headSha `088ec9d8ae2c8dbac1fcfe3167723574f55ff1e4`）；`validate` job 的 `ENG-09 secret hygiene and unit regression` 步驟失敗——`pytest tests --ignore=tests/db -v` 為 `1 failed, 4904 passed`，失敗測試 `tests/full_v1/voice/gateway_contract/test_gateway_boundary.py::GatewayBoundaryContractTest::test_tool_execution_result_schema_version_and_contract_enforced`（與本卡兩檔案無交集）；`db-repository-tests`、`db-migration-lifecycle` 兩 job 成功。證據：https://github.com/ajoe734/travel-ai-platform/actions/runs/50908713722 。尚無 PR | 待補：同步 `origin/dev` 後的新 SHA 須重新觸發 CI 並讀取其結果，不得沿用原 SHA 的失敗結果或以本機 exit 0 替代；父卡（`last_update` 2026-12-21T22:19:24Z）已在同步後自行排查此同一失敗，初步判斷為本機環境性假陽性而非本卡變更回歸，待 Claude2 補可讀 traceback 佐證後定論 |
+| CI 證據 | **已有結果，且為失敗**（訂正：非「無 CI run」）：代推動作以 push 事件觸發 run `50908713722`（headSha `088ec9d8ae2c8dbac1fcfe3167723574f55ff1e4`）；`validate` job 的 `ENG-09 secret hygiene and unit regression` 步驟失敗——`pytest tests --ignore=tests/db -v` 為 `1 failed, 4904 passed`，失敗測試 `tests/full_v1/voice/gateway_contract/test_gateway_boundary.py::GatewayBoundaryContractTest::test_tool_execution_result_schema_version_and_contract_enforced`（與本卡兩檔案無交集）；`db-repository-tests`、`db-migration-lifecycle` 兩 job 成功。證據：https://github.com/ajoe734/travel-ai-platform/actions/runs/50908713722 。尚無 PR | 待補：同步 `origin/dev` 後的新 SHA 須重新觸發 **hosted CI** 並讀取其結果，不得沿用原 SHA 的 hosted CI 失敗結果或以本機 exit 0 替代；訂正：父卡（`last_update` 2026-12-21T22:19:24Z）在合併 `d134530` 後是另於**本機 VM**對**合併後的新 SHA**執行一次完整 `pytest tests --ignore=tests/db -v`，跑出 301 項**不同測試檔**（voice evidence，如 `test_travel_voice_takeover_evidence.py`）的失敗——這與本列左欄所述 hosted CI run `50908713722`（原 SHA `088ec9d8a...`、單一測試 `test_gateway_boundary.py::test_tool_execution_result_schema_version_and_contract_enforced` 失敗）是環境（hosted runner／本機 VM）、版本（原 SHA／合併後新 SHA）與失敗案例（1 項／301 項，不同檔案）三者皆不同的兩次執行，不是同一次失敗，本機 VM 資源競爭假說僅限父卡該次本機 301 項執行，不得套用至本列 hosted CI 的這筆 gateway boundary 失敗；待查：本機 301 項需父卡補可讀 traceback 佐證假說，且新 SHA 仍須取得獨立 hosted CI 結果才能定論該筆 `test_gateway_boundary.py` 測試是否在新 SHA 上重現 |
 
 `python3 scripts/validate_repository.py` passed（exit 0）僅涵蓋倉庫層級連結與
 文件檢查，不涵蓋上表「正式驗證入口」與「CI 證據」兩項，原文件曾將兩者一併列入
