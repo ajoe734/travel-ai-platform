@@ -293,3 +293,18 @@ def test_read_tool_rechecks_link_after_model(run, output):
     assert state["read_tool"].call_count == 1
     assert not writes and not execution.record_attempt.called
     assert (connector.create_booking.call_count, connector.lookup_booking.call_count) == (0, 0)
+
+
+def test_tx1_wait_exhausts_dispatch_lease(run):
+    turn, _, state, writes, connector, execution, task = run
+
+    def load(*args, **kwargs):
+        state.update(now="2026-12-01T00:06:30Z")
+        return task
+
+    execution.get_execution_task.side_effect = load
+    with pytest.raises(ValueError, match="dispatch lease elapsed"):
+        turn({"tool": "booking.propose"})
+    execution.claim_new_task_for_dispatch.assert_not_called()
+    execution.record_attempt.assert_not_called()
+    assert not writes and (connector.create_booking.call_count, connector.lookup_booking.call_count) == (0, 0)

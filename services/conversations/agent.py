@@ -1,12 +1,14 @@
 """FV1-EXECUTION-TOOLS 接回點。各渠道只提供服務端投影與模型，交易由既有訂位 worker 負責。"""
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import timedelta
 from uuid import uuid4
 
 from db.repository import conversation_repository as threads, execution_repository, outbox_inbox_repository
 from services.authorization.canonical_json import payload_hash
 from services.authorization.identity_link_reader import PostgresIdentityLinkReader
-from services.fulfillment.service import FulfillmentService
+from services.authorization.temporal import parse_timestamp
+from services.fulfillment import service as fulfillment
 from specs.full_v1.shared.thread_scope import check_agent_output, check_tool_result
 from specs.full_v1.shared.validation import check_operation_snapshot
 from . import ownership
@@ -79,7 +81,10 @@ def _match(task, proposal, operation):
         raise ValueError("booking scope")
 
 
-class _Booking(FulfillmentService):
+_LEASE_SECONDS = 30
+
+
+class _Booking(fulfillment.FulfillmentService):
     """在 worker 自己的 TX1 內追加檢查。沿用原批准、claim、外部 I/O 和查核。"""
 
     def __init__(self, *, guard, record, **kwargs):
@@ -87,10 +92,6 @@ class _Booking(FulfillmentService):
         self.guard = guard
         self.record = record
         self.receipt = None
-
-    def _assert_booking_binding(self, conn, tenant_id, task):
-        verify = super()._assert_booking_binding
-        return self.guard(conn, task, lambda: verify(conn, tenant_id, task))
 
     def _mark_unknown(self, conn, **kwargs):
         # 逾時與已知等待也必須在 TX2 內與觀察一起提交，不能在釋放租約後猜最後一次嘗試。
@@ -110,6 +111,37 @@ class _Booking(FulfillmentService):
             self.receipt = self.record(conn, outcome["task"], kwargs["attempt_id"],
                                        outcome["outcome"], outcome.get("evidence"))
         return outcome
+
+
+class _Dispatch(_Booking):
+    execute = fulfillment.FulfillmentService.dispatch_booking
+
+    def _assert_dispatch_approval(self, conn, *, tenant_id, task, now):
+        verify = super()._assert_dispatch_approval
+
+        def check():
+            # TX1 已鎖定授權與主線。等待鎖期間批准、報價或商家授權都可能失效。
+            at = ownership.database_now(conn)
+            verify(conn, tenant_id=tenant_id, task=task, now=at)
+            auth = fulfillment.booking_authorization(conn, tenant_id, self._authority_factory)
+            issue = auth.repository.get_idempotency(tenant_id, str(task["work_id"]), "issue", task["business_key"])
+            if not issue or issue["request_hash"] != task["request_hash"]:
+                raise ValueError("booking authorization missing or changed")
+            auth.precheck_before_dispatch(tenant_id=tenant_id, authorization_id=issue["result_ref"]["id"],
+                                          now=ownership.database_now(conn))
+            # worker 以傳入時間計算租約。鎖等待已耗盡租期時不得 claim。
+            if parse_timestamp(ownership.database_now(conn)) >= parse_timestamp(now) + timedelta(seconds=_LEASE_SECONDS):
+                raise ValueError("dispatch lease elapsed")
+
+        return self.guard(conn, task, check)
+
+
+class _Reconcile(_Booking):
+    execute = fulfillment.FulfillmentService.reconcile_booking
+
+    def _assert_booking_binding(self, conn, tenant_id, task):
+        verify = super()._assert_booking_binding
+        return self.guard(conn, task, lambda: verify(conn, tenant_id, task))
 
 
 def _append_receipt(conn, row):
@@ -149,16 +181,15 @@ def _append_receipt(conn, row):
 def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
     """transaction 開啟短 store_transaction。回覆僅是草稿，投遞仍須重驗。read_tool 只讀。"""
     with transaction() as conn:
-        view, context, identity = _snapshot(conn, read)
+        view, context, _ = _snapshot(conn, read)
     output = deepcopy(model(deepcopy(context)))
     check_agent_output(output)
     tool = output.get("tool")
     b = view.binding
-    if tool in (None, "knowledge.search", "quote.lookup", "receipt.lookup") or context["receipts"]:
-        with transaction() as conn:
-            current, refreshed, identity = _snapshot(conn, read)
-            if refreshed != context or current.receipts != view.receipts:
-                raise ValueError("stale turn")
+    with transaction() as conn:
+        current, refreshed, identity = _snapshot(conn, read)
+        if refreshed != context or current.receipts != view.receipts:
+            raise ValueError("stale turn")
     if tool is None:
         return dict(binding=b, output=output)
     if tool in ("knowledge.search", "quote.lookup"):
@@ -182,7 +213,7 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
             if task["status"] != "UNKNOWN" or current.binding != b or _receipt(current, rebuilt) != old:
                 raise ValueError("stale receipt")
             return verify()
-        action = _Booking.reconcile_booking
+        service_type = _Reconcile
     else:
         proposal, operation = _proposal(view, context), view.operation
         if not operation or operation["actor"] != operation["ownership"]["owner"]:
@@ -200,7 +231,7 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
             _match(task, proposal, operation)
             return ownership.commit_ai_tool(conn, proposal=proposal, reload_authority=reload_authority,
                                             submit=lambda c, p: verify())
-        action = _Booking.dispatch_booking
+        service_type = _Dispatch
 
     def record(conn, task, attempt_id, status, evidence):
         _match(task, proposal, operation)
@@ -213,9 +244,9 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
         _append_receipt(conn, ScopedReceipt(b, result, proposal, operation))
         return result
 
-    service = _Booking(guard=guard, record=record, **worker)
-    action(service, None, tenant_id=b["tenant_id"], task_id=operation["task"]["id"],
-           holder=holder, now=identity.now)
+    service = service_type(guard=guard, record=record, **worker)
+    service.execute(None, tenant_id=b["tenant_id"], task_id=operation["task"]["id"],
+                    holder=holder, now=identity.now, lease_seconds=_LEASE_SECONDS)
     if service.receipt is None:
         raise ValueError("no new observation")
     return service.receipt
