@@ -58,5 +58,7 @@ reviewer 讀取結果。建議命令為 `python3 -m pytest -q tests/db/full_v1_v
 
 2026-12-21 F4 修正版 anchor 為 `c95cbfdbc6328c381e590aa0d512b6cdb6b09616`；PR #310 已觸發同 SHA
 Repository validation runs `50720818134`、`50720824532`（均含 `db-repository-tests` 與
-`db-migration-lifecycle`），建立時仍 queued，未宣告 PG 通過。F5 修正版會以新 closeout SHA 重跑同一
-PG 路徑；在 hosted 結果產生前，不將鎖觀察測試或語音／Thread PG suite 宣告為通過。
+`db-migration-lifecycle`），建立時仍 queued，未宣告 PG 通過。F5 修正版 anchor 為
+`1d1b65a2eac9bf8ec6676da6e290b666411da33b`，並已在 `427bb8d` 的 `origin/dev` 基線重驗
+靜態路徑；候選必須以新的 exact SHA 重跑同一 PG 路徑。在 hosted 結果產生前，不將鎖觀察測試或
+語音／Thread PG suite 宣告為通過。
