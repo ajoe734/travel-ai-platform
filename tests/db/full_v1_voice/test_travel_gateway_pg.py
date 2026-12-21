@@ -18,6 +18,7 @@ from services.voice.gateway import TravelGateway, VoiceRoute
 from services.voice.gateway_store import GatewayStore, Segment
 from services.voice.service import VoiceService
 from services.voice.thread_binding import TrustedVoiceBinding
+from tests.db.full_v1_schema.test_thread import grant, ref, room, stores
 
 
 def uid():
@@ -48,6 +49,11 @@ def call(conn, admin_database_url):
         voice.start_session(conn, **route.local())
     store = GatewayStore(voice=voice, transaction=transaction, agent_options=lambda _: pytest.fail("no dispatch"),
                          segment=lambda *_: Segment("zh-TW", 0.42, "FINAL", "unretained", business_key="booking:demo:1"))
+    return connected(store, route), route
+
+
+def connected(store, route):
+    tenant, binding = route.binding.tenant_id, route.binding
     caps = default_development_capabilities()
     key = CAP_TRANSPORT_MAP[TransportKind.WEBRTC]
     caps[key] = replace(caps[CAP_TRANSPORT_MAP[TransportKind.PBX_ARI_EXTERNAL_MEDIA]],
@@ -55,7 +61,7 @@ def call(conn, admin_database_url):
     gateway = TravelGateway(VoiceGatewayBoundary(caps), tenants=[tenant], resolve=lambda *_: route, store=store)
     gateway.connect(tenant, binding.provider_ref, dict(peer_connection_ref="contract", codec="opus",
                                                        sample_rate_hz=48000, ice_state="connected"))
-    return gateway, route
+    return gateway
 
 
 def send(gateway, route, index, kind, **payload):
@@ -115,3 +121,73 @@ def test_missed_transfer_preserves_work_before_connected(call):
     with gateway.store.control(route) as (conn, _):
         _, case = voice_repository.lock_session_and_case(conn, **route.local())
         assert case["current_owner"]["actor_kind"] == "HUMAN_MERCHANT"
+
+
+def test_voice_submission_then_line_lookup_reads_same_receipt(conn, stores):
+    from db.repository.full_v1.thread_scope import issue_grant
+    from services.aftercare.service import operation_key
+    from services.aftercare.thread_tools import RemedyRuntime
+    from services.conversations.agent import View, run_turn
+    from services.conversations.context import read_tool_receipts
+    from tests.db.full_v1_aftercare.test_thread_tools_pg import prepare
+
+    actor, x, _ = stores
+    source, selected, ownership, _ = prepare(conn, stores, "CANCEL")
+    line = selected.binding
+    tenant = x["store"]
+    plan = source.approved["plan"]
+    key = operation_key(plan["order"], "CANCEL", plan["source"])
+
+    def transaction(_=None):
+        return full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor)
+
+    with transaction():
+        thread = line["thread"]["id"]
+        sid, account, conversation = room(conn, x, "VOICE", thread, [x["case"]])
+        subject = source.subject["actor_id"]
+        link = grant(conn, x, sid, conversation, subject)
+        link.update(purpose="CANCEL", identity_grant=ref(x, uid()),
+                    challenge=dict(link["challenge"], challenge=ref(x, uid())))
+        issue_grant(conn, link, session_id=sid)
+        binding = dict(line, session=ref(x, sid), conversation=ref(x, conversation),
+                       identity_grant=link["identity_grant"], channel_identity=link["identity"]["channel_identity"])
+    chosen = replace(selected, binding=binding)
+    route = VoiceRoute(TrustedVoiceBinding(tenant, thread, conversation, account, conversation, x["case"], sid),
+                       sid, subject, link["identity_grant"]["id"], 1, 1, TransportKind.WEBRTC,
+                       VerificationTier.CONTRACT_UNIT)
+    tool = "aftercare.cancel.propose"
+    proposal = dict(schema_version="1.1", tenant_id=tenant, binding=binding, proposal=ref(x, chosen.preview),
+                    proposal_revision=1, request_hash=chosen.digest, expires_at=plan["source"]["expires_at"],
+                    output=dict(tool=tool))
+    origin = dict(schema_version="1.0", tenant_id=tenant, source=ref(x, x["source"]), account=ref(x, x["account"]),
+                  scope=ref(x, tenant), external_ref="mock", observed_at="2026-01-01T00:00:00Z",
+                  source_revision="1", usage="ACTIVE", purpose="CANCEL")
+    operation = dict(schema_version="1.0", tenant_id=tenant, actor=ownership["owner"], ownership=ownership,
+                     task=ref(x, uid()), resource=binding["resource"], target_revision=plan["order"]["revision"],
+                     demand_revision=1, operation="aftercare.cancel", business_key=key, request_hash=chosen.digest,
+                     policy_version="v1", source=origin)
+    source.replies = ["PENDING"]
+    runtime = RemedyRuntime(conn, actor, source, source, lambda *_: (chosen, ownership, True))
+    store = GatewayStore(
+        voice=VoiceService(), transaction=transaction,
+        segment=lambda *_: Segment("zh-TW", 1.0, "FINAL", business_key=key),
+        agent_options=lambda _: dict(holder="test", aftercare=runtime,
+                                     read=lambda c: View(binding, [], [proposal], read_tool_receipts(c, binding), operation)))
+    gateway = connected(store, route)
+    send(gateway, route, 1, "input_transcript")
+    result = send(gateway, route, 2, "tool_proposal", tool_name=tool, arguments={}, business_operation_key=key)
+    assert result["result"]["outcome"] == "pending"
+    send(gateway, route, 3, "disconnected")
+    text = dict(line, thread_revision=3)
+
+    def read(c):
+        return View(text, [], [], read_tool_receipts(c, text))
+
+    lookup = run_turn(transaction=transaction, read=read, model=lambda _: dict(tool="receipt.lookup"), holder="test")
+    assert lookup["receipt"]["id"] == result["result"]["data"]["receipt_id"]
+    assert lookup["binding"]["session"]["id"] == sid and lookup["business_key"] == key
+    assert source.calls == [("submit", key)]
+    with transaction():
+        saved = conn.execute("""SELECT payload FROM outbox_event WHERE aggregate_type='VoiceGateway'
+                                AND aggregate_id=%s AND payload->>'kind'='tool_proposal'""", (sid,)).fetchone()[0]
+        assert saved["receipt_id"] == lookup["receipt"]["id"] and saved["call_id"] == "call-2"
