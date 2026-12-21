@@ -1017,6 +1017,7 @@ def record_thread_usage_cost(
         reply_event_id=claimed_reply,
         observed_at=observed_at,
     )
+    resolved_session = _optional_uuid(resolved_session, "session_id")
     if resolved_case is None:
         raise ValueError("Thread 耗用必須歸屬可核對的 case_id")
     if not conn.execute(
@@ -1096,6 +1097,7 @@ def record_thread_usage_cost(
         unit,
         quantity,
         channel,
+        resolved_session,
     ])
     evidence: dict[str, Any] = {
         "usage_id": usage,

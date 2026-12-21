@@ -6,6 +6,7 @@ reconciliation and audit functions.
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -13,6 +14,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from db.repository import billing_repository
 from db.repository.errors import IdempotencyConflict, RepositoryError
 from services.billing import results as billing_results
 from services.billing.audit import case_counts
@@ -737,3 +739,293 @@ def test_session_case_attribution_blocks_cross_case_bleed_and_allows_shared_room
     assert r_lease["evidence"]["channel"] == "EMAIL" and r_lease["case_id"] == case_b
     assert r_takeover["evidence"]["channel"] == "WEB" and r_takeover["case_id"] == case_b
     assert len(repo.rows) == 5
+
+
+class _FakeCostSQLDB(_FakeThreadDB):
+    """Simulates only SQL cursor reads/writes and advisory locks for operational_cost_record."""
+
+    def __init__(self, tenant_id: str, isolation: str = "read committed"):
+        super().__init__(tenant_id, isolation=isolation)
+        self.cost_rows: list[dict[str, Any]] = []
+
+    def _cost_tuple(self, row: dict[str, Any]) -> tuple[Any, ...]:
+        return tuple(row[col] for col in billing_repository._COST_COLUMNS)
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()):
+        q = " ".join(sql.split())
+        if q == "SELECT %s::uuid::text, %s::uuid::text, %s::uuid::text":
+            return _Cursor([tuple(_norm(p) for p in params)])
+        if q.startswith("SELECT pg_advisory_xact_lock"):
+            return _Cursor([(None,)])
+        if q == "SELECT %s::timestamptz < %s::timestamptz":
+            a = datetime.fromisoformat(str(params[0]).replace("Z", "+00:00"))
+            b = datetime.fromisoformat(str(params[1]).replace("Z", "+00:00"))
+            return _Cursor([(a < b,)])
+        if "SELECT 1 FROM order_record WHERE tenant_id=%s AND id=%s AND case_id=%s" in q:
+            tenant, order_id, case_id = _norm(params[0]), _norm(params[1]), _norm(params[2])
+            o = self.orders.get((tenant, order_id))
+            return _Cursor([(1,)]) if o and o["case_id"] == case_id else _Cursor([])
+        if "FROM operational_cost_record WHERE tenant_id=%s AND business_key=%s" in q:
+            tenant, bkey = _norm(params[0]), params[1]
+            rows = [
+                self._cost_tuple(r) for r in self.cost_rows
+                if r["tenant_id"] == tenant and r["business_key"] == bkey
+            ]
+            return _Cursor(rows)
+        if "FROM operational_cost_record WHERE tenant_id=%s AND provider_usage_ref=%s" in q:
+            tenant, ref = _norm(params[0]), params[1]
+            rows = [
+                self._cost_tuple(r) for r in self.cost_rows
+                if r["tenant_id"] == tenant and r["provider_usage_ref"] == ref
+            ]
+            return _Cursor(rows)
+        if q.startswith("INSERT INTO operational_cost_record"):
+            is_final = "ON CONFLICT DO NOTHING" in q
+            row = {
+                "tenant_id": _norm(params[0]),
+                "id": _norm(params[1]),
+                "case_id": _norm(params[2]),
+                "order_id": _norm(params[3]),
+                "business_key": params[4],
+                "request_hash": params[5],
+                "cost_kind": params[6],
+                "outcome": params[7],
+                "cost_status": params[8],
+                "manual_remediation": params[9],
+                "quantity": params[10],
+                "unit": params[11],
+                "amount_minor_units": params[12],
+                "currency": params[13],
+                "currency_scale_ref": params[14],
+                "provider_usage_ref": params[15],
+                "occurred_at": params[16],
+                "evidence": json.loads(params[17]),
+                "supersedes_cost_id": _norm(params[18]) if is_final else None,
+                "created_at": T2.isoformat(),
+            }
+            conflict = any(
+                r["tenant_id"] == row["tenant_id"] and (
+                    r["business_key"] == row["business_key"]
+                    or (
+                        row["provider_usage_ref"] is not None
+                        and row["cost_status"] != "INCOMPLETE"
+                        and r["cost_status"] != "INCOMPLETE"
+                        and r["provider_usage_ref"] == row["provider_usage_ref"]
+                    )
+                )
+                for r in self.cost_rows
+            )
+            if conflict:
+                if is_final:
+                    return _Cursor([])
+                raise AssertionError(f"Unexpected unique conflict on non-final insert: {row['business_key']}")
+            self.cost_rows.append(row)
+            return _Cursor([self._cost_tuple(row)])
+        return super().execute(sql, params)
+
+
+def test_same_channel_session_binding_replay_and_correction_via_real_repo():
+    t, A, X, C, S1, S2, M, U = [str(UUID(int=i)) for i in range(1, 9)]
+    L = _uid()
+    TK = _uid()
+    db = _FakeCostSQLDB(t)
+    db.thread_cases.add((t, X, A))
+    db.case_conversations.add((t, A, C))
+    db.channel_sessions[(t, S1)] = {"id": S1, "thread_id": X, "conversation_id": C, "channel": "LINE", "case_id": None}
+    db.channel_sessions[(t, S2)] = {"id": S2, "thread_id": X, "conversation_id": C, "channel": "LINE", "case_id": None}
+    db.async_media[(t, M)] = {"id": M, "case_id": A, "media_kind": "AUDIO_MESSAGE", "status": "READY", "created_at": T0}
+    db.outbox_events[(t, L)] = {
+        "id": L, "tenant_id": t, "aggregate_type": "Thread",
+        "aggregate_id": X, "event_type": "Thread.LeaseEvent",
+        "occurred_at": T0, "payload": {"state": "HUMAN_ACTIVE", "owner_epoch": 1},
+    }
+    db.outbox_events[(t, TK)] = {
+        "id": TK, "tenant_id": t, "aggregate_type": "Case",
+        "aggregate_id": A, "event_type": "Conversation.TAKEOVER",
+        "occurred_at": T0, "payload": {},
+    }
+
+    cases = [
+        ("ASYNC_MEDIA", M, U, "MODEL", 1, "token", None, "p1"),
+        ("HUMAN_HANDOFF", L, _uid(), "HUMAN", 5, "minutes", A, "p-lease"),
+        ("HUMAN_HANDOFF", TK, _uid(), "HUMAN", 5, "minutes", A, "p-takeover"),
+    ]
+    for source_kind, ref_id, usage_id, cost_kind, qty, unit, case_id, prov_ref in cases:
+        before = len(db.cost_rows)
+        common = dict(
+            thread_id=X, source_kind=source_kind, source_ref_id=ref_id,
+            usage_id=usage_id, cost_kind=cost_kind, quantity=qty, unit=unit,
+            case_id=case_id,
+        )
+        orig = billing_results.record_thread_usage_cost(
+            db, **common, session_id=S1, observed_at=T1,
+        )
+        assert orig["evidence"]["channel"] == "LINE"
+        assert orig["evidence"]["session_id"] == S1
+        assert len(db.cost_rows) == before + 1
+
+        # Same session UUID aliases replay the exact original row
+        for alias in (S1.upper(), UUID(S1).hex):
+            replayed = billing_results.record_thread_usage_cost(
+                db, **common, session_id=alias, observed_at=T1,
+            )
+            assert replayed == orig
+            assert len(db.cost_rows) == before + 1
+
+        # Same-channel different session or omitted session rejected on replay & correction
+        for bad_sess in (S2, None):
+            with pytest.raises(IdempotencyConflict):
+                billing_results.record_thread_usage_cost(
+                    db, **common, session_id=bad_sess, observed_at=T1,
+                )
+            with pytest.raises(IdempotencyConflict):
+                billing_results.record_thread_usage_cost(
+                    db, **common, session_id=bad_sess, observed_at=T2,
+                    amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+                    provider_usage_ref=prov_ref,
+                )
+            assert len(db.cost_rows) == before + 1
+
+        # Finalize with same session UUID alias succeeds and retains canonical session_id
+        fin = billing_results.record_thread_usage_cost(
+            db, **common, session_id=S1.upper(), observed_at=T2,
+            amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+            provider_usage_ref=prov_ref,
+        )
+        assert fin["supersedes_cost_id"] == orig["id"]
+        assert fin["evidence"]["session_id"] == S1
+        assert fin["request_hash"] == orig["request_hash"]
+        assert len(db.cost_rows) == before + 2
+
+        # Final replay with compact UUID alias returns the same final row; S2 conflicts
+        fin_replay = billing_results.record_thread_usage_cost(
+            db, **common, session_id=UUID(S1).hex, observed_at=T2,
+            amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+            provider_usage_ref=prov_ref,
+        )
+        assert fin_replay == fin
+        with pytest.raises(IdempotencyConflict):
+            billing_results.record_thread_usage_cost(
+                db, **common, session_id=S2, observed_at=T2,
+                amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+                provider_usage_ref=prov_ref,
+            )
+        assert len(db.cost_rows) == before + 2
+
+        # Separate usage recorded with session_id=None rejects finalizing with session_id=S1
+        none_usage = _uid()
+        none_common = {**common, "usage_id": none_usage}
+        none_orig = billing_results.record_thread_usage_cost(
+            db, **none_common, session_id=None, observed_at=T1,
+        )
+        assert "session_id" not in none_orig["evidence"]
+        with pytest.raises(IdempotencyConflict):
+            billing_results.record_thread_usage_cost(
+                db, **none_common, session_id=S1, observed_at=T2,
+                amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+                provider_usage_ref=f"{prov_ref}-none",
+            )
+        assert len(db.cost_rows) == before + 3
+        none_fin = billing_results.record_thread_usage_cost(
+            db, **none_common, session_id=None, observed_at=T2,
+            amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+            provider_usage_ref=f"{prov_ref}-none",
+        )
+        assert none_fin["supersedes_cost_id"] == none_orig["id"]
+        assert "session_id" not in none_fin["evidence"]
+        assert len(db.cost_rows) == before + 4
+
+
+def test_billing_repository_enforces_normalized_evidence_session_identity():
+    t, A, S1, S2 = [str(UUID(int=i)) for i in range(1, 5)]
+    db = _FakeCostSQLDB(t)
+    base = dict(
+        tenant_id=t, case_id=A, order_id=None, business_key="usage:direct-session",
+        request_hash="a" * 64, cost_kind="MODEL", outcome="UNCONVERTED",
+        manual_remediation=False, quantity="1", unit="token",
+    )
+    orig = billing_repository.record_operational_cost(
+        db, cost_id=_uid(), **base, cost_status="INCOMPLETE",
+        amount_minor_units=None, currency=None, currency_scale_ref=None,
+        provider_usage_ref=None, occurred_at=T1.isoformat(),
+        evidence={"session_id": S1.upper(), "actual": False},
+    )
+    assert orig["evidence"]["session_id"] == S1
+    assert len(db.cost_rows) == 1
+
+    # UUID alias replays cleanly
+    replay = billing_repository.record_operational_cost(
+        db, cost_id=_uid(), **base, cost_status="INCOMPLETE",
+        amount_minor_units=None, currency=None, currency_scale_ref=None,
+        provider_usage_ref=None, occurred_at=T1.isoformat(),
+        evidence={"session_id": UUID(S1).hex, "actual": False},
+    )
+    assert replay == orig
+
+    # Different session or missing session conflicts on both replay and correction
+    for bad_ev in ({"session_id": S2}, {}):
+        with pytest.raises(IdempotencyConflict):
+            billing_repository.record_operational_cost(
+                db, cost_id=_uid(), **base, cost_status="INCOMPLETE",
+                amount_minor_units=None, currency=None, currency_scale_ref=None,
+                provider_usage_ref=None, occurred_at=T1.isoformat(),
+                evidence=bad_ev,
+            )
+        with pytest.raises(IdempotencyConflict):
+            billing_repository.record_operational_cost(
+                db, cost_id=_uid(), **base, cost_status="ACTUAL",
+                amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+                provider_usage_ref="dir-p1", occurred_at=T2.isoformat(),
+                evidence=bad_ev,
+            )
+        assert len(db.cost_rows) == 1
+
+    # Finalize with compact UUID alias succeeds and stores canonical lowercase session_id
+    fin = billing_repository.record_operational_cost(
+        db, cost_id=_uid(), **base, cost_status="ACTUAL",
+        amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+        provider_usage_ref="dir-p1", occurred_at=T2.isoformat(),
+        evidence={"session_id": UUID(S1).hex, "actual": True},
+    )
+    assert fin["supersedes_cost_id"] == orig["id"]
+    assert fin["evidence"]["session_id"] == S1
+    assert len(db.cost_rows) == 2
+
+    assert billing_repository.record_operational_cost(
+        db, cost_id=_uid(), **base, cost_status="ACTUAL",
+        amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+        provider_usage_ref="dir-p1", occurred_at=T2.isoformat(),
+        evidence={"session_id": S1.upper(), "actual": True},
+    ) == fin
+    with pytest.raises(IdempotencyConflict):
+        billing_repository.record_operational_cost(
+            db, cost_id=_uid(), **base, cost_status="ACTUAL",
+            amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+            provider_usage_ref="dir-p1", occurred_at=T2.isoformat(),
+            evidence={"session_id": S2, "actual": True},
+        )
+    assert len(db.cost_rows) == 2
+
+    # Separate key with no session_id stays backward compatible for evidence updates
+    no_sess = {**base, "business_key": "usage:direct-no-session"}
+    ns_orig = billing_repository.record_operational_cost(
+        db, cost_id=_uid(), **no_sess, cost_status="INCOMPLETE",
+        amount_minor_units=None, currency=None, currency_scale_ref=None,
+        provider_usage_ref=None, occurred_at=T1.isoformat(),
+        evidence={"actual": False},
+    )
+    with pytest.raises(IdempotencyConflict):
+        billing_repository.record_operational_cost(
+            db, cost_id=_uid(), **no_sess, cost_status="ACTUAL",
+            amount_minor_units=10, currency="TWD", currency_scale_ref="twd-v1",
+            provider_usage_ref="dir-ns1", occurred_at=T2.isoformat(),
+            evidence={"session_id": S1, "actual": True},
+        )
+    ns_fin = billing_repository.record_operational_cost(
+        db, cost_id=_uid(), **no_sess, cost_status="ACTUAL",
+        amount_minor_units=10, currency="TWD", currency_scale_ref="twd-v1",
+        provider_usage_ref="dir-ns1", occurred_at=T2.isoformat(),
+        evidence={"actual": True},
+    )
+    assert ns_fin["supersedes_cost_id"] == ns_orig["id"]
+    assert len(db.cost_rows) == 4

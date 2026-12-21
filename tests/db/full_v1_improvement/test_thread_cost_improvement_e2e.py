@@ -25,7 +25,7 @@ from db.repository import (
     voice_repository,
     work_repository,
 )
-from db.repository.errors import RepositoryError
+from db.repository.errors import IdempotencyConflict, RepositoryError
 from db.repository.full_v1 import thread_scope
 from services.authorization.repository import PostgresAuthorizationRepository, ref as auth_ref
 from services.authorization.service import AuthorizationService
@@ -1210,5 +1210,169 @@ def test_cost_provenance_separates_failed_non_order_and_unconverted_pg(thread_co
                 "UNCONVERTED": 1,
             }
             assert prov["missing_cost_is_not_zero"] is True
+    finally:
+        c.close()
+
+
+def test_same_channel_session_binding_replay_and_correction_pg(thread_cost_stores):
+    """[cost_replay] [metric_provenance]: same-channel session switch conflicts; UUID aliases replay/finalize."""
+    info = thread_cost_stores
+    store_a, actor = info["store_a"], info["actor"]
+    now = datetime.now(timezone.utc)
+    t0 = now - timedelta(hours=2)
+    t1 = now - timedelta(hours=1)
+    t2 = now - timedelta(minutes=30)
+    as_of_dt = now + timedelta(days=1)
+
+    c, session = _open_session(info)
+    try:
+        scope_a = _scope_open(session, store_a)
+        with session.command(scope_a) as ctx:
+            conn = ctx.conn
+            case_a = _uid()
+            case_repository.create_case(
+                conn, tenant_id=store_a, case_id=case_a, case_type="INQUIRY",
+                demand_revision=1, current_owner={"actor_kind": "AI_AGENT", "actor_id": actor},
+                next_step={"topic": "same-channel-session"},
+            )
+            conn.execute(
+                "UPDATE case_record SET created_at = %s WHERE tenant_id = %s AND id = %s",
+                (t0.isoformat(), store_a, case_a),
+            )
+            thread_id = _uid()
+            line_1 = _register_room(conn, store_a, thread_id, "LINE", [case_a])
+            s1 = line_1["session_id"]
+            s2 = _uid()
+            conversation_repository.register_session(
+                conn, thread_id=thread_id, conversation_id=line_1["conversation_id"],
+                session_id=s2, account_id=line_1["account_id"], channel="LINE",
+                external_ref=line_1["conversation_id"], provider_ref=s2,
+                case_ids=[case_a], session_case=None,
+            )
+
+            async_id = _uid()
+            conn.execute(
+                """INSERT INTO asynchronous_media_intake
+                       (tenant_id, id, case_id, source_event_id, producer_ref, payload_hash,
+                        media_kind, asset_ref, status, created_at)
+                   VALUES (%s, %s, %s, 'am-same-ch', 'line', repeat('e', 64), 'AUDIO_MESSAGE', 'obj://same', 'READY', %s)""",
+                (store_a, async_id, case_a, t0.isoformat()),
+            )
+            lease_ev = _uid()
+            outbox_inbox_repository.append_next_outbox_event(
+                conn, tenant_id=store_a, event_id=lease_ev,
+                aggregate_type="Thread", aggregate_id=thread_id,
+                event_type="Thread.LeaseEvent", schema_version="1.0",
+                payload={"state": "HUMAN_ACTIVE", "owner_epoch": 1},
+                occurred_at=t0.isoformat(), correlation_id=thread_id,
+            )
+            takeover_ev = _uid()
+            outbox_inbox_repository.append_next_outbox_event(
+                conn, tenant_id=store_a, event_id=takeover_ev,
+                aggregate_type="Case", aggregate_id=case_a,
+                event_type="Conversation.TAKEOVER", schema_version="1.0",
+                payload={}, occurred_at=t0.isoformat(), correlation_id=thread_id,
+            )
+
+            def _count() -> int:
+                return conn.execute(
+                    "SELECT count(*) FROM operational_cost_record WHERE tenant_id = %s",
+                    (store_a,),
+                ).fetchone()[0]
+
+            cases = [
+                ("ASYNC_MEDIA", async_id, "MODEL", 1, "token", None, "pg-sess-media"),
+                ("HUMAN_HANDOFF", lease_ev, "HUMAN", 5, "minutes", case_a, "pg-sess-lease"),
+                ("HUMAN_HANDOFF", takeover_ev, "HUMAN", 5, "minutes", case_a, "pg-sess-takeover"),
+            ]
+            for source_kind, ref_id, cost_kind, qty, unit, case_id, prov_ref in cases:
+                before = _count()
+                common = dict(
+                    thread_id=thread_id, source_kind=source_kind, source_ref_id=ref_id,
+                    usage_id=_uid(), cost_kind=cost_kind, quantity=qty, unit=unit,
+                    case_id=case_id,
+                )
+                inc = billing_results.record_thread_usage_cost(
+                    conn, **common, session_id=s1, observed_at=t1,
+                )
+                assert inc["evidence"]["channel"] == "LINE"
+                assert inc["evidence"]["session_id"] == s1
+                assert _count() == before + 1
+
+                for alias in (s1.upper(), UUID(s1).hex):
+                    replayed = billing_results.record_thread_usage_cost(
+                        conn, **common, session_id=alias, observed_at=t1,
+                    )
+                    assert replayed == inc
+                    assert _count() == before + 1
+
+                for bad_sess in (s2, None):
+                    with pytest.raises(IdempotencyConflict):
+                        with conn.transaction():
+                            billing_results.record_thread_usage_cost(
+                                conn, **common, session_id=bad_sess, observed_at=t1,
+                            )
+                    with pytest.raises(IdempotencyConflict):
+                        with conn.transaction():
+                            billing_results.record_thread_usage_cost(
+                                conn, **common, session_id=bad_sess, observed_at=t2,
+                                amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+                                provider_usage_ref=prov_ref,
+                            )
+                    assert _count() == before + 1
+
+                fin = billing_results.record_thread_usage_cost(
+                    conn, **common, session_id=s1.upper(), observed_at=t2,
+                    amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+                    provider_usage_ref=prov_ref,
+                )
+                assert fin["supersedes_cost_id"] == inc["id"]
+                assert fin["evidence"]["session_id"] == s1
+                assert fin["request_hash"] == inc["request_hash"]
+                assert _count() == before + 2
+
+                fin_replay = billing_results.record_thread_usage_cost(
+                    conn, **common, session_id=UUID(s1).hex, observed_at=t2,
+                    amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+                    provider_usage_ref=prov_ref,
+                )
+                assert fin_replay == fin
+                with pytest.raises(IdempotencyConflict):
+                    with conn.transaction():
+                        billing_results.record_thread_usage_cost(
+                            conn, **common, session_id=s2, observed_at=t2,
+                            amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+                            provider_usage_ref=prov_ref,
+                        )
+                assert _count() == before + 2
+
+                none_common = {**common, "usage_id": _uid()}
+                none_inc = billing_results.record_thread_usage_cost(
+                    conn, **none_common, session_id=None, observed_at=t1,
+                )
+                assert "session_id" not in none_inc["evidence"]
+                with pytest.raises(IdempotencyConflict):
+                    with conn.transaction():
+                        billing_results.record_thread_usage_cost(
+                            conn, **none_common, session_id=s1, observed_at=t2,
+                            amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+                            provider_usage_ref=f"{prov_ref}-none",
+                        )
+                assert _count() == before + 3
+                none_fin = billing_results.record_thread_usage_cost(
+                    conn, **none_common, session_id=None, observed_at=t2,
+                    amount_minor_units=30, currency="TWD", currency_scale_ref="twd-v1",
+                    provider_usage_ref=f"{prov_ref}-none",
+                )
+                assert none_fin["supersedes_cost_id"] == none_inc["id"]
+                assert "session_id" not in none_fin["evidence"]
+                assert _count() == before + 4
+
+        details = read_details(session, scope_a, before=as_of_dt)
+        assert details["missing_count"] == 0
+        assert len(details["costs"]) == 12
+        twd_group = next(g for g in details["groups"] if g["currency"] == "TWD" and g["currency_scale_ref"] == "twd-v1")
+        assert twd_group["metrics"]["AI_COST"]["amount_minor_units"] == "60"
+        assert twd_group["metrics"]["HUMAN"]["amount_minor_units"] == "120"
     finally:
         c.close()
