@@ -122,6 +122,22 @@ def read_lease_operation_evidence(
     ).fetchall()
     if len(rows) != 1:
         return rejected
+    # reply_lease 的 owner_epoch 對同一 Thread 只會有一列，正常情況下只有造成
+    # 該筆轉移的那一個操作鍵會以它為 resulting_epoch；若另一個不同的操作鍵
+    # 也聲稱同一個 resulting_epoch，代表至少有一邊是冒用他人轉移的證據，兩邊
+    # 皆不可信，一律回傳未驗證。BUSY／NO_ANSWER／DISCONNECT 在等待或持有期間
+    # 本就不推進 epoch，會合法地回報與當時 current owner_epoch 相同的值（可能
+    # 恰好等於另一次真正轉移的 resulting_epoch），排除在外才不會誤判為衝突。
+    if conn.execute(
+            """SELECT 1 FROM outbox_event
+               WHERE tenant_id = %s AND aggregate_type = 'Thread' AND aggregate_id = %s
+                 AND event_type = 'Thread.LeaseEvent' AND payload ->> 'event_id' <> %s
+                 AND payload ->> 'kind' NOT IN ('BUSY', 'NO_ANSWER', 'DISCONNECT')
+                 AND payload ->> 'owner_epoch' = %s
+               LIMIT 1""",
+            (tenant_id, thread_id, event_id, str(resulting_epoch)),
+    ).fetchone():
+        return rejected
     (payload, after_state, after_owner, after_attempt, accepted, connected,
      before_state, before_owner, before_attempt) = rows[0]
     actor = _ref(tenant_id, actor_id)
@@ -136,7 +152,8 @@ def read_lease_operation_evidence(
     if kind == "CLAIM":
         if (before_state not in _CLAIM_WAITING_STATES or after_state != "HUMAN_ACTIVE"
                 or after_owner != actor_id or before_owner == actor_id
-                or not accepted or not connected):
+                or not accepted or not connected
+                or payload.get("source") not in ("INBOX", "PBX")):
             return rejected
     else:
         if (before_state != "HUMAN_ACTIVE" or before_owner != actor_id

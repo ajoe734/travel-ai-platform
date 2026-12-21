@@ -1,5 +1,6 @@
 """正式 schema／app_role。以 ownership.apply_thread_event 實際寫入後，核對
 lease_operation_evidence.read_lease_operation_evidence 的唯讀查核結果。"""
+import json
 from dataclasses import replace
 
 import psycopg
@@ -229,11 +230,26 @@ def test_duplicate_event_id_is_rejected(conn, stores):
             kind="CLAIM", attempt=request.attempt, expected_epoch=3).verified is False
 
 
+def _insert_outbox_event(conn, *, tenant, thread, payload):
+    """以合法 INSERT（不 UPDATE 既有不可變列）安插一筆獨立操作鍵的 outbox 事件，
+    供下列測試安排矛盾或偽造資料；不經過 ownership.apply_thread_event，
+    不代表任何已授權的真實操作。"""
+    conn.execute(
+        """INSERT INTO outbox_event (tenant_id, id, aggregate_type, aggregate_id, sequence,
+               event_type, schema_version, payload, occurred_at)
+           SELECT %s, gen_random_uuid(), 'Thread', %s, COALESCE(max(sequence), 0) + 1,
+                  'Thread.LeaseEvent', '1.1', %s::jsonb, clock_timestamp()
+           FROM outbox_event WHERE tenant_id = %s AND aggregate_id = %s""",
+        (tenant, thread, json.dumps(payload), tenant, thread))
+
+
 def test_contradictory_outbox_payload_is_rejected(conn, stores):
-    """同鍵同人同 attempt，reply_lease 的前後兩列確實是 HUMAN_QUEUED(3) → HUMAN_ACTIVE(4)
-    且兩證據皆有值；但 outbox payload 本身被竄改為 state=AI_ACTIVE、accepted／connected=null，
-    與持久化的 reply_lease 歷史矛盾。查核須比對 payload 與實際歷史列而拒絕，
-    不能只因 reply_lease 的實際轉移本身合法就回報 verified=True。"""
+    """本人原始 CLAIM（claim_id）確實持久化 HUMAN_QUEUED(3) → HUMAN_ACTIVE(4) 且兩證據
+    皆有值；另一個操作鍵（contradiction_id）在合法不可變的 outbox 上以獨立 INSERT
+    （不 UPDATE claim_id 既有列）聲稱同一次轉移，但其 payload 本身與持久化的
+    reply_lease 歷史矛盾（state=AI_ACTIVE、accepted／connected=null）。查核須比對
+    payload 與實際歷史列而拒絕，不能只因 reply_lease 的實際轉移本身合法就回報
+    verified=True；本人原始 claim_id 的證據不受影響。"""
     actor, x, _ = stores
     tenant = x["store"]
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
@@ -242,18 +258,164 @@ def test_contradictory_outbox_payload_is_rejected(conn, stores):
         apply_thread_event(conn, request)
         apply_thread_event(conn, replace(request, kind="QUEUE", expected_epoch=2, event_id=uid()))
         claim_id = uid()
-        event, proof = _claim_event(request, event_id=claim_id, expected_epoch=3, actor_ref=ref(x, actor))
+        actor_ref = ref(x, actor)
+        event, proof = _claim_event(request, event_id=claim_id, expected_epoch=3, actor_ref=actor_ref)
         assert apply_thread_event(conn, event, read_evidence=lambda *_: proof)["state"] == "HUMAN_ACTIVE"
 
         before = _counts(conn, tenant, thread)
-        conn.execute(
-            """UPDATE outbox_event
-               SET payload = payload || '{"state":"AI_ACTIVE","accepted":null,"connected":null}'::jsonb
-               WHERE tenant_id=%s AND aggregate_id=%s AND event_type='Thread.LeaseEvent'
-                 AND payload ->> 'event_id' = %s""",
-            (tenant, thread, claim_id))
+        contradiction_id = uid()
+        _insert_outbox_event(conn, tenant=tenant, thread=thread, payload=dict(
+            event_id=contradiction_id, kind="CLAIM", source="INBOX", attempt=request.attempt,
+            actor=actor_ref, owner_epoch=4, state="AI_ACTIVE", accepted=None, connected=None, reads=None))
 
         assert read_lease_operation_evidence(
-            conn, tenant_id=tenant, thread_id=thread, event_id=claim_id,
+            conn, tenant_id=tenant, thread_id=thread, event_id=contradiction_id,
             kind="CLAIM", attempt=request.attempt, expected_epoch=3).verified is False
-        assert _counts(conn, tenant, thread) == before
+        assert _counts(conn, tenant, thread) == (before[0] + 1, before[1])
+
+
+def test_non_numeric_owner_epoch_is_rejected_without_aborting_transaction(conn, stores):
+    """payload.owner_epoch 被竄改為非數字字串時，查核只能以 Python 嚴格比對拒絕，
+    不能對 JSON 欄位直接 ::bigint 轉型而讓目前交易中止；同一交易隨後查核本人
+    原始 CLAIM 的正例仍須正常可用。"""
+    actor, x, _ = stores
+    tenant = x["store"]
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        _, request = start(conn, x)
+        thread = request.thread["id"]
+        apply_thread_event(conn, request)
+        apply_thread_event(conn, replace(request, kind="QUEUE", expected_epoch=2, event_id=uid()))
+        claim_id = uid()
+        actor_ref = ref(x, actor)
+        event, proof = _claim_event(request, event_id=claim_id, expected_epoch=3, actor_ref=actor_ref)
+        assert apply_thread_event(conn, event, read_evidence=lambda *_: proof)["state"] == "HUMAN_ACTIVE"
+
+        # 用遠離任何真實轉移的 epoch，避免與 claim_id 的 resulting_epoch(4) 衝突，
+        # 單純核對「owner_epoch 為非數字」本身不會讓交易中止。
+        bad_epoch_id = uid()
+        _insert_outbox_event(conn, tenant=tenant, thread=thread, payload=dict(
+            event_id=bad_epoch_id, kind="CLAIM", source="INBOX", attempt=request.attempt,
+            actor=actor_ref, owner_epoch="oops", state="HUMAN_ACTIVE",
+            accepted={"tenant_id": tenant, "id": uid()}, connected={"tenant_id": tenant, "id": uid()}, reads=None))
+
+        assert read_lease_operation_evidence(
+            conn, tenant_id=tenant, thread_id=thread, event_id=bad_epoch_id,
+            kind="CLAIM", attempt=request.attempt, expected_epoch=99).verified is False
+
+        # 同一交易可續查：本人原始 claim_id 的正例不受影響，交易未中止。
+        assert read_lease_operation_evidence(
+            conn, tenant_id=tenant, thread_id=thread, event_id=claim_id,
+            kind="CLAIM", attempt=request.attempt, expected_epoch=3).verified is True
+
+
+def test_conflicting_resulting_epoch_from_other_operation_key_is_rejected(conn, stores):
+    """K1 是本人真正完成的 CLAIM（HUMAN_QUEUED(3) → HUMAN_ACTIVE(4)）。K2 是另一個
+    獨立操作鍵，以合法 INSERT 複製 K1 的完整 payload（僅換 id、sequence、
+    payload.event_id），聲稱同一個 Thread 的同一個 resulting_epoch。reply_lease
+    在同一 epoch 只會有一列，不可能有兩個操作鍵各自造成它；查核不能只因為
+    各自只查到一列就都回報 verified=True —— K2 從未有自己的轉移，而 K1 與 K2
+    同時聲稱同一轉移本身就是矛盾證據，兩者皆須回報未驗證。"""
+    actor, x, _ = stores
+    tenant = x["store"]
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        _, request = start(conn, x)
+        thread = request.thread["id"]
+        apply_thread_event(conn, request)
+        apply_thread_event(conn, replace(request, kind="QUEUE", expected_epoch=2, event_id=uid()))
+        claim_id_k1 = uid()
+        actor_ref = ref(x, actor)
+        event, proof = _claim_event(request, event_id=claim_id_k1, expected_epoch=3, actor_ref=actor_ref)
+        assert apply_thread_event(conn, event, read_evidence=lambda *_: proof)["state"] == "HUMAN_ACTIVE"
+
+        before = _counts(conn, tenant, thread)
+        claim_id_k2 = uid()
+        conn.execute(
+            """INSERT INTO outbox_event (tenant_id, id, aggregate_type, aggregate_id, sequence,
+                   event_type, schema_version, payload, occurred_at)
+               SELECT tenant_id, gen_random_uuid(), aggregate_type, aggregate_id,
+                      (SELECT max(sequence) + 1 FROM outbox_event
+                        WHERE tenant_id = %s AND aggregate_id = %s),
+                      event_type, schema_version, payload || jsonb_build_object('event_id', %s::text),
+                      occurred_at
+               FROM outbox_event
+               WHERE tenant_id = %s AND aggregate_id = %s AND event_type = 'Thread.LeaseEvent'
+                 AND payload ->> 'event_id' = %s""",
+            (tenant, thread, claim_id_k2, tenant, thread, claim_id_k1))
+
+        assert read_lease_operation_evidence(
+            conn, tenant_id=tenant, thread_id=thread, event_id=claim_id_k1,
+            kind="CLAIM", attempt=request.attempt, expected_epoch=3).verified is False
+        assert read_lease_operation_evidence(
+            conn, tenant_id=tenant, thread_id=thread, event_id=claim_id_k2,
+            kind="CLAIM", attempt=request.attempt, expected_epoch=3).verified is False
+        assert _counts(conn, tenant, thread) == (before[0] + 1, before[1])
+
+
+def test_busy_or_disconnect_does_not_create_false_epoch_conflict(conn, stores):
+    """BUSY／NO_ANSWER／DISCONNECT 在等待或持有期間本就不推進 epoch
+    （ownership.transition_lease 直接回傳 current），因此可能合法地回報與
+    另一次真正轉移相同的 owner_epoch（例如 CLAIM 成功後、持有者尚未交還前就
+    斷線，兩者的 outbox payload.owner_epoch 皆為持有中的那個 epoch）。這類事件
+    必須從衝突偵測中排除，否則本人原始 CLAIM 的正例會被不相干的 DISCONNECT
+    誤判為衝突而回報未驗證。"""
+    actor, x, _ = stores
+    tenant = x["store"]
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        _, request = start(conn, x)
+        thread = request.thread["id"]
+        apply_thread_event(conn, request)
+        apply_thread_event(conn, replace(request, kind="QUEUE", expected_epoch=2, event_id=uid()))
+        claim_id = uid()
+        actor_ref = ref(x, actor)
+        event, proof = _claim_event(request, event_id=claim_id, expected_epoch=3, actor_ref=actor_ref)
+        assert apply_thread_event(conn, event, read_evidence=lambda *_: proof)["state"] == "HUMAN_ACTIVE"
+        assert read_lease_operation_evidence(
+            conn, tenant_id=tenant, thread_id=thread, event_id=claim_id,
+            kind="CLAIM", attempt=request.attempt, expected_epoch=3).verified is True
+
+        disconnect = replace(request, kind="DISCONNECT", event_id=uid(), expected_epoch=4, actor=actor_ref)
+        assert apply_thread_event(conn, disconnect)["state"] == "HUMAN_ACTIVE"
+
+        # DISCONNECT 與 claim_id 的 resulting_epoch(4) 相同，但本就不是衝突轉移，
+        # 本人原始 CLAIM 的正例仍須維持已驗證。
+        assert read_lease_operation_evidence(
+            conn, tenant_id=tenant, thread_id=thread, event_id=claim_id,
+            kind="CLAIM", attempt=request.attempt, expected_epoch=3).verified is True
+
+
+def test_claim_evidence_requires_verified_claim_source(conn, stores):
+    """services.application.threads.ThreadRuntime.workbench 與
+    ownership.verified_claim 的正式寫入路徑只接受 CLAIM source 為
+    INBOX／PBX；單筆、不與任何其他操作鍵衝突的偽造 CLAIM 事件若
+    payload.source=None，查核端必須比照拒絕，不能只核對 state／epoch／actor／
+    證據就放行一個不可能經由正式路徑產生的來源。"""
+    actor, x, _ = stores
+    tenant = x["store"]
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        _, request = start(conn, x)
+        thread = request.thread["id"]
+        apply_thread_event(conn, request)
+        apply_thread_event(conn, replace(request, kind="QUEUE", expected_epoch=2, event_id=uid()))
+
+        actor_ref = ref(x, actor)
+        accepted = {"tenant_id": tenant, "id": uid()}
+        connected = {"tenant_id": tenant, "id": uid()}
+        # 正式 apply_thread_event 的 verified_claim 一律拒絕 source 非 INBOX／PBX
+        # 的 CLAIM，因此無法由正式路徑產生這種 reply_lease 列；這裡以合法 INSERT
+        # 直接安排該筆歷史列，模擬繞過應用層驗證、直接寫入的偽造轉移。
+        conn.execute(
+            """INSERT INTO reply_lease (tenant_id, thread_id, owner_epoch, owner_id, state,
+                   expires_at, handoff_attempt, accepted_evidence, connected_evidence)
+               VALUES (%s, %s, 4, %s, 'HUMAN_ACTIVE', clock_timestamp() + interval '1 hour',
+                       %s, %s, %s)""",
+            (tenant, thread, actor, request.attempt["id"], accepted["id"], connected["id"]))
+
+        forged_id = uid()
+        _insert_outbox_event(conn, tenant=tenant, thread=thread, payload=dict(
+            event_id=forged_id, kind="CLAIM", source=None, attempt=request.attempt,
+            actor=actor_ref, owner_epoch=4, state="HUMAN_ACTIVE",
+            accepted=accepted, connected=connected, reads=None))
+
+        assert read_lease_operation_evidence(
+            conn, tenant_id=tenant, thread_id=thread, event_id=forged_id,
+            kind="CLAIM", attempt=request.attempt, expected_epoch=3).verified is False
