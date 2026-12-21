@@ -16,7 +16,7 @@ run_attempt 須為正整數或無前導零的正整數字串。雙方明列時�
 059 另需供應商測試或正式環境收據的 非空 account_scope。
 operations 陣列必須恰含 read、write、verify、transfer 各一次，順序不限。
 缺項逐一列為 missing_operation_<名稱>，重複、未知或格式錯誤亦保留 external_pending。
-047 需 device_test 或 production 的非模擬資料來源，以及收據的
+047 需 device_test 或 production 的實機資料來源（清單與收據必須一致），以及收據的
 external_evidence: ["mobile_device"]；060 同樣需實機環境與
 external_evidence: ["physical_keyboard", "zoom", "no_audio"]。同一收據可
 同時保存兩列的外證；缺項或模擬成功均保留 external_pending。
@@ -49,6 +49,9 @@ DEVICE_EVIDENCE = {
     "V1-AT-060": ("physical_keyboard", "zoom", "no_audio"),
 }
 DEVICE_ENVIRONMENTS = ("device_test", "production")
+PHYSICAL_DEVICE_SOURCE = re.compile(r"(?:\bphysical(?:\s+(?:mobile|phone))?\s+device\b|實機)", re.IGNORECASE)
+SIMULATED_DEVICE_SOURCE = re.compile(
+    r"(?:\bsimulat(?:e|ed|ion|or)\b|\bemulat(?:e|ed|ion|or)\b|模擬)", re.IGNORECASE)
 STATUSES = ("passed", "failed", "skipped", "not_run", "external_pending")
 PYTEST_RESULT = re.compile(r"(?<!\S)(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?=$|\s)")
 PYTEST_PROGRESS = re.compile(r"\s+\[\s*\d+%\]\s*$")
@@ -73,6 +76,13 @@ def manifest_row_sha256(row):
 
 def present(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def is_physical_device_source(value):
+    """實機證據要明示實機，且不能同時宣稱為模擬器。"""
+    return (present(value)
+            and PHYSICAL_DEVICE_SOURCE.search(value) is not None
+            and SIMULATED_DEVICE_SOURCE.search(value) is None)
 
 
 def read_matrix(path=MATRIX, index=INDEX, *, require_index=False):
@@ -426,8 +436,10 @@ def check_row(row, spec, sha, prepared, cache, bindings, json_claims, directory)
         if (row["environment"] not in DEVICE_ENVIRONMENTS
                 or receipt.get("environment") != row["environment"]):
             issues.append("missing_external_device_environment")
-        data_source = row["data_source"].casefold()
-        if any(marker in data_source for marker in ("fixture", "mock", "synthetic", "合成")):
+        # 自由文字「不是 mock」不足以證明實機；清單與收據都要正向聲明
+        # physical device（或實機），並拒絕與模擬器相衝突的來源。
+        if not (is_physical_device_source(row["data_source"])
+                and is_physical_device_source(receipt.get("data_source"))):
             issues.append("missing_external_device_source")
         evidence = receipt.get("external_evidence")
         valid_list = isinstance(evidence, list)

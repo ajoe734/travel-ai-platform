@@ -39,6 +39,7 @@ def sample(tmp_path):
                    receipt="device.json")
     write(tmp_path / "device.json",
           dict(receipt, run_id="synthetic-device", environment="device_test",
+               data_source="physical device interaction",
                external_evidence=["mobile_device", "physical_keyboard", "zoom", "no_audio"],
                log="\n".join(row["case"] + " PASSED [100%]" for row in device_rows)))
     external = next(row for row in rows if row["id"] == "V1-AT-059")
@@ -175,6 +176,37 @@ def test_mock_cannot_prove_physical_device_interaction(tmp_path, sample, key, re
     assert "missing_external_device_source" in result["issues"]
     for item in required:
         assert f"missing_external_evidence_{item}" in result["issues"]
+
+
+@pytest.mark.parametrize("source", ["mobile simulator", "Android emulator", "手機模擬器"])
+def test_simulator_cannot_prove_physical_device_interaction(tmp_path, sample, source):
+    """正式 CLI 不得將一致宣稱的模擬器收據誤認為實機證據。"""
+    rows, _ = sample
+    for row in rows:
+        if row["id"] in ("V1-AT-047", "V1-AT-060"):
+            row["data_source"] = source
+    receipt = json.loads((tmp_path / "device.json").read_text(encoding="utf-8"))
+    write(tmp_path / "device.json", {**receipt, "data_source": source})
+    process = run(tmp_path, rows)
+    assert process.returncode == 1, process.stderr
+    report = json.loads(process.stdout)
+    assert report["counts"]["passed"] == TOTAL - 2
+    for key in ("V1-AT-047", "V1-AT-060"):
+        result = next(item for item in report["rows"] if item["id"] == key)
+        assert result["status"] == "external_pending"
+        assert "missing_external_device_source" in result["issues"]
+
+
+def test_device_receipt_must_positively_identify_physical_source(tmp_path, sample):
+    rows, _ = sample
+    receipt = json.loads((tmp_path / "device.json").read_text(encoding="utf-8"))
+    receipt.pop("data_source")
+    write(tmp_path / "device.json", receipt)
+    report = audit(tmp_path, rows)
+    for key in ("V1-AT-047", "V1-AT-060"):
+        result = next(item for item in report["rows"] if item["id"] == key)
+        assert result["status"] == "external_pending"
+        assert "missing_external_device_source" in result["issues"]
 
 
 @pytest.mark.parametrize("key, evidence, expected", [
