@@ -317,10 +317,12 @@ class Application:
             self._require(context, "workbench:read", subject=_MERCHANT)
             if method == "POST":
                 self._require(context, "workbench:write", subject=_MERCHANT)
-            if self._journey is None:
-                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝案件服務")
             if query:
                 raise InvalidApplicationRequest("不接受額外案件參數")
+            if self._journey is None:
+                if self._threads and parts[3] == "trace":
+                    return 200, self._threads.work_trace(context, parts[2])
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝案件服務")
             body = self._body(environ) if method == "POST" else {}
             return 200, self._journey(context, parts[2], parts[3], body, environ.get("HTTP_IDEMPOTENCY_KEY", ""))
         if method == "GET" and parts in {("v1", "workbench", "home"), ("v1", "works")}:

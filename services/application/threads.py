@@ -82,6 +82,35 @@ class ThreadRuntime:
     replies: Callable | None = None
     voice: Callable | None = None
     turns: Callable | None = None
+    provider_allowed: Callable | None = None
+
+    def require_provider(self, conn, context, action, route):
+        if not route:
+            unavailable()
+        if self.environment == "PRODUCTION" and (
+            not self.provider_allowed or self.provider_allowed(conn, context, action, route) is not True
+        ):
+            unavailable()
+
+    def work_trace(self, context, work_id):
+        from .journey import trace
+        try:
+            if str(UUID(work_id)) != work_id:
+                raise ValueError
+        except ValueError as exc:
+            raise InvalidApplicationRequest("工作識別無效") from exc
+        with self.connect() as conn, full_v1.store_transaction(
+            conn, tenant_id=context.tenant_id, actor_id=context.actor["actor_id"]
+        ):
+            if (repository.scope(conn) != (context.tenant_id, self.environment)
+                    or self.authorize(conn, context, work_id, "work.trace") is not True):
+                raise PermissionError
+            view = trace(conn, context.tenant_id, work_id)
+            view["threads"] = [tid for tid, in conn.execute(
+                "SELECT thread_id::text FROM thread_case WHERE tenant_id=%s AND case_id=%s ORDER BY thread_id",
+                (context.tenant_id, view["case_id"]))
+                if self.authorize(conn, context, tid, "timeline") is True]
+            return view
 
     @contextmanager
     def transaction(self, context, thread, action):
@@ -125,8 +154,7 @@ class ThreadRuntime:
                     for c in history["conversations"]):
                 raise PermissionError
             route = self.voice(conn, context, session)
-            if not route:
-                unavailable()
+            self.require_provider(conn, context, action, route)
             gateway, destination = route
         from connectors.voice_gateway.types import VerificationTier
         resolved, _ = gateway._current(context.tenant_id, session["provider_session_ref"])
@@ -194,8 +222,7 @@ class ThreadRuntime:
         if any(e["event_id"] == key for e in history["events"]):
             raise ValueError("duplicate reply")
         route = self.replies(conn, context, cause)
-        if route is None:
-            unavailable()
+        self.require_provider(conn, context, "reply", route)
         now = ownership.database_now(conn)
         result = text.record_text_human_reply_event(
             adapter=route.adapter, thread=history, session_id=cause["session"]["id"],
@@ -220,8 +247,9 @@ class ThreadRuntime:
             unavailable()
         with self.transaction(context, thread, "inbound") as conn:
             route = self.channels(conn, context, thread, provider)
+            self.require_provider(conn, context, "inbound", route)
             now = ownership.database_now(conn)
-        if not route or route.account.connector_account_id is None:
+        if route.account.connector_account_id is None:
             unavailable()
         if route.account.tenant_id != context.tenant_id or route.account.environment != self.environment:
             raise PermissionError
@@ -247,8 +275,7 @@ class ThreadRuntime:
 
         with transaction() as conn:
             options = self.turns(conn, context, thread, session_id)
-        if not options:
-            unavailable()
+            self.require_provider(conn, context, "turn", options)
         options = dict(options)
         reader = options.pop("read")
         delivery = options.pop("delivery", None)
@@ -275,7 +302,12 @@ class ThreadRuntime:
             def quote_request(binding):
                 if not quote:
                     unavailable()
-                return quote(binding)
+                request = quote(binding)
+                if self.environment == "PRODUCTION":
+                    for connector in (request.price_connector, request.inventory_connector):
+                        if getattr(getattr(connector, "account", None), "environment", "").upper() != "PRODUCTION":
+                            unavailable()
+                return request
 
             if retrieval:
                 def access():
@@ -376,9 +408,13 @@ class _Ingress:
         self.route.acknowledge_provider(receipt)
 
 
-def create_application(*, sessions, workbench, threads):
+def create_application(*, sessions, repository, connector, threads):
     """正式組裝不載入 dev bootstrap、合成帳號或離線 provider。"""
+    from services.workbench.service import WorkbenchService
+    from services.workbench.repository import PostgresWorkbenchRepository
     if (isinstance(sessions, StaticSessionResolver) or not callable(getattr(sessions, "resolve", None))
-            or threads.environment != "PRODUCTION" or not callable(threads.authorize)):
+            or threads.environment != "PRODUCTION" or not callable(threads.authorize)
+            or not callable(threads.provider_allowed) or not isinstance(repository, PostgresWorkbenchRepository)
+            or not connector or getattr(getattr(connector, "account", None), "environment", "").upper() != "PRODUCTION"):
         raise ValueError("需要正式登入與對話授權")
-    return Application(sessions=sessions, workbench=workbench, threads=threads)
+    return Application(sessions=sessions, workbench=WorkbenchService(repository, connector), threads=threads)

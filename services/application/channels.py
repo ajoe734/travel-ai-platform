@@ -25,6 +25,9 @@ class IntakeAuthority:
 
 def apply(conn, store, context, action, body, key, now):
     tenant, case = store["store"], store["case"]
+    if ("journeys:offline" not in context.capabilities or context.tenant_id != tenant
+            or not conn.execute("SELECT 1 FROM tenant WHERE id=%s AND environment='TEST'", (tenant,)).fetchone()):
+        raise PermissionError
     ids = identity(store)
     subject = Subject(tenant, "DIRECT", ids.subject_id)
     resolver = PersistentIdentityResolver(conn, lambda who: ids if who == subject else None)
