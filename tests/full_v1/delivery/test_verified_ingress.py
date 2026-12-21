@@ -10,6 +10,7 @@ import pytest
 from psycopg.pq import TransactionStatus
 
 from connectors.messaging import (
+    ReplayConflictError,
     ScopeMismatchError,
     TextChannelAdapter,
     VerifiedInboundTextEnvelope,
@@ -361,3 +362,65 @@ def test_previous_thread_appends_for_same_account_but_rejects_cross_account_befo
             acknowledge=lambda receipt: acknowledgements.append(receipt.outcome),
         )
     assert conn.calls == acknowledgements == resolved == []
+
+
+@pytest.mark.parametrize(
+    "changed",
+    (
+        lambda ingress: replace(ingress, envelope=replace(ingress.envelope, text="不同文字")),
+        lambda ingress: replace(ingress, binding=replace(ingress.binding, actor_id=uid(75))),
+    ),
+    ids=("different-text", "different-actor"),
+)
+def test_known_projection_conflict_with_same_capture_hash_is_not_acknowledged(changed):
+    conn = ObservableConnection()
+    acknowledged: list[str] = []
+    first = receive(
+        Verifier(verified(), []),
+        conn=conn,
+        inbox_event_id=uid(51),
+        event_id=uid(11),
+        acknowledge=lambda receipt: acknowledged.append(receipt.outcome),
+    )
+    assert first.receipt.outcome == "CREATED"
+    conn.calls.clear()
+
+    with pytest.raises(ReplayConflictError, match="same source_event_id replayed"):
+        receive(
+            Verifier(changed(verified()), []),
+            conn=conn,
+            inbox_event_id=uid(52),
+            event_id=uid(11),
+            previous_thread=first.mapped.thread,
+            acknowledge=lambda receipt: acknowledged.append(receipt.outcome),
+        )
+
+    assert acknowledged == ["CREATED"]
+    assert conn.calls == ["SELECT", "INSERT", "SELECT", "COMMIT"]
+
+
+def test_same_content_replay_acknowledges_durable_duplicate_without_continuation():
+    conn = ObservableConnection()
+    acknowledged: list[str] = []
+    first = receive(
+        Verifier(verified(), []),
+        conn=conn,
+        inbox_event_id=uid(51),
+        event_id=uid(11),
+        acknowledge=lambda receipt: acknowledged.append(receipt.outcome),
+    )
+    conn.calls.clear()
+
+    replay = receive(
+        Verifier(verified(), []),
+        conn=conn,
+        inbox_event_id=uid(52),
+        event_id=uid(12),
+        previous_thread=first.mapped.thread,
+        acknowledge=lambda receipt: acknowledged.append(receipt.outcome),
+    )
+
+    assert replay.receipt.outcome == "DUPLICATE"
+    assert replay.continuation is None and replay.acknowledged
+    assert acknowledged == ["CREATED", "DUPLICATE"]
+    assert conn.calls == ["SELECT", "INSERT", "SELECT", "COMMIT"]

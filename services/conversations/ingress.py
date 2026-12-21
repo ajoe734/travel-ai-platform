@@ -139,6 +139,7 @@ def receive_verified_text_inbound(
     # This invokes adapter scope/capability checks and produces the immutable
     # capture consumed by the pre-existing durable inbox boundary.  It never
     # resolves a Case before that submission succeeds.
+    projection_conflict: ReplayConflictError | None = None
     try:
         mapped = ingest_text_inbound(
             adapter=verified.adapter,
@@ -148,11 +149,12 @@ def receive_verified_text_inbound(
             previous_thread=previous_thread,
             resolver=None,
         )
-    except ReplayConflictError:
+    except ReplayConflictError as exc:
         # Scope validation above must not be bypassed.  The sole exception is
         # an in-memory changed-content replay: remap its trusted capture with
         # no prior projection so the shared durable inbox can quarantine the
         # source-key/raw-hash conflict under its transaction.
+        projection_conflict = exc
         mapped = ingest_text_inbound(
             adapter=verified.adapter,
             envelope=verified.envelope,
@@ -178,6 +180,14 @@ def receive_verified_text_inbound(
         )
     if receipt.outcome == "CONFLICT":
         return VerifiedIngressResult(receipt, mapped, None, False)
+    if projection_conflict is not None:
+        # The durable inbox can only compare its capture hash.  A changed
+        # message text or binding may retain that hash, yet still conflict
+        # with the known conversation projection.  Preserve that formal
+        # mapping rejection rather than turning it into a durable duplicate
+        # response (and ACK).  Different raw content has already returned
+        # above through the shared inbox conflict/quarantine path.
+        raise projection_conflict
 
     # The shared inbox has either committed this source event or proven it is
     # the same durable event.  Only now may the transport response be sent.
