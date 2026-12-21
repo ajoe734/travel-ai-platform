@@ -36,6 +36,17 @@ reply_owner_epoch 取自 Thread 事件與租約各自的 owner_epoch，與閘道
 connected_evidence_ref 為同租戶引用，轉接與接通憑證分別映射至 transfer_id 和
 provider_result_ref。以真人活動當下 checked_at 核對 expires_at。HUMAN_ACTIVE
 表示當時 AI 無回覆權，實際通話、真人活動來源及禁言效果仍待母卡實測。
+UCV-AT-008 依 HANDBACK_FIELDS 各列一筆去識別摘要。sequence 是同次交還的
+稽核先後序號，不混用不同系統的原生流水號。共用本地 transfer_id、媒體連線、
+租戶及 Thread。owner_epoch 是閘道版本，reply_owner_epoch 是 Thread 租約版本。
+CLAIM 摘錄 PBX 接手憑證、租約 expires_at 及先前 AI 租約的 prior_ai_ref。
+RETURN、RESUME 的 checked_at 取自租約檢查時間。真人期間各取一筆
+HUMAN_RESPONSE、source_change 與 open_work 作為重讀對照。RETURN 進入
+AI_RESUME_PENDING。依 ownership.read_resume_evidence 順序記錄五筆讀取，
+event_id 即各讀取憑證的同租戶 ID，對應 RESUME 的五個 *_read。摘錄
+AgentContext 1.1 的 latest_events、binding.identity_grant、binding.work、
+work_revision、receipts 及來源變更證據，不存原文。RESUME 取得 AI_ACTIVE
+後，閘道 human_owner_released 的 refreshed_state_ref 必須指向 RESUME。
 UCV-AT-011 每份收據追蹤一個已驗證來源。verified_ingress 的 event_id 是各次
 投遞紀錄 ID，須有一次 CREATED 及至少一次 DUPLICATE，均為 commit 後 ACK。
 依 ADR 0007，租戶、環境沿用本列，SOURCE_FIELDS 取自相同 inbox capture，
@@ -430,6 +441,105 @@ def check_replay(events, refs):
     return issues
 
 
+RESUME_READS = ("updates", "sources", "authorization", "work", "receipts")
+WORK_FIELDS = {"work_id", "work_revision", "status"}
+SOURCE_CHANGE_FIELDS = {"source_id", "source_revision"}
+HANDBACK_FIELDS = {
+    "CLAIM": {"state", "source", "outcome", "expires_at", "actor_id", "prior_ai_ref", "accepted_evidence_ref",
+              "connected_evidence_ref"},
+    "HUMAN_RESPONSE": {"actor_kind", "actor_id", "visibility"},
+    "source_change": {*SOURCE_CHANGE_FIELDS, "previous_revision"},
+    "open_work": WORK_FIELDS,
+    "RETURN": {"state", "actor_id", "checked_at", "claim_event_id"},
+    "updates": {"latest_event_id"},
+    "sources": {*SOURCE_CHANGE_FIELDS, "change_event_id"},
+    "authorization": {"identity_grant_ref"},
+    "work": {*WORK_FIELDS, "work_event_id"},
+    "receipts": {"receipt_ref"},
+    "RESUME": {"state", "actor_id", "checked_at", "return_event_id", "identity_grant_ref",
+               *(name + "_read" for name in RESUME_READS)},
+    "human_owner_released": {"refreshed_state_ref", "human_actor_ref"},
+}
+
+
+def check_handback(events, refs):
+    issues = []
+    for role, fields in HANDBACK_FIELDS.items():
+        if role not in events:
+            issues.append("missing_" + role)
+            continue
+        event = events[role]
+        for field in (*fields, "sequence", "transfer_id", "reply_owner_epoch", "owner_epoch"):
+            value = event.get(field)
+            if field in ("sequence", "reply_owner_epoch", "owner_epoch", "work_revision"):
+                valid = type(value) is int and value > 0
+            else:
+                valid = shared.present(value)
+            if not valid:
+                issues.append(f"invalid_{role}_{field}")
+    if issues:
+        return issues
+
+    claim, returned, resumed, released = (events[k] for k in (
+        "CLAIM", "RETURN", "RESUME", "human_owner_released"))
+    snapshots = ("HUMAN_RESPONSE", "source_change", "open_work")
+    seq = {role: event["sequence"] for role, event in events.items()}
+    chain = ("RETURN", *RESUME_READS, "RESUME", "human_owner_released")
+    if (len(set(seq.values())) != len(seq)
+            or any(not seq["CLAIM"] < seq[k] < seq["RETURN"] for k in snapshots)
+            or any(seq[a] >= seq[b] for a, b in zip(chain, chain[1:]))):
+        issues.append("invalid_handback_order")
+
+    for role, event in events.items():
+        if any(event.get(k) != claim.get(k) for k in (
+                "transfer_id", "channel", "channel_session_id", "media_source")):
+            issues.append("handback_session_mismatch")
+            break
+    # RETURN、RESUME 各提升一次 Thread epoch，閘道只在 release 時提升。
+    epoch = claim["reply_owner_epoch"]
+    for role, event in events.items():
+        offset = 0 if role in ("CLAIM", *snapshots) else 1 if role in ("RETURN", *RESUME_READS) else 2
+        if (event["reply_owner_epoch"] != epoch + offset
+                or event["owner_epoch"] != claim["owner_epoch"] + (role == "human_owner_released")):
+            issues.append("invalid_handback_epoch")
+            break
+
+    human = events["HUMAN_RESPONSE"]
+    start, end = expiry(returned["checked_at"]), expiry(resumed["checked_at"])
+    expires = expiry(claim["expires_at"])
+    if not start or not end or not expires or not start <= end < expires:
+        issues.append("invalid_handback_lease_time")
+    if (claim["state"] != "HUMAN_ACTIVE" or claim["source"] != "PBX" or claim["outcome"] != "BRIDGED"
+            or human["visibility"] != "traveler_visible" or human["actor_id"] == "transfer:" + claim["transfer_id"]
+            or claim["transfer_id"] in (claim["accepted_evidence_ref"], claim["connected_evidence_ref"])
+            or claim["connected_evidence_ref"] != refs.get("provider_receipt")
+            or human["actor_kind"] != "EMPLOYEE" or human["actor_id"] != claim["actor_id"]
+            or returned["claim_event_id"] != claim.get("event_id")
+            or returned["actor_id"] != claim["actor_id"] or returned["state"] != "AI_RESUME_PENDING"):
+        issues.append("invalid_human_return")
+
+    change, work = events["source_change"], events["open_work"]
+    if (events["updates"]["latest_event_id"] != human.get("event_id")
+            or change["previous_revision"] == change["source_revision"]
+            or events["sources"]["change_event_id"] != change.get("event_id")
+            or any(events["sources"][k] != change[k] for k in SOURCE_CHANGE_FIELDS)
+            or work["status"] not in ("DRAFT", "RUNNING", "WAITING_INPUT", "WAITING_DECISION",
+                                      "WAITING_EXTERNAL", "VERIFYING", "PARTIAL")
+            or events["work"]["work_event_id"] != work.get("event_id")
+            or any(events["work"][k] != work[k] for k in WORK_FIELDS)
+            or events["receipts"]["receipt_ref"] != refs.get("operation_receipt")):
+        issues.append("invalid_handback_context")
+    if (resumed["state"] != "AI_ACTIVE" or resumed["actor_id"] != claim["prior_ai_ref"]
+            or resumed["actor_id"] == claim["actor_id"]
+            or resumed["return_event_id"] != returned.get("event_id")
+            or resumed["identity_grant_ref"] != events["authorization"]["identity_grant_ref"]
+            or any(resumed[k + "_read"] != events[k].get("event_id") for k in RESUME_READS)
+            or released["refreshed_state_ref"] != resumed.get("event_id")
+            or released["human_actor_ref"] != claim["actor_id"]):
+        issues.append("invalid_ai_resume")
+    return issues
+
+
 def check_events(key, receipt, simulated):
     issues = []
     for field in LINKS:
@@ -443,6 +553,7 @@ def check_events(key, receipt, simulated):
         if key == "UCV-AT-011":
             issues.extend(check_replay([], receipt.get("refs")))
         return issues
+    handback_events = {}
     replay_events = []
     reconciliation_events = {}
     transfer_events = {}
@@ -493,6 +604,16 @@ def check_events(key, receipt, simulated):
                 if role in transfer_events:
                     issues.append("duplicate_" + role)
                 transfer_events[role] = event
+        if key == "UCV-AT-008":
+            role = event.get("event_type")
+            if channel not in MEDIA or not isinstance(role, str) or role not in HANDBACK_FIELDS:
+                issues.append(prefix + "invalid_handback_event")
+            else:
+                allowed_fields.update({"event_type", "sequence", "transfer_id", "reply_owner_epoch",
+                                       *HANDBACK_FIELDS[role]})
+                if role in handback_events:
+                    issues.append("duplicate_" + role)
+                handback_events[role] = event
         if key == "UCV-AT-011":
             role = event.get("event_type")
             if not isinstance(role, str) or role not in REPLAY_FIELDS:
@@ -529,7 +650,10 @@ def check_events(key, receipt, simulated):
             issues.append("missing_text_voice")
     elif key == "UCV-AT-007":
         issues.extend(check_transfer(transfer_events, receipt.get("refs")))
-    elif key in ("UCV-AT-008", "UCV-AT-009") and not channels.intersection(MEDIA):
+    elif key == "UCV-AT-008":
+        refs = receipt.get("refs")
+        issues.extend(check_handback(handback_events, refs if isinstance(refs, dict) else {}))
+    elif key == "UCV-AT-009" and not channels.intersection(MEDIA):
         issues.append("missing_voice")
     elif key == "UCV-AT-011":
         issues.extend(check_replay(replay_events, receipt.get("refs")))
