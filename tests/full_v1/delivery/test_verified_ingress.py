@@ -327,6 +327,12 @@ def test_shared_channel_adapter_conflict_is_durable_but_never_acknowledged():
     assert adapter.calls == ["verify", "normalize", "account", "persist"]
 
 
+def _captured_media(normalized, reference):
+    payload = {**normalized.raw_payload, "media": [dict(reference)]}
+    return replace(normalized, media_references=(dict(reference),), raw_payload=payload,
+                   raw_hash=_canonical_hash(payload))
+
+
 @pytest.mark.parametrize(
     ("mutate", "error"),
     (
@@ -339,6 +345,9 @@ def test_shared_channel_adapter_conflict_is_durable_but_never_acknowledged():
                                             "purpose": "TRANSCRIBE", "retention": "METADATA_ONLY"},),
             raw_payload=payload, raw_hash=_canonical_hash(payload),
         ))({**normalized.raw_payload, "media": None}), "media references must be bound"),
+        (lambda normalized: _captured_media(normalized, {
+            "content_ref": "", "content_hash": "not-a-hash", "purpose": "", "retention": "BOGUS",
+        }), "media references contain invalid metadata"),
     ),
 )
 def test_shared_receiver_rejects_unbound_normalized_capture_before_persistence_or_ack(mutate, error):

@@ -10,6 +10,7 @@ from db.repository import full_v1
 from db.repository.full_v1 import thread_scope
 from db.seeds import full_v1 as seed
 from services.conversations.delivery import DeliveryReceipt, submit_customer_reply
+from services.conversations.identity_link import IdentityLinkDenied
 from tests.db.full_v1_authorization.test_identity_link_reader import _binding, _grant, _room
 
 
@@ -43,11 +44,11 @@ def delivery_scope(conn, admin_database_url):
             "expires_at": "2099-01-01T00:00:00Z",
         }
         thread_scope.append_lease(conn, lease, expected_epoch=0)
-    return actor, x, binding
+    return actor, x, binding, link
 
 
 def test_delivery_rechecks_app_role_grant_and_lease_and_replays_attempt(conn, delivery_scope):
-    actor, x, binding = delivery_scope
+    actor, x, binding, _link = delivery_scope
     reply, attempt, correlation = uid(), uid(), uid()
     payload = {"text": "合成客服回覆"}
     sent: list[str] = []
@@ -66,6 +67,12 @@ def test_delivery_rechecks_app_role_grant_and_lease_and_replays_attempt(conn, de
     # must not invoke the provider a second time.
     assert submit_customer_reply(conn, **kwargs) == first
     assert sent == ["provider"]
+    # The outbox primary key, rather than a mutable reply aggregate, is the
+    # replay authority.  A reused attempt id with another reply is a conflict
+    # before the provider callback can run.
+    with pytest.raises(ValueError, match="delivery attempt replay conflict"):
+        submit_customer_reply(conn, **(kwargs | {"reply_event_id": uid()}))
+    assert sent == ["provider"]
     with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
         event = conn.execute(
             "SELECT event_type,payload->>'provider_message_id',payload->>'retry_key' FROM outbox_event "
@@ -79,7 +86,7 @@ def test_delivery_rechecks_app_role_grant_and_lease_and_replays_attempt(conn, de
 
 
 def test_stale_reply_lease_denies_provider_before_submit(conn, delivery_scope):
-    actor, x, binding = delivery_scope
+    actor, x, binding, _link = delivery_scope
     with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
         thread_scope.append_lease(conn, {
             "schema_version": "1.1", "tenant_id": x["store"], "thread": binding["thread"],
@@ -98,7 +105,7 @@ def test_stale_reply_lease_denies_provider_before_submit(conn, delivery_scope):
 
 
 def test_unknown_attempt_is_durable_before_lookup_and_never_resubmits(conn, delivery_scope):
-    _actor, _x, binding = delivery_scope
+    _actor, _x, binding, _link = delivery_scope
     reply, attempt, correlation = uid(), uid(), uid()
     calls: list[str] = []
 
@@ -117,10 +124,14 @@ def test_unknown_attempt_is_durable_before_lookup_and_never_resubmits(conn, deli
             "DELIVERED", "provider-message-2", "mock-v1", "2026-12-21T10:01:01Z", "2026-12-21T10:01:02Z"),
     )
     assert final.status == "DELIVERED" and calls == ["submit"]
+    # A later replay without a receipt callback reads the immutable
+    # reconciliation instead of returning the stale UNKNOWN attempt.
+    assert submit_customer_reply(conn, **kwargs).status == "DELIVERED"
+    assert calls == ["submit"]
 
 
 def test_reconciliation_rejects_forged_read_receipt(conn, delivery_scope):
-    _actor, _x, binding = delivery_scope
+    _actor, _x, binding, _link = delivery_scope
     kwargs = dict(binding=binding, reply_event_id=uid(), attempt_id=uid(), retry_key="read-key",
                   correlation_id=uid(), payload={"text": "unknown"},
                   occurred_at="2026-12-21T10:00:00Z",
@@ -131,3 +142,47 @@ def test_reconciliation_rejects_forged_read_receipt(conn, delivery_scope):
             conn, **kwargs, reconcile_unknown=lambda: DeliveryReceipt(
                 "READ", "forged", "mock-v1", "not-even-a-timestamp", "also-bad"),
         )
+
+
+def test_revoked_identity_link_denies_provider_before_submit(conn, delivery_scope):
+    actor, x, binding, link = delivery_scope
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        full_v1.append_identity(
+            conn, dict(link["identity"], revision=2, status="REVOKED",
+                       revocation=ref(x["store"], uid())),
+            case_id=x["case"],
+        )
+    sent: list[str] = []
+    with pytest.raises(IdentityLinkDenied):
+        submit_customer_reply(
+            conn, binding=binding, reply_event_id=uid(), attempt_id=uid(), retry_key="revoked-key",
+            correlation_id=uid(), payload={"text": "不可送出"}, occurred_at="2026-12-21T10:00:00Z",
+            submit=lambda: sent.append("provider"),
+        )
+    assert sent == []
+
+
+def test_expired_grant_denies_provider_before_submit(conn, delivery_scope):
+    actor, x, _binding_unused, _link_unused = delivery_scope
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        thread = uid()
+        session, conversation = _room(conn, x, thread=thread)
+        expires_at = conn.execute("SELECT clock_timestamp() + interval '0.2 second'").fetchone()[0].isoformat()
+        link = _grant(conn, x, session=session, conversation=conversation, expires_at=expires_at)
+        binding = _binding(link, session=session, thread=thread)
+        binding.update(owner=ref(x["store"], actor), owner_epoch=1)
+        thread_scope.append_lease(conn, {
+            "schema_version": "1.1", "tenant_id": x["store"], "thread": binding["thread"],
+            "owner": binding["owner"], "owner_epoch": 1, "state": "AI_ACTIVE",
+            "handoff_attempt": None, "accepted_evidence": None, "connected_evidence": None,
+            "expires_at": "2099-01-01T00:00:00Z",
+        }, expected_epoch=0)
+        conn.execute("SELECT pg_sleep(0.25)")
+    sent: list[str] = []
+    with pytest.raises(IdentityLinkDenied):
+        submit_customer_reply(
+            conn, binding=binding, reply_event_id=uid(), attempt_id=uid(), retry_key="expired-key",
+            correlation_id=uid(), payload={"text": "不可送出"}, occurred_at="2026-12-21T10:00:00Z",
+            submit=lambda: sent.append("provider"),
+        )
+    assert sent == []

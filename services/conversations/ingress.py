@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+import re
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -264,6 +265,11 @@ def _validate_normalized_inbound(normalized: NormalizedInbound) -> None:
             if (not required.issubset(reference) or not isinstance(captured, dict)
                     or any(captured.get(key) != reference[key] for key in required)):
                 raise ValueError("media references must exactly match the durable capture")
+            if (any(type(reference[key]) is not str or not reference[key].strip()
+                    for key in ("content_ref", "purpose"))
+                    or not re.fullmatch(r"[0-9a-f]{64}", reference["content_hash"])
+                    or reference["retention"] not in {"RETAINED", "METADATA_ONLY"}):
+                raise ValueError("media references contain invalid metadata")
     if normalized.raw_payload.get("retention") != normalized.retention:
         raise ValueError("retention must be bound into the durable capture")
 

@@ -87,20 +87,22 @@ def _recorded_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event
     A different binding or body is an auditable conflict and fails closed.
     """
     row = conn.execute(
-        """SELECT payload FROM outbox_event
-             WHERE tenant_id=%s AND id=%s AND aggregate_type='CustomerReplyDelivery'
-               AND aggregate_id=%s AND event_type='Conversation.DeliveryAttemptRecorded'""",
-        (tenant_id, attempt_id, reply_event_id),
+        """SELECT aggregate_type,aggregate_id,event_type,payload FROM outbox_event
+             WHERE tenant_id=%s AND id=%s""",
+        (tenant_id, attempt_id),
     ).fetchone()
     if row is None:
         return None
-    prior = row[0]
+    aggregate_type, aggregate_id, event_type, prior = row
     if isinstance(prior, str):
         prior = json.loads(prior)
     expected = {"reply_event_id": reply_event_id, "attempt_id": attempt_id,
                 "retry_key": retry_key, "correlation_id": correlation_id,
                 "payload_hash": _payload_hash(payload)}
-    if not isinstance(prior, dict) or any(prior.get(key) != value for key, value in expected.items()):
+    if (aggregate_type != "CustomerReplyDelivery" or aggregate_id != reply_event_id
+            or event_type != "Conversation.DeliveryAttemptRecorded"
+            or not isinstance(prior, dict)
+            or any(prior.get(key) != value for key, value in expected.items())):
         raise ValueError("delivery attempt replay conflict")
     return DeliveryReceipt(prior["status"], prior.get("provider_message_id"), prior.get("provider_version"),
                            prior["occurred_at"], prior["received_at"])
@@ -210,7 +212,7 @@ def submit_customer_reply(
         else:
             _authorize_delivery(conn, binding, tenant_id)
     if recorded is not None:
-        if recorded.status != "UNKNOWN" or reconcile_unknown is None:
+        if recorded.status != "UNKNOWN":
             return recorded
         with store_transaction(conn, tenant_id=tenant_id, actor_id=binding["owner"]["id"]):
             prior_reconciliation = _reconciled_attempt(
@@ -219,6 +221,8 @@ def submit_customer_reply(
             )
         if prior_reconciliation is not None:
             return prior_reconciliation
+        if reconcile_unknown is None:
+            return recorded
         reconciled = reconcile_unknown()
         if reconciled is None:
             return recorded
