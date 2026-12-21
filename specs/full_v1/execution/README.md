@@ -472,3 +472,30 @@ db/repository/execution_repository.py 的 assert_thread_revision。
   #316 尚未合入，售後 AgentOutput 與 check_tool_result 仍待共用契約寫入者協調。
   trusted_execution、operation_once、durable_gap 未完成整合，未驗真實模型、供應商、
   瀏覽器、部署或外部驗收。
+
+### context_policy、trusted_execution｜主線未前進時的案件改版與人工接手
+
+基線 `9cdd0e75c1bf9eb59bc786534f1c0deea4b5ff59`，程式與測試
+`13010e5a5ec30614b895fd14c353040fd71d4dd4`。同一主線與有效 grant 下，
+read_agent_events、read_booking_receipts 原先未自行比對案件與 Work，也未核對回覆租約。
+services/conversations/context.py 的 _authorize_read 現透過 locked_lease 取得主線鎖，
+以 db/repository/execution_repository.py 的 assert_agent_revisions 核對同租戶案件、
+需求、owner、Work 版本及歸屬，再驗 grant 與 check_ai_reply。這只保護 Agent 讀取，
+執行權、批准及交易期限仍須在派送時檢查。
+
+- 沿用「檢查環境與界線」環境及命令。基線加入新案例後執行
+  `python -m pytest -q tests/full_v1/execution/test_travel_tools.py -k changed_case --tb=short`，
+  6 失敗、1 通過、26 未選取，exit 1。修正後移除篩選並加 `--disable-warnings`，
+  33 通過，exit 0。模擬資料庫讀值與有效 grant，驗證兩入口拒絕過期版本、舊 epoch
+  與缺少 Work，並保留有效讀取。test_agent_replay.py 增加正式 PG 對照，未實跑。
+- 六目錄與 ownership、knowledge 816 通過，exit 0。DB 三目錄 207 略過，exit 0，
+  缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL。隔離匯入 #316
+  `8a920bfe2a3c1fe66858f276f51e412686834bfb` 兩檔合跑 test_agent_orchestration.py
+  與 test_travel_tools.py，67 通過，exit 0。validate_repository、check_secret_hygiene、
+  eng09_preflight、full_v1_inventory、inventory unittest、兩項 Node 及 diff --check 均 exit 0。
+- 全倉非 DB 加 `--tb=short`，3570 通過、24 失敗，exit 1。隔離 dev
+  `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 的 gateway_contract 32 通過、24 失敗，
+  exit 1。排序 FAILED 清單 diff exit 0，兩者均見 RECEIPT_MISSING。
+  #316 仍 OPEN，FV1-EXECUTION-TOOLS-DEV-3 已 blocked。待 Supervisor 協調 Gateway
+  及售後共用契約寫入者，operation_once、durable_gap 仍缺整合驗證。本版未確認 hosted，
+  未驗真實 SDK、供應商、瀏覽器、部署或外部驗收。
