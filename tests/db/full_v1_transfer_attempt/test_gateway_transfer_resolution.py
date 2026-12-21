@@ -192,3 +192,45 @@ def test_transfer_id_rejects_contradictory_mapping_in_same_session(call):
             gateway.store.transfer_id(conn, route, forged_remote)
         with pytest.raises(PermissionError, match="ambiguous transfer mapping"):
             gateway.store.attempt_evidence(conn, route, forged_remote)
+
+
+def test_transfer_id_rejects_contradictory_mapping_for_same_remote(call):
+    """同 session 矛盾映射（反向）：原轉接 A 已接通並交還後，在同一 session
+    發起新轉接 B（尚未接通），另一筆偽造事件改用不同的 event_key_transfer_id
+    當事件 id（避開以 id 查詢的單列比對），卻在 payload.transfer_id 寫成 A、
+    payload.local 寫成 B 的 local。以 A 查核時只按 id 查詢仍會取出 A 原本的
+    合法事件（local=A 的 local），必須額外核對是否有其他事件也聲稱
+    payload.transfer_id=A 卻指向不同 local，並一律拒絕；B 自身仍可正常查到
+    等待中、尚未接通的狀態。"""
+    ctx = _bridge_to_human_active(call)
+    gateway, route, b, args = ctx["gateway"], ctx["route"], ctx["b"], ctx["args"]
+
+    def good_reader(name, current, epoch):
+        return ref(ctx["x"], uid())
+
+    gateway.store.resume_reader = good_reader
+    record = gateway.release(*args, ctx["transfer"].transfer_id)
+    route = replace(route, owner_epoch=record.owner_epoch, thread_epoch=5)
+    gateway.resolve = lambda *_: route
+
+    next_transfer = gateway.request_transfer(*args, "desk")
+    with gateway.store.control(route) as (conn, _):
+        # 注入前：A 仍可讀到自己已交還的歷史接通，B 等待中、尚未接通。
+        prior = gateway.store.attempt_evidence(conn, route, ctx["transfer"].transfer_id)
+        assert prior.status == "CONNECTED" and prior.connection is not None
+        evidence = gateway.store.attempt_evidence(conn, route, next_transfer.transfer_id)
+        assert evidence.status == "REQUESTED" and evidence.connection is None
+        next_local = evidence.transfer_id
+
+    with gateway.store.transaction(route) as conn:
+        _forge_transfer_requested(
+            conn, tenant_id=b.tenant_id, session_id=route.session_id, thread_id=b.thread_id,
+            event_key_transfer_id=uid(), payload_transfer_id=ctx["transfer"].transfer_id, local=next_local)
+        with pytest.raises(PermissionError, match="ambiguous transfer mapping"):
+            gateway.store.transfer_id(conn, route, ctx["transfer"].transfer_id)
+        with pytest.raises(PermissionError, match="ambiguous transfer mapping"):
+            gateway.store.attempt_evidence(conn, route, ctx["transfer"].transfer_id)
+        with pytest.raises(PermissionError, match="ambiguous transfer mapping"):
+            gateway.store.transfer_id(conn, route, next_transfer.transfer_id)
+        with pytest.raises(PermissionError, match="ambiguous transfer mapping"):
+            gateway.store.attempt_evidence(conn, route, next_transfer.transfer_id)

@@ -103,16 +103,21 @@ class GatewayStore:
         local = payload.get("local") if isinstance(payload, dict) else None
         if not isinstance(payload, dict) or payload.get("transfer_id") != transfer_id or not isinstance(local, str):
             raise PermissionError("unknown transfer")
-        # 同一 session 內，若另一筆遠端 transfer_id 的事件也把 payload.local 指向
-        # 這個 local，代表這個 local 同時被兩個互相矛盾的遠端轉接聲稱擁有；
-        # migration 0005 的唯一鍵只限制 (aggregate, sequence)，不保證 local 的
-        # 反向歸屬，不能只核對目前這筆事件自身就信任結果。
-        claims, = conn.execute(
-            """SELECT count(*) FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s
+        # 事件 id 雖以 uuid5(session, transfer_id) 產生，但偽造事件可另取一個
+        # event_key_transfer_id 當 id、payload.transfer_id 仍寫成這個 transfer_id，
+        # 繞過上面以 id 查詢的單列比對；因此兩側都要用 payload 內容重新掃描同一
+        # session 範圍：
+        # - local_claims：同一個 local 若被兩個不同遠端 transfer_id 的事件聲稱擁有
+        # - remote_claims：同一個遠端 transfer_id 若被兩個不同 local 的事件聲稱擁有
+        # migration 0005 的唯一鍵只限制 (aggregate, sequence)，兩種矛盾都不受其保護。
+        local_claims, remote_claims = conn.execute(
+            """SELECT count(*) FILTER (WHERE payload->>'local'=%s),
+                      count(DISTINCT payload->>'local') FILTER (WHERE payload->>'transfer_id'=%s)
+               FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s
                AND aggregate_type='VoiceGatewayTransfer' AND event_type='VoiceGateway.TransferRequested'
-               AND schema_version='1.0' AND correlation_id=%s AND payload->>'local'=%s""",
-            (b.tenant_id, route.session_id, b.thread_id, local)).fetchone()
-        if claims != 1:
+               AND schema_version='1.0' AND correlation_id=%s""",
+            (local, transfer_id, b.tenant_id, route.session_id, b.thread_id)).fetchone()
+        if local_claims != 1 or remote_claims != 1:
             raise PermissionError("ambiguous transfer mapping")
         evidence = read_transfer_attempt_evidence(
             conn, tenant_id=b.tenant_id, thread_id=b.thread_id, case_id=b.case_id,
