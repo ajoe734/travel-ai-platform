@@ -257,3 +257,23 @@ Linux、Python 3.12.3、pytest 8.3.4、Node 24.22.3。下列程式版本為
 - `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`python3 scripts/eng09_preflight.py --env-file .env.example --example`、`python scripts/full_v1_inventory.py`、`python -m unittest discover -s tests/full_v1/inventory -v`、`node tests/prototype-regression.cjs`、`node tests/workbench_frontend_test.cjs`、`git diff --check origin/dev...HEAD` 均 exit 0。
 - [程式錨點 hosted run](https://github.com/ajoe734/travel-ai-platform/actions/runs/50725714865) 待結果。未執行瀏覽器、真實 SDK、金流、供應商、真實總機及部署，正式整合與外驗交 VOICE-E2E-TRAVEL-01。
 - `python -m pytest -q --disable-warnings tests --ignore=tests/db` 通過 3525、失敗 24，exit 1。以未改動起點 f8e4962 的 git archive 執行 `python -m pytest -q --disable-warnings tests/full_v1/voice/gateway_contract` 通過 32、失敗 24，exit 1。兩次 FAILED 測試名稱排序後 diff exit 0。首個錯誤為 Voice Gateway 重用 operation 時找不到快取收據。需由 connectors 寫入者核對，未改範圍外檔案。
+
+### 2026-12-21 續驗｜trusted_execution 查價途中撤權
+
+重現提交 `e78b76658850475c1d026cefd5e0883a51a7a9bd` 沿用
+`c95599ffc8b1cf4c25f2c31195f3328d65fb89bd` 的程式。在伺服器選定方案、價格回傳、
+場次回傳後分別撤權，最終雖拒絕報價，仍多發出 3、2、1 次查詢。
+修正提交 `a38a64c040f9fc4fcae3563cebc0bed6d5b24902` 由
+`services/execution/travel_tools.py::ReadTools` 將當前授權重讀函式傳給
+`services/fulfillment/quote_availability.py::QuoteCatalog.refresh` 與 `read_inventory`。
+每次外部查價、查庫存及查共用資源前重驗，最後一次查詢完成後仍檢查授權及報價期限。
+`test_quote_stops_before_next_read_on_revocation` 追蹤合成接入端的實際呼叫順序，
+含最後一筆回傳時撤權與全程有效的對照。未變更其他呼叫端的授權來源。
+
+沿用上節環境與命令，以下為修正提交的本機結果，無真實供應商或正式驗收。
+
+- `python -m pytest -q tests/full_v1/execution/test_travel_tools.py --tb=short --disable-warnings` 重現版通過 11、失敗 3，exit 1。修正版通過 14，exit 0。
+- 上節六目錄及 ownership、knowledge 回歸通過 776，exit 0。三個 DB 目錄仍缺連線，略過 206，exit 0。隔離副本沿用 #316 相同兩檔，`python -m pytest -q --disable-warnings tests/full_v1/booking/test_agent_orchestration.py tests/full_v1/execution/test_travel_tools.py` 通過 48，exit 0，兩套測試分別執行。
+- 全倉非 DB 通過 3530、失敗 24，exit 1。另以 dev `aca588979459d56cce566f690c4edcae1969a5d7` 的 git archive 跑上節 gateway_contract 命令，通過 32、失敗 24，exit 1。兩邊以 `grep '^FAILED ' | sort` 比對，diff exit 0，仍見 `RECEIPT_MISSING`。
+- 上節 validate_repository、check_secret_hygiene、eng09_preflight、full_v1_inventory、inventory unittest（11 項）、兩個 Node 檢查、git diff --check 均 exit 0。
+- #316 仍開啟，舊版 hosted 50725714865、50725893595 仍排隊。共享 AgentOutput 與 check_tool_result 的售後限制未變，operation_once 與跨渠道收據整合仍待協調。未修改共享契約、未交審。
