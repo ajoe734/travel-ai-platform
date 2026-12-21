@@ -191,3 +191,106 @@ def test_voice_reschedule_timeout_then_line_worker(conn, stores, app_database_ur
             assert fresh.execute("SELECT id::text,state FROM remedy_action WHERE tenant_id=%s AND business_key=%s",
                                  (tenant, key)).fetchall() == [(operation["task"]["id"], "SUCCEEDED")]
     assert source.calls == [("submit", key), ("lookup", key)]
+
+
+def test_signed_line_voice_line_quote_and_delivery(conn, stores, app_database_url):
+    import json
+    from unittest.mock import Mock
+
+    from connectors.messaging import (SignedTextWebhookVerifier, TextChannelAdapter, WebhookAccountConfig,
+                                      default_text_capabilities)
+    from db.repository import conversation_repository
+    from services.application.thread_channels import SignedTextRoute
+    from services.conversations.agent import View
+    from services.conversations.context import read_agent_events
+    from services.conversations.delivery import DeliveryReceipt
+    from services.conversations.text import TextThreadBinding
+    from services.execution.travel_tools import QuoteRequest
+    from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers
+    from tests.db.full_v1_execution.test_thread_lease import start
+    from tests.db.full_v1_schema.test_thread import START, VERIFIED, grant
+    from tests.full_v1.booking import test_quote_availability as prices
+
+    actor, x, _ = stores
+    tenant, subject = x["store"], uid()
+    bindings = {}
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        lease, _ = start(conn, x)
+        thread = lease["thread"]["id"]
+        for channel in ("VOICE", "LINE"):
+            sid, account, conversation = room(conn, x, channel, thread, [x["case"]])
+            link = grant(conn, x, sid, conversation, subject)
+            bindings[channel] = dict(schema_version="1.1", tenant_id=tenant, environment="MOCK",
+                thread=lease["thread"], thread_revision=1, session=ref(x, sid), conversation=ref(x, conversation),
+                subject=ref(x, subject), case=link["case"], channel_identity=link["identity"]["channel_identity"],
+                link_revision=1, identity_grant=link["identity_grant"], owner=lease["owner"], owner_epoch=1,
+                owner_revision=0, work=ref(x, x["work"]), work_revision=1, case_revision=1,
+                resource=link["resource"], purpose="BOOK", demand_revision=1)
+    adapter = TextChannelAdapter(tenant_id=tenant, account_id=account, environment="MOCK", channel_type="LINE",
+        producer="line-fixture", capabilities=default_text_capabilities("LINE"), external_inbox_ref="inbox-line")
+    binding = TextThreadBinding(tenant, "MOCK", thread, conversation, sid, actor, uid(), x["case"],
+                                identity_grant_id=link["identity_grant"]["id"])
+    verifier = SignedTextWebhookVerifier({"line": WebhookAccountConfig("line", adapter, SYNTHETIC_SECRET)},
+        resolve_binding=lambda *_: binding, clock=lambda: VERIFIED)
+    acks, seen, sent = [], [], []
+    route = SignedTextRoute(ChannelAccount(tenant, account, "MOCK", adapter.producer, actor),
+                            "LINE", verifier, lambda _: None, acks.append)
+    payload = json.dumps(dict(source_event_id="line-1", external_conversation_ref=conversation,
+        provider_session_ref=sid, external_actor_ref="guest", external_inbox_ref="inbox-line",
+        occurred_at=START, text="兩人活動報價", content_ref_id=uid()))
+    data = dict(provider="line", payload=payload, signature=_signed_headers("LINE", payload.encode())["X-Line-Signature"])
+    product = prices.Product("experience", prices.PRICE, prices.STOCK, "TWD", "iso4217-minor-unit-2", {"shared": []})
+    key = product.inventory.external_ref
+    catalog = prices.QuoteCatalog()
+    catalog.products[tenant, key] = product
+    supplier = prices.SupplierMock(prices.MockAccount(tenant, prices.PRICE.account_id, START),
+                                   {"rate": prices.Offer(300, "TWD", "v2", END)})
+    stock = prices.ExperienceReservationMock({key: 3}, account=prices.account(tenant))
+    supplier.quote = Mock(wraps=supplier.quote)
+    stock.query_availability = Mock(wraps=stock.query_availability)
+    quote = QuoteRequest(key, 2, END, END, catalog, supplier, stock)
+    reply, attempt, correlation = uid(), uid(), uid()
+
+    def deliver(c, result):
+        assert result["result"]["total_amount_minor_units"] == "600"
+        answer = dict(inbound(x, sid, 2), event_type="AI_RESPONSE", event_id=reply, owner_epoch=1,
+                      identity_grant=link["identity_grant"], actor=dict(actor_kind="AI_AGENT", actor_id=lease["owner"]["id"]),
+                      correlation_id=correlation)
+        del answer["source_event_id"], answer["producer"]
+        assert conversation_repository.append_event(c, thread_id=thread, account_id=account,
+                                                    expected_revision=1, event=answer) == "CREATED"
+
+        def submit():
+            sent.append(reply)
+            return DeliveryReceipt("DELIVERED", "line-message", "v1", VERIFIED, VERIFIED)
+
+        return dict(reply_event_id=reply, attempt_id=attempt, retry_key=reply, correlation_id=correlation,
+                    payload={"amount": "600"}, occurred_at=VERIFIED, submit=submit)
+
+    def options(_, ctx, tid, session):
+        b = next(v for v in bindings.values() if v["session"]["id"] == session)
+
+        def model(snapshot):
+            seen.append(snapshot["latest_events"])
+            return dict(tool="quote.lookup")
+
+        return dict(read=lambda c: View(b, read_agent_events(c, b), [], []), model=model, holder="worker",
+                    quote_request=lambda _: quote, delivery=deliver if session == sid else None)
+
+    runtime = ThreadRuntime(lambda: db.connect(app_database_url), lambda *_: True, "MOCK",
+                            channels=lambda *_: route, turns=options)
+    app = Application(sessions=StaticSessionResolver({"merchant": login(x, actor)}), workbench=None, threads=runtime)
+    path = f"/v1/threads/{thread}/"
+    assert call(app, "POST", path + "inbound", body=dict(data, payload=payload + " "))[0] == 403
+    assert call(app, "POST", path + "inbound", body=data)[0] == 202
+    assert len(acks) == 1
+    voice = bindings["VOICE"]["session"]["id"]
+    status, result, _ = call(app, "POST", path + "turn", body=dict(session_id=voice))
+    assert status == 200 and result["quote"]["total_amount_minor_units"] == "600"
+    assert app.run_thread_worker("Bearer merchant", thread, sid) == dict(status="DELIVERED", event_id=reply)
+    assert seen[0] == seen[1] and len(seen[0]) == 1
+    assert supplier.quote.call_count == stock.query_availability.call_count == 2
+    assert sent == [reply]
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        assert conn.execute("SELECT payload->>'status' FROM outbox_event WHERE tenant_id=%s AND id=%s",
+                            (tenant, attempt)).fetchone() == ("DELIVERED",)
