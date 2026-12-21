@@ -34,6 +34,6 @@
 | 僅有未成交人工成本時不遺失 | `insight_repository.read_improvement_order_rows` → `sources._build_order_rows` → `calculate_observations` | 基線僅以 `cost.get("order_id") is not None` 填入 `costs_by_order`，故 `order_id=NULL` 永遠無輸出列；修正版保留 `NonOrderCost` | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python -m pytest tests/full_v1/improvement/test_non_order_costs.py tests/full_v1/improvement/test_improvement_workflow.py -q`：12 passed，exit 0 | 本機沒有 PostgreSQL URL；DB 由 hosted CI 複驗 |
 | 成交分母、未成交補救與更正 | 同上；`NonOrderCost` 的 source id／supersedes coverage | 一筆成交 TWD 100 加未成交 HUMAN 50 與補正 7：訂單分母維持 1、known cost 57、補正關係可追溯 | 同上第一例 | 未驗真實渠道耗用映射 |
 | 缺價不填零或宣稱完整 | `NonOrderCost(cost_status=INCOMPLETE)` → `_measures`／`_group_metrics` | 無幣別缺價不配置至任一貨幣；已知 TWD contribution 保留缺件、`partial=true` | 同上第二例 | 未驗正式供應商帳單 |
-| 同租戶、截止時間與 `cost_summary_by_outcome` | `tests/db/full_v1_improvement/test_non_order_costs.py` 走正式 schema、repository 與 StoreSession | 同租戶 final 取代原 INCOMPLETE；另一租戶不可讀 | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python -m pytest tests/db/full_v1_improvement/test_non_order_costs.py -q -rs`：待執行／本機若無 DB 將明列 skipped | PostgreSQL 及 hosted CI pending |
+| 同租戶、截止時間與 `cost_summary_by_outcome` | `tests/db/full_v1_improvement/test_non_order_costs.py` 走正式 schema、repository 與 StoreSession | 同租戶 final 取代原 INCOMPLETE；另一租戶不可讀 | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python -m pytest tests/db/full_v1_improvement/test_non_order_costs.py -q -rs`：1 skipped，因未設 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL` | PostgreSQL 及 hosted CI pending |
 
 所有案例只使用合成 UUID、金額與來源資料；未啟動產品 server、未連接支付、渠道或真實供應商。
