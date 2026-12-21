@@ -1,5 +1,33 @@
 # FV1-CAPABILITY 逐帳號能力與合成來源 v1
 
+## 官方 adapter 注入邊界（FV1-CAPABILITY-PROVIDERS）
+
+`connectors.providers.ControlledProviderAdapter` 是 PMS、OTA、支付、供應商與通知
+正式介面的共用邊界，不內建品牌、SDK、URL、憑證或預設付費權限。部署端先以
+`ProviderAdapterConfig` 記錄 tenant／店點／來源帳號／環境／契約與官方 API 文件引用，
+並注入該品牌的 `ProviderTransport`；未選定品牌、缺官方文件或未注入 adapter 時一律以
+`ProviderNotConfiguredError` 停止，`provider_status()` 保留可交回導入流程的停用原因。
+
+實際操作仍逐一走 `CapabilityDescriptor` 的技術支援、帳號授權、商家同意、營運可用性及
+read/write side effect gate。寫入還要求已驗證的 idempotency；`PENDING` 與 `UNKNOWN`
+只可用原 business key 呼叫 `reconcile()` 的 read capability，不能重送 create/refund。
+這個 SDK ledger 是 process-level 合成測試防線，不是正式持久帳本；正式帳本、憑證與每次
+provider I/O evidence 仍由 execution/onboarding 的受控環境保存。能力收據維持
+`SIMULATION` 且去識別，不能啟用 production。
+
+`tests/full_v1/connectors/test_controlled_provider_adapter.py` 以合成 transport 驗證未選定停用、
+撤權、限流、UNKNOWN 原鍵查核與 payload/tenant 衝突；它沒有呼叫真實供應商。五類服務的
+容量語意仍各自由 room-night、場次、交通、票券與供應商 adapter 宣告，禁止以此泛用邊界
+壓成單一庫存模型。
+
+### 本卡交接證據
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 合成重現 → 結果 | 命令與結果 | 未驗項／限制 |
+| --- | --- | --- | --- | --- |
+| `capability_scope` | `ControlledProviderAdapter._require_ready`、`dispatch`、`reconcile`；既有 `inspect_operation` | 未選定、tenant 不符、撤回 lookup 時 transport 呼叫數為 0；已選定 sandbox account 可被既有逐帳號清冊讀取 | `/tmp/v/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/connectors tests/connector_contract_test.py`：80 passed、22 subtests passed，exit 0 | 未取得任何真實帳號、API 文件選用或商家同意；production 不啟用 |
+| `adapter_results` | `connectors/providers/controlled.py` 的 injected `ProviderTransport`、`IdempotencyStore` | `UNKNOWN` 同 key 不重派送、以 read lookup 查回；`RATE_LIMITED/NOT_APPLIED` 可原 key 重試；payload 衝突拒絕 | 同上；`test_controlled_provider_adapter.py` 覆蓋 5 個情境 | transport 是合成邊界，未測真實 PMS/OTA/支付/供應商/通知端點、timeout 或 provider partial response |
+| `provider_ledger` | `capability_receipt.py`、`ProviderAccount`、`provider_status()`；本文件的 SIMULATION 限制 | 收據去識別且重跑綁定 scope；official adapter 不含憑證且未選定時回停用原因 | `python3 -B scripts/validate_repository.py`：exit 0；原始檔 12、文件連結 939 | SDK ledger 僅 process-level；正式持久 receipt、通知恢復與逐操作 production evidence 交 execution/onboarding 與 VOICE-E2E-TRAVEL-01 |
+
 依據 [SD 外部核對契約](../../../docs/sd/connector-result-and-reconciliation.md)、
 [ADR 0002](../../../docs/adr/0002-external-results-and-evidence.md) 及
 [Full V1 驗收](../../../docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)。
