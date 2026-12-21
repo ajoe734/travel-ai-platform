@@ -22,7 +22,7 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
     before = snapshot(conn)
     assert all(len(rows) == 2 for rows in before.values())
     migrations = migrate.discover_migrations()
-    assert migrate.upgrade(conn, migrations, None) == ["0014"]
+    assert migrate.upgrade(conn, migrations, "0014") == ["0014"]
     assert before == snapshot(conn)
     assert migrate.downgrade(conn, migrations, "0013") == ["0014"]
     assert before == snapshot(conn)

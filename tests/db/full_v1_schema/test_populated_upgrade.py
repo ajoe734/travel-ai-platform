@@ -110,3 +110,33 @@ def test_populated_upgrade_preserves_evidence(upgrade_database):
         ):
             history = upgrade(target, expected_new, history)
             assert _snapshot(conn) == baseline
+
+
+def test_thread_backfill_and_refusal(upgrade_database):
+    from db.seeds import full_v1 as seed
+
+    migrations = migrate.discover_migrations()
+    with psycopg.connect(upgrade_database, autocommit=True) as conn:
+        migrate.upgrade(conn, migrations, "0014")
+        with conn.transaction():
+            seed.baseline(conn)
+            seed.enroll(conn, seed.DEFAULT, uuid.uuid4(), "legacy_fixture")
+        def snapshot():
+            return {table: conn.execute(sql.SQL("SELECT * FROM {} ORDER BY tenant_id").format(
+                sql.Identifier(table))).fetchall() for table in (
+                    "order_record", "work", "case_record", "case_conversation", "execution_authorization")}
+        before = snapshot()
+        assert migrate.upgrade(conn, migrations, "0015") == ["0015"]
+        assert before == snapshot()
+        expected = [(row[0], row[2], row[1]) for row in before["case_conversation"]]
+        assert conn.execute("SELECT * FROM thread_case ORDER BY tenant_id").fetchall() == expected
+        assert conn.execute("""SELECT t.tenant_id,t.thread_id,o.id FROM thread_case t
+                               JOIN order_record o USING (tenant_id,case_id) ORDER BY tenant_id""").fetchall() == [
+            (tenant, thread, order[1]) for (tenant, thread, _), order in zip(expected, before["order_record"])]
+        assert not conn.execute("SELECT FROM session_grant").fetchall()
+        with pytest.raises(psycopg.errors.RaiseException, match="forward-fix"):
+            migrate.downgrade(conn, migrations, "0014")
+        conn.execute("ROLLBACK")
+        assert "0015" in migrate.applied_versions(conn)
+        assert before == snapshot()
+        assert conn.execute("SELECT * FROM thread_case ORDER BY tenant_id").fetchall() == expected
