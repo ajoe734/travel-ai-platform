@@ -1,0 +1,263 @@
+"""RAG-ENGINE-01 版本固定、部署設定、OSS SBOM 與 ingestion 連接器離線測試（stdlib unittest）。"""
+from __future__ import annotations
+
+from hashlib import sha256
+import json
+from pathlib import Path
+import unittest
+from uuid import uuid4
+
+from connectors.ragflow.ingestion import (
+    DocumentPayload,
+    RagflowIngestionConnector,
+    SyncHttpRequest,
+    SyncHttpResponse,
+    TenantInstanceBoundary,
+    UnsafeSourceUrlError,
+    validate_external_web_url,
+)
+from connectors.ragflow.pin import (
+    EnginePinError,
+    RAGFLOW_V1_1_0_PIN,
+    validate_compose_file_pins,
+    validate_engine_pin_json,
+    validate_image_ref,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+DEPLOY = ROOT / "deploy" / "ragflow"
+INVENTORY = ROOT / "docs" / "architecture" / "oss-inventory" / "ragflow"
+
+
+class FakeTransport:
+    def __init__(self, responses: list[SyncHttpResponse | Exception]) -> None:
+        self._responses = list(responses)
+        self.requests: list[SyncHttpRequest] = []
+
+    def send(self, request: SyncHttpRequest) -> SyncHttpResponse:
+        self.requests.append(request)
+        if not self._responses:
+            raise AssertionError("未預期的額外 HTTP 請求")
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def _json_response(payload: dict, status_code: int = 200) -> SyncHttpResponse:
+    return SyncHttpResponse(
+        status_code=status_code,
+        body=json.dumps(payload).encode("utf-8"),
+        headers={"content-type": "application/json"},
+    )
+
+
+def _boundary(tenant_id: str | None = None, dataset_id: str = "ds-tenant-a") -> TenantInstanceBoundary:
+    return TenantInstanceBoundary(
+        tenant_id=tenant_id or str(uuid4()),
+        instance_id="ragflow-shared-01",
+        dataset_id=dataset_id,
+        base_url="http://ragflow.internal:9380",
+        api_key="test-only-placeholder-key",
+        credential_ref="projects/demo/secrets/ragflow-tenant-a/versions/1",
+        isolation_mode="DEDICATED_DATASET",
+    )
+
+
+class TestEnginePinAndDeployManifests(unittest.TestCase):
+    def test_engine_pin_json_matches_canonical_v1_1_0(self) -> None:
+        data = json.loads((DEPLOY / "engine-pin.json").read_text(encoding="utf-8"))
+        validate_engine_pin_json(data)
+        self.assertEqual(data["release"], "v1.1.0")
+        self.assertEqual(
+            data["commit_sha"], "43ee1ef65c11b15f6979c7a487fed7cc47a3da98"
+        )
+        self.assertEqual(
+            data["primary_image"]["digest"],
+            RAGFLOW_V1_1_0_PIN.image_digest,
+        )
+
+    def test_compose_files_are_pinned_and_hardened(self) -> None:
+        isolated = (DEPLOY / "docker-compose.isolated.yml").read_text(encoding="utf-8")
+        images = validate_compose_file_pins(isolated, source_name="docker-compose.isolated.yml")
+        self.assertIn(RAGFLOW_V1_1_0_PIN.primary_image.pinned_ref, images)
+        self.assertGreaterEqual(len(images), 7)
+
+        dedicated = (DEPLOY / "docker-compose.dedicated-tenant.yml").read_text(encoding="utf-8")
+        dedicated_images = validate_compose_file_pins(
+            dedicated, source_name="docker-compose.dedicated-tenant.yml"
+        )
+        self.assertEqual(dedicated_images, [RAGFLOW_V1_1_0_PIN.primary_image.pinned_ref])
+
+    def test_env_example_and_gcp_topology_and_sbom(self) -> None:
+        env_text = (DEPLOY / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("CHANGE_ME_", env_text)
+        self.assertNotIn("infini_rag_flow", env_text)
+        self.assertNotIn("Infini_Rag@123", env_text)
+
+        topo = json.loads((DEPLOY / "gcp-topology.json").read_text(encoding="utf-8"))
+        self.assertEqual(topo["engine_release"], "v1.1.0")
+        self.assertEqual(topo["measurement_status"], "PLANNING_ASSUMPTION_NOT_LIVE_MEASURED")
+        self.assertIsNone(topo["tco_assumptions_monthly_usd"]["cost_per_1k_queries_usd"])
+
+        sbom = json.loads((INVENTORY / "source-manifests.cdx.json").read_text(encoding="utf-8"))
+        self.assertEqual(sbom["bomFormat"], "CycloneDX")
+        self.assertEqual(sbom["specVersion"], "1.5")
+        oci_names = {c["name"] for c in sbom["components"] if c["type"] == "container"}
+        self.assertIn("infiniflow/ragflow", oci_names)
+        self.assertIn("opensearchproject/opensearch", oci_names)
+        self.assertIn("apache/kvrocks", oci_names)
+        self.assertIn("nats", oci_names)
+
+    def test_pin_validator_rejects_latest_unpinned_and_privileged(self) -> None:
+        for bad in (
+            "infiniflow/ragflow:latest",
+            "infiniflow/ragflow:v1.1.0",
+            "infiniflow/ragflow:nightly@sha256:" + "a" * 64,
+            "infiniflow/ragflow:latest@sha256:" + "a" * 64,
+            "infiniflow/ragflow:v1.1.0@sha256:short",
+        ):
+            with self.assertRaises(EnginePinError):
+                validate_image_ref(bad)
+
+        with self.assertRaises(EnginePinError):
+            validate_compose_file_pins(
+                f"services:\n  x:\n    image: {RAGFLOW_V1_1_0_PIN.primary_image.pinned_ref}\n    privileged: true\n"
+            )
+        with self.assertRaises(EnginePinError):
+            validate_compose_file_pins(
+                "services:\n  x:\n    image: infiniflow/ragflow:v1.1.0\n"
+            )
+
+
+class TestRagflowIngestionConnector(unittest.TestCase):
+    def test_create_dataset_uses_v1_1_0_parse_type_not_chunk_method(self) -> None:
+        transport = FakeTransport([_json_response({"code": 0, "data": {"id": "ds-tenant-a"}})])
+        connector = RagflowIngestionConnector(_boundary(), transport=transport)
+        res = connector.create_dataset("tenant-a-kb", embedding_model="BAAI/bge-m3@BAAI")
+        self.assertEqual(res.status, "SUCCEEDED")
+        req = transport.requests[0]
+        self.assertEqual(req.method, "POST")
+        self.assertTrue(req.url.endswith("/api/v1/datasets"))
+        body = json.loads(req.body.decode("utf-8"))
+        self.assertEqual(body["parse_type"], 1)
+        self.assertEqual(body["parser_id"], "general")
+        self.assertNotIn("chunk_method", body)
+        self.assertNotIn("test-only-placeholder-key", repr(connector))
+
+    def test_upload_metadata_parse_status_and_ssrf_guard(self) -> None:
+        content = b"check-in at 15:00"
+        digest = sha256(content).hexdigest()
+        payload = DocumentPayload(
+            document_name="policy.txt",
+            source_uri="gs://travel-sources/policy.txt",
+            source_hash=digest,
+            mode="local",
+            content_bytes=content,
+        )
+        transport = FakeTransport(
+            [
+                _json_response({"code": 0, "data": [{"id": "doc-1"}]}),
+                _json_response({"code": 0, "data": {"id": "doc-1"}}),
+                _json_response({"code": 0}),
+                _json_response(
+                    {
+                        "code": 0,
+                        "data": {
+                            "docs": [
+                                {
+                                    "id": "doc-1",
+                                    "dataset_id": "ds-tenant-a",
+                                    "name": "policy.txt",
+                                    "run": "DONE",
+                                    "chunk_count": 3,
+                                }
+                            ]
+                        },
+                    }
+                ),
+            ]
+        )
+        connector = RagflowIngestionConnector(_boundary(), transport=transport)
+        self.assertEqual(connector.upload_document("ds-tenant-a", payload).status, "SUCCEEDED")
+        self.assertIn(b"check-in at 15:00", transport.requests[0].body or b"")
+        self.assertEqual(
+            connector.update_document_metadata(
+                "ds-tenant-a", "doc-1", meta_fields={"visibility": "traveler_visible"}, enabled=1
+            ).status,
+            "SUCCEEDED",
+        )
+        self.assertEqual(transport.requests[1].method, "PATCH")
+        self.assertEqual(connector.trigger_parse("ds-tenant-a", ["doc-1"]).status, "SUCCEEDED")
+        status = connector.get_document_status("ds-tenant-a", "doc-1")
+        self.assertEqual(status.status, "SUCCEEDED")
+        self.assertEqual(status.data["index_state"], "INDEXED")
+
+        # 跨 dataset 阻擋
+        with self.assertRaises(PermissionError):
+            connector.upload_document("ds-tenant-b", payload)
+
+        # SSRF 阻擋
+        for unsafe in (
+            "file:///etc/passwd",
+            "http://127.0.0.1:9380/api/v1/system/healthz",
+            "http://169.254.169.254/computeMetadata/v1/",
+            "http://10.0.0.5/internal",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "https://user:pass@example.com/doc.html",
+        ):
+            with self.assertRaises(UnsafeSourceUrlError):
+                validate_external_web_url(unsafe)
+
+        # hash 不符阻擋
+        with self.assertRaises(ValueError):
+            DocumentPayload(
+                document_name="bad.txt",
+                source_uri="gs://travel-sources/bad.txt",
+                source_hash="0" * 64,
+                mode="local",
+                content_bytes=b"hello",
+            )
+
+    def test_delete_propagation_timeout_and_5xx_return_non_success(self) -> None:
+        # 完整停用 + 刪除
+        ok_transport = FakeTransport(
+            [_json_response({"code": 0, "data": {}}), _json_response({"code": 0})]
+        )
+        ok_conn = RagflowIngestionConnector(_boundary(), transport=ok_transport)
+        receipt = ok_conn.disable_and_delete_documents("ds-tenant-a", ["doc-1"])
+        self.assertEqual(receipt.status, "DISABLED_AND_DELETED")
+        self.assertTrue(receipt.deleted)
+        self.assertEqual(ok_transport.requests[0].method, "PATCH")
+        self.assertEqual(ok_transport.requests[1].method, "DELETE")
+
+        # 停用成功但刪除遇 503 → 不得假報刪除成功
+        partial_transport = FakeTransport(
+            [_json_response({"code": 0, "data": {}}), SyncHttpResponse(503, b"unavailable")]
+        )
+        partial_conn = RagflowIngestionConnector(_boundary(), transport=partial_transport)
+        partial = partial_conn.disable_and_delete_documents("ds-tenant-a", ["doc-1"])
+        self.assertEqual(partial.status, "DISABLED_DELETE_FAILED")
+        self.assertFalse(partial.deleted)
+        self.assertTrue(partial.retryable)
+
+        # 逾時 → UNKNOWN
+        timeout_conn = RagflowIngestionConnector(
+            _boundary(), transport=FakeTransport([TimeoutError("timed out")])
+        )
+        status = timeout_conn.get_document_status("ds-tenant-a", "doc-1")
+        self.assertEqual(status.status, "UNKNOWN")
+        self.assertTrue(status.retryable)
+        timeout_health_conn = RagflowIngestionConnector(
+            _boundary(), transport=FakeTransport([TimeoutError("timed out")])
+        )
+        self.assertEqual(timeout_health_conn.healthz().status, "UNKNOWN")
+
+        health_conn = RagflowIngestionConnector(
+            _boundary(), transport=FakeTransport([_json_response({"status": "ok"})])
+        )
+        self.assertEqual(health_conn.healthz().status, "SUCCEEDED")
+
+
+if __name__ == "__main__":
+    unittest.main()

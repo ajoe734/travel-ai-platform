@@ -1,0 +1,172 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:7c3f8a4b-6f91-5d23-9e4e-1b7d2c8a5f01",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-21T03:00:00Z",
+    "component": {
+      "type": "application",
+      "name": "ragflow-integration-pin",
+      "version": "v1.1.0",
+      "purl": "pkg:github/infiniflow/ragflow@v1.1.0",
+      "description": "Manifest-level SBOM for RAGFlow v1.1.0 and pinned runtime dependencies. Full container OS/binary SBOM (Syft/Trivy) is pending live image build/scan in VOICE-E2E-TRAVEL-01."
+    },
+    "properties": [
+      {
+        "name": "travel:sbom_scope",
+        "value": "manifest-level-and-oci-pins-only"
+      },
+      {
+        "name": "travel:full_image_sbom_status",
+        "value": "PENDING_LIVE_SCAN_VOICE_E2E_TRAVEL_01"
+      },
+      {
+        "name": "travel:upstream_commit",
+        "value": "43ee1ef65c11b15f6979c7a487fed7cc47a3da98"
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "container",
+      "name": "infiniflow/ragflow",
+      "version": "v1.1.0",
+      "purl": "pkg:oci/ragflow@sha256%3A98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc?repository_url=docker.io/infiniflow/ragflow&tag=v1.1.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc"
+        }
+      ],
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "properties": [
+        {"name": "travel:platform_linux_amd64", "value": "sha256:e469f9b718d006ca22c92cb8dc6e030a60ca59896411c697797c8d09ffd80b47"},
+        {"name": "travel:platform_linux_arm64", "value": "sha256:1367a1be5b5cc0197fc2be9680ab608d6e7f8ffa3265acb1d700edc944bd8ba2"},
+        {"name": "travel:role", "value": "ragflow-server"}
+      ]
+    },
+    {
+      "type": "container",
+      "name": "opensearchproject/opensearch",
+      "version": "3.9.0",
+      "purl": "pkg:oci/opensearch@sha256%3A3bf4fe26aeb9f7b03c0ebcb1302bb24e855ee6b89fd926d26a71a83ef6f7e076?repository_url=docker.io/opensearchproject/opensearch&tag=3.9.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3bf4fe26aeb9f7b03c0ebcb1302bb24e855ee6b89fd926d26a71a83ef6f7e076"
+        }
+      ],
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "properties": [{"name": "travel:role", "value": "doc-engine-default"}]
+    },
+    {
+      "type": "container",
+      "name": "elasticsearch",
+      "version": "8.11.3",
+      "purl": "pkg:oci/elasticsearch@sha256%3A58a3a280935d830215802322e9a0373faaacdfd646477aa7e718939c2f29292a?repository_url=docker.io/library/elasticsearch&tag=8.11.3",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "58a3a280935d830215802322e9a0373faaacdfd646477aa7e718939c2f29292a"
+        }
+      ],
+      "licenses": [{"license": {"name": "Elastic-2.0 OR SSPL-1.0"}}],
+      "properties": [{"name": "travel:role", "value": "doc-engine-optional-es"}]
+    },
+    {
+      "type": "container",
+      "name": "infiniflow/infinity",
+      "version": "v0.7.5-x64-v3",
+      "purl": "pkg:oci/infinity@sha256%3A1ef4343acd44e99162d70a8ce45a73c235a5ec1cfa5e53a3a0a638b1cc17ece8?repository_url=docker.io/infiniflow/infinity&tag=v0.7.5-x64-v3",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1ef4343acd44e99162d70a8ce45a73c235a5ec1cfa5e53a3a0a638b1cc17ece8"
+        }
+      ],
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "properties": [{"name": "travel:role", "value": "doc-engine-optional-infinity"}]
+    },
+    {
+      "type": "container",
+      "name": "mysql",
+      "version": "8.0.40",
+      "purl": "pkg:oci/mysql@sha256%3Ad58ac93387f644e4e040c636b8f50494e78e5afc27ca0a87348b2f577da2b7ff?repository_url=docker.io/library/mysql&tag=8.0.40",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d58ac93387f644e4e040c636b8f50494e78e5afc27ca0a87348b2f577da2b7ff"
+        }
+      ],
+      "licenses": [{"license": {"id": "GPL-2.0-only"}}],
+      "properties": [{"name": "travel:role", "value": "metadata-db"}]
+    },
+    {
+      "type": "container",
+      "name": "pgsty/silo",
+      "version": "RELEASE.2026-08-06T00-00-00Z",
+      "purl": "pkg:oci/silo@sha256%3A29a498b24669cae1fed11c1a2fb2b3d73c68829a0a9c0b14e71b386671d38fac?repository_url=docker.io/pgsty/silo&tag=RELEASE.2026-08-06T00-00-00Z",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "29a498b24669cae1fed11c1a2fb2b3d73c68829a0a9c0b14e71b386671d38fac"
+        }
+      ],
+      "licenses": [{"license": {"id": "AGPL-3.0-only"}}],
+      "properties": [{"name": "travel:role", "value": "object-storage"}]
+    },
+    {
+      "type": "container",
+      "name": "apache/kvrocks",
+      "version": "2.16.0",
+      "purl": "pkg:oci/kvrocks@sha256%3A9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7?repository_url=docker.io/apache/kvrocks&tag=2.16.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7"
+        }
+      ],
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "properties": [{"name": "travel:role", "value": "cache-queue"}]
+    },
+    {
+      "type": "container",
+      "name": "nats",
+      "version": "2.14.2",
+      "purl": "pkg:oci/nats@sha256%3Abbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377?repository_url=docker.io/library/nats&tag=2.14.2",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "bbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377"
+        }
+      ],
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "properties": [{"name": "travel:role", "value": "message-broker"}]
+    },
+    {
+      "type": "library",
+      "name": "go-runtime-ragflow",
+      "version": "1.27.4",
+      "purl": "pkg:golang/ragflow@v1.1.0",
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "properties": [{"name": "travel:note", "value": "Declared in upstream go.mod at v1.1.0; full transitive go.sum SBOM pending image scan."}]
+    },
+    {
+      "type": "library",
+      "name": "python-runtime-ragflow",
+      "version": "3.13",
+      "purl": "pkg:pypi/ragflow@1.1.0",
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "properties": [{"name": "travel:note", "value": "Declared in upstream pyproject.toml (>=3.13,<3.14); uv.lock pins CVE fixes pyasn1>=0.6.4, urllib3>=2.7.0, lxml>=6.1.0."}]
+    },
+    {
+      "type": "library",
+      "name": "onnxruntime-deepdoc",
+      "version": "1.29.0",
+      "purl": "pkg:generic/onnxruntime@1.29.0",
+      "licenses": [{"license": {"id": "MIT"}}],
+      "properties": [{"name": "travel:note", "value": "Referenced by ARG ORT_VERSION=1.29.0 in upstream Dockerfile for in-process DeepDoc CPU inference."}]
+    }
+  ]
+}

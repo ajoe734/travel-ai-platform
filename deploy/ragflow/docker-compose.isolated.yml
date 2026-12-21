@@ -1,0 +1,237 @@
+# RAGFlow v1.1.0 isolated deployment blueprint (DO NOT run on supervisor VM).
+# Every container image is pinned to an immutable release tag and OCI @sha256 digest.
+# Default doc engine: opensearch (Apache-2.0). Optional profiles: elasticsearch, infinity.
+# Public web UI (ports 80/443) and sandbox executor are intentionally NOT exposed/included.
+
+services:
+  ragflow-api:
+    image: infiniflow/ragflow:v1.1.0@sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${RAGFLOW_HTTP_PORT:-9380}:9380"
+    environment:
+      DOC_ENGINE: ${DOC_ENGINE:-opensearch}
+      DB_TYPE: mysql
+      DEVICE: cpu
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DBNAME: ${MYSQL_DBNAME:-rag_flow}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set via secret store}
+      OPENSEARCH_HOST: opensearch
+      OPENSEARCH_PORT: "9201"
+      OPENSEARCH_PASSWORD: ${OPENSEARCH_PASSWORD:?OPENSEARCH_PASSWORD must be set via secret store}
+      ES_HOST: es01
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:-CHANGE_ME_ONLY_IF_ES_PROFILE}
+      INFINITY_HOST: infinity
+      MINIO_HOST: object-store
+      MINIO_USER: ${OBJECT_STORE_USER:?OBJECT_STORE_USER must be set via secret store}
+      MINIO_PASSWORD: ${OBJECT_STORE_PASSWORD:?OBJECT_STORE_PASSWORD must be set via secret store}
+      KVROCKS_HOST: kvrocks
+      KVROCKS_PORT: "6379"
+      REDIS_PASSWORD: ${KVROCKS_PASSWORD:?KVROCKS_PASSWORD must be set via secret store}
+      NATS_HOST: nats
+      NATS_PORT: "4222"
+      RAGFLOW_CRYPTO_ENABLED: "true"
+      RAGFLOW_CRYPTO_ALGORITHM: aes-256-cbc
+      RAGFLOW_CRYPTO_KEY: ${RAGFLOW_CRYPTO_KEY:?RAGFLOW_CRYPTO_KEY must be set via secret store}
+      RAGFLOW_CONNECTOR_KEY: ${RAGFLOW_CONNECTOR_KEY:?RAGFLOW_CONNECTOR_KEY must be set via secret store}
+      DISABLE_PASSWORD_LOGIN: "true"
+    mem_limit: ${RAGFLOW_MEM_LIMIT:-8g}
+    cpus: ${RAGFLOW_CPUS:-4.0}
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    volumes:
+      - ragflow_logs:/ragflow/logs
+    depends_on:
+      mysql:
+        condition: service_healthy
+      kvrocks:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9380/api/v1/system/healthz >/dev/null"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    networks:
+      - ragflow-internal
+
+  opensearch:
+    profiles:
+      - opensearch
+    image: opensearchproject/opensearch:3.9.0@sha256:3bf4fe26aeb9f7b03c0ebcb1302bb24e855ee6b89fd926d26a71a83ef6f7e076
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      node.name: opensearch
+      discovery.type: single-node
+      http.port: "9201"
+      bootstrap.memory_lock: "false"
+      plugins.security.disabled: "false"
+      plugins.security.ssl.http.enabled: "false"
+      plugins.security.ssl.transport.enabled: "true"
+      OPENSEARCH_PASSWORD: ${OPENSEARCH_PASSWORD:?OPENSEARCH_PASSWORD must be set via secret store}
+      OPENSEARCH_INITIAL_ADMIN_PASSWORD: ${OPENSEARCH_PASSWORD:?OPENSEARCH_PASSWORD must be set via secret store}
+      OPENSEARCH_JAVA_OPTS: "-Xms2g -Xmx2g"
+    mem_limit: ${DOC_ENGINE_MEM_LIMIT:-6g}
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -u \"admin:$${OPENSEARCH_PASSWORD}\" http://127.0.0.1:9201/_cluster/health >/dev/null"]
+      interval: 15s
+      timeout: 10s
+      retries: 30
+    networks:
+      - ragflow-internal
+
+  es01:
+    profiles:
+      - elasticsearch
+    image: elasticsearch:8.11.3@sha256:58a3a280935d830215802322e9a0373faaacdfd646477aa7e718939c2f29292a
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:mode=1777,size=512m
+    environment:
+      node.name: es01
+      discovery.type: single-node
+      bootstrap.memory_lock: "false"
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "false"
+      xpack.security.transport.ssl.enabled: "false"
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:?ELASTIC_PASSWORD must be set via secret store}
+      ES_JAVA_OPTS: "-Xms2g -Xmx2g"
+    mem_limit: ${DOC_ENGINE_MEM_LIMIT:-6g}
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -u \"elastic:$${ELASTIC_PASSWORD}\" http://127.0.0.1:9200/_cluster/health >/dev/null"]
+      interval: 15s
+      timeout: 10s
+      retries: 30
+    networks:
+      - ragflow-internal
+
+  infinity:
+    profiles:
+      - infinity
+    image: infiniflow/infinity:v0.7.5-x64-v3@sha256:1ef4343acd44e99162d70a8ce45a73c235a5ec1cfa5e53a3a0a638b1cc17ece8
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${DOC_ENGINE_MEM_LIMIT:-6g}
+    ulimits:
+      nofile:
+        soft: 500000
+        hard: 500000
+    volumes:
+      - infinity_data:/var/infinity
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:23820/admin/node/current"]
+      interval: 15s
+      timeout: 10s
+      retries: 30
+    networks:
+      - ragflow-internal
+
+  mysql:
+    image: mysql:8.0.40@sha256:d58ac93387f644e4e040c636b8f50494e78e5afc27ca0a87348b2f577da2b7ff
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set via secret store}
+      MYSQL_DATABASE: ${MYSQL_DBNAME:-rag_flow}
+    mem_limit: 2g
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    networks:
+      - ragflow-internal
+
+  object-store:
+    image: pgsty/silo:RELEASE.2026-08-06T00-00-00Z@sha256:29a498b24669cae1fed11c1a2fb2b3d73c68829a0a9c0b14e71b386671d38fac
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      MINIO_ROOT_USER: ${OBJECT_STORE_USER:?OBJECT_STORE_USER must be set via secret store}
+      MINIO_ROOT_PASSWORD: ${OBJECT_STORE_PASSWORD:?OBJECT_STORE_PASSWORD must be set via secret store}
+    mem_limit: 1g
+    volumes:
+      - object_store_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+    networks:
+      - ragflow-internal
+
+  kvrocks:
+    image: apache/kvrocks:2.16.0@sha256:9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      REDIS_PASSWORD: ${KVROCKS_PASSWORD:?KVROCKS_PASSWORD must be set via secret store}
+    mem_limit: 1g
+    volumes:
+      - kvrocks_data:/var/lib/kvrocks
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    networks:
+      - ragflow-internal
+
+  nats:
+    image: nats:2.14.2@sha256:bbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    networks:
+      - ragflow-internal
+
+networks:
+  ragflow-internal:
+    internal: true
+    driver: bridge
+
+volumes:
+  ragflow_logs:
+  opensearch_data:
+  es_data:
+  infinity_data:
+  mysql_data:
+  object_store_data:
+  kvrocks_data:

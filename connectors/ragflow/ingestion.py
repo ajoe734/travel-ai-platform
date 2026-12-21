@@ -1,0 +1,657 @@
+"""RAGFlow v1.1.0 租戶隔離文件同步與生命週期管理連接器（僅使用標準函式庫與既有 Connector 契約）。
+
+對應 ``RAG-ENGINE-01``（``[dataset_isolation]``、UCV-09、ADR 0008）：
+- ``POST /api/v1/datasets``（``parse_type: 1``，不使用 1.x 已拒收之建立期 ``chunk_method``）
+- ``POST /api/v1/datasets/{dataset_id}/documents``（``type=local`` multipart / ``type=web`` 防 SSRF）
+- ``PATCH /api/v1/datasets/{dataset_id}/documents/{document_id}``（``meta_fields``、``enabled``）
+- ``GET /api/v1/datasets/{dataset_id}/documents?id={document_id}``（索引狀態輪詢）
+- ``DELETE /api/v1/datasets/{dataset_id}/documents``（撤回刪除傳播）
+- ``POST /api/v1/datasets/{dataset_id}/chunks`` / ``DELETE /api/v1/datasets/{dataset_id}/chunks``
+- ``GET /api/v1/system/healthz``
+
+本模組不實作任何分段、embedding、向量索引或 reranker；外部逾時／5xx 一律回傳
+明確 ``UNKNOWN`` 結果而不冒稱成功。
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from hashlib import sha256
+import ipaddress
+import json
+import math
+import re
+from typing import Any, Protocol
+from urllib import error as urllib_error
+from urllib import request as urllib_request
+from urllib.parse import quote, urlsplit
+from uuid import UUID, uuid4
+
+from connectors.base import Connector
+from connectors.ragflow.pin import EnginePinManifest, RAGFLOW_V1_1_0_PIN
+from connectors.types import (
+    AuthorizationState,
+    CapabilityDescriptor,
+    ConnectorMode,
+    MerchantConsentState,
+    OperationalAvailability,
+    SideEffect,
+    SupportLevel,
+)
+
+CAPABILITY_KNOWLEDGE_SYNC = "knowledge.sync"
+SUPPORTED_ISOLATION_MODES = frozenset({"DEDICATED_DATASET", "DEDICATED_INSTANCE"})
+SUPPORTED_PARSER_IDS = frozenset(
+    {
+        "general",
+        "qa",
+        "manual",
+        "table",
+        "paper",
+        "book",
+        "laws",
+        "presentation",
+        "picture",
+        "one",
+        "audio",
+        "email",
+    }
+)
+_RUN_STATE_MAP = {
+    "DONE": "INDEXED",
+    "UNSTART": "PENDING",
+    "RUNNING": "PENDING",
+    "CANCEL": "LAGGING",
+    "FAIL": "FAILED",
+    "0": "PENDING",
+    "1": "PENDING",
+    "2": "LAGGING",
+    "3": "INDEXED",
+    "4": "FAILED",
+}
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+class RagflowIngestionError(RuntimeError):
+    """RAGFlow 文件同步與生命週期操作錯誤。"""
+
+
+class UnsafeSourceUrlError(ValueError, RagflowIngestionError):
+    """來源 URL 違反 SSRF／安全協議白名單。"""
+
+
+def _require_non_empty(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} 必須為非空字串")
+    return value.strip()
+
+
+def _require_uuid(value: Any, field: str) -> str:
+    raw = _require_non_empty(value, field)
+    parsed = UUID(raw)
+    if str(parsed) != raw.lower():
+        raise ValueError(f"{field} 必須為標準 UUID")
+    return str(parsed)
+
+
+def _validate_base_url(url: Any) -> str:
+    raw = _require_non_empty(url, "base_url").rstrip("/")
+    parsed = urlsplit(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("base_url 必須為合法 http(s) URL")
+    if parsed.username or parsed.password:
+        raise ValueError("base_url 不得內嵌帳號或密碼")
+    if parsed.query or parsed.fragment:
+        raise ValueError("base_url 不得含 query 或 fragment")
+    return raw
+
+
+def validate_external_web_url(url: Any) -> str:
+    """驗證 ``type=web`` 來源 URL，阻擋內網、loopback、link-local 與 metadata 位址。"""
+    raw = _require_non_empty(url, "web_url")
+    parsed = urlsplit(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise UnsafeSourceUrlError("web_url 僅允許 http 或 https")
+    if parsed.username or parsed.password:
+        raise UnsafeSourceUrlError("web_url 不得內嵌認證資訊")
+    host = parsed.hostname.lower().rstrip(".")
+    if host in ("localhost", "metadata.google.internal", "metadata.goog") or host.endswith(".local"):
+        raise UnsafeSourceUrlError(f"拒絕存取本地或內部主機: {host}")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return raw
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        raise UnsafeSourceUrlError(f"拒絕存取非公網 IP 位址: {host}")
+    return raw
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"JSON 不得含非有限數值: {token}")
+
+
+def _encode_multipart_file(filename: str, content: bytes, content_type: str = "application/octet-stream") -> tuple[bytes, str]:
+    safe_name = filename.replace("\\", "_").replace("/", "_").replace('"', "_").replace("\r", "").replace("\n", "")
+    if not safe_name:
+        raise ValueError("document_name 不可為空")
+    boundary = f"----TravelRagflow{uuid4().hex}"
+    body = b"".join(
+        [
+            f"--{boundary}\r\n".encode("ascii"),
+            f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'.encode("utf-8"),
+            f"Content-Type: {content_type}\r\n\r\n".encode("ascii"),
+            content,
+            f"\r\n--{boundary}--\r\n".encode("ascii"),
+        ]
+    )
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
+def default_sync_capability(
+    *,
+    authorization_state: AuthorizationState = AuthorizationState.ACTIVE,
+    merchant_consent: MerchantConsentState = MerchantConsentState.GRANTED,
+    operational_availability: OperationalAvailability = OperationalAvailability.AVAILABLE,
+    mode: ConnectorMode = ConnectorMode.SYNC,
+) -> CapabilityDescriptor:
+    return CapabilityDescriptor(
+        capability_key=CAPABILITY_KNOWLEDGE_SYNC,
+        support=SupportLevel.SUPPORTED,
+        authorization_state=authorization_state,
+        merchant_consent=merchant_consent,
+        operational_availability=operational_availability,
+        mode=mode,
+        inventory_model="KNOWLEDGE_INDEX",
+        side_effect=SideEffect.WRITE,
+        restrictions=("RAGFlow v1.1.0 tenant-isolated dataset/document sync API",),
+    )
+
+
+@dataclass(frozen=True)
+class SyncHttpRequest:
+    method: str
+    url: str
+    headers: Mapping[str, str]
+    body: bytes | None
+    timeout_seconds: float
+
+
+@dataclass(frozen=True)
+class SyncHttpResponse:
+    status_code: int
+    body: bytes
+    headers: Mapping[str, str] = ()  # type: ignore[assignment]
+
+
+class SyncHttpTransport(Protocol):
+    def send(self, request: SyncHttpRequest) -> SyncHttpResponse: ...
+
+
+class UrllibSyncTransport:
+    """預設標準函式庫 HTTP 傳輸（供真實連線使用；測試可注入假傳輸）。"""
+
+    def send(self, request: SyncHttpRequest) -> SyncHttpResponse:
+        req = urllib_request.Request(
+            request.url,
+            data=request.body,
+            headers=dict(request.headers),
+            method=request.method,
+        )
+        try:
+            with urllib_request.urlopen(req, timeout=request.timeout_seconds) as resp:
+                return SyncHttpResponse(
+                    status_code=int(resp.getcode()),
+                    body=resp.read(),
+                    headers={k.lower(): v for k, v in resp.headers.items()},
+                )
+        except urllib_error.HTTPError as exc:
+            return SyncHttpResponse(
+                status_code=int(exc.code),
+                body=exc.read(),
+                headers={k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())},
+            )
+
+
+@dataclass(frozen=True)
+class TenantInstanceBoundary:
+    """單一租戶與 RAGFlow 實例／資料集之可信伺服器邊界。"""
+
+    tenant_id: str
+    instance_id: str
+    dataset_id: str
+    base_url: str
+    api_key: str
+    credential_ref: str
+    isolation_mode: str = "DEDICATED_DATASET"
+    timeout_seconds: float = 10.0
+    engine_pin: EnginePinManifest = RAGFLOW_V1_1_0_PIN
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tenant_id", _require_uuid(self.tenant_id, "tenant_id"))
+        object.__setattr__(self, "instance_id", _require_non_empty(self.instance_id, "instance_id"))
+        object.__setattr__(self, "dataset_id", _require_non_empty(self.dataset_id, "dataset_id"))
+        object.__setattr__(self, "base_url", _validate_base_url(self.base_url))
+        object.__setattr__(self, "api_key", _require_non_empty(self.api_key, "api_key"))
+        object.__setattr__(self, "credential_ref", _require_non_empty(self.credential_ref, "credential_ref"))
+        if self.isolation_mode not in SUPPORTED_ISOLATION_MODES:
+            raise ValueError(f"不支援的 isolation_mode: {self.isolation_mode}")
+        if (
+            not isinstance(self.timeout_seconds, (int, float))
+            or isinstance(self.timeout_seconds, bool)
+            or not math.isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds 必須為正有限數")
+        object.__setattr__(self, "timeout_seconds", float(self.timeout_seconds))
+
+    def __repr__(self) -> str:
+        return (
+            f"TenantInstanceBoundary(tenant_id={self.tenant_id!r}, instance_id={self.instance_id!r}, "
+            f"dataset_id={self.dataset_id!r}, base_url={self.base_url!r}, "
+            f"credential_ref={self.credential_ref!r}, isolation_mode={self.isolation_mode!r}, "
+            f"api_key='***REDACTED***', release={self.engine_pin.release!r})"
+        )
+
+
+@dataclass(frozen=True)
+class DocumentPayload:
+    """上傳至 RAGFlow 的單一來源文件負載（local 檔案或經 SSRF 檢查之 web URL）。"""
+
+    document_name: str
+    source_uri: str
+    source_hash: str
+    mode: str = "local"
+    content_bytes: bytes | None = None
+    content_type: str = "application/octet-stream"
+    web_url: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "document_name", _require_non_empty(self.document_name, "document_name"))
+        object.__setattr__(self, "source_uri", _require_non_empty(self.source_uri, "source_uri"))
+        if not isinstance(self.source_hash, str) or not _SHA256_RE.fullmatch(self.source_hash):
+            raise ValueError("source_hash 必須為 64 碼小寫 SHA-256")
+        if self.mode == "local":
+            if not isinstance(self.content_bytes, (bytes, bytearray)) or not self.content_bytes:
+                raise ValueError("local 模式必須提供非空 content_bytes")
+            actual = sha256(bytes(self.content_bytes)).hexdigest()
+            if actual != self.source_hash:
+                raise ValueError("content_bytes 與 source_hash 不一致")
+            object.__setattr__(self, "content_bytes", bytes(self.content_bytes))
+        elif self.mode == "web":
+            object.__setattr__(self, "web_url", validate_external_web_url(self.web_url))
+        else:
+            raise ValueError(f"不支援的 upload mode: {self.mode}")
+
+
+@dataclass(frozen=True)
+class SyncOperationResult:
+    """同步／狀態查詢／刪除操作之結構化結果（絕不將 UNKNOWN 誤報為成功）。"""
+
+    status: str  # "SUCCEEDED" | "FAILED" | "UNKNOWN"
+    reason: str
+    retryable: bool
+    data: Mapping[str, Any] = ()  # type: ignore[assignment]
+    http_status: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in ("SUCCEEDED", "FAILED", "UNKNOWN"):
+            raise ValueError(f"不支援的 status: {self.status}")
+        object.__setattr__(self, "data", dict(self.data) if isinstance(self.data, Mapping) else {})
+
+
+@dataclass(frozen=True)
+class DeletePropagationReceipt:
+    """撤回刪除傳播回執，區分已停用且刪除與僅停用／刪除未知。"""
+
+    status: str  # "DISABLED_AND_DELETED" | "DISABLED_DELETE_FAILED" | "FAILED"
+    dataset_id: str
+    document_ids: tuple[str, ...]
+    disabled_document_ids: tuple[str, ...]
+    deleted: bool
+    reason: str
+    receipt_ref: str
+    retryable: bool
+
+
+class RagflowIngestionConnector(Connector):
+    """對齊 RAGFlow ``v1.1.0`` REST API v1 的租戶隔離文件同步連接器。"""
+
+    def __init__(
+        self,
+        boundary: TenantInstanceBoundary,
+        *,
+        transport: SyncHttpTransport | None = None,
+        capability: CapabilityDescriptor | None = None,
+    ) -> None:
+        self._boundary = boundary
+        self._transport: SyncHttpTransport = transport or UrllibSyncTransport()
+        self._capability = capability or default_sync_capability()
+        super().__init__({self._capability.capability_key: self._capability})
+
+    @property
+    def boundary(self) -> TenantInstanceBoundary:
+        return self._boundary
+
+    def __repr__(self) -> str:
+        return f"RagflowIngestionConnector(boundary={self._boundary!r})"
+
+    def _assert_dataset_allowed(self, dataset_id: str) -> str:
+        ds = _require_non_empty(dataset_id, "dataset_id")
+        if ds != self._boundary.dataset_id:
+            raise PermissionError("dataset_id 與伺服器租戶邊界不符")
+        return ds
+
+    def _require_sync_capability(self) -> None:
+        self.ensure_capability(CAPABILITY_KNOWLEDGE_SYNC, SideEffect.WRITE)
+
+    def _send_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Mapping[str, Any] | None = None,
+        raw_body: bytes | None = None,
+        content_type: str = "application/json",
+    ) -> SyncOperationResult:
+        headers = {"Authorization": f"Bearer {self._boundary.api_key}"}
+        body: bytes | None = raw_body
+        if json_body is not None:
+            body = json.dumps(json_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            headers["Content-Type"] = content_type
+        elif raw_body is not None:
+            headers["Content-Type"] = content_type
+        req = SyncHttpRequest(
+            method=method,
+            url=f"{self._boundary.base_url}{path}",
+            headers=headers,
+            body=body,
+            timeout_seconds=self._boundary.timeout_seconds,
+        )
+        try:
+            resp = self._transport.send(req)
+        except TimeoutError:
+            return SyncOperationResult("UNKNOWN", "TIMEOUT", True)
+        except OSError:
+            return SyncOperationResult("UNKNOWN", "TRANSPORT_ERROR", True)
+        if resp.status_code >= 500:
+            return SyncOperationResult("UNKNOWN", f"HTTP_{resp.status_code}", True, http_status=resp.status_code)
+        if resp.status_code >= 400:
+            return SyncOperationResult("FAILED", f"HTTP_{resp.status_code}", False, http_status=resp.status_code)
+        if not resp.body:
+            return SyncOperationResult("UNKNOWN", "EMPTY_RESPONSE", True, http_status=resp.status_code)
+        try:
+            payload = json.loads(resp.body.decode("utf-8"), parse_constant=_reject_non_finite)
+        except (UnicodeDecodeError, ValueError):
+            return SyncOperationResult("UNKNOWN", "INVALID_JSON", True, http_status=resp.status_code)
+        if not isinstance(payload, Mapping):
+            return SyncOperationResult("UNKNOWN", "INVALID_ENVELOPE", True, http_status=resp.status_code)
+        code = payload.get("code")
+        if code != 0:
+            msg = str(payload.get("message") or f"RAGFLOW_CODE_{code}")
+            return SyncOperationResult("FAILED", msg, False, http_status=resp.status_code)
+        data = payload.get("data")
+        return SyncOperationResult(
+            "SUCCEEDED",
+            "OK",
+            False,
+            data={"raw_data": data},
+            http_status=resp.status_code,
+        )
+
+    def create_dataset(
+        self,
+        name: str,
+        *,
+        embedding_model: str,
+        parser_id: str = "general",
+        language: str = "Chinese",
+        permission: str = "me",
+    ) -> SyncOperationResult:
+        self._require_sync_capability()
+        clean_name = _require_non_empty(name, "name")
+        clean_model = _require_non_empty(embedding_model, "embedding_model")
+        if "@" not in clean_model:
+            raise ValueError("embedding_model 必須符合 model_name@model_factory 格式")
+        if parser_id not in SUPPORTED_PARSER_IDS:
+            raise ValueError(f"不支援的 parser_id: {parser_id}")
+        if permission not in ("me", "team"):
+            raise ValueError("permission 僅允許 me 或 team")
+        # v1.1.0 要求 parse_type=1 且禁用 chunk_method 於建立端點。
+        return self._send_json(
+            "POST",
+            "/api/v1/datasets",
+            json_body={
+                "name": clean_name,
+                "language": _require_non_empty(language, "language"),
+                "embedding_model": clean_model,
+                "permission": permission,
+                "parse_type": 1,
+                "parser_id": parser_id,
+            },
+        )
+
+    def upload_document(self, dataset_id: str, payload: DocumentPayload) -> SyncOperationResult:
+        self._require_sync_capability()
+        ds = self._assert_dataset_allowed(dataset_id)
+        if payload.mode == "local":
+            assert payload.content_bytes is not None
+            body, content_type = _encode_multipart_file(
+                payload.document_name, payload.content_bytes, payload.content_type
+            )
+            return self._send_json(
+                "POST",
+                f"/api/v1/datasets/{quote(ds, safe='')}/documents",
+                raw_body=body,
+                content_type=content_type,
+            )
+        assert payload.web_url is not None
+        boundary = f"----TravelRagflowWeb{uuid4().hex}"
+        body = b"".join(
+            [
+                f"--{boundary}\r\n".encode("ascii"),
+                b'Content-Disposition: form-data; name="name"\r\n\r\n',
+                payload.document_name.encode("utf-8"),
+                f"\r\n--{boundary}\r\n".encode("ascii"),
+                b'Content-Disposition: form-data; name="url"\r\n\r\n',
+                payload.web_url.encode("utf-8"),
+                f"\r\n--{boundary}--\r\n".encode("ascii"),
+            ]
+        )
+        return self._send_json(
+            "POST",
+            f"/api/v1/datasets/{quote(ds, safe='')}/documents?type=web",
+            raw_body=body,
+            content_type=f"multipart/form-data; boundary={boundary}",
+        )
+
+    def update_document_metadata(
+        self,
+        dataset_id: str,
+        document_id: str,
+        *,
+        meta_fields: Mapping[str, Any] | None = None,
+        enabled: int | None = None,
+        name: str | None = None,
+    ) -> SyncOperationResult:
+        self._require_sync_capability()
+        ds = self._assert_dataset_allowed(dataset_id)
+        doc_id = _require_non_empty(document_id, "document_id")
+        body: dict[str, Any] = {}
+        if meta_fields is not None:
+            body["meta_fields"] = dict(meta_fields)
+        if enabled is not None:
+            if enabled not in (0, 1) or isinstance(enabled, bool):
+                raise ValueError("enabled 必須為 0 或 1")
+            body["enabled"] = enabled
+        if name is not None:
+            body["name"] = _require_non_empty(name, "name")
+        if not body:
+            raise ValueError("至少須指定一個更新欄位")
+        return self._send_json(
+            "PATCH",
+            f"/api/v1/datasets/{quote(ds, safe='')}/documents/{quote(doc_id, safe='')}",
+            json_body=body,
+        )
+
+    def trigger_parse(self, dataset_id: str, document_ids: Sequence[str]) -> SyncOperationResult:
+        self._require_sync_capability()
+        ds = self._assert_dataset_allowed(dataset_id)
+        ids = [_require_non_empty(doc_id, "document_id") for doc_id in document_ids]
+        if not ids:
+            raise ValueError("document_ids 不可為空")
+        return self._send_json(
+            "POST",
+            f"/api/v1/datasets/{quote(ds, safe='')}/chunks",
+            json_body={"document_ids": ids},
+        )
+
+    def stop_parse(self, dataset_id: str, document_ids: Sequence[str]) -> SyncOperationResult:
+        self._require_sync_capability()
+        ds = self._assert_dataset_allowed(dataset_id)
+        ids = [_require_non_empty(doc_id, "document_id") for doc_id in document_ids]
+        if not ids:
+            raise ValueError("document_ids 不可為空")
+        return self._send_json(
+            "DELETE",
+            f"/api/v1/datasets/{quote(ds, safe='')}/chunks",
+            json_body={"document_ids": ids},
+        )
+
+    def get_document_status(self, dataset_id: str, document_id: str) -> SyncOperationResult:
+        self._require_sync_capability()
+        ds = self._assert_dataset_allowed(dataset_id)
+        doc_id = _require_non_empty(document_id, "document_id")
+        result = self._send_json(
+            "GET",
+            f"/api/v1/datasets/{quote(ds, safe='')}/documents?id={quote(doc_id, safe='')}",
+        )
+        if result.status != "SUCCEEDED":
+            return result
+        raw_data = result.data.get("raw_data")
+        docs = raw_data.get("docs") if isinstance(raw_data, Mapping) else None
+        if not isinstance(docs, list) or not docs:
+            return SyncOperationResult("FAILED", "DOCUMENT_NOT_FOUND", False, http_status=result.http_status)
+        doc = docs[0]
+        if not isinstance(doc, Mapping):
+            return SyncOperationResult("UNKNOWN", "INVALID_DOCUMENT_ROW", True, http_status=result.http_status)
+        run_raw = str(doc.get("run", "")).upper()
+        mapped_state = _RUN_STATE_MAP.get(run_raw, "LAGGING")
+        return SyncOperationResult(
+            "SUCCEEDED",
+            "OK",
+            False,
+            data={
+                "document_id": str(doc.get("id", doc_id)),
+                "dataset_id": str(doc.get("dataset_id", ds)),
+                "document_name": str(doc.get("name", "")),
+                "run": run_raw,
+                "index_state": mapped_state,
+                "enabled": doc.get("status", "1"),
+                "chunk_count": doc.get("chunk_count", 0),
+                "meta_fields": dict(doc.get("meta_fields") or {})
+                if isinstance(doc.get("meta_fields"), Mapping)
+                else {},
+            },
+            http_status=result.http_status,
+        )
+
+    def disable_and_delete_documents(
+        self,
+        dataset_id: str,
+        document_ids: Sequence[str],
+    ) -> DeletePropagationReceipt:
+        """先停用再刪除，明確區分完全傳播與部分失敗（絕不假報刪除成功）。"""
+        self._require_sync_capability()
+        ds = self._assert_dataset_allowed(dataset_id)
+        ids = tuple(_require_non_empty(doc_id, "document_id") for doc_id in document_ids)
+        if not ids:
+            raise ValueError("document_ids 不可為空")
+        disabled: list[str] = []
+        for doc_id in ids:
+            res = self.update_document_metadata(ds, doc_id, enabled=0)
+            if res.status != "SUCCEEDED":
+                return DeletePropagationReceipt(
+                    status="FAILED",
+                    dataset_id=ds,
+                    document_ids=ids,
+                    disabled_document_ids=tuple(disabled),
+                    deleted=False,
+                    reason=f"DISABLE_FAILED:{res.reason}",
+                    receipt_ref=f"ragflow-del-pending:{uuid4().hex}",
+                    retryable=True,
+                )
+            disabled.append(doc_id)
+        delete_res = self._send_json(
+            "DELETE",
+            f"/api/v1/datasets/{quote(ds, safe='')}/documents",
+            json_body={"ids": list(ids)},
+        )
+        if delete_res.status != "SUCCEEDED":
+            return DeletePropagationReceipt(
+                status="DISABLED_DELETE_FAILED",
+                dataset_id=ds,
+                document_ids=ids,
+                disabled_document_ids=tuple(disabled),
+                deleted=False,
+                reason=f"DELETE_{delete_res.status}:{delete_res.reason}",
+                receipt_ref=f"ragflow-del-pending:{uuid4().hex}",
+                retryable=True,
+            )
+        return DeletePropagationReceipt(
+            status="DISABLED_AND_DELETED",
+            dataset_id=ds,
+            document_ids=ids,
+            disabled_document_ids=tuple(disabled),
+            deleted=True,
+            reason="OK",
+            receipt_ref=f"ragflow-del:{uuid4().hex}",
+            retryable=False,
+        )
+
+    def healthz(self) -> SyncOperationResult:
+        headers = {"Authorization": f"Bearer {self._boundary.api_key}"}
+        req = SyncHttpRequest(
+            method="GET",
+            url=f"{self._boundary.base_url}/api/v1/system/healthz",
+            headers=headers,
+            body=None,
+            timeout_seconds=self._boundary.timeout_seconds,
+        )
+        try:
+            resp = self._transport.send(req)
+        except TimeoutError:
+            return SyncOperationResult("UNKNOWN", "TIMEOUT", True)
+        except OSError:
+            return SyncOperationResult("UNKNOWN", "TRANSPORT_ERROR", True)
+        if resp.status_code == 200:
+            return SyncOperationResult("SUCCEEDED", "HEALTHY", False, http_status=200)
+        if resp.status_code >= 500:
+            return SyncOperationResult("UNKNOWN", f"HTTP_{resp.status_code}", True, http_status=resp.status_code)
+        return SyncOperationResult("FAILED", f"HTTP_{resp.status_code}", False, http_status=resp.status_code)
+
+
+__all__ = [
+    "CAPABILITY_KNOWLEDGE_SYNC",
+    "DeletePropagationReceipt",
+    "DocumentPayload",
+    "RagflowIngestionConnector",
+    "RagflowIngestionError",
+    "SUPPORTED_ISOLATION_MODES",
+    "SUPPORTED_PARSER_IDS",
+    "SyncHttpRequest",
+    "SyncHttpResponse",
+    "SyncHttpTransport",
+    "SyncOperationResult",
+    "TenantInstanceBoundary",
+    "UnsafeSourceUrlError",
+    "UrllibSyncTransport",
+    "default_sync_capability",
+    "validate_external_web_url",
+]
