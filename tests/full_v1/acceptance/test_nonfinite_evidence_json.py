@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from test_full_v1_evidence import SHA, sample, write  # noqa: F401
+from test_full_v1_evidence import SHA, evidence, sample, write  # noqa: F401
 from test_traceability_index_duplicates import isolated  # noqa: F401
 
 
@@ -41,7 +41,7 @@ def test_invalid_constant(tmp_path, isolated, sample, target, nested, token):
     assert result.returncode == 1
     report = json.loads(result.stdout)
     assert not report["complete"] and report["counts"]["passed"] == 1
-    assert len(report["gaps"]) == 59
+    assert len(report["gaps"]) == len(evidence.read_matrix()) - 1
     assert [row["id"] for row in report["rows"]] == [row["id"] for row in sample[0]]
     for row in report["rows"]:
         if row["id"] == "V1-AT-059":
@@ -59,4 +59,4 @@ def test_valid_values(tmp_path, isolated, sample, target):
     result = run_with_extra(tmp_path, isolated, sample, target, values)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
-    assert report["complete"] and report["counts"]["passed"] == 60
+    assert report["complete"] and report["counts"]["passed"] == len(evidence.read_matrix())

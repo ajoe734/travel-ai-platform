@@ -52,7 +52,7 @@ def test_duplicate_receipt(tmp_path, sample, field, invalid_first):
     assert "private-marker" not in process.stdout + process.stderr
     report = json.loads(process.stdout)
     assert not report["complete"] and report["counts"]["passed"] == 1
-    assert [gap["issues"] for gap in report["gaps"]] == [["duplicate_json_field"]] * 59
+    assert [gap["issues"] for gap in report["gaps"]] == [["duplicate_json_field"]] * (len(evidence.read_matrix()) - 1)
 
 
 def test_nested_identical_escaped_keys(tmp_path, sample):

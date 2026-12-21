@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from test_full_v1_evidence import audit, run, sample, write  # noqa: F401
+from test_full_v1_evidence import audit, evidence, run, sample, write  # noqa: F401
 
 
 def test_run_id_conflict(tmp_path, sample):
@@ -14,7 +14,7 @@ def test_run_id_conflict(tmp_path, sample):
     cli = run(tmp_path, rows)
     assert json.loads(cli.stdout) == report
     assert cli.returncode == 1, cli.stderr
-    assert not report["complete"] and report["counts"]["passed"] == 59
+    assert not report["complete"] and report["counts"]["passed"] == len(evidence.read_matrix()) - 1
     assert [(g["id"], g["status"], g["issues"]) for g in report["gaps"]] == [
         ("V1-AT-001", "not_run", ["run_id_mismatch"])]
 
@@ -41,7 +41,7 @@ def test_shared_receipt_checks_each_row(tmp_path, sample, reverse):
     if reverse:
         rows.reverse()
     report = audit(tmp_path, rows)
-    assert report["counts"]["passed"] == 57 and not report["raw_receipts"]
+    assert report["counts"]["passed"] == len(evidence.read_matrix()) - 3 and not report["raw_receipts"]
     assert {g["id"]: g["issues"] for g in report["gaps"]} == {
         "V1-AT-001": ["run_attempt_mismatch", "job_mismatch"],
         "V1-AT-003": ["run_attempt_mismatch"],

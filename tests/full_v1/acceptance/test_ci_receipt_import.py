@@ -229,7 +229,7 @@ def test_json_receipts_still_work_and_no_secret_or_network(tmp_path):
     rows = rows_for(CANDIDATE, "run.json", binding=False)
     report = audit(tmp_path, rows)
     assert report["counts"]["passed"] == 1 and report["raw_receipts"] == []
-    assert len(report["gaps"]) == 59 and len(evidence.read_matrix()) == 60
+    assert len(report["gaps"]) == len(evidence.read_matrix()) - 1
 
 
 def test_same_version_results_between_checkouts_kept(tmp_path):

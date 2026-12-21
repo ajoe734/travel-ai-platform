@@ -25,8 +25,8 @@ def test_optional_ownership(isolated):
     matrix, index, _ = isolated
     owners = json.loads(index.read_text(encoding="utf-8"))["acceptance"]
     mapped = evidence.read_matrix(matrix, index)
-    assert len(mapped) == 60
-    assert mapped.keys() == owners.keys()
+    assert len(mapped) == 72
+    assert set(mapped) == set(owners) | {f"UCV-AT-{number:03}" for number in range(1, 13)}
     index.unlink()
     bare = evidence.read_matrix(matrix, index)
     for key, owner in owners.items():

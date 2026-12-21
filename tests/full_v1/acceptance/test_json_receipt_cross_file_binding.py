@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from test_full_v1_evidence import audit, run, sample, write  # noqa: F401
+from test_full_v1_evidence import audit, evidence, run, sample, write  # noqa: F401
 
 
 def copy_receipt(tmp_path, receipt, name):
@@ -26,7 +26,7 @@ def test_identical_cross_file_omitted_binding_rejected_by_cli(
 
     assert cli.returncode == 1, cli.stderr
     assert json.loads(cli.stdout) == report
-    assert report["counts"]["passed"] == 58
+    assert report["counts"]["passed"] == len(evidence.read_matrix()) - 2
     assert [(gap["id"], gap["issues"]) for gap in report["gaps"]] == [
         ("V1-AT-001", [issue]), ("V1-AT-002", [issue])]
 

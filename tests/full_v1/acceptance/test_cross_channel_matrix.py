@@ -1,6 +1,9 @@
 """正式 FV1 證據入口必須同時核對 V1 與 unified conversation 驗收。"""
+import json
 
-from test_full_v1_evidence import OTHER, SHA, audit, sample  # noqa: F401
+import pytest
+
+from test_full_v1_evidence import OTHER, SHA, audit, evidence, sample  # noqa: F401
 
 
 def test_combined_matrix_preserves_both_identifier_families_and_sources():
@@ -51,3 +54,14 @@ def test_cross_channel_rows_reject_mixed_candidate_receipt_and_skip(tmp_path, sa
     assert report["counts"]["skipped"] == 1
     assert not report["complete"]
     assert report["rows"][-1]["issues"] == ["candidate_sha_mismatch"]
+
+
+@pytest.mark.parametrize("field", ["features", "scenario", "expected", "definitions"])
+def test_cross_channel_definition_fields_are_not_inferred_from_legacy_tasks(tmp_path, field):
+    document = json.loads(evidence.INDEX.read_text(encoding="utf-8"))
+    document["unified_conversation"]["acceptance"]["UCV-AT-001"].pop(field)
+    index = tmp_path / "traceability.json"
+    index.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="跨渠道驗收欄位不完整 UCV-AT-001"):
+        evidence.read_matrix(evidence.MATRIX, index)
