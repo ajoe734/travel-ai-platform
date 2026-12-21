@@ -108,6 +108,12 @@ def test_delayed_reply_needs_trusted_clock_and_never_uses_old_received_at(entry,
         append(**dict(kwargs, now=EXPIRES))
     assert kwargs["thread"] == original_thread
 
+    # A clock after expiry must reject the same queued event as well; this is
+    # distinct from the exact-expiry boundary above.
+    with pytest.raises(ReplyAuthorizationError, match="expired"):
+        append(**dict(kwargs, now="2026-12-21T12:00:01Z"))
+    assert kwargs["thread"] == original_thread
+
     accepted = append(**dict(kwargs, now=LATER))
     assert accepted.thread["revision"] == original_thread["revision"] + 1
     assert accepted.event["received_at"] == NOW
