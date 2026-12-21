@@ -1757,6 +1757,67 @@ class DualCatalogIsolationTest(unittest.TestCase):
             self.gw.ingest_media_event(w)
         self.assertEqual(ctx.exception.code, "SESSION_CLOSED")
 
+    def test_in_flight_same_business_key_isolated_across_catalogs(self) -> None:
+        nested_b_result: list[dict] = []
+        original_exec_a = self.gw._catalogs[CAT_A].registration.executor
+
+        def exec_a_with_b_reentry(req: ToolExecutionRequest) -> ToolExecutionResult:
+            if not nested_b_result:
+                nested_b_result.append(
+                    self.gw.ingest_media_event(
+                        make_tool_event(
+                            event_id="ev-b-inflight",
+                            sequence=1,
+                            tenant_id=TENANT_B,
+                            catalog_id=CAT_B,
+                            session_id="sess-b",
+                            tool_name="travel.submit_request",
+                            arguments={"offer_ref": "o-shared"},
+                            business_operation_key="shared:op:1",
+                        )
+                    )
+                )
+            return original_exec_a(req)
+
+        reg_a = self.gw._catalogs[CAT_A].registration
+        self.gw._catalogs[CAT_A].registration = CatalogRegistration(
+            catalog_id=reg_a.catalog_id,
+            domain_namespace=reg_a.domain_namespace,
+            allowed_tenant_ids=reg_a.allowed_tenant_ids,
+            callback_endpoint_ref=reg_a.callback_endpoint_ref,
+            recording_policy_namespace=reg_a.recording_policy_namespace,
+            transfer_queue_namespace=reg_a.transfer_queue_namespace,
+            tools=reg_a.tools,
+            executor=exec_a_with_b_reentry,
+        )
+
+        res_a = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="ev-a-inflight",
+                sequence=1,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a-shared"},
+                business_operation_key="shared:op:1",
+            )
+        )
+        self.assertTrue(res_a["dispatched"])
+        self.assertEqual(len(nested_b_result), 1)
+        self.assertTrue(nested_b_result[0]["dispatched"])
+        self.assertEqual(len(self.calls_a), 1)
+        self.assertEqual(len(self.calls_b), 1)
+        self.assertNotEqual(res_a["result"]["operation_ref"], nested_b_result[0]["result"]["operation_ref"])
+        rec_a = self.gw.get_operation_receipt(
+            tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref=res_a["result"]["operation_ref"]
+        )
+        rec_b = self.gw.get_operation_receipt(
+            tenant_id=TENANT_B, catalog_id=CAT_B, operation_ref=nested_b_result[0]["result"]["operation_ref"]
+        )
+        self.assertEqual(rec_a.tool_name, "alpha.reserve_slot")
+        self.assertEqual(rec_b.tool_name, "travel.submit_request")
+
 
 if __name__ == "__main__":
     unittest.main()

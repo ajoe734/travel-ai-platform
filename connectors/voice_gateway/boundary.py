@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hmac
 import secrets
+import threading
 from typing import Any, Callable, Mapping
 from uuid import uuid4
 
@@ -324,6 +325,8 @@ class VoiceGatewayBoundary(Connector):
         self._sessions: dict[str, _SessionSlot] = {}
         self._idempotency = IdempotencyStore()
         self._operations: dict[tuple[str, str, str], tuple[str, str, ToolExecutionResult]] = {}
+        self._dispatch_lock = threading.Lock()
+        self._in_flight_keys: set[tuple[str, str, str, str, str]] = set()
         self._callbacks: list[CallbackRecord] = []
         self._callback_delivery_failures: list[dict[str, Any]] = []
 
@@ -758,6 +761,7 @@ class VoiceGatewayBoundary(Connector):
         if slot.record.state is SessionState.CLOSED:
             raise SessionAuthorityError("SESSION_CLOSED", "cannot reconnect a closed session")
         slot.fence.flush_for_barge_in("reconnect")
+        slot.fence.reset_connection_playback_floor()
         next_gen = slot.record.connection_generation + 1
         if slot.record.control_owner is ControlOwner.HUMAN:
             next_state = SessionState.HUMAN_CONTROLLED
@@ -883,11 +887,17 @@ class VoiceGatewayBoundary(Connector):
                 "current_generation": slot.record.connection_generation,
             }
 
-        # 3. Owner epoch fence for AI output / tool proposal events (UCV-AT-005).
+        # 3. Owner epoch fence for AI output / control / tool proposal events (UCV-AT-005).
         ai_fenced_kinds = {
             "response_started",
             "audio_output",
             "audio_output_done",
+            "media_xoff",
+            "media_xon",
+            "barge_in_truncated",
+            "playback_flushed",
+            "response_cancelled",
+            "response_terminal",
             "playback_confirmed",
             "tool_proposal",
         }
@@ -901,10 +911,14 @@ class VoiceGatewayBoundary(Connector):
 
         # 4. Event dispatch
         if event.kind == "response_started":
-            started = slot.fence.start_response(event.response_id or event.event_id, event.owner_epoch)
+            started, code = slot.fence.start_response_checked(
+                event.response_id or event.event_id,
+                event.owner_epoch,
+                event.playback_generation,
+            )
             return {
                 "status": "ok" if started else "diagnostic",
-                "code": None if started else "stale_owner_epoch_fenced",
+                "code": code,
                 "dispatched": False,
                 "playback": slot.fence.snapshot().to_dict(),
             }
@@ -926,10 +940,30 @@ class VoiceGatewayBoundary(Connector):
             }
 
         if event.kind == "media_xoff":
+            if not slot.fence.is_current_playback_scope(
+                response_id=event.response_id,
+                playback_generation=event.playback_generation,
+            ):
+                return {
+                    "status": "diagnostic",
+                    "code": "stale_response_ignored",
+                    "dispatched": False,
+                    "playback": slot.fence.snapshot().to_dict(),
+                }
             slot.fence.apply_media_xoff()
             return {"status": "ok", "dispatched": False, "playback": slot.fence.snapshot().to_dict()}
 
         if event.kind == "media_xon":
+            if not slot.fence.is_current_playback_scope(
+                response_id=event.response_id,
+                playback_generation=event.playback_generation,
+            ):
+                return {
+                    "status": "diagnostic",
+                    "code": "stale_response_ignored",
+                    "dispatched": False,
+                    "playback": slot.fence.snapshot().to_dict(),
+                }
             flushed = slot.fence.apply_media_xon()
             return {
                 "status": "ok",
@@ -937,6 +971,19 @@ class VoiceGatewayBoundary(Connector):
                 "dispatched": False,
                 "playback": slot.fence.snapshot().to_dict(),
             }
+
+        if event.kind in ("audio_output_done", "response_terminal"):
+            if not slot.fence.is_current_playback_scope(
+                response_id=event.response_id,
+                playback_generation=event.playback_generation,
+            ):
+                return {
+                    "status": "diagnostic",
+                    "code": "stale_response_ignored",
+                    "dispatched": False,
+                    "playback": slot.fence.snapshot().to_dict(),
+                }
+            return {"status": "ok", "dispatched": False, "kind": event.kind, "playback": slot.fence.snapshot().to_dict()}
 
         if event.kind == "playback_confirmed":
             confirmed_ms = event.payload.get("confirmed_audio_ms")
@@ -953,7 +1000,19 @@ class VoiceGatewayBoundary(Connector):
             }
 
         if event.kind in ("barge_in_truncated", "playback_flushed", "response_cancelled"):
-            flush_info = slot.fence.flush_for_barge_in(event.kind)
+            applied, code, flush_info = slot.fence.apply_playback_control(
+                kind=event.kind,
+                response_id=event.response_id,
+                playback_generation=event.playback_generation,
+                owner_epoch=event.owner_epoch,
+            )
+            if not applied or flush_info is None:
+                return {
+                    "status": "diagnostic",
+                    "code": code,
+                    "dispatched": False,
+                    "playback": slot.fence.snapshot().to_dict(),
+                }
             slot.input_epoch += 1
             self._emit_callback(
                 slot=slot,
@@ -1140,61 +1199,143 @@ class VoiceGatewayBoundary(Connector):
                     f"tool {tool_name} with side_effect={tool_def.side_effect.value} requires business_operation_key",
                 )
 
-        # Idempotency lookup scoped strictly to (tenant_id, catalog_id, env, tool_name, business_operation_key).
+        # Idempotency lookup & atomic pre-dispatch reservation scoped strictly to
+        # (tenant_id, catalog_id, env, tool_name, business_operation_key).
         req_hash = request_hash({"tool_name": tool_name, "arguments": arguments})
-        if business_operation_key:
-            existing = self._idempotency.get(
-                slot.record.tenant_id,
-                slot.record.catalog_id,
-                self._environment,
-                tool_name,
-                business_operation_key,
-            )
-            if existing is not None:
-                try:
-                    self._idempotency.reuse(
-                        slot.record.tenant_id,
-                        slot.record.catalog_id,
-                        self._environment,
-                        tool_name,
-                        business_operation_key,
-                        req_hash,
-                    )
-                except BusinessKeyConflictError as exc:
-                    raise OperationConflictError(
-                        "BUSINESS_KEY_CONFLICT",
-                        f"business_operation_key {business_operation_key} reused with different payload",
-                    ) from exc
-                cached = self._operations.get(
-                    (slot.record.tenant_id, slot.record.catalog_id, existing.external_reference)
+        call_id = event.call_id or event.event_id
+        execution_ref = f"exec_{uuid4().hex}"
+        idem_key = (
+            (slot.record.tenant_id, slot.record.catalog_id, self._environment, tool_name, business_operation_key)
+            if business_operation_key
+            else None
+        )
+        observed_at = _iso(now)
+
+        with self._dispatch_lock:
+            if business_operation_key and idem_key is not None:
+                existing = self._idempotency.get(
+                    slot.record.tenant_id,
+                    slot.record.catalog_id,
+                    self._environment,
+                    tool_name,
+                    business_operation_key,
                 )
-                if cached is None:
-                    raise OperationConflictError("RECEIPT_MISSING", "cached receipt missing for reused operation")
-                if cached[0] != slot.record.tenant_id:
-                    raise TenantIsolationError("CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant")
-                if cached[1] != slot.record.catalog_id:
-                    raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
+                if existing is not None:
+                    try:
+                        self._idempotency.reuse(
+                            slot.record.tenant_id,
+                            slot.record.catalog_id,
+                            self._environment,
+                            tool_name,
+                            business_operation_key,
+                            req_hash,
+                        )
+                    except BusinessKeyConflictError as exc:
+                        raise OperationConflictError(
+                            "BUSINESS_KEY_CONFLICT",
+                            f"business_operation_key {business_operation_key} reused with different payload",
+                        ) from exc
+                    cached = self._operations.get(
+                        (slot.record.tenant_id, slot.record.catalog_id, existing.external_reference)
+                    )
+                    if cached is None:
+                        raise OperationConflictError("RECEIPT_MISSING", "cached receipt missing for reused operation")
+                    if cached[0] != slot.record.tenant_id:
+                        raise TenantIsolationError(
+                            "CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant"
+                        )
+                    if cached[1] != slot.record.catalog_id:
+                        raise CatalogIsolationError(
+                            "CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog"
+                        )
+                    if idem_key in self._in_flight_keys:
+                        return {
+                            "status": "in_flight",
+                            "code": "operation_in_flight",
+                            "dispatched": False,
+                            "result": cached[2].to_dict(),
+                        }
+                    return {
+                        "status": "reused",
+                        "dispatched": False,
+                        "result": cached[2].to_dict(),
+                    }
+
+            # Fence late/stale response-scoped proposals BEFORE consuming call_id or reserving business_operation_key.
+            # Already-accepted operations are handled above (reused/in_flight) and are never rolled back.
+            started_gen = slot.fence.response_generation(event.response_id)
+            is_write_side_effect = tool_def.side_effect in (
+                ToolSideEffect.PREPARE,
+                ToolSideEffect.MUTATE,
+                ToolSideEffect.HANDOFF,
+            )
+            if (
+                event.playback_generation > slot.fence.playback_generation
+                or (event.response_id is not None and slot.fence.is_response_cancelled(event.response_id))
+                or (
+                    event.response_id is not None
+                    and is_write_side_effect
+                    and event.playback_generation < slot.fence.min_valid_playback_generation
+                )
+                or (
+                    event.response_id is not None
+                    and started_gen is not None
+                    and event.playback_generation != started_gen
+                )
+            ):
                 return {
-                    "status": "reused",
+                    "status": "diagnostic",
+                    "code": "stale_response_ignored",
                     "dispatched": False,
-                    "result": cached[2].to_dict(),
+                    "playback": slot.fence.snapshot().to_dict(),
                 }
 
-        # Build server-owned TrustedExecutionContext.
-        call_id = event.call_id or event.event_id
-        if not slot.replay_guard.submit_tool_result_once(
-            slot.record.tenant_id,
-            slot.record.voice_session_id,
-            slot.record.connection_generation,
-            call_id,
-        ):
-            return {
-                "status": "diagnostic",
-                "code": "duplicate_tool_result_ignored",
-                "dispatched": False,
-            }
+            if not slot.replay_guard.submit_tool_result_once(
+                slot.record.tenant_id,
+                slot.record.voice_session_id,
+                slot.record.connection_generation,
+                call_id,
+            ):
+                return {
+                    "status": "diagnostic",
+                    "code": "duplicate_tool_result_ignored",
+                    "dispatched": False,
+                }
 
-        snap = slot.fence.snapshot()
+            # Register dispatch intent BEFORE calling the executor (connectors/idempotency.py contract).
+            if business_operation_key and idem_key is not None:
+                in_flight_result = ToolExecutionResult(
+                    tool_name=tool_name,
+                    outcome=ToolOutcome.PENDING,
+                    correlation_ref=call_id,
+                    operation_ref=execution_ref,
+                    business_operation_key=business_operation_key,
+                    reconciliation_token=f"rec_inflight_{execution_ref}",
+                    data={"in_flight": True},
+                    error_code=None,
+                    error_message="operation dispatch in flight; do not re-dispatch",
+                    retryable=False,
+                    evidence_refs=(f"dispatch:{execution_ref}",),
+                    source_connection_generation=slot.record.connection_generation,
+                )
+                self._idempotency.record_dispatch(
+                    slot.record.tenant_id,
+                    slot.record.catalog_id,
+                    self._environment,
+                    tool_name,
+                    business_operation_key,
+                    req_hash,
+                    execution_ref,
+                    _to_operation_result(in_flight_result, observed_at),
+                )
+                self._store_operation_receipt(
+                    slot.record.tenant_id, slot.record.catalog_id, execution_ref, in_flight_result
+                )
+                self._in_flight_keys.add(idem_key)
+
+            snap = slot.fence.snapshot()
+
+        # Build server-owned TrustedExecutionContext.
         ctx = TrustedExecutionContext(
             tenant_id=slot.record.tenant_id,
             catalog_id=slot.record.catalog_id,
@@ -1208,7 +1349,7 @@ class VoiceGatewayBoundary(Connector):
             connection_generation=slot.record.connection_generation,
             provider_response_id=event.response_id or event.event_id,
             provider_call_id=call_id,
-            execution_ref=f"exec_{uuid4().hex}",
+            execution_ref=execution_ref,
             business_operation_key=business_operation_key,
             source_utterance_refs=tuple(slot.seen_utterance_refs[-8:]),
             input_epoch=slot.input_epoch,
@@ -1224,7 +1365,8 @@ class VoiceGatewayBoundary(Connector):
             deadline_ms=deadline_ms,
         )
 
-        # Invoke isolated catalog executor. Timeouts become UNKNOWN (never auto-retried).
+        # Invoke isolated catalog executor OUTSIDE _dispatch_lock so reentrant calls never deadlock.
+        # Timeouts become UNKNOWN (never auto-retried).
         timed_out = False
         timeout_payload: dict[str, Any] | None = None
         try:
@@ -1253,21 +1395,59 @@ class VoiceGatewayBoundary(Connector):
                 "business_operation_key": business_operation_key,
                 "error_code": "PROVIDER_TIMEOUT",
             }
+        except Exception as exc:
+            if business_operation_key and idem_key is not None:
+                op_ref = f"op_unknown_{uuid4().hex[:16]}"
+                rec_token = f"rec_{uuid4().hex[:16]}"
+                unknown_result = ToolExecutionResult(
+                    tool_name=tool_name,
+                    outcome=ToolOutcome.UNKNOWN,
+                    correlation_ref=call_id,
+                    operation_ref=op_ref,
+                    business_operation_key=business_operation_key,
+                    reconciliation_token=rec_token,
+                    data={},
+                    error_code="EXECUTOR_EXCEPTION",
+                    error_message=str(exc) or type(exc).__name__,
+                    retryable=False,
+                    evidence_refs=(f"dispatch:{ctx.execution_ref}",),
+                    source_connection_generation=slot.record.connection_generation,
+                )
+                with self._dispatch_lock:
+                    self._store_operation_receipt(
+                        slot.record.tenant_id, slot.record.catalog_id, execution_ref, unknown_result
+                    )
+                    self._store_operation_receipt(
+                        slot.record.tenant_id, slot.record.catalog_id, op_ref, unknown_result
+                    )
+                    self._idempotency.update_result(
+                        slot.record.tenant_id,
+                        slot.record.catalog_id,
+                        self._environment,
+                        tool_name,
+                        business_operation_key,
+                        _to_operation_result(unknown_result, observed_at),
+                    )
+                    self._in_flight_keys.discard(idem_key)
+            raise
 
-        # Persist receipt & idempotency state BEFORE emitting any callbacks so sink failures cannot cause re-execution.
+        # Finalize receipt & idempotency result BEFORE emitting any callbacks so sink failures cannot cause re-execution.
         op_ref = result.operation_ref or result.correlation_ref
-        self._store_operation_receipt(slot.record.tenant_id, slot.record.catalog_id, op_ref, result)
-        if business_operation_key:
-            self._idempotency.record_dispatch(
-                slot.record.tenant_id,
-                slot.record.catalog_id,
-                self._environment,
-                tool_name,
-                business_operation_key,
-                req_hash,
-                op_ref,
-                _to_operation_result(result, _iso(now)),
-            )
+        with self._dispatch_lock:
+            self._store_operation_receipt(slot.record.tenant_id, slot.record.catalog_id, op_ref, result)
+            if business_operation_key and idem_key is not None:
+                self._store_operation_receipt(
+                    slot.record.tenant_id, slot.record.catalog_id, execution_ref, result
+                )
+                self._idempotency.update_result(
+                    slot.record.tenant_id,
+                    slot.record.catalog_id,
+                    self._environment,
+                    tool_name,
+                    business_operation_key,
+                    _to_operation_result(result, observed_at),
+                )
+                self._in_flight_keys.discard(idem_key)
 
         if timed_out and timeout_payload is not None:
             self._emit_callback(
@@ -1298,7 +1478,8 @@ class VoiceGatewayBoundary(Connector):
         self, *, tenant_id: str, catalog_id: str, operation_ref: str
     ) -> ToolExecutionResult:
         self._require_catalog_for_tenant(tenant_id, catalog_id)
-        return self._lookup_operation_receipt(tenant_id, catalog_id, operation_ref)
+        with self._dispatch_lock:
+            return self._lookup_operation_receipt(tenant_id, catalog_id, operation_ref)
 
     # ------------------------------------------------------------------
     # Recording consent (isolated per tenant/catalog/session)

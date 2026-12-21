@@ -94,13 +94,54 @@ class PlaybackOutputFence:
         self.confirmed_audio_ms: int | None = None
         # Recording pipeline is a distinct consent/manifest surface; never inferred here.
         self.recorded_audio_ms: int | None = None
+        self._cancelled_responses: dict[str, int] = {}
+        self._response_generations: dict[str, int] = {}
+        self.min_valid_playback_generation: int = 1
 
-    def start_response(self, response_id: str, owner_epoch: int) -> bool:
-        if self.owner is not ControlOwner.AI or owner_epoch != self.owner_epoch:
+    def is_response_cancelled(self, response_id: str | None) -> bool:
+        return bool(response_id and response_id in self._cancelled_responses)
+
+    def response_generation(self, response_id: str | None) -> int | None:
+        if not response_id:
+            return None
+        return self._response_generations.get(response_id)
+
+    def reset_connection_playback_floor(self) -> None:
+        """Reset per-connection playback generation floor on reconnect while keeping cancelled response history."""
+        self.min_valid_playback_generation = 1
+
+    def is_current_playback_scope(self, *, response_id: str | None, playback_generation: int) -> bool:
+        if playback_generation != self.playback_generation:
             return False
-        self.active_response_id = response_id
-        self.outcome = "playing"
+        if response_id is not None and response_id in self._cancelled_responses:
+            return False
+        if (
+            response_id is not None
+            and self.active_response_id is not None
+            and response_id != self.active_response_id
+        ):
+            return False
         return True
+
+    def start_response_checked(
+        self, response_id: str, owner_epoch: int, playback_generation: int
+    ) -> tuple[bool, str | None]:
+        if self.owner is not ControlOwner.AI or owner_epoch != self.owner_epoch:
+            return False, "stale_owner_epoch_fenced"
+        if playback_generation != self.playback_generation or response_id in self._cancelled_responses:
+            return False, "stale_response_ignored"
+        existing_gen = self._response_generations.get(response_id)
+        if existing_gen is not None and existing_gen != playback_generation:
+            return False, "stale_response_ignored"
+        self.active_response_id = response_id
+        self._response_generations[response_id] = playback_generation
+        self.outcome = "playing"
+        return True, None
+
+    def start_response(self, response_id: str, owner_epoch: int, playback_generation: int | None = None) -> bool:
+        gen = self.playback_generation if playback_generation is None else playback_generation
+        started, _ = self.start_response_checked(response_id, owner_epoch, gen)
+        return started
 
     def write_audio_chunk(
         self,
@@ -157,15 +198,27 @@ class PlaybackOutputFence:
         self.outcome = "completed"
         return True
 
-    def flush_for_barge_in(self, reason: str) -> dict[str, Any]:
+    def flush_for_barge_in(
+        self,
+        reason: str,
+        *,
+        target_response_id: str | None = None,
+        advance_barge_in_floor: bool = False,
+    ) -> dict[str, Any]:
         discarded_ms = sum(self._queued_chunks_ms)
         previous_generation = self.playback_generation
         previous_response = self.active_response_id
+        if previous_response is not None:
+            self._cancelled_responses[previous_response] = previous_generation
+        if target_response_id is not None:
+            self._cancelled_responses[target_response_id] = previous_generation
         self._queued_chunks_ms.clear()
         self.queued_audio_ms = 0
         self.playback_generation += 1
         self.active_response_id = None
         self.outcome = "cleared"
+        if advance_barge_in_floor:
+            self.min_valid_playback_generation = self.playback_generation
         return {
             "reason": reason,
             "previous_response_id": previous_response,
@@ -175,6 +228,37 @@ class PlaybackOutputFence:
             "sent_audio_ms": self.sent_audio_ms,
             "confirmed_audio_ms": self.confirmed_audio_ms,
         }
+
+    def apply_playback_control(
+        self,
+        *,
+        kind: str,
+        response_id: str | None,
+        playback_generation: int,
+        owner_epoch: int,
+    ) -> tuple[bool, str | None, dict[str, Any] | None]:
+        """Apply barge_in_truncated / playback_flushed / response_cancelled only for active response & generation."""
+        if owner_epoch != self.owner_epoch:
+            return False, "stale_owner_epoch_fenced", None
+        if playback_generation != self.playback_generation:
+            if response_id is not None and playback_generation < self.playback_generation:
+                self._cancelled_responses.setdefault(response_id, playback_generation)
+            return False, "stale_response_ignored", None
+        if response_id is not None and response_id in self._cancelled_responses:
+            return False, "stale_response_ignored", None
+        if (
+            response_id is not None
+            and self.active_response_id is not None
+            and response_id != self.active_response_id
+        ):
+            self._cancelled_responses.setdefault(response_id, playback_generation)
+            return False, "stale_response_ignored", None
+        flush_info = self.flush_for_barge_in(
+            kind,
+            target_response_id=response_id,
+            advance_barge_in_floor=True,
+        )
+        return True, None, flush_info
 
     def fence_for_owner_change(self, new_owner: ControlOwner, new_owner_epoch: int) -> dict[str, Any]:
         if new_owner_epoch <= self.owner_epoch:

@@ -6,6 +6,7 @@ No real SIP trunk, carrier, WebRTC peer, or live LLM provider is called.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import threading
 import unittest
 from uuid import UUID
 
@@ -15,6 +16,7 @@ from connectors.voice_gateway import (
     CatalogRegistration,
     MediaContractError,
     MediaEventEnvelope,
+    OperationConflictError,
     SessionState,
     TenantIsolationError,
     ToolDefinition,
@@ -107,11 +109,15 @@ class MediaContractTest(unittest.TestCase):
                 operation_ref=f"op_media_{self.exec_count}",
                 business_operation_key=req.trusted_context.business_operation_key,
                 reconciliation_token=None,
-                data={
-                    "playback_generation": req.trusted_context.playback_generation,
-                    "playback_sequence": req.trusted_context.playback_sequence,
-                    "party_size": req.arguments["party_size"],
-                },
+                data=(
+                    {"lookup_ok": True}
+                    if req.tool_name == "media.lookup_status"
+                    else {
+                        "playback_generation": req.trusted_context.playback_generation,
+                        "playback_sequence": req.trusted_context.playback_sequence,
+                        "party_size": req.arguments["party_size"],
+                    }
+                ),
                 error_code=None,
                 error_message=None,
                 retryable=False,
@@ -133,6 +139,12 @@ class MediaContractTest(unittest.TestCase):
                         description="Synthetic mutating tool",
                         side_effect=ToolSideEffect.MUTATE,
                         required_params=("party_size",),
+                    ),
+                    ToolDefinition(
+                        name="media.lookup_status",
+                        description="Synthetic read-only tool",
+                        side_effect=ToolSideEffect.READ,
+                        required_params=("ref",),
                     ),
                 ),
                 executor=executor,
@@ -655,6 +667,674 @@ class MediaContractTest(unittest.TestCase):
         self.assertEqual(retry["result"]["outcome"], "unknown")
         self.assertEqual(retry["result"]["operation_ref"], first["result"]["operation_ref"])
         self.assertEqual(self.exec_count, 1)
+
+    def test_in_flight_reentrant_same_key_timeout_and_conflict_no_redispatch(self) -> None:
+        gw = VoiceGatewayBoundary()
+        calls: list[str] = []
+        nested_same: list[dict] = []
+        nested_conflict: list[OperationConflictError] = []
+        reentered = False
+
+        def executor(req: ToolExecutionRequest) -> ToolExecutionResult:
+            nonlocal reentered
+            calls.append(req.trusted_context.provider_call_id)
+            if not reentered:
+                reentered = True
+                # Same key & same payload with new event/source/call IDs must NOT re-dispatch
+                nested_same.append(
+                    gw.ingest_media_event(
+                        make_event(
+                            event_id="reenter-same",
+                            source_event_id="src-reenter-same",
+                            seq=2,
+                            kind="tool_proposal",
+                            call_id="retry-2",
+                            payload={
+                                "tool_name": "media.update_order",
+                                "arguments": {"party_size": 3},
+                                "business_operation_key": "media:update:1",
+                            },
+                        )
+                    )
+                )
+                # Same key & different payload while in flight must be rejected
+                try:
+                    gw.ingest_media_event(
+                        make_event(
+                            event_id="reenter-conflict",
+                            source_event_id="src-reenter-conflict",
+                            seq=3,
+                            kind="tool_proposal",
+                            call_id="retry-conflict",
+                            payload={
+                                "tool_name": "media.update_order",
+                                "arguments": {"party_size": 9},
+                                "business_operation_key": "media:update:1",
+                            },
+                        )
+                    )
+                except OperationConflictError as exc:
+                    nested_conflict.append(exc)
+            raise TimeoutError("synthetic timeout")
+
+        gw.register_catalog(
+            CatalogRegistration(
+                catalog_id=CAT,
+                domain_namespace="synthetic.media",
+                allowed_tenant_ids=(TENANT,),
+                callback_endpoint_ref="cb://media/voice",
+                recording_policy_namespace="rec.media",
+                transfer_queue_namespace="queue.media",
+                tools=(
+                    ToolDefinition(
+                        name="media.update_order",
+                        description="Synthetic mutating tool",
+                        side_effect=ToolSideEffect.MUTATE,
+                        required_params=("party_size",),
+                    ),
+                ),
+                executor=executor,
+            )
+        )
+        grant = gw.admit_session(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            conversation_thread_id=str(UUID(int=304)),
+            case_id=str(UUID(int=305)),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            verification_tier=VerificationTier.LOOPBACK_SIMULATION,
+            now=T0,
+        )
+        gw.connect_media(
+            grant_token=grant.grant_token,
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            media_start_payload={
+                "connection_id": "conn-m1",
+                "channel": "PJSIP/loopback-1",
+                "format": "alaw",
+                "optimal_frame_size": 160,
+                "ptime_ms": 20,
+            },
+            now=T0 + timedelta(seconds=1),
+        )
+
+        first = gw.ingest_media_event(
+            make_event(
+                event_id="reenter-1",
+                source_event_id="src-reenter-1",
+                seq=1,
+                kind="tool_proposal",
+                call_id="retry-1",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:update:1",
+                },
+            )
+        )
+        self.assertEqual(calls, ["retry-1"])
+        self.assertEqual(len(nested_same), 1)
+        self.assertEqual(nested_same[0]["status"], "in_flight")
+        self.assertEqual(nested_same[0]["code"], "operation_in_flight")
+        self.assertFalse(nested_same[0]["dispatched"])
+        self.assertEqual(nested_same[0]["result"]["outcome"], "pending")
+        self.assertFalse(nested_same[0]["result"]["retryable"])
+        self.assertEqual(len(nested_conflict), 1)
+        self.assertEqual(nested_conflict[0].code, "BUSINESS_KEY_CONFLICT")
+
+        self.assertTrue(first["dispatched"])
+        self.assertEqual(first["result"]["outcome"], "unknown")
+        self.assertEqual(first["result"]["error_code"], "PROVIDER_TIMEOUT")
+
+        # Both the final op_ref and the in-flight execution_ref resolve to the same UNKNOWN receipt
+        final_ref = first["result"]["operation_ref"]
+        inflight_ref = nested_same[0]["result"]["operation_ref"]
+        rec_final = gw.get_operation_receipt(tenant_id=TENANT, catalog_id=CAT, operation_ref=final_ref)
+        rec_inflight = gw.get_operation_receipt(tenant_id=TENANT, catalog_id=CAT, operation_ref=inflight_ref)
+        self.assertEqual(rec_final.outcome, ToolOutcome.UNKNOWN)
+        self.assertEqual(rec_inflight, rec_final)
+
+        # Follow-up retry reuses the same UNKNOWN receipt without re-dispatch
+        third = gw.ingest_media_event(
+            make_event(
+                event_id="reenter-3",
+                source_event_id="src-reenter-3",
+                seq=4,
+                kind="tool_proposal",
+                call_id="retry-3",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:update:1",
+                },
+            )
+        )
+        self.assertEqual(third["status"], "reused")
+        self.assertFalse(third["dispatched"])
+        self.assertEqual(third["result"]["outcome"], "unknown")
+        self.assertEqual(third["result"]["operation_ref"], final_ref)
+        self.assertEqual(calls, ["retry-1"])
+
+        # Post-UNKNOWN different payload under same key is still rejected
+        with self.assertRaises(OperationConflictError) as ctx:
+            gw.ingest_media_event(
+                make_event(
+                    event_id="reenter-4",
+                    source_event_id="src-reenter-4",
+                    seq=5,
+                    kind="tool_proposal",
+                    call_id="retry-4",
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 10},
+                        "business_operation_key": "media:update:1",
+                    },
+                )
+            )
+        self.assertEqual(ctx.exception.code, "BUSINESS_KEY_CONFLICT")
+        self.assertEqual(calls, ["retry-1"])
+
+    def test_in_flight_reentrant_and_concurrent_threads_success_same_receipt(self) -> None:
+        # 1. Deterministic reentrant success
+        gw_re = VoiceGatewayBoundary()
+        calls_re: list[str] = []
+        nested_re: list[dict] = []
+
+        def exec_re(req: ToolExecutionRequest) -> ToolExecutionResult:
+            calls_re.append(req.trusted_context.provider_call_id)
+            if len(calls_re) == 1:
+                nested_re.append(
+                    gw_re.ingest_media_event(
+                        make_event(
+                            event_id="ok-re-2",
+                            source_event_id="src-ok-re-2",
+                            seq=2,
+                            kind="tool_proposal",
+                            call_id="ok-call-2",
+                            payload={
+                                "tool_name": "media.update_order",
+                                "arguments": {"party_size": 4},
+                                "business_operation_key": "media:ok:reenter",
+                            },
+                        )
+                    )
+                )
+            return ToolExecutionResult(
+                tool_name=req.tool_name,
+                outcome=ToolOutcome.OK,
+                correlation_ref=req.trusted_context.provider_call_id,
+                operation_ref="op_media_1",
+                business_operation_key=req.trusted_context.business_operation_key,
+                reconciliation_token=None,
+                data={"party_size": req.arguments["party_size"]},
+                error_code=None,
+                error_message=None,
+                retryable=False,
+                evidence_refs=("ev:ok:re:1",),
+                source_connection_generation=req.trusted_context.connection_generation,
+            )
+
+        gw_re.register_catalog(
+            CatalogRegistration(
+                catalog_id=CAT,
+                domain_namespace="synthetic.media",
+                allowed_tenant_ids=(TENANT,),
+                callback_endpoint_ref="cb://media/voice",
+                recording_policy_namespace="rec.media",
+                transfer_queue_namespace="queue.media",
+                tools=(
+                    ToolDefinition(
+                        name="media.update_order",
+                        description="Synthetic mutating tool",
+                        side_effect=ToolSideEffect.MUTATE,
+                        required_params=("party_size",),
+                    ),
+                ),
+                executor=exec_re,
+            )
+        )
+        g_re = gw_re.admit_session(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            conversation_thread_id=str(UUID(int=304)),
+            case_id=str(UUID(int=305)),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            verification_tier=VerificationTier.LOOPBACK_SIMULATION,
+            now=T0,
+        )
+        gw_re.connect_media(
+            grant_token=g_re.grant_token,
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            media_start_payload={
+                "connection_id": "conn-m1",
+                "channel": "PJSIP/loopback-1",
+                "format": "alaw",
+                "optimal_frame_size": 160,
+                "ptime_ms": 20,
+            },
+            now=T0 + timedelta(seconds=1),
+        )
+        res_re = gw_re.ingest_media_event(
+            make_event(
+                event_id="ok-re-1",
+                source_event_id="src-ok-re-1",
+                seq=1,
+                kind="tool_proposal",
+                call_id="ok-call-1",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 4},
+                    "business_operation_key": "media:ok:reenter",
+                },
+            )
+        )
+        self.assertEqual(calls_re, ["ok-call-1"])
+        self.assertEqual(nested_re[0]["status"], "in_flight")
+        self.assertFalse(nested_re[0]["dispatched"])
+        self.assertEqual(res_re["result"]["outcome"], "ok")
+        self.assertEqual(res_re["result"]["operation_ref"], "op_media_1")
+        self.assertEqual(
+            gw_re.get_operation_receipt(
+                tenant_id=TENANT, catalog_id=CAT, operation_ref=nested_re[0]["result"]["operation_ref"]
+            ),
+            gw_re.get_operation_receipt(tenant_id=TENANT, catalog_id=CAT, operation_ref="op_media_1"),
+        )
+
+        # 2. Multi-threaded concurrent dispatch with Event barrier
+        gw_th = VoiceGatewayBoundary()
+        entered = threading.Event()
+        release = threading.Event()
+        calls_th: list[str] = []
+        calls_lock = threading.Lock()
+
+        def exec_th(req: ToolExecutionRequest) -> ToolExecutionResult:
+            with calls_lock:
+                calls_th.append(req.trusted_context.provider_call_id)
+            entered.set()
+            release.wait(timeout=5)
+            return ToolExecutionResult(
+                tool_name=req.tool_name,
+                outcome=ToolOutcome.OK,
+                correlation_ref=req.trusted_context.provider_call_id,
+                operation_ref="op_media_1",
+                business_operation_key=req.trusted_context.business_operation_key,
+                reconciliation_token=None,
+                data={"party_size": req.arguments["party_size"]},
+                error_code=None,
+                error_message=None,
+                retryable=False,
+                evidence_refs=("ev:ok:th:1",),
+                source_connection_generation=req.trusted_context.connection_generation,
+            )
+
+        gw_th.register_catalog(
+            CatalogRegistration(
+                catalog_id=CAT,
+                domain_namespace="synthetic.media",
+                allowed_tenant_ids=(TENANT,),
+                callback_endpoint_ref="cb://media/voice",
+                recording_policy_namespace="rec.media",
+                transfer_queue_namespace="queue.media",
+                tools=(
+                    ToolDefinition(
+                        name="media.update_order",
+                        description="Synthetic mutating tool",
+                        side_effect=ToolSideEffect.MUTATE,
+                        required_params=("party_size",),
+                    ),
+                ),
+                executor=exec_th,
+            )
+        )
+        g_th = gw_th.admit_session(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            conversation_thread_id=str(UUID(int=304)),
+            case_id=str(UUID(int=305)),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            verification_tier=VerificationTier.LOOPBACK_SIMULATION,
+            now=T0,
+        )
+        gw_th.connect_media(
+            grant_token=g_th.grant_token,
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            media_start_payload={
+                "connection_id": "conn-m1",
+                "channel": "PJSIP/loopback-1",
+                "format": "alaw",
+                "optimal_frame_size": 160,
+                "ptime_ms": 20,
+            },
+            now=T0 + timedelta(seconds=1),
+        )
+
+        holder: dict[str, object] = {}
+
+        def run_t1() -> None:
+            holder["t1"] = gw_th.ingest_media_event(
+                make_event(
+                    event_id="th-1",
+                    source_event_id="src-th-1",
+                    seq=1,
+                    kind="tool_proposal",
+                    call_id="th-call-1",
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 3},
+                        "business_operation_key": "media:ok:thread",
+                    },
+                )
+            )
+
+        t1 = threading.Thread(target=run_t1)
+        t1.start()
+        self.assertTrue(entered.wait(timeout=5))
+
+        t2_res = gw_th.ingest_media_event(
+            make_event(
+                event_id="th-2",
+                source_event_id="src-th-2",
+                seq=2,
+                kind="tool_proposal",
+                call_id="th-call-2",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:ok:thread",
+                },
+            )
+        )
+        with self.assertRaises(OperationConflictError) as ctx:
+            gw_th.ingest_media_event(
+                make_event(
+                    event_id="th-3",
+                    source_event_id="src-th-3",
+                    seq=3,
+                    kind="tool_proposal",
+                    call_id="th-call-3",
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 8},
+                        "business_operation_key": "media:ok:thread",
+                    },
+                )
+            )
+        self.assertEqual(ctx.exception.code, "BUSINESS_KEY_CONFLICT")
+
+        release.set()
+        t1.join(timeout=5)
+        self.assertFalse(t1.is_alive())
+
+        t1_res = holder["t1"]
+        assert isinstance(t1_res, dict)
+        self.assertEqual(calls_th, ["th-call-1"])
+        self.assertEqual(t2_res["status"], "in_flight")
+        self.assertFalse(t2_res["dispatched"])
+        self.assertTrue(t1_res["dispatched"])
+        self.assertEqual(t1_res["result"]["outcome"], "ok")
+        self.assertEqual(t1_res["result"]["operation_ref"], "op_media_1")
+
+        # Both refs resolve to the same final OK receipt
+        r_inflight = gw_th.get_operation_receipt(
+            tenant_id=TENANT, catalog_id=CAT, operation_ref=t2_res["result"]["operation_ref"]
+        )
+        r_final = gw_th.get_operation_receipt(tenant_id=TENANT, catalog_id=CAT, operation_ref="op_media_1")
+        self.assertEqual(r_inflight, r_final)
+
+        t4_reuse = gw_th.ingest_media_event(
+            make_event(
+                event_id="th-4",
+                source_event_id="src-th-4",
+                seq=4,
+                kind="tool_proposal",
+                call_id="th-call-4",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:ok:thread",
+                },
+            )
+        )
+        self.assertEqual(t4_reuse["status"], "reused")
+        self.assertFalse(t4_reuse["dispatched"])
+        self.assertEqual(t4_reuse["result"]["operation_ref"], "op_media_1")
+        self.assertEqual(calls_th, ["th-call-1"])
+
+    def test_stale_control_events_and_response_started_do_not_flush_active_response(self) -> None:
+        self.gw.ingest_media_event(
+            make_event(event_id="c1", source_event_id="sc1", seq=1, kind="response_started", response_id="resp-1", playback_gen=1)
+        )
+        barge = self.gw.ingest_media_event(
+            make_event(event_id="c2", source_event_id="sc2", seq=2, kind="barge_in_truncated", response_id="resp-1", playback_gen=1)
+        )
+        self.assertEqual(barge["status"], "ok")
+        self.assertEqual(barge["playback"]["playback_generation"], 2)
+
+        started2 = self.gw.ingest_media_event(
+            make_event(event_id="c3", source_event_id="sc3", seq=3, kind="response_started", response_id="resp-2", playback_gen=2)
+        )
+        self.assertEqual(started2["status"], "ok")
+        self.gw.ingest_media_event(
+            make_event(event_id="c4", source_event_id="sc4", seq=4, kind="media_xoff", response_id="resp-2", playback_gen=2)
+        )
+        chunk1 = self.gw.ingest_media_event(
+            make_event(
+                event_id="c5",
+                source_event_id="sc5",
+                seq=5,
+                kind="audio_output",
+                response_id="resp-2",
+                playback_gen=2,
+                payload={"duration_ms": 20},
+            )
+        )
+        self.assertEqual(chunk1["disposition"], "queued")
+        cbs_before = len(self.gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"))
+
+        stale_events = [
+            make_event(event_id="c6", source_event_id="sc6", seq=6, kind="response_cancelled", response_id="resp-1", playback_gen=1),
+            make_event(event_id="c7", source_event_id="sc7", seq=7, kind="response_cancelled", response_id="resp-1", playback_gen=2),
+            make_event(event_id="c8", source_event_id="sc8", seq=8, kind="barge_in_truncated", response_id="resp-1", playback_gen=1),
+            make_event(event_id="c9", source_event_id="sc9", seq=9, kind="playback_flushed", response_id="resp-1", playback_gen=1),
+            make_event(event_id="c10", source_event_id="sc10", seq=10, kind="media_xon", response_id="resp-1", playback_gen=1),
+            make_event(event_id="c11", source_event_id="sc11", seq=11, kind="response_started", response_id="resp-0", playback_gen=1),
+            make_event(event_id="c12", source_event_id="sc12", seq=12, kind="response_started", response_id="resp-1", playback_gen=2),
+        ]
+        for ev in stale_events:
+            with self.subTest(event_id=ev.event_id, kind=ev.kind, response_id=ev.response_id, playback_gen=ev.playback_generation):
+                res = self.gw.ingest_media_event(ev)
+                self.assertEqual(res["status"], "diagnostic")
+                self.assertEqual(res["code"], "stale_response_ignored")
+                self.assertFalse(res["dispatched"])
+                self.assertEqual(res["playback"]["playback_generation"], 2)
+                self.assertEqual(res["playback"]["queued_audio_ms"], 20)
+
+        # No spurious response_cancelled/flush callback emitted for stale events
+        cbs_after = self.gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+        self.assertEqual(len(cbs_after), cbs_before)
+
+        # Active resp-2 gen=2 continues to accept audio and flush via XON
+        chunk2 = self.gw.ingest_media_event(
+            make_event(
+                event_id="c13",
+                source_event_id="sc13",
+                seq=13,
+                kind="audio_output",
+                response_id="resp-2",
+                playback_gen=2,
+                payload={"duration_ms": 20},
+            )
+        )
+        self.assertEqual(chunk2["disposition"], "queued")
+        self.assertEqual(chunk2["playback"]["queued_audio_ms"], 40)
+
+        xon = self.gw.ingest_media_event(
+            make_event(event_id="c14", source_event_id="sc14", seq=14, kind="media_xon", response_id="resp-2", playback_gen=2)
+        )
+        self.assertEqual(xon["status"], "ok")
+        self.assertEqual(xon["flushed_sent_ms"], 40)
+        self.assertEqual(xon["playback"]["sent_audio_ms"], 40)
+        self.assertEqual(xon["playback"]["queued_audio_ms"], 0)
+        self.assertEqual(xon["playback"]["playback_generation"], 2)
+
+        # Legitimate cancel of active resp-2 gen=2 advances to gen=3
+        cancel_active = self.gw.ingest_media_event(
+            make_event(event_id="c15", source_event_id="sc15", seq=15, kind="response_cancelled", response_id="resp-2", playback_gen=2)
+        )
+        self.assertEqual(cancel_active["status"], "ok")
+        self.assertEqual(cancel_active["flush"]["previous_response_id"], "resp-2")
+        self.assertEqual(cancel_active["playback"]["playback_generation"], 3)
+
+    def test_cancelled_response_late_write_proposal_fenced_while_preserving_valid_paths(self) -> None:
+        self.gw.ingest_media_event(
+            make_event(event_id="w1", source_event_id="sw1", seq=1, kind="response_started", response_id="resp-1", playback_gen=1)
+        )
+        # Accepted write BEFORE barge-in must stay intact and never roll back
+        accepted = self.gw.ingest_media_event(
+            make_event(
+                event_id="w2",
+                source_event_id="sw2",
+                seq=2,
+                kind="tool_proposal",
+                response_id="resp-1",
+                playback_gen=1,
+                call_id="before-barge-call",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 2},
+                    "business_operation_key": "media:before:1",
+                },
+            )
+        )
+        self.assertTrue(accepted["dispatched"])
+        self.assertEqual(accepted["result"]["data"]["playback_generation"], 1)
+        self.assertEqual(self.exec_count, 1)
+
+        # Barge-in cancels resp-1 and moves playback_generation to 2
+        self.gw.ingest_media_event(
+            make_event(event_id="w3", source_event_id="sw3", seq=3, kind="barge_in_truncated", response_id="resp-1", playback_gen=1)
+        )
+
+        # Late NEW write proposals from cancelled resp-1 (gen=1 or gen=2) and unstarted old gen=1 must be fenced
+        for idx, (resp_id, pgen) in enumerate([("resp-1", 1), ("resp-1", 2), ("resp-old", 1)], start=4):
+            late = self.gw.ingest_media_event(
+                make_event(
+                    event_id=f"w{idx}",
+                    source_event_id=f"sw{idx}",
+                    seq=idx,
+                    kind="tool_proposal",
+                    response_id=resp_id,
+                    playback_gen=pgen,
+                    call_id=f"late-call-{idx}",
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 3},
+                        "business_operation_key": "media:update:1",
+                    },
+                )
+            )
+            self.assertEqual(late["status"], "diagnostic")
+            self.assertEqual(late["code"], "stale_response_ignored")
+            self.assertFalse(late["dispatched"])
+            self.assertEqual(self.exec_count, 1)
+
+        # Contrast 1: already-accepted operation before barge-in is preserved & reusable
+        receipt = self.gw.get_operation_receipt(
+            tenant_id=TENANT, catalog_id=CAT, operation_ref=accepted["result"]["operation_ref"]
+        )
+        self.assertEqual(receipt.outcome, ToolOutcome.OK)
+        reused = self.gw.ingest_media_event(
+            make_event(
+                event_id="w7",
+                source_event_id="sw7",
+                seq=7,
+                kind="tool_proposal",
+                response_id="resp-1",
+                playback_gen=1,
+                call_id="retry-before-call",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 2},
+                    "business_operation_key": "media:before:1",
+                },
+            )
+        )
+        self.assertEqual(reused["status"], "reused")
+        self.assertFalse(reused["dispatched"])
+        self.assertEqual(reused["result"]["operation_ref"], accepted["result"]["operation_ref"])
+        self.assertEqual(self.exec_count, 1)
+
+        # Contrast 2: unrelated tool (response_id=None) and uncancelled READ tool remain allowed
+        unrelated = self.gw.ingest_media_event(
+            make_event(
+                event_id="w8",
+                source_event_id="sw8",
+                seq=8,
+                kind="tool_proposal",
+                response_id=None,
+                playback_gen=1,
+                call_id="unrelated-call",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 1},
+                    "business_operation_key": "media:unrelated:1",
+                },
+            )
+        )
+        self.assertTrue(unrelated["dispatched"])
+        read_res = self.gw.ingest_media_event(
+            make_event(
+                event_id="w9",
+                source_event_id="sw9",
+                seq=9,
+                kind="tool_proposal",
+                response_id="resp-unstarted-read",
+                playback_gen=1,
+                call_id="read-call",
+                payload={
+                    "tool_name": "media.lookup_status",
+                    "arguments": {"ref": "ord-1"},
+                },
+            )
+        )
+        self.assertTrue(read_res["dispatched"])
+        self.assertEqual(self.exec_count, 3)
+
+        # Contrast 3: legitimate new resp-2 gen=2 can still use media:update:1 (late resp-1 proposal did not reserve it)
+        self.gw.ingest_media_event(
+            make_event(event_id="w10", source_event_id="sw10", seq=10, kind="response_started", response_id="resp-2", playback_gen=2)
+        )
+        valid_new = self.gw.ingest_media_event(
+            make_event(
+                event_id="w11",
+                source_event_id="sw11",
+                seq=11,
+                kind="tool_proposal",
+                response_id="resp-2",
+                playback_gen=2,
+                call_id="resp2-call",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:update:1",
+                },
+            )
+        )
+        self.assertTrue(valid_new["dispatched"])
+        self.assertEqual(valid_new["result"]["data"]["playback_generation"], 2)
+        self.assertEqual(self.exec_count, 4)
 
 
 if __name__ == "__main__":
