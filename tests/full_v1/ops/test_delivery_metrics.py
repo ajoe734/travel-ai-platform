@@ -56,6 +56,15 @@ def test_resend_or_late_delivery_from_different_attempt_is_not_guessed():
     ]), "tenant", item) == "ambiguous_delivery_evidence"
 
 
+def test_late_delivery_from_original_attempt_after_a_failed_resend_is_counted_once():
+    actual = SENT + timedelta(seconds=7)
+    item = replay(("late-original", "first", "DELIVERED"), ("failed-resend", "resend", "FAILED"))
+    sample = _delivery_sample(Connection([
+        ("late-original", {"delivered_at": actual.isoformat()}, actual + timedelta(seconds=2)),
+    ]), "tenant", item)
+    assert sample == (7, 2)
+
+
 def test_untrusted_or_incomplete_evidence_is_excluded_not_inferred():
     accepted = replay(("accepted", "attempt", "ACCEPTED"))
     assert _delivery_sample(Connection([]), "tenant", accepted) == "accepted_only"
