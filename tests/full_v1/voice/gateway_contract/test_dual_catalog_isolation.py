@@ -25,11 +25,13 @@ from connectors.voice_gateway import (
     CatalogRegistration,
     ControlOwner,
     HandoffIsolationError,
+    MediaContractError,
     MediaEventEnvelope,
     OperationConflictError,
     RecordingConsentError,
     RecordingDecision,
     RecordingProofKind,
+    SessionAuthorityError,
     SessionState,
     TenantIsolationError,
     ToolDefinition,
@@ -42,6 +44,7 @@ from connectors.voice_gateway import (
     VerificationTier,
     VoiceGatewayBoundary,
     validate_boundary_payload,
+    validate_media_event,
 )
 
 T0 = datetime(2026, 12, 21, 2, 0, 0, tzinfo=timezone.utc)
@@ -1024,6 +1027,735 @@ class DualCatalogIsolationTest(unittest.TestCase):
         self.assertFalse(blocked_b["dispatched"])
         self.assertEqual(blocked_b["result"]["error_code"], "OWNER_CHANGED")
         self.assertEqual(len(self.calls_b), 0)
+
+    def test_closed_terminal_and_disconnected_preserved_across_handoff_and_release(self) -> None:
+        def make_ended_event(
+            event_id: str,
+            tenant_id: str,
+            catalog_id: str,
+            session_id: str,
+            *,
+            sequence: int = 1,
+            gen: int = 1,
+            owner_epoch: int = 0,
+        ) -> MediaEventEnvelope:
+            payload: dict = {}
+            return MediaEventEnvelope(
+                event_version=MEDIA_EVENT_VERSION,
+                event_id=event_id,
+                source_event_id=f"src-{event_id}",
+                sequence=sequence,
+                tenant_id=tenant_id,
+                catalog_id=catalog_id,
+                voice_session_id=session_id,
+                transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+                verification_tier=VerificationTier.CONTRACT_UNIT,
+                connection_generation=gen,
+                owner_epoch=owner_epoch,
+                playback_generation=1,
+                playback_sequence=0,
+                response_id=None,
+                item_id=None,
+                call_id=None,
+                kind="ended",
+                occurred_at="2026-12-21T02:00:05Z",
+                payload_hash=request_hash(payload),
+                payload=payload,
+            )
+
+        # 1a. CLOSED + late FAILED_NO_AGENT must keep CLOSED and never dispatch tools
+        tr_a = self.gw.request_transfer(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            target_queue="queue.alpha:test",
+            now=T0 + timedelta(seconds=2),
+        )
+        ended_a = make_ended_event("ended-a", TENANT_A, CAT_A, "sess-a", sequence=1)
+        validate_media_event(ended_a.to_dict())
+        self.gw.ingest_media_event(ended_a, now=T0 + timedelta(seconds=3))
+        self.assertEqual(
+            self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a").state,
+            SessionState.CLOSED,
+        )
+
+        failed_late = self.gw.apply_transfer_result(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            transfer_id=tr_a.transfer_id,
+            state=TransferState.FAILED_NO_AGENT,
+            now=T0 + timedelta(seconds=4),
+        )
+        self.assertTrue(failed_late.followup_preserved)
+        self.assertEqual(
+            self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a").state,
+            SessionState.CLOSED,
+        )
+        cbs_a = self.gw.list_callbacks(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a")
+        self.assertTrue(any(cb.event_type == "transfer_failed_no_agent" for cb in cbs_a))
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id="old",
+                    sequence=2,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-a",
+                    tool_name="alpha.reserve_slot",
+                    arguments={"item_code": "a"},
+                    business_operation_key="alpha:tr:1",
+                )
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_CLOSED")
+        self.assertEqual(len(self.calls_a), 0)
+        with self.assertRaises(SessionAuthorityError) as ctx:
+            self.gw.reconnect_session(
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                voice_session_id="sess-a",
+                now=T0 + timedelta(seconds=5),
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_CLOSED")
+        with self.assertRaises(HandoffIsolationError) as ctx:
+            self.gw.request_transfer(
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                voice_session_id="sess-a",
+                target_queue="queue.alpha:test",
+                now=T0 + timedelta(seconds=5),
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_CLOSED")
+
+        # 1b. CLOSED + late BRIDGED_CONNECTED records evidence without reviving media; release_human_owner rejected
+        tr_b = self.gw.request_transfer(
+            tenant_id=TENANT_B,
+            catalog_id=CAT_B,
+            voice_session_id="sess-b",
+            target_queue="queue.travel:test",
+            now=T0 + timedelta(seconds=2),
+        )
+        ended_b = make_ended_event("ended-b", TENANT_B, CAT_B, "sess-b", sequence=1)
+        validate_media_event(ended_b.to_dict())
+        self.gw.ingest_media_event(ended_b, now=T0 + timedelta(seconds=3))
+        bridged_late = self.gw.apply_transfer_result(
+            tenant_id=TENANT_B,
+            catalog_id=CAT_B,
+            voice_session_id="sess-b",
+            transfer_id=tr_b.transfer_id,
+            state=TransferState.BRIDGED_CONNECTED,
+            connected_evidence_ref="pbx:bridge:late",
+            now=T0 + timedelta(seconds=4),
+        )
+        self.assertEqual(bridged_late.owner_epoch_after, 1)
+        self.assertEqual(bridged_late.connected_evidence_ref, "pbx:bridge:late")
+        sess_b_closed = self.gw.get_session(tenant_id=TENANT_B, catalog_id=CAT_B, voice_session_id="sess-b")
+        self.assertEqual(sess_b_closed.state, SessionState.CLOSED)
+        self.assertEqual(sess_b_closed.control_owner, ControlOwner.HUMAN)
+        with self.assertRaises(HandoffIsolationError) as ctx:
+            self.gw.release_human_owner(
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                voice_session_id="sess-b",
+                human_actor_ref="emp:1",
+                refreshed_state_ref="thread:rev:closed",
+                now=T0 + timedelta(seconds=5),
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_CLOSED")
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id="ev-b-closed",
+                    sequence=2,
+                    tenant_id=TENANT_B,
+                    catalog_id=CAT_B,
+                    session_id="sess-b",
+                    tool_name="travel.submit_request",
+                    arguments={"offer_ref": "o-closed"},
+                    business_operation_key="travel:closed:1",
+                    owner_epoch=1,
+                )
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_CLOSED")
+        self.assertEqual(len(self.calls_b), 0)
+
+        # 2. DISCONNECTED session: reject request_transfer; late CANCELLED/BRIDGED_CONNECTED & release keep DISCONNECTED
+        g_disc = self.gw.admit_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            conversation_thread_id=uid(1501),
+            case_id=uid(1502),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            now=T0 + timedelta(seconds=6),
+        )
+        self.gw.connect_media(
+            grant_token=g_disc.grant_token,
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            media_start_payload=pbx_start("conn-disc"),
+            now=T0 + timedelta(seconds=7),
+        )
+        self.gw.disconnect_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            now=T0 + timedelta(seconds=8),
+        )
+        with self.assertRaises(HandoffIsolationError) as ctx:
+            self.gw.request_transfer(
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                voice_session_id="sess-a-disc",
+                target_queue="queue.alpha:test",
+                now=T0 + timedelta(seconds=9),
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_DISCONNECTED")
+        self.assertEqual(
+            self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a-disc").state,
+            SessionState.DISCONNECTED,
+        )
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id="ev-disc-1",
+                    sequence=1,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-a-disc",
+                    tool_name="alpha.reserve_slot",
+                    arguments={"item_code": "a"},
+                    business_operation_key="alpha:disc:1",
+                )
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_DISCONNECTED")
+
+        # Reconnect (gen=2) -> request_transfer -> disconnect -> late CANCELLED keeps DISCONNECTED
+        rec2 = self.gw.reconnect_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            now=T0 + timedelta(seconds=10),
+        )
+        self.assertEqual(rec2.connection_generation, 2)
+        self.assertEqual(rec2.state, SessionState.ACTIVE)
+        tr_cancel = self.gw.request_transfer(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            target_queue="queue.alpha:test",
+            now=T0 + timedelta(seconds=11),
+        )
+        self.gw.disconnect_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            now=T0 + timedelta(seconds=12),
+        )
+        self.gw.apply_transfer_result(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            transfer_id=tr_cancel.transfer_id,
+            state=TransferState.CANCELLED,
+            now=T0 + timedelta(seconds=13),
+        )
+        self.assertEqual(
+            self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a-disc").state,
+            SessionState.DISCONNECTED,
+        )
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id="ev-disc-2",
+                    sequence=2,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-a-disc",
+                    tool_name="alpha.reserve_slot",
+                    arguments={"item_code": "a"},
+                    business_operation_key="alpha:disc:2",
+                    connection_generation=2,
+                )
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_DISCONNECTED")
+
+        # Reconnect (gen=3) -> request_transfer -> disconnect -> late BRIDGED_CONNECTED & release keep DISCONNECTED
+        rec3 = self.gw.reconnect_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            now=T0 + timedelta(seconds=14),
+        )
+        self.assertEqual(rec3.connection_generation, 3)
+        self.assertEqual(rec3.state, SessionState.ACTIVE)
+        tr_bridge = self.gw.request_transfer(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            target_queue="queue.alpha:test",
+            now=T0 + timedelta(seconds=15),
+        )
+        self.gw.disconnect_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            now=T0 + timedelta(seconds=16),
+        )
+        self.gw.apply_transfer_result(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            transfer_id=tr_bridge.transfer_id,
+            state=TransferState.BRIDGED_CONNECTED,
+            connected_evidence_ref="pbx:bridge:disc",
+            now=T0 + timedelta(seconds=17),
+        )
+        s_bridged = self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a-disc")
+        self.assertEqual(s_bridged.state, SessionState.DISCONNECTED)
+        self.assertEqual(s_bridged.control_owner, ControlOwner.HUMAN)
+        self.assertEqual(s_bridged.owner_epoch, 1)
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id="ev-disc-3",
+                    sequence=3,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-a-disc",
+                    tool_name="alpha.reserve_slot",
+                    arguments={"item_code": "a"},
+                    business_operation_key="alpha:disc:3",
+                    connection_generation=3,
+                    owner_epoch=1,
+                )
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_DISCONNECTED")
+
+        released = self.gw.release_human_owner(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            human_actor_ref="emp:disc",
+            refreshed_state_ref="thread:rev:disc",
+            now=T0 + timedelta(seconds=18),
+        )
+        self.assertEqual(released.state, SessionState.DISCONNECTED)
+        self.assertEqual(released.control_owner, ControlOwner.AI)
+        self.assertEqual(released.owner_epoch, 2)
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id="ev-disc-4",
+                    sequence=4,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-a-disc",
+                    tool_name="alpha.reserve_slot",
+                    arguments={"item_code": "a"},
+                    business_operation_key="alpha:disc:4",
+                    connection_generation=3,
+                    owner_epoch=2,
+                )
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_DISCONNECTED")
+        self.assertEqual(len(self.calls_a), 0)
+
+        # Legitimate reconnect (gen=4) resumes ACTIVE and dispatches cleanly
+        rec4 = self.gw.reconnect_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            now=T0 + timedelta(seconds=19),
+        )
+        self.assertEqual(rec4.connection_generation, 4)
+        self.assertEqual(rec4.state, SessionState.ACTIVE)
+        res_ok = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="ev-disc-ok",
+                sequence=5,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a-disc",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a-reconn"},
+                business_operation_key="alpha:disc:ok",
+                connection_generation=4,
+                owner_epoch=2,
+            )
+        )
+        self.assertTrue(res_ok["dispatched"])
+        self.assertEqual(len(self.calls_a), 1)
+
+        # 3. Contrast: legitimate online FAILED_NO_AGENT recovery restores ACTIVE and allows dispatch
+        tr_online = self.gw.request_transfer(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            target_queue="queue.alpha:fallback",
+            now=T0 + timedelta(seconds=20),
+        )
+        blocked_online = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="ev-online-wait",
+                sequence=6,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a-disc",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a-wait"},
+                business_operation_key="alpha:online:wait",
+                connection_generation=4,
+                owner_epoch=2,
+            )
+        )
+        self.assertFalse(blocked_online["dispatched"])
+        self.assertEqual(blocked_online["result"]["error_code"], "HANDOFF_WAIT_ACTIVE")
+        failed_online = self.gw.apply_transfer_result(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-disc",
+            transfer_id=tr_online.transfer_id,
+            state=TransferState.FAILED_NO_AGENT,
+            now=T0 + timedelta(seconds=21),
+        )
+        self.assertTrue(failed_online.followup_preserved)
+        self.assertEqual(
+            self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a-disc").state,
+            SessionState.ACTIVE,
+        )
+        resumed = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="ev-online-resumed",
+                sequence=7,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a-disc",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a-after"},
+                business_operation_key="alpha:online:after",
+                connection_generation=4,
+                owner_epoch=2,
+            )
+        )
+        self.assertTrue(resumed["dispatched"])
+        self.assertEqual(len(self.calls_a), 2)
+
+    def test_overlapping_transfer_rejected_and_old_transfer_result_isolated(self) -> None:
+        t1 = self.gw.request_transfer(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            target_queue="queue.alpha:test",
+            now=T0 + timedelta(seconds=2),
+        )
+        # Overlapping transfer while T1 is pending must be rejected
+        with self.assertRaises(HandoffIsolationError) as ctx:
+            self.gw.request_transfer(
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                voice_session_id="sess-a",
+                target_queue="queue.alpha:test2",
+                now=T0 + timedelta(seconds=3),
+            )
+        self.assertEqual(ctx.exception.code, "TRANSFER_ALREADY_PENDING")
+
+        blocked1 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="old",
+                sequence=2,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a"},
+                business_operation_key="alpha:tr:1",
+            )
+        )
+        self.assertFalse(blocked1["dispatched"])
+        self.assertEqual(blocked1["result"]["error_code"], "HANDOFF_WAIT_ACTIVE")
+        self.assertEqual(len(self.calls_a), 0)
+
+        # Cancel T1 -> ACTIVE -> sequential T2 succeeds
+        cancelled_t1 = self.gw.apply_transfer_result(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            transfer_id=t1.transfer_id,
+            state=TransferState.CANCELLED,
+            now=T0 + timedelta(seconds=4),
+        )
+        self.assertEqual(
+            self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a").state,
+            SessionState.ACTIVE,
+        )
+        t2 = self.gw.request_transfer(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            target_queue="queue.alpha:test2",
+            now=T0 + timedelta(seconds=5),
+        )
+        self.assertNotEqual(t1.transfer_id, t2.transfer_id)
+        self.assertEqual(
+            self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a").state,
+            SessionState.TRANSFERRING,
+        )
+
+        # Replaying old terminal T1 must not clear T2 or restore ACTIVE
+        replayed_t1 = self.gw.apply_transfer_result(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            transfer_id=t1.transfer_id,
+            state=TransferState.CANCELLED,
+            now=T0 + timedelta(seconds=6),
+        )
+        self.assertEqual(replayed_t1, cancelled_t1)
+        self.assertEqual(
+            self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a").state,
+            SessionState.TRANSFERRING,
+        )
+        blocked2 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="after-t1-replay",
+                sequence=3,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a"},
+                business_operation_key="alpha:tr:2",
+            )
+        )
+        self.assertFalse(blocked2["dispatched"])
+        self.assertEqual(blocked2["result"]["error_code"], "HANDOFF_WAIT_ACTIVE")
+        self.assertEqual(len(self.calls_a), 0)
+
+        # Conflicting replay of old T1 rejected
+        with self.assertRaises(HandoffIsolationError) as ctx:
+            self.gw.apply_transfer_result(
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                voice_session_id="sess-a",
+                transfer_id=t1.transfer_id,
+                state=TransferState.FAILED_NO_AGENT,
+                now=T0 + timedelta(seconds=6),
+            )
+        self.assertEqual(ctx.exception.code, "TRANSFER_ALREADY_TERMINAL")
+        self.assertEqual(
+            self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a").state,
+            SessionState.TRANSFERRING,
+        )
+
+        # Legitimate terminal resolution for current T2 + idempotent replay
+        connected_t2 = self.gw.apply_transfer_result(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            transfer_id=t2.transfer_id,
+            state=TransferState.BRIDGED_CONNECTED,
+            connected_evidence_ref="pbx:bridge:t2",
+            now=T0 + timedelta(seconds=7),
+        )
+        self.assertEqual(connected_t2.owner_epoch_after, 1)
+        sess_after = self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a")
+        self.assertEqual(sess_after.state, SessionState.HUMAN_CONTROLLED)
+        self.assertEqual(sess_after.owner_epoch, 1)
+        replayed_t2 = self.gw.apply_transfer_result(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            transfer_id=t2.transfer_id,
+            state=TransferState.BRIDGED_CONNECTED,
+            connected_evidence_ref="pbx:bridge:t2",
+            now=T0 + timedelta(seconds=8),
+        )
+        self.assertEqual(replayed_t2, connected_t2)
+        self.assertEqual(
+            self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a").owner_epoch,
+            1,
+        )
+
+    def test_same_tenant_readmission_cannot_replace_connected_or_closed_session_or_replay_old_event(self) -> None:
+        self.gw.request_transfer(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            target_queue="queue.alpha:test",
+            now=T0 + timedelta(seconds=2),
+        )
+        w = make_tool_event(
+            event_id="old",
+            sequence=2,
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            session_id="sess-a",
+            tool_name="alpha.reserve_slot",
+            arguments={"item_code": "a"},
+            business_operation_key="alpha:tr:1",
+        )
+        r1 = self.gw.ingest_media_event(w)
+        self.assertFalse(r1["dispatched"])
+        self.assertEqual(r1["result"]["error_code"], "HANDOFF_WAIT_ACTIVE")
+
+        # Same-tenant re-admission of an already-connected session must be rejected
+        with self.assertRaises(SessionAuthorityError) as ctx:
+            self.gw.admit_session(
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                voice_session_id="sess-a",
+                conversation_thread_id=uid(1001),
+                case_id=uid(1002),
+                transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+                admission_epoch=2,
+                now=T0 + timedelta(seconds=3),
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_ALREADY_CONNECTED")
+
+        sess = self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a")
+        self.assertEqual(sess.state, SessionState.TRANSFERRING)
+        self.assertEqual(sess.connection_generation, 1)
+        self.assertEqual(sess.admission_epoch, 1)
+
+        # Verbatim replay of W is caught by preserved ReplayGuard
+        r_dup = self.gw.ingest_media_event(w)
+        self.assertEqual(r_dup["code"], "duplicate_event_ignored")
+        self.assertFalse(r_dup["dispatched"])
+        self.assertEqual(len(self.calls_a), 0)
+
+        # Legitimate reconnect advances generation to 2 and preserves TRANSFERRING & ReplayGuard
+        self.gw.disconnect_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            now=T0 + timedelta(seconds=4),
+        )
+        rec = self.gw.reconnect_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            now=T0 + timedelta(seconds=5),
+        )
+        self.assertEqual(rec.connection_generation, 2)
+        self.assertEqual(rec.state, SessionState.TRANSFERRING)
+
+        r_dup_gen2 = self.gw.ingest_media_event(w)
+        self.assertEqual(r_dup_gen2["code"], "duplicate_event_ignored")
+        self.assertFalse(r_dup_gen2["dispatched"])
+
+        r_stale_gen = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="fresh-gen1",
+                sequence=3,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a"},
+                business_operation_key="alpha:tr:stale",
+                connection_generation=1,
+            )
+        )
+        self.assertEqual(r_stale_gen["code"], "stale_generation_ignored")
+        self.assertFalse(r_stale_gen["dispatched"])
+
+        r_wait_gen2 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="fresh-gen2",
+                sequence=4,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a"},
+                business_operation_key="alpha:tr:wait2",
+                connection_generation=2,
+            )
+        )
+        self.assertEqual(r_wait_gen2["result"]["error_code"], "HANDOFF_WAIT_ACTIVE")
+        self.assertFalse(r_wait_gen2["dispatched"])
+        self.assertEqual(len(self.calls_a), 0)
+
+        # Closing sess-a forbids same-tenant re-admission with SESSION_CLOSED
+        ended_payload: dict = {}
+        ended_ev = MediaEventEnvelope(
+            event_version=MEDIA_EVENT_VERSION,
+            event_id="ended-readmit",
+            source_event_id="src-ended-readmit",
+            sequence=5,
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            verification_tier=VerificationTier.CONTRACT_UNIT,
+            connection_generation=2,
+            owner_epoch=0,
+            playback_generation=1,
+            playback_sequence=0,
+            response_id=None,
+            item_id=None,
+            call_id=None,
+            kind="ended",
+            occurred_at="2026-12-21T02:00:06Z",
+            payload_hash=request_hash(ended_payload),
+            payload=ended_payload,
+        )
+        validate_media_event(ended_ev.to_dict())
+        self.gw.ingest_media_event(ended_ev, now=T0 + timedelta(seconds=6))
+        with self.assertRaises(SessionAuthorityError) as ctx:
+            self.gw.admit_session(
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                voice_session_id="sess-a",
+                conversation_thread_id=uid(1001),
+                case_id=uid(1002),
+                transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+                admission_epoch=2,
+                now=T0 + timedelta(seconds=7),
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_CLOSED")
+
+        # Contrast: legitimate new voice_session_id succeeds cleanly while old sess-a stays CLOSED
+        g_new = self.gw.admit_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-new",
+            conversation_thread_id=uid(1001),
+            case_id=uid(1002),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            now=T0 + timedelta(seconds=8),
+        )
+        s_new = self.gw.connect_media(
+            grant_token=g_new.grant_token,
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a-new",
+            media_start_payload=pbx_start("conn-new"),
+            now=T0 + timedelta(seconds=9),
+        )
+        self.assertEqual(s_new.state, SessionState.ACTIVE)
+        self.assertEqual(s_new.connection_generation, 1)
+        res_new = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="new-sess-ok",
+                sequence=1,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a-new",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a-new"},
+                business_operation_key="alpha:new:1",
+            )
+        )
+        self.assertTrue(res_new["dispatched"])
+        self.assertEqual(len(self.calls_a), 1)
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(w)
+        self.assertEqual(ctx.exception.code, "SESSION_CLOSED")
 
 
 if __name__ == "__main__":

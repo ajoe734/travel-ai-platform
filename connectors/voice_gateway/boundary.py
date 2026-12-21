@@ -402,10 +402,19 @@ class VoiceGatewayBoundary(Connector):
         return slot
 
     def _has_pending_transfer(self, slot: _SessionSlot) -> bool:
-        if slot.active_transfer_id is None:
-            return False
-        transfer = slot.transfers.get(slot.active_transfer_id)
-        return transfer is not None and transfer.state in _PENDING_TRANSFER_STATES
+        return any(tr.state in _PENDING_TRANSFER_STATES for tr in slot.transfers.values())
+
+    def _resolve_session_state(self, slot: _SessionSlot) -> SessionState:
+        """Compute session state without ever reviving CLOSED or DISCONNECTED media."""
+        if slot.record.state is SessionState.CLOSED:
+            return SessionState.CLOSED
+        if slot.record.state is SessionState.DISCONNECTED:
+            return SessionState.DISCONNECTED
+        if slot.record.control_owner is ControlOwner.HUMAN:
+            return SessionState.HUMAN_CONTROLLED
+        if self._has_pending_transfer(slot):
+            return SessionState.TRANSFERRING
+        return SessionState.ACTIVE
 
     def _store_operation_receipt(
         self,
@@ -567,7 +576,7 @@ class VoiceGatewayBoundary(Connector):
         if type(admission_epoch) is not int or admission_epoch < 1:
             raise SessionAuthorityError("INVALID_ADMISSION_EPOCH", "admission_epoch must be >= 1")
 
-        # Reject cross-tenant/cross-catalog takeover and epoch regression for the same session id.
+        # Reject cross-tenant/cross-catalog takeover and re-admission of connected/closed sessions.
         existing_slot = self._sessions.get(voice_session_id)
         if existing_slot is not None:
             if existing_slot.record.tenant_id != tenant_id:
@@ -580,11 +589,16 @@ class VoiceGatewayBoundary(Connector):
                     "CROSS_CATALOG_SESSION_ADMISSION",
                     f"catalog {catalog_id} cannot supersede session {voice_session_id} owned by another catalog",
                 )
-            if admission_epoch <= existing_slot.record.admission_epoch:
+            if existing_slot.record.state is SessionState.CLOSED:
                 raise SessionAuthorityError(
-                    "STALE_ADMISSION_EPOCH",
-                    f"admission_epoch {admission_epoch} must exceed {existing_slot.record.admission_epoch}",
+                    "SESSION_CLOSED",
+                    f"session {voice_session_id} is closed and cannot be re-admitted",
                 )
+            raise SessionAuthorityError(
+                "SESSION_ALREADY_CONNECTED",
+                f"session {voice_session_id} is already connected (state={existing_slot.record.state.value}); "
+                "use reconnect_session or allocate a new voice_session_id",
+            )
         existing_pending = self._pending_grants.get(voice_session_id)
         if existing_pending is not None:
             if existing_pending.grant.tenant_id != tenant_id:
@@ -665,6 +679,16 @@ class VoiceGatewayBoundary(Connector):
         current = now or _utc_now()
         if current >= pending.expires_at:
             raise SessionAuthorityError("GRANT_EXPIRED", "admission grant has expired")
+        if existing_slot is not None:
+            if existing_slot.record.state is SessionState.CLOSED:
+                raise SessionAuthorityError(
+                    "SESSION_CLOSED",
+                    f"session {voice_session_id} is closed and cannot be connected",
+                )
+            raise SessionAuthorityError(
+                "SESSION_ALREADY_CONNECTED",
+                f"session {voice_session_id} is already connected",
+            )
 
         validate_transport_start(pending.grant.transport, media_start_payload)
         pending.consumed = True
@@ -1380,6 +1404,21 @@ class VoiceGatewayBoundary(Connector):
                 "CROSS_CATALOG_TRANSFER_QUEUE",
                 f"target_queue must start with {expected_prefix!r}",
             )
+        if slot.record.state is SessionState.CLOSED:
+            raise HandoffIsolationError(
+                "SESSION_CLOSED",
+                f"cannot request transfer on closed session {voice_session_id}",
+            )
+        if slot.record.state is SessionState.DISCONNECTED:
+            raise HandoffIsolationError(
+                "SESSION_DISCONNECTED",
+                f"cannot request transfer while session {voice_session_id} is disconnected; reconnect first",
+            )
+        if self._has_pending_transfer(slot):
+            raise HandoffIsolationError(
+                "TRANSFER_ALREADY_PENDING",
+                f"session {voice_session_id} already has a pending transfer ({slot.active_transfer_id})",
+            )
         current = now or _utc_now()
         transfer_id = f"tr_{uuid4().hex}"
         record = TransferRecord(
@@ -1445,13 +1484,6 @@ class VoiceGatewayBoundary(Connector):
                 )
             new_epoch = slot.record.owner_epoch + 1
             slot.fence.fence_for_owner_change(ControlOwner.HUMAN, new_epoch)
-            slot.record = replace(
-                slot.record,
-                owner_epoch=new_epoch,
-                control_owner=ControlOwner.HUMAN,
-                state=SessionState.HUMAN_CONTROLLED,
-                session_version=slot.record.session_version + 1,
-            )
             updated = replace(
                 existing,
                 state=state,
@@ -1460,45 +1492,55 @@ class VoiceGatewayBoundary(Connector):
                 followup_preserved=False,
                 occurred_at=_iso(current),
             )
-            slot.active_transfer_id = None
-        elif state is TransferState.FAILED_NO_AGENT:
-            # V1-AT-018: exit wait cleanly and preserve follow-up responsibility.
+            slot.transfers[transfer_id] = updated
+            if slot.active_transfer_id == transfer_id:
+                slot.active_transfer_id = None
             next_state = (
-                SessionState.DISCONNECTED
-                if slot.record.state is SessionState.DISCONNECTED
-                else SessionState.ACTIVE
+                slot.record.state
+                if slot.record.state in (SessionState.CLOSED, SessionState.DISCONNECTED)
+                else SessionState.HUMAN_CONTROLLED
             )
             slot.record = replace(
                 slot.record,
+                owner_epoch=new_epoch,
+                control_owner=ControlOwner.HUMAN,
                 state=next_state,
                 session_version=slot.record.session_version + 1,
             )
+        elif state is TransferState.FAILED_NO_AGENT:
+            # V1-AT-018: exit wait cleanly and preserve follow-up responsibility without reviving offline/closed media.
             updated = replace(
                 existing,
                 state=state,
                 followup_preserved=True,
                 occurred_at=_iso(current),
             )
-            slot.active_transfer_id = None
-        elif state in (TransferState.RESERVED, TransferState.RINGING):
-            updated = replace(existing, state=state, occurred_at=_iso(current))
-        elif state is TransferState.CANCELLED:
-            next_state = (
-                SessionState.DISCONNECTED
-                if slot.record.state is SessionState.DISCONNECTED
-                else SessionState.ACTIVE
-            )
+            slot.transfers[transfer_id] = updated
+            if slot.active_transfer_id == transfer_id:
+                slot.active_transfer_id = None
+            next_state = self._resolve_session_state(slot)
             slot.record = replace(
                 slot.record,
                 state=next_state,
                 session_version=slot.record.session_version + 1,
             )
+        elif state in (TransferState.RESERVED, TransferState.RINGING):
             updated = replace(existing, state=state, occurred_at=_iso(current))
-            slot.active_transfer_id = None
+            slot.transfers[transfer_id] = updated
+        elif state is TransferState.CANCELLED:
+            updated = replace(existing, state=state, occurred_at=_iso(current))
+            slot.transfers[transfer_id] = updated
+            if slot.active_transfer_id == transfer_id:
+                slot.active_transfer_id = None
+            next_state = self._resolve_session_state(slot)
+            slot.record = replace(
+                slot.record,
+                state=next_state,
+                session_version=slot.record.session_version + 1,
+            )
         else:
             raise HandoffIsolationError("INVALID_TRANSFER_STATE", f"unsupported state {state.value}")
 
-        slot.transfers[transfer_id] = updated
         self._emit_callback(
             slot=slot,
             event_type=f"transfer_{state.value.lower()}",
@@ -1519,6 +1561,8 @@ class VoiceGatewayBoundary(Connector):
         now: datetime | None = None,
     ) -> VoiceSessionRecord:
         slot = self._require_session(tenant_id, catalog_id, voice_session_id)
+        if slot.record.state is SessionState.CLOSED:
+            raise HandoffIsolationError("SESSION_CLOSED", "cannot release human owner on a closed session")
         if slot.record.control_owner is not ControlOwner.HUMAN:
             raise HandoffIsolationError("NOT_HUMAN_OWNED", "session is not currently owned by HUMAN")
         if not refreshed_state_ref or not refreshed_state_ref.strip():
@@ -1528,18 +1572,13 @@ class VoiceGatewayBoundary(Connector):
             )
         new_epoch = slot.record.owner_epoch + 1
         slot.fence.fence_for_owner_change(ControlOwner.AI, new_epoch)
-        next_state = (
-            SessionState.DISCONNECTED
-            if slot.record.state is SessionState.DISCONNECTED
-            else SessionState.ACTIVE
-        )
         slot.record = replace(
             slot.record,
             owner_epoch=new_epoch,
             control_owner=ControlOwner.AI,
-            state=next_state,
             session_version=slot.record.session_version + 1,
         )
+        slot.record = replace(slot.record, state=self._resolve_session_state(slot))
         self._emit_callback(
             slot=slot,
             event_type="human_owner_released",
