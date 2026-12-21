@@ -66,3 +66,11 @@ e3f05b7ca990c49acb59e423ba16b030b11a08f5 加入 tests/full_v1/voice/test_native_
 ### 共用 migration 尚未納入（voice_binding）
 
 cdfea3a27c241f8be574b85c404f4a8b1d8abc0d 的 [PG16 job](https://github.com/ajoe734/travel-ai-platform/actions/runs/50798130756/job/156765094441) 執行 pytest tests/db -v，1188 passed、4 failed、1 xfailed、0 skipped，退出 1。兩種原生電話首次 INSERT 遭 0006 限制拒絕。另兩例在 migrate.upgrade 回傳空清單時停止。dev 5f07dc518ec3510252db32407f8b8ded32498b96 仍缺 0016，待 Supervisor 協調 migration 與工作流版數的單一寫入者。原生電話重播、禁止替換、舊資料降版和含電話拒絕降版仍待正式 PG 驗證。
+
+### 撤回時資料庫無法連線（media_rights）
+
+基線 a2aa0e87639d916fcc082fd917132e8a1a4a79b9 執行 `/tmp/fvenv/bin/python -m pytest tests/full_v1/voice/test_travel_gateway.py -q -k revocation_stops_capture`，2 failed、12 deselected，退出 1。合成通話先經 TravelGateway.notice 和 recording，分別啟用錄音加逐字稿、只啟用逐字稿。撤回時模擬 store.control 取得連線失敗，此時尚未取得本次套用結果，舊有保存權限仍生效。
+
+9e1da227e9d80d44733baf08f75eee858bbf5b50 的 TravelGateway.recording 在已驗證路由的 REVOKED 請求失敗時讀回 Gateway 狀態。若先前仍錄音或保存逐字稿，以 POLICY_DISABLED 停止保存並清除 manifest 參照，保留即時通話及原始錯誤。資料庫撤回紀錄仍須另行查核。同檔 `-q --disable-warnings` 共 14 passed、0 failed、0 skipped，退出 0。使用實際 VoiceGatewayBoundary，模擬資料庫邊界，未接電信或真實媒體。
+
+同一基線的 [PG16 job](https://github.com/ajoe734/travel-ai-platform/actions/runs/50799643441/job/156770198307) 為 1191 passed、4 failed、1 xfailed、0 skipped，退出 1。voice_binding 仍缺共用 migration，兩種電話各有首次寫入及升級版號檢查失敗。dev 1bc41ea0325f15489697ee1978a99b8f9d5929ae 仍止於 0015。
