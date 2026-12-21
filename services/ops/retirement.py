@@ -1,4 +1,4 @@
-"""唯讀檢查一個租戶、渠道及盤點批次的退役證據。結果只供覆核。"""
+"""唯讀檢查單組或整批租戶、渠道及盤點批次的退役證據。結果只供覆核。"""
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -66,3 +66,59 @@ def assess_retirement(evidence: Iterable[RetirementEvidence], *, tenant_id: str,
             prefix = "MISSING" if verified is None else "UNCONFIRMED"
             blockers.append(f"{prefix}_{name.upper()}")
     return RetirementReview(tuple(blockers))
+
+
+# 鍵順序與單組判定一致：tenant_id、channel、assessment_id。
+RetirementScope = tuple[str, str, str]
+
+
+@dataclass(frozen=True)
+class RetirementInventoryReview:
+    blockers: tuple[str, ...]
+    groups: tuple[tuple[RetirementScope, RetirementReview], ...]
+
+    @property
+    def ready_for_review(self) -> bool:
+        return bool(self.groups) and not self.blockers and all(
+            review.ready_for_review for _, review in self.groups
+        )
+
+
+def assess_retirement_inventory(
+    evidence: Iterable[RetirementEvidence], *, expected: Iterable[RetirementScope],
+) -> RetirementInventoryReview:
+    """以獨立部署清冊核對整批快照。無效鍵不參與分組，整批保留阻塞。"""
+    blockers = set()
+    scopes = set()
+    duplicates = set()
+    for key in expected:
+        if not isinstance(key, tuple) or len(key) != 3 or not all(map(_identifier, key)):
+            blockers.add("INVALID_SCOPE")
+            continue
+        if key in scopes:
+            duplicates.add(key)
+        scopes.add(key)
+    if not scopes and not blockers:
+        blockers.add("EMPTY_INVENTORY")
+
+    snapshots: dict[RetirementScope, list[RetirementEvidence]] = {}
+    for row in evidence:
+        key = row.tenant_id, row.channel, row.assessment_id
+        if not all(map(_identifier, key)):
+            blockers.add("INVALID_SNAPSHOT_SCOPE")
+            continue
+        snapshots.setdefault(key, []).append(row)
+
+    groups = []
+    for key in sorted(scopes):
+        tenant_id, channel, assessment_id = key
+        review = assess_retirement(
+            snapshots.pop(key, ()), tenant_id=tenant_id,
+            channel=channel, assessment_id=assessment_id,
+        )
+        if key in duplicates:
+            review = RetirementReview(("DUPLICATE_EXPECTED_SCOPE", *review.blockers))
+        groups.append((key, review))
+    for key in sorted(snapshots):
+        groups.append((key, RetirementReview(("UNEXPECTED_SNAPSHOT",))))
+    return RetirementInventoryReview(tuple(sorted(blockers)), tuple(groups))
