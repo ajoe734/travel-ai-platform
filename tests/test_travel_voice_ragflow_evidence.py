@@ -3,6 +3,8 @@ import json
 
 import pytest
 
+from scripts.ragflow_holdout import build_synthetic_holdout, evaluate_holdout
+from scripts.verify_travel_voice import holdout_measurement_ref
 from voice_evidence_test import bundle, holdout_report, run, write
 
 KEY = "ragflow_measurements"
@@ -56,7 +58,8 @@ def test_matching_wrong_pin(tmp_path, receipt):
 
 
 @pytest.mark.parametrize("field", ["schema_version", "data_source", "coverage", "gate",
-                                   "holdout_ref", "image_digest_ref"])
+                                   "holdout_ref", "image_digest_ref", "retrieval_metrics",
+                                   "answer_metrics", "telemetry_metrics", "isolation_metrics"])
 def test_missing_report_field(tmp_path, receipt, field):
     del receipt["holdout_report"][field]
     reject(tmp_path, receipt, "invalid_holdout_report")
@@ -95,3 +98,123 @@ def test_bound_report_keeps_external_pending(tmp_path, simulated):
     assert result["structure_complete"]
     assert {KEY, "UCV-AT-012"} <= set(result["structurally_valid"])
     assert result["external_acceptance"] == "external_pending"
+
+
+MEASUREMENTS = ("quality", "latency", "cost", "isolation")
+
+
+@pytest.mark.parametrize("key", MEASUREMENTS)
+def test_unrelated_measurement(tmp_path, receipt, key):
+    receipt["refs"][key] = "another-evidence-id"
+    reject(tmp_path, receipt, f"invalid_holdout_{key}_ref")
+
+
+@pytest.mark.parametrize("left,right", [
+    (left, right) for i, left in enumerate(MEASUREMENTS) for right in MEASUREMENTS[i + 1:]
+])
+def test_swapped_measurements(tmp_path, receipt, left, right):
+    refs = receipt["refs"]
+    refs[left], refs[right] = refs[right], refs[left]
+    reject(tmp_path, receipt, f"invalid_holdout_{left}_ref")
+
+
+@pytest.mark.parametrize("key", MEASUREMENTS)
+def test_missing_measurement_ref(tmp_path, receipt, key):
+    del receipt["refs"][key]
+    reject(tmp_path, receipt, f"missing_ref_{key}")
+
+
+@pytest.mark.parametrize("key", MEASUREMENTS)
+def test_other_run_ref(tmp_path, receipt, key):
+    other = receipt["refs"].copy()
+    holdout_report(other, "run-2", False)
+    receipt["refs"][key] = other[key]
+    reject(tmp_path, receipt, f"invalid_holdout_{key}_ref")
+
+
+def rebind(receipt):
+    report = receipt["holdout_report"]
+    receipt["refs"].update({k: holdout_measurement_ref(k, report) for k in MEASUREMENTS})
+
+
+MRR = "retrieval_metrics.mrr"
+CITATION = "answer_metrics.citation_correctness"
+LATENCY = "telemetry_metrics.query_latency_ms"
+COST = "telemetry_metrics.cost_per_1k_queries"
+HITS = "isolation_metrics.cross_tenant_hits"
+
+
+def section(receipt, path):
+    group, key = path.split(".")
+    return receipt["holdout_report"][group][key]
+
+
+@pytest.mark.parametrize("path", [MRR, CITATION, LATENCY, COST, HITS])
+def test_detached_metric_source(tmp_path, receipt, path):
+    section(receipt, path)["data_source"]["observations_run_id"] = "other-run"
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("path,field,value", [
+    (MRR, "denominator", 0), (MRR, "evaluated_query_ids", []),
+    (MRR, "numerator_sum", -1), (MRR, "value", 0.25),
+    (CITATION, "denominator", 0), (CITATION, "numerator", True),
+    (CITATION, "value", 1.1), (CITATION, "value", None),
+    (LATENCY, "sample_count", 0), (LATENCY, "expected_count", 11),
+    (LATENCY, "available", False), (LATENCY, "min_ms", -1),
+    (LATENCY, "p95_ms", 10), (LATENCY, "p50_ms", True),
+    (COST, "query_count", 0), (COST, "status", "partial"),
+    (COST, "currency", "TWD"), (COST, "embedding_cost_usd", -1),
+    (COST, "total_cost_usd", 0.0), (COST, "cost_per_1k_queries_usd", 1.0),
+    (HITS, "total_queries", 0), (HITS, "retrieval_total_hits", 0),
+    (HITS, "answer_total_citations", 0), (HITS, "zero_leakage", 1),
+    (HITS, "retrieval_cross_tenant_hits", 1), (HITS, "answer_cross_tenant_citations", 1),
+    (HITS, "total_cross_tenant_hits", 1), (HITS, "answer_cross_tenant_query_ids", ["q1"]),
+    ("isolation_metrics.scope_violations", "internal_leak_hits", 1),
+])
+def test_contradiction_even_with_recomputed_refs(tmp_path, receipt, path, field, value):
+    section(receipt, path)[field] = value
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("path,field", [
+    (MRR, "value"), (CITATION, "value"), (LATENCY, "p95_ms"),
+    (COST, "total_cost_usd"), (HITS, "total_cross_tenant_hits"),
+])
+def test_nonfinite_metric(tmp_path, receipt, path, field):
+    section(receipt, path)[field] = float("inf")
+    reject(tmp_path, receipt, "invalid_json_constant")
+
+
+def test_changed_valid_measurement_needs_new_refs(tmp_path, receipt):
+    cost = section(receipt, COST)
+    cost.update(query_count=500, cost_per_1k_queries_usd=5.0)
+    reject(tmp_path, receipt, "invalid_holdout_cost_ref")
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    assert run(tmp_path / "rows.json", 0)["structure_complete"]
+
+
+def test_synthetic_cannot_claim_live_eligibility(tmp_path):
+    bundle(tmp_path, True)
+    receipt = json.loads((tmp_path / f"{KEY}.json").read_text())
+    receipt["holdout_report"]["gate"].update(synthetic_only=False, live_acceptance_eligible=True)
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_gate")
+
+
+def test_fractional_cost_matches_holdout_arithmetic(tmp_path):
+    bundle(tmp_path, True)
+    receipt = json.loads((tmp_path / f"{KEY}.json").read_text())
+    annotations, observations = build_synthetic_holdout()
+    observations["run_id"] = receipt["run_id"]
+    observations["telemetry"]["cost"].update(
+        embedding_cost_usd=0.1, rerank_cost_usd=0.2, infra_cost_usd=0.3)
+    report = evaluate_holdout(annotations, observations, require_pinned_engine=True)
+    section(receipt, COST).update(report["telemetry_metrics"]["cost_per_1k_queries"])
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    result = run(tmp_path / "rows.json", 1)
+    assert result["structure_complete"] and result["mode"] == "simulation"

@@ -111,7 +111,10 @@ refs.thread_denial、refs.dataset_denial，negative_result_ref 對 refs.negative
 ragflow_measurements 另填 holdout_report。holdout_ref、image_digest_ref 分別對應
 refs.holdout、refs.image_digest，兩者為不同的證據識別碼。其餘欄位從
 scripts/ragflow_holdout.py 的 evaluate_holdout 報告原樣摘錄 schema_version、
-data_source、coverage、gate。observations_run_id 對應收據 run_id，標註集 ID
+data_source、coverage、gate，以及 retrieval_metrics.mrr、answer_metrics.citation_correctness、
+telemetry_metrics 的 query_latency_ms 與 cost_per_1k_queries、完整 isolation_metrics。
+refs 的 quality、latency、cost、isolation 由 holdout_measurement_ref 依項目名稱與
+整份摘錄計算，僅供核對內容一致性。成本按其獨立查詢量計算。observations_run_id 對應收據 run_id，標註集 ID
 須去識別。只收完整且通過的非空樣本。實測申報須人工標註與固定版引擎紀錄，
 模擬沿用合成報告的兩個 synthetic 來源及 null 觀測版本與摘要。
 canary_recovery 收據除決策引用外，另填 retirement_decision。KEEP_LEGACY
@@ -125,6 +128,7 @@ channels 渠道陣列），收據另填 assessment_id 及 snapshots（Retirement
 無法認證來源、查證識別碼或判定業務結果，所有結果均待原卡獨審與外部驗收。
 """
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -870,7 +874,7 @@ MEDIA_ACCESS_FIELDS = {
 }
 
 
-def exact_snapshot(value, **expected):
+def exact_snapshot(value, /, **expected):
     # Python 的 0/1 與 False/True 相等，收據的 JSON 型別也必須一致。
     return (isinstance(value, dict) and value.keys() == expected.keys()
             and all(type(value[k]) is type(v) and value[k] == v for k, v in expected.items()))
@@ -1393,10 +1397,109 @@ def check_retirement(row, data):
     return issues
 
 
+HOLDOUT_MEASUREMENTS = ("quality", "latency", "cost", "isolation")
+
+
+def holdout_measurement_ref(name, report):
+    """同次摘錄共用來源、覆蓋及判決，項目名稱區分四個引用。"""
+    payload = json.dumps([name, report], sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
+
+
+def nonnegative_number(value):
+    return type(value) in (float, int) and 0 <= value <= sys.float_info.max
+
+
+def valid_quality(mrr, citation, count, source):
+    evaluated = mrr["evaluated_query_ids"]
+    excluded = mrr["excluded_no_answer_query_ids"]
+    if not isinstance(evaluated, list) or not isinstance(excluded, list):
+        return False
+    ids = evaluated + excluded
+    if (not all(shared.present(q) for q in ids) or len(ids) != count
+            or len(set(ids)) != count or not evaluated):
+        return False
+    total = mrr["numerator_sum"]
+    n = citation["denominator"]
+    correct = citation["numerator"]
+    duplicates = citation["duplicate_citation_count"]
+    ungrounded = citation["ungrounded_citation_count"]
+    return (
+        nonnegative_number(total) and total <= len(evaluated)
+        and exact_snapshot(mrr, numerator_sum=total, denominator=len(evaluated),
+                           value=total / len(evaluated), evaluated_query_ids=evaluated,
+                           excluded_no_answer_query_ids=excluded, data_source=source)
+        and type(n) is int and 0 < n <= len(evaluated)
+        and type(correct) is int and 0 <= correct <= n
+        and all(type(v) is int and v >= 0 for v in (duplicates, ungrounded))
+        and exact_snapshot(citation, numerator=correct, denominator=n, value=correct / n,
+                           duplicate_citation_count=duplicates, ungrounded_citation_count=ungrounded,
+                           data_source=source)
+    )
+
+
+def valid_latency(metric, count, source):
+    low, median, p95, high = values = [metric[k] for k in ("min_ms", "p50_ms", "p95_ms", "max_ms")]
+    return (all(map(nonnegative_number, values)) and low <= median <= p95 <= high
+            and (count != 1 or low == high)
+            and exact_snapshot(metric, status="available", available=True, sample_count=count,
+                               expected_count=count, min_ms=low, p50_ms=median, p95_ms=p95,
+                               max_ms=high, data_source=source))
+
+
+def valid_cost(metric, source):
+    n = metric["query_count"]
+    parts = {k: metric[k] for k in ("embedding_cost_usd", "rerank_cost_usd", "infra_cost_usd")}
+    if type(n) is not int or n <= 0 or not all(map(nonnegative_number, parts.values())):
+        return False
+    # 與 evaluate_holdout 逐項相加的浮點順序一致，避免 Python 3.12 sum 的捨入差異。
+    total = parts["embedding_cost_usd"] + parts["rerank_cost_usd"] + parts["infra_cost_usd"]
+    return exact_snapshot(metric, status="available", available=True, currency="USD",
+                          query_count=n, **parts, total_cost_usd=total,
+                          cost_per_1k_queries_usd=total / n * 1000.0, missing_fields=[],
+                          data_source=source)
+
+
+def valid_isolation(isolation, count, source):
+    hits = isolation["cross_tenant_hits"]
+    retrieved = hits["retrieval_total_hits"]
+    cited = hits["answer_total_citations"]
+    return (
+        isolation.keys() == {"cross_tenant_hits", "scope_violations"}
+        and all(type(v) is int and v > 0 for v in (retrieved, cited))
+        and exact_snapshot(hits, retrieval_total_hits=retrieved, answer_total_citations=cited,
+                           retrieval_cross_tenant_hits=0, answer_cross_tenant_citations=0,
+                           retrieval_cross_tenant_query_ids=[], answer_cross_tenant_query_ids=[],
+                           total_cross_tenant_hits=0, zero_leakage=True, total_queries=count,
+                           data_source=source)
+        and exact_snapshot(isolation["scope_violations"], withdrawn_hits=0,
+                           internal_leak_hits=0, unapproved_hits=0)
+    )
+
+
+def valid_holdout_metrics(report, count, source):
+    try:
+        retrieval = report["retrieval_metrics"]
+        answer = report["answer_metrics"]
+        telemetry = report["telemetry_metrics"]
+        return (
+            type(count) is int and count > 0 and isinstance(source, dict)
+            and set(retrieval) == {"mrr"} and set(answer) == {"citation_correctness"}
+            and set(telemetry) == {"query_latency_ms", "cost_per_1k_queries"}
+            and valid_quality(retrieval["mrr"], answer["citation_correctness"], count, source)
+            and valid_latency(telemetry["query_latency_ms"], count, source)
+            and valid_cost(telemetry["cost_per_1k_queries"], source)
+            and valid_isolation(report["isolation_metrics"], count, source)
+        )
+    except (KeyError, TypeError, OverflowError):
+        return False
+
+
 def check_ragflow(receipt, refs, simulated):
     report = receipt.get("holdout_report")
     if not isinstance(report, dict) or report.keys() != {
-        "holdout_ref", "image_digest_ref", "schema_version", "data_source", "coverage", "gate"
+        "holdout_ref", "image_digest_ref", "schema_version", "data_source", "coverage", "gate",
+        "retrieval_metrics", "answer_metrics", "telemetry_metrics", "isolation_metrics",
     } or report["schema_version"] != HOLDOUT_SCHEMA_VERSION:
         return ["invalid_holdout_report"]
 
@@ -1433,6 +1536,13 @@ def check_ragflow(receipt, refs, simulated):
         live_acceptance_eligible=not simulated,
     ):
         issues.append("invalid_holdout_gate")
+    if not valid_holdout_metrics(report, count, source):
+        issues.append("invalid_holdout_metrics")
+    else:
+        for name in HOLDOUT_MEASUREMENTS:
+            expected = holdout_measurement_ref(name, report)
+            if refs.get(name) != expected or expected in (report["holdout_ref"], report["image_digest_ref"]):
+                issues.append(f"invalid_holdout_{name}_ref")
     return issues
 
 
