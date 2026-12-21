@@ -998,3 +998,24 @@ owner 續接可操作的 UI 範圍，不在缺少伺服器契約的情況下猜�
 >    由本卡直接把 `read_transfer_attempt_evidence`、`read_lease_operation_evidence` 接進
 >    `project()`／回應欄位、`/v1/context` 補 `actor_id`、`take-over`／`return-to-ai` 補 epoch 前置
 >    條件；或改指派一個具 `services/application/` 寫入權的任務完成接線後，交回本卡續接用戶端。
+
+> 修訂（第十八輪，連續三輪 `progress` 請求未獲 Supervisor 回應，改用 `ai-status.sh blocker` 具名
+> 阻塞）：
+> 1. `git fetch origin`（新 head `48d98e0`）、`git merge origin/dev`（merge commit `8ac0170`）：
+>    唯一帶入的新 commit 是 `FV1-INTERACTION-DESIGN-DEV-9-UNBLOCK-MANUAL-UNBLOCK`（文件型，解除另一
+>    張卡的推送憑證阻塞），不涉 `services/application/` 或 `services/conversations/`，無衝突。
+> 2. 核對 `git log --oneline origin/dev -- services/application/http.py services/application/threads.py`
+>    最新一筆仍是 `ad6cb90`（`FV1-INTEGRATE-THREAD`），確認第十六、十七輪點名的接線缺口（
+>    `/v1/context` 未回 `actor_id`、`take-over`／`return-to-ai` 未帶 Thread epoch 前置條件、
+>    `read_transfer_attempt_evidence`／`read_lease_operation_evidence` 未接進 `project()`）原封不動，
+>    合併 `origin/dev` 並未解鎖。
+> 3. 第十六、十七輪已各以 `progress` 具名請求 Supervisor 擴大 `write_scopes` 或指派
+>    `services/application/` 寫入權任務接線，至本輪連續三次相同請求未獲處理、`write_scopes` 未變。
+>    依 AI_COLLABORATION_GUIDE §0.7「同一缺陷連續兩輪退修」精神（跨任務協調阻塞不應無限期停留在
+>    `progress` 迴圈），本輪改用 `ai-status.sh blocker FV1-INTERACTION-TIMELINE <訊息>
+>    Supervisor`，把任務狀態機明確標為 `blocked`、`waiting_for=Supervisor`，而非再送一次內容相同的
+>    `progress`。本輪未改動任何 `clients/full_v1/` 或測試程式碼本身，驗證：`node --test
+>    tests/full_v1_interaction/*.test.mjs` 127 passed、0 failed（Node 24.22.3，合併後重跑，無
+>    回歸）；`python3 -B scripts/validate_repository.py` 1259 links、exit 0（合併後重跑，連結數與
+>    十七輪一致，未變動）。merge commit `8ac0170` 已 push 至 `claude/fv1-interaction-timeline`。
+>    僅驗證合成資料與靜態連結完整性，未執行瀏覽器、裝置、PostgreSQL、真實語音 Gateway 或上線驗收。
