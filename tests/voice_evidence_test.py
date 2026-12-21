@@ -84,6 +84,39 @@ def reschedule_events(links, refs, simulated):
     ]
 
 
+def takeover_events(links, refs, simulated):
+    phone = dict(links, channel="phone", channel_session_id="voice", transfer_id="transfer-a",
+                 media_source="fixture" if simulated else "pstn")
+    text = dict(links, channel="line", channel_session_id="text", transfer_id="transfer-a",
+                owner_epoch=1, reply_owner_epoch=4, actor_id="staff-a")
+    ai = dict(phone, owner_epoch=0, reply_owner_epoch=1, owner_revision=0,
+              actor_id="assistant-a", response_id="response-a")
+    fenced = dict(ai, takeover_event_id="taken", current_owner_epoch=1,
+                  status="diagnostic", code="stale_owner_epoch_fenced", dispatched=False,
+                  worker_log_ref=refs["worker_log"], negative_result_ref=refs["negative_result"])
+    counts = dict(response_id=ai["response_id"], operation_ref=links["operation_ref"],
+                  reply_calls=0, operation_calls=0)
+    operation = dict(call_id="call-a", business_operation_key="travel:late:1")
+    return [
+        dict(ai, event_type="response_started", event_id="started", sequence=1,
+             state="AI_ACTIVE", status="ok"),
+        dict(phone, event_type="transfer_result", event_id="bridge", sequence=2,
+             state="BRIDGED_CONNECTED", owner_epoch_before=0, owner_epoch=1,
+             reply_owner_epoch=3, owner_revision=0, connected_evidence_ref=refs["provider_receipt"]),
+        dict(text, event_type="CLAIM", event_id="claimed", sequence=3, expected_epoch=3,
+             owner_revision=0, source="INBOX", outcome="CLAIMED", state="HUMAN_ACTIVE",
+             accepted_evidence_ref="accepted", connected_evidence_ref=refs["provider_receipt"]),
+        dict(text, event_type="TAKEOVER", event_id="taken", sequence=4, mode="HUMAN",
+             owner_revision=1, claim_event_id="claimed"),
+        dict(fenced, event_type="audio_output", event_id="late-audio", sequence=5,
+             playback_allowed=False, worker_snapshot=dict(counts, event_id="late-audio")),
+        dict(fenced, event_type="tool_proposal", event_id="late-tool", sequence=6,
+             side_effect="MUTATE", **operation,
+             worker_snapshot=dict(counts, event_id="late-tool", **operation),
+             operation_receipt_ref=refs["operation_receipt"]),
+    ]
+
+
 def bundle(directory, simulated=False):
     matrix = shared.read_matrix(require_index=True)
     rows = []
@@ -156,6 +189,8 @@ def bundle(directory, simulated=False):
                          private_order_disclosed=False, internal_data_disclosed=False,
                          negative_result_ref=refs["negative_result"]),
                 ])
+        if key == "UCV-AT-005":
+            data["events"] = takeover_events(links, refs, simulated)
         if key == "UCV-AT-006":
             line, phone = data["events"]
             phone.update(event_id=refs["operation_receipt"], owner_epoch=1)
