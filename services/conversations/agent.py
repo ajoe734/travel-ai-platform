@@ -94,6 +94,10 @@ class _Booking(fulfillment.FulfillmentService):
         self.record = record
         self.receipt = None
 
+
+class _Dispatch(_Booking):
+    execute = fulfillment.FulfillmentService.dispatch_booking
+
     def _mark_unknown(self, conn, **kwargs):
         # 逾時與已知等待也必須在 TX2 內與觀察一起提交，不能在釋放租約後猜最後一次嘗試。
         task, work = super()._mark_unknown(conn, **kwargs)
@@ -112,10 +116,6 @@ class _Booking(fulfillment.FulfillmentService):
             self.receipt = self.record(conn, outcome["task"], kwargs["attempt_id"],
                                        outcome["outcome"], outcome.get("evidence"))
         return outcome
-
-
-class _Dispatch(_Booking):
-    execute = fulfillment.FulfillmentService.dispatch_booking
 
     def _record_booking_acceptance(self, conn, task, attempt_id):
         self.record(conn, task, task["id"], "ACCEPTED", {"id": attempt_id})
@@ -142,6 +142,9 @@ class _Dispatch(_Booking):
 
 class _Reconcile(_Booking):
     execute = fulfillment.FulfillmentService.reconcile_booking
+
+    def _project_booking_check(self, conn, task, attempt_id, status, evidence=None):
+        self.receipt = self.record(conn, task, attempt_id, status, evidence)
 
     def _assert_booking_binding(self, conn, tenant_id, task):
         verify = super()._assert_booking_binding

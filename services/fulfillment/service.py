@@ -609,6 +609,10 @@ class FulfillmentService:
     def _record_booking_acceptance(self, conn, task, attempt_id):
         """渠道子類在 TX1 保存提案。非渠道任務沒有 Thread。"""
 
+    def _project_booking_check(self, conn, task, attempt_id, status, evidence=None):
+        from services.execution.thread_receipts import project_booking
+        project_booking(conn, task, attempt_id, status, evidence)
+
     # -- 4. Reconcile a WAITING/UNKNOWN task via a read-only lookup -----------
 
     def reconcile_booking(
@@ -648,12 +652,16 @@ class FulfillmentService:
                 task = self._task_held_by_fence(worker_conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
                 execution_repository.append_observation(worker_conn, tenant_id=tenant_id, attempt_id=attempt_id, sequence=1, observed_at=now, transport_result="RESPONSE_RECEIVED", outcome="UNKNOWN")
                 task, work = self._mark_unknown(worker_conn, tenant_id=tenant_id, work_id=task["work_id"], task=task, now=now, fence_token=fence, next_check_at=_add_seconds(now, lease_seconds), pending=task["status"] == "WAITING")
+                self._project_booking_check(worker_conn, task, attempt_id,
+                                            "PENDING" if task["status"] == "WAITING" else "UNKNOWN")
                 execution_repository.release_lease(worker_conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
                 return {"task": task, "work": work, "outcome": "PENDING" if task["status"] == "WAITING" else "STILL_UNKNOWN"}
 
         with self._worker_transaction(tenant_id) as worker_conn:
             task = self._task_held_by_fence(worker_conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
             outcome = self._apply_dispatch_result(worker_conn, tenant_id=tenant_id, work_id=task["work_id"], task=task, attempt_id=attempt_id, result=result, now=now, fence_token=fence)
+            self._project_booking_check(worker_conn, outcome["task"], attempt_id, outcome["outcome"],
+                                        outcome.get("evidence"))
             execution_repository.release_lease(worker_conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
             return outcome
 
@@ -821,6 +829,8 @@ class FulfillmentService:
             execution_repository.release_lease(conn, tenant_id=tenant_id, task_id=task_id, fence_token=task["lease_fence_token"])
             raise ValueError(f"unknown webhook outcome {outcome!r}")
 
+        self._project_booking_check(conn, response["task"], attempt_id, response["outcome"],
+                                    result["evidence"] if outcome == "CONFIRMED" else None)
         outbox_inbox_repository.mark_inbox_processed(conn, tenant_id=tenant_id, event_id=inbox_event_id, processed_at=now)
         execution_repository.release_lease(conn, tenant_id=tenant_id, task_id=task_id, fence_token=task["lease_fence_token"])
         return {"inbox_outcome": inbox_result.outcome, "applied": True, **response}

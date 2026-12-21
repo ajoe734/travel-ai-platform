@@ -53,7 +53,14 @@ def authorization_storage(monkeypatch, execution):
 
 def make_pending_booking(monkeypatch):
     conn = MagicMock()
-    conn.execute.side_effect = lambda sql, *args: owner if "FROM case_record" in sql else records
+    def query(sql, *args):
+        if "FROM conversation_event" in sql:
+            return receipts
+        return owner if "FROM case_record" in sql else records
+
+    receipts = MagicMock()
+    receipts.fetchall.return_value = []  # 非渠道任務沒有主線受理事件
+    conn.execute.side_effect = query
     owner = MagicMock()
     owner.fetchone.return_value = (1,)
     records = conn.execute.return_value

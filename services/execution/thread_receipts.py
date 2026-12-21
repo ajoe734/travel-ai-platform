@@ -58,6 +58,16 @@ def record_result(conn, proposal, operation, attempt_id, status, evidence=None):
 def project_remedy(conn, command, observation_id, status):
     """非 Agent 發起的背景查核或人工確認，只有原受理來自主線才需追加收據。"""
     tenant, action = command["plan"]["order"]["tenant_id"], command["id"]
+    return _project(conn, tenant, action, "aftercare." + command["operation"].lower(),
+                    command["key"], command["hash"], observation_id, status)
+
+
+def project_booking(conn, task, attempt_id, status, evidence=None):
+    return _project(conn, str(task["tenant_id"]), str(task["id"]), "book", task["business_key"],
+                    task["request_hash"], attempt_id, status, evidence)
+
+
+def _project(conn, tenant, action, name, key, request_hash, observation_id, status, evidence=None):
     row = execution_repository.accepted_thread_operation(conn, tenant_id=tenant, task_id=action)
     if row is None:
         return
@@ -65,9 +75,9 @@ def project_remedy(conn, command, observation_id, status):
     result, proposal, operation = payload["result"], payload["accepted"], payload["operation"]
     if (digest != payload_hash(result) or result["status"] != "ACCEPTED"
             or result["receipt"]["id"] != action or result["task"]["id"] != action
-            or result["operation"] != "aftercare." + command["operation"].lower()
-            or result["business_key"] != command["key"] or result["request_hash"] != command["hash"]):
-        raise ValueError("aftercare receipt mismatch")
+            or result["operation"] != name
+            or result["business_key"] != key or result["request_hash"] != request_hash):
+        raise ValueError("accepted receipt mismatch")
     check_tool_result(result, accepted=proposal, operation=operation, tenant_id=tenant,
                       environment=threads.scope(conn)[1])
-    record_result(conn, proposal, operation, observation_id, status)
+    return record_result(conn, proposal, operation, observation_id, status, evidence)
