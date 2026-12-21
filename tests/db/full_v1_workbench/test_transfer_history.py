@@ -12,7 +12,7 @@ Case、``correlation_id`` 後才產生可信證據，並接回
 """
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 
@@ -49,10 +49,14 @@ def _now(conn, tenant_id: str) -> str:
 
 def _voice_thread(*, tenant_id: str, case_id: str, session_id: str,
                   provider_session_ref: str, status: str) -> dict:
-    conversation_id = _uuid()
-    account_id = _uuid()
+    # 同一次通話重讀與重播必須使用相同的合成 Thread 身分。
+    def fixture_id(name: str) -> str:
+        return str(uuid5(UUID(session_id), name))
+
+    conversation_id = fixture_id("conversation")
+    account_id = fixture_id("account")
     return dict(
-        schema_version="1.0", tenant_id=tenant_id, thread=dict(tenant_id=tenant_id, id=_uuid()),
+        schema_version="1.0", tenant_id=tenant_id, thread=dict(tenant_id=tenant_id, id=fixture_id("thread")),
         revision=1, environment="MOCK", cases=[dict(tenant_id=tenant_id, id=case_id)],
         conversations=[dict(
             schema_version="1.0", tenant_id=tenant_id,
@@ -68,12 +72,12 @@ def _voice_thread(*, tenant_id: str, case_id: str, session_id: str,
             case=dict(tenant_id=tenant_id, id=case_id),
         )],
         events=[dict(
-            schema_version="1.0", tenant_id=tenant_id, event_id=_uuid(),
+            schema_version="1.0", tenant_id=tenant_id, event_id=fixture_id("event"),
             session=dict(tenant_id=tenant_id, id=session_id), case=dict(tenant_id=tenant_id, id=case_id),
             sequence=1, aggregate_version=1, channel_sequence=1,
             occurred_at="2026-12-21T08:00:00Z", received_at="2026-12-21T08:00:00Z",
-            causation_id=None, correlation_id=_uuid(),
-            actor=dict(actor_kind="CUSTOMER", actor_id=_uuid()),
+            causation_id=None, correlation_id=fixture_id("correlation"),
+            actor=dict(actor_kind="CUSTOMER", actor_id=fixture_id("actor")),
             visibility="traveler_visible", event_type="INBOUND_MESSAGE",
             producer="test-fixture", source_event_id="history-seed",
             content_hash="0" * 64, content_ref=None, retention="METADATA_ONLY",
