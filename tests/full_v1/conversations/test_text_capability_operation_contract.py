@@ -14,6 +14,7 @@ from connectors.messaging import (
     CAPABILITY_OUTBOUND,
     CAPABILITY_READ_RECEIPT,
     OTA_MISSING_CAPABILITIES,
+    ChannelOptIn,
     EnvelopeValidationError,
     TextChannelAdapter,
     VerifiedDeliveryReceiptEnvelope,
@@ -217,6 +218,19 @@ def _ai_reply_kwargs(adapter: TextChannelAdapter, thread: dict, *, event_id: str
         "received_at": LATER,
         "order_id": "order-1",
         "content_ref_id": uid(502),
+        "channel_opt_in": ChannelOptIn(
+            tenant_id=adapter.tenant_id,
+            account_id=adapter.account_id,
+            environment=adapter.environment,
+            channel_type=adapter.channel_type,
+            external_actor_ref="user-1",
+            status="GRANTED",
+            purpose="ORDER_TERMS",
+            evidence_ref_id=uid(950),
+            granted_at=NOW,
+            expires_at="2026-12-21T23:59:59Z",
+            external_inbox_ref=adapter.external_inbox_ref,
+        ),
         "now": LATER,
     }
 
@@ -368,6 +382,20 @@ def test_web_outbound_declared_read_reports_gap_and_rejects_formal_writes() -> N
             visibility="traveler_visible",
             case_id=CASE_ID,
             content_ref_id=uid(521),
+            subject=Subject(TENANT, adapter.channel_scope_id, "user-1"),
+            channel_opt_in=ChannelOptIn(
+                tenant_id=adapter.tenant_id,
+                account_id=adapter.account_id,
+                environment=adapter.environment,
+                channel_type=adapter.channel_type,
+                external_actor_ref="user-1",
+                status="GRANTED",
+                purpose="CUSTOMER_REPLY",
+                evidence_ref_id=uid(951),
+                granted_at=NOW,
+                expires_at="2026-12-21T23:59:59Z",
+                external_inbox_ref=adapter.external_inbox_ref,
+            ),
             now=LATER,
         )
     assert exc_human.value.capability_key == CAPABILITY_OUTBOUND

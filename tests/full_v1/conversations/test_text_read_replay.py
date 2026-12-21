@@ -8,6 +8,7 @@ import pytest
 
 from connectors.errors import CapabilityUnavailableError
 from connectors.messaging import (
+    ChannelOptIn,
     EnvelopeValidationError,
     ReplayConflictError,
     ScopeMismatchError,
@@ -17,6 +18,7 @@ from connectors.messaging import (
     default_text_capabilities,
 )
 from connectors.types import AuthorizationState
+from services.conversations.identity_resolution import Subject
 from services.conversations.text import (
     TextThreadBinding,
     apply_text_delivery_receipt,
@@ -79,7 +81,16 @@ def setup() -> tuple[TextChannelAdapter, TextThreadBinding, dict]:
         adapter=channel, thread=inbound.thread, session_id=binding.session_id, event_id=REPLY,
         causation_id=INBOUND, correlation_id=CORRELATION, actor_id=HUMAN, owner_epoch=1,
         owner_lease=lease(), owner_revision=1, text="您好，請問需要什麼協助？", occurred_at=LATER,
-        received_at=LATER, case_id=CASE, content_ref_id=uid(502), now=LATER,
+        received_at=LATER, case_id=CASE, content_ref_id=uid(502),
+        subject=Subject(TENANT, channel.channel_scope_id, "guest-1"),
+        channel_opt_in=ChannelOptIn(
+            tenant_id=TENANT, account_id=channel.account_id, environment="MOCK",
+            channel_type="WEB", external_actor_ref="guest-1", status="GRANTED",
+            purpose="CUSTOMER_REPLY", evidence_ref_id=uid(950),
+            granted_at=NOW, expires_at="2026-12-21T23:59:59Z",
+            external_inbox_ref=channel.external_inbox_ref,
+        ),
+        now=LATER,
     )
     return channel, binding, reply.thread
 

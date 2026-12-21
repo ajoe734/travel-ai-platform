@@ -744,7 +744,7 @@ def check_channel_opt_in(
             raise ChannelOptInError(
                 f"channel opt-in {field_name} {actual!r} does not match {expected!r}"
             )
-    if adapter.external_inbox_ref is not None and opt_in.external_inbox_ref != adapter.external_inbox_ref:
+    if opt_in.external_inbox_ref != adapter.external_inbox_ref:
         raise ChannelOptInError(
             f"channel opt-in external_inbox_ref {opt_in.external_inbox_ref!r} does not match "
             f"{adapter.external_inbox_ref!r}"
@@ -943,10 +943,7 @@ class TextChannelAdapter(Connector):
                 raise ScopeMismatchError(
                     f"envelope {field} {actual!r} does not match adapter scope {expected!r}"
                 )
-        if (
-            self._external_inbox_ref is not None
-            and envelope.external_inbox_ref != self._external_inbox_ref
-        ):
+        if envelope.external_inbox_ref != self._external_inbox_ref:
             raise ScopeMismatchError(
                 f"envelope external_inbox_ref {envelope.external_inbox_ref!r} does not match "
                 f"adapter external_inbox_ref {self._external_inbox_ref!r}"
@@ -983,12 +980,16 @@ class TextChannelAdapter(Connector):
             "conversation_id": message.conversation_id,
             "case_id": message.case_id,
         }
-        if envelope.external_inbox_ref is not None:
-            receipt_data["external_inbox_ref"] = envelope.external_inbox_ref
         raw_payload: dict[str, Any] = {
             "source": deepcopy(envelope.raw_source),
             "receipt": receipt_data,
         }
+        if envelope.external_inbox_ref is not None:
+            # Keep ``receipt`` strictly at the 6 fields required by
+            # ``services.conversations.inbound._validate_receipt``.  Bind the
+            # trusted inbox ref at the envelope top level (same convention as
+            # ``retention``/``media`` in ingress) so it remains covered by raw_hash.
+            raw_payload["external_inbox_ref"] = envelope.external_inbox_ref
         return InboundCapture(
             message=message,
             raw_payload=raw_payload,

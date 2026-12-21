@@ -25,6 +25,7 @@ from tests.full_v1.conversations.test_text_mapping import (
     _adapter,
     _binding,
     _envelope,
+    _granted_opt_in,
     _lease,
     _terms,
     uid,
@@ -69,6 +70,7 @@ def _reply_bases():
         received_at=NOW,
         order_id="order-1",
         content_ref_id=uid(903),
+        channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="ORDER_TERMS"),
     )
     human = dict(
         adapter=adapter,
@@ -86,14 +88,26 @@ def _reply_bases():
         received_at=NOW,
         case_id=CASE_ID,
         content_ref_id=uid(905),
+        subject=subject,
+        channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="CUSTOMER_REPLY"),
     )
     return ai, human
+
+
+def _case_kwargs(ai, human, entry, visibility):
+    if entry == "ai":
+        return ai
+    extra = {"visibility": visibility}
+    if visibility == "internal":
+        extra["subject"] = None
+        extra["channel_opt_in"] = None
+    return dict(human, **extra)
 
 
 @pytest.mark.parametrize("entry,visibility", [("ai", None), ("human", "traveler_visible"), ("human", "internal")])
 def test_delayed_reply_needs_trusted_clock_and_never_uses_old_received_at(entry, visibility):
     ai, human = _reply_bases()
-    kwargs = ai if entry == "ai" else dict(human, visibility=visibility)
+    kwargs = _case_kwargs(ai, human, entry, visibility)
     append = prepare_text_ai_reply_event if entry == "ai" else record_text_human_reply_event
     original_thread = deepcopy(kwargs["thread"])
 
@@ -130,7 +144,7 @@ def test_delayed_reply_needs_trusted_clock_and_never_uses_old_received_at(entry,
 @pytest.mark.parametrize("entry,visibility", [("ai", None), ("human", "traveler_visible"), ("human", "internal")])
 def test_trusted_clock_preserves_owner_and_epoch_checks(entry, visibility):
     ai, human = _reply_bases()
-    kwargs = ai if entry == "ai" else dict(human, visibility=visibility)
+    kwargs = _case_kwargs(ai, human, entry, visibility)
     append = prepare_text_ai_reply_event if entry == "ai" else record_text_human_reply_event
     original_thread = deepcopy(kwargs["thread"])
     bad_owner = deepcopy(kwargs["owner_lease"])

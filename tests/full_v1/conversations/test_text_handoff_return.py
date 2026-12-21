@@ -54,6 +54,7 @@ from tests.full_v1.conversations.test_text_mapping import (
     _adapter,
     _binding,
     _envelope,
+    _granted_opt_in,
     _lease,
     _terms,
     uid,
@@ -161,6 +162,7 @@ def _build_returned_scenario(
         order_id="order-1",
         draft=pre_takeover_draft,
         content_ref_id=uid(821),
+        channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="ORDER_TERMS"),
         now=NOW,
     )
     assert preview.event["event_type"] == "AI_RESPONSE"
@@ -194,6 +196,8 @@ def _build_returned_scenario(
         received_at=LATER,
         case_id=CASE_ID,
         content_ref_id=uid(822),
+        subject=subject,
+        channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="CUSTOMER_REPLY"),
         now=LATER,
     )
     assert human_reply.event["event_type"] == "HUMAN_RESPONSE"
@@ -236,6 +240,7 @@ def _build_returned_scenario(
         order_id="order-1",
         draft=pre_takeover_draft,
         content_ref_id=uid(823),
+        channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="ORDER_TERMS"),
         now=LATER,
     )
 

@@ -58,12 +58,13 @@ from services.conversations.handoff import AiOutput, ContextItem, HandoffEvent, 
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Message, Subject, VerifiedLink
 from services.conversations.ingress import receive_verified_text_inbound
 from services.conversations.outbound import OrderTerms, ReplyAccess
-from services.conversations.ownership import LeaseEvent, apply_thread_event
+from services.conversations.ownership import LeaseEvent, apply_thread_event, locked_lease
 from services.conversations.text import (
+    ReplyAuthorizationError,
     TextThreadBinding,
-    apply_external_conversation_close,
-    create_text_reply_draft,
     ingest_text_inbound,
+    load_text_thread_state,
+    persist_external_conversation_close,
     prepare_text_ai_reply_event,
 )
 from tests.db.full_v1_authorization.test_identity_link_reader import _binding, _grant
@@ -231,13 +232,13 @@ def test_signed_text_webhook_ingress_replay_conflict_wrong_account_and_attachmen
     resolver = _CountingResolver(tenant, north["case"])
     acks: list[tuple[str, str]] = []
 
-    def make_ack(source_event_id: str, producer: str):
+    def make_ack(source_event_id: str, producer: str, expected_inbox_ref: str | None = None):
         def acknowledge(receipt):
             with db.connect(app_database_url) as reader, full_v1.store_transaction(
                 reader, tenant_id=tenant, actor_id=actor
             ):
                 row = reader.execute(
-                    """SELECT id::text, processing_status FROM inbox_event
+                    """SELECT id::text, processing_status, raw_payload->>'external_inbox_ref' FROM inbox_event
                        WHERE tenant_id=%s AND producer=%s AND source_event_id=%s""",
                     (tenant, producer, source_event_id),
                 ).fetchone()
@@ -245,7 +246,7 @@ def test_signed_text_webhook_ingress_replay_conflict_wrong_account_and_attachmen
                     "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND inbox_id=%s",
                     (tenant, receipt.inbox_event_id),
                 ).fetchone()
-            assert row == (receipt.inbox_event_id, "PROCESSED")
+            assert row == (receipt.inbox_event_id, "PROCESSED", expected_inbox_ref)
             assert event_row == (1,)
             acks.append((source_event_id, receipt.outcome))
 
@@ -290,21 +291,23 @@ def test_signed_text_webhook_ingress_replay_conflict_wrong_account_and_attachmen
         assert conn.execute("SELECT count(*) FROM conversation_event").fetchone() == (0,)
 
     # 2. Valid signed LINE / WEB / EMAIL webhooks commit inbox+event+outbox BEFORE ACK.
+    first_payloads: dict[str, dict[str, str]] = {}
+    first_bodies: dict[str, bytes] = {}
     for channel in ("LINE", "WEB", "EMAIL"):
         source_id = f"{channel.lower()}-evt-1"
-        body = json.dumps(
-            {
-                "source_event_id": source_id,
-                "external_conversation_ref": rooms[channel]["external_ref"],
-                "provider_session_ref": rooms[channel]["provider_ref"],
-                "external_actor_ref": f"{channel.lower()}-guest",
-                "external_inbox_ref": f"inbox-{channel.lower()}",
-                "occurred_at": NOW,
-                "text": f"{channel} hello",
-                "content_ref_id": uid(),
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
+        payload = {
+            "source_event_id": source_id,
+            "external_conversation_ref": rooms[channel]["external_ref"],
+            "provider_session_ref": rooms[channel]["provider_ref"],
+            "external_actor_ref": f"{channel.lower()}-guest",
+            "external_inbox_ref": f"inbox-{channel.lower()}",
+            "occurred_at": NOW,
+            "text": f"{channel} hello",
+            "content_ref_id": uid(),
+        }
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        first_payloads[channel] = payload
+        first_bodies[channel] = body
         res = receive_verified_text_inbound(
             conn,
             verifier=verifier,
@@ -312,25 +315,13 @@ def test_signed_text_webhook_ingress_replay_conflict_wrong_account_and_attachmen
             resolver=resolver,
             inbox_event_id=uid(),
             processed_at=NOW,
-            acknowledge=make_ack(source_id, f"pg-{channel.lower()}"),
+            acknowledge=make_ack(source_id, f"pg-{channel.lower()}", f"inbox-{channel.lower()}"),
         )
         assert res.receipt.outcome == "CREATED"
         assert res.acknowledged is True
 
-    # 3. Same-key replay returns DUPLICATE and re-ACKs without re-running continuation.
-    line_body = json.dumps(
-        {
-            "source_event_id": "line-evt-1",
-            "external_conversation_ref": rooms["LINE"]["external_ref"],
-            "provider_session_ref": rooms["LINE"]["provider_ref"],
-            "external_actor_ref": "line-guest",
-            "external_inbox_ref": "inbox-line",
-            "occurred_at": NOW,
-            "text": "LINE hello",
-            "content_ref_id": uid(),
-        },
-        separators=(",", ":"),
-    ).encode("utf-8")
+    # 3. Exact-byte replay returns DUPLICATE and re-ACKs without re-running continuation.
+    line_body = first_bodies["LINE"]
     dup = receive_verified_text_inbound(
         conn,
         verifier=verifier,
@@ -338,24 +329,30 @@ def test_signed_text_webhook_ingress_replay_conflict_wrong_account_and_attachmen
         resolver=resolver,
         inbox_event_id=uid(),
         processed_at=NOW,
-        acknowledge=make_ack("line-evt-1", "pg-line"),
+        acknowledge=make_ack("line-evt-1", "pg-line", "inbox-line"),
     )
     assert dup.receipt.outcome == "DUPLICATE" and dup.continuation is None
+    assert dup.acknowledged is True
     assert resolver.calls == ["line-evt-1", "web-evt-1", "email-evt-1"]
 
-    # 4. Same-key changed body is quarantined as CONFLICT and never ACKed.
+    # 4a. Same-key replay with a DIFFERENT content_ref_id is quarantined as CONFLICT and never ACKed.
+    diff_ref_body = json.dumps(
+        dict(first_payloads["WEB"], content_ref_id=uid()), separators=(",", ":")
+    ).encode("utf-8")
+    ref_conflict = receive_verified_text_inbound(
+        conn,
+        verifier=verifier,
+        raw_event=RawWebhookRequest("WEB", "web", _signed_headers("WEB", diff_ref_body), diff_ref_body, NOW),
+        resolver=resolver,
+        inbox_event_id=uid(),
+        processed_at=NOW,
+        acknowledge=make_ack("web-evt-1", "pg-web", "inbox-web"),
+    )
+    assert ref_conflict.receipt.outcome == "CONFLICT" and ref_conflict.acknowledged is False
+
+    # 4b. Same-key changed text body is quarantined as CONFLICT and never ACKed.
     conflict_body = json.dumps(
-        {
-            "source_event_id": "line-evt-1",
-            "external_conversation_ref": rooms["LINE"]["external_ref"],
-            "provider_session_ref": rooms["LINE"]["provider_ref"],
-            "external_actor_ref": "line-guest",
-            "external_inbox_ref": "inbox-line",
-            "occurred_at": NOW,
-            "text": "LINE tampered",
-            "content_ref_id": uid(),
-        },
-        separators=(",", ":"),
+        dict(first_payloads["LINE"], text="LINE tampered"), separators=(",", ":")
     ).encode("utf-8")
     conflict = receive_verified_text_inbound(
         conn,
@@ -364,7 +361,7 @@ def test_signed_text_webhook_ingress_replay_conflict_wrong_account_and_attachmen
         resolver=resolver,
         inbox_event_id=uid(),
         processed_at=NOW,
-        acknowledge=make_ack("line-evt-1", "pg-line"),
+        acknowledge=make_ack("line-evt-1", "pg-line", "inbox-line"),
     )
     assert conflict.receipt.outcome == "CONFLICT" and conflict.acknowledged is False
     assert acks == [
@@ -383,7 +380,7 @@ def test_signed_text_webhook_ingress_replay_conflict_wrong_account_and_attachmen
         assert seqs == [(1, 1, "line-evt-1"), (2, 1, "web-evt-1"), (3, 1, "email-evt-1")]
         assert conn.execute(
             "SELECT count(*) FROM inbox_event_conflict WHERE tenant_id=%s", (tenant,)
-        ).fetchone() == (1,)
+        ).fetchone() == (2,)
 
         # 5. Complaint attachment remains COMPLAINT_EVIDENCE and DB forbids promoting to AVAILABLE.
         asset_id = uid()
@@ -534,7 +531,7 @@ def test_cross_channel_same_thread_date_change_revocation_and_external_close_pre
             (tenant, thread_id),
         ).fetchone() == (1,)
 
-        # 5. External desk close transitions reply_lease & session to CLOSED without closing Work/Case.
+        # 5. External desk close persists ONLY for WEB session; LINE session, reply_lease, Work & Case remain active.
         initial_lease = {
             "schema_version": "1.1",
             "tenant_id": tenant,
@@ -548,89 +545,149 @@ def test_cross_channel_same_thread_date_change_revocation_and_external_close_pre
             "expires_at": END,
         }
         thread_scope.append_lease(fresh, initial_lease, expected_epoch=0)
-        closed_lease = apply_thread_event(
-            fresh,
-            LeaseEvent(event_id=uid(), thread=ref(tenant, thread_id), expected_epoch=1, kind="CLOSE"),
-        )
-        assert closed_lease["state"] == "CLOSED"
 
-        work_row = work_repository.get_work(fresh, tenant_id=tenant, work_id=north["work"])
-        case_row = case_repository.get_case(fresh, tenant_id=tenant, case_id=north["case"])
+        web_adapter = TextChannelAdapter(
+            tenant_id=tenant,
+            account_id=web_room["account_id"],
+            environment="MOCK",
+            channel_type="WEB",
+            producer="pg-web",
+            capabilities=default_text_capabilities("WEB"),
+            external_inbox_ref="inbox-pg-web",
+        )
+        verifier = SignedTextWebhookVerifier(
+            {"web": WebhookAccountConfig("web", web_adapter, SYNTHETIC_SECRET, require_timestamp=True)}
+        )
+        close_payload = {
+            "source_event_id": "desk-close-1",
+            "external_conversation_ref": web_room["external_ref"],
+            "provider_session_ref": web_room["provider_ref"],
+            "external_status": "RESOLVED",
+            "occurred_at": LATER,
+            "external_inbox_ref": "inbox-pg-web",
+        }
+        close_body = json.dumps(close_payload, separators=(",", ":")).encode("utf-8")
+        _, close_env = verifier.verify_external_close_envelope(
+            RawWebhookRequest("WEB", "web", _signed_headers("WEB", close_body, timestamp=LATER), close_body, LATER),
+            now=LATER,
+        )
+        closed_res = persist_external_conversation_close(
+            fresh,
+            adapter=web_adapter,
+            envelope=close_env,
+            thread_id=thread_id,
+            session_id=web_room["session_id"],
+            inbox_event_id=uid(),
+            outbox_event_id=uid(),
+            correlation_id=uid(),
+            processed_at=LATER,
+        )
+        assert closed_res.outcome == "CLOSED"
+        assert closed_res.close is not None
+        assert closed_res.close.open_work_ids == (north["work"],)
+        assert closed_res.close.works_closed == ()
+        assert closed_res.close.case_closed is False
+        assert closed_res.close.work_mutation_authorized is False
+
+        # Replaying the exact close webhook is DUPLICATE; changed status is CONFLICT.
+        dup_close = persist_external_conversation_close(
+            fresh,
+            adapter=web_adapter,
+            envelope=close_env,
+            thread_id=thread_id,
+            session_id=web_room["session_id"],
+            inbox_event_id=uid(),
+            outbox_event_id=uid(),
+            correlation_id=uid(),
+            processed_at=LATER,
+        )
+        assert dup_close.outcome == "DUPLICATE"
+        tampered_close_body = json.dumps(dict(close_payload, external_status="CLOSED"), separators=(",", ":")).encode("utf-8")
+        _, tampered_close_env = verifier.verify_external_close_envelope(
+            RawWebhookRequest("WEB", "web", _signed_headers("WEB", tampered_close_body, timestamp=LATER), tampered_close_body, LATER),
+            now=LATER,
+        )
+        conflict_close = persist_external_conversation_close(
+            fresh,
+            adapter=web_adapter,
+            envelope=tampered_close_env,
+            thread_id=thread_id,
+            session_id=web_room["session_id"],
+            inbox_event_id=uid(),
+            outbox_event_id=uid(),
+            correlation_id=uid(),
+            processed_at=LATER,
+        )
+        assert conflict_close.outcome == "CONFLICT"
+
+    # Reload from a brand-new connection: only WEB session is CLOSED; LINE, lease, Work & Case stay open.
+    with db.connect(app_database_url) as verify_conn, full_v1.store_transaction(
+        verify_conn, tenant_id=tenant, actor_id=actor
+    ):
+        reloaded = load_text_thread_state(verify_conn, thread_id=thread_id)
+        session_statuses = {row["session"]["id"]: row["status"] for row in reloaded["sessions"]}
+        assert session_statuses == {
+            web_room["session_id"]: "CLOSED",
+            line_room["session_id"]: "ACTIVE",
+        }
+        assert locked_lease(verify_conn, thread_id)["state"] == "AI_ACTIVE"
+        line_replay = conversation_repository.replay(
+            verify_conn,
+            thread_id=thread_id,
+            case_id=north["case"],
+            session_id=line_room["session_id"],
+            subject_id=shared_subject,
+            channel_identity_id=line_link["identity"]["channel_identity"]["id"],
+            resource_id=north["order"],
+            purpose="BOOK",
+        )
+        assert [row["event_id"] for row in line_replay] == [line_event["event_id"]]
+        work_row = work_repository.get_work(verify_conn, tenant_id=tenant, work_id=north["work"])
+        case_row = case_repository.get_case(verify_conn, tenant_id=tenant, case_id=north["case"])
         assert work_row is not None and work_row["status"] == "RUNNING"
         assert case_row is not None and case_row["status"] == "OPEN"
-        snap = work_repository.resume_snapshot(fresh, tenant, north["case"], thread_id).fetchone()[0]
+        snap = work_repository.resume_snapshot(verify_conn, tenant, north["case"], thread_id)
         assert any(item["id"] == north["work"] for item in snap["work"])
 
-    # Also verify pure-model external close helper keeps open_work_ids intact.
-    web_adapter = TextChannelAdapter(
-        tenant_id=tenant,
-        account_id=web_room["account_id"],
-        environment="MOCK",
-        channel_type="WEB",
-        producer="pg-web",
-        capabilities=default_text_capabilities("WEB"),
-    )
-    web_binding = TextThreadBinding(
-        tenant_id=tenant,
-        environment="MOCK",
-        thread_id=thread_id,
-        conversation_id=web_room["conversation_id"],
-        session_id=web_room["session_id"],
-        actor_id=actor,
-        correlation_id=uid(),
-        case_id=north["case"],
-    )
-    from connectors.messaging import VerifiedInboundTextEnvelope
-
-    inbound_mem = ingest_text_inbound(
-        adapter=web_adapter,
-        envelope=VerifiedInboundTextEnvelope(
+        # Attempting an outbound AI reply on the closed WEB session must fail.
+        web_subject = Subject(tenant, web_adapter.channel_scope_id, shared_subject)
+        web_opt_in = ChannelOptIn(
             tenant_id=tenant,
             account_id=web_room["account_id"],
             environment="MOCK",
             channel_type="WEB",
-            producer="pg-web",
-            source_event_id="mem-web-1",
-            external_conversation_ref=web_room["external_ref"],
-            provider_session_ref=web_room["provider_ref"],
-            external_actor_ref="guest-1",
-            occurred_at=NOW,
-            received_at=NOW,
-            text="hello",
-            raw_source={"id": "mem-web-1"},
-            signature_verified=True,
-            signature_ref="sig-1",
-            content_ref_id=uid(),
-        ),
-        binding=web_binding,
-        event_id=uid(),
-    )
-    close_res = apply_external_conversation_close(
-        adapter=web_adapter,
-        thread=inbound_mem.thread,
-        envelope=VerifiedExternalConversationCloseEnvelope(
-            tenant_id=tenant,
-            account_id=web_room["account_id"],
-            environment="MOCK",
-            channel_type="WEB",
-            producer="pg-web",
-            source_event_id="desk-close-1",
-            external_conversation_ref=web_room["external_ref"],
-            provider_session_ref=web_room["provider_ref"],
-            external_status="RESOLVED",
-            occurred_at=LATER,
-            received_at=LATER,
-            raw_source={"status": "RESOLVED"},
-            signature_verified=True,
-            signature_ref="sig-2",
-        ),
-        session_id=web_room["session_id"],
-        open_work_ids=(north["work"],),
-    )
-    assert close_res.thread["sessions"][0]["status"] == "CLOSED"
-    assert close_res.open_work_ids == (north["work"],)
-    assert close_res.works_closed == ()
-    assert close_res.case_closed is False
+            external_actor_ref=shared_subject,
+            status="GRANTED",
+            purpose="COMPLAINT",
+            evidence_ref_id=uid(),
+            granted_at=NOW,
+            expires_at=END,
+            external_inbox_ref="inbox-pg-web",
+        )
+        with pytest.raises(ReplyAuthorizationError, match="not ACTIVE"):
+            prepare_text_ai_reply_event(
+                adapter=web_adapter,
+                thread=reloaded,
+                session_id=web_room["session_id"],
+                event_id=uid(),
+                causation_id=line_event["event_id"],
+                correlation_id=uid(),
+                actor_id=actor,
+                owner_epoch=1,
+                owner_lease=initial_lease,
+                output=AiOutput(tenant, north["case"], "REPLY", "after-close-web", 0),
+                subject=web_subject,
+                access=ReplyAccess(IdentityResolver(lambda _s: None, lambda *_: None), lambda *_: HandoffState(tenant, north["case"], "AI", 0)),
+                locale="zh-TW",
+                purpose="COMPLAINT",
+                read_terms=lambda *_: None,
+                scale_for=lambda *_: 0,
+                occurred_at=LATER,
+                received_at=LATER,
+                content_ref_id=uid(),
+                channel_opt_in=web_opt_in,
+                now=LATER,
+            )
 
 
 def test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_delivers_pg(
@@ -754,6 +811,8 @@ def test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_
             producer="pg-web",
             capabilities=default_text_capabilities("WEB"),
         )
+        from services.conversations.text import create_text_reply_draft
+
         draft = create_text_reply_draft(
             adapter=web_adapter,
             thread={
@@ -1271,23 +1330,55 @@ def test_text_channel_opt_in_and_original_source_traceability_pg(conn, admin_dat
             evidence_links=(citation,),
         )
 
-        # Revoked opt-in rejects BEFORE appending AI_RESPONSE.
-        revoked = ChannelOptIn(
-            tenant_id=tenant,
-            account_id=line_room["account_id"],
-            environment="MOCK",
-            channel_type="LINE",
-            external_actor_ref="line-traveler",
-            status="REVOKED",
-            purpose="ORDER_TERMS",
-            evidence_ref_id=uid(),
-            granted_at=NOW,
-            expires_at=END,
-            revoked_at=LATER,
-            external_inbox_ref="inbox-line-optin",
-        )
+        # Missing, wrong-actor, wrong-purpose, and revoked opt-in reject BEFORE appending AI_RESPONSE.
+        with pytest.raises(TypeError, match="channel_opt_in"):
+            prepare_text_ai_reply_event(**base_reply)
         with pytest.raises(ChannelOptInError):
-            prepare_text_ai_reply_event(**base_reply, channel_opt_in=revoked, opt_in_actor_ref="line-traveler")
+            prepare_text_ai_reply_event(**base_reply, channel_opt_in=None)  # type: ignore[arg-type]
+        for bad_opt_in in (
+            ChannelOptIn(
+                tenant_id=tenant,
+                account_id=line_room["account_id"],
+                environment="MOCK",
+                channel_type="LINE",
+                external_actor_ref="other-traveler",
+                status="GRANTED",
+                purpose="ORDER_TERMS",
+                evidence_ref_id=uid(),
+                granted_at=NOW,
+                expires_at=END,
+                external_inbox_ref="inbox-line-optin",
+            ),
+            ChannelOptIn(
+                tenant_id=tenant,
+                account_id=line_room["account_id"],
+                environment="MOCK",
+                channel_type="LINE",
+                external_actor_ref="line-traveler",
+                status="GRANTED",
+                purpose="MARKETING",
+                evidence_ref_id=uid(),
+                granted_at=NOW,
+                expires_at=END,
+                external_inbox_ref="inbox-line-optin",
+            ),
+            ChannelOptIn(
+                tenant_id=tenant,
+                account_id=line_room["account_id"],
+                environment="MOCK",
+                channel_type="LINE",
+                external_actor_ref="line-traveler",
+                status="REVOKED",
+                purpose="ORDER_TERMS",
+                evidence_ref_id=uid(),
+                granted_at=NOW,
+                expires_at=END,
+                revoked_at=LATER,
+                external_inbox_ref="inbox-line-optin",
+            ),
+        ):
+            with pytest.raises(ChannelOptInError):
+                prepare_text_ai_reply_event(**base_reply, channel_opt_in=bad_opt_in)
         assert conn.execute(
             "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND event_type='AI_RESPONSE'",
             (tenant,),
@@ -1307,9 +1398,7 @@ def test_text_channel_opt_in_and_original_source_traceability_pg(conn, admin_dat
             expires_at=END,
             external_inbox_ref="inbox-line-optin",
         )
-        reply = prepare_text_ai_reply_event(
-            **base_reply, channel_opt_in=granted, opt_in_actor_ref="line-traveler"
-        )
+        reply = prepare_text_ai_reply_event(**base_reply, channel_opt_in=granted)
         assert conversation_repository.append_event(
             conn, thread_id=thread_id, account_id=line_room["account_id"], expected_revision=1, event=reply.event
         ) == "CREATED"

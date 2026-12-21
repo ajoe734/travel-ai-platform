@@ -11,7 +11,7 @@ from services.conversations.text import ReplyAuthorizationError, prepare_text_ai
 from tests.full_v1.contracts.test_thread_scope import BASE, BINDING, LEASE, LINK, PROPOSAL, ref
 from tests.full_v1.conversations.test_text_mapping import (
     ACTOR_AI, CASE_ID, CORRELATION_ID, EXPIRES, LATER, NOW, TENANT, THREAD_ID,
-    _adapter, _binding, _envelope, _lease, _terms, uid,
+    _adapter, _binding, _envelope, _granted_opt_in, _lease, _terms, uid,
 )
 
 
@@ -50,6 +50,7 @@ def _reply_and_scope():
         received_at=LATER,
         order_id="order-1",
         content_ref_id=uid(703),
+        channel_opt_in=_granted_opt_in(adapter, external_actor_ref=uid(700), purpose="ORDER_TERMS"),
         now=LATER,
     )
     proposal_binding = dict(

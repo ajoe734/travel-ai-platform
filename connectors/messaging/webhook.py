@@ -275,11 +275,7 @@ class SignedTextWebhookVerifier:
             raise ScopeMismatchError("webhook payload channel_type does not match server account route")
         if "producer" in parsed and parsed["producer"] != cfg.adapter.producer:
             raise ScopeMismatchError("webhook payload producer does not match server account route")
-        if (
-            cfg.adapter.external_inbox_ref is not None
-            and "external_inbox_ref" in parsed
-            and parsed["external_inbox_ref"] != cfg.adapter.external_inbox_ref
-        ):
+        if "external_inbox_ref" in parsed and parsed["external_inbox_ref"] != cfg.adapter.external_inbox_ref:
             raise ScopeMismatchError(
                 "webhook payload external_inbox_ref does not match server account route"
             )
@@ -323,11 +319,7 @@ class SignedTextWebhookVerifier:
             visibility=payload.get("visibility", "traveler_visible"),
             retention=payload.get("retention", "RETAINED"),
             content_ref_id=payload.get("content_ref_id"),
-            external_inbox_ref=(
-                adapter.external_inbox_ref
-                if adapter.external_inbox_ref is not None
-                else payload.get("external_inbox_ref")
-            ),
+            external_inbox_ref=adapter.external_inbox_ref,
         )
         return adapter, envelope
 
@@ -358,11 +350,7 @@ class SignedTextWebhookVerifier:
             read_evidence_ref_id=payload.get("read_evidence_ref_id"),
             retention=payload.get("retention", "METADATA_ONLY"),
             content_ref_id=payload.get("content_ref_id"),
-            external_inbox_ref=(
-                adapter.external_inbox_ref
-                if adapter.external_inbox_ref is not None
-                else payload.get("external_inbox_ref")
-            ),
+            external_inbox_ref=adapter.external_inbox_ref,
         )
         return adapter, envelope
 
@@ -388,11 +376,7 @@ class SignedTextWebhookVerifier:
             raw_source=deepcopy(payload),
             signature_verified=True,
             signature_ref=verified.signature_ref,
-            external_inbox_ref=(
-                adapter.external_inbox_ref
-                if adapter.external_inbox_ref is not None
-                else payload.get("external_inbox_ref")
-            ),
+            external_inbox_ref=adapter.external_inbox_ref,
         )
         return adapter, envelope
 

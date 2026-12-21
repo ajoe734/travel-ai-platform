@@ -236,7 +236,36 @@ def test_signed_webhook_verifies_raw_body_and_binds_external_inbox(
         event_id=uid(701),
     )
     assert first.outcome == "CREATED"
-    assert first.capture.raw_payload["receipt"]["external_inbox_ref"] == adapter.external_inbox_ref
+    assert first.capture.raw_payload["external_inbox_ref"] == adapter.external_inbox_ref
+    assert set(first.capture.raw_payload["receipt"]) == {
+        "tenant_id",
+        "channel",
+        "subject_id",
+        "source_event_id",
+        "conversation_id",
+        "case_id",
+    }
+    from services.conversations.inbound import _canonical_hash, _validate_receipt
+
+    _validate_receipt(
+        message=first.capture.message,
+        environment=adapter.environment,
+        producer=adapter.producer,
+        raw_hash=first.capture.raw_hash,
+        raw_payload=first.capture.raw_payload,
+    )
+    assert first.capture.raw_hash == _canonical_hash(first.capture.raw_payload)
+    # 竄改頂層 external_inbox_ref 必須破壞 raw_hash 驗證
+    tampered_capture = deepcopy(first.capture.raw_payload)
+    tampered_capture["external_inbox_ref"] = "inbox-tampered"
+    with pytest.raises(ValueError, match="raw_hash does not match"):
+        _validate_receipt(
+            message=first.capture.message,
+            environment=adapter.environment,
+            producer=adapter.producer,
+            raw_hash=first.capture.raw_hash,
+            raw_payload=tampered_capture,
+        )
 
     # 重送相同來源事件只回 DUPLICATE，不追加事件
     replay = ingest_text_inbound(
@@ -274,6 +303,263 @@ def test_signed_webhook_verifies_raw_body_and_binds_external_inbox(
             event_id=uid(703),
             previous_thread=first.thread,
         )
+
+
+@pytest.mark.parametrize(
+    ("channel_type", "account_num"),
+    [("LINE", 201), ("WEB", 202), ("EMAIL", 203)],
+)
+def test_signed_webhook_through_formal_ingress_commit_replay_conflict_and_ack(
+    channel_type: str, account_num: int
+) -> None:
+    """正式 receive_verified_text_inbound 路徑：成功後 ACK、重送不重判、異內容隔離不 ACK、拒驗零寫入。"""
+    from contextlib import AbstractContextManager
+    from types import SimpleNamespace
+    from psycopg.pq import TransactionStatus
+    from services.conversations.inbound import _canonical_hash
+    from services.conversations.ingress import receive_verified_text_inbound
+
+    adapter = _inbox_adapter(channel_type, account_num)
+    route_key = f"route-{channel_type.lower()}"
+    cfg = WebhookAccountConfig(
+        route_key=route_key,
+        adapter=adapter,
+        signing_secret=SYNTHETIC_SECRET,
+        max_clock_skew_seconds=300,
+        require_timestamp=(channel_type != "LINE"),
+    )
+    thread_id = uid(10)
+    conv_id = uid(100 + account_num)
+    sess_id = uid(300 + account_num)
+    binding = TextThreadBinding(
+        tenant_id=TENANT,
+        environment="MOCK",
+        thread_id=thread_id,
+        conversation_id=conv_id,
+        session_id=sess_id,
+        actor_id=ACTOR_CUSTOMER,
+        correlation_id=CORRELATION_ID,
+        case_id=CASE_ID,
+    )
+    verifier = SignedTextWebhookVerifier(
+        {route_key: cfg},
+        resolve_binding=lambda _a, _e: binding,
+        clock=lambda: NOW,
+    )
+
+    class _Tx(AbstractContextManager):
+        def __init__(self, conn):
+            self.conn = conn
+            self.before = None
+
+        def __enter__(self):
+            self.before = (dict(self.conn.inbox), list(self.conn.events), list(self.conn.conflicts))
+            self.conn.info.transaction_status = TransactionStatus.INTRANS
+            return self.conn
+
+        def __exit__(self, exc_type, exc, tb):
+            self.conn.info.transaction_status = TransactionStatus.IDLE
+            if exc_type is not None:
+                self.conn.inbox, self.conn.events, self.conn.conflicts = self.before
+                self.conn.ops.append("ROLLBACK")
+                return False
+            self.conn.ops.append("COMMIT")
+            return False
+
+    class _IngressConn:
+        def __init__(self):
+            self.info = SimpleNamespace(transaction_status=TransactionStatus.IDLE)
+            self.inbox: dict[tuple, tuple] = {}
+            self.events: list[dict] = []
+            self.conflicts: list[tuple] = []
+            self.ops: list[str] = []
+
+        def transaction(self):
+            return _Tx(self)
+
+        def execute(self, sql, args=()):
+            norm = " ".join(sql.split())
+
+            class _R:
+                def __init__(self, row=None):
+                    self.row = row
+
+                def fetchone(self):
+                    return self.row
+
+                def __iter__(self):
+                    return iter(self.row or ())
+
+            if norm.startswith("SELECT set_config") or norm.startswith("SELECT pg_advisory_xact_lock"):
+                return _R()
+            if norm.startswith("SELECT organization_id FROM tenant"):
+                return _R((uid(12),))
+            if norm.startswith("SELECT id::text,CASE environment"):
+                return _R((TENANT, "MOCK"))
+            if norm.startswith("INSERT INTO inbox_event "):
+                tenant, event_id, account, env, producer, source, raw_hash, raw_payload = args
+                key = (tenant, account, env, producer, source)
+                if key in self.inbox:
+                    return _R()
+                row = (*args, NOW, "RECEIVED", None)
+                self.inbox[key] = row
+                self.ops.append("INBOX_INSERT")
+                return _R(row)
+            if "FROM inbox_event" in norm and "FOR UPDATE" in norm:
+                tenant, account, env, producer, source = args
+                return _R(self.inbox[(tenant, account, env, producer, source)])
+            if norm.startswith("SELECT id::text,connector_account_id::text,environment,producer"):
+                tenant, inbox_id = args
+                for row in self.inbox.values():
+                    if row[0] == tenant and row[1] == inbox_id:
+                        return _R((row[1], row[2], row[3], row[4], row[5], row[6], row[9]))
+                return _R()
+            if norm.startswith("SELECT 1 FROM conversation_event"):
+                return _R()
+            if norm.startswith("SELECT case_id FROM thread_case"):
+                return _R([(CASE_ID,)])
+            if norm.startswith("SELECT id,account_id,channel,external_ref FROM channel_conversation"):
+                return _R([(conv_id, adapter.account_id, channel_type, "conv-ext-1")])
+            if norm.startswith("SELECT s.id,s.conversation_id,s.provider_ref"):
+                return _R([(sess_id, conv_id, "sess-ext-1", "ACTIVE", CASE_ID, None)])
+            if norm.startswith("SELECT envelope FROM conversation_event"):
+                return _R([(ev,) for ev in self.events])
+            if norm.startswith("INSERT INTO conversation_event"):
+                self.events.append(args[-1].obj)
+                self.ops.append("EVENT_INSERT")
+                return _R()
+            if norm.startswith("INSERT INTO outbox_event"):
+                self.ops.append("OUTBOX_INSERT")
+                return _R()
+            if norm.startswith("INSERT INTO inbox_event_conflict"):
+                self.conflicts.append(args)
+                self.ops.append("CONFLICT_INSERT")
+                return _R()
+            if norm.startswith("UPDATE inbox_event SET processing_status = 'QUARANTINED'"):
+                tenant, eid = args
+                for key, row in self.inbox.items():
+                    if key[0] == tenant and row[1] == eid:
+                        self.inbox[key] = (*row[:9], "QUARANTINED", row[10])
+                        break
+                self.ops.append("QUARANTINED")
+                return _R()
+            if norm.startswith("UPDATE inbox_event SET processing_status = 'PROCESSED'"):
+                processed_at, tenant, eid = args
+                for key, row in self.inbox.items():
+                    if key[0] == tenant and row[1] == eid:
+                        self.inbox[key] = (*row[:9], "PROCESSED", processed_at)
+                        break
+                self.ops.append("PROCESSED")
+                return _R()
+            raise AssertionError(f"unexpected SQL: {norm}")
+
+    subject = Subject(TENANT, adapter.channel_scope_id, "actor-ext-1")
+    link = VerifiedLink(subject, "traveler-1", "proof-1")
+    view = CaseView(TENANT, CASE_ID, "traveler-1", ("order-1",), ("work-1",))
+    resolver_calls: list[str] = []
+
+    def _lookup_link(value: Subject):
+        resolver_calls.append(value.subject_id)
+        return link if value == subject else None
+
+    resolver = IdentityResolver(
+        _lookup_link,
+        lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
+    )
+    conn = _IngressConn()
+    acks: list[tuple[str, str]] = []
+
+    def _ack(receipt):
+        assert conn.ops[-1] == "COMMIT"
+        acks.append((receipt.inbox_event_id, receipt.outcome))
+
+    # 1. 驗簽失敗與錯 external_inbox_ref：零寫入且不 ACK
+    body_dict = _inbound_body(external_inbox_ref=adapter.external_inbox_ref)
+    raw_body = json.dumps(body_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    bad_sig_req = RawWebhookRequest(
+        channel_type=channel_type,
+        route_key=route_key,
+        headers=_signed_headers(channel_type, raw_body, secret=ALT_SECRET),
+        raw_body=raw_body,
+        received_at=NOW,
+    )
+    with pytest.raises(SignatureVerificationError):
+        receive_verified_text_inbound(
+            conn, verifier=verifier, raw_event=bad_sig_req, resolver=resolver,
+            inbox_event_id=uid(810), processed_at=NOW, acknowledge=_ack,
+        )
+    wrong_inbox_body = json.dumps(
+        _inbound_body(external_inbox_ref="inbox-wrong"), ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    with pytest.raises(ScopeMismatchError):
+        receive_verified_text_inbound(
+            conn, verifier=verifier,
+            raw_event=RawWebhookRequest(channel_type, route_key, _signed_headers(channel_type, wrong_inbox_body), wrong_inbox_body, NOW),
+            resolver=resolver, inbox_event_id=uid(811), processed_at=NOW, acknowledge=_ack,
+        )
+    assert conn.inbox == {} and conn.events == [] and acks == []
+
+    # 2. 合法簽章成功寫入 inbox + event + outbox 並在 COMMIT 後 ACK
+    good_req = RawWebhookRequest(
+        channel_type=channel_type,
+        route_key=route_key,
+        headers=_signed_headers(channel_type, raw_body),
+        raw_body=raw_body,
+        received_at=NOW,
+    )
+    first_id = uid(820)
+    res = receive_verified_text_inbound(
+        conn, verifier=verifier, raw_event=good_req, resolver=resolver,
+        inbox_event_id=first_id, processed_at=NOW, acknowledge=_ack, event_id=uid(821),
+    )
+    assert res.receipt.outcome == "CREATED"
+    assert res.acknowledged is True
+    assert res.continuation == view
+    assert acks == [(first_id, "CREATED")]
+    assert len(conn.events) == 1
+    stored_row = next(iter(conn.inbox.values()))
+    stored_payload = json.loads(stored_row[7])
+    assert stored_payload["external_inbox_ref"] == adapter.external_inbox_ref
+    assert stored_row[6] == _canonical_hash(stored_payload)
+    assert stored_row[9] == "PROCESSED"
+    assert resolver_calls == ["actor-ext-1"]
+
+    # 3. 相同位元組重送：DUPLICATE、不重跑 resolver、重新 ACK
+    dup = receive_verified_text_inbound(
+        conn, verifier=verifier, raw_event=good_req, resolver=resolver,
+        inbox_event_id=uid(822), processed_at=NOW, acknowledge=_ack, event_id=uid(823),
+    )
+    assert dup.receipt.outcome == "DUPLICATE"
+    assert dup.receipt.inbox_event_id == first_id
+    assert dup.continuation is None
+    assert dup.acknowledged is True
+    assert acks == [(first_id, "CREATED"), (first_id, "DUPLICATE")]
+    assert len(conn.events) == 1
+    assert resolver_calls == ["actor-ext-1"]
+
+    # 4. 同來源鍵但改 content_ref_id（異內容）：QUARANTINED / CONFLICT 且絕不 ACK
+    diff_ref_body = json.dumps(
+        _inbound_body(external_inbox_ref=adapter.external_inbox_ref, content_ref_id=uid(999)),
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    diff_ref_req = RawWebhookRequest(
+        channel_type=channel_type,
+        route_key=route_key,
+        headers=_signed_headers(channel_type, diff_ref_body),
+        raw_body=diff_ref_body,
+        received_at=NOW,
+    )
+    conflict = receive_verified_text_inbound(
+        conn, verifier=verifier, raw_event=diff_ref_req, resolver=resolver,
+        inbox_event_id=uid(824), processed_at=NOW, acknowledge=_ack, event_id=uid(825),
+    )
+    assert conflict.receipt.outcome == "CONFLICT"
+    assert conflict.acknowledged is False
+    assert conflict.continuation is None
+    assert len(conn.conflicts) == 1
+    assert next(iter(conn.inbox.values()))[9] == "QUARANTINED"
+    assert len(conn.events) == 1
+    assert acks == [(first_id, "CREATED"), (first_id, "DUPLICATE")]
 
 
 def test_signed_webhook_rejects_bad_signature_tamper_skew_wrong_account_and_spoof() -> None:
@@ -499,7 +785,6 @@ def test_signed_delivery_receipt_webhook_and_read_capability_boundary() -> None:
             content_ref_id=uid(730 + conv_num),
             now=LATER,
             channel_opt_in=_opt_in(adapter, purpose="ORDER_TERMS"),
-            opt_in_actor_ref="actor-ext-1",
         )
         return binding, reply
 
@@ -661,39 +946,100 @@ def test_channel_opt_in_enforced_for_ai_and_human_outbound_and_skipped_for_inter
     ]
     for bad in bad_opt_ins:
         with pytest.raises(ChannelOptInError):
-            prepare_text_ai_reply_event(
-                **base_ai, channel_opt_in=bad, opt_in_actor_ref="actor-ext-1"
-            )
+            prepare_text_ai_reply_event(**base_ai, channel_opt_in=bad)
         assert inbound.thread == before
 
-    # 僅傳一半參數拒絕
-    with pytest.raises(EnvelopeValidationError):
-        prepare_text_ai_reply_event(**base_ai, channel_opt_in=_opt_in(adapter))
-
-    # 真人對客回覆同樣受 opt-in 管控；內部備註不受 opt-in 管控且禁止夾帶 opt-in
-    human_lease = _lease("HUMAN_ACTIVE", epoch=2, owner_id=ACTOR_HUMAN)
+    # 省略 channel_opt_in、傳 None、或試圖以已移除參數成對覆寫 actor/purpose 均必須拒絕
+    with pytest.raises(TypeError, match="channel_opt_in"):
+        prepare_text_ai_reply_event(**base_ai)
     with pytest.raises(ChannelOptInError):
-        record_text_human_reply_event(
-            adapter=adapter,
-            thread=inbound.thread,
-            session_id=binding.session_id,
-            event_id=uid(704),
-            causation_id=inbound.event["event_id"],
-            correlation_id=CORRELATION_ID,
-            actor_id=ACTOR_HUMAN,
-            owner_epoch=2,
-            owner_lease=human_lease,
-            owner_revision=1,
-            text="客服回覆",
-            occurred_at=LATER,
-            received_at=LATER,
-            visibility="traveler_visible",
-            case_id=CASE_ID,
-            content_ref_id=uid(705),
-            now=LATER,
-            channel_opt_in=_opt_in(adapter, purpose="CUSTOMER_REPLY", status="REVOKED", revoked_at=LATER),
-            opt_in_actor_ref="actor-ext-1",
+        prepare_text_ai_reply_event(**base_ai, channel_opt_in=None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="opt_in_actor_ref"):
+        prepare_text_ai_reply_event(
+            **base_ai,
+            channel_opt_in=_opt_in(adapter, external_actor_ref="other-actor"),
+            opt_in_actor_ref="other-actor",
         )
+    with pytest.raises(TypeError, match="opt_in_purpose"):
+        prepare_text_ai_reply_event(
+            **base_ai,
+            channel_opt_in=_opt_in(adapter, purpose="MARKETING"),
+            opt_in_purpose="MARKETING",
+        )
+    assert inbound.thread == before
+
+    # 有效同意正例（可信 subject=actor-ext-1、實際用途=ORDER_TERMS）
+    ai_ok = prepare_text_ai_reply_event(**base_ai, channel_opt_in=_opt_in(adapter, purpose="ORDER_TERMS"))
+    assert ai_ok.event["event_type"] == "AI_RESPONSE"
+
+    # 真人對客回覆同樣強制依可信 subject 與 CUSTOMER_REPLY 用途核對 opt-in；
+    # 內部備註不受 opt-in 管控且禁止夾帶 subject 或 opt-in
+    human_lease = _lease("HUMAN_ACTIVE", epoch=2, owner_id=ACTOR_HUMAN)
+    human_base = dict(
+        adapter=adapter,
+        thread=inbound.thread,
+        session_id=binding.session_id,
+        event_id=uid(704),
+        causation_id=inbound.event["event_id"],
+        correlation_id=CORRELATION_ID,
+        actor_id=ACTOR_HUMAN,
+        owner_epoch=2,
+        owner_lease=human_lease,
+        owner_revision=1,
+        text="客服回覆",
+        occurred_at=LATER,
+        received_at=LATER,
+        visibility="traveler_visible",
+        case_id=CASE_ID,
+        content_ref_id=uid(705),
+        now=LATER,
+    )
+    with pytest.raises(EnvelopeValidationError, match="trusted Subject"):
+        record_text_human_reply_event(
+            **human_base, channel_opt_in=_opt_in(adapter, purpose="CUSTOMER_REPLY")
+        )
+    with pytest.raises(ScopeMismatchError, match="subject"):
+        record_text_human_reply_event(
+            **human_base,
+            subject=Subject(OTHER_TENANT, adapter.channel_scope_id, "actor-ext-1"),
+            channel_opt_in=_opt_in(adapter, purpose="CUSTOMER_REPLY"),
+        )
+    with pytest.raises(ChannelOptInError):
+        record_text_human_reply_event(**human_base, subject=subject)
+    with pytest.raises(TypeError, match="opt_in_actor_ref"):
+        record_text_human_reply_event(
+            **human_base,
+            subject=subject,
+            channel_opt_in=_opt_in(adapter, external_actor_ref="other-actor", purpose="CUSTOMER_REPLY"),
+            opt_in_actor_ref="other-actor",
+        )
+    with pytest.raises(TypeError, match="opt_in_purpose"):
+        record_text_human_reply_event(
+            **human_base,
+            subject=subject,
+            channel_opt_in=_opt_in(adapter, purpose="MARKETING"),
+            opt_in_purpose="MARKETING",
+        )
+    for bad_human_opt_in in (
+        _opt_in(adapter, purpose="CUSTOMER_REPLY", status="REVOKED", revoked_at=LATER),
+        _opt_in(adapter, external_actor_ref="other-actor", purpose="CUSTOMER_REPLY"),
+        _opt_in(adapter, purpose="MARKETING"),
+        _opt_in(adapter, purpose="ORDER_TERMS"),
+    ):
+        with pytest.raises(ChannelOptInError):
+            record_text_human_reply_event(
+                **human_base, subject=subject, channel_opt_in=bad_human_opt_in
+            )
+    assert inbound.thread == before
+
+    human_ok = record_text_human_reply_event(
+        **human_base,
+        subject=subject,
+        channel_opt_in=_opt_in(adapter, purpose="CUSTOMER_REPLY"),
+    )
+    assert human_ok.event["event_type"] == "HUMAN_RESPONSE"
+    assert human_ok.event["visibility"] == "traveler_visible"
+
     with pytest.raises(EnvelopeValidationError, match="internal notes"):
         record_text_human_reply_event(
             adapter=adapter,
@@ -714,7 +1060,27 @@ def test_channel_opt_in_enforced_for_ai_and_human_outbound_and_skipped_for_inter
             content_ref_id=uid(707),
             now=LATER,
             channel_opt_in=_opt_in(adapter, purpose="CUSTOMER_REPLY"),
-            opt_in_actor_ref="actor-ext-1",
+        )
+    with pytest.raises(EnvelopeValidationError, match="internal notes"):
+        record_text_human_reply_event(
+            adapter=adapter,
+            thread=inbound.thread,
+            session_id=binding.session_id,
+            event_id=uid(706),
+            causation_id=inbound.event["event_id"],
+            correlation_id=CORRELATION_ID,
+            actor_id=ACTOR_HUMAN,
+            owner_epoch=2,
+            owner_lease=human_lease,
+            owner_revision=1,
+            text="內部備註",
+            occurred_at=LATER,
+            received_at=LATER,
+            visibility="internal",
+            case_id=CASE_ID,
+            content_ref_id=uid(707),
+            now=LATER,
+            subject=subject,
         )
     note = record_text_human_reply_event(
         adapter=adapter,
