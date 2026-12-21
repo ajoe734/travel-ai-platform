@@ -82,6 +82,21 @@ reply 序列化，查核後重播讀取既有結果。只有 Recorded 的舊資�
 | delivery_receipt | migration 0005 的 aggregate_id 為 uuid，`_recorded_attempt` 轉為字串並保留 reply、attempt、retry key、correlation 和 hash 比對。`queue_customer_reply` 另核對輸入 subject 與租戶。 | 合併基線 99632c6 加 UUID 測例為 1 failed、5 passed，exit 1。7bffe08 加 durable 單測共 17 passed。9d58cba 補外呼前紀錄及獨立連線重播。 | `python -m pytest -q tests/full_v1/delivery/test_customer_reply_delivery.py tests/full_v1/conversations/test_durable.py` exit 0。PG 測例見 `test_customer_reply_delivery_pg.py`。 | 回呼為合成，真實渠道交 VOICE-E2E-TRAVEL-01。 |
 | verified_ingress、event_replay | 沿用 ADR 0007 的 verified receiver 與 canonical projection。 | 9d58cba 回歸驗簽、媒體、衝突、排序與 ACK。 | `python -m pytest -q tests/full_v1/{conversations,delivery}` 530 passed，exit 0。`python -m pytest -q tests/db/full_v1_delivery tests/db/full_v1_conversations` 200 skipped，exit 0。 | 本機缺 ENG02_ADMIN_DATABASE_URL，PG 以同版 hosted job 為準。 |
 
+### 補齊 Antigravity 6b35aaebfb8d 退修案例
+
+- F1b／F2（verified_ingress、event_replay）在 `test_ingress.py` 以同步變造 capture 與 hash 的媒體測例檢查欄位。
+  `test_inbound_receipt.py::test_shared_projection_orders_late_voice_and_quarantines_changed_capture`
+  經共用 receiver 與正式 projection 寫入 WEB、晚到的 VOICE、WEB，檢查全域 1/2/3、
+  session 1/1/2、異 hash 隔離、同 hash 重播、舊 thread revision 拒絕及 quote 不變。
+- F3a／F3b（delivery_receipt）在 `test_customer_reply_delivery_pg.py` 加入並發、送出後中斷、
+  重新連線與 subject／conversation 分別失配。另以 `test_durable.py` 模擬儲存讀寫，
+  執行正式授權、lease、Case 與入隊判定。
+- `ef57abd5b2e18ae28446ffac49b565776de02866` 使用 Python 3.12.3、db/requirements.txt。
+  合併收集兩組目錄時同名 test_policy_events 等模組衝突，10 collection errors、exit 2。
+  依 CI 分開執行 `python3 -m pytest -q tests/full_v1/conversations tests/full_v1/delivery`
+  得 539 passed、exit 0，`python3 -m pytest -q tests/db/full_v1_delivery tests/db/full_v1_conversations`
+  得 202 skipped、exit 0。正式 PostgreSQL 需查 PR 同一候選的完整 DB job。
+
 ## 前輪驗收紀錄
 
 本輪修復基線為被 reopen 的候選
