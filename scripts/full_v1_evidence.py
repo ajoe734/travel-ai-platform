@@ -16,7 +16,8 @@ run_attempt 須為正整數或無前導零的正整數字串。雙方明列時�
 059 另需供應商測試或正式環境收據的 非空 account_scope。
 operations 陣列必須恰含 read、write、verify、transfer 各一次，順序不限。
 缺項逐一列為 missing_operation_<名稱>，重複、未知或格式錯誤亦保留 external_pending。
-047 需 device_test 或 production 的實機資料來源（清單與收據必須一致），以及收據的
+047 需 device_test 或 production 的實機資料來源（清單與收據均須明示
+physical device／實機且不含 simulator／emulator；兩者必須一致），以及收據的
 external_evidence: ["mobile_device"]；060 同樣需實機環境與
 external_evidence: ["physical_keyboard", "zoom", "no_audio"]。同一收據可
 同時保存兩列的外證；缺項或模擬成功均保留 external_pending。
