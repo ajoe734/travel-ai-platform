@@ -180,3 +180,17 @@ def test_thread_backfill_and_refusal(upgrade_database):
         assert "0015" in migrate.applied_versions(conn)
         assert before == snapshot()
         assert conn.execute("SELECT * FROM thread_case ORDER BY tenant_id").fetchall() == expected
+
+
+def test_unlinked_legacy_cases_remain_separate(upgrade_database):
+    migrations = migrate.discover_migrations()
+    with psycopg.connect(upgrade_database, autocommit=True) as conn:
+        migrate.upgrade(conn, migrations, "0014")
+        _seed_legacy_records(conn, upgrade_database)
+        assert conn.execute("DELETE FROM case_conversation").rowcount == 2
+        before = _snapshot(conn)
+        assert migrate.upgrade(conn, migrations, "0015") == ["0015"]
+        assert _snapshot(conn) == before
+        assert conn.execute("""SELECT count(DISTINCT thread_id),count(DISTINCT case_id)
+                               FROM thread_case""").fetchone() == (2, 2)
+        assert conn.execute("SELECT count(*) FROM channel_session").fetchone() == (0,)
