@@ -302,6 +302,33 @@
 | `tests/db/full_v1_source_context/test_ragflow_isolation.py`（PG16） | 未於本機執行 | 本機無 PostgreSQL / `psycopg` / `pytest`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
 | Docker Compose 實際啟動、容器健康檢查、RAGFlow 實體服務、Syft/Trivy 掃描、TCO 與部署 | 未於本機執行 | VM 禁啟 Docker Compose 與常駐服務；交允許環境與 `VOICE-E2E-TRAVEL-01` 驗收 |
 
+## Codex 獨審 `80a2c534f079b9bda8f646e35de01eb0149eff8a` 退修逐項重現、修正與回歸表（§0.7）
+
+前輪 `3bca70e5` 官方 `docs[].ingestion_status` 辨識與 `engine_pin` 官方欄位已確認修復，`dataset_isolation`／`holdout_runner` 本輪無新增阻擋；本輪針對 `80a2c534` P1 `[retrieval_contract]`（連續 `reconcile_document_index` 先得 `FAILED` 再得 `STOPPING`／未知狀態／`UNSTART` 或查核不確定時，保留舊 `parse_state='FAILED'` 導致後續 `sync_source_document(trigger_parse=True)` 直接送 `POST /chunks` 無 `GET`）修復並強化 `install.sql:379` `parse_attempt >= 1` 防護與 `RECONCILE_PARSE` `reconcile_version` 併發圍欄（未改動 `install.sql` 與任何 `write_scopes` 外檔案）：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`80a2c534`） → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| P1 `[retrieval_contract]` 連續查核得 `STOPPING`／未知值（`MYSTERY`／`FUTURE_STATUS`）／`UNSTART`／`504` 時仍沿用舊 `FAILED`，直接再送 `POST /chunks`（無 `GET`），且併發 `RECONCILE_PARSE` 缺少 `reconcile_version` 圍欄 | `services/source_context/ragflow_sync.py`（`SyncDispatchPlan.expected_reconcile_version`；`prepare_source_document_sync` 讀取 `reconcile_version` 並於 `RECONCILE_PARSE` TX1 `FOR UPDATE` 遞增 token；`commit_source_document_sync_result` 於 `RECONCILE_PARSE` 分支鎖列核對 `reconcile_version >= 1` 且與當前資料列相等，保留 `TRIGGER_PARSE` 不擋同次 `D2` 收斂；`commit_document_index_reconcile_result` 對 `STOPPING`、`UNKNOWN`、`UNSTART`（既有非 `NOT_REQUESTED`/`SCHEDULED`）及 `parse_state != 'NOT_REQUESTED'` 之查核不確定一律將 `parse_state` 轉 `'UNKNOWN'` 並原子保證 `parse_attempt = max(cur_parse_attempt, 1)` 以滿足 `install.sql:379` CHECK，稽核與回傳使用 `final_parse_attempt`）、`specs/full_v1/source_context/ragflow.md`、`tests/full_v1/source_context/test_ragflow_sync_unit.py`（`FakeDb` 補齊 `reconcile_version` 與 `install.sql:377-379` CHECK；更新 `idx_cases` 之 `STOPPING`/`FUTURE_STATUS` 為 `UNKNOWN`；新增 `test_80a2c534_p1_consecutive_reconcile_uncertain_blocks_stale_failed_retry_and_fences_concurrency`）、`tests/db/full_v1_source_context/test_ragflow_isolation.py`（新增 `test_consecutive_reconcile_uncertain_blocks_stale_failed_and_enforces_check_379`） | 舊版 `80a2c534` probe（Python 3.12.3 `-B`，exit 0）：`OLD_80a2c534 STOPPING ('FAILED','FAILED') ('LAGGING','FAILED') ('SUCCEEDED','SCHEDULED',2) [('POST','chunks')]`、`MYSTERY ('FAILED','FAILED') ('LAGGING','FAILED') ('SUCCEEDED','SCHEDULED',2) [('POST','chunks')]`、`UNSTART ('FAILED','FAILED') ('PENDING','FAILED') ('SUCCEEDED','SCHEDULED',2) [('POST','chunks')]`；對照 `RUNNING` `[]`、`COMPLETED` `[]`、`STOPPED` `[('POST','chunks')]`、`FAILED` `[('POST','chunks')]` → 修正版 probe（exit 0）：`FIXED STOPPING ('FAILED','FAILED') ('LAGGING','UNKNOWN',1) ('UNKNOWN','UNKNOWN',1) [('GET','documents')]`、`MYSTERY ('FAILED','FAILED') ('LAGGING','UNKNOWN',1) ('UNKNOWN','UNKNOWN',1) [('GET','documents')]`、`UNSTART ('FAILED','FAILED') ('PENDING','UNKNOWN',1) ('UNKNOWN','UNKNOWN',1) [('GET','documents')]`；對照 `RUNNING` `('PENDING','SCHEDULED',1) []`、`COMPLETED` `('INDEXED','DONE',1) []`、`STOPPED` `('LAGGING','FAILED',1) [('POST','chunks')]`（`parse_attempt=2`）、`FAILED` `('FAILED','FAILED',1) [('POST','chunks')]`（`parse_attempt=2`）；另補 `504` 清舊 `FAILED`、轉 `STOPPED` 後單次重試 `POST /chunks`、`COMPLETED` 停用僅 `PATCH`、`parse_attempt=0` 原子升至 `1` 符合 `install.sql:379`、`NOT_REQUESTED` 遇 `UNSTART`/`504` 維持 `NOT_REQUESTED`、同次併發 `reconcile_document_index` 與 `RECONCILE_PARSE` 舊 `FAILED` 皆回 `STALE_RESULT_IGNORED` 保留 `UNKNOWN` | Python 3.12.3；probe exit 0；`test_ragflow_sync_unit.py` 21/21 OK、完整 `test_ragflow_*.py` 69/69 OK（exit 0）；`test_inventory.py` 11/11 OK（exit 0）；`py_compile`／AST stale-scope audit（`AST_AUDIT_TESTS=14 STALE_SCOPE_HITS=0`）／`sh -n`／`validate_repository.py`／`check_secret_hygiene.py`／`full_v1_inventory.py`／`eng09_preflight.py`／`git diff --check` 皆 exit 0 | 本機無 PostgreSQL / `psycopg` / `pytest` 且 VM 禁啟 Docker Compose；PG16 `tests/db/full_v1_source_context/test_ragflow_isolation.py`（含新 `test_consecutive_reconcile_uncertain_blocks_stale_failed_and_enforces_check_379` 驗證 `install.sql:379` CHECK 與雙連線 `RECONCILE_PARSE` 圍欄）交由新候選 SHA 之 PR #314 hosted CI `db-repository-tests` 執行；真實 RAGFlow `v1.1.0` 服務、Compose、Syft/Trivy 掃描與 TCO 交允許環境／`VOICE-E2E-TRAVEL-01` |
+
+## 本機驗證總表（`80a2c534` 退修修正版，Python 3.12.3）
+
+| 命令 | 退出碼 | 結果摘要 |
+| --- | --- | --- |
+| `PYTHONPATH=tests/full_v1/source_context python3 -B -c "..."`（連續對帳 probe） | `0` | `STOPPING`/`MYSTERY`/`UNSTART` 清舊 `FAILED` 為 `UNKNOWN` 且下次 `sync` 僅送 `[('GET','documents')]`；`FAILED`/`STOPPED` 重試 `[('POST','chunks')]`；`RUNNING`/`COMPLETED` 為 `[]` |
+| `python3 -B -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_*.py' -v` | `0` | 69 passed（17 `test_ragflow_holdout.py` + 15 `test_ragflow_pin_and_ingestion.py` + 16 `test_ragflow_retrieval.py` + 21 `test_ragflow_sync_unit.py`） |
+| `python3 -B -m unittest discover -s tests/full_v1/inventory -p 'test_inventory.py' -v` | `0` | 11 passed |
+| `python3 -m py_compile connectors/ragflow/__init__.py connectors/ragflow/pin.py connectors/ragflow/ingestion.py connectors/ragflow/retrieval.py services/source_context/ragflow_sync.py tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py tests/full_v1/source_context/test_ragflow_sync_unit.py tests/db/full_v1_source_context/test_ragflow_isolation.py` | `0` | `py_compile OK` |
+| `python3 -B -c "..."`（per-session AST stale scope audit） | `0` | `AST_AUDIT_TESTS=14 STALE_SCOPE_HITS=0` |
+| `sh -n deploy/ragflow/kvrocks-entrypoint.sh` | `0` | `sh -n OK` |
+| `python3 scripts/validate_repository.py` | `0` | `Repository checks: passed`（12 original files, 1114 local doc links, 5 JS scripts） |
+| `python3 scripts/check_secret_hygiene.py` | `0` | `secret hygiene passed` |
+| `python3 scripts/full_v1_inventory.py` | `0` | 無未登錄外部 Python import |
+| `python3 scripts/eng09_preflight.py --env-file .env.example --example` | `0` | `ENG-09 preflight passed (configuration values intentionally redacted)` |
+| `git diff --check origin/dev...HEAD && git diff --check` | `0` | 無空白／格式錯誤 |
+| `tests/full_v1/source_context/test_resolution.py`、`test_source_cases.py` | 未於本機執行 | 本機缺 `pytest`（非本輪改動範圍） |
+| `tests/db/full_v1_source_context/test_ragflow_isolation.py`（PG16） | 未於本機執行 | 本機無 PostgreSQL / `psycopg` / `pytest`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
+| Docker Compose 實際啟動、容器健康檢查、RAGFlow 實體服務、Syft/Trivy 掃描、TCO 與部署 | 未於本機執行 | VM 禁啟 Docker Compose 與常駐服務；交允許環境與 `VOICE-E2E-TRAVEL-01` 驗收 |
+
 ## 交給 `VOICE-E2E-TRAVEL-01` 的環境缺件
 
 1. 隔離 GCP 專案與私有 VPC（Zero public IP）上的 RAGFlow `v1.1.0`（`@sha256:98de5858...`）與 OpenSearch `3.9.0`／Cloud SQL MySQL 8.0／GCS／Kvrocks／NATS 實例。
