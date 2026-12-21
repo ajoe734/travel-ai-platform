@@ -1,0 +1,142 @@
+"""Thread.LeaseEvent 本人原始接管／交還操作的唯讀核對入口。
+
+共用問題 thread-lease-operation-evidence；FV1-INTERACTION-DESIGN 保留原交付與
+外部驗收，本模組只做可獨立驗證的唯讀查核，交回 FV1-INTERACTION-TIMELINE 由
+時間軸與 application 唯一寫入者接入。
+
+只在既有 app_role tenant transaction 內，依呼叫端已知的原始操作鍵
+（``event_id``）、Thread、CLAIM／RETURN 動作、原 ``attempt`` 與預期
+``expected_epoch``，逐筆重讀持久化的 ``Thread.LeaseEvent`` outbox 事件及其
+前後兩筆 ``reply_lease`` 歷史列，核對一致後才回報已驗證的轉移結果。
+``actor`` 一律取自本次連線 session 已授權的 ``app.actor_id``（與
+``services.conversations.ownership.apply_thread_event`` 的 RETURN 分支及
+``services.application.threads.ThreadRuntime.workbench`` 產生 CLAIM／RETURN
+事件時使用的 actor 相同來源），不接受呼叫端另外指定，查核才不會淪為代查
+他人操作的管道。任何缺漏、重複、歸屬不符或與呼叫端參數矛盾，一律回傳
+``verified=False``、其餘欄位皆為 ``None`` 的未驗證證據；本模組不嘗試修復或
+臆測缺漏欄位，不鎖 Thread，也不寫入或觸發任何操作或外部副作用，連續以
+相同參數查核只會得到相同結果。
+
+``reply_lease`` 是 append-only 的不可變歷史（每個 ``owner_epoch`` 各一
+列），``outbox_event`` 與 ``reply_lease`` 之間沒有正式外鍵保證，只能靠業務
+欄位（``aggregate_id``、``payload->>'event_id'``、``payload->>'owner_epoch'``)
+自行核對；本模組不信任單純的 join 結果，比照
+``services.conversations.transfer_evidence`` 的既有慣例。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import psycopg
+from psycopg.pq import TransactionStatus
+
+from services.delivery.receipt_replay import _uuid
+
+_CLAIM_WAITING_STATES = ("HUMAN_REQUESTED", "HUMAN_QUEUED")
+
+
+def _require_tenant_actor(conn: Any, tenant_id: str) -> str:
+    """只允許 app_role 已釘選的 tenant transaction 進行讀取，回傳 session 授權的 actor_id。"""
+    if conn.info.transaction_status != TransactionStatus.INTRANS:
+        raise ValueError("caller tenant transaction required")
+    row = conn.execute(
+        """SELECT current_setting('app.tenant_id', true), current_setting('app.actor_id', true)
+           WHERE current_user = 'app_role'"""
+    ).fetchone()
+    current, actor_id = row if row else (None, None)
+    if current != tenant_id or _uuid(tenant_id) != tenant_id or _uuid(actor_id) != actor_id:
+        raise ValueError("tenant or actor mismatch")
+    return actor_id
+
+
+def _ref(tenant_id: str, value: str | None) -> dict | None:
+    return None if value is None else {"tenant_id": tenant_id, "id": value}
+
+
+@dataclass(frozen=True)
+class LeaseOperationEvidence:
+    """單一 CLAIM／RETURN 操作的唯讀核對結果。``verified=False`` 時其餘欄位皆為 ``None``。"""
+
+    tenant_id: str
+    thread_id: str
+    event_id: str
+    verified: bool
+    kind: str | None = None
+    actor: dict | None = None
+    attempt: dict | None = None
+    expected_epoch: int | None = None
+    resulting_epoch: int | None = None
+    state: str | None = None
+
+
+def _unverified(tenant_id: str, thread_id: str, event_id: str) -> LeaseOperationEvidence:
+    return LeaseOperationEvidence(tenant_id, thread_id, event_id, False)
+
+
+def read_lease_operation_evidence(
+    conn: psycopg.Connection, *, tenant_id: str, thread_id: str, event_id: str,
+    kind: str, attempt: dict, expected_epoch: int,
+) -> LeaseOperationEvidence:
+    """核對本人（session 的 ``app.actor_id``）聲稱完成的 CLAIM／RETURN 是否確實持久化。
+
+    ``event_id``、``attempt`` 與 ``expected_epoch`` 必須是發起該次操作時使用的
+    原始值，呼叫端自行保留；本函式不接受以「目前狀態看起來像誰」反推成功，
+    也不會因為另一位 actor 之後取得相同狀態值就誤判為本人成功。
+    """
+    if kind not in ("CLAIM", "RETURN"):
+        raise ValueError("kind must be CLAIM or RETURN")
+    if not isinstance(thread_id, str) or _uuid(thread_id) != thread_id:
+        raise ValueError("thread_id must be a lowercase UUID string")
+    if not isinstance(event_id, str) or not event_id.strip():
+        raise ValueError("event_id required")
+    if type(expected_epoch) is not int or expected_epoch < 1:
+        raise ValueError("expected_epoch must be a positive int")
+
+    actor_id = _require_tenant_actor(conn, tenant_id)
+    if (not isinstance(attempt, dict) or set(attempt) != {"tenant_id", "id"}
+            or attempt["tenant_id"] != tenant_id or _uuid(attempt["id"]) != attempt["id"]):
+        raise ValueError("attempt must be a tenant-scoped ref")
+    rejected = _unverified(tenant_id, thread_id, event_id)
+
+    rows = conn.execute(
+        """SELECT e.payload,
+                  after.owner_epoch, after.state, after.owner_id::text, after.handoff_attempt::text,
+                  after.accepted_evidence::text, after.connected_evidence::text,
+                  before.owner_epoch, before.state, before.owner_id::text
+           FROM outbox_event e
+           LEFT JOIN reply_lease after
+                ON after.tenant_id = e.tenant_id AND after.thread_id = e.aggregate_id
+               AND after.owner_epoch = (e.payload ->> 'owner_epoch')::bigint
+           LEFT JOIN reply_lease before
+                ON before.tenant_id = after.tenant_id AND before.thread_id = after.thread_id
+               AND before.owner_epoch = after.owner_epoch - 1
+           WHERE e.tenant_id = %s AND e.aggregate_type = 'Thread' AND e.aggregate_id = %s
+             AND e.event_type = 'Thread.LeaseEvent' AND e.payload ->> 'event_id' = %s
+           LIMIT 2""",
+        (tenant_id, thread_id, event_id),
+    ).fetchall()
+    if len(rows) != 1:
+        return rejected
+    (payload, after_epoch, after_state, after_owner, after_attempt, accepted, connected,
+     before_epoch, before_state, before_owner) = rows[0]
+    actor = _ref(tenant_id, actor_id)
+    if (not isinstance(payload, dict) or payload.get("event_id") != event_id
+            or payload.get("kind") != kind or payload.get("actor") != actor
+            or payload.get("attempt") != attempt or payload.get("owner_epoch") != expected_epoch + 1
+            or after_epoch != expected_epoch + 1 or before_epoch != expected_epoch
+            or after_attempt != attempt["id"]):
+        return rejected
+    if kind == "CLAIM":
+        if (before_state not in _CLAIM_WAITING_STATES or after_state != "HUMAN_ACTIVE"
+                or after_owner != actor_id or before_owner == actor_id
+                or not accepted or not connected):
+            return rejected
+    else:
+        if (before_state != "HUMAN_ACTIVE" or before_owner != actor_id
+                or after_state != "AI_RESUME_PENDING" or after_owner != actor_id):
+            return rejected
+    return LeaseOperationEvidence(
+        tenant_id, thread_id, event_id, True, kind=kind, actor=actor,
+        attempt=attempt, expected_epoch=expected_epoch, resulting_epoch=after_epoch, state=after_state,
+    )
