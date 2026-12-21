@@ -604,6 +604,85 @@ class TestRagflowHoldout(unittest.TestCase):
             [ann["cases"][0]["query_id"]],
         )
 
+        # A retrieval object without hits is not a zero-hit result; explicit [] is.
+        missing_hits = copy.deepcopy(obs)
+        missing_hits["observations"][0]["retrieval"].pop("hits")
+        with self.assertRaisesRegex(rh.HoldoutValidationError, "hits is required"):
+            rh.evaluate_holdout(ann, missing_hits)
+        explicit_zero_hits = copy.deepcopy(obs)
+        explicit_zero_hits["observations"][0]["retrieval"]["hits"] = []
+        zero_report = rh.evaluate_holdout(ann, explicit_zero_hits)
+        self.assertIn(zero_report["gate"]["status"], ("pass", "fail", "incomplete"))
+
+    def test_explicit_ranks_control_cutoffs_and_mrr(self) -> None:
+        relevant = _make_ref("ranked")
+        distractor = _make_ref("distractor")
+        ann, obs = _single_query_fixture(
+            [{"ref": relevant, "relevance": 1, "required_for_answer": True}],
+            [{"ref": relevant, "rank": 10}, {"ref": distractor, "rank": 11}],
+            {"abstained": False, "conflict_detected": False, "citations": [relevant]},
+        )
+        report = rh.evaluate_holdout(ann, obs, ks=(1, 10, 11))["retrieval_metrics"]
+        self.assertEqual(report["recall_at_k"]["1"]["value"], 0.0)
+        self.assertEqual(report["precision_at_k"]["1"]["value"], 0.0)
+        self.assertEqual(report["ndcg_at_k"]["1"]["value"], 0.0)
+        self.assertEqual(report["mrr"]["value"], 0.1)
+        self.assertEqual(report["recall_at_k"]["10"]["value"], 1.0)
+
+        # Gaps must be respected too: rank 3 does not belong to @2.
+        gapped = copy.deepcopy(obs)
+        gapped["observations"][0]["retrieval"]["hits"] = [
+            {"ref": distractor, "rank": 1}, {"ref": relevant, "rank": 3}
+        ]
+        gap_report = rh.evaluate_holdout(ann, gapped, ks=(2, 3))["retrieval_metrics"]
+        self.assertEqual(gap_report["recall_at_k"]["2"]["value"], 0.0)
+        self.assertEqual(gap_report["recall_at_k"]["3"]["value"], 1.0)
+        self.assertAlmostEqual(gap_report["mrr"]["value"], 1.0 / 3.0)
+
+    def test_conflict_requires_both_citation_fields_to_be_clean(self) -> None:
+        annotations, observations = rh.build_synthetic_holdout()
+        qid = "q08-cross-channel-zh-conflict"
+        index = next(i for i, item in enumerate(observations["observations"]) if item["query_id"] == qid)
+        base = rh.evaluate_holdout(annotations, observations)
+        self.assertEqual(base["answer_metrics"]["conflict_detection"]["value"], 1.0)
+
+        duplicate_citations = copy.deepcopy(observations)
+        answer = duplicate_citations["observations"][index]["answer"]
+        answer["citations"].append(copy.deepcopy(answer["citations"][0]))
+        report = rh.evaluate_holdout(annotations, duplicate_citations)
+        self.assertEqual(report["answer_metrics"]["conflict_detection"]["value"], 0.0)
+
+        cross_tenant_conflicts = copy.deepcopy(observations)
+        answer = cross_tenant_conflicts["observations"][index]["answer"]
+        answer["conflict_citations"][0]["tenant_id"] = rh.uid("other-tenant")
+        report = rh.evaluate_holdout(annotations, cross_tenant_conflicts)
+        self.assertEqual(report["answer_metrics"]["conflict_detection"]["value"], 0.0)
+
+        ungrounded_citations = copy.deepcopy(observations)
+        ungrounded_citations["observations"][index]["answer"]["citations"] = [_make_ref("not-retrieved")]
+        report = rh.evaluate_holdout(annotations, ungrounded_citations)
+        self.assertEqual(report["answer_metrics"]["conflict_detection"]["value"], 0.0)
+
+    def test_cli_rejects_nonfinite_derived_cost_with_strict_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            ann, obs = rh.build_synthetic_holdout()
+            obs["telemetry"]["cost"]["query_count"] = 1
+            obs["telemetry"]["cost"]["infra_cost_usd"] = 1e308
+            ann_path = out_dir / "annotations.json"
+            obs_path = out_dir / "observations.json"
+            ann_path.write_text(json.dumps(ann), encoding="utf-8")
+            obs_path.write_text(json.dumps(obs), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(CLI_SCRIPT), "evaluate", "--annotations", str(ann_path), "--observations", str(obs_path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
+            self.assertNotIn("Infinity", proc.stdout)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["gate"]["status"], "invalid")
+            self.assertIn("derived values must be finite", payload["errors"][0])
+
     def test_cli_evaluate_telemetry_availability_and_missing_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)

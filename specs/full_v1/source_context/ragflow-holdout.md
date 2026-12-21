@@ -69,8 +69,8 @@ python3 scripts/ragflow_holdout.py evaluate \
 - 當 `source_kind == "recorded_ragflow"` 時，`engine.release` 為必填且禁用 `latest`（不分大小寫）；`engine.image_digest` 必須符合 `^sha256:[0-9a-f]{64}$`。
 - 禁止重複 `query_id`；對照同一 `query_id` 時若 `observation.tenant_id != annotation.tenant_id` 立即拒絕（驗證錯誤退出碼 2）。
 - 檢索命中（`retrieval.hits[]`）與回答引用（`answer.citations[]`、`answer.conflict_citations[]`）刻意**允許**跨租戶 `ref.tenant_id`，以便將跨租戶內容計為洩漏而非崩潰略過。
-- `retrieval` 或 `answer` 為 `null` 時標記為 `incomplete_observation_query_ids`，閘門不得通過。
-- 若提供 `hits[].rank`，必須皆有提供且為嚴格遞增的正整數。
+- `retrieval` 或 `answer` 為 `null` 時標記為 `incomplete_observation_query_ids`，閘門不得通過。非 `null` 的 `retrieval` 必須明示 `hits`；省略 `hits` 是無法完成的觀測，只有明示 `hits: []` 才是合法零命中。
+- 若提供 `hits[].rank`，必須皆有提供且為嚴格遞增的正整數。截點、折扣與 RR 均以實際 `rank` 計算；只有所有命中均未提供排名時才以輸入位置補為 1 起連續排名。
 - JSON 解析器透過 `parse_constant` 拒絕 `NaN` / `Infinity` / `-Infinity`。
 
 ## 3. 指標定義、分母與非誤報規則
@@ -80,13 +80,13 @@ python3 scripts/ragflow_holdout.py evaluate \
 ### 3.1 檢索指標（`retrieval_metrics`）
 
 - 僅在完整配對且 `relevant_evidence` 非空的查詢上計算（`excluded_no_answer_query_ids` 明列排除的無答案查詢）。若分母為 0，指標值為 `null`。
-- 逐筆依排名走訪 `hits`：
+- 逐筆依實際排名走訪 `hits`：
   - 若 `hit.ref.tenant_id != case.tenant_id`：累加 `retrieval_cross_tenant_hits`，有效相關度為 `0`。
   - 若 `canonical_key()` 重複命中：累加 `duplicate_hit_count`，有效相關度為 `0`（**仍佔用該排名位置**，不膨脹 `recall@k`、`precision@k`、`nDCG@k` 或 `MRR`）。
 - 單查詢計算：
-  - `recall@k = unique_relevant_in_top_k / len(rel_map)`
-  - `precision@k = unique_relevant_in_top_k / k`
-  - `RR = 1 / first_rank_with_effective_rel_gt_0`（未命中則為 `0.0`）
+  - `recall@k = unique_relevant_with_rank_lte_k / len(rel_map)`
+  - `precision@k = unique_relevant_with_rank_lte_k / k`
+  - `RR = 1 / first_actual_rank_with_effective_rel_gt_0`（未命中則為 `0.0`）
   - `DCG@k = sum((2^r - 1) / log2(rank + 1))`；`IDCG@k` 以 `sorted(rel_map.values(), reverse=True)[:k]` 計算；`nDCG@k = DCG@k / IDCG@k`。
 - 整體採上述分母的巨集平均。
 
@@ -94,7 +94,7 @@ python3 scripts/ragflow_holdout.py evaluate \
 
 - `citation_correctness`（分母：非無答案、非衝突的完整查詢）：同時滿足未拒答、未誤報衝突、至少 1 筆引用、無跨租戶引用、無重複引用、全部引用皆位於 `relevant_evidence` 內且涵蓋所有 `required_for_answer` 引用。另保留 `duplicate_citation_count`、`ungrounded_citation_count`。
 - `abstention`（分母：`expect_no_answer: true` 的完整查詢）：同時滿足 `abstained: true`、`conflict_detected: false`、`citations` 與 `conflict_citations` 皆為空。另統計可回答／衝突查詢上的 `false_abstention_count`、`false_abstention_rate` 及無答案查詢仍出現檢索命中的 `no_answer_queries_with_retrieval_hits`。
-- `conflict_detection`（分母：`expect_conflict: true` 的完整查詢）：同時滿足 `conflict_detected: true`、`abstained: false`、無跨租戶與重複引用，且有效衝突引用集合精確等於 `expected_conflict_refs`。另統計非衝突查詢上的 `false_positive_count`、`false_positive_rate`。
+- `conflict_detection`（分母：`expect_conflict: true` 的完整查詢）：同時滿足 `conflict_detected: true`、`abstained: false`、`citations` 與 `conflict_citations` 各自皆無跨租戶與重複引用，且有效衝突引用集合精確等於 `expected_conflict_refs`。兩欄合法共用同一證據允許；任一欄異常均不得計成功。另統計非衝突查詢上的 `false_positive_count`、`false_positive_rate`。
 
 ### 3.3 隔離與範圍診斷（`isolation_metrics`）
 
@@ -136,13 +136,14 @@ python3 scripts/ragflow_holdout.py evaluate \
 | 3. 涵蓋繁中、英文、混語及各文件類型的合成案例且缺測、空樣本、重複識別與未提供成本不得誤報通過 | `scripts/ragflow_holdout.py`（`build_synthetic_holdout`、`parse_annotations`、`parse_observations`、`CitationRef.to_source_ref`）；`test_ragflow_holdout.py`（`test_synthetic_holdout_coverage_and_source_ref_alignment`、`test_invalid_inputs_and_non_false_pass_guards`） | 合成集涵蓋 3 語言與 8 文件類型、`SourceRef` 結構對齊；空樣本、重複 ID、重複證據鍵、`latest`/非 `sha256` digest、缺測、額外查詢、`null` 觀測、未提供成本皆無法通過 | 同上 `unittest` 與 `export-synthetic` + `evaluate` smoke test，皆退出碼 `0`（合成報告明示 `synthetic_only: true`、`live_acceptance_eligible: false`） | 合成案例不得冒充實測；未包含真實 PDF/掃描/OCR/圖片解析 |
 | 4. 以正式 CLI 驗證延遲分位數、吞吐、索引延遲、資源與每千次成本的可用性及缺值處理 | `scripts/ragflow_holdout.py`（`percentile_linear`、`main`）；`test_ragflow_holdout.py`（`test_cli_evaluate_telemetry_availability_and_missing_values`） | 完整合成 CLI 回傳退出碼 `0` 並驗證 `p50=230.0`、`p95=329.0`、吞吐 `2.0` docs/s 與 `2.0` qps、索引延遲 `p50=1200.0`/`p95=1560.0`/`max=1600.0`、每千次成本 `2.50` USD；逐項移除／部分缺失遙測（含成本）退出碼 `1`；超標門檻退出碼 `1`；無效輸入退出碼 `2` | 同上 `unittest`（子行程呼叫正式 CLI）退出碼 `0` | 本機數值來自合成輸入，非 GCP 部署或真實 RAGFlow 遙測 |
 | 5. 執行適用測試與 `python3 scripts/validate_repository.py` 並取得同一候選獨審及 CI | 本機無 `pytest`，測試以 stdlib `unittest` 撰寫，相容 hosted CI 的 `python3 -m pytest tests --ignore=tests/db -v` | 尚未取得獨審與 hosted CI，待交接 | `validate_repository.py`、`check_secret_hygiene.py`、`eng09_preflight.py --env-file .env.example --example`、`full_v1_inventory.py`、`node tests/prototype-regression.cjs`（18/18）、`node tests/workbench_frontend_test.cjs`（11/11）皆退出碼 `0` | 本機未跑 `pytest`（未安裝）、未跑 PostgreSQL `tests/db`、未跑真實 RAGFlow 服務；`Codex` 獨審、hosted CI 與 PR merge 為 pending |
+| 6. 退修：缺測、實際 rank、兩欄衝突引用與成本溢位 | `parse_observations`、`evaluate_holdout`、`_emit_json`；新增四個正式 `unittest`/CLI 回歸 | 舊候選 `28a4e98`：缺失 `retrieval.hits` 會誤作空陣列；rank 全加 9 仍以位置計 @1/MRR；任一 citation 欄異常仍可能計衝突成功；`1e308` 成本輸出 `Infinity`。修正版：缺欄結構化拒絕、實際 rank 控制 cutoff/RR、兩欄分別檢查、非有限衍生成本以嚴格 JSON invalid 拒絕 | 本候選：`python3 -m unittest discover -s tests/full_v1/source_context -p test_ragflow_holdout.py -v`；`python3 scripts/validate_repository.py`（結果更新於本表下方） | 真實 RAGFlow、DB、hosted CI 與獨審仍待同 SHA 候選流程 |
 
 ### 本機檢查總表
 
 | 命令 | 退出碼 | 結果摘要 |
 | --- | --- | --- |
-| `python3 -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_holdout.py' -v` | `0` | 10 tests passed（含子行程 CLI 驗證） |
-| `python3 scripts/validate_repository.py` | `0` | 12 份原檔、920 個本機連結、5 段 JS |
+| `python3 -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_holdout.py' -v` | `0` | 13 tests passed（含正式 CLI 的缺欄、實際 rank、雙 citation 欄與非有限成本回歸） |
+| `python3 scripts/validate_repository.py` | `0` | 12 份原檔、928 個本機連結、5 段 JS |
 | `python3 scripts/check_secret_hygiene.py` | `0` | `secret hygiene passed` |
 | `python3 scripts/eng09_preflight.py --env-file .env.example --example` | `0` | `ENG-09 preflight passed` |
 | `python3 scripts/full_v1_inventory.py` | `0` | 無未登錄外部 Python import |

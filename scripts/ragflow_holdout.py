@@ -737,7 +737,11 @@ def parse_observations(data: Any) -> ObservationDataset:
         retrieval: RetrievalObservation | None = None
         if obj.get("retrieval") is not None:
             robj = _require_mapping(obj["retrieval"], f"{pfx}.retrieval")
-            raw_hits = _require_list(robj.get("hits", []), f"{pfx}.retrieval.hits")
+            # An omitted hit list is an incomplete recording, not a successful
+            # zero-hit query.  An explicit [] remains the valid zero-hit form.
+            if "hits" not in robj:
+                raise HoldoutValidationError(f"{pfx}.retrieval.hits is required")
+            raw_hits = _require_list(robj["hits"], f"{pfx}.retrieval.hits")
             latency_ms = (
                 _require_finite_number(
                     robj["latency_ms"], f"{pfx}.retrieval.latency_ms", minimum=0.0
@@ -1048,34 +1052,35 @@ def evaluate_holdout(
         else:
             retrieval_evaluable_ids.append(qid)
             seen_keys: set[tuple[str, str, int, str, str, str]] = set()
-            effective_rels: list[int] = []
+            effective_hits: list[tuple[int, int]] = []
             for hit in retrieval.hits:
                 key = hit.ref.canonical_key()
                 if hit.ref.tenant_id != case.tenant_id:
-                    effective_rels.append(0)
+                    relevance = 0
                 elif key in seen_keys:
                     duplicate_hit_count += 1
-                    effective_rels.append(0)
+                    relevance = 0
                 else:
                     seen_keys.add(key)
-                    effective_rels.append(rel_map.get(key, 0))
+                    relevance = rel_map.get(key, 0)
+                effective_hits.append((hit.rank, relevance))
 
             first_rank = next(
-                (rank for rank, r in enumerate(effective_rels, start=1) if r > 0), None
+                (rank for rank, relevance in effective_hits if relevance > 0), None
             )
             mrr_sum += (1.0 / first_rank) if first_rank is not None else 0.0
 
             total_relevant = len(rel_map)
             sorted_ideal = sorted(rel_map.values(), reverse=True)
             for k in norm_ks:
-                hits_at_k = effective_rels[:k]
-                unique_rel_in_k = sum(1 for r in hits_at_k if r > 0)
+                hits_at_k = [(rank, relevance) for rank, relevance in effective_hits if rank <= k]
+                unique_rel_in_k = sum(1 for _, relevance in hits_at_k if relevance > 0)
                 recall_sums[k] += unique_rel_in_k / total_relevant
                 precision_sums[k] += unique_rel_in_k / k
                 dcg = sum(
-                    ((2 ** r) - 1) / math.log2(rank + 1)
-                    for rank, r in enumerate(hits_at_k, start=1)
-                    if r > 0
+                    ((2 ** relevance) - 1) / math.log2(rank + 1)
+                    for rank, relevance in hits_at_k
+                    if relevance > 0
                 )
                 ideal_at_k = sorted_ideal[:k]
                 idcg = sum(
@@ -1084,15 +1089,32 @@ def evaluate_holdout(
                 )
                 ndcg_sums[k] += (dcg / idcg) if idcg > 0.0 else 0.0
 
-        # Answer citation metrics: count ungrounded & duplicate citations.
-        seen_answer_keys: set[tuple[str, str, int, str, str, str]] = set()
-        for cref in answer.citations:
-            ckey = cref.canonical_key()
-            if ckey in seen_answer_keys:
-                duplicate_citation_count += 1
-            seen_answer_keys.add(ckey)
-            if ckey not in retrieved_keys:
-                ungrounded_citation_count += 1
+        # The two citation fields are independently meaningful.  Shared evidence
+        # across fields is valid, but a duplicate, ungrounded, or cross-tenant
+        # citation in either field invalidates a conflict success.
+        def citation_field_quality(refs: Sequence[CitationRef]) -> tuple[bool, bool, bool]:
+            nonlocal duplicate_citation_count, ungrounded_citation_count
+            keys = [ref.canonical_key() for ref in refs]
+            has_duplicates = len(keys) != len(set(keys))
+            if has_duplicates:
+                duplicate_citation_count += len(keys) - len(set(keys))
+            has_ungrounded = any(key not in retrieved_keys for key in keys)
+            if has_ungrounded:
+                ungrounded_citation_count += sum(key not in retrieved_keys for key in keys)
+            return (
+                has_duplicates,
+                any(ref.tenant_id != case.tenant_id for ref in refs),
+                has_ungrounded,
+            )
+
+        citations_duplicates, citations_cross_tenant, citations_ungrounded = citation_field_quality(
+            answer.citations
+        )
+        (
+            conflict_citations_duplicates,
+            conflict_citations_cross_tenant,
+            conflict_citations_ungrounded,
+        ) = citation_field_quality(answer.conflict_citations)
 
         if case.expect_no_answer:
             abstention_denom += 1
@@ -1114,23 +1136,16 @@ def evaluate_holdout(
             effective_conflict = (
                 answer.conflict_citations if answer.conflict_citations else answer.citations
             )
-            if answer.conflict_citations:
-                seen_cc_keys: set[tuple[str, str, int, str, str, str]] = set()
-                for cref in answer.conflict_citations:
-                    ckey = cref.canonical_key()
-                    if ckey in seen_cc_keys:
-                        duplicate_citation_count += 1
-                    seen_cc_keys.add(ckey)
-                    if ckey not in retrieved_keys:
-                        ungrounded_citation_count += 1
             conflict_keys_list = [cref.canonical_key() for cref in effective_conflict]
-            has_cross_tenant = any(cref.tenant_id != case.tenant_id for cref in effective_conflict)
-            has_duplicates = len(conflict_keys_list) != len(set(conflict_keys_list))
             if (
                 answer.conflict_detected is True
                 and answer.abstained is False
-                and not has_cross_tenant
-                and not has_duplicates
+                and not citations_cross_tenant
+                and not conflict_citations_cross_tenant
+                and not citations_duplicates
+                and not conflict_citations_duplicates
+                and not citations_ungrounded
+                and not conflict_citations_ungrounded
                 and set(conflict_keys_list) == expected_conflict_keys
             ):
                 conflict_pass += 1
@@ -1144,14 +1159,12 @@ def evaluate_holdout(
                 conflict_false_positive_count += 1
             cited_keys_list = [cref.canonical_key() for cref in answer.citations]
             cited_keys_set = set(cited_keys_list)
-            has_cross_tenant = any(cref.tenant_id != case.tenant_id for cref in answer.citations)
-            has_duplicates = len(cited_keys_list) != len(cited_keys_set)
             if (
                 answer.abstained is False
                 and answer.conflict_detected is False
                 and len(answer.citations) > 0
-                and not has_cross_tenant
-                and not has_duplicates
+                and not citations_cross_tenant
+                and not citations_duplicates
                 and cited_keys_set.issubset(rel_map.keys())
                 and required_keys.issubset(cited_keys_set)
             ):
@@ -1317,6 +1330,8 @@ def evaluate_holdout(
         assert tel.query_count is not None
         total_cost = tel.embedding_cost_usd + tel.rerank_cost_usd + tel.infra_cost_usd
         cost_per_1k = (total_cost / tel.query_count) * 1000.0
+        if not math.isfinite(total_cost) or not math.isfinite(cost_per_1k):
+            raise HoldoutValidationError("telemetry.cost derived values must be finite")
         cost_status = "available"
         cost_available = True
     else:
@@ -1901,7 +1916,7 @@ def _parse_ks_arg(raw: str) -> tuple[int, ...]:
 
 
 def _emit_json(payload: Mapping[str, Any], output_path: Path | None = None) -> None:
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(text + "\n", encoding="utf-8")
