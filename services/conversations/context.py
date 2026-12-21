@@ -58,6 +58,7 @@ def _visible_events(rows, binding, now):
 
 def _accepted_receipts(rows, binding):
     receipts, tasks, keys, consumed = {}, {}, {}, set()
+    proposal_tasks = {}
     for row in rows:
         result = row.result
         if row.read_binding != binding or any(
@@ -68,8 +69,10 @@ def _accepted_receipts(rows, binding):
                           tenant_id=binding["tenant_id"], environment=binding["environment"])
         task, key = result["task"]["id"], result["business_key"]
         receipt = result["receipt"]
+        version = (result["proposal"]["id"], result["proposal_revision"])
         if (tasks.setdefault(task, (key, result["request_hash"])) != (key, result["request_hash"])
                 or keys.setdefault(key, task) != task
+                or proposal_tasks.setdefault(version, task) != task
                 or receipts.setdefault(receipt["id"], row) != row):
             raise ValueError("conflicting operation receipt")
         consumed.add(result["proposal"]["id"])
