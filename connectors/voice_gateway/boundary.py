@@ -124,6 +124,14 @@ _PENDING_TRANSFER_STATES: frozenset[TransferState] = frozenset(
     }
 )
 
+_WRITE_SIDE_EFFECTS: frozenset[ToolSideEffect] = frozenset(
+    {
+        ToolSideEffect.PREPARE,
+        ToolSideEffect.MUTATE,
+        ToolSideEffect.HANDOFF,
+    }
+)
+
 FORBIDDEN_MODEL_ARG_KEYS: frozenset[str] = frozenset(
     {
         "tenant_id",
@@ -282,6 +290,37 @@ def _resolve_optional_nonblank_id(raw: Any, fallback: str, name: str) -> str:
     if not isinstance(resolved, str) or not resolved.strip():
         raise ValueError(f"{name} must be a non-blank string")
     return resolved
+
+
+def _find_executor_result_mismatches(result: Any, req: ToolExecutionRequest) -> list[str]:
+    """Verify first-received executor result identity/correlation against dispatched request."""
+    if not isinstance(result, ToolExecutionResult):
+        return [f"type(expected=ToolExecutionResult,got={type(result).__name__})"]
+    mismatches: list[str] = []
+    if not isinstance(result.outcome, ToolOutcome):
+        mismatches.append(f"outcome(got={result.outcome!r})")
+    if result.tool_name != req.tool_name:
+        mismatches.append(f"tool_name(expected={req.tool_name!r},got={result.tool_name!r})")
+    if result.correlation_ref != req.trusted_context.provider_call_id:
+        mismatches.append(
+            f"correlation_ref(expected={req.trusted_context.provider_call_id!r},got={result.correlation_ref!r})"
+        )
+    if result.business_operation_key != req.trusted_context.business_operation_key:
+        mismatches.append(
+            "business_operation_key("
+            f"expected={req.trusted_context.business_operation_key!r},"
+            f"got={result.business_operation_key!r})"
+        )
+    if (
+        type(result.source_connection_generation) is not int
+        or result.source_connection_generation != req.trusted_context.connection_generation
+    ):
+        mismatches.append(
+            "source_connection_generation("
+            f"expected={req.trusted_context.connection_generation},"
+            f"got={result.source_connection_generation!r})"
+        )
+    return mismatches
 
 
 @dataclass
@@ -1202,7 +1241,8 @@ class VoiceGatewayBoundary(Connector):
             )
             return {"status": "rejected", "dispatched": False, "result": rejected.to_dict()}
 
-        if tool_def.side_effect in (ToolSideEffect.PREPARE, ToolSideEffect.MUTATE):
+        is_write_side_effect = tool_def.side_effect in _WRITE_SIDE_EFFECTS
+        if is_write_side_effect:
             if slot.record.state is SessionState.TRANSFERRING or self._has_pending_transfer(slot):
                 rejected = ToolExecutionResult(
                     tool_name=tool_name,
@@ -1213,7 +1253,7 @@ class VoiceGatewayBoundary(Connector):
                     reconciliation_token=None,
                     data={},
                     error_code="HANDOFF_WAIT_ACTIVE",
-                    error_message="mutating tool blocked while human handoff is waiting",
+                    error_message="write/handoff tool blocked while human handoff is waiting",
                     retryable=False,
                     evidence_refs=(),
                     source_connection_generation=slot.record.connection_generation,
@@ -1229,7 +1269,7 @@ class VoiceGatewayBoundary(Connector):
                     reconciliation_token=None,
                     data={},
                     error_code="OWNER_CHANGED",
-                    error_message="mutating tool blocked while human owns session",
+                    error_message="write/handoff tool blocked while human owns session",
                     retryable=False,
                     evidence_refs=(),
                     source_connection_generation=slot.record.connection_generation,
@@ -1327,11 +1367,6 @@ class VoiceGatewayBoundary(Connector):
             # Fence late/stale response-scoped proposals BEFORE consuming call_id or reserving business_operation_key.
             # Already-accepted operations are handled above (reused/in_flight) and are never rolled back.
             started_gen = slot.fence.response_generation(event.response_id)
-            is_write_side_effect = tool_def.side_effect in (
-                ToolSideEffect.PREPARE,
-                ToolSideEffect.MUTATE,
-                ToolSideEffect.HANDOFF,
-            )
             if (
                 event.playback_generation > slot.fence.playback_generation
                 or (event.response_id is not None and slot.fence.is_response_cancelled(event.response_id))
@@ -1469,7 +1504,7 @@ class VoiceGatewayBoundary(Connector):
                 error_message=str(exc) or "executor timed out; reconcile before retrying",
                 retryable=False,
                 evidence_refs=(f"dispatch:{ctx.execution_ref}",),
-                source_connection_generation=slot.record.connection_generation,
+                source_connection_generation=ctx.connection_generation,
             )
             timeout_payload = {
                 "operation_ref": op_ref,
@@ -1493,7 +1528,7 @@ class VoiceGatewayBoundary(Connector):
                     error_message=str(exc) or type(exc).__name__,
                     retryable=False,
                     evidence_refs=(f"dispatch:{ctx.execution_ref}",),
-                    source_connection_generation=slot.record.connection_generation,
+                    source_connection_generation=ctx.connection_generation,
                 )
                 with self._dispatch_lock:
                     self._store_operation_receipt(
@@ -1512,6 +1547,68 @@ class VoiceGatewayBoundary(Connector):
                     )
                     self._in_flight_keys.discard(idem_key)
             raise
+
+        if not timed_out:
+            mismatches = _find_executor_result_mismatches(result, req)
+            if mismatches:
+                mismatch_detail = (
+                    "executor result mismatch with dispatched trusted_context: "
+                    + "; ".join(mismatches)
+                )
+                if len(mismatch_detail) > 950:
+                    mismatch_detail = mismatch_detail[:947] + "..."
+                op_ref_unknown: str | None = None
+                rec_token_unknown: str | None = None
+                if business_operation_key and idem_key is not None:
+                    op_ref_unknown = f"op_unknown_{uuid4().hex[:16]}"
+                    rec_token_unknown = f"rec_{uuid4().hex[:16]}"
+                    unknown_result = ToolExecutionResult(
+                        tool_name=req.tool_name,
+                        outcome=ToolOutcome.UNKNOWN,
+                        correlation_ref=call_id,
+                        operation_ref=op_ref_unknown,
+                        business_operation_key=business_operation_key,
+                        reconciliation_token=rec_token_unknown,
+                        data={},
+                        error_code="EXECUTOR_RESULT_MISMATCH",
+                        error_message=mismatch_detail,
+                        retryable=False,
+                        evidence_refs=(f"dispatch:{ctx.execution_ref}",),
+                        source_connection_generation=ctx.connection_generation,
+                    )
+                    with self._dispatch_lock:
+                        self._store_operation_receipt(
+                            slot.record.tenant_id, slot.record.catalog_id, execution_ref, unknown_result
+                        )
+                        self._store_operation_receipt(
+                            slot.record.tenant_id, slot.record.catalog_id, op_ref_unknown, unknown_result
+                        )
+                        self._idempotency.update_result(
+                            slot.record.tenant_id,
+                            slot.record.catalog_id,
+                            self._environment,
+                            tool_name,
+                            business_operation_key,
+                            _to_operation_result(unknown_result, observed_at),
+                        )
+                        self._in_flight_keys.discard(idem_key)
+                self._emit_callback(
+                    slot=slot,
+                    event_type="tool_result_mismatch_unknown",
+                    correlation_ref=call_id,
+                    payload={
+                        "tool_name": req.tool_name,
+                        "outcome": ToolOutcome.UNKNOWN.value,
+                        "operation_ref": op_ref_unknown,
+                        "reconciliation_token": rec_token_unknown,
+                        "business_operation_key": business_operation_key,
+                        "error_code": "EXECUTOR_RESULT_MISMATCH",
+                        "mismatches": mismatches,
+                        "source_connection_generation": ctx.connection_generation,
+                    },
+                    now=now,
+                )
+                raise OperationConflictError("EXECUTOR_RESULT_MISMATCH", mismatch_detail)
 
         # Finalize receipt & idempotency result BEFORE emitting any callbacks so sink failures cannot cause re-execution.
         op_ref = result.operation_ref or result.correlation_ref

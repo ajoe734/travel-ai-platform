@@ -5,6 +5,7 @@ No real SIP trunk, carrier, WebRTC peer, or live LLM provider is called.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import threading
 import unittest
@@ -14,6 +15,7 @@ from connectors.idempotency import request_hash
 from connectors.voice_gateway import (
     MEDIA_EVENT_VERSION,
     CatalogRegistration,
+    ControlOwner,
     MediaContractError,
     MediaEventEnvelope,
     OperationConflictError,
@@ -24,6 +26,7 @@ from connectors.voice_gateway import (
     ToolExecutionResult,
     ToolOutcome,
     ToolSideEffect,
+    TransferState,
     TransportKind,
     VerificationTier,
     VoiceGatewayBoundary,
@@ -2947,6 +2950,791 @@ class MediaContractTest(unittest.TestCase):
         self.assertEqual(full_q["playback"]["outcome"], "completed")
         self.assertEqual(full_q["playback"]["confirmed_audio_ms"], 40)
         self.assertEqual(send_ev(gw_q, 10, "response_started", "B", tag="f18q")["status"], "ok")
+
+    def test_handoff_side_effect_unified_with_write_gating_and_read_positive(self) -> None:
+        """F19: HANDOFF shares PREPARE/MUTATE write gating and stable business_operation_key rules."""
+        gw = VoiceGatewayBoundary()
+        executed: list[tuple[str, str | None, int]] = []
+
+        def executor(req: ToolExecutionRequest) -> ToolExecutionResult:
+            executed.append(
+                (
+                    req.tool_name,
+                    req.trusted_context.business_operation_key,
+                    req.trusted_context.connection_generation,
+                )
+            )
+            return ToolExecutionResult(
+                tool_name=req.tool_name,
+                outcome=ToolOutcome.OK,
+                correlation_ref=req.trusted_context.provider_call_id,
+                operation_ref=f"op_f19_{len(executed)}",
+                business_operation_key=req.trusted_context.business_operation_key,
+                reconciliation_token=None,
+                data={"ok": True, "tool": req.tool_name},
+                error_code=None,
+                error_message=None,
+                retryable=False,
+                evidence_refs=(f"ev:f19:{len(executed)}",),
+                source_connection_generation=req.trusted_context.connection_generation,
+            )
+
+        gw.register_catalog(
+            CatalogRegistration(
+                catalog_id=CAT,
+                domain_namespace="synthetic.media",
+                allowed_tenant_ids=(TENANT,),
+                callback_endpoint_ref="cb://media/voice",
+                recording_policy_namespace="rec.media",
+                transfer_queue_namespace="queue.media",
+                tools=(
+                    ToolDefinition(
+                        name="media.handoff",
+                        description="transfer",
+                        side_effect=ToolSideEffect.HANDOFF,
+                        required_params=("queue",),
+                    ),
+                    ToolDefinition(
+                        name="media.handoff_human_listed",
+                        description="transfer listing HUMAN owner",
+                        side_effect=ToolSideEffect.HANDOFF,
+                        required_params=("queue",),
+                        allowed_owners=(ControlOwner.AI, ControlOwner.HUMAN),
+                    ),
+                    ToolDefinition(
+                        name="media.prepare_order",
+                        description="prepare write",
+                        side_effect=ToolSideEffect.PREPARE,
+                        required_params=("ref",),
+                    ),
+                    ToolDefinition(
+                        name="media.lookup_status",
+                        description="read only",
+                        side_effect=ToolSideEffect.READ,
+                        required_params=("ref",),
+                        allowed_owners=(ControlOwner.AI, ControlOwner.HUMAN),
+                    ),
+                ),
+                executor=executor,
+            )
+        )
+        grant = gw.admit_session(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            conversation_thread_id=str(UUID(int=304)),
+            case_id=str(UUID(int=305)),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            verification_tier=VerificationTier.LOOPBACK_SIMULATION,
+            now=T0,
+        )
+        gw.connect_media(
+            grant_token=grant.grant_token,
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            media_start_payload={
+                "connection_id": "conn-m1",
+                "channel": "PJSIP/loopback-1",
+                "format": "alaw",
+                "optimal_frame_size": 160,
+                "ptime_ms": 20,
+            },
+            now=T0 + timedelta(seconds=1),
+        )
+
+        # 1. Exact Codex F19 probe: HANDOFF without business_operation_key must never dispatch.
+        for idx, (eid, cid) in enumerate((("e1", "c1"), ("e2", "c2")), start=1):
+            ev = make_event(
+                event_id=eid,
+                seq=idx,
+                kind="tool_proposal",
+                call_id=cid,
+                gen=1,
+                payload={"tool_name": "media.handoff", "arguments": {"queue": "queue.media:desk"}},
+            )
+            validate_media_event(ev.to_dict())
+            with self.assertRaises(OperationConflictError) as ctx:
+                gw.ingest_media_event(ev)
+            self.assertEqual(ctx.exception.code, "BUSINESS_KEY_REQUIRED")
+        self.assertEqual(len(executed), 0)
+
+        # PREPARE without key also requires business_operation_key.
+        with self.assertRaises(OperationConflictError) as ctx:
+            gw.ingest_media_event(
+                make_event(
+                    event_id="e-prep-nokey",
+                    seq=3,
+                    kind="tool_proposal",
+                    call_id="c-prep-nokey",
+                    gen=1,
+                    payload={"tool_name": "media.prepare_order", "arguments": {"ref": "r-1"}},
+                )
+            )
+        self.assertEqual(ctx.exception.code, "BUSINESS_KEY_REQUIRED")
+        self.assertEqual(len(executed), 0)
+
+        # 2. Pending transfer blocks HANDOFF (with and without key) and PREPARE.
+        tr = gw.request_transfer(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            target_queue="queue.media:desk",
+            now=T0 + timedelta(seconds=2),
+        )
+        self.assertEqual(tr.state, TransferState.REQUESTED)
+        self.assertEqual(
+            gw.get_session(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1").state,
+            SessionState.TRANSFERRING,
+        )
+
+        e3 = make_event(
+            event_id="e3",
+            seq=4,
+            kind="tool_proposal",
+            call_id="c3",
+            gen=1,
+            payload={"tool_name": "media.handoff", "arguments": {"queue": "queue.media:desk"}},
+        )
+        e4 = make_event(
+            event_id="e4",
+            seq=5,
+            kind="tool_proposal",
+            call_id="c4",
+            gen=1,
+            payload={
+                "tool_name": "media.handoff",
+                "arguments": {"queue": "queue.media:desk"},
+                "business_operation_key": "handoff:desk:0001",
+            },
+        )
+        validate_media_event(e3.to_dict())
+        validate_media_event(e4.to_dict())
+        for ev in (e3, e4):
+            res = gw.ingest_media_event(ev)
+            self.assertEqual(res["status"], "rejected")
+            self.assertFalse(res["dispatched"])
+            self.assertEqual(res["result"]["error_code"], "HANDOFF_WAIT_ACTIVE")
+            validate_boundary_payload(res["result"])
+
+        prep_wait = gw.ingest_media_event(
+            make_event(
+                event_id="e-prep-wait",
+                seq=6,
+                kind="tool_proposal",
+                call_id="c-prep-wait",
+                gen=1,
+                payload={
+                    "tool_name": "media.prepare_order",
+                    "arguments": {"ref": "r-1"},
+                    "business_operation_key": "prepare:r1:0001",
+                },
+            )
+        )
+        self.assertEqual(prep_wait["status"], "rejected")
+        self.assertFalse(prep_wait["dispatched"])
+        self.assertEqual(prep_wait["result"]["error_code"], "HANDOFF_WAIT_ACTIVE")
+        self.assertEqual(len(executed), 0)
+
+        # 3. Disconnect + reconnect preserves TRANSFERRING wait; HANDOFF stays blocked while READ works.
+        gw.disconnect_session(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            now=T0 + timedelta(seconds=3),
+        )
+        rec = gw.reconnect_session(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            now=T0 + timedelta(seconds=4),
+        )
+        self.assertEqual(rec.connection_generation, 2)
+        self.assertEqual(rec.state, SessionState.TRANSFERRING)
+
+        h_reconn = gw.ingest_media_event(
+            make_event(
+                event_id="e-h-reconn",
+                seq=7,
+                kind="tool_proposal",
+                call_id="c-h-reconn",
+                gen=2,
+                payload={
+                    "tool_name": "media.handoff",
+                    "arguments": {"queue": "queue.media:desk"},
+                    "business_operation_key": "handoff:desk:0001",
+                },
+            )
+        )
+        self.assertEqual(h_reconn["status"], "rejected")
+        self.assertFalse(h_reconn["dispatched"])
+        self.assertEqual(h_reconn["result"]["error_code"], "HANDOFF_WAIT_ACTIVE")
+
+        read_wait = gw.ingest_media_event(
+            make_event(
+                event_id="e-read-wait",
+                seq=8,
+                kind="tool_proposal",
+                call_id="c-read-wait",
+                gen=2,
+                payload={"tool_name": "media.lookup_status", "arguments": {"ref": "r-wait"}},
+            )
+        )
+        self.assertEqual(read_wait["status"], "ok")
+        self.assertTrue(read_wait["dispatched"])
+        self.assertEqual(executed, [("media.lookup_status", None, 2)])
+
+        # 4. Human control blocks both AI-only and (AI, HUMAN)-declared HANDOFF; READ still works.
+        gw.apply_transfer_result(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            transfer_id=tr.transfer_id,
+            state=TransferState.BRIDGED_CONNECTED,
+            connected_evidence_ref="bridge:f19:1",
+            now=T0 + timedelta(seconds=5),
+        )
+        for seq_num, tname in ((9, "media.handoff"), (10, "media.handoff_human_listed")):
+            blocked = gw.ingest_media_event(
+                make_event(
+                    event_id=f"e-h-human-{seq_num}",
+                    seq=seq_num,
+                    kind="tool_proposal",
+                    call_id=f"c-h-human-{seq_num}",
+                    gen=2,
+                    owner_epoch=1,
+                    payload={
+                        "tool_name": tname,
+                        "arguments": {"queue": "queue.media:desk"},
+                        "business_operation_key": "handoff:desk:human",
+                    },
+                )
+            )
+            self.assertEqual(blocked["status"], "rejected")
+            self.assertFalse(blocked["dispatched"])
+            self.assertEqual(blocked["result"]["error_code"], "OWNER_CHANGED")
+
+        read_human = gw.ingest_media_event(
+            make_event(
+                event_id="e-read-human",
+                seq=11,
+                kind="tool_proposal",
+                call_id="c-read-human",
+                gen=2,
+                owner_epoch=1,
+                payload={"tool_name": "media.lookup_status", "arguments": {"ref": "r-human"}},
+            )
+        )
+        self.assertEqual(read_human["status"], "ok")
+        self.assertTrue(read_human["dispatched"])
+        self.assertEqual(len(executed), 2)
+
+        # 5. Release human owner -> valid keyed HANDOFF runs ONCE; same-key retry & post-reconnect reuse do not re-run.
+        released = gw.release_human_owner(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            human_actor_ref="agent:f19:1",
+            refreshed_state_ref="state:f19:2",
+            now=T0 + timedelta(seconds=6),
+        )
+        self.assertEqual(released.owner_epoch, 2)
+        self.assertEqual(released.state, SessionState.ACTIVE)
+
+        h_ok = gw.ingest_media_event(
+            make_event(
+                event_id="e-h-ok",
+                seq=12,
+                kind="tool_proposal",
+                call_id="c-h-ok",
+                gen=2,
+                owner_epoch=2,
+                payload={
+                    "tool_name": "media.handoff",
+                    "arguments": {"queue": "queue.media:desk"},
+                    "business_operation_key": "handoff:desk:0001",
+                },
+            )
+        )
+        self.assertEqual(h_ok["status"], "ok")
+        self.assertTrue(h_ok["dispatched"])
+        self.assertEqual(h_ok["result"]["source_connection_generation"], 2)
+        self.assertEqual(len(executed), 3)
+
+        h_retry = gw.ingest_media_event(
+            make_event(
+                event_id="e-h-retry",
+                seq=13,
+                kind="tool_proposal",
+                call_id="c-h-retry",
+                gen=2,
+                owner_epoch=2,
+                payload={
+                    "tool_name": "media.handoff",
+                    "arguments": {"queue": "queue.media:desk"},
+                    "business_operation_key": "handoff:desk:0001",
+                },
+            )
+        )
+        self.assertEqual(h_retry["status"], "reused")
+        self.assertFalse(h_retry["dispatched"])
+        self.assertEqual(h_retry["result"]["operation_ref"], h_ok["result"]["operation_ref"])
+        self.assertEqual(len(executed), 3)
+
+        gw.disconnect_session(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            now=T0 + timedelta(seconds=7),
+        )
+        rec3 = gw.reconnect_session(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            now=T0 + timedelta(seconds=8),
+        )
+        self.assertEqual(rec3.connection_generation, 3)
+
+        h_reconn_retry = gw.ingest_media_event(
+            make_event(
+                event_id="e-h-reconn-retry",
+                seq=14,
+                kind="tool_proposal",
+                call_id="c-h-reconn-retry",
+                gen=3,
+                owner_epoch=2,
+                payload={
+                    "tool_name": "media.handoff",
+                    "arguments": {"queue": "queue.media:desk"},
+                    "business_operation_key": "handoff:desk:0001",
+                },
+            )
+        )
+        self.assertEqual(h_reconn_retry["status"], "reused")
+        self.assertFalse(h_reconn_retry["dispatched"])
+        self.assertEqual(h_reconn_retry["result"]["operation_ref"], h_ok["result"]["operation_ref"])
+        self.assertEqual(h_reconn_retry["result"]["source_connection_generation"], 2)
+        self.assertEqual(len(executed), 3)
+
+    def test_executor_result_mismatch_rejected_persists_unknown_and_preserves_valid_reconnect_reuse(self) -> None:
+        """F20: verify first-received executor result fields against trusted_context before persisting/callbacks."""
+        orig_exec = self.gw._catalogs[CAT].registration.executor
+
+        # 1. Exact Codex F20 probe (multiple spoofed fields passing schema validation)
+        def bad_exec_multi(req: ToolExecutionRequest) -> ToolExecutionResult:
+            out = replace(
+                orig_exec(req),
+                correlation_ref="another-call",
+                business_operation_key="order:other:0002",
+                source_connection_generation=2,
+            )
+            validate_boundary_payload(out.to_dict())
+            return out
+
+        self.gw._catalogs[CAT].registration = replace(self.gw._catalogs[CAT].registration, executor=bad_exec_multi)
+        with self.assertRaises(OperationConflictError) as ctx:
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id="f20-e1",
+                    seq=1,
+                    kind="tool_proposal",
+                    call_id="c1",
+                    gen=1,
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 2},
+                        "business_operation_key": "order:mine:0001",
+                    },
+                )
+            )
+        self.assertEqual(ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
+        self.assertEqual(self.exec_count, 1)
+
+        cbs = self.gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+        self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in cbs))
+        mismatch_cbs = [cb for cb in cbs if cb.event_type == "tool_result_mismatch_unknown"]
+        self.assertEqual(len(mismatch_cbs), 1)
+        mcb = mismatch_cbs[0]
+        validate_boundary_payload(mcb.to_dict())
+        self.assertEqual(mcb.payload["outcome"], "unknown")
+        self.assertEqual(mcb.payload["business_operation_key"], "order:mine:0001")
+        self.assertEqual(mcb.payload["error_code"], "EXECUTOR_RESULT_MISMATCH")
+        self.assertEqual(mcb.payload["source_connection_generation"], 1)
+        unknown_op_ref = mcb.payload["operation_ref"]
+        unknown_rec_token = mcb.payload["reconciliation_token"]
+        self.assertIsNotNone(unknown_op_ref)
+        self.assertIsNotNone(unknown_rec_token)
+
+        # Untrusted operation_ref from spoofed result must NOT be stored
+        with self.assertRaises(OperationConflictError) as missing_ctx:
+            self.gw.get_operation_receipt(tenant_id=TENANT, catalog_id=CAT, operation_ref="op_media_1")
+        self.assertEqual(missing_ctx.exception.code, "OPERATION_NOT_FOUND")
+
+        stored_unknown = self.gw.get_operation_receipt(
+            tenant_id=TENANT, catalog_id=CAT, operation_ref=unknown_op_ref
+        )
+        self.assertEqual(stored_unknown.outcome, ToolOutcome.UNKNOWN)
+        self.assertEqual(stored_unknown.tool_name, "media.update_order")
+        self.assertEqual(stored_unknown.correlation_ref, "c1")
+        self.assertEqual(stored_unknown.business_operation_key, "order:mine:0001")
+        self.assertEqual(stored_unknown.source_connection_generation, 1)
+        self.assertFalse(stored_unknown.retryable)
+        self.assertEqual(stored_unknown.error_code, "EXECUTOR_RESULT_MISMATCH")
+
+        # Retrying same key returns UNKNOWN receipt with original key/gen and never re-dispatches
+        r2 = self.gw.ingest_media_event(
+            make_event(
+                event_id="f20-e2",
+                seq=2,
+                kind="tool_proposal",
+                call_id="c2",
+                gen=1,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 2},
+                    "business_operation_key": "order:mine:0001",
+                },
+            )
+        )
+        self.assertEqual(r2["status"], "reused")
+        self.assertFalse(r2["dispatched"])
+        self.assertEqual(r2["call_id"], "c2")
+        self.assertEqual(r2["original_correlation_ref"], "c1")
+        self.assertEqual(r2["result"]["outcome"], "unknown")
+        self.assertEqual(r2["result"]["business_operation_key"], "order:mine:0001")
+        self.assertEqual(r2["result"]["source_connection_generation"], 1)
+        self.assertEqual(r2["result"]["reconciliation_token"], unknown_rec_token)
+        validate_boundary_payload(r2["result"])
+        self.assertEqual(self.exec_count, 1)
+
+        # Different payload under the same UNKNOWN key is rejected
+        with self.assertRaises(OperationConflictError) as conflict_ctx:
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id="f20-e2-conflict",
+                    seq=3,
+                    kind="tool_proposal",
+                    call_id="c2-conflict",
+                    gen=1,
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 9},
+                        "business_operation_key": "order:mine:0001",
+                    },
+                )
+            )
+        self.assertEqual(conflict_ctx.exception.code, "BUSINESS_KEY_CONFLICT")
+        self.assertEqual(self.exec_count, 1)
+
+        # 2. Individual single-field mismatch subtests for keyed MUTATE tool
+        single_cases = [
+            ("tool_name", {"tool_name": "media.lookup_status"}),
+            ("correlation_ref", {"correlation_ref": "another-call"}),
+            ("business_operation_key_other", {"business_operation_key": "order:other:0002"}),
+            ("business_operation_key_none", {"business_operation_key": None}),
+            ("source_connection_generation_future", {"source_connection_generation": 2}),
+        ]
+        seq = 10
+        for label, override in single_cases:
+            with self.subTest(case=label):
+                bkey = f"order:single:{seq}"
+                before_calls = self.exec_count
+                before_submitted = sum(
+                    1
+                    for cb in self.gw.list_callbacks(
+                        tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"
+                    )
+                    if cb.event_type == "tool_result_submitted"
+                )
+
+                def single_bad(req: ToolExecutionRequest, _ovr=override) -> ToolExecutionResult:
+                    out = replace(orig_exec(req), **_ovr)
+                    validate_boundary_payload(out.to_dict())
+                    return out
+
+                self.gw._catalogs[CAT].registration = replace(
+                    self.gw._catalogs[CAT].registration, executor=single_bad
+                )
+                with self.assertRaises(OperationConflictError) as sc_ctx:
+                    self.gw.ingest_media_event(
+                        make_event(
+                            event_id=f"f20-s-{seq}",
+                            seq=seq,
+                            kind="tool_proposal",
+                            call_id=f"cs-{seq}",
+                            gen=1,
+                            payload={
+                                "tool_name": "media.update_order",
+                                "arguments": {"party_size": 2},
+                                "business_operation_key": bkey,
+                            },
+                        )
+                    )
+                self.assertEqual(sc_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
+                self.assertEqual(self.exec_count, before_calls + 1)
+                after_submitted = sum(
+                    1
+                    for cb in self.gw.list_callbacks(
+                        tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"
+                    )
+                    if cb.event_type == "tool_result_submitted"
+                )
+                self.assertEqual(after_submitted, before_submitted)
+
+                reused = self.gw.ingest_media_event(
+                    make_event(
+                        event_id=f"f20-s-retry-{seq}",
+                        seq=seq + 1,
+                        kind="tool_proposal",
+                        call_id=f"cs-retry-{seq}",
+                        gen=1,
+                        payload={
+                            "tool_name": "media.update_order",
+                            "arguments": {"party_size": 2},
+                            "business_operation_key": bkey,
+                        },
+                    )
+                )
+                self.assertEqual(reused["status"], "reused")
+                self.assertFalse(reused["dispatched"])
+                self.assertEqual(reused["result"]["outcome"], "unknown")
+                self.assertEqual(reused["result"]["tool_name"], "media.update_order")
+                self.assertEqual(reused["result"]["business_operation_key"], bkey)
+                self.assertEqual(reused["result"]["source_connection_generation"], 1)
+                self.assertEqual(self.exec_count, before_calls + 1)
+                seq += 2
+
+        # 3. Unkeyed READ tool mismatches emit no tool_result_submitted and store no receipt
+        read_cases = [
+            ("read_tool_name", {"tool_name": "media.update_order"}),
+            ("read_correlation_ref", {"correlation_ref": "other-read-call"}),
+            ("read_unexpected_key", {"business_operation_key": "order:other:0002"}),
+            ("read_generation", {"source_connection_generation": 2}),
+        ]
+        for label, override in read_cases:
+            with self.subTest(case=label):
+                before_ops = len(self.gw._operations)
+
+                def read_bad(req: ToolExecutionRequest, _ovr=override) -> ToolExecutionResult:
+                    out = replace(orig_exec(req), **_ovr)
+                    validate_boundary_payload(out.to_dict())
+                    return out
+
+                self.gw._catalogs[CAT].registration = replace(
+                    self.gw._catalogs[CAT].registration, executor=read_bad
+                )
+                with self.assertRaises(OperationConflictError) as rc_ctx:
+                    self.gw.ingest_media_event(
+                        make_event(
+                            event_id=f"f20-r-{seq}",
+                            seq=seq,
+                            kind="tool_proposal",
+                            call_id=f"cr-{seq}",
+                            gen=1,
+                            payload={"tool_name": "media.lookup_status", "arguments": {"ref": "r-1"}},
+                        )
+                    )
+                self.assertEqual(rc_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
+                self.assertEqual(len(self.gw._operations), before_ops)
+                seq += 1
+
+        # 4. Sink failure during mismatch callback still persists UNKNOWN and clears in-flight key
+        def flaky_mismatch_sink(cb) -> None:
+            if cb.event_type == "tool_result_mismatch_unknown":
+                raise RuntimeError("synthetic mismatch sink failure")
+
+        self.gw._catalogs[CAT].callback_sink = flaky_mismatch_sink
+        self.gw._catalogs[CAT].registration = replace(
+            self.gw._catalogs[CAT].registration,
+            executor=lambda req: replace(orig_exec(req), correlation_ref="bad-corr"),
+        )
+        before_calls = self.exec_count
+        with self.assertRaises(OperationConflictError) as sf_ctx:
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id=f"f20-sink-{seq}",
+                    seq=seq,
+                    kind="tool_proposal",
+                    call_id=f"csink-{seq}",
+                    gen=1,
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 2},
+                        "business_operation_key": "order:sink:0001",
+                    },
+                )
+            )
+        self.assertEqual(sf_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
+        sink_retry = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f20-sink-retry-{seq}",
+                seq=seq + 1,
+                kind="tool_proposal",
+                call_id=f"csink-retry-{seq}",
+                gen=1,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 2},
+                    "business_operation_key": "order:sink:0001",
+                },
+            )
+        )
+        self.assertEqual(sink_retry["status"], "reused")
+        self.assertEqual(sink_retry["result"]["outcome"], "unknown")
+        self.assertEqual(self.exec_count, before_calls + 1)
+        failures = self.gw.list_callback_delivery_failures(
+            tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"
+        )
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["event_type"], "tool_result_mismatch_unknown")
+        seq += 2
+
+        # 5. Valid positive execution on gen=1 + cross-reconnect reuse on gen=2 + stale gen on gen=2
+        self.gw._catalogs[CAT].callback_sink = None
+        self.gw._catalogs[CAT].registration = replace(self.gw._catalogs[CAT].registration, executor=orig_exec)
+        valid_g1 = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f20-ok-{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                call_id="c-valid-1",
+                gen=1,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 4},
+                    "business_operation_key": "order:valid:0001",
+                },
+            )
+        )
+        self.assertEqual(valid_g1["status"], "ok")
+        self.assertTrue(valid_g1["dispatched"])
+        self.assertEqual(valid_g1["result"]["source_connection_generation"], 1)
+        submitted_ok = [
+            cb
+            for cb in self.gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+            if cb.event_type == "tool_result_submitted"
+        ]
+        self.assertEqual(len(submitted_ok), 1)
+        self.assertEqual(submitted_ok[0].payload["business_operation_key"], "order:valid:0001")
+        self.assertEqual(submitted_ok[0].payload["outcome"], "ok")
+        calls_after_valid = self.exec_count
+        seq += 1
+
+        self.gw.disconnect_session(
+            tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1", now=T0 + timedelta(seconds=10)
+        )
+        reconn = self.gw.reconnect_session(
+            tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1", now=T0 + timedelta(seconds=11)
+        )
+        self.assertEqual(reconn.connection_generation, 2)
+
+        # Retry original F20 UNKNOWN key on gen=2 -> still UNKNOWN with source_connection_generation=1
+        unknown_g2 = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f20-unk-g2-{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                call_id="c-unk-g2",
+                gen=2,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 2},
+                    "business_operation_key": "order:mine:0001",
+                },
+            )
+        )
+        self.assertEqual(unknown_g2["status"], "reused")
+        self.assertFalse(unknown_g2["dispatched"])
+        self.assertEqual(unknown_g2["result"]["outcome"], "unknown")
+        self.assertEqual(unknown_g2["result"]["source_connection_generation"], 1)
+        self.assertEqual(self.exec_count, calls_after_valid)
+        seq += 1
+
+        # Reuse valid gen=1 receipt on gen=2 -> reused with new correlation_ref and original gen=1
+        reused_g2 = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f20-reused-g2-{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                call_id="c-valid-g2-retry",
+                gen=2,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 4},
+                    "business_operation_key": "order:valid:0001",
+                },
+            )
+        )
+        self.assertEqual(reused_g2["status"], "reused")
+        self.assertFalse(reused_g2["dispatched"])
+        self.assertEqual(reused_g2["result"]["outcome"], "ok")
+        self.assertEqual(reused_g2["result"]["correlation_ref"], "c-valid-g2-retry")
+        self.assertEqual(reused_g2["original_correlation_ref"], "c-valid-1")
+        self.assertEqual(reused_g2["result"]["business_operation_key"], "order:valid:0001")
+        self.assertEqual(reused_g2["result"]["source_connection_generation"], 1)
+        self.assertEqual(self.exec_count, calls_after_valid)
+        seq += 1
+
+        # On gen=2, fresh call returning stale source_connection_generation=1 must be rejected as UNKNOWN
+        self.gw._catalogs[CAT].registration = replace(
+            self.gw._catalogs[CAT].registration,
+            executor=lambda req: replace(orig_exec(req), source_connection_generation=1),
+        )
+        with self.assertRaises(OperationConflictError) as stale_gen_ctx:
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id=f"f20-stale-g2-{seq}",
+                    seq=seq,
+                    kind="tool_proposal",
+                    call_id="c-stale-g2",
+                    gen=2,
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 4},
+                        "business_operation_key": "order:stale:0002",
+                    },
+                )
+            )
+        self.assertEqual(stale_gen_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
+        stale_retry = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f20-stale-g2-r-{seq}",
+                seq=seq + 1,
+                kind="tool_proposal",
+                call_id="c-stale-g2-retry",
+                gen=2,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 4},
+                    "business_operation_key": "order:stale:0002",
+                },
+            )
+        )
+        self.assertEqual(stale_retry["status"], "reused")
+        self.assertEqual(stale_retry["result"]["outcome"], "unknown")
+        self.assertEqual(stale_retry["result"]["source_connection_generation"], 2)
+        seq += 2
+
+        # On gen=2, valid fresh call returning source_connection_generation=2 succeeds
+        self.gw._catalogs[CAT].registration = replace(self.gw._catalogs[CAT].registration, executor=orig_exec)
+        valid_g2 = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f20-ok-g2-{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                call_id="c-valid-2",
+                gen=2,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 4},
+                    "business_operation_key": "order:valid:0002",
+                },
+            )
+        )
+        self.assertEqual(valid_g2["status"], "ok")
+        self.assertTrue(valid_g2["dispatched"])
+        self.assertEqual(valid_g2["result"]["source_connection_generation"], 2)
 
 
 if __name__ == "__main__":

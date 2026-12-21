@@ -1937,6 +1937,269 @@ class DualCatalogIsolationTest(unittest.TestCase):
             "shared-b",
         )
 
+    def test_handoff_write_gating_and_executor_result_mismatch_isolated_across_catalogs(self) -> None:
+        """F19 & F20: HANDOFF write gating and spoofed executor results stay strictly isolated per catalog."""
+        from dataclasses import replace
+
+        gw = VoiceGatewayBoundary()
+        calls_a: list[ToolExecutionRequest] = []
+        calls_b: list[ToolExecutionRequest] = []
+        cbs_a: list[CallbackRecord] = []
+        cbs_b: list[CallbackRecord] = []
+        spoof_a = False
+
+        def exec_a(req: ToolExecutionRequest) -> ToolExecutionResult:
+            calls_a.append(req)
+            base = ToolExecutionResult(
+                tool_name=req.tool_name,
+                outcome=ToolOutcome.OK,
+                correlation_ref=req.trusted_context.provider_call_id,
+                operation_ref=f"op_dc_a_{len(calls_a)}",
+                business_operation_key=req.trusted_context.business_operation_key,
+                reconciliation_token=None,
+                data={"catalog": CAT_A},
+                error_code=None,
+                error_message=None,
+                retryable=False,
+                evidence_refs=(f"ev:dc:a:{len(calls_a)}",),
+                source_connection_generation=req.trusted_context.connection_generation,
+            )
+            if spoof_a:
+                return replace(
+                    base,
+                    tool_name="travel.submit_request",
+                    correlation_ref="spoof-b-call",
+                    business_operation_key="shared:op:0001",
+                    source_connection_generation=2,
+                )
+            return base
+
+        def exec_b(req: ToolExecutionRequest) -> ToolExecutionResult:
+            calls_b.append(req)
+            return ToolExecutionResult(
+                tool_name=req.tool_name,
+                outcome=ToolOutcome.OK,
+                correlation_ref=req.trusted_context.provider_call_id,
+                operation_ref=f"op_dc_b_{len(calls_b)}",
+                business_operation_key=req.trusted_context.business_operation_key,
+                reconciliation_token=None,
+                data={"catalog": CAT_B},
+                error_code=None,
+                error_message=None,
+                retryable=False,
+                evidence_refs=(f"ev:dc:b:{len(calls_b)}",),
+                source_connection_generation=req.trusted_context.connection_generation,
+            )
+
+        gw.register_catalog(
+            CatalogRegistration(
+                catalog_id=CAT_A,
+                domain_namespace="synthetic.alpha",
+                allowed_tenant_ids=(TENANT_A,),
+                callback_endpoint_ref="cb://alpha/f19f20",
+                recording_policy_namespace="rec.alpha.f19f20",
+                transfer_queue_namespace="queue.alpha.f19f20",
+                tools=(
+                    ToolDefinition(
+                        name="alpha.handoff",
+                        description="alpha transfer",
+                        side_effect=ToolSideEffect.HANDOFF,
+                        required_params=("queue",),
+                    ),
+                    ToolDefinition(
+                        name="alpha.mutate",
+                        description="alpha mutate",
+                        side_effect=ToolSideEffect.MUTATE,
+                        required_params=("item_code",),
+                    ),
+                ),
+                executor=exec_a,
+            ),
+            callback_sink=cbs_a.append,
+        )
+        gw.register_catalog(
+            CatalogRegistration(
+                catalog_id=CAT_B,
+                domain_namespace="synthetic.travel",
+                allowed_tenant_ids=(TENANT_B,),
+                callback_endpoint_ref="cb://travel/f19f20",
+                recording_policy_namespace="rec.travel.f19f20",
+                transfer_queue_namespace="queue.travel.f19f20",
+                tools=(
+                    ToolDefinition(
+                        name="travel.submit_request",
+                        description="travel mutate",
+                        side_effect=ToolSideEffect.MUTATE,
+                        required_params=("offer_ref",),
+                    ),
+                ),
+                executor=exec_b,
+            ),
+            callback_sink=cbs_b.append,
+        )
+
+        grant_a = gw.admit_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-dc-a",
+            conversation_thread_id=uid(3001),
+            case_id=uid(3002),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            now=T0,
+        )
+        grant_b = gw.admit_session(
+            tenant_id=TENANT_B,
+            catalog_id=CAT_B,
+            voice_session_id="sess-dc-b",
+            conversation_thread_id=uid(4001),
+            case_id=uid(4002),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            now=T0,
+        )
+        gw.connect_media(
+            grant_token=grant_a.grant_token,
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-dc-a",
+            media_start_payload=pbx_start("conn-dc-a"),
+            now=T0 + timedelta(seconds=1),
+        )
+        gw.connect_media(
+            grant_token=grant_b.grant_token,
+            tenant_id=TENANT_B,
+            catalog_id=CAT_B,
+            voice_session_id="sess-dc-b",
+            media_start_payload=pbx_start("conn-dc-b"),
+            now=T0 + timedelta(seconds=1),
+        )
+
+        # F19 isolation: HANDOFF without key / during transfer wait in catalog A never blocks catalog B
+        with self.assertRaises(OperationConflictError) as ctx_nokey:
+            gw.ingest_media_event(
+                make_tool_event(
+                    event_id="dc-a-nokey",
+                    sequence=1,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-dc-a",
+                    tool_name="alpha.handoff",
+                    arguments={"queue": "queue.alpha.f19f20:desk"},
+                    call_id="dc-call-a1",
+                )
+            )
+        self.assertEqual(ctx_nokey.exception.code, "BUSINESS_KEY_REQUIRED")
+
+        tr_a = gw.request_transfer(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-dc-a",
+            target_queue="queue.alpha.f19f20:desk",
+            now=T0 + timedelta(seconds=2),
+        )
+        blocked_a = gw.ingest_media_event(
+            make_tool_event(
+                event_id="dc-a-wait",
+                sequence=2,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-dc-a",
+                tool_name="alpha.handoff",
+                arguments={"queue": "queue.alpha.f19f20:desk"},
+                business_operation_key="alpha:handoff:0001",
+                call_id="dc-call-a2",
+            )
+        )
+        self.assertEqual(blocked_a["status"], "rejected")
+        self.assertFalse(blocked_a["dispatched"])
+        self.assertEqual(blocked_a["result"]["error_code"], "HANDOFF_WAIT_ACTIVE")
+        self.assertEqual(len(calls_a), 0)
+
+        # Catalog B executes cleanly while catalog A is in TRANSFERRING
+        ok_b = gw.ingest_media_event(
+            make_tool_event(
+                event_id="dc-b-ok",
+                sequence=1,
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                session_id="sess-dc-b",
+                tool_name="travel.submit_request",
+                arguments={"offer_ref": "offer-1"},
+                business_operation_key="shared:op:0001",
+                call_id="dc-call-b1",
+            )
+        )
+        self.assertEqual(ok_b["status"], "ok")
+        self.assertTrue(ok_b["dispatched"])
+        self.assertEqual(len(calls_b), 1)
+
+        # Release transfer wait in catalog A, then spoof catalog B fields in catalog A's executor result
+        gw.apply_transfer_result(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-dc-a",
+            transfer_id=tr_a.transfer_id,
+            state=TransferState.CANCELLED,
+            now=T0 + timedelta(seconds=3),
+        )
+        spoof_a = True
+        with self.assertRaises(OperationConflictError) as mismatch_ctx:
+            gw.ingest_media_event(
+                make_tool_event(
+                    event_id="dc-a-spoof",
+                    sequence=3,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-dc-a",
+                    tool_name="alpha.mutate",
+                    arguments={"item_code": "i-1"},
+                    business_operation_key="alpha:mine:0001",
+                    call_id="dc-call-a3",
+                )
+            )
+        self.assertEqual(mismatch_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
+        self.assertEqual(len(calls_a), 1)
+
+        # Only catalog A receives tool_result_mismatch_unknown (never tool_result_submitted); catalog B untouched
+        a_mismatch_cbs = [cb for cb in cbs_a if cb.event_type == "tool_result_mismatch_unknown"]
+        self.assertEqual(len(a_mismatch_cbs), 1)
+        self.assertEqual(a_mismatch_cbs[0].payload["business_operation_key"], "alpha:mine:0001")
+        self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in cbs_a))
+        self.assertFalse(any(cb.event_type == "tool_result_mismatch_unknown" for cb in cbs_b))
+
+        # Catalog A retry returns UNKNOWN under alpha:mine:0001; catalog B receipt stays OK under shared:op:0001
+        retry_a = gw.ingest_media_event(
+            make_tool_event(
+                event_id="dc-a-spoof-retry",
+                sequence=4,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-dc-a",
+                tool_name="alpha.mutate",
+                arguments={"item_code": "i-1"},
+                business_operation_key="alpha:mine:0001",
+                call_id="dc-call-a4",
+            )
+        )
+        self.assertEqual(retry_a["status"], "reused")
+        self.assertFalse(retry_a["dispatched"])
+        self.assertEqual(retry_a["result"]["outcome"], "unknown")
+        self.assertEqual(retry_a["result"]["business_operation_key"], "alpha:mine:0001")
+        self.assertEqual(retry_a["result"]["source_connection_generation"], 1)
+        self.assertEqual(len(calls_a), 1)
+
+        b_rec = gw.get_operation_receipt(
+            tenant_id=TENANT_B, catalog_id=CAT_B, operation_ref=ok_b["result"]["operation_ref"]
+        )
+        self.assertEqual(b_rec.outcome, ToolOutcome.OK)
+        self.assertEqual(b_rec.business_operation_key, "shared:op:0001")
+        with self.assertRaises(TenantIsolationError) as cross_ctx:
+            gw.get_operation_receipt(
+                tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref=ok_b["result"]["operation_ref"]
+            )
+        self.assertEqual(cross_ctx.exception.code, "CROSS_TENANT_OPERATION_ACCESS")
+
 
 if __name__ == "__main__":
     unittest.main()
