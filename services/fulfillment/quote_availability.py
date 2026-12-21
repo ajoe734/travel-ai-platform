@@ -187,8 +187,14 @@ class QuoteCatalog:
             if before_read is not None:
                 now = before_read()
             offer = read_offer(price_connector, tenant, product.price, now)
+
+            def before_inventory():
+                current = before_read()
+                _check(parse_timestamp(current) < parse_timestamp(offer.expires_at), "expired price")
+                return current
+
             stock = read_inventory(inventory_connector, tenant, product, now, inventory_expiry,
-                                   before_read=before_read)
+                                   before_read=before_inventory if before_read is not None else None)
         except (KeyError, AttributeError, TypeError, TimeoutError, ConnectionError) as exc:
             raise Unavailable("designated source unavailable") from exc
         self.readings.update({(*key, "PRICE"): offer, (*key, "INVENTORY"): stock})

@@ -283,3 +283,30 @@ def test_readers_reject_changed_case_or_owner_without_new_messages(monkeypatch, 
             assert read(conn, b) == []
     if changed:
         tools.threads.replay.assert_not_called()
+
+
+@pytest.mark.parametrize("deadline,allowed", [
+    ("decision", 0), ("inventory", 1), ("price", 1), ("price", 2),
+])
+def test_quote_deadline_stops_remaining_provider_reads(deadline, allowed):
+    key = prices.STOCK.external_ref
+    catalog = prices.experience()
+    product = catalog.products[prices.TENANT, key]
+    cutoff = "2026-12-01T00:01:00Z"
+
+    def expiry(kind):
+        return cutoff if deadline == kind else prices.EXPIRES_AT
+
+    supplier = prices.SupplierMock(prices.MockAccount(prices.TENANT, prices.PRICE.account_id, prices.NOW),
+                                   {product.price.external_ref: prices.Offer(300, "TWD", "v2", expiry("price"))})
+    stock = prices.ExperienceReservationMock({key: 3, "gear": 2}, account=prices.account(prices.TENANT))
+    supplier.quote = Mock(wraps=supplier.quote)
+    stock.query_availability = Mock(wraps=stock.query_availability)
+    context = dict(binding=dict(tenant_id=prices.TENANT, purpose="BOOK"))
+    request = tools.QuoteRequest(key, 2, expiry("inventory"), expiry("decision"), catalog, supplier, stock)
+    current = Mock(side_effect=[(context, prices.NOW)] * (1 + allowed) + [(context, cutoff)] * 4)
+    read = tools.ReadTools(current, lambda b: request, None, {})
+    with pytest.raises(prices.Unavailable):
+        read(context, dict(tool="quote.lookup"))
+    assert supplier.quote.call_count == min(1, allowed)
+    assert stock.query_availability.call_count == max(0, allowed - 1)

@@ -6,7 +6,7 @@ from typing import Callable
 
 from db.repository import conversation_repository as threads
 from services.conversations import knowledge, context as agent_context
-from services.fulfillment.quote_availability import QuoteCatalog
+from services.fulfillment.quote_availability import QuoteCatalog, Unavailable
 from specs.full_v1.shared.thread_scope import SCOPE, check_agent_output, _time, _validate
 
 VERSION = "1.1"
@@ -155,10 +155,18 @@ class ReadTools:
             refresh()
         elif output.get("tool") == "quote.lookup" and b["purpose"] in ("QUOTE", "BOOK"):
             q = self.quote_request(deepcopy(b))
+            deadline = min(_time(q.decision_expiry), _time(q.inventory_expiry))
+
+            def before_read():
+                current_time = refresh()
+                if _time(current_time) >= deadline:
+                    raise Unavailable("expired quote request")
+                return current_time
+
             # 每次查詢各自保存兩份讀值，不能混合其他輪次、渠道或舊快取。
             catalog = QuoteCatalog(products={(tenant, q.product_id): deepcopy(q.catalog.products[tenant, q.product_id])})
             catalog.refresh(tenant, q.product_id, q.price_connector, q.inventory_connector, now, q.inventory_expiry,
-                            before_read=refresh)
+                            before_read=before_read)
             result = catalog.quote(tenant, q.product_id, q.party, refresh(), q.decision_expiry)
         else:
             raise PermissionError("not a permitted read")
