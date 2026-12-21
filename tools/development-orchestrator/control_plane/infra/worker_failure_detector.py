@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from control_plane.domain.failure_policy import is_model_group_quota_error
+
 
 @dataclass(frozen=True)
 class WorkerFailureSignal:
@@ -249,7 +251,12 @@ def _detect_antigravity_result_signal(payload: dict[str, Any]) -> WorkerFailureS
         str(result.get("error") or "").strip(),
         re.IGNORECASE,
     ) is not None
-    authorized = bare_quota_error or _is_result_level_provider_blocker(reason.lower()) or _extract_failure_candidate(reason) is not None
+    authorized = (
+        bare_quota_error
+        or is_model_group_quota_error(str(result.get("error") or ""))
+        or _is_result_level_provider_blocker(reason.lower())
+        or _extract_failure_candidate(reason) is not None
+    )
     return WorkerFailureSignal(reason, "antigravity_stream_result_error", authorized)
 
 
@@ -323,6 +330,10 @@ def _detect_json_worker_failure_signal(line: str) -> WorkerFailureSignal | None:
         return _detect_antigravity_result_signal(payload)
     if payload.get("event") == "step_update":
         step = payload.get("step_update")
+        if isinstance(step, dict) and step.get("step_type") == "error_message":
+            message = str(step.get("error_message") or "").strip()
+            if is_model_group_quota_error(message):
+                return WorkerFailureSignal(message, "antigravity_stream_error_message", True)
         if isinstance(step, dict) and step.get("step_type") in {
             "tool", "user_input", "agent_response",
         }:
@@ -408,6 +419,9 @@ def detect_failure_signal_in_lines(lines: list[str]) -> WorkerFailureSignal | No
                 continue
         if '"ts":' in stripped and '"type":' in stripped:
             continue
+        # Keep this out of the recursive JSON string scan (tool/response data).
+        if is_model_group_quota_error(stripped):
+            return WorkerFailureSignal(stripped, "raw_process_line", True)
         detected = _extract_failure_candidate(stripped)
         if detected:
             signal = WorkerFailureSignal(detected, "raw_process_line", True)

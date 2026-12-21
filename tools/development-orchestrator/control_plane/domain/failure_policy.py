@@ -59,6 +59,16 @@ AUTH_MARKERS = frozenset(
         "restricted_dasher_user",
     }
 )
+
+
+def is_model_group_quota_error(reason: str) -> bool:
+    # Match the complete provider message, never prose quoting a rejection.
+    return re.fullmatch(
+        r"(?:Error:[ \t]*)?Model quota exhausted for [a-z0-9_-]+ group[.]?",
+        reason.strip(), re.IGNORECASE,
+    ) is not None
+
+
 QUOTA_TERMINAL_MARKERS = frozenset(
     {
         "quota_exhausted",
@@ -258,12 +268,12 @@ def classify_failure(
     # an eligibility or permission failure. Check it first so a one-off 503 does
     # not land in the auth bucket, which never auto-expires. Quota exhaustion
     # still wins, since that is a real terminal state regardless of transport.
-    if _is_transport_outage(normalized) and not any(
+    if is_model_group_quota_error(normalized) or any(
         marker in normalized for marker in QUOTA_TERMINAL_MARKERS
     ):
-        return FailureDecision(FailureKind.CAPACITY, True, "capacity/unavailable")
-    if any(marker in normalized for marker in QUOTA_TERMINAL_MARKERS):
         return FailureDecision(FailureKind.QUOTA_TERMINAL, False, "quota/terminal")
+    if _is_transport_outage(normalized):
+        return FailureDecision(FailureKind.CAPACITY, True, "capacity/unavailable")
     if any(marker in normalized for marker in CAPACITY_MARKERS):
         return FailureDecision(FailureKind.CAPACITY, True, "capacity/429")
     if any(marker in normalized for marker in AUTH_MARKERS):
