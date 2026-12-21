@@ -20,8 +20,9 @@ dispatch 在 transport I/O 前以 lock 寫入 `UNKNOWN` intent；timeout、程�
 都保留該原鍵供查核。僅 `FAILED(retryable=True, NOT_APPLIED)` 可用完全相同 payload 重派；
 `REVERSED`、不可重試失敗、`PENDING` 及 `UNKNOWN` 都固定原紀錄。查核取得外部 reference 後
 會更新 intent 的 correlation reference。`IdempotencyStore.snapshot()` 在 lock 內只擷取獨立
-records，`from_snapshot()`／`restore()` 一律建立本程序新 `RLock`；因此 restart／spawn 演練只交接
-tenant、store、帳號、原鍵、hash、結果及計數，不會傳遞程序鎖。這個 SDK ledger 是 process-level
+records，`from_snapshot()`／`restore()` 一律建立本程序新 `RLock`，而 `IdempotencyStore.__reduce__`
+也只會交接 snapshot 並於接收端重建鎖；因此 restart／spawn 演練只交接 tenant、store、帳號、原鍵、
+hash、結果及計數，不會傳遞程序鎖。這個 SDK ledger 是 process-level
 合成測試防線，不是正式持久帳本；正式帳本、憑證與每次 provider I/O evidence 仍由 execution/onboarding
 的受控環境保存。能力收據維持
 `SIMULATION` 且去識別，不能啟用 production。
@@ -53,10 +54,10 @@ tenant、store、帳號、原鍵、hash、結果及計數，不會傳遞程序�
 | --- | --- | --- | --- | --- |
 | `capability_scope` | `ControlledProviderAdapter._require_scope/_require_verified`、`dispatch/query/reconcile`、`IdempotencyStore._key` | review baseline `4c9f34f092c03659ce05b0b7752a2d4b830ace33` 的共享帳號跨店點同 key 會重用／覆寫紀錄；本候選將 `store_id` 納入 key，兩店可各自 dispatch 與 reconcile。`PRODUCTION`、`prod`、`staging` 皆在帳號建構時拒絕；production proof 僅接受 literal `True` | `/tmp/v/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/connectors tests/connector_contract_test.py`：97 passed、22 subtests passed，exit 0 | 未取得任何真實帳號、API 文件選用或商家同意；production 未啟用 |
 | `adapter_results` | `controlled.py` injected `ProviderTransport`、`IdempotencyStore.begin_dispatch/update_result`、`ControlledProviderAdapter.reconcile` | `f417955` timeout 無 ledger 且會二次 dispatch；後續修正版 pre-I/O UNKNOWN intent、PENDING/UNKNOWN convergence、`REVERSED` refund 與 payload 變更皆不重派。本候選另證明 write capability 暫停／撤權後，仍只透過 active 的指定 READ lookup 回查，新的 write 仍受阻 | 同上；`test_controlled_provider_adapter.py` 合成 transport 直接覆蓋 timeout、restart、PENDING、refund、read query、跨店隔離與撤權回查 | transport 是合成邊界；未測真實 PMS/OTA/支付/供應商/通知端點，亦未測真實（非合成）partial-success payload |
-| `provider_ledger` | `capability_receipt.py`、`ProviderAccount`、`provider_status(tenant_id, store_id)`、`IdempotencyStore.snapshot/restore`；本文件 SIMULATION 限制 | #305 的 spawn 會嘗試傳遞 `RLock` 而失敗；本候選以兩個 booking/refund ledger 在新 interpreter 還原，核對 tenant/store/原鍵/hash/UNKNOWN 結果與建立/呼叫次數，異內容仍拒絕。並行同鍵只派送一次，UNKNOWN 僅能以原鍵查核 | `/tmp/fvenv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/connectors tests/connector_contract_test.py`：99 passed、22 subtests passed，exit 0 | SDK ledger 僅 process-level；正式持久 receipt、通知恢復與逐操作 production evidence 交 execution/onboarding 與 VOICE-E2E-TRAVEL-01 |
+| `provider_ledger` | `capability_receipt.py`、`ProviderAccount`、`provider_status(tenant_id, store_id)`、`IdempotencyStore.snapshot/restore/__reduce__`；本文件 SIMULATION 限制 | #305 的 spawn 曾嘗試傳遞 `RLock` 而失敗；修正後直接 pickle ledger，並以 `ProcessPoolExecutor(spawn)` 傳遞 recovery 的 booking/OTA mock `._store`，在接收端核對 key/hash/status/count。既有兩個 booking/refund UNKNOWN ledger 回歸仍核對 tenant/store/原鍵/hash/UNKNOWN、異內容拒絕與同鍵並行只派送一次。 | `/tmp/fvenv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/connectors tests/connector_contract_test.py`：100 passed、22 subtests passed，exit 0；`python3 scripts/check_secret_hygiene.py`、`git diff --check origin/dev`：exit 0 | SDK ledger 僅 process-level；正式持久 receipt、通知恢復與逐操作 production evidence 交 execution/onboarding 與 VOICE-E2E-TRAVEL-01 |
 
 完整非 DB 合成回歸：`/tmp/fvenv/bin/python -B -m pytest -p no:cacheprovider -q tests --ignore=tests/db`
-在 Python 3.12 環境得到 `3355 passed, 407 subtests passed`（1390 warnings，exit 0）。資料庫、瀏覽器、
+在 Python 3.12 環境得到 `3356 passed, 407 subtests passed`（1390 warnings，exit 0）。資料庫、瀏覽器、
 真實供應商與上線驗收未執行；本卡不持有真實帳號、文件選用或商家同意。
 
 依據 [SD 外部核對契約](../../../docs/sd/connector-result-and-reconciliation.md)、

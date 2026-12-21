@@ -98,6 +98,16 @@ class IdempotencyStore:
         store.restore(snapshot)
         return store
 
+    def __reduce__(self):
+        """Serialize records, never the process-local ``RLock``.
+
+        Recovery rehearsal passes mock ``._store`` instances through a
+        ``spawn`` process boundary.  A snapshot remains useful for explicit
+        handoffs, but the store itself must also reconstruct a fresh lock
+        when Python's process machinery pickles that mock state.
+        """
+        return (self.from_snapshot, (self.snapshot(),))
+
     @staticmethod
     def _key(
         tenant_id: str, account_id: str, environment: str, capability_key: str, business_key: str,

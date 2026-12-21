@@ -1,7 +1,7 @@
 """Synthetic contract tests for the configurable official-adapter boundary."""
 from dataclasses import replace
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import base64
 import json
 import pickle
@@ -91,6 +91,19 @@ print(json.dumps({
         [sys.executable, "-c", probe, encoded, scope], cwd=ROOT, check=True, text=True, capture_output=True, timeout=15,
     )
     return json.loads(completed.stdout)
+
+
+def _spawn_store_record(store: IdempotencyStore, scope: tuple[str, str, str, str, str, str | None]) -> dict:
+    """Top-level worker so the store is pickled by ProcessPoolExecutor(spawn)."""
+    record = store.get(*scope)
+    assert record is not None
+    return {
+        "request_hash": record.request_hash,
+        "external_reference": record.external_reference,
+        "result_status": record.result.status,
+        "created_count": record.created_count,
+        "call_count": record.call_count,
+    }
 
 
 def test_unselected_provider_is_inventory_only_and_cannot_call_transport():
@@ -248,6 +261,17 @@ def test_two_ledger_snapshots_round_trip_across_spawn_with_original_keys_and_res
     booking_snapshot, refund_snapshot = booking_ledger.snapshot(), refund_ledger.snapshot()
     assert pickle.loads(pickle.dumps(booking_snapshot)) == booking_snapshot
     assert pickle.loads(pickle.dumps(refund_snapshot)) == refund_snapshot
+    booking_scope = ("tenant-a", "account-a", "sandbox", "booking.create", "booking-key", "store-a")
+    booking_direct = pickle.loads(pickle.dumps(booking_ledger))
+    assert _spawn_store_record(booking_direct, booking_scope) == {
+        "request_hash": request_hash({"room": "r"}), "external_reference": "booking-ext", "result_status": "UNKNOWN",
+        "created_count": 1, "call_count": 1,
+    }
+    with ProcessPoolExecutor(max_workers=1, mp_context=__import__("multiprocessing").get_context("spawn")) as pool:
+        assert pool.submit(_spawn_store_record, booking_ledger, booking_scope).result() == {
+            "request_hash": request_hash({"room": "r"}), "external_reference": "booking-ext", "result_status": "UNKNOWN",
+            "created_count": 1, "call_count": 1,
+        }
     booking_after = _fresh_process_record(booking_snapshot, "booking.create", "booking-key")
     refund_after = _fresh_process_record(refund_snapshot, "refund.create", "refund-key")
     assert booking_after == {
@@ -262,6 +286,38 @@ def test_two_ledger_snapshots_round_trip_across_spawn_with_original_keys_and_res
         IdempotencyStore.from_snapshot(refund_snapshot).reuse(
             "tenant-a", "account-a", "sandbox", "refund.create", "refund-key", request_hash({"amount": 11}), "store-a"
         )
+
+
+def test_idempotency_stores_pickle_directly_and_through_recovery_spawn_boundary():
+    """#305 returns these real recovery-mock stores from a spawned worker."""
+    from scripts.full_v1_recovery import (
+        SESSION_ID, ProviderCallRecorder, _make_recording_booking_mock, _make_recording_ota_mock,
+    )
+
+    recorder = ProviderCallRecorder()
+    booking_mock = _make_recording_booking_mock(recorder, "tenant-a")
+    ota_mock = _make_recording_ota_mock(recorder)
+    booking_mock.create_booking("tenant-a", "booking-key", SESSION_ID, 1, NOW)
+    ota_mock.submit_publication("tenant-a", "publication-key", "OTA", "service-v1", NOW)
+
+    booking_scope = ("tenant-a", booking_mock._account_id, booking_mock._environment,
+                     "booking.create", "booking-key", None)
+    ota_scope = ("tenant-a", ota_mock._account_id, ota_mock._environment,
+                 "publication.update", "publication-key", None)
+    booking_direct = pickle.loads(pickle.dumps(booking_mock._store))
+    ota_direct = pickle.loads(pickle.dumps(ota_mock._store))
+    assert booking_direct is not booking_mock._store
+    assert booking_direct.get(*booking_scope).request_hash == request_hash({"session_id": SESSION_ID, "party_size": 1})
+    assert ota_direct.get(*ota_scope).request_hash == request_hash({"channel": "OTA", "service_version": "service-v1"})
+
+    context = __import__("multiprocessing").get_context("spawn")
+    with ProcessPoolExecutor(max_workers=2, mp_context=context) as pool:
+        booking_after = pool.submit(_spawn_store_record, booking_mock._store, booking_scope).result()
+        ota_after = pool.submit(_spawn_store_record, ota_mock._store, ota_scope).result()
+    assert booking_after["created_count"] == booking_after["call_count"] == 1
+    assert ota_after["created_count"] == ota_after["call_count"] == 1
+    assert booking_after["result_status"] == "SUCCEEDED"
+    assert ota_after["result_status"] == "PENDING"
 
 
 def test_snapshot_restore_keeps_unknown_reconcile_only_and_concurrent_retries_dispatch_once():
