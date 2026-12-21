@@ -134,3 +134,20 @@ class ReadTools:
         else:
             raise PermissionError("not a permitted read")
         return dict(binding=deepcopy(b), tool=output["tool"], result=result)
+
+
+def gateway_tools():
+    """同一份工具名稱與參數投影至 Gateway，訂位即使只是提案仍套用寫入防護。"""
+    from connectors.voice_gateway.types import ToolDefinition, ToolSideEffect
+
+    descriptions = {
+        "quote.lookup": "依本案已知條件即時查價與名額",
+        "booking.propose": "請求服務端核對已批准的訂位提案",
+        "receipt.lookup": "查詢原操作收據",
+        SEARCH: "查詢已核准的一般知識",
+    }
+    return tuple(ToolDefinition(
+        name=name, description=descriptions[name], schema_version=VERSION,
+        side_effect=ToolSideEffect.MUTATE if name == "booking.propose" else ToolSideEffect.READ,
+        required_params=("query",) if name == SEARCH else (),
+    ) for name in (*TOOLS, SEARCH))

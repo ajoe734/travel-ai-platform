@@ -94,3 +94,16 @@ def test_knowledge_search_bound_to_current_session():
     source.retrieve.reset_mock()
     assert read(context, faq.REQUEST)["result"]["status"] == "UNKNOWN"
     source.retrieve.assert_not_called()
+
+
+def test_gateway_uses_same_version_parameters_and_write_gate():
+    schema = Draft202012Validator(tools.catalog())
+    definitions = tools.gateway_tools()
+    assert {item.name for item in definitions} == {
+        "knowledge.search", "quote.lookup", "booking.propose", "receipt.lookup"}
+    for item in definitions:
+        assert item.schema_version == tools.VERSION
+        assert item.side_effect.value == ("MUTATE" if item.name == "booking.propose" else "READ")
+        args = dict.fromkeys(item.required_params, "早餐")
+        schema.validate({"output": dict(tool=item.name, **args)})
+        assert not schema.is_valid({"output": dict(tool=item.name, confirmed=True, **args)})
