@@ -114,3 +114,53 @@ def build_agent_context(*, tenant_id: str, environment: str, binding: dict, leas
         check_proposal(proposal, current=proposal, context=context, lease=lease, link=link,
                        tenant_id=tenant_id, environment=environment, now=now)
     return deepcopy(context)
+
+
+def read_booking_receipts(conn, binding):
+    """供 Agent View 在 store_transaction 內重建。只取各任務最新觀察，不重送或取得執行權。"""
+    from db.repository import conversation_repository as threads, execution_repository
+    from services.authorization.identity_link_reader import PostgresIdentityLinkReader
+    from services.conversations.identity_link import authorize_current_link
+
+    tenant, environment = threads.lock_thread(conn, binding["thread"]["id"])
+    _validate("Binding", binding, tenant)
+    if binding["environment"] != environment or binding["purpose"] != "BOOK":
+        raise PermissionError("booking receipt scope")
+    authorize_current_link(binding, tenant_id=tenant, read_current=PostgresIdentityLinkReader(conn, binding))
+    history = execution_repository.booking_receipt_history(
+        conn, tenant_id=tenant, thread_id=binding["thread"]["id"], case_id=binding["case"]["id"],
+        work_id=binding["work"]["id"], revision=binding["thread_revision"])
+    return _latest_booking_receipts(binding, history)
+
+
+def _latest_booking_receipts(binding, history):
+    from services.authorization.canonical_json import payload_hash
+
+    rows = []
+    previous = 0
+    for event, payload in history:
+        if (not payload or not previous < event["sequence"] <= binding["thread_revision"]
+                or event["retention"] != "RETAINED"):
+            raise ValueError("missing or ambiguous receipt history")
+        previous = event["sequence"]
+        row = ScopedReceipt(binding, **payload)
+        result = row.result
+        original = result["binding"]
+        if (event["content_hash"] != payload_hash(result) or event["event_id"] != result["receipt"]["id"]
+                or event["content_ref"] != result["receipt"] or event["correlation_id"] != result["task"]["id"]
+                or original["thread_revision"] >= previous
+                or any(event[k] != result[k] for k in ("task", "business_key", "request_hash",
+                                                       "proposal", "proposal_revision"))
+                or any(event[k] != original[k] for k in ("tenant_id", "case", "work", "session",
+                                                         "identity_grant", "owner_epoch", "owner_revision"))
+                or original["thread"] != binding["thread"]):
+            raise ValueError("receipt event mismatch")
+        rows.append(row)
+    # 先核對所有可讀收據的提案與原鍵，避免最新版遮蔽衝突。序號取自主線，不依 UUID 排序。
+    visible, _ = _accepted_receipts(rows, binding)
+    ids = {ref["id"] for ref in visible}
+    latest = {}
+    for row in rows:
+        if row.result["receipt"]["id"] in ids:
+            latest[row.result["task"]["id"]] = row
+    return deepcopy(list(latest.values()))

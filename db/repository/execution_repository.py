@@ -608,3 +608,22 @@ def list_trusted_external_refs_for_work(
         if ext_ref:
             out.setdefault(str(task_id), []).append(str(ext_ref))
     return out
+
+
+def booking_receipt_history(conn, *, tenant_id, thread_id, case_id, work_id, revision):
+    """呼叫端已鎖定主線。保留缺少 outbox 的事件，避免退回舊狀態。"""
+    if conn.execute("""SELECT coalesce(max(sequence),0) FROM conversation_event
+                       WHERE tenant_id=%s AND thread_id=%s""",
+                    (tenant_id, thread_id)).fetchone() != (revision,):
+        raise ValueError("stale receipt projection")
+    return conn.execute(
+        """SELECT e.envelope, o.payload
+           FROM conversation_event e LEFT JOIN outbox_event o
+             ON (o.tenant_id,o.aggregate_id,o.causation_id,o.correlation_id)
+              = (e.tenant_id,e.thread_id,e.id,e.task_id)
+            AND o.aggregate_type='Thread' AND o.event_type='Thread.ToolResult'
+            AND o.schema_version='1.1'
+           WHERE e.tenant_id=%s AND e.thread_id=%s AND e.case_id=%s AND e.work_id=%s
+             AND e.event_type='TOOL_RECEIPT' AND e.envelope->>'operation'='booking.create'
+             AND e.envelope->>'schema_version'='1.1'
+           ORDER BY e.sequence""", (tenant_id, thread_id, case_id, work_id)).fetchall()
