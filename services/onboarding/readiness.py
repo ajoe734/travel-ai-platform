@@ -22,12 +22,24 @@ OPERATIONS = {
 }
 
 
+# Attribute absence is the sole legacy connector shape: it means the account
+# contract predates an independently verified store binding.  ``None``, empty
+# text, and values of another type instead mean a connector did provide the
+# field but failed to provide a usable binding, so they must fail closed.
+_NO_STORE_BINDING_ATTRIBUTE = object()
+
+
 def inspect_operation(progress, field, operation, connector, now):
     if field not in progress.work or operation not in OPERATIONS.get(field, ()):
         raise ValueError("操作不屬於此工作")
     ref = progress.operation_source(field)
-    result = dict(field=field, operation=operation, account=ref, mode="SIMULATION",
-                  gaps=[], next_step="ENABLE")
+    # `Scope.merchant_id` is the onboarding store boundary.  Keep it in the
+    # inspected value rather than letting a same-tenant account be silently
+    # reused for another store when an offline result is later replayed.
+    result = dict(field=field, operation=operation, account=ref,
+                  scope=dict(tenant_id=progress.scope.tenant_id,
+                             store_id=progress.scope.merchant_id),
+                  mode="SIMULATION", gaps=[], next_step="ENABLE")
     if not ref:
         result.update(gaps=["CONFLICT" if field in progress.conflicts else "NO_SOURCE"],
                       next_step="SELECT_SOURCE" if field in progress.conflicts else "CONNECT")
@@ -44,6 +56,29 @@ def inspect_operation(progress, field, operation, connector, now):
         return result
     if (account.tenant_id, account.account_id) != (progress.scope.tenant_id, ref):
         raise PermissionError("帳號歸屬不符")
+    # Source.scope only identifies the onboarding snapshot and is constrained
+    # to progress.scope; it cannot prove this external account was connected
+    # for that store.  A connector must expose an independently verified
+    # account store binding.  Do not manufacture it from tenant/account:
+    # 0014 has no provider-account store field.  The legacy tenant-as-store
+    # shape remains compatible only while the connector has no independent
+    # store binding.  Once it supplies one, it is authoritative even when the
+    # requested store happens to have the same identifier as the tenant.
+    store_binding_gap = False
+    account_store_id = getattr(account, "store_id", _NO_STORE_BINDING_ATTRIBUTE)
+    if account_store_id is _NO_STORE_BINDING_ATTRIBUTE:
+        # An old account shape without this field can only use the historic
+        # tenant-as-store compatibility path.  Multi-store scope still needs
+        # an independently verified binding.
+        if progress.scope.merchant_id != progress.scope.tenant_id:
+            gaps.append("MISSING_STORE_BINDING")
+            store_binding_gap = True
+    elif not isinstance(account_store_id, str) or not account_store_id.strip():
+        gaps.append("MISSING_STORE_BINDING")
+        store_binding_gap = True
+    elif account_store_id != progress.scope.merchant_id:
+        gaps.append("WRONG_STORE_BINDING")
+        store_binding_gap = True
     descriptor = connector.describe_capability(operation)
     observation = CapabilityObservation.observe(descriptor)
     result.update(capability=asdict(observation), contract_version=account.contract_version,
@@ -64,7 +99,9 @@ def inspect_operation(progress, field, operation, connector, now):
         gaps.append("UNVERIFIED")
     else:
         result["verification"] = asdict(proof)
-    if gaps:
+    if store_binding_gap:
+        result["next_step"] = "VERIFY_STORE"
+    elif gaps:
         result["next_step"] = ("AUTHORIZE" if any(g.startswith(("AUTHORIZATION_", "CONSENT_"))
                                or g == "MISSING_AUTHORIZATION" for g in gaps) else "USE_DESIGNATED_SOURCE")
     return result
@@ -73,6 +110,10 @@ def inspect_operation(progress, field, operation, connector, now):
 def evaluate(item, policy, activation):
     """只在版本、帳號、證據和政策均相符時保留啟用狀態。"""
     row = dict(item, policy=policy, gaps=list(item["gaps"]))
+    # Onboarding is an offline rehearsal only.  A receipt from it must never
+    # become an activation token for a production account.
+    if item.get("mode") != "SIMULATION" or item.get("environment") not in ("test", "sandbox"):
+        row["gaps"].append("SIMULATION_ONLY")
     if not policy:
         row["gaps"].append("MISSING_POLICY")
         if not item["gaps"]:
