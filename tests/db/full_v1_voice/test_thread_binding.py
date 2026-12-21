@@ -415,8 +415,9 @@ def test_populated_voice_upgrade_and_refused_downgrade(voice_upgrade_database, t
         before = binding_snapshot(admin)
         versions = migrate.applied_versions(admin)
         assert "0016" in versions
-        with pytest.raises((psycopg.errors.CheckViolation, psycopg.errors.RaiseException)):
+        with pytest.raises(psycopg.errors.CheckViolation) as blocked:
             migrate.downgrade(admin, migrations, "0015")
+        assert blocked.value.diag.constraint_name == "voice_session_transport_check"
         admin.execute("ROLLBACK")
         assert migrate.applied_versions(admin) == versions
         assert binding_snapshot(admin) == before
