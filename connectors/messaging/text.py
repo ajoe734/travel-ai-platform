@@ -18,6 +18,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 import re
+from types import MappingProxyType
 from typing import Any, Literal
 
 from connectors.base import Connector
@@ -48,17 +49,22 @@ SOURCE_USAGES = frozenset({"ACTIVE", "HISTORICAL_ONLY"})
 MEDIA_KINDS = frozenset({"IMAGE", "DOCUMENT", "AUDIO", "VIDEO"})
 SESSION_STATUSES = frozenset({"CONNECTING", "ACTIVE", "TRANSFERRING", "DISCONNECTED", "CLOSED"})
 DELIVERY_ACTOR_KINDS = frozenset({"CHANNEL_PRINCIPAL", "SYSTEM"})
+OPT_IN_STATUSES = frozenset({"GRANTED", "NOT_GRANTED", "REVOKED", "EXPIRED"})
+EXTERNAL_CLOSE_STATUSES = frozenset({"CLOSED", "RESOLVED"})
 
 CAPABILITY_INBOUND = "text.inbound"
 CAPABILITY_OUTBOUND = "text.outbound"
 CAPABILITY_DELIVERY_RECEIPT = "text.delivery_receipt"
 CAPABILITY_READ_RECEIPT = "text.read_receipt"
-TEXT_CAPABILITY_KEYS = (
-    CAPABILITY_INBOUND,
-    CAPABILITY_OUTBOUND,
-    CAPABILITY_DELIVERY_RECEIPT,
-    CAPABILITY_READ_RECEIPT,
+TEXT_CAPABILITY_SIDE_EFFECTS: Mapping[str, SideEffect] = MappingProxyType(
+    {
+        CAPABILITY_INBOUND: SideEffect.READ,
+        CAPABILITY_OUTBOUND: SideEffect.WRITE,
+        CAPABILITY_DELIVERY_RECEIPT: SideEffect.READ,
+        CAPABILITY_READ_RECEIPT: SideEffect.READ,
+    }
 )
+TEXT_CAPABILITY_KEYS = tuple(TEXT_CAPABILITY_SIDE_EFFECTS)
 
 ALLOWED_ATTACHMENT_VISIBILITIES: dict[str, frozenset[str]] = {
     "INQUIRY_ATTACHMENT": frozenset({"traveler_visible", "internal", "restricted"}),
@@ -150,6 +156,10 @@ class ScopeMismatchError(TextMappingError):
     """租戶、帳號、環境、渠道、producer 或 session／conversation／case 範圍不符。"""
 
 
+class ChannelOptInError(PermissionError):
+    """文字渠道 opt-in 缺失、未授權、已撤回、已到期或範圍不符。"""
+
+
 class ReplayConflictError(TextMappingError):
     """同一來源事件鍵出現不同內容或不同歸屬，必須隔離不得覆寫或重送。"""
 
@@ -208,14 +218,18 @@ def _require_sha256(value: object, label: str) -> str:
     return value
 
 
-def _require_timestamp(value: object, label: str) -> str:
+def _parse_timestamp(value: object, label: str) -> datetime:
     if type(value) is not str or _TIMESTAMP_RE.fullmatch(value) is None:
         raise EnvelopeValidationError(f"{label} must be an ISO-8601 timestamp with timezone")
     try:
-        datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
+        return datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
     except ValueError as exc:
         raise EnvelopeValidationError(f"{label} is not a valid calendar timestamp") from exc
-    return value
+
+
+def _require_timestamp(value: object, label: str) -> str:
+    _parse_timestamp(value, label)
+    return value  # type: ignore[return-value]
 
 
 def _require_pos_int(value: object, label: str) -> int:
@@ -287,6 +301,29 @@ def missing_capability_dimensions(descriptor: CapabilityDescriptor) -> tuple[str
     return tuple(missing)
 
 
+def text_capability_side_effect(capability_key: str) -> SideEffect:
+    """回傳正式文字操作鍵對應的預期 SideEffect。"""
+    expected = TEXT_CAPABILITY_SIDE_EFFECTS.get(capability_key)
+    if expected is None:
+        raise EnvelopeValidationError(f"unsupported text capability_key: {capability_key!r}")
+    return expected
+
+
+def _text_capability_mismatches(
+    capability_key: str,
+    descriptor: CapabilityDescriptor,
+    expected_side_effect: SideEffect,
+) -> tuple[str, ...]:
+    """回傳單一能力描述不符正式操作契約的所有條件（四維、能力鍵與讀寫條件）。"""
+    mismatches = list(missing_capability_dimensions(descriptor))
+    if descriptor.capability_key != capability_key:
+        mismatches.append(f"capability_key={descriptor.capability_key}")
+    if descriptor.side_effect is not expected_side_effect:
+        actual = getattr(descriptor.side_effect, "value", str(descriptor.side_effect))
+        mismatches.append(f"side_effect={actual}")
+    return tuple(mismatches)
+
+
 def _capability_gap_code(capability_key: str, dimension: str | None = None) -> str:
     """將正式能力鍵與四維狀態轉為穩定、可呈現的缺件識別碼。"""
     key = capability_key.replace(".", "_")
@@ -296,14 +333,14 @@ def _capability_gap_code(capability_key: str, dimension: str | None = None) -> s
 def _account_capability_gaps(
     capabilities: Mapping[str, CapabilityDescriptor],
 ) -> tuple[ChannelCapabilityGap, ...]:
-    """逐一摘要文字帳號的正式能力鍵與不可呼叫維度。
+    """逐一摘要文字帳號的正式能力鍵與不可呼叫條件。
 
     ``None`` 表示呼叫端採用既有合成預設；空 mapping 則是帳號明示沒有
     能力證據，兩者不能混為一談。未知鍵保留在摘要的 capabilities 中，但不會
     取代四個正式文字操作的證據。
     """
     gaps: list[ChannelCapabilityGap] = []
-    for capability_key in TEXT_CAPABILITY_KEYS:
+    for capability_key, expected_side_effect in TEXT_CAPABILITY_SIDE_EFFECTS.items():
         descriptor = capabilities.get(capability_key)
         if descriptor is None:
             gaps.append(
@@ -315,15 +352,38 @@ def _account_capability_gaps(
                 )
             )
             continue
-        for dimension in missing_capability_dimensions(descriptor):
-            gaps.append(
-                ChannelCapabilityGap(
-                    code=_capability_gap_code(capability_key, dimension),
-                    area="account_availability",
-                    summary=f"帳號的 {capability_key} 未滿足 {dimension}。",
-                    contract_ref="docs/sd/connector-result-and-reconciliation.md#2",
+        for mismatch in _text_capability_mismatches(
+            capability_key, descriptor, expected_side_effect
+        ):
+            if mismatch.startswith("capability_key="):
+                actual = mismatch.split("=", 1)[1]
+                gaps.append(
+                    ChannelCapabilityGap(
+                        code=_capability_gap_code(capability_key, "capability_key_mismatch"),
+                        area="capability",
+                        summary=f"帳號的 {capability_key} 能力鍵錯配（宣告為 {actual!r}，預期為 {capability_key!r}）。",
+                        contract_ref="docs/sd/connector-result-and-reconciliation.md#2",
+                    )
                 )
-            )
+            elif mismatch.startswith("side_effect="):
+                actual = mismatch.split("=", 1)[1]
+                gaps.append(
+                    ChannelCapabilityGap(
+                        code=_capability_gap_code(capability_key, mismatch),
+                        area="capability",
+                        summary=f"帳號的 {capability_key} 宣告 side_effect={actual}，但正式操作需要 {expected_side_effect.value}。",
+                        contract_ref="docs/sd/connector-result-and-reconciliation.md#2",
+                    )
+                )
+            else:
+                gaps.append(
+                    ChannelCapabilityGap(
+                        code=_capability_gap_code(capability_key, mismatch),
+                        area="account_availability",
+                        summary=f"帳號的 {capability_key} 未滿足 {mismatch}。",
+                        contract_ref="docs/sd/connector-result-and-reconciliation.md#2",
+                    )
+                )
     return tuple(gaps)
 
 
@@ -359,15 +419,15 @@ def default_text_capabilities(
             side_effect=side_effect,
         )
 
+    support_by_key = {
+        CAPABILITY_INBOUND: True,
+        CAPABILITY_OUTBOUND: True,
+        CAPABILITY_DELIVERY_RECEIPT: delivery_receipt_supported,
+        CAPABILITY_READ_RECEIPT: read_supported,
+    }
     return {
-        CAPABILITY_INBOUND: _desc(CAPABILITY_INBOUND, SideEffect.READ, True),
-        CAPABILITY_OUTBOUND: _desc(CAPABILITY_OUTBOUND, SideEffect.WRITE, True),
-        CAPABILITY_DELIVERY_RECEIPT: _desc(
-            CAPABILITY_DELIVERY_RECEIPT, SideEffect.READ, delivery_receipt_supported
-        ),
-        CAPABILITY_READ_RECEIPT: _desc(
-            CAPABILITY_READ_RECEIPT, SideEffect.READ, read_supported
-        ),
+        key: _desc(key, side_effect, support_by_key[key])
+        for key, side_effect in TEXT_CAPABILITY_SIDE_EFFECTS.items()
     }
 
 
@@ -464,6 +524,7 @@ class VerifiedInboundTextEnvelope:
     visibility: Literal["traveler_visible", "internal", "restricted"] = "traveler_visible"
     retention: Literal["RETAINED", "METADATA_ONLY"] = "RETAINED"
     content_ref_id: str | None = None
+    external_inbox_ref: str | None = None
 
     def __post_init__(self) -> None:
         ensure_supported_text_channel(self.channel_type)
@@ -491,6 +552,8 @@ class VerifiedInboundTextEnvelope:
             not isinstance(item, VerifiedTextAttachment) for item in self.attachments
         ):
             raise EnvelopeValidationError("attachments must be a tuple of VerifiedTextAttachment")
+        if self.external_inbox_ref is not None:
+            _require_nonblank(self.external_inbox_ref, "external_inbox_ref")
         if type(self.text) is not str:
             raise EnvelopeValidationError("text must be a string")
         if not self.text.strip() and not self.attachments:
@@ -520,6 +583,7 @@ class VerifiedDeliveryReceiptEnvelope:
     read_evidence_ref_id: str | None = None
     retention: Literal["RETAINED", "METADATA_ONLY"] = "METADATA_ONLY"
     content_ref_id: str | None = None
+    external_inbox_ref: str | None = None
 
     def __post_init__(self) -> None:
         ensure_supported_text_channel(self.channel_type)
@@ -540,6 +604,8 @@ class VerifiedDeliveryReceiptEnvelope:
         _require_timestamp(self.received_at, "received_at")
         _require_raw_source(self.raw_source)
         _require_retention_ref(self.retention, self.content_ref_id)
+        if self.external_inbox_ref is not None:
+            _require_nonblank(self.external_inbox_ref, "external_inbox_ref")
         if self.external_ref is not None:
             _require_nonblank(self.external_ref, "external_ref")
         if self.receipt_kind in ("ACCEPTED", "DELIVERED", "READ") and self.external_ref is None:
@@ -551,6 +617,152 @@ class VerifiedDeliveryReceiptEnvelope:
             raise EnvelopeValidationError(
                 "only READ receipts may include read_at or read_evidence_ref_id"
             )
+
+
+@dataclass(frozen=True)
+class VerifiedExternalConversationCloseEnvelope:
+    """已通過上游驗簽與租戶路由的外部客服台關單／結案通知封套。
+
+    外部客服台關閉對話只能關閉對應 ``ChannelSession``，不得自動結束未完成
+    ``Work`` 或 ``Case``。
+    """
+
+    tenant_id: str
+    account_id: str
+    environment: str
+    channel_type: str
+    producer: str
+    source_event_id: str
+    external_conversation_ref: str
+    provider_session_ref: str
+    external_status: Literal["CLOSED", "RESOLVED"]
+    occurred_at: str
+    received_at: str
+    raw_source: dict[str, Any]
+    signature_verified: bool
+    signature_ref: str
+    external_inbox_ref: str | None = None
+
+    def __post_init__(self) -> None:
+        ensure_supported_text_channel(self.channel_type)
+        if type(self.signature_verified) is not bool or self.signature_verified is not True:
+            raise EnvelopeValidationError("signature_verified must be True before mapping")
+        _require_nonblank(self.signature_ref, "signature_ref")
+        _require_uuid(self.tenant_id, "tenant_id")
+        _require_uuid(self.account_id, "account_id")
+        if type(self.environment) is not str or self.environment not in ENVIRONMENTS:
+            raise EnvelopeValidationError(f"unsupported environment: {self.environment!r}")
+        _require_nonblank(self.producer, "producer")
+        _require_nonblank(self.source_event_id, "source_event_id")
+        _require_nonblank(self.external_conversation_ref, "external_conversation_ref")
+        _require_nonblank(self.provider_session_ref, "provider_session_ref")
+        if type(self.external_status) is not str or self.external_status not in EXTERNAL_CLOSE_STATUSES:
+            raise EnvelopeValidationError(f"unsupported external_status: {self.external_status!r}")
+        _require_timestamp(self.occurred_at, "occurred_at")
+        _require_timestamp(self.received_at, "received_at")
+        _require_raw_source(self.raw_source)
+        if self.external_inbox_ref is not None:
+            _require_nonblank(self.external_inbox_ref, "external_inbox_ref")
+
+
+@dataclass(frozen=True)
+class ChannelOptIn:
+    """文字渠道旅客聯繫同意紀錄（獨立於帳號技術能力與商家同意）。"""
+
+    tenant_id: str
+    account_id: str
+    environment: str
+    channel_type: str
+    external_actor_ref: str
+    status: Literal["GRANTED", "NOT_GRANTED", "REVOKED", "EXPIRED"]
+    purpose: str
+    evidence_ref_id: str | None = None
+    granted_at: str | None = None
+    expires_at: str | None = None
+    revoked_at: str | None = None
+    external_inbox_ref: str | None = None
+
+    def __post_init__(self) -> None:
+        ensure_supported_text_channel(self.channel_type)
+        _require_uuid(self.tenant_id, "opt_in.tenant_id")
+        _require_uuid(self.account_id, "opt_in.account_id")
+        if type(self.environment) is not str or self.environment not in ENVIRONMENTS:
+            raise EnvelopeValidationError(f"unsupported environment: {self.environment!r}")
+        _require_nonblank(self.external_actor_ref, "opt_in.external_actor_ref")
+        if type(self.status) is not str or self.status not in OPT_IN_STATUSES:
+            raise EnvelopeValidationError(f"unsupported opt-in status: {self.status!r}")
+        _require_nonblank(self.purpose, "opt_in.purpose")
+        if self.evidence_ref_id is not None:
+            _require_uuid(self.evidence_ref_id, "opt_in.evidence_ref_id")
+        if self.granted_at is not None:
+            _require_timestamp(self.granted_at, "opt_in.granted_at")
+        if self.expires_at is not None:
+            _require_timestamp(self.expires_at, "opt_in.expires_at")
+        if self.revoked_at is not None:
+            _require_timestamp(self.revoked_at, "opt_in.revoked_at")
+        if self.external_inbox_ref is not None:
+            _require_nonblank(self.external_inbox_ref, "opt_in.external_inbox_ref")
+        if self.status == "GRANTED":
+            if self.evidence_ref_id is None or self.granted_at is None or self.revoked_at is not None:
+                raise EnvelopeValidationError(
+                    "GRANTED opt-in requires evidence_ref_id, granted_at, and no revoked_at"
+                )
+        if self.status == "REVOKED" and self.revoked_at is None:
+            raise EnvelopeValidationError("REVOKED opt-in requires revoked_at")
+        if self.granted_at is not None and self.expires_at is not None:
+            if _parse_timestamp(self.granted_at, "opt_in.granted_at") >= _parse_timestamp(
+                self.expires_at, "opt_in.expires_at"
+            ):
+                raise EnvelopeValidationError("opt_in.granted_at must be earlier than expires_at")
+
+
+def check_channel_opt_in(
+    opt_in: ChannelOptIn,
+    *,
+    adapter: TextChannelAdapter,
+    external_actor_ref: str,
+    purpose: str,
+    now: str,
+) -> None:
+    """以可信服務端時鐘核對旅客文字渠道 opt-in 範圍與有效狀態。"""
+    if not isinstance(opt_in, ChannelOptIn):
+        raise ChannelOptInError("channel_opt_in must be a ChannelOptIn record")
+    _require_nonblank(external_actor_ref, "opt_in_actor_ref")
+    _require_nonblank(purpose, "opt_in_purpose")
+    now_dt = _parse_timestamp(now, "now")
+
+    scope_checks = (
+        ("tenant_id", opt_in.tenant_id, adapter.tenant_id),
+        ("account_id", opt_in.account_id, adapter.account_id),
+        ("environment", opt_in.environment, adapter.environment),
+        ("channel_type", opt_in.channel_type.strip().upper(), adapter.channel_type),
+        ("external_actor_ref", opt_in.external_actor_ref, external_actor_ref),
+        ("purpose", opt_in.purpose, purpose),
+    )
+    for field_name, actual, expected in scope_checks:
+        if actual != expected:
+            raise ChannelOptInError(
+                f"channel opt-in {field_name} {actual!r} does not match {expected!r}"
+            )
+    if opt_in.external_inbox_ref != adapter.external_inbox_ref:
+        raise ChannelOptInError(
+            f"channel opt-in external_inbox_ref {opt_in.external_inbox_ref!r} does not match "
+            f"{adapter.external_inbox_ref!r}"
+        )
+    if (
+        opt_in.status != "GRANTED"
+        or opt_in.revoked_at is not None
+        or opt_in.evidence_ref_id is None
+        or opt_in.granted_at is None
+    ):
+        raise ChannelOptInError(f"channel opt-in is not granted (status={opt_in.status})")
+    granted_dt = _parse_timestamp(opt_in.granted_at, "opt_in.granted_at")
+    if now_dt < granted_dt:
+        raise ChannelOptInError("channel opt-in is not yet effective")
+    if opt_in.expires_at is not None:
+        expires_dt = _parse_timestamp(opt_in.expires_at, "opt_in.expires_at")
+        if now_dt >= expires_dt:
+            raise ChannelOptInError("channel opt-in expired")
 
 
 @dataclass(frozen=True)
@@ -629,6 +841,7 @@ class TextChannelAdapter(Connector):
         channel_type: str,
         producer: str,
         capabilities: Mapping[str, CapabilityDescriptor] | None = None,
+        external_inbox_ref: str | None = None,
     ) -> None:
         normalized_channel = ensure_supported_text_channel(channel_type)
         _require_uuid(tenant_id, "tenant_id")
@@ -636,11 +849,14 @@ class TextChannelAdapter(Connector):
         if type(environment) is not str or environment not in ENVIRONMENTS:
             raise EnvelopeValidationError(f"unsupported environment: {environment!r}")
         _require_nonblank(producer, "producer")
+        if external_inbox_ref is not None:
+            _require_nonblank(external_inbox_ref, "external_inbox_ref")
         self._tenant_id = tenant_id
         self._account_id = account_id
         self._environment = environment
         self._channel_type = normalized_channel
         self._producer = producer
+        self._external_inbox_ref = external_inbox_ref
         super().__init__(
             capabilities
             if capabilities is not None
@@ -668,11 +884,52 @@ class TextChannelAdapter(Connector):
         return self._producer
 
     @property
+    def external_inbox_ref(self) -> str | None:
+        return self._external_inbox_ref
+
+    @property
     def channel_scope_id(self) -> str:
         return f"{self._channel_type}:{self._account_id}:{self._environment}"
 
+    def ensure_capability(
+        self, capability_key: str, side_effect: SideEffect
+    ) -> CapabilityDescriptor:
+        """以統一文字操作契約核對能力鍵、四維可用性與讀寫條件。"""
+        required_side_effect = TEXT_CAPABILITY_SIDE_EFFECTS.get(capability_key)
+        raw_descriptor = self._capabilities.get(capability_key)
+        if raw_descriptor is None:
+            raise CapabilityUnavailableError(
+                capability_key, self.describe_capability(capability_key)
+            )
+        if required_side_effect is not None:
+            if side_effect is not required_side_effect:
+                raise CapabilityUnavailableError(capability_key, raw_descriptor)
+            if _text_capability_mismatches(
+                capability_key, raw_descriptor, required_side_effect
+            ):
+                raise CapabilityUnavailableError(capability_key, raw_descriptor)
+            return super().ensure_capability(capability_key, required_side_effect)
+        if _text_capability_mismatches(capability_key, raw_descriptor, side_effect):
+            raise CapabilityUnavailableError(capability_key, raw_descriptor)
+        return super().ensure_capability(capability_key, side_effect)
+
+    def ensure_text_capability(self, capability_key: str) -> CapabilityDescriptor:
+        """依文字操作統一契約驗證四項正式文字能力之一。"""
+        return self.ensure_capability(
+            capability_key, text_capability_side_effect(capability_key)
+        )
+
+    def capability_summary(self) -> ChannelCapabilitySummary:
+        """回傳此帳號實例在共用契約下的能力與缺件摘要。"""
+        return describe_channel_support(self._channel_type, self._capabilities)
+
     def _check_envelope_scope(
-        self, envelope: VerifiedInboundTextEnvelope | VerifiedDeliveryReceiptEnvelope
+        self,
+        envelope: (
+            VerifiedInboundTextEnvelope
+            | VerifiedDeliveryReceiptEnvelope
+            | VerifiedExternalConversationCloseEnvelope
+        ),
     ) -> None:
         checks = (
             ("tenant_id", envelope.tenant_id, self._tenant_id),
@@ -686,6 +943,11 @@ class TextChannelAdapter(Connector):
                 raise ScopeMismatchError(
                     f"envelope {field} {actual!r} does not match adapter scope {expected!r}"
                 )
+        if envelope.external_inbox_ref != self._external_inbox_ref:
+            raise ScopeMismatchError(
+                f"envelope external_inbox_ref {envelope.external_inbox_ref!r} does not match "
+                f"adapter external_inbox_ref {self._external_inbox_ref!r}"
+            )
 
     def build_inbound_capture(
         self,
@@ -710,17 +972,24 @@ class TextChannelAdapter(Connector):
             text=envelope.text,
             case_id=case_id,
         )
+        receipt_data: dict[str, Any] = {
+            "tenant_id": subject.tenant_id,
+            "channel": subject.channel,
+            "subject_id": subject.subject_id,
+            "source_event_id": message.source_event_id,
+            "conversation_id": message.conversation_id,
+            "case_id": message.case_id,
+        }
         raw_payload: dict[str, Any] = {
             "source": deepcopy(envelope.raw_source),
-            "receipt": {
-                "tenant_id": subject.tenant_id,
-                "channel": subject.channel,
-                "subject_id": subject.subject_id,
-                "source_event_id": message.source_event_id,
-                "conversation_id": message.conversation_id,
-                "case_id": message.case_id,
-            },
+            "receipt": receipt_data,
         }
+        if envelope.external_inbox_ref is not None:
+            # Keep ``receipt`` strictly at the 6 fields required by
+            # ``services.conversations.inbound._validate_receipt``.  Bind the
+            # trusted inbox ref at the envelope top level (same convention as
+            # ``retention``/``media`` in ingress) so it remains covered by raw_hash.
+            raw_payload["external_inbox_ref"] = envelope.external_inbox_ref
         return InboundCapture(
             message=message,
             raw_payload=raw_payload,
@@ -751,7 +1020,7 @@ class TextChannelAdapter(Connector):
         consent_id: str | None = None,
     ) -> MappedInboundText:
         """將已驗證的入站文字及附件封套轉成共用事件結構（1.1）。"""
-        self.ensure_capability(CAPABILITY_INBOUND, SideEffect.READ)
+        self.ensure_text_capability(CAPABILITY_INBOUND)
         if not isinstance(envelope, VerifiedInboundTextEnvelope):
             raise EnvelopeValidationError("envelope must be VerifiedInboundTextEnvelope")
         self._check_envelope_scope(envelope)
@@ -925,11 +1194,20 @@ class TextChannelAdapter(Connector):
 
     def read_receipt_status_without_event(self) -> ReadReceiptEvidence:
         """依帳號能力判定尚未收到已讀回執時的誠實狀態，絕不偽造已讀。"""
-        desc = self.describe_capability(CAPABILITY_READ_RECEIPT)
-        if not desc.is_callable() or desc.side_effect is not SideEffect.READ:
-            missing = missing_capability_dimensions(desc)
-            if desc.side_effect is not SideEffect.READ:
-                missing = (*missing, f"side_effect={desc.side_effect.value}")
+        expected_side_effect = TEXT_CAPABILITY_SIDE_EFFECTS[CAPABILITY_READ_RECEIPT]
+        raw_desc = self._capabilities.get(CAPABILITY_READ_RECEIPT)
+        if raw_desc is None:
+            return ReadReceiptEvidence(
+                status="UNAVAILABLE",
+                reason="account lacks callable read receipt capability",
+                missing_dimensions=missing_capability_dimensions(
+                    self.describe_capability(CAPABILITY_READ_RECEIPT)
+                ),
+            )
+        missing = _text_capability_mismatches(
+            CAPABILITY_READ_RECEIPT, raw_desc, expected_side_effect
+        )
+        if missing:
             return ReadReceiptEvidence(
                 status="UNAVAILABLE",
                 reason="account lacks callable read receipt capability",
@@ -975,22 +1253,23 @@ class TextChannelAdapter(Connector):
             self._producer,
             envelope.source_event_id,
         )
-        payload_hash = _canonical_hash(
-            {
-                "response_event_id": envelope.response_event_id,
-                "attempt": envelope.attempt,
-                "receipt_kind": envelope.receipt_kind,
-                "external_ref": envelope.external_ref,
-                "read_at": envelope.read_at,
-                "read_evidence_ref_id": envelope.read_evidence_ref_id,
-                "occurred_at": envelope.occurred_at,
-                "retention": envelope.retention,
-                "raw_source": envelope.raw_source,
-            }
-        )
+        payload_data: dict[str, Any] = {
+            "response_event_id": envelope.response_event_id,
+            "attempt": envelope.attempt,
+            "receipt_kind": envelope.receipt_kind,
+            "external_ref": envelope.external_ref,
+            "read_at": envelope.read_at,
+            "read_evidence_ref_id": envelope.read_evidence_ref_id,
+            "occurred_at": envelope.occurred_at,
+            "retention": envelope.retention,
+            "raw_source": envelope.raw_source,
+        }
+        if envelope.external_inbox_ref is not None:
+            payload_data["external_inbox_ref"] = envelope.external_inbox_ref
+        payload_hash = _canonical_hash(payload_data)
 
         if envelope.receipt_kind == "READ":
-            self.ensure_capability(CAPABILITY_READ_RECEIPT, SideEffect.READ)
+            self.ensure_text_capability(CAPABILITY_READ_RECEIPT)
             read_evidence = ReadReceiptEvidence(
                 status="CONFIRMED",
                 reason="provider read receipt verified against account capability",
@@ -1019,7 +1298,7 @@ class TextChannelAdapter(Connector):
             )
 
         if envelope.receipt_kind == "DELIVERED":
-            self.ensure_capability(CAPABILITY_DELIVERY_RECEIPT, SideEffect.READ)
+            self.ensure_text_capability(CAPABILITY_DELIVERY_RECEIPT)
 
         delivery: dict[str, Any] = {
             "schema_version": "1.0",

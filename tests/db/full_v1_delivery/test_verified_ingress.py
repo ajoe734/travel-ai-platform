@@ -18,7 +18,8 @@ import psycopg
 from psycopg import sql
 
 from connectors.messaging import TextChannelAdapter, VerifiedInboundTextEnvelope, default_text_capabilities
-from db.repository import db
+from db.repository import conversation_repository, db, full_v1
+from db.seeds import full_v1 as seed
 from services.conversations.identity_resolution import CaseView, Subject
 from services.conversations.ingress import VerifiedTextIngress, receive_verified_text_inbound
 from services.conversations.text import TextThreadBinding
@@ -71,9 +72,10 @@ class BlockingResolver(CountingResolver):
         return view
 
 
-def _ingress(tenant_id: str, *, account_id: str | None = None, source: str = "source-1", raw=None):
+def _ingress(tenant_id: str, *, account_id: str | None = None, source: str = "source-1", raw=None,
+             binding: TextThreadBinding | None = None, occurred_at: str = NOW):
     account_id = account_id or str(uuid4())
-    case_id = str(uuid4())
+    case_id = binding.case_id if binding is not None else str(uuid4())
     adapter = TextChannelAdapter(
         tenant_id=tenant_id,
         account_id=account_id,
@@ -89,10 +91,10 @@ def _ingress(tenant_id: str, *, account_id: str | None = None, source: str = "so
         channel_type="WEB",
         producer="trusted-web",
         source_event_id=source,
-        external_conversation_ref="external-room",
-        provider_session_ref="provider-session",
+        external_conversation_ref=binding.conversation_id if binding is not None else "external-room",
+        provider_session_ref=binding.session_id if binding is not None else "provider-session",
         external_actor_ref="external-user",
-        occurred_at=NOW,
+        occurred_at=occurred_at,
         received_at=NOW,
         text="請協助查詢",
         raw_source=raw or {"provider_event": source},
@@ -100,26 +102,26 @@ def _ingress(tenant_id: str, *, account_id: str | None = None, source: str = "so
         signature_ref="verifier:receipt-1",
         content_ref_id=str(uuid4()),
     )
-    binding = TextThreadBinding(
-        tenant_id=tenant_id,
-        environment="MOCK",
-        thread_id=str(uuid4()),
-        conversation_id=str(uuid4()),
-        session_id=str(uuid4()),
-        actor_id=str(uuid4()),
-        correlation_id=str(uuid4()),
-        case_id=case_id,
+    binding = binding or TextThreadBinding(
+        tenant_id=tenant_id, environment="MOCK", thread_id=str(uuid4()),
+        conversation_id=str(uuid4()), session_id=str(uuid4()), actor_id=str(uuid4()),
+        correlation_id=str(uuid4()), case_id=case_id,
     )
     return StaticVerifier(VerifiedTextIngress(adapter, envelope, binding, account_id)), case_id, account_id
 
 
-def _ack_after_committed_read(app_database_url, tenant_id, source_event_id, acknowledgements, ack_lock):
+def _ack_after_committed_read(app_database_url, tenant_id, source_event_id, acknowledgements, ack_lock,
+                              *, actor_id=None):
     def acknowledge(receipt):
         # ACK is intentionally outside ingress's transaction.  A new session
         # must see the durable result, rather than relying on the sender's
         # transaction-local visibility.
         with db.connect(app_database_url) as reader:
-            with db.tenant_transaction(reader, tenant_id):
+            transaction = (
+                full_v1.store_transaction(reader, tenant_id=tenant_id, actor_id=actor_id)
+                if actor_id is not None else db.tenant_transaction(reader, tenant_id)
+            )
+            with transaction:
                 row = reader.execute(
                     """SELECT id::text, processing_status FROM inbox_event
                        WHERE tenant_id=%s AND producer='trusted-web' AND source_event_id=%s""",
@@ -132,7 +134,7 @@ def _ack_after_committed_read(app_database_url, tenant_id, source_event_id, ackn
     return acknowledge
 
 
-def _receive(conn, verifier, resolver, *, inbox_event_id, acknowledge):
+def _receive(conn, verifier, resolver, *, inbox_event_id, acknowledge, canonical_projection=False):
     return receive_verified_text_inbound(
         conn,
         verifier=verifier,
@@ -142,7 +144,35 @@ def _receive(conn, verifier, resolver, *, inbox_event_id, acknowledge):
         processed_at=NOW,
         acknowledge=acknowledge,
         event_id=str(uuid4()),
+        canonical_projection=canonical_projection,
     )
+
+
+@pytest.fixture
+def canonical_text_binding(conn, admin_database_url):
+    """A real app-role thread/session for the canonical text receiver."""
+    namespace, actor_id = uuid4(), str(uuid4())
+    with conn.transaction():
+        login = conn.execute("SELECT session_user").fetchone()[0]
+    with psycopg.connect(admin_database_url) as admin:
+        seed.baseline(admin, namespace)
+        seed.enroll(admin, namespace, actor_id, login)
+    scope = seed.ids(namespace, "north")
+    account_id, thread_id, conversation_id, session_id = (str(uuid4()) for _ in range(4))
+    binding = TextThreadBinding(
+        tenant_id=scope["store"], environment="MOCK", thread_id=thread_id,
+        conversation_id=conversation_id, session_id=session_id, actor_id=actor_id,
+        correlation_id=str(uuid4()), case_id=scope["case"],
+    )
+    with full_v1.store_transaction(conn, tenant_id=scope["store"], actor_id=actor_id):
+        conn.execute("INSERT INTO source_account VALUES (%s,%s,%s,'WEB')",
+                     (scope["store"], account_id, str(uuid4())))
+        conversation_repository.register_session(
+            conn, thread_id=thread_id, conversation_id=conversation_id, session_id=session_id,
+            account_id=account_id, channel="WEB", external_ref=conversation_id,
+            provider_ref=session_id, case_ids=[scope["case"]],
+        )
+    return scope, actor_id, account_id, binding
 
 
 def _inbox_rows(conn, tenant_id):
@@ -339,6 +369,120 @@ def test_ack_loss_reopens_connection_reacks_durable_duplicate_without_second_con
         assert _inbox_rows(reader, tenant_a) == [
             (first_event_id, result.mapped.capture.raw_hash, "PROCESSED"),
         ]
+
+
+def test_canonical_receiver_ack_timeout_replays_one_projection_without_changing_quote(
+    conn, app_database_url, canonical_text_binding,
+):
+    """Formal text receiver commits inbox+event before ACK; old input cannot rewrite a quote.
+
+    This is deliberately the production receiver rather than a direct
+    ``project_inbound_event`` call.  The replay arrives on a fresh app-role
+    connection after its first ACK was lost, so it must observe both the
+    committed inbox receipt and its canonical projection without re-running
+    the continuation or changing the authoritative quote snapshot.
+    """
+    scope, actor_id, account_id, binding = canonical_text_binding
+    tenant_id = scope["store"]
+    verifier, case_id, _ = _ingress(
+        tenant_id, account_id=account_id, binding=binding, source="old-provider-event",
+        raw={"body": "late message"}, occurred_at="2019-12-31T23:59:59Z",
+    )
+    resolver = CountingResolver(tenant_id, case_id, account_id)
+    first_event_id, retry_event_id = str(uuid4()), str(uuid4())
+    acknowledgements: list[str] = []
+    ack_lock = Lock()
+    with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+        before_quote = conn.execute(
+            "SELECT content,content_hash FROM quote_snapshot WHERE tenant_id=%s AND id=%s",
+            (tenant_id, scope["quote"]),
+        ).fetchone()
+
+    def lost_ack(receipt):
+        _ack_after_committed_read(
+            app_database_url, tenant_id, "old-provider-event", acknowledgements, ack_lock,
+            actor_id=actor_id,
+        )(receipt)
+        raise ConnectionError("provider ACK timed out")
+
+    with db.connect(app_database_url) as first:
+        with pytest.raises(ConnectionError, match="ACK timed out"):
+            _receive(first, verifier, resolver, inbox_event_id=first_event_id,
+                     acknowledge=lost_ack, canonical_projection=True)
+    with db.connect(app_database_url) as retry:
+        replay = _receive(
+            retry, verifier, resolver, inbox_event_id=retry_event_id,
+            acknowledge=_ack_after_committed_read(
+                app_database_url, tenant_id, "old-provider-event", acknowledgements, ack_lock,
+                actor_id=actor_id,
+            ),
+            canonical_projection=True,
+        )
+
+    assert replay.receipt.outcome == "DUPLICATE" and replay.continuation is None
+    assert resolver.calls == ["old-provider-event"]
+    assert acknowledgements == ["CREATED", "DUPLICATE"]
+    with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+        assert conn.execute(
+            "SELECT content,content_hash FROM quote_snapshot WHERE tenant_id=%s AND id=%s",
+            (tenant_id, scope["quote"]),
+        ).fetchone() == before_quote
+        events = conn.execute(
+            "SELECT sequence,envelope->>'occurred_at',inbox_id::text FROM conversation_event "
+            "WHERE tenant_id=%s AND thread_id=%s",
+            (tenant_id, binding.thread_id),
+        ).fetchall()
+    assert events == [(1, "2019-12-31T23:59:59Z", first_event_id)]
+
+
+def test_canonical_receiver_concurrent_replay_projects_once_before_both_acks(
+    conn, app_database_url, canonical_text_binding,
+):
+    """Two app-role receivers serialize the same source through inbox+event."""
+    scope, actor_id, account_id, binding = canonical_text_binding
+    tenant_id = scope["store"]
+    verifier, case_id, _ = _ingress(
+        tenant_id, account_id=account_id, binding=binding, source="parallel-provider-event",
+        raw={"body": "same durable capture"},
+    )
+    resolver = BlockingResolver(tenant_id, case_id, account_id)
+    acknowledgements: list[str] = []
+    ack_lock = Lock()
+    first_id, replay_id = str(uuid4()), str(uuid4())
+    with db.connect(app_database_url) as first, db.connect(app_database_url) as second, ThreadPoolExecutor(2) as pool:
+        first_future = pool.submit(
+            _receive, first, verifier, resolver, inbox_event_id=first_id,
+            acknowledge=_ack_after_committed_read(
+                app_database_url, tenant_id, "parallel-provider-event", acknowledgements, ack_lock,
+                actor_id=actor_id,
+            ),
+            canonical_projection=True,
+        )
+        assert resolver.resolving.wait(timeout=10), "first canonical receiver did not resolve"
+        try:
+            replay_future = pool.submit(
+                _receive, second, verifier, resolver, inbox_event_id=replay_id,
+                acknowledge=_ack_after_committed_read(
+                    app_database_url, tenant_id, "parallel-provider-event", acknowledgements, ack_lock,
+                    actor_id=actor_id,
+                ),
+                canonical_projection=True,
+            )
+            sleep(0.05)
+            assert not replay_future.done(), "duplicate escaped the durable inbox lock"
+        finally:
+            resolver.release.set()
+        results = [first_future.result(timeout=20), replay_future.result(timeout=20)]
+
+    assert sorted(result.receipt.outcome for result in results) == ["CREATED", "DUPLICATE"]
+    assert sum(result.continuation is not None for result in results) == 1
+    assert resolver.calls == ["parallel-provider-event"]
+    assert sorted(acknowledgements) == ["CREATED", "DUPLICATE"]
+    with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+        assert conn.execute(
+            "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+            (tenant_id, binding.thread_id),
+        ).fetchone() == (1,)
 
 
 def test_changed_same_key_keeps_conflict_evidence_without_ack_or_overwrite(conn, app_database_url, tenant_a):

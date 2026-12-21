@@ -7,6 +7,7 @@
 from copy import deepcopy
 from dataclasses import dataclass, replace
 
+from services.ops.reply_fence_metrics import observe_rejection
 from specs.full_v1.shared.thread_scope import _time, _validate, check_lease, check_proposal
 from specs.full_v1.shared.validation import validate
 
@@ -33,10 +34,13 @@ class LeaseEvent:
     suspended_until: str | None = None
 
 
-def _check_current(current, *, tenant_id, now, thread, expected_epoch):
+def _check_current(current, *, tenant_id, now, thread, expected_epoch, observe_reply=False):
     check_lease(current, tenant_id=tenant_id, now=now)
-    if (thread != current["thread"] or type(expected_epoch) is not int
-            or expected_epoch != current["owner_epoch"]):
+    if thread != current["thread"] or type(expected_epoch) is not int:
+        raise ValueError("stale thread or epoch")
+    if expected_epoch != current["owner_epoch"]:
+        if observe_reply and 0 < expected_epoch < current["owner_epoch"]:
+            observe_rejection(current["tenant_id"], "STALE_OWNER_EPOCH")
         raise ValueError("stale thread or epoch")
 
 
@@ -110,10 +114,10 @@ def transition_lease(current, event: LeaseEvent, *, tenant_id: str, now: str,
     return deepcopy(result)
 
 
-def check_ai_reply(current, *, tenant_id, now, thread, owner, expected_epoch):
+def check_ai_reply(current, *, tenant_id, now, thread, owner, expected_epoch, _observe_reply=False):
     """實際送出前核對伺服器保存的擬稿範圍。此檢查只涵蓋 Thread 回覆權。"""
     _check_current(current, tenant_id=tenant_id, now=now, thread=thread,
-                   expected_epoch=expected_epoch)
+                   expected_epoch=expected_epoch, observe_reply=_observe_reply)
     if current["state"] != "AI_ACTIVE" or current["owner"] != owner:
         raise ValueError("AI reply owner")
 
@@ -191,10 +195,15 @@ def commit_ai_reply(conn, *, output, thread, owner, expected_epoch, enqueue):
             (tenant, thread["id"], output.case_id)).fetchone():
         raise PermissionError("reply scope")
     state = read_handoff_state(conn, tenant_id=tenant, case_id=output.case_id, for_update=True)
-    if not state or not decide_output(state, output).allowed:
+    if not state:
+        raise PermissionError("case reply")
+    verdict = decide_output(state, output)
+    if not verdict.allowed:
+        if tenant == lease["tenant_id"] and thread == lease["thread"]:
+            observe_rejection(lease["tenant_id"], verdict.reason)
         raise PermissionError("case reply")
     check_ai_reply(lease, tenant_id=tenant, now=database_now(conn), thread=thread,
-                   owner=owner, expected_epoch=expected_epoch)
+                   owner=owner, expected_epoch=expected_epoch, _observe_reply=True)
     return enqueue(conn, output)
 
 
