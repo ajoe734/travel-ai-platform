@@ -240,7 +240,8 @@ def receipt_event(row, sequence):
     from services.authorization.canonical_json import payload_hash
 
     result = row.result
-    event = dict(event_id=result["receipt"]["id"], sequence=sequence, retention="RETAINED",
+    event = dict(operation="booking.create" if result["operation"] == "book" else result["operation"],
+                 event_id=result["receipt"]["id"], sequence=sequence, retention="RETAINED",
                  content_hash=payload_hash(result), content_ref=result["receipt"],
                  correlation_id=result["task"]["id"])
     event.update({key: result[key] for key in ("task", "business_key", "request_hash",

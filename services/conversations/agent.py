@@ -5,6 +5,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 from db.repository import conversation_repository as threads, execution_repository, outbox_inbox_repository
+from services.aftercare.thread_tools import AgentAftercare, operation_key
 from services.authorization.canonical_json import payload_hash
 from services.authorization.identity_link_reader import PostgresIdentityLinkReader
 from services.authorization.temporal import parse_timestamp
@@ -178,7 +179,31 @@ def _append_receipt(conn, row):
         correlation_id=event["correlation_id"], payload=dict(result=result, accepted=row.accepted, operation=row.operation))
 
 
-def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
+def _match_remedy(conn, command, proposal, operation):
+    b = proposal["binding"]
+    task = execution_repository.get_execution_task(conn, tenant_id=b["tenant_id"], task_id=operation["task"]["id"])
+    plan = command["plan"]
+    order, source = plan["order"], plan["source"]
+    if (not task or task["request_snapshot"] != command
+            or str(task["id"]) != command["id"] or command["id"] != operation["task"]["id"]
+            or str(task["tenant_id"]) != b["tenant_id"] or order["tenant_id"] != b["tenant_id"]
+            or str(task["work_id"]) != b["work"]["id"] or order["work_id"] != b["work"]["id"]
+            or task["owner_revision"] != b["owner_revision"] or order["owner_revision"] != b["owner_revision"]
+            or order["owner"] != operation["ownership"]["owner"] or operation["actor"] != order["owner"]
+            or plan["actor"] != b["owner"]["id"] or order["case_id"] != b["case"]["id"]
+            or order["order_id"] != b["resource"]["id"] or order["revision"] != operation["target_revision"]
+            or source["subject"] != dict(actor_kind="CUSTOMER", actor_id=b["subject"]["id"])
+            or source["policy_version"] != operation["policy_version"]
+            or not (command["operation"] == plan["operation"] == source["operation"] == b["purpose"])
+            or not (task["operation"] == operation["operation"] == "aftercare." + b["purpose"].lower())
+            or not (task["business_key"] == operation["business_key"] == command["key"]
+                    == operation_key(order, plan["operation"], source))
+            or not (task["request_hash"] == proposal["request_hash"] == operation["request_hash"]
+                    == command["hash"] == payload_hash(plan))):
+        raise ValueError("aftercare scope")
+
+
+def run_turn(*, transaction, read, model, holder, read_tool=None, aftercare=None, **worker):
     """transaction 開啟短 store_transaction。回覆僅是草稿，投遞仍須重驗。read_tool 只讀。"""
     with transaction() as conn:
         view, context, _ = _snapshot(conn, read)
@@ -197,15 +222,21 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
             raise ValueError("read tool unavailable")
         return read_tool(context, output)
 
-    if tool != "receipt.lookup" and tool != "booking.propose":
+    expected = {"BOOK": "book", "CANCEL": "aftercare.cancel", "REFUND": "aftercare.refund",
+                "RESCHEDULE": "aftercare.reschedule"}.get(b["purpose"])
+    if not expected or tool not in ("receipt.lookup", PROPOSAL_TOOL_BY_OPERATION[expected]):
         raise PermissionError("unavailable transaction")
     scope = dict(tenant_id=b["tenant_id"], environment=b["environment"])
     # 新提案不能繞過同範圍內仍未決的操作。多筆無法唯一選取時拒絕。
     unresolved = any(r.read_binding == b and r.result["receipt"] in context["receipts"]
                      and r.result["status"] in ("PENDING", "UNKNOWN", "ACCEPTED") for r in view.receipts)
+    old = None
     if tool == "receipt.lookup" or unresolved or (context["receipts"] and not context["open_proposals"]):
         old = _receipt(view, context)
-        if old.result["status"] != "UNKNOWN" or tool != "receipt.lookup":
+        if old.operation["operation"] != expected:
+            raise ValueError("receipt purpose")
+        recoverable = {"UNKNOWN"} if expected == "book" else {"UNKNOWN", "ACCEPTED"}
+        if old.result["status"] not in recoverable or tool != "receipt.lookup":
             return old.result
         proposal, operation = old.accepted, old.operation
 
@@ -218,13 +249,14 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
         service_type = _Reconcile
     else:
         proposal, operation = _proposal(view, context, tool), view.operation
-        if not operation or PROPOSAL_TOOL_BY_OPERATION.get(operation["operation"]) != tool or operation["actor"] != operation["ownership"]["owner"]:
-            raise ValueError("missing booking authority")
+        if (not operation or operation["operation"] != expected
+                or operation["actor"] != operation["ownership"]["owner"]):
+            raise ValueError("missing transaction authority")
 
         def reload_authority(conn, binding):
             current, rebuilt, fresh = _snapshot(conn, read)
             if rebuilt != context or current.receipts != view.receipts:
-                raise ValueError("stale booking context")
+                raise ValueError("stale transaction context")
             check_operation_snapshot(operation, current.operation, **scope)
             return dict(context=rebuilt, link=fresh.link, ownership=current.operation["ownership"],
                         proposal=_proposal(current, rebuilt, tool))
@@ -236,7 +268,10 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
         service_type = _Dispatch
 
     def record(conn, task, attempt_id, status, evidence):
-        _match(task, proposal, operation)
+        if expected == "book":
+            _match(task, proposal, operation)
+        else:
+            _match_remedy(conn, task, proposal, operation)
         ref = dict(tenant_id=b["tenant_id"], id=str(attempt_id))
         result = dict(schema_version="1.1", tenant_id=b["tenant_id"], status=status, receipt=ref,
                       evidence_ref=dict(ref, id=str(evidence["id"])) if evidence else ref,
@@ -245,6 +280,32 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
         check_tool_result(result, accepted=proposal, operation=operation, **scope)
         _append_receipt(conn, ScopedReceipt(b, result, proposal, operation))
         return result
+
+    if expected != "book":
+        if aftercare is None:
+            raise PermissionError("aftercare unavailable")
+
+        def remedy_guard(conn, command):
+            if old is None:
+                ownership.commit_ai_tool(conn, proposal=proposal, reload_authority=reload_authority,
+                                         submit=lambda c, p: _match_remedy(c, command, p, operation))
+            else:
+                execution_repository.assert_agent_revisions(conn, b)
+                current, rebuilt, _ = _snapshot(conn, read)
+                if current.binding != b or _receipt(current, rebuilt) != old:
+                    raise ValueError("stale receipt")
+                _match_remedy(conn, command, proposal, operation)
+
+        service = AgentAftercare(aftercare, binding=b, proposal=proposal, operation=operation,
+                                 guard=remedy_guard, record=record)
+        if old is None:
+            service.execute(aftercare.conn, tenant_id=b["tenant_id"], actor=b["owner"]["id"],
+                            preview=proposal["proposal"]["id"])
+        else:
+            service.reconcile(aftercare.conn, tenant_id=b["tenant_id"], action=operation["task"]["id"])
+        if service.receipt is None:
+            raise ValueError("no new observation")
+        return service.receipt
 
     service = service_type(guard=guard, record=record, **worker)
     service.execute(None, tenant_id=b["tenant_id"], task_id=operation["task"]["id"],

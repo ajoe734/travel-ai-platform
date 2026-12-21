@@ -618,7 +618,7 @@ def assert_thread_revision(conn, *, tenant_id, thread_id, revision):
         raise ValueError("stale thread revision")
 
 
-def booking_receipt_history(conn, *, tenant_id, thread_id, case_id, work_id, revision):
+def tool_receipt_history(conn, *, tenant_id, thread_id, case_id, work_id, revision, operation):
     """呼叫端已鎖定主線。保留缺少 outbox 的事件，避免退回舊狀態。"""
     assert_thread_revision(conn, tenant_id=tenant_id, thread_id=thread_id, revision=revision)
     return conn.execute(
@@ -629,9 +629,9 @@ def booking_receipt_history(conn, *, tenant_id, thread_id, case_id, work_id, rev
             AND o.aggregate_type='Thread' AND o.event_type='Thread.ToolResult'
             AND o.schema_version='1.1'
            WHERE e.tenant_id=%s AND e.thread_id=%s AND e.case_id=%s AND e.work_id=%s
-             AND e.event_type='TOOL_RECEIPT' AND e.envelope->>'operation'='booking.create'
+             AND e.event_type='TOOL_RECEIPT' AND e.envelope->>'operation'=%s
              AND e.envelope->>'schema_version'='1.1'
-           ORDER BY e.sequence""", (tenant_id, thread_id, case_id, work_id)).fetchall()
+           ORDER BY e.sequence""", (tenant_id, thread_id, case_id, work_id, operation)).fetchall()
 
 
 def agent_event_envelopes(conn, *, tenant_id, thread_id, case_id, event_ids):

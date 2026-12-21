@@ -163,13 +163,21 @@ def read_agent_events(conn, binding):
 
 def read_booking_receipts(conn, binding):
     """供 Agent View 在 store_transaction 內重建。只取各任務最新觀察，不重送或取得執行權。"""
+    if binding["purpose"] != "BOOK":
+        raise PermissionError("booking receipt scope")
+    return read_tool_receipts(conn, binding)
+
+
+def read_tool_receipts(conn, binding):
     from db.repository import execution_repository
 
     tenant = _authorize_read(conn, binding)
-    if binding["purpose"] != "BOOK":
-        raise PermissionError("booking receipt scope")
-    history = execution_repository.booking_receipt_history(
-        conn, tenant_id=tenant, thread_id=binding["thread"]["id"], case_id=binding["case"]["id"],
+    operation = {"BOOK": "booking.create", "CANCEL": "aftercare.cancel",
+                 "RESCHEDULE": "aftercare.reschedule", "REFUND": "aftercare.refund"}.get(binding["purpose"])
+    if not operation:
+        raise PermissionError("receipt scope")
+    history = execution_repository.tool_receipt_history(
+        conn, operation=operation, tenant_id=tenant, thread_id=binding["thread"]["id"], case_id=binding["case"]["id"],
         work_id=binding["work"]["id"], revision=binding["thread_revision"])
     return _latest_booking_receipts(binding, history)
 
@@ -187,7 +195,8 @@ def _latest_booking_receipts(binding, history):
         row = ScopedReceipt(binding, **payload)
         result = row.result
         original = result["binding"]
-        if (event["content_hash"] != payload_hash(result) or event["event_id"] != result["receipt"]["id"]
+        expected = "booking.create" if result["operation"] == "book" else result["operation"]
+        if (event["operation"] != expected or event["content_hash"] != payload_hash(result) or event["event_id"] != result["receipt"]["id"]
                 or event["content_ref"] != result["receipt"] or event["correlation_id"] != result["task"]["id"]
                 or original["thread_revision"] >= previous
                 or any(event[k] != result[k] for k in ("task", "business_key", "request_hash",

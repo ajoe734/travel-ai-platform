@@ -104,3 +104,58 @@ class _ThreadAftercare(Aftercare):
         check_selection(selected, current=current, plan=row[0], lease=lease, identity=identity,
                         execution_owner=owner, channel_permitted=permitted, now=now)
         return result
+
+
+@dataclass(frozen=True)
+class RemedyRuntime:
+    """由伺服器注入獨立的閒置連線、據點身分、領域來源與渠道授權讀取器。"""
+    conn: object
+    store_actor: str
+    authority: object
+    provider: object
+    reload: object
+
+
+class AgentAftercare(_ThreadAftercare):
+    """Agent 的 proposal.id 指向不可變 preview，task.id 由伺服器預留。"""
+
+    def __init__(self, runtime, *, binding, proposal, operation, guard, record):
+        selected = RemedySelection(binding, proposal["proposal"]["id"], proposal["request_hash"],
+                                   operation["policy_version"])
+        super().__init__(runtime.authority, runtime.provider, selected=selected,
+                         reload=runtime.reload, store_actor=runtime.store_actor)
+        self.operation = operation
+        self.guard = guard
+        self.record = record
+        self.receipt = None
+
+    def _action_id(self):
+        return self.operation["task"]["id"]
+
+    def _claim(self, conn, actor, preview):
+        result = super()._claim(conn, actor, preview)
+        if isinstance(result, dict):
+            # 已受理者應由原主線收據讀回，不能把新提案當作受理依據。
+            raise ValueError("reload original receipt")
+        command, attempt = result
+        self.guard(conn, command)
+        self.record(conn, command, command["id"], "ACCEPTED", {"id": attempt[0]})
+        return result
+
+    def _check_lookup(self, conn, command, state, task_status):
+        b = self.selected.binding
+        if ((state, task_status) not in {("UNKNOWN", "UNKNOWN"), ("SUBMITTED", "EXECUTING")}
+                or self.authority.permits(conn, b["owner"]["id"], b["purpose"], b["resource"]["id"]) is not True):
+            raise PermissionError("aftercare lookup")
+        lease = ownership.locked_lease(conn, b["thread"]["id"])
+        _, owner, permitted = self.reload(conn, deepcopy(b))
+        if permitted is not True or owner != self.operation["ownership"]:
+            raise PermissionError("aftercare lookup owner or channel")
+        self.guard(conn, command)
+        ownership.check_ai_submission(lease, ownership=owner, binding=b, tenant_id=b["tenant_id"],
+                                      environment=b["environment"], now=ownership.database_now(conn))
+
+    def _finish(self, conn, command, attempt, receipt):
+        outcome = super()._finish(conn, command, attempt, receipt)
+        self.receipt = self.record(conn, command, attempt[0], outcome["state"], None)
+        return outcome
