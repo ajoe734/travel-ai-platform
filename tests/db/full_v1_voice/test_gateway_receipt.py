@@ -131,10 +131,11 @@ def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn,
         # is authoritative even though every other local relation is shared.
         local_b = VoiceService().create_thread_bound_session(
             conn,
-            binding=replace(trusted, external_ref="gateway:receipt:b", provider_ref="gateway-session-b"),
+            binding=replace(trusted, provider_ref="gateway-session-b"),
             transport="WEBRTC", provider_session_ref="gateway-session-b",
             recording_policy={}, recording_notice_given=False,
         )
+        assert local_b["id"] != session["id"]
         local_b_with_gateway_a = replace(binding, voice_session_id=local_b["id"])
         receipt_binding = {
             "gateway_voice_session_id": "gateway-session",
