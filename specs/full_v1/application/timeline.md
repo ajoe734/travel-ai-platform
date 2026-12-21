@@ -920,3 +920,45 @@ return-to-ai 串接）。`getElementById()` 只承認目前這次 `innerHTML` �
 `6aeebe9`（測試結果沿用該 SHA 的既有紀錄，見上）。已透過 `ai-status.sh progress` 向 Supervisor
 再次提出協調 `services/` 單一寫入者與 `write_scopes`（或另立相依任務）的請求，待範圍確定後由原
 owner 續接可操作的 UI 範圍，不在缺少伺服器契約的情況下猜測性修改用戶端。
+
+> 修訂（第十六輪，merge `origin/dev` 並重核相依任務 `FV1-INTERACTION-TIMELINE-DEV-2`）：
+> 1. `git merge origin/dev`（無衝突）帶入相依任務 `FV1-INTERACTION-TIMELINE-DEV-2`（owner claude2、
+>    reviewer Codex2，commit `b7245c6` 及其後續 `0b116f8`／`bf1691d`／`41f0747`）新增的
+>    `services/conversations/transfer_evidence.py`
+>    `read_transfer_attempt_evidence(conn, *, tenant_id, thread_id, case_id, session_id,
+>    transfer_id)`——這是本卡第十三至十五輪點名「`transfer` 的 `connection_evidences` 以 session
+>    為單位彙整歷史，不是逐次嘗試可查核的記錄」缺口所需的資料層函式，另有獨立相依任務
+>    `FV1-ACCEPT-CROSS-DEV-11`（owner codex，reviewer Claude，commit `4188137`）新增
+>    `tests/db/full_v1_acceptance/test_transfer_attempt_http.py` 直接呼叫該函式對 PostgreSQL 驗證。
+> 2. 逐一核對新函式是否已經接進 HTTP 層、client 端是否因此真的多了可用資料——結論是沒有：
+>    - `services/application/threads.py` 的 `project()`（21、183–209 行）仍只 import
+>      `read_transfer_connection_evidence`（既有、session 聚合版本），`read_transfer_attempt_evidence`
+>      在 `services/application/*.py` 全檔無任何引用，只被兩份測試檔直接呼叫（在測試自建的 DB
+>      transaction 內），client 端送出的任何 HTTP 請求都走不到這個函式。
+>    - `GET /v1/threads/{id}/timeline` 的 `sessions[]` 仍是同一組既有欄位
+>      （`connected_evidence_ref`／`provider_result_ref`／`connected_at`／`connected_confirmed`），
+>      逐一對應前一輪已讀過的 `timeline_projection.py` 聚合邏輯，欄位形狀與十五輪讀到的完全相同，
+>      沒有新增逐次清單或任何新欄位。
+>    - `GET /v1/context`（`http.py:286–287`）仍只回 `tenant_id`／`subject_kind`／`capabilities`，
+>      沒有 `actor_id`；`take-over`／`return-to-ai`（`http.py:376–383`、
+>      `services/workbench/service.py:456–503`）兩個方法簽章仍沒有 epoch 參數，client 端也沒有對應
+>      的值可傳，與十三輪讀到的狀況一致。
+>    - `content_ref`／`audio_ref` 仍只是不透明的 `{tenant_id,id}` 參照（`timeline_projection.py`
+>      279–291、1118 行），`_READS` 白名單（`threads.py:21`）仍只有 `timeline`／`audio`／
+>      `citations`／`receipts` 四種，沒有任何正文或音檔讀取播放端點。
+> 3. 結論：`FV1-INTERACTION-TIMELINE-DEV-2` 是 `services/conversations/` 資料層的正確性強化
+>    （修正既有 reader 的 tenant／thread／session 歸屬核對與歷史隔離），其任務範圍本就不含
+>    `services/application/http.py`／`threads.py` 的 HTTP 接線，所以即使合併進 `dev`，client 可見的
+>    HTTP 回應形狀一個位元組都沒有變；本卡三項已知缺口（受管正文／錄音讀取播放、逐次轉接收據、
+>    `/v1/context` 的 `actor_id` 與 take-over／return-to-ai 的 epoch 前置條件）依舊全部落在
+>    `services/application/` 底下，仍不在本卡 `write_scopes`（`clients/full_v1/`、
+>    `tests/full_v1_interaction/`、本檔、`docs/sd/full-v1-interaction-contract.md`）內。資料層函式
+>    已經就位，缺的只是接線；這比先前「整個 services/ 需要協調」的範圍更窄、更具體，已透過
+>    `ai-status.sh blocker` 向 Supervisor 具體請求：由有 `services/application/` 寫入權的任務把
+>    `read_transfer_attempt_evidence` 接進 `project()`／回應欄位、`/v1/context` 補 `actor_id`、
+>    `take-over`／`return-to-ai` 補 epoch 前置條件，三者任一落地後本卡才有可操作的用戶端串接空間。
+>    本輪合併未改動任何 `clients/full_v1/` 或測試程式碼本身，驗證：
+>    `node --test tests/full_v1_interaction/*.test.mjs` 127 passed、0 failed（Node 24.22.3，合併後
+>    重跑，無回歸）；`python3 -B scripts/validate_repository.py` 1259 links、exit 0（合併後重跑，
+>    連結數與十五輪一致，未變動）。僅驗證合成資料與靜態連結完整性，未執行瀏覽器、裝置、
+>    PostgreSQL、真實語音 Gateway 或上線驗收。
