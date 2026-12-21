@@ -209,3 +209,28 @@ def test_replay_excludes_other_purpose_and_delivery_metadata():
     context = build_agent_context(**scope, events=[ScopedEvent(scope["binding"], e) for e in (line, voice)])
     assert context["latest_events"] == [line["event_id"]]
     assert context["evidence_links"] == []
+
+
+@pytest.mark.parametrize("change", ["second_operation", "changed_request", "reconcile", "independent"])
+def test_accepted_proposal_revision_keeps_one_operation(change):
+    scope = channel(True)
+    first = receipt_for(scope["binding"], "UNKNOWN")
+    later = receipt_for(scope["binding"], "SUCCEEDED")
+    later.result.update(receipt=ref(98), evidence_ref=ref(97))
+    if change != "reconcile":
+        keys = dict(task=ref(99), business_key="booking:create:99")
+        later.result.update(keys)
+        later.operation.update(keys)
+    if change in ("changed_request", "independent"):
+        for item in (later.accepted, later.result, later.operation):
+            item["request_hash"] = "b" * 64
+    if change == "independent":
+        later.accepted["proposal"] = later.result["proposal"] = ref(96)
+    # 每筆單獨都符合正式契約，矛盾只會出現在跨渠道合併時。
+    assert build_agent_context(**scope, receipts=[later])["receipts"] == [ref(98)]
+    for rows in ([first, later], [later, first]):
+        if change in ("second_operation", "changed_request"):
+            with pytest.raises(ValueError, match="conflicting operation"):
+                build_agent_context(**scope, receipts=rows)
+        else:
+            assert build_agent_context(**scope, receipts=rows)["receipts"] == [ref(46), ref(98)]
