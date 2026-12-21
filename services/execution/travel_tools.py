@@ -5,7 +5,7 @@ import json
 from typing import Callable
 
 from db.repository import conversation_repository as threads
-from services.conversations import knowledge
+from services.conversations import knowledge, context as agent_context
 from services.fulfillment.quote_availability import QuoteCatalog
 from specs.full_v1.shared.thread_scope import SCOPE, check_agent_output, _time, _validate
 
@@ -34,11 +34,7 @@ def _message_refs(conn, context):
     _validate("AgentContext", context, tenant)
     if env != b["environment"]:
         raise PermissionError("environment")
-    rows = threads.replay(conn, thread_id=b["thread"]["id"], case_id=b["case"]["id"],
-                          session_id=b["session"]["id"], subject_id=b["subject"]["id"],
-                          channel_identity_id=b["channel_identity"]["id"],
-                          resource_id=b["resource"]["id"], purpose=b["purpose"])
-    visible = {r["event_id"]: r for r in rows}
+    visible = {row.event["event_id"]: row.event for row in agent_context.read_agent_events(conn, b)}
     refs = []
     for event_id in context["latest_events"]:
         row = visible.get(event_id)

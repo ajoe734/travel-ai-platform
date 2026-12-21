@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from db.repository import conversation_repository as threads, db, full_v1
-from services.conversations.context import ScopedEvent, build_agent_context
+from services.conversations.context import ScopedEvent, build_agent_context, read_agent_events
 from services.execution.travel_tools import ResponsesModel, replay_messages
 from tests.db.full_v1_execution.test_thread_lease import start
 from tests.db.full_v1_schema.test_thread import grant, inbound, ref, room, stores, uid
@@ -32,9 +32,11 @@ def test_voice_replay_loses_revoked_line_content(conn, stores, app_database_url)
                        identity_grant=link["identity_grant"], owner=lease["owner"], owner_epoch=1,
                        owner_revision=0, work=ref(x, x["work"]), work_revision=1, case_revision=1,
                        resource=link["resource"], purpose="BOOK", demand_revision=1)
+        rows = read_agent_events(conn, binding)
+        assert rows == [ScopedEvent(binding, event)]
         context = build_agent_context(tenant_id=tenant, environment=environment, binding=binding,
                                       lease=lease, link=link, now="2026-12-01T00:00:00Z",
-                                      events=[ScopedEvent(binding, event)])
+                                      events=rows)
     text = Mock(return_value="兩人")
     with db.connect(app_database_url) as fresh, full_v1.store_transaction(fresh, **store):
         assert replay_messages(fresh, context, text) == [dict(kind="INBOUND_MESSAGE", text="兩人")]
@@ -53,6 +55,7 @@ def test_voice_replay_loses_revoked_line_content(conn, stores, app_database_url)
         model(context)
     client.responses.create.assert_not_called()
     with db.connect(app_database_url) as fresh, full_v1.store_transaction(fresh, **store):
+        assert read_agent_events(fresh, binding) == []
         with pytest.raises(PermissionError):
             replay_messages(fresh, context, text)
         text.assert_called_once_with(conn, tenant, event["content_ref"]["id"])

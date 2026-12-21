@@ -26,7 +26,10 @@ def model_turn(monkeypatch, output, *, revoked=False):
     client = Mock()
     client.responses.create.return_value = SimpleNamespace(
         status="completed", output_text=json.dumps({"output": output}))
-    model = tools.ResponsesModel(client, "synthetic", nullcontext,
+    monkeypatch.setattr(tools.agent_context, "_authorize_read", lambda conn, binding: TENANT)
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = [(row,) for row in rows]
+    model = tools.ResponsesModel(client, "synthetic", lambda: nullcontext(conn),
                                  lambda c, tenant, key: content[key], lambda c: context)
     return model, context, client.responses.create
 
@@ -204,3 +207,22 @@ def test_knowledge_rechecks_before_sending_query(change):
         source.retrieve.assert_called_once()
         return
     source.retrieve.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [dict(work=ref(83)), dict(consent=ref(84)), dict(approval=ref(85))])
+def test_replay_rechecks_envelope_before_resolving_text(monkeypatch, change):
+    """replay 的精簡投影不包含 Work、批准或同意，不能只憑事件 ID 讀取文字。"""
+    scope = channel(True)
+    b = scope["binding"]
+    line = events()[0]
+    context = build_agent_context(**scope, events=[ScopedEvent(b, line)])
+    monkeypatch.setattr(tools.agent_context, "_authorize_read", lambda conn, binding: TENANT)
+    projected = {k: line[k] for k in ("event_id", "sequence", "event_type", "content_ref")}
+    monkeypatch.setattr(tools.threads, "scope", lambda c: (TENANT, "MOCK"))
+    monkeypatch.setattr(tools.threads, "replay", Mock(return_value=[projected]))
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = [(dict(line, **change),)]
+    read = Mock(return_value="不應讀取")
+    with pytest.raises(PermissionError, match="event no longer visible"):
+        tools.replay_messages(conn, context, read)
+    read.assert_not_called()

@@ -627,3 +627,11 @@ def booking_receipt_history(conn, *, tenant_id, thread_id, case_id, work_id, rev
              AND e.event_type='TOOL_RECEIPT' AND e.envelope->>'operation'='booking.create'
              AND e.envelope->>'schema_version'='1.1'
            ORDER BY e.sequence""", (tenant_id, thread_id, case_id, work_id)).fetchall()
+
+
+def agent_event_envelopes(conn, *, tenant_id, thread_id, case_id, event_ids):
+    """僅取主線 replay 允許的不可變事件，供 Agent 核對 Work、同意與批准欄位。"""
+    return [row[0] for row in conn.execute(
+        """SELECT envelope FROM conversation_event
+           WHERE tenant_id=%s AND thread_id=%s AND case_id=%s AND id=ANY(%s::uuid[])
+           ORDER BY sequence""", (tenant_id, thread_id, case_id, list(event_ids))).fetchall()]

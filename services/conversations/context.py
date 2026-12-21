@@ -27,16 +27,20 @@ class ScopedReceipt:
     operation: dict
 
 
+def _is_message(event, binding):
+    return (event["tenant_id"] == binding["tenant_id"] and event["case"] == binding["case"]
+            and event.get("work", binding["work"]) == binding["work"]
+            and event["visibility"] == "traveler_visible" and event["retention"] == "RETAINED"
+            and event["event_type"] in ("INBOUND_MESSAGE", "TRANSCRIPT", "AI_RESPONSE", "HUMAN_RESPONSE")
+            and event["sequence"] <= binding["thread_revision"]
+            and "consent" not in event and "approval" not in event)
+
+
 def _visible_events(rows, binding, now):
     visible, positions = {}, {}
     for row in rows:
         event = row.event
-        if (row.read_binding != binding or event["tenant_id"] != binding["tenant_id"]
-                or event["case"] != binding["case"] or event.get("work", binding["work"]) != binding["work"]
-                or event["visibility"] != "traveler_visible" or event["retention"] != "RETAINED"
-                or event["event_type"] not in ("INBOUND_MESSAGE", "TRANSCRIPT", "AI_RESPONSE", "HUMAN_RESPONSE")
-                or event["sequence"] > binding["thread_revision"]
-                or "consent" in event or "approval" in event):
+        if row.read_binding != binding or not _is_message(event, binding):
             continue
         _check_scope(event, binding["tenant_id"])
         if positions.setdefault(event["sequence"], event["event_id"]) != event["event_id"]:
@@ -117,17 +121,45 @@ def build_agent_context(*, tenant_id: str, environment: str, binding: dict, leas
     return deepcopy(context)
 
 
-def read_booking_receipts(conn, binding):
-    """供 Agent View 在 store_transaction 內重建。只取各任務最新觀察，不重送或取得執行權。"""
-    from db.repository import conversation_repository as threads, execution_repository
+def _authorize_read(conn, binding):
+    from db.repository import conversation_repository as threads
     from services.authorization.identity_link_reader import PostgresIdentityLinkReader
     from services.conversations.identity_link import authorize_current_link
 
     tenant, environment = threads.lock_thread(conn, binding["thread"]["id"])
     _validate("Binding", binding, tenant)
-    if binding["environment"] != environment or binding["purpose"] != "BOOK":
-        raise PermissionError("booking receipt scope")
+    if binding["environment"] != environment:
+        raise PermissionError("environment")
     authorize_current_link(binding, tenant_id=tenant, read_current=PostgresIdentityLinkReader(conn, binding))
+    return tenant
+
+
+def read_agent_events(conn, binding):
+    """在 store_transaction 內交集目前可回放的來源與原事件，保留跨渠道來源身分。"""
+    from db.repository import conversation_repository as threads, execution_repository
+
+    tenant = _authorize_read(conn, binding)
+    thread = binding["thread"]["id"]
+    rows = threads.replay(conn, thread_id=thread, case_id=binding["case"]["id"],
+                          session_id=binding["session"]["id"], subject_id=binding["subject"]["id"],
+                          channel_identity_id=binding["channel_identity"]["id"],
+                          resource_id=binding["resource"]["id"], purpose=binding["purpose"])
+    ids = {row["event_id"] for row in rows if row["sequence"] <= binding["thread_revision"]}
+    if not ids:
+        return []
+    events = execution_repository.agent_event_envelopes(
+        conn, tenant_id=tenant, thread_id=thread, case_id=binding["case"]["id"], event_ids=ids)
+    return [ScopedEvent(deepcopy(binding), event) for event in events
+            if event["event_id"] in ids and _is_message(event, binding)]
+
+
+def read_booking_receipts(conn, binding):
+    """供 Agent View 在 store_transaction 內重建。只取各任務最新觀察，不重送或取得執行權。"""
+    from db.repository import execution_repository
+
+    tenant = _authorize_read(conn, binding)
+    if binding["purpose"] != "BOOK":
+        raise PermissionError("booking receipt scope")
     history = execution_repository.booking_receipt_history(
         conn, tenant_id=tenant, thread_id=binding["thread"]["id"], case_id=binding["case"]["id"],
         work_id=binding["work"]["id"], revision=binding["thread_revision"])
