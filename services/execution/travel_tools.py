@@ -1,13 +1,13 @@
 """共用 Agent 1.1 的模型與唯讀工具。交易提案仍由 run_turn 和原領域服務處理。"""
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from typing import Callable
 
 from db.repository import conversation_repository as threads
 from services.conversations import knowledge
 from services.fulfillment.quote_availability import QuoteCatalog
-from specs.full_v1.shared.thread_scope import SCOPE, check_agent_output, _validate
+from specs.full_v1.shared.thread_scope import SCOPE, check_agent_output, _time, _validate
 
 VERSION = "1.1"
 # 從共用契約讀取模型可提出的動作，不向模型開放領域服務參數。
@@ -134,13 +134,28 @@ class ReadTools:
 
         now = refresh()
         if output.get("tool") == SEARCH:
+            initial = None
+
             def access():
+                nonlocal initial
                 value = self.knowledge_access()
                 if value.binding != b:
                     raise PermissionError("knowledge binding")
+                if initial is None:
+                    initial = deepcopy(value)
                 return value
+
+            def retrieve(target, query):
+                # scope_factory 可能等待。送出旅客文字前確認渠道、grant 及資料集仍有效。
+                live = access()
+                live.scope(tenant, b["environment"])
+                if _time(live.now) < _time(initial.now) or live != replace(initial, now=live.now):
+                    raise PermissionError("stale knowledge access")
+                refresh()
+                return self.retrieval["retrieve"](target, query)
+
             result = knowledge.search(output, tenant_id=tenant, environment=b["environment"],
-                                      current=access, **self.retrieval)
+                                      current=access, **dict(self.retrieval, retrieve=retrieve))
             refresh()
         elif output.get("tool") == "quote.lookup" and b["purpose"] in ("QUOTE", "BOOK"):
             q = self.quote_request(deepcopy(b))
