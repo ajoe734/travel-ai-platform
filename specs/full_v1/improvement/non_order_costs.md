@@ -46,7 +46,7 @@
 | 退修④：成交成本跨期、required kind 與 replica | `calculate_periods` 的成本專用載體、`_effective_order_costs`、`_unique_rows` | `ffc5921` 將 2/2 成交成本遺失（或在 2/1 回寫），全快照 HUMAN 令 2/1 誤稱 complete，且 replica 排序可清掉成本 ID；修正版在正式 builder → calculator 路徑中於 2/2 記入 final 11、分母 0、保留 final→missing，2/1 保留 HUMAN 缺件；required HUMAN 在不同 `as_of` 一致；兩種 replica 排序合併相同正式 cost ID 並拒絕同 ID 衝突 | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python -m pytest --import-mode=importlib tests/full_v1/improvement tests/db/full_v1_improvement/test_non_order_costs.py -q -rs`：415 passed、9 subtests passed、2 skipped，exit 0；兩個 skip 為無 PG URL；PG 測試擴充為同一正式 schema/repository 對帳 | 本機 PostgreSQL/hosted CI pending，未跑真實外部 |
 | 退修⑤：付款日期、同窗補正與多付款未分攤成本 | `calculate_periods` → `_order_cost_carriers`／`_effective_order_costs` → `_measures` | `3be201c` 對付款日在 2/2、成本發生在 2/1 的單一訂單，在 2/1 carrier 與 2/2 訂單重複計 11；同窗 `final → missing` carrier 又把原缺件留下；多付款 allocation 則把全部正式成本排除。修正版以成本 `occurred_at` 的上下界作為唯一耗用窗口，carrier 保留同一 order 的完整更正鏈，且將未正式分攤的多付款成本只以零分母 carrier 計一次；付款訂單分母不變，`payment_cost_allocation` 仍明示缺口 | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python -m pytest tests/full_v1/improvement/test_non_order_costs.py -q`：基線新增三例 7 passed、3 failed；修正版 10 passed，exit 0 | 本機 PostgreSQL/hosted CI pending，未跑真實外部 |
 
-本輪本機驗證為：`tests/full_v1/improvement` 加本檔 DB scope 415 passed、9 subtests
+本輪本機驗證為：`tests/full_v1/improvement` 加本檔 DB scope 418 passed、9 subtests
 passed、2 skipped；`tests --ignore=tests/db` 3262 passed、407 subtests passed；
 `python3 scripts/validate_repository.py` exit 0。全套非 DB 測試沿既有預設 import mode；以
 `--import-mode=importlib` 收集全套會觸發既有裸模組匯入錯誤，非本次變更所致。所有案例只使用合成 UUID、金額與來源
