@@ -193,3 +193,73 @@ def test_voice_submission_then_line_lookup_reads_same_receipt(conn, stores):
         saved = conn.execute("""SELECT payload FROM outbox_event WHERE aggregate_type='VoiceGateway'
                                 AND aggregate_id=%s AND payload->>'kind'='tool_proposal'""", (sid,)).fetchone()[0]
         assert saved["receipt_id"] == lookup["receipt"]["id"] and saved["call_id"] == "call-2"
+
+
+def test_wait_correction_and_stale_generation(call):
+    from datetime import datetime, timedelta, timezone
+    gateway, route = call
+    args = (route.binding.tenant_id, route.binding.provider_ref)
+    now = datetime.now(timezone.utc)
+    gateway.store.voice._clock = lambda: now
+    send(gateway, route, 1, "input_transcript")
+    query = dict(generation=1, demand_revision=1, query_id=uid(), topic="PRICE")
+    gateway.query_progress(*args, **query, event="STARTED")
+    assert gateway.query_progress(*args, **query, event="WAITING") is None
+    now += timedelta(seconds=3)
+    wait = gateway.query_progress(*args, **query, event="WAITING")
+    assert wait["playback_id"]
+    with pytest.raises(PermissionError):
+        gateway.correct(*args, generation=2, demand_revision=1, resume_count=0)
+    assert gateway.correct(*args, generation=1, demand_revision=1, resume_count=0) == 2
+    with gateway.store.control(route) as (conn, _):
+        assert voice_repository.latest_turn(conn, **route.local())["status"] == "SUPERSEDED"
+        assert conn.execute("SELECT status FROM voice_playback WHERE id=%s",
+                            (wait["playback_id"],)).fetchone() == ("INTERRUPTED",)
+
+
+def test_verified_human_return_requires_fresh_reads(call):
+    from db.repository.full_v1.thread_scope import append_lease
+    from services.conversations.ownership import LeaseEvent, apply_thread_event, locked_lease
+
+    gateway, route = call
+    b = route.binding
+    args = (b.tenant_id, b.provider_ref)
+    x = {"store": b.tenant_id}
+    thread = ref(x, b.thread_id)
+    bridge = uid()
+    with gateway.store.control(route) as (conn, _):
+        _, case = voice_repository.lock_session_and_case(conn, **route.local())
+        owner = case["current_owner"]
+        actor = conn.execute("SELECT current_setting('app.actor_id')").fetchone()[0]
+        lease = dict(schema_version="1.1", tenant_id=b.tenant_id, thread=thread, owner=ref(x, owner["actor_id"]),
+                     owner_epoch=1, state="AI_ACTIVE", handoff_attempt=None, accepted_evidence=None,
+                     connected_evidence=None, expires_at="2099-01-01T00:00:00Z")
+        append_lease(conn, lease, expected_epoch=0)
+    transfer = gateway.request_transfer(*args, "desk")
+    gateway.transfer_result(*args, transfer.transfer_id, TransferState.RINGING)
+    with gateway.store.control(route) as (conn, _):
+        local = gateway.store.transfer_id(conn, route, transfer.transfer_id)
+        request = LeaseEvent(thread=thread, event_id=uid(), kind="REQUEST", expected_epoch=1, attempt=ref(x, local))
+        apply_thread_event(conn, request)
+        claim = replace(request, event_id=uid(), kind="CLAIM", expected_epoch=2, source="PBX",
+                        actor=ref(x, actor), accepted_evidence=ref(x, uid()), connected_evidence=ref(x, bridge))
+        proof = dict(thread=thread, attempt=claim.attempt, actor=claim.actor, expected_epoch=2,
+                     accepted=claim.accepted_evidence, connected=claim.connected_evidence, outcome="BRIDGED")
+        apply_thread_event(conn, claim, read_evidence=lambda *_: proof)
+    gateway.transfer_result(*args, transfer.transfer_id, TransferState.BRIDGED_CONNECTED, connected_ref=bridge)
+    gateway.resolve = lambda *_: replace(route, owner_epoch=2)
+    with pytest.raises(PermissionError):
+        gateway.release(*args, transfer.transfer_id)
+    reads = []
+    def reader(name, current, epoch):
+        assert epoch == 4 and current == thread
+        reads.append(name)
+        return ref(x, uid())
+    gateway.store.resume_reader = reader
+    assert gateway.release(*args, transfer.transfer_id).owner_epoch == 3
+    assert set(reads) == {"updates", "sources", "authorization", "work", "receipts"}
+    with gateway.store.control(route) as (conn, _):
+        session, case = voice_repository.lock_session_and_case(conn, **route.local())
+        assert session["status"] == "ACTIVE" and case["current_owner"] == owner
+        assert session["case_owner_revision"] == case["owner_revision"] == 2
+        assert locked_lease(conn, b.thread_id)["owner_epoch"] == 5
