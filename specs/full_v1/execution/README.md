@@ -350,3 +350,44 @@ task，沿用原 task 對 business_key、request_hash 的檢查。這只驗證�
 - 同修正版沿用「檢查環境與界線」命令。六目錄與 ownership、knowledge 787 通過，三個 DB 目錄 206 略過（缺連線），均 exit 0。靜態檢查、inventory unittest、兩項 Node 檢查與 git diff --check 均 exit 0。#316 隔離副本合跑 test_agent_orchestration.py 和 test_travel_tools.py 共 55 通過，exit 0。
 - 同修正版 `python -m pytest tests --ignore=tests/db -q --disable-warnings --tb=short` 3541 通過、24 失敗，exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本只跑 tests/full_v1/voice/gateway_contract，32 通過、24 失敗，exit 1。兩份 FAILED 清單排序後 diff exit 0，皆見 RECEIPT_MISSING，待 connectors owner 核對。
 - trusted_execution 與 durable_gap 未驗項沿用前節。#316 `8a920bfe2a3c1fe66858f276f51e412686834bfb` 仍 OPEN，售後 AgentOutput、check_tool_result 仍待共用契約寫入者協調。未驗 hosted、真實服務或部署，未交審。
+
+### 2026-12-21 續驗｜context_policy、operation_once 重建最新訂位收據
+
+基線 `9abde7253b4cccf8814706329596b10ff2642373` 的 build_agent_context 保留每張收據。
+#316 `8a920bfe2a3c1fe66858f276f51e412686834bfb` 的 View 要求每個任務只提供最新觀察，
+其測試以 writes[-1] 模擬。原分支沒有從儲存重建此投影的入口。本輪新增讀取能力，
+未修改 #316，也未將它接入正式渠道。多個不同任務仍由服務端決定查詢範圍。
+
+- 程式與測試 `eeb278fe69385a037d43636c796a6fc61978973f`。在原 store_transaction 呼叫
+  `services/conversations/context.py::read_booking_receipts`，鎖主線、核對現行 BOOK grant。
+  `db/repository/execution_repository.py::booking_receipt_history` 使用 migration 0015、0005
+  的 conversation_event 和 outbox_event，以 tenant、Thread、事件、task 關聯，限定 Case、
+  Work 與主線版本。缺少或重複 Thread.ToolResult 時停止，避免退回舊的 UNKNOWN。
+  依主線序號及內容摘要核對原 binding、提案與操作，所有可見歷程通過檢查後才按 task
+  保留最後一筆。無外呼、無新執行器，不將供應商受理推論為完成。
+- 測試 `tests/full_v1/booking/test_agent_context.py::test_latest_booking_receipt_projection`
+  涵蓋 UUID 逆序、跨渠道、其他旅客與資源、缺列、重複、錯置、舊版本與提案衝突。
+  `tests/db/full_v1_execution/test_agent_replay.py::test_booking_receipt_restart_and_revocation`
+  以合成事件經正式 repository 寫入，檢查換連線及撤權。缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL，
+  此案例略過，尚無 PostgreSQL 通過證據。
+- 沿用「檢查環境與界線」的 #316 隔離副本做相容性測試。在 test_line_voice_and_timeout
+  的 for event, row 迴圈前加入下列斷言，測試檔與 tests/full_v1/execution/test_travel_tools.py
+  合跑 55 通過，exit 0。使用實際 run_turn 產生的事件與 outbox payload，儲存與供應商為模擬。
+
+```python
+    from services.conversations.context import _latest_booking_receipts
+    b = dict(state["view"].binding, thread_revision=state["history"]["revision"])
+    assert _latest_booking_receipts(b, zip(state["history"]["events"][3:], writes, strict=True)) == [ScopedReceipt(b, **writes[-1])]
+```
+
+同一程式版本沿用「檢查環境與界線」命令。六目錄與 ownership、knowledge 共 798 通過，
+三個 DB 目錄 207 略過，均 exit 0。validate_repository、check_secret_hygiene、eng09_preflight、
+full_v1_inventory、inventory unittest、兩項 Node 檢查與 git diff --check 均 exit 0。
+`python -m pytest tests --ignore=tests/db -q --disable-warnings --tb=short` 通過 3552、失敗 24，
+exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本只跑
+tests/full_v1/voice/gateway_contract，通過 32、失敗 24，exit 1。兩份 FAILED 清單排序後
+diff exit 0，均見 RECEIPT_MISSING，仍待 connectors 寫入者核對。
+
+trusted_execution、durable_gap 既有未驗項沿用前節。#316 仍 OPEN，待合入後串接唯一
+run_turn。共用 AgentOutput 與 check_tool_result 的售後契約待 Supervisor 協調。
+未驗 hosted、真實 SDK、供應商、瀏覽器與部署，未交審。
