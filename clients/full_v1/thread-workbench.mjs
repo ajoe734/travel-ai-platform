@@ -427,8 +427,19 @@ export function mount(doc, fetchSession, domains) {
     return !!context && context.tenant_id === continuation.tenantId && context.subject_kind === continuation.subjectKind;
   }
 
+  // 光是 ownership.state／owner_epoch 剛好轉成續辦在等的形狀，不能證明「是這次 claim／release
+  // 真的生效了」——同一個 Thread 上，別的操作（例如別人換了這個 Thread 的 active_work）剛好
+  // 造成一模一樣的轉移形狀也完全可能，尤其租約逾時後重新被別人取得時。目前關聯（active_case／
+  // active_work 是否還是續辦記住的那一個）是唯一能額外核對、用來排除「這個轉移其實是別的事件
+  // 造成的」的既有欄位；不吻合就不是這次續辦的證據，寧可放棄續辦也不能對一個已經不相關的
+  // Case／Work 送出 work.take-over／return-to-ai。
+  function continuationCurrent(continuation, header) {
+    return header?.active_case?.id === continuation.caseId && header?.active_work?.id === continuation.workId;
+  }
+
   function continuationApplied(continuation, header, context) {
-    if (!continuation || !header?.ownership || !sameIdentity(continuation, context)) return false;
+    if (!continuation || !header?.ownership || !sameIdentity(continuation, context) ||
+        !continuationCurrent(continuation, header)) return false;
     const target = continuation.act === 'claim' ? 'HUMAN_ACTIVE' : 'AI_RESUME_PENDING';
     return header.ownership.state === target && header.ownership.owner_epoch === continuation.fromEpoch + 1;
   }
@@ -485,7 +496,15 @@ export function mount(doc, fetchSession, domains) {
         (ui.state.phase === 'CHECK_ORIGINAL' || ui.state.pending?.unknown)) {
       let confirmed = false;
       try { confirmed = await returnToAiConfirmed(continuation); } catch { /* 讀取失敗，維持查核中，下次 recheck 再試。 */ }
-      if (confirmed && pendingWorkContinuation === continuation) { pendingWorkContinuation = undefined; await openThread(continuation.threadId); }
+      if (confirmed && pendingWorkContinuation === continuation) {
+        pendingWorkContinuation = undefined;
+        // 已經透過重讀原 Thread 的 ownership 獨立確定這次 return-to-ai 生效，不是用 Interaction
+        // 自己的 verify/reconcile 解除——必須明確釋放卡住的 #pending，否則這個 Work 資源會被
+        // 永遠鎖住，連之後完全無關的下一次 take-over／return-to-ai 都會被一起擋下（見 Interaction
+        // #resource() 的鍵只到 group／id，不分動作）。
+        ui.forget({ group: 'work', id: continuation.workId });
+        await openThread(continuation.threadId);
+      }
     }
   }
 

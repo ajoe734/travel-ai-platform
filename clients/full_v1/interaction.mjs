@@ -113,6 +113,12 @@ export class Interaction {
   //   稍後才真正落地」與「重送」變成兩筆真正的事件——這正是安全網要防的事。resource 鍵名本身
   //   已經內含登入身分（owner／tenant_id／subject_kind），不同身分不會撞到同一把鍵，故不需要
   //   另外在識別別人身分時清空。
+  // - 一旦這把鍵對應的結果被確定（直接送出就成功拿到 receipt，或 CHECK_ORIGINAL 期間查核出
+  //   RESOLVED——不論強證據單次命中、還是弱證據連續兩次確認），立刻淘汰這把鍵（見 submit()
+  //   與 #load() 對應的刪除呼叫）：這個結果已經確定發生過，往後再送出一模一樣的內容是真人
+  //   主動選擇要再說一次同樣的話／再做一次同樣的操作，是全新的意圖，必須換一把新鍵讓伺服器
+  //   當成新事件，不能被誤判成「原請求的重送」而沿用舊鍵、被伺服器的鍵去重擋成 409 或合併成
+  //   同一筆事件。只有確定為 CLEARED（弱證據、不能排除原請求晚到）才繼續保留這把鍵不淘汰。
   #lastAttempt = new Map();
   #approval;
   #serial = 0;
@@ -230,6 +236,18 @@ export class Interaction {
     return this.#load(this.#state.route);
   }
 
+  // 某些群組（例如 work 的 take-over／return-to-ai）伺服器沒有任何欄位能回報「這次動作到底有
+  // 沒有生效」（見 thread-workbench.mjs 的已知缺口說明），一旦 #pending 被標成 unknown 就只能
+  // 靠 verify／reconcile 解除——work 群組根本沒有這兩個動作，會永遠卡住，連帶擋住這個資源
+  // 之後任何動作（不分哪一種，見 #resource()：鍵只到 group／id，不分動作）。
+  // 這個方法只給應用層在「已經透過 Interaction 自己的查核機制以外的管道，獨立確定了這次動作
+  // 的結果」時使用（例如重讀另一個關聯資源的狀態間接證實），用來明確釋放卡住的 #pending；
+  // 不能無條件呼叫——那會戳破 CHECK_ORIGINAL 本身要擋的安全網，必須先握有確切結果才能呼叫。
+  forget(route) {
+    check(this.#session && text(route.group) && Object.hasOwn(groups, route.group), 'INVALID_ROUTE');
+    this.#pending.delete(JSON.stringify([...this.#session.identity, route.group, route.id]));
+  }
+
   async #load(route, focus) {
     const token = ++this.#serial;
     const { api, context } = this.#session;
@@ -248,11 +266,19 @@ export class Interaction {
           route.group === 'thread' ? threadReconciliation(pending, result.data) : undefined;
         if (outcome === 'RESOLVED') {
           this.#pending.delete(resource);
+          // 確定生效（強證據）：未來重送同一份內容是全新的意圖，不能沿用這把已經解決的鍵——
+          // 見 #lastAttempt 宣告處的說明，CLEARED（弱證據、可能晚到）才需要保留。
+          this.#lastAttempt.delete(JSON.stringify([resource, pending.action, pending.body]));
           return;
         }
         const { settled, pending: next } = confirmWeak(pending, outcome);
         if (settled === 'RESOLVED' || settled === 'CLEARED') {
           this.#pending.delete(resource);
+          // 弱證據（claim／release）的 RESOLVED 刻意不淘汰鍵：body 帶的 expected_epoch 一旦真的
+          // 生效就會往前推進，同一個 expected_epoch 之後只可能是同一次嘗試的字面重送，不是真人
+          // 有意識選擇再做一次同樣的操作——繼續沿用鍵，讓伺服器既有的鍵去重擋下，不產生第二筆
+          // 租約事件。只有 reply 的強證據 RESOLVED（見上面的分支）才代表真人確認後選擇再送一次
+          // 一模一樣的文字也是全新意圖，才需要淘汰。
           return;
         }
         pending = next;
@@ -328,6 +354,9 @@ export class Interaction {
       check(object(receipt), 'INVALID_RESPONSE');
       if (previous) this.#pending.set(resource, previous);
       else this.#pending.delete(resource);
+      // 這次送出直接成功、完全沒有經過 CHECK_ORIGINAL——確定發生過，淘汰這把鍵（見 #lastAttempt
+      // 宣告處的說明），下一次送出同樣內容是全新的意圖。
+      this.#lastAttempt.delete(attemptKey);
       if (current !== this.#serial) return;
       ++this.#serial;
       if (action === 'request-decision') {

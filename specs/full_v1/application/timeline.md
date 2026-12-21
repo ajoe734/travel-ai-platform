@@ -157,6 +157,52 @@ conversation state（依 UCV-10 單一 writer 限制）。暫無正式視覺稿�
 >    不在本卡 `write_scopes` 內，交 Supervisor 協調後續任務；用戶端目前的因應是「只在能查核的
 >    範圍內（`return-to-ai`）靠讀原 Thread 確認，查不到證據就維持查核中，不盲目重送」。
 
+> 修訂（Codex 六輪獨審 PR #412 `9ae23eb` 退修）：
+> 1. **P0 human_workflow（`pendingWorkContinuation` 未核對目前關聯）**：五輪修正只核對了
+>    已驗證登入（`sameIdentity()`），沒有核對「目前的 `active_case`／`active_work` 是否還是
+>    續辦記住的那一個」。同一個 Thread、同一個租戶內，若另一個完全無關的操作（例如別人把這個
+>    Thread 的 `active_work` 換成了別的 Work）恰好造成跟續辦在等的一模一樣的 `ownership` 轉移
+>    形狀（`state`／`owner_epoch`），`continuationApplied()` 會誤判成「這次 release 查核確定
+>    生效了」，對已經不相關的 Work 送出 `work.return-to-ai`，連同逾時當下填的人工摘要一起誤用
+>    到錯誤的 Work 上——這也是一次真正的錯誤寫入，不只是誤判顯示。新增 `continuationCurrent()`
+>    核對 `header.active_case?.id`／`header.active_work?.id` 是否仍等於續辦記住的
+>    `caseId`／`workId`，併入 `continuationApplied()` 的判斷。新增回歸案例直接重現 Codex 原始
+>    probe（`returnToAiCalls` 應為 0，先前實測為 1）。
+> 2. **human_workflow（舊的 work pending 殘留永久鎖住同一個 Work 資源）**：`Interaction` 的
+>    `#pending` 鍵只到 `(identity, group, id)`，不分動作（見 `#resource()`）。`work.return-to-ai`
+>    逾時、靠 `returnToAiConfirmed()` 重讀原 Thread 間接確認成功後，`maybeContinueWork()` 先前
+>    只清掉應用層自己的 `pendingWorkContinuation` 變數並跳頁，從未告知 `Interaction` 這個
+>    `work` 資源的 `#pending` 也已經確定解決——而 `work` 群組沒有 `verify`／`reconcile` 動作，
+>    這個殘留的 `#pending` 永遠無法透過 `#load()` 自己的查核機制解除，之後任何對同一個 Work id
+>    的動作（不分哪一種，即使是全新、與前一次完全無關的 `take-over`）都會被 `Interaction` 的
+>    `submit()`／`#load()` 當成「還在查核中」擋下（`actions` 被過濾成空陣列，`submit()` 直接
+>    `STALE_FORM`），真正送出的次數永遠是 0。新增 `Interaction.forget(route)`：只給應用層在
+>    「已經透過 Interaction 自己的查核機制以外的管道獨立確定結果」時呼叫，明確釋放卡住的
+>    `#pending`；`returnToAiConfirmed()` 確認成功時呼叫 `ui.forget({group:'work', id:
+>    continuation.workId})`。新增回歸案例：確認成功後，同一個 Work 的全新 `claim` 真的能再次
+>    送出 `work.take-over`（先前實測 0 次，應為 1 次）。
+> 3. **human_workflow（兩次完全成功、互不相關的 reply 被誤判成重送）**：`#lastAttempt` 先前
+>    不論結果為何永遠保留鍵直到登出／撤權——這對 `claim`／`release` 是對的（`expected_epoch`
+>    一旦真的生效就會往前推進，同一個 `expected_epoch` 之後只可能是字面重送，不是真人有意識
+>    選擇再做一次），但對 `reply` 是錯的：`reply` 的 `body`（`expected_epoch`／`causation_id`／
+>    `text`）不會因為送出一次就改變，真人完全可能兩次都正常、沒有逾時地送出一模一樣的文字給
+>    同一則旅客訊息（真人決定再說一次同樣的話）——兩次都是真實、互相獨立的事件，不是同一次
+>    請求的重送。先前無論是否逾時，只要 body 相同就沿用舊鍵，導致第二次送出沿用第一次已經
+>    成功的鍵，被伺服器既有的鍵去重（`duplicate reply` 409）擋成同一筆事件。改為：reply 的
+>    強證據 `RESOLVED`（`event_id` 命中，不論直接送出成功還是 `CHECK_ORIGINAL` 之後查到）
+>    淘汰對應的 `#lastAttempt` 鍵——這個結果已經確定發生過，未來送出同樣內容是全新意圖；
+>    claim／release 的弱證據 `RESOLVED`（`confirmWeak` 連續兩次確認）刻意不淘汰，維持修訂前的
+>    行為。新增回歸案例：兩次完全成功的獨立 reply 送出相同文字，必須各自產生新的事件（先前
+>    實測兩個 `event_id` 相同）。
+> 4. **已知缺口（連續第四輪未解，再次請求 Supervisor 協調）**：`timeline_projection`／
+>    `access_controls` 仍受限於同一組伺服器端缺口（`events[].content_ref` 無可讀端點、
+>    `audio_ref` 無可下載端點、`/v1/context` 缺呼叫者 `actor_id`、`transfer` 無逐次查核記錄），
+>    均已在上面歷次修訂與下節列出具體檔案與行號；這些端點不在本卡 `write_scopes`
+>    （`clients/full_v1/`、`tests/full_v1_interaction/`、`docs/sd/full-v1-interaction-contract.md`、
+>    `specs/full_v1/application/timeline.md`）內，用戶端已是目前資料能給的全部忠實呈現，
+>    無法再透過用戶端修改消除。需要 Supervisor 協調擴大本卡或另立新卡的 `write_scopes`、
+>    指定這些共用 `services/` 檔案的單一寫入者，才能新增對應的讀取端點。
+
 ## 用戶端讀取面
 
 `clients/full_v1/interaction.mjs` 的 `Interaction` 以 `route = { group: 'thread', id: threadId }`
@@ -413,21 +459,24 @@ return-to-ai 串接）。`getElementById()` 只承認目前這次 `innerHTML` �
 | 1 | access_controls：分層備註依 capability 由伺服器先行過濾，用戶端對不同結果各自忠實轉發 | `projection()`（既有泛用邏輯，未改） | 同檔「分層備註由伺服器依 capability…」項；`thread_workbench_dom.test.mjs`「分層備註：有 threads:internal 能力時…」 |
 | 1 | P0 access_controls：轉接收據按已驗證登入、tenant、Thread 隔離，登出換租戶／同帳號換 Thread 不殘留上一格的收據，身分終止時整個清空，合法原頁仍正確顯示 | `thread-workbench.mjs` `transferReceiptKey()`、`render()` 的身分終止清空、`handle()` 的 `transfer` 分支 | `thread_workbench_dom.test.mjs`「P0 access_controls：轉接收據按已驗證登入、tenant、Thread 隔離…」「同帳號換到不同 Thread，不沿用前一個 Thread 的轉接收據…」兩項（Codex 四輪獨審重現案例） |
 | 1 | P0 access_controls：`pendingWorkContinuation`（release/claim 逾時後待續辦 work 的記憶）同樣綁定已驗證登入的 `tenant_id`／`subject_kind`，切店開到另一個租戶同 id 的 Thread 不得被誤判成查核確定生效，不得對它送出 `work.take-over`／`return-to-ai` | `thread-workbench.mjs` `sameIdentity()`、`continuationApplied()`、`continueWork()`、`maybeContinueWork()` | `thread_workbench_dom.test.mjs`「P0 access_controls：release 逾時卡住的 work 續辦記憶綁定已驗證登入的 tenant…」（Codex 五輪獨審重現案例） |
+| 1 | P0 human_workflow：`pendingWorkContinuation` 除了已驗證登入，還須核對目前的 `active_case`／`active_work` 是否仍是續辦記住的那一個；同一租戶內另一個無關操作恰好造成一模一樣的 `ownership` 轉移形狀但換了別的 Work，不得被誤判成查核確定生效，不得對換掉的 Work 送出 `work.take-over`／`return-to-ai` | `thread-workbench.mjs` `continuationCurrent()`、`continuationApplied()` | `thread_workbench_dom.test.mjs`「P0 human_workflow：release 完全未套用，同店另一操作恰好造成一模一樣的 ownership 轉移但換了別的 active_work…」（Codex 六輪獨審重現案例） |
 | 2 | human_workflow：claim／reply／transfer／release 各自送往固定路徑與欄位，AI 恢復沿用既有 `work.return-to-ai`；畫面上的按鈕真的接到這些操作；transfer 下拉選單只列可轉接的語音 session，送出收據先行呈現 | `forms.mjs` `groups.thread`＋`validate`、`application.mjs` `command()` 的 `thread` 分支；**可操作畫面**：`thread-workbench.mjs` `handle()` 的 claim／release／reply／transfer 分支、`transferable()`、`renderTransferReceipt()` | 同檔第 4～6、9 項；`thread_workbench_dom.test.mjs`「claim／reply／transfer／release 按鈕是真的接到…」「轉接下拉選單只列出 raw_status=ACTIVE 的語音 session…」 |
-| 2 | human_workflow：有活動 Work 時完整 `claim → work.take-over → 回覆 → release → work.return-to-ai`，新 epoch 的 `AI_ACTIVE`、未接通轉接、舊 AI 事件不顯示為已送；reply 的原因事件須真實存在且合法；畫面上的 claim／release 按鈕真的依序接到 work.take-over／work.return-to-ai，不停在 AI_RESUME_PENDING；逾時進入 `CHECK_ORIGINAL` 之後，查核確定生效仍能自動續辦第二段，不重送 claim／release 本身，不遺失逾時當下填的人工資訊；若續辦本身又逾時，保留人工資訊與查核入口，能查核的範圍（return-to-ai）內查到證據即從查核畫面恢復 | 沿用既有 `thread`／`work` 兩個 group，夾具修正見本節修訂 2；**可操作畫面**：`thread-workbench.mjs` `handle()` 的 claim／release 分支串接 `ui.open({group:'work',...})`＋`submit('take-over'/'return-to-ai')`、`pendingWorkContinuation`／`continueWork()`／`continuationApplied()`／`maybeContinueWork()`／`returnToAiConfirmed()`、`render()` 的 work 查核中分支 | 同檔「完整 human_workflow：claim → work.take-over…」「human_workflow 拒絕非法原因…」兩項；`thread_workbench_dom.test.mjs`「有活動 Work 時，claim 按鈕真的會依序完成…」「release 送出後已生效但回應遺失…查核確定生效後續辦 work.return-to-ai…」「claim 送出後已生效但回應遺失…查核確定生效後續辦 work.take-over…」「release 查核確定生效、續辦 work.return-to-ai 本身又逾時卡住時…」四項（後三項為 Codex 四／五輪獨審重現案例） |
-| 2 | 錯誤復原：`claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 需連續兩次重整觀察到一致的收據查核結果才解除，不得靠單次觀察猜成功；重送一律沿用原 Idempotency-Key（不是換一把新的），命中伺服器既有鍵去重最壞只得到乾淨的 409；重送記憶須撐過切店失敗、插入別動作、插入同一動作不同內容等中途事件，只在真正身分終止時清空、依 `(resource, action, body)` 分別記憶（每一份實際送出過的內容各自獨立記憶，不是只記最近一次）；`transfer` 無收據則維持卡住 | `interaction.mjs` 的 `threadReconciliation()`／`confirmWeak()`／`#lastAttempt`，`#load()`／`submit()`／`logout()`／`revoke()` 接線 | 同檔「claim 的 POST 已生效…」「claim 延遲提交…」「claim 他人搶接…」「claim 確定未套用…」「claim 連續兩次重整解除卡住之後…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 延遲提交…」「reply 真的沒有生效…」「reply 的 CHECK_ORIGINAL 連續兩次查無事件而解除…（Codex 三輪獨審重現案例）」「transfer 逾時後查明…」十二項；`thread_workbench_dom.test.mjs`「CHECK_ORIGINAL 期間操作面板…」「reply 逾時卡住解除後遇到切店失敗…」「reply 逾時卡住解除後插入另一種動作…」「reply 逾時卡住解除後改送不同內容…」三項（Codex 四輪獨審重現案例）；「reply 逾時卡住兩次空查解除後，先插入另一段不同內容的回覆、再重送最初那段內容…」一項（Codex 五輪獨審重現案例） |
+| 2 | human_workflow：有活動 Work 時完整 `claim → work.take-over → 回覆 → release → work.return-to-ai`，新 epoch 的 `AI_ACTIVE`、未接通轉接、舊 AI 事件不顯示為已送；reply 的原因事件須真實存在且合法；畫面上的 claim／release 按鈕真的依序接到 work.take-over／work.return-to-ai，不停在 AI_RESUME_PENDING；逾時進入 `CHECK_ORIGINAL` 之後，查核確定生效仍能自動續辦第二段，不重送 claim／release 本身，不遺失逾時當下填的人工資訊；若續辦本身又逾時，保留人工資訊與查核入口，能查核的範圍（return-to-ai）內查到證據即從查核畫面恢復；一旦透過查核原 Thread 獨立確定續辦結果，明確釋放 `Interaction` 內部殘留的 `#pending`，同一個 Work 之後全新的動作不被永久鎖住 | 沿用既有 `thread`／`work` 兩個 group，夾具修正見本節修訂 2；**可操作畫面**：`thread-workbench.mjs` `handle()` 的 claim／release 分支串接 `ui.open({group:'work',...})`＋`submit('take-over'/'return-to-ai')`、`pendingWorkContinuation`／`continueWork()`／`continuationApplied()`／`maybeContinueWork()`／`returnToAiConfirmed()`、`render()` 的 work 查核中分支；`interaction.mjs` `Interaction.forget()` | 同檔「完整 human_workflow：claim → work.take-over…」「human_workflow 拒絕非法原因…」兩項；`thread_workbench_dom.test.mjs`「有活動 Work 時，claim 按鈕真的會依序完成…」「release 送出後已生效但回應遺失…查核確定生效後續辦 work.return-to-ai…」「claim 送出後已生效但回應遺失…查核確定生效後續辦 work.take-over…」「release 查核確定生效、續辦 work.return-to-ai 本身又逾時卡住時…」四項（Codex 四／五輪獨審重現案例）；「release 的 work.return-to-ai 透過重讀原 Thread 間接確認成功後，同一個 Work 之後的新 claim 真的能再次送出 work.take-over…」一項（Codex 六輪獨審重現案例） |
+| 2 | 錯誤復原：`claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 需連續兩次重整觀察到一致的收據查核結果才解除，不得靠單次觀察猜成功；重送一律沿用原 Idempotency-Key（不是換一把新的），命中伺服器既有鍵去重最壞只得到乾淨的 409；重送記憶須撐過切店失敗、插入別動作、插入同一動作不同內容等中途事件，只在真正身分終止時清空、依 `(resource, action, body)` 分別記憶（每一份實際送出過的內容各自獨立記憶，不是只記最近一次）；一旦確定結果，`reply` 的強證據 `RESOLVED` 淘汰對應鍵（確認後再送同樣內容是全新意圖），`claim`／`release` 的弱證據 `RESOLVED` 刻意不淘汰（`expected_epoch` 生效後只會前進，同一個 `expected_epoch` 之後只可能是字面重送）；`transfer` 無收據則維持卡住 | `interaction.mjs` 的 `threadReconciliation()`／`confirmWeak()`／`#lastAttempt`，`#load()`／`submit()`／`logout()`／`revoke()` 接線 | 同檔「claim 的 POST 已生效…」「claim 延遲提交…」「claim 他人搶接…」「claim 確定未套用…」「claim 連續兩次重整解除卡住之後…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 延遲提交…」「reply 真的沒有生效…」「reply 的 CHECK_ORIGINAL 連續兩次查無事件而解除…（Codex 三輪獨審重現案例）」「transfer 逾時後查明…」十二項；`thread_workbench_dom.test.mjs`「CHECK_ORIGINAL 期間操作面板…」「reply 逾時卡住解除後遇到切店失敗…」「reply 逾時卡住解除後插入另一種動作…」「reply 逾時卡住解除後改送不同內容…」三項（Codex 四輪獨審重現案例）；「reply 逾時卡住兩次空查解除後，先插入另一段不同內容的回覆、再重送最初那段內容…」一項（Codex 五輪獨審重現案例）；「兩次完全成功、沒有逾時的獨立 reply 送出同樣內容，必須各自產生新的事件…」一項（Codex 六輪獨審重現案例） |
 | 3 | access_controls：逐字稿可見與錄音可播放分離、owner_epoch 過期狀態原樣呈現、未授權能力不給操作 | `projection()`（既有泛用邏輯，未改）＋本卡 `thread` 讀取分支 | 同檔第 2、3、8 項 |
 | — | 換帳號、撤權、切店失敗、焦點回返（含觸發元件消失的備援，備援標題 `tabindex="-1"`）套用於 `thread` 路由，且真的有可點擊的 DOM 可操作 | 沿用既有 `switchStore`／`revoke`／`open(route,focus)`／`back()`；**可操作畫面**：`thread-workbench.mjs` `mount()` 的 `focusAfterRender()`／`lastFocusTriple`、`renderHome()` 的 `switchError` 顯示 | 同檔「商家切店時…」「claim 送出中被撤權…」「開啟 Thread 帶 focus 三元組…」三項；`thread_workbench_dom.test.mjs`「登入前顯示登入表單…」「鍵盤焦點回返：返回時觸發元件仍存在…」「鍵盤焦點回返：目的頁渲染後才判斷…元件消失時…」「換帳號（切店）…」「切店失敗時保留原店資料並顯示 switchError…」「讀取失敗時顯示錯誤畫面…」六項 |
 
 驗證紀錄（本機、語法／單元層級）：
 
 - `node --test tests/full_v1_interaction/thread_timeline.test.mjs`：Node 24.22.3，29 passed、0 failed。
-- `node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs`：27 passed、0 failed（本輪
-  （Codex 五輪退修）新增 3 項：`pendingWorkContinuation` 跨租戶隔離、reply 重送記憶改依
-  `(resource, action, body)` 記憶（不再只記最近一次）、work 續辦本身逾時中斷後保留查核入口並
-  從 Thread 證據恢復；均已於修正前對 `a92b8c0` 的實作驗證過會失敗、對本輪修正後的實作通過，
-  不是新套件、新 fixture 造成的誤判）。
-- `node --test tests/full_v1_interaction/*.test.mjs`：104 passed、0 failed（含既有 48 項
+- `node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs`：30 passed、0 failed（本輪
+  （Codex 六輪退修）新增 3 項：`pendingWorkContinuation` 補當前 Case／Work 關聯核對、
+  `Interaction.forget()` 釋放已獨立確認的 work `#pending`、`#lastAttempt` 在 reply 強證據
+  RESOLVED 時淘汰鍵（claim／release 弱證據 RESOLVED 刻意不淘汰）；均已先把本輪修正暫時還原回
+  `9ae23eb` 的實作驗證過會失敗（`returnToAiCalls`／`takeOverCalls` 分別為 1／0，與 Codex 原始
+  probe 實測一致；兩次完全成功的 reply 得到相同 `event_id`），對修正後的實作通過，不是新套件、
+  新 fixture 造成的誤判）。
+- `node --test tests/full_v1_interaction/*.test.mjs`：107 passed、0 failed（含既有 48 項
   J-01～16／其餘群組回歸，數量不變；本輪淨增 3 項）。
 - `node tests/prototype-regression.cjs`、`node tests/workbench_frontend_test.cjs`：與本卡無關的既有
   前端回歸，確認改動未波及，結果見本卡 handoff。

@@ -943,3 +943,129 @@ test('human_workflow：release 查核確定生效、續辦 work.return-to-ai 本
   assert.equal(m.ui.state.data.header.ownership.state, 'AI_ACTIVE');
   assert.equal(m.ui.state.data.header.ownership.owner_epoch, 5);
 });
+
+// --- Codex 六輪獨審重現案例（P0 human_workflow：同店另一操作造成相同轉移形狀但換了別的 Work） ---
+test('P0 human_workflow：release 完全未套用，同店另一操作恰好造成一模一樣的 ownership 轉移但換了別的 active_work，不得被誤判成這次 release 查核確定生效、不得對換掉的 Work 送出 return-to-ai（當前關聯核對）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  // 這次 release 完全未套用——伺服器端根本沒有處理過它，不是「生效但回應遺失」。
+  srv.addRoute('/v1/threads/t1/release', () => { throw new TypeError('network lost'); });
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  let returnedProposal;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', options => {
+    returnToAiCalls += 1;
+    returnedProposal = JSON.parse(options.body).ai_proposal;
+    return json({ owner_epoch: 99 });
+  });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+
+  // 同一個 Thread 上，一個完全無關的操作（例如別人把這個 Thread 的 active_work 換成了 w2）
+  // 恰好造成跟這次 release 查核在等的一模一樣的 ownership 轉移形狀——不是這次 release 真的生效。
+  srv.served = { ...srv.served, header: { ...srv.served.header,
+    ownership: { ...srv.served.header.ownership, state: 'AI_RESUME_PENDING', owner_epoch: 4, human_connected: false },
+    active_work: { tenant_id: 'A', id: 'w2' } } };
+
+  x.click('recheck');
+  await flush();
+  assert.equal(returnToAiCalls, 0, '第一次重整只是第一次觀察，還不足以確定任何事');
+  x.click('recheck');
+  await flush();
+
+  assert.equal(returnToAiCalls, 0, '目前的 active_work 已經換成別的 Work，不能證明是這次 release 查核確定生效，不得對它送出 return-to-ai');
+  assert.equal(returnedProposal, undefined);
+});
+
+// --- Codex 六輪獨審重現案例（human_workflow：舊的 work pending 殘留永久鎖住同一個 Work 資源） ---
+test('human_workflow：release 的 work.return-to-ai 透過重讀原 Thread 間接確認成功後，同一個 Work 之後的新 claim 真的能再次送出 work.take-over，不被舊的查核殘留永久鎖住（釋放已確認的 pending）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/release', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_RESUME_PENDING', owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
+    return json({ state: 'AI_RESUME_PENDING' });
+  });
+  let releaseAttempts = 0;
+  const originalFetch = srv.fetchSession;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/release') {
+      releaseAttempts += 1;
+      const result = await originalFetch(path, options); // 伺服器端真的生效了
+      if (releaseAttempts === 1) throw new TypeError('response lost'); // 但這一次的回應遺失
+      return result;
+    }
+    return originalFetch(path, options);
+  };
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  // 這次 return-to-ai 本身送出也逾時——只能靠重讀原 Thread 間接確認，不是用 Interaction 自己的
+  // verify/reconcile 解除。
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', () => { returnToAiCalls += 1; throw new TypeError('lost'); });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  x.click('recheck');
+  await flush();
+  x.click('recheck');
+  await flush();
+  assert.equal(returnToAiCalls, 1);
+  assert.equal(m.ui.state.route.group, 'work', '還卡在 work 查核畫面，return-to-ai 本身的回應還沒確認');
+
+  // 伺服器端其實已經成功，只是客戶端一直沒收到回應——反映在原 Thread 的 ownership 上。
+  srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+    state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-2' }, owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
+  x.click('recheck');
+  await flush();
+  assert.equal(m.ui.state.route.group, 'thread', '原 Thread 顯示已經生效後，應該從查核畫面恢復回 Thread');
+  assert.equal(m.ui.state.data.header.ownership.state, 'AI_ACTIVE');
+
+  // 同一個 Work（w1）之後再次被接手：上一輪 return-to-ai 已經透過重讀原 Thread 間接確認成功，
+  // 不能讓它在 Interaction 內部留下的查核殘留永久擋住這個 Work 資源之後任何動作（不分哪一種）。
+  let takeOverCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/take-over', () => { takeOverCalls += 1; return json({ accepted: true }); });
+  x.e('take-over-reason').value = 'new';
+  x.click('claim');
+  await flush();
+  assert.equal(takeOverCalls, 1, '上一輪 return-to-ai 已經確認生效，這次全新的 claim 應該能真的送出 work.take-over，不被舊的 pending 卡住');
+});
+
+// --- Codex 六輪獨審重現案例（human_workflow：兩次完全成功、互不相關的 reply 被誤判成重送） ---
+test('human_workflow：兩次完全成功、沒有逾時的獨立 reply 送出同樣內容，必須各自產生新的事件，不得因為沿用重送記憶而被伺服器當成 duplicate reply（確認後新意圖）', async () => {
+  const srv = server();
+  const { x, m } = await openThread(srv);
+  const keys = [];
+  const originalFetch = srv.fetchSession;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/reply') keys.push(options.headers['Idempotency-Key']);
+    return originalFetch(path, options);
+  };
+
+  x.e('reply-causation').value = 'inbound-1';
+  x.e('reply-text').value = 'hello';
+  await m.handle('reply');
+  await flush();
+  assert.equal(m.ui.state.phase, 'READY');
+
+  x.e('reply-causation').value = 'inbound-1';
+  x.e('reply-text').value = 'hello';
+  await m.handle('reply');
+  await flush();
+  assert.equal(m.ui.state.phase, 'READY');
+
+  assert.equal(keys.length, 2);
+  assert.notEqual(keys[0], keys[1],
+    '兩次都是完全成功、沒有逾時的獨立送出，即使內容相同也必須是兩個不同的事件，不能因為沿用重送記憶而被伺服器判成 duplicate reply 擋下');
+  assert.equal(m.ui.state.data.events.filter(e => e.event_id === keys[0] || e.event_id === keys[1]).length, 2,
+    '兩筆都必須真的成為獨立的事件');
+});

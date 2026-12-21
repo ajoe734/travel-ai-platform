@@ -534,6 +534,26 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      完整修正細節見[時間線消費契約](../../specs/full_v1/application/timeline.md)
      「Codex 五輪獨審 `a92b8c0` 退修」節。
 
+- **v2.6 修訂**（Codex 六輪獨審 `9ae23eb` 退修）：
+  1. **P0**：五輪修正的 `continuationApplied()` 只核對已驗證登入與 `ownership` 轉移形狀，沒有
+     核對目前的 `active_case`／`active_work` 是否仍是續辦記住的那一個。同一租戶內另一個無關
+     操作（例如別人把這個 Thread 的 `active_work` 換成了別的 Work）恰好造成一模一樣的轉移
+     形狀，仍會被誤判成查核確定生效，對已經換掉的 Work 送出 `work.return-to-ai`。新增
+     `continuationCurrent()` 核對 `header.active_case?.id`／`header.active_work?.id`。
+  2. `work.return-to-ai` 逾時、靠重讀原 Thread 間接確認成功後，先前只清掉應用層自己的
+     `pendingWorkContinuation` 變數，從未告知 `Interaction` 這個 `work` 資源的 `#pending` 也已
+     經確定解決——`work` 群組沒有 `verify`／`reconcile`，這個殘留的 `#pending` 永遠無法透過
+     `Interaction` 自己的查核機制解除，連同一個 Work 之後全新、完全無關的動作都會被
+     `STALE_FORM` 擋下。新增 `Interaction.forget(route)`，只給應用層在「已經透過 Interaction
+     自己的查核機制以外的管道獨立確定結果」時呼叫，明確釋放卡住的 `#pending`。
+  3. `#lastAttempt` 先前不論結果為何永遠保留鍵（對 `claim`／`release` 是對的，但對 `reply` 是
+     錯的：`reply` 的 `body` 不會因為送出一次就改變，真人完全可能兩次都正常、沒有逾時地送出
+     一模一樣的文字給同一則旅客訊息——這是兩個互相獨立的真實事件，不是重送）。改為 `reply`
+     的強證據 `RESOLVED`（不論直接成功還是查核後確認）淘汰對應鍵，`claim`／`release` 的弱證據
+     `RESOLVED` 刻意不淘汰。
+     完整修正細節見[時間線消費契約](../../specs/full_v1/application/timeline.md)
+     「Codex 六輪獨審 `9ae23eb` 退修」節。
+
 ### human_workflow 與 AI 恢復邊界
 
 `release` 只把租約轉到 `AI_RESUME_PENDING`；回到 `AI_ACTIVE` 的「AI 恢復」沿用既有
@@ -626,11 +646,13 @@ thread 動作、同一份內容（`action`＋`body` 完全相同）時沿用上�
 | 重送記憶撐過切店失敗、插入別動作等中途事件，只在身分真正終止時清空，依 `(resource, action)` 分別記憶，已確認後新意圖仍換發新鍵 | 同檔「reply 逾時卡住解除後遇到切店失敗…」「reply 逾時卡住解除後插入另一種動作…」「reply 逾時卡住解除後改送不同內容…」三項（Codex 四輪獨審重現案例） | 通過 | 真實網路中斷時序 |
 | `claim`／`release` 逾時卡住、查核確定生效後自動續辦 `work.take-over`／`work.return-to-ai`，不重送本身動作、不遺失逾時當下填的人工資訊 | 同檔「release 送出後已生效但回應遺失…」「claim 送出後已生效但回應遺失…」兩項（Codex 四輪獨審重現案例） | 通過 | PG、真實語音 Gateway 時序 |
 | 事件掛著的 `approval`／`proposal`／`TOOL_RECEIPT`／`DELIVERY` 明細與 `operations` 彙總忠實呈現；引用依真實 `evidence_ref`／`source` 形狀顯示；異質收據清單依事件型別各自正確顯示，不當成空白的回覆收據；無文字替代內容時誠實標註 | 同檔「approval／proposal 只是參照…」「TOOL_RECEIPT／DELIVERY 事件忠實顯示…」「沒有可下載錄音、也沒有可讀文字替代內容時，誠實標註…」三項 | 通過 | 事件正文／逐字稿文字本身仍無可讀端點 |
+| P0：`pendingWorkContinuation` 補當前 Case／Work 關聯核對，同租戶內另一個無關操作造成相同轉移形狀但換了別的 Work 不得被誤判成查核確定生效 | 同檔「P0 human_workflow：release 完全未套用，同店另一操作恰好造成一模一樣的 ownership 轉移但換了別的 active_work…」（Codex 六輪獨審重現案例） | 通過 | `/v1/context` 的 `actor_id` 缺口 |
+| `work.return-to-ai` 透過重讀原 Thread 間接確認成功後，明確釋放 `Interaction` 內部殘留的 `#pending`，同一個 Work 之後全新的動作不被永久鎖住；兩次完全成功、互不相關的 reply 送出相同文字各自成為獨立事件，不被誤判成重送 | 同檔「release 的 work.return-to-ai 透過重讀原 Thread 間接確認成功後，同一個 Work 之後的新 claim 真的能再次送出 work.take-over…」「兩次完全成功、沒有逾時的獨立 reply 送出同樣內容，必須各自產生新的事件…」兩項（Codex 六輪獨審重現案例） | 通過 | `work.take-over`／`return-to-ai` 無 Idempotency-Key 的伺服器端缺口 |
 
 `node --test tests/full_v1_interaction/thread_timeline.test.mjs` 得 29 項通過，退出碼 0（Node
-24.22.3）。`node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs` 得 24 項通過
-（本輪新增 10 項）。`node --test tests/full_v1_interaction/*.test.mjs` 合計 101 項通過，退出碼
-0，含既有 J-01～16 與其餘群組 48 項回歸，數量不變。`node tests/prototype-regression.cjs`
+24.22.3）。`node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs` 得 30 項通過
+（本輪（Codex 六輪退修）新增 3 項）。`node --test tests/full_v1_interaction/*.test.mjs` 合計 107
+項通過，退出碼 0，含既有 J-01～16 與其餘群組 48 項回歸，數量不變。`node tests/prototype-regression.cjs`
 （18 項）、`node tests/workbench_frontend_test.cjs`（11 項）確認與本卡無關的既有前端回歸未受
 影響。
 `python3 scripts/validate_repository.py` 結果與完整候選 SHA、退出碼見本卡 handoff。僅驗證合成
