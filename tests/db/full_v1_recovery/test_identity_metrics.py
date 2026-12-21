@@ -66,6 +66,8 @@ def test_identity_metrics_use_latest_revision_with_tenant_isolation_and_read_onl
 
     with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_a):
         before = _identity_row_count(conn)
+        # 同一 revoked link 留有三版 append-only 歷史；量測只能保留最後一版。
+        assert before == 5
         with patch("socket.socket.connect", side_effect=AssertionError("unexpected network call")) as connect:
             report = measure_identity_link_metrics(conn, tenant_id=tenant_a)
             assert measure_identity_link_metrics(conn, tenant_id=tenant_a) == report
