@@ -46,7 +46,7 @@ def run(monkeypatch):
     history["sessions"][2]["case"] = case
     for event in history["events"]:
         event["case"] = case
-    state = dict(history=history, now=SENT_AT, read_tool=Mock())
+    state = dict(service=svc, history=history, now=SENT_AT, read_tool=Mock())
     writes = []
     db_execute = conn.execute.side_effect
     session = Mock()
@@ -347,3 +347,23 @@ def test_booking_crash_before_result_keeps_accepted_for_voice_lookup(run):
     assert turn({"tool": "receipt.lookup"})["status"] == "UNKNOWN"
     assert connector.create_booking.call_count == 1
     assert connector.lookup_booking.call_args_list == [call(booking.TENANT, task["business_key"])]
+
+
+def test_background_booking_lookup_projects_original_receipt(run, monkeypatch):
+    turn, switch, state, writes, connector, execution, task = run
+    connector.create_booking.side_effect = TimeoutError
+    turn({"tool": "booking.propose"})
+    original = writes[0]
+    monkeypatch.setattr(thread_receipts.execution_repository, "accepted_thread_operation",
+                        lambda *a, **kw: (thread_receipts.payload_hash(original["result"]), original))
+    unknown = dict(task, status="UNKNOWN")
+    leased = dict(unknown, lease_fence_token=2)
+    execution.acquire_lease.return_value = leased
+    execution.get_execution_task.side_effect = [unknown, leased]
+    connector.lookup_booking.side_effect = TimeoutError
+    state["service"].reconcile_booking(None, tenant_id=booking.TENANT, task_id=task["id"],
+                                        holder="background", now=LATER)
+    assert [w["result"]["status"] for w in writes] == ["ACCEPTED", "UNKNOWN", "UNKNOWN"]
+    assert writes[-1]["result"]["receipt"]["id"] == execution.record_attempt.call_args.kwargs["attempt_id"]
+    assert writes[-1]["accepted"] == original["accepted"]
+    assert connector.create_booking.call_count == connector.lookup_booking.call_count == 1
