@@ -250,6 +250,7 @@ class _FakeDb:
                 d["revoked_at"],
                 d["metadata_synced"],
                 d["parse_state"],
+                d["parse_attempt"],
                 d["source_mode"],
                 d["snapshot_verified"],
                 d["snapshot_size"],
@@ -265,6 +266,7 @@ class _FakeDb:
                 upload_state,
                 metadata_synced,
                 parse_state,
+                parse_attempt,
                 doc_id,
                 store_id,
                 channel,
@@ -302,6 +304,7 @@ class _FakeDb:
                 "upload_state": upload_state,
                 "metadata_synced": bool(metadata_synced),
                 "parse_state": parse_state,
+                "parse_attempt": int(parse_attempt),
                 "ragflow_document_id": doc_id,
                 "store_id": store_id,
                 "channel": channel,
@@ -346,7 +349,7 @@ class _FakeDb:
                 and not (d["tenant_id"] == tenant_id and d["source_id"] == source_id and d["revision"] == rev)
             ]
             return _FakeCursor(rows)
-        if "FROM RAGFLOW_DOCUMENT_SYNC D JOIN SOURCE_VERSION V" in norm and "D.OPERATION_KEY" in norm:
+        if "FROM RAGFLOW_DOCUMENT_SYNC D JOIN SOURCE_VERSION V" in norm and "D.INSTANCE_ID" in norm:
             tenant_id, source_id, rev = params
             d = self.doc_syncs.get((tenant_id, source_id, rev))
             sv = self.source_versions.get((tenant_id, source_id, rev))
@@ -378,6 +381,8 @@ class _FakeDb:
                 d["source_mode"],
                 d["snapshot_verified"],
                 d["snapshot_size"],
+                d["parse_state"],
+                d["parse_attempt"],
             )])
         if "FROM RAGFLOW_DOCUMENT_SYNC D JOIN SOURCE_VERSION V" in norm:
             tenant_id, source_id, rev = params
@@ -387,12 +392,18 @@ class _FakeDb:
                 return _FakeCursor([])
             allowed = self._is_source_allowed(tenant_id, source_id, rev, "DERIVE")
             return _FakeCursor([(
+                d["operation_key"],
+                d["upload_state"],
+                d["ragflow_document_id"],
                 d["index_state"],
                 d["revoked_at"],
                 sv["usage"],
                 sv["confirmed"],
                 allowed,
                 d["snapshot_verified"],
+                d["parse_state"],
+                d["parse_attempt"],
+                d["indexed_at"],
             )])
         if norm.startswith("SELECT OPERATION_KEY, UPLOAD_STATE, RAGFLOW_DOCUMENT_ID, INDEX_STATE, REVOKED_AT"):
             tenant_id, source_id, rev = params
@@ -407,6 +418,7 @@ class _FakeDb:
                 d["revoked_at"],
                 d["metadata_synced"],
                 d["parse_state"],
+                d["parse_attempt"],
             )])
         if norm.startswith("SELECT OPERATION_KEY, RAGFLOW_DOCUMENT_ID, INDEX_STATE, DELETE_RECEIPT FROM RAGFLOW_DOCUMENT_SYNC"):
             tenant_id, source_id, rev = params
@@ -447,13 +459,14 @@ class _FakeDb:
                 d["source_hash"],
                 d["upload_state"],
             )])
-        if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET RAGFLOW_DOCUMENT_ID = %S, UPLOAD_STATE = 'UPLOADED', METADATA_SYNCED = %S, PARSE_STATE = %S, INDEX_STATE = %S"):
-            doc_id, metadata_synced, parse_state, index_state, tenant_id, source_id, rev = params
+        if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET RAGFLOW_DOCUMENT_ID = %S, UPLOAD_STATE = 'UPLOADED', METADATA_SYNCED = %S, PARSE_STATE = %S, PARSE_ATTEMPT = %S, INDEX_STATE = %S"):
+            doc_id, metadata_synced, parse_state, parse_attempt, index_state, tenant_id, source_id, rev = params
             d = self.doc_syncs[(tenant_id, source_id, rev)]
             d["ragflow_document_id"] = doc_id
             d["upload_state"] = "UPLOADED"
             d["metadata_synced"] = bool(metadata_synced)
             d["parse_state"] = parse_state
+            d["parse_attempt"] = int(parse_attempt)
             d["index_state"] = index_state
             return _FakeCursor()
         if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET RAGFLOW_DOCUMENT_ID = %S, UPLOAD_STATE = 'UPLOADED', INDEX_STATE = %S"):
@@ -462,6 +475,13 @@ class _FakeDb:
             d["ragflow_document_id"] = doc_id
             d["upload_state"] = "UPLOADED"
             d["index_state"] = index_state
+            return _FakeCursor()
+        if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET PARSE_STATE = 'DISPATCHING', PARSE_ATTEMPT = PARSE_ATTEMPT + 1, INDEX_STATE = 'LAGGING'"):
+            tenant_id, source_id, rev = params
+            d = self.doc_syncs[(tenant_id, source_id, rev)]
+            d["parse_state"] = "DISPATCHING"
+            d["parse_attempt"] = int(d["parse_attempt"]) + 1
+            d["index_state"] = "LAGGING"
             return _FakeCursor()
         if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET PARSE_STATE = 'DISPATCHING', INDEX_STATE = 'LAGGING'"):
             tenant_id, source_id, rev = params
@@ -3274,6 +3294,379 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         )
         self.assertEqual(blocked_search.status, "NO_ANSWER")
         self.assertEqual(len(blocked_search.verified_citations), 0)
+
+    def test_4545f3a_parse_attempt_guards_interleaved_sync_and_index_reconcile(self) -> None:
+        self._register_default_dataset()
+
+        def _base_kw(src: str, aid: str) -> dict:
+            return dict(
+                source_id=src,
+                revision=1,
+                instance_id=self.instance_id,
+                dataset_id=self.dataset_id,
+                channel="LINE",
+                service_id="room-deluxe",
+                language="zh-TW",
+                purpose="POLICY",
+                source_context_purpose="guest_terms",
+                visibility="traveler_visible",
+                document_payload=self.payload,
+                approval_id=aid,
+                approved_at=EFF_FROM,
+                effective_from=EFF_FROM,
+                effective_until=EFF_UNTIL,
+                now=BASE_TIME,
+            )
+
+        def _seq(tr: _SyncFakeTransport) -> list[tuple[str, str]]:
+            return [(r.method, r.url.split("?")[0].split("/")[-1]) for r in tr.requests]
+
+        # 子情境 A1：Codex 最小重現（延遲的舊 RECONCILE_PARSE FAIL 不得覆寫新解析 UNKNOWN，D 必先 GET -> RUNNING 收斂 SCHEDULED）
+        src_a1 = str(uuid4())
+        self._seed_source(src_a1, 1, allow_derivation=True)
+        aid_a1 = self._seed_approval(source_id=src_a1, revision=1)
+        kw_a1 = _base_kw(src_a1, aid_a1)
+        expected_op_a1 = ragflow_sync.build_sync_operation_key(
+            tenant_id=self.tenant_a,
+            source_id=src_a1,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+        )
+        tr_a1 = _SyncFakeTransport([
+            _sync_ok([{"id": "doc-1"}]),
+            _sync_ok({}),
+            SyncHttpResponse(504, b""),
+            _sync_ok({"docs": [self._remote_doc("doc-1", source_id=src_a1, run="FAIL")]}),
+            _sync_ok({"docs": [self._remote_doc("doc-1", source_id=src_a1, run="FAIL")]}),
+            SyncHttpResponse(504, b""),
+            _sync_ok({"docs": [self._remote_doc("doc-1", source_id=src_a1, run="RUNNING")]}),
+        ])
+        ing_a1 = RagflowIngestionConnector(self._boundary(), transport=tr_a1)
+        r0 = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_a1, **kw_a1)
+        self.assertEqual((r0["status"], r0["parse_state"], r0["parse_attempt"], r0["operation_key"]), ("UNKNOWN", "UNKNOWN", 1, expected_op_a1))
+
+        orig_send_a1 = tr_a1.send
+        obs_a1: dict = {"done": False}
+
+        def _hook_a1(req: SyncHttpRequest) -> SyncHttpResponse:
+            resp = orig_send_a1(req)
+            if req.method == "GET" and not obs_a1["done"]:
+                obs_a1["done"] = True
+                tr_a1.send = orig_send_a1
+                obs_a1["B"] = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_a1, **kw_a1)
+                obs_a1["C"] = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_a1, **kw_a1)
+            elif req.method == "POST" and req.url.split("?")[0].endswith("/chunks") and obs_a1["done"]:
+                committed = self.db.committed_doc_syncs[(self.tenant_a, src_a1, 1)]
+                obs_a1["before_c_chunks"] = (committed["parse_state"], committed["parse_attempt"])
+            return resp
+
+        tr_a1.send = _hook_a1
+        rA = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_a1, **kw_a1)
+        self.assertEqual((obs_a1["B"]["status"], obs_a1["B"]["parse_state"], obs_a1["B"]["parse_attempt"]), ("FAILED", "FAILED", 1))
+        self.assertEqual((obs_a1["C"]["status"], obs_a1["C"]["parse_state"], obs_a1["C"]["parse_attempt"]), ("UNKNOWN", "UNKNOWN", 2))
+        self.assertEqual((rA["status"], rA["reason"], rA["parse_state"], rA["parse_attempt"]), ("UNKNOWN", "STALE_RESULT_IGNORED", "UNKNOWN", 2))
+        row_after_a1 = self.db.committed_doc_syncs[(self.tenant_a, src_a1, 1)]
+        self.assertEqual((row_after_a1["parse_state"], row_after_a1["parse_attempt"], row_after_a1["index_state"], row_after_a1["operation_key"]), ("UNKNOWN", 2, "LAGGING", expected_op_a1))
+        rD = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_a1, **kw_a1)
+        self.assertEqual((rD["status"], rD["reason"], rD["parse_state"], rD["parse_attempt"], rD["index_state"], rD["operation_key"]), ("SUCCEEDED", "PARSE_ALREADY_RUNNING", "SCHEDULED", 2, "PENDING", expected_op_a1))
+        self.assertEqual(
+            _seq(tr_a1),
+            [
+                ("POST", "documents"),
+                ("PATCH", "doc-1"),
+                ("POST", "chunks"),
+                ("GET", "documents"),
+                ("GET", "documents"),
+                ("POST", "chunks"),
+                ("GET", "documents"),
+            ],
+        )
+
+        # 子情境 A2：D 對帳第 2 次取得明確 FAIL 後，E 才可遞增 parse_attempt=3 並重送（維持同 operation_key）
+        src_a2 = str(uuid4())
+        self._seed_source(src_a2, 1, allow_derivation=True)
+        aid_a2 = self._seed_approval(source_id=src_a2, revision=1)
+        kw_a2 = _base_kw(src_a2, aid_a2)
+        expected_op_a2 = ragflow_sync.build_sync_operation_key(
+            tenant_id=self.tenant_a,
+            source_id=src_a2,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+        )
+        tr_a2 = _SyncFakeTransport([
+            _sync_ok([{"id": "doc-1"}]),
+            _sync_ok({}),
+            SyncHttpResponse(504, b""),
+            _sync_ok({"docs": [self._remote_doc("doc-1", source_id=src_a2, run="FAIL")]}),
+            _sync_ok({"docs": [self._remote_doc("doc-1", source_id=src_a2, run="FAIL")]}),
+            SyncHttpResponse(504, b""),
+            _sync_ok({"docs": [self._remote_doc("doc-1", source_id=src_a2, run="FAIL")]}),
+            _sync_ok({}),
+        ])
+        ing_a2 = RagflowIngestionConnector(self._boundary(), transport=tr_a2)
+        ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_a2, **kw_a2)
+        orig_send_a2 = tr_a2.send
+        obs_a2: dict = {"done": False}
+
+        def _hook_a2(req: SyncHttpRequest) -> SyncHttpResponse:
+            resp = orig_send_a2(req)
+            if req.method == "GET" and not obs_a2["done"]:
+                obs_a2["done"] = True
+                tr_a2.send = orig_send_a2
+                ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_a2, **kw_a2)
+                ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_a2, **kw_a2)
+            return resp
+
+        tr_a2.send = _hook_a2
+        rA2 = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_a2, **kw_a2)
+        self.assertEqual((rA2["reason"], rA2["parse_state"], rA2["parse_attempt"]), ("STALE_RESULT_IGNORED", "UNKNOWN", 2))
+        rD2 = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_a2, **kw_a2)
+        self.assertEqual((rD2["status"], rD2["reason"], rD2["parse_state"], rD2["parse_attempt"]), ("FAILED", "REMOTE_PARSE_FAILED", "FAILED", 2))
+        rE2 = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_a2, **kw_a2)
+        self.assertEqual((rE2["status"], rE2["parse_state"], rE2["parse_attempt"], rE2["index_state"], rE2["operation_key"]), ("SUCCEEDED", "SCHEDULED", 3, "PENDING", expected_op_a2))
+        self.assertEqual(
+            _seq(tr_a2),
+            [
+                ("POST", "documents"),
+                ("PATCH", "doc-1"),
+                ("POST", "chunks"),
+                ("GET", "documents"),
+                ("GET", "documents"),
+                ("POST", "chunks"),
+                ("GET", "documents"),
+                ("POST", "chunks"),
+            ],
+        )
+
+        # 子情境 B：延遲的第 1 次 TRIGGER_PARSE 回應（FAILED / UNKNOWN / SCHEDULED）不可覆寫第 2 次 DISPATCHING / UNKNOWN
+        stale_tp_plan = ragflow_sync.SyncDispatchPlan(
+            action="TRIGGER_PARSE",
+            tenant_id=self.tenant_a,
+            store_id=self.tenant_a,
+            source_id=src_a1,
+            revision=1,
+            source_revision="etag-v1",
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            operation_key=expected_op_a1,
+            document_name=self.payload.document_name,
+            remote_document_name=ragflow_sync.build_remote_document_name(self.payload.document_name, expected_op_a1),
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            source_uri=self.payload.source_uri,
+            source_hash=self.payload.source_hash,
+            trigger_parse=True,
+            document_payload=self.payload,
+            ragflow_document_id="doc-1",
+            index_state="LAGGING",
+            bound_doc_ids=frozenset(),
+            registered_boundary=ragflow_sync.RegisteredDatasetBoundary(
+                tenant_id=self.tenant_a,
+                instance_id=self.instance_id,
+                dataset_id=self.dataset_id,
+                isolation_mode="DEDICATED_DATASET",
+                credential_ref=self.cred_ref,
+                base_url="http://ragflow.internal:9380",
+            ),
+            expected_upload_state="UPLOADED",
+            metadata_synced=True,
+            parse_state="DISPATCHING",
+            expected_parse_state="DISPATCHING",
+            parse_attempt=1,
+            expected_parse_attempt=1,
+        )
+        for cur_state in ("DISPATCHING", "UNKNOWN"):
+            self.db.doc_syncs[(self.tenant_a, src_a1, 1)]["parse_state"] = cur_state
+            self.db.doc_syncs[(self.tenant_a, src_a1, 1)]["parse_attempt"] = 2
+            self.db.doc_syncs[(self.tenant_a, src_a1, 1)]["index_state"] = "LAGGING"
+            self.db.committed_doc_syncs[(self.tenant_a, src_a1, 1)] = copy.deepcopy(self.db.doc_syncs[(self.tenant_a, src_a1, 1)])
+            for out_status, out_parse, out_idx in (
+                ("FAILED", "FAILED", "FAILED"),
+                ("UNKNOWN", "UNKNOWN", "LAGGING"),
+                ("SUCCEEDED", "SCHEDULED", "PENDING"),
+            ):
+                with self.session_a.command(self.scope_a) as ctx:
+                    ignored = ragflow_sync.commit_source_document_sync_result(
+                        ctx,
+                        plan=stale_tp_plan,
+                        outcome=ragflow_sync.SyncIoOutcome(
+                            status=out_status,
+                            reason="LATE_ATTEMPT_1",
+                            retryable=(out_status == "UNKNOWN"),
+                            upload_state="UPLOADED",
+                            index_state=out_idx,
+                            ragflow_document_id="doc-1",
+                            metadata_synced=True,
+                            parse_state=out_parse,
+                        ),
+                    )
+                self.assertEqual((ignored["reason"], ignored["parse_state"], ignored["parse_attempt"]), ("STALE_RESULT_IGNORED", cur_state, 2))
+                self.assertEqual(self.db.committed_doc_syncs[(self.tenant_a, src_a1, 1)]["parse_state"], cur_state)
+
+        # 子情境 C：延遲的舊 reconcile_document_index（FAIL / DONE）不可覆寫第 2 次解析，且 pre-INDEXED 對帳不可抹除已 INDEXED 狀態
+        src_c = str(uuid4())
+        self._seed_source(src_c, 1, allow_derivation=True)
+        aid_c = self._seed_approval(source_id=src_c, revision=1)
+        kw_c = _base_kw(src_c, aid_c)
+        tr_c = _SyncFakeTransport([
+            _sync_ok([{"id": "doc-c"}]),
+            _sync_ok({}),
+            SyncHttpResponse(504, b""),
+            _sync_ok({"docs": [self._remote_doc("doc-c", source_id=src_c, run="FAIL")]}),
+            _sync_ok({"docs": [self._remote_doc("doc-c", source_id=src_c, run="FAIL")]}),
+            SyncHttpResponse(504, b""),
+            _sync_ok({"docs": [self._remote_doc("doc-c", source_id=src_c, run="RUNNING")]}),
+        ])
+        ing_c = RagflowIngestionConnector(self._boundary(), transport=tr_c)
+        ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_c, **kw_c)
+        orig_send_c = tr_c.send
+        obs_c: dict = {"done": False}
+
+        def _hook_c(req: SyncHttpRequest) -> SyncHttpResponse:
+            resp = orig_send_c(req)
+            if req.method == "GET" and not obs_c["done"]:
+                obs_c["done"] = True
+                tr_c.send = orig_send_c
+                obs_c["B"] = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_c, **kw_c)
+                obs_c["C"] = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_c, **kw_c)
+            return resp
+
+        tr_c.send = _hook_c
+        rR = ragflow_sync.reconcile_document_index(self.session_a, self.scope_a, source_id=src_c, revision=1, ingestion_connector=ing_c, now=BASE_TIME)
+        self.assertEqual((obs_c["B"]["parse_state"], obs_c["B"]["parse_attempt"]), ("FAILED", 1))
+        self.assertEqual((obs_c["C"]["parse_state"], obs_c["C"]["parse_attempt"]), ("UNKNOWN", 2))
+        self.assertEqual((rR["status"], rR["reason"], rR["parse_state"], rR["parse_attempt"], rR["index_state"]), ("UNKNOWN", "STALE_RESULT_IGNORED", "UNKNOWN", 2, "LAGGING"))
+        rDc = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_c, **kw_c)
+        self.assertEqual((rDc["status"], rDc["parse_state"], rDc["parse_attempt"], rDc["index_state"]), ("SUCCEEDED", "SCHEDULED", 2, "PENDING"))
+        self.assertEqual(
+            _seq(tr_c),
+            [
+                ("POST", "documents"),
+                ("PATCH", "doc-c"),
+                ("POST", "chunks"),
+                ("GET", "documents"),
+                ("GET", "documents"),
+                ("POST", "chunks"),
+                ("GET", "documents"),
+            ],
+        )
+
+        # 舊 parse_attempt=1 之 reconcile_document_index 即使回 DONE+完整 metadata 也須拒收
+        with self.session_a.command(self.scope_a) as ctx:
+            base_plan_c = ragflow_sync.prepare_document_index_reconcile(ctx, source_id=src_c, revision=1, ingestion_connector=ing_c, now=BASE_TIME)
+        stale_rec_plan = dataclasses.replace(base_plan_c, expected_parse_attempt=1, expected_parse_state="UNKNOWN")
+        done_outcome = ragflow_sync.execute_document_index_reconcile_io(
+            base_plan_c,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(),
+                transport=_SyncFakeTransport([_sync_ok({"docs": [self._remote_doc("doc-c", source_id=src_c, run="DONE")]})]),
+            ),
+        )
+        self.assertEqual(done_outcome.new_index_state, "INDEXED")
+        with self.session_a.command(self.scope_a) as ctx:
+            stale_done = ragflow_sync.commit_document_index_reconcile_result(ctx, plan=stale_rec_plan, outcome=done_outcome)
+        self.assertEqual((stale_done["reason"], stale_done["parse_state"], stale_done["parse_attempt"], stale_done["index_state"]), ("STALE_RESULT_IGNORED", "SCHEDULED", 2, "PENDING"))
+
+        # pre-INDEXED 對帳（started at PENDING, attempt=2）遇到並行已 INDEXED，不得以 RUNNING/504 抹除 8 欄 provenance
+        with self.session_a.command(self.scope_a) as ctx:
+            pre_idx_plan = ragflow_sync.prepare_document_index_reconcile(ctx, source_id=src_c, revision=1, ingestion_connector=ing_c, now=BASE_TIME)
+        self.assertEqual(pre_idx_plan.expected_index_state, "PENDING")
+        idx_ok = ragflow_sync.reconcile_document_index(
+            self.session_a,
+            self.scope_a,
+            source_id=src_c,
+            revision=1,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(),
+                transport=_SyncFakeTransport([_sync_ok({"docs": [self._remote_doc("doc-c", source_id=src_c, run="DONE")]})]),
+            ),
+            now=BASE_TIME,
+        )
+        self.assertEqual(idx_ok["index_state"], "INDEXED")
+        for late_resp in (
+            _sync_ok({"docs": [self._remote_doc("doc-c", source_id=src_c, run="RUNNING")]}),
+            SyncHttpResponse(504, b""),
+        ):
+            late_out = ragflow_sync.execute_document_index_reconcile_io(
+                pre_idx_plan,
+                ingestion_connector=RagflowIngestionConnector(self._boundary(), transport=_SyncFakeTransport([late_resp])),
+            )
+            with self.session_a.command(self.scope_a) as ctx:
+                late_res = ragflow_sync.commit_document_index_reconcile_result(ctx, plan=pre_idx_plan, outcome=late_out)
+            self.assertEqual((late_res["status"], late_res["reason"], late_res["index_state"], late_res["parse_state"]), ("SUCCEEDED", "STALE_RESULT_IGNORED", "INDEXED", "DONE"))
+            self.assertIsNotNone(self.db.committed_doc_syncs[(self.tenant_a, src_c, 1)]["indexed_source_hash"])
+        # 順序後續對帳（started at INDEXED）偵測遠端 status='0' 漂移仍必須清除 provenance
+        drift_after_idx = ragflow_sync.reconcile_document_index(
+            self.session_a,
+            self.scope_a,
+            source_id=src_c,
+            revision=1,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(),
+                transport=_SyncFakeTransport([_sync_ok({"docs": [self._remote_doc("doc-c", source_id=src_c, run="DONE", status="0")]})]),
+            ),
+            now=BASE_TIME,
+        )
+        self.assertEqual((drift_after_idx["status"], drift_after_idx["index_state"]), ("FAILED", "LAGGING"))
+        self.assertIsNone(self.db.committed_doc_syncs[(self.tenant_a, src_c, 1)]["indexed_source_hash"])
+
+        # 子情境 D1：同次明確失敗（reconcile_document_index 得 FAIL）允許下次 sync 遞增 parse_attempt=2 重試
+        src_d1 = str(uuid4())
+        self._seed_source(src_d1, 1, allow_derivation=True)
+        aid_d1 = self._seed_approval(source_id=src_d1, revision=1)
+        kw_d1 = _base_kw(src_d1, aid_d1)
+        tr_d1 = _SyncFakeTransport([
+            _sync_ok([{"id": "doc-d1"}]),
+            _sync_ok({}),
+            SyncHttpResponse(504, b""),
+            _sync_ok({"docs": [self._remote_doc("doc-d1", source_id=src_d1, run="FAIL")]}),
+            _sync_ok({}),
+        ])
+        ing_d1 = RagflowIngestionConnector(self._boundary(), transport=tr_d1)
+        d1_u = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_d1, **kw_d1)
+        self.assertEqual((d1_u["status"], d1_u["parse_state"], d1_u["parse_attempt"]), ("UNKNOWN", "UNKNOWN", 1))
+        d1_f = ragflow_sync.reconcile_document_index(self.session_a, self.scope_a, source_id=src_d1, revision=1, ingestion_connector=ing_d1, now=BASE_TIME)
+        self.assertEqual((d1_f["status"], d1_f["parse_state"], d1_f["parse_attempt"], d1_f["index_state"]), ("SUCCEEDED", "FAILED", 1, "FAILED"))
+        d1_ok = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_d1, **kw_d1)
+        self.assertEqual((d1_ok["status"], d1_ok["parse_state"], d1_ok["parse_attempt"], d1_ok["index_state"], d1_ok["operation_key"]), ("SUCCEEDED", "SCHEDULED", 2, "PENDING", d1_u["operation_key"]))
+        self.assertEqual(
+            _seq(tr_d1),
+            [("POST", "documents"), ("PATCH", "doc-d1"), ("POST", "chunks"), ("GET", "documents"), ("POST", "chunks")],
+        )
+
+        # 子情境 D2：同次（parse_attempt=1）TRIGGER_PARSE 送出後並行 RECONCILE_PARSE 暫得 UNSTART->UNKNOWN，原 TRIGGER_PARSE 200 OK 仍可提交 SCHEDULED
+        src_d2 = str(uuid4())
+        self._seed_source(src_d2, 1, allow_derivation=True)
+        aid_d2 = self._seed_approval(source_id=src_d2, revision=1)
+        kw_d2 = _base_kw(src_d2, aid_d2)
+        tr_d2 = _SyncFakeTransport([
+            _sync_ok([{"id": "doc-d2"}]),
+            _sync_ok({}),
+            _sync_ok({}),
+            _sync_ok({"docs": [self._remote_doc("doc-d2", source_id=src_d2, run="UNSTART")]}),
+        ])
+        ing_d2 = RagflowIngestionConnector(self._boundary(), transport=tr_d2)
+        orig_send_d2 = tr_d2.send
+        obs_d2: dict = {"done": False}
+
+        def _hook_d2(req: SyncHttpRequest) -> SyncHttpResponse:
+            resp = orig_send_d2(req)
+            if req.method == "POST" and req.url.split("?")[0].endswith("/chunks") and not obs_d2["done"]:
+                obs_d2["done"] = True
+                tr_d2.send = orig_send_d2
+                obs_d2["rec"] = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_d2, **kw_d2)
+            return resp
+
+        tr_d2.send = _hook_d2
+        d2_final = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_d2, **kw_d2)
+        self.assertEqual((obs_d2["rec"]["status"], obs_d2["rec"]["parse_state"], obs_d2["rec"]["parse_attempt"]), ("UNKNOWN", "UNKNOWN", 1))
+        self.assertEqual((d2_final["status"], d2_final["reason"], d2_final["parse_state"], d2_final["parse_attempt"], d2_final["index_state"]), ("SUCCEEDED", "OK", "SCHEDULED", 1, "PENDING"))
 
 
 if __name__ == "__main__":

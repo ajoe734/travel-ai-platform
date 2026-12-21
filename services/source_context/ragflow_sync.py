@@ -154,6 +154,8 @@ class SyncDispatchPlan:
     metadata_synced: bool = False
     parse_state: str = "NOT_REQUESTED"
     expected_parse_state: str = "NOT_REQUESTED"
+    parse_attempt: int = 0
+    expected_parse_attempt: int = 0
 
 
 @dataclass(frozen=True)
@@ -227,6 +229,10 @@ class ReconcileIndexPlan:
     source_mode: str = "local"
     snapshot_verified: bool = True
     snapshot_size: int | None = None
+    parse_state: str = "NOT_REQUESTED"
+    expected_parse_state: str = "NOT_REQUESTED"
+    expected_parse_attempt: int = 0
+    expected_index_state: str = "LAGGING"
 
 
 @dataclass(frozen=True)
@@ -1207,7 +1213,7 @@ def prepare_source_document_sync(
                store_id, channel, service_id, language, purpose, source_context_purpose,
                visibility, source_uri, source_hash, document_name, approval_id,
                effective_from, effective_until, index_state, revoked_at,
-               metadata_synced, parse_state, source_mode, snapshot_verified, snapshot_size
+               metadata_synced, parse_state, parse_attempt, source_mode, snapshot_verified, snapshot_size
         FROM ragflow_document_sync
         WHERE tenant_id = %s AND source_id = %s AND revision = %s
         FOR UPDATE
@@ -1223,6 +1229,8 @@ def prepare_source_document_sync(
     metadata_synced = False
     parse_state = "NOT_REQUESTED"
     expected_parse_state = "NOT_REQUESTED"
+    parse_attempt = 0
+    expected_parse_attempt = 0
     effective_trigger_parse = trigger_parse
 
     if existing_row is None:
@@ -1231,14 +1239,14 @@ def prepare_source_document_sync(
             """
             INSERT INTO ragflow_document_sync (
                 tenant_id, source_id, revision, instance_id, dataset_id,
-                operation_key, upload_state, metadata_synced, parse_state, ragflow_document_id,
+                operation_key, upload_state, metadata_synced, parse_state, parse_attempt, ragflow_document_id,
                 store_id, channel, service_id, language, purpose, source_context_purpose,
                 visibility, source_mode, snapshot_verified, snapshot_size,
                 source_uri, source_hash, document_name, approval_id, approved_at,
                 effective_from, effective_until, index_state
             ) VALUES (
                 %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s,
                 %s, %s, %s, %s, %s, %s,
                 %s, %s, %s, %s,
                 %s, %s, %s, %s, %s,
@@ -1255,6 +1263,7 @@ def prepare_source_document_sync(
                 "DISPATCHING",
                 False,
                 "NOT_REQUESTED",
+                0,
                 None,
                 clean_store_id,
                 clean_channel,
@@ -1283,6 +1292,7 @@ def prepare_source_document_sync(
             operation_key=operation_key,
             upload_state="DISPATCHING",
             parse_state="NOT_REQUESTED",
+            parse_attempt=0,
             dispatch_action="UPLOAD",
         )
         action = "UPLOAD"
@@ -1311,6 +1321,7 @@ def prepare_source_document_sync(
             ex_revoked_at,
             ex_metadata_synced,
             ex_parse_state,
+            ex_parse_attempt,
             ex_source_mode,
             ex_snapshot_verified,
             ex_snapshot_size,
@@ -1344,6 +1355,9 @@ def prepare_source_document_sync(
         metadata_synced = bool(ex_metadata_synced)
         parse_state = str(ex_parse_state)
         expected_parse_state = parse_state
+        ex_parse_attempt = int(ex_parse_attempt)
+        parse_attempt = ex_parse_attempt
+        expected_parse_attempt = ex_parse_attempt
         if ex_upload_state == "UPLOADED" and ex_doc_id:
             ragflow_doc_id = ex_doc_id
             expected_upload_state = "UPLOADED"
@@ -1353,10 +1367,12 @@ def prepare_source_document_sync(
                 action = "FINALIZE_UPLOADED"
             elif parse_state == "NOT_REQUESTED":
                 if trigger_parse:
+                    next_parse_attempt = ex_parse_attempt + 1
                     ctx.conn.execute(
                         """
                         UPDATE ragflow_document_sync
                         SET parse_state = 'DISPATCHING',
+                            parse_attempt = parse_attempt + 1,
                             index_state = 'LAGGING',
                             updated_at = clock_timestamp()
                         WHERE tenant_id = %s AND source_id = %s AND revision = %s
@@ -1370,20 +1386,25 @@ def prepare_source_document_sync(
                         operation_key=operation_key,
                         upload_state="UPLOADED",
                         parse_state="DISPATCHING",
+                        parse_attempt=next_parse_attempt,
                         dispatch_action="TRIGGER_PARSE",
                     )
                     action = "TRIGGER_PARSE"
                     parse_state = "DISPATCHING"
                     expected_parse_state = "DISPATCHING"
+                    parse_attempt = next_parse_attempt
+                    expected_parse_attempt = next_parse_attempt
                     index_state = "LAGGING"
                 else:
                     action = "ALREADY_SYNCED"
             elif parse_state == "FAILED":
                 if trigger_parse:
+                    next_parse_attempt = ex_parse_attempt + 1
                     ctx.conn.execute(
                         """
                         UPDATE ragflow_document_sync
                         SET parse_state = 'DISPATCHING',
+                            parse_attempt = parse_attempt + 1,
                             index_state = 'LAGGING',
                             updated_at = clock_timestamp()
                         WHERE tenant_id = %s AND source_id = %s AND revision = %s
@@ -1397,11 +1418,14 @@ def prepare_source_document_sync(
                         operation_key=operation_key,
                         upload_state="UPLOADED",
                         parse_state="DISPATCHING",
+                        parse_attempt=next_parse_attempt,
                         dispatch_action="PARSE_RETRY_AFTER_FAILED",
                     )
                     action = "TRIGGER_PARSE"
                     parse_state = "DISPATCHING"
                     expected_parse_state = "DISPATCHING"
+                    parse_attempt = next_parse_attempt
+                    expected_parse_attempt = next_parse_attempt
                     index_state = "LAGGING"
                 else:
                     action = "ALREADY_SYNCED"
@@ -1488,6 +1512,8 @@ def prepare_source_document_sync(
         metadata_synced=metadata_synced,
         parse_state=parse_state,
         expected_parse_state=expected_parse_state,
+        parse_attempt=parse_attempt,
+        expected_parse_attempt=expected_parse_attempt,
     )
 
 
@@ -1855,7 +1881,7 @@ def commit_source_document_sync_result(
     row = ctx.conn.execute(
         """
         SELECT operation_key, upload_state, ragflow_document_id, index_state, revoked_at,
-               metadata_synced, parse_state
+               metadata_synced, parse_state, parse_attempt
         FROM ragflow_document_sync
         WHERE tenant_id = %s AND source_id = %s AND revision = %s
         FOR UPDATE
@@ -1872,9 +1898,11 @@ def commit_source_document_sync_result(
         cur_revoked_at,
         cur_metadata_synced,
         cur_parse_state,
+        cur_parse_attempt,
     ) = row
     cur_metadata_synced = bool(cur_metadata_synced)
     cur_parse_state = str(cur_parse_state)
+    cur_parse_attempt = int(cur_parse_attempt)
     if cur_op_key != plan.operation_key:
         raise PermissionError("ragflow_document_sync operation_key 與原計畫不符")
 
@@ -1912,6 +1940,8 @@ def commit_source_document_sync_result(
             upload_state=cur_upload_state,
             metadata_synced=cur_metadata_synced,
             parse_state=cur_parse_state,
+            parse_attempt=cur_parse_attempt,
+            expected_parse_attempt=plan.expected_parse_attempt,
             instance_id=plan.instance_id,
             dataset_id=plan.dataset_id,
             ragflow_document_id=cur_doc_id,
@@ -1932,6 +1962,7 @@ def commit_source_document_sync_result(
             "upload_state": cur_upload_state,
             "metadata_synced": cur_metadata_synced,
             "parse_state": cur_parse_state,
+            "parse_attempt": cur_parse_attempt,
             "source_id": plan.source_id,
             "revision": plan.revision,
             "instance_id": plan.instance_id,
@@ -1962,6 +1993,7 @@ def commit_source_document_sync_result(
             upload_state=final_upload_state,
             metadata_synced=cur_metadata_synced,
             parse_state=cur_parse_state,
+            parse_attempt=cur_parse_attempt,
             instance_id=plan.instance_id,
             dataset_id=plan.dataset_id,
             ragflow_document_id=resolved_doc_id,
@@ -1977,6 +2009,7 @@ def commit_source_document_sync_result(
             "upload_state": final_upload_state,
             "metadata_synced": cur_metadata_synced,
             "parse_state": cur_parse_state,
+            "parse_attempt": cur_parse_attempt,
             "source_id": plan.source_id,
             "revision": plan.revision,
             "instance_id": plan.instance_id,
@@ -1987,6 +2020,7 @@ def commit_source_document_sync_result(
 
     new_metadata_synced = cur_metadata_synced or bool(outcome.metadata_synced)
     new_parse_state = cur_parse_state
+    new_parse_attempt = cur_parse_attempt
     new_index_state = outcome.index_state
     new_status = outcome.status
     new_reason = outcome.reason
@@ -2002,15 +2036,23 @@ def commit_source_document_sync_result(
 
         target_doc_id = cur_doc_id or outcome.ragflow_document_id
         if plan.action == "TRIGGER_PARSE":
-            if cur_parse_state != "DISPATCHING":
+            if (
+                cur_parse_attempt != plan.expected_parse_attempt
+                or cur_parse_state not in ("DISPATCHING", "UNKNOWN")
+            ):
                 return _stale_sync_return()
             new_parse_state = outcome.parse_state
         elif plan.action == "RECONCILE_PARSE":
-            if cur_parse_state not in ("DISPATCHING", "UNKNOWN"):
+            if (
+                cur_parse_attempt != plan.expected_parse_attempt
+                or cur_parse_state not in ("DISPATCHING", "UNKNOWN")
+            ):
                 return _stale_sync_return()
             new_parse_state = outcome.parse_state
         else:
             # UPLOAD / RECONCILE_UPLOAD / FINALIZE_UPLOADED
+            if cur_parse_attempt != plan.expected_parse_attempt:
+                return _stale_sync_return()
             if cur_parse_state in ("DISPATCHING", "UNKNOWN"):
                 return _stale_sync_return()
             if cur_parse_state in ("SCHEDULED", "DONE"):
@@ -2056,6 +2098,7 @@ def commit_source_document_sync_result(
             and new_parse_state in ("NOT_REQUESTED", "FAILED")
         ):
             new_parse_state = "DISPATCHING"
+            new_parse_attempt = cur_parse_attempt + 1
             new_index_state = "LAGGING"
             new_reason = "PARSE_DISPATCH_PREPARED"
             ctx.audit(
@@ -2065,6 +2108,7 @@ def commit_source_document_sync_result(
                 operation_key=plan.operation_key,
                 upload_state="UPLOADED",
                 parse_state="DISPATCHING",
+                parse_attempt=new_parse_attempt,
                 dispatch_action="TRIGGER_PARSE",
             )
 
@@ -2075,6 +2119,7 @@ def commit_source_document_sync_result(
                 upload_state = 'UPLOADED',
                 metadata_synced = %s,
                 parse_state = %s,
+                parse_attempt = %s,
                 index_state = %s,
                 updated_at = clock_timestamp()
             WHERE tenant_id = %s AND source_id = %s AND revision = %s
@@ -2083,6 +2128,7 @@ def commit_source_document_sync_result(
                 target_doc_id,
                 new_metadata_synced,
                 new_parse_state,
+                new_parse_attempt,
                 new_index_state,
                 ctx.tenant,
                 plan.source_id,
@@ -2100,6 +2146,7 @@ def commit_source_document_sync_result(
             and new_parse_state == "NOT_REQUESTED"
         ):
             new_parse_state = "DISPATCHING"
+            new_parse_attempt = cur_parse_attempt + 1
             new_index_state = "LAGGING"
             new_reason = "PARSE_DISPATCH_PREPARED"
             ctx.audit(
@@ -2109,6 +2156,7 @@ def commit_source_document_sync_result(
                 operation_key=plan.operation_key,
                 upload_state="UPLOADED",
                 parse_state="DISPATCHING",
+                parse_attempt=new_parse_attempt,
                 dispatch_action="TRIGGER_PARSE",
             )
         ctx.conn.execute(
@@ -2118,6 +2166,7 @@ def commit_source_document_sync_result(
                 upload_state = 'UPLOADED',
                 metadata_synced = %s,
                 parse_state = %s,
+                parse_attempt = %s,
                 index_state = %s,
                 updated_at = clock_timestamp()
             WHERE tenant_id = %s AND source_id = %s AND revision = %s
@@ -2126,6 +2175,7 @@ def commit_source_document_sync_result(
                 outcome.ragflow_document_id,
                 new_metadata_synced,
                 new_parse_state,
+                new_parse_attempt,
                 new_index_state,
                 ctx.tenant,
                 plan.source_id,
@@ -2184,6 +2234,7 @@ def commit_source_document_sync_result(
         upload_state=outcome.upload_state,
         metadata_synced=new_metadata_synced,
         parse_state=new_parse_state,
+        parse_attempt=new_parse_attempt,
         instance_id=plan.instance_id,
         dataset_id=plan.dataset_id,
         ragflow_document_id=final_doc_id,
@@ -2199,6 +2250,7 @@ def commit_source_document_sync_result(
         "upload_state": outcome.upload_state,
         "metadata_synced": new_metadata_synced,
         "parse_state": new_parse_state,
+        "parse_attempt": new_parse_attempt,
         "source_id": plan.source_id,
         "revision": plan.revision,
         "instance_id": plan.instance_id,
@@ -2266,6 +2318,7 @@ def sync_source_document(
             "upload_state": "UPLOADED",
             "metadata_synced": plan.metadata_synced,
             "parse_state": plan.parse_state,
+            "parse_attempt": plan.parse_attempt,
             "source_id": plan.source_id,
             "revision": plan.revision,
             "instance_id": plan.instance_id,
@@ -2307,6 +2360,8 @@ def sync_source_document(
             parse_state="DISPATCHING",
             expected_upload_state="UPLOADED",
             expected_parse_state="DISPATCHING",
+            parse_attempt=int(mid_res["parse_attempt"]),
+            expected_parse_attempt=int(mid_res["parse_attempt"]),
         )
         parse_outcome = execute_source_document_sync_io(
             parse_plan,
@@ -2344,7 +2399,8 @@ def prepare_document_index_reconcile(
                d.source_uri, d.source_hash, d.index_state, d.revoked_at,
                v.source_revision, v.usage, v.confirmed,
                source_allowed(v.id, v.revision, v.purpose, 'DERIVE'),
-               d.operation_key, d.source_mode, d.snapshot_verified, d.snapshot_size
+               d.operation_key, d.source_mode, d.snapshot_verified, d.snapshot_size,
+               d.parse_state, d.parse_attempt
         FROM ragflow_document_sync d
         JOIN source_version v
           ON (d.tenant_id, d.source_id, d.revision) = (v.tenant_id, v.id, v.revision)
@@ -2381,10 +2437,14 @@ def prepare_document_index_reconcile(
         source_mode,
         snapshot_verified,
         snapshot_size,
+        raw_parse_state,
+        raw_parse_attempt,
     ) = row
     source_mode = str(source_mode)
     snapshot_verified = bool(snapshot_verified)
     snapshot_size = int(snapshot_size) if snapshot_size is not None else None
+    parse_state = str(raw_parse_state)
+    parse_attempt = int(raw_parse_attempt)
     remote_document_name = build_remote_document_name(document_name, operation_key)
 
     if revoked_at is not None or current_state in ("WITHDRAW_PENDING", "DELETED") or usage != "ACTIVE":
@@ -2424,6 +2484,10 @@ def prepare_document_index_reconcile(
             source_mode=source_mode,
             snapshot_verified=snapshot_verified,
             snapshot_size=snapshot_size,
+            parse_state=parse_state,
+            expected_parse_state=parse_state,
+            expected_parse_attempt=parse_attempt,
+            expected_index_state=current_state,
         )
 
     registered = _resolve_registered_dataset(
@@ -2492,6 +2556,10 @@ def prepare_document_index_reconcile(
             source_mode=source_mode,
             snapshot_verified=snapshot_verified,
             snapshot_size=snapshot_size,
+            parse_state=parse_state,
+            expected_parse_state=parse_state,
+            expected_parse_attempt=parse_attempt,
+            expected_index_state=current_state,
         )
 
     if not confirmed or not derive_allowed:
@@ -2545,6 +2613,10 @@ def prepare_document_index_reconcile(
             source_mode=source_mode,
             snapshot_verified=snapshot_verified,
             snapshot_size=snapshot_size,
+            parse_state=parse_state,
+            expected_parse_state=parse_state,
+            expected_parse_attempt=parse_attempt,
+            expected_index_state=current_state,
         )
 
     if upload_state != "UPLOADED" or not ragflow_doc_id:
@@ -2584,6 +2656,10 @@ def prepare_document_index_reconcile(
             source_mode=source_mode,
             snapshot_verified=snapshot_verified,
             snapshot_size=snapshot_size,
+            parse_state=parse_state,
+            expected_parse_state=parse_state,
+            expected_parse_attempt=parse_attempt,
+            expected_index_state=current_state,
         )
 
     return ReconcileIndexPlan(
@@ -2612,6 +2688,10 @@ def prepare_document_index_reconcile(
         source_mode=source_mode,
         snapshot_verified=snapshot_verified,
         snapshot_size=snapshot_size,
+        parse_state=parse_state,
+        expected_parse_state=parse_state,
+        expected_parse_attempt=parse_attempt,
+        expected_index_state=current_state,
     )
 
 
@@ -2727,9 +2807,10 @@ def commit_document_index_reconcile_result(
         raise PermissionError("對帳結果回寫之租戶與目前執行上下文不符")
     row = ctx.conn.execute(
         """
-        SELECT d.index_state, d.revoked_at, v.usage, v.confirmed,
+        SELECT d.operation_key, d.upload_state, d.ragflow_document_id, d.index_state,
+               d.revoked_at, v.usage, v.confirmed,
                source_allowed(v.id, v.revision, v.purpose, 'DERIVE'),
-               d.snapshot_verified
+               d.snapshot_verified, d.parse_state, d.parse_attempt, d.indexed_at
         FROM ragflow_document_sync d
         JOIN source_version v
           ON (d.tenant_id, d.source_id, d.revision) = (v.tenant_id, v.id, v.revision)
@@ -2740,7 +2821,24 @@ def commit_document_index_reconcile_result(
     ).fetchone()
     if not row:
         raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
-    cur_state, cur_revoked_at, cur_usage, cur_confirmed, cur_derive_allowed, cur_snapshot_verified = row
+    (
+        cur_op_key,
+        cur_upload_state,
+        cur_doc_id,
+        cur_state,
+        cur_revoked_at,
+        cur_usage,
+        cur_confirmed,
+        cur_derive_allowed,
+        cur_snapshot_verified,
+        cur_parse_state,
+        cur_parse_attempt,
+        cur_indexed_at,
+    ) = row
+    cur_parse_state = str(cur_parse_state)
+    cur_parse_attempt = int(cur_parse_attempt)
+    if cur_op_key != plan.operation_key:
+        raise PermissionError("ragflow_document_sync operation_key 與原對帳計畫不符")
     if cur_revoked_at is not None or cur_state in ("WITHDRAW_PENDING", "DELETED") or cur_usage != "ACTIVE":
         return {
             "status": "SKIPPED_WITHDRAWN",
@@ -2803,8 +2901,72 @@ def commit_document_index_reconcile_result(
             "index_state": "LAGGING",
         }
 
+    def _stale_reconcile_return() -> dict[str, Any]:
+        if cur_state == "INDEXED":
+            resolved_status = "SUCCEEDED"
+            resolved_retryable = False
+        elif cur_parse_state in ("DISPATCHING", "UNKNOWN") or cur_state in ("LAGGING", "PENDING"):
+            resolved_status = "UNKNOWN"
+            resolved_retryable = True
+        else:
+            resolved_status = "FAILED"
+            resolved_retryable = False
+        ctx.audit(
+            "RAGFLOW_DOC_RECONCILE",
+            plan.source_id,
+            revision=plan.revision,
+            dataset_id=plan.dataset_id,
+            ragflow_document_id=cur_doc_id,
+            index_state=cur_state,
+            parse_state=cur_parse_state,
+            parse_attempt=cur_parse_attempt,
+            expected_parse_attempt=plan.expected_parse_attempt,
+            reason="STALE_RESULT_IGNORED",
+            ignored_outcome_status=outcome.status,
+            ignored_outcome_reason=outcome.reason,
+            ignored_index_state=outcome.new_index_state,
+            ignored_remote_run=outcome.remote_run,
+        )
+        return {
+            "status": resolved_status,
+            "reason": "STALE_RESULT_IGNORED",
+            "retryable": resolved_retryable,
+            "source_id": plan.source_id,
+            "revision": plan.revision,
+            "dataset_id": plan.dataset_id,
+            "ragflow_document_id": cur_doc_id,
+            "index_state": cur_state,
+            "parse_state": cur_parse_state,
+            "parse_attempt": cur_parse_attempt,
+            "indexed_at": (
+                _format_ts(cur_indexed_at)
+                if cur_state == "INDEXED" and cur_indexed_at is not None
+                else None
+            ),
+        }
+
+    if (
+        cur_upload_state != "UPLOADED"
+        or cur_doc_id != plan.ragflow_document_id
+        or cur_parse_attempt != plan.expected_parse_attempt
+    ):
+        return _stale_reconcile_return()
+    if cur_state == "INDEXED" and plan.expected_index_state != "INDEXED":
+        return _stale_reconcile_return()
+    if (
+        cur_parse_state in ("SCHEDULED", "DONE")
+        and plan.expected_parse_state in ("DISPATCHING", "UNKNOWN")
+        and (
+            outcome.status == "UNKNOWN"
+            or (outcome.new_index_state == "LAGGING" and outcome.reason == "OK")
+        )
+    ):
+        return _stale_reconcile_return()
+
+    final_parse_state = cur_parse_state
     if outcome.new_index_state == "INDEXED" and outcome.verified:
         v = outcome.verified
+        final_parse_state = "DONE"
         ctx.conn.execute(
             """
             UPDATE ragflow_document_sync
@@ -2852,6 +3014,7 @@ def commit_document_index_reconcile_result(
         elif outcome.remote_run in ("DONE", "3"):
             derived_parse_state = "DONE"
         if derived_parse_state is not None:
+            final_parse_state = derived_parse_state
             ctx.conn.execute(
                 """
                 UPDATE ragflow_document_sync
@@ -2867,6 +3030,8 @@ def commit_document_index_reconcile_result(
         "dataset_id": plan.dataset_id,
         "ragflow_document_id": plan.ragflow_document_id,
         "index_state": outcome.new_index_state,
+        "parse_state": final_parse_state,
+        "parse_attempt": cur_parse_attempt,
     }
     if outcome.reason != "OK":
         audit_detail["reason"] = outcome.reason
@@ -2883,6 +3048,8 @@ def commit_document_index_reconcile_result(
         "dataset_id": plan.dataset_id,
         "ragflow_document_id": plan.ragflow_document_id,
         "index_state": outcome.new_index_state,
+        "parse_state": final_parse_state,
+        "parse_attempt": cur_parse_attempt,
         "indexed_at": _format_ts(plan.indexed_at) if outcome.new_index_state == "INDEXED" else None,
     }
     if outcome.drift_fields and not outcome.provenance_mismatch:

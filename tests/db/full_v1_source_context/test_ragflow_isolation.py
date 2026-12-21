@@ -1184,6 +1184,44 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
                     EFF_FROM, EFF_UNTIL, ds, payload.source_hash, NOW,
                 ),
             )
+        # parse_state='DISPATCHING' 但 parse_attempt=0 被 CHECK 阻擋
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_document_sync (
+                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    operation_key, upload_state, parse_state, parse_attempt, ragflow_document_id,
+                    store_id, channel, service_id, language, purpose, source_context_purpose,
+                    visibility, source_uri, source_hash, document_name, approval_id, approved_at,
+                    effective_from, effective_until, index_state
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, 'UPLOADED', 'DISPATCHING', 0, 'doc-chk',
+                    %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
+                    'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
+                    %s, %s, 'LAGGING'
+                )
+                """,
+                (a["store"], source_id, rev, inst, ds, f"op-chk-6-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL),
+            )
+        # parse_attempt>=1 但尚未 UPLOADED 被 CHECK 阻擋
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_document_sync (
+                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    operation_key, upload_state, parse_state, parse_attempt, ragflow_document_id,
+                    store_id, channel, service_id, language, purpose, source_context_purpose,
+                    visibility, source_uri, source_hash, document_name, approval_id, approved_at,
+                    effective_from, effective_until, index_state
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, 'DISPATCHING', 'NOT_REQUESTED', 1, NULL,
+                    %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
+                    'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
+                    %s, %s, 'LAGGING'
+                )
+                """,
+                (a["store"], source_id, rev, inst, ds, f"op-chk-7-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL),
+            )
 
 
 def test_unknown_durability_second_connection_visibility_crash_recovery_and_strict_reconcile(
@@ -1946,3 +1984,222 @@ def test_parse_unknown_reconcile_deferred_parse_and_web_snapshot_isolation(
         ),
     )
     assert w_ok["index_state"] == "INDEXED"
+
+
+def test_parse_attempt_version_guards_interleaved_sync_and_index_reconcile(
+    stores, conn, app_database_url
+):
+    """PG16 雙連線驗證 4545f3a 退修：parse_attempt 版本阻擋跨次並行對帳舊 FAIL 覆寫新 UNKNOWN。"""
+    session, a, _, _ = stores
+    inst = f"inst-pa-{uuid4().hex[:8]}"
+    ds = f"ds-pa-{uuid4().hex[:8]}"
+    cred = f"projects/ci/secrets/{ds}/versions/1"
+    content = b"parse attempt version guard policy"
+    payload = DocumentPayload(
+        document_name="parse_attempt.txt",
+        source_uri="gs://travel-ci/pa/parse_attempt.txt",
+        source_hash=sha256(content).hexdigest(),
+        mode="local",
+        content_bytes=content,
+    )
+
+    scope_a = session.switch(a["store"])
+    with session.command(scope_a) as ctx:
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=inst,
+            dataset_id=ds,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=cred,
+            base_url="http://ragflow.internal:9380",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        src1, rev1 = _seed_source(ctx, a, purpose="guest_terms")
+        aid1, ts1 = _seed_sync_approval(
+            ctx, a, source_id=src1, revision=rev1, instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
+        )
+        src2, rev2 = _seed_source(ctx, a, purpose="guest_terms")
+        aid2, ts2 = _seed_sync_approval(
+            ctx, a, source_id=src2, revision=rev2, instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
+        )
+        src3, rev3 = _seed_source(ctx, a, purpose="guest_terms")
+        aid3, ts3 = _seed_sync_approval(
+            ctx, a, source_id=src3, revision=rev3, instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
+        )
+
+    def _kw(src: str, rev: int, aid: str, ts) -> dict:
+        return dict(
+            source_id=src, revision=rev, instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible",
+            document_payload=payload, approval_id=aid, approved_at=ts,
+            effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+        )
+
+    with psycopg.connect(app_database_url) as conn2:
+        session2 = StoreSession(conn2, organization_id=session.org, actor_id=session.actor)
+        scope2 = session2.switch(a["store"])
+
+        # 1. Codex 最小重現（雙 PG 連線）：A 暫緩 GET FAIL，B 得 FAILED(1)，C 送 chunks 504 得 UNKNOWN(2)，放行 A 丟棄，D 必先 GET
+        doc1 = f"doc-pa1-{uuid4().hex[:8]}"
+        kw1 = _kw(src1, rev1, aid1, ts1)
+        op1 = ragflow_sync.build_sync_operation_key(
+            tenant_id=a["store"], source_id=src1, revision=rev1, instance_id=inst, dataset_id=ds
+        )
+        init1_tr = _FakeSyncTransport([_sync_ok([{"id": doc1}]), _sync_ok({}), SyncHttpResponse(504, b"")])
+        r0 = ragflow_sync.sync_source_document(
+            session, scope_a,
+            ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=init1_tr),
+            **kw1,
+        )
+        assert (r0["status"], r0["parse_state"], r0["parse_attempt"], r0["operation_key"]) == ("UNKNOWN", "UNKNOWN", 1, op1)
+
+        seen_c_dispatch: list[tuple] = []
+        bc_holder: dict[str, dict] = {}
+
+        class _InterleaveSyncTransport:
+            def send(self, req: SyncHttpRequest) -> SyncHttpResponse:
+                assert req.method == "GET"
+                assert conn.info.transaction_status == TransactionStatus.IDLE
+                b_tr = _FakeSyncTransport([
+                    _sync_ok({"docs": [_remote_doc(a["store"], doc1, ds, src1, rev1, payload, instance_id=inst, run="FAIL")]})
+                ])
+                bc_holder["B"] = ragflow_sync.sync_source_document(
+                    session2, scope2,
+                    ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=b_tr),
+                    **kw1,
+                )
+
+                class _ObserveCTransport:
+                    def send(self, creq: SyncHttpRequest) -> SyncHttpResponse:
+                        assert creq.method == "POST" and creq.url.split("?")[0].endswith("/chunks")
+                        with psycopg.connect(app_database_url) as conn3:
+                            s3 = StoreSession(conn3, organization_id=session.org, actor_id=session.actor)
+                            with s3.command(s3.switch(a["store"])) as ctx3:
+                                seen_c_dispatch.append(
+                                    ctx3.conn.execute(
+                                        """
+                                        SELECT operation_key, parse_state, parse_attempt, index_state
+                                        FROM ragflow_document_sync
+                                        WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                                        """,
+                                        (a["store"], src1, rev1),
+                                    ).fetchone()
+                                )
+                        return SyncHttpResponse(504, b"")
+
+                bc_holder["C"] = ragflow_sync.sync_source_document(
+                    session2, scope2,
+                    ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_ObserveCTransport()),
+                    **kw1,
+                )
+                return _sync_ok({"docs": [_remote_doc(a["store"], doc1, ds, src1, rev1, payload, instance_id=inst, run="FAIL")]})
+
+        a_res = ragflow_sync.sync_source_document(
+            session, scope_a,
+            ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_InterleaveSyncTransport()),
+            **kw1,
+        )
+        assert (bc_holder["B"]["status"], bc_holder["B"]["parse_state"], bc_holder["B"]["parse_attempt"]) == ("FAILED", "FAILED", 1)
+        assert seen_c_dispatch == [(op1, "DISPATCHING", 2, "LAGGING")]
+        assert (bc_holder["C"]["status"], bc_holder["C"]["parse_state"], bc_holder["C"]["parse_attempt"]) == ("UNKNOWN", "UNKNOWN", 2)
+        assert (a_res["status"], a_res["reason"], a_res["parse_state"], a_res["parse_attempt"]) == ("UNKNOWN", "STALE_RESULT_IGNORED", "UNKNOWN", 2)
+
+        with session2.command(scope2) as ctx2:
+            persisted1 = ctx2.conn.execute(
+                """
+                SELECT operation_key, parse_state, parse_attempt, index_state
+                FROM ragflow_document_sync
+                WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                """,
+                (a["store"], src1, rev1),
+            ).fetchone()
+            assert persisted1 == (op1, "UNKNOWN", 2, "LAGGING")
+
+        d_tr = _FakeSyncTransport([
+            _sync_ok({"docs": [_remote_doc(a["store"], doc1, ds, src1, rev1, payload, instance_id=inst, run="FAIL")]}),
+            _sync_ok({}),
+        ])
+        d_ing = RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=d_tr)
+        d_res = ragflow_sync.sync_source_document(session, scope_a, ingestion_connector=d_ing, **kw1)
+        assert (d_res["status"], d_res["reason"], d_res["parse_state"], d_res["parse_attempt"]) == ("FAILED", "REMOTE_PARSE_FAILED", "FAILED", 2)
+        e_res = ragflow_sync.sync_source_document(session, scope_a, ingestion_connector=d_ing, **kw1)
+        assert (e_res["status"], e_res["parse_state"], e_res["parse_attempt"], e_res["index_state"], e_res["operation_key"]) == ("SUCCEEDED", "SCHEDULED", 3, "PENDING", op1)
+        assert [req.method for req in d_tr.requests] == ["GET", "POST"]
+
+        # 2. 雙 PG 連線：延遲的舊 reconcile_document_index FAIL 不得覆寫 C 的 UNKNOWN(2)
+        doc2 = f"doc-pa2-{uuid4().hex[:8]}"
+        kw2 = _kw(src2, rev2, aid2, ts2)
+        init2_tr = _FakeSyncTransport([_sync_ok([{"id": doc2}]), _sync_ok({}), SyncHttpResponse(504, b"")])
+        ragflow_sync.sync_source_document(
+            session, scope_a,
+            ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=init2_tr),
+            **kw2,
+        )
+        bc2_holder: dict[str, dict] = {}
+
+        class _InterleaveReconcileTransport:
+            def send(self, req: SyncHttpRequest) -> SyncHttpResponse:
+                assert req.method == "GET"
+                assert conn.info.transaction_status == TransactionStatus.IDLE
+                b_tr = _FakeSyncTransport([
+                    _sync_ok({"docs": [_remote_doc(a["store"], doc2, ds, src2, rev2, payload, instance_id=inst, run="FAIL")]})
+                ])
+                bc2_holder["B"] = ragflow_sync.sync_source_document(
+                    session2, scope2,
+                    ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=b_tr),
+                    **kw2,
+                )
+                c_tr = _FakeSyncTransport([SyncHttpResponse(504, b"")])
+                bc2_holder["C"] = ragflow_sync.sync_source_document(
+                    session2, scope2,
+                    ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=c_tr),
+                    **kw2,
+                )
+                return _sync_ok({"docs": [_remote_doc(a["store"], doc2, ds, src2, rev2, payload, instance_id=inst, run="FAIL")]})
+
+        r_res = ragflow_sync.reconcile_document_index(
+            session, scope_a, source_id=src2, revision=rev2,
+            ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_InterleaveReconcileTransport()),
+        )
+        assert (bc2_holder["B"]["parse_state"], bc2_holder["B"]["parse_attempt"]) == ("FAILED", 1)
+        assert (bc2_holder["C"]["parse_state"], bc2_holder["C"]["parse_attempt"]) == ("UNKNOWN", 2)
+        assert (r_res["status"], r_res["reason"], r_res["parse_state"], r_res["parse_attempt"], r_res["index_state"]) == ("UNKNOWN", "STALE_RESULT_IGNORED", "UNKNOWN", 2, "LAGGING")
+        d2_tr = _FakeSyncTransport([
+            _sync_ok({"docs": [_remote_doc(a["store"], doc2, ds, src2, rev2, payload, instance_id=inst, run="RUNNING")]})
+        ])
+        d2_res = ragflow_sync.sync_source_document(
+            session, scope_a,
+            ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=d2_tr),
+            **kw2,
+        )
+        assert (d2_res["status"], d2_res["parse_state"], d2_res["parse_attempt"], d2_res["index_state"]) == ("SUCCEEDED", "SCHEDULED", 2, "PENDING")
+        assert [req.method for req in d2_tr.requests] == ["GET"]
+
+        # 3. 同次明確失敗（reconcile_document_index 得 FAIL）允許重試並遞增 parse_attempt=2
+        doc3 = f"doc-pa3-{uuid4().hex[:8]}"
+        kw3 = _kw(src3, rev3, aid3, ts3)
+        op3 = ragflow_sync.build_sync_operation_key(
+            tenant_id=a["store"], source_id=src3, revision=rev3, instance_id=inst, dataset_id=ds
+        )
+        t3_tr = _FakeSyncTransport([
+            _sync_ok([{"id": doc3}]),
+            _sync_ok({}),
+            SyncHttpResponse(504, b""),
+            _sync_ok({"docs": [_remote_doc(a["store"], doc3, ds, src3, rev3, payload, instance_id=inst, run="FAIL")]}),
+            _sync_ok({}),
+        ])
+        t3_ing = RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=t3_tr)
+        u3 = ragflow_sync.sync_source_document(session, scope_a, ingestion_connector=t3_ing, **kw3)
+        assert (u3["status"], u3["parse_state"], u3["parse_attempt"]) == ("UNKNOWN", "UNKNOWN", 1)
+        f3 = ragflow_sync.reconcile_document_index(session2, scope2, source_id=src3, revision=rev3, ingestion_connector=t3_ing)
+        assert (f3["status"], f3["parse_state"], f3["parse_attempt"], f3["index_state"]) == ("SUCCEEDED", "FAILED", 1, "FAILED")
+        ok3 = ragflow_sync.sync_source_document(session, scope_a, ingestion_connector=t3_ing, **kw3)
+        assert (ok3["status"], ok3["parse_state"], ok3["parse_attempt"], ok3["index_state"], ok3["operation_key"]) == ("SUCCEEDED", "SCHEDULED", 2, "PENDING", op3)
+        assert [req.method for req in t3_tr.requests] == ["POST", "PATCH", "POST", "GET", "POST"]
