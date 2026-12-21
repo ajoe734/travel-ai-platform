@@ -94,6 +94,13 @@ class ObservableConnection:
         if normalized.startswith("SELECT set_config"):
             self.calls.append("SELECT")
             return QueryResult()
+        # ``store_transaction`` is part of the production ingress boundary.
+        # The synthetic connection models its app-role membership check rather
+        # than bypassing it, so the test cannot accidentally regress to an
+        # unscoped ``tenant_transaction``.
+        if normalized.startswith("SELECT organization_id FROM tenant"):
+            self.calls.append("STORE_ACCESS")
+            return QueryResult((uid(12),))
         if normalized.startswith("INSERT INTO inbox_event "):
             self.calls.append("INSERT")
             tenant, event_id, account, environment, producer, source, raw_hash, raw_payload = args

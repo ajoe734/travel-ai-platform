@@ -16,7 +16,7 @@ from typing import Any
 from db.repository import outbox_inbox_repository
 from db.repository.full_v1 import store_transaction
 from services.authorization.identity_link_reader import PostgresIdentityLinkReader
-from services.conversations.identity_link import authorize_current_link
+from services.conversations.identity_link import submit_or_deliver
 from services.conversations.ownership import check_ai_reply, database_now, locked_lease
 
 
@@ -68,9 +68,14 @@ def _uuid(value: object, name: str) -> None:
 
 def _authorize_delivery(conn: Any, binding: Mapping[str, Any], tenant_id: str) -> None:
     """Short durable preflight; caller must leave this transaction before I/O."""
-    authorize_current_link(binding, tenant_id=tenant_id,
-                           read_current=PostgresIdentityLinkReader(conn, binding))
-    _require_reply_lease(conn, binding)
+    # Keep the current-link check at the standard effect gate.  ``perform``
+    # does only the lease check here; provider I/O happens after this short
+    # transaction has committed.
+    submit_or_deliver(
+        binding, tenant_id=tenant_id,
+        read_current=PostgresIdentityLinkReader(conn, binding),
+        perform=lambda: _require_reply_lease(conn, binding),
+    )
 
 
 def submit_customer_reply(
