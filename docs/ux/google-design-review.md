@@ -122,6 +122,9 @@
 
 - 可追溯的逐項結果、元件識別、可重跑操作與缺口見
   [interaction-evidence.md](unified-conversation/interaction-evidence.md)。
+- 該證據表把「規格旅程關聯」與 Node 實測的單一 `route/action` 分開；其 Python
+  assertion 是未執行的合成 trace。V1-AT-047 與 V1-AT-060 的手機、鍵盤、
+  100%／200%／400% 縮放、無音訊重現步驟及 `NOT RUN` 邊界，亦在該表逐項記錄。
 - UCV-10、UCV-11 的需求基線為 #27 指定提交
   [`20d55580c830a55f6616b92825ba7850fe0ca8d8`](https://github.com/ajoe734/travel-ai-platform/blob/20d55580c830a55f6616b92825ba7850fe0ca8d8/docs/collaboration/unified-conversation-implementation-tasks.md)
   的相應章節；該規劃不是同版實作或驗收結果。
