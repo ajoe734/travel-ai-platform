@@ -6,11 +6,12 @@ Runs against the real migrated schema (``0001``--``0015``),
 ``StoreSession`` (for post-commit reconnect verification snapshots).
 
 Concurrent write paths intentionally use independent ``repo_db.connect``
-connections inside ``repo_db.tenant_transaction`` rather than
-``StoreSession.command`` so transactions contend directly on the billing
-advisory locks inside ``usage_position`` and ``record_business_fee`` instead
-of serializing earlier on ``StoreSession``'s tenant-wide ``authorization:``
-lock.
+connections inside ``full_v1.store_transaction`` (with ``tenant_id`` and
+``actor_id``) rather than ``StoreSession.command`` so they satisfy ``0014``
+``fv1_store_guard`` / ``own_membership`` RLS while contending directly on the
+billing advisory locks inside ``usage_position`` and ``record_business_fee``
+instead of serializing earlier on ``StoreSession``'s tenant-wide
+``authorization:`` lock.
 
 Parent task ``FV1-IMPROVEMENT-COST`` retains live channel sources, real
 pricing/provider settlement, and final external acceptance; verified PG
@@ -19,6 +20,7 @@ concurrency consistency and replay verification.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta, timezone
@@ -34,6 +36,7 @@ from db.repository import (
     case_repository,
     db as repo_db,
     execution_repository,
+    full_v1,
     outbox_inbox_repository,
     work_repository,
 )
@@ -165,15 +168,38 @@ def _wait_for_advisory_lock(
     return False
 
 
+class _ForcedRollback(Exception):
+    """Sentinel raised inside ``full_v1.store_transaction`` to trigger a real PG ROLLBACK."""
+
+
+@contextlib.contextmanager
+def _store_tx(
+    conn: psycopg.Connection,
+    *,
+    tenant_id: str,
+    actor_id: str,
+    rollback: bool = False,
+):
+    """Run a real top-level ``full_v1.store_transaction`` on an IDLE connection with optional rollback."""
+    try:
+        with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+            yield conn
+            if rollback:
+                raise _ForcedRollback()
+    except _ForcedRollback:
+        pass
+
+
 def _run_charge(
     other: psycopg.Connection,
     tenant_id: str,
+    actor_id: str,
     source_id: str,
     *,
     contract_id: str = _CONTRACT_ID,
     kind: str = _NOTIFICATION_KIND,
 ) -> dict:
-    with repo_db.tenant_transaction(other, tenant_id):
+    with full_v1.store_transaction(other, tenant_id=tenant_id, actor_id=actor_id):
         other.execute("SET LOCAL statement_timeout = '10s'")
         return charge_result(other, contract_id=contract_id, kind=kind, source_id=source_id)
 
@@ -535,9 +561,12 @@ def test_concurrent_same_notification_replay_with_equivalent_uuids(
     billing_stores, rollback: bool, uuid_style: str
 ):
     store_a = billing_stores["store_a"]
+    actor = billing_stores["actor"]
     app_url = billing_stores["app_database_url"]
 
-    with repo_db.connect(app_url) as setup_conn, repo_db.tenant_transaction(setup_conn, store_a):
+    with repo_db.connect(app_url) as setup_conn, full_v1.store_transaction(
+        setup_conn, tenant_id=store_a, actor_id=actor
+    ):
         prev_day, day, base_at, effective_at = _db_time_window(setup_conn)
         contract = _create_contract(
             setup_conn,
@@ -591,11 +620,11 @@ def test_concurrent_same_notification_replay_with_equivalent_uuids(
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         assert conn1.info.backend_pid != conn2.info.backend_pid
-        with conn1.transaction(force_rollback=rollback), repo_db.tenant_transaction(conn1, store_a):
+        with _store_tx(conn1, tenant_id=store_a, actor_id=actor, rollback=rollback):
             first = charge_result(
                 conn1, contract_id=_CONTRACT_ID, kind=_NOTIFICATION_KIND, source_id=note_1
             )
-            future = pool.submit(_run_charge, conn2, alias_store, alias_note)
+            future = pool.submit(_run_charge, conn2, alias_store, actor, alias_note)
             blocked = _wait_for_advisory_lock(conn1, conn2.info.backend_pid, future)
 
         second = future.result(timeout=12)
@@ -734,9 +763,12 @@ def test_concurrent_same_notification_replay_with_equivalent_uuids(
 @pytest.mark.parametrize("first_index", [0, 1])
 def test_concurrent_included_allowance_race_and_order_swap(billing_stores, first_index: int):
     store_a = billing_stores["store_a"]
+    actor = billing_stores["actor"]
     app_url = billing_stores["app_database_url"]
 
-    with repo_db.connect(app_url) as setup_conn, repo_db.tenant_transaction(setup_conn, store_a):
+    with repo_db.connect(app_url) as setup_conn, full_v1.store_transaction(
+        setup_conn, tenant_id=store_a, actor_id=actor
+    ):
         prev_day, day, base_at, effective_at = _db_time_window(setup_conn)
         contract = _create_contract(
             setup_conn,
@@ -833,11 +865,11 @@ def test_concurrent_included_allowance_race_and_order_swap(billing_stores, first
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         assert conn1.info.backend_pid != conn2.info.backend_pid
-        with conn1.transaction(), repo_db.tenant_transaction(conn1, store_a):
+        with full_v1.store_transaction(conn1, tenant_id=store_a, actor_id=actor):
             leader_fee = charge_result(
                 conn1, contract_id=_CONTRACT_ID, kind=_NOTIFICATION_KIND, source_id=leader
             )
-            future = pool.submit(_run_charge, conn2, store_a, follower)
+            future = pool.submit(_run_charge, conn2, store_a, actor, follower)
             blocked = _wait_for_advisory_lock(conn1, conn2.info.backend_pid, future)
 
         follower_fee = future.result(timeout=12)
@@ -955,9 +987,12 @@ def test_concurrent_included_allowance_first_rollback_avoids_phantom_position(
     billing_stores, first_index: int
 ):
     store_a = billing_stores["store_a"]
+    actor = billing_stores["actor"]
     app_url = billing_stores["app_database_url"]
 
-    with repo_db.connect(app_url) as setup_conn, repo_db.tenant_transaction(setup_conn, store_a):
+    with repo_db.connect(app_url) as setup_conn, full_v1.store_transaction(
+        setup_conn, tenant_id=store_a, actor_id=actor
+    ):
         prev_day, day, base_at, effective_at = _db_time_window(setup_conn)
         contract = _create_contract(
             setup_conn,
@@ -1054,12 +1089,12 @@ def test_concurrent_included_allowance_first_rollback_avoids_phantom_position(
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         assert conn1.info.backend_pid != conn2.info.backend_pid
-        with conn1.transaction(force_rollback=True), repo_db.tenant_transaction(conn1, store_a):
+        with _store_tx(conn1, tenant_id=store_a, actor_id=actor, rollback=True):
             rolled_back_leader = charge_result(
                 conn1, contract_id=_CONTRACT_ID, kind=_NOTIFICATION_KIND, source_id=leader
             )
             assert rolled_back_leader["evidence"]["position"] == 1
-            future = pool.submit(_run_charge, conn2, store_a, follower)
+            future = pool.submit(_run_charge, conn2, store_a, actor, follower)
             blocked = _wait_for_advisory_lock(conn1, conn2.info.backend_pid, future)
 
         follower_fee = future.result(timeout=12)
@@ -1160,12 +1195,13 @@ def test_cross_tenant_same_notification_id_is_isolated_under_concurrency_and_rol
 ):
     store_a = billing_stores["store_a"]
     store_b = billing_stores["store_b"]
+    actor = billing_stores["actor"]
     app_url = billing_stores["app_database_url"]
     shared_note_id = _uid()
     shared_source_event_id = f"shared-evt-{shared_note_id}"
 
     with repo_db.connect(app_url) as setup_conn:
-        with repo_db.tenant_transaction(setup_conn, store_a):
+        with full_v1.store_transaction(setup_conn, tenant_id=store_a, actor_id=actor):
             prev_day_a, day_a, base_a, effective_a = _db_time_window(setup_conn)
             contract_a = _create_contract(
                 setup_conn,
@@ -1234,7 +1270,7 @@ def test_cross_tenant_same_notification_id_is_isolated_under_concurrency_and_rol
                 source=_SOURCE_A,
             )
 
-        with repo_db.tenant_transaction(setup_conn, store_b):
+        with full_v1.store_transaction(setup_conn, tenant_id=store_b, actor_id=actor):
             prev_day_b, day_b, base_b, effective_b = _db_time_window(setup_conn)
             contract_b = _create_contract(
                 setup_conn,
@@ -1293,16 +1329,24 @@ def test_cross_tenant_same_notification_id_is_isolated_under_concurrency_and_rol
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
         assert len({conn_a1.info.backend_pid, conn_a2.info.backend_pid, conn_b.info.backend_pid}) == 3
-        with conn_a1.transaction(force_rollback=store_a_rollback), repo_db.tenant_transaction(conn_a1, store_a):
+        with _store_tx(conn_a1, tenant_id=store_a, actor_id=actor, rollback=store_a_rollback):
             fee_a1 = charge_result(
                 conn_a1, contract_id=_CONTRACT_ID, kind=_NOTIFICATION_KIND, source_id=shared_note_id
             )
             future_a2 = pool.submit(
-                _run_charge, conn_a2, _uuid_variant(store_a, "upper"), _uuid_variant(shared_note_id, "upper")
+                _run_charge,
+                conn_a2,
+                _uuid_variant(store_a, "upper"),
+                actor,
+                _uuid_variant(shared_note_id, "upper"),
             )
             blocked_a2 = _wait_for_advisory_lock(conn_a1, conn_a2.info.backend_pid, future_a2)
             future_b = pool.submit(
-                _run_charge, conn_b, _uuid_variant(store_b, "compact"), _uuid_variant(shared_note_id, "compact")
+                _run_charge,
+                conn_b,
+                _uuid_variant(store_b, "compact"),
+                actor,
+                _uuid_variant(shared_note_id, "compact"),
             )
             # Store B must complete and commit while Store A holds its advisory locks uncommitted.
             fee_b = future_b.result(timeout=10)
@@ -1415,9 +1459,12 @@ def test_cross_tenant_same_notification_id_is_isolated_under_concurrency_and_rol
 
 def test_missing_or_unverified_delivery_evidence_never_charges_or_consumes_allowance(billing_stores):
     store_a = billing_stores["store_a"]
+    actor = billing_stores["actor"]
     app_url = billing_stores["app_database_url"]
 
-    with repo_db.connect(app_url) as setup_conn, repo_db.tenant_transaction(setup_conn, store_a):
+    with repo_db.connect(app_url) as setup_conn, full_v1.store_transaction(
+        setup_conn, tenant_id=store_a, actor_id=actor
+    ):
         prev_day, day, base_at, effective_at = _db_time_window(setup_conn)
         contract = _create_contract(
             setup_conn,
@@ -1581,10 +1628,14 @@ def test_missing_or_unverified_delivery_evidence_never_charges_or_consumes_allow
 
     for bad_note in (note_no_receipt, note_accepted, note_failed, note_unlinked, note_quarantined):
         with pytest.raises(RepositoryError, match=r"尚未確認送達|待查核"):
-            with repo_db.connect(app_url) as bad_conn, repo_db.tenant_transaction(bad_conn, store_a):
+            with repo_db.connect(app_url) as bad_conn, full_v1.store_transaction(
+                bad_conn, tenant_id=store_a, actor_id=actor
+            ):
                 charge_result(bad_conn, contract_id=_CONTRACT_ID, kind=_NOTIFICATION_KIND, source_id=bad_note)
 
-    with repo_db.connect(app_url) as check_conn, repo_db.tenant_transaction(check_conn, store_a):
+    with repo_db.connect(app_url) as check_conn, full_v1.store_transaction(
+        check_conn, tenant_id=store_a, actor_id=actor
+    ):
         assert check_conn.execute("SELECT count(*) FROM business_fee_charge").fetchone()[0] == 0
         assert (
             billing_repository.usage_position(
@@ -1604,11 +1655,13 @@ def test_missing_or_unverified_delivery_evidence_never_charges_or_consumes_allow
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         assert conn1.info.backend_pid != conn2.info.backend_pid
-        with conn1.transaction(), repo_db.tenant_transaction(conn1, store_a):
+        with full_v1.store_transaction(conn1, tenant_id=store_a, actor_id=actor):
             fee_1 = charge_result(
                 conn1, contract_id=_CONTRACT_ID, kind=_NOTIFICATION_KIND, source_id=note_valid
             )
-            future = pool.submit(_run_charge, conn2, store_a.upper(), _uuid_variant(note_valid, "braces"))
+            future = pool.submit(
+                _run_charge, conn2, store_a.upper(), actor, _uuid_variant(note_valid, "braces")
+            )
             blocked = _wait_for_advisory_lock(conn1, conn2.info.backend_pid, future)
 
         fee_2 = future.result(timeout=12)
