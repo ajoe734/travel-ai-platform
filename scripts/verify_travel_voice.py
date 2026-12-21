@@ -9,6 +9,11 @@ supplier_test / production 搭配 real_provider，simulation 搭配 fixture。
 欄位採白名單，不接受未定義的來源聲明。收據另填 refs（各鍵為去識別的非空證據識別碼，見 REQUIRED_REFS）。
 UCV 收據另填 thread_id、case_id、operation_ref 及 events，事件欄位見
 EVENT_FIELDS。原操作查回沿用相同 operation_ref。語音事件另填 media_source。
+UCV-AT-001 依主線 sequence 核對 LINE INBOUND_MESSAGE 的已確認需求、來電
+TRANSCRIPT 與 AI_RESPONSE，陣列可亂序。欄位見 CONTINUATION_FIELDS。兩筆來源
+各附 identity_link，為 read_at 時服務端重查的 session_grant、最新 IdentityLink 與
+challenge 去識別投影。latest_events 依序列本次採用的兩個來源 ID，used_demand_ref
+沿用確認時的去識別需求引用，asked_again 為是否重問已確認資料的負例觀察。
 UCV-AT-002 各指定一個 phone 事件的 phone_quote 和 line 事件的 line_query。
 line_query.quote_event_id 指向該電話 event_id，events 陣列可亂序。兩者均填
 QUOTE_FIELDS，沿用所在事件的租戶及案件。proposal_id、source_id、citation
@@ -97,6 +102,21 @@ cross_channel_replay 摘錄 conversation_repository.replay 讀回的 ID、sequen
 兩筆 Conversation.DeliveryAttempt* 取 submit_customer_reply 的 outbox 摘要，
 共用回覆、嘗試與關聯 ID。Recorded 的 provider_message_id 對 refs.provider_receipt，
 只收已送達的正例。各類必填欄位見 REPLAY_FIELDS，順序不限。
+UCV-AT-012 以主租戶的兩筆事件各附一份 read_access，resource_type 分別為
+Thread、dataset。兩筆 target_tenant_ref 用同一去識別租戶代碼，與主 tenant_id
+沿用相同代碼空間。resource_ref 各指向一個目標資源，event_id 分別對
+refs.thread_denial、refs.dataset_denial，negative_result_ref 對 refs.negative_result。
+上述目標、資源與結果引用使用各自獨立的 UUIDv4。read_access 沿用收據版本、
+環境、執行與主租戶，記錄拒絕結果及實際洩漏筆數，不附其他租戶資料。
+ragflow_measurements 另填 holdout_report。holdout_ref、image_digest_ref 分別對應
+refs.holdout、refs.image_digest，兩者為不同的證據識別碼。其餘欄位從
+scripts/ragflow_holdout.py 的 evaluate_holdout 報告原樣摘錄 schema_version、
+data_source、coverage、gate，以及 retrieval_metrics.mrr、answer_metrics.citation_correctness、
+telemetry_metrics 的 query_latency_ms 與 cost_per_1k_queries、完整 isolation_metrics。
+refs 的 quality、latency、cost、isolation 由 holdout_measurement_ref 依項目名稱與
+整份摘錄計算，僅供核對內容一致性。成本按其獨立查詢量計算。observations_run_id 對應收據 run_id，標註集 ID
+須去識別。只收完整且通過的非空樣本。實測申報須人工標註與固定版引擎紀錄，
+模擬沿用合成報告的兩個 synthetic 來源及 null 觀測版本與摘要。
 canary_recovery 收據除決策引用外，另填 retirement_decision。KEEP_LEGACY
 保留舊入口，不附退役資料。REQUEST_REVIEW 僅申請人工覆核，須在清單列獨立填
 deployment_inventory（candidate_sha、tenant_id、environment、assessment_id、
@@ -108,6 +128,7 @@ channels 渠道陣列），收據另填 assessment_id 及 snapshots（Retirement
 無法認證來源、查證識別碼或判定業務結果，所有結果均待原卡獨審與外部驗收。
 """
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -121,6 +142,8 @@ else:
     import full_v1_evidence as shared
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN
+from scripts.ragflow_holdout import SCHEMA_VERSION as HOLDOUT_SCHEMA_VERSION
 from services.source_context.model import STATIC
 from services.ops.retirement import RetirementEvidence, assess_retirement_inventory
 
@@ -851,7 +874,7 @@ MEDIA_ACCESS_FIELDS = {
 }
 
 
-def exact_snapshot(value, **expected):
+def exact_snapshot(value, /, **expected):
     # Python 的 0/1 與 False/True 相等，收據的 JSON 型別也必須一致。
     return (isinstance(value, dict) and value.keys() == expected.keys()
             and all(type(value[k]) is type(v) and value[k] == v for k, v in expected.items()))
@@ -978,6 +1001,128 @@ def check_knowledge(events, receipt):
     return issues
 
 
+# AgentContext.latest_events 只投影本次續談所用的兩筆來源。兩份 grant
+# 都是 read_agent_events / replay 在 read_at 重查的結果，不沿用開案時的快照。
+CONTINUATION_SCOPE = {"schema_version", "event_type", "sequence", "subject_id", "resource_id",
+                      "purpose", "demand_revision", "conversation_id", "channel_identity_id",
+                      "identity_grant", "link_revision", "retention", "visibility"}
+CONTINUATION_FIELDS = {
+    "INBOUND_MESSAGE": {"identity_link", "confirmed", "demand_ref"},
+    "TRANSCRIPT": {"identity_link", "voice_status", "session_status", "provider_receipt_ref", "owner_id"},
+    "AI_RESPONSE": {"read_at", "latest_events", "thread_revision", "causation_id", "used_demand_ref",
+                    "asked_again", "negative_result_ref", "api_log_ref", "owner_state", "owner_id",
+                    "lease_expires_at"},
+}
+LINK_BINDING = ("tenant_id", "thread_id", "case_id", "channel_session_id", "conversation_id",
+                "channel_identity_id", "subject_id", "identity_grant", "resource_id", "purpose")
+PROOF_IDS = ("link_id", "challenge_id", "proof_id")
+
+
+def valid_continuation_link(event, now):
+    link = event["identity_link"]
+    if not isinstance(link, dict):
+        return False
+    dates = ("issued_at", "verified_at", "challenge_expiry", "expires_at")
+    if (not knowledge_projection(link, (*dates, *PROOF_IDS, "method"),
+                                 **{k: event[k] for k in LINK_BINDING},
+                                 revision=event["link_revision"], status="VERIFIED", revoked_at=None,
+                                 evidence_ref=link.get("proof_id"))
+            or not knowledge_tokens(link, *PROOF_IDS)
+            or link["method"] not in ("OTP", "AUTHENTICATED_SESSION", "BOOKING_CONTACT")):
+        return False
+    times = [expiry(link[k]) if isinstance(link[k], str) else None for k in dates]
+    if not all(times):
+        return False
+    issued, verified, challenge_expiry, grant_expiry = times
+    # Challenge 只須在驗證時有效。讀取時核對的是當前 grant 的有效期。
+    return issued <= verified < challenge_expiry and verified <= now < grant_expiry
+
+
+def check_continuation(events, refs):
+    missing = ["missing_" + role for role in CONTINUATION_FIELDS if role not in events]
+    if missing:
+        return missing
+    line, call, reply = rows = [events[k] for k in CONTINUATION_FIELDS]
+    for row in rows:
+        if (row["schema_version"] != "1.1" or row["purpose"] != "BOOK"
+                or row["visibility"] != "traveler_visible" or row["retention"] != "RETAINED"
+                or any(type(row[k]) is not int or row[k] < 1 for k in
+                       ("sequence", "owner_epoch", "link_revision", "demand_revision"))
+                or not knowledge_tokens(row, "event_id", "subject_id", "resource_id", "conversation_id",
+                                        "channel_session_id", "channel_identity_id", "identity_grant")):
+            return ["invalid_continuation_scope"]
+    if (line["channel"] != "line" or call["channel"] != "phone" or reply["channel"] != "phone"
+            or type(reply["thread_revision"]) is not int
+            or not line["sequence"] < call["sequence"] <= reply["thread_revision"] < reply["sequence"]
+            or reply["causation_id"] != call["event_id"]
+            or reply["latest_events"] != [line["event_id"], call["event_id"]]):
+        return ["invalid_continuation_chain"]
+    if (any(call[k] != line[k] for k in ("subject_id", "resource_id"))
+            or any(reply[k] != call[k] for k in (*LINK_BINDING, "media_source", "owner_epoch", "owner_id", "link_revision"))
+            or call["owner_epoch"] < line["owner_epoch"] or reply["owner_state"] != "AI_ACTIVE"
+            or call["session_status"] != "ACTIVE" or call["voice_status"] != "ACTIVE"):
+        return ["invalid_continuation_binding"]
+    now = expiry(reply["read_at"]) if isinstance(reply["read_at"], str) else None
+    if not now or not all(valid_continuation_link(row, now) for row in (line, call)):
+        return ["invalid_continuation_identity"]
+    lease_end = expiry(reply["lease_expires_at"]) if isinstance(reply["lease_expires_at"], str) else None
+    if not lease_end or now >= lease_end or not knowledge_tokens(call, "owner_id"):
+        return ["invalid_continuation_lease"]
+    tokens = [row[k] for row in (line, call) for k in
+              ("channel_session_id", "channel_identity_id", "identity_grant")]
+    tokens += [row["identity_link"][k] for row in (line, call) for k in PROOF_IDS]
+    tokens += [row["event_id"] for row in rows]
+    if (not knowledge_tokens(line, "demand_ref") or set(UCV_REFS) - refs.keys()
+            or not knowledge_tokens(refs, *UCV_REFS)
+            or call["provider_receipt_ref"] != refs["provider_receipt"]
+            or reply["api_log_ref"] != refs["api_log"] or reply["negative_result_ref"] != refs["negative_result"]):
+        return ["invalid_continuation_refs"]
+    tokens.extend([call["owner_id"], line["subject_id"], line["demand_ref"], *(refs[k] for k in UCV_REFS)])
+    if len(set(tokens)) != len(tokens):
+        return ["reused_continuation_ref"]
+    if (line["confirmed"] is not True or reply["asked_again"] is not False
+            or reply["used_demand_ref"] != line["demand_ref"]
+            or not line["demand_revision"] == call["demand_revision"] == reply["demand_revision"]):
+        return ["invalid_continuation_demand"]
+    return []
+
+
+ISOLATION_REFS = {"Thread": "thread_denial", "dataset": "dataset_denial"}
+
+
+def check_isolation(events, receipt):
+    issues = []
+    refs = receipt.get("refs")
+    if not isinstance(refs, dict):
+        refs = {}
+    binding = {k: receipt[k] for k in ("candidate_sha", "environment", "tenant_id",
+                                       *shared.BINDING_FIELDS) if k in receipt}
+    tokens = [refs.get("negative_result")]
+    if events.keys() != ISOLATION_REFS.keys():
+        return ["missing_" + name for kind, name in ISOLATION_REFS.items() if kind not in events]
+    target = events["Thread"]["read_access"].get("target_tenant_ref")
+    for kind, name in ISOLATION_REFS.items():
+        event = events[kind]
+        access = event["read_access"]
+        tenant = access.get("target_tenant_ref")
+        resource = access.get("resource_ref")
+        if tenant != target or tenant == str(receipt.get("tenant_id")).lower():
+            issues.append("invalid_isolation_target")
+        if event.get("event_id") != refs.get(name):
+            issues.append(name + "_mismatch")
+        tokens.extend((resource, refs.get(name)))
+        if not exact_snapshot(access, **binding, resource_type=kind, target_tenant_ref=tenant,
+                              resource_ref=resource, negative_result_ref=refs.get("negative_result"),
+                              outcome="DENIED", leaked_records=0):
+            issues.append("invalid_" + name)
+    tokens.append(target)
+    if (any(not isinstance(t, str) or not IDENTITY_TOKEN.fullmatch(t) for t in tokens)
+            or len(set(tokens)) != len(tokens)
+            or any(receipt.get(k) in tokens for k in LINKS)):
+        issues.append("invalid_isolation_ref")
+    return issues
+
+
 def check_events(key, receipt, simulated):
     issues = []
     for field in LINKS:
@@ -986,6 +1131,8 @@ def check_events(key, receipt, simulated):
     events = receipt.get("events")
     if not isinstance(events, list) or not events:
         issues.append("missing_events")
+        if key == "UCV-AT-001":
+            issues.extend(check_continuation({}, {}))
         if key == "UCV-AT-005":
             issues.extend(check_takeover({}, {}))
         if key == "UCV-AT-009":
@@ -999,7 +1146,11 @@ def check_events(key, receipt, simulated):
             issues.extend(check_knowledge({}, receipt))
         if key == "UCV-AT-011":
             issues.extend(check_replay([], receipt.get("refs")))
+        if key == "UCV-AT-012":
+            issues.extend(check_isolation({}, receipt))
         return issues
+    isolation_events = {}
+    continuation_events = {}
     identity_events = {}
     handback_events = {}
     knowledge_events = {}
@@ -1031,6 +1182,18 @@ def check_events(key, receipt, simulated):
         allowed_fields = set(EVENT_FIELDS)
         if channel in MEDIA:
             allowed_fields.add("media_source")
+        if key == "UCV-AT-001":
+            role = event.get("event_type")
+            if not isinstance(role, str) or role not in CONTINUATION_FIELDS:
+                issues.append(prefix + "invalid_continuation_event")
+            else:
+                allowed_fields.update(CONTINUATION_SCOPE | CONTINUATION_FIELDS[role])
+                if allowed_fields - event.keys():
+                    issues.append(prefix + "missing_continuation_field")
+                elif role in continuation_events:
+                    issues.append("duplicate_" + role)
+                else:
+                    continuation_events[role] = event
         if key == "UCV-AT-002" and channel in QUOTE_ROLES:
             role = QUOTE_ROLES[channel]
             allowed_fields.add(role)
@@ -1123,6 +1286,16 @@ def check_events(key, receipt, simulated):
             else:
                 allowed_fields.update({"event_type", *REPLAY_FIELDS[role]})
                 replay_events.append(event)
+        if key == "UCV-AT-012":
+            allowed_fields.add("read_access")
+            access = event.get("read_access")
+            kind = access.get("resource_type") if isinstance(access, dict) else None
+            if not isinstance(kind, str) or kind not in ISOLATION_REFS:
+                issues.append(prefix + "invalid_isolation_resource")
+            elif kind in isolation_events:
+                issues.append("duplicate_" + ISOLATION_REFS[kind])
+            else:
+                isolation_events[kind] = event
         if event.keys() - allowed_fields:
             issues.append(prefix + "unexpected_field")
         channels.add(channel)
@@ -1145,8 +1318,8 @@ def check_events(key, receipt, simulated):
         refs = receipt.get("refs")
         issues.extend(check_reschedule(reschedule_events, refs if isinstance(refs, dict) else {}))
     elif key == "UCV-AT-001":
-        if not {"line", "phone"} <= channels:
-            issues.append("missing_line_phone")
+        refs = receipt.get("refs")
+        issues.extend(check_continuation(continuation_events, refs if isinstance(refs, dict) else {}))
     elif key == "UCV-AT-004":
         refs = receipt.get("refs")
         issues.extend(check_identity(identity_events, refs if isinstance(refs, dict) else {}))
@@ -1169,6 +1342,8 @@ def check_events(key, receipt, simulated):
         issues.extend(check_media_access(media_events, receipt))
     elif key == "UCV-AT-011":
         issues.extend(check_replay(replay_events, receipt.get("refs")))
+    elif key == "UCV-AT-012":
+        issues.extend(check_isolation(isolation_events, receipt))
     return issues
 
 
@@ -1222,6 +1397,155 @@ def check_retirement(row, data):
     return issues
 
 
+HOLDOUT_MEASUREMENTS = ("quality", "latency", "cost", "isolation")
+
+
+def holdout_measurement_ref(name, report):
+    """同次摘錄共用來源、覆蓋及判決，項目名稱區分四個引用。"""
+    payload = json.dumps([name, report], sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
+
+
+def nonnegative_number(value):
+    return type(value) in (float, int) and 0 <= value <= sys.float_info.max
+
+
+def valid_quality(mrr, citation, count, source):
+    evaluated = mrr["evaluated_query_ids"]
+    excluded = mrr["excluded_no_answer_query_ids"]
+    if not isinstance(evaluated, list) or not isinstance(excluded, list):
+        return False
+    ids = evaluated + excluded
+    if (not all(shared.present(q) for q in ids) or len(ids) != count
+            or len(set(ids)) != count or not evaluated):
+        return False
+    total = mrr["numerator_sum"]
+    n = citation["denominator"]
+    correct = citation["numerator"]
+    duplicates = citation["duplicate_citation_count"]
+    ungrounded = citation["ungrounded_citation_count"]
+    return (
+        nonnegative_number(total) and total <= len(evaluated)
+        and exact_snapshot(mrr, numerator_sum=total, denominator=len(evaluated),
+                           value=total / len(evaluated), evaluated_query_ids=evaluated,
+                           excluded_no_answer_query_ids=excluded, data_source=source)
+        and type(n) is int and 0 < n <= len(evaluated)
+        and type(correct) is int and 0 <= correct <= n
+        and all(type(v) is int and v >= 0 for v in (duplicates, ungrounded))
+        and exact_snapshot(citation, numerator=correct, denominator=n, value=correct / n,
+                           duplicate_citation_count=duplicates, ungrounded_citation_count=ungrounded,
+                           data_source=source)
+    )
+
+
+def valid_latency(metric, count, source):
+    low, median, p95, high = values = [metric[k] for k in ("min_ms", "p50_ms", "p95_ms", "max_ms")]
+    return (all(map(nonnegative_number, values)) and low <= median <= p95 <= high
+            and (count != 1 or low == high)
+            and exact_snapshot(metric, status="available", available=True, sample_count=count,
+                               expected_count=count, min_ms=low, p50_ms=median, p95_ms=p95,
+                               max_ms=high, data_source=source))
+
+
+def valid_cost(metric, source):
+    n = metric["query_count"]
+    parts = {k: metric[k] for k in ("embedding_cost_usd", "rerank_cost_usd", "infra_cost_usd")}
+    if type(n) is not int or n <= 0 or not all(map(nonnegative_number, parts.values())):
+        return False
+    # 與 evaluate_holdout 逐項相加的浮點順序一致，避免 Python 3.12 sum 的捨入差異。
+    total = parts["embedding_cost_usd"] + parts["rerank_cost_usd"] + parts["infra_cost_usd"]
+    return exact_snapshot(metric, status="available", available=True, currency="USD",
+                          query_count=n, **parts, total_cost_usd=total,
+                          cost_per_1k_queries_usd=total / n * 1000.0, missing_fields=[],
+                          data_source=source)
+
+
+def valid_isolation(isolation, count, source):
+    hits = isolation["cross_tenant_hits"]
+    retrieved = hits["retrieval_total_hits"]
+    cited = hits["answer_total_citations"]
+    return (
+        isolation.keys() == {"cross_tenant_hits", "scope_violations"}
+        and all(type(v) is int and v > 0 for v in (retrieved, cited))
+        and exact_snapshot(hits, retrieval_total_hits=retrieved, answer_total_citations=cited,
+                           retrieval_cross_tenant_hits=0, answer_cross_tenant_citations=0,
+                           retrieval_cross_tenant_query_ids=[], answer_cross_tenant_query_ids=[],
+                           total_cross_tenant_hits=0, zero_leakage=True, total_queries=count,
+                           data_source=source)
+        and exact_snapshot(isolation["scope_violations"], withdrawn_hits=0,
+                           internal_leak_hits=0, unapproved_hits=0)
+    )
+
+
+def valid_holdout_metrics(report, count, source):
+    try:
+        retrieval = report["retrieval_metrics"]
+        answer = report["answer_metrics"]
+        telemetry = report["telemetry_metrics"]
+        return (
+            type(count) is int and count > 0 and isinstance(source, dict)
+            and set(retrieval) == {"mrr"} and set(answer) == {"citation_correctness"}
+            and set(telemetry) == {"query_latency_ms", "cost_per_1k_queries"}
+            and valid_quality(retrieval["mrr"], answer["citation_correctness"], count, source)
+            and valid_latency(telemetry["query_latency_ms"], count, source)
+            and valid_cost(telemetry["cost_per_1k_queries"], source)
+            and valid_isolation(report["isolation_metrics"], count, source)
+        )
+    except (KeyError, TypeError, OverflowError):
+        return False
+
+
+def check_ragflow(receipt, refs, simulated):
+    report = receipt.get("holdout_report")
+    if not isinstance(report, dict) or report.keys() != {
+        "holdout_ref", "image_digest_ref", "schema_version", "data_source", "coverage", "gate",
+        "retrieval_metrics", "answer_metrics", "telemetry_metrics", "isolation_metrics",
+    } or report["schema_version"] != HOLDOUT_SCHEMA_VERSION:
+        return ["invalid_holdout_report"]
+
+    issues = []
+    if (report["holdout_ref"] != refs.get("holdout")
+            or report["image_digest_ref"] != refs.get("image_digest")
+            or report["holdout_ref"] == report["image_digest_ref"]):
+        issues.append("holdout_ref_mismatch")
+
+    pin = RAGFLOW_V1_1_0_PIN
+    source = report["data_source"]
+    dataset = source.get("annotations_dataset_id") if isinstance(source, dict) else None
+    if not shared.present(dataset) or not exact_snapshot(
+        source, annotations_dataset_id=dataset, observations_run_id=receipt.get("run_id"),
+        annotations_source_kind="synthetic" if simulated else "human_labeled",
+        observations_source_kind="synthetic" if simulated else "recorded_ragflow",
+        expected_engine_release=pin.release, expected_engine_image_digest=pin.image_digest,
+        observed_engine_release=None if simulated else pin.release,
+        observed_engine_image_digest=None if simulated else pin.image_digest,
+    ):
+        issues.append("invalid_holdout_source")
+
+    coverage = report["coverage"]
+    count = coverage.get("complete_queries") if isinstance(coverage, dict) else None
+    if type(count) is not int or count <= 0 or not exact_snapshot(
+        coverage, total_annotations=count, total_observations=count,
+        matched_queries=count, complete_queries=count, missing_observation_query_ids=[],
+        unexpected_observation_query_ids=[], incomplete_observation_query_ids=[],
+    ):
+        issues.append("invalid_holdout_coverage")
+    if not exact_snapshot(
+        report["gate"], passed=True, status="pass", failure_reasons=[],
+        synthetic_only=simulated, engine_pin_matched=not simulated,
+        live_acceptance_eligible=not simulated,
+    ):
+        issues.append("invalid_holdout_gate")
+    if not valid_holdout_metrics(report, count, source):
+        issues.append("invalid_holdout_metrics")
+    else:
+        for name in HOLDOUT_MEASUREMENTS:
+            expected = holdout_measurement_ref(name, report)
+            if refs.get(name) != expected or expected in (report["holdout_ref"], report["image_digest_ref"]):
+                issues.append(f"invalid_holdout_{name}_ref")
+    return issues
+
+
 def check_travel(row, data, environment, tenant):
     key = row["id"]
     issues = []
@@ -1231,6 +1555,8 @@ def check_travel(row, data, environment, tenant):
         allowed.update((*LINKS, "events"))
     elif key == "native_voice_media":
         allowed.update(("phone_source", "webrtc_source"))
+    elif key == "ragflow_measurements":
+        allowed.add("holdout_report")
     elif key == "canary_recovery":
         row_fields = ROW_FIELDS | {"deployment_inventory"}
         allowed.update(("retirement_decision", "assessment_id", "snapshots"))
@@ -1256,6 +1582,9 @@ def check_travel(row, data, environment, tenant):
     required = REQUIRED_REFS.get(key, UCV_REFS)
     if key == "UCV-AT-004":
         required = (*UCV_REFS, *IDENTITY_REFS.values())
+    if key == "UCV-AT-012":
+        required = (*UCV_REFS, *ISOLATION_REFS.values())
+    if key in ("UCV-AT-001", "UCV-AT-004", "UCV-AT-012"):
         for value in (data.get(k) for k in LINKS):
             if (not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value)
                     or re.fullmatch(r"[0-9_-]+", value)):
@@ -1266,6 +1595,8 @@ def check_travel(row, data, environment, tenant):
     for field in required:
         if not shared.present(refs.get(field)):
             issues.append(f"missing_ref_{field}")
+    if key == "ragflow_measurements":
+        issues.extend(check_ragflow(data, refs, simulated))
     if key == "native_voice_media":
         gateway = refs.get("gateway_sha")
         if not shared.present(gateway) or not re.fullmatch("[0-9a-f]{40}", gateway):

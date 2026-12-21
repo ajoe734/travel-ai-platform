@@ -25,10 +25,12 @@ def check(tmp_path, events, code=1):
 
 
 def test_generic_channels_only(tmp_path, events):
-    generic = json.loads((tmp_path / "UCV-AT-001.json").read_text())["events"]
-    for event in generic:
-        for field in ("tenant_id", "thread_id", "case_id", "operation_ref"):
-            event[field] = events[0][field]
+    links = {k: events[0][k] for k in ("tenant_id", "thread_id", "case_id", "operation_ref")}
+    generic = [
+        dict(links, channel="line", channel_session_id="text", event_id="e1", owner_epoch=1),
+        dict(links, channel="phone", channel_session_id="voice", event_id="e2",
+             owner_epoch=2, media_source="pstn"),
+    ]
     assert "missing_phone_quote" in check(tmp_path, generic)
 
 

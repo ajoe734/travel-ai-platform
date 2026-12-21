@@ -12,6 +12,17 @@ from control_plane.domain.failure_policy import (
 
 
 class FailurePolicyTests(unittest.TestCase):
+    def test_model_group_quota_is_terminal_only_for_complete_message(self):
+        worker = {"provider": "gemini"}
+        reason = "Model quota exhausted for gemini group"
+        for message in (reason, "Error: Model quota exhausted for claude group."):
+            decision = classify_failure({}, worker, message)
+            self.assertEqual(decision.kind, FailureKind.QUOTA_TERMINAL)
+            self.assertFalse(decision.transient)
+            self.assertEqual(decision.label, "quota/terminal")
+        for quote in ("Reported: " + reason, reason + " in a test", "Model quota exhausted"):
+            self.assertEqual(classify_failure({}, worker, quote).kind, FailureKind.TERMINAL)
+
     def test_classifies_auth_quota_capacity_and_terminal_failures(self) -> None:
         worker = {"provider": "codex"}
 

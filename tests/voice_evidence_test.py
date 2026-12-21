@@ -7,7 +7,9 @@ from uuid import uuid4
 
 import pytest
 
+from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN
 from scripts import full_v1_evidence as shared
+from scripts.ragflow_holdout import build_synthetic_holdout, evaluate_holdout
 from scripts import verify_travel_voice as voice
 
 SHA = "a" * 40
@@ -18,6 +20,40 @@ CASES = tuple(f"UCV-AT-{n:03}" for n in range(1, 13))
 
 def write(path, obj):
     path.write_text(json.dumps(obj), encoding="utf-8")
+
+
+def continuation_events(links, refs, simulated):
+    def token():
+        return str(uuid4())
+
+    refs.update({name: token() for name in voice.UCV_REFS})
+    common = dict(links, schema_version="1.1", subject_id=token(), resource_id=token(),
+                  purpose="BOOK", demand_revision=3, visibility="traveler_visible", retention="RETAINED")
+
+    def source(channel, role, sequence, **fields):
+        event = dict(common, channel=channel, channel_session_id=token(), event_id=token(),
+                     owner_epoch=1, conversation_id=token(), channel_identity_id=token(),
+                     identity_grant=token(), link_revision=2, sequence=sequence, event_type=role, **fields)
+        proof = token()
+        event["identity_link"] = dict(
+            {k: event[k] for k in voice.LINK_BINDING}, revision=2, status="VERIFIED", revoked_at=None,
+            link_id=token(), challenge_id=token(), method="OTP", evidence_ref=proof, proof_id=proof,
+            issued_at="2026-12-20T08:00:00Z", verified_at="2026-12-20T08:01:00Z",
+            challenge_expiry="2026-12-20T08:05:00Z", expires_at="2026-12-20T09:00:00Z")
+        return event
+
+    line = source("line", "INBOUND_MESSAGE", 2, confirmed=True, demand_ref=token())
+    call = source("phone", "TRANSCRIPT", 5, media_source="fixture" if simulated else "pstn",
+                  voice_status="ACTIVE", session_status="ACTIVE", owner_id=token(),
+                  provider_receipt_ref=refs["provider_receipt"])
+    reply = dict({k: call[k] for k in (*voice.EVENT_FIELDS, *voice.CONTINUATION_SCOPE, "media_source")},
+                 owner_id=call["owner_id"], lease_expires_at="2026-12-20T09:10:00Z",
+                 read_at="2026-12-20T08:15:00Z", owner_state="AI_ACTIVE", thread_revision=5,
+                 causation_id=call["event_id"], latest_events=[line["event_id"], call["event_id"]],
+                 used_demand_ref=line["demand_ref"], asked_again=False, api_log_ref=refs["api_log"],
+                 negative_result_ref=refs["negative_result"])
+    reply.update(event_type="AI_RESPONSE", event_id=token(), sequence=6)
+    return [line, call, reply]
 
 
 def reschedule_events(links, refs, simulated):
@@ -117,6 +153,26 @@ def takeover_events(links, refs, simulated):
     ]
 
 
+def holdout_report(refs, run_id, simulated):
+    # 僅在測試中模擬供應商申報格式，兩條路徑都使用正式離線計分器。
+    annotations, observations = build_synthetic_holdout()
+    observations["run_id"] = run_id
+    if not simulated:
+        annotations.update(source_kind="human_labeled", dataset_id="dataset-a")
+        observations.update(source_kind="recorded_ragflow", engine=dict(
+            release=RAGFLOW_V1_1_0_PIN.release, image_digest=RAGFLOW_V1_1_0_PIN.image_digest))
+    report = evaluate_holdout(annotations, observations, require_pinned_engine=True)
+    excerpt = {k: report[k] for k in ("schema_version", "data_source", "coverage", "gate",
+                                      "isolation_metrics")}
+    excerpt.update(holdout_ref=refs["holdout"], image_digest_ref=refs["image_digest"],
+                   retrieval_metrics={"mrr": report["retrieval_metrics"]["mrr"]},
+                   answer_metrics={"citation_correctness": report["answer_metrics"]["citation_correctness"]},
+                   telemetry_metrics={k: report["telemetry_metrics"][k]
+                                      for k in ("query_latency_ms", "cost_per_1k_queries")})
+    refs.update({k: voice.holdout_measurement_ref(k, excerpt) for k in voice.HOLDOUT_MEASUREMENTS})
+    return excerpt
+
+
 def bundle(directory, simulated=False):
     matrix = shared.read_matrix(require_index=True)
     rows = []
@@ -131,6 +187,8 @@ def bundle(directory, simulated=False):
                          observed="synthetic observation"))
         refs = {name: f"ref-{key}-{name}" for name in voice.REQUIRED_REFS.get(key, voice.UCV_REFS)}
         data = dict(**binding, refs=refs, log=f"{case} PASSED [100%]")
+        if key == "ragflow_measurements":
+            data["holdout_report"] = holdout_report(refs, binding["run_id"], simulated)
         if key == "canary_recovery":
             rows[-1]["deployment_inventory"] = dict(
                 candidate_sha=SHA, tenant_id="tenant-a", environment=binding["environment"],
@@ -156,6 +214,8 @@ def bundle(directory, simulated=False):
                 dict(**links, channel="phone", channel_session_id="voice", event_id="e2",
                      owner_epoch=2, media_source="fixture" if simulated else "pstn"),
             ]
+        if key == "UCV-AT-001":
+            data["events"] = continuation_events(links, refs, simulated)
         if key == "UCV-AT-002":
             line, phone = data["events"]
             phone.update(event_id="quoted", owner_epoch=1)
@@ -320,6 +380,16 @@ def bundle(directory, simulated=False):
                      aggregate_type="CustomerReplyDelivery", aggregate_id="reply", status="DELIVERED",
                      provider_message_id=refs["provider_receipt"]),
             ]
+        if key == "UCV-AT-012":
+            target = str(uuid4())
+            refs["negative_result"] = str(uuid4())
+            for event, kind in zip(data["events"], ("Thread", "dataset")):
+                event["event_id"] = refs[kind.lower() + "_denial"] = str(uuid4())
+                event["read_access"] = dict(
+                    tenant_id=data["tenant_id"], candidate_sha=data["candidate_sha"],
+                    run_id=data["run_id"], environment=data["environment"],
+                    resource_type=kind, target_tenant_ref=target, resource_ref=str(uuid4()),
+                    negative_result_ref=refs["negative_result"], outcome="DENIED", leaked_records=0)
         write(directory / f"{key}.json", data)
     write(directory / "rows.json", rows)
     return directory / "rows.json"
