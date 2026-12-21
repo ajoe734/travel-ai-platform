@@ -980,6 +980,266 @@ class TimelineProjectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tenant_id"):
             project_workbench_timeline(nested_bad, viewer=full_operator(), environment="MOCK", now=NOW)
 
+    def test_recording_dual_output_stricter_restriction_consistency(self):
+        thread = make_mixed_thread_11()
+
+        def _extract_audios(proj):
+            voice = next(s for s in proj["sessions"] if s["session_id"] == uid(33))
+            tr = next(e for e in proj["events"] if e["event_id"] == uid(42))
+            return voice["audio"], tr["audio"]
+
+        # Repro 1A: session consent revoked while event record is valid -> BOTH CONSENT_REQUIRED
+        for label, recs in (
+            ("session_first", [valid_recording(event_id=None, consent_revoked=True), valid_recording()]),
+            ("event_first", [valid_recording(), valid_recording(event_id=None, consent_revoked=True)]),
+        ):
+            with self.subTest(case=label):
+                proj = project_workbench_timeline(
+                    thread, viewer=full_operator(), environment="MOCK", now=NOW,
+                    recording_access=recs,
+                )
+                sess_audio, ev_audio = _extract_audios(proj)
+                expected = {"playable": False, "audio_ref": None, "access_status": "CONSENT_REQUIRED"}
+                self.assertEqual(sess_audio, expected)
+                self.assertEqual(ev_audio, expected)
+
+        # Repro 1B: session valid while event record expired -> BOTH EXPIRED
+        for label, recs in (
+            ("session_first_exp", [valid_recording(event_id=None), valid_recording(retention="EXPIRED")]),
+            ("event_first_exp", [valid_recording(retention="EXPIRED"), valid_recording(event_id=None)]),
+        ):
+            with self.subTest(case=label):
+                proj = project_workbench_timeline(
+                    thread, viewer=full_operator(), environment="MOCK", now=NOW,
+                    recording_access=recs,
+                )
+                sess_audio, ev_audio = _extract_audios(proj)
+                expected = {"playable": False, "audio_ref": None, "access_status": "EXPIRED"}
+                self.assertEqual(sess_audio, expected)
+                self.assertEqual(ev_audio, expected)
+
+        # Event expired with audio_ref=None while session still has ref(802) -> BOTH EXPIRED
+        proj_exp_none = project_workbench_timeline(
+            thread, viewer=full_operator(), environment="MOCK", now=NOW,
+            recording_access=[
+                valid_recording(event_id=None),
+                valid_recording(retention="EXPIRED", audio_ref=None),
+            ],
+        )
+        sess_audio, ev_audio = _extract_audios(proj_exp_none)
+        expected_exp = {"playable": False, "audio_ref": None, "access_status": "EXPIRED"}
+        self.assertEqual(sess_audio, expected_exp)
+        self.assertEqual(ev_audio, expected_exp)
+
+        # Conflicting allowed_purposes between session and event -> BOTH DENIED
+        proj_purpose = project_workbench_timeline(
+            thread, viewer=full_operator(), environment="MOCK", now=NOW,
+            recording_access=[
+                valid_recording(event_id=None, allowed_purposes=frozenset({"QUALITY_AUDIT"})),
+                valid_recording(allowed_purposes=frozenset({"COMPLIANCE"})),
+            ],
+        )
+        sess_audio, ev_audio = _extract_audios(proj_purpose)
+        expected_denied = {"playable": False, "audio_ref": None, "access_status": "DENIED"}
+        self.assertEqual(sess_audio, expected_denied)
+        self.assertEqual(ev_audio, expected_denied)
+
+        # Positive 1: consistent valid session + event -> BOTH PLAYABLE with ref(802)
+        proj_ok = project_workbench_timeline(
+            thread, viewer=full_operator(), environment="MOCK", now=NOW,
+            recording_access=[valid_recording(event_id=None), valid_recording()],
+        )
+        sess_audio, ev_audio = _extract_audios(proj_ok)
+        expected_ok = {"playable": True, "audio_ref": ref(802), "access_status": "PLAYABLE"}
+        self.assertEqual(sess_audio, expected_ok)
+        self.assertEqual(ev_audio, expected_ok)
+
+        # Positive 2: transcript-only viewer sees transcript text while both audio outputs are DENIED
+        proj_tr_only = project_workbench_timeline(
+            thread, viewer=full_operator(can_play_audio=False), environment="MOCK", now=NOW,
+            recording_access=[valid_recording(event_id=None), valid_recording()],
+        )
+        tr_ev = next(e for e in proj_tr_only["events"] if e["event_id"] == uid(42))
+        self.assertEqual(tr_ev["content_ref"], ref(62))
+        sess_audio, ev_audio = _extract_audios(proj_tr_only)
+        self.assertEqual(sess_audio, expected_denied)
+        self.assertEqual(ev_audio, expected_denied)
+
+    def test_header_identity_and_work_case_and_pii_filtering(self):
+        thread = make_mixed_thread_11()
+
+        # Repro 2: out-of-scope case (allowed={3}) & can_view_pii=False hides case 2 identity & work 73
+        repro2 = project_workbench_timeline(
+            thread,
+            viewer=full_operator(allowed_case_ids=frozenset({uid(3)}), can_view_pii=False),
+            environment="MOCK",
+            now=NOW,
+            identity_link=make_identity_link(),
+            active_case=ref(2),
+            active_work=ref(73),
+        )
+        self.assertEqual([e["event_id"] for e in repro2["events"]], [uid(44)])
+        self.assertEqual(repro2["header"]["cases"], [ref(3)])
+        self.assertIsNone(repro2["header"]["active_case"])
+        self.assertEqual(repro2["header"]["active_case_status"], "UNKNOWN")
+        self.assertEqual(
+            repro2["header"]["identity"],
+            {
+                "status": "UNKNOWN",
+                "verified": False,
+                "method": None,
+                "subject": None,
+                "active_identity_grant": None,
+                "authorizes_execution": False,
+            },
+        )
+        self.assertIsNone(repro2["header"]["active_work"])
+        self.assertEqual(repro2["header"]["active_work_status"], "UNKNOWN")
+        self.assertEqual(repro2["header"]["works"], [])
+        self.assertEqual(repro2["operations"], [])
+        self.assertTrue(repro2["has_omitted_items"])
+
+        # Out-of-scope case STILL hides identity & work even when can_view_pii=True
+        out_scope_pii = project_workbench_timeline(
+            thread,
+            viewer=full_operator(allowed_case_ids=frozenset({uid(3)}), can_view_pii=True),
+            environment="MOCK",
+            now=NOW,
+            identity_link=make_identity_link(),
+            active_case=ref(2),
+            active_work=ref(73),
+        )
+        self.assertEqual(out_scope_pii["header"]["identity"]["status"], "UNKNOWN")
+        self.assertIsNone(out_scope_pii["header"]["identity"]["subject"])
+        self.assertIsNone(out_scope_pii["header"]["identity"]["active_identity_grant"])
+        self.assertIsNone(out_scope_pii["header"]["active_work"])
+        self.assertEqual(out_scope_pii["header"]["active_work_status"], "UNKNOWN")
+        self.assertEqual(out_scope_pii["header"]["works"], [])
+        self.assertTrue(out_scope_pii["has_omitted_items"])
+
+        # In-scope case WITHOUT PII: keeps VERIFIED status & method, redacts subject/grant (header & event)
+        in_scope_no_pii = project_workbench_timeline(
+            thread,
+            viewer=full_operator(allowed_case_ids=frozenset({uid(2)}), can_view_pii=False),
+            environment="MOCK",
+            now=NOW,
+            identity_link=make_identity_link(),
+            active_case=ref(2),
+            active_work=ref(73),
+        )
+        self.assertEqual(in_scope_no_pii["header"]["identity"]["status"], "VERIFIED")
+        self.assertTrue(in_scope_no_pii["header"]["identity"]["verified"])
+        self.assertEqual(in_scope_no_pii["header"]["identity"]["method"], "OTP")
+        self.assertIsNone(in_scope_no_pii["header"]["identity"]["subject"])
+        self.assertIsNone(in_scope_no_pii["header"]["identity"]["active_identity_grant"])
+        ev_41 = next(e for e in in_scope_no_pii["events"] if e["event_id"] == uid(41))
+        self.assertIsNone(ev_41["identity_grant"])
+        self.assertEqual(in_scope_no_pii["header"]["active_case"], ref(2))
+        self.assertEqual(in_scope_no_pii["header"]["active_case_status"], "KNOWN")
+        self.assertEqual(in_scope_no_pii["header"]["active_work"], ref(73))
+        self.assertEqual(in_scope_no_pii["header"]["active_work_status"], "KNOWN")
+        self.assertEqual(in_scope_no_pii["header"]["works"], [ref(73)])
+        self.assertTrue(in_scope_no_pii["has_omitted_items"])
+
+        # In-scope case WITH PII (positive): exposes verified identity, grant, active_work & works
+        in_scope_pii = project_workbench_timeline(
+            thread,
+            viewer=full_operator(allowed_case_ids=frozenset({uid(2)}), can_view_pii=True),
+            environment="MOCK",
+            now=NOW,
+            identity_link=make_identity_link(),
+            active_case=ref(2),
+            active_work=ref(73),
+        )
+        self.assertEqual(in_scope_pii["header"]["identity"]["status"], "VERIFIED")
+        self.assertEqual(in_scope_pii["header"]["identity"]["subject"], ref(51))
+        self.assertEqual(in_scope_pii["header"]["identity"]["active_identity_grant"], ref(605))
+        self.assertEqual(in_scope_pii["header"]["active_work"], ref(73))
+        self.assertEqual(in_scope_pii["header"]["active_work_status"], "KNOWN")
+        self.assertEqual(in_scope_pii["header"]["works"], [ref(73)])
+
+        # Unknown work case association under case scope -> UNKNOWN & omitted from works
+        unknown_work = project_workbench_timeline(
+            thread,
+            viewer=full_operator(allowed_case_ids=frozenset({uid(3)})),
+            environment="MOCK",
+            now=NOW,
+            active_work=ref(79),
+        )
+        self.assertIsNone(unknown_work["header"]["active_work"])
+        self.assertEqual(unknown_work["header"]["active_work_status"], "UNKNOWN")
+        self.assertEqual(unknown_work["header"]["works"], [])
+        self.assertTrue(unknown_work["has_omitted_items"])
+
+        # Explicit trusted active_work_case: allowed vs disallowed vs conflict vs cross-tenant vs orphan
+        allowed_explicit = project_workbench_timeline(
+            thread,
+            viewer=full_operator(allowed_case_ids=frozenset({uid(3)})),
+            environment="MOCK",
+            now=NOW,
+            active_work=ref(79),
+            active_work_case=ref(3),
+        )
+        self.assertEqual(allowed_explicit["header"]["active_work"], ref(79))
+        self.assertEqual(allowed_explicit["header"]["active_work_status"], "KNOWN")
+        self.assertEqual(allowed_explicit["header"]["works"], [ref(79)])
+
+        denied_explicit = project_workbench_timeline(
+            thread,
+            viewer=full_operator(allowed_case_ids=frozenset({uid(3)})),
+            environment="MOCK",
+            now=NOW,
+            active_work=ref(79),
+            active_work_case=ref(2),
+        )
+        self.assertIsNone(denied_explicit["header"]["active_work"])
+        self.assertEqual(denied_explicit["header"]["active_work_status"], "UNKNOWN")
+        self.assertEqual(denied_explicit["header"]["works"], [])
+        self.assertTrue(denied_explicit["has_omitted_items"])
+
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            project_workbench_timeline(
+                thread,
+                viewer=full_operator(),
+                environment="MOCK",
+                now=NOW,
+                active_work=ref(73),
+                active_work_case=ref(3),
+            )
+        with self.assertRaises(TimelineAccessError):
+            project_workbench_timeline(
+                thread,
+                viewer=full_operator(),
+                environment="MOCK",
+                now=NOW,
+                active_work=ref(79),
+                active_work_case=ref(3, OTHER_TENANT),
+            )
+        with self.assertRaisesRegex(ValueError, "requires active_work"):
+            project_workbench_timeline(
+                thread,
+                viewer=full_operator(),
+                environment="MOCK",
+                now=NOW,
+                active_work_case=ref(3),
+            )
+
+        # Customer viewer never sees internal active_work, works, subject or identity grant
+        cust = project_workbench_timeline(
+            thread,
+            viewer=customer_viewer(),
+            environment="MOCK",
+            now=NOW,
+            identity_link=make_identity_link(),
+            active_work=ref(73),
+        )
+        self.assertIsNone(cust["header"]["active_work"])
+        self.assertEqual(cust["header"]["active_work_status"], "UNKNOWN")
+        self.assertEqual(cust["header"]["works"], [])
+        self.assertIsNone(cust["header"]["identity"]["subject"])
+        self.assertIsNone(cust["header"]["identity"]["active_identity_grant"])
+        self.assertTrue(cust["has_omitted_items"])
+
 
 if __name__ == "__main__":
     unittest.main()

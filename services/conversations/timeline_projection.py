@@ -35,6 +35,17 @@ _ALLOWED_VIEWER_KINDS = frozenset({"EMPLOYEE", "CUSTOMER", "SYSTEM"})
 _ALLOWED_RETENTION_STATES = frozenset({"RETAINED", "METADATA_ONLY", "EXPIRED", "REDACTED"})
 _ALLOWED_RECORDING_STATUSES = frozenset({"NOT_REQUESTED", "NOTICE_GIVEN", "DECLINED", "RECORDING", "REDACTED"})
 _RECORDING_POLICY_KEYS = frozenset({"recording", "notice_version"})
+_AUDIO_STATUS_SEVERITY: dict[str, int] = {
+    "NOT_RECORDED": 0,
+    "REDACTED": 1,
+    "EXPIRED": 2,
+    "METADATA_ONLY": 3,
+    "CONSENT_REQUIRED": 4,
+    "DENIED": 5,
+    "UNAVAILABLE": 6,
+    "UNKNOWN": 7,
+    "PLAYABLE": 8,
+}
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -325,6 +336,73 @@ def _evaluate_audio_access(record: dict[str, Any] | None, viewer: ViewerAccess,
     }
 
 
+def _resolve_audio_access(
+    *,
+    session_id: str,
+    event_id: str | None,
+    recording_by_key: Mapping[tuple[str, str | None], dict[str, Any]],
+    recordings_by_session: Mapping[str, list[dict[str, Any]]],
+    recordings_by_audio_id: Mapping[str, list[dict[str, Any]]],
+    viewer: ViewerAccess,
+    now_dt: datetime,
+) -> dict[str, Any]:
+    if event_id is None:
+        primary = recording_by_key.get((session_id, None))
+    else:
+        primary = recording_by_key.get((session_id, event_id)) or recording_by_key.get((session_id, None))
+    if primary is None:
+        return {"playable": False, "audio_ref": None, "access_status": "UNKNOWN"}
+
+    governing: dict[tuple[str, str | None], dict[str, Any]] = {
+        (primary["session_id"], primary["event_id"]): primary,
+    }
+    rec_sess = recording_by_key.get((session_id, None))
+    if rec_sess is not None:
+        governing[(rec_sess["session_id"], rec_sess["event_id"])] = rec_sess
+
+    for rec in recordings_by_session.get(session_id, ()):
+        rec_key = (rec["session_id"], rec["event_id"])
+        same_consent_restricted = (
+            rec["recording_consent_ref"] is not None
+            and rec["recording_consent_ref"] == primary["recording_consent_ref"]
+            and (
+                rec["consent_revoked"]
+                or not _recording_policy_permitted(rec["recording_policy"])
+                or rec["recording_status"] in ("NOT_REQUESTED", "NOTICE_GIVEN", "DECLINED", "REDACTED")
+            )
+        )
+        if event_id is None:
+            if (
+                rec["audio_ref"] is None
+                or primary["audio_ref"] is None
+                or rec["audio_ref"] == primary["audio_ref"]
+                or same_consent_restricted
+            ):
+                governing[rec_key] = rec
+        elif same_consent_restricted:
+            governing[rec_key] = rec
+
+    expanded_audio_ids: set[str] = set()
+    while True:
+        new_audio_ids = {
+            rec["audio_ref"]["id"]
+            for rec in governing.values()
+            if rec["audio_ref"] is not None and rec["audio_ref"]["id"] not in expanded_audio_ids
+        }
+        if not new_audio_ids:
+            break
+        for audio_id in new_audio_ids:
+            expanded_audio_ids.add(audio_id)
+            for rec in recordings_by_audio_id.get(audio_id, ()):
+                governing[(rec["session_id"], rec["event_id"])] = rec
+
+    results = [_evaluate_audio_access(rec, viewer, now_dt) for rec in governing.values()]
+    strictest = min(results, key=lambda item: _AUDIO_STATUS_SEVERITY[item["access_status"]])
+    if strictest["access_status"] != "PLAYABLE":
+        return strictest
+    return _evaluate_audio_access(primary, viewer, now_dt)
+
+
 def _project_ownership(lease: Mapping[str, Any] | None, validated: dict[str, Any],
                        tenant_id: str, now_dt: datetime) -> tuple[dict[str, Any], int | None]:
     if lease is None:
@@ -388,17 +466,32 @@ def _project_ownership(lease: Mapping[str, Any] | None, validated: dict[str, Any
     )
 
 
+def _can_view_internal_work(viewer: ViewerAccess) -> bool:
+    return (
+        viewer.viewer_kind != "CUSTOMER"
+        and "internal" in viewer.allowed_visibilities
+        and viewer.can_view_internal_notes
+    )
+
+
+def _work_case_ids_allowed(case_ids: set[str | None], allowed_case_ids: frozenset[str] | None) -> bool:
+    if allowed_case_ids is None:
+        return True
+    return bool(case_ids) and None not in case_ids and all(cid in allowed_case_ids for cid in case_ids)
+
+
 def _project_identity(identity_link: Mapping[str, Any] | None, validated: dict[str, Any],
-                      tenant_id: str, now_dt: datetime) -> dict[str, Any]:
+                      viewer: ViewerAccess, tenant_id: str, now_dt: datetime) -> tuple[dict[str, Any], bool]:
+    unknown_identity = {
+        "status": "UNKNOWN",
+        "verified": False,
+        "method": None,
+        "subject": None,
+        "active_identity_grant": None,
+        "authorizes_execution": False,
+    }
     if identity_link is None:
-        return {
-            "status": "UNKNOWN",
-            "verified": False,
-            "method": None,
-            "subject": None,
-            "active_identity_grant": None,
-            "authorizes_execution": False,
-        }
+        return unknown_identity, False
     if not isinstance(identity_link, Mapping):
         raise ValueError("identity_link must be a mapping or None")
     copied = deepcopy(dict(identity_link))
@@ -416,6 +509,9 @@ def _project_identity(identity_link: Mapping[str, Any] | None, validated: dict[s
         if challenge[key] != identity[key]:
             raise ValueError(f"identity_link {key} mismatch")
 
+    if viewer.allowed_case_ids is not None and copied["case"]["id"] not in viewer.allowed_case_ids:
+        return unknown_identity, True
+
     if identity["status"] == "REVOKED" or copied["revoked_at"] is not None:
         status = "REVOKED"
     elif _time(copied["expires_at"]) <= now_dt or _time(challenge["expires_at"]) <= now_dt:
@@ -432,14 +528,19 @@ def _project_identity(identity_link: Mapping[str, Any] | None, validated: dict[s
     else:
         status = "UNVERIFIED"
     verified = status == "VERIFIED"
-    return {
-        "status": status,
-        "verified": verified,
-        "method": challenge["method"] if verified else None,
-        "subject": deepcopy(identity["subject"]) if verified else None,
-        "active_identity_grant": deepcopy(copied["identity_grant"]) if verified else None,
-        "authorizes_execution": False,
-    }
+    can_expose_identity_pii = viewer.can_view_pii and "restricted" in viewer.allowed_visibilities
+    omitted = verified and not can_expose_identity_pii
+    return (
+        {
+            "status": status,
+            "verified": verified,
+            "method": challenge["method"] if verified else None,
+            "subject": deepcopy(identity["subject"]) if (verified and can_expose_identity_pii) else None,
+            "active_identity_grant": deepcopy(copied["identity_grant"]) if (verified and can_expose_identity_pii) else None,
+            "authorizes_execution": False,
+        },
+        omitted,
+    )
 
 
 def _event_visible(event: dict[str, Any], viewer: ViewerAccess,
@@ -553,6 +654,7 @@ def project_workbench_timeline(
     identity_link: Mapping[str, Any] | None = None,
     active_case: Mapping[str, Any] | None = None,
     active_work: Mapping[str, Any] | None = None,
+    active_work_case: Mapping[str, Any] | None = None,
     content_retentions: Iterable[ContentRetention] = (),
     recording_access: Iterable[RecordingAccess] = (),
     connection_evidences: Iterable[ConnectionEvidence] = (),
@@ -578,8 +680,14 @@ def project_workbench_timeline(
         previous_thread=deepcopy(dict(previous_thread)) if previous_thread is not None else None,
     )
 
+    has_omitted_items = False
+    can_expose_identity_pii = viewer.can_view_pii and "restricted" in viewer.allowed_visibilities
+    can_view_work = _can_view_internal_work(viewer)
+
     ownership_header, current_epoch = _project_ownership(lease, validated, tenant_id, now_dt)
-    identity_header = _project_identity(identity_link, validated, tenant_id, now_dt)
+    identity_header, identity_omitted = _project_identity(identity_link, validated, viewer, tenant_id, now_dt)
+    if identity_omitted:
+        has_omitted_items = True
 
     active_case_out: dict[str, Any] | None = None
     active_case_status = "UNKNOWN"
@@ -590,12 +698,38 @@ def project_workbench_timeline(
         if viewer.allowed_case_ids is None or validated_active_case["id"] in viewer.allowed_case_ids:
             active_case_out = validated_active_case
             active_case_status = "KNOWN"
+        else:
+            has_omitted_items = True
+
+    work_cases_from_events: dict[str, set[str | None]] = {}
+    session_event_cases: dict[str, set[str | None]] = {}
+    for event in validated["events"]:
+        case_id = event["case"]["id"] if event["case"] is not None else None
+        session_event_cases.setdefault(event["session"]["id"], set()).add(case_id)
+        if event["event_type"] == "TOOL_RECEIPT":
+            work_cases_from_events.setdefault(event["work"]["id"], set()).add(case_id)
 
     active_work_out: dict[str, Any] | None = None
     active_work_status = "UNKNOWN"
-    if active_work is not None:
-        active_work_out = _validate_scoped_ref(active_work, tenant_id, "active_work")
-        active_work_status = "KNOWN"
+    if active_work is None:
+        if active_work_case is not None:
+            raise ValueError("active_work_case requires active_work")
+    else:
+        validated_active_work = _validate_scoped_ref(active_work, tenant_id, "active_work")
+        trusted_cases: set[str | None] = set(work_cases_from_events.get(validated_active_work["id"], set()))
+        if active_work_case is not None:
+            validated_work_case = _validate_scoped_ref(active_work_case, tenant_id, "active_work_case")
+            if validated_work_case not in validated["cases"]:
+                raise ValueError("active_work_case not in thread cases")
+            non_null_event_cases = {cid for cid in trusted_cases if cid is not None}
+            if non_null_event_cases and any(cid != validated_work_case["id"] for cid in non_null_event_cases):
+                raise ValueError("active_work_case conflicts with thread TOOL_RECEIPT")
+            trusted_cases = {validated_work_case["id"]}
+        if can_view_work and _work_case_ids_allowed(trusted_cases, viewer.allowed_case_ids):
+            active_work_out = validated_active_work
+            active_work_status = "KNOWN"
+        else:
+            has_omitted_items = True
 
     conversations_by_id = {row["conversation"]["id"]: row for row in validated["conversations"]}
     sessions_by_id = {row["session"]["id"]: row for row in validated["sessions"]}
@@ -613,6 +747,8 @@ def project_workbench_timeline(
             raise ValueError("conflicting content_retention entry")
 
     recording_by_key: dict[tuple[str, str | None], dict[str, Any]] = {}
+    recordings_by_session: dict[str, list[dict[str, Any]]] = {}
+    recordings_by_audio_id: dict[str, list[dict[str, Any]]] = {}
     for entry in recording_access:
         if not isinstance(entry, RecordingAccess):
             raise ValueError("recording_access items must be RecordingAccess instances")
@@ -629,8 +765,14 @@ def project_workbench_timeline(
                 raise ValueError("recording_access event_id must reference a TRANSCRIPT in the same session")
         normalized = _normalize_recording_snapshot(entry, tenant_id)
         key = (entry.session_id, entry.event_id)
-        if recording_by_key.setdefault(key, normalized) != normalized:
-            raise ValueError("conflicting recording_access entry")
+        if key in recording_by_key:
+            if recording_by_key[key] != normalized:
+                raise ValueError("conflicting recording_access entry")
+        else:
+            recording_by_key[key] = normalized
+            recordings_by_session.setdefault(entry.session_id, []).append(normalized)
+            if normalized["audio_ref"] is not None:
+                recordings_by_audio_id.setdefault(normalized["audio_ref"]["id"], []).append(normalized)
 
     connection_by_session: dict[str, dict[str, Any]] = {}
     for entry in connection_evidences:
@@ -645,7 +787,6 @@ def project_workbench_timeline(
             raise ValueError("conflicting connection_evidence entry")
 
     # 第一趟：先判定非 DELIVERY 事件的可見性，避免洩漏隱藏回覆的送達狀態。
-    has_omitted_items = False
     visible_non_delivery_ids: set[str] = set()
     visible_events: list[dict[str, Any]] = []
     visible_deliveries: list[dict[str, Any]] = []
@@ -731,14 +872,23 @@ def project_workbench_timeline(
 
         audio: dict[str, Any] | None = None
         if kind == "TRANSCRIPT":
-            rec = recording_by_key.get((session_id, event_id))
-            if rec is None:
-                rec = recording_by_key.get((session_id, None))
-            audio = _evaluate_audio_access(rec, viewer, now_dt)
+            audio = _resolve_audio_access(
+                session_id=session_id,
+                event_id=event_id,
+                recording_by_key=recording_by_key,
+                recordings_by_session=recordings_by_session,
+                recordings_by_audio_id=recordings_by_audio_id,
+                viewer=viewer,
+                now_dt=now_dt,
+            )
 
         if kind == "TOOL_RECEIPT":
             work_ref = event["work"]
-            visible_works[work_ref["id"]] = deepcopy(work_ref)
+            work_case_ids = work_cases_from_events.get(work_ref["id"], set())
+            if can_view_work and _work_case_ids_allowed(work_case_ids, viewer.allowed_case_ids):
+                visible_works[work_ref["id"]] = deepcopy(work_ref)
+            elif viewer.allowed_case_ids is not None:
+                has_omitted_items = True
             op_key = (event["operation"], event["business_key"])
             if op_key not in operations_map:
                 operations_map[op_key] = {
@@ -751,6 +901,11 @@ def project_workbench_timeline(
                     "transaction_status": "UNKNOWN",
                     "authorizes_execution": False,
                 }
+
+        raw_identity_grant = event.get("identity_grant")
+        if raw_identity_grant is not None and not can_expose_identity_pii:
+            has_omitted_items = True
+        projected_identity_grant = deepcopy(raw_identity_grant) if can_expose_identity_pii else None
 
         projected_events.append(
             {
@@ -782,7 +937,7 @@ def project_workbench_timeline(
                 "delivery_summary": delivery_summary,
                 "audio": audio,
                 "evidence_links": visible_links,
-                "identity_grant": deepcopy(event.get("identity_grant")),
+                "identity_grant": projected_identity_grant,
                 "consent": deepcopy(event.get("consent")),
                 "approval": deepcopy(event.get("approval")),
                 "owner_revision": event.get("owner_revision"),
@@ -803,12 +958,15 @@ def project_workbench_timeline(
     for session_id in sorted(sessions_by_id):
         session = sessions_by_id[session_id]
         session_case = session.get("case")
-        if (
-            viewer.allowed_case_ids is not None
-            and session_case is not None
-            and session_case["id"] not in viewer.allowed_case_ids
-        ):
-            continue
+        if viewer.allowed_case_ids is not None:
+            if session_case is not None and session_case["id"] not in viewer.allowed_case_ids:
+                has_omitted_items = True
+                continue
+            if session_case is None:
+                ev_cases = session_event_cases.get(session_id, set())
+                if ev_cases and None not in ev_cases and not (ev_cases & viewer.allowed_case_ids):
+                    has_omitted_items = True
+                    continue
         conversation = conversations_by_id[session["conversation"]["id"]]
         raw_status = session["status"]
         conn_ev = connection_by_session.get(session_id)
@@ -841,8 +999,14 @@ def project_workbench_timeline(
             "connected_at": conn_ev["connected_at"] if connected_confirmed else None,
         }
         if conversation["channel_type"] == "VOICE":
-            session_projection["audio"] = _evaluate_audio_access(
-                recording_by_key.get((session_id, None)), viewer, now_dt,
+            session_projection["audio"] = _resolve_audio_access(
+                session_id=session_id,
+                event_id=None,
+                recording_by_key=recording_by_key,
+                recordings_by_session=recordings_by_session,
+                recordings_by_audio_id=recordings_by_audio_id,
+                viewer=viewer,
+                now_dt=now_dt,
             )
         projected_sessions.append(session_projection)
 
