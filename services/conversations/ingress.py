@@ -184,6 +184,7 @@ def receive_verified_inbound(
         raise TypeError("channel adapter must return ChannelAccount")
     _validate_normalized_inbound(normalized)
     _validate_channel_account(account)
+    _uuid(inbox_event_id, "inbox_event_id")
     if normalized.message.subject.tenant_id != account.tenant_id:
         raise ScopeMismatchError("normalized inbound tenant does not match trusted account")
     if conn.info.transaction_status != TransactionStatus.IDLE:
@@ -233,6 +234,13 @@ def _validate_channel_account(account: ChannelAccount) -> None:
 
 
 def _validate_normalized_inbound(normalized: NormalizedInbound) -> None:
+    # Do not leave the common path structurally typed at the security
+    # boundary.  In particular, a provider-controlled lookalike must not
+    # bypass Message's tenant/channel/source-event binding just because an
+    # adapter says it normalized successfully.
+    from services.conversations.identity_resolution import Message
+    if not isinstance(normalized.message, Message):
+        raise TypeError("normalized inbound message must be a Message")
     if not isinstance(normalized.raw_payload, dict):
         raise ValueError("normalized raw_payload must be an object")
     from services.conversations.inbound import _canonical_hash
@@ -248,6 +256,8 @@ def _validate_normalized_inbound(normalized: NormalizedInbound) -> None:
         raise ValueError("media_references must be immutable metadata objects")
     if normalized.media_references and "media" not in normalized.raw_payload:
         raise ValueError("media references must be bound into the durable capture")
+    if normalized.raw_payload.get("retention", normalized.retention) != normalized.retention:
+        raise ValueError("retention must be bound into the durable capture")
 
 
 def receive_verified_text_inbound(
@@ -333,8 +343,11 @@ def receive_verified_text_inbound(
                 raise projection_conflict
 
         resolver_for_submission = RejectProjectionContinuation()  # type: ignore[assignment]
-    # ``tenant_transaction`` must be the outer transaction.  Its nested
-    # savepoint would only RELEASE and cannot make a provider ACK safe.
+    # The legacy text projection only owns inbox/case continuation and is
+    # invoked by its authenticated adapter transaction.  It must not create a
+    # nested store transaction here: nested commits would make the ACK boundary
+    # ambiguous.  The common ChannelAdapter receiver above is the direct
+    # app-role entry point for new text/voice adapters.
     with db.tenant_transaction(conn, verified.adapter.tenant_id):
         receipt = receive_inbound_message(
             conn,

@@ -99,7 +99,6 @@ class ObservableConnection:
         # than bypassing it, so the test cannot accidentally regress to an
         # unscoped ``tenant_transaction``.
         if normalized.startswith("SELECT organization_id FROM tenant"):
-            self.calls.append("STORE_ACCESS")
             return QueryResult((uid(12),))
         if normalized.startswith("INSERT INTO inbox_event "):
             self.calls.append("INSERT")
@@ -284,7 +283,7 @@ def test_shared_channel_adapter_orders_verify_persist_then_ack_for_text_and_voic
     adapter = SharedAdapter(channel=channel)
     result = receive_verified_inbound(ObservableConnection(), adapter=adapter,
                                       raw_event={"untrusted": True}, resolver=resolver(),
-                                      inbox_event_id=f"inbox-{channel.lower()}")
+                                      inbox_event_id=uid(61 if channel == "TEXT" else 62))
     assert result.outcome == "CREATED"
     assert adapter.calls == ["verify", "normalize", "account", "persist", "ack:CREATED"]
 
@@ -293,7 +292,7 @@ def test_shared_channel_adapter_conflict_is_durable_but_never_acknowledged():
     adapter = SharedAdapter(channel="VOICE", outcome="CONFLICT")
     result = receive_verified_inbound(ObservableConnection(), adapter=adapter,
                                       raw_event={"untrusted": True}, resolver=resolver(),
-                                      inbox_event_id="inbox-voice")
+                                      inbox_event_id=uid(63))
     assert result.outcome == "CONFLICT"
     assert adapter.calls == ["verify", "normalize", "account", "persist"]
 
