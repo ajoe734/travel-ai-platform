@@ -41,10 +41,11 @@ ANNOTATION_SOURCE_KINDS = frozenset({"synthetic", "human_labeled"})
 OBSERVATION_SOURCE_KINDS = frozenset({"synthetic", "recorded_ragflow"})
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SYNTHETIC_NS = "https://example.invalid/ragflow-holdout/"
-# The nDCG gain is calculated as ``2**relevance - 1`` and is subsequently
-# converted to float for the DCG/IDCG division.  2**1023 remains finite on
-# IEEE-754 binary64; 2**1024 does not.  Validate at import time rather than
-# allowing a data-dependent DCG or IDCG calculation to crash the CLI.
+# The nDCG gain is calculated as ``2**relevance - 1``. Scores use a per-query
+# common scale before DCG/IDCG terms are added: even though ``2**1023`` is
+# finite on IEEE-754 binary64, several such gains need not be. 1024 itself
+# cannot be represented as a finite unscaled gain, so reject it at import time
+# rather than allowing a data-dependent calculation to crash the CLI.
 MAX_SAFE_RELEVANCE = 1023
 
 RESOURCE_REQUIRED_FIELDS = ("cpu_cores_peak", "ram_gib_peak", "disk_gib_used")
@@ -78,6 +79,19 @@ SUPPORTED_THRESHOLD_KEYS = frozenset(
 
 class HoldoutValidationError(ValueError):
     """Raised when holdout input payloads fail strict schema/semantic checks."""
+
+
+def _normalized_ndcg_gain(relevance: int, maximum_relevance: int) -> float:
+    """Return ``(2**relevance - 1) / 2**maximum_relevance`` safely.
+
+    The same positive scale is used for every actual and ideal gain in one
+    query, so it cancels in nDCG without changing relevance ordering or grade
+    ratios. Keeping each term in ``(0, 1]`` prevents a finite individual gain
+    from overflowing when DCG or IDCG contains multiple high-grade items.
+    """
+    return math.ldexp(1.0, relevance - maximum_relevance) - math.ldexp(
+        1.0, -maximum_relevance
+    )
 
 
 def uid(label: str) -> str:
@@ -1098,19 +1112,22 @@ def evaluate_holdout(
 
             total_relevant = len(rel_map)
             sorted_ideal = sorted(rel_map.values(), reverse=True)
+            maximum_relevance = sorted_ideal[0]
             for k in norm_ks:
                 hits_at_k = [(rank, relevance) for rank, relevance in effective_hits if rank <= k]
                 unique_rel_in_k = sum(1 for _, relevance in hits_at_k if relevance > 0)
                 recall_sums[k] += unique_rel_in_k / total_relevant
                 precision_sums[k] += unique_rel_in_k / k
                 dcg = sum(
-                    ((2 ** relevance) - 1) / math.log2(rank + 1)
+                    _normalized_ndcg_gain(relevance, maximum_relevance)
+                    / math.log2(rank + 1)
                     for rank, relevance in hits_at_k
                     if relevance > 0
                 )
                 ideal_at_k = sorted_ideal[:k]
                 idcg = sum(
-                    ((2 ** r) - 1) / math.log2(rank + 1)
+                    _normalized_ndcg_gain(r, maximum_relevance)
+                    / math.log2(rank + 1)
                     for rank, r in enumerate(ideal_at_k, start=1)
                 )
                 ndcg_sums[k] += (dcg / idcg) if idcg > 0.0 else 0.0

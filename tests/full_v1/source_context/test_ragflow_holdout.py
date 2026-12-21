@@ -811,6 +811,63 @@ class TestRagflowHoldout(unittest.TestCase):
             self.assertEqual(error["gate"]["status"], "invalid")
             self.assertIn("at most 1023", error["errors"][0])
 
+    def test_cli_scores_multiple_maximum_relevance_gains_without_overflow(self) -> None:
+        """A shared nDCG scale must cover both DCG and IDCG high-gain sums."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            annotations, observations = rh.build_synthetic_holdout()
+            evidence = annotations["cases"][0]["relevant_evidence"]
+            third = copy.deepcopy(evidence[0])
+            third["ref"]["fragment_ref"] = "third"
+            third["required_for_answer"] = False
+            evidence.append(third)
+            for item in evidence:
+                item["relevance"] = rh.MAX_SAFE_RELEVANCE
+
+            ann_path = out_dir / "annotations.json"
+            obs_path = out_dir / "observations.json"
+            thresholds_path = out_dir / "thresholds.json"
+            ann_path.write_text(json.dumps(annotations), encoding="utf-8")
+            thresholds_path.write_text(
+                json.dumps({"min_ndcg_at_k": {"3": 0.9}}), encoding="utf-8"
+            )
+
+            def evaluate(hit_count: int) -> dict:
+                observations["observations"][0]["retrieval"]["hits"] = [
+                    {"rank": rank, "ref": item["ref"]}
+                    for rank, item in enumerate(evidence[:hit_count], start=1)
+                ]
+                obs_path.write_text(json.dumps(observations), encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        sys.executable, str(CLI_SCRIPT), "evaluate",
+                        "--annotations", str(ann_path), "--observations", str(obs_path),
+                        "--ks", "3", "--thresholds", str(thresholds_path),
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                self.assertNotIn("NaN", proc.stdout)
+                self.assertNotIn("Infinity", proc.stdout)
+                report = json.loads(proc.stdout)
+                self.assertEqual(report["gate"]["status"], "pass")
+                return report
+
+            full = evaluate(3)
+            self.assertAlmostEqual(
+                full["retrieval_metrics"]["ndcg_at_k"]["3"]["value"], 1.0, places=12
+            )
+
+            one = evaluate(1)
+            expected_one = (
+                7.0 + 1.0 / (1.0 + 1.0 / math.log2(3) + 0.5)
+            ) / 8.0
+            self.assertAlmostEqual(
+                one["retrieval_metrics"]["ndcg_at_k"]["3"]["value"],
+                expected_one,
+                places=12,
+            )
+
     def test_cli_evaluate_telemetry_availability_and_missing_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
