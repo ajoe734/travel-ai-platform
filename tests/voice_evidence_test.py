@@ -46,6 +46,16 @@ def bundle(directory, simulated=False):
                 dict(**links, channel="phone", channel_session_id="voice", event_id="e2",
                      owner_epoch=2, media_source="fixture" if simulated else "pstn"),
             ]
+        if key == "UCV-AT-002":
+            line, phone = data["events"]
+            phone.update(event_id="quoted", owner_epoch=1)
+            line.update(event_id="queried", owner_epoch=2)
+            phone["phone_quote"] = dict(
+                proposal_id="proposal-a", proposal_revision=1, expires_at="2026-12-22T00:00:00Z",
+                total_amount_minor_units="248000", total_currency="TWD",
+                total_currency_scale_ref="twd-connector-v1", source_id="source-a",
+                source_revision="rev-2", source_hash="d" * 64, citation="citation-a")
+            line["line_query"] = dict(phone["phone_quote"], quote_event_id=phone["event_id"])
         write(directory / f"{key}.json", data)
     write(directory / "rows.json", rows)
     return directory / "rows.json"

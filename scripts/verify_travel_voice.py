@@ -9,6 +9,11 @@ supplier_test / production 搭配 real_provider，simulation 搭配 fixture。
 欄位採白名單，不接受未定義的來源聲明。收據另填 refs（各鍵為去識別的非空證據識別碼，見 REQUIRED_REFS）。
 UCV 收據另填 thread_id、case_id、operation_ref 及 events，事件欄位見
 EVENT_FIELDS。原操作查回沿用相同 operation_ref。語音事件另填 media_source。
+UCV-AT-002 各指定一個 phone 事件的 phone_quote 和 line 事件的 line_query。
+line_query.quote_event_id 指向該電話 event_id，events 陣列可亂序。兩者均填
+QUOTE_FIELDS，沿用所在事件的租戶及案件。proposal_id、source_id、citation
+只存去識別代碼。proposal_revision 為正整數，expires_at 為含時區的 RFC3339，
+金額為最小單位十進位整數字串，幣別為三碼大寫，精度與來源版本均須保留。
 範例見 tests/voice_evidence_test.py。不要放個資、音訊或憑證。
 
 0 僅表示實測申報結構齊備，1 缺件或模擬，2 輸入無法解析。只讀取本機檔案。
@@ -17,6 +22,7 @@ EVENT_FIELDS。原操作查回沿用相同 operation_ref。語音事件另填 me
 import argparse
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 
 if __package__:
@@ -50,6 +56,83 @@ ROW_FIELDS = {*shared.MANIFEST_FIELDS, *BINDING}
 RECEIPT_FIELDS = {*BINDING, "log", "refs", "raw_sha256"}
 
 
+# thread-scope.schema.json 的 Proposal 與 Citation.mapping 跨渠道共同比對欄位，
+# 搭配 quote_snapshot 的 total_*。不收原文或渠道專屬的 dataset 設定。
+QUOTE_FIELDS = ("proposal_id", "proposal_revision", "total_amount_minor_units",
+                "total_currency", "total_currency_scale_ref", "expires_at",
+                "source_id", "source_revision", "source_hash", "citation")
+QUOTE_ROLES = {"phone": "phone_quote", "line": "line_query"}
+
+
+def expiry(value):
+    # 分開比較小數秒，避免 fromisoformat 截斷微秒後的差異。
+    match = re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2})"
+        r"(?:\.([0-9]+))?([Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value)
+    if not match:
+        return None
+    seconds, fraction, zone = match.groups()
+    try:
+        instant = datetime.fromisoformat(seconds + ("+00:00" if zone.upper() == "Z" else zone))
+    except ValueError:
+        return None
+    return instant, (fraction or "").rstrip("0")
+
+
+def check_quotes(events):
+    issues = []
+    snapshots = {}
+    for role in QUOTE_ROLES.values():
+        event = events.get(role)
+        if event is None:
+            issues.append("missing_" + role)
+            continue
+        quote = event[role]
+        if not isinstance(quote, dict):
+            issues.append("invalid_" + role)
+            continue
+        allowed = set(QUOTE_FIELDS)
+        if role == "line_query":
+            allowed.add("quote_event_id")
+            link = quote.get("quote_event_id")
+            if not shared.present(link) or link != events.get("phone_quote", {}).get("event_id"):
+                issues.append("line_query.invalid_quote_event_id")
+        if quote.keys() - allowed:
+            issues.append(role + ".unexpected_field")
+        snapshot = snapshots[role] = {}
+        for field in QUOTE_FIELDS:
+            if field not in quote:
+                issues.append(role + ".missing_" + field)
+                continue
+            value = quote[field]
+            if field == "proposal_revision":
+                valid = type(value) is int and value > 0
+            elif not shared.present(value):
+                valid = False
+            elif field == "expires_at":
+                value = expiry(value)
+                valid = value is not None
+            elif field == "total_amount_minor_units":
+                valid = re.fullmatch(r"0|[1-9][0-9]*", value)
+            elif field == "total_currency":
+                valid = re.fullmatch(r"[A-Z]{3}", value)
+            elif field == "total_currency_scale_ref":
+                valid = len(value) <= 100
+            elif field == "source_hash":
+                valid = re.fullmatch(r"[0-9a-f]{64}", value)
+            else:
+                valid = True
+            if valid:
+                snapshot[field] = value
+            else:
+                issues.append(role + ".invalid_" + field)
+    if not issues:
+        for field in QUOTE_FIELDS:
+            if snapshots["phone_quote"][field] != snapshots["line_query"][field]:
+                issues.append("quote." + field + "_mismatch")
+    return issues
+
+
 def check_events(key, receipt, simulated):
     issues = []
     for field in LINKS:
@@ -58,6 +141,7 @@ def check_events(key, receipt, simulated):
     events = receipt.get("events")
     if not isinstance(events, list) or not events:
         return issues + ["missing_events"]
+    quote_events = {}
     channels = set()
     sessions = {}
     event_ids = set()
@@ -79,6 +163,13 @@ def check_events(key, receipt, simulated):
         allowed_fields = set(EVENT_FIELDS)
         if channel in MEDIA:
             allowed_fields.add("media_source")
+        if key == "UCV-AT-002" and channel in QUOTE_ROLES:
+            role = QUOTE_ROLES[channel]
+            allowed_fields.add(role)
+            if role in event:
+                if role in quote_events:
+                    issues.append("duplicate_" + role)
+                quote_events[role] = event
         if event.keys() - allowed_fields:
             issues.append(prefix + "unexpected_field")
         channels.add(channel)
@@ -95,7 +186,9 @@ def check_events(key, receipt, simulated):
         else:
             event_ids.add(event_id)
 
-    if key in ("UCV-AT-001", "UCV-AT-002", "UCV-AT-003"):
+    if key == "UCV-AT-002":
+        issues.extend(check_quotes(quote_events))
+    elif key in ("UCV-AT-001", "UCV-AT-003"):
         if not {"line", "phone"} <= channels:
             issues.append("missing_line_phone")
     elif key in ("UCV-AT-005", "UCV-AT-006", "UCV-AT-010"):
