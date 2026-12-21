@@ -12,6 +12,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from jsonschema import ValidationError
+
 from specs.full_v1.shared.thread_scope import _check_identity, _time, _validate
 
 
@@ -53,7 +55,7 @@ def authorize_current_link(
         _validate("Binding", binding, tenant_id)
         _validate("ChannelIdentityLink", current.link, tenant_id)
         _check_identity(current.link, binding, _time(current.now))
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, ValidationError):
         raise IdentityLinkDenied("identity link is not currently authorized") from None
     return current
 
