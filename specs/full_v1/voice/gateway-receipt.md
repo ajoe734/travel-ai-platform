@@ -28,3 +28,10 @@
 
 合成 gateway adapter 可驗證 boundary scope 與不派送；PostgreSQL 測試必須使用 0015
 的正式 repository/schema。真實電話或供應商收據尚未接通，不能以合成結果宣稱完成。
+
+## 本候選驗證紀錄
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令與證據 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 斷線／alias 重查不得因新時間戳或新增只讀證據新增事件 | `gateway_receipt.py::_event_id`、`project_gateway_receipt`；`test_gateway_receipt.py::test_disconnect_reconciliation_reads_original_receipt_once_in_timeline` | 原寫法每次建立新的 `occurred_at`，`append_event` 的完整 envelope 比對不會命中重播，可能在同一 immutable event id 產生唯一鍵衝突；修正版在 append 前依 canonical `operation_ref` 查同一已投影事件，回傳 `DUPLICATE` 並維持一筆 timeline。 | `python3 -m compileall -q services/voice/gateway_receipt.py services/voice/service.py tests/full_v1/voice/test_gateway_receipt.py tests/db/full_v1_voice/test_gateway_receipt.py` exit 0；`python3 scripts/validate_repository.py` exit 0。 | 此 VM 的 `/usr/bin/python3` 未安裝 `pytest`、`psycopg`；正式 PG case 須由有 0015 schema 的 CI/hosted workflow 執行。 |
+| Gateway receipt 不得投影到不同的 execution operation | `gateway_receipt.py::project_gateway_receipt` 比對 `task["operation"]` 與 `receipt["tool_name"]`；同名 DB case 的變異收據斷言 | 原寫法只比對 business key，錯誤 tool 可能被以 task 的 operation 寫入；修正版在任何 `append_event` 前拒絕 `gateway receipt operation binding`。 | 同上；專項 pytest 命令因缺套件未執行：`python3 -m pytest -q tests/full_v1/voice/test_gateway_receipt.py tests/db/full_v1_voice/test_gateway_receipt.py --tb=short -rs`。 | 合成 adapter 僅驗證 read-side scope；未連真實電話或供應商，不能宣稱真實供應商驗收。 |
