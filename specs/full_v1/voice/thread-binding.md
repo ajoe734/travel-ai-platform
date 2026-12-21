@@ -49,6 +49,7 @@ Thread、Conversation、帳號、Case、外部渠道參照或 transport 不一�
 | register 失敗回滾 | `create_thread_bound_session` 外層交易與 `register_session` savepoint | 舊基線無綁定入口；新案例以不存在的來源帳號觸發 0015 FK，斷言三表皆為零 | `test_register_failure_rolls_back_voice_and_thread_rows` | 同上 |
 | F3：斷線重播不可跳過 proof 或新增業務資料 | `VoiceService.disconnect_session`、`issue_resume_challenge`、`resume_session`；`thread_case`、`case_record`、`order_record` | 舊候選僅呼叫 create 且讀回仍為 DISCONNECTED，未驗 proof/ACTIVE/業務列；修正版先確認重播仍 DISCONNECTED，空 proof 與錯誤 resume proof 都拒絕，再用合法 challenge/resume 回 ACTIVE；驗原 `thread_case`、Case 與 Order 計數皆不增 | `test_disconnect_reconnect_returns_same_binding_without_case_or_transaction`（待 hosted PG） | 同上；不送 SIP/PBX 或交易 |
 | F4：跨帳號／Thread 的同 provider ref 並發與循序結果不一致 | 舊候選 `0f84a149` 僅於 `thread_binding.py::bind_voice_session` 取得 Thread lock；0015:45 的唯一鍵含 account、0006:20 的唯一鍵含 transport，故不同帳號、Thread、Case、Conversation 且 WEBRTC／SIP_TEST 可同時越過查核。修正版在既有 Thread lock 後取得 tenant/provider transaction advisory lock，`_existing_session` 對多列明確拒絕 | 舊候選的受控交錯可讓 A 未提交時 B 看不到 A，兩組均提交；修正版讓 B 在 advisory lock 等待，A 提交後 B 讀到不一致 binding 並回滾。A 的同 binding 重播回原 session，B Thread 無 channel session。以正式 `VoiceService.create_session` + `conversation_repository.register_session` 建立的歷史兩組歧義資料亦遭拒絕、不新增列 | `test_cross_account_provider_ref_race_commits_one_binding_and_replays_winner`、`test_ambiguous_existing_provider_ref_is_rejected_without_new_rows`；`python3 -m pytest -q tests/db/full_v1_voice/test_thread_binding.py`（待 hosted PG） | 本機缺 pytest/psycopg 與 PostgreSQL；F4 動態驗收待同 SHA hosted PG |
+| F5：F4 受控交錯的鎖觀察者錯判 | 候選 `34014560` 的 `wait_for_advisory_lock` 由觀察連線 C 將自己的 `pg_backend_pid()` 與 B 的 `pg_blocking_pids` 比對；實際持鎖者是 winner A，故即使 B 正確等待仍會逾時。修正版在 A 建立 binding、釋放測試事件前以 thread-safe queue 傳出 A 的 `connection.info.backend_pid`；C 明確驗 B 有未授與 advisory lock 且 A 在 `pg_blocking_pids(B)` | 舊測試在正確鎖行為下仍於五秒後得到 `None`；修正版只在 A 確實阻擋 B 時取得 `("advisory",)`，然後才釋放 A，保留 B 拒絕、無殘列、A 重播及歷史歧義回歸 | `test_cross_account_provider_ref_race_commits_one_binding_and_replays_winner`；`python3 -m pytest -q tests/db/full_v1_voice/test_thread_binding.py`（待 hosted PG） | 本機缺 pytest/psycopg 與 PostgreSQL；本輪須以新 SHA hosted PG 結果確認 |
 | repository 靜態檢查 | 全部本卡檔案 | 不適用（新實作） | `python3 scripts/validate_repository.py`，2026-12-21、候選前工作樹，exit 0；`python3 -m py_compile services/voice/service.py services/voice/thread_binding.py tests/db/full_v1_voice/test_thread_binding.py` exit 0 | 非 PG 行為驗收 |
 
 本機曾執行 `python3 -m pytest -q tests/db/full_v1_voice/test_thread_binding.py`，exit 1，原因為
@@ -57,5 +58,5 @@ reviewer 讀取結果。建議命令為 `python3 -m pytest -q tests/db/full_v1_v
 
 2026-12-21 F4 修正版 anchor 為 `c95cbfdbc6328c381e590aa0d512b6cdb6b09616`；PR #310 已觸發同 SHA
 Repository validation runs `50720818134`、`50720824532`（均含 `db-repository-tests` 與
-`db-migration-lifecycle`），建立時仍 queued，未宣告 PG 通過。後續 closeout 候選會重新記錄其 exact SHA
-及 hosted 結果。
+`db-migration-lifecycle`），建立時仍 queued，未宣告 PG 通過。F5 修正版會以新 closeout SHA 重跑同一
+PG 路徑；在 hosted 結果產生前，不將鎖觀察測試或語音／Thread PG suite 宣告為通過。

@@ -1,5 +1,6 @@
 """Voice gateway 的 canonical Thread/Case 原子綁定（正式 PostgreSQL）。"""
 from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
 from threading import Event
 from time import monotonic, sleep
 from uuid import uuid4
@@ -60,14 +61,14 @@ def case_and_order_count(conn):
     return conn.execute("SELECT (SELECT count(*) FROM case_record), (SELECT count(*) FROM order_record)").fetchone()
 
 
-def wait_for_advisory_lock(conn, other_pid, future, *, timeout=5):
+def wait_for_advisory_lock(conn, waiting_pid, blocking_pid, future, *, timeout=5):
     deadline = monotonic() + timeout
     while monotonic() < deadline and not future.done():
         waiting = conn.execute(
             """SELECT locktype FROM pg_locks
                 WHERE pid=%s AND locktype='advisory' AND NOT granted
-                  AND pg_backend_pid() = ANY(pg_blocking_pids(pid))""",
-            (other_pid,),
+                  AND %s = ANY(pg_blocking_pids(pid))""",
+            (waiting_pid, blocking_pid),
         ).fetchone()
         if waiting:
             return waiting
@@ -261,11 +262,13 @@ def test_cross_account_provider_ref_race_commits_one_binding_and_replays_winner(
 
     winner_created = Event()
     allow_winner_commit = Event()
+    winner_backend_pids = Queue(maxsize=1)
 
     def create_winner():
         with db.connect(app_database_url) as connection:
             with full_v1.store_transaction(connection, tenant_id=north["store"], actor_id=actor_a):
                 session = create(connection, winner)
+                winner_backend_pids.put(connection.info.backend_pid)
                 winner_created.set()
                 if not allow_winner_commit.wait(timeout=10):
                     raise TimeoutError("test did not release winner transaction")
@@ -279,8 +282,11 @@ def test_cross_account_provider_ref_race_commits_one_binding_and_replays_winner(
     with db.connect(app_database_url) as loser_connection, ThreadPoolExecutor(max_workers=2) as pool:
         winner_future = pool.submit(create_winner)
         assert winner_created.wait(timeout=10), "winner did not create its binding"
+        winner_backend_pid = winner_backend_pids.get(timeout=1)
         loser_future = pool.submit(create_loser, loser_connection)
-        waiting = wait_for_advisory_lock(conn, loser_connection.info.backend_pid, loser_future)
+        waiting = wait_for_advisory_lock(
+            conn, loser_connection.info.backend_pid, winner_backend_pid, loser_future,
+        )
         allow_winner_commit.set()
         winner_session = winner_future.result(timeout=12)
         with pytest.raises(ValueError, match="does not match existing"):
