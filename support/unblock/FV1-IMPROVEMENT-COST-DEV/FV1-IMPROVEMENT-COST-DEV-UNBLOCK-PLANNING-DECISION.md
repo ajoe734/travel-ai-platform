@@ -34,7 +34,7 @@
 | --- | --- | --- |
 | 成本範圍與阻塞分流 | #295 的七檔差異限於改善指標。push 三項通過，PR 的兩項 DB 通過，validate 失敗 | [push](https://github.com/ajoe734/travel-ai-platform/actions/runs/50726930851)、[PR validate](https://github.com/ajoe734/travel-ai-platform/actions/runs/50726937871/job/156531815849)、[PR DB](https://github.com/ajoe734/travel-ai-platform/actions/runs/50726937871/job/156531815491)。父卡 CI 仍紅 |
 | 定位與修復邊界 | Python 3.12.3，以下依序為 56 通過 exit 0、1 failure + 23 errors exit 1、同樣 24 項失敗 exit 1。最後只換舊帳本，56 通過 exit 0 | 代表案例為 test_dual_catalog_isolation.py:421。隔離比對只定位回歸，未交付產品修正 |
-| 文件、交接與下一步 | 本檔記錄決策，父卡用 ai-status.sh note 保留阻塞及候選。版本、PR 與檢查結果以本卡 handoff 為準 | 文件改動無產品新舊版可比較。本機未跑 PG、瀏覽器、實際供應商或部署 |
+| 文件、交接與下一步 | 本檔記錄決策，本 worker 對父卡執行 ai-status.sh note 被拒（Dispatched worker cannot mutate a different task）。請 Supervisor 將上述下一步寫入父卡，保留 blocked 與候選，並在 helper 結案時核對父卡狀態。版本、PR 與檢查結果以本卡 handoff 為準 | 文件改動無產品新舊版可比較。本機未跑 PG、瀏覽器、實際供應商或部署 |
 
 在含下列 Git 物件的工作樹執行。各版使用獨立暫存目錄，最後一步只修改匯出副本。
 
