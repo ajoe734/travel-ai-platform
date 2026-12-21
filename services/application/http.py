@@ -284,7 +284,8 @@ class Application:
                             self._body(environ) if method == "POST" else {},
                             environ.get("HTTP_IDEMPOTENCY_KEY"))
         if method == "GET" and parts == ("v1", "context"):
-            return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind, "capabilities": sorted(context.capabilities)}
+            return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind,
+                         "capabilities": sorted(context.capabilities), "actor_id": context.actor["actor_id"]}
         if (method == "POST" and len(parts) == 4 and parts[:2] == ("v1", "refunds")
                 and parts[3] in ("challenge", "confirm") and self._journey):
             self._require(context, "traveler:refund:confirm", subject="TRAVELER")

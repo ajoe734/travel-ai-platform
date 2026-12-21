@@ -24,7 +24,19 @@ _COMMANDS = {
     "reply": {"expected_epoch", "causation_id", "text"},
     "transfer": {"session_id"}, "turn": {"session_id"},
     "inbound": {"provider", "payload", "signature"},
+    # 唯讀核對：呼叫端回報自己原本送出那次 claim／release 用的原始鍵與條件，由伺服器依
+    # services.conversations.lease_operation_evidence.read_lease_operation_evidence 逐筆
+    # 核對持久化歷史是否確實是「本次連線 session 已授權的 actor」完成，不接受以「目前狀態
+    # 看起來像誰」反推成功。本身不是 claim／release，不會寫入或觸發任何操作。
+    "lease-evidence": {"event_id", "kind", "attempt", "expected_epoch"},
+    # 唯讀核對：呼叫端回報自己發起那次 transfer 拿到的 attempt_id（"transfer" 動作回應新增的
+    # 本地值，不是同一個回應裡 provider 端的 transfer_id——兩者是不同的識別空間，見 workbench()
+    # 的 transfer 分支），由伺服器依 services.conversations.transfer_evidence.
+    # read_transfer_attempt_evidence 逐筆核對該次轉接嘗試本身的狀態與接通證據，不把「session
+    # 目前是否接通」（可能是轉接前既有的接通）當成這次轉接嘗試的結果。
+    "transfer-evidence": {"case_id", "session_id", "attempt_id"},
 }
+_LEASE_EVIDENCE_KINDS = ("CLAIM", "RETURN")
 
 
 def unavailable():
@@ -43,20 +55,30 @@ def dispatch(runtime, context, method, thread, action, body, key):
         fields = _COMMANDS[action]
         if action == "inbound" and "timestamp" in body:
             fields = fields | {"timestamp"}
+        non_string_fields = {"expected_epoch"} | ({"attempt"} if action == "lease-evidence" else set())
         if set(body) != fields or any(
-                type(v) is not str or not v.strip() for k, v in body.items() if k != "expected_epoch"):
+                type(v) is not str or not v.strip() for k, v in body.items() if k not in non_string_fields):
             raise InvalidApplicationRequest("對話命令欄位不符")
         if "expected_epoch" in body and (type(body["expected_epoch"]) is not int or body["expected_epoch"] < 1):
             raise InvalidApplicationRequest("租約版本無效")
+        if action == "lease-evidence":
+            attempt = body.get("attempt")
+            if (body.get("kind") not in _LEASE_EVIDENCE_KINDS or not isinstance(attempt, dict)
+                    or set(attempt) != {"tenant_id", "id"} or attempt.get("tenant_id") != context.tenant_id):
+                raise InvalidApplicationRequest("lease-evidence 欄位不符")
         if action in {"claim", "release", "reply"} and not key:
             raise InvalidApplicationRequest("缺少 Idempotency-Key")
     try:
-        for value in [thread] + [body[k] for k in ("session_id", "causation_id") if k in body]:
+        uuid_values = [thread] + [
+            body[k] for k in ("session_id", "causation_id", "case_id", "attempt_id", "event_id") if k in body]
+        if action == "lease-evidence":
+            uuid_values.append(body["attempt"]["id"])
+        for value in uuid_values:
             if str(UUID(value)) != value:
                 raise ValueError
         if action in {"claim", "release", "reply"} and str(UUID(key)) != key:
             raise ValueError
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise InvalidApplicationRequest("需要標準 UUID") from exc
     try:
         if action == "inbound":
@@ -159,6 +181,21 @@ class ThreadRuntime:
                 return dict(state=result["state"], owner_epoch=result["owner_epoch"])
             if action == "reply":
                 return self.reply(conn, context, history, lease, body, key)
+            if action == "lease-evidence":
+                from services.conversations.lease_operation_evidence import read_lease_operation_evidence
+                evidence = read_lease_operation_evidence(conn, tenant_id=context.tenant_id, thread_id=thread,
+                    event_id=body["event_id"], kind=body["kind"], attempt=body["attempt"],
+                    expected_epoch=body["expected_epoch"])
+                return dict(verified=evidence.verified, state=evidence.state, resulting_epoch=evidence.resulting_epoch)
+            if action == "transfer-evidence":
+                from services.conversations.transfer_evidence import read_transfer_attempt_evidence
+                attempt = read_transfer_attempt_evidence(conn, tenant_id=context.tenant_id, thread_id=thread,
+                    case_id=body["case_id"], session_id=body["session_id"], transfer_id=body["attempt_id"])
+                if attempt is None:
+                    return dict(status=None, connected=False, connected_at=None)
+                connected = attempt.connection is not None and attempt.connection.verified
+                return dict(status=attempt.status, connected=connected,
+                    connected_at=attempt.connection.connected_at if connected else None)
             if action != "transfer" or self.voice is None:
                 unavailable()
             session = next((s for s in history["sessions"] if s["session"]["id"] == body["session_id"]), None)
@@ -178,7 +215,18 @@ class ThreadRuntime:
         if self.environment == "PRODUCTION" and resolved.tier is not VerificationTier.REAL_MEDIA_CARRIER:
             unavailable()
         transfer = gateway.request_transfer(context.tenant_id, session["provider_session_ref"], destination)
-        return dict(state="REQUESTED", transfer_id=transfer.transfer_id) if transfer else dict(state="FAILED")
+        if not transfer:
+            return dict(state="FAILED")
+        # transfer.transfer_id 是 provider 端（遠端）編號；services.conversations.transfer_evidence.
+        # read_transfer_attempt_evidence 核對的是 voice_transfer 的本地主鍵（gateway_store.py 的
+        # local／GatewayStore.transfer_id() 映射），兩者不是同一個值，不能直接拿 transfer_id 去查
+        # 核。额外回傳 attempt_id（本地值）供 transfer-evidence 動作查核這一次嘗試本身，不取代既有
+        # transfer_id（既有呼叫端與測試已依它是遠端編號運作，例如 gateway.transfer_result()）。
+        with self.connect() as evidence_conn, full_v1.store_transaction(
+            evidence_conn, tenant_id=context.tenant_id, actor_id=context.actor["actor_id"]
+        ):
+            attempt_id = gateway.store.transfer_id(evidence_conn, resolved, transfer.transfer_id)
+        return dict(state="REQUESTED", transfer_id=transfer.transfer_id, attempt_id=attempt_id)
 
     def project(self, conn, context, history, lease, action):
         caps = context.capabilities

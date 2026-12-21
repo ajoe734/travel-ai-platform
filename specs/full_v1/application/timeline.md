@@ -827,6 +827,7 @@ return-to-ai 串接）。`getElementById()` 只承認目前這次 `innerHTML` �
 | 2 | human_workflow：有活動 Work 時完整 `claim → work.take-over → 回覆 → release → work.return-to-ai`，新 epoch 的 `AI_ACTIVE`、未接通轉接、舊 AI 事件不顯示為已送；reply 的原因事件須真實存在且合法；畫面上的 claim／release 按鈕真的依序接到 work.take-over／work.return-to-ai，不停在 AI_RESUME_PENDING；逾時進入 `CHECK_ORIGINAL` 之後，查核確定生效仍能自動續辦第二段，不重送 claim／release 本身，不遺失逾時當下填的人工資訊；若續辦本身又逾時，保留人工資訊與查核入口，能查核的範圍（return-to-ai）內查到證據即從查核畫面恢復；一旦透過查核原 Thread 獨立確定續辦結果，明確釋放 `Interaction` 內部殘留的 `#pending`，同一個 Work 之後全新的動作不被永久鎖住 | 沿用既有 `thread`／`work` 兩個 group，夾具修正見本節修訂 2；**可操作畫面**：`thread-workbench.mjs` `handle()` 的 claim／release 分支串接 `ui.open({group:'work',...})`＋`submit('take-over'/'return-to-ai')`、`pendingWorkContinuation`／`continueWork()`／`continuationApplied()`／`maybeContinueWork()`／`returnToAiConfirmed()`、`render()` 的 work 查核中分支；`interaction.mjs` `Interaction.forget()` | 同檔「完整 human_workflow：claim → work.take-over…」「human_workflow 拒絕非法原因…」兩項；`thread_workbench_dom.test.mjs`「有活動 Work 時，claim 按鈕真的會依序完成…」「release 送出後已生效但回應遺失…查核確定生效後續辦 work.return-to-ai…」「claim 送出後已生效但回應遺失…查核確定生效後續辦 work.take-over…」「release 查核確定生效、續辦 work.return-to-ai 本身又逾時卡住時…」四項（Codex 四／五輪獨審重現案例）；「release 的 work.return-to-ai 透過重讀原 Thread 間接確認成功後，同一個 Work 之後的新 claim 真的能再次送出 work.take-over…」一項（Codex 六輪獨審重現案例） |
 | 2 | 錯誤復原：`claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 需連續兩次重整觀察到一致的收據查核結果才解除，不得靠單次觀察猜成功；重送一律沿用原 Idempotency-Key（不是換一把新的），命中伺服器既有鍵去重最壞只得到乾淨的 409；重送記憶須撐過切店失敗、插入別動作、插入同一動作不同內容等中途事件，只在真正身分終止時清空、依 `(resource, action, body)` 分別記憶（每一份實際送出過的內容各自獨立記憶，不是只記最近一次）；一旦確定結果，`reply` 的強證據 `RESOLVED` 淘汰對應鍵（確認後再送同樣內容是全新意圖），`claim`／`release` 的弱證據 `RESOLVED` 刻意不淘汰（`expected_epoch` 生效後只會前進，同一個 `expected_epoch` 之後只可能是字面重送）；`transfer` 無收據則維持卡住 | `interaction.mjs` 的 `threadReconciliation()`／`confirmWeak()`／`#lastAttempt`，`#load()`／`submit()`／`logout()`／`revoke()` 接線 | 同檔「claim 的 POST 已生效…」「claim 延遲提交…」「claim 他人搶接…」「claim 確定未套用…」「claim 連續兩次重整解除卡住之後…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 延遲提交…」「reply 真的沒有生效…」「reply 的 CHECK_ORIGINAL 連續兩次查無事件而解除…（Codex 三輪獨審重現案例）」「transfer 逾時後查明…」十二項；`thread_workbench_dom.test.mjs`「CHECK_ORIGINAL 期間操作面板…」「reply 逾時卡住解除後遇到切店失敗…」「reply 逾時卡住解除後插入另一種動作…」「reply 逾時卡住解除後改送不同內容…」三項（Codex 四輪獨審重現案例）；「reply 逾時卡住兩次空查解除後，先插入另一段不同內容的回覆、再重送最初那段內容…」一項（Codex 五輪獨審重現案例）；「兩次完全成功、沒有逾時的獨立 reply 送出同樣內容，必須各自產生新的事件…」一項（Codex 六輪獨審重現案例）；「release／claim 送出後回應遺失，相同 Case/Work 下別人先接手，兩次重整觀察到的 owner 不同…」兩項（Codex 九輪獨審重現案例）；「release／claim 送出後回應遺失，owner 先改變（A→B）、之後維持穩定在 B…」兩項（Codex 十輪獨審重現案例） |
 | 3 | access_controls：逐字稿可見與錄音可播放分離、owner_epoch 過期狀態原樣呈現、未授權能力不給操作 | `projection()`（既有泛用邏輯，未改）＋本卡 `thread` 讀取分支 | 同檔第 2、3、8 項 |
+| 2 | P0 human_workflow：`write_scopes` 擴大後，`services/application/threads.py` 新增 `lease-evidence`／`transfer-evidence` 兩個唯讀核對動作，分別接線既有的 `read_lease_operation_evidence`（依本次連線 session 已授權的 `app.actor_id`、原 `event_id`／`attempt`／`expected_epoch` 核對 CLAIM／RETURN 是否確實由本人完成）與 `read_transfer_attempt_evidence`（依單一轉接嘗試本身查核，不把 session 目前是否接通冒充成這次轉接的結果）；`/v1/context` 補回呼叫者自己的 `actor_id`。用戶端 `thread-workbench.mjs` 在 `recheck` 期間主動呼叫 `lease-evidence`，`verified:true` 時以其短路既有弱證據兩次觀察、`verified:false` 或端點不可用時完全回退既有流程不受影響；轉接新增「查核轉接結果」按鈕呼叫 `transfer-evidence`（用新增的 `attempt_id` 本地值，不是顯示用的 provider 端 `transfer_id`，兩者是不同識別空間） | `services/application/http.py`（`/v1/context` 加 `actor_id`）；`services/application/threads.py`（`_COMMANDS` 新增 `lease-evidence`／`transfer-evidence`、`dispatch()` 驗證、`workbench()` 兩個新分支、`transfer` 分支新增 `attempt_id` 本地值解析）；`clients/full_v1/application.mjs`（`command()` 無 key 時不送出 `Idempotency-Key: undefined`）；`clients/full_v1/interaction.mjs`／`thread-workbench.mjs`（`pendingLeaseAttempt`、`leaseEvidenceVerified()`、`check-transfer` 分支） | `tests/full_v1_interaction/thread_workbench_dom.test.mjs`「P0 human_workflow：claim 逾時後，伺服器端 lease-evidence 核對 verified:true，單次 recheck 就能解除查核…」「release 逾時後，伺服器端 lease-evidence 核對 verified:false…完全不影響既有弱證據查核流程…」「轉接送出後（REQUESTED），真人點擊查核轉接結果會呼叫 transfer-evidence…」三項；`tests/db/full_v1_application/test_thread_workbench_evidence.py`（PG、本機無 psycopg 未執行，見驗證紀錄）`test_lease_evidence_http_verifies_own_claim_and_return`／`test_lease_evidence_http_rejects_malformed_requests`／`test_lease_evidence_concurrent_reads_serialize_with_a_write`／`test_transfer_evidence_http_uses_attempt_id_not_remote_transfer_id` 四項 |
 | — | 換帳號、撤權、切店失敗、焦點回返（含觸發元件消失的備援，備援標題 `tabindex="-1"`）套用於 `thread` 路由，且真的有可點擊的 DOM 可操作 | 沿用既有 `switchStore`／`revoke`／`open(route,focus)`／`back()`；**可操作畫面**：`thread-workbench.mjs` `mount()` 的 `focusAfterRender()`／`lastFocusTriple`、`renderHome()` 的 `switchError` 顯示 | 同檔「商家切店時…」「claim 送出中被撤權…」「開啟 Thread 帶 focus 三元組…」三項；`thread_workbench_dom.test.mjs`「登入前顯示登入表單…」「鍵盤焦點回返：返回時觸發元件仍存在…」「鍵盤焦點回返：目的頁渲染後才判斷…元件消失時…」「換帳號（切店）…」「切店失敗時保留原店資料並顯示 switchError…」「讀取失敗時顯示錯誤畫面…」六項 |
 
 驗證紀錄（本機、語法／單元層級）：
@@ -1019,3 +1020,101 @@ owner 續接可操作的 UI 範圍，不在缺少伺服器契約的情況下猜�
 >    回歸）；`python3 -B scripts/validate_repository.py` 1259 links、exit 0（合併後重跑，連結數與
 >    十七輪一致，未變動）。merge commit `8ac0170` 已 push 至 `claude/fv1-interaction-timeline`。
 >    僅驗證合成資料與靜態連結完整性，未執行瀏覽器、裝置、PostgreSQL、真實語音 Gateway 或上線驗收。
+
+> 修訂（第十九輪，Supervisor 將 `write_scopes` 擴大至 `services/application/http.py`、
+> `services/application/threads.py`、`services/workbench/service.py`、
+> `services/workbench/repository.py`、`services/execution/engine.py` 及
+> `tests/db/full_v1_application/test_thread_workbench_evidence.py`，解除連續第四輪請求同一件事
+> 的阻塞；本輪前先以 `ai-status.sh progress` 向 Supervisor 回報接收並開始接線）：
+> 1. `services/application/http.py`：`/v1/context` 的回應補上 `context.actor["actor_id"]`，解除
+>    `claim`／`release` 弱證據查核長期缺少「目前這個 owner 是不是真的我」比對基準的已知缺口
+>    （本輪未改動 `AuthenticatedContext` 本身或既有 `_require`／`_dispatch` 的授權判斷）。
+> 2. `services/application/threads.py`：
+>    a. `_COMMANDS` 新增 `"lease-evidence": {"event_id","kind","attempt","expected_epoch"}` 與
+>       `"transfer-evidence": {"case_id","session_id","attempt_id"}`；`dispatch()` 的欄位格式
+>       檢查延伸（`attempt` 允許是 `{tenant_id,id}` 字典而非字串、`kind` 限 `CLAIM`／`RETURN`、
+>       `attempt.tenant_id` 必須等於呼叫端自己的 `context.tenant_id`、`event_id`／`case_id`／
+>       `attempt_id`／`attempt.id` 一併納入既有 UUID 格式檢查）。
+>    b. `workbench()` 在既有 `ownership.locked_lease()` 鎖定同一個 Thread 的交易內新增兩個
+>       分支：`lease-evidence` 呼叫
+>       `services.conversations.lease_operation_evidence.read_lease_operation_evidence`，
+>       `transfer-evidence` 呼叫
+>       `services.conversations.transfer_evidence.read_transfer_attempt_evidence`，兩者皆為
+>       純讀取、不寫入或觸發任何操作，回傳 `{verified,state,resulting_epoch}` 或
+>       `{status,connected,connected_at}`。
+>    c. `transfer` 分支：確認既有回應欄位 `transfer_id` 是 `connectors.voice_gateway` 配發的
+>       provider 端遠端編號（`gateway.request_transfer()` 回傳的 `transfer.transfer_id`），跟
+>       `read_transfer_attempt_evidence` 核對用的 `voice_transfer` 本地主鍵不是同一個識別空間
+>       （`GatewayStore.link_transfer()` 內部的 `local` 變數用畢即丟棄，從未對外回傳）。新增
+>       額外一次短交易（`self.connect()` + `full_v1.store_transaction()`，與 `self.transaction()`
+>       同一慣例）呼叫既有 `gateway.store.transfer_id(conn, route, transfer.transfer_id)` 解析本地
+>       值，回應新增 `attempt_id` 欄位；既有 `transfer_id` 欄位值與語意不變，不破壞既有呼叫端
+>       （`tests/db/full_v1_application/test_thread_http.py`、
+>       `tests/db/full_v1_acceptance/test_transfer_attempt_http.py` 皆以 `result["transfer_id"]`
+>       取遠端編號，本輪未改動這兩份檔案，也未改動其依賴的既有欄位）。
+> 3. `services/execution/engine.py`／`services/workbench/service.py`／
+>    `services/workbench/repository.py`：逐一重讀 `take_over_work()`／`return_work_to_ai()`
+>    確認兩者已經在 `lock_case_leases()` 鎖定的同一個交易內核對送出者 `context.actor_id`
+>    是否正是目前 Thread 租約的 `HUMAN_ACTIVE`（`take_over_work`，`engine.py:556-560`）或
+>    `AI_RESUME_PENDING`（`return_work_to_ai`，`engine.py:683-687`）owner，足以拒絕冒用他人
+>    身分續辦；新增的 `lease-evidence` 讓用戶端能在呼叫這兩個既有動作之前先行確認「這是我自己
+>    這次 claim／release 真正生效的證據」，兩者疊加已涵蓋 brief 要求的「核對 Thread、Case、
+>    Work、actor 和預期 epoch」。本輪未修改這三個檔案的任何函式簽章或實作——擴大的
+>    `write_scopes` 用於核對與確認既有實作已足夠，而非無依據地變更這些被所有 Work 類型共用
+>    （不只是 Thread 續辦）的通用介面。
+> 4. `clients/full_v1/application.mjs`：`command()` 的 `headers` 改為 `key` 為 falsy 時不含
+>    `Idempotency-Key`（先前一律 `{'Idempotency-Key': key}`，`key===undefined` 會被序列化成字面
+>    字串 `"undefined"`）——這兩個新動作本身是唯讀查核，沒有對應的原始送出，也不需要。
+> 5. `clients/full_v1/interaction.mjs`：更新（不是刪除）`threadReconciliation()` 開頭說明
+>    「`/v1/context` 不含 actor_id」「transfer 沒有逐次嘗試的可查核記錄」兩段已過時的已知缺口
+>    敘述，改為說明這兩者現在已由 `lease-evidence`／`transfer-evidence` 解決，但解法在
+>    `thread-workbench.mjs`（呼叫端主動查核後呼叫 `forget()`），這個函式本身的弱證據（claim／
+>    release）與永遠卡住（transfer）兩種既有行為維持不變，繼續作為端點不可用時的備援。
+> 6. `clients/full_v1/thread-workbench.mjs`：
+>    a. 新增 `pendingLeaseAttempt`（單一槽位，比照既有 `pendingWorkContinuation` 的身分綁定
+>       慣例）記住 `claim`／`release` 送出前讀到的 `header.ownership.handoff_attempt`（這個值
+>       不是 `claim`／`release` 本身送出的 body 欄位，不能從既有 `Interaction` 的 `#pending`
+>       反推，只能在送出當下另外記住；比照 `pendingWorkContinuation` 綁定已驗證登入的
+>       `tenant_id`／`subject_kind`，身分不符一律放棄查核）；`handle()` 的 `recheck` 分支在
+>       `ui.refresh()` 之後，若卡住的 `pending` 正是這筆記住 `attempt` 的那一筆，呼叫新增的
+>       `leaseEvidenceVerified()`（直接用 `api.command()` 呼叫 `lease-evidence`，不經過
+>       `Interaction.submit()`／`#pending`——這本身是唯讀查核，不是會寫入或觸發操作的命令）；
+>       `verified:true` 時呼叫既有 `Interaction.forget()` 立即解除卡住的查核並重整一次，讓既有
+>       `maybeContinueWork()` 接手後續（`claim` 仍呈現確認畫面交由真人明確點擊、`release` 仍
+>       自動續辦——沒有改變既有的人工確認流程，只是更快、更可信地解除 `CHECK_ORIGINAL`）；
+>       查核失敗（端點未部署、渠道暫時不可用等）一律維持原狀，交由既有的
+>       `threadReconciliation()`／`confirmWeak()` 兩次觀察機制繼續運作，不是取代、是補一條
+>       更快的管道，端點不可用時行為與十八輪前完全相同。
+>    b. `transfer` 送出成功後，收據另外記住 `caseId`／`sessionId`（原本已有的
+>       `transferReceiptKey()` 隔離不變）；新增 `check-transfer` 分支與
+>       `renderTransferReceipt()` 的「查核轉接結果」按鈕，呼叫 `transfer-evidence`
+>       （帶 `attempt_id`，不是顯示用的 `transfer_id`），查核結果只更新 `transferReceipts`
+>       這一格的顯示，不影響 `Interaction` 本身的狀態機，失敗時維持原顯示、真人可再次點擊。
+> 7. 新增 `tests/db/full_v1_application/test_thread_workbench_evidence.py`（正式 WSGI、
+>    `ThreadRuntime`、`app_role`、PG；本機無 psycopg／PostgreSQL 無法執行，見驗證紀錄）四項：
+>    `claim`／`release` 的 `lease-evidence` 正例、錯鍵負例、重複查核結果一致；HTTP 邊界格式
+>    檢查（錯誤 `kind`、缺 `attempt`、跨租戶 `attempt`、非 UUID 的 `event_id`）均 400；
+>    `lease-evidence` 的並發讀取與並發 `release` 共用同一把既有 Thread advisory lock 的交易
+>    鎖，不互相破壞（`claim` 本身的既有證據不受並發 `release` 影響，四次並發查核結果一致）；
+>    `transfer-evidence` 用遠端 `transfer_id` 誤當 `attempt_id` 查核一律查無此筆，用正確的
+>    `attempt_id` 則能看到伺服器端逐次更新的轉接狀態（`REQUESTED → RINGING → FAILED`）。不修改
+>    `tests/db/full_v1_application/test_thread_http.py`、
+>    `tests/db/full_v1_acceptance/test_transfer_attempt_http.py` 或
+>    `tests/db/full_v1_application/test_lease_operation_evidence.py`。
+>    同步新增 `tests/full_v1_interaction/thread_workbench_dom.test.mjs` 三項（`lease-evidence`
+>    單次 recheck 短路既有兩次觀察、`lease-evidence` `verified:false` 不影響既有流程、
+>    `check-transfer` 呼叫 `transfer-evidence` 並更新畫面顯示）。
+>
+> 驗證：`node --test tests/full_v1_interaction/*.test.mjs` 130 passed、0 failed（新增 3 項，
+> Node 24.22.3）；`node tests/prototype-regression.cjs` 18/18；
+> `node tests/workbench_frontend_test.cjs` 11/11；
+> `python3 -B -m pytest -p no:cacheprovider -q tests/full_v1_interaction
+> tests/full_v1/workbench/test_timeline_projection.py
+> --ignore=tests/full_v1_interaction/test_client.py` 876 passed、exit 0（Python 3.12.3，本輪
+> 服務層改動未影響這些既有合成單元測試的收集與通過，`test_client.py` 缺 `psycopg` 同前幾輪，
+> 非本輪回歸）；`python3 -B scripts/validate_repository.py` 1259 links、exit 0；
+> `python3 -m py_compile services/application/threads.py services/application/http.py
+> tests/db/full_v1_application/test_thread_workbench_evidence.py` exit 0（語法檢查，本機無
+> psycopg／PostgreSQL，`tests/db/full_v1_application/*.py` 全系列含既有檔案在本機均無法收集
+> 或執行，見 `tests/db/conftest.py`；新增測試交 hosted CI 執行）。未跑瀏覽器／裝置、PostgreSQL、
+> 真實語音 Gateway／供應商、hosted CI 或部署。

@@ -1732,3 +1732,126 @@ test('human_workflow：兩次完全成功、沒有逾時的獨立 reply 送出�
   assert.equal(m.ui.state.data.events.filter(e => e.event_id === keys[0] || e.event_id === keys[1]).length, 2,
     '兩筆都必須真的成為獨立的事件');
 });
+
+// --- FV1-INTERACTION-TIMELINE 十九輪：services/application/threads.py 新增 lease-evidence／
+//     transfer-evidence 兩個唯讀核對動作，接線既有的 read_lease_operation_evidence／
+//     read_transfer_attempt_evidence，解除連續十八輪的服務層缺口。下列三項驗證用戶端實際
+//     呼叫這兩個新端點、以其結果短路既有弱證據查核，以及端點未部署／查核未通過時完全不影響
+//     既有流程（不是取代，是補一條更快、更可信的管道）。---
+test('P0 human_workflow：claim 逾時後，伺服器端 lease-evidence 核對 verified:true，單次 recheck 就能解除查核並呈現確認畫面，不需要湊滿兩次弱證據觀察', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
+    ownership: { ...timelineFixture().header.ownership, state: 'HUMAN_REQUESTED', owner: null,
+      owner_epoch: 2, human_connected: false, handoff_attempt: { tenant_id: 'A', id: 'attempt-1' },
+      accepted_evidence: null, connected_evidence: null } } });
+  const srv = server({ fixture });
+  let claimAttempts = 0;
+  srv.addRoute('/v1/threads/t1/claim', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' }, owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: true } } };
+    return json({ state: 'HUMAN_ACTIVE' });
+  });
+  const originalFetch = srv.fetchSession;
+  let claimKey;
+  const leaseEvidenceCalls = [];
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/claim') {
+      claimKey = options.headers['Idempotency-Key'];
+      claimAttempts += 1;
+      const result = await originalFetch(path, options);
+      if (claimAttempts === 1) throw new TypeError('response lost');
+      return result;
+    }
+    return originalFetch(path, options);
+  };
+  srv.addRoute('/v1/threads/t1/lease-evidence', options => {
+    leaseEvidenceCalls.push(JSON.parse(options.body));
+    return json({ verified: true, state: 'HUMAN_ACTIVE', resulting_epoch: 3 });
+  });
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let takeOverCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/take-over', () => { takeOverCalls += 1; return json({ accepted: true }); });
+
+  const { x, m } = await openThread(srv);
+  x.e('take-over-reason').value = 'inbox';
+  x.click('claim');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+
+  x.click('recheck');
+  await flush();
+
+  assert.equal(claimAttempts, 1, '不能重送 claim 本身');
+  assert.equal(leaseEvidenceCalls.length, 1, '只在卡住的 claim 真的是我們自己記下 attempt 的那一筆時才查核');
+  assert.deepEqual(leaseEvidenceCalls[0], { event_id: claimKey, kind: 'CLAIM',
+    attempt: { tenant_id: 'A', id: 'attempt-1' }, expected_epoch: 2 },
+    'lease-evidence 送出的 event_id／attempt／expected_epoch 必須是原本那次 claim 實際使用的值，不是查核當下另外猜的');
+  assert.equal(takeOverCalls, 0, 'verified:true 只解除查核，不代表用戶端已核對是本人，仍需真人明確點擊確認才送出 work.take-over');
+  assert.ok(x.e('threadApp').innerHTML.includes('confirm-take-over-btn'),
+    '單次 recheck（不是既有弱證據機制要求的兩次）就應該呈現確認畫面，因為 lease-evidence 已經是伺服器端核對過的結果');
+
+  x.click('confirm-take-over');
+  await flush();
+  assert.equal(takeOverCalls, 1);
+});
+
+test('human_workflow：release 逾時後，伺服器端 lease-evidence 核對 verified:false（查核失敗或尚未部署），完全不影響既有弱證據查核流程，仍是連續兩次一致的觀察才解除', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/release', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_RESUME_PENDING', owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
+    throw new TypeError('response lost');
+  });
+  let leaseEvidenceCalls = 0;
+  srv.addRoute('/v1/threads/t1/lease-evidence', () => {
+    leaseEvidenceCalls += 1;
+    return json({ verified: false, state: null, resulting_epoch: null });
+  });
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', () => { returnToAiCalls += 1; return json({ accepted: true }); });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+
+  x.click('recheck');
+  await flush();
+  assert.ok(leaseEvidenceCalls >= 1, '卡住期間應該嘗試用 lease-evidence 主動查核');
+  assert.equal(returnToAiCalls, 0, 'verified:false 不是「確定未套用」，必須維持查核，不得視為確定結果');
+  assert.ok(m.ui.state.pending?.unknown, '第一次重整（不論 lease-evidence 查核結果為何）都還不足以靠既有弱證據機制解除');
+
+  x.click('recheck');
+  await flush();
+  assert.equal(returnToAiCalls, 1, '既有弱證據機制（連續兩次一致觀察）仍應正常運作，不受 lease-evidence 查核失敗影響');
+});
+
+test('human_workflow：轉接送出後（REQUESTED），真人點擊查核轉接結果會呼叫 transfer-evidence（用 attempt_id，不是顯示用的 transfer_id）並更新畫面為實際查核到的接通狀態', async () => {
+  const srv = server();
+  const { x, m } = await openThread(srv);
+  srv.addRoute('/v1/threads/t1/transfer', () => json({ state: 'REQUESTED', transfer_id: 'tr-remote-1', attempt_id: 'ta-local-1' }));
+  const evidenceCalls = [];
+  srv.addRoute('/v1/threads/t1/transfer-evidence', options => {
+    evidenceCalls.push(JSON.parse(options.body));
+    return json({ status: 'CONNECTED', connected: true, connected_at: '2026-12-22T00:00:00Z' });
+  });
+
+  x.e('transfer-session').value = 's1';
+  x.click('transfer');
+  await flush();
+  assert.ok(x.e('threadApp').innerHTML.includes('已送出轉接請求'));
+  assert.ok(x.e('threadApp').innerHTML.includes('check-transfer-btn'));
+
+  x.click('check-transfer');
+  await flush();
+  assert.equal(evidenceCalls.length, 1);
+  assert.deepEqual(evidenceCalls[0], { case_id: 'case-1', session_id: 's1', attempt_id: 'ta-local-1' },
+    'transfer-evidence 必須用 attempt_id（本地值），不是回應裡顯示用的 transfer_id（provider 端遠端編號）');
+  assert.ok(x.e('threadApp').innerHTML.includes('已查核接通'), '查核到真的接通時要改顯示查核結果，不是一直停在「尚未接通」');
+  assert.equal(m.ui.state.phase, 'READY', '查核轉接結果只更新畫面，不影響 Interaction 本身的狀態機');
+});

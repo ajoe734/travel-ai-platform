@@ -657,6 +657,41 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      旗標防止重讀期間被連點第二下，造成兩次真正送出。完整修正細節見
      [時間線消費契約](../../specs/full_v1/application/timeline.md)「Codex 十四輪獨審 PR #412
      `296f31a`→`a1e97f9` 退修」節。
+- **v2.19 修訂**（`write_scopes` 擴大至 `services/application/http.py`／`threads.py`／
+  `services/workbench/service.py`／`repository.py`／`services/execution/engine.py` 後，接線
+  第十六、十七輪點名、連續十八輪待辦的服務層缺口）：
+  1. `/v1/context` 補回 `actor_id`（`http.py`）。
+  2. `services/application/threads.py` 新增 `lease-evidence`／`transfer-evidence` 兩個唯讀核對
+     POST 動作，分別接線既有的 `services.conversations.lease_operation_evidence.
+     read_lease_operation_evidence` 與 `services.conversations.transfer_evidence.
+     read_transfer_attempt_evidence`——呼叫端回報原本送出那次 `claim`／`release` 用的
+     `event_id`／`kind`／`attempt`／`expected_epoch`，或 `transfer` 用的 `attempt_id`，伺服器在
+     既有 `ownership.locked_lease()` 鎖定的同一個 Thread 交易內逐筆核對持久化歷史，不接受以
+     「目前狀態看起來像誰」反推成功。`transfer` 動作回應新增 `attempt_id`（`voice_transfer` 本地
+     主鍵，經 `GatewayStore.transfer_id()` 從 provider 端遠端 `transfer_id` 解析）；既有
+     `transfer_id` 欄位語意不變（仍是遠端編號，既有呼叫端與測試依賴它），兩者是不同識別空間，
+     不能互換。
+  3. 用戶端 `thread-workbench.mjs` 在 `recheck` 期間，若卡住的 `claim`／`release` 正是自己記下
+     `attempt`（`pendingLeaseAttempt`）的那一筆，主動呼叫 `lease-evidence`；`verified:true` 時
+     以 `Interaction.forget()` 立即短路既有兩次觀察的弱證據查核（`interaction.mjs` 的
+     `threadReconciliation()`／`confirmWeak()` 不變，繼續作為端點不可用或 `verified:false` 時的
+     既有備援，不是相容旁路——是同一套既有查核機制在有更強證據時更快解除，沒有更強證據時行為
+     與十八輪前完全相同）。轉接新增「查核轉接結果」按鈕呼叫 `transfer-evidence`（用
+     `attempt_id`，不是顯示用的 `transfer_id`），查核結果只更新畫面顯示，不影響
+     `Interaction` 本身的狀態機。
+  4. `clients/full_v1/application.mjs` 的 `command()` 修正：`key` 為 falsy 時不送出
+     `Idempotency-Key` 標頭（先前一律送出，`undefined` 的 key 會被序列化成字面字串
+     `"undefined"`）——這兩個新動作本身是唯讀查核，沒有、也不需要 Idempotency-Key。
+  5. 已知缺口（事件正文／錄音可播放端點、`work.take-over`／`return-to-ai` 的 Thread epoch
+     前置條件）不在本輪範圍：前者需要 `services/conversations/timeline_projection.py` 與受管
+     內容儲存層本身的端點，仍落在本卡 `write_scopes` 之外；後者經重新核對 `services/execution/
+     engine.py` 的 `take_over_work()`／`return_work_to_ai()` 後確認：兩者已在同一把
+     `lock_case_leases()` 鎖定的交易內核對送出者 `actor_id` 是否正是目前 Thread 租約的
+     `HUMAN_ACTIVE`／`AI_RESUME_PENDING` owner（`services/execution/engine.py:556-560,683-687`），
+     足以防止冒用他人身分續辦；新增的 `lease-evidence` 已讓用戶端能在續辦前先行確認「這是我自己
+     這次操作真正生效的證據」，故未額外改動 `engine.py`／`workbench/service.py`／`repository.py`
+     的函式簽章，避免無依據地擴大 Work 通用操作（非僅限 Thread 續辦）的介面。
+     完整細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「修訂（第十九輪）」節。
 
 ### human_workflow 與 AI 恢復邊界
 

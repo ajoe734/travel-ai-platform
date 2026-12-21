@@ -34,8 +34,12 @@ function decisionInfo(value) {
 //   的 sameDirection）。owner 仍然只是用來偵測「兩次觀察其實不是同一回事」的一致性檢查，
 //   不是身分核對（沒有 actor_id 可核對是不是本人）：若 owner 從第一次觀察開始就已經穩定、從未
 //   真的改變過，目前仍無法分辨這是本次操作真的生效、還是別人剛好也取得了同一個轉移形狀且一樣
-//   穩定——這部分殘留風險只能靠伺服器新增可核對原操作與 actor 的服務契約解決（已知缺口，見本檔
-//   #load 呼叫處與 timeline.md）。但無論
+//   穩定——這個函式本身仍只比對「兩次觀察彼此是否一致」，不是身分核對，不因為 /v1/context
+//   現在已經回傳 actor_id 就改變行為（身分核對是額外的服務層契約，見下方）。/v1/context 現在
+//   已回傳 actor_id，services/application/threads.py 也新增了 lease-evidence／transfer-evidence
+//   兩個可核對原操作與本次連線 session 已授權 actor 的唯讀端點；呼叫端（thread-workbench.mjs）
+//   在這個弱證據機制之外另外主動呼叫該端點取得更快、更可信的結果後，呼叫既有 forget() 解除卡住
+//   的查核——這個函式本身維持不變，繼續作為該端點不可用或未驗證時的既有備援，不是相容旁路。但無論
 //   重整幾次，任何有限次數的輪詢都無法排除「原請求比這些輪詢全部加起來還慢」的可能——這是這個
 //   機制本身承認的殘留機率，不能靠加大次數徹底消除。真正讓「之後允許重送」安全的不是這個輪詢
 //   機制本身，是 Interaction#lastAttempt：重送同一份內容時沿用同一把 Idempotency-Key，即使原
@@ -46,8 +50,12 @@ function decisionInfo(value) {
 //   還是本次轉接造成的結果（services/conversations/timeline_projection.py 的 connection_evidences
 //   是逐 session、不是逐次轉接嘗試），用它來判斷「這次轉接是否成功」會在暖轉接（轉接一個本來就
 //   已接通的 session）時把轉接前既有的接通誤判為本次轉接的證據。查明只能到「沒有可歸因於這次
-//   嘗試的收據」為止，維持卡住，不得只靠猜測解除——修正需要伺服器端新增逐次轉接的可查核記錄
-//   （已於 specs/full_v1/application/timeline.md 列為已知缺口，交 Supervisor 協調後續任務）。
+//   嘗試的收據」為止，維持卡住，不得只靠猜測解除。transfer-evidence（services/application/
+//   threads.py 新增，核對逐次轉接嘗試本身，不是 session 目前是否接通）已接通，但只在
+//   thread-workbench.mjs 以真人明確點擊「查核轉接結果」時呼叫，不是這裡被動解除——transfer
+//   本身沒有 Idempotency-Key 可重送（services/application/threads.py 的 _COMMANDS["transfer"]
+//   不要求 key），重送語意與 claim／release／reply 不同，這個函式繼續維持卡住，交由畫面另外
+//   呈現查核結果，不在這裡自動解除 #pending。
 function threadReconciliation(pending, data) {
   const ownership = data?.header?.ownership;
   if (!ownership) return undefined;
