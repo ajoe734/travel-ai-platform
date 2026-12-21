@@ -45,11 +45,19 @@ def test_http_citations(stores, app_database_url):
                     identity_grant=link["identity_grant"], actor=dict(actor_kind="AI_AGENT", actor_id=session.actor))
 
     knowledge = KnowledgeRoute(retrieval, "description", lambda *_: True, response)
-    runtime = ThreadRuntime(lambda: db.connect(app_database_url), lambda *_: True, "MOCK",
+    revoked = True
+
+    def authorize(conn, context, resource, action):
+        return not (revoked and action == "turn" and conn is session.conn)
+
+    runtime = ThreadRuntime(lambda: db.connect(app_database_url), authorize, "MOCK",
         turns=lambda *_: dict(read=read, model=lambda _: REQUEST, holder="test", knowledge=knowledge))
     app = Application(sessions=StaticSessionResolver({"merchant": login(x, session.actor)}),
                       workbench=None, threads=runtime)
     path = f"/v1/threads/{thread}/"
+    assert call(app, "POST", path + "turn", body=dict(session_id=sid))[0] == 403
+    assert not retrieval.transport.requests
+    revoked = False
     status, result, _ = call(app, "POST", path + "turn", body=dict(session_id=sid))
     assert status == 200 and result["status"] == "FOUND"
     status, body, _ = call(app, "GET", path + "citations")

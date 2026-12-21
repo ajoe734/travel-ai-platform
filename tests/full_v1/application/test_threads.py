@@ -22,8 +22,6 @@ def test_thread_requires_current_session_and_configured_runtime(token, status):
 
 
 def test_authority_denial_and_transport_outage_are_distinct():
-    from services.application.threads import ThreadRuntime
-    from services.application.http import Application
 
     for failure, expected in [(PermissionError(), 403), (TimeoutError(), 503)]:
         def connect():
@@ -35,10 +33,8 @@ def test_authority_denial_and_transport_outage_are_distinct():
 
 
 def test_production_requires_managed_login_and_provider():
-    from dataclasses import replace
-    from types import SimpleNamespace
-    from services.application.threads import ThreadRuntime, create_application
-    from services.application.http import StaticSessionResolver, _HttpError
+    from services.application.threads import create_application
+    from services.application.http import _HttpError
     from services.workbench.repository import PostgresWorkbenchRepository
 
     runtime = ThreadRuntime(lambda: None, lambda *_: True, "PRODUCTION", provider_allowed=lambda *_: False)
@@ -67,7 +63,6 @@ def test_production_requires_managed_login_and_provider():
     ("reply", {"expected_epoch": 1, "causation_id": THREAD, "text": "ok", "actor": "other"}),
 ])
 def test_commands_never_accept_authority_fields(action, body):
-    from services.application.http import Application
     target = Application(sessions=app()._sessions, workbench=None, threads=object())
     assert call(target, "POST", PATH + action, body=body, headers={"HTTP_IDEMPOTENCY_KEY": THREAD})[0] == 400
 
@@ -110,3 +105,26 @@ def test_work_trace_rejects_non_employee_before_connect():
     target = Application(sessions=StaticSessionResolver({"merchant": agent}), workbench=None,
                          threads=ThreadRuntime(lambda: pytest.fail("unexpected connection"), lambda *_: True, "MOCK"))
     assert call(target, "GET", TRACE)[0] == 403
+
+
+def test_turn_rechecks_authority_before_secondary_read(monkeypatch):
+    from services.application import threads
+
+    primary, secondary = object(), object()
+    user = app()._sessions.resolve("Bearer merchant")
+    monkeypatch.setattr(threads.full_v1, "store_transaction", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(threads.repository, "scope", lambda conn: (user.tenant_id, "MOCK"))
+
+    def run_turn(*, transaction, read):
+        read(secondary)
+        pytest.fail("revoked turn continued")
+
+    def authorize(conn, context, resource, action):
+        assert (context, resource, action) == (user, THREAD, "turn")
+        return conn is primary
+
+    monkeypatch.setattr(threads.agent, "run_turn", run_turn)
+    runtime = ThreadRuntime(lambda: nullcontext(primary), authorize, "MOCK",
+                            turns=lambda *_: dict(read=lambda conn: pytest.fail("read after revocation")))
+    target = Application(sessions=app()._sessions, workbench=None, threads=runtime)
+    assert call(target, "POST", PATH + "turn", body=dict(session_id=THREAD))[0] == 403

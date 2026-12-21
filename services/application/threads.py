@@ -302,6 +302,8 @@ class ThreadRuntime:
         delivery = options.pop("delivery", None)
 
         def read(conn):
+            if self.authorize(conn, context, thread, "turn") is not True:
+                raise PermissionError
             self.require_provider(conn, context, "turn", route)
             view = reader(conn)
             b = view.binding
