@@ -663,6 +663,67 @@ class TestRagflowHoldout(unittest.TestCase):
         report = rh.evaluate_holdout(annotations, ungrounded_citations)
         self.assertEqual(report["answer_metrics"]["conflict_detection"]["value"], 0.0)
 
+    def test_normal_answer_rejects_unverified_conflict_citations(self) -> None:
+        annotations, observations = rh.build_synthetic_holdout()
+        contaminated = copy.deepcopy(observations)
+        # q01 remains a valid ordinary answer in its primary citation field, but
+        # it must not pass citation correctness while silently carrying unrelated
+        # duplicate conflict citations.
+        contaminated["observations"][0]["answer"]["conflict_citations"] = (
+            copy.deepcopy(contaminated["observations"][1]["answer"]["citations"]) * 2
+        )
+        report = rh.evaluate_holdout(
+            annotations, contaminated, thresholds={"min_citation_correctness": 1}
+        )
+        correctness = report["answer_metrics"]["citation_correctness"]
+        self.assertEqual(correctness["numerator"], 6)
+        self.assertEqual(correctness["denominator"], 7)
+        self.assertEqual(correctness["duplicate_citation_count"], 1)
+        self.assertEqual(correctness["ungrounded_citation_count"], 2)
+        self.assertFalse(report["gate"]["passed"])
+
+    def test_cli_rejects_missing_both_citation_fields_and_nonfinite_throughput(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            annotations, observations = rh.build_synthetic_holdout()
+            ann_path = out_dir / "annotations.json"
+            ann_path.write_text(json.dumps(annotations), encoding="utf-8")
+
+            def run_cli(label: str, mutated: dict) -> dict:
+                obs_path = out_dir / f"observations-{label}.json"
+                obs_path.write_text(json.dumps(mutated), encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        sys.executable, str(CLI_SCRIPT), "evaluate",
+                        "--annotations", str(ann_path), "--observations", str(obs_path), "--ks", "1",
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
+                self.assertTrue(proc.stdout, msg=proc.stderr)
+                self.assertNotIn("Infinity", proc.stdout)
+                payload = json.loads(proc.stdout)
+                self.assertEqual(payload["gate"]["status"], "invalid")
+                return payload
+
+            missing_citations = copy.deepcopy(observations)
+            for item in missing_citations["observations"]:
+                if item["answer"]["abstained"]:
+                    item["answer"].pop("citations")
+                    item["answer"].pop("conflict_citations")
+            error = run_cli("missing-citations", missing_citations)
+            self.assertIn("must provide citations or conflict_citations", error["errors"][0])
+
+            query_overflow = copy.deepcopy(observations)
+            query_overflow["telemetry"]["query_duration_seconds"] = 1e-308
+            error = run_cli("query-throughput-overflow", query_overflow)
+            self.assertIn("query_qps must be finite", error["errors"][0])
+
+            ingestion_overflow = copy.deepcopy(observations)
+            ingestion_overflow["telemetry"]["ingestion_duration_seconds"] = 1e-308
+            error = run_cli("ingestion-throughput-overflow", ingestion_overflow)
+            self.assertIn("ingestion_docs_per_second must be finite", error["errors"][0])
+
     def test_cli_rejects_nonfinite_derived_cost_with_strict_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)

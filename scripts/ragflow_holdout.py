@@ -788,6 +788,14 @@ def parse_observations(data: Any) -> ObservationDataset:
             conflict_detected = _require_bool(
                 aobj.get("conflict_detected"), f"{pfx}.answer.conflict_detected"
             )
+            # Each citation field remains independently optional for compatibility
+            # with recordings which only emit one of them.  But an answer that
+            # records neither field cannot establish that an abstention actually
+            # had no citations; distinguish it from two explicit empty lists.
+            if "citations" not in aobj and "conflict_citations" not in aobj:
+                raise HoldoutValidationError(
+                    f"{pfx}.answer must provide citations or conflict_citations"
+                )
             raw_citations = _require_list(aobj.get("citations", []), f"{pfx}.answer.citations")
             citations = tuple(
                 parse_citation_ref(c, f"{pfx}.answer.citations[{c_idx}]")
@@ -1163,8 +1171,15 @@ def evaluate_holdout(
                 answer.abstained is False
                 and answer.conflict_detected is False
                 and len(answer.citations) > 0
+                # A normal answer must not quietly attach a second, unverified
+                # conflict-evidence channel.  Conflict cases may legitimately
+                # reuse evidence in both fields and are scored in the branch above.
+                and len(answer.conflict_citations) == 0
                 and not citations_cross_tenant
                 and not citations_duplicates
+                and not conflict_citations_cross_tenant
+                and not conflict_citations_duplicates
+                and not conflict_citations_ungrounded
                 and cited_keys_set.issubset(rel_map.keys())
                 and required_keys.issubset(cited_keys_set)
             ):
@@ -1262,6 +1277,12 @@ def evaluate_holdout(
         if tel.query_duration_seconds is not None and len(matched_ids) > 0
         else None
     )
+    if ing_tps is not None and not math.isfinite(ing_tps):
+        raise HoldoutValidationError(
+            "telemetry.throughput.ingestion_docs_per_second must be finite"
+        )
+    if query_qps is not None and not math.isfinite(query_qps):
+        raise HoldoutValidationError("telemetry.throughput.query_qps must be finite")
     tp_available = len(tp_missing) == 0 and len(matched_ids) > 0
     if tp_available:
         tp_status = "available"
