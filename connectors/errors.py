@@ -26,3 +26,22 @@ class BusinessKeyConflictError(Exception):
     def __init__(self, business_key: str) -> None:
         self.business_key = business_key
         super().__init__(f"business_key '{business_key}' already dispatched with a different request payload")
+
+
+class ProviderNotConfiguredError(Exception):
+    """No vendor selection, contract document, or account binding exists.
+
+    This is deliberately distinct from ``CapabilityUnavailableError``: a
+    capability matrix can describe a possible operation before a merchant has
+    selected a vendor.  Such a description must never turn into an outbound
+    call merely because a test transport was injected.
+    """
+
+    def __init__(self, provider_id: str, reason: str) -> None:
+        self.provider_id = provider_id
+        self.reason = reason
+        super().__init__(f"provider '{provider_id}' is not configured: {reason}")
+
+
+class ProviderProtocolError(Exception):
+    """The injected official-adapter transport did not return its contract."""
