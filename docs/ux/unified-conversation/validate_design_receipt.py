@@ -942,14 +942,25 @@ def validate_receipt(
                 "MISSING_REFLOW_RULES",
                 "重排規則（reflow_rules）",
             )
-            if viewports.get("mobile_scaled_desktop_only") is True:
-                errors.append(
-                    _error(
-                        "MOBILE_SCALED_DESKTOP_ONLY",
-                        "viewports.mobile_scaled_desktop_only",
-                        "依規格 §10.2，手機不可只是縮小桌面截圖",
+            if "mobile_scaled_desktop_only" in viewports:
+                mobile_scaled_desktop_only = viewports["mobile_scaled_desktop_only"]
+                if not isinstance(mobile_scaled_desktop_only, bool):
+                    errors.append(
+                        _error(
+                            "INVALID_MOBILE_SCALED_DESKTOP_ONLY_FLAG",
+                            "viewports.mobile_scaled_desktop_only",
+                            "viewports.mobile_scaled_desktop_only 如提供必須為布林值，不可為字串、數字或其他型別",
+                            value=mobile_scaled_desktop_only,
+                        )
                     )
-                )
+                elif mobile_scaled_desktop_only is True:
+                    errors.append(
+                        _error(
+                            "MOBILE_SCALED_DESKTOP_ONLY",
+                            "viewports.mobile_scaled_desktop_only",
+                            "依規格 §10.2，手機不可只是縮小桌面截圖",
+                        )
+                    )
 
     # 3. Differences & round changes.
     if not is_pending:

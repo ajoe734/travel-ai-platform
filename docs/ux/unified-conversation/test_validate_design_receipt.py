@@ -475,6 +475,65 @@ class TestValidateDesignReceipt(unittest.TestCase):
             bad_report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
             self.assertIn("INVALID_VIEWPORT", _error_codes(bad_report))
 
+    def test_rejects_non_boolean_mobile_scaled_desktop_only_type_confusion(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-9: viewports.mobile_scaled_desktop_only must be
+        # validated with isinstance(..., bool), not an `is True` check alone, or any
+        # non-boolean truthy/falsy value (string "true"/"false", 1, 0, None, {}, [])
+        # silently passes through as VALID_COMPLETE instead of being rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            non_boolean_values = ["true", "false", 1, 0, None, {}, []]
+            for bad_value in non_boolean_values:
+                with self.subTest(value=bad_value):
+                    receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                    receipt["viewports"]["mobile_scaled_desktop_only"] = bad_value
+                    report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                    self.assertEqual(report["status"], "REJECTED")
+                    codes = _error_codes(report)
+                    self.assertIn("INVALID_MOBILE_SCALED_DESKTOP_ONLY_FLAG", codes)
+                    self.assertNotIn("MOBILE_SCALED_DESKTOP_ONLY", codes)
+                    located = [
+                        err
+                        for err in report["errors"]
+                        if err["code"] == "INVALID_MOBILE_SCALED_DESKTOP_ONLY_FLAG"
+                    ]
+                    self.assertEqual(len(located), 1)
+                    self.assertEqual(located[0]["location"], "viewports.mobile_scaled_desktop_only")
+                    self.assertFalse(report["acceptance_boundaries"]["v1_at_047_credited"])
+                    self.assertFalse(report["acceptance_boundaries"]["v1_at_060_credited"])
+
+            # Boolean True must still be rejected via the dedicated MOBILE_SCALED_DESKTOP_ONLY
+            # code (not the type-confusion code), and boolean False must still pass.
+            true_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            true_receipt["viewports"]["mobile_scaled_desktop_only"] = True
+            true_report = vdr.validate_receipt(true_receipt, self.baseline, repo_root=root)
+            self.assertEqual(true_report["status"], "REJECTED")
+            true_codes = _error_codes(true_report)
+            self.assertIn("MOBILE_SCALED_DESKTOP_ONLY", true_codes)
+            self.assertNotIn("INVALID_MOBILE_SCALED_DESKTOP_ONLY_FLAG", true_codes)
+
+            false_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            false_receipt["viewports"]["mobile_scaled_desktop_only"] = False
+            false_report = vdr.validate_receipt(false_receipt, self.baseline, repo_root=root)
+            self.assertEqual(false_report["status"], "VALID_COMPLETE")
+            self.assertEqual(false_report["errors"], [])
+
+            # The field stays optional: omitting it entirely must not be treated as
+            # an explicit non-boolean value, and pending receipts must keep their
+            # original contract (no viewports section required at all).
+            omitted_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            self.assertNotIn("mobile_scaled_desktop_only", omitted_receipt["viewports"])
+            omitted_report = vdr.validate_receipt(omitted_receipt, self.baseline, repo_root=root)
+            self.assertEqual(omitted_report["status"], "VALID_COMPLETE")
+            self.assertEqual(omitted_report["errors"], [])
+
+            pending_receipt = _make_honest_pending_receipt(self.baseline, minimal=True)
+            pending_report = vdr.validate_receipt(pending_receipt, self.baseline, repo_root=root)
+            self.assertEqual(pending_report["status"], "PENDING")
+            self.assertEqual(pending_report["errors"], [])
+            self.assertFalse(pending_report["acceptance_boundaries"]["v1_at_047_credited"])
+            self.assertFalse(pending_report["acceptance_boundaries"]["v1_at_060_credited"])
+
     # 5. Counterexample 4: No deliverables yet.
     def test_counterexample_no_deliverables_honest_pending(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
