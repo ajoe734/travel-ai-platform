@@ -44,3 +44,31 @@ def test_aftercare_must_match_both_owners_and_original_selection(operation):
         wrong = replace(selection, digest=payload_hash(other))
         with pytest.raises(PermissionError):
             check_selection(wrong, **dict(args, current=wrong, plan=other))
+
+
+@pytest.mark.parametrize("state,task_status", [("UNKNOWN", "UNKNOWN"), ("SUBMITTED", "EXECUTING")])
+def test_lookup_after_resume_checks_current_execution_owner(monkeypatch, state, task_status):
+    from types import SimpleNamespace
+    from services.aftercare.thread_tools import AgentAftercare, RemedyRuntime
+    from services.conversations import ownership
+
+    scope = channel(True)
+    original = dict(scope["binding"], purpose="CANCEL")
+    receipt = receipt_for(original)
+    operation = dict(receipt.operation, operation="aftercare.cancel", business_key="cancel:45",
+                     source=dict(receipt.operation["source"], purpose="CANCEL"))
+    current = dict(original, owner_revision=3, owner_epoch=6)
+    owner = dict(operation["ownership"], owner_revision=current["owner_revision"])
+    monkeypatch.setattr(ownership, "locked_lease", lambda *_: dict(scope["lease"], owner_epoch=6))
+    monkeypatch.setattr(ownership, "database_now", lambda _: NOW)
+    authority = SimpleNamespace(permits=lambda *_: True)
+    runtime = RemedyRuntime(None, None, authority, None, lambda *_: (None, owner, True))
+    checked = []
+    proposal = dict(receipt.accepted, binding=original, output=dict(tool="aftercare.cancel.propose"))
+    service = AgentAftercare(runtime, binding=current, proposal=proposal, operation=operation,
+                             guard=lambda c, command: checked.append(command), record=None)
+    service._check_lookup(None, operation, state, task_status)
+    assert checked == [operation]
+    owner.update(owner_revision=original["owner_revision"])
+    with pytest.raises(ValueError, match="execution ownership"):
+        service._check_lookup(None, operation, state, task_status)

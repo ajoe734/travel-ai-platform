@@ -149,7 +149,8 @@ class AgentAftercare(_ThreadAftercare):
             raise PermissionError("aftercare lookup")
         lease = ownership.locked_lease(conn, b["thread"]["id"])
         _, owner, permitted = self.reload(conn, deepcopy(b))
-        if permitted is not True or owner != self.operation["ownership"]:
+        # 原收據保留送出時的執行權。交還 AI 後，以當前案件版本與租約驗證查核權。
+        if permitted is not True:
             raise PermissionError("aftercare lookup owner or channel")
         self.guard(conn, command)
         ownership.check_ai_submission(lease, ownership=owner, binding=b, tenant_id=b["tenant_id"],
