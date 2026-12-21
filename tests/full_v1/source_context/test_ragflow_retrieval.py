@@ -1641,6 +1641,329 @@ class TestRagflowRetrievalConnector(unittest.TestCase):
             ),
         )
 
+    def test_preread_cross_tenant_key_conflict_excludes_and_blocks_postread_vanishing(self) -> None:
+        # 1. Exact Codex minimal repro & two-snapshot comparison controls.
+        a = _make_mapping()
+        b = _make_mapping(
+            tenant_id=TENANT_B,
+            source_hash=HASH_B_V1,
+            source_uri="https://docs.example.invalid/b/checkin-policy.pdf",
+            dataset_id=a.dataset_id,
+            document=a.document,
+        )
+        conflict_forbidden = (
+            "B-only",
+            b.source_uri,
+            HASH_B_V1,
+            TENANT_B,
+            a.dataset_id,
+            a.document,
+        )
+        for label, snaps in (
+            ("vanishing_postread", [[a, b], [a]]),
+            ("persistent_conflict", [[a, b], [a, b]]),
+        ):
+            with self.subTest(conflict_only=label):
+                s = FakeMappingStore(snaps)
+                t = FakeTransport(_ok_response([_make_chunk(b, content="B-only")]))
+                out = _build_connector(s, t).retrieve(_make_scope(), "入住政策")
+                self.assertEqual(t.call_count, 0)
+                self.assertEqual(len(s.calls), 1)
+                self.assertEqual(out.status, "UNKNOWN")
+                self.assertEqual(out.reason_code, "CROSS_TENANT_KEY_CONFLICT")
+                self.assertTrue(out.isolation_breach)
+                self.assertFalse(out.fallback_used)
+                self.assertEqual(out.verified_citations, ())
+                self.assertEqual(out.knowledge_result["citations"], [])
+                self.assertEqual(out.request_dataset_ids, ())
+                self.assertEqual(out.request_document_ids, ())
+                self._assert_no_unauthorized_leak(out, conflict_forbidden)
+
+        # Control: single-tenant [[a], [a]] succeeds normally.
+        t_ok = FakeTransport(_ok_response([_make_chunk(a, content="A-only")]))
+        out_ok = _build_connector(FakeMappingStore([[a], [a]]), t_ok).retrieve(
+            _make_scope(), "入住政策"
+        )
+        self.assertEqual(t_ok.call_count, 1)
+        self.assertEqual(out_ok.status, "FOUND")
+        self.assertEqual(out_ok.reason_code, "OK")
+        self.assertFalse(out_ok.isolation_breach)
+        self.assertEqual(len(out_ok.verified_citations), 1)
+        self.assertEqual(out_ok.verified_citations[0].chunk_text, "A-only")
+        check_knowledge(
+            out_ok.knowledge_result,
+            mapping=[a.to_dataset_mapping()],
+            tenant_id=TENANT_A,
+            store=STORE_A,
+            channel="LINE",
+            purpose="POLICY",
+            visibility="traveler_visible",
+            now=_iso(T_NOW),
+        )
+
+        # Mid-flight conflict appearance [[a], [a, b]]: fail closed regardless of chunk origin.
+        for label, chunk_src, content in (
+            ("chunk_b", b, "B-only"),
+            ("chunk_a", a, "A-only"),
+        ):
+            with self.subTest(midflight_conflict=label):
+                t_mid = FakeTransport(_ok_response([_make_chunk(chunk_src, content=content)]))
+                out_mid = _build_connector(
+                    FakeMappingStore([[a], [a, b]]),
+                    t_mid,
+                ).retrieve(_make_scope(), "入住政策")
+                self.assertEqual(t_mid.call_count, 1)
+                self.assertEqual(out_mid.status, "UNKNOWN")
+                self.assertEqual(out_mid.reason_code, "CROSS_TENANT_BREACH")
+                self.assertTrue(out_mid.isolation_breach)
+                self.assertEqual(out_mid.verified_citations, ())
+                self.assertEqual(out_mid.knowledge_result["citations"], [])
+                self._assert_no_unauthorized_leak(
+                    out_mid,
+                    ("B-only", b.source_uri, HASH_B_V1, TENANT_B),
+                )
+
+        # Mid-flight conflict appearance with empty response still flags conflict.
+        t_mid_empty = FakeTransport(_ok_response([]))
+        out_mid_empty = _build_connector(
+            FakeMappingStore([[a], [a, b]]),
+            t_mid_empty,
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(t_mid_empty.call_count, 1)
+        self.assertEqual(out_mid_empty.status, "UNKNOWN")
+        self.assertEqual(out_mid_empty.reason_code, "CROSS_TENANT_KEY_CONFLICT")
+        self.assertTrue(out_mid_empty.isolation_breach)
+        self.assertEqual(out_mid_empty.verified_citations, ())
+
+        # Revoked or disallowed-purpose B on the same key STILL blocks pre-read with zero transport.
+        for label, bad_b in (
+            ("revoked_b", replace(b, revoked_at=_iso(T_NOW))),
+            ("disallowed_purpose_b", replace(b, source_context_purpose="live_quote")),
+        ):
+            with self.subTest(conflict_with_inactive=label):
+                t_bad_b = FakeTransport(_ok_response([_make_chunk(b, content="B-only")]))
+                out_bad_b = _build_connector(
+                    FakeMappingStore([[a, bad_b], [a]]),
+                    t_bad_b,
+                ).retrieve(_make_scope(), "入住政策")
+                self.assertEqual(t_bad_b.call_count, 0)
+                self.assertEqual(out_bad_b.status, "UNKNOWN")
+                self.assertEqual(out_bad_b.reason_code, "CROSS_TENANT_KEY_CONFLICT")
+                self.assertTrue(out_bad_b.isolation_breach)
+                self.assertEqual(out_bad_b.verified_citations, ())
+                self._assert_no_unauthorized_leak(out_bad_b, conflict_forbidden)
+
+        # Duplicate same-tenant entries plus Tenant B on same key MUST still report cross-tenant conflict.
+        a_dup = replace(a, source=SOURCE_A_2, source_hash=HASH_A_2)
+        t_dup_cross = FakeTransport(_ok_response([_make_chunk(b, content="B-only")]))
+        out_dup_cross = _build_connector(
+            FakeMappingStore([[a, a_dup, b], [a]]),
+            t_dup_cross,
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(t_dup_cross.call_count, 0)
+        self.assertEqual(out_dup_cross.status, "UNKNOWN")
+        self.assertEqual(out_dup_cross.reason_code, "CROSS_TENANT_KEY_CONFLICT")
+        self.assertTrue(out_dup_cross.isolation_breach)
+        self._assert_no_unauthorized_leak(out_dup_cross, conflict_forbidden)
+
+        # Control: only Tenant B mapping (no Tenant A collision) -> NO_ANSWER / NO_ELIGIBLE_DATASETS.
+        t_only_b = FakeTransport(_ok_response([_make_chunk(b, content="B-only")]))
+        out_only_b = _build_connector(
+            FakeMappingStore([[b], [b]]),
+            t_only_b,
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(t_only_b.call_count, 0)
+        self.assertEqual(out_only_b.status, "NO_ANSWER")
+        self.assertEqual(out_only_b.reason_code, "NO_ELIGIBLE_DATASETS")
+        self.assertFalse(out_only_b.isolation_breach)
+
+        # 2. Mixed legitimate document + conflicted pair (separate-dataset and same-dataset).
+        mixed_scenarios = [
+            (
+                "separate_dataset",
+                "ds-tenant-a-safe",
+                "doc-a-ok",
+                "ds-shared",
+                "doc-shared",
+                True,
+            ),
+            (
+                "same_dataset",
+                "ds-tenant-a",
+                "doc-a-ok",
+                "ds-tenant-a",
+                "doc-shared",
+                False,
+            ),
+        ]
+        for sc_label, safe_ds, safe_doc, conf_ds, conf_doc, check_conf_ds in mixed_scenarios:
+            a_ok = _make_mapping(
+                dataset_id=safe_ds,
+                document=safe_doc,
+                document_name="safe-a.pdf",
+                source_uri="https://docs.example.invalid/a/safe-a.pdf",
+                source_hash=HASH_A_V1,
+            )
+            a_conf = _make_mapping(
+                dataset_id=conf_ds,
+                document=conf_doc,
+                document_name="shared-policy.pdf",
+                source=SOURCE_A_2,
+                source_uri="https://docs.example.invalid/a/shared-policy.pdf",
+                source_hash=HASH_A_2,
+            )
+            b_conf = _make_mapping(
+                tenant_id=TENANT_B,
+                store=STORE_B,
+                dataset_id=conf_ds,
+                document=conf_doc,
+                document_name="shared-policy.pdf",
+                source=SOURCE_B,
+                source_uri="https://docs.example.invalid/b/shared-policy.pdf",
+                source_hash=HASH_B_V1,
+            )
+            chunk_ok = _make_chunk(
+                a_ok,
+                chunk_id="c-safe-a",
+                document_keyword="safe-a.pdf",
+                content="SAFE-A-CONTENT",
+            )
+            chunk_b_conf = _make_chunk(
+                b_conf,
+                chunk_id="c-conf-b",
+                document_keyword="shared-policy.pdf",
+                content="B-only",
+            )
+            forbidden_mixed = (
+                "B-only",
+                b_conf.source_uri,
+                HASH_B_V1,
+                TENANT_B,
+                conf_doc,
+                "c-conf-b",
+                "shared-policy.pdf",
+            )
+            if check_conf_ds:
+                forbidden_mixed = forbidden_mixed + (conf_ds,)
+
+            for snap_label, post_snap in (
+                ("vanishing_postread", [a_ok, a_conf]),
+                ("persistent_conflict", [a_ok, a_conf, b_conf]),
+            ):
+                snaps = [[a_ok, a_conf, b_conf], post_snap]
+                # Clean response: only safe_doc is bound and returned.
+                with self.subTest(mixed=sc_label, snap=snap_label, resp="clean"):
+                    t_clean = FakeTransport(_ok_response([chunk_ok]))
+                    out_clean = _build_connector(
+                        FakeMappingStore(snaps),
+                        t_clean,
+                    ).retrieve(_make_scope(), "入住政策")
+                    self.assertEqual(t_clean.call_count, 1)
+                    self.assertEqual(t_clean.requests[0].body["document_ids"], [safe_doc])
+                    self.assertEqual(t_clean.requests[0].body["dataset_ids"], [safe_ds])
+                    self.assertEqual(out_clean.request_document_ids, (safe_doc,))
+                    self.assertEqual(out_clean.status, "FOUND")
+                    self.assertEqual(out_clean.reason_code, "OK")
+                    self.assertFalse(out_clean.isolation_breach)
+                    self.assertEqual(
+                        [c.document_id for c in out_clean.verified_citations],
+                        [safe_doc],
+                    )
+                    check_knowledge(
+                        out_clean.knowledge_result,
+                        mapping=[a_ok.to_dataset_mapping()],
+                        tenant_id=TENANT_A,
+                        store=STORE_A,
+                        channel="LINE",
+                        purpose="POLICY",
+                        visibility="traveler_visible",
+                        now=_iso(T_NOW),
+                    )
+                    self._assert_no_unauthorized_leak(out_clean, forbidden_mixed)
+
+                # Rogue & mixed responses: conflicted chunk fails closed even when post-read lost B.
+                for resp_label, resp_chunks, conf_idx in (
+                    ("only_b_conflict", [chunk_b_conf], 0),
+                    ("mixed_ok_and_b_conflict", [chunk_ok, chunk_b_conf], 1),
+                ):
+                    with self.subTest(mixed=sc_label, snap=snap_label, resp=resp_label):
+                        t_rogue = FakeTransport(_ok_response(resp_chunks))
+                        out_rogue = _build_connector(
+                            FakeMappingStore(snaps),
+                            t_rogue,
+                        ).retrieve(_make_scope(), "入住政策")
+                        self.assertEqual(t_rogue.call_count, 1)
+                        self.assertEqual(t_rogue.requests[0].body["document_ids"], [safe_doc])
+                        self.assertEqual(out_rogue.status, "UNKNOWN")
+                        self.assertEqual(out_rogue.reason_code, "CROSS_TENANT_BREACH")
+                        self.assertTrue(out_rogue.isolation_breach)
+                        self.assertEqual(out_rogue.verified_citations, ())
+                        self.assertEqual(out_rogue.knowledge_result["citations"], [])
+                        conf_rejected = [
+                            r for r in out_rogue.rejected_chunks if r.chunk_index == conf_idx
+                        ]
+                        self.assertEqual(len(conf_rejected), 1)
+                        self.assertTrue(conf_rejected[0].isolation_breach)
+                        self.assertIn("CROSS_TENANT_MAPPING", conf_rejected[0].reasons)
+                        self._assert_no_unauthorized_leak(out_rogue, forbidden_mixed)
+
+        # 3. Same-tenant ambiguous key ([[a1, a2], [a1]]).
+        a1 = _make_mapping(
+            dataset_id="ds-tenant-a",
+            document="doc-ambig",
+            document_name="ambig.pdf",
+            source_hash=HASH_A_V1,
+        )
+        a2 = _make_mapping(
+            dataset_id="ds-tenant-a",
+            document="doc-ambig",
+            document_name="ambig.pdf",
+            source=SOURCE_A_2,
+            source_uri="https://docs.example.invalid/a/ambig-v2.pdf",
+            source_hash=HASH_A_2,
+        )
+        t_ambig_only = FakeTransport(_ok_response([_make_chunk(a1, document_keyword="ambig.pdf", content="AMBIG-SECRET")]))
+        out_ambig_only = _build_connector(
+            FakeMappingStore([[a1, a2], [a1]]),
+            t_ambig_only,
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(t_ambig_only.call_count, 0)
+        self.assertEqual(out_ambig_only.status, "UNKNOWN")
+        self.assertEqual(out_ambig_only.reason_code, "AMBIGUOUS_MAPPING")
+        self.assertFalse(out_ambig_only.isolation_breach)
+        self.assertEqual(out_ambig_only.verified_citations, ())
+        self._assert_no_unauthorized_leak(out_ambig_only, ("AMBIG-SECRET", "doc-ambig", "ambig.pdf"))
+
+        # Mixed with valid doc when duplicate disappears in post-read: chunk for ambiguous key still rejected.
+        a_valid = _make_mapping(
+            dataset_id="ds-tenant-a",
+            document="doc-a-valid",
+            document_name="valid.pdf",
+        )
+        t_ambig_mixed = FakeTransport(
+            _ok_response(
+                [
+                    _make_chunk(a_valid, chunk_id="c-valid", document_keyword="valid.pdf", content="VALID-A"),
+                    _make_chunk(a1, chunk_id="c-ambig", document_keyword="ambig.pdf", content="AMBIG-SECRET"),
+                ]
+            )
+        )
+        out_ambig_mixed = _build_connector(
+            FakeMappingStore([[a_valid, a1, a2], [a_valid, a1]]),
+            t_ambig_mixed,
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(t_ambig_mixed.call_count, 1)
+        self.assertEqual(t_ambig_mixed.requests[0].body["document_ids"], ["doc-a-valid"])
+        self.assertEqual(out_ambig_mixed.status, "FOUND")
+        self.assertEqual([c.document_id for c in out_ambig_mixed.verified_citations], ["doc-a-valid"])
+        self.assertEqual(len(out_ambig_mixed.rejected_chunks), 1)
+        self.assertIn("UNBOUND_DOCUMENT", out_ambig_mixed.rejected_chunks[0].reasons)
+        self.assertIn("AMBIGUOUS_MAPPING", out_ambig_mixed.rejected_chunks[0].reasons)
+        self._assert_no_unauthorized_leak(
+            out_ambig_mixed,
+            ("AMBIG-SECRET", "c-ambig", "doc-ambig", "ambig.pdf", a2.source_uri, HASH_A_2),
+        )
+
     def test_holdout_scorer_compatibility_and_zero_leakage(self) -> None:
         map_a = _make_mapping(tenant_id=TENANT_A, store=STORE_A, dataset_id="ds-tenant-a", source=SOURCE_A)
         map_b = _make_mapping(

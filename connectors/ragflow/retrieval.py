@@ -34,6 +34,9 @@ GCP 部署與真實引擎品質量測仍保留於母卡 ``RAG-ENGINE-01``。
   不會被執行，因此本連接器**不依賴** ``metadata_condition`` 作為第二層強制隔離閘門
   （呼叫端仍禁止指定或覆寫）。權威隔離與版本綁定來自服務端綁定的
   ``dataset_ids`` + ``document_ids``、檢索前後 ``(dataset_id, document)`` 配對交集、
+  前讀即保留的跨租戶 ``(dataset_id, document)`` 鍵衝突（含 ``indexed_document``）
+  與歧義排除判定（僅有衝突配對時零傳輸並回 ``UNKNOWN`` / ``CROSS_TENANT_KEY_CONFLICT``；
+  後讀衝突消失仍不得接受，相關回傳一律 fail-closed 為 ``CROSS_TENANT_BREACH``）、
   可核實的 ``IndexedDocumentVersion`` 索引文件版本連結，以及 ``check_knowledge``。
 - 每次檢索前後皆強制核對 ``source_context_purpose`` 與 ``(scope.actor_role, scope.visibility)``
   （對齊 ``services/source_context/service.py::lookup`` 與 ``services/source_context/install.sql::read_fact``）：
@@ -894,6 +897,22 @@ def _source_context_purpose_reasons(
     return reasons
 
 
+def _is_other_tenant_mapping(
+    mapping: TrustedSourceMapping,
+    scope: ServerRetrievalScope,
+) -> bool:
+    return (
+        mapping.tenant_id != scope.tenant_id
+        or mapping.store["tenant_id"] != scope.tenant_id
+        or mapping.source["tenant_id"] != scope.tenant_id
+        or (mapping.approval is not None and mapping.approval["tenant_id"] != scope.tenant_id)
+        or (
+            mapping.indexed_document is not None
+            and mapping.indexed_document.tenant_id != scope.tenant_id
+        )
+    )
+
+
 def _mapping_scope_and_governance_reasons(
     mapping: TrustedSourceMapping,
     scope: ServerRetrievalScope,
@@ -903,12 +922,7 @@ def _mapping_scope_and_governance_reasons(
     reasons: list[str] = []
     cross_tenant = False
 
-    if (
-        mapping.tenant_id != scope.tenant_id
-        or mapping.store["tenant_id"] != scope.tenant_id
-        or mapping.source["tenant_id"] != scope.tenant_id
-        or (mapping.approval is not None and mapping.approval["tenant_id"] != scope.tenant_id)
-    ):
+    if _is_other_tenant_mapping(mapping, scope):
         reasons.append("CROSS_TENANT_MAPPING")
         cross_tenant = True
     if mapping.store != scope.store:
@@ -1195,6 +1209,9 @@ class RagflowRetrievalConnector(Connector):
         retrieved_at: datetime,
         verified_at: datetime,
         retrieved_at_iso: str,
+        pre_other_tenant_keys: frozenset[tuple[str, str]] = frozenset(),
+        pre_other_tenant_doc_ids: frozenset[str] = frozenset(),
+        pre_ambiguous_keys: frozenset[tuple[str, str]] = frozenset(),
     ) -> tuple[
         list[VerifiedCitation],
         list[RejectedChunk],
@@ -1202,29 +1219,31 @@ class RagflowRetrievalConnector(Connector):
         bool,
         bool,
         bool,
+        bool,
     ]:
-        other_tenant_by_key: dict[tuple[str, str], list[TrustedSourceMapping]] = {}
-        other_tenant_doc_ids: set[str] = set()
+        other_tenant_keys: set[tuple[str, str]] = set(pre_other_tenant_keys)
+        other_tenant_doc_ids: set[str] = set(pre_other_tenant_doc_ids)
         same_tenant_by_key: dict[tuple[str, str], list[TrustedSourceMapping]] = {}
 
         for mapping in post_all_mappings:
             key = (mapping.dataset_id, mapping.document)
-            is_other = (
-                mapping.tenant_id != scope.tenant_id
-                or mapping.store["tenant_id"] != scope.tenant_id
-                or mapping.source["tenant_id"] != scope.tenant_id
-                or (mapping.approval is not None and mapping.approval["tenant_id"] != scope.tenant_id)
-            )
-            if is_other:
-                other_tenant_by_key.setdefault(key, []).append(mapping)
+            if _is_other_tenant_mapping(mapping, scope):
+                other_tenant_keys.add(key)
                 other_tenant_doc_ids.add(mapping.document)
+                if mapping.indexed_document is not None:
+                    other_tenant_keys.add(
+                        (mapping.indexed_document.dataset_id, mapping.indexed_document.document_id)
+                    )
+                    other_tenant_doc_ids.add(mapping.indexed_document.document_id)
             else:
                 same_tenant_by_key.setdefault(key, []).append(mapping)
 
         post_eligible_mappings: list[TrustedSourceMapping] = []
-        ambiguous_keys: set[tuple[str, str]] = set()
+        ambiguous_keys: set[tuple[str, str]] = set(pre_ambiguous_keys)
         for key, items in same_tenant_by_key.items():
-            if len(items) > 1:
+            if key in other_tenant_keys:
+                continue
+            if len(items) > 1 or key in ambiguous_keys:
                 ambiguous_keys.add(key)
                 continue
             item = items[0]
@@ -1233,6 +1252,8 @@ class RagflowRetrievalConnector(Connector):
             )
             if not reasons and not cross_tenant and key in bound_mappings:
                 post_eligible_mappings.append(item)
+
+        saw_post_bound_conflict = any(key in other_tenant_keys for key in bound_mappings)
 
         verified: list[VerifiedCitation] = []
         rejected: list[RejectedChunk] = []
@@ -1312,7 +1333,7 @@ class RagflowRetrievalConnector(Connector):
             ):
                 pair_key = (resolved_dataset_id, document_id)
                 reasons.append("UNBOUND_DOCUMENT")
-                if pair_key in other_tenant_by_key or document_id in other_tenant_doc_ids:
+                if pair_key in other_tenant_keys or document_id in other_tenant_doc_ids:
                     reasons.append("CROSS_TENANT_DOCUMENT")
                     chunk_breach = True
 
@@ -1349,7 +1370,7 @@ class RagflowRetrievalConnector(Connector):
             mapping_eligible = False
             if resolved_dataset_id is not None and document_id is not None:
                 key = (resolved_dataset_id, document_id)
-                if key in other_tenant_by_key:
+                if key in other_tenant_keys:
                     reasons.append("CROSS_TENANT_MAPPING")
                     chunk_breach = True
                 elif key in ambiguous_keys:
@@ -1490,6 +1511,7 @@ class RagflowRetrievalConnector(Connector):
             isolation_breach,
             saw_index_lag,
             saw_missing_provenance,
+            saw_post_bound_conflict,
         )
 
     def retrieve(
@@ -1527,23 +1549,34 @@ class RagflowRetrievalConnector(Connector):
         pre_now_iso = _format_timestamp(pre_now)
         pre_mappings = tuple(self._mapping_store.list_mappings(scope))
 
+        pre_other_tenant_keys: set[tuple[str, str]] = set()
+        pre_other_tenant_doc_ids: set[str] = set()
         pre_grouped: dict[tuple[str, str], list[TrustedSourceMapping]] = {}
         for mapping in pre_mappings:
             if not isinstance(mapping, TrustedSourceMapping):
                 raise ValueError("mapping_store must return TrustedSourceMapping instances")
-            if (
-                mapping.tenant_id != scope.tenant_id
-                or mapping.store["tenant_id"] != scope.tenant_id
-                or mapping.source["tenant_id"] != scope.tenant_id
-                or (mapping.approval is not None and mapping.approval["tenant_id"] != scope.tenant_id)
-            ):
+            key = (mapping.dataset_id, mapping.document)
+            if _is_other_tenant_mapping(mapping, scope):
+                pre_other_tenant_keys.add(key)
+                pre_other_tenant_doc_ids.add(mapping.document)
+                if mapping.indexed_document is not None:
+                    pre_other_tenant_keys.add(
+                        (mapping.indexed_document.dataset_id, mapping.indexed_document.document_id)
+                    )
+                    pre_other_tenant_doc_ids.add(mapping.indexed_document.document_id)
                 continue
-            pre_grouped.setdefault((mapping.dataset_id, mapping.document), []).append(mapping)
+            pre_grouped.setdefault(key, []).append(mapping)
 
         bound_mappings: dict[tuple[str, str], TrustedSourceMapping] = {}
+        pre_ambiguous_keys: set[tuple[str, str]] = set()
+        saw_pre_cross_tenant_conflict = False
         saw_pre_missing_provenance = False
-        for items in pre_grouped.values():
+        for key, items in pre_grouped.items():
+            if key in pre_other_tenant_keys:
+                saw_pre_cross_tenant_conflict = True
+                continue
             if len(items) != 1:
+                pre_ambiguous_keys.add(key)
                 continue
             item = items[0]
             reasons, cross_tenant = _mapping_scope_and_governance_reasons(item, scope, (pre_now,))
@@ -1551,26 +1584,38 @@ class RagflowRetrievalConnector(Connector):
                 if item.index_state == "INDEXED" and item.indexed_document is None:
                     saw_pre_missing_provenance = True
                     continue
-                bound_mappings[(item.dataset_id, item.document)] = item
+                bound_mappings[key] = item
 
         dataset_ids = tuple(sorted({ds for ds, _ in bound_mappings}))
         document_ids = tuple(sorted({doc for _, doc in bound_mappings}))
 
         if not bound_mappings:
+            if saw_pre_cross_tenant_conflict:
+                pre_status = "UNKNOWN"
+                pre_reason_code = "CROSS_TENANT_KEY_CONFLICT"
+                pre_isolation_breach = True
+            elif saw_pre_missing_provenance:
+                pre_status = "UNKNOWN"
+                pre_reason_code = "MISSING_INDEX_PROVENANCE"
+                pre_isolation_breach = False
+            elif pre_ambiguous_keys:
+                pre_status = "UNKNOWN"
+                pre_reason_code = "AMBIGUOUS_MAPPING"
+                pre_isolation_breach = False
+            else:
+                pre_status = "NO_ANSWER"
+                pre_reason_code = "NO_ELIGIBLE_DATASETS"
+                pre_isolation_breach = False
             return self._finalize_outcome(
                 scope=scope,
-                status="UNKNOWN" if saw_pre_missing_provenance else "NO_ANSWER",
-                reason_code=(
-                    "MISSING_INDEX_PROVENANCE"
-                    if saw_pre_missing_provenance
-                    else "NO_ELIGIBLE_DATASETS"
-                ),
+                status=pre_status,
+                reason_code=pre_reason_code,
                 verified_citations=(),
                 rejected_chunks=(),
                 eligible_mappings=(),
                 verified_at_iso=pre_now_iso,
                 retryable=False,
-                isolation_breach=False,
+                isolation_breach=pre_isolation_breach,
                 request_dataset_ids=(),
                 request_document_ids=(),
                 http_status=None,
@@ -1713,6 +1758,7 @@ class RagflowRetrievalConnector(Connector):
             isolation_breach,
             saw_index_lag,
             saw_missing_provenance,
+            saw_post_bound_conflict,
         ) = self._verify_chunks(
             raw_chunks=data["chunks"],
             scope=scope,
@@ -1722,6 +1768,9 @@ class RagflowRetrievalConnector(Connector):
             retrieved_at=retrieved_at,
             verified_at=verified_at,
             retrieved_at_iso=retrieved_at_iso,
+            pre_other_tenant_keys=frozenset(pre_other_tenant_keys),
+            pre_other_tenant_doc_ids=frozenset(pre_other_tenant_doc_ids),
+            pre_ambiguous_keys=frozenset(pre_ambiguous_keys),
         )
 
         # 8. Assemble outcome & unconditionally pass thread_scope.check_knowledge.
@@ -1734,6 +1783,11 @@ class RagflowRetrievalConnector(Connector):
             status = "FOUND"
             reason_code = "OK"
             retryable = False
+        elif saw_post_bound_conflict:
+            status = "UNKNOWN"
+            reason_code = "CROSS_TENANT_KEY_CONFLICT"
+            retryable = False
+            isolation_breach = True
         elif saw_index_lag or any(m.is_index_lagging() for m in post_eligible_mappings):
             status = "UNKNOWN"
             reason_code = "INDEX_LAG"
