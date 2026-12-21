@@ -41,7 +41,11 @@ def register_session(conn, *, thread_id, conversation_id, session_id, account_id
         if not conn.execute("""SELECT 1 FROM channel_conversation WHERE
                 (tenant_id,id,thread_id,account_id,channel,external_ref)=(%s,%s,%s,%s,%s,%s)""", room).fetchone():
             raise ValueError("conversation binding")
-        conn.execute("INSERT INTO channel_session VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        conn.execute("""INSERT INTO channel_session
+                     (tenant_id,id,thread_id,conversation_id,account_id,channel,provider_ref,
+                      case_id,consent_id,voice_id,status)
+                     VALUES (%s,%s,%s,%s,%s,%s,%s,
+                             %s,%s,%s,%s)""",
                      (tenant, session_id, thread_id, conversation_id, account_id, channel, provider_ref,
                       session_case, consent_id, session_id if channel == "VOICE" else None, status))
 
