@@ -198,3 +198,23 @@ def test_lease_delivery_and_mapping(conn, stores):
         full_v1.record_source(conn, dict(source, usage="HISTORICAL_ONLY"), version_id=version, revision=2,
                               fragment_ref="withdrawn", confirmed=True)
         assert thread_scope.current_datasets(conn, **scope) == []
+
+
+def test_provider_retry_and_conflict(conn, stores):
+    actor, x, other = stores
+    thread = uid()
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        sid, account, _ = room(conn, x, "WEB", thread, [x["case"]])
+        event = inbound(x, sid, 1)
+        args = dict(thread_id=thread, account_id=account, expected_revision=0)
+        with pytest.raises(ValueError, match="account"):
+            repo.append_event(conn, **dict(args, account_id=other["account"]), event=event)
+        with pytest.raises(ValueError, match="tenant_id"):
+            repo.append_event(conn, **args, event=dict(event, content_ref=ref(other, uid())))
+        assert repo.append_event(conn, **args, event=event) == "CREATED"
+        retry = dict(event, event_id=uid(), sequence=2, aggregate_version=2, received_at=END)
+        assert repo.append_event(conn, **args, event=retry) == "DUPLICATE"
+        assert repo.append_event(conn, **args, event=dict(retry, content_hash="f"*64)) == "CONFLICT"
+        assert conn.execute("SELECT processing_status FROM inbox_event").fetchall() == [("QUARANTINED",)]
+        assert conn.execute("SELECT conflicting_hash FROM inbox_event_conflict").fetchall() == [("f"*64,)]
+        assert conn.execute("SELECT id::text FROM conversation_event").fetchall() == [(event["event_id"],)]

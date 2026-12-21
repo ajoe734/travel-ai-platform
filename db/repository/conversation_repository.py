@@ -4,7 +4,7 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 from db.repository import outbox_inbox_repository as messages
-from specs.full_v1.shared.validation import validate
+from specs.full_v1.shared.validation import _check_scope, validate
 
 
 def scope(conn):
@@ -77,6 +77,33 @@ def _history(conn, tenant, environment, thread_id):
                 conversations=rooms, sessions=sessions, events=events, revision=len(events))
 
 
+def _redelivery(conn, tenant, environment, thread_id, account_id, event):
+    """網路重送可分配新的內部 ID 與接收位置，仍須逐項比對來源內容與歸屬。"""
+    if "source_event_id" not in event:
+        return None
+    _check_scope(event, tenant)
+    row = conn.execute(
+        """SELECT i.id,e.thread_id::text,e.envelope FROM inbox_event i JOIN conversation_event e
+             ON (e.tenant_id,e.inbox_id)=(i.tenant_id,i.id)
+           WHERE i.tenant_id=%s AND i.connector_account_id=%s AND i.environment=%s
+             AND i.producer=%s AND i.source_event_id=%s FOR UPDATE OF i""",
+        (tenant, account_id, environment, event["producer"], event["source_event_id"])).fetchone()
+    if not row:
+        return None
+    inbox_id, original_thread, prior = row
+    local = {"event_id", "sequence", "aggregate_version", "received_at", "correlation_id"}
+    if original_thread == str(thread_id) and all(
+            prior.get(k) == event.get(k) for k in (prior.keys() | event.keys()) - local):
+        return "DUPLICATE"
+    conn.execute("""INSERT INTO inbox_event_conflict
+                    (tenant_id,id,inbox_event_id,conflicting_hash,conflicting_payload)
+                    VALUES (%s,%s,%s,%s,%s)""",
+                 (tenant, uuid4(), inbox_id, event["content_hash"], Jsonb({"event_id": event["event_id"]})))
+    conn.execute("UPDATE inbox_event SET processing_status='QUARANTINED' WHERE tenant_id=%s AND id=%s",
+                 (tenant, inbox_id))
+    return "CONFLICT"
+
+
 def append_event(conn, *, thread_id, account_id, expected_revision, event):
     """回傳 CREATED、DUPLICATE 或 CONFLICT。衝突須提交隔離紀錄，不送出第二次操作。"""
     tenant, environment = lock_thread(conn, thread_id)
@@ -87,6 +114,9 @@ def append_event(conn, *, thread_id, account_id, expected_revision, event):
     room = next(r for r in record["conversations"] if r["conversation"] == session["conversation"])
     if room["account"]["id"] != str(account_id):
         raise ValueError("account")
+    outcome = _redelivery(conn, tenant, environment, thread_id, account_id, event)
+    if outcome:
+        return outcome
     if event in record["events"]:
         return "DUPLICATE"
     if expected_revision != record["revision"]:
@@ -94,6 +124,16 @@ def append_event(conn, *, thread_id, account_id, expected_revision, event):
     record["events"].append(event)
     record["revision"] += 1
     validate(record, tenant_id=tenant, environment=environment)
+    for evidence in event.get("evidence_links", []):
+        source = evidence["source"]
+        if source["scope"]["id"] != tenant or not conn.execute(
+                """SELECT FROM source_version v JOIN source_account a
+                   ON (a.tenant_id,a.id)=(v.tenant_id,v.account_id)
+                   WHERE v.tenant_id=%s AND v.account_id=%s AND a.source_id=%s AND v.external_ref=%s
+                     AND v.source_revision=%s AND v.purpose=%s AND v.observed_at=%s AND v.usage=%s""",
+                (tenant, source["account"]["id"], source["source"]["id"], source["external_ref"],
+                 source["source_revision"], source["purpose"], source["observed_at"], source["usage"])).fetchone():
+            raise ValueError("evidence source")
     kind = event["event_type"]
     if kind in ("AI_RESPONSE", "HUMAN_RESPONSE"):
         lease = conn.execute("""SELECT owner_id::text,owner_epoch,state,expires_at>clock_timestamp()

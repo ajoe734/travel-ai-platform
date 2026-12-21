@@ -13,6 +13,17 @@ CREATE INDEX thread_case_lookup ON thread_case(tenant_id,case_id);
 INSERT INTO conversation_thread SELECT DISTINCT tenant_id,conversation_id FROM case_conversation;
 INSERT INTO thread_case SELECT tenant_id,conversation_id,case_id FROM case_conversation;
 
+-- 未有任何房間的舊案逐案隔離，訂單與舊通話仍由 case_id 查回。
+WITH unlinked AS MATERIALIZED (
+    SELECT c.tenant_id,c.id AS case_id,gen_random_uuid() AS thread_id FROM case_record c
+    WHERE NOT EXISTS (SELECT FROM case_conversation r WHERE r.tenant_id=c.tenant_id AND r.case_id=c.id)
+), inserted AS (
+    INSERT INTO conversation_thread SELECT tenant_id,thread_id FROM unlinked RETURNING tenant_id,id
+)
+INSERT INTO thread_case SELECT u.tenant_id,u.thread_id,u.case_id FROM unlinked u
+    JOIN inserted i ON (i.tenant_id,i.id)=(u.tenant_id,u.thread_id);
+
+ALTER TABLE customer_consent ADD CONSTRAINT thread_consent UNIQUE (tenant_id,case_id,id);
 ALTER TABLE source_account ADD CONSTRAINT thread_account UNIQUE (tenant_id,id,channel);
 ALTER TABLE voice_session ADD CONSTRAINT thread_voice UNIQUE (tenant_id,id,case_id,provider_session_ref);
 ALTER TABLE voice_turn ADD CONSTRAINT thread_turn UNIQUE (tenant_id,id,session_id);
@@ -40,6 +51,8 @@ CREATE TABLE channel_session (
         REFERENCES channel_conversation(tenant_id,id,thread_id,account_id,channel),
     FOREIGN KEY (tenant_id,thread_id,case_id) REFERENCES thread_case,
     FOREIGN KEY (tenant_id,case_id,conversation_id) REFERENCES case_conversation,
+    CHECK (consent_id IS NULL OR case_id IS NOT NULL),
+    FOREIGN KEY (tenant_id,case_id,consent_id) REFERENCES customer_consent(tenant_id,case_id,id),
     FOREIGN KEY (tenant_id,voice_id,case_id,provider_ref)
         REFERENCES voice_session(tenant_id,id,case_id,provider_session_ref)
 );
@@ -89,8 +102,16 @@ CREATE TABLE conversation_event (
     work_id uuid GENERATED ALWAYS AS ((envelope#>>'{work,id}')::uuid) STORED,
     task_id uuid GENERATED ALWAYS AS ((envelope#>>'{task,id}')::uuid) STORED,
     turn_id uuid GENERATED ALWAYS AS ((envelope#>>'{segment,turn,id}')::uuid) STORED,
-    CHECK ((envelope->>'tenant_id')::uuid=tenant_id AND sequence>0 AND channel_sequence>0
+    consent_id uuid GENERATED ALWAYS AS ((envelope#>>'{consent,id}')::uuid) STORED,
+    approval_id uuid GENERATED ALWAYS AS ((envelope#>>'{approval,id}')::uuid) STORED,
+    CHECK (consent_id IS NULL OR case_id IS NOT NULL),
+    FOREIGN KEY (tenant_id,case_id,consent_id) REFERENCES customer_consent(tenant_id,case_id,id),
+    FOREIGN KEY (tenant_id,approval_id) REFERENCES approval_record,
+    CHECK (envelope ?& ARRAY['tenant_id','aggregate_version','schema_version','content_hash','retention']
+           AND (envelope->>'tenant_id')::uuid=tenant_id AND sequence>0 AND channel_sequence>0
            AND sequence=(envelope->>'aggregate_version')::bigint),
+    CHECK (NOT jsonb_path_exists(envelope, '$.**.tenant_id ? (@ != $store)',
+                                 jsonb_build_object('store',tenant_id::text))),
     CHECK (grant_id IS NULL OR case_id IS NOT NULL),
     CHECK ((inbox_id IS NOT NULL)=(envelope ? 'source_event_id')),
     CHECK (event_type<>'TOOL_RECEIPT' OR (work_id IS NOT NULL AND task_id IS NOT NULL AND case_id IS NOT NULL)),
