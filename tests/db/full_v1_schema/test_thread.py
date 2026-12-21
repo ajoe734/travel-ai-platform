@@ -10,6 +10,7 @@ from db.repository import (
     case_repository,
     conversation_repository as repo,
     db,
+    fulfillment_repository,
     full_v1,
     outbox_inbox_repository as messages,
     voice_repository,
@@ -201,6 +202,12 @@ def test_canonical_inbox_projection_serializes_cross_text_voice_and_survives_res
     thread = uid()
     store = dict(tenant_id=x["store"], actor_id=actor)
     with full_v1.store_transaction(conn, **store):
+        quote_id = uid()
+        fulfillment_repository.create_quote_snapshot(
+            conn, tenant_id=x["store"], quote_id=quote_id, case_id=x["case"],
+            content={"revision": "newer-authoritative-quote"}, content_hash="f" * 64,
+            total_amount_minor_units="100", total_currency="TWD", total_currency_scale_ref="scale-v1",
+        )
         text_session, text_account, _ = room(conn, x, "WEB", thread, [x["case"]])
         voice_session, voice_account, _ = room(conn, x, "VOICE", thread, [x["case"]])
         text_source, voice_source = uid(), uid()
@@ -261,6 +268,14 @@ def test_canonical_inbox_projection_serializes_cross_text_voice_and_survives_res
             "SELECT id::text,raw_hash,processing_status FROM inbox_event WHERE tenant_id=%s ORDER BY id",
             (x["store"],),
         ).fetchall()
+        quote = fresh.execute(
+            "SELECT content,content_hash FROM quote_snapshot WHERE tenant_id=%s AND id=%s",
+            (x["store"], quote_id),
+        ).fetchone()
+        demand_revision = fresh.execute(
+            "SELECT demand_revision FROM case_record WHERE tenant_id=%s AND id=%s",
+            (x["store"], x["case"]),
+        ).fetchone()
     assert [row[0] for row in events] == [1, 2]
     assert {row[1] for row in events} == {1}
     assert {row[2] for row in events} == {text_account, voice_account}
@@ -272,6 +287,8 @@ def test_canonical_inbox_projection_serializes_cross_text_voice_and_survives_res
     # ``project_inbound_event`` intentionally leaves receipt lifecycle to
     # receive_inbound_message; no projection path may overwrite its capture.
     assert {row[2] for row in inboxes} == {"RECEIVED"}
+    assert quote == ({"revision": "newer-authoritative-quote"}, "f" * 64)
+    assert demand_revision == (1,)
 
 
 def test_lease_delivery_and_mapping(conn, stores):
