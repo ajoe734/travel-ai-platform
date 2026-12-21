@@ -114,6 +114,12 @@ def test_read_replay_requires_same_payload_and_delivery_binding():
     confirmed = apply(channel, binding, delivered.thread, original, event=411)
     key = (TENANT, channel.account_id, "MOCK", channel.producer, "read-1")
     known = {key: confirmed.read_replay}
+    assert confirmed.read_replay is not None
+    assert confirmed.read_replay.payload_hash
+    assert confirmed.read_replay.session_id == binding.session_id
+    assert confirmed.read_replay.response_event_id == REPLY
+    assert confirmed.read_replay.attempt == 1
+    assert confirmed.read_replay.external_ref == "web-msg-1"
 
     duplicate = apply(channel, binding, delivered.thread, deepcopy(original), event=412, known_read_receipts=known)
     assert duplicate.outcome == "DUPLICATE"
