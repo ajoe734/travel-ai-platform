@@ -10,7 +10,10 @@ from db.repository import full_v1
 from db.repository.full_v1 import thread_scope
 from db.seeds import full_v1 as seed
 from services.conversations.delivery import DeliveryReceipt, submit_customer_reply
+from services.conversations.durable import IdentityIds, PersistentIdentityResolver, queue_customer_reply
+from services.conversations.handoff import AiOutput
 from services.conversations.identity_link import IdentityLinkDenied
+from services.conversations.identity_resolution import Subject
 from tests.db.full_v1_authorization.test_identity_link_reader import _binding, _grant, _room
 
 
@@ -186,3 +189,49 @@ def test_expired_grant_denies_provider_before_submit(conn, delivery_scope):
             submit=lambda: sent.append("provider"),
         )
     assert sent == []
+
+
+def test_queue_customer_reply_appends_intent_for_current_matching_binding(conn, delivery_scope):
+    actor, x, binding, link = delivery_scope
+    ids = IdentityIds(
+        link["identity"]["link"]["id"], link["identity"]["conversation"]["id"],
+        link["identity"]["channel_identity"]["id"], link["identity"]["subject"]["id"], uid(),
+        link["identity"]["proof"]["id"],
+    )
+    subject = Subject(x["store"], "trusted-web", ids.subject_id)
+    resolver = PersistentIdentityResolver(conn, lambda value: ids if value == subject else None)
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        text = queue_customer_reply(
+            conn, subject=subject, output=AiOutput(x["store"], x["case"], "REPLY", uid(), 0),
+            resolver=resolver, event_id=uid(), occurred_at="2026-12-21T10:00:00Z",
+            reply_kwargs={"locale": "zh-TW", "purpose": "COMPLAINT", "scale_for": lambda *_: 0},
+            reply_binding=binding,
+        )
+        assert text == "謝謝您反映問題。沒有訂單號也可以先說明發生的情況，請勿提供付款密碼。"
+        event = conn.execute(
+            "SELECT event_type,payload->>'thread_id',payload->>'identity_grant_id' FROM outbox_event "
+            "WHERE tenant_id=%s AND aggregate_id=%s AND event_type='Conversation.CustomerReplyRequested'",
+            (x["store"], x["case"]),
+        ).fetchone()
+    assert event == ("Conversation.CustomerReplyRequested", binding["thread"]["id"],
+                     binding["identity_grant"]["id"])
+
+
+def test_queue_customer_reply_rejects_subject_not_bound_to_grant(conn, delivery_scope):
+    actor, x, binding, link = delivery_scope
+    ids = IdentityIds(
+        link["identity"]["link"]["id"], link["identity"]["conversation"]["id"],
+        link["identity"]["channel_identity"]["id"], link["identity"]["subject"]["id"], uid(),
+        link["identity"]["proof"]["id"],
+    )
+    subject = Subject(x["store"], "trusted-web", uid())
+    resolver = PersistentIdentityResolver(conn, lambda _value: ids)
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor), pytest.raises(
+        PermissionError, match="subject or conversation",
+    ):
+        queue_customer_reply(
+            conn, subject=subject, output=AiOutput(x["store"], x["case"], "REPLY", uid(), 0),
+            resolver=resolver, event_id=uid(), occurred_at="2026-12-21T10:00:00Z",
+            reply_kwargs={"locale": "zh-TW", "purpose": "COMPLAINT", "scale_for": lambda *_: 0},
+            reply_binding=binding,
+        )
