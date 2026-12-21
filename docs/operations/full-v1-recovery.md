@@ -329,8 +329,34 @@ git show "$rev":services/voice/service.py | grep -n '    def '
 
 ### 唯讀證據與驗收紀錄
 
-[assess_retirement](../../services/ops/retirement.py) 接收已核實的 RetirementEvidence，按外部預期清冊逐組指定 tenant_id、channel、assessment_id。不可只遍歷收到的資料。每組限一份快照，不拼接或挑選重複列。每個批次的證據包須保留 caller 清冊、回填差異、停寫確認、重播及回退紀錄。函式不連線、不驗證外部憑證真偽，也不修改政策或執行退役。
+依步驟 1 的部署清冊建立獨立的 `expected`，每項為唯一的 `(tenant_id, channel, assessment_id)` 元組。保留原始列供偵測重複，不可先去重或從收到的快照反推清冊。將已核實的 `RetirementEvidence` 一次交給[整批入口](../../services/ops/retirement.py)。
+
+```python
+from services.ops.retirement import assess_retirement_inventory
+
+expected = [("north", "DIRECT", "window-3"), ("south", "DIRECT", "window-3")]
+result = assess_retirement_inventory(snapshots, expected=expected)
+by_scope = dict(result.groups)
+```
+
+1. 先查 `result.blockers`。遇到 `EMPTY_INVENTORY`、`INVALID_SCOPE` 或 `INVALID_SNAPSHOT_SCOPE`，回查部署清冊或快照來源。三個識別值均須為無首尾空白的非空字串。
+2. 按完整鍵查 `by_scope[key].blockers`。遇到 `MISSING_SNAPSHOT`，保留缺列並補取同組完整快照。遇到 `DUPLICATE_EXPECTED_SCOPE`、`AMBIGUOUS_SNAPSHOT` 或 `UNEXPECTED_SNAPSHOT`，隔離衝突或清冊外資料，向來源核對唯一版本，不挑列、不拼接。修正後重跑整批。
+3. 只有 `result.ready_for_review` 為真才送人工覆核。每組沿用 `assess_retirement`。每個批次的證據包須保留 caller 清冊、回填差異、停寫確認、重播及回退紀錄。函式不連線、不驗證外部憑證真偽，也不修改政策或執行退役。
 
 - remaining_callers 計仍可走舊入口的呼叫端。calls 取完整窗口內所有舊入口請求，含失敗與重試。必須有 RUNTIME 來源及 runtime_ref 指向同批次的現場查詢，覆蓋各副本、路由及背景工作，確認收集器正常且無缺段。靜態搜尋零命中、抽樣未見、無資料或日誌中斷一律留缺證。#285 的 structured_operation_log 不提供渠道統計，須以受控關聯資料核對渠道，不寫訊息、音訊或原鍵到日誌。
 - in_flight、pending、unknown 分別取未排空事件、待審與未知操作。五項計數均須明確為整數零，writes_stopped、migration_verified、replay_verified、rollback_verified 均須有同批證據才填 True。缺值、非法值、正數或未確認均列 blockers。ready_for_review 只代表可送人工覆核。
-- 基線無此判定，無舊版行為缺陷重現。[合成測試](../../tests/full_v1/ops/test_retirement.py) 於 `ece7fc5b02d057d71ec23e7515ab9d705d05c8fb` 執行 `python -m pytest -q tests/full_v1/ops/test_retirement.py`，51 通過、退出 0，含零值、缺證、活動、靜態來源、跨租戶／渠道／批次、重複列及輸入不變。最終版本以本卡 handoff、PR head、Codex2 獨審及同 SHA CI 對照，重跑 `python -m pytest -q tests/full_v1/ops` 和 `python3 scripts/validate_repository.py`。本卡未操作資料庫、真實供應商或現役環境。
+- #312 新增單組判定，無舊版行為缺陷重現。[合成測試](../../tests/full_v1/ops/test_retirement.py) 於 `ece7fc5b02d057d71ec23e7515ab9d705d05c8fb` 執行 `python -m pytest -q tests/full_v1/ops/test_retirement.py`，51 通過、退出 0，含零值、缺證、活動、靜態來源、跨租戶／渠道／批次、重複列及輸入不變。最終版本以本卡 handoff、PR head、Codex2 獨審及同 SHA CI 對照，重跑 `python -m pytest -q tests/full_v1/ops` 和 `python3 scripts/validate_repository.py`。本卡未操作資料庫、真實供應商或現役環境。
+
+
+#### FV1-RECOVERY-CANARY-DEV-14 整批驗收
+
+基線 `35ac8f88b446dd6057e5234107e4288efc0e1789` 已含 #312 單組檢查及 #388 文字收件接續指標。後者不能證明舊入口已排空。以 `git grep -nE 'assess_retirement|RetirementEvidence'` 核對，基線僅有本手冊、判定模組及單組測試。
+
+| 觸發情境 | 正式入口與[合成回歸](../../tests/full_v1/ops/test_retirement_inventory.py) | 核對結果 |
+| --- | --- | --- |
+| 上例只收到 north 合格快照 | 基線用 `python3` 對收到的唯一鍵呼叫 `assess_retirement`，斷言不可送審失敗（退出 1）。對照預期第二鍵可見缺件 | `0c1ade82` 的 `test_missing_expected_group_blocks_even_when_received_snapshot_passes` 確認 south 為 `MISSING_SNAPSHOT`，整批阻擋。兩份退役測試檔合計 52 通過，退出 0 |
+| 空表、非法鍵、重複及跨組資料 | `assess_retirement_inventory` 核對清冊與快照 | 缺列、衝突及額外列均阻擋，互補殘列不能合成 |
+| 活動、缺證或未確認 | `test_group_preserves_single_assessment_and_isolation` 對照單組函式 | 保留原阻塞，不污染相鄰組 |
+| 完整、換序與單次迭代 | `test_complete_inventory_is_order_independent_with_one_shot_inputs` | 結果一致，只可人工覆核 |
+
+本機 `python3 -m pytest -q tests/full_v1/ops` 共 197 通過，退出 0。最終候選 SHA、重跑結果及 `python3 scripts/validate_repository.py` 退出碼見本卡 handoff，Claude 獨審與 hosted CI 依同版 PR 記錄。合併後將 merge SHA 和去識別結果接回母卡 FV1-RECOVERY-CANARY 本節的退役證據包。合成測試未操作資料庫、供應商或現役環境，啟用政策與外部驗收仍由母卡處理。
