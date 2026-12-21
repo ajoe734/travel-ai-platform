@@ -55,3 +55,18 @@ def test_live_stop_is_scoped_to_dispatch_and_source(monkeypatch):
     assert attempt("north", "DISPATCH") == "EXPIRED"
     health["authorization"] = "ACTIVE"
     assert attempt("north", "DISPATCH") == "DISPATCH"
+
+    def stop_while_waiting(*args, **kwargs):
+        policies[key] = replace(original, stopped_channels=frozenset({"WEB"}))
+        return now, None
+
+    monkeypatch.setattr(recovery.ops, "operation_window", stop_while_waiting)
+    assert attempt("north", "DISPATCH") == "POLICY_CHANGED"
+    assert reserved == ["north", "south", "north", "north"]
+
+
+@pytest.mark.parametrize("channels", ["WEB", {"WEB"}, frozenset({""}), frozenset({" web"})])
+def test_invalid_stop_configuration(channels):
+    with pytest.raises(ValueError):
+        recovery.OperationPolicy("publication.update", timedelta(hours=1), 1,
+                                 timedelta(minutes=1), stopped_channels=channels)
