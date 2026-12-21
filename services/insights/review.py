@@ -205,6 +205,7 @@ def build_effect_review(
     decisions: list[dict[str, Any]],
     authorizations: list[dict[str, Any]],
     observation_view: dict[str, Any] | None,
+    source_channels: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Combine execution evidence and observation results without claiming causality."""
     task_counts = dict(sorted(Counter(t["status"] for t in tasks).items()))
@@ -270,6 +271,8 @@ def build_effect_review(
                 {"id": e["id"], "evidence_type": e["evidence_type"], "external_ref": e["external_ref"]}
                 for e in evidence
             ],
+            "proposal_evidence_refs": list(proposal.get("evidence_refs") or []),
+            "source_channels": list(source_channels or []),
         },
         "observation": {
             "state": obs_state,

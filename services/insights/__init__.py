@@ -7,6 +7,7 @@ from .service import InsightError, InsightService
 from .sources import (
     build_store_sources,
     build_store_sources_for_context,
+    summarize_cost_provenance,
     summarize_customer_breakdown,
     summarize_operations_breakdown,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "build_store_sources",
     "build_store_sources_for_context",
     "compare_improvement_options",
+    "summarize_cost_provenance",
     "summarize_currency_comparison",
     "summarize_customer_breakdown",
     "summarize_operations_breakdown",

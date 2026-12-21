@@ -473,11 +473,41 @@ def cost_summary_by_outcome(
                          WHERE human.tenant_id=p.tenant_id AND human.case_id=p.case_id
                            AND human.occurred_at < %s
                            AND (human.manual_remediation OR human.cost_kind='HUMAN')
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM outbox_event oe
+                         WHERE oe.tenant_id=p.tenant_id AND oe.aggregate_type='Case'
+                           AND oe.aggregate_id=p.case_id AND oe.event_type='Conversation.TAKEOVER'
+                           AND oe.occurred_at < %s
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM thread_case tc
+                         JOIN outbox_event oe ON oe.tenant_id=tc.tenant_id
+                           AND oe.aggregate_type='Thread' AND oe.aggregate_id=tc.thread_id
+                           AND oe.event_type='Thread.LeaseEvent'
+                         WHERE tc.tenant_id=p.tenant_id AND tc.case_id=p.case_id
+                           AND oe.occurred_at < %s
+                           AND oe.payload->>'state' IN ('HUMAN_REQUESTED', 'HUMAN_QUEUED', 'HUMAN_ACTIVE', 'AI_RESUME_PENDING')
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM thread_case tc
+                         JOIN conversation_event ce ON ce.tenant_id=tc.tenant_id AND ce.thread_id=tc.thread_id
+                         WHERE tc.tenant_id=p.tenant_id AND tc.case_id=p.case_id
+                           AND ce.event_type='HUMAN_RESPONSE'
+                           AND (ce.case_id IS NULL OR ce.case_id=p.case_id)
+                           AND (ce.envelope->>'occurred_at')::timestamptz < %s
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM voice_session vs
+                         JOIN voice_transfer vt ON vt.tenant_id=vs.tenant_id AND vt.session_id=vs.id
+                         WHERE vs.tenant_id=p.tenant_id AND vs.case_id=p.case_id
+                           AND vt.status='CONNECTED'
+                           AND vt.updated_at < %s
                      )) AS automatic_success_case_count
            FROM period_costs
            GROUP BY outcome, cost_status, currency, currency_scale_ref
            ORDER BY outcome, cost_status, currency, currency_scale_ref""",
-        (tenant_id, period_start, period_end, period_end, period_end),
+        (tenant_id, period_start, period_end, period_end, period_end, period_end, period_end, period_end, period_end),
     ).fetchall()
     return {
         "period_start": period_start,

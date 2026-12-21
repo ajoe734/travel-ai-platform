@@ -227,6 +227,11 @@ def launch_improvement_work(
         raise _err("IMPROVEMENT_EXPIRED")
     if not evidence_refs and not hypothesis_refs:
         raise _err("PROPOSAL_EVIDENCE_OR_HYPOTHESIS_REQUIRED")
+    if any(
+        isinstance(ref, dict) and "tenant_id" in ref and ref["tenant_id"] != tenant_id
+        for ref in evidence_refs
+    ):
+        raise _err("IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH")
     if not cost_impact or not shared_resource_impact:
         raise _err("COST_AND_SHARED_RESOURCE_IMPACT_REQUIRED")
     try:
@@ -779,4 +784,5 @@ def review_improvement_effect(
         decisions=state["decisions"],
         authorizations=state["authorizations"],
         observation_view=observation_view,
+        source_channels=state.get("source_channels"),
     )

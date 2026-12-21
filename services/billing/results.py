@@ -19,6 +19,16 @@ from services.delivery.receipt_replay import (
 )
 
 _COST_KINDS = frozenset({"VOICE", "MODEL", "MESSAGE", "QUERY", "HUMAN"})
+_THREAD_USAGE_SOURCES = frozenset({
+    "CONVERSATION_EVENT",
+    "REPLY_DELIVERY",
+    "VOICE_MEDIA",
+    "ASYNC_MEDIA",
+    "KNOWLEDGE_RETRIEVAL",
+    "HUMAN_HANDOFF",
+})
+_THREAD_OUTCOMES = frozenset({"SUCCEEDED", "UNCONVERTED", "FAILED", "CANCELLED"})
+_HUMAN_LEASE_STATES = ("HUMAN_REQUESTED", "HUMAN_QUEUED", "HUMAN_ACTIVE", "AI_RESUME_PENDING")
 
 
 def _require_uuid(value: object, name: str) -> str:
@@ -379,4 +389,732 @@ def record_notification_usage_cost(
         notification_id=notification_id,
         attempt_id=attempt_id,
         usage_source=source,
+    )
+
+
+def _optional_uuid(value: object, name: str) -> str | None:
+    return None if value is None else _require_uuid(value, name)
+
+
+def _check_not_before(observed_at: datetime, started_at: object, label: str) -> None:
+    start = _parse_timestamp(started_at, label)
+    if observed_at.astimezone(timezone.utc) < start.astimezone(timezone.utc):
+        raise RepositoryError(f"耗用觀測時間早於{label}")
+
+
+def _verify_conversation_event_usage(
+    conn,
+    store: str,
+    *,
+    thread: str,
+    source_ref: str | None,
+    cost_kind: str,
+    claimed_session: str | None,
+    claimed_case: str | None,
+    claimed_work: str | None,
+    observed_at: datetime,
+) -> tuple[str, str | None, str | None, str | None, str, str, bool, dict[str, Any]]:
+    if source_ref is None:
+        raise ValueError("CONVERSATION_EVENT 耗用必須提供 source_ref_id")
+    row = conn.execute(
+        """SELECT e.id::text, e.session_id::text, e.conversation_id::text, e.case_id::text,
+                  e.work_id::text, e.task_id::text, e.event_type, s.channel,
+                  e.envelope->>'occurred_at',
+                  CASE WHEN jsonb_typeof(e.envelope->'evidence_links')='array'
+                       THEN jsonb_array_length(e.envelope->'evidence_links') ELSE 0 END
+           FROM conversation_event e
+           JOIN channel_session s
+             ON (s.tenant_id, s.id, s.thread_id, s.conversation_id)
+              = (e.tenant_id, e.session_id, e.thread_id, e.conversation_id)
+           WHERE e.tenant_id=%s AND e.thread_id=%s AND e.id=%s""",
+        (store, thread, source_ref),
+    ).fetchone()
+    if row is None:
+        raise RepositoryError("無法核對所屬主線的對話事件")
+    ev_id, ev_session, ev_conv, ev_case, ev_work, ev_task, ev_type, channel, occurred_raw, link_count = row
+    compatible = {
+        "MODEL": ev_type in ("AI_RESPONSE", "TOOL_RECEIPT", "TRANSCRIPT"),
+        "MESSAGE": ev_type in ("INBOUND_MESSAGE", "AI_RESPONSE", "HUMAN_RESPONSE", "DELIVERY"),
+        "QUERY": link_count > 0 or ev_type == "TOOL_RECEIPT",
+        "VOICE": channel == "VOICE" and ev_type in ("TRANSCRIPT", "AI_RESPONSE", "HUMAN_RESPONSE", "DELIVERY", "TOOL_RECEIPT"),
+        "HUMAN": ev_type == "HUMAN_RESPONSE",
+    }
+    if not compatible.get(cost_kind, False):
+        raise ValueError("成本類別與對話事件或渠道不相容")
+    if claimed_session is not None and claimed_session != ev_session:
+        raise RepositoryError("對話事件所屬 session 不符")
+    if ev_case is not None and claimed_case is not None and claimed_case != ev_case:
+        raise RepositoryError("對話事件所屬案件不符")
+    if ev_work is not None and claimed_work is not None and claimed_work != ev_work:
+        raise RepositoryError("對話事件所屬工作不符")
+    _check_not_before(observed_at, occurred_raw, "對話事件發生時間")
+    extra: dict[str, Any] = {
+        "conversation_event_id": ev_id,
+        "conversation_id": ev_conv,
+        "event_type": ev_type,
+        "evidence_links_count": link_count,
+    }
+    if ev_task is not None:
+        extra["task_id"] = ev_task
+    return (
+        ev_id,
+        ev_case or claimed_case,
+        ev_work or claimed_work,
+        ev_session,
+        channel,
+        ev_id,
+        ev_type == "HUMAN_RESPONSE" or cost_kind == "HUMAN",
+        extra,
+    )
+
+
+def _verify_reply_delivery_usage(
+    conn,
+    store: str,
+    *,
+    thread: str,
+    source_ref: str | None,
+    reply_event_id: str | None,
+    cost_kind: str,
+    claimed_session: str | None,
+    claimed_case: str | None,
+    claimed_work: str | None,
+    observed_at: datetime,
+) -> tuple[str, str | None, str | None, str | None, str, str, bool, dict[str, Any]]:
+    if cost_kind != "MESSAGE":
+        raise ValueError("REPLY_DELIVERY 耗用僅支援 MESSAGE 成本類別")
+    if source_ref is None or reply_event_id is None:
+        raise ValueError("REPLY_DELIVERY 耗用必須提供 source_ref_id 與 reply_event_id")
+    reply = conn.execute(
+        """SELECT e.session_id::text, e.conversation_id::text, e.case_id::text,
+                  e.work_id::text, e.event_type, s.channel
+           FROM conversation_event e
+           JOIN channel_session s
+             ON (s.tenant_id, s.id, s.thread_id, s.conversation_id)
+              = (e.tenant_id, e.session_id, e.thread_id, e.conversation_id)
+           WHERE e.tenant_id=%s AND e.thread_id=%s AND e.id=%s
+             AND e.event_type IN ('AI_RESPONSE', 'HUMAN_RESPONSE')""",
+        (store, thread, reply_event_id),
+    ).fetchone()
+    if reply is None:
+        raise RepositoryError("無法核對所屬主線的回覆事件")
+    ev_session, ev_conv, ev_case, ev_work, ev_type, channel = reply
+    if claimed_session is not None and claimed_session != ev_session:
+        raise RepositoryError("回覆投遞所屬 session 不符")
+    if ev_case is not None and claimed_case is not None and claimed_case != ev_case:
+        raise RepositoryError("回覆投遞所屬案件不符")
+    if ev_work is not None and claimed_work is not None and claimed_work != ev_work:
+        raise RepositoryError("回覆投遞所屬工作不符")
+
+    recorded = conn.execute(
+        """SELECT occurred_at, payload
+           FROM outbox_event
+           WHERE tenant_id=%s AND aggregate_type='CustomerReplyDelivery'
+             AND aggregate_id=%s AND id=%s
+             AND event_type='Conversation.DeliveryAttemptRecorded'""",
+        (store, reply_event_id, source_ref),
+    ).fetchone()
+    delivery_status = None
+    attempt_occurred_at = None
+    if recorded is not None:
+        attempt_occurred_at = recorded[0]
+        if isinstance(recorded[1], dict):
+            delivery_status = recorded[1].get("status")
+    else:
+        started = conn.execute(
+            """SELECT occurred_at
+               FROM outbox_event
+               WHERE tenant_id=%s AND aggregate_type='CustomerReplyDispatch'
+                 AND aggregate_id=%s AND event_type='Conversation.DeliveryAttemptStarted'
+                 AND causation_id=%s""",
+            (store, source_ref, reply_event_id),
+        ).fetchone()
+        if started is None:
+            raise RepositoryError("無法核對回覆投遞嘗試紀錄")
+        attempt_occurred_at = started[0]
+    _check_not_before(observed_at, attempt_occurred_at, "回覆投遞嘗試時間")
+    extra: dict[str, Any] = {
+        "reply_event_id": reply_event_id,
+        "attempt_id": source_ref,
+        "conversation_id": ev_conv,
+    }
+    if delivery_status is not None:
+        extra["delivery_status"] = delivery_status
+    return (
+        source_ref,
+        ev_case or claimed_case,
+        ev_work or claimed_work,
+        ev_session,
+        channel,
+        source_ref,
+        ev_type == "HUMAN_RESPONSE",
+        extra,
+    )
+
+
+def _verify_voice_media_usage(
+    conn,
+    store: str,
+    *,
+    thread: str,
+    source_ref: str | None,
+    cost_kind: str,
+    claimed_session: str | None,
+    claimed_case: str | None,
+    claimed_work: str | None,
+    observed_at: datetime,
+) -> tuple[str, str | None, str | None, str | None, str, str, bool, dict[str, Any]]:
+    if cost_kind not in ("VOICE", "MODEL"):
+        raise ValueError("VOICE_MEDIA 耗用僅支援 VOICE 或 MODEL 成本類別")
+    if claimed_session is None:
+        raise ValueError("VOICE_MEDIA 耗用必須提供 session_id")
+    session = conn.execute(
+        """SELECT s.id::text, s.conversation_id::text, v.case_id::text, v.created_at
+           FROM channel_session s
+           JOIN voice_session v ON (v.tenant_id, v.id) = (s.tenant_id, s.voice_id)
+           WHERE s.tenant_id=%s AND s.thread_id=%s AND s.id=%s AND s.channel='VOICE'""",
+        (store, thread, claimed_session),
+    ).fetchone()
+    if session is None:
+        raise RepositoryError("無法核對所屬主線的語音會話")
+    sid, conv_id, voice_case, voice_created_at = session
+    if claimed_case is not None and claimed_case != voice_case:
+        raise RepositoryError("語音會話所屬案件不符")
+    extra: dict[str, Any] = {"conversation_id": conv_id}
+    if source_ref is not None:
+        media = conn.execute(
+            """SELECT occurred_at, payload
+               FROM outbox_event
+               WHERE tenant_id=%s AND id=%s AND aggregate_type='VoiceGateway'
+                 AND aggregate_id=%s AND event_type='VoiceGateway.Media'""",
+            (store, source_ref, sid),
+        ).fetchone()
+        if media is None:
+            raise RepositoryError("無法核對所屬語音會話的媒體事件")
+        _check_not_before(observed_at, media[0], "語音媒體事件時間")
+        payload = media[1] if isinstance(media[1], dict) else {}
+        extra["media_event_id"] = source_ref
+        for key in ("kind", "generation", "response_id", "call_id"):
+            if key in payload and payload[key] is not None:
+                extra["media_kind" if key == "kind" else key] = payload[key]
+        source_identity = source_ref
+    else:
+        _check_not_before(observed_at, voice_created_at, "語音會話建立時間")
+        source_identity = sid
+    return (source_identity, voice_case, claimed_work, sid, "VOICE", source_identity, False, extra)
+
+
+def _verify_async_media_usage(
+    conn,
+    store: str,
+    *,
+    thread: str,
+    source_ref: str | None,
+    cost_kind: str,
+    claimed_session: str | None,
+    claimed_case: str | None,
+    claimed_work: str | None,
+    observed_at: datetime,
+) -> tuple[str, str | None, str | None, str | None, str, str, bool, dict[str, Any]]:
+    if cost_kind not in ("VOICE", "MODEL", "MESSAGE"):
+        raise ValueError("ASYNC_MEDIA 耗用僅支援 VOICE、MODEL 或 MESSAGE 成本類別")
+    if source_ref is None:
+        raise ValueError("ASYNC_MEDIA 耗用必須提供 source_ref_id")
+    media = conn.execute(
+        """SELECT m.id::text, m.case_id::text, m.media_kind, m.status, m.created_at
+           FROM asynchronous_media_intake m
+           JOIN thread_case tc ON (tc.tenant_id, tc.case_id) = (m.tenant_id, m.case_id)
+           WHERE m.tenant_id=%s AND tc.thread_id=%s AND m.id=%s""",
+        (store, thread, source_ref),
+    ).fetchone()
+    if media is None:
+        raise RepositoryError("無法核對所屬主線的非同步媒體紀錄")
+    media_id, media_case, media_kind, media_status, created_at = media
+    if claimed_case is not None and claimed_case != media_case:
+        raise RepositoryError("非同步媒體所屬案件不符")
+    _check_not_before(observed_at, created_at, "非同步媒體接收時間")
+    channel = "ASYNC_MEDIA"
+    if claimed_session is not None:
+        row = conn.execute(
+            """SELECT channel FROM channel_session
+               WHERE tenant_id=%s AND thread_id=%s AND id=%s""",
+            (store, thread, claimed_session),
+        ).fetchone()
+        if row is None:
+            raise RepositoryError("非同步媒體所屬 session 不符")
+        channel = row[0]
+    return (
+        media_id,
+        media_case,
+        claimed_work,
+        claimed_session,
+        channel,
+        media_id,
+        False,
+        {"media_intake_id": media_id, "media_kind": media_kind, "media_status": media_status},
+    )
+
+
+def _verify_knowledge_retrieval_usage(
+    conn,
+    store: str,
+    *,
+    thread: str,
+    source_ref: str | None,
+    cost_kind: str,
+    claimed_session: str | None,
+    claimed_case: str | None,
+    claimed_work: str | None,
+    observed_at: datetime,
+) -> tuple[str, str | None, str | None, str | None, str, str, bool, dict[str, Any]]:
+    if cost_kind != "QUERY":
+        raise ValueError("KNOWLEDGE_RETRIEVAL 耗用僅支援 QUERY 成本類別")
+    if source_ref is None:
+        raise ValueError("KNOWLEDGE_RETRIEVAL 耗用必須提供 source_ref_id")
+    ev = conn.execute(
+        """SELECT e.id::text, e.session_id::text, e.conversation_id::text, e.case_id::text,
+                  e.work_id::text, s.channel, e.envelope->>'occurred_at',
+                  jsonb_array_length(e.envelope->'evidence_links')
+           FROM conversation_event e
+           JOIN channel_session s
+             ON (s.tenant_id, s.id, s.thread_id, s.conversation_id)
+              = (e.tenant_id, e.session_id, e.thread_id, e.conversation_id)
+           WHERE e.tenant_id=%s AND e.thread_id=%s AND e.id=%s
+             AND jsonb_typeof(e.envelope->'evidence_links')='array'
+             AND jsonb_array_length(e.envelope->'evidence_links') > 0""",
+        (store, thread, source_ref),
+    ).fetchone()
+    if ev is not None:
+        ev_id, ev_session, ev_conv, ev_case, ev_work, channel, occurred_raw, link_count = ev
+        if claimed_session is not None and claimed_session != ev_session:
+            raise RepositoryError("檢索引用事件所屬 session 不符")
+        if ev_case is not None and claimed_case is not None and claimed_case != ev_case:
+            raise RepositoryError("檢索引用事件所屬案件不符")
+        if ev_work is not None and claimed_work is not None and claimed_work != ev_work:
+            raise RepositoryError("檢索引用事件所屬工作不符")
+        _check_not_before(observed_at, occurred_raw, "檢索引用事件時間")
+        return (
+            ev_id,
+            ev_case or claimed_case,
+            ev_work or claimed_work,
+            ev_session,
+            channel,
+            ev_id,
+            False,
+            {"conversation_event_id": ev_id, "conversation_id": ev_conv, "evidence_links_count": link_count},
+        )
+    voice_query = conn.execute(
+        """SELECT o.id::text, s.id::text, s.conversation_id::text, v.case_id::text,
+                  o.event_type, o.occurred_at
+           FROM outbox_event o
+           JOIN voice_session v ON (v.tenant_id, v.id) = (o.tenant_id, o.correlation_id)
+           JOIN channel_session s ON (s.tenant_id, s.voice_id) = (v.tenant_id, v.id)
+           WHERE o.tenant_id=%s AND o.id=%s AND s.thread_id=%s
+             AND o.aggregate_type='VoiceQuery'
+             AND o.event_type LIKE 'VoiceQuery%%'""",
+        (store, source_ref, thread),
+    ).fetchone()
+    if voice_query is None:
+        raise RepositoryError("無法核對所屬主線的知識檢索證據")
+    qid, sid, conv_id, v_case, ev_type, occurred_at = voice_query
+    if claimed_session is not None and claimed_session != sid:
+        raise RepositoryError("語音檢索事件所屬 session 不符")
+    if claimed_case is not None and claimed_case != v_case:
+        raise RepositoryError("語音檢索事件所屬案件不符")
+    _check_not_before(observed_at, occurred_at, "語音檢索事件時間")
+    return (
+        qid,
+        v_case,
+        claimed_work,
+        sid,
+        "VOICE",
+        qid,
+        False,
+        {"voice_query_event_id": qid, "conversation_id": conv_id, "event_type": ev_type},
+    )
+
+
+def _verify_human_handoff_usage(
+    conn,
+    store: str,
+    *,
+    thread: str,
+    source_ref: str | None,
+    cost_kind: str,
+    claimed_session: str | None,
+    claimed_case: str | None,
+    claimed_work: str | None,
+    observed_at: datetime,
+) -> tuple[str, str | None, str | None, str | None, str, str, bool, dict[str, Any]]:
+    if cost_kind != "HUMAN":
+        raise ValueError("HUMAN_HANDOFF 耗用僅支援 HUMAN 成本類別")
+    if source_ref is None:
+        raise ValueError("HUMAN_HANDOFF 耗用必須提供 source_ref_id")
+    lease_ev = conn.execute(
+        """SELECT occurred_at, payload->>'state', payload->>'owner_epoch'
+           FROM outbox_event
+           WHERE tenant_id=%s AND aggregate_type='Thread' AND aggregate_id=%s
+             AND id=%s AND event_type='Thread.LeaseEvent'
+             AND payload->>'state' IN ('HUMAN_REQUESTED', 'HUMAN_QUEUED', 'HUMAN_ACTIVE', 'AI_RESUME_PENDING')""",
+        (store, thread, source_ref),
+    ).fetchone()
+    if lease_ev is not None:
+        _check_not_before(observed_at, lease_ev[0], "人工接手租約事件時間")
+        channel = "THREAD"
+        if claimed_session is not None:
+            row = conn.execute(
+                """SELECT channel FROM channel_session
+                   WHERE tenant_id=%s AND thread_id=%s AND id=%s""",
+                (store, thread, claimed_session),
+            ).fetchone()
+            if row is None:
+                raise RepositoryError("人工接手所屬 session 不符")
+            channel = row[0]
+        return (
+            source_ref,
+            claimed_case,
+            claimed_work,
+            claimed_session,
+            channel,
+            source_ref,
+            True,
+            {"handoff_source": "Thread.LeaseEvent", "lease_state": lease_ev[1], "owner_epoch": lease_ev[2]},
+        )
+
+    transfer = conn.execute(
+        """SELECT vt.id::text, s.id::text, s.conversation_id::text, vs.case_id::text,
+                  vt.status, vt.created_at
+           FROM voice_transfer vt
+           JOIN voice_session vs ON (vs.tenant_id, vs.id) = (vt.tenant_id, vt.session_id)
+           JOIN channel_session s ON (s.tenant_id, s.voice_id) = (vs.tenant_id, vs.id)
+           WHERE vt.tenant_id=%s AND vt.id=%s AND s.thread_id=%s""",
+        (store, source_ref, thread),
+    ).fetchone()
+    if transfer is not None:
+        tid, sid, conv_id, v_case, t_status, created_at = transfer
+        if claimed_session is not None and claimed_session != sid:
+            raise RepositoryError("語音轉接所屬 session 不符")
+        if claimed_case is not None and claimed_case != v_case:
+            raise RepositoryError("語音轉接所屬案件不符")
+        _check_not_before(observed_at, created_at, "語音轉接建立時間")
+        return (
+            tid,
+            v_case,
+            claimed_work,
+            sid,
+            "VOICE",
+            tid,
+            True,
+            {"handoff_source": "voice_transfer", "transfer_status": t_status, "conversation_id": conv_id},
+        )
+
+    takeover = conn.execute(
+        """SELECT oe.aggregate_id::text, oe.occurred_at
+           FROM outbox_event oe
+           JOIN thread_case tc ON (tc.tenant_id, tc.case_id) = (oe.tenant_id, oe.aggregate_id)
+           WHERE oe.tenant_id=%s AND oe.id=%s AND tc.thread_id=%s
+             AND oe.aggregate_type='Case' AND oe.event_type='Conversation.TAKEOVER'""",
+        (store, source_ref, thread),
+    ).fetchone()
+    if takeover is not None:
+        t_case, occurred_at = takeover
+        if claimed_case is not None and claimed_case != t_case:
+            raise RepositoryError("人工接管事件所屬案件不符")
+        _check_not_before(observed_at, occurred_at, "人工接管事件時間")
+        channel = "THREAD"
+        if claimed_session is not None:
+            row = conn.execute(
+                """SELECT channel FROM channel_session
+                   WHERE tenant_id=%s AND thread_id=%s AND id=%s""",
+                (store, thread, claimed_session),
+            ).fetchone()
+            if row is None:
+                raise RepositoryError("人工接管所屬 session 不符")
+            channel = row[0]
+        return (
+            source_ref,
+            t_case,
+            claimed_work,
+            claimed_session,
+            channel,
+            source_ref,
+            True,
+            {"handoff_source": "Conversation.TAKEOVER"},
+        )
+
+    human_ev = conn.execute(
+        """SELECT e.id::text, e.session_id::text, e.conversation_id::text, e.case_id::text,
+                  e.work_id::text, s.channel, e.envelope->>'occurred_at'
+           FROM conversation_event e
+           JOIN channel_session s
+             ON (s.tenant_id, s.id, s.thread_id, s.conversation_id)
+              = (e.tenant_id, e.session_id, e.thread_id, e.conversation_id)
+           WHERE e.tenant_id=%s AND e.thread_id=%s AND e.id=%s
+             AND e.event_type='HUMAN_RESPONSE'""",
+        (store, thread, source_ref),
+    ).fetchone()
+    if human_ev is not None:
+        ev_id, ev_session, ev_conv, ev_case, ev_work, channel, occurred_raw = human_ev
+        if claimed_session is not None and claimed_session != ev_session:
+            raise RepositoryError("人工回覆所屬 session 不符")
+        if ev_case is not None and claimed_case is not None and claimed_case != ev_case:
+            raise RepositoryError("人工回覆所屬案件不符")
+        if ev_work is not None and claimed_work is not None and claimed_work != ev_work:
+            raise RepositoryError("人工回覆所屬工作不符")
+        _check_not_before(observed_at, occurred_raw, "人工回覆發生時間")
+        return (
+            ev_id,
+            ev_case or claimed_case,
+            ev_work or claimed_work,
+            ev_session,
+            channel,
+            ev_id,
+            True,
+            {"handoff_source": "HUMAN_RESPONSE", "conversation_id": ev_conv},
+        )
+    raise RepositoryError("無法核對所屬主線的人工接手證據")
+
+
+def _verify_thread_usage_source(
+    conn,
+    store: str,
+    *,
+    thread: str,
+    source_kind: str,
+    source_ref: str | None,
+    cost_kind: str,
+    claimed_session: str | None,
+    claimed_case: str | None,
+    claimed_work: str | None,
+    reply_event_id: str | None,
+    observed_at: datetime,
+) -> tuple[str, str | None, str | None, str | None, str, str, bool, dict[str, Any]]:
+    if source_kind == "CONVERSATION_EVENT":
+        return _verify_conversation_event_usage(
+            conn, store, thread=thread, source_ref=source_ref, cost_kind=cost_kind,
+            claimed_session=claimed_session, claimed_case=claimed_case,
+            claimed_work=claimed_work, observed_at=observed_at,
+        )
+    if source_kind == "REPLY_DELIVERY":
+        return _verify_reply_delivery_usage(
+            conn, store, thread=thread, source_ref=source_ref, reply_event_id=reply_event_id,
+            cost_kind=cost_kind, claimed_session=claimed_session, claimed_case=claimed_case,
+            claimed_work=claimed_work, observed_at=observed_at,
+        )
+    if source_kind == "VOICE_MEDIA":
+        return _verify_voice_media_usage(
+            conn, store, thread=thread, source_ref=source_ref, cost_kind=cost_kind,
+            claimed_session=claimed_session, claimed_case=claimed_case,
+            claimed_work=claimed_work, observed_at=observed_at,
+        )
+    if source_kind == "ASYNC_MEDIA":
+        return _verify_async_media_usage(
+            conn, store, thread=thread, source_ref=source_ref, cost_kind=cost_kind,
+            claimed_session=claimed_session, claimed_case=claimed_case,
+            claimed_work=claimed_work, observed_at=observed_at,
+        )
+    if source_kind == "KNOWLEDGE_RETRIEVAL":
+        return _verify_knowledge_retrieval_usage(
+            conn, store, thread=thread, source_ref=source_ref, cost_kind=cost_kind,
+            claimed_session=claimed_session, claimed_case=claimed_case,
+            claimed_work=claimed_work, observed_at=observed_at,
+        )
+    return _verify_human_handoff_usage(
+        conn, store, thread=thread, source_ref=source_ref, cost_kind=cost_kind,
+        claimed_session=claimed_session, claimed_case=claimed_case,
+        claimed_work=claimed_work, observed_at=observed_at,
+    )
+
+
+def record_thread_usage_cost(
+    conn,
+    *,
+    thread_id: str,
+    source_kind: str,
+    source_ref_id: str | None = None,
+    usage_id: str,
+    cost_kind: str,
+    quantity: int,
+    unit: str,
+    observed_at: datetime,
+    manual_remediation: bool = False,
+    case_id: str | None = None,
+    session_id: str | None = None,
+    reply_event_id: str | None = None,
+    work_id: str | None = None,
+    order_id: str | None = None,
+    outcome: str | None = None,
+    amount_minor_units=None,
+    currency=None,
+    currency_scale_ref=None,
+    provider_usage_ref=None,
+):
+    """將統一 Thread／媒體／訊息／檢索／人工接手耗用核實後寫入單一 operational_cost_record。"""
+    store = tenant(conn)
+    thread = _require_uuid(thread_id, "thread_id")
+    usage = _require_uuid(usage_id, "usage_id")
+    source_ref = _optional_uuid(source_ref_id, "source_ref_id")
+    claimed_case = _optional_uuid(case_id, "case_id")
+    claimed_session = _optional_uuid(session_id, "session_id")
+    claimed_reply = _optional_uuid(reply_event_id, "reply_event_id")
+    claimed_work = _optional_uuid(work_id, "work_id")
+    verified_order = _optional_uuid(order_id, "order_id")
+
+    if source_kind not in _THREAD_USAGE_SOURCES:
+        raise ValueError("不支援的 Thread 耗用來源類別")
+    if cost_kind not in _COST_KINDS:
+        raise ValueError("不支援的成本類別")
+    if (type(quantity) is not int or quantity < 0 or type(manual_remediation) is not bool
+            or not isinstance(unit, str) or not unit.strip()
+            or not isinstance(observed_at, datetime) or observed_at.utcoffset() is None):
+        raise ValueError("用量或時間無效")
+    if provider_usage_ref is not None and (
+        not isinstance(provider_usage_ref, str) or not provider_usage_ref.strip()
+    ):
+        raise ValueError("供應商耗用來源無效")
+    if amount_minor_units is None:
+        if currency is not None or currency_scale_ref is not None:
+            raise ValueError("未到成本不得帶幣別")
+        status = "INCOMPLETE"
+    else:
+        if (type(amount_minor_units) is not int or amount_minor_units < 0
+                or not isinstance(currency, str) or not currency.strip()
+                or not isinstance(currency_scale_ref, str) or not currency_scale_ref.strip()
+                or not isinstance(provider_usage_ref, str) or not provider_usage_ref.strip()):
+            raise ValueError("缺少正式成本來源或金額")
+        status = "ACTUAL"
+
+    (
+        source_identity,
+        resolved_case,
+        resolved_work,
+        resolved_session,
+        channel,
+        recorded_ref_id,
+        source_manual,
+        extra_evidence,
+    ) = _verify_thread_usage_source(
+        conn,
+        store,
+        thread=thread,
+        source_kind=source_kind,
+        source_ref=source_ref,
+        cost_kind=cost_kind,
+        claimed_session=claimed_session,
+        claimed_case=claimed_case,
+        claimed_work=claimed_work,
+        reply_event_id=claimed_reply,
+        observed_at=observed_at,
+    )
+    if resolved_case is None:
+        raise ValueError("Thread 耗用必須歸屬可核對的 case_id")
+    if not conn.execute(
+        "SELECT 1 FROM thread_case WHERE tenant_id=%s AND thread_id=%s AND case_id=%s",
+        (store, thread, resolved_case),
+    ).fetchone():
+        raise RepositoryError("案件不屬於此對話主線")
+
+    if verified_order is not None:
+        order_row = conn.execute(
+            "SELECT status FROM order_record WHERE tenant_id=%s AND id=%s AND case_id=%s",
+            (store, verified_order, resolved_case),
+        ).fetchone()
+        if order_row is None:
+            raise RepositoryError("訂單不屬於此案件")
+        order_status = order_row[0]
+    else:
+        order_status = None
+
+    work_taken_over = False
+    if resolved_work is not None:
+        work_row = conn.execute(
+            """SELECT w.status, EXISTS (
+                   SELECT 1 FROM work_event e WHERE e.tenant_id=w.tenant_id AND e.work_id=w.id
+                     AND e.event_type='work.taken_over'
+               )
+               FROM work w WHERE w.tenant_id=%s AND w.id=%s AND w.case_id=%s""",
+            (store, resolved_work, resolved_case),
+        ).fetchone()
+        outcomes = {"COMPLETED": "SUCCEEDED", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}
+        if not work_row or work_row[0] not in outcomes:
+            raise RepositoryError("尚無工作終態或工作不屬於此案件")
+        resolved_outcome = outcomes[work_row[0]]
+        if outcome is not None and outcome != resolved_outcome:
+            raise ValueError("指定結果與工作終態不符")
+        work_taken_over = bool(work_row[1])
+    else:
+        resolved_outcome = "UNCONVERTED" if outcome is None else outcome
+        if resolved_outcome not in _THREAD_OUTCOMES:
+            raise ValueError("不支援的耗用結果狀態")
+        if resolved_outcome == "SUCCEEDED":
+            has_confirmed_order = order_status in ("CONFIRMED", "COMPLETED")
+            has_verified_work = bool(conn.execute(
+                """SELECT 1 FROM work w
+                   JOIN completion_evidence e ON (e.tenant_id, e.work_id) = (w.tenant_id, w.id)
+                   WHERE w.tenant_id=%s AND w.case_id=%s AND w.status='COMPLETED'
+                     AND e.verified_at IS NOT NULL""",
+                (store, resolved_case),
+            ).fetchone())
+            if not has_confirmed_order and not has_verified_work:
+                raise RepositoryError("無已確認訂單或已驗證完成工作時不得標示 SUCCEEDED")
+        if resolved_outcome == "UNCONVERTED" and verified_order is not None:
+            has_capture = bool(conn.execute(
+                """SELECT 1 FROM payment WHERE tenant_id=%s AND order_id=%s
+                     AND captured_amount_minor_units > 0""",
+                (store, verified_order),
+            ).fetchone())
+            if has_capture:
+                raise RepositoryError("已收款訂單不得標示為 UNCONVERTED")
+
+    final_manual = bool(manual_remediation or source_manual or work_taken_over or cost_kind == "HUMAN")
+    request_hash = digest([
+        "thread_usage",
+        thread,
+        resolved_case,
+        resolved_work,
+        verified_order,
+        usage,
+        source_kind,
+        source_identity,
+        cost_kind,
+        unit,
+        quantity,
+        channel,
+    ])
+    evidence: dict[str, Any] = {
+        "usage_id": usage,
+        "thread_id": thread,
+        "case_id": resolved_case,
+        "channel": channel,
+        "source_kind": source_kind,
+        "source_ref_id": recorded_ref_id,
+        **extra_evidence,
+    }
+    if resolved_session is not None:
+        evidence["session_id"] = resolved_session
+    if resolved_work is not None:
+        evidence["work_id"] = resolved_work
+    if verified_order is not None:
+        evidence["order_id"] = verified_order
+
+    return repo.record_operational_cost(
+        conn,
+        tenant_id=store,
+        cost_id=str(uuid4()),
+        case_id=resolved_case,
+        order_id=verified_order,
+        business_key=f"usage:{usage}",
+        request_hash=request_hash,
+        cost_kind=cost_kind,
+        outcome=resolved_outcome,
+        cost_status=status,
+        manual_remediation=final_manual,
+        quantity=str(quantity),
+        unit=unit,
+        amount_minor_units=amount_minor_units,
+        currency=currency,
+        currency_scale_ref=currency_scale_ref,
+        provider_usage_ref=provider_usage_ref,
+        occurred_at=observed_at.isoformat(),
+        evidence=evidence,
     )

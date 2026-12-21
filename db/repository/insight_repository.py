@@ -299,6 +299,7 @@ def read_improvement_order_rows(conn: Any, *, tenant_id: str, as_of: str) -> dic
         "id", "case_id", "order_id", "cost_kind", "cost_status",
         "manual_remediation", "amount_minor_units", "currency",
         "currency_scale_ref", "occurred_at", "outcome", "supersedes_cost_id",
+        "quantity", "unit", "evidence",
     ]
     costs = [
         row_as_dict(cost_cols, row)
@@ -306,7 +307,8 @@ def read_improvement_order_rows(conn: Any, *, tenant_id: str, as_of: str) -> dic
             """SELECT c.id::text, c.case_id::text, c.order_id::text, c.cost_kind,
                       c.cost_status, c.manual_remediation, c.amount_minor_units,
                       c.currency, c.currency_scale_ref, c.occurred_at, c.outcome,
-                      c.supersedes_cost_id::text
+                      c.supersedes_cost_id::text, c.quantity::text AS quantity,
+                      c.unit, c.evidence
                FROM operational_cost_record c
                WHERE c.tenant_id = %s AND c.occurred_at <= %s::timestamptz
                -- Keep the immutable original and its correction.  The
@@ -331,7 +333,8 @@ def read_improvement_work_rows(conn: Any, *, tenant_id: str, as_of: str) -> list
     cols = [
         "id", "case_id", "work_type", "status", "principal", "completion_record",
         "created_at", "has_verified_evidence", "has_human_ownership", "has_escalation",
-        "has_human_cost", "has_manual_publication", "timing_payload",
+        "has_human_cost", "has_manual_publication", "has_thread_handoff",
+        "has_human_reply", "has_voice_transfer", "timing_payload",
     ]
     rows = conn.execute(
         """SELECT w.id::text, w.case_id::text, w.work_type, w.status, w.principal,
@@ -343,9 +346,12 @@ def read_improvement_work_rows(conn: Any, *, tenant_id: str, as_of: str) -> list
                   ) AS has_verified_evidence,
                   EXISTS (
                       SELECT 1 FROM ownership o
-                      WHERE o.tenant_id = w.tenant_id AND o.work_id = w.id
-                        AND o.scope = 'EXECUTION'
-                        AND o.actor_kind IN ('HUMAN', 'EMPLOYEE')
+                      WHERE o.tenant_id = w.tenant_id
+                        AND (
+                            (o.scope = 'EXECUTION' AND o.work_id = w.id)
+                            OR (o.scope = 'REPLY' AND o.case_id = w.case_id AND o.work_id IS NULL)
+                        )
+                        AND o.actor_kind IN ('HUMAN', 'EMPLOYEE', 'HUMAN_MERCHANT')
                         AND o.recorded_at <= %s::timestamptz
                   ) AS has_human_ownership,
                   EXISTS (
@@ -366,6 +372,59 @@ def read_improvement_work_rows(conn: Any, *, tenant_id: str, as_of: str) -> list
                         AND ev.occurred_at <= %s::timestamptz
                   ) AS has_manual_publication,
                   (
+                      EXISTS (
+                          SELECT 1 FROM thread_case tc
+                          JOIN outbox_event oe
+                            ON oe.tenant_id = tc.tenant_id
+                           AND oe.aggregate_type = 'Thread'
+                           AND oe.aggregate_id = tc.thread_id
+                           AND oe.event_type = 'Thread.LeaseEvent'
+                          WHERE tc.tenant_id = w.tenant_id AND tc.case_id = w.case_id
+                            AND oe.occurred_at <= %s::timestamptz
+                            AND oe.payload->>'state' IN ('HUMAN_REQUESTED', 'HUMAN_QUEUED', 'HUMAN_ACTIVE', 'AI_RESUME_PENDING')
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM thread_case tc
+                          JOIN reply_lease rl
+                            ON rl.tenant_id = tc.tenant_id AND rl.thread_id = tc.thread_id
+                          WHERE tc.tenant_id = w.tenant_id AND tc.case_id = w.case_id
+                            AND rl.state IN ('HUMAN_REQUESTED', 'HUMAN_QUEUED', 'HUMAN_ACTIVE', 'AI_RESUME_PENDING')
+                            AND NOT EXISTS (
+                                SELECT 1 FROM outbox_event oe
+                                WHERE oe.tenant_id = rl.tenant_id
+                                  AND oe.aggregate_type = 'Thread'
+                                  AND oe.aggregate_id = rl.thread_id
+                                  AND oe.event_type = 'Thread.LeaseEvent'
+                                  AND (oe.payload->>'owner_epoch')::bigint = rl.owner_epoch
+                            )
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM outbox_event oe
+                          WHERE oe.tenant_id = w.tenant_id
+                            AND oe.aggregate_type = 'Case'
+                            AND oe.aggregate_id = w.case_id
+                            AND oe.event_type = 'Conversation.TAKEOVER'
+                            AND oe.occurred_at <= %s::timestamptz
+                      )
+                  ) AS has_thread_handoff,
+                  EXISTS (
+                      SELECT 1 FROM thread_case tc
+                      JOIN conversation_event ce
+                        ON ce.tenant_id = tc.tenant_id AND ce.thread_id = tc.thread_id
+                      WHERE tc.tenant_id = w.tenant_id AND tc.case_id = w.case_id
+                        AND ce.event_type = 'HUMAN_RESPONSE'
+                        AND (ce.case_id IS NULL OR ce.case_id = w.case_id)
+                        AND (ce.envelope->>'occurred_at')::timestamptz <= %s::timestamptz
+                  ) AS has_human_reply,
+                  EXISTS (
+                      SELECT 1 FROM voice_session vs
+                      JOIN voice_transfer vt
+                        ON vt.tenant_id = vs.tenant_id AND vt.session_id = vs.id
+                      WHERE vs.tenant_id = w.tenant_id AND vs.case_id = w.case_id
+                        AND vt.status IN ('REQUESTED', 'RINGING', 'CONNECTED', 'FAILED')
+                        AND vt.created_at <= %s::timestamptz
+                  ) AS has_voice_transfer,
+                  (
                       SELECT ev.payload FROM work_event ev
                       WHERE ev.tenant_id = w.tenant_id AND ev.work_id = w.id
                         AND ev.event_type = 'work.timing_measured'
@@ -375,16 +434,16 @@ def read_improvement_work_rows(conn: Any, *, tenant_id: str, as_of: str) -> list
            FROM work w
            WHERE w.tenant_id = %s AND w.created_at <= %s::timestamptz
            ORDER BY w.created_at, w.id""",
-        (as_of, as_of, as_of, as_of, as_of, as_of, tenant_id, as_of),
+        (as_of, as_of, as_of, as_of, as_of, as_of, as_of, as_of, as_of, as_of, tenant_id, as_of),
     ).fetchall()
     return [row_as_dict(cols, row) for row in rows]
 
 
 def read_improvement_case_rows(conn: Any, *, tenant_id: str, as_of: str) -> list[dict[str, Any]]:
-    """Read tenant-scoped Case rows with complaint statuses and verified completion signal."""
+    """Read tenant-scoped Case rows with complaint statuses, channels and verified completion signal."""
     cols = [
         "id", "case_type", "status", "next_step", "created_at",
-        "complaints", "has_verified_completed_work",
+        "complaints", "has_verified_completed_work", "thread_ids", "channels",
     ]
     rows = conn.execute(
         """SELECT c.id::text, c.case_type, c.status, c.next_step, c.created_at,
@@ -403,11 +462,32 @@ def read_improvement_case_rows(conn: Any, *, tenant_id: str, as_of: str) -> list
                       WHERE w.tenant_id = c.tenant_id AND w.case_id = c.id
                         AND w.status = 'COMPLETED'
                         AND e.verified_at IS NOT NULL AND e.verified_at <= %s::timestamptz
-                  ) AS has_verified_completed_work
+                  ) AS has_verified_completed_work,
+                  COALESCE((
+                      SELECT jsonb_agg(DISTINCT tc.thread_id::text ORDER BY tc.thread_id::text)
+                      FROM thread_case tc
+                      WHERE tc.tenant_id = c.tenant_id AND tc.case_id = c.id
+                  ), '[]'::jsonb) AS thread_ids,
+                  COALESCE((
+                      SELECT jsonb_agg(DISTINCT ch ORDER BY ch)
+                      FROM (
+                          SELECT cs.channel AS ch
+                          FROM thread_case tc
+                          JOIN channel_session cs
+                            ON cs.tenant_id = tc.tenant_id AND cs.thread_id = tc.thread_id
+                          WHERE tc.tenant_id = c.tenant_id AND tc.case_id = c.id
+                            AND (cs.case_id IS NULL OR cs.case_id = c.id)
+                          UNION
+                          SELECT 'VOICE' AS ch
+                          FROM voice_session vs
+                          WHERE vs.tenant_id = c.tenant_id AND vs.case_id = c.id
+                            AND vs.created_at <= %s::timestamptz
+                      ) channels_src
+                  ), '[]'::jsonb) AS channels
            FROM case_record c
            WHERE c.tenant_id = %s AND c.created_at <= %s::timestamptz
            ORDER BY c.created_at, c.id""",
-        (as_of, as_of, tenant_id, as_of),
+        (as_of, as_of, as_of, tenant_id, as_of),
     ).fetchall()
     return [row_as_dict(cols, row) for row in rows]
 
@@ -515,6 +595,34 @@ def read_proposal_execution_state(conn: Any, *, tenant_id: str, proposal_id: str
             (tenant_id, proposal_id),
         ).fetchall()
     ]
+    source_channel_cols = [
+        "thread_id", "conversation_id", "session_id", "channel", "account_id", "case_id",
+    ]
+    from uuid import UUID
+    ref_thread_ids: list[str] = []
+    for ref in proposal.get("evidence_refs") or ():
+        if isinstance(ref, dict) and isinstance(ref.get("thread_id"), str):
+            try:
+                ref_thread_ids.append(str(UUID(ref["thread_id"])))
+            except ValueError:
+                continue
+    ref_thread_ids = sorted(set(ref_thread_ids))
+    source_channels = [
+        row_as_dict(source_channel_cols, row)
+        for row in conn.execute(
+            """SELECT DISTINCT cs.thread_id::text, cs.conversation_id::text,
+                      cs.id::text AS session_id, cs.channel,
+                      cs.account_id::text, COALESCE(cs.case_id, tc.case_id)::text AS case_id
+               FROM thread_case tc
+               JOIN channel_session cs
+                 ON cs.tenant_id = tc.tenant_id AND cs.thread_id = tc.thread_id
+               WHERE tc.tenant_id = %s
+                 AND (tc.case_id = %s OR tc.thread_id = ANY(%s::uuid[]))
+                 AND (cs.case_id IS NULL OR cs.case_id = tc.case_id)
+               ORDER BY cs.channel, cs.thread_id::text, cs.id::text""",
+            (tenant_id, proposal["case_id"], ref_thread_ids),
+        ).fetchall()
+    ]
     return {
         "proposal": proposal,
         "work": work,
@@ -523,6 +631,7 @@ def read_proposal_execution_state(conn: Any, *, tenant_id: str, proposal_id: str
         "decisions": decisions,
         "authorizations": authorizations,
         "publications": publications,
+        "source_channels": source_channels,
     }
 
 
