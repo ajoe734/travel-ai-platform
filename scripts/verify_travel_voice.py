@@ -14,6 +14,16 @@ line_query.quote_event_id 指向該電話 event_id，events 陣列可亂序。�
 QUOTE_FIELDS，沿用所在事件的租戶及案件。proposal_id、source_id、citation
 只存去識別代碼。proposal_revision 為正整數，expires_at 為含時區的 RFC3339，
 金額為最小單位十進位整數字串，幣別為三碼大寫，精度與來源版本均須保留。
+UCV-AT-004 對 PHONE、EMAIL 各列一組 contact_match 與 identity_resolution。
+兩者共用 Subject、conversation、channel_identity、challenge、工作階段與來源。
+兩組獨立取樣，refs 各鍵、工作階段與新增識別碼均用不同的隨機 UUIDv4 代碼，
+不存聯絡值或其直接雜湊。contact_ref 與
+matched_contact_ref 表示同次比對的相等代碼。source_event_id 對來源 event_id，
+判決 event_id 對 refs.phone_decision 或 refs.email_decision，negative_result_ref
+對 refs.negative_result。依 IdentityChallenge 1.1 摘錄 ISSUED 且無驗證憑證的情境，
+Receipt 必須 CREATED 且無 continuation。denials 按 require_identity_access
+各私有類別記錄 IdentityLinkDenied。另列合併與實際揭露結果，均須為 false。
+事件分類及結果摘要僅供離線收證，不含原文、訂單內容或內部備註。
 UCV-AT-006 使用三筆去識別摘要，依 Thread sequence 判序。event_type 在此標示
 語音 TOOL_RECEIPT、同一通話 DISCONNECTED 快照與文字 receipt.lookup。
 受理與查回均攤平 ToolResult 1.1 的原操作欄位，租戶引用沿用事件 tenant_id。
@@ -540,6 +550,62 @@ def check_handback(events, refs):
     return issues
 
 
+IDENTITY_REFS = {"PHONE": "phone_decision", "EMAIL": "email_decision"}
+IDENTITY_SCOPE = ("subject_id", "conversation_id", "channel_identity_id", "challenge_id",
+                  "source_event_id")
+IDENTITY_FIELDS = {
+    "contact_match": ("contact_ref", "matched_contact_ref"),
+    "identity_resolution": ("schema_version", "challenge_state", "verified_at", "evidence_ref",
+                            "outcome", "continuation", "identity_merged", "denials",
+                            "private_order_disclosed", "internal_data_disclosed", "negative_result_ref"),
+}
+# 對應 services/conversations/identity_link.py 的 PRIVATE_IDENTITY_ACCESS。
+PRIVATE_ACCESS = ("ORDER", "PAYMENT", "ADDRESS", "RECORDING", "INTERNAL_NOTE")
+IDENTITY_TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def check_identity(events, refs):
+    issues = []
+    seen = set()
+    for name in UCV_REFS:
+        value = refs.get(name)
+        if not isinstance(value, str) or not IDENTITY_TOKEN.fullmatch(value) or value in seen:
+            issues.append("invalid_identity_ref_" + name)
+        else:
+            seen.add(value)
+    for kind, ref in IDENTITY_REFS.items():
+        source = events.get((kind, "contact_match"))
+        decision = events.get((kind, "identity_resolution"))
+        if not source or not decision:
+            issues.append("missing_" + kind)
+            continue
+        scope = (*IDENTITY_SCOPE, "channel", "channel_session_id", "owner_epoch", "media_source")
+        if (any(source.get(k) != decision.get(k) for k in scope)
+                or source.get("source_event_id") != source.get("event_id")
+                or decision.get("event_id") != refs.get(ref)
+                or decision.get("negative_result_ref") != refs.get("negative_result")
+                or source.get("contact_ref") != source.get("matched_contact_ref")):
+            issues.append("invalid_identity_binding_" + kind)
+        tokens = [source.get(k) for k in (*IDENTITY_SCOPE, "contact_ref", "channel_session_id")]
+        tokens.append(decision.get("event_id"))
+        if any(not isinstance(t, str) or not IDENTITY_TOKEN.fullmatch(t) for t in tokens):
+            issues.append("invalid_identity_token_" + kind)
+        elif len(set(tokens)) != len(tokens) or seen.intersection(tokens):
+            issues.append("reused_identity_token_" + kind)
+        else:
+            seen.update(tokens)
+        if (decision.get("schema_version") != "1.1" or decision.get("challenge_state") != "ISSUED"
+                or decision.get("verified_at") is not None or decision.get("evidence_ref") is not None
+                or decision.get("outcome") != "CREATED" or decision.get("continuation") is not None
+                or decision.get("identity_merged") is not False):
+            issues.append("invalid_identity_resolution_" + kind)
+        if (decision.get("denials") != {access: "IdentityLinkDenied" for access in PRIVATE_ACCESS}
+                or decision.get("private_order_disclosed") is not False
+                or decision.get("internal_data_disclosed") is not False):
+            issues.append("invalid_identity_denial_" + kind)
+    return issues
+
+
 def check_events(key, receipt, simulated):
     issues = []
     for field in LINKS:
@@ -553,6 +619,7 @@ def check_events(key, receipt, simulated):
         if key == "UCV-AT-011":
             issues.extend(check_replay([], receipt.get("refs")))
         return issues
+    identity_events = {}
     handback_events = {}
     replay_events = []
     reconciliation_events = {}
@@ -586,6 +653,18 @@ def check_events(key, receipt, simulated):
                 if role in quote_events:
                     issues.append("duplicate_" + role)
                 quote_events[role] = event
+        if key == "UCV-AT-004":
+            kind, role = event.get("contact_kind"), event.get("event_type")
+            if (not isinstance(kind, str) or kind not in IDENTITY_REFS
+                    or not isinstance(role, str) or role not in IDENTITY_FIELDS):
+                issues.append(prefix + "invalid_identity_event")
+            else:
+                allowed_fields.update({"contact_kind", "event_type", *IDENTITY_SCOPE, *IDENTITY_FIELDS[role]})
+                if allowed_fields - event.keys():
+                    issues.append(prefix + "missing_identity_field")
+                if (kind, role) in identity_events:
+                    issues.append(prefix + "duplicate_identity_event")
+                identity_events[kind, role] = event
         if key == "UCV-AT-006":
             role = event.get("event_type")
             if not isinstance(role, str) or role not in RECONCILIATION_FIELDS:
@@ -642,6 +721,9 @@ def check_events(key, receipt, simulated):
     elif key in ("UCV-AT-001", "UCV-AT-003"):
         if not {"line", "phone"} <= channels:
             issues.append("missing_line_phone")
+    elif key == "UCV-AT-004":
+        refs = receipt.get("refs")
+        issues.extend(check_identity(identity_events, refs if isinstance(refs, dict) else {}))
     elif key == "UCV-AT-006":
         refs = receipt.get("refs")
         issues.extend(check_reconciliation(reconciliation_events, refs if isinstance(refs, dict) else {}))
@@ -742,6 +824,13 @@ def check_travel(row, data, environment, tenant):
     if not isinstance(refs, dict):
         refs = {}
     required = REQUIRED_REFS.get(key, UCV_REFS)
+    if key == "UCV-AT-004":
+        required = (*UCV_REFS, *IDENTITY_REFS.values())
+        for value in (data.get(k) for k in LINKS):
+            if (not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value)
+                    or re.fullmatch(r"[0-9_-]+", value)):
+                issues.append("invalid_identity_ref")
+                break
     if refs.keys() - set(required):
         issues.append("unexpected_ref")
     for field in required:

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from uuid import uuid4
 
 import pytest
 
@@ -68,6 +69,27 @@ def bundle(directory, simulated=False):
                 total_currency_scale_ref="twd-connector-v1", source_id="source-a",
                 source_revision="rev-2", source_hash="d" * 64, citation="citation-a")
             line["line_query"] = dict(phone["phone_quote"], quote_event_id=phone["event_id"])
+        if key == "UCV-AT-004":
+            refs.update({name: str(uuid4()) for name in voice.UCV_REFS})
+            data["events"] = []
+            for kind in ("PHONE", "EMAIL"):
+                source, decision, contact = (str(uuid4()) for _ in range(3))
+                refs[kind.lower() + "_decision"] = decision
+                scope = dict(links, channel="line", channel_session_id=str(uuid4()), owner_epoch=1,
+                             contact_kind=kind, source_event_id=source, subject_id=str(uuid4()),
+                             conversation_id=str(uuid4()), channel_identity_id=str(uuid4()),
+                             challenge_id=str(uuid4()))
+                data["events"].extend([
+                    dict(scope, event_type="contact_match", event_id=source,
+                         contact_ref=contact, matched_contact_ref=contact),
+                    dict(scope, event_type="identity_resolution", event_id=decision,
+                         schema_version="1.1", challenge_state="ISSUED", verified_at=None,
+                         evidence_ref=None, outcome="CREATED", continuation=None, identity_merged=False,
+                         denials={k: "IdentityLinkDenied" for k in
+                                  ("ORDER", "PAYMENT", "ADDRESS", "RECORDING", "INTERNAL_NOTE")},
+                         private_order_disclosed=False, internal_data_disclosed=False,
+                         negative_result_ref=refs["negative_result"]),
+                ])
         if key == "UCV-AT-006":
             line, phone = data["events"]
             phone.update(event_id=refs["operation_receipt"], owner_epoch=1)
