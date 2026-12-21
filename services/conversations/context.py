@@ -76,7 +76,7 @@ def _accepted_receipts(rows, binding):
                 or receipts.setdefault(receipt["id"], row) != row):
             raise ValueError("conflicting operation receipt")
         consumed.add(result["proposal"]["id"])
-    return [dict(tenant_id=binding["tenant_id"], id=i) for i in sorted(receipts)], consumed
+    return receipts, consumed
 
 
 def build_agent_context(*, tenant_id: str, environment: str, binding: dict, lease: dict,
@@ -107,7 +107,8 @@ def build_agent_context(*, tenant_id: str, environment: str, binding: dict, leas
         if pid not in consumed and current.setdefault(pid, proposal) != proposal:
             raise ValueError("conflicting current proposal")
     context = dict(schema_version="1.1", tenant_id=tenant_id, binding=binding,
-                   latest_events=latest, evidence_links=evidence, receipts=accepted,
+                   latest_events=latest, evidence_links=evidence,
+                   receipts=[accepted[i].result["receipt"] for i in sorted(accepted)],
                    open_proposals=[current[i]["proposal"] for i in sorted(current)])
     _validate("AgentContext", context, tenant_id)
     for proposal in current.values():
@@ -158,9 +159,5 @@ def _latest_booking_receipts(binding, history):
         rows.append(row)
     # 先核對所有可讀收據的提案與原鍵，避免最新版遮蔽衝突。序號取自主線，不依 UUID 排序。
     visible, _ = _accepted_receipts(rows, binding)
-    ids = {ref["id"] for ref in visible}
-    latest = {}
-    for row in rows:
-        if row.result["receipt"]["id"] in ids:
-            latest[row.result["task"]["id"]] = row
+    latest = {row.result["task"]["id"]: row for row in visible.values()}
     return deepcopy(list(latest.values()))
