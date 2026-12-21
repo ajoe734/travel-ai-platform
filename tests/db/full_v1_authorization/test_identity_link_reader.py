@@ -224,6 +224,29 @@ def test_latest_revision_race_rechecks_submit_and_delivery_separately(
         assert _replay(conn, binding) == []
 
 
+def test_closed_session_denies_submit_and_delivery_before_callbacks(conn, scenario):
+    actor, north, _ = scenario
+    with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
+        # Keep the link itself current and VERIFIED.  The denial must come from
+        # the reader's current session-status predicate, not from a stale grant
+        # or identity-link revision.
+        thread = uid()
+        session, conversation = _room(conn, north, thread=thread, status="CLOSED")
+        link = _grant(conn, north, session=session, conversation=conversation)
+        binding = _binding(link, session=session, thread=thread)
+        callbacks = []
+        for boundary in ("submit", "delivery"):
+            with pytest.raises(IdentityLinkDenied):
+                # This exercises submit_or_deliver -> authorize_current_link
+                # -> PostgresIdentityLinkReader at each effect boundary.
+                submit_or_deliver(
+                    binding, tenant_id=north["store"],
+                    read_current=PostgresIdentityLinkReader(conn, binding),
+                    perform=lambda boundary=boundary: callbacks.append(boundary),
+                )
+        assert callbacks == []
+
+
 def test_split_reconnect_and_new_account_preserve_history_but_deny_old_binding(conn, scenario):
     actor, north, _ = scenario
     with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
