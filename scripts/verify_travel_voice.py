@@ -172,13 +172,14 @@ def verify(sha, manifest):
         issues = result["issues"]
         if not issues:
             source = result["evidence"]
-            data, _, raw = shared.read_receipt(directory / source["receipt"], sha)
-            if raw:
+            if "checkout_count" in source:
                 issues.append("travel_json_receipt_required")
-            elif data["raw_sha256"] != source["raw_sha256"]:
-                issues.append("receipt_changed")
             else:
-                issues.extend(check_travel(by_id[key], data, environment, scope.get("tenant_id")))
+                data, _, _ = shared.read_receipt(directory / source["receipt"], sha)
+                if data["raw_sha256"] != source["raw_sha256"]:
+                    issues.append("receipt_changed")
+                else:
+                    issues.extend(check_travel(by_id[key], data, environment, scope.get("tenant_id")))
         if issues:
             gaps[key] = issues
         else:

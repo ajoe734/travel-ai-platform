@@ -80,6 +80,29 @@ def test_each_required_row(tmp_path, key):
     assert "missing_id" in run(path, 1)["gaps"][key]
 
 
+@pytest.mark.parametrize("suffix", [".log", ".txt"])
+def test_raw_receipt_preserves_other_gaps(tmp_path, suffix):
+    path = bundle(tmp_path)
+    rows = json.loads(path.read_text())
+    rows = [row for row in rows if row["id"] != "UCV-AT-012"]
+    row = next(row for row in rows if row["id"] == "UCV-AT-001")
+    row.update(receipt=f"job{suffix}", run_attempt=1, job="validate")
+    (tmp_path / row["receipt"]).write_text(
+        "##[group]Run actions/checkout@v4\n"
+        "[command]/usr/bin/git log -1 --format='%H'\n"
+        f"'{SHA}'\n##[endgroup]\n{row['case']} PASSED [100%]\n",
+        encoding="utf-8",
+    )
+    write(path, rows)
+    report = run(path, 1)
+    assert not report["structure_complete"]
+    assert report["gaps"] == {
+        "UCV-AT-001": ["travel_json_receipt_required"],
+        "UCV-AT-012": ["missing_id"],
+    }
+    assert len(report["structurally_valid"]) == 17
+
+
 def test_missing_files_and_version(tmp_path):
     assert "rows.json" in run(tmp_path / "rows.json", 2)
     path = bundle(tmp_path)
