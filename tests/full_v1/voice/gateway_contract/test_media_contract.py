@@ -1759,6 +1759,295 @@ class MediaContractTest(unittest.TestCase):
         self.assertTrue(tp_r3["dispatched"])
         self.assertEqual(len(calls), 1)
 
+    def test_named_playback_controls_rejected_in_idle_window_while_preserving_valid_and_unnamed_controls(self) -> None:
+        # 1. Exact F13 sequence across all three named control kinds
+        for control_kind in ("response_cancelled", "barge_in_truncated", "playback_flushed"):
+            with self.subTest(control_kind=control_kind):
+                gw, _calls = self._create_loopback_gateway()
+                seq = 0
+
+                def ev(**kw):
+                    nonlocal seq
+                    seq += 1
+                    return make_event(
+                        event_id=f"f13-{control_kind}-{seq}",
+                        source_event_id=f"src-f13-{control_kind}-{seq}",
+                        seq=seq,
+                        **kw,
+                    )
+
+                gw.ingest_media_event(ev(kind="response_started", response_id="A", playback_gen=1))
+                barge = gw.ingest_media_event(ev(kind="barge_in_truncated", response_id="A", playback_gen=1))
+                self.assertEqual(barge["status"], "ok")
+                self.assertEqual(barge["playback"]["playback_generation"], 2)
+
+                slot = gw._sessions["sess-media-1"]
+                cbs_before = len(gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"))
+                input_epoch_before = slot.input_epoch
+
+                idle_ctrl = gw.ingest_media_event(ev(kind=control_kind, response_id="x", playback_gen=2))
+                self.assertEqual(idle_ctrl["status"], "diagnostic")
+                self.assertEqual(idle_ctrl["code"], "stale_response_ignored")
+                self.assertFalse(idle_ctrl["dispatched"])
+                self.assertEqual(idle_ctrl["playback"]["playback_generation"], 2)
+                self.assertEqual(slot.input_epoch, input_epoch_before)
+                self.assertEqual(
+                    len(gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")),
+                    cbs_before,
+                )
+                self.assertFalse(slot.fence.is_response_cancelled("x"))
+
+                # Following response B at gen=2 must succeed
+                start_b = gw.ingest_media_event(ev(kind="response_started", response_id="B", playback_gen=2))
+                self.assertEqual(start_b["status"], "ok")
+                self.assertEqual(start_b["playback"]["playback_generation"], 2)
+                self.assertEqual(start_b["playback"]["outcome"], "playing")
+
+                # Contrast: legitimate named cancellation of active B at gen=2 advances to gen=3 & emits callback
+                cancel_b = gw.ingest_media_event(ev(kind="response_cancelled", response_id="B", playback_gen=2))
+                self.assertEqual(cancel_b["status"], "ok")
+                self.assertEqual(cancel_b["playback"]["playback_generation"], 3)
+                self.assertEqual(slot.input_epoch, input_epoch_before + 1)
+                self.assertEqual(
+                    len(gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")),
+                    cbs_before + 1,
+                )
+
+                # Fresh gateway: rejected idle control for "x" must not pre-poison "x"
+                gw_x, _ = self._create_loopback_gateway()
+                seq_x = 0
+
+                def ev_x(**kw):
+                    nonlocal seq_x
+                    seq_x += 1
+                    return make_event(
+                        event_id=f"f13x-{control_kind}-{seq_x}",
+                        source_event_id=f"src-f13x-{control_kind}-{seq_x}",
+                        seq=seq_x,
+                        **kw,
+                    )
+
+                gw_x.ingest_media_event(ev_x(kind="response_started", response_id="A", playback_gen=1))
+                gw_x.ingest_media_event(ev_x(kind="barge_in_truncated", response_id="A", playback_gen=1))
+                rej_x = gw_x.ingest_media_event(ev_x(kind=control_kind, response_id="x", playback_gen=2))
+                self.assertEqual(rej_x["status"], "diagnostic")
+                self.assertEqual(rej_x["code"], "stale_response_ignored")
+                start_x = gw_x.ingest_media_event(ev_x(kind="response_started", response_id="x", playback_gen=2))
+                self.assertEqual(start_x["status"], "ok")
+                self.assertEqual(start_x["playback"]["playback_generation"], 2)
+
+        # 2. Idle-window named flow/lifecycle events rejected without setting xoff_paused
+        gw_idle, _ = self._create_loopback_gateway()
+        seq_i = 0
+
+        def ev_i(**kw):
+            nonlocal seq_i
+            seq_i += 1
+            return make_event(event_id=f"f13-idle-{seq_i}", source_event_id=f"src-f13-idle-{seq_i}", seq=seq_i, **kw)
+
+        gw_idle.ingest_media_event(ev_i(kind="response_started", response_id="A", playback_gen=1))
+        gw_idle.ingest_media_event(ev_i(kind="barge_in_truncated", response_id="A", playback_gen=1))
+        for kind in ("media_xoff", "media_xon", "audio_output_done", "response_terminal"):
+            with self.subTest(idle_kind=kind):
+                res = gw_idle.ingest_media_event(ev_i(kind=kind, response_id="x", playback_gen=2))
+                self.assertEqual(res["status"], "diagnostic")
+                self.assertEqual(res["code"], "stale_response_ignored")
+                self.assertFalse(res["dispatched"])
+                self.assertFalse(gw_idle._sessions["sess-media-1"].fence.xoff_paused)
+
+        # 3. Unnamed (response_id=None) transport/session control semantics preserved
+        gw_u, _ = self._create_loopback_gateway()
+        seq_u = 0
+
+        def ev_u(**kw):
+            nonlocal seq_u
+            seq_u += 1
+            return make_event(event_id=f"f13-un-{seq_u}", source_event_id=f"src-f13-un-{seq_u}", seq=seq_u, **kw)
+
+        gw_u.ingest_media_event(ev_u(kind="response_started", response_id="A", playback_gen=1))
+        cbs_u0 = len(gw_u.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"))
+        barge_u = gw_u.ingest_media_event(ev_u(kind="barge_in_truncated", response_id=None, playback_gen=1))
+        self.assertEqual(barge_u["status"], "ok")
+        self.assertEqual(barge_u["playback"]["playback_generation"], 2)
+        self.assertTrue(gw_u._sessions["sess-media-1"].fence.is_response_cancelled("A"))
+        cbs_u1 = len(gw_u.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"))
+        self.assertEqual(cbs_u1, cbs_u0 + 1)
+
+        flush_u = gw_u.ingest_media_event(ev_u(kind="playback_flushed", response_id=None, playback_gen=2))
+        self.assertEqual(flush_u["status"], "ok")
+        self.assertEqual(flush_u["playback"]["playback_generation"], 3)
+        cbs_u2 = len(gw_u.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"))
+        self.assertEqual(cbs_u2, cbs_u1 + 1)
+
+        stale_u = gw_u.ingest_media_event(ev_u(kind="response_cancelled", response_id=None, playback_gen=2))
+        self.assertEqual(stale_u["status"], "diagnostic")
+        self.assertEqual(stale_u["code"], "stale_response_ignored")
+        self.assertEqual(stale_u["playback"]["playback_generation"], 3)
+        self.assertEqual(
+            len(gw_u.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")),
+            cbs_u2,
+        )
+
+    def test_playback_confirmation_and_queue_isolated_per_response_and_overlapping_switch_rejected(self) -> None:
+        # 1. F14a exact sequence + legitimate B2 confirmation bounded by B2's own sent audio
+        gw_a, _ = self._create_loopback_gateway()
+        seq_a = 0
+
+        def ev_a(**kw):
+            nonlocal seq_a
+            seq_a += 1
+            return make_event(event_id=f"f14a-{seq_a}", source_event_id=f"src-f14a-{seq_a}", seq=seq_a, **kw)
+
+        gw_a.ingest_media_event(ev_a(kind="response_started", response_id="A", playback_gen=1))
+        gw_a.ingest_media_event(ev_a(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20}))
+        gw_a.ingest_media_event(ev_a(kind="barge_in_truncated", response_id="A", playback_gen=1))
+        start_b2 = gw_a.ingest_media_event(ev_a(kind="response_started", response_id="B", playback_gen=2))
+        self.assertEqual(start_b2["status"], "ok")
+        self.assertEqual(start_b2["playback"]["generated_audio_ms"], 20)
+        self.assertEqual(start_b2["playback"]["sent_audio_ms"], 20)
+        self.assertEqual(start_b2["playback"]["queued_audio_ms"], 0)
+        self.assertIsNone(start_b2["playback"]["confirmed_audio_ms"])
+        self.assertEqual(start_b2["playback"]["outcome"], "playing")
+
+        with self.assertRaises(MediaContractError) as ctx:
+            gw_a.ingest_media_event(
+                ev_a(kind="playback_confirmed", response_id="B", playback_gen=2, payload={"confirmed_audio_ms": 20})
+            )
+        self.assertEqual(ctx.exception.code, "PLAYBACK_CURSOR_INVALID")
+        snap = gw_a.get_playback_timing(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+        self.assertEqual(snap["outcome"], "playing")
+        self.assertIsNone(snap["confirmed_audio_ms"])
+
+        # Send 20ms for B2; session total is 40ms, but B2 can only confirm up to 20ms
+        out_b2 = gw_a.ingest_media_event(
+            ev_a(kind="audio_output", response_id="B", playback_gen=2, payload={"duration_ms": 20})
+        )
+        self.assertEqual(out_b2["disposition"], "sent")
+        self.assertEqual(out_b2["playback"]["generated_audio_ms"], 40)
+        self.assertEqual(out_b2["playback"]["sent_audio_ms"], 40)
+
+        with self.assertRaises(MediaContractError) as ctx:
+            gw_a.ingest_media_event(
+                ev_a(kind="playback_confirmed", response_id="B", playback_gen=2, payload={"confirmed_audio_ms": 30})
+            )
+        self.assertEqual(ctx.exception.code, "PLAYBACK_CURSOR_INVALID")
+
+        ok_b2 = gw_a.ingest_media_event(
+            ev_a(kind="playback_confirmed", response_id="B", playback_gen=2, payload={"confirmed_audio_ms": 20})
+        )
+        self.assertEqual(ok_b2["status"], "ok")
+        self.assertEqual(ok_b2["playback"]["outcome"], "completed")
+        self.assertEqual(ok_b2["playback"]["confirmed_audio_ms"], 20)
+        self.assertEqual(ok_b2["playback"]["sent_audio_ms"], 40)
+
+        # 2. F14b exact sequence: overlapping response_started B1 while A1 has queued audio is rejected
+        gw_b, _ = self._create_loopback_gateway()
+        seq_b = 0
+
+        def ev_b(**kw):
+            nonlocal seq_b
+            seq_b += 1
+            return make_event(event_id=f"f14b-{seq_b}", source_event_id=f"src-f14b-{seq_b}", seq=seq_b, **kw)
+
+        gw_b.ingest_media_event(ev_b(kind="response_started", response_id="A", playback_gen=1))
+        gw_b.ingest_media_event(ev_b(kind="media_xoff", response_id="A", playback_gen=1))
+        gw_b.ingest_media_event(ev_b(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20}))
+
+        overlap_b1 = gw_b.ingest_media_event(ev_b(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(overlap_b1["status"], "diagnostic")
+        self.assertEqual(overlap_b1["code"], "stale_response_ignored")
+        self.assertEqual(gw_b._sessions["sess-media-1"].fence.active_response_id, "A")
+        self.assertEqual(overlap_b1["playback"]["queued_audio_ms"], 20)
+        self.assertEqual(overlap_b1["playback"]["sent_audio_ms"], 0)
+
+        xon_b1 = gw_b.ingest_media_event(ev_b(kind="media_xon", response_id="B", playback_gen=1))
+        self.assertEqual(xon_b1["status"], "diagnostic")
+        self.assertEqual(xon_b1["code"], "stale_response_ignored")
+        self.assertEqual(xon_b1["playback"]["queued_audio_ms"], 20)
+        self.assertEqual(xon_b1["playback"]["sent_audio_ms"], 0)
+
+        conf_b1 = gw_b.ingest_media_event(
+            ev_b(kind="playback_confirmed", response_id="B", playback_gen=1, payload={"confirmed_audio_ms": 20})
+        )
+        self.assertEqual(conf_b1["status"], "diagnostic")
+        self.assertEqual(conf_b1["code"], "stale_response_ignored")
+        self.assertEqual(conf_b1["playback"]["outcome"], "playing")
+        self.assertIsNone(conf_b1["playback"]["confirmed_audio_ms"])
+
+        # Contrast 1: A1 legitimately completes, then B1 starts in same gen=1 cleanly
+        xon_a1 = gw_b.ingest_media_event(ev_b(kind="media_xon", response_id="A", playback_gen=1))
+        self.assertEqual(xon_a1["status"], "ok")
+        self.assertEqual(xon_a1["flushed_sent_ms"], 20)
+        self.assertEqual(xon_a1["playback"]["sent_audio_ms"], 20)
+        self.assertEqual(xon_a1["playback"]["queued_audio_ms"], 0)
+
+        conf_a1 = gw_b.ingest_media_event(
+            ev_b(kind="playback_confirmed", response_id="A", playback_gen=1, payload={"confirmed_audio_ms": 20})
+        )
+        self.assertEqual(conf_a1["status"], "ok")
+        self.assertEqual(conf_a1["playback"]["outcome"], "completed")
+        self.assertEqual(conf_a1["playback"]["confirmed_audio_ms"], 20)
+
+        start_b1 = gw_b.ingest_media_event(ev_b(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(start_b1["status"], "ok")
+        self.assertEqual(start_b1["playback"]["outcome"], "playing")
+        self.assertIsNone(start_b1["playback"]["confirmed_audio_ms"])
+        self.assertEqual(start_b1["playback"]["sent_audio_ms"], 20)
+
+        with self.assertRaises(MediaContractError) as ctx:
+            gw_b.ingest_media_event(
+                ev_b(kind="playback_confirmed", response_id="B", playback_gen=1, payload={"confirmed_audio_ms": 20})
+            )
+        self.assertEqual(ctx.exception.code, "PLAYBACK_CURSOR_INVALID")
+
+        out_b1 = gw_b.ingest_media_event(
+            ev_b(kind="audio_output", response_id="B", playback_gen=1, payload={"duration_ms": 15})
+        )
+        self.assertEqual(out_b1["disposition"], "sent")
+        self.assertEqual(out_b1["playback"]["sent_audio_ms"], 35)
+
+        with self.assertRaises(MediaContractError) as ctx:
+            gw_b.ingest_media_event(
+                ev_b(kind="playback_confirmed", response_id="B", playback_gen=1, payload={"confirmed_audio_ms": 20})
+            )
+        self.assertEqual(ctx.exception.code, "PLAYBACK_CURSOR_INVALID")
+
+        ok_b1 = gw_b.ingest_media_event(
+            ev_b(kind="playback_confirmed", response_id="B", playback_gen=1, payload={"confirmed_audio_ms": 15})
+        )
+        self.assertEqual(ok_b1["status"], "ok")
+        self.assertEqual(ok_b1["playback"]["outcome"], "completed")
+        self.assertEqual(ok_b1["playback"]["confirmed_audio_ms"], 15)
+        self.assertEqual(ok_b1["playback"]["sent_audio_ms"], 35)
+
+        # Contrast 2: after barge-in with XOFF queue, next gen response starts unpaused and confirms cleanly
+        gw_c, _ = self._create_loopback_gateway()
+        seq_c = 0
+
+        def ev_c(**kw):
+            nonlocal seq_c
+            seq_c += 1
+            return make_event(event_id=f"f14c-{seq_c}", source_event_id=f"src-f14c-{seq_c}", seq=seq_c, **kw)
+
+        gw_c.ingest_media_event(ev_c(kind="response_started", response_id="A", playback_gen=1))
+        gw_c.ingest_media_event(ev_c(kind="media_xoff", response_id="A", playback_gen=1))
+        gw_c.ingest_media_event(ev_c(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20}))
+        barge_c = gw_c.ingest_media_event(ev_c(kind="barge_in_truncated", response_id="A", playback_gen=1))
+        self.assertEqual(barge_c["flush"]["discarded_queued_audio_ms"], 20)
+        self.assertFalse(gw_c._sessions["sess-media-1"].fence.xoff_paused)
+
+        gw_c.ingest_media_event(ev_c(kind="response_started", response_id="B", playback_gen=2))
+        out_c = gw_c.ingest_media_event(
+            ev_c(kind="audio_output", response_id="B", playback_gen=2, payload={"duration_ms": 20})
+        )
+        self.assertEqual(out_c["disposition"], "sent")
+        ok_c = gw_c.ingest_media_event(
+            ev_c(kind="playback_confirmed", response_id="B", playback_gen=2, payload={"confirmed_audio_ms": 20})
+        )
+        self.assertEqual(ok_c["status"], "ok")
+        self.assertEqual(ok_c["playback"]["outcome"], "completed")
+        self.assertEqual(ok_c["playback"]["confirmed_audio_ms"], 20)
+
 
 if __name__ == "__main__":
     unittest.main()

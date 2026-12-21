@@ -966,7 +966,10 @@ class VoiceGatewayBoundary(Connector):
                     "dispatched": False,
                     "playback": slot.fence.snapshot().to_dict(),
                 }
-            flushed = slot.fence.apply_media_xon()
+            flushed = slot.fence.apply_media_xon(
+                response_id=event.response_id,
+                playback_generation=event.playback_generation,
+            )
             return {
                 "status": "ok",
                 "flushed_sent_ms": flushed,

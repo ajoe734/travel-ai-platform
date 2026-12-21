@@ -7,6 +7,7 @@ Mirrors the domain-neutral media invariants audited in DRTS 5dc60fef:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping
 
 from .errors import MediaContractError
@@ -76,6 +77,20 @@ def validate_transport_start(transport: TransportKind, payload: Mapping[str, Any
         raise MediaContractError("MEDIA_START_INVALID", f"unsupported transport {transport!r}")
 
 
+@dataclass
+class _ResponsePlaybackState:
+    response_id: str
+    playback_generation: int
+    generated_audio_ms: int = 0
+    sent_audio_ms: int = 0
+    queued_chunks_ms: list[int] = field(default_factory=list)
+    confirmed_audio_ms: int | None = None
+
+    @property
+    def queued_audio_ms(self) -> int:
+        return sum(self.queued_chunks_ms)
+
+
 class PlaybackOutputFence:
     """Local owner/generation fence separating generated, sent, queued, confirmed, and recorded audio."""
 
@@ -87,7 +102,8 @@ class PlaybackOutputFence:
         self.active_response_id: str | None = None
         self.outcome: str = "idle"
         self.xoff_paused: bool = False
-        self._queued_chunks_ms: list[int] = []
+        self._response_states: dict[tuple[str, int], _ResponsePlaybackState] = {}
+        self._completed_responses: set[str] = set()
         self.generated_audio_ms: int = 0
         self.sent_audio_ms: int = 0
         self.queued_audio_ms: int = 0
@@ -97,6 +113,11 @@ class PlaybackOutputFence:
         self._cancelled_responses: dict[str, int] = {}
         self._response_generations: dict[str, int] = {}
         self.min_valid_playback_generation: int = 1
+
+    def _active_state(self) -> _ResponsePlaybackState | None:
+        if self.active_response_id is None:
+            return None
+        return self._response_states.get((self.active_response_id, self.playback_generation))
 
     def is_response_cancelled(self, response_id: str | None) -> bool:
         return bool(response_id and response_id in self._cancelled_responses)
@@ -113,14 +134,11 @@ class PlaybackOutputFence:
     def is_current_playback_scope(self, *, response_id: str | None, playback_generation: int) -> bool:
         if playback_generation != self.playback_generation:
             return False
-        if response_id is not None and response_id in self._cancelled_responses:
-            return False
-        if (
-            response_id is not None
-            and self.active_response_id is not None
-            and response_id != self.active_response_id
-        ):
-            return False
+        if response_id is not None:
+            if response_id in self._cancelled_responses:
+                return False
+            if self.active_response_id != response_id:
+                return False
         return True
 
     def start_response_checked(
@@ -128,13 +146,35 @@ class PlaybackOutputFence:
     ) -> tuple[bool, str | None]:
         if self.owner is not ControlOwner.AI or owner_epoch != self.owner_epoch:
             return False, "stale_owner_epoch_fenced"
-        if playback_generation != self.playback_generation or response_id in self._cancelled_responses:
+        if (
+            playback_generation != self.playback_generation
+            or response_id in self._cancelled_responses
+            or response_id in self._completed_responses
+        ):
             return False, "stale_response_ignored"
         existing_gen = self._response_generations.get(response_id)
         if existing_gen is not None and existing_gen != playback_generation:
             return False, "stale_response_ignored"
+        if self.active_response_id is not None:
+            if self.active_response_id == response_id:
+                if self.outcome == "completed":
+                    return False, "stale_response_ignored"
+                return True, None
+            prev_state = self._active_state()
+            prev_queued = prev_state.queued_audio_ms if prev_state is not None else self.queued_audio_ms
+            if self.outcome != "completed" or prev_queued > 0:
+                return False, "stale_response_ignored"
+            self._completed_responses.add(self.active_response_id)
+            self.xoff_paused = False
         self.active_response_id = response_id
         self._response_generations[response_id] = playback_generation
+        key = (response_id, playback_generation)
+        if key not in self._response_states:
+            self._response_states[key] = _ResponsePlaybackState(
+                response_id=response_id,
+                playback_generation=playback_generation,
+            )
+        self.confirmed_audio_ms = None
         self.outcome = "playing"
         return True, None
 
@@ -160,23 +200,47 @@ class PlaybackOutputFence:
             or self.active_response_id != response_id
         ):
             return "fenced"
+        state = self._response_states.setdefault(
+            (response_id, playback_generation),
+            _ResponsePlaybackState(response_id=response_id, playback_generation=playback_generation),
+        )
+        state.generated_audio_ms += duration_ms
         self.generated_audio_ms += duration_ms
         self.playback_sequence += 1
+        self.outcome = "playing"
         if self.xoff_paused:
-            self._queued_chunks_ms.append(duration_ms)
+            state.queued_chunks_ms.append(duration_ms)
             self.queued_audio_ms += duration_ms
             return "queued"
+        state.sent_audio_ms += duration_ms
         self.sent_audio_ms += duration_ms
         return "sent"
 
     def apply_media_xoff(self) -> None:
         self.xoff_paused = True
 
-    def apply_media_xon(self) -> int:
+    def apply_media_xon(
+        self,
+        *,
+        response_id: str | None = None,
+        playback_generation: int | None = None,
+    ) -> int:
+        target_gen = self.playback_generation if playback_generation is None else playback_generation
+        if target_gen != self.playback_generation:
+            return 0
+        target_resp = self.active_response_id if response_id is None else response_id
+        if target_resp is None or target_resp != self.active_response_id:
+            if response_id is None:
+                self.xoff_paused = False
+            return 0
         self.xoff_paused = False
-        flushed = sum(self._queued_chunks_ms)
-        self._queued_chunks_ms.clear()
-        self.queued_audio_ms = 0
+        state = self._response_states.get((target_resp, target_gen))
+        if state is None:
+            return 0
+        flushed = sum(state.queued_chunks_ms)
+        state.queued_chunks_ms.clear()
+        state.sent_audio_ms += flushed
+        self.queued_audio_ms = max(0, self.queued_audio_ms - flushed)
         self.sent_audio_ms += flushed
         return flushed
 
@@ -189,11 +253,15 @@ class PlaybackOutputFence:
     ) -> bool:
         if playback_generation != self.playback_generation or self.active_response_id != response_id:
             return False
-        if type(confirmed_ms) is not int or not (0 <= confirmed_ms <= self.sent_audio_ms):
+        state = self._response_states.get((response_id, playback_generation))
+        response_sent_ms = state.sent_audio_ms if state is not None else 0
+        if type(confirmed_ms) is not int or not (0 <= confirmed_ms <= response_sent_ms):
             raise MediaContractError(
                 "PLAYBACK_CURSOR_INVALID",
-                f"confirmed_ms={confirmed_ms} must be within 0..sent_audio_ms({self.sent_audio_ms})",
+                f"confirmed_ms={confirmed_ms} must be within 0..response_sent_audio_ms({response_sent_ms})",
             )
+        if state is not None:
+            state.confirmed_audio_ms = confirmed_ms
         self.confirmed_audio_ms = confirmed_ms
         self.outcome = "completed"
         return True
@@ -205,15 +273,26 @@ class PlaybackOutputFence:
         target_response_id: str | None = None,
         advance_barge_in_floor: bool = False,
     ) -> dict[str, Any]:
-        discarded_ms = sum(self._queued_chunks_ms)
         previous_generation = self.playback_generation
         previous_response = self.active_response_id
+        previous_state = (
+            self._response_states.get((previous_response, previous_generation))
+            if previous_response is not None
+            else None
+        )
+        discarded_ms = sum(previous_state.queued_chunks_ms) if previous_state is not None else 0
+        if previous_state is not None:
+            previous_state.queued_chunks_ms.clear()
+        previous_confirmed_ms = (
+            previous_state.confirmed_audio_ms if previous_state is not None else self.confirmed_audio_ms
+        )
         if previous_response is not None:
             self._cancelled_responses[previous_response] = previous_generation
         if target_response_id is not None:
             self._cancelled_responses[target_response_id] = previous_generation
-        self._queued_chunks_ms.clear()
         self.queued_audio_ms = 0
+        self.xoff_paused = False
+        self.confirmed_audio_ms = None
         self.playback_generation += 1
         self.active_response_id = None
         self.outcome = "cleared"
@@ -226,7 +305,7 @@ class PlaybackOutputFence:
             "new_generation": self.playback_generation,
             "discarded_queued_audio_ms": discarded_ms,
             "sent_audio_ms": self.sent_audio_ms,
-            "confirmed_audio_ms": self.confirmed_audio_ms,
+            "confirmed_audio_ms": previous_confirmed_ms,
         }
 
     def apply_playback_control(
@@ -240,14 +319,9 @@ class PlaybackOutputFence:
         """Apply barge_in_truncated / playback_flushed / response_cancelled only for active response & generation."""
         if owner_epoch != self.owner_epoch:
             return False, "stale_owner_epoch_fenced", None
-        if playback_generation != self.playback_generation:
-            return False, "stale_response_ignored", None
-        if response_id is not None and response_id in self._cancelled_responses:
-            return False, "stale_response_ignored", None
-        if (
-            response_id is not None
-            and self.active_response_id is not None
-            and response_id != self.active_response_id
+        if not self.is_current_playback_scope(
+            response_id=response_id,
+            playback_generation=playback_generation,
         ):
             return False, "stale_response_ignored", None
         flush_info = self.flush_for_barge_in(
