@@ -676,6 +676,174 @@ def test_provisional_verified_revocation_human_takeover_and_outbound_capability(
         assert exc_out.value.capability_key == CAPABILITY_OUTBOUND
 
 
+def test_reply_events_require_valid_owner_lease_for_ai_and_human():
+    web = _adapter("WEB", 202)
+    binding = _binding(conversation_num=102, session_num=302)
+    env = _envelope(web, source_event_id="web-lease-1")
+    subject = Subject(TENANT, web.channel_scope_id, "user-1")
+    link = VerifiedLink(subject, "traveler-1", "proof-1")
+    view = CaseView(TENANT, CASE_ID, "traveler-1", ("order-1",), ("work-1",))
+    resolver = IdentityResolver(
+        lambda s: link if s == subject else None,
+        lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
+    )
+    inbound = ingest_text_inbound(
+        adapter=web, envelope=env, binding=binding, event_id=uid(401), resolver=resolver
+    )
+
+    state = HandoffState(TENANT, CASE_ID, "AI", 0)
+    ai_out = AiOutput(TENANT, CASE_ID, "REPLY", "turn-lease-1", 0)
+    ai_base = dict(
+        adapter=web,
+        thread=inbound.thread,
+        session_id=binding.session_id,
+        event_id=uid(402),
+        causation_id=uid(401),
+        correlation_id=CORRELATION_ID,
+        actor_id=ACTOR_AI,
+        owner_epoch=1,
+        output=ai_out,
+        subject=subject,
+        access=ReplyAccess(resolver, lambda *_: state),
+        locale="zh-TW",
+        purpose="ORDER_TERMS",
+        read_terms=lambda *_: _terms(),
+        scale_for=lambda c, r: 0 if (c, r) == ("TWD", "twd-0") else None,
+        occurred_at=LATER,
+        received_at=LATER,
+        order_id="order-1",
+        content_ref_id=uid(502),
+        now=LATER,
+    )
+    human_base = dict(
+        adapter=web,
+        thread=inbound.thread,
+        session_id=binding.session_id,
+        event_id=uid(403),
+        causation_id=uid(401),
+        correlation_id=CORRELATION_ID,
+        actor_id=ACTOR_HUMAN,
+        owner_epoch=2,
+        owner_revision=1,
+        text="客服接手回覆。",
+        occurred_at=LATER,
+        received_at=LATER,
+        case_id=CASE_ID,
+        content_ref_id=uid(503),
+        now=LATER,
+    )
+
+    # 1. 遺漏 owner_lease（F1 直接重現）
+    with pytest.raises(TypeError, match="owner_lease"):
+        prepare_text_ai_reply_event(**dict(ai_base, owner_epoch=999))
+    with pytest.raises(TypeError, match="owner_lease"):
+        record_text_human_reply_event(**dict(human_base, owner_epoch=999))
+
+    # 2. 明確傳 None 或非 dict owner_lease
+    for bad_lease in (None, "fake"):
+        with pytest.raises(ReplyAuthorizationError, match="owner_lease is required"):
+            prepare_text_ai_reply_event(**dict(ai_base, owner_lease=bad_lease))
+        with pytest.raises(ReplyAuthorizationError, match="owner_lease is required"):
+            record_text_human_reply_event(**dict(human_base, owner_lease=bad_lease))
+
+    valid_ai_lease = _lease("AI_ACTIVE", epoch=1, owner_id=ACTOR_AI)
+    valid_human_lease = _lease("HUMAN_ACTIVE", epoch=2, owner_id=ACTOR_HUMAN)
+
+    # 3. epoch 不符
+    with pytest.raises(ReplyAuthorizationError, match="epoch 999"):
+        prepare_text_ai_reply_event(**dict(ai_base, owner_epoch=999, owner_lease=valid_ai_lease))
+    with pytest.raises(ReplyAuthorizationError, match="epoch 999"):
+        record_text_human_reply_event(
+            **dict(human_base, owner_epoch=999, owner_lease=valid_human_lease)
+        )
+
+    # 4. 錯誤狀態與缺少接手證據
+    for bad_state in ("HUMAN_ACTIVE", "HUMAN_QUEUED", "AI_RESUME_PENDING", "CLOSED"):
+        lease = _lease(bad_state, epoch=1, owner_id=ACTOR_AI)
+        if bad_state in ("HUMAN_QUEUED", "AI_RESUME_PENDING"):
+            lease["handoff_attempt"] = {"tenant_id": TENANT, "id": uid(801)}
+        with pytest.raises(ReplyAuthorizationError):
+            prepare_text_ai_reply_event(**dict(ai_base, owner_lease=lease))
+
+    for bad_state in ("AI_ACTIVE", "HUMAN_QUEUED", "AI_RESUME_PENDING", "SUSPENDED"):
+        lease = _lease(bad_state, epoch=2, owner_id=ACTOR_HUMAN)
+        if bad_state in ("HUMAN_QUEUED", "AI_RESUME_PENDING"):
+            lease["handoff_attempt"] = {"tenant_id": TENANT, "id": uid(801)}
+        with pytest.raises(ReplyAuthorizationError):
+            record_text_human_reply_event(**dict(human_base, owner_lease=lease))
+
+    for missing_field in ("connected_evidence", "accepted_evidence"):
+        incomplete = deepcopy(valid_human_lease)
+        incomplete[missing_field] = None
+        with pytest.raises(ReplyAuthorizationError):
+            record_text_human_reply_event(**dict(human_base, owner_lease=incomplete))
+
+    # 5. 租約過期（含邊界 EXPIRES 與超過 1 秒）
+    for expired_now in (EXPIRES, "2026-12-21T12:00:01Z"):
+        with pytest.raises(ReplyAuthorizationError, match="expired"):
+            prepare_text_ai_reply_event(
+                **dict(ai_base, owner_lease=valid_ai_lease, now=expired_now)
+            )
+        with pytest.raises(ReplyAuthorizationError, match="expired"):
+            record_text_human_reply_event(
+                **dict(human_base, owner_lease=valid_human_lease, now=expired_now)
+            )
+
+    # 6. 主線／租戶／owner 不符
+    wrong_ai_thread = dict(valid_ai_lease, thread={"tenant_id": TENANT, "id": uid(999)})
+    wrong_human_thread = dict(valid_human_lease, thread={"tenant_id": TENANT, "id": uid(999)})
+    with pytest.raises(ReplyAuthorizationError):
+        prepare_text_ai_reply_event(**dict(ai_base, owner_lease=wrong_ai_thread))
+    with pytest.raises(ReplyAuthorizationError):
+        record_text_human_reply_event(**dict(human_base, owner_lease=wrong_human_thread))
+
+    wrong_ai_tenant = dict(valid_ai_lease, tenant_id=OTHER_TENANT)
+    wrong_human_tenant = dict(valid_human_lease, tenant_id=OTHER_TENANT)
+    with pytest.raises(ReplyAuthorizationError):
+        prepare_text_ai_reply_event(**dict(ai_base, owner_lease=wrong_ai_tenant))
+    with pytest.raises(ReplyAuthorizationError):
+        record_text_human_reply_event(**dict(human_base, owner_lease=wrong_human_tenant))
+
+    wrong_ai_owner = dict(valid_ai_lease, owner={"tenant_id": TENANT, "id": uid(998)})
+    wrong_human_owner = dict(valid_human_lease, owner={"tenant_id": TENANT, "id": uid(998)})
+    with pytest.raises(ReplyAuthorizationError):
+        prepare_text_ai_reply_event(**dict(ai_base, owner_lease=wrong_ai_owner))
+    with pytest.raises(ReplyAuthorizationError):
+        record_text_human_reply_event(**dict(human_base, owner_lease=wrong_human_owner))
+
+    # 7. 明確傳入空字串 now 不得靜默退回 received_at
+    with pytest.raises(EnvelopeValidationError, match="now"):
+        prepare_text_ai_reply_event(**dict(ai_base, owner_lease=valid_ai_lease, now=""))
+    with pytest.raises(EnvelopeValidationError, match="now"):
+        record_text_human_reply_event(**dict(human_base, owner_lease=valid_human_lease, now=""))
+
+    # 8. 合法租約正向回歸（含真人 traveler_visible 與 internal）
+    ai_ok = prepare_text_ai_reply_event(**dict(ai_base, owner_lease=valid_ai_lease))
+    assert ai_ok.event["event_type"] == "AI_RESPONSE"
+    assert ai_ok.event["owner_epoch"] == 1
+
+    human_visible = record_text_human_reply_event(
+        **dict(human_base, thread=ai_ok.thread, event_id=uid(404), owner_lease=valid_human_lease)
+    )
+    assert human_visible.event["event_type"] == "HUMAN_RESPONSE"
+    assert human_visible.event["visibility"] == "traveler_visible"
+    assert human_visible.event["owner_epoch"] == 2
+
+    human_internal = record_text_human_reply_event(
+        **dict(
+            human_base,
+            thread=human_visible.thread,
+            event_id=uid(405),
+            visibility="internal",
+            text="內部交接紀錄。",
+            owner_lease=valid_human_lease,
+        )
+    )
+    assert human_internal.event["event_type"] == "HUMAN_RESPONSE"
+    assert human_internal.event["visibility"] == "internal"
+    assert human_internal.event["owner_epoch"] == 2
+
+
 @pytest.mark.parametrize("ota_channel", ["OTA", "BOOKING_COM", "AGODA", "EXPEDIA", "AIRBNB", "KLOOK", "TRIP_COM"])
 def test_ota_channels_list_missing_capabilities_and_stop(ota_channel: str):
     summary = describe_channel_support(ota_channel)

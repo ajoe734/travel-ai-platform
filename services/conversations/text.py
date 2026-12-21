@@ -301,25 +301,32 @@ def _validate_thread(thread: dict[str, Any], adapter: TextChannelAdapter) -> dic
 
 
 def _validate_lease(
-    owner_lease: dict[str, Any],
+    owner_lease: Any,
     *,
     adapter: TextChannelAdapter,
     thread_ref: dict[str, str],
+    owner_id: str,
     owner_epoch: int,
     expected_state: str,
     now: str,
 ) -> None:
+    if not isinstance(owner_lease, dict):
+        raise ReplyAuthorizationError(
+            "owner_lease is required and must be a trusted OwnerLease object"
+        )
     try:
         check_lease(owner_lease, tenant_id=adapter.tenant_id, now=now)
     except Exception as exc:
         raise ReplyAuthorizationError(f"invalid owner lease: {exc}") from exc
+    expected_owner = _tenant_ref(adapter.tenant_id, owner_id)
     if (
         owner_lease["thread"] != thread_ref
+        or owner_lease["owner"] != expected_owner
         or owner_lease["owner_epoch"] != owner_epoch
         or owner_lease["state"] != expected_state
     ):
         raise ReplyAuthorizationError(
-            f"owner lease does not grant {expected_state} at epoch {owner_epoch}"
+            f"owner lease does not grant {expected_state} to {owner_id} at epoch {owner_epoch}"
         )
 
 
@@ -479,6 +486,7 @@ def prepare_text_ai_reply_event(
     correlation_id: str,
     actor_id: str,
     owner_epoch: int,
+    owner_lease: dict[str, Any],
     output: AiOutput,
     subject: Subject,
     access: ReplyAccess,
@@ -493,13 +501,12 @@ def prepare_text_ai_reply_event(
     content_ref_id: str | None = None,
     retention: str = "RETAINED",
     channel_sequence: int | None = None,
-    owner_lease: dict[str, Any] | None = None,
     now: str | None = None,
     proposal_id: str | None = None,
     proposal_revision: int | None = None,
     evidence_links: tuple[dict[str, Any], ...] = (),
 ) -> TextReplyResult:
-    """經既有 ``prepare_reply``、接手狀態與帳號能力核對後，追加 ``AI_RESPONSE`` 事件。"""
+    """經可信 ``OwnerLease``（``AI_ACTIVE``）、既有 ``prepare_reply`` 與帳號能力核對後，追加 ``AI_RESPONSE`` 事件。"""
     adapter.ensure_capability(CAPABILITY_OUTBOUND, SideEffect.WRITE)
     _require_uuid(session_id, "session_id")
     _require_uuid(event_id, "event_id")
@@ -509,6 +516,7 @@ def prepare_text_ai_reply_event(
     _require_pos_int(owner_epoch, "owner_epoch")
     _require_timestamp(occurred_at, "occurred_at")
     _require_timestamp(received_at, "received_at")
+    effective_now = received_at if now is None else _require_timestamp(now, "now")
     if type(retention) is not str or retention not in RETENTIONS:
         raise EnvelopeValidationError(f"unsupported retention policy: {retention!r}")
     _require_retention_ref(retention, content_ref_id)
@@ -532,15 +540,15 @@ def prepare_text_ai_reply_event(
     if "case" in session and session["case"]["id"] != output.case_id:
         raise ScopeMismatchError("output case_id does not match session case")
 
-    if owner_lease is not None:
-        _validate_lease(
-            owner_lease,
-            adapter=adapter,
-            thread_ref=prior_projection["thread"],
-            owner_epoch=owner_epoch,
-            expected_state="AI_ACTIVE",
-            now=now or received_at,
-        )
+    _validate_lease(
+        owner_lease,
+        adapter=adapter,
+        thread_ref=prior_projection["thread"],
+        owner_id=actor_id,
+        owner_epoch=owner_epoch,
+        expected_state="AI_ACTIVE",
+        now=effective_now,
+    )
 
     for link in evidence_links:
         if not isinstance(link, dict) or not isinstance(link.get("source"), dict):
@@ -642,6 +650,7 @@ def record_text_human_reply_event(
     correlation_id: str,
     actor_id: str,
     owner_epoch: int,
+    owner_lease: dict[str, Any],
     owner_revision: int,
     text: str,
     occurred_at: str,
@@ -651,10 +660,9 @@ def record_text_human_reply_event(
     content_ref_id: str | None = None,
     retention: str = "RETAINED",
     channel_sequence: int | None = None,
-    owner_lease: dict[str, Any] | None = None,
     now: str | None = None,
 ) -> TextReplyResult:
-    """記錄真人對客回覆或內部備註（``internal`` 不可掛載對客 ``DELIVERY``）。"""
+    """經可信 ``OwnerLease``（``HUMAN_ACTIVE``）核對後，記錄真人對客回覆或內部備註（``internal`` 不可掛載對客 ``DELIVERY``）。"""
     if type(visibility) is not str or visibility not in ("traveler_visible", "internal"):
         raise EnvelopeValidationError(f"unsupported human reply visibility: {visibility!r}")
     if visibility == "traveler_visible":
@@ -669,6 +677,7 @@ def record_text_human_reply_event(
     _require_nonblank(text, "text")
     _require_timestamp(occurred_at, "occurred_at")
     _require_timestamp(received_at, "received_at")
+    effective_now = received_at if now is None else _require_timestamp(now, "now")
     _require_retention_ref(retention, content_ref_id)
     if case_id is not None:
         _require_uuid(case_id, "case_id")
@@ -682,15 +691,15 @@ def record_text_human_reply_event(
     if "case" in session and session["case"] != case_ref:
         raise ScopeMismatchError("human reply case does not match session case")
 
-    if owner_lease is not None:
-        _validate_lease(
-            owner_lease,
-            adapter=adapter,
-            thread_ref=prior_projection["thread"],
-            owner_epoch=owner_epoch,
-            expected_state="HUMAN_ACTIVE",
-            now=now or received_at,
-        )
+    _validate_lease(
+        owner_lease,
+        adapter=adapter,
+        thread_ref=prior_projection["thread"],
+        owner_id=actor_id,
+        owner_epoch=owner_epoch,
+        expected_state="HUMAN_ACTIVE",
+        now=effective_now,
+    )
 
     sequence = len(prior_projection["events"]) + 1
     ch_seq = (

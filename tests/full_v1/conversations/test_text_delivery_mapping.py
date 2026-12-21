@@ -51,6 +51,22 @@ INTERNAL_NOTE_ID = uid(403)
 NOW = "2026-12-21T10:00:00Z"
 LATER = "2026-12-21T10:02:00Z"
 READ_AT = "2026-12-21T10:03:00Z"
+EXPIRES = "2026-12-21T12:00:00Z"
+
+
+def _human_lease(*, epoch: int = 1, owner_id: str = ACTOR_HUMAN) -> dict:
+    return {
+        "schema_version": "1.1",
+        "tenant_id": TENANT,
+        "thread": {"tenant_id": TENANT, "id": THREAD_ID},
+        "owner": {"tenant_id": TENANT, "id": owner_id},
+        "owner_epoch": epoch,
+        "expires_at": EXPIRES,
+        "state": "HUMAN_ACTIVE",
+        "handoff_attempt": {"tenant_id": TENANT, "id": uid(801)},
+        "accepted_evidence": {"tenant_id": TENANT, "id": uid(802)},
+        "connected_evidence": {"tenant_id": TENANT, "id": uid(803)},
+    }
 
 
 def _adapter(channel_type: str, account_num: int, **cap_kwargs) -> TextChannelAdapter:
@@ -103,12 +119,14 @@ def _setup_thread_with_reply(adapter: TextChannelAdapter, *, session_num: int = 
         correlation_id=CORRELATION_ID,
         actor_id=ACTOR_HUMAN,
         owner_epoch=1,
+        owner_lease=_human_lease(epoch=1),
         owner_revision=1,
         text="入住時間為下午 3 點。",
         occurred_at=LATER,
         received_at=LATER,
         case_id=CASE_ID,
         content_ref_id=uid(502),
+        now=LATER,
     )
     return binding, reply.thread
 
@@ -520,6 +538,7 @@ def test_receipt_rejects_internal_note_smuggled_read_wrong_scope_and_ota():
         correlation_id=CORRELATION_ID,
         actor_id=ACTOR_HUMAN,
         owner_epoch=1,
+        owner_lease=_human_lease(epoch=1),
         owner_revision=1,
         text="內部備註：勿對外承諾升等。",
         occurred_at=LATER,
@@ -527,6 +546,7 @@ def test_receipt_rejects_internal_note_smuggled_read_wrong_scope_and_ota():
         visibility="internal",
         case_id=CASE_ID,
         content_ref_id=uid(503),
+        now=LATER,
     )
     with pytest.raises(EnvelopeValidationError, match="traveler_visible"):
         apply_text_delivery_receipt(
