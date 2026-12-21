@@ -83,10 +83,24 @@ def record_inbound_event(
     raw_hash: str,
     raw_payload: dict[str, Any],
 ) -> InboxOutcome:
-    """SD §7: same id + same hash is an idempotent ACK; same id + different
-    hash is quarantined (a conflict row is appended, the original inbox_event
-    is left untouched) rather than updating the stored event in place.
-    """
+    """同一來源鍵與 hash 重送時回傳原事件。異內容則保留原文、追加證據並隔離。"""
+    payload = json.dumps(raw_payload, default=str)
+    inserted = conn.execute(
+        """
+        INSERT INTO inbox_event
+            (tenant_id, id, connector_account_id, environment, producer, source_event_id, raw_hash, raw_payload)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (tenant_id, connector_account_id, environment, producer, source_event_id)
+        DO NOTHING
+        RETURNING tenant_id, id, connector_account_id, environment, producer, source_event_id,
+                  raw_hash, raw_payload, received_at, processing_status, processed_at
+        """,
+        (tenant_id, event_id, connector_account_id, environment, producer, source_event_id, raw_hash, payload),
+    ).fetchone()
+    if inserted is not None:
+        return InboxOutcome(InboxOutcome.CREATED, row_as_dict(_INBOX_COLUMNS, inserted))
+
+    # READ COMMITTED 下另起查詢才能看見等待期間提交的原事件，並鎖住它再判斷。
     existing = conn.execute(
         """
         SELECT tenant_id, id, connector_account_id, environment, producer, source_event_id,
@@ -99,34 +113,23 @@ def record_inbound_event(
         """,
         (tenant_id, connector_account_id, environment, producer, source_event_id),
     ).fetchone()
-    if existing is not None:
-        row = row_as_dict(_INBOX_COLUMNS, existing)
-        if row["raw_hash"] == raw_hash:
-            return InboxOutcome(InboxOutcome.DUPLICATE, row)
-        conn.execute(
-            """
-            INSERT INTO inbox_event_conflict (tenant_id, id, inbox_event_id, conflicting_hash, conflicting_payload)
-            VALUES (%s, %s, %s, %s, %s)
-            """,
-            (tenant_id, event_id, row["id"], raw_hash, json.dumps(raw_payload, default=str)),
-        )
-        conn.execute(
-            "UPDATE inbox_event SET processing_status = 'QUARANTINED' WHERE tenant_id = %s AND id = %s",
-            (tenant_id, row["id"]),
-        )
-        return InboxOutcome(InboxOutcome.CONFLICT, row)
-
-    row = conn.execute(
+    if existing is None:
+        raise RuntimeError("Conflicting inbox event is missing after insert")
+    row = row_as_dict(_INBOX_COLUMNS, existing)
+    if row["raw_hash"] == raw_hash:
+        return InboxOutcome(InboxOutcome.DUPLICATE, row)
+    conn.execute(
         """
-        INSERT INTO inbox_event
-            (tenant_id, id, connector_account_id, environment, producer, source_event_id, raw_hash, raw_payload)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-        RETURNING tenant_id, id, connector_account_id, environment, producer, source_event_id,
-                  raw_hash, raw_payload, received_at, processing_status, processed_at
+        INSERT INTO inbox_event_conflict (tenant_id, id, inbox_event_id, conflicting_hash, conflicting_payload)
+        VALUES (%s, %s, %s, %s, %s)
         """,
-        (tenant_id, event_id, connector_account_id, environment, producer, source_event_id, raw_hash, json.dumps(raw_payload, default=str)),
-    ).fetchone()
-    return InboxOutcome(InboxOutcome.CREATED, row_as_dict(_INBOX_COLUMNS, row))
+        (tenant_id, event_id, row["id"], raw_hash, payload),
+    )
+    conn.execute(
+        "UPDATE inbox_event SET processing_status = 'QUARANTINED' WHERE tenant_id = %s AND id = %s",
+        (tenant_id, row["id"]),
+    )
+    return InboxOutcome(InboxOutcome.CONFLICT, row)
 
 
 def mark_inbox_processed(conn: psycopg.Connection, *, tenant_id: str, event_id: str, processed_at: str) -> None:
