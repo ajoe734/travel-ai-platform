@@ -11,6 +11,7 @@ from .retrieval import (
     RAGFLOW_API_CONTRACT_BASIS,
     RAGFLOW_API_CONTRACT_VERSION,
     RAGFLOW_RETRIEVAL_PATH,
+    RETRIEVABLE_SOURCE_CONTEXT_PURPOSES,
     SUPPORTED_ACTOR_ROLES,
     SUPPORTED_CHANNELS,
     SUPPORTED_INDEX_STATES,
@@ -38,6 +39,7 @@ from .retrieval import (
     TrustedSourceMapping,
     UrllibRagflowTransport,
     VerifiedCitation,
+    allowed_source_context_purposes,
     default_read_capability,
 )
 
@@ -48,6 +50,7 @@ __all__ = [
     "RAGFLOW_API_CONTRACT_BASIS",
     "RAGFLOW_API_CONTRACT_VERSION",
     "RAGFLOW_RETRIEVAL_PATH",
+    "RETRIEVABLE_SOURCE_CONTEXT_PURPOSES",
     "SUPPORTED_ACTOR_ROLES",
     "SUPPORTED_CHANNELS",
     "SUPPORTED_INDEX_STATES",
@@ -75,5 +78,6 @@ __all__ = [
     "TrustedSourceMapping",
     "UrllibRagflowTransport",
     "VerifiedCitation",
+    "allowed_source_context_purposes",
     "default_read_capability",
 ]

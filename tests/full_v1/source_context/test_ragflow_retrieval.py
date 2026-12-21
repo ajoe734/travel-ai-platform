@@ -30,12 +30,14 @@ from connectors.ragflow import (
     RagflowRetrievalConnector,
     RagflowTimeoutError,
     RagflowTransportError,
+    RETRIEVABLE_SOURCE_CONTEXT_PURPOSES,
     RejectedChunk,
     RetrievalOptions,
     RetrievalOutcome,
     ScopeAuthorizationError,
     ServerRetrievalScope,
     TrustedSourceMapping,
+    allowed_source_context_purposes,
     default_read_capability,
 )
 from connectors.types import (
@@ -778,6 +780,9 @@ class TestRagflowRetrievalConnector(unittest.TestCase):
             "metadata_condition",
             "filter",
             "tenant_id",
+            "source_context_purpose",
+            "case_id",
+            "case",
             "api_key",
             "confirmed",
             "extra",
@@ -811,19 +816,29 @@ class TestRagflowRetrievalConnector(unittest.TestCase):
         self.assertEqual(transport.call_count, 0)
         self.assertEqual(len(store.calls), 0)
 
-        # OPERATOR / MANAGER can query internal mappings explicitly bound to internal visibility.
-        internal_mapping = _make_mapping(visibility="internal", document="doc-a-int")
-        internal_store = FakeMappingStore([[internal_mapping], [internal_mapping]])
-        internal_transport = FakeTransport(
-            _ok_response([_make_chunk(internal_mapping, content="內部交接備註")])
+        # OPERATOR / MANAGER can query internal mappings explicitly bound to internal visibility & internal_note.
+        internal_mapping = _make_mapping(
+            visibility="internal",
+            document="doc-a-int",
+            source_context_purpose="internal_note",
         )
-        internal_connector = _build_connector(internal_store, internal_transport)
-        outcome = internal_connector.retrieve(
-            _make_scope(visibility="internal", actor_role="OPERATOR"),
-            "內部交接",
-        )
-        self.assertEqual(outcome.status, "FOUND")
-        self.assertEqual(len(outcome.verified_citations), 1)
+        for role in ("OPERATOR", "MANAGER"):
+            with self.subTest(internal_role=role):
+                internal_store = FakeMappingStore([[internal_mapping], [internal_mapping]])
+                internal_transport = FakeTransport(
+                    _ok_response([_make_chunk(internal_mapping, content="內部交接備註")])
+                )
+                internal_connector = _build_connector(internal_store, internal_transport)
+                outcome = internal_connector.retrieve(
+                    _make_scope(visibility="internal", actor_role=role),
+                    "內部交接",
+                )
+                self.assertEqual(outcome.status, "FOUND")
+                self.assertEqual(len(outcome.verified_citations), 1)
+                self.assertEqual(
+                    outcome.verified_citations[0].mapping.source_context_purpose,
+                    "internal_note",
+                )
 
     def test_two_tenant_same_filename_isolation(self) -> None:
         map_a = _make_mapping(
@@ -1187,6 +1202,444 @@ class TestRagflowRetrievalConnector(unittest.TestCase):
         self.assertEqual(res_empty.status, "NO_ANSWER")
         self.assertEqual(res_empty.reason_code, "NO_ELIGIBLE_DATASETS")
         self.assertEqual(empty_transport.call_count, 0)
+
+    def test_source_context_purpose_authorization_preread_postread_and_mixed(self) -> None:
+        self.assertEqual(RETRIEVABLE_SOURCE_CONTEXT_PURPOSES, frozenset({"guest_terms", "internal_note"}))
+        self.assertEqual(
+            allowed_source_context_purposes(_make_scope(actor_role="TRAVELER", visibility="traveler_visible")),
+            frozenset({"guest_terms"}),
+        )
+        self.assertEqual(
+            allowed_source_context_purposes(_make_scope(actor_role="OPERATOR", visibility="internal")),
+            frozenset({"guest_terms", "internal_note"}),
+        )
+
+        # 1. Exact Codex probe under default TRAVELER scope (no case binding).
+        guest = _make_mapping(source_context_purpose="guest_terms")
+        t_pos = FakeTransport(_ok_response([_make_chunk(guest, content="旅客入住政策")]))
+        out_pos = _build_connector(FakeMappingStore([[guest], [guest]]), t_pos).retrieve(
+            _make_scope(),
+            "入住政策",
+        )
+        self.assertEqual(t_pos.call_count, 1)
+        self.assertEqual(out_pos.status, "FOUND")
+        self.assertEqual(out_pos.reason_code, "OK")
+        self.assertEqual(len(out_pos.verified_citations), 1)
+        self.assertEqual(out_pos.verified_citations[0].mapping.source_context_purpose, "guest_terms")
+        check_knowledge(
+            out_pos.knowledge_result,
+            mapping=[guest.to_dataset_mapping()],
+            tenant_id=TENANT_A,
+            store=STORE_A,
+            channel="LINE",
+            purpose="POLICY",
+            visibility="traveler_visible",
+            now=_iso(T_NOW),
+        )
+
+        disallowed_for_traveler: list[str | None] = [
+            "internal_note",
+            "case_terms",
+            "live_quote",
+            "order_terms",
+            "order_audit",
+            "complaint",
+            "marketing",
+            None,
+        ]
+        # Pre-read exclusion: zero transport calls when only unauthorized purpose docs exist.
+        for purpose in disallowed_for_traveler:
+            with self.subTest(traveler_preread_excluded=purpose):
+                a = _make_mapping(source_context_purpose=purpose)
+                b = _make_mapping(source_context_purpose=purpose)
+                s = FakeMappingStore([[a], [b]])
+                t = FakeTransport(_ok_response([_make_chunk(a, content="UNAUTHORIZED-SECRET")]))
+                out = _build_connector(s, t).retrieve(_make_scope(), "入住政策")
+                self.assertEqual(t.call_count, 0)
+                self.assertEqual(len(s.calls), 1)
+                self.assertEqual(out.status, "NO_ANSWER")
+                self.assertEqual(out.reason_code, "NO_ELIGIBLE_DATASETS")
+                self.assertEqual(out.verified_citations, ())
+                self.assertEqual(out.request_dataset_ids, ())
+                self.assertEqual(out.request_document_ids, ())
+                self.assertEqual(out.knowledge_result["citations"], [])
+                self.assertFalse(out.fallback_used)
+
+        # Post-read revocation: guest_terms -> disallowed purpose rejects citation and leaks nothing.
+        for after in disallowed_for_traveler:
+            with self.subTest(traveler_postread_revoked=after):
+                a = _make_mapping(
+                    source_context_purpose="guest_terms",
+                    document_name="secret-revoked.pdf",
+                    source_uri="https://docs.example.invalid/a/secret-revoked.pdf",
+                    source_hash=HASH_A_2,
+                )
+                b = replace(a, source_context_purpose=after)
+                s = FakeMappingStore([[a], [b]])
+                t = FakeTransport(
+                    _ok_response(
+                        [
+                            _make_chunk(
+                                a,
+                                chunk_id="chunk-secret-revoked",
+                                document_keyword="secret-revoked.pdf",
+                                content="REVOKED-PURPOSE-SECRET",
+                            )
+                        ]
+                    )
+                )
+                out = _build_connector(s, t).retrieve(_make_scope(), "入住政策")
+                self.assertEqual(t.call_count, 1)
+                self.assertEqual(len(s.calls), 2)
+                self.assertEqual(out.status, "NO_ANSWER")
+                self.assertEqual(out.reason_code, "ALL_CITATIONS_REJECTED")
+                self.assertEqual(out.verified_citations, ())
+                self.assertEqual(out.knowledge_result["citations"], [])
+                self.assertFalse(out.fallback_used)
+                self.assertEqual(len(out.rejected_chunks), 1)
+                reasons = out.rejected_chunks[0].reasons
+                self.assertIn("SOURCE_CONTEXT_PURPOSE_CHANGED", reasons)
+                if after is None:
+                    self.assertIn("MISSING_SOURCE_CONTEXT_PURPOSE", reasons)
+                elif after == "case_terms":
+                    self.assertIn("SOURCE_CONTEXT_PURPOSE_NOT_ALLOWED", reasons)
+                    self.assertIn("CASE_AUTHORIZATION_REQUIRED", reasons)
+                elif after == "live_quote":
+                    self.assertIn("SOURCE_CONTEXT_PURPOSE_NOT_ALLOWED", reasons)
+                    self.assertIn("LIVE_SOURCE_PURPOSE_NOT_ALLOWED", reasons)
+                else:
+                    self.assertIn("SOURCE_CONTEXT_PURPOSE_NOT_ALLOWED", reasons)
+                self._assert_no_unauthorized_leak(
+                    out,
+                    (
+                        "REVOKED-PURPOSE-SECRET",
+                        "chunk-secret-revoked",
+                        "secret-revoked.pdf",
+                        "https://docs.example.invalid/a/secret-revoked.pdf",
+                        HASH_A_2,
+                    ),
+                )
+
+        # 2. Role & visibility boundaries and never presuming case authorization.
+        for role in ("OPERATOR", "MANAGER"):
+            scope_tv = _make_scope(actor_role=role, visibility="traveler_visible")
+            with self.subTest(role=role, visibility="traveler_visible", purpose="guest_terms"):
+                m = _make_mapping(visibility="traveler_visible", source_context_purpose="guest_terms")
+                t = FakeTransport(_ok_response([_make_chunk(m)]))
+                out = _build_connector(FakeMappingStore([[m], [m]]), t).retrieve(scope_tv, "入住政策")
+                self.assertEqual(t.call_count, 1)
+                self.assertEqual(out.status, "FOUND")
+                self.assertEqual(out.reason_code, "OK")
+            for p in ("internal_note", "case_terms", "live_quote", "order_terms", "marketing", None):
+                with self.subTest(role=role, visibility="traveler_visible", excluded=p):
+                    m = _make_mapping(visibility="traveler_visible", source_context_purpose=p)
+                    t = FakeTransport(_ok_response([_make_chunk(m)]))
+                    out = _build_connector(FakeMappingStore([[m], [m]]), t).retrieve(scope_tv, "入住政策")
+                    self.assertEqual(t.call_count, 0)
+                    self.assertEqual(out.status, "NO_ANSWER")
+                    self.assertEqual(out.reason_code, "NO_ELIGIBLE_DATASETS")
+
+            for vis in ("internal", "restricted"):
+                scope_int = _make_scope(actor_role=role, visibility=vis)
+                for allowed_p in ("internal_note", "guest_terms"):
+                    with self.subTest(role=role, visibility=vis, allowed=allowed_p):
+                        m = _make_mapping(visibility=vis, source_context_purpose=allowed_p)
+                        t = FakeTransport(_ok_response([_make_chunk(m)]))
+                        out = _build_connector(FakeMappingStore([[m], [m]]), t).retrieve(scope_int, "內部規則")
+                        self.assertEqual(t.call_count, 1)
+                        self.assertEqual(out.status, "FOUND")
+                        self.assertEqual(out.reason_code, "OK")
+                        self.assertEqual(out.verified_citations[0].mapping.source_context_purpose, allowed_p)
+                for excluded_p in (
+                    "case_terms",
+                    "live_quote",
+                    "order_terms",
+                    "order_audit",
+                    "complaint",
+                    "marketing",
+                    None,
+                ):
+                    with self.subTest(role=role, visibility=vis, excluded=excluded_p):
+                        m = _make_mapping(visibility=vis, source_context_purpose=excluded_p)
+                        t = FakeTransport(_ok_response([_make_chunk(m)]))
+                        out = _build_connector(FakeMappingStore([[m], [m]]), t).retrieve(scope_int, "內部規則")
+                        self.assertEqual(t.call_count, 0)
+                        self.assertEqual(out.status, "NO_ANSWER")
+                        self.assertEqual(out.reason_code, "NO_ELIGIBLE_DATASETS")
+
+                for mutated in ("case_terms", "live_quote", "guest_terms"):
+                    with self.subTest(role=role, visibility=vis, midflight_from_internal=mutated):
+                        a = _make_mapping(visibility=vis, source_context_purpose="internal_note")
+                        b = replace(a, source_context_purpose=mutated)
+                        t = FakeTransport(_ok_response([_make_chunk(a)]))
+                        out = _build_connector(FakeMappingStore([[a], [b]]), t).retrieve(scope_int, "內部規則")
+                        self.assertEqual(t.call_count, 1)
+                        self.assertEqual(out.status, "NO_ANSWER")
+                        self.assertEqual(out.reason_code, "ALL_CITATIONS_REJECTED")
+                        self.assertEqual(out.verified_citations, ())
+                        self.assertIn("SOURCE_CONTEXT_PURPOSE_CHANGED", out.rejected_chunks[0].reasons)
+
+        # 3a. Mixed pre-read filtering within bound dataset (TRAVELER):
+        # only guest_terms is bound & returned; disallowed same-dataset chunks are rejected with zero leak.
+        allowed_guest = _make_mapping(
+            dataset_id="ds-guest-allowed",
+            document="doc-guest-ok",
+            document_name="guest-ok.pdf",
+            source_uri="https://docs.example.invalid/a/guest-ok.pdf",
+            source_hash=HASH_A_V1,
+            source_context_purpose="guest_terms",
+        )
+        doc_internal = _make_mapping(
+            dataset_id="ds-guest-allowed",
+            document="doc-int-secret",
+            document_name="internal-secret.pdf",
+            source=SOURCE_A_2,
+            source_uri="https://docs.example.invalid/a/internal-secret.pdf",
+            source_hash=HASH_A_2,
+            source_context_purpose="internal_note",
+        )
+        doc_case = _make_mapping(
+            dataset_id="ds-guest-allowed",
+            document="doc-case-secret",
+            document_name="case-secret.pdf",
+            source=SOURCE_A_2,
+            source_uri="https://docs.example.invalid/a/case-secret.pdf",
+            source_hash=sha256(b"case-secret").hexdigest(),
+            source_context_purpose="case_terms",
+        )
+        doc_live = _make_mapping(
+            dataset_id="ds-guest-allowed",
+            document="doc-live-secret",
+            document_name="live-secret.pdf",
+            source=SOURCE_A_2,
+            source_uri="https://docs.example.invalid/a/live-secret.pdf",
+            source_hash=sha256(b"live-secret").hexdigest(),
+            source_context_purpose="live_quote",
+        )
+        doc_none = _make_mapping(
+            dataset_id="ds-guest-allowed",
+            document="doc-none-secret",
+            document_name="none-secret.pdf",
+            source=SOURCE_A_2,
+            source_uri="https://docs.example.invalid/a/none-secret.pdf",
+            source_hash=sha256(b"none-secret").hexdigest(),
+            source_context_purpose=None,
+        )
+        mixed_all = [allowed_guest, doc_internal, doc_case, doc_live, doc_none]
+        mixed_chunks = [
+            _make_chunk(allowed_guest, chunk_id="c-guest-ok", document_keyword="guest-ok.pdf", content="ALLOWED-GUEST"),
+            _make_chunk(doc_internal, chunk_id="c-int-secret", document_keyword="internal-secret.pdf", content="INT-SECRET"),
+            _make_chunk(doc_case, chunk_id="c-case-secret", document_keyword="case-secret.pdf", content="CASE-SECRET"),
+            _make_chunk(doc_live, chunk_id="c-live-secret", document_keyword="live-secret.pdf", content="LIVE-SECRET"),
+            _make_chunk(doc_none, chunk_id="c-none-secret", document_keyword="none-secret.pdf", content="NONE-SECRET"),
+        ]
+        t_mixed = FakeTransport(_ok_response(mixed_chunks))
+        out_mixed = _build_connector(FakeMappingStore([mixed_all, mixed_all]), t_mixed).retrieve(
+            _make_scope(),
+            "入住政策",
+        )
+        self.assertEqual(t_mixed.call_count, 1)
+        self.assertEqual(out_mixed.request_dataset_ids, ("ds-guest-allowed",))
+        self.assertEqual(out_mixed.request_document_ids, ("doc-guest-ok",))
+        self.assertEqual(out_mixed.status, "FOUND")
+        self.assertEqual(out_mixed.reason_code, "OK")
+        self.assertFalse(out_mixed.isolation_breach)
+        self.assertEqual(len(out_mixed.verified_citations), 1)
+        self.assertEqual(out_mixed.verified_citations[0].document_id, "doc-guest-ok")
+        self.assertEqual(len(out_mixed.rejected_chunks), 4)
+        self._assert_no_unauthorized_leak(
+            out_mixed,
+            (
+                "doc-int-secret",
+                "doc-case-secret",
+                "doc-live-secret",
+                "doc-none-secret",
+                "internal-secret.pdf",
+                "case-secret.pdf",
+                "live-secret.pdf",
+                "none-secret.pdf",
+                "c-int-secret",
+                "c-case-secret",
+                "c-live-secret",
+                "c-none-secret",
+                "INT-SECRET",
+                "CASE-SECRET",
+                "LIVE-SECRET",
+                "NONE-SECRET",
+                doc_internal.source_uri,
+                doc_case.source_uri,
+                doc_live.source_uri,
+                doc_none.source_uri,
+                doc_internal.source_hash,
+                doc_case.source_hash,
+                doc_live.source_hash,
+                doc_none.source_hash,
+            ),
+        )
+
+        # 3b. Separate disallowed dataset returned by rogue engine fails closed as CROSS_TENANT_BREACH.
+        doc_internal_ds = replace(doc_internal, dataset_id="ds-internal-only")
+        doc_case_ds = replace(doc_case, dataset_id="ds-case-only")
+        mixed_ds_all = [allowed_guest, doc_internal_ds, doc_case_ds]
+        t_mixed_ds = FakeTransport(
+            _ok_response(
+                [
+                    _make_chunk(allowed_guest, chunk_id="c-guest-ok", document_keyword="guest-ok.pdf", content="ALLOWED-GUEST"),
+                    _make_chunk(doc_internal_ds, chunk_id="c-int-ds", document_keyword="internal-secret.pdf", content="INT-DS-SECRET"),
+                    _make_chunk(doc_case_ds, chunk_id="c-case-ds", document_keyword="case-secret.pdf", content="CASE-DS-SECRET"),
+                ]
+            )
+        )
+        out_mixed_ds = _build_connector(FakeMappingStore([mixed_ds_all, mixed_ds_all]), t_mixed_ds).retrieve(
+            _make_scope(),
+            "入住政策",
+        )
+        self.assertEqual(t_mixed_ds.call_count, 1)
+        self.assertEqual(out_mixed_ds.request_dataset_ids, ("ds-guest-allowed",))
+        self.assertEqual(out_mixed_ds.request_document_ids, ("doc-guest-ok",))
+        self.assertEqual(out_mixed_ds.status, "UNKNOWN")
+        self.assertEqual(out_mixed_ds.reason_code, "CROSS_TENANT_BREACH")
+        self.assertTrue(out_mixed_ds.isolation_breach)
+        self.assertEqual(out_mixed_ds.verified_citations, ())
+        self.assertEqual(out_mixed_ds.knowledge_result["citations"], [])
+        self._assert_no_unauthorized_leak(
+            out_mixed_ds,
+            (
+                "ds-internal-only",
+                "ds-case-only",
+                "doc-int-secret",
+                "doc-case-secret",
+                "internal-secret.pdf",
+                "case-secret.pdf",
+                "c-int-ds",
+                "c-case-ds",
+                "INT-DS-SECRET",
+                "CASE-DS-SECRET",
+                doc_internal_ds.source_uri,
+                doc_case_ds.source_uri,
+                doc_internal_ds.source_hash,
+                doc_case_ds.source_hash,
+            ),
+        )
+
+        # 4. Mixed post-read mid-flight downgrade (TRAVELER): keep guest_a, reject downgraded guest_b.
+        guest_a = _make_mapping(
+            document="doc-guest-a",
+            document_name="guest-a.pdf",
+            source_uri="https://docs.example.invalid/a/guest-a.pdf",
+            source_hash=HASH_A_V1,
+            source_context_purpose="guest_terms",
+        )
+        guest_b = _make_mapping(
+            document="doc-guest-b",
+            document_name="guest-b-downgraded.pdf",
+            source=SOURCE_A_2,
+            source_uri="https://docs.example.invalid/a/guest-b-downgraded.pdf",
+            source_hash=HASH_A_2,
+            source_context_purpose="guest_terms",
+        )
+        for new_purpose in ("internal_note", "case_terms", "live_quote"):
+            with self.subTest(mixed_postread_downgrade=new_purpose):
+                guest_b_after = replace(guest_b, source_context_purpose=new_purpose)
+                t_down = FakeTransport(
+                    _ok_response(
+                        [
+                            _make_chunk(guest_a, chunk_id="c-guest-a", document_keyword="guest-a.pdf", content="OK-A"),
+                            _make_chunk(
+                                guest_b,
+                                chunk_id="c-guest-b-secret",
+                                document_keyword="guest-b-downgraded.pdf",
+                                content="DOWNGRADED-B-SECRET",
+                            ),
+                        ]
+                    )
+                )
+                out_down = _build_connector(
+                    FakeMappingStore([[guest_a, guest_b], [guest_a, guest_b_after]]),
+                    t_down,
+                ).retrieve(_make_scope(), "入住政策")
+                self.assertEqual(out_down.request_document_ids, ("doc-guest-a", "doc-guest-b"))
+                self.assertEqual(out_down.status, "FOUND")
+                self.assertEqual(out_down.reason_code, "OK")
+                self.assertEqual([c.document_id for c in out_down.verified_citations], ["doc-guest-a"])
+                self.assertEqual(len(out_down.rejected_chunks), 1)
+                self.assertEqual(out_down.rejected_chunks[0].chunk_index, 1)
+                self.assertIn("SOURCE_CONTEXT_PURPOSE_NOT_ALLOWED", out_down.rejected_chunks[0].reasons)
+                self._assert_no_unauthorized_leak(
+                    out_down,
+                    (
+                        "DOWNGRADED-B-SECRET",
+                        "c-guest-b-secret",
+                        "guest-b-downgraded.pdf",
+                        guest_b.source_uri,
+                        guest_b.source_hash,
+                    ),
+                )
+
+        # 5. Mixed internal role (OPERATOR, visibility="internal"): allow internal_note, exclude case_terms & live_quote.
+        int_ok = _make_mapping(
+            dataset_id="ds-int-ok",
+            document="doc-int-ok",
+            document_name="int-ok.pdf",
+            visibility="internal",
+            source_context_purpose="internal_note",
+        )
+        int_case = _make_mapping(
+            dataset_id="ds-int-ok",
+            document="doc-int-case",
+            document_name="int-case.pdf",
+            visibility="internal",
+            source=SOURCE_A_2,
+            source_uri="https://docs.example.invalid/a/int-case.pdf",
+            source_hash=sha256(b"int-case").hexdigest(),
+            source_context_purpose="case_terms",
+        )
+        int_live = _make_mapping(
+            dataset_id="ds-int-ok",
+            document="doc-int-live",
+            document_name="int-live.pdf",
+            visibility="internal",
+            source=SOURCE_A_2,
+            source_uri="https://docs.example.invalid/a/int-live.pdf",
+            source_hash=sha256(b"int-live").hexdigest(),
+            source_context_purpose="live_quote",
+        )
+        t_int_mixed = FakeTransport(
+            _ok_response(
+                [
+                    _make_chunk(int_ok, chunk_id="c-int-ok", document_keyword="int-ok.pdf", content="INT-OK"),
+                    _make_chunk(int_case, chunk_id="c-int-case", document_keyword="int-case.pdf", content="INT-CASE-SECRET"),
+                    _make_chunk(int_live, chunk_id="c-int-live", document_keyword="int-live.pdf", content="INT-LIVE-SECRET"),
+                ]
+            )
+        )
+        out_int_mixed = _build_connector(
+            FakeMappingStore([[int_ok, int_case, int_live], [int_ok, int_case, int_live]]),
+            t_int_mixed,
+        ).retrieve(_make_scope(actor_role="OPERATOR", visibility="internal"), "內部交接")
+        self.assertEqual(out_int_mixed.request_dataset_ids, ("ds-int-ok",))
+        self.assertEqual(out_int_mixed.request_document_ids, ("doc-int-ok",))
+        self.assertEqual(out_int_mixed.status, "FOUND")
+        self.assertFalse(out_int_mixed.isolation_breach)
+        self.assertEqual([c.document_id for c in out_int_mixed.verified_citations], ["doc-int-ok"])
+        self.assertEqual(len(out_int_mixed.rejected_chunks), 2)
+        self._assert_no_unauthorized_leak(
+            out_int_mixed,
+            (
+                "doc-int-case",
+                "doc-int-live",
+                "int-case.pdf",
+                "int-live.pdf",
+                "c-int-case",
+                "c-int-live",
+                "INT-CASE-SECRET",
+                "INT-LIVE-SECRET",
+                int_case.source_uri,
+                int_live.source_uri,
+                int_case.source_hash,
+                int_live.source_hash,
+            ),
+        )
 
     def test_holdout_scorer_compatibility_and_zero_leakage(self) -> None:
         map_a = _make_mapping(tenant_id=TENANT_A, store=STORE_A, dataset_id="ds-tenant-a", source=SOURCE_A)

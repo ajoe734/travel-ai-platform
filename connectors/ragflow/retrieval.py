@@ -35,8 +35,14 @@ GCP 部署與真實引擎品質量測仍保留於母卡 ``RAG-ENGINE-01``。
   （呼叫端仍禁止指定或覆寫）。權威隔離與版本綁定來自服務端綁定的
   ``dataset_ids`` + ``document_ids``、檢索前後 ``(dataset_id, document)`` 配對交集、
   可核實的 ``IndexedDocumentVersion`` 索引文件版本連結，以及 ``check_knowledge``。
+- 每次檢索前後皆強制核對 ``source_context_purpose`` 與 ``(scope.actor_role, scope.visibility)``
+  （對齊 ``services/source_context/service.py::lookup`` 與 ``services/source_context/install.sql::read_fact``）：
+  - ``TRAVELER`` 或 ``visibility == "traveler_visible"`` 僅允許 ``guest_terms``。
+  - ``OPERATOR``／``MANAGER`` 查詢 ``internal`` 或 ``restricted`` 時允許 ``guest_terms`` 與 ``internal_note``。
+  - ``case_terms`` 須具備服務端驗證之案件授權綁定；既有 ``ServerRetrievalScope`` 不含案件授權欄位，不得推定放行。
+  - ``live_quote``、``order_terms``、``order_audit``、``complaint``、``marketing`` 與缺值（``None``）一律禁止經由此檢索入口。
 - 每次檢索回傳後必須重新讀取可信來源映射，逐筆核對 ``(dataset_id, document)`` 邊界、
-  租戶、店別、渠道、用途、可見性、服務、語言、核准、同意、撤回、有效期限、
+  租戶、店別、渠道、用途、可見性、``source_context_purpose``、服務、語言、核准、同意、撤回、有效期限、
   ``IndexedDocumentVersion`` 與權威來源的 URI / hash / revision / document_name 一致性、
   以及索引落後狀態，並無條件經 ``specs.full_v1.shared.thread_scope.check_knowledge`` 複核。
   任何被拒絕的片段診斷（``RejectedChunk``）僅保留 ``chunk_index``、原因碼與布林隔離旗標，
@@ -100,6 +106,7 @@ SUPPORTED_SOURCE_CONTEXT_PURPOSES = frozenset(
         "live_quote",
     }
 )
+RETRIEVABLE_SOURCE_CONTEXT_PURPOSES = frozenset({"guest_terms", "internal_note"})
 
 FORBIDDEN_CALLER_OVERRIDE_FIELDS = frozenset(
     {
@@ -117,6 +124,9 @@ FORBIDDEN_CALLER_OVERRIDE_FIELDS = frozenset(
         "store_id",
         "channel",
         "purpose",
+        "source_context_purpose",
+        "case_id",
+        "case",
         "visibility",
         "api_key",
         "authorization",
@@ -845,6 +855,45 @@ class RetrievalOutcome:
         return payload
 
 
+def allowed_source_context_purposes(scope: ServerRetrievalScope) -> frozenset[str]:
+    """依既有 scope 的角色與可見性回傳允許的 ``source_context_purpose`` 集合。
+
+    對齊 ``services/source_context/service.py::lookup`` 與 ``install.sql::read_fact``：
+    - ``TRAVELER`` 或 ``visibility == "traveler_visible"`` 僅允許 ``guest_terms``。
+    - ``OPERATOR``／``MANAGER`` 查詢 ``internal`` 或 ``restricted`` 時允許 ``guest_terms``
+      與 ``internal_note``。
+    - ``case_terms`` 須具備服務端驗證之案件授權綁定；既有 ``ServerRetrievalScope``
+      無案件授權欄位，不得推定放行。
+    - ``live_quote``、``order_terms``、``order_audit``、``complaint``、``marketing``
+      一律不經此檢索入口。
+    """
+    if scope.actor_role == "TRAVELER" or scope.visibility == "traveler_visible":
+        return frozenset({"guest_terms"})
+    if scope.actor_role in ("OPERATOR", "MANAGER") and scope.visibility in (
+        "internal",
+        "restricted",
+    ):
+        return frozenset({"guest_terms", "internal_note"})
+    return frozenset()
+
+
+def _source_context_purpose_reasons(
+    source_context_purpose: str | None,
+    scope: ServerRetrievalScope,
+) -> list[str]:
+    if source_context_purpose is None:
+        return ["MISSING_SOURCE_CONTEXT_PURPOSE"]
+    allowed = allowed_source_context_purposes(scope)
+    if source_context_purpose in allowed:
+        return []
+    reasons = ["SOURCE_CONTEXT_PURPOSE_NOT_ALLOWED"]
+    if source_context_purpose == "case_terms":
+        reasons.append("CASE_AUTHORIZATION_REQUIRED")
+    elif source_context_purpose == "live_quote":
+        reasons.append("LIVE_SOURCE_PURPOSE_NOT_ALLOWED")
+    return reasons
+
+
 def _mapping_scope_and_governance_reasons(
     mapping: TrustedSourceMapping,
     scope: ServerRetrievalScope,
@@ -870,6 +919,7 @@ def _mapping_scope_and_governance_reasons(
         reasons.append("PURPOSE_MISMATCH")
     if mapping.visibility != scope.visibility:
         reasons.append("VISIBILITY_MISMATCH")
+    reasons.extend(_source_context_purpose_reasons(mapping.source_context_purpose, scope))
     if scope.service_id is not None and mapping.service_id not in (None, "*", scope.service_id):
         reasons.append("SERVICE_MISMATCH")
     if scope.language is not None and mapping.language not in (None, "*", scope.language):
@@ -1350,6 +1400,8 @@ class RagflowRetrievalConnector(Connector):
                             reasons.append("SOURCE_REVISION_MISMATCH")
                         if pre_mapping.revision != mapping.revision:
                             reasons.append("REVISION_MISMATCH")
+                        if pre_mapping.source_context_purpose != mapping.source_context_purpose:
+                            reasons.append("SOURCE_CONTEXT_PURPOSE_CHANGED")
                         if (
                             mapping.indexed_document is not None
                             and pre_mapping.indexed_document != mapping.indexed_document
