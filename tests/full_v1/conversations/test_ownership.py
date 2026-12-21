@@ -34,3 +34,20 @@ def test_verified_claim_checks_source_record(source, outcome):
     evidence["outcome"] = "RINGING"
     with pytest.raises(PermissionError):
         ownership.verified_claim(event, read_evidence=read)
+
+
+def test_resume_rereads_every_scope_without_reusing_input():
+    calls = []
+
+    def read(name, thread, epoch):
+        calls.append((name, thread, epoch))
+        return ref(20 + len(calls))
+
+    result = ownership.read_resume_evidence(RESUME, read)
+    assert calls == [(name, RESUME.thread, 7) for name in
+                     ("updates", "sources", "authorization", "work", "receipts")]
+    assert result["updates"] != RESUME.updates_read
+    for missing in result:
+        with pytest.raises(ValueError):
+            ownership.read_resume_evidence(
+                RESUME, lambda key, *_: dict(ref(1), tenant_id=ref(91)["id"]) if key == missing else ref(1))

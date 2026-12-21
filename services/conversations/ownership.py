@@ -178,3 +178,61 @@ def commit_ai_reply(conn, *, output, thread, owner, expected_epoch, enqueue):
     check_ai_reply(lease, tenant_id=tenant, now=database_now(conn), thread=thread,
                    owner=owner, expected_epoch=expected_epoch)
     return enqueue(conn, output)
+
+
+def read_resume_evidence(event, reader):
+    """reader 只讀可信本地投影，空清單仍需有讀取紀錄。"""
+    if reader is None:
+        raise ValueError("resume reader")
+    reads = {}
+    for name in ("updates", "sources", "authorization", "work", "receipts"):
+        evidence = reader(name, deepcopy(event.thread), event.expected_epoch)
+        _validate("TenantScopedRef", evidence, event.thread["tenant_id"])
+        reads[name] = evidence
+    return reads
+
+
+def apply_thread_event(conn, event: LeaseEvent, *, read_evidence=None, resume_reader=None):
+    """在 store_transaction 內依序核實、轉移並記錄。reader 由服務注入，禁止外部 I/O。"""
+    from dataclasses import replace
+    from uuid import uuid4
+
+    from db.repository.full_v1.thread_scope import append_lease
+    from db.repository.outbox_inbox_repository import append_next_outbox_event
+
+    thread_id = event.thread["id"]
+    current = locked_lease(conn, thread_id)
+    tenant = current["tenant_id"]
+    _check_current(current, tenant_id=tenant, now=database_now(conn), thread=event.thread,
+                   expected_epoch=event.expected_epoch)
+    if conn.execute(
+            """SELECT 1 FROM outbox_event WHERE tenant_id=%s AND aggregate_type='Thread'
+               AND aggregate_id=%s AND event_type='Thread.OwnerChanged'
+               AND payload->>'event_id'=%s""", (tenant, thread_id, event.event_id)).fetchone():
+        raise ValueError("replayed event")
+    reads = None
+    if event.kind == "CLAIM":
+        if read_evidence is None:
+            raise PermissionError("claim evidence required")
+        verified_claim(event, read_evidence=read_evidence)
+    elif event.kind == "RETURN":
+        actor = conn.execute("SELECT current_setting('app.actor_id',true)").fetchone()[0]
+        if current["owner"]["id"] != actor:
+            raise PermissionError("return owner")
+    elif event.kind == "RESUME":
+        if current["state"] != "AI_RESUME_PENDING" or event.attempt != current["handoff_attempt"]:
+            raise ValueError("resume state")
+        reads = read_resume_evidence(event, resume_reader)
+        event = replace(event, updates_read=reads["updates"], work_read=reads["work"],
+                        authorization_read=reads["authorization"])
+    now = database_now(conn)
+    result = transition_lease(current, event, tenant_id=tenant, now=now, applied_event_ids=frozenset())
+    if result != current:
+        append_lease(conn, result, expected_epoch=event.expected_epoch)
+    append_next_outbox_event(
+        conn, tenant_id=tenant, event_id=str(uuid4()), aggregate_type="Thread", aggregate_id=thread_id,
+        event_type="Thread.OwnerChanged", schema_version="1.1", occurred_at=now,
+        payload=dict(event_id=event.event_id, kind=event.kind, source=event.source, attempt=event.attempt,
+                     actor=event.actor, owner_epoch=result["owner_epoch"], state=result["state"],
+                     accepted=result["accepted_evidence"], connected=result["connected_evidence"], reads=reads))
+    return result

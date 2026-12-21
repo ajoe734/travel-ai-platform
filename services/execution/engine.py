@@ -1530,6 +1530,10 @@ def validate_dispatch_preconditions(
         )
 
     case_id = str(work["case_id"])
+    try:
+        r["work"].check_work_fence(conn, tenant_id, work_id)
+    except PermissionError:
+        return {"action": "BLOCK", "outcome": "STALE_OWNER", "reasons": ("REPLY_LEASE",), "task": task}
     if lock_rows:
         case_row = conn.execute(
             """

@@ -472,3 +472,55 @@ def list_outstanding_obligations(
         "notifications": [row_as_dict(notif_cols, row) for row in notif_rows],
         "supply_items": [row_as_dict(supply_cols, row) for row in supply_rows],
     }
+
+
+def lock_case_leases(conn, tenant_id, case_id):
+    """依固定順序鎖主線，再讀最新 epoch。與首次建立租約也必須互斥。"""
+    from services.conversations.ownership import locked_lease
+
+    threads = conn.execute(
+        "SELECT thread_id::text FROM thread_case WHERE tenant_id=%s AND case_id=%s ORDER BY thread_id",
+        (tenant_id, case_id)).fetchall()
+    leases = []
+    for (thread_id,) in threads:
+        from .conversation_repository import lock_thread
+        lock_thread(conn, thread_id)
+        if conn.execute("SELECT 1 FROM reply_lease WHERE tenant_id=%s AND thread_id=%s",
+                        (tenant_id, thread_id)).fetchone():
+            leases.append(locked_lease(conn, thread_id))
+    return leases
+
+
+def proposal_fence(conn, tenant_id, case_id, binding):
+    """只有已啟用 Thread 租約的案子要求擬稿時保存的版本。禁止在批准時補綁。"""
+    from services.conversations.ownership import check_ai_reply, database_now
+
+    leases = lock_case_leases(conn, tenant_id, case_id)
+    if not leases and binding is None:
+        return
+    if not binding or len(leases) != 1:
+        raise PermissionError("missing or ambiguous proposal lease")
+    case = conn.execute(
+        "SELECT current_owner,owner_revision FROM case_record WHERE tenant_id=%s AND id=%s FOR SHARE",
+        (tenant_id, case_id)).fetchone()
+    if (not case or binding.get("case") != dict(tenant_id=tenant_id, id=case_id)
+            or type(binding.get("owner_revision")) is not int or case[1] != binding["owner_revision"]
+            or case[0].get("actor_kind") != "AI_AGENT"):
+        raise PermissionError("proposal owner revision")
+    try:
+        check_ai_reply(leases[0], tenant_id=tenant_id, now=database_now(conn),
+                       thread=binding.get("thread"), owner=dict(tenant_id=tenant_id, id=case[0]["actor_id"]),
+                       expected_epoch=binding.get("owner_epoch"))
+    except ValueError as exc:
+        raise PermissionError("proposal lease") from exc
+
+
+def check_work_fence(conn, tenant_id, work_id):
+    row = conn.execute(
+        """SELECT w.case_id::text, (SELECT payload->'reply_binding' FROM work_event e
+             WHERE e.tenant_id=w.tenant_id AND e.work_id=w.id AND e.event_type='work.accepted'
+             ORDER BY sequence LIMIT 1)
+           FROM work w WHERE w.tenant_id=%s AND w.id=%s""", (tenant_id, work_id)).fetchone()
+    if not row:
+        raise LookupError("work")
+    proposal_fence(conn, tenant_id, *row)
