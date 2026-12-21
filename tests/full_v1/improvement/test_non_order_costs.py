@@ -414,12 +414,23 @@ def test_late_converted_cost_moves_to_its_occurrence_period_without_another_orde
     assert whole_profit["numerator"]["known_cost"] == 11
 
 
-def test_required_cost_kind_is_rechecked_at_each_period_cutoff():
-    costs = [
-        _cost(cost_id="model-1", order_id="order-1", amount=3, kind="MODEL"),
-        _cost(cost_id="human-1", order_id="order-1", amount=11,
-              occurred_at="2026-02-02T00:00:00Z"),
-    ]
+@pytest.mark.parametrize(
+    ("ref", "current_cost", "known_cost", "missing", "partial"),
+    (
+        ("aaa", _cost(cost_id="human-1", order_id="order-1", amount=11,
+                       occurred_at="2026-02-02T00:00:00Z"), 11, {}, True),
+        ("zzz", _cost(cost_id="human-1", order_id="order-1", amount=11,
+                       occurred_at="2026-02-02T00:00:00Z"), 11, {}, True),
+        ("aaa", _cost(cost_id="human-missing", order_id="order-1", status="INCOMPLETE",
+                       occurred_at="2026-02-02T00:00:00Z"), None, {"human": 1}, True),
+        ("zzz", _cost(cost_id="human-missing", order_id="order-1", status="INCOMPLETE",
+                       occurred_at="2026-02-02T00:00:00Z"), None, {"human": 1}, True),
+    ),
+)
+def test_required_cost_kind_is_rechecked_at_each_period_cutoff(
+        ref, current_cost, known_cost, missing, partial):
+    """A cost-only carrier must not inherit the earlier snapshot's gaps."""
+    costs = [_cost(cost_id="model-1", order_id="order-1", amount=3, kind="MODEL"), current_cost]
     with patch("services.insights.sources.repo.read_improvement_order_rows",
                return_value=_source_data(costs=costs)):
         late_source, = build_store_sources(
@@ -435,8 +446,9 @@ def test_required_cost_kind_is_rechecked_at_each_period_cutoff():
             include_kinds=("order",),
         )
     prior_profit = _profit(prior_source)
-    first, _ = calculate_periods(
-        (late_source,), tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+    first, second = calculate_periods(
+        (late_source, replace(prior_source, ref=ref)), tenant_id="tenant-a", store_id="store-a",
+        case_id="case-observation",
         boundaries=(date(2026, 2, 1), date(2026, 2, 2), date(2026, 2, 3)), minimum_sample=1,
     )
     first_profit = _profit_for_period(first)
@@ -444,6 +456,12 @@ def test_required_cost_kind_is_rechecked_at_each_period_cutoff():
     assert first_profit["coverage"]["missing_costs"] == {"human": 1}
     assert first_profit["numerator"]["known_cost"] == 3
     assert first_profit["coverage"]["partial"] is True
+    second_profit = _profit_for_period(second)
+    assert second_profit["denominator"]["value"] == 0
+    assert second_profit["numerator"]["known_cost"] == known_cost
+    assert second_profit["coverage"]["order_cost_source_ids"] == [current_cost["id"]]
+    assert second_profit["coverage"]["missing_costs"] == missing
+    assert second_profit["coverage"]["partial"] is partial
 
 
 def test_order_cost_records_survive_replica_deduplication_in_both_source_orders():
@@ -453,6 +471,17 @@ def test_order_cost_records_survive_replica_deduplication_in_both_source_orders(
             None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
             as_of="2026-02-02T00:00:00Z", version="test-v1", include_kinds=("order",),
         )
+    replica_rows = tuple(replace(row, cost_records=(), costs={}) if not isinstance(row, NonOrderCost)
+                         else row for row in source.rows)
+    for ref in ("aaa", "zzz"):
+        profit = _profit_for_period(calculate_periods(
+            (source, replace(source, ref=ref, rows=replica_rows)), tenant_id="tenant-a",
+            store_id="store-a", case_id="case-observation",
+            boundaries=(date(2026, 2, 1), date(2026, 2, 2)), minimum_sample=1,
+        )[0])
+        assert profit["denominator"]["value"] == 1
+        assert profit["numerator"]["known_cost"] == 11
+        assert profit["coverage"]["order_cost_source_ids"] == ["paid"]
 
 
 def test_payment_basis_counts_order_cost_only_in_its_occurrence_period():
@@ -540,18 +569,6 @@ def test_split_payment_keeps_unallocated_cost_as_one_formal_cost_carrier():
     assert profit["numerator"]["known_cost"] == 11
     assert profit["coverage"]["order_cost_source_ids"] == ["paid"]
     assert profit["coverage"]["missing_costs"] == {"payment_cost_allocation": 2}
-    replica_rows = tuple(replace(row, cost_records=(), costs={}) if not isinstance(row, NonOrderCost)
-                         else row for row in source.rows)
-    for ref in ("aaa", "zzz"):
-        profit = _profit_for_period(calculate_periods(
-            (source, replace(source, ref=ref, rows=replica_rows)), tenant_id="tenant-a",
-            store_id="store-a", case_id="case-observation",
-            boundaries=(date(2026, 2, 1), date(2026, 2, 2)), minimum_sample=1,
-        )[0])
-        assert profit["denominator"]["value"] == 1
-        assert profit["numerator"]["known_cost"] == 11
-        assert profit["coverage"]["order_cost_source_ids"] == ["paid"]
-
     conflicting_rows = tuple(
         row if isinstance(row, NonOrderCost) else replace(
             row, cost_records=tuple(

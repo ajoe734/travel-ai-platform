@@ -50,6 +50,7 @@
 | 退修⑦-①：未收款與收款快照的同一正式成本 | `sources._build_order_rows` 的 `NonOrderCost` → `calculate_periods` 的 `_deduplicate_order_cost_representations` | 審查候選 `a10eba9` 將未收款快照的 `human-11` 視為 `NonOrderCost`，又從收款快照的 `Order.cost_records` 計入，合併成 known cost 22。修正版依完整正式成本欄位核對同 ID 後只保留 Order 表示；欄位不一致拒絕，不靜默吞掉 | `test_unpaid_and_paid_snapshots_share_one_formal_cost_id` 只 mock repository，走 builder→periods；order/payment basis、carrier、ref `aaa`／`zzz` 都只得 known cost 11，order basis 的 value=89、orders=1；衝突記錄 raise | 本機沒有 PostgreSQL URL；此跨快照場景尚待 hosted PostgreSQL／CI |
 | 退修⑦-②：獨立缺件不能被另一來源的更正鏈清除 | `_unique_rows` → `_effective_order_costs` | `a10eba9` 以全歷史的 INCOMPLETE kind 清除合併後所有同名 `missing_costs`，使 PMS 的獨立 MODEL 缺件被 billing 的 `old → final` 清掉而誤稱完整。修正版僅讓顯式 `supersedes_cost_id` 結束正式紀錄，不推定另一來源摘要相同 | `test_independent_missing_summary_survives_formal_correction_history` 分別驗證無補正的 billing＋PMS 與含 `old → final` 的 billing；ref `aaa`／`zzz` 均得 known cost 20、missing `{model: 1}`、partial、covered=0，純 billing 已補正仍 complete | 本項為受控來源／計算器單元驗證；獨立 PMS 缺件尚無對應正式 PostgreSQL 多來源 schema，hosted CI pending |
 | 退修⑦-③：跨來源同名正式摘要不得改寫 PMS 缺件 | `sources._build_order_rows` 的來源標記 → `_unique_rows` → `_effective_order_costs` | 審查候選 `8e06a9b` 合併時把同名 `formal_summary_missing_costs` 與 `missing_costs` 各自聯集；其後任一正式 INCOMPLETE 歷史都能清掉 PMS 的獨立缺件。修正版在來源列先分開摘要與獨立缺件，合併時保留獨立 provenance，再按期只去除可由正式紀錄解釋的摘要 | `test_independent_missing_is_not_reclassified_by_another_source_formal_summary` 以 2/1 ACTUAL 20、2/2 INCOMPLETE old（無 supersedes）及 PMS MODEL 缺件驗證 billing 單獨完整、合併後 ref `pms`／`aaa` 均為 missing `{model:1}`、covered=0、partial；`test_old_replica_does_not_clear_independent_missing_after_formal_correction` 再加入 09:45 僅含 old 的 replica，驗證正式 old→final 歷史不影響 PMS 缺件 | 本機沒有跨來源正式 PostgreSQL schema；受控 builder→period calculator 回歸已覆蓋，hosted CI／PG pending |
+| 退修⑧：cost-only 載體不得繼承排序第一筆快照的缺件 | `calculate_periods` → `_order_cost_carriers` → `_effective_order_costs` | 審查候選 `5e4ac46` 以第一筆 `Order` 作 carrier template，雖清空 `missing_costs`／`required_cost_kinds`，卻保留 `independent_missing_costs`；同一 2/1 MODEL 3、required HUMAN 的先期快照，與 2/2 HUMAN 11 正式事件合併時，僅交換 replica ref `aaa`／`zzz` 就會使 2/2 缺件在 `{human:1}` 和 `{}` 間變動。修正版將 cost-only carrier 限定為本期正式事件：清除原訂單摘要、required 與獨立缺件，以及不屬成本事件的 payment/refund 缺口；原期則仍由正常 Order row 保留其 required／PMS 缺件 | `test_required_cost_kind_is_rechecked_at_each_period_cutoff` 對 `aaa`／`zzz` 均驗證 2/1 仍 missing HUMAN、known MODEL 3；2/2 僅含 HUMAN ACTUAL 11 時缺件皆 `{}`，本期 HUMAN INCOMPLETE 對照則皆 `{human:1}`。`test_order_cost_records_survive_replica_deduplication_in_both_source_orders` 已歸位普通單一付款 replica 斷言（兩種 ref） | 受控 builder→period calculator 回歸；本機 PostgreSQL URL 未設，hosted PG／CI pending |
 
 本輪候選前的窄範圍重現為：`PYTHONPATH=. /tmp/fvenv/bin/python -m pytest -p no:cacheprovider --import-mode=importlib tests/full_v1/improvement/test_non_order_costs.py -q`，18 passed，exit 0。完整受影響範圍為：`PYTHONPATH=. /tmp/fvenv/bin/python -m pytest -p no:cacheprovider --import-mode=importlib tests/full_v1/improvement tests/db/full_v1_improvement/test_non_order_costs.py -q -rs`，426 passed、9 subtests passed、3 skipped（未設定 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL`），exit 0；`python3 scripts/validate_repository.py`、`git diff --check origin/dev...HEAD` 均 exit 0。
 
@@ -62,3 +63,11 @@ passed、3 skipped（本輪新增一個 PostgreSQL 例）；`tests --ignore=test
 workflow 與 DB workflow 原本分開收集，若要在單一 pytest 命令同時收集兩個同名
 `test_non_order_costs.py`，使用 `--import-mode=importlib`，避免 Python basename import
 mismatch，未改動全域 pytest 收集設定。
+
+退修⑧修正版於本機以 `PYTHONPATH=. /tmp/fvenv/bin/python -m pytest -p no:cacheprovider
+--import-mode=importlib tests/full_v1/improvement/test_non_order_costs.py -q -rs` 得 21 passed；以相同
+解譯器執行 `tests/full_v1/improvement tests/db/full_v1_improvement/test_non_order_costs.py -q -rs` 得
+429 passed、3 skipped、9 subtests passed，exit 0。三個 skip 都是未設定
+`ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL`；`python3 scripts/validate_repository.py` 與
+`git diff --check origin/dev...HEAD` 均 exit 0。這些是合成資料／本機靜態證據，hosted PostgreSQL、
+CI、merge 及真實外部仍未驗。

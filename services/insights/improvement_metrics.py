@@ -553,7 +553,15 @@ def _order_cost_carriers(sources, start: datetime, end: datetime, measured_cost_
         replace(
             order, id=f"{carrier_id}:cost:{min(in_period_ids)}",
             revenue=0, refund=0, costs={}, estimated_costs={}, missing_costs=(),
+            # This is an event carrier, not another snapshot of the order.
+            # In particular, do not inherit required or independently declared
+            # gaps from whichever source happened to be selected as the
+            # template.  Those belong to that source's own measurement
+            # interval.  `_effective_order_costs` reconstructs this carrier's
+            # missing state solely from formal events active in this interval.
             allocation_id=None, required_cost_kinds=(),
+            formal_summary_missing_costs=(), independent_missing_costs=(),
+            missing_refund_allocation=False, unreconciled_order_snapshot=False,
             cost_records=tuple(sorted(records.values(), key=lambda cost: (parse_timestamp(cost.at), cost.id))),
             cost_only=True,
         )
