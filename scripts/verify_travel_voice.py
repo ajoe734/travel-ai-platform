@@ -875,7 +875,7 @@ MEDIA_ACCESS_FIELDS = {
 }
 
 
-def exact_snapshot(value, **expected):
+def exact_snapshot(value, /, **expected):
     # Python 的 0/1 與 False/True 相等，收據的 JSON 型別也必須一致。
     return (isinstance(value, dict) and value.keys() == expected.keys()
             and all(type(value[k]) is type(v) and value[k] == v for k, v in expected.items()))
