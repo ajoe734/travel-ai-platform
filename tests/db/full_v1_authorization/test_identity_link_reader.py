@@ -13,6 +13,7 @@ import pytest
 
 from db.repository import db, full_v1
 from db.repository import conversation_repository as conversations
+from db.repository import voice_repository
 from db.repository.full_v1 import thread_scope
 from db.seeds import full_v1 as seed
 from services.authorization.identity_link_reader import PostgresIdentityLinkReader
@@ -57,7 +58,29 @@ def _room(conn, x, *, thread, channel="WEB", status="ACTIVE"):
     return session, conversation
 
 
-def _grant(conn, x, *, session, conversation, subject=None, expires_at=END):
+def _voice_room(conn, x, *, thread):
+    """Make a VOICE channel session whose channel row can remain ACTIVE."""
+    session, account, conversation, provider = uid(), uid(), uid(), uid()
+    voice_repository.create_session(
+        conn, tenant_id=x["store"], session_id=session, case_id=x["case"],
+        transport="SIP_TEST", provider_session_ref=provider,
+        recording_policy={"recording": False}, recording_status="NOT_REQUESTED",
+        case_owner_revision=0,
+    )
+    voice_repository.apply_session_command(
+        conn, tenant_id=x["store"], session_id=session, command="start",
+    )
+    conn.execute("INSERT INTO source_account VALUES (%s,%s,%s,%s)",
+                 (x["store"], account, uid(), "VOICE"))
+    conversations.register_session(
+        conn, thread_id=thread, conversation_id=conversation, session_id=session,
+        account_id=account, channel="VOICE", external_ref=conversation, provider_ref=provider,
+        case_ids=[x["case"]], session_case=x["case"], status="ACTIVE",
+    )
+    return session, conversation
+
+
+def _grant(conn, x, *, session, conversation, subject=None, expires_at=END, method="OTP"):
     subject, channel_identity, link_id, proof = subject or uid(), uid(), uid(), uid()
     identity = {
         "schema_version": "1.0", "tenant_id": x["store"], "link": ref(x["store"], link_id),
@@ -72,7 +95,7 @@ def _grant(conn, x, *, session, conversation, subject=None, expires_at=END):
             "schema_version": "1.1", "tenant_id": x["store"], "challenge": ref(x["store"], uid()),
             "conversation": ref(x["store"], conversation),
             "channel_identity": ref(x["store"], channel_identity), "subject": ref(x["store"], subject),
-            "method": "OTP", "issued_at": START, "verified_at": VERIFIED, "expires_at": END,
+            "method": method, "issued_at": START, "verified_at": VERIFIED, "expires_at": END,
             "evidence_ref": ref(x["store"], proof),
         },
         "identity_grant": ref(x["store"], uid()), "case": ref(x["store"], x["case"]),
@@ -95,6 +118,16 @@ def _binding(link, *, session, thread):
         "work_revision": 1, "owner": ref(link["tenant_id"], uid()), "owner_epoch": 1,
         "owner_revision": 0, "resource": link["resource"], "purpose": link["purpose"],
     }
+
+
+def _retent(value, tenant_id):
+    """Keep hostile foreign UUIDs while making their references schema-valid."""
+    if isinstance(value, dict):
+        return {key: (tenant_id if key == "tenant_id" else _retent(item, tenant_id))
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_retent(item, tenant_id) for item in value]
+    return value
 
 
 def _prepared(conn, x):
@@ -127,16 +160,47 @@ def _replay(conn, binding):
     )
 
 
-def test_reader_allows_current_scoped_grant_and_rejects_cross_store(conn, scenario):
+@pytest.mark.parametrize("method", ["OTP", "AUTHENTICATED_SESSION", "BOOKING_CONTACT"])
+def test_reader_allows_current_scoped_grant_and_rejects_cross_store(conn, scenario, method):
     actor, north, south = scenario
     with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
-        link, binding = _prepared(conn, north)
+        thread = uid()
+        session, conversation = _room(conn, north, thread=thread)
+        link = _grant(conn, north, session=session, conversation=conversation, method=method)
+        binding = _binding(link, session=session, thread=thread)
         current = authorize_current_link(binding, tenant_id=north["store"],
                                          read_current=PostgresIdentityLinkReader(conn, binding))
         assert current.link["identity_grant"] == link["identity_grant"]
     with full_v1.store_transaction(conn, tenant_id=south["store"], actor_id=actor):
-        with pytest.raises(IdentityLinkDenied):
+        # Native north binding is rejected before SQL.  A re-tenanted copy
+        # proves the complementary case: it is valid input carrying north's
+        # UUIDs, reaches app_role/RLS, and sees no south grant.
+        with pytest.raises(IdentityLinkDenied, match="identity link binding"):
             PostgresIdentityLinkReader(conn, binding).read()
+        with pytest.raises(IdentityLinkDenied, match="current session grant"):
+            PostgresIdentityLinkReader(conn, _retent(binding, south["store"])).read()
+
+
+@pytest.mark.parametrize("command", ["disconnect", "close"])
+def test_voice_disconnect_or_close_denies_even_when_channel_session_remains_active(conn, scenario, command):
+    actor, north, _ = scenario
+    with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
+        session, conversation = _voice_room(conn, north, thread=uid())
+        link = _grant(conn, north, session=session, conversation=conversation)
+        binding = _binding(link, session=session, thread=conn.execute(
+            "SELECT thread_id::text FROM channel_session WHERE tenant_id=%s AND id=%s",
+            (north["store"], session),
+        ).fetchone()[0])
+        assert authorize_current_link(binding, tenant_id=north["store"],
+                                      read_current=PostgresIdentityLinkReader(conn, binding))
+        voice_repository.apply_session_command(
+            conn, tenant_id=north["store"], session_id=session, command=command,
+        )
+        assert conn.execute("SELECT status FROM channel_session WHERE tenant_id=%s AND id=%s",
+                            (north["store"], session)).fetchone() == ("ACTIVE",)
+        with pytest.raises(IdentityLinkDenied, match="current session grant"):
+            authorize_current_link(binding, tenant_id=north["store"],
+                                   read_current=PostgresIdentityLinkReader(conn, binding))
 
 
 @pytest.mark.parametrize("order", ["revocation_commits_first", "reader_finishes_first"])
