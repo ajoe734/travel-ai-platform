@@ -221,7 +221,7 @@ def _is_valid_iso_date(value: Any) -> bool:
 
 
 def _is_valid_sha(value: Any) -> bool:
-    return isinstance(value, str) and bool(SHA_RE.match(value))
+    return isinstance(value, str) and bool(SHA_RE.fullmatch(value))
 
 
 def _is_valid_text_or_list(value: Any) -> bool:
