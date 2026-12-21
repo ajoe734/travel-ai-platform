@@ -476,6 +476,40 @@ def _effective_order_costs(order: Order, cutoff: datetime):
                    if cost.supersedes_cost_id is not None}))
 
 
+def _order_cost_carriers(sources, start: datetime, end: datetime, measured_cost_ids: set[str]):
+    """Carry late formal order costs without reconciling unrelated order snapshots.
+
+    An order identity can legitimately gain a later payment/source snapshot.
+    `_unique_rows` therefore reconciles it only in its measurement interval.
+    Cost records are immutable event identities, so the later event can be
+    deduplicated independently and represented as a zero-denominator carrier.
+    """
+    events: dict[str, tuple[Order, CostRecord]] = {}
+    for source in sources:
+        if source.status in ("failed", "disconnected"):
+            continue
+        for order in source.rows:
+            if not isinstance(order, Order):
+                continue
+            _validate(order)
+            for cost in order.cost_records:
+                if not start <= parse_timestamp(cost.at) < end:
+                    continue
+                previous = events.get(cost.id)
+                if previous is not None and previous[1] != cost:
+                    raise ValueError("conflicting order cost record")
+                events[cost.id] = (order, cost)
+    return tuple(
+        replace(
+            order, id=f"{order.id}:cost:{cost.id}", at=cost.at,
+            revenue=0, refund=0, costs={}, estimated_costs={}, missing_costs=(),
+            required_cost_kinds=(), cost_records=(cost,), cost_only=True,
+        )
+        for cost_id, (order, cost) in sorted(events.items())
+        if cost_id not in measured_cost_ids and order.allocation_id is None
+    )
+
+
 def _measures(kind, rows, cutoff):
     """各指標自行定義母體，無樣本時保留空值。"""
     if kind == "work":
@@ -696,11 +730,10 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
                 and row.allocation_id is None
                 and lower <= parse_timestamp(row.at) < upper
             }
-            # Cost corrections can occur after the sale.  Retain the full,
-            # deduplicated order snapshot so later periods can emit a
-            # cost-only carrier while revenue/order population remains bound
-            # to the formal order date.
-            orders = _unique_rows(group)
+            orders = _unique_rows(group, lower, upper,
+                                  reconciliation_order_ids=(allocation_order_ids
+                                                            | aggregate_order_ids),
+                                  aggregate_context_order_ids=allocation_order_ids)
         for results, lower, upper in zip(periods, cutoffs, cutoffs[1:]):
             if kind == "order":
                 # Order identity reconciliation needs a whole query snapshot,
@@ -710,19 +743,10 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
                 # earlier missing-cost observation.
                 rows = [o for o in orders if isinstance(o, Order)
                         and lower <= parse_timestamp(o.at) < upper]
-                for order in orders:
-                    if not isinstance(order, Order) or order.allocation_id is not None:
-                        continue
-                    if lower <= parse_timestamp(order.at) < upper:
-                        continue
-                    for cost in order.cost_records:
-                        if lower <= parse_timestamp(cost.at) < upper:
-                            rows.append(replace(
-                                order, id=f"{order.id}:cost:{cost.id}", at=cost.at,
-                                revenue=0, refund=0, costs={}, estimated_costs={},
-                                missing_costs=(), required_cost_kinds=(),
-                                cost_records=(cost,), cost_only=True,
-                            ))
+                measured_cost_ids = {
+                    cost.id for order in rows for cost in order.cost_records
+                }
+                rows.extend(_order_cost_carriers(group, lower, upper, measured_cost_ids))
                 rows.extend(row for row in _unique_rows(group, lower, upper)
                             if isinstance(row, NonOrderCost))
             else:
