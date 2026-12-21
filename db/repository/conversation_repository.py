@@ -179,6 +179,63 @@ def append_event(conn, *, thread_id, account_id, expected_revision, event):
     return "CREATED"
 
 
+def project_inbound_event(conn, *, thread_id, account_id, inbox_event_id, raw_hash, event):
+    """Project one canonical inbound event from its existing durable receipt.
+
+    The authenticated adapter has already written the sole provider replay key
+    and raw hash to ``inbox_event``.  Re-recording that source with a parsed
+    event hash causes a false conflict, so this function only binds the exact
+    receipt to the conversation event and its outbox record.
+    """
+    tenant, environment = lock_thread(conn, thread_id)
+    receipt = conn.execute(
+        """SELECT id::text,connector_account_id::text,environment,producer,
+                  source_event_id,raw_hash,processing_status
+             FROM inbox_event WHERE tenant_id=%s AND id=%s FOR KEY SHARE""",
+        (tenant, inbox_event_id),
+    ).fetchone()
+    if receipt is None:
+        raise ValueError("inbox receipt")
+    inbox_id, receipt_account, receipt_environment, producer, source_event_id, stored_hash, status = receipt
+    if (receipt_account != str(account_id) or receipt_environment != environment
+            or stored_hash != raw_hash or status != "RECEIVED"
+            or event.get("producer") != producer or event.get("source_event_id") != source_event_id):
+        raise ValueError("inbox binding")
+    if conn.execute("SELECT 1 FROM conversation_event WHERE tenant_id=%s AND inbox_id=%s", (tenant, inbox_id)).fetchone():
+        return "DUPLICATE"
+    record = _history(conn, tenant, environment, thread_id)
+    session = next((row for row in record["sessions"] if row["session"] == event["session"]), None)
+    if session is None:
+        raise ValueError("session")
+    room = next(row for row in record["conversations"] if row["conversation"] == session["conversation"])
+    if room["account"]["id"] != str(account_id):
+        raise ValueError("account")
+    durable = dict(event)
+    durable["sequence"] = len(record["events"]) + 1
+    durable["aggregate_version"] = durable["sequence"]
+    durable["channel_sequence"] = max(
+        (row["channel_sequence"] for row in record["events"] if row["session"]["id"] == event["session"]["id"]),
+        default=0,
+    ) + 1
+    record["events"].append(durable)
+    record["revision"] += 1
+    validate(record, tenant_id=tenant, environment=environment)
+    conn.execute(
+        """INSERT INTO conversation_event
+             (tenant_id,thread_id,conversation_id,account_id,inbox_id,envelope)
+           VALUES (%s,%s,%s,%s,%s,%s)""",
+        (tenant, thread_id, room["conversation"]["id"], account_id, inbox_id, Jsonb(durable)),
+    )
+    messages.append_outbox_event(
+        conn, tenant_id=tenant, event_id=durable["event_id"], aggregate_type="ConversationThread",
+        aggregate_id=thread_id, sequence=durable["sequence"], event_type=durable["event_type"],
+        schema_version=durable["schema_version"], payload={"event_id": durable["event_id"]},
+        occurred_at=durable["occurred_at"], causation_id=durable["causation_id"],
+        correlation_id=durable["correlation_id"],
+    )
+    return "CREATED"
+
+
 def replay(conn, *, thread_id, case_id, session_id, subject_id, channel_identity_id, resource_id, purpose):
     """依可信登入重新取得當前授權。只投影本案可見的內容參照，沒有授權時不洩露摘要。"""
     tenant, _ = scope(conn)

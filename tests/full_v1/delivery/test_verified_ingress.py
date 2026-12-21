@@ -52,6 +52,9 @@ class QueryResult:
     def fetchone(self):
         return self.row
 
+    def __iter__(self):
+        return iter(self.row or ())
+
 
 class ObservableTransaction(AbstractContextManager):
     def __init__(self, conn, *, fail_commit=False):
@@ -60,19 +63,19 @@ class ObservableTransaction(AbstractContextManager):
         self.before = None
 
     def __enter__(self):
-        self.before = dict(self.conn.inbox)
+        self.before = (dict(self.conn.inbox), list(self.conn.events))
         self.conn.info.transaction_status = TransactionStatus.INTRANS
         return self.conn
 
     def __exit__(self, exc_type, exc, traceback):
         self.conn.info.transaction_status = TransactionStatus.IDLE
         if exc_type is not None:
-            self.conn.inbox = self.before
+            self.conn.inbox, self.conn.events = self.before
             self.conn.calls.append("ROLLBACK")
             return False
         self.conn.calls.append("COMMIT")
         if self.fail_commit:
-            self.conn.inbox = self.before
+            self.conn.inbox, self.conn.events = self.before
             raise RuntimeError("commit failed")
         return False
 
@@ -85,6 +88,7 @@ class ObservableConnection:
         self.fail_commit = fail_commit
         self.calls: list[str] = []
         self.inbox: dict[tuple[str, str | None, str | None, str, str], tuple] = {}
+        self.events: list[dict] = []
 
     def transaction(self):
         return ObservableTransaction(self, fail_commit=self.fail_commit)
@@ -100,6 +104,10 @@ class ObservableConnection:
         # unscoped ``tenant_transaction``.
         if normalized.startswith("SELECT organization_id FROM tenant"):
             return QueryResult((uid(12),))
+        if normalized.startswith("SELECT id::text,CASE environment"):
+            return QueryResult((TENANT, "MOCK"))
+        if normalized.startswith("SELECT pg_advisory_xact_lock"):
+            return QueryResult()
         if normalized.startswith("INSERT INTO inbox_event "):
             self.calls.append("INSERT")
             tenant, event_id, account, environment, producer, source, raw_hash, raw_payload = args
@@ -113,6 +121,27 @@ class ObservableConnection:
             self.calls.append("SELECT")
             tenant, account, environment, producer, source = args
             return QueryResult(self.inbox[(tenant, account, environment, producer, source)])
+        if normalized.startswith("SELECT id::text,connector_account_id::text,environment,producer"):
+            tenant, inbox_id = args
+            for row in self.inbox.values():
+                if row[0] == tenant and row[1] == inbox_id:
+                    return QueryResult((row[1], row[2], row[3], row[4], row[5], row[6], row[9]))
+            return QueryResult()
+        if normalized.startswith("SELECT 1 FROM conversation_event"):
+            return QueryResult()
+        if normalized.startswith("SELECT case_id FROM thread_case"):
+            return QueryResult([(CASE,)])
+        if normalized.startswith("SELECT id,account_id,channel,external_ref FROM channel_conversation"):
+            return QueryResult([(CONVERSATION, ACCOUNT_A, "WEB", "external-room")])
+        if normalized.startswith("SELECT s.id,s.conversation_id,s.provider_ref"):
+            return QueryResult([(SESSION, CONVERSATION, "provider-session", "ACTIVE", CASE, None)])
+        if normalized.startswith("SELECT envelope FROM conversation_event"):
+            return QueryResult([(row,) for row in self.events])
+        if normalized.startswith("INSERT INTO conversation_event"):
+            self.events.append(args[-1].obj)
+            return QueryResult()
+        if normalized.startswith("INSERT INTO outbox_event"):
+            return QueryResult()
         if normalized.startswith("INSERT INTO inbox_event_conflict"):
             self.calls.append("CONFLICT")
             return QueryResult()
@@ -433,14 +462,18 @@ def test_changed_replay_is_durably_quarantined_without_ack_and_account_scope_iso
     acknowledgements: list[str] = []
     first = receive(verifiers[0], conn=conn, inbox_event_id="inbox-a", acknowledge=lambda receipt: acknowledgements.append(receipt.outcome))
     assert first.acknowledged
-    assert receive(verifiers[1], conn=conn, inbox_event_id="inbox-b", acknowledge=lambda receipt: acknowledgements.append(receipt.outcome)).acknowledged
+    # A different account cannot claim the same persisted session/thread
+    # binding.  It needs its own trusted session before entering the shared
+    # canonical projection; no ACK is allowed for this mismatch.
+    with pytest.raises(ValueError, match="account"):
+        receive(verifiers[1], conn=conn, inbox_event_id="inbox-b", acknowledge=lambda receipt: acknowledgements.append(receipt.outcome))
     quarantined = receive(
         verifiers[2], conn=conn, inbox_event_id="inbox-c",
         previous_thread=first.mapped.thread,
         acknowledge=lambda receipt: acknowledgements.append(receipt.outcome),
     )
     assert quarantined.receipt.outcome == "CONFLICT" and not quarantined.acknowledged
-    assert acknowledgements == ["CREATED", "CREATED"]
+    assert acknowledgements == ["CREATED"]
     assert conn.calls[-5:] == ["SELECT", "INSERT", "SELECT", "CONFLICT", "QUARANTINE", "COMMIT"][-5:]
 
 

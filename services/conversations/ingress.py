@@ -27,6 +27,7 @@ from connectors.messaging.text import (
     TextChannelAdapter,
     VerifiedInboundTextEnvelope,
 )
+from db.repository import conversation_repository
 from db.repository.full_v1 import store_transaction
 from services.conversations.identity_resolution import CaseView, IdentityResolver
 from services.conversations.inbound import InboundReceipt, receive_inbound_message
@@ -350,6 +351,16 @@ def receive_verified_text_inbound(
     # recoverable RECEIVED row.  In particular, do not fall back to the old
     # tenant-only context; it bypasses the membership/actor fence used by the
     # canonical conversation repositories.
+    def project(receipt: InboundReceipt) -> None:
+        # Repository state assigns durable thread/session sequence values;
+        # source capture remains the one already stored in this inbox receipt.
+        if conversation_repository.project_inbound_event(
+            conn, thread_id=verified.binding.thread_id, account_id=verified.adapter.account_id,
+            inbox_event_id=receipt.inbox_event_id, raw_hash=mapped.capture.raw_hash,
+            event=mapped.event,
+        ) != "CREATED":
+            raise RuntimeError("canonical inbound projection already exists")
+
     with store_transaction(
         conn, tenant_id=verified.adapter.tenant_id, actor_id=verified.binding.actor_id,
     ):
@@ -364,6 +375,7 @@ def receive_verified_text_inbound(
             raw_hash=mapped.capture.raw_hash,
             raw_payload=mapped.capture.raw_payload,
             processed_at=processed_at,
+            before_processed=project,
         )
     if receipt.outcome == "CONFLICT":
         return VerifiedIngressResult(receipt, mapped, None, False)
