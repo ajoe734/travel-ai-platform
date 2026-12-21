@@ -118,6 +118,7 @@ class Application:
                  booking: Callable | None = None,
                  store_view: Callable | None = None,
                  journey: Callable | None = None,
+                 threads: Any | None = None,
                  notification_center: Callable[[str, str], list[Mapping[str, Any]]] | None = None) -> None:
         self._sessions, self._workbench, self._clock = sessions, workbench, clock
         self._traveler_work, self._source_reader, self._ai_owner = traveler_work, source_reader, ai_owner
@@ -125,6 +126,7 @@ class Application:
         self._booking = booking
         self._store_view = store_view
         self._journey = journey
+        self._threads = threads
         self._notification_center = notification_center
 
     def __call__(self, environ: Mapping[str, Any], start_response: Callable[..., Any]):
@@ -271,6 +273,16 @@ class Application:
         if method == "GET" and parts == ("healthz",):
             return 200, {"status": "ok"}
         context, query = self._context(environ), self._query(environ)
+        if len(parts) == 4 and parts[:2] == ("v1", "threads"):
+            from .threads import dispatch
+            self._require(context, "workbench:read", subject=_MERCHANT)
+            if method == "POST":
+                self._require(context, "workbench:write", subject=_MERCHANT)
+            if query:
+                raise InvalidApplicationRequest("對話不接受額外範圍")
+            return dispatch(self._threads, context, method, parts[2], parts[3],
+                            self._body(environ) if method == "POST" else {},
+                            environ.get("HTTP_IDEMPOTENCY_KEY"))
         if method == "GET" and parts == ("v1", "context"):
             return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind, "capabilities": sorted(context.capabilities)}
         if (method == "POST" and len(parts) == 4 and parts[:2] == ("v1", "refunds")
