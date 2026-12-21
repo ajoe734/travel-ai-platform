@@ -34,13 +34,13 @@ listener。Node fixture 先 `Interaction.connect()`／`open(home)`，其 fetch �
 | revision／payload hash／nonce 與 key 綁定 | `application.mjs: command()` 忽略 caller 偽造的 `if_match_revision`，使用 approval 的 `decision.revision`／`payload_hash`；`X-Approval-Nonce` 與 `Idempotency-Key` 送入 `Application`；WSGI 再傳給 `WorkbenchService.submit_decision` | caller 故意傳 `if_match_revision: 99`；`sent.at(-1).body` 仍等於 data 的 revision/hash，且兩 header 均為真值；提交後 receipt/status 為 `RUNNING` | 同上 | 只驗 memory service；沒有跨程序重送、DB immutable record 或外部 booking receipt |
 | role／projection 隔離 | adapter `requireAccess`：partner 要兩項 partner capabilities，traveler work 要 `traveler:work:read`；WSGI traveler projection 只白名單 `status/customer_message/order_ref/next_step/updated_at` | partner 可讀其 query；traveler 只讀到三個對客欄位，沒有 `internal_cost`／`completion_evidence`；traveler 再開 merchant `work` 被拒，`ui.state.phase === 'DENIED'` | 同上；`test_http_entrypoint.py::test_traveler_projection_cannot_expose_merchant_internal_fields` 與 subject-boundary tests 為 WSGI 直測 | 沒有真實 IdP、跨 tenant DB RLS 或渠道帳號驗證 |
 
-## 本輪執行與 hosted 對照
+## 本輪 closeout 執行與 hosted 對照
 
 | 檢查 | 命令／環境 | 結果 | 判讀 |
 | --- | --- | --- | --- |
 | adapter 至 WSGI | `python3 -m pytest tests/full_v1_interaction/test_client.py -vv`；Python `3.12.3` | `BLOCKED`，exit 1：`No module named pytest` | 命令確實啟動但未收集測試；不可把讀碼或 Node pass 當 Python pass。本 VM 不安裝替代依賴。 |
 | 同 source hosted pytest | PR #311 的 GitHub Actions run `50719979396`，validate job「ENG-09 secret hygiene and unit regression」；commit `684c7fc604a9522745b74d9efb6ddc72466c464d` | `test_application_client PASSED`、`test_interaction_journeys PASSED`；整體 `3415 passed` | `git diff 684c7fc..aca5889 --` 上述五個 adapter／WSGI／fixture 檔為空，故可用作未變更測試 source 的 hosted 結果；它不是本卡新 candidate 的 CI。 |
-| injected-domain controller | `node --test tests/full_v1_interaction/interaction.test.mjs`；Node `v24.22.3` | `PASS`，exit 0，48 pass／0 fail | 只證明 injected domain 層；不是 WSGI 或 UI。 |
+| injected-domain controller | `node --test tests/full_v1_interaction/interaction.test.mjs`；Node `v24.22.3` | `PASS`，exit 0，48 pass／0 fail（closeout 前重跑） | 只證明 injected domain 層；不是 WSGI 或 UI。 |
 | repository static check | `python3 scripts/validate_repository.py`；Python `3.12.3` | `PASS`，exit 0；12 originals、1084 links、5 JavaScript syntax checks | 不驗 adapter 行為、browser、DB 或 external integration。 |
 
 ## 待驗與母卡接回
