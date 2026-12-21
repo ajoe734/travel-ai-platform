@@ -484,6 +484,96 @@ def test_order_cost_records_survive_replica_deduplication_in_both_source_orders(
         assert profit["coverage"]["order_cost_source_ids"] == ["paid"]
 
 
+@pytest.mark.parametrize("status", ("ACTUAL", "ESTIMATED"))
+def test_formal_cost_events_resolve_stale_summary_conflicts_before_merging(status):
+    """Same-period snapshots aggregate formal IDs before comparing summaries."""
+    first = _cost(cost_id="first", order_id="order-1", status=status, amount=3,
+                  kind="HUMAN", occurred_at="2026-02-01T10:00:00Z")
+    second = _cost(cost_id="second", order_id="order-1", status=status, amount=11,
+                   kind="HUMAN", occurred_at="2026-02-01T12:00:00Z")
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[first])):
+        prior, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-01T11:00:00Z", version="test-v1", include_kinds=("order",),
+            required_cost_kinds=("human",),
+        )
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[first, second])):
+        late, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", include_kinds=("order",),
+            required_cost_kinds=("human",),
+        )
+
+    for ref in ("aaa", "zzz"):
+        profit = _profit_for_period(calculate_periods(
+            (late, replace(prior, ref=ref)), tenant_id="tenant-a", store_id="store-a",
+            case_id="case-order", boundaries=(date(2026, 2, 1), date(2026, 2, 2)),
+            minimum_sample=1,
+        )[0])
+        assert profit["denominator"] == {"value": 1, "unit": "orders"}
+        assert profit["numerator"]["known_cost"] == (14 if status == "ACTUAL" else None)
+        assert profit["numerator"]["estimated_cost"] == (14 if status == "ESTIMATED" else None)
+        assert profit["coverage"]["missing_costs"] == {}
+        assert profit["coverage"]["covered"] == (1 if status == "ACTUAL" else 0)
+        assert profit["coverage"]["order_cost_source_ids"] == ["first", "second"]
+
+
+def test_required_cost_kind_is_recomputed_from_merged_formal_events():
+    """A prior required gap is not independent after a later HUMAN event appears."""
+    first = _cost(cost_id="first", order_id="order-1", amount=3, kind="MODEL",
+                  occurred_at="2026-02-01T10:00:00Z")
+    second = _cost(cost_id="second", order_id="order-1", amount=11, kind="HUMAN",
+                   occurred_at="2026-02-01T12:00:00Z")
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[first])):
+        prior, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-01T11:00:00Z", version="test-v1", include_kinds=("order",),
+            required_cost_kinds=("human",),
+        )
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[first, second])):
+        late, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", include_kinds=("order",),
+            required_cost_kinds=("human",),
+        )
+    assert _profit(prior)["coverage"]["missing_costs"] == {"human": 1}
+    for ref in ("aaa", "zzz"):
+        profit = _profit_for_period(calculate_periods(
+            (late, replace(prior, ref=ref)), tenant_id="tenant-a", store_id="store-a",
+            case_id="case-order", boundaries=(date(2026, 2, 1), date(2026, 2, 2)),
+            minimum_sample=1,
+        )[0])
+        assert profit["numerator"]["known_cost"] == 14
+        assert profit["numerator"]["value"] == 86
+        assert profit["coverage"]["missing_costs"] == {}
+        assert profit["coverage"]["covered"] == 1
+        assert profit["coverage"]["order_cost_source_ids"] == ["first", "second"]
+
+
+def test_conflicting_summary_without_formal_cost_evidence_is_rejected():
+    """A source-order-dependent summary remains invalid without formal IDs."""
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[_cost(
+                   cost_id="actual", order_id="order-1", amount=3, kind="HUMAN")])):
+        source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", include_kinds=("order",),
+        )
+    first = replace(source.rows[0], cost_records=(), costs={"human": 3})
+    second = replace(source.rows[0], cost_records=(), costs={"human": 11})
+    with pytest.raises(ValueError, match="conflicting order costs"):
+        calculate_observations(
+            (replace(source, ref="aaa", rows=(first,)),
+             replace(source, ref="zzz", rows=(second,))),
+            tenant_id="tenant-a", store_id="store-a", case_id="case-order",
+            start=date(2026, 2, 1), end=date(2026, 2, 2), minimum_sample=1,
+        )
+
+
 def test_payment_basis_counts_order_cost_only_in_its_occurrence_period():
     """A later payment date must not replay an already measured formal cost."""
     with patch("services.insights.sources.repo.read_improvement_order_rows",

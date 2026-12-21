@@ -311,27 +311,43 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
                 if (row.currency, row.revenue, row.refund) != (
                         previous.currency, previous.revenue, previous.refund):
                     raise ValueError("conflicting order amounts")
-                costs = previous.costs.copy()
-                for name, amount in row.costs.items():
-                    if amount is not None and costs.get(name) not in (None, amount):
-                        raise ValueError("conflicting order costs")
-                    if costs.get(name) is None:
-                        costs[name] = amount
-                # A same-kind ACTUAL amount is not proof that an ESTIMATED
-                # usage is the same usage.  The billing boundary removes only
-                # a formally superseded INCOMPLETE record, so independent
-                # estimates must remain visible as an incompleteness gap.
-                estimates = previous.estimated_costs.copy()
-                for name, amount in row.estimated_costs.items():
-                    if name in estimates and estimates[name] != amount:
-                        raise ValueError("conflicting estimated order costs")
-                    estimates[name] = amount
                 cost_records = {cost.id: cost for cost in previous.cost_records}
                 for cost in row.cost_records:
                     existing = cost_records.get(cost.id)
                     if existing is not None and existing != cost:
                         raise ValueError("conflicting order cost record")
                     cost_records[cost.id] = cost
+                # Compatible aggregate maps can lag a source snapshot.  Once
+                # the formal event identities have been validated, an ACTUAL
+                # or ESTIMATED map conflict of that same kind is only a stale
+                # summary, not a second cost.  Without such formal evidence,
+                # retain the hard conflict: summaries must not silently choose
+                # a value by source order.
+                formal_names_by_status = defaultdict(set)
+                for cost in cost_records.values():
+                    formal_names_by_status[cost.cost_status].add(cost.cost_kind.lower())
+
+                def merge_summary(left, right, formal_names, error):
+                    merged = left.copy()
+                    for name, amount in right.items():
+                        existing = merged.get(name)
+                        if (amount is not None and existing not in (None, amount)
+                                and name not in formal_names):
+                            raise ValueError(error)
+                        if existing is None:
+                            merged[name] = amount
+                    return merged
+
+                costs = merge_summary(previous.costs, row.costs,
+                                      formal_names_by_status["ACTUAL"],
+                                      "conflicting order costs")
+                # A same-kind ACTUAL amount is not proof that an ESTIMATED
+                # usage is the same usage.  The billing boundary removes only
+                # a formally superseded INCOMPLETE record, so independent
+                # estimates must remain visible as an incompleteness gap.
+                estimates = merge_summary(previous.estimated_costs, row.estimated_costs,
+                                          formal_names_by_status["ESTIMATED"],
+                                          "conflicting estimated order costs")
                 # A distinct INCOMPLETE usage is not made whole by another
                 # usage of the same kind; only repository finalization removes it.
                 unique[key] = replace(
@@ -347,10 +363,12 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
                     independent_missing_costs=tuple(sorted(
                         set(previous.independent_missing_costs)
                         | (set(previous.missing_costs)
-                           - set(previous.formal_summary_missing_costs))
+                           - set(previous.formal_summary_missing_costs)
+                           - set(previous.required_cost_kinds))
                         | set(row.independent_missing_costs)
                         | (set(row.missing_costs)
-                           - set(row.formal_summary_missing_costs)))),
+                           - set(row.formal_summary_missing_costs)
+                           - set(row.required_cost_kinds)))),
                     cost_records=tuple(sorted(cost_records.values(),
                                               key=lambda cost: (parse_timestamp(cost.at), cost.id))),
                     missing_refund_allocation=(previous.missing_refund_allocation
@@ -489,7 +507,8 @@ def _effective_order_costs(order: Order, cutoff: datetime, start: datetime | Non
     formal_names = set().union(*formal_names_by_status.values())
     independent_missing = (
         set(order.independent_missing_costs)
-        | (set(order.missing_costs) - set(order.formal_summary_missing_costs)))
+        | (set(order.missing_costs) - set(order.formal_summary_missing_costs)
+           - set(order.required_cost_kinds)))
     missing = list(independent_missing)
     missing.extend(name for name in order.formal_summary_missing_costs
                    if not (name in formal_names_by_status["INCOMPLETE"]
