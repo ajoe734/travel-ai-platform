@@ -107,3 +107,43 @@ def test_gateway_uses_same_version_parameters_and_write_gate():
         args = dict.fromkeys(item.required_params, "早餐")
         schema.validate({"output": dict(tool=item.name, **args)})
         assert not schema.is_valid({"output": dict(tool=item.name, confirmed=True, **args)})
+
+
+@pytest.mark.parametrize("revoke_after", ["selection", "price", "session", "gear", None])
+def test_quote_stops_before_next_read_on_revocation(revoke_after):
+    key = prices.STOCK.external_ref
+    catalog = prices.experience()
+    product = catalog.products[prices.TENANT, key]
+    supplier = prices.SupplierMock(prices.MockAccount(prices.TENANT, prices.PRICE.account_id, prices.NOW),
+                                   {product.price.external_ref: prices.Offer(300, "TWD", "v2", prices.EXPIRES_AT)})
+    stock = prices.ExperienceReservationMock({key: 3, "gear": 2}, account=prices.account(prices.TENANT))
+    context = dict(binding=dict(tenant_id=prices.TENANT, purpose="BOOK"))
+    calls = []
+
+    def current():
+        return ({} if revoke_after in calls else context), prices.NOW
+
+    def select(binding):
+        calls.append("selection")
+        return tools.QuoteRequest(key, 2, prices.EXPIRES_AT, prices.EXPIRES_AT, catalog, supplier, stock)
+
+    quote, query = supplier.quote, stock.query_availability
+
+    def price(*args):
+        calls.append("price")
+        return quote(*args)
+
+    def inventory(resource):
+        calls.append("session" if resource == key else resource)
+        return query(resource)
+
+    supplier.quote, stock.query_availability = price, inventory
+    read = tools.ReadTools(current, select, None, {})
+    expected = ["selection", "price", "session", "gear"]
+    if revoke_after is None:
+        assert read(context, dict(tool="quote.lookup"))["result"]["total_amount_minor_units"] == "600"
+    else:
+        with pytest.raises(PermissionError, match="stale read"):
+            read(context, dict(tool="quote.lookup"))
+        expected = expected[:expected.index(revoke_after) + 1]
+    assert calls == expected
