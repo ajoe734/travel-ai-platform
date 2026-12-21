@@ -204,13 +204,27 @@ def _delivery(conn, store, identity):
     if replay.state.status != "DELIVERED" or replay.quarantined or replay.unlinked:
         raise RepositoryError("通知尚未確認送達或回執待查核")
     ids = [key for key, (_, kind) in replay.state.receipts.items() if kind == "DELIVERED"]
-    row = conn.execute(
-        """SELECT received_at, id::text FROM inbox_event
-           WHERE tenant_id=%s AND id=ANY(%s::uuid[]) ORDER BY received_at,id LIMIT 1""", (store, ids)
-    ).fetchone()
-    if not row:
+    if not ids:
         raise RepositoryError("缺少送達回執")
-    return row[0], {"receipt_id": row[1]}
+    rows = conn.execute(
+        """SELECT received_at, id::text FROM inbox_event
+           WHERE tenant_id=%s AND id=ANY(%s::uuid[]) ORDER BY received_at,id""",
+        (store, ids),
+    ).fetchall()
+    if not rows:
+        raise RepositoryError("缺少送達回執")
+    if len(rows) > 1:
+        recorded = conn.execute(
+            """SELECT evidence->>'receipt_id' FROM business_fee_charge
+               WHERE tenant_id=%s AND operation='ENTERPRISE_USAGE_FEE' AND business_key=%s""",
+            (store, f"result:NOTIFICATION_DELIVERED:{identity}"),
+        ).fetchone()
+        prior_receipt = _uuid(recorded[0]) if recorded and recorded[0] is not None else None
+        if prior_receipt is not None:
+            for received_at, receipt_id in rows:
+                if _uuid(receipt_id) == prior_receipt:
+                    return received_at, {"receipt_id": receipt_id}
+    return rows[0][0], {"receipt_id": rows[0][1]}
 
 
 def charge_result(conn, *, contract_id: str, kind: str, source_id: str):

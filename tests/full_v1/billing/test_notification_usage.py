@@ -104,7 +104,15 @@ class _SyntheticNotificationDB:
             })
         return work_id
 
-    def add_contract(self, tenant_id: str, *, effective_at: datetime | None = None, included: int = 1, rate: int = 3):
+    def add_contract(
+        self,
+        tenant_id: str,
+        *,
+        contract_id: str = CONTRACT_ID,
+        effective_at: datetime | None = None,
+        included: int = 1,
+        rate: int = 3,
+    ):
         terms = {
             "rates": {
                 "WORK_COMPLETED": {"unit": "work", "minor_units": 10, "included": 0},
@@ -114,7 +122,7 @@ class _SyntheticNotificationDB:
         row = {
             "tenant_id": tenant_id,
             "id": _uid(),
-            "contract_id": CONTRACT_ID,
+            "contract_id": contract_id,
             "version": 1,
             "terms": terms,
             "terms_hash": digest(terms),
@@ -261,9 +269,10 @@ class _SyntheticNotificationDB:
         source: dict | None = None,
         status: str = "RECEIVED",
         received_at: datetime | None = None,
+        inbox_id: str | None = None,
         **extra,
     ) -> str:
-        inbox_id = _uid()
+        inbox_id = inbox_id or _uid()
         src = dict(SOURCE_A if source is None else source)
         self.inbox.append({
             "tenant_id": tenant_id,
@@ -401,7 +410,24 @@ class _SyntheticNotificationDB:
                 for row in sorted(self.inbox, key=lambda r: (r["received_at"], r["id"]))
                 if row["tenant_id"] == tenant_id and row["id"] in wanted
             ]
-            return _Cursor(rows[:1])
+            return _Cursor(rows[:1] if "LIMIT 1" in q else rows)
+        if "SELECT evidence->>'receipt_id' FROM business_fee_charge" in q:
+            tenant_id, business_key = params
+            fee = next(
+                (
+                    f
+                    for f in self.fees
+                    if f["tenant_id"] == tenant_id
+                    and f.get("operation", "ENTERPRISE_USAGE_FEE") == "ENTERPRISE_USAGE_FEE"
+                    and f["business_key"] == business_key
+                ),
+                None,
+            )
+            if fee is None:
+                return _Cursor([])
+            evidence = fee.get("evidence")
+            receipt_id = evidence.get("receipt_id") if isinstance(evidence, dict) else None
+            return _Cursor([(None if receipt_id is None else str(receipt_id),)])
         if "SELECT w.case_id::text,w.status,EXISTS" in q:
             tenant_id, work_id = params
             work = self.works.get((tenant_id, _norm_uuid(work_id) or ""))
@@ -544,7 +570,7 @@ class _FakeBillingRepo:
             if any(existing[k] != kwargs[k] for k in keys):
                 raise IdempotencyConflict("business fee key was replayed with different contract or charge content")
             return existing
-        row = {**kwargs, "id": kwargs["fee_id"], "tenant_id": tenant_id}
+        row = {**kwargs, "id": kwargs["fee_id"], "tenant_id": tenant_id, "operation": "ENTERPRISE_USAGE_FEE"}
         row.pop("fee_id", None)
         conn.fees.append(row)
         return row
@@ -935,3 +961,99 @@ def test_resend_usage_costs_correction_and_delivery_fee_separation():
     assert groups[0]["usage_kind"] == "NOTIFICATION_DELIVERED"
     assert groups[0]["amount_minor_units"] == 0
     assert "NOTIFICATION_DELIVERED" not in after_report["groups"][("TWD", TWD_SCALE)]
+
+
+def test_same_timestamp_duplicate_delivered_smaller_uuid_replays_original_fee():
+    conn = _SyntheticNotificationDB(TENANT_A)
+    case_id = _uid()
+    work_id = conn.add_work(TENANT_A, case_id)
+    contract = conn.add_contract(TENANT_A, included=1, rate=3)
+    conn.add_contract(TENANT_A, contract_id="other-plan", included=0, rate=9)
+
+    note_id, task_id, (attempt_1,) = conn.add_notification(
+        TENANT_A, work_id, attempts=1, include_snapshot_source=True
+    )
+    conn.add_receipt(TENANT_A, note_id, attempt_1, "FAILED")
+    attempt_2 = conn.append_attempt(TENANT_A, note_id, task_id)
+
+    record_notification_usage_cost(
+        conn,
+        notification_id=note_id,
+        attempt_id=attempt_1,
+        usage_id=_uid(),
+        source=SOURCE_A,
+        quantity=1,
+        unit="message",
+        observed_at=BASE_TIME + timedelta(seconds=5),
+        manual_remediation=False,
+        amount_minor_units=4,
+        currency="TWD",
+        currency_scale_ref=TWD_SCALE,
+        provider_usage_ref="prov:rev:1",
+    )
+    record_notification_usage_cost(
+        conn,
+        notification_id=note_id,
+        attempt_id=attempt_2,
+        usage_id=_uid(),
+        source=SOURCE_A,
+        quantity=1,
+        unit="message",
+        observed_at=BASE_TIME + timedelta(seconds=15),
+        manual_remediation=False,
+        amount_minor_units=5,
+        currency="TWD",
+        currency_scale_ref=TWD_SCALE,
+        provider_usage_ref="prov:rev:2",
+    )
+    before_costs = list(conn.costs)
+
+    same_ts = BASE_TIME + timedelta(seconds=20)
+    first_id = "00000000-0000-4000-8000-000000000002"
+    dup_id = "00000000-0000-4000-8000-000000000001"
+    conn.add_receipt(TENANT_A, note_id, attempt_2, "DELIVERED", received_at=same_ts, inbox_id=first_id)
+    fee_1 = charge_result(conn, contract_id=CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_id)
+    assert fee_1["evidence"]["receipt_id"] == first_id
+    assert len(conn.fees) == 1
+
+    # Duplicate DELIVERED with identical received_at and a lexicographically smaller UUID, plus READ.
+    conn.add_receipt(TENANT_A, note_id, attempt_2, "DELIVERED", received_at=same_ts, inbox_id=dup_id)
+    conn.add_receipt(TENANT_A, note_id, attempt_2, "READ", received_at=same_ts)
+    assert charge_result(conn, contract_id=CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_id) == fee_1
+    assert charge_result(conn, contract_id=CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_id.upper()) == fee_1
+    assert len(conn.fees) == 1
+    assert conn.costs == before_costs
+
+    fee_row = {
+        **fee_1,
+        "version": contract["version"],
+        "effective_at": contract["effective_at"].isoformat(),
+        "replaced_at": None,
+        "terms": contract["terms"],
+        "terms_hash": contract["terms_hash"],
+        "contract_scale": contract["currency_scale_ref"],
+    }
+    details, _ = audit_usage([fee_row])
+    assert details[0]["issues"] == []
+    assert details[0]["source_id"] == note_id
+
+    # Contract conflict check remains enforced.
+    with pytest.raises(IdempotencyConflict):
+        charge_result(conn, contract_id="other-plan", kind="NOTIFICATION_DELIVERED", source_id=note_id)
+
+    # Formal replay integrity check remains enforced.
+    stray = conn.add_receipt(TENANT_A, note_id, _uid(), "DELIVERED", received_at=same_ts)
+    with pytest.raises(RepositoryError, match="尚未確認送達或回執待查核"):
+        charge_result(conn, contract_id=CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_id)
+    conn.inbox = [r for r in conn.inbox if r["id"] != stray]
+    assert charge_result(conn, contract_id=CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_id) == fee_1
+
+    # Tampered prior receipt_id not in verified inbox rows is not trusted.
+    original_receipt = conn.fees[0]["evidence"]["receipt_id"]
+    conn.fees[0]["evidence"]["receipt_id"] = "00000000-0000-4000-8000-000000000099"
+    try:
+        with pytest.raises(IdempotencyConflict):
+            charge_result(conn, contract_id=CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_id)
+    finally:
+        conn.fees[0]["evidence"]["receipt_id"] = original_receipt
+    assert charge_result(conn, contract_id=CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_id) == fee_1

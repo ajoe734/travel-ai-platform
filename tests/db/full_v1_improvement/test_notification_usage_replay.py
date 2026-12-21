@@ -212,6 +212,7 @@ def _create_contract(
     currency: str,
     scale: str,
     effective_at: str,
+    contract_id: str = _CONTRACT_ID,
     notification_rate: int = 3,
     notification_included: int = 1,
 ) -> dict:
@@ -229,7 +230,7 @@ def _create_contract(
         conn,
         tenant_id=tenant_id,
         contract_version_id=_uid(),
-        contract_id=_CONTRACT_ID,
+        contract_id=contract_id,
         version=1,
         terms=terms,
         terms_hash=digest(terms),
@@ -414,6 +415,7 @@ def _append_receipt(
     kind: str,
     source: dict,
     source_event_id: str | None = None,
+    event_id: str | None = None,
 ) -> dict:
     payload = {
         "schema": RECEIPT_SCHEMA,
@@ -424,7 +426,7 @@ def _append_receipt(
     return outbox_inbox_repository.record_inbound_event(
         conn,
         tenant_id=tenant_id,
-        event_id=_uid(),
+        event_id=event_id or _uid(),
         connector_account_id=source["connector_account_id"],
         environment=source["environment"],
         producer=source["producer"],
@@ -776,11 +778,32 @@ def test_resend_usage_cost_and_delivery_fee_separation_with_reconnect_replay(bil
             _append_receipt(ctx.conn, tenant_id=store_a, notification_id=note_1, attempt_id=attempt_2, kind="ACCEPTED", source=_SOURCE_A)
             with pytest.raises(RepositoryError, match="尚未確認送達"):
                 charge_result(ctx.conn, contract_id=_CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_1)
-            _append_receipt(ctx.conn, tenant_id=store_a, notification_id=note_1, attempt_id=attempt_2, kind="DELIVERED", source=_SOURCE_A)
+            first_delivered_id = "00000000-0000-4000-8000-000000000002"
+            dup_delivered_id = "00000000-0000-4000-8000-000000000001"
+            first_receipt = _append_receipt(
+                ctx.conn,
+                tenant_id=store_a,
+                notification_id=note_1,
+                attempt_id=attempt_2,
+                kind="DELIVERED",
+                source=_SOURCE_A,
+                event_id=first_delivered_id,
+            )
             fee_1 = charge_result(ctx.conn, contract_id=_CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_1)
             assert fee_1["amount_minor_units"] == 0
             assert fee_1["evidence"]["position"] == 1
-            _append_receipt(ctx.conn, tenant_id=store_a, notification_id=note_1, attempt_id=attempt_2, kind="DELIVERED", source=_SOURCE_A)
+            assert fee_1["evidence"]["receipt_id"] == first_delivered_id
+            dup_receipt = _append_receipt(
+                ctx.conn,
+                tenant_id=store_a,
+                notification_id=note_1,
+                attempt_id=attempt_2,
+                kind="DELIVERED",
+                source=_SOURCE_A,
+                event_id=dup_delivered_id,
+            )
+            assert dup_receipt["received_at"] == first_receipt["received_at"]
+            assert str(dup_receipt["id"]) < str(first_receipt["id"])
             _append_receipt(ctx.conn, tenant_id=store_a, notification_id=note_1, attempt_id=attempt_2, kind="READ", source=_SOURCE_A)
             assert charge_result(ctx.conn, contract_id=_CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_1) == fee_1
 
@@ -1374,3 +1397,148 @@ def test_incomplete_notification_usage_finalization_and_improvement_lineage(bill
                 )
     finally:
         conn_p2.close()
+
+
+def test_same_timestamp_duplicate_delivered_smaller_uuid_keeps_original_fee_and_costs(billing_stores):
+    store_a = billing_stores["store_a"]
+    first_delivered_id = "00000000-0000-4000-8000-000000000002"
+    dup_delivered_id = "00000000-0000-4000-8000-000000000001"
+
+    conn_write, session_write = _open_session(billing_stores)
+    try:
+        scope_a = session_write.switch(store_a)
+        with session_write.command(scope_a) as ctx:
+            tx_now = ctx.conn.execute("SELECT now()").fetchone()[0]
+            day = tx_now.astimezone(timezone.utc).date()
+            base_at = datetime.combine(day, time.min, timezone.utc)
+            next_day_utc = datetime.combine(day + timedelta(days=1), time.min, timezone.utc)
+            effective_at = datetime.combine(day - timedelta(days=1), time.min, timezone.utc).isoformat()
+
+            case_a = _create_case(ctx.conn, tenant_id=store_a, case_id=_uid())
+            work_a = _create_work(ctx.conn, tenant_id=store_a, case_id=case_a, status="COMPLETED", occurred_at=base_at.isoformat())
+            _create_contract(ctx.conn, tenant_id=store_a, currency="TWD", scale=_TWD_SCALE, effective_at=effective_at)
+            _create_contract(
+                ctx.conn,
+                tenant_id=store_a,
+                currency="TWD",
+                scale=_TWD_SCALE,
+                effective_at=effective_at,
+                contract_id="other-plan",
+                notification_rate=9,
+                notification_included=0,
+            )
+
+            note_1, task_1, attempt_1, hash_1 = _create_notification(
+                ctx.conn, tenant_id=store_a, work_id=work_a, source=_SOURCE_A, started_at=base_at.isoformat()
+            )
+            _append_receipt(ctx.conn, tenant_id=store_a, notification_id=note_1, attempt_id=attempt_1, kind="FAILED", source=_SOURCE_A)
+            attempt_2 = _append_dispatch_attempt(
+                ctx.conn,
+                tenant_id=store_a,
+                notification_id=note_1,
+                task_id=task_1,
+                req_hash=hash_1,
+                attempt_no=2,
+                source=_SOURCE_A,
+                started_at=(base_at + timedelta(seconds=10)).isoformat(),
+            )
+            record_notification_usage_cost(
+                ctx.conn,
+                notification_id=note_1,
+                attempt_id=attempt_1,
+                usage_id=_uid(),
+                source=_SOURCE_A,
+                quantity=1,
+                unit="message",
+                observed_at=base_at + timedelta(seconds=5),
+                manual_remediation=False,
+                amount_minor_units=4,
+                currency="TWD",
+                currency_scale_ref=_TWD_SCALE,
+                provider_usage_ref="prov:rev-pg:1",
+            )
+            record_notification_usage_cost(
+                ctx.conn,
+                notification_id=note_1,
+                attempt_id=attempt_2,
+                usage_id=_uid(),
+                source=_SOURCE_A,
+                quantity=1,
+                unit="message",
+                observed_at=base_at + timedelta(seconds=15),
+                manual_remediation=False,
+                amount_minor_units=5,
+                currency="TWD",
+                currency_scale_ref=_TWD_SCALE,
+                provider_usage_ref="prov:rev-pg:2",
+            )
+
+            first_receipt = _append_receipt(
+                ctx.conn,
+                tenant_id=store_a,
+                notification_id=note_1,
+                attempt_id=attempt_2,
+                kind="DELIVERED",
+                source=_SOURCE_A,
+                event_id=first_delivered_id,
+            )
+            fee_1 = charge_result(ctx.conn, contract_id=_CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_1)
+            assert fee_1["evidence"]["receipt_id"] == first_delivered_id
+
+            dup_receipt = _append_receipt(
+                ctx.conn,
+                tenant_id=store_a,
+                notification_id=note_1,
+                attempt_id=attempt_2,
+                kind="DELIVERED",
+                source=_SOURCE_A,
+                event_id=dup_delivered_id,
+            )
+            assert dup_receipt["received_at"] == first_receipt["received_at"]
+            assert str(dup_receipt["id"]) < str(first_receipt["id"])
+            assert charge_result(ctx.conn, contract_id=_CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_1) == fee_1
+    finally:
+        conn_write.close()
+
+    conn_replay, session_replay = _open_session(billing_stores)
+    try:
+        scope_a = session_replay.switch(store_a)
+        before_counts = _raw_counts(session_replay, scope_a)
+        with session_replay.command(scope_a) as ctx:
+            assert (
+                charge_result(
+                    ctx.conn,
+                    contract_id=_CONTRACT_ID,
+                    kind="NOTIFICATION_DELIVERED",
+                    source_id=note_1.upper(),
+                )
+                == fee_1
+            )
+        after_counts = _raw_counts(session_replay, scope_a)
+        assert after_counts == before_counts
+        assert after_counts["business_fee_charge"] == 1
+        assert after_counts["operational_cost_record"] == 2
+
+        details = read_details(session_replay, scope_a, before=next_day_utc)
+        assert [f["id"] for f in details["fees"]] == [fee_1["id"]]
+        assert details["fees"][0]["issues"] == []
+        assert details["groups"][0]["metrics"]["MESSAGE"]["amount_minor_units"] == "9"
+
+        with pytest.raises(IdempotencyConflict):
+            with session_replay.command(scope_a) as ctx:
+                charge_result(ctx.conn, contract_id="other-plan", kind="NOTIFICATION_DELIVERED", source_id=note_1)
+
+        with session_replay.command(scope_a) as ctx:
+            _append_receipt(
+                ctx.conn,
+                tenant_id=store_a,
+                notification_id=note_1,
+                attempt_id=_uid(),
+                kind="DELIVERED",
+                source=_SOURCE_A,
+            )
+        with pytest.raises(RepositoryError, match="尚未確認送達或回執待查核"):
+            with session_replay.command(scope_a) as ctx:
+                charge_result(ctx.conn, contract_id=_CONTRACT_ID, kind="NOTIFICATION_DELIVERED", source_id=note_1)
+    finally:
+        conn_replay.close()
