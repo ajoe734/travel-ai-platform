@@ -7,8 +7,330 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from uuid import UUID
 
 from .rows import row_as_dict
+
+
+def _same_scope_id(claimed: Any, expected: str) -> bool:
+    if not isinstance(claimed, str) or not claimed.strip():
+        return False
+    try:
+        return str(UUID(claimed)) == str(UUID(expected))
+    except ValueError:
+        return claimed == expected
+
+
+def _parse_uuid_field(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(UUID(value))
+    except ValueError:
+        return None
+
+
+def _iter_tenant_claims(obj: Any):
+    if isinstance(obj, dict):
+        if "tenant_id" in obj:
+            yield obj["tenant_id"]
+        for value in obj.values():
+            yield from _iter_tenant_claims(value)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_tenant_claims(item)
+
+
+def _extract_single_ref_entities(
+    ref: Any, *, tenant_id: str, case_id: str,
+) -> dict[str, Any]:
+    if not isinstance(ref, dict):
+        raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
+    # Check tenant_id and case_id scope mismatches BEFORE UUID syntax checks.
+    for claim in _iter_tenant_claims(ref):
+        if not _same_scope_id(claim, tenant_id):
+            raise ValueError("IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH")
+    if "case_id" in ref and ref["case_id"] is not None:
+        if not _same_scope_id(ref["case_id"], case_id):
+            raise ValueError("IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH")
+
+    threads: set[str] = set()
+    sessions: list[tuple[str, str | None]] = []
+    costs: set[str] = set()
+    settlements: set[str] = set()
+    insights: list[tuple[str, str | None]] = []
+
+    raw_thread = None
+    if "thread_id" in ref and ref["thread_id"] is not None:
+        raw_thread = ref["thread_id"]
+        tid = _parse_uuid_field(raw_thread)
+        if tid is None:
+            raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
+        threads.add(tid)
+        raw_thread = tid
+    elif isinstance(ref.get("thread"), dict) and "id" in ref["thread"] and ref["thread"]["id"] is not None:
+        tid = _parse_uuid_field(ref["thread"]["id"])
+        if tid is None:
+            raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
+        threads.add(tid)
+        raw_thread = tid
+
+    if "session_id" in ref and ref["session_id"] is not None:
+        sid = _parse_uuid_field(ref["session_id"])
+        if sid is None:
+            raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
+        sessions.append((sid, raw_thread))
+    elif isinstance(ref.get("session"), dict) and "id" in ref["session"] and ref["session"]["id"] is not None:
+        sid = _parse_uuid_field(ref["session"]["id"])
+        if sid is None:
+            raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
+        sessions.append((sid, raw_thread))
+
+    if "cost_id" in ref and ref["cost_id"] is not None:
+        cid = _parse_uuid_field(ref["cost_id"])
+        if cid is None:
+            raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
+        costs.add(cid)
+    if ref.get("kind") == "operational_cost_record" and ref.get("id") is not None:
+        cid = _parse_uuid_field(ref["id"])
+        if cid is None:
+            raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
+        costs.add(cid)
+
+    if ref.get("kind") == "settlement_entry" and ref.get("id") is not None:
+        sid = _parse_uuid_field(ref["id"])
+        if sid is None:
+            raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
+        settlements.add(sid)
+
+    expected_hash = ref.get("result_hash") if isinstance(ref.get("result_hash"), str) else None
+    if "insight_id" in ref and ref["insight_id"] is not None:
+        iid = _parse_uuid_field(ref["insight_id"])
+        if iid is None:
+            raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
+        insights.append((iid, expected_hash))
+    elif ref.get("kind") == "operating_insight" and ref.get("id") is not None:
+        iid = _parse_uuid_field(ref["id"])
+        if iid is None:
+            raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
+        insights.append((iid, expected_hash))
+
+    has_entities = bool(threads or sessions or costs or settlements or insights)
+    return {
+        "threads": threads,
+        "sessions": sessions,
+        "costs": costs,
+        "settlements": settlements,
+        "insights": insights,
+        "has_entities": has_entities,
+    }
+
+
+def validate_proposal_evidence_refs_syntax(
+    *, tenant_id: str, case_id: str, evidence_refs: Any,
+) -> dict[str, Any]:
+    """Validate structure, tenant/case claims and UUID syntax for proposal evidence refs."""
+    if not isinstance(evidence_refs, list):
+        raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
+    threads: set[str] = set()
+    sessions: list[tuple[str, str | None]] = []
+    costs: set[str] = set()
+    settlements: set[str] = set()
+    insights: list[tuple[str, str | None]] = []
+    per_ref: list[dict[str, Any]] = []
+    for ref in evidence_refs:
+        parsed = _extract_single_ref_entities(ref, tenant_id=tenant_id, case_id=case_id)
+        per_ref.append(parsed)
+        threads.update(parsed["threads"])
+        sessions.extend(parsed["sessions"])
+        costs.update(parsed["costs"])
+        settlements.update(parsed["settlements"])
+        insights.extend(parsed["insights"])
+    return {
+        "threads": sorted(threads),
+        "sessions": sessions,
+        "costs": sorted(costs),
+        "settlements": sorted(settlements),
+        "insights": insights,
+        "has_entities": any(p["has_entities"] for p in per_ref),
+    }
+
+
+def _fetch_authoritative_evidence_sets(
+    conn: Any,
+    *,
+    tenant_id: str,
+    case_id: str,
+    thread_ids: list[str],
+    session_ids: list[str],
+    cost_ids: list[str],
+    settlement_ids: list[str],
+    insight_ids: list[str],
+) -> dict[str, Any]:
+    valid_threads: set[str] = set()
+    if thread_ids:
+        rows = conn.execute(
+            """SELECT thread_id::text FROM thread_case
+               WHERE tenant_id = %s AND case_id = %s AND thread_id = ANY(%s::uuid[])""",
+            (tenant_id, case_id, thread_ids),
+        ).fetchall()
+        valid_threads = {str(UUID(r[0])) for r in rows}
+
+    valid_sessions: dict[str, str] = {}
+    if session_ids:
+        rows = conn.execute(
+            """SELECT cs.id::text, cs.thread_id::text
+               FROM channel_session cs
+               JOIN thread_case tc
+                 ON (tc.tenant_id, tc.thread_id) = (cs.tenant_id, cs.thread_id)
+               JOIN case_conversation cc
+                 ON (cc.tenant_id, cc.case_id, cc.conversation_id)
+                  = (cs.tenant_id, tc.case_id, cs.conversation_id)
+               WHERE cs.tenant_id = %s AND tc.case_id = %s
+                 AND cs.id = ANY(%s::uuid[])
+                 AND (cs.case_id IS NULL OR cs.case_id = tc.case_id)""",
+            (tenant_id, case_id, session_ids),
+        ).fetchall()
+        valid_sessions = {str(UUID(r[0])): str(UUID(r[1])) for r in rows}
+
+    valid_costs: set[str] = set()
+    if cost_ids:
+        rows = conn.execute(
+            """SELECT id::text FROM operational_cost_record
+               WHERE tenant_id = %s AND id = ANY(%s::uuid[])""",
+            (tenant_id, cost_ids),
+        ).fetchall()
+        valid_costs = {str(UUID(r[0])) for r in rows}
+
+    valid_settlements: set[str] = set()
+    if settlement_ids:
+        rows = conn.execute(
+            """SELECT id::text FROM settlement_entry
+               WHERE tenant_id = %s AND id = ANY(%s::uuid[])""",
+            (tenant_id, settlement_ids),
+        ).fetchall()
+        valid_settlements = {str(UUID(r[0])) for r in rows}
+
+    valid_insights: dict[str, str] = {}
+    if insight_ids:
+        rows = conn.execute(
+            """SELECT id::text, result_hash FROM operating_insight
+               WHERE tenant_id = %s AND id = ANY(%s::uuid[])""",
+            (tenant_id, insight_ids),
+        ).fetchall()
+        valid_insights = {str(UUID(r[0])): r[1] for r in rows}
+
+    return {
+        "threads": valid_threads,
+        "sessions": valid_sessions,
+        "costs": valid_costs,
+        "settlements": valid_settlements,
+        "insights": valid_insights,
+    }
+
+
+def _entities_match_authority(parsed: dict[str, Any], auth: dict[str, Any]) -> bool:
+    for tid in parsed["threads"]:
+        if tid not in auth["threads"]:
+            return False
+    for sid, expected_tid in parsed["sessions"]:
+        found_tid = auth["sessions"].get(sid)
+        if found_tid is None or (expected_tid is not None and found_tid != expected_tid):
+            return False
+    for cid in parsed["costs"]:
+        if cid not in auth["costs"]:
+            return False
+    for sid in parsed["settlements"]:
+        if sid not in auth["settlements"]:
+            return False
+    for iid, expected_hash in parsed["insights"]:
+        actual_hash = auth["insights"].get(iid)
+        if actual_hash is None or (expected_hash is not None and actual_hash != expected_hash):
+            return False
+    return True
+
+
+def verify_proposal_evidence_refs(
+    conn: Any, *, tenant_id: str, case_id: str, evidence_refs: list[dict[str, Any]],
+) -> None:
+    """Fail-closed verification of proposal/insight evidence refs against authoritative DB rows."""
+    parsed = validate_proposal_evidence_refs_syntax(
+        tenant_id=tenant_id, case_id=case_id, evidence_refs=evidence_refs,
+    )
+    if not parsed["has_entities"]:
+        return
+    if conn is None:
+        raise ValueError("IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH")
+    norm_tenant = _parse_uuid_field(tenant_id)
+    norm_case = _parse_uuid_field(case_id)
+    if norm_tenant is None or norm_case is None:
+        raise ValueError("IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH")
+    auth = _fetch_authoritative_evidence_sets(
+        conn,
+        tenant_id=norm_tenant,
+        case_id=norm_case,
+        thread_ids=parsed["threads"],
+        session_ids=sorted({sid for sid, _ in parsed["sessions"]}),
+        cost_ids=parsed["costs"],
+        settlement_ids=parsed["settlements"],
+        insight_ids=sorted({iid for iid, _ in parsed["insights"]}),
+    )
+    if not _entities_match_authority(parsed, auth):
+        raise ValueError("IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH")
+
+
+def classify_proposal_evidence_refs(
+    conn: Any, *, tenant_id: str, case_id: str, evidence_refs: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition stored proposal evidence_refs into (verified_refs, unverified_refs)."""
+    if not isinstance(evidence_refs, list):
+        return [], []
+    parsed_items: list[tuple[Any, dict[str, Any] | None]] = []
+    threads: set[str] = set()
+    sessions: set[str] = set()
+    costs: set[str] = set()
+    settlements: set[str] = set()
+    insights: set[str] = set()
+    for ref in evidence_refs:
+        try:
+            parsed = _extract_single_ref_entities(ref, tenant_id=tenant_id, case_id=case_id)
+        except ValueError:
+            parsed_items.append((ref, None))
+            continue
+        parsed_items.append((ref, parsed))
+        if parsed["has_entities"]:
+            threads.update(parsed["threads"])
+            sessions.update(sid for sid, _ in parsed["sessions"])
+            costs.update(parsed["costs"])
+            settlements.update(parsed["settlements"])
+            insights.update(iid for iid, _ in parsed["insights"])
+
+    norm_tenant = _parse_uuid_field(tenant_id)
+    norm_case = _parse_uuid_field(case_id)
+    has_any_entities = bool(threads or sessions or costs or settlements or insights)
+    auth: dict[str, Any] | None = None
+    if has_any_entities and conn is not None and norm_tenant is not None and norm_case is not None:
+        auth = _fetch_authoritative_evidence_sets(
+            conn,
+            tenant_id=norm_tenant,
+            case_id=norm_case,
+            thread_ids=sorted(threads),
+            session_ids=sorted(sessions),
+            cost_ids=sorted(costs),
+            settlement_ids=sorted(settlements),
+            insight_ids=sorted(insights),
+        )
+
+    verified: list[dict[str, Any]] = []
+    unverified: list[dict[str, Any]] = []
+    for ref, parsed in parsed_items:
+        if parsed is None or not parsed["has_entities"] or auth is None:
+            unverified.append(ref)
+        elif _entities_match_authority(parsed, auth):
+            verified.append(ref)
+        else:
+            unverified.append(ref)
+    return verified, unverified
 
 
 def _one(conn: Any, sql: str, columns: list[str], values: tuple[Any, ...]) -> dict[str, Any] | None:
@@ -26,6 +348,7 @@ def create_insight(conn: Any, *, tenant_id: str, insight_id: str, case_id: str, 
                    period_start: str, period_end: str, numerator: dict[str, Any], denominator: dict[str, Any],
                    coverage: dict[str, Any], case_dedupe_version: str, observed_facts: list[dict[str, Any]],
                    hypotheses: list[dict[str, Any]], evidence_refs: list[dict[str, Any]], result_hash: str) -> dict[str, Any]:
+    verify_proposal_evidence_refs(conn, tenant_id=tenant_id, case_id=case_id, evidence_refs=evidence_refs)
     return _one(conn, """INSERT INTO operating_insight (tenant_id,id,case_id,query_version,metric_key,period_start,period_end,numerator,denominator,coverage,case_dedupe_version,observed_facts,hypotheses,evidence_refs,result_hash)
         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING tenant_id,id,case_id,query_version,metric_key,period_start,period_end,numerator,denominator,coverage,case_dedupe_version,observed_facts,hypotheses,evidence_refs,result_hash""", _INSIGHT,
         (tenant_id, insight_id, case_id, query_version, metric_key, period_start, period_end, json.dumps(numerator), json.dumps(denominator), json.dumps(coverage), case_dedupe_version, json.dumps(observed_facts), json.dumps(hypotheses), json.dumps(evidence_refs), result_hash))
@@ -34,6 +357,7 @@ def create_insight(conn: Any, *, tenant_id: str, insight_id: str, case_id: str, 
 def create_proposal(conn: Any, *, tenant_id: str, proposal_id: str, case_id: str, work_id: str, insight_id: str | None,
                     evidence_refs: list[dict[str, Any]], hypothesis_refs: list[dict[str, Any]], content_diff: dict[str, Any],
                     cost_impact: dict[str, Any], shared_resource_impact: dict[str, Any], required_material: list[dict[str, Any]]) -> dict[str, Any]:
+    verify_proposal_evidence_refs(conn, tenant_id=tenant_id, case_id=case_id, evidence_refs=evidence_refs)
     return _one(conn, """INSERT INTO change_proposal (tenant_id,id,case_id,work_id,insight_id,status,evidence_refs,hypothesis_refs,content_diff,cost_impact,shared_resource_impact,required_material)
         VALUES (%s,%s,%s,%s,%s,'DISCUSSING',%s,%s,%s,%s,%s,%s) RETURNING tenant_id,id,case_id,work_id,insight_id,revision,status,evidence_refs,hypothesis_refs,content_diff,cost_impact,shared_resource_impact,required_material""", _PROPOSAL,
         (tenant_id, proposal_id, case_id, work_id, insight_id, json.dumps(evidence_refs), json.dumps(hypothesis_refs), json.dumps(content_diff), json.dumps(cost_impact), json.dumps(shared_resource_impact), json.dumps(required_material)))
@@ -411,6 +735,9 @@ def read_improvement_work_rows(conn: Any, *, tenant_id: str, as_of: str) -> list
                       SELECT 1 FROM thread_case tc
                       JOIN conversation_event ce
                         ON ce.tenant_id = tc.tenant_id AND ce.thread_id = tc.thread_id
+                      JOIN case_conversation cc
+                        ON (cc.tenant_id, cc.case_id, cc.conversation_id)
+                         = (tc.tenant_id, tc.case_id, ce.conversation_id)
                       WHERE tc.tenant_id = w.tenant_id AND tc.case_id = w.case_id
                         AND ce.event_type = 'HUMAN_RESPONSE'
                         AND (ce.case_id IS NULL OR ce.case_id = w.case_id)
@@ -475,6 +802,9 @@ def read_improvement_case_rows(conn: Any, *, tenant_id: str, as_of: str) -> list
                           FROM thread_case tc
                           JOIN channel_session cs
                             ON cs.tenant_id = tc.tenant_id AND cs.thread_id = tc.thread_id
+                          JOIN case_conversation cc
+                            ON (cc.tenant_id, cc.case_id, cc.conversation_id)
+                             = (tc.tenant_id, tc.case_id, cs.conversation_id)
                           WHERE tc.tenant_id = c.tenant_id AND tc.case_id = c.id
                             AND (cs.case_id IS NULL OR cs.case_id = c.id)
                           UNION
@@ -598,15 +928,6 @@ def read_proposal_execution_state(conn: Any, *, tenant_id: str, proposal_id: str
     source_channel_cols = [
         "thread_id", "conversation_id", "session_id", "channel", "account_id", "case_id",
     ]
-    from uuid import UUID
-    ref_thread_ids: list[str] = []
-    for ref in proposal.get("evidence_refs") or ():
-        if isinstance(ref, dict) and isinstance(ref.get("thread_id"), str):
-            try:
-                ref_thread_ids.append(str(UUID(ref["thread_id"])))
-            except ValueError:
-                continue
-    ref_thread_ids = sorted(set(ref_thread_ids))
     source_channels = [
         row_as_dict(source_channel_cols, row)
         for row in conn.execute(
@@ -616,13 +937,22 @@ def read_proposal_execution_state(conn: Any, *, tenant_id: str, proposal_id: str
                FROM thread_case tc
                JOIN channel_session cs
                  ON cs.tenant_id = tc.tenant_id AND cs.thread_id = tc.thread_id
+               JOIN case_conversation cc
+                 ON (cc.tenant_id, cc.case_id, cc.conversation_id)
+                  = (tc.tenant_id, tc.case_id, cs.conversation_id)
                WHERE tc.tenant_id = %s
-                 AND (tc.case_id = %s OR tc.thread_id = ANY(%s::uuid[]))
+                 AND tc.case_id = %s
                  AND (cs.case_id IS NULL OR cs.case_id = tc.case_id)
                ORDER BY cs.channel, cs.thread_id::text, cs.id::text""",
-            (tenant_id, proposal["case_id"], ref_thread_ids),
+            (tenant_id, proposal["case_id"]),
         ).fetchall()
     ]
+    verified_refs, unverified_refs = classify_proposal_evidence_refs(
+        conn,
+        tenant_id=tenant_id,
+        case_id=proposal["case_id"],
+        evidence_refs=proposal.get("evidence_refs") or [],
+    )
     return {
         "proposal": proposal,
         "work": work,
@@ -632,6 +962,8 @@ def read_proposal_execution_state(conn: Any, *, tenant_id: str, proposal_id: str
         "authorizations": authorizations,
         "publications": publications,
         "source_channels": source_channels,
+        "verified_proposal_evidence_refs": verified_refs,
+        "unverified_proposal_evidence_refs": unverified_refs,
     }
 
 

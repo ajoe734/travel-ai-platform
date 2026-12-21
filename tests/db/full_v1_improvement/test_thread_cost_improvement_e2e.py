@@ -281,6 +281,15 @@ def test_thread_cost_replay_handoff_exclusion_and_four_axis_metrics_pg(thread_co
                     payload={"attempt_id": attempt_id, "status": status},
                     occurred_at=at.isoformat(), causation_id=ai_ev["event_id"], correlation_id=thread_id,
                 )
+            # Split-time REPLY_DELIVERY: Started at t_p1, Recorded DELIVERED at t_p1_later
+            attempt_split = _uid()
+            outbox_inbox_repository.append_next_outbox_event(
+                conn, tenant_id=store_a, event_id=_uid(),
+                aggregate_type="CustomerReplyDispatch", aggregate_id=attempt_split,
+                event_type="Conversation.DeliveryAttemptStarted", schema_version="1.0",
+                payload={"attempt_id": attempt_split, "reply_event_id": ai_ev["event_id"]},
+                occurred_at=t_p1.isoformat(), causation_id=ai_ev["event_id"], correlation_id=thread_id,
+            )
 
             # Voice media events across reconnect generations 1 & 2
             media_g1, media_g2 = _uid(), _uid()
@@ -364,6 +373,55 @@ def test_thread_cost_replay_handoff_exclusion_and_four_axis_metrics_pg(thread_co
                     work_id=work_id, order_id=order_id,
                     amount_minor_units=2, currency="TWD", currency_scale_ref="twd-v1", provider_usage_ref=ref_key,
                 )
+            # Finding 1 PG regression: replay INCOMPLETE across DeliveryAttemptStarted -> DeliveryAttemptRecorded
+            split_usage = _uid()
+            with pytest.raises(RepositoryError, match="耗用觀測時間早於回覆投遞嘗試時間"):
+                with conn.transaction():
+                    billing_results.record_thread_usage_cost(
+                        conn, thread_id=thread_id, source_kind="REPLY_DELIVERY", source_ref_id=attempt_split,
+                        reply_event_id=ai_ev["event_id"], usage_id=split_usage, cost_kind="MESSAGE",
+                        quantity=1, unit="message", observed_at=t_p1 - timedelta(minutes=1),
+                        work_id=work_id, order_id=order_id,
+                    )
+            split_inc = billing_results.record_thread_usage_cost(
+                conn, thread_id=thread_id, source_kind="REPLY_DELIVERY", source_ref_id=attempt_split,
+                reply_event_id=ai_ev["event_id"], usage_id=split_usage, cost_kind="MESSAGE",
+                quantity=1, unit="message", observed_at=t_p1,
+                work_id=work_id, order_id=order_id,
+            )
+            assert split_inc["cost_status"] == "INCOMPLETE"
+            outbox_inbox_repository.append_next_outbox_event(
+                conn, tenant_id=store_a, event_id=attempt_split,
+                aggregate_type="CustomerReplyDelivery", aggregate_id=ai_ev["event_id"],
+                event_type="Conversation.DeliveryAttemptRecorded", schema_version="1.0",
+                payload={"attempt_id": attempt_split, "status": "DELIVERED"},
+                occurred_at=t_p1_later.isoformat(), causation_id=ai_ev["event_id"], correlation_id=thread_id,
+            )
+            split_replay = billing_results.record_thread_usage_cost(
+                conn, thread_id=thread_id, source_kind="REPLY_DELIVERY", source_ref_id=attempt_split,
+                reply_event_id=ai_ev["event_id"], usage_id=split_usage, cost_kind="MESSAGE",
+                quantity=1, unit="message", observed_at=t_p1,
+                work_id=work_id, order_id=order_id,
+            )
+            assert split_replay["id"] == split_inc["id"]
+            with pytest.raises(RepositoryError, match="耗用觀測時間早於回覆投遞嘗試時間"):
+                with conn.transaction():
+                    billing_results.record_thread_usage_cost(
+                        conn, thread_id=thread_id, source_kind="REPLY_DELIVERY", source_ref_id=attempt_split,
+                        reply_event_id=ai_ev["event_id"], usage_id=_uid(), cost_kind="MESSAGE",
+                        quantity=1, unit="message", observed_at=t_p1 - timedelta(minutes=1),
+                        work_id=work_id, order_id=order_id,
+                    )
+            split_fin = billing_results.record_thread_usage_cost(
+                conn, thread_id=thread_id, source_kind="REPLY_DELIVERY", source_ref_id=attempt_split,
+                reply_event_id=ai_ev["event_id"], usage_id=split_usage, cost_kind="MESSAGE",
+                quantity=1, unit="message", observed_at=t_p1_later,
+                work_id=work_id, order_id=order_id,
+                amount_minor_units=3, currency="TWD", currency_scale_ref="twd-v1",
+                provider_usage_ref="msg-split-fin",
+            )
+            assert split_fin["supersedes_cost_id"] == split_inc["id"]
+            assert split_fin["evidence"]["delivery_status"] == "DELIVERED"
             for mid, ref_key, mins in ((media_g1, "v-g1", 3), (media_g2, "v-g2", 2)):
                 billing_results.record_thread_usage_cost(
                     conn, thread_id=thread_id, source_kind="VOICE_MEDIA", source_ref_id=mid,
@@ -518,18 +576,34 @@ def test_improvement_work_traces_back_to_source_channels_and_cross_tenant_fails_
 
     c, session = _open_session(info)
     try:
+        # Seed a real foreign-tenant thread in Store B for spoofed same-tenant tests
+        scope_b_seed = _scope_open(session, store_b)
+        with session.command(scope_b_seed) as ctx_b_seed:
+            case_b = _uid()
+            case_repository.create_case(
+                ctx_b_seed.conn, tenant_id=store_b, case_id=case_b, case_type="INQUIRY",
+                demand_revision=1, current_owner={"actor_kind": "AI_AGENT", "actor_id": actor},
+                next_step={"topic": "foreign"},
+            )
+            thread_b = _uid()
+            _register_room(ctx_b_seed.conn, store_b, thread_b, "LINE", [case_b])
+
         scope_a = _scope_open(session, store_a)
         with session.command(scope_a) as ctx:
             conn = ctx.conn
             case_id = _uid()
-            case_repository.create_case(
-                conn, tenant_id=store_a, case_id=case_id, case_type="IMPROVEMENT",
-                demand_revision=1, current_owner={"actor_kind": "AI_AGENT", "actor_id": actor},
-                next_step={"topic": "faq"},
-            )
+            case_other = _uid()
+            for cid, topic in ((case_id, "faq"), (case_other, "unrelated")):
+                case_repository.create_case(
+                    conn, tenant_id=store_a, case_id=cid, case_type="IMPROVEMENT",
+                    demand_revision=1, current_owner={"actor_kind": "AI_AGENT", "actor_id": actor},
+                    next_step={"topic": topic},
+                )
             thread_id = _uid()
-            _register_room(conn, store_a, thread_id, "LINE", [case_id])
+            thread_other = _uid()
+            line_room_a = _register_room(conn, store_a, thread_id, "LINE", [case_id])
             _register_room(conn, store_a, thread_id, "VOICE", [case_id])
+            _register_room(conn, store_a, thread_other, "WEB", [case_other])
 
             insight = InsightService().record_observation(
                 conn, tenant_id=store_a, case_id=case_id, query_version="v1",
@@ -619,12 +693,49 @@ def test_improvement_work_traces_back_to_source_channels_and_cross_tenant_fails_
                 service_or_policy_version="v1", expires_at=exp_iso, now=now_iso, customer_impact="low",
                 authorization_service=auth_svc, authority=authority,
             )
-            # Cross-tenant evidence rejected before write
-            with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"):
-                svc.launch_improvement_work(
-                    conn, **{**common, "business_key": "bk-bad", "manifest_items": [grant_item],
-                             "evidence_refs": [{"tenant_id": store_b, "thread_id": thread_id}]},
-                )
+            # Cross-tenant, spoofed same-tenant, unrelated-case and malformed evidence rejected before write
+            nonexistent_tid = _uid()
+            bad_ev_cases = [
+                ([{"tenant_id": store_b, "thread_id": thread_id}], "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+                ([{"tenant_id": store_a, "thread_id": thread_b}], "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+                ([{"tenant_id": store_a, "thread_id": nonexistent_tid}], "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+                ([{"tenant_id": store_a, "thread_id": thread_other}], "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+                ([{"tenant_id": store_a, "thread_id": "not-a-uuid"}], "IMPROVEMENT_EVIDENCE_INVALID"),
+            ]
+            works_before = conn.execute("SELECT count(*) FROM work WHERE tenant_id=%s", (store_a,)).fetchone()[0]
+            props_before = conn.execute("SELECT count(*) FROM change_proposal WHERE tenant_id=%s", (store_a,)).fetchone()[0]
+            for bad_refs, err_code in bad_ev_cases:
+                with pytest.raises(InsightError, match=err_code):
+                    svc.launch_improvement_work(
+                        conn, **{**common, "business_key": f"bk-bad-{_uid()}", "manifest_items": [grant_item],
+                                 "evidence_refs": bad_refs},
+                    )
+                with pytest.raises(InsightError, match=err_code):
+                    svc.propose_change(
+                        conn, tenant_id=store_a, case_id=case_id, work_id=seed_work, insight_id=insight["id"],
+                        evidence_refs=bad_refs, hypothesis_refs=[], content_diff={"faq": "x"},
+                        cost_impact={"estimated_minor_units": 0}, shared_resource_impact={"channels": ["LINE"]},
+                        required_material=[],
+                    )
+                with pytest.raises(ValueError, match=err_code):
+                    insight_repository.create_proposal(
+                        conn, tenant_id=store_a, proposal_id=_uid(), case_id=case_id, work_id=seed_work,
+                        insight_id=insight["id"], evidence_refs=bad_refs, hypothesis_refs=[],
+                        content_diff={"faq": "x"}, cost_impact={"estimated_minor_units": 0},
+                        shared_resource_impact={"channels": ["LINE"]}, required_material=[],
+                    )
+            assert conn.execute("SELECT count(*) FROM work WHERE tenant_id=%s", (store_a,)).fetchone()[0] == works_before
+            assert conn.execute("SELECT count(*) FROM change_proposal WHERE tenant_id=%s", (store_a,)).fetchone()[0] == props_before
+
+            # Valid propose_change with authoritative thread_id + session_id succeeds
+            direct_prop = svc.propose_change(
+                conn, tenant_id=store_a, case_id=case_id, work_id=seed_work, insight_id=insight["id"],
+                evidence_refs=[{"tenant_id": store_a, "thread_id": thread_id, "session_id": line_room_a["session_id"]}],
+                hypothesis_refs=[], content_diff={"faq": "direct"},
+                cost_impact={"estimated_minor_units": 0}, shared_resource_impact={"channels": ["LINE"]},
+                required_material=[],
+            )
+            assert direct_prop["case_id"] == case_id
 
             # Policy-covered launch creates durable Work + AuthorizationUse-bound ExecutionTask; replay is idempotent
             covered = svc.launch_improvement_work(
@@ -657,7 +768,35 @@ def test_improvement_work_traces_back_to_source_channels_and_cross_tenant_fails_
             )
             assert sorted(ch["channel"] for ch in review["execution"]["source_channels"]) == ["LINE", "VOICE"]
             assert review["execution"]["proposal_evidence_refs"] == [{"tenant_id": store_a, "thread_id": thread_id}]
+            assert review["execution"]["unverified_proposal_evidence_refs"] == []
             assert review["causality"] == "not_established"
+
+            # Legacy/raw proposal containing mixed valid + unverified refs (including unrelated-case thread_other)
+            # must NOT leak thread_other channels into source_channels and must quarantine unverified refs.
+            legacy_prop_id = _uid()
+            legacy_refs = [
+                {"tenant_id": store_a, "thread_id": thread_id},
+                {"tenant_id": store_a, "thread_id": thread_other},
+                {"tenant_id": store_a, "thread_id": nonexistent_tid},
+            ]
+            conn.execute(
+                """INSERT INTO change_proposal
+                       (tenant_id, id, case_id, work_id, insight_id, status,
+                        evidence_refs, hypothesis_refs, content_diff, cost_impact,
+                        shared_resource_impact, required_material)
+                   VALUES (%s, %s, %s, %s, %s, 'DISCUSSING', %s::jsonb, '[]'::jsonb, '{}'::jsonb,
+                           '{"estimated_minor_units":0}'::jsonb, '{"channels":["LINE"]}'::jsonb, '[]'::jsonb)""",
+                (store_a, legacy_prop_id, case_id, seed_work, insight["id"], json.dumps(legacy_refs)),
+            )
+            legacy_review = svc.review_improvement_effect(
+                conn, tenant_id=store_a, proposal_id=legacy_prop_id, revision=1, now=now_iso,
+            )
+            assert sorted(ch["channel"] for ch in legacy_review["execution"]["source_channels"]) == ["LINE", "VOICE"]
+            assert legacy_review["execution"]["proposal_evidence_refs"] == [{"tenant_id": store_a, "thread_id": thread_id}]
+            assert legacy_review["execution"]["unverified_proposal_evidence_refs"] == [
+                {"tenant_id": store_a, "thread_id": thread_other},
+                {"tenant_id": store_a, "thread_id": nonexistent_tid},
+            ]
 
             # Record cross-tenant negative check: Store B cannot see Store A's thread/proposal/cases
         scope_b = _scope_open(session, store_b)
@@ -674,5 +813,139 @@ def test_improvement_work_traces_back_to_source_channels_and_cross_tenant_fails_
                     source_ref_id=_uid(), usage_id=_uid(), cost_kind="MODEL",
                     quantity=10, unit="tokens", observed_at=now,
                 )
+    finally:
+        c.close()
+
+
+def test_thread_split_cases_shared_channels_and_session_mismatch_pg(thread_cost_stores):
+    """[metric_provenance]: split-case sessions stay isolated, shared rooms stay shared, mismatches write zero rows."""
+    info = thread_cost_stores
+    store_a, actor = info["store_a"], info["actor"]
+    now = datetime.now(timezone.utc)
+    t0 = now - timedelta(hours=1)
+    t1 = now - timedelta(minutes=30)
+    as_of = (now + timedelta(days=1)).isoformat()
+
+    c, session = _open_session(info)
+    try:
+        scope_a = _scope_open(session, store_a)
+        with session.command(scope_a) as ctx:
+            conn = ctx.conn
+            case_a, case_b = _uid(), _uid()
+            for cid, topic in ((case_a, "a"), (case_b, "b")):
+                case_repository.create_case(
+                    conn, tenant_id=store_a, case_id=cid, case_type="INQUIRY",
+                    demand_revision=1, current_owner={"actor_kind": "AI_AGENT", "actor_id": actor},
+                    next_step={"topic": topic},
+                )
+                conn.execute(
+                    "UPDATE case_record SET created_at = %s WHERE tenant_id = %s AND id = %s",
+                    (t0.isoformat(), store_a, cid),
+                )
+
+            thread_id = _uid()
+            line_a = _register_room(conn, store_a, thread_id, "LINE", [case_a])
+            voice_a = _register_room(conn, store_a, thread_id, "VOICE", [case_a])
+            web_b = _register_room(conn, store_a, thread_id, "WEB", [case_b])
+            shared_email = _register_room(conn, store_a, thread_id, "EMAIL", [case_a, case_b])
+
+            case_rows = insight_repository.read_improvement_case_rows(conn, tenant_id=store_a, as_of=as_of)
+            by_case = {row["id"]: row for row in case_rows}
+            assert by_case[case_a]["channels"] == ["EMAIL", "LINE", "VOICE"]
+            assert by_case[case_b]["channels"] == ["EMAIL", "WEB"]
+            cust_bd = summarize_customer_breakdown(case_rows)
+            assert cust_bd["channel_counts"] == {"EMAIL": 2, "LINE": 1, "VOICE": 1, "WEB": 1}
+
+            async_b = _uid()
+            conn.execute(
+                """INSERT INTO asynchronous_media_intake
+                       (tenant_id, id, case_id, source_event_id, producer_ref, payload_hash,
+                        media_kind, asset_ref, status, created_at)
+                   VALUES (%s, %s, %s, 'am-split-b', 'web', repeat('d', 64), 'AUDIO_MESSAGE', 'obj://b', 'READY', %s)""",
+                (store_a, async_b, case_b, t0.isoformat()),
+            )
+            lease_ev = _uid()
+            outbox_inbox_repository.append_next_outbox_event(
+                conn, tenant_id=store_a, event_id=lease_ev,
+                aggregate_type="Thread", aggregate_id=thread_id,
+                event_type="Thread.LeaseEvent", schema_version="1.0",
+                payload={"state": "HUMAN_ACTIVE", "owner_epoch": 1},
+                occurred_at=t0.isoformat(), correlation_id=thread_id,
+            )
+            takeover_b = _uid()
+            outbox_inbox_repository.append_next_outbox_event(
+                conn, tenant_id=store_a, event_id=takeover_b,
+                aggregate_type="Case", aggregate_id=case_b,
+                event_type="Conversation.TAKEOVER", schema_version="1.0",
+                payload={}, occurred_at=t0.isoformat(), correlation_id=thread_id,
+            )
+
+            count_before = conn.execute(
+                "SELECT count(*) FROM operational_cost_record WHERE tenant_id = %s",
+                (store_a,),
+            ).fetchone()[0]
+
+            for bad_sess in (voice_a["session_id"], line_a["session_id"]):
+                with pytest.raises(RepositoryError):
+                    with conn.transaction():
+                        billing_results.record_thread_usage_cost(
+                            conn, thread_id=thread_id, source_kind="ASYNC_MEDIA",
+                            source_ref_id=async_b, case_id=case_b, session_id=bad_sess,
+                            usage_id=_uid(), cost_kind="VOICE", quantity=1, unit="audio_file", observed_at=t1,
+                        )
+                with pytest.raises(RepositoryError):
+                    with conn.transaction():
+                        billing_results.record_thread_usage_cost(
+                            conn, thread_id=thread_id, source_kind="HUMAN_HANDOFF",
+                            source_ref_id=lease_ev, case_id=case_b, session_id=bad_sess,
+                            usage_id=_uid(), cost_kind="HUMAN", quantity=1, unit="minutes", observed_at=t1,
+                        )
+                with pytest.raises(RepositoryError):
+                    with conn.transaction():
+                        billing_results.record_thread_usage_cost(
+                            conn, thread_id=thread_id, source_kind="HUMAN_HANDOFF",
+                            source_ref_id=takeover_b, case_id=case_b, session_id=bad_sess,
+                            usage_id=_uid(), cost_kind="HUMAN", quantity=1, unit="minutes", observed_at=t1,
+                        )
+
+            count_after_rejects = conn.execute(
+                "SELECT count(*) FROM operational_cost_record WHERE tenant_id = %s",
+                (store_a,),
+            ).fetchone()[0]
+            assert count_after_rejects == count_before
+
+            # Legitimate own-room and shared-room writes succeed
+            r_web = billing_results.record_thread_usage_cost(
+                conn, thread_id=thread_id, source_kind="ASYNC_MEDIA",
+                source_ref_id=async_b, case_id=case_b, session_id=web_b["session_id"],
+                usage_id=_uid(), cost_kind="VOICE", quantity=1, unit="audio_file", observed_at=t1,
+            )
+            r_shared = billing_results.record_thread_usage_cost(
+                conn, thread_id=thread_id, source_kind="ASYNC_MEDIA",
+                source_ref_id=async_b, case_id=case_b, session_id=shared_email["session_id"],
+                usage_id=_uid(), cost_kind="VOICE", quantity=1, unit="audio_file", observed_at=t1,
+            )
+            assert r_web["evidence"]["channel"] == "WEB"
+            assert r_shared["evidence"]["channel"] == "EMAIL"
+
+            # read_proposal_execution_state for case_a must NOT expose case_b's WEB channel
+            work_a = _uid()
+            work_repository.create_work(
+                conn, tenant_id=store_a, work_id=work_a, case_id=case_a,
+                work_type="IMPROVEMENT", objective="split channel check",
+                completion_contract_version="v1", completion_conditions=[],
+                principal={"actor_kind": "AI_AGENT", "actor_id": actor}, status="RUNNING",
+            )
+            prop_a = InsightService().propose_change(
+                conn, tenant_id=store_a, case_id=case_a, work_id=work_a, insight_id=None,
+                evidence_refs=[{"tenant_id": store_a, "thread_id": thread_id}],
+                hypothesis_refs=[], content_diff={"note": "case_a only"},
+                cost_impact={"estimated_minor_units": 0}, shared_resource_impact={"channels": ["LINE"]},
+                required_material=[],
+            )
+            state_a = insight_repository.read_proposal_execution_state(
+                conn, tenant_id=store_a, proposal_id=prop_a["id"],
+            )
+            assert sorted(ch["channel"] for ch in state_a["source_channels"]) == ["EMAIL", "LINE", "VOICE"]
     finally:
         c.close()

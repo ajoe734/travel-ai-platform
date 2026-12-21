@@ -153,15 +153,25 @@ def test_summarize_cost_provenance_separates_settlement_costs_channels_and_cutof
 
 
 def test_launch_improvement_work_rejects_cross_tenant_evidence_and_review_exposes_channels():
-    with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"):
-        launch_improvement_work(
-            conn=None,
-            tenant_id="tenant-a",
-            case_id="case-a",
+    from uuid import uuid4
+    from services.insights import InsightService
+
+    tenant_a = str(uuid4())
+    tenant_b = str(uuid4())
+    case_a = str(uuid4())
+    work_a = str(uuid4())
+    svc_id = str(uuid4())
+    fake_tid = str(uuid4())
+
+    def launch_kwargs(evidence_refs, conn=None):
+        return dict(
+            conn=conn,
+            tenant_id=tenant_a,
+            case_id=case_a,
             business_key="bk-1",
             objective="Improve FAQ",
-            insight_id="ins-1",
-            evidence_refs=[{"tenant_id": "tenant-b", "thread_id": "t-b"}],
+            insight_id=str(uuid4()),
+            evidence_refs=evidence_refs,
             hypothesis_refs=[],
             content_diff={"faq": "updated"},
             cost_impact={"estimated_minor_units": 0},
@@ -172,12 +182,12 @@ def test_launch_improvement_work_rejects_cross_tenant_evidence_and_review_expose
             purpose="improve",
             data_purpose="operations",
             target_type="SERVICE",
-            target_id={"tenant_id": "tenant-a", "id": "svc-1"},
+            target_id={"tenant_id": tenant_a, "id": svc_id},
             target_revision=1,
             service_or_policy_version="v1",
             manifest_items=[{
                 "item_id": "i1",
-                "resource_ref": {"tenant_id": "tenant-a", "id": "svc-1"},
+                "resource_ref": {"tenant_id": tenant_a, "id": svc_id},
                 "resource_revision": 1,
                 "operation": "publication.update",
                 "purpose": "improve",
@@ -188,8 +198,124 @@ def test_launch_improvement_work_rejects_cross_tenant_evidence_and_review_expose
             customer_impact="low",
         )
 
+    # Cross-tenant tenant_id rejected (including nested claim)
+    with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"):
+        launch_improvement_work(**launch_kwargs([{"tenant_id": tenant_b, "thread_id": "t-b"}]))
+    with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"):
+        launch_improvement_work(**launch_kwargs([{"source": {"tenant_id": tenant_b}}]))
+
+    # Non-dict / malformed thread_id rejected
+    with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_INVALID"):
+        launch_improvement_work(**launch_kwargs(["not-a-dict"]))
+    with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_INVALID"):
+        launch_improvement_work(**launch_kwargs([{"tenant_id": tenant_a, "thread_id": "not-a-uuid"}]))
+
+    # Spoofed same-tenant + nonexistent thread_id rejected on launch_improvement_work AND propose_change
+    class _EmptyThreadCursor:
+        def fetchall(self):
+            return []
+
+        def fetchone(self):
+            return None
+
+    class _FakeLaunchDB:
+        def __init__(self, valid_threads=None):
+            self.valid_threads = set(valid_threads or ())
+            self.inserts = 0
+
+        def transaction(self):
+            class _Tx:
+                def __enter__(self_inner):
+                    return self_inner
+
+                def __exit__(self_inner, exc_type, exc, tb):
+                    return False
+
+            return _Tx()
+
+        def execute(self, sql, params=()):
+            q = " ".join(sql.split())
+            if "pg_advisory_xact_lock" in q or "FROM idempotency_key_record" in q:
+                return _EmptyThreadCursor()
+            if "SELECT owner_revision FROM case_record" in q:
+                class _Row:
+                    def fetchone(self_inner):
+                        return (1,)
+
+                return _Row()
+            if "SELECT thread_id::text FROM thread_case" in q:
+                _, _, tids = params
+                rows = [(t,) for t in tids if t in self.valid_threads]
+
+                class _Rows:
+                    def fetchall(self_inner):
+                        return rows
+
+                return _Rows()
+            if "INSERT INTO" in q:
+                self.inserts += 1
+            raise AssertionError(f"Unexpected SQL: {q}")
+
+    fake_db = _FakeLaunchDB(valid_threads=())
+    with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"):
+        launch_improvement_work(**launch_kwargs([{"tenant_id": tenant_a, "thread_id": fake_tid}], conn=fake_db))
+    assert fake_db.inserts == 0
+
+    svc = InsightService()
+    with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"):
+        svc.propose_change(
+            None, tenant_id=tenant_a, case_id=case_a, work_id=work_a, insight_id=None,
+            evidence_refs=[{"tenant_id": tenant_a, "thread_id": fake_tid}],
+            hypothesis_refs=[], content_diff={"faq": "updated"},
+            cost_impact={"estimated_minor_units": 0}, shared_resource_impact={"channels": ["LINE"]},
+            required_material=[],
+        )
+    with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"):
+        svc.propose_change(
+            fake_db, tenant_id=tenant_a, case_id=case_a, work_id=work_a, insight_id=None,
+            evidence_refs=[{"tenant_id": tenant_a, "thread_id": fake_tid}],
+            hypothesis_refs=[], content_diff={"faq": "updated"},
+            cost_impact={"estimated_minor_units": 0}, shared_resource_impact={"channels": ["LINE"]},
+            required_material=[],
+        )
+    assert fake_db.inserts == 0
+    with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"):
+        svc.propose_change(
+            fake_db, tenant_id=tenant_a, case_id=case_a, work_id=work_a, insight_id=None,
+            evidence_refs=[{"tenant_id": tenant_b, "thread_id": fake_tid}],
+            hypothesis_refs=[], content_diff={"faq": "updated"},
+            cost_impact={"estimated_minor_units": 0}, shared_resource_impact={"channels": ["LINE"]},
+            required_material=[],
+        )
+    with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_INVALID"):
+        svc.propose_change(
+            fake_db, tenant_id=tenant_a, case_id=case_a, work_id=work_a, insight_id=None,
+            evidence_refs=[{"tenant_id": tenant_a, "thread_id": "bad-uuid"}],
+            hypothesis_refs=[], content_diff={"faq": "updated"},
+            cost_impact={"estimated_minor_units": 0}, shared_resource_impact={"channels": ["LINE"]},
+            required_material=[],
+        )
+
+    # Without DB verification, build_effect_review must NOT echo raw refs as verified
+    unverified_review = build_effect_review(
+        proposal={"id": "p1", "revision": 1, "status": "APPROVED", "evidence_refs": [{"tenant_id": tenant_b, "thread_id": "fake"}]},
+        work={"id": "w1", "status": "COMPLETED", "revision": 2},
+        tasks=[],
+        evidence=[],
+        publications=[],
+        decisions=[],
+        authorizations=[],
+        observation_view=None,
+    )
+    assert unverified_review["execution"]["proposal_evidence_refs"] == []
+    assert unverified_review["execution"]["unverified_proposal_evidence_refs"] == [{"tenant_id": tenant_b, "thread_id": "fake"}]
+
+    # With explicit verified/unverified partitions, review separates them cleanly
     review = build_effect_review(
-        proposal={"id": "p1", "revision": 1, "status": "APPROVED", "evidence_refs": [{"thread_id": "t-1", "cost_id": "c-1"}]},
+        proposal={
+            "id": "p1", "revision": 1, "status": "APPROVED",
+            "evidence_refs": [{"thread_id": "t-1", "cost_id": "c-1"}, {"ref": "opaque"}],
+        },
         work={"id": "w1", "status": "COMPLETED", "revision": 2},
         tasks=[],
         evidence=[],
@@ -198,7 +324,10 @@ def test_launch_improvement_work_rejects_cross_tenant_evidence_and_review_expose
         authorizations=[],
         observation_view=None,
         source_channels=[{"thread_id": "t-1", "channel": "LINE", "session_id": "s-1"}],
+        verified_proposal_evidence_refs=[{"thread_id": "t-1", "cost_id": "c-1"}],
+        unverified_proposal_evidence_refs=[{"ref": "opaque"}],
     )
     assert review["execution"]["proposal_evidence_refs"] == [{"thread_id": "t-1", "cost_id": "c-1"}]
+    assert review["execution"]["unverified_proposal_evidence_refs"] == [{"ref": "opaque"}]
     assert review["execution"]["source_channels"] == [{"thread_id": "t-1", "channel": "LINE", "session_id": "s-1"}]
     assert review["causality"] == "not_established"

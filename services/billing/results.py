@@ -402,6 +402,30 @@ def _check_not_before(observed_at: datetime, started_at: object, label: str) -> 
         raise RepositoryError(f"耗用觀測時間早於{label}")
 
 
+def _verify_session_for_case(
+    conn,
+    store: str,
+    *,
+    thread: str,
+    session_id: str,
+    case_id: str,
+    error_message: str,
+) -> str:
+    row = conn.execute(
+        """SELECT cs.channel
+           FROM channel_session cs
+           JOIN case_conversation cc
+             ON (cc.tenant_id, cc.case_id, cc.conversation_id)
+              = (cs.tenant_id, %s, cs.conversation_id)
+           WHERE cs.tenant_id=%s AND cs.thread_id=%s AND cs.id=%s
+             AND (cs.case_id IS NULL OR cs.case_id=%s)""",
+        (case_id, store, thread, session_id, case_id),
+    ).fetchone()
+    if row is None:
+        raise RepositoryError(error_message)
+    return row[0]
+
+
 def _verify_conversation_event_usage(
     conn,
     store: str,
@@ -506,6 +530,15 @@ def _verify_reply_delivery_usage(
     if ev_work is not None and claimed_work is not None and claimed_work != ev_work:
         raise RepositoryError("回覆投遞所屬工作不符")
 
+    started = conn.execute(
+        """SELECT occurred_at
+           FROM outbox_event
+           WHERE tenant_id=%s AND aggregate_type='CustomerReplyDispatch'
+             AND aggregate_id=%s AND event_type='Conversation.DeliveryAttemptStarted'
+             AND causation_id=%s
+           ORDER BY occurred_at ASC, id ASC LIMIT 1""",
+        (store, source_ref, reply_event_id),
+    ).fetchone()
     recorded = conn.execute(
         """SELECT occurred_at, payload
            FROM outbox_event
@@ -514,24 +547,12 @@ def _verify_reply_delivery_usage(
              AND event_type='Conversation.DeliveryAttemptRecorded'""",
         (store, reply_event_id, source_ref),
     ).fetchone()
+    if started is None and recorded is None:
+        raise RepositoryError("無法核對回覆投遞嘗試紀錄")
     delivery_status = None
-    attempt_occurred_at = None
-    if recorded is not None:
-        attempt_occurred_at = recorded[0]
-        if isinstance(recorded[1], dict):
-            delivery_status = recorded[1].get("status")
-    else:
-        started = conn.execute(
-            """SELECT occurred_at
-               FROM outbox_event
-               WHERE tenant_id=%s AND aggregate_type='CustomerReplyDispatch'
-                 AND aggregate_id=%s AND event_type='Conversation.DeliveryAttemptStarted'
-                 AND causation_id=%s""",
-            (store, source_ref, reply_event_id),
-        ).fetchone()
-        if started is None:
-            raise RepositoryError("無法核對回覆投遞嘗試紀錄")
-        attempt_occurred_at = started[0]
+    if recorded is not None and isinstance(recorded[1], dict):
+        delivery_status = recorded[1].get("status")
+    attempt_occurred_at = started[0] if started is not None else recorded[0]
     _check_not_before(observed_at, attempt_occurred_at, "回覆投遞嘗試時間")
     extra: dict[str, Any] = {
         "reply_event_id": reply_event_id,
@@ -635,14 +656,10 @@ def _verify_async_media_usage(
     _check_not_before(observed_at, created_at, "非同步媒體接收時間")
     channel = "ASYNC_MEDIA"
     if claimed_session is not None:
-        row = conn.execute(
-            """SELECT channel FROM channel_session
-               WHERE tenant_id=%s AND thread_id=%s AND id=%s""",
-            (store, thread, claimed_session),
-        ).fetchone()
-        if row is None:
-            raise RepositoryError("非同步媒體所屬 session 不符")
-        channel = row[0]
+        channel = _verify_session_for_case(
+            conn, store, thread=thread, session_id=claimed_session,
+            case_id=media_case, error_message="非同步媒體所屬 session 與案件不符",
+        )
     return (
         media_id,
         media_case,
@@ -760,16 +777,14 @@ def _verify_human_handoff_usage(
     ).fetchone()
     if lease_ev is not None:
         _check_not_before(observed_at, lease_ev[0], "人工接手租約事件時間")
+        if claimed_case is None:
+            raise ValueError("Thread 耗用必須歸屬可核對的 case_id")
         channel = "THREAD"
         if claimed_session is not None:
-            row = conn.execute(
-                """SELECT channel FROM channel_session
-                   WHERE tenant_id=%s AND thread_id=%s AND id=%s""",
-                (store, thread, claimed_session),
-            ).fetchone()
-            if row is None:
-                raise RepositoryError("人工接手所屬 session 不符")
-            channel = row[0]
+            channel = _verify_session_for_case(
+                conn, store, thread=thread, session_id=claimed_session,
+                case_id=claimed_case, error_message="人工接手所屬 session 與案件不符",
+            )
         return (
             source_ref,
             claimed_case,
@@ -823,14 +838,10 @@ def _verify_human_handoff_usage(
         _check_not_before(observed_at, occurred_at, "人工接管事件時間")
         channel = "THREAD"
         if claimed_session is not None:
-            row = conn.execute(
-                """SELECT channel FROM channel_session
-                   WHERE tenant_id=%s AND thread_id=%s AND id=%s""",
-                (store, thread, claimed_session),
-            ).fetchone()
-            if row is None:
-                raise RepositoryError("人工接管所屬 session 不符")
-            channel = row[0]
+            channel = _verify_session_for_case(
+                conn, store, thread=thread, session_id=claimed_session,
+                case_id=t_case, error_message="人工接管所屬 session 與案件不符",
+            )
         return (
             source_ref,
             t_case,
@@ -1013,6 +1024,11 @@ def record_thread_usage_cost(
         (store, thread, resolved_case),
     ).fetchone():
         raise RepositoryError("案件不屬於此對話主線")
+    if resolved_session is not None:
+        _verify_session_for_case(
+            conn, store, thread=thread, session_id=resolved_session,
+            case_id=resolved_case, error_message="session 與案件關聯不符",
+        )
 
     if verified_order is not None:
         order_row = conn.execute(

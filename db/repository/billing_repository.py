@@ -492,6 +492,9 @@ def cost_summary_by_outcome(
                      AND NOT EXISTS (
                          SELECT 1 FROM thread_case tc
                          JOIN conversation_event ce ON ce.tenant_id=tc.tenant_id AND ce.thread_id=tc.thread_id
+                         JOIN case_conversation cc
+                           ON (cc.tenant_id, cc.case_id, cc.conversation_id)
+                            = (tc.tenant_id, tc.case_id, ce.conversation_id)
                          WHERE tc.tenant_id=p.tenant_id AND tc.case_id=p.case_id
                            AND ce.event_type='HUMAN_RESPONSE'
                            AND (ce.case_id IS NULL OR ce.case_id=p.case_id)

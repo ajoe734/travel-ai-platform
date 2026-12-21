@@ -50,6 +50,7 @@ class _FakeThreadDB:
         self.tenant_id = tenant_id
         self.isolation = isolation
         self.thread_cases: set[tuple[str, str, str]] = set()
+        self.case_conversations: set[tuple[str, str, str]] = set()
         self.channel_sessions: dict[tuple[str, str], dict[str, Any]] = {}
         self.conversation_events: dict[tuple[str, str], dict[str, Any]] = {}
         self.outbox_events: dict[tuple[str, str], dict[str, Any]] = {}
@@ -98,14 +99,18 @@ class _FakeThreadDB:
             return _Cursor([(ev["occurred_at"], ev["payload"])])
         if "aggregate_type='CustomerReplyDispatch'" in q:
             tenant, attempt_id, reply_id = params
-            for ev in self.outbox_events.values():
+            matches = [
+                ev for ev in self.outbox_events.values()
                 if (ev["tenant_id"] == _norm(tenant)
-                        and ev["aggregate_type"] == "CustomerReplyDispatch"
-                        and ev["aggregate_id"] == _norm(attempt_id)
-                        and ev["event_type"] == "Conversation.DeliveryAttemptStarted"
-                        and ev.get("causation_id") == _norm(reply_id)):
-                    return _Cursor([(ev["occurred_at"],)])
-            return _Cursor([])
+                    and ev["aggregate_type"] == "CustomerReplyDispatch"
+                    and ev["aggregate_id"] == _norm(attempt_id)
+                    and ev["event_type"] == "Conversation.DeliveryAttemptStarted"
+                    and ev.get("causation_id") == _norm(reply_id))
+            ]
+            if not matches:
+                return _Cursor([])
+            matches.sort(key=lambda ev: (ev["occurred_at"], ev["id"]))
+            return _Cursor([(matches[0]["occurred_at"],)])
         if "FROM channel_session s JOIN voice_session v" in q:
             tenant, thread, sid = params
             sess = self.channel_sessions.get((_norm(tenant), _norm(sid)))
@@ -127,6 +132,17 @@ class _FakeThreadDB:
             if not m or (_norm(tenant), _norm(thread), m["case_id"]) not in self.thread_cases:
                 return _Cursor([])
             return _Cursor([(m["id"], m["case_id"], m["media_kind"], m["status"], m["created_at"])])
+        if "FROM channel_session cs JOIN case_conversation cc" in q:
+            case_id, tenant, thread, sid, case_id_check = params
+            assert _norm(case_id) == _norm(case_id_check)
+            sess = self.channel_sessions.get((_norm(tenant), _norm(sid)))
+            if not sess or sess["thread_id"] != _norm(thread):
+                return _Cursor([])
+            if (_norm(tenant), _norm(case_id), sess["conversation_id"]) not in self.case_conversations:
+                return _Cursor([])
+            if sess.get("case_id") is not None and sess.get("case_id") != _norm(case_id):
+                return _Cursor([])
+            return _Cursor([(sess["channel"],)])
         if "SELECT channel FROM channel_session" in q:
             tenant, thread, sid = params
             sess = self.channel_sessions.get((_norm(tenant), _norm(sid)))
@@ -274,8 +290,10 @@ def _seed_thread(db: _FakeThreadDB):
     line_conv, line_sess = _uid(), _uid()
     voice_conv, voice_sess = _uid(), _uid()
     db.thread_cases.add((t, thread, case))
-    db.channel_sessions[(t, line_sess)] = {"id": line_sess, "thread_id": thread, "conversation_id": line_conv, "channel": "LINE"}
-    db.channel_sessions[(t, voice_sess)] = {"id": voice_sess, "thread_id": thread, "conversation_id": voice_conv, "channel": "VOICE"}
+    db.case_conversations.add((t, case, line_conv))
+    db.case_conversations.add((t, case, voice_conv))
+    db.channel_sessions[(t, line_sess)] = {"id": line_sess, "thread_id": thread, "conversation_id": line_conv, "channel": "LINE", "case_id": None}
+    db.channel_sessions[(t, voice_sess)] = {"id": voice_sess, "thread_id": thread, "conversation_id": voice_conv, "channel": "VOICE", "case_id": case}
     db.voice_sessions[(t, voice_sess)] = {"id": voice_sess, "case_id": case, "created_at": T0}
     return thread, case, line_conv, line_sess, voice_conv, voice_sess
 
@@ -518,3 +536,204 @@ def test_incomplete_usage_finalizes_without_zero_fill_and_rejects_bad_attributio
             usage_id=_uid(), cost_kind="QUERY", quantity=1, unit="query", observed_at=T1,
         )
     assert len(repo.rows) == before
+
+
+def test_reply_delivery_keeps_stable_start_time_across_receipt_replay_and_finalization(monkeypatch):
+    tenant = _uid()
+    db = _FakeThreadDB(tenant)
+    repo = _FakeCostRepo()
+    monkeypatch.setattr(billing_results, "repo", repo)
+
+    thread, case, line_conv, line_sess, voice_conv, voice_sess = _seed_thread(db)
+    ai_ev = _uid()
+    db.conversation_events[(tenant, ai_ev)] = {
+        "id": ai_ev, "thread_id": thread, "session_id": line_sess, "conversation_id": line_conv,
+        "case_id": case, "work_id": None, "event_type": "AI_RESPONSE",
+        "occurred_at": T0.isoformat(), "evidence_links": [],
+    }
+    attempt_id = _uid()
+    started_id = _uid()
+    db.outbox_events[(tenant, started_id)] = {
+        "id": started_id, "tenant_id": tenant, "aggregate_type": "CustomerReplyDispatch",
+        "aggregate_id": attempt_id, "event_type": "Conversation.DeliveryAttemptStarted",
+        "causation_id": ai_ev, "occurred_at": T0, "payload": {},
+    }
+    usage_id = _uid()
+
+    # Before start rejected with zero rows
+    with pytest.raises(RepositoryError, match="耗用觀測時間早於回覆投遞嘗試時間"):
+        billing_results.record_thread_usage_cost(
+            db, thread_id=thread, source_kind="REPLY_DELIVERY", source_ref_id=attempt_id,
+            reply_event_id=ai_ev, usage_id=usage_id, cost_kind="MESSAGE",
+            quantity=1, unit="message", observed_at=T_EARLY,
+        )
+    assert len(repo.rows) == 0
+
+    # Record INCOMPLETE at T0 before receipt arrives
+    inc = billing_results.record_thread_usage_cost(
+        db, thread_id=thread, source_kind="REPLY_DELIVERY", source_ref_id=attempt_id,
+        reply_event_id=ai_ev, usage_id=usage_id, cost_kind="MESSAGE",
+        quantity=1, unit="message", observed_at=T0,
+    )
+    assert inc["cost_status"] == "INCOMPLETE" and len(repo.rows) == 1
+
+    # Receipt arrives later at T1 (services/conversations/delivery.py writes two events at different times)
+    db.outbox_events[(tenant, attempt_id)] = {
+        "id": attempt_id, "tenant_id": tenant, "aggregate_type": "CustomerReplyDelivery",
+        "aggregate_id": ai_ev, "event_type": "Conversation.DeliveryAttemptRecorded",
+        "causation_id": ai_ev, "occurred_at": T1, "payload": {"status": "DELIVERED"},
+    }
+
+    # Exact same replay at T0 must succeed and return the same row
+    replayed = billing_results.record_thread_usage_cost(
+        db, thread_id=thread, source_kind="REPLY_DELIVERY", source_ref_id=attempt_id,
+        reply_event_id=ai_ev, usage_id=usage_id, cost_kind="MESSAGE",
+        quantity=1, unit="message", observed_at=T0,
+    )
+    assert replayed["id"] == inc["id"] and len(repo.rows) == 1
+
+    # Before start is still rejected after receipt arrives
+    with pytest.raises(RepositoryError, match="耗用觀測時間早於回覆投遞嘗試時間"):
+        billing_results.record_thread_usage_cost(
+            db, thread_id=thread, source_kind="REPLY_DELIVERY", source_ref_id=attempt_id,
+            reply_event_id=ai_ev, usage_id=_uid(), cost_kind="MESSAGE",
+            quantity=1, unit="message", observed_at=T_EARLY,
+        )
+    assert len(repo.rows) == 1
+
+    # Finalize with actual cost at T2 preserves supersedes chain and delivery_status
+    fin = billing_results.record_thread_usage_cost(
+        db, thread_id=thread, source_kind="REPLY_DELIVERY", source_ref_id=attempt_id,
+        reply_event_id=ai_ev, usage_id=usage_id, cost_kind="MESSAGE",
+        quantity=1, unit="message", observed_at=T2,
+        amount_minor_units=2, currency="TWD", currency_scale_ref="twd-v1",
+        provider_usage_ref="line-attempt-fin",
+    )
+    assert fin["cost_status"] == "ACTUAL"
+    assert fin["supersedes_cost_id"] == inc["id"]
+    assert fin["evidence"]["delivery_status"] == "DELIVERED"
+    assert len(repo.rows) == 2
+
+    fin_replay = billing_results.record_thread_usage_cost(
+        db, thread_id=thread, source_kind="REPLY_DELIVERY", source_ref_id=attempt_id,
+        reply_event_id=ai_ev, usage_id=usage_id, cost_kind="MESSAGE",
+        quantity=1, unit="message", observed_at=T2,
+        amount_minor_units=2, currency="TWD", currency_scale_ref="twd-v1",
+        provider_usage_ref="line-attempt-fin",
+    )
+    assert fin_replay["id"] == fin["id"] and len(repo.rows) == 2
+
+
+def test_session_case_attribution_blocks_cross_case_bleed_and_allows_shared_rooms(monkeypatch):
+    tenant = _uid()
+    db = _FakeThreadDB(tenant)
+    repo = _FakeCostRepo()
+    monkeypatch.setattr(billing_results, "repo", repo)
+
+    thread, case_a, conv_line_a, sess_line_a, conv_voice_a, sess_voice_a = _seed_thread(db)
+    case_b = _uid()
+    conv_web_b, sess_web_b = _uid(), _uid()
+    conv_shared, sess_shared_email, sess_pinned_shared = _uid(), _uid(), _uid()
+    db.thread_cases.add((tenant, thread, case_b))
+    db.case_conversations.update({
+        (tenant, case_b, conv_web_b),
+        (tenant, case_a, conv_shared),
+        (tenant, case_b, conv_shared),
+    })
+    db.channel_sessions[(tenant, sess_web_b)] = {
+        "id": sess_web_b, "thread_id": thread, "conversation_id": conv_web_b, "channel": "WEB", "case_id": None,
+    }
+    db.channel_sessions[(tenant, sess_shared_email)] = {
+        "id": sess_shared_email, "thread_id": thread, "conversation_id": conv_shared, "channel": "EMAIL", "case_id": None,
+    }
+    db.channel_sessions[(tenant, sess_pinned_shared)] = {
+        "id": sess_pinned_shared, "thread_id": thread, "conversation_id": conv_shared, "channel": "EMAIL", "case_id": case_a,
+    }
+
+    async_b = _uid()
+    db.async_media[(tenant, async_b)] = {
+        "id": async_b, "case_id": case_b, "media_kind": "AUDIO_MESSAGE", "status": "READY", "created_at": T0,
+    }
+    async_a = _uid()
+    db.async_media[(tenant, async_a)] = {
+        "id": async_a, "case_id": case_a, "media_kind": "AUDIO_MESSAGE", "status": "READY", "created_at": T0,
+    }
+    lease_ev = _uid()
+    db.outbox_events[(tenant, lease_ev)] = {
+        "id": lease_ev, "tenant_id": tenant, "aggregate_type": "Thread",
+        "aggregate_id": thread, "event_type": "Thread.LeaseEvent",
+        "occurred_at": T0, "payload": {"state": "HUMAN_ACTIVE", "owner_epoch": 2},
+    }
+    takeover_b = _uid()
+    db.outbox_events[(tenant, takeover_b)] = {
+        "id": takeover_b, "tenant_id": tenant, "aggregate_type": "Case",
+        "aggregate_id": case_b, "event_type": "Conversation.TAKEOVER",
+        "occurred_at": T0, "payload": {},
+    }
+    ev_line_a_null_case = _uid()
+    db.conversation_events[(tenant, ev_line_a_null_case)] = {
+        "id": ev_line_a_null_case, "thread_id": thread, "session_id": sess_line_a,
+        "conversation_id": conv_line_a, "case_id": None, "work_id": None,
+        "event_type": "AI_RESPONSE", "occurred_at": T0.isoformat(), "evidence_links": [],
+    }
+
+    # All cross-case session mismatches must fail closed with zero writes
+    for bad_sess in (sess_voice_a, sess_line_a, sess_pinned_shared):
+        with pytest.raises(RepositoryError):
+            billing_results.record_thread_usage_cost(
+                db, thread_id=thread, source_kind="ASYNC_MEDIA", source_ref_id=async_b,
+                case_id=case_b, session_id=bad_sess, usage_id=_uid(), cost_kind="VOICE",
+                quantity=1, unit="audio_file", observed_at=T1,
+            )
+        with pytest.raises(RepositoryError):
+            billing_results.record_thread_usage_cost(
+                db, thread_id=thread, source_kind="HUMAN_HANDOFF", source_ref_id=lease_ev,
+                case_id=case_b, session_id=bad_sess, usage_id=_uid(), cost_kind="HUMAN",
+                quantity=1, unit="minutes", observed_at=T1,
+            )
+        with pytest.raises(RepositoryError):
+            billing_results.record_thread_usage_cost(
+                db, thread_id=thread, source_kind="HUMAN_HANDOFF", source_ref_id=takeover_b,
+                case_id=case_b, session_id=bad_sess, usage_id=_uid(), cost_kind="HUMAN",
+                quantity=1, unit="minutes", observed_at=T1,
+            )
+    with pytest.raises(RepositoryError):
+        billing_results.record_thread_usage_cost(
+            db, thread_id=thread, source_kind="CONVERSATION_EVENT", source_ref_id=ev_line_a_null_case,
+            case_id=case_b, usage_id=_uid(), cost_kind="MODEL",
+            quantity=100, unit="tokens", observed_at=T1,
+        )
+    assert len(repo.rows) == 0
+
+    # Valid own-room, shared-room, and pinned-own-case attributions succeed
+    r_web = billing_results.record_thread_usage_cost(
+        db, thread_id=thread, source_kind="ASYNC_MEDIA", source_ref_id=async_b,
+        case_id=case_b, session_id=sess_web_b, usage_id=_uid(), cost_kind="VOICE",
+        quantity=1, unit="audio_file", observed_at=T1,
+    )
+    r_shared = billing_results.record_thread_usage_cost(
+        db, thread_id=thread, source_kind="ASYNC_MEDIA", source_ref_id=async_b,
+        case_id=case_b, session_id=sess_shared_email, usage_id=_uid(), cost_kind="VOICE",
+        quantity=1, unit="audio_file", observed_at=T1,
+    )
+    r_pinned = billing_results.record_thread_usage_cost(
+        db, thread_id=thread, source_kind="ASYNC_MEDIA", source_ref_id=async_a,
+        case_id=case_a, session_id=sess_pinned_shared, usage_id=_uid(), cost_kind="VOICE",
+        quantity=1, unit="audio_file", observed_at=T1,
+    )
+    r_lease = billing_results.record_thread_usage_cost(
+        db, thread_id=thread, source_kind="HUMAN_HANDOFF", source_ref_id=lease_ev,
+        case_id=case_b, session_id=sess_shared_email, usage_id=_uid(), cost_kind="HUMAN",
+        quantity=2, unit="minutes", observed_at=T1,
+    )
+    r_takeover = billing_results.record_thread_usage_cost(
+        db, thread_id=thread, source_kind="HUMAN_HANDOFF", source_ref_id=takeover_b,
+        case_id=case_b, session_id=sess_web_b, usage_id=_uid(), cost_kind="HUMAN",
+        quantity=2, unit="minutes", observed_at=T1,
+    )
+    assert r_web["evidence"]["channel"] == "WEB" and r_web["case_id"] == case_b
+    assert r_shared["evidence"]["channel"] == "EMAIL" and r_shared["case_id"] == case_b
+    assert r_pinned["evidence"]["channel"] == "EMAIL" and r_pinned["case_id"] == case_a
+    assert r_lease["evidence"]["channel"] == "EMAIL" and r_lease["case_id"] == case_b
+    assert r_takeover["evidence"]["channel"] == "WEB" and r_takeover["case_id"] == case_b
+    assert len(repo.rows) == 5
