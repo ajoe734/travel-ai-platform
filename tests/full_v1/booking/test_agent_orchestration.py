@@ -118,7 +118,8 @@ def test_line_voice_and_timeout(run):
     assert all(result["binding"][k] == original[k] for k in ("thread", "case", "work"))
     assert (connector.create_booking.call_count, connector.lookup_booking.call_count) == (1, 0)
     assert state["context"]["latest_events"] == [ref(41)["id"], ref(43)["id"]]
-    assert writes[0]["result"] == result
+    assert writes[0]["result"]["status"] == "ACCEPTED"
+    assert writes[1]["result"] == result
     switch(False)
     assert turn({"tool": "booking.propose"}) == result
     assert (connector.create_booking.call_count, connector.lookup_booking.call_count) == (1, 0)
@@ -158,7 +159,7 @@ def test_replay_never_resends_or_probes_known_result(run, pending):
     for name in ("booking.propose", "receipt.lookup"):
         assert turn({"tool": name}) == result
         assert (connector.create_booking.call_count, connector.lookup_booking.call_count) == (1, 0)
-    assert len(writes) == 1 and execution.record_attempt.call_count == 1
+    assert len(writes) == 2 and execution.record_attempt.call_count == 1
 
 
 @pytest.mark.parametrize("field", ["tenant_id", "subject", "identity_grant", "owner_epoch", "confirmed",
@@ -222,7 +223,7 @@ def test_outstanding_receipt_blocks_changed_proposal_and_revoked_read(run):
     assert turn({"tool": "booking.propose"}) == result
     with pytest.raises(PermissionError):
         turn({"tool": "receipt.lookup"}, lambda: state["scope"]["link"].update(revoked_at=SENT_AT))
-    assert len(writes) == 1 and execution.record_attempt.call_count == 1
+    assert len(writes) == 2 and execution.record_attempt.call_count == 1
     assert (connector.create_booking.call_count, connector.lookup_booking.call_count) == (1, 0)
 
 

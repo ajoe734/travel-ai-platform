@@ -117,6 +117,9 @@ class _Booking(fulfillment.FulfillmentService):
 class _Dispatch(_Booking):
     execute = fulfillment.FulfillmentService.dispatch_booking
 
+    def _record_booking_acceptance(self, conn, task, attempt_id):
+        self.record(conn, task, task["id"], "ACCEPTED", {"id": attempt_id})
+
     def _assert_dispatch_approval(self, conn, *, tenant_id, task, now):
         verify = super()._assert_dispatch_approval
 
@@ -201,7 +204,7 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, aftercare=None
         old = _receipt(view, context)
         if old.operation["operation"] != expected:
             raise ValueError("receipt purpose")
-        recoverable = {"UNKNOWN"} if expected == "book" else {"UNKNOWN", "ACCEPTED"}
+        recoverable = {"UNKNOWN", "ACCEPTED"}
         if old.result["status"] not in recoverable or tool != "receipt.lookup":
             return old.result
         proposal, operation = old.accepted, old.operation
@@ -209,7 +212,8 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, aftercare=None
         def guard(conn, task, verify):
             _match(task, proposal, operation)
             current, rebuilt, _ = _snapshot(conn, read)
-            if task["status"] != "UNKNOWN" or current.binding != b or _receipt(current, rebuilt) != old:
+            required = "EXECUTING" if old.result["status"] == "ACCEPTED" else "UNKNOWN"
+            if task["status"] != required or current.binding != b or _receipt(current, rebuilt) != old:
                 raise ValueError("stale receipt")
             return verify()
         service_type = _Reconcile

@@ -577,6 +577,7 @@ class FulfillmentService:
                     attempt_no=execution_repository.next_attempt_no(worker_conn, tenant_id=tenant_id, task_id=task_id),
                     attempt_kind="DISPATCH", fence_token=fence, request_hash=task["request_hash"], started_at=now,
                 )
+                self._record_booking_acceptance(worker_conn, task, attempt_id)
                 snapshot = task["request_snapshot"]
 
         # 撤回必須先提交，呼叫端收到錯誤後重啟也不能沿用舊授權。
@@ -604,6 +605,9 @@ class FulfillmentService:
             outcome = self._apply_dispatch_result(worker_conn, tenant_id=tenant_id, work_id=task["work_id"], task=task, attempt_id=attempt_id, result=result, now=now, fence_token=fence)
             execution_repository.release_lease(worker_conn, tenant_id=tenant_id, task_id=task_id, fence_token=fence)
             return outcome
+
+    def _record_booking_acceptance(self, conn, task, attempt_id):
+        """渠道子類在 TX1 保存提案。非渠道任務沒有 Thread。"""
 
     # -- 4. Reconcile a WAITING/UNKNOWN task via a read-only lookup -----------
 
