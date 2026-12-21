@@ -20,6 +20,38 @@ def write(path, obj):
     path.write_text(json.dumps(obj), encoding="utf-8")
 
 
+def continuation_events(links, refs, simulated):
+    def token():
+        return str(uuid4())
+
+    refs.update({name: token() for name in voice.UCV_REFS})
+    common = dict(links, schema_version="1.1", subject_id=token(), resource_id=token(),
+                  purpose="BOOK", demand_revision=3, visibility="traveler_visible", retention="RETAINED")
+
+    def source(channel, role, sequence, **fields):
+        event = dict(common, channel=channel, channel_session_id=token(), event_id=token(),
+                     owner_epoch=1, conversation_id=token(), channel_identity_id=token(),
+                     identity_grant=token(), link_revision=2, sequence=sequence, event_type=role, **fields)
+        proof = token()
+        event["identity_link"] = dict(
+            {k: event[k] for k in voice.LINK_BINDING}, revision=2, status="VERIFIED", revoked_at=None,
+            link_id=token(), challenge_id=token(), method="OTP", evidence_ref=proof, proof_id=proof,
+            issued_at="2026-12-20T08:00:00Z", verified_at="2026-12-20T08:01:00Z",
+            challenge_expiry="2026-12-20T08:05:00Z", expires_at="2026-12-20T09:00:00Z")
+        return event
+
+    line = source("line", "INBOUND_MESSAGE", 2, confirmed=True, demand_ref=token())
+    call = source("phone", "TRANSCRIPT", 5, media_source="fixture" if simulated else "pstn",
+                  voice_status="ACTIVE", session_status="ACTIVE", provider_receipt_ref=refs["provider_receipt"])
+    reply = dict({k: call[k] for k in (*voice.EVENT_FIELDS, *voice.CONTINUATION_SCOPE, "media_source")},
+                 read_at="2026-12-20T08:15:00Z", owner_state="AI_ACTIVE", thread_revision=5,
+                 causation_id=call["event_id"], latest_events=[line["event_id"], call["event_id"]],
+                 used_demand_ref=line["demand_ref"], asked_again=False, api_log_ref=refs["api_log"],
+                 negative_result_ref=refs["negative_result"])
+    reply.update(event_type="AI_RESPONSE", event_id=token(), sequence=6)
+    return [line, call, reply]
+
+
 def reschedule_events(links, refs, simulated):
     def token():
         return str(uuid4())
@@ -156,6 +188,8 @@ def bundle(directory, simulated=False):
                 dict(**links, channel="phone", channel_session_id="voice", event_id="e2",
                      owner_epoch=2, media_source="fixture" if simulated else "pstn"),
             ]
+        if key == "UCV-AT-001":
+            data["events"] = continuation_events(links, refs, simulated)
         if key == "UCV-AT-002":
             line, phone = data["events"]
             phone.update(event_id="quoted", owner_epoch=1)
