@@ -75,5 +75,7 @@ def test_incomplete_non_order_cost_stays_missing_and_blocks_complete_profit_clai
     assert profit["numerator"]["known_cost"] is None
     assert profit["numerator"]["value"] is None
     assert profit["coverage"]["complete"] is False
-    assert profit["coverage"]["missing_costs"] == {"non_order_currency_unknown": 1}
+    assert profit["coverage"]["missing_costs"] == {
+        "non_order_currency_unknown": 1, "unspecified": 1,
+    }
     assert profit["coverage"]["unpriced_non_order_cost_source_ids"] == ["missing-1"]

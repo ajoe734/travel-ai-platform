@@ -1,0 +1,39 @@
+# 未成交與人工補救成本的改善指標
+
+本文件屬 `FV1-IMPROVEMENT-COST-DEV`，接回母卡
+`FV1-IMPROVEMENT-COST` 的渠道耗用映射、授權形成 Work 與完整重播；不代表外部
+供應商、渠道或正式費率已驗證。
+
+## 口徑
+
+`operational_cost_record` 可合法沒有 `order_id`：未成交、失敗、取消與人工補救皆可能
+如此。`read_improvement_order_rows` 在同一租戶、`as_of` 截止點取得該正式列，
+`build_store_sources` 把它轉為同一 `platform:billing` order source 內的 `NonOrderCost`。
+它不是合成的零金額訂單：
+
+- `calculate_periods` 與 `calculate_observations` 將 ACTUAL 金額依
+  `(currency, currency_scale_ref)` 加入 `known_cost_contribution` 的已知成本；Revenue
+  與訂單分母仍只來自正式 `Order`。
+- `ESTIMATED` 只出現在 `estimated_cost`，`INCOMPLETE` 仍是缺件，絕不補零。無幣別的
+  INCOMPLETE 不猜測幣別；所有可列幣別貢獻皆標
+  `non_order_currency_unknown`、`partial=true`，不宣稱完整淨利。
+- coverage 保存 `non_order_cost_source_ids`、補正的
+  `non_order_cost_corrections` 與無幣別缺件來源。成本的 `id`、`case_id`、outcome、人工
+  補救旗標及 `supersedes_cost_id` 不被拋棄。
+- `ACTUAL.supersedes_cost_id` 的排除仍由 repository 的截止時間 SQL 決定；截止前只見原
+  INCOMPLETE，截止後才以 final ACTUAL 取代。沒有正式 supersedes 關係的同類耗用不去重。
+
+這保留 `cost_summary_by_outcome` 的相同更正語意，且不另設平行成本報表或重收業務費。
+人工補救是否排除全自動成功，仍由 `read_improvement_work_rows` 的 HUMAN／
+`manual_remediation` 訊號處理，沒有被成本彙總改寫。
+
+## 驗收與證據
+
+| 驗收情境 | 正式路徑與修正位置 | 基線 → 修正版 | 命令與結果 | 未驗項 |
+| --- | --- | --- | --- | --- |
+| 僅有未成交人工成本時不遺失 | `insight_repository.read_improvement_order_rows` → `sources._build_order_rows` → `calculate_observations` | 基線僅以 `cost.get("order_id") is not None` 填入 `costs_by_order`，故 `order_id=NULL` 永遠無輸出列；修正版保留 `NonOrderCost` | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python -m pytest tests/full_v1/improvement/test_non_order_costs.py tests/full_v1/improvement/test_improvement_workflow.py -q`：12 passed，exit 0 | 本機沒有 PostgreSQL URL；DB 由 hosted CI 複驗 |
+| 成交分母、未成交補救與更正 | 同上；`NonOrderCost` 的 source id／supersedes coverage | 一筆成交 TWD 100 加未成交 HUMAN 50 與補正 7：訂單分母維持 1、known cost 57、補正關係可追溯 | 同上第一例 | 未驗真實渠道耗用映射 |
+| 缺價不填零或宣稱完整 | `NonOrderCost(cost_status=INCOMPLETE)` → `_measures`／`_group_metrics` | 無幣別缺價不配置至任一貨幣；已知 TWD contribution 保留缺件、`partial=true` | 同上第二例 | 未驗正式供應商帳單 |
+| 同租戶、截止時間與 `cost_summary_by_outcome` | `tests/db/full_v1_improvement/test_non_order_costs.py` 走正式 schema、repository 與 StoreSession | 同租戶 final 取代原 INCOMPLETE；另一租戶不可讀 | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python -m pytest tests/db/full_v1_improvement/test_non_order_costs.py -q -rs`：待執行／本機若無 DB 將明列 skipped | PostgreSQL 及 hosted CI pending |
+
+所有案例只使用合成 UUID、金額與來源資料；未啟動產品 server、未連接支付、渠道或真實供應商。
