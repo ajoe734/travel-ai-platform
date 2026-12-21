@@ -56,7 +56,33 @@ thread/session ingress 或新渠道的實作範本。預設值仍為 app-role �
   並以既有 thread advisory transaction lock 比對目前 reply lease 的 owner/epoch。失敗時 provider callback 不執行；
   delivery receipt 只描述通知效果，不能重做原交易。
 
-## 驗收與目前證據
+## 投遞重播與中斷復原
+
+外呼前以 tenant 和 attempt UUID 取得交易鎖，確認沒有舊收據或進行中的投遞，
+再查 grant 與 lease。提交 `CustomerReplyDispatch` 的
+`Conversation.DeliveryAttemptStarted` 後才外呼。此事件以 attempt 為 aggregate，
+不代表供應商已接受。若只有 Started，包含程序中斷或外呼逾時，重入只回
+`UNKNOWN` 或查核供應商，時間取自啟動紀錄。即使中斷發生在外呼前也不得盲送。
+正式收據仍以 attempt 為事件 ID、reply 為 aggregate。寫入收據和查核結果時按
+reply 序列化，查核後重播讀取既有結果。只有 Recorded 的舊資料仍可重播。
+回復時應先停止投遞並核對尚無結果的 Started，舊版無法辨識這些進行中的嘗試。
+
+## PR #319 退修證據
+
+原候選 `277b31b96e59021c1d60075b8b4a1b126553c7a2` 的
+[PR DB](https://github.com/ajoe734/travel-ai-platform/actions/runs/50774737852/job/156685897749)
+與 [push DB](https://github.com/ajoe734/travel-ai-platform/actions/runs/50774730338/job/156685874483)
+第 5 步各失敗 4 項，分別通過 1123、1121 項。首錯為
+`test_delivery_rechecks_app_role_grant_and_lease_and_replays_attempt` 在
+`delivery.py:106` 拋出 `delivery attempt replay conflict`，也阻斷 UNKNOWN 查核及 READ 拒絕測試。
+另有錯誤 subject 未遭拒絕。以下保留前輪紀錄，最新候選完整 SHA 與 hosted 結果以 PR #319 同版證據為準。
+
+| 驗收項 | 依據與修正 | 重現與回歸 | 命令與結果 | 限制 |
+|---|---|---|---|---|
+| delivery_receipt | migration 0005 的 aggregate_id 為 uuid，`_recorded_attempt` 轉為字串並保留 reply、attempt、retry key、correlation 和 hash 比對。`queue_customer_reply` 另核對輸入 subject 與租戶。 | 合併基線 99632c6 加 UUID 測例為 1 failed、5 passed，exit 1。7bffe08 加 durable 單測共 17 passed。9d58cba 補外呼前紀錄及獨立連線重播。 | `python -m pytest -q tests/full_v1/delivery/test_customer_reply_delivery.py tests/full_v1/conversations/test_durable.py` exit 0。PG 測例見 `test_customer_reply_delivery_pg.py`。 | 回呼為合成，真實渠道交 VOICE-E2E-TRAVEL-01。 |
+| verified_ingress、event_replay | 沿用 ADR 0007 的 verified receiver 與 canonical projection。 | 9d58cba 回歸驗簽、媒體、衝突、排序與 ACK。 | `python -m pytest -q tests/full_v1/{conversations,delivery}` 530 passed，exit 0。`python -m pytest -q tests/db/full_v1_delivery tests/db/full_v1_conversations` 200 skipped，exit 0。 | 本機缺 ENG02_ADMIN_DATABASE_URL，PG 以同版 hosted job 為準。 |
+
+## 前輪驗收紀錄
 
 本輪修復基線為被 reopen 的候選
 `6b35aaebfb8dce2760baf1f6c2ff1ef6a41dd56e`；delivery replay／media contract 修正 anchor 為
