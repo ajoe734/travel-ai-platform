@@ -14,6 +14,20 @@ line_query.quote_event_id 指向該電話 event_id，events 陣列可亂序。�
 QUOTE_FIELDS，沿用所在事件的租戶及案件。proposal_id、source_id、citation
 只存去識別代碼。proposal_revision 為正整數，expires_at 為含時區的 RFC3339，
 金額為最小單位十進位整數字串，幣別為三碼大寫，精度與來源版本均須保留。
+UCV-AT-007 在 events 各放一列 TRANSFER_FIELDS 所列的電話證據，順序不限。
+四列共用轉接 transfer_id、channel_session_id 與接通後的閘道 owner_epoch。
+transfer_result 為供應商及案件鎖內前後快照，provider_result_ref 對 refs.provider_receipt。
+VoiceTransferConnected 是 outbox v1 攤平欄位，aggregate_id 對本地 transfer_id，
+correlation_id 對通話。owner_revision 為判定前版本，case_owner_revision 為建話版本。
+HUMAN_RESPONSE 依 shared/validation.py 的 _project_thread，對客事件的 EMPLOYEE
+對應 Thread 租約 owner，與 Case 的 HUMAN_MERCHANT（可為 transfer:<id>）分開。
+OwnerLease 為 thread-scope.schema.json 1.1 的去識別快照，event_type 在此亦作收據分類。
+兩列的 connected_event_id、判定後 owner_revision、通話及轉接均為收據關聯欄位。
+reply_owner_epoch 取自 Thread 事件與租約各自的 owner_epoch，與閘道版本分開。
+租約列以 event_id 引用快照，owner_id、handoff_attempt_ref、accepted_evidence_ref、
+connected_evidence_ref 為同租戶引用，轉接與接通憑證分別映射至 transfer_id 和
+provider_result_ref。以真人活動當下 checked_at 核對 expires_at。HUMAN_ACTIVE
+表示當時 AI 無回覆權，實際通話、真人活動來源及禁言效果仍待母卡實測。
 canary_recovery 收據除決策引用外，另填 retirement_decision。KEEP_LEGACY
 保留舊入口，不附退役資料。REQUEST_REVIEW 僅申請人工覆核，須在清單列獨立填
 deployment_inventory（candidate_sha、tenant_id、environment、assessment_id、
@@ -144,6 +158,85 @@ def check_quotes(events):
     return issues
 
 
+TRANSFER_FIELDS = {
+    "transfer_result": {"status", "provider_result_ref", "owner_epoch_before",
+                        "owner_before_ref", "owner_after_ref", "case_owner_revision"},
+    "VoiceTransferConnected": {"schema_version", "aggregate_type", "aggregate_id", "sequence",
+                               "correlation_id", "session_id", "case_owner_revision",
+                               "owner_revision", "ownership"},
+    "HUMAN_RESPONSE": {"connected_event_id", "owner_revision", "actor_kind", "actor_id", "visibility",
+                       "reply_owner_epoch", "checked_at"},
+    "OwnerLease": {"connected_event_id", "owner_revision", "state", "owner_id", "reply_owner_epoch",
+                   "handoff_attempt_ref", "accepted_evidence_ref", "connected_evidence_ref", "expires_at"},
+}
+
+
+def check_transfer(events, refs):
+    issues = ["missing_" + role for role in TRANSFER_FIELDS if role not in events]
+    if issues:
+        return issues
+    result = events["transfer_result"]
+    connected = events["VoiceTransferConnected"]
+    human = events["HUMAN_RESPONSE"]
+    lease = events["OwnerLease"]
+    transfer = result.get("transfer_id")
+    session = result.get("channel_session_id")
+    if not shared.present(transfer):
+        issues.append("invalid_transfer_id")
+    for role, event in events.items():
+        for field in ("channel_session_id", "transfer_id", "owner_epoch"):
+            if event.get(field) != result.get(field):
+                issues.append(role + "." + field + "_mismatch")
+    before = result.get("owner_epoch_before")
+    if type(before) is not int or before < 1 or result.get("owner_epoch") != before + 1:
+        issues.append("invalid_transfer_epoch")
+    provider = result.get("provider_result_ref")
+    if (result.get("status") != "CONNECTED" or not shared.present(provider)
+            or not isinstance(refs, dict) or provider != refs.get("provider_receipt")):
+        issues.append("invalid_connected_receipt")
+    if (connected.get("schema_version") != "1" or connected.get("aggregate_type") != "VoiceTransfer"
+            or connected.get("aggregate_id") != transfer or type(connected.get("sequence")) is not int
+            or connected["sequence"] != 1 or connected.get("correlation_id") != session
+            or connected.get("session_id") != session):
+        issues.append("invalid_connected_event")
+    if (human.get("actor_kind") != "EMPLOYEE" or not shared.present(human.get("actor_id"))
+            or human["actor_id"] == f"transfer:{transfer}" or human.get("visibility") != "traveler_visible"):
+        issues.append("invalid_human_response")
+    # conversation_repository 寫入 HUMAN_RESPONSE 時比對 reply_lease 的人、版本、狀態與期限。
+    # services/conversations/ownership.check_ai_reply 僅允許 AI_ACTIVE。
+    epoch = lease.get("reply_owner_epoch")
+    checked = human.get("checked_at")
+    expires = lease.get("expires_at")
+    checked_at = expiry(checked) if isinstance(checked, str) else None
+    expires_at = expiry(expires) if isinstance(expires, str) else None
+    if (lease.get("state") != "HUMAN_ACTIVE" or lease.get("owner_id") != human.get("actor_id")
+            or type(epoch) is not int or epoch < 1 or type(human.get("reply_owner_epoch")) is not int
+            or epoch != human["reply_owner_epoch"] or not checked_at or not expires_at or checked_at >= expires_at
+            or lease.get("handoff_attempt_ref") != transfer or not shared.present(lease.get("accepted_evidence_ref"))
+            or lease.get("connected_evidence_ref") != provider):
+        issues.append("invalid_owner_lease")
+    for event in (human, lease):
+        if event.get("connected_event_id") != connected.get("event_id"):
+            issues.append(event["event_type"] + ".connected_event_id_mismatch")
+
+    initial = connected.get("case_owner_revision")
+    current = connected.get("owner_revision")
+    if (type(initial) is not int or initial < 0 or type(current) is not int or current < initial
+            or type(result.get("case_owner_revision")) is not int or result["case_owner_revision"] != initial):
+        return issues + ["invalid_case_owner_revision"]
+    transferred = current == initial
+    expected = "TRANSFERRED" if transferred else "SKIPPED_OWNER_CHANGED"
+    prior = result.get("owner_before_ref")
+    owner = f"transfer:{transfer}" if transferred else prior
+    if (connected.get("ownership") != expected or not shared.present(prior)
+            or result.get("owner_after_ref") != owner):
+        issues.append("invalid_transfer_ownership")
+    for event in (human, lease):
+        if type(event.get("owner_revision")) is not int or event["owner_revision"] != current + int(transferred):
+            issues.append(event["event_type"] + ".invalid_owner_revision")
+    return issues
+
+
 def check_events(key, receipt, simulated):
     issues = []
     for field in LINKS:
@@ -155,6 +248,7 @@ def check_events(key, receipt, simulated):
         if key == "UCV-AT-002":
             issues.extend(check_quotes({}))
         return issues
+    transfer_events = {}
     quote_events = {}
     channels = set()
     sessions = {}
@@ -184,6 +278,15 @@ def check_events(key, receipt, simulated):
                 if role in quote_events:
                     issues.append("duplicate_" + role)
                 quote_events[role] = event
+        if key == "UCV-AT-007":
+            role = event.get("event_type")
+            if channel != "phone" or not isinstance(role, str) or role not in TRANSFER_FIELDS:
+                issues.append(prefix + "invalid_transfer_event")
+            else:
+                allowed_fields.update({"event_type", "transfer_id", *TRANSFER_FIELDS[role]})
+                if role in transfer_events:
+                    issues.append("duplicate_" + role)
+                transfer_events[role] = event
         if event.keys() - allowed_fields:
             issues.append(prefix + "unexpected_field")
         channels.add(channel)
@@ -208,8 +311,8 @@ def check_events(key, receipt, simulated):
     elif key in ("UCV-AT-005", "UCV-AT-006", "UCV-AT-010"):
         if not channels.intersection(MEDIA) or not channels.difference(MEDIA):
             issues.append("missing_text_voice")
-    elif key == "UCV-AT-007" and "phone" not in channels:
-        issues.append("missing_phone")
+    elif key == "UCV-AT-007":
+        issues.extend(check_transfer(transfer_events, receipt.get("refs")))
     elif key in ("UCV-AT-008", "UCV-AT-009") and not channels.intersection(MEDIA):
         issues.append("missing_voice")
     elif key == "UCV-AT-011" and len(channels) < 2:
