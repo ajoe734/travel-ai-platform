@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Offline validator for Google design delivery receipts (FV1-INTERACTION-DESIGN-DEV-3).
+"""Offline validator for Google design delivery receipts (FV1-INTERACTION-DESIGN-DEV-3 / DEV-4).
 
 Validates a delivery receipt JSON manifest against the canonical design baseline in
 `docs/ux/google-design-specification.md` and `docs/ux/google-design-review.md`.
 
-Uses Python standard library only and performs no network requests. It verifies
-manifest completeness, provenance consistency, viewport/reflow declarations, local
-export file presence, external link registration rules, and per-requirement status
-integrity. It never proves external URL reachability, real-device usability, real
-Google design review, or V1-AT-047 / V1-AT-060 acceptance.
+Uses Python standard library only and performs no network requests. Input JSON is
+parsed strictly via `parse_receipt_json`, rejecting duplicate object keys at every
+nesting level (including escaped aliases) and non-standard numeric constants
+(`NaN`, `Infinity`, `-Infinity`). It verifies manifest completeness, provenance
+consistency, viewport/reflow declarations, local export file presence, external link
+registration rules, and per-requirement status integrity. It never proves external URL
+reachability, real-device usability, real Google design review, or V1-AT-047 / V1-AT-060
+acceptance.
 
 Exit codes:
   0  VALID_COMPLETE  Complete synthetic or real receipt passed structural checks
-  1  REJECTED        Validation errors, unreadable/invalid JSON, or baseline drift
+  1  REJECTED        Validation errors, unreadable/invalid/duplicate-key JSON, or baseline drift
   2  PENDING         Honest pending receipt with no deliverables yet
   3  PARTIAL         Valid partial delivery receipt with explicit gaps
 """
@@ -81,8 +84,107 @@ ACCEPTANCE_BOUNDARIES = {
 }
 
 
+REDACTED_KEY_PLACEHOLDER = "<redacted_key>"
+
+_KNOWN_VIEWPORT_KEYS = frozenset({"width", "height"})
+_KNOWN_CLAIM_ITEM_KEYS = frozenset({"status", "credited"})
+_KNOWN_REQUIREMENT_ITEM_KEYS = frozenset(
+    {
+        "id",
+        "source_commit",
+        "spec_version",
+        "sample_data_version",
+        "status",
+        "review_status",
+        "deliverable_ids",
+        "states_covered",
+        "gap",
+        "notes",
+    }
+)
+
+KNOWN_CONTRACT_OBJECT_KEYS: dict[tuple[str, ...], frozenset[str]] = {
+    (): frozenset(
+        {
+            "delivery_state",
+            "synthetic",
+            "source_commit",
+            "spec_version",
+            "tool",
+            "produced_date",
+            "sample_data_version",
+            "viewports",
+            "differences",
+            "changes_this_round",
+            "review",
+            "deliverables",
+            "requirements",
+            "v1_at_047_credited",
+            "v1_at_060_credited",
+            "external_acceptance_claims",
+        }
+    ),
+    ("tool",): frozenset({"name", "version", "version_available", "version_unavailable_reason"}),
+    ("viewports",): frozenset({"desktop", "narrow", "reflow_rules", "mobile_scaled_desktop_only"}),
+    ("viewports", "desktop"): _KNOWN_VIEWPORT_KEYS,
+    ("viewports", "narrow"): _KNOWN_VIEWPORT_KEYS,
+    ("differences", "*"): frozenset({"summary", "description"}),
+    ("review",): frozenset({"status", "reviewer", "reviewed_date", "actual_scope", "conclusion"}),
+    ("deliverables", "*"): frozenset(
+        {
+            "id",
+            "title",
+            "kind",
+            "path",
+            "url",
+            "access_conditions",
+            "reachability_verified",
+            "claims_accessible_offline",
+            "source_commit",
+            "spec_version",
+            "sample_data_version",
+            "produced_date",
+            "states",
+            "requirements",
+        }
+    ),
+    ("requirements",): frozenset({"ui", "journeys"}),
+    ("requirements", "ui", "*"): _KNOWN_REQUIREMENT_ITEM_KEYS,
+    ("requirements", "journeys", "*"): _KNOWN_REQUIREMENT_ITEM_KEYS,
+    ("external_acceptance_claims",): frozenset({"V1-AT-047", "V1-AT-060"}),
+    ("external_acceptance_claims", "V1-AT-047"): _KNOWN_CLAIM_ITEM_KEYS,
+    ("external_acceptance_claims", "V1-AT-060"): _KNOWN_CLAIM_ITEM_KEYS,
+}
+
+
 class BaselineError(ValueError):
     """Raised when the specification and review baseline cannot be parsed or drift."""
+
+
+class ReceiptJsonError(ValueError):
+    """Raised when receipt JSON input fails strict parsing or contains duplicate keys."""
+
+    def __init__(self, errors: list[dict[str, Any]]) -> None:
+        self.errors = errors
+        summary = "; ".join(err["message"] for err in errors) if errors else "Invalid receipt JSON"
+        super().__init__(summary)
+
+
+class _NonStandardJsonConstantError(ValueError):
+    """Internal signal for rejecting NaN / Infinity / -Infinity numeric constants."""
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+        super().__init__(f"Non-standard JSON constant: {token}")
+
+
+class _RawJsonObject:
+    """Preserves ordered raw key-value pairs from json.loads before uniqueness checks."""
+
+    __slots__ = ("pairs",)
+
+    def __init__(self, pairs: list[tuple[str, Any]]) -> None:
+        self.pairs = pairs
 
 
 @dataclass(frozen=True)
@@ -152,6 +254,175 @@ def _error(code: str, location: str, message: str, **details: Any) -> dict[str, 
     if details:
         entry["details"] = details
     return entry
+
+
+def _child_path_and_schema(
+    parent: str,
+    schema_path: tuple[str, ...] | None,
+    key: str,
+) -> tuple[str, tuple[str, ...] | None, bool]:
+    """Return display path, nested schema path, and whether key is a known contract field."""
+    is_known = schema_path is not None and key in KNOWN_CONTRACT_OBJECT_KEYS.get(schema_path, frozenset())
+    if is_known:
+        child_display = f"{parent}.{key}" if parent else key
+        return child_display, schema_path + (key,), True
+    child_display = (
+        f"{parent}[{REDACTED_KEY_PLACEHOLDER}]" if parent else f"$[{REDACTED_KEY_PLACEHOLDER}]"
+    )
+    return child_display, None, False
+
+
+def _index_path_and_schema(
+    parent: str,
+    schema_path: tuple[str, ...] | None,
+    idx: int,
+) -> tuple[str, tuple[str, ...] | None]:
+    """Return display path and nested schema path for a JSON array element."""
+    child_display = f"{parent}[{idx}]" if parent else f"$[{idx}]"
+    child_schema = (schema_path + ("*",)) if schema_path is not None else None
+    return child_display, child_schema
+
+
+def _reject_nonstandard_json_constant(token: str) -> Any:
+    raise _NonStandardJsonConstantError(token)
+
+
+def _materialize_strict_json(root: Any) -> tuple[Any, list[dict[str, Any]]]:
+    """Iteratively convert parsed JSON while rejecting duplicate keys at every object level."""
+    errors: list[dict[str, Any]] = []
+    result_slot: list[Any] = [None]
+    # Stack items: (raw_value, display_path, schema_path, target_container, target_key_or_index)
+    stack: list[
+        tuple[Any, str, tuple[str, ...] | None, dict[str, Any] | list[Any], str | int]
+    ] = [(root, "", (), result_slot, 0)]
+
+    while stack:
+        value, path, schema_path, container, slot_key = stack.pop()
+        if isinstance(value, _RawJsonObject):
+            out_dict: dict[str, Any] = {}
+            container[slot_key] = out_dict
+
+            counts: dict[str, int] = {}
+            dup_order: list[str] = []
+            seen: set[str] = set()
+            child_entries: list[
+                tuple[Any, str, tuple[str, ...] | None, dict[str, Any] | list[Any], str | int]
+            ] = []
+
+            for k, v in value.pairs:
+                counts[k] = counts.get(k, 0) + 1
+                if counts[k] == 2:
+                    dup_order.append(k)
+                child_loc, child_schema, _ = _child_path_and_schema(path, schema_path, k)
+                if k not in seen:
+                    seen.add(k)
+                    out_dict[k] = None
+                    child_entries.append((v, child_loc, child_schema, out_dict, k))
+                else:
+                    # Still inspect shadowed values so nested duplicate keys are reported too.
+                    scratch: list[Any] = [None]
+                    child_entries.append((v, child_loc, child_schema, scratch, 0))
+
+            for dup_key in dup_order:
+                dup_loc, _, is_known = _child_path_and_schema(path, schema_path, dup_key)
+                if is_known:
+                    errors.append(
+                        _error(
+                            "DUPLICATE_JSON_KEY",
+                            dup_loc,
+                            f"JSON 物件包含重複欄位 {dup_key!r}（出現 {counts[dup_key]} 次）；禁止以重複鍵覆蓋前值",
+                            key=dup_key,
+                            occurrences=counts[dup_key],
+                        )
+                    )
+                else:
+                    errors.append(
+                        _error(
+                            "DUPLICATE_JSON_KEY",
+                            dup_loc,
+                            f"JSON 物件包含重複的未知欄位（已遮蔽，出現 {counts[dup_key]} 次）；禁止以重複鍵覆蓋前值",
+                            key=REDACTED_KEY_PLACEHOLDER,
+                            key_redacted=True,
+                            occurrences=counts[dup_key],
+                        )
+                    )
+
+            for entry in reversed(child_entries):
+                stack.append(entry)
+        elif isinstance(value, list):
+            out_list: list[Any] = [None] * len(value)
+            container[slot_key] = out_list
+            for idx in range(len(value) - 1, -1, -1):
+                child_loc, child_schema = _index_path_and_schema(path, schema_path, idx)
+                stack.append((value[idx], child_loc, child_schema, out_list, idx))
+        else:
+            container[slot_key] = value
+
+    return result_slot[0], errors
+
+
+def parse_receipt_json(raw_text: str, *, source_label: str = "$") -> Any:
+    """Single strict JSON parsing entry point for design delivery receipts.
+
+    Rejects syntax errors, non-standard numeric constants (NaN/Infinity/-Infinity),
+    decode limits (such as Python's integer string digit limit without loosening it),
+    excessive nesting, and duplicate object keys at any level (including Unicode-escaped
+    aliases that decode to the same key name). Error messages never echo raw input or
+    field values, and unknown duplicate keys (plus keys under unknown ancestors) are
+    redacted in diagnostics.
+    """
+    if not isinstance(raw_text, str):
+        raise ReceiptJsonError(
+            [_error("INVALID_RECEIPT_INPUT", source_label, "清單原始內容必須為文字字串")]
+        )
+    try:
+        parsed = json.loads(
+            raw_text,
+            object_pairs_hook=_RawJsonObject,
+            parse_constant=_reject_nonstandard_json_constant,
+        )
+    except _NonStandardJsonConstantError as exc:
+        raise ReceiptJsonError(
+            [
+                _error(
+                    "INVALID_RECEIPT_INPUT",
+                    source_label,
+                    f"清單 JSON 不可包含非標準數值常數：{exc.token}",
+                    constant=exc.token,
+                )
+            ]
+        ) from None
+    except json.JSONDecodeError as exc:
+        raise ReceiptJsonError(
+            [
+                _error(
+                    "INVALID_RECEIPT_INPUT",
+                    source_label,
+                    f"清單 JSON 語法錯誤（第 {exc.lineno} 行第 {exc.colno} 欄）：{exc.msg}",
+                    line=exc.lineno,
+                    column=exc.colno,
+                )
+            ]
+        ) from None
+    except ValueError:
+        raise ReceiptJsonError(
+            [
+                _error(
+                    "INVALID_RECEIPT_INPUT",
+                    source_label,
+                    "清單 JSON 數值超過安全解碼限制",
+                )
+            ]
+        ) from None
+    except RecursionError:
+        raise ReceiptJsonError(
+            [_error("INVALID_RECEIPT_INPUT", source_label, "清單 JSON 巢狀層數超過安全上限")]
+        ) from None
+
+    materialized, dup_errors = _materialize_strict_json(parsed)
+    if dup_errors:
+        raise ReceiptJsonError(dup_errors)
+    return materialized
 
 
 def load_baseline(
@@ -1631,12 +1902,49 @@ def main(argv: list[str] | None = None) -> int:
             print(f"設計交付清單檢查結果：REJECTED（exit=1）\n錯誤：[BASELINE_ERROR] {exc}", file=sys.stderr)
         return EXIT_CODES["REJECTED"]
 
+    source_label = "<stdin>" if args.receipt == "-" else str(args.receipt)
     try:
-        raw_text = sys.stdin.read() if args.receipt == "-" else Path(args.receipt).read_text(encoding="utf-8")
-        receipt = json.loads(raw_text)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if args.receipt == "-":
+            raw_text = (
+                sys.stdin.buffer.read().decode("utf-8")
+                if hasattr(sys.stdin, "buffer")
+                else sys.stdin.read()
+            )
+        else:
+            raw_text = Path(args.receipt).read_text(encoding="utf-8")
+        receipt = parse_receipt_json(raw_text, source_label=source_label)
+    except ReceiptJsonError as exc:
         report = _base_report(baseline)
-        report["errors"].append(_error("INVALID_RECEIPT_INPUT", str(args.receipt), f"無法讀取或解析清單 JSON：{exc}"))
+        report["errors"].extend(exc.errors)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(format_report_text(report))
+        return EXIT_CODES["REJECTED"]
+    except UnicodeDecodeError as exc:
+        report = _base_report(baseline)
+        report["errors"].append(
+            _error(
+                "INVALID_RECEIPT_INPUT",
+                source_label,
+                f"清單不是有效的 UTF-8 編碼（位元組位置 {exc.start}）：{exc.reason}",
+                offset=exc.start,
+            )
+        )
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(format_report_text(report))
+        return EXIT_CODES["REJECTED"]
+    except OSError as exc:
+        report = _base_report(baseline)
+        report["errors"].append(
+            _error(
+                "INVALID_RECEIPT_INPUT",
+                source_label,
+                f"無法讀取清單輸入：{exc.strerror or type(exc).__name__}",
+            )
+        )
         if args.json:
             print(json.dumps(report, ensure_ascii=False, indent=2))
         else:
