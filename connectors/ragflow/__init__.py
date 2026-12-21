@@ -31,10 +31,13 @@ from .pin import (
     normalize_ragflow_base_url,
     parse_env_file,
     render_dedicated_tenant_compose_config,
+    render_isolated_compose_config,
     validate_compose_file_pins,
+    validate_compose_runtime_dependencies,
     validate_dedicated_tenant_compose_pair,
     validate_engine_pin_json,
     validate_image_ref,
+    validate_isolated_compose_config,
 )
 from .retrieval import (
     CAPABILITY_KNOWLEDGE_SEARCH,
@@ -140,9 +143,12 @@ __all__ = [
     "normalize_ragflow_base_url",
     "parse_env_file",
     "render_dedicated_tenant_compose_config",
+    "render_isolated_compose_config",
     "validate_compose_file_pins",
+    "validate_compose_runtime_dependencies",
     "validate_dedicated_tenant_compose_pair",
     "validate_engine_pin_json",
     "validate_external_web_url",
     "validate_image_ref",
+    "validate_isolated_compose_config",
 ]

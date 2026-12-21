@@ -133,16 +133,20 @@
     {
       "type": "container",
       "name": "nats",
-      "version": "2.14.2",
-      "purl": "pkg:oci/nats@sha256%3Abbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377?repository_url=docker.io/library/nats&tag=2.14.2",
+      "version": "2.14.2-alpine3.22",
+      "purl": "pkg:oci/nats@sha256%3A952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32?repository_url=docker.io/library/nats&tag=2.14.2-alpine3.22",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "bbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377"
+          "content": "952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32"
         }
       ],
       "licenses": [{"license": {"id": "Apache-2.0"}}],
-      "properties": [{"name": "travel:role", "value": "message-broker"}]
+      "properties": [
+        {"name": "travel:platform_linux_amd64", "value": "sha256:8c0cf827d557b41c5973875a2618eb886aa26d20921471f03ed1185702ad1cf2"},
+        {"name": "travel:platform_linux_arm64", "value": "sha256:4267586f8d1941e8955323b0014cba3b61f65881b4c4c20de688fbe1c5fea804"},
+        {"name": "travel:role", "value": "message-broker"}
+      ]
     },
     {
       "type": "library",

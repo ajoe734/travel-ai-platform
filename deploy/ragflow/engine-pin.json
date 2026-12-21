@@ -86,12 +86,12 @@
     {
       "role": "message-broker",
       "repository": "nats",
-      "tag": "2.14.2",
-      "digest": "sha256:bbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377",
-      "pinned_ref": "nats:2.14.2@sha256:bbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377",
+      "tag": "2.14.2-alpine3.22",
+      "digest": "sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32",
+      "pinned_ref": "nats:2.14.2-alpine3.22@sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32",
       "license": "Apache-2.0",
       "optional_profile": null,
-      "notes": "Internal message queue between RAGFlow API server and ingestion workers."
+      "notes": "Internal JetStream message queue (-js -sd /data --http_port 8222); uses official 2.14.2-alpine3.22 image because nats:2.14.2 is scratch (no shell/wget) and nats-server v2.14.2 lacks a --health-check CLI flag."
     }
   ],
   "required_endpoints": [

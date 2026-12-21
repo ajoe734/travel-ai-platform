@@ -17,8 +17,12 @@
 - **零公開 IP**：RAGFlow API（`9380`）僅掛載於內部負載平衡器／Private VPC subnet，管理 Web UI（`80`/`443`）與 `sandbox-executor-manager` 預設關閉且不納入部署藍圖。
 - **服務間最小權限**：僅允許 Travel API service account 透過 VPC 防火牆連線 TCP `9380`；Cloud NAT 僅放行已核准之 embedding／rerank 模型端點出站。
 - **高敏感租戶實體拆分（`DEDICATED_INSTANCE`）**：
-  - 使用 [docker-compose.dedicated-tenant.yml](../../deploy/ragflow/docker-compose.dedicated-tenant.yml)（需 Docker Compose v2.24+）配合 `TENANT_ISOLATION_ID` 與獨立 `TENANT_RAGFLOW_HTTP_PORT`：以 `ports: !override` 替換 base 檔共用 `9380` 避免雙租戶埠衝突，同步覆寫 `ragflow-api.MYSQL_DBNAME` 與 `mysql.MYSQL_DATABASE` 為 `rag_flow_<tenant>`，並配置獨立內部網路（`ragflow-net-<tenant>`）、獨立 volume、獨立 Secret Manager API Key 與獨立加密金鑰。
+  - 使用 [docker-compose.dedicated-tenant.yml](../../deploy/ragflow/docker-compose.dedicated-tenant.yml)（需 Docker Compose v2.24+）配合 `TENANT_ISOLATION_ID` 與獨立 `TENANT_RAGFLOW_HTTP_PORT`：以 `ports: !override` 替換 base 檔共用 `9380` 避免雙租戶埠衝突，同步覆寫 `ragflow-api.MYSQL_DBNAME` 與 `mysql.MYSQL_DATABASE` 為 `rag_flow_<tenant>`，並配置獨立內部網路（`ragflow-net-<tenant>`）、獨立 volume（含 `ragflow-kvrocks-<tenant>` 與 `ragflow-nats-<tenant>`）、獨立 Secret Manager API Key 與獨立加密金鑰。
   - 資料庫層由 `ragflow_tenant_dataset` 的 `DEDICATED_INSTANCE` 局部唯一索引與混合模式 trigger（`guard_ragflow_tenant_dataset_isolation`）強制保證高敏感租戶之實例與憑證參照不可與其他租戶共用（含混合 `DEDICATED_INSTANCE` / `DEDICATED_DATASET` 雙向插入與更新）。
+- **相依服務啟動與健康檢查契約（兩種部署共用）**：
+  - **Kvrocks**：`apache/kvrocks:2.16.0` 預設監聽 `6666` 且未啟用 `requirepass`，亦不展開設定檔環境變數或接受 `--requirepass`。部署藍圖掛載 [kvrocks-entrypoint.sh](../../deploy/ragflow/kvrocks-entrypoint.sh) 並以 `user: "0:0"` 啟動，於容器啟動時將 `REDIS_PASSWORD` 與 `KVROCKS_PORT=6379` 渲染至 `/var/lib/kvrocks/kvrocks.conf`（`umask 077`），healthcheck 顯式以 `REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli -h 127.0.0.1 -p 6379 ping | grep -qx PONG` 驗證正確憑證通過、錯誤或缺少憑證失敗。
+  - **NATS**：`nats:2.14.2`（`FROM scratch`）無 `/bin/sh` 與 `wget`，且 `nats-server` `v2.14.2` 未實作 `--health-check` CLI 旗標。部署藍圖固定官方 `nats:2.14.2-alpine3.22@sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32`（同版 `nats-server` 二進位），以 `-js -sd /data --http_port 8222` 啟用 JetStream 並掛載持久卷 `nats_data:/data`（專屬租戶隔離為 `ragflow-nats-<tenant>`），採原生 `["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"]` 探測就緒狀態且不對宿主暴露埠。
+  - **OpenSearch 與物件儲存**：`ragflow-api` 顯式傳入 `OS_HOST=opensearch`／`OS_USER=admin` 對齊 `v1.1.0` `service_conf.yaml.template`；`object-store` 顯式指定 `command: ["server", "--console-address", ":9001", "/data"]` 與原生 `CMD curl` 健康檢查。
 
 ## 2. 資源配置與備份還原
 

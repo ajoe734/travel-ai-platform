@@ -50,6 +50,8 @@ volumes:
     name: "ragflow-object-${TENANT_ISOLATION_ID}"
   kvrocks_data:
     name: "ragflow-kvrocks-${TENANT_ISOLATION_ID}"
+  nats_data:
+    name: "ragflow-nats-${TENANT_ISOLATION_ID}"
 
 secrets:
   tenant_ragflow_api_key:

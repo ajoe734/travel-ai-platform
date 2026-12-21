@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import ipaddress
+import json
+from pathlib import Path
 import re
 from typing import Any
 
@@ -220,10 +222,18 @@ RAGFLOW_V1_1_0_PIN = EnginePinManifest(
         ImagePin(
             role="message-broker",
             repository="nats",
-            tag="2.14.2",
-            digest="sha256:bbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377",
+            tag="2.14.2-alpine3.22",
+            digest="sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32",
             license="Apache-2.0",
-            notes="Internal message queue between RAGFlow API server and ingestion workers.",
+            platform_digests={
+                "linux/amd64": "sha256:8c0cf827d557b41c5973875a2618eb886aa26d20921471f03ed1185702ad1cf2",
+                "linux/arm64": "sha256:4267586f8d1941e8955323b0014cba3b61f65881b4c4c20de688fbe1c5fea804",
+            },
+            notes=(
+                "Internal JetStream message queue (-js -sd /data --http_port 8222); uses official "
+                "2.14.2-alpine3.22 image because nats:2.14.2 is scratch (no shell/wget) and "
+                "nats-server v2.14.2 lacks a --health-check CLI flag."
+            ),
         ),
     ),
     required_endpoints=(
@@ -350,7 +360,7 @@ def validate_engine_pin_json(
 
 
 _ENV_INTERP_RE = re.compile(
-    r"\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:(?P<op>:?[-?])(?P<arg>[^}]*))?\}"
+    r"\$\$|\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:(?P<op>:?[-?])(?P<arg>[^}]*))?\}"
 )
 _SHARED_DB_DEFAULT = "rag_flow"
 _SHARED_HTTP_PORT = "9380"
@@ -362,7 +372,9 @@ _REQUIRED_DEDICATED_VOLUMES = (
     "mysql_data",
     "object_store_data",
     "kvrocks_data",
+    "nats_data",
 )
+_REQUIRED_API_HEALTHY_DEPS = ("mysql", "kvrocks", "nats", "object-store")
 
 
 def parse_env_file(text: str) -> dict[str, str]:
@@ -394,8 +406,24 @@ def _strip_yaml_scalar(value: str) -> str:
     return text
 
 
+def _parse_yaml_scalar_or_inline_list(value: str, *, source_name: str, lineno: int) -> Any:
+    text = value.strip()
+    if text.startswith("[") and text.endswith("]"):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise EnginePinError(f"{source_name}:{lineno} 無效的行內清單: {text!r}") from exc
+        if not isinstance(parsed, list):
+            raise EnginePinError(f"{source_name}:{lineno} 預期清單但取得 {type(parsed).__name__}")
+        return [str(item) if not isinstance(item, str) else item for item in parsed]
+    return _strip_yaml_scalar(text)
+
+
 def _interpolate_compose_string(raw: str, env: Mapping[str, str], *, source_name: str) -> str:
     def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token == "$$":
+            return "$"
         name = match.group("name")
         op = match.group("op")
         arg = match.group("arg") or ""
@@ -414,7 +442,15 @@ def _interpolate_compose_string(raw: str, env: Mapping[str, str], *, source_name
             return arg if val is None else val
         return "" if val is None else val
 
-    return _ENV_INTERP_RE.sub(_replace, raw).replace("$$", "$")
+    return _ENV_INTERP_RE.sub(_replace, raw)
+
+
+def _deep_copy_compose_value(val: Any) -> Any:
+    if isinstance(val, list):
+        return [_deep_copy_compose_value(item) for item in val]
+    if isinstance(val, dict):
+        return {k: _deep_copy_compose_value(v) for k, v in val.items()}
+    return val
 
 
 def _parse_compose_subset(text: str, *, source_name: str) -> dict[str, Any]:
@@ -428,6 +464,7 @@ def _parse_compose_subset(text: str, *, source_name: str) -> dict[str, Any]:
     section: str | None = None
     entity: str | None = None
     field: str | None = None
+    subfield: str | None = None
 
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
         stripped = raw_line.strip()
@@ -443,13 +480,26 @@ def _parse_compose_subset(text: str, *, source_name: str) -> dict[str, Any]:
             section = stripped[:-1].strip()
             entity = None
             field = None
+            subfield = None
             continue
 
         if section == "services":
             if indent == 2 and stripped.endswith(":"):
                 entity = stripped[:-1].strip()
-                services.setdefault(entity, {"environment": {}, "labels": {}, "ports": [], "secrets": []})
+                services.setdefault(
+                    entity,
+                    {
+                        "environment": {},
+                        "labels": {},
+                        "ports": [],
+                        "secrets": [],
+                        "volumes": [],
+                        "depends_on": {},
+                        "healthcheck": {},
+                    },
+                )
                 field = None
+                subfield = None
                 continue
             if entity is None:
                 continue
@@ -468,19 +518,51 @@ def _parse_compose_subset(text: str, *, source_name: str) -> dict[str, Any]:
                 if has_override:
                     override_paths.add(("services", entity, key))
                 field = key
+                subfield = None
                 if rest:
-                    svc[key] = _strip_yaml_scalar(rest)
-                elif key in ("ports", "secrets"):
+                    svc[key] = _parse_yaml_scalar_or_inline_list(
+                        rest, source_name=source_name, lineno=lineno
+                    )
+                elif key in ("ports", "secrets", "volumes", "entrypoint", "command"):
                     svc[key] = []
-                elif key in ("environment", "labels"):
+                elif key in ("environment", "labels", "depends_on", "healthcheck"):
                     svc.setdefault(key, {})
                 continue
-            if indent >= 6 and field is not None:
-                if field in ("ports", "secrets") and stripped.startswith("- "):
+            if indent == 6 and field is not None:
+                if field in ("ports", "secrets", "volumes", "entrypoint", "command") and stripped.startswith("- "):
                     svc[field].append(_strip_yaml_scalar(stripped[2:]))
                 elif field in ("environment", "labels") and ":" in stripped:
                     ek, ev = stripped.split(":", 1)
                     svc[field][ek.strip()] = _strip_yaml_scalar(ev)
+                elif field == "depends_on" and ":" in stripped:
+                    dk, drest = stripped.split(":", 1)
+                    subfield = dk.strip()
+                    drest = drest.strip()
+                    if drest:
+                        svc["depends_on"][subfield] = _strip_yaml_scalar(drest)
+                    else:
+                        svc["depends_on"].setdefault(subfield, {})
+                elif field == "healthcheck" and ":" in stripped:
+                    hk, hv = stripped.split(":", 1)
+                    hk = hk.strip()
+                    hv = hv.strip()
+                    subfield = hk
+                    if hv:
+                        svc["healthcheck"][hk] = _parse_yaml_scalar_or_inline_list(
+                            hv, source_name=source_name, lineno=lineno
+                        )
+                    elif hk == "test":
+                        svc["healthcheck"][hk] = []
+            elif indent >= 8 and field is not None and subfield is not None:
+                if field == "depends_on" and ":" in stripped:
+                    ck, cv = stripped.split(":", 1)
+                    if not isinstance(svc["depends_on"].get(subfield), dict):
+                        svc["depends_on"][subfield] = {}
+                    svc["depends_on"][subfield][ck.strip()] = _strip_yaml_scalar(cv)
+                elif field == "healthcheck" and subfield == "test" and stripped.startswith("- "):
+                    if not isinstance(svc["healthcheck"].get("test"), list):
+                        svc["healthcheck"]["test"] = []
+                    svc["healthcheck"]["test"].append(_strip_yaml_scalar(stripped[2:]))
         elif section in ("networks", "volumes", "secrets"):
             target = {"networks": networks, "volumes": volumes, "secrets": secrets}[section]
             if indent == 2 and ":" in stripped:
@@ -491,6 +573,7 @@ def _parse_compose_subset(text: str, *, source_name: str) -> dict[str, Any]:
                 if rest and rest != "{}":
                     target[entity]["_value"] = _strip_yaml_scalar(rest)
                 field = None
+                subfield = None
                 continue
             if indent == 4 and entity is not None and ":" in stripped:
                 ek, ev = stripped.split(":", 1)
@@ -502,6 +585,38 @@ def _parse_compose_subset(text: str, *, source_name: str) -> dict[str, Any]:
         "volumes": volumes,
         "secrets": secrets,
         "_override_paths": override_paths,
+    }
+
+
+def _interp_compose_tree(obj: Any, env: Mapping[str, str], source_name: str) -> Any:
+    if isinstance(obj, str):
+        return _interpolate_compose_string(obj, env, source_name=source_name)
+    if isinstance(obj, list):
+        return [_interp_compose_tree(item, env, source_name) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _interp_compose_tree(v, env, source_name) for k, v in obj.items()}
+    return obj
+
+
+def render_isolated_compose_config(
+    base_text: str,
+    env: Mapping[str, str],
+) -> dict[str, Any]:
+    """解析並插值獨立部署 ``docker-compose.isolated.yml``（純標準函式庫，不啟容器）。"""
+    base = _parse_compose_subset(base_text, source_name="docker-compose.isolated.yml")
+    return {
+        "services": _interp_compose_tree(
+            _deep_copy_compose_value(base["services"]), env, "isolated.services"
+        ),
+        "networks": _interp_compose_tree(
+            _deep_copy_compose_value(base["networks"]), env, "isolated.networks"
+        ),
+        "volumes": _interp_compose_tree(
+            _deep_copy_compose_value(base["volumes"]), env, "isolated.volumes"
+        ),
+        "secrets": _interp_compose_tree(
+            _deep_copy_compose_value(base["secrets"]), env, "isolated.secrets"
+        ),
     }
 
 
@@ -517,59 +632,258 @@ def render_dedicated_tenant_compose_config(
 
     merged_services: dict[str, dict[str, Any]] = {}
     for svc_name, base_svc in base["services"].items():
-        merged_services[svc_name] = {
-            k: (list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v)
-            for k, v in base_svc.items()
-        }
+        merged_services[svc_name] = _deep_copy_compose_value(base_svc)
 
     for svc_name, over_svc in over["services"].items():
         target = merged_services.setdefault(
-            svc_name, {"environment": {}, "labels": {}, "ports": [], "secrets": []}
+            svc_name,
+            {
+                "environment": {},
+                "labels": {},
+                "ports": [],
+                "secrets": [],
+                "volumes": [],
+                "depends_on": {},
+                "healthcheck": {},
+            },
         )
         for key, val in over_svc.items():
             is_override = ("services", svc_name, key) in override_paths
-            if key in ("ports", "secrets") and isinstance(val, list):
+            if key in ("ports", "secrets", "volumes") and isinstance(val, list):
                 if is_override:
-                    target[key] = list(val)
+                    target[key] = _deep_copy_compose_value(val)
                 else:
-                    target[key] = list(target.get(key, [])) + list(val)
-            elif key in ("environment", "labels") and isinstance(val, dict):
+                    target[key] = _deep_copy_compose_value(target.get(key, [])) + _deep_copy_compose_value(val)
+            elif key in ("environment", "labels", "depends_on", "healthcheck") and isinstance(val, dict):
                 if is_override:
-                    target[key] = dict(val)
+                    target[key] = _deep_copy_compose_value(val)
                 else:
-                    merged_map = dict(target.get(key, {}))
-                    merged_map.update(val)
+                    merged_map = _deep_copy_compose_value(target.get(key, {}))
+                    merged_map.update(_deep_copy_compose_value(val))
                     target[key] = merged_map
             else:
-                target[key] = val
+                target[key] = _deep_copy_compose_value(val)
 
-    def _interp_tree(obj: Any, source_name: str) -> Any:
-        if isinstance(obj, str):
-            return _interpolate_compose_string(obj, env, source_name=source_name)
-        if isinstance(obj, list):
-            return [_interp_tree(item, source_name) for item in obj]
-        if isinstance(obj, dict):
-            return {k: _interp_tree(v, source_name) for k, v in obj.items()}
-        return obj
-
-    merged_networks = {k: dict(v) for k, v in base["networks"].items()}
+    merged_networks = _deep_copy_compose_value(base["networks"])
     for k, v in over["networks"].items():
-        merged_networks.setdefault(k, {}).update(v)
+        merged_networks.setdefault(k, {}).update(_deep_copy_compose_value(v))
 
-    merged_volumes = {k: dict(v) for k, v in base["volumes"].items()}
+    merged_volumes = _deep_copy_compose_value(base["volumes"])
     for k, v in over["volumes"].items():
-        merged_volumes.setdefault(k, {}).update(v)
+        merged_volumes.setdefault(k, {}).update(_deep_copy_compose_value(v))
 
-    merged_secrets = {k: dict(v) for k, v in base["secrets"].items()}
+    merged_secrets = _deep_copy_compose_value(base["secrets"])
     for k, v in over["secrets"].items():
-        merged_secrets.setdefault(k, {}).update(v)
+        merged_secrets.setdefault(k, {}).update(_deep_copy_compose_value(v))
 
     return {
-        "services": _interp_tree(merged_services, "merged.services"),
-        "networks": _interp_tree(merged_networks, "merged.networks"),
-        "volumes": _interp_tree(merged_volumes, "merged.volumes"),
-        "secrets": _interp_tree(merged_secrets, "merged.secrets"),
+        "services": _interp_compose_tree(merged_services, env, "merged.services"),
+        "networks": _interp_compose_tree(merged_networks, env, "merged.networks"),
+        "volumes": _interp_compose_tree(merged_volumes, env, "merged.volumes"),
+        "secrets": _interp_compose_tree(merged_secrets, env, "merged.secrets"),
     }
+
+
+def _as_cmd_list(val: Any) -> list[str]:
+    if isinstance(val, list):
+        return [str(x) for x in val]
+    if isinstance(val, str) and val.strip():
+        return val.strip().split()
+    return []
+
+
+def validate_compose_runtime_dependencies(
+    cfg: Mapping[str, Any],
+    *,
+    deploy_dir: Path | None = None,
+    source_name: str = "docker-compose",
+) -> None:
+    """靜態驗證隔離／專屬租戶 Compose 之相依服務啟動設定、埠、認證、健康檢查與持久卷一致性。"""
+    services = cfg.get("services")
+    volumes = cfg.get("volumes")
+    if not isinstance(services, Mapping) or not isinstance(volumes, Mapping):
+        raise EnginePinError(f"{source_name} 缺少 services 或 volumes 區塊")
+
+    api_svc = services.get("ragflow-api")
+    mysql_svc = services.get("mysql")
+    kv_svc = services.get("kvrocks")
+    nats_svc = services.get("nats")
+    obj_svc = services.get("object-store")
+    os_svc = services.get("opensearch")
+    for name, svc in (
+        ("ragflow-api", api_svc),
+        ("mysql", mysql_svc),
+        ("kvrocks", kv_svc),
+        ("nats", nats_svc),
+        ("object-store", obj_svc),
+    ):
+        if not isinstance(svc, Mapping):
+            raise EnginePinError(f"{source_name} 缺少必要服務 {name}")
+
+    # 1. ragflow-api depends_on
+    depends_on = api_svc.get("depends_on", {})
+    for dep in _REQUIRED_API_HEALTHY_DEPS:
+        dep_cfg = depends_on.get(dep)
+        if not isinstance(dep_cfg, Mapping) or dep_cfg.get("condition") != "service_healthy":
+            raise EnginePinError(
+                f"{source_name} ragflow-api.depends_on.{dep} 必須要求 service_healthy"
+            )
+
+    api_env = api_svc.get("environment", {})
+    kv_env = kv_svc.get("environment", {})
+    obj_env = obj_svc.get("environment", {})
+    mysql_env = mysql_svc.get("environment", {})
+
+    # 2. Kvrocks: entrypoint, port 6379, requirepass, client & healthcheck consistency
+    if api_env.get("KVROCKS_HOST") != "kvrocks":
+        raise EnginePinError(f"{source_name} ragflow-api.KVROCKS_HOST 必須為 'kvrocks'")
+    api_kv_port = str(api_env.get("KVROCKS_PORT", ""))
+    kv_port = str(kv_env.get("KVROCKS_PORT", "6379"))
+    if api_kv_port != "6379" or kv_port != api_kv_port:
+        raise EnginePinError(
+            f"{source_name} kvrocks 埠不一致: api={api_kv_port!r}, kvrocks={kv_port!r} (預期皆為 '6379')"
+        )
+    api_kv_pw = str(api_env.get("REDIS_PASSWORD", ""))
+    kv_pw = str(kv_env.get("REDIS_PASSWORD", ""))
+    if not api_kv_pw or api_kv_pw != kv_pw:
+        raise EnginePinError(f"{source_name} kvrocks 與 ragflow-api 之 REDIS_PASSWORD 缺失或不一致")
+
+    kv_entrypoint = _as_cmd_list(kv_svc.get("entrypoint"))
+    if not kv_entrypoint or "/etc/kvrocks/entrypoint.sh" not in " ".join(kv_entrypoint):
+        raise EnginePinError(
+            f"{source_name} kvrocks 必須透過 /etc/kvrocks/entrypoint.sh 啟動以渲染 port {kv_port} 與 requirepass"
+        )
+    kv_volumes = [str(v) for v in kv_svc.get("volumes", [])]
+    if "kvrocks_data:/var/lib/kvrocks" not in kv_volumes:
+        raise EnginePinError(f"{source_name} kvrocks 必須掛載 kvrocks_data:/var/lib/kvrocks")
+    if not any(v.startswith("./kvrocks-entrypoint.sh:/etc/kvrocks/entrypoint.sh") for v in kv_volumes):
+        raise EnginePinError(
+            f"{source_name} kvrocks 必須唯讀掛載 ./kvrocks-entrypoint.sh:/etc/kvrocks/entrypoint.sh:ro"
+        )
+    if "kvrocks_data" not in volumes:
+        raise EnginePinError(f"{source_name} 缺少頂層 kvrocks_data volume")
+
+    if deploy_dir is not None:
+        ep_path = deploy_dir / "kvrocks-entrypoint.sh"
+        if not ep_path.is_file():
+            raise EnginePinError(f"{source_name} 缺少 {ep_path}")
+        ep_text = ep_path.read_text(encoding="utf-8")
+        if "requirepass" not in ep_text or "KVROCKS_PORT" not in ep_text or "6379" not in ep_text:
+            raise EnginePinError(f"{source_name} kvrocks-entrypoint.sh 缺少 requirepass 或 port 6379 渲染")
+
+    kv_hc = kv_svc.get("healthcheck", {}).get("test", [])
+    if not isinstance(kv_hc, list) or len(kv_hc) < 2:
+        raise EnginePinError(f"{source_name} kvrocks.healthcheck.test 必須為有效陣列")
+    kv_hc_joined = " ".join(str(part) for part in kv_hc)
+    if "redis-cli" not in kv_hc_joined:
+        raise EnginePinError(f"{source_name} kvrocks healthcheck 必須使用 redis-cli")
+    if "-p 6379" not in kv_hc_joined:
+        raise EnginePinError(
+            f"{source_name} kvrocks healthcheck 必須顯式指定 -p 6379（預設 port 為 6666）"
+        )
+    if "REDIS_PASSWORD" not in kv_hc_joined or ("REDISCLI_AUTH" not in kv_hc_joined and " -a " not in kv_hc_joined):
+        raise EnginePinError(f"{source_name} kvrocks healthcheck 必須以容器 REDIS_PASSWORD 驗證")
+    if "PONG" not in kv_hc_joined or "grep" not in kv_hc_joined:
+        raise EnginePinError(f"{source_name} kvrocks healthcheck 必須嚴格驗證回傳 PONG（拒絕錯誤憑證）")
+
+    # 3. NATS: non-scratch alpine image, JetStream + persistent volume, native CMD wget healthcheck
+    if api_env.get("NATS_HOST") != "nats" or str(api_env.get("NATS_PORT", "")) != "4222":
+        raise EnginePinError(f"{source_name} ragflow-api NATS_HOST/NATS_PORT 必須為 nats:4222")
+    expected_nats_ref = next(
+        d.pinned_ref for d in RAGFLOW_V1_1_0_PIN.dependencies if d.repository == "nats"
+    )
+    actual_nats_image = str(nats_svc.get("image", ""))
+    if actual_nats_image != expected_nats_ref:
+        raise EnginePinError(
+            f"{source_name} nats 映像必須固定為非 scratch 之 {expected_nats_ref!r}，實際={actual_nats_image!r}"
+        )
+    nats_cmd = _as_cmd_list(nats_svc.get("command"))
+    if "-js" not in nats_cmd and "--jetstream" not in nats_cmd:
+        raise EnginePinError(f"{source_name} nats command 必須啟用 JetStream (-js)")
+    has_sd_data = False
+    for flag_name in ("-sd", "--store_dir"):
+        if flag_name in nats_cmd:
+            idx = nats_cmd.index(flag_name)
+            if idx + 1 < len(nats_cmd) and nats_cmd[idx + 1] == "/data":
+                has_sd_data = True
+    if not has_sd_data:
+        raise EnginePinError(f"{source_name} nats command 必須指定 JetStream 持久目錄 (-sd /data)")
+    has_http_8222 = False
+    for flag_name in ("--http_port", "-m"):
+        if flag_name in nats_cmd:
+            idx = nats_cmd.index(flag_name)
+            if idx + 1 < len(nats_cmd) and str(nats_cmd[idx + 1]) == "8222":
+                has_http_8222 = True
+    if not has_http_8222:
+        raise EnginePinError(f"{source_name} nats command 必須開啟內部監控埠 (--http_port 8222)")
+    nats_volumes = [str(v) for v in nats_svc.get("volumes", [])]
+    if "nats_data:/data" not in nats_volumes:
+        raise EnginePinError(f"{source_name} nats 必須掛載 JetStream 持久卷 nats_data:/data")
+    if "nats_data" not in volumes:
+        raise EnginePinError(f"{source_name} 缺少頂層 nats_data volume")
+
+    nats_hc = nats_svc.get("healthcheck", {}).get("test", [])
+    if not isinstance(nats_hc, list) or len(nats_hc) < 2 or nats_hc[0] != "CMD":
+        raise EnginePinError(
+            f"{source_name} nats.healthcheck.test 必須使用原生 exec 形式 [\"CMD\", ...]（禁止 CMD-SHELL）"
+        )
+    nats_hc_joined = " ".join(str(part) for part in nats_hc[1:])
+    if "--health-check" in nats_hc_joined:
+        raise EnginePinError(
+            f"{source_name} nats-server v2.14.2 不支援 --health-check CLI 參數"
+        )
+    if nats_hc[1] != "wget" or "http://127.0.0.1:8222/healthz" not in nats_hc_joined:
+        raise EnginePinError(
+            f"{source_name} nats healthcheck 必須透過原生 CMD wget 探測 http://127.0.0.1:8222/healthz"
+        )
+
+    # 4. Sibling services consistency (OpenSearch template var, object-store server cmd, MySQL)
+    if isinstance(os_svc, Mapping):
+        if api_env.get("OS_HOST") != "opensearch":
+            raise EnginePinError(
+                f"{source_name} ragflow-api.OS_HOST 必須為 'opensearch' 以匹配 v1.1.0 service_conf.yaml.template"
+            )
+        os_env = os_svc.get("environment", {})
+        if not api_env.get("OPENSEARCH_PASSWORD") or api_env.get("OPENSEARCH_PASSWORD") != os_env.get("OPENSEARCH_PASSWORD"):
+            raise EnginePinError(f"{source_name} ragflow-api 與 opensearch 之 OPENSEARCH_PASSWORD 不一致")
+
+    obj_cmd = _as_cmd_list(obj_svc.get("command"))
+    if "server" not in obj_cmd or "/data" not in obj_cmd:
+        raise EnginePinError(
+            f"{source_name} object-store command 必須包含 'server' 與 '/data'"
+        )
+    if "object_store_data:/data" not in [str(v) for v in obj_svc.get("volumes", [])]:
+        raise EnginePinError(f"{source_name} object-store 必須掛載 object_store_data:/data")
+    if (
+        api_env.get("MINIO_HOST") != "object-store"
+        or not api_env.get("MINIO_USER")
+        or api_env.get("MINIO_USER") != obj_env.get("MINIO_ROOT_USER")
+        or not api_env.get("MINIO_PASSWORD")
+        or api_env.get("MINIO_PASSWORD") != obj_env.get("MINIO_ROOT_PASSWORD")
+    ):
+        raise EnginePinError(f"{source_name} object-store 連線主機或憑證與 ragflow-api 不一致")
+
+    if (
+        api_env.get("MYSQL_HOST") != "mysql"
+        or not api_env.get("MYSQL_PASSWORD")
+        or api_env.get("MYSQL_PASSWORD") != mysql_env.get("MYSQL_ROOT_PASSWORD")
+        or api_env.get("MYSQL_DBNAME") != mysql_env.get("MYSQL_DATABASE")
+    ):
+        raise EnginePinError(f"{source_name} mysql 連線主機、資料庫或憑證與 ragflow-api 不一致")
+
+
+def validate_isolated_compose_config(
+    base_text: str,
+    env: Mapping[str, str],
+    *,
+    deploy_dir: Path | None = None,
+) -> dict[str, Any]:
+    """靜態渲染並驗證 ``docker-compose.isolated.yml`` 啟動相依與健康檢查契約。"""
+    cfg = render_isolated_compose_config(base_text, env)
+    validate_compose_runtime_dependencies(
+        cfg, deploy_dir=deploy_dir, source_name="docker-compose.isolated.yml"
+    )
+    return cfg
 
 
 def validate_dedicated_tenant_compose_pair(
@@ -577,8 +891,10 @@ def validate_dedicated_tenant_compose_pair(
     override_text: str,
     base_env: Mapping[str, str],
     tenant_envs: Sequence[Mapping[str, str]],
+    *,
+    deploy_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """靜態驗證多組專屬租戶最終合併配置：DB 統一、無共用 9380 殘留、無資源衝突。"""
+    """靜態驗證多組專屬租戶最終合併配置：DB 統一、無共用 9380 殘留、啟動相依與資源無衝突。"""
     if not tenant_envs:
         raise EnginePinError("至少須提供一組專屬租戶環境變數進行驗證")
     rendered_list: list[dict[str, Any]] = []
@@ -601,6 +917,9 @@ def validate_dedicated_tenant_compose_pair(
             raise EnginePinError(f"專屬租戶 {tenant_id} 不得使用共用埠 {_SHARED_HTTP_PORT}")
 
         cfg = render_dedicated_tenant_compose_config(base_text, override_text, merged_env)
+        validate_compose_runtime_dependencies(
+            cfg, deploy_dir=deploy_dir, source_name=f"dedicated-tenant({tenant_id})"
+        )
         api_svc = cfg["services"].get("ragflow-api")
         mysql_svc = cfg["services"].get("mysql")
         if not isinstance(api_svc, Mapping) or not isinstance(mysql_svc, Mapping):
@@ -773,10 +1092,13 @@ __all__ = [
     "normalize_ragflow_base_url",
     "parse_env_file",
     "render_dedicated_tenant_compose_config",
+    "render_isolated_compose_config",
     "validate_compose_file_pins",
+    "validate_compose_runtime_dependencies",
     "validate_dedicated_tenant_compose_pair",
     "validate_engine_pin_json",
     "validate_image_ref",
+    "validate_isolated_compose_config",
 ]
 
 ENGINE_PIN_HEX_RE = _SHA256_HEX_RE

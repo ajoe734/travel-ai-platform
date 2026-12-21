@@ -19,6 +19,8 @@ services:
       MYSQL_PORT: "3306"
       MYSQL_DBNAME: ${MYSQL_DBNAME:-rag_flow}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set via secret store}
+      OS_HOST: opensearch
+      OS_USER: admin
       OPENSEARCH_HOST: opensearch
       OPENSEARCH_PORT: "9201"
       OPENSEARCH_PASSWORD: ${OPENSEARCH_PASSWORD:?OPENSEARCH_PASSWORD must be set via secret store}
@@ -179,11 +181,16 @@ services:
     environment:
       MINIO_ROOT_USER: ${OBJECT_STORE_USER:?OBJECT_STORE_USER must be set via secret store}
       MINIO_ROOT_PASSWORD: ${OBJECT_STORE_PASSWORD:?OBJECT_STORE_PASSWORD must be set via secret store}
+    command: ["server", "--console-address", ":9001", "/data"]
     mem_limit: 1g
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     volumes:
       - object_store_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
       interval: 15s
       timeout: 10s
       retries: 20
@@ -192,16 +199,28 @@ services:
 
   kvrocks:
     image: apache/kvrocks:2.16.0@sha256:9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7
+    # Upstream apache/kvrocks:2.16.0 defaults to port 6666 with no auth and does
+    # not expand ${ENV} in kvrocks.conf or accept --requirepass on the CLI.
+    # Run as root so the entrypoint can write kvrocks.conf and RocksDB files
+    # regardless of mounted volume ownership (aligned with RAGFlow v1.1.0 base compose).
+    entrypoint: ["/bin/sh", "/etc/kvrocks/entrypoint.sh"]
+    user: "0:0"
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     environment:
+      KVROCKS_PORT: "6379"
       REDIS_PASSWORD: ${KVROCKS_PASSWORD:?KVROCKS_PASSWORD must be set via secret store}
     mem_limit: 1g
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     volumes:
       - kvrocks_data:/var/lib/kvrocks
+      - ./kvrocks-entrypoint.sh:/etc/kvrocks/entrypoint.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli -h 127.0.0.1 -p 6379 ping | grep -qx PONG"]
       interval: 10s
       timeout: 5s
       retries: 20
@@ -209,13 +228,23 @@ services:
       - ragflow-internal
 
   nats:
-    image: nats:2.14.2@sha256:bbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377
+    # Uses official 2.14.2-alpine3.22 (same verified nats-server v2.14.2 binary)
+    # because nats:2.14.2 is FROM scratch (no shell/wget) and nats-server v2.14.2
+    # does not implement a --health-check CLI flag.
+    image: nats:2.14.2-alpine3.22@sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32
+    command: ["-js", "-sd", "/data", "--http_port", "8222"]
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     mem_limit: 512m
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - nats_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz >/dev/null"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"]
       interval: 10s
       timeout: 5s
       retries: 20
@@ -235,3 +264,4 @@ volumes:
   mysql_data:
   object_store_data:
   kvrocks_data:
+  nats_data:

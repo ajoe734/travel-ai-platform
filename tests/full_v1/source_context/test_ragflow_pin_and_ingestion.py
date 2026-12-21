@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import stat
+import subprocess
+import tempfile
 import unittest
 from uuid import uuid4
 
@@ -26,6 +30,7 @@ from connectors.ragflow.pin import (
     validate_dedicated_tenant_compose_pair,
     validate_engine_pin_json,
     validate_image_ref,
+    validate_isolated_compose_config,
 )
 from connectors.ragflow.retrieval import RagflowConfig
 
@@ -117,7 +122,7 @@ class TestEnginePinAndDeployManifests(unittest.TestCase):
             "TENANT_CRYPTO_KEY_SECRET_FILE": "/run/secrets/beta_crypto_key",
         }
         rendered = validate_dedicated_tenant_compose_pair(
-            isolated, dedicated, base_env, [tenant_a_env, tenant_b_env]
+            isolated, dedicated, base_env, [tenant_a_env, tenant_b_env], deploy_dir=DEPLOY
         )
         self.assertEqual(len(rendered), 2)
         self.assertEqual(rendered[0]["services"]["ragflow-api"]["ports"], ["127.0.0.1:19381:9380"])
@@ -134,12 +139,16 @@ class TestEnginePinAndDeployManifests(unittest.TestCase):
             rendered[1]["services"]["mysql"]["environment"]["MYSQL_DATABASE"],
             "rag_flow_tenant-beta",
         )
+        self.assertEqual(rendered[0]["volumes"]["nats_data"]["name"], "ragflow-nats-tenant-alpha")
+        self.assertEqual(rendered[1]["volumes"]["nats_data"]["name"], "ragflow-nats-tenant-beta")
+        self.assertEqual(rendered[0]["volumes"]["kvrocks_data"]["name"], "ragflow-kvrocks-tenant-alpha")
+        self.assertEqual(rendered[1]["volumes"]["kvrocks_data"]["name"], "ragflow-kvrocks-tenant-beta")
 
         # 負例：缺少 !override 會保留共用 9380
         no_override = dedicated.replace("ports: !override", "ports:")
         with self.assertRaises(EnginePinError):
             validate_dedicated_tenant_compose_pair(
-                isolated, no_override, base_env, [tenant_a_env, tenant_b_env]
+                isolated, no_override, base_env, [tenant_a_env, tenant_b_env], deploy_dir=DEPLOY
             )
         # 負例：缺少 mysql.MYSQL_DATABASE 覆寫會沿用共用 rag_flow
         no_mysql_override = dedicated.replace(
@@ -148,14 +157,259 @@ class TestEnginePinAndDeployManifests(unittest.TestCase):
         )
         with self.assertRaises(EnginePinError):
             validate_dedicated_tenant_compose_pair(
-                isolated, no_mysql_override, base_env, [tenant_a_env, tenant_b_env]
+                isolated, no_mysql_override, base_env, [tenant_a_env, tenant_b_env], deploy_dir=DEPLOY
             )
         # 負例：雙租戶同埠衝突
         same_port_b = dict(tenant_b_env, TENANT_RAGFLOW_HTTP_PORT="19381")
         with self.assertRaises(EnginePinError):
             validate_dedicated_tenant_compose_pair(
-                isolated, dedicated, base_env, [tenant_a_env, same_port_b]
+                isolated, dedicated, base_env, [tenant_a_env, same_port_b], deploy_dir=DEPLOY
             )
+
+    def test_isolated_and_dedicated_runtime_dependencies_kvrocks_and_nats(self) -> None:
+        isolated = (DEPLOY / "docker-compose.isolated.yml").read_text(encoding="utf-8")
+        dedicated = (DEPLOY / "docker-compose.dedicated-tenant.yml").read_text(encoding="utf-8")
+        base_env = parse_env_file((DEPLOY / ".env.example").read_text(encoding="utf-8"))
+        tenant_a_env = {
+            "TENANT_ISOLATION_ID": "tenant-alpha",
+            "TENANT_RAGFLOW_HTTP_PORT": "19381",
+            "TENANT_API_KEY_SECRET_FILE": "/run/secrets/alpha_api_key",
+            "TENANT_CRYPTO_KEY_SECRET_FILE": "/run/secrets/alpha_crypto_key",
+        }
+        tenant_b_env = {
+            "TENANT_ISOLATION_ID": "tenant-beta",
+            "TENANT_RAGFLOW_HTTP_PORT": "19382",
+            "TENANT_API_KEY_SECRET_FILE": "/run/secrets/beta_api_key",
+            "TENANT_CRYPTO_KEY_SECRET_FILE": "/run/secrets/beta_crypto_key",
+        }
+
+        iso_cfg = validate_isolated_compose_config(isolated, base_env, deploy_dir=DEPLOY)
+        ded_cfgs = validate_dedicated_tenant_compose_pair(
+            isolated, dedicated, base_env, [tenant_a_env, tenant_b_env], deploy_dir=DEPLOY
+        )
+        nats_pin = next(
+            d.pinned_ref for d in RAGFLOW_V1_1_0_PIN.dependencies if d.repository == "nats"
+        )
+        self.assertIn("2.14.2-alpine3.22@", nats_pin)
+        for cfg in (iso_cfg, *ded_cfgs):
+            api_svc = cfg["services"]["ragflow-api"]
+            kv_svc = cfg["services"]["kvrocks"]
+            nats_svc = cfg["services"]["nats"]
+            obj_svc = cfg["services"]["object-store"]
+            self.assertEqual(api_svc["environment"]["OS_HOST"], "opensearch")
+            self.assertEqual(api_svc["environment"]["KVROCKS_PORT"], "6379")
+            self.assertEqual(kv_svc["environment"]["KVROCKS_PORT"], "6379")
+            self.assertEqual(kv_svc["entrypoint"], ["/bin/sh", "/etc/kvrocks/entrypoint.sh"])
+            self.assertEqual(kv_svc["user"], "0:0")
+            self.assertIn("./kvrocks-entrypoint.sh:/etc/kvrocks/entrypoint.sh:ro", kv_svc["volumes"])
+            self.assertIn("kvrocks_data:/var/lib/kvrocks", kv_svc["volumes"])
+            self.assertIn("-p 6379", kv_svc["healthcheck"]["test"][1])
+            self.assertIn("${REDIS_PASSWORD}", kv_svc["healthcheck"]["test"][1])
+            self.assertIn("grep -qx PONG", kv_svc["healthcheck"]["test"][1])
+            self.assertEqual(nats_svc["image"], nats_pin)
+            self.assertEqual(nats_svc["command"], ["-js", "-sd", "/data", "--http_port", "8222"])
+            self.assertIn("nats_data:/data", nats_svc["volumes"])
+            self.assertEqual(
+                nats_svc["healthcheck"]["test"],
+                ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"],
+            )
+            self.assertEqual(obj_svc["command"], ["server", "--console-address", ":9001", "/data"])
+
+        # 負例：isolated 與 dedicated 兩種部署皆須拒收舊缺陷與錯誤修法
+        mutations = [
+            ("kvrocks_missing_entrypoint", 'entrypoint: ["/bin/sh", "/etc/kvrocks/entrypoint.sh"]\n', ""),
+            ("kvrocks_hc_default_port_6379_missing", "redis-cli -h 127.0.0.1 -p 6379 ping", "redis-cli ping"),
+            ("kvrocks_hc_no_pong_check", " | grep -qx PONG", ""),
+            ("kvrocks_port_mismatch", '      KVROCKS_PORT: "6379"\n      REDIS_PASSWORD:', '      KVROCKS_PORT: "6666"\n      REDIS_PASSWORD:'),
+            ("kvrocks_password_mismatch", "REDIS_PASSWORD: ${KVROCKS_PASSWORD:?KVROCKS_PASSWORD must be set via secret store}", "REDIS_PASSWORD: wrong-val"),
+            ("nats_scratch_image", nats_pin, "nats:2.14.2@sha256:bbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377"),
+            ("nats_cmd_shell_wget", '["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"]', '["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz >/dev/null"]'),
+            ("nats_broken_health_check_flag", '["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"]', '["CMD", "nats-server", "--health-check"]'),
+            ("nats_missing_js", 'command: ["-js", "-sd", "/data", "--http_port", "8222"]', 'command: ["-sd", "/data", "--http_port", "8222"]'),
+            ("nats_missing_sd_data", 'command: ["-js", "-sd", "/data", "--http_port", "8222"]', 'command: ["-js", "--http_port", "8222"]'),
+            ("nats_missing_volume_mount", "      - nats_data:/data\n", ""),
+            ("api_missing_os_host", "      OS_HOST: opensearch\n", ""),
+            ("object_store_missing_server_cmd", '    command: ["server", "--console-address", ":9001", "/data"]\n', ""),
+        ]
+        for label, old, new in mutations:
+            mutated = isolated.replace(old, new, 1)
+            self.assertNotEqual(mutated, isolated, f"mutation {label} did not apply")
+            with self.assertRaises(EnginePinError, msg=f"isolated should reject {label}"):
+                validate_isolated_compose_config(mutated, base_env, deploy_dir=DEPLOY)
+            with self.assertRaises(EnginePinError, msg=f"dedicated should reject {label}"):
+                validate_dedicated_tenant_compose_pair(
+                    mutated, dedicated, base_env, [tenant_a_env, tenant_b_env], deploy_dir=DEPLOY
+                )
+
+        # 負例：dedicated 缺少 nats_data 專屬卷隔離覆寫
+        ded_no_nats_vol = dedicated.replace(
+            '  nats_data:\n    name: "ragflow-nats-${TENANT_ISOLATION_ID}"\n', ""
+        )
+        self.assertNotEqual(ded_no_nats_vol, dedicated)
+        with self.assertRaises(EnginePinError):
+            validate_dedicated_tenant_compose_pair(
+                isolated, ded_no_nats_vol, base_env, [tenant_a_env, tenant_b_env], deploy_dir=DEPLOY
+            )
+
+    def test_kvrocks_entrypoint_script_rendering_and_healthcheck_auth_contract(self) -> None:
+        ep_script = DEPLOY / "kvrocks-entrypoint.sh"
+        isolated = (DEPLOY / "docker-compose.isolated.yml").read_text(encoding="utf-8")
+        base_env = parse_env_file((DEPLOY / ".env.example").read_text(encoding="utf-8"))
+        iso_cfg = validate_isolated_compose_config(isolated, base_env, deploy_dir=DEPLOY)
+        hc_cmd = iso_cfg["services"]["kvrocks"]["healthcheck"]["test"][1]
+        self.assertIn("${REDIS_PASSWORD}", hc_cmd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bin_dir = tmp_path / "bin"
+            data_dir = tmp_path / "kvrocks_data"
+            bin_dir.mkdir()
+            data_dir.mkdir()
+
+            # Stub kvrocks: record argv without starting a real daemon
+            args_file = tmp_path / "kvrocks_argv.txt"
+            fake_kvrocks = bin_dir / "kvrocks"
+            fake_kvrocks.write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{args_file}'\nexit 0\n",
+                encoding="utf-8",
+            )
+            fake_kvrocks.chmod(fake_kvrocks.stat().st_mode | stat.S_IXUSR)
+
+            base_proc_env = {
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "KVROCKS_DIR": str(data_dir),
+                "KVROCKS_PORT": "6379",
+            }
+
+            # 缺密碼必須失敗且不得執行 kvrocks
+            res_missing = subprocess.run(
+                ["/bin/sh", str(ep_script)],
+                env=base_proc_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_missing.returncode, 0)
+            self.assertFalse(args_file.exists())
+
+            # 含空白／引號／換行之密碼必須拒絕（防止 kvrocks.conf 指令注入）
+            for bad_pw in ("bad pass", 'bad"pw', "bad'pw", "bad\npw"):
+                res_bad = subprocess.run(
+                    ["/bin/sh", str(ep_script)],
+                    env=dict(base_proc_env, REDIS_PASSWORD=bad_pw),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res_bad.returncode, 0, f"should reject {bad_pw!r}")
+                self.assertFalse(args_file.exists())
+
+            # 合法密碼渲染 0600 設定檔並將 -c 與 --dir 傳給 kvrocks
+            good_pw = "Syn!Test-Pass_2026#99"
+            res_ok = subprocess.run(
+                ["/bin/sh", str(ep_script)],
+                env=dict(base_proc_env, REDIS_PASSWORD=good_pw),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            conf_path = data_dir / "kvrocks.conf"
+            self.assertTrue(conf_path.is_file())
+            self.assertEqual(stat.S_IMODE(conf_path.stat().st_mode), 0o600)
+            self.assertEqual(
+                conf_path.read_text(encoding="utf-8").splitlines(),
+                [
+                    "bind 0.0.0.0",
+                    "port 6379",
+                    f"dir {data_dir}",
+                    f"requirepass {good_pw}",
+                ],
+            )
+            self.assertEqual(
+                args_file.read_text(encoding="utf-8").splitlines(),
+                ["-c", str(conf_path), "--dir", str(data_dir)],
+            )
+
+            # Stub redis-cli: 依 kvrocks.conf 的實際 port/requirepass 驗證 healthcheck 指令
+            # （redis-cli 對認證失敗仍可能 exit 0 並印出 "(error) ERR invalid password"）
+            fake_cli = bin_dir / "redis-cli"
+            fake_cli.write_text(
+                f"""#!/usr/bin/env python3
+import pathlib, sys
+conf = {{}}
+for line in pathlib.Path({str(conf_path)!r}).read_text().splitlines():
+    parts = line.split(" ", 1)
+    if len(parts) == 2:
+        conf[parts[0]] = parts[1]
+import os
+port = "6379"
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] == "-p" and i + 1 < len(args):
+        port = args[i + 1]
+        i += 2
+    elif args[i] == "-h" and i + 1 < len(args):
+        i += 2
+    else:
+        i += 1
+if port != conf.get("port"):
+    print(f"Could not connect to Redis at 127.0.0.1:{{port}}: Connection refused", file=sys.stderr)
+    sys.exit(1)
+auth = os.environ.get("REDISCLI_AUTH", "")
+if not auth:
+    print("(error) NOAUTH Authentication required.")
+    sys.exit(0)
+if auth != conf.get("requirepass"):
+    print("(error) ERR invalid password")
+    sys.exit(0)
+print("PONG")
+""",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+            # 正確憑證 + port 6379 → healthcheck 通過 (exit 0)
+            hc_ok = subprocess.run(
+                ["/bin/sh", "-c", hc_cmd],
+                env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "REDIS_PASSWORD": good_pw},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(hc_ok.returncode, 0, hc_ok.stderr)
+
+            # 錯誤憑證 → 拒絕 (exit != 0)
+            hc_wrong = subprocess.run(
+                ["/bin/sh", "-c", hc_cmd],
+                env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "REDIS_PASSWORD": "wrong-password"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(hc_wrong.returncode, 0)
+
+            # 缺少憑證 → 拒絕 (exit != 0)
+            hc_empty = subprocess.run(
+                ["/bin/sh", "-c", hc_cmd],
+                env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "REDIS_PASSWORD": ""},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(hc_empty.returncode, 0)
+
+            # 模擬未掛 entrypoint（kvrocks 仍聽預設 6666）→ healthcheck 連 6379 失敗 (exit != 0)
+            conf_path.write_text("bind 0.0.0.0\nport 6666\n", encoding="utf-8")
+            hc_6666 = subprocess.run(
+                ["/bin/sh", "-c", hc_cmd],
+                env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "REDIS_PASSWORD": good_pw},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(hc_6666.returncode, 0)
 
     def test_env_example_and_gcp_topology_and_sbom(self) -> None:
         env_text = (DEPLOY / ".env.example").read_text(encoding="utf-8")

@@ -32,8 +32,8 @@
 | 文件檢索引擎（選配） | `infiniflow/infinity:v0.7.5-x64-v3@sha256:1ef4343acd44e99162d70a8ce45a73c235a5ec1cfa5e53a3a0a638b1cc17ece8` | `Apache-2.0` | 僅支援 x86-64 AVX2/v3 CPU |
 | 中繼資料 DB | `mysql:8.0.40@sha256:d58ac93387f644e4e040c636b8f50494e78e5afc27ca0a87348b2f577da2b7ff` | `GPL-2.0-only` | 隔離部署範本使用固定映像；GCP 正式環境改用 Cloud SQL MySQL 8.0 |
 | 物件儲存 | `pgsty/silo:RELEASE.2026-08-06T00-00-00Z@sha256:29a498b24669cae1fed11c1a2fb2b3d73c68829a0a9c0b14e71b386671d38fac` | `AGPL-3.0` | 上游替換 MinIO 之 S3 相容容器；**AGPL-3.0 具網路散布揭露義務，GCP 正式環境應改用 GCS 或經法務核准後再啟用** |
-| 快取／佇列 | `apache/kvrocks:2.16.0@sha256:9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7` | `Apache-2.0` | Go 服務層唯一快取／佇列後端 |
-| 訊息佇列 | `nats:2.14.2@sha256:bbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377` | `Apache-2.0` | API 與 ingestion worker 內部佇列 |
+| 快取／佇列 | `apache/kvrocks:2.16.0@sha256:9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7` | `Apache-2.0` | Go 服務層唯一快取／佇列後端；經 `deploy/ragflow/kvrocks-entrypoint.sh` 渲染 `port 6379` 與 `requirepass` |
+| 訊息佇列 | `nats:2.14.2-alpine3.22@sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32` | `Apache-2.0` | API 與 ingestion worker 內部 JetStream 佇列（`-js -sd /data --http_port 8222`）；選用官方 `2.14.2-alpine3.22` 以避免 `nats:2.14.2`（`FROM scratch`）無 shell/wget 且 `nats-server` `v2.14.2` 無 `--health-check` 旗標 |
 
 > [!WARNING]
 > 本專案 Python 核心 `db/requirements.txt` **未**新增任何 RAGFlow 或第三方套件（`connectors/ragflow/` 僅使用 Python 標準函式庫與既有內部契約）。RAGFlow 以獨立容器服務透過 HTTP API 接入。模型（embedding / rerank）之授權、權重來源與供應商條款須於 `VOICE-E2E-TRAVEL-01` 正式選型時補齊，目前標記為「未取得」。
