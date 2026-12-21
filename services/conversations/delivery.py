@@ -7,12 +7,12 @@ each submit/retry; a draft or an earlier successful check is never authority.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 import hashlib
 import json
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from db.repository import outbox_inbox_repository
 from db.repository.full_v1 import store_transaction
@@ -60,7 +60,6 @@ def _timestamp(value: object, name: str) -> None:
 
 
 def _uuid(value: object, name: str) -> None:
-    from uuid import UUID
     try:
         UUID(str(value))
     except (TypeError, ValueError, AttributeError) as exc:
@@ -92,18 +91,32 @@ def _recorded_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event
         (tenant_id, attempt_id),
     ).fetchone()
     if row is None:
-        return None
-    aggregate_type, aggregate_id, event_type, prior = row
+        # The first sender may still be in I/O or may have crashed before
+        # recording the provider result. Only receipt lookup is safe now.
+        started = conn.execute(
+            """SELECT payload FROM outbox_event
+               WHERE tenant_id=%s AND aggregate_type='CustomerReplyDispatch'
+                 AND aggregate_id=%s AND event_type='Conversation.DeliveryAttemptStarted'""",
+            (tenant_id, attempt_id),
+        ).fetchone()
+        if started is None:
+            return None
+        prior = started[0]
+    else:
+        aggregate_type, aggregate_id, event_type, prior = row
+        if (aggregate_type != "CustomerReplyDelivery" or str(aggregate_id) != reply_event_id
+                or event_type != "Conversation.DeliveryAttemptRecorded"):
+            raise ValueError("delivery attempt replay conflict")
     if isinstance(prior, str):
         prior = json.loads(prior)
     expected = {"reply_event_id": reply_event_id, "attempt_id": attempt_id,
                 "retry_key": retry_key, "correlation_id": correlation_id,
                 "payload_hash": _payload_hash(payload)}
-    if (aggregate_type != "CustomerReplyDelivery" or str(aggregate_id) != reply_event_id
-            or event_type != "Conversation.DeliveryAttemptRecorded"
-            or not isinstance(prior, dict)
+    if (not isinstance(prior, dict)
             or any(prior.get(key) != value for key, value in expected.items())):
         raise ValueError("delivery attempt replay conflict")
+    if row is None:
+        return DeliveryReceipt("UNKNOWN", None, None, prior["occurred_at"], prior["received_at"])
     return DeliveryReceipt(prior["status"], prior.get("provider_message_id"), prior.get("provider_version"),
                            prior["occurred_at"], prior["received_at"])
 
@@ -196,65 +209,65 @@ def submit_customer_reply(
     if type(tenant_id) is not str or not tenant_id:
         raise ValueError("binding tenant_id is required")
 
-    # Do not retain a DB lock over provider I/O.  Each side gets a short
-    # store transaction; a handoff/revocation between them is recorded by the
-    # receipt, never hidden by a long-lived row lock.
-    with store_transaction(conn, tenant_id=tenant_id, actor_id=binding["owner"]["id"]):
-        recorded = _recorded_attempt(
-            conn, tenant_id=tenant_id, attempt_id=attempt_id, reply_event_id=reply_event_id,
-            retry_key=retry_key, correlation_id=correlation_id, payload=payload,
-        )
-        if recorded is not None:
-            # An UNKNOWN receipt is never a resend signal.  The optional
-            # callback is a provider receipt lookup, not a delivery callback.
-            # Its result is appended below as a reconciliation fact.
-            pass
-        else:
+    actor_id = binding["owner"]["id"]
+    attempt_key = f"delivery-attempt:{UUID(tenant_id)}:{UUID(attempt_id)}"
+    reply_key = f"delivery-reply:{UUID(tenant_id)}:{UUID(reply_event_id)}"
+    identifiers = dict(tenant_id=tenant_id, attempt_id=attempt_id,
+                       reply_event_id=reply_event_id, correlation_id=correlation_id)
+    body = {"reply_event_id": reply_event_id, "attempt_id": attempt_id,
+            "retry_key": retry_key, "correlation_id": correlation_id,
+            "payload_hash": _payload_hash(payload)}
+
+    def lock(key: str) -> None:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+
+    # Serialize the first decision even if the same attempt races with a
+    # different reply. Commit the claim and release all locks before I/O.
+    with store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+        lock(attempt_key)
+        recorded = _recorded_attempt(conn, **identifiers, retry_key=retry_key, payload=payload)
+        if recorded is None:
             _authorize_delivery(conn, binding, tenant_id)
-    if recorded is not None:
-        if recorded.status != "UNKNOWN":
-            return recorded
-        with store_transaction(conn, tenant_id=tenant_id, actor_id=binding["owner"]["id"]):
-            prior_reconciliation = _reconciled_attempt(
-                conn, tenant_id=tenant_id, attempt_id=attempt_id, reply_event_id=reply_event_id,
-                correlation_id=correlation_id,
+            started_at = database_now(conn)
+            outbox_inbox_repository.append_next_outbox_event(
+                conn, tenant_id=tenant_id, event_id=str(uuid4()), aggregate_type="CustomerReplyDispatch",
+                aggregate_id=attempt_id, event_type="Conversation.DeliveryAttemptStarted",
+                schema_version="1.0", payload={**body, "occurred_at": occurred_at, "received_at": started_at},
+                occurred_at=started_at, causation_id=reply_event_id, correlation_id=correlation_id,
             )
-        if prior_reconciliation is not None:
-            return prior_reconciliation
-        if reconcile_unknown is None:
-            return recorded
-        reconciled = reconcile_unknown()
-        if reconciled is None:
-            return recorded
-        _validate_receipt(reconciled, reconciliation=True)
-        with store_transaction(conn, tenant_id=tenant_id, actor_id=binding["owner"]["id"]):
-            _append_reconciliation(conn, tenant_id=tenant_id, reply_event_id=reply_event_id,
-                                   attempt_id=attempt_id, correlation_id=correlation_id, receipt=reconciled)
-        return reconciled
-    receipt = submit()
-    _validate_receipt(receipt)
-    body = {
-        "reply_event_id": reply_event_id, "attempt_id": attempt_id, "retry_key": retry_key,
-        "correlation_id": correlation_id, "payload_hash": _payload_hash(payload),
-        "provider_message_id": receipt.provider_message_id, "provider_version": receipt.provider_version,
-        "status": receipt.status, "occurred_at": receipt.occurred_at,
-        "received_at": receipt.received_at,
-    }
-    with store_transaction(conn, tenant_id=tenant_id, actor_id=binding["owner"]["id"]):
-        outbox_inbox_repository.append_next_outbox_event(
-            conn, tenant_id=tenant_id, event_id=attempt_id, aggregate_type="CustomerReplyDelivery",
-            aggregate_id=reply_event_id, event_type="Conversation.DeliveryAttemptRecorded",
-            schema_version="1.0", payload=body, occurred_at=receipt.received_at,
-            causation_id=reply_event_id, correlation_id=correlation_id,
-        )
-    # UNKNOWN is durable before any lookup.  A missing lookup result preserves
-    # the receipt and makes a later retry reconcile rather than submit again.
-    if receipt.status == "UNKNOWN" and reconcile_unknown is not None:
-        reconciled = reconcile_unknown()
-        if reconciled is not None:
-            _validate_receipt(reconciled, reconciliation=True)
-            with store_transaction(conn, tenant_id=tenant_id, actor_id=binding["owner"]["id"]):
-                _append_reconciliation(conn, tenant_id=tenant_id, reply_event_id=reply_event_id,
-                                       attempt_id=attempt_id, correlation_id=correlation_id, receipt=reconciled)
-            return reconciled
-    return receipt
+        else:
+            resolved = _reconciled_attempt(conn, **identifiers)
+            if resolved is not None:
+                return resolved
+
+    if recorded is None:
+        recorded = _validate_receipt(submit())
+        with store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+            # append_next_outbox_event allocates sequence per reply.
+            lock(reply_key)
+            outbox_inbox_repository.append_next_outbox_event(
+                conn, tenant_id=tenant_id, event_id=attempt_id, aggregate_type="CustomerReplyDelivery",
+                aggregate_id=reply_event_id, event_type="Conversation.DeliveryAttemptRecorded",
+                schema_version="1.0", payload={**body, **asdict(recorded)}, occurred_at=recorded.received_at,
+                causation_id=reply_event_id, correlation_id=correlation_id,
+            )
+            resolved = _reconciled_attempt(conn, **identifiers)
+            if resolved is not None:
+                return resolved
+
+    if recorded.status != "UNKNOWN" or reconcile_unknown is None:
+        return recorded
+    result = reconcile_unknown()
+    if result is None:
+        return recorded
+    reconciled = _validate_receipt(result, reconciliation=True)
+    with store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+        lock(reply_key)
+        resolved = _reconciled_attempt(conn, **identifiers)
+        if resolved is not None:
+            return resolved
+        current = _recorded_attempt(conn, **identifiers, retry_key=retry_key, payload=payload)
+        if current is not None and current.status != "UNKNOWN":
+            return current
+        _append_reconciliation(conn, **identifiers, receipt=reconciled)
+    return reconciled

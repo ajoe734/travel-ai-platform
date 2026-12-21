@@ -6,7 +6,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 
-from db.repository import full_v1
+from db.repository import db, full_v1
 from db.repository.full_v1 import thread_scope
 from db.seeds import full_v1 as seed
 from services.conversations.delivery import DeliveryReceipt, submit_customer_reply
@@ -75,6 +75,9 @@ def test_delivery_rechecks_app_role_grant_and_lease_and_replays_attempt(conn, de
     # before the provider callback can run.
     with pytest.raises(ValueError, match="delivery attempt replay conflict"):
         submit_customer_reply(conn, **(kwargs | {"reply_event_id": uid()}))
+    for change in ({"payload": {"text": "changed"}}, {"retry_key": "changed"}, {"correlation_id": uid()}):
+        with pytest.raises(ValueError, match="delivery attempt replay conflict"):
+            submit_customer_reply(conn, **(kwargs | change))
     assert sent == ["provider"]
     with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
         event = conn.execute(
@@ -235,3 +238,49 @@ def test_queue_customer_reply_rejects_subject_not_bound_to_grant(conn, delivery_
             reply_kwargs={"locale": "zh-TW", "purpose": "COMPLAINT", "scale_for": lambda *_: 0},
             reply_binding=binding,
         )
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_inflight_replay_and_restart_do_not_resend(conn, app_database_url, delivery_scope, interrupted):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    _, _, binding, _ = delivery_scope
+    entered, release = Event(), Event()
+    calls = []
+    final = DeliveryReceipt("DELIVERED", "mock-id", "v1", "2026-12-21T10:00:01Z", "2026-12-21T10:00:02Z")
+
+    def provider():
+        calls.append("send")
+        entered.set()
+        assert release.wait(15)
+        if interrupted:
+            raise TimeoutError("receipt lost")
+        return final
+
+    kwargs = dict(binding=binding, reply_event_id=uid(), attempt_id=uid(), retry_key="restart",
+                  correlation_id=uid(), payload={"text": "test"}, occurred_at="2026-12-21T10:00:00Z",
+                  submit=provider)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(submit_customer_reply, conn, **kwargs)
+        try:
+            assert entered.wait(10)
+            with db.connect(app_database_url) as second:
+                second.execute("SET statement_timeout = '5s'")
+                second.commit()
+                assert submit_customer_reply(second, **kwargs).status == "UNKNOWN"
+                with pytest.raises(ValueError, match="replay conflict"):
+                    submit_customer_reply(second, **(kwargs | {"payload": {"text": "other"}}))
+        finally:
+            release.set()
+        if interrupted:
+            with pytest.raises(TimeoutError, match="receipt lost"):
+                first.result()
+        else:
+            assert first.result() == final
+    with db.connect(app_database_url) as restarted:
+        if interrupted:
+            assert submit_customer_reply(restarted, **kwargs).status == "UNKNOWN"
+            assert submit_customer_reply(restarted, **kwargs, reconcile_unknown=lambda: final) == final
+        assert submit_customer_reply(restarted, **kwargs) == final
+    assert calls == ["send"]
