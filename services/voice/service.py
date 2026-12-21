@@ -22,6 +22,7 @@ from .media import TEXT, MediaPolicy, PolicyLookup, policy_for
 from .query_progress import apply_progress
 from .transfer_followup import GrantLookup, retain_followup
 from .validation import confirmed_fields_are_valid, payment_link_is_safe
+from .thread_binding import TrustedVoiceBinding, bind_voice_session
 
 
 def _id() -> str:
@@ -53,6 +54,26 @@ class VoiceService:
             raise VoiceSessionNotFound("case not found")
         self._require_live(tenant_id, case["id"])
         return voice_repository.create_session(conn, tenant_id=tenant_id, session_id=_id(), case_id=case_id, transport=transport, provider_session_ref=provider_session_ref, recording_policy=recording_policy, recording_status="NOTICE_GIVEN" if recording_notice_given is True else "NOT_REQUESTED", case_owner_revision=case["owner_revision"])
+
+    def create_thread_bound_session(
+            self, conn: Any, *, binding: TrustedVoiceBinding, transport: str,
+            provider_session_ref: str, recording_policy: dict[str, Any],
+            recording_notice_given: bool,
+    ) -> dict[str, Any]:
+        """建立或重播可信 Voice gateway 已解析的 Thread/Case 綁定。
+
+        Gateway 必須先完成渠道帳號與路由解析，才可組出 ``binding``；這裡不
+        接受電話號碼、顯示名稱或模型輸出的 tenant/case。先取得既有 Thread
+        advisory lock，再在同一 PostgreSQL transaction 依序建立 VoiceSession 和
+        ChannelSession。重送回傳原 VoiceSession，不會建立第二筆 Case 或交易。
+        """
+        with conn.transaction():
+            return bind_voice_session(
+                conn, voice_service=self, binding=binding, transport=transport,
+                provider_session_ref=provider_session_ref,
+                recording_policy=recording_policy,
+                recording_notice_given=recording_notice_given,
+            )
 
     def _require_live(self, tenant_id: str, case_id: str) -> MediaPolicy:
         policy = policy_for(self._media_policy, tenant_id, case_id)
