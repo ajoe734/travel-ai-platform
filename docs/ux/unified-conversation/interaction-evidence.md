@@ -1,11 +1,17 @@
 # Full V1 互動元件與證據對照
 
-版本：FV1-INTERACTION-DESIGN-DEV｜2026-12-21。基線：`origin/dev`
-`61c0ff952063e26030b0a564e5817e04431f4393`；設計需求為
+版本：FV1-INTERACTION-DESIGN-DEV-2｜2026-12-21。程式核對基線：`origin/dev`
+`aca588979459d56cce566f690c4edcae1969a5d7`（含 #311，並確認指定的
+`f8e4962b6d3b697ebe5066bcfba9282c88c42a6c` 為其祖先）；設計需求為
 [Design Specification 1.0](../google-design-specification.md)。本文件承接母卡
 `FV1-INTERACTION-DESIGN` 的開發期核對，並在
 [Google 設計交付與審查表](../google-design-review.md#7-開發期元件與互動證據補充fv1-interaction-design-dev)
 留下接回位置。
+
+本卡不改母卡候選或外部驗收；補驗 `application.mjs` 至正式 WSGI 的操作契約，細節、
+逐項 assertion 與可重跑步驟見
+[application-review.md](application-review.md)。該文件明確把 injected-domain Node loop、
+記憶體 WSGI adapter 與實機／外部環境分開，不能以其中任一較窄結果認列另一層。
 
 ## 判讀範圍
 
@@ -135,3 +141,16 @@ Node 與 repository checks 已在本輪退修文件寫入後重新執行；最�
 
 Google 設計、真實連結／尺寸／設計版本、browser、裝置、audio、DB、API、worker、
 provider 和正式驗收仍為 `NOT RUN`，需由擁有相應環境的後續工作留下同 SHA 證據。
+
+## DEV-2 補驗接回點
+
+本卡新增的 [application review](application-review.md) 已把先前表格沒有逐項列出的
+正式 adapter→WSGI 交界拆開：四種非法 proposal 欄位零 `POST`、有效 proposal 的
+`WAITING_INPUT`、決策 options、revision／payload hash／nonce／idempotency key 綁定、
+提交後 `RUNNING`，以及 partner／traveler 的可讀投影與 traveler 對 merchant work
+`DENIED`。本機 Node `v24.22.3` 的 controller suite 為 48 pass；本機 Python `3.12.3`
+沒有 `pytest`，所以指定 Python 命令退出 1，未把它誤列為 pass。相同未變更 source 的
+#311 hosted validate run `50719979396`（commit `684c7fc604a9522745b74d9efb6ddc72466c464d`）
+有 `test_application_client`、`test_interaction_journeys` 各一項 `PASSED`；它是可追溯的
+CI 證據，並非本卡候選的 CI。Google 設計、完整 Timeline、實機／browser／裝置、真實
+DB／provider 與母卡驗收仍待原卡及後續同 SHA 證據。
