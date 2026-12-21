@@ -1,11 +1,18 @@
 """Synthetic contract tests for the configurable official-adapter boundary."""
 from dataclasses import replace
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+import base64
+import json
+import pickle
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
 from connectors.errors import BusinessKeyConflictError, ProviderNotConfiguredError
-from connectors.idempotency import IdempotencyStore
+from connectors.idempotency import IdempotencySnapshot, IdempotencyStore, request_hash
 from connectors.providers.capability_receipt import issue_capability_receipt
 from connectors.providers.controlled import ControlledProviderAdapter, ProviderAccount, ProviderAdapterConfig
 from connectors.types import (
@@ -19,6 +26,7 @@ from services.onboarding.readiness import inspect_operation
 
 NOW = "2026-12-21T00:00:00Z"
 ACCOUNT = ProviderAccount("tenant-a", "store-a", "account-a", "sandbox", "contract-1", "api-2026-12", NOW)
+ROOT = Path(__file__).resolve().parents[3]
 
 
 def descriptor(key, side_effect):
@@ -60,6 +68,29 @@ def adapter(transport=None, *, selected=True, capabilities=None, account=ACCOUNT
         transport,
         ledger,
     )
+
+
+def _fresh_process_record(snapshot: IdempotencySnapshot, capability_key: str, business_key: str) -> dict:
+    """Read a pickled snapshot in a fresh interpreter, never passing a lock."""
+    encoded = base64.b64encode(pickle.dumps(snapshot)).decode("ascii")
+    scope = json.dumps(["tenant-a", "account-a", "sandbox", capability_key, business_key, "store-a"])
+    probe = """
+import base64, json, pickle, sys
+from connectors.idempotency import IdempotencyStore
+snapshot = pickle.loads(base64.b64decode(sys.argv[1]))
+record = IdempotencyStore.from_snapshot(snapshot).get(*json.loads(sys.argv[2]))
+print(json.dumps({
+    'request_hash': record.request_hash,
+    'external_reference': record.external_reference,
+    'result_status': record.result.status,
+    'created_count': record.created_count,
+    'call_count': record.call_count,
+}))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", probe, encoded, scope], cwd=ROOT, check=True, text=True, capture_output=True, timeout=15,
+    )
+    return json.loads(completed.stdout)
 
 
 def test_unselected_provider_is_inventory_only_and_cannot_call_transport():
@@ -199,6 +230,60 @@ def test_restart_with_shared_ledger_reconciles_pending_without_double_booking():
     assert restarted.reconcile("tenant-a", "store-a", "booking.create", "booking.lookup", "book-1", NOW).status == "SUCCEEDED"
     assert restarted.dispatch("tenant-a", "store-a", "booking.create", "book-1", {}, NOW).status == "SUCCEEDED"
     assert len(transport.dispatches) == 1
+
+
+def test_two_ledger_snapshots_round_trip_across_spawn_with_original_keys_and_results():
+    """A restart receives records, never the source process's RLock."""
+    booking_transport = Transport(Unknown("booking-token", "TIMEOUT", "synthetic:accepted", NOW, "booking-ext"))
+    refund_transport = Transport(Unknown("refund-token", "TIMEOUT", "synthetic:accepted", NOW, "refund-ext"))
+    booking_ledger, refund_ledger = IdempotencyStore(), IdempotencyStore()
+    booking = adapter(booking_transport, ledger=booking_ledger)
+    refund = adapter(refund_transport, ledger=refund_ledger, capabilities={
+        "refund.create": descriptor("refund.create", SideEffect.WRITE),
+        "refund.lookup": descriptor("refund.lookup", SideEffect.READ),
+    })
+    booking.dispatch("tenant-a", "store-a", "booking.create", "booking-key", {"room": "r"}, NOW)
+    refund.dispatch("tenant-a", "store-a", "refund.create", "refund-key", {"amount": 10}, NOW)
+
+    booking_snapshot, refund_snapshot = booking_ledger.snapshot(), refund_ledger.snapshot()
+    assert pickle.loads(pickle.dumps(booking_snapshot)) == booking_snapshot
+    assert pickle.loads(pickle.dumps(refund_snapshot)) == refund_snapshot
+    booking_after = _fresh_process_record(booking_snapshot, "booking.create", "booking-key")
+    refund_after = _fresh_process_record(refund_snapshot, "refund.create", "refund-key")
+    assert booking_after == {
+        "request_hash": request_hash({"room": "r"}), "external_reference": "booking-ext", "result_status": "UNKNOWN",
+        "created_count": 1, "call_count": 1,
+    }
+    assert refund_after == {
+        "request_hash": request_hash({"amount": 10}), "external_reference": "refund-ext", "result_status": "UNKNOWN",
+        "created_count": 1, "call_count": 1,
+    }
+    with pytest.raises(BusinessKeyConflictError):
+        IdempotencyStore.from_snapshot(refund_snapshot).reuse(
+            "tenant-a", "account-a", "sandbox", "refund.create", "refund-key", request_hash({"amount": 11}), "store-a"
+        )
+
+
+def test_snapshot_restore_keeps_unknown_reconcile_only_and_concurrent_retries_dispatch_once():
+    class BlockingTransport(Transport):
+        def dispatch(self, operation, business_key, payload, now):
+            self.dispatches.append((operation, business_key, payload, now))
+            return Unknown("token", "TIMEOUT", "synthetic:accepted", now, "external-1")
+
+    transport = BlockingTransport(None)
+    subject = adapter(transport)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(
+            lambda _: subject.dispatch("tenant-a", "store-a", "booking.create", "same-key", {"room": "r"}, NOW),
+            range(2),
+        ))
+    assert len(transport.dispatches) == 1
+    assert all(result.status == "UNKNOWN" for result in results)
+
+    restored = adapter(transport, ledger=IdempotencyStore.from_snapshot(subject._ledger.snapshot()))
+    assert restored.dispatch("tenant-a", "store-a", "booking.create", "same-key", {"room": "r"}, NOW).status == "UNKNOWN"
+    assert len(transport.dispatches) == 1
+    assert restored.reconcile("tenant-a", "store-a", "booking.create", "booking.lookup", "same-key", NOW).status == "SUCCEEDED"
 
 
 def test_provider_partial_success_payload_is_preserved_without_implicit_retry():

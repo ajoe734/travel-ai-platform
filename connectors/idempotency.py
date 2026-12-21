@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from copy import deepcopy
 from dataclasses import dataclass
 from threading import RLock
 
@@ -43,10 +44,59 @@ class DispatchRecord:
     call_count: int = 1
 
 
+@dataclass(frozen=True)
+class IdempotencySnapshot:
+    """Pickle-safe ledger state for a process handoff or recovery rehearsal.
+
+    A snapshot deliberately contains records only.  ``RLock`` is a local
+    concurrency primitive, not ledger state: transferring it to a spawned
+    process both fails to serialize and would incorrectly imply that a lock
+    can coordinate two independent processes.  Durable deployments must use
+    their ENG-02 store; this value is the explicit process-boundary handoff
+    for this in-memory SDK fixture.
+    """
+
+    records: tuple[tuple[tuple[str, str, str, str, str, str | None], DispatchRecord], ...]
+
+
 class IdempotencyStore:
     def __init__(self) -> None:
         self._records: dict[tuple[str, str, str, str, str, str | None], DispatchRecord] = {}
         self._lock = RLock()
+
+    def snapshot(self) -> IdempotencySnapshot:
+        """Capture an independent, consistent record image under the lock.
+
+        Callers may pass the returned image to a spawned process.  The image
+        never exposes this store's lock or mutable record instances.
+        """
+        with self._lock:
+            return IdempotencySnapshot(tuple(
+                (key, deepcopy(record)) for key, record in self._records.items()
+            ))
+
+    def restore(self, snapshot: IdempotencySnapshot) -> None:
+        """Replace records from a snapshot while retaining this process's lock."""
+        if not isinstance(snapshot, IdempotencySnapshot):
+            raise TypeError("snapshot must be an IdempotencySnapshot")
+        restored: dict[tuple[str, str, str, str, str, str | None], DispatchRecord] = {}
+        for key, record in snapshot.records:
+            if (not isinstance(key, tuple) or len(key) != 6
+                    or not all(isinstance(value, str) for value in key[:5])
+                    or (key[5] is not None and not isinstance(key[5], str))):
+                raise ValueError("snapshot contains an invalid idempotency key")
+            if not isinstance(record, DispatchRecord):
+                raise TypeError("snapshot contains an invalid dispatch record")
+            restored[key] = deepcopy(record)
+        with self._lock:
+            self._records = restored
+
+    @classmethod
+    def from_snapshot(cls, snapshot: IdempotencySnapshot) -> "IdempotencyStore":
+        """Restore records into a new store with a new process-local lock."""
+        store = cls()
+        store.restore(snapshot)
+        return store
 
     @staticmethod
     def _key(
