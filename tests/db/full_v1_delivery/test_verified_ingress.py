@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from threading import Barrier, Lock
+from threading import Event, Lock
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -51,6 +52,21 @@ class CountingResolver:
 class RejectingResolver:
     def resolve(self, message):
         raise RuntimeError("continuation apply failed")
+
+
+class BlockingResolver(CountingResolver):
+    """Pause the first continuation after durable insert but before commit."""
+
+    def __init__(self, tenant_id: str, case_id: str, account_id: str):
+        super().__init__(tenant_id, case_id, account_id)
+        self.resolving = Event()
+        self.release = Event()
+
+    def resolve(self, message):
+        view = super().resolve(message)
+        self.resolving.set()
+        assert self.release.wait(timeout=10), "test did not release first ingress transaction"
+        return view
 
 
 def _ingress(tenant_id: str, *, account_id: str | None = None, source: str = "source-1", raw=None):
@@ -95,7 +111,7 @@ def _ingress(tenant_id: str, *, account_id: str | None = None, source: str = "so
     return StaticVerifier(VerifiedTextIngress(adapter, envelope, binding, account_id)), case_id, account_id
 
 
-def _ack_after_committed_read(app_database_url, tenant_id, source_event_id, acknowledgements):
+def _ack_after_committed_read(app_database_url, tenant_id, source_event_id, acknowledgements, ack_lock):
     def acknowledge(receipt):
         # ACK is intentionally outside ingress's transaction.  A new session
         # must see the durable result, rather than relying on the sender's
@@ -107,8 +123,9 @@ def _ack_after_committed_read(app_database_url, tenant_id, source_event_id, ackn
                        WHERE tenant_id=%s AND producer='trusted-web' AND source_event_id=%s""",
                     (tenant_id, source_event_id),
                 ).fetchone()
-        assert row is not None and row[1] == "PROCESSED"
-        acknowledgements.append(receipt.outcome)
+        assert row == (receipt.inbox_event_id, "PROCESSED")
+        with ack_lock:
+            acknowledgements.append(receipt.outcome)
 
     return acknowledge
 
@@ -129,41 +146,61 @@ def _receive(conn, verifier, resolver, *, inbox_event_id, acknowledge):
 def _inbox_rows(conn, tenant_id):
     with db.tenant_transaction(conn, tenant_id):
         return conn.execute(
-            "SELECT id::text, raw_hash, processing_status FROM inbox_event WHERE tenant_id=%s ORDER BY id",
-            (tenant_id,),
+            "SELECT id::text, raw_hash, processing_status FROM inbox_event ORDER BY id",
         ).fetchall()
+
+
+def _wait_for_blocker(observer, second_pid, future):
+    """Prove the second app connection waits for the first transaction lock."""
+    deadline = monotonic() + 10
+    while monotonic() < deadline:
+        if future.done():
+            pytest.fail(f"second ingress returned before first commit: {future.result()}")
+        if observer.execute(
+            "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", (second_pid,),
+        ).fetchone()[0]:
+            return
+        sleep(0.01)
+    pytest.fail("second ingress did not wait for first transaction")
 
 
 def test_concurrent_same_verified_source_continues_once_and_ack_reads_committed_result(
     conn, app_database_url, tenant_a,
 ):
     verifier, case_id, account_id = _ingress(tenant_a)
-    resolver = CountingResolver(tenant_a, case_id, account_id)
+    resolver = BlockingResolver(tenant_a, case_id, account_id)
     event_ids = [str(uuid4()), str(uuid4())]
     acknowledgements: list[str] = []
-    barrier = Barrier(2)
+    ack_lock = Lock()
 
-    def submit(event_id):
-        with db.connect(app_database_url) as worker:
-            barrier.wait(timeout=10)
-            return _receive(
-                worker,
-                verifier,
-                resolver,
-                inbox_event_id=event_id,
-                acknowledge=_ack_after_committed_read(app_database_url, tenant_a, "source-1", acknowledgements),
-            )
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(submit, event_id) for event_id in event_ids]
-        results = [future.result(timeout=20) for future in futures]
+    with db.connect(app_database_url) as first, db.connect(app_database_url) as second, ThreadPoolExecutor(max_workers=2) as pool:
+        first_future = pool.submit(
+            _receive, first, verifier, resolver,
+            inbox_event_id=event_ids[0],
+            acknowledge=_ack_after_committed_read(
+                app_database_url, tenant_a, "source-1", acknowledgements, ack_lock,
+            ),
+        )
+        assert resolver.resolving.wait(timeout=10), "first ingress did not reach resolver"
+        second_future = pool.submit(
+            _receive, second, verifier, resolver,
+            inbox_event_id=event_ids[1],
+            acknowledge=_ack_after_committed_read(
+                app_database_url, tenant_a, "source-1", acknowledgements, ack_lock,
+            ),
+        )
+        with conn.transaction():
+            _wait_for_blocker(conn, second.info.backend_pid, second_future)
+        resolver.release.set()
+        results = [first_future.result(timeout=20), second_future.result(timeout=20)]
 
     assert sorted(result.receipt.outcome for result in results) == ["CREATED", "DUPLICATE"]
     assert sum(result.continuation is not None for result in results) == 1
     assert resolver.calls == ["source-1"]
     assert sorted(acknowledgements) == ["CREATED", "DUPLICATE"]
     rows = _inbox_rows(conn, tenant_a)
-    assert len(rows) == 1 and rows[0][2] == "PROCESSED"
+    assert len(rows) == 1 and rows[0] == (event_ids[0], results[0].mapped.capture.raw_hash, "PROCESSED")
+    assert {result.receipt.inbox_event_id for result in results} == {event_ids[0]}
 
 
 def test_apply_failure_rolls_back_formal_submission_and_never_acknowledges(conn, app_database_url, tenant_a):
@@ -183,10 +220,7 @@ def test_apply_failure_rolls_back_formal_submission_and_never_acknowledges(conn,
     assert acknowledgements == []
     # A different real connection proves rollback left no retry-looking row.
     with db.connect(app_database_url) as reader:
-        with db.tenant_transaction(reader, tenant_a):
-            assert reader.execute(
-                "SELECT id FROM inbox_event WHERE tenant_id=%s AND id=%s", (tenant_a, event_id)
-            ).fetchone() is None
+        assert _inbox_rows(reader, tenant_a) == []
 
 
 def test_ack_loss_reopens_connection_reacks_durable_duplicate_without_second_continuation(
@@ -196,9 +230,11 @@ def test_ack_loss_reopens_connection_reacks_durable_duplicate_without_second_con
     resolver = CountingResolver(tenant_a, case_id, account_id)
     first_event_id, retry_event_id = str(uuid4()), str(uuid4())
     acknowledgements: list[str] = []
+    ack_lock = Lock()
 
     def lost_ack(receipt):
-        _ack_after_committed_read(app_database_url, tenant_a, "source-1", acknowledgements)(receipt)
+        assert receipt.inbox_event_id == first_event_id
+        _ack_after_committed_read(app_database_url, tenant_a, "source-1", acknowledgements, ack_lock)(receipt)
         raise ConnectionError("provider ACK timed out")
 
     with db.connect(app_database_url) as first:
@@ -213,12 +249,19 @@ def test_ack_loss_reopens_connection_reacks_durable_duplicate_without_second_con
             verifier,
             resolver,
             inbox_event_id=retry_event_id,
-            acknowledge=_ack_after_committed_read(app_database_url, tenant_a, "source-1", acknowledgements),
+            acknowledge=_ack_after_committed_read(
+                app_database_url, tenant_a, "source-1", acknowledgements, ack_lock,
+            ),
         )
 
     assert result.receipt.outcome == "DUPLICATE" and result.continuation is None
+    assert result.receipt.inbox_event_id == first_event_id and result.acknowledged
     assert resolver.calls == ["source-1"]
     assert acknowledgements == ["CREATED", "DUPLICATE"]
+    with db.connect(app_database_url) as reader:
+        assert _inbox_rows(reader, tenant_a) == [
+            (first_event_id, result.mapped.capture.raw_hash, "PROCESSED"),
+        ]
 
 
 def test_changed_same_key_keeps_conflict_evidence_without_ack_or_overwrite(conn, app_database_url, tenant_a):
@@ -228,13 +271,16 @@ def test_changed_same_key_keeps_conflict_evidence_without_ack_or_overwrite(conn,
     )
     resolver = CountingResolver(tenant_a, case_id, account_id)
     acknowledgements: list[str] = []
+    ack_lock = Lock()
     first_id, conflict_id = str(uuid4()), str(uuid4())
     first = _receive(
         conn,
         first_verifier,
         resolver,
         inbox_event_id=first_id,
-        acknowledge=_ack_after_committed_read(app_database_url, tenant_a, "same-source", acknowledgements),
+        acknowledge=_ack_after_committed_read(
+            app_database_url, tenant_a, "same-source", acknowledgements, ack_lock,
+        ),
     )
     conflict = _receive(
         conn,
@@ -263,16 +309,27 @@ def test_same_source_isolated_by_tenant_and_each_ack_reads_its_own_commit(
     conn, app_database_url, tenant_a, tenant_b,
 ):
     acknowledgements: list[str] = []
+    ack_lock = Lock()
+    shared_account_id = str(uuid4())
+    expected_rows = {}
     for tenant_id in (tenant_a, tenant_b):
-        verifier, case_id, account_id = _ingress(tenant_id, source="shared-source", raw={"body": "same"})
+        verifier, case_id, account_id = _ingress(
+            tenant_id, account_id=shared_account_id, source="shared-source", raw={"body": "same"},
+        )
         event_id = str(uuid4())
         result = _receive(
             conn,
             verifier,
             CountingResolver(tenant_id, case_id, account_id),
             inbox_event_id=event_id,
-            acknowledge=_ack_after_committed_read(app_database_url, tenant_id, "shared-source", acknowledgements),
+            acknowledge=_ack_after_committed_read(
+                app_database_url, tenant_id, "shared-source", acknowledgements, ack_lock,
+            ),
         )
         assert result.receipt.outcome == "CREATED"
-        assert _inbox_rows(conn, tenant_id) == [(event_id, result.mapped.capture.raw_hash, "PROCESSED")]
+        expected_rows[tenant_id] = [(event_id, result.mapped.capture.raw_hash, "PROCESSED")]
+    # Each RLS-scoped read sees exactly its own committed key, even though
+    # account/environment/producer/source are otherwise identical.
+    assert _inbox_rows(conn, tenant_a) == expected_rows[tenant_a]
+    assert _inbox_rows(conn, tenant_b) == expected_rows[tenant_b]
     assert acknowledgements == ["CREATED", "CREATED"]
