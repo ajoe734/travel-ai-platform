@@ -569,6 +569,20 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      `header.active_work?.id === continuation.workId` 核對，與 `continuationCurrent()` 同一
      道理。完整修正細節見[時間線消費契約](../../specs/full_v1/application/timeline.md)
      「Codex 七輪獨審 `bd594f0` 退修」節。
+- **v2.8 修訂**（Codex 八輪獨審 `bd594f0`→`b5ae2ab` 退修）：
+  1. **P0**：七輪修正只在 `returnToAiConfirmed()` 補了 `active_work` 核對，沒有像
+     `continuationCurrent()` 一樣同時核對 `active_case`——同一個 Thread 上，別的操作把
+     `active_case` 換成別的 Case，或解除關聯變成 `UNKNOWN`／`null`（`active_work` 維持不變），
+     `ownership` 轉移形狀與 `active_work` 都吻合，仍會被誤判成這次 `w1` 的 `return-to-ai`
+     真的生效，悄悄 `forget()` 釋放查核。最小重現：
+     `tests/full_v1_interaction/thread_workbench_dom.test.mjs` 新增兩項（換 Case 到 `case-2`、
+     解除 Case 關聯到 `UNKNOWN`），先在只有七輪 `active_work` 核對、尚未補 `active_case` 核對的
+     實作上跑過，實測 `m.ui.state.route.group` 為 `'thread'` 而非預期的 `'work'`（查核被誤判
+     解除），確認重現後再套用修正。修正為 `returnToAiConfirmed()` 加入
+     `header.active_case?.id === continuation.caseId` 核對，與既有 `active_work` 核對並列、
+     缺一不可；既有的 return-to-ai 間接確認成功正例（`active_case` 全程不變）重跑仍通過。
+     完整修正細節見[時間線消費契約](../../specs/full_v1/application/timeline.md)
+     「Codex 八輪獨審 `bd594f0`→`b5ae2ab` 退修」節。
 
 ### human_workflow 與 AI 恢復邊界
 
@@ -665,10 +679,11 @@ thread 動作、同一份內容（`action`＋`body` 完全相同）時沿用上�
 | P0：`pendingWorkContinuation` 補當前 Case／Work 關聯核對，同租戶內另一個無關操作造成相同轉移形狀但換了別的 Work 不得被誤判成查核確定生效 | 同檔「P0 human_workflow：release 完全未套用，同店另一操作恰好造成一模一樣的 ownership 轉移但換了別的 active_work…」（Codex 六輪獨審重現案例） | 通過 | `/v1/context` 的 `actor_id` 缺口 |
 | `work.return-to-ai` 透過重讀原 Thread 間接確認成功後，明確釋放 `Interaction` 內部殘留的 `#pending`，同一個 Work 之後全新的動作不被永久鎖住；兩次完全成功、互不相關的 reply 送出相同文字各自成為獨立事件，不被誤判成重送 | 同檔「release 的 work.return-to-ai 透過重讀原 Thread 間接確認成功後，同一個 Work 之後的新 claim 真的能再次送出 work.take-over…」「兩次完全成功、沒有逾時的獨立 reply 送出同樣內容，必須各自產生新的事件…」兩項（Codex 六輪獨審重現案例） | 通過 | `work.take-over`／`return-to-ai` 無 Idempotency-Key 的伺服器端缺口 |
 | P0：`returnToAiConfirmed()`（`work.return-to-ai` 送出本身逾時，靠重讀原 Thread 間接確認）同樣須核對目前的 `active_work` 是否仍是這次續辦的那個 Work，光是 `ownership` 轉移形狀吻合不足以證明是這次 `w1` 的 `return-to-ai` 真的生效，不得悄悄 `forget()` 釋放 `w1` 的查核 | 同檔「P0 human_workflow：release 的 work.return-to-ai 逾時後，重讀原 Thread 發現 ownership 轉移形狀吻合，但目前的 active_work 已經換成別的 Work…（當前關聯核對：return-to-ai）」（Codex 七輪獨審重現案例） | 通過 | `/v1/context` 的 `actor_id` 缺口 |
+| P0：`returnToAiConfirmed()` 同時須核對目前的 `active_case` 是否仍是這次續辦記住的那一個，與既有的 `active_work` 核對並列、缺一不可；換 Case 或解除 Case 關聯成 `UNKNOWN` 都不得被誤判成這次 `w1` 的 `return-to-ai` 真的生效 | 同檔「P0 human_workflow：release 的 work.return-to-ai 逾時後…目前的 active_case 已經換成別的 Case…（當前關聯核對：return-to-ai 換 Case）」「…目前的 active_case 已經解除關聯變成 UNKNOWN…（當前關聯核對：return-to-ai 解除 Case 關聯）」兩項（Codex 八輪獨審重現案例） | 通過 | `/v1/context` 的 `actor_id` 缺口 |
 
 `node --test tests/full_v1_interaction/thread_timeline.test.mjs` 得 29 項通過，退出碼 0（Node
-24.22.3）。`node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs` 得 31 項通過
-（本輪（Codex 七輪退修）新增 1 項）。`node --test tests/full_v1_interaction/*.test.mjs` 合計 108
+24.22.3）。`node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs` 得 33 項通過
+（本輪（Codex 八輪退修）新增 2 項）。`node --test tests/full_v1_interaction/*.test.mjs` 合計 110
 項通過，退出碼 0，含既有 J-01～16 與其餘群組 48 項回歸，數量不變。`node tests/prototype-regression.cjs`
 （18 項）、`node tests/workbench_frontend_test.cjs`（11 項）確認與本卡無關的既有前端回歸未受
 影響。

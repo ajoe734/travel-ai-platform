@@ -1098,6 +1098,115 @@ test('P0 human_workflow：release 的 work.return-to-ai 逾時後，重讀原 Th
   assert.equal(m.ui.state.pending?.unknown, true, '不能悄悄解除 w1 的查核與人工資訊');
 });
 
+// --- Codex 八輪獨審重現案例（P0 human_workflow：returnToAiConfirmed 只比對 active_work，
+//     沒有像 continuationCurrent() 一樣同時核對 active_case，同店另一操作換了 active_case
+//     仍會被誤判成這次 w1 的 return-to-ai 真的生效） ---
+test('P0 human_workflow：release 的 work.return-to-ai 逾時後，重讀原 Thread 發現 ownership 轉移形狀吻合、active_work 仍是 w1，但目前的 active_case 已經換成別的 Case，不能證明是這次 w1 的 return-to-ai 真的生效，必須保留 w1 查核，不得悄悄解除（當前關聯核對：return-to-ai 換 Case）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/release', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_RESUME_PENDING', owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
+    return json({ state: 'AI_RESUME_PENDING' });
+  });
+  let releaseAttempts = 0;
+  const originalFetch = srv.fetchSession;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/release') {
+      releaseAttempts += 1;
+      const result = await originalFetch(path, options); // 伺服器端真的生效了
+      if (releaseAttempts === 1) throw new TypeError('response lost'); // 但這一次的回應遺失
+      return result;
+    }
+    return originalFetch(path, options);
+  };
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', () => { returnToAiCalls += 1; throw new TypeError('lost'); });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  x.click('recheck');
+  await flush();
+  x.click('recheck');
+  await flush();
+  assert.equal(returnToAiCalls, 1);
+  assert.equal(m.ui.state.route.group, 'work', '還卡在 work 查核畫面，return-to-ai 本身的回應還沒確認');
+
+  // 伺服器端 ownership 轉移形狀、active_work 都跟這次 w1 return-to-ai 查核在等的一模一樣，
+  // 但同時間這個 Thread 的 active_case 已經換成別的 Case（case-2）——這可能是完全無關的
+  // 別的動作造成，不是這次 w1 的 return-to-ai 真的生效的證據。
+  srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+    state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-2' }, owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false },
+    active_case: { tenant_id: 'A', id: 'case-2' } } };
+  x.click('recheck');
+  await flush();
+
+  assert.equal(m.ui.state.route.group, 'work', '目前的 active_case 已經換成別的 Case，不能證明是這次 w1 的 return-to-ai 真的生效，必須保留查核');
+  assert.equal(m.ui.state.route.id, 'w1');
+
+  await m.ui.open({ group: 'work', id: 'w1' });
+  assert.equal(m.ui.state.phase, 'READY');
+  assert.equal(m.ui.state.pending?.unknown, true, '不能悄悄解除 w1 的查核與人工資訊');
+});
+
+test('P0 human_workflow：release 的 work.return-to-ai 逾時後，重讀原 Thread 發現 ownership 轉移形狀吻合、active_work 仍是 w1，但目前的 active_case 已經解除關聯變成 UNKNOWN，不能證明是這次 w1 的 return-to-ai 真的生效，必須保留 w1 查核，不得悄悄解除（當前關聯核對：return-to-ai 解除 Case 關聯）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/release', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_RESUME_PENDING', owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
+    return json({ state: 'AI_RESUME_PENDING' });
+  });
+  let releaseAttempts = 0;
+  const originalFetch = srv.fetchSession;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/release') {
+      releaseAttempts += 1;
+      const result = await originalFetch(path, options); // 伺服器端真的生效了
+      if (releaseAttempts === 1) throw new TypeError('response lost'); // 但這一次的回應遺失
+      return result;
+    }
+    return originalFetch(path, options);
+  };
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', () => { returnToAiCalls += 1; throw new TypeError('lost'); });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  x.click('recheck');
+  await flush();
+  x.click('recheck');
+  await flush();
+  assert.equal(returnToAiCalls, 1);
+  assert.equal(m.ui.state.route.group, 'work', '還卡在 work 查核畫面，return-to-ai 本身的回應還沒確認');
+
+  // 伺服器端 ownership 轉移形狀、active_work 都跟這次 w1 return-to-ai 查核在等的一模一樣，
+  // 但同時間這個 Thread 的 active_case 已經解除關聯變成 UNKNOWN／null——這可能是完全無關的
+  // 別的動作造成，不是這次 w1 的 return-to-ai 真的生效的證據。
+  srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+    state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-2' }, owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false },
+    active_case: null, active_case_status: 'UNKNOWN' } };
+  x.click('recheck');
+  await flush();
+
+  assert.equal(m.ui.state.route.group, 'work', '目前的 active_case 已經解除變成 UNKNOWN，不能證明是這次 w1 的 return-to-ai 真的生效，必須保留查核');
+  assert.equal(m.ui.state.route.id, 'w1');
+
+  await m.ui.open({ group: 'work', id: 'w1' });
+  assert.equal(m.ui.state.phase, 'READY');
+  assert.equal(m.ui.state.pending?.unknown, true, '不能悄悄解除 w1 的查核與人工資訊');
+});
+
 // --- Codex 六輪獨審重現案例（human_workflow：兩次完全成功、互不相關的 reply 被誤判成重送） ---
 test('human_workflow：兩次完全成功、沒有逾時的獨立 reply 送出同樣內容，必須各自產生新的事件，不得因為沿用重送記憶而被伺服器當成 duplicate reply（確認後新意圖）', async () => {
   const srv = server();

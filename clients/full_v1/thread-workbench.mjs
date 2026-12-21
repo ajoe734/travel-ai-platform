@@ -459,12 +459,13 @@ export function mount(doc, fetchSession, domains) {
     const header = result.data?.header;
     const ownership = header?.ownership;
     // 光是 ownership 轉移形狀吻合不能證明「是這次 w1 的 return-to-ai 真的生效」——同一個
-    // Thread 上，別的操作（例如別人把這個 Thread 的 active_work 換成了別的 Work）剛好造成
-    // 一模一樣的轉移形狀也完全可能（與 continuationCurrent() 要排除的誤判同一道理）。return-to-ai
-    // 生效後這個 Work 仍是目前的 active_work（只是 owner 換回 AI），active_work 已經換成
-    // 別的 Work 就不是這次續辦的證據，寧可維持查核也不能悄悄解除。
+    // Thread 上，別的操作（例如別人把這個 Thread 的 active_case 或 active_work 換成了別的
+    // Case／Work）剛好造成一模一樣的轉移形狀也完全可能（與 continuationCurrent() 要排除的
+    // 誤判同一道理，這裡同樣要核對 Case 與 Work 兩個關聯，缺一不可）。return-to-ai 生效後這個
+    // Case／Work 仍是目前的 active_case／active_work（只是 owner 換回 AI），任一個已經換成
+    // 別的、或關聯變成 UNKNOWN／null，就不是這次續辦的證據，寧可維持查核也不能悄悄解除。
     return ownership?.state === 'AI_ACTIVE' && ownership.owner_epoch === continuation.fromEpoch + 2 &&
-      header?.active_work?.id === continuation.workId;
+      header?.active_case?.id === continuation.caseId && header?.active_work?.id === continuation.workId;
   }
 
   async function continueWork(continuation) {
