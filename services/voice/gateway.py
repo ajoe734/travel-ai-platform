@@ -209,3 +209,21 @@ class TravelGateway:
                                                     refreshed_state_ref=evidence)
         self._routes[tenant_id, provider_ref] = replace(route, owner_epoch=record.owner_epoch)
         return record
+
+    def query_progress(self, tenant_id, provider_ref, *, generation, demand_revision, query_id, event, topic):
+        route, record = self._current(tenant_id, provider_ref)
+        if (generation != record.connection_generation or record.state is not SessionState.ACTIVE
+                or record.control_owner is not ControlOwner.AI):
+            return None
+        with self.store.control(route) as (conn, voice):
+            return voice.query_progress(conn, **route.local(), demand_revision=demand_revision,
+                                        query_id=query_id, event=event, topic=topic)
+
+    def correct(self, tenant_id, provider_ref, *, generation, demand_revision, resume_count):
+        """Only a trusted change of intent revises demand. A playback flush alone cannot."""
+        route, record = self._current(tenant_id, provider_ref)
+        if generation != record.connection_generation or record.state is not SessionState.ACTIVE:
+            raise PermissionError("stale correction")
+        with self.store.control(route) as (conn, voice):
+            return voice.interrupt_for_correction(conn, **route.local(), expected_demand_revision=demand_revision,
+                                                  expected_resume_count=resume_count)

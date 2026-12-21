@@ -42,6 +42,18 @@ class GatewayStore:
         session = _existing_session(conn, b, b.provider_ref)
         if not session or session["id"] != route.session_id or session["transport"] != route.transport.value:
             raise PermissionError("foreign channel session")
+        if not conn.execute(
+                """SELECT 1 FROM session_grant g JOIN identity_link l
+                   ON (l.tenant_id,l.id,l.revision)=(g.tenant_id,g.link_id,g.revision)
+                   WHERE g.tenant_id=%s AND g.session_id=%s AND g.case_id=%s AND g.id=%s
+                     AND g.subject_id=%s AND g.conversation_id=%s AND l.status='VERIFIED'
+                     AND l.proof_id=g.proof_id AND g.verified_at<=clock_timestamp()
+                     AND least(g.challenge_expiry,g.expires_at)>clock_timestamp()
+                     AND NOT EXISTS (SELECT 1 FROM identity_link n WHERE n.tenant_id=l.tenant_id
+                                     AND n.id=l.id AND n.revision>l.revision)""",
+                (b.tenant_id, route.session_id, b.case_id, route.identity_grant_id,
+                 route.subject_id, b.conversation_id)).fetchone():
+            raise PermissionError("expired or revoked voice identity")
         return voice_repository.lock_session_and_case(conn, **route.local())
 
     def validate(self, route):
@@ -110,7 +122,7 @@ class GatewayStore:
                 metadata.update(language=segment.language, confidence=segment.confidence, turn_id=turn_id,
                                 demand_revision=case["demand_revision"], owner_revision=case["owner_revision"],
                                 decision_id=segment.decision_id, business_key=segment.business_key)
-            elif event.kind == "barge_in_truncated" and "flush" in result:
+            elif event.kind in ("barge_in_truncated", "playback_flushed", "response_cancelled") and "flush" in result:
                 conn.execute("""UPDATE voice_playback SET status='INTERRUPTED'
                                 WHERE tenant_id=%s AND session_id=%s AND status IN ('QUEUED','PLAYING')""",
                              (event.tenant_id, route.session_id))
@@ -133,7 +145,7 @@ class GatewayStore:
         row = conn.execute(
             """SELECT payload FROM outbox_event WHERE tenant_id=%s AND aggregate_type='VoiceGateway'
                AND aggregate_id=%s AND payload->>'kind' IN
-                 ('input_transcript','input_speech_started','barge_in_truncated','disconnected')
+                 ('input_transcript','input_speech_started','barge_in_truncated','playback_flushed','response_cancelled','disconnected','reconnecting')
                ORDER BY sequence DESC LIMIT 1""", (route.binding.tenant_id, route.session_id)).fetchone()
         latest = voice_repository.latest_turn(conn, **route.local())
         p = row[0] if row else {}
@@ -144,6 +156,8 @@ class GatewayStore:
                 or p["demand_revision"] != case["demand_revision"] or p["owner_revision"] != case["owner_revision"]
                 or not voice_repository.ai_owns_case(case)):
             raise PermissionError("stale voice turn")
+        if not isinstance(tool, str):
+            raise ValueError("missing tool name")
         if tool.endswith(".propose"):
             if not key or key != p["business_key"] or p["confidence"] < self.voice._minimum_confidence:
                 raise PermissionError("unverified proposal")

@@ -44,7 +44,9 @@ def call(conn, admin_database_url):
         session = voice.create_thread_bound_session(
             conn, binding=binding, transport="WEBRTC", provider_session_ref=binding.provider_ref,
             recording_policy={"recording": False}, recording_notice_given=False)
-        route = VoiceRoute(binding, session["id"], uid(), uid(), 1, 1, TransportKind.WEBRTC,
+        subject = uid()
+        link = grant(conn, north, session["id"], binding.conversation_id, subject)
+        route = VoiceRoute(binding, session["id"], subject, link["identity_grant"]["id"], 1, 1, TransportKind.WEBRTC,
                            VerificationTier.CONTRACT_UNIT)
         voice.start_session(conn, **route.local())
     store = GatewayStore(voice=voice, transaction=transaction, agent_options=lambda _: pytest.fail("no dispatch"),
