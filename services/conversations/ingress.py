@@ -34,6 +34,7 @@ from db.repository.full_v1 import store_transaction
 from services.conversations.identity_resolution import CaseView, IdentityResolver
 from services.conversations.inbound import InboundReceipt, receive_inbound_message
 from services.conversations.text import TextInboundResult, TextThreadBinding, ingest_text_inbound
+from services.ops.inbound_metrics import observe_text_inbound
 
 
 @dataclass(frozen=True)
@@ -412,5 +413,6 @@ def receive_verified_text_inbound(
 
     # The shared inbox has either committed this source event or proven it is
     # the same durable event.  Only now may the transport response be sent.
+    observe_text_inbound(verified.adapter.tenant_id, receipt.outcome)
     acknowledge(receipt)
     return VerifiedIngressResult(receipt, mapped, receipt.continuation, True)
