@@ -20,7 +20,9 @@ def current_section():
 def check_steps(section):
     assert f"演練共 {len(STEP_NAMES)} 個有序步驟" in section
     assert not re.search(r"(?:12|十二)\s*(?:個)?\s*(?:有序)?步", section)
-    rows = re.findall(r"^\s*\d+[.)] .*", section, re.M)
+    for field in ("total_steps", "passed"):
+        assert re.findall(rf"\b{field}=(\d+)", section) == [str(len(STEP_NAMES))]
+    rows = re.findall(r"^[ \t]*\d+[.)][ \t]+.*", section, re.M)
     assert len(rows) == len(STEP_NAMES)
     for number, (row, name) in enumerate(zip(rows, STEP_NAMES), 1):
         assert row.strip().split(maxsplit=2)[:2] == [f"{number}.", f"`{name}`"]
@@ -30,7 +32,7 @@ def test_current_rehearsal_matches_script():
     check_steps(current_section())
 
 
-@pytest.mark.parametrize("defect", ["missing", "duplicate", "swapped", "old_count"])
+@pytest.mark.parametrize("defect", ["missing", "duplicate", "swapped", "old_count", "old_summary"])
 def test_rejects_stale_runbook(defect):
     section = current_section()
     check_steps(section)
@@ -42,7 +44,9 @@ def test_rejects_stale_runbook(defect):
         changed = section.replace(f"`{following}`", f"`{name}`")
     elif defect == "swapped":
         changed = section.replace(name, "TEMP").replace(following, name).replace("TEMP", following)
-    else:
+    elif defect == "old_count":
         changed = section.replace(f"演練共 {len(STEP_NAMES)}", "演練共 12")
+    else:
+        changed = section.replace(f"total_steps={len(STEP_NAMES)}", "total_steps=12")
     with pytest.raises(AssertionError):
         check_steps(changed)
