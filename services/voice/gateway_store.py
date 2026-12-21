@@ -1,4 +1,5 @@
 """Postgres port. Transactions are tenant-scoped and never surround provider I/O."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import UUID, uuid5
@@ -43,7 +44,43 @@ class GatewayStore:
             raise PermissionError("foreign channel session")
         return voice_repository.lock_session_and_case(conn, **route.local())
 
-    def record(self, route, event, result):
+    def validate(self, route):
+        with self.transaction(route) as conn:
+            session, case = self._lock(conn, route)
+            self.voice._require_live(route.binding.tenant_id, case["id"])
+            if session["status"] != "ACTIVE":
+                raise PermissionError("inactive voice session")
+
+    @contextmanager
+    def control(self, route):
+        with self.transaction(route) as conn:
+            self._lock(conn, route)
+            yield conn, self.voice
+
+    def link_transfer(self, conn, route, local, request):
+        status, = conn.execute("SELECT status FROM voice_transfer WHERE tenant_id=%s AND session_id=%s AND id=%s",
+                               (route.binding.tenant_id, route.session_id, local)).fetchone()
+        if status == "FAILED":  # VoiceService has already retained the off-duty followup.
+            return None
+        remote = request()
+        outbox_inbox_repository.append_next_outbox_event(
+            conn, tenant_id=route.binding.tenant_id, event_id=str(uuid5(UUID(route.session_id), remote.transfer_id)),
+            aggregate_type="VoiceGatewayTransfer", aggregate_id=route.session_id,
+            event_type="VoiceGateway.TransferRequested", schema_version="1.0",
+            payload=dict(local=local, transfer_id=remote.transfer_id), occurred_at=remote.occurred_at,
+            correlation_id=route.binding.thread_id)
+        return remote
+
+    def transfer_id(self, conn, route, transfer_id):
+        row = conn.execute("""SELECT payload->>'local' FROM outbox_event WHERE tenant_id=%s
+                              AND aggregate_id=%s AND aggregate_type='VoiceGatewayTransfer' AND id=%s""",
+                           (route.binding.tenant_id, route.session_id,
+                            str(uuid5(UUID(route.session_id), transfer_id)))).fetchone()
+        if not row:
+            raise PermissionError("unknown transfer")
+        return row[0]
+
+    def record(self, route, event, result, *, retain):
         key = str(uuid5(UUID(route.session_id), f"{event.connection_generation}:{event.source_event_id}"))
         with self.transaction(route) as conn:
             session, case = self._lock(conn, route)
@@ -67,7 +104,7 @@ class GatewayStore:
                     raise ValueError("missing trusted segment")
                 turn_id = self.voice.record_turn(
                     conn, **local, status=segment.status, expected_demand_revision=case["demand_revision"],
-                    expected_owner_revision=case["owner_revision"], transcript_ref=segment.transcript_ref,
+                    expected_owner_revision=case["owner_revision"], transcript_ref=segment.transcript_ref if retain else None,
                     confirmed_fields=segment.confirmed_fields, quote_id=segment.quote_id,
                     confirmation_ref=segment.confirmation_ref)
                 metadata.update(language=segment.language, confidence=segment.confidence, turn_id=turn_id,
@@ -77,7 +114,7 @@ class GatewayStore:
                 conn.execute("""UPDATE voice_playback SET status='INTERRUPTED'
                                 WHERE tenant_id=%s AND session_id=%s AND status IN ('QUEUED','PLAYING')""",
                              (event.tenant_id, route.session_id))
-            elif event.kind == "disconnected":
+            elif event.kind in ("disconnected", "reconnecting"):
                 self.voice.disconnect_session(conn, **local)
             elif event.kind == "ended":
                 self.voice.close_session(conn, **local)

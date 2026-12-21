@@ -1,10 +1,10 @@
 """Travel adapter for the pinned native Gateway. Only trusted ingress constructs routes."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from connectors.voice_gateway.types import (
     CatalogRegistration, ControlOwner, SessionState, ToolExecutionResult, ToolOutcome,
-    TransportKind, VerificationTier,
+    TransportKind, VerificationTier, TransferState, RecordingDecision, RecordingProofKind,
 )
 from services.conversations.agent import run_turn
 from services.execution.travel_tools import gateway_tools
@@ -63,6 +63,7 @@ class TravelGateway:
     def __init__(self, boundary, *, tenants, resolve: Callable, store):
         # resolve rechecks authenticated identity, route and active grant on each call.
         self.boundary, self.resolve, self.store = boundary, resolve, store
+        self._routes = {}
         boundary.register_catalog(CatalogRegistration(
             catalog_id="travel", domain_namespace="travel", allowed_tenant_ids=tuple(tenants),
             callback_endpoint_ref="travel://voice", recording_policy_namespace="travel",
@@ -70,12 +71,16 @@ class TravelGateway:
 
     def connect(self, tenant_id, provider_ref, start):
         route = self._resolve(tenant_id, provider_ref)
+        self.store.validate(route)
         grant = self.boundary.admit_session(
             **route.gateway(), conversation_thread_id=route.binding.thread_id,
             case_id=route.binding.case_id, transport=route.transport, admission_epoch=route.admission_epoch,
             owner_epoch=route.owner_epoch, verification_tier=route.tier)
-        return self.boundary.connect_media(**route.gateway(), grant_token=grant.grant_token,
+        record = self.boundary.connect_media(**route.gateway(), grant_token=grant.grant_token,
                                            media_start_payload=start)
+
+        self._routes[tenant_id, provider_ref] = route
+        return record
 
     def _resolve(self, tenant_id, provider_ref):
         route = self.resolve(tenant_id, provider_ref)
@@ -86,6 +91,8 @@ class TravelGateway:
 
     def _current(self, tenant_id, provider_ref):
         route = self._resolve(tenant_id, provider_ref)
+        if self._routes.get((tenant_id, provider_ref)) != route:
+            raise PermissionError("admission identity changed")
         record = self.boundary.get_session(**route.gateway())
         if (record.conversation_thread_id != route.binding.thread_id or record.case_id != route.binding.case_id
                 or record.transport is not route.transport or record.verification_tier is not route.tier
@@ -106,8 +113,9 @@ class TravelGateway:
             self.store.turn(route, event.item_id, event.connection_generation,
                             event.payload.get("business_operation_key"), event.payload.get("tool_name"))
         result = self.boundary.ingest_media_event(event)
-        if result["status"] == "ok":
-            self.store.record(route, event, result)
+        if result["status"] in ("ok", "reused", "in_flight", "error_recorded"):
+            consent = self.boundary.get_recording_state(**route.gateway())
+            self.store.record(route, event, result, retain=consent.transcript_retention_allowed)
         return result
 
     def _execute(self, request):
@@ -149,3 +157,55 @@ class TravelGateway:
         if not continuation:
             raise PermissionError("resume proof rejected")
         return self.boundary.reconnect_session(**route.gateway()), continuation
+
+    def notice(self, tenant_id, provider_ref, *, notice_ref, played_ref):
+        route, _ = self._current(tenant_id, provider_ref)
+        with self.store.control(route) as (conn, voice):
+            voice.set_recording_status(conn, **route.local(), status="NOTICE_GIVEN")
+            return self.boundary.record_recording_notice(
+                **route.gateway(), notice_ref=notice_ref, notice_played_evidence_ref=played_ref)
+
+    def recording(self, tenant_id, provider_ref, *, decision, proof, retain_transcript=False):
+        route, _ = self._current(tenant_id, provider_ref)
+        if type(retain_transcript) is not bool or not isinstance(proof, RecordingProofKind):
+            raise ValueError("invalid recording proof")
+        status = {RecordingDecision.GRANTED: "RECORDING", RecordingDecision.DECLINED: "DECLINED",
+                  RecordingDecision.REVOKED: "REDACTED"}[decision]
+        with self.store.control(route) as (conn, voice):
+            voice.set_recording_status(conn, **route.local(), status=status)
+            return self.boundary.apply_recording_consent(
+                **route.gateway(), decision=decision, channel_proof=proof,
+                transcript_retention_allowed=retain_transcript)
+
+    def request_transfer(self, tenant_id, provider_ref, destination):
+        route, _ = self._current(tenant_id, provider_ref)
+        with self.store.control(route) as (conn, voice):
+            local = voice.request_transfer(conn, **route.local(), destination_ref=destination)
+            return self.store.link_transfer(conn, route, local, lambda: self.boundary.request_transfer(
+                **route.gateway(), target_queue="travel:" + destination))
+
+    def transfer_result(self, tenant_id, provider_ref, transfer_id, state, *, connected_ref=None):
+        route, _ = self._current(tenant_id, provider_ref)
+        status = {TransferState.RINGING: "RINGING", TransferState.BRIDGED_CONNECTED: "CONNECTED",
+                  TransferState.FAILED_NO_AGENT: "FAILED", TransferState.CANCELLED: "FAILED"}[state]
+        if (state is TransferState.BRIDGED_CONNECTED) != bool(connected_ref):
+            raise ValueError("connected evidence mismatch")
+        with self.store.control(route) as (conn, voice):
+            local = self.store.transfer_id(conn, route, transfer_id)
+            voice.apply_transfer_result(conn, tenant_id=tenant_id, transfer_id=local, status=status,
+                                        provider_result_ref=connected_ref or transfer_id)
+            record = self.boundary.apply_transfer_result(
+                **route.gateway(), transfer_id=transfer_id, state=state, connected_evidence_ref=connected_ref)
+        self._routes[tenant_id, provider_ref] = replace(route, owner_epoch=record.owner_epoch_after)
+        return record
+
+    def release(self, tenant_id, provider_ref, *, refreshed):
+        """Only the authenticated ownership service can supply a fresh handback."""
+        route, _ = self._current(tenant_id, provider_ref)
+        actor, evidence = refreshed(route)
+        if not actor or not evidence:
+            raise PermissionError("missing handback evidence")
+        record = self.boundary.release_human_owner(**route.gateway(), human_actor_ref=actor,
+                                                    refreshed_state_ref=evidence)
+        self._routes[tenant_id, provider_ref] = replace(route, owner_epoch=record.owner_epoch)
+        return record
