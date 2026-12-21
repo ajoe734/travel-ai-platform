@@ -65,7 +65,10 @@ def test_line_voice_http_replay_takeover(conn, stores, app_database_url):
         voice = room(conn, x, "VOICE", thread, [x["case"]])
         voice_repository.append_turn(conn, tenant_id=x["store"], turn_id=turn, session_id=voice[0],
                                      demand_revision=1, status="FINAL", transcript_ref="fixture")
-        lease = dict(schema_version="1.1", tenant_id=x["store"], thread=ref(x, thread), owner=ref(x, uid()),
+        ai_owner = conn.execute("SELECT current_owner FROM case_record WHERE tenant_id=%s AND id=%s",
+                                (x["store"], x["case"])).fetchone()[0]
+        lease = dict(schema_version="1.1", tenant_id=x["store"], thread=ref(x, thread),
+                     owner=ref(x, ai_owner["actor_id"]),
                      owner_epoch=1, state="AI_ACTIVE", expires_at=END, handoff_attempt=None,
                      accepted_evidence=None, connected_evidence=None)
         thread_scope.append_lease(conn, lease, expected_epoch=0)
@@ -117,9 +120,19 @@ def test_line_voice_http_replay_takeover(conn, stores, app_database_url):
     assert request("claim", {"expected_epoch": 2}, headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403
     assert request("claim", {"expected_epoch": 2}, headers={"HTTP_IDEMPOTENCY_KEY": claim_id}) == (
         200, {"state": "HUMAN_ACTIVE", "owner_epoch": 3})
+    from services.workbench.repository import PostgresWorkbenchRepository
+    from services.workbench.service import WorkbenchService
+    repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor)
+    app = Application(sessions=sessions, threads=runtime, workbench=WorkbenchService(repo),
+                      source_reader=lambda *_: {"price": 1800}, ai_owner=ai_owner)
+    work = f"/v1/workbench/works/{x['work']}/"
+    assert call(app, "POST", work + "take-over", body={"case_id": x["case"], "reason": "inbox"})[0] == 200
     assert request("release", {"expected_epoch": 2}, headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 409
     assert request("release", {"expected_epoch": 3}, headers={"HTTP_IDEMPOTENCY_KEY": uid()}) == (
         200, {"state": "AI_RESUME_PENDING", "owner_epoch": 4})
+    status, result, _ = call(app, "POST", work + "return-to-ai", body={"case_id": x["case"], "ai_proposal": {}})
+    assert status == 200 and result["owner_epoch"] == 5
+    assert request("timeline")[1]["header"]["ownership"]["state"] == "AI_ACTIVE"
     sessions.revoke("merchant")
     assert request("timeline")[0] == 401
 

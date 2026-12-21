@@ -35,7 +35,7 @@ def test_production_requires_managed_login_and_provider():
 
     runtime = ThreadRuntime(lambda: None, lambda *_: True, "PRODUCTION", provider_allowed=lambda *_: False)
     sessions = SimpleNamespace(resolve=lambda token: None)
-    config = dict(sessions=sessions, repository=PostgresWorkbenchRepository(lambda: None),
+    config = dict(sessions=sessions, repository=PostgresWorkbenchRepository(lambda: None, actor_id=THREAD),
                   connector=SimpleNamespace(account=SimpleNamespace(environment="PRODUCTION")), threads=runtime)
     assert call(create_application(**config), "GET", PATH + "timeline")[0] == 401
     for invalid in [dict(sessions=StaticSessionResolver({})), dict(threads=replace(runtime, environment="MOCK")),

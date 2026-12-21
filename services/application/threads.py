@@ -220,12 +220,17 @@ class ThreadRuntime:
         if self.replies is None:
             unavailable()
         cause = next((e for e in history["events"] if e["event_id"] == body["causation_id"]), None)
-        if not cause or cause["event_type"] != "INBOUND_MESSAGE" or not cause["case"]:
+        if (not cause or cause["event_type"] != "INBOUND_MESSAGE" or not cause["case"]
+                or cause["visibility"] != "traveler_visible"):
             raise PermissionError
         if any(e["event_id"] == key for e in history["events"]):
             raise ValueError("duplicate reply")
         route = self.replies(conn, context, cause)
         self.require_provider(conn, context, "reply", route)
+        if not conn.execute("""SELECT 1 FROM case_record
+                WHERE tenant_id=%s AND id=%s AND owner_revision=%s AND status='OPEN' FOR SHARE""",
+                (context.tenant_id, cause["case"]["id"], route.owner_revision)).fetchone():
+            raise PermissionError
         now = ownership.database_now(conn)
         result = text.record_text_human_reply_event(
             adapter=route.adapter, thread=history, session_id=cause["session"]["id"],
@@ -420,13 +425,24 @@ def _production_account(connector):
     return isinstance(environment, str) and environment.upper() == "PRODUCTION"
 
 
-def create_application(*, sessions, repository, connector, threads):
+def create_application(*, sessions, repository, connector, threads, source_reader=None, ai_owner=None):
     """正式組裝不載入 dev bootstrap、合成帳號或離線 provider。"""
     from services.workbench.service import WorkbenchService
     from services.workbench.repository import PostgresWorkbenchRepository
     if (isinstance(sessions, StaticSessionResolver) or not callable(getattr(sessions, "resolve", None))
             or threads.environment != "PRODUCTION" or not callable(threads.authorize)
             or not callable(threads.provider_allowed) or not isinstance(repository, PostgresWorkbenchRepository)
-            or not connector or not _production_account(connector)):
+            or not repository._actor_id or not connector or not _production_account(connector)):
         raise ValueError("需要正式登入與對話授權")
-    return Application(sessions=sessions, workbench=WorkbenchService(repository, connector), threads=threads)
+
+    class BoundSessions:
+        def resolve(self, authorization):
+            context = sessions.resolve(authorization)
+            if context is None:
+                return None
+            if context.actor["actor_id"] != repository._actor_id or "journeys:offline" in context.capabilities:
+                raise PermissionError
+            return context
+
+    return Application(sessions=BoundSessions(), workbench=WorkbenchService(repository, connector),
+                       threads=threads, source_reader=source_reader, ai_owner=ai_owner)
