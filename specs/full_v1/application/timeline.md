@@ -523,6 +523,28 @@ conversation state（依 UCV-10 單一 writer 限制）。暫無正式視覺稿�
 >    呈現，無法再透過用戶端修改消除；依 §0.7 本輪 dispatch 已再次請 Supervisor 先核對修正
 >    邊界、協調 `services/` 單一寫入者與相依交付。
 
+> 修訂（Codex 十五輪獨審 PR #412 `a1e97f9`→`6aeebe9` 退修）：
+> 1. **P0 human_workflow：原地確認仍送舊 Work**：`confirm-take-over` 改為送出前先 `ui.refresh()`
+>    真的重讀一次原 Thread，再用既有 `continuationStillPending()` 核對這份剛讀回來的投影，
+>    不再只信任上一次 `render()` 的快取。換 Work、撤權（403）、一般錯誤（503）均不送出，原地
+>    連點兩下也只真正送出一次。Codex 已確認此項回歸消除。
+> 2. **已知缺口連續第十三輪未解——本輪逐一重讀原始碼確認，不是沿用上一輪文字**：Claude 直接
+>    讀 `services/application/threads.py`（`project()` 只回傳 `content_ref`／`audio_ref`／狀態，
+>    沒有正文或音檔的讀取與播放端點；`transfer` 的 `request_transfer()` 只給 `REQUESTED`／
+>    `FAILED` 的即時結果，`project()` 的 `connection_evidences` 以 session 為單位彙整歷史
+>    `CONNECTED` 轉接，不是逐次嘗試可查核的記錄）、`clients/full_v1/thread-workbench.mjs`
+>    （`audioLine()`／`eventDetailLines()` 等已是目前資料能給的全部忠實呈現，沒有任何可接線的
+>    端點）與 `clients/full_v1/interaction.mjs:57`（`transfer` 查核回傳 `undefined` 是刻意設計，
+>    等伺服器新增逐次轉接可查核記錄才能解除，不是漏寫）。兩項缺口都需要
+>    `services/application/threads.py`、`services/conversations/timeline_projection.py`、
+>    `services/application/http.py`（補 `/v1/context` 的 `actor_id`、`work.take-over`／
+>    `return-to-ai` 的 Thread epoch 前置條件）新增端點或契約，全部落在 `services/` 底下，不在
+>    本卡 `write_scopes`（`clients/full_v1/`、`tests/full_v1_interaction/`、本檔、
+>    `docs/sd/full-v1-interaction-contract.md`）內；改寫用戶端文字或在用戶端另加一層猜測性核對
+>    都不會消除這兩項，只會是對同一個已知缺口原樣重送。本輪未提交新候選程式碼，依 §0.7 停止
+>    在用戶端重複相同回應，透過 `ai-status.sh progress` 再次請 Supervisor 先協調 `services/`
+>    單一寫入者、`write_scopes` 或另立相依任務，再由原 owner 續接可操作的 UI 範圍。
+
 ## 用戶端讀取面
 
 `clients/full_v1/interaction.mjs` 的 `Interaction` 以 `route = { group: 'thread', id: threadId }`
@@ -888,3 +910,13 @@ return-to-ai 串接）。`getElementById()` 只承認目前這次 `innerHTML` �
 僅驗證合成資料與靜態連結完整性。未執行瀏覽器、裝置、PostgreSQL、真實語音 Gateway、供應商或上線驗收，
 亦未重新執行母卡的 Python 合成觀測套件（`tests/full_v1_interaction/*.py`，本卡未改動）。獨審與 CI 另依
 候選紀錄。
+
+第十五輪（本輪）：Claude 逐項重讀 `services/application/threads.py`、
+`services/conversations/timeline_projection.py`、`clients/full_v1/thread-workbench.mjs`、
+`clients/full_v1/interaction.mjs:57` 後確認剩餘兩項（`timeline_projection`／`access_controls` 的
+受管正文與錄音讀取播放、`human_workflow` 的逐次轉接收據與伺服器端原子核對）只能靠
+`services/` 底下新增端點或契約消除，本卡 `write_scopes` 內沒有可做的用戶端修正；因此本輪未改動
+任何 `clients/full_v1/` 或測試程式碼、未產生新的候選 SHA，HEAD 仍是 Codex 十五輪獨審的
+`6aeebe9`（測試結果沿用該 SHA 的既有紀錄，見上）。已透過 `ai-status.sh progress` 向 Supervisor
+再次提出協調 `services/` 單一寫入者與 `write_scopes`（或另立相依任務）的請求，待範圍確定後由原
+owner 續接可操作的 UI 範圍，不在缺少伺服器契約的情況下猜測性修改用戶端。
