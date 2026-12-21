@@ -2,9 +2,10 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from uuid import UUID, uuid5
+from uuid import UUID, uuid4, uuid5
 
-from db.repository import conversation_repository, outbox_inbox_repository, voice_repository
+from db.repository import case_repository, conversation_repository, outbox_inbox_repository, voice_repository
+from services.conversations import ownership
 from services.voice.booking import booking_confirmation
 from services.voice.gateway import NativeTurn
 from services.voice.thread_binding import _existing_session
@@ -30,8 +31,9 @@ class Segment:
 
 
 class GatewayStore:
-    def __init__(self, *, voice, transaction, agent_options, segment):
+    def __init__(self, *, voice, transaction, agent_options, segment, resume_reader=None):
         self.voice, self.transaction = voice, transaction
+        self.resume_reader = resume_reader
         # Both callbacks are server lookups. Neither deserializes provider/model authority.
         self.agent_options, self.segment = agent_options, segment
 
@@ -48,7 +50,7 @@ class GatewayStore:
                    WHERE g.tenant_id=%s AND g.session_id=%s AND g.case_id=%s AND g.id=%s
                      AND g.subject_id=%s AND g.conversation_id=%s AND l.status='VERIFIED'
                      AND l.proof_id=g.proof_id AND g.verified_at<=clock_timestamp()
-                     AND least(g.challenge_expiry,g.expires_at)>clock_timestamp()
+                     AND g.verified_at<g.challenge_expiry AND g.expires_at>clock_timestamp()
                      AND NOT EXISTS (SELECT 1 FROM identity_link n WHERE n.tenant_id=l.tenant_id
                                      AND n.id=l.id AND n.revision>l.revision)""",
                 (b.tenant_id, route.session_id, b.case_id, route.identity_grant_id,
@@ -91,6 +93,40 @@ class GatewayStore:
         if not row:
             raise PermissionError("unknown transfer")
         return row[0]
+
+    def handback(self, conn, route, transfer_id):
+        local = self.transfer_id(conn, route, transfer_id)
+        b = route.binding
+        current = ownership.locked_lease(conn, b.thread_id)
+        session, case = voice_repository.lock_session_and_case(conn, **route.local())
+        if (current["state"] != "HUMAN_ACTIVE" or current["handoff_attempt"]["id"] != local
+                or session["status"] != "CLOSED" or not self.resume_reader
+                or case["current_owner"] != dict(actor_kind="HUMAN_MERCHANT", actor_id="transfer:" + local)
+                or not conn.execute("""SELECT 1 FROM voice_transfer WHERE tenant_id=%s AND id=%s
+                                       AND session_id=%s AND status='CONNECTED' AND provider_result_ref=%s""",
+                                    (b.tenant_id, local, route.session_id,
+                                     current["connected_evidence"]["id"])).fetchone()):
+            raise PermissionError("unverified transfer handback")
+        prior = conn.execute("""SELECT owner_id::text FROM reply_lease WHERE tenant_id=%s AND thread_id=%s
+                                AND owner_epoch=%s AND state='AI_ACTIVE'""",
+                             (b.tenant_id, b.thread_id, route.thread_epoch or route.owner_epoch - 1)).fetchone()
+        if not prior:
+            raise PermissionError("missing prior assistant")
+        common = dict(thread=current["thread"], attempt=current["handoff_attempt"])
+        pending = ownership.apply_thread_event(conn, ownership.LeaseEvent(
+            **common, event_id=str(uuid4()), kind="RETURN", actor=current["owner"],
+            expected_epoch=current["owner_epoch"]))
+        evidence = str(uuid4())
+        resumed = ownership.apply_thread_event(conn, ownership.LeaseEvent(
+            **common, event_id=evidence, kind="RESUME", actor=dict(tenant_id=b.tenant_id, id=prior[0]),
+            expected_epoch=pending["owner_epoch"]), resume_reader=self.resume_reader)
+        revision = case_repository.take_over_ownership(
+            conn, tenant_id=b.tenant_id, case_id=b.case_id, expected_owner_revision=case["owner_revision"],
+            new_owner=dict(actor_kind="AI_AGENT", actor_id=prior[0]))
+        conn.execute("""UPDATE voice_session SET status='ACTIVE',case_owner_revision=%s
+                        WHERE tenant_id=%s AND id=%s AND status='CLOSED'""",
+                     (revision, b.tenant_id, route.session_id))
+        return current["owner"]["id"], evidence, resumed["owner_epoch"]
 
     def record(self, route, event, result, *, retain):
         key = str(uuid5(UUID(route.session_id), f"{event.connection_generation}:{event.source_event_id}"))

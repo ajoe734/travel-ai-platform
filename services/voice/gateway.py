@@ -21,6 +21,7 @@ class VoiceRoute:
     admission_epoch: int
     transport: TransportKind
     tier: VerificationTier
+    thread_epoch: int | None = None
 
     def __post_init__(self):
         if not all(isinstance(x, str) and x.strip() for x in (
@@ -28,6 +29,8 @@ class VoiceRoute:
             raise ValueError("missing verified route")
         if not all(type(x) is int and x > 0 for x in (self.owner_epoch, self.admission_epoch)):
             raise ValueError("invalid epoch")
+        if self.thread_epoch is not None and (type(self.thread_epoch) is not int or self.thread_epoch < 1):
+            raise ValueError("invalid thread epoch")
         if not isinstance(self.transport, TransportKind) or not isinstance(self.tier, VerificationTier):
             raise ValueError("native transport and tier required")
 
@@ -42,7 +45,7 @@ class VoiceRoute:
         refs = dict(session=self.session_id, subject=self.subject_id, identity_grant=self.identity_grant_id,
                     case=self.binding.case_id, thread=self.binding.thread_id,
                     conversation=self.binding.conversation_id)
-        if (b["tenant_id"] != self.binding.tenant_id or b["owner_epoch"] != self.owner_epoch
+        if (b["tenant_id"] != self.binding.tenant_id or b["owner_epoch"] != (self.thread_epoch or self.owner_epoch)
                 or any(b[k] != dict(tenant_id=self.binding.tenant_id, id=v) for k, v in refs.items())):
             raise PermissionError("voice authority changed")
 
@@ -199,15 +202,16 @@ class TravelGateway:
         self._routes[tenant_id, provider_ref] = replace(route, owner_epoch=record.owner_epoch_after)
         return record
 
-    def release(self, tenant_id, provider_ref, *, refreshed):
-        """Only the authenticated ownership service can supply a fresh handback."""
-        route, _ = self._current(tenant_id, provider_ref)
-        actor, evidence = refreshed(route)
-        if not actor or not evidence:
-            raise PermissionError("missing handback evidence")
-        record = self.boundary.release_human_owner(**route.gateway(), human_actor_ref=actor,
-                                                    refreshed_state_ref=evidence)
-        self._routes[tenant_id, provider_ref] = replace(route, owner_epoch=record.owner_epoch)
+    def release(self, tenant_id, provider_ref, transfer_id):
+        """Thread RETURN authenticates the merchant. RESUME re-reads all five evidence groups."""
+        route, current = self._current(tenant_id, provider_ref)
+        if current.state is not SessionState.HUMAN_CONTROLLED:
+            raise PermissionError("not a connected human transfer")
+        with self.store.control(route) as (conn, _):
+            actor, evidence, epoch = self.store.handback(conn, route, transfer_id)
+            record = self.boundary.release_human_owner(**route.gateway(), human_actor_ref=actor,
+                                                       refreshed_state_ref=evidence)
+        self._routes[tenant_id, provider_ref] = replace(route, owner_epoch=record.owner_epoch, thread_epoch=epoch)
         return record
 
     def query_progress(self, tenant_id, provider_ref, *, generation, demand_revision, query_id, event, topic):
