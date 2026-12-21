@@ -88,3 +88,27 @@ scope 會回 `SCOPE_DENIED`；Static dev resolver 亦會拒絕過期或已撤回
 錯誤使用 `application/problem+json` 與 domain error envelope：含 HTTP `status`、
 `code`、UUID `trace_id`、`retryable`。失效登入為 `SESSION_INVALID`；無範圍為
 `SCOPE_DENIED`；失效／跨 tenant 的工作均回 `WORK_NOT_FOUND`，避免存在性洩漏。
+
+## FV1-INTEGRATE-THREAD 增補契約 v1.1
+
+基線 `7f3e3e76c8aa776c14d2815ba696a783f33bc141`。商家受管入口為
+`/v1/threads/{thread_id}/{action}`。Thread 與 Session 使用小寫標準 UUID。
+每次由 SessionResolver 解析 MERCHANT_USER 的 EMPLOYEE，讀取須有 workbench:read，
+POST 另需 workbench:write。逐次核對據點、環境與資源授權。禁止 query 與額外命令欄位。
+正式 `GET /v1/journeys/{work_id}/trace` 以 Work 所屬 Case 取得可讀的 threads。
+
+| 方法及 action | 輸入 | 回傳與限制 |
+| --- | --- | --- |
+| GET timeline | 無 | 依事件序號重建 header、sessions、events。內部、受限、PII、逐字稿各需 threads:internal、threads:restricted、threads:pii、threads:transcript 的對應授權 |
+| GET audio | 無 | 只回語音 session 的 audio 狀態。threads:restricted 與 threads:audio 仍須搭配 CASE_REVIEW、有效同意、保存及音檔證據 |
+| GET citations | 無 | 已過濾事件的 event_id、links。引用不授權交易 |
+| GET receipts | 無 | 可見的 TOOL_RECEIPT、DELIVERY 及對應投遞嘗試與補查，不回傳供應商原始內容 |
+| POST inbound | provider、payload、signature，文字可加 timestamp | 受管轉送者保留原 UTF-8 字串。provider 只選伺服器目錄。驗簽後寫入，commit 後 ACK。202 CREATED 或 DUPLICATE，409 CONFLICT 無 ACK |
+| POST turn | session_id | 共用 Agent，回傳草稿狀態、報價摘要、知識結果、交易收據或投遞觀察。伺服器重讀 Work、授權與版本。不得指定工具、批准或交易鍵 |
+| POST claim、release | expected_epoch | 另需 UUID Idempotency-Key。claim 以此查核該次 INBOX 或 PBX 證據。release 僅由本人交還至 AI_RESUME_PENDING，沿用既有工作台 return-to-ai 重讀 |
+| POST reply | expected_epoch、causation_id、text | UUID Idempotency-Key 即事件 ID。從來源事件及 PG 收件人決定目標，核對真人租約與聯繫同意。QUEUED 不表示已送達 |
+| POST transfer | session_id | 由有效語音路由及允許的目的地提出轉接。REQUESTED 不代表接通，待 gateway 回寫證據 |
+
+登入失效為 401，範圍或驗簽拒絕為 403，資料格式錯誤為 400，版本或操作衝突為 409，
+缺少能力為 422，傳輸中斷為 503。接收回應遺失時沿用原來源事件查核。投遞與交易的
+UNKNOWN、ACCEPTED 均須先查原收據。各狀態不自動推進為 Work 完成。
