@@ -180,7 +180,7 @@ CREATE TABLE ragflow_document_sync (
     deleted_at timestamptz,
     delete_receipt text,
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    CHECK (upload_state <> 'UPLOADED' OR ragflow_document_id IS NOT NULL),
+    CHECK ((upload_state = 'UPLOADED') = (ragflow_document_id IS NOT NULL)),
     CHECK (
         index_state <> 'INDEXED'
         OR (

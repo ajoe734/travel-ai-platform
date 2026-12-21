@@ -418,11 +418,15 @@ class RagflowIngestionConnector(Connector):
             return SyncOperationResult("UNKNOWN", "TIMEOUT", True)
         except OSError:
             return SyncOperationResult("UNKNOWN", "TRANSPORT_ERROR", True)
-        if resp.status_code >= 500:
+        if type(resp.status_code) is not int:
+            return SyncOperationResult("UNKNOWN", "INVALID_HTTP_STATUS", True)
+        if resp.status_code >= 500 or resp.status_code in (408, 429):
             return SyncOperationResult("UNKNOWN", f"HTTP_{resp.status_code}", True, http_status=resp.status_code)
-        if resp.status_code >= 400:
+        if 400 <= resp.status_code < 500:
             return SyncOperationResult("FAILED", f"HTTP_{resp.status_code}", False, http_status=resp.status_code)
-        if not resp.body:
+        if not (200 <= resp.status_code < 300):
+            return SyncOperationResult("UNKNOWN", f"HTTP_{resp.status_code}", True, http_status=resp.status_code)
+        if not isinstance(resp.body, (bytes, bytearray)) or not resp.body:
             return SyncOperationResult("UNKNOWN", "EMPTY_RESPONSE", True, http_status=resp.status_code)
         try:
             payload = json.loads(resp.body.decode("utf-8"), parse_constant=_reject_non_finite)
@@ -430,9 +434,14 @@ class RagflowIngestionConnector(Connector):
             return SyncOperationResult("UNKNOWN", "INVALID_JSON", True, http_status=resp.status_code)
         if not isinstance(payload, Mapping):
             return SyncOperationResult("UNKNOWN", "INVALID_ENVELOPE", True, http_status=resp.status_code)
-        code = payload.get("code")
+        if "code" not in payload:
+            return SyncOperationResult("UNKNOWN", "MISSING_CODE", True, http_status=resp.status_code)
+        code = payload["code"]
+        if type(code) is not int:
+            return SyncOperationResult("UNKNOWN", "INVALID_CODE_TYPE", True, http_status=resp.status_code)
         if code != 0:
-            msg = str(payload.get("message") or f"RAGFLOW_CODE_{code}")
+            raw_msg = payload.get("message")
+            msg = raw_msg.strip() if isinstance(raw_msg, str) and raw_msg.strip() else f"RAGFLOW_CODE_{code}"
             return SyncOperationResult("FAILED", msg, False, http_status=resp.status_code)
         data = payload.get("data")
         return SyncOperationResult(
@@ -739,6 +748,8 @@ class RagflowIngestionConnector(Connector):
             return SyncOperationResult("UNKNOWN", "TIMEOUT", True)
         except OSError:
             return SyncOperationResult("UNKNOWN", "TRANSPORT_ERROR", True)
+        if type(resp.status_code) is not int:
+            return SyncOperationResult("UNKNOWN", "INVALID_HTTP_STATUS", True)
         if resp.status_code == 200:
             return SyncOperationResult("SUCCEEDED", "HEALTHY", False, http_status=200)
         if resp.status_code >= 500:

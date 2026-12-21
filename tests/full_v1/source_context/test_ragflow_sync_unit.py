@@ -386,12 +386,12 @@ class _FakeDb:
                 d["index_state"],
                 d["revoked_at"],
             )])
-        if norm.startswith("SELECT OPERATION_KEY, RAGFLOW_DOCUMENT_ID FROM RAGFLOW_DOCUMENT_SYNC"):
+        if norm.startswith("SELECT OPERATION_KEY, RAGFLOW_DOCUMENT_ID, INDEX_STATE, DELETE_RECEIPT FROM RAGFLOW_DOCUMENT_SYNC"):
             tenant_id, source_id, rev = params
             d = self.doc_syncs.get((tenant_id, source_id, rev))
             if not d:
                 return _FakeCursor([])
-            return _FakeCursor([(d["operation_key"], d["ragflow_document_id"])])
+            return _FakeCursor([(d["operation_key"], d["ragflow_document_id"], d["index_state"], d["delete_receipt"])])
         if norm.startswith("SELECT INSTANCE_ID, DATASET_ID, RAGFLOW_DOCUMENT_ID, UPLOAD_STATE, SOURCE_CONTEXT_PURPOSE"):
             tenant_id, source_id, rev = params
             d = self.doc_syncs.get((tenant_id, source_id, rev))
@@ -2232,6 +2232,449 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         self.assertEqual(row["index_state"], "WITHDRAW_PENDING")
         self.assertEqual(row["ragflow_document_id"], "doc-race")
         self.assertEqual(row["upload_state"], "UPLOADED")
+
+    def test_c19a123_f1_missing_or_invalid_code_keeps_unknown_reconciles_with_single_post_vs_explicit_reject(
+        self,
+    ) -> None:
+        self._register_default_dataset()
+
+        # 子情境 A：HTTP 200 缺 code 或 code 型別錯誤 -> UNKNOWN，重試先 GET 對帳，POST 總數為 1
+        unknown_cases = (
+            ("missing-code", SyncHttpResponse(200, b"{}"), "MISSING_CODE"),
+            ("null-code", SyncHttpResponse(200, b'{"code": null}'), "INVALID_CODE_TYPE"),
+            ("false-code", SyncHttpResponse(200, b'{"code": false, "data": [{"id": "d-bool"}]}'), "INVALID_CODE_TYPE"),
+            ("str-code", SyncHttpResponse(200, b'{"code": "0", "data": [{"id": "d-str"}]}'), "INVALID_CODE_TYPE"),
+        )
+        for label, bad_resp, expected_reason in unknown_cases:
+            with self.subTest(case=label):
+                src = str(uuid4())
+                self._seed_source(src, 1, allow_derivation=True)
+                aid = self._seed_approval(source_id=src, revision=1)
+                op_key = ragflow_sync.build_sync_operation_key(
+                    tenant_id=self.tenant_a,
+                    source_id=src,
+                    revision=1,
+                    instance_id=self.instance_id,
+                    dataset_id=self.dataset_id,
+                )
+                remote_name = ragflow_sync.build_remote_document_name(self.payload.document_name, op_key)
+                remote_doc_id = f"d-{label}"
+                tr = _SyncFakeTransport([
+                    bad_resp,
+                    _sync_ok({"docs": [{"id": remote_doc_id, "name": remote_name, "size": len(self.content)}]}),
+                    _sync_ok({"id": remote_doc_id}),
+                    _sync_ok({}),
+                ])
+                ing = RagflowIngestionConnector(self._boundary(), transport=tr)
+                kwargs = dict(
+                    source_id=src,
+                    revision=1,
+                    instance_id=self.instance_id,
+                    dataset_id=self.dataset_id,
+                    channel="LINE",
+                    service_id="room-deluxe",
+                    language="zh-TW",
+                    purpose="POLICY",
+                    source_context_purpose="guest_terms",
+                    visibility="traveler_visible",
+                    document_payload=self.payload,
+                    approval_id=aid,
+                    approved_at=EFF_FROM,
+                    effective_from=EFF_FROM,
+                    effective_until=EFF_UNTIL,
+                    ingestion_connector=ing,
+                    now=BASE_TIME,
+                )
+                first = ragflow_sync.sync_source_document(self.session_a, self.scope_a, **kwargs)
+                self.assertEqual(first["status"], "UNKNOWN")
+                self.assertEqual(first["reason"], expected_reason)
+                self.assertEqual(first["upload_state"], "UNKNOWN")
+                self.assertEqual(first["index_state"], "LAGGING")
+                self.assertIsNone(first["ragflow_document_id"])
+                row = self.db.committed_doc_syncs[(self.tenant_a, src, 1)]
+                self.assertEqual(
+                    (row["upload_state"], row["index_state"], row["ragflow_document_id"]),
+                    ("UNKNOWN", "LAGGING", None),
+                )
+
+                second = ragflow_sync.sync_source_document(self.session_a, self.scope_a, **kwargs)
+                self.assertEqual(second["status"], "SUCCEEDED")
+                self.assertEqual(second["upload_state"], "UPLOADED")
+                self.assertEqual(second["index_state"], "PENDING")
+                self.assertEqual(second["ragflow_document_id"], remote_doc_id)
+                self.assertEqual(
+                    [(r.method, r.url.split("?")[0].split("/")[-1]) for r in tr.requests],
+                    [("POST", "documents"), ("GET", "documents"), ("PATCH", remote_doc_id), ("POST", "chunks")],
+                )
+                self.assertEqual(
+                    sum(1 for r in tr.requests if r.method == "POST" and r.url.split("?")[0].endswith("/documents")),
+                    1,
+                )
+
+        # 子情境 B：code: 0 但缺少有效 document id -> UNKNOWN（不拋例外），重試先 GET
+        src_noid = str(uuid4())
+        self._seed_source(src_noid, 1, allow_derivation=True)
+        aid_noid = self._seed_approval(source_id=src_noid, revision=1)
+        op_noid = ragflow_sync.build_sync_operation_key(
+            tenant_id=self.tenant_a,
+            source_id=src_noid,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+        )
+        remote_noid = ragflow_sync.build_remote_document_name(self.payload.document_name, op_noid)
+        tr_noid = _SyncFakeTransport([
+            _sync_ok({}),
+            _sync_ok({"docs": [{"id": "d-noid", "name": remote_noid, "size": len(self.content)}]}),
+            _sync_ok({"id": "d-noid"}),
+            _sync_ok({}),
+        ])
+        kw_noid = dict(
+            source_id=src_noid,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=self.payload,
+            approval_id=aid_noid,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=RagflowIngestionConnector(self._boundary(), transport=tr_noid),
+            now=BASE_TIME,
+        )
+        r_noid_1 = ragflow_sync.sync_source_document(self.session_a, self.scope_a, **kw_noid)
+        self.assertEqual(r_noid_1["status"], "UNKNOWN")
+        self.assertEqual(r_noid_1["reason"], "INVALID_UPLOAD_DOCUMENT_ID")
+        r_noid_2 = ragflow_sync.sync_source_document(self.session_a, self.scope_a, **kw_noid)
+        self.assertEqual(r_noid_2["status"], "SUCCEEDED")
+        self.assertEqual(r_noid_2["ragflow_document_id"], "d-noid")
+        self.assertEqual(
+            [(r.method, r.url.split("?")[0].split("/")[-1]) for r in tr_noid.requests],
+            [("POST", "documents"), ("GET", "documents"), ("PATCH", "d-noid"), ("POST", "chunks")],
+        )
+
+        # 子情境 C：明確拒絕對照（非零整數 code 與 HTTP 400）-> FAILED，允許重試 POST
+        reject_cases = (
+            (
+                "explicit-code-102",
+                SyncHttpResponse(
+                    200,
+                    json.dumps({"code": 102, "message": "unsupported format"}).encode("utf-8"),
+                    headers={"content-type": "application/json"},
+                ),
+            ),
+            ("explicit-http-400", SyncHttpResponse(400, b"bad request")),
+        )
+        for label, rej_resp in reject_cases:
+            with self.subTest(case=label):
+                src = str(uuid4())
+                self._seed_source(src, 1, allow_derivation=True)
+                aid = self._seed_approval(source_id=src, revision=1)
+                retry_doc_id = f"d2-{label}"
+                tr = _SyncFakeTransport([
+                    rej_resp,
+                    _sync_ok([{"id": retry_doc_id}]),
+                    _sync_ok({"id": retry_doc_id}),
+                    _sync_ok({}),
+                ])
+                kw = dict(
+                    source_id=src,
+                    revision=1,
+                    instance_id=self.instance_id,
+                    dataset_id=self.dataset_id,
+                    channel="LINE",
+                    service_id="room-deluxe",
+                    language="zh-TW",
+                    purpose="POLICY",
+                    source_context_purpose="guest_terms",
+                    visibility="traveler_visible",
+                    document_payload=self.payload,
+                    approval_id=aid,
+                    approved_at=EFF_FROM,
+                    effective_from=EFF_FROM,
+                    effective_until=EFF_UNTIL,
+                    ingestion_connector=RagflowIngestionConnector(self._boundary(), transport=tr),
+                    now=BASE_TIME,
+                )
+                first = ragflow_sync.sync_source_document(self.session_a, self.scope_a, **kw)
+                self.assertEqual(first["status"], "FAILED")
+                self.assertEqual(first["upload_state"], "FAILED")
+                self.assertEqual(first["index_state"], "FAILED")
+                self.assertIsNone(first["ragflow_document_id"])
+                row = self.db.committed_doc_syncs[(self.tenant_a, src, 1)]
+                self.assertEqual(
+                    (row["upload_state"], row["index_state"], row["ragflow_document_id"]),
+                    ("FAILED", "FAILED", None),
+                )
+
+                second = ragflow_sync.sync_source_document(self.session_a, self.scope_a, **kw)
+                self.assertEqual(second["status"], "SUCCEEDED")
+                self.assertEqual(second["upload_state"], "UPLOADED")
+                self.assertEqual(second["index_state"], "PENDING")
+                self.assertEqual(second["ragflow_document_id"], retry_doc_id)
+                self.assertEqual(
+                    [(r.method, r.url.split("?")[0].split("/")[-1]) for r in tr.requests],
+                    [("POST", "documents"), ("POST", "documents"), ("PATCH", retry_doc_id), ("POST", "chunks")],
+                )
+
+    def test_c19a123_f2_interleaved_reconcile_ignores_stale_result_preserves_id_and_index_state(
+        self,
+    ) -> None:
+        # 子情境 1：Codex 重現交錯（慢 A GET docs=[]、期間 B 完成 UPLOADED/PENDING/d1）+ 第三次同步
+        aid, _op_key, remote_name = self._enter_unknown_state()
+        base_kwargs = dict(
+            source_id=self.source_id,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=self.payload,
+            approval_id=aid,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            now=BASE_TIME,
+        )
+        holder: dict[str, dict] = {}
+        outer_session = self.session_a
+        outer_scope = self.scope_a
+        boundary = self._boundary()
+        content_len = len(self.content)
+
+        class _InterleavePendingTransport:
+            def send(self, req: SyncHttpRequest) -> SyncHttpResponse:
+                b_tr = _SyncFakeTransport([
+                    _sync_ok({"docs": [{"id": "d1", "name": remote_name, "size": content_len}]}),
+                    _sync_ok({"id": "d1"}),
+                    _sync_ok({}),
+                ])
+                holder["b"] = ragflow_sync.sync_source_document(
+                    outer_session,
+                    outer_scope,
+                    ingestion_connector=RagflowIngestionConnector(boundary, transport=b_tr),
+                    **base_kwargs,
+                )
+                return _sync_ok({"docs": []})
+
+        a_res = ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            ingestion_connector=RagflowIngestionConnector(boundary, transport=_InterleavePendingTransport()),
+            **base_kwargs,
+        )
+        b_res = holder["b"]
+        self.assertEqual((b_res["upload_state"], b_res["index_state"], b_res["ragflow_document_id"]), ("UPLOADED", "PENDING", "d1"))
+        self.assertEqual(a_res["status"], "SUCCEEDED")
+        self.assertEqual(a_res["reason"], "STALE_RESULT_IGNORED")
+        self.assertEqual(a_res["upload_state"], "UPLOADED")
+        self.assertEqual(a_res["index_state"], "PENDING")
+        self.assertEqual(a_res["ragflow_document_id"], "d1")
+        row_after = self.db.committed_doc_syncs[(self.tenant_a, self.source_id, 1)]
+        self.assertEqual(
+            (row_after["upload_state"], row_after["index_state"], row_after["ragflow_document_id"]),
+            ("UPLOADED", "PENDING", "d1"),
+        )
+
+        # 第三次同步：不得拋 RuntimeError，直接 ALREADY_SYNCED 且零外部請求
+        third_tr = _SyncFakeTransport([])
+        third = ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            ingestion_connector=RagflowIngestionConnector(boundary, transport=third_tr),
+            **base_kwargs,
+        )
+        self.assertEqual(third["status"], "SUCCEEDED")
+        self.assertEqual(third["reason"], "ALREADY_SYNCED")
+        self.assertEqual(third["ragflow_document_id"], "d1")
+        self.assertEqual(third["index_state"], "PENDING")
+        self.assertEqual(third_tr.requests, [])
+
+        # 子情境 2：期間已推進至 INDEXED（含 8 欄 provenance），慢 A 回 UPLOADED/PENDING/d2 不得降級
+        src2 = str(uuid4())
+        self._seed_source(src2, 1, allow_derivation=True)
+        aid2 = self._seed_approval(source_id=src2, revision=1)
+        kw2 = dict(base_kwargs, source_id=src2, approval_id=aid2)
+        op2 = ragflow_sync.build_sync_operation_key(
+            tenant_id=self.tenant_a,
+            source_id=src2,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+        )
+        remote2 = ragflow_sync.build_remote_document_name(self.payload.document_name, op2)
+        first2 = ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            ingestion_connector=RagflowIngestionConnector(boundary, transport=_SyncFakeTransport([TimeoutError("lost")])),
+            **kw2,
+        )
+        self.assertEqual(first2["status"], "UNKNOWN")
+        remote_doc_2 = self._remote_doc("d2", source_id=src2, revision=1)
+
+        class _InterleaveIndexedTransport:
+            def __init__(self, test_case: "TestRagflowSyncOrchestration"):
+                self._tc = test_case
+
+            def send(self, req: SyncHttpRequest) -> SyncHttpResponse:
+                if req.method == "GET":
+                    b_tr = _SyncFakeTransport([
+                        _sync_ok({"docs": [{"id": "d2", "name": remote2, "size": content_len}]}),
+                        _sync_ok({"id": "d2"}),
+                        _sync_ok({}),
+                    ])
+                    ragflow_sync.sync_source_document(
+                        outer_session,
+                        outer_scope,
+                        ingestion_connector=RagflowIngestionConnector(boundary, transport=b_tr),
+                        **kw2,
+                    )
+                    rec_res = ragflow_sync.reconcile_document_index(
+                        outer_session,
+                        outer_scope,
+                        source_id=src2,
+                        revision=1,
+                        ingestion_connector=RagflowIngestionConnector(
+                            boundary, transport=_SyncFakeTransport([_sync_ok({"docs": [remote_doc_2]})])
+                        ),
+                        now=BASE_TIME,
+                    )
+                    self._tc.assertEqual(rec_res["index_state"], "INDEXED")
+                    return _sync_ok({"docs": [{"id": "d2", "name": remote2, "size": content_len}]})
+                # 慢 A 後續執行 PATCH/POST chunks 仍回 PENDING
+                return _sync_ok({"id": "d2"})
+
+        a2 = ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            ingestion_connector=RagflowIngestionConnector(boundary, transport=_InterleaveIndexedTransport(self)),
+            **kw2,
+        )
+        self.assertEqual(a2["status"], "SUCCEEDED")
+        self.assertEqual(a2["reason"], "STALE_RESULT_IGNORED")
+        self.assertEqual(a2["index_state"], "INDEXED")
+        self.assertEqual(a2["ragflow_document_id"], "d2")
+        row2 = self.db.committed_doc_syncs[(self.tenant_a, src2, 1)]
+        self.assertEqual((row2["upload_state"], row2["index_state"], row2["ragflow_document_id"]), ("UPLOADED", "INDEXED", "d2"))
+        for col in (
+            "indexed_dataset_id",
+            "indexed_document_id",
+            "indexed_document_name",
+            "indexed_source_uri",
+            "indexed_source_hash",
+            "indexed_source_revision",
+            "indexed_revision",
+            "indexed_at",
+        ):
+            self.assertIsNotNone(row2[col], f"{col} 必須保留")
+
+        third2_tr = _SyncFakeTransport([])
+        third2 = ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            ingestion_connector=RagflowIngestionConnector(boundary, transport=third2_tr),
+            **kw2,
+        )
+        self.assertEqual(third2["reason"], "ALREADY_SYNCED")
+        self.assertEqual(third2["index_state"], "INDEXED")
+        self.assertEqual(third2_tr.requests, [])
+
+        # 子情境 3：B 確認 UPLOADED/LAGGING/d3，慢 A 回 UNKNOWN/docs=[] -> 保留 d3，第三次 FINALIZE_UPLOADED 收斂 PENDING
+        src3 = str(uuid4())
+        self._seed_source(src3, 1, allow_derivation=True)
+        aid3 = self._seed_approval(source_id=src3, revision=1)
+        kw3 = dict(base_kwargs, source_id=src3, approval_id=aid3)
+        op3 = ragflow_sync.build_sync_operation_key(
+            tenant_id=self.tenant_a,
+            source_id=src3,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+        )
+        remote3 = ragflow_sync.build_remote_document_name(self.payload.document_name, op3)
+        ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            ingestion_connector=RagflowIngestionConnector(boundary, transport=_SyncFakeTransport([TimeoutError("lost")])),
+            **kw3,
+        )
+
+        class _InterleaveLaggingTransport:
+            def send(self, req: SyncHttpRequest) -> SyncHttpResponse:
+                b_tr = _SyncFakeTransport([
+                    _sync_ok({"docs": [{"id": "d3", "name": remote3, "size": content_len}]}),
+                    TimeoutError("patch timeout"),
+                ])
+                ragflow_sync.sync_source_document(
+                    outer_session,
+                    outer_scope,
+                    ingestion_connector=RagflowIngestionConnector(boundary, transport=b_tr),
+                    **kw3,
+                )
+                return _sync_ok({"docs": []})
+
+        a3 = ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            ingestion_connector=RagflowIngestionConnector(boundary, transport=_InterleaveLaggingTransport()),
+            **kw3,
+        )
+        self.assertEqual(a3["status"], "UNKNOWN")
+        self.assertEqual(a3["reason"], "STALE_RESULT_IGNORED")
+        self.assertEqual((a3["upload_state"], a3["index_state"], a3["ragflow_document_id"]), ("UPLOADED", "LAGGING", "d3"))
+        fin_tr = _SyncFakeTransport([_sync_ok({"id": "d3"}), _sync_ok({})])
+        fin = ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            ingestion_connector=RagflowIngestionConnector(boundary, transport=fin_tr),
+            **kw3,
+        )
+        self.assertEqual(fin["status"], "SUCCEEDED")
+        self.assertEqual(fin["index_state"], "PENDING")
+        self.assertEqual(fin["ragflow_document_id"], "d3")
+        self.assertEqual([r.method for r in fin_tr.requests], ["PATCH", "POST"])
+
+        # 子情境 4：過時 FAILED 不可覆寫已轉為 UNKNOWN 的紀錄
+        src4 = str(uuid4())
+        self._seed_source(src4, 1, allow_derivation=True)
+        aid4 = self._seed_approval(source_id=src4, revision=1)
+        kw4 = dict(base_kwargs, source_id=src4, approval_id=aid4)
+        with self.session_a.command(self.scope_a) as ctx:
+            plan4 = ragflow_sync.prepare_source_document_sync(
+                ctx,
+                ingestion_connector=RagflowIngestionConnector(boundary, transport=_SyncFakeTransport([])),
+                **kw4,
+            )
+        # 期間另一請求將狀態轉為 UNKNOWN
+        self.db.doc_syncs[(self.tenant_a, src4, 1)]["upload_state"] = "UNKNOWN"
+        self.db.committed_doc_syncs[(self.tenant_a, src4, 1)]["upload_state"] = "UNKNOWN"
+        with self.session_a.command(self.scope_a) as ctx:
+            stale_fail = ragflow_sync.commit_source_document_sync_result(
+                ctx,
+                plan=plan4,
+                outcome=ragflow_sync.SyncIoOutcome(
+                    status="FAILED",
+                    reason="HTTP_400",
+                    retryable=False,
+                    upload_state="FAILED",
+                    index_state="FAILED",
+                    ragflow_document_id=None,
+                ),
+            )
+        self.assertEqual(stale_fail["status"], "UNKNOWN")
+        self.assertEqual(stale_fail["reason"], "STALE_RESULT_IGNORED")
+        self.assertEqual(self.db.committed_doc_syncs[(self.tenant_a, src4, 1)]["upload_state"], "UNKNOWN")
+        self.assertEqual(self.db.committed_doc_syncs[(self.tenant_a, src4, 1)]["index_state"], "LAGGING")
 
 
 if __name__ == "__main__":

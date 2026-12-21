@@ -77,6 +77,29 @@
 | `git diff --check origin/dev` | `0` | 無空白／格式錯誤 |
 | `tests/db/full_v1_source_context/test_ragflow_isolation.py` | 未於本機執行 | 本機無 PostgreSQL / `psycopg`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
 
+## Codex 獨審 `c19a1233d411c0bf3c83113117e8ff725e78f376` 退修逐項重現、修正與回歸表（§0.7）
+
+前輪 `b33039c` TX1 提交、延遲可見不重送與同名異件拒收的既有單測維持通過；本輪針對 `c19a1233` 兩項 `retrieval_contract` 退修逐項修復並保留全部歷史驗證紀錄（僅改動 `write_scopes` 內檔案）：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`c19a1233`） → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| Finding 1 `[retrieval_contract]` `_send_json` 對 HTTP 200 缺 `code` 或型別錯誤判為 `FAILED` 並允許盲目重送上傳 | `connectors/ragflow/ingestion.py`（`_send_json` 嚴格檢查 `status_code` 為 `int`、408/429/非 2xx 回 `UNKNOWN`、`"code" in payload` 與 `type(code) is int`、明確非零 `int` 才回 `FAILED`；`healthz` 補 `type(status_code) is not int` 防護）、`services/source_context/ragflow_sync.py`（`execute_source_document_sync_io` 包覆 `_extract_uploaded_document_id` 之 `ValueError` 回 `UNKNOWN`/`INVALID_UPLOAD_DOCUMENT_ID`）、`tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py::test_send_json_strict_code_presence_type_and_explicit_rejection`、`tests/full_v1/source_context/test_ragflow_sync_unit.py::test_c19a123_f1_missing_or_invalid_code_keeps_unknown_reconciles_with_single_post_vs_explicit_reject` | 舊版 `c19a1233` probe（Python 3.12.3 exit 0）：`PROBE1: FAILED RAGFLOW_CODE_None -> SUCCEEDED d2 [('POST', 'documents'), ('POST', 'documents'), ('PATCH', 'd2'), ('POST', 'chunks')]` → 修正版：`PROBE1_FIXED: UNKNOWN MISSING_CODE -> SUCCEEDED d1 [('POST', 'documents'), ('GET', 'documents'), ('PATCH', 'd1'), ('POST', 'chunks')]`；缺失 `code`（`{}`）與錯誤型別（`None`/`False`/`True`/`"0"`/`"102"`/`0.0`/`1.5`/`[]`）及缺有效 doc ID 皆維持 `UNKNOWN`、重試先 `GET` 且 `POST /documents` 總數為 `1`；明確非零整數 `code=102` 與 HTTP `400` 對照組仍判 `FAILED` 並允許重試 | Python 3.12.3；`test_ragflow_*.py` 56/56 OK（exit 0）；`py_compile` exit 0 | PG16 實測交 PR #314 hosted CI `db-repository-tests`；真實 RAGFlow `v1.1.0` HTTP 回應特性交 `VOICE-E2E-TRAVEL-01` |
+| Finding 2 `[retrieval_contract]` 並發對帳交錯造成 TX2 以過時 `UNKNOWN/LAGGING` 覆寫 `UPLOADED/PENDING` 並留 `ragflow_document_id` 導致第三次同步拋 `RuntimeError` | `services/source_context/install.sql`（收緊 CHECK 為 `(upload_state = 'UPLOADED') = (ragflow_document_id IS NOT NULL)`）、`services/source_context/ragflow_sync.py`（`_SYNC_INDEX_STATE_RANK`、`SyncDispatchPlan.expected_upload_state`、`commit_source_document_sync_result` 鎖列後比對最新 `cur_upload_state`/`cur_doc_id`/`cur_index_state` 並忽略過時或降級結果、`commit_source_document_delete_result` 防止過時結果覆寫已 `DELETED`）、`tests/full_v1/source_context/test_ragflow_sync_unit.py::test_c19a123_f2_interleaved_reconcile_ignores_stale_result_preserves_id_and_index_state`、`tests/db/full_v1_source_context/test_ragflow_isolation.py::test_missing_code_unknown_and_dual_connection_reconcile_interleaving` 與 `test_install_sql_indexed_provenance_check_and_approval_fk` | 舊版 `c19a1233` probe（Python 3.12.3 exit 0）：`PROBE2: B= ('UPLOADED', 'PENDING', 'd1') A= ('UNKNOWN', 'LAGGING', None) DB= ('UNKNOWN', 'LAGGING', 'd1') 3rd= ('RuntimeError', '非預期的 ragflow_document_sync 狀態: upload_state=UNKNOWN')` → 修正版：`PROBE2_FIXED: B= ('UPLOADED', 'PENDING', 'd1') A= ('UPLOADED', 'PENDING', 'd1', 'STALE_RESULT_IGNORED') DB= ('UPLOADED', 'PENDING', 'd1') 3rd= ('SUCCEEDED', 'ALREADY_SYNCED', 'd1')`；另補 `INDEXED`（保留 8 欄 provenance）、`UPLOADED/LAGGING`（第三次 `FINALIZE_UPLOADED` 收斂）、過時 `FAILED` 不覆寫 `UNKNOWN` 回歸及 PG16 CHECK／雙連線交錯回歸 | Python 3.12.3；`test_ragflow_*.py` 56/56 OK（exit 0）；`py_compile`（含 `test_ragflow_isolation.py`）exit 0 | 本機無 PostgreSQL / `psycopg` / `pytest`；PG16 CHECK 約束與雙連線交錯測試交 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
+
+## 本機驗證總表（`c19a1233` 退修修正版，Python 3.12.3）
+
+| 命令 | 退出碼 | 結果摘要 |
+| --- | --- | --- |
+| `python3 -B -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_*.py' -v` | `0` | 56 passed（17 `test_ragflow_holdout.py` + 11 `test_ragflow_pin_and_ingestion.py` + 16 `test_ragflow_retrieval.py` + 12 `test_ragflow_sync_unit.py`） |
+| `python3 -B -m unittest discover -s tests/full_v1/inventory -v` | `0` | 11 passed |
+| `python3 -m py_compile connectors/ragflow/ingestion.py services/source_context/ragflow_sync.py tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py tests/full_v1/source_context/test_ragflow_sync_unit.py tests/db/full_v1_source_context/test_ragflow_isolation.py` | `0` | 語法檢查通過 |
+| `python3 scripts/validate_repository.py` | `0` | `Repository checks: passed` |
+| `python3 scripts/check_secret_hygiene.py` | `0` | `secret hygiene passed` |
+| `python3 scripts/full_v1_inventory.py` | `0` | 無未登錄外部 Python import |
+| `python3 scripts/eng09_preflight.py --env-file .env.example --example` | `0` | `ENG-09 preflight passed (configuration values intentionally redacted)` |
+| `git diff --check origin/dev...HEAD && git diff --check` | `0` | 無空白／格式錯誤 |
+| `tests/db/full_v1_source_context/test_ragflow_isolation.py`（PG16） | 未於本機執行 | 本機無 PostgreSQL / `psycopg` / `pytest`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
+
 ## 交給 `VOICE-E2E-TRAVEL-01` 的環境缺件
 
 1. 隔離 GCP 專案與私有 VPC（Zero public IP）上的 RAGFlow `v1.1.0`（`@sha256:98de5858...`）與 OpenSearch `3.9.0`／Cloud SQL MySQL 8.0／GCS／Kvrocks／NATS 實例。

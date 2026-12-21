@@ -73,6 +73,12 @@ from services.source_context.model import STATIC
 RAGFLOW_SYNC_DECISION_TYPE = "KNOWLEDGE_INDEX_SYNC"
 RAGFLOW_SYNC_POLICY_VERSION = "ragflow-index-v1"
 RAGFLOW_SYNC_OPERATION = "ragflow.document.sync"
+_SYNC_INDEX_STATE_RANK: dict[str, int] = {
+    "FAILED": 0,
+    "LAGGING": 1,
+    "PENDING": 2,
+    "INDEXED": 3,
+}
 
 _REQUIRED_REMOTE_META_FIELDS = (
     "operation_key",
@@ -129,6 +135,7 @@ class SyncDispatchPlan:
     index_state: str
     bound_doc_ids: frozenset[str]
     registered_boundary: RegisteredDatasetBoundary
+    expected_upload_state: str = "DISPATCHING"
 
 
 @dataclass(frozen=True)
@@ -1121,6 +1128,7 @@ def prepare_source_document_sync(
     ragflow_doc_id: str | None = None
     index_state = "LAGGING"
     bound_doc_ids: frozenset[str] = frozenset()
+    expected_upload_state = "DISPATCHING"
 
     if existing_row is None:
         # TX1 獨立提交 DISPATCHING 意圖；外部 I/O 必於此交易提交後執行。
@@ -1175,6 +1183,7 @@ def prepare_source_document_sync(
             dispatch_action="UPLOAD",
         )
         action = "UPLOAD"
+        expected_upload_state = "DISPATCHING"
     else:
         (
             ex_op_key,
@@ -1223,6 +1232,7 @@ def prepare_source_document_sync(
         index_state = ex_index_state
         if ex_upload_state == "UPLOADED" and ex_doc_id:
             ragflow_doc_id = ex_doc_id
+            expected_upload_state = "UPLOADED"
             if ex_index_state in ("PENDING", "INDEXED"):
                 action = "ALREADY_SYNCED"
             else:
@@ -1239,6 +1249,7 @@ def prepare_source_document_sync(
             ).fetchall()
             bound_doc_ids = frozenset(str(r[0]) for r in bound_rows if r[0])
             action = "RECONCILE_UPLOAD"
+            expected_upload_state = ex_upload_state
         elif ex_upload_state == "FAILED" and not ex_doc_id:
             ctx.conn.execute(
                 """
@@ -1260,6 +1271,7 @@ def prepare_source_document_sync(
             )
             action = "UPLOAD"
             index_state = "LAGGING"
+            expected_upload_state = "DISPATCHING"
         else:
             raise RuntimeError(f"非預期的 ragflow_document_sync 狀態: upload_state={ex_upload_state}")
 
@@ -1289,6 +1301,7 @@ def prepare_source_document_sync(
         index_state=index_state,
         bound_doc_ids=bound_doc_ids,
         registered_boundary=boundary_spec,
+        expected_upload_state=expected_upload_state,
     )
 
 
@@ -1377,7 +1390,17 @@ def execute_source_document_sync_io(
                 index_state=new_index_state,
                 ragflow_document_id=None,
             )
-        ragflow_doc_id = _extract_uploaded_document_id(upload_res.data.get("raw_data"))
+        try:
+            ragflow_doc_id = _extract_uploaded_document_id(upload_res.data.get("raw_data"))
+        except ValueError:
+            return SyncIoOutcome(
+                status="UNKNOWN",
+                reason="INVALID_UPLOAD_DOCUMENT_ID",
+                retryable=True,
+                upload_state="UNKNOWN",
+                index_state="LAGGING",
+                ragflow_document_id=None,
+            )
     else:
         raise ValueError(f"不支援的 SyncDispatchPlan.action: {plan.action}")
 
@@ -1462,12 +1485,60 @@ def commit_source_document_sync_result(
     ).fetchone()
     if not row:
         raise PermissionError("找不到對應的 ragflow_document_sync 紀錄")
-    cur_op_key, _cur_upload_state, cur_doc_id, cur_index_state, cur_revoked_at = row
+    cur_op_key, cur_upload_state, cur_doc_id, cur_index_state, cur_revoked_at = row
     if cur_op_key != plan.operation_key:
         raise PermissionError("ragflow_document_sync operation_key 與原計畫不符")
 
+    def _stale_sync_return() -> dict[str, Any]:
+        if cur_upload_state == "UPLOADED" and cur_doc_id:
+            if cur_index_state in ("PENDING", "INDEXED"):
+                resolved_status = "SUCCEEDED"
+                resolved_retryable = False
+            elif cur_index_state == "LAGGING":
+                resolved_status = "UNKNOWN"
+                resolved_retryable = True
+            else:
+                resolved_status = "FAILED"
+                resolved_retryable = False
+        elif cur_upload_state == "FAILED":
+            resolved_status = "FAILED"
+            resolved_retryable = False
+        else:
+            resolved_status = "UNKNOWN"
+            resolved_retryable = True
+        ctx.audit(
+            "RAGFLOW_DOC_SYNC",
+            plan.source_id,
+            revision=plan.revision,
+            operation_key=plan.operation_key,
+            upload_state=cur_upload_state,
+            instance_id=plan.instance_id,
+            dataset_id=plan.dataset_id,
+            ragflow_document_id=cur_doc_id,
+            index_state=cur_index_state,
+            status=resolved_status,
+            reason="STALE_RESULT_IGNORED",
+            ignored_outcome_status=outcome.status,
+            ignored_outcome_reason=outcome.reason,
+            ignored_upload_state=outcome.upload_state,
+            ignored_index_state=outcome.index_state,
+        )
+        return {
+            "status": resolved_status,
+            "reason": "STALE_RESULT_IGNORED",
+            "retryable": resolved_retryable,
+            "operation_key": plan.operation_key,
+            "upload_state": cur_upload_state,
+            "source_id": plan.source_id,
+            "revision": plan.revision,
+            "instance_id": plan.instance_id,
+            "dataset_id": plan.dataset_id,
+            "ragflow_document_id": cur_doc_id,
+            "index_state": cur_index_state,
+        }
+
     if cur_revoked_at is not None or cur_index_state in ("WITHDRAW_PENDING", "DELETED"):
-        resolved_doc_id = outcome.ragflow_document_id or cur_doc_id
+        resolved_doc_id = cur_doc_id or outcome.ragflow_document_id
         if outcome.ragflow_document_id and not cur_doc_id:
             ctx.conn.execute(
                 """
@@ -1479,12 +1550,13 @@ def commit_source_document_sync_result(
                 """,
                 (outcome.ragflow_document_id, ctx.tenant, plan.source_id, plan.revision),
             )
+        final_upload_state = "UPLOADED" if resolved_doc_id else cur_upload_state
         ctx.audit(
             "RAGFLOW_DOC_SYNC",
             plan.source_id,
             revision=plan.revision,
             operation_key=plan.operation_key,
-            upload_state="UPLOADED" if resolved_doc_id else outcome.upload_state,
+            upload_state=final_upload_state,
             instance_id=plan.instance_id,
             dataset_id=plan.dataset_id,
             ragflow_document_id=resolved_doc_id,
@@ -1497,7 +1569,7 @@ def commit_source_document_sync_result(
             "reason": "CONCURRENT_WITHDRAWAL",
             "retryable": False,
             "operation_key": plan.operation_key,
-            "upload_state": "UPLOADED" if resolved_doc_id else outcome.upload_state,
+            "upload_state": final_upload_state,
             "source_id": plan.source_id,
             "revision": plan.revision,
             "instance_id": plan.instance_id,
@@ -1506,7 +1578,41 @@ def commit_source_document_sync_result(
             "index_state": cur_index_state,
         }
 
-    if outcome.upload_state == "UPLOADED" and outcome.ragflow_document_id:
+    if cur_upload_state == "UPLOADED" or cur_doc_id is not None:
+        if outcome.upload_state != "UPLOADED" or not outcome.ragflow_document_id:
+            return _stale_sync_return()
+        if cur_doc_id is not None and outcome.ragflow_document_id != cur_doc_id:
+            return _stale_sync_return()
+        if cur_index_state in ("PENDING", "INDEXED"):
+            return _stale_sync_return()
+        advances = _SYNC_INDEX_STATE_RANK.get(outcome.index_state, -1) > _SYNC_INDEX_STATE_RANK.get(
+            cur_index_state, -1
+        )
+        same_finalize = (
+            plan.action == "FINALIZE_UPLOADED"
+            and plan.ragflow_document_id == cur_doc_id
+            and plan.index_state == cur_index_state
+        )
+        if not advances and not same_finalize:
+            return _stale_sync_return()
+        ctx.conn.execute(
+            """
+            UPDATE ragflow_document_sync
+            SET ragflow_document_id = %s,
+                upload_state = 'UPLOADED',
+                index_state = %s,
+                updated_at = clock_timestamp()
+            WHERE tenant_id = %s AND source_id = %s AND revision = %s
+            """,
+            (
+                cur_doc_id or outcome.ragflow_document_id,
+                outcome.index_state,
+                ctx.tenant,
+                plan.source_id,
+                plan.revision,
+            ),
+        )
+    elif outcome.upload_state == "UPLOADED" and outcome.ragflow_document_id:
         ctx.conn.execute(
             """
             UPDATE ragflow_document_sync
@@ -1518,6 +1624,25 @@ def commit_source_document_sync_result(
             """,
             (
                 outcome.ragflow_document_id,
+                outcome.index_state,
+                ctx.tenant,
+                plan.source_id,
+                plan.revision,
+            ),
+        )
+    elif outcome.upload_state == "FAILED":
+        if not (plan.action == "UPLOAD" and cur_upload_state == "DISPATCHING"):
+            return _stale_sync_return()
+        ctx.conn.execute(
+            """
+            UPDATE ragflow_document_sync
+            SET upload_state = %s,
+                index_state = %s,
+                updated_at = clock_timestamp()
+            WHERE tenant_id = %s AND source_id = %s AND revision = %s
+            """,
+            (
+                outcome.upload_state,
                 outcome.index_state,
                 ctx.tenant,
                 plan.source_id,
@@ -2460,7 +2585,7 @@ def commit_source_document_delete_result(
         raise PermissionError("刪除結果回寫之租戶與目前執行上下文不符")
     row = ctx.conn.execute(
         """
-        SELECT operation_key, ragflow_document_id
+        SELECT operation_key, ragflow_document_id, index_state, delete_receipt
         FROM ragflow_document_sync
         WHERE tenant_id = %s AND source_id = %s AND revision = %s
         FOR UPDATE
@@ -2469,11 +2594,11 @@ def commit_source_document_delete_result(
     ).fetchone()
     if not row:
         raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
-    cur_op_key, cur_doc_id = row
+    cur_op_key, cur_doc_id, cur_index_state, cur_delete_receipt = row
     if cur_op_key != plan.operation_key:
         raise PermissionError("ragflow_document_sync operation_key 與原刪除計畫不符")
 
-    resolved_doc_id = outcome.ragflow_document_id or cur_doc_id
+    resolved_doc_id = cur_doc_id or outcome.ragflow_document_id
     if outcome.discovered_doc_id and outcome.ragflow_document_id and not cur_doc_id:
         ctx.conn.execute(
             """
@@ -2485,6 +2610,35 @@ def commit_source_document_delete_result(
             """,
             (outcome.ragflow_document_id, ctx.tenant, plan.source_id, plan.revision),
         )
+
+    if cur_index_state == "DELETED" and outcome.final_state != "DELETED":
+        ctx.audit(
+            audit_action,
+            plan.source_id,
+            revision=plan.revision,
+            dataset_id=plan.dataset_id,
+            ragflow_document_id=resolved_doc_id,
+            index_state="DELETED",
+            receipt_status="DELETED",
+            deleted=True,
+            reason="STALE_DELETE_RESULT_IGNORED",
+            ignored_reason=outcome.reason,
+        )
+        stale_result: dict[str, Any] = {
+            "source_id": plan.source_id,
+            "revision": plan.revision,
+            "dataset_id": plan.dataset_id,
+            "ragflow_document_id": resolved_doc_id,
+            "index_state": "DELETED",
+            "deleted": True,
+            "retryable": False,
+            "reason": "STALE_DELETE_RESULT_IGNORED",
+            "receipt": None,
+            "receipt_ref": cur_delete_receipt,
+        }
+        if include_revoked:
+            stale_result["revoked"] = True
+        return stale_result
 
     if outcome.final_state == "DELETED":
         ctx.conn.execute(

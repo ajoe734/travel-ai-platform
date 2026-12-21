@@ -1100,6 +1100,25 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
                 """,
                 (a["store"], source_id, rev, inst, ds, f"op-chk-2-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL),
             )
+        # upload_state='UNKNOWN' 但 ragflow_document_id 非 NULL 被 CHECK 阻擋
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_document_sync (
+                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    operation_key, upload_state, ragflow_document_id,
+                    store_id, channel, service_id, language, purpose, source_context_purpose,
+                    visibility, source_uri, source_hash, document_name, approval_id, approved_at,
+                    effective_from, effective_until, index_state
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, 'UNKNOWN', 'doc-chk',
+                    %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
+                    'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
+                    %s, %s, 'LAGGING'
+                )
+                """,
+                (a["store"], source_id, rev, inst, ds, f"op-chk-3-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL),
+            )
 
 
 def test_unknown_durability_second_connection_visibility_crash_recovery_and_strict_reconcile(
@@ -1409,3 +1428,289 @@ def test_unknown_durability_second_connection_visibility_crash_recovery_and_stri
     assert rec2["index_state"] == "PENDING"
     assert [r.method for r in rec2_tr.requests] == ["GET", "PATCH", "POST"]
     assert post_count == 1
+
+
+def test_missing_code_unknown_and_dual_connection_reconcile_interleaving(
+    stores, conn, app_database_url
+):
+    """PG16 雙連線驗證：HTTP 200 缺 code 維持 UNKNOWN、交錯對帳忽略過時結果並保留 ID 與 INDEXED 狀態。"""
+    session, a, _, _ = stores
+    inst = f"inst-ilv-{uuid4().hex[:8]}"
+    ds = f"ds-ilv-{uuid4().hex[:8]}"
+    cred = f"projects/ci/secrets/{ds}/versions/1"
+    content = b"interleaved reconcile policy"
+    payload = DocumentPayload(
+        document_name="interleave.txt",
+        source_uri="gs://travel-ci/ilv/interleave.txt",
+        source_hash=sha256(content).hexdigest(),
+        mode="local",
+        content_bytes=content,
+    )
+
+    scope_a = session.switch(a["store"])
+    with session.command(scope_a) as ctx:
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=inst,
+            dataset_id=ds,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=cred,
+            base_url="http://ragflow.internal:9380",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        src1, rev1 = _seed_source(ctx, a, purpose="guest_terms", channel="LINE", service_id="room-deluxe")
+        aid1, ts1 = _seed_sync_approval(
+            ctx,
+            a,
+            source_id=src1,
+            revision=rev1,
+            instance_id=inst,
+            dataset_id=ds,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            payload=payload,
+        )
+        src_rej, rev_rej = _seed_source(ctx, a, purpose="guest_terms", channel="LINE", service_id="room-deluxe")
+        aid_rej, ts_rej = _seed_sync_approval(
+            ctx,
+            a,
+            source_id=src_rej,
+            revision=rev_rej,
+            instance_id=inst,
+            dataset_id=ds,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            payload=payload,
+        )
+
+    post_count = 0
+    kw1 = dict(
+        source_id=src1,
+        revision=rev1,
+        instance_id=inst,
+        dataset_id=ds,
+        channel="LINE",
+        service_id="room-deluxe",
+        language="zh-TW",
+        purpose="POLICY",
+        source_context_purpose="guest_terms",
+        visibility="traveler_visible",
+        document_payload=payload,
+        approval_id=aid1,
+        approved_at=ts1,
+        effective_from=EFF_FROM,
+        effective_until=EFF_UNTIL,
+    )
+    op1 = ragflow_sync.build_sync_operation_key(
+        tenant_id=a["store"], source_id=src1, revision=rev1, instance_id=inst, dataset_id=ds
+    )
+    remote_name_1 = ragflow_sync.build_remote_document_name(payload.document_name, op1)
+    doc_id_1 = f"doc-ilv-{uuid4().hex[:8]}"
+
+    class _CountingMissingCodeTransport:
+        def send(self, req: SyncHttpRequest) -> SyncHttpResponse:
+            nonlocal post_count
+            if req.method == "POST" and req.url.split("?")[0].endswith("/documents"):
+                post_count += 1
+            return SyncHttpResponse(200, b"{}")
+
+    # Step A：HTTP 200 缺 code 必須維持 UNKNOWN（不得允許盲目重送）
+    first = ragflow_sync.sync_source_document(
+        session,
+        scope_a,
+        ingestion_connector=RagflowIngestionConnector(
+            _boundary(a["store"], inst, ds, cred),
+            transport=_CountingMissingCodeTransport(),
+        ),
+        **kw1,
+    )
+    assert first["status"] == "UNKNOWN"
+    assert first["reason"] == "MISSING_CODE"
+    assert post_count == 1
+
+    with psycopg.connect(app_database_url) as conn2:
+        session2 = StoreSession(conn2, organization_id=session.org, actor_id=session.actor)
+        scope2 = session2.switch(a["store"])
+        with session2.command(scope2) as ctx2:
+            persisted = ctx2.conn.execute(
+                """
+                SELECT upload_state, ragflow_document_id, index_state
+                FROM ragflow_document_sync
+                WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                """,
+                (a["store"], src1, rev1),
+            ).fetchone()
+            assert persisted == ("UNKNOWN", None, "LAGGING")
+
+        # 明確拒絕對照（code=102）-> FAILED 並允許重試 POST
+        rej_tr = _FakeSyncTransport([
+            SyncHttpResponse(200, json.dumps({"code": 102, "message": "bad"}).encode("utf-8")),
+            _sync_ok([{"id": f"doc-rej-{uuid4().hex[:8]}"}]),
+            _sync_ok({}),
+            _sync_ok({}),
+        ])
+        rej_ing = RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=rej_tr)
+        kw_rej = dict(kw1, source_id=src_rej, revision=rev_rej, approval_id=aid_rej, approved_at=ts_rej)
+        rej1 = ragflow_sync.sync_source_document(session2, scope2, ingestion_connector=rej_ing, **kw_rej)
+        assert rej1["status"] == "FAILED"
+        rej2 = ragflow_sync.sync_source_document(session2, scope2, ingestion_connector=rej_ing, **kw_rej)
+        assert rej2["status"] == "SUCCEEDED"
+        assert [r.method for r in rej_tr.requests] == ["POST", "POST", "PATCH", "POST"]
+
+        # Step B：PG 雙連線交錯對帳（慢 A GET 內先執行 conn2 上的 B 收斂為 UPLOADED/PENDING/doc_id_1）
+        b_holder: dict[str, dict] = {}
+
+        class _DualConnInterleaveTransport:
+            def send(self, req: SyncHttpRequest) -> SyncHttpResponse:
+                assert req.method == "GET"
+                assert conn.info.transaction_status == TransactionStatus.IDLE
+                b_tr = _FakeSyncTransport([
+                    _sync_ok({"docs": [{"id": doc_id_1, "name": remote_name_1, "size": len(content)}]}),
+                    _sync_ok({"id": doc_id_1}),
+                    _sync_ok({}),
+                ])
+                b_holder["res"] = ragflow_sync.sync_source_document(
+                    session2,
+                    scope2,
+                    ingestion_connector=RagflowIngestionConnector(
+                        _boundary(a["store"], inst, ds, cred), transport=b_tr
+                    ),
+                    **kw1,
+                )
+                return _sync_ok({"docs": []})
+
+        a_res = ragflow_sync.sync_source_document(
+            session,
+            scope_a,
+            ingestion_connector=RagflowIngestionConnector(
+                _boundary(a["store"], inst, ds, cred),
+                transport=_DualConnInterleaveTransport(),
+            ),
+            **kw1,
+        )
+        assert b_holder["res"]["upload_state"] == "UPLOADED"
+        assert b_holder["res"]["index_state"] == "PENDING"
+        assert b_holder["res"]["ragflow_document_id"] == doc_id_1
+        assert a_res["status"] == "SUCCEEDED"
+        assert a_res["reason"] == "STALE_RESULT_IGNORED"
+        assert a_res["upload_state"] == "UPLOADED"
+        assert a_res["index_state"] == "PENDING"
+        assert a_res["ragflow_document_id"] == doc_id_1
+        assert post_count == 1
+
+        with session2.command(scope2) as ctx2:
+            after_interleave = ctx2.conn.execute(
+                """
+                SELECT upload_state, ragflow_document_id, index_state
+                FROM ragflow_document_sync
+                WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                """,
+                (a["store"], src1, rev1),
+            ).fetchone()
+            assert after_interleave == ("UPLOADED", doc_id_1, "PENDING")
+
+        # 第三次同步不拋 RuntimeError，回 ALREADY_SYNCED 且零請求
+        third_tr = _FakeSyncTransport([])
+        third = ragflow_sync.sync_source_document(
+            session,
+            scope_a,
+            ingestion_connector=RagflowIngestionConnector(
+                _boundary(a["store"], inst, ds, cred), transport=third_tr
+            ),
+            **kw1,
+        )
+        assert third["status"] == "SUCCEEDED"
+        assert third["reason"] == "ALREADY_SYNCED"
+        assert third["ragflow_document_id"] == doc_id_1
+        assert third["index_state"] == "PENDING"
+        assert third_tr.requests == []
+        assert post_count == 1
+
+        # Step C：推進至 INDEXED 後，過時 TX2（UPLOADED/PENDING）不得降級並須保留 8 欄 provenance
+        ok_doc = _remote_doc(a["store"], doc_id_1, ds, src1, rev1, payload, instance_id=inst, status="1")
+        indexed_res = ragflow_sync.reconcile_document_index(
+            session2,
+            scope2,
+            source_id=src1,
+            revision=rev1,
+            ingestion_connector=RagflowIngestionConnector(
+                _boundary(a["store"], inst, ds, cred),
+                transport=_FakeSyncTransport([_sync_ok({"docs": [ok_doc]})]),
+            ),
+        )
+        assert indexed_res["index_state"] == "INDEXED"
+
+        stale_plan = ragflow_sync.SyncDispatchPlan(
+            action="RECONCILE_UPLOAD",
+            tenant_id=a["store"],
+            store_id=a["store"],
+            source_id=src1,
+            revision=rev1,
+            source_revision="rev-1",
+            instance_id=inst,
+            dataset_id=ds,
+            operation_key=op1,
+            document_name=payload.document_name,
+            remote_document_name=remote_name_1,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            source_uri=payload.source_uri,
+            source_hash=payload.source_hash,
+            trigger_parse=True,
+            document_payload=payload,
+            ragflow_document_id=None,
+            index_state="LAGGING",
+            bound_doc_ids=frozenset(),
+            registered_boundary=ragflow_sync.RegisteredDatasetBoundary(
+                tenant_id=a["store"],
+                instance_id=inst,
+                dataset_id=ds,
+                isolation_mode="DEDICATED_DATASET",
+                credential_ref=cred,
+                base_url="http://ragflow.internal:9380",
+            ),
+            expected_upload_state="UNKNOWN",
+        )
+        with session.command(scope_a) as ctx:
+            stale_commit = ragflow_sync.commit_source_document_sync_result(
+                ctx,
+                plan=stale_plan,
+                outcome=ragflow_sync.SyncIoOutcome(
+                    status="SUCCEEDED",
+                    reason="OK",
+                    retryable=False,
+                    upload_state="UPLOADED",
+                    index_state="PENDING",
+                    ragflow_document_id=doc_id_1,
+                ),
+            )
+        assert stale_commit["reason"] == "STALE_RESULT_IGNORED"
+        assert stale_commit["index_state"] == "INDEXED"
+
+        with session2.command(scope2) as ctx2:
+            final_row = ctx2.conn.execute(
+                """
+                SELECT upload_state, ragflow_document_id, index_state,
+                       indexed_dataset_id, indexed_document_id, indexed_document_name,
+                       indexed_source_uri, indexed_source_hash, indexed_source_revision,
+                       indexed_revision, indexed_at
+                FROM ragflow_document_sync
+                WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                """,
+                (a["store"], src1, rev1),
+            ).fetchone()
+            assert final_row is not None
+            assert final_row[:3] == ("UPLOADED", doc_id_1, "INDEXED")
+            assert all(val is not None for val in final_row[3:])

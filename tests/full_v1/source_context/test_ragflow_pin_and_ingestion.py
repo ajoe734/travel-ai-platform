@@ -342,6 +342,82 @@ class TestRagflowIngestionConnector(unittest.TestCase):
         )
         self.assertEqual(health_conn.healthz().status, "SUCCEEDED")
 
+    def test_send_json_strict_code_presence_type_and_explicit_rejection(self) -> None:
+        content = b"policy text"
+        payload = DocumentPayload(
+            document_name="policy.txt",
+            source_uri="gs://travel-sources/policy.txt",
+            source_hash=sha256(content).hexdigest(),
+            mode="local",
+            content_bytes=content,
+        )
+
+        # HTTP 200 缺少 code 不可判定為 FAILED，必須回傳 UNKNOWN
+        missing_code_conn = RagflowIngestionConnector(
+            _boundary(), transport=FakeTransport([SyncHttpResponse(200, b"{}")])
+        )
+        missing_res = missing_code_conn.upload_document("ds-tenant-a", payload, operation_key="op-missing")
+        self.assertEqual(missing_res.status, "UNKNOWN")
+        self.assertEqual(missing_res.reason, "MISSING_CODE")
+        self.assertTrue(missing_res.retryable)
+
+        # HTTP 200 code 型別錯誤（含 False/None/"0"/"102"/float/list）一律回傳 UNKNOWN
+        for bad_code in (None, False, True, "0", "102", 0.0, 1.5, []):
+            bad_conn = RagflowIngestionConnector(
+                _boundary(),
+                transport=FakeTransport([_json_response({"code": bad_code, "data": [{"id": "d1"}]})]),
+            )
+            bad_res = bad_conn.upload_document("ds-tenant-a", payload, operation_key="op-bad-type")
+            self.assertEqual(bad_res.status, "UNKNOWN", f"code={bad_code!r} 必須判定為 UNKNOWN")
+            self.assertEqual(bad_res.reason, "INVALID_CODE_TYPE")
+            self.assertTrue(bad_res.retryable)
+
+        # HTTP 408 / 429 / 204 / 非 int status_code 一律回傳 UNKNOWN
+        for unknown_resp in (
+            SyncHttpResponse(408, b"timeout"),
+            SyncHttpResponse(429, b"rate limit"),
+            SyncHttpResponse(204, b""),
+            SyncHttpResponse("200", b'{"code":0}'),  # type: ignore[arg-type]
+        ):
+            unk_conn = RagflowIngestionConnector(_boundary(), transport=FakeTransport([unknown_resp]))
+            unk_res = unk_conn.upload_document("ds-tenant-a", payload, operation_key="op-unk-http")
+            self.assertEqual(unk_res.status, "UNKNOWN")
+            self.assertTrue(unk_res.retryable)
+
+        # 對照組：明確非零整數 code 與 HTTP 400 回傳 FAILED
+        rej_msg_conn = RagflowIngestionConnector(
+            _boundary(),
+            transport=FakeTransport([_json_response({"code": 102, "message": "Invalid file"})]),
+        )
+        rej_msg = rej_msg_conn.upload_document("ds-tenant-a", payload, operation_key="op-rej-msg")
+        self.assertEqual(rej_msg.status, "FAILED")
+        self.assertEqual(rej_msg.reason, "Invalid file")
+        self.assertFalse(rej_msg.retryable)
+
+        rej_code_conn = RagflowIngestionConnector(
+            _boundary(),
+            transport=FakeTransport([_json_response({"code": 102})]),
+        )
+        rej_code = rej_code_conn.upload_document("ds-tenant-a", payload, operation_key="op-rej-code")
+        self.assertEqual(rej_code.status, "FAILED")
+        self.assertEqual(rej_code.reason, "RAGFLOW_CODE_102")
+        self.assertFalse(rej_code.retryable)
+
+        rej_http_conn = RagflowIngestionConnector(
+            _boundary(),
+            transport=FakeTransport([SyncHttpResponse(400, b"bad request")]),
+        )
+        rej_http = rej_http_conn.upload_document("ds-tenant-a", payload, operation_key="op-rej-http")
+        self.assertEqual(rej_http.status, "FAILED")
+        self.assertEqual(rej_http.reason, "HTTP_400")
+        self.assertFalse(rej_http.retryable)
+
+        # healthz 非 int status_code 防護
+        bad_health = RagflowIngestionConnector(
+            _boundary(), transport=FakeTransport([SyncHttpResponse("200", b"ok")])  # type: ignore[arg-type]
+        )
+        self.assertEqual(bad_health.healthz().status, "UNKNOWN")
+
 
 class TestHoldoutBridgeAndPromptInjectionBoundary(unittest.TestCase):
     def test_v1_1_0_pin_passes_recorded_ragflow_validation_and_synthetic_is_not_live(self) -> None:
