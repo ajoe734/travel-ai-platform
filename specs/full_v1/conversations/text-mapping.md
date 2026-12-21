@@ -83,7 +83,7 @@
 
 ## 驗證紀錄（§0.7）
 
-環境：Linux、Python `3.12.3`、`/tmp/fv1channels-venv/bin/python`（pytest `8.3.4`、jsonschema）。僅使用合成資料。前輪候選 `0f467a0bc172dfb82f18ee25c2d38c3266d89fe8`（PR #291）經 Codex2 獨立審查退修 finding F1，本版已修復並保留基線與退修追溯。最終候選完整 SHA 與 hosted CI 另見本卡 handoff 與 PR 紀錄。
+環境：Linux、Python `3.12.3`、`/tmp/fv1channels-venv/bin/python`（pytest `8.3.4`、jsonschema）。僅使用合成資料。前輪候選 `0f467a0bc172dfb82f18ee25c2d38c3266d89fe8`（PR #291）經 Codex2 獨立審查退修 finding F1，本版已修復並保留基線與退修追溯。候選 `b777f3d72c2d8510ed8c398b00bd9d351918d2ac` 的 hosted `validate` 只在其舊 base 的 voice gateway receipt fixture 失敗；該共同基線已由 dev 的 #310 修正。新候選以普通 merge 納入 `origin/dev` 的 `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b`，其相對新 base 仍僅為本卡四個文字租約檔；2026-12-21 本機重跑下列 37／442 測試與 `validate_repository.py` 均通過，須以新 SHA 重新獨審與 hosted CI。最終候選完整 SHA 與 hosted CI 另見本卡 handoff 與 PR 紀錄。
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
