@@ -6,6 +6,7 @@ from uuid import UUID, uuid4, uuid5
 
 from db.repository import case_repository, conversation_repository, outbox_inbox_repository, voice_repository
 from services.conversations import ownership
+from services.conversations.transfer_evidence import read_transfer_attempt_evidence
 from services.voice.booking import booking_confirmation
 from services.voice.gateway import NativeTurn
 from services.voice.thread_binding import _existing_session
@@ -85,14 +86,51 @@ class GatewayStore:
             correlation_id=route.binding.thread_id)
         return remote
 
-    def transfer_id(self, conn, route, transfer_id):
-        row = conn.execute("""SELECT payload->>'local' FROM outbox_event WHERE tenant_id=%s
-                              AND aggregate_id=%s AND aggregate_type='VoiceGatewayTransfer' AND id=%s""",
-                           (route.binding.tenant_id, route.session_id,
-                            str(uuid5(UUID(route.session_id), transfer_id)))).fetchone()
-        if not row:
+    def attempt_evidence(self, conn, route, transfer_id):
+        """唯讀解析遠端 transfer_id 並回傳該筆本地轉接的完整持久化狀態
+        （``TransferAttemptEvidence``）。只信任同一筆完整核對過的本地轉接；
+        回傳的狀態與接通證據不代表呼叫端已自行判斷目前狀態。``transfer_id()``
+        委派本方法取得 local 字串，供既有呼叫端沿用；需要完整狀態／接通證據
+        的呼叫端（含測試）應改走本方法，不得另外重查以繞過同一套核對。"""
+        b = route.binding
+        row = conn.execute(
+            """SELECT payload FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s
+               AND aggregate_type='VoiceGatewayTransfer' AND event_type='VoiceGateway.TransferRequested'
+               AND schema_version='1.0' AND correlation_id=%s AND id=%s""",
+            (b.tenant_id, route.session_id, b.thread_id,
+             str(uuid5(UUID(route.session_id), transfer_id)))).fetchone()
+        payload = row[0] if row else None
+        local = payload.get("local") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict) or payload.get("transfer_id") != transfer_id or not isinstance(local, str):
             raise PermissionError("unknown transfer")
-        return row[0]
+        # 事件 id 雖以 uuid5(session, transfer_id) 產生，但偽造事件可另取一個
+        # event_key_transfer_id 當 id、payload.transfer_id 仍寫成這個 transfer_id，
+        # 繞過上面以 id 查詢的單列比對；因此兩側都要用 payload 內容重新掃描同一
+        # session 範圍：
+        # - local_claims：同一個 local 若被兩個不同遠端 transfer_id 的事件聲稱擁有
+        # - remote_claims：同一個遠端 transfer_id 若被兩個不同 local 的事件聲稱擁有
+        # migration 0005 的唯一鍵只限制 (aggregate, sequence)，兩種矛盾都不受其保護。
+        local_claims, remote_claims = conn.execute(
+            """SELECT count(*) FILTER (WHERE payload->>'local'=%s),
+                      count(DISTINCT payload->>'local') FILTER (WHERE payload->>'transfer_id'=%s)
+               FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s
+               AND aggregate_type='VoiceGatewayTransfer' AND event_type='VoiceGateway.TransferRequested'
+               AND schema_version='1.0' AND correlation_id=%s""",
+            (local, transfer_id, b.tenant_id, route.session_id, b.thread_id)).fetchone()
+        if local_claims != 1 or remote_claims != 1:
+            raise PermissionError("ambiguous transfer mapping")
+        evidence = read_transfer_attempt_evidence(
+            conn, tenant_id=b.tenant_id, thread_id=b.thread_id, case_id=b.case_id,
+            session_id=route.session_id, transfer_id=local)
+        if not evidence:
+            raise PermissionError("unverified transfer")
+        return evidence
+
+    def transfer_id(self, conn, route, transfer_id):
+        """唯讀解析遠端 transfer_id。只信任同一筆完整核對過的本地轉接，
+        不代表任何接通結果，呼叫端仍須自行判斷目前狀態。委派 ``attempt_evidence``
+        取得驗證結果，維持既有字串契約供 gateway.py 與 handback 共用。"""
+        return self.attempt_evidence(conn, route, transfer_id).transfer_id
 
     def handback(self, conn, route, transfer_id):
         local = self.transfer_id(conn, route, transfer_id)
