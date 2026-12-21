@@ -20,6 +20,7 @@ from psycopg.pq import TransactionStatus
 
 from connectors.messaging.text import (
     EnvelopeValidationError,
+    ReplayConflictError,
     ScopeMismatchError,
     TextChannelAdapter,
     VerifiedInboundTextEnvelope,
@@ -110,9 +111,11 @@ def receive_verified_text_inbound(
     ``resolver`` is deliberately passed only to ``receive_inbound_message``.
     ``ingest_text_inbound`` is used for its canonical mapping and capture with
     ``resolver=None``; this prevents a pre-persistence continuation lookup and
-    ensures a duplicate inbox replay cannot resume a Case again.  In
-    particular, the process-local ``previous_thread`` is not used for replay
-    detection here: the durable inbox is the authority for that decision.
+    ensures a duplicate inbox replay cannot resume a Case again.  A supplied
+    ``previous_thread`` remains authoritative for conversation/session scope
+    validation and for a legitimate projection append.  Only its in-memory
+    changed-content replay result yields to the durable inbox, which records
+    the canonical source-key/raw-hash conflict.
 
     ``acknowledge`` runs for both a newly submitted event and a same-content
     durable duplicate.  If it fails, the durable submission remains available
@@ -136,18 +139,28 @@ def receive_verified_text_inbound(
     # This invokes adapter scope/capability checks and produces the immutable
     # capture consumed by the pre-existing durable inbox boundary.  It never
     # resolves a Case before that submission succeeds.
-    mapped = ingest_text_inbound(
-        adapter=verified.adapter,
-        envelope=verified.envelope,
-        binding=verified.binding,
-        event_id=event_id or inbox_event_id,
-        # A previous projection can identify the same source event in memory,
-        # but rejecting it here would leave changed-content replays without
-        # the inbox conflict evidence.  The repository compares the durable
-        # source key and raw hash under its transaction instead.
-        previous_thread=None,
-        resolver=None,
-    )
+    try:
+        mapped = ingest_text_inbound(
+            adapter=verified.adapter,
+            envelope=verified.envelope,
+            binding=verified.binding,
+            event_id=event_id or inbox_event_id,
+            previous_thread=previous_thread,
+            resolver=None,
+        )
+    except ReplayConflictError:
+        # Scope validation above must not be bypassed.  The sole exception is
+        # an in-memory changed-content replay: remap its trusted capture with
+        # no prior projection so the shared durable inbox can quarantine the
+        # source-key/raw-hash conflict under its transaction.
+        mapped = ingest_text_inbound(
+            adapter=verified.adapter,
+            envelope=verified.envelope,
+            binding=verified.binding,
+            event_id=event_id or inbox_event_id,
+            previous_thread=None,
+            resolver=None,
+        )
     # ``tenant_transaction`` must be the outer transaction.  Its nested
     # savepoint would only RELEASE and cannot make a provider ACK safe.
     with db.tenant_transaction(conn, verified.adapter.tenant_id):

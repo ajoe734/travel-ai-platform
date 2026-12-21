@@ -201,7 +201,7 @@ def verified(channel: TextChannelAdapter | None = None, **kwargs) -> VerifiedTex
 
 def receive(
     verifier, *, acknowledge, conn=None, inbox_event_id="inbox-1", resolver_instance=None,
-    previous_thread=None,
+    previous_thread=None, event_id=uid(11),
 ):
     return receive_verified_text_inbound(
         conn or ObservableConnection(),
@@ -212,7 +212,7 @@ def receive(
         processed_at=NOW,
         acknowledge=acknowledge,
         previous_thread=previous_thread,
-        event_id=uid(11),
+        event_id=event_id,
     )
 
 
@@ -313,3 +313,51 @@ def test_changed_replay_is_durably_quarantined_without_ack_and_account_scope_iso
     assert quarantined.receipt.outcome == "CONFLICT" and not quarantined.acknowledged
     assert acknowledgements == ["CREATED", "CREATED"]
     assert conn.calls[-5:] == ["SELECT", "INSERT", "SELECT", "CONFLICT", "QUARANTINE", "COMMIT"][-5:]
+
+
+def test_previous_thread_appends_for_same_account_but_rejects_cross_account_before_sql_or_ack():
+    conn = ObservableConnection()
+    acknowledgements: list[str] = []
+    resolved: list[str] = []
+    actual = resolver()
+    original_resolve = actual.resolve
+    actual.resolve = lambda message: resolved.append(message.source_event_id) or original_resolve(message)  # type: ignore[method-assign]
+
+    first = receive(
+        Verifier(verified(source="evt-1"), []),
+        conn=conn,
+        inbox_event_id="inbox-a",
+        event_id=uid(11),
+        resolver_instance=actual,
+        acknowledge=lambda receipt: acknowledgements.append(receipt.outcome),
+    )
+    second = receive(
+        Verifier(verified(source="evt-2"), []),
+        conn=conn,
+        inbox_event_id="inbox-b",
+        event_id=uid(12),
+        previous_thread=first.mapped.thread,
+        resolver_instance=actual,
+        acknowledge=lambda receipt: acknowledgements.append(receipt.outcome),
+    )
+
+    assert second.receipt.outcome == "CREATED"
+    assert second.mapped.thread["revision"] == 2
+    assert second.mapped.event["sequence"] == second.mapped.event["channel_sequence"] == 2
+    assert acknowledgements == ["CREATED", "CREATED"]
+    assert resolved == ["evt-1", "evt-2"]
+
+    conn.calls.clear()
+    acknowledgements.clear()
+    resolved.clear()
+    with pytest.raises(ScopeMismatchError):
+        receive(
+            Verifier(verified(adapter(ACCOUNT_B), source="evt-3"), []),
+            conn=conn,
+            inbox_event_id="inbox-c",
+            event_id=uid(13),
+            previous_thread=first.mapped.thread,
+            resolver_instance=actual,
+            acknowledge=lambda receipt: acknowledgements.append(receipt.outcome),
+        )
+    assert conn.calls == acknowledgements == resolved == []
