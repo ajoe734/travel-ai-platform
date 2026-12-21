@@ -104,10 +104,11 @@ def test_gateway_uses_same_version_parameters_and_write_gate():
     schema = Draft202012Validator(tools.catalog())
     definitions = tools.gateway_tools()
     assert {item.name for item in definitions} == {
-        "knowledge.search", "quote.lookup", "booking.propose", "receipt.lookup"}
+        "knowledge.search", "quote.lookup", "booking.propose", "receipt.lookup",
+        "aftercare.reschedule.propose", "aftercare.cancel.propose", "aftercare.refund.propose"}
     for item in definitions:
         assert item.schema_version == tools.VERSION
-        assert item.side_effect.value == ("MUTATE" if item.name == "booking.propose" else "READ")
+        assert item.side_effect.value == ("MUTATE" if item.name.endswith(".propose") else "READ")
         args = dict.fromkeys(item.required_params, "早餐")
         schema.validate({"output": dict(tool=item.name, **args)})
         assert not schema.is_valid({"output": dict(tool=item.name, confirmed=True, **args)})
@@ -313,6 +314,14 @@ def test_quote_deadline_stops_remaining_provider_reads(deadline, allowed):
 
 
 @pytest.mark.parametrize("action", ["reschedule", "cancel", "refund"])
+def test_sdk_supports_only_routed_proposals(monkeypatch, action):
+    output = {"tool": f"aftercare.{action}.propose"}
+    model, context, _ = model_turn(monkeypatch, output)
+    assert model(context) == output
+    assert Draft202012Validator(tools.catalog()).is_valid({"output": output})
+
+
+@pytest.mark.parametrize("action", ["credit_grant", "resend", "reminder"])
 def test_schema_extension_cannot_enable_unrouted_proposals(monkeypatch, action):
     output = {"tool": f"aftercare.{action}.propose"}
     model, context, _ = model_turn(monkeypatch, output)
