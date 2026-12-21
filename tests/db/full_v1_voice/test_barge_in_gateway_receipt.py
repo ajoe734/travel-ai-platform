@@ -1,6 +1,8 @@
 """Barge-in keeps an admitted gateway operation and its original receipt."""
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from json import dumps
 from uuid import uuid4
 
 import psycopg
@@ -18,6 +20,7 @@ from connectors.voice_gateway import (
     VerificationTier,
     VoiceGatewayBoundary,
 )
+from connectors.voice_gateway import SessionAuthorityError, TenantIsolationError
 from db.repository import db, execution_repository, full_v1, work_repository
 from db.seeds import full_v1 as seed
 from services.voice.errors import VoiceStateConflict
@@ -30,7 +33,8 @@ def uid():
     return str(uuid4())
 
 
-def admitted_gateway(*, tenant_id, thread_id, case_id, business_key, outcome):
+def admitted_gateway(*, tenant_id, thread_id, case_id, business_key, outcome,
+                     allowed_tenant_ids=()):
     """Dispatch once through the formal boundary, retaining its read alias."""
     calls = []
     now = datetime(2026, 12, 21, tzinfo=timezone.utc)
@@ -56,7 +60,7 @@ def admitted_gateway(*, tenant_id, thread_id, case_id, business_key, outcome):
     gateway.register_catalog(CatalogRegistration(
         catalog_id="catalog",
         domain_namespace="barge-in-receipt",
-        allowed_tenant_ids=(tenant_id,),
+        allowed_tenant_ids=(tenant_id, *allowed_tenant_ids),
         callback_endpoint_ref="cb://barge-in-receipt",
         recording_policy_namespace="barge-in-receipt",
         transfer_queue_namespace="barge-in-receipt",
@@ -129,6 +133,17 @@ def playback_state(conn, *, tenant_id, playback_id):
         "SELECT status FROM voice_playback WHERE tenant_id=%s AND id=%s",
         (tenant_id, playback_id),
     ).fetchone()[0]
+
+
+def receipt_event_snapshot(conn, *, tenant_id, thread_id):
+    """Read the immutable receipt envelope rather than merely counting it."""
+    return conn.execute(
+        "SELECT id::text,session_id::text,case_id::text,task_id::text,"
+        "envelope->>'business_key',envelope->>'content_hash' "
+        "FROM conversation_event WHERE tenant_id=%s AND thread_id=%s "
+        "AND event_type='TOOL_RECEIPT' ORDER BY sequence",
+        (tenant_id, thread_id),
+    ).fetchall()
 
 
 @pytest.mark.parametrize(
@@ -209,12 +224,16 @@ def test_barge_in_keeps_admitted_operation_and_original_receipt(
         old_playback_id = voice.create_playback(conn, **scope, demand_revision=1)
         old_playback = {"tenant_id": ids["store"], "playback_id": old_playback_id}
         voice.set_playback_status(conn, **old_playback, status="PLAYING")
+        # QUEUED playback can also be interrupted.  Establish that this is the
+        # stricter live-output case before the customer correction arrives.
+        assert playback_state(conn, **old_playback) == "PLAYING"
         gateway, executor_calls, dispatched = admitted_gateway(
             tenant_id=ids["store"],
             thread_id=thread,
             case_id=ids["case"],
             business_key=task["business_key"],
             outcome=outcome,
+            allowed_tenant_ids=(other_ids["store"],),
         )
         execution_ref = dispatched["result"]["evidence_refs"][0].removeprefix("dispatch:")
         binding = TrustedGatewayReceiptBinding(
@@ -239,6 +258,25 @@ def test_barge_in_keeps_admitted_operation_and_original_receipt(
         assert (first["outcome"], first["receipt_outcome"], len(executor_calls)) == (
             "CREATED", expected_receipt_outcome, 1,
         )
+        original_receipt = gateway.get_operation_receipt(
+            tenant_id=ids["store"],
+            catalog_id="catalog",
+            operation_ref=execution_ref,
+            voice_session_id="gateway-session",
+            conversation_thread_id=thread,
+            case_id=ids["case"],
+            principal_grant_ref="pgrant:gateway-session:e1",
+        ).to_dict()
+        original_digest = sha256(dumps(
+            original_receipt, sort_keys=True, separators=(",", ":"), default=str,
+        ).encode()).hexdigest()
+        original_event = [(
+            first["event_id"], session["id"], ids["case"], task_id,
+            task["business_key"], original_digest,
+        )]
+        assert receipt_event_snapshot(
+            conn, tenant_id=ids["store"], thread_id=thread,
+        ) == original_event
 
         assert voice.interrupt_for_correction(
             conn,
@@ -257,12 +295,59 @@ def test_barge_in_keeps_admitted_operation_and_original_receipt(
             "SELECT business_key FROM execution_task WHERE tenant_id=%s AND id=%s",
             (ids["store"], task_id),
         ).fetchone() == (task["business_key"],)
-        assert conn.execute(
-            "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s "
-            "AND event_type='TOOL_RECEIPT'",
-            (ids["store"], thread),
-        ).fetchone() == (1,)
+        assert receipt_event_snapshot(
+            conn, tenant_id=ids["store"], thread_id=thread,
+        ) == original_event
 
+        # These use the formal Gateway directly, so _validate_binding cannot
+        # reject locally before the boundary proves its own receipt authority.
+        with pytest.raises(TenantIsolationError, match="operation belongs to another tenant"):
+            gateway.get_operation_receipt(
+                tenant_id=other_ids["store"],
+                catalog_id="catalog",
+                operation_ref=execution_ref,
+            )
+        other_grant = gateway.admit_session(
+            tenant_id=ids["store"],
+            catalog_id="catalog",
+            voice_session_id="gateway-session-other",
+            conversation_thread_id=thread,
+            case_id=ids["case"],
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            owner_epoch=1,
+            now=datetime(2026, 12, 21, tzinfo=timezone.utc),
+        )
+        gateway.connect_media(
+            grant_token=other_grant.grant_token,
+            tenant_id=ids["store"],
+            catalog_id="catalog",
+            voice_session_id="gateway-session-other",
+            media_start_payload={
+                "connection_id": "barge-in-receipt-other",
+                "channel": "PJSIP/barge-in-receipt-other",
+                "format": "ulaw",
+                "optimal_frame_size": 160,
+                "ptime_ms": 20,
+            },
+            now=datetime(2026, 12, 21, tzinfo=timezone.utc) + timedelta(seconds=1),
+        )
+        with pytest.raises(SessionAuthorityError, match="session authority"):
+            gateway.get_operation_receipt(
+                tenant_id=ids["store"],
+                catalog_id="catalog",
+                operation_ref=execution_ref,
+                voice_session_id="gateway-session-other",
+            )
+        assert gateway.get_operation_receipt(
+            tenant_id=ids["store"],
+            catalog_id="catalog",
+            operation_ref=execution_ref,
+            voice_session_id="gateway-session",
+            conversation_thread_id=thread,
+            case_id=ids["case"],
+            principal_grant_ref="pgrant:gateway-session:e1",
+        ).to_dict() == original_receipt
         with pytest.raises((PermissionError, ValueError)):
             voice.project_gateway_receipt(
                 conn,
@@ -300,16 +385,18 @@ def test_barge_in_keeps_admitted_operation_and_original_receipt(
             "DUPLICATE", expected_receipt_outcome, first["event_id"],
         )
         assert replay["business_key"] == task["business_key"]
-        assert reconnect.execute(
-            "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s "
-            "AND event_type='TOOL_RECEIPT'",
-            (ids["store"], thread),
-        ).fetchone() == (1,)
+        assert receipt_event_snapshot(
+            reconnect, tenant_id=ids["store"], thread_id=thread,
+        ) == original_event
         assert reconnect.execute(
             "SELECT count(*) FROM execution_task WHERE tenant_id=%s AND id=%s AND business_key=%s",
             (ids["store"], task_id, task["business_key"]),
         ).fetchone() == (1,)
         assert playback_state(reconnect, **old_playback) == "INTERRUPTED"
+        assert reconnect.execute(
+            "SELECT demand_revision FROM case_record WHERE tenant_id=%s AND id=%s",
+            (ids["store"], ids["case"]),
+        ).fetchone() == (2,)
         assert gateway.get_operation_receipt(
             tenant_id=ids["store"],
             catalog_id="catalog",
