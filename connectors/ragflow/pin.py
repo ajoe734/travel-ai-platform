@@ -10,7 +10,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import re
 from typing import Any
@@ -348,13 +348,319 @@ def validate_engine_pin_json(
         raise EnginePinError("deprecated_or_forbidden_endpoints 不符")
 
 
+_ENV_INTERP_RE = re.compile(
+    r"\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:(?P<op>:?[-?])(?P<arg>[^}]*))?\}"
+)
+_SHARED_DB_DEFAULT = "rag_flow"
+_SHARED_HTTP_PORT = "9380"
+_REQUIRED_DEDICATED_VOLUMES = (
+    "ragflow_logs",
+    "opensearch_data",
+    "es_data",
+    "infinity_data",
+    "mysql_data",
+    "object_store_data",
+    "kvrocks_data",
+)
+
+
+def parse_env_file(text: str) -> dict[str, str]:
+    """解析 ``.env`` 格式文字為鍵值字典（純標準函式庫，不執行 shell 展開）。"""
+    env: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise EnginePinError(f"無效的 env 行: {raw_line!r}")
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        if not key:
+            raise EnginePinError(f"env 鍵名不可為空: {raw_line!r}")
+        env[key] = val
+    return env
+
+
+def _strip_yaml_scalar(value: str) -> str:
+    text = value.strip()
+    if " #" in text:
+        text = text.split(" #", 1)[0].strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1]
+    return text
+
+
+def _interpolate_compose_string(raw: str, env: Mapping[str, str], *, source_name: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group("name")
+        op = match.group("op")
+        arg = match.group("arg") or ""
+        val = env.get(name)
+        if op == ":?":
+            if val is None or val == "":
+                raise EnginePinError(f"{source_name} 缺少必填環境變數 {name}: {arg}")
+            return val
+        if op == "?":
+            if val is None:
+                raise EnginePinError(f"{source_name} 缺少必填環境變數 {name}: {arg}")
+            return val
+        if op == ":-":
+            return arg if (val is None or val == "") else val
+        if op == "-":
+            return arg if val is None else val
+        return "" if val is None else val
+
+    return _ENV_INTERP_RE.sub(_replace, raw).replace("$$", "$")
+
+
+def _parse_compose_subset(text: str, *, source_name: str) -> dict[str, Any]:
+    """解析 RAGFlow Compose 藍圖使用之 YAML 子集（含 ``!override`` 標籤），不依賴 PyYAML。"""
+    services: dict[str, dict[str, Any]] = {}
+    networks: dict[str, dict[str, Any]] = {}
+    volumes: dict[str, dict[str, Any]] = {}
+    secrets: dict[str, dict[str, Any]] = {}
+    override_paths: set[tuple[str, str, str]] = set()
+
+    section: str | None = None
+    entity: str | None = None
+    field: str | None = None
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip(" "))]:
+            raise EnginePinError(f"{source_name}:{lineno} 縮排禁止使用 tab")
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if indent == 0:
+            if not stripped.endswith(":"):
+                continue
+            section = stripped[:-1].strip()
+            entity = None
+            field = None
+            continue
+
+        if section == "services":
+            if indent == 2 and stripped.endswith(":"):
+                entity = stripped[:-1].strip()
+                services.setdefault(entity, {"environment": {}, "labels": {}, "ports": [], "secrets": []})
+                field = None
+                continue
+            if entity is None:
+                continue
+            svc = services[entity]
+            if indent == 4 and ":" in stripped:
+                key, rest = stripped.split(":", 1)
+                key = key.strip()
+                rest = rest.strip()
+                has_override = False
+                if rest == "!override":
+                    has_override = True
+                    rest = ""
+                elif rest.startswith("!override "):
+                    has_override = True
+                    rest = rest[len("!override ") :].strip()
+                if has_override:
+                    override_paths.add(("services", entity, key))
+                field = key
+                if rest:
+                    svc[key] = _strip_yaml_scalar(rest)
+                elif key in ("ports", "secrets"):
+                    svc[key] = []
+                elif key in ("environment", "labels"):
+                    svc.setdefault(key, {})
+                continue
+            if indent >= 6 and field is not None:
+                if field in ("ports", "secrets") and stripped.startswith("- "):
+                    svc[field].append(_strip_yaml_scalar(stripped[2:]))
+                elif field in ("environment", "labels") and ":" in stripped:
+                    ek, ev = stripped.split(":", 1)
+                    svc[field][ek.strip()] = _strip_yaml_scalar(ev)
+        elif section in ("networks", "volumes", "secrets"):
+            target = {"networks": networks, "volumes": volumes, "secrets": secrets}[section]
+            if indent == 2 and ":" in stripped:
+                ek, rest = stripped.split(":", 1)
+                entity = ek.strip()
+                target.setdefault(entity, {})
+                rest = rest.strip()
+                if rest and rest != "{}":
+                    target[entity]["_value"] = _strip_yaml_scalar(rest)
+                field = None
+                continue
+            if indent == 4 and entity is not None and ":" in stripped:
+                ek, ev = stripped.split(":", 1)
+                target[entity][ek.strip()] = _strip_yaml_scalar(ev)
+
+    return {
+        "services": services,
+        "networks": networks,
+        "volumes": volumes,
+        "secrets": secrets,
+        "_override_paths": override_paths,
+    }
+
+
+def render_dedicated_tenant_compose_config(
+    base_text: str,
+    override_text: str,
+    env: Mapping[str, str],
+) -> dict[str, Any]:
+    """依 Docker Compose 合併規則（list 預設 append，``!override`` 整列替換）模擬最終配置。"""
+    base = _parse_compose_subset(base_text, source_name="docker-compose.isolated.yml")
+    over = _parse_compose_subset(override_text, source_name="docker-compose.dedicated-tenant.yml")
+    override_paths: set[tuple[str, str, str]] = over["_override_paths"]
+
+    merged_services: dict[str, dict[str, Any]] = {}
+    for svc_name, base_svc in base["services"].items():
+        merged_services[svc_name] = {
+            k: (list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v)
+            for k, v in base_svc.items()
+        }
+
+    for svc_name, over_svc in over["services"].items():
+        target = merged_services.setdefault(
+            svc_name, {"environment": {}, "labels": {}, "ports": [], "secrets": []}
+        )
+        for key, val in over_svc.items():
+            is_override = ("services", svc_name, key) in override_paths
+            if key in ("ports", "secrets") and isinstance(val, list):
+                if is_override:
+                    target[key] = list(val)
+                else:
+                    target[key] = list(target.get(key, [])) + list(val)
+            elif key in ("environment", "labels") and isinstance(val, dict):
+                if is_override:
+                    target[key] = dict(val)
+                else:
+                    merged_map = dict(target.get(key, {}))
+                    merged_map.update(val)
+                    target[key] = merged_map
+            else:
+                target[key] = val
+
+    def _interp_tree(obj: Any, source_name: str) -> Any:
+        if isinstance(obj, str):
+            return _interpolate_compose_string(obj, env, source_name=source_name)
+        if isinstance(obj, list):
+            return [_interp_tree(item, source_name) for item in obj]
+        if isinstance(obj, dict):
+            return {k: _interp_tree(v, source_name) for k, v in obj.items()}
+        return obj
+
+    merged_networks = {k: dict(v) for k, v in base["networks"].items()}
+    for k, v in over["networks"].items():
+        merged_networks.setdefault(k, {}).update(v)
+
+    merged_volumes = {k: dict(v) for k, v in base["volumes"].items()}
+    for k, v in over["volumes"].items():
+        merged_volumes.setdefault(k, {}).update(v)
+
+    merged_secrets = {k: dict(v) for k, v in base["secrets"].items()}
+    for k, v in over["secrets"].items():
+        merged_secrets.setdefault(k, {}).update(v)
+
+    return {
+        "services": _interp_tree(merged_services, "merged.services"),
+        "networks": _interp_tree(merged_networks, "merged.networks"),
+        "volumes": _interp_tree(merged_volumes, "merged.volumes"),
+        "secrets": _interp_tree(merged_secrets, "merged.secrets"),
+    }
+
+
+def validate_dedicated_tenant_compose_pair(
+    base_text: str,
+    override_text: str,
+    base_env: Mapping[str, str],
+    tenant_envs: Sequence[Mapping[str, str]],
+) -> list[dict[str, Any]]:
+    """靜態驗證多組專屬租戶最終合併配置：DB 統一、無共用 9380 殘留、無資源衝突。"""
+    if not tenant_envs:
+        raise EnginePinError("至少須提供一組專屬租戶環境變數進行驗證")
+    rendered_list: list[dict[str, Any]] = []
+    seen_ports: set[str] = set()
+    seen_instance_ids: set[str] = set()
+    seen_networks: set[str] = set()
+    seen_volumes: set[str] = set()
+    seen_secret_files: set[str] = set()
+
+    for idx, t_env in enumerate(tenant_envs):
+        merged_env = dict(base_env)
+        merged_env.update(t_env)
+        tenant_id = merged_env.get("TENANT_ISOLATION_ID", "").strip()
+        tenant_port = merged_env.get("TENANT_RAGFLOW_HTTP_PORT", "").strip()
+        if not tenant_id:
+            raise EnginePinError(f"tenant_envs[{idx}] 缺少 TENANT_ISOLATION_ID")
+        if not tenant_port or not tenant_port.isdigit():
+            raise EnginePinError(f"tenant_envs[{idx}] TENANT_RAGFLOW_HTTP_PORT 無效: {tenant_port!r}")
+        if tenant_port == _SHARED_HTTP_PORT:
+            raise EnginePinError(f"專屬租戶 {tenant_id} 不得使用共用埠 {_SHARED_HTTP_PORT}")
+
+        cfg = render_dedicated_tenant_compose_config(base_text, override_text, merged_env)
+        api_svc = cfg["services"].get("ragflow-api")
+        mysql_svc = cfg["services"].get("mysql")
+        if not isinstance(api_svc, Mapping) or not isinstance(mysql_svc, Mapping):
+            raise EnginePinError("合併結果缺少 ragflow-api 或 mysql 服務")
+
+        expected_db = f"rag_flow_{tenant_id}"
+        api_db = api_svc["environment"].get("MYSQL_DBNAME")
+        mysql_db = mysql_svc["environment"].get("MYSQL_DATABASE")
+        if api_db != expected_db or mysql_db != expected_db or api_db == _SHARED_DB_DEFAULT:
+            raise EnginePinError(
+                f"專屬租戶 {tenant_id} DB 設定不一致或仍為共用庫: "
+                f"ragflow-api.MYSQL_DBNAME={api_db!r}, mysql.MYSQL_DATABASE={mysql_db!r}, expected={expected_db!r}"
+            )
+
+        ports = api_svc.get("ports", [])
+        expected_port_binding = f"127.0.0.1:{tenant_port}:9380"
+        if ports != [expected_port_binding]:
+            raise EnginePinError(
+                f"專屬租戶 {tenant_id} ports 合併結果不符（可能未替換共用 {_SHARED_HTTP_PORT}）: "
+                f"actual={ports!r}, expected={[expected_port_binding]!r}"
+            )
+        if tenant_port in seen_ports:
+            raise EnginePinError(f"專屬租戶 host port 衝突: {tenant_port}")
+        seen_ports.add(tenant_port)
+
+        inst_id = api_svc["environment"].get("RAGFLOW_INSTANCE_ID", "")
+        if not inst_id or inst_id in seen_instance_ids:
+            raise EnginePinError(f"專屬租戶 RAGFLOW_INSTANCE_ID 缺失或衝突: {inst_id!r}")
+        seen_instance_ids.add(inst_id)
+
+        net_name = cfg["networks"].get("ragflow-internal", {}).get("name", "")
+        if not net_name or net_name in seen_networks:
+            raise EnginePinError(f"專屬租戶 network 名稱缺失或衝突: {net_name!r}")
+        seen_networks.add(net_name)
+
+        for vol_key in _REQUIRED_DEDICATED_VOLUMES:
+            vol_name = cfg["volumes"].get(vol_key, {}).get("name", "")
+            if not vol_name or vol_name in seen_volumes:
+                raise EnginePinError(f"專屬租戶 volume {vol_key} 名稱缺失或衝突: {vol_name!r}")
+            seen_volumes.add(vol_name)
+
+        for sec_key in ("tenant_ragflow_api_key", "tenant_crypto_key"):
+            sec_file = cfg["secrets"].get(sec_key, {}).get("file", "")
+            if not sec_file or sec_file in seen_secret_files:
+                raise EnginePinError(f"專屬租戶 secret {sec_key} file 缺失或衝突: {sec_file!r}")
+            seen_secret_files.add(sec_file)
+
+        rendered_list.append(cfg)
+    return rendered_list
+
+
 __all__ = [
     "ENGINE_PIN_HEX_RE",
     "EnginePinError",
     "EnginePinManifest",
     "ImagePin",
     "RAGFLOW_V1_1_0_PIN",
+    "parse_env_file",
+    "render_dedicated_tenant_compose_config",
     "validate_compose_file_pins",
+    "validate_dedicated_tenant_compose_pair",
     "validate_engine_pin_json",
     "validate_image_ref",
 ]

@@ -24,7 +24,7 @@ import re
 from typing import Any, Protocol
 from urllib import error as urllib_error
 from urllib import request as urllib_request
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from uuid import UUID, uuid4
 
 from connectors.base import Connector
@@ -524,6 +524,49 @@ class RagflowIngestionConnector(Connector):
             json_body={"document_ids": ids},
         )
 
+    def list_documents(
+        self,
+        dataset_id: str,
+        *,
+        name: str | None = None,
+        keywords: str | None = None,
+    ) -> SyncOperationResult:
+        """查詢 dataset 文件清單（供上傳回應遺失／``UNKNOWN`` 對帳使用，絕不盲目重傳）。"""
+        self._require_sync_capability()
+        ds = self._assert_dataset_allowed(dataset_id)
+        params: dict[str, str] = {}
+        if name is not None:
+            params["name"] = _require_non_empty(name, "name")
+        if keywords is not None:
+            params["keywords"] = _require_non_empty(keywords, "keywords")
+        query = f"?{urlencode(params)}" if params else ""
+        result = self._send_json(
+            "GET",
+            f"/api/v1/datasets/{quote(ds, safe='')}/documents{query}",
+        )
+        if result.status != "SUCCEEDED":
+            return result
+        raw_data = result.data.get("raw_data")
+        docs = raw_data.get("docs") if isinstance(raw_data, Mapping) else None
+        if not isinstance(docs, list):
+            return SyncOperationResult(
+                "UNKNOWN", "INVALID_DOCUMENT_LIST", True, http_status=result.http_status
+            )
+        normalized_docs: list[dict[str, Any]] = []
+        for item in docs:
+            if not isinstance(item, Mapping):
+                return SyncOperationResult(
+                    "UNKNOWN", "INVALID_DOCUMENT_ROW", True, http_status=result.http_status
+                )
+            normalized_docs.append(dict(item))
+        return SyncOperationResult(
+            "SUCCEEDED",
+            "OK",
+            False,
+            data={"docs": normalized_docs},
+            http_status=result.http_status,
+        )
+
     def get_document_status(self, dataset_id: str, document_id: str) -> SyncOperationResult:
         self._require_sync_capability()
         ds = self._assert_dataset_allowed(dataset_id)
@@ -543,17 +586,20 @@ class RagflowIngestionConnector(Connector):
             return SyncOperationResult("UNKNOWN", "INVALID_DOCUMENT_ROW", True, http_status=result.http_status)
         run_raw = str(doc.get("run", "")).upper()
         mapped_state = _RUN_STATE_MAP.get(run_raw, "LAGGING")
+        raw_doc_id = doc.get("id")
+        raw_ds = doc.get("dataset_id") if doc.get("dataset_id") is not None else doc.get("kb_id")
+        enabled_val = doc.get("status") if "status" in doc else doc.get("enabled")
         return SyncOperationResult(
             "SUCCEEDED",
             "OK",
             False,
             data={
-                "document_id": str(doc.get("id", doc_id)),
-                "dataset_id": str(doc.get("dataset_id", ds)),
+                "document_id": str(raw_doc_id) if raw_doc_id is not None else "",
+                "dataset_id": str(raw_ds) if raw_ds is not None else "",
                 "document_name": str(doc.get("name", "")),
                 "run": run_raw,
                 "index_state": mapped_state,
-                "enabled": doc.get("status", "1"),
+                "enabled": enabled_val,
                 "chunk_count": doc.get("chunk_count", 0),
                 "meta_fields": dict(doc.get("meta_fields") or {})
                 if isinstance(doc.get("meta_fields"), Mapping)

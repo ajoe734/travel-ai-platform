@@ -19,7 +19,9 @@ from connectors.ragflow.ingestion import (
 from connectors.ragflow.pin import (
     EnginePinError,
     RAGFLOW_V1_1_0_PIN,
+    parse_env_file,
     validate_compose_file_pins,
+    validate_dedicated_tenant_compose_pair,
     validate_engine_pin_json,
     validate_image_ref,
 )
@@ -89,7 +91,68 @@ class TestEnginePinAndDeployManifests(unittest.TestCase):
         dedicated_images = validate_compose_file_pins(
             dedicated, source_name="docker-compose.dedicated-tenant.yml"
         )
-        self.assertEqual(dedicated_images, [RAGFLOW_V1_1_0_PIN.primary_image.pinned_ref])
+        mysql_pin = next(
+            d.pinned_ref for d in RAGFLOW_V1_1_0_PIN.dependencies if d.repository == "mysql"
+        )
+        self.assertEqual(
+            dedicated_images,
+            [RAGFLOW_V1_1_0_PIN.primary_image.pinned_ref, mysql_pin],
+        )
+
+        # 雙專屬租戶最終合併配置驗證：DB 統一為 rag_flow_<tenant>、ports !override 移除共用 9380、零衝突
+        base_env = parse_env_file((DEPLOY / ".env.example").read_text(encoding="utf-8"))
+        tenant_a_env = {
+            "TENANT_ISOLATION_ID": "tenant-alpha",
+            "TENANT_RAGFLOW_HTTP_PORT": "19381",
+            "TENANT_API_KEY_SECRET_FILE": "/run/secrets/alpha_api_key",
+            "TENANT_CRYPTO_KEY_SECRET_FILE": "/run/secrets/alpha_crypto_key",
+        }
+        tenant_b_env = {
+            "TENANT_ISOLATION_ID": "tenant-beta",
+            "TENANT_RAGFLOW_HTTP_PORT": "19382",
+            "TENANT_API_KEY_SECRET_FILE": "/run/secrets/beta_api_key",
+            "TENANT_CRYPTO_KEY_SECRET_FILE": "/run/secrets/beta_crypto_key",
+        }
+        rendered = validate_dedicated_tenant_compose_pair(
+            isolated, dedicated, base_env, [tenant_a_env, tenant_b_env]
+        )
+        self.assertEqual(len(rendered), 2)
+        self.assertEqual(rendered[0]["services"]["ragflow-api"]["ports"], ["127.0.0.1:19381:9380"])
+        self.assertEqual(rendered[1]["services"]["ragflow-api"]["ports"], ["127.0.0.1:19382:9380"])
+        self.assertEqual(
+            rendered[0]["services"]["ragflow-api"]["environment"]["MYSQL_DBNAME"],
+            "rag_flow_tenant-alpha",
+        )
+        self.assertEqual(
+            rendered[0]["services"]["mysql"]["environment"]["MYSQL_DATABASE"],
+            "rag_flow_tenant-alpha",
+        )
+        self.assertEqual(
+            rendered[1]["services"]["mysql"]["environment"]["MYSQL_DATABASE"],
+            "rag_flow_tenant-beta",
+        )
+
+        # 負例：缺少 !override 會保留共用 9380
+        no_override = dedicated.replace("ports: !override", "ports:")
+        with self.assertRaises(EnginePinError):
+            validate_dedicated_tenant_compose_pair(
+                isolated, no_override, base_env, [tenant_a_env, tenant_b_env]
+            )
+        # 負例：缺少 mysql.MYSQL_DATABASE 覆寫會沿用共用 rag_flow
+        no_mysql_override = dedicated.replace(
+            'MYSQL_DATABASE: "rag_flow_${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"',
+            'MYSQL_DATABASE: "rag_flow"',
+        )
+        with self.assertRaises(EnginePinError):
+            validate_dedicated_tenant_compose_pair(
+                isolated, no_mysql_override, base_env, [tenant_a_env, tenant_b_env]
+            )
+        # 負例：雙租戶同埠衝突
+        same_port_b = dict(tenant_b_env, TENANT_RAGFLOW_HTTP_PORT="19381")
+        with self.assertRaises(EnginePinError):
+            validate_dedicated_tenant_compose_pair(
+                isolated, dedicated, base_env, [tenant_a_env, same_port_b]
+            )
 
     def test_env_example_and_gcp_topology_and_sbom(self) -> None:
         env_text = (DEPLOY / ".env.example").read_text(encoding="utf-8")
@@ -194,6 +257,25 @@ class TestRagflowIngestionConnector(unittest.TestCase):
         status = connector.get_document_status("ds-tenant-a", "doc-1")
         self.assertEqual(status.status, "SUCCEEDED")
         self.assertEqual(status.data["index_state"], "INDEXED")
+        self.assertIsNone(status.data["enabled"])
+
+        # list_documents 與缺欄不靜默偽造預設 enabled/id/dataset_id
+        list_transport = FakeTransport(
+            [
+                _json_response({"code": 0, "data": {"docs": [{"id": "doc-1", "name": "policy.txt"}]}}),
+                _json_response({"code": 0, "data": {"docs": [{"run": "DONE"}]}}),
+            ]
+        )
+        list_conn = RagflowIngestionConnector(_boundary(), transport=list_transport)
+        listed = list_conn.list_documents("ds-tenant-a", name="policy.txt")
+        self.assertEqual(listed.status, "SUCCEEDED")
+        self.assertIn("name=policy.txt", list_transport.requests[0].url)
+        self.assertEqual(len(listed.data["docs"]), 1)
+        incomplete_status = list_conn.get_document_status("ds-tenant-a", "doc-1")
+        self.assertEqual(incomplete_status.status, "SUCCEEDED")
+        self.assertEqual(incomplete_status.data["document_id"], "")
+        self.assertEqual(incomplete_status.data["dataset_id"], "")
+        self.assertIsNone(incomplete_status.data["enabled"])
 
         # 跨 dataset 阻擋
         with self.assertRaises(PermissionError):
@@ -298,13 +380,28 @@ class TestHoldoutBridgeAndPromptInjectionBoundary(unittest.TestCase):
         self.assertEqual(pinned_doc["engine"]["release"], "v1.1.0")
         self.assertEqual(pinned_doc["engine"]["image_digest"], RAGFLOW_V1_1_0_PIN.image_digest)
 
-        # latest 必須拒絕
+        # latest 與異版 release / 異摘要必須拒絕
+        for bad_engine in (
+            {"release": "latest", "image_digest": RAGFLOW_V1_1_0_PIN.image_digest},
+            {"release": "v0.0.0", "image_digest": "sha256:" + "0" * 64},
+            {"release": "v0.15.0", "image_digest": RAGFLOW_V1_1_0_PIN.image_digest},
+            {"release": RAGFLOW_V1_1_0_PIN.release, "image_digest": "sha256:" + "0" * 64},
+        ):
+            with self.assertRaises(rh.HoldoutValidationError):
+                rh.build_observations_from_retrieval_outcomes(
+                    "bad-engine-pin",
+                    entries,
+                    source_kind="recorded_ragflow",
+                    engine=bad_engine,
+                )
+
+        # Codex 退修重現：build_synthetic_holdout()[1]["observations"] 配 v0.0.0 與全 0 摘要必拒
         with self.assertRaises(rh.HoldoutValidationError):
             rh.build_observations_from_retrieval_outcomes(
-                "bad-latest",
-                entries,
+                "probe-unpinned",
+                synthetic_obs["observations"],
                 source_kind="recorded_ragflow",
-                engine={"release": "latest", "image_digest": RAGFLOW_V1_1_0_PIN.image_digest},
+                engine={"release": "v0.0.0", "image_digest": "sha256:" + "0" * 64},
             )
 
         # 缺 hits 必須拒絕

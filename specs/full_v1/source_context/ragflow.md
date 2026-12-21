@@ -30,16 +30,21 @@
    - `isolation_mode = 'DEDICATED_INSTANCE'` 時，局部唯一索引 `ragflow_dedicated_instance_unique` 與 `ragflow_dedicated_credential_unique` 強制保證高敏感租戶之實例與憑證參照不可共用。
    - RLS：`SELECT` 限有效 `store_membership`；`INSERT`/`UPDATE` 限 `MANAGER`。
 2. `ragflow_document_sync`：
-   - 紀錄來源對應與檢索範圍：`source_id`、`revision`、`instance_id`、`dataset_id`、`ragflow_document_id`、`store_id`、`channel`、`service_id`、`language`、`purpose`、`source_context_purpose`、`visibility`、`source_uri`、`source_hash`（SHA-256）、`document_name`、`approval_id`、`approved_at`、`effective_from`、`effective_until`。
-   - 紀錄索引狀態與刪除傳播：`index_state`（`PENDING`/`INDEXED`/`LAGGING`/`FAILED`/`WITHDRAW_PENDING`/`DELETED`）、`indexed_dataset_id`、`indexed_document_id`、`indexed_document_name`、`indexed_source_uri`、`indexed_source_hash`、`indexed_source_revision`、`indexed_revision`、`indexed_at`、`revoked_at`、`delete_requested_at`、`deleted_at`、`delete_receipt`；並以 `CHECK` 約束強制 `index_state = 'INDEXED'` 時全部 8 個 `indexed_*` provenance 欄位均不可為 `NULL`。
+   - 紀錄來源對應、穩定操作識別與檢索範圍：`source_id`、`revision`、`instance_id`、`dataset_id`、`operation_key`（`UNIQUE (tenant_id, operation_key)`）、`upload_state`（`DISPATCHING`/`UPLOADED`/`UNKNOWN`/`FAILED`）、`ragflow_document_id`（`UPLOADED` 狀態前可為 `NULL`）、`store_id`、`channel`、`service_id`、`language`、`purpose`、`source_context_purpose`、`visibility`、`source_uri`、`source_hash`（SHA-256）、`document_name`、`approval_id`、`approved_at`、`effective_from`、`effective_until`。
+   - 紀錄索引狀態與刪除傳播：`index_state`（`PENDING`/`INDEXED`/`LAGGING`/`FAILED`/`WITHDRAW_PENDING`/`DELETED`）、`indexed_dataset_id`、`indexed_document_id`、`indexed_document_name`、`indexed_source_uri`、`indexed_source_hash`、`indexed_source_revision`、`indexed_revision`、`indexed_at`、`revoked_at`、`delete_requested_at`、`deleted_at`、`delete_receipt`；並以 `CHECK` 約束強制 `upload_state = 'UPLOADED'` 時 `ragflow_document_id` 不可為 `NULL`，且 `index_state = 'INDEXED'` 時 `upload_state = 'UPLOADED'`、`ragflow_document_id` 與全部 8 個 `indexed_*` provenance 欄位均不可為 `NULL`。
    - `UNIQUE (instance_id, dataset_id, ragflow_document_id)` 防止跨租戶文件識別碰撞。
-   - 外鍵強制綁定 `(tenant_id, source_id, revision) -> source_version` 與 `(tenant_id, instance_id, dataset_id) -> ragflow_tenant_dataset`。
-   - RLS：`SELECT` 僅對 `traveler_visible` + `guest_terms` 開放給一般成員，其餘限 `MANAGER`/`OPERATOR`；`INSERT`/`UPDATE` 一律限 `MANAGER`（採最小權限，對齊 `record`、`consent` 與 `withdraw`；`reconcile_document_index` 亦限 `MANAGER`）。
-   - `services/source_context/uninstall.sql` 依外鍵反向順序移除 `ragflow_document_sync`、`ragflow_tenant_dataset`、`context_dependency`、`context_fact`。
+   - 外鍵強制綁定 `(tenant_id, source_id, revision) -> source_version`、`(tenant_id, instance_id, dataset_id) -> ragflow_tenant_dataset` 與 `(tenant_id, approval_id) -> approval_record`。
+   - 混合模式隔離：除 `ragflow_dedicated_instance_unique`／`ragflow_dedicated_credential_unique` 局部唯一索引外，由 `SECURITY DEFINER` trigger `guard_ragflow_tenant_dataset_isolation` 於雙向 `INSERT`／`UPDATE` 阻止 `DEDICATED_INSTANCE` 與 `DEDICATED_DATASET` 跨租戶或混用同一 `instance_id`／`credential_ref`（兩租戶皆採 `DEDICATED_DATASET` 且不同 `dataset_id` 時合法放行）。
+   - RLS 與授權：`ragflow_source_index_allowed`（`SECURITY DEFINER`）供檢索端（含 `VIEWER`）複核 `allow_derivation = true` 而不暴露 `source_consent`；`SELECT` 僅對 `traveler_visible` + `guest_terms` 開放給一般成員，其餘限 `MANAGER`/`OPERATOR`；`INSERT`/`UPDATE` 一律限 `MANAGER`。
+   - `services/source_context/uninstall.sql` 依外鍵反向順序移除 `ragflow_document_sync`、`ragflow_tenant_dataset`、`context_dependency`、`context_fact` 與兩個新增函式。
 
 ### 來源同步與撤回傳播規則
 
-- `RagflowIngestionConnector` 沿用 `connectors.base.Connector` 四維度能力檢查（`knowledge.sync` / `SideEffect.WRITE`）。
+- `RagflowIngestionConnector` 沿用 `connectors.base.Connector` 四維度能力檢查（`knowledge.sync` / `SideEffect.WRITE`）；`ragflow_sync` 讀、寫、對帳、撤回與重試刪除皆強制核對 `ragflow_tenant_dataset` 登記之 `instance_id`、`dataset_id`、`base_url`、`credential_ref` 與 `isolation_mode`，不符即拒且零外送。
+- 同步前置驗證：驗證 `source_allowed(..., 'DERIVE')`、`context_fact` 涵蓋目標渠道／服務／有效期間，以及未撤銷／未取代且 `payload_hash` 完全相符的 `approval_record`。
+- 外部上傳 I/O 前必先持久化穩定 `operation_key` 與 `upload_state='DISPATCHING'`；遇逾時／回應遺失轉 `UNKNOWN`，重試時先呼叫 `list_documents` 對帳，零重複上傳與主鍵衝突；已 `PENDING`/`INDEXED` 之相同版本重跑冪等回傳 `ALREADY_SYNCED`。
+- 對帳（`reconcile_document_index`）嚴格核對遠端 `status`（`1`）與 `document_name`、完整 `meta_fields`（`tenant_id`、`store_id`、`source_id`、`revision`、`source_revision`、`source_uri`、`source_hash`、`channel`、`service_id`、`language`、`purpose`、`source_context_purpose`、`visibility`）；缺失、停用或漂移時清除 8 欄 `indexed_*` 並設為 `LAGGING` 禁止引用。
+- 專屬租戶部署覆寫（`deploy/ragflow/docker-compose.dedicated-tenant.yml`，需 Compose v2.24+）以 `ports: !override` 替換共用 `9380` 並同步覆寫 `ragflow-api.MYSQL_DBNAME` 與 `mysql.MYSQL_DATABASE` 為 `rag_flow_<tenant>`。
 - 建立 dataset 使用 `v1.1.0` 契約 `parse_type: 1` + `parser_id`（不送 1.x 已拒收之建立期 `chunk_method`）。
 - `type=web` 來源先經 `validate_external_web_url` 阻擋非 `http(s)`、認證內嵌、loopback／private／link-local／metadata IP。
 - `type=local` 上傳核對 `sha256(content_bytes) == source_hash`，不符即拒。
@@ -61,7 +66,7 @@
 ## 4. Holdout 評測接回（`holdout_runner`）
 
 - [scripts/ragflow_holdout.py](../../../scripts/ragflow_holdout.py) 新增 `build_observation_entry_from_retrieval` 與 `build_observations_from_retrieval_outcomes`，將檢索結果 payload 轉換為可匯入之觀測 JSON。
-- 預設 `source_kind="synthetic"`，強制報告標記 `synthetic_only: true` 與 `live_acceptance_eligible: false`；僅在顯式提供真實 `recorded_ragflow` 與固定 `v1.1.0` release／`sha256:` digest 時才允許標記為實測觀測，禁止 `latest`。
+- 預設 `source_kind="synthetic"`，強制報告標記 `synthetic_only: true` 與 `live_acceptance_eligible: false`；`build_observations_from_retrieval_outcomes` 與 `evaluate_holdout` 對照權威固定 `RAGFLOW_V1_1_0_PIN`（`v1.1.0` + `sha256:98de5858...`），異版或異摘要不得列為本版 `live_acceptance_eligible: true`（`engine_pin_matched: false`）。
 
 ## 5. 需求與驗收追溯
 

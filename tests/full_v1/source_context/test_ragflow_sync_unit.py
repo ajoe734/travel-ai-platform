@@ -18,6 +18,7 @@ from connectors.ragflow import (
     SyncHttpResponse,
     TenantInstanceBoundary,
 )
+from services.authorization.canonical_json import payload_hash as canonical_payload_hash
 from services.source_context import ragflow_sync
 
 BASE_TIME = datetime(2026, 12, 15, 8, 0, 0, tzinfo=timezone.utc)
@@ -40,9 +41,31 @@ class _FakeDb:
     def __init__(self):
         self.datasets: dict[tuple[str, str, str], dict] = {}
         self.source_versions: dict[tuple[str, str, int], dict] = {}
-        self.consents: dict[tuple[str, str, int], bool] = {}
+        self.consents: dict[tuple[str, str, int], dict] = {}
+        self.context_facts: list[dict] = []
+        self.decision_requests: dict[tuple[str, str, int], dict] = {}
+        self.approval_records: dict[tuple[str, str], dict] = {}
+        self.approval_revocations: list[dict] = []
         self.doc_syncs: dict[tuple[str, str, int], dict] = {}
         self.audits: list[tuple[str, str, dict]] = []
+
+    def _is_source_allowed(self, tenant_id: str, source_id: str, rev: int, use_kind: str) -> bool:
+        sv = self.source_versions.get((tenant_id, source_id, rev))
+        if not sv or sv["usage"] != "ACTIVE":
+            return False
+        if any(
+            t == tenant_id and s == source_id and r > rev
+            for (t, s, r) in self.source_versions
+        ):
+            return False
+        consent = self.consents.get((tenant_id, source_id, rev))
+        if not consent or not consent.get("granted", False):
+            return False
+        if consent.get("allowed_until") is not None and consent["allowed_until"] <= BASE_TIME:
+            return False
+        if use_kind == "DERIVE":
+            return bool(consent.get("allow_derivation", False))
+        return True
 
     def execute(self, sql: str, params=()):
         norm = " ".join(sql.split()).upper()
@@ -59,12 +82,26 @@ class _FakeDb:
                 "active": active,
             }
             return _FakeCursor()
-        if norm.startswith("SELECT 1 FROM RAGFLOW_TENANT_DATASET"):
+        if norm.startswith("SELECT TENANT_ID, INSTANCE_ID, DATASET_ID") and "WHERE TENANT_ID = %S AND INSTANCE_ID = %S AND DATASET_ID = %S" in norm:
             tenant_id, inst, ds = params
-            row = self.datasets.get((tenant_id, inst, ds))
-            return _FakeCursor([(1,)] if row and row["active"] else [])
+            d = self.datasets.get((tenant_id, inst, ds))
+            if not d:
+                return _FakeCursor([])
+            return _FakeCursor([
+                (
+                    d["tenant_id"],
+                    d["instance_id"],
+                    d["dataset_id"],
+                    d["isolation_mode"],
+                    d["credential_ref"],
+                    d["base_url"],
+                    d["embedding_model"],
+                    d["active"],
+                )
+            ])
         if norm.startswith("SELECT TENANT_ID, INSTANCE_ID, DATASET_ID"):
             tenant_id = params[0]
+            inst_filter = params[1] if "AND INSTANCE_ID = %S" in norm else None
             rows = [
                 (
                     d["tenant_id"],
@@ -77,16 +114,97 @@ class _FakeDb:
                     d["active"],
                 )
                 for d in self.datasets.values()
-                if d["tenant_id"] == tenant_id and ("ACTIVE = TRUE" not in norm or d["active"])
+                if d["tenant_id"] == tenant_id
+                and (inst_filter is None or d["instance_id"] == inst_filter)
+                and ("ACTIVE = TRUE" not in norm or d["active"])
             ]
             return _FakeCursor(rows)
-        if norm.startswith("SELECT PURPOSE, USAGE, CONFIRMED, SOURCE_ALLOWED"):
+        if norm.startswith("SELECT PURPOSE, USAGE, CONFIRMED, SOURCE_REVISION"):
             tenant_id, source_id, rev = params
             sv = self.source_versions.get((tenant_id, source_id, rev))
             if not sv:
                 return _FakeCursor([])
-            allowed = self.consents.get((tenant_id, source_id, rev), False) and sv["usage"] == "ACTIVE"
-            return _FakeCursor([(sv["purpose"], sv["usage"], sv["confirmed"], allowed)])
+            allowed = self._is_source_allowed(tenant_id, source_id, rev, "DERIVE")
+            return _FakeCursor([(
+                sv["purpose"],
+                sv["usage"],
+                sv["confirmed"],
+                sv["source_revision"],
+                sv["observed_at"],
+                sv["valid_until"],
+                allowed,
+            )])
+        if norm.startswith("SELECT SERVICE, CHANNEL, PREDICATE, VALID_FROM, VALID_TO FROM CONTEXT_FACT"):
+            tenant_id, source_id, rev = params
+            rows = [
+                (f["service"], f["channel"], f["predicate"], f["valid_from"], f["valid_to"])
+                for f in self.context_facts
+                if f["tenant_id"] == tenant_id
+                and f["source_id"] == source_id
+                and f["revision"] == rev
+                and f.get("case_id") is None
+            ]
+            return _FakeCursor(rows)
+        if "FROM APPROVAL_RECORD A JOIN DECISION_REQUEST D" in norm:
+            check_time, tenant_id, approval_id = params
+            a = self.approval_records.get((tenant_id, approval_id))
+            if not a:
+                return _FakeCursor([])
+            d = self.decision_requests.get((tenant_id, a["decision_id"], a["reviewed_revision"]))
+            if not d:
+                return _FakeCursor([])
+            superseded = any(
+                t == tenant_id and did == a["decision_id"] and rev > a["reviewed_revision"]
+                for (t, did, rev) in self.decision_requests
+            )
+            revoked = any(
+                r["tenant_id"] == tenant_id
+                and r["approval_id"] == approval_id
+                and r["effective_at"] <= check_time
+                for r in self.approval_revocations
+            )
+            return _FakeCursor([(
+                a["approved_payload"],
+                a["payload_hash"],
+                a["policy_version"],
+                a["approved_at"],
+                a["expires_at"],
+                d["status"],
+                d["decision_type"],
+                d["display_payload"],
+                d["payload_hash"],
+                d["target_revision"],
+                d["expires_at"],
+                superseded,
+                revoked,
+            )])
+        if norm.startswith("SELECT OPERATION_KEY, UPLOAD_STATE, INSTANCE_ID, DATASET_ID"):
+            tenant_id, source_id, rev = params
+            d = self.doc_syncs.get((tenant_id, source_id, rev))
+            if not d:
+                return _FakeCursor([])
+            return _FakeCursor([(
+                d["operation_key"],
+                d["upload_state"],
+                d["instance_id"],
+                d["dataset_id"],
+                d["ragflow_document_id"],
+                d["store_id"],
+                d["channel"],
+                d["service_id"],
+                d["language"],
+                d["purpose"],
+                d["source_context_purpose"],
+                d["visibility"],
+                d["source_uri"],
+                d["source_hash"],
+                d["document_name"],
+                d["approval_id"],
+                d["effective_from"],
+                d["effective_until"],
+                d["index_state"],
+                d["revoked_at"],
+            )])
         if norm.startswith("INSERT INTO RAGFLOW_DOCUMENT_SYNC"):
             (
                 tenant_id,
@@ -94,6 +212,8 @@ class _FakeDb:
                 rev,
                 inst,
                 ds,
+                op_key,
+                upload_state,
                 doc_id,
                 store_id,
                 channel,
@@ -111,12 +231,21 @@ class _FakeDb:
                 eff_until,
                 index_state,
             ) = params
+            if (tenant_id, source_id, rev) in self.doc_syncs:
+                raise RuntimeError("PK duplicate on ragflow_document_sync")
+            if any(
+                r["tenant_id"] == tenant_id and r["operation_key"] == op_key
+                for r in self.doc_syncs.values()
+            ):
+                raise RuntimeError("UNIQUE violation on operation_key")
             self.doc_syncs[(tenant_id, source_id, rev)] = {
                 "tenant_id": tenant_id,
                 "source_id": source_id,
                 "revision": rev,
                 "instance_id": inst,
                 "dataset_id": ds,
+                "operation_key": op_key,
+                "upload_state": upload_state,
                 "ragflow_document_id": doc_id,
                 "store_id": store_id,
                 "channel": channel,
@@ -147,40 +276,99 @@ class _FakeDb:
                 "delete_receipt": None,
             }
             return _FakeCursor()
+        if norm.startswith("SELECT RAGFLOW_DOCUMENT_ID FROM RAGFLOW_DOCUMENT_SYNC"):
+            inst, ds, tenant_id, source_id, rev = params
+            rows = [
+                (d["ragflow_document_id"],)
+                for d in self.doc_syncs.values()
+                if d["instance_id"] == inst
+                and d["dataset_id"] == ds
+                and d["ragflow_document_id"] is not None
+                and not (d["tenant_id"] == tenant_id and d["source_id"] == source_id and d["revision"] == rev)
+            ]
+            return _FakeCursor(rows)
         if "FROM RAGFLOW_DOCUMENT_SYNC D JOIN SOURCE_VERSION V" in norm:
             tenant_id, source_id, rev = params
             d = self.doc_syncs.get((tenant_id, source_id, rev))
             sv = self.source_versions.get((tenant_id, source_id, rev))
             if not d or not sv:
                 return _FakeCursor([])
-            return _FakeCursor(
-                [
-                    (
-                        d["instance_id"],
-                        d["dataset_id"],
-                        d["ragflow_document_id"],
-                        d["document_name"],
-                        d["source_uri"],
-                        d["source_hash"],
-                        d["index_state"],
-                        d["revoked_at"],
-                        sv["source_revision"],
-                        sv["usage"],
-                    )
-                ]
-            )
+            allowed = self._is_source_allowed(tenant_id, source_id, rev, "DERIVE")
+            return _FakeCursor([(
+                d["instance_id"],
+                d["dataset_id"],
+                d["ragflow_document_id"],
+                d["upload_state"],
+                d["store_id"],
+                d["channel"],
+                d["service_id"],
+                d["language"],
+                d["purpose"],
+                d["source_context_purpose"],
+                d["visibility"],
+                d["document_name"],
+                d["source_uri"],
+                d["source_hash"],
+                d["index_state"],
+                d["revoked_at"],
+                sv["source_revision"],
+                sv["usage"],
+                sv["confirmed"],
+                allowed,
+            )])
         if norm.startswith("SELECT INSTANCE_ID, DATASET_ID, RAGFLOW_DOCUMENT_ID, SOURCE_CONTEXT_PURPOSE"):
             tenant_id, source_id, rev = params
             d = self.doc_syncs.get((tenant_id, source_id, rev))
             if not d:
                 return _FakeCursor([])
-            return _FakeCursor([(d["instance_id"], d["dataset_id"], d["ragflow_document_id"], d["source_context_purpose"])])
+            return _FakeCursor([(
+                d["instance_id"],
+                d["dataset_id"],
+                d["ragflow_document_id"],
+                d["source_context_purpose"],
+                d["operation_key"],
+                d["document_name"],
+                d["source_hash"],
+            )])
         if norm.startswith("SELECT INSTANCE_ID, DATASET_ID, RAGFLOW_DOCUMENT_ID, INDEX_STATE, DELETE_RECEIPT"):
             tenant_id, source_id, rev = params
             d = self.doc_syncs.get((tenant_id, source_id, rev))
             if not d:
                 return _FakeCursor([])
-            return _FakeCursor([(d["instance_id"], d["dataset_id"], d["ragflow_document_id"], d["index_state"], d["delete_receipt"])])
+            return _FakeCursor([(
+                d["instance_id"],
+                d["dataset_id"],
+                d["ragflow_document_id"],
+                d["index_state"],
+                d["delete_receipt"],
+                d["operation_key"],
+                d["document_name"],
+                d["source_hash"],
+            )])
+        if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET RAGFLOW_DOCUMENT_ID = %S, UPLOAD_STATE = 'UPLOADED'"):
+            doc_id, tenant_id, source_id, rev = params
+            d = self.doc_syncs[(tenant_id, source_id, rev)]
+            d["ragflow_document_id"] = doc_id
+            d["upload_state"] = "UPLOADED"
+            return _FakeCursor()
+        if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET UPLOAD_STATE = 'UNKNOWN', INDEX_STATE = 'LAGGING'"):
+            tenant_id, source_id, rev = params
+            d = self.doc_syncs[(tenant_id, source_id, rev)]
+            d["upload_state"] = "UNKNOWN"
+            d["index_state"] = "LAGGING"
+            return _FakeCursor()
+        if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET UPLOAD_STATE = 'DISPATCHING', INDEX_STATE = 'LAGGING'"):
+            tenant_id, source_id, rev = params
+            d = self.doc_syncs[(tenant_id, source_id, rev)]
+            d["upload_state"] = "DISPATCHING"
+            d["index_state"] = "LAGGING"
+            return _FakeCursor()
+        if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET UPLOAD_STATE = %S"):
+            upload_state, index_state, tenant_id, source_id, rev = params
+            d = self.doc_syncs[(tenant_id, source_id, rev)]
+            d["upload_state"] = upload_state
+            d["index_state"] = index_state
+            return _FakeCursor()
         if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET INDEX_STATE = 'INDEXED'"):
             (
                 idx_ds,
@@ -233,69 +421,84 @@ class _FakeDb:
             receipt, tenant_id, source_id, rev = params
             self.doc_syncs[(tenant_id, source_id, rev)]["delete_receipt"] = receipt
             return _FakeCursor()
-        if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET INDEX_STATE = 'LAGGING'"):
-            tenant_id, source_id, rev = params
-            self.doc_syncs[(tenant_id, source_id, rev)]["index_state"] = "LAGGING"
-            return _FakeCursor()
-        if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET INDEX_STATE = 'FAILED'"):
-            tenant_id, source_id, rev = params
-            self.doc_syncs[(tenant_id, source_id, rev)]["index_state"] = "FAILED"
+        if "INDEXED_DATASET_ID = NULL" in norm:
+            state, tenant_id, source_id, rev = params
+            d = self.doc_syncs[(tenant_id, source_id, rev)]
+            d.update(
+                index_state=state,
+                indexed_dataset_id=None,
+                indexed_document_id=None,
+                indexed_document_name=None,
+                indexed_source_uri=None,
+                indexed_source_hash=None,
+                indexed_source_revision=None,
+                indexed_revision=None,
+                indexed_at=None,
+            )
             return _FakeCursor()
         if norm.startswith("UPDATE RAGFLOW_DOCUMENT_SYNC SET INDEX_STATE = %S"):
             state, tenant_id, source_id, rev = params
             self.doc_syncs[(tenant_id, source_id, rev)]["index_state"] = state
             return _FakeCursor()
         if "FROM RAGFLOW_DOCUMENT_SYNC D JOIN RAGFLOW_TENANT_DATASET TD" in norm:
-            tenant_id = params[0]
+            tenant_id, inst_id, base_url, cred_ref = params
             rows = []
             for d in self.doc_syncs.values():
                 if d["tenant_id"] != tenant_id:
+                    continue
+                if d["instance_id"] != inst_id:
+                    continue
+                if d["upload_state"] != "UPLOADED" or not d["ragflow_document_id"]:
                     continue
                 td = self.datasets.get((tenant_id, d["instance_id"], d["dataset_id"]))
                 sv = self.source_versions.get((tenant_id, d["source_id"], d["revision"]))
                 if not td or not td["active"] or not sv:
                     continue
-                allowed = self.consents.get((tenant_id, d["source_id"], d["revision"]), False) and sv["usage"] == "ACTIVE"
-                rows.append(
-                    (
-                        d["tenant_id"],
-                        d["store_id"],
-                        d["source_id"],
-                        d["revision"],
-                        d["dataset_id"],
-                        d["ragflow_document_id"],
-                        d["channel"],
-                        d["service_id"],
-                        d["language"],
-                        d["purpose"],
-                        d["source_context_purpose"],
-                        d["visibility"],
-                        d["source_uri"],
-                        d["source_hash"],
-                        d["approval_id"],
-                        d["approved_at"],
-                        d["effective_from"],
-                        d["effective_until"],
-                        d["index_state"],
-                        d["indexed_dataset_id"],
-                        d["indexed_document_id"],
-                        d["indexed_document_name"],
-                        d["indexed_source_uri"],
-                        d["indexed_source_hash"],
-                        d["indexed_source_revision"],
-                        d["indexed_revision"],
-                        d["indexed_at"],
-                        d["revoked_at"],
-                        sv["account_id"],
-                        sv["source_revision"],
-                        sv["observed_at"],
-                        sv["valid_until"],
-                        sv["usage"],
-                        sv["confirmed"],
-                        allowed,
-                        sv["observed_at"] <= BASE_TIME,
-                    )
-                )
+                if td["base_url"] != base_url or td["credential_ref"] != cred_ref:
+                    continue
+                read_allowed = self._is_source_allowed(tenant_id, d["source_id"], d["revision"], "READ")
+                derive_allowed = self._is_source_allowed(tenant_id, d["source_id"], d["revision"], "DERIVE")
+                rows.append((
+                    d["tenant_id"],
+                    d["store_id"],
+                    d["source_id"],
+                    d["revision"],
+                    d["dataset_id"],
+                    d["ragflow_document_id"],
+                    d["channel"],
+                    d["service_id"],
+                    d["language"],
+                    d["purpose"],
+                    d["source_context_purpose"],
+                    d["visibility"],
+                    d["source_uri"],
+                    d["source_hash"],
+                    d["approval_id"],
+                    d["approved_at"],
+                    d["effective_from"],
+                    d["effective_until"],
+                    d["index_state"],
+                    d["indexed_dataset_id"],
+                    d["indexed_document_id"],
+                    d["indexed_document_name"],
+                    d["indexed_source_uri"],
+                    d["indexed_source_hash"],
+                    d["indexed_source_revision"],
+                    d["indexed_revision"],
+                    d["indexed_at"],
+                    d["revoked_at"],
+                    sv["account_id"],
+                    sv["source_revision"],
+                    sv["observed_at"],
+                    sv["valid_until"],
+                    sv["usage"],
+                    sv["confirmed"],
+                    read_allowed,
+                    derive_allowed,
+                    sv["observed_at"] <= BASE_TIME,
+                    d["instance_id"],
+                    d["document_name"],
+                ))
             return _FakeCursor(rows)
         raise AssertionError(f"未模擬的 SQL: {sql}")
 
@@ -312,7 +515,6 @@ class _FakeCtx:
             raise PermissionError(f"角色 {self.role} 不符 {roles}")
 
     def audit(self, action: str, subject: str, **detail) -> None:
-        # 驗證 scope_event.subject uuid NOT NULL 約束
         UUID(subject)
         self.conn.audits.append((action, subject, detail))
 
@@ -368,10 +570,17 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         self.account_id = str(uuid4())
         self.ctx_a = _FakeCtx(self.db, self.tenant_a, "MANAGER")
         self.viewer_a = _FakeCtx(self.db, self.tenant_a, "VIEWER")
+        self.instance_id = "ragflow-shared-01"
+        self.dataset_id = "ds-a"
+        self.base_url = "http://ragflow.internal:9380"
+        self.cred_ref = "projects/demo/secrets/ragflow-a/versions/1"
         self.config = RagflowConfig(
-            base_url="http://ragflow.internal:9380",
+            base_url=self.base_url,
             api_key_provider=lambda: "unit-test-only-key",
+            instance_id=self.instance_id,
+            credential_ref=self.cred_ref,
         )
+        self.cred_resolver = lambda ref: "unit-test-only-key" if ref == self.cred_ref else "other-key"
         self.content = b"check-in starts at 15:00"
         self.payload = DocumentPayload(
             document_name="checkin.txt",
@@ -380,53 +589,215 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             mode="local",
             content_bytes=self.content,
         )
-        self.db.source_versions[(self.tenant_a, self.source_id, 1)] = {
+        self._seed_source(
+            self.source_id,
+            1,
+            source_revision="etag-v1",
+            channel="LINE",
+            service_id="room-deluxe",
+            allow_derivation=True,
+        )
+
+    def _seed_source(
+        self,
+        source_id: str,
+        revision: int,
+        *,
+        source_revision: str = "etag-v1",
+        purpose: str = "guest_terms",
+        channel: str = "LINE",
+        service_id: str = "room-deluxe",
+        allow_derivation: bool = True,
+        valid_from: datetime = EFF_FROM,
+        valid_to: datetime = EFF_UNTIL,
+        confirmed: bool = True,
+    ) -> None:
+        self.db.source_versions[(self.tenant_a, source_id, revision)] = {
             "account_id": self.account_id,
-            "source_revision": "etag-v1",
+            "source_revision": source_revision,
             "observed_at": BASE_TIME - timedelta(hours=1),
             "valid_until": None,
-            "purpose": "guest_terms",
+            "purpose": purpose,
             "usage": "ACTIVE",
-            "confirmed": True,
+            "confirmed": confirmed,
         }
-        self.db.consents[(self.tenant_a, self.source_id, 1)] = True
+        self.db.consents[(self.tenant_a, source_id, revision)] = {
+            "granted": confirmed,
+            "allow_derivation": allow_derivation,
+            "allowed_until": EFF_UNTIL,
+        }
+        self.db.context_facts.append({
+            "tenant_id": self.tenant_a,
+            "source_id": source_id,
+            "revision": revision,
+            "service": service_id,
+            "channel": channel,
+            "predicate": "description",
+            "valid_from": valid_from,
+            "valid_to": valid_to,
+            "case_id": None,
+        })
 
-    def _boundary(self, tenant: str | None = None, dataset_id: str = "ds-a") -> TenantInstanceBoundary:
+    def _seed_approval(
+        self,
+        *,
+        approval_id: str | None = None,
+        source_id: str | None = None,
+        revision: int = 1,
+        instance_id: str | None = None,
+        dataset_id: str | None = None,
+        channel: str = "LINE",
+        service_id: str = "room-deluxe",
+        language: str = "zh-TW",
+        purpose: str = "POLICY",
+        source_context_purpose: str = "guest_terms",
+        visibility: str = "traveler_visible",
+        payload: DocumentPayload | None = None,
+        approved_at: datetime = EFF_FROM,
+        expires_at: datetime = EFF_UNTIL,
+        effective_from: datetime = EFF_FROM,
+        effective_until: datetime = EFF_UNTIL,
+    ) -> str:
+        aid = approval_id or str(uuid4())
+        did = str(uuid4())
+        p = payload or self.payload
+        body = ragflow_sync.build_sync_approval_payload(
+            tenant_id=self.tenant_a,
+            store_id=self.tenant_a,
+            source_id=source_id or self.source_id,
+            revision=revision,
+            instance_id=instance_id or self.instance_id,
+            dataset_id=dataset_id or self.dataset_id,
+            channel=channel,
+            service_id=service_id,
+            language=language,
+            purpose=purpose,
+            source_context_purpose=source_context_purpose,
+            visibility=visibility,
+            source_uri=p.source_uri,
+            source_hash=p.source_hash,
+            document_name=p.document_name,
+            effective_from=effective_from,
+            effective_until=effective_until,
+        )
+        phash = canonical_payload_hash(body)
+        self.db.decision_requests[(self.tenant_a, did, 1)] = {
+            "status": "APPROVED",
+            "decision_type": ragflow_sync.RAGFLOW_SYNC_DECISION_TYPE,
+            "display_payload": body,
+            "payload_hash": phash,
+            "target_revision": revision,
+            "expires_at": expires_at,
+        }
+        self.db.approval_records[(self.tenant_a, aid)] = {
+            "decision_id": did,
+            "reviewed_revision": 1,
+            "approved_payload": body,
+            "payload_hash": phash,
+            "policy_version": ragflow_sync.RAGFLOW_SYNC_POLICY_VERSION,
+            "approved_at": approved_at,
+            "expires_at": expires_at,
+        }
+        return aid
+
+    def _register_default_dataset(self) -> None:
+        ragflow_sync.register_tenant_dataset(
+            self.ctx_a,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=self.cred_ref,
+            base_url=self.base_url,
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+
+    def _boundary(
+        self,
+        tenant: str | None = None,
+        instance_id: str | None = None,
+        dataset_id: str | None = None,
+        base_url: str | None = None,
+        credential_ref: str | None = None,
+        isolation_mode: str = "DEDICATED_DATASET",
+    ) -> TenantInstanceBoundary:
         return TenantInstanceBoundary(
             tenant_id=tenant or self.tenant_a,
-            instance_id="ragflow-shared-01",
-            dataset_id=dataset_id,
-            base_url="http://ragflow.internal:9380",
+            instance_id=instance_id or self.instance_id,
+            dataset_id=dataset_id or self.dataset_id,
+            base_url=base_url or self.base_url,
             api_key="unit-test-only-key",
-            credential_ref="projects/demo/secrets/ragflow-a/versions/1",
+            credential_ref=credential_ref or self.cred_ref,
+            isolation_mode=isolation_mode,
         )
+
+    def _remote_doc(
+        self,
+        doc_id: str = "doc-a-1",
+        *,
+        dataset_id: str | None = None,
+        document_name: str | None = None,
+        source_id: str | None = None,
+        revision: int = 1,
+        source_revision: str = "etag-v1",
+        source_uri: str | None = None,
+        source_hash: str | None = None,
+        channel: str = "LINE",
+        service_id: str = "room-deluxe",
+        language: str = "zh-TW",
+        purpose: str = "POLICY",
+        source_context_purpose: str = "guest_terms",
+        visibility: str = "traveler_visible",
+        status: str | int | None = "1",
+        run: str = "DONE",
+        meta_override: dict | None = None,
+    ) -> dict:
+        meta = {
+            "tenant_id": self.tenant_a,
+            "store_id": self.tenant_a,
+            "source_id": source_id or self.source_id,
+            "revision": revision,
+            "source_revision": source_revision,
+            "source_uri": source_uri or self.payload.source_uri,
+            "source_hash": source_hash or self.payload.source_hash,
+            "channel": channel,
+            "service_id": service_id,
+            "language": language,
+            "purpose": purpose,
+            "source_context_purpose": source_context_purpose,
+            "visibility": visibility,
+        }
+        if meta_override is not None:
+            meta.update(meta_override)
+        doc: dict = {
+            "id": doc_id,
+            "dataset_id": dataset_id or self.dataset_id,
+            "name": document_name or self.payload.document_name,
+            "run": run,
+            "chunk_count": 2,
+            "meta_fields": meta,
+        }
+        if status is not None:
+            doc["status"] = status
+        return doc
 
     def test_full_lifecycle_sync_reconcile_search_cross_tenant_and_withdraw_recovery(self) -> None:
         # 1. VIEWER 不可登記 dataset
         with self.assertRaises(PermissionError):
             ragflow_sync.register_tenant_dataset(
                 self.viewer_a,
-                instance_id="ragflow-shared-01",
-                dataset_id="ds-a",
+                instance_id=self.instance_id,
+                dataset_id=self.dataset_id,
                 isolation_mode="DEDICATED_DATASET",
-                credential_ref="projects/demo/secrets/ragflow-a/versions/1",
-                base_url="http://ragflow.internal:9380",
+                credential_ref=self.cred_ref,
+                base_url=self.base_url,
                 embedding_model="BAAI/bge-m3@BAAI",
             )
 
-        reg = ragflow_sync.register_tenant_dataset(
-            self.ctx_a,
-            instance_id="ragflow-shared-01",
-            dataset_id="ds-a",
-            isolation_mode="DEDICATED_DATASET",
-            credential_ref="projects/demo/secrets/ragflow-a/versions/1",
-            base_url="http://ragflow.internal:9380",
-            embedding_model="BAAI/bge-m3@BAAI",
-        )
-        self.assertEqual(reg["dataset_id"], "ds-a")
+        self._register_default_dataset()
         self.assertEqual(len(ragflow_sync.list_tenant_datasets(self.ctx_a)), 1)
+        aid = self._seed_approval(approval_id=self.approval_id)
 
-        # 2. 同步上傳 → 初始狀態必為 PENDING（尚未寫入 indexed_* provenance）
+        # 2. 同步上傳 → 初始狀態必為 PENDING，operation_key 與 upload_state 已持久化
         sync_transport = _SyncFakeTransport(
             [
                 _sync_ok([{"id": "doc-a-1"}]),
@@ -439,8 +810,8 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.ctx_a,
             source_id=self.source_id,
             revision=1,
-            instance_id="ragflow-shared-01",
-            dataset_id="ds-a",
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
             channel="LINE",
             service_id="room-deluxe",
             language="zh-TW",
@@ -448,16 +819,19 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             source_context_purpose="guest_terms",
             visibility="traveler_visible",
             document_payload=self.payload,
-            approval_id=self.approval_id,
+            approval_id=aid,
             approved_at=EFF_FROM,
             effective_from=EFF_FROM,
             effective_until=EFF_UNTIL,
             ingestion_connector=ing,
+            now=BASE_TIME,
         )
         self.assertEqual(synced["status"], "SUCCEEDED")
         self.assertEqual(synced["index_state"], "PENDING")
+        self.assertEqual(synced["upload_state"], "UPLOADED")
         row = self.db.doc_syncs[(self.tenant_a, self.source_id, 1)]
         self.assertIsNone(row["indexed_dataset_id"])
+        self.assertTrue(row["operation_key"].startswith("ragflow-sync:"))
 
         # 3. 對帳前檢索必回 INDEX_LAG 且零外部檢索傳輸
         ret_empty = _RetrievalFakeTransport([])
@@ -466,6 +840,8 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             channel="LINE",
             purpose="POLICY",
             visibility="traveler_visible",
+            service_id="room-deluxe",
+            language="zh-TW",
             query="幾點入住",
             config=self.config,
             transport=ret_empty,
@@ -489,24 +865,8 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                 clock=lambda: BASE_TIME,
             )
 
-        # 5. 對帳遠端 DONE → 寫入全部 8 欄 indexed_* provenance
-        rec_transport = _SyncFakeTransport(
-            [
-                _sync_ok(
-                    {
-                        "docs": [
-                            {
-                                "id": "doc-a-1",
-                                "dataset_id": "ds-a",
-                                "name": "checkin.txt",
-                                "run": "DONE",
-                                "chunk_count": 2,
-                            }
-                        ]
-                    }
-                )
-            ]
-        )
+        # 5. 對帳遠端 DONE + status='1' + 完整 meta_fields → 寫入全部 8 欄 indexed_* provenance
+        rec_transport = _SyncFakeTransport([_sync_ok({"docs": [self._remote_doc()]})])
         rec_ing = RagflowIngestionConnector(self._boundary(), transport=rec_transport)
         reconciled = ragflow_sync.reconcile_document_index(
             self.ctx_a,
@@ -535,7 +895,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             "content": "入住時間為 15:00。",
             "document_id": "doc-a-1",
             "document_keyword": "checkin.txt",
-            "dataset_id": "ds-a",
+            "dataset_id": self.dataset_id,
             "similarity": 0.91,
         }
         found = ragflow_sync.knowledge_search(
@@ -576,9 +936,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         self.assertEqual(len(breach.verified_citations), 0)
 
         # 7. 撤回遇刪除 503 → 狀態停在 WITHDRAW_PENDING、立即阻擋檢索、對帳不復活
-        wd_transport = _SyncFakeTransport(
-            [_sync_ok({}), SyncHttpResponse(503, b"service unavailable")]
-        )
+        wd_transport = _SyncFakeTransport([_sync_ok({}), SyncHttpResponse(503, b"service unavailable")])
         wd_ing = RagflowIngestionConnector(self._boundary(), transport=wd_transport)
         wd_res = ragflow_sync.withdraw_source_document(
             self.ctx_a,
@@ -626,6 +984,597 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         )
         self.assertEqual(retried["index_state"], "DELETED")
         self.assertTrue(retried["deleted"])
+
+    def test_f1_rejects_mismatched_endpoint_and_credential_with_zero_egress(self) -> None:
+        self._register_default_dataset()
+        aid = self._seed_approval(approval_id=self.approval_id)
+        ing = RagflowIngestionConnector(
+            self._boundary(),
+            transport=_SyncFakeTransport([_sync_ok([{"id": "doc-a-1"}]), _sync_ok({"id": "doc-a-1"}), _sync_ok({})]),
+        )
+        ragflow_sync.sync_source_document(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=self.payload,
+            approval_id=aid,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=ing,
+            now=BASE_TIME,
+        )
+
+        # Codex 重現轉回歸：換成 http://different.invalid / 缺 credential_ref / 錯 credential_ref 必拒且零外送
+        for bad_cfg in (
+            RagflowConfig(base_url="http://different.invalid", api_key_provider=lambda: "k", instance_id=self.instance_id, credential_ref=self.cred_ref),
+            RagflowConfig(base_url=self.base_url, api_key_provider=lambda: "k"),
+            RagflowConfig(base_url=self.base_url, api_key_provider=lambda: "k", instance_id=self.instance_id, credential_ref="projects/other/secrets/wrong"),
+            RagflowConfig(base_url=self.base_url, api_key_provider=lambda: "k", instance_id="wrong-instance", credential_ref=self.cred_ref),
+        ):
+            ret_tr = _RetrievalFakeTransport([])
+            with self.assertRaises(PermissionError):
+                ragflow_sync.knowledge_search(
+                    self.viewer_a,
+                    channel="LINE",
+                    purpose="POLICY",
+                    visibility="traveler_visible",
+                    query="幾點入住",
+                    config=bad_cfg,
+                    transport=ret_tr,
+                    clock=lambda: BASE_TIME,
+                )
+            self.assertEqual(len(ret_tr.requests), 0)
+
+        # 寫入／對帳／撤回邊界不符（base_url / credential_ref / isolation_mode）皆拒絕且零外送
+        for bad_boundary in (
+            self._boundary(base_url="http://different.invalid"),
+            self._boundary(credential_ref="projects/other/secrets/wrong"),
+            self._boundary(isolation_mode="DEDICATED_INSTANCE"),
+        ):
+            tr = _SyncFakeTransport([])
+            bad_ing = RagflowIngestionConnector(bad_boundary, transport=tr)
+            with self.assertRaises(PermissionError):
+                ragflow_sync.reconcile_document_index(
+                    self.ctx_a,
+                    source_id=self.source_id,
+                    revision=1,
+                    ingestion_connector=bad_ing,
+                    now=BASE_TIME,
+                )
+            with self.assertRaises(PermissionError):
+                ragflow_sync.withdraw_source_document(
+                    self.ctx_a,
+                    source_id=self.source_id,
+                    revision=1,
+                    purpose="guest_terms",
+                    reason="test",
+                    ingestion_connector=bad_ing,
+                    withdraw_governance=False,
+                )
+            self.assertEqual(len(tr.requests), 0)
+
+        # 多實例租戶未指定 instance_id 查詢必拒；指定 instance_id 依登記解析並隔離
+        ragflow_sync.register_tenant_dataset(
+            self.ctx_a,
+            instance_id="ragflow-ded-a",
+            dataset_id="ds-ded-a",
+            isolation_mode="DEDICATED_INSTANCE",
+            credential_ref="projects/demo/secrets/ded-a/versions/1",
+            base_url="https://ragflow-ded-a.internal",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        with self.assertRaises(PermissionError):
+            ragflow_sync.knowledge_search(
+                self.viewer_a,
+                channel="LINE",
+                purpose="POLICY",
+                visibility="traveler_visible",
+                query="幾點入住",
+                credential_resolver=self.cred_resolver,
+                transport=_RetrievalFakeTransport([]),
+                clock=lambda: BASE_TIME,
+            )
+        ded_out = ragflow_sync.knowledge_search(
+            self.viewer_a,
+            channel="LINE",
+            purpose="POLICY",
+            visibility="traveler_visible",
+            query="幾點入住",
+            instance_id="ragflow-ded-a",
+            credential_resolver=lambda ref: "ded-key",
+            transport=_RetrievalFakeTransport([]),
+            clock=lambda: BASE_TIME,
+        )
+        self.assertEqual(ded_out.status, "NO_ANSWER")
+
+    def test_f2_remote_disabled_missing_or_drifted_metadata_blocks_citation_and_recovers(self) -> None:
+        self._register_default_dataset()
+        aid = self._seed_approval(approval_id=self.approval_id)
+        sync_ing = RagflowIngestionConnector(
+            self._boundary(),
+            transport=_SyncFakeTransport([_sync_ok([{"id": "doc-a-1"}]), _sync_ok({"id": "doc-a-1"}), _sync_ok({})]),
+        )
+        ragflow_sync.sync_source_document(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=self.payload,
+            approval_id=aid,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=sync_ing,
+            now=BASE_TIME,
+        )
+
+        # Codex 重現轉回歸：漂移 source_hash + revision=99 + status='0' → 禁止 INDEXED、禁止引用
+        bad_docs = [
+            self._remote_doc(status="0", meta_override={"source_hash": "0" * 64, "revision": 99}),
+            self._remote_doc(status="0"),
+            self._remote_doc(status=None),
+            self._remote_doc(document_name="renamed.txt"),
+            {"id": "doc-a-1", "dataset_id": self.dataset_id, "name": "checkin.txt", "run": "DONE", "status": "1"},
+        ]
+        for bad_doc in bad_docs:
+            rec = ragflow_sync.reconcile_document_index(
+                self.ctx_a,
+                source_id=self.source_id,
+                revision=1,
+                ingestion_connector=RagflowIngestionConnector(
+                    self._boundary(), transport=_SyncFakeTransport([_sync_ok({"docs": [bad_doc]})])
+                ),
+                now=BASE_TIME,
+            )
+            self.assertEqual(rec["status"], "FAILED")
+            self.assertEqual(rec["index_state"], "LAGGING")
+            row = self.db.doc_syncs[(self.tenant_a, self.source_id, 1)]
+            self.assertIsNone(row["indexed_source_hash"])
+            out = ragflow_sync.knowledge_search(
+                self.viewer_a,
+                channel="LINE",
+                purpose="POLICY",
+                visibility="traveler_visible",
+                query="幾點入住",
+                config=self.config,
+                transport=_RetrievalFakeTransport([]),
+                clock=lambda: BASE_TIME,
+            )
+            self.assertEqual(out.status, "UNKNOWN")
+            self.assertEqual(out.reason_code, "INDEX_LAG")
+            self.assertEqual(len(out.verified_citations), 0)
+
+        # 恢復為合法啟用與匹配 metadata → INDEXED + FOUND
+        ok_rec = ragflow_sync.reconcile_document_index(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=1,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(), transport=_SyncFakeTransport([_sync_ok({"docs": [self._remote_doc()]})])
+            ),
+            now=BASE_TIME,
+        )
+        self.assertEqual(ok_rec["index_state"], "INDEXED")
+        chunk = {
+            "id": "chunk-1",
+            "content": "入住時間為 15:00。",
+            "document_id": "doc-a-1",
+            "document_keyword": "checkin.txt",
+            "dataset_id": self.dataset_id,
+            "similarity": 0.9,
+        }
+        found = ragflow_sync.knowledge_search(
+            self.viewer_a,
+            channel="LINE",
+            purpose="POLICY",
+            visibility="traveler_visible",
+            query="幾點入住",
+            config=self.config,
+            transport=_RetrievalFakeTransport([_ret_ok([chunk])]),
+            clock=lambda: BASE_TIME,
+        )
+        self.assertEqual(found.status, "FOUND")
+
+        # 已 INDEXED 後遠端漂移停用 → 再對帳清除 8 欄 provenance 且停止引用
+        drift_rec = ragflow_sync.reconcile_document_index(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=1,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(),
+                transport=_SyncFakeTransport([_sync_ok({"docs": [self._remote_doc(status="0")]})]),
+            ),
+            now=BASE_TIME,
+        )
+        self.assertEqual(drift_rec["index_state"], "LAGGING")
+        blocked = ragflow_sync.knowledge_search(
+            self.viewer_a,
+            channel="LINE",
+            purpose="POLICY",
+            visibility="traveler_visible",
+            query="幾點入住",
+            config=self.config,
+            transport=_RetrievalFakeTransport([]),
+            clock=lambda: BASE_TIME,
+        )
+        self.assertEqual(blocked.status, "UNKNOWN")
+        self.assertEqual(blocked.reason_code, "INDEX_LAG")
+
+        # 版本更新 rev 1 -> rev 2：rev 2 遇舊版 hash 漂移禁引，修復後恢復並引用 rev 2
+        content_v2 = b"check-in starts at 16:00"
+        payload_v2 = DocumentPayload(
+            document_name="checkin.txt",
+            source_uri="gs://travel-synthetic/a/checkin.txt",
+            source_hash=sha256(content_v2).hexdigest(),
+            mode="local",
+            content_bytes=content_v2,
+        )
+        self._seed_source(self.source_id, 2, source_revision="etag-v2", allow_derivation=True)
+        aid_v2 = self._seed_approval(revision=2, payload=payload_v2)
+        ragflow_sync.sync_source_document(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=2,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=payload_v2,
+            approval_id=aid_v2,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(),
+                transport=_SyncFakeTransport([_sync_ok([{"id": "doc-a-2"}]), _sync_ok({"id": "doc-a-2"}), _sync_ok({})]),
+            ),
+            now=BASE_TIME,
+        )
+        stale_v2 = ragflow_sync.reconcile_document_index(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=2,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(),
+                transport=_SyncFakeTransport([
+                    _sync_ok({"docs": [self._remote_doc("doc-a-2", revision=2, source_revision="etag-v2", source_hash=self.payload.source_hash)]})
+                ]),
+            ),
+            now=BASE_TIME,
+        )
+        self.assertEqual(stale_v2["reason"], "REMOTE_PROVENANCE_DRIFT")
+        fixed_v2 = ragflow_sync.reconcile_document_index(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=2,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(),
+                transport=_SyncFakeTransport([
+                    _sync_ok({"docs": [self._remote_doc("doc-a-2", revision=2, source_revision="etag-v2", source_hash=payload_v2.source_hash)]})
+                ]),
+            ),
+            now=BASE_TIME,
+        )
+        self.assertEqual(fixed_v2["index_state"], "INDEXED")
+        chunk_v2 = {
+            "id": "chunk-2",
+            "content": "入住時間為 16:00。",
+            "document_id": "doc-a-2",
+            "document_keyword": "checkin.txt",
+            "dataset_id": self.dataset_id,
+            "similarity": 0.95,
+        }
+        found_v2 = ragflow_sync.knowledge_search(
+            self.viewer_a,
+            channel="LINE",
+            purpose="POLICY",
+            visibility="traveler_visible",
+            query="幾點入住",
+            config=self.config,
+            transport=_RetrievalFakeTransport([_ret_ok([chunk_v2])]),
+            clock=lambda: BASE_TIME,
+        )
+        self.assertEqual(found_v2.status, "FOUND")
+        self.assertEqual(found_v2.verified_citations[0].revision, 2)
+
+    def test_f3_approval_revocation_derive_consent_and_context_fact_scope(self) -> None:
+        self._register_default_dataset()
+        empty_tr = _SyncFakeTransport([])
+        ing = RagflowIngestionConnector(self._boundary(), transport=empty_tr)
+
+        # 1. 隨機 approval UUID 必拒且零外送
+        with self.assertRaises(PermissionError):
+            ragflow_sync.sync_source_document(
+                self.ctx_a,
+                source_id=self.source_id,
+                revision=1,
+                instance_id=self.instance_id,
+                dataset_id=self.dataset_id,
+                channel="LINE",
+                service_id="room-deluxe",
+                language="zh-TW",
+                purpose="POLICY",
+                source_context_purpose="guest_terms",
+                visibility="traveler_visible",
+                document_payload=self.payload,
+                approval_id=str(uuid4()),
+                approved_at=EFF_FROM,
+                effective_from=EFF_FROM,
+                effective_until=EFF_UNTIL,
+                ingestion_connector=ing,
+                now=BASE_TIME,
+            )
+
+        # 2. 跨渠道 / 跨服務 / 超出 context_fact 有效期必拒
+        wrong_channel_aid = self._seed_approval(channel="WEB")
+        with self.assertRaises(PermissionError):
+            ragflow_sync.sync_source_document(
+                self.ctx_a,
+                source_id=self.source_id,
+                revision=1,
+                instance_id=self.instance_id,
+                dataset_id=self.dataset_id,
+                channel="WEB",
+                service_id="room-deluxe",
+                language="zh-TW",
+                purpose="POLICY",
+                source_context_purpose="guest_terms",
+                visibility="traveler_visible",
+                document_payload=self.payload,
+                approval_id=wrong_channel_aid,
+                approved_at=EFF_FROM,
+                effective_from=EFF_FROM,
+                effective_until=EFF_UNTIL,
+                ingestion_connector=ing,
+                now=BASE_TIME,
+            )
+
+        # 3. 僅讀同意（allow_derivation=False）必拒
+        ro_source = str(uuid4())
+        self._seed_source(ro_source, 1, allow_derivation=False)
+        ro_aid = self._seed_approval(source_id=ro_source, revision=1)
+        with self.assertRaises(PermissionError):
+            ragflow_sync.sync_source_document(
+                self.ctx_a,
+                source_id=ro_source,
+                revision=1,
+                instance_id=self.instance_id,
+                dataset_id=self.dataset_id,
+                channel="LINE",
+                service_id="room-deluxe",
+                language="zh-TW",
+                purpose="POLICY",
+                source_context_purpose="guest_terms",
+                visibility="traveler_visible",
+                document_payload=self.payload,
+                approval_id=ro_aid,
+                approved_at=EFF_FROM,
+                effective_from=EFF_FROM,
+                effective_until=EFF_UNTIL,
+                ingestion_connector=ing,
+                now=BASE_TIME,
+            )
+
+        # 4. 錯版批准（用 rev 1 的批准同步 rev 2）必拒
+        rev1_aid = self._seed_approval(revision=1)
+        self._seed_source(self.source_id, 2, source_revision="etag-v2", allow_derivation=True)
+        with self.assertRaises(PermissionError):
+            ragflow_sync.sync_source_document(
+                self.ctx_a,
+                source_id=self.source_id,
+                revision=2,
+                instance_id=self.instance_id,
+                dataset_id=self.dataset_id,
+                channel="LINE",
+                service_id="room-deluxe",
+                language="zh-TW",
+                purpose="POLICY",
+                source_context_purpose="guest_terms",
+                visibility="traveler_visible",
+                document_payload=self.payload,
+                approval_id=rev1_aid,
+                approved_at=EFF_FROM,
+                effective_from=EFF_FROM,
+                effective_until=EFF_UNTIL,
+                ingestion_connector=ing,
+                now=BASE_TIME,
+            )
+        self.assertEqual(len(empty_tr.requests), 0)
+
+        # 5. rev 2 正常同步並 INDEXED 後撤銷批准 → 檢索立即回 NO_ANSWER（0 引用、0 外送）
+        rev2_aid = self._seed_approval(revision=2)
+        ragflow_sync.sync_source_document(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=2,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=self.payload,
+            approval_id=rev2_aid,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(),
+                transport=_SyncFakeTransport([_sync_ok([{"id": "doc-rev2"}]), _sync_ok({"id": "doc-rev2"}), _sync_ok({})]),
+            ),
+            now=BASE_TIME,
+        )
+        ragflow_sync.reconcile_document_index(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=2,
+            ingestion_connector=RagflowIngestionConnector(
+                self._boundary(),
+                transport=_SyncFakeTransport([
+                    _sync_ok({"docs": [self._remote_doc("doc-rev2", revision=2, source_revision="etag-v2")]})
+                ]),
+            ),
+            now=BASE_TIME,
+        )
+        self.db.approval_revocations.append({
+            "tenant_id": self.tenant_a,
+            "approval_id": rev2_aid,
+            "effective_at": BASE_TIME - timedelta(minutes=1),
+        })
+        ret_tr = _RetrievalFakeTransport([])
+        after_revoke = ragflow_sync.knowledge_search(
+            self.viewer_a,
+            channel="LINE",
+            purpose="POLICY",
+            visibility="traveler_visible",
+            query="幾點入住",
+            config=self.config,
+            transport=ret_tr,
+            clock=lambda: BASE_TIME,
+        )
+        self.assertEqual(after_revoke.status, "NO_ANSWER")
+        self.assertEqual(len(ret_tr.requests), 0)
+
+    def test_f4_pre_io_operation_key_unknown_reconcile_and_zero_duplicate_upload(self) -> None:
+        self._register_default_dataset()
+        aid = self._seed_approval(approval_id=self.approval_id)
+
+        # 1. 上傳遠端成功但回應遺失（TimeoutError）→ 資料庫已耐久保存 operation_key 與 upload_state='UNKNOWN'
+        lost_tr = _SyncFakeTransport([TimeoutError("response lost")])
+        lost_res = ragflow_sync.sync_source_document(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=self.payload,
+            approval_id=aid,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=RagflowIngestionConnector(self._boundary(), transport=lost_tr),
+            now=BASE_TIME,
+        )
+        self.assertEqual(lost_res["status"], "UNKNOWN")
+        self.assertEqual(lost_res["upload_state"], "UNKNOWN")
+        self.assertIsNone(lost_res["ragflow_document_id"])
+        row = self.db.doc_syncs[(self.tenant_a, self.source_id, 1)]
+        self.assertEqual(row["upload_state"], "UNKNOWN")
+        self.assertEqual(row["index_state"], "LAGGING")
+        self.assertEqual(row["operation_key"], lost_res["operation_key"])
+
+        # 2. 對帳本身逾時 → 保持 UNKNOWN，絕不重傳 POST
+        rec_fail_tr = _SyncFakeTransport([TimeoutError("list timeout")])
+        rec_fail = ragflow_sync.sync_source_document(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=self.payload,
+            approval_id=aid,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=RagflowIngestionConnector(self._boundary(), transport=rec_fail_tr),
+            now=BASE_TIME,
+        )
+        self.assertEqual(rec_fail["status"], "UNKNOWN")
+        self.assertEqual([r.method for r in rec_fail_tr.requests], ["GET"])
+
+        # 3. 重試對帳找到遠端既有 doc-a-1 → 零重複 POST /documents，直接補 PATCH + POST /chunks 收斂為 PENDING
+        retry_tr = _SyncFakeTransport([
+            _sync_ok({"docs": [{"id": "doc-a-1", "name": "checkin.txt", "size": len(self.content)}]}),
+            _sync_ok({"id": "doc-a-1"}),
+            _sync_ok({}),
+        ])
+        retry_res = ragflow_sync.sync_source_document(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=self.payload,
+            approval_id=aid,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=RagflowIngestionConnector(self._boundary(), transport=retry_tr),
+            now=BASE_TIME,
+        )
+        self.assertEqual(retry_res["status"], "SUCCEEDED")
+        self.assertEqual(retry_res["ragflow_document_id"], "doc-a-1")
+        self.assertEqual(retry_res["index_state"], "PENDING")
+        # 驗證零重複上傳：僅 GET list -> PATCH metadata -> POST chunks，沒有第二個 POST /documents
+        self.assertFalse(
+            any(r.method == "POST" and "/documents" in r.url for r in retry_tr.requests)
+        )
+
+        # 4. 同一版本再次重跑 → 冪等回 ALREADY_SYNCED，零外部請求、零 PK 衝突
+        noop_tr = _SyncFakeTransport([])
+        again = ragflow_sync.sync_source_document(
+            self.ctx_a,
+            source_id=self.source_id,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=self.payload,
+            approval_id=aid,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=RagflowIngestionConnector(self._boundary(), transport=noop_tr),
+            now=BASE_TIME,
+        )
+        self.assertEqual(again["status"], "SUCCEEDED")
+        self.assertEqual(again["reason"], "ALREADY_SYNCED")
+        self.assertEqual(len(noop_tr.requests), 0)
 
 
 if __name__ == "__main__":

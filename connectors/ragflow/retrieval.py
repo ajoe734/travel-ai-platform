@@ -375,6 +375,8 @@ class RagflowConfig:
     base_url: str
     api_key_provider: Callable[[], str]
     timeout_seconds: float = 5.0
+    instance_id: str | None = None
+    credential_ref: str | None = None
 
     def __post_init__(self) -> None:
         normalized = _validate_base_url(self.base_url)
@@ -387,10 +389,16 @@ class RagflowConfig:
             strictly_positive=True,
         )
         object.__setattr__(self, "timeout_seconds", timeout)
+        if self.instance_id is not None:
+            object.__setattr__(self, "instance_id", _require_non_empty_str(self.instance_id, "instance_id").strip())
+        if self.credential_ref is not None:
+            object.__setattr__(self, "credential_ref", _require_non_empty_str(self.credential_ref, "credential_ref").strip())
 
     def __repr__(self) -> str:
         return (
             f"RagflowConfig(base_url={self.base_url!r}, "
+            f"instance_id={self.instance_id!r}, "
+            f"credential_ref={self.credential_ref!r}, "
             f"api_key_provider=<redacted>, timeout_seconds={self.timeout_seconds!r})"
         )
 

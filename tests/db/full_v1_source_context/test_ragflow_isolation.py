@@ -1,4 +1,4 @@
-"""RAG-ENGINE-01 PostgreSQL 16 租戶隔離、RLS、同步／撤回與 CHECK 約束實測（hosted CI 執行）。"""
+"""RAG-ENGINE-01 PostgreSQL 16 租戶隔離、RLS、混合模式 trigger、批准與撤回實測（hosted CI 執行）。"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -23,7 +23,9 @@ from connectors.ragflow import (
     SyncHttpResponse,
     TenantInstanceBoundary,
 )
+from db.repository import approval_repository
 from db.seeds import full_v1 as seed
+from services.authorization import canonical_json
 from services.data_governance import access as governance
 from services.organization.context import StoreSession, change_member
 from services.source_context import ragflow_sync, service
@@ -41,11 +43,15 @@ def install(admin_database_url):
         if admin.execute("SELECT to_regclass('public.scope_event')").fetchone()[0] is None:
             admin.execute((root / "organization/install.sql").read_text())
         folder = root / "source_context"
+        # 重新安裝以確保最新 schema / trigger / SECURITY DEFINER 函式就位
         if admin.execute("SELECT to_regclass('public.context_fact')").fetchone()[0] is None:
             admin.execute((folder / "install.sql").read_text())
             admin.execute((folder / "uninstall.sql").read_text())
             admin.execute((folder / "install.sql").read_text())
-        elif admin.execute("SELECT to_regclass('public.ragflow_document_sync')").fetchone()[0] is None:
+        elif (
+            admin.execute("SELECT to_regproc('public.ragflow_source_index_allowed')").fetchone()[0] is None
+            or admin.execute("SELECT to_regproc('public.guard_ragflow_tenant_dataset_isolation')").fetchone()[0] is None
+        ):
             admin.execute((folder / "uninstall.sql").read_text())
             admin.execute((folder / "install.sql").read_text())
 
@@ -71,23 +77,29 @@ def stores(conn, admin_database_url):
 
 
 class _FakeSyncTransport:
-    def __init__(self, responses: list[SyncHttpResponse]):
+    def __init__(self, responses: list[SyncHttpResponse | Exception]):
         self._responses = list(responses)
         self.requests: list[SyncHttpRequest] = []
 
     def send(self, request: SyncHttpRequest) -> SyncHttpResponse:
         self.requests.append(request)
-        return self._responses.pop(0)
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
 
 
 class _FakeRetrievalTransport:
-    def __init__(self, responses: list[RagflowHttpResponse]):
+    def __init__(self, responses: list[RagflowHttpResponse | Exception]):
         self._responses = list(responses)
         self.requests: list[RagflowHttpRequest] = []
 
     def send(self, request: RagflowHttpRequest) -> RagflowHttpResponse:
         self.requests.append(request)
-        return self._responses.pop(0)
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
 
 
 def _sync_ok(data) -> SyncHttpResponse:
@@ -105,18 +117,31 @@ def _ret_ok(chunks: list[dict]) -> RagflowHttpResponse:
     )
 
 
-def _seed_source(ctx, store_info, *, purpose="guest_terms", confirmed=True, with_consent=True) -> tuple[str, int]:
-    source_id = str(uuid4())
+def _seed_source(
+    ctx,
+    store_info,
+    *,
+    source_id: str | None = None,
+    expected_revision: int = 0,
+    source_revision: str = "rev-1",
+    purpose: str = "guest_terms",
+    channel: str = "LINE",
+    service_id: str = "room-deluxe",
+    confirmed: bool = True,
+    with_consent: bool = True,
+    allow_derivation: bool = True,
+) -> tuple[str, int]:
+    sid = source_id or str(uuid4())
     src = dict(
         seed.source(store_info),
         purpose=purpose,
-        external_ref=source_id,
-        source_revision="rev-1",
-        observed_at=(datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat(),
+        external_ref=sid,
+        source_revision=source_revision,
+        observed_at=(datetime.now(timezone.utc) - timedelta(minutes=30 - expected_revision)).isoformat(),
     )
     fact = Fact(
-        "room-deluxe",
-        "LINE",
+        service_id,
+        channel,
         "description",
         "入住時間 15:00",
         "入住時間 15:00，退房時間 11:00。",
@@ -126,9 +151,9 @@ def _seed_source(ctx, store_info, *, purpose="guest_terms", confirmed=True, with
     rev = service.record(
         ctx,
         src,
-        source_id=source_id,
-        expected_revision=0,
-        fragment_ref="doc:1",
+        source_id=sid,
+        expected_revision=expected_revision,
+        fragment_ref=f"doc:{expected_revision + 1}",
         confirmed=confirmed,
         kind="DOCUMENT",
         facts=[fact],
@@ -137,43 +162,197 @@ def _seed_source(ctx, store_info, *, purpose="guest_terms", confirmed=True, with
         now = datetime.now(timezone.utc)
         governance.consent(
             ctx,
-            source_id,
+            sid,
             purpose,
             revision=rev,
             evidence_ref="synthetic-consent-ref",
             allowed_until=now + timedelta(days=7),
             retain_until=now + timedelta(days=30),
             retention_basis="BUSINESS",
-            allow_derivation=True,
+            allow_derivation=allow_derivation,
         )
-    return source_id, rev
+    return sid, rev
 
 
-def _boundary(tenant_id: str, instance_id: str, dataset_id: str, cred_ref: str) -> TenantInstanceBoundary:
+def _seed_sync_approval(
+    ctx,
+    store_info,
+    *,
+    source_id: str,
+    revision: int,
+    instance_id: str,
+    dataset_id: str,
+    channel: str,
+    service_id: str,
+    language: str,
+    purpose: str,
+    source_context_purpose: str,
+    visibility: str,
+    payload: DocumentPayload,
+    effective_from: datetime = EFF_FROM,
+    effective_until: datetime = EFF_UNTIL,
+    approved_at: datetime | None = None,
+) -> tuple[str, datetime]:
+    ts_approved = approved_at or EFF_FROM
+    decision_id = str(uuid4())
+    approval_id = str(uuid4())
+    approval_payload = ragflow_sync.build_sync_approval_payload(
+        tenant_id=store_info["store"],
+        store_id=store_info["store"],
+        source_id=source_id,
+        revision=revision,
+        instance_id=instance_id,
+        dataset_id=dataset_id,
+        channel=channel,
+        service_id=service_id,
+        language=language,
+        purpose=purpose,
+        source_context_purpose=source_context_purpose,
+        visibility=visibility,
+        source_uri=payload.source_uri,
+        source_hash=payload.source_hash,
+        document_name=payload.document_name,
+        effective_from=effective_from,
+        effective_until=effective_until,
+    )
+    phash = canonical_json.payload_hash(approval_payload)
+    expires_iso = (NOW + timedelta(days=30)).isoformat().replace("+00:00", "Z")
+    approved_iso = ts_approved.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    approval_repository.create_decision_request(
+        ctx.conn,
+        tenant_id=store_info["store"],
+        decision_id=decision_id,
+        revision=1,
+        work_id=store_info["work"],
+        decision_type=ragflow_sync.RAGFLOW_SYNC_DECISION_TYPE,
+        options=[{"option_id": "approve", "label": "Approve sync"}],
+        payload_hash=phash,
+        target_revision=revision,
+        expires_at=expires_iso,
+        requested_role="MANAGER",
+        display_payload=approval_payload,
+    )
+    approval_repository.approve_decision(
+        ctx.conn,
+        tenant_id=store_info["store"],
+        decision_id=decision_id,
+        reviewed_revision=1,
+        selected_option_id="approve",
+        approval_id=approval_id,
+        approved_by={"actor_kind": "EMPLOYEE", "actor_id": ctx.actor},
+        verified_actor_ref=f"actor:{ctx.actor}",
+        approved_payload=approval_payload,
+        payload_hash=phash,
+        scope_manifest=[
+            {
+                "item_id": "sync",
+                "operation": ragflow_sync.RAGFLOW_SYNC_OPERATION,
+                "dataset_id": dataset_id,
+                "source_id": source_id,
+                "revision": revision,
+            }
+        ],
+        approved_at=approved_iso,
+        policy_version=ragflow_sync.RAGFLOW_SYNC_POLICY_VERSION,
+        expires_at=expires_iso,
+        confirmation_evidence="synthetic-approval-evidence",
+    )
+    return approval_id, ts_approved
+
+
+def _remote_doc(
+    tenant_id: str,
+    doc_id: str,
+    dataset_id: str,
+    source_id: str,
+    revision: int,
+    payload: DocumentPayload,
+    *,
+    source_revision: str = "rev-1",
+    channel: str = "LINE",
+    service_id: str = "room-deluxe",
+    language: str = "zh-TW",
+    purpose: str = "POLICY",
+    source_context_purpose: str = "guest_terms",
+    visibility: str = "traveler_visible",
+    status: str = "1",
+) -> dict:
+    return {
+        "id": doc_id,
+        "dataset_id": dataset_id,
+        "name": payload.document_name,
+        "run": "DONE",
+        "status": status,
+        "chunk_count": 2,
+        "meta_fields": {
+            "tenant_id": tenant_id,
+            "store_id": tenant_id,
+            "source_id": source_id,
+            "revision": revision,
+            "source_revision": source_revision,
+            "source_uri": payload.source_uri,
+            "source_hash": payload.source_hash,
+            "channel": channel,
+            "service_id": service_id,
+            "language": language,
+            "purpose": purpose,
+            "source_context_purpose": source_context_purpose,
+            "visibility": visibility,
+        },
+    }
+
+
+def _boundary(
+    tenant_id: str,
+    instance_id: str,
+    dataset_id: str,
+    cred_ref: str,
+    *,
+    base_url: str = "http://ragflow.internal:9380",
+    isolation_mode: str = "DEDICATED_DATASET",
+) -> TenantInstanceBoundary:
     return TenantInstanceBoundary(
         tenant_id=tenant_id,
         instance_id=instance_id,
         dataset_id=dataset_id,
-        base_url="http://ragflow.internal:9380",
+        base_url=base_url,
         api_key="ci-test-only-placeholder",
+        credential_ref=cred_ref,
+        isolation_mode=isolation_mode,
+    )
+
+
+def _bound_cfg(instance_id: str, cred_ref: str, base_url: str = "http://ragflow.internal:9380") -> RagflowConfig:
+    return RagflowConfig(
+        base_url=base_url,
+        api_key_provider=lambda: "ci-test-only-placeholder",
+        instance_id=instance_id,
         credential_ref=cred_ref,
     )
 
 
-def test_tenant_dataset_isolation_and_dedicated_instance_boundaries(stores, conn, admin_database_url):
+def test_tenant_dataset_isolation_and_mixed_mode_bidirectional_guards(stores, conn, admin_database_url):
     session, a, b, login = stores
     inst_shared = f"shared-{uuid4().hex[:8]}"
-    ds_shared = f"ds-{uuid4().hex[:8]}"
+    ds_shared_a = f"ds-a-{uuid4().hex[:8]}"
+    ds_shared_b = f"ds-b-{uuid4().hex[:8]}"
+    cred_shared = f"projects/ci/secrets/shared-{uuid4().hex[:8]}/versions/1"
+
     inst_ded = f"ded-{uuid4().hex[:8]}"
-    cred_ded = f"projects/ci/secrets/{uuid4().hex[:8]}/versions/1"
+    cred_ded = f"projects/ci/secrets/ded-{uuid4().hex[:8]}/versions/1"
+    inst_mix = f"mix-{uuid4().hex[:8]}"
+    cred_mix = f"projects/ci/secrets/mix-{uuid4().hex[:8]}/versions/1"
+    inst_b_tmp = f"btmp-{uuid4().hex[:8]}"
+    cred_b_tmp = f"projects/ci/secrets/btmp-{uuid4().hex[:8]}/versions/1"
 
     with session.command(session.switch(a["store"])) as ctx:
+        # 租戶 A 登記 DEDICATED_DATASET 與 DEDICATED_INSTANCE
         ragflow_sync.register_tenant_dataset(
             ctx,
             instance_id=inst_shared,
-            dataset_id=ds_shared,
+            dataset_id=ds_shared_a,
             isolation_mode="DEDICATED_DATASET",
-            credential_ref=f"projects/ci/secrets/shared-{uuid4().hex[:8]}/versions/1",
+            credential_ref=cred_shared,
             base_url="http://ragflow.internal:9380",
             embedding_model="BAAI/bge-m3@BAAI",
         )
@@ -190,9 +369,39 @@ def test_tenant_dataset_isolation_and_dedicated_instance_boundaries(stores, conn
     # 租戶 B 看不到租戶 A 的 dataset（RLS）
     with session.command(session.switch(b["store"])) as ctx:
         assert ragflow_sync.list_tenant_datasets(ctx) == []
+        # 合法共用正例：A 與 B 皆為 DEDICATED_DATASET，共用同 instance_id 與 credential_ref，但使用不同 dataset_id
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=inst_shared,
+            dataset_id=ds_shared_b,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=cred_shared,
+            base_url="http://ragflow.internal:9380",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        # 建立混合模式反向測試用 DEDICATED_DATASET 列
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=inst_mix,
+            dataset_id=f"ds-mix-{uuid4().hex[:8]}",
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=cred_mix,
+            base_url="http://ragflow.internal:9380",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        # 建立 UPDATE 測試用獨立列
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=inst_b_tmp,
+            dataset_id=f"ds-btmp-{uuid4().hex[:8]}",
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=cred_b_tmp,
+            base_url="http://ragflow.internal:9380",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
 
-    # 資料庫層 UNIQUE (instance_id, dataset_id) 與 DEDICATED_INSTANCE 局部唯一索引阻擋跨租戶共用
     with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        # 既有同 (instance_id, dataset_id) 拒絕
         with pytest.raises(psycopg.errors.UniqueViolation):
             admin.execute(
                 """
@@ -201,15 +410,16 @@ def test_tenant_dataset_isolation_and_dedicated_instance_boundaries(stores, conn
                     credential_ref, base_url, embedding_model
                 ) VALUES (%s, %s, %s, 'DEDICATED_DATASET', 'ref-b', 'http://ragflow.internal:9380', 'BAAI/bge-m3@BAAI')
                 """,
-                (b["store"], inst_shared, ds_shared),
+                (b["store"], inst_shared, ds_shared_a),
             )
+        # 混合模式正向插入：A 為 DEDICATED_INSTANCE，B 插 DEDICATED_DATASET 用同 instance 或同 credential 必拒
         with pytest.raises(psycopg.errors.UniqueViolation):
             admin.execute(
                 """
                 INSERT INTO ragflow_tenant_dataset (
                     tenant_id, instance_id, dataset_id, isolation_mode,
                     credential_ref, base_url, embedding_model
-                ) VALUES (%s, %s, 'ds-b-ded', 'DEDICATED_INSTANCE', 'ref-b-2', 'https://ragflow-ded-b.internal', 'BAAI/bge-m3@BAAI')
+                ) VALUES (%s, %s, 'ds-b-mix-inst', 'DEDICATED_DATASET', 'ref-b-uniq-1', 'https://ragflow-ded-b.internal', 'BAAI/bge-m3@BAAI')
                 """,
                 (b["store"], inst_ded),
             )
@@ -219,9 +429,47 @@ def test_tenant_dataset_isolation_and_dedicated_instance_boundaries(stores, conn
                 INSERT INTO ragflow_tenant_dataset (
                     tenant_id, instance_id, dataset_id, isolation_mode,
                     credential_ref, base_url, embedding_model
-                ) VALUES (%s, 'ded-other', 'ds-b-ded-2', 'DEDICATED_INSTANCE', %s, 'https://ragflow-ded-b.internal', 'BAAI/bge-m3@BAAI')
+                ) VALUES (%s, 'inst-b-uniq-1', 'ds-b-mix-cred', 'DEDICATED_DATASET', %s, 'https://ragflow-ded-b.internal', 'BAAI/bge-m3@BAAI')
                 """,
                 (b["store"], cred_ded),
+            )
+        # 混合模式反向插入：B 已佔 DEDICATED_DATASET (inst_mix, cred_mix)，A 插 DEDICATED_INSTANCE 必拒
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_tenant_dataset (
+                    tenant_id, instance_id, dataset_id, isolation_mode,
+                    credential_ref, base_url, embedding_model
+                ) VALUES (%s, %s, 'ds-a-mix-inst', 'DEDICATED_INSTANCE', 'ref-a-uniq-1', 'https://ragflow-ded-a2.internal', 'BAAI/bge-m3@BAAI')
+                """,
+                (a["store"], inst_mix),
+            )
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_tenant_dataset (
+                    tenant_id, instance_id, dataset_id, isolation_mode,
+                    credential_ref, base_url, embedding_model
+                ) VALUES (%s, 'inst-a-uniq-1', 'ds-a-mix-cred', 'DEDICATED_INSTANCE', %s, 'https://ragflow-ded-a2.internal', 'BAAI/bge-m3@BAAI')
+                """,
+                (a["store"], cred_mix),
+            )
+        # UPDATE 拒絕：B 將獨立列改成佔用 A 的 DEDICATED_INSTANCE 之 instance_id / credential_ref
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin.execute(
+                "UPDATE ragflow_tenant_dataset SET instance_id = %s WHERE tenant_id = %s AND instance_id = %s",
+                (inst_ded, b["store"], inst_b_tmp),
+            )
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin.execute(
+                "UPDATE ragflow_tenant_dataset SET credential_ref = %s WHERE tenant_id = %s AND instance_id = %s",
+                (cred_ded, b["store"], inst_b_tmp),
+            )
+        # UPDATE 拒絕：A 與 B 共用 DEDICATED_DATASET 後，A 不可就地升級為 DEDICATED_INSTANCE
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin.execute(
+                "UPDATE ragflow_tenant_dataset SET isolation_mode = 'DEDICATED_INSTANCE' WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                (a["store"], inst_shared, ds_shared_a),
             )
 
     # VIEWER / OPERATOR 不可寫入 ragflow_tenant_dataset
@@ -242,15 +490,12 @@ def test_tenant_dataset_isolation_and_dedicated_instance_boundaries(stores, conn
                 )
 
 
-def test_sync_reconcile_and_cross_tenant_zero_leak_retrieval(stores):
+def test_sync_reconcile_drift_recovery_unknown_retry_and_cross_tenant_zero_leak(stores):
     session, a, b, _ = stores
     inst = f"inst-{uuid4().hex[:8]}"
     ds_a = f"ds-a-{uuid4().hex[:8]}"
     cred_a = f"projects/ci/secrets/{ds_a}/versions/1"
-    cfg = RagflowConfig(
-        base_url="http://ragflow.internal:9380",
-        api_key_provider=lambda: "ci-test-only-placeholder",
-    )
+    cfg = _bound_cfg(inst, cred_a)
     content = b"check-in starts at 15:00"
     payload = DocumentPayload(
         document_name="checkin.txt",
@@ -270,17 +515,70 @@ def test_sync_reconcile_and_cross_tenant_zero_leak_retrieval(stores):
             base_url="http://ragflow.internal:9380",
             embedding_model="BAAI/bge-m3@BAAI",
         )
-        source_id, rev = _seed_source(ctx, a, purpose="guest_terms")
+        source_id, rev = _seed_source(ctx, a, purpose="guest_terms", channel="LINE", service_id="room-deluxe")
+        aid, ts_approved = _seed_sync_approval(
+            ctx,
+            a,
+            source_id=source_id,
+            revision=rev,
+            instance_id=inst,
+            dataset_id=ds_a,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            payload=payload,
+        )
+
+        # Finding 1: 錯誤 base_url / credential_ref 之 config 與 connector 必拒且零外送
+        bad_tr = _FakeRetrievalTransport([])
+        with pytest.raises(PermissionError):
+            ragflow_sync.knowledge_search(
+                ctx,
+                channel="LINE",
+                purpose="POLICY",
+                visibility="traveler_visible",
+                query="幾點入住",
+                config=_bound_cfg(inst, cred_a, base_url="http://different.invalid"),
+                transport=bad_tr,
+            )
+        assert bad_tr.requests == []
+
+        # Finding 4: 上傳回應遺失（TimeoutError）→ DB 耐久記錄 UNKNOWN；重試先 GET list 對帳接回 doc_id 零重複 POST
         doc_id = f"doc-{uuid4().hex[:8]}"
-        sync_ing = RagflowIngestionConnector(
+        lost_ing = RagflowIngestionConnector(
             _boundary(a["store"], inst, ds_a, cred_a),
-            transport=_FakeSyncTransport(
-                [
-                    _sync_ok([{"id": doc_id}]),
-                    _sync_ok({"id": doc_id}),
-                    _sync_ok({}),
-                ]
-            ),
+            transport=_FakeSyncTransport([TimeoutError("lost response")]),
+        )
+        lost = ragflow_sync.sync_source_document(
+            ctx,
+            source_id=source_id,
+            revision=rev,
+            instance_id=inst,
+            dataset_id=ds_a,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=payload,
+            approval_id=aid,
+            approved_at=ts_approved,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=lost_ing,
+        )
+        assert lost["status"] == "UNKNOWN"
+        assert lost["upload_state"] == "UNKNOWN"
+        retry_tr = _FakeSyncTransport(
+            [
+                _sync_ok({"docs": [{"id": doc_id, "name": payload.document_name, "size": len(content)}]}),
+                _sync_ok({"id": doc_id}),
+                _sync_ok({}),
+            ]
         )
         synced = ragflow_sync.sync_source_document(
             ctx,
@@ -295,15 +593,32 @@ def test_sync_reconcile_and_cross_tenant_zero_leak_retrieval(stores):
             source_context_purpose="guest_terms",
             visibility="traveler_visible",
             document_payload=payload,
-            approval_id=str(uuid4()),
-            approved_at=EFF_FROM,
+            approval_id=aid,
+            approved_at=ts_approved,
             effective_from=EFF_FROM,
             effective_until=EFF_UNTIL,
-            ingestion_connector=sync_ing,
+            ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds_a, cred_a), transport=retry_tr),
         )
         assert synced["index_state"] == "PENDING"
+        assert synced["ragflow_document_id"] == doc_id
+        assert not any(r.method == "POST" and "/documents" in r.url for r in retry_tr.requests)
 
-        # 未對帳前檢索必回 INDEX_LAG
+        # Finding 2: 遠端停用或 metadata 漂移禁止標 INDEXED 且 0 引用
+        drifted_doc = _remote_doc(
+            a["store"], doc_id, ds_a, source_id, rev, payload, status="0"
+        )
+        drifted = ragflow_sync.reconcile_document_index(
+            ctx,
+            source_id=source_id,
+            revision=rev,
+            ingestion_connector=RagflowIngestionConnector(
+                _boundary(a["store"], inst, ds_a, cred_a),
+                transport=_FakeSyncTransport([_sync_ok({"docs": [drifted_doc]})]),
+            ),
+        )
+        assert drifted["status"] == "FAILED"
+        assert drifted["index_state"] == "LAGGING"
+
         lag = ragflow_sync.knowledge_search(
             ctx,
             channel="LINE",
@@ -316,31 +631,16 @@ def test_sync_reconcile_and_cross_tenant_zero_leak_retrieval(stores):
         assert lag.status == "UNKNOWN"
         assert lag.reason_code == "INDEX_LAG"
 
-        rec_ing = RagflowIngestionConnector(
-            _boundary(a["store"], inst, ds_a, cred_a),
-            transport=_FakeSyncTransport(
-                [
-                    _sync_ok(
-                        {
-                            "docs": [
-                                {
-                                    "id": doc_id,
-                                    "dataset_id": ds_a,
-                                    "name": "checkin.txt",
-                                    "run": "DONE",
-                                    "chunk_count": 2,
-                                }
-                            ]
-                        }
-                    )
-                ]
-            ),
-        )
+        # 修復遠端啟用與完整 metadata 後恢復 INDEXED
+        ok_doc = _remote_doc(a["store"], doc_id, ds_a, source_id, rev, payload, status="1")
         reconciled = ragflow_sync.reconcile_document_index(
             ctx,
             source_id=source_id,
             revision=rev,
-            ingestion_connector=rec_ing,
+            ingestion_connector=RagflowIngestionConnector(
+                _boundary(a["store"], inst, ds_a, cred_a),
+                transport=_FakeSyncTransport([_sync_ok({"docs": [ok_doc]})]),
+            ),
         )
         assert reconciled["index_state"] == "INDEXED"
 
@@ -427,17 +727,14 @@ def test_sync_reconcile_and_cross_tenant_zero_leak_retrieval(stores):
         assert empty.status == "NO_ANSWER"
 
 
-def test_visibility_and_role_isolation_viewer_vs_operator_manager(stores, conn):
+def test_approval_derive_consent_channel_scope_and_visibility_isolation(stores, conn):
     session, a, _, login = stores
     viewer = StoreSession(conn, organization_id=session.org, actor_id=uuid4())
     operator = StoreSession(conn, organization_id=session.org, actor_id=uuid4())
     inst = f"inst-{uuid4().hex[:8]}"
     ds = f"ds-{uuid4().hex[:8]}"
     cred = f"projects/ci/secrets/{ds}/versions/1"
-    cfg = RagflowConfig(
-        base_url="http://ragflow.internal:9380",
-        api_key_provider=lambda: "ci-test-only-placeholder",
-    )
+    cfg = _bound_cfg(inst, cred)
     content = b"internal sop"
     payload = DocumentPayload(
         document_name="sop.txt",
@@ -459,67 +756,77 @@ def test_visibility_and_role_isolation_viewer_vs_operator_manager(stores, conn):
             base_url="http://ragflow.internal:9380",
             embedding_model="BAAI/bge-m3@BAAI",
         )
-        # 未同意來源不可同步
-        unconsented_id, unconsented_rev = _seed_source(ctx, a, purpose="guest_terms", with_consent=False)
+        # 1. 僅讀同意（allow_derivation=False）不可同步
+        ro_id, ro_rev = _seed_source(ctx, a, purpose="guest_terms", channel="WEB", allow_derivation=False)
+        ro_aid, ro_ts = _seed_sync_approval(
+            ctx, a, source_id=ro_id, revision=ro_rev, instance_id=inst, dataset_id=ds,
+            channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
+        )
         with pytest.raises(PermissionError):
             ragflow_sync.sync_source_document(
-                ctx,
-                source_id=unconsented_id,
-                revision=unconsented_rev,
-                instance_id=inst,
-                dataset_id=ds,
-                channel="WEB",
-                service_id="room-deluxe",
-                language="zh-TW",
-                purpose="POLICY",
-                source_context_purpose="guest_terms",
-                visibility="traveler_visible",
-                document_payload=payload,
-                approval_id=str(uuid4()),
-                approved_at=EFF_FROM,
-                effective_from=EFF_FROM,
-                effective_until=EFF_UNTIL,
-                ingestion_connector=RagflowIngestionConnector(
-                    _boundary(a["store"], inst, ds, cred),
-                    transport=_FakeSyncTransport([]),
-                ),
+                ctx, source_id=ro_id, revision=ro_rev, instance_id=inst, dataset_id=ds,
+                channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+                source_context_purpose="guest_terms", visibility="traveler_visible",
+                document_payload=payload, approval_id=ro_aid, approved_at=ro_ts,
+                effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+                ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_FakeSyncTransport([])),
             )
 
-        # internal_note 文件
-        source_id, rev = _seed_source(ctx, a, purpose="internal_note")
+        # 2. 跨渠道（context_fact 限 LINE，嘗試同步 WEB）必拒
+        line_id, line_rev = _seed_source(ctx, a, purpose="guest_terms", channel="LINE")
+        web_aid, web_ts = _seed_sync_approval(
+            ctx, a, source_id=line_id, revision=line_rev, instance_id=inst, dataset_id=ds,
+            channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
+        )
+        with pytest.raises(PermissionError):
+            ragflow_sync.sync_source_document(
+                ctx, source_id=line_id, revision=line_rev, instance_id=inst, dataset_id=ds,
+                channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+                source_context_purpose="guest_terms", visibility="traveler_visible",
+                document_payload=payload, approval_id=web_aid, approved_at=web_ts,
+                effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+                ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_FakeSyncTransport([])),
+            )
+
+        # 3. 隨機 uuid4() 當 approval_id 必拒
+        with pytest.raises(PermissionError):
+            ragflow_sync.sync_source_document(
+                ctx, source_id=line_id, revision=line_rev, instance_id=inst, dataset_id=ds,
+                channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+                source_context_purpose="guest_terms", visibility="traveler_visible",
+                document_payload=payload, approval_id=str(uuid4()), approved_at=EFF_FROM,
+                effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+                ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_FakeSyncTransport([])),
+            )
+
+        # 4. internal_note 合法同步與對帳
+        source_id, rev = _seed_source(ctx, a, purpose="internal_note", channel="WEB")
+        int_aid, int_ts = _seed_sync_approval(
+            ctx, a, source_id=source_id, revision=rev, instance_id=inst, dataset_id=ds,
+            channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="internal_note", visibility="internal", payload=payload,
+        )
         doc_id = f"doc-int-{uuid4().hex[:8]}"
-        sync_ing = RagflowIngestionConnector(
-            _boundary(a["store"], inst, ds, cred),
-            transport=_FakeSyncTransport([_sync_ok([{"id": doc_id}]), _sync_ok({"id": doc_id}), _sync_ok({})]),
-        )
         ragflow_sync.sync_source_document(
-            ctx,
-            source_id=source_id,
-            revision=rev,
-            instance_id=inst,
-            dataset_id=ds,
-            channel="WEB",
-            service_id="room-deluxe",
-            language="zh-TW",
-            purpose="POLICY",
-            source_context_purpose="internal_note",
-            visibility="internal",
-            document_payload=payload,
-            approval_id=str(uuid4()),
-            approved_at=EFF_FROM,
-            effective_from=EFF_FROM,
-            effective_until=EFF_UNTIL,
-            ingestion_connector=sync_ing,
-        )
-        ragflow_sync.reconcile_document_index(
-            ctx,
-            source_id=source_id,
-            revision=rev,
+            ctx, source_id=source_id, revision=rev, instance_id=inst, dataset_id=ds,
+            channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="internal_note", visibility="internal",
+            document_payload=payload, approval_id=int_aid, approved_at=int_ts,
+            effective_from=EFF_FROM, effective_until=EFF_UNTIL,
             ingestion_connector=RagflowIngestionConnector(
                 _boundary(a["store"], inst, ds, cred),
-                transport=_FakeSyncTransport(
-                    [_sync_ok({"docs": [{"id": doc_id, "dataset_id": ds, "name": "sop.txt", "run": "DONE"}]})]
-                ),
+                transport=_FakeSyncTransport([_sync_ok([{"id": doc_id}]), _sync_ok({"id": doc_id}), _sync_ok({})]),
+            ),
+        )
+        ragflow_sync.reconcile_document_index(
+            ctx, source_id=source_id, revision=rev,
+            ingestion_connector=RagflowIngestionConnector(
+                _boundary(a["store"], inst, ds, cred),
+                transport=_FakeSyncTransport([
+                    _sync_ok({"docs": [_remote_doc(a["store"], doc_id, ds, source_id, rev, payload, channel="WEB", source_context_purpose="internal_note", visibility="internal")]})
+                ]),
             ),
         )
 
@@ -534,54 +841,47 @@ def test_visibility_and_role_isolation_viewer_vs_operator_manager(stores, conn):
         )
         with pytest.raises(ScopeAuthorizationError):
             ragflow_sync.knowledge_search(
-                ctx,
-                channel="WEB",
-                purpose="POLICY",
-                visibility="internal",
-                query="SOP",
-                config=cfg,
-                transport=_FakeRetrievalTransport([]),
+                ctx, channel="WEB", purpose="POLICY", visibility="internal", query="SOP",
+                config=cfg, transport=_FakeRetrievalTransport([]),
             )
         with pytest.raises(ScopeAuthorizationError):
             ragflow_sync.knowledge_search(
-                ctx,
-                channel="WEB",
-                purpose="POLICY",
-                visibility="traveler_visible",
-                actor_role="OPERATOR",
-                query="SOP",
-                config=cfg,
-                transport=_FakeRetrievalTransport([]),
+                ctx, channel="WEB", purpose="POLICY", visibility="traveler_visible",
+                actor_role="OPERATOR", query="SOP", config=cfg, transport=_FakeRetrievalTransport([]),
             )
 
     # OPERATOR 可讀取並檢索 internal_note
     with operator.command(operator.switch(a["store"])) as ctx:
         out = ragflow_sync.knowledge_search(
-            ctx,
-            channel="WEB",
-            purpose="POLICY",
-            visibility="internal",
-            query="SOP",
+            ctx, channel="WEB", purpose="POLICY", visibility="internal", query="SOP",
             config=cfg,
-            transport=_FakeRetrievalTransport(
-                [
-                    _ret_ok(
-                        [
-                            {
-                                "id": "c-int",
-                                "content": "internal sop",
-                                "document_id": doc_id,
-                                "document_keyword": "sop.txt",
-                                "dataset_id": ds,
-                                "similarity": 0.88,
-                            }
-                        ]
-                    )
-                ]
-            ),
+            transport=_FakeRetrievalTransport([
+                _ret_ok([{
+                    "id": "c-int", "content": "internal sop", "document_id": doc_id,
+                    "document_keyword": "sop.txt", "dataset_id": ds, "similarity": 0.88,
+                }])
+            ]),
         )
         assert out.status == "FOUND"
         assert len(out.verified_citations) == 1
+
+    # 撤銷批准後檢索立即停止
+    with session.command(session.switch(a["store"])) as ctx:
+        approval_repository.revoke_approval(
+            ctx.conn,
+            tenant_id=a["store"],
+            revocation_id=str(uuid4()),
+            approval_id=int_aid,
+            revoked_by={"actor_kind": "EMPLOYEE", "actor_id": ctx.actor},
+            reason="撤銷衍生索引批准",
+            effective_at=(datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat().replace("+00:00", "Z"),
+        )
+    with operator.command(operator.switch(a["store"])) as ctx:
+        revoked_out = ragflow_sync.knowledge_search(
+            ctx, channel="WEB", purpose="POLICY", visibility="internal", query="SOP",
+            config=cfg, transport=_FakeRetrievalTransport([]),
+        )
+        assert revoked_out.status == "NO_ANSWER"
 
 
 def test_withdrawal_stops_retrieval_handles_5xx_recovery_and_preserves_order_terms(stores):
@@ -589,10 +889,7 @@ def test_withdrawal_stops_retrieval_handles_5xx_recovery_and_preserves_order_ter
     inst = f"inst-{uuid4().hex[:8]}"
     ds = f"ds-{uuid4().hex[:8]}"
     cred = f"projects/ci/secrets/{ds}/versions/1"
-    cfg = RagflowConfig(
-        base_url="http://ragflow.internal:9380",
-        api_key_provider=lambda: "ci-test-only-placeholder",
-    )
+    cfg = _bound_cfg(inst, cred)
     content = b"refund policy before withdrawal"
     payload = DocumentPayload(
         document_name="refund.txt",
@@ -603,70 +900,48 @@ def test_withdrawal_stops_retrieval_handles_5xx_recovery_and_preserves_order_ter
     )
 
     with session.command(session.switch(a["store"])) as ctx:
-        # 既有成交承諾
         governance.consent(
-            ctx,
-            a["version"],
-            "QUOTE",
-            revision=1,
-            evidence_ref="order-consent",
+            ctx, a["version"], "QUOTE", revision=1, evidence_ref="order-consent",
             allowed_until=datetime.now(timezone.utc) + timedelta(days=7),
             retain_until=datetime.now(timezone.utc) + timedelta(days=30),
-            retention_basis="BUSINESS",
-            allow_derivation=True,
+            retention_basis="BUSINESS", allow_derivation=True,
         )
         ragflow_sync.register_tenant_dataset(
-            ctx,
-            instance_id=inst,
-            dataset_id=ds,
-            isolation_mode="DEDICATED_DATASET",
-            credential_ref=cred,
-            base_url="http://ragflow.internal:9380",
+            ctx, instance_id=inst, dataset_id=ds, isolation_mode="DEDICATED_DATASET",
+            credential_ref=cred, base_url="http://ragflow.internal:9380",
             embedding_model="BAAI/bge-m3@BAAI",
         )
-        source_id, rev = _seed_source(ctx, a, purpose="guest_terms")
+        source_id, rev = _seed_source(ctx, a, purpose="guest_terms", channel="VOICE")
+        aid, ts_approved = _seed_sync_approval(
+            ctx, a, source_id=source_id, revision=rev, instance_id=inst, dataset_id=ds,
+            channel="VOICE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
+        )
         doc_id = f"doc-wd-{uuid4().hex[:8]}"
         ragflow_sync.sync_source_document(
-            ctx,
-            source_id=source_id,
-            revision=rev,
-            instance_id=inst,
-            dataset_id=ds,
-            channel="VOICE",
-            service_id="room-deluxe",
-            language="zh-TW",
-            purpose="POLICY",
-            source_context_purpose="guest_terms",
-            visibility="traveler_visible",
-            document_payload=payload,
-            approval_id=str(uuid4()),
-            approved_at=EFF_FROM,
-            effective_from=EFF_FROM,
-            effective_until=EFF_UNTIL,
+            ctx, source_id=source_id, revision=rev, instance_id=inst, dataset_id=ds,
+            channel="VOICE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible",
+            document_payload=payload, approval_id=aid, approved_at=ts_approved,
+            effective_from=EFF_FROM, effective_until=EFF_UNTIL,
             ingestion_connector=RagflowIngestionConnector(
                 _boundary(a["store"], inst, ds, cred),
                 transport=_FakeSyncTransport([_sync_ok([{"id": doc_id}]), _sync_ok({"id": doc_id}), _sync_ok({})]),
             ),
         )
         ragflow_sync.reconcile_document_index(
-            ctx,
-            source_id=source_id,
-            revision=rev,
+            ctx, source_id=source_id, revision=rev,
             ingestion_connector=RagflowIngestionConnector(
                 _boundary(a["store"], inst, ds, cred),
-                transport=_FakeSyncTransport(
-                    [_sync_ok({"docs": [{"id": doc_id, "dataset_id": ds, "name": "refund.txt", "run": "DONE"}]})]
-                ),
+                transport=_FakeSyncTransport([
+                    _sync_ok({"docs": [_remote_doc(a["store"], doc_id, ds, source_id, rev, payload, channel="VOICE")]})
+                ]),
             ),
         )
 
         # 撤回時刪除遇 503 → 標為 WITHDRAW_PENDING、立即停止檢索
         wd = ragflow_sync.withdraw_source_document(
-            ctx,
-            source_id=source_id,
-            revision=rev,
-            purpose="guest_terms",
-            reason="停止適用",
+            ctx, source_id=source_id, revision=rev, purpose="guest_terms", reason="停止適用",
             ingestion_connector=RagflowIngestionConnector(
                 _boundary(a["store"], inst, ds, cred),
                 transport=_FakeSyncTransport([_sync_ok({}), SyncHttpResponse(503, b"unavailable")]),
@@ -676,21 +951,14 @@ def test_withdrawal_stops_retrieval_handles_5xx_recovery_and_preserves_order_ter
         assert wd["deleted"] is False
 
         stopped = ragflow_sync.knowledge_search(
-            ctx,
-            channel="VOICE",
-            purpose="POLICY",
-            visibility="traveler_visible",
-            query="退款",
-            config=cfg,
-            transport=_FakeRetrievalTransport([]),
+            ctx, channel="VOICE", purpose="POLICY", visibility="traveler_visible", query="退款",
+            config=cfg, transport=_FakeRetrievalTransport([]),
         )
         assert stopped.status == "NO_ANSWER"
 
         # 重試刪除恢復成功 → DELETED
         retried = ragflow_sync.retry_pending_delete(
-            ctx,
-            source_id=source_id,
-            revision=rev,
+            ctx, source_id=source_id, revision=rev,
             ingestion_connector=RagflowIngestionConnector(
                 _boundary(a["store"], inst, ds, cred),
                 transport=_FakeSyncTransport([_sync_ok({}), _sync_ok({})]),
@@ -705,28 +973,58 @@ def test_withdrawal_stops_retrieval_handles_5xx_recovery_and_preserves_order_ter
         assert proof["use"] == "order_audit"
 
 
-def test_install_sql_indexed_provenance_check_constraint(stores, admin_database_url):
+def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_database_url):
     session, a, _, _ = stores
     inst = f"inst-chk-{uuid4().hex[:8]}"
     ds = f"ds-chk-{uuid4().hex[:8]}"
+    content = b"check constraint doc"
+    payload = DocumentPayload(
+        document_name="chk.txt",
+        source_uri="gs://travel-ci/chk.txt",
+        source_hash=sha256(content).hexdigest(),
+        mode="local",
+        content_bytes=content,
+    )
     with session.command(session.switch(a["store"])) as ctx:
         ragflow_sync.register_tenant_dataset(
-            ctx,
-            instance_id=inst,
-            dataset_id=ds,
-            isolation_mode="DEDICATED_DATASET",
-            credential_ref=f"ref-{ds}",
-            base_url="http://ragflow.internal:9380",
+            ctx, instance_id=inst, dataset_id=ds, isolation_mode="DEDICATED_DATASET",
+            credential_ref=f"ref-{ds}", base_url="http://ragflow.internal:9380",
             embedding_model="BAAI/bge-m3@BAAI",
         )
         source_id, rev = _seed_source(ctx, a, purpose="guest_terms")
+        aid, ts_approved = _seed_sync_approval(
+            ctx, a, source_id=source_id, revision=rev, instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
+        )
 
     with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        # 隨機不存在之 approval_id 被 FK 阻擋
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_document_sync (
+                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    operation_key, upload_state, ragflow_document_id,
+                    store_id, channel, service_id, language, purpose, source_context_purpose,
+                    visibility, source_uri, source_hash, document_name, approval_id, approved_at,
+                    effective_from, effective_until, index_state
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, 'DISPATCHING', NULL,
+                    %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
+                    'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
+                    %s, %s, 'LAGGING'
+                )
+                """,
+                (a["store"], source_id, rev, inst, ds, f"op-fk-{uuid4().hex}", a["store"], payload.source_hash, str(uuid4()), EFF_FROM, EFF_FROM, EFF_UNTIL),
+            )
+        # 缺 indexed_dataset_id 被 CHECK 阻擋
         with pytest.raises(psycopg.errors.CheckViolation):
             admin.execute(
                 """
                 INSERT INTO ragflow_document_sync (
-                    tenant_id, source_id, revision, instance_id, dataset_id, ragflow_document_id,
+                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    operation_key, upload_state, ragflow_document_id,
                     store_id, channel, service_id, language, purpose, source_context_purpose,
                     visibility, source_uri, source_hash, document_name, approval_id, approved_at,
                     effective_from, effective_until, index_state,
@@ -734,7 +1032,7 @@ def test_install_sql_indexed_provenance_check_constraint(stores, admin_database_
                     indexed_source_uri, indexed_source_hash, indexed_source_revision,
                     indexed_revision, indexed_at
                 ) VALUES (
-                    %s, %s, %s, %s, %s, 'doc-chk',
+                    %s, %s, %s, %s, %s, %s, 'UPLOADED', 'doc-chk',
                     %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
                     'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
                     %s, %s, 'INDEXED',
@@ -743,57 +1041,24 @@ def test_install_sql_indexed_provenance_check_constraint(stores, admin_database_
                     1, %s
                 )
                 """,
-                (
-                    a["store"],
-                    source_id,
-                    rev,
-                    inst,
-                    ds,
-                    a["store"],
-                    "a" * 64,
-                    str(uuid4()),
-                    EFF_FROM,
-                    EFF_FROM,
-                    EFF_UNTIL,
-                    "a" * 64,
-                    NOW,
-                ),
+                (a["store"], source_id, rev, inst, ds, f"op-chk-1-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL, payload.source_hash, NOW),
             )
+        # upload_state='UPLOADED' 但 ragflow_document_id=NULL 被 CHECK 阻擋
         with pytest.raises(psycopg.errors.CheckViolation):
             admin.execute(
                 """
                 INSERT INTO ragflow_document_sync (
-                    tenant_id, source_id, revision, instance_id, dataset_id, ragflow_document_id,
+                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    operation_key, upload_state, ragflow_document_id,
                     store_id, channel, service_id, language, purpose, source_context_purpose,
                     visibility, source_uri, source_hash, document_name, approval_id, approved_at,
-                    effective_from, effective_until, index_state,
-                    indexed_dataset_id, indexed_document_id, indexed_document_name,
-                    indexed_source_uri, indexed_source_hash, indexed_source_revision,
-                    indexed_revision, indexed_at
+                    effective_from, effective_until, index_state
                 ) VALUES (
-                    %s, %s, %s, %s, %s, 'doc-chk-2',
+                    %s, %s, %s, %s, %s, %s, 'UPLOADED', NULL,
                     %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
-                    'traveler_visible', 'gs://travel-ci/chk2.txt', %s, 'chk2.txt', %s, %s,
-                    %s, %s, 'INDEXED',
-                    %s, 'doc-chk-2', 'chk2.txt',
-                    'gs://travel-ci/chk2.txt', %s, 'rev-1',
-                    NULL, %s
+                    'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
+                    %s, %s, 'PENDING'
                 )
                 """,
-                (
-                    a["store"],
-                    source_id,
-                    rev,
-                    inst,
-                    ds,
-                    a["store"],
-                    "a" * 64,
-                    str(uuid4()),
-                    EFF_FROM,
-                    EFF_FROM,
-                    EFF_UNTIL,
-                    ds,
-                    "a" * 64,
-                    NOW,
-                ),
+                (a["store"], source_id, rev, inst, ds, f"op-chk-2-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL),
             )

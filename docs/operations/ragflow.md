@@ -17,8 +17,8 @@
 - **零公開 IP**：RAGFlow API（`9380`）僅掛載於內部負載平衡器／Private VPC subnet，管理 Web UI（`80`/`443`）與 `sandbox-executor-manager` 預設關閉且不納入部署藍圖。
 - **服務間最小權限**：僅允許 Travel API service account 透過 VPC 防火牆連線 TCP `9380`；Cloud NAT 僅放行已核准之 embedding／rerank 模型端點出站。
 - **高敏感租戶實體拆分（`DEDICATED_INSTANCE`）**：
-  - 使用 [docker-compose.dedicated-tenant.yml](../../deploy/ragflow/docker-compose.dedicated-tenant.yml) 配合 `TENANT_ISOLATION_ID`，配置獨立內部網路（`ragflow-net-<tenant>`）、獨立 volume、獨立資料庫、獨立 Secret Manager API Key 與獨立加密金鑰。
-  - 資料庫層由 `ragflow_tenant_dataset` 局部唯一索引強制保證單一 `DEDICATED_INSTANCE` 的 `instance_id` 與 `credential_ref` 不可跨租戶共用。
+  - 使用 [docker-compose.dedicated-tenant.yml](../../deploy/ragflow/docker-compose.dedicated-tenant.yml)（需 Docker Compose v2.24+）配合 `TENANT_ISOLATION_ID` 與獨立 `TENANT_RAGFLOW_HTTP_PORT`：以 `ports: !override` 替換 base 檔共用 `9380` 避免雙租戶埠衝突，同步覆寫 `ragflow-api.MYSQL_DBNAME` 與 `mysql.MYSQL_DATABASE` 為 `rag_flow_<tenant>`，並配置獨立內部網路（`ragflow-net-<tenant>`）、獨立 volume、獨立 Secret Manager API Key 與獨立加密金鑰。
+  - 資料庫層由 `ragflow_tenant_dataset` 的 `DEDICATED_INSTANCE` 局部唯一索引與混合模式 trigger（`guard_ragflow_tenant_dataset_isolation`）強制保證高敏感租戶之實例與憑證參照不可與其他租戶共用（含混合 `DEDICATED_INSTANCE` / `DEDICATED_DATASET` 雙向插入與更新）。
 
 ## 2. 資源配置與備份還原
 
