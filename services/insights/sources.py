@@ -14,7 +14,7 @@ from typing import Any
 
 from db.repository import insight_repository as repo
 from services.authorization.temporal import parse_timestamp
-from .improvement_metrics import Case, Order, Source, Work, source_zone
+from .improvement_metrics import CostRecord, Case, NonOrderCost, Order, Source, Work, source_zone
 
 _VALID_DATE_BASES = ("order", "payment")
 _VALID_KINDS = ("order", "work", "case")
@@ -46,7 +46,7 @@ def _nonneg_int(value: Any) -> int | None:
 
 def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
                       date_basis: str,
-                      required_cost_kinds: tuple[str, ...]) -> tuple[Order, ...]:
+                      required_cost_kinds: tuple[str, ...]) -> tuple[Order | NonOrderCost, ...]:
     payments_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for payment in data["payments"]:
         payments_by_order[payment["order_id"]].append(payment)
@@ -64,24 +64,38 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
         settlements_by_order[entry["order_id"]].append(entry)
 
     costs_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    summary_costs_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
     # Reconciliation is the authority for a correction: final ACTUAL cost
     # records name exactly the INCOMPLETE record they replace.  Never infer a
     # replacement merely because cost_kind happens to match.
+    for cost in data["costs"]:
+        # Keep both sides of a correction.  The reporting-period cutoff, not
+        # this later source snapshot, determines when the original disappears.
+        if cost.get("order_id") is not None:
+            costs_by_order[cost["order_id"]].append(cost)
+    # The compatible snapshot summary reflects the latest source cutoff, but
+    # ``costs_by_order`` above remains complete for period reconstruction.
     superseded_cost_ids = {
-        cost["supersedes_cost_id"]
-        for cost in data["costs"]
+        cost["supersedes_cost_id"] for cost in data["costs"]
         if cost.get("supersedes_cost_id") is not None
     }
-    for cost in data["costs"]:
-        if cost.get("order_id") is not None and cost["id"] not in superseded_cost_ids:
-            costs_by_order[cost["order_id"]].append(cost)
+    for order_id, events in costs_by_order.items():
+        summary_costs_by_order[order_id] = [
+            cost for cost in events if cost["id"] not in superseded_cost_ids
+        ]
 
-    result: list[Order] = []
+    result: list[Order | NonOrderCost] = []
+    # A formal order does not become a measured sale until a positive capture
+    # is visible.  Retain its operational costs separately meanwhile: billing
+    # may record human remediation before payment, or after cancellation.
+    # The cost must not disappear merely because it has an ``order_id``.
+    converted_order_ids: set[str] = set()
     for order in data["orders"]:
         order_id = order["id"]
         order_payments = payments_by_order.get(order_id, ())
         if not order_payments:
             continue
+        converted_order_ids.add(order_id)
         units = {(p["currency"], p["currency_scale_ref"]) for p in order_payments}
         if len(units) != 1:
             raise ValueError(f"conflicting payment currency/scale on order {order_id}")
@@ -128,7 +142,7 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
             costs["commission"] = None
 
         grouped_costs: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for cost in costs_by_order.get(order_id, ()):
+        for cost in summary_costs_by_order.get(order_id, ()):
             grouped_costs[cost["cost_kind"].lower()].append(cost)
         for kind_name, items in sorted(grouped_costs.items()):
             statuses = {item["cost_status"] for item in items}
@@ -142,25 +156,53 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
             estimated_items = [item for item in items if item["cost_status"] == "ESTIMATED"]
 
             def total_for(status_items: list[dict[str, Any]], *, target: dict[str, int]) -> None:
+                for item in status_items:
+                    amt = item["amount_minor_units"]
+                    if type(amt) is not int or amt < 0:
+                        raise ValueError(f"invalid operational cost on order {order_id}")
+                    _require_text(item.get("currency"), "cost currency")
+                    _require_text(item.get("currency_scale_ref"), "cost currency_scale_ref")
                 same_unit = [item for item in status_items
                              if (item["currency"], item["currency_scale_ref"]) == (currency, scale_ref)]
                 if len(same_unit) != len(status_items):
-                    # Never add a foreign-currency amount to this order's unit.
+                    # Never add a foreign-currency/scale amount to this order's
+                    # unit.  The formal CostRecord stays attached below so
+                    # improvement_metrics measures it once in its own unit at
+                    # occurred_at while keeping this order's mismatch/partial.
                     missing_costs.append(f"{kind_name}_currency_mismatch")
                 if not same_unit:
                     return
-                amounts = [item["amount_minor_units"] for item in same_unit]
-                if any(type(amt) is not int or amt < 0 for amt in amounts):
-                    raise ValueError(f"invalid operational cost on order {order_id}")
-                target[kind_name] = sum(amounts)
+                target[kind_name] = sum(item["amount_minor_units"] for item in same_unit)
 
             total_for(actual_items, target=costs)
             total_for(estimated_items, target=estimated_costs)
 
+        formal_summary_missing_costs = tuple(sorted(set(missing_costs)))
+        # Required kinds are a reporting rule, not an independent declaration
+        # from this source.  Keep that provenance separate so a later snapshot
+        # can re-evaluate the requirement against its formal events.
+        independent_missing_costs = tuple(sorted(
+            set(missing_costs) - set(formal_summary_missing_costs)))
         for required_name in required_cost_kinds:
             _require_text(required_name, "required_cost_kind")
             if required_name not in costs and required_name not in estimated_costs:
                 missing_costs.append(required_name)
+
+        # Retain all formal CostRecords (including foreign-unit ones) on the
+        # converted order so improvement_metrics preserves order-unit
+        # ``*_currency_mismatch``/partial while measuring foreign-unit costs
+        # once in their own ``(currency, currency_scale_ref)`` unit at
+        # ``occurred_at``.
+        cost_records = tuple(
+            CostRecord(
+                id=cost["id"], at=_iso(cost["occurred_at"]), cost_kind=cost["cost_kind"],
+                cost_status=cost["cost_status"], amount_minor_units=cost["amount_minor_units"],
+                currency=cost["currency"], currency_scale_ref=cost["currency_scale_ref"],
+                supersedes_cost_id=cost.get("supersedes_cost_id"),
+            )
+            for cost in costs_by_order.get(order_id, ())
+            if cost.get("occurred_at") is not None
+        )
 
         if date_basis == "order" or len(order_payments) == 1:
             at_value = order_payments[0]["created_at"] if date_basis == "payment" else order["created_at"]
@@ -168,6 +210,9 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
                 id=order_id, at=_iso(at_value), currency=currency, currency_scale_ref=scale_ref,
                 revenue=captured, refund=refunded, costs=costs, verified_order_id=order_id,
                 estimated_costs=estimated_costs, missing_costs=tuple(sorted(missing_costs)),
+                cost_records=cost_records, required_cost_kinds=tuple(sorted(required_cost_kinds)),
+                formal_summary_missing_costs=formal_summary_missing_costs,
+                independent_missing_costs=independent_missing_costs,
             ))
             continue
 
@@ -195,7 +240,25 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
                 refund=allocated_refunds, costs={}, verified_order_id=order_id,
                 estimated_costs={}, missing_costs=("payment_cost_allocation",),
                 allocation_id=payment["id"], missing_refund_allocation=unallocated_refunds,
+                cost_records=cost_records, required_cost_kinds=tuple(sorted(required_cost_kinds)),
+                formal_summary_missing_costs=formal_summary_missing_costs,
+                independent_missing_costs=independent_missing_costs,
             ))
+    # Costs for unconverted, failed, cancelled, or manually remediated cases
+    # can have no ``order_id`` or can point at an order which has not yet got a
+    # positive capture.  Keep their formal source identity and correction link
+    # in this source; do not manufacture a zero-value order.
+    for cost in data["costs"]:
+        if cost.get("order_id") in converted_order_ids:
+            continue
+        result.append(NonOrderCost(
+            id=cost["id"], case_id=cost["case_id"], at=_iso(cost["occurred_at"]),
+            cost_kind=cost["cost_kind"], cost_status=cost["cost_status"],
+            outcome=cost["outcome"], manual_remediation=cost["manual_remediation"],
+            amount_minor_units=cost["amount_minor_units"], currency=cost["currency"],
+            currency_scale_ref=cost["currency_scale_ref"],
+            supersedes_cost_id=cost.get("supersedes_cost_id"),
+        ))
     return tuple(result)
 
 

@@ -132,7 +132,7 @@
       "properties": {"tool": {"const": "knowledge.search"}, "query": {"$ref": "#/$defs/Text"}}
     },
     "AgentOutput": {
-      "oneOf": [{"type": "object", "additionalProperties": false, "required": ["response"], "properties": {"response": {"$ref": "#/$defs/Text"}}}, {"$ref": "#/$defs/KnowledgeSearch"}, {"type": "object", "additionalProperties": false, "required": ["tool"], "properties": {"tool": {"enum": ["quote.lookup", "booking.propose", "receipt.lookup"]}}}]
+      "oneOf": [{"type": "object", "additionalProperties": false, "required": ["response"], "properties": {"response": {"$ref": "#/$defs/Text"}}}, {"$ref": "#/$defs/KnowledgeSearch"}, {"type": "object", "additionalProperties": false, "required": ["tool"], "properties": {"tool": {"enum": ["quote.lookup", "booking.propose", "aftercare.reschedule.propose", "aftercare.cancel.propose", "aftercare.refund.propose", "receipt.lookup"]}}}]
     },
     "Proposal": {
       "type": "object",
