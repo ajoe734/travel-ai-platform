@@ -65,6 +65,8 @@ def dispatch(runtime, context, method, thread, action, body, key):
         unavailable()
     except (ValueError, VoiceError) as exc:
         raise _HttpError(409, "THREAD_CONFLICT", "對話狀態或證據不符，請重新讀取") from exc
+    except PermissionError:
+        raise
     except OSError as exc:
         raise _HttpError(503, "CHANNEL_UNAVAILABLE", "渠道暫時不可用，請先查核收據") from exc
 
