@@ -23,6 +23,8 @@ from .query_progress import apply_progress
 from .transfer_followup import GrantLookup, retain_followup
 from .validation import confirmed_fields_are_valid, payment_link_is_safe
 from .thread_binding import TrustedVoiceBinding, bind_voice_session
+from .gateway_receipt import (OperationReceiptReader, TrustedGatewayReceiptBinding,
+                              project_gateway_receipt)
 
 
 def _id() -> str:
@@ -78,6 +80,16 @@ class VoiceService:
                 recording_policy=recording_policy,
                 recording_notice_given=recording_notice_given,
             )
+
+    def project_gateway_receipt(
+            self, conn: Any, *, gateway: OperationReceiptReader,
+            binding: TrustedGatewayReceiptBinding, operation_ref: str, task_id: str,
+    ) -> dict[str, Any]:
+        """將 gateway 已驗證的原操作收據投影回既有 Thread，不派送交易。"""
+        return project_gateway_receipt(
+            conn, gateway=gateway, binding=binding, operation_ref=operation_ref,
+            task_id=task_id,
+        )
 
     def _require_live(self, tenant_id: str, case_id: str) -> MediaPolicy:
         policy = policy_for(self._media_policy, tenant_id, case_id)
