@@ -295,3 +295,21 @@ Linux、Python 3.12.3、pytest 8.3.4、Node 24.22.3。下列程式版本為
 - 同一版本隔離副本加入上節 #316 兩檔，兩套測試 51 通過，exit 0。另在副本的 run fixture 以 ResponsesModel 取代直接 return output，注入合成 SDK 回傳、history 事件、文字和 _snapshot 當前上下文，單跑 test_line_voice_and_timeout 通過 1，exit 0。模擬訂位逾時後換渠道查原鍵，首送及補查各一次。此為隔離實驗，未變更 #316 或將它納入本分支。
 - 修正提交 0501938 全倉非 DB 3533 通過、24 失敗，exit 1，與 aca5889 的 gateway_contract 比對 FAILED 名單 diff exit 0。仍見 RECEIPT_MISSING。
 - 檢查期間 dev 合入 #310 語音主線綁定，普通合併 `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 後，本卡 `99fd1c427b0e38e762822bbb5f89d159128faed5` 重跑上述範圍回歸 779 通過，exit 0。三個 DB 目錄另加 tests/db/full_v1_voice/test_thread_binding.py，222 略過，exit 0。兩版分別跑 gateway_contract 各 32 通過、24 失敗，exit 1，同名比對 diff exit 0。同步後未再跑全倉。#316 仍開啟，共享售後提案及收據契約未變。未交審或執行真實外驗。
+
+### 2026-12-21 續驗｜trusted_execution 檢索送出前撤權
+
+基線 `f69cdecbc50882faf141d43f0e92d623144599b1`。重現提交
+`6d8e0bce90cd50e6a90a5710f6c1d07067b777df` 在 scope_factory 內分別使渠道授權失效、
+撤回 grant 或清空 DatasetMapping。三種情況原先都將旅客問題送到 retrieve 一次。
+`python -m pytest -q tests/full_v1/execution/test_travel_tools.py -k knowledge_rechecks --tb=short --disable-warnings`
+失敗 3、通過 1、未選 17，exit 1。修正提交 `e7e76b5d2479afb284444a362ab821ffe8a55cfc`
+在 `services/execution/travel_tools.py::ReadTools` 的 retrieve 前重讀 KnowledgeAccess、
+重驗有效期、比對授權快照與當前渠道上下文。沿用 knowledge.search 的回傳檢查。
+移除 -k 篩選後 21 通過，exit 0。上述拒絕案例外呼均為零，合法對照僅一次。
+測試使用合成授權、範圍工廠與檢索接入端，已送出的請求無法撤回。
+
+沿用「檢查環境與界線」命令及環境，以下均為修正提交的本機結果。
+
+- 六目錄及 ownership、knowledge 回歸 783 通過，exit 0。三個 DB 目錄因缺連線 206 略過，exit 0。靜態檢查、inventory unittest、兩個 Node 檢查與 git diff --check 均 exit 0。
+- 全倉非 DB 3537 通過、24 失敗，exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本的 gateway_contract 32 通過、24 失敗，exit 1，仍見 RECEIPT_MISSING。兩邊 FAILED 名單排序後 diff exit 0。
+- 同上節 #316 隔離副本兩套測試合計 55 通過，exit 0。#316 仍 OPEN，未併入 run_turn。共享售後提案與收據限制未解。未驗 hosted、真實整合或部署，未交審。
