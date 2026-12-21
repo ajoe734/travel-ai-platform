@@ -36,3 +36,11 @@ TravelGateway._require_projected 將原有重連限制套用至 correct、transf
 e3f05b7ca990c49acb59e423ba16b030b11a08f5 加入 tests/full_v1/voice/test_native_binding.py，Linux Python 3.12.3 執行 /tmp/fvenv/bin/python -m pytest tests/full_v1/voice/test_native_binding.py -q，兩項皆在 VoiceService._validate_transport 拋出 ValueError，退出 1。修正後 bind_voice_session 只在可信 Thread 入口接受 SIP_TRUNK 和 PBX_ARI_EXTERNAL_MEDIA。一般 create_session 仍限 WEBRTC、SIP_TEST。兩者共用 _create_session 的案件和媒體政策檢查。重播先比對原綁定與傳輸類型。
 
 合成 repository 回應驗證原值傳入、同一 session 重播、拒絕跨傳輸類型與未綁定電話。/tmp/fvenv/bin/python -m pytest tests/full_v1/voice -q --disable-warnings 共 164 passed，退出 0。tests/db/full_v1_voice/test_thread_binding.py 另檢查 WEBRTC 重播不能改成任一電話類型。此項可以在 0015 執行。首次電話 INSERT 仍會被 0006 的 CHECK 拒絕，交易回滾。待共用檔 owner 擴充限制、核對含電話資料時拒絕降版，並在正式 PG 測兩種電話建立及重播後才可開通。
+
+### 0015 正式資料庫首次電話寫入失敗（voice_binding，待修）
+
+0fd8ccae89221011189d27a24079cd1ee220b333 只以合成 repository 驗證電話正向流程。03df5d79008b8ab44723f43e2b329a17ecabba52 新增 tests/db/full_v1_voice/test_thread_binding.py 的 test_native_phone_persists_and_replays_without_transport_substitution。[Hosted PG16 job](https://github.com/ajoe734/travel-ai-platform/actions/runs/50790720161/job/156739993202) 在 Ubuntu 24.04 以 pytest tests/db -v 跑正式 migration、合成租戶及 VoiceService.create_thread_bound_session → bind_voice_session → voice_repository.create_session。SIP_TRUNK 與 PBX_ARI_EXTERNAL_MEDIA 均在首次 INSERT 觸發 voice_session_transport_check。兩例都先確認 savepoint 回滾後 VoiceSession、ChannelSession、Thread 為零，Case 和 Order 數量不變，再重拋原始 CheckViolation。跨交易重播及禁止替換 transport 的後續斷言尚未執行。
+
+該次 DB 1150 passed、2 failed、1 xfailed（test_history_receipt_gap）、0 skipped，退出 1。現有 15 版 migration lifecycle 與非 DB 3945 passed，退出 0。Linux Python 3.12.3 本機 /tmp/fvenv/bin/python -m pytest tests/full_v1/voice -q --disable-warnings 共 164 passed，python3 scripts/validate_repository.py 與 git diff HEAD^ HEAD --check 均退出 0。
+
+待 Supervisor 指派共用檔單一寫入者。下一版 migration 須保留既有資料並允許兩個原生值，含電話資料時降版須拒絕且維持資料及版本。同步 repository-validation.yml 升級與重建版數，重跑上述兩例及含資料降版驗證。未執行真實電信、媒體或部署。
