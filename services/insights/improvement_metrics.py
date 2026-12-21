@@ -65,6 +65,12 @@ class Order:
     # Formal billing events are deliberately separate from the aggregate cost
     # map: a later correction must not rewrite a closed earlier period.
     cost_records: tuple[CostRecord, ...] = field(default=(), kw_only=True)
+    # Required kinds are retained separately from a later snapshot summary so
+    # a period before the first matching event stays incomplete.
+    required_cost_kinds: tuple[str, ...] = field(default=(), kw_only=True)
+    # Internal period rows can carry a later order-scoped cost without
+    # manufacturing another sale or order denominator.
+    cost_only: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -165,7 +171,10 @@ def _validate(row):
             raise ValueError("explicit refund allocation state required")
         if type(row.unreconciled_order_snapshot) is not bool:
             raise ValueError("explicit order snapshot reconciliation state required")
-        _require_text(row.currency, *row.costs, *row.estimated_costs, *row.missing_costs)
+        if type(row.cost_only) is not bool:
+            raise ValueError("explicit cost-only state required")
+        _require_text(row.currency, *row.costs, *row.estimated_costs, *row.missing_costs,
+                      *row.required_cost_kinds)
         if not isinstance(row.currency_scale_ref, str) or not row.currency_scale_ref.strip():
             raise ValueError("missing currency_scale_ref: verify source snapshot")
         amounts = [row.revenue, row.refund, *(v for v in row.costs.values() if v is not None),
@@ -309,6 +318,12 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
                     if name in estimates and estimates[name] != amount:
                         raise ValueError("conflicting estimated order costs")
                     estimates[name] = amount
+                cost_records = {cost.id: cost for cost in previous.cost_records}
+                for cost in row.cost_records:
+                    existing = cost_records.get(cost.id)
+                    if existing is not None and existing != cost:
+                        raise ValueError("conflicting order cost record")
+                    cost_records[cost.id] = cost
                 # A distinct INCOMPLETE usage is not made whole by another
                 # usage of the same kind; only repository finalization removes it.
                 unique[key] = replace(
@@ -316,6 +331,10 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
                     costs=costs,
                     estimated_costs=estimates,
                     missing_costs=tuple(sorted(set(previous.missing_costs) | set(row.missing_costs))),
+                    required_cost_kinds=tuple(sorted(
+                        set(previous.required_cost_kinds) | set(row.required_cost_kinds))),
+                    cost_records=tuple(sorted(cost_records.values(),
+                                              key=lambda cost: (parse_timestamp(cost.at), cost.id))),
                     missing_refund_allocation=(previous.missing_refund_allocation
                                                or row.missing_refund_allocation),
                     unreconciled_order_snapshot=(previous.unreconciled_order_snapshot
@@ -447,6 +466,10 @@ def _effective_order_costs(order: Order, cutoff: datetime):
                 missing.append(f"{name}_currency_mismatch")
             if same_unit:
                 target[name] = sum(event.amount_minor_units for event in same_unit)
+    for name in order.required_cost_kinds:
+        if (name not in costs and name not in estimates and name not in grouped
+                and name not in missing):
+            missing.append(name)
     return (costs, estimates, tuple(sorted(missing)),
             tuple(cost.id for cost in active),
             tuple({(cost.id, cost.supersedes_cost_id) for cost in active
@@ -481,7 +504,9 @@ def _measures(kind, rows, cutoff):
                 by_unit[row.currency, row.currency_scale_ref].append(row)
         for currency, scale in sorted(by_unit, key=lambda unit: (unit[0] is not None, unit)) or [(None, None)]:
             unit_rows = by_unit[currency, scale]
-            orders = [row for row in unit_rows if isinstance(row, Order)]
+            all_orders = [row for row in unit_rows if isinstance(row, Order)]
+            orders = [row for row in all_orders if not row.cost_only]
+            cost_only_orders = [row for row in all_orders if row.cost_only]
             non_order_costs = [row for row in unit_rows if isinstance(row, NonOrderCost)]
             # A payment allocation is not another order.  Keep the order
             # denominator stable for same-day split captures and across-period
@@ -510,7 +535,7 @@ def _measures(kind, rows, cutoff):
             known = []
             order_cost_source_ids = set()
             order_cost_corrections = set()
-            for order in orders:
+            for order in (*orders, *cost_only_orders):
                 costs, estimated_costs, missing_costs, source_ids, corrections = _effective_order_costs(
                     order, cutoff)
                 order_cost_source_ids.update(source_ids)
@@ -671,10 +696,11 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
                 and row.allocation_id is None
                 and lower <= parse_timestamp(row.at) < upper
             }
-            orders = _unique_rows(group, lower, upper,
-                                  reconciliation_order_ids=(allocation_order_ids
-                                                            | aggregate_order_ids),
-                                  aggregate_context_order_ids=allocation_order_ids)
+            # Cost corrections can occur after the sale.  Retain the full,
+            # deduplicated order snapshot so later periods can emit a
+            # cost-only carrier while revenue/order population remains bound
+            # to the formal order date.
+            orders = _unique_rows(group)
         for results, lower, upper in zip(periods, cutoffs, cutoffs[1:]):
             if kind == "order":
                 # Order identity reconciliation needs a whole query snapshot,
@@ -684,6 +710,19 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
                 # earlier missing-cost observation.
                 rows = [o for o in orders if isinstance(o, Order)
                         and lower <= parse_timestamp(o.at) < upper]
+                for order in orders:
+                    if not isinstance(order, Order) or order.allocation_id is not None:
+                        continue
+                    if lower <= parse_timestamp(order.at) < upper:
+                        continue
+                    for cost in order.cost_records:
+                        if lower <= parse_timestamp(cost.at) < upper:
+                            rows.append(replace(
+                                order, id=f"{order.id}:cost:{cost.id}", at=cost.at,
+                                revenue=0, refund=0, costs={}, estimated_costs={},
+                                missing_costs=(), required_cost_kinds=(),
+                                cost_records=(cost,), cost_only=True,
+                            ))
                 rows.extend(row for row in _unique_rows(group, lower, upper)
                             if isinstance(row, NonOrderCost))
             else:

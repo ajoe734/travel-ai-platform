@@ -1,6 +1,9 @@
 """Regression coverage for non-order costs in the formal improvement source."""
+from dataclasses import replace
 from datetime import date
 from unittest.mock import patch
+
+import pytest
 
 from services.insights.improvement_metrics import NonOrderCost, calculate_observations, calculate_periods
 from services.insights.sources import build_store_sources
@@ -19,11 +22,11 @@ def _source_data(*, costs, include_order=True):
 
 def _cost(*, cost_id, case_id="case-unconverted", status="ACTUAL", amount=50,
           currency="TWD", scale="twd-v1", supersedes=None, order_id=None,
-          occurred_at="2026-02-01T10:00:00Z"):
+          occurred_at="2026-02-01T10:00:00Z", kind="HUMAN"):
     if status == "INCOMPLETE":
         amount, currency, scale = None, None, None
     return {
-        "id": cost_id, "case_id": case_id, "order_id": order_id, "cost_kind": "HUMAN",
+        "id": cost_id, "case_id": case_id, "order_id": order_id, "cost_kind": kind,
         "cost_status": status, "outcome": "UNCONVERTED", "manual_remediation": True,
         "amount_minor_units": amount, "currency": currency, "currency_scale_ref": scale,
         "occurred_at": occurred_at, "supersedes_cost_id": supersedes,
@@ -146,6 +149,107 @@ def test_pure_non_order_estimate_keeps_currency_scale_and_never_creates_order():
     assert profit["USD"]["numerator"]["estimated_cost"] == 3
     assert profit["USD"]["numerator"]["currency_scale_ref"] == "usd-v2"
     assert profit["USD"]["coverage"]["partial"] is True
+
+
+def test_late_converted_cost_moves_to_its_occurrence_period_without_another_order():
+    costs = [
+        _cost(cost_id="human-missing", order_id="order-1", status="INCOMPLETE"),
+        _cost(cost_id="human-final", order_id="order-1", amount=11,
+              supersedes="human-missing", occurred_at="2026-02-02T00:00:00Z"),
+    ]
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=costs)):
+        source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", include_kinds=("order",),
+        )
+
+    first, second = calculate_periods(
+        (source,), tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+        boundaries=(date(2026, 2, 1), date(2026, 2, 2), date(2026, 2, 3)), minimum_sample=1,
+    )
+    first_profit = _profit_for_period(first)
+    assert first_profit["denominator"]["value"] == 1
+    assert first_profit["coverage"]["missing_costs"] == {"human": 1}
+    assert first_profit["coverage"]["partial"] is True
+    second_profit = _profit_for_period(second)
+    assert second_profit["denominator"]["value"] == 0
+    assert second_profit["numerator"]["known_cost"] == 11
+    assert second_profit["coverage"]["order_cost_source_ids"] == ["human-final"]
+    assert second_profit["coverage"]["order_cost_corrections"] == [
+        {"id": "human-final", "supersedes_cost_id": "human-missing"},
+    ]
+    whole_profit = next(row for row in calculate_observations(
+        (source,), tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+        start=date(2026, 2, 1), end=date(2026, 2, 3), minimum_sample=1,
+    ) if row["metric_key"] == "known_cost_contribution"
+           and row["numerator"]["currency"] == "TWD")
+    assert whole_profit["denominator"]["value"] == 1
+    assert whole_profit["numerator"]["known_cost"] == 11
+
+
+def test_required_cost_kind_is_rechecked_at_each_period_cutoff():
+    costs = [
+        _cost(cost_id="model-1", order_id="order-1", amount=3, kind="MODEL"),
+        _cost(cost_id="human-1", order_id="order-1", amount=11,
+              occurred_at="2026-02-02T00:00:00Z"),
+    ]
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=costs)):
+        late_source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", required_cost_kinds=("human",),
+            include_kinds=("order",),
+        )
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=costs[:1])):
+        prior_source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-01T23:59:59Z", version="test-v1", required_cost_kinds=("human",),
+            include_kinds=("order",),
+        )
+    prior_profit = _profit(prior_source)
+    first, _ = calculate_periods(
+        (late_source,), tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+        boundaries=(date(2026, 2, 1), date(2026, 2, 2), date(2026, 2, 3)), minimum_sample=1,
+    )
+    first_profit = _profit_for_period(first)
+    assert prior_profit["coverage"]["missing_costs"] == {"human": 1}
+    assert first_profit["coverage"]["missing_costs"] == {"human": 1}
+    assert first_profit["numerator"]["known_cost"] == 3
+    assert first_profit["coverage"]["partial"] is True
+
+
+def test_order_cost_records_survive_replica_deduplication_in_both_source_orders():
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[_cost(cost_id="paid", order_id="order-1", amount=11)])):
+        source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", include_kinds=("order",),
+        )
+    replica_rows = tuple(replace(row, cost_records=(), costs={}) if not isinstance(row, NonOrderCost)
+                         else row for row in source.rows)
+    for ref in ("aaa", "zzz"):
+        profit = _profit_for_period(calculate_periods(
+            (source, replace(source, ref=ref, rows=replica_rows)), tenant_id="tenant-a",
+            store_id="store-a", case_id="case-observation",
+            boundaries=(date(2026, 2, 1), date(2026, 2, 2)), minimum_sample=1,
+        )[0])
+        assert profit["denominator"]["value"] == 1
+        assert profit["numerator"]["known_cost"] == 11
+        assert profit["coverage"]["order_cost_source_ids"] == ["paid"]
+
+    conflicting_rows = tuple(
+        row if isinstance(row, NonOrderCost) else replace(
+            row, cost_records=tuple(
+                replace(cost, amount_minor_units=12) for cost in row.cost_records))
+        for row in source.rows)
+    with pytest.raises(ValueError, match="conflicting order cost record"):
+        calculate_observations(
+            (source, replace(source, ref="conflict", rows=conflicting_rows)), tenant_id="tenant-a",
+            store_id="store-a", case_id="case-observation", start=date(2026, 2, 1),
+            end=date(2026, 2, 2), minimum_sample=1,
+        )
 
 
 def _profit_for_period(period):

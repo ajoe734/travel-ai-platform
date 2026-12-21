@@ -187,7 +187,7 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
                 id=order_id, at=_iso(at_value), currency=currency, currency_scale_ref=scale_ref,
                 revenue=captured, refund=refunded, costs=costs, verified_order_id=order_id,
                 estimated_costs=estimated_costs, missing_costs=tuple(sorted(missing_costs)),
-                cost_records=cost_records,
+                cost_records=cost_records, required_cost_kinds=tuple(sorted(required_cost_kinds)),
             ))
             continue
 
@@ -215,7 +215,7 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
                 refund=allocated_refunds, costs={}, verified_order_id=order_id,
                 estimated_costs={}, missing_costs=("payment_cost_allocation",),
                 allocation_id=payment["id"], missing_refund_allocation=unallocated_refunds,
-                cost_records=cost_records,
+                cost_records=cost_records, required_cost_kinds=tuple(sorted(required_cost_kinds)),
             ))
     # Costs for unconverted, failed, cancelled, or manually remediated cases
     # legitimately have no order_id.  Keep their formal source identity and

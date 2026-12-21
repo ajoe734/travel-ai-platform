@@ -1,5 +1,5 @@
 """PostgreSQL coverage for formal non-order cost snapshots (synthetic data only)."""
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from uuid import uuid4
 
 from db.repository import billing_repository, case_repository
@@ -20,10 +20,11 @@ def _case(conn, tenant_id, case_id):
     )
 
 
-def _record_cost(conn, *, tenant_id, case_id, cost_id, key, status, amount, occurred_at):
+def _record_cost(conn, *, tenant_id, case_id, cost_id, key, status, amount, occurred_at,
+                 order_id=None, kind="HUMAN", outcome="UNCONVERTED"):
     return billing_repository.record_operational_cost(
-        conn, tenant_id=tenant_id, cost_id=cost_id, case_id=case_id, order_id=None,
-        business_key=key, request_hash="c" * 64, cost_kind="HUMAN", outcome="UNCONVERTED",
+        conn, tenant_id=tenant_id, cost_id=cost_id, case_id=case_id, order_id=order_id,
+        business_key=key, request_hash="c" * 64, cost_kind=kind, outcome=outcome,
         cost_status=status, manual_remediation=True, quantity="1", unit="minute",
         amount_minor_units=amount, currency=None if amount is None else "TWD",
         currency_scale_ref=None if amount is None else "twd-v1", provider_usage_ref=None,
@@ -113,3 +114,66 @@ def test_non_order_costs_are_tenant_scoped_correctable_and_do_not_add_orders(sto
             ctx, timezone="UTC", as_of=as_of, version="db-non-order-v1", include_kinds=("order",),
         )
         assert all(row.case_id != unconverted_case for row in source.rows if isinstance(row, NonOrderCost))
+
+
+def test_converted_cost_correction_uses_its_own_period_without_another_order(stores):
+    """Formal repository and calculator agree on a late converted-cost correction."""
+    session, north, _ = stores
+    day = datetime.now(timezone.utc).date()
+    order_at = datetime.combine(day, time(12), timezone.utc)
+    final_at = datetime.combine(day + timedelta(days=1), time.min, timezone.utc)
+    as_of = datetime.combine(day + timedelta(days=2), time.min, timezone.utc)
+
+    with session.command(session.switch(north["store"])) as ctx:
+        case_id = _uid()
+        _case(ctx.conn, north["store"], case_id)
+        order_id = _create_order_chain(
+            ctx.conn, tenant_id=north["store"], case_id=case_id, currency="TWD",
+            scale="twd-v1", captured=100, refunded=0, created_at=order_at.isoformat(),
+        )
+        incomplete = _record_cost(
+            ctx.conn, tenant_id=north["store"], case_id=case_id, order_id=order_id,
+            cost_id=_uid(), key="converted-human", status="INCOMPLETE", amount=None,
+            occurred_at=(order_at + timedelta(minutes=1)).isoformat(), outcome="SUCCEEDED",
+        )
+        final = _record_cost(
+            ctx.conn, tenant_id=north["store"], case_id=case_id, order_id=order_id,
+            cost_id=_uid(), key="converted-human", status="ACTUAL", amount=11,
+            occurred_at=final_at.isoformat(), outcome="SUCCEEDED",
+        )
+
+        source, = build_store_sources_for_context(
+            ctx, timezone="UTC", as_of=as_of.isoformat(), version="db-converted-cost-v1",
+            required_cost_kinds=("human",), include_kinds=("order",),
+        )
+        baseline, correction = calculate_periods(
+            (source,), tenant_id=north["store"], store_id=north["store"], case_id=case_id,
+            boundaries=(day, day + timedelta(days=1), day + timedelta(days=2)), minimum_sample=1,
+        )
+        baseline_profit = next(row for row in baseline if row["metric_key"] == "known_cost_contribution"
+                               and row["numerator"]["currency"] == "TWD")
+        assert baseline_profit["denominator"] == {"value": 1, "unit": "orders"}
+        assert baseline_profit["coverage"]["missing_costs"] == {"human": 1}
+        assert baseline_profit["coverage"]["partial"] is True
+        correction_profit = next(row for row in correction if row["metric_key"] == "known_cost_contribution"
+                                 and row["numerator"]["currency"] == "TWD")
+        assert correction_profit["denominator"] == {"value": 0, "unit": "orders"}
+        assert correction_profit["numerator"]["known_cost"] == 11
+        assert correction_profit["coverage"]["order_cost_source_ids"] == [final["id"]]
+        assert correction_profit["coverage"]["order_cost_corrections"] == [{
+            "id": final["id"], "supersedes_cost_id": incomplete["id"],
+        }]
+        whole = next(row for row in calculate_observations(
+            (source,), tenant_id=north["store"], store_id=north["store"], case_id=case_id,
+            start=day, end=day + timedelta(days=2), minimum_sample=1,
+        ) if row["metric_key"] == "known_cost_contribution"
+               and row["numerator"]["currency"] == "TWD")
+        assert whole["denominator"] == {"value": 1, "unit": "orders"}
+        assert whole["numerator"]["known_cost"] == 11
+        assert billing_repository.cost_summary_by_outcome(
+            ctx.conn, tenant_id=north["store"], period_start=(day + timedelta(days=1)).isoformat(),
+            period_end=(day + timedelta(days=2)).isoformat(),
+        )["by_outcome"] == [{
+            "outcome": "SUCCEEDED", "cost_status": "ACTUAL", "currency": "TWD",
+            "currency_scale_ref": "twd-v1", "amount_minor_units": 11, "record_count": 1,
+        }]
