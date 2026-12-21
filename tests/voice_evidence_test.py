@@ -79,9 +79,12 @@ def bundle(directory, simulated=False):
                      correlation_id="voice", session_id="voice", case_owner_revision=3,
                      owner_revision=3, ownership="TRANSFERRED"),
                 dict(phone, event_type="HUMAN_RESPONSE", event_id="reply", connected_event_id="connected",
-                     owner_revision=4, actor_kind="EMPLOYEE", actor_id="staff-a", visibility="traveler_visible"),
-                dict(phone, event_type="ai_suppression", event_id="blocked", connected_event_id="connected",
-                     owner_revision=4, ai_reply_blocked=True),
+                     owner_revision=4, reply_owner_epoch=7, checked_at="2026-12-21T12:00:00Z",
+                     actor_kind="EMPLOYEE", actor_id="staff-a", visibility="traveler_visible"),
+                dict(phone, event_type="OwnerLease", event_id="lease", connected_event_id="connected",
+                     owner_revision=4, reply_owner_epoch=7, owner_id="staff-a", state="HUMAN_ACTIVE",
+                     handoff_attempt_ref="handoff-a", accepted_evidence_ref="claim-a",
+                     connected_evidence_ref=refs["provider_receipt"], expires_at="2026-12-21T12:01:00Z"),
             ]
         write(directory / f"{key}.json", data)
     write(directory / "rows.json", rows)
