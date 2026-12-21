@@ -15,12 +15,14 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
+from types import MappingProxyType
 from typing import Any, Literal
 
 from connectors.messaging.text import (
     CAPABILITY_OUTBOUND,
     RETENTIONS,
     SESSION_STATUSES,
+    ChannelOptIn,
     EnvelopeValidationError,
     InboundCapture,
     ReadReceiptEvidence,
@@ -29,6 +31,7 @@ from connectors.messaging.text import (
     ScopeMismatchError,
     TextChannelAdapter,
     VerifiedDeliveryReceiptEnvelope,
+    VerifiedExternalConversationCloseEnvelope,
     VerifiedInboundTextEnvelope,
     _require_nonblank,
     _require_nonneg_int,
@@ -37,6 +40,7 @@ from connectors.messaging.text import (
     _require_timestamp,
     _require_uuid,
     _tenant_ref,
+    check_channel_opt_in,
 )
 from connectors.types import SideEffect
 from services.conversations.handoff import AiOutput
@@ -537,6 +541,9 @@ def prepare_text_ai_reply_event(
     agent_context: dict[str, Any] | None = None,
     identity_link: dict[str, Any] | None = None,
     evidence_links: tuple[dict[str, Any], ...] = (),
+    channel_opt_in: ChannelOptIn | None = None,
+    opt_in_actor_ref: str | None = None,
+    opt_in_purpose: str | None = None,
 ) -> TextReplyResult:
     """經可信 ``OwnerLease``（``AI_ACTIVE``）、既有 ``prepare_reply`` 與帳號能力核對後，追加 ``AI_RESPONSE`` 事件。"""
     adapter.ensure_capability(CAPABILITY_OUTBOUND, SideEffect.WRITE)
@@ -564,6 +571,19 @@ def prepare_text_ai_reply_event(
         )
     if type(evidence_links) is not tuple:
         raise EnvelopeValidationError("evidence_links must be a tuple")
+    if (channel_opt_in is None) != (opt_in_actor_ref is None):
+        raise EnvelopeValidationError(
+            "channel_opt_in and opt_in_actor_ref must be provided together"
+        )
+    if channel_opt_in is not None:
+        assert opt_in_actor_ref is not None
+        check_channel_opt_in(
+            channel_opt_in,
+            adapter=adapter,
+            external_actor_ref=opt_in_actor_ref,
+            purpose=opt_in_purpose or purpose,
+            now=effective_now,
+        )
 
     prior_projection = _validate_thread(thread, adapter)
     session, _ = _resolve_session_and_conversation(prior_projection, adapter, session_id)
@@ -719,12 +739,17 @@ def record_text_human_reply_event(
     retention: str = "RETAINED",
     channel_sequence: int | None = None,
     now: str,
+    channel_opt_in: ChannelOptIn | None = None,
+    opt_in_actor_ref: str | None = None,
+    opt_in_purpose: str = "CUSTOMER_REPLY",
 ) -> TextReplyResult:
     """經可信 ``OwnerLease``（``HUMAN_ACTIVE``）核對後，記錄真人對客回覆或內部備註（``internal`` 不可掛載對客 ``DELIVERY``）。"""
     if type(visibility) is not str or visibility not in ("traveler_visible", "internal"):
         raise EnvelopeValidationError(f"unsupported human reply visibility: {visibility!r}")
     if visibility == "traveler_visible":
         adapter.ensure_capability(CAPABILITY_OUTBOUND, SideEffect.WRITE)
+    elif channel_opt_in is not None or opt_in_actor_ref is not None:
+        raise EnvelopeValidationError("internal notes do not use customer channel opt-in")
     _require_uuid(session_id, "session_id")
     _require_uuid(event_id, "event_id")
     _require_uuid(causation_id, "causation_id")
@@ -738,6 +763,20 @@ def record_text_human_reply_event(
     # As for AI replies, event receipt time cannot authorize a delayed human
     # response or internal note after the current owner lease has expired.
     effective_now = _require_timestamp(now, "now")
+    if visibility == "traveler_visible":
+        if (channel_opt_in is None) != (opt_in_actor_ref is None):
+            raise EnvelopeValidationError(
+                "channel_opt_in and opt_in_actor_ref must be provided together"
+            )
+        if channel_opt_in is not None:
+            assert opt_in_actor_ref is not None
+            check_channel_opt_in(
+                channel_opt_in,
+                adapter=adapter,
+                external_actor_ref=opt_in_actor_ref,
+                purpose=opt_in_purpose,
+                now=effective_now,
+            )
     _require_retention_ref(retention, content_ref_id)
     if case_id is not None:
         _require_uuid(case_id, "case_id")
@@ -1003,4 +1042,264 @@ def apply_text_delivery_receipt(
         next_action=mapped.next_action,
         delivery_confirmed=(mapped.delivery_status == "DELIVERED"),
         work_notification_verified=False,
+    )
+
+
+@dataclass(frozen=True)
+class ExternalCloseResult:
+    """外部客服台關閉對話後的結果：僅關閉該 ``ChannelSession``，絕不關閉未完成 Work 或 Case。"""
+
+    thread: dict[str, Any]
+    closed_session_id: str
+    previous_session_status: str
+    external_status: Literal["CLOSED", "RESOLVED"]
+    open_work_ids: tuple[str, ...]
+    works_closed: tuple[str, ...] = ()
+    case_closed: bool = False
+    work_mutation_authorized: bool = False
+
+
+def apply_external_conversation_close(
+    *,
+    adapter: TextChannelAdapter,
+    thread: dict[str, Any],
+    envelope: VerifiedExternalConversationCloseEnvelope,
+    session_id: str,
+    open_work_ids: tuple[str, ...] = (),
+) -> ExternalCloseResult:
+    """套用已驗簽的外部客服台關單通知，保留所有未完成 ``Work`` 與 ``Case`` 狀態。"""
+    if not isinstance(envelope, VerifiedExternalConversationCloseEnvelope):
+        raise EnvelopeValidationError(
+            "envelope must be VerifiedExternalConversationCloseEnvelope"
+        )
+    adapter._check_envelope_scope(envelope)
+    _require_uuid(session_id, "session_id")
+    if type(open_work_ids) is not tuple or any(
+        type(item) is not str or not item.strip() for item in open_work_ids
+    ):
+        raise EnvelopeValidationError("open_work_ids must be a tuple of non-blank strings")
+
+    prior_projection = _validate_thread(thread, adapter)
+    session, conversation = _resolve_session_and_conversation(
+        prior_projection, adapter, session_id
+    )
+    if (
+        conversation["external_ref"] != envelope.external_conversation_ref
+        or session["provider_session_ref"] != envelope.provider_session_ref
+    ):
+        raise ScopeMismatchError(
+            "external close envelope does not match session conversation or provider_session_ref"
+        )
+
+    sessions = deepcopy(prior_projection["sessions"])
+    for row in sessions:
+        if row["session"]["id"] == session_id:
+            row["status"] = "CLOSED"
+            break
+    candidate = {
+        "schema_version": prior_projection["schema_version"],
+        "tenant_id": adapter.tenant_id,
+        "thread": deepcopy(prior_projection["thread"]),
+        "revision": prior_projection["revision"],
+        "environment": adapter.environment,
+        "cases": deepcopy(prior_projection["cases"]),
+        "conversations": deepcopy(prior_projection["conversations"]),
+        "sessions": sessions,
+        "events": deepcopy(prior_projection["events"]),
+    }
+    validate(
+        candidate,
+        tenant_id=adapter.tenant_id,
+        environment=adapter.environment,
+        previous_thread=thread,
+    )
+    return ExternalCloseResult(
+        thread=deepcopy(candidate),
+        closed_session_id=session_id,
+        previous_session_status=session["status"],
+        external_status=envelope.external_status,
+        open_work_ids=open_work_ids,
+        works_closed=(),
+        case_closed=False,
+        work_mutation_authorized=False,
+    )
+
+
+@dataclass(frozen=True)
+class TextReplyDraft:
+    """未送出回覆草稿：獨立於 ``ConversationEvent``，不可見於旅客且不授權投遞或交易。"""
+
+    draft_id: str
+    tenant_id: str
+    thread_id: str
+    case_id: str | None
+    session_id: str
+    author_kind: Literal["AI_AGENT", "EMPLOYEE"]
+    author_id: str
+    text: str
+    created_at: str
+    base_thread_revision: int
+    base_owner_epoch: int
+    base_owner_revision: int
+    proposal_id: str | None = None
+    proposal_revision: int | None = None
+    artifact_kind: Literal["DRAFT"] = "DRAFT"
+    visibility: Literal["internal"] = "internal"
+    is_sent: Literal[False] = False
+    authorizes_delivery: Literal[False] = False
+    authorizes_execution: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        _require_uuid(self.draft_id, "draft.draft_id")
+        _require_uuid(self.tenant_id, "draft.tenant_id")
+        _require_uuid(self.thread_id, "draft.thread_id")
+        if self.case_id is not None:
+            _require_uuid(self.case_id, "draft.case_id")
+        _require_uuid(self.session_id, "draft.session_id")
+        if type(self.author_kind) is not str or self.author_kind not in ("AI_AGENT", "EMPLOYEE"):
+            raise EnvelopeValidationError(f"unsupported draft author_kind: {self.author_kind!r}")
+        _require_uuid(self.author_id, "draft.author_id")
+        _require_nonblank(self.text, "draft.text")
+        _require_timestamp(self.created_at, "draft.created_at")
+        _require_pos_int(self.base_thread_revision, "draft.base_thread_revision")
+        _require_pos_int(self.base_owner_epoch, "draft.base_owner_epoch")
+        _require_nonneg_int(self.base_owner_revision, "draft.base_owner_revision")
+        if (self.proposal_id is None) != (self.proposal_revision is None):
+            raise EnvelopeValidationError(
+                "draft proposal_id and proposal_revision must be provided together"
+            )
+        if self.proposal_id is not None:
+            _require_uuid(self.proposal_id, "draft.proposal_id")
+            _require_pos_int(self.proposal_revision, "draft.proposal_revision")
+        if self.artifact_kind != "DRAFT":
+            raise EnvelopeValidationError("draft artifact_kind must be 'DRAFT'")
+        if self.visibility != "internal":
+            raise EnvelopeValidationError("draft visibility must remain 'internal'")
+        if self.is_sent is not False:
+            raise EnvelopeValidationError("draft is_sent must remain False")
+        if self.authorizes_delivery is not False:
+            raise EnvelopeValidationError("draft authorizes_delivery must remain False")
+        if self.authorizes_execution is not False:
+            raise EnvelopeValidationError("draft authorizes_execution must remain False")
+
+
+def create_text_reply_draft(
+    *,
+    adapter: TextChannelAdapter,
+    thread: dict[str, Any],
+    session_id: str,
+    draft_id: str,
+    author_kind: Literal["AI_AGENT", "EMPLOYEE"],
+    author_id: str,
+    text: str,
+    created_at: str,
+    base_owner_epoch: int,
+    base_owner_revision: int,
+    case_id: str | None = None,
+    proposal_id: str | None = None,
+    proposal_revision: int | None = None,
+) -> TextReplyDraft:
+    """建立未送出草稿快照，不追加 ``ConversationEvent`` 亦不變更輸入主線。"""
+    _require_uuid(session_id, "session_id")
+    if case_id is not None:
+        _require_uuid(case_id, "case_id")
+    prior_projection = _validate_thread(thread, adapter)
+    session, _ = _resolve_session_and_conversation(prior_projection, adapter, session_id)
+    if "case" in session:
+        expected_case = session["case"]["id"]
+        if case_id != expected_case:
+            raise ScopeMismatchError("draft case_id does not match session case")
+    return TextReplyDraft(
+        draft_id=draft_id,
+        tenant_id=adapter.tenant_id,
+        thread_id=prior_projection["thread"]["id"],
+        case_id=case_id,
+        session_id=session_id,
+        author_kind=author_kind,
+        author_id=author_id,
+        text=text,
+        created_at=created_at,
+        base_thread_revision=prior_projection["revision"],
+        base_owner_epoch=base_owner_epoch,
+        base_owner_revision=base_owner_revision,
+        proposal_id=proposal_id,
+        proposal_revision=proposal_revision,
+    )
+
+
+@dataclass(frozen=True)
+class SeparatedThreadMessages:
+    """將旅客訊息、內部備註、未送草稿、正式已送訊息與投遞狀態嚴格分離之檢視。"""
+
+    traveler_messages: tuple[dict[str, Any], ...]
+    internal_notes: tuple[dict[str, Any], ...]
+    drafts: tuple[TextReplyDraft, ...]
+    sent_messages: tuple[dict[str, Any], ...]
+    delivery_status_by_event_id: Mapping[str, str]
+
+
+def separate_text_thread_artifacts(
+    *,
+    adapter: TextChannelAdapter,
+    thread: dict[str, Any],
+    drafts: tuple[TextReplyDraft, ...] = (),
+) -> SeparatedThreadMessages:
+    """分離主線中的旅客訊息、內部備註、未送草稿與正式已送訊息。"""
+    if type(drafts) is not tuple or any(not isinstance(item, TextReplyDraft) for item in drafts):
+        raise EnvelopeValidationError("drafts must be a tuple of TextReplyDraft")
+    prior_projection = _validate_thread(thread, adapter)
+    thread_id = prior_projection["thread"]["id"]
+    event_ids = {event["event_id"] for event in prior_projection["events"]}
+    seen_draft_ids: set[str] = set()
+    for draft in drafts:
+        if draft.tenant_id != adapter.tenant_id or draft.thread_id != thread_id:
+            raise ScopeMismatchError("draft tenant_id or thread_id does not match thread")
+        if draft.draft_id in event_ids:
+            raise EnvelopeValidationError("draft_id must not collide with a persisted event_id")
+        if draft.draft_id in seen_draft_ids:
+            raise EnvelopeValidationError(f"duplicate draft_id: {draft.draft_id!r}")
+        seen_draft_ids.add(draft.draft_id)
+
+    traveler_messages: list[dict[str, Any]] = []
+    internal_notes: list[dict[str, Any]] = []
+    sent_messages: list[dict[str, Any]] = []
+    internal_note_ids: set[str] = set()
+    deliveries_by_cause: dict[str, list[dict[str, Any]]] = {}
+
+    for event in sorted(prior_projection["events"], key=lambda row: row["sequence"]):
+        kind = event["event_type"]
+        if kind == "INBOUND_MESSAGE":
+            traveler_messages.append(deepcopy(event))
+        elif kind == "HUMAN_RESPONSE" and event["visibility"] == "internal":
+            internal_notes.append(deepcopy(event))
+            internal_note_ids.add(event["event_id"])
+        elif kind in ("AI_RESPONSE", "HUMAN_RESPONSE") and event["visibility"] == "traveler_visible":
+            sent_messages.append(deepcopy(event))
+        elif kind == "DELIVERY":
+            cause_id = event["causation_id"]
+            if cause_id in internal_note_ids:
+                raise EnvelopeValidationError(
+                    "internal note must not carry a traveler DELIVERY event"
+                )
+            deliveries_by_cause.setdefault(cause_id, []).append(event)
+
+    delivery_status: dict[str, str] = {}
+    for msg in sent_messages:
+        msg_id = msg["event_id"]
+        related = deliveries_by_cause.get(msg_id, ())
+        if not related:
+            delivery_status[msg_id] = "NOT_DISPATCHED"
+            continue
+        statuses = [row["delivery"]["status"] for row in related]
+        if "DELIVERED" in statuses:
+            delivery_status[msg_id] = "DELIVERED"
+        else:
+            delivery_status[msg_id] = statuses[-1]
+
+    return SeparatedThreadMessages(
+        traveler_messages=tuple(traveler_messages),
+        internal_notes=tuple(internal_notes),
+        drafts=drafts,
+        sent_messages=tuple(sent_messages),
+        delivery_status_by_event_id=MappingProxyType(delivery_status),
     )
