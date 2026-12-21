@@ -11,6 +11,25 @@
 本 helper 只交付可重跑定位與接回條件；共用 gateway 的 owner 必須另以新候選
 修復、獨審並讓同 SHA CI 綠燈，之後父卡才可從原候選接回並重新跑必要 validate。
 
+## 2026-12-21 解阻複核
+
+上述結論適用於舊 parent candidate
+`21ddacb2ecbdc61dd947be14c4d878a2bf1cf1ed`；它不是目前 parent 的狀態。
+共用 gateway 修復已接入 parent branch 的新候選
+`4d780c02d8f920c8f14c91740d77801b0ee5c61a`（PR #327）。因此 parent 不再因 F1
+等待另一個產品修復，machine truth 正確處於 `integrating`，而非 `blocked`。
+
+| 複核項目 | 證據（2026-12-21） | 結論／下一步 |
+| --- | --- | --- |
+| F1 共用 gateway 修復已接回 | parent task `next` 記錄 stable `execution_ref`／validated alias 的重用查核；PR #327 head 為 `4d780c02...` | 不要以舊 `21ddacb2` 或本 helper 的舊定位重新阻擋 parent。 |
+| 同 SHA 已有實作驗證 | PR #327 push run `50747249124` 的 `validate`、`db-migration-lifecycle`、`db-repository-tests` 均為 success | 這是候選 `4d780c02...` 的 CI 證據，不移植到本 helper 或舊 candidate。 |
+| 尚未完成的 integration gate | PR #327 的 pull-request run `50747256195` 尚 queued；PR 尚 open，`mergeStateStatus=UNSTABLE` | GitHub bus 應收錄這個同 SHA PR workflow 結果，通過後依一般 merge lifecycle 推進；沒有新的 owner-side 程式修復。 |
+| 本 helper PR #350 的 failure | `1ee202c...` 仍從修復前 gateway 基線執行 validate；run `50746673989` 的 failure 是舊 `RECEIPT_MISSING` 回歸 | 該文件 PR 的失敗不能推翻 parent 新候選的綠色 run，也不構成 parent dependency；本文件只保留診斷歷史。 |
+
+本 dispatched worker 不跨 task 改寫 parent machine truth。Parent 的 concrete unblocked
+next step 已在其 task `next` 指向 PR #327 同 SHA PR workflow 及 merge；Supervisor／GitHub
+bus 依該 lifecycle 更新即可。
+
 ## 最小重現與定位
 
 CI 的 Repository validation `validate` job 在 parent candidate 與基線都失敗：
