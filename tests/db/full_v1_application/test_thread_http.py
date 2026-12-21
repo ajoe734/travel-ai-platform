@@ -437,6 +437,25 @@ def test_transfer_uses_bound_live_session(conn, stores, app_database_url):
         assert conn.execute("SELECT status FROM voice_transfer WHERE tenant_id=%s AND session_id=%s",
                             (tenant, sid)).fetchall() == [("RINGING",)]
 
+    bridge = uid()
+    gateway.transfer_result(tenant, binding.provider_ref, result["transfer_id"],
+                            TransferState.BRIDGED_CONNECTED, connected_ref=bridge)
+    with transaction(None):
+        latest = gateway.store.transfer_id(conn, route, result["transfer_id"])
+        # 模擬同一通話交還前的舊紀錄。只有新轉接具備可驗證的完整 outbox 證據。
+        conn.execute("""INSERT INTO voice_transfer
+            (tenant_id,id,session_id,destination_ref,status,provider_result_ref,created_at,updated_at)
+            VALUES (%s,%s,%s,'desk','CONNECTED',%s,'2020-01-01','2020-01-01')""",
+            (tenant, uid(), sid, uid()))
+    for action in ("timeline", "audio", "citations", "receipts"):
+        status, view, _ = call(app, "GET", f"/v1/threads/{thread}/{action}")
+        assert status == 200
+        if action == "timeline":
+            item, = view["sessions"]
+            assert item["connected_evidence_ref"] == ref(x, latest)
+            assert item["provider_result_ref"] == bridge
+            assert not item["connected_confirmed"]
+
 
 def test_audio_access_reloads_consent_and_case(conn, stores, app_database_url):
     from tests.db.full_v1_acceptance.test_transcript_audio_access import _persist_transcript, _recording

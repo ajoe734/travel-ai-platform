@@ -199,10 +199,11 @@ class ThreadRuntime:
             unavailable()
         evidence = dict(self.evidence(conn, context, history)) if self.evidence else {}
         from services.conversations.transfer_evidence import read_transfer_connection_evidence
-        transfers = conn.execute("""SELECT t.id::text FROM voice_transfer t
+        transfers = conn.execute("""SELECT DISTINCT ON (s.id) t.id::text FROM voice_transfer t
             JOIN channel_session s ON (s.tenant_id,s.voice_id)=(t.tenant_id,t.session_id)
-            WHERE s.tenant_id=%s AND s.thread_id=%s AND t.status='CONNECTED'""",
-            (context.tenant_id, history["thread"]["id"]))
+            WHERE s.tenant_id=%s AND s.thread_id=%s AND t.status='CONNECTED'
+            ORDER BY s.id, t.updated_at DESC, t.created_at DESC, t.id DESC""",
+            (context.tenant_id, history["thread"]["id"])).fetchall()
         evidence["connection_evidences"] = [
             read_transfer_connection_evidence(conn, tenant_id=context.tenant_id, transfer_id=row[0])
             for row in transfers]
