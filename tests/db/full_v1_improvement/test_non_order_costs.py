@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from db.repository import billing_repository, case_repository
 from services.insights import build_store_sources_for_context
-from services.insights.improvement_metrics import NonOrderCost, calculate_observations
+from services.insights.improvement_metrics import NonOrderCost, calculate_observations, calculate_periods
 from tests.db.full_v1_improvement.test_improvement_end_to_end import _create_order_chain
 from tests.db.full_v1_source_context.test_context import stores  # noqa: F401
 
@@ -35,6 +35,7 @@ def test_non_order_costs_are_tenant_scoped_correctable_and_do_not_add_orders(sto
     session, north, south = stores
     now = datetime.now(timezone.utc)
     occurred_at = now.isoformat()
+    missing_at = (now - timedelta(days=1)).isoformat()
     as_of = (now + timedelta(minutes=5)).isoformat()
     day = now.date()
 
@@ -51,7 +52,7 @@ def test_non_order_costs_are_tenant_scoped_correctable_and_do_not_add_orders(sto
         # formally supersedes it rather than creating a second cost.
         _record_cost(conn, tenant_id=north["store"], case_id=unconverted_case,
                      cost_id=_uid(), key="human-price", status="INCOMPLETE", amount=None,
-                     occurred_at=occurred_at)
+                     occurred_at=missing_at)
         final = _record_cost(conn, tenant_id=north["store"], case_id=unconverted_case,
                              cost_id=_uid(), key="human-price", status="ACTUAL", amount=7,
                              occurred_at=occurred_at)
@@ -65,7 +66,24 @@ def test_non_order_costs_are_tenant_scoped_correctable_and_do_not_add_orders(sto
         costs = [row for row in source.rows if isinstance(row, NonOrderCost)]
         assert {(row.id, row.amount_minor_units, row.supersedes_cost_id) for row in costs} == {
             (final["id"], 7, final["supersedes_cost_id"]), (manual["id"], 50, None),
+            (final["supersedes_cost_id"], None, None),
         }
+        # The formal reader preserves the immutable predecessor.  Per-period
+        # calculation, rather than a later source snapshot, chooses when the
+        # final amount replaces it.
+        previous, current = calculate_periods(
+            (source,), tenant_id=north["store"], store_id=north["store"], case_id=converted_case,
+            boundaries=(day - timedelta(days=1), day, day + timedelta(days=1)), minimum_sample=1,
+        )
+        previous_profit = next(row for row in previous if row["metric_key"] == "known_cost_contribution")
+        assert previous_profit["denominator"] == {"value": 0, "unit": "orders"}
+        assert previous_profit["coverage"]["complete"] is False
+        assert previous_profit["coverage"]["unpriced_non_order_cost_source_ids"] == [
+            final["supersedes_cost_id"],
+        ]
+        current_profit = next(row for row in current if row["metric_key"] == "known_cost_contribution"
+                              and row["numerator"]["currency"] == "TWD")
+        assert current_profit["numerator"]["known_cost"] == 57
         profit = next(row for row in calculate_observations(
             (source,), tenant_id=north["store"], store_id=north["store"], case_id=converted_case,
             start=day, end=day + timedelta(days=1), minimum_sample=1,

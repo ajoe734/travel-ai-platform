@@ -16,6 +16,25 @@ from services.authorization.temporal import parse_timestamp
 
 
 @dataclass(frozen=True)
+class CostRecord:
+    """One immutable billing cost event attached to a converted order.
+
+    ``Order.costs`` remains the compatible snapshot summary, while these
+    records retain the formal ids and correction chain needed to reconstruct
+    an earlier reporting period from a later source snapshot.
+    """
+
+    id: str
+    at: str
+    cost_kind: str
+    cost_status: Literal["ACTUAL", "ESTIMATED", "INCOMPLETE"]
+    amount_minor_units: int | None
+    currency: str | None
+    currency_scale_ref: str | None
+    supersedes_cost_id: str | None = None
+
+
+@dataclass(frozen=True)
 class Order:
     """同幣最小單位。成本須列出所有適用項，未取得填 None，空表表示未取得。"""
 
@@ -43,6 +62,9 @@ class Order:
     # identified payment allocations.  A non-reconcilable whole-order
     # snapshot must never become a second sale; retain the gap explicitly.
     unreconciled_order_snapshot: bool = field(default=False, kw_only=True)
+    # Formal billing events are deliberately separate from the aggregate cost
+    # map: a later correction must not rewrite a closed earlier period.
+    cost_records: tuple[CostRecord, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -89,7 +111,7 @@ class Source:
     updated_at: str
     timezone: str
     kind: Literal["order", "work", "case"]
-    rows: tuple[Order | Work | Case, ...] = ()
+    rows: tuple[Order | NonOrderCost | Work | Case, ...] = ()
     status: Literal["ok", "partial", "failed", "disconnected"] = "ok"
     promotion: bool = False
     # Store builders record the actual timestamp semantics used for a source.
@@ -150,6 +172,8 @@ def _validate(row):
                    *row.estimated_costs.values()]
         if any(type(v) is not int or v < 0 for v in amounts):
             raise ValueError("expected nonnegative integer minor units")
+        for cost in row.cost_records:
+            _validate_cost_record(cost)
     elif isinstance(row, NonOrderCost):
         _require_text(row.case_id, row.cost_kind, row.cost_status, row.outcome)
         if type(row.manual_remediation) is not bool:
@@ -175,6 +199,21 @@ def _validate(row):
         raise ValueError("invalid case resolution")
 
 
+def _validate_cost_record(cost: CostRecord) -> None:
+    _require_text(cost.id, cost.cost_kind, cost.cost_status)
+    parse_timestamp(cost.at)
+    if cost.cost_status == "INCOMPLETE":
+        if any(value is not None for value in
+               (cost.amount_minor_units, cost.currency, cost.currency_scale_ref)):
+            raise ValueError("incomplete cost must not have an amount or currency")
+    elif (type(cost.amount_minor_units) is not int or cost.amount_minor_units < 0
+          or not isinstance(cost.currency, str) or not cost.currency.strip()
+          or not isinstance(cost.currency_scale_ref, str) or not cost.currency_scale_ref.strip()):
+        raise ValueError("final or estimated cost requires nonnegative money")
+    if cost.supersedes_cost_id is not None:
+        _require_text(cost.supersedes_cost_id)
+
+
 def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
                  aggregate_context_order_ids=()):
     """Deduplicate rows in a measurement interval and needed payment context.
@@ -186,6 +225,18 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
     refund/snapshot gap on a later payment without admitting an aggregate for
     an order that has no in-interval formal allocation.
     """
+    # A final correction is effective only after it is visible before this
+    # interval's exclusive upper bound.  This is deliberately evaluated from
+    # the complete source snapshot, not just in-interval rows.
+    superseded_cost_ids = {
+        row.supersedes_cost_id
+        for source in sources
+        if source.status not in ("failed", "disconnected")
+        for row in source.rows
+        if isinstance(row, NonOrderCost) and row.cost_status == "ACTUAL"
+        and row.supersedes_cost_id is not None
+        and (end is None or parse_timestamp(row.at) < end)
+    }
     unique = {}
     local_ids = {}
     reconciliation_order_ids = frozenset(reconciliation_order_ids)
@@ -214,6 +265,8 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
                     and row.verified_order_id in aggregate_context_order_ids)
             )
             if not in_interval and not reconciliation_context:
+                continue
+            if isinstance(row, NonOrderCost) and row.id in superseded_cost_ids:
                 continue
             _validate(row)
             key = (("cost", row.id) if isinstance(row, NonOrderCost) else (row.id,))
@@ -364,7 +417,43 @@ def _reconcile_order_granularity(rows):
     return reconciled
 
 
-def _measures(kind, rows):
+def _effective_order_costs(order: Order, cutoff: datetime):
+    """Return a period-effective cost view while retaining compatible summaries."""
+    if not order.cost_records or order.allocation_id is not None:
+        return (order.costs, order.estimated_costs, order.missing_costs, (), ())
+    active = [cost for cost in order.cost_records if parse_timestamp(cost.at) < cutoff]
+    superseded = {
+        cost.supersedes_cost_id for cost in active
+        if cost.cost_status == "ACTUAL" and cost.supersedes_cost_id is not None
+    }
+    active = [cost for cost in active if cost.id not in superseded]
+    names = {cost.cost_kind.lower() for cost in order.cost_records}
+    costs = {name: amount for name, amount in order.costs.items() if name not in names}
+    estimates = {name: amount for name, amount in order.estimated_costs.items() if name not in names}
+    missing = [name for name in order.missing_costs
+               if name not in names and not any(name == f"{kind}_currency_mismatch" for kind in names)]
+    grouped = defaultdict(list)
+    for cost in active:
+        grouped[cost.cost_kind.lower()].append(cost)
+    for name, events in grouped.items():
+        if any(event.cost_status == "INCOMPLETE" for event in events):
+            missing.append(name)
+        for status, target in (("ACTUAL", costs), ("ESTIMATED", estimates)):
+            selected = [event for event in events if event.cost_status == status]
+            same_unit = [event for event in selected
+                         if (event.currency, event.currency_scale_ref) ==
+                         (order.currency, order.currency_scale_ref)]
+            if len(same_unit) != len(selected):
+                missing.append(f"{name}_currency_mismatch")
+            if same_unit:
+                target[name] = sum(event.amount_minor_units for event in same_unit)
+    return (costs, estimates, tuple(sorted(missing)),
+            tuple(cost.id for cost in active),
+            tuple({(cost.id, cost.supersedes_cost_id) for cost in active
+                   if cost.supersedes_cost_id is not None}))
+
+
+def _measures(kind, rows, cutoff):
     """各指標自行定義母體，無樣本時保留空值。"""
     if kind == "work":
         eligible = [w for w in rows if w.eligible]
@@ -419,15 +508,21 @@ def _measures(kind, rows):
             missing = Counter()
             estimates = Counter()
             known = []
+            order_cost_source_ids = set()
+            order_cost_corrections = set()
             for order in orders:
-                for name, amount in order.costs.items():
+                costs, estimated_costs, missing_costs, source_ids, corrections = _effective_order_costs(
+                    order, cutoff)
+                order_cost_source_ids.update(source_ids)
+                order_cost_corrections.update(corrections)
+                for name, amount in costs.items():
                     if amount is None:
                         missing[name] += 1
                     else:
                         known.append(amount)
-                missing.update(order.missing_costs)
-                estimates.update(order.estimated_costs)
-                if not order.costs and not order.missing_costs and not order.estimated_costs:
+                missing.update(missing_costs)
+                estimates.update(estimated_costs)
+                if not costs and not missing_costs and not estimated_costs:
                     missing["unspecified"] += 1
             for cost in non_order_costs:
                 if cost.cost_status == "ACTUAL":
@@ -450,10 +545,10 @@ def _measures(kind, rows):
             for key, order in zip(order_keys, orders):
                 order_costs[key].append(order)
             covered = sum(
-                all(bool(order.costs)
-                    and None not in order.costs.values()
-                    and not order.missing_costs
-                    and not order.estimated_costs
+                all((lambda costs, estimates, missing_costs, *_: bool(costs)
+                    and None not in costs.values()
+                    and not missing_costs
+                    and not estimates)(*_effective_order_costs(order, cutoff))
                     for order in slices)
                 for slices in order_costs.values()
             )
@@ -464,6 +559,11 @@ def _measures(kind, rows):
                    {**links, "missing_costs": dict(sorted(missing.items())),
                     "estimated_costs": dict(sorted(estimates.items())),
                     "non_order_cost_source_ids": [cost.id for cost in non_order_costs],
+                    "order_cost_source_ids": sorted(order_cost_source_ids),
+                    "order_cost_corrections": [
+                        {"id": cost_id, "supersedes_cost_id": supersedes_cost_id}
+                        for cost_id, supersedes_cost_id in sorted(order_cost_corrections)
+                    ],
                     "non_order_cost_corrections": [
                         {"id": cost.id, "supersedes_cost_id": cost.supersedes_cost_id}
                         for cost in non_order_costs if cost.supersedes_cost_id is not None
@@ -577,7 +677,15 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
                                   aggregate_context_order_ids=allocation_order_ids)
         for results, lower, upper in zip(periods, cutoffs, cutoffs[1:]):
             if kind == "order":
-                rows = [o for o in orders if lower <= parse_timestamp(o.at) < upper]
+                # Order identity reconciliation needs a whole query snapshot,
+                # but a NonOrderCost correction is effective per reporting
+                # period.  Re-read just those immutable cost events with this
+                # period's cutoff so a later finalization cannot erase an
+                # earlier missing-cost observation.
+                rows = [o for o in orders if isinstance(o, Order)
+                        and lower <= parse_timestamp(o.at) < upper]
+                rows.extend(row for row in _unique_rows(group, lower, upper)
+                            if isinstance(row, NonOrderCost))
             else:
                 rows = _unique_rows(group, lower, upper)
             results.extend(_group_metrics(group, rows, lower, upper, tenant_id, store_id,
@@ -591,7 +699,7 @@ def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, mini
     cutoff = upper.astimezone(timezone.utc)
     stale = [s.ref for s in group if s.status == "ok" and parse_timestamp(s.updated_at) < cutoff]
     version = "v2" if kind == "order" else "v1"
-    for axis, metric, unit, count, covered, numerator, details in _measures(kind, rows):
+    for axis, metric, unit, count, covered, numerator, details in _measures(kind, rows, cutoff):
         evidence = [{"ref": s.ref, "version": s.version, "updated_at": s.updated_at,
                      "status": s.status, "promotion": s.promotion} for s in group]
         population = details.get("total_cases", count)

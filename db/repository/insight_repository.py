@@ -309,13 +309,11 @@ def read_improvement_order_rows(conn: Any, *, tenant_id: str, as_of: str) -> dic
                       c.supersedes_cost_id::text
                FROM operational_cost_record c
                WHERE c.tenant_id = %s AND c.occurred_at <= %s::timestamptz
-                 AND NOT EXISTS (
-                     SELECT 1 FROM operational_cost_record f
-                     WHERE f.tenant_id = c.tenant_id AND f.supersedes_cost_id = c.id
-                       AND f.occurred_at <= %s::timestamptz
-                 )
+               -- Keep the immutable original and its correction.  The
+               -- calculator applies each reporting period's exclusive upper
+               -- bound, so a later correction cannot erase a closed period.
                ORDER BY c.occurred_at, c.id""",
-            (tenant_id, as_of, as_of),
+            (tenant_id, as_of),
         ).fetchall()
     ]
     return {

@@ -14,7 +14,7 @@ from typing import Any
 
 from db.repository import insight_repository as repo
 from services.authorization.temporal import parse_timestamp
-from .improvement_metrics import Case, NonOrderCost, Order, Source, Work, source_zone
+from .improvement_metrics import CostRecord, Case, NonOrderCost, Order, Source, Work, source_zone
 
 _VALID_DATE_BASES = ("order", "payment")
 _VALID_KINDS = ("order", "work", "case")
@@ -64,17 +64,25 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
         settlements_by_order[entry["order_id"]].append(entry)
 
     costs_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    summary_costs_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
     # Reconciliation is the authority for a correction: final ACTUAL cost
     # records name exactly the INCOMPLETE record they replace.  Never infer a
     # replacement merely because cost_kind happens to match.
+    for cost in data["costs"]:
+        # Keep both sides of a correction.  The reporting-period cutoff, not
+        # this later source snapshot, determines when the original disappears.
+        if cost.get("order_id") is not None:
+            costs_by_order[cost["order_id"]].append(cost)
+    # The compatible snapshot summary reflects the latest source cutoff, but
+    # ``costs_by_order`` above remains complete for period reconstruction.
     superseded_cost_ids = {
-        cost["supersedes_cost_id"]
-        for cost in data["costs"]
+        cost["supersedes_cost_id"] for cost in data["costs"]
         if cost.get("supersedes_cost_id") is not None
     }
-    for cost in data["costs"]:
-        if cost.get("order_id") is not None and cost["id"] not in superseded_cost_ids:
-            costs_by_order[cost["order_id"]].append(cost)
+    for order_id, events in costs_by_order.items():
+        summary_costs_by_order[order_id] = [
+            cost for cost in events if cost["id"] not in superseded_cost_ids
+        ]
 
     result: list[Order | NonOrderCost] = []
     for order in data["orders"]:
@@ -128,7 +136,7 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
             costs["commission"] = None
 
         grouped_costs: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for cost in costs_by_order.get(order_id, ()):
+        for cost in summary_costs_by_order.get(order_id, ()):
             grouped_costs[cost["cost_kind"].lower()].append(cost)
         for kind_name, items in sorted(grouped_costs.items()):
             statuses = {item["cost_status"] for item in items}
@@ -162,12 +170,24 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
             if required_name not in costs and required_name not in estimated_costs:
                 missing_costs.append(required_name)
 
+        cost_records = tuple(
+            CostRecord(
+                id=cost["id"], at=_iso(cost["occurred_at"]), cost_kind=cost["cost_kind"],
+                cost_status=cost["cost_status"], amount_minor_units=cost["amount_minor_units"],
+                currency=cost["currency"], currency_scale_ref=cost["currency_scale_ref"],
+                supersedes_cost_id=cost.get("supersedes_cost_id"),
+            )
+            for cost in costs_by_order.get(order_id, ())
+            if cost.get("occurred_at") is not None
+        )
+
         if date_basis == "order" or len(order_payments) == 1:
             at_value = order_payments[0]["created_at"] if date_basis == "payment" else order["created_at"]
             result.append(Order(
                 id=order_id, at=_iso(at_value), currency=currency, currency_scale_ref=scale_ref,
                 revenue=captured, refund=refunded, costs=costs, verified_order_id=order_id,
                 estimated_costs=estimated_costs, missing_costs=tuple(sorted(missing_costs)),
+                cost_records=cost_records,
             ))
             continue
 
@@ -195,6 +215,7 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
                 refund=allocated_refunds, costs={}, verified_order_id=order_id,
                 estimated_costs={}, missing_costs=("payment_cost_allocation",),
                 allocation_id=payment["id"], missing_refund_allocation=unallocated_refunds,
+                cost_records=cost_records,
             ))
     # Costs for unconverted, failed, cancelled, or manually remediated cases
     # legitimately have no order_id.  Keep their formal source identity and

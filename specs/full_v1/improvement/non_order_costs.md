@@ -20,8 +20,13 @@
 - coverage 保存 `non_order_cost_source_ids`、補正的
   `non_order_cost_corrections` 與無幣別缺件來源。成本的 `id`、`case_id`、outcome、人工
   補救旗標及 `supersedes_cost_id` 不被拋棄。
-- `ACTUAL.supersedes_cost_id` 的排除仍由 repository 的截止時間 SQL 決定；截止前只見原
-  INCOMPLETE，截止後才以 final ACTUAL 取代。沒有正式 supersedes 關係的同類耗用不去重。
+- `read_improvement_order_rows` 在 `as_of` 前保留 INCOMPLETE 與其 ACTUAL 補正的不可變
+  歷史；`calculate_periods` 才以每一期的排他上界判定補正是否已生效。故 2/2 00:00 的
+  ACTUAL 不得抹掉 2/1 的缺件，2/2 起才取代原列。沒有正式 supersedes 關係的同類耗用
+  不去重。
+- 成交訂單的 `Order.cost_records` 保留正式成本 `id`、發生時間、狀態、幣別精度與
+  `supersedes_cost_id`；Profit coverage 輸出 `order_cost_source_ids` 與
+  `order_cost_corrections`。payment allocation 不把 order-scoped 成本分攤或重複計入。
 
 這保留 `cost_summary_by_outcome` 的相同更正語意，且不另設平行成本報表或重收業務費。
 人工補救是否排除全自動成功，仍由 `read_improvement_work_rows` 的 HUMAN／
@@ -35,5 +40,12 @@
 | 成交分母、未成交補救與更正 | 同上；`NonOrderCost` 的 source id／supersedes coverage | 一筆成交 TWD 100 加未成交 HUMAN 50 與補正 7：訂單分母維持 1、known cost 57、補正關係可追溯 | 同上第一例 | 未驗真實渠道耗用映射 |
 | 缺價不填零或宣稱完整 | `NonOrderCost(cost_status=INCOMPLETE)` → `_measures`／`_group_metrics` | 無幣別缺價不配置至任一貨幣；已知 TWD contribution 保留缺件、`partial=true` | 同上第二例 | 未驗正式供應商帳單 |
 | 同租戶、截止時間與 `cost_summary_by_outcome` | `tests/db/full_v1_improvement/test_non_order_costs.py` 走正式 schema、repository 與 StoreSession | 同租戶 final 取代原 INCOMPLETE；另一租戶不可讀 | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python -m pytest tests/db/full_v1_improvement/test_non_order_costs.py -q -rs`：1 skipped，因未設 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL` | PostgreSQL 及 hosted CI pending |
+| 退修①：跨期補正不改寫基期 | `read_improvement_order_rows` → `_build_order_rows`／`NonOrderCost` → `calculate_periods` | 舊候選 `13f373d` 的全域 as_of 過濾令 2/1 `complete=true`、`missing_costs={}`；修正版在同一正式 builder→calculator 路徑以 2/1 成交 100、成交成本 11、未成交 INCOMPLETE，及 2/2 00:00 ACTUAL 7 補正，得到 2/1 `partial=true` 並保留缺件，2/2 known cost 7、orders 0 | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python -m pytest tests/full_v1/improvement/test_non_order_costs.py tests/full_v1/improvement/test_improvement_workflow.py -q`：14 passed，exit 0 | 本機未設 PostgreSQL URL；相同情境已擴入 PG test，待 hosted CI |
+| 退修②：成交成本 ID／補正鏈 | `Order.cost_records`、`_effective_order_costs`、Profit coverage | 舊候選只以 kind 合計，`paid-final`／`paid-incomplete` 關係消失；修正版 coverage 留 `order_cost_source_ids=[paid-final]` 與 `order_cost_corrections`，不增加訂單分母 | 同上；混合成交／未成交案例走正式 builder 與計量函式 | 未驗真實渠道耗用映射 |
+| 退修③：純未成交、估算與精度 | `NonOrderCost` → `calculate_observations` | 無訂單的 TWD ACTUAL 7 與 USD `usd-v2` ESTIMATED 3 分幣別／精度輸出，兩者 orders 均為 0，estimate 保持 partial | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python -m pytest tests/full_v1/improvement -q`：412 passed、9 subtests passed，exit 0；兩個同名檔案併跑採 `--import-mode=importlib`：4 passed、1 skipped | DB skip 原因同上；未跑真實外部 |
 
 所有案例只使用合成 UUID、金額與來源資料；未啟動產品 server、未連接支付、渠道或真實供應商。
+本機 DB test 的 skip 是環境限制而非 PostgreSQL 驗收通過；repository-validation 的 non-DB
+workflow 與 DB workflow 原本分開收集，若要在單一 pytest 命令同時收集兩個同名
+`test_non_order_costs.py`，使用 `--import-mode=importlib`，避免 Python basename import
+mismatch，未改動全域 pytest 收集設定。
