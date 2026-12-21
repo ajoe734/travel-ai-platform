@@ -4,6 +4,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from uuid import UUID, uuid4
 
+from jsonschema import ValidationError
+from psycopg import OperationalError
+
 from connectors.errors import CapabilityUnavailableError
 from services.fulfillment.quote_availability import Unavailable
 from db.repository import conversation_repository as repository, full_v1
@@ -63,11 +66,11 @@ def dispatch(runtime, context, method, thread, action, body, key):
         return 200, runtime.workbench(context, thread, action, body, key)
     except (Unavailable, CapabilityUnavailableError):
         unavailable()
-    except (ValueError, VoiceError) as exc:
+    except (ValidationError, ValueError, VoiceError) as exc:
         raise _HttpError(409, "THREAD_CONFLICT", "對話狀態或證據不符，請重新讀取") from exc
     except PermissionError:
         raise
-    except (ConnectionError, TimeoutError) as exc:
+    except (ConnectionError, TimeoutError, OperationalError) as exc:
         raise _HttpError(503, "CHANNEL_UNAVAILABLE", "渠道暫時不可用，請先查核收據") from exc
 
 
@@ -185,7 +188,9 @@ class ThreadRuntime:
             can_view_pii="threads:pii" in caps, can_view_transcript="threads:transcript" in caps,
             can_play_audio=audio, audio_access_purpose="CASE_REVIEW" if audio else None,
             expires_at=context.expires_at)
-        evidence = self.evidence(conn, context, history) if self.evidence else {}
+        if self.environment == "PRODUCTION" and not self.evidence:
+            unavailable()
+        evidence = dict(self.evidence(conn, context, history)) if self.evidence else {}
         from services.conversations.transfer_evidence import read_transfer_connection_evidence
         transfers = conn.execute("""SELECT t.id::text FROM voice_transfer t
             JOIN channel_session s ON (s.tenant_id,s.voice_id)=(t.tenant_id,t.session_id)

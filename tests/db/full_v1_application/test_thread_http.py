@@ -127,6 +127,18 @@ def test_line_voice_http_replay_takeover(conn, stores, app_database_url):
                       source_reader=lambda *_: {"price": 1800}, ai_owner=ai_owner)
     work = f"/v1/workbench/works/{x['work']}/"
     assert call(app, "POST", work + "take-over", body={"case_id": x["case"], "reason": "inbox"})[0] == 200
+    from db.repository import conversation_repository
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        note = dict(inbound(x, line[0], 4), event_type="HUMAN_RESPONSE", channel_sequence=3,
+                    actor=dict(actor_kind="EMPLOYEE", actor_id=actor, on_behalf_of_case_owner_revision=1),
+                    owner_epoch=3, owner_revision=1, visibility="internal", causation_id=timeline["events"][-1]["event_id"])
+        del note["source_event_id"], note["producer"]
+        assert conversation_repository.append_event(conn, thread_id=thread, account_id=line[1],
+                                                    expected_revision=3, event=note) == "CREATED"
+    assert all(e["event_id"] != note["event_id"] for e in request("timeline")[1]["events"])
+    staff = replace(login(x, actor), capabilities=login(x, actor).capabilities | {"threads:internal"})
+    privileged = Application(sessions=StaticSessionResolver({"merchant": staff}), workbench=None, threads=runtime)
+    assert call(privileged, "GET", path + "timeline")[1]["events"][-1]["event_id"] == note["event_id"]
     assert request("release", {"expected_epoch": 2}, headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 409
     assert request("release", {"expected_epoch": 3}, headers={"HTTP_IDEMPOTENCY_KEY": uid()}) == (
         200, {"state": "AI_RESUME_PENDING", "owner_epoch": 4})

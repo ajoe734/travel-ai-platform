@@ -15,7 +15,6 @@ def test_thread_requires_current_session_and_configured_runtime(token, status):
 def test_authority_denial_and_transport_outage_are_distinct():
     from services.application.threads import ThreadRuntime
     from services.application.http import Application
-    from tests.full_v1.application.test_http_entrypoint import app
 
     for failure, expected in [(PermissionError(), 403), (TimeoutError(), 503)]:
         def connect():
@@ -38,6 +37,11 @@ def test_production_requires_managed_login_and_provider():
     config = dict(sessions=sessions, repository=PostgresWorkbenchRepository(lambda: None, actor_id=THREAD),
                   connector=SimpleNamespace(account=SimpleNamespace(environment="PRODUCTION")), threads=runtime)
     assert call(create_application(**config), "GET", PATH + "timeline")[0] == 401
+    user = app()._sessions.resolve("Bearer merchant")
+    sessions.resolve = lambda token: user
+    assert call(create_application(**config), "GET", "/v1/context")[0] == 403
+    sessions.resolve = lambda token: replace(user, actor=dict(user.actor, actor_id=THREAD))
+    assert call(create_application(**config), "GET", "/v1/context")[0] == 200
     for invalid in [dict(sessions=StaticSessionResolver({})), dict(threads=replace(runtime, environment="MOCK")),
                     dict(threads=replace(runtime, provider_allowed=None)), dict(connector=None),
                     dict(connector=SimpleNamespace(account=SimpleNamespace(environment="sandbox")))]:
