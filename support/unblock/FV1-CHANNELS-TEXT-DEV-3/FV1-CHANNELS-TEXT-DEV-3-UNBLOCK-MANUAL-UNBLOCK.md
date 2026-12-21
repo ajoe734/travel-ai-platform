@@ -21,6 +21,17 @@ git archive 8ec4b9b241356e283968a407439189cfbf80faff connectors/idempotency.py c
 (cd "$d" && /tmp/fvenv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/voice/gateway_contract tests/full_v1/conversations/test_text*.py tests/full_v1/connectors/test_controlled_provider_adapter.py)
 ```
 
+## #346 合入後的基線比對
+
+2026-12-21 06:50:42 UTC，[#346](https://github.com/ajoe734/travel-ai-platform/pull/346) 的六項檢查成功後合入 dev `e6bb498621d2ebe87a4a95e8faa2c897306bafa0`。[合入後的 CI](https://github.com/ajoe734/travel-ai-platform/actions/runs/50746224316) 在本次比對時仍排隊。Antigravity 已審的 [#348](https://github.com/ajoe734/travel-ai-platform/pull/348) 舊版 `50c8c316ca2f53ac83944b5e5f150e2729257a91` 的 [push](https://github.com/ajoe734/travel-ai-platform/actions/runs/50744775399) 與 [PR](https://github.com/ajoe734/travel-ai-platform/actions/runs/50744782581) 各有 24 failed、3511 passed。兩個 PR 取回的合併參照都仍以 `13ddc09` 為第一父提交。
+
+以同一組測試比較下列 Git 物件。將上方第一個 git archive 的版本換成表內物件，在各自的新暫存目錄執行上方第二條 pytest 命令。每輪均有 6 warnings。
+
+| PR | 舊合併參照，exit 1 | 含 e6bb498 的版本，exit 0 |
+|---|---|---|
+| #315 | `cf272771b9ebbb73e5df40dff90acab84868a845`，24 failed、95 passed | `git merge-tree --write-tree e6bb498 ddfec9c` 產生 `dbdc8968c13f98cf9814345e6890adbef9f1f0ae`，120 passed |
+| #348 | `9a9eddda67cdf372b95345194a77ddb1480f41b0`，24 failed、90 passed | 本卡經 start 後合併 origin/dev 的 `a8c313aa0f24c052c9233e30dccd20dc9943d3b5`，115 passed |
+
 ## PARENT_NEXT
 
-Supervisor 請先確認 #346 或等效修正已合入 dev 且 CI 成功。此前保持父卡 blocked。之後由 Codex2 保留 #315 已審 head，透過既有流程取得包含新基線的 PR 檢查，核對實測版本及必要 jobs。重跑舊 push 仍只會測原樹。若必須更新分支，先依流程解除候選鎖定，再由原 owner 合併 origin/dev、普通推送並對新 SHA 重新獨審及 CI。不得以暫存組合測試代替父卡 CI。
+Supervisor 請核對 dev run 50746224316，成功後讓 Codex2 接續 #315。先核對最新 PR 檢查是否包含 e6bb498，舊 push 重跑仍缺修正。若仍是舊基線，由 Codex2 經 start 解除舊交審，在父卡工作樹合併 origin/dev、驗證、普通推送並交 Codex 對新 SHA 獨審及跑 CI。目前保留父卡 blocked。本卡只更新 #348，合成比對不能代替父卡 CI。
