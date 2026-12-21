@@ -601,6 +601,17 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      否則會誤傷既有「claim 延遲提交」正例）。完整修正細節見
      [時間線消費契約](../../specs/full_v1/application/timeline.md)「Codex 十輪獨審 PR #412
      `f88c52c` 退修」節。
+- **v2.11 修訂**（Codex 十一輪獨審 `b0d4d9b` 退修）：
+  1. **P0**：十輪的 `ownerConflict` 只在「兩次重整之間觀察到 owner 真的改變」時觸發，catch 不到
+     「查核一開始 owner 就已經是別人、兩次重整之間從未變動過」（B→B，不是 A→B→B）。`release`
+     側修正為 `thread-workbench.mjs` 記住送出前的 `owner`（`priorOwnerId`），`continuationApplied()`
+     額外核對查核期間觀察到的 `owner` 是否等於它——依 `services/conversations/ownership.py:96-97`
+     的 `RETURN` 轉移語意（只接受「交還者就是目前的 owner」且不改寫 `owner` 欄位），這是不需要
+     `actor_id` 就能成立的不變量。`claim` 側沒有等同的錨點（方向翻轉時 `owner` 本來就該換人），
+     仍是待 `services/application/http.py:287` 補 `actor_id` 才能解決的已知缺口，本輪新增對應的
+     已知缺口回歸案例（不宣稱已修正）。完整修正細節見
+     [時間線消費契約](../../specs/full_v1/application/timeline.md)「Codex 十一輪獨審 PR #412
+     `b0d4d9b` 退修」節。
 
 ### human_workflow 與 AI 恢復邊界
 
@@ -700,11 +711,12 @@ thread 動作、同一份內容（`action`＋`body` 完全相同）時沿用上�
 | P0：`returnToAiConfirmed()` 同時須核對目前的 `active_case` 是否仍是這次續辦記住的那一個，與既有的 `active_work` 核對並列、缺一不可；換 Case 或解除 Case 關聯成 `UNKNOWN` 都不得被誤判成這次 `w1` 的 `return-to-ai` 真的生效 | 同檔「P0 human_workflow：release 的 work.return-to-ai 逾時後…目前的 active_case 已經換成別的 Case…（當前關聯核對：return-to-ai 換 Case）」「…目前的 active_case 已經解除關聯變成 UNKNOWN…（當前關聯核對：return-to-ai 解除 Case 關聯）」兩項（Codex 八輪獨審重現案例） | 通過 | `/v1/context` 的 `actor_id` 缺口 |
 | P0：`confirmWeak()` 的弱證據確認須同時核對 `owner.id` 連續兩次一致，相同 Case/Work 下別人先一步取得或釋放租約造成一模一樣的轉移形狀，不得被誤判成我們自己這次 `claim`／`release` 確定生效 | 同檔「release／claim 送出後回應遺失，相同 Case/Work 下別人先接手，兩次重整觀察到的 owner 不同…」兩項（Codex 九輪獨審重現案例） | 通過 | `/v1/context` 的 `actor_id` 缺口 |
 | P0：owner 同一個方向下真的換過人之後，新 owner 自己再怎麼連續穩定都不再視為我們這次操作的確認（`ownerConflict` 永久標記），方向翻轉時 owner 換人不算衝突，不得誤傷既有「claim 延遲提交」正例 | 同檔「release／claim 送出後回應遺失，owner 先改變（A→B）、之後維持穩定在 B…」兩項（Codex 十輪獨審重現案例）；`thread_timeline.test.mjs`「claim 延遲提交…」正例重跑確認未被誤傷 | 通過 | `/v1/context` 的 `actor_id` 缺口 |
+| P0（release 側通過，claim 側已知缺口）：查核一開始 owner 就已經是別人、兩次重整之間從未變動過（B→B）時，`release` 側依 `ownership.py:96-97` 的 `RETURN` 不變量核對送出前 `owner`（`priorOwnerId`）不得續辦 `work.return-to-ai`；`claim` 側無等同錨點，記錄為已知缺口，不宣稱已修正 | 同檔「release 送出後回應遺失，owner 從查核一開始就已經是別人且兩次重整之間從未變動過…」（已修正，通過）；「claim 送出後回應遺失，owner 從查核一開始就已經是別人且從未變動過…」（已知缺口，待 `/v1/context` 補 `actor_id` 後修正）兩項（Codex 十一輪獨審重現案例） | release 側通過；claim 側已知缺口 | `/v1/context` 的 `actor_id` 缺口（claim 側尚待補齊） |
 
 `node --test tests/full_v1_interaction/thread_timeline.test.mjs` 得 29 項通過，退出碼 0（Node
-24.22.3）。`node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs` 得 37 項通過
-（本輪（Codex 十輪退修）新增 2 項，九輪退修新增 2 項）。`node --test tests/full_v1_interaction/*.test.mjs`
-合計 114 項通過，退出碼 0，含既有 J-01～16 與其餘群組 48 項回歸，數量不變。
+24.22.3）。`node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs` 得 39 項通過
+（本輪（Codex 十一輪退修）新增 2 項，十輪退修新增 2 項）。`node --test tests/full_v1_interaction/*.test.mjs`
+合計 116 項通過，退出碼 0，含既有 J-01～16 與其餘群組 48 項回歸，數量不變。
 `python3 -B -m pytest -p no:cacheprovider -q tests/full_v1_interaction tests/full_v1/workbench/test_timeline_projection.py --ignore=tests/full_v1_interaction/test_client.py`
 得 876 項通過，退出碼 0（Python 3.12.3；`test_client.py` 缺 `psycopg` 單獨收集會 exit 2，非本輪
 回歸，已排除）。`node tests/prototype-regression.cjs`（18 項）、`node tests/workbench_frontend_test.cjs`

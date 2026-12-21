@@ -324,6 +324,60 @@ conversation state（依 UCV-10 單一 writer 限制）。暫無正式視覺稿�
 >    上一輪、未再重複列出；不在本卡 `write_scopes` 內，用戶端已是目前資料能給的全部忠實呈現，
 >    無法再透過用戶端修改消除。
 
+> 修訂（Codex 十一輪獨審 PR #412 `b0d4d9b` 退修）：
+> 1. **P0 human_workflow（`confirmWeak()`／`continuationApplied()` 都只比對「兩次觀察彼此是否
+>    一致」，catch 不到「查核一開始 owner 就已經是別人、兩次重整之間從未變動過」這種 B→B——不是
+>    十輪處理的 A→B→B）**：十輪的 `ownerConflict` 只在「兩次重整之間觀察到 owner 真的改變」時
+>    觸發；若另一位員工的競爭轉移剛好搶在我們自己第一次重整之前就已落地（伺服器端單一次寫入，
+>    不是測試額外插入的變動），兩次重整會從一開始就彼此一致，`confirmWeak()` 仍判定弱
+>    `RESOLVED`，`thread-workbench.mjs` 的 `continuationApplied()` 也完全沒有核對 `owner`，對
+>    這個其實不是我們造成的轉移自動續辦 `work.take-over`／`return-to-ai`。最小重現：把
+>    `tests/full_v1_interaction/thread_workbench_dom.test.mjs` 既有「owner 不同」案例改成讓
+>    route handler 自己的單一次寫入就直接寫入別人的 `owner`（而非測試碼另外插入變動），
+>    `release`／`claim` 兩側在十輪修正版上皆實測 `returnToAiCalls`／`takeOverCalls` 為 `1`
+>    （誤續辦），與 Codex 回報的現象一致，確認重現後再套用修正。
+>    **release 側（可用戶端修正）**：讀 `services/conversations/ownership.py:96-97` 的 `RETURN`
+>    轉移——`elif kind == "RETURN" and state == "HUMAN_ACTIVE" and event.actor ==
+>    current["owner"]: result.update(state="AI_RESUME_PENDING")`——伺服器只接受「交還者就是目前
+>    的 owner」這一種 `RETURN`，且 `result` 完全不改寫 `owner` 欄位；因此任何一次真正由我們自己
+>    這次 `release` 造成的 `AI_RESUME_PENDING`，`owner` 必然原封不動等於我們送出 `release`
+>    之前讀到的那個 `owner`。修正為 `thread-workbench.mjs` 在建立 `pendingWorkContinuation` 時
+>    一併記住送出前的 `header.ownership.owner?.id`（`priorOwnerId`），`continuationApplied()`
+>    對 `release` 動作額外要求查核期間觀察到的 `owner.id` 等於 `priorOwnerId`，不吻合一律放棄
+>    續辦（不論兩次觀察彼此是否一致）。這是依伺服器既有轉移語意推導出的不變量，不需要
+>    `actor_id` 或任何新端點。重跑新增的最小重現，`returnToAiCalls` 歸零；重跑既有全部正例
+>    （含「release 送出後已生效但回應遺失…查核確定生效後續辦」「owner 先改變 A→B、之後穩定在
+>    B」兩項）確認未被誤傷——兩者的 `owner` 在查核全程都等於 `priorOwnerId` 或在衝突發生時已被
+>    `ownerConflict` 永久攔阻，不受新檢查影響。
+>    **claim 側（不在本卡 write_scopes 內，交 Supervisor 協調 `services/`）**：`claim` 沒有
+>    `release` 側可比對的錨點——`claim` 本來就該換人（方向翻轉，見 `sameDirection`），
+>    `services/conversations/ownership.py` 的 `CLAIM` 轉移本來就把 `owner` 改寫成
+>    `event.actor`，送出前的 `owner`（AI 或原本人）跟成功後的 `owner`（本次操作者）本來就不同，
+>    無法用「送出前後是否一致」排除「別人剛好也取得同一個轉移形狀」。用戶端也沒有自己的
+>    `actor_id` 可比對新 `owner` 是否真的是自己——`services/application/http.py:287` 的
+>    `GET /v1/context` 只回傳 `tenant_id`／`subject_kind`／`capabilities`，但
+>    `services/application/threads.py:144`（`actor = dict(tenant_id=context.tenant_id,
+>    id=context.actor["actor_id"])`）證實伺服器端處理 `claim`／`release` 時其實已經握有呼叫者
+>    自己的 `actor_id`，只是沒有透過 `/v1/context` 回傳給用戶端；`services/application/
+>    threads.py:146-148` 建構的 `LeaseEvent` 也已經有 `key`（`event_id`）與 `actor` 欄位，但
+>    沒有對應的讀取動作可以讓用戶端事後按原 `key`／`actor`／`tenant_id`／`Thread` 查核「這個
+>    `LeaseEvent` 到底是不是我們自己那次送出的」。這與既有
+>    `tests/full_v1_interaction/thread_timeline.test.mjs`「claim 他人搶接」案例文件化的缺口是
+>    同一道理（該案例的殘留風險本輪之前只影響 `Interaction` 自己的顯示狀態；本輪新增的
+>    `thread_workbench_dom.test.mjs` 案例額外證明它也會讓 `continuationApplied()` 對外送出一次
+>    真正的 `work.take-over`，是更嚴重的後果，但成因與既有已知缺口相同，不是本卡
+>    `write_scopes`（`clients/full_v1/`、測試與兩份文件）內可修正的範圍）。本輪新增對應的
+>    已知缺口回歸案例（明確標註「已知缺口，待 /v1/context 補 actor_id 後修正」，記錄目前實際
+>    行為，不宣稱已修正），與 release 側的修正案例並列於同一個檔案。
+>    **請 Supervisor 擇一決定**：(a) 擴大本卡或另立新卡的 `write_scopes` 涵蓋
+>    `services/application/http.py`（`/v1/context` 補 `actor_id`）並指定單一寫入者，讓 claim
+>    側也能補上等同 release 側的不變量核對；或 (b) 將這項殘留風險正式記為 `VOICE-E2E-TRAVEL-01`
+>    的已知缺口，本卡 `human_workflow` 驗收在 claim 側維持「已知缺口」而非「通過」。
+> 2. **已知缺口（連續第九輪未解，`timeline_projection`／`access_controls`／`human_workflow` 交接
+>    受管內容與逐次轉接結果，再次請求 Supervisor 協調擴大 scope 或另立任務）**：說明與行號同
+>    上一輪、未再重複列出；不在本卡 `write_scopes` 內，用戶端已是目前資料能給的全部忠實呈現，
+>    無法再透過用戶端修改消除。
+
 ## 用戶端讀取面
 
 `clients/full_v1/interaction.mjs` 的 `Interaction` 以 `route = { group: 'thread', id: threadId }`
@@ -588,6 +642,7 @@ return-to-ai 串接）。`getElementById()` 只承認目前這次 `innerHTML` �
 | 1 | P0 access_controls：轉接收據按已驗證登入、tenant、Thread 隔離，登出換租戶／同帳號換 Thread 不殘留上一格的收據，身分終止時整個清空，合法原頁仍正確顯示 | `thread-workbench.mjs` `transferReceiptKey()`、`render()` 的身分終止清空、`handle()` 的 `transfer` 分支 | `thread_workbench_dom.test.mjs`「P0 access_controls：轉接收據按已驗證登入、tenant、Thread 隔離…」「同帳號換到不同 Thread，不沿用前一個 Thread 的轉接收據…」兩項（Codex 四輪獨審重現案例） |
 | 1 | P0 access_controls：`pendingWorkContinuation`（release/claim 逾時後待續辦 work 的記憶）同樣綁定已驗證登入的 `tenant_id`／`subject_kind`，切店開到另一個租戶同 id 的 Thread 不得被誤判成查核確定生效，不得對它送出 `work.take-over`／`return-to-ai` | `thread-workbench.mjs` `sameIdentity()`、`continuationApplied()`、`continueWork()`、`maybeContinueWork()` | `thread_workbench_dom.test.mjs`「P0 access_controls：release 逾時卡住的 work 續辦記憶綁定已驗證登入的 tenant…」（Codex 五輪獨審重現案例） |
 | 1 | P0 human_workflow：`pendingWorkContinuation` 除了已驗證登入，還須核對目前的 `active_case`／`active_work` 是否仍是續辦記住的那一個；同一租戶內另一個無關操作恰好造成一模一樣的 `ownership` 轉移形狀但換了別的 Work，不得被誤判成查核確定生效，不得對換掉的 Work 送出 `work.take-over`／`return-to-ai` | `thread-workbench.mjs` `continuationCurrent()`、`continuationApplied()` | `thread_workbench_dom.test.mjs`「P0 human_workflow：release 完全未套用，同店另一操作恰好造成一模一樣的 ownership 轉移但換了別的 active_work…」（Codex 六輪獨審重現案例） |
+| 1 | P0 human_workflow（release 側通過，claim 側已知缺口）：`continuationApplied()` 對 `release` 新增送出前 `owner`（`priorOwnerId`）不變量核對（依 `services/conversations/ownership.py:96-97` 的 `RETURN` 語意，真正由我們這次 release 造成的轉移，owner 必然原封不動）——查核一開始 owner 就已經是別人、兩次重整之間從未變動過（B→B）時不得續辦 `work.return-to-ai`；`claim` 無等同錨點，待 `/v1/context` 補 `actor_id` 後修正 | `thread-workbench.mjs` `continuationApplied()` 的 `priorOwnerId` 核對、`handle()` 的 `release` 分支捕捉送出前 owner | `thread_workbench_dom.test.mjs`「release 送出後回應遺失，owner 從查核一開始就已經是別人且兩次重整之間從未變動過…」（通過，Codex 十一輪獨審重現案例）；「human_workflow（已知缺口…）：claim 送出後回應遺失，owner 從查核一開始就已經是別人且從未變動過…」（已知缺口，同一輪） |
 | 1 | P0 human_workflow：`work.return-to-ai` 送出本身逾時、只能靠重讀原 Thread 間接確認時，同樣不能只看 `ownership` 轉移形狀（`AI_ACTIVE`＋`fromEpoch+2`）——還須核對目前的 `active_work` 是否仍是這次續辦的那個 Work，換了別的 Work 不得被誤判成這次 `w1` 的 `return-to-ai` 真的生效，不得悄悄 `forget()` 釋放 `w1` 的查核 | `thread-workbench.mjs` `returnToAiConfirmed()` 加入 `header.active_work?.id === continuation.workId` 核對 | `thread_workbench_dom.test.mjs`「P0 human_workflow：release 的 work.return-to-ai 逾時後，重讀原 Thread 發現 ownership 轉移形狀吻合，但目前的 active_work 已經換成別的 Work…（當前關聯核對：return-to-ai）」（Codex 七輪獨審重現案例） |
 | 1 | P0 human_workflow：Codex 七輪退修只補了 `active_work` 核對，`returnToAiConfirmed()` 仍未像 `continuationCurrent()` 一樣同時核對 `active_case`——同店另一操作把 `active_case` 換成別的 Case，或解除關聯變成 `UNKNOWN`／`null`（`active_work` 維持不變），仍會被誤判成這次 `w1` 的 `return-to-ai` 真的生效，悄悄 `forget()` 釋放查核 | `thread-workbench.mjs` `returnToAiConfirmed()` 加入 `header.active_case?.id === continuation.caseId` 核對，與既有 `active_work` 核對並列（缺一不可） | `thread_workbench_dom.test.mjs`「P0 human_workflow：release 的 work.return-to-ai 逾時後…目前的 active_case 已經換成別的 Case…（當前關聯核對：return-to-ai 換 Case）」「…目前的 active_case 已經解除關聯變成 UNKNOWN…（當前關聯核對：return-to-ai 解除 Case 關聯）」兩項（Codex 八輪獨審重現案例）；既有「release 的 work.return-to-ai 透過重讀原 Thread 間接確認成功後…」正例（active_case 不變）仍通過，確認未誤擋正常路徑 |
 | 2 | human_workflow：claim／reply／transfer／release 各自送往固定路徑與欄位，AI 恢復沿用既有 `work.return-to-ai`；畫面上的按鈕真的接到這些操作；transfer 下拉選單只列可轉接的語音 session，送出收據先行呈現 | `forms.mjs` `groups.thread`＋`validate`、`application.mjs` `command()` 的 `thread` 分支；**可操作畫面**：`thread-workbench.mjs` `handle()` 的 claim／release／reply／transfer 分支、`transferable()`、`renderTransferReceipt()` | 同檔第 4～6、9 項；`thread_workbench_dom.test.mjs`「claim／reply／transfer／release 按鈕是真的接到…」「轉接下拉選單只列出 raw_status=ACTIVE 的語音 session…」 |
@@ -601,16 +656,18 @@ return-to-ai 串接）。`getElementById()` 只承認目前這次 `innerHTML` �
 - `node --test tests/full_v1_interaction/thread_timeline.test.mjs`：Node 24.22.3，29 passed、0 failed；
   其中「claim 延遲提交…」一項是本輪（十輪）修正 `confirmWeak()` 的 `sameDirection` 範圍限定時，
   直接重跑既有這項正例確認未被新的 `ownerConflict` 誤傷（見本節十輪修訂 1 的誤傷與補救過程）。
-- `node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs`：37 passed、0 failed（本輪
-  （Codex 十輪退修）新增 2 項：`confirmWeak()` 的 `ownerConflict`（owner 在同一個方向下真的換過
-  人之後，新 owner 自己再怎麼穩定都不再視為確認），release／claim 兩側對稱案例——先在九輪
-  （修正前）的 `confirmWeak()` 上跑這兩項新測試，實測與 Codex 回報一致失敗在
-  `assert.equal(returnToAiCalls, 0, ...)`／`assert.equal(takeOverCalls, 0, ...)`（實際皆為 `1`，
-  即誤判歸位並續辦；見本節「驗證：測到正式行為」操作過程），再套用 `interaction.mjs` 的修正後
-  對同一份測試重跑，37 passed、0 failed）。
-- `node --test tests/full_v1_interaction/*.test.mjs`：114 passed、0 failed（含既有 48 項
-  J-01～16／其餘群組回歸，數量不變；本輪淨增 2 項，累計自六輪淨增 10 項；此前驗證紀錄停留在
-  八輪的 110/33 計數，九輪修訂未同步更新本節計數，本輪一併補正為實測的 112→114）。
+- `node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs`：39 passed、0 failed（本輪
+  （Codex 十一輪退修）新增 2 項：`continuationApplied()` 對 `release` 新增 `priorOwnerId` 不變量
+  核對（owner 從查核一開始就已經是別人、兩次重整之間從未變動過，B→B），release 側修正、claim
+  側已知缺口——先在十輪（修正前）的 `thread-workbench.mjs` 上跑這兩項新測試，實測與 Codex 回報
+  一致：`assert.equal(returnToAiCalls, 0, ...)` 實際為 `1`（release 側，即誤判歸位並續辦），
+  `assert.equal(takeOverCalls, 1)` 則在十輪（修正前）同樣為 `1`（見本節「驗證：測到正式行為」
+  操作過程，等同於 Codex 提供的 sed 重現），再套用 `thread-workbench.mjs` 的修正後對同一份測試
+  重跑：release 側轉為 `returnToAiCalls === 0` 通過；claim 側測試本身即以「已知缺口」命名與
+  斷言記錄目前行為（`takeOverCalls === 1`），不宣稱已修正，與既有「claim 他人搶接」
+  （`thread_timeline.test.mjs`）同一慣例。上一輪（十輪）新增的 2 項不變，39 passed、0 failed）。
+- `node --test tests/full_v1_interaction/*.test.mjs`：116 passed、0 failed（含既有 48 項
+  J-01～16／其餘群組回歸，數量不變；本輪淨增 2 項，累計自六輪淨增 12 項）。
 - `python3 -B -m pytest -p no:cacheprovider -q tests/full_v1_interaction tests/full_v1/workbench/test_timeline_projection.py --ignore=tests/full_v1_interaction/test_client.py`：
   Python 3.12.3，876 passed、0 failed（同前幾輪，`test_client.py` 缺 `psycopg` 單獨收集會 exit 2，
   非本輪回歸，已排除）。

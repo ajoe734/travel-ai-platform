@@ -437,9 +437,27 @@ export function mount(doc, fetchSession, domains) {
     return header?.active_case?.id === continuation.caseId && header?.active_work?.id === continuation.workId;
   }
 
+  // Codex 十一輪獨審重現：owner 若從查核一開始就已經是「別人」且從未在兩次重整之間變動過
+  // （例如 release 逾時查核期間，另一位員工的租約轉移剛好在我們自己第一次重整之前就已落地，
+  // 之後維持穩定），interaction.mjs 的 confirmWeak() 會把這兩次穩定觀察判定為弱 RESOLVED
+  // （owner 一致性檢查比對的是「兩次觀察彼此是否一致」，不是「跟我們自己送出前的 owner 是否
+  // 一致」——見 confirmWeak() 註解的既知殘留風險），讓這裡的 continuationApplied() 在完全沒有
+  // 核對 owner 的情況下對一個其實不是我們這次 release 造成的轉移自動續辦 work.return-to-ai。
+  // release 不像 claim 需要換人（方向翻轉本來就該換 owner，見 interaction.mjs 的 sameDirection），
+  // services/conversations/ownership.py:96-97 的 RETURN 轉移本身要求 `event.actor ==
+  // current["owner"]` 且 result 不改寫 owner 欄位——任何一次真正由我們自己這次 release 造成的
+  // AI_RESUME_PENDING，owner 必然原封不動等於我們送出 release 之前讀到的那個 owner（因為伺服器
+  // 只接受「交還者就是目前的 owner」這一種 RETURN）；owner 若跟送出前不同，不論兩次觀察是否
+  // 彼此一致，都確定不是我們這次 release 造成的轉移，寧可放棄續辦（continuation 留在人工查核，
+  // 人工填寫的交還摘要與未完事項不遺失）。claim 沒有這個可比對的錨點——claim 成功後 owner 本來
+  // 就會換成送出者本人，但用戶端不知道自己的 actor_id（/v1/context 未提供，見
+  // services/application/http.py:287 與 specs/full_v1/application/timeline.md 已知缺口），
+  // 無法比對新 owner 是否真的是自己，這部分殘留風險只能靠伺服器契約補齊，不在本卡 write_scopes
+  // 內用猜測解決。
   function continuationApplied(continuation, header, context) {
     if (!continuation || !header?.ownership || !sameIdentity(continuation, context) ||
         !continuationCurrent(continuation, header)) return false;
+    if (continuation.act === 'release' && header.ownership.owner?.id !== continuation.priorOwnerId) return false;
     const target = continuation.act === 'claim' ? 'HUMAN_ACTIVE' : 'AI_RESUME_PENDING';
     return header.ownership.state === target && header.ownership.owner_epoch === continuation.fromEpoch + 1;
   }
@@ -570,8 +588,11 @@ export function mount(doc, fetchSession, domains) {
       const summary = field('return-summary')?.value;
       const unresolved = (field('return-unresolved')?.value || '').split('\n').map(s => s.trim()).filter(Boolean);
       return guarded(async () => {
+        // priorOwnerId：送出 release 之前讀到的 owner，見 continuationApplied() 的註解——
+        // 真正由這次 release 造成的轉移，owner 必然原封不動等於這個值。
         pendingWorkContinuation = activeWork ? { threadId, act: 'release', fromEpoch: expected_epoch, workId: activeWork.id,
-          caseId: activeCase.id, proposal: { summary, unresolved }, tenantId: context?.tenant_id, subjectKind: context?.subject_kind } : undefined;
+          caseId: activeCase.id, proposal: { summary, unresolved }, priorOwnerId: header?.ownership?.owner?.id,
+          tenantId: context?.tenant_id, subjectKind: context?.subject_kind } : undefined;
         await ui.submit(ui.state.token, 'release', { expected_epoch });
         if (ui.state.phase === 'RECEIVED') {
           if (!activeWork) { pendingWorkContinuation = undefined; await ui.refresh(); return; }

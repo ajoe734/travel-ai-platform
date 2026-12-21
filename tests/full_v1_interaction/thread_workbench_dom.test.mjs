@@ -856,6 +856,83 @@ test('human_workflow：claim 送出後回應遺失（逾時），owner 先改變
   assert.deepEqual(m.ui.state.actions, [], '查核期間不給任何操作');
 });
 
+// --- Codex 十一輪獨審重現案例（human_workflow：release 逾時查核期間，owner 從查核一開始就
+//     已經是別人、且兩次重整之間從未變動過，即 B→B 而不是 A→B→B——十輪的 ownerConflict 只比對
+//     「兩次觀察彼此是否一致」，若競爭轉移剛好搶在我們自己第一次重整之前就已落地，兩次觀察會
+//     一開始就彼此一致，仍會誤續辦。最小重現：直接把這個競爭轉移寫進 release route handler
+//     本身（伺服器端真實的單一次寫入，不是另外用 test 碼插入一次額外變動），兩次重整都讀到
+//     同一個「別人的」owner） ---
+test('human_workflow：release 送出後回應遺失（逾時），owner 從查核一開始就已經是別人且兩次重整之間從未變動過（B→B），仍不得當作本次 release 確定生效而續辦 work.return-to-ai（送出前讀到的 owner 跟查核期間觀察到的不一致，依 services/conversations/ownership.py 的 RETURN 轉移語意，確定不是我們這次 release 造成的轉移）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/release', () => {
+    // 另一位員工（staff-2）的租約轉移剛好在我們自己這次逾時 release 的回應送達前就已落地；
+    // owner_epoch／state 的轉移形狀跟我們自己那次 release 若生效時完全一樣。
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      owner: { tenant_id: 'A', id: 'staff-2' }, state: 'AI_RESUME_PENDING', owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
+    throw new TypeError('response lost');
+  });
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', () => { returnToAiCalls += 1; return json({ accepted: true }); });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+  x.click('recheck'); // 第一次重整就已經觀察到 owner 是 staff-2（不是我們送出前讀到的 staff-1）。
+  await flush();
+  x.click('recheck'); // 第二次重整，owner 仍是 staff-2，沒有變動——對 confirmWeak() 而言是「同一個方向連續兩次一致」。
+  await flush();
+
+  assert.equal(returnToAiCalls, 0, 'owner 從查核一開始就跟送出前不一致，確定不是我們這次 release 造成的轉移，不得續辦 work.return-to-ai');
+});
+
+// --- Codex 十一輪獨審重現案例（human_workflow：claim 側同一道理的對稱情形——owner 從查核一
+//     開始就已經是別人且從未變動過。claim 沒有 release 側可比對的「送出前 owner 應該原封不動」
+//     錨點（claim 本來就該換人，見 interaction.mjs 的 sameDirection；services/conversations/
+//     ownership.py 的 CLAIM 轉移本來就把 owner 改寫成 event.actor），用戶端也沒有 actor_id 可
+//     核對新 owner 是否真的是自己（/v1/context 未回傳，見 services/application/http.py:287）。
+//     這是既有、文件化的殘留缺口（與 tests/full_v1_interaction/thread_timeline.test.mjs 的
+//     「claim 他人搶接」案例同一道理，只是這裡額外證明它也會讓 thread-workbench.mjs 的續辦層
+//     對外送出一次真正的 work.take-over），round 11 只能在 release 側補上可驗證的錨點；claim
+//     側仍待 Supervisor 協調 services/ 契約補 actor_id 後修正（見 specs/full_v1/application/
+//     timeline.md、docs/sd/full-v1-interaction-contract.md 的已知缺口記錄），不在本卡
+//     write_scopes 內用猜測解決——本測試記錄目前的實際行為，不宣稱已修正。 ---
+test('human_workflow（已知缺口，待 /v1/context 補 actor_id 後修正，不在本卡 write_scopes 內）：claim 送出後回應遺失（逾時），owner 從查核一開始就已經是別人且從未變動過，用戶端沒有可比對的錨點，仍會誤續辦 work.take-over', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
+    ownership: { ...timelineFixture().header.ownership, state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' },
+      owner_epoch: 2, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null } } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/claim', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-2' }, owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: true } } };
+    throw new TypeError('response lost');
+  });
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let takeOverCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/take-over', () => { takeOverCalls += 1; return json({ accepted: true }); });
+
+  const { x, m } = await openThread(srv);
+  x.e('take-over-reason').value = 'inbox';
+  x.click('claim');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+  x.click('recheck');
+  await flush();
+  x.click('recheck');
+  await flush();
+
+  // 已知、文件化的殘留缺口，不是本測試宣稱的正確行為：owner_epoch／state 的轉移形狀吻合，
+  // 兩次重整也彼此一致，但實際 owner 是別人（staff-2），用戶端無從分辨，仍誤續辦。
+  assert.equal(takeOverCalls, 1);
+  assert.equal(m.ui.state.data.header.ownership.owner.id, 'staff-2');
+});
+
 // --- timeline_projection：事件授權明細、工具操作彙總、異質收據清單 ---
 test('timeline_projection：approval／proposal 只是參照，忠實顯示 id 與 revision，不杜撰裡面沒有的核准或拒絕明細', async () => {
   const fixture = timelineFixture({ events: [...timelineFixture().events,
