@@ -1,11 +1,13 @@
 """Voice gateway 的 canonical Thread/Case 原子綁定（正式 PostgreSQL）。"""
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from time import monotonic, sleep
 from uuid import uuid4
 
 import psycopg
 import pytest
 
-from db.repository import case_repository, db, full_v1
+from db.repository import case_repository, conversation_repository, db, full_v1
 from db.seeds import full_v1 as seed
 from services.voice.errors import ResumeChallengeRejected, VoiceSessionNotFound
 from services.voice.service import VoiceService
@@ -56,6 +58,37 @@ def count(conn):
 
 def case_and_order_count(conn):
     return conn.execute("SELECT (SELECT count(*) FROM case_record), (SELECT count(*) FROM order_record)").fetchone()
+
+
+def wait_for_advisory_lock(conn, other_pid, future, *, timeout=5):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline and not future.done():
+        waiting = conn.execute(
+            """SELECT locktype FROM pg_locks
+                WHERE pid=%s AND locktype='advisory' AND NOT granted
+                  AND pg_backend_pid() = ANY(pg_blocking_pids(pid))""",
+            (other_pid,),
+        ).fetchone()
+        if waiting:
+            return waiting
+        sleep(0.01)
+    return None
+
+
+def legacy_create_without_provider_serialization(conn, binding, transport):
+    """建立 F4 修復前可存在的歧義資料，不複製 migration SQL。"""
+    voice = VoiceService()
+    session = voice.create_session(
+        conn, tenant_id=binding.tenant_id, case_id=binding.case_id, transport=transport,
+        provider_session_ref=binding.provider_ref, recording_policy={}, recording_notice_given=False,
+    )
+    conversation_repository.register_session(
+        conn, thread_id=binding.thread_id, conversation_id=binding.conversation_id,
+        session_id=session["id"], account_id=binding.account_id, channel="VOICE",
+        external_ref=binding.external_ref, provider_ref=binding.provider_ref,
+        case_ids=[binding.case_id], session_case=binding.case_id, status=session["status"],
+    )
+    return session
 
 
 def test_trusted_binding_is_atomic_and_replay_returns_original_session(conn, stores):
@@ -201,3 +234,84 @@ def test_concurrent_replay_keeps_one_binding(admin_database_url, app_database_ur
         assert len(set(pool.map(lambda _unused: worker(), range(2)))) == 1
     with db.connect(app_database_url) as check, full_v1.store_transaction(check, tenant_id=north["store"], actor_id=actor):
         assert count(check) == (1, 1, 1)
+
+
+def test_cross_account_provider_ref_race_commits_one_binding_and_replays_winner(
+        conn, admin_database_url, app_database_url, stores,
+):
+    """F4：不同 Thread 不能繞過同一 provider ref 的 transaction lock。"""
+    actor_a, north, _ = stores
+    actor_b = uid()
+    with psycopg.connect(admin_database_url) as admin:
+        admin.execute(
+            "INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,%s)",
+            (north["store"], actor_b, "eng02_test_app_user"),
+        )
+    with db.connect(app_database_url) as setup:
+        with full_v1.store_transaction(setup, tenant_id=north["store"], actor_id=actor_a):
+            loser_case = uid()
+            case_repository.create_case(
+                setup, tenant_id=north["store"], case_id=loser_case, case_type="BOOKING",
+                demand_revision=1,
+                current_owner={"actor_kind": "AI_AGENT", "actor_id": actor_a}, next_step={},
+            )
+            winner = resolved(setup, north["store"], north["case"], provider_ref="drts:cross-account-race")
+        with full_v1.store_transaction(setup, tenant_id=north["store"], actor_id=actor_b):
+            loser = resolved(setup, north["store"], loser_case, provider_ref=winner.provider_ref)
+
+    winner_created = Event()
+    allow_winner_commit = Event()
+
+    def create_winner():
+        with db.connect(app_database_url) as connection:
+            with full_v1.store_transaction(connection, tenant_id=north["store"], actor_id=actor_a):
+                session = create(connection, winner)
+                winner_created.set()
+                if not allow_winner_commit.wait(timeout=10):
+                    raise TimeoutError("test did not release winner transaction")
+                return session
+
+    def create_loser(connection):
+        with full_v1.store_transaction(connection, tenant_id=north["store"], actor_id=actor_b):
+            connection.execute("SET LOCAL statement_timeout = '10s'")
+            return create_with_transport(connection, loser, "SIP_TEST")
+
+    with db.connect(app_database_url) as loser_connection, ThreadPoolExecutor(max_workers=2) as pool:
+        winner_future = pool.submit(create_winner)
+        assert winner_created.wait(timeout=10), "winner did not create its binding"
+        loser_future = pool.submit(create_loser, loser_connection)
+        waiting = wait_for_advisory_lock(conn, loser_connection.info.backend_pid, loser_future)
+        allow_winner_commit.set()
+        winner_session = winner_future.result(timeout=12)
+        with pytest.raises(ValueError, match="does not match existing"):
+            loser_future.result(timeout=12)
+        assert waiting == ("advisory",), "loser did not wait for the tenant/provider lock"
+
+    with db.connect(app_database_url) as check:
+        with full_v1.store_transaction(check, tenant_id=north["store"], actor_id=actor_a):
+            assert count(check) == (1, 1, 1)
+            assert check.execute(
+                "SELECT count(*) FROM channel_session WHERE tenant_id=%s AND thread_id=%s",
+                (north["store"], loser.thread_id),
+            ).fetchone() == (0,)
+            assert create(check, winner)["id"] == winner_session["id"]
+    conn.commit()
+
+
+def test_ambiguous_existing_provider_ref_is_rejected_without_new_rows(conn, stores):
+    """F4：歷史歧義不能由 fetchone() 任選一筆當成可安全重播。"""
+    actor, north, _ = stores
+    with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
+        other_case = uid()
+        case_repository.create_case(
+            conn, tenant_id=north["store"], case_id=other_case, case_type="BOOKING",
+            demand_revision=1,
+            current_owner={"actor_kind": "AI_AGENT", "actor_id": actor}, next_step={},
+        )
+        first = resolved(conn, north["store"], north["case"], provider_ref="drts:ambiguous")
+        second = resolved(conn, north["store"], other_case, provider_ref=first.provider_ref)
+        legacy_create_without_provider_serialization(conn, first, "WEBRTC")
+        legacy_create_without_provider_serialization(conn, second, "SIP_TEST")
+        with pytest.raises(ValueError, match="ambiguous"):
+            create(conn, first)
+        assert count(conn) == (2, 2, 2)

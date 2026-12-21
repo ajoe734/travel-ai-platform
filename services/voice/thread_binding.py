@@ -28,7 +28,7 @@ class TrustedVoiceBinding:
 
 
 def _existing_session(conn: Any, binding: TrustedVoiceBinding, provider_session_ref: str) -> dict[str, Any] | None:
-    row = conn.execute(
+    rows = conn.execute(
         """SELECT s.id::text,s.thread_id::text,s.conversation_id::text,s.account_id::text,
                   s.case_id::text,s.provider_ref,c.external_ref,s.voice_id::text,
                   v.id::text,v.case_id::text,v.provider_session_ref
@@ -38,9 +38,17 @@ def _existing_session(conn: Any, binding: TrustedVoiceBinding, provider_session_
             WHERE s.tenant_id=%s AND s.provider_ref=%s
               AND s.channel='VOICE'""",
         (binding.tenant_id, provider_session_ref),
-    ).fetchone()
-    if row is None:
+    ).fetchall()
+    if not rows:
         return None
+    # 0015's unique key includes account_id while 0006's includes transport.
+    # Old concurrent writers may therefore have recorded more than one Voice
+    # session for one provider reference.  There is no safe canonical row to
+    # replay in that state: accepting whichever row fetchone() returns would
+    # make later retries nondeterministic.
+    if len(rows) != 1:
+        raise ValueError("ambiguous trusted voice provider binding")
+    row = rows[0]
     (session_id, thread_id, conversation_id, account_id, case_id, provider_ref,
      external_ref, voice_id, voice_session_id, voice_case_id, voice_provider_ref) = map(str, row)
     actual = (thread_id, conversation_id, account_id, case_id, provider_ref, external_ref,
@@ -74,6 +82,15 @@ def bind_voice_session(
     tenant_id, _environment = conversation_repository.lock_thread(conn, binding.thread_id)
     if tenant_id != binding.tenant_id:
         raise PermissionError("trusted voice binding tenant mismatch")
+    # Preserve the canonical Thread lock order, then serialize the broader
+    # provider identity.  A provider ref can legitimately arrive through a
+    # different trusted account/Thread, while 0006 and 0015 do not share one
+    # database uniqueness key for that identity.  This transaction-scoped lock
+    # makes lookup and creation agree with the sequential rejection behaviour.
+    conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+        (f"voice-provider:{tenant_id}:{provider_session_ref}",),
+    )
     existing = _existing_session(conn, binding, provider_session_ref)
     if existing is not None:
         if existing["transport"] != transport:
