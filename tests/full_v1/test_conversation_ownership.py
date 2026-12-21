@@ -62,12 +62,18 @@ def test_same_epoch_second_claim_and_late_reply(queued):
 def test_claim_evidence_and_scope(queued):
     assert apply(queued, replace(CLAIM, source="INBOX"))["state"] == "HUMAN_ACTIVE"
     foreign = dict(ref(6), tenant_id=ref(99)["id"])
-    for change in (dict(source="MODEL"), dict(accepted_evidence=None), dict(connected_evidence=None),
+    for change in (dict(actor=None), dict(source="MODEL"), dict(accepted_evidence=None), dict(connected_evidence=None),
                    dict(attempt=ref(99)), dict(thread=ref(99)), dict(actor=foreign),
                    dict(accepted_evidence=foreign), dict(connected_evidence=foreign),
                    dict(expected_epoch=6), dict(expected_epoch=5.0)):
         with pytest.raises(ValueError):
             apply(queued, replace(CLAIM, **change))
+    accepted = dict(queued, accepted_evidence=ref(6))
+    assert apply(accepted, CLAIM)["state"] == "HUMAN_ACTIVE"
+    with pytest.raises(ValueError):
+        apply(accepted, replace(CLAIM, accepted_evidence=ref(90)))
+    with pytest.raises(ValueError):
+        apply(AI, replace(REQUEST, attempt=None))
     with pytest.raises(ValueError):
         apply(queued, CLAIM, tenant_id=ref(99)["id"])
     with pytest.raises(ValueError, match="replayed"):
@@ -93,6 +99,8 @@ def test_return_requires_owner_and_fresh_reads(queued):
         apply(human, replace(RESUME, expected_epoch=6))
     pending = apply(human, RETURN)
     assert pending == dict(human, state="AI_RESUME_PENDING", owner_epoch=7)
+    with pytest.raises(ValueError):
+        apply(pending, replace(RESUME, actor=None))
     for key in ("updates_read", "work_read", "authorization_read"):
         for bad in (None, dict(ref(8), tenant_id=ref(99)["id"])):
             with pytest.raises(ValueError):

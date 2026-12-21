@@ -59,13 +59,15 @@ def transition_lease(current, event: LeaseEvent, *, tenant_id: str, now: str,
             _validate("TenantScopedRef", ref, tenant_id)
 
     result = dict(current, owner_epoch=event.expected_epoch + 1)
-    if kind == "REQUEST" and state == "AI_ACTIVE":
+    if kind == "REQUEST" and state == "AI_ACTIVE" and event.attempt:
         result.update(state="HUMAN_REQUESTED", handoff_attempt=event.attempt,
                       accepted_evidence=None, connected_evidence=None)
     elif kind == "QUEUE" and state == "HUMAN_REQUESTED":
         result.update(state="HUMAN_QUEUED")
     elif kind == "CLAIM" and waiting:
-        if (event.source not in ("INBOX", "PBX") or event.actor == current["owner"]
+        if (event.source not in ("INBOX", "PBX") or not event.actor
+                or event.actor == current["owner"]
+                or current["accepted_evidence"] not in (None, event.accepted_evidence)
                 or not event.accepted_evidence or not event.connected_evidence):
             raise ValueError("claim evidence")
         result.update(state="HUMAN_ACTIVE", owner=event.actor,
@@ -77,7 +79,7 @@ def transition_lease(current, event: LeaseEvent, *, tenant_id: str, now: str,
     elif kind == "RETURN" and state == "HUMAN_ACTIVE" and event.actor == current["owner"]:
         result.update(state="AI_RESUME_PENDING")
     elif kind == "RESUME" and state == "AI_RESUME_PENDING":
-        if (not current["handoff_attempt"] or not current["accepted_evidence"]
+        if (not event.actor or not current["handoff_attempt"] or not current["accepted_evidence"]
                 or not current["connected_evidence"] or event.actor == current["owner"]
                 or not (event.updates_read and event.work_read and event.authorization_read)):
             raise ValueError("resume evidence")
