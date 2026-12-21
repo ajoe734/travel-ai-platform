@@ -4,7 +4,7 @@ import json
 import pytest
 
 from test_ci_receipt_import import CANDIDATE, log_text, rows_for, write_log
-from test_full_v1_evidence import audit, run, sample, write  # noqa: F401
+from test_full_v1_evidence import audit, evidence, run, sample, write  # noqa: F401
 
 
 @pytest.mark.parametrize("side", ["row", "receipt"])
@@ -22,12 +22,12 @@ def test_invalid_binding_only_affects_references(tmp_path, sample, side, field, 
         receipt[field] = value
         write(tmp_path / "run.json", receipt)
         affected = {row["id"] for row in rows if row["receipt"] == "run.json"}
-        assert len(affected) == 59
+        assert len(affected) == len(evidence.read_matrix()) - 3
 
     report = audit(tmp_path, rows)
     assert audit(tmp_path, rows[::-1]) == report
     assert not report["complete"] and not report["errors"]
-    assert report["counts"]["passed"] == 60 - len(affected)
+    assert report["counts"]["passed"] == len(evidence.read_matrix()) - len(affected)
     assert report["counts"]["not_run"] == len(affected)
     assert {g["id"]: (g["status"], g["issues"]) for g in report["gaps"]} == {
         key: ("not_run", [f"{field}_mismatch"]) for key in affected}

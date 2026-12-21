@@ -14,6 +14,7 @@ finally:
 
 SHA = "a" * 40
 OTHER = "b" * 40
+TOTAL = 72
 
 
 def write(path, data):
@@ -32,6 +33,15 @@ def sample(tmp_path):
     receipt = dict(candidate_sha=SHA, run_id="synthetic-1",
                    log="\n".join(f"{r['case']} PASSED    [  1%]" for r in rows))
     write(tmp_path / "run.json", receipt)
+    device_rows = [row for row in rows if row["id"] in ("V1-AT-047", "V1-AT-060")]
+    for row in device_rows:
+        row.update(environment="device_test", data_source="physical device interaction",
+                   receipt="device.json")
+    write(tmp_path / "device.json",
+          dict(receipt, run_id="synthetic-device", environment="device_test",
+               data_source="physical device interaction",
+               external_evidence=["mobile_device", "physical_keyboard", "zoom", "no_audio"],
+               log="\n".join(row["case"] + " PASSED [100%]" for row in device_rows)))
     external = next(row for row in rows if row["id"] == "V1-AT-059")
     external.update(environment="supplier_test", receipt="supplier.json")
     write(tmp_path / "supplier.json",
@@ -58,28 +68,28 @@ def test_same_version_reuse_without_modification(tmp_path, sample):
     process = run(tmp_path, rows)
     assert process.returncode == 0, process.stderr
     result = json.loads(process.stdout)
-    assert result["complete"] and result["counts"]["passed"] == 60
+    assert result["complete"] and result["counts"]["passed"] == TOTAL
     assert not result["gaps"] and not result["errors"]
     assert (tmp_path / "run.json").read_bytes() == before
 
 
-def test_sixty_claims_do_not_prove_coverage(tmp_path, sample):
+def test_complete_claim_count_does_not_prove_coverage(tmp_path, sample):
     rows, _ = sample
     rows[-1] = rows[0].copy()
-    assert len(rows) == 60
+    assert len(rows) == TOTAL
     process = run(tmp_path, rows)
     assert process.returncode == 1
     result = json.loads(process.stdout)
     assert [(gap["id"], gap["issues"]) for gap in result["gaps"]] == [
-        ("V1-AT-001", ["duplicate_id"]), ("V1-AT-060", ["missing_id"])]
-    assert result["counts"]["passed"] == 58
+        ("V1-AT-001", ["duplicate_id"]), ("UCV-AT-012", ["missing_id"])]
+    assert result["counts"]["passed"] == TOTAL - 2
 
 
 def test_unknown_and_duplicate_case(tmp_path, sample):
     rows, _ = sample
     rows.append({"id": "V1-AT-061"})
     result = audit(tmp_path, rows)
-    assert not result["complete"] and result["errors"] == [{"row": 61, "unknown_id": "V1-AT-061"}]
+    assert not result["complete"] and result["errors"] == [{"row": TOTAL + 1, "unknown_id": "V1-AT-061"}]
     rows[1]["case"] = rows[0]["case"]
     assert [g["issues"] for g in audit(tmp_path, rows)["gaps"]] == [["duplicate_case"]] * 2
 
@@ -101,7 +111,7 @@ def test_zero_exit_all_skipped(tmp_path, sample):
     receipt.update(exit_code=0, log=receipt["log"].replace("PASSED", "SKIPPED (no database)"))
     write(tmp_path / "run.json", receipt)
     result = audit(tmp_path, rows)
-    assert not result["complete"] and result["counts"]["skipped"] == 60
+    assert not result["complete"] and result["counts"]["skipped"] == TOTAL
     assert result["counts"]["passed"] == 0
 
 
@@ -114,7 +124,7 @@ def test_distinct_gaps(tmp_path, sample):
     rows[2] = dict(id=rows[2]["id"], status="not_run")
     rows[3] = dict(id=rows[3]["id"], status="external_pending")
     assert audit(tmp_path, rows)["counts"] == dict(
-        passed=56, failed=1, skipped=1, not_run=1, external_pending=1)
+        passed=TOTAL - 4, failed=1, skipped=1, not_run=1, external_pending=1)
 
 
 @pytest.mark.parametrize("field", ["case", "entry", "environment", "data_source", "expected",
@@ -131,7 +141,8 @@ def test_missing_row_field(tmp_path, sample, field):
 def test_file_or_summary_is_insufficient(tmp_path, sample, log):
     rows, receipt = sample
     write(tmp_path / "run.json", dict(receipt, log=log))
-    assert audit(tmp_path, rows)["counts"]["passed"] == 1
+    # 047／060 和 059 各有獨立、完整的外部收據；主共用收據不足時只剩這三列。
+    assert audit(tmp_path, rows)["counts"]["passed"] == 3
 
 
 def test_conflicting_results_and_wrong_expectation(tmp_path, sample):
@@ -150,8 +161,95 @@ def test_mock_cannot_prove_real_channel(tmp_path, sample):
     assert audit(tmp_path, rows)["counts"]["external_pending"] == 1
 
 
+@pytest.mark.parametrize("key, required", [
+    ("V1-AT-047", ["mobile_device"]),
+    ("V1-AT-060", ["physical_keyboard", "zoom", "no_audio"]),
+])
+def test_mock_cannot_prove_physical_device_interaction(tmp_path, sample, key, required):
+    rows, _ = sample
+    row = next(row for row in rows if row["id"] == key)
+    row.update(environment="mock", data_source="fixture", receipt="run.json")
+    report = audit(tmp_path, rows)
+    result = next(item for item in report["rows"] if item["id"] == key)
+    assert result["status"] == "external_pending"
+    assert "missing_external_device_environment" in result["issues"]
+    assert "missing_external_device_source" in result["issues"]
+    for item in required:
+        assert f"missing_external_evidence_{item}" in result["issues"]
+
+
+@pytest.mark.parametrize("source", ["mobile simulator", "Android emulator", "手機模擬器"])
+def test_simulator_cannot_prove_physical_device_interaction(tmp_path, sample, source):
+    """正式 CLI 不得將一致宣稱的模擬器收據誤認為實機證據。"""
+    rows, _ = sample
+    for row in rows:
+        if row["id"] in ("V1-AT-047", "V1-AT-060"):
+            row["data_source"] = source
+    receipt = json.loads((tmp_path / "device.json").read_text(encoding="utf-8"))
+    write(tmp_path / "device.json", {**receipt, "data_source": source})
+    process = run(tmp_path, rows)
+    assert process.returncode == 1, process.stderr
+    report = json.loads(process.stdout)
+    assert report["counts"]["passed"] == TOTAL - 2
+    for key in ("V1-AT-047", "V1-AT-060"):
+        result = next(item for item in report["rows"] if item["id"] == key)
+        assert result["status"] == "external_pending"
+        assert "missing_external_device_source" in result["issues"]
+
+
+@pytest.mark.parametrize("source", [
+    "非實機",
+    "no physical device",
+    "mock physical device",
+    "synthetic physical device",
+])
+def test_only_exact_positive_device_source_can_prove_physical_interaction(tmp_path, sample, source):
+    """正式 CLI 不得因來源文字含實機關鍵字就放行 047／060。"""
+    rows, _ = sample
+    for row in rows:
+        if row["id"] in ("V1-AT-047", "V1-AT-060"):
+            row["data_source"] = source
+    receipt = json.loads((tmp_path / "device.json").read_text(encoding="utf-8"))
+    write(tmp_path / "device.json", {**receipt, "data_source": source})
+    process = run(tmp_path, rows)
+    assert process.returncode == 1, process.stderr
+    report = json.loads(process.stdout)
+    assert report["counts"]["passed"] == TOTAL - 2
+    for key in ("V1-AT-047", "V1-AT-060"):
+        result = next(item for item in report["rows"] if item["id"] == key)
+        assert result["status"] == "external_pending"
+        assert "missing_external_device_source" in result["issues"]
+
+
+def test_device_receipt_must_positively_identify_physical_source(tmp_path, sample):
+    rows, _ = sample
+    receipt = json.loads((tmp_path / "device.json").read_text(encoding="utf-8"))
+    receipt.pop("data_source")
+    write(tmp_path / "device.json", receipt)
+    report = audit(tmp_path, rows)
+    for key in ("V1-AT-047", "V1-AT-060"):
+        result = next(item for item in report["rows"] if item["id"] == key)
+        assert result["status"] == "external_pending"
+        assert "missing_external_device_source" in result["issues"]
+
+
+@pytest.mark.parametrize("key, evidence, expected", [
+    ("V1-AT-047", [], ["missing_external_evidence_mobile_device"]),
+    ("V1-AT-060", ["physical_keyboard"],
+     ["missing_external_evidence_zoom", "missing_external_evidence_no_audio"]),
+])
+def test_missing_physical_device_evidence_stays_external_pending(tmp_path, sample, key, evidence, expected):
+    rows, _ = sample
+    payload = json.loads((tmp_path / "device.json").read_text(encoding="utf-8"))
+    write(tmp_path / "device.json", {**payload, "external_evidence": evidence})
+    report = audit(tmp_path, rows)
+    result = next(item for item in report["rows"] if item["id"] == key)
+    assert result["status"] == "external_pending"
+    assert set(result["issues"]) >= set(expected)
+
+
 def test_empty_and_invalid_input(tmp_path):
-    assert audit(tmp_path, [])["counts"]["not_run"] == 60
+    assert audit(tmp_path, [])["counts"]["not_run"] == TOTAL
     assert run(tmp_path, [], "short").returncode == 2
     assert run(tmp_path, {}).returncode == 2
 
@@ -166,10 +264,11 @@ def test_read_actual_matrix_and_optional_ownership(tmp_path):
     path.write_text(text, encoding="utf-8")
     matrix = evidence.read_matrix(path, index)
     owners = {k: dict(features=v["features"], tasks=["fixture"]) for k, v in matrix.items()}
-    write(index, {"acceptance": owners})
+    document = json.loads(evidence.INDEX.read_text(encoding="utf-8"))
+    write(index, {"acceptance": owners, "unified_conversation": document["unified_conversation"]})
     assert evidence.read_matrix(path, index)["V1-AT-020"]["tasks"] == ["fixture"]
     owners["V1-AT-020"]["features"] = ["F01"]
-    write(index, {"acceptance": owners})
+    write(index, {"acceptance": owners, "unified_conversation": document["unified_conversation"]})
     with pytest.raises(ValueError):
         evidence.read_matrix(path, index)
 
@@ -187,7 +286,7 @@ def test_pytest_verbose_receipt(tmp_path, sample):
     rows[0].update(case="test_probe.py::test_ok", receipt="probe.json")
     rows[1].update(case="test_probe.py::test_skip", receipt="probe.json", observed="")
     report = audit(tmp_path, rows)
-    assert report["counts"]["passed"] == 59
+    assert report["counts"]["passed"] == TOTAL - 1
     assert report["gaps"][0]["status"] == "skipped"
 
 
