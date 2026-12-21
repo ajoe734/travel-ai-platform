@@ -147,3 +147,27 @@ def test_quote_stops_before_next_read_on_revocation(revoke_after):
             read(context, dict(tool="quote.lookup"))
         expected = expected[:expected.index(revoke_after) + 1]
     assert calls == expected
+
+
+@pytest.mark.parametrize("change", ["source_revoked", "owner_changed", "unchanged"])
+def test_model_rechecks_visibility_after_reading_text(monkeypatch, change):
+    output = {"tool": "quote.lookup"}
+    model, context, create = model_turn(monkeypatch, output)
+    rows = tools.threads.replay.return_value
+    live = deepcopy(context)
+
+    def read_text(conn, tenant, key):
+        if change == "source_revoked":
+            tools.threads.replay.return_value = rows[1:]
+        elif change == "owner_changed":
+            live["binding"]["owner_epoch"] += 1
+        return model.read_text(conn, tenant, key)
+
+    guarded = tools.ResponsesModel(model.client, model.model, model.transaction, read_text, lambda c: live)
+    if change == "unchanged":
+        assert guarded(context) == output
+        create.assert_called_once()
+    else:
+        with pytest.raises(PermissionError):
+            guarded(context)
+        create.assert_not_called()
