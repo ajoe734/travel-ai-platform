@@ -1,11 +1,11 @@
-"""FV1-ACCEPT-CROSS / UCV-AT-007，接續 #317、#338。
+"""FV1-ACCEPT-CROSS / UCV-AT-007，FV1-ACCEPT-CROSS-DEV-5 接續 #369、#394、#400。
 
 正式 migration 與 app_role 由 tests/db/conftest.py 提供。只有 Thread 外殼及
 供應商回覆為合成資料。#364 的租戶統計不提供逐筆 verified，不能拿來簽發證據。
 接回點為 VoiceTransferConnected → 工作台歷史收據，見 test_history_receipt_gap。
 真實電話、同 Thread 真人活動與 AI 禁言仍由原卡驗收。
 """
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 
@@ -16,6 +16,7 @@ from services.conversations.timeline_projection import (
     ViewerAccess,
     project_workbench_timeline,
 )
+from services.conversations.transfer_evidence import read_transfer_connection_evidence
 from services.ops.transfer_metrics import measure_transfer_metrics
 from services.voice.service import VoiceService
 
@@ -53,12 +54,16 @@ def _voice_thread(*, tenant_id: str, case_id: str, session_id: str,
     conversation/account 參照僅為投影 schema 要求的結構填充，與本卡驗證的轉接事實
     （tenant、session、transfer、provider_result_ref）無關，不冒充任何額外證據。
     """
-    conversation_id = _uuid()
-    account_id = _uuid()
+    # 同一會話重播沿用原 Thread 與事件識別，讓整筆投影可比對。
+    def fixture_id(name):
+        return str(uuid5(UUID(session_id), name))
+
+    conversation_id = fixture_id("conversation")
+    account_id = fixture_id("account")
     return dict(
         schema_version="1.0",
         tenant_id=tenant_id,
-        thread=dict(tenant_id=tenant_id, id=_uuid()),
+        thread=dict(tenant_id=tenant_id, id=fixture_id("thread")),
         revision=1,
         environment="MOCK",
         cases=[dict(tenant_id=tenant_id, id=case_id)],
@@ -76,12 +81,12 @@ def _voice_thread(*, tenant_id: str, case_id: str, session_id: str,
             case=dict(tenant_id=tenant_id, id=case_id),
         )],
         events=[dict(
-            schema_version="1.0", tenant_id=tenant_id, event_id=_uuid(),
+            schema_version="1.0", tenant_id=tenant_id, event_id=fixture_id("event_id"),
             session=dict(tenant_id=tenant_id, id=session_id), case=dict(tenant_id=tenant_id, id=case_id),
             sequence=1, aggregate_version=1, channel_sequence=1,
             occurred_at="2026-12-21T08:00:00Z", received_at="2026-12-21T08:00:00Z",
-            causation_id=None, correlation_id=_uuid(),
-            actor=dict(actor_kind="CUSTOMER", actor_id=_uuid()),
+            causation_id=None, correlation_id=fixture_id("correlation_id"),
+            actor=dict(actor_kind="CUSTOMER", actor_id=fixture_id("actor_id")),
             visibility="traveler_visible", event_type="INBOUND_MESSAGE",
             producer="test-fixture", source_event_id="evidence-seed",
             content_hash="0" * 64, content_ref=None, retention="METADATA_ONLY",
@@ -117,7 +122,7 @@ def _apply(conn, tenant, ctx, status, ref):
 
 
 def _snapshot(conn, tenant, ctx, status, ref):
-    """交易提交後循 transfer 外鍵重讀。只傳未驗證資料，不替工作台判定接通。"""
+    """交易提交後循 transfer 外鍵重讀。由正式讀取器核對事件與歸屬。"""
     with db.tenant_transaction(conn, tenant):
         row = conn.execute(
             """SELECT tenant_id::text, id::text, session_id::text, status, provider_result_ref
@@ -125,7 +130,7 @@ def _snapshot(conn, tenant, ctx, status, ref):
             (tenant, ctx["transfer_id"]),
         ).fetchone()
         assert row == (tenant, ctx["transfer_id"], ctx["session_id"], status, ref)
-        tenant_id, transfer_id, session_id, _, provider_ref = row
+        tenant_id, transfer_id, session_id, _, _ = row
         session = voice_repository.get_session(conn, tenant_id=tenant_id, session_id=session_id)
         assert (session["tenant_id"], session["id"], session["case_id"], session["provider_session_ref"]) == (
             tenant, ctx["session_id"], ctx["case_id"], ctx["provider_session_ref"],
@@ -138,12 +143,7 @@ def _snapshot(conn, tenant, ctx, status, ref):
             (tenant_id, transfer_id),
         ).fetchall()
         metrics = measure_transfer_metrics(conn, tenant_id=tenant_id)
-    evidence = ConnectionEvidence(
-        tenant_id=tenant_id, session_id=session_id,
-        evidence_ref={"tenant_id": tenant_id, "id": transfer_id},
-        provider_result_ref=provider_ref,
-        connected_at=events[0][3].isoformat() if events else None,
-    )
+        evidence = read_transfer_connection_evidence(conn, tenant_id=tenant_id, transfer_id=transfer_id)
     return session, case, events, metrics, evidence
 
 
@@ -181,11 +181,18 @@ def test_no_trusted_connection(conn, tenant_a, case_factory, status, ref, raw, d
         assert len(events) == metrics.insufficient_evidence_transfers == 1
     else:
         assert events == []
-    for inputs in ((), (evidence,)):
+    assert evidence.verified is False
+    # 即使補齊看似有效的欄位，未經查核的輸入也不能確認即時連線或歷史。
+    untrusted = ConnectionEvidence(
+        tenant_id=tenant_a, session_id=session["id"],
+        evidence_ref={"tenant_id": tenant_a, "id": ctx["transfer_id"]},
+        provider_result_ref="answered", connected_at="2020-01-01T00:00:00Z",
+    )
+    for inputs in ((), (evidence,), (untrusted,)):
         item = _project(conn, session, *inputs)
         assert item["connection_status"] == display
         assert item["connected_confirmed"] is False
-        assert item["connected_evidence_ref"] is item["provider_result_ref"] is None
+        assert item["connected_evidence_ref"] is item["provider_result_ref"] is item["connected_at"] is None
 
 
 def test_foreign_receipt(conn, tenant_a, tenant_b, case_factory):
@@ -195,7 +202,7 @@ def test_foreign_receipt(conn, tenant_a, tenant_b, case_factory):
     foreign = _start_ringing_transfer(conn, tenant_b, case_factory)
     _apply(conn, tenant_b, foreign, "CONNECTED", "answered")
     _, _, _, metrics, evidence = _snapshot(conn, tenant_b, foreign, "CONNECTED", "answered")
-    assert metrics.connected_transfers == 1
+    assert metrics.connected_transfers == 1 and evidence.verified
     with db.tenant_transaction(conn, tenant_a):
         assert conn.execute(
             "SELECT id FROM voice_transfer WHERE tenant_id=%s AND id=%s",
@@ -238,19 +245,21 @@ def test_connected_replay_and_ownership(conn, tenant_a, case_factory, human_firs
         item = _project(conn, session, evidence)
         assert item["connection_status"] == "CLOSED"
         assert item["connected_confirmed"] is False
-        snapshots.append((event_id, occurred_at, payload, evidence, item["session_id"]))
+        assert evidence.verified and item["connected_evidence_ref"] == evidence.evidence_ref
+        snapshots.append((event_id, occurred_at, payload, evidence, item))
     assert snapshots[0] == snapshots[1]
 
 
 def test_history_receipt_gap(conn, tenant_a, case_factory):
-    """以 pytest --runxfail -k history_receipt_gap 重現缺口，不把 CLOSED 改成 ACTIVE。"""
+    """正式逐筆證據補回 CLOSED 歷史收據，不能確認即時通話。"""
     ctx = _start_ringing_transfer(conn, tenant_a, case_factory)
     _apply(conn, tenant_a, ctx, "CONNECTED", "answered")
     session, _, events, metrics, evidence = _snapshot(conn, tenant_a, ctx, "CONNECTED", "answered")
     assert len(events) == metrics.connected_transfers == 1
     item = _project(conn, session, evidence)
     assert item["connection_status"] == "CLOSED"
-    if item["connected_evidence_ref"] is None and item["provider_result_ref"] is None:
-        pytest.xfail("UCV-AT-007 缺正式逐筆證據組裝與 CLOSED 會話歷史收據投影")
-    assert item["connected_evidence_ref"] == evidence.evidence_ref
-    assert item["provider_result_ref"] == evidence.provider_result_ref
+    assert item["connected_confirmed"] is False
+    assert evidence.verified is True
+    assert item["connected_evidence_ref"] == evidence.evidence_ref == {"tenant_id": tenant_a, "id": ctx["transfer_id"]}
+    assert item["provider_result_ref"] == evidence.provider_result_ref == "answered"
+    assert item["connected_at"] == evidence.connected_at == events[0][3].isoformat()
