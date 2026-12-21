@@ -5,13 +5,39 @@ const sessionError = error => [401, 403].includes(error.status) ||
   ['SESSION_INVALID', 'SCOPE_DENIED'].includes(error.code);
 const scoped = new Set(['conversation', 'voice', 'traveler', 'quote', 'package', 'aftercare',
   'work', 'decision', 'plan', 'outcomes', 'knowledge', 'source', 'relationships',
-  'notifications', 'link', 'travelerWork', 'thread']);
+  'notifications', 'link', 'travelerWork', 'thread', 'threadAudio', 'threadCitations', 'threadReceipts']);
 const list = values => Array.isArray(values) && values.length && values.every(text);
 function decisionInfo(value) {
   check(text(value?.reason) && text(value.evidence_summary) && list(value.options?.map(o => o.option_id)) &&
     value.options.every(o => text(o.description)) &&
     new Set(value.options.map(o => o.option_id)).size === value.options.length, 'INCOMPLETE_DECISION');
   return value;
+}
+
+// thread 的 claim/release/reply 沒有伺服器端 verify/reconcile 動作，也沒有 resolved_key；
+// 只能用操作本身已經是永久事實的欄位核對：reply 的 Idempotency-Key 就是伺服器寫入的 event_id
+// （services/application/threads.py:reply() content_ref_id=key），claim/release 則是租約
+// owner_epoch 嚴格遞增且一次只有一位 owner，epoch 原封不動代表沒有任何人的請求套用成功。
+// 兩者都回傳 'RESOLVED'（已完成，恢復正常操作）或 'CLEARED'（確定未完成，可安全換新 key 重送）；
+// 其餘情況回傳 undefined，維持既有 verify/reconcile 攔阻——transfer 沒有收據可查，
+// 身分不吻合時也不得只靠 epoch 猜成功（見 specs/full_v1/application/timeline.md 已知缺口）。
+function threadReconciliation(pending, data) {
+  const ownership = data?.header?.ownership;
+  if (!ownership) return undefined;
+  if (pending.action === 'reply') {
+    return data.events?.some(e => e.event_id === pending.key) ? 'RESOLVED' : 'CLEARED';
+  }
+  const epoch = pending.body?.expected_epoch;
+  if (!Number.isSafeInteger(epoch)) return undefined;
+  if (pending.action === 'claim') {
+    if (ownership.owner_epoch === epoch + 1 && ownership.state === 'HUMAN_ACTIVE') return 'RESOLVED';
+    if (ownership.owner_epoch === epoch && ownership.state !== 'HUMAN_ACTIVE') return 'CLEARED';
+  }
+  if (pending.action === 'release') {
+    if (ownership.owner_epoch === epoch + 1 && ownership.state === 'AI_RESUME_PENDING') return 'RESOLVED';
+    if (ownership.owner_epoch === epoch && ownership.state === 'HUMAN_ACTIVE') return 'CLEARED';
+  }
+  return undefined;
 }
 
 function projection(group, result, context) {
@@ -163,9 +189,13 @@ export class Interaction {
       this.#state = { route, focus, ...view };
       const resource = this.#resource();
       const pending = this.#pending.get(resource);
-      if (pending?.unknown && result.resolved_key === pending.key) {
-        this.#pending.delete(resource);
-        return;
+      if (pending?.unknown) {
+        const outcome = result.resolved_key === pending.key ? 'RESOLVED' :
+          route.group === 'thread' ? threadReconciliation(pending, result.data) : undefined;
+        if (outcome === 'RESOLVED' || outcome === 'CLEARED') {
+          this.#pending.delete(resource);
+          return;
+        }
       }
       if (pending) {
         this.#state.actions = pending.unknown ? view.actions.filter(a => ['verify', 'reconcile'].includes(a)) : [];
@@ -220,7 +250,7 @@ export class Interaction {
     check(!previous || (previous.unknown && ['verify', 'reconcile'].includes(action)), 'CHECK_ORIGINAL');
     const draft = this.#draftKey(action);
     const command = { action, body, version, key: crypto.randomUUID() };
-    const pending = { action, key: command.key };
+    const pending = { action, key: command.key, body };
     this.#pending.set(resource, pending);
     const current = ++this.#serial;
     this.#state = { route, data, version, phase: 'SUBMITTING', actions: [], pending };

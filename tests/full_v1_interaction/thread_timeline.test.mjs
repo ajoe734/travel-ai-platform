@@ -93,6 +93,17 @@ function timelineFixture(overrides = {}) {
   };
 }
 
+// 測試夾具專用：比照 services/conversations/timeline_projection.py 第 1011～1017 行
+// 「event_epoch < current_epoch 則 STALE」的既定公式，在換手前後重算各事件的
+// owner_epoch_status，讓 mock 回應貼近真正伺服器會回傳的形狀，不是另一套業務邏輯。
+function withOwnership(fixture, patch) {
+  const header = { ...fixture.header, ownership: { ...fixture.header.ownership, ...patch } };
+  const current = header.ownership.owner_epoch;
+  const events = fixture.events.map(e => ({ ...e,
+    owner_epoch_status: e.owner_epoch == null ? 'UNKNOWN' : e.owner_epoch < current ? 'STALE' : 'CURRENT' }));
+  return { ...fixture, header, events };
+}
+
 function client(handlers, context = merchantWrite) {
   return application(async (path, options) => {
     if (path === '/v1/context') return response(context);
@@ -247,4 +258,311 @@ test('重整直接重讀伺服器事件投影，不沿用前端快照；接手�
   // 見 specs/full_v1/application/README.md「release 僅由本人交還至 AI_RESUME_PENDING，沿用既有工作台
   // return-to-ai 重讀」；此處只驗證 release 本身不會越權直接宣告恢復 AI_ACTIVE。
   assert.ok(!Object.hasOwn((await import('../../clients/full_v1/forms.mjs')).groups.thread, 'resume'));
+});
+
+test('threadAudio／threadCitations／threadReceipts 唯讀分支忠實轉發、禁止 query、需 id', async () => {
+  const audio = { sessions: [{ session_id: 's1', audio: { playable: false, audio_ref: null, access_status: 'CONSENT_REQUIRED' } }] };
+  const citations = { citations: [{ event_id: 'e1', links: [{ tenant_id: 'A', id: 'cite-1' }] }] };
+  const receipts = { receipts: [{ reply_event_id: 'e2', event_type: 'Conversation.DeliveryAttemptRecorded',
+    attempt_id: 'att-1', status: 'SENT', received_at: '2026-12-21T23:49:05Z' }] };
+  const ui = new Interaction();
+  await ui.connect(client({
+    '/v1/threads/t1/audio': () => response(audio),
+    '/v1/threads/t1/citations': () => response(citations),
+    '/v1/threads/t1/receipts': () => response(receipts),
+  }), 'staff');
+  assert.throws(() => ui.open({ group: 'threadAudio' }));
+  await ui.open({ group: 'threadAudio', id: 't1' });
+  assert.deepEqual(ui.state.data, audio);
+  assert.deepEqual(ui.state.actions, []);
+  // 錄音不可播放時原樣轉發 access_status，畫面據此顯示無音訊替代，不自行改寫為可播放。
+  assert.equal(ui.state.data.sessions[0].audio.playable, false);
+  await ui.open({ group: 'threadCitations', id: 't1' });
+  assert.deepEqual(ui.state.data, citations);
+  await ui.open({ group: 'threadReceipts', id: 't1' });
+  assert.deepEqual(ui.state.data, receipts);
+  await ui.open({ group: 'threadAudio', id: 't1', query: { foo: 'bar' } });
+  assert.equal(ui.state.phase, 'ERROR');
+  assert.equal(ui.state.error.code, 'UNSUPPORTED_FILTER');
+});
+
+test('唯讀能力可讀 threadReceipts／threadCitations；旅客身分一律拒絕', async () => {
+  const readOnly = new Interaction();
+  await readOnly.connect(client({ '/v1/threads/t1/receipts': () => response({ receipts: [] }) }, merchantReadOnly), 'staff');
+  await readOnly.open({ group: 'threadReceipts', id: 't1' });
+  assert.equal(readOnly.state.phase, 'READY');
+  assert.deepEqual(readOnly.state.actions, []);
+  const denied = new Interaction();
+  await denied.connect(client({ '/v1/threads/t1/citations': () => response({ citations: [] }) }, traveler), 'traveler-1');
+  await denied.open({ group: 'threadCitations', id: 't1' });
+  assert.equal(denied.state.phase, 'DENIED');
+});
+
+test('分層備註由伺服器依 capability 先行過濾；用戶端對不同能力的結果各自忠實轉發，不自行重判', async () => {
+  const withInternal = { ...merchantWrite, capabilities: [...merchantWrite.capabilities, 'threads:internal'] };
+  const base = timelineFixture();
+  const note = { ...base.events[1], event_id: 'note-1', visibility: 'internal',
+    actor: { tenant_id: 'A', id: 'staff-9', actor_kind: 'EMPLOYEE' } };
+  const full = { ...base, events: [...base.events, note] };
+  const filtered = { ...base, has_omitted_items: true, view_state: 'PARTIAL' };
+  const privileged = new Interaction();
+  await privileged.connect(client({ '/v1/threads/t1/timeline': () => response(full) }, withInternal), 'staff');
+  await privileged.open({ group: 'thread', id: 't1' });
+  assert.ok(privileged.state.data.events.some(e => e.event_id === 'note-1'));
+  const restricted = new Interaction();
+  await restricted.connect(client({ '/v1/threads/t1/timeline': () => response(filtered) }, merchantWrite), 'staff');
+  await restricted.open({ group: 'thread', id: 't1' });
+  assert.ok(!restricted.state.data.events.some(e => e.event_id === 'note-1'));
+  assert.equal(restricted.state.phase, 'PARTIAL');
+});
+
+test('完整 human_workflow：claim → work.take-over → 真人回覆 → 轉接未接 → release → work.return-to-ai 回到新 epoch AI_ACTIVE；舊 AI 事件與未接通 session 均不得顯示為已完成', async () => {
+  let served = withOwnership({
+    ...timelineFixture(),
+    events: [{ event_id: 'ai-1', event_type: 'AI_RESPONSE', owner_epoch: 2,
+      actor: { tenant_id: 'A', id: 'ai-1', actor_kind: 'AI_AGENT' },
+      delivery_summary: { status: 'QUEUED', confirmed: false, work_notification_verified: false, attempts: [] } }],
+    sessions: [
+      timelineFixture().sessions[0],
+      { session_id: 's2', conversation_id: 'c2', channel_type: 'VOICE', account: { tenant_id: 'A', id: 'acct-1' },
+        provider_session_ref: 'ref-2', case: { tenant_id: 'A', id: 'case-1' }, consent: null,
+        raw_status: 'ACTIVE', connection_status: 'UNKNOWN', connected_confirmed: false,
+        connected_evidence_ref: null, provider_result_ref: null, connected_at: null,
+        audio: { playable: false, audio_ref: null, access_status: 'CONSENT_REQUIRED' } },
+    ],
+  }, { state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 2, human_connected: false,
+    handoff_attempt: null, accepted_evidence: null, connected_evidence: null });
+  const ui = new Interaction();
+  await ui.connect(client({
+    '/v1/threads/t1/timeline': () => response(served),
+    '/v1/threads/t1/claim': () => {
+      served = withOwnership(served, { state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' },
+        owner_epoch: 3, human_connected: true });
+      return response({ state: 'HUMAN_ACTIVE', owner_epoch: 3 });
+    },
+    '/v1/workbench/works/w1/status': () => response({ work_id: 'w1', status: 'IN_PROGRESS', work_type: 'BOOKING' }),
+    '/v1/workbench/works/w1/take-over': () => response({ accepted: true }),
+    '/v1/threads/t1/reply': options => {
+      const key = options.headers['Idempotency-Key'];
+      served = withOwnership({ ...served, events: [...served.events, { event_id: key, event_type: 'HUMAN_RESPONSE',
+        owner_epoch: 3, actor: { tenant_id: 'A', id: 'staff-1', actor_kind: 'EMPLOYEE' },
+        delivery_summary: { status: 'QUEUED', confirmed: false, work_notification_verified: false, attempts: [] } }] },
+        served.header.ownership);
+      return response({ event_id: key, status: 'QUEUED' });
+    },
+    '/v1/threads/t1/transfer': () => response({ state: 'REQUESTED', transfer_id: 'tr-1' }),
+    '/v1/threads/t1/release': () => {
+      served = withOwnership(served, { state: 'AI_RESUME_PENDING', owner_epoch: 4, human_connected: false });
+      return response({ state: 'AI_RESUME_PENDING', owner_epoch: 4 });
+    },
+    '/v1/workbench/works/w1/return-to-ai': () => {
+      served = withOwnership(served, { state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-2' },
+        owner_epoch: 5, human_connected: false });
+      return response({ owner_epoch: 5 });
+    },
+  }), 'staff');
+
+  await ui.open({ group: 'thread', id: 't1' });
+  assert.equal(ui.state.data.header.ownership.state, 'AI_ACTIVE');
+  await ui.submit(ui.state.token, 'claim', { expected_epoch: 2 });
+  await ui.open({ group: 'work', id: 'w1' });
+  assert.deepEqual(ui.state.actions.slice().sort(), ['return-to-ai', 'take-over']);
+  await ui.submit(ui.state.token, 'take-over', { case_id: 'case-1', reason: 'inbox' });
+  await ui.open({ group: 'thread', id: 't1' });
+  assert.equal(ui.state.data.header.ownership.state, 'HUMAN_ACTIVE');
+  await ui.submit(ui.state.token, 'reply', { expected_epoch: 3, causation_id: 'e1', text: '已為您查核保留' });
+  await ui.refresh();
+  await ui.submit(ui.state.token, 'transfer', { session_id: 's2' });
+  await ui.refresh();
+  // 轉接只拿到 REQUESTED，沒有真正接通證據，不得顯示為已接通。
+  const unanswered = ui.state.data.sessions.find(s => s.session_id === 's2');
+  assert.equal(unanswered.connection_status, 'UNKNOWN');
+  // 有完整接通證據的既有 session 照樣呈現 CONNECTED，兩者不得混淆。
+  const connected = ui.state.data.sessions.find(s => s.session_id === 's1');
+  assert.equal(connected.connection_status, 'CONNECTED');
+  // 接手後舊 AI 回合晚於現行 epoch，必須呈現 STALE 且未確認送達，不能顯示為已送出。
+  const staleAi = ui.state.data.events.find(e => e.event_id === 'ai-1');
+  assert.equal(staleAi.owner_epoch_status, 'STALE');
+  assert.equal(staleAi.delivery_summary.confirmed, false);
+  const humanReply = ui.state.data.events.find(e => e.event_type === 'HUMAN_RESPONSE');
+  assert.ok(humanReply);
+  assert.equal(humanReply.actor.id, 'staff-1');
+  await ui.submit(ui.state.token, 'release', { expected_epoch: 3 });
+  await ui.open({ group: 'work', id: 'w1' });
+  await ui.submit(ui.state.token, 'return-to-ai', { case_id: 'case-1', ai_proposal: {} });
+  await ui.open({ group: 'thread', id: 't1' });
+  assert.equal(ui.state.data.header.ownership.state, 'AI_ACTIVE');
+  assert.equal(ui.state.data.header.ownership.owner_epoch, 5);
+  assert.equal(ui.state.data.header.ownership.human_connected, false);
+});
+
+test('claim 的 POST 已生效但回應遺失：refresh 核對 owner_epoch 與租約狀態後解除卡住的 pending，不假裝已知結果', async () => {
+  let served = withOwnership(timelineFixture(),
+    { state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 1, human_connected: false,
+      handoff_attempt: null, accepted_evidence: null, connected_evidence: null });
+  const ui = new Interaction();
+  await ui.connect(client({
+    '/v1/threads/t1/timeline': () => response(served),
+    '/v1/threads/t1/claim': () => {
+      served = withOwnership(served, { state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' },
+        owner_epoch: 2, human_connected: true });
+      throw new TypeError('network lost after the server already committed the claim');
+    },
+  }), 'staff');
+  await ui.open({ group: 'thread', id: 't1' });
+  await ui.submit(ui.state.token, 'claim', { expected_epoch: 1 });
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  assert.deepEqual(ui.state.actions, []);
+  await ui.refresh();
+  assert.equal(ui.state.data.header.ownership.state, 'HUMAN_ACTIVE');
+  assert.equal(ui.state.data.header.ownership.owner_epoch, 2);
+  assert.equal(ui.state.pending, undefined);
+  assert.deepEqual(ui.state.actions, ['claim', 'release', 'reply', 'transfer']);
+});
+
+test('claim 確定未套用（owner_epoch 與租約狀態都未變）：refresh 核對後安全清除 pending，允許換新 key 重送', async () => {
+  const served = withOwnership(timelineFixture(),
+    { state: 'HUMAN_REQUESTED', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 1, human_connected: false,
+      handoff_attempt: { tenant_id: 'A', id: 'attempt-1' }, accepted_evidence: null, connected_evidence: null });
+  const ui = new Interaction();
+  await ui.connect(client({
+    '/v1/threads/t1/timeline': () => response(served),
+    '/v1/threads/t1/claim': () => { throw new TypeError('network lost before anything applied'); },
+  }), 'staff');
+  await ui.open({ group: 'thread', id: 't1' });
+  await ui.submit(ui.state.token, 'claim', { expected_epoch: 1 });
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  await ui.refresh();
+  assert.equal(ui.state.pending, undefined);
+  assert.deepEqual(ui.state.actions, ['claim', 'release', 'reply', 'transfer']);
+});
+
+test('release 的 POST 已生效但回應遺失：refresh 核對 owner_epoch 與租約狀態後解除卡住的 pending', async () => {
+  let served = withOwnership(timelineFixture(),
+    { state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' }, owner_epoch: 3, human_connected: true });
+  const ui = new Interaction();
+  await ui.connect(client({
+    '/v1/threads/t1/timeline': () => response(served),
+    '/v1/threads/t1/release': () => {
+      served = withOwnership(served, { state: 'AI_RESUME_PENDING', owner_epoch: 4, human_connected: false });
+      throw new TypeError('network lost after the server already committed the release');
+    },
+  }), 'staff');
+  await ui.open({ group: 'thread', id: 't1' });
+  await ui.submit(ui.state.token, 'release', { expected_epoch: 3 });
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  await ui.refresh();
+  assert.equal(ui.state.data.header.ownership.state, 'AI_RESUME_PENDING');
+  assert.equal(ui.state.data.header.ownership.owner_epoch, 4);
+  assert.equal(ui.state.pending, undefined);
+  assert.deepEqual(ui.state.actions, ['claim', 'release', 'reply', 'transfer']);
+});
+
+test('release 確定未套用（owner_epoch 與租約狀態都未變）：refresh 核對後安全清除 pending，允許換新 key 重送', async () => {
+  const served = withOwnership(timelineFixture(),
+    { state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' }, owner_epoch: 3, human_connected: true });
+  const ui = new Interaction();
+  await ui.connect(client({
+    '/v1/threads/t1/timeline': () => response(served),
+    '/v1/threads/t1/release': () => { throw new TypeError('network lost before anything applied'); },
+  }), 'staff');
+  await ui.open({ group: 'thread', id: 't1' });
+  await ui.submit(ui.state.token, 'release', { expected_epoch: 3 });
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  await ui.refresh();
+  assert.equal(ui.state.pending, undefined);
+  assert.deepEqual(ui.state.actions, ['claim', 'release', 'reply', 'transfer']);
+});
+
+test('reply 的 POST 已生效但回應遺失：refresh 比對 event_id 是否等於原 Idempotency-Key（即伺服器收據）解除 pending', async () => {
+  const fixture = timelineFixture();
+  let served = fixture;
+  const ui = new Interaction();
+  await ui.connect(client({
+    '/v1/threads/t1/timeline': () => response(served),
+    '/v1/threads/t1/reply': options => {
+      const key = options.headers['Idempotency-Key'];
+      served = { ...fixture, events: [...fixture.events, { ...fixture.events[1], event_id: key }] };
+      throw new TypeError('network lost after the server already committed the reply');
+    },
+  }), 'staff');
+  await ui.open({ group: 'thread', id: 't1' });
+  await ui.submit(ui.state.token, 'reply', { expected_epoch: 3, causation_id: 'e1', text: '已查核' });
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  await ui.refresh();
+  assert.equal(ui.state.pending, undefined);
+  assert.ok(ui.state.data.events.some(e => e.event_id !== 'e1' && e.event_id !== 'e2'));
+});
+
+test('reply 真的沒有生效時，refresh 查無對應 event_id，安全清除 pending 可換新 key 重送', async () => {
+  const fixture = timelineFixture();
+  const ui = new Interaction();
+  await ui.connect(client({
+    '/v1/threads/t1/timeline': () => response(fixture),
+    '/v1/threads/t1/reply': () => { throw new TypeError('network lost, nothing ever applied'); },
+  }), 'staff');
+  await ui.open({ group: 'thread', id: 't1' });
+  await ui.submit(ui.state.token, 'reply', { expected_epoch: 3, causation_id: 'e1', text: '已查核' });
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  await ui.refresh();
+  assert.equal(ui.state.pending, undefined);
+  assert.deepEqual(ui.state.actions, ['claim', 'release', 'reply', 'transfer']);
+});
+
+test('transfer 沒有可查核的收據：未確認前維持卡住，不得只靠猜測解除（已知缺口，見 timeline.md）', async () => {
+  const fixture = timelineFixture();
+  const ui = new Interaction();
+  await ui.connect(client({
+    '/v1/threads/t1/timeline': () => response(fixture),
+    '/v1/threads/t1/transfer': () => { throw new TypeError('network lost'); },
+  }), 'staff');
+  await ui.open({ group: 'thread', id: 't1' });
+  await ui.submit(ui.state.token, 'transfer', { session_id: 's1' });
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  await ui.refresh();
+  assert.ok(ui.state.pending.unknown);
+  assert.deepEqual(ui.state.actions, []);
+});
+
+test('claim 送出中被撤權，直接進入 DENIED，不停留在 Thread 的 pending', async () => {
+  const fixture = timelineFixture();
+  const ui = new Interaction();
+  await ui.connect(client({
+    '/v1/threads/t1/timeline': () => response(fixture),
+    '/v1/threads/t1/claim': () => response({ code: 'SCOPE_DENIED' }, 403),
+  }), 'staff');
+  await ui.open({ group: 'thread', id: 't1' });
+  await ui.submit(ui.state.token, 'claim', { expected_epoch: 3 });
+  assert.equal(ui.state.phase, 'DENIED');
+});
+
+test('商家切店時，正在查看的 Thread 不得保留，須回到新店總覽且不沿用舊店資料', async () => {
+  const fixture = timelineFixture();
+  const shopB = { tenant_id: 'B', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
+  const ui = new Interaction();
+  await ui.connect(client({ '/v1/threads/t1/timeline': () => response(fixture) }), 'staff');
+  await ui.open({ group: 'thread', id: 't1' });
+  assert.equal(ui.state.data.header.tenant_id, 'A');
+  await ui.switchStore(client({ '/v1/workbench/home': () => response({ items: [] }) }, shopB), 'B');
+  assert.equal(ui.state.context.tenant_id, 'B');
+  assert.equal(ui.state.route.group, 'home');
+});
+
+test('開啟 Thread 帶 focus 三元組，返回時依觸發元件是否仍存在解析到原點或備援', async () => {
+  const fixture = timelineFixture();
+  const focus = { entry: 'thread-claim-button', trigger: 'thread-row-t1', fallback: 'thread-list-heading' };
+  const ui = new Interaction();
+  await ui.connect(client({
+    '/v1/workbench/home': () => response({ items: [{ id: 't1' }] }),
+    '/v1/threads/t1/timeline': () => response(fixture),
+  }), 'staff');
+  await ui.open({ group: 'home' });
+  await ui.open({ group: 'thread', id: 't1' }, focus);
+  assert.equal(ui.state.focus, 'thread-claim-button');
+  await ui.back(() => true);
+  assert.equal(ui.state.route.group, 'home');
+  assert.equal(ui.state.focus, 'thread-row-t1');
+  await ui.open({ group: 'thread', id: 't1' }, focus);
+  await ui.back(() => false);
+  assert.equal(ui.state.focus, 'thread-list-heading');
 });

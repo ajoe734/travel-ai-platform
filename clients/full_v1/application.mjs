@@ -114,6 +114,16 @@ export function application(fetchSession, domains = {}) {
           if (canWrite) actions = ['claim', 'release', 'reply', 'transfer'];
           return { data, actions, version: String(data.header.revision), view_state: data.view_state };
         }
+        // 唯讀分支：伺服器既有 _READS（audio／citations／receipts）本卡才接線，用於分層錄音存取、
+        // 引用與送達收據呈現；不重算授權，直接轉發同一受管入口的既有唯讀動作。
+        case 'threadAudio':
+        case 'threadCitations':
+        case 'threadReceipts': {
+          check(!Object.keys(query).length, 'UNSUPPORTED_FILTER');
+          const action = { threadAudio: 'audio', threadCitations: 'citations', threadReceipts: 'receipts' }[group];
+          data = await request('threads/' + segment(id) + '/' + action);
+          return { data, actions: [], view_state: 'READY' };
+        }
         case 'partner': data = await request('partner/workbench/query', query); break;
         case 'travelerWork': data = await request('traveler/works/' + segment(id)); break;
         case 'home':

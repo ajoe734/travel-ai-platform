@@ -445,20 +445,27 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
 ### 接線範圍
 
 - `clients/full_v1/forms.mjs` 新增 `groups.thread`：`claim`（`expected_epoch`）、`release`
-  （`expected_epoch`）、`reply`（`expected_epoch causation_id text`）、`transfer`（`session_id`）。
+  （`expected_epoch`）、`reply`（`expected_epoch causation_id text`）、`transfer`（`session_id`）；
+  另新增三個唯讀 group `threadAudio`／`threadCitations`／`threadReceipts`（空物件，無寫入動作）。
   `validate()` 對 `expected_epoch` 改走整數檢查（`Number.isSafeInteger(value) && value >= 1`），
   不套用其餘欄位的非空字串規則。
-- `clients/full_v1/interaction.mjs` 的 `scoped` 集合加入 `thread`，強制開啟時必須帶 Thread id。
+- `clients/full_v1/interaction.mjs` 的 `scoped` 集合加入 `thread`／`threadAudio`／`threadCitations`／
+  `threadReceipts`，強制開啟時必須帶 Thread id。
 - `clients/full_v1/application.mjs`：
   - `read()` 新增 `thread` case，呼叫 `GET /v1/threads/{id}/timeline`，禁止任何 `query`
     （與受管入口「禁止 query」的規則一致，否則回 `UNSUPPORTED_FILTER` 且不發送請求）；
     回傳值即為伺服器投影本身，`actions` 僅在 `workbench:write` 時提供四個動作，交由既有
     `projection()` 的通用 `view_state`／`actions` 檢查把關，未新增 thread 專屬的內容檢查。
+  - 新增 `threadAudio`／`threadCitations`／`threadReceipts` 三個唯讀 case，分別呼叫既有
+    `services/application/threads.py:_READS` 的 `audio`／`citations`／`receipts` 動作（#406 已
+    交付、本卡才接線），同樣禁止 `query`，沒有 `actions`。
   - `command()` 新增 `thread` 分支，直接打 `POST /v1/threads/{id}/{action}`；沿用
     `Interaction.submit()` 既有的 `crypto.randomUUID()` Idempotency-Key 機制，未另外實作。
 - 沒有新增 UI 元件、CSS 或畫面路由；本卡維持無頭 controller 的既有範圍，與 FV1-INTERACTION-DESIGN
   先前「未完成／待實作驗證」的結論（[互動元件與證據對照](../ux/unified-conversation/interaction-evidence.md)
-  UCV-10 列）一致——本卡把 Timeline 讀寫接線補齊，畫面與真實瀏覽器／裝置驗收仍待母卡後續接回。
+  UCV-10 列）一致——本卡把 Timeline 讀寫與分層錄音／引用／收據接線補齊，畫面與真實瀏覽器／裝置
+  驗收仍待母卡後續接回。事件正文（`content_ref`）仍無可讀端點，列為缺口交 Supervisor 協調，見
+  [時間線消費契約](../../specs/full_v1/application/timeline.md)「已知缺口：事件正文」一節。
 
 ### human_workflow 與 AI 恢復邊界
 
@@ -469,14 +476,38 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
 多餘欄位由伺服器既定地回 `INVALID_REQUEST`（`_COMMANDS["transfer"]={"session_id"}` 的集合比對），
 用戶端不吞掉此錯誤，原樣呈現為 `ERROR` 階段。
 
+**有活動 Work 時，`claim`／`release` 之間必須插入既有 `groups.work` 的 `take-over`**（修訂：先前
+版本本節遺漏此步驟）。`work.return-to-ai` 要求 Case `current_owner` 已是本人 `EMPLOYEE` 且存在
+吻合的 `work.taken_over` 快照，只有 `take-over` 會建立這個快照；正確順序是
+`thread.claim → work.take-over → …→ thread.release → work.return-to-ai`，對照既有
+`tests/db/full_v1_application/test_thread_http.py:test_line_voice_http_replay_takeover`（本卡
+未改動，僅引用其既有流程）。本卡新增 `thread_timeline.test.mjs` 的端對端測試覆蓋完整順序，包含
+轉接未接（`REQUESTED` 不等於接通）、接手後舊 AI 回合標記 `STALE` 且不得顯示為已送達。
+
+**`CHECK_ORIGINAL` 收據查核**（修訂：先前版本 `thread` 的 `claim`／`release`／`reply` 在回應遺失
+後會永久卡在 `actions=[]`，因為 `groups.thread` 沒有 `verify`／`reconcile` 動作，而伺服器投影也
+沒有通用的 `resolved_key` 欄位）。`interaction.mjs` 新增 `threadReconciliation()`：`reply` 核對
+Idempotency-Key 是否等於下次重讀時 `events[].event_id`（伺服器把該 key 直接寫入當事件 id，事件
+只增不改，查無則確定未套用）；`claim`／`release` 核對重讀後 `header.ownership.owner_epoch`／
+`state` 相對原 `expected_epoch` 的轉移形狀。兩者都只在能「確定完成」或「確定未套用」時才解除
+`pending`，其餘情形維持卡住。`transfer` 沒有可查核的收據，維持卡住為已知缺口；
+`claim`／`release` 的核對也因 `/v1/context` 不含呼叫者 `actor_id` 而無法比對 owner 身分，同為已知
+缺口——兩者詳見[時間線消費契約](../../specs/full_v1/application/timeline.md)「錯誤復原」一節，
+修正需要異動共用的 `services/application/http.py` 或新增伺服器端讀取動作，非本卡 `write_scopes`，
+交 Supervisor 協調後續任務。
+
 ### access_controls
 
 逐字稿可見（`content_available`）與錄音可播放（`audio.playable`／`access_status`）是投影中两個
 獨立欄位，用戶端只轉發、不互相推論；`owner_epoch_status`（`STALE`／`CURRENT`／`UNKNOWN`）與
 `connection_status`／`human_connected` 同樣原樣呈現，不由前端依據其餘欄位重新判斷「已接通」或
 「現行回合」。身分程度、個資與內部備註的分層由 `header.identity`、事件 `visibility` 既有欄位
-承載，一樣不經用戶端改寫。手機、鍵盤焦點、縮放、換帳號與無音訊替代等實機驗收項，因本卡未新增
-畫面元件，維持母卡既有的「未執行」紀錄，不在此重複宣告通過。
+承載，一樣不經用戶端改寫；本卡新增測試覆蓋同一 fixture 在不同 capability（如 `threads:internal`）
+下各自的伺服器回應，確認用戶端對兩者都忠實轉發、不自行重判。新增 `threadAudio` 讀取分支讓錄音
+`playable=false` 時的無音訊替代有正式呼叫端可取得資料。手機／桌面實際渲染、CSS／breakpoint、
+縮放下的版面與真實鍵盤焦點可見性，因本卡未新增畫面元件，維持母卡既有的「未執行」紀錄；鍵盤
+焦點回返的「邏輯」（`open(route,focus)`／`back()` 的 entry/trigger/fallback 解析）套用在 `thread`
+路由已有無頭測試覆蓋，換帳號（`switchStore`）與撤權（`revoke`）同樣已覆蓋。
 
 ### 驗收證據
 
@@ -489,10 +520,17 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
 | transfer 多餘欄位由伺服器拒絕時如實呈現失敗 | 同檔第 7 項 | 通過 | 真實供應商路由 |
 | 逐字稿可見≠可播音檔、owner_epoch 過期狀態原樣呈現 | 同檔第 8 項 | 通過 | 真人耳朵核對音檔內容 |
 | 重整重讀伺服器投影，release 僅達 AI_RESUME_PENDING | 同檔第 9 項 | 通過 | `work.return-to-ai` 正式交易邊界 |
+| `threadAudio`／`threadCitations`／`threadReceipts` 忠實轉發、禁止 query、唯讀能力可讀、旅客拒絕 | 同檔「threadAudio…」「唯讀能力可讀…」兩項 | 通過 | 正式瀏覽器渲染、真實錄音內容 |
+| 分層備註依 capability 由伺服器先行過濾，用戶端對不同結果各自忠實轉發 | 同檔「分層備註由伺服器依 capability…」項 | 通過 | 實際權限系統核發 capability |
+| 完整 `claim → work.take-over → 回覆 → 轉接未接 → release → work.return-to-ai`，新 epoch `AI_ACTIVE`、舊 AI 事件與未接通 session 不顯示為已完成 | 同檔「完整 human_workflow…」項 | 通過 | PG、真實語音 Gateway、供應商收據 |
+| `claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 用收據查核解除（確定完成或確定未套用兩種結果），`transfer` 無收據維持卡住 | 同檔「claim 的 POST 已生效…」「claim 確定未套用…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 真的沒有生效…」「transfer 沒有可查核的收據…」七項 | 通過 | `/v1/context` 的 `actor_id` 缺口、真實網路中斷時序 |
+| claim 送出中撤權進 DENIED；切店不沿用舊店 Thread；focus 三元組回返到觸發點或備援 | 同檔「claim 送出中被撤權…」「商家切店時…」「開啟 Thread 帶 focus 三元組…」三項 | 通過 | 真實瀏覽器焦點可見性、手機單手操作、縮放 |
 
-`node --test tests/full_v1_interaction/thread_timeline.test.mjs` 得 9 項通過，退出碼 0（Node
-24.22.3）。`node --test tests/full_v1_interaction/*.test.mjs` 合計 57 項通過，退出碼 0，含既有
-J-01～16 與其餘群組 48 項回歸，數量不變。`python3 scripts/validate_repository.py` 結果與完整候選
-SHA、退出碼見本卡 handoff。僅驗證合成資料與無頭 controller 的轉發行為；未執行母卡既有 Python
-觀測套件（本卡未改動其任何檔案）、瀏覽器、裝置、PostgreSQL、真實語音 Gateway、供應商或上線驗收。
+`node --test tests/full_v1_interaction/thread_timeline.test.mjs` 得 23 項通過，退出碼 0（Node
+24.22.3）。`node --test tests/full_v1_interaction/*.test.mjs` 合計 71 項通過，退出碼 0，含既有
+J-01～16 與其餘群組 48 項回歸，數量不變。`node tests/prototype-regression.cjs`（18 項）、
+`node tests/workbench_frontend_test.cjs`（11 項）確認與本卡無關的既有前端回歸未受影響。
+`python3 scripts/validate_repository.py` 結果與完整候選 SHA、退出碼見本卡 handoff。僅驗證合成
+資料與無頭 controller 的轉發行為；未執行母卡既有 Python 觀測套件（本卡未改動其任何檔案）、
+瀏覽器、裝置、PostgreSQL、真實語音 Gateway、供應商或上線驗收。
 VOICE-E2E-TRAVEL-01 另行追蹤正式整合與各環境缺件。
