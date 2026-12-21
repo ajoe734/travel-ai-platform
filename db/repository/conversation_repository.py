@@ -38,7 +38,7 @@ def register_session(conn, *, thread_id, conversation_id, session_id, account_id
         room = (tenant, conversation_id, thread_id, account_id, channel, external_ref)
         conn.execute("INSERT INTO channel_conversation VALUES (%s,%s,%s,%s,%s,%s) "
                      "ON CONFLICT (tenant_id,id) DO NOTHING", room)
-        if not conn.execute("""SELECT FROM channel_conversation WHERE
+        if not conn.execute("""SELECT 1 FROM channel_conversation WHERE
                 (tenant_id,id,thread_id,account_id,channel,external_ref)=(%s,%s,%s,%s,%s,%s)""", room).fetchone():
             raise ValueError("conversation binding")
         conn.execute("INSERT INTO channel_session VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
@@ -127,7 +127,7 @@ def append_event(conn, *, thread_id, account_id, expected_revision, event):
     for evidence in event.get("evidence_links", []):
         source = evidence["source"]
         if source["scope"]["id"] != tenant or not conn.execute(
-                """SELECT FROM source_version v JOIN source_account a
+                """SELECT 1 FROM source_version v JOIN source_account a
                    ON (a.tenant_id,a.id)=(v.tenant_id,v.account_id)
                    WHERE v.tenant_id=%s AND v.account_id=%s AND a.source_id=%s AND v.external_ref=%s
                      AND v.source_revision=%s AND v.purpose=%s AND v.observed_at=%s AND v.usage=%s""",
@@ -143,7 +143,7 @@ def append_event(conn, *, thread_id, account_id, expected_revision, event):
         if lease != (event["actor"]["actor_id"], event.get("owner_epoch"), state, True):
             raise PermissionError("reply lease")
     if kind == "TOOL_RECEIPT" and not conn.execute(
-            """SELECT FROM execution_task WHERE tenant_id=%s AND id=%s AND work_id=%s
+            """SELECT 1 FROM execution_task WHERE tenant_id=%s AND id=%s AND work_id=%s
                AND operation=%s AND business_key=%s AND request_hash=%s""",
             (tenant, event["task"]["id"], event["work"]["id"], event["operation"],
              event["business_key"], event["request_hash"])).fetchone():

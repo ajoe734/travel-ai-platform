@@ -14,6 +14,13 @@ def issue_grant(conn, link, *, session_id):
     _validate("ChannelIdentityLink", link, tenant)
     identity, challenge = link["identity"], link["challenge"]
     _check_identity(link, dict(link, **identity, link_revision=identity["revision"]), _now(conn))
+    # 本地私密資源須屬於本案。外部資源需由上層另行解析成已驗證的本地關聯。
+    case, resource = link["case"]["id"], link["resource"]["id"]
+    if resource != case and not conn.execute(
+            """SELECT 1 FROM order_record WHERE tenant_id=%s AND case_id=%s AND id=%s
+               UNION ALL SELECT 1 FROM work WHERE tenant_id=%s AND case_id=%s AND id=%s""",
+            (tenant, case, resource, tenant, case, resource)).fetchone():
+        raise PermissionError("resource")
     row = conn.execute(
         """INSERT INTO session_grant
            SELECT l.tenant_id,%s,s.id,l.case_id,l.conversation_id,l.id,l.revision,l.channel_identity_id,

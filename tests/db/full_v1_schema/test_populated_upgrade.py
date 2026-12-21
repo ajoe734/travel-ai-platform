@@ -110,6 +110,9 @@ def test_populated_upgrade_preserves_evidence(upgrade_database):
         ):
             history = upgrade(target, expected_new, history)
             assert _snapshot(conn) == baseline
+        assert conn.execute("SELECT tenant_id::text,case_id::text FROM thread_case ORDER BY tenant_id,case_id").fetchall() == [
+            (row[0]["tenant_id"], row[0]["id"]) for row in baseline["case_record"]
+        ]
 
 
 def test_thread_backfill_and_refusal(upgrade_database):

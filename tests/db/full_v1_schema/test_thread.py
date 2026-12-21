@@ -104,6 +104,8 @@ def test_rebuild_and_revoke(conn, stores, app_database_url):
         args = dict(thread_id=thread, case_id=x["case"], session_id=sid, subject_id=subject,
                     channel_identity_id=link["identity"]["channel_identity"]["id"],
                     resource_id=x["order"], purpose="BOOK")
+        with pytest.raises(PermissionError, match="resource"):
+            thread_scope.issue_grant(conn, dict(link, resource=ref(x, other["order"])), session_id=sid)
         expected = repo.replay(conn, **args)
         assert [r["content_ref"] for r in expected] == [e["content_ref"] for e in events]
         for change in (dict(case_id=second), dict(subject_id=uid()), dict(purpose="FAQ"),
@@ -218,3 +220,22 @@ def test_provider_retry_and_conflict(conn, stores):
         assert conn.execute("SELECT processing_status FROM inbox_event").fetchall() == [("QUARANTINED",)]
         assert conn.execute("SELECT conflicting_hash FROM inbox_event_conflict").fetchall() == [("f"*64,)]
         assert conn.execute("SELECT id::text FROM conversation_event").fetchall() == [(event["event_id"],)]
+
+
+def test_membership_boundary_and_foreign_account(conn, stores, admin_database_url):
+    actor, x, other = stores
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        _, account, _ = room(conn, x, "WEB", uid(), [x["case"]])
+    with full_v1.store_transaction(conn, tenant_id=other["store"], actor_id=actor):
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            repo.register_session(conn, thread_id=uid(), conversation_id=uid(), session_id=uid(),
+                                  account_id=account, channel="WEB", external_ref="room", provider_ref="test",
+                                  case_ids=[other["case"]])
+        assert not conn.execute("SELECT * FROM conversation_thread").fetchall()
+    with psycopg.connect(admin_database_url) as admin:
+        admin.execute("UPDATE store_membership SET revoked_at=now() WHERE tenant_id=%s", (x["store"],))
+    with pytest.raises(PermissionError, match="store"):
+        with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+            pytest.fail("revoked membership")
+    with db.tenant_transaction(conn, x["store"]):
+        assert not conn.execute("SELECT id FROM channel_session").fetchall()
