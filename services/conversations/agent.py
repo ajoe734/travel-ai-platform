@@ -29,6 +29,16 @@ def _snapshot(conn, read):
     view = deepcopy(read(conn))
     b = view.binding
     lease = ownership.locked_lease(conn, b["thread"]["id"])
+    # session_grant 驗證身分與資源，另在主線鎖內核對會話歸屬與事件版本。
+    if not conn.execute(
+            """SELECT 1 FROM channel_session s
+                WHERE s.tenant_id=%s AND s.id=%s AND s.thread_id=%s AND s.conversation_id=%s
+                  AND (s.case_id IS NULL OR s.case_id=%s)
+                  AND (SELECT max(sequence) FROM conversation_event e
+                       WHERE e.tenant_id=s.tenant_id AND e.thread_id=s.thread_id)=%s""",
+            (tenant, b["session"]["id"], b["thread"]["id"], b["conversation"]["id"],
+             b["case"]["id"], b["thread_revision"])).fetchone():
+        raise ValueError("session or thread revision")
     identity = authorize_current_link(b, tenant_id=tenant, read_current=PostgresIdentityLinkReader(conn, b))
     context = build_agent_context(tenant_id=tenant, environment=env, binding=b, lease=lease,
                                   link=identity.link, now=identity.now, events=view.events,
@@ -62,6 +72,7 @@ def _match(task, proposal, operation):
             or task["request_hash"] != operation["request_hash"] or task["request_hash"] != proposal["request_hash"]
             or str(task["tenant_id"]) != b["tenant_id"] or str(task["work_id"]) != b["work"]["id"]
             or snapshot["case_id"] != b["case"]["id"] or snapshot["subject"]["actor_id"] != b["subject"]["id"]
+            or snapshot["target_revision"] != operation["target_revision"]
             or snapshot["work_revision"] != b["work_revision"] or task["owner_revision"] != b["owner_revision"]
             or b["resource"]["id"] not in (snapshot["case_id"], str(task["work_id"]), snapshot["order_id"])
             or b["purpose"] != "BOOK" or any(operation[k] != b[k] for k in ("resource", "demand_revision"))):
@@ -71,13 +82,34 @@ def _match(task, proposal, operation):
 class _Booking(FulfillmentService):
     """在 worker 自己的 TX1 內追加檢查。沿用原批准、claim、外部 I/O 和查核。"""
 
-    def __init__(self, *, guard, **kwargs):
+    def __init__(self, *, guard, record, **kwargs):
         super().__init__(**kwargs)
         self.guard = guard
+        self.record = record
+        self.receipt = None
 
     def _assert_booking_binding(self, conn, tenant_id, task):
-        self.guard(conn, task)
-        return super()._assert_booking_binding(conn, tenant_id, task)
+        verify = super()._assert_booking_binding
+        return self.guard(conn, task, lambda: verify(conn, tenant_id, task))
+
+    def _mark_unknown(self, conn, **kwargs):
+        # 逾時與已知等待也必須在 TX2 內與觀察一起提交，不能在釋放租約後猜最後一次嘗試。
+        task, work = super()._mark_unknown(conn, **kwargs)
+        attempts = execution_repository.list_attempts_for_task(
+            conn, tenant_id=kwargs["tenant_id"], task_id=task["id"])
+        attempt = _only(a for a in attempts if a["fence_token"] == kwargs["fence_token"])
+        if attempt["request_hash"] != task["request_hash"]:
+            raise ValueError("attempt")
+        status = {"WAITING": "PENDING", "UNKNOWN": "UNKNOWN"}[task["status"]]
+        self.receipt = self.record(conn, task, attempt["id"], status, None)
+        return task, work
+
+    def _apply_dispatch_result(self, conn, **kwargs):
+        outcome = super()._apply_dispatch_result(conn, **kwargs)
+        if outcome["outcome"] in ("SUCCEEDED", "FAILED"):
+            self.receipt = self.record(conn, outcome["task"], kwargs["attempt_id"],
+                                       outcome["outcome"], outcome.get("evidence"))
+        return outcome
 
 
 def _append_receipt(conn, row):
@@ -122,6 +154,11 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
     check_agent_output(output)
     tool = output.get("tool")
     b = view.binding
+    if tool in (None, "knowledge.search", "quote.lookup", "receipt.lookup") or context["receipts"]:
+        with transaction() as conn:
+            current, refreshed, identity = _snapshot(conn, read)
+            if refreshed != context or current.receipts != view.receipts:
+                raise ValueError("stale turn")
     if tool is None:
         return dict(binding=b, output=output)
     if tool in ("knowledge.search", "quote.lookup"):
@@ -130,18 +167,22 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
         return read_tool(context, output)
 
     scope = dict(tenant_id=b["tenant_id"], environment=b["environment"])
-    if tool == "receipt.lookup" or context["receipts"] and not context["open_proposals"]:
+    # 新提案不能繞過同範圍內仍未決的操作。多筆無法唯一選取時拒絕。
+    unresolved = any(r.read_binding == b and r.result["receipt"] in context["receipts"]
+                     and r.result["status"] in ("PENDING", "UNKNOWN", "ACCEPTED") for r in view.receipts)
+    if tool == "receipt.lookup" or unresolved or (context["receipts"] and not context["open_proposals"]):
         old = _receipt(view, context)
         if old.result["status"] != "UNKNOWN" or tool != "receipt.lookup":
             return old.result
         proposal, operation = old.accepted, old.operation
 
-        def guard(conn, task):
+        def guard(conn, task, verify):
             _match(task, proposal, operation)
             current, rebuilt, _ = _snapshot(conn, read)
             if task["status"] != "UNKNOWN" or current.binding != b or _receipt(current, rebuilt) != old:
                 raise ValueError("stale receipt")
-        action = "reconcile_booking"
+            return verify()
+        action = _Booking.reconcile_booking
     else:
         proposal, operation = _proposal(view, context), view.operation
         if not operation or operation["actor"] != operation["ownership"]["owner"]:
@@ -149,35 +190,32 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, **worker):
 
         def reload_authority(conn, binding):
             current, rebuilt, fresh = _snapshot(conn, read)
+            if rebuilt != context or current.receipts != view.receipts:
+                raise ValueError("stale booking context")
             check_operation_snapshot(operation, current.operation, **scope)
             return dict(context=rebuilt, link=fresh.link, ownership=current.operation["ownership"],
                         proposal=_proposal(current, rebuilt))
 
-        def guard(conn, task):
+        def guard(conn, task, verify):
             _match(task, proposal, operation)
-            ownership.commit_ai_tool(conn, proposal=proposal, reload_authority=reload_authority,
-                                     submit=lambda c, p: None)
-        action = "dispatch_booking"
+            return ownership.commit_ai_tool(conn, proposal=proposal, reload_authority=reload_authority,
+                                            submit=lambda c, p: verify())
+        action = _Booking.dispatch_booking
 
-    service = _Booking(guard=guard, **worker)
-    args = dict(tenant_id=b["tenant_id"], task_id=operation["task"]["id"])
-    observed = getattr(service, action)(None, **args, holder=holder, now=identity.now)
-    status = observed["outcome"]
-    if status == "STILL_UNKNOWN":
-        status = "UNKNOWN"
-    if status not in ("SUCCEEDED", "FAILED", "UNKNOWN", "PENDING"):
-        raise ValueError("no new observation")
-    _match(observed["task"], proposal, operation)
-    with transaction() as conn:
-        attempts = execution_repository.list_attempts_for_task(conn, **args)
-        attempt = attempts[-1]
-        if attempt["request_hash"] != proposal["request_hash"]:
-            raise ValueError("attempt")
-        ref = dict(tenant_id=b["tenant_id"], id=str(attempt["id"]))
+    def record(conn, task, attempt_id, status, evidence):
+        _match(task, proposal, operation)
+        ref = dict(tenant_id=b["tenant_id"], id=str(attempt_id))
         result = dict(schema_version="1.1", tenant_id=b["tenant_id"], status=status, receipt=ref,
-                      evidence_ref=dict(ref, id=str(observed.get("evidence", ref)["id"])),
+                      evidence_ref=dict(ref, id=str(evidence["id"])) if evidence else ref,
                       **{k: proposal[k] for k in ("binding", "proposal", "proposal_revision", "request_hash")},
                       **{k: operation[k] for k in ("task", "operation", "business_key")})
         check_tool_result(result, accepted=proposal, operation=operation, **scope)
         _append_receipt(conn, ScopedReceipt(b, result, proposal, operation))
-    return result
+        return result
+
+    service = _Booking(guard=guard, record=record, **worker)
+    action(service, None, tenant_id=b["tenant_id"], task_id=operation["task"]["id"],
+           holder=holder, now=identity.now)
+    if service.receipt is None:
+        raise ValueError("no new observation")
+    return service.receipt
