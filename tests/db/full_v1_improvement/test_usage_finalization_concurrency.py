@@ -456,15 +456,22 @@ def test_concurrent_conflicting_finalization_waits_on_lock_then_rejects_the_lose
         incomplete = _create_incomplete(setup_conn, work_id=work_a, usage_id=usage_id, observed_at=base_at)
 
     finalize_at = base_at + timedelta(seconds=5)
+    # Both sides submit the SAME provider_usage_ref and differ ONLY in
+    # amount_minor_units. ``_same_cost`` (db/repository/billing_repository.py)
+    # compares both fields; if it ever stopped comparing amount while still
+    # comparing the ref, a ref-driven rejection would mask that regression.
+    # Varying the ref alongside the amount (as a prior revision of this test
+    # did) cannot distinguish the two -- the loser would be rejected either way.
+    shared_ref = f"prov:cc:conflict:{usage_id}"
     leader_args = dict(
         work_id=work_a, usage_id=usage_id, amount_minor_units=leader_amount,
         currency="TWD", currency_scale_ref=_TWD_SCALE,
-        provider_usage_ref=f"prov:cc:conflict:{leader_amount}", observed_at=finalize_at,
+        provider_usage_ref=shared_ref, observed_at=finalize_at,
     )
     follower_args = dict(
         work_id=work_a, usage_id=usage_id, amount_minor_units=follower_amount,
         currency="TWD", currency_scale_ref=_TWD_SCALE,
-        provider_usage_ref=f"prov:cc:conflict:{follower_amount}", observed_at=finalize_at,
+        provider_usage_ref=shared_ref, observed_at=finalize_at,
     )
 
     with (
@@ -493,12 +500,14 @@ def test_concurrent_conflicting_finalization_waits_on_lock_then_rejects_the_lose
         rows = {r["id"]: r for r in _raw_cost_rows(session_check, scope_a)}
         # Exactly one effective ACTUAL exists; the rejected loser never persisted a row,
         # and the original INCOMPLETE evidence row is untouched regardless of which
-        # amount led.
+        # amount led. Both sides shared the same provider_usage_ref, so this
+        # rejection is attributable only to the amount mismatch.
         assert set(rows) == {incomplete["id"], leader["id"]}
         assert rows[incomplete["id"]]["cost_status"] == "INCOMPLETE"
         assert rows[incomplete["id"]]["amount_minor_units"] is None
         assert rows[leader["id"]]["cost_status"] == "ACTUAL"
         assert rows[leader["id"]]["amount_minor_units"] == leader_amount
+        assert rows[leader["id"]]["provider_usage_ref"] == shared_ref
         assert rows[leader["id"]]["supersedes_cost_id"] == incomplete["id"]
 
         # Replaying the loser's content after reconnect still conflicts; the winner is untouched.
@@ -654,6 +663,43 @@ def test_reconnect_preserves_missing_then_finalized_cost_without_double_counting
         assert prof_unknown_before["coverage"]["missing_costs"] == {"query": 1}
         assert prof_unknown_before["coverage"]["unpriced_non_order_cost_source_ids"] == [incomplete["id"]]
         assert prof_unknown_before["coverage"]["complete"] is False
+
+        # The TWD technical-cost axis for the one converted order has no
+        # ACTUAL cost yet. known_cost must stay None here -- never the
+        # WORK_COMPLETED business fee (25), which is a separate ledger
+        # (business_fee_charge) outside operational_cost_record entirely.
+        prof_twd_before = next(
+            r for r in period1_before
+            if r["metric_key"] == "known_cost_contribution" and r["numerator"]["currency"] == "TWD"
+        )
+        assert prof_twd_before["numerator"]["known_cost"] is None
+        assert prof_twd_before["numerator"]["value"] is None
+        assert prof_twd_before["coverage"]["missing_costs"] == {"non_order_currency_unknown": 1}
+        assert prof_twd_before["coverage"]["non_order_cost_source_ids"] == []
+        assert prof_twd_before["denominator"] == {"value": 1, "unit": "orders"}
+
+        # The other three improvement axes (Revenue/Operations/Customer) must
+        # also be exercised: an assertion suite that only reads
+        # known_cost_contribution would still pass if these axes' outputs
+        # were silently dropped or miscomputed.
+        rev_twd_before = next(
+            r for r in period1_before
+            if r["metric_key"] == "refund_adjusted_revenue" and r["numerator"]["currency"] == "TWD"
+        )
+        assert rev_twd_before["numerator"] == {
+            "value": 1000, "revenue": 1000, "refund": 0,
+            "currency": "TWD", "currency_scale_ref": _TWD_SCALE, "unit": "minor",
+        }
+        assert rev_twd_before["denominator"] == {"value": 1, "unit": "orders"}
+
+        ops_before = next(r for r in period1_before if r["metric_key"] == "fully_automated_rate")
+        assert ops_before["numerator"] == {"value": 1, "released_minutes": None}
+        assert ops_before["denominator"] == {"value": 1, "unit": "eligible_work"}
+
+        cust_before = next(r for r in period1_before if r["metric_key"] == "resolution_rate")
+        assert cust_before["numerator"] == {"value": None}
+        assert cust_before["denominator"] == {"value": 0, "unit": "cases_with_known_resolution"}
+        assert cust_before["coverage"]["total_cases"] == 1
     finally:
         conn_before.close()
 
@@ -739,6 +785,59 @@ def test_reconnect_preserves_missing_then_finalized_cost_without_double_counting
         ]
         assert p2_twd["coverage"]["unpriced_non_order_cost_source_ids"] == []
         assert p2_twd["coverage"]["missing_costs"] == {}
+
+        # The closed period 1's TWD technical-cost axis is unchanged by the
+        # period-2 correction: known_cost stays None, never the correction's 9
+        # nor the WORK_COMPLETED business fee's 25.
+        p1_twd = next(
+            r for r in period1_after
+            if r["metric_key"] == "known_cost_contribution" and r["numerator"]["currency"] == "TWD"
+        )
+        assert p1_twd["numerator"] == prof_twd_before["numerator"]
+        assert p1_twd["coverage"]["missing_costs"] == {"non_order_currency_unknown": 1}
+        assert p1_twd["coverage"]["non_order_cost_source_ids"] == []
+
+        # The other three axes must agree identically between the pre- and
+        # post-finalize snapshots of the already-closed period 1 -- the later
+        # correction must not retroactively recompute period 1's order
+        # revenue, automated-work count or case-resolution count.
+        rev_twd_after_p1 = next(
+            r for r in period1_after
+            if r["metric_key"] == "refund_adjusted_revenue" and r["numerator"]["currency"] == "TWD"
+        )
+        assert rev_twd_after_p1["numerator"] == rev_twd_before["numerator"]
+        assert rev_twd_after_p1["denominator"] == rev_twd_before["denominator"]
+
+        ops_after_p1 = next(r for r in period1_after if r["metric_key"] == "fully_automated_rate")
+        assert ops_after_p1["numerator"] == ops_before["numerator"]
+        assert ops_after_p1["denominator"] == ops_before["denominator"]
+
+        cust_after_p1 = next(r for r in period1_after if r["metric_key"] == "resolution_rate")
+        assert cust_after_p1["numerator"] == cust_before["numerator"]
+        assert cust_after_p1["denominator"] == cust_before["denominator"]
+
+        # Period 2 never re-derives period 1's order revenue, automated work
+        # or case resolution counts: its Revenue/Operations/Customer axes stay
+        # empty, and known_cost_contribution (checked above) is the only
+        # axis carrying this period's one technical-cost correction.
+        rev_twd_p2 = next(
+            r for r in period2_after
+            if r["metric_key"] == "refund_adjusted_revenue" and r["numerator"]["currency"] == "TWD"
+        )
+        assert rev_twd_p2["numerator"] == {
+            "value": None, "revenue": None, "refund": None,
+            "currency": "TWD", "currency_scale_ref": _TWD_SCALE, "unit": "minor",
+        }
+        assert rev_twd_p2["denominator"] == {"value": 0, "unit": "orders"}
+
+        ops_p2 = next(r for r in period2_after if r["metric_key"] == "fully_automated_rate")
+        assert ops_p2["numerator"] == {"value": None, "released_minutes": None}
+        assert ops_p2["denominator"] == {"value": 0, "unit": "eligible_work"}
+
+        cust_p2 = next(r for r in period2_after if r["metric_key"] == "resolution_rate")
+        assert cust_p2["numerator"] == {"value": None}
+        assert cust_p2["denominator"] == {"value": 0, "unit": "cases_with_known_resolution"}
+        assert cust_p2["coverage"]["total_cases"] == 0
 
         # The technical-cost correction does not re-charge the WORK_COMPLETED business fee.
         with session_after.command(scope_a) as ctx:
