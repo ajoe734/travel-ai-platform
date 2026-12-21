@@ -256,7 +256,7 @@ def _validate_normalized_inbound(normalized: NormalizedInbound) -> None:
         raise ValueError("media_references must be immutable metadata objects")
     if normalized.media_references and "media" not in normalized.raw_payload:
         raise ValueError("media references must be bound into the durable capture")
-    if normalized.raw_payload.get("retention", normalized.retention) != normalized.retention:
+    if normalized.raw_payload.get("retention") != normalized.retention:
         raise ValueError("retention must be bound into the durable capture")
 
 

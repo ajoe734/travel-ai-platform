@@ -247,6 +247,7 @@ class SharedAdapter:
                           CONVERSATION, "customer", "合成測試", None)
         raw_payload = {
             "source": {"channel": self.channel},
+            "retention": "METADATA_ONLY",
             "receipt": {"tenant_id": TENANT, "channel": message.subject.channel,
                         "subject_id": "customer", "source_event_id": "shared-event",
                         "conversation_id": CONVERSATION, "case_id": None},
@@ -295,6 +296,27 @@ def test_shared_channel_adapter_conflict_is_durable_but_never_acknowledged():
                                       inbox_event_id=uid(63))
     assert result.outcome == "CONFLICT"
     assert adapter.calls == ["verify", "normalize", "account", "persist"]
+
+
+@pytest.mark.parametrize(
+    ("mutate", "error"),
+    (
+        (lambda normalized: replace(normalized, message={}), "message must be a Message"),
+        (lambda normalized: replace(normalized, retention="RETAINED"), "retention must be bound"),
+        (lambda normalized: replace(normalized, media_references=({"content_ref": uid(64)},)),
+         "media references must be bound"),
+    ),
+)
+def test_shared_receiver_rejects_unbound_normalized_capture_before_persistence_or_ack(mutate, error):
+    adapter = SharedAdapter(channel="VOICE")
+    original = adapter.normalize_event
+    adapter.normalize_event = lambda verified_event: mutate(original(verified_event))
+
+    with pytest.raises((TypeError, ValueError), match=error):
+        receive_verified_inbound(ObservableConnection(), adapter=adapter,
+                                 raw_event={"untrusted": True}, resolver=resolver(),
+                                 inbox_event_id=uid(65))
+    assert adapter.calls == ["verify", "normalize", "account"]
 
 
 def mapped_capture() -> object:
