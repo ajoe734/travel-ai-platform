@@ -684,8 +684,14 @@ def check_media_access(events, receipt):
     return issues
 
 
-def knowledge_token(value):
-    return isinstance(value, str) and IDENTITY_TOKEN.fullmatch(value)
+def knowledge_projection(value, fields, **fixed):
+    """只接受指定欄位，固定值依 JSON 型別比對，動態欄位由呼叫處驗證。"""
+    return (isinstance(value, dict) and value.keys() == {*fields, *fixed}
+            and exact_snapshot({k: value[k] for k in fixed}, **fixed))
+
+
+def knowledge_tokens(row, *fields):
+    return all(isinstance(row[k], str) and IDENTITY_TOKEN.fullmatch(row[k]) for k in fields)
 
 
 def knowledge_revision(value):
@@ -693,22 +699,19 @@ def knowledge_revision(value):
 
 
 def check_transaction(value, tenant, api_log):
-    if not isinstance(value, dict) or not exact_snapshot(
-            value, tenant_id=tenant, predicate="availability", route="CHECK_DESIGNATED_SOURCE",
-            knowledge_status="UNKNOWN", citations=[], retrieval_calls=0, api_log_ref=api_log,
-            read_offer=value.get("read_offer"), read_inventory=value.get("read_inventory")):
+    if not knowledge_projection(
+            value, ("read_offer", "read_inventory"), tenant_id=tenant, predicate="availability",
+            route="CHECK_DESIGNATED_SOURCE", knowledge_status="UNKNOWN", citations=[],
+            retrieval_calls=0, api_log_ref=api_log):
         return ["invalid_transaction_route"]
     issues = []
     for tool, purpose in (("read_offer", "PRICE"), ("read_inventory", "INVENTORY")):
         row = value[tool]
-        if (not isinstance(row, dict)
-                or not knowledge_token(row.get("source_id"))
-                or not knowledge_token(row.get("account_id"))
-                or not knowledge_revision(row.get("source_revision"))
-                or not shared.present(row.get("observed_at")) or not expiry(row["observed_at"])
-                or not exact_snapshot(row, schema_version="1.0", tenant_id=tenant, purpose=purpose,
-                                      usage="ACTIVE", source_id=row["source_id"], account_id=row["account_id"],
-                                      source_revision=row["source_revision"], observed_at=row["observed_at"])):
+        if (not knowledge_projection(row, ("source_id", "account_id", "source_revision", "observed_at"),
+                                     schema_version="1.0", tenant_id=tenant, purpose=purpose, usage="ACTIVE")
+                or not knowledge_tokens(row, "source_id", "account_id")
+                or not knowledge_revision(row["source_revision"])
+                or not shared.present(row["observed_at"]) or not expiry(row["observed_at"])):
             issues.append("invalid_" + tool)
     return issues
 
@@ -727,32 +730,25 @@ def check_knowledge(events, receipt):
             api_log = refs.get("api_log") if isinstance(refs, dict) else None
             issues.extend(check_transaction(event.get("transaction"), tenant, api_log))
         result = event.get("knowledge")
-        if not isinstance(result, dict):
+        if (not knowledge_projection(result, ("scope", "mapping", "policy_ref", "citation", "evidence_ref"),
+                                     schema_version="1.1", tenant_id=tenant, tool="knowledge.search", status="FOUND")
+                or not knowledge_tokens(result, "policy_ref", "citation", "evidence_ref")):
             issues.append("invalid_" + role + "_knowledge")
             continue
-        scope, mapping = result.get("scope"), result.get("mapping")
+        scope, mapping = result["scope"], result["mapping"]
         channel = "VOICE" if role == "voice" else event["channel"].upper()
-        if (not isinstance(scope, dict) or not knowledge_token(scope.get("store_id"))
-                or not isinstance(scope.get("predicate"), str) or scope["predicate"] not in STATIC
-                or not exact_snapshot(scope, tenant_id=tenant, store_id=scope["store_id"],
-                                      channel=channel, purpose="POLICY", visibility="traveler_visible",
-                                      actor_role="TRAVELER", predicate=scope["predicate"])):
+        binding = dict(tenant_id=tenant, channel=channel, purpose="POLICY", visibility="traveler_visible")
+        if (not knowledge_projection(scope, ("store_id", "predicate"), actor_role="TRAVELER", **binding)
+                or not knowledge_tokens(scope, "store_id")
+                or not isinstance(scope["predicate"], str) or scope["predicate"] not in STATIC):
             issues.append("invalid_" + role + "_scope")
             continue
-        if (not isinstance(mapping, dict) or not knowledge_token(mapping.get("source_id"))
-                or not knowledge_revision(mapping.get("source_revision"))
-                or not quote_value("source_hash", mapping.get("source_hash"))
-                or not exact_snapshot(mapping, schema_version="1.1", tenant_id=tenant,
-                                      store_id=scope["store_id"], channel=channel, purpose="POLICY",
-                                      visibility="traveler_visible", source_id=mapping["source_id"],
-                                      source_revision=mapping["source_revision"], source_hash=mapping["source_hash"])):
+        if (not knowledge_projection(mapping, ("source_id", "source_revision", "source_hash"),
+                                     schema_version="1.1", store_id=scope["store_id"], **binding)
+                or not knowledge_tokens(mapping, "source_id")
+                or not knowledge_revision(mapping["source_revision"])
+                or not quote_value("source_hash", mapping["source_hash"])):
             issues.append("invalid_" + role + "_mapping")
-            continue
-        if (not all(knowledge_token(result.get(k)) for k in ("policy_ref", "citation", "evidence_ref"))
-                or not exact_snapshot(result, schema_version="1.1", tenant_id=tenant, tool="knowledge.search",
-                                      status="FOUND", policy_ref=result["policy_ref"], scope=scope,
-                                      mapping=mapping, citation=result["citation"], evidence_ref=result["evidence_ref"])):
-            issues.append("invalid_" + role + "_knowledge")
             continue
         policies[role] = (scope["store_id"], scope["predicate"], result["policy_ref"], mapping["source_id"],
                           mapping["source_revision"], mapping["source_hash"], result["citation"])
