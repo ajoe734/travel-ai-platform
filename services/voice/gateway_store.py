@@ -6,6 +6,7 @@ from uuid import UUID, uuid4, uuid5
 
 from db.repository import case_repository, conversation_repository, outbox_inbox_repository, voice_repository
 from services.conversations import ownership
+from services.conversations.transfer_evidence import read_transfer_attempt_evidence
 from services.voice.booking import booking_confirmation
 from services.voice.gateway import NativeTurn
 from services.voice.thread_binding import _existing_session
@@ -86,13 +87,24 @@ class GatewayStore:
         return remote
 
     def transfer_id(self, conn, route, transfer_id):
-        row = conn.execute("""SELECT payload->>'local' FROM outbox_event WHERE tenant_id=%s
-                              AND aggregate_id=%s AND aggregate_type='VoiceGatewayTransfer' AND id=%s""",
-                           (route.binding.tenant_id, route.session_id,
-                            str(uuid5(UUID(route.session_id), transfer_id)))).fetchone()
-        if not row:
+        """唯讀解析遠端 transfer_id。只信任同一筆完整核對過的本地轉接，
+        不代表任何接通結果，呼叫端仍須自行判斷目前狀態。"""
+        b = route.binding
+        row = conn.execute(
+            """SELECT payload FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s
+               AND aggregate_type='VoiceGatewayTransfer' AND event_type='VoiceGateway.TransferRequested'
+               AND schema_version='1.0' AND correlation_id=%s AND id=%s""",
+            (b.tenant_id, route.session_id, b.thread_id,
+             str(uuid5(UUID(route.session_id), transfer_id)))).fetchone()
+        payload = row[0] if row else None
+        local = payload.get("local") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict) or payload.get("transfer_id") != transfer_id or not isinstance(local, str):
             raise PermissionError("unknown transfer")
-        return row[0]
+        if not read_transfer_attempt_evidence(
+                conn, tenant_id=b.tenant_id, thread_id=b.thread_id, case_id=b.case_id,
+                session_id=route.session_id, transfer_id=local):
+            raise PermissionError("unverified transfer")
+        return local
 
     def handback(self, conn, route, transfer_id):
         local = self.transfer_id(conn, route, transfer_id)
