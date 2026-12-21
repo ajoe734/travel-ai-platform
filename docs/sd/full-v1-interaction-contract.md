@@ -514,6 +514,26 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      完整修正細節見[時間線消費契約](../../specs/full_v1/application/timeline.md)
      「Codex 四輪獨審 `76e404d` 退修」節。
 
+- **v2.5 修訂**（Codex 五輪獨審 `a92b8c0` 退修）：
+  1. **P0**：`pendingWorkContinuation` 先前只比對 `threadId`／`ownership.state`／`owner_epoch`，
+     沒有核對已驗證登入本身；`0015_conversation_thread.up.sql` 主鍵是 `(tenant_id, id)`，切店
+     開到另一個租戶同 id、轉移形狀剛好符合的 Thread 會被誤判成查核確定生效，對無關租戶送出
+     `work.return-to-ai`。新增 `sameIdentity()`，`continuation` 建立當下連同 `tenant_id`／
+     `subject_kind` 一起記住，之後每個 `await` 之後都重新核對。
+  2. `interaction.mjs` 的 `#lastAttempt` 先前依 `(resource, action)` 存放、只記「最近一次」
+     內容；兩次空查解除後插入另一段不同內容再重送最初那段內容，查表會誤判成全新意圖換發新鍵。
+     改依 `(resource, action, body)` 存放，每份實際送出過的內容各自獨立記憶。
+  3. `thread-workbench.mjs` 的 `continueWork()` 先前在送出 `work.take-over`／`return-to-ai`
+     之前就清空 `pendingWorkContinuation`；若這次續辦本身又逾時，人工資訊與續辦記憶整個遺失，
+     `render()` 也只認 `CHECK_ORIGINAL` 一種 phase，`recheck` 之後變成 `READY`＋
+     `pending.unknown` 就落到首頁。改為只在確定成功才清空，`render()` 新增涵蓋兩種 phase 的
+     查核中分支；新增 `returnToAiConfirmed()` 在能查核的範圍內（`return-to-ai` 會讓原 Thread
+     `ownership` 前進一個 epoch，可直接重讀確認）靠讀原 Thread 恢復，`take-over` 查無從查
+     （確認為伺服器端缺口：`work.take-over`／`return-to-ai` 無 Idempotency-Key、`work.status`
+     無可查核欄位），維持查核中。
+     完整修正細節見[時間線消費契約](../../specs/full_v1/application/timeline.md)
+     「Codex 五輪獨審 `a92b8c0` 退修」節。
+
 ### human_workflow 與 AI 恢復邊界
 
 `release` 只把租約轉到 `AI_RESUME_PENDING`；回到 `AI_ACTIVE` 的「AI 恢復」沿用既有

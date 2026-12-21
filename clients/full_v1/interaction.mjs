@@ -102,8 +102,12 @@ export class Interaction {
   // 使用者換了動作或欄位內容視為新的意圖，重新產生一把鍵。
   //
   // 這把記憶必須撐過「同一個已驗證登入底下」的任何中途事件，否則安全網本身會被戳破：
-  // - 鍵依 (resource, action) 存放，不是單一 resource 一格——同一個 thread 上插入另一種動作
-  //   （例如 reply 卡住查核時又送 transfer）不會蓋掉前一個動作的鍵，兩種動作各自獨立記憶。
+  // - 鍵依 (resource, action, body) 存放，不是單一 resource 一格、也不是只記「最近一次」——
+  //   同一個 thread 上插入另一種動作（例如 reply 卡住查核時又送 transfer），或插入同一動作
+  //   但不同內容的另一次送出（例如 reply 卡住查核解除後先送了別的內容），都不會蓋掉前一份
+  //   內容自己的鍵；之後只要再送出完全相同的內容，無論中間插入過什麼，都能找回原本那把鍵，
+  //   不會因為查表只比對「最近一次」而把「原逾時請求其實還在路上、現在重送同一份內容」誤判成
+  //   全新意圖，讓原請求與重送變成兩筆真正的事件。
   // - 只在真正的身分終止（logout／revoke）才清空；#reset() 本身（連線中、切店開始時）不清，
   //   否則切店失敗、回退原身分後，原本卡住的動作會因為記憶被清空而在重送時換成新鍵，讓「原請求
   //   稍後才真正落地」與「重送」變成兩筆真正的事件——這正是安全網要防的事。resource 鍵名本身
@@ -308,13 +312,13 @@ export class Interaction {
     const draft = this.#draftKey(action);
     // 重送同一個 thread 動作、同一份內容時沿用上一次用過的 Idempotency-Key（見 #lastAttempt
     // 宣告處的說明），讓伺服器既有的鍵去重擋下任何可能的重複效果；動作或內容一變就是新的
-    // 意圖，換發新鍵。鍵依 (resource, action) 存放，插入另一種動作不會蓋掉這一個的記憶。
-    const attemptKey = JSON.stringify([resource, action]);
+    // 意圖，換發新鍵。鍵依 (resource, action, body) 存放，不是只記「最近一次」——插入另一種
+    // 動作、或插入同一動作但不同內容的另一次送出，都不會蓋掉這份內容自己的記憶。
+    const attemptKey = JSON.stringify([resource, action, body]);
     const remembered = route.group === 'thread' ? this.#lastAttempt.get(attemptKey) : undefined;
-    const reuseKey = remembered && JSON.stringify(remembered.body) === JSON.stringify(body);
-    const key = reuseKey ? remembered.key : crypto.randomUUID();
+    const key = remembered ? remembered.key : crypto.randomUUID();
     const command = { action, body, version, key };
-    if (route.group === 'thread') this.#lastAttempt.set(attemptKey, { body, key });
+    if (route.group === 'thread') this.#lastAttempt.set(attemptKey, { key });
     const pending = { action, key: command.key, body };
     this.#pending.set(resource, pending);
     const current = ++this.#serial;

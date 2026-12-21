@@ -755,3 +755,191 @@ test('access_controls：沒有可下載錄音、也沒有可讀文字替代內�
   assert.ok(html.includes('目前也沒有可呈現的文字替代內容'), '不能宣稱有文字轉錄可替代卻什麼都不顯示');
   assert.ok(!html.includes('僅有文字轉錄'), '沒有真的可讀文字內容時不能宣稱已有文字轉錄替代');
 });
+
+// --- Codex 五輪獨審重現案例（P0 access_controls：pendingWorkContinuation 跨租戶寫入） ---
+test('P0 access_controls：release 逾時卡住的 work 續辦記憶綁定已驗證登入的 tenant；切店後開到另一個租戶同 id 的 Thread，不得被誤判成原本的 release 查核確定生效，不得對它送出 work.return-to-ai（跨租戶寫入）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/release', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_RESUME_PENDING', owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
+    return json({ state: 'AI_RESUME_PENDING' });
+  });
+  const originalFetch = srv.fetchSession;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/release') {
+      await originalFetch(path, options); // 伺服器端真的生效了
+      throw new TypeError('response lost'); // 但這一次的回應遺失
+    }
+    return originalFetch(path, options);
+  };
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  let returnedProposal;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', options => {
+    returnToAiCalls += 1;
+    returnedProposal = JSON.parse(options.body).ai_proposal;
+    return json({ owner_epoch: 99 });
+  });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL', '回應遺失，當下不能假裝已完成');
+  assert.equal(returnToAiCalls, 0);
+
+  await m.handle('back');
+  await flush();
+
+  const TENANT_B = { tenant_id: 'B', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
+  srv.setContext(TENANT_B);
+  // 0015_conversation_thread.up.sql 主鍵是 (tenant_id, id)：B 租戶剛好也有一個 id 相同的 Thread
+  // t1，而且它的 ownership 轉移形狀（AI_RESUME_PENDING、epoch 4）恰好與 A 租戶那次卡住的 release
+  // 完全一樣——這不是刻意挑選的巧合測資，是主鍵設計本身就允許的真實情境。
+  srv.served = {
+    schema_version: '1.1', view_state: 'READY', has_omitted_items: false,
+    header: {
+      tenant_id: 'B', thread: { tenant_id: 'B', id: 't1' }, revision: 5, schema_version: '1.1', environment: 'MOCK',
+      identity: { status: 'VERIFIED', verified: true, method: 'OTP', subject: null, active_identity_grant: null, authorizes_execution: false },
+      ownership: { state: 'AI_RESUME_PENDING', owner: { tenant_id: 'B', id: 'ai-1' }, owner_epoch: 4, expires_at: null,
+        lease_active: true, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null, authorizes_execution: false },
+      cases: [{ tenant_id: 'B', id: 'case-1' }], works: [{ tenant_id: 'B', id: 'w1' }],
+      active_case: { tenant_id: 'B', id: 'case-1' }, active_case_status: 'KNOWN',
+      active_work: { tenant_id: 'B', id: 'w1' }, active_work_status: 'IN_PROGRESS',
+      source_of_truth: 'SERVER_EVENT_LOG', uses_browser_storage: false, authorizes_execution: false,
+    },
+    sessions: [], events: [], operations: [], authorizes_execution: false, read_only: true,
+  };
+
+  x.e('switch-tenant-input').value = 'B';
+  x.click('switch-store');
+  await flush();
+  assert.equal(m.ui.state.context.tenant_id, 'B');
+
+  x.e('thread-id-input').value = 't1';
+  x.click('open-thread');
+  await flush();
+  assert.equal(m.ui.state.data.header.tenant_id, 'B');
+
+  await m.handle('recheck');
+  await flush();
+
+  assert.equal(m.ui.state.phase, 'READY');
+  assert.equal(m.ui.state.data.header.tenant_id, 'B', '仍停在 B 租戶這個 Thread，沒有被悄悄導去別的畫面');
+  assert.equal(returnToAiCalls, 0, '不同租戶同 id 的 Thread 不得被誤判成原本卡住的 release 查核確定生效，不得對它送出 work.return-to-ai');
+  assert.equal(returnedProposal, undefined);
+});
+
+// --- Codex 五輪獨審重現案例（human_workflow：UNKNOWN 兩次空查解除後，插入別內容再重送原內容換鍵） ---
+test('human_workflow：reply 逾時卡住兩次空查解除後，先插入另一段不同內容的回覆、再重送最初那段內容，仍須沿用最初的 Idempotency-Key（記憶不能只記「最近一次」）', async () => {
+  const srv = server();
+  const { x, m } = await openThread(srv);
+  const keys = [];
+  const originalFetch = srv.fetchSession;
+  let firstReplyLost = true;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/reply') {
+      keys.push(options.headers['Idempotency-Key']);
+      if (firstReplyLost) { firstReplyLost = false; throw new TypeError('network lost'); }
+    }
+    return originalFetch(path, options);
+  };
+
+  x.e('reply-causation').value = 'inbound-1';
+  x.e('reply-text').value = 'hello';
+  x.click('reply');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+
+  x.click('recheck');
+  await flush();
+  x.click('recheck');
+  await flush();
+  assert.equal(m.ui.state.pending, undefined, '兩次重整都查無這段內容對應的事件，弱證據確定未套用，應解除卡住');
+
+  x.e('reply-causation').value = 'inbound-1';
+  x.e('reply-text').value = 'other';
+  x.click('reply');
+  await flush();
+  assert.ok(m.ui.state.data.events.some(e => e.event_type === 'HUMAN_RESPONSE' && e.event_id === keys[1]), '插入的另一段內容應該正常送出成功');
+
+  x.e('reply-causation').value = 'inbound-1';
+  x.e('reply-text').value = 'hello';
+  x.click('reply');
+  await flush();
+
+  assert.equal(keys.length, 3);
+  assert.equal(keys[0], keys[2],
+    '重送的是跟最初那次完全相同的內容（hello），即使中間插入過另一段不同內容的回覆，也必須找回最初那把 Idempotency-Key，不能因為記憶只存「最近一次」而換成一把新的——原本逾時的那次請求可能稍後才真正落地，換鍵重送會讓它與這次重送變成兩筆重複的人工回覆');
+});
+
+// --- Codex 五輪獨審重現案例（human_workflow：release 查核確定生效後，續辦 work.return-to-ai 本身又逾時中斷） ---
+test('human_workflow：release 查核確定生效、續辦 work.return-to-ai 本身又逾時卡住時，保留人工資訊與查核入口，不悄悄落回首頁；原 Thread 顯示已經生效後能從查核畫面恢復（take-over／return-to-ai 失敗與恢復）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/release', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_RESUME_PENDING', owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
+    return json({ state: 'AI_RESUME_PENDING' });
+  });
+  let releaseAttempts = 0;
+  const originalFetch = srv.fetchSession;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/release') {
+      releaseAttempts += 1;
+      const result = await originalFetch(path, options); // 伺服器端真的生效了
+      if (releaseAttempts === 1) throw new TypeError('response lost'); // 但這一次的回應遺失
+      return result;
+    }
+    return originalFetch(path, options);
+  };
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', () => {
+    returnToAiCalls += 1;
+    throw new TypeError('lost'); // work.return-to-ai 這次送出本身也逾時
+  });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+  assert.equal(returnToAiCalls, 0, '還沒查核確定 release 生效之前，不能提早續辦');
+
+  x.click('recheck');
+  await flush();
+  assert.equal(returnToAiCalls, 0, '第一次重整只是第一次觀察，還不足以確定生效');
+
+  x.click('recheck');
+  await flush();
+  // release 連續兩次重整確定生效，自動續辦 work.return-to-ai，但這次送出本身又逾時失敗。
+  assert.equal(releaseAttempts, 1, '不能重送 release 本身');
+  assert.equal(returnToAiCalls, 1, '應該嘗試續辦一次 work.return-to-ai');
+  assert.equal(m.ui.state.route.group, 'work', '卡在 work 路由，還沒有查核確定結果');
+  let html = x.e('threadApp').innerHTML;
+  assert.ok(html.includes('Work 操作查核中'), '不能悄悄落回首頁，必須保留人工資訊與查核入口');
+  assert.ok(!/id="thread-id-input"/.test(html), '不是首頁畫面');
+
+  x.click('recheck');
+  await flush();
+  assert.equal(returnToAiCalls, 1, '沒有可靠的欄位能查核 work.take-over／return-to-ai 本身是否生效，不能對同一個 work 資源盲目重送');
+  html = x.e('threadApp').innerHTML;
+  assert.ok(html.includes('Work 操作查核中'), '查無證據，維持查核中');
+
+  // 其實伺服器端的 work.return-to-ai 已經套用成功，只是客戶端一直沒收到回應——這會反映在原
+  // Thread 的 ownership 上（AI_ACTIVE、epoch 再往前推進一次）。
+  srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+    state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-2' }, owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
+  x.click('recheck');
+  await flush();
+
+  assert.equal(m.ui.state.route.group, 'thread', '原 Thread 顯示已經生效後，應該從查核畫面恢復回 Thread');
+  assert.equal(m.ui.state.data.header.ownership.state, 'AI_ACTIVE');
+  assert.equal(m.ui.state.data.header.ownership.owner_epoch, 5);
+});

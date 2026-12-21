@@ -369,8 +369,11 @@ export function mount(doc, fetchSession, domains) {
     else if (state.phase === 'ERROR') root.innerHTML = renderError(state);
     // claim→work.take-over、release→work.return-to-ai 這段串接途中暫時離開 thread 路由、
     // 停在 work 路由；這個最小工作台沒有獨立的 work 畫面，逾時卡住時至少要有查核與登出的出口，
-    // 不能悄悄落到下面的首頁分支讓使用者以為剛才的操作已經結束。
-    else if (state.phase === 'CHECK_ORIGINAL' && state.route?.group === 'work') root.innerHTML = `
+    // 不能悄悄落到下面的首頁分支讓使用者以為剛才的操作已經結束。送出當下是 CHECK_ORIGINAL，
+    // 之後每次 recheck 重整這個 work 資源會變成 READY（GET 本身成功）但 pending.unknown 仍在
+    // （work 群組沒有可用的查核端點能讓 Interaction 自己解除）——兩種 phase 都要留在這個查核
+    // 畫面，不能因為 refresh 把 phase 帶回 READY 就落到首頁分支，讓人工資訊看起來像是消失了。
+    else if (state.route?.group === 'work' && (state.phase === 'CHECK_ORIGINAL' || state.pending?.unknown)) root.innerHTML = `
       <h2 id="home-heading" tabindex="-1">Work 操作查核中</h2>
       <div class="notice" role="alert">上一個操作的結果尚未確認，請勿重新送出。<button data-act="recheck" id="recheck-btn">重新查核</button></div>
       <button data-act="logout" id="logout-btn">登出</button>`;
@@ -409,31 +412,81 @@ export function mount(doc, fetchSession, domains) {
   // HUMAN_ACTIVE／AI_RESUME_PENDING，使用者當下填的接手原因／交還摘要／未完事項也會整個遺失
   // ——而且不能重送 thread.claim／release 本身（伺服器已生效，重送只換來 409 或狀態不符）。
   // pendingWorkContinuation 記住「這個 Thread 的這個動作一旦查核確定生效，要續辦哪個 Work、
-  // 帶什麼人工資訊」，在送出當下與每次 recheck 之後都檢查是否到了可以續辦的時機。
+  // 帶什麼人工資訊」，在送出當下與每次 recheck 之後都檢查是否到了可以續辦的時機。這筆記憶
+  // 綁的不只是 threadId／state／owner_epoch——0015_conversation_thread.up.sql 的主鍵是
+  // (tenant_id, id)，不同租戶、甚至同一租戶換了別的已驗證登入，都可能剛好有一個 id 相同、
+  // owner_epoch 轉移形狀也剛好符合的 Thread；若只比這三樣，切店、換帳號後開到另一個租戶同 id
+  // 的 Thread，會被誤判成「原本卡住的續辦現在查核確定生效了」，對那個完全無關的租戶／身分
+  // 送出 work.take-over／return-to-ai——這是一次真正的跨租戶寫入，不是誤判顯示而已。因此
+  // continuation 建立當下就連同已驗證登入（tenant_id／subject_kind）一起記住，之後每次要
+  // 續辦之前（包含每個 await 之後）都重新核對目前的登入身分是否仍是當初那一個；任何一步
+  // 的身分或路由對不上，一律放棄續辦，不得憑別人造成的 epoch 轉移接著動作。
   let pendingWorkContinuation;
 
-  function continuationApplied(continuation, header) {
-    if (!continuation || !header?.ownership) return false;
+  function sameIdentity(continuation, context) {
+    return !!context && context.tenant_id === continuation.tenantId && context.subject_kind === continuation.subjectKind;
+  }
+
+  function continuationApplied(continuation, header, context) {
+    if (!continuation || !header?.ownership || !sameIdentity(continuation, context)) return false;
     const target = continuation.act === 'claim' ? 'HUMAN_ACTIVE' : 'AI_RESUME_PENDING';
     return header.ownership.state === target && header.ownership.owner_epoch === continuation.fromEpoch + 1;
   }
 
+  // return-to-ai 成功時會讓原 Thread 的 ownership 再往前推進一個 epoch、回到 AI_ACTIVE——
+  // 可以直接重讀 Thread 既有投影間接確認。take-over 完全不碰 Thread 的 ownership（只用來做
+  // 權限檢查），服務端也沒有任何欄位能回報「這次 take-over 到底有沒有生效」（work.status 不含
+  // owner／last_actor），查無從查，已知缺口見 timeline.md，不能靠猜測或盲目重試處理。
+  // 用 api.read() 直接查一次、不經過 Interaction 的路由／#pending：這個 work 資源的這個動作
+  // 已經被 Interaction 自己的 CHECK_ORIGINAL 攔阻鎖住（work 群組沒有 verify／reconcile 動作
+  // 可用來解除），對它重送任何動作都會被直接擋下（STALE_FORM），不是漏寫重送、是真的不能
+  // 這樣做；真正的查核途徑是看這次續辦原本要影響的 Thread，不是再戳一次卡住的 work 資源本身。
+  async function returnToAiConfirmed(continuation) {
+    if (continuation.act !== 'release' || !sameIdentity(continuation, ui.state.context)) return false;
+    const result = await api.read(ui.state.context, { group: 'thread', id: continuation.threadId });
+    if (!sameIdentity(continuation, ui.state.context)) return false;
+    const ownership = result.data?.header?.ownership;
+    return ownership?.state === 'AI_ACTIVE' && ownership.owner_epoch === continuation.fromEpoch + 2;
+  }
+
   async function continueWork(continuation) {
-    pendingWorkContinuation = undefined;
+    if (!sameIdentity(continuation, ui.state.context)) { pendingWorkContinuation = undefined; return; }
     await ui.open({ group: 'work', id: continuation.workId });
+    if (!sameIdentity(continuation, ui.state.context)) { pendingWorkContinuation = undefined; return; }
     if (continuation.act === 'claim') await ui.submit(ui.state.token, 'take-over', { case_id: continuation.caseId, reason: continuation.reason });
     else await ui.submit(ui.state.token, 'return-to-ai', { case_id: continuation.caseId, ai_proposal: continuation.proposal });
-    if (ui.state.phase === 'RECEIVED') await openThread(continuation.threadId);
+    if (ui.state.phase === 'RECEIVED' && sameIdentity(continuation, ui.state.context)) {
+      pendingWorkContinuation = undefined;
+      await openThread(continuation.threadId);
+    }
+    // 未成功（CHECK_ORIGINAL，或下一次 recheck 之後變成 READY＋pending.unknown）時刻意不清
+    // pendingWorkContinuation：人工填寫的接手原因／交還摘要／未完事項與「還欠哪個 Work 一次
+    // 續辦」本身都還沒有確定結果，提早清掉就是把這些資訊悄悄弄丟，而不是誠實呈現「還在查核」。
   }
 
   // recheck 確定了卡住的 claim／release 到底有沒有生效之後，若正好有一筆等待續辦的 Work，
   // 依查核結果決定續辦或放棄（放棄不是遺失——是這次 claim／release 確定沒有生效，使用者
   // 本來就可以、也應該重新操作，下一次送出會設定一筆新的 continuation）。
+  //
+  // 續辦本身（work.take-over／return-to-ai）送出後也可能逾時，卡在 work 路由；這種情況不能
+  // 對同一個 work 資源重送（見 returnToAiConfirmed() 的說明），只能在能查核的範圍內（目前只有
+  // return-to-ai）靠重讀原 Thread 確認，查不到證據就維持查核中，不假裝已經解決。
   async function maybeContinueWork() {
-    if (!pendingWorkContinuation || ui.state.route?.group !== 'thread' ||
-        ui.state.route.id !== pendingWorkContinuation.threadId || ui.state.phase !== 'READY' || ui.state.pending) return;
-    if (continuationApplied(pendingWorkContinuation, ui.state.data?.header)) await continueWork(pendingWorkContinuation);
-    else pendingWorkContinuation = undefined;
+    if (!pendingWorkContinuation) return;
+    const continuation = pendingWorkContinuation;
+    if (ui.state.route?.group === 'thread' && ui.state.route.id === continuation.threadId) {
+      if (ui.state.phase !== 'READY' || ui.state.pending) return;
+      if (continuationApplied(continuation, ui.state.data?.header, ui.state.context)) await continueWork(continuation);
+      else pendingWorkContinuation = undefined;
+      return;
+    }
+    if (ui.state.route?.group === 'work' && ui.state.route.id === continuation.workId &&
+        sameIdentity(continuation, ui.state.context) &&
+        (ui.state.phase === 'CHECK_ORIGINAL' || ui.state.pending?.unknown)) {
+      let confirmed = false;
+      try { confirmed = await returnToAiConfirmed(continuation); } catch { /* 讀取失敗，維持查核中，下次 recheck 再試。 */ }
+      if (confirmed && pendingWorkContinuation === continuation) { pendingWorkContinuation = undefined; await openThread(continuation.threadId); }
+    }
   }
 
   async function handle(act) {
@@ -463,12 +516,14 @@ export function mount(doc, fetchSession, domains) {
     if (act === 'claim') {
       const threadId = ui.state.route.id;
       const header = ui.state.data?.header;
+      const context = ui.state.context;
       const expected_epoch = header?.ownership?.owner_epoch;
       const activeWork = header?.active_work;
       const activeCase = header?.active_case;
       const reason = field('take-over-reason')?.value;
       return guarded(async () => {
-        pendingWorkContinuation = activeWork ? { threadId, act: 'claim', fromEpoch: expected_epoch, workId: activeWork.id, caseId: activeCase.id, reason } : undefined;
+        pendingWorkContinuation = activeWork ? { threadId, act: 'claim', fromEpoch: expected_epoch, workId: activeWork.id,
+          caseId: activeCase.id, reason, tenantId: context?.tenant_id, subjectKind: context?.subject_kind } : undefined;
         await ui.submit(ui.state.token, 'claim', { expected_epoch });
         if (ui.state.phase === 'RECEIVED') {
           if (!activeWork) { pendingWorkContinuation = undefined; await ui.refresh(); return; }
@@ -481,13 +536,15 @@ export function mount(doc, fetchSession, domains) {
     if (act === 'release') {
       const threadId = ui.state.route.id;
       const header = ui.state.data?.header;
+      const context = ui.state.context;
       const expected_epoch = header?.ownership?.owner_epoch;
       const activeWork = header?.active_work;
       const activeCase = header?.active_case;
       const summary = field('return-summary')?.value;
       const unresolved = (field('return-unresolved')?.value || '').split('\n').map(s => s.trim()).filter(Boolean);
       return guarded(async () => {
-        pendingWorkContinuation = activeWork ? { threadId, act: 'release', fromEpoch: expected_epoch, workId: activeWork.id, caseId: activeCase.id, proposal: { summary, unresolved } } : undefined;
+        pendingWorkContinuation = activeWork ? { threadId, act: 'release', fromEpoch: expected_epoch, workId: activeWork.id,
+          caseId: activeCase.id, proposal: { summary, unresolved }, tenantId: context?.tenant_id, subjectKind: context?.subject_kind } : undefined;
         await ui.submit(ui.state.token, 'release', { expected_epoch });
         if (ui.state.phase === 'RECEIVED') {
           if (!activeWork) { pendingWorkContinuation = undefined; await ui.refresh(); return; }
