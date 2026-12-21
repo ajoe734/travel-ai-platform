@@ -157,6 +157,7 @@ class SyncDispatchPlan:
     expected_parse_state: str = "NOT_REQUESTED"
     parse_attempt: int = 0
     expected_parse_attempt: int = 0
+    synced_base_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -188,6 +189,7 @@ class WithdrawDispatchPlan:
     bound_doc_ids: frozenset[str]
     registered_boundary: RegisteredDatasetBoundary
     existing_receipt: str | None = None
+    synced_base_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -236,6 +238,7 @@ class ReconcileIndexPlan:
     expected_index_state: str = "LAGGING"
     reconcile_version: int = 0
     expected_reconcile_version: int = 0
+    synced_base_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -473,6 +476,28 @@ def _require_boundary_match_plan(
         raise PermissionError(
             "ingestion_connector 邊界與伺服器登記之租戶／實例／dataset／base_url／credential_ref／isolation_mode 不符"
         )
+
+
+def _require_synced_endpoint_match(
+    synced_base_url: str,
+    *,
+    registered_base_url: str,
+    connector: RagflowIngestionConnector | None = None,
+) -> str:
+    expected_url = _validate_base_url(synced_base_url)
+    reg_url = _validate_base_url(registered_base_url)
+    if expected_url != reg_url:
+        raise PermissionError(
+            "ragflow_document_sync 綁定之原實體 base_url 與目前登記端點不符，禁止改送或宣稱完成"
+        )
+    if connector is not None:
+        if not isinstance(connector, RagflowIngestionConnector):
+            raise ValueError("ingestion_connector 必須為 RagflowIngestionConnector 實例")
+        if _validate_base_url(connector.boundary.base_url) != expected_url:
+            raise PermissionError(
+                "ingestion_connector base_url 與同步紀錄綁定之原實體 base_url 不符，禁止外送"
+            )
+    return expected_url
 
 
 def _require_boundary_match(
@@ -1232,7 +1257,7 @@ def prepare_source_document_sync(
 
     existing_row = ctx.conn.execute(
         """
-        SELECT operation_key, upload_state, instance_id, dataset_id, ragflow_document_id,
+        SELECT operation_key, upload_state, instance_id, dataset_id, base_url, ragflow_document_id,
                store_id, channel, service_id, language, purpose, source_context_purpose,
                visibility, source_uri, source_hash, document_name, approval_id,
                effective_from, effective_until, index_state, revoked_at,
@@ -1261,14 +1286,14 @@ def prepare_source_document_sync(
         ctx.conn.execute(
             """
             INSERT INTO ragflow_document_sync (
-                tenant_id, source_id, revision, instance_id, dataset_id,
+                tenant_id, source_id, revision, instance_id, dataset_id, base_url,
                 operation_key, upload_state, metadata_synced, parse_state, parse_attempt, ragflow_document_id,
                 store_id, channel, service_id, language, purpose, source_context_purpose,
                 visibility, source_mode, snapshot_verified, snapshot_size,
                 source_uri, source_hash, document_name, approval_id, approved_at,
                 effective_from, effective_until, index_state
             ) VALUES (
-                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s,
                 %s, %s, %s, %s, %s, %s,
                 %s, %s, %s, %s, %s, %s,
                 %s, %s, %s, %s,
@@ -1282,6 +1307,7 @@ def prepare_source_document_sync(
                 revision,
                 clean_instance,
                 clean_dataset,
+                boundary_spec.base_url,
                 operation_key,
                 "DISPATCHING",
                 False,
@@ -1313,6 +1339,7 @@ def prepare_source_document_sync(
             clean_source_id,
             revision=revision,
             operation_key=operation_key,
+            base_url=boundary_spec.base_url,
             upload_state="DISPATCHING",
             parse_state="NOT_REQUESTED",
             parse_attempt=0,
@@ -1326,6 +1353,7 @@ def prepare_source_document_sync(
             ex_upload_state,
             ex_inst,
             ex_ds,
+            ex_base_url,
             ex_doc_id,
             ex_store_id,
             ex_channel,
@@ -1351,6 +1379,11 @@ def prepare_source_document_sync(
         ) = existing_row
         if ex_revoked_at is not None or ex_index_state in ("WITHDRAW_PENDING", "DELETED"):
             raise PermissionError("此來源版本已撤回，禁止重新同步")
+        _require_synced_endpoint_match(
+            ex_base_url,
+            registered_base_url=boundary_spec.base_url,
+            connector=ingestion_connector,
+        )
         if (
             ex_op_key != operation_key
             or ex_inst != clean_instance
@@ -1466,11 +1499,11 @@ def prepare_source_document_sync(
             bound_rows = ctx.conn.execute(
                 """
                 SELECT ragflow_document_id FROM ragflow_document_sync
-                WHERE instance_id = %s AND dataset_id = %s
+                WHERE instance_id = %s AND dataset_id = %s AND base_url = %s
                   AND ragflow_document_id IS NOT NULL
                   AND NOT (tenant_id = %s AND source_id = %s AND revision = %s)
                 """,
-                (clean_instance, clean_dataset, ctx.tenant, clean_source_id, revision),
+                (clean_instance, clean_dataset, boundary_spec.base_url, ctx.tenant, clean_source_id, revision),
             ).fetchall()
             bound_doc_ids = frozenset(str(r[0]) for r in bound_rows if r[0])
             action = "RECONCILE_UPLOAD"
@@ -1539,6 +1572,7 @@ def prepare_source_document_sync(
         expected_parse_state=expected_parse_state,
         parse_attempt=parse_attempt,
         expected_parse_attempt=expected_parse_attempt,
+        synced_base_url=boundary_spec.base_url,
     )
 
 
@@ -1550,6 +1584,12 @@ def execute_source_document_sync_io(
 ) -> SyncIoOutcome:
     """Phase 2（無資料庫交易）：執行 RAGFlow 上傳、嚴格對帳、metadata 標記、解析觸發或解析對帳。"""
     _require_boundary_match_plan(ingestion_connector, plan.registered_boundary)
+    expected_url = _validate_base_url(plan.synced_base_url or plan.registered_boundary.base_url)
+    _require_synced_endpoint_match(
+        expected_url,
+        registered_base_url=plan.registered_boundary.base_url,
+        connector=ingestion_connector,
+    )
     if plan.action == "ALREADY_SYNCED":
         return SyncIoOutcome(
             status="SUCCEEDED",
@@ -1897,7 +1937,7 @@ def commit_source_document_sync_result(
     ctx.require("MANAGER")
     if ctx.tenant != plan.tenant_id:
         raise PermissionError("同步結果回寫之租戶與目前執行上下文不符")
-    _resolve_registered_dataset(
+    registered = _resolve_registered_dataset(
         ctx,
         instance_id=plan.instance_id,
         dataset_id=plan.dataset_id,
@@ -1905,7 +1945,7 @@ def commit_source_document_sync_result(
     )
     row = ctx.conn.execute(
         """
-        SELECT operation_key, upload_state, ragflow_document_id, index_state, revoked_at,
+        SELECT operation_key, base_url, upload_state, ragflow_document_id, index_state, revoked_at,
                metadata_synced, parse_state, parse_attempt
         FROM ragflow_document_sync
         WHERE tenant_id = %s AND source_id = %s AND revision = %s
@@ -1917,6 +1957,7 @@ def commit_source_document_sync_result(
         raise PermissionError("找不到對應的 ragflow_document_sync 紀錄")
     (
         cur_op_key,
+        cur_base_url,
         cur_upload_state,
         cur_doc_id,
         cur_index_state,
@@ -1925,6 +1966,10 @@ def commit_source_document_sync_result(
         cur_parse_state,
         cur_parse_attempt,
     ) = row
+    expected_url = _validate_base_url(plan.synced_base_url or plan.registered_boundary.base_url)
+    _require_synced_endpoint_match(expected_url, registered_base_url=plan.registered_boundary.base_url)
+    _require_synced_endpoint_match(cur_base_url, registered_base_url=registered["base_url"])
+    _require_synced_endpoint_match(expected_url, registered_base_url=cur_base_url)
     cur_metadata_synced = bool(cur_metadata_synced)
     cur_parse_state = str(cur_parse_state)
     cur_parse_attempt = int(cur_parse_attempt)
@@ -2419,7 +2464,7 @@ def prepare_document_index_reconcile(
 
     row = ctx.conn.execute(
         """
-        SELECT d.instance_id, d.dataset_id, d.ragflow_document_id, d.upload_state,
+        SELECT d.instance_id, d.dataset_id, d.base_url, d.ragflow_document_id, d.upload_state,
                d.store_id, d.channel, d.service_id, d.language, d.purpose,
                d.source_context_purpose, d.visibility, d.document_name,
                d.source_uri, d.source_hash, d.index_state, d.revoked_at,
@@ -2441,6 +2486,7 @@ def prepare_document_index_reconcile(
     (
         instance_id,
         dataset_id,
+        row_base_url,
         ragflow_doc_id,
         upload_state,
         store_id,
@@ -2467,6 +2513,7 @@ def prepare_document_index_reconcile(
         raw_parse_attempt,
         raw_reconcile_version,
     ) = row
+    synced_base_url = _validate_base_url(row_base_url)
     source_mode = str(source_mode)
     snapshot_verified = bool(snapshot_verified)
     snapshot_size = int(snapshot_size) if snapshot_size is not None else None
@@ -2519,6 +2566,7 @@ def prepare_document_index_reconcile(
             expected_index_state=current_state,
             reconcile_version=reconcile_version,
             expected_reconcile_version=reconcile_version,
+            synced_base_url=synced_base_url,
         )
 
     registered = _resolve_registered_dataset(
@@ -2526,6 +2574,11 @@ def prepare_document_index_reconcile(
         instance_id=instance_id,
         dataset_id=dataset_id,
         require_active=True,
+    )
+    _require_synced_endpoint_match(
+        synced_base_url,
+        registered_base_url=registered["base_url"],
+        connector=ingestion_connector,
     )
     _require_boundary_match(ctx, ingestion_connector, registered=registered)
     boundary_spec = _boundary_from_registered(registered)
@@ -2598,6 +2651,7 @@ def prepare_document_index_reconcile(
             expected_index_state=current_state,
             reconcile_version=next_rv,
             expected_reconcile_version=next_rv,
+            synced_base_url=synced_base_url,
         )
 
     if not confirmed or not derive_allowed:
@@ -2662,6 +2716,7 @@ def prepare_document_index_reconcile(
             expected_index_state=current_state,
             reconcile_version=next_rv,
             expected_reconcile_version=next_rv,
+            synced_base_url=synced_base_url,
         )
 
     if upload_state != "UPLOADED" or not ragflow_doc_id:
@@ -2708,6 +2763,7 @@ def prepare_document_index_reconcile(
             expected_index_state=current_state,
             reconcile_version=reconcile_version,
             expected_reconcile_version=reconcile_version,
+            synced_base_url=synced_base_url,
         )
 
     next_reconcile_version = reconcile_version + 1
@@ -2753,6 +2809,7 @@ def prepare_document_index_reconcile(
         expected_index_state=current_state,
         reconcile_version=next_reconcile_version,
         expected_reconcile_version=next_reconcile_version,
+        synced_base_url=synced_base_url,
     )
 
 
@@ -2764,6 +2821,12 @@ def execute_document_index_reconcile_io(
     """Phase 2（無資料庫交易）：查詢遠端索引狀態並嚴格核對啟用與 14 欄 ``meta_fields``。"""
     assert plan.registered_boundary is not None and plan.ragflow_document_id is not None
     _require_boundary_match_plan(ingestion_connector, plan.registered_boundary)
+    if plan.synced_base_url is not None:
+        _require_synced_endpoint_match(
+            plan.synced_base_url,
+            registered_base_url=plan.registered_boundary.base_url,
+            connector=ingestion_connector,
+        )
     status_res = ingestion_connector.get_document_status(plan.dataset_id, plan.ragflow_document_id)
     if status_res.status == "UNKNOWN":
         return ReconcileIndexIoOutcome(
@@ -2866,9 +2929,15 @@ def commit_document_index_reconcile_result(
     ctx.require("MANAGER")
     if ctx.tenant != plan.tenant_id:
         raise PermissionError("對帳結果回寫之租戶與目前執行上下文不符")
+    registered = _resolve_registered_dataset(
+        ctx,
+        instance_id=plan.instance_id,
+        dataset_id=plan.dataset_id,
+        require_active=False,
+    )
     row = ctx.conn.execute(
         """
-        SELECT d.operation_key, d.upload_state, d.ragflow_document_id, d.index_state,
+        SELECT d.operation_key, d.base_url, d.upload_state, d.ragflow_document_id, d.index_state,
                d.revoked_at, v.usage, v.confirmed,
                source_allowed(v.id, v.revision, v.purpose, 'DERIVE'),
                d.snapshot_verified, d.parse_state, d.parse_attempt, d.indexed_at,
@@ -2885,6 +2954,7 @@ def commit_document_index_reconcile_result(
         raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
     (
         cur_op_key,
+        cur_base_url,
         cur_upload_state,
         cur_doc_id,
         cur_state,
@@ -2898,6 +2968,14 @@ def commit_document_index_reconcile_result(
         cur_indexed_at,
         cur_reconcile_version,
     ) = row
+    expected_url = _validate_base_url(
+        plan.synced_base_url
+        or (plan.registered_boundary.base_url if plan.registered_boundary is not None else cur_base_url)
+    )
+    if plan.registered_boundary is not None:
+        _require_synced_endpoint_match(expected_url, registered_base_url=plan.registered_boundary.base_url)
+    _require_synced_endpoint_match(cur_base_url, registered_base_url=registered["base_url"])
+    _require_synced_endpoint_match(expected_url, registered_base_url=cur_base_url)
     cur_parse_state = str(cur_parse_state)
     cur_parse_attempt = int(cur_parse_attempt)
     cur_reconcile_version = int(cur_reconcile_version)
@@ -3195,7 +3273,7 @@ def prepare_source_document_withdrawal(
 
     row = ctx.conn.execute(
         """
-        SELECT instance_id, dataset_id, ragflow_document_id, upload_state,
+        SELECT instance_id, dataset_id, base_url, ragflow_document_id, upload_state,
                source_context_purpose, operation_key, document_name, source_hash,
                index_state, delete_receipt
         FROM ragflow_document_sync
@@ -3209,6 +3287,7 @@ def prepare_source_document_withdrawal(
     (
         instance_id,
         dataset_id,
+        row_base_url,
         ragflow_doc_id,
         upload_state,
         sc_purpose,
@@ -3220,11 +3299,17 @@ def prepare_source_document_withdrawal(
     ) = row
     if sc_purpose != clean_purpose:
         raise PermissionError("撤回用途與同步紀錄不符")
+    synced_base_url = _validate_base_url(row_base_url)
     registered = _resolve_registered_dataset(
         ctx,
         instance_id=instance_id,
         dataset_id=dataset_id,
         require_active=False,
+    )
+    _require_synced_endpoint_match(
+        synced_base_url,
+        registered_base_url=registered["base_url"],
+        connector=ingestion_connector,
     )
     _require_boundary_match(ctx, ingestion_connector, registered=registered)
     boundary_spec = _boundary_from_registered(registered)
@@ -3266,6 +3351,7 @@ def prepare_source_document_withdrawal(
         clean_source_id,
         revision=revision,
         dataset_id=dataset_id,
+        base_url=synced_base_url,
         ragflow_document_id=ragflow_doc_id,
         dispatch_action=action,
     )
@@ -3275,11 +3361,11 @@ def prepare_source_document_withdrawal(
         bound_rows = ctx.conn.execute(
             """
             SELECT ragflow_document_id FROM ragflow_document_sync
-            WHERE instance_id = %s AND dataset_id = %s
+            WHERE instance_id = %s AND dataset_id = %s AND base_url = %s
               AND ragflow_document_id IS NOT NULL
               AND NOT (tenant_id = %s AND source_id = %s AND revision = %s)
             """,
-            (instance_id, dataset_id, ctx.tenant, clean_source_id, revision),
+            (instance_id, dataset_id, synced_base_url, ctx.tenant, clean_source_id, revision),
         ).fetchall()
         bound_doc_ids = frozenset(str(r[0]) for r in bound_rows if r[0])
 
@@ -3299,6 +3385,7 @@ def prepare_source_document_withdrawal(
         bound_doc_ids=bound_doc_ids,
         registered_boundary=boundary_spec,
         existing_receipt=existing_receipt,
+        synced_base_url=synced_base_url,
     )
 
 
@@ -3317,7 +3404,7 @@ def prepare_pending_delete_retry(
 
     row = ctx.conn.execute(
         """
-        SELECT instance_id, dataset_id, ragflow_document_id, index_state, delete_receipt,
+        SELECT instance_id, dataset_id, base_url, ragflow_document_id, index_state, delete_receipt,
                operation_key, document_name, source_hash, upload_state
         FROM ragflow_document_sync
         WHERE tenant_id = %s AND source_id = %s AND revision = %s
@@ -3330,6 +3417,7 @@ def prepare_pending_delete_retry(
     (
         instance_id,
         dataset_id,
+        row_base_url,
         ragflow_doc_id,
         index_state,
         existing_receipt,
@@ -3341,11 +3429,17 @@ def prepare_pending_delete_retry(
     if index_state != "DELETED" and index_state != "WITHDRAW_PENDING":
         raise ValueError(f"僅允許重試 WITHDRAW_PENDING 紀錄，目前狀態為 {index_state}")
 
+    synced_base_url = _validate_base_url(row_base_url)
     registered = _resolve_registered_dataset(
         ctx,
         instance_id=instance_id,
         dataset_id=dataset_id,
         require_active=False,
+    )
+    _require_synced_endpoint_match(
+        synced_base_url,
+        registered_base_url=registered["base_url"],
+        connector=ingestion_connector,
     )
     _require_boundary_match(ctx, ingestion_connector, registered=registered)
     boundary_spec = _boundary_from_registered(registered)
@@ -3368,6 +3462,7 @@ def prepare_pending_delete_retry(
             bound_doc_ids=frozenset(),
             registered_boundary=boundary_spec,
             existing_receipt=existing_receipt,
+            synced_base_url=synced_base_url,
         )
 
     bound_doc_ids: frozenset[str] = frozenset()
@@ -3375,11 +3470,11 @@ def prepare_pending_delete_retry(
         bound_rows = ctx.conn.execute(
             """
             SELECT ragflow_document_id FROM ragflow_document_sync
-            WHERE instance_id = %s AND dataset_id = %s
+            WHERE instance_id = %s AND dataset_id = %s AND base_url = %s
               AND ragflow_document_id IS NOT NULL
               AND NOT (tenant_id = %s AND source_id = %s AND revision = %s)
             """,
-            (instance_id, dataset_id, ctx.tenant, clean_source_id, revision),
+            (instance_id, dataset_id, synced_base_url, ctx.tenant, clean_source_id, revision),
         ).fetchall()
         bound_doc_ids = frozenset(str(r[0]) for r in bound_rows if r[0])
 
@@ -3399,6 +3494,7 @@ def prepare_pending_delete_retry(
         bound_doc_ids=bound_doc_ids,
         registered_boundary=boundary_spec,
         existing_receipt=existing_receipt,
+        synced_base_url=synced_base_url,
     )
 
 
@@ -3409,6 +3505,12 @@ def execute_source_document_delete_io(
 ) -> DeleteIoOutcome:
     """Phase 2（無資料庫交易）：嚴格確認歸屬後停用並刪除；無確證則維持 ``WITHDRAW_PENDING``。"""
     _require_boundary_match_plan(ingestion_connector, plan.registered_boundary)
+    expected_url = _validate_base_url(plan.synced_base_url or plan.registered_boundary.base_url)
+    _require_synced_endpoint_match(
+        expected_url,
+        registered_base_url=plan.registered_boundary.base_url,
+        connector=ingestion_connector,
+    )
     if plan.action == "ALREADY_DELETED":
         return DeleteIoOutcome(
             final_state="DELETED",
@@ -3517,9 +3619,15 @@ def commit_source_document_delete_result(
     ctx.require("MANAGER")
     if ctx.tenant != plan.tenant_id:
         raise PermissionError("刪除結果回寫之租戶與目前執行上下文不符")
+    registered = _resolve_registered_dataset(
+        ctx,
+        instance_id=plan.instance_id,
+        dataset_id=plan.dataset_id,
+        require_active=False,
+    )
     row = ctx.conn.execute(
         """
-        SELECT operation_key, ragflow_document_id, index_state, delete_receipt
+        SELECT operation_key, base_url, ragflow_document_id, index_state, delete_receipt
         FROM ragflow_document_sync
         WHERE tenant_id = %s AND source_id = %s AND revision = %s
         FOR UPDATE
@@ -3528,7 +3636,11 @@ def commit_source_document_delete_result(
     ).fetchone()
     if not row:
         raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
-    cur_op_key, cur_doc_id, cur_index_state, cur_delete_receipt = row
+    cur_op_key, cur_base_url, cur_doc_id, cur_index_state, cur_delete_receipt = row
+    expected_url = _validate_base_url(plan.synced_base_url or plan.registered_boundary.base_url)
+    _require_synced_endpoint_match(expected_url, registered_base_url=plan.registered_boundary.base_url)
+    _require_synced_endpoint_match(cur_base_url, registered_base_url=registered["base_url"])
+    _require_synced_endpoint_match(expected_url, registered_base_url=cur_base_url)
     if cur_op_key != plan.operation_key:
         raise PermissionError("ragflow_document_sync operation_key 與原刪除計畫不符")
 
@@ -3551,6 +3663,7 @@ def commit_source_document_delete_result(
             plan.source_id,
             revision=plan.revision,
             dataset_id=plan.dataset_id,
+            base_url=expected_url,
             ragflow_document_id=resolved_doc_id,
             index_state="DELETED",
             receipt_status="DELETED",
@@ -3604,6 +3717,7 @@ def commit_source_document_delete_result(
         plan.source_id,
         revision=plan.revision,
         dataset_id=plan.dataset_id,
+        base_url=expected_url,
         ragflow_document_id=resolved_doc_id,
         index_state=outcome.final_state,
         receipt_status=outcome.receipt.status if outcome.receipt is not None else outcome.final_state,
@@ -3755,13 +3869,13 @@ class PostgresRagflowMappingStore:
                    d.instance_id, d.document_name, d.source_mode, d.snapshot_verified
             FROM ragflow_document_sync d
             JOIN ragflow_tenant_dataset td
-              ON (d.tenant_id, d.instance_id, d.dataset_id) = (td.tenant_id, td.instance_id, td.dataset_id)
+              ON (d.tenant_id, d.instance_id, d.dataset_id, d.base_url) = (td.tenant_id, td.instance_id, td.dataset_id, td.base_url)
             JOIN source_version v
               ON (d.tenant_id, d.source_id, d.revision) = (v.tenant_id, v.id, v.revision)
             WHERE d.tenant_id = %s
               AND td.active = true
               AND d.instance_id = %s
-              AND td.base_url = %s
+              AND d.base_url = %s
               AND td.credential_ref = %s
               AND d.upload_state = 'UPLOADED'
               AND d.ragflow_document_id IS NOT NULL

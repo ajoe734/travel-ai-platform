@@ -51,6 +51,14 @@ class _FakeUniqueViolation(RuntimeError):
     """模擬 PostgreSQL SQLSTATE 23505（UniqueViolation）。"""
 
 
+class _FakeCheckViolation(RuntimeError):
+    """模擬 PostgreSQL SQLSTATE 23514（CheckViolation）。"""
+
+
+class _FakeForeignKeyViolation(RuntimeError):
+    """模擬 PostgreSQL SQLSTATE 23503（ForeignKeyViolation）。"""
+
+
 class _FakeDb:
     def __init__(self):
         self.datasets: dict[tuple[str, str, str], dict] = {}
@@ -139,6 +147,19 @@ class _FakeDb:
             raise _FakeUniqueViolation("PK duplicate on ragflow_tenant_dataset")
         if old_key is not None and new_key != old_key and new_key in self.datasets:
             raise _FakeUniqueViolation("PK duplicate on ragflow_tenant_dataset")
+        if old_key is not None:
+            old_row = self.datasets[old_key]
+            if norm_url != old_row["base_url"]:
+                raise _FakeCheckViolation(
+                    "RAGFLOW_ENDPOINT_IMMUTABLE: canonical base_url of a registered dataset mapping is immutable"
+                )
+            if new_key != old_key and any(
+                (r["tenant_id"], r["instance_id"], r["dataset_id"]) == old_key
+                for r in self.doc_syncs.values()
+            ):
+                raise _FakeForeignKeyViolation(
+                    "FK violation: ragflow_document_sync references ragflow_tenant_dataset"
+                )
         for existing_key, r in self.datasets.items():
             if old_key is not None and existing_key == old_key:
                 continue
@@ -192,6 +213,26 @@ class _FakeDb:
                 old_key=key,
             )
             cur["base_url"] = norm_url
+            return _FakeCursor()
+        if norm.startswith("UPDATE RAGFLOW_TENANT_DATASET SET CREDENTIAL_REF = %S WHERE TENANT_ID = %S AND INSTANCE_ID = %S AND DATASET_ID = %S"):
+            cred, tenant_id, inst, ds = params
+            key = (tenant_id, inst, ds)
+            cur = self.datasets[key]
+            self._check_tenant_dataset_constraints(
+                tenant_id=cur["tenant_id"],
+                inst=cur["instance_id"],
+                ds=cur["dataset_id"],
+                mode=cur["isolation_mode"],
+                cred=cred,
+                url=cur["base_url"],
+                old_key=key,
+            )
+            cur["credential_ref"] = cred
+            return _FakeCursor()
+        if norm.startswith("UPDATE RAGFLOW_TENANT_DATASET SET ACTIVE = %S WHERE TENANT_ID = %S AND INSTANCE_ID = %S AND DATASET_ID = %S"):
+            active, tenant_id, inst, ds = params
+            key = (tenant_id, inst, ds)
+            self.datasets[key]["active"] = bool(active)
             return _FakeCursor()
         if norm.startswith("UPDATE RAGFLOW_TENANT_DATASET SET ISOLATION_MODE = %S WHERE TENANT_ID = %S AND INSTANCE_ID = %S AND DATASET_ID = %S"):
             mode, tenant_id, inst, ds = params
@@ -304,7 +345,7 @@ class _FakeDb:
                 superseded,
                 revoked,
             )])
-        if norm.startswith("SELECT OPERATION_KEY, UPLOAD_STATE, INSTANCE_ID, DATASET_ID"):
+        if norm.startswith("SELECT OPERATION_KEY, UPLOAD_STATE, INSTANCE_ID, DATASET_ID, BASE_URL"):
             tenant_id, source_id, rev = params
             d = self.doc_syncs.get((tenant_id, source_id, rev))
             if not d:
@@ -314,6 +355,7 @@ class _FakeDb:
                 d["upload_state"],
                 d["instance_id"],
                 d["dataset_id"],
+                d["base_url"],
                 d["ragflow_document_id"],
                 d["store_id"],
                 d["channel"],
@@ -344,6 +386,7 @@ class _FakeDb:
                 rev,
                 inst,
                 ds,
+                base_url,
                 op_key,
                 upload_state,
                 metadata_synced,
@@ -369,6 +412,12 @@ class _FakeDb:
                 eff_until,
                 index_state,
             ) = params
+            norm_url = normalize_ragflow_base_url(base_url)
+            td = self.datasets.get((tenant_id, inst, ds))
+            if not td or td["base_url"] != norm_url:
+                raise _FakeForeignKeyViolation(
+                    "FK violation on ragflow_document_sync (tenant_id, instance_id, dataset_id, base_url)"
+                )
             if (tenant_id, source_id, rev) in self.doc_syncs:
                 raise RuntimeError("PK duplicate on ragflow_document_sync")
             if any(
@@ -376,12 +425,18 @@ class _FakeDb:
                 for r in self.doc_syncs.values()
             ):
                 raise RuntimeError("UNIQUE violation on operation_key")
+            if doc_id is not None and any(
+                r["base_url"] == norm_url and r["dataset_id"] == ds and r["ragflow_document_id"] == doc_id
+                for r in self.doc_syncs.values()
+            ):
+                raise _FakeUniqueViolation("UNIQUE (base_url, dataset_id, ragflow_document_id) violation")
             self.doc_syncs[(tenant_id, source_id, rev)] = {
                 "tenant_id": tenant_id,
                 "source_id": source_id,
                 "revision": rev,
                 "instance_id": inst,
                 "dataset_id": ds,
+                "base_url": norm_url,
                 "operation_key": op_key,
                 "upload_state": upload_state,
                 "metadata_synced": bool(metadata_synced),
@@ -422,12 +477,13 @@ class _FakeDb:
             }
             return _FakeCursor()
         if norm.startswith("SELECT RAGFLOW_DOCUMENT_ID FROM RAGFLOW_DOCUMENT_SYNC"):
-            inst, ds, tenant_id, source_id, rev = params
+            inst, ds, base_url, tenant_id, source_id, rev = params
             rows = [
                 (d["ragflow_document_id"],)
                 for d in self.doc_syncs.values()
                 if d["instance_id"] == inst
                 and d["dataset_id"] == ds
+                and d["base_url"] == base_url
                 and d["ragflow_document_id"] is not None
                 and not (d["tenant_id"] == tenant_id and d["source_id"] == source_id and d["revision"] == rev)
             ]
@@ -442,6 +498,7 @@ class _FakeDb:
             return _FakeCursor([(
                 d["instance_id"],
                 d["dataset_id"],
+                d["base_url"],
                 d["ragflow_document_id"],
                 d["upload_state"],
                 d["store_id"],
@@ -477,6 +534,7 @@ class _FakeDb:
             allowed = self._is_source_allowed(tenant_id, source_id, rev, "DERIVE")
             return _FakeCursor([(
                 d["operation_key"],
+                d["base_url"],
                 d["upload_state"],
                 d["ragflow_document_id"],
                 d["index_state"],
@@ -490,13 +548,14 @@ class _FakeDb:
                 d["indexed_at"],
                 d["reconcile_version"],
             )])
-        if norm.startswith("SELECT OPERATION_KEY, UPLOAD_STATE, RAGFLOW_DOCUMENT_ID, INDEX_STATE, REVOKED_AT"):
+        if norm.startswith("SELECT OPERATION_KEY, BASE_URL, UPLOAD_STATE, RAGFLOW_DOCUMENT_ID, INDEX_STATE, REVOKED_AT"):
             tenant_id, source_id, rev = params
             d = self.doc_syncs.get((tenant_id, source_id, rev))
             if not d:
                 return _FakeCursor([])
             return _FakeCursor([(
                 d["operation_key"],
+                d["base_url"],
                 d["upload_state"],
                 d["ragflow_document_id"],
                 d["index_state"],
@@ -505,13 +564,13 @@ class _FakeDb:
                 d["parse_state"],
                 d["parse_attempt"],
             )])
-        if norm.startswith("SELECT OPERATION_KEY, RAGFLOW_DOCUMENT_ID, INDEX_STATE, DELETE_RECEIPT FROM RAGFLOW_DOCUMENT_SYNC"):
+        if norm.startswith("SELECT OPERATION_KEY, BASE_URL, RAGFLOW_DOCUMENT_ID, INDEX_STATE, DELETE_RECEIPT FROM RAGFLOW_DOCUMENT_SYNC"):
             tenant_id, source_id, rev = params
             d = self.doc_syncs.get((tenant_id, source_id, rev))
             if not d:
                 return _FakeCursor([])
-            return _FakeCursor([(d["operation_key"], d["ragflow_document_id"], d["index_state"], d["delete_receipt"])])
-        if norm.startswith("SELECT INSTANCE_ID, DATASET_ID, RAGFLOW_DOCUMENT_ID, UPLOAD_STATE, SOURCE_CONTEXT_PURPOSE"):
+            return _FakeCursor([(d["operation_key"], d["base_url"], d["ragflow_document_id"], d["index_state"], d["delete_receipt"])])
+        if norm.startswith("SELECT INSTANCE_ID, DATASET_ID, BASE_URL, RAGFLOW_DOCUMENT_ID, UPLOAD_STATE, SOURCE_CONTEXT_PURPOSE"):
             tenant_id, source_id, rev = params
             d = self.doc_syncs.get((tenant_id, source_id, rev))
             if not d:
@@ -519,6 +578,7 @@ class _FakeDb:
             return _FakeCursor([(
                 d["instance_id"],
                 d["dataset_id"],
+                d["base_url"],
                 d["ragflow_document_id"],
                 d["upload_state"],
                 d["source_context_purpose"],
@@ -528,7 +588,7 @@ class _FakeDb:
                 d["index_state"],
                 d["delete_receipt"],
             )])
-        if norm.startswith("SELECT INSTANCE_ID, DATASET_ID, RAGFLOW_DOCUMENT_ID, INDEX_STATE, DELETE_RECEIPT"):
+        if norm.startswith("SELECT INSTANCE_ID, DATASET_ID, BASE_URL, RAGFLOW_DOCUMENT_ID, INDEX_STATE, DELETE_RECEIPT"):
             tenant_id, source_id, rev = params
             d = self.doc_syncs.get((tenant_id, source_id, rev))
             if not d:
@@ -536,6 +596,7 @@ class _FakeDb:
             return _FakeCursor([(
                 d["instance_id"],
                 d["dataset_id"],
+                d["base_url"],
                 d["ragflow_document_id"],
                 d["index_state"],
                 d["delete_receipt"],
@@ -732,7 +793,7 @@ class _FakeDb:
                 sv = self.source_versions.get((tenant_id, d["source_id"], d["revision"]))
                 if not td or not td["active"] or not sv:
                     continue
-                if td["base_url"] != base_url or td["credential_ref"] != cred_ref:
+                if td["base_url"] != d["base_url"] or d["base_url"] != base_url or td["credential_ref"] != cred_ref:
                     continue
                 read_allowed = self._is_source_allowed(tenant_id, d["source_id"], d["revision"], "READ")
                 derive_allowed = self._is_source_allowed(tenant_id, d["source_id"], d["revision"], "DERIVE")
@@ -4212,7 +4273,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                 base_url="HTTP://RAGFLOW.INTERNAL:9380/",
                 embedding_model="BAAI/bge-m3@BAAI",
             )
-        # UPDATE 不可把獨立列移至 DEDICATED_INSTANCE 端點，或將共用端點列升級為 DEDICATED_INSTANCE
+        # UPDATE 不可原地變更正規化 base_url（端點遷移須停用舊 mapping 另建新 mapping）
         ragflow_sync.register_tenant_dataset(
             ctx_b,
             instance_id="inst-b-indep",
@@ -4222,7 +4283,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             base_url="https://ragflow-b-indep.internal",
             embedding_model="BAAI/bge-m3@BAAI",
         )
-        with self.assertRaises(_FakeUniqueViolation):
+        with self.assertRaises(_FakeCheckViolation):
             self.db.execute(
                 "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
                 ("HTTPS://RAGFLOW-DED-EP.INTERNAL:443/", self.tenant_b, "inst-b-indep", "ds-b-indep"),
@@ -4315,6 +4376,578 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         self.assertEqual(c_beta.list_documents("ds-common").status, "SUCCEEDED")
         self.assertEqual(tr_alpha.requests[0].url, "https://ragflow-alpha.internal/api/v1/datasets/ds-common/documents")
         self.assertEqual(tr_beta.requests[0].url, "https://ragflow-beta.internal/api/v1/datasets/ds-common/documents")
+
+    def test_0d2926f_p1_immutable_endpoint_binding_withdrawal_rotation_and_migration(self) -> None:
+        """回歸 0d2926f P1：已登記與已同步實體端點不可原地改寫；涵蓋防禦縱深、UNKNOWN、並行同步、輪替與遷移。"""
+        ctx_b = _FakeCtx(self.db, self.tenant_b, "MANAGER")
+        self._register_default_dataset()
+        aid = self._seed_approval(approval_id=self.approval_id)
+
+        # 1. Codex 最小重現：同步上傳 doc-a-1 後，原地 UPDATE base_url 到 replacement.invalid 必拒
+        sync_tr = _SyncFakeTransport(
+            [_sync_ok([{"id": "doc-a-1"}]), _sync_ok({"id": "doc-a-1"}), _sync_ok({})]
+        )
+        ing = RagflowIngestionConnector(self._boundary(), transport=sync_tr)
+        synced = ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            source_id=self.source_id,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=self.payload,
+            approval_id=aid,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=ing,
+            now=BASE_TIME,
+        )
+        self.assertEqual(synced["status"], "SUCCEEDED")
+        self.assertEqual(
+            self.db.doc_syncs[(self.tenant_a, self.source_id, 1)]["base_url"],
+            "http://ragflow.internal:9380",
+        )
+        with self.assertRaises(_FakeCheckViolation):
+            self.db.execute(
+                "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                ("https://replacement.invalid", self.tenant_a, self.instance_id, self.dataset_id),
+            )
+        self.assertEqual(
+            self.db.datasets[(self.tenant_a, self.instance_id, self.dataset_id)]["base_url"],
+            "http://ragflow.internal:9380",
+        )
+        # 舊實體 (base_url, dataset_id) 仍鎖定不可被租戶 B 重新登記
+        with self.assertRaises(_FakeUniqueViolation):
+            ragflow_sync.register_tenant_dataset(
+                ctx_b,
+                instance_id="ragflow-reclaim-b",
+                dataset_id=self.dataset_id,
+                isolation_mode="DEDICATED_DATASET",
+                credential_ref="projects/demo/secrets/reclaim-b/versions/1",
+                base_url="http://ragflow.internal:9380",
+                embedding_model="BAAI/bge-m3@BAAI",
+            )
+        # 偽造替換端點之 connector 必拒且零外送
+        forged_tr = _SyncFakeTransport([])
+        forged_ing = RagflowIngestionConnector(
+            dataclasses.replace(self._boundary(), base_url="https://replacement.invalid"),
+            transport=forged_tr,
+        )
+        with self.assertRaises(PermissionError):
+            ragflow_sync.withdraw_source_document(
+                self.session_a,
+                self.scope_a,
+                source_id=self.source_id,
+                revision=1,
+                purpose="guest_terms",
+                reason="forged endpoint",
+                ingestion_connector=forged_ing,
+                withdraw_governance=False,
+            )
+        self.assertEqual(forged_tr.requests, [])
+        self.assertNotEqual(
+            self.db.doc_syncs[(self.tenant_a, self.source_id, 1)]["index_state"],
+            "DELETED",
+        )
+
+        # 2. 防禦縱深：即使繞過 SQL 直接竄改 mapping base_url，所有讀寫對帳撤回重試路徑皆拒且零外送
+        self.db.datasets[(self.tenant_a, self.instance_id, self.dataset_id)]["base_url"] = (
+            "https://replacement.invalid"
+        )
+        try:
+            repl_tr = _SyncFakeTransport([])
+            repl_ing = ragflow_sync.create_ingestion_connector(
+                self.ctx_a,
+                instance_id=self.instance_id,
+                dataset_id=self.dataset_id,
+                credential_resolver=lambda _r: "k-a",
+                transport=repl_tr,
+            )
+            with self.assertRaises(PermissionError):
+                ragflow_sync.withdraw_source_document(
+                    self.session_a,
+                    self.scope_a,
+                    source_id=self.source_id,
+                    revision=1,
+                    purpose="guest_terms",
+                    reason="tampered mapping",
+                    ingestion_connector=repl_ing,
+                    withdraw_governance=False,
+                )
+            with self.assertRaises(PermissionError):
+                ragflow_sync.reconcile_document_index(
+                    self.session_a,
+                    self.scope_a,
+                    source_id=self.source_id,
+                    revision=1,
+                    ingestion_connector=repl_ing,
+                    now=BASE_TIME,
+                )
+            with self.assertRaises(PermissionError):
+                ragflow_sync.sync_source_document(
+                    self.session_a,
+                    self.scope_a,
+                    source_id=self.source_id,
+                    revision=1,
+                    instance_id=self.instance_id,
+                    dataset_id=self.dataset_id,
+                    channel="LINE",
+                    service_id="room-deluxe",
+                    language="zh-TW",
+                    purpose="POLICY",
+                    source_context_purpose="guest_terms",
+                    visibility="traveler_visible",
+                    document_payload=self.payload,
+                    approval_id=aid,
+                    approved_at=EFF_FROM,
+                    effective_from=EFF_FROM,
+                    effective_until=EFF_UNTIL,
+                    ingestion_connector=repl_ing,
+                    now=BASE_TIME,
+                )
+            ret_tr = _RetrievalFakeTransport([])
+            ret_out = ragflow_sync.knowledge_search(
+                self.viewer_a,
+                channel="LINE",
+                purpose="POLICY",
+                visibility="traveler_visible",
+                query="幾點入住",
+                config=RagflowConfig(
+                    base_url="https://replacement.invalid",
+                    api_key_provider=lambda: "k-a",
+                    instance_id=self.instance_id,
+                    credential_ref=self.cred_ref,
+                ),
+                transport=ret_tr,
+                clock=lambda: BASE_TIME,
+            )
+            self.assertEqual(repl_tr.requests, [])
+            self.assertEqual(ret_tr.requests, [])
+            self.assertEqual(ret_out.status, "NO_ANSWER")
+            self.assertEqual(
+                self.db.doc_syncs[(self.tenant_a, self.source_id, 1)]["index_state"],
+                "PENDING",
+            )
+        finally:
+            self.db.datasets[(self.tenant_a, self.instance_id, self.dataset_id)]["base_url"] = (
+                "http://ragflow.internal:9380"
+            )
+
+        # 3. 合法等價正規化 UPDATE 與憑證輪替皆允許，且舊憑證拒送、新憑證仍送往原端點
+        for equiv_url in (
+            "HTTP://RAGFLOW.INTERNAL:9380/",
+            "http://ragflow.internal.:9380///",
+        ):
+            self.db.execute(
+                "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                (equiv_url, self.tenant_a, self.instance_id, self.dataset_id),
+            )
+            self.assertEqual(
+                self.db.datasets[(self.tenant_a, self.instance_id, self.dataset_id)]["base_url"],
+                "http://ragflow.internal:9380",
+            )
+        rotated_cred = "projects/demo/secrets/ragflow-tenant-a/versions/2"
+        self.db.execute(
+            "UPDATE ragflow_tenant_dataset SET credential_ref = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+            (rotated_cred, self.tenant_a, self.instance_id, self.dataset_id),
+        )
+        old_cred_tr = _SyncFakeTransport([])
+        old_cred_ing = RagflowIngestionConnector(self._boundary(), transport=old_cred_tr)
+        with self.assertRaises(PermissionError):
+            ragflow_sync.withdraw_source_document(
+                self.session_a,
+                self.scope_a,
+                source_id=self.source_id,
+                revision=1,
+                purpose="guest_terms",
+                reason="old cred blocked",
+                ingestion_connector=old_cred_ing,
+                withdraw_governance=False,
+            )
+        self.assertEqual(old_cred_tr.requests, [])
+        # 輪替成 DEDICATED_INSTANCE 正在使用之憑證仍須被拒
+        ragflow_sync.register_tenant_dataset(
+            ctx_b,
+            instance_id="inst-b-ded-cred",
+            dataset_id="ds-b-ded-cred",
+            isolation_mode="DEDICATED_INSTANCE",
+            credential_ref="projects/demo/secrets/b-ded-only/versions/1",
+            base_url="https://ragflow-b-ded.internal",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        with self.assertRaises(_FakeUniqueViolation):
+            self.db.execute(
+                "UPDATE ragflow_tenant_dataset SET credential_ref = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                ("projects/demo/secrets/b-ded-only/versions/1", self.tenant_a, self.instance_id, self.dataset_id),
+            )
+        w_tr = _SyncFakeTransport([_sync_ok({}), _sync_ok({})])
+        w_ing = ragflow_sync.create_ingestion_connector(
+            self.ctx_a,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            credential_resolver=lambda _r: "k-a-v2",
+            transport=w_tr,
+        )
+        w_res = ragflow_sync.withdraw_source_document(
+            self.session_a,
+            self.scope_a,
+            source_id=self.source_id,
+            revision=1,
+            purpose="guest_terms",
+            reason="withdraw on original endpoint",
+            ingestion_connector=w_ing,
+            withdraw_governance=False,
+        )
+        self.assertEqual(w_res["index_state"], "DELETED")
+        self.assertTrue(w_res["deleted"])
+        self.assertEqual(
+            [(r.method, r.url) for r in w_tr.requests],
+            [
+                ("PATCH", "http://ragflow.internal:9380/api/v1/datasets/ds-a/documents/doc-a-1"),
+                ("DELETE", "http://ragflow.internal:9380/api/v1/datasets/ds-a/documents"),
+            ],
+        )
+
+        # 4. UNKNOWN 上傳、TX1->TX2 竄改防護與 WITHDRAW_PENDING 重試
+        src_u = str(uuid4())
+        self._seed_source(source_id=src_u, revision=1)
+        aid_u = self._seed_approval(
+            source_id=src_u,
+            revision=1,
+            approval_id=str(uuid4()),
+        )
+        op_u = ragflow_sync.build_sync_operation_key(
+            tenant_id=self.tenant_a,
+            source_id=src_u,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+        )
+        remote_u = ragflow_sync.build_remote_document_name(self.payload.document_name, op_u)
+        unk_tr = _SyncFakeTransport([TimeoutError("timeout during upload")])
+        unk_ing = ragflow_sync.create_ingestion_connector(
+            self.ctx_a,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            credential_resolver=lambda _r: "k-a-v2",
+            transport=unk_tr,
+        )
+        unk_res = ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            source_id=src_u,
+            revision=1,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=self.payload,
+            approval_id=aid_u,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=unk_ing,
+            now=BASE_TIME,
+        )
+        self.assertEqual(unk_res["upload_state"], "UNKNOWN")
+        with self.assertRaises(_FakeCheckViolation):
+            self.db.execute(
+                "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                ("https://replacement.invalid", self.tenant_a, self.instance_id, self.dataset_id),
+            )
+        # 撤回時遠端刪除失敗 → WITHDRAW_PENDING
+        wp_tr = _SyncFakeTransport([
+            _sync_ok({"docs": [{"id": "doc-u-1", "dataset_id": self.dataset_id, "name": remote_u, "meta_fields": {"operation_key": op_u, "source_hash": self.payload.source_hash, "revision": 1}}]}),
+            _sync_ok({}),
+            SyncHttpResponse(status_code=503, body=b'{"code":503}', headers={}),
+        ])
+        wp_ing = ragflow_sync.create_ingestion_connector(
+            self.ctx_a,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            credential_resolver=lambda _r: "k-a-v2",
+            transport=wp_tr,
+        )
+        wp_res = ragflow_sync.withdraw_source_document(
+            self.session_a,
+            self.scope_a,
+            source_id=src_u,
+            revision=1,
+            purpose="guest_terms",
+            reason="withdraw unknown",
+            ingestion_connector=wp_ing,
+            withdraw_governance=False,
+        )
+        self.assertEqual(wp_res["index_state"], "WITHDRAW_PENDING")
+        # 直接驗證 execute_source_document_delete_io 阻擋被竄改之 WithdrawDispatchPlan
+        with self.session_a.command(self.scope_a) as ctx:
+            del_plan = ragflow_sync.prepare_pending_delete_retry(
+                ctx, source_id=src_u, revision=1, ingestion_connector=wp_ing
+            )
+        tampered_plan = dataclasses.replace(del_plan, synced_base_url="https://replacement.invalid")
+        with self.assertRaises(PermissionError):
+            ragflow_sync.execute_source_document_delete_io(tampered_plan, ingestion_connector=wp_ing)
+        # TX1 -> TX2 期間若 mapping 遭竄改，commit_source_document_delete_result 拒寫且不標 DELETED
+        self.db.datasets[(self.tenant_a, self.instance_id, self.dataset_id)]["base_url"] = (
+            "https://replacement.invalid"
+        )
+        try:
+            with self.assertRaises(PermissionError):
+                with self.session_a.command(self.scope_a) as ctx:
+                    ragflow_sync.commit_source_document_delete_result(
+                        ctx,
+                        plan=del_plan,
+                        outcome=ragflow_sync.DeleteIoOutcome(
+                            final_state="DELETED",
+                            deleted=True,
+                            retryable=False,
+                            ragflow_document_id="doc-u-1",
+                            receipt=None,
+                            reason="OK",
+                            delete_receipt_note="fake-should-reject",
+                        ),
+                    )
+            self.assertEqual(
+                self.db.doc_syncs[(self.tenant_a, src_u, 1)]["index_state"],
+                "WITHDRAW_PENDING",
+            )
+        finally:
+            self.db.datasets[(self.tenant_a, self.instance_id, self.dataset_id)]["base_url"] = (
+                "http://ragflow.internal:9380"
+            )
+
+        # 5. 合法遷移：停用舊 mapping (active=false) + 以新 instance_id 在新端點登記同名 dataset_id
+        self.db.execute(
+            "UPDATE ragflow_tenant_dataset SET active = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+            (False, self.tenant_a, self.instance_id, self.dataset_id),
+        )
+        new_inst = "ragflow-migrated-02"
+        new_url = "https://ragflow-migrated.internal"
+        new_cred = "projects/demo/secrets/ragflow-migrated/versions/1"
+        ragflow_sync.register_tenant_dataset(
+            self.ctx_a,
+            instance_id=new_inst,
+            dataset_id=self.dataset_id,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=new_cred,
+            base_url=new_url,
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        # 舊 WITHDRAW_PENDING 仍可經由已停用舊 mapping 精準在原端點重試刪除成功
+        retry_tr = _SyncFakeTransport([_sync_ok({}), _sync_ok({})])
+        retry_ing = ragflow_sync.create_ingestion_connector(
+            self.ctx_a,
+            instance_id=self.instance_id,
+            dataset_id=self.dataset_id,
+            credential_resolver=lambda _r: "k-a-v2",
+            transport=retry_tr,
+            require_active=False,
+        )
+        retry_res = ragflow_sync.retry_pending_delete(
+            self.session_a,
+            self.scope_a,
+            source_id=src_u,
+            revision=1,
+            ingestion_connector=retry_ing,
+        )
+        self.assertEqual(retry_res["index_state"], "DELETED")
+        self.assertTrue(retry_res["deleted"])
+        self.assertEqual(
+            [(r.method, r.url) for r in retry_tr.requests],
+            [
+                ("PATCH", "http://ragflow.internal:9380/api/v1/datasets/ds-a/documents/doc-u-1"),
+                ("DELETE", "http://ragflow.internal:9380/api/v1/datasets/ds-a/documents"),
+            ],
+        )
+        # 誤用新端點 connector 重試舊紀錄必拒且零外送
+        new_ing_tr = _SyncFakeTransport([
+            _sync_ok([{"id": "doc-new-1"}]), _sync_ok({"id": "doc-new-1"}), _sync_ok({}),
+        ])
+        new_ing = ragflow_sync.create_ingestion_connector(
+            self.ctx_a,
+            instance_id=new_inst,
+            dataset_id=self.dataset_id,
+            credential_resolver=lambda _r: "k-a-new",
+            transport=new_ing_tr,
+        )
+        with self.assertRaises(PermissionError):
+            ragflow_sync.retry_pending_delete(
+                self.session_a,
+                self.scope_a,
+                source_id=src_u,
+                revision=1,
+                ingestion_connector=new_ing,
+            )
+        self.assertEqual(new_ing_tr.requests, [])
+        # 新同步走新端點（同名 dataset_id 合法共存）
+        src_m = str(uuid4())
+        self._seed_source(source_id=src_m, revision=1)
+        aid_m = self._seed_approval(
+            source_id=src_m,
+            revision=1,
+            approval_id=str(uuid4()),
+            instance_id=new_inst,
+        )
+        mig_sync = ragflow_sync.sync_source_document(
+            self.session_a,
+            self.scope_a,
+            source_id=src_m,
+            revision=1,
+            instance_id=new_inst,
+            dataset_id=self.dataset_id,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=self.payload,
+            approval_id=aid_m,
+            approved_at=EFF_FROM,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=new_ing,
+            now=BASE_TIME,
+        )
+        self.assertEqual(mig_sync["status"], "SUCCEEDED")
+        self.assertEqual(
+            new_ing_tr.requests[0].url,
+            f"{new_url}/api/v1/datasets/{self.dataset_id}/documents",
+        )
+        self.assertEqual(
+            self.db.doc_syncs[(self.tenant_a, src_m, 1)]["base_url"],
+            new_url,
+        )
+
+        # 6. 並行同步：POST 期間另一連線嘗試原地變更 base_url 必拒，同步正常收斂至原端點；
+        #    若繞過 SQL 竄改 mapping base_url，TX2 commit_source_document_sync_result 與
+        #    commit_document_index_reconcile_result 亦拒寫。
+        src_c = str(uuid4())
+        self._seed_source(source_id=src_c, revision=1)
+        aid_c = self._seed_approval(source_id=src_c, revision=1, approval_id=str(uuid4()), instance_id=new_inst)
+        race_tr = _SyncFakeTransport([_sync_ok([{"id": "doc-conc-1"}]), _sync_ok({"id": "doc-conc-1"}), _sync_ok({})])
+        orig_race_send = race_tr.send
+        race_obs: dict[str, str | None] = {"err": None}
+
+        def _race_hook(req: SyncHttpRequest) -> SyncHttpResponse:
+            resp = orig_race_send(req)
+            if req.method == "POST" and req.url.endswith("/documents") and race_obs["err"] is None:
+                try:
+                    self.db.execute(
+                        "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                        ("https://replacement.invalid", self.tenant_a, new_inst, self.dataset_id),
+                    )
+                except _FakeCheckViolation as exc:
+                    race_obs["err"] = type(exc).__name__
+            return resp
+
+        race_tr.send = _race_hook
+        conc_ing = ragflow_sync.create_ingestion_connector(
+            self.ctx_a, instance_id=new_inst, dataset_id=self.dataset_id,
+            credential_resolver=lambda _r: "k-a-new", transport=race_tr,
+        )
+        conc_res = ragflow_sync.sync_source_document(
+            self.session_a, self.scope_a, source_id=src_c, revision=1,
+            instance_id=new_inst, dataset_id=self.dataset_id,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible",
+            document_payload=self.payload, approval_id=aid_c, approved_at=EFF_FROM,
+            effective_from=EFF_FROM, effective_until=EFF_UNTIL, ingestion_connector=conc_ing, now=BASE_TIME,
+        )
+        self.assertEqual(race_obs["err"], "_FakeCheckViolation")
+        self.assertEqual(conc_res["status"], "SUCCEEDED")
+        self.assertEqual(self.db.doc_syncs[(self.tenant_a, src_c, 1)]["base_url"], new_url)
+        # 驗證 TX2 commit_document_index_reconcile_result 遇 base_url 漂移拒寫
+        with self.session_a.command(self.scope_a) as ctx:
+            rec_plan = ragflow_sync.prepare_document_index_reconcile(
+                ctx, source_id=src_c, revision=1, ingestion_connector=conc_ing, now=BASE_TIME,
+            )
+        self.db.datasets[(self.tenant_a, new_inst, self.dataset_id)]["base_url"] = "https://replacement.invalid"
+        try:
+            with self.assertRaises(PermissionError):
+                with self.session_a.command(self.scope_a) as ctx:
+                    ragflow_sync.commit_document_index_reconcile_result(
+                        ctx,
+                        plan=rec_plan,
+                        outcome=ragflow_sync.ReconcileIndexIoOutcome(
+                            status="SUCCEEDED", reason="OK", retryable=False,
+                            new_index_state="INDEXED", drift_fields=(),
+                            verified={
+                                "dataset_id": self.dataset_id,
+                                "document_id": "doc-conc-1",
+                                "document_name": rec_plan.remote_document_name,
+                                "source_uri": self.payload.source_uri,
+                                "source_hash": self.payload.source_hash,
+                                "source_revision": "etag-v1",
+                                "revision": 1,
+                            },
+                            remote_run="DONE",
+                        ),
+                    )
+            self.assertNotEqual(self.db.doc_syncs[(self.tenant_a, src_c, 1)]["index_state"], "INDEXED")
+            # 驗證 TX2 commit_source_document_sync_result 遇 base_url 漂移拒寫
+            dummy_sync_plan = dataclasses.replace(
+                ragflow_sync.SyncDispatchPlan(
+                    action="FINALIZE_UPLOADED",
+                    tenant_id=self.tenant_a,
+                    store_id=self.tenant_a,
+                    source_id=src_c,
+                    revision=1,
+                    source_revision="etag-v1",
+                    instance_id=new_inst,
+                    dataset_id=self.dataset_id,
+                    operation_key=self.db.doc_syncs[(self.tenant_a, src_c, 1)]["operation_key"],
+                    document_name=self.payload.document_name,
+                    remote_document_name=rec_plan.remote_document_name,
+                    channel="LINE",
+                    service_id="room-deluxe",
+                    language="zh-TW",
+                    purpose="POLICY",
+                    source_context_purpose="guest_terms",
+                    visibility="traveler_visible",
+                    source_uri=self.payload.source_uri,
+                    source_hash=self.payload.source_hash,
+                    trigger_parse=True,
+                    document_payload=self.payload,
+                    ragflow_document_id="doc-conc-1",
+                    index_state="PENDING",
+                    bound_doc_ids=frozenset(),
+                    registered_boundary=ragflow_sync.RegisteredDatasetBoundary(
+                        tenant_id=self.tenant_a,
+                        instance_id=new_inst,
+                        dataset_id=self.dataset_id,
+                        isolation_mode="DEDICATED_DATASET",
+                        credential_ref=new_cred,
+                        base_url=new_url,
+                    ),
+                    synced_base_url=new_url,
+                )
+            )
+            with self.assertRaises(PermissionError):
+                with self.session_a.command(self.scope_a) as ctx:
+                    ragflow_sync.commit_source_document_sync_result(
+                        ctx,
+                        plan=dummy_sync_plan,
+                        outcome=ragflow_sync.SyncIoOutcome(
+                            status="SUCCEEDED", reason="OK", retryable=False,
+                            upload_state="UPLOADED", index_state="PENDING",
+                            ragflow_document_id="doc-conc-1", metadata_synced=True,
+                            parse_state="SCHEDULED",
+                        ),
+                    )
+        finally:
+            self.db.datasets[(self.tenant_a, new_inst, self.dataset_id)]["base_url"] = new_url
 
 
 if __name__ == "__main__":

@@ -36,8 +36,9 @@
 - 所有密碼、加密金鑰（`RAGFLOW_CRYPTO_KEY`、`RAGFLOW_CONNECTOR_KEY`）與 API key 均存放於 GCP Secret Manager，**嚴禁**寫入 Git、前端、模型 prompt 或日誌。
 - `RAGFLOW_API_KEY` 建議每 90 天輪替：
   1. 在目標 RAGFlow 實例建立新 API key 並寫入 Secret Manager 新版本。
-  2. 更新 `ragflow_tenant_dataset.credential_ref`（或重新載入對應環境 secret），驗證 `GET /api/v1/system/healthz` 與單筆探測檢索正常。
+  2. 更新同一個不可變實體端點列之 `ragflow_tenant_dataset.credential_ref`（或重新載入對應環境 secret），驗證 `GET /api/v1/system/healthz` 與單筆探測檢索正常。
   3. 觀察完成後撤銷舊 API key。
+  - 若需遷移至不同實體端點（`base_url`），**禁止**原地修改既有 `base_url`；須先將舊 mapping 設為 `active = false` 並另建新 `instance_id`／`base_url` mapping，以確保既有 `WITHDRAW_PENDING` 撤回與重試仍精準送往原實體端點。
 - 輪替與故障期間，Travel 的即時訂位、報價、付款與退款 API **完全獨立運作**，不得受 RAGFlow 輪替或中斷影響。
 
 ## 4. TCO 規劃假設（非實測報價）

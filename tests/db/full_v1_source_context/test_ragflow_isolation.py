@@ -54,7 +54,16 @@ def install(admin_database_url):
         elif (
             admin.execute("SELECT to_regproc('public.ragflow_source_index_allowed')").fetchone()[0] is None
             or admin.execute("SELECT to_regproc('public.guard_ragflow_tenant_dataset_isolation')").fetchone()[0] is None
+            or admin.execute("SELECT to_regproc('public.guard_ragflow_document_sync_endpoint')").fetchone()[0] is None
             or admin.execute("SELECT to_regproc('public.normalize_ragflow_base_url')").fetchone()[0] is None
+            or admin.execute(
+                """
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'ragflow_document_sync'
+                  AND column_name = 'base_url'
+                """
+            ).fetchone() is None
             or admin.execute(
                 """
                 SELECT 1 FROM information_schema.columns
@@ -1085,13 +1094,14 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
             admin.execute(
                 """
                 INSERT INTO ragflow_document_sync (
-                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    tenant_id, source_id, revision, instance_id, dataset_id, base_url,
                     operation_key, upload_state, ragflow_document_id,
                     store_id, channel, service_id, language, purpose, source_context_purpose,
                     visibility, source_uri, source_hash, document_name, approval_id, approved_at,
                     effective_from, effective_until, index_state
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, 'DISPATCHING', NULL,
+                    %s, %s, %s, %s, %s, 'http://ragflow.internal:9380',
+                    %s, 'DISPATCHING', NULL,
                     %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
                     'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
                     %s, %s, 'LAGGING'
@@ -1099,12 +1109,32 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
                 """,
                 (a["store"], source_id, rev, inst, ds, f"op-fk-{uuid4().hex}", a["store"], payload.source_hash, str(uuid4()), EFF_FROM, EFF_FROM, EFF_UNTIL),
             )
+        # base_url 與 ragflow_tenant_dataset 不符被 4 欄複合 FK 阻擋
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_document_sync (
+                    tenant_id, source_id, revision, instance_id, dataset_id, base_url,
+                    operation_key, upload_state, ragflow_document_id,
+                    store_id, channel, service_id, language, purpose, source_context_purpose,
+                    visibility, source_uri, source_hash, document_name, approval_id, approved_at,
+                    effective_from, effective_until, index_state
+                ) VALUES (
+                    %s, %s, %s, %s, %s, 'https://replacement.invalid',
+                    %s, 'DISPATCHING', NULL,
+                    %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
+                    'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
+                    %s, %s, 'LAGGING'
+                )
+                """,
+                (a["store"], source_id, rev, inst, ds, f"op-fk-url-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL),
+            )
         # 缺 indexed_dataset_id 被 CHECK 阻擋
         with pytest.raises(psycopg.errors.CheckViolation):
             admin.execute(
                 """
                 INSERT INTO ragflow_document_sync (
-                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    tenant_id, source_id, revision, instance_id, dataset_id, base_url,
                     operation_key, upload_state, ragflow_document_id,
                     store_id, channel, service_id, language, purpose, source_context_purpose,
                     visibility, source_uri, source_hash, document_name, approval_id, approved_at,
@@ -1113,7 +1143,8 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
                     indexed_source_uri, indexed_source_hash, indexed_source_revision,
                     indexed_revision, indexed_at
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, 'UPLOADED', 'doc-chk',
+                    %s, %s, %s, %s, %s, 'http://ragflow.internal:9380',
+                    %s, 'UPLOADED', 'doc-chk',
                     %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
                     'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
                     %s, %s, 'INDEXED',
@@ -1129,13 +1160,14 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
             admin.execute(
                 """
                 INSERT INTO ragflow_document_sync (
-                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    tenant_id, source_id, revision, instance_id, dataset_id, base_url,
                     operation_key, upload_state, ragflow_document_id,
                     store_id, channel, service_id, language, purpose, source_context_purpose,
                     visibility, source_uri, source_hash, document_name, approval_id, approved_at,
                     effective_from, effective_until, index_state
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, 'UPLOADED', NULL,
+                    %s, %s, %s, %s, %s, 'http://ragflow.internal:9380',
+                    %s, 'UPLOADED', NULL,
                     %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
                     'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
                     %s, %s, 'PENDING'
@@ -1148,13 +1180,14 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
             admin.execute(
                 """
                 INSERT INTO ragflow_document_sync (
-                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    tenant_id, source_id, revision, instance_id, dataset_id, base_url,
                     operation_key, upload_state, ragflow_document_id,
                     store_id, channel, service_id, language, purpose, source_context_purpose,
                     visibility, source_uri, source_hash, document_name, approval_id, approved_at,
                     effective_from, effective_until, index_state
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, 'UNKNOWN', 'doc-chk',
+                    %s, %s, %s, %s, %s, 'http://ragflow.internal:9380',
+                    %s, 'UNKNOWN', 'doc-chk',
                     %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
                     'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
                     %s, %s, 'LAGGING'
@@ -1167,13 +1200,14 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
             admin.execute(
                 """
                 INSERT INTO ragflow_document_sync (
-                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    tenant_id, source_id, revision, instance_id, dataset_id, base_url,
                     operation_key, upload_state, parse_state, ragflow_document_id,
                     store_id, channel, service_id, language, purpose, source_context_purpose,
                     visibility, source_uri, source_hash, document_name, approval_id, approved_at,
                     effective_from, effective_until, index_state
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, 'DISPATCHING', 'UNKNOWN', NULL,
+                    %s, %s, %s, %s, %s, 'http://ragflow.internal:9380',
+                    %s, 'DISPATCHING', 'UNKNOWN', NULL,
                     %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
                     'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
                     %s, %s, 'LAGGING'
@@ -1186,7 +1220,7 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
             admin.execute(
                 """
                 INSERT INTO ragflow_document_sync (
-                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    tenant_id, source_id, revision, instance_id, dataset_id, base_url,
                     operation_key, upload_state, metadata_synced, parse_state, ragflow_document_id,
                     store_id, channel, service_id, language, purpose, source_context_purpose,
                     visibility, source_mode, snapshot_verified, snapshot_size,
@@ -1196,7 +1230,8 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
                     indexed_source_uri, indexed_source_hash, indexed_source_revision,
                     indexed_revision, indexed_at
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, 'UPLOADED', true, 'DONE', 'doc-chk',
+                    %s, %s, %s, %s, %s, 'http://ragflow.internal:9380',
+                    %s, 'UPLOADED', true, 'DONE', 'doc-chk',
                     %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
                     'traveler_visible', 'web', false, %s,
                     'https://example.com/guide.html', %s, 'guide.html', %s, %s,
@@ -1217,13 +1252,14 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
             admin.execute(
                 """
                 INSERT INTO ragflow_document_sync (
-                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    tenant_id, source_id, revision, instance_id, dataset_id, base_url,
                     operation_key, upload_state, parse_state, parse_attempt, ragflow_document_id,
                     store_id, channel, service_id, language, purpose, source_context_purpose,
                     visibility, source_uri, source_hash, document_name, approval_id, approved_at,
                     effective_from, effective_until, index_state
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, 'UPLOADED', 'DISPATCHING', 0, 'doc-chk',
+                    %s, %s, %s, %s, %s, 'http://ragflow.internal:9380',
+                    %s, 'UPLOADED', 'DISPATCHING', 0, 'doc-chk',
                     %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
                     'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
                     %s, %s, 'LAGGING'
@@ -1236,13 +1272,14 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
             admin.execute(
                 """
                 INSERT INTO ragflow_document_sync (
-                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    tenant_id, source_id, revision, instance_id, dataset_id, base_url,
                     operation_key, upload_state, parse_state, parse_attempt, ragflow_document_id,
                     store_id, channel, service_id, language, purpose, source_context_purpose,
                     visibility, source_uri, source_hash, document_name, approval_id, approved_at,
                     effective_from, effective_until, index_state
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, 'DISPATCHING', 'NOT_REQUESTED', 1, NULL,
+                    %s, %s, %s, %s, %s, 'http://ragflow.internal:9380',
+                    %s, 'DISPATCHING', 'NOT_REQUESTED', 1, NULL,
                     %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
                     'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
                     %s, %s, 'LAGGING'
@@ -1255,13 +1292,14 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
             admin.execute(
                 """
                 INSERT INTO ragflow_document_sync (
-                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    tenant_id, source_id, revision, instance_id, dataset_id, base_url,
                     operation_key, upload_state, reconcile_version, ragflow_document_id,
                     store_id, channel, service_id, language, purpose, source_context_purpose,
                     visibility, source_uri, source_hash, document_name, approval_id, approved_at,
                     effective_from, effective_until, index_state
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, 'DISPATCHING', 1, NULL,
+                    %s, %s, %s, %s, %s, 'http://ragflow.internal:9380',
+                    %s, 'DISPATCHING', 1, NULL,
                     %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
                     'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
                     %s, %s, 'LAGGING'
@@ -1274,7 +1312,7 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
             admin.execute(
                 """
                 INSERT INTO ragflow_document_sync (
-                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    tenant_id, source_id, revision, instance_id, dataset_id, base_url,
                     operation_key, upload_state, metadata_synced, parse_state, parse_attempt,
                     reconcile_version, ragflow_document_id,
                     store_id, channel, service_id, language, purpose, source_context_purpose,
@@ -1285,7 +1323,8 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
                     indexed_source_uri, indexed_source_hash, indexed_source_revision,
                     indexed_revision, indexed_at
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, 'UPLOADED', true, 'DONE', 1,
+                    %s, %s, %s, %s, %s, 'http://ragflow.internal:9380',
+                    %s, 'UPLOADED', true, 'DONE', 1,
                     0, 'doc-chk',
                     %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
                     'traveler_visible', 'local', true, %s,
@@ -1301,6 +1340,30 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
                     a["store"], len(content), payload.source_hash, aid, ts_approved,
                     EFF_FROM, EFF_UNTIL, ds, payload.source_hash, NOW,
                 ),
+            )
+        # 合法 INSERT 後，禁止 UPDATE ragflow_document_sync.base_url（trigger 阻擋 CheckViolation）
+        admin.execute(
+            """
+            INSERT INTO ragflow_document_sync (
+                tenant_id, source_id, revision, instance_id, dataset_id, base_url,
+                operation_key, upload_state, ragflow_document_id,
+                store_id, channel, service_id, language, purpose, source_context_purpose,
+                visibility, source_uri, source_hash, document_name, approval_id, approved_at,
+                effective_from, effective_until, index_state
+            ) VALUES (
+                %s, %s, %s, %s, %s, 'http://ragflow.internal:9380',
+                %s, 'DISPATCHING', NULL,
+                %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
+                'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
+                %s, %s, 'LAGGING'
+            )
+            """,
+            (a["store"], source_id, rev, inst, ds, f"op-ok-immut-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL),
+        )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin.execute(
+                "UPDATE ragflow_document_sync SET base_url = %s WHERE tenant_id = %s AND source_id = %s AND revision = %s",
+                ("https://replacement.invalid", a["store"], source_id, rev),
             )
 
 
@@ -2692,7 +2755,8 @@ def test_physical_endpoint_dataset_uniqueness_dedicated_endpoint_and_concurrency
             """,
             (b["store"], indep_inst, indep_ds, f"ref-indep-{suffix}", f"https://indep-{suffix}.internal"),
         )
-        with pytest.raises(psycopg.errors.UniqueViolation):
+        # UPDATE 不可原地變更正規化 base_url（端點遷移須停用舊 mapping 並另建新 mapping）
+        with pytest.raises(psycopg.errors.CheckViolation):
             admin.execute(
                 "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
                 (ep_ded_port, b["store"], indep_inst, indep_ds),
@@ -2846,8 +2910,9 @@ def test_physical_endpoint_dataset_uniqueness_dedicated_endpoint_and_concurrency
         ),
     )
 
-    # Race 3: 並行 UPDATE 將獨立列 base_url 移至剛插入的 DEDICATED_INSTANCE 端點
+    # Race 3: 並行 UPDATE 將獨立列 credential_ref 改至剛插入的 DEDICATED_INSTANCE 憑證（可變欄位 advisory lock 競爭）
     r3_ep = f"https://race3-{suffix}.internal"
+    r3_cred = f"ref-r3-shared-{suffix}"
     r3_wait_inst = f"r3-b-{suffix}"
     r3_wait_ds = f"ds-r3-b-{suffix}"
     with session.command(session.switch(b["store"])) as ctx:
@@ -2858,10 +2923,255 @@ def test_physical_endpoint_dataset_uniqueness_dedicated_endpoint_and_concurrency
     _run_race(
         lambda ctx: ragflow_sync.register_tenant_dataset(
             ctx, instance_id=f"r3-a-{suffix}", dataset_id=f"ds-r3-a-{suffix}", isolation_mode="DEDICATED_INSTANCE",
-            credential_ref=f"ref-r3-a-{suffix}", base_url=r3_ep, embedding_model="BAAI/bge-m3@BAAI",
+            credential_ref=r3_cred, base_url=r3_ep, embedding_model="BAAI/bge-m3@BAAI",
         ),
         lambda ctx: ctx.conn.execute(
-            "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
-            (r3_ep.upper() + ":443/", b["store"], r3_wait_inst, r3_wait_ds),
+            "UPDATE ragflow_tenant_dataset SET credential_ref = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+            (r3_cred, b["store"], r3_wait_inst, r3_wait_ds),
         ),
     )
+
+
+def test_endpoint_immutability_fk_binding_rotation_migration_and_concurrent_sync(
+    stores, conn, admin_database_url, app_database_url
+):
+    """PG16 實測 0d2926f P1：正規化端點不可變、4 欄複合 FK、並行同步、UNKNOWN/撤回重試、憑證輪替與遷移。"""
+    session, a, b, _ = stores
+    suffix = uuid4().hex[:8]
+    inst = f"inst-immut-{suffix}"
+    ds = f"ds-immut-{suffix}"
+    orig_url = f"http://ragflow-immut-{suffix}.internal:9380"
+    cred_v1 = f"projects/ci/secrets/immut-{suffix}/versions/1"
+    cred_v2 = f"projects/ci/secrets/immut-{suffix}/versions/2"
+    content = b"check-in policy immutable endpoint"
+    payload = DocumentPayload(
+        document_name="policy.txt",
+        source_uri="gs://travel-ci/a/immut-policy.txt",
+        source_hash=sha256(content).hexdigest(),
+        mode="local",
+        content_bytes=content,
+    )
+    scope_a = session.switch(a["store"])
+    with session.command(scope_a) as ctx:
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=inst,
+            dataset_id=ds,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=cred_v1,
+            base_url=orig_url,
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        src1, rev1 = _seed_source(ctx, a, purpose="guest_terms")
+        aid1, _ = _seed_sync_approval(
+            ctx, a, source_id=src1, revision=rev1, instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
+        )
+        src2, rev2 = _seed_source(ctx, a, purpose="guest_terms")
+        aid2, _ = _seed_sync_approval(
+            ctx, a, source_id=src2, revision=rev2, instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
+        )
+
+    # 1. 並行同步：POST /documents 期間另一條 app_role 連線嘗試原地改 base_url 必拋 CheckViolation
+    sync_tr = _FakeSyncTransport([_sync_ok([{"id": f"doc-{suffix}-1"}]), _sync_ok({"id": f"doc-{suffix}-1"}), _sync_ok({})])
+    orig_send = sync_tr.send
+    race_result: dict[str, BaseException | None] = {"err": None}
+
+    def _concurrent_update_hook(req: SyncHttpRequest) -> SyncHttpResponse:
+        resp = orig_send(req)
+        if req.method == "POST" and req.url.endswith("/documents") and race_result["err"] is None:
+            try:
+                with repo_db.connect(app_database_url) as lc:
+                    ls = StoreSession(lc, organization_id=session.org, actor_id=session.actor)
+                    with ls.command(ls.switch(a["store"])) as lctx:
+                        lctx.conn.execute(
+                            "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                            ("https://replacement.invalid", a["store"], inst, ds),
+                        )
+            except BaseException as exc:
+                race_result["err"] = exc
+        return resp
+
+    sync_tr.send = _concurrent_update_hook
+    with session.command(scope_a) as ctx:
+        ing = ragflow_sync.create_ingestion_connector(
+            ctx, instance_id=inst, dataset_id=ds,
+            credential_resolver=lambda _r: "ci-test-only-placeholder", transport=sync_tr,
+        )
+    synced = ragflow_sync.sync_source_document(
+        session, scope_a, source_id=src1, revision=rev1, instance_id=inst, dataset_id=ds,
+        channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+        source_context_purpose="guest_terms", visibility="traveler_visible",
+        document_payload=payload, approval_id=aid1, approved_at=EFF_FROM,
+        effective_from=EFF_FROM, effective_until=EFF_UNTIL, ingestion_connector=ing, now=NOW,
+    )
+    assert isinstance(race_result["err"], psycopg.errors.CheckViolation), f"expected CheckViolation, got {race_result['err']!r}"
+    assert synced["status"] == "SUCCEEDED"
+
+    # 2. 同步後 app_role MANAGER 與 admin 皆無法原地變更 base_url；舊實體 (base_url, ds) 不可被租戶 B 搶註冊
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with session.command(scope_a) as ctx:
+            ctx.conn.execute(
+                "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                ("https://replacement.invalid", a["store"], inst, ds),
+            )
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin.execute(
+                "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                ("https://replacement.invalid", a["store"], inst, ds),
+            )
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with session.command(session.switch(b["store"])) as ctx:
+            ragflow_sync.register_tenant_dataset(
+                ctx,
+                instance_id=f"inst-reclaim-{suffix}",
+                dataset_id=ds,
+                isolation_mode="DEDICATED_DATASET",
+                credential_ref=f"projects/ci/secrets/reclaim-{suffix}/versions/1",
+                base_url=orig_url,
+                embedding_model="BAAI/bge-m3@BAAI",
+            )
+
+    # 3. 合法等價正規化 UPDATE 成功且保留 canonical base_url
+    with session.command(scope_a) as ctx:
+        ctx.conn.execute(
+            "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+            (orig_url.upper() + "/", a["store"], inst, ds),
+        )
+        listed = ragflow_sync.list_tenant_datasets(ctx, instance_id=inst, dataset_id=ds)
+        assert listed[0]["base_url"] == orig_url
+
+    # 4. 合法憑證輪替：原地更新 credential_ref 成功；舊憑證拒送、新憑證仍送往原端點
+    with session.command(scope_a) as ctx:
+        ctx.conn.execute(
+            "UPDATE ragflow_tenant_dataset SET credential_ref = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+            (cred_v2, a["store"], inst, ds),
+        )
+    old_tr = _FakeSyncTransport([])
+    old_ing = RagflowIngestionConnector(
+        TenantInstanceBoundary(
+            tenant_id=a["store"], instance_id=inst, dataset_id=ds,
+            base_url=orig_url, api_key="ci-old", credential_ref=cred_v1,
+            isolation_mode="DEDICATED_DATASET",
+        ),
+        transport=old_tr,
+    )
+    with pytest.raises(PermissionError):
+        ragflow_sync.withdraw_source_document(
+            session, scope_a, source_id=src1, revision=rev1,
+            purpose="guest_terms", reason="old cred must fail",
+            ingestion_connector=old_ing, withdraw_governance=False,
+        )
+    assert old_tr.requests == []
+    w1_tr = _FakeSyncTransport([_sync_ok({}), _sync_ok({})])
+    with session.command(scope_a) as ctx:
+        w1_ing = ragflow_sync.create_ingestion_connector(
+            ctx, instance_id=inst, dataset_id=ds,
+            credential_resolver=lambda _r: "ci-rotated-placeholder", transport=w1_tr,
+        )
+    w1_res = ragflow_sync.withdraw_source_document(
+        session, scope_a, source_id=src1, revision=rev1,
+        purpose="guest_terms", reason="withdraw after rotation",
+        ingestion_connector=w1_ing, withdraw_governance=False,
+    )
+    assert w1_res["index_state"] == "DELETED"
+    assert [(r.method, r.url) for r in w1_tr.requests] == [
+        ("PATCH", f"{orig_url}/api/v1/datasets/{ds}/documents/doc-{suffix}-1"),
+        ("DELETE", f"{orig_url}/api/v1/datasets/{ds}/documents"),
+    ]
+
+    # 5. UNKNOWN 上傳 + WITHDRAW_PENDING 狀態下，停用舊 mapping 並遷移至新端點同名 dataset_id
+    op2 = ragflow_sync.build_sync_operation_key(
+        tenant_id=a["store"], source_id=src2, revision=rev2, instance_id=inst, dataset_id=ds,
+    )
+    remote2 = ragflow_sync.build_remote_document_name(payload.document_name, op2)
+    unk_tr = _FakeSyncTransport([TimeoutError("simulated upload timeout")])
+    with session.command(scope_a) as ctx:
+        unk_ing = ragflow_sync.create_ingestion_connector(
+            ctx, instance_id=inst, dataset_id=ds,
+            credential_resolver=lambda _r: "ci-rotated-placeholder", transport=unk_tr,
+        )
+    unk_res = ragflow_sync.sync_source_document(
+        session, scope_a, source_id=src2, revision=rev2, instance_id=inst, dataset_id=ds,
+        channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+        source_context_purpose="guest_terms", visibility="traveler_visible",
+        document_payload=payload, approval_id=aid2, approved_at=EFF_FROM,
+        effective_from=EFF_FROM, effective_until=EFF_UNTIL, ingestion_connector=unk_ing, now=NOW,
+    )
+    assert unk_res["upload_state"] == "UNKNOWN"
+    wp_tr = _FakeSyncTransport([
+        _sync_ok({"docs": [{"id": f"doc-{suffix}-2", "dataset_id": ds, "name": remote2, "meta_fields": {"operation_key": op2, "source_hash": payload.source_hash, "revision": rev2}}]}),
+        _sync_ok({}),
+        SyncHttpResponse(status_code=503, body=b'{"code":503}', headers={}),
+    ])
+    with session.command(scope_a) as ctx:
+        wp_ing = ragflow_sync.create_ingestion_connector(
+            ctx, instance_id=inst, dataset_id=ds,
+            credential_resolver=lambda _r: "ci-rotated-placeholder", transport=wp_tr,
+        )
+    wp_res = ragflow_sync.withdraw_source_document(
+        session, scope_a, source_id=src2, revision=rev2,
+        purpose="guest_terms", reason="pending delete before migration",
+        ingestion_connector=wp_ing, withdraw_governance=False,
+    )
+    assert wp_res["index_state"] == "WITHDRAW_PENDING"
+
+    new_inst = f"inst-mig-{suffix}"
+    new_url = f"https://ragflow-mig-{suffix}.internal"
+    new_cred = f"projects/ci/secrets/mig-{suffix}/versions/1"
+    with session.command(scope_a) as ctx:
+        ctx.conn.execute(
+            "UPDATE ragflow_tenant_dataset SET active = false WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+            (a["store"], inst, ds),
+        )
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=new_inst,
+            dataset_id=ds,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=new_cred,
+            base_url=new_url,
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        new_tr = _FakeSyncTransport([])
+        new_ing = ragflow_sync.create_ingestion_connector(
+            ctx, instance_id=new_inst, dataset_id=ds,
+            credential_resolver=lambda _r: "ci-new-placeholder", transport=new_tr,
+        )
+        retry_tr = _FakeSyncTransport([_sync_ok({}), _sync_ok({})])
+        retry_ing = ragflow_sync.create_ingestion_connector(
+            ctx, instance_id=inst, dataset_id=ds,
+            credential_resolver=lambda _r: "ci-rotated-placeholder", transport=retry_tr,
+            require_active=False,
+        )
+    # 誤用新端點 connector 重試舊紀錄必拒且零外送
+    with pytest.raises(PermissionError):
+        ragflow_sync.retry_pending_delete(
+            session, scope_a, source_id=src2, revision=rev2, ingestion_connector=new_ing,
+        )
+    assert new_tr.requests == []
+    # 已停用舊 mapping 仍可在原端點完成刪除重試
+    retry_res = ragflow_sync.retry_pending_delete(
+        session, scope_a, source_id=src2, revision=rev2, ingestion_connector=retry_ing,
+    )
+    assert retry_res["index_state"] == "DELETED"
+    assert [(r.method, r.url) for r in retry_tr.requests] == [
+        ("PATCH", f"{orig_url}/api/v1/datasets/{ds}/documents/doc-{suffix}-2"),
+        ("DELETE", f"{orig_url}/api/v1/datasets/{ds}/documents"),
+    ]
+    # 舊實體 (orig_url, ds) 仍不可被租戶 B 搶佔
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with session.command(session.switch(b["store"])) as ctx:
+            ragflow_sync.register_tenant_dataset(
+                ctx,
+                instance_id=f"inst-b-post-mig-{suffix}",
+                dataset_id=ds,
+                isolation_mode="DEDICATED_DATASET",
+                credential_ref=f"projects/ci/secrets/b-post-{suffix}/versions/1",
+                base_url=orig_url,
+                embedding_model="BAAI/bge-m3@BAAI",
+            )

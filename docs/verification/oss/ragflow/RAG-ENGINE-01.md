@@ -195,6 +195,30 @@
 | `tests/full_v1/source_context/test_resolution.py`、`test_source_cases.py` | 未於本機執行 | 本機缺 `pytest`（非本輪改動範圍） |
 | `tests/db/full_v1_source_context/test_ragflow_isolation.py`（PG16） | 未於本機執行 | 本機無 PostgreSQL / `psycopg` / `pytest`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
 
+## Codex 獨審 `0d2926f821ed7552c84321f8e3230b99f837310c` 退修逐項重現、修正與回歸表（§0.7）
+
+前輪 `9cbdcf2` 相同正規化端點重複註冊與 `DEDICATED_INSTANCE` 端點隔離已由獨審確認補齊並維持綠燈；本輪針對 `0d2926f` 新 P1 `[dataset_isolation / retrieval_contract]`（同步後原地變更 `base_url`，撤回送錯實例且誤記 `DELETED`）重現並以「正規化端點不可變 + 同步表 `base_url` 4 欄複合 FK 與不可變 trigger + 應用層全路徑端點一致性複核」修復（保留等價正規化、憑證輪替、停用遷移、不同實體端點同名 dataset 與全部歷史驗證紀錄，僅改動 `write_scopes` 內檔案）：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`0d2926f`） → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| P1 `[dataset_isolation / retrieval_contract]` 同步後原地變更 `base_url`，撤回送錯實例且誤記 `DELETED`（舊端點亦可被重新登記） | `services/source_context/install.sql`（`ragflow_tenant_dataset` 新增 `UNIQUE (tenant_id, instance_id, dataset_id, base_url)`；`guard_ragflow_tenant_dataset_isolation` 於正規化 `NEW.base_url` 後禁止 `UPDATE` 變更正規化 `base_url` 拋 `RAGFLOW_ENDPOINT_IMMUTABLE`／`ERRCODE 23514`；`ragflow_document_sync` 新增 `base_url` 欄、`UNIQUE (base_url, dataset_id, ragflow_document_id)`、4 欄複合 FK 指向 `ragflow_tenant_dataset` 與 `guard_ragflow_document_sync_endpoint` trigger 鎖定 `(tenant_id, instance_id, dataset_id, base_url, operation_key)` 不可變）、`services/source_context/uninstall.sql`（移除 `guard_ragflow_document_sync_endpoint()`）、`services/source_context/ragflow_sync.py`（新增 `_require_synced_endpoint_match`；`SyncDispatchPlan`/`WithdrawDispatchPlan`/`ReconcileIndexPlan` 新增 `synced_base_url`；`prepare_*`／`execute_*_io`／`commit_*_result`／`bound_rows`／`PostgresRagflowMappingStore.list_mappings` 全路徑寫入並複核 `ragflow_document_sync.base_url` 與現行登記端點及 connector 端點完全一致）、`specs/full_v1/source_context/ragflow.md`、`docs/operations/ragflow.md`、`tests/full_v1/source_context/test_ragflow_sync_unit.py`（`_FakeDb` 新增 `_FakeCheckViolation`/`_FakeForeignKeyViolation`、`base_url` 不可變／複合 FK／`credential_ref`／`active` 模擬；更新 `test_9cbdcf2_...`；新增 `test_0d2926f_p1_immutable_endpoint_binding_withdrawal_rotation_and_migration`）、`tests/db/full_v1_source_context/test_ragflow_isolation.py`（`install` fixture 補查 `guard_ragflow_document_sync_endpoint` 與 `base_url`；10 處 raw INSERT 補 `base_url` 與複合 FK／`UPDATE` 不可變測試；Race 3 改測可變 `credential_ref` advisory lock 競爭；新增 `test_endpoint_immutability_fk_binding_rotation_migration_and_concurrent_sync`） | 舊版 `0d2926f` probe（Python 3.12.3，`PYTHONPATH=tests/full_v1/source_context python3 -B`，exit 0）：`OLD_REPRO: SUCCEEDED http://ragflow.internal:9380/api/v1/datasets/ds-a/documents -> [('PATCH', 'https://replacement.invalid/api/v1/datasets/ds-a/documents/doc-a-1'), ('DELETE', 'https://replacement.invalid/api/v1/datasets/ds-a/documents')] index_state= DELETED deleted= True orig_delete_count= 0` → 修正版：`FIXED_REPRO: upd_err= _FakeCheckViolation: RAGFLOW_ENDPOINT_IMMUTABLE: canonical base_url of a registered dataset mapping is immutable \| tamper_err= PermissionError: ragflow_document_sync 綁定之原實體 base_url 與目前登記端點不符，禁止改送或宣稱完成 \| tamper_reqs= 0 \| real_withdraw= [('PATCH', 'http://ragflow.internal:9380/api/v1/datasets/ds-a/documents/doc-a-1'), ('DELETE', 'http://ragflow.internal:9380/api/v1/datasets/ds-a/documents')] \| index_state= DELETED \| deleted= True \| orig_delete_count= 1`；另覆蓋繞過 SQL 竄改時所有讀寫對帳撤回重試拒送零外送、TX1→TX2 竄改拒寫、`UNKNOWN` 上傳與 `WITHDRAW_PENDING` 重試、並行同步中 `UPDATE base_url` 拒收、等價正規化 `UPDATE`、合法 `credential_ref` 輪替（含衝突 `DEDICATED_INSTANCE` 拒收）及停用舊 mapping 另建新端點同名 `dataset_id` 合法遷移 | Python 3.12.3；`test_ragflow_*.py` 64/64 OK（exit 0）；`test_inventory.py` 11/11 OK（exit 0）；`py_compile`、`validate_repository.py`、`check_secret_hygiene.py`、`full_v1_inventory.py`、`eng09_preflight.py`、`git diff --check` 皆 exit 0 | 本機無 PostgreSQL / `psycopg` / `pytest`：`test_resolution`/`test_source_cases` 未於本機跑（缺 `pytest`），PG16 `test_ragflow_isolation.py` 交 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行；真實 RAGFlow `v1.1.0`、Compose、Syft/Trivy 掃描與 TCO 交 `VOICE-E2E-TRAVEL-01` |
+
+## 本機驗證總表（`0d2926f` 退修修正版，Python 3.12.3）
+
+| 命令 | 退出碼 | 結果摘要 |
+| --- | --- | --- |
+| `PYTHONPATH=tests/full_v1/source_context python3 -B -c "..."`（`FIXED_REPRO` probe） | `0` | `upd_err= _FakeCheckViolation`、`tamper_err= PermissionError`、`tamper_reqs= 0`、`real_withdraw` 全至 `http://ragflow.internal:9380`、`orig_delete_count= 1` |
+| `python3 -B -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_*.py' -v` | `0` | 64 passed（17 `test_ragflow_holdout.py` + 12 `test_ragflow_pin_and_ingestion.py` + 16 `test_ragflow_retrieval.py` + 19 `test_ragflow_sync_unit.py`） |
+| `python3 -B -m unittest discover -s tests/full_v1/inventory -p 'test_inventory.py' -v` | `0` | 11 passed |
+| `python3 -m py_compile connectors/ragflow/__init__.py connectors/ragflow/pin.py connectors/ragflow/ingestion.py connectors/ragflow/retrieval.py services/source_context/ragflow_sync.py tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py tests/full_v1/source_context/test_ragflow_sync_unit.py tests/db/full_v1_source_context/test_ragflow_isolation.py` | `0` | `py_compile OK` |
+| `python3 scripts/validate_repository.py` | `0` | `Repository checks: passed`（12 original files, 1113 doc links, 5 JS scripts） |
+| `python3 scripts/check_secret_hygiene.py` | `0` | `secret hygiene passed` |
+| `python3 scripts/full_v1_inventory.py` | `0` | 無未登錄外部 Python import |
+| `python3 scripts/eng09_preflight.py --env-file .env.example --example` | `0` | `ENG-09 preflight passed (configuration values intentionally redacted)` |
+| `git diff --check origin/dev...HEAD && git diff --check` | `0` | 無空白／格式錯誤 |
+| `tests/full_v1/source_context/test_resolution.py`、`test_source_cases.py` | 未於本機執行 | 本機缺 `pytest`（非本輪改動範圍） |
+| `tests/db/full_v1_source_context/test_ragflow_isolation.py`（PG16） | 未於本機執行 | 本機無 PostgreSQL / `psycopg` / `pytest`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
+
 ## 交給 `VOICE-E2E-TRAVEL-01` 的環境缺件
 
 1. 隔離 GCP 專案與私有 VPC（Zero public IP）上的 RAGFlow `v1.1.0`（`@sha256:98de5858...`）與 OpenSearch `3.9.0`／Cloud SQL MySQL 8.0／GCS／Kvrocks／NATS 實例。

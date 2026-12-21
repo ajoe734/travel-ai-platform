@@ -215,7 +215,8 @@ CREATE TABLE ragflow_tenant_dataset (
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, instance_id, dataset_id),
     UNIQUE (instance_id, dataset_id),
-    UNIQUE (base_url, dataset_id)
+    UNIQUE (base_url, dataset_id),
+    UNIQUE (tenant_id, instance_id, dataset_id, base_url)
 );
 CREATE UNIQUE INDEX ragflow_dedicated_instance_unique
     ON ragflow_tenant_dataset(instance_id)
@@ -226,7 +227,8 @@ CREATE UNIQUE INDEX ragflow_dedicated_credential_unique
 CREATE UNIQUE INDEX ragflow_dedicated_endpoint_unique
     ON ragflow_tenant_dataset(base_url)
     WHERE isolation_mode = 'DEDICATED_INSTANCE';
--- 涵蓋實體端點＋dataset 唯一歸屬、單一 instance_id 綁定單一端點、以及混合模式隔離（雙向 INSERT 與 UPDATE）：
+-- 涵蓋實體端點＋dataset 唯一歸屬、正規化端點不可變、單一 instance_id 綁定單一端點、以及混合模式隔離（雙向 INSERT 與 UPDATE）：
+-- 0) UPDATE 不得變更正規化 base_url（等價正規化輸入仍正規化至 OLD.base_url 可通過；端點遷移須停用舊 mapping 並另建新 mapping，憑證輪替仍可原地更新 credential_ref）；
 -- 1) 同一正規化 (base_url, dataset_id) 禁止跨租戶或同租戶以不同 instance_id 重複登記；
 -- 2) 同一 instance_id 禁止對應不同正規化 base_url；
 -- 3) 任一側為 DEDICATED_INSTANCE 時，不得共用同一 instance_id、credential_ref 或正規化 base_url。
@@ -239,6 +241,10 @@ DECLARE
     lock_key bigint;
 BEGIN
     NEW.base_url := normalize_ragflow_base_url(NEW.base_url);
+    IF TG_OP = 'UPDATE' AND NEW.base_url IS DISTINCT FROM OLD.base_url THEN
+        RAISE EXCEPTION 'RAGFLOW_ENDPOINT_IMMUTABLE: canonical base_url of a registered dataset mapping is immutable; register a new mapping for migration'
+            USING ERRCODE = '23514';
+    END IF;
     lock_keys := ARRAY[
         hashtextextended('ragflow_credential:' || NEW.credential_ref, 0),
         hashtextextended('ragflow_instance:' || NEW.instance_id, 0),
@@ -328,6 +334,7 @@ CREATE TABLE ragflow_document_sync (
     revision integer NOT NULL,
     instance_id text NOT NULL,
     dataset_id text NOT NULL,
+    base_url text NOT NULL CHECK (base_url = normalize_ragflow_base_url(base_url)),
     operation_key text NOT NULL CHECK (btrim(operation_key) <> ''),
     upload_state text NOT NULL DEFAULT 'UPLOADED' CHECK (upload_state IN ('DISPATCHING','UPLOADED','UNKNOWN','FAILED')),
     metadata_synced boolean NOT NULL DEFAULT false,
@@ -394,10 +401,31 @@ CREATE TABLE ragflow_document_sync (
     PRIMARY KEY (tenant_id, source_id, revision),
     UNIQUE (tenant_id, operation_key),
     UNIQUE (instance_id, dataset_id, ragflow_document_id),
+    UNIQUE (base_url, dataset_id, ragflow_document_id),
     FOREIGN KEY (tenant_id, source_id, revision) REFERENCES source_version (tenant_id, id, revision),
-    FOREIGN KEY (tenant_id, instance_id, dataset_id) REFERENCES ragflow_tenant_dataset (tenant_id, instance_id, dataset_id),
+    FOREIGN KEY (tenant_id, instance_id, dataset_id, base_url) REFERENCES ragflow_tenant_dataset (tenant_id, instance_id, dataset_id, base_url),
     FOREIGN KEY (tenant_id, approval_id) REFERENCES approval_record (tenant_id, id)
 );
+CREATE FUNCTION guard_ragflow_document_sync_endpoint()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    NEW.base_url := normalize_ragflow_base_url(NEW.base_url);
+    IF TG_OP = 'UPDATE' AND (
+        NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+        OR NEW.instance_id IS DISTINCT FROM OLD.instance_id
+        OR NEW.dataset_id IS DISTINCT FROM OLD.dataset_id
+        OR NEW.base_url IS DISTINCT FROM OLD.base_url
+        OR NEW.operation_key IS DISTINCT FROM OLD.operation_key
+    ) THEN
+        RAISE EXCEPTION 'RAGFLOW_SYNC_ENDPOINT_IMMUTABLE: physical endpoint binding on ragflow_document_sync is immutable'
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION guard_ragflow_document_sync_endpoint() FROM PUBLIC;
+CREATE TRIGGER ragflow_document_sync_endpoint_guard
+    BEFORE INSERT OR UPDATE ON ragflow_document_sync
+    FOR EACH ROW EXECUTE FUNCTION guard_ragflow_document_sync_endpoint();
 CREATE INDEX ragflow_doc_sync_lookup ON ragflow_document_sync (tenant_id, channel, purpose, visibility, index_state);
 ALTER TABLE ragflow_document_sync ENABLE ROW LEVEL SECURITY;
 ALTER TABLE ragflow_document_sync FORCE ROW LEVEL SECURITY;
