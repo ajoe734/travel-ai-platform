@@ -235,6 +235,7 @@ def test_independent_missing_summary_survives_formal_correction_history():
     pms = replace(billing, ref="aaa", rows=(replace(
         billing.rows[0], cost_records=(), costs={}, missing_costs=("model",)),))
     assert _profit(billing)["coverage"]["complete"] is True
+    assert _profit(billing)["coverage"]["covered"] == 1
     for ref in ("aaa", "zzz"):
         profit = _profit_for_period(calculate_periods(
             (billing, replace(pms, ref=ref)), tenant_id="tenant-a", store_id="store-a",

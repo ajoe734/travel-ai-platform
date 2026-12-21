@@ -68,6 +68,9 @@ class Order:
     # Required kinds are retained separately from a later snapshot summary so
     # a period before the first matching event stays incomplete.
     required_cost_kinds: tuple[str, ...] = field(default=(), kw_only=True)
+    # Names which this same formal source derived from ``cost_records``. They
+    # are distinct from another source's independent ``missing_costs`` summary.
+    formal_summary_missing_costs: tuple[str, ...] = field(default=(), kw_only=True)
     # Internal period rows can carry a later order-scoped cost without
     # manufacturing another sale or order denominator.
     cost_only: bool = field(default=False, kw_only=True)
@@ -174,7 +177,7 @@ def _validate(row):
         if type(row.cost_only) is not bool:
             raise ValueError("explicit cost-only state required")
         _require_text(row.currency, *row.costs, *row.estimated_costs, *row.missing_costs,
-                      *row.required_cost_kinds)
+                      *row.required_cost_kinds, *row.formal_summary_missing_costs)
         if not isinstance(row.currency_scale_ref, str) or not row.currency_scale_ref.strip():
             raise ValueError("missing currency_scale_ref: verify source snapshot")
         amounts = [row.revenue, row.refund, *(v for v in row.costs.values() if v is not None),
@@ -333,6 +336,9 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
                     missing_costs=tuple(sorted(set(previous.missing_costs) | set(row.missing_costs))),
                     required_cost_kinds=tuple(sorted(
                         set(previous.required_cost_kinds) | set(row.required_cost_kinds))),
+                    formal_summary_missing_costs=tuple(sorted(
+                        set(previous.formal_summary_missing_costs)
+                        | set(row.formal_summary_missing_costs))),
                     cost_records=tuple(sorted(cost_records.values(),
                                               key=lambda cost: (parse_timestamp(cost.at), cost.id))),
                     missing_refund_allocation=(previous.missing_refund_allocation
@@ -464,12 +470,15 @@ def _effective_order_costs(order: Order, cutoff: datetime, start: datetime | Non
         name: amount for name, amount in order.estimated_costs.items()
         if name not in formal_names_by_status["ESTIMATED"]
     }
-    # ``missing_costs`` has no formal-record identity.  It can therefore be
-    # an independent source's declared gap after `_unique_rows` combines its
-    # order summary with billing's correction history.  Do not infer that an
-    # INCOMPLETE CostRecord with the same kind owns that declaration: only the
-    # record's explicit ``supersedes_cost_id`` may close a formal gap.
-    missing = list(order.missing_costs)
+    # An independent source can declare a gap after `_unique_rows` combines
+    # its summary with billing's correction history. Only a same-source formal
+    # summary may be removed as a duplicate of its INCOMPLETE CostRecord; do
+    # not infer another source's identity merely from the cost kind.
+    formal_names = set().union(*formal_names_by_status.values())
+    missing = [name for name in order.missing_costs
+               if not (name in order.formal_summary_missing_costs and (
+                   name in formal_names_by_status["INCOMPLETE"]
+                   or any(name == f"{kind}_currency_mismatch" for kind in formal_names)))]
     grouped = defaultdict(list)
     for cost in active:
         grouped[cost.cost_kind.lower()].append(cost)

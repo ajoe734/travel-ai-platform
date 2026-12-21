@@ -171,6 +171,7 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
             total_for(actual_items, target=costs)
             total_for(estimated_items, target=estimated_costs)
 
+        formal_summary_missing_costs = tuple(sorted(set(missing_costs)))
         for required_name in required_cost_kinds:
             _require_text(required_name, "required_cost_kind")
             if required_name not in costs and required_name not in estimated_costs:
@@ -194,6 +195,7 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
                 revenue=captured, refund=refunded, costs=costs, verified_order_id=order_id,
                 estimated_costs=estimated_costs, missing_costs=tuple(sorted(missing_costs)),
                 cost_records=cost_records, required_cost_kinds=tuple(sorted(required_cost_kinds)),
+                formal_summary_missing_costs=formal_summary_missing_costs,
             ))
             continue
 
@@ -222,6 +224,7 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
                 estimated_costs={}, missing_costs=("payment_cost_allocation",),
                 allocation_id=payment["id"], missing_refund_allocation=unallocated_refunds,
                 cost_records=cost_records, required_cost_kinds=tuple(sorted(required_cost_kinds)),
+                formal_summary_missing_costs=formal_summary_missing_costs,
             ))
     # Costs for unconverted, failed, cancelled, or manually remediated cases
     # can have no ``order_id`` or can point at an order which has not yet got a
