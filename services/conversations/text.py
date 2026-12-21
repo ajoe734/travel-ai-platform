@@ -873,6 +873,23 @@ def apply_text_delivery_receipt(
         case_id=case_id,
         actor_kind=actor_kind,
     )
+    # 來源五元鍵在同一 thread/inbox namespace 中只有一個 owner。READ 不追加
+    # ConversationEvent，因而它的 durable replay snapshot 由呼叫端提供；其他回執
+    # 則保留於 thread events。兩個位置都必須在分支前查詢，否則 READ 可把既有
+    # 入站／投遞事件誤認為已讀，或 DELIVERED 可覆蓋既有 READ snapshot。
+    existing_thread_event = next(
+        (
+            existing
+            for existing in prior_projection["events"]
+            if _event_source_key(prior_projection, existing) == mapped.source_key
+        ),
+        None,
+    )
+    existing_read = (
+        known_read_receipts.get(mapped.source_key)
+        if known_read_receipts is not None
+        else None
+    )
 
     if envelope.receipt_kind == "READ":
         # ``map_delivery_receipt`` has just rechecked current read capability.  Check the
@@ -886,8 +903,13 @@ def apply_text_delivery_receipt(
                 "read receipt requires a matching DELIVERED attempt with the same external_ref"
             )
         assert mapped.read_replay is not None
-        if known_read_receipts is not None and mapped.source_key in known_read_receipts:
-            existing_read = known_read_receipts[mapped.source_key]
+        if existing_thread_event is not None:
+            raise ReplayConflictError(
+                "read receipt source_event_id is already owned by a thread event",
+                source_event_id=envelope.source_event_id,
+                existing_event_id=existing_thread_event["event_id"],
+            )
+        if existing_read is not None:
             if existing_read == mapped.read_replay:
                 return TextDeliveryResult(
                     outcome="DUPLICATE",
@@ -922,30 +944,34 @@ def apply_text_delivery_receipt(
         )
 
     assert mapped.event is not None and mapped.delivery_status is not None
-    for existing in prior_projection["events"]:
-        if _event_source_key(prior_projection, existing) == mapped.source_key:
-            if _same_canonical_source_event(existing, mapped.event):
-                current_status, _ = _attempt_state(
-                    prior_projection, envelope.response_event_id, session_id, envelope.attempt
-                )
-                effective = current_status or mapped.delivery_status
-                return TextDeliveryResult(
-                    outcome="DUPLICATE",
-                    thread=deepcopy(thread),
-                    event=deepcopy(existing),
-                    delivery_status=effective,
-                    read_evidence=mapped.read_evidence,
-                    reconciliation_required=(effective == "UNKNOWN"),
-                    can_auto_resend=False,
-                    next_action=_NEXT_ACTION_BY_STATUS[effective],
-                    delivery_confirmed=(effective == "DELIVERED"),
-                    work_notification_verified=False,
-                )
-            raise ReplayConflictError(
-                "same delivery receipt source_event_id replayed with different content or binding",
-                source_event_id=envelope.source_event_id,
-                existing_event_id=existing["event_id"],
+    if existing_read is not None:
+        raise ReplayConflictError(
+            "delivery receipt source_event_id is already owned by a read receipt",
+            source_event_id=envelope.source_event_id,
+        )
+    if existing_thread_event is not None:
+        if _same_canonical_source_event(existing_thread_event, mapped.event):
+            current_status, _ = _attempt_state(
+                prior_projection, envelope.response_event_id, session_id, envelope.attempt
             )
+            effective = current_status or mapped.delivery_status
+            return TextDeliveryResult(
+                outcome="DUPLICATE",
+                thread=deepcopy(thread),
+                event=deepcopy(existing_thread_event),
+                delivery_status=effective,
+                read_evidence=mapped.read_evidence,
+                reconciliation_required=(effective == "UNKNOWN"),
+                can_auto_resend=False,
+                next_action=_NEXT_ACTION_BY_STATUS[effective],
+                delivery_confirmed=(effective == "DELIVERED"),
+                work_notification_verified=False,
+            )
+        raise ReplayConflictError(
+            "same delivery receipt source_event_id replayed with different content or binding",
+            source_event_id=envelope.source_event_id,
+            existing_event_id=existing_thread_event["event_id"],
+        )
 
     events = deepcopy(prior_projection["events"])
     events.append(mapped.event)
