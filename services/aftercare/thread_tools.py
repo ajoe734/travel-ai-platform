@@ -8,6 +8,7 @@ from services.authorization.identity_link_reader import PostgresIdentityLinkRead
 from services.conversations import ownership
 from services.conversations.identity_link import authorize_current_link
 from specs.full_v1.shared.thread_scope import _time
+from .decision import authorize, instant
 from .service import Aftercare, operation_key
 
 
@@ -41,7 +42,16 @@ def check_selection(selected, *, current, plan, lease, identity, execution_owner
                                   tenant_id=b["tenant_id"], environment=b["environment"], now=now)
 
 
-class ThreadAftercare(Aftercare):
+def submit_remedy(conn, *, authority, provider, selected, reload, store_actor):
+    """只能由已驗證的伺服器試算呼叫，不接受模型指定訂單、actor、金額或操作鍵。"""
+    service = _ThreadAftercare(authority, provider, selected=selected, reload=reload,
+                               store_actor=store_actor)
+    b = service.selected.binding
+    return service.execute(conn, tenant_id=b["tenant_id"], actor=b["owner"]["id"],
+                           preview=service.selected.preview)
+
+
+class _ThreadAftercare(Aftercare):
     """每次提交使用獨立實例。reload 在同一交易內讀取當前版本、執行權與渠道能力。"""
 
     def __init__(self, authority, provider, *, selected, reload, store_actor):
@@ -81,8 +91,11 @@ class ThreadAftercare(Aftercare):
         current, owner, permitted = self.reload(conn, deepcopy(b))
         if not isinstance(result, dict):
             # 主線鎖等待可能跨越同意或例外批准期限。重驗同一份不可變證據。
-            self._proofs(conn, actor, preview, row[0], selected.digest)
+            proofs = self._proofs(conn, actor, preview, row[0], selected.digest)
         identity = PostgresIdentityLinkReader(conn, b).read()
+        now = ownership.database_now(conn)
+        if not isinstance(result, dict):
+            authorize(row[0], *proofs, instant(now))
         check_selection(selected, current=current, plan=row[0], lease=lease, identity=identity,
-                        execution_owner=owner, channel_permitted=permitted, now=ownership.database_now(conn))
+                        execution_owner=owner, channel_permitted=permitted, now=now)
         return result

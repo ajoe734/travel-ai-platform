@@ -4,7 +4,7 @@ import pytest
 from db.repository import conversation_repository as threads, full_v1
 from db.repository.full_v1.thread_scope import issue_grant
 from services.aftercare.service import Aftercare
-from services.aftercare.thread_tools import RemedySelection, ThreadAftercare
+from services.aftercare.thread_tools import RemedySelection, submit_remedy
 from tests.db.full_v1_aftercare.test_application import Source
 from tests.db.full_v1_execution.test_thread_lease import start
 from tests.db.full_v1_schema.test_thread import grant, inbound, ref, room, stores, uid
@@ -41,9 +41,8 @@ def test_thread_cancel_rolls_back_lost_channel_and_replays_once(conn, stores):
                      work=b["work"], owner_revision=0, owner=dict(actor_kind="AI_AGENT", actor_id=owner))
 
     def submit(enabled):
-        service = ThreadAftercare(source, source, selected=selected, store_actor=actor,
+        return submit_remedy(conn, authority=source, provider=source, selected=selected, store_actor=actor,
                                   reload=lambda c, binding: (selected, execution, enabled))
-        return service.execute(conn, tenant_id=tenant, actor=owner, preview=selected.preview)
 
     with pytest.raises(PermissionError, match="selection"):
         submit(False)
