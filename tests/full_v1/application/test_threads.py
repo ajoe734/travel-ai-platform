@@ -1,5 +1,14 @@
 """共用對話的 WSGI 權限與失效邊界。"""
+from contextlib import nullcontext
+from dataclasses import replace
+from types import SimpleNamespace
+
 import pytest
+from psycopg import OperationalError
+
+from connectors.messaging.text import EnvelopeValidationError, ScopeMismatchError
+from services.application.http import Application, InvalidApplicationRequest, StaticSessionResolver
+from services.application.threads import ThreadRuntime
 
 from tests.full_v1.application.test_http_entrypoint import app, call
 
@@ -61,3 +70,20 @@ def test_commands_never_accept_authority_fields(action, body):
     from services.application.http import Application
     target = Application(sessions=app()._sessions, workbench=None, threads=object())
     assert call(target, "POST", PATH + action, body=body, headers={"HTTP_IDEMPOTENCY_KEY": THREAD})[0] == 400
+
+
+@pytest.mark.parametrize("failure,status,code", [
+    (InvalidApplicationRequest("此渠道不接受額外時間戳記"), 400, "INVALID_REQUEST"),
+    (EnvelopeValidationError("private"), 400, "INVALID_REQUEST"),
+    (ScopeMismatchError("private"), 403, "SCOPE_DENIED"),
+    (ValueError("private"), 409, "THREAD_CONFLICT"),
+])
+def test_inbound_error_mapping(failure, status, code):
+    def receive(*args, **kwargs):
+        raise failure
+
+    target = Application(sessions=app()._sessions, workbench=None, threads=SimpleNamespace(receive=receive))
+    actual, problem, _ = call(target, "POST", PATH + "inbound",
+                              body=dict(provider="LINE", payload="{}", signature="signed", timestamp="1"))
+    assert (actual, problem["code"]) == (status, code)
+    assert "private" not in problem["detail"]

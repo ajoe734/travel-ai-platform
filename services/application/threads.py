@@ -8,6 +8,7 @@ from jsonschema import ValidationError
 from psycopg import OperationalError
 
 from connectors.errors import CapabilityUnavailableError
+from connectors.messaging.text import EnvelopeValidationError, ScopeMismatchError
 from services.fulfillment.quote_availability import Unavailable
 from db.repository import conversation_repository as repository, full_v1
 from services.conversations import agent, ownership, text
@@ -66,6 +67,12 @@ def dispatch(runtime, context, method, thread, action, body, key):
         return 200, runtime.workbench(context, thread, action, body, key)
     except (Unavailable, CapabilityUnavailableError):
         unavailable()
+    except InvalidApplicationRequest:
+        raise
+    except ScopeMismatchError as exc:
+        raise PermissionError from exc
+    except EnvelopeValidationError as exc:
+        raise InvalidApplicationRequest("渠道事件格式無效") from exc
     except (ValidationError, ValueError, VoiceError) as exc:
         raise _HttpError(409, "THREAD_CONFLICT", "對話狀態或證據不符，請重新讀取") from exc
     except PermissionError:
