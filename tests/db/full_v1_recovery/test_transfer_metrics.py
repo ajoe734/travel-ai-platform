@@ -13,6 +13,11 @@ def _metrics(conn, tenant):
         return measure_transfer_metrics(conn, tenant_id=tenant)
 
 
+def _transfer_count(conn, tenant):
+    with db.tenant_transaction(conn, tenant):
+        return conn.execute("SELECT count(*) FROM voice_transfer WHERE tenant_id=%s", (tenant,)).fetchone()[0]
+
+
 def _active_session(voice, conn, tenant, case_factory):
     with db.tenant_transaction(conn, tenant):
         session = voice.create_session(
@@ -60,6 +65,7 @@ def test_tenant_scoped_transfer_metrics_replay_and_query_order(
         failed = voice.request_transfer(conn, tenant_id=tenant_b, session_id=b_session, destination_ref="desk")
         voice.apply_transfer_result(conn, tenant_id=tenant_b, transfer_id=failed, status="FAILED", provider_result_ref="failed-b")
 
+    before_a, before_b = _transfer_count(conn, tenant_a), _transfer_count(conn, tenant_b)
     # Query tenant B first: tenant A's RLS-scoped result remains unchanged and contains no IDs.
     report_b = _metrics(conn, tenant_b)
     report_a = _metrics(conn, tenant_a)
@@ -72,6 +78,8 @@ def test_tenant_scoped_transfer_metrics_replay_and_query_order(
     assert report_b.transfers_considered == report_b.failed_transfers == 1
     assert report_b.pending_transfers == report_b.connected_transfers == 0
     assert a_connected not in repr(report_a) and ringing not in repr(report_a)
+    assert _transfer_count(conn, tenant_a) == before_a
+    assert _transfer_count(conn, tenant_b) == before_b
 
     with db.tenant_transaction(conn, tenant_a):
         with pytest.raises(ValueError, match="tenant mismatch"):
