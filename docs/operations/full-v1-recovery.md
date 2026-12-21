@@ -68,24 +68,32 @@ python3 scripts/full_v1_recovery.py
 
 ## 演練流程、查核順序與實測／模擬邊界
 
-演練共 12 個有序步驟，每個步驟皆記錄實際耗時（`elapsed_ms`）與 `passed`／`failed`／`skipped` 計數：
+現行演練共 13 個有序步驟，依 [正式腳本](../../scripts/full_v1_recovery.py) 的 `STEP_NAMES` 排列。`StepRecorder` 在 `steps` 逐項記錄 `step`、`status` 和 `elapsed_ms`。成功報告的 `summary` 須為 `total_steps=13`、`passed=13`、`failed=0`、`skipped=0`，且每一步均為 `passed`。
 
-1. **遷移與雙租戶合成寫入（`migrate_source`、`seed_synthetic_operations`）**：
-   - 於來源庫執行 [db/migrate.py](../../db/migrate.py) 全部 `0001`–`0014` 遷移。
+1. `validate_isolation` 核對前述雙庫標記、空庫、角色與來源鎖。
+2. `migrate_source` 以 [db/migrate.py](../../db/migrate.py) 套用全部正式遷移，核對版本與名稱。
+3. `seed_synthetic_operations` 寫入雙租戶合成資料。
    - 建立兩個 `environment='TEST'` 的合成租戶（`tenant_a`、`tenant_b`），確認庫內無任何 `PRODUCTION` 租戶。
    - `tenant_a` 透過正式入口建立四項本地狀態為 `UNKNOWN` 的操作（訂位 `booking.create`、退款 `refund`、發布 `publication.update`、通知 `notification.send`），並同時建立兩項外部審核中（`PENDING`）的獨立操作（退款 `rehearsal:refund:pending`、渠道發布 `ota-review`）。
    - `tenant_b` 建立對照資料，並刻意重用相同退款 `business_key`（`rehearsal:refund:unknown`）驗證跨租戶隔離。
-2. **實際備份與還原核對（`snapshot_source`、`pg_dump_backup`、`pg_restore_target`、`verify_restore_counts_and_keys`）**：
-   - 以 `app_role` + `read_only=True` 擷取來源 19 張表各租戶筆數與原 `business_key`／ID／狀態快照並關閉來源連線。
-   - 使用 `pg_dump --format=custom --no-owner` 備份，再以 `pg_restore --exit-on-error --single-transaction --no-owner` 還原至全新目標庫。
-   - 核對 `schema_migrations`、各租戶全部資料表筆數及原 `business_key` 與來源快照 100% 一致。
-3. **還原後唯讀影響查詢（`verify_rls_and_affected_operations`）**：
+   - 兩租戶各以獨立契約版本寫入一筆計費，共用 `rehearsal:billing:enterprise-usage`。
+4. `snapshot_source` 以唯讀 `app_role` 保存各租戶追蹤表筆數、業務鍵、ID 與狀態，關閉來源連線。
+5. `pg_dump_backup` 等來源程序退出後，以 `pg_dump --format=custom --no-owner` 備份。
+6. `pg_restore_target` 再查目標標記與空庫，以 `pg_restore --exit-on-error --single-transaction --no-owner` 還原。
+7. `verify_restore_counts_and_keys` 比對 `schema_migrations`、各租戶追蹤表筆數與鍵值快照，須與來源一致。
+8. `verify_rls_and_affected_operations` 唯讀查核還原後的租戶隔離與受影響操作。
    - 沿用 `#32` 的 [ops_repository.affected_operations](../../db/repository/ops_repository.py) 與 `operational_alerts`（`app_role` + `read_only=True` + `tenant_transaction`），確認可正確區分 `UNKNOWN` 與 `PENDING`，且雙租戶互相不可見。
-4. **程序重啟後先唯讀查核與兩次重播反例（`restart_reconcile_first_check`、`restart_replay_1`、`restart_replay_2`、`verify_invariants_and_tenant_b`）**：
-   - 僅連線目標庫並建立全新 [FulfillmentService](../../services/fulfillment/service.py) 與 [PublicationService](../../services/publication/service.py) 實例。
-   - 先驗證四類操作的防重送保護（`dispatch_booking`、`claim_new_task_for_dispatch`、`submit_refund_to_original_collector`、`release_refund_reservation`、`retry_failed_publication`、`send_notification` 均不得重送或誤釋放）。
-   - 對四項 `UNKNOWN` 先執行唯讀查核（`READ` lookup）：訂位轉 `DONE`/`COMPLETED`、退款轉 `SUCCEEDED`（付款餘額更新為 `captured=1000, refunded=300, reserved=200`）、渠道發布轉 `LIVE`、通知轉 `DONE`；同時兩項外部審核中（`PENDING` 退款與 `PENDING` 發布）維持獨立 `PENDING` 狀態。
-   - 連續執行兩次重播反例（`replay_1`、`replay_2`），驗證重啟與兩次重播期間外部 `WRITE` 呼叫次數皆為 `0`，每項操作的外部寫入總數維持 `1`，且 `tenant_b` 資料全程不變、來源庫維持原 `UNKNOWN` 狀態。
+9. `verify_billing_restore_and_replay` 在目標庫驗證計費歷史與重播。
+   - 分別切換兩租戶的 `tenant_transaction`，用 `app_role` 僅按同一 `business_key` 查 `business_fee_charge`，不加租戶篩選，各只可見自己的一筆。核對 `billing.tenant_a` 與 `billing.tenant_b` 的 `fee_id`、`contract_version_id` 各自不同，幣別皆為 TWD，`amount_minor_units` 分別為 500、750。
+   - 以租戶 A 呼叫 `billing_repository.record_business_fee`，同鍵同內容須回傳原計費 ID。保留原鍵、金額加 1 重播須拋出 `IdempotencyConflict`。另開連線確認仍只有原 ID 與原金額的一筆紀錄。
+   - 核對 `billing.replay` 的 `replay_same_content_kept_original`、`replay_conflicting_content_rejected`、`original_unchanged_after_conflict` 皆為 `true`。演練結束再逐租戶比對 `restored_fee_id`、`final_fee_id` 與原 ID，以及 `restored_amount_minor_units`、`final_amount_minor_units` 與原金額，確認歷史未被覆寫或重複計費。
+10. `restart_reconcile_first_check` 重啟後先查核未知結果。
+    - 僅連線目標庫並建立全新 [FulfillmentService](../../services/fulfillment/service.py) 與 [PublicationService](../../services/publication/service.py) 實例。
+    - 先驗證四類操作的防重送保護（`dispatch_booking`、`claim_new_task_for_dispatch`、`submit_refund_to_original_collector`、`release_refund_reservation`、`retry_failed_publication`、`send_notification` 均不得重送或誤釋放）。
+    - 對四項 `UNKNOWN` 先執行唯讀查核（`READ` lookup）：訂位轉 `DONE`/`COMPLETED`、退款轉 `SUCCEEDED`（付款餘額更新為 `captured=1000, refunded=300, reserved=200`）、渠道發布轉 `LIVE`、通知轉 `DONE`；同時兩項外部審核中（`PENDING` 退款與 `PENDING` 發布）維持獨立 `PENDING` 狀態。
+11. `restart_replay_1` 第一次重播，確認已查核的操作不再發起外部寫入。
+12. `restart_replay_2` 再次重播，確認重複執行仍無新增外部寫入。
+13. `verify_invariants_and_tenant_b` 核對四類未知操作重啟後首筆呼叫皆為 `READ`，重啟與兩輪重播各為零次 `WRITE`。六筆原操作各只寫入一次，租戶 B 的筆數與鍵值快照不變。
 
 ### 跨程序與失敗紀錄
 
@@ -97,8 +105,19 @@ python3 scripts/full_v1_recovery.py
 
 | 類別 | 涵蓋元件 | 證明範圍 | 不得因此宣稱 |
 |---|---|---|---|
-| **資料庫實測（`database`）** | `db/migrate.py`（0001–0014）、`pg_dump`/`pg_restore`、`app_role` RLS、`ops_repository`、正式 repository 與 `FulfillmentService`/`PublicationService` 交易／租約／狀態機 | 隔離備份還原、租戶隔離、原 `business_key` 保留、重啟防重送與狀態收斂之持久化行為 | 正式環境叢集效能或人工維運演練已完成 |
+| **資料庫實測（`database`）** | `db/migrate.py`、`billing_repository`、`pg_dump`/`pg_restore`、`app_role` RLS、`ops_repository`、正式 repository 與 `FulfillmentService`/`PublicationService` 交易／租約／狀態機 | 隔離備份還原、租戶隔離、原 `business_key` 保留、重啟防重送與狀態收斂之持久化行為 | 正式環境叢集效能或人工維運演練已完成 |
 | **供應商模擬（`provider_mock`）** | `ExperienceReservationMock`、`OtaDelayedPublicationMock`、`SyntheticRefundCollectorMock`、`SyntheticNotificationMock` | 模擬外部逾時／審核中時本地重啟會先查核且不重複發起模擬寫入 | 真實訂位系統、金流、OTA 或簡訊閘道授權與行為已接通 |
+
+## FV1-RECOVERY-CANARY-DEV-16 現行驗收與歷史分界
+
+下方 #73、跨程序基線與母卡 `bf3e7891935a6edf84b05060e5a97e50c7f314cc` 等十二步紀錄保留當時的版本、耗時及結果，不能證明現行計費步驟通過。
+
+| 驗收項 | 依據、重現與核對方式 | 證據與限制 |
+| --- | --- | --- |
+| 步數與順序 | 基線 `546e535bcceac6506344c27d5cb8efa65405ba9a` 的現行段落仍寫 12 步，缺第九步。[離線測試](../../tests/full_v1/ops/test_recovery_runbook_steps.py) 對照 `STEP_NAMES`，以 `python3 -m pytest -q tests/full_v1/ops/test_recovery_runbook_steps.py -k current_rehearsal` 在舊手冊重現，退出 1 | 修訂後核對每項編號與名稱，另驗漏步、重複、錯序及舊步數。離線檢查不執行資料庫 |
+| 計費與重啟 | [完整演練](../../tests/db/full_v1_recovery/test_restore_rehearsal.py) 的 `test_full_backup_restore_and_restart_reconciliation_rehearsal` 核對第九步及最終報告 | 核對候選同版 hosted PG16 `db-repository-tests` 該例為 `PASSED` 及上方十三步統計。略過、缺報告或舊版通過均不得認列 |
+
+本卡 handoff 與 PR 記錄候選 SHA、離線測試、ops 回歸及 repository 檢查結果。由 Claude2 獨審同版候選，合併後將 PR、merge SHA 和同版演練 job 接回 `FV1-RECOVERY-CANARY` 的 UCV-12 復原證據。真實交易、供應商及現場驗收仍由原卡處理。
 
 ## 接手驗證（AI Collaboration Guide §0.7）
 
