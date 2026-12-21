@@ -16,12 +16,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from psycopg.pq import TransactionStatus
+
 from connectors.messaging.text import (
     EnvelopeValidationError,
     ScopeMismatchError,
     TextChannelAdapter,
     VerifiedInboundTextEnvelope,
 )
+from db.repository import db
 from services.conversations.identity_resolution import CaseView, IdentityResolver
 from services.conversations.inbound import InboundReceipt, receive_inbound_message
 from services.conversations.text import TextInboundResult, TextThreadBinding, ingest_text_inbound
@@ -107,7 +110,9 @@ def receive_verified_text_inbound(
     ``resolver`` is deliberately passed only to ``receive_inbound_message``.
     ``ingest_text_inbound`` is used for its canonical mapping and capture with
     ``resolver=None``; this prevents a pre-persistence continuation lookup and
-    ensures a duplicate inbox replay cannot resume a Case again.
+    ensures a duplicate inbox replay cannot resume a Case again.  In
+    particular, the process-local ``previous_thread`` is not used for replay
+    detection here: the durable inbox is the authority for that decision.
 
     ``acknowledge`` runs for both a newly submitted event and a same-content
     durable duplicate.  If it fails, the durable submission remains available
@@ -125,6 +130,9 @@ def receive_verified_text_inbound(
     if not isinstance(verified, VerifiedTextIngress):
         raise TypeError("trusted verifier must return VerifiedTextIngress")
 
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        raise RuntimeError("verified text ingress requires an idle connection for durable submission")
+
     # This invokes adapter scope/capability checks and produces the immutable
     # capture consumed by the pre-existing durable inbox boundary.  It never
     # resolves a Case before that submission succeeds.
@@ -133,21 +141,28 @@ def receive_verified_text_inbound(
         envelope=verified.envelope,
         binding=verified.binding,
         event_id=event_id or inbox_event_id,
-        previous_thread=previous_thread,
+        # A previous projection can identify the same source event in memory,
+        # but rejecting it here would leave changed-content replays without
+        # the inbox conflict evidence.  The repository compares the durable
+        # source key and raw hash under its transaction instead.
+        previous_thread=None,
         resolver=None,
     )
-    receipt = receive_inbound_message(
-        conn,
-        resolver=resolver,
-        message=mapped.capture.message,
-        inbox_event_id=inbox_event_id,
-        connector_account_id=verified.connector_account_id,
-        environment=verified.adapter.environment,
-        producer=verified.adapter.producer,
-        raw_hash=mapped.capture.raw_hash,
-        raw_payload=mapped.capture.raw_payload,
-        processed_at=processed_at,
-    )
+    # ``tenant_transaction`` must be the outer transaction.  Its nested
+    # savepoint would only RELEASE and cannot make a provider ACK safe.
+    with db.tenant_transaction(conn, verified.adapter.tenant_id):
+        receipt = receive_inbound_message(
+            conn,
+            resolver=resolver,
+            message=mapped.capture.message,
+            inbox_event_id=inbox_event_id,
+            connector_account_id=verified.connector_account_id,
+            environment=verified.adapter.environment,
+            producer=verified.adapter.producer,
+            raw_hash=mapped.capture.raw_hash,
+            raw_payload=mapped.capture.raw_payload,
+            processed_at=processed_at,
+        )
     if receipt.outcome == "CONFLICT":
         return VerifiedIngressResult(receipt, mapped, None, False)
 

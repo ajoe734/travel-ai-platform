@@ -1,10 +1,13 @@
 """Regression coverage for trusted text ingress submission and ACK ordering."""
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from psycopg.pq import TransactionStatus
 
 from connectors.messaging import (
     ScopeMismatchError,
@@ -12,7 +15,6 @@ from connectors.messaging import (
     VerifiedInboundTextEnvelope,
     default_text_capabilities,
 )
-from db.repository import outbox_inbox_repository
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject, VerifiedLink
 from services.conversations.ingress import (
     VerifiedTextIngress,
@@ -35,6 +37,90 @@ ACTOR = uid(7)
 CORRELATION = uid(8)
 CASE = uid(9)
 NOW = "2026-12-21T10:00:00Z"
+
+
+class QueryResult:
+    def __init__(self, row=None):
+        self.row = row
+
+    def fetchone(self):
+        return self.row
+
+
+class ObservableTransaction(AbstractContextManager):
+    def __init__(self, conn, *, fail_commit=False):
+        self.conn = conn
+        self.fail_commit = fail_commit
+        self.before = None
+
+    def __enter__(self):
+        self.before = dict(self.conn.inbox)
+        self.conn.info.transaction_status = TransactionStatus.INTRANS
+        return self.conn
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.conn.info.transaction_status = TransactionStatus.IDLE
+        if exc_type is not None:
+            self.conn.inbox = self.before
+            self.conn.calls.append("ROLLBACK")
+            return False
+        self.conn.calls.append("COMMIT")
+        if self.fail_commit:
+            self.conn.inbox = self.before
+            raise RuntimeError("commit failed")
+        return False
+
+
+class ObservableConnection:
+    """Minimal formal-repository connection; its SQL trace is assertion evidence."""
+
+    def __init__(self, *, fail_commit=False):
+        self.info = SimpleNamespace(transaction_status=TransactionStatus.IDLE)
+        self.fail_commit = fail_commit
+        self.calls: list[str] = []
+        self.inbox: dict[tuple[str, str | None, str | None, str, str], tuple] = {}
+
+    def transaction(self):
+        return ObservableTransaction(self, fail_commit=self.fail_commit)
+
+    def execute(self, sql, args=()):
+        normalized = " ".join(sql.split())
+        if normalized.startswith("SELECT set_config"):
+            self.calls.append("SELECT")
+            return QueryResult()
+        if normalized.startswith("INSERT INTO inbox_event "):
+            self.calls.append("INSERT")
+            tenant, event_id, account, environment, producer, source, raw_hash, raw_payload = args
+            key = (tenant, account, environment, producer, source)
+            if key in self.inbox:
+                return QueryResult()
+            row = (*args, NOW, "RECEIVED", None)
+            self.inbox[key] = row
+            return QueryResult(row)
+        if "FROM inbox_event" in normalized and "FOR UPDATE" in normalized:
+            self.calls.append("SELECT")
+            tenant, account, environment, producer, source = args
+            return QueryResult(self.inbox[(tenant, account, environment, producer, source)])
+        if normalized.startswith("INSERT INTO inbox_event_conflict"):
+            self.calls.append("CONFLICT")
+            return QueryResult()
+        if normalized.startswith("UPDATE inbox_event SET processing_status = 'QUARANTINED'"):
+            self.calls.append("QUARANTINE")
+            tenant, event_id = args
+            for key, row in self.inbox.items():
+                if key[0] == tenant and row[1] == event_id:
+                    self.inbox[key] = (*row[:9], "QUARANTINED", row[10])
+                    break
+            return QueryResult()
+        if normalized.startswith("UPDATE inbox_event SET processing_status = 'PROCESSED'"):
+            self.calls.append("UPDATE")
+            processed_at, tenant, event_id = args
+            for key, row in self.inbox.items():
+                if key[0] == tenant and row[1] == event_id:
+                    self.inbox[key] = (*row[:9], "PROCESSED", processed_at)
+                    break
+            return QueryResult()
+        raise AssertionError(f"unexpected SQL: {normalized}")
 
 
 def adapter(account: str = ACCOUNT_A) -> TextChannelAdapter:
@@ -103,24 +189,6 @@ def resolver() -> IdentityResolver:
     )
 
 
-def created(event_id: str = "inbox-1"):
-    return outbox_inbox_repository.InboxOutcome(
-        "created", {"id": event_id, "processing_status": "RECEIVED"}
-    )
-
-
-def duplicate(event_id: str = "inbox-1"):
-    return outbox_inbox_repository.InboxOutcome(
-        "duplicate", {"id": event_id, "processing_status": "PROCESSED"}
-    )
-
-
-def conflict(event_id: str = "inbox-1"):
-    return outbox_inbox_repository.InboxOutcome(
-        "conflict", {"id": event_id, "processing_status": "QUARANTINED"}
-    )
-
-
 def verified(channel: TextChannelAdapter | None = None, **kwargs) -> VerifiedTextIngress:
     channel = channel or adapter()
     return VerifiedTextIngress(
@@ -131,50 +199,57 @@ def verified(channel: TextChannelAdapter | None = None, **kwargs) -> VerifiedTex
     )
 
 
-def receive(verifier, *, acknowledge, inbox_event_id="inbox-1", resolver_instance=None):
+def receive(
+    verifier, *, acknowledge, conn=None, inbox_event_id="inbox-1", resolver_instance=None,
+    previous_thread=None,
+):
     return receive_verified_text_inbound(
-        object(),
+        conn or ObservableConnection(),
         verifier=verifier,
         raw_event={"signature_verified": True, "tenant_id": "attacker-controlled"},
         resolver=resolver_instance or resolver(),
         inbox_event_id=inbox_event_id,
         processed_at=NOW,
         acknowledge=acknowledge,
+        previous_thread=previous_thread,
         event_id=uid(11),
     )
 
 
-def test_submission_precedes_ack_and_continuation_is_not_resolved_before_inbox(monkeypatch):
-    calls: list[object] = []
+def test_submission_commits_before_ack_and_continuation_is_not_resolved_before_inbox():
+    conn = ObservableConnection()
     verifier = Verifier(verified(), [])
-    monkeypatch.setattr(
-        outbox_inbox_repository,
-        "record_inbound_event",
-        lambda *args, **kwargs: calls.append(("submit", kwargs["connector_account_id"])) or created(),
+    result = receive(
+        verifier,
+        conn=conn,
+        acknowledge=lambda receipt: conn.calls.append(f"ACK:{receipt.outcome}"),
     )
-    monkeypatch.setattr(
-        outbox_inbox_repository,
-        "mark_inbox_processed",
-        lambda *args, **kwargs: calls.append(("processed", kwargs["event_id"])),
-    )
-
-    result = receive(verifier, acknowledge=lambda receipt: calls.append(("ack", receipt.outcome)))
 
     assert result.receipt.outcome == "CREATED"
     assert result.continuation == CaseView(TENANT, CASE, "traveler-1", ("order-1",), ("work-1",))
     assert result.mapped.continuation is None
     assert result.acknowledged is True
-    assert calls == [("submit", ACCOUNT_A), ("processed", "inbox-1"), ("ack", "CREATED")]
+    assert conn.calls == ["SELECT", "INSERT", "UPDATE", "COMMIT", "ACK:CREATED"]
 
 
-def test_forged_transport_flag_and_wrong_trusted_scope_have_zero_submission_or_ack(monkeypatch):
-    attempted: list[object] = []
-    monkeypatch.setattr(outbox_inbox_repository, "record_inbound_event", lambda *a, **k: attempted.append(k))
+def test_forged_transport_flag_and_wrong_trusted_scope_have_zero_submission_or_ack():
+    conn = ObservableConnection()
     acked: list[object] = []
 
     with pytest.raises(PermissionError, match="signature"):
-        receive(Verifier(PermissionError("signature not verified"), []), acknowledge=acked.append)
-    assert attempted == acked == []
+        receive(Verifier(PermissionError("signature not verified"), []), conn=conn, acknowledge=acked.append)
+    assert conn.calls == acked == []
+
+
+def test_nested_transaction_is_rejected_before_any_inbox_write_or_ack():
+    conn = ObservableConnection()
+    conn.info.transaction_status = TransactionStatus.INTRANS
+    acknowledged: list[str] = []
+
+    with pytest.raises(RuntimeError, match="idle connection"):
+        receive(Verifier(verified(), []), conn=conn, acknowledge=lambda receipt: acknowledged.append(receipt.outcome))
+
+    assert conn.calls == acknowledged == []
 
     base = verified()
     for field, value in (
@@ -192,29 +267,23 @@ def test_forged_transport_flag_and_wrong_trusted_scope_have_zero_submission_or_a
             )
     with pytest.raises(ScopeMismatchError, match="connector account"):
         replace(base, connector_account_id=ACCOUNT_B)
-    assert attempted == acked == []
+    assert conn.calls == acked == []
 
 
-def test_submit_failure_never_acknowledges_and_ack_loss_retries_without_continuation(monkeypatch):
+def test_commit_failure_never_acknowledges_and_ack_loss_retries_without_continuation():
     verifier = Verifier(verified(), [])
     acked: list[str] = []
-    monkeypatch.setattr(
-        outbox_inbox_repository,
-        "record_inbound_event",
-        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("database unavailable")),
-    )
-    with pytest.raises(RuntimeError, match="database unavailable"):
-        receive(verifier, acknowledge=lambda receipt: acked.append(receipt.outcome))
+    failed_commit = ObservableConnection(fail_commit=True)
+    with pytest.raises(RuntimeError, match="commit failed"):
+        receive(verifier, conn=failed_commit, acknowledge=lambda receipt: acked.append(receipt.outcome))
     assert acked == []
+    assert failed_commit.calls == ["SELECT", "INSERT", "UPDATE", "COMMIT"]
 
-    outcomes = iter((created(), duplicate()))
+    conn = ObservableConnection()
     resolved: list[str] = []
     actual = resolver()
     original_resolve = actual.resolve
     actual.resolve = lambda message: resolved.append(message.source_event_id) or original_resolve(message)  # type: ignore[method-assign]
-    monkeypatch.setattr(outbox_inbox_repository, "record_inbound_event", lambda *a, **k: next(outcomes))
-    monkeypatch.setattr(outbox_inbox_repository, "mark_inbox_processed", lambda *a, **k: None)
-
     def lost_ack(receipt):
         assert receipt.outcome == "CREATED"
         raise ConnectionError("provider did not receive ACK")
@@ -222,29 +291,26 @@ def test_submit_failure_never_acknowledges_and_ack_loss_retries_without_continua
     # The initial submit did complete, but the response was lost.  A provider
     # retry must re-ACK the durable duplicate without resolving the Case again.
     with pytest.raises(ConnectionError, match="did not receive ACK"):
-        receive(verifier, acknowledge=lost_ack, resolver_instance=actual)
-    retry = receive(verifier, acknowledge=lambda receipt: acked.append(receipt.outcome), resolver_instance=actual)
+        receive(verifier, conn=conn, acknowledge=lost_ack, resolver_instance=actual)
+    retry = receive(verifier, conn=conn, acknowledge=lambda receipt: acked.append(receipt.outcome), resolver_instance=actual)
     assert retry.receipt.outcome == "DUPLICATE" and retry.continuation is None
     assert resolved == ["evt-1"]
     assert acked == ["DUPLICATE"]
 
 
-def test_conflict_is_not_acknowledged_and_account_scope_isolated(monkeypatch):
+def test_changed_replay_is_durably_quarantined_without_ack_and_account_scope_isolated():
     account_b = adapter(ACCOUNT_B)
     verifiers = [Verifier(verified(), []), Verifier(verified(account_b), []), Verifier(verified(raw={"provider_event": "changed"}), [])]
-    outcomes = iter((created("inbox-a"), created("inbox-b"), conflict("inbox-a")))
-    submissions: list[str] = []
+    conn = ObservableConnection()
     acknowledgements: list[str] = []
-    monkeypatch.setattr(
-        outbox_inbox_repository,
-        "record_inbound_event",
-        lambda *a, **k: submissions.append(k["connector_account_id"]) or next(outcomes),
+    first = receive(verifiers[0], conn=conn, inbox_event_id="inbox-a", acknowledge=lambda receipt: acknowledgements.append(receipt.outcome))
+    assert first.acknowledged
+    assert receive(verifiers[1], conn=conn, inbox_event_id="inbox-b", acknowledge=lambda receipt: acknowledgements.append(receipt.outcome)).acknowledged
+    quarantined = receive(
+        verifiers[2], conn=conn, inbox_event_id="inbox-c",
+        previous_thread=first.mapped.thread,
+        acknowledge=lambda receipt: acknowledgements.append(receipt.outcome),
     )
-    monkeypatch.setattr(outbox_inbox_repository, "mark_inbox_processed", lambda *a, **k: None)
-
-    assert receive(verifiers[0], acknowledge=lambda receipt: acknowledgements.append(receipt.outcome)).acknowledged
-    assert receive(verifiers[1], acknowledge=lambda receipt: acknowledgements.append(receipt.outcome)).acknowledged
-    quarantined = receive(verifiers[2], acknowledge=lambda receipt: acknowledgements.append(receipt.outcome))
     assert quarantined.receipt.outcome == "CONFLICT" and not quarantined.acknowledged
-    assert submissions == [ACCOUNT_A, ACCOUNT_B, ACCOUNT_A]
     assert acknowledgements == ["CREATED", "CREATED"]
+    assert conn.calls[-5:] == ["SELECT", "INSERT", "SELECT", "CONFLICT", "QUARANTINE", "COMMIT"][-5:]
