@@ -3161,7 +3161,8 @@ def maybe_rotate_antigravity_lane(
             f"antigravity rotation: {agent_id} both pools cooling; lane paused {reset_seconds}s",
             quiet=SUPERVISOR_LOG_QUIET,
         )
-        finalize_terminal_worker_outcome(config, state, worker, failure_summary)
+        # Finalization classifies the original message and adds its own label.
+        finalize_terminal_worker_outcome(config, state, worker, reason)
         return True
 
     # The other pool is warm: retire this worker cleanly (no lane pause, no

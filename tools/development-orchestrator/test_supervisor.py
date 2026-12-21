@@ -4211,6 +4211,84 @@ class AntigravityModelRotationTests(unittest.TestCase):
         record_rotation_cooldown(self.config, "gemini", "claude", until)
         self.assertTrue(paused())
 
+    def test_group_quota_poll_rotation_and_review_recovery(self):
+        import watch_events
+
+        self.config["worker_reassignment"] = {"enabled": False}
+        self.config["agents"].pop("codex")
+        task = {"id": "T-1", "status": "review", "owner": "Codex", "reviewer": "Gemini",
+                "candidate_sha": "a" * 40, "candidate_generation": 3, "next": "review original"}
+        status = {"tasks": [task]}
+        original = copy.deepcopy(task)
+        report = {"providers": {"gemini": {"auth_ready": True}}}
+        rotation = supervisor._antigravity_rotation_for_worker(self.config, self._worker())
+        state = {"queue": {"events": {"evt-1": {"status": "running"}}}, "workers": {}}
+        queue = []
+
+        def failed_run(slot, run_id):
+            log = self.rot_file.parent / run_id
+            log.write_text(f"Model quota exhausted for {slot} group\n", encoding="utf-8")
+            worker = dict(self._worker(slot=slot), run_id=run_id, status="running", log_path=str(log),
+                          request_snapshot={"agent_id": "gemini", "provider": "gemini",
+                                            "delivery_mode": "antigravity", "message": task["next"],
+                                            "task_id": task["id"], "metadata": {"task": copy.deepcopy(task)}})
+            state["workers"][run_id] = worker
+            return worker
+
+        primary = failed_run("gemini", "primary")
+        with (
+            mock.patch.object(supervisor, "load_status", return_value=status),
+            mock.patch.object(supervisor, "load_approval_state", return_value={}),
+            mock.patch.object(supervisor, "load_event_queue", return_value=queue),
+            mock.patch.object(supervisor, "terminate_worker_pid"),
+            mock.patch.object(supervisor, "write_activity_log"),
+            mock.patch.object(supervisor, "record_worker_evidence", return_value="ev") as evidence,
+            mock.patch.object(supervisor, "start_worker_for_request", return_value=(True, "fallback", None)) as start,
+            mock.patch.object(watch_events, "load_status", return_value=status),
+            mock.patch.object(watch_events, "render_wakeup_message", return_value="review"),
+            mock.patch.object(watch_events, "selected_shared_files", return_value=[]),
+            mock.patch.object(watch_events, "write_activity_log"),
+            mock.patch.object(watch_events, "enqueue_event", side_effect=lambda config, event: queue.append(event)),
+        ):
+            for _ in range(3):
+                supervisor.poll_workers(self.config, state, report)
+                self.assertEqual(supervisor.select_rotation_model(self.config, "gemini", rotation)[0], "claude")
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args[3].metadata["task"], original)
+            self.assertEqual(start.call_args.kwargs["queue_event_id"], "evt-1")
+            self.assertEqual(primary["rotation_redispatch_run_id"], "fallback")
+            self.assertEqual(primary["last_error_kind"], "quota/terminal")
+            self.assertFalse(supervisor.is_agent_dispatch_paused(self.config, state, "gemini", provider_report=report))
+
+            fallback = failed_run("claude", "fallback")
+            for _ in range(3):
+                supervisor.poll_workers(self.config, state, report)
+                self.assertTrue(supervisor.is_agent_dispatch_paused(self.config, state, "gemini", provider_report=report))
+                self.assertFalse(supervisor.dispatch_ready_tasks(self.config, state, report))
+            self.assertEqual(queue, [])
+            self.assertEqual(fallback["last_error_kind"], "quota/terminal")
+            self.assertEqual(evidence.call_count, 2)
+            start.assert_called_once()
+            self.assertEqual(state["provider_pauses"]["gemini"]["kind"], "quota")
+
+            after = datetime.now(timezone.utc) + timedelta(seconds=901)
+            with (mock.patch.object(supervisor, "datetime", wraps=datetime) as runtime_clock,
+                  mock.patch("common.datetime", wraps=datetime) as rotation_clock):
+                runtime_clock.now.return_value = rotation_clock.now.return_value = after
+                self.assertEqual(supervisor.expire_provider_pauses(self.config, state, report), ["gemini"])
+                self.assertEqual(supervisor.select_rotation_model(self.config, "gemini", rotation)[0], "gemini")
+                for _ in range(3):
+                    supervisor.poll_workers(self.config, state, report)
+                    supervisor.dispatch_ready_tasks(self.config, state, report)
+            self.assertEqual(len(queue), 1)
+            self.assertEqual(queue[0]["reason"], "review_ready_dispatch")
+            self.assertEqual(queue[0]["target_agent"], "gemini")
+            for key in ("id", "candidate_sha", "candidate_generation", "next"):
+                self.assertEqual(queue[0]["metadata"]["task"][key], original[key])
+            self.assertEqual(task, original)
+            start.assert_called_once()
+            self.assertEqual(evidence.call_count, 2)
+
     def test_rotation_flow(self) -> None:
         import contextlib
         # 1) Other pool warm -> cool gemini, redispatch, no lane pause.

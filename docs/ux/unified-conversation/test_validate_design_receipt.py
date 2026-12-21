@@ -589,6 +589,51 @@ class TestValidateDesignReceipt(unittest.TestCase):
             self.assertFalse(report["acceptance_boundaries"]["v1_at_060_credited"])
             self.assertFalse(report["acceptance_boundaries"]["external_links_reachability_verified"])
 
+    def test_external_url_rejects_missing_host_invalid_port_and_malformed_ipv6(self) -> None:
+        bad_urls = [
+            "https://:443/x",
+            "https://example.org:99999/x",
+            "https://[bad/x",
+        ]
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=bad_url), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["url"] = bad_url
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                self.assertEqual(report["status"], "REJECTED")
+                self.assertIn("INVALID_EXTERNAL_URL", _error_codes(report))
+
+    def test_external_url_malformed_values_do_not_raise_through_validate_receipt(self) -> None:
+        malformed_urls = [
+            "https://example.org:abc/x",  # non-numeric port
+            "https://@/x",  # blank host
+            "https://[::1/x",  # malformed IPv6 (missing closing bracket)
+        ]
+        for malformed_url in malformed_urls:
+            with self.subTest(malformed_url=malformed_url), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["url"] = malformed_url
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                self.assertEqual(report["status"], "REJECTED")
+                self.assertIn("INVALID_EXTERNAL_URL", _error_codes(report))
+
+    def test_external_url_preserves_valid_http_https_port_and_bracketed_ipv6(self) -> None:
+        good_urls = [
+            "http://example.org/x",
+            "https://example.org:8443/x",
+            "https://[2001:db8::1]:8080/x",
+        ]
+        for good_url in good_urls:
+            with self.subTest(good_url=good_url), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["url"] = good_url
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                self.assertEqual(report["status"], "VALID_COMPLETE")
+                self.assertNotIn("INVALID_EXTERNAL_URL", _error_codes(report))
+
     def test_rejects_verified_status_with_gaps_and_journey_missing_mapped_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -659,6 +704,65 @@ class TestValidateDesignReceipt(unittest.TestCase):
             self.assertEqual(gap_ids["J-16"], "gap")
             self.assertFalse(report["acceptance_boundaries"]["v1_at_047_credited"])
             self.assertFalse(report["acceptance_boundaries"]["v1_at_060_credited"])
+
+    def _stdin_report(self, receipt: dict[str, Any], root: Path, expected_exit: int) -> dict[str, Any]:
+        proc = subprocess.run(
+            [sys.executable, str(MODULE_PATH), "-", "--json", "--repo-root", str(root)],
+            input=json.dumps(receipt), capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, expected_exit, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr + proc.stdout)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["exit_code"], expected_exit)
+        self.assertFalse(report["acceptance_boundaries"]["v1_at_047_credited"])
+        self.assertFalse(report["acceptance_boundaries"]["v1_at_060_credited"])
+        return report
+
+    def test_explicit_mapping_must_match_both_directions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            core = receipt["deliverables"][0]
+            self.assertEqual(self._stdin_report(receipt, root, 0)["status"], "VALID_COMPLETE")
+            core["requirements"].remove("UI-02")
+            for report in (self._stdin_report(receipt, root, 1),
+                           vdr.validate_receipt(receipt, self.baseline, repo_root=root)):
+                self.assertEqual(report["status"], "REJECTED")
+                mismatch = next(e for e in report["errors"] if e["code"] == "DELIVERABLE_REQUIREMENT_MISMATCH")
+                self.assertEqual(mismatch["details"]["deliverable_id"], "D-CORE")
+                self.assertEqual(mismatch["details"]["undeclared_requirements"], ["UI-02"])
+
+            core["requirements"].append("UI-13")
+            report = self._stdin_report(receipt, root, 1)
+            mismatch = next(e for e in report["errors"] if e["code"] == "DELIVERABLE_REQUIREMENT_MISMATCH")
+            self.assertEqual(mismatch["details"]["unreferenced_requirements"], ["UI-13"])
+            self.assertEqual(mismatch["details"]["undeclared_requirements"], ["UI-02"])
+
+            del core["requirements"]
+            self.assertEqual(self._stdin_report(receipt, root, 0)["status"], "VALID_COMPLETE")
+
+    def test_invalid_enum_containers_are_structured_rejections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path, code in [
+                (("delivery_state",), "INVALID_DELIVERY_STATE"),
+                (("review", "status"), "INVALID_REVIEW_STATUS"),
+                (("deliverables", 0, "kind"), "INVALID_DELIVERABLE_KIND"),
+                (("requirements", "ui", 0, "status"), "INVALID_REQUIREMENT_STATUS"),
+                (("requirements", "journeys", 0, "review_status"), "INVALID_ITEM_REVIEW_STATUS"),
+            ]:
+                for value in ([], {}):
+                    with self.subTest(path=path, value=value):
+                        receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                        target = receipt
+                        for key in path[:-1]:
+                            target = target[key]
+                        target[path[-1]] = value
+                        cli = self._stdin_report(receipt, root, 1)
+                        direct = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                        for report in (cli, direct):
+                            self.assertEqual(report["status"], "REJECTED")
+                            self.assertIn(code, _error_codes(report))
 
     # 8. CLI end-to-end subprocess checks.
     def test_cli_end_to_end_exit_codes_and_output(self) -> None:

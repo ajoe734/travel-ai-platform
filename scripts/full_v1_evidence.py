@@ -25,6 +25,7 @@ external_evidence: ["physical_keyboard", "zoom", "no_audio"]。同一收據可
 同時保存兩列的外證；缺項或模擬成功均保留 external_pending。
 歸屬索引、清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕該份輸入。
 三者均拒絕未加引號的 NaN、Infinity、-Infinity，包含巢狀欄位。
+所有 JSON 鍵與字串值均拒絕未配對的 Unicode 代理碼，合法代理對照常解析。
 
 報告 rows 依 V1 矩陣及 unified_conversation.acceptance 列出每項 status、issues，
 並保留 spec_source；核對一致的執行另附 evidence（不含日誌）。
@@ -38,6 +39,7 @@ evidence.raw_sha256 核對收據原始位元組，同行 manifest_row_sha256 核
 import argparse
 import hashlib
 import json
+import math
 import re
 import shlex
 from collections import Counter, defaultdict
@@ -264,8 +266,30 @@ def parse_evidence_json(raw):
     def reject_constant(_token):
         raise ValueError("invalid_json_constant")
 
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
-                      parse_constant=reject_constant)
+    try:
+        document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                              parse_constant=reject_constant)
+    except RecursionError:
+        raise ValueError("invalid_json_depth") from None
+    # 原始 UTF-8 合法仍可能含跳脫的孤立代理碼。解析後合法代理對已合為單一字元。
+    # 指數溢位的數字字面量（如 1e999）屬合法 JSON 數字語法，不會呼叫
+    # parse_constant，需在解析後統一檢查非有限浮點值，與顯式常數同一分類。
+    pending = [document]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("invalid_json_unicode") from None
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("invalid_json_constant")
+    return document
 
 
 def is_pytest_nodeid(case):
@@ -453,12 +477,12 @@ def check_row(row, spec, sha, prepared, cache, bindings, json_claims, directory)
             evidence = []
         required = DEVICE_EVIDENCE[row["id"]]
         allowed = {item for values in DEVICE_EVIDENCE.values() for item in values}
-        counts = Counter(item for item in evidence if item in required)
+        counts = Counter(item for item in evidence if isinstance(item, str) and item in required)
         issues.extend(f"missing_external_evidence_{item}" for item in required if not counts[item])
         issues.extend(f"duplicate_external_evidence_{item}" for item in required if counts[item] > 1)
         if not valid_list:
             issues.append("invalid_external_evidence")
-        elif any(item not in allowed for item in evidence):
+        elif any(not isinstance(item, str) or item not in allowed for item in evidence):
             issues.append("invalid_external_evidence")
         if issues:
             return "external_pending", issues, None
