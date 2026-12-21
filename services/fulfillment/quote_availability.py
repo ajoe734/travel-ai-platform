@@ -84,15 +84,20 @@ def read_offer(connector, tenant, source, now):
                                       "evidence_refs": list(result.evidence_refs)})
 
 
-def read_inventory(connector, tenant, product, now, expires_at):
+def read_inventory(connector, tenant, product, now, expires_at, *, before_read=None):
     """將無原生版號的 Connector 讀值以內容雜湊識別，保留查詢維度。"""
     source = product.inventory
     _check((connector.account.tenant_id, connector.account.account_id) ==
            (tenant, source.account_id), "inventory account mismatch")
     key, terms = source.external_ref, product.terms
+    if before_read is not None:
+        now = before_read()
     if product.kind == "experience":
         data = {}
         for resource in (key, *terms["shared"]):
+            # 場次及每項共用資源各自需要一次外部讀取。
+            if data and before_read is not None:
+                before_read()
             row = connector.query_availability(resource)
             _check(row["session_id"] == resource, "session mismatch")
             data[resource] = row
@@ -171,15 +176,25 @@ class QuoteCatalog:
     products: dict[tuple[str, str], Product] = field(default_factory=dict)
     readings: dict[tuple[str, str, str], Reading] = field(default_factory=dict)
 
-    def refresh(self, tenant, product_id, price_connector, inventory_connector, now, inventory_expiry):
+    def refresh(self, tenant, product_id, price_connector, inventory_connector, now, inventory_expiry,
+                *, before_read=None):
         """交易外更新指定方案。任一查詢失敗均不可回退到前一次讀值。"""
         key = tenant, product_id
         for purpose in ("PRICE", "INVENTORY"):
             self.readings.pop((*key, purpose), None)
         try:
             product = self.products[key]
+            if before_read is not None:
+                now = before_read()
             offer = read_offer(price_connector, tenant, product.price, now)
-            stock = read_inventory(inventory_connector, tenant, product, now, inventory_expiry)
+
+            def before_inventory():
+                current = before_read()
+                _check(parse_timestamp(current) < parse_timestamp(offer.expires_at), "expired price")
+                return current
+
+            stock = read_inventory(inventory_connector, tenant, product, now, inventory_expiry,
+                                   before_read=before_inventory if before_read is not None else None)
         except (KeyError, AttributeError, TypeError, TimeoutError, ConnectionError) as exc:
             raise Unavailable("designated source unavailable") from exc
         self.readings.update({(*key, "PRICE"): offer, (*key, "INVENTORY"): stock})
