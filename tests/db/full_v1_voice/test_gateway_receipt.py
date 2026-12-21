@@ -217,6 +217,21 @@ def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn,
         assert second["outcome"] == "DUPLICATE"
         assert first["receipt_outcome"] == second["receipt_outcome"] == "unknown"
         assert len(executor_calls) == 1
+        # Read the committed receipt back on the reconnect connection rather
+        # than carrying the first transaction's envelope forward.  Counting a
+        # row or task alone would not prove that a DUPLICATE refers to the
+        # original task/key/event rather than a different timeline event.
+        replayed_event_id, replayed_task, replayed_key = reconnect.execute(
+            "SELECT id::text,envelope->'task',envelope->>'business_key' "
+            "FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+            (ids["store"], thread),
+        ).fetchone()
+        assert (replayed_event_id, replayed_task, replayed_key) == (
+            first["event_id"], {"tenant_id": ids["store"], "id": task_id}, task["business_key"],
+        )
+        assert (second["event_id"], second["business_key"]) == (
+            replayed_event_id, replayed_key,
+        )
         assert reconnect.execute("SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
                                  (ids["store"], thread)).fetchone() == (1,)
         assert reconnect.execute(
