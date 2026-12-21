@@ -33,6 +33,18 @@ def bundle(directory, simulated=False):
                          observed="synthetic observation"))
         refs = {name: f"ref-{key}-{name}" for name in voice.REQUIRED_REFS.get(key, voice.UCV_REFS)}
         data = dict(**binding, refs=refs, log=f"{case} PASSED [100%]")
+        if key == "canary_recovery":
+            rows[-1]["deployment_inventory"] = dict(
+                candidate_sha=SHA, tenant_id="tenant-a", environment=binding["environment"],
+                assessment_id="window-1", channels=["phone", "line"])
+            data.update(retirement_decision="REQUEST_REVIEW", assessment_id="window-1", snapshots=[
+                dict(tenant_id="tenant-a", channel=channel, assessment_id="window-1",
+                     traffic_source="RUNTIME", runtime_ref=f"trace-{channel}",
+                     remaining_callers=0, calls=0, in_flight=0, pending=0, unknown=0,
+                     writes_stopped=True, migration_verified=True, replay_verified=True,
+                     rollback_verified=True)
+                for channel in ("line", "phone")
+            ])
         if key == "native_voice_media":
             refs["gateway_sha"] = "b" * 40
             data.update(phone_source="fixture" if simulated else "sip_pbx",
