@@ -289,3 +289,48 @@ result = worker.dispatch_task(tenant_id, task_id, holder="ops", now=now)
 - 四領域演練來源 PID 7423、查核 PID 7421，12 步皆通過，步驟耗時合計 1191.591 ms。備份 93.091 ms、還原 269.601 ms、首次查核 137.839 ms。追蹤表合計 A 店 46 筆、B 店 12 筆，還原逐表相同。查核後 A 店 59 筆，嘗試 4 → 8、觀察 4 → 8、證據 0 → 3、工作事件 4 → 6，B 店保持 12 筆。
 - 訂位與通知由 UNKNOWN 到 DONE，退款到 SUCCEEDED，發布到 LIVE。另各一筆待審退款及發布維持 PENDING。六筆原操作各寫一次，重啟及重播新增外部寫入 0 次。
 - 獨立正式服務演練的備份／還原耗時分別為售後 263.084／297.468 ms、通知 88.355／271.553 ms、發布 95.589／278.827 ms。售後合成收款方只見 submit、lookup；通知一次派送、一筆送達證據。各演練獨立計時，不能加總為服務停機時間。
+
+## FV1-RECOVERY-CANARY-DEV-3　舊入口退役前覆核
+
+接回原卡 `FV1-RECOVERY-CANARY` 的 UCV-12「回復與舊入口退役」。依原稿 `20d55580c830a55f6616b92825ba7850fe0ca8d8` 的 [UCV-12](../collaboration/unified-conversation-implementation-tasks.md#ucv-12逐步啟用觀測回復與舊入口退役)，接續 #285 `579e4fff8c506419e16a47ce3a7d43690dfbe14d` 的日誌欄位與 #302 `61c0ff952063e26030b0a564e5817e04431f4393` 的發布停寫。**本版仍有直接 caller，沒有現場零流量證據，不可退役。** 跨渠道單一 owner 演練、現場取證、切換和刪除決定均留原卡。
+
+### 固定版本重查
+
+以下為合入 #303 後的原碼盤點。從專案根目錄執行，換版時重查所有引用、注入點及測試替身，再對照部署清單、排程、外部 webhook 與在用客戶端。
+
+```bash
+rev=8d0fd91231a79ea11841ba444eb3e799fa535a1a
+git show 20d55580c830a55f6616b92825ba7850fe0ca8d8:docs/collaboration/unified-conversation-implementation-tasks.md | sed -n '162,166p'
+git grep -nE 'journeys|channels\.apply|inbound_event|run_worker_tick|dispatch_due_notifications|VoiceContinuationRequested' "$rev" -- clients services scripts
+git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inbound|TextChannelAdapter|prepare_text_ai_reply_event|record_text_human_reply_event|apply_text_delivery_receipt|queue_customer_reply|VoiceService|VoiceGatewayBoundary|booking_confirmation|receive_asynchronous_media|verify_consent' "$rev" -- '*.py'
+git show "$rev":services/voice/service.py | grep -n '    def '
+```
+
+| 入口 | 可重查的直接及間接 caller（行號屬於上述 rev） | 退役時須追蹤 |
+| --- | --- | --- |
+| 隔離旅程共用路徑 | `clients/full_v1/application.mjs:94–106,147–173` 的 read 選動作、command → request → POST `/v1/journeys/{work_id}/{action}` → `services/application/http.py:301–313` Application._dispatch → `journey.py:121–171` Journey.__call__ → `channels.py:26` apply。由同目錄 `__main__.py:136–144` create_dev_application 在有 store_label 時裝配 | 限合成工作。先核對租戶、工作、商家權限及原 Idempotency-Key。重複請求可能在 Journey 回傳舊快照，入口計數也要包含這些請求 |
+| text | `channels.py:29–51` 以 DIRECT、MOCK、offline.direct 建立 Message，直接呼叫 `services/conversations/inbound.py:86–147` receive_inbound_message → record_inbound_event → PersistentIdentityResolver.resolve → mark_inbox_processed | 未經下列 verified ingress。book 只共用 current_view，complain 走 Complaints.intake，GET trace 讀投影，均須與文字收件分計 |
+| 驗證文字與附件 | `services/conversations/ingress.py:97–201` receive_verified_text_inbound → verifier.verify_inbound → `text.py:361–497` ingest_text_inbound → `connectors/messaging/text.py:665` TextChannelAdapter.map_inbound，回到 ingress 在租戶交易內呼叫 receive_inbound_message | 上層呼叫見 `tests/full_v1/delivery/test_verified_ingress.py:208,223`。未見應用或排程裝配。單獨 ingest 可呼叫 resolver.resolve，不能把記憶體投影當耐久 ACK |
+| 文字回覆與回執 | 同目錄 `text.py:507,703,823` 的 prepare_text_ai_reply_event → outbound.prepare_reply、record_text_human_reply_event、apply_text_delivery_receipt → adapter.map_delivery_receipt。`durable.py:279–296` queue_customer_reply 亦呼叫 prepare_reply | 另查 `identity_resolution.py:102` IdentityResolver.receive 的記憶體去重。這些 API 在上述 HTTP／tick 未見接線，測試見 `tests/full_v1/conversations/test_text*py` |
+| call | `channels.py:58–63` → `services/voice/service.py:48,82` VoiceService.create_session → start_session，持久化至 `db/repository/voice_repository.py` | 此處為 SIP_TEST，使用原案件與 offline: 加原鍵。服務另支援 WEBRTC，不得推定有實際電話接通 |
+| end | `channels.py:65–69` 按租戶、案件、SIP_TEST 核對 session → VoiceService.disconnect_session → voice_repository.apply_session_command → `services/voice/continuation.py:25` continuation | 有案件操作時追加 VoiceContinuationRequested 至 outbox。斷線不表示操作已結束，保留回執及續接查核 |
+| 語音服務其他呼叫 | `services/voice/service.py:63–260` media_events、set_recording_status、record_turn、verify_consent（直接 caller 為 `booking.py:10–18` booking_confirmation）、interrupt_for_correction、issue_resume_challenge、resume_session、close_session。更正與恢復亦走 continuation | 同檔 265–395 的 request_transfer、apply_transfer_result（追蹤 retain_followup、接手及 VoiceTransferConnected）、receive_asynchronous_media（含 AUDIO_MESSAGE）、set_media_status、create_playback、query_progress → apply_progress、set_playback_status、create_payment_link_handoff。上述其餘方法未見旅程或 tick 呼叫，合成 caller 見 `tests/db/full_v1_voice/` 與 `tests/db/full_v1_acceptance/test_call_refund.py` |
+| 語音閘道 | `connectors/voice_gateway/boundary.py:498` VoiceGatewayBoundary 的 admit_session、connect_media、ingest_media_event、reconnect_session、disconnect_session、request_transfer、apply_transfer_result | 獨立 connector，未見此應用組裝到 VoiceService。同名方法不能合併計數，另查在途媒體、callback 和轉接結果 |
+| 易混淆的收件 HTTP | `services/application/http.py:403–407` POST `/v1/conversations/inbound` → 無 store_label 時 `__main__.py:92–106,144` inbound_event → `services/workbench/service.py:503` → `repository.py:869` → `services/execution/engine.py:765` process_inbound_event | 執行任務來源結果，未呼叫文字或語音收件。離線店未裝配此 handler，回 422。保留查核渠道 |
+| 背景工作 | `scripts/run_full_v1.py:213–243` runtime 的 tick 分支依序處理 packages.consume／follow_up、booking.dispatch、receipts.collect、refunds.consume、runtime.tick。`services/application/receipts.py:114–135` collect → `services/fulfillment/service.py:856–895` dispatch_due_notifications → send_notification → delivery.review → Delivery.send → MessagingMock.send／receipt／lookup | 出站 text_message，未呼叫文字收件或 VoiceService。`services/application/runtime.py:87–101` 另查到期通知並由 WorkbenchService.run_worker_tick → ExecutionWorker.tick_work 處理發布。此處未裝配 RecoveryWorker，不能推定已停寫 |
+
+### 每租戶、每渠道的取證與回復順序
+
+1. **建清冊及回填。** 由部署清冊逐項列出預期 tenant、渠道、環境、帳號、版本與窗口，給每次覆核唯一 assessment_id，記錄原始查詢、時間上下界、事件水位及負責人。先備份，按租戶以原 conversation、case、session、來源事件與業務鍵建立新舊對照，回填 thread、channel session、事件和投影。保留 schema version、關聯、owner revision／epoch、授權與撤回歷史。逐渠道比對筆數、摘要、順序及孤兒，重跑不得增列。缺身分關聯、跨租戶、衝突及未對帳列均隔離，禁止補猜。
+2. **停新寫入，保留查詢。** 在既有部署控制下逐一停止舊 caller 的新 mutation、派送與重試，核對所有副本、排程及舊版客戶端。已接通工作保留收尾及回執。對已裝配的 [RecoveryWorker](../../services/ops/recovery.py)，依 tenant、account、environment、publication.update、DISPATCH 替換 OperationPolicy.stopped_channels，保留 RECONCILE 的 publication.read。這只涵蓋該發布路徑，不能替文字、語音或普通 ExecutionWorker 證明停寫。無法證明任何一路已停即中止切換。
+3. **排空並查原鍵。** 對照 incident_report、積壓及來源清冊，清點 inbox、outbox、租約、通話、媒體、轉接、回呼、通知與延遲重試。逐筆用原 tenant、帳號、環境、operation 與 business operation key 到指定來源查證。PENDING 等來源審核，UNKNOWN 持續 lookup，均不得換鍵重送。按上節事故處理分領域核對結果、驗證及送達，來源不明或證據過期即保留阻擋。
+4. **重播及比對。** 在隔離副本按水位與原 sequence 重建投影，禁止對外派送。依 `db/repository/outbox_inbox_repository.py:93` 的 tenant_id、connector_account_id、environment、producer、source_event_id 去重，保留原 raw_hash。同內容 PROCESSED 跳過，RECEIVED 走原收件恢復，異內容或 QUARANTINED 保留衝突。核對 thread 事件、channel_sequence、唯一 owner、案件及送達證據，重播兩次比對摘要與外部新增寫入零筆。
+5. **回退或向前修復。** 若有雙回覆、漏事件、舊 owner 回寫或結果不明，維持停寫，保存增量及現場證據，先排空與查核。確認舊版能讀新資料且無未決操作後，才按原卡授權回切既有版本、從核定水位補播並核對單一 owner。若 schema 不相容或外部已成交，保留現有帳本，向前修復映射與投影並重驗，禁止以舊備份覆寫新交易。兩路都須重新檢查授權、窗口與回復演練，經原卡核准才分批恢復寫入。
+
+### 唯讀證據與驗收紀錄
+
+[assess_retirement](../../services/ops/retirement.py) 接收已核實的 RetirementEvidence，按外部預期清冊逐組指定 tenant_id、channel、assessment_id。不可只遍歷收到的資料。每組限一份快照，不拼接或挑選重複列。每個批次的證據包須保留 caller 清冊、回填差異、停寫確認、重播及回退紀錄。函式不連線、不驗證外部憑證真偽，也不修改政策或執行退役。
+
+- remaining_callers 計仍可走舊入口的呼叫端。calls 取完整窗口內所有舊入口請求，含失敗與重試。必須有 RUNTIME 來源及 runtime_ref 指向同批次的現場查詢，覆蓋各副本、路由及背景工作，確認收集器正常且無缺段。靜態搜尋零命中、抽樣未見、無資料或日誌中斷一律留缺證。#285 的 structured_operation_log 不提供渠道統計，須以受控關聯資料核對渠道，不寫訊息、音訊或原鍵到日誌。
+- in_flight、pending、unknown 分別取未排空事件、待審與未知操作。五項計數均須明確為整數零，writes_stopped、migration_verified、replay_verified、rollback_verified 均須有同批證據才填 True。缺值、非法值、正數或未確認均列 blockers。ready_for_review 只代表可送人工覆核。
+- 基線無此判定，無舊版行為缺陷重現。[合成測試](../../tests/full_v1/ops/test_retirement.py) 於 `ece7fc5b02d057d71ec23e7515ab9d705d05c8fb` 執行 `python -m pytest -q tests/full_v1/ops/test_retirement.py`，51 通過、退出 0，含零值、缺證、活動、靜態來源、跨租戶／渠道／批次、重複列及輸入不變。最終版本以本卡 handoff、PR head、Codex2 獨審及同 SHA CI 對照，重跑 `python -m pytest -q tests/full_v1/ops` 和 `python3 scripts/validate_repository.py`。本卡未操作資料庫、真實供應商或現役環境。
