@@ -1,7 +1,7 @@
 # FV1-IMPROVEMENT-COST：Thread／渠道成本溯源與四面向經營改善 §0.7 驗收紀錄
 
 - **基線 SHA**：`2b16298e811df8fd602446ef667fa43c5f9218e6`（`origin/dev`）
-- **修訂沿革**：初版候選 `8af8c3e3db4c2358bf0615fb1f4c6d48a9e49915`（Codex 唯讀獨審退修 3 項）→ 修復提交 `7607acd7851ab711158acfab616707a55224a675` / 文件 `6b27252bffc2dda17c0aa5f8efc0473fb9fd2181`（Codex 退修 2 項 + PR #399 hosted PG16 CI run `50815011555` 失敗 2 項）→ 本輪修復提交 `661944c6a9e325c624ea14b67078b1e8a488851d`
+- **修訂沿革**：初版候選 `8af8c3e3db4c2358bf0615fb1f4c6d48a9e49915`（Codex 退修 3 項）→ `7607acd7851ab711158acfab616707a55224a675` / `6b27252bffc2dda17c0aa5f8efc0473fb9fd2181`（Codex 退修 2 項 + hosted PG16 CI run `50815011555` 失敗 2 項）→ `661944c6a9e325c624ea14b67078b1e8a488851d` / `04c51c47592f66a1eb846ded6cb8813aeb2f7e3f`（Codex 退修 1 項 + hosted PG16 CI run `50816819967` 失敗 1 項）→ 本輪修復提交 `367ffe05b50be1cb1c92d52f6eaf24f8d1e2e624`
 - **對應規格**：UCV-05、UCV-12、ADR 0007–0009、F09、F11、`V1-AT-037..042`、`V1-AT-048`、`V1-AT-054`、`V1-AT-056`、`ENG-11`、`ENG-12`、`AOH-07`、`AOH-08`
 - **無新增外部元件**：本次未新增任何第三方套件、服務或 migration（符合 OSS-02 既有邊界）。
 - **接回原則**：沿用既有 `services/insights/`、`services/billing/`、`db/repository/{insight,billing}_repository.py` 單一分析與計費帳本，保留 #27 草稿及 `FV1-IMPROVEMENT-COST-DEV*` 全部既有契約與回歸歷史。
@@ -15,7 +15,7 @@
   - 新增時間截止（`<= as_of`）欄位：`has_thread_handoff`（`Thread.LeaseEvent` 人工接手狀態、無對應 outbox 之 raw `reply_lease`、`Conversation.TAKEOVER`）、`has_human_reply`（`conversation_event.event_type='HUMAN_RESPONSE'` 並補 `JOIN case_conversation` 避免跨案外溢）、`has_voice_transfer`（`voice_transfer`）。
 - `read_improvement_case_rows`：補回 `thread_ids` 與 `channels`（合併 `channel_session` 與 `voice_session`），並補 `JOIN case_conversation` 避免 `case_id IS NULL` 文字 session 配給同 Thread 全部案件。
 - 新增 `validate_proposal_evidence_refs_syntax`、`verify_proposal_evidence_refs`、`classify_proposal_evidence_refs`：
-  - 遞迴核對 `tenant_id`、`case_id` 與 UUID 格式（先核 scope mismatch 再核格式），並向 `thread_case`、`channel_session`+`case_conversation`、`operational_cost_record`、`settlement_entry`、`operating_insight` 查詢本租戶權威關聯。
+  - 遞迴核對 `tenant_id`、`case_id`／`case.id`（先核 scope mismatch 再核畸形 `case` 與 UUID 格式）及已辨識巢狀物件（`thread`／`session` 內 `thread_id`、`thread.id`、`session_id`、`operational_cost_record`、`settlement_entry`、`operating_insight` 內 `insight_id`／`result_hash`），並向 `thread_case`、`channel_session`+`case_conversation`、`operational_cost_record`、`settlement_entry`、`operating_insight` 查詢本租戶權威關聯；`session` 內主線聲明僅與 `channel_session` 權威歸屬比對，不額外污染 `threads` 集合，且保留合法彙總引用（同租戶 `operating_insight`／`operational_cost_record`／`settlement_entry` 與純透明 `{"ref": ...}`）。
   - 強制接回 `create_insight` 與 `create_proposal` 寫入前驗證。
 - `read_proposal_execution_state`：移除 `OR tc.thread_id = ANY(...)`、改為僅依 `tc.case_id` 並 `JOIN case_conversation` 列出案件權威 `source_channels`；另回傳 `verified_proposal_evidence_refs` 與 `unverified_proposal_evidence_refs`。
 
@@ -33,7 +33,14 @@
 
 ## 2. §0.7 驗收與退修核對表
 
-### 2.1 本輪修復（`6b27252bffc2dda17c0aa5f8efc0473fb9fd2181` → `661944c6a9e325c624ea14b67078b1e8a488851d`）
+### 2.0 本輪修復（`04c51c47592f66a1eb846ded6cb8813aeb2f7e3f` → `367ffe05b50be1cb1c92d52f6eaf24f8d1e2e624`）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`04c51c47`）→ 修正版結果（`367ffe05`） | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| Codex `04c51c47` Finding / `[improvement_work]`（F09、V1-AT-039/040）：`_extract_single_ref_entities` 僅遞迴 `tenant_id`，漏核巢狀 `case_id`/`case.id` 與 `session.thread_id`/`session.thread.id`（及 `thread`/`operating_insight`/`cost`/`settlement` 巢狀別名與 `result_hash`） | [insight_repository.py](../../../db/repository/insight_repository.py) `_iter_case_claims`／`_extract_single_ref_entities`；共用入口 `verify_proposal_evidence_refs`／`classify_proposal_evidence_refs`／`create_proposal`／`create_insight`／`launch_improvement_work`／`read_proposal_execution_state` → `build_effect_review` | 舊版 `04c51c47` 最小 probe（`t,A,B,S,X,Y = UUID(int=1..6)`，僅模擬 `channel_session` `(t,A,[S]) -> [(S,X)]`）：`nested_case_mismatch` `{case_id:A,session:{id:S,case_id:B}}` 得 `verify=PASSED \| classify=(1,0)`、`nested_thread_mismatch` `{case_id:A,session:{id:S,thread_id:Y}}` 得 `verify=PASSED \| classify=(1,0)`。修正版 `367ffe05` 遞迴核對 `case_id`/`case.id`（先 scope mismatch 再畸形），核對 `session` 巢狀 `thread_id`/`thread.id` 與頂層一致並對照 `channel_session` 權威主線（不污染 `parsed["threads"]`），同步收斂 `thread.thread_id`、`session.session_id`、`operational_cost_record.id`、`settlement_entry.id`、`operating_insight.insight_id`/`result_hash`；實測：`nested_case_mismatch: verify=ValueError: IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH \| classify=(0,1)`、`nested_thread_mismatch: verify=ValueError: IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH \| classify=(0,1)`、`same_case_positive: verify=PASSED \| classify=(1,0)`；合法彙總引用（同租戶 `operating_insight` 含 `sources`、`operational_cost_record`、`settlement_entry`、純透明 `{"ref":...}`）維持相容 | `tests/full_v1/improvement/test_thread_cost_provenance.py`（`7 passed in 0.33s`, exit 0）；`tests/full_v1/billing/ tests/full_v1/improvement/ tests/insight_service_test.py`（`515 passed, 2 warnings in 2.04s`, exit 0）；PG16 擴充見 [test_thread_cost_improvement_e2e.py](../../../tests/db/full_v1_improvement/test_thread_cost_improvement_e2e.py)（本機無 PG：`199 skipped`） | 本機 VM 無 PostgreSQL，PG16 實跑交 PR #399 新候選 hosted CI `db-repository-tests` |
+| Hosted PG16 CI（run `50816819967` / job `156828892843`，`1 failed, 1221 passed, 1 xfailed`）：`test_improvement_work_traces_back_to_source_channels_and_cross_tenant_fails_closed` L856–858 Store B 斷言 `== []` 與前段預建 `case_b` 衝突 | [test_thread_cost_improvement_e2e.py](../../../tests/db/full_v1_improvement/test_thread_cost_improvement_e2e.py) Store B 隔離斷言 | 舊版 `04c51c47` CI run `50816819967` 失敗：回傳 `[{'id': case_b, 'thread_ids': [thread_b], 'next_step': {'topic': 'foreign'}, ...}]`。修正版 `367ffe05` 改斷言 Store B 僅見 `[case_b]`／`[thread_b]` 且不含 Store A 之 `case_id`、`case_other`、`thread_id` | `tests/db/full_v1_billing/ tests/db/full_v1_improvement/`（本機無 PG：`199 skipped, 11 warnings in 1.51s`, exit 0）；待 PR #399 新候選 hosted CI 實跑 | 需 hosted PG16 CI 確認綠燈 |
+
+### 2.1 前輪修復（`6b27252bffc2dda17c0aa5f8efc0473fb9fd2181` → `661944c6a9e325c624ea14b67078b1e8a488851d`，保留歷史）
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`6b27252b`）→ 修正版結果（`661944c6`） | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
@@ -52,7 +59,17 @@
 
 ## 3. 本機驗證紀錄（VM 環境）
 
-### 3.0 本輪修復版 `661944c6a9e325c624ea14b67078b1e8a488851d` 檢查結果
+### 3.0 本輪修復版 `367ffe05b50be1cb1c92d52f6eaf24f8d1e2e624` 檢查結果
+- 執行環境：Python 3.12.3（`/tmp/aftercare2env/bin/python`）；依 VM 限制不啟動 Docker Compose、dev server、Playwright 或本地 PostgreSQL。
+- `python3 -m py_compile db/repository/insight_repository.py tests/full_v1/improvement/test_thread_cost_provenance.py tests/db/full_v1_improvement/test_thread_cost_improvement_e2e.py`：exit 0。
+- `PYTHONPATH=. /tmp/aftercare2env/bin/python -m pytest -p no:cacheprovider -q tests/full_v1/improvement/test_thread_cost_provenance.py`：exit 0，`7 passed in 0.33s`。
+- `PYTHONPATH=. /tmp/aftercare2env/bin/python -m pytest -p no:cacheprovider -q tests/full_v1/billing/ tests/full_v1/improvement/ tests/insight_service_test.py`：exit 0，`515 passed, 2 warnings in 2.04s`。
+- `PYTHONPATH=. /tmp/aftercare2env/bin/python -m pytest -p no:cacheprovider -q tests/db/full_v1_billing/ tests/db/full_v1_improvement/`：exit 0，`199 skipped, 11 warnings in 1.51s`（無 PG 連線環境變數）。
+- `git diff --check 2b16298 HEAD` 與 `python3 scripts/validate_repository.py`：exit 0（`Repository checks: passed`，12 original files verified，1218 local documentation links checked，5 JavaScript scripts checked）。
+- Codex 最小重現 probe（`/tmp/aftercare2env/bin/python`）：exit 0，`nested_case_mismatch: verify=ValueError: IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH | classify=(verified=0, unverified=1)`、`nested_thread_mismatch: verify=ValueError: IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH | classify=(verified=0, unverified=1)`、`same_case_positive: verify=PASSED | classify=(verified=1, unverified=0)`。
+- 未執行項：本輪未跑完整非 DB 全量回歸、本地 PG16（交 PR #399 hosted CI）、瀏覽器 E2E 與真實供應商／電信／RAGFlow／金流交易（交 `VOICE-E2E-TRAVEL-01`）。
+
+### 3.0.1 前輪修復版 `661944c6a9e325c624ea14b67078b1e8a488851d` 檢查結果（保留歷史）
 - 執行環境：Python 3.12.3（`/tmp/aftercare2env/bin/python`）；依 VM 限制不啟動 Docker Compose、dev server、Playwright 或本地 PostgreSQL。
 - `python3 -m py_compile db/repository/insight_repository.py services/insights/sources.py tests/full_v1/improvement/test_thread_cost_provenance.py tests/db/full_v1_improvement/test_thread_cost_improvement_e2e.py tests/db/full_v1_improvement/test_cost_evidence_work.py && git diff --check && python3 scripts/validate_repository.py`：exit 0（`Repository checks: passed`，12 original files verified，1211 local documentation links checked，5 JavaScript scripts checked）。
 - `PYTHONPATH=. /tmp/aftercare2env/bin/python -m pytest -p no:cacheprovider -q tests/full_v1/improvement/test_thread_cost_provenance.py`：exit 0，`6 passed in 0.21s`。
