@@ -291,3 +291,27 @@ def test_latest_booking_receipt_projection(change):
         return
     with pytest.raises(ValueError):
         _latest_booking_receipts(b, history)
+
+
+@pytest.mark.parametrize("change", ["proposal", "revision", "policy", "SUCCEEDED", "FAILED", "retry"])
+def test_booking_history_preserves_accepted_snapshot_and_terminal_result(change):
+    from services.conversations.context import _latest_booking_receipts
+
+    b = channel(True)["binding"]
+    b["thread_revision"] = 5
+    first = receipt_for(b, change if change in ("SUCCEEDED", "FAILED") else "UNKNOWN")
+    later = deepcopy(first)
+    later.result.update(receipt=ref(99), evidence_ref=ref(98), status="UNKNOWN")
+    if change == "proposal":
+        later.accepted["proposal"] = later.result["proposal"] = ref(97)
+    elif change == "revision":
+        later.accepted["proposal_revision"] = later.result["proposal_revision"] = 3
+    elif change == "policy":
+        later.operation["policy_version"] = "2"
+    history = [receipt_event(first, 4), receipt_event(later, 5)]
+    assert _latest_booking_receipts(b, history[1:]) == [later]
+    if change == "retry":
+        assert _latest_booking_receipts(b, history) == [later]
+    else:
+        with pytest.raises(ValueError, match="booking history"):
+            _latest_booking_receipts(b, history)

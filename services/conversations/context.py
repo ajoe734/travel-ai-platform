@@ -159,5 +159,13 @@ def _latest_booking_receipts(binding, history):
         rows.append(row)
     # 先核對所有可讀收據的提案與原鍵，避免最新版遮蔽衝突。序號取自主線，不依 UUID 排序。
     visible, _ = _accepted_receipts(rows, binding)
-    latest = {row.result["task"]["id"]: row for row in visible.values()}
+    latest = {}
+    for row in visible.values():
+        task = row.result["task"]["id"]
+        prior = latest.get(task)
+        # 補查沿用原受理快照。終態後不能再依新觀察把原筆送回查核流程。
+        if prior and (prior.accepted != row.accepted or prior.operation != row.operation
+                      or prior.result["status"] in ("SUCCEEDED", "FAILED")):
+            raise ValueError("conflicting booking history")
+        latest[task] = row
     return deepcopy(list(latest.values()))
