@@ -574,6 +574,80 @@ def test_conflicting_summary_without_formal_cost_evidence_is_rejected():
         )
 
 
+@pytest.mark.parametrize(
+    ("formal_status", "summary_status"),
+    (("ACTUAL", "ACTUAL"), ("ESTIMATED", "ESTIMATED")),
+)
+def test_unlinked_pms_summary_conflicts_even_when_a_formal_event_has_same_kind(
+        formal_status, summary_status):
+    """A formal ID cannot explain a different, PMS-only summary amount."""
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[_cost(
+                   cost_id="formal-3", order_id="order-1", status=formal_status,
+                   amount=3, kind="HUMAN")])):
+        source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", include_kinds=("order",),
+        )
+
+    def pms(amount):
+        summary = ({"costs": {"human": amount}, "estimated_costs": {}}
+                   if summary_status == "ACTUAL" else
+                   {"costs": {}, "estimated_costs": {"human": amount}})
+        row = replace(
+            source.rows[0], cost_records=(), **summary,
+        )
+        return replace(source, ref=f"pms-{amount}", rows=(row,))
+
+    for ref in ("aaa", "zzz"):
+        # Two independent summaries must be rejected in either source order;
+        # adding the formal source must not turn one into a stale snapshot.
+        sources = (replace(source, ref=ref), pms(11), pms(17))
+        with pytest.raises(ValueError, match=("conflicting order costs"
+                                              if summary_status == "ACTUAL"
+                                              else "conflicting estimated order costs")):
+            calculate_periods(
+                sources, tenant_id="tenant-a", store_id="store-a", case_id="case-order",
+                boundaries=(date(2026, 2, 1), date(2026, 2, 2)), minimum_sample=1,
+            )
+        with pytest.raises(ValueError):
+            calculate_periods(
+                (pms(11), replace(source, ref=ref)), tenant_id="tenant-a", store_id="store-a",
+                case_id="case-order", boundaries=(date(2026, 2, 1), date(2026, 2, 2)),
+                minimum_sample=1,
+            )
+
+
+@pytest.mark.parametrize(
+    ("formal_status", "summary_status"),
+    (("ACTUAL", "ESTIMATED"), ("ESTIMATED", "ACTUAL")),
+)
+def test_mixed_formal_and_pms_summary_statuses_remain_distinct_in_both_orders(
+        formal_status, summary_status):
+    """ACTUAL and ESTIMATED are different accounting claims, not conflicts."""
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[_cost(
+                   cost_id="formal-3", order_id="order-1", status=formal_status,
+                   amount=3, kind="HUMAN")])):
+        source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", include_kinds=("order",),
+        )
+    summary = ({"costs": {"human": 11}, "estimated_costs": {}}
+               if summary_status == "ACTUAL" else
+               {"costs": {}, "estimated_costs": {"human": 11}})
+    pms_row = replace(source.rows[0], cost_records=(), **summary)
+    for ref in ("aaa", "zzz"):
+        profit = _profit_for_period(calculate_periods(
+            (replace(source, ref=ref), replace(source, ref="pms", rows=(pms_row,))),
+            tenant_id="tenant-a", store_id="store-a", case_id="case-order",
+            boundaries=(date(2026, 2, 1), date(2026, 2, 2)), minimum_sample=1,
+        )[0])
+        assert profit["numerator"]["known_cost"] == (3 if formal_status == "ACTUAL" else 11)
+        assert profit["numerator"]["estimated_cost"] == (11 if summary_status == "ESTIMATED" else 3)
+        assert profit["coverage"]["partial"] is True
+
+
 def test_payment_basis_counts_order_cost_only_in_its_occurrence_period():
     """A later payment date must not replay an already measured formal cost."""
     with patch("services.insights.sources.repo.read_improvement_order_rows",

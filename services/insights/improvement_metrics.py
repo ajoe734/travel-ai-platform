@@ -256,6 +256,53 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
     }
     unique = {}
     local_ids = {}
+    # Keep every source's compatible-summary assertion while merging a
+    # verified Order.  ``unique[key]`` is an aggregate and therefore cannot
+    # tell whether a particular amount came from a formal event in *that*
+    # source or merely from a PMS summary.  Losing that distinction made an
+    # arbitrary formal event exempt a later, unrelated PMS amount depending
+    # on source order.
+    summary_declarations = defaultdict(lambda: defaultdict(list))
+
+    def formal_summary_explains(order: Order, status: str, name: str,
+                                amount: int | None) -> bool:
+        """Whether this source's own immutable events explain its summary.
+
+        A formal event from another source is deliberately insufficient: it
+        may validate an equal summary, but cannot turn a different, unlinked
+        summary into a stale snapshot.  Corrections follow the same explicit
+        ``supersedes_cost_id`` rule as the source builder.
+        """
+        if amount is None:
+            return False
+        superseded = {
+            cost.supersedes_cost_id for cost in order.cost_records
+            if cost.cost_status == "ACTUAL" and cost.supersedes_cost_id is not None
+        }
+        matching = [
+            cost for cost in order.cost_records
+            if cost.id not in superseded
+            and cost.cost_status == status
+            and cost.cost_kind.lower() == name
+            and (cost.currency, cost.currency_scale_ref) ==
+            (order.currency, order.currency_scale_ref)
+        ]
+        return bool(matching) and sum(cost.amount_minor_units for cost in matching) == amount
+
+    def declare_summaries(key, order: Order) -> None:
+        for status, summary in (("ACTUAL", order.costs),
+                                ("ESTIMATED", order.estimated_costs)):
+            for name, amount in summary.items():
+                declarations = summary_declarations[key][(status, name)]
+                explained = formal_summary_explains(order, status, name, amount)
+                for existing, existing_explained in declarations:
+                    if (amount is not None and existing not in (None, amount)
+                            and not (explained and existing_explained)):
+                        error = ("conflicting order costs" if status == "ACTUAL" else
+                                 "conflicting estimated order costs")
+                        raise ValueError(error)
+                declarations.append((amount, explained))
+
     reconciliation_order_ids = frozenset(reconciliation_order_ids)
     aggregate_context_order_ids = frozenset(aggregate_context_order_ids)
     for source in sources:
@@ -299,6 +346,9 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
                         if row.verified_order_id else ("local", *local)))
                 if local_ids.setdefault(local, key) != key:
                     raise ValueError("inconsistent order link")
+                # Preserve provenance before replacing this source row with
+                # the cross-source aggregate below.
+                declare_summaries(key, row)
             if key not in unique:
                 unique[key] = row
                 continue
@@ -317,37 +367,23 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
                     if existing is not None and existing != cost:
                         raise ValueError("conflicting order cost record")
                     cost_records[cost.id] = cost
-                # Compatible aggregate maps can lag a source snapshot.  Once
-                # the formal event identities have been validated, an ACTUAL
-                # or ESTIMATED map conflict of that same kind is only a stale
-                # summary, not a second cost.  Without such formal evidence,
-                # retain the hard conflict: summaries must not silently choose
-                # a value by source order.
-                formal_names_by_status = defaultdict(set)
-                for cost in cost_records.values():
-                    formal_names_by_status[cost.cost_status].add(cost.cost_kind.lower())
-
-                def merge_summary(left, right, formal_names, error):
+                # Conflicts have already been checked against the original
+                # source declarations above.  Keep the compatible summary
+                # value only for legacy/no-event inputs; formal events are
+                # recomputed by `_effective_order_costs`.
+                def merge_summary(left, right):
                     merged = left.copy()
                     for name, amount in right.items():
-                        existing = merged.get(name)
-                        if (amount is not None and existing not in (None, amount)
-                                and name not in formal_names):
-                            raise ValueError(error)
-                        if existing is None:
+                        if merged.get(name) is None:
                             merged[name] = amount
                     return merged
 
-                costs = merge_summary(previous.costs, row.costs,
-                                      formal_names_by_status["ACTUAL"],
-                                      "conflicting order costs")
+                costs = merge_summary(previous.costs, row.costs)
                 # A same-kind ACTUAL amount is not proof that an ESTIMATED
                 # usage is the same usage.  The billing boundary removes only
                 # a formally superseded INCOMPLETE record, so independent
                 # estimates must remain visible as an incompleteness gap.
-                estimates = merge_summary(previous.estimated_costs, row.estimated_costs,
-                                          formal_names_by_status["ESTIMATED"],
-                                          "conflicting estimated order costs")
+                estimates = merge_summary(previous.estimated_costs, row.estimated_costs)
                 # A distinct INCOMPLETE usage is not made whole by another
                 # usage of the same kind; only repository finalization removes it.
                 unique[key] = replace(
