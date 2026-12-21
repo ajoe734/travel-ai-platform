@@ -54,3 +54,15 @@ e3f05b7ca990c49acb59e423ba16b030b11a08f5 加入 tests/full_v1/voice/test_native_
 1564dba37bba53ff47f247a8f8ba3a919739fcc9 的 [PG16 job](https://github.com/ajoe734/travel-ai-platform/actions/runs/50795733591/job/156757044767) 執行 pytest tests/db -v，1150 passed、4 failed、1 xfailed、0 skipped，退出 1。兩種電話首次寫入及含資料升降版都在 INSERT 遭 voice_session_transport_check 拒絕。db.migrate.upgrade 以目標版號為上限，找不到 0016 也會回傳空清單。test_populated_voice_upgrade_and_refused_downgrade 現先核對實際套用版本，讓缺版與新限制不符能分別定位。
 
 正式 PG 回歸需先證明只有 WEBRTC 與 SIP_TEST 時可降回 0015、保留三表與版本、原生寫入重新遭舊限制拒絕。再升級後才測原生寫入、拒絕降版與重播。此正向降版能排除一律拒絕降版的實作。共用檔未到位前，兩種電話的後續斷言仍待驗。
+
+### 同意狀態提交結果未知（media_rights）
+
+在 cdfea3a27c241f8be574b85c404f4a8b1d8abc0d 加入 test_recording_commit_failure_disables_retention_but_keeps_call，執行 /tmp/fvenv/bin/python -m pytest tests/full_v1/voice/test_travel_gateway.py -q -k recording_commit_failure，2 failed，退出 1。測試用合成資料，模擬 store.control 離開時提交失聯，實際呼叫 TravelGateway 與 VoiceGatewayBoundary。GRANTED 後仍在錄音，DECLINED 且另允許逐字稿時仍能保存逐字稿。
+
+8400c803472bf5bad9aa78e3652b132952510b85 的 TravelGateway.recording 在 Gateway 已套用權限但交易離開時拋錯的情況，以 POLICY_DISABLED 關閉錄音及逐字稿保存，清除 manifest 參照，維持即時通話並傳回原錯誤。這是執行層停止保存，不能解讀為旅客主動撤回。提交是否成功仍須查核，不能據此推定 PG 已回滾或重新開啟錄音。同檔 pytest -q --disable-warnings 共 12 passed，退出 0。
+
+合併 dev 5f07dc518ec3510252db32407f8b8ded32498b96 後，7329075f9bbc09db69607ea31bb98d1123dcde52 在 Linux Python 3.12.3 執行 /tmp/fvenv/bin/python -m pytest tests/full_v1/voice tests/full_v1/conversations -q --disable-warnings，655 passed、0 failed、0 skipped。python3 scripts/validate_repository.py 和 git diff origin/dev...HEAD --check 均退出 0。未測真實提交失聯、電信媒體或部署。
+
+### 共用 migration 尚未納入（voice_binding）
+
+cdfea3a27c241f8be574b85c404f4a8b1d8abc0d 的 [PG16 job](https://github.com/ajoe734/travel-ai-platform/actions/runs/50798130756/job/156765094441) 執行 pytest tests/db -v，1188 passed、4 failed、1 xfailed、0 skipped，退出 1。兩種原生電話首次 INSERT 遭 0006 限制拒絕。另兩例在 migrate.upgrade 回傳空清單時停止。dev 5f07dc518ec3510252db32407f8b8ded32498b96 仍缺 0016，待 Supervisor 協調 migration 與工作流版數的單一寫入者。原生電話重播、禁止替換、舊資料降版和含電話拒絕降版仍待正式 PG 驗證。
