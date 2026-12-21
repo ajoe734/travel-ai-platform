@@ -1466,6 +1466,243 @@ class TimelineProjectionTest(unittest.TestCase):
                 now=NOW,
             )
 
+    def test_shared_content_ref_restriction_merging(self):
+        def _make_alias_thread(content_ref=None):
+            t = make_mixed_thread_11()
+            e49 = deepcopy(t["events"][0])
+            e49.update(
+                event_id=uid(49),
+                sequence=9,
+                aggregate_version=9,
+                channel_sequence=4,
+                source_event_id="line-2",
+            )
+            if content_ref is not None:
+                e49["content_ref"] = content_ref
+            t["events"].append(e49)
+            t["revision"] = 9
+            return t
+
+        def _summary_map(proj):
+            return {
+                e["event_id"]: (e["retention"], e["content_available"], e["content_ref"])
+                for e in proj["events"]
+            }
+
+        # 1 & 2: Restriction on earlier event (uid(41)) or later event (uid(49))
+        for target_id in (uid(41), uid(49)):
+            for label, flag, expected in (
+                ("expires_at_now", dict(expires_at=NOW), ("EXPIRED", False, None)),
+                ("redacted", dict(retention="REDACTED"), ("REDACTED", False, None)),
+                ("metadata_only", dict(retention="METADATA_ONLY"), ("METADATA_ONLY", False, None)),
+                ("contains_pii", dict(contains_pii=True), None),
+            ):
+                with self.subTest(target=target_id, case=label):
+                    t = _make_alias_thread()
+                    proj = project_workbench_timeline(
+                        t,
+                        viewer=customer_viewer(),
+                        environment="MOCK",
+                        now=NOW,
+                        content_retentions=[ContentRetention(tenant_id=TENANT, event_id=target_id, **flag)],
+                    )
+                    by_id = _summary_map(proj)
+                    self.assertEqual(by_id.get(uid(41)), expected)
+                    self.assertEqual(by_id.get(uid(49)), expected)
+                    if expected is None:
+                        self.assertTrue(proj["has_omitted_items"])
+                        self.assertEqual(proj["view_state"], "PARTIAL")
+
+        # 3: Combined / stricter-wins across both events in forward and reverse order
+        for label, r_pair, viewer, expected in (
+            (
+                "later_vs_now",
+                (
+                    ContentRetention(tenant_id=TENANT, event_id=uid(41), expires_at=LATER),
+                    ContentRetention(tenant_id=TENANT, event_id=uid(49), expires_at=NOW),
+                ),
+                customer_viewer(),
+                ("EXPIRED", False, None),
+            ),
+            (
+                "expired_vs_redacted",
+                (
+                    ContentRetention(tenant_id=TENANT, event_id=uid(41), retention="EXPIRED"),
+                    ContentRetention(tenant_id=TENANT, event_id=uid(49), retention="REDACTED"),
+                ),
+                customer_viewer(),
+                ("REDACTED", False, None),
+            ),
+            (
+                "pii_and_expired_customer",
+                (
+                    ContentRetention(tenant_id=TENANT, event_id=uid(41), contains_pii=True),
+                    ContentRetention(tenant_id=TENANT, event_id=uid(49), expires_at=NOW),
+                ),
+                customer_viewer(),
+                None,
+            ),
+            (
+                "pii_and_expired_operator",
+                (
+                    ContentRetention(tenant_id=TENANT, event_id=uid(41), contains_pii=True),
+                    ContentRetention(tenant_id=TENANT, event_id=uid(49), expires_at=NOW),
+                ),
+                full_operator(),
+                ("EXPIRED", False, None),
+            ),
+        ):
+            for order_name, ordered in (("fwd", r_pair), ("rev", (r_pair[1], r_pair[0]))):
+                with self.subTest(combined=label, order=order_name):
+                    proj = project_workbench_timeline(
+                        _make_alias_thread(),
+                        viewer=viewer,
+                        environment="MOCK",
+                        now=NOW,
+                        content_retentions=ordered,
+                    )
+                    by_id = _summary_map(proj)
+                    self.assertEqual(by_id.get(uid(41)), expected)
+                    self.assertEqual(by_id.get(uid(49)), expected)
+
+        # 4: Out-of-order replay determinism
+        for label, flag in (
+            ("expires_at_now", dict(expires_at=NOW)),
+            ("redacted", dict(retention="REDACTED")),
+            ("contains_pii", dict(contains_pii=True)),
+        ):
+            with self.subTest(replay=label):
+                base_thread = _make_alias_thread()
+                retentions = [
+                    ContentRetention(tenant_id=TENANT, event_id=uid(41), **flag),
+                    ContentRetention(tenant_id=TENANT, event_id=uid(43), expires_at=LATER),
+                ]
+                baseline = project_workbench_timeline(
+                    base_thread, viewer=customer_viewer(), environment="MOCK", now=NOW,
+                    content_retentions=retentions,
+                )
+                shuffled = deepcopy(base_thread)
+                shuffled["events"].reverse()
+                shuffled["events"].append(deepcopy(base_thread["events"][0]))
+                shuffled["sessions"].reverse()
+                shuffled["conversations"].reverse()
+                shuffled["cases"].reverse()
+                rebuilt = project_workbench_timeline(
+                    shuffled, viewer=customer_viewer(), environment="MOCK", now=NOW,
+                    content_retentions=list(reversed(retentions)),
+                )
+                self.assertEqual(rebuilt, baseline)
+
+        # 5: Authorized positive cases
+        for label, viewer, retentions in (
+            ("cust_unrestricted", customer_viewer(), []),
+            ("op_unrestricted", full_operator(), []),
+            ("cust_future_expiry", customer_viewer(), [ContentRetention(tenant_id=TENANT, event_id=uid(41), expires_at=LATER)]),
+            ("op_future_expiry", full_operator(), [ContentRetention(tenant_id=TENANT, event_id=uid(41), expires_at=LATER)]),
+            ("op_pii_authorized", full_operator(), [ContentRetention(tenant_id=TENANT, event_id=uid(41), contains_pii=True)]),
+        ):
+            with self.subTest(positive=label):
+                proj = project_workbench_timeline(
+                    _make_alias_thread(), viewer=viewer, environment="MOCK", now=NOW,
+                    content_retentions=retentions,
+                )
+                by_id = _summary_map(proj)
+                self.assertEqual(by_id[uid(41)], ("RETAINED", True, ref(61)))
+                self.assertEqual(by_id[uid(49)], ("RETAINED", True, ref(61)))
+
+        # 6: Different content_ref unaffected even with identical content_hash
+        for label, flag, expected_41 in (
+            ("expires_at_now", dict(expires_at=NOW), ("EXPIRED", False, None)),
+            ("redacted", dict(retention="REDACTED"), ("REDACTED", False, None)),
+            ("contains_pii", dict(contains_pii=True), None),
+        ):
+            with self.subTest(different_ref=label):
+                t = _make_alias_thread(content_ref=ref(69))
+                self.assertEqual(t["events"][0]["content_hash"], t["events"][-1]["content_hash"])
+                proj = project_workbench_timeline(
+                    t,
+                    viewer=customer_viewer(),
+                    environment="MOCK",
+                    now=NOW,
+                    content_retentions=[ContentRetention(tenant_id=TENANT, event_id=uid(41), **flag)],
+                )
+                by_id = _summary_map(proj)
+                self.assertEqual(by_id.get(uid(41)), expected_41)
+                self.assertEqual(by_id[uid(49)], ("RETAINED", True, ref(69)))
+                self.assertEqual(by_id[uid(43)], ("RETAINED", True, ref(63)))
+                self.assertEqual(by_id[uid(45)], ("RETAINED", True, ref(65)))
+
+        # 7A: traveler_visible alias sharing ref(64) with internal event uid(44)
+        t_internal = make_mixed_thread_11()
+        internal_alias = deepcopy(t_internal["events"][0])
+        internal_alias.update(
+            event_id=uid(49),
+            sequence=9,
+            aggregate_version=9,
+            channel_sequence=4,
+            source_event_id="line-2",
+            visibility="traveler_visible",
+            content_ref=ref(64),
+            content_hash="4" * 64,
+        )
+        t_internal["events"].append(internal_alias)
+        t_internal["revision"] = 9
+
+        cust_int = project_workbench_timeline(
+            t_internal, viewer=customer_viewer(), environment="MOCK", now=NOW,
+        )
+        cust_int_ids = [e["event_id"] for e in cust_int["events"]]
+        self.assertNotIn(uid(44), cust_int_ids)
+        self.assertNotIn(uid(49), cust_int_ids)
+        self.assertTrue(cust_int["has_omitted_items"])
+
+        op_int = project_workbench_timeline(
+            t_internal, viewer=full_operator(), environment="MOCK", now=NOW,
+        )
+        op_int_map = _summary_map(op_int)
+        self.assertEqual(op_int_map[uid(44)], ("RETAINED", True, ref(64)))
+        self.assertEqual(op_int_map[uid(49)], ("RETAINED", True, ref(64)))
+
+        # 7B: Hidden out-of-case event uid(44) expired -> visible case 2 alias uid(49) still EXPIRED/null
+        case_scoped = project_workbench_timeline(
+            t_internal,
+            viewer=full_operator(allowed_case_ids=frozenset({uid(2)})),
+            environment="MOCK",
+            now=NOW,
+            content_retentions=[ContentRetention(tenant_id=TENANT, event_id=uid(44), expires_at=NOW)],
+        )
+        case_map = _summary_map(case_scoped)
+        self.assertNotIn(uid(44), case_map)
+        self.assertEqual(case_map[uid(49)], ("EXPIRED", False, None))
+
+        # 7C: Alias sharing ref(65) with HUMAN_RESPONSE uid(45) + contains_pii on alias hides 45, 49, and DELIVERY 46/47
+        t_del = make_mixed_thread_11()
+        resp_alias = deepcopy(t_del["events"][0])
+        resp_alias.update(
+            event_id=uid(49),
+            sequence=9,
+            aggregate_version=9,
+            channel_sequence=4,
+            source_event_id="line-2",
+            visibility="traveler_visible",
+            content_ref=ref(65),
+            content_hash="5" * 64,
+        )
+        t_del["events"].append(resp_alias)
+        t_del["revision"] = 9
+
+        cust_del = project_workbench_timeline(
+            t_del,
+            viewer=customer_viewer(),
+            environment="MOCK",
+            now=NOW,
+            content_retentions=[ContentRetention(tenant_id=TENANT, event_id=uid(49), contains_pii=True)],
+        )
+        cust_del_ids = [e["event_id"] for e in cust_del["events"]]
+        for hidden_id in (uid(45), uid(46), uid(47), uid(49)):
+            self.assertNotIn(hidden_id, cust_del_ids)
+        self.assertTrue(cust_del["has_omitted_items"])
+
 
 if __name__ == "__main__":
     unittest.main()

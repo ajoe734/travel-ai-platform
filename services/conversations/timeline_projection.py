@@ -46,6 +46,12 @@ _AUDIO_STATUS_SEVERITY: dict[str, int] = {
     "UNKNOWN": 7,
     "PLAYABLE": 8,
 }
+_CONTENT_RETENTION_SEVERITY: dict[str, int] = {
+    "REDACTED": 0,
+    "EXPIRED": 1,
+    "METADATA_ONLY": 2,
+    "RETAINED": 3,
+}
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -565,15 +571,97 @@ def _project_identity(identity_link: Mapping[str, Any] | None, validated: dict[s
     )
 
 
+@dataclass(frozen=True, kw_only=True)
+class _ContentPolicy:
+    retention: RetentionState = "RETAINED"
+    contains_pii: bool = False
+    requires_internal: bool = False
+    requires_restricted: bool = False
+    requires_transcript: bool = False
+
+
+def _content_ref_key(event: Mapping[str, Any]) -> tuple[str, str] | None:
+    content_ref = event.get("content_ref")
+    if content_ref is None:
+        return None
+    return (content_ref["tenant_id"], content_ref["id"])
+
+
+def _effective_override_retention(
+    override: ContentRetention | None, now_dt: datetime,
+) -> RetentionState:
+    if override is None:
+        return "RETAINED"
+    if override.retention == "REDACTED":
+        return "REDACTED"
+    if override.retention == "EXPIRED" or (
+        override.expires_at is not None and _time(override.expires_at) <= now_dt
+    ):
+        return "EXPIRED"
+    if override.retention == "METADATA_ONLY":
+        return "METADATA_ONLY"
+    return "RETAINED"
+
+
+def _build_shared_content_policies(
+    events: Iterable[Mapping[str, Any]],
+    retention_by_event: Mapping[str, ContentRetention],
+    now_dt: datetime,
+) -> dict[tuple[str, str], _ContentPolicy]:
+    policies: dict[tuple[str, str], _ContentPolicy] = {}
+    for event in events:
+        key = _content_ref_key(event)
+        if key is None:
+            continue
+        override = retention_by_event.get(event["event_id"])
+        ev_retention = _effective_override_retention(override, now_dt)
+        ev_contains_pii = (
+            (override is not None and override.contains_pii)
+            or (event["visibility"] == "restricted" and event["event_type"] != "TRANSCRIPT")
+        )
+        ev_requires_internal = event["visibility"] == "internal"
+        ev_requires_restricted = event["visibility"] == "restricted"
+        ev_requires_transcript = event["event_type"] == "TRANSCRIPT"
+
+        prev = policies.get(key)
+        if prev is None:
+            policies[key] = _ContentPolicy(
+                retention=ev_retention,
+                contains_pii=ev_contains_pii,
+                requires_internal=ev_requires_internal,
+                requires_restricted=ev_requires_restricted,
+                requires_transcript=ev_requires_transcript,
+            )
+        else:
+            strictest_retention = (
+                ev_retention
+                if _CONTENT_RETENTION_SEVERITY[ev_retention] < _CONTENT_RETENTION_SEVERITY[prev.retention]
+                else prev.retention
+            )
+            policies[key] = _ContentPolicy(
+                retention=strictest_retention,
+                contains_pii=prev.contains_pii or ev_contains_pii,
+                requires_internal=prev.requires_internal or ev_requires_internal,
+                requires_restricted=prev.requires_restricted or ev_requires_restricted,
+                requires_transcript=prev.requires_transcript or ev_requires_transcript,
+            )
+    return policies
+
+
 def _event_visible(event: dict[str, Any], viewer: ViewerAccess,
-                   retention_override: ContentRetention | None) -> bool:
+                   retention_override: ContentRetention | None,
+                   shared_policy: _ContentPolicy | None = None) -> bool:
     if (
         viewer.allowed_case_ids is not None
         and event["case"] is not None
         and event["case"]["id"] not in viewer.allowed_case_ids
     ):
         return False
-    if retention_override is not None and retention_override.contains_pii and not viewer.can_view_pii:
+    contains_pii = (
+        (retention_override is not None and retention_override.contains_pii)
+        or (shared_policy is not None and shared_policy.contains_pii)
+    )
+    if contains_pii and not viewer.can_view_pii:
         return False
     visibility = event["visibility"]
     if visibility == "traveler_visible":
@@ -595,6 +683,15 @@ def _event_visible(event: dict[str, Any], viewer: ViewerAccess,
         return False
     if event["event_type"] == "TRANSCRIPT" and not viewer.can_view_transcript:
         return False
+    if shared_policy is not None:
+        if shared_policy.requires_internal and (
+            "internal" not in viewer.allowed_visibilities or not viewer.can_view_internal_notes
+        ):
+            return False
+        if shared_policy.requires_restricted and "restricted" not in viewer.allowed_visibilities:
+            return False
+        if shared_policy.requires_transcript and not viewer.can_view_transcript:
+            return False
     return True
 
 
@@ -609,28 +706,26 @@ def _evidence_link_visible(link: dict[str, Any], viewer: ViewerAccess) -> bool:
     return False
 
 
-def _resolve_content_retention(event: dict[str, Any], override: ContentRetention | None,
-                               now_dt: datetime) -> tuple[str, bool, dict[str, Any] | None]:
-    expired_by_clock = (
-        override is not None
-        and override.expires_at is not None
-        and _time(override.expires_at) <= now_dt
-    )
+def _resolve_content_retention(
+    event: dict[str, Any],
+    override: ContentRetention | None,
+    now_dt: datetime,
+    shared_policy: _ContentPolicy | None = None,
+) -> tuple[str, bool, dict[str, Any] | None]:
     # Schema 的 METADATA_ONLY 永遠不能被覆寫回 RETAINED。
     if event["retention"] == "METADATA_ONLY" or event["content_ref"] is None:
-        if override is not None and override.retention in ("EXPIRED", "REDACTED"):
-            return override.retention, False, None
-        if expired_by_clock:
-            return "EXPIRED", False, None
+        override_state = _effective_override_retention(override, now_dt)
+        if override_state in ("EXPIRED", "REDACTED"):
+            return override_state, False, None
         return "METADATA_ONLY", False, None
-    if override is not None:
-        if override.retention == "REDACTED":
-            return "REDACTED", False, None
-        if override.retention == "EXPIRED" or expired_by_clock:
-            return "EXPIRED", False, None
-        if override.retention == "METADATA_ONLY":
-            return "METADATA_ONLY", False, None
-    return "RETAINED", True, deepcopy(event["content_ref"])
+    effective_state = (
+        shared_policy.retention
+        if shared_policy is not None
+        else _effective_override_retention(override, now_dt)
+    )
+    if effective_state == "RETAINED":
+        return "RETAINED", True, deepcopy(event["content_ref"])
+    return effective_state, False, None
 
 
 def _build_delivery_summaries(visible_deliveries: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -768,6 +863,10 @@ def project_workbench_timeline(
         if retention_by_event.setdefault(entry.event_id, entry) != entry:
             raise ValueError("conflicting content_retention entry")
 
+    shared_content_policies = _build_shared_content_policies(
+        validated["events"], retention_by_event, now_dt,
+    )
+
     recording_by_key: dict[tuple[str, str | None], dict[str, Any]] = {}
     recordings_by_session: dict[str, list[dict[str, Any]]] = {}
     recordings_by_audio_id: dict[str, list[dict[str, Any]]] = {}
@@ -816,15 +915,19 @@ def project_workbench_timeline(
     for event in validated["events"]:
         if event["event_type"] == "DELIVERY":
             continue
-        if _event_visible(event, viewer, retention_by_event.get(event["event_id"])):
+        content_key = _content_ref_key(event)
+        shared_policy = shared_content_policies.get(content_key) if content_key is not None else None
+        if _event_visible(event, viewer, retention_by_event.get(event["event_id"]), shared_policy):
             visible_non_delivery_ids.add(event["event_id"])
 
     for event in validated["events"]:
         override = retention_by_event.get(event["event_id"])
+        content_key = _content_ref_key(event)
+        shared_policy = shared_content_policies.get(content_key) if content_key is not None else None
         if event["event_type"] == "DELIVERY":
             if (
                 event["causation_id"] in visible_non_delivery_ids
-                and _event_visible(event, viewer, override)
+                and _event_visible(event, viewer, override, shared_policy)
             ):
                 visible_events.append(event)
                 visible_deliveries.append(event)
@@ -851,9 +954,11 @@ def project_workbench_timeline(
         session = sessions_by_id[session_id]
         conversation = conversations_by_id[session["conversation"]["id"]]
         override = retention_by_event.get(event_id)
+        content_key = _content_ref_key(event)
+        shared_policy = shared_content_policies.get(content_key) if content_key is not None else None
 
         effective_retention, content_available, content_ref = _resolve_content_retention(
-            event, override, now_dt,
+            event, override, now_dt, shared_policy=shared_policy,
         )
 
         visible_links: list[dict[str, Any]] = []
