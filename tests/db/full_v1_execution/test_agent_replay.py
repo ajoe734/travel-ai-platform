@@ -123,6 +123,10 @@ def test_booking_receipt_restart_and_revocation(conn, stores, app_database_url):
 
     with db.connect(app_database_url) as fresh, full_v1.store_transaction(fresh, **store):
         assert read_booking_receipts(fresh, voice) == [row]
+        # 同一主線新增內部收據後，旅客可見訊息不變，舊版仍須拒絕。
+        with pytest.raises(ValueError, match="stale thread"):
+            read_agent_events(fresh, dict(voice, thread_revision=1))
+        assert [r.event for r in read_agent_events(fresh, voice)] == [message]
         with pytest.raises(ValueError, match="stale"):
             read_booking_receipts(fresh, dict(voice, thread_revision=2))
         full_v1.append_identity(fresh, dict(viewer["identity"], status="REVOKED", revision=2,

@@ -28,6 +28,7 @@ def model_turn(monkeypatch, output, *, revoked=False):
         status="completed", output_text=json.dumps({"output": output}))
     monkeypatch.setattr(tools.agent_context, "_authorize_read", lambda conn, binding: TENANT)
     conn = Mock()
+    conn.execute.return_value.fetchone.return_value = (context["binding"]["thread_revision"],)
     conn.execute.return_value.fetchall.return_value = [(row,) for row in rows]
     model = tools.ResponsesModel(client, "synthetic", lambda: nullcontext(conn),
                                  lambda c, tenant, key: content[key], lambda c: context)
@@ -221,8 +222,26 @@ def test_replay_rechecks_envelope_before_resolving_text(monkeypatch, change):
     monkeypatch.setattr(tools.threads, "scope", lambda c: (TENANT, "MOCK"))
     monkeypatch.setattr(tools.threads, "replay", Mock(return_value=[projected]))
     conn = Mock()
+    conn.execute.return_value.fetchone.return_value = (b["thread_revision"],)
     conn.execute.return_value.fetchall.return_value = [(dict(line, **change),)]
     read = Mock(return_value="不應讀取")
     with pytest.raises(PermissionError, match="event no longer visible"):
         tools.replay_messages(conn, context, read)
     read.assert_not_called()
+
+
+@pytest.mark.parametrize("advance", [False, True])
+def test_model_checks_thread_revision_even_when_visible_refs_are_unchanged(monkeypatch, advance):
+    """另一渠道在兩次交易間新增內部事件，原始可見訊息與 grant 均不變。"""
+    output = {"tool": "quote.lookup"}
+    model, context, create = model_turn(monkeypatch, output)
+    revision = context["binding"]["thread_revision"]
+    conn = model.transaction().enter_result
+    conn.execute.return_value.fetchone.side_effect = [(revision,), (revision + int(advance),)]
+    if advance:
+        with pytest.raises(ValueError, match="stale thread"):
+            model(context)
+        create.assert_not_called()
+    else:
+        assert model(context) == output
+        create.assert_called_once()

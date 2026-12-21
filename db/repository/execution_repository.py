@@ -610,12 +610,17 @@ def list_trusted_external_refs_for_work(
     return out
 
 
-def booking_receipt_history(conn, *, tenant_id, thread_id, case_id, work_id, revision):
-    """呼叫端已鎖定主線。保留缺少 outbox 的事件，避免退回舊狀態。"""
+def assert_thread_revision(conn, *, tenant_id, thread_id, revision):
+    """在持有主線鎖時核對完整版本，包含沒有文字投影的事件。"""
     if conn.execute("""SELECT coalesce(max(sequence),0) FROM conversation_event
                        WHERE tenant_id=%s AND thread_id=%s""",
                     (tenant_id, thread_id)).fetchone() != (revision,):
-        raise ValueError("stale receipt projection")
+        raise ValueError("stale thread revision")
+
+
+def booking_receipt_history(conn, *, tenant_id, thread_id, case_id, work_id, revision):
+    """呼叫端已鎖定主線。保留缺少 outbox 的事件，避免退回舊狀態。"""
+    assert_thread_revision(conn, tenant_id=tenant_id, thread_id=thread_id, revision=revision)
     return conn.execute(
         """SELECT e.envelope, o.payload
            FROM conversation_event e LEFT JOIN outbox_event o

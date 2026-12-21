@@ -140,6 +140,8 @@ def read_agent_events(conn, binding):
 
     tenant = _authorize_read(conn, binding)
     thread = binding["thread"]["id"]
+    execution_repository.assert_thread_revision(
+        conn, tenant_id=tenant, thread_id=thread, revision=binding["thread_revision"])
     rows = threads.replay(conn, thread_id=thread, case_id=binding["case"]["id"],
                           session_id=binding["session"]["id"], subject_id=binding["subject"]["id"],
                           channel_identity_id=binding["channel_identity"]["id"],
