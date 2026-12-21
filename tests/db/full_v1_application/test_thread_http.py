@@ -381,12 +381,12 @@ def test_audio_access_reloads_consent_and_case(conn, stores, app_database_url):
     thread = uid()
     with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
         saved = _persist_transcript(conn, x, thread)
-    sid, audio_ref = saved["sid"], ref(x, uid())
+    sid, audio_ref, consent = saved["sid"], ref(x, uid()), ref(x, uid())
     revoked = False
 
     def evidence(c, ctx, history):
         session = voice_repository.get_session(c, tenant_id=ctx.tenant_id, session_id=sid)
-        recording = _recording(ctx.tenant_id, session, sid, saved["event"]["event_id"], expires_at=END,
+        recording = _recording(ctx.tenant_id, session, sid, None, expires_at=END, recording_consent_ref=consent,
                                audio_ref=audio_ref, allowed_purposes=frozenset({"CASE_REVIEW"}), consent_revoked=revoked)
         return dict(recording_access=[recording])
 

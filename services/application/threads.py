@@ -1,16 +1,16 @@
 """共用對話入口。路由、授權與內容保存由部署端的可信目錄逐次解析。"""
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from collections.abc import Callable
 from uuid import UUID, uuid4
 
 from connectors.errors import CapabilityUnavailableError
 from services.fulfillment.quote_availability import Unavailable
-from .thread_channels import SignedTextRoute
 from db.repository import conversation_repository as repository, full_v1
 from services.conversations import agent, ownership, text
 from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
 from services.voice.errors import VoiceError
+from .thread_channels import SignedTextRoute
 from .http import Application, InvalidApplicationRequest, StaticSessionResolver, _HttpError
 
 
@@ -67,7 +67,7 @@ def dispatch(runtime, context, method, thread, action, body, key):
         raise _HttpError(409, "THREAD_CONFLICT", "對話狀態或證據不符，請重新讀取") from exc
     except PermissionError:
         raise
-    except OSError as exc:
+    except (ConnectionError, TimeoutError) as exc:
         raise _HttpError(503, "CHANNEL_UNAVAILABLE", "渠道暫時不可用，請先查核收據") from exc
 
 
@@ -140,7 +140,10 @@ class ThreadRuntime:
                 if action == "claim":
                     if self.claims is None:
                         unavailable()
-                    source, accepted, connected, reader = self.claims(conn, context, event)
+                    claim = self.claims(conn, context, event)
+                    if not claim:
+                        raise PermissionError
+                    source, accepted, connected, reader = claim
                     event = replace(event, source=source, accepted_evidence=accepted, connected_evidence=connected)
                 result = ownership.apply_thread_event(conn, event, read_evidence=reader)
                 return dict(state=result["state"], owner_epoch=result["owner_epoch"])
@@ -274,13 +277,14 @@ class ThreadRuntime:
             return self.transaction(context, thread, "turn")
 
         with transaction() as conn:
-            options = self.turns(conn, context, thread, session_id)
-            self.require_provider(conn, context, "turn", options)
-        options = dict(options)
+            route = self.turns(conn, context, thread, session_id)
+            self.require_provider(conn, context, "turn", route)
+        options = dict(route)
         reader = options.pop("read")
         delivery = options.pop("delivery", None)
 
         def read(conn):
+            self.require_provider(conn, context, "turn", route)
             view = reader(conn)
             b = view.binding
             if (b["tenant_id"] != context.tenant_id or b["environment"] != self.environment
@@ -303,9 +307,11 @@ class ThreadRuntime:
                 if not quote:
                     unavailable()
                 request = quote(binding)
+                if request is None:
+                    unavailable()
                 if self.environment == "PRODUCTION":
                     for connector in (request.price_connector, request.inventory_connector):
-                        if getattr(getattr(connector, "account", None), "environment", "").upper() != "PRODUCTION":
+                        if not _production_account(connector):
                             unavailable()
                 return request
 
@@ -385,6 +391,7 @@ class _Ingress:
         if (repository.scope(conn) != (account.tenant_id, account.environment)
                 or self.runtime.authorize(conn, self.context, self.thread, "inbound") is not True):
             raise PermissionError
+        self.runtime.require_provider(conn, self.context, "inbound", self.route)
         event = self.route.event(conn, normalized)
         message = normalized.message
         if (event["occurred_at"] != normalized.occurred_at or event["received_at"] != normalized.received_at
@@ -408,6 +415,11 @@ class _Ingress:
         self.route.acknowledge_provider(receipt)
 
 
+def _production_account(connector):
+    environment = getattr(getattr(connector, "account", None), "environment", None)
+    return isinstance(environment, str) and environment.upper() == "PRODUCTION"
+
+
 def create_application(*, sessions, repository, connector, threads):
     """正式組裝不載入 dev bootstrap、合成帳號或離線 provider。"""
     from services.workbench.service import WorkbenchService
@@ -415,6 +427,6 @@ def create_application(*, sessions, repository, connector, threads):
     if (isinstance(sessions, StaticSessionResolver) or not callable(getattr(sessions, "resolve", None))
             or threads.environment != "PRODUCTION" or not callable(threads.authorize)
             or not callable(threads.provider_allowed) or not isinstance(repository, PostgresWorkbenchRepository)
-            or not connector or getattr(getattr(connector, "account", None), "environment", "").upper() != "PRODUCTION"):
+            or not connector or not _production_account(connector)):
         raise ValueError("需要正式登入與對話授權")
     return Application(sessions=sessions, workbench=WorkbenchService(repository, connector), threads=threads)
