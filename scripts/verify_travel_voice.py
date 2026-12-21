@@ -79,6 +79,25 @@ def expiry(value):
     return instant, (fraction or "").rstrip("0")
 
 
+def quote_value(field, value):
+    """回傳可比較的欄位值，格式不合用 None 表示。"""
+    if field == "proposal_revision":
+        return value if type(value) is int and value > 0 else None
+    if not shared.present(value):
+        return None
+    if field == "expires_at":
+        return expiry(value)
+    if field == "total_amount_minor_units" and not re.fullmatch(r"0|[1-9][0-9]*", value):
+        return None
+    if field == "total_currency" and not re.fullmatch(r"[A-Z]{3}", value):
+        return None
+    if field == "total_currency_scale_ref" and len(value) > 100:
+        return None
+    if field == "source_hash" and not re.fullmatch(r"[0-9a-f]{64}", value):
+        return None
+    return value
+
+
 def check_quotes(events):
     issues = []
     snapshots = {}
@@ -99,32 +118,14 @@ def check_quotes(events):
                 issues.append("line_query.invalid_quote_event_id")
         if quote.keys() - allowed:
             issues.append(role + ".unexpected_field")
-        snapshot = snapshots[role] = {}
+        snapshot = {}
+        snapshots[role] = snapshot
         for field in QUOTE_FIELDS:
             if field not in quote:
                 issues.append(role + ".missing_" + field)
                 continue
-            value = quote[field]
-            if field == "proposal_revision":
-                valid = type(value) is int and value > 0
-            elif not shared.present(value):
-                valid = False
-            elif field == "expires_at":
-                value = expiry(value)
-                valid = value is not None
-            elif field == "total_amount_minor_units":
-                valid = re.fullmatch(r"0|[1-9][0-9]*", value)
-            elif field == "total_currency":
-                valid = re.fullmatch(r"[A-Z]{3}", value)
-            elif field == "total_currency_scale_ref":
-                valid = len(value) <= 100
-            elif field == "source_hash":
-                valid = re.fullmatch(r"[0-9a-f]{64}", value)
-            else:
-                valid = True
-            if valid:
-                snapshot[field] = value
-            else:
+            snapshot[field] = quote_value(field, quote[field])
+            if snapshot[field] is None:
                 issues.append(role + ".invalid_" + field)
     if not issues:
         for field in QUOTE_FIELDS:
@@ -140,7 +141,10 @@ def check_events(key, receipt, simulated):
             issues.append(f"missing_{field}")
     events = receipt.get("events")
     if not isinstance(events, list) or not events:
-        return issues + ["missing_events"]
+        issues.append("missing_events")
+        if key == "UCV-AT-002":
+            issues.extend(check_quotes({}))
+        return issues
     quote_events = {}
     channels = set()
     sessions = {}
