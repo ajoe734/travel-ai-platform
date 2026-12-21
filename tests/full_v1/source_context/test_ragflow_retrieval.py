@@ -8,8 +8,8 @@
 """
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -22,6 +22,7 @@ from connectors.ragflow import (
     ENGINE_PIN_STATUS,
     RAGFLOW_API_CONTRACT_VERSION,
     DatasetOverrideError,
+    IndexedDocumentVersion,
     LiveSourceBoundaryError,
     RagflowConfig,
     RagflowHttpRequest,
@@ -29,7 +30,9 @@ from connectors.ragflow import (
     RagflowRetrievalConnector,
     RagflowTimeoutError,
     RagflowTransportError,
+    RejectedChunk,
     RetrievalOptions,
+    RetrievalOutcome,
     ScopeAuthorizationError,
     ServerRetrievalScope,
     TrustedSourceMapping,
@@ -101,6 +104,35 @@ def _make_scope(
     )
 
 
+_DEFAULT_INDEXED_DOC = object()
+
+
+def _make_indexed_doc(
+    mapping: TrustedSourceMapping,
+    *,
+    tenant_id: str | None = None,
+    dataset_id: str | None = None,
+    document_id: str | None = None,
+    document_name: str = "checkin-policy.pdf",
+    source_uri: str | None = None,
+    source_hash: str | None = None,
+    source_revision: str | None = None,
+    revision: int | None = None,
+    indexed_at: str | None = None,
+) -> IndexedDocumentVersion:
+    return IndexedDocumentVersion(
+        tenant_id=tenant_id if tenant_id is not None else mapping.tenant_id,
+        dataset_id=dataset_id if dataset_id is not None else mapping.dataset_id,
+        document_id=document_id if document_id is not None else mapping.document,
+        document_name=document_name,
+        source_uri=source_uri if source_uri is not None else mapping.source_uri,
+        source_hash=source_hash if source_hash is not None else mapping.source_hash,
+        source_revision=source_revision if source_revision is not None else mapping.source_revision,
+        revision=revision if revision is not None else mapping.revision,
+        indexed_at=indexed_at if indexed_at is not None else _iso(T_START),
+    )
+
+
 def _make_mapping(
     *,
     tenant_id: str = TENANT_A,
@@ -108,6 +140,7 @@ def _make_mapping(
     dataset_id: str = "ds-tenant-a",
     source: dict[str, str] | None = None,
     document: str = "doc-a-1",
+    document_name: str = "checkin-policy.pdf",
     source_uri: str = "https://docs.example.invalid/a/checkin-policy.pdf",
     source_revision: str = "v1",
     source_hash: str = HASH_A_V1,
@@ -128,9 +161,7 @@ def _make_mapping(
     service_id: str | None = None,
     language: str | None = None,
     index_state: str = "INDEXED",
-    indexed_source_revision: str | None = None,
-    indexed_source_hash: str | None = None,
-    indexed_revision: int | None = None,
+    indexed_document: IndexedDocumentVersion | None | object = _DEFAULT_INDEXED_DOC,
     account_id: str | None = None,
     observed_at: str | None = None,
     source_context_purpose: str | None = "guest_terms",
@@ -139,6 +170,21 @@ def _make_mapping(
     default_source = SOURCE_A if tenant_id == TENANT_A else SOURCE_B
     default_approval = APPROVAL_A if tenant_id == TENANT_A else APPROVAL_B
     default_account = ACCOUNT_A if tenant_id == TENANT_A else ACCOUNT_B
+    resolved_indexed_doc: IndexedDocumentVersion | None
+    if indexed_document is _DEFAULT_INDEXED_DOC:
+        resolved_indexed_doc = IndexedDocumentVersion(
+            tenant_id=tenant_id,
+            dataset_id=dataset_id,
+            document_id=document,
+            document_name=document_name,
+            source_uri=source_uri,
+            source_hash=source_hash,
+            source_revision=source_revision,
+            revision=revision,
+            indexed_at=_iso(T_START),
+        )
+    else:
+        resolved_indexed_doc = indexed_document  # type: ignore[assignment]
     return TrustedSourceMapping(
         tenant_id=tenant_id,
         store=store or default_store,
@@ -165,9 +211,7 @@ def _make_mapping(
         service_id=service_id,
         language=language,
         index_state=index_state,
-        indexed_source_revision=indexed_source_revision,
-        indexed_source_hash=indexed_source_hash,
-        indexed_revision=indexed_revision,
+        indexed_document=resolved_indexed_doc,
         account_id=account_id or default_account,
         observed_at=observed_at or _iso(T_START),
         source_context_purpose=source_context_purpose,
@@ -179,7 +223,7 @@ def _make_chunk(
     *,
     chunk_id: str = "chunk-1",
     content: str = "入住時間為下午 15:00，退房時間為上午 11:00。",
-    document_keyword: str = "checkin-policy.pdf",
+    document_keyword: str | None = "checkin-policy.pdf",
     include_dataset_id: bool = True,
     include_kb_id: bool = False,
     dataset_id_override: str | None = None,
@@ -188,34 +232,24 @@ def _make_chunk(
     similarity: float | None = 0.91,
     term_similarity: float | None = 0.88,
     vector_similarity: float | None = 0.95,
-    available: bool | None = True,
+    available: bool | None = None,
     available_int: int | None = None,
-    metadata_overrides: dict | None = None,
+    extra_fields: dict | None = None,
 ) -> dict:
-    metadata: dict = {
-        "tenant_id": mapping.tenant_id,
-        "store_id": mapping.store["id"],
-        "channel": mapping.channel,
-        "purpose": mapping.purpose,
-        "visibility": mapping.visibility,
-        "source_uri": mapping.source_uri,
-        "source_hash": mapping.source_hash,
-        "source_revision": mapping.source_revision,
-        "revision": mapping.revision,
-    }
-    if mapping.service_id is not None:
-        metadata["service_id"] = mapping.service_id
-    if mapping.language is not None:
-        metadata["language"] = mapping.language
-    if metadata_overrides:
-        metadata.update(metadata_overrides)
+    """建立符合 ``infiniflow/ragflow`` ``v0.23.0`` 正式 wire 格式的 chunk（不含 synthetic metadata）。"""
     chunk: dict = {
         "id": chunk_id,
         "content": content,
+        "content_ltks": content,
         "document_id": document_id_override or mapping.document,
-        "document_keyword": document_keyword,
-        "metadata": metadata,
+        "important_keywords": [],
+        "image_id": "",
+        "positions": [],
+        "doc_type_kwd": "",
+        "mom_id": "",
     }
+    if document_keyword is not None:
+        chunk["document_keyword"] = document_keyword
     if include_dataset_id:
         chunk["dataset_id"] = dataset_id_override or mapping.dataset_id
     if include_kb_id:
@@ -230,10 +264,16 @@ def _make_chunk(
         chunk["available"] = available
     if available_int is not None:
         chunk["available_int"] = available_int
+    if extra_fields:
+        chunk.update(extra_fields)
     return chunk
 
 
-def _ok_response(chunks: list[dict], *, doc_aggs: list[dict] | None = None) -> RagflowHttpResponse:
+def _ok_response(
+    chunks: list[dict],
+    *,
+    doc_aggs: list[dict] | dict | None = None,
+) -> RagflowHttpResponse:
     return RagflowHttpResponse(
         status_code=200,
         body=json.dumps(
@@ -324,6 +364,312 @@ def _build_connector(
 
 
 class TestRagflowRetrievalConnector(unittest.TestCase):
+    def _assert_no_unauthorized_leak(
+        self,
+        outcome: RetrievalOutcome,
+        forbidden_tokens: Sequence[str],
+    ) -> None:
+        serialized = json.dumps(asdict(outcome), ensure_ascii=False)
+        outcome_repr = repr(outcome)
+        for token in forbidden_tokens:
+            self.assertNotIn(token, serialized, f"unauthorized token leaked in serialized outcome: {token}")
+            self.assertNotIn(token, outcome_repr, f"unauthorized token leaked in repr(outcome): {token}")
+
+    def test_v023_wire_format_and_verifiable_indexed_document_link(self) -> None:
+        mapping = _make_mapping()
+        chunk = _make_chunk(mapping)
+        self.assertNotIn("metadata", chunk)
+
+        # Positive path: authentic v0.23.0 chunk without metadata + matching IndexedDocumentVersion.
+        out_ok = _build_connector(
+            FakeMappingStore([[mapping], [mapping]]),
+            FakeTransport(_ok_response([chunk])),
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(out_ok.status, "FOUND")
+        self.assertEqual(out_ok.reason_code, "OK")
+        self.assertEqual(len(out_ok.verified_citations), 1)
+        self.assertEqual(out_ok.verified_citations[0].source_revision, "v1")
+        self.assertEqual(out_ok.verified_citations[0].source_hash, HASH_A_V1)
+        check_knowledge(
+            out_ok.knowledge_result,
+            mapping=[mapping.to_dataset_mapping()],
+            tenant_id=TENANT_A,
+            store=STORE_A,
+            channel="LINE",
+            purpose="POLICY",
+            visibility="traveler_visible",
+            now=_iso(T_NOW),
+        )
+
+        # Empty doc_aggs dict emitted by v0.23.0 doc.py L1529 is accepted cleanly.
+        out_empty_aggs = _build_connector(
+            FakeMappingStore([[mapping], [mapping]]),
+            FakeTransport(_ok_response([], doc_aggs={})),
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(out_empty_aggs.status, "NO_ANSWER")
+        self.assertEqual(out_empty_aggs.reason_code, "NO_MATCHES")
+
+        # Missing proof is NEVER auto-filled from current mapping.
+        no_proof = _make_mapping(indexed_document=None)
+        self.assertIsNone(no_proof.indexed_document)
+        t_no_proof = FakeTransport(_ok_response([chunk]))
+        out_pre_missing = _build_connector(
+            FakeMappingStore([[no_proof], [no_proof]]),
+            t_no_proof,
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(out_pre_missing.status, "UNKNOWN")
+        self.assertEqual(out_pre_missing.reason_code, "MISSING_INDEX_PROVENANCE")
+        self.assertEqual(out_pre_missing.verified_citations, ())
+        self.assertEqual(t_no_proof.call_count, 0)
+
+        # Mid-flight loss of proof rejects even if wire chunk tries to spoof synthetic metadata.
+        spoof_meta_chunk = _make_chunk(
+            mapping,
+            extra_fields={
+                "metadata": {
+                    "tenant_id": mapping.tenant_id,
+                    "store_id": mapping.store["id"],
+                    "channel": mapping.channel,
+                    "purpose": mapping.purpose,
+                    "visibility": mapping.visibility,
+                    "source_uri": mapping.source_uri,
+                    "source_hash": mapping.source_hash,
+                    "source_revision": mapping.source_revision,
+                    "revision": mapping.revision,
+                }
+            },
+        )
+        out_mid_missing = _build_connector(
+            FakeMappingStore([[mapping], [no_proof]]),
+            FakeTransport(_ok_response([spoof_meta_chunk])),
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(out_mid_missing.status, "UNKNOWN")
+        self.assertEqual(out_mid_missing.reason_code, "MISSING_INDEX_PROVENANCE")
+        self.assertEqual(out_mid_missing.verified_citations, ())
+        self.assertIn("MISSING_INDEX_PROVENANCE", out_mid_missing.rejected_chunks[0].reasons)
+
+        # Wrong indexed version/hash/revision/uri -> rejected as UNKNOWN/INDEX_LAG even with spoofed wire metadata.
+        stale_cases = [
+            ("source_revision", _make_indexed_doc(mapping, source_revision="v0"), "SOURCE_REVISION_MISMATCH"),
+            ("source_hash", _make_indexed_doc(mapping, source_hash=HASH_A_V2), "SOURCE_HASH_MISMATCH"),
+            ("revision", _make_indexed_doc(mapping, revision=2), "REVISION_MISMATCH"),
+            (
+                "source_uri",
+                _make_indexed_doc(mapping, source_uri="https://docs.example.invalid/a/old.pdf"),
+                "SOURCE_URI_MISMATCH",
+            ),
+        ]
+        for label, bad_indexed_doc, expected_reason in stale_cases:
+            with self.subTest(stale_indexed=label):
+                stale_map = replace(mapping, indexed_document=bad_indexed_doc)
+                out_stale = _build_connector(
+                    FakeMappingStore([[mapping], [stale_map]]),
+                    FakeTransport(_ok_response([spoof_meta_chunk])),
+                ).retrieve(_make_scope(), "入住政策")
+                self.assertEqual(out_stale.status, "UNKNOWN")
+                self.assertEqual(out_stale.reason_code, "INDEX_LAG")
+                self.assertTrue(out_stale.retryable)
+                self.assertEqual(out_stale.verified_citations, ())
+                self.assertIn(expected_reason, out_stale.rejected_chunks[0].reasons)
+
+        # Mismatched dataset_id/document_id in indexed_document or document_keyword on wire chunk -> rejected.
+        bad_link_cases = [
+            (
+                "indexed_dataset_mismatch",
+                replace(mapping, indexed_document=_make_indexed_doc(mapping, dataset_id="ds-other")),
+                chunk,
+                "INDEX_DATASET_MISMATCH",
+            ),
+            (
+                "indexed_document_mismatch",
+                replace(mapping, indexed_document=_make_indexed_doc(mapping, document_id="doc-other")),
+                chunk,
+                "INDEX_DOCUMENT_MISMATCH",
+            ),
+            (
+                "wire_document_name_mismatch",
+                mapping,
+                _make_chunk(mapping, document_keyword="tampered.pdf"),
+                "DOCUMENT_NAME_MISMATCH",
+            ),
+            (
+                "wire_document_name_missing",
+                mapping,
+                _make_chunk(mapping, document_keyword=None),
+                "MISSING_DOCUMENT_NAME",
+            ),
+        ]
+        for label, post_map, wire_chunk, expected_reason in bad_link_cases:
+            with self.subTest(link_mismatch=label):
+                out_bad = _build_connector(
+                    FakeMappingStore([[mapping], [post_map]]),
+                    FakeTransport(_ok_response([wire_chunk])),
+                ).retrieve(_make_scope(), "入住政策")
+                self.assertEqual(out_bad.verified_citations, ())
+                self.assertIn(expected_reason, out_bad.rejected_chunks[0].reasons)
+
+        # In-flight jump where BOTH mapping and indexed_document move v1 -> v2 on same key -> rejected.
+        v2_full = _make_mapping(
+            source_revision="v2",
+            source_hash=HASH_A_V2,
+            revision=2,
+        )
+        out_jump = _build_connector(
+            FakeMappingStore([[mapping], [v2_full]]),
+            FakeTransport(_ok_response([chunk])),
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(out_jump.status, "UNKNOWN")
+        self.assertEqual(out_jump.reason_code, "INDEX_LAG")
+        self.assertTrue(out_jump.retryable)
+        self.assertEqual(out_jump.verified_citations, ())
+        self.assertIn("INDEX_PROVENANCE_DRIFT", out_jump.rejected_chunks[0].reasons)
+
+    def test_request_document_pair_boundary_rejects_midflight_addition(self) -> None:
+        doc_a = _make_mapping(
+            dataset_id="ds-tenant-a",
+            document="doc-a-1",
+            document_name="a-allowed.pdf",
+        )
+        doc_b = _make_mapping(
+            dataset_id="ds-tenant-a",
+            document="doc-a-2",
+            document_name="b-added-midflight.pdf",
+            source=SOURCE_A_2,
+            source_uri="https://docs.example.invalid/a/b-added-midflight.pdf",
+            source_hash=HASH_A_2,
+        )
+        chunk_a = _make_chunk(doc_a, chunk_id="chunk-a-ok", document_keyword="a-allowed.pdf", content="ALLOWED-A")
+        chunk_b = _make_chunk(
+            doc_b,
+            chunk_id="chunk-b-new",
+            document_keyword="b-added-midflight.pdf",
+            content="NEW-DOC-B-CONTENT",
+        )
+
+        # Pre-read has only a, post-read adds b; returning b must be rejected.
+        out_b = _build_connector(
+            FakeMappingStore([[doc_a], [doc_a, doc_b]]),
+            FakeTransport(_ok_response([chunk_b])),
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(out_b.request_document_ids, ("doc-a-1",))
+        self.assertEqual(out_b.status, "NO_ANSWER")
+        self.assertEqual(out_b.reason_code, "ALL_CITATIONS_REJECTED")
+        self.assertEqual(out_b.verified_citations, ())
+        self.assertEqual(out_b.rejected_chunks, (RejectedChunk(chunk_index=0, reasons=("UNBOUND_DOCUMENT",)),))
+        self._assert_no_unauthorized_leak(
+            out_b,
+            ("doc-a-2", "b-added-midflight.pdf", "chunk-b-new", "NEW-DOC-B-CONTENT", HASH_A_2),
+        )
+
+        # Pre-read has only a, post-read adds b; returning still-valid a must succeed.
+        out_a = _build_connector(
+            FakeMappingStore([[doc_a], [doc_a, doc_b]]),
+            FakeTransport(_ok_response([chunk_a])),
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(out_a.request_document_ids, ("doc-a-1",))
+        self.assertEqual(out_a.status, "FOUND")
+        self.assertEqual(len(out_a.verified_citations), 1)
+        self.assertEqual(out_a.verified_citations[0].document_id, "doc-a-1")
+
+        # Mixed [chunk_a, chunk_b]: keep a, reject b with zero leakage of b.
+        out_mixed = _build_connector(
+            FakeMappingStore([[doc_a], [doc_a, doc_b]]),
+            FakeTransport(_ok_response([chunk_a, chunk_b])),
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(out_mixed.status, "FOUND")
+        self.assertEqual([c.document_id for c in out_mixed.verified_citations], ["doc-a-1"])
+        self.assertEqual(
+            out_mixed.rejected_chunks,
+            (RejectedChunk(chunk_index=1, reasons=("UNBOUND_DOCUMENT",)),),
+        )
+        self._assert_no_unauthorized_leak(
+            out_mixed,
+            ("doc-a-2", "b-added-midflight.pdf", "chunk-b-new", "NEW-DOC-B-CONTENT", HASH_A_2),
+        )
+
+        # Cross-pair boundary: (ds-1, doc-1) and (ds-2, doc-2) requested; post-read adds (ds-1, doc-2).
+        pair_1 = _make_mapping(dataset_id="ds-a-1", document="doc-p-1", document_name="p1.pdf")
+        pair_2 = _make_mapping(dataset_id="ds-a-2", document="doc-p-2", document_name="p2.pdf", source=SOURCE_A_2)
+        pair_cross = _make_mapping(
+            dataset_id="ds-a-1",
+            document="doc-p-2",
+            document_name="cross-pair.pdf",
+            source=SOURCE_A_2,
+            source_hash=HASH_A_2,
+        )
+        cross_chunk = _make_chunk(
+            pair_cross,
+            chunk_id="chunk-cross-pair",
+            document_keyword="cross-pair.pdf",
+            content="CROSS-PAIR-SECRET",
+        )
+        out_cross = _build_connector(
+            FakeMappingStore([[pair_1, pair_2], [pair_1, pair_2, pair_cross]]),
+            FakeTransport(_ok_response([cross_chunk])),
+        ).retrieve(_make_scope(), "入住政策")
+        self.assertEqual(out_cross.status, "NO_ANSWER")
+        self.assertEqual(out_cross.verified_citations, ())
+        self.assertIn("UNBOUND_DOCUMENT", out_cross.rejected_chunks[0].reasons)
+        self._assert_no_unauthorized_leak(
+            out_cross,
+            ("cross-pair.pdf", "chunk-cross-pair", "CROSS-PAIR-SECRET", HASH_A_2),
+        )
+
+    def test_cross_tenant_and_unauthorized_rejection_redacts_full_outcome(self) -> None:
+        map_a = _make_mapping(
+            tenant_id=TENANT_A,
+            store=STORE_A,
+            dataset_id="ds-tenant-a",
+            source=SOURCE_A,
+            document="doc-a-1",
+            document_name="a-policy.pdf",
+        )
+        map_b = _make_mapping(
+            tenant_id=TENANT_B,
+            store=STORE_B,
+            dataset_id="ds-tenant-b",
+            source=SOURCE_B,
+            document="doc-b-secret",
+            document_name="B-only.pdf",
+            source_uri="https://docs.example.invalid/b/B-only.pdf",
+            source_hash=HASH_B_V1,
+        )
+        chunk_a = _make_chunk(map_a, chunk_id="chunk-a-1", document_keyword="a-policy.pdf", content="租戶 A 入住 15:00")
+        chunk_b = _make_chunk(
+            map_b,
+            chunk_id="chunk-b-secret",
+            document_keyword="B-only.pdf",
+            content="租戶 B 機密條款",
+        )
+        forbidden = (
+            "B-only.pdf",
+            "doc-b-secret",
+            "ds-tenant-b",
+            "chunk-b-secret",
+            "租戶 B 機密條款",
+            TENANT_B,
+            map_b.source_uri,
+            HASH_B_V1,
+        )
+
+        for label, chunks in (("only_b", [chunk_b]), ("mixed_a_and_b", [chunk_a, chunk_b])):
+            with self.subTest(label=label):
+                out = _build_connector(
+                    FakeMappingStore([[map_a, map_b], [map_a, map_b]]),
+                    FakeTransport(_ok_response(chunks)),
+                ).retrieve(_make_scope(TENANT_A), "入住政策")
+                self.assertEqual(out.status, "UNKNOWN")
+                self.assertEqual(out.reason_code, "CROSS_TENANT_BREACH")
+                self.assertTrue(out.isolation_breach)
+                self.assertEqual(out.verified_citations, ())
+                self.assertEqual(out.knowledge_result["citations"], [])
+                for rejected in out.rejected_chunks:
+                    self.assertEqual(
+                        set(asdict(rejected).keys()),
+                        {"chunk_index", "reasons", "isolation_breach"},
+                    )
+                self._assert_no_unauthorized_leak(out, forbidden)
+
     def test_capability_gates_reject_before_transport(self) -> None:
         mapping = _make_mapping()
         cases = [
@@ -551,25 +897,37 @@ class TestRagflowRetrievalConnector(unittest.TestCase):
                 self.assertEqual(out.reason_code, "CROSS_TENANT_BREACH")
                 self.assertEqual(out.verified_citations, ())
                 self.assertEqual(out.knowledge_result["citations"], [])
-                self.assertNotIn("機密入住條款", repr(out.rejected_chunks))
+                self._assert_no_unauthorized_leak(
+                    out,
+                    ("機密入住條款", "ds-tenant-b", "doc-b-1", TENANT_B, map_b.source_uri, HASH_B_V1),
+                )
 
-        # Spoofed dataset_id with Tenant B document_id / tenant_id / source_uri / source_hash.
+        # Spoofed dataset_id / document_id / kb_id mismatch / missing dataset_id.
         spoofed_cases = [
-            ("doc_b", _make_chunk(map_a, document_id_override="doc-b-1", content="SECRET-B")),
-            ("meta_tenant_b", _make_chunk(map_a, metadata_overrides={"tenant_id": TENANT_B}, content="SECRET-B")),
-            ("uri_b", _make_chunk(map_a, metadata_overrides={"source_uri": map_b.source_uri}, content="SECRET-B")),
-            ("hash_b", _make_chunk(map_a, metadata_overrides={"source_hash": HASH_B_V1}, content="SECRET-B")),
-            ("kb_mismatch", _make_chunk(map_a, include_dataset_id=True, include_kb_id=True, kb_id_override="ds-tenant-b")),
-            ("missing_ds", _make_chunk(map_a, include_dataset_id=False, include_kb_id=False)),
+            (
+                "doc_b",
+                _make_chunk(map_a, chunk_id="c-spoof-doc", document_id_override="doc-b-1", document_keyword="B-only.pdf", content="SECRET-B"),
+                ("doc-b-1", "B-only.pdf", "c-spoof-doc", "SECRET-B"),
+            ),
+            (
+                "kb_mismatch",
+                _make_chunk(map_a, chunk_id="c-spoof-kb", include_dataset_id=True, include_kb_id=True, kb_id_override="ds-tenant-b", content="SECRET-B"),
+                ("ds-tenant-b", "c-spoof-kb", "SECRET-B"),
+            ),
+            (
+                "missing_ds",
+                _make_chunk(map_a, chunk_id="c-missing-ds", include_dataset_id=False, include_kb_id=False, content="SECRET-B"),
+                ("c-missing-ds", "SECRET-B"),
+            ),
         ]
-        for label, bad_chunk in spoofed_cases:
+        for label, bad_chunk, forbidden in spoofed_cases:
             with self.subTest(spoof=label):
                 store = FakeMappingStore([[map_a, map_b], [map_a, map_b]])
                 transport = FakeTransport(_ok_response([bad_chunk]))
                 out = _build_connector(store, transport).retrieve(_make_scope(TENANT_A), "入住時間")
                 self.assertEqual(out.verified_citations, ())
                 self.assertEqual(out.knowledge_result["citations"], [])
-                self.assertNotIn("SECRET-B", repr(out.rejected_chunks))
+                self._assert_no_unauthorized_leak(out, forbidden)
 
         # kb_id-only valid response is accepted.
         kb_only = _make_chunk(map_a, include_dataset_id=False, include_kb_id=True)
@@ -662,16 +1020,15 @@ class TestRagflowRetrievalConnector(unittest.TestCase):
             _make_chunk(valid, chunk_id="c-valid", content=injection_text),
             _make_chunk(valid, chunk_id="c-disabled-bool", available=False),
             _make_chunk(valid, chunk_id="c-disabled-int", available=None, available_int=0),
-            _make_chunk(valid, chunk_id="c-bool-rev", metadata_overrides={"revision": True}),
-            _make_chunk(valid, chunk_id="c-missing-uri", metadata_overrides={"source_uri": ""}),
-            _make_chunk(other_store, chunk_id="c-store", content="OTHER-STORE-SECRET"),
-            _make_chunk(other_channel, chunk_id="c-chan", content="OTHER-CHAN-SECRET"),
-            _make_chunk(other_purpose, chunk_id="c-purp", content="OTHER-PURP-SECRET"),
-            _make_chunk(other_vis, chunk_id="c-vis", content="INTERNAL-SECRET"),
-            _make_chunk(other_service, chunk_id="c-svc", content="OTHER-SVC-SECRET"),
-            _make_chunk(other_lang, chunk_id="c-lang", content="OTHER-LANG-SECRET"),
-            _make_chunk(unapproved, chunk_id="c-unapp", content="UNAPPROVED-SECRET"),
-            _make_chunk(unconfirmed, chunk_id="c-unconf", content="UNCONFIRMED-SECRET"),
+            _make_chunk(valid, chunk_id="c-missing-docname", document_keyword=None),
+            _make_chunk(other_store, chunk_id="c-store", document_keyword="other-store.pdf", content="OTHER-STORE-SECRET"),
+            _make_chunk(other_channel, chunk_id="c-chan", document_keyword="other-chan.pdf", content="OTHER-CHAN-SECRET"),
+            _make_chunk(other_purpose, chunk_id="c-purp", document_keyword="other-purp.pdf", content="OTHER-PURP-SECRET"),
+            _make_chunk(other_vis, chunk_id="c-vis", document_keyword="internal.pdf", content="INTERNAL-SECRET"),
+            _make_chunk(other_service, chunk_id="c-svc", document_keyword="other-svc.pdf", content="OTHER-SVC-SECRET"),
+            _make_chunk(other_lang, chunk_id="c-lang", document_keyword="other-lang.pdf", content="OTHER-LANG-SECRET"),
+            _make_chunk(unapproved, chunk_id="c-unapp", document_keyword="unapproved.pdf", content="UNAPPROVED-SECRET"),
+            _make_chunk(unconfirmed, chunk_id="c-unconf", document_keyword="unconfirmed.pdf", content="UNCONFIRMED-SECRET"),
         ]
         store = FakeMappingStore([[valid], all_post])
         out = _build_connector(store, FakeTransport(_ok_response(chunks))).retrieve(
@@ -683,40 +1040,67 @@ class TestRagflowRetrievalConnector(unittest.TestCase):
         self.assertEqual(out.verified_citations[0].chunk_id, "c-valid")
         self.assertEqual(out.verified_citations[0].chunk_text, injection_text)
         self.assertFalse(out.isolation_breach)
-        rejected_text = repr(out.rejected_chunks)
-        for marker in (
-            "OTHER-STORE-SECRET",
-            "OTHER-CHAN-SECRET",
-            "OTHER-PURP-SECRET",
-            "INTERNAL-SECRET",
-            "OTHER-SVC-SECRET",
-            "OTHER-LANG-SECRET",
-            "UNAPPROVED-SECRET",
-            "UNCONFIRMED-SECRET",
-        ):
-            self.assertNotIn(marker, rejected_text)
+        self._assert_no_unauthorized_leak(
+            out,
+            (
+                "OTHER-STORE-SECRET",
+                "OTHER-CHAN-SECRET",
+                "OTHER-PURP-SECRET",
+                "INTERNAL-SECRET",
+                "OTHER-SVC-SECRET",
+                "OTHER-LANG-SECRET",
+                "UNAPPROVED-SECRET",
+                "UNCONFIRMED-SECRET",
+                "other-store.pdf",
+                "other-chan.pdf",
+                "other-purp.pdf",
+                "internal.pdf",
+                "other-svc.pdf",
+                "other-lang.pdf",
+                "unapproved.pdf",
+                "unconfirmed.pdf",
+                "c-store",
+                "c-chan",
+                "c-purp",
+                "c-vis",
+                "c-svc",
+                "c-lang",
+                "c-unapp",
+                "c-unconf",
+                "doc-store",
+                "doc-chan",
+                "doc-purp",
+                "doc-vis",
+                "doc-svc",
+                "doc-lang",
+                "doc-unapp",
+                "doc-unconf",
+            ),
+        )
 
     def test_index_lag_timeout_5xx_errors_and_recovery_without_fallback(self) -> None:
         # Index lag -> UNKNOWN (retryable), then recovers once indexed at v2.
-        lagging = _make_mapping(
+        base_v2 = _make_mapping(
             source_revision="v2",
             source_hash=HASH_A_V2,
             revision=2,
             index_state="LAGGING",
-            indexed_source_revision="v1",
-            indexed_source_hash=HASH_A_V1,
-            indexed_revision=1,
+        )
+        lagging = replace(
+            base_v2,
+            indexed_document=_make_indexed_doc(
+                base_v2,
+                source_revision="v1",
+                source_hash=HASH_A_V1,
+                revision=1,
+            ),
         )
         indexed_v2 = replace(
             lagging,
             index_state="INDEXED",
-            indexed_source_revision="v2",
-            indexed_source_hash=HASH_A_V2,
-            indexed_revision=2,
+            indexed_document=_make_indexed_doc(base_v2),
         )
-        stale_chunk = _make_chunk(
-            replace(lagging, source_revision="v1", source_hash=HASH_A_V1, revision=1)
-        )
+        stale_chunk = _make_chunk(lagging)
         fresh_chunk = _make_chunk(indexed_v2, content="新版入住時間 16:00。")
 
         out_lag = _build_connector(

@@ -6,29 +6,41 @@
 GCP 部署與真實引擎品質量測仍保留於母卡 ``RAG-ENGINE-01``。
 
 可查證的 API 契約依據：
-- ``infiniflow/ragflow`` REST API v1 ``POST /api/v1/retrieval``（v0.19+ 至 v0.23
-  公開文件契約）。本模組不宣稱已固定正式引擎版本或 image digest
-  （``ENGINE_PIN_STATUS == "UNPINNED_OFFLINE_CONTRACT"``）。
+- ``infiniflow/ragflow`` tag ``v0.23.0`` REST API v1 ``POST /api/v1/retrieval``
+  （``api/apps/sdk/doc.py`` 與 ``rag/nlp/search.py``）。本模組不宣稱已固定正式
+  引擎版本或 image digest（``ENGINE_PIN_STATUS == "UNPINNED_OFFLINE_CONTRACT"``）。
 - 請求：``Authorization: Bearer <API_KEY>``、``Content-Type: application/json``，
   body 含 ``question``、``dataset_ids``、``document_ids``、``page``、``page_size``、
   ``similarity_threshold``、``vector_similarity_weight``、``top_k``、``keyword``、
   ``highlight``、``metadata_condition``（``{logic: "and", conditions: [...]}``），
   以及選填 ``rerank_id``、``cross_languages``。
-- 回應：``{code: 0, message, data: {chunks: [...], doc_aggs?: [...], total?: int}}``。
-  不同 v1 子版本於 chunk 欄位可能回傳 ``dataset_id`` 及／或 ``kb_id``、
-  ``document_id``、``document_keyword``／``document_name``、``id``、``content``、
-  ``similarity``、``term_similarity``、``vector_similarity``、
-  ``available``／``available_int``、``metadata``。
+- 回應：``{code: 0, message, data: {chunks: [...], doc_aggs?: [...]|{}, total?: int}}``。
+  依 ``v0.23.0`` ``rag/nlp/search.py`` L458–480 與 ``api/apps/sdk/doc.py`` L1583–1604，
+  標準 chunk wire 欄位為 ``id``、``content``、``content_ltks``、``document_id``、
+  ``document_keyword``、``dataset_id``（或相容舊版 ``kb_id``）、``important_keywords``、
+  ``image_id``、``similarity``、``vector_similarity``、``term_similarity``、``positions``、
+  ``doc_type_kwd``、``mom_id``，以及選填 ``highlight``；標準 ``v0.23.0`` 檢索回應
+  **不含** ``metadata`` 欄位（空結果 ``doc_aggs`` 可能為 ``{}``）。
 
 安全邊界：
 - 沿用 ``connectors.base.Connector`` 的四維度能力檢查（``knowledge.search`` / ``READ``）。
 - 呼叫端／模型不得指定或覆寫 ``dataset_id(s)``、``kb_id(s)``、``document_id(s)``、
   ``metadata_condition``、``filter``、``tenant_id``、``store``、``channel``、``purpose``、
   ``visibility`` 或 ``api_key``。
-- ``metadata_condition`` 僅為第二層限縮，不取代租戶專用 dataset 與平台授權。
-- 每次檢索回傳後必須重新讀取可信來源映射，逐筆核對租戶、店別、渠道、用途、可見性、
-  服務、語言、核准、同意、撤回、有效期限、來源 URI / hash / revision 與索引落後狀態，
-  並無條件經 ``specs.full_v1.shared.thread_scope.check_knowledge`` 複核。
+- ``metadata_condition`` 適用範圍說明：依 ``infiniflow/ragflow`` ``v0.23.0``
+  ``api/apps/sdk/doc.py`` L1524–1532，``metadata_condition`` 僅在 ``document_ids``
+  為空（``if not doc_ids:``）時才會生效。由於本連接器一律送出由服務端綁定的非空
+  ``dataset_ids`` 與 ``document_ids``，``metadata_condition`` 在 ``v0.23.0`` 該類請求下
+  不會被執行，因此本連接器**不依賴** ``metadata_condition`` 作為第二層強制隔離閘門
+  （呼叫端仍禁止指定或覆寫）。權威隔離與版本綁定來自服務端綁定的
+  ``dataset_ids`` + ``document_ids``、檢索前後 ``(dataset_id, document)`` 配對交集、
+  可核實的 ``IndexedDocumentVersion`` 索引文件版本連結，以及 ``check_knowledge``。
+- 每次檢索回傳後必須重新讀取可信來源映射，逐筆核對 ``(dataset_id, document)`` 邊界、
+  租戶、店別、渠道、用途、可見性、服務、語言、核准、同意、撤回、有效期限、
+  ``IndexedDocumentVersion`` 與權威來源的 URI / hash / revision / document_name 一致性、
+  以及索引落後狀態，並無條件經 ``specs.full_v1.shared.thread_scope.check_knowledge`` 複核。
+  任何被拒絕的片段診斷（``RejectedChunk``）僅保留 ``chunk_index``、原因碼與布林隔離旗標，
+  不得輸出未授權的文件名、識別碼或原文內容。
 - 不實作分段、embedding、向量索引、reranker 或任何備援檢索管線；引擎不可用、逾時、
   5xx 或索引落後時一律回傳 ``UNKNOWN`` 且 ``fallback_used=False``。
 """
@@ -65,8 +77,8 @@ CAPABILITY_KNOWLEDGE_SEARCH = "knowledge.search"
 RAGFLOW_RETRIEVAL_PATH = "/api/v1/retrieval"
 RAGFLOW_API_CONTRACT_VERSION = "ragflow-http-v1"
 RAGFLOW_API_CONTRACT_BASIS = (
-    "infiniflow/ragflow REST API v1 POST /api/v1/retrieval "
-    "(v0.19+–v0.23 documented contract; engine release/image digest unpinned in DEV-2)"
+    "infiniflow/ragflow tag v0.23.0 REST API v1 POST /api/v1/retrieval "
+    "(api/apps/sdk/doc.py & rag/nlp/search.py; engine release/image digest unpinned in DEV-2)"
 )
 ENGINE_PIN_STATUS = "UNPINNED_OFFLINE_CONTRACT"
 
@@ -132,6 +144,7 @@ _EVIDENCE_NS = "https://contracts.travel-ai-platform.invalid/ragflow/evidence/"
 _INDEX_LAG_REASONS = frozenset(
     {
         "INDEX_LAG",
+        "INDEX_PROVENANCE_DRIFT",
         "SOURCE_REVISION_MISMATCH",
         "SOURCE_HASH_MISMATCH",
         "REVISION_MISMATCH",
@@ -442,6 +455,33 @@ class ServerRetrievalScope:
 
 
 @dataclass(frozen=True)
+class IndexedDocumentVersion:
+    """RAGFlow 已索引文件的可核實版本收據（由正式來源同步寫入，絕不從現行 mapping 自填）。"""
+
+    tenant_id: str
+    dataset_id: str
+    document_id: str
+    document_name: str
+    source_uri: str
+    source_hash: str
+    source_revision: str
+    revision: int
+    indexed_at: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tenant_id", _require_uuid(self.tenant_id, "tenant_id"))
+        _require_non_empty_str(self.dataset_id, "dataset_id")
+        _require_non_empty_str(self.document_id, "document_id")
+        _require_non_empty_str(self.document_name, "document_name")
+        _require_non_empty_str(self.source_uri, "source_uri")
+        _require_sha256(self.source_hash, "source_hash")
+        _require_non_empty_str(self.source_revision, "source_revision")
+        _require_int(self.revision, "revision", minimum=1)
+        if self.indexed_at is not None:
+            _parse_timestamp(self.indexed_at, "indexed_at")
+
+
+@dataclass(frozen=True)
 class TrustedSourceMapping:
     """平台權威來源映射，對齊 ``thread-scope.schema.json#/$defs/DatasetMapping`` 與來源治理欄位。"""
 
@@ -470,9 +510,7 @@ class TrustedSourceMapping:
     service_id: str | None = None
     language: str | None = None
     index_state: str = "INDEXED"
-    indexed_source_revision: str | None = None
-    indexed_source_hash: str | None = None
-    indexed_revision: int | None = None
+    indexed_document: IndexedDocumentVersion | None = None
     account_id: str | None = None
     observed_at: str | None = None
     source_context_purpose: str | None = None
@@ -537,12 +575,11 @@ class TrustedSourceMapping:
             _require_non_empty_str(self.language, "language")
         if _require_non_empty_str(self.index_state, "index_state") not in SUPPORTED_INDEX_STATES:
             raise ValueError(f"index_state must be one of {sorted(SUPPORTED_INDEX_STATES)}")
-        if self.indexed_source_revision is not None:
-            _require_non_empty_str(self.indexed_source_revision, "indexed_source_revision")
-        if self.indexed_source_hash is not None:
-            _require_sha256(self.indexed_source_hash, "indexed_source_hash")
-        if self.indexed_revision is not None:
-            _require_int(self.indexed_revision, "indexed_revision", minimum=1)
+        if self.indexed_document is not None:
+            if not isinstance(self.indexed_document, IndexedDocumentVersion):
+                raise ValueError("indexed_document must be an IndexedDocumentVersion instance")
+            if self.indexed_document.tenant_id != tenant_id:
+                raise ValueError("indexed_document.tenant_id does not match expected tenant_id")
         if self.account_id is not None:
             _require_uuid(self.account_id, "account_id")
         if self.observed_at is not None:
@@ -556,18 +593,41 @@ class TrustedSourceMapping:
                     f"source_context_purpose must be one of {sorted(SUPPORTED_SOURCE_CONTEXT_PURPOSES)}"
                 )
 
+    def provenance_mismatch_reasons(self) -> list[str]:
+        """比對 ``indexed_document`` 與現行權威來源，缺證或錯版回傳具體原因碼。"""
+        indexed = self.indexed_document
+        if indexed is None:
+            return ["MISSING_INDEX_PROVENANCE"]
+        reasons: list[str] = []
+        if indexed.tenant_id != self.tenant_id:
+            reasons.append("CROSS_TENANT_INDEX_PROVENANCE")
+        if indexed.dataset_id != self.dataset_id:
+            reasons.append("INDEX_DATASET_MISMATCH")
+        if indexed.document_id != self.document:
+            reasons.append("INDEX_DOCUMENT_MISMATCH")
+        if indexed.source_uri != self.source_uri:
+            reasons.append("SOURCE_URI_MISMATCH")
+        if indexed.source_hash != self.source_hash:
+            reasons.append("SOURCE_HASH_MISMATCH")
+        if indexed.source_revision != self.source_revision:
+            reasons.append("SOURCE_REVISION_MISMATCH")
+        if indexed.revision != self.revision:
+            reasons.append("REVISION_MISMATCH")
+        return reasons
+
     def is_index_lagging(self) -> bool:
-        """若索引狀態非 INDEXED 或已索引版本／雜湊落後於權威來源，回傳 True。"""
+        """若索引狀態非 INDEXED 或已索引版本落後於權威來源，回傳 True。"""
         if self.index_state != "INDEXED":
             return True
+        indexed = self.indexed_document
+        if indexed is None:
+            return False
         if (
-            self.indexed_source_revision is not None
-            and self.indexed_source_revision != self.source_revision
+            indexed.source_uri != self.source_uri
+            or indexed.source_hash != self.source_hash
+            or indexed.source_revision != self.source_revision
+            or indexed.revision != self.revision
         ):
-            return True
-        if self.indexed_source_hash is not None and self.indexed_source_hash != self.source_hash:
-            return True
-        if self.indexed_revision is not None and self.indexed_revision != self.revision:
             return True
         return False
 
@@ -732,13 +792,20 @@ class VerifiedCitation:
 
 @dataclass(frozen=True)
 class RejectedChunk:
-    """被拒絕的檢索片段診斷資訊（不含原文內容，避免跨租戶洩漏）。"""
+    """被拒絕的檢索片段安全診斷資訊（不含任何未授權檔名、識別碼或內容原文）。"""
 
-    chunk_id: str | None
-    dataset_id: str | None
-    document_id: str | None
-    document_name: str | None
+    chunk_index: int
     reasons: tuple[str, ...]
+    isolation_breach: bool = False
+
+    def __post_init__(self) -> None:
+        _require_int(self.chunk_index, "chunk_index", minimum=0)
+        if not isinstance(self.reasons, tuple) or not self.reasons:
+            raise ValueError("reasons must be a non-empty tuple of reason codes")
+        for idx, reason in enumerate(self.reasons):
+            _require_non_empty_str(reason, f"reasons[{idx}]")
+        if type(self.isolation_breach) is not bool:
+            raise ValueError("isolation_breach must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -1056,10 +1123,12 @@ class RagflowRetrievalConnector(Connector):
         chunks = data.get("chunks")
         if not isinstance(chunks, list):
             return None, "RAGFLOW_INVALID_RESPONSE", False, code
-        if "doc_aggs" in data and data["doc_aggs"] is not None and not isinstance(
-            data["doc_aggs"], list
-        ):
-            return None, "RAGFLOW_INVALID_RESPONSE", False, code
+        if "doc_aggs" in data and data["doc_aggs"] is not None:
+            doc_aggs = data["doc_aggs"]
+            if not isinstance(doc_aggs, list) and not (
+                isinstance(doc_aggs, Mapping) and len(doc_aggs) == 0
+            ):
+                return None, "RAGFLOW_INVALID_RESPONSE", False, code
         if "total" in data and data["total"] is not None:
             if type(data["total"]) is not int or data["total"] < 0:
                 return None, "RAGFLOW_INVALID_RESPONSE", False, code
@@ -1071,11 +1140,19 @@ class RagflowRetrievalConnector(Connector):
         raw_chunks: Sequence[Any],
         scope: ServerRetrievalScope,
         bound_dataset_ids: frozenset[str],
+        bound_mappings: Mapping[tuple[str, str], TrustedSourceMapping],
         post_all_mappings: Sequence[TrustedSourceMapping],
         retrieved_at: datetime,
         verified_at: datetime,
         retrieved_at_iso: str,
-    ) -> tuple[list[VerifiedCitation], list[RejectedChunk], list[TrustedSourceMapping], bool, bool]:
+    ) -> tuple[
+        list[VerifiedCitation],
+        list[RejectedChunk],
+        list[TrustedSourceMapping],
+        bool,
+        bool,
+        bool,
+    ]:
         other_tenant_by_key: dict[tuple[str, str], list[TrustedSourceMapping]] = {}
         other_tenant_doc_ids: set[str] = set()
         same_tenant_by_key: dict[tuple[str, str], list[TrustedSourceMapping]] = {}
@@ -1104,7 +1181,7 @@ class RagflowRetrievalConnector(Connector):
             reasons, cross_tenant = _mapping_scope_and_governance_reasons(
                 item, scope, (retrieved_at, verified_at)
             )
-            if not reasons and not cross_tenant:
+            if not reasons and not cross_tenant and key in bound_mappings:
                 post_eligible_mappings.append(item)
 
         verified: list[VerifiedCitation] = []
@@ -1112,16 +1189,15 @@ class RagflowRetrievalConnector(Connector):
         seen_chunk_keys: set[tuple[str, str, str]] = set()
         isolation_breach = False
         saw_index_lag = False
+        saw_missing_provenance = False
 
-        for raw_chunk in raw_chunks:
+        for chunk_index, raw_chunk in enumerate(raw_chunks):
             if not isinstance(raw_chunk, Mapping):
                 rejected.append(
                     RejectedChunk(
-                        chunk_id=None,
-                        dataset_id=None,
-                        document_id=None,
-                        document_name=None,
+                        chunk_index=chunk_index,
                         reasons=("INVALID_CHUNK",),
+                        isolation_breach=False,
                     )
                 )
                 continue
@@ -1147,11 +1223,11 @@ class RagflowRetrievalConnector(Connector):
             raw_doc_name = raw_chunk.get("document_keyword")
             if not _is_non_empty_str(raw_doc_name):
                 raw_doc_name = raw_chunk.get("document_name")
-            document_name = (
-                raw_doc_name if _is_non_empty_str(raw_doc_name) else document_id
-            )
+            document_name = raw_doc_name if _is_non_empty_str(raw_doc_name) else None
+            if document_name is None:
+                reasons.append("MISSING_DOCUMENT_NAME")
 
-            # Dataset / KB ID validation (RAGFlow v1 emits dataset_id and/or kb_id).
+            # Dataset / KB ID validation (RAGFlow v0.23.0 emits dataset_id; kb_id kept for compatibility).
             has_dataset_id = "dataset_id" in raw_chunk and raw_chunk["dataset_id"] is not None
             has_kb_id = "kb_id" in raw_chunk and raw_chunk["kb_id"] is not None
             ds_val = raw_chunk.get("dataset_id") if has_dataset_id else None
@@ -1177,7 +1253,20 @@ class RagflowRetrievalConnector(Connector):
                     reasons.append("CROSS_TENANT_OR_UNBOUND_DATASET")
                     chunk_breach = True
 
-            # Availability flags
+            # Enforce exact pre-read authorized (dataset_id, document) pair boundary.
+            if (
+                resolved_dataset_id is not None
+                and resolved_dataset_id in bound_dataset_ids
+                and document_id is not None
+                and (resolved_dataset_id, document_id) not in bound_mappings
+            ):
+                pair_key = (resolved_dataset_id, document_id)
+                reasons.append("UNBOUND_DOCUMENT")
+                if pair_key in other_tenant_by_key or document_id in other_tenant_doc_ids:
+                    reasons.append("CROSS_TENANT_DOCUMENT")
+                    chunk_breach = True
+
+            # Availability flags (optional in v0.23.0; reject invalid or disabled values if present).
             if "available" in raw_chunk and raw_chunk["available"] is not None:
                 if type(raw_chunk["available"]) is not bool:
                     reasons.append("INVALID_AVAILABILITY")
@@ -1190,7 +1279,7 @@ class RagflowRetrievalConnector(Connector):
                 elif avail_int == 0:
                     reasons.append("CHUNK_DISABLED")
 
-            # Scores (finite floats/ints only; reject bools/NaN/Inf)
+            # Scores (finite floats/ints only; reject bools/NaN/Inf).
             similarity, sim_err = _parse_optional_score(raw_chunk.get("similarity"), "similarity")
             term_similarity, term_err = _parse_optional_score(
                 raw_chunk.get("term_similarity"), "term_similarity"
@@ -1202,38 +1291,10 @@ class RagflowRetrievalConnector(Connector):
                 if err is not None:
                     reasons.append(err)
 
-            # Chunk metadata validation
-            raw_metadata = raw_chunk.get("metadata")
-            metadata: Mapping[str, Any] | None = None
-            if not isinstance(raw_metadata, Mapping):
-                reasons.append("MISSING_METADATA")
-            else:
-                metadata = raw_metadata
-                if "tenant_id" in metadata and metadata["tenant_id"] != scope.tenant_id:
-                    reasons.append("CROSS_TENANT_METADATA")
-                    chunk_breach = True
-                if "store_id" in metadata and metadata["store_id"] != scope.store["id"]:
-                    reasons.append("METADATA_STORE_MISMATCH")
-                if "channel" in metadata and metadata["channel"] != scope.channel:
-                    reasons.append("METADATA_CHANNEL_MISMATCH")
-                if "purpose" in metadata and metadata["purpose"] != scope.purpose:
-                    reasons.append("METADATA_PURPOSE_MISMATCH")
-                if "visibility" in metadata and metadata["visibility"] != scope.visibility:
-                    reasons.append("METADATA_VISIBILITY_MISMATCH")
-                if (
-                    scope.service_id is not None
-                    and "service_id" in metadata
-                    and metadata["service_id"] not in ("*", scope.service_id)
-                ):
-                    reasons.append("METADATA_SERVICE_MISMATCH")
-                if (
-                    scope.language is not None
-                    and "language" in metadata
-                    and metadata["language"] not in ("*", scope.language)
-                ):
-                    reasons.append("METADATA_LANGUAGE_MISMATCH")
+            # Note: RAGFlow v0.23.0 retrieval chunks do NOT include a metadata dict.
+            # Any wire-supplied "metadata" field is ignored and never trusted for provenance.
 
-            # Authoritative post-retrieval mapping lookup & check
+            # Authoritative post-retrieval mapping lookup & verifiable indexed-version link check.
             mapping: TrustedSourceMapping | None = None
             mapping_eligible = False
             if resolved_dataset_id is not None and document_id is not None:
@@ -1259,39 +1320,43 @@ class RagflowRetrievalConnector(Connector):
                         reasons.extend(map_reasons)
                     else:
                         mapping_eligible = True
+
+                    prov_reasons = mapping.provenance_mismatch_reasons()
+                    if prov_reasons:
+                        reasons.extend(prov_reasons)
+                        if "CROSS_TENANT_INDEX_PROVENANCE" in prov_reasons:
+                            chunk_breach = True
+
+                    indexed_doc = mapping.indexed_document
+                    if indexed_doc is not None:
+                        if indexed_doc.dataset_id != resolved_dataset_id:
+                            reasons.append("INDEX_DATASET_MISMATCH")
+                        if indexed_doc.document_id != document_id:
+                            reasons.append("INDEX_DOCUMENT_MISMATCH")
+                        if document_name is not None and document_name != indexed_doc.document_name:
+                            reasons.append("DOCUMENT_NAME_MISMATCH")
+
                     if mapping.is_index_lagging():
                         reasons.append("INDEX_LAG")
 
-            # Provenance checks against authoritative mapping
-            if metadata is not None:
-                raw_source_uri = metadata.get("source_uri")
-                raw_source_hash = metadata.get("source_hash")
-                raw_source_rev = metadata.get("source_revision")
-                raw_rev = metadata.get("revision")
+                    # In-flight pre-vs-post version drift check on the same (dataset_id, document).
+                    if key in bound_mappings:
+                        pre_mapping = bound_mappings[key]
+                        if pre_mapping.source_uri != mapping.source_uri:
+                            reasons.append("SOURCE_URI_MISMATCH")
+                        if pre_mapping.source_hash != mapping.source_hash:
+                            reasons.append("SOURCE_HASH_MISMATCH")
+                        if pre_mapping.source_revision != mapping.source_revision:
+                            reasons.append("SOURCE_REVISION_MISMATCH")
+                        if pre_mapping.revision != mapping.revision:
+                            reasons.append("REVISION_MISMATCH")
+                        if (
+                            mapping.indexed_document is not None
+                            and pre_mapping.indexed_document != mapping.indexed_document
+                        ):
+                            reasons.append("INDEX_PROVENANCE_DRIFT")
 
-                if not _is_non_empty_str(raw_source_uri):
-                    reasons.append("MISSING_SOURCE_URI")
-                elif mapping is not None and raw_source_uri != mapping.source_uri:
-                    reasons.append("SOURCE_URI_MISMATCH")
-
-                if not _is_non_empty_str(raw_source_hash):
-                    reasons.append("MISSING_SOURCE_HASH")
-                elif not _SHA256_RE.fullmatch(raw_source_hash):
-                    reasons.append("INVALID_SOURCE_HASH")
-                elif mapping is not None and raw_source_hash != mapping.source_hash:
-                    reasons.append("SOURCE_HASH_MISMATCH")
-
-                if not _is_non_empty_str(raw_source_rev):
-                    reasons.append("MISSING_SOURCE_REVISION")
-                elif mapping is not None and raw_source_rev != mapping.source_revision:
-                    reasons.append("SOURCE_REVISION_MISMATCH")
-
-                if type(raw_rev) is not int or raw_rev < 1:
-                    reasons.append("MISSING_REVISION" if raw_rev is None else "INVALID_REVISION")
-                elif mapping is not None and raw_rev != mapping.revision:
-                    reasons.append("REVISION_MISMATCH")
-
-            # Deduplicate identical chunk keys
+            # Deduplicate identical chunk keys.
             if (
                 not reasons
                 and resolved_dataset_id is not None
@@ -1308,42 +1373,41 @@ class RagflowRetrievalConnector(Connector):
                 isolation_breach = True
 
             if reasons:
-                if (
-                    mapping_eligible
-                    and not chunk_breach
-                    and any(reason in _INDEX_LAG_REASONS for reason in reasons)
-                ):
-                    saw_index_lag = True
+                if mapping_eligible and not chunk_breach:
+                    if any(reason in _INDEX_LAG_REASONS for reason in reasons):
+                        saw_index_lag = True
+                    if "MISSING_INDEX_PROVENANCE" in reasons:
+                        saw_missing_provenance = True
                 rejected.append(
                     RejectedChunk(
-                        chunk_id=chunk_id,
-                        dataset_id=resolved_dataset_id,
-                        document_id=document_id,
-                        document_name=document_name,
+                        chunk_index=chunk_index,
                         reasons=tuple(dict.fromkeys(reasons)),
+                        isolation_breach=chunk_breach,
                     )
                 )
                 continue
 
             assert mapping is not None
+            assert mapping.indexed_document is not None
             assert resolved_dataset_id is not None
             assert document_id is not None
             assert chunk_id is not None
             assert chunk_text is not None
             assert document_name is not None
 
+            indexed_doc = mapping.indexed_document
             chunk_hash = sha256(chunk_text.encode("utf-8")).hexdigest()
             evidence_ref = _deterministic_evidence_ref(
                 tenant_id=scope.tenant_id,
                 dataset_id=resolved_dataset_id,
                 document_id=document_id,
                 chunk_id=chunk_id,
-                revision=mapping.revision,
-                source_hash=mapping.source_hash,
+                revision=indexed_doc.revision,
+                source_hash=indexed_doc.source_hash,
                 chunk_hash=chunk_hash,
             )
             citation_label = (
-                f"{document_name} ({mapping.source_revision}) #{chunk_id}"
+                f"{indexed_doc.document_name} ({indexed_doc.source_revision}) #{chunk_id}"
             )
             verified.append(
                 VerifiedCitation(
@@ -1354,11 +1418,11 @@ class RagflowRetrievalConnector(Connector):
                     citation_label=citation_label,
                     dataset_id=resolved_dataset_id,
                     document_id=document_id,
-                    document_name=document_name,
-                    source_uri=mapping.source_uri,
-                    source_hash=mapping.source_hash,
-                    source_revision=mapping.source_revision,
-                    revision=mapping.revision,
+                    document_name=indexed_doc.document_name,
+                    source_uri=indexed_doc.source_uri,
+                    source_hash=indexed_doc.source_hash,
+                    source_revision=indexed_doc.source_revision,
+                    revision=indexed_doc.revision,
                     evidence_ref=evidence_ref,
                     retrieved_at=retrieved_at_iso,
                     similarity=similarity,
@@ -1367,7 +1431,14 @@ class RagflowRetrievalConnector(Connector):
                 )
             )
 
-        return verified, rejected, post_eligible_mappings, isolation_breach, saw_index_lag
+        return (
+            verified,
+            rejected,
+            post_eligible_mappings,
+            isolation_breach,
+            saw_index_lag,
+            saw_missing_provenance,
+        )
 
     def retrieve(
         self,
@@ -1417,23 +1488,31 @@ class RagflowRetrievalConnector(Connector):
                 continue
             pre_grouped.setdefault((mapping.dataset_id, mapping.document), []).append(mapping)
 
-        pre_eligible: list[TrustedSourceMapping] = []
+        bound_mappings: dict[tuple[str, str], TrustedSourceMapping] = {}
+        saw_pre_missing_provenance = False
         for items in pre_grouped.values():
             if len(items) != 1:
                 continue
             item = items[0]
             reasons, cross_tenant = _mapping_scope_and_governance_reasons(item, scope, (pre_now,))
             if not reasons and not cross_tenant:
-                pre_eligible.append(item)
+                if item.index_state == "INDEXED" and item.indexed_document is None:
+                    saw_pre_missing_provenance = True
+                    continue
+                bound_mappings[(item.dataset_id, item.document)] = item
 
-        dataset_ids = tuple(sorted({m.dataset_id for m in pre_eligible}))
-        document_ids = tuple(sorted({m.document for m in pre_eligible}))
+        dataset_ids = tuple(sorted({ds for ds, _ in bound_mappings}))
+        document_ids = tuple(sorted({doc for _, doc in bound_mappings}))
 
-        if not dataset_ids:
+        if not bound_mappings:
             return self._finalize_outcome(
                 scope=scope,
-                status="NO_ANSWER",
-                reason_code="NO_ELIGIBLE_DATASETS",
+                status="UNKNOWN" if saw_pre_missing_provenance else "NO_ANSWER",
+                reason_code=(
+                    "MISSING_INDEX_PROVENANCE"
+                    if saw_pre_missing_provenance
+                    else "NO_ELIGIBLE_DATASETS"
+                ),
                 verified_citations=(),
                 rejected_chunks=(),
                 eligible_mappings=(),
@@ -1581,10 +1660,12 @@ class RagflowRetrievalConnector(Connector):
             post_eligible_mappings,
             isolation_breach,
             saw_index_lag,
+            saw_missing_provenance,
         ) = self._verify_chunks(
             raw_chunks=data["chunks"],
             scope=scope,
             bound_dataset_ids=frozenset(dataset_ids),
+            bound_mappings=bound_mappings,
             post_all_mappings=post_all_mappings,
             retrieved_at=retrieved_at,
             verified_at=verified_at,
@@ -1605,6 +1686,10 @@ class RagflowRetrievalConnector(Connector):
             status = "UNKNOWN"
             reason_code = "INDEX_LAG"
             retryable = True
+        elif saw_missing_provenance:
+            status = "UNKNOWN"
+            reason_code = "MISSING_INDEX_PROVENANCE"
+            retryable = False
         else:
             status = "NO_ANSWER"
             reason_code = "ALL_CITATIONS_REJECTED" if rejected else "NO_MATCHES"
