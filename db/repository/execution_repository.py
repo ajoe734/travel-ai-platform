@@ -608,3 +608,65 @@ def list_trusted_external_refs_for_work(
         if ext_ref:
             out.setdefault(str(task_id), []).append(str(ext_ref))
     return out
+
+
+def assert_thread_revision(conn, *, tenant_id, thread_id, revision):
+    """在持有主線鎖時核對完整版本，包含沒有文字投影的事件。"""
+    if conn.execute("""SELECT coalesce(max(sequence),0) FROM conversation_event
+                       WHERE tenant_id=%s AND thread_id=%s""",
+                    (tenant_id, thread_id)).fetchone() != (revision,):
+        raise ValueError("stale thread revision")
+
+
+def tool_receipt_history(conn, *, tenant_id, thread_id, case_id, work_id, revision, operation):
+    """呼叫端已鎖定主線。保留缺少 outbox 的事件，避免退回舊狀態。"""
+    assert_thread_revision(conn, tenant_id=tenant_id, thread_id=thread_id, revision=revision)
+    return conn.execute(
+        """SELECT e.envelope, o.payload
+           FROM conversation_event e LEFT JOIN outbox_event o
+             ON (o.tenant_id,o.aggregate_id,o.causation_id,o.correlation_id)
+              = (e.tenant_id,e.thread_id,e.id,e.task_id)
+            AND o.aggregate_type='Thread' AND o.event_type='Thread.ToolResult'
+            AND o.schema_version='1.1'
+           WHERE e.tenant_id=%s AND e.thread_id=%s AND e.case_id=%s AND e.work_id=%s
+             AND e.event_type='TOOL_RECEIPT' AND e.envelope->>'operation'=%s
+             AND e.envelope->>'schema_version'='1.1'
+           ORDER BY e.sequence""", (tenant_id, thread_id, case_id, work_id, operation)).fetchall()
+
+
+def agent_event_envelopes(conn, *, tenant_id, thread_id, case_id, event_ids):
+    """僅取主線 replay 允許的不可變事件，供 Agent 核對 Work、同意與批准欄位。"""
+    return [row[0] for row in conn.execute(
+        """SELECT envelope FROM conversation_event
+           WHERE tenant_id=%s AND thread_id=%s AND case_id=%s AND id=ANY(%s::uuid[])
+           ORDER BY sequence""", (tenant_id, thread_id, case_id, list(event_ids))).fetchall()]
+
+
+def assert_agent_revisions(conn, binding):
+    """主線沒有新增事件時，案件需求、執行權或 Work 仍可能獨立改版。"""
+    row = conn.execute(
+        """SELECT c.revision, c.demand_revision, c.owner_revision, w.revision
+           FROM case_record c JOIN work w ON (w.tenant_id,w.case_id)=(c.tenant_id,c.id)
+           WHERE c.tenant_id=%s AND c.id=%s AND w.id=%s""",
+        (binding["tenant_id"], binding["case"]["id"], binding["work"]["id"])).fetchone()
+    if row != (binding["case_revision"], binding["demand_revision"],
+               binding["owner_revision"], binding["work_revision"]):
+        raise ValueError("stale case or work")
+
+
+def accepted_thread_operation(conn, *, tenant_id, task_id):
+    """Agent 受理事件以原 task ID 識別。非渠道任務沒有此事件。"""
+    rows = conn.execute(
+        """SELECT e.envelope->>'content_hash', o.payload
+           FROM conversation_event e LEFT JOIN outbox_event o
+             ON (o.tenant_id,o.aggregate_id,o.causation_id,o.correlation_id)
+              = (e.tenant_id,e.thread_id,e.id,e.task_id)
+            AND o.aggregate_type='Thread' AND o.event_type='Thread.ToolResult'
+            AND o.schema_version='1.1'
+           WHERE e.tenant_id=%s AND e.task_id=%s AND e.id=e.task_id
+             AND e.event_type='TOOL_RECEIPT'""", (tenant_id, task_id)).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1 or not rows[0][1]:
+        raise ValueError("missing or ambiguous accepted receipt")
+    return rows[0]

@@ -228,3 +228,365 @@
 | --- | --- | --- | --- | --- |
 | P1 新觸發：兄弟 `Succeeded` 查核缺失／過期來源版本或後置條件未通過仍釋放 `P` | `services/execution/worker.py::_verify_succeeded_probe_postcondition`/`_extract_verified_probe_claim`/`_resolve_unverified_ref_conflict`/`reconcile_task`/`_check_and_project_correlation_repairs`/`_commit_observation` | **舊版（`5fb8e256`）Probe**：`missing_rev`、`stale_rev`、`bad_sales_state` 三案皆重現 `web_0110=DONE cv=2 evs_0110=[('WEB', True)] partner_0111=VERIFYING web_0112=DONE partner_0113=VERIFYING work=VERIFYING dispatch=(1,1)`；`control` 為 `web_0110=UNKNOWN cv=0 evs_0110=[] partner_0111=DONE web_0112=DONE partner_0113=DONE work=COMPLETED dispatch=(1,1)`。**修正版 Probe**：`missing_rev`、`stale_rev`、`bad_sales_state`、`control` 四案皆為 `web_0110=UNKNOWN cv=0 evs_0110=[] partner_0111=DONE web_0112=DONE partner_0113=DONE work=COMPLETED dispatch=(1,1)`（最終證據固定 `WEB=W, PARTNER=P`） | `/tmp/v/bin/python -B` Probe（exit 0）；`tests/full_v1/execution/test_execution_worker_and_lifecycle.py::test_sibling_submission_to_listing_mapping_protects_submission_ref_and_persists_only_after_verify`（新增 §6：5 種無效兄弟 `Succeeded` 變體 × 雙查核順序、正例對照、`Pending` 目標遇無效兄弟、`case_self` P1-B 遇無效兄弟與恢復、TX2 `_check_and_project_correlation_repairs` 直接拒收）；PG 16.2：`tests/db/full_v1_execution/test_inbox_schedule_and_obligations.py::test_invalid_sibling_succeeded_probe_cannot_release_ref_in_pg`（3 變體 × 雙順序 + 每次新建 repo/worker 重啟語意） | 隔離 PG 16.2 以私有 Unix socket（`listen_addresses=''`）與 `eng02_test_app_user`（`app_role` RLS）執行；未測真實外部 OTA 渠道 |
 | 完整回歸、靜態、衛生、前端與舊入口查核 | `services/execution/worker.py`、`tests/full_v1/execution/test_execution_worker_and_lifecycle.py`、`tests/db/full_v1_execution/test_inbox_schedule_and_obligations.py`、`specs/full_v1/execution/README.md` | 目標單元/視圖、全倉非 DB、隔離 PG 16.2 `tests/db/full_v1_execution/`、靜態/衛生/前端回歸全數通過（PG 暫存目錄已自動停止並刪除）；`services/execution/`、`services/workbench/`、`db/` 未見舊 `advance_execution`、`InMemoryWorkbenchRepository`、`__getattr__`、`_called_from_tests`（`services/authorization/repository.py:20` 為既有非執行模組 `def __getattr__`） | `/tmp/v/bin/python -B -m pytest -p no:cacheprovider -v tests/workbench_service_test.py tests/full_v1/execution tests/full_v1_application_views`（exit 0，`107 passed, 1271 warnings, 41 subtests passed in 33.12s`）；`/tmp/v/bin/python -B -m pytest -p no:cacheprovider -q tests --ignore=tests/db`（exit 0，`2888 passed, 1327 warnings, 298 subtests passed in 55.75s`）；隔離 PG 16.2 `/tmp/v/bin/python -B -m pytest -p no:cacheprovider -v tests/db/full_v1_execution/`（exit 0，`25 passed, 443 warnings in 53.80s`）；`python3 -B scripts/validate_repository.py`（exit 0）、`python3 -B scripts/eng09_preflight.py --env-file .env.example --example`（exit 0）、`python3 -B scripts/check_secret_hygiene.py`（exit 0）、`node tests/workbench_frontend_test.cjs`（exit 0，11/11）、`node tests/prototype-regression.cjs`（exit 0，18/18） | **未驗**：`tests/db/full_v1_integration` 與 `tests/db/full_v1_recovery`（待 push 更新 PR #105 後由 hosted CI `db-repository-tests` 覆蓋）；瀏覽器 E2E；真實外部渠道與部署 |
+
+## FV1-EXECUTION-TOOLS｜UCV-05 開發接續紀錄
+
+依據為 `20d55580c830a55f6616b92825ba7850fe0ca8d8` 的 UCV-05、ADR 0007–0009。
+保留 #27 歷史與 #281、#296 成果。起點 `f8e4962b6d3b697ebe5066bcfba9282c88c42a6c`，
+同步 #312 後的 dev 為 `aca588979459d56cce566f690c4edcae1969a5d7`。
+本節記錄開發檢查，未交審。追溯 FV1-EXECUTION、FV1-BOOKING、FV1-AFTERCARE、
+ENG-01、ENG-03、ENG-05、AOH-03、AOH-05、AOH-06，涵蓋 F05、F06、F07、F10，
+V1-AT-008–009、013–017、020–036、043、046、058 及 UCV-AT-003、005–006 的相關邊界。
+
+| 驗收項與觸發 | 實作與可重跑案例 | 結果與缺件 |
+| --- | --- | --- |
+| context_policy，重複位置、用途不符、跨渠道讀取 | `services/conversations/context.py` 拒絕衝突位置及收據，排除送達事件與其他用途來源。`services/execution/travel_tools.py::replay_messages` 用正式 replay 的有效來源及閱覽授權與本案事件取交集，僅解析去識別文字。 | `python -m pytest -q tests/full_v1/booking/test_agent_context.py` 在重現提交 `06f5f6db176151836f3e69dfcd41e049c1dedc61` 失敗 2、通過 14，exit 1。修正 `0770adae9c95a8c1f5004870dc3047f98d49ec02` 通過 16，exit 0。正式 PG 覆蓋見 `tests/db/full_v1_execution/test_agent_replay.py`，待跑。 |
+| trusted_execution，模型帶入權限、讀取時換帳號、售後撤權 | `ResponsesModel` 接注入的 Responses client，`gateway_tools` 與模型共用 AgentOutput 1.1。模型僅取得訊息與提案、收據存在旗標。伺服器 current 必須重讀授權投影及渠道能力，read_text 僅讀本地去識別內容。`ReadTools` 依服務端 QuoteRequest 重新查價與庫存，知識查詢沿用 knowledge.search。`services/aftercare/thread_tools.py::submit_remedy` 只接受服務端選定的試算，沿用 Aftercare._claim、原付款途徑及原鍵，在同一交易核對雙重歸屬、授權和期限。 | `tests/full_v1/execution/test_travel_tools.py` 9 項、`tests/full_v1/aftercare/test_thread_tools.py` 3 項含合法及拒絕情境。SDK、內容讀取與供應商為合成邊界。未新增依賴，無正式模型帳號、版本及費用驗證。 |
+| operation_once，逾時、重啟與跨渠道補查 | #316 的 run_turn 是唯一預定接入點，傳入 model 與 read_tool。PENDING 等待，UNKNOWN 查原鍵。售後採既有 remedy_action 與 execution_task，撤權在外呼前回滾。`tests/db/full_v1_aftercare/test_thread_tools_pg.py` 核對回滾、UNKNOWN 重播與 submit 次數。 | #316 尚未整合。共享 AgentOutput 未定義改期、取消與退款，check_tool_result 限 book。待共享契約 owner 協調後才可將售後試算、操作及收據投影接到同一入口。不得借用訂位確認。PG 並發、實際呼叫與收據未驗。 |
+| durable_gap，等待、排程、撤回、故障復原、交接 | 既有 ExecutionWorker 的 tick_work、run_due_schedules、reconcile_task 保留工作狀態、租約與查核。`tests/full_v1/execution/test_execution_worker_and_lifecycle.py` 覆蓋故障後不重送、排程重驗及證據不足。`test_conversation_ownership.py` 覆蓋晚到回覆與人工接續。 | 已知缺口為跨領域收據契約與模型入口整合。尚無證據顯示需替換耐久執行器，未新增 Temporal 或渠道專用流程。供應商收到聯絡、受理、完成、查證與送達須分別保留證據。 |
+
+### 檢查環境與界線
+
+Linux、Python 3.12.3、pytest 8.3.4、Node 24.22.3。下列程式版本為
+`891a0a975733a348a065280f16e77a4fe512ba71`，本機 Python 使用 `/tmp/aftercare2env/bin/python`。
+下列紀錄不代表候選 CI 或 merge 驗收。
+
+- `python -m pytest -q --disable-warnings tests/full_v1/{aftercare,booking,execution,contracts,authorization,conversations} tests/full_v1/test_conversation_{ownership,knowledge}.py` 通過 771，exit 0。
+- `python -m pytest -q --disable-warnings tests/db/full_v1_{booking,execution,aftercare} -rs` 略過 206，exit 0。缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL，VM 未啟動資料庫。
+- 隔離 git archive 副本加入 #316 `8a920bfe2a3c1fe66858f276f51e412686834bfb` 的 agent.py 與 test_agent_orchestration.py，執行 `python -m pytest -q tests/full_v1/booking/test_agent_orchestration.py` 通過 34，exit 0。只驗相容性，未改該候選。
+- `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`python3 scripts/eng09_preflight.py --env-file .env.example --example`、`python scripts/full_v1_inventory.py`、`python -m unittest discover -s tests/full_v1/inventory -v`、`node tests/prototype-regression.cjs`、`node tests/workbench_frontend_test.cjs`、`git diff --check origin/dev...HEAD` 均 exit 0。
+- [程式錨點 hosted run](https://github.com/ajoe734/travel-ai-platform/actions/runs/50725714865) 待結果。未執行瀏覽器、真實 SDK、金流、供應商、真實總機及部署，正式整合與外驗交 VOICE-E2E-TRAVEL-01。
+- `python -m pytest -q --disable-warnings tests --ignore=tests/db` 通過 3525、失敗 24，exit 1。以未改動起點 f8e4962 的 git archive 執行 `python -m pytest -q --disable-warnings tests/full_v1/voice/gateway_contract` 通過 32、失敗 24，exit 1。兩次 FAILED 測試名稱排序後 diff exit 0。首個錯誤為 Voice Gateway 重用 operation 時找不到快取收據。需由 connectors 寫入者核對，未改範圍外檔案。
+
+### 2026-12-21 續驗｜trusted_execution 查價途中撤權
+
+重現提交 `e78b76658850475c1d026cefd5e0883a51a7a9bd` 沿用
+`c95599ffc8b1cf4c25f2c31195f3328d65fb89bd` 的程式。在伺服器選定方案、價格回傳、
+場次回傳後分別撤權，最終雖拒絕報價，仍多發出 3、2、1 次查詢。
+修正提交 `a38a64c040f9fc4fcae3563cebc0bed6d5b24902` 由
+`services/execution/travel_tools.py::ReadTools` 將當前授權重讀函式傳給
+`services/fulfillment/quote_availability.py::QuoteCatalog.refresh` 與 `read_inventory`。
+每次外部查價、查庫存及查共用資源前重驗，最後一次查詢完成後仍檢查授權及報價期限。
+`test_quote_stops_before_next_read_on_revocation` 追蹤合成接入端的實際呼叫順序，
+含最後一筆回傳時撤權與全程有效的對照。未變更其他呼叫端的授權來源。
+
+沿用上節環境與命令，以下為修正提交的本機結果，無真實供應商或正式驗收。
+
+- `python -m pytest -q tests/full_v1/execution/test_travel_tools.py --tb=short --disable-warnings` 重現版通過 11、失敗 3，exit 1。修正版通過 14，exit 0。
+- 上節六目錄及 ownership、knowledge 回歸通過 776，exit 0。三個 DB 目錄仍缺連線，略過 206，exit 0。隔離副本沿用 #316 相同兩檔，`python -m pytest -q --disable-warnings tests/full_v1/booking/test_agent_orchestration.py tests/full_v1/execution/test_travel_tools.py` 通過 48，exit 0，兩套測試分別執行。
+- 全倉非 DB 通過 3530、失敗 24，exit 1。另以 dev `aca588979459d56cce566f690c4edcae1969a5d7` 的 git archive 跑上節 gateway_contract 命令，通過 32、失敗 24，exit 1。兩邊以 `grep '^FAILED ' | sort` 比對，diff exit 0，仍見 `RECEIPT_MISSING`。
+- 上節 validate_repository、check_secret_hygiene、eng09_preflight、full_v1_inventory、inventory unittest（11 項）、兩個 Node 檢查、git diff --check 均 exit 0。
+- #316 仍開啟，舊版 hosted 50725714865、50725893595 仍排隊。共享 AgentOutput 與 check_tool_result 的售後限制未變，operation_once 與跨渠道收據整合仍待協調。未修改共享契約、未交審。
+
+### 2026-12-21 續驗｜context_policy 讀取文字期間撤權
+
+程式基線 `6666800edc85525a70c3e071b2230d3d892e8dba`。在語音回合解析 LINE 文字時撤回來源授權，
+或更新 owner epoch，舊版仍會將文字傳給模型。重現提交
+`15f16f937bffb9fee91b41b8c9a83b0b787e4105` 執行
+`python -m pytest -q tests/full_v1/execution/test_travel_tools.py -k rechecks_visibility --tb=short`，
+2 失敗、1 通過、14 未選，exit 1。修正 `05019382e49499cf94e5ee5005c06c61318b06be` 在
+`services/execution/travel_tools.py::ResponsesModel` 序列化後另開短交易，比對當前上下文，
+透過 `_message_refs` 再查來源與閱覽權，確認事件對應的文字參照未變。模型 I/O 在交易外，
+無法撤回已送出的請求。移除 -k 篩選並加 --disable-warnings，17 通過，exit 0。
+兩種失效情境均未呼叫模型，有效對照只呼叫一次。
+
+- 沿用上節環境與命令，修正提交六目錄與 ownership、knowledge 共 779 通過，exit 0。三個 DB 目錄 206 略過，exit 0。validate_repository、check_secret_hygiene、eng09_preflight、full_v1_inventory、inventory unittest、兩個 Node 檢查及 git diff --check 均 exit 0。
+- `14b199c0582df06e9798184d80df8cd0cef17946` 擴充 `tests/db/full_v1_execution/test_agent_replay.py`，以另一條 app_role 連線在解析中提交撤權。該檔 `python -m pytest -q -rs --disable-warnings` 缺 PG 連線，1 略過，exit 0，未驗資料庫行為。
+- 同一版本隔離副本加入上節 #316 兩檔，兩套測試 51 通過，exit 0。另在副本的 run fixture 以 ResponsesModel 取代直接 return output，注入合成 SDK 回傳、history 事件、文字和 _snapshot 當前上下文，單跑 test_line_voice_and_timeout 通過 1，exit 0。模擬訂位逾時後換渠道查原鍵，首送及補查各一次。此為隔離實驗，未變更 #316 或將它納入本分支。
+- 修正提交 0501938 全倉非 DB 3533 通過、24 失敗，exit 1，與 aca5889 的 gateway_contract 比對 FAILED 名單 diff exit 0。仍見 RECEIPT_MISSING。
+- 檢查期間 dev 合入 #310 語音主線綁定，普通合併 `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 後，本卡 `99fd1c427b0e38e762822bbb5f89d159128faed5` 重跑上述範圍回歸 779 通過，exit 0。三個 DB 目錄另加 tests/db/full_v1_voice/test_thread_binding.py，222 略過，exit 0。兩版分別跑 gateway_contract 各 32 通過、24 失敗，exit 1，同名比對 diff exit 0。同步後未再跑全倉。#316 仍開啟，共享售後提案及收據契約未變。未交審或執行真實外驗。
+
+### 2026-12-21 續驗｜trusted_execution 檢索送出前撤權
+
+基線 `f69cdecbc50882faf141d43f0e92d623144599b1`。重現提交
+`6d8e0bce90cd50e6a90a5710f6c1d07067b777df` 在 scope_factory 內分別使渠道授權失效、
+撤回 grant 或清空 DatasetMapping。三種情況原先都將旅客問題送到 retrieve 一次。
+`python -m pytest -q tests/full_v1/execution/test_travel_tools.py -k knowledge_rechecks --tb=short --disable-warnings`
+失敗 3、通過 1、未選 17，exit 1。修正提交 `e7e76b5d2479afb284444a362ab821ffe8a55cfc`
+在 `services/execution/travel_tools.py::ReadTools` 的 retrieve 前重讀 KnowledgeAccess、
+重驗有效期、比對授權快照與當前渠道上下文。沿用 knowledge.search 的回傳檢查。
+移除 -k 篩選後 21 通過，exit 0。上述拒絕案例外呼均為零，合法對照僅一次。
+測試使用合成授權、範圍工廠與檢索接入端，已送出的請求無法撤回。
+
+沿用「檢查環境與界線」命令及環境，以下均為修正提交的本機結果。
+
+- 六目錄及 ownership、knowledge 回歸 783 通過，exit 0。三個 DB 目錄因缺連線 206 略過，exit 0。靜態檢查、inventory unittest、兩個 Node 檢查與 git diff --check 均 exit 0。
+- 全倉非 DB 3537 通過、24 失敗，exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本的 gateway_contract 32 通過、24 失敗，exit 1，仍見 RECEIPT_MISSING。兩邊 FAILED 名單排序後 diff exit 0。
+- 同上節 #316 隔離副本兩套測試合計 55 通過，exit 0。#316 仍 OPEN，未併入 run_turn。共享售後提案與收據限制未解。未驗 hosted、真實整合或部署，未交審。
+
+### 2026-12-21 續驗｜operation_once 跨渠道重新試算
+
+基線 `80ccda6cb0d52ba12d154cf065406cba338f3953`。LINE 取消逾時後，語音渠道
+以同一旅客、訂單與內容取得新試算。靜態定位如下。
+
+- `services/aftercare/service.py::Aftercare._claim` 依 business_key 讀回既有動作並比對 business_hash。命中時回傳原 id 與狀態，execute 不呼叫 provider。
+- 原 `services/aftercare/thread_tools.py::_ThreadAftercare._claim` 同時要求 p.id 等於 a.preview_id 及本次 preview。新試算 ID 不同，查詢必為空，會拒絕原操作。
+- 回歸案例 `5cfd1d3906f0f586af26dd43b34747688f3a5598` 的 `tests/db/full_v1_aftercare/test_thread_tools_pg.py` 使用正式 store_transaction、session_grant 與 Aftercare，外部來源及供應商為合成資料。斷言語音渠道未授權時拒絕，授權後查回原 UNKNOWN，改費用同鍵拒絕，資料庫保留一筆且只呼叫 submit 一次。`python -m pytest -q -rs tests/db/full_v1_aftercare/test_thread_tools_pg.py --disable-warnings` 略過 1，exit 0。缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL，未能動態重現。
+- 修正 `9545529fd70a0f3232897322dadece920b131fbf` 只在原服務判定重播後允許同 tenant、同 Work 的本次試算，重驗原鍵、明示的 replay_of、完整試算摘要及現行授權。首次送出仍綁原 preview_id。既有動作與批准不變，未新增執行器。此路徑僅讀取既有狀態，UNKNOWN 的供應商查核仍由原 reconcile 處理。
+
+沿用「檢查環境與界線」環境與命令。修正版本售後 28 通過、上述 PG 案例 1 略過，exit 0。
+六目錄與 ownership、knowledge 合計 783 通過，三個 DB 目錄 206 略過，均 exit 0。
+validate_repository、full_v1_inventory、inventory unittest（11 通過）、check_secret_hygiene、
+eng09_preflight、兩項 Node 檢查及 git diff --check 均 exit 0。PG 行為待 hosted 實測。
+
+`python -m pytest tests --ignore=tests/db -q --disable-warnings --tb=short` 通過 3537、失敗 24，
+exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本僅跑
+`tests/full_v1/voice/gateway_contract`，通過 32、失敗 24，exit 1。兩版 FAILED 名單排序後
+diff exit 0，仍見 RECEIPT_MISSING。#316 `8a920bfe2a3c1fe66858f276f51e412686834bfb`
+仍 OPEN。共用 AgentOutput、check_tool_result 尚未支援售後提案與收據，待 Supervisor 協調。
+context_policy、trusted_execution、durable_gap 既有未驗項沿用上節。未驗 hosted、真實整合或部署。
+
+### 2026-12-21 續驗｜context_policy、operation_once 同版提案的交易歸屬
+
+基線 `dd4e24c38ee0af1ba6af0367a9ac71fe05c77643`。原本每筆收據通過
+`check_tool_result` 後，`services/conversations/context.py::_accepted_receipts`
+只檢查 task 與 business_key 互相對應。兩者同時換掉時，同一 proposal 與
+proposal_revision 仍會指向兩筆交易。修正後在目前可見的收據內核對該版提案的唯一
+task，沿用原 task 對 business_key、request_hash 的檢查。這只驗證投影一致性，
+不能據此推論供應商實際只收到一次請求。
+
+- `e8b0d0ba83bfbe5aa44211e533e79643977849ec` 執行 `python -m pytest -q tests/full_v1/booking/test_agent_context.py -k accepted_proposal_revision --tb=short`，2 失敗、2 通過，exit 1。相同摘要與更換摘要兩種衝突都未拒絕。
+- `acb748364df36e7706328e1ba98258ac0b209600` 執行 `python -m pytest -q tests/full_v1/booking/test_agent_context.py --disable-warnings`，20 通過，exit 0。合成收據逐筆合法，兩種順序合併皆拒絕衝突。原筆 UNKNOWN 後補查成功、獨立提案皆保留兩張收據。
+- 同修正版沿用「檢查環境與界線」命令。六目錄與 ownership、knowledge 787 通過，三個 DB 目錄 206 略過（缺連線），均 exit 0。靜態檢查、inventory unittest、兩項 Node 檢查與 git diff --check 均 exit 0。#316 隔離副本合跑 test_agent_orchestration.py 和 test_travel_tools.py 共 55 通過，exit 0。
+- 同修正版 `python -m pytest tests --ignore=tests/db -q --disable-warnings --tb=short` 3541 通過、24 失敗，exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本只跑 tests/full_v1/voice/gateway_contract，32 通過、24 失敗，exit 1。兩份 FAILED 清單排序後 diff exit 0，皆見 RECEIPT_MISSING，待 connectors owner 核對。
+- trusted_execution 與 durable_gap 未驗項沿用前節。#316 `8a920bfe2a3c1fe66858f276f51e412686834bfb` 仍 OPEN，售後 AgentOutput、check_tool_result 仍待共用契約寫入者協調。未驗 hosted、真實服務或部署，未交審。
+
+### 2026-12-21 續驗｜context_policy、operation_once 重建最新訂位收據
+
+基線 `9abde7253b4cccf8814706329596b10ff2642373` 的 build_agent_context 保留每張收據。
+#316 `8a920bfe2a3c1fe66858f276f51e412686834bfb` 的 View 要求每個任務只提供最新觀察，
+其測試以 writes[-1] 模擬。原分支沒有從儲存重建此投影的入口。本輪新增讀取能力，
+未修改 #316，也未將它接入正式渠道。多個不同任務仍由服務端決定查詢範圍。
+
+- 程式與測試 `eeb278fe69385a037d43636c796a6fc61978973f`。在原 store_transaction 呼叫
+  `services/conversations/context.py::read_booking_receipts`，鎖主線、核對現行 BOOK grant。
+  `db/repository/execution_repository.py::booking_receipt_history` 使用 migration 0015、0005
+  的 conversation_event 和 outbox_event，以 tenant、Thread、事件、task 關聯，限定 Case、
+  Work 與主線版本。缺少或重複 Thread.ToolResult 時停止，避免退回舊的 UNKNOWN。
+  依主線序號及內容摘要核對原 binding、提案與操作，所有可見歷程通過檢查後才按 task
+  保留最後一筆。無外呼、無新執行器，不將供應商受理推論為完成。
+- 測試 `tests/full_v1/booking/test_agent_context.py::test_latest_booking_receipt_projection`
+  涵蓋 UUID 逆序、跨渠道、其他旅客與資源、缺列、重複、錯置、舊版本與提案衝突。
+  `tests/db/full_v1_execution/test_agent_replay.py::test_booking_receipt_restart_and_revocation`
+  以合成事件經正式 repository 寫入，檢查換連線及撤權。缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL，
+  此案例略過，尚無 PostgreSQL 通過證據。
+- 沿用「檢查環境與界線」的 #316 隔離副本做相容性測試。在 test_line_voice_and_timeout
+  的 for event, row 迴圈前加入下列斷言，測試檔與 tests/full_v1/execution/test_travel_tools.py
+  合跑 55 通過，exit 0。使用實際 run_turn 產生的事件與 outbox payload，儲存與供應商為模擬。
+
+```python
+    from services.conversations.context import _latest_booking_receipts
+    b = dict(state["view"].binding, thread_revision=state["history"]["revision"])
+    assert _latest_booking_receipts(b, zip(state["history"]["events"][3:], writes, strict=True)) == [ScopedReceipt(b, **writes[-1])]
+```
+
+同一程式版本沿用「檢查環境與界線」命令。六目錄與 ownership、knowledge 共 798 通過，
+三個 DB 目錄 207 略過，均 exit 0。validate_repository、check_secret_hygiene、eng09_preflight、
+full_v1_inventory、inventory unittest、兩項 Node 檢查與 git diff --check 均 exit 0。
+`python -m pytest tests --ignore=tests/db -q --disable-warnings --tb=short` 通過 3552、失敗 24，
+exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本只跑
+tests/full_v1/voice/gateway_contract，通過 32、失敗 24，exit 1。兩份 FAILED 清單排序後
+diff exit 0，均見 RECEIPT_MISSING，仍待 connectors 寫入者核對。
+
+trusted_execution、durable_gap 既有未驗項沿用前節。#316 仍 OPEN，待合入後串接唯一
+run_turn。共用 AgentOutput 與 check_tool_result 的售後契約待 Supervisor 協調。
+未驗 hosted、真實 SDK、供應商、瀏覽器與部署，未交審。
+
+### 2026-12-21 續驗｜operation_once 補查不得改寫受理快照或重開終態
+
+基線 `235a966b18ce0061c5d42a55ecddd74fa17fc0e4`，程式與測試
+`5047603d865bb5eaa845b4b7fd7c42b997e96759`。#316
+`8a920bfe2a3c1fe66858f276f51e412686834bfb` 的 run_turn 在 UNKNOWN 補查時取用
+old.accepted、old.operation，record 以新 attempt 寫回原快照。舊投影只比對 task、鍵與
+request_hash，單筆符合 check_tool_result 的後續觀察仍可置換提案、版次或政策，
+也可將 SUCCEEDED／FAILED 退回 UNKNOWN。
+
+- services/conversations/context.py 的 _latest_booking_receipts 在可見範圍內按主線序號
+  核對同 task 的 accepted 與 operation，終態後拒收新觀察。此檢查只適用有序訂位歷程，
+  不限制通知重試。原鍵多次查核仍未知時保留最新收據。
+- 沿用「檢查環境與界線」環境。`python -m pytest -q tests/full_v1/booking/test_agent_context.py -k booking_history --tb=short --disable-warnings`
+  舊版 5 失敗、1 通過，exit 1，均為未拒絕矛盾歷程。修正後移除篩選執行整檔 37 通過，
+  exit 0。以合成主線和 outbox 輸入正式投影。依前節重跑 #316 隔離驗證 55 通過，exit 0。
+- 六目錄與 ownership、knowledge 共 804 通過，三個 DB 目錄 207 略過，均 exit 0。
+  缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL。validate_repository、check_secret_hygiene、
+  eng09_preflight、full_v1_inventory、inventory unittest、兩項 Node 檢查及 git diff --check 均 exit 0。
+- `python -m pytest tests --ignore=tests/db -q --disable-warnings --tb=short` 3558 通過、24 失敗，
+  exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本跑
+  tests/full_v1/voice/gateway_contract 為 32 通過、24 失敗，exit 1。FAILED 清單排序後
+  diff exit 0，兩者均見 RECEIPT_MISSING。待 connectors 寫入者核對。
+
+context_policy、trusted_execution、durable_gap 的整合缺口沿用前節。#316 仍 OPEN，
+共用售後契約尚未擴充。未驗本版 hosted、瀏覽器、真實服務及部署，未交審。
+
+### 2026-12-21 續驗｜context_policy 回放前核對原始事件
+
+基線 `205525532bf273b1f209ac08d614dfef3bc42f04`，程式與測試
+`e16d6ef4ba0936bf6a5be9d9d1c55d3b83d21f93`。conversation_repository.replay
+按主體與案件核對來源授權，但精簡投影不含 work、consent、approval。當傳入的
+latest_events 包含同案其他 Work、同意或批准事件時，舊 _message_refs 仍會解析文字。
+
+- services/conversations/context.py 的 read_agent_events 在 store_transaction 內鎖定主線，
+  依 PostgresIdentityLinkReader 核對當前 grant，透過 execution_repository.agent_event_envelopes
+  讀取 replay 允許的原始事件，與 build_agent_context 共用 _is_message。
+  services/execution/travel_tools.py 在讀文字及送模型前都重建可見集合。
+- 沿用「檢查環境與界線」環境。將本版最小案例套至基線，
+  `python -m pytest -q tests/full_v1/execution/test_travel_tools.py -k rechecks_envelope --tb=short --disable-warnings`
+  三項未拒絕，exit 1。修正後移除篩選整檔 24 通過，exit 0。以合成 replay、事件列與
+  身分讀取邊界呼叫正式 replay_messages。正式 grant、LINE 轉語音及撤權測試見
+  tests/db/full_v1_execution/test_agent_replay.py，本機缺資料庫連線，未驗 PG 行為。
+- 依前述命令重跑六目錄與 ownership、knowledge，807 通過，三個 DB 目錄 207 略過，
+  均 exit 0。隔離加入 #316 `8a920bfe2a3c1fe66858f276f51e412686834bfb` 的 agent.py 和
+  test_agent_orchestration.py，後者與 test_travel_tools.py 共 58 通過，exit 0。
+  validate_repository、check_secret_hygiene、eng09_preflight、full_v1_inventory、
+  inventory unittest、兩項 Node 檢查、git diff --check 均 exit 0。
+- `python -m pytest tests --ignore=tests/db -q --disable-warnings --tb=short` 3561 通過、
+  24 失敗，exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離執行
+  tests/full_v1/voice/gateway_contract，32 通過、24 失敗，exit 1。FAILED 清單排序後
+  diff exit 0，兩者均見 RECEIPT_MISSING，待 connectors 寫入者核對。
+- [程式錨點 hosted run](https://github.com/ajoe734/travel-ai-platform/actions/runs/50732098864)
+  尚在排隊。trusted_execution、operation_once、durable_gap 整合缺口沿用前節。
+  #316 尚未合入，售後共用契約待協調。未驗真實 SDK、供應商、瀏覽器與部署，未交審。
+
+### context_policy｜可見訊息未變時也要核對主線版本
+
+基線 `18de59452605af85fa364aeade232b9a5efc2538`，修正與測試
+`6ea73bf0c60c1694246040b074da13d7395a6243`。若兩次讀取之間新增內部事件，
+即使 current 回傳舊快照、可見文字參照也未改變，ResponsesModel 送出前仍須拒絕。
+read_agent_events 在主線鎖內與 booking_receipt_history 共用
+db/repository/execution_repository.py 的 assert_thread_revision。
+
+- 沿用「檢查環境與界線」命令與環境。基線加入最小案例執行
+  `python -m pytest -q tests/full_v1/execution/test_travel_tools.py -k checks_thread_revision --tb=short --disable-warnings`，
+  版本前進未拒絕，1 失敗、1 通過，exit 1。修正後移除篩選，26 通過，exit 0。
+  使用合成主線查詢結果與 SDK，驗證過期時零次呼叫、版本一致時一次。
+- 六目錄與 ownership、knowledge 共 809 通過，exit 0。三個 DB 目錄 207 略過，
+  exit 0，缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL。test_agent_replay.py 已加入
+  真實 repository 寫入內部收據後新舊版本的對照，尚未驗證 PostgreSQL。
+- 隔離加入 #316 `8a920bfe2a3c1fe66858f276f51e412686834bfb` 的兩個檔案，
+  同跑 test_agent_orchestration.py 與 test_travel_tools.py，60 通過，exit 0。
+  validate_repository、check_secret_hygiene、eng09_preflight、full_v1_inventory、
+  inventory unittest、兩項 Node 檢查、git diff --check 均 exit 0。
+- 全倉非 DB 加 `--tb=short` 為 3563 通過、24 失敗，exit 1。隔離 dev
+  `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 的 gateway_contract 為 32 通過、
+  24 失敗，exit 1。排序 FAILED 清單的 diff exit 0，仍見 RECEIPT_MISSING。
+  #316 尚未合入，售後 AgentOutput 與 check_tool_result 仍待共用契約寫入者協調。
+  trusted_execution、operation_once、durable_gap 未完成整合，未驗真實模型、供應商、
+  瀏覽器、部署或外部驗收。
+
+### context_policy、trusted_execution｜主線未前進時的案件改版與人工接手
+
+基線 `9cdd0e75c1bf9eb59bc786534f1c0deea4b5ff59`，程式與測試
+`13010e5a5ec30614b895fd14c353040fd71d4dd4`。同一主線與有效 grant 下，
+read_agent_events、read_booking_receipts 原先未自行比對案件與 Work，也未核對回覆租約。
+services/conversations/context.py 的 _authorize_read 現透過 locked_lease 取得主線鎖，
+以 db/repository/execution_repository.py 的 assert_agent_revisions 核對同租戶案件、
+需求、owner、Work 版本及歸屬，再驗 grant 與 check_ai_reply。這只保護 Agent 讀取，
+執行權、批准及交易期限仍須在派送時檢查。
+
+- 沿用「檢查環境與界線」環境及命令。基線加入新案例後執行
+  `python -m pytest -q tests/full_v1/execution/test_travel_tools.py -k changed_case --tb=short`，
+  6 失敗、1 通過、26 未選取，exit 1。修正後移除篩選並加 `--disable-warnings`，
+  33 通過，exit 0。模擬資料庫讀值與有效 grant，驗證兩入口拒絕過期版本、舊 epoch
+  與缺少 Work，並保留有效讀取。test_agent_replay.py 增加正式 PG 對照，未實跑。
+- 六目錄與 ownership、knowledge 816 通過，exit 0。DB 三目錄 207 略過，exit 0，
+  缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL。隔離匯入 #316
+  `8a920bfe2a3c1fe66858f276f51e412686834bfb` 兩檔合跑 test_agent_orchestration.py
+  與 test_travel_tools.py，67 通過，exit 0。validate_repository、check_secret_hygiene、
+  eng09_preflight、full_v1_inventory、inventory unittest、兩項 Node 及 diff --check 均 exit 0。
+- 全倉非 DB 加 `--tb=short`，3570 通過、24 失敗，exit 1。隔離 dev
+  `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 的 gateway_contract 32 通過、24 失敗，
+  exit 1。排序 FAILED 清單 diff exit 0，兩者均見 RECEIPT_MISSING。
+  #316 仍 OPEN，FV1-EXECUTION-TOOLS-DEV-3 已 blocked。待 Supervisor 協調 Gateway
+  及售後共用契約寫入者，operation_once、durable_gap 仍缺整合驗證。本版未確認 hosted，
+  未驗真實 SDK、供應商、瀏覽器、部署或外部驗收。
+
+### trusted_execution｜查價期限與共用工具擴充
+
+- 基線 `0f40acd3349294484e9a3397e382a853853d8db6` 加入
+  `tests/full_v1/execution/test_travel_tools.py` 的期限回歸後，以「檢查環境與界線」
+  的 Python 執行 `python -m pytest -q tests/full_v1/execution/test_travel_tools.py -k quote_deadline --tb=short`，
+  4 失敗，exit 1。決策期限已到仍查價，庫存或價格到期仍查場次，查完場次後價格到期仍查設備。
+  `89162d2ef71967f89f124750aa2c69a189f79b60` 的 ReadTools 在各次讀取前核對決策與庫存期限，
+  QuoteCatalog.refresh 在每次庫存查詢前核對價格期限。模擬時鐘與供應商，核對實際呼叫次數。
+  同命令移除篩選並加 `--disable-warnings`，37 通過，exit 0。
+- 共用契約已有寫入者 Codex2。隔離匯出上述修正版，覆入 #316
+  `8a920bfe2a3c1fe66858f276f51e412686834bfb` 的 agent.py、test_agent_orchestration.py
+  及 #321 `7cfae1a2f8619d4c47ffcff39b7f85eda2ea5818` 的 thread-scope.schema.json、
+  thread_scope.py、test_thread_scope.py。加入本輪案例後以同工具測試命令改用
+  `-k 'gateway_uses or schema_extension'`，4 失敗，exit 1。gateway_tools 查無改期說明，
+  ResponsesModel 仍放行三種尚無派送路由的提案。#316 run_turn 對其餘工具會進入訂位分支。
+- 修正 `1975cb4128dcbd3d9017b006d97432d4249985cc` 讓 SDK 結果、模型 schema 與 Gateway
+  共用已接通的工具清單。隔離重跑 4 通過，exit 0。隔離執行
+  `python -m pytest -q --disable-warnings tests/full_v1/{booking/test_agent_orchestration,execution/test_travel_tools,contracts/test_thread_scope}.py --tb=short`
+  82 通過，exit 0。這項保護限於 ResponsesModel，待 #316、#321 合入才可在唯一 run_turn
+  逐動作分派、重驗授權與回寫收據。尚未對模型開放改期、取消及退款。
+- 以修正 SHA 沿用「檢查環境與界線」命令。六目錄加 ownership、knowledge 823 通過，
+  exit 0。DB 三目錄缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL，207 略過，exit 0。
+  全倉非 DB 加 `--tb=short`，3577 通過、24 失敗，exit 1。隔離 dev
+  `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 的 gateway_contract 32 通過、24 失敗，
+  exit 1。排序 FAILED 清單 diff exit 0，兩邊均見 RECEIPT_MISSING。
+  validate_repository、check_secret_hygiene、eng09_preflight、full_v1_inventory、
+  inventory unittest、兩項 Node 及 diff --check 均 exit 0。
+- #316、#321 的 validate 仍失敗，#327 `a96ee111eeaa1ef242065bc80d36c90f0a7ce25f`
+  的變更清單未包含 connectors/voice_gateway/boundary.py。待 Supervisor 協調該檔修復。
+  context_policy、operation_once、durable_gap 的跨領域整合仍待驗。本輪未確認 hosted、
+  瀏覽器、真實 SDK、供應商、金流或部署，正式整合交 VOICE-E2E-TRAVEL-01。
+
+### 2026-12-21｜UCV-05 單一 Agent 派送、受理與重啟
+
+本節接續前述四項驗收。合入 dev `ddda20e2b1db0f6289d568dae004f8f48100ed64` 後，
+共用契約已提供售後工具與收據。先前 #316、#321 和 Gateway 阻塞紀錄保留供追溯。
+以下是開發證據，候選與合併後驗收另由 PR 和同版工作流記錄。
+
+| 驗收項 | 觸發、修正與證據 | 驗證界線 |
+| --- | --- | --- |
+| context_policy | `services/conversations/context.py` 的 read_agent_events、read_tool_receipts 依原事件與 outbox 重建。test_agent_replay.py 換連線及渠道重讀，保留原案授權，拒絕過期版本、撤權與缺失配對。test_agent_context.py 排除備註及其他案件。 | PG 用合成主線。模型用注入的 Responses client 測試替身。 |
+| trusted_execution | `5fa33d6b9ba56f416586032d63b8a16de2239080` 的 run_turn 對三種售後提案誤走訂位。依前輪重現，test_aftercare_never_consumes_booking_authority 三例失敗。`714d48c9d0c8b531bd5bc822ae5e75eacece29a3` 起按目的分派，`da4922c73a77eb56f66dfeaf5fc791e0d2e6ac18` 接 AgentAftercare，`50523eb186c2084944e87051fd42839935ed6c71` 對齊模型及 Gateway。test_submit_denied_before_provider 核對撤權、版本與資源不符時無 action、零外送。 | 渠道權限、當前試算與領域來源由服務端注入。實際帳號、權限和營運可用性未驗。 |
+| operation_once | test_thread_tools_pg.py 用正式 Aftercare、兩條連線及供應商替身驗證改期、取消、退款。競爭只送一次，重連後 PENDING 等待，UNKNOWN 以原鍵查核，退款核對原付款保留與已退金額。訂位透過 _Dispatch 在 TX1 寫 ACCEPTED，以 task 作收據、attempt 作證據，TX2 另記觀察。 | 受理僅證明本地工作已派送至執行流程。外部完成、查證與通知各有獨立證據，收到聯絡不等於接受。 |
+| durable_gap | test_execution_worker_and_lifecycle.py 驗等待、排程、失效與重啟，test_conversation_ownership.py 驗人工接手。補齊訂位中斷、背景查核與 webhook 未回寫的缺口，使用原租約、fence、Thread 與 outbox。 | 現有執行器可復原這些情境，未發現需要第二執行器或 Temporal 遷移的缺口。未增加 OSS 元件。 |
+
+- `e5415ef66c2a70e3c25a2ff1e5b39a74d9e36566` 的 [hosted 50758481217](https://github.com/ajoe734/travel-ai-platform/actions/runs/50758481217)
+  在 Ubuntu 24.04、PostgreSQL 16 執行 repository-validation.yml 三個 job 皆成功。
+  非 DB 3776、DB 1093 通過，含售後外部成功後 TX2 回滾、重新連線與雙連線競爭。此版尚無後續訂位修正。
+- 以「檢查環境與界線」的 Python 執行
+  `python -m pytest -q tests/full_v1/booking/test_agent_orchestration.py --tb=short --disable-warnings`。
+  `4c1ad725d2d5ca9747078779d0794ec61c4a392c` 加 `-k booking_crash`，派送中斷後無收據，1 失敗，exit 1。
+  `9581e7912a6cf71463cf161ff8b60c2cf1b7adb5` 整檔 38 通過，exit 0。切換渠道重提只返回受理，補查呼叫原鍵一次。
+- `bdc5541b6d7994dd3504c5eca7e295f3822b312b` 加 `-k background_booking`，背景查核未產生新觀察，1 失敗，exit 1。
+  `e20bfdd494ff9ca57ef1bee02cf98f62ac5e71dd` 由 FulfillmentService._project_booking_check 回寫，
+  以同參數改跑 tests/full_v1/booking，252 通過，exit 0。
+  `d92d2f4afe8dfd21d8b5568a4e3fdb47c20a7a5a` 加 `-k pending_booking_webhook`，2 通過，exit 0。
+  模擬儲存與供應商邊界，正式 worker、原鍵、主線驗證及模型工具路由均參與，驗證接受與拒絕後跨渠道讀回不再外呼。
+- Linux、Python 3.12.3、pytest 8.3.4、Node 24.22.3。沿用「檢查環境與界線」命令，
+  e20bfdd 全倉非 DB 加 `--tb=short` 3778 通過，d92d2f4 六目錄加 ownership、knowledge
+  875 通過，皆 exit 0。d92d2f4 本機 DB 三目錄缺連線，222 略過，exit 0。
+  訂位 Agent 的中斷與 webhook 組合在本機使用儲存替身，與正式 PG 的 worker、重建及售後案例分列。
+  VM 未啟動服務。未跑瀏覽器、真實 SDK、電話、供應商、金流或部署，正式整合交 VOICE-E2E-TRAVEL-01。
+
+### PR #361 退修補驗（人工接手後交還 AI）
+
+Antigravity 審查 `2d4012f1e300dba0659569d8da8d974b6688c560`。原送出時的
+`operation.ownership` 保留為歷史證據，交還 AI 後執行權版本已遞增。
+`AgentAftercare._check_lookup` 若要求兩版相等，重新取得權限者無法補查。
+同步 dev `1d31f8a9eddb4cf58878eb46a07a36ed0f98200a` 後，
+`f9d4482d0ed34a833bdae0dc4458cd95188898fa` 保留舊產品碼並加入 PG 重現，
+[push](https://github.com/ajoe734/travel-ai-platform/actions/runs/50762902664)
+與 [PR](https://github.com/ajoe734/travel-ai-platform/actions/runs/50762912531) 僅供定位。
+修正 commit 為 `5fcb49ab3d4d7da23432e4c9790068445438acc9`。
+
+| 驗收項 | 正式路徑與回歸 |
+| --- | --- |
+| context_policy | `run_turn` 經 `_snapshot`、`read_tool_receipts` 由語音讀回 LINE 原案，最終收據仍綁原提案與原版本。 |
+| trusted_execution | `_check_lookup` 移除對歷史執行權的相等要求。保留渠道、資源、`remedy_guard` 版本與交易核對、`check_ai_submission` 當前雙重歸屬。舊執行權拒絕。 |
+| operation_once | `test_agent_aftercare_restart[HANDOFF-…]` 涵蓋取消、改期、退款。逾時後人工持有時零補查，交還後同鍵一次 submit、一次 lookup，核對唯一 remedy_action、SUCCEEDED 收據與退款保留額。 |
+| durable_gap | 使用既有 `apply_thread_event`、`take_over_work`、`return_work_to_ai` 與重連，驗證 owner_epoch 1 → 5、owner_revision 0 → 2。無新增執行器或依賴。 |
+
+Linux、Python 3.12.3、pytest 8.3.4。本機以
+`python -m pytest tests/full_v1/aftercare/test_thread_tools.py -q -k lookup --tb=short`
+對修正前產品碼注入合成租約、時鐘及授權來源，正式查核在 UNKNOWN、SUBMITTED
+均拋 PermissionError（2 失敗，exit 1）。修正後整檔 5 通過（exit 0）。
+`python -m pytest -q --disable-warnings tests/db/full_v1_{booking,execution,aftercare}`
+缺本機 PG 連線，225 略過（exit 0）。正式 schema 由 hosted
+`pytest tests/db -v` 驗證。最終候選完整 SHA、同版 CI、各項命令及結果記於
+[PR #361](https://github.com/ajoe734/travel-ai-platform/pull/361)。
+僅合成渠道證據與模擬外部來源，未跑真實供應商、電話、模型、金流、瀏覽器或部署。

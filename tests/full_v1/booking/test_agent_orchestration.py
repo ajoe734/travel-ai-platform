@@ -11,6 +11,7 @@ from jsonschema import ValidationError
 
 from services.authorization.errors import AuthorizationError
 from services.conversations import agent, ownership
+from services.execution import thread_receipts
 from services.conversations.context import ScopedEvent, ScopedReceipt
 from services.conversations.identity_link import CurrentIdentityLink
 from tests.full_v1.booking import test_quote_revision as booking
@@ -45,7 +46,7 @@ def run(monkeypatch):
     history["sessions"][2]["case"] = case
     for event in history["events"]:
         event["case"] = case
-    state = dict(history=history, now=SENT_AT, read_tool=Mock())
+    state = dict(conn=conn, service=svc, history=history, now=SENT_AT, read_tool=Mock())
     writes = []
     db_execute = conn.execute.side_effect
     session = Mock()
@@ -90,7 +91,7 @@ def run(monkeypatch):
     monkeypatch.setattr(agent.threads, "lock_thread", lambda c, t: agent.threads.scope(c))
     monkeypatch.setattr(agent.threads, "_history", lambda *args: history)
     monkeypatch.setattr(agent.threads, "append_event", append)
-    monkeypatch.setattr(agent.outbox_inbox_repository, "append_next_outbox_event",
+    monkeypatch.setattr(thread_receipts.outbox_inbox_repository, "append_next_outbox_event",
                         lambda c, **kw: writes.append(kw["payload"]))
 
     def turn(output, change=lambda: None):
@@ -117,7 +118,8 @@ def test_line_voice_and_timeout(run):
     assert all(result["binding"][k] == original[k] for k in ("thread", "case", "work"))
     assert (connector.create_booking.call_count, connector.lookup_booking.call_count) == (1, 0)
     assert state["context"]["latest_events"] == [ref(41)["id"], ref(43)["id"]]
-    assert writes[0]["result"] == result
+    assert writes[0]["result"]["status"] == "ACCEPTED"
+    assert writes[1]["result"] == result
     switch(False)
     assert turn({"tool": "booking.propose"}) == result
     assert (connector.create_booking.call_count, connector.lookup_booking.call_count) == (1, 0)
@@ -157,7 +159,7 @@ def test_replay_never_resends_or_probes_known_result(run, pending):
     for name in ("booking.propose", "receipt.lookup"):
         assert turn({"tool": name}) == result
         assert (connector.create_booking.call_count, connector.lookup_booking.call_count) == (1, 0)
-    assert len(writes) == 1 and execution.record_attempt.call_count == 1
+    assert len(writes) == 2 and execution.record_attempt.call_count == 1
 
 
 @pytest.mark.parametrize("field", ["tenant_id", "subject", "identity_grant", "owner_epoch", "confirmed",
@@ -221,7 +223,7 @@ def test_outstanding_receipt_blocks_changed_proposal_and_revoked_read(run):
     assert turn({"tool": "booking.propose"}) == result
     with pytest.raises(PermissionError):
         turn({"tool": "receipt.lookup"}, lambda: state["scope"]["link"].update(revoked_at=SENT_AT))
-    assert len(writes) == 1 and execution.record_attempt.call_count == 1
+    assert len(writes) == 2 and execution.record_attempt.call_count == 1
     assert (connector.create_booking.call_count, connector.lookup_booking.call_count) == (1, 0)
 
 
@@ -308,3 +310,90 @@ def test_tx1_wait_exhausts_dispatch_lease(run):
     execution.claim_new_task_for_dispatch.assert_not_called()
     execution.record_attempt.assert_not_called()
     assert not writes and (connector.create_booking.call_count, connector.lookup_booking.call_count) == (0, 0)
+
+
+@pytest.mark.parametrize("action", ["reschedule", "cancel", "refund"])
+def test_aftercare_never_consumes_booking_authority(run, action):
+    turn, switch, state, writes, connector, execution, _ = run
+    switch(True)
+    connector.create_booking.side_effect = TimeoutError
+    with pytest.raises((ValueError, PermissionError)):
+        turn({"tool": f"aftercare.{action}.propose"})
+    connector.create_booking.assert_not_called()
+    execution.claim_new_task_for_dispatch.assert_not_called()
+    state["read_tool"].assert_not_called()
+    assert not writes
+
+
+def test_booking_crash_before_result_keeps_accepted_for_voice_lookup(run):
+    turn, switch, state, writes, connector, execution, task = run
+    connector.create_booking.side_effect = RuntimeError("worker interrupted")
+    with pytest.raises(RuntimeError, match="worker interrupted"):
+        turn({"tool": "booking.propose"})
+    assert [w["result"]["status"] for w in writes] == ["ACCEPTED"]
+    accepted = writes[0]["result"]
+    assert accepted["receipt"] == accepted["task"]
+    assert accepted["evidence_ref"]["id"] == execution.record_attempt.call_args.kwargs["attempt_id"]
+    switch(True)
+    state["now"] = LATER
+    assert turn({"tool": "booking.propose"}) == accepted
+    running = dict(task, status="EXECUTING", lease_fence_token=1)
+    leased = dict(running, lease_fence_token=2)
+    execution.acquire_lease.return_value = leased
+    execution.get_execution_task.side_effect = [running, leased]
+    execution.list_attempts_for_task.return_value.append(
+        dict(fence_token=2, id=ref(81)["id"], request_hash=task["request_hash"]))
+    connector.lookup_booking.side_effect = TimeoutError
+    assert turn({"tool": "receipt.lookup"})["status"] == "UNKNOWN"
+    assert connector.create_booking.call_count == 1
+    assert connector.lookup_booking.call_args_list == [call(booking.TENANT, task["business_key"])]
+
+
+def test_background_booking_lookup_projects_original_receipt(run, monkeypatch):
+    turn, switch, state, writes, connector, execution, task = run
+    connector.create_booking.side_effect = TimeoutError
+    turn({"tool": "booking.propose"})
+    original = writes[0]
+    monkeypatch.setattr(thread_receipts.execution_repository, "accepted_thread_operation",
+                        lambda *a, **kw: (thread_receipts.payload_hash(original["result"]), original))
+    unknown = dict(task, status="UNKNOWN")
+    leased = dict(unknown, lease_fence_token=2)
+    execution.acquire_lease.return_value = leased
+    execution.get_execution_task.side_effect = [unknown, leased]
+    connector.lookup_booking.side_effect = TimeoutError
+    state["service"].reconcile_booking(None, tenant_id=booking.TENANT, task_id=task["id"],
+                                        holder="background", now=LATER)
+    assert [w["result"]["status"] for w in writes] == ["ACCEPTED", "UNKNOWN", "UNKNOWN"]
+    assert writes[-1]["result"]["receipt"]["id"] == execution.record_attempt.call_args.kwargs["attempt_id"]
+    assert writes[-1]["accepted"] == original["accepted"]
+    assert connector.create_booking.call_count == connector.lookup_booking.call_count == 1
+
+
+@pytest.mark.parametrize("outcome, status", [("CONFIRMED", "SUCCEEDED"), ("REJECTED", "FAILED")])
+def test_pending_booking_webhook_projects_terminal_receipt(run, monkeypatch, outcome, status):
+    turn, switch, state, writes, connector, execution, task = run
+    connector.create_booking.return_value = Pending("external", task["business_key"], "WAIT", ("ev",), SENT_AT)
+    turn({"tool": "booking.propose"})
+    original = writes[0]
+    monkeypatch.setattr(thread_receipts.execution_repository, "accepted_thread_operation",
+                        lambda *a, **kw: (thread_receipts.payload_hash(original["result"]), original))
+    waiting = dict(task, status="WAITING", lease_fence_token=1)
+    execution.get_execution_task.side_effect = [waiting]
+    execution.acquire_lease.return_value = dict(waiting, lease_fence_token=2)
+    inbox = booking.service.outbox_inbox_repository
+    monkeypatch.setattr(inbox, "record_inbound_event",
+                        Mock(return_value=inbox.InboxOutcome(inbox.InboxOutcome.CREATED, None)))
+    monkeypatch.setattr(inbox, "mark_inbox_processed", Mock())
+    booking.service.work_repository.create_completion_evidence.return_value = {"id": ref(91)["id"]}
+    result = state["service"].process_booking_webhook(
+        state["conn"], tenant_id=booking.TENANT, task_id=task["id"], event_id=ref(92)["id"],
+        producer="supplier", source_event_id="event-1", outcome=outcome, external_ref="external", now=LATER)
+    assert result["applied"]
+    assert [w["result"]["status"] for w in writes] == ["ACCEPTED", "PENDING", status]
+    assert writes[-1]["accepted"] == original["accepted"]
+    if outcome == "CONFIRMED":
+        assert writes[-1]["result"]["evidence_ref"]["id"] == ref(91)["id"]
+    switch(True)
+    assert turn({"tool": "receipt.lookup"}) == writes[-1]["result"]
+    assert connector.create_booking.call_count == 1
+    connector.lookup_booking.assert_not_called()
