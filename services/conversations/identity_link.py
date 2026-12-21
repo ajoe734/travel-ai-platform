@@ -37,6 +37,63 @@ class CurrentIdentityLink:
 
 IdentityLinkReader = Callable[[], CurrentIdentityLink]
 
+# Contact clues are deliberately not identity proof.  A caller that has only a
+# phone number, e-mail address, display name or device correlation may ask
+# public questions, but must not select a private resource by inference.
+PUBLIC_IDENTITY_ACCESS = frozenset({"PUBLIC"})
+PRIVATE_IDENTITY_ACCESS = frozenset({
+    "ORDER", "PAYMENT", "ADDRESS", "RECORDING", "INTERNAL_NOTE",
+})
+
+
+def identity_challenge_state(
+    challenge: Mapping[str, Any], *, tenant_id: str, now: str,
+    expected: Mapping[str, Any] | None = None,
+) -> str:
+    """Classify one server-issued challenge without treating contact clues as proof.
+
+    ``expected`` is the trusted channel/conversation/subject tuple.  Supplying
+    an OTP or an authenticated-session assertion for another tuple is a
+    mismatch, not a reusable verification.  The function has no persistence
+    side effect: issuance, verification and revocation writers keep their
+    append-only audit records, while every effect boundary recomputes this
+    state from the current snapshot.
+    """
+    try:
+        _validate("IdentityChallenge", challenge, tenant_id)
+        instant = _time(now)
+        if expected is not None and any(challenge[key] != expected[key] for key in
+                                        ("conversation", "channel_identity", "subject")):
+            return "MISMATCH"
+        if instant >= _time(challenge["expires_at"]):
+            return "EXPIRED"
+        if challenge["verified_at"] is None or challenge["evidence_ref"] is None:
+            return "ISSUED"
+        if not _time(challenge["issued_at"]) <= _time(challenge["verified_at"]) < _time(challenge["expires_at"]):
+            return "MISMATCH"
+    except (KeyError, TypeError, ValueError, ValidationError):
+        return "MISMATCH"
+    return "VERIFIED"
+
+
+def require_identity_access(
+    access: str, *, challenge: Mapping[str, Any], tenant_id: str, now: str,
+    expected: Mapping[str, Any] | None = None,
+) -> None:
+    """Enforce the pre-verification public-only gate.
+
+    This is intentionally narrow: a verified challenge alone does not grant a
+    resource.  Private access still requires ``authorize_current_link`` and
+    its grant/case/resource/purpose binding immediately before the effect.
+    """
+    if access in PUBLIC_IDENTITY_ACCESS:
+        return
+    if access not in PRIVATE_IDENTITY_ACCESS:
+        raise IdentityLinkDenied("identity access class")
+    if identity_challenge_state(challenge, tenant_id=tenant_id, now=now,
+                                expected=expected) != "VERIFIED":
+        raise IdentityLinkDenied("unverified identity is public-only")
+
 
 def authorize_current_link(
     binding: Mapping[str, Any], *, tenant_id: str, read_current: IdentityLinkReader,
