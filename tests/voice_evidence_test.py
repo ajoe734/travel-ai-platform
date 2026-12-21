@@ -1,0 +1,221 @@
+"""只在 tmp_path 建立合成資料。實測格式正例也不代表有供應商操作。"""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from scripts import full_v1_evidence as shared
+from scripts import verify_travel_voice as voice
+
+SHA = "a" * 40
+KEYS = ("operational_acceptance_sha", "real_channels", "native_voice_media",
+        "ragflow_measurements", "design_and_devices", "release_matrix", "canary_recovery")
+CASES = tuple(f"UCV-AT-{n:03}" for n in range(1, 13))
+
+
+def write(path, obj):
+    path.write_text(json.dumps(obj), encoding="utf-8")
+
+
+def bundle(directory, simulated=False):
+    matrix = shared.read_matrix(require_index=True)
+    rows = []
+    for key in KEYS + CASES:
+        case = f"tests/test_journey.py::test_result[{key}]"
+        binding = dict(id=key, project="travel-ai-platform", candidate_sha=SHA,
+                       tenant_id="tenant-a", run_id="run-1", case=case, entry="travel",
+                       environment="simulation" if simulated else "supplier_test",
+                       data_source="fixture" if simulated else "real_provider")
+        rows.append(dict(**binding, receipt=f"{key}.json", status="passed",
+                         expected=matrix[key]["expected"] if key in CASES else key,
+                         observed="synthetic observation"))
+        refs = {name: f"ref-{key}-{name}" for name in voice.REQUIRED_REFS.get(key, voice.UCV_REFS)}
+        data = dict(**binding, refs=refs, log=f"{case} PASSED [100%]")
+        if key == "native_voice_media":
+            refs["gateway_sha"] = "b" * 40
+            data.update(phone_source="fixture" if simulated else "sip_pbx",
+                        webrtc_source="fixture" if simulated else "webrtc")
+        if key in CASES:
+            links = dict(tenant_id="tenant-a", thread_id=f"thread-{key}",
+                         case_id=f"case-{key}", operation_ref=f"op-{key}")
+            data.update(links)
+            data["events"] = [
+                dict(**links, channel="line", channel_session_id="text", event_id="e1", owner_epoch=1),
+                dict(**links, channel="phone", channel_session_id="voice", event_id="e2",
+                     owner_epoch=2, media_source="fixture" if simulated else "pstn"),
+            ]
+        write(directory / f"{key}.json", data)
+    write(directory / "rows.json", rows)
+    return directory / "rows.json"
+
+
+def run(path, code, sha=SHA):
+    before = {p: p.read_bytes() for p in path.parent.iterdir()}
+    result = subprocess.run([sys.executable, str(Path(voice.__file__)), sha, str(path)],
+                            cwd=path.parent, capture_output=True, text=True, check=False)
+    assert result.returncode == code, result.stdout + result.stderr
+    assert before == {p: p.read_bytes() for p in path.parent.iterdir()}
+    if code == 2:
+        return result.stderr
+    report = json.loads(result.stdout)
+    assert report["external_acceptance"] == "external_pending"
+    assert "synthetic observation" not in result.stdout
+    assert "PASSED" not in result.stdout
+    return report
+
+
+@pytest.mark.parametrize("simulated", [False, True])
+def test_structure_never_grants_acceptance(tmp_path, simulated):
+    report = run(bundle(tmp_path, simulated), int(simulated))
+    assert report["structure_complete"] and report["gaps"] == {}
+    assert report["mode"] == ("simulation" if simulated else "supplier_test_claim")
+
+
+@pytest.mark.parametrize("key", KEYS + CASES)
+def test_each_required_row(tmp_path, key):
+    path = bundle(tmp_path)
+    write(path, [row for row in json.loads(path.read_text()) if row["id"] != key])
+    assert "missing_id" in run(path, 1)["gaps"][key]
+
+
+@pytest.mark.parametrize("suffix", [".log", ".txt"])
+def test_raw_receipt_preserves_other_gaps(tmp_path, suffix):
+    path = bundle(tmp_path)
+    rows = json.loads(path.read_text())
+    rows = [row for row in rows if row["id"] != "UCV-AT-012"]
+    row = next(row for row in rows if row["id"] == "UCV-AT-001")
+    row.update(receipt=f"job{suffix}", run_attempt=1, job="validate")
+    (tmp_path / row["receipt"]).write_text(
+        "##[group]Run actions/checkout@v4\n"
+        "[command]/usr/bin/git log -1 --format='%H'\n"
+        f"'{SHA}'\n##[endgroup]\n{row['case']} PASSED [100%]\n",
+        encoding="utf-8",
+    )
+    write(path, rows)
+    report = run(path, 1)
+    assert not report["structure_complete"]
+    assert report["gaps"] == {
+        "UCV-AT-001": ["travel_json_receipt_required"],
+        "UCV-AT-012": ["missing_id"],
+    }
+    assert len(report["structurally_valid"]) == 17
+
+
+def test_missing_files_and_version(tmp_path):
+    assert "rows.json" in run(tmp_path / "rows.json", 2)
+    path = bundle(tmp_path)
+    assert "SHA" in run(path, 2, SHA[:12])
+    assert len(run(path, 1, "c" * 40)["gaps"]) == 19
+    (tmp_path / "UCV-AT-002.json").unlink()
+    assert "receipt_missing" in run(path, 1)["gaps"]["UCV-AT-002"]
+
+
+@pytest.mark.parametrize(("field", "value", "issue"), [
+    ("candidate_sha", "c" * 40, "receipt_sha_mismatch"),
+    ("project", "drts-fleet-platform", "invalid_project"),
+    ("tenant_id", "other", "tenant_id_mismatch"),
+    ("environment", "simulation", "environment_mismatch"),
+    ("data_source", "fixture", "data_source_mismatch"),
+    ("id", "UCV-AT-007", "id_mismatch"),
+    ("run_id", "other", "run_id_mismatch"),
+    ("log", "tests/test_journey.py::test_result[UCV-AT-006] FAILED", "failed"),
+    ("events", [], "missing_events"),
+    ("refs", {}, "missing_ref_operation_receipt"),
+])
+def test_receipt_must_match_claim(tmp_path, field, value, issue):
+    path = bundle(tmp_path)
+    receipt = tmp_path / "UCV-AT-006.json"
+    write(receipt, {**json.loads(receipt.read_text()), field: value})
+    assert issue in run(path, 1)["gaps"]["UCV-AT-006"]
+
+
+@pytest.mark.parametrize("field", ["tenant_id", "case_id", "thread_id", "operation_ref"])
+def test_cross_channel_continuation(tmp_path, field):
+    path = bundle(tmp_path)
+    receipt = tmp_path / "UCV-AT-006.json"
+    data = json.loads(receipt.read_text())
+    data["events"][1][field] = "other"
+    write(receipt, data)
+    assert f"events[1].{field}_mismatch" in run(path, 1)["gaps"]["UCV-AT-006"]
+
+
+@pytest.mark.parametrize("source", ["fixture", "SIP_TEST", "ARI loopback", "mock", "pstn fixture"])
+def test_fake_media_even_with_real_provider_claim(tmp_path, source):
+    path = bundle(tmp_path)
+    native = tmp_path / "native_voice_media.json"
+    write(native, {**json.loads(native.read_text()), "phone_source": source})
+    receipt = tmp_path / "UCV-AT-001.json"
+    data = json.loads(receipt.read_text())
+    data["events"][1]["media_source"] = source
+    write(receipt, data)
+    gaps = run(path, 1)["gaps"]
+    assert "invalid_phone_source" in gaps["native_voice_media"]
+    assert "events[1].invalid_media_source" in gaps["UCV-AT-001"]
+
+
+def test_duplicate_and_invalid_input(tmp_path):
+    path = bundle(tmp_path)
+    rows = json.loads(path.read_text())
+    write(path, rows + [rows[0], {"id": "foreign"}])
+    report = run(path, 1)
+    assert report["invalid_rows"] == [21]
+    assert "duplicate_id" in report["gaps"][KEYS[0]]
+    path.write_text('[{"id":"x","id":"y"}]')
+    assert "duplicate_json_field" in run(path, 2)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("media_source", "SIP_TEST"), ("simulated", True), ("source_project", "DRTS"),
+])
+def test_conflicting_provenance(tmp_path, field, value):
+    path = bundle(tmp_path)
+    receipt = tmp_path / "native_voice_media.json"
+    write(receipt, {**json.loads(receipt.read_text()), field: value})
+    assert "unexpected_field" in run(path, 1)["gaps"]["native_voice_media"]
+
+
+@pytest.mark.parametrize(("field", "value", "issue"), [
+    ("channel_session_id", "text", "invalid_channel_session_id"),
+    ("event_id", "e1", "invalid_event_id"),
+    ("channel", "web", "missing_text_voice"),
+    ("owner_epoch", True, "invalid_owner_epoch"),
+])
+def test_channel_event_integrity(tmp_path, field, value, issue):
+    path = bundle(tmp_path)
+    receipt = tmp_path / "UCV-AT-006.json"
+    data = json.loads(receipt.read_text())
+    data["events"][1][field] = value
+    write(receipt, data)
+    assert any(item.endswith(issue) for item in run(path, 1)["gaps"]["UCV-AT-006"])
+
+
+def test_matching_foreign_claims_and_environment_drift(tmp_path):
+    path = bundle(tmp_path)
+    rows = json.loads(path.read_text())
+    for row, changes in zip(rows[1:], [
+        {"project": "drts-fleet-platform"}, {"environment": "production"},
+        {"data_source": "fixture"}, {"tenant_id": "tenant-b"},
+    ]):
+        row.update(changes)
+        receipt = tmp_path / row["receipt"]
+        write(receipt, {**json.loads(receipt.read_text()), **changes})
+    write(path, rows)
+    gaps = run(path, 1)["gaps"]
+    assert "invalid_project" in gaps["real_channels"]
+    assert "invalid_environment" in gaps["native_voice_media"]
+    assert "invalid_data_source" in gaps["ragflow_measurements"]
+    assert "tenant_scope_mismatch" in gaps["design_and_devices"]
+
+
+def test_missing_evidence_with_all_nineteen_rows_present(tmp_path):
+    path = bundle(tmp_path)
+    for key in KEYS:
+        receipt = tmp_path / f"{key}.json"
+        write(receipt, {**json.loads(receipt.read_text()), "refs": {}})
+    report = run(path, 1)
+    assert report["structurally_valid"] == list(CASES)
+    assert set(report["gaps"]) == set(KEYS)
+    for issues in report["gaps"].values():
+        assert any(item.startswith("missing_ref_") for item in issues)
