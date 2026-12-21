@@ -16,6 +16,10 @@ run_attempt 須為正整數或無前導零的正整數字串。雙方明列時�
 059 另需供應商測試或正式環境收據的 非空 account_scope。
 operations 陣列必須恰含 read、write、verify、transfer 各一次，順序不限。
 缺項逐一列為 missing_operation_<名稱>，重複、未知或格式錯誤亦保留 external_pending。
+047 需 device_test 或 production 的非模擬資料來源，以及收據的
+external_evidence: ["mobile_device"]；060 同樣需實機環境與
+external_evidence: ["physical_keyboard", "zoom", "no_audio"]。同一收據可
+同時保存兩列的外證；缺項或模擬成功均保留 external_pending。
 歸屬索引、清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕該份輸入。
 三者均拒絕未加引號的 NaN、Infinity、-Infinity，包含巢狀欄位。
 
@@ -40,6 +44,11 @@ ROOT = Path(__file__).resolve().parents[1]
 MATRIX = ROOT / "docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md"
 INDEX = ROOT / "docs/verification/full-v1-traceability.json"
 EXTERNAL_OPERATIONS = ("read", "write", "verify", "transfer")
+DEVICE_EVIDENCE = {
+    "V1-AT-047": ("mobile_device",),
+    "V1-AT-060": ("physical_keyboard", "zoom", "no_audio"),
+}
+DEVICE_ENVIRONMENTS = ("device_test", "production")
 STATUSES = ("passed", "failed", "skipped", "not_run", "external_pending")
 PYTEST_RESULT = re.compile(r"(?<!\S)(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?=$|\s)")
 PYTEST_PROGRESS = re.compile(r"\s+\[\s*\d+%\]\s*$")
@@ -66,7 +75,7 @@ def present(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def read_matrix(path=MATRIX, index=INDEX):
+def read_matrix(path=MATRIX, index=INDEX, *, require_index=False):
     matrix = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         cells = [cell.strip() for cell in line.split("|")]
@@ -81,7 +90,10 @@ def read_matrix(path=MATRIX, index=INDEX):
         raise ValueError("矩陣編號缺漏或未知")
     for spec in matrix.values():
         spec["spec_source"] = str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
-    # 歸屬索引為選填，僅補充任務歸屬，不能用它推定通過。
+    # 裸矩陣讀取可不帶歸屬索引，供既有歸屬相容性檢查使用；正式入口
+    # 則必須同時讀取 V1 與 UCV 的完整索引，不能把前 60 項當成完整驗收。
+    if require_index and not index.exists():
+        raise ValueError("正式驗收缺少跨渠道驗收索引")
     if index.exists():
         document = parse_evidence_json(index.read_bytes())
         owners = document["acceptance"]
@@ -116,6 +128,8 @@ def read_matrix(path=MATRIX, index=INDEX):
             matrix[key] = {"features": spec["features"], "scenario": spec["scenario"],
                            "expected": spec["expected"], "definitions": spec["definitions"],
                            "spec_source": source}
+    if require_index and set(matrix) != v1_ids | ucv_ids:
+        raise ValueError("正式驗收編號缺漏或未知")
     return matrix
 
 
@@ -408,6 +422,29 @@ def check_row(row, spec, sha, prepared, cache, bindings, json_claims, directory)
         if issues:
             return "external_pending", issues, None
 
+    if actual == "passed" and row["id"] in DEVICE_EVIDENCE:
+        if (row["environment"] not in DEVICE_ENVIRONMENTS
+                or receipt.get("environment") != row["environment"]):
+            issues.append("missing_external_device_environment")
+        data_source = row["data_source"].casefold()
+        if any(marker in data_source for marker in ("fixture", "mock", "synthetic", "合成")):
+            issues.append("missing_external_device_source")
+        evidence = receipt.get("external_evidence")
+        valid_list = isinstance(evidence, list)
+        if not valid_list:
+            evidence = []
+        required = DEVICE_EVIDENCE[row["id"]]
+        allowed = {item for values in DEVICE_EVIDENCE.values() for item in values}
+        counts = Counter(item for item in evidence if item in required)
+        issues.extend(f"missing_external_evidence_{item}" for item in required if not counts[item])
+        issues.extend(f"duplicate_external_evidence_{item}" for item in required if counts[item] > 1)
+        if not valid_list:
+            issues.append("invalid_external_evidence")
+        elif any(item not in allowed for item in evidence):
+            issues.append("invalid_external_evidence")
+        if issues:
+            return "external_pending", issues, None
+
     source = {"receipt": str(path.relative_to(directory)), "candidate_sha": receipt["candidate_sha"],
               "raw_sha256": receipt["raw_sha256"]}
     for field in BINDING_FIELDS:
@@ -485,7 +522,7 @@ def main():
     args = parser.parse_args()
     try:
         rows = parse_evidence_json(args.manifest.read_bytes())
-        report = audit(rows, args.sha, args.manifest.parent, read_matrix())
+        report = audit(rows, args.sha, args.manifest.parent, read_matrix(require_index=True))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     print(json.dumps(report, ensure_ascii=False, indent=2))

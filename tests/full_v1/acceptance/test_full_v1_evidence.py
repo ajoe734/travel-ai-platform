@@ -33,6 +33,14 @@ def sample(tmp_path):
     receipt = dict(candidate_sha=SHA, run_id="synthetic-1",
                    log="\n".join(f"{r['case']} PASSED    [  1%]" for r in rows))
     write(tmp_path / "run.json", receipt)
+    device_rows = [row for row in rows if row["id"] in ("V1-AT-047", "V1-AT-060")]
+    for row in device_rows:
+        row.update(environment="device_test", data_source="physical device interaction",
+                   receipt="device.json")
+    write(tmp_path / "device.json",
+          dict(receipt, run_id="synthetic-device", environment="device_test",
+               external_evidence=["mobile_device", "physical_keyboard", "zoom", "no_audio"],
+               log="\n".join(row["case"] + " PASSED [100%]" for row in device_rows)))
     external = next(row for row in rows if row["id"] == "V1-AT-059")
     external.update(environment="supplier_test", receipt="supplier.json")
     write(tmp_path / "supplier.json",
@@ -132,7 +140,8 @@ def test_missing_row_field(tmp_path, sample, field):
 def test_file_or_summary_is_insufficient(tmp_path, sample, log):
     rows, receipt = sample
     write(tmp_path / "run.json", dict(receipt, log=log))
-    assert audit(tmp_path, rows)["counts"]["passed"] == 1
+    # 047／060 和 059 各有獨立、完整的外部收據；主共用收據不足時只剩這三列。
+    assert audit(tmp_path, rows)["counts"]["passed"] == 3
 
 
 def test_conflicting_results_and_wrong_expectation(tmp_path, sample):
@@ -149,6 +158,38 @@ def test_mock_cannot_prove_real_channel(tmp_path, sample):
     row = next(r for r in rows if r["id"] == "V1-AT-059")
     row.update(environment="mock", receipt="run.json")
     assert audit(tmp_path, rows)["counts"]["external_pending"] == 1
+
+
+@pytest.mark.parametrize("key, required", [
+    ("V1-AT-047", ["mobile_device"]),
+    ("V1-AT-060", ["physical_keyboard", "zoom", "no_audio"]),
+])
+def test_mock_cannot_prove_physical_device_interaction(tmp_path, sample, key, required):
+    rows, _ = sample
+    row = next(row for row in rows if row["id"] == key)
+    row.update(environment="mock", data_source="fixture", receipt="run.json")
+    report = audit(tmp_path, rows)
+    result = next(item for item in report["rows"] if item["id"] == key)
+    assert result["status"] == "external_pending"
+    assert "missing_external_device_environment" in result["issues"]
+    assert "missing_external_device_source" in result["issues"]
+    for item in required:
+        assert f"missing_external_evidence_{item}" in result["issues"]
+
+
+@pytest.mark.parametrize("key, evidence, expected", [
+    ("V1-AT-047", [], ["missing_external_evidence_mobile_device"]),
+    ("V1-AT-060", ["physical_keyboard"],
+     ["missing_external_evidence_zoom", "missing_external_evidence_no_audio"]),
+])
+def test_missing_physical_device_evidence_stays_external_pending(tmp_path, sample, key, evidence, expected):
+    rows, _ = sample
+    payload = json.loads((tmp_path / "device.json").read_text(encoding="utf-8"))
+    write(tmp_path / "device.json", {**payload, "external_evidence": evidence})
+    report = audit(tmp_path, rows)
+    result = next(item for item in report["rows"] if item["id"] == key)
+    assert result["status"] == "external_pending"
+    assert set(result["issues"]) >= set(expected)
 
 
 def test_empty_and_invalid_input(tmp_path):

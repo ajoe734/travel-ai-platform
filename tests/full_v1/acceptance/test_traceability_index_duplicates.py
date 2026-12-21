@@ -77,3 +77,15 @@ def test_cli_rejects_duplicate_ownership(tmp_path, isolated, ambiguous_index, sa
     assert result.returncode == 2
     assert "duplicate_json_field" in result.stderr
     assert not result.stdout
+
+
+def test_cli_rejects_missing_cross_channel_index(tmp_path, isolated, sample):
+    _, index, script = isolated
+    index.unlink()
+    manifest = tmp_path / "rows.json"
+    write(manifest, sample[0])
+    result = subprocess.run([sys.executable, script, SHA, manifest], cwd=tmp_path,
+                            capture_output=True, text=True)
+    assert result.returncode == 2
+    assert "正式驗收缺少跨渠道驗收索引" in result.stderr
+    assert not result.stdout

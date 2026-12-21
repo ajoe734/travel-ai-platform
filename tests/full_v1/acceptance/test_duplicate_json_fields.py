@@ -51,8 +51,9 @@ def test_duplicate_receipt(tmp_path, sample, field, invalid_first):
     assert process.returncode == 1
     assert "private-marker" not in process.stdout + process.stderr
     report = json.loads(process.stdout)
-    assert not report["complete"] and report["counts"]["passed"] == 1
-    assert [gap["issues"] for gap in report["gaps"]] == [["duplicate_json_field"]] * (len(evidence.read_matrix()) - 1)
+    # 047／060 與 059 使用獨立外部收據，破損的共用收據不得影響它們。
+    assert not report["complete"] and report["counts"]["passed"] == 3
+    assert [gap["issues"] for gap in report["gaps"]] == [["duplicate_json_field"]] * (len(evidence.read_matrix()) - 3)
 
 
 def test_nested_identical_escaped_keys(tmp_path, sample):

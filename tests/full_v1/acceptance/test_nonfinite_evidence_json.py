@@ -40,13 +40,14 @@ def test_invalid_constant(tmp_path, isolated, sample, target, nested, token):
 
     assert result.returncode == 1
     report = json.loads(result.stdout)
-    assert not report["complete"] and report["counts"]["passed"] == 1
-    assert len(report["gaps"]) == len(evidence.read_matrix()) - 1
+    assert not report["complete"] and report["counts"]["passed"] == 3
+    assert len(report["gaps"]) == len(evidence.read_matrix()) - 3
     assert [row["id"] for row in report["rows"]] == [row["id"] for row in sample[0]]
     for row in report["rows"]:
-        if row["id"] == "V1-AT-059":
+        if row["id"] in {"V1-AT-047", "V1-AT-059", "V1-AT-060"}:
             assert row["status"] == "passed" and not row["issues"]
-            assert row["evidence"]["run_id"] == "synthetic-2"
+            if row["id"] == "V1-AT-059":
+                assert row["evidence"]["run_id"] == "synthetic-2"
         else:
             assert row["status"] == "not_run"
             assert row["issues"] == ["invalid_json_constant"]

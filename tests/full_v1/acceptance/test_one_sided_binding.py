@@ -22,7 +22,7 @@ def test_invalid_binding_only_affects_references(tmp_path, sample, side, field, 
         receipt[field] = value
         write(tmp_path / "run.json", receipt)
         affected = {row["id"] for row in rows if row["receipt"] == "run.json"}
-        assert len(affected) == len(evidence.read_matrix()) - 1
+        assert len(affected) == len(evidence.read_matrix()) - 3
 
     report = audit(tmp_path, rows)
     assert audit(tmp_path, rows[::-1]) == report
