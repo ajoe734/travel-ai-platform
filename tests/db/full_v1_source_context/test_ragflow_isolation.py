@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import psycopg
+from psycopg.pq import TransactionStatus
 import pytest
 
 from connectors.ragflow import (
@@ -268,6 +269,7 @@ def _remote_doc(
     revision: int,
     payload: DocumentPayload,
     *,
+    instance_id: str,
     source_revision: str = "rev-1",
     channel: str = "LINE",
     service_id: str = "room-deluxe",
@@ -276,15 +278,25 @@ def _remote_doc(
     source_context_purpose: str = "guest_terms",
     visibility: str = "traveler_visible",
     status: str = "1",
+    operation_key: str | None = None,
 ) -> dict:
+    op_key = operation_key or ragflow_sync.build_sync_operation_key(
+        tenant_id=tenant_id,
+        source_id=source_id,
+        revision=revision,
+        instance_id=instance_id,
+        dataset_id=dataset_id,
+    )
+    remote_name = ragflow_sync.build_remote_document_name(payload.document_name, op_key)
     return {
         "id": doc_id,
         "dataset_id": dataset_id,
-        "name": payload.document_name,
+        "name": remote_name,
         "run": "DONE",
         "status": status,
         "chunk_count": 2,
         "meta_fields": {
+            "operation_key": op_key,
             "tenant_id": tenant_id,
             "store_id": tenant_id,
             "source_id": source_id,
@@ -505,7 +517,8 @@ def test_sync_reconcile_drift_recovery_unknown_retry_and_cross_tenant_zero_leak(
         content_bytes=content,
     )
 
-    with session.command(session.switch(a["store"])) as ctx:
+    scope_a = session.switch(a["store"])
+    with session.command(scope_a) as ctx:
         ragflow_sync.register_tenant_dataset(
             ctx,
             instance_id=inst,
@@ -546,79 +559,92 @@ def test_sync_reconcile_drift_recovery_unknown_retry_and_cross_tenant_zero_leak(
             )
         assert bad_tr.requests == []
 
-        # Finding 4: 上傳回應遺失（TimeoutError）→ DB 耐久記錄 UNKNOWN；重試先 GET list 對帳接回 doc_id 零重複 POST
-        doc_id = f"doc-{uuid4().hex[:8]}"
-        lost_ing = RagflowIngestionConnector(
+    op_key = ragflow_sync.build_sync_operation_key(
+        tenant_id=a["store"],
+        source_id=source_id,
+        revision=rev,
+        instance_id=inst,
+        dataset_id=ds_a,
+    )
+    remote_name = ragflow_sync.build_remote_document_name(payload.document_name, op_key)
+
+    # Finding 4: 上傳回應遺失（TimeoutError）→ 交易外執行、DB 耐久記錄 UNKNOWN；重試先 GET list 對帳接回確證遠端檔名零重複 POST
+    doc_id = f"doc-{uuid4().hex[:8]}"
+    lost_ing = RagflowIngestionConnector(
+        _boundary(a["store"], inst, ds_a, cred_a),
+        transport=_FakeSyncTransport([TimeoutError("lost response")]),
+    )
+    lost = ragflow_sync.sync_source_document(
+        session,
+        scope_a,
+        source_id=source_id,
+        revision=rev,
+        instance_id=inst,
+        dataset_id=ds_a,
+        channel="LINE",
+        service_id="room-deluxe",
+        language="zh-TW",
+        purpose="POLICY",
+        source_context_purpose="guest_terms",
+        visibility="traveler_visible",
+        document_payload=payload,
+        approval_id=aid,
+        approved_at=ts_approved,
+        effective_from=EFF_FROM,
+        effective_until=EFF_UNTIL,
+        ingestion_connector=lost_ing,
+    )
+    assert lost["status"] == "UNKNOWN"
+    assert lost["upload_state"] == "UNKNOWN"
+    retry_tr = _FakeSyncTransport(
+        [
+            _sync_ok({"docs": [{"id": doc_id, "name": remote_name, "size": len(content)}]}),
+            _sync_ok({"id": doc_id}),
+            _sync_ok({}),
+        ]
+    )
+    synced = ragflow_sync.sync_source_document(
+        session,
+        scope_a,
+        source_id=source_id,
+        revision=rev,
+        instance_id=inst,
+        dataset_id=ds_a,
+        channel="LINE",
+        service_id="room-deluxe",
+        language="zh-TW",
+        purpose="POLICY",
+        source_context_purpose="guest_terms",
+        visibility="traveler_visible",
+        document_payload=payload,
+        approval_id=aid,
+        approved_at=ts_approved,
+        effective_from=EFF_FROM,
+        effective_until=EFF_UNTIL,
+        ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds_a, cred_a), transport=retry_tr),
+    )
+    assert synced["index_state"] == "PENDING"
+    assert synced["ragflow_document_id"] == doc_id
+    assert not any(r.method == "POST" and "/documents" in r.url for r in retry_tr.requests)
+
+    # Finding 2: 遠端停用或 metadata 漂移禁止標 INDEXED 且 0 引用
+    drifted_doc = _remote_doc(
+        a["store"], doc_id, ds_a, source_id, rev, payload, instance_id=inst, status="0"
+    )
+    drifted = ragflow_sync.reconcile_document_index(
+        session,
+        scope_a,
+        source_id=source_id,
+        revision=rev,
+        ingestion_connector=RagflowIngestionConnector(
             _boundary(a["store"], inst, ds_a, cred_a),
-            transport=_FakeSyncTransport([TimeoutError("lost response")]),
-        )
-        lost = ragflow_sync.sync_source_document(
-            ctx,
-            source_id=source_id,
-            revision=rev,
-            instance_id=inst,
-            dataset_id=ds_a,
-            channel="LINE",
-            service_id="room-deluxe",
-            language="zh-TW",
-            purpose="POLICY",
-            source_context_purpose="guest_terms",
-            visibility="traveler_visible",
-            document_payload=payload,
-            approval_id=aid,
-            approved_at=ts_approved,
-            effective_from=EFF_FROM,
-            effective_until=EFF_UNTIL,
-            ingestion_connector=lost_ing,
-        )
-        assert lost["status"] == "UNKNOWN"
-        assert lost["upload_state"] == "UNKNOWN"
-        retry_tr = _FakeSyncTransport(
-            [
-                _sync_ok({"docs": [{"id": doc_id, "name": payload.document_name, "size": len(content)}]}),
-                _sync_ok({"id": doc_id}),
-                _sync_ok({}),
-            ]
-        )
-        synced = ragflow_sync.sync_source_document(
-            ctx,
-            source_id=source_id,
-            revision=rev,
-            instance_id=inst,
-            dataset_id=ds_a,
-            channel="LINE",
-            service_id="room-deluxe",
-            language="zh-TW",
-            purpose="POLICY",
-            source_context_purpose="guest_terms",
-            visibility="traveler_visible",
-            document_payload=payload,
-            approval_id=aid,
-            approved_at=ts_approved,
-            effective_from=EFF_FROM,
-            effective_until=EFF_UNTIL,
-            ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds_a, cred_a), transport=retry_tr),
-        )
-        assert synced["index_state"] == "PENDING"
-        assert synced["ragflow_document_id"] == doc_id
-        assert not any(r.method == "POST" and "/documents" in r.url for r in retry_tr.requests)
+            transport=_FakeSyncTransport([_sync_ok({"docs": [drifted_doc]})]),
+        ),
+    )
+    assert drifted["status"] == "FAILED"
+    assert drifted["index_state"] == "LAGGING"
 
-        # Finding 2: 遠端停用或 metadata 漂移禁止標 INDEXED 且 0 引用
-        drifted_doc = _remote_doc(
-            a["store"], doc_id, ds_a, source_id, rev, payload, status="0"
-        )
-        drifted = ragflow_sync.reconcile_document_index(
-            ctx,
-            source_id=source_id,
-            revision=rev,
-            ingestion_connector=RagflowIngestionConnector(
-                _boundary(a["store"], inst, ds_a, cred_a),
-                transport=_FakeSyncTransport([_sync_ok({"docs": [drifted_doc]})]),
-            ),
-        )
-        assert drifted["status"] == "FAILED"
-        assert drifted["index_state"] == "LAGGING"
-
+    with session.command(scope_a) as ctx:
         lag = ragflow_sync.knowledge_search(
             ctx,
             channel="LINE",
@@ -631,25 +657,27 @@ def test_sync_reconcile_drift_recovery_unknown_retry_and_cross_tenant_zero_leak(
         assert lag.status == "UNKNOWN"
         assert lag.reason_code == "INDEX_LAG"
 
-        # 修復遠端啟用與完整 metadata 後恢復 INDEXED
-        ok_doc = _remote_doc(a["store"], doc_id, ds_a, source_id, rev, payload, status="1")
-        reconciled = ragflow_sync.reconcile_document_index(
-            ctx,
-            source_id=source_id,
-            revision=rev,
-            ingestion_connector=RagflowIngestionConnector(
-                _boundary(a["store"], inst, ds_a, cred_a),
-                transport=_FakeSyncTransport([_sync_ok({"docs": [ok_doc]})]),
-            ),
-        )
-        assert reconciled["index_state"] == "INDEXED"
+    # 修復遠端啟用與完整 metadata 後恢復 INDEXED
+    ok_doc = _remote_doc(a["store"], doc_id, ds_a, source_id, rev, payload, instance_id=inst, status="1")
+    reconciled = ragflow_sync.reconcile_document_index(
+        session,
+        scope_a,
+        source_id=source_id,
+        revision=rev,
+        ingestion_connector=RagflowIngestionConnector(
+            _boundary(a["store"], inst, ds_a, cred_a),
+            transport=_FakeSyncTransport([_sync_ok({"docs": [ok_doc]})]),
+        ),
+    )
+    assert reconciled["index_state"] == "INDEXED"
 
+    with session.command(scope_a) as ctx:
         # 合法查詢
         ok_chunk = {
             "id": "c-1",
             "content": "入住時間為 15:00。",
             "document_id": doc_id,
-            "document_keyword": "checkin.txt",
+            "document_keyword": remote_name,
             "dataset_id": ds_a,
             "similarity": 0.9,
         }
@@ -744,7 +772,8 @@ def test_approval_derive_consent_channel_scope_and_visibility_isolation(stores, 
         content_bytes=content,
     )
 
-    with session.command(session.switch(a["store"])) as ctx:
+    scope_a = session.switch(a["store"])
+    with session.command(scope_a) as ctx:
         change_member(ctx, viewer.actor, login=login, role="VIEWER")
         change_member(ctx, operator.actor, login=login, role="OPERATOR")
         ragflow_sync.register_tenant_dataset(
@@ -756,79 +785,84 @@ def test_approval_derive_consent_channel_scope_and_visibility_isolation(stores, 
             base_url="http://ragflow.internal:9380",
             embedding_model="BAAI/bge-m3@BAAI",
         )
-        # 1. 僅讀同意（allow_derivation=False）不可同步
         ro_id, ro_rev = _seed_source(ctx, a, purpose="guest_terms", channel="WEB", allow_derivation=False)
         ro_aid, ro_ts = _seed_sync_approval(
             ctx, a, source_id=ro_id, revision=ro_rev, instance_id=inst, dataset_id=ds,
             channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
             source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
         )
-        with pytest.raises(PermissionError):
-            ragflow_sync.sync_source_document(
-                ctx, source_id=ro_id, revision=ro_rev, instance_id=inst, dataset_id=ds,
-                channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
-                source_context_purpose="guest_terms", visibility="traveler_visible",
-                document_payload=payload, approval_id=ro_aid, approved_at=ro_ts,
-                effective_from=EFF_FROM, effective_until=EFF_UNTIL,
-                ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_FakeSyncTransport([])),
-            )
-
-        # 2. 跨渠道（context_fact 限 LINE，嘗試同步 WEB）必拒
         line_id, line_rev = _seed_source(ctx, a, purpose="guest_terms", channel="LINE")
         web_aid, web_ts = _seed_sync_approval(
             ctx, a, source_id=line_id, revision=line_rev, instance_id=inst, dataset_id=ds,
             channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
             source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
         )
-        with pytest.raises(PermissionError):
-            ragflow_sync.sync_source_document(
-                ctx, source_id=line_id, revision=line_rev, instance_id=inst, dataset_id=ds,
-                channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
-                source_context_purpose="guest_terms", visibility="traveler_visible",
-                document_payload=payload, approval_id=web_aid, approved_at=web_ts,
-                effective_from=EFF_FROM, effective_until=EFF_UNTIL,
-                ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_FakeSyncTransport([])),
-            )
-
-        # 3. 隨機 uuid4() 當 approval_id 必拒
-        with pytest.raises(PermissionError):
-            ragflow_sync.sync_source_document(
-                ctx, source_id=line_id, revision=line_rev, instance_id=inst, dataset_id=ds,
-                channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
-                source_context_purpose="guest_terms", visibility="traveler_visible",
-                document_payload=payload, approval_id=str(uuid4()), approved_at=EFF_FROM,
-                effective_from=EFF_FROM, effective_until=EFF_UNTIL,
-                ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_FakeSyncTransport([])),
-            )
-
-        # 4. internal_note 合法同步與對帳
         source_id, rev = _seed_source(ctx, a, purpose="internal_note", channel="WEB")
         int_aid, int_ts = _seed_sync_approval(
             ctx, a, source_id=source_id, revision=rev, instance_id=inst, dataset_id=ds,
             channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
             source_context_purpose="internal_note", visibility="internal", payload=payload,
         )
-        doc_id = f"doc-int-{uuid4().hex[:8]}"
+
+    # 1. 僅讀同意（allow_derivation=False）不可同步
+    with pytest.raises(PermissionError):
         ragflow_sync.sync_source_document(
-            ctx, source_id=source_id, revision=rev, instance_id=inst, dataset_id=ds,
+            session, scope_a, source_id=ro_id, revision=ro_rev, instance_id=inst, dataset_id=ds,
             channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
-            source_context_purpose="internal_note", visibility="internal",
-            document_payload=payload, approval_id=int_aid, approved_at=int_ts,
+            source_context_purpose="guest_terms", visibility="traveler_visible",
+            document_payload=payload, approval_id=ro_aid, approved_at=ro_ts,
             effective_from=EFF_FROM, effective_until=EFF_UNTIL,
-            ingestion_connector=RagflowIngestionConnector(
-                _boundary(a["store"], inst, ds, cred),
-                transport=_FakeSyncTransport([_sync_ok([{"id": doc_id}]), _sync_ok({"id": doc_id}), _sync_ok({})]),
-            ),
+            ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_FakeSyncTransport([])),
         )
-        ragflow_sync.reconcile_document_index(
-            ctx, source_id=source_id, revision=rev,
-            ingestion_connector=RagflowIngestionConnector(
-                _boundary(a["store"], inst, ds, cred),
-                transport=_FakeSyncTransport([
-                    _sync_ok({"docs": [_remote_doc(a["store"], doc_id, ds, source_id, rev, payload, channel="WEB", source_context_purpose="internal_note", visibility="internal")]})
-                ]),
-            ),
+
+    # 2. 跨渠道（context_fact 限 LINE，嘗試同步 WEB）必拒
+    with pytest.raises(PermissionError):
+        ragflow_sync.sync_source_document(
+            session, scope_a, source_id=line_id, revision=line_rev, instance_id=inst, dataset_id=ds,
+            channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible",
+            document_payload=payload, approval_id=web_aid, approved_at=web_ts,
+            effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+            ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_FakeSyncTransport([])),
         )
+
+    # 3. 隨機 uuid4() 當 approval_id 必拒
+    with pytest.raises(PermissionError):
+        ragflow_sync.sync_source_document(
+            session, scope_a, source_id=line_id, revision=line_rev, instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible",
+            document_payload=payload, approval_id=str(uuid4()), approved_at=EFF_FROM,
+            effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+            ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_FakeSyncTransport([])),
+        )
+
+    # 4. internal_note 合法同步與對帳
+    int_op_key = ragflow_sync.build_sync_operation_key(
+        tenant_id=a["store"], source_id=source_id, revision=rev, instance_id=inst, dataset_id=ds,
+    )
+    int_remote_name = ragflow_sync.build_remote_document_name(payload.document_name, int_op_key)
+    doc_id = f"doc-int-{uuid4().hex[:8]}"
+    ragflow_sync.sync_source_document(
+        session, scope_a, source_id=source_id, revision=rev, instance_id=inst, dataset_id=ds,
+        channel="WEB", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+        source_context_purpose="internal_note", visibility="internal",
+        document_payload=payload, approval_id=int_aid, approved_at=int_ts,
+        effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+        ingestion_connector=RagflowIngestionConnector(
+            _boundary(a["store"], inst, ds, cred),
+            transport=_FakeSyncTransport([_sync_ok([{"id": doc_id}]), _sync_ok({"id": doc_id}), _sync_ok({})]),
+        ),
+    )
+    ragflow_sync.reconcile_document_index(
+        session, scope_a, source_id=source_id, revision=rev,
+        ingestion_connector=RagflowIngestionConnector(
+            _boundary(a["store"], inst, ds, cred),
+            transport=_FakeSyncTransport([
+                _sync_ok({"docs": [_remote_doc(a["store"], doc_id, ds, source_id, rev, payload, instance_id=inst, channel="WEB", source_context_purpose="internal_note", visibility="internal")]})
+            ]),
+        ),
+    )
 
     # VIEWER 無法提權、無法查詢 internal、且 RLS 隱藏 internal 文件列
     with viewer.command(viewer.switch(a["store"])) as ctx:
@@ -858,7 +892,7 @@ def test_approval_derive_consent_channel_scope_and_visibility_isolation(stores, 
             transport=_FakeRetrievalTransport([
                 _ret_ok([{
                     "id": "c-int", "content": "internal sop", "document_id": doc_id,
-                    "document_keyword": "sop.txt", "dataset_id": ds, "similarity": 0.88,
+                    "document_keyword": int_remote_name, "dataset_id": ds, "similarity": 0.88,
                 }])
             ]),
         )
@@ -899,7 +933,8 @@ def test_withdrawal_stops_retrieval_handles_5xx_recovery_and_preserves_order_ter
         content_bytes=content,
     )
 
-    with session.command(session.switch(a["store"])) as ctx:
+    scope_a = session.switch(a["store"])
+    with session.command(scope_a) as ctx:
         governance.consent(
             ctx, a["version"], "QUOTE", revision=1, evidence_ref="order-consent",
             allowed_until=datetime.now(timezone.utc) + timedelta(days=7),
@@ -917,56 +952,59 @@ def test_withdrawal_stops_retrieval_handles_5xx_recovery_and_preserves_order_ter
             channel="VOICE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
             source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
         )
-        doc_id = f"doc-wd-{uuid4().hex[:8]}"
-        ragflow_sync.sync_source_document(
-            ctx, source_id=source_id, revision=rev, instance_id=inst, dataset_id=ds,
-            channel="VOICE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
-            source_context_purpose="guest_terms", visibility="traveler_visible",
-            document_payload=payload, approval_id=aid, approved_at=ts_approved,
-            effective_from=EFF_FROM, effective_until=EFF_UNTIL,
-            ingestion_connector=RagflowIngestionConnector(
-                _boundary(a["store"], inst, ds, cred),
-                transport=_FakeSyncTransport([_sync_ok([{"id": doc_id}]), _sync_ok({"id": doc_id}), _sync_ok({})]),
-            ),
-        )
-        ragflow_sync.reconcile_document_index(
-            ctx, source_id=source_id, revision=rev,
-            ingestion_connector=RagflowIngestionConnector(
-                _boundary(a["store"], inst, ds, cred),
-                transport=_FakeSyncTransport([
-                    _sync_ok({"docs": [_remote_doc(a["store"], doc_id, ds, source_id, rev, payload, channel="VOICE")]})
-                ]),
-            ),
-        )
 
-        # 撤回時刪除遇 503 → 標為 WITHDRAW_PENDING、立即停止檢索
-        wd = ragflow_sync.withdraw_source_document(
-            ctx, source_id=source_id, revision=rev, purpose="guest_terms", reason="停止適用",
-            ingestion_connector=RagflowIngestionConnector(
-                _boundary(a["store"], inst, ds, cred),
-                transport=_FakeSyncTransport([_sync_ok({}), SyncHttpResponse(503, b"unavailable")]),
-            ),
-        )
-        assert wd["index_state"] == "WITHDRAW_PENDING"
-        assert wd["deleted"] is False
+    doc_id = f"doc-wd-{uuid4().hex[:8]}"
+    ragflow_sync.sync_source_document(
+        session, scope_a, source_id=source_id, revision=rev, instance_id=inst, dataset_id=ds,
+        channel="VOICE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+        source_context_purpose="guest_terms", visibility="traveler_visible",
+        document_payload=payload, approval_id=aid, approved_at=ts_approved,
+        effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+        ingestion_connector=RagflowIngestionConnector(
+            _boundary(a["store"], inst, ds, cred),
+            transport=_FakeSyncTransport([_sync_ok([{"id": doc_id}]), _sync_ok({"id": doc_id}), _sync_ok({})]),
+        ),
+    )
+    ragflow_sync.reconcile_document_index(
+        session, scope_a, source_id=source_id, revision=rev,
+        ingestion_connector=RagflowIngestionConnector(
+            _boundary(a["store"], inst, ds, cred),
+            transport=_FakeSyncTransport([
+                _sync_ok({"docs": [_remote_doc(a["store"], doc_id, ds, source_id, rev, payload, instance_id=inst, channel="VOICE")]})
+            ]),
+        ),
+    )
 
+    # 撤回時刪除遇 503 → TX1 耐久提交 WITHDRAW_PENDING、立即停止檢索
+    wd = ragflow_sync.withdraw_source_document(
+        session, scope_a, source_id=source_id, revision=rev, purpose="guest_terms", reason="停止適用",
+        ingestion_connector=RagflowIngestionConnector(
+            _boundary(a["store"], inst, ds, cred),
+            transport=_FakeSyncTransport([_sync_ok({}), SyncHttpResponse(503, b"unavailable")]),
+        ),
+    )
+    assert wd["index_state"] == "WITHDRAW_PENDING"
+    assert wd["deleted"] is False
+
+    with session.command(scope_a) as ctx:
         stopped = ragflow_sync.knowledge_search(
             ctx, channel="VOICE", purpose="POLICY", visibility="traveler_visible", query="退款",
             config=cfg, transport=_FakeRetrievalTransport([]),
         )
         assert stopped.status == "NO_ANSWER"
 
-        # 重試刪除恢復成功 → DELETED
-        retried = ragflow_sync.retry_pending_delete(
-            ctx, source_id=source_id, revision=rev,
-            ingestion_connector=RagflowIngestionConnector(
-                _boundary(a["store"], inst, ds, cred),
-                transport=_FakeSyncTransport([_sync_ok({}), _sync_ok({})]),
-            ),
-        )
-        assert retried["index_state"] == "DELETED"
-        assert retried["deleted"] is True
+    # 重試刪除恢復成功 → DELETED
+    retried = ragflow_sync.retry_pending_delete(
+        session, scope_a, source_id=source_id, revision=rev,
+        ingestion_connector=RagflowIngestionConnector(
+            _boundary(a["store"], inst, ds, cred),
+            transport=_FakeSyncTransport([_sync_ok({}), _sync_ok({})]),
+        ),
+    )
+    assert retried["index_state"] == "DELETED"
+    assert retried["deleted"] is True
 
+    with session.command(scope_a) as ctx:
         # 已成交條件與稽核證據保留不受影響
         assert service.order_terms(ctx, a["order"])["content"] == {"promise": "原條件"}
         proof = service.historical_evidence(ctx, a["order"], a["version"], 1, basis="BUSINESS")
@@ -1062,3 +1100,312 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
                 """,
                 (a["store"], source_id, rev, inst, ds, f"op-chk-2-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL),
             )
+
+
+def test_unknown_durability_second_connection_visibility_crash_recovery_and_strict_reconcile(
+    stores, conn, app_database_url
+):
+    """PG16 雙連線驗證：POST 前 TX1 已提交可見、崩潰後重開先對帳且 POST 總數為 1、嚴格比對與身分複核。"""
+    session, a, _, login = stores
+    inst = f"inst-dur-{uuid4().hex[:8]}"
+    ds = f"ds-dur-{uuid4().hex[:8]}"
+    cred = f"projects/ci/secrets/{ds}/versions/1"
+    content = b"check-in starts at 15:00"
+    payload = DocumentPayload(
+        document_name="checkin.txt",
+        source_uri="gs://travel-ci/dur/checkin.txt",
+        source_hash=sha256(content).hexdigest(),
+        mode="local",
+        content_bytes=content,
+    )
+
+    scope_a = session.switch(a["store"])
+    with session.command(scope_a) as ctx:
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=inst,
+            dataset_id=ds,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=cred,
+            base_url="http://ragflow.internal:9380",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        source_id, rev = _seed_source(ctx, a, purpose="guest_terms", channel="LINE", service_id="room-deluxe")
+        aid, ts_approved = _seed_sync_approval(
+            ctx,
+            a,
+            source_id=source_id,
+            revision=rev,
+            instance_id=inst,
+            dataset_id=ds,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            payload=payload,
+        )
+
+    expected_op_key = ragflow_sync.build_sync_operation_key(
+        tenant_id=a["store"],
+        source_id=source_id,
+        revision=rev,
+        instance_id=inst,
+        dataset_id=ds,
+    )
+    remote_name = ragflow_sync.build_remote_document_name(payload.document_name, expected_op_key)
+    remote_doc_id = f"doc-dur-{uuid4().hex[:8]}"
+    post_count = 0
+
+    with psycopg.connect(app_database_url) as conn2:
+        observer = StoreSession(conn2, organization_id=session.org, actor_id=session.actor)
+        obs_scope = observer.switch(a["store"])
+
+        class _SecondConnCheckingTransport:
+            def send(self, request: SyncHttpRequest) -> SyncHttpResponse:
+                nonlocal post_count
+                assert request.method == "POST" and "/documents" in request.url
+                post_count += 1
+                assert conn.info.transaction_status == TransactionStatus.IDLE
+                assert request.headers.get("X-Idempotency-Key") == expected_op_key
+                assert remote_name.encode("utf-8") in (request.body or b"")
+                # 由第二條獨立 PG 連線確認 TX1 意圖已提交且可見
+                with observer.command(obs_scope) as obs_ctx:
+                    visible = obs_ctx.conn.execute(
+                        """
+                        SELECT operation_key, upload_state, ragflow_document_id, index_state
+                        FROM ragflow_document_sync
+                        WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                        """,
+                        (a["store"], source_id, rev),
+                    ).fetchone()
+                    assert visible == (expected_op_key, "DISPATCHING", None, "LAGGING")
+                # 模擬遠端收件後本地拋錯
+                raise RuntimeError("simulated crash after remote accept")
+
+        with pytest.raises(RuntimeError, match="simulated crash after remote accept"):
+            ragflow_sync.sync_source_document(
+                session,
+                scope_a,
+                source_id=source_id,
+                revision=rev,
+                instance_id=inst,
+                dataset_id=ds,
+                channel="LINE",
+                service_id="room-deluxe",
+                language="zh-TW",
+                purpose="POLICY",
+                source_context_purpose="guest_terms",
+                visibility="traveler_visible",
+                document_payload=payload,
+                approval_id=aid,
+                approved_at=ts_approved,
+                effective_from=EFF_FROM,
+                effective_until=EFF_UNTIL,
+                ingestion_connector=RagflowIngestionConnector(
+                    _boundary(a["store"], inst, ds, cred),
+                    transport=_SecondConnCheckingTransport(),
+                ),
+            )
+
+        # 崩潰回滾後第二連線仍可見 DISPATCHING 與 operation_key
+        with observer.command(obs_scope) as obs_ctx:
+            persisted = obs_ctx.conn.execute(
+                """
+                SELECT operation_key, upload_state, ragflow_document_id, index_state
+                FROM ragflow_document_sync
+                WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                """,
+                (a["store"], source_id, rev),
+            ).fetchone()
+            assert persisted == (expected_op_key, "DISPATCHING", None, "LAGGING")
+
+    # 1. 重開 command，延遲可見 docs=[] → 保持 UNKNOWN，POST 總數仍為 1
+    scope_retry = session.switch(a["store"])
+    empty_tr = _FakeSyncTransport([_sync_ok({"docs": []})])
+    delayed = ragflow_sync.sync_source_document(
+        session,
+        scope_retry,
+        source_id=source_id,
+        revision=rev,
+        instance_id=inst,
+        dataset_id=ds,
+        channel="LINE",
+        service_id="room-deluxe",
+        language="zh-TW",
+        purpose="POLICY",
+        source_context_purpose="guest_terms",
+        visibility="traveler_visible",
+        document_payload=payload,
+        approval_id=aid,
+        approved_at=ts_approved,
+        effective_from=EFF_FROM,
+        effective_until=EFF_UNTIL,
+        ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=empty_tr),
+    )
+    assert delayed["status"] == "UNKNOWN"
+    assert delayed["reason"] == "REMOTE_DOCUMENT_NOT_CONFIRMED"
+    assert [r.method for r in empty_tr.requests] == ["GET"]
+    assert post_count == 1
+
+    # 2. 同名異件無 metadata → 保持 UNKNOWN，零 PATCH，POST 總數仍為 1
+    unrelated_tr = _FakeSyncTransport([
+        _sync_ok({"docs": [{"id": "unrelated", "name": "checkin.txt", "size": len(content)}]})
+    ])
+    unrelated = ragflow_sync.sync_source_document(
+        session,
+        scope_retry,
+        source_id=source_id,
+        revision=rev,
+        instance_id=inst,
+        dataset_id=ds,
+        channel="LINE",
+        service_id="room-deluxe",
+        language="zh-TW",
+        purpose="POLICY",
+        source_context_purpose="guest_terms",
+        visibility="traveler_visible",
+        document_payload=payload,
+        approval_id=aid,
+        approved_at=ts_approved,
+        effective_from=EFF_FROM,
+        effective_until=EFF_UNTIL,
+        ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=unrelated_tr),
+    )
+    assert unrelated["status"] == "UNKNOWN"
+    assert unrelated["reason"] == "REMOTE_DOCUMENT_NOT_CONFIRMED"
+    assert [r.method for r in unrelated_tr.requests] == ["GET"]
+    assert post_count == 1
+
+    # 3. 撤回 UNKNOWN 時遇同名 size=999999 無 metadata → 禁止刪除 unrelated，維持 WITHDRAW_PENDING
+    wd_unrelated_tr = _FakeSyncTransport([
+        _sync_ok({"docs": [{"id": "unrelated", "name": "checkin.txt", "size": 999999}]})
+    ])
+    wd_unknown = ragflow_sync.withdraw_source_document(
+        session,
+        scope_retry,
+        source_id=source_id,
+        revision=rev,
+        purpose="guest_terms",
+        reason="撤回未確認上傳",
+        ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=wd_unrelated_tr),
+        withdraw_governance=False,
+    )
+    assert wd_unknown["index_state"] == "WITHDRAW_PENDING"
+    assert wd_unknown["deleted"] is False
+    assert wd_unknown["receipt"] is None
+    assert [r.method for r in wd_unrelated_tr.requests] == ["GET"]
+
+    # 4. 遠端出現確證綁定檔名後 retry_pending_delete 僅刪除該文件，POST 總數仍為 1
+    wd_confirm_tr = _FakeSyncTransport([
+        _sync_ok({"docs": [{"id": remote_doc_id, "name": remote_name, "size": len(content)}]}),
+        _sync_ok({"id": remote_doc_id}),
+        _sync_ok({}),
+    ])
+    wd_done = ragflow_sync.retry_pending_delete(
+        session,
+        scope_retry,
+        source_id=source_id,
+        revision=rev,
+        ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=wd_confirm_tr),
+    )
+    assert wd_done["index_state"] == "DELETED"
+    assert wd_done["deleted"] is True
+    assert wd_done["ragflow_document_id"] == remote_doc_id
+    assert wd_done["receipt"].document_ids == (remote_doc_id,)
+    assert [r.method for r in wd_confirm_tr.requests] == ["GET", "PATCH", "DELETE"]
+    assert post_count == 1
+
+    # 5. 跨階段身分複核：第二位 MANAGER 完成 TX1 後被降權為 VIEWER，TX2 必須拒絕
+    with session.command(scope_retry) as ctx:
+        mgr2 = StoreSession(conn, organization_id=session.org, actor_id=uuid4())
+        change_member(ctx, mgr2.actor, login=login, role="MANAGER")
+        src2, rev2 = _seed_source(ctx, a, purpose="guest_terms", channel="LINE", service_id="room-deluxe")
+        aid2, ts2 = _seed_sync_approval(
+            ctx,
+            a,
+            source_id=src2,
+            revision=rev2,
+            instance_id=inst,
+            dataset_id=ds,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            payload=payload,
+        )
+    mgr2_scope = mgr2.switch(a["store"])
+    with mgr2.command(mgr2_scope) as ctx2:
+        plan2 = ragflow_sync.prepare_source_document_sync(
+            ctx2,
+            source_id=src2,
+            revision=rev2,
+            instance_id=inst,
+            dataset_id=ds,
+            channel="LINE",
+            service_id="room-deluxe",
+            language="zh-TW",
+            purpose="POLICY",
+            source_context_purpose="guest_terms",
+            visibility="traveler_visible",
+            document_payload=payload,
+            approval_id=aid2,
+            approved_at=ts2,
+            effective_from=EFF_FROM,
+            effective_until=EFF_UNTIL,
+            ingestion_connector=RagflowIngestionConnector(
+                _boundary(a["store"], inst, ds, cred),
+                transport=_FakeSyncTransport([]),
+            ),
+        )
+    outcome2 = ragflow_sync.execute_source_document_sync_io(
+        plan2,
+        ingestion_connector=RagflowIngestionConnector(
+            _boundary(a["store"], inst, ds, cred),
+            transport=_FakeSyncTransport([
+                _sync_ok([{"id": f"doc-mgr2-{uuid4().hex[:8]}"}]),
+                _sync_ok({}),
+                _sync_ok({}),
+            ]),
+        ),
+    )
+    with session.command(scope_retry) as ctx:
+        change_member(ctx, mgr2.actor, login=login, role="VIEWER")
+    with pytest.raises(PermissionError):
+        with mgr2.command(mgr2_scope) as ctx2:
+            ragflow_sync.commit_source_document_sync_result(ctx2, plan=plan2, outcome=outcome2)
+
+    # 6. 正向對帳收斂：主主管對帳確證遠端文件成功收斂至 PENDING（POST 總數仍為 1）
+    rec2_tr = _FakeSyncTransport([
+        _sync_ok({"docs": [{"id": outcome2.ragflow_document_id, "name": plan2.remote_document_name, "size": len(content)}]}),
+        _sync_ok({"id": outcome2.ragflow_document_id}),
+        _sync_ok({}),
+    ])
+    rec2 = ragflow_sync.sync_source_document(
+        session,
+        scope_retry,
+        source_id=src2,
+        revision=rev2,
+        instance_id=inst,
+        dataset_id=ds,
+        channel="LINE",
+        service_id="room-deluxe",
+        language="zh-TW",
+        purpose="POLICY",
+        source_context_purpose="guest_terms",
+        visibility="traveler_visible",
+        document_payload=payload,
+        approval_id=aid2,
+        approved_at=ts2,
+        effective_from=EFF_FROM,
+        effective_until=EFF_UNTIL,
+        ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=rec2_tr),
+    )
+    assert rec2["status"] == "SUCCEEDED"
+    assert rec2["ragflow_document_id"] == outcome2.ragflow_document_id
+    assert rec2["index_state"] == "PENDING"
+    assert [r.method for r in rec2_tr.requests] == ["GET", "PATCH", "POST"]
+    assert post_count == 1

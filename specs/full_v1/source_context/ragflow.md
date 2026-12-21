@@ -42,8 +42,9 @@
 
 - `RagflowIngestionConnector` 沿用 `connectors.base.Connector` 四維度能力檢查（`knowledge.sync` / `SideEffect.WRITE`）；`ragflow_sync` 讀、寫、對帳、撤回與重試刪除皆強制核對 `ragflow_tenant_dataset` 登記之 `instance_id`、`dataset_id`、`base_url`、`credential_ref` 與 `isolation_mode`，不符即拒且零外送。
 - 同步前置驗證：驗證 `source_allowed(..., 'DERIVE')`、`context_fact` 涵蓋目標渠道／服務／有效期間，以及未撤銷／未取代且 `payload_hash` 完全相符的 `approval_record`。
-- 外部上傳 I/O 前必先持久化穩定 `operation_key` 與 `upload_state='DISPATCHING'`；遇逾時／回應遺失轉 `UNKNOWN`，重試時先呼叫 `list_documents` 對帳，零重複上傳與主鍵衝突；已 `PENDING`/`INDEXED` 之相同版本重跑冪等回傳 `ALREADY_SYNCED`。
-- 對帳（`reconcile_document_index`）嚴格核對遠端 `status`（`1`）與 `document_name`、完整 `meta_fields`（`tenant_id`、`store_id`、`source_id`、`revision`、`source_revision`、`source_uri`、`source_hash`、`channel`、`service_id`、`language`、`purpose`、`source_context_purpose`、`visibility`）；缺失、停用或漂移時清除 8 欄 `indexed_*` 並設為 `LAGGING` 禁止引用。
+- 同步、對帳、撤回與重試刪除一律採三段式 `StoreSession` 交易邊界：TX1 提交意圖（`DISPATCHING`／`WITHDRAW_PENDING`）→ 連線 `IDLE` 執行外部 I/O → TX2 重開 `session.command(scope)` 複核身分後回寫結果（期間若已撤回絕不覆寫為 `PENDING`）。
+- 首次外部上傳即以綁定 `operation_key` 之遠端檔名（`build_remote_document_name`）與 `X-Idempotency-Key` 外送；遇逾時／回應遺失／本地崩潰轉 `DISPATCHING`／`UNKNOWN`，重試先呼叫 `list_documents` 嚴格對帳：僅確證 `meta_fields.operation_key` 或精確匹配綁定遠端檔名之未標記文件可命中。單次清單缺席或同名異件一律維持 `UNKNOWN`／`WITHDRAW_PENDING`，禁止重送、改寫、刪除或宣稱已刪；已 `PENDING`/`INDEXED` 之相同版本重跑冪等回傳 `ALREADY_SYNCED`。
+- 對帳（`reconcile_document_index`）嚴格核對遠端 `status`（`1`）、綁定遠端檔名與完整 14 欄 `meta_fields`（含 `operation_key`、`tenant_id`、`store_id`、`source_id`、`revision`、`source_revision`、`source_uri`、`source_hash`、`channel`、`service_id`、`language`、`purpose`、`source_context_purpose`、`visibility`）；缺失、停用或漂移時清除 8 欄 `indexed_*` 並設為 `LAGGING` 禁止引用。
 - 專屬租戶部署覆寫（`deploy/ragflow/docker-compose.dedicated-tenant.yml`，需 Compose v2.24+）以 `ports: !override` 替換共用 `9380` 並同步覆寫 `ragflow-api.MYSQL_DBNAME` 與 `mysql.MYSQL_DATABASE` 為 `rag_flow_<tenant>`。
 - 建立 dataset 使用 `v1.1.0` 契約 `parse_type: 1` + `parser_id`（不送 1.x 已拒收之建立期 `chunk_method`）。
 - `type=web` 來源先經 `validate_external_web_url` 阻擋非 `http(s)`、認證內嵌、loopback／private／link-local／metadata IP。

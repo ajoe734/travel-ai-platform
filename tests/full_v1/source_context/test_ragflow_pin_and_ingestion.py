@@ -429,6 +429,96 @@ class TestHoldoutBridgeAndPromptInjectionBoundary(unittest.TestCase):
         self.assertIn("/api/v1/datasets/ds-tenant-a/documents", transport.requests[0].url)
         self.assertNotIn("ds-other-tenant", transport.requests[0].url)
 
+    def test_first_egress_operation_identity_in_remote_name_and_headers(self) -> None:
+        from connectors.ragflow import build_remote_document_name
+
+        op_key_a = "ragflow-sync:tenant-a:src-1:r1:inst-1:ds-tenant-a"
+        op_key_b = "ragflow-sync:tenant-a:src-1:r2:inst-1:ds-tenant-a"
+
+        # 決定性、副檔名保留、中文檔名、無副檔名、長檔名截斷、字元淨化與不同 op key 區隔
+        name_txt = build_remote_document_name("checkin.txt", op_key_a)
+        self.assertEqual(name_txt, build_remote_document_name("checkin.txt", op_key_a))
+        self.assertTrue(name_txt.startswith("checkin__op-"))
+        self.assertTrue(name_txt.endswith(".txt"))
+        self.assertNotEqual(name_txt, build_remote_document_name("checkin.txt", op_key_b))
+
+        name_pdf = build_remote_document_name("旅客須知.pdf", op_key_a)
+        self.assertTrue(name_pdf.startswith("旅客須知__op-"))
+        self.assertTrue(name_pdf.endswith(".pdf"))
+
+        name_no_ext = build_remote_document_name("README", op_key_a)
+        self.assertTrue(name_no_ext.startswith("README__op-"))
+
+        long_name = build_remote_document_name("a" * 120 + ".docx", op_key_a)
+        self.assertTrue(long_name.endswith(".docx"))
+        self.assertLessEqual(len(long_name), 125)
+
+        sanitized = build_remote_document_name('dir/sub\\bad"name\r\n.txt', op_key_a)
+        self.assertNotIn("/", sanitized)
+        self.assertNotIn("\\", sanitized)
+        self.assertNotIn('"', sanitized)
+        self.assertNotIn("\r", sanitized)
+        self.assertNotIn("\n", sanitized)
+        self.assertTrue(sanitized.endswith(".txt"))
+
+        # local 模式首次上傳即攜帶綁定 op_key 之遠端檔名與 X-Idempotency-Key
+        content = b"check-in policy"
+        local_payload = DocumentPayload(
+            document_name="checkin.txt",
+            source_uri="gs://travel-sources/checkin.txt",
+            source_hash=sha256(content).hexdigest(),
+            mode="local",
+            content_bytes=content,
+        )
+        local_tr = FakeTransport([_json_response({"code": 0, "data": [{"id": "doc-local"}]})])
+        local_conn = RagflowIngestionConnector(_boundary(dataset_id="ds-tenant-a"), transport=local_tr)
+        self.assertEqual(
+            local_conn.upload_document("ds-tenant-a", local_payload, operation_key=op_key_a).status,
+            "SUCCEEDED",
+        )
+        self.assertEqual(local_tr.requests[0].headers.get("X-Idempotency-Key"), op_key_a)
+        self.assertIn(f'filename="{name_txt}"'.encode("utf-8"), local_tr.requests[0].body or b"")
+
+        # web 模式首次上傳亦攜帶綁定 op_key 之遠端檔名與 X-Idempotency-Key
+        web_payload = DocumentPayload(
+            document_name="guide.html",
+            source_uri="https://example.com/guide.html",
+            source_hash=sha256(b"web").hexdigest(),
+            mode="web",
+            web_url="https://example.com/guide.html",
+        )
+        web_name = build_remote_document_name("guide.html", op_key_a)
+        web_tr = FakeTransport([_json_response({"code": 0, "data": [{"id": "doc-web"}]})])
+        web_conn = RagflowIngestionConnector(_boundary(dataset_id="ds-tenant-a"), transport=web_tr)
+        self.assertEqual(
+            web_conn.upload_document("ds-tenant-a", web_payload, operation_key=op_key_a).status,
+            "SUCCEEDED",
+        )
+        self.assertEqual(web_tr.requests[0].headers.get("X-Idempotency-Key"), op_key_a)
+        self.assertIn(web_name.encode("utf-8"), web_tr.requests[0].body or b"")
+
+        # list_documents 支援 page / page_size 參數驗證
+        list_tr = FakeTransport([_json_response({"code": 0, "data": {"docs": []}})])
+        list_conn = RagflowIngestionConnector(_boundary(dataset_id="ds-tenant-a"), transport=list_tr)
+        self.assertEqual(
+            list_conn.list_documents("ds-tenant-a", name=name_txt, page=1, page_size=20).status,
+            "SUCCEEDED",
+        )
+        self.assertIn("page=1", list_tr.requests[0].url)
+        self.assertIn("page_size=20", list_tr.requests[0].url)
+        with self.assertRaises(ValueError):
+            list_conn.list_documents("ds-tenant-a", page=0)
+        with self.assertRaises(ValueError):
+            list_conn.list_documents("ds-tenant-a", page_size=True)
+
+        # 不得覆寫 Authorization 標頭
+        with self.assertRaises(ValueError):
+            local_conn._send_json(
+                "GET",
+                "/api/v1/system/healthz",
+                extra_headers={"authorization": "Bearer evil"},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

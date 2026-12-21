@@ -51,7 +51,7 @@
 ## 5. 故障降級、撤回傳播與索引重建
 
 - **故障降級**：當 RAGFlow 逾時、5xx、連線中斷或索引落後時，`RagflowRetrievalConnector` 一律回傳 `status="UNKNOWN"` 且 `fallback_used=false`。**不得**啟用任何自製分段、embedding、BM25 或向量備用管線。
-- **撤回傳播**：呼叫 `services/source_context/ragflow_sync.py::withdraw_source_document` 時，先於同一權威資料庫流程執行 `governance.withdraw` 並立即將 `ragflow_document_sync` 設為 `revoked_at`、`index_state='WITHDRAW_PENDING'`（檢索端立即停止回傳），再呼叫 RAGFlow `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`。即使外部刪除逾時，原來源亦不會再被檢索；已成交訂單（`order_terms`）與法定／商務稽核（`historical_evidence`）維持不變。
+- **撤回傳播**：呼叫 `services/source_context/ragflow_sync.py::withdraw_source_document(session, scope, ...)` 時，採三段式 `StoreSession` 流程：TX1 執行 `governance.withdraw` 並立即提交 `ragflow_document_sync` 之 `revoked_at` 與 `index_state='WITHDRAW_PENDING'`（檢索端立即停止回傳），連線釋放至 `IDLE` 後才於交易外執行嚴格歸屬確認、RAGFlow `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`，最後 TX2 重開命令複核身分並回寫回執。若遠端文件尚未確認歸屬（例如延遲可見或同名異件無匹配識別），維持 `WITHDRAW_PENDING` 禁止誤刪或宣稱已刪；即使外部刪除逾時或崩潰，原來源亦不會再被檢索。已成交訂單（`order_terms`）與法定／商務稽核（`historical_evidence`）維持不變。
 - **索引重建與退出**：
   1. 依 `deploy/ragflow/engine-pin.json` 部署新固定摘要實例（或核准替代引擎）。
   2. 從 Travel PostgreSQL 篩選所有 `confirmed=true`、`usage='ACTIVE'`、有效且具同意紀錄的 `source_version`。

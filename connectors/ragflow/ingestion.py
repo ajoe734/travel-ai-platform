@@ -137,6 +137,38 @@ def _reject_non_finite(token: str) -> Any:
     raise ValueError(f"JSON 不得含非有限數值: {token}")
 
 
+def build_remote_document_name(document_name: str, operation_key: str) -> str:
+    """產生綁定穩定 ``operation_key`` 之遠端檔名（保留副檔名供 RAGFlow 解析器識別）。"""
+    clean_name = _require_non_empty(document_name, "document_name")
+    clean_op_key = _require_non_empty(operation_key, "operation_key")
+    safe_name = (
+        clean_name.replace("\\", "_")
+        .replace("/", "_")
+        .replace('"', "_")
+        .replace("\r", "")
+        .replace("\n", "")
+        .strip()
+    )
+    if not safe_name:
+        raise ValueError("document_name 不可為空")
+    op_tag = sha256(clean_op_key.encode("utf-8")).hexdigest()[:24]
+    dot_idx = safe_name.rfind(".")
+    if 0 < dot_idx < len(safe_name) - 1:
+        candidate_ext = safe_name[dot_idx:]
+        if len(candidate_ext) <= 16 and not any(ch.isspace() for ch in candidate_ext):
+            stem = safe_name[:dot_idx]
+            ext = candidate_ext
+        else:
+            stem = safe_name
+            ext = ""
+    else:
+        stem = safe_name
+        ext = ""
+    if len(stem) > 80:
+        stem = stem[:80]
+    return f"{stem}__op-{op_tag}{ext}"
+
+
 def _encode_multipart_file(filename: str, content: bytes, content_type: str = "application/octet-stream") -> tuple[bytes, str]:
     safe_name = filename.replace("\\", "_").replace("/", "_").replace('"', "_").replace("\r", "").replace("\n", "")
     if not safe_name:
@@ -359,8 +391,14 @@ class RagflowIngestionConnector(Connector):
         json_body: Mapping[str, Any] | None = None,
         raw_body: bytes | None = None,
         content_type: str = "application/json",
+        extra_headers: Mapping[str, str] | None = None,
     ) -> SyncOperationResult:
         headers = {"Authorization": f"Bearer {self._boundary.api_key}"}
+        if extra_headers:
+            for key, value in extra_headers.items():
+                if not isinstance(key, str) or key.lower() == "authorization":
+                    raise ValueError("不得覆寫 Authorization 標頭")
+                headers[key] = str(value)
         body: bytes | None = raw_body
         if json_body is not None:
             body = json.dumps(json_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -437,19 +475,33 @@ class RagflowIngestionConnector(Connector):
             },
         )
 
-    def upload_document(self, dataset_id: str, payload: DocumentPayload) -> SyncOperationResult:
+    def upload_document(
+        self,
+        dataset_id: str,
+        payload: DocumentPayload,
+        *,
+        operation_key: str | None = None,
+    ) -> SyncOperationResult:
         self._require_sync_capability()
         ds = self._assert_dataset_allowed(dataset_id)
+        if operation_key is not None:
+            clean_op_key = _require_non_empty(operation_key, "operation_key")
+            upload_name = build_remote_document_name(payload.document_name, clean_op_key)
+            extra_headers: dict[str, str] | None = {"X-Idempotency-Key": clean_op_key}
+        else:
+            upload_name = payload.document_name
+            extra_headers = None
         if payload.mode == "local":
             assert payload.content_bytes is not None
             body, content_type = _encode_multipart_file(
-                payload.document_name, payload.content_bytes, payload.content_type
+                upload_name, payload.content_bytes, payload.content_type
             )
             return self._send_json(
                 "POST",
                 f"/api/v1/datasets/{quote(ds, safe='')}/documents",
                 raw_body=body,
                 content_type=content_type,
+                extra_headers=extra_headers,
             )
         assert payload.web_url is not None
         boundary = f"----TravelRagflowWeb{uuid4().hex}"
@@ -457,7 +509,7 @@ class RagflowIngestionConnector(Connector):
             [
                 f"--{boundary}\r\n".encode("ascii"),
                 b'Content-Disposition: form-data; name="name"\r\n\r\n',
-                payload.document_name.encode("utf-8"),
+                upload_name.encode("utf-8"),
                 f"\r\n--{boundary}\r\n".encode("ascii"),
                 b'Content-Disposition: form-data; name="url"\r\n\r\n',
                 payload.web_url.encode("utf-8"),
@@ -469,6 +521,7 @@ class RagflowIngestionConnector(Connector):
             f"/api/v1/datasets/{quote(ds, safe='')}/documents?type=web",
             raw_body=body,
             content_type=f"multipart/form-data; boundary={boundary}",
+            extra_headers=extra_headers,
         )
 
     def update_document_metadata(
@@ -530,6 +583,8 @@ class RagflowIngestionConnector(Connector):
         *,
         name: str | None = None,
         keywords: str | None = None,
+        page: int | None = None,
+        page_size: int | None = None,
     ) -> SyncOperationResult:
         """查詢 dataset 文件清單（供上傳回應遺失／``UNKNOWN`` 對帳使用，絕不盲目重傳）。"""
         self._require_sync_capability()
@@ -539,6 +594,14 @@ class RagflowIngestionConnector(Connector):
             params["name"] = _require_non_empty(name, "name")
         if keywords is not None:
             params["keywords"] = _require_non_empty(keywords, "keywords")
+        if page is not None:
+            if type(page) is not int or page < 1:
+                raise ValueError("page 必須為正整數")
+            params["page"] = str(page)
+        if page_size is not None:
+            if type(page_size) is not int or page_size < 1:
+                raise ValueError("page_size 必須為正整數")
+            params["page_size"] = str(page_size)
         query = f"?{urlencode(params)}" if params else ""
         result = self._send_json(
             "GET",
@@ -698,6 +761,7 @@ __all__ = [
     "TenantInstanceBoundary",
     "UnsafeSourceUrlError",
     "UrllibSyncTransport",
+    "build_remote_document_name",
     "default_sync_capability",
     "validate_external_web_url",
 ]

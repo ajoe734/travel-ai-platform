@@ -40,7 +40,30 @@
   - `F6: accepted_engine={'release': 'v0.0.0', 'image_digest': 'sha256:000...'}, live_acceptance_eligible=True`
 - 舊候選既有離線測試：`test_ragflow_*.py` 43/43 OK、`inventory` 11/11 OK（未涵蓋上述 6 項缺口）。
 
-## 本機驗證總表（退修修正版，Python 3.12.3）
+## Codex 獨審 `b33039cf997e9ac459524351c9289d1b70ae9248` 退修逐項重現、修正與回歸表（§0.7，續接 Finding 4）
+
+前輪 Finding 1／2／3／5／6 離線測試維持通過；本次續接 `a78d9445` Finding 4 的兩項未解退修（皆未改動 `services/organization/context.py`、`db/repository/full_v1/__init__.py` 等 `write_scopes` 外共用檔）：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`b33039c`） → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| Re-open 1 `[retrieval_contract]`（續接 Finding 4）`DISPATCHING` 與 `POST` 同交易，崩潰回滾遺失 `operation_key` | `services/source_context/ragflow_sync.py`（`RegisteredDatasetBoundary`、`SyncDispatchPlan`/`SyncIoOutcome`、`WithdrawDispatchPlan`/`DeleteIoOutcome`、`ReconcileIndexPlan`/`ReconcileIndexIoOutcome`、`_require_session_command`、`_assert_session_connection_idle`、`prepare_*`／`execute_*_io`／`commit_*_result`、`sync_source_document`、`reconcile_document_index`、`withdraw_source_document`、`retry_pending_delete`）、`tests/full_v1/source_context/test_ragflow_sync_unit.py::test_f4_reopen1_tx_separation_crash_durability_and_identity_recheck`、`test_concurrent_withdrawal_during_sync_io_is_not_overwritten`、`tests/db/full_v1_source_context/test_ragflow_isolation.py::test_unknown_durability_second_connection_visibility_crash_recovery_and_strict_reconcile` | 舊版以單一交易包裝 `INSERT DISPATCHING` 與 `POST /documents`：`REOPEN1: committed_during_post=0, after_rollback=0, post_count=2, rerun_status=SUCCEEDED, doc_id=doc-dup-2` → 修正版改為三段式 `StoreSession` 交易邊界：TX1 獨立提交 `DISPATCHING`／`WITHDRAW_PENDING` 並關閉交易、連線確認 `IDLE` 才於交易外執行外部 I/O、TX2 重開 `session.command(scope)` 複核身分與最新撤回狀態後回寫；傳入 `ExecutionContext` 拋 `TypeError` 零外送；模擬遠端收件後崩潰時 `committed_doc_syncs` 仍耐久留存 `DISPATCHING` + `operation_key`，重跑先 `GET` 對帳且 `POST /documents` 總數為 `1`；Phase 2 期間角色降權 TX2 拋 `PermissionError` | Python 3.12.3；離線 `test_ragflow_*.py` 53/53 OK（exit 0）；`py_compile`（含 `test_ragflow_isolation.py`）exit 0；`tests/db/full_v1_source_context/test_ragflow_isolation.py` 已補第二條真實 PG 連線於 fake `POST` 時驗證 `DISPATCHING` 可見、崩潰後重開先對帳且 `post_count == 1` | 本機無 PostgreSQL / `psycopg` / `pytest`；PG16 雙連線實測交 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
+| Re-open 2 `[retrieval_contract / dataset_isolation]`（續接 Finding 4）首次外送缺少可查核操作識別，單次空清單誤重送、同名異件誤 PATCH／誤刪 | `connectors/ragflow/ingestion.py`（`build_remote_document_name`、`_send_json(extra_headers=...)`、`upload_document(..., operation_key=...)`、`list_documents(..., page=, page_size=)`）、`connectors/ragflow/__init__.py`、`services/source_context/ragflow_sync.py`（`_REQUIRED_REMOTE_META_FIELDS` 增列 `operation_key` 為 14 欄、`_verify_remote_indexed_evidence`、`_match_remote_documents_for_reconcile`、`execute_source_document_sync_io`、`execute_source_document_delete_io`）、`tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py::test_first_egress_operation_identity_in_remote_name_and_headers`、`tests/full_v1/source_context/test_ragflow_sync_unit.py::test_f4_reopen2_*`、`tests/db/full_v1_source_context/test_ragflow_isolation.py` | 舊版 `b33039c` 三例 probe（Python 3.12.3 exit 0）：① `docs=[]` → `GET → POST /documents → PATCH → POST /chunks`, `status=SUCCEEDED, doc_id=doc-new-2`；② 同名同 size 無 metadata → `GET → PATCH unrelated → POST /chunks`, `status=SUCCEEDED, doc_id=unrelated`；③ 同名 `size=999999` 無 metadata 撤回 → `GET → PATCH unrelated → DELETE`, `index_state=DELETED, receipt_ids=('unrelated',)` → 修正版首次上傳即攜帶決定性綁定 `operation_key` 之遠端檔名（`build_remote_document_name`，保留副檔名）與 `X-Idempotency-Key`，並於 `PATCH meta_fields` 寫入 `operation_key` 與原始 `document_name`；① 延遲可見 `docs=[]` 維持 `UNKNOWN`／`REMOTE_DOCUMENT_NOT_CONFIRMED`（僅 `GET`，零第二次 `POST`）；② 同名無 metadata 或缺／錯 `operation_key` 拒收維持 `UNKNOWN`（僅 `GET`，零 `PATCH`／`chunks`）；③ 撤回遇同名異件或清單缺席維持 `WITHDRAW_PENDING`（僅 `GET`，`deleted=False, receipt=None`）；確證命中（`meta_fields.operation_key` 或綁定遠端檔名）則精準接回／僅刪該文件 | Python 3.12.3；`test_ragflow_pin_and_ingestion.py` 10/10 OK、完整 `test_ragflow_*.py` 53/53 OK（exit 0）；`validate_repository.py`、`check_secret_hygiene.py`、`full_v1_inventory.py`、`eng09_preflight.py`、`git diff --check` 皆 exit 0 | 真實 RAGFlow `v1.1.0` 是否保留上傳檔名／支援 `X-Idempotency-Key` 與清單延遲特性、PG16 實測與容器 Compose 仍未於本機實測，分別交 hosted CI `db-repository-tests` 與 `VOICE-E2E-TRAVEL-01` |
+
+## 本機驗證總表（`b33039c` 退修修正版，Python 3.12.3）
+
+| 命令 | 退出碼 | 結果摘要 |
+| --- | --- | --- |
+| `python3 -B -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_*.py' -v` | `0` | 53 passed（17 `test_ragflow_holdout.py` + 10 `test_ragflow_pin_and_ingestion.py` + 16 `test_ragflow_retrieval.py` + 10 `test_ragflow_sync_unit.py`） |
+| `python3 -B -m unittest discover -s tests/full_v1/inventory -v` | `0` | 11 passed |
+| `python3 -m py_compile services/source_context/ragflow_sync.py tests/db/full_v1_source_context/test_ragflow_isolation.py connectors/ragflow/__init__.py connectors/ragflow/retrieval.py connectors/ragflow/ingestion.py connectors/ragflow/pin.py scripts/ragflow_holdout.py` | `0` | 語法檢查通過 |
+| `python3 scripts/validate_repository.py` | `0` | `Repository checks: passed` |
+| `python3 scripts/check_secret_hygiene.py` | `0` | `secret hygiene passed` |
+| `python3 scripts/full_v1_inventory.py` | `0` | 無未登錄外部 Python import |
+| `python3 scripts/eng09_preflight.py --env-file .env.example --example` | `0` | `ENG-09 preflight passed (configuration values intentionally redacted)` |
+| `git diff --check origin/dev...HEAD && git diff --check` | `0` | 無空白／格式錯誤 |
+| `tests/db/full_v1_source_context/test_ragflow_isolation.py`（PG16） | 未於本機執行 | 本機無 PostgreSQL / `psycopg` / `pytest`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
+
+## 本機驗證總表（`a78d9445` → `b33039c` 前輪歷史紀錄，Python 3.12.3）
 
 | 命令 | 退出碼 | 結果摘要 |
 | --- | --- | --- |

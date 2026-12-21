@@ -16,11 +16,14 @@
   任一不符立即拒絕且零外送。
 - 同步前必須驗證可查核之 ``approval_record``（未撤銷、未取代、``payload_hash`` 與
   完整執行內容相符）及 ``context_fact`` 的渠道、服務與有效期間。
-- 任何外部上傳 I/O 前必先於 ``ragflow_document_sync`` 持久化穩定 ``operation_key``
-  與 ``upload_state='DISPATCHING'``；結果 ``UNKNOWN`` 時先呼叫 ``list_documents``
-  對帳，不得盲目重傳造成重複文件或主鍵衝突。
-- ``reconcile_document_index`` 必須驗證遠端啟用狀態與完整 ``meta_fields``／``document_name``
-  證據；缺失、停用或漂移時清除 8 欄 ``indexed_*`` provenance 並設為 ``LAGGING``，
+- 寫入、對帳、撤回與重試刪除一律採三段式 ``StoreSession`` 交易邊界：
+  TX1 持久化意圖（``DISPATCHING`` / ``WITHDRAW_PENDING``）並提交 → 連線 ``IDLE`` 執行外部 I/O →
+  TX2 重開 ``session.command(scope)`` 複核身分與權限後回寫結果。
+- 首次外部上傳即以綁定 ``operation_key`` 之遠端檔名（``build_remote_document_name``）與
+  ``X-Idempotency-Key`` 外送；結果 ``UNKNOWN`` 時僅以確證歸屬對帳，單次清單缺席或同名異件一律維持
+  ``UNKNOWN``／``WITHDRAW_PENDING``，禁止重送、改寫、刪除或宣稱已刪。
+- ``reconcile_document_index`` 必須驗證遠端啟用狀態與完整 ``meta_fields``（含 ``operation_key``）／
+  綁定遠端檔名證據；缺失、停用或漂移時清除 8 欄 ``indexed_*`` provenance 並設為 ``LAGGING``，
   禁止引用。
 - 撤回時立即寫入 ``revoked_at`` 與 ``index_state='WITHDRAW_PENDING'`` 阻擋檢索，
   再執行遠端停用與刪除；已成交條件（``order_terms``）與稽核證據（``historical_evidence``）
@@ -31,6 +34,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from typing import Any
@@ -60,6 +64,7 @@ from connectors.ragflow import (
     SyncHttpTransport,
     TrustedSourceMapping,
     UrllibRagflowTransport,
+    build_remote_document_name,
     default_read_capability,
 )
 from services.authorization.canonical_json import payload_hash as canonical_payload_hash
@@ -70,6 +75,7 @@ RAGFLOW_SYNC_POLICY_VERSION = "ragflow-index-v1"
 RAGFLOW_SYNC_OPERATION = "ragflow.document.sync"
 
 _REQUIRED_REMOTE_META_FIELDS = (
+    "operation_key",
     "tenant_id",
     "store_id",
     "source_id",
@@ -84,6 +90,124 @@ _REQUIRED_REMOTE_META_FIELDS = (
     "source_context_purpose",
     "visibility",
 )
+
+
+@dataclass(frozen=True)
+class RegisteredDatasetBoundary:
+    tenant_id: str
+    instance_id: str
+    dataset_id: str
+    isolation_mode: str
+    credential_ref: str
+    base_url: str
+
+
+@dataclass(frozen=True)
+class SyncDispatchPlan:
+    action: str  # "UPLOAD" | "RECONCILE_UPLOAD" | "FINALIZE_UPLOADED" | "ALREADY_SYNCED"
+    tenant_id: str
+    store_id: str
+    source_id: str
+    revision: int
+    source_revision: str
+    instance_id: str
+    dataset_id: str
+    operation_key: str
+    document_name: str
+    remote_document_name: str
+    channel: str
+    service_id: str
+    language: str
+    purpose: str
+    source_context_purpose: str
+    visibility: str
+    source_uri: str
+    source_hash: str
+    trigger_parse: bool
+    document_payload: DocumentPayload
+    ragflow_document_id: str | None
+    index_state: str
+    bound_doc_ids: frozenset[str]
+    registered_boundary: RegisteredDatasetBoundary
+
+
+@dataclass(frozen=True)
+class SyncIoOutcome:
+    status: str  # "SUCCEEDED" | "FAILED" | "UNKNOWN"
+    reason: str
+    retryable: bool
+    upload_state: str  # "UPLOADED" | "UNKNOWN" | "FAILED"
+    index_state: str  # "PENDING" | "INDEXED" | "LAGGING" | "FAILED"
+    ragflow_document_id: str | None
+
+
+@dataclass(frozen=True)
+class WithdrawDispatchPlan:
+    action: str  # "DELETE" | "ALREADY_DELETED"
+    tenant_id: str
+    source_id: str
+    revision: int
+    instance_id: str
+    dataset_id: str
+    operation_key: str
+    upload_state: str
+    ragflow_document_id: str | None
+    document_name: str
+    remote_document_name: str
+    source_hash: str
+    bound_doc_ids: frozenset[str]
+    registered_boundary: RegisteredDatasetBoundary
+    existing_receipt: str | None = None
+
+
+@dataclass(frozen=True)
+class DeleteIoOutcome:
+    final_state: str  # "DELETED" | "WITHDRAW_PENDING"
+    deleted: bool
+    retryable: bool
+    ragflow_document_id: str | None
+    receipt: Any
+    reason: str
+    delete_receipt_note: str
+    discovered_doc_id: bool = False
+
+
+@dataclass(frozen=True)
+class ReconcileIndexPlan:
+    action: str  # "RECONCILE" | "EARLY_RETURN"
+    tenant_id: str
+    store_id: str
+    source_id: str
+    revision: int
+    source_revision: str
+    instance_id: str
+    dataset_id: str
+    operation_key: str
+    ragflow_document_id: str | None
+    document_name: str
+    remote_document_name: str
+    source_uri: str
+    source_hash: str
+    channel: str
+    service_id: str
+    language: str
+    purpose: str
+    source_context_purpose: str
+    visibility: str
+    indexed_at: datetime
+    registered_boundary: RegisteredDatasetBoundary | None
+    early_result: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class ReconcileIndexIoOutcome:
+    status: str
+    reason: str
+    retryable: bool
+    new_index_state: str
+    drift_fields: tuple[str, ...]
+    verified: dict[str, Any]
+    provenance_mismatch: bool = False
 
 
 def _require_non_empty(value: Any, field: str) -> str:
@@ -239,6 +363,62 @@ def _resolve_registered_dataset(
     if require_active and not record["active"]:
         raise PermissionError("租戶專屬 RAGFlow dataset 已停用")
     return record
+
+
+def _require_session_command(session: Any) -> None:
+    if not callable(getattr(session, "command", None)):
+        raise TypeError(
+            "必須傳入具 command(scope) 方法之 StoreSession，禁止於單一未提交 ExecutionContext 內混合意圖寫入與外部 I/O"
+        )
+
+
+def _assert_session_connection_idle(session: Any) -> None:
+    conn = getattr(session, "conn", None)
+    if conn is None:
+        return
+    if getattr(conn, "in_transaction", False):
+        raise RuntimeError("外部同步／刪除／對帳 I/O 禁止於未提交資料庫交易內執行")
+    info = getattr(conn, "info", None)
+    tx_status = getattr(info, "transaction_status", None)
+    if tx_status is None:
+        return
+    status_name = getattr(tx_status, "name", None)
+    if (status_name is not None and status_name != "IDLE") or (
+        status_name is None and tx_status != 0
+    ):
+        raise RuntimeError("外部同步／刪除／對帳 I/O 禁止於未提交資料庫交易內執行")
+
+
+def _boundary_from_registered(registered: Mapping[str, Any]) -> RegisteredDatasetBoundary:
+    return RegisteredDatasetBoundary(
+        tenant_id=str(registered["tenant_id"]),
+        instance_id=str(registered["instance_id"]),
+        dataset_id=str(registered["dataset_id"]),
+        isolation_mode=str(registered["isolation_mode"]),
+        credential_ref=str(registered["credential_ref"]),
+        base_url=_validate_base_url(registered["base_url"]),
+    )
+
+
+def _require_boundary_match_plan(
+    ingestion_connector: RagflowIngestionConnector,
+    boundary_spec: RegisteredDatasetBoundary,
+) -> None:
+    if not isinstance(ingestion_connector, RagflowIngestionConnector):
+        raise ValueError("ingestion_connector 必須為 RagflowIngestionConnector 實例")
+    boundary = ingestion_connector.boundary
+    reg_url = _validate_base_url(boundary_spec.base_url)
+    if (
+        boundary.tenant_id != boundary_spec.tenant_id
+        or boundary.instance_id != boundary_spec.instance_id
+        or boundary.dataset_id != boundary_spec.dataset_id
+        or boundary.base_url != reg_url
+        or boundary.credential_ref != boundary_spec.credential_ref
+        or boundary.isolation_mode != boundary_spec.isolation_mode
+    ):
+        raise PermissionError(
+            "ingestion_connector 邊界與伺服器登記之租戶／實例／dataset／base_url／credential_ref／isolation_mode 不符"
+        )
 
 
 def _require_boundary_match(
@@ -516,13 +696,14 @@ def _is_remote_enabled(value: Any) -> bool:
 def _verify_remote_indexed_evidence(
     status_data: Mapping[str, Any],
     *,
+    operation_key: str,
     tenant_id: str,
     store_id: str,
     source_id: str,
     revision: int,
     dataset_id: str,
     ragflow_document_id: str,
-    document_name: str,
+    remote_document_name: str,
     source_uri: str,
     source_hash: str,
     source_revision: str,
@@ -533,7 +714,7 @@ def _verify_remote_indexed_evidence(
     source_context_purpose: str,
     visibility: str,
 ) -> tuple[str | None, list[str], dict[str, Any]]:
-    """驗證遠端文件啟用狀態、檔名與完整 ``meta_fields``；回傳 ``(reason, drift_fields, verified)``。"""
+    """驗證遠端文件啟用狀態、綁定操作之遠端檔名與完整 ``meta_fields``；回傳 ``(reason, drift_fields, verified)``。"""
     drift_fields: list[str] = []
     if not _is_remote_enabled(status_data.get("enabled")):
         drift_fields.append("enabled")
@@ -543,7 +724,7 @@ def _verify_remote_indexed_evidence(
     if not remote_name:
         drift_fields.append("document_name")
         return "REMOTE_METADATA_MISSING", drift_fields, {}
-    if remote_name != document_name:
+    if remote_name != remote_document_name:
         drift_fields.append("document_name")
         return "REMOTE_PROVENANCE_DRIFT", drift_fields, {}
 
@@ -556,6 +737,7 @@ def _verify_remote_indexed_evidence(
         return "REMOTE_METADATA_MISSING", missing, {}
 
     expected_meta: dict[str, str] = {
+        "operation_key": operation_key,
         "tenant_id": tenant_id,
         "store_id": store_id,
         "source_id": source_id,
@@ -608,12 +790,14 @@ def _match_remote_documents_for_reconcile(
     docs: list[dict[str, Any]],
     *,
     operation_key: str,
-    document_name: str,
+    remote_document_name: str,
     source_hash: str,
     revision: int,
     expected_size: int | None,
-    bound_doc_ids: set[str],
+    bound_doc_ids: set[str] | frozenset[str],
+    expected_dataset_id: str | None = None,
 ) -> list[str]:
+    """嚴格比對遠端文件歸屬：僅確證 ``operation_key`` 或首次外送綁定檔名之未標記文件可命中。"""
     matched: list[str] = []
     for doc in docs:
         raw_id = doc.get("id")
@@ -622,23 +806,36 @@ def _match_remote_documents_for_reconcile(
         doc_id = raw_id.strip()
         if doc_id in bound_doc_ids:
             continue
+        if expected_dataset_id is not None:
+            raw_ds = doc.get("dataset_id") if doc.get("dataset_id") is not None else doc.get("kb_id")
+            if raw_ds is not None and str(raw_ds).strip() != expected_dataset_id:
+                continue
         raw_meta = doc.get("meta_fields")
         meta = raw_meta if isinstance(raw_meta, Mapping) else {}
-        if meta.get("operation_key") == operation_key:
+        if meta:
+            if meta.get("operation_key") != operation_key:
+                continue
+            if meta.get("source_hash") is not None and meta.get("source_hash") != source_hash:
+                continue
+            if meta.get("revision") is not None:
+                raw_rev = meta.get("revision")
+                if isinstance(raw_rev, bool) or raw_rev not in (revision, str(revision)):
+                    continue
             matched.append(doc_id)
             continue
-        if str(doc.get("name") or "").strip() != document_name:
+        # 尚未完成 PATCH meta_fields 的視窗，僅接受精確匹配首次外送綁定 operation_key 之遠端檔名。
+        if str(doc.get("name") or "").strip() != remote_document_name:
             continue
         if expected_size is not None and doc.get("size") is not None:
+            raw_size = doc["size"]
+            if isinstance(raw_size, bool):
+                continue
             try:
-                if int(doc["size"]) != expected_size:
+                if int(raw_size) != expected_size:
                     continue
             except (TypeError, ValueError):
                 continue
-        if not meta:
-            matched.append(doc_id)
-        elif meta.get("source_hash") == source_hash and meta.get("revision") in (revision, str(revision)):
-            matched.append(doc_id)
+        matched.append(doc_id)
     return matched
 
 
@@ -762,7 +959,7 @@ def list_tenant_datasets(
     ]
 
 
-def sync_source_document(
+def prepare_source_document_sync(
     ctx: Any,
     *,
     source_id: str,
@@ -784,8 +981,8 @@ def sync_source_document(
     store_id: str | None = None,
     trigger_parse: bool = True,
     now: datetime | str | None = None,
-) -> dict[str, Any]:
-    """將已確認、具衍生同意、批准與範圍證據之 ``source_version`` 同步至租戶專屬 RAGFlow dataset。"""
+) -> SyncDispatchPlan:
+    """TX1：驗證授權與批准後，持久化 ``operation_key`` 與 ``DISPATCHING`` 意圖（零外部 I/O）。"""
     ctx.require("MANAGER")
     clean_source_id = _require_uuid(source_id, "source_id")
     if type(revision) is not int or revision < 1:
@@ -828,6 +1025,7 @@ def sync_source_document(
         require_active=True,
     )
     _require_boundary_match(ctx, ingestion_connector, registered=registered)
+    boundary_spec = _boundary_from_registered(registered)
 
     sv_row = ctx.conn.execute(
         """
@@ -904,6 +1102,7 @@ def sync_source_document(
         instance_id=clean_instance,
         dataset_id=clean_dataset,
     )
+    remote_document_name = build_remote_document_name(document_payload.document_name, operation_key)
 
     existing_row = ctx.conn.execute(
         """
@@ -913,13 +1112,18 @@ def sync_source_document(
                effective_from, effective_until, index_state, revoked_at
         FROM ragflow_document_sync
         WHERE tenant_id = %s AND source_id = %s AND revision = %s
+        FOR UPDATE
         """,
         (ctx.tenant, clean_source_id, revision),
     ).fetchone()
 
+    action: str
     ragflow_doc_id: str | None = None
+    index_state = "LAGGING"
+    bound_doc_ids: frozenset[str] = frozenset()
+
     if existing_row is None:
-        # 外部 I/O 前先持久化穩定操作識別與 DISPATCHING 狀態，確保逾時／回應遺失仍可對帳。
+        # TX1 獨立提交 DISPATCHING 意圖；外部 I/O 必於此交易提交後執行。
         ctx.conn.execute(
             """
             INSERT INTO ragflow_document_sync (
@@ -962,6 +1166,15 @@ def sync_source_document(
                 "LAGGING",
             ),
         )
+        ctx.audit(
+            "RAGFLOW_DOC_SYNC_DISPATCH",
+            clean_source_id,
+            revision=revision,
+            operation_key=operation_key,
+            upload_state="DISPATCHING",
+            dispatch_action="UPLOAD",
+        )
+        action = "UPLOAD"
     else:
         (
             ex_op_key,
@@ -1007,58 +1220,14 @@ def sync_source_document(
         ):
             raise PermissionError("既有 operation_key 紀錄與本次同步內容不符，禁止重送")
 
+        index_state = ex_index_state
         if ex_upload_state == "UPLOADED" and ex_doc_id:
-            if ex_index_state in ("PENDING", "INDEXED"):
-                return {
-                    "status": "SUCCEEDED",
-                    "reason": "ALREADY_SYNCED",
-                    "retryable": False,
-                    "operation_key": operation_key,
-                    "upload_state": "UPLOADED",
-                    "source_id": clean_source_id,
-                    "revision": revision,
-                    "instance_id": clean_instance,
-                    "dataset_id": clean_dataset,
-                    "ragflow_document_id": ex_doc_id,
-                    "index_state": ex_index_state,
-                }
             ragflow_doc_id = ex_doc_id
+            if ex_index_state in ("PENDING", "INDEXED"):
+                action = "ALREADY_SYNCED"
+            else:
+                action = "FINALIZE_UPLOADED"
         elif ex_upload_state in ("DISPATCHING", "UNKNOWN") and not ex_doc_id:
-            list_res = ingestion_connector.list_documents(
-                clean_dataset, name=document_payload.document_name
-            )
-            if list_res.status != "SUCCEEDED":
-                ctx.conn.execute(
-                    """
-                    UPDATE ragflow_document_sync
-                    SET upload_state = 'UNKNOWN', index_state = 'LAGGING', updated_at = clock_timestamp()
-                    WHERE tenant_id = %s AND source_id = %s AND revision = %s
-                    """,
-                    (ctx.tenant, clean_source_id, revision),
-                )
-                ctx.audit(
-                    "RAGFLOW_DOC_SYNC",
-                    clean_source_id,
-                    revision=revision,
-                    operation_key=operation_key,
-                    upload_state="UNKNOWN",
-                    index_state="LAGGING",
-                    status="UNKNOWN",
-                    reason=f"RECONCILE_LIST_{list_res.reason}",
-                )
-                return {
-                    "status": "UNKNOWN",
-                    "reason": f"RECONCILE_LIST_{list_res.reason}",
-                    "retryable": True,
-                    "operation_key": operation_key,
-                    "upload_state": "UNKNOWN",
-                    "source_id": clean_source_id,
-                    "revision": revision,
-                    "instance_id": clean_instance,
-                    "dataset_id": clean_dataset,
-                    "ragflow_document_id": None,
-                    "index_state": "LAGGING",
-                }
             bound_rows = ctx.conn.execute(
                 """
                 SELECT ragflow_document_id FROM ragflow_document_sync
@@ -1068,76 +1237,8 @@ def sync_source_document(
                 """,
                 (clean_instance, clean_dataset, ctx.tenant, clean_source_id, revision),
             ).fetchall()
-            bound_doc_ids = {str(r[0]) for r in bound_rows if r[0]}
-            expected_size = (
-                len(document_payload.content_bytes)
-                if document_payload.mode == "local" and document_payload.content_bytes is not None
-                else None
-            )
-            matches = _match_remote_documents_for_reconcile(
-                list_res.data.get("docs", []),
-                operation_key=operation_key,
-                document_name=document_payload.document_name,
-                source_hash=document_payload.source_hash,
-                revision=revision,
-                expected_size=expected_size,
-                bound_doc_ids=bound_doc_ids,
-            )
-            if len(matches) > 1:
-                ctx.conn.execute(
-                    """
-                    UPDATE ragflow_document_sync
-                    SET upload_state = 'UNKNOWN', index_state = 'LAGGING', updated_at = clock_timestamp()
-                    WHERE tenant_id = %s AND source_id = %s AND revision = %s
-                    """,
-                    (ctx.tenant, clean_source_id, revision),
-                )
-                ctx.audit(
-                    "RAGFLOW_DOC_SYNC",
-                    clean_source_id,
-                    revision=revision,
-                    operation_key=operation_key,
-                    upload_state="UNKNOWN",
-                    index_state="LAGGING",
-                    status="UNKNOWN",
-                    reason="AMBIGUOUS_REMOTE_DOCUMENT",
-                )
-                return {
-                    "status": "UNKNOWN",
-                    "reason": "AMBIGUOUS_REMOTE_DOCUMENT",
-                    "retryable": False,
-                    "operation_key": operation_key,
-                    "upload_state": "UNKNOWN",
-                    "source_id": clean_source_id,
-                    "revision": revision,
-                    "instance_id": clean_instance,
-                    "dataset_id": clean_dataset,
-                    "ragflow_document_id": None,
-                    "index_state": "LAGGING",
-                }
-            if len(matches) == 1:
-                ragflow_doc_id = matches[0]
-                ctx.conn.execute(
-                    """
-                    UPDATE ragflow_document_sync
-                    SET ragflow_document_id = %s,
-                        upload_state = 'UPLOADED',
-                        updated_at = clock_timestamp()
-                    WHERE tenant_id = %s AND source_id = %s AND revision = %s
-                    """,
-                    (ragflow_doc_id, ctx.tenant, clean_source_id, revision),
-                )
-            else:
-                ctx.conn.execute(
-                    """
-                    UPDATE ragflow_document_sync
-                    SET upload_state = 'DISPATCHING',
-                        index_state = 'LAGGING',
-                        updated_at = clock_timestamp()
-                    WHERE tenant_id = %s AND source_id = %s AND revision = %s
-                    """,
-                    (ctx.tenant, clean_source_id, revision),
-                )
+            bound_doc_ids = frozenset(str(r[0]) for r in bound_rows if r[0])
+            action = "RECONCILE_UPLOAD"
         elif ex_upload_state == "FAILED" and not ex_doc_id:
             ctx.conn.execute(
                 """
@@ -1149,83 +1250,164 @@ def sync_source_document(
                 """,
                 (ctx.tenant, clean_source_id, revision),
             )
-
-    if ragflow_doc_id is None:
-        upload_res = ingestion_connector.upload_document(clean_dataset, document_payload)
-        if upload_res.status != "SUCCEEDED":
-            new_upload_state = "UNKNOWN" if upload_res.status == "UNKNOWN" else "FAILED"
-            new_index_state = "LAGGING" if upload_res.status == "UNKNOWN" else "FAILED"
-            ctx.conn.execute(
-                """
-                UPDATE ragflow_document_sync
-                SET upload_state = %s,
-                    index_state = %s,
-                    updated_at = clock_timestamp()
-                WHERE tenant_id = %s AND source_id = %s AND revision = %s
-                """,
-                (new_upload_state, new_index_state, ctx.tenant, clean_source_id, revision),
-            )
             ctx.audit(
-                "RAGFLOW_DOC_SYNC",
+                "RAGFLOW_DOC_SYNC_DISPATCH",
                 clean_source_id,
                 revision=revision,
                 operation_key=operation_key,
-                upload_state=new_upload_state,
-                index_state=new_index_state,
-                status=upload_res.status,
-                reason=upload_res.reason,
+                upload_state="DISPATCHING",
+                dispatch_action="UPLOAD_RETRY_AFTER_FAILED",
             )
-            return {
-                "status": upload_res.status,
-                "reason": upload_res.reason,
-                "retryable": upload_res.retryable,
-                "operation_key": operation_key,
-                "upload_state": new_upload_state,
-                "source_id": clean_source_id,
-                "revision": revision,
-                "instance_id": clean_instance,
-                "dataset_id": clean_dataset,
-                "ragflow_document_id": None,
-                "index_state": new_index_state,
-            }
+            action = "UPLOAD"
+            index_state = "LAGGING"
+        else:
+            raise RuntimeError(f"非預期的 ragflow_document_sync 狀態: upload_state={ex_upload_state}")
 
-        ragflow_doc_id = _extract_uploaded_document_id(upload_res.data.get("raw_data"))
-        ctx.conn.execute(
-            """
-            UPDATE ragflow_document_sync
-            SET ragflow_document_id = %s,
-                upload_state = 'UPLOADED',
-                updated_at = clock_timestamp()
-            WHERE tenant_id = %s AND source_id = %s AND revision = %s
-            """,
-            (ragflow_doc_id, ctx.tenant, clean_source_id, revision),
+    return SyncDispatchPlan(
+        action=action,
+        tenant_id=ctx.tenant,
+        store_id=clean_store_id,
+        source_id=clean_source_id,
+        revision=revision,
+        source_revision=sv_source_revision,
+        instance_id=clean_instance,
+        dataset_id=clean_dataset,
+        operation_key=operation_key,
+        document_name=document_payload.document_name,
+        remote_document_name=remote_document_name,
+        channel=clean_channel,
+        service_id=clean_service_id,
+        language=clean_language,
+        purpose=clean_purpose,
+        source_context_purpose=clean_sc_purpose,
+        visibility=clean_visibility,
+        source_uri=document_payload.source_uri,
+        source_hash=document_payload.source_hash,
+        trigger_parse=trigger_parse,
+        document_payload=document_payload,
+        ragflow_document_id=ragflow_doc_id,
+        index_state=index_state,
+        bound_doc_ids=bound_doc_ids,
+        registered_boundary=boundary_spec,
+    )
+
+
+def execute_source_document_sync_io(
+    plan: SyncDispatchPlan,
+    *,
+    ingestion_connector: RagflowIngestionConnector,
+) -> SyncIoOutcome:
+    """Phase 2（無資料庫交易）：執行 RAGFlow 上傳、嚴格對帳、metadata 標記與觸發解析。"""
+    _require_boundary_match_plan(ingestion_connector, plan.registered_boundary)
+    if plan.action == "ALREADY_SYNCED":
+        return SyncIoOutcome(
+            status="SUCCEEDED",
+            reason="ALREADY_SYNCED",
+            retryable=False,
+            upload_state="UPLOADED",
+            index_state=plan.index_state,
+            ragflow_document_id=plan.ragflow_document_id,
         )
 
+    ragflow_doc_id: str | None = None
+    if plan.action == "FINALIZE_UPLOADED":
+        ragflow_doc_id = plan.ragflow_document_id
+    elif plan.action == "RECONCILE_UPLOAD":
+        list_res = ingestion_connector.list_documents(
+            plan.dataset_id, name=plan.remote_document_name
+        )
+        if list_res.status != "SUCCEEDED":
+            return SyncIoOutcome(
+                status="UNKNOWN",
+                reason=f"RECONCILE_LIST_{list_res.reason}",
+                retryable=True,
+                upload_state="UNKNOWN",
+                index_state="LAGGING",
+                ragflow_document_id=None,
+            )
+        expected_size = (
+            len(plan.document_payload.content_bytes)
+            if plan.document_payload.mode == "local" and plan.document_payload.content_bytes is not None
+            else None
+        )
+        matches = _match_remote_documents_for_reconcile(
+            list_res.data.get("docs", []),
+            operation_key=plan.operation_key,
+            remote_document_name=plan.remote_document_name,
+            source_hash=plan.source_hash,
+            revision=plan.revision,
+            expected_size=expected_size,
+            bound_doc_ids=plan.bound_doc_ids,
+            expected_dataset_id=plan.dataset_id,
+        )
+        if len(matches) == 0:
+            # 單次清單缺席不可證明遠端未收件；嚴禁重送 POST，保持 UNKNOWN。
+            return SyncIoOutcome(
+                status="UNKNOWN",
+                reason="REMOTE_DOCUMENT_NOT_CONFIRMED",
+                retryable=True,
+                upload_state="UNKNOWN",
+                index_state="LAGGING",
+                ragflow_document_id=None,
+            )
+        if len(matches) > 1:
+            return SyncIoOutcome(
+                status="UNKNOWN",
+                reason="AMBIGUOUS_REMOTE_DOCUMENT",
+                retryable=False,
+                upload_state="UNKNOWN",
+                index_state="LAGGING",
+                ragflow_document_id=None,
+            )
+        ragflow_doc_id = matches[0]
+    elif plan.action == "UPLOAD":
+        upload_res = ingestion_connector.upload_document(
+            plan.dataset_id,
+            plan.document_payload,
+            operation_key=plan.operation_key,
+        )
+        if upload_res.status != "SUCCEEDED":
+            new_upload_state = "UNKNOWN" if upload_res.status == "UNKNOWN" else "FAILED"
+            new_index_state = "LAGGING" if upload_res.status == "UNKNOWN" else "FAILED"
+            return SyncIoOutcome(
+                status=upload_res.status,
+                reason=upload_res.reason,
+                retryable=upload_res.retryable,
+                upload_state=new_upload_state,
+                index_state=new_index_state,
+                ragflow_document_id=None,
+            )
+        ragflow_doc_id = _extract_uploaded_document_id(upload_res.data.get("raw_data"))
+    else:
+        raise ValueError(f"不支援的 SyncDispatchPlan.action: {plan.action}")
+
+    assert ragflow_doc_id is not None
     meta_fields = {
-        "operation_key": operation_key,
-        "tenant_id": ctx.tenant,
-        "store_id": clean_store_id,
-        "source_id": clean_source_id,
-        "revision": revision,
-        "source_revision": sv_source_revision,
-        "channel": clean_channel,
-        "service_id": clean_service_id,
-        "language": clean_language,
-        "purpose": clean_purpose,
-        "source_context_purpose": clean_sc_purpose,
-        "visibility": clean_visibility,
-        "source_uri": document_payload.source_uri,
-        "source_hash": document_payload.source_hash,
+        "operation_key": plan.operation_key,
+        "document_name": plan.document_name,
+        "tenant_id": plan.tenant_id,
+        "store_id": plan.store_id,
+        "source_id": plan.source_id,
+        "revision": plan.revision,
+        "source_revision": plan.source_revision,
+        "channel": plan.channel,
+        "service_id": plan.service_id,
+        "language": plan.language,
+        "purpose": plan.purpose,
+        "source_context_purpose": plan.source_context_purpose,
+        "visibility": plan.visibility,
+        "source_uri": plan.source_uri,
+        "source_hash": plan.source_hash,
     }
     meta_res = ingestion_connector.update_document_metadata(
-        clean_dataset,
+        plan.dataset_id,
         ragflow_doc_id,
         meta_fields=meta_fields,
         enabled=1,
     )
     parse_res = None
-    if meta_res.status == "SUCCEEDED" and trigger_parse:
-        parse_res = ingestion_connector.trigger_parse(clean_dataset, [ragflow_doc_id])
+    if meta_res.status == "SUCCEEDED" and plan.trigger_parse:
+        parse_res = ingestion_connector.trigger_parse(plan.dataset_id, [ragflow_doc_id])
 
     if meta_res.status == "UNKNOWN" or (parse_res is not None and parse_res.status == "UNKNOWN"):
         index_state = "LAGGING"
@@ -1243,51 +1425,229 @@ def sync_source_document(
         op_reason = "OK"
         retryable = False
 
-    ctx.conn.execute(
-        """
-        UPDATE ragflow_document_sync
-        SET index_state = %s,
-            updated_at = clock_timestamp()
-        WHERE tenant_id = %s AND source_id = %s AND revision = %s
-        """,
-        (index_state, ctx.tenant, clean_source_id, revision),
+    return SyncIoOutcome(
+        status=op_status,
+        reason=op_reason,
+        retryable=retryable,
+        upload_state="UPLOADED",
+        index_state=index_state,
+        ragflow_document_id=ragflow_doc_id,
     )
+
+
+def commit_source_document_sync_result(
+    ctx: Any,
+    *,
+    plan: SyncDispatchPlan,
+    outcome: SyncIoOutcome,
+) -> dict[str, Any]:
+    """TX2：重開命令並複核身分後回寫外部同步結果；若期間已撤回則絕不覆寫為 PENDING。"""
+    ctx.require("MANAGER")
+    if ctx.tenant != plan.tenant_id:
+        raise PermissionError("同步結果回寫之租戶與目前執行上下文不符")
+    _resolve_registered_dataset(
+        ctx,
+        instance_id=plan.instance_id,
+        dataset_id=plan.dataset_id,
+        require_active=False,
+    )
+    row = ctx.conn.execute(
+        """
+        SELECT operation_key, upload_state, ragflow_document_id, index_state, revoked_at
+        FROM ragflow_document_sync
+        WHERE tenant_id = %s AND source_id = %s AND revision = %s
+        FOR UPDATE
+        """,
+        (ctx.tenant, plan.source_id, plan.revision),
+    ).fetchone()
+    if not row:
+        raise PermissionError("找不到對應的 ragflow_document_sync 紀錄")
+    cur_op_key, _cur_upload_state, cur_doc_id, cur_index_state, cur_revoked_at = row
+    if cur_op_key != plan.operation_key:
+        raise PermissionError("ragflow_document_sync operation_key 與原計畫不符")
+
+    if cur_revoked_at is not None or cur_index_state in ("WITHDRAW_PENDING", "DELETED"):
+        resolved_doc_id = outcome.ragflow_document_id or cur_doc_id
+        if outcome.ragflow_document_id and not cur_doc_id:
+            ctx.conn.execute(
+                """
+                UPDATE ragflow_document_sync
+                SET ragflow_document_id = %s,
+                    upload_state = 'UPLOADED',
+                    updated_at = clock_timestamp()
+                WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                """,
+                (outcome.ragflow_document_id, ctx.tenant, plan.source_id, plan.revision),
+            )
+        ctx.audit(
+            "RAGFLOW_DOC_SYNC",
+            plan.source_id,
+            revision=plan.revision,
+            operation_key=plan.operation_key,
+            upload_state="UPLOADED" if resolved_doc_id else outcome.upload_state,
+            instance_id=plan.instance_id,
+            dataset_id=plan.dataset_id,
+            ragflow_document_id=resolved_doc_id,
+            index_state=cur_index_state,
+            status="SKIPPED_WITHDRAWN",
+            reason="CONCURRENT_WITHDRAWAL",
+        )
+        return {
+            "status": "SKIPPED_WITHDRAWN",
+            "reason": "CONCURRENT_WITHDRAWAL",
+            "retryable": False,
+            "operation_key": plan.operation_key,
+            "upload_state": "UPLOADED" if resolved_doc_id else outcome.upload_state,
+            "source_id": plan.source_id,
+            "revision": plan.revision,
+            "instance_id": plan.instance_id,
+            "dataset_id": plan.dataset_id,
+            "ragflow_document_id": resolved_doc_id,
+            "index_state": cur_index_state,
+        }
+
+    if outcome.upload_state == "UPLOADED" and outcome.ragflow_document_id:
+        ctx.conn.execute(
+            """
+            UPDATE ragflow_document_sync
+            SET ragflow_document_id = %s,
+                upload_state = 'UPLOADED',
+                index_state = %s,
+                updated_at = clock_timestamp()
+            WHERE tenant_id = %s AND source_id = %s AND revision = %s
+            """,
+            (
+                outcome.ragflow_document_id,
+                outcome.index_state,
+                ctx.tenant,
+                plan.source_id,
+                plan.revision,
+            ),
+        )
+    else:
+        ctx.conn.execute(
+            """
+            UPDATE ragflow_document_sync
+            SET upload_state = %s,
+                index_state = %s,
+                updated_at = clock_timestamp()
+            WHERE tenant_id = %s AND source_id = %s AND revision = %s
+            """,
+            (
+                outcome.upload_state,
+                outcome.index_state,
+                ctx.tenant,
+                plan.source_id,
+                plan.revision,
+            ),
+        )
+
     ctx.audit(
         "RAGFLOW_DOC_SYNC",
-        clean_source_id,
-        revision=revision,
-        operation_key=operation_key,
-        upload_state="UPLOADED",
-        instance_id=clean_instance,
-        dataset_id=clean_dataset,
-        ragflow_document_id=ragflow_doc_id,
-        index_state=index_state,
-        status=op_status,
+        plan.source_id,
+        revision=plan.revision,
+        operation_key=plan.operation_key,
+        upload_state=outcome.upload_state,
+        instance_id=plan.instance_id,
+        dataset_id=plan.dataset_id,
+        ragflow_document_id=outcome.ragflow_document_id,
+        index_state=outcome.index_state,
+        status=outcome.status,
+        reason=outcome.reason,
     )
     return {
-        "status": op_status,
-        "reason": op_reason,
-        "retryable": retryable,
-        "operation_key": operation_key,
-        "upload_state": "UPLOADED",
-        "source_id": clean_source_id,
-        "revision": revision,
-        "instance_id": clean_instance,
-        "dataset_id": clean_dataset,
-        "ragflow_document_id": ragflow_doc_id,
-        "index_state": index_state,
+        "status": outcome.status,
+        "reason": outcome.reason,
+        "retryable": outcome.retryable,
+        "operation_key": plan.operation_key,
+        "upload_state": outcome.upload_state,
+        "source_id": plan.source_id,
+        "revision": plan.revision,
+        "instance_id": plan.instance_id,
+        "dataset_id": plan.dataset_id,
+        "ragflow_document_id": outcome.ragflow_document_id,
+        "index_state": outcome.index_state,
     }
 
 
-def reconcile_document_index(
+def sync_source_document(
+    session: Any,
+    scope: Any,
+    *,
+    source_id: str,
+    revision: int,
+    instance_id: str,
+    dataset_id: str,
+    channel: str,
+    service_id: str,
+    language: str,
+    purpose: str,
+    source_context_purpose: str,
+    visibility: str,
+    document_payload: DocumentPayload,
+    approval_id: str,
+    approved_at: datetime | str,
+    effective_from: datetime | str,
+    effective_until: datetime | str,
+    ingestion_connector: RagflowIngestionConnector,
+    store_id: str | None = None,
+    trigger_parse: bool = True,
+    now: datetime | str | None = None,
+) -> dict[str, Any]:
+    """三段式同步：TX1 提交意圖 → 交易外執行 RAGFlow I/O → TX2 複核身分回寫結果。"""
+    _require_session_command(session)
+    with session.command(scope) as ctx:
+        plan = prepare_source_document_sync(
+            ctx,
+            source_id=source_id,
+            revision=revision,
+            instance_id=instance_id,
+            dataset_id=dataset_id,
+            channel=channel,
+            service_id=service_id,
+            language=language,
+            purpose=purpose,
+            source_context_purpose=source_context_purpose,
+            visibility=visibility,
+            document_payload=document_payload,
+            approval_id=approval_id,
+            approved_at=approved_at,
+            effective_from=effective_from,
+            effective_until=effective_until,
+            ingestion_connector=ingestion_connector,
+            store_id=store_id,
+            trigger_parse=trigger_parse,
+            now=now,
+        )
+    if plan.action == "ALREADY_SYNCED":
+        return {
+            "status": "SUCCEEDED",
+            "reason": "ALREADY_SYNCED",
+            "retryable": False,
+            "operation_key": plan.operation_key,
+            "upload_state": "UPLOADED",
+            "source_id": plan.source_id,
+            "revision": plan.revision,
+            "instance_id": plan.instance_id,
+            "dataset_id": plan.dataset_id,
+            "ragflow_document_id": plan.ragflow_document_id,
+            "index_state": plan.index_state,
+        }
+    _assert_session_connection_idle(session)
+    outcome = execute_source_document_sync_io(plan, ingestion_connector=ingestion_connector)
+    with session.command(scope) as ctx:
+        return commit_source_document_sync_result(ctx, plan=plan, outcome=outcome)
+
+
+def prepare_document_index_reconcile(
     ctx: Any,
     *,
     source_id: str,
     revision: int,
     ingestion_connector: RagflowIngestionConnector,
     now: datetime | str | None = None,
-) -> dict[str, Any]:
-    """對帳遠端 RAGFlow 啟用狀態與來源版本證據；缺失、停用或漂移時禁止引用。"""
+) -> ReconcileIndexPlan:
+    """TX1：驗證據點權限、實例邊界與衍生同意，建立對帳計畫（零外部 I/O）。"""
     ctx.require("MANAGER")
     clean_source_id = _require_uuid(source_id, "source_id")
     if type(revision) is not int or revision < 1:
@@ -1305,11 +1665,13 @@ def reconcile_document_index(
                d.source_context_purpose, d.visibility, d.document_name,
                d.source_uri, d.source_hash, d.index_state, d.revoked_at,
                v.source_revision, v.usage, v.confirmed,
-               source_allowed(v.id, v.revision, v.purpose, 'DERIVE')
+               source_allowed(v.id, v.revision, v.purpose, 'DERIVE'),
+               d.operation_key
         FROM ragflow_document_sync d
         JOIN source_version v
           ON (d.tenant_id, d.source_id, d.revision) = (v.tenant_id, v.id, v.revision)
         WHERE d.tenant_id = %s AND d.source_id = %s AND d.revision = %s
+        FOR UPDATE OF d
         """,
         (ctx.tenant, clean_source_id, revision),
     ).fetchone()
@@ -1337,19 +1699,45 @@ def reconcile_document_index(
         usage,
         confirmed,
         derive_allowed,
+        operation_key,
     ) = row
+    remote_document_name = build_remote_document_name(document_name, operation_key)
 
     if revoked_at is not None or current_state in ("WITHDRAW_PENDING", "DELETED") or usage != "ACTIVE":
-        return {
-            "status": "SKIPPED_WITHDRAWN",
-            "reason": "DOCUMENT_WITHDRAWN_OR_INACTIVE",
-            "retryable": False,
-            "source_id": clean_source_id,
-            "revision": revision,
-            "dataset_id": dataset_id,
-            "ragflow_document_id": ragflow_doc_id,
-            "index_state": current_state,
-        }
+        return ReconcileIndexPlan(
+            action="EARLY_RETURN",
+            tenant_id=ctx.tenant,
+            store_id=str(store_id),
+            source_id=clean_source_id,
+            revision=revision,
+            source_revision=source_revision,
+            instance_id=instance_id,
+            dataset_id=dataset_id,
+            operation_key=operation_key,
+            ragflow_document_id=ragflow_doc_id,
+            document_name=document_name,
+            remote_document_name=remote_document_name,
+            source_uri=source_uri,
+            source_hash=source_hash,
+            channel=channel,
+            service_id=service_id,
+            language=language,
+            purpose=purpose,
+            source_context_purpose=source_context_purpose,
+            visibility=visibility,
+            indexed_at=indexed_at,
+            registered_boundary=None,
+            early_result={
+                "status": "SKIPPED_WITHDRAWN",
+                "reason": "DOCUMENT_WITHDRAWN_OR_INACTIVE",
+                "retryable": False,
+                "source_id": clean_source_id,
+                "revision": revision,
+                "dataset_id": dataset_id,
+                "ragflow_document_id": ragflow_doc_id,
+                "index_state": current_state,
+            },
+        )
 
     registered = _resolve_registered_dataset(
         ctx,
@@ -1358,6 +1746,7 @@ def reconcile_document_index(
         require_active=True,
     )
     _require_boundary_match(ctx, ingestion_connector, registered=registered)
+    boundary_spec = _boundary_from_registered(registered)
 
     if not confirmed or not derive_allowed:
         _clear_indexed_provenance_sql(
@@ -1374,153 +1763,260 @@ def reconcile_document_index(
             index_state="LAGGING",
             reason="SOURCE_NOT_AUTHORIZED_FOR_DERIVE",
         )
-        return {
-            "status": "FAILED",
-            "reason": "SOURCE_NOT_AUTHORIZED_FOR_DERIVE",
-            "retryable": False,
-            "source_id": clean_source_id,
-            "revision": revision,
-            "dataset_id": dataset_id,
-            "ragflow_document_id": ragflow_doc_id,
-            "index_state": "LAGGING",
-        }
-
-    if upload_state != "UPLOADED" or not ragflow_doc_id:
-        return {
-            "status": "UNKNOWN",
-            "reason": "UPLOAD_NOT_RECONCILED",
-            "retryable": True,
-            "source_id": clean_source_id,
-            "revision": revision,
-            "dataset_id": dataset_id,
-            "ragflow_document_id": None,
-            "index_state": current_state,
-        }
-
-    status_res = ingestion_connector.get_document_status(dataset_id, ragflow_doc_id)
-    if status_res.status == "UNKNOWN":
-        _clear_indexed_provenance_sql(
-            ctx,
-            tenant_id=ctx.tenant,
-            source_id=clean_source_id,
-            revision=revision,
-            new_state="LAGGING",
-        )
-        ctx.audit(
-            "RAGFLOW_DOC_RECONCILE",
-            clean_source_id,
-            revision=revision,
-            index_state="LAGGING",
-            reason=status_res.reason,
-        )
-        return {
-            "status": "UNKNOWN",
-            "reason": status_res.reason,
-            "retryable": True,
-            "source_id": clean_source_id,
-            "revision": revision,
-            "dataset_id": dataset_id,
-            "ragflow_document_id": ragflow_doc_id,
-            "index_state": "LAGGING",
-        }
-
-    if status_res.status == "FAILED":
-        _clear_indexed_provenance_sql(
-            ctx,
-            tenant_id=ctx.tenant,
-            source_id=clean_source_id,
-            revision=revision,
-            new_state="FAILED",
-        )
-        ctx.audit(
-            "RAGFLOW_DOC_RECONCILE",
-            clean_source_id,
-            revision=revision,
-            index_state="FAILED",
-            reason=status_res.reason,
-        )
-        return {
-            "status": "FAILED",
-            "reason": status_res.reason,
-            "retryable": False,
-            "source_id": clean_source_id,
-            "revision": revision,
-            "dataset_id": dataset_id,
-            "ragflow_document_id": ragflow_doc_id,
-            "index_state": "FAILED",
-        }
-
-    remote_dataset_id = str(status_res.data.get("dataset_id", ""))
-    remote_document_id = str(status_res.data.get("document_id", ""))
-    if remote_dataset_id != dataset_id or remote_document_id != ragflow_doc_id:
-        _clear_indexed_provenance_sql(
-            ctx,
-            tenant_id=ctx.tenant,
-            source_id=clean_source_id,
-            revision=revision,
-            new_state="FAILED",
-        )
-        ctx.audit(
-            "RAGFLOW_DOC_RECONCILE",
-            clean_source_id,
-            revision=revision,
-            index_state="FAILED",
-            reason="REMOTE_PROVENANCE_MISMATCH",
-        )
-        raise PermissionError("遠端 RAGFlow 回傳之 dataset_id 或 document_id 與紀錄不符")
-
-    remote_state = str(status_res.data.get("index_state", "LAGGING"))
-    if remote_state == "INDEXED":
-        drift_reason, drift_fields, verified = _verify_remote_indexed_evidence(
-            status_res.data,
+        return ReconcileIndexPlan(
+            action="EARLY_RETURN",
             tenant_id=ctx.tenant,
             store_id=str(store_id),
             source_id=clean_source_id,
             revision=revision,
+            source_revision=source_revision,
+            instance_id=instance_id,
             dataset_id=dataset_id,
+            operation_key=operation_key,
             ragflow_document_id=ragflow_doc_id,
             document_name=document_name,
+            remote_document_name=remote_document_name,
             source_uri=source_uri,
             source_hash=source_hash,
-            source_revision=source_revision,
             channel=channel,
             service_id=service_id,
             language=language,
             purpose=purpose,
             source_context_purpose=source_context_purpose,
             visibility=visibility,
-        )
-        if drift_reason is not None:
-            _clear_indexed_provenance_sql(
-                ctx,
-                tenant_id=ctx.tenant,
-                source_id=clean_source_id,
-                revision=revision,
-                new_state="LAGGING",
-            )
-            ctx.audit(
-                "RAGFLOW_DOC_RECONCILE",
-                clean_source_id,
-                revision=revision,
-                dataset_id=dataset_id,
-                ragflow_document_id=ragflow_doc_id,
-                index_state="LAGGING",
-                reason=drift_reason,
-                drift_fields=drift_fields,
-            )
-            return {
+            indexed_at=indexed_at,
+            registered_boundary=boundary_spec,
+            early_result={
                 "status": "FAILED",
-                "reason": drift_reason,
-                "drift_fields": drift_fields,
-                "retryable": True,
+                "reason": "SOURCE_NOT_AUTHORIZED_FOR_DERIVE",
+                "retryable": False,
                 "source_id": clean_source_id,
                 "revision": revision,
                 "dataset_id": dataset_id,
                 "ragflow_document_id": ragflow_doc_id,
                 "index_state": "LAGGING",
-                "indexed_at": None,
-            }
+            },
+        )
 
+    if upload_state != "UPLOADED" or not ragflow_doc_id:
+        return ReconcileIndexPlan(
+            action="EARLY_RETURN",
+            tenant_id=ctx.tenant,
+            store_id=str(store_id),
+            source_id=clean_source_id,
+            revision=revision,
+            source_revision=source_revision,
+            instance_id=instance_id,
+            dataset_id=dataset_id,
+            operation_key=operation_key,
+            ragflow_document_id=None,
+            document_name=document_name,
+            remote_document_name=remote_document_name,
+            source_uri=source_uri,
+            source_hash=source_hash,
+            channel=channel,
+            service_id=service_id,
+            language=language,
+            purpose=purpose,
+            source_context_purpose=source_context_purpose,
+            visibility=visibility,
+            indexed_at=indexed_at,
+            registered_boundary=boundary_spec,
+            early_result={
+                "status": "UNKNOWN",
+                "reason": "UPLOAD_NOT_RECONCILED",
+                "retryable": True,
+                "source_id": clean_source_id,
+                "revision": revision,
+                "dataset_id": dataset_id,
+                "ragflow_document_id": None,
+                "index_state": current_state,
+            },
+        )
+
+    return ReconcileIndexPlan(
+        action="RECONCILE",
+        tenant_id=ctx.tenant,
+        store_id=str(store_id),
+        source_id=clean_source_id,
+        revision=revision,
+        source_revision=source_revision,
+        instance_id=instance_id,
+        dataset_id=dataset_id,
+        operation_key=operation_key,
+        ragflow_document_id=ragflow_doc_id,
+        document_name=document_name,
+        remote_document_name=remote_document_name,
+        source_uri=source_uri,
+        source_hash=source_hash,
+        channel=channel,
+        service_id=service_id,
+        language=language,
+        purpose=purpose,
+        source_context_purpose=source_context_purpose,
+        visibility=visibility,
+        indexed_at=indexed_at,
+        registered_boundary=boundary_spec,
+    )
+
+
+def execute_document_index_reconcile_io(
+    plan: ReconcileIndexPlan,
+    *,
+    ingestion_connector: RagflowIngestionConnector,
+) -> ReconcileIndexIoOutcome:
+    """Phase 2（無資料庫交易）：查詢遠端索引狀態並嚴格核對啟用與 14 欄 ``meta_fields``。"""
+    assert plan.registered_boundary is not None and plan.ragflow_document_id is not None
+    _require_boundary_match_plan(ingestion_connector, plan.registered_boundary)
+    status_res = ingestion_connector.get_document_status(plan.dataset_id, plan.ragflow_document_id)
+    if status_res.status == "UNKNOWN":
+        return ReconcileIndexIoOutcome(
+            status="UNKNOWN",
+            reason=status_res.reason,
+            retryable=True,
+            new_index_state="LAGGING",
+            drift_fields=(),
+            verified={},
+        )
+    if status_res.status == "FAILED":
+        return ReconcileIndexIoOutcome(
+            status="FAILED",
+            reason=status_res.reason,
+            retryable=False,
+            new_index_state="FAILED",
+            drift_fields=(),
+            verified={},
+        )
+
+    remote_dataset_id = str(status_res.data.get("dataset_id", ""))
+    remote_document_id = str(status_res.data.get("document_id", ""))
+    if remote_dataset_id != plan.dataset_id or remote_document_id != plan.ragflow_document_id:
+        return ReconcileIndexIoOutcome(
+            status="FAILED",
+            reason="REMOTE_PROVENANCE_MISMATCH",
+            retryable=False,
+            new_index_state="FAILED",
+            drift_fields=("dataset_id", "document_id"),
+            verified={},
+            provenance_mismatch=True,
+        )
+
+    remote_state = str(status_res.data.get("index_state", "LAGGING"))
+    if remote_state == "INDEXED":
+        drift_reason, drift_fields, verified = _verify_remote_indexed_evidence(
+            status_res.data,
+            operation_key=plan.operation_key,
+            tenant_id=plan.tenant_id,
+            store_id=plan.store_id,
+            source_id=plan.source_id,
+            revision=plan.revision,
+            dataset_id=plan.dataset_id,
+            ragflow_document_id=plan.ragflow_document_id,
+            remote_document_name=plan.remote_document_name,
+            source_uri=plan.source_uri,
+            source_hash=plan.source_hash,
+            source_revision=plan.source_revision,
+            channel=plan.channel,
+            service_id=plan.service_id,
+            language=plan.language,
+            purpose=plan.purpose,
+            source_context_purpose=plan.source_context_purpose,
+            visibility=plan.visibility,
+        )
+        if drift_reason is not None:
+            return ReconcileIndexIoOutcome(
+                status="FAILED",
+                reason=drift_reason,
+                retryable=True,
+                new_index_state="LAGGING",
+                drift_fields=tuple(drift_fields),
+                verified={},
+            )
+        return ReconcileIndexIoOutcome(
+            status="SUCCEEDED",
+            reason="OK",
+            retryable=False,
+            new_index_state="INDEXED",
+            drift_fields=(),
+            verified=verified,
+        )
+
+    if remote_state not in ("PENDING", "LAGGING", "FAILED"):
+        remote_state = "LAGGING"
+    return ReconcileIndexIoOutcome(
+        status="SUCCEEDED",
+        reason="OK",
+        retryable=remote_state in ("PENDING", "LAGGING"),
+        new_index_state=remote_state,
+        drift_fields=(),
+        verified={},
+    )
+
+
+def commit_document_index_reconcile_result(
+    ctx: Any,
+    *,
+    plan: ReconcileIndexPlan,
+    outcome: ReconcileIndexIoOutcome,
+) -> dict[str, Any]:
+    """TX2：重開命令複核身分與最新撤回／同意狀態後回寫對帳結果。"""
+    ctx.require("MANAGER")
+    if ctx.tenant != plan.tenant_id:
+        raise PermissionError("對帳結果回寫之租戶與目前執行上下文不符")
+    row = ctx.conn.execute(
+        """
+        SELECT d.index_state, d.revoked_at, v.usage, v.confirmed,
+               source_allowed(v.id, v.revision, v.purpose, 'DERIVE')
+        FROM ragflow_document_sync d
+        JOIN source_version v
+          ON (d.tenant_id, d.source_id, d.revision) = (v.tenant_id, v.id, v.revision)
+        WHERE d.tenant_id = %s AND d.source_id = %s AND d.revision = %s
+        FOR UPDATE OF d
+        """,
+        (ctx.tenant, plan.source_id, plan.revision),
+    ).fetchone()
+    if not row:
+        raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
+    cur_state, cur_revoked_at, cur_usage, cur_confirmed, cur_derive_allowed = row
+    if cur_revoked_at is not None or cur_state in ("WITHDRAW_PENDING", "DELETED") or cur_usage != "ACTIVE":
+        return {
+            "status": "SKIPPED_WITHDRAWN",
+            "reason": "DOCUMENT_WITHDRAWN_OR_INACTIVE",
+            "retryable": False,
+            "source_id": plan.source_id,
+            "revision": plan.revision,
+            "dataset_id": plan.dataset_id,
+            "ragflow_document_id": plan.ragflow_document_id,
+            "index_state": cur_state,
+        }
+    if not cur_confirmed or not cur_derive_allowed:
+        _clear_indexed_provenance_sql(
+            ctx,
+            tenant_id=ctx.tenant,
+            source_id=plan.source_id,
+            revision=plan.revision,
+            new_state="LAGGING",
+        )
+        ctx.audit(
+            "RAGFLOW_DOC_RECONCILE",
+            plan.source_id,
+            revision=plan.revision,
+            index_state="LAGGING",
+            reason="SOURCE_NOT_AUTHORIZED_FOR_DERIVE",
+        )
+        return {
+            "status": "FAILED",
+            "reason": "SOURCE_NOT_AUTHORIZED_FOR_DERIVE",
+            "retryable": False,
+            "source_id": plan.source_id,
+            "revision": plan.revision,
+            "dataset_id": plan.dataset_id,
+            "ragflow_document_id": plan.ragflow_document_id,
+            "index_state": "LAGGING",
+        }
+
+    if outcome.new_index_state == "INDEXED" and outcome.verified:
+        v = outcome.verified
         ctx.conn.execute(
             """
             UPDATE ragflow_document_sync
@@ -1537,136 +2033,88 @@ def reconcile_document_index(
             WHERE tenant_id = %s AND source_id = %s AND revision = %s
             """,
             (
-                verified["dataset_id"],
-                verified["document_id"],
-                verified["document_name"],
-                verified["source_uri"],
-                verified["source_hash"],
-                verified["source_revision"],
-                verified["revision"],
-                indexed_at,
+                v["dataset_id"],
+                v["document_id"],
+                v["document_name"],
+                v["source_uri"],
+                v["source_hash"],
+                v["source_revision"],
+                v["revision"],
+                plan.indexed_at,
                 ctx.tenant,
-                clean_source_id,
-                revision,
+                plan.source_id,
+                plan.revision,
             ),
         )
-        new_state = "INDEXED"
     else:
-        if remote_state not in ("PENDING", "LAGGING", "FAILED"):
-            remote_state = "LAGGING"
         _clear_indexed_provenance_sql(
             ctx,
             tenant_id=ctx.tenant,
-            source_id=clean_source_id,
-            revision=revision,
-            new_state=remote_state,
+            source_id=plan.source_id,
+            revision=plan.revision,
+            new_state=outcome.new_index_state,
         )
-        new_state = remote_state
 
-    ctx.audit(
-        "RAGFLOW_DOC_RECONCILE",
-        clean_source_id,
-        revision=revision,
-        dataset_id=dataset_id,
-        ragflow_document_id=ragflow_doc_id,
-        index_state=new_state,
-    )
-    return {
-        "status": "SUCCEEDED",
-        "reason": "OK",
-        "retryable": new_state in ("PENDING", "LAGGING"),
-        "source_id": clean_source_id,
-        "revision": revision,
-        "dataset_id": dataset_id,
-        "ragflow_document_id": ragflow_doc_id,
-        "index_state": new_state,
-        "indexed_at": _format_ts(indexed_at) if new_state == "INDEXED" else None,
+    audit_detail: dict[str, Any] = {
+        "revision": plan.revision,
+        "dataset_id": plan.dataset_id,
+        "ragflow_document_id": plan.ragflow_document_id,
+        "index_state": outcome.new_index_state,
     }
+    if outcome.reason != "OK":
+        audit_detail["reason"] = outcome.reason
+    if outcome.drift_fields:
+        audit_detail["drift_fields"] = list(outcome.drift_fields)
+    ctx.audit("RAGFLOW_DOC_RECONCILE", plan.source_id, **audit_detail)
+
+    result: dict[str, Any] = {
+        "status": outcome.status,
+        "reason": outcome.reason,
+        "retryable": outcome.retryable,
+        "source_id": plan.source_id,
+        "revision": plan.revision,
+        "dataset_id": plan.dataset_id,
+        "ragflow_document_id": plan.ragflow_document_id,
+        "index_state": outcome.new_index_state,
+        "indexed_at": _format_ts(plan.indexed_at) if outcome.new_index_state == "INDEXED" else None,
+    }
+    if outcome.drift_fields and not outcome.provenance_mismatch:
+        result["drift_fields"] = list(outcome.drift_fields)
+    return result
 
 
-def _execute_delete_for_row(
-    ctx: Any,
+def reconcile_document_index(
+    session: Any,
+    scope: Any,
     *,
-    clean_source_id: str,
+    source_id: str,
     revision: int,
-    instance_id: str,
-    dataset_id: str,
-    ragflow_doc_id: str | None,
-    operation_key: str,
-    document_name: str,
-    source_hash: str,
     ingestion_connector: RagflowIngestionConnector,
-) -> tuple[str, bool, bool, Any]:
-    target_doc_id = ragflow_doc_id
-    if not target_doc_id:
-        list_res = ingestion_connector.list_documents(dataset_id, name=document_name)
-        if list_res.status != "SUCCEEDED":
-            return "WITHDRAW_PENDING", False, True, None
-        bound_rows = ctx.conn.execute(
-            """
-            SELECT ragflow_document_id FROM ragflow_document_sync
-            WHERE instance_id = %s AND dataset_id = %s
-              AND ragflow_document_id IS NOT NULL
-              AND NOT (tenant_id = %s AND source_id = %s AND revision = %s)
-            """,
-            (instance_id, dataset_id, ctx.tenant, clean_source_id, revision),
-        ).fetchall()
-        bound_doc_ids = {str(r[0]) for r in bound_rows if r[0]}
-        matches = _match_remote_documents_for_reconcile(
-            list_res.data.get("docs", []),
-            operation_key=operation_key,
-            document_name=document_name,
-            source_hash=source_hash,
+    now: datetime | str | None = None,
+) -> dict[str, Any]:
+    """三段式對帳遠端 RAGFlow 啟用狀態與來源版本證據；缺失、停用或漂移時禁止引用。"""
+    _require_session_command(session)
+    with session.command(scope) as ctx:
+        plan = prepare_document_index_reconcile(
+            ctx,
+            source_id=source_id,
             revision=revision,
-            expected_size=None,
-            bound_doc_ids=bound_doc_ids,
+            ingestion_connector=ingestion_connector,
+            now=now,
         )
-        if not matches:
-            return "DELETED", True, False, None
-        if len(matches) > 1:
-            return "WITHDRAW_PENDING", False, False, None
-        target_doc_id = matches[0]
-        ctx.conn.execute(
-            """
-            UPDATE ragflow_document_sync
-            SET ragflow_document_id = %s,
-                upload_state = 'UPLOADED',
-                updated_at = clock_timestamp()
-            WHERE tenant_id = %s AND source_id = %s AND revision = %s
-            """,
-            (target_doc_id, ctx.tenant, clean_source_id, revision),
-        )
-
-    receipt = ingestion_connector.disable_and_delete_documents(dataset_id, [target_doc_id])
-    if receipt.status == "DISABLED_AND_DELETED" and receipt.deleted:
-        ctx.conn.execute(
-            """
-            UPDATE ragflow_document_sync
-            SET index_state = 'DELETED',
-                deleted_at = clock_timestamp(),
-                delete_receipt = %s,
-                updated_at = clock_timestamp()
-            WHERE tenant_id = %s AND source_id = %s AND revision = %s
-            """,
-            (receipt.receipt_ref, ctx.tenant, clean_source_id, revision),
-        )
-        return "DELETED", True, False, receipt
-    receipt_note = f"{receipt.status}:{receipt.reason}:{receipt.receipt_ref}"
-    ctx.conn.execute(
-        """
-        UPDATE ragflow_document_sync
-        SET index_state = 'WITHDRAW_PENDING',
-            deleted_at = NULL,
-            delete_receipt = %s,
-            updated_at = clock_timestamp()
-        WHERE tenant_id = %s AND source_id = %s AND revision = %s
-        """,
-        (receipt_note, ctx.tenant, clean_source_id, revision),
-    )
-    return "WITHDRAW_PENDING", False, receipt.retryable, receipt
+    if plan.action == "EARLY_RETURN":
+        assert plan.early_result is not None
+        return plan.early_result
+    _assert_session_connection_idle(session)
+    outcome = execute_document_index_reconcile_io(plan, ingestion_connector=ingestion_connector)
+    with session.command(scope) as ctx:
+        result = commit_document_index_reconcile_result(ctx, plan=plan, outcome=outcome)
+    if outcome.provenance_mismatch:
+        raise PermissionError("遠端 RAGFlow 回傳之 dataset_id 或 document_id 與紀錄不符")
+    return result
 
 
-def withdraw_source_document(
+def prepare_source_document_withdrawal(
     ctx: Any,
     *,
     source_id: str,
@@ -1675,8 +2123,8 @@ def withdraw_source_document(
     reason: str,
     ingestion_connector: RagflowIngestionConnector,
     withdraw_governance: bool = True,
-) -> dict[str, Any]:
-    """撤回來源：先於資料庫立即阻擋檢索，再向 RAGFlow 停用並刪除（不影響成交承諾）。"""
+) -> WithdrawDispatchPlan:
+    """TX1：執行撤回治理並立即提交 ``revoked_at`` 與 ``WITHDRAW_PENDING`` 阻擋檢索。"""
     ctx.require("MANAGER")
     clean_source_id = _require_uuid(source_id, "source_id")
     if type(revision) is not int or revision < 1:
@@ -1688,16 +2136,29 @@ def withdraw_source_document(
 
     row = ctx.conn.execute(
         """
-        SELECT instance_id, dataset_id, ragflow_document_id, source_context_purpose,
-               operation_key, document_name, source_hash
+        SELECT instance_id, dataset_id, ragflow_document_id, upload_state,
+               source_context_purpose, operation_key, document_name, source_hash,
+               index_state, delete_receipt
         FROM ragflow_document_sync
         WHERE tenant_id = %s AND source_id = %s AND revision = %s
+        FOR UPDATE
         """,
         (ctx.tenant, clean_source_id, revision),
     ).fetchone()
     if not row:
         raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
-    instance_id, dataset_id, ragflow_doc_id, sc_purpose, op_key, doc_name, source_hash = row
+    (
+        instance_id,
+        dataset_id,
+        ragflow_doc_id,
+        upload_state,
+        sc_purpose,
+        op_key,
+        doc_name,
+        source_hash,
+        index_state,
+        existing_receipt,
+    ) = row
     if sc_purpose != clean_purpose:
         raise PermissionError("撤回用途與同步紀錄不符")
     registered = _resolve_registered_dataset(
@@ -1707,6 +2168,8 @@ def withdraw_source_document(
         require_active=False,
     )
     _require_boundary_match(ctx, ingestion_connector, registered=registered)
+    boundary_spec = _boundary_from_registered(registered)
+    remote_document_name = build_remote_document_name(doc_name, op_key)
 
     if withdraw_governance:
         # 延遲匯入，避免無 psycopg 的離線單元測試在模組載入期失敗。
@@ -1714,74 +2177,80 @@ def withdraw_source_document(
 
         governance.withdraw(ctx, clean_source_id, clean_purpose, revision=revision, reason=clean_reason)
 
-    ctx.conn.execute(
-        """
-        UPDATE ragflow_document_sync
-        SET index_state = 'WITHDRAW_PENDING',
-            revoked_at = COALESCE(revoked_at, clock_timestamp()),
-            delete_requested_at = COALESCE(delete_requested_at, clock_timestamp()),
-            updated_at = clock_timestamp()
-        WHERE tenant_id = %s AND source_id = %s AND revision = %s
-        """,
-        (ctx.tenant, clean_source_id, revision),
-    )
-
-    final_state, deleted, retryable, receipt = _execute_delete_for_row(
-        ctx,
-        clean_source_id=clean_source_id,
-        revision=revision,
-        instance_id=instance_id,
-        dataset_id=dataset_id,
-        ragflow_doc_id=ragflow_doc_id,
-        operation_key=op_key,
-        document_name=doc_name,
-        source_hash=source_hash,
-        ingestion_connector=ingestion_connector,
-    )
-    if receipt is None and final_state == "DELETED":
+    if index_state == "DELETED":
         ctx.conn.execute(
             """
             UPDATE ragflow_document_sync
-            SET index_state = 'DELETED',
-                deleted_at = clock_timestamp(),
-                delete_receipt = %s,
+            SET revoked_at = COALESCE(revoked_at, clock_timestamp()),
                 updated_at = clock_timestamp()
             WHERE tenant_id = %s AND source_id = %s AND revision = %s
             """,
-            ("NO_REMOTE_DOCUMENT_CONFIRMED", ctx.tenant, clean_source_id, revision),
+            (ctx.tenant, clean_source_id, revision),
         )
+        action = "ALREADY_DELETED"
+    else:
+        ctx.conn.execute(
+            """
+            UPDATE ragflow_document_sync
+            SET index_state = 'WITHDRAW_PENDING',
+                revoked_at = COALESCE(revoked_at, clock_timestamp()),
+                delete_requested_at = COALESCE(delete_requested_at, clock_timestamp()),
+                updated_at = clock_timestamp()
+            WHERE tenant_id = %s AND source_id = %s AND revision = %s
+            """,
+            (ctx.tenant, clean_source_id, revision),
+        )
+        action = "DELETE"
 
     ctx.audit(
-        "RAGFLOW_DOC_WITHDRAW",
+        "RAGFLOW_DOC_WITHDRAW_PREPARE",
         clean_source_id,
         revision=revision,
         dataset_id=dataset_id,
         ragflow_document_id=ragflow_doc_id,
-        index_state=final_state,
-        receipt_status=receipt.status if receipt is not None else final_state,
-        deleted=deleted,
+        dispatch_action=action,
     )
-    return {
-        "source_id": clean_source_id,
-        "revision": revision,
-        "dataset_id": dataset_id,
-        "ragflow_document_id": ragflow_doc_id,
-        "index_state": final_state,
-        "revoked": True,
-        "deleted": deleted,
-        "retryable": retryable,
-        "receipt": receipt,
-    }
+
+    bound_doc_ids: frozenset[str] = frozenset()
+    if ragflow_doc_id is None and action == "DELETE":
+        bound_rows = ctx.conn.execute(
+            """
+            SELECT ragflow_document_id FROM ragflow_document_sync
+            WHERE instance_id = %s AND dataset_id = %s
+              AND ragflow_document_id IS NOT NULL
+              AND NOT (tenant_id = %s AND source_id = %s AND revision = %s)
+            """,
+            (instance_id, dataset_id, ctx.tenant, clean_source_id, revision),
+        ).fetchall()
+        bound_doc_ids = frozenset(str(r[0]) for r in bound_rows if r[0])
+
+    return WithdrawDispatchPlan(
+        action=action,
+        tenant_id=ctx.tenant,
+        source_id=clean_source_id,
+        revision=revision,
+        instance_id=instance_id,
+        dataset_id=dataset_id,
+        operation_key=op_key,
+        upload_state=upload_state,
+        ragflow_document_id=ragflow_doc_id,
+        document_name=doc_name,
+        remote_document_name=remote_document_name,
+        source_hash=source_hash,
+        bound_doc_ids=bound_doc_ids,
+        registered_boundary=boundary_spec,
+        existing_receipt=existing_receipt,
+    )
 
 
-def retry_pending_delete(
+def prepare_pending_delete_retry(
     ctx: Any,
     *,
     source_id: str,
     revision: int,
     ingestion_connector: RagflowIngestionConnector,
-) -> dict[str, Any]:
-    """對處於 ``WITHDRAW_PENDING`` 之紀錄重試遠端停用與刪除。"""
+) -> WithdrawDispatchPlan:
+    """TX1：驗證 ``WITHDRAW_PENDING`` 狀態與邊界，建立刪除重試計畫（零外部 I/O）。"""
     ctx.require("MANAGER")
     clean_source_id = _require_uuid(source_id, "source_id")
     if type(revision) is not int or revision < 1:
@@ -1790,27 +2259,27 @@ def retry_pending_delete(
     row = ctx.conn.execute(
         """
         SELECT instance_id, dataset_id, ragflow_document_id, index_state, delete_receipt,
-               operation_key, document_name, source_hash
+               operation_key, document_name, source_hash, upload_state
         FROM ragflow_document_sync
         WHERE tenant_id = %s AND source_id = %s AND revision = %s
+        FOR UPDATE
         """,
         (ctx.tenant, clean_source_id, revision),
     ).fetchone()
     if not row:
         raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
-    instance_id, dataset_id, ragflow_doc_id, index_state, existing_receipt, op_key, doc_name, source_hash = row
-    if index_state == "DELETED":
-        return {
-            "source_id": clean_source_id,
-            "revision": revision,
-            "dataset_id": dataset_id,
-            "ragflow_document_id": ragflow_doc_id,
-            "index_state": "DELETED",
-            "deleted": True,
-            "retryable": False,
-            "receipt_ref": existing_receipt,
-        }
-    if index_state != "WITHDRAW_PENDING":
+    (
+        instance_id,
+        dataset_id,
+        ragflow_doc_id,
+        index_state,
+        existing_receipt,
+        op_key,
+        doc_name,
+        source_hash,
+        upload_state,
+    ) = row
+    if index_state != "DELETED" and index_state != "WITHDRAW_PENDING":
         raise ValueError(f"僅允許重試 WITHDRAW_PENDING 紀錄，目前狀態為 {index_state}")
 
     registered = _resolve_registered_dataset(
@@ -1820,20 +2289,204 @@ def retry_pending_delete(
         require_active=False,
     )
     _require_boundary_match(ctx, ingestion_connector, registered=registered)
+    boundary_spec = _boundary_from_registered(registered)
+    remote_document_name = build_remote_document_name(doc_name, op_key)
 
-    final_state, deleted, retryable, receipt = _execute_delete_for_row(
-        ctx,
-        clean_source_id=clean_source_id,
+    if index_state == "DELETED":
+        return WithdrawDispatchPlan(
+            action="ALREADY_DELETED",
+            tenant_id=ctx.tenant,
+            source_id=clean_source_id,
+            revision=revision,
+            instance_id=instance_id,
+            dataset_id=dataset_id,
+            operation_key=op_key,
+            upload_state=upload_state,
+            ragflow_document_id=ragflow_doc_id,
+            document_name=doc_name,
+            remote_document_name=remote_document_name,
+            source_hash=source_hash,
+            bound_doc_ids=frozenset(),
+            registered_boundary=boundary_spec,
+            existing_receipt=existing_receipt,
+        )
+
+    bound_doc_ids: frozenset[str] = frozenset()
+    if ragflow_doc_id is None:
+        bound_rows = ctx.conn.execute(
+            """
+            SELECT ragflow_document_id FROM ragflow_document_sync
+            WHERE instance_id = %s AND dataset_id = %s
+              AND ragflow_document_id IS NOT NULL
+              AND NOT (tenant_id = %s AND source_id = %s AND revision = %s)
+            """,
+            (instance_id, dataset_id, ctx.tenant, clean_source_id, revision),
+        ).fetchall()
+        bound_doc_ids = frozenset(str(r[0]) for r in bound_rows if r[0])
+
+    return WithdrawDispatchPlan(
+        action="DELETE",
+        tenant_id=ctx.tenant,
+        source_id=clean_source_id,
         revision=revision,
         instance_id=instance_id,
         dataset_id=dataset_id,
-        ragflow_doc_id=ragflow_doc_id,
         operation_key=op_key,
+        upload_state=upload_state,
+        ragflow_document_id=ragflow_doc_id,
         document_name=doc_name,
+        remote_document_name=remote_document_name,
         source_hash=source_hash,
-        ingestion_connector=ingestion_connector,
+        bound_doc_ids=bound_doc_ids,
+        registered_boundary=boundary_spec,
+        existing_receipt=existing_receipt,
     )
-    if receipt is None and final_state == "DELETED":
+
+
+def execute_source_document_delete_io(
+    plan: WithdrawDispatchPlan,
+    *,
+    ingestion_connector: RagflowIngestionConnector,
+) -> DeleteIoOutcome:
+    """Phase 2（無資料庫交易）：嚴格確認歸屬後停用並刪除；無確證則維持 ``WITHDRAW_PENDING``。"""
+    _require_boundary_match_plan(ingestion_connector, plan.registered_boundary)
+    if plan.action == "ALREADY_DELETED":
+        return DeleteIoOutcome(
+            final_state="DELETED",
+            deleted=True,
+            retryable=False,
+            ragflow_document_id=plan.ragflow_document_id,
+            receipt=None,
+            reason="OK",
+            delete_receipt_note=plan.existing_receipt or "",
+        )
+
+    target_doc_id = plan.ragflow_document_id
+    discovered = False
+    if not target_doc_id:
+        list_res = ingestion_connector.list_documents(
+            plan.dataset_id, name=plan.remote_document_name
+        )
+        if list_res.status != "SUCCEEDED":
+            return DeleteIoOutcome(
+                final_state="WITHDRAW_PENDING",
+                deleted=False,
+                retryable=True,
+                ragflow_document_id=None,
+                receipt=None,
+                reason=f"RECONCILE_LIST_{list_res.reason}",
+                delete_receipt_note=f"RECONCILE_LIST_{list_res.reason}",
+            )
+        matches = _match_remote_documents_for_reconcile(
+            list_res.data.get("docs", []),
+            operation_key=plan.operation_key,
+            remote_document_name=plan.remote_document_name,
+            source_hash=plan.source_hash,
+            revision=plan.revision,
+            expected_size=None,
+            bound_doc_ids=plan.bound_doc_ids,
+            expected_dataset_id=plan.dataset_id,
+        )
+        if len(matches) == 0:
+            if plan.upload_state == "FAILED":
+                return DeleteIoOutcome(
+                    final_state="DELETED",
+                    deleted=True,
+                    retryable=False,
+                    ragflow_document_id=None,
+                    receipt=None,
+                    reason="UPLOAD_NEVER_ACCEPTED_CONFIRMED",
+                    delete_receipt_note="UPLOAD_NEVER_ACCEPTED_CONFIRMED",
+                )
+            # DISPATCHING/UNKNOWN 下單次清單缺席不可宣稱已刪；嚴禁誤刪或改寫狀態。
+            return DeleteIoOutcome(
+                final_state="WITHDRAW_PENDING",
+                deleted=False,
+                retryable=True,
+                ragflow_document_id=None,
+                receipt=None,
+                reason="REMOTE_DOCUMENT_NOT_CONFIRMED",
+                delete_receipt_note="UNCONFIRMED_REMOTE_DOCUMENT",
+            )
+        if len(matches) > 1:
+            return DeleteIoOutcome(
+                final_state="WITHDRAW_PENDING",
+                deleted=False,
+                retryable=False,
+                ragflow_document_id=None,
+                receipt=None,
+                reason="AMBIGUOUS_REMOTE_DOCUMENT",
+                delete_receipt_note="AMBIGUOUS_REMOTE_DOCUMENT",
+            )
+        target_doc_id = matches[0]
+        discovered = True
+
+    receipt = ingestion_connector.disable_and_delete_documents(plan.dataset_id, [target_doc_id])
+    if receipt.status == "DISABLED_AND_DELETED" and receipt.deleted:
+        return DeleteIoOutcome(
+            final_state="DELETED",
+            deleted=True,
+            retryable=False,
+            ragflow_document_id=target_doc_id,
+            receipt=receipt,
+            reason="OK",
+            delete_receipt_note=receipt.receipt_ref,
+            discovered_doc_id=discovered,
+        )
+    receipt_note = f"{receipt.status}:{receipt.reason}:{receipt.receipt_ref}"
+    return DeleteIoOutcome(
+        final_state="WITHDRAW_PENDING",
+        deleted=False,
+        retryable=receipt.retryable,
+        ragflow_document_id=target_doc_id,
+        receipt=receipt,
+        reason=receipt.reason,
+        delete_receipt_note=receipt_note,
+        discovered_doc_id=discovered,
+    )
+
+
+def commit_source_document_delete_result(
+    ctx: Any,
+    *,
+    plan: WithdrawDispatchPlan,
+    outcome: DeleteIoOutcome,
+    audit_action: str = "RAGFLOW_DOC_WITHDRAW",
+    include_revoked: bool = True,
+) -> dict[str, Any]:
+    """TX2：重開命令並複核身分後回寫刪除傳播結果。"""
+    ctx.require("MANAGER")
+    if ctx.tenant != plan.tenant_id:
+        raise PermissionError("刪除結果回寫之租戶與目前執行上下文不符")
+    row = ctx.conn.execute(
+        """
+        SELECT operation_key, ragflow_document_id
+        FROM ragflow_document_sync
+        WHERE tenant_id = %s AND source_id = %s AND revision = %s
+        FOR UPDATE
+        """,
+        (ctx.tenant, plan.source_id, plan.revision),
+    ).fetchone()
+    if not row:
+        raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
+    cur_op_key, cur_doc_id = row
+    if cur_op_key != plan.operation_key:
+        raise PermissionError("ragflow_document_sync operation_key 與原刪除計畫不符")
+
+    resolved_doc_id = outcome.ragflow_document_id or cur_doc_id
+    if outcome.discovered_doc_id and outcome.ragflow_document_id and not cur_doc_id:
+        ctx.conn.execute(
+            """
+            UPDATE ragflow_document_sync
+            SET ragflow_document_id = %s,
+                upload_state = 'UPLOADED',
+                updated_at = clock_timestamp()
+            WHERE tenant_id = %s AND source_id = %s AND revision = %s
+            """,
+            (outcome.ragflow_document_id, ctx.tenant, plan.source_id, plan.revision),
+        )
+
+    if outcome.final_state == "DELETED":
         ctx.conn.execute(
             """
             UPDATE ragflow_document_sync
@@ -1843,29 +2496,136 @@ def retry_pending_delete(
                 updated_at = clock_timestamp()
             WHERE tenant_id = %s AND source_id = %s AND revision = %s
             """,
-            ("NO_REMOTE_DOCUMENT_CONFIRMED", ctx.tenant, clean_source_id, revision),
+            (outcome.delete_receipt_note, ctx.tenant, plan.source_id, plan.revision),
+        )
+    else:
+        ctx.conn.execute(
+            """
+            UPDATE ragflow_document_sync
+            SET index_state = 'WITHDRAW_PENDING',
+                deleted_at = NULL,
+                delete_receipt = %s,
+                updated_at = clock_timestamp()
+            WHERE tenant_id = %s AND source_id = %s AND revision = %s
+            """,
+            (outcome.delete_receipt_note, ctx.tenant, plan.source_id, plan.revision),
         )
 
     ctx.audit(
-        "RAGFLOW_DOC_DELETE_RETRY",
-        clean_source_id,
-        revision=revision,
-        dataset_id=dataset_id,
-        ragflow_document_id=ragflow_doc_id,
-        index_state=final_state,
-        receipt_status=receipt.status if receipt is not None else final_state,
-        deleted=deleted,
+        audit_action,
+        plan.source_id,
+        revision=plan.revision,
+        dataset_id=plan.dataset_id,
+        ragflow_document_id=resolved_doc_id,
+        index_state=outcome.final_state,
+        receipt_status=outcome.receipt.status if outcome.receipt is not None else outcome.final_state,
+        deleted=outcome.deleted,
+        reason=outcome.reason,
     )
-    return {
-        "source_id": clean_source_id,
-        "revision": revision,
-        "dataset_id": dataset_id,
-        "ragflow_document_id": ragflow_doc_id,
-        "index_state": final_state,
-        "deleted": deleted,
-        "retryable": retryable,
-        "receipt": receipt,
+    result: dict[str, Any] = {
+        "source_id": plan.source_id,
+        "revision": plan.revision,
+        "dataset_id": plan.dataset_id,
+        "ragflow_document_id": resolved_doc_id,
+        "index_state": outcome.final_state,
+        "deleted": outcome.deleted,
+        "retryable": outcome.retryable,
+        "reason": outcome.reason,
+        "receipt": outcome.receipt,
     }
+    if include_revoked:
+        result["revoked"] = True
+    return result
+
+
+def withdraw_source_document(
+    session: Any,
+    scope: Any,
+    *,
+    source_id: str,
+    revision: int,
+    purpose: str,
+    reason: str,
+    ingestion_connector: RagflowIngestionConnector,
+    withdraw_governance: bool = True,
+) -> dict[str, Any]:
+    """三段式撤回：TX1 立即提交阻擋檢索 → 交易外嚴格對帳與刪除 → TX2 複核身分回寫回執。"""
+    _require_session_command(session)
+    with session.command(scope) as ctx:
+        plan = prepare_source_document_withdrawal(
+            ctx,
+            source_id=source_id,
+            revision=revision,
+            purpose=purpose,
+            reason=reason,
+            ingestion_connector=ingestion_connector,
+            withdraw_governance=withdraw_governance,
+        )
+    if plan.action == "ALREADY_DELETED":
+        return {
+            "source_id": plan.source_id,
+            "revision": plan.revision,
+            "dataset_id": plan.dataset_id,
+            "ragflow_document_id": plan.ragflow_document_id,
+            "index_state": "DELETED",
+            "revoked": True,
+            "deleted": True,
+            "retryable": False,
+            "reason": "OK",
+            "receipt": None,
+            "receipt_ref": plan.existing_receipt,
+        }
+    _assert_session_connection_idle(session)
+    outcome = execute_source_document_delete_io(plan, ingestion_connector=ingestion_connector)
+    with session.command(scope) as ctx:
+        return commit_source_document_delete_result(
+            ctx,
+            plan=plan,
+            outcome=outcome,
+            audit_action="RAGFLOW_DOC_WITHDRAW",
+            include_revoked=True,
+        )
+
+
+def retry_pending_delete(
+    session: Any,
+    scope: Any,
+    *,
+    source_id: str,
+    revision: int,
+    ingestion_connector: RagflowIngestionConnector,
+) -> dict[str, Any]:
+    """三段式重試 ``WITHDRAW_PENDING`` 遠端停用與刪除（無確證保持 ``WITHDRAW_PENDING``）。"""
+    _require_session_command(session)
+    with session.command(scope) as ctx:
+        plan = prepare_pending_delete_retry(
+            ctx,
+            source_id=source_id,
+            revision=revision,
+            ingestion_connector=ingestion_connector,
+        )
+    if plan.action == "ALREADY_DELETED":
+        return {
+            "source_id": plan.source_id,
+            "revision": plan.revision,
+            "dataset_id": plan.dataset_id,
+            "ragflow_document_id": plan.ragflow_document_id,
+            "index_state": "DELETED",
+            "deleted": True,
+            "retryable": False,
+            "reason": "OK",
+            "receipt_ref": plan.existing_receipt,
+        }
+    _assert_session_connection_idle(session)
+    outcome = execute_source_document_delete_io(plan, ingestion_connector=ingestion_connector)
+    with session.command(scope) as ctx:
+        return commit_source_document_delete_result(
+            ctx,
+            plan=plan,
+            outcome=outcome,
+            audit_action="RAGFLOW_DOC_DELETE_RETRY",
+            include_revoked=False,
+        )
 
 
 class PostgresRagflowMappingStore:
@@ -2239,15 +2999,33 @@ def knowledge_search(
 
 
 __all__ = [
+    "DeleteIoOutcome",
     "PostgresRagflowMappingStore",
     "RAGFLOW_SYNC_DECISION_TYPE",
     "RAGFLOW_SYNC_OPERATION",
     "RAGFLOW_SYNC_POLICY_VERSION",
+    "ReconcileIndexIoOutcome",
+    "ReconcileIndexPlan",
+    "RegisteredDatasetBoundary",
+    "SyncDispatchPlan",
+    "SyncIoOutcome",
+    "WithdrawDispatchPlan",
+    "build_remote_document_name",
     "build_sync_approval_payload",
     "build_sync_operation_key",
+    "commit_document_index_reconcile_result",
+    "commit_source_document_delete_result",
+    "commit_source_document_sync_result",
     "create_ingestion_connector",
+    "execute_document_index_reconcile_io",
+    "execute_source_document_delete_io",
+    "execute_source_document_sync_io",
     "knowledge_search",
     "list_tenant_datasets",
+    "prepare_document_index_reconcile",
+    "prepare_pending_delete_retry",
+    "prepare_source_document_sync",
+    "prepare_source_document_withdrawal",
     "reconcile_document_index",
     "register_tenant_dataset",
     "retry_pending_delete",

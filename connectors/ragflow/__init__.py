@@ -18,6 +18,7 @@ from .ingestion import (
     TenantInstanceBoundary,
     UnsafeSourceUrlError,
     UrllibSyncTransport,
+    build_remote_document_name,
     default_sync_capability,
     validate_external_web_url,
 )
@@ -130,6 +131,7 @@ __all__ = [
     "UrllibSyncTransport",
     "VerifiedCitation",
     "allowed_source_context_purposes",
+    "build_remote_document_name",
     "default_read_capability",
     "default_sync_capability",
     "parse_env_file",
