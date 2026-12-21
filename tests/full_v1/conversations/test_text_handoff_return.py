@@ -33,6 +33,7 @@ from services.conversations.text import (
     ReplyAuthorizationError,
     TextInboundResult,
     TextReplyResult,
+    TextSessionRecipientDirectory,
     TextThreadBinding,
     ingest_text_inbound,
     prepare_text_ai_reply_event,
@@ -54,6 +55,7 @@ from tests.full_v1.conversations.test_text_mapping import (
     _adapter,
     _binding,
     _envelope,
+    _granted_opt_in,
     _lease,
     _terms,
     uid,
@@ -103,6 +105,7 @@ def _build_returned_scenario(
     )
 
     # 1. 經正式文字入口建立同案對話
+    recipients = TextSessionRecipientDirectory()
     inbound = ingest_text_inbound(
         adapter=adapter,
         envelope=_envelope(
@@ -112,6 +115,7 @@ def _build_returned_scenario(
         binding=binding,
         event_id=uid(801),
         resolver=resolver,
+        recipient_directory=recipients,
     )
     assert inbound.outcome == "CREATED"
     assert inbound.continuation == view
@@ -161,6 +165,8 @@ def _build_returned_scenario(
         order_id="order-1",
         draft=pre_takeover_draft,
         content_ref_id=uid(821),
+        recipient_resolver=recipients,
+        channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="ORDER_TERMS"),
         now=NOW,
     )
     assert preview.event["event_type"] == "AI_RESPONSE"
@@ -194,6 +200,8 @@ def _build_returned_scenario(
         received_at=LATER,
         case_id=CASE_ID,
         content_ref_id=uid(822),
+        recipient_resolver=recipients,
+        channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="CUSTOMER_REPLY"),
         now=LATER,
     )
     assert human_reply.event["event_type"] == "HUMAN_RESPONSE"
@@ -236,6 +244,8 @@ def _build_returned_scenario(
         order_id="order-1",
         draft=pre_takeover_draft,
         content_ref_id=uid(823),
+        recipient_resolver=recipients,
+        channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="ORDER_TERMS"),
         now=LATER,
     )
 
