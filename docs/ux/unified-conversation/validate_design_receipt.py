@@ -245,8 +245,18 @@ def _is_valid_external_url(value: Any) -> bool:
         return False
     if any(ch.isspace() for ch in value):
         return False
-    parts = urlsplit(value)
-    return parts.scheme in ("http", "https") and bool(parts.netloc)
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return False
+    try:
+        hostname = parts.hostname
+        parts.port
+    except ValueError:
+        return False
+    return bool(hostname)
 
 
 def _error(code: str, location: str, message: str, **details: Any) -> dict[str, Any]:
