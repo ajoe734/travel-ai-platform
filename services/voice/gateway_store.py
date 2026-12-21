@@ -1,0 +1,244 @@
+"""Postgres port. Transactions are tenant-scoped and never surround provider I/O."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from uuid import UUID, uuid4, uuid5
+
+from db.repository import case_repository, conversation_repository, outbox_inbox_repository, voice_repository
+from services.conversations import ownership
+from services.voice.booking import booking_confirmation
+from services.voice.gateway import NativeTurn
+from services.voice.thread_binding import _existing_session
+
+
+@dataclass(frozen=True)
+class Segment:
+    language: str
+    confidence: float
+    status: str
+    transcript_ref: str | None = None
+    confirmed_fields: dict | None = None
+    quote_id: str | None = None
+    confirmation_ref: str | None = None
+    decision_id: str | None = None
+    business_key: str | None = None
+
+    def __post_init__(self):
+        if (not isinstance(self.language, str) or not self.language.strip() or len(self.language) > 35
+                or type(self.confidence) not in (int, float) or not 0 <= self.confidence <= 1
+                or self.status not in ("PARTIAL", "FINAL", "CONFIRMED")):
+            raise ValueError("invalid trusted transcript segment")
+
+
+class GatewayStore:
+    def __init__(self, *, voice, transaction, agent_options, segment, resume_reader=None):
+        self.voice, self.transaction = voice, transaction
+        self.resume_reader = resume_reader
+        # Both callbacks are server lookups. Neither deserializes provider/model authority.
+        self.agent_options, self.segment = agent_options, segment
+
+    def _lock(self, conn, route):
+        b = route.binding
+        if conversation_repository.lock_thread(conn, b.thread_id)[0] != b.tenant_id:
+            raise PermissionError("foreign thread")
+        session = _existing_session(conn, b, b.provider_ref)
+        if not session or session["id"] != route.session_id or session["transport"] != route.transport.value:
+            raise PermissionError("foreign channel session")
+        if not conn.execute(
+                """SELECT 1 FROM session_grant g JOIN identity_link l
+                   ON (l.tenant_id,l.id,l.revision)=(g.tenant_id,g.link_id,g.revision)
+                   WHERE g.tenant_id=%s AND g.session_id=%s AND g.case_id=%s AND g.id=%s
+                     AND g.subject_id=%s AND g.conversation_id=%s AND l.status='VERIFIED'
+                     AND l.proof_id=g.proof_id AND g.verified_at<=clock_timestamp()
+                     AND g.verified_at<g.challenge_expiry AND g.expires_at>clock_timestamp()
+                     AND NOT EXISTS (SELECT 1 FROM identity_link n WHERE n.tenant_id=l.tenant_id
+                                     AND n.id=l.id AND n.revision>l.revision)""",
+                (b.tenant_id, route.session_id, b.case_id, route.identity_grant_id,
+                 route.subject_id, b.conversation_id)).fetchone():
+            raise PermissionError("expired or revoked voice identity")
+        return voice_repository.lock_session_and_case(conn, **route.local())
+
+    def validate(self, route):
+        with self.transaction(route) as conn:
+            session, case = self._lock(conn, route)
+            self.voice._require_live(route.binding.tenant_id, case["id"])
+            if session["status"] != "ACTIVE":
+                raise PermissionError("inactive voice session")
+
+    @contextmanager
+    def control(self, route):
+        with self.transaction(route) as conn:
+            self._lock(conn, route)
+            yield conn, self.voice
+
+    def link_transfer(self, conn, route, local, request):
+        status, = conn.execute("SELECT status FROM voice_transfer WHERE tenant_id=%s AND session_id=%s AND id=%s",
+                               (route.binding.tenant_id, route.session_id, local)).fetchone()
+        if status == "FAILED":  # VoiceService has already retained the off-duty followup.
+            return None
+        remote = request()
+        outbox_inbox_repository.append_next_outbox_event(
+            conn, tenant_id=route.binding.tenant_id, event_id=str(uuid5(UUID(route.session_id), remote.transfer_id)),
+            aggregate_type="VoiceGatewayTransfer", aggregate_id=route.session_id,
+            event_type="VoiceGateway.TransferRequested", schema_version="1.0",
+            payload=dict(local=local, transfer_id=remote.transfer_id), occurred_at=remote.occurred_at,
+            correlation_id=route.binding.thread_id)
+        return remote
+
+    def transfer_id(self, conn, route, transfer_id):
+        row = conn.execute("""SELECT payload->>'local' FROM outbox_event WHERE tenant_id=%s
+                              AND aggregate_id=%s AND aggregate_type='VoiceGatewayTransfer' AND id=%s""",
+                           (route.binding.tenant_id, route.session_id,
+                            str(uuid5(UUID(route.session_id), transfer_id)))).fetchone()
+        if not row:
+            raise PermissionError("unknown transfer")
+        return row[0]
+
+    def handback(self, conn, route, transfer_id):
+        local = self.transfer_id(conn, route, transfer_id)
+        b = route.binding
+        current = ownership.locked_lease(conn, b.thread_id)
+        session, case = voice_repository.lock_session_and_case(conn, **route.local())
+        if (current["state"] != "HUMAN_ACTIVE" or current["handoff_attempt"]["id"] != local
+                or session["status"] != "CLOSED" or not self.resume_reader
+                or case["current_owner"] != dict(actor_kind="HUMAN_MERCHANT", actor_id="transfer:" + local)
+                or not conn.execute("""SELECT 1 FROM voice_transfer WHERE tenant_id=%s AND id=%s
+                                       AND session_id=%s AND status='CONNECTED' AND provider_result_ref=%s""",
+                                    (b.tenant_id, local, route.session_id,
+                                     current["connected_evidence"]["id"])).fetchone()):
+            raise PermissionError("unverified transfer handback")
+        prior = conn.execute("""SELECT owner_id::text FROM reply_lease WHERE tenant_id=%s AND thread_id=%s
+                                AND owner_epoch=%s AND state='AI_ACTIVE'""",
+                             (b.tenant_id, b.thread_id, route.thread_epoch or route.owner_epoch - 1)).fetchone()
+        if not prior:
+            raise PermissionError("missing prior assistant")
+        common = dict(thread=current["thread"], attempt=current["handoff_attempt"])
+        pending = ownership.apply_thread_event(conn, ownership.LeaseEvent(
+            **common, event_id=str(uuid4()), kind="RETURN", actor=current["owner"],
+            expected_epoch=current["owner_epoch"]))
+        evidence = str(uuid4())
+        resumed = ownership.apply_thread_event(conn, ownership.LeaseEvent(
+            **common, event_id=evidence, kind="RESUME", actor=dict(tenant_id=b.tenant_id, id=prior[0]),
+            expected_epoch=pending["owner_epoch"]), resume_reader=self.resume_reader)
+        revision = case_repository.take_over_ownership(
+            conn, tenant_id=b.tenant_id, case_id=b.case_id, expected_owner_revision=case["owner_revision"],
+            new_owner=dict(actor_kind="AI_AGENT", actor_id=prior[0]))
+        conn.execute("""UPDATE voice_session SET status='ACTIVE',case_owner_revision=%s
+                        WHERE tenant_id=%s AND id=%s AND status='CLOSED'""",
+                     (revision, b.tenant_id, route.session_id))
+        return current["owner"]["id"], evidence, resumed["owner_epoch"]
+
+    def record(self, route, event, result, *, retain):
+        key = str(uuid5(UUID(route.session_id), f"{event.connection_generation}:{event.source_event_id}"))
+        with self.transaction(route) as conn:
+            session, case = self._lock(conn, route)
+            old = conn.execute("SELECT payload FROM outbox_event WHERE tenant_id=%s AND id=%s",
+                               (event.tenant_id, key)).fetchone()
+            if old:
+                if old[0]["payload_hash"] != event.payload_hash or old[0]["kind"] != event.kind:
+                    raise ValueError("conflicting media event")
+                return
+            local = route.local()
+            metadata = dict(kind=event.kind, event_id=event.event_id, source_event_id=event.source_event_id,
+                            case_id=case["id"], thread_id=route.binding.thread_id, owner_epoch=event.owner_epoch,
+                            generation=event.connection_generation, sequence=event.sequence, item_id=event.item_id,
+                            playback_generation=event.playback_generation, response_id=event.response_id,
+                            call_id=event.call_id, payload_hash=event.payload_hash, tier=route.tier.value,
+                            transport=route.transport.value, admission_epoch=route.admission_epoch,
+                            identity_grant_id=route.identity_grant_id, subject_id=route.subject_id)
+            if event.kind == "input_transcript":
+                segment = self.segment(conn, route, event.source_event_id)
+                if not isinstance(segment, Segment) or not event.item_id:
+                    raise ValueError("missing trusted segment")
+                turn_id = self.voice.record_turn(
+                    conn, **local, status=segment.status, expected_demand_revision=case["demand_revision"],
+                    expected_owner_revision=case["owner_revision"], transcript_ref=segment.transcript_ref if retain else None,
+                    confirmed_fields=segment.confirmed_fields, quote_id=segment.quote_id,
+                    confirmation_ref=segment.confirmation_ref)
+                metadata.update(language=segment.language, confidence=segment.confidence, turn_id=turn_id,
+                                demand_revision=case["demand_revision"], owner_revision=case["owner_revision"],
+                                decision_id=segment.decision_id, business_key=segment.business_key)
+            elif event.kind in ("barge_in_truncated", "playback_flushed", "response_cancelled") and "flush" in result:
+                conn.execute("""UPDATE voice_playback SET status='INTERRUPTED'
+                                WHERE tenant_id=%s AND session_id=%s AND status IN ('QUEUED','PLAYING')""",
+                             (event.tenant_id, route.session_id))
+            # 人工接通已關閉 AI 通話，後續媒體事件仍須寫入 outbox。
+            elif event.kind in ("disconnected", "reconnecting") and session["status"] != "CLOSED":
+                self.voice.disconnect_session(conn, **local)
+            elif event.kind == "ended" and session["status"] != "CLOSED":
+                self.voice.close_session(conn, **local)
+            elif event.kind == "tool_proposal":
+                outcome = result["result"]
+                metadata.update(tool=outcome["tool_name"], outcome=outcome["outcome"],
+                                operation_ref=outcome.get("operation_ref"), evidence=outcome["evidence_refs"],
+                                receipt_id=outcome["data"].get("receipt_id"))
+            outbox_inbox_repository.append_next_outbox_event(
+                conn, tenant_id=event.tenant_id, event_id=key, aggregate_type="VoiceGateway",
+                aggregate_id=session["id"], event_type="VoiceGateway.Media", schema_version="1.0",
+                payload=metadata, occurred_at=event.occurred_at, correlation_id=route.binding.thread_id)
+
+    def _turn(self, conn, route, item, generation, key, tool):
+        session, case = self._lock(conn, route)
+        row = conn.execute(
+            """SELECT payload FROM outbox_event WHERE tenant_id=%s AND aggregate_type='VoiceGateway'
+               AND aggregate_id=%s AND payload->>'kind' IN
+                 ('input_transcript','input_speech_started','barge_in_truncated','playback_flushed','response_cancelled','disconnected','reconnecting')
+               ORDER BY sequence DESC LIMIT 1""", (route.binding.tenant_id, route.session_id)).fetchone()
+        latest = voice_repository.latest_turn(conn, **route.local())
+        p = row[0] if row else {}
+        if (not latest or session["status"] != "ACTIVE" or latest["status"] not in ("FINAL", "CONFIRMED")
+                or p.get("turn_id") != latest["id"] or p["item_id"] != item or p["generation"] != generation
+                or p["subject_id"] != route.subject_id or p["identity_grant_id"] != route.identity_grant_id
+                or p["owner_epoch"] != route.owner_epoch or p["admission_epoch"] != route.admission_epoch
+                or p["demand_revision"] != case["demand_revision"] or p["owner_revision"] != case["owner_revision"]
+                or not voice_repository.ai_owns_case(case)):
+            raise PermissionError("stale voice turn")
+        if not isinstance(tool, str):
+            raise ValueError("missing tool name")
+        if tool.endswith(".propose"):
+            if not key or key != p["business_key"] or p["confidence"] < self.voice._minimum_confidence:
+                raise PermissionError("unverified proposal")
+            if tool == "booking.propose":
+                proof = p["decision_id"] and booking_confirmation(
+                    conn, self.voice, **route.local(), decision_id=p["decision_id"], evidence_ref=latest["id"])
+                if not proof or proof["subject"]["actor_id"] != route.subject_id:
+                    raise PermissionError("unverified booking confirmation")
+        elif key is not None:
+            raise PermissionError("read must not reserve operation")
+        return NativeTurn(latest["id"], item, generation, p["demand_revision"], p["owner_revision"],
+                          key, p["decision_id"])
+
+    def turn(self, route, item, generation, key, tool):
+        with self.transaction(route) as conn:
+            return self._turn(conn, route, item, generation, key, tool)
+
+    def execution(self, route, turn, tool):
+        options = self.agent_options(route)
+        def read(conn):
+            if self._turn(conn, route, turn.item_id, turn.generation, turn.business_key, tool) != turn:
+                raise PermissionError("turn replaced")
+            view = options["read"](conn)
+            route.check_view(view.binding)
+            if (view.binding["demand_revision"] != turn.demand_revision
+                    or view.binding["owner_revision"] != turn.owner_revision
+                    or turn.business_key and (not view.operation or view.operation["business_key"] != turn.business_key)):
+                raise PermissionError("stale operation")
+            return view
+        return dict(options, read=read, transaction=lambda: self.transaction(route))
+
+    def resume(self, route, challenge_id, proof):
+        with self.transaction(route) as conn:
+            self._lock(conn, route)
+            return self.voice.resume_session(conn, **route.local(), challenge_id=challenge_id, proof=proof)
+
+
+def playback_reference(*, route, access, now=None):
+    """access is the current server ACL and manifest lookup, never provider request data."""
+    grant = access(route)
+    now = now or datetime.now(timezone.utc)
+    if (not grant or grant["tenant_id"] != route.binding.tenant_id or grant["case_id"] != route.binding.case_id
+            or grant["session_id"] != route.session_id or grant["recording_status"] != "RECORDING"
+            or grant["role"] not in ("CASE_AGENT", "SUPERVISOR") or grant["purpose"] != "CASE_REVIEW"
+            or grant["expires_at"] <= now or not grant["audio_ref"]):
+        raise PermissionError("recording access denied")
+    return grant["audio_ref"]

@@ -76,9 +76,8 @@ def bind_voice_session(
         raise ValueError("trusted voice binding requires non-blank identifiers")
     if binding.provider_ref != provider_session_ref:
         raise ValueError("trusted voice provider reference mismatch")
-    # 重播也必須先遵守 create_session 的 transport 邊界，不能因已有 session
-    # 而把 SIP 或未知值靜默視為先前的 WEBRTC。
-    voice_service._validate_transport(transport)
+    # 首次建立和重播均須驗證原始傳輸類型，不能將電話降格為測試連線。
+    voice_service._validate_transport(transport, thread_bound=True)
     tenant_id, _environment = conversation_repository.lock_thread(conn, binding.thread_id)
     if tenant_id != binding.tenant_id:
         raise PermissionError("trusted voice binding tenant mismatch")
@@ -96,7 +95,7 @@ def bind_voice_session(
         if existing["transport"] != transport:
             raise ValueError("trusted voice binding transport does not match existing voice session")
         return existing
-    session = voice_service.create_session(
+    session = voice_service._create_session(
         conn, tenant_id=binding.tenant_id, case_id=binding.case_id, transport=transport,
         provider_session_ref=provider_session_ref, recording_policy=recording_policy,
         recording_notice_given=recording_notice_given,

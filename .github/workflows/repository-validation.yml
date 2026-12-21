@@ -86,7 +86,7 @@ jobs:
           echo "::group::upgrade from empty database"
           python3 db/migrate.py upgrade
           python3 db/migrate.py status
-          assert_applied_count 15
+          assert_applied_count 16
           echo "::endgroup::"
 
           echo "::group::full rollback"
@@ -98,7 +98,7 @@ jobs:
           echo "::group::rebuild"
           python3 db/migrate.py upgrade
           python3 db/migrate.py status
-          assert_applied_count 15
+          assert_applied_count 16
           echo "::endgroup::"
 
   db-repository-tests:

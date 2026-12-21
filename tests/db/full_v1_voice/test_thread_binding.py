@@ -7,7 +7,10 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
+from db import migrate
 from db.repository import case_repository, conversation_repository, db, full_v1
 from db.seeds import full_v1 as seed
 from services.voice.errors import ResumeChallengeRejected, VoiceSessionNotFound
@@ -162,8 +165,9 @@ def test_replay_transport_must_match_original_voice_session(conn, stores):
         binding = resolved(conn, north["store"], north["case"], provider_ref="drts:transport-replay")
         first = create(conn, binding)
         assert create(conn, binding)["id"] == first["id"]
-        with pytest.raises(ValueError, match="transport"):
-            create_with_transport(conn, binding, "SIP_TEST")
+        for transport in ("SIP_TEST", "SIP_TRUNK", "PBX_ARI_EXTERNAL_MEDIA"):
+            with pytest.raises(ValueError, match="transport does not match"):
+                create_with_transport(conn, binding, transport)
         assert count(conn) == (1, 1, 1)
 
 
@@ -321,3 +325,104 @@ def test_ambiguous_existing_provider_ref_is_rejected_without_new_rows(conn, stor
         with pytest.raises(ValueError, match="ambiguous"):
             create(conn, first)
         assert count(conn) == (2, 2, 2)
+
+
+@pytest.mark.parametrize("transport", ("SIP_TRUNK", "PBX_ARI_EXTERNAL_MEDIA"))
+def test_native_phone_persists_and_replays_without_transport_substitution(conn, stores, transport):
+    actor, north, _ = stores
+    with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
+        binding = resolved(conn, north["store"], north["case"], provider_ref="drts:" + uid())
+        before = case_and_order_count(conn)
+        try:
+            first = create_with_transport(conn, binding, transport)
+        except psycopg.errors.CheckViolation:
+            # 0015 仍受 0006 限制。確認 savepoint 回滾後保留原始錯誤。
+            assert count(conn) == (0, 0, 0)
+            assert case_and_order_count(conn) == before
+            raise
+
+    with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
+        replay = create_with_transport(conn, binding, transport)
+        assert replay["id"] == first["id"]
+        assert replay["transport"] == first["transport"] == transport
+        for other in {"WEBRTC", "SIP_TEST", "SIP_TRUNK", "PBX_ARI_EXTERNAL_MEDIA"} - {transport}:
+            with pytest.raises(ValueError, match="transport does not match"):
+                create_with_transport(conn, binding, other)
+        assert count(conn) == (1, 1, 1)
+        assert case_and_order_count(conn) == before
+
+
+@pytest.fixture
+def voice_upgrade_database(admin_database_url, app_database_url):
+    # 正式 migration 自行 COMMIT，只在獨立空庫驗證降版。
+    name = "voice_upgrade_" + uuid4().hex
+    identifier = sql.Identifier(name)
+    with psycopg.connect(admin_database_url, autocommit=True) as root:
+        root.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(identifier))
+        try:
+            yield (make_conninfo(admin_database_url, dbname=name),
+                   make_conninfo(app_database_url, dbname=name))
+        finally:
+            root.execute(sql.SQL("DROP DATABASE {}").format(identifier))
+
+
+def binding_snapshot(admin):
+    return {
+        table: admin.execute(sql.SQL("SELECT * FROM {} ORDER BY tenant_id, id").format(
+            sql.Identifier(table))).fetchall()
+        for table in ("voice_session", "channel_session", "conversation_thread")
+    }
+
+
+@pytest.mark.parametrize("transport", ("SIP_TRUNK", "PBX_ARI_EXTERNAL_MEDIA"))
+def test_populated_voice_upgrade_and_refused_downgrade(voice_upgrade_database, transport):
+    admin_url, app_url = voice_upgrade_database
+    migrations = migrate.discover_migrations()
+    namespace, actor = uuid4(), uid()
+    north = seed.ids(namespace, "north")
+    with psycopg.connect(admin_url, autocommit=True) as admin:
+        migrate.upgrade(admin, migrations, "0015")
+        with admin.transaction():
+            seed.baseline(admin, namespace)
+            seed.enroll(admin, namespace, actor, "eng02_test_app_user")
+
+        def add_session(kind):
+            with db.connect(app_url) as app, full_v1.store_transaction(
+                app, tenant_id=north["store"], actor_id=actor,
+            ):
+                binding = resolved(app, north["store"], north["case"], provider_ref="drts:" + uid())
+                return binding, create_with_transport(app, binding, kind)["id"]
+
+        add_session("WEBRTC")
+        add_session("SIP_TEST")
+        legacy = binding_snapshot(admin)
+        assert all(len(rows) == 2 for rows in legacy.values())
+        legacy_versions = migrate.applied_versions(admin)
+        # upgrade 的目標是上限，缺少 0016 時也會正常返回。
+        assert migrate.upgrade(admin, migrations, "0016") == ["0016"]
+        assert binding_snapshot(admin) == legacy
+        # 只含舊通話時必須可逆，不能用無條件拒絕降版來保護原生資料。
+        assert migrate.downgrade(admin, migrations, "0015") == ["0016"]
+        assert migrate.applied_versions(admin) == legacy_versions
+        assert binding_snapshot(admin) == legacy
+        with pytest.raises(psycopg.errors.CheckViolation) as refused:
+            add_session(transport)
+        assert refused.value.diag.constraint_name == "voice_session_transport_check"
+        assert binding_snapshot(admin) == legacy
+        assert migrate.upgrade(admin, migrations, "0016") == ["0016"]
+        assert binding_snapshot(admin) == legacy
+        binding, session_id = add_session(transport)
+        before = binding_snapshot(admin)
+        versions = migrate.applied_versions(admin)
+        assert "0016" in versions
+        with pytest.raises(psycopg.errors.CheckViolation) as blocked:
+            migrate.downgrade(admin, migrations, "0015")
+        assert blocked.value.diag.constraint_name == "voice_session_transport_check"
+        admin.execute("ROLLBACK")
+        assert migrate.applied_versions(admin) == versions
+        assert binding_snapshot(admin) == before
+        with db.connect(app_url) as app, full_v1.store_transaction(
+            app, tenant_id=north["store"], actor_id=actor,
+        ):
+            assert create_with_transport(app, binding, transport)["id"] == session_id
+            assert count(app) == (3, 3, 3)

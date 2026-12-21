@@ -1,0 +1,280 @@
+"""Travel adapter for the pinned native Gateway. Only trusted ingress constructs routes."""
+from dataclasses import dataclass, replace
+from typing import Callable
+
+from connectors.voice_gateway.types import (
+    CatalogRegistration, ControlOwner, SessionState, ToolExecutionResult, ToolOutcome,
+    TransportKind, VerificationTier, TransferState, RecordingDecision, RecordingProofKind,
+    media_event_payload_hash,
+)
+from services.conversations.agent import run_turn
+from services.execution.travel_tools import gateway_tools
+from .thread_binding import TrustedVoiceBinding
+
+
+@dataclass(frozen=True)
+class VoiceRoute:
+    binding: TrustedVoiceBinding
+    session_id: str
+    subject_id: str
+    identity_grant_id: str
+    owner_epoch: int
+    admission_epoch: int
+    transport: TransportKind
+    tier: VerificationTier
+    thread_epoch: int | None = None
+
+    def __post_init__(self):
+        if not all(isinstance(x, str) and x.strip() for x in (
+                *vars(self.binding).values(), self.session_id, self.subject_id, self.identity_grant_id)):
+            raise ValueError("missing verified route")
+        if not all(type(x) is int and x > 0 for x in (self.owner_epoch, self.admission_epoch)):
+            raise ValueError("invalid epoch")
+        if self.thread_epoch is not None and (type(self.thread_epoch) is not int or self.thread_epoch < 1):
+            raise ValueError("invalid thread epoch")
+        if not isinstance(self.transport, TransportKind) or not isinstance(self.tier, VerificationTier):
+            raise ValueError("native transport and tier required")
+
+    def local(self):
+        return dict(tenant_id=self.binding.tenant_id, session_id=self.session_id)
+
+    def gateway(self):
+        return dict(tenant_id=self.binding.tenant_id, catalog_id="travel",
+                    voice_session_id=self.binding.provider_ref)
+
+    def check_view(self, b):
+        refs = dict(session=self.session_id, subject=self.subject_id, identity_grant=self.identity_grant_id,
+                    case=self.binding.case_id, thread=self.binding.thread_id,
+                    conversation=self.binding.conversation_id)
+        if (b["tenant_id"] != self.binding.tenant_id or b["owner_epoch"] != (self.thread_epoch or self.owner_epoch)
+                or any(b[k] != dict(tenant_id=self.binding.tenant_id, id=v) for k, v in refs.items())):
+            raise PermissionError("voice authority changed")
+
+
+@dataclass(frozen=True)
+class NativeTurn:
+    """Issued by Travel after recording a final turn. Never decoded from tool arguments."""
+    turn_id: str
+    item_id: str
+    generation: int
+    demand_revision: int
+    owner_revision: int
+    business_key: str | None = None
+    decision_id: str | None = None
+
+
+class TravelGateway:
+    def __init__(self, boundary, *, tenants, resolve: Callable, store):
+        # resolve rechecks authenticated identity, route and active grant on each call.
+        self.boundary, self.resolve, self.store = boundary, resolve, store
+        self._routes = {}
+        self._pending = {}
+        boundary.register_catalog(CatalogRegistration(
+            catalog_id="travel", domain_namespace="travel", allowed_tenant_ids=tuple(tenants),
+            callback_endpoint_ref="travel://voice", recording_policy_namespace="travel",
+            transfer_queue_namespace="travel", tools=gateway_tools(), executor=self._execute))
+
+    def connect(self, tenant_id, provider_ref, start):
+        route = self._resolve(tenant_id, provider_ref)
+        self.store.validate(route)
+        grant = self.boundary.admit_session(
+            **route.gateway(), conversation_thread_id=route.binding.thread_id,
+            case_id=route.binding.case_id, transport=route.transport, admission_epoch=route.admission_epoch,
+            owner_epoch=route.owner_epoch, verification_tier=route.tier)
+        record = self.boundary.connect_media(**route.gateway(), grant_token=grant.grant_token,
+                                           media_start_payload=start)
+
+        self._routes[tenant_id, provider_ref] = route
+        return record
+
+    def _resolve(self, tenant_id, provider_ref):
+        route = self.resolve(tenant_id, provider_ref)
+        if (not isinstance(route, VoiceRoute) or route.binding.tenant_id != tenant_id
+                or route.binding.provider_ref != provider_ref):
+            raise PermissionError("unverified voice session")
+        return route
+
+    def _current(self, tenant_id, provider_ref):
+        route = self._resolve(tenant_id, provider_ref)
+        if self._routes.get((tenant_id, provider_ref)) != route:
+            raise PermissionError("admission identity changed")
+        record = self.boundary.get_session(**route.gateway())
+        if (record.conversation_thread_id != route.binding.thread_id or record.case_id != route.binding.case_id
+                or record.transport is not route.transport or record.verification_tier is not route.tier
+                or record.owner_epoch != route.owner_epoch or record.admission_epoch != route.admission_epoch):
+            raise PermissionError("stale gateway binding")
+        return route, record
+
+    def ingest(self, event):
+        route, record = self._current(event.tenant_id, event.voice_session_id)
+        if (event.catalog_id != record.catalog_id or event.transport is not route.transport
+                or event.verification_tier is not route.tier or event.owner_epoch != route.owner_epoch
+                or event.connection_generation != record.connection_generation):
+            raise PermissionError("foreign media scope")
+        # The boundary consumes its replay key before the PG projection commits.
+        # Keep only the envelope metadata and outcome until the same event commits.
+        key = event.tenant_id, event.voice_session_id
+        envelope = replace(event, payload={})
+        if key in self._pending:
+            expected, result, retain = self._pending[key]
+            if expected != envelope or media_event_payload_hash(event.payload) != event.payload_hash:
+                raise PermissionError("pending media projection requires exact replay")
+            consent = self.boundary.get_recording_state(**route.gateway())
+            self.store.record(route, event, result, retain=retain and consent.transcript_retention_allowed)
+            del self._pending[key]
+            return result
+        if event.kind == "tool_proposal":
+            if (not event.call_id or not event.response_id or not event.item_id
+                    or record.state is not SessionState.ACTIVE or record.control_owner is not ControlOwner.AI):
+                raise PermissionError("unbound tool call")
+            self.store.turn(route, event.item_id, event.connection_generation,
+                            event.payload.get("business_operation_key"), event.payload.get("tool_name"))
+        result = self.boundary.ingest_media_event(event)
+        if result["status"] in ("ok", "reused", "in_flight", "error_recorded"):
+            consent = self.boundary.get_recording_state(**route.gateway())
+            self._pending[key] = envelope, result, consent.transcript_retention_allowed
+            self.store.record(route, event, result, retain=consent.transcript_retention_allowed)
+            del self._pending[key]
+        return result
+
+    def _execute(self, request):
+        ctx = request.trusted_context
+        route, record = self._current(ctx.tenant_id, ctx.voice_session_id)
+        if (ctx.control_owner is not ControlOwner.AI or record.state is not SessionState.ACTIVE
+                or ctx.principal_grant_ref != record.principal_grant_ref or ctx.owner_epoch != route.owner_epoch
+                or ctx.connection_generation != record.connection_generation
+                or ctx.conversation_thread_id != route.binding.thread_id or ctx.case_id != route.binding.case_id
+                or not ctx.source_utterance_refs):
+            raise PermissionError("unbound gateway turn")
+        turn = self.store.turn(route, ctx.source_utterance_refs[-1], ctx.connection_generation,
+                               ctx.business_operation_key, request.tool_name)
+        output = dict(tool=request.tool_name, **request.arguments)
+        result = run_turn(model=lambda _: output, **self.store.execution(route, turn, request.tool_name))
+        receipt = result.get("receipt")
+        if receipt:
+            if ctx.business_operation_key and result["business_key"] != ctx.business_operation_key:
+                raise PermissionError("unexpected operation receipt")
+            outcome = {"UNKNOWN": ToolOutcome.UNKNOWN, "ACCEPTED": ToolOutcome.PENDING,
+                       "PENDING": ToolOutcome.PENDING, "SUCCEEDED": ToolOutcome.OK,
+                       "FAILED": ToolOutcome.REJECTED}[result["status"]]
+            data = dict(receipt_id=receipt["id"], status=result["status"])
+        else:
+            route.check_view(result["binding"])
+            outcome, data = ToolOutcome.OK, dict(result=result["result"])
+        return ToolExecutionResult(
+            tool_name=request.tool_name, outcome=outcome, correlation_ref=ctx.provider_call_id,
+            operation_ref=receipt["id"] if receipt and ctx.business_operation_key else None,
+            business_operation_key=ctx.business_operation_key, reconciliation_token=None,
+            data=data, error_code=None, error_message=None, retryable=False,
+            evidence_refs=(turn.turn_id,), source_connection_generation=ctx.connection_generation)
+
+    def _require_projected(self, tenant_id, provider_ref):
+        # 補寫必須沿用原連線、控制權和需求版本。
+        if (tenant_id, provider_ref) in self._pending:
+            raise PermissionError("pending media projection")
+
+    def reconnect(self, tenant_id, provider_ref, *, challenge_id, proof):
+        route, record = self._current(tenant_id, provider_ref)
+        self._require_projected(tenant_id, provider_ref)
+        if record.state is not SessionState.DISCONNECTED:
+            raise PermissionError("not disconnected")
+        continuation = self.store.resume(route, challenge_id, proof)
+        if not continuation:
+            raise PermissionError("resume proof rejected")
+        return self.boundary.reconnect_session(**route.gateway()), continuation
+
+    def notice(self, tenant_id, provider_ref, *, notice_ref, played_ref):
+        route, _ = self._current(tenant_id, provider_ref)
+        with self.store.control(route) as (conn, voice):
+            voice.set_recording_status(conn, **route.local(), status="NOTICE_GIVEN")
+            return self.boundary.record_recording_notice(
+                **route.gateway(), notice_ref=notice_ref, notice_played_evidence_ref=played_ref)
+
+    def recording(self, tenant_id, provider_ref, *, decision, proof, retain_transcript=False):
+        route, _ = self._current(tenant_id, provider_ref)
+        if type(retain_transcript) is not bool or not isinstance(proof, RecordingProofKind):
+            raise ValueError("invalid recording proof")
+        status = {RecordingDecision.GRANTED: "RECORDING", RecordingDecision.DECLINED: "DECLINED",
+                  RecordingDecision.REVOKED: "REDACTED"}[decision]
+        applied = None
+        try:
+            with self.store.control(route) as (conn, voice):
+                # 拒錄時沒有音檔可遮蔽，僅撤回已開啟的逐字稿保存。
+                if decision is RecordingDecision.REVOKED and not retain_transcript:
+                    prior = self.boundary.get_recording_state(**route.gateway())
+                    if prior.decision is RecordingDecision.DECLINED and prior.transcript_retention_allowed:
+                        status = None
+                if status is not None:
+                    voice.set_recording_status(conn, **route.local(), status=status)
+                applied = self.boundary.apply_recording_consent(
+                    **route.gateway(), decision=decision, channel_proof=proof,
+                    transcript_retention_allowed=retain_transcript)
+        except Exception:
+            # The gateway is outside the PG transaction. An uncertain commit
+            # cannot authorize capture or retention, even with live voice enabled.
+            # 撤回可能在取得資料庫連線前失敗，仍須停止先前已啟用的保存。
+            if applied is None and decision is RecordingDecision.REVOKED:
+                applied = self.boundary.get_recording_state(**route.gateway())
+            if applied is not None and (applied.recording_active or applied.transcript_retention_allowed):
+                self.boundary.apply_recording_consent(
+                    **route.gateway(), decision=RecordingDecision.REVOKED,
+                    channel_proof=RecordingProofKind.POLICY_DISABLED,
+                    transcript_retention_allowed=False)
+            raise
+        return applied
+
+    def request_transfer(self, tenant_id, provider_ref, destination):
+        route, _ = self._current(tenant_id, provider_ref)
+        self._require_projected(tenant_id, provider_ref)
+        with self.store.control(route) as (conn, voice):
+            local = voice.request_transfer(conn, **route.local(), destination_ref=destination)
+            return self.store.link_transfer(conn, route, local, lambda: self.boundary.request_transfer(
+                **route.gateway(), target_queue="travel:" + destination))
+
+    def transfer_result(self, tenant_id, provider_ref, transfer_id, state, *, connected_ref=None):
+        route, _ = self._current(tenant_id, provider_ref)
+        self._require_projected(tenant_id, provider_ref)
+        status = {TransferState.RINGING: "RINGING", TransferState.BRIDGED_CONNECTED: "CONNECTED",
+                  TransferState.FAILED_NO_AGENT: "FAILED", TransferState.CANCELLED: "FAILED"}[state]
+        if (state is TransferState.BRIDGED_CONNECTED) != bool(connected_ref):
+            raise ValueError("connected evidence mismatch")
+        with self.store.control(route) as (conn, voice):
+            local = self.store.transfer_id(conn, route, transfer_id)
+            voice.apply_transfer_result(conn, tenant_id=tenant_id, transfer_id=local, status=status,
+                                        provider_result_ref=connected_ref or transfer_id)
+            record = self.boundary.apply_transfer_result(
+                **route.gateway(), transfer_id=transfer_id, state=state, connected_evidence_ref=connected_ref)
+        self._routes[tenant_id, provider_ref] = replace(route, owner_epoch=record.owner_epoch_after)
+        return record
+
+    def release(self, tenant_id, provider_ref, transfer_id):
+        """Thread RETURN authenticates the merchant. RESUME re-reads all five evidence groups."""
+        route, current = self._current(tenant_id, provider_ref)
+        self._require_projected(tenant_id, provider_ref)
+        if current.state is not SessionState.HUMAN_CONTROLLED:
+            raise PermissionError("not a connected human transfer")
+        with self.store.control(route) as (conn, _):
+            actor, evidence, epoch = self.store.handback(conn, route, transfer_id)
+            record = self.boundary.release_human_owner(**route.gateway(), human_actor_ref=actor,
+                                                       refreshed_state_ref=evidence)
+        self._routes[tenant_id, provider_ref] = replace(route, owner_epoch=record.owner_epoch, thread_epoch=epoch)
+        return record
+
+    def query_progress(self, tenant_id, provider_ref, *, generation, demand_revision, query_id, event, topic):
+        route, record = self._current(tenant_id, provider_ref)
+        if (generation != record.connection_generation or record.state is not SessionState.ACTIVE
+                or record.control_owner is not ControlOwner.AI):
+            return None
+        with self.store.control(route) as (conn, voice):
+            return voice.query_progress(conn, **route.local(), demand_revision=demand_revision,
+                                        query_id=query_id, event=event, topic=topic)
+
+    def correct(self, tenant_id, provider_ref, *, generation, demand_revision, resume_count):
+        """Only a trusted change of intent revises demand. A playback flush alone cannot."""
+        route, record = self._current(tenant_id, provider_ref)
+        self._require_projected(tenant_id, provider_ref)
+        if generation != record.connection_generation or record.state is not SessionState.ACTIVE:
+            raise PermissionError("stale correction")
+        with self.store.control(route) as (conn, voice):
+            return voice.interrupt_for_correction(conn, **route.local(), expected_demand_revision=demand_revision,
+                                                  expected_resume_count=resume_count)

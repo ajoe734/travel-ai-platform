@@ -1,0 +1,313 @@
+"""Hosted PG only. WebRTC handshake capabilities here are synthetic, never carrier evidence."""
+from dataclasses import replace
+from uuid import uuid4
+
+import psycopg
+import pytest
+
+from connectors.voice_gateway.boundary import (
+    CAP_TRANSPORT_MAP, VoiceGatewayBoundary, default_development_capabilities,
+)
+from connectors.voice_gateway.types import (
+    MediaEventEnvelope, RecordingDecision, RecordingProofKind, TransferState, TransportKind,
+    VerificationTier, media_event_payload_hash,
+)
+from db.repository import full_v1, voice_repository
+from db.seeds import full_v1 as seed
+from services.voice.errors import VoiceStateConflict
+from services.voice.gateway import TravelGateway, VoiceRoute
+from services.voice.gateway_store import GatewayStore, Segment
+from services.voice.service import VoiceService
+from services.voice.thread_binding import TrustedVoiceBinding
+from tests.db.full_v1_schema.test_thread import grant, ref, room, stores
+
+
+def uid():
+    return str(uuid4())
+
+
+@pytest.fixture
+def call(conn, admin_database_url, request):
+    namespace, actor = uuid4(), uid()
+    with psycopg.connect(admin_database_url) as admin:
+        seed.baseline(admin, namespace)
+        seed.enroll(admin, namespace, actor, "eng02_test_app_user")
+    north = seed.ids(namespace, "north")
+    tenant = north["store"]
+    voice = VoiceService(transfer_destinations={"desk"})
+    binding = TrustedVoiceBinding(tenant, uid(), uid(), uid(), uid(), north["case"], uid())
+
+    def transaction(route):
+        return full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor)
+
+    with transaction(None):
+        conn.execute("INSERT INTO source_account VALUES (%s,%s,%s,'VOICE')", (tenant, binding.account_id, uid()))
+        session = voice.create_thread_bound_session(
+            conn, binding=binding, transport="WEBRTC", provider_session_ref=binding.provider_ref,
+            recording_policy={"recording": getattr(request, "param", False)}, recording_notice_given=False)
+        subject = uid()
+        link = grant(conn, north, session["id"], binding.conversation_id, subject)
+        route = VoiceRoute(binding, session["id"], subject, link["identity_grant"]["id"], 1, 1, TransportKind.WEBRTC,
+                           VerificationTier.CONTRACT_UNIT)
+        voice.start_session(conn, **route.local())
+    store = GatewayStore(voice=voice, transaction=transaction, agent_options=lambda _: pytest.fail("no dispatch"),
+                         segment=lambda *_: Segment("zh-TW", 0.42, "FINAL", "unretained", business_key="booking:demo:1"))
+    return connected(store, route), route
+
+
+def connected(store, route):
+    tenant, binding = route.binding.tenant_id, route.binding
+    caps = default_development_capabilities()
+    key = CAP_TRANSPORT_MAP[TransportKind.WEBRTC]
+    caps[key] = replace(caps[CAP_TRANSPORT_MAP[TransportKind.PBX_ARI_EXTERNAL_MEDIA]],
+                        capability_key=key, inventory_model="WEBRTC_PEER")
+    gateway = TravelGateway(VoiceGatewayBoundary(caps), tenants=[tenant], resolve=lambda *_: route, store=store)
+    gateway.connect(tenant, binding.provider_ref, dict(peer_connection_ref="contract", codec="opus",
+                                                       sample_rate_hz=48000, ice_state="connected"))
+    return gateway
+
+
+def send(gateway, route, index, kind, **payload):
+    return gateway.ingest(MediaEventEnvelope(
+        event_version="1.0", event_id=f"evt-{index}", source_event_id=f"src-{index}", sequence=index,
+        **route.gateway(), transport=route.transport, verification_tier=route.tier, connection_generation=1,
+        owner_epoch=route.owner_epoch, playback_generation=1, playback_sequence=0, response_id="response", item_id="item",
+        call_id=f"call-{index}", kind=kind, occurred_at="2026-12-21T00:00:00Z",
+        payload_hash=media_event_payload_hash(payload), payload=payload))
+
+
+def test_denied_recording_live_turn_and_barge_in(call):
+    gateway, route = call
+    args = (route.binding.tenant_id, route.binding.provider_ref)
+    gateway.notice(*args, notice_ref="travel:notice", played_ref="played")
+    state = gateway.recording(*args, decision=RecordingDecision.DECLINED, proof=RecordingProofKind.DTMF)
+    assert not state.recording_active and state.live_voice_allowed
+    send(gateway, route, 1, "input_transcript", text="not retained")
+    with pytest.raises(PermissionError, match="unverified proposal"):
+        send(gateway, route, 2, "tool_proposal", tool_name="booking.propose", arguments={},
+             business_operation_key="booking:demo:1")
+    with gateway.store.control(route) as (conn, voice):
+        turn = voice_repository.latest_turn(conn, **route.local())
+        assert turn["transcript_ref"] is None and turn["status"] == "FINAL"
+        playback = voice.create_playback(conn, **route.local(), demand_revision=turn["demand_revision"])
+    send(gateway, route, 3, "response_started")
+    send(gateway, route, 4, "barge_in_truncated")
+    with gateway.store.control(route) as (conn, voice):
+        assert conn.execute("SELECT status FROM voice_playback WHERE id=%s", (playback,)).fetchone() == ("INTERRUPTED",)
+        events = conn.execute("SELECT payload FROM outbox_event WHERE aggregate_type='VoiceGateway' "
+                              "AND aggregate_id=%s ORDER BY sequence", (route.session_id,)).fetchall()
+        assert [e[0]["kind"] for e in events] == ["input_transcript", "response_started", "barge_in_truncated"]
+        assert events[0][0]["turn_id"] == turn["id"] and "not retained" not in str(events)
+    send(gateway, route, 5, "disconnected")
+    with gateway.store.control(route) as (conn, voice):
+        challenge = voice.issue_resume_challenge(conn, **route.local(), proof="verified", expires_at="infinity")
+    record, resumed = gateway.reconnect(*args, challenge_id=challenge, proof="verified")
+    assert record.connection_generation == 2 and resumed["id"] == route.session_id
+    assert resumed["continuation"]["case_id"] == route.binding.case_id
+
+
+def test_missed_transfer_preserves_work_before_connected(call):
+    gateway, route = call
+    args = (route.binding.tenant_id, route.binding.provider_ref)
+    missed = gateway.request_transfer(*args, "desk")
+    assert gateway.transfer_result(*args, missed.transfer_id, TransferState.FAILED_NO_AGENT).followup_preserved
+    with gateway.store.control(route) as (conn, _):
+        local = gateway.store.transfer_id(conn, route, missed.transfer_id)
+        assert conn.execute("SELECT case_id::text FROM work WHERE id=%s", (local,)).fetchone() == (route.binding.case_id,)
+    next_call = gateway.request_transfer(*args, "desk")
+    gateway.transfer_result(*args, next_call.transfer_id, TransferState.RINGING)
+    with pytest.raises(ValueError):
+        gateway.transfer_result(*args, next_call.transfer_id, TransferState.BRIDGED_CONNECTED)
+    bridge = gateway.transfer_result(*args, next_call.transfer_id, TransferState.BRIDGED_CONNECTED,
+                                     connected_ref="contract-bridge")
+    assert bridge.owner_epoch_after == 2
+    with gateway.store.control(route) as (conn, _):
+        _, case = voice_repository.lock_session_and_case(conn, **route.local())
+        assert case["current_owner"]["actor_kind"] == "HUMAN_MERCHANT"
+
+
+@pytest.mark.parametrize("kind", ["ended", "disconnected", "reconnecting"])
+def test_media_after_human_bridge(call, kind):
+    gateway, route = call
+    args = route.binding.tenant_id, route.binding.provider_ref
+    transfer = gateway.request_transfer(*args, "desk")
+    gateway.transfer_result(*args, transfer.transfer_id, TransferState.RINGING)
+    bridge = gateway.transfer_result(*args, transfer.transfer_id, TransferState.BRIDGED_CONNECTED,
+                                     connected_ref="contract-bridge")
+    route = replace(route, owner_epoch=bridge.owner_epoch_after)
+    gateway.resolve = lambda *_: route
+    assert send(gateway, route, 1, kind)["status"] == "ok"
+    assert args not in gateway._pending
+    with gateway.store.control(route) as (conn, _):
+        session, case = voice_repository.lock_session_and_case(conn, **route.local())
+        assert session["status"] == "CLOSED"
+        assert case["current_owner"]["actor_kind"] == "HUMAN_MERCHANT"
+        assert conn.execute("""SELECT payload->>'kind', payload->>'owner_epoch' FROM outbox_event
+                               WHERE aggregate_id=%s AND event_type='VoiceGateway.Media'""",
+                            (route.session_id,)).fetchall() == [(kind, "2")]
+
+
+@pytest.mark.parametrize("call,initial,expected", [
+    (True, RecordingDecision.GRANTED, "REDACTED"),
+    (False, RecordingDecision.DECLINED, "DECLINED"),
+], indirect=["call"])
+def test_revoke_retention_after_decision(call, initial, expected):
+    gateway, route = call
+    args = route.binding.tenant_id, route.binding.provider_ref
+    revoke = dict(decision=RecordingDecision.REVOKED, proof=RecordingProofKind.DTMF)
+    with pytest.raises(VoiceStateConflict, match="invalid recording transition"):
+        gateway.recording(*args, **revoke)
+    gateway.notice(*args, notice_ref="travel:notice", played_ref="played")
+    with pytest.raises(VoiceStateConflict, match="invalid recording transition"):
+        gateway.recording(*args, **revoke)
+    prior = gateway.recording(*args, decision=initial, proof=RecordingProofKind.SPOKEN_ATTESTATION,
+                              retain_transcript=True)
+    assert prior.transcript_retention_allowed and prior.recording_active == (initial is RecordingDecision.GRANTED)
+    state = gateway.recording(*args, **revoke)
+    assert state == gateway.boundary.get_recording_state(**route.gateway())
+    assert state.decision is RecordingDecision.REVOKED and state.channel_proof is RecordingProofKind.DTMF
+    assert state.live_voice_allowed and not state.transcript_retention_allowed
+    assert not state.recording_active and state.manifest_ref is None
+    with gateway.store.control(route) as (conn, _):
+        session, _ = voice_repository.lock_session_and_case(conn, **route.local())
+        assert session["recording_status"] == expected
+
+
+def test_voice_submission_then_line_lookup_reads_same_receipt(conn, stores):
+    from db.repository.full_v1.thread_scope import issue_grant
+    from services.aftercare.service import operation_key
+    from services.aftercare.thread_tools import RemedyRuntime
+    from services.conversations.agent import View, run_turn
+    from services.conversations.context import read_tool_receipts
+    from tests.db.full_v1_aftercare.test_thread_tools_pg import prepare
+
+    actor, x, _ = stores
+    source, selected, ownership, _ = prepare(conn, stores, "CANCEL")
+    line = selected.binding
+    tenant = x["store"]
+    plan = source.approved["plan"]
+    key = operation_key(plan["order"], "CANCEL", plan["source"])
+
+    def transaction(_=None):
+        return full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor)
+
+    with transaction():
+        thread = line["thread"]["id"]
+        sid, account, conversation = room(conn, x, "VOICE", thread, [x["case"]])
+        subject = source.subject["actor_id"]
+        link = grant(conn, x, sid, conversation, subject)
+        link.update(purpose="CANCEL", identity_grant=ref(x, uid()),
+                    challenge=dict(link["challenge"], challenge=ref(x, uid())))
+        issue_grant(conn, link, session_id=sid)
+        binding = dict(line, session=ref(x, sid), conversation=ref(x, conversation),
+                       identity_grant=link["identity_grant"], channel_identity=link["identity"]["channel_identity"])
+    chosen = replace(selected, binding=binding)
+    route = VoiceRoute(TrustedVoiceBinding(tenant, thread, conversation, account, conversation, x["case"], sid),
+                       sid, subject, link["identity_grant"]["id"], 1, 1, TransportKind.WEBRTC,
+                       VerificationTier.CONTRACT_UNIT)
+    tool = "aftercare.cancel.propose"
+    proposal = dict(schema_version="1.1", tenant_id=tenant, binding=binding, proposal=ref(x, chosen.preview),
+                    proposal_revision=1, request_hash=chosen.digest, expires_at=plan["source"]["expires_at"],
+                    output=dict(tool=tool))
+    origin = dict(schema_version="1.0", tenant_id=tenant, source=ref(x, x["source"]), account=ref(x, x["account"]),
+                  scope=ref(x, tenant), external_ref="mock", observed_at="2026-01-01T00:00:00Z",
+                  source_revision="1", usage="ACTIVE", purpose="CANCEL")
+    operation = dict(schema_version="1.0", tenant_id=tenant, actor=ownership["owner"], ownership=ownership,
+                     task=ref(x, uid()), resource=binding["resource"], target_revision=plan["order"]["revision"],
+                     demand_revision=1, operation="aftercare.cancel", business_key=key, request_hash=chosen.digest,
+                     policy_version="v1", source=origin)
+    source.replies = ["PENDING"]
+    runtime = RemedyRuntime(conn, actor, source, source, lambda *_: (chosen, ownership, True))
+    store = GatewayStore(
+        voice=VoiceService(), transaction=transaction,
+        segment=lambda *_: Segment("zh-TW", 1.0, "FINAL", business_key=key),
+        agent_options=lambda _: dict(holder="test", aftercare=runtime,
+                                     read=lambda c: View(binding, [], [proposal], read_tool_receipts(c, binding), operation)))
+    gateway = connected(store, route)
+    send(gateway, route, 1, "input_transcript")
+    result = send(gateway, route, 2, "tool_proposal", tool_name=tool, arguments={}, business_operation_key=key)
+    assert result["result"]["outcome"] == "pending"
+    send(gateway, route, 3, "disconnected")
+    text = dict(line, thread_revision=3)
+
+    def read(c):
+        return View(text, [], [], read_tool_receipts(c, text))
+
+    lookup = run_turn(transaction=transaction, read=read, model=lambda _: dict(tool="receipt.lookup"), holder="test")
+    assert lookup["receipt"]["id"] == result["result"]["data"]["receipt_id"]
+    assert lookup["binding"]["session"]["id"] == sid and lookup["business_key"] == key
+    assert source.calls == [("submit", key)]
+    with transaction():
+        saved = conn.execute("""SELECT payload FROM outbox_event WHERE aggregate_type='VoiceGateway'
+                                AND aggregate_id=%s AND payload->>'kind'='tool_proposal'""", (sid,)).fetchone()[0]
+        assert saved["receipt_id"] == lookup["receipt"]["id"] and saved["call_id"] == "call-2"
+
+
+def test_wait_correction_and_stale_generation(call):
+    from datetime import datetime, timedelta, timezone
+    gateway, route = call
+    args = (route.binding.tenant_id, route.binding.provider_ref)
+    now = datetime.now(timezone.utc)
+    gateway.store.voice._clock = lambda: now
+    send(gateway, route, 1, "input_transcript")
+    query = dict(generation=1, demand_revision=1, query_id=uid(), topic="PRICE")
+    gateway.query_progress(*args, **query, event="STARTED")
+    assert gateway.query_progress(*args, **query, event="WAITING") is None
+    now += timedelta(seconds=3)
+    wait = gateway.query_progress(*args, **query, event="WAITING")
+    assert wait["playback_id"]
+    with pytest.raises(PermissionError):
+        gateway.correct(*args, generation=2, demand_revision=1, resume_count=0)
+    assert gateway.correct(*args, generation=1, demand_revision=1, resume_count=0) == 2
+    with gateway.store.control(route) as (conn, _):
+        assert voice_repository.latest_turn(conn, **route.local())["status"] == "SUPERSEDED"
+        assert conn.execute("SELECT status FROM voice_playback WHERE id=%s",
+                            (wait["playback_id"],)).fetchone() == ("INTERRUPTED",)
+
+
+def test_verified_human_return_requires_fresh_reads(call):
+    from db.repository.full_v1.thread_scope import append_lease
+    from services.conversations.ownership import LeaseEvent, apply_thread_event, locked_lease
+
+    gateway, route = call
+    b = route.binding
+    args = (b.tenant_id, b.provider_ref)
+    x = {"store": b.tenant_id}
+    thread = ref(x, b.thread_id)
+    bridge = uid()
+    with gateway.store.control(route) as (conn, _):
+        _, case = voice_repository.lock_session_and_case(conn, **route.local())
+        owner = case["current_owner"]
+        actor = conn.execute("SELECT current_setting('app.actor_id')").fetchone()[0]
+        lease = dict(schema_version="1.1", tenant_id=b.tenant_id, thread=thread, owner=ref(x, owner["actor_id"]),
+                     owner_epoch=1, state="AI_ACTIVE", handoff_attempt=None, accepted_evidence=None,
+                     connected_evidence=None, expires_at="2099-01-01T00:00:00Z")
+        append_lease(conn, lease, expected_epoch=0)
+    transfer = gateway.request_transfer(*args, "desk")
+    gateway.transfer_result(*args, transfer.transfer_id, TransferState.RINGING)
+    with gateway.store.control(route) as (conn, _):
+        local = gateway.store.transfer_id(conn, route, transfer.transfer_id)
+        request = LeaseEvent(thread=thread, event_id=uid(), kind="REQUEST", expected_epoch=1, attempt=ref(x, local))
+        apply_thread_event(conn, request)
+        claim = replace(request, event_id=uid(), kind="CLAIM", expected_epoch=2, source="PBX",
+                        actor=ref(x, actor), accepted_evidence=ref(x, uid()), connected_evidence=ref(x, bridge))
+        proof = dict(thread=thread, attempt=claim.attempt, actor=claim.actor, expected_epoch=2,
+                     accepted=claim.accepted_evidence, connected=claim.connected_evidence, outcome="BRIDGED")
+        apply_thread_event(conn, claim, read_evidence=lambda *_: proof)
+    gateway.transfer_result(*args, transfer.transfer_id, TransferState.BRIDGED_CONNECTED, connected_ref=bridge)
+    gateway.resolve = lambda *_: replace(route, owner_epoch=2)
+    with pytest.raises(PermissionError):
+        gateway.release(*args, transfer.transfer_id)
+    reads = []
+    def reader(name, current, epoch):
+        assert epoch == 4 and current == thread
+        reads.append(name)
+        return ref(x, uid())
+    gateway.store.resume_reader = reader
+    assert gateway.release(*args, transfer.transfer_id).owner_epoch == 3
+    assert set(reads) == {"updates", "sources", "authorization", "work", "receipts"}
+    with gateway.store.control(route) as (conn, _):
+        session, case = voice_repository.lock_session_and_case(conn, **route.local())
+        assert session["status"] == "ACTIVE" and case["current_owner"] == owner
+        assert session["case_owner_revision"] == case["owner_revision"] == 2
+        assert locked_lease(conn, b.thread_id)["owner_epoch"] == 5
