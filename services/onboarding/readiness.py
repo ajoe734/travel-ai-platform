@@ -22,6 +22,13 @@ OPERATIONS = {
 }
 
 
+# Attribute absence is the sole legacy connector shape: it means the account
+# contract predates an independently verified store binding.  ``None``, empty
+# text, and values of another type instead mean a connector did provide the
+# field but failed to provide a usable binding, so they must fail closed.
+_NO_STORE_BINDING_ATTRIBUTE = object()
+
+
 def inspect_operation(progress, field, operation, connector, now):
     if field not in progress.work or operation not in OPERATIONS.get(field, ()):
         raise ValueError("操作不屬於此工作")
@@ -58,22 +65,20 @@ def inspect_operation(progress, field, operation, connector, now):
     # store binding.  Once it supplies one, it is authoritative even when the
     # requested store happens to have the same identifier as the tenant.
     store_binding_gap = False
-    account_store_id = getattr(account, "store_id", None)
-    has_independent_store_binding = isinstance(account_store_id, str) and bool(account_store_id.strip())
-    if has_independent_store_binding:
-        if account_store_id != progress.scope.merchant_id:
-            gaps.append("WRONG_STORE_BINDING")
-            store_binding_gap = True
-    elif progress.scope.merchant_id != progress.scope.tenant_id:
-        if account_store_id is None:
+    account_store_id = getattr(account, "store_id", _NO_STORE_BINDING_ATTRIBUTE)
+    if account_store_id is _NO_STORE_BINDING_ATTRIBUTE:
+        # An old account shape without this field can only use the historic
+        # tenant-as-store compatibility path.  Multi-store scope still needs
+        # an independently verified binding.
+        if progress.scope.merchant_id != progress.scope.tenant_id:
             gaps.append("MISSING_STORE_BINDING")
             store_binding_gap = True
-        else:
-            # A connector that exposes an empty/non-text binding has supplied
-            # insufficient independent evidence; do not silently treat it as
-            # the legacy no-binding shape.
-            gaps.append("MISSING_STORE_BINDING")
-            store_binding_gap = True
+    elif not isinstance(account_store_id, str) or not account_store_id.strip():
+        gaps.append("MISSING_STORE_BINDING")
+        store_binding_gap = True
+    elif account_store_id != progress.scope.merchant_id:
+        gaps.append("WRONG_STORE_BINDING")
+        store_binding_gap = True
     descriptor = connector.describe_capability(operation)
     observation = CapabilityObservation.observe(descriptor)
     result.update(capability=asdict(observation), contract_version=account.contract_version,

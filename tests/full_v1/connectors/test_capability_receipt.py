@@ -77,20 +77,33 @@ def test_same_account_cannot_replay_at_another_store():
                                     StoreBoundPms("store-a"), NOW)
 
 
-@pytest.mark.parametrize("store_binding, expected_gap", [
-    (None, "MISSING_STORE_BINDING"),
-    ("store-a", "WRONG_STORE_BINDING"),
-])
-def test_initial_inspection_requires_independent_store_binding_without_external_call(store_binding, expected_gap):
-    connector = StoreBoundPms(store_binding)
-    accepted = receipt(plan("store-a"), StoreBoundPms("store-a"))
-    item = receipt(plan("store-b"), connector)
+@pytest.mark.parametrize("store_binding", [None, "", "  ", 42])
+def test_explicit_invalid_store_binding_rejects_old_receipt_without_external_call(store_binding):
+    """F1/e792f7c regression: supplied-but-invalid is not a legacy account.
 
-    assert item["gaps"] == [expected_gap]
+    This uses the tenant-as-store spelling deliberately.  A valid independent
+    binding can become missing after a reconnect, and must both block a fresh
+    decision and invalidate the previously active simulation receipt.
+    """
+    progress = plan("tenant-a")
+    policy = {"version": 1}
+    valid_connector = StoreBoundPms("tenant-a")
+    valid_item = inspect_operation(progress, "booking", "booking.create", valid_connector, NOW)
+    accepted = receipt(progress, valid_connector)
+    activation = {"item": valid_item, "policy": policy}
+    connector = StoreBoundPms(store_binding)
+    item = inspect_operation(progress, "booking", "booking.create", connector, NOW)
+
+    assert valid_item["gaps"] == []
+    assert evaluate(valid_item, policy, activation)["state"] == "ACTIVE_SIMULATION"
+    assert replay_capability_receipt(accepted, progress, "booking", "booking.create",
+                                     valid_connector, NOW) == accepted
+    assert item["gaps"] == ["MISSING_STORE_BINDING"]
     assert item["next_step"] == "VERIFY_STORE"
-    assert item["evidence"] == accepted["evidence"]
-    assert evaluate({"gaps": item["gaps"], "mode": "SIMULATION", "environment": "sandbox"},
-                    {"version": 1}, None)["state"] == "BLOCKED"
+    assert evaluate(item, policy, None)["state"] == "BLOCKED"
+    assert evaluate(item, policy, activation)["state"] == "BLOCKED"
+    with pytest.raises(ValueError, match="no longer current"):
+        replay_capability_receipt(accepted, progress, "booking", "booking.create", connector, NOW)
     assert connector._store._records == {}
 
 
