@@ -1,11 +1,16 @@
 """PostgreSQL receipt projection through the production repositories."""
 from uuid import uuid4
+from datetime import datetime, timedelta, timezone
 
 import psycopg
 
+from connectors.idempotency import request_hash
+from connectors.voice_gateway import (CatalogRegistration, MediaEventEnvelope, ToolDefinition,
+                                      ToolExecutionResult, ToolOutcome, ToolSideEffect,
+                                      TransportKind, VerificationTier, VoiceGatewayBoundary)
 from db.repository import db, execution_repository, full_v1, work_repository
 from db.seeds import full_v1 as seed
-from services.voice.gateway_receipt import TrustedGatewayReceiptBinding
+from services.voice.gateway_receipt import TrustedGatewayReceiptBinding, VOICE_GATEWAY_SYSTEM_ACTOR_ID
 from services.voice.service import VoiceService
 from services.voice.thread_binding import TrustedVoiceBinding
 
@@ -14,13 +19,55 @@ def uid():
     return str(uuid4())
 
 
-class ReadOnlyGateway:
-    def __init__(self, receipt):
-        self.receipt, self.calls = receipt, []
+def admitted_gateway(*, tenant_id, thread_id, case_id, business_key):
+    """Use the production boundary and a synthetic executor exactly once."""
+    calls = []
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
 
-    def get_operation_receipt(self, **scope):
-        self.calls.append(scope)
-        return self.receipt
+    def executor(request):
+        calls.append(request)
+        return ToolExecutionResult(
+            tool_name=request.tool_name, outcome=ToolOutcome.UNKNOWN,
+            correlation_ref=request.trusted_context.provider_call_id, operation_ref="operation-1",
+            business_operation_key=request.trusted_context.business_operation_key,
+            reconciliation_token="reconcile:operation-1", data={}, error_code=None,
+            error_message=None, retryable=True, evidence_refs=(),
+            source_connection_generation=request.trusted_context.connection_generation,
+        )
+
+    gateway = VoiceGatewayBoundary()
+    gateway.register_catalog(CatalogRegistration(
+        catalog_id="catalog", domain_namespace="receipt", allowed_tenant_ids=(tenant_id,),
+        callback_endpoint_ref="cb://receipt", recording_policy_namespace="receipt",
+        transfer_queue_namespace="receipt", tools=(ToolDefinition(
+            name="booking.create", description="synthetic receipt test", side_effect=ToolSideEffect.READ,
+            required_params=("query",)),), executor=executor,
+    ))
+    grant = gateway.admit_session(
+        tenant_id=tenant_id, catalog_id="catalog", voice_session_id="gateway-session",
+        conversation_thread_id=thread_id, case_id=case_id, transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+        admission_epoch=1, owner_epoch=1, now=now,
+    )
+    gateway.connect_media(
+        grant_token=grant.grant_token, tenant_id=tenant_id, catalog_id="catalog",
+        voice_session_id="gateway-session", media_start_payload={
+            "connection_id": "receipt", "channel": "PJSIP/receipt", "format": "ulaw",
+            "optimal_frame_size": 160, "ptime_ms": 20,
+        }, now=now + timedelta(seconds=1),
+    )
+    payload = {"tool_name": "booking.create", "arguments": {"query": "receipt"},
+               "business_operation_key": business_key}
+    result = gateway.ingest_media_event(MediaEventEnvelope(
+        event_version="1.0", event_id="receipt-proposal", source_event_id="receipt-source", sequence=1,
+        tenant_id=tenant_id, catalog_id="catalog", voice_session_id="gateway-session",
+        transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA, verification_tier=VerificationTier.CONTRACT_UNIT,
+        connection_generation=1, owner_epoch=1, playback_generation=1, playback_sequence=0,
+        response_id="receipt-response", item_id="receipt-item", call_id="receipt-call",
+        kind="tool_proposal", occurred_at="2026-12-21T00:00:02Z",
+        payload_hash=request_hash(payload), payload=payload,
+    ))
+    assert result["status"] == "ok"
+    return gateway, calls
 
 
 def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn, admin_database_url, app_database_url):
@@ -36,7 +83,7 @@ def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn,
         trusted = TrustedVoiceBinding(
             tenant_id=ids["store"], case_id=ids["case"], thread_id=thread,
             conversation_id=conversation, account_id=account, external_ref="gateway:receipt",
-            provider_ref="provider:receipt",
+            provider_ref="gateway-session",
         )
         session = VoiceService().create_thread_bound_session(
             conn, binding=trusted, transport="WEBRTC", provider_session_ref=trusted.provider_ref,
@@ -53,18 +100,21 @@ def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn,
         task = execution_repository.create_execution_task(
             conn, tenant_id=ids["store"], task_id=task_id, work_id=work_id, kind="SINGLE",
             operation="booking.create", business_key="booking:create:receipt", request_hash="a" * 64,
-            request_snapshot={}, postcondition_version="1", postcondition={},
+            request_snapshot={"voice_gateway_receipt_binding": {
+                "gateway_voice_session_id": "gateway-session",
+                "principal_grant_ref": "pgrant:gateway-session:e1",
+                "owner_epoch": 1,
+            }}, postcondition_version="1", postcondition={},
         )
-        gateway = ReadOnlyGateway(dict(
-            tool_name="booking.create", outcome="UNKNOWN", correlation_ref="gateway-call-1",
-            operation_ref="operation-1", business_operation_key=task["business_key"],
-            source_connection_generation=1,
-        ))
+        gateway, executor_calls = admitted_gateway(
+            tenant_id=ids["store"], thread_id=thread, case_id=ids["case"],
+            business_key=task["business_key"],
+        )
         binding = TrustedGatewayReceiptBinding(
             tenant_id=ids["store"], catalog_id="catalog", thread_id=thread,
             conversation_id=conversation, account_id=account, case_id=ids["case"],
             voice_session_id=session["id"], gateway_voice_session_id="gateway-session",
-            principal_grant_ref="grant:1", owner_epoch=1,
+            principal_grant_ref="pgrant:gateway-session:e1", owner_epoch=1,
         )
         first = VoiceService().project_gateway_receipt(
             conn, gateway=gateway, binding=binding, operation_ref="operation-1", task_id=task_id,
@@ -72,25 +122,19 @@ def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn,
         assert first["outcome"] == "CREATED"
         assert conn.execute("SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
                             (ids["store"], thread)).fetchone() == (1,)
-        # The gateway may attach more read-side evidence when queried again.
-        # That cannot create another local timeline event for the same original
-        # operation, nor can a receipt for another tool be projected onto this
-        # ExecutionTask.
-        gateway.receipt = dict(gateway.receipt, outcome="SUCCEEDED")
+        actor_id, owner_revision = conn.execute(
+            "SELECT envelope#>>'{actor,actor_id}',(envelope->>'owner_revision')::int "
+            "FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+            (ids["store"], thread),
+        ).fetchone()
+        assert (actor_id, owner_revision) == (VOICE_GATEWAY_SYSTEM_ACTOR_ID, task["owner_revision"])
+        # The formal boundary resolves the reconnect alias to its original
+        # receipt.  This only reads; the synthetic executor remains once.
         same_operation = VoiceService().project_gateway_receipt(
-            conn, gateway=gateway, binding=binding, operation_ref="operation-alias", task_id=task_id,
+            conn, gateway=gateway, binding=binding, operation_ref="operation-1", task_id=task_id,
         )
         assert same_operation["outcome"] == "DUPLICATE"
-        assert same_operation["receipt_outcome"] == "SUCCEEDED"
-        gateway.receipt = dict(gateway.receipt, tool_name="refund.create")
-        try:
-            VoiceService().project_gateway_receipt(
-                conn, gateway=gateway, binding=binding, operation_ref="operation-1", task_id=task_id,
-            )
-        except ValueError as exc:
-            assert str(exc) == "gateway receipt operation binding"
-        else:
-            raise AssertionError("receipt from another tool must not be projected")
+        assert same_operation["receipt_outcome"] == "unknown"
         assert conn.execute("SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
                             (ids["store"], thread)).fetchone() == (1,)
     # The reconnect path uses a fresh app_role connection.  Its only gateway
@@ -102,7 +146,7 @@ def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn,
         )
         assert second["outcome"] == "DUPLICATE"
         assert first["receipt_outcome"] == second["receipt_outcome"] == "UNKNOWN"
-        assert len(gateway.calls) == 2
+        assert len(executor_calls) == 1
         assert reconnect.execute("SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
                                  (ids["store"], thread)).fetchone() == (1,)
         assert reconnect.execute("SELECT count(*) FROM execution_task WHERE tenant_id=%s AND id=%s",

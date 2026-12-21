@@ -15,11 +15,11 @@ from services.voice.service import VoiceService
 class GatewayReceiptUnitTest(unittest.TestCase):
     def test_receipt_snapshot_requires_gateway_result_contract(self):
         receipt = SimpleNamespace(to_dict=lambda: dict(
-            tool_name="booking.create", outcome="UNKNOWN", correlation_ref="call-1",
+            tool_name="booking.create", outcome="unknown", correlation_ref="call-1",
             operation_ref="op-1", business_operation_key="booking:create:1",
             source_connection_generation=1,
         ))
-        self.assertEqual(_receipt_snapshot(receipt)["outcome"], "UNKNOWN")
+        self.assertEqual(_receipt_snapshot(receipt)["outcome"], "unknown")
         with self.assertRaisesRegex(ValueError, "shape"):
             _receipt_snapshot({"outcome": "SUCCEEDED"})
         with self.assertRaisesRegex(ValueError, "source_connection_generation"):
