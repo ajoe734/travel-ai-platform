@@ -147,6 +147,29 @@
 | `tests/full_v1/source_context/test_resolution.py`、`test_source_cases.py` | 未於本機執行 | 本機缺 `pytest`（非本輪改動範圍） |
 | `tests/db/full_v1_source_context/test_ragflow_isolation.py`（PG16） | 未於本機執行 | 本機無 PostgreSQL / `psycopg` / `pytest`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
 
+## Codex 獨審 `d1976db708819299a66e10cfcb4194e40f3a3c89` 退修逐項重現、修正與回歸表（§0.7）
+
+前輪 `4545f3a1` 跨 `parse_attempt` 舊 `FAIL` 回寫問題已由獨審確認通過並維持綠燈；本輪針對 `d1976db` 新 P1（同一 `parse_attempt` 內過時 `DONE` 對帳回寫覆蓋較新停用判定並重新引用）重現並以耐久單調一次性 fencing token `reconcile_version` 修復（保留穩定 `operation_key`、跨次 `parse_attempt` 保護與全部歷史驗證紀錄，僅改動 `write_scopes` 內檔案）：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`d1976db`） → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| P1 `[dataset_isolation / retrieval_contract]` 同一 `parse_attempt` 的舊 `DONE`（`status=1`）對帳回寫覆蓋較新停用判定（`status=0` → `LAGGING`）並重新引用 | `services/source_context/install.sql`（`ragflow_document_sync` 新增 `reconcile_version bigint NOT NULL DEFAULT 0 CHECK (reconcile_version >= 0)` 與兩條約束：`CHECK (reconcile_version = 0 OR (upload_state = 'UPLOADED' AND ragflow_document_id IS NOT NULL))`、以及 `index_state = 'INDEXED'` 必 `reconcile_version >= 1`）、`services/source_context/ragflow_sync.py`（`ReconcileIndexPlan.reconcile_version/expected_reconcile_version`、`_clear_indexed_provenance_sql(..., bump_reconcile_version=...)`、`prepare_source_document_sync` 與 `commit_source_document_sync_result` 於 `UPLOADED` 列更新時遞增既有 `reconcile_version > 0`、`prepare_document_index_reconcile` 在 `FOR UPDATE` 鎖列下耐久遞增 `reconcile_version` 並在早退清除時遞增、`commit_document_index_reconcile_result` 鎖列核對 `operation_key`/`upload_state`/`ragflow_document_id`/`parse_attempt`/`reconcile_version` 並在寫入 `INDEXED` 或清除 provenance 時再次遞增消費該一次性 token）、`specs/full_v1/source_context/ragflow.md`、`tests/full_v1/source_context/test_ragflow_sync_unit.py::test_d1976db_reconcile_version_guards_same_attempt_interleaved_reconcile_and_recovers`、`tests/db/full_v1_source_context/test_ragflow_isolation.py::test_install_sql_indexed_provenance_check_and_approval_fk` 與 `test_reconcile_version_guards_same_attempt_interleaved_reconcile_and_recovers` | 舊版 `d1976db` probe（Python 3.12.3，`PYTHONPATH=tests/full_v1/source_context python3 -B`，exit 0）：① `GROUP1_INIT_INDEXED_OLD: init= ('SUCCEEDED', 'OK', 'INDEXED', 1) B= ('FAILED', 'REMOTE_DOCUMENT_DISABLED', 'LAGGING', 1) A= ('SUCCEEDED', 'OK', 'INDEXED', 1) DB_indexed_hash_present= True search= ('FOUND', 'OK', 1)`；② `GROUP2_INIT_LAGGING_OLD: init= ('FAILED', 'REMOTE_DOCUMENT_DISABLED', 'LAGGING', 1) B= ('FAILED', 'REMOTE_DOCUMENT_DISABLED', 'LAGGING', 1) A= ('SUCCEEDED', 'OK', 'INDEXED', 1) DB_indexed_hash_present= True search= ('FOUND', 'OK', 1)` → 修正版：① `GROUP1_INIT_INDEXED_FIXED: init= ('SUCCEEDED', 'OK', 'INDEXED', 1, 2) B= ('FAILED', 'REMOTE_DOCUMENT_DISABLED', 'LAGGING', 1, 5) A= ('UNKNOWN', 'STALE_RESULT_IGNORED', 'LAGGING', 1, 5) DB_indexed_hash_present= False search= ('UNKNOWN', 'INDEX_LAG', 0)`；② `GROUP2_INIT_LAGGING_FIXED: init= ('FAILED', 'REMOTE_DOCUMENT_DISABLED', 'LAGGING', 1, 2) B= ('FAILED', 'REMOTE_DOCUMENT_DISABLED', 'LAGGING', 1, 5) A= ('UNKNOWN', 'STALE_RESULT_IGNORED', 'LAGGING', 1, 5) DB_indexed_hash_present= False search= ('UNKNOWN', 'INDEX_LAG', 0)`；兩組皆保留 `LAGGING`、8 欄 `indexed_*` 全 `None`、穩定 `operation_key`、`parse_attempt=1`、`INDEX_LAG` 零引用，且後續新鮮合法對帳可復原至 `INDEXED` + `FOUND` 1 引用；另補反序／B 未提交、已完成 plan 重播拒收及並行 `sync_source_document` 狀態轉移 fence out 回歸 | Python 3.12.3；`test_ragflow_*.py` 61/61 OK（exit 0）；`inventory` 11/11 OK（exit 0）；`py_compile`、`validate_repository.py`、`check_secret_hygiene.py`、`full_v1_inventory.py`、`eng09_preflight.py`、`git diff --check` 皆 exit 0 | 本機無 PostgreSQL / `psycopg` / `pytest`：`test_resolution`/`test_source_cases` 未於本機跑（缺 `pytest`），PG16 `test_ragflow_isolation.py`（含兩條 `reconcile_version` `CheckViolation` 與雙連線兩組交錯／恢復回歸）交 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行；真實 RAGFlow `v1.1.0`、Compose、Syft/Trivy 掃描與 TCO 交 `VOICE-E2E-TRAVEL-01` |
+
+## 本機驗證總表（`d1976db` 退修修正版，Python 3.12.3）
+
+| 命令 | 退出碼 | 結果摘要 |
+| --- | --- | --- |
+| `python3 -B -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_*.py' -v` | `0` | 61 passed（17 `test_ragflow_holdout.py` + 11 `test_ragflow_pin_and_ingestion.py` + 16 `test_ragflow_retrieval.py` + 17 `test_ragflow_sync_unit.py`） |
+| `python3 -B -m unittest discover -s tests/full_v1/inventory -v` | `0` | 11 passed |
+| `python3 -m py_compile connectors/ragflow/__init__.py connectors/ragflow/ingestion.py connectors/ragflow/pin.py connectors/ragflow/retrieval.py services/source_context/ragflow_sync.py tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py tests/full_v1/source_context/test_ragflow_sync_unit.py tests/db/full_v1_source_context/test_ragflow_isolation.py` | `0` | 語法檢查通過 |
+| `python3 scripts/validate_repository.py` | `0` | `Repository checks: passed`（12 original files, 1113 doc links） |
+| `python3 scripts/check_secret_hygiene.py` | `0` | `secret hygiene passed` |
+| `python3 scripts/full_v1_inventory.py` | `0` | 無未登錄外部 Python import |
+| `python3 scripts/eng09_preflight.py --env-file .env.example --example` | `0` | `ENG-09 preflight passed (configuration values intentionally redacted)` |
+| `git diff --check origin/dev...HEAD && git diff --check` | `0` | 無空白／格式錯誤 |
+| `tests/full_v1/source_context/test_resolution.py`、`test_source_cases.py` | 未於本機執行 | 本機缺 `pytest`（非本輪改動範圍） |
+| `tests/db/full_v1_source_context/test_ragflow_isolation.py`（PG16） | 未於本機執行 | 本機無 PostgreSQL / `psycopg` / `pytest`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
+
 ## 交給 `VOICE-E2E-TRAVEL-01` 的環境缺件
 
 1. 隔離 GCP 專案與私有 VPC（Zero public IP）上的 RAGFlow `v1.1.0`（`@sha256:98de5858...`）與 OpenSearch `3.9.0`／Cloud SQL MySQL 8.0／GCS／Kvrocks／NATS 實例。

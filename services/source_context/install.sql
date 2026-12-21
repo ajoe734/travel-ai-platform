@@ -154,6 +154,7 @@ CREATE TABLE ragflow_document_sync (
     metadata_synced boolean NOT NULL DEFAULT false,
     parse_state text NOT NULL DEFAULT 'NOT_REQUESTED' CHECK (parse_state IN ('NOT_REQUESTED','DISPATCHING','SCHEDULED','UNKNOWN','FAILED','DONE')),
     parse_attempt integer NOT NULL DEFAULT 0 CHECK (parse_attempt >= 0),
+    reconcile_version bigint NOT NULL DEFAULT 0 CHECK (reconcile_version >= 0),
     ragflow_document_id text CHECK (ragflow_document_id IS NULL OR btrim(ragflow_document_id) <> ''),
     store_id uuid NOT NULL,
     channel text NOT NULL CHECK (channel IN ('LINE','WEB','EMAIL','VOICE')),
@@ -190,6 +191,7 @@ CREATE TABLE ragflow_document_sync (
     CHECK (parse_state = 'NOT_REQUESTED' OR (upload_state = 'UPLOADED' AND ragflow_document_id IS NOT NULL)),
     CHECK (parse_attempt = 0 OR (upload_state = 'UPLOADED' AND ragflow_document_id IS NOT NULL)),
     CHECK (parse_state NOT IN ('DISPATCHING', 'UNKNOWN') OR parse_attempt >= 1),
+    CHECK (reconcile_version = 0 OR (upload_state = 'UPLOADED' AND ragflow_document_id IS NOT NULL)),
     CHECK (NOT metadata_synced OR (upload_state = 'UPLOADED' AND ragflow_document_id IS NOT NULL)),
     CHECK (
         index_state <> 'INDEXED'
@@ -198,6 +200,7 @@ CREATE TABLE ragflow_document_sync (
             AND metadata_synced = true
             AND parse_state = 'DONE'
             AND snapshot_verified = true
+            AND reconcile_version >= 1
             AND ragflow_document_id IS NOT NULL
             AND indexed_dataset_id IS NOT NULL
             AND indexed_document_id IS NOT NULL

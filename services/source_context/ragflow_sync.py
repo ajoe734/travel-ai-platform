@@ -233,6 +233,8 @@ class ReconcileIndexPlan:
     expected_parse_state: str = "NOT_REQUESTED"
     expected_parse_attempt: int = 0
     expected_index_state: str = "LAGGING"
+    reconcile_version: int = 0
+    expected_reconcile_version: int = 0
 
 
 @dataclass(frozen=True)
@@ -726,7 +728,35 @@ def _verify_context_fact_scope(
     return True, best_from, best_to
 
 
-def _clear_indexed_provenance_sql(ctx: Any, *, tenant_id: str, source_id: str, revision: int, new_state: str) -> None:
+def _clear_indexed_provenance_sql(
+    ctx: Any,
+    *,
+    tenant_id: str,
+    source_id: str,
+    revision: int,
+    new_state: str,
+    bump_reconcile_version: bool = False,
+) -> None:
+    if bump_reconcile_version:
+        ctx.conn.execute(
+            """
+            UPDATE ragflow_document_sync
+            SET index_state = %s,
+                reconcile_version = reconcile_version + 1,
+                indexed_dataset_id = NULL,
+                indexed_document_id = NULL,
+                indexed_document_name = NULL,
+                indexed_source_uri = NULL,
+                indexed_source_hash = NULL,
+                indexed_source_revision = NULL,
+                indexed_revision = NULL,
+                indexed_at = NULL,
+                updated_at = clock_timestamp()
+            WHERE tenant_id = %s AND source_id = %s AND revision = %s
+            """,
+            (new_state, tenant_id, source_id, revision),
+        )
+        return
     ctx.conn.execute(
         """
         UPDATE ragflow_document_sync
@@ -1373,6 +1403,7 @@ def prepare_source_document_sync(
                         UPDATE ragflow_document_sync
                         SET parse_state = 'DISPATCHING',
                             parse_attempt = parse_attempt + 1,
+                            reconcile_version = CASE WHEN reconcile_version > 0 THEN reconcile_version + 1 ELSE 0 END,
                             index_state = 'LAGGING',
                             updated_at = clock_timestamp()
                         WHERE tenant_id = %s AND source_id = %s AND revision = %s
@@ -1405,6 +1436,7 @@ def prepare_source_document_sync(
                         UPDATE ragflow_document_sync
                         SET parse_state = 'DISPATCHING',
                             parse_attempt = parse_attempt + 1,
+                            reconcile_version = CASE WHEN reconcile_version > 0 THEN reconcile_version + 1 ELSE 0 END,
                             index_state = 'LAGGING',
                             updated_at = clock_timestamp()
                         WHERE tenant_id = %s AND source_id = %s AND revision = %s
@@ -2120,6 +2152,7 @@ def commit_source_document_sync_result(
                 metadata_synced = %s,
                 parse_state = %s,
                 parse_attempt = %s,
+                reconcile_version = CASE WHEN reconcile_version > 0 THEN reconcile_version + 1 ELSE 0 END,
                 index_state = %s,
                 updated_at = clock_timestamp()
             WHERE tenant_id = %s AND source_id = %s AND revision = %s
@@ -2400,7 +2433,7 @@ def prepare_document_index_reconcile(
                v.source_revision, v.usage, v.confirmed,
                source_allowed(v.id, v.revision, v.purpose, 'DERIVE'),
                d.operation_key, d.source_mode, d.snapshot_verified, d.snapshot_size,
-               d.parse_state, d.parse_attempt
+               d.parse_state, d.parse_attempt, d.reconcile_version
         FROM ragflow_document_sync d
         JOIN source_version v
           ON (d.tenant_id, d.source_id, d.revision) = (v.tenant_id, v.id, v.revision)
@@ -2439,12 +2472,14 @@ def prepare_document_index_reconcile(
         snapshot_size,
         raw_parse_state,
         raw_parse_attempt,
+        raw_reconcile_version,
     ) = row
     source_mode = str(source_mode)
     snapshot_verified = bool(snapshot_verified)
     snapshot_size = int(snapshot_size) if snapshot_size is not None else None
     parse_state = str(raw_parse_state)
     parse_attempt = int(raw_parse_attempt)
+    reconcile_version = int(raw_reconcile_version)
     remote_document_name = build_remote_document_name(document_name, operation_key)
 
     if revoked_at is not None or current_state in ("WITHDRAW_PENDING", "DELETED") or usage != "ACTIVE":
@@ -2480,6 +2515,7 @@ def prepare_document_index_reconcile(
                 "dataset_id": dataset_id,
                 "ragflow_document_id": ragflow_doc_id,
                 "index_state": current_state,
+                "reconcile_version": reconcile_version,
             },
             source_mode=source_mode,
             snapshot_verified=snapshot_verified,
@@ -2488,6 +2524,8 @@ def prepare_document_index_reconcile(
             expected_parse_state=parse_state,
             expected_parse_attempt=parse_attempt,
             expected_index_state=current_state,
+            reconcile_version=reconcile_version,
+            expected_reconcile_version=reconcile_version,
         )
 
     registered = _resolve_registered_dataset(
@@ -2506,18 +2544,22 @@ def prepare_document_index_reconcile(
         except UnsafeSourceUrlError:
             web_uri_invalid = True
     if not snapshot_verified or web_uri_invalid:
+        can_bump_rv = upload_state == "UPLOADED" and bool(ragflow_doc_id)
         _clear_indexed_provenance_sql(
             ctx,
             tenant_id=ctx.tenant,
             source_id=clean_source_id,
             revision=revision,
             new_state="LAGGING",
+            bump_reconcile_version=can_bump_rv,
         )
+        next_rv = reconcile_version + 1 if can_bump_rv else reconcile_version
         ctx.audit(
             "RAGFLOW_DOC_RECONCILE",
             clean_source_id,
             revision=revision,
             index_state="LAGGING",
+            reconcile_version=next_rv,
             reason="SNAPSHOT_NOT_VERIFIED",
         )
         return ReconcileIndexPlan(
@@ -2552,6 +2594,7 @@ def prepare_document_index_reconcile(
                 "dataset_id": dataset_id,
                 "ragflow_document_id": ragflow_doc_id,
                 "index_state": "LAGGING",
+                "reconcile_version": next_rv,
             },
             source_mode=source_mode,
             snapshot_verified=snapshot_verified,
@@ -2560,21 +2603,27 @@ def prepare_document_index_reconcile(
             expected_parse_state=parse_state,
             expected_parse_attempt=parse_attempt,
             expected_index_state=current_state,
+            reconcile_version=next_rv,
+            expected_reconcile_version=next_rv,
         )
 
     if not confirmed or not derive_allowed:
+        can_bump_rv = upload_state == "UPLOADED" and bool(ragflow_doc_id)
         _clear_indexed_provenance_sql(
             ctx,
             tenant_id=ctx.tenant,
             source_id=clean_source_id,
             revision=revision,
             new_state="LAGGING",
+            bump_reconcile_version=can_bump_rv,
         )
+        next_rv = reconcile_version + 1 if can_bump_rv else reconcile_version
         ctx.audit(
             "RAGFLOW_DOC_RECONCILE",
             clean_source_id,
             revision=revision,
             index_state="LAGGING",
+            reconcile_version=next_rv,
             reason="SOURCE_NOT_AUTHORIZED_FOR_DERIVE",
         )
         return ReconcileIndexPlan(
@@ -2609,6 +2658,7 @@ def prepare_document_index_reconcile(
                 "dataset_id": dataset_id,
                 "ragflow_document_id": ragflow_doc_id,
                 "index_state": "LAGGING",
+                "reconcile_version": next_rv,
             },
             source_mode=source_mode,
             snapshot_verified=snapshot_verified,
@@ -2617,6 +2667,8 @@ def prepare_document_index_reconcile(
             expected_parse_state=parse_state,
             expected_parse_attempt=parse_attempt,
             expected_index_state=current_state,
+            reconcile_version=next_rv,
+            expected_reconcile_version=next_rv,
         )
 
     if upload_state != "UPLOADED" or not ragflow_doc_id:
@@ -2652,6 +2704,7 @@ def prepare_document_index_reconcile(
                 "dataset_id": dataset_id,
                 "ragflow_document_id": None,
                 "index_state": current_state,
+                "reconcile_version": reconcile_version,
             },
             source_mode=source_mode,
             snapshot_verified=snapshot_verified,
@@ -2660,7 +2713,20 @@ def prepare_document_index_reconcile(
             expected_parse_state=parse_state,
             expected_parse_attempt=parse_attempt,
             expected_index_state=current_state,
+            reconcile_version=reconcile_version,
+            expected_reconcile_version=reconcile_version,
         )
+
+    next_reconcile_version = reconcile_version + 1
+    ctx.conn.execute(
+        """
+        UPDATE ragflow_document_sync
+        SET reconcile_version = reconcile_version + 1,
+            updated_at = clock_timestamp()
+        WHERE tenant_id = %s AND source_id = %s AND revision = %s
+        """,
+        (ctx.tenant, clean_source_id, revision),
+    )
 
     return ReconcileIndexPlan(
         action="RECONCILE",
@@ -2692,6 +2758,8 @@ def prepare_document_index_reconcile(
         expected_parse_state=parse_state,
         expected_parse_attempt=parse_attempt,
         expected_index_state=current_state,
+        reconcile_version=next_reconcile_version,
+        expected_reconcile_version=next_reconcile_version,
     )
 
 
@@ -2810,7 +2878,8 @@ def commit_document_index_reconcile_result(
         SELECT d.operation_key, d.upload_state, d.ragflow_document_id, d.index_state,
                d.revoked_at, v.usage, v.confirmed,
                source_allowed(v.id, v.revision, v.purpose, 'DERIVE'),
-               d.snapshot_verified, d.parse_state, d.parse_attempt, d.indexed_at
+               d.snapshot_verified, d.parse_state, d.parse_attempt, d.indexed_at,
+               d.reconcile_version
         FROM ragflow_document_sync d
         JOIN source_version v
           ON (d.tenant_id, d.source_id, d.revision) = (v.tenant_id, v.id, v.revision)
@@ -2834,9 +2903,11 @@ def commit_document_index_reconcile_result(
         cur_parse_state,
         cur_parse_attempt,
         cur_indexed_at,
+        cur_reconcile_version,
     ) = row
     cur_parse_state = str(cur_parse_state)
     cur_parse_attempt = int(cur_parse_attempt)
+    cur_reconcile_version = int(cur_reconcile_version)
     if cur_op_key != plan.operation_key:
         raise PermissionError("ragflow_document_sync operation_key 與原對帳計畫不符")
     if cur_revoked_at is not None or cur_state in ("WITHDRAW_PENDING", "DELETED") or cur_usage != "ACTIVE":
@@ -2849,20 +2920,25 @@ def commit_document_index_reconcile_result(
             "dataset_id": plan.dataset_id,
             "ragflow_document_id": plan.ragflow_document_id,
             "index_state": cur_state,
+            "reconcile_version": cur_reconcile_version,
         }
     if not bool(cur_snapshot_verified):
+        can_bump_rv = cur_upload_state == "UPLOADED" and bool(cur_doc_id)
         _clear_indexed_provenance_sql(
             ctx,
             tenant_id=ctx.tenant,
             source_id=plan.source_id,
             revision=plan.revision,
             new_state="LAGGING",
+            bump_reconcile_version=can_bump_rv,
         )
+        next_rv = cur_reconcile_version + 1 if can_bump_rv else cur_reconcile_version
         ctx.audit(
             "RAGFLOW_DOC_RECONCILE",
             plan.source_id,
             revision=plan.revision,
             index_state="LAGGING",
+            reconcile_version=next_rv,
             reason="SNAPSHOT_NOT_VERIFIED",
         )
         return {
@@ -2874,20 +2950,25 @@ def commit_document_index_reconcile_result(
             "dataset_id": plan.dataset_id,
             "ragflow_document_id": plan.ragflow_document_id,
             "index_state": "LAGGING",
+            "reconcile_version": next_rv,
         }
     if not cur_confirmed or not cur_derive_allowed:
+        can_bump_rv = cur_upload_state == "UPLOADED" and bool(cur_doc_id)
         _clear_indexed_provenance_sql(
             ctx,
             tenant_id=ctx.tenant,
             source_id=plan.source_id,
             revision=plan.revision,
             new_state="LAGGING",
+            bump_reconcile_version=can_bump_rv,
         )
+        next_rv = cur_reconcile_version + 1 if can_bump_rv else cur_reconcile_version
         ctx.audit(
             "RAGFLOW_DOC_RECONCILE",
             plan.source_id,
             revision=plan.revision,
             index_state="LAGGING",
+            reconcile_version=next_rv,
             reason="SOURCE_NOT_AUTHORIZED_FOR_DERIVE",
         )
         return {
@@ -2899,6 +2980,7 @@ def commit_document_index_reconcile_result(
             "dataset_id": plan.dataset_id,
             "ragflow_document_id": plan.ragflow_document_id,
             "index_state": "LAGGING",
+            "reconcile_version": next_rv,
         }
 
     def _stale_reconcile_return() -> dict[str, Any]:
@@ -2921,6 +3003,8 @@ def commit_document_index_reconcile_result(
             parse_state=cur_parse_state,
             parse_attempt=cur_parse_attempt,
             expected_parse_attempt=plan.expected_parse_attempt,
+            reconcile_version=cur_reconcile_version,
+            expected_reconcile_version=plan.expected_reconcile_version,
             reason="STALE_RESULT_IGNORED",
             ignored_outcome_status=outcome.status,
             ignored_outcome_reason=outcome.reason,
@@ -2938,6 +3022,7 @@ def commit_document_index_reconcile_result(
             "index_state": cur_state,
             "parse_state": cur_parse_state,
             "parse_attempt": cur_parse_attempt,
+            "reconcile_version": cur_reconcile_version,
             "indexed_at": (
                 _format_ts(cur_indexed_at)
                 if cur_state == "INDEXED" and cur_indexed_at is not None
@@ -2949,6 +3034,8 @@ def commit_document_index_reconcile_result(
         cur_upload_state != "UPLOADED"
         or cur_doc_id != plan.ragflow_document_id
         or cur_parse_attempt != plan.expected_parse_attempt
+        or plan.expected_reconcile_version < 1
+        or cur_reconcile_version != plan.expected_reconcile_version
     ):
         return _stale_reconcile_return()
     if cur_state == "INDEXED" and plan.expected_index_state != "INDEXED":
@@ -2964,6 +3051,7 @@ def commit_document_index_reconcile_result(
         return _stale_reconcile_return()
 
     final_parse_state = cur_parse_state
+    final_reconcile_version = cur_reconcile_version + 1
     if outcome.new_index_state == "INDEXED" and outcome.verified:
         v = outcome.verified
         final_parse_state = "DONE"
@@ -2973,6 +3061,7 @@ def commit_document_index_reconcile_result(
             SET index_state = 'INDEXED',
                 metadata_synced = true,
                 parse_state = 'DONE',
+                reconcile_version = reconcile_version + 1,
                 indexed_dataset_id = %s,
                 indexed_document_id = %s,
                 indexed_document_name = %s,
@@ -3005,6 +3094,7 @@ def commit_document_index_reconcile_result(
             source_id=plan.source_id,
             revision=plan.revision,
             new_state=outcome.new_index_state,
+            bump_reconcile_version=True,
         )
         derived_parse_state: str | None = None
         if outcome.remote_run in ("FAIL", "4", "CANCEL", "2"):
@@ -3032,6 +3122,7 @@ def commit_document_index_reconcile_result(
         "index_state": outcome.new_index_state,
         "parse_state": final_parse_state,
         "parse_attempt": cur_parse_attempt,
+        "reconcile_version": final_reconcile_version,
     }
     if outcome.reason != "OK":
         audit_detail["reason"] = outcome.reason
@@ -3050,6 +3141,7 @@ def commit_document_index_reconcile_result(
         "index_state": outcome.new_index_state,
         "parse_state": final_parse_state,
         "parse_attempt": cur_parse_attempt,
+        "reconcile_version": final_reconcile_version,
         "indexed_at": _format_ts(plan.indexed_at) if outcome.new_index_state == "INDEXED" else None,
     }
     if outcome.drift_fields and not outcome.provenance_mismatch:

@@ -1222,6 +1222,58 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
                 """,
                 (a["store"], source_id, rev, inst, ds, f"op-chk-7-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL),
             )
+        # reconcile_version>=1 但尚未 UPLOADED 被 CHECK 阻擋
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_document_sync (
+                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    operation_key, upload_state, reconcile_version, ragflow_document_id,
+                    store_id, channel, service_id, language, purpose, source_context_purpose,
+                    visibility, source_uri, source_hash, document_name, approval_id, approved_at,
+                    effective_from, effective_until, index_state
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, 'DISPATCHING', 1, NULL,
+                    %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
+                    'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
+                    %s, %s, 'LAGGING'
+                )
+                """,
+                (a["store"], source_id, rev, inst, ds, f"op-chk-8-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL),
+            )
+        # index_state='INDEXED' 但 reconcile_version=0 被 CHECK 阻擋
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_document_sync (
+                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    operation_key, upload_state, metadata_synced, parse_state, parse_attempt,
+                    reconcile_version, ragflow_document_id,
+                    store_id, channel, service_id, language, purpose, source_context_purpose,
+                    visibility, source_mode, snapshot_verified, snapshot_size,
+                    source_uri, source_hash, document_name, approval_id, approved_at,
+                    effective_from, effective_until, index_state,
+                    indexed_dataset_id, indexed_document_id, indexed_document_name,
+                    indexed_source_uri, indexed_source_hash, indexed_source_revision,
+                    indexed_revision, indexed_at
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, 'UPLOADED', true, 'DONE', 1,
+                    0, 'doc-chk',
+                    %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
+                    'traveler_visible', 'local', true, %s,
+                    'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
+                    %s, %s, 'INDEXED',
+                    %s, 'doc-chk', 'chk.txt',
+                    'gs://travel-ci/chk.txt', %s, 'rev-1',
+                    1, %s
+                )
+                """,
+                (
+                    a["store"], source_id, rev, inst, ds, f"op-chk-9-{uuid4().hex}",
+                    a["store"], len(content), payload.source_hash, aid, ts_approved,
+                    EFF_FROM, EFF_UNTIL, ds, payload.source_hash, NOW,
+                ),
+            )
 
 
 def test_unknown_durability_second_connection_visibility_crash_recovery_and_strict_reconcile(
@@ -2203,3 +2255,183 @@ def test_parse_attempt_version_guards_interleaved_sync_and_index_reconcile(
         ok3 = ragflow_sync.sync_source_document(session, scope_a, ingestion_connector=t3_ing, **kw3)
         assert (ok3["status"], ok3["parse_state"], ok3["parse_attempt"], ok3["index_state"], ok3["operation_key"]) == ("SUCCEEDED", "SCHEDULED", 2, "PENDING", op3)
         assert [req.method for req in t3_tr.requests] == ["POST", "PATCH", "POST", "GET", "POST"]
+
+
+def test_reconcile_version_guards_same_attempt_interleaved_reconcile_and_recovers(
+    stores, conn, app_database_url
+):
+    """PG16 雙連線驗證 d1976db P1：reconcile_version 阻擋同 parse_attempt 舊 DONE 覆蓋停用並允許復原。"""
+    session, a, _, _ = stores
+    inst = f"inst-rv-{uuid4().hex[:8]}"
+    ds = f"ds-rv-{uuid4().hex[:8]}"
+    cred = f"projects/ci/secrets/{ds}/versions/1"
+    content = b"reconcile version guard check-in policy"
+    payload = DocumentPayload(
+        document_name="reconcile_version.txt",
+        source_uri="gs://travel-ci/rv/reconcile_version.txt",
+        source_hash=sha256(content).hexdigest(),
+        mode="local",
+        content_bytes=content,
+    )
+    cfg = _bound_cfg(inst, cred, base_url="http://ragflow.internal:9380")
+
+    scope_a = session.switch(a["store"])
+    with session.command(scope_a) as ctx:
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=inst,
+            dataset_id=ds,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=cred,
+            base_url="http://ragflow.internal:9380",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        src1, rev1 = _seed_source(ctx, a, purpose="guest_terms")
+        aid1, ts1 = _seed_sync_approval(
+            ctx, tenant_id=a["store"], source_id=src1, revision=rev1,
+            instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
+        )
+        src2, rev2 = _seed_source(ctx, a, purpose="guest_terms")
+        aid2, ts2 = _seed_sync_approval(
+            ctx, tenant_id=a["store"], source_id=src2, revision=rev2,
+            instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
+        )
+
+    def _kw(src: str, rev: int, aid: str, ts) -> dict:
+        return dict(
+            source_id=src, revision=rev, instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible",
+            document_payload=payload, approval_id=aid, approved_at=ts,
+            effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+        )
+
+    with psycopg.connect(app_database_url) as conn2:
+        session2 = StoreSession(conn2, organization_id=session.org, actor_id=session.actor)
+        scope2 = session2.switch(a["store"])
+
+        for label, src, rev, aid, ts, init_status, expected_init in (
+            ("init-indexed", src1, rev1, aid1, ts1, "1", "INDEXED"),
+            ("init-lagging", src2, rev2, aid2, ts2, "0", "LAGGING"),
+        ):
+            doc_id = f"doc-rv-{label}-{uuid4().hex[:8]}"
+            op_key = ragflow_sync.build_sync_operation_key(
+                tenant_id=a["store"], source_id=src, revision=rev, instance_id=inst, dataset_id=ds
+            )
+            remote_name = ragflow_sync.build_remote_document_name(payload.document_name, op_key)
+            sync_tr = _FakeSyncTransport([_sync_ok([{"id": doc_id}]), _sync_ok({"id": doc_id}), _sync_ok({})])
+            ragflow_sync.sync_source_document(
+                session, scope_a,
+                ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=sync_tr),
+                **_kw(src, rev, aid, ts),
+            )
+            init_res = ragflow_sync.reconcile_document_index(
+                session, scope_a, source_id=src, revision=rev,
+                ingestion_connector=RagflowIngestionConnector(
+                    _boundary(a["store"], inst, ds, cred),
+                    transport=_FakeSyncTransport([
+                        _sync_ok({"docs": [_remote_doc(a["store"], doc_id, ds, src, rev, payload, instance_id=inst, status=init_status)]})
+                    ]),
+                ),
+            )
+            assert init_res["index_state"] == expected_init
+            assert init_res["parse_attempt"] == 1
+
+            b_holder: dict[str, dict] = {}
+
+            class _InterleaveDisabledTransport:
+                def send(self, req: SyncHttpRequest) -> SyncHttpResponse:
+                    assert req.method == "GET"
+                    assert conn.info.transaction_status == TransactionStatus.IDLE
+                    b_tr = _FakeSyncTransport([
+                        _sync_ok({"docs": [_remote_doc(a["store"], doc_id, ds, src, rev, payload, instance_id=inst, status="0")]})
+                    ])
+                    b_holder["B"] = ragflow_sync.reconcile_document_index(
+                        session2, scope2, source_id=src, revision=rev,
+                        ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=b_tr),
+                    )
+                    return _sync_ok({"docs": [_remote_doc(a["store"], doc_id, ds, src, rev, payload, instance_id=inst, status="1")]})
+
+            res_a = ragflow_sync.reconcile_document_index(
+                session, scope_a, source_id=src, revision=rev,
+                ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_InterleaveDisabledTransport()),
+            )
+            assert (b_holder["B"]["status"], b_holder["B"]["reason"], b_holder["B"]["index_state"], b_holder["B"]["parse_attempt"]) == ("FAILED", "REMOTE_DOCUMENT_DISABLED", "LAGGING", 1)
+            assert (res_a["status"], res_a["reason"], res_a["index_state"], res_a["parse_attempt"]) == ("UNKNOWN", "STALE_RESULT_IGNORED", "LAGGING", 1)
+
+            with session2.command(scope2) as ctx2:
+                db_row = ctx2.conn.execute(
+                    """
+                    SELECT operation_key, index_state, parse_attempt, reconcile_version,
+                           indexed_dataset_id, indexed_document_id, indexed_document_name,
+                           indexed_source_uri, indexed_source_hash, indexed_source_revision,
+                           indexed_revision, indexed_at
+                    FROM ragflow_document_sync
+                    WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                    """,
+                    (a["store"], src, rev),
+                ).fetchone()
+                assert db_row[0] == op_key
+                assert db_row[1] == "LAGGING"
+                assert db_row[2] == 1
+                assert db_row[3] > init_res["reconcile_version"]
+                assert all(col is None for col in db_row[4:])
+
+                blocked = ragflow_sync.knowledge_search(
+                    ctx2,
+                    channel="LINE",
+                    purpose="POLICY",
+                    visibility="traveler_visible",
+                    query="幾點入住",
+                    config=cfg,
+                    transport=_FakeRetrievalTransport([]),
+                )
+                assert blocked.status == "UNKNOWN"
+                assert blocked.reason_code == "INDEX_LAG"
+                assert len(blocked.verified_citations) == 0
+
+            # 後續新鮮合法對帳可復原至 INDEXED 並重新引用
+            rec_c = ragflow_sync.reconcile_document_index(
+                session, scope_a, source_id=src, revision=rev,
+                ingestion_connector=RagflowIngestionConnector(
+                    _boundary(a["store"], inst, ds, cred),
+                    transport=_FakeSyncTransport([
+                        _sync_ok({"docs": [_remote_doc(a["store"], doc_id, ds, src, rev, payload, instance_id=inst, status="1")]})
+                    ]),
+                ),
+            )
+            assert (rec_c["status"], rec_c["reason"], rec_c["index_state"], rec_c["parse_attempt"]) == ("SUCCEEDED", "OK", "INDEXED", 1)
+            chunk = {
+                "id": f"chunk-{doc_id}",
+                "content": "入住時間為 15:00。",
+                "document_id": doc_id,
+                "document_keyword": remote_name,
+                "dataset_id": ds,
+                "similarity": 0.9,
+            }
+            with session2.command(scope2) as ctx2:
+                found = ragflow_sync.knowledge_search(
+                    ctx2,
+                    channel="LINE",
+                    purpose="POLICY",
+                    visibility="traveler_visible",
+                    query="幾點入住",
+                    config=cfg,
+                    transport=_FakeRetrievalTransport([_ret_ok([chunk])]),
+                )
+                assert found.status == "FOUND"
+                assert len(found.verified_citations) == 1
+
+            # 撤回目前 subTest 文件，避免影響下一組之 INDEX_LAG 驗證
+            ragflow_sync.withdraw_source_document(
+                session, scope_a, source_id=src, revision=rev,
+                purpose="guest_terms", reason="cleanup between subtests",
+                ingestion_connector=RagflowIngestionConnector(
+                    _boundary(a["store"], inst, ds, cred),
+                    transport=_FakeSyncTransport([_sync_ok({}), _sync_ok({})]),
+                ),
+            )
