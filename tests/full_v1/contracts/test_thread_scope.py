@@ -42,6 +42,8 @@ class ScopeTest(unittest.TestCase):
     def test_model_boundary(self):
         Draft202012Validator.check_schema(SCOPE)
         for value in (dict(response="您好"), dict(tool="booking.propose"),
+                      dict(tool="aftercare.reschedule.propose"), dict(tool="aftercare.cancel.propose"),
+                      dict(tool="aftercare.refund.propose"),
                       dict(tool="knowledge.search", query="入住政策")):
             check_agent_output(value)
             for key in ("tenant_id", "identity_grant", "owner_epoch", "confirmed", "resource",
@@ -106,6 +108,64 @@ class ScopeTest(unittest.TestCase):
         for change in (dict(business_key="booking:create:46"), dict(task=ref(46)), dict(proposal_revision=1)):
             with self.assertRaises(ValueError):
                 check_tool_result(dict(result, **change), **args)
+
+    def test_aftercare_receipts_bind_each_proposal_tool(self):
+        actor = dict(actor_kind="AI_AGENT", actor_id=ref(11)["id"])
+        ownership = dict(OLD, owner=actor, owner_revision=1, scope="EXECUTION", case=ref(13), work=ref(14))
+        source = dict(OLD, source=ref(41), account=ref(42), scope=ref(43), external_ref="mock",
+                      observed_at=NOW, source_revision="1", usage="ACTIVE", purpose="BOOK")
+        for operation_name, tool in (
+                ("aftercare.reschedule", "aftercare.reschedule.propose"),
+                ("aftercare.cancel", "aftercare.cancel.propose"),
+                ("aftercare.refund", "aftercare.refund.propose")):
+            with self.subTest(operation=operation_name):
+                check_agent_output(dict(tool=tool))
+                keys = dict(operation=operation_name, task=ref(45),
+                            business_key=f"{operation_name}:45", request_hash="a" * 64)
+                operation = dict(OLD, **keys, actor=actor, ownership=ownership, resource=ref(9),
+                                 target_revision=2, demand_revision=1, policy_version="1", source=source)
+                proposal = dict(PROPOSAL, output=dict(tool=tool))
+                result = dict(BASE, **keys, binding=BINDING, proposal=ref(16), proposal_revision=2,
+                              receipt=ref(46), evidence_ref=ref(47), status="ACCEPTED")
+                args = dict(accepted=proposal, operation=operation, tenant_id=TENANT, environment="MOCK")
+                for status in ("ACCEPTED", "PENDING", "UNKNOWN"):
+                    check_tool_result(dict(result, status=status), **args)
+                for wrong_tool in ("booking.propose", "aftercare.reschedule.propose",
+                                   "aftercare.cancel.propose", "aftercare.refund.propose"):
+                    if wrong_tool != tool:
+                        with self.assertRaisesRegex(ValueError, "operation receipt"):
+                            check_tool_result(result, **dict(args, accepted=dict(
+                                proposal, output=dict(tool=wrong_tool))))
+                for changed_result, changed_operation in (
+                        (dict(result, tenant_id=ref(2)["id"]), operation),
+                        (dict(result, binding=dict(BINDING, resource=ref(48))), operation),
+                        (dict(result, proposal_revision=1), operation),
+                        (dict(result, task=ref(48)), operation),
+                        (dict(result, business_key=keys["business_key"] + ":other"), operation),
+                        (dict(result, request_hash="b" * 64), operation),
+                        (dict(result, binding=dict(BINDING, case=ref(48))), operation),
+                        (dict(result, binding=dict(BINDING, work=ref(48))), operation),
+                        (dict(result, binding=dict(BINDING, demand_revision=2)), operation),
+                        (result, dict(operation, ownership=dict(ownership, case=ref(48)))),
+                        (result, dict(operation, ownership=dict(ownership, work=ref(48)))),
+                        (result, dict(operation, demand_revision=2))):
+                    with self.assertRaises(ValueError):
+                        check_tool_result(changed_result, **dict(args, operation=changed_operation))
+
+    def test_booking_proposal_cannot_claim_aftercare_refund_receipt(self):
+        actor = dict(actor_kind="AI_AGENT", actor_id=ref(11)["id"])
+        ownership = dict(OLD, owner=actor, owner_revision=1, scope="EXECUTION", case=ref(13), work=ref(14))
+        source = dict(OLD, source=ref(41), account=ref(42), scope=ref(43), external_ref="mock",
+                      observed_at=NOW, source_revision="1", usage="ACTIVE", purpose="BOOK")
+        keys = dict(operation="aftercare.refund", task=ref(45), business_key="aftercare.refund:45",
+                    request_hash="a" * 64)
+        operation = dict(OLD, **keys, actor=actor, ownership=ownership, resource=ref(9),
+                         target_revision=2, demand_revision=1, policy_version="1", source=source)
+        result = dict(BASE, **keys, binding=BINDING, proposal=ref(16), proposal_revision=2,
+                      receipt=ref(46), evidence_ref=ref(47), status="UNKNOWN")
+        with self.assertRaisesRegex(ValueError, "operation receipt"):
+            check_tool_result(result, accepted=PROPOSAL, operation=operation,
+                              tenant_id=TENANT, environment="MOCK")
 
     def test_search(self):
         source = dict(BASE, store=ref(18), channel="LINE", purpose="POLICY", visibility="traveler_visible",
