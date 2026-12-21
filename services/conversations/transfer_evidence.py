@@ -73,12 +73,13 @@ def read_transfer_connection_evidence(
         return _unverified(tenant_id, session_id)
 
     session = conn.execute(
-        """SELECT case_id::text, status FROM voice_session WHERE tenant_id = %s AND id = %s""",
+        """SELECT case_id::text, status, case_owner_revision
+           FROM voice_session WHERE tenant_id = %s AND id = %s""",
         (tenant_id, session_id),
     ).fetchone()
     if session is None or session[1] != "CLOSED":
         return _unverified(tenant_id, session_id)
-    case_id, _session_status = session
+    case_id, _session_status, session_case_owner_revision = session
 
     case = conn.execute(
         """SELECT owner_revision FROM case_record WHERE tenant_id = %s AND id = %s""",
@@ -114,11 +115,19 @@ def read_transfer_connection_evidence(
 
     owner_revision = payload.get("owner_revision")
     case_owner_revision = payload.get("case_owner_revision")
+    ownership = payload.get("ownership")
     if (
         type(owner_revision) is not int
         or type(case_owner_revision) is not int
-        or case_owner_revision > owner_revision
+        # 不能只憑大小關係採信：event 宣稱的 case_owner_revision 必須與該
+        # session 建立時實際持久化的快照逐筆相等，單純 <= 的大小判斷無法擋下
+        # 數值上「合理」但與持久化版本對不上的偽造或損壞事件。
+        or case_owner_revision != session_case_owner_revision
         or owner_revision > case_owner_revision_now
+        # ownership 標記不可單憑自身宣告採信：TRANSFERRED 必須對應沒有權屬
+        # 變動（兩個 revision 相等），SKIPPED_OWNER_CHANGED 必須對應確實已經
+        # 變動（owner_revision 嚴格大於快照），接通不得推定接管。
+        or (ownership == "TRANSFERRED") != (owner_revision == case_owner_revision)
     ):
         # Case 權屬只會單調遞增；事件當下的 revision 鏈與目前重讀的 Case 對不
         # 上即視為歸屬衝突，不代表接管成功，也不能被信任為接通歷史。

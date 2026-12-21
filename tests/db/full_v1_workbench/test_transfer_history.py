@@ -15,7 +15,7 @@ from uuid import uuid4
 
 import pytest
 
-from db.repository import case_repository, db, voice_repository
+from db.repository import case_repository, db, outbox_inbox_repository, voice_repository
 from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
 from services.conversations.transfer_evidence import read_transfer_connection_evidence
 from services.voice.service import VoiceService
@@ -245,3 +245,87 @@ def test_tenant_transaction_and_tenant_id_are_required(conn, tenant_a, tenant_b,
     with db.tenant_transaction(conn, tenant_a):
         with pytest.raises(ValueError, match="tenant mismatch"):
             read_transfer_connection_evidence(conn, tenant_id=tenant_b, transfer_id=ctx["transfer_id"])
+
+
+def test_forged_case_owner_revision_mismatch_never_verifies(conn, tenant_a, case_factory):
+    """重現反例：event 的 case_owner_revision 與 voice_session 實際持久化的快照不同，
+    卻仍落在舊版單純大小判斷（case_owner_revision <= owner_revision <= 目前 Case
+    owner_revision）允許的範圍內。正式入口須逐筆比對持久化版本，不能只憑大小關係
+    採信；比對不上一律回傳未驗證，不代表接管成功。
+    """
+    ctx = _start_ringing_transfer(conn, tenant_a, case_factory)
+    with db.tenant_transaction(conn, tenant_a):
+        # 轉接響鈴期間案件被人工搶先接手兩次，讓目前 owner_revision 推進到 2，
+        # 但 voice_session.case_owner_revision 快照仍固定在建立 session 當下的 0。
+        case_repository.take_over_ownership(conn, tenant_id=tenant_a, case_id=ctx["case_id"], new_owner=HUMAN_DESK)
+        case_repository.take_over_ownership(
+            conn, tenant_id=tenant_a, case_id=ctx["case_id"],
+            new_owner={"actor_kind": "HUMAN_MERCHANT", "actor_id": "desk-agent-2"},
+        )
+        ctx["voice"].apply_transfer_result(
+            conn, tenant_id=tenant_a, transfer_id=ctx["transfer_id"], status="CONNECTED",
+            provider_result_ref="answered",
+        )
+
+    # 偽造前：正式寫入的事件（case_owner_revision=0, owner_revision=2）與持久化
+    # 快照一致，可信。
+    assert _read(conn, tenant_a, ctx["transfer_id"]).verified is True
+
+    with db.tenant_transaction(conn, tenant_a):
+        # 竄改／損壞事件：宣稱 case_owner_revision=1。對舊版判斷而言
+        # 1 <= 2 <= 2 仍然成立，但 voice_session 實際持久化的快照是 0，對不上。
+        conn.execute(
+            """UPDATE outbox_event SET payload = payload || '{"case_owner_revision": 1}'::jsonb
+               WHERE tenant_id = %s AND aggregate_type = 'VoiceTransfer' AND aggregate_id = %s
+                 AND event_type = 'VoiceTransferConnected'""",
+            (tenant_a, ctx["transfer_id"]),
+        )
+
+    forged = _read(conn, tenant_a, ctx["transfer_id"])
+    assert forged.verified is False
+    assert forged.evidence_ref is None
+    assert forged.provider_result_ref is None
+
+
+def test_duplicate_connected_event_never_verifies(conn, tenant_a, case_factory):
+    """同一筆轉接出現超過一筆 VoiceTransferConnected 事件（缺漏／重複的另一面）
+    無法核對為單一可信結果，一律不採信任一筆。"""
+    ctx = _start_ringing_transfer(conn, tenant_a, case_factory)
+    with db.tenant_transaction(conn, tenant_a):
+        ctx["voice"].apply_transfer_result(
+            conn, tenant_id=tenant_a, transfer_id=ctx["transfer_id"], status="CONNECTED",
+            provider_result_ref="answered",
+        )
+        (payload,) = conn.execute(
+            """SELECT payload FROM outbox_event WHERE tenant_id = %s AND aggregate_type = 'VoiceTransfer'
+               AND aggregate_id = %s AND event_type = 'VoiceTransferConnected'""",
+            (tenant_a, ctx["transfer_id"]),
+        ).fetchone()
+        outbox_inbox_repository.append_outbox_event(
+            conn, tenant_id=tenant_a, event_id=_uuid(), aggregate_type="VoiceTransfer",
+            aggregate_id=ctx["transfer_id"], sequence=2, event_type="VoiceTransferConnected",
+            schema_version="1", correlation_id=ctx["session_id"],
+            occurred_at=datetime.now(timezone.utc).isoformat(), payload=payload,
+        )
+    duplicated = _read(conn, tenant_a, ctx["transfer_id"])
+    assert duplicated.verified is False
+    assert duplicated.evidence_ref is None
+
+
+def test_connected_without_recorded_event_never_verifies(conn, tenant_a, case_factory):
+    """voice_transfer 已是終態 CONNECTED 且 session 已 CLOSED，但
+    VoiceTransferConnected 事件缺漏（遺失／從未送達 outbox）時，不可冒充歷史。"""
+    ctx = _start_ringing_transfer(conn, tenant_a, case_factory)
+    with db.tenant_transaction(conn, tenant_a):
+        ctx["voice"].apply_transfer_result(
+            conn, tenant_id=tenant_a, transfer_id=ctx["transfer_id"], status="CONNECTED",
+            provider_result_ref="answered",
+        )
+        conn.execute(
+            """DELETE FROM outbox_event WHERE tenant_id = %s AND aggregate_type = 'VoiceTransfer'
+               AND aggregate_id = %s AND event_type = 'VoiceTransferConnected'""",
+            (tenant_a, ctx["transfer_id"]),
+        )
+    missing = _read(conn, tenant_a, ctx["transfer_id"])
+    assert missing.verified is False
+    assert missing.evidence_ref is None
