@@ -413,6 +413,15 @@ def receive_verified_text_inbound(
 
     # The shared inbox has either committed this source event or proven it is
     # the same durable event.  Only now may the transport response be sent.
-    observe_text_inbound(verified.adapter.tenant_id, receipt.outcome)
+    tenant_id = verified.adapter.tenant_id
+    case_id = mapped.capture.message.case_id
+    view = receipt.continuation
+    continued = None
+    if receipt.outcome == "CREATED" and case_id is not None:
+        if view is None:
+            continued = False
+        elif type(view) is CaseView and view.tenant_id == tenant_id and view.case_id == case_id:
+            continued = True
+    observe_text_inbound(tenant_id, receipt.outcome, continued=continued)
     acknowledge(receipt)
     return VerifiedIngressResult(receipt, mapped, receipt.continuation, True)
