@@ -151,6 +151,8 @@ CREATE TABLE ragflow_document_sync (
     dataset_id text NOT NULL,
     operation_key text NOT NULL CHECK (btrim(operation_key) <> ''),
     upload_state text NOT NULL DEFAULT 'UPLOADED' CHECK (upload_state IN ('DISPATCHING','UPLOADED','UNKNOWN','FAILED')),
+    metadata_synced boolean NOT NULL DEFAULT false,
+    parse_state text NOT NULL DEFAULT 'NOT_REQUESTED' CHECK (parse_state IN ('NOT_REQUESTED','DISPATCHING','SCHEDULED','UNKNOWN','FAILED','DONE')),
     ragflow_document_id text CHECK (ragflow_document_id IS NULL OR btrim(ragflow_document_id) <> ''),
     store_id uuid NOT NULL,
     channel text NOT NULL CHECK (channel IN ('LINE','WEB','EMAIL','VOICE')),
@@ -159,6 +161,9 @@ CREATE TABLE ragflow_document_sync (
     purpose text NOT NULL CHECK (purpose IN ('POLICY','FAQ')),
     source_context_purpose text NOT NULL CHECK (source_context_purpose IN ('guest_terms','internal_note')),
     visibility text NOT NULL CHECK (visibility IN ('traveler_visible','internal','restricted')),
+    source_mode text NOT NULL DEFAULT 'local' CHECK (source_mode IN ('local','web')),
+    snapshot_verified boolean NOT NULL DEFAULT true,
+    snapshot_size integer CHECK (snapshot_size IS NULL OR snapshot_size > 0),
     source_uri text NOT NULL CHECK (btrim(source_uri) <> ''),
     source_hash text NOT NULL CHECK (source_hash ~ '^[0-9a-f]{64}$'),
     document_name text NOT NULL CHECK (btrim(document_name) <> ''),
@@ -181,10 +186,15 @@ CREATE TABLE ragflow_document_sync (
     delete_receipt text,
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     CHECK ((upload_state = 'UPLOADED') = (ragflow_document_id IS NOT NULL)),
+    CHECK (parse_state = 'NOT_REQUESTED' OR (upload_state = 'UPLOADED' AND ragflow_document_id IS NOT NULL)),
+    CHECK (NOT metadata_synced OR (upload_state = 'UPLOADED' AND ragflow_document_id IS NOT NULL)),
     CHECK (
         index_state <> 'INDEXED'
         OR (
             upload_state = 'UPLOADED'
+            AND metadata_synced = true
+            AND parse_state = 'DONE'
+            AND snapshot_verified = true
             AND ragflow_document_id IS NOT NULL
             AND indexed_dataset_id IS NOT NULL
             AND indexed_document_id IS NOT NULL

@@ -52,6 +52,14 @@ def install(admin_database_url):
         elif (
             admin.execute("SELECT to_regproc('public.ragflow_source_index_allowed')").fetchone()[0] is None
             or admin.execute("SELECT to_regproc('public.guard_ragflow_tenant_dataset_isolation')").fetchone()[0] is None
+            or admin.execute(
+                """
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'ragflow_document_sync'
+                  AND column_name = 'parse_state'
+                """
+            ).fetchone() is None
         ):
             admin.execute((folder / "uninstall.sql").read_text())
             admin.execute((folder / "install.sql").read_text())
@@ -210,7 +218,9 @@ def _seed_sync_approval(
         purpose=purpose,
         source_context_purpose=source_context_purpose,
         visibility=visibility,
+        source_mode=payload.mode,
         source_uri=payload.source_uri,
+        actual_source_uri=payload.effective_source_uri,
         source_hash=payload.source_hash,
         document_name=payload.document_name,
         effective_from=effective_from,
@@ -278,6 +288,7 @@ def _remote_doc(
     source_context_purpose: str = "guest_terms",
     visibility: str = "traveler_visible",
     status: str = "1",
+    run: str = "DONE",
     operation_key: str | None = None,
 ) -> dict:
     op_key = operation_key or ragflow_sync.build_sync_operation_key(
@@ -288,11 +299,11 @@ def _remote_doc(
         dataset_id=dataset_id,
     )
     remote_name = ragflow_sync.build_remote_document_name(payload.document_name, op_key)
-    return {
+    doc: dict = {
         "id": doc_id,
         "dataset_id": dataset_id,
         "name": remote_name,
-        "run": "DONE",
+        "run": run,
         "status": status,
         "chunk_count": 2,
         "meta_fields": {
@@ -302,6 +313,7 @@ def _remote_doc(
             "source_id": source_id,
             "revision": revision,
             "source_revision": source_revision,
+            "source_mode": payload.mode,
             "source_uri": payload.source_uri,
             "source_hash": payload.source_hash,
             "channel": channel,
@@ -312,6 +324,9 @@ def _remote_doc(
             "visibility": visibility,
         },
     }
+    if payload.content_size is not None:
+        doc["size"] = payload.content_size
+    return doc
 
 
 def _boundary(
@@ -1119,6 +1134,56 @@ def test_install_sql_indexed_provenance_check_and_approval_fk(stores, admin_data
                 """,
                 (a["store"], source_id, rev, inst, ds, f"op-chk-3-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL),
             )
+        # parse_state='UNKNOWN' 但尚未 UPLOADED 被 CHECK 阻擋
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_document_sync (
+                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    operation_key, upload_state, parse_state, ragflow_document_id,
+                    store_id, channel, service_id, language, purpose, source_context_purpose,
+                    visibility, source_uri, source_hash, document_name, approval_id, approved_at,
+                    effective_from, effective_until, index_state
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, 'DISPATCHING', 'UNKNOWN', NULL,
+                    %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
+                    'traveler_visible', 'gs://travel-ci/chk.txt', %s, 'chk.txt', %s, %s,
+                    %s, %s, 'LAGGING'
+                )
+                """,
+                (a["store"], source_id, rev, inst, ds, f"op-chk-4-{uuid4().hex}", a["store"], payload.source_hash, aid, ts_approved, EFF_FROM, EFF_UNTIL),
+            )
+        # index_state='INDEXED' 但 snapshot_verified=false 或 parse_state<>'DONE' 被 CHECK 阻擋
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_document_sync (
+                    tenant_id, source_id, revision, instance_id, dataset_id,
+                    operation_key, upload_state, metadata_synced, parse_state, ragflow_document_id,
+                    store_id, channel, service_id, language, purpose, source_context_purpose,
+                    visibility, source_mode, snapshot_verified, snapshot_size,
+                    source_uri, source_hash, document_name, approval_id, approved_at,
+                    effective_from, effective_until, index_state,
+                    indexed_dataset_id, indexed_document_id, indexed_document_name,
+                    indexed_source_uri, indexed_source_hash, indexed_source_revision,
+                    indexed_revision, indexed_at
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, 'UPLOADED', true, 'DONE', 'doc-chk',
+                    %s, 'LINE', 'room-deluxe', 'zh-TW', 'POLICY', 'guest_terms',
+                    'traveler_visible', 'web', false, %s,
+                    'https://example.com/guide.html', %s, 'guide.html', %s, %s,
+                    %s, %s, 'INDEXED',
+                    %s, 'doc-chk', 'guide.html',
+                    'https://example.com/guide.html', %s, 'rev-1',
+                    1, %s
+                )
+                """,
+                (
+                    a["store"], source_id, rev, inst, ds, f"op-chk-5-{uuid4().hex}",
+                    a["store"], len(content), payload.source_hash, aid, ts_approved,
+                    EFF_FROM, EFF_UNTIL, ds, payload.source_hash, NOW,
+                ),
+            )
 
 
 def test_unknown_durability_second_connection_visibility_crash_recovery_and_strict_reconcile(
@@ -1714,3 +1779,170 @@ def test_missing_code_unknown_and_dual_connection_reconcile_interleaving(
             assert final_row is not None
             assert final_row[:3] == ("UPLOADED", doc_id_1, "INDEXED")
             assert all(val is not None for val in final_row[3:])
+
+
+def test_parse_unknown_reconcile_deferred_parse_and_web_snapshot_isolation(
+    stores, conn, app_database_url
+):
+    """PG16 雙連線驗證 da8240f 三項退修：解析 UNKNOWN 先對帳、延後解析一次、核准網頁快照正反例。"""
+    session, a, _, _ = stores
+    inst = f"inst-da8-{uuid4().hex[:8]}"
+    ds = f"ds-da8-{uuid4().hex[:8]}"
+    cred = f"projects/ci/secrets/{ds}/versions/1"
+    local_bytes = b"parse dispatch durability policy"
+    local_payload = DocumentPayload(
+        document_name="parse.txt",
+        source_uri="gs://travel-ci/da8/parse.txt",
+        source_hash=sha256(local_bytes).hexdigest(),
+        mode="local",
+        content_bytes=local_bytes,
+    )
+    web_bytes = b"<html><body>Hotel check-in 15:00</body></html>"
+    web_url = "https://example.com/guide.html"
+    web_payload = DocumentPayload(
+        document_name="guide.html",
+        source_uri=web_url,
+        source_hash=sha256(web_bytes).hexdigest(),
+        mode="web",
+        content_bytes=web_bytes,
+        content_type="text/html",
+        web_url=web_url,
+    )
+
+    scope_a = session.switch(a["store"])
+    with session.command(scope_a) as ctx:
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=inst,
+            dataset_id=ds,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=cred,
+            base_url="http://ragflow.internal:9380",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        src1, rev1 = _seed_source(ctx, a, purpose="guest_terms")
+        aid1, ts1 = _seed_sync_approval(
+            ctx, a, source_id=src1, revision=rev1, instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=local_payload,
+        )
+        src2, rev2 = _seed_source(ctx, a, purpose="guest_terms")
+        aid2, ts2 = _seed_sync_approval(
+            ctx, a, source_id=src2, revision=rev2, instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=local_payload,
+        )
+        src3, rev3 = _seed_source(ctx, a, purpose="guest_terms")
+        aid3, ts3 = _seed_sync_approval(
+            ctx, a, source_id=src3, revision=rev3, instance_id=inst, dataset_id=ds,
+            channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", payload=web_payload,
+        )
+
+    # 1. 雙連線見證 POST /chunks 前 parse_state='DISPATCHING' 已提交，504 後轉 UNKNOWN 並先 GET 對帳
+    doc1 = f"doc-p1-{uuid4().hex[:8]}"
+    seen_before_chunks: list[tuple] = []
+
+    class _ObserveParseDispatchTransport:
+        def send(self, req: SyncHttpRequest) -> SyncHttpResponse:
+            path = req.url.split("?")[0]
+            if req.method == "POST" and path.endswith("/documents"):
+                return _sync_ok([{"id": doc1}])
+            if req.method == "PATCH":
+                return _sync_ok({"id": doc1})
+            if req.method == "POST" and path.endswith("/chunks"):
+                assert conn.info.transaction_status == TransactionStatus.IDLE
+                with psycopg.connect(app_database_url) as conn2:
+                    s2 = StoreSession(conn2, organization_id=session.org, actor_id=session.actor)
+                    with s2.command(s2.switch(a["store"])) as ctx2:
+                        seen_before_chunks.append(
+                            ctx2.conn.execute(
+                                """
+                                SELECT upload_state, metadata_synced, parse_state, index_state
+                                FROM ragflow_document_sync
+                                WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                                """,
+                                (a["store"], src1, rev1),
+                            ).fetchone()
+                        )
+                return SyncHttpResponse(504, b"")
+            raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    kw1 = dict(
+        source_id=src1, revision=rev1, instance_id=inst, dataset_id=ds,
+        channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+        source_context_purpose="guest_terms", visibility="traveler_visible",
+        document_payload=local_payload, approval_id=aid1, approved_at=ts1,
+        effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+    )
+    r1 = ragflow_sync.sync_source_document(
+        session, scope_a,
+        ingestion_connector=RagflowIngestionConnector(
+            _boundary(a["store"], inst, ds, cred), transport=_ObserveParseDispatchTransport()
+        ),
+        **kw1,
+    )
+    assert seen_before_chunks == [("UPLOADED", True, "DISPATCHING", "LAGGING")]
+    assert (r1["status"], r1["parse_state"], r1["index_state"]) == ("UNKNOWN", "UNKNOWN", "LAGGING")
+
+    rec1_tr = _FakeSyncTransport([
+        _sync_ok({"docs": [_remote_doc(a["store"], doc1, ds, src1, rev1, local_payload, instance_id=inst, run="RUNNING")]})
+    ])
+    r1_rec = ragflow_sync.sync_source_document(
+        session, scope_a,
+        ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=rec1_tr),
+        **kw1,
+    )
+    assert (r1_rec["status"], r1_rec["reason"], r1_rec["parse_state"], r1_rec["index_state"]) == (
+        "SUCCEEDED", "PARSE_ALREADY_RUNNING", "SCHEDULED", "PENDING"
+    )
+    assert [req.method for req in rec1_tr.requests] == ["GET"]
+
+    # 2. 延後解析：trigger_parse=False -> NOT_REQUESTED / LAGGING，再 True 僅送一次 POST /chunks
+    doc2 = f"doc-p2-{uuid4().hex[:8]}"
+    defer_tr = _FakeSyncTransport([_sync_ok([{"id": doc2}]), _sync_ok({}), _sync_ok({})])
+    defer_ing = RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=defer_tr)
+    kw2 = dict(kw1, source_id=src2, revision=rev2, approval_id=aid2, approved_at=ts2)
+    d1 = ragflow_sync.sync_source_document(session, scope_a, trigger_parse=False, ingestion_connector=defer_ing, **kw2)
+    assert (d1["parse_state"], d1["index_state"]) == ("NOT_REQUESTED", "LAGGING")
+    d2 = ragflow_sync.sync_source_document(session, scope_a, trigger_parse=True, ingestion_connector=defer_ing, **kw2)
+    assert (d2["parse_state"], d2["index_state"]) == ("SCHEDULED", "PENDING")
+    d3 = ragflow_sync.sync_source_document(session, scope_a, trigger_parse=True, ingestion_connector=defer_ing, **kw2)
+    assert d3["reason"] == "ALREADY_SYNCED"
+    assert [req.method for req in defer_tr.requests] == ["POST", "PATCH", "POST"]
+
+    # 3. 核准網頁快照正例：multipart 快照上傳 → 遠端 size 驗證通過 INDEXED → 遠端 size 竄改阻擋
+    doc3 = f"doc-web-{uuid4().hex[:8]}"
+    web_tr = _FakeSyncTransport([_sync_ok([{"id": doc3}]), _sync_ok({}), _sync_ok({})])
+    kw3 = dict(kw1, source_id=src3, revision=rev3, document_payload=web_payload, approval_id=aid3, approved_at=ts3)
+    w_sync = ragflow_sync.sync_source_document(
+        session, scope_a,
+        ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=web_tr),
+        **kw3,
+    )
+    assert w_sync["status"] == "SUCCEEDED"
+    assert "type=web" not in web_tr.requests[0].url
+    assert web_bytes in (web_tr.requests[0].body or b"")
+
+    bad_web_doc = _remote_doc(a["store"], doc3, ds, src3, rev3, web_payload, instance_id=inst)
+    bad_web_doc["size"] = len(web_bytes) + 5
+    w_bad = ragflow_sync.reconcile_document_index(
+        session, scope_a, source_id=src3, revision=rev3,
+        ingestion_connector=RagflowIngestionConnector(
+            _boundary(a["store"], inst, ds, cred),
+            transport=_FakeSyncTransport([_sync_ok({"docs": [bad_web_doc]})]),
+        ),
+    )
+    assert (w_bad["status"], w_bad["reason"], w_bad["index_state"]) == (
+        "FAILED", "REMOTE_SNAPSHOT_SIZE_MISMATCH", "LAGGING"
+    )
+
+    ok_web_doc = _remote_doc(a["store"], doc3, ds, src3, rev3, web_payload, instance_id=inst)
+    w_ok = ragflow_sync.reconcile_document_index(
+        session, scope_a, source_id=src3, revision=rev3,
+        ingestion_connector=RagflowIngestionConnector(
+            _boundary(a["store"], inst, ds, cred),
+            transport=_FakeSyncTransport([_sync_ok({"docs": [ok_web_doc]})]),
+        ),
+    )
+    assert w_ok["index_state"] == "INDEXED"

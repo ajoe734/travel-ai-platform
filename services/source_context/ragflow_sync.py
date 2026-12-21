@@ -34,7 +34,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 from typing import Any
@@ -63,9 +63,11 @@ from connectors.ragflow import (
     ServerRetrievalScope,
     SyncHttpTransport,
     TrustedSourceMapping,
+    UnsafeSourceUrlError,
     UrllibRagflowTransport,
     build_remote_document_name,
     default_read_capability,
+    validate_external_web_url,
 )
 from services.authorization.canonical_json import payload_hash as canonical_payload_hash
 from services.source_context.model import STATIC
@@ -79,6 +81,15 @@ _SYNC_INDEX_STATE_RANK: dict[str, int] = {
     "PENDING": 2,
     "INDEXED": 3,
 }
+_PARSE_STATE_RANK: dict[str, int] = {
+    "NOT_REQUESTED": 0,
+    "FAILED": 1,
+    "DISPATCHING": 2,
+    "UNKNOWN": 3,
+    "SCHEDULED": 4,
+    "DONE": 5,
+}
+_SUPPORTED_SOURCE_MODES = frozenset({"local", "web"})
 
 _REQUIRED_REMOTE_META_FIELDS = (
     "operation_key",
@@ -87,6 +98,7 @@ _REQUIRED_REMOTE_META_FIELDS = (
     "source_id",
     "revision",
     "source_revision",
+    "source_mode",
     "source_uri",
     "source_hash",
     "channel",
@@ -110,7 +122,7 @@ class RegisteredDatasetBoundary:
 
 @dataclass(frozen=True)
 class SyncDispatchPlan:
-    action: str  # "UPLOAD" | "RECONCILE_UPLOAD" | "FINALIZE_UPLOADED" | "ALREADY_SYNCED"
+    action: str  # "UPLOAD" | "RECONCILE_UPLOAD" | "FINALIZE_UPLOADED" | "TRIGGER_PARSE" | "RECONCILE_PARSE" | "ALREADY_SYNCED"
     tenant_id: str
     store_id: str
     source_id: str
@@ -136,6 +148,12 @@ class SyncDispatchPlan:
     bound_doc_ids: frozenset[str]
     registered_boundary: RegisteredDatasetBoundary
     expected_upload_state: str = "DISPATCHING"
+    source_mode: str = "local"
+    snapshot_verified: bool = True
+    snapshot_size: int | None = None
+    metadata_synced: bool = False
+    parse_state: str = "NOT_REQUESTED"
+    expected_parse_state: str = "NOT_REQUESTED"
 
 
 @dataclass(frozen=True)
@@ -146,6 +164,8 @@ class SyncIoOutcome:
     upload_state: str  # "UPLOADED" | "UNKNOWN" | "FAILED"
     index_state: str  # "PENDING" | "INDEXED" | "LAGGING" | "FAILED"
     ragflow_document_id: str | None
+    metadata_synced: bool = False
+    parse_state: str = "NOT_REQUESTED"
 
 
 @dataclass(frozen=True)
@@ -204,6 +224,9 @@ class ReconcileIndexPlan:
     indexed_at: datetime
     registered_boundary: RegisteredDatasetBoundary | None
     early_result: dict[str, Any] | None = None
+    source_mode: str = "local"
+    snapshot_verified: bool = True
+    snapshot_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -215,6 +238,7 @@ class ReconcileIndexIoOutcome:
     drift_fields: tuple[str, ...]
     verified: dict[str, Any]
     provenance_mismatch: bool = False
+    remote_run: str = ""
 
 
 def _require_non_empty(value: Any, field: str) -> str:
@@ -309,6 +333,8 @@ def build_sync_approval_payload(
     document_name: str,
     effective_from: datetime | str,
     effective_until: datetime | str,
+    source_mode: str = "local",
+    actual_source_uri: str | None = None,
 ) -> dict[str, Any]:
     """建立與 ``approval_record`` / ``decision_request`` 雜湊綁定的完整執行內容。"""
     clean_tenant = _require_uuid(tenant_id, "tenant_id")
@@ -316,6 +342,24 @@ def build_sync_approval_payload(
     clean_source = _require_uuid(source_id, "source_id")
     if type(revision) is not int or revision < 1:
         raise ValueError("revision 必須為正整數")
+    clean_mode = _require_non_empty(source_mode, "source_mode")
+    if clean_mode not in _SUPPORTED_SOURCE_MODES:
+        raise ValueError(f"不支援的 source_mode: {clean_mode}")
+    clean_source_uri = _require_non_empty(source_uri, "source_uri")
+    if clean_mode == "web":
+        clean_actual_uri = validate_external_web_url(
+            actual_source_uri if actual_source_uri is not None else clean_source_uri
+        )
+        if clean_source_uri != clean_actual_uri:
+            raise ValueError("web 模式之 source_uri 必須與 actual_source_uri 完全一致")
+    else:
+        clean_actual_uri = (
+            clean_source_uri
+            if actual_source_uri is None
+            else _require_non_empty(actual_source_uri, "actual_source_uri")
+        )
+        if clean_actual_uri != clean_source_uri:
+            raise ValueError("local 模式之 actual_source_uri 必須與 source_uri 完全一致")
     return {
         "operation": RAGFLOW_SYNC_OPERATION,
         "policy_version": RAGFLOW_SYNC_POLICY_VERSION,
@@ -331,7 +375,9 @@ def build_sync_approval_payload(
         "purpose": _require_non_empty(purpose, "purpose"),
         "source_context_purpose": _require_non_empty(source_context_purpose, "source_context_purpose"),
         "visibility": _require_non_empty(visibility, "visibility"),
-        "source_uri": _require_non_empty(source_uri, "source_uri"),
+        "source_mode": clean_mode,
+        "source_uri": clean_source_uri,
+        "actual_source_uri": clean_actual_uri,
         "source_hash": _require_non_empty(source_hash, "source_hash"),
         "document_name": _require_non_empty(document_name, "document_name"),
         "effective_from": _format_ts(effective_from),
@@ -720,9 +766,20 @@ def _verify_remote_indexed_evidence(
     purpose: str,
     source_context_purpose: str,
     visibility: str,
+    source_mode: str = "local",
+    snapshot_verified: bool = True,
+    snapshot_size: int | None = None,
 ) -> tuple[str | None, list[str], dict[str, Any]]:
-    """驗證遠端文件啟用狀態、綁定操作之遠端檔名與完整 ``meta_fields``；回傳 ``(reason, drift_fields, verified)``。"""
+    """驗證遠端文件啟用狀態、快照雜湊／長度、綁定操作之遠端檔名與完整 ``meta_fields``；回傳 ``(reason, drift_fields, verified)``。"""
     drift_fields: list[str] = []
+    if not snapshot_verified:
+        return "SNAPSHOT_NOT_VERIFIED", ["snapshot_verified"], {}
+    if source_mode == "web":
+        try:
+            validate_external_web_url(source_uri)
+        except UnsafeSourceUrlError:
+            return "SNAPSHOT_NOT_VERIFIED", ["source_uri"], {}
+
     if not _is_remote_enabled(status_data.get("enabled")):
         drift_fields.append("enabled")
         return "REMOTE_DOCUMENT_DISABLED", drift_fields, {}
@@ -734,6 +791,28 @@ def _verify_remote_indexed_evidence(
     if remote_name != remote_document_name:
         drift_fields.append("document_name")
         return "REMOTE_PROVENANCE_DRIFT", drift_fields, {}
+
+    remote_sha = status_data.get("content_sha256")
+    if remote_sha is not None:
+        if not isinstance(remote_sha, str) or remote_sha != source_hash:
+            return "REMOTE_SNAPSHOT_HASH_MISMATCH", ["content_sha256"], {}
+
+    raw_source_type = status_data.get("source_type")
+    if isinstance(raw_source_type, str) and raw_source_type.strip().lower() in ("web", "url"):
+        if not isinstance(remote_sha, str) or remote_sha != source_hash:
+            return "UNVERIFIED_REMOTE_WEB_FETCH", ["source_type"], {}
+
+    if snapshot_size is not None:
+        remote_size = status_data.get("size")
+        if remote_size is None:
+            return "REMOTE_SNAPSHOT_SIZE_MISSING", ["size"], {}
+        if isinstance(remote_size, bool):
+            return "REMOTE_SNAPSHOT_SIZE_MISMATCH", ["size"], {}
+        try:
+            if int(remote_size) != snapshot_size:
+                return "REMOTE_SNAPSHOT_SIZE_MISMATCH", ["size"], {}
+        except (TypeError, ValueError):
+            return "REMOTE_SNAPSHOT_SIZE_MISMATCH", ["size"], {}
 
     raw_meta = status_data.get("meta_fields")
     if not isinstance(raw_meta, Mapping) or not raw_meta:
@@ -749,6 +828,7 @@ def _verify_remote_indexed_evidence(
         "store_id": store_id,
         "source_id": source_id,
         "source_revision": source_revision,
+        "source_mode": source_mode,
         "source_uri": source_uri,
         "source_hash": source_hash,
         "channel": channel,
@@ -1012,6 +1092,14 @@ def prepare_source_document_sync(
         raise ValueError(f"不支援的 visibility: {clean_visibility}")
     if not isinstance(document_payload, DocumentPayload):
         raise ValueError("document_payload 必須為 DocumentPayload 實例")
+    if (
+        not document_payload.snapshot_verified
+        or document_payload.content_size is None
+        or document_payload.content_size <= 0
+    ):
+        raise PermissionError("來源缺少與 source_hash 一致之已驗證快照內容，禁止同步或引用")
+    if document_payload.mode == "web" and document_payload.source_uri != document_payload.effective_source_uri:
+        raise PermissionError("web 來源之 source_uri 必須與實際抓取之 web_url 完全一致")
     clean_approval_id = _require_uuid(approval_id, "approval_id")
     dt_approved = _require_aware_datetime(approved_at, "approved_at")
     dt_from = _require_aware_datetime(effective_from, "effective_from")
@@ -1085,7 +1173,9 @@ def prepare_source_document_sync(
         purpose=clean_purpose,
         source_context_purpose=clean_sc_purpose,
         visibility=clean_visibility,
+        source_mode=document_payload.mode,
         source_uri=document_payload.source_uri,
+        actual_source_uri=document_payload.effective_source_uri,
         source_hash=document_payload.source_hash,
         document_name=document_payload.document_name,
         effective_from=dt_from,
@@ -1116,7 +1206,8 @@ def prepare_source_document_sync(
         SELECT operation_key, upload_state, instance_id, dataset_id, ragflow_document_id,
                store_id, channel, service_id, language, purpose, source_context_purpose,
                visibility, source_uri, source_hash, document_name, approval_id,
-               effective_from, effective_until, index_state, revoked_at
+               effective_from, effective_until, index_state, revoked_at,
+               metadata_synced, parse_state, source_mode, snapshot_verified, snapshot_size
         FROM ragflow_document_sync
         WHERE tenant_id = %s AND source_id = %s AND revision = %s
         FOR UPDATE
@@ -1129,6 +1220,10 @@ def prepare_source_document_sync(
     index_state = "LAGGING"
     bound_doc_ids: frozenset[str] = frozenset()
     expected_upload_state = "DISPATCHING"
+    metadata_synced = False
+    parse_state = "NOT_REQUESTED"
+    expected_parse_state = "NOT_REQUESTED"
+    effective_trigger_parse = trigger_parse
 
     if existing_row is None:
         # TX1 獨立提交 DISPATCHING 意圖；外部 I/O 必於此交易提交後執行。
@@ -1136,15 +1231,17 @@ def prepare_source_document_sync(
             """
             INSERT INTO ragflow_document_sync (
                 tenant_id, source_id, revision, instance_id, dataset_id,
-                operation_key, upload_state, ragflow_document_id,
+                operation_key, upload_state, metadata_synced, parse_state, ragflow_document_id,
                 store_id, channel, service_id, language, purpose, source_context_purpose,
-                visibility, source_uri, source_hash, document_name, approval_id, approved_at,
+                visibility, source_mode, snapshot_verified, snapshot_size,
+                source_uri, source_hash, document_name, approval_id, approved_at,
                 effective_from, effective_until, index_state
             ) VALUES (
                 %s, %s, %s, %s, %s,
-                %s, %s, %s,
+                %s, %s, %s, %s, %s,
                 %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
                 %s, %s, %s
             )
             """,
@@ -1156,6 +1253,8 @@ def prepare_source_document_sync(
                 clean_dataset,
                 operation_key,
                 "DISPATCHING",
+                False,
+                "NOT_REQUESTED",
                 None,
                 clean_store_id,
                 clean_channel,
@@ -1164,6 +1263,9 @@ def prepare_source_document_sync(
                 clean_purpose,
                 clean_sc_purpose,
                 clean_visibility,
+                document_payload.mode,
+                True,
+                document_payload.content_size,
                 document_payload.source_uri,
                 document_payload.source_hash,
                 document_payload.document_name,
@@ -1180,6 +1282,7 @@ def prepare_source_document_sync(
             revision=revision,
             operation_key=operation_key,
             upload_state="DISPATCHING",
+            parse_state="NOT_REQUESTED",
             dispatch_action="UPLOAD",
         )
         action = "UPLOAD"
@@ -1206,6 +1309,11 @@ def prepare_source_document_sync(
             ex_eff_until,
             ex_index_state,
             ex_revoked_at,
+            ex_metadata_synced,
+            ex_parse_state,
+            ex_source_mode,
+            ex_snapshot_verified,
+            ex_snapshot_size,
         ) = existing_row
         if ex_revoked_at is not None or ex_index_state in ("WITHDRAW_PENDING", "DELETED"):
             raise PermissionError("此來源版本已撤回，禁止重新同步")
@@ -1220,6 +1328,9 @@ def prepare_source_document_sync(
             or ex_purpose != clean_purpose
             or ex_sc_purpose != clean_sc_purpose
             or ex_visibility != clean_visibility
+            or ex_source_mode != document_payload.mode
+            or not bool(ex_snapshot_verified)
+            or ex_snapshot_size != document_payload.content_size
             or ex_source_uri != document_payload.source_uri
             or ex_source_hash != document_payload.source_hash
             or ex_doc_name != document_payload.document_name
@@ -1230,13 +1341,78 @@ def prepare_source_document_sync(
             raise PermissionError("既有 operation_key 紀錄與本次同步內容不符，禁止重送")
 
         index_state = ex_index_state
+        metadata_synced = bool(ex_metadata_synced)
+        parse_state = str(ex_parse_state)
+        expected_parse_state = parse_state
         if ex_upload_state == "UPLOADED" and ex_doc_id:
             ragflow_doc_id = ex_doc_id
             expected_upload_state = "UPLOADED"
-            if ex_index_state in ("PENDING", "INDEXED"):
-                action = "ALREADY_SYNCED"
-            else:
+            if parse_state in ("DISPATCHING", "UNKNOWN"):
+                action = "RECONCILE_PARSE"
+            elif not metadata_synced:
                 action = "FINALIZE_UPLOADED"
+            elif parse_state == "NOT_REQUESTED":
+                if trigger_parse:
+                    ctx.conn.execute(
+                        """
+                        UPDATE ragflow_document_sync
+                        SET parse_state = 'DISPATCHING',
+                            index_state = 'LAGGING',
+                            updated_at = clock_timestamp()
+                        WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                        """,
+                        (ctx.tenant, clean_source_id, revision),
+                    )
+                    ctx.audit(
+                        "RAGFLOW_DOC_PARSE_DISPATCH",
+                        clean_source_id,
+                        revision=revision,
+                        operation_key=operation_key,
+                        upload_state="UPLOADED",
+                        parse_state="DISPATCHING",
+                        dispatch_action="TRIGGER_PARSE",
+                    )
+                    action = "TRIGGER_PARSE"
+                    parse_state = "DISPATCHING"
+                    expected_parse_state = "DISPATCHING"
+                    index_state = "LAGGING"
+                else:
+                    action = "ALREADY_SYNCED"
+            elif parse_state == "FAILED":
+                if trigger_parse:
+                    ctx.conn.execute(
+                        """
+                        UPDATE ragflow_document_sync
+                        SET parse_state = 'DISPATCHING',
+                            index_state = 'LAGGING',
+                            updated_at = clock_timestamp()
+                        WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                        """,
+                        (ctx.tenant, clean_source_id, revision),
+                    )
+                    ctx.audit(
+                        "RAGFLOW_DOC_PARSE_DISPATCH",
+                        clean_source_id,
+                        revision=revision,
+                        operation_key=operation_key,
+                        upload_state="UPLOADED",
+                        parse_state="DISPATCHING",
+                        dispatch_action="PARSE_RETRY_AFTER_FAILED",
+                    )
+                    action = "TRIGGER_PARSE"
+                    parse_state = "DISPATCHING"
+                    expected_parse_state = "DISPATCHING"
+                    index_state = "LAGGING"
+                else:
+                    action = "ALREADY_SYNCED"
+            elif parse_state in ("SCHEDULED", "DONE"):
+                if ex_index_state in ("PENDING", "INDEXED"):
+                    action = "ALREADY_SYNCED"
+                else:
+                    action = "FINALIZE_UPLOADED"
+                    effective_trigger_parse = False
+            else:
+                raise RuntimeError(f"非預期的 ragflow_document_sync 解析狀態: parse_state={parse_state}")
         elif ex_upload_state in ("DISPATCHING", "UNKNOWN") and not ex_doc_id:
             bound_rows = ctx.conn.execute(
                 """
@@ -1267,11 +1443,15 @@ def prepare_source_document_sync(
                 revision=revision,
                 operation_key=operation_key,
                 upload_state="DISPATCHING",
+                parse_state="NOT_REQUESTED",
                 dispatch_action="UPLOAD_RETRY_AFTER_FAILED",
             )
             action = "UPLOAD"
             index_state = "LAGGING"
             expected_upload_state = "DISPATCHING"
+            metadata_synced = False
+            parse_state = "NOT_REQUESTED"
+            expected_parse_state = "NOT_REQUESTED"
         else:
             raise RuntimeError(f"非預期的 ragflow_document_sync 狀態: upload_state={ex_upload_state}")
 
@@ -1295,13 +1475,19 @@ def prepare_source_document_sync(
         visibility=clean_visibility,
         source_uri=document_payload.source_uri,
         source_hash=document_payload.source_hash,
-        trigger_parse=trigger_parse,
+        trigger_parse=effective_trigger_parse,
         document_payload=document_payload,
         ragflow_document_id=ragflow_doc_id,
         index_state=index_state,
         bound_doc_ids=bound_doc_ids,
         registered_boundary=boundary_spec,
         expected_upload_state=expected_upload_state,
+        source_mode=document_payload.mode,
+        snapshot_verified=True,
+        snapshot_size=document_payload.content_size,
+        metadata_synced=metadata_synced,
+        parse_state=parse_state,
+        expected_parse_state=expected_parse_state,
     )
 
 
@@ -1309,8 +1495,9 @@ def execute_source_document_sync_io(
     plan: SyncDispatchPlan,
     *,
     ingestion_connector: RagflowIngestionConnector,
+    defer_parse: bool = False,
 ) -> SyncIoOutcome:
-    """Phase 2（無資料庫交易）：執行 RAGFlow 上傳、嚴格對帳、metadata 標記與觸發解析。"""
+    """Phase 2（無資料庫交易）：執行 RAGFlow 上傳、嚴格對帳、metadata 標記、解析觸發或解析對帳。"""
     _require_boundary_match_plan(ingestion_connector, plan.registered_boundary)
     if plan.action == "ALREADY_SYNCED":
         return SyncIoOutcome(
@@ -1320,9 +1507,131 @@ def execute_source_document_sync_io(
             upload_state="UPLOADED",
             index_state=plan.index_state,
             ragflow_document_id=plan.ragflow_document_id,
+            metadata_synced=plan.metadata_synced,
+            parse_state=plan.parse_state,
+        )
+
+    if plan.action == "TRIGGER_PARSE":
+        assert plan.ragflow_document_id is not None
+        parse_res = ingestion_connector.trigger_parse(plan.dataset_id, [plan.ragflow_document_id])
+        if parse_res.status == "SUCCEEDED":
+            return SyncIoOutcome(
+                status="SUCCEEDED",
+                reason="OK",
+                retryable=False,
+                upload_state="UPLOADED",
+                index_state="PENDING",
+                ragflow_document_id=plan.ragflow_document_id,
+                metadata_synced=True,
+                parse_state="SCHEDULED",
+            )
+        if parse_res.status == "UNKNOWN":
+            return SyncIoOutcome(
+                status="UNKNOWN",
+                reason=parse_res.reason,
+                retryable=True,
+                upload_state="UPLOADED",
+                index_state="LAGGING",
+                ragflow_document_id=plan.ragflow_document_id,
+                metadata_synced=True,
+                parse_state="UNKNOWN",
+            )
+        return SyncIoOutcome(
+            status="FAILED",
+            reason=parse_res.reason,
+            retryable=False,
+            upload_state="UPLOADED",
+            index_state="FAILED",
+            ragflow_document_id=plan.ragflow_document_id,
+            metadata_synced=True,
+            parse_state="FAILED",
+        )
+
+    if plan.action == "RECONCILE_PARSE":
+        assert plan.ragflow_document_id is not None
+        status_res = ingestion_connector.get_document_status(plan.dataset_id, plan.ragflow_document_id)
+        if status_res.status != "SUCCEEDED":
+            return SyncIoOutcome(
+                status="UNKNOWN",
+                reason=f"RECONCILE_PARSE_{status_res.reason}",
+                retryable=True,
+                upload_state="UPLOADED",
+                index_state="LAGGING",
+                ragflow_document_id=plan.ragflow_document_id,
+                metadata_synced=plan.metadata_synced,
+                parse_state="UNKNOWN",
+            )
+        remote_ds = str(status_res.data.get("dataset_id", ""))
+        remote_id = str(status_res.data.get("document_id", ""))
+        if remote_ds != plan.dataset_id or remote_id != plan.ragflow_document_id:
+            return SyncIoOutcome(
+                status="UNKNOWN",
+                reason="RECONCILE_PARSE_PROVENANCE_MISMATCH",
+                retryable=True,
+                upload_state="UPLOADED",
+                index_state="LAGGING",
+                ragflow_document_id=plan.ragflow_document_id,
+                metadata_synced=plan.metadata_synced,
+                parse_state="UNKNOWN",
+            )
+        run_raw = str(status_res.data.get("run", "")).upper()
+        if run_raw in ("RUNNING", "1"):
+            return SyncIoOutcome(
+                status="SUCCEEDED",
+                reason="PARSE_ALREADY_RUNNING",
+                retryable=False,
+                upload_state="UPLOADED",
+                index_state="PENDING",
+                ragflow_document_id=plan.ragflow_document_id,
+                metadata_synced=plan.metadata_synced,
+                parse_state="SCHEDULED",
+            )
+        if run_raw in ("DONE", "3"):
+            return SyncIoOutcome(
+                status="SUCCEEDED",
+                reason="PARSE_ALREADY_DONE",
+                retryable=False,
+                upload_state="UPLOADED",
+                index_state="PENDING",
+                ragflow_document_id=plan.ragflow_document_id,
+                metadata_synced=plan.metadata_synced,
+                parse_state="DONE",
+            )
+        if run_raw in ("FAIL", "4"):
+            return SyncIoOutcome(
+                status="FAILED",
+                reason="REMOTE_PARSE_FAILED",
+                retryable=True,
+                upload_state="UPLOADED",
+                index_state="FAILED",
+                ragflow_document_id=plan.ragflow_document_id,
+                metadata_synced=plan.metadata_synced,
+                parse_state="FAILED",
+            )
+        if run_raw in ("CANCEL", "2"):
+            return SyncIoOutcome(
+                status="FAILED",
+                reason="REMOTE_PARSE_CANCELLED",
+                retryable=True,
+                upload_state="UPLOADED",
+                index_state="FAILED",
+                ragflow_document_id=plan.ragflow_document_id,
+                metadata_synced=plan.metadata_synced,
+                parse_state="FAILED",
+            )
+        return SyncIoOutcome(
+            status="UNKNOWN",
+            reason="PARSE_STATUS_UNCONFIRMED",
+            retryable=True,
+            upload_state="UPLOADED",
+            index_state="LAGGING",
+            ragflow_document_id=plan.ragflow_document_id,
+            metadata_synced=plan.metadata_synced,
+            parse_state="UNKNOWN",
         )
 
     ragflow_doc_id: str | None = None
+    remote_parse_state = plan.parse_state
     if plan.action == "FINALIZE_UPLOADED":
         ragflow_doc_id = plan.ragflow_document_id
     elif plan.action == "RECONCILE_UPLOAD":
@@ -1337,14 +1646,13 @@ def execute_source_document_sync_io(
                 upload_state="UNKNOWN",
                 index_state="LAGGING",
                 ragflow_document_id=None,
+                metadata_synced=False,
+                parse_state="NOT_REQUESTED",
             )
-        expected_size = (
-            len(plan.document_payload.content_bytes)
-            if plan.document_payload.mode == "local" and plan.document_payload.content_bytes is not None
-            else None
-        )
+        expected_size = plan.document_payload.content_size
+        docs = list_res.data.get("docs", [])
         matches = _match_remote_documents_for_reconcile(
-            list_res.data.get("docs", []),
+            docs,
             operation_key=plan.operation_key,
             remote_document_name=plan.remote_document_name,
             source_hash=plan.source_hash,
@@ -1362,6 +1670,8 @@ def execute_source_document_sync_io(
                 upload_state="UNKNOWN",
                 index_state="LAGGING",
                 ragflow_document_id=None,
+                metadata_synced=False,
+                parse_state="NOT_REQUESTED",
             )
         if len(matches) > 1:
             return SyncIoOutcome(
@@ -1371,8 +1681,17 @@ def execute_source_document_sync_io(
                 upload_state="UNKNOWN",
                 index_state="LAGGING",
                 ragflow_document_id=None,
+                metadata_synced=False,
+                parse_state="NOT_REQUESTED",
             )
         ragflow_doc_id = matches[0]
+        matched_doc = next((item for item in docs if str(item.get("id", "")).strip() == ragflow_doc_id), None)
+        if isinstance(matched_doc, Mapping):
+            run_raw = str(matched_doc.get("run", "")).upper()
+            if run_raw in ("RUNNING", "1"):
+                remote_parse_state = "SCHEDULED"
+            elif run_raw in ("DONE", "3"):
+                remote_parse_state = "DONE"
     elif plan.action == "UPLOAD":
         upload_res = ingestion_connector.upload_document(
             plan.dataset_id,
@@ -1389,6 +1708,8 @@ def execute_source_document_sync_io(
                 upload_state=new_upload_state,
                 index_state=new_index_state,
                 ragflow_document_id=None,
+                metadata_synced=False,
+                parse_state="NOT_REQUESTED",
             )
         try:
             ragflow_doc_id = _extract_uploaded_document_id(upload_res.data.get("raw_data"))
@@ -1400,12 +1721,14 @@ def execute_source_document_sync_io(
                 upload_state="UNKNOWN",
                 index_state="LAGGING",
                 ragflow_document_id=None,
+                metadata_synced=False,
+                parse_state="NOT_REQUESTED",
             )
     else:
         raise ValueError(f"不支援的 SyncDispatchPlan.action: {plan.action}")
 
     assert ragflow_doc_id is not None
-    meta_fields = {
+    meta_fields: dict[str, Any] = {
         "operation_key": plan.operation_key,
         "document_name": plan.document_name,
         "tenant_id": plan.tenant_id,
@@ -1413,6 +1736,7 @@ def execute_source_document_sync_io(
         "source_id": plan.source_id,
         "revision": plan.revision,
         "source_revision": plan.source_revision,
+        "source_mode": plan.source_mode,
         "channel": plan.channel,
         "service_id": plan.service_id,
         "language": plan.language,
@@ -1422,39 +1746,92 @@ def execute_source_document_sync_io(
         "source_uri": plan.source_uri,
         "source_hash": plan.source_hash,
     }
+    if plan.snapshot_size is not None:
+        meta_fields["snapshot_size"] = plan.snapshot_size
     meta_res = ingestion_connector.update_document_metadata(
         plan.dataset_id,
         ragflow_doc_id,
         meta_fields=meta_fields,
         enabled=1,
     )
-    parse_res = None
-    if meta_res.status == "SUCCEEDED" and plan.trigger_parse:
-        parse_res = ingestion_connector.trigger_parse(plan.dataset_id, [ragflow_doc_id])
+    if meta_res.status == "UNKNOWN":
+        return SyncIoOutcome(
+            status="UNKNOWN",
+            reason=meta_res.reason,
+            retryable=True,
+            upload_state="UPLOADED",
+            index_state="LAGGING",
+            ragflow_document_id=ragflow_doc_id,
+            metadata_synced=False,
+            parse_state=remote_parse_state,
+        )
+    if meta_res.status == "FAILED":
+        return SyncIoOutcome(
+            status="FAILED",
+            reason=meta_res.reason,
+            retryable=False,
+            upload_state="UPLOADED",
+            index_state="FAILED",
+            ragflow_document_id=ragflow_doc_id,
+            metadata_synced=False,
+            parse_state=remote_parse_state,
+        )
 
-    if meta_res.status == "UNKNOWN" or (parse_res is not None and parse_res.status == "UNKNOWN"):
-        index_state = "LAGGING"
-        op_status = "UNKNOWN"
-        op_reason = meta_res.reason if meta_res.status == "UNKNOWN" else parse_res.reason
-        retryable = True
-    elif meta_res.status == "FAILED" or (parse_res is not None and parse_res.status == "FAILED"):
-        index_state = "FAILED"
-        op_status = "FAILED"
-        op_reason = meta_res.reason if meta_res.status == "FAILED" else parse_res.reason
-        retryable = False
-    else:
-        index_state = "PENDING"
-        op_status = "SUCCEEDED"
-        op_reason = "OK"
-        retryable = False
+    if remote_parse_state in ("SCHEDULED", "DONE"):
+        return SyncIoOutcome(
+            status="SUCCEEDED",
+            reason="OK",
+            retryable=False,
+            upload_state="UPLOADED",
+            index_state="PENDING",
+            ragflow_document_id=ragflow_doc_id,
+            metadata_synced=True,
+            parse_state=remote_parse_state,
+        )
+    if not plan.trigger_parse or defer_parse:
+        return SyncIoOutcome(
+            status="SUCCEEDED",
+            reason="UPLOADED_PARSE_NOT_REQUESTED",
+            retryable=False,
+            upload_state="UPLOADED",
+            index_state="LAGGING",
+            ragflow_document_id=ragflow_doc_id,
+            metadata_synced=True,
+            parse_state=remote_parse_state,
+        )
 
+    parse_res = ingestion_connector.trigger_parse(plan.dataset_id, [ragflow_doc_id])
+    if parse_res.status == "UNKNOWN":
+        return SyncIoOutcome(
+            status="UNKNOWN",
+            reason=parse_res.reason,
+            retryable=True,
+            upload_state="UPLOADED",
+            index_state="LAGGING",
+            ragflow_document_id=ragflow_doc_id,
+            metadata_synced=True,
+            parse_state="UNKNOWN",
+        )
+    if parse_res.status == "FAILED":
+        return SyncIoOutcome(
+            status="FAILED",
+            reason=parse_res.reason,
+            retryable=False,
+            upload_state="UPLOADED",
+            index_state="FAILED",
+            ragflow_document_id=ragflow_doc_id,
+            metadata_synced=True,
+            parse_state="FAILED",
+        )
     return SyncIoOutcome(
-        status=op_status,
-        reason=op_reason,
-        retryable=retryable,
+        status="SUCCEEDED",
+        reason="OK",
+        retryable=False,
         upload_state="UPLOADED",
-        index_state=index_state,
+        index_state="PENDING",
         ragflow_document_id=ragflow_doc_id,
+        metadata_synced=True,
+        parse_state="SCHEDULED",
     )
 
 
@@ -1463,8 +1840,9 @@ def commit_source_document_sync_result(
     *,
     plan: SyncDispatchPlan,
     outcome: SyncIoOutcome,
+    prepare_parse_dispatch: bool = False,
 ) -> dict[str, Any]:
-    """TX2：重開命令並複核身分後回寫外部同步結果；若期間已撤回則絕不覆寫為 PENDING。"""
+    """TX2／TX3：重開命令並複核身分後回寫同步結果；必要時於送出解析前耐久提交 ``DISPATCHING``。"""
     ctx.require("MANAGER")
     if ctx.tenant != plan.tenant_id:
         raise PermissionError("同步結果回寫之租戶與目前執行上下文不符")
@@ -1476,7 +1854,8 @@ def commit_source_document_sync_result(
     )
     row = ctx.conn.execute(
         """
-        SELECT operation_key, upload_state, ragflow_document_id, index_state, revoked_at
+        SELECT operation_key, upload_state, ragflow_document_id, index_state, revoked_at,
+               metadata_synced, parse_state
         FROM ragflow_document_sync
         WHERE tenant_id = %s AND source_id = %s AND revision = %s
         FOR UPDATE
@@ -1485,13 +1864,32 @@ def commit_source_document_sync_result(
     ).fetchone()
     if not row:
         raise PermissionError("找不到對應的 ragflow_document_sync 紀錄")
-    cur_op_key, cur_upload_state, cur_doc_id, cur_index_state, cur_revoked_at = row
+    (
+        cur_op_key,
+        cur_upload_state,
+        cur_doc_id,
+        cur_index_state,
+        cur_revoked_at,
+        cur_metadata_synced,
+        cur_parse_state,
+    ) = row
+    cur_metadata_synced = bool(cur_metadata_synced)
+    cur_parse_state = str(cur_parse_state)
     if cur_op_key != plan.operation_key:
         raise PermissionError("ragflow_document_sync operation_key 與原計畫不符")
 
     def _stale_sync_return() -> dict[str, Any]:
         if cur_upload_state == "UPLOADED" and cur_doc_id:
-            if cur_index_state in ("PENDING", "INDEXED"):
+            if cur_index_state == "INDEXED":
+                resolved_status = "SUCCEEDED"
+                resolved_retryable = False
+            elif cur_parse_state in ("DISPATCHING", "UNKNOWN"):
+                resolved_status = "UNKNOWN"
+                resolved_retryable = True
+            elif cur_parse_state in ("SCHEDULED", "DONE") and cur_index_state == "PENDING":
+                resolved_status = "SUCCEEDED"
+                resolved_retryable = False
+            elif cur_metadata_synced and cur_parse_state == "NOT_REQUESTED":
                 resolved_status = "SUCCEEDED"
                 resolved_retryable = False
             elif cur_index_state == "LAGGING":
@@ -1512,6 +1910,8 @@ def commit_source_document_sync_result(
             revision=plan.revision,
             operation_key=plan.operation_key,
             upload_state=cur_upload_state,
+            metadata_synced=cur_metadata_synced,
+            parse_state=cur_parse_state,
             instance_id=plan.instance_id,
             dataset_id=plan.dataset_id,
             ragflow_document_id=cur_doc_id,
@@ -1521,6 +1921,7 @@ def commit_source_document_sync_result(
             ignored_outcome_status=outcome.status,
             ignored_outcome_reason=outcome.reason,
             ignored_upload_state=outcome.upload_state,
+            ignored_parse_state=outcome.parse_state,
             ignored_index_state=outcome.index_state,
         )
         return {
@@ -1529,6 +1930,8 @@ def commit_source_document_sync_result(
             "retryable": resolved_retryable,
             "operation_key": plan.operation_key,
             "upload_state": cur_upload_state,
+            "metadata_synced": cur_metadata_synced,
+            "parse_state": cur_parse_state,
             "source_id": plan.source_id,
             "revision": plan.revision,
             "instance_id": plan.instance_id,
@@ -1557,6 +1960,8 @@ def commit_source_document_sync_result(
             revision=plan.revision,
             operation_key=plan.operation_key,
             upload_state=final_upload_state,
+            metadata_synced=cur_metadata_synced,
+            parse_state=cur_parse_state,
             instance_id=plan.instance_id,
             dataset_id=plan.dataset_id,
             ragflow_document_id=resolved_doc_id,
@@ -1570,6 +1975,8 @@ def commit_source_document_sync_result(
             "retryable": False,
             "operation_key": plan.operation_key,
             "upload_state": final_upload_state,
+            "metadata_synced": cur_metadata_synced,
+            "parse_state": cur_parse_state,
             "source_id": plan.source_id,
             "revision": plan.revision,
             "instance_id": plan.instance_id,
@@ -1578,61 +1985,159 @@ def commit_source_document_sync_result(
             "index_state": cur_index_state,
         }
 
+    new_metadata_synced = cur_metadata_synced or bool(outcome.metadata_synced)
+    new_parse_state = cur_parse_state
+    new_index_state = outcome.index_state
+    new_status = outcome.status
+    new_reason = outcome.reason
+    new_retryable = outcome.retryable
+
     if cur_upload_state == "UPLOADED" or cur_doc_id is not None:
         if outcome.upload_state != "UPLOADED" or not outcome.ragflow_document_id:
             return _stale_sync_return()
         if cur_doc_id is not None and outcome.ragflow_document_id != cur_doc_id:
             return _stale_sync_return()
-        if cur_index_state in ("PENDING", "INDEXED"):
+        if cur_index_state == "INDEXED":
             return _stale_sync_return()
-        advances = _SYNC_INDEX_STATE_RANK.get(outcome.index_state, -1) > _SYNC_INDEX_STATE_RANK.get(
-            cur_index_state, -1
-        )
-        same_finalize = (
-            plan.action == "FINALIZE_UPLOADED"
-            and plan.ragflow_document_id == cur_doc_id
-            and plan.index_state == cur_index_state
-        )
-        if not advances and not same_finalize:
-            return _stale_sync_return()
+
+        target_doc_id = cur_doc_id or outcome.ragflow_document_id
+        if plan.action == "TRIGGER_PARSE":
+            if cur_parse_state != "DISPATCHING":
+                return _stale_sync_return()
+            new_parse_state = outcome.parse_state
+        elif plan.action == "RECONCILE_PARSE":
+            if cur_parse_state not in ("DISPATCHING", "UNKNOWN"):
+                return _stale_sync_return()
+            new_parse_state = outcome.parse_state
+        else:
+            # UPLOAD / RECONCILE_UPLOAD / FINALIZE_UPLOADED
+            if cur_parse_state in ("DISPATCHING", "UNKNOWN"):
+                return _stale_sync_return()
+            if cur_parse_state in ("SCHEDULED", "DONE"):
+                if outcome.parse_state in ("SCHEDULED", "DONE") and _PARSE_STATE_RANK.get(
+                    outcome.parse_state, -1
+                ) >= _PARSE_STATE_RANK.get(cur_parse_state, -1):
+                    new_parse_state = outcome.parse_state
+                elif not cur_metadata_synced and outcome.metadata_synced:
+                    new_parse_state = cur_parse_state
+                    if new_index_state == "LAGGING":
+                        new_index_state = "PENDING"
+                else:
+                    return _stale_sync_return()
+            elif cur_index_state in ("PENDING", "INDEXED"):
+                return _stale_sync_return()
+            else:
+                if outcome.parse_state == "FAILED" and cur_parse_state != "NOT_REQUESTED":
+                    return _stale_sync_return()
+                parse_advances = _PARSE_STATE_RANK.get(outcome.parse_state, -1) > _PARSE_STATE_RANK.get(
+                    cur_parse_state, -1
+                )
+                idx_advances = _SYNC_INDEX_STATE_RANK.get(outcome.index_state, -1) > _SYNC_INDEX_STATE_RANK.get(
+                    cur_index_state, -1
+                )
+                meta_advances = (not cur_metadata_synced) and bool(outcome.metadata_synced)
+                same_finalize = (
+                    plan.action == "FINALIZE_UPLOADED"
+                    and plan.ragflow_document_id == cur_doc_id
+                    and plan.index_state == cur_index_state
+                )
+                if not (parse_advances or idx_advances or meta_advances or same_finalize):
+                    return _stale_sync_return()
+                new_parse_state = (
+                    outcome.parse_state
+                    if parse_advances
+                    else (cur_parse_state if outcome.parse_state == "NOT_REQUESTED" else outcome.parse_state)
+                )
+
+        if (
+            prepare_parse_dispatch
+            and new_status == "SUCCEEDED"
+            and new_metadata_synced
+            and new_parse_state in ("NOT_REQUESTED", "FAILED")
+        ):
+            new_parse_state = "DISPATCHING"
+            new_index_state = "LAGGING"
+            new_reason = "PARSE_DISPATCH_PREPARED"
+            ctx.audit(
+                "RAGFLOW_DOC_PARSE_DISPATCH",
+                plan.source_id,
+                revision=plan.revision,
+                operation_key=plan.operation_key,
+                upload_state="UPLOADED",
+                parse_state="DISPATCHING",
+                dispatch_action="TRIGGER_PARSE",
+            )
+
         ctx.conn.execute(
             """
             UPDATE ragflow_document_sync
             SET ragflow_document_id = %s,
                 upload_state = 'UPLOADED',
+                metadata_synced = %s,
+                parse_state = %s,
                 index_state = %s,
                 updated_at = clock_timestamp()
             WHERE tenant_id = %s AND source_id = %s AND revision = %s
             """,
             (
-                cur_doc_id or outcome.ragflow_document_id,
-                outcome.index_state,
+                target_doc_id,
+                new_metadata_synced,
+                new_parse_state,
+                new_index_state,
                 ctx.tenant,
                 plan.source_id,
                 plan.revision,
             ),
         )
+        final_doc_id: str | None = target_doc_id
     elif outcome.upload_state == "UPLOADED" and outcome.ragflow_document_id:
+        new_parse_state = outcome.parse_state
+        new_metadata_synced = bool(outcome.metadata_synced)
+        if (
+            prepare_parse_dispatch
+            and new_status == "SUCCEEDED"
+            and new_metadata_synced
+            and new_parse_state == "NOT_REQUESTED"
+        ):
+            new_parse_state = "DISPATCHING"
+            new_index_state = "LAGGING"
+            new_reason = "PARSE_DISPATCH_PREPARED"
+            ctx.audit(
+                "RAGFLOW_DOC_PARSE_DISPATCH",
+                plan.source_id,
+                revision=plan.revision,
+                operation_key=plan.operation_key,
+                upload_state="UPLOADED",
+                parse_state="DISPATCHING",
+                dispatch_action="TRIGGER_PARSE",
+            )
         ctx.conn.execute(
             """
             UPDATE ragflow_document_sync
             SET ragflow_document_id = %s,
                 upload_state = 'UPLOADED',
+                metadata_synced = %s,
+                parse_state = %s,
                 index_state = %s,
                 updated_at = clock_timestamp()
             WHERE tenant_id = %s AND source_id = %s AND revision = %s
             """,
             (
                 outcome.ragflow_document_id,
-                outcome.index_state,
+                new_metadata_synced,
+                new_parse_state,
+                new_index_state,
                 ctx.tenant,
                 plan.source_id,
                 plan.revision,
             ),
         )
+        final_doc_id = outcome.ragflow_document_id
     elif outcome.upload_state == "FAILED":
         if not (plan.action == "UPLOAD" and cur_upload_state == "DISPATCHING"):
             return _stale_sync_return()
+        new_metadata_synced = False
+        new_parse_state = "NOT_REQUESTED"
         ctx.conn.execute(
             """
             UPDATE ragflow_document_sync
@@ -1649,7 +2154,10 @@ def commit_source_document_sync_result(
                 plan.revision,
             ),
         )
+        final_doc_id = None
     else:
+        new_metadata_synced = False
+        new_parse_state = "NOT_REQUESTED"
         ctx.conn.execute(
             """
             UPDATE ragflow_document_sync
@@ -1666,6 +2174,7 @@ def commit_source_document_sync_result(
                 plan.revision,
             ),
         )
+        final_doc_id = None
 
     ctx.audit(
         "RAGFLOW_DOC_SYNC",
@@ -1673,25 +2182,29 @@ def commit_source_document_sync_result(
         revision=plan.revision,
         operation_key=plan.operation_key,
         upload_state=outcome.upload_state,
+        metadata_synced=new_metadata_synced,
+        parse_state=new_parse_state,
         instance_id=plan.instance_id,
         dataset_id=plan.dataset_id,
-        ragflow_document_id=outcome.ragflow_document_id,
-        index_state=outcome.index_state,
-        status=outcome.status,
-        reason=outcome.reason,
+        ragflow_document_id=final_doc_id,
+        index_state=new_index_state,
+        status=new_status,
+        reason=new_reason,
     )
     return {
-        "status": outcome.status,
-        "reason": outcome.reason,
-        "retryable": outcome.retryable,
+        "status": new_status,
+        "reason": new_reason,
+        "retryable": new_retryable,
         "operation_key": plan.operation_key,
         "upload_state": outcome.upload_state,
+        "metadata_synced": new_metadata_synced,
+        "parse_state": new_parse_state,
         "source_id": plan.source_id,
         "revision": plan.revision,
         "instance_id": plan.instance_id,
         "dataset_id": plan.dataset_id,
-        "ragflow_document_id": outcome.ragflow_document_id,
-        "index_state": outcome.index_state,
+        "ragflow_document_id": final_doc_id,
+        "index_state": new_index_state,
     }
 
 
@@ -1719,7 +2232,7 @@ def sync_source_document(
     trigger_parse: bool = True,
     now: datetime | str | None = None,
 ) -> dict[str, Any]:
-    """三段式同步：TX1 提交意圖 → 交易外執行 RAGFlow I/O → TX2 複核身分回寫結果。"""
+    """多段式同步：提交意圖 → 交易外執行上傳／PATCH → 提交解析送出意圖 → 交易外觸發／對帳解析 → 複核回寫。"""
     _require_session_command(session)
     with session.command(scope) as ctx:
         plan = prepare_source_document_sync(
@@ -1751,6 +2264,8 @@ def sync_source_document(
             "retryable": False,
             "operation_key": plan.operation_key,
             "upload_state": "UPLOADED",
+            "metadata_synced": plan.metadata_synced,
+            "parse_state": plan.parse_state,
             "source_id": plan.source_id,
             "revision": plan.revision,
             "instance_id": plan.instance_id,
@@ -1758,10 +2273,48 @@ def sync_source_document(
             "ragflow_document_id": plan.ragflow_document_id,
             "index_state": plan.index_state,
         }
+    if plan.action in ("TRIGGER_PARSE", "RECONCILE_PARSE"):
+        _assert_session_connection_idle(session)
+        parse_outcome = execute_source_document_sync_io(plan, ingestion_connector=ingestion_connector)
+        with session.command(scope) as ctx:
+            return commit_source_document_sync_result(ctx, plan=plan, outcome=parse_outcome)
+
     _assert_session_connection_idle(session)
-    outcome = execute_source_document_sync_io(plan, ingestion_connector=ingestion_connector)
+    upload_outcome = execute_source_document_sync_io(
+        plan,
+        ingestion_connector=ingestion_connector,
+        defer_parse=True,
+    )
     with session.command(scope) as ctx:
-        return commit_source_document_sync_result(ctx, plan=plan, outcome=outcome)
+        mid_res = commit_source_document_sync_result(
+            ctx,
+            plan=plan,
+            outcome=upload_outcome,
+            prepare_parse_dispatch=plan.trigger_parse,
+        )
+    if (
+        plan.trigger_parse
+        and mid_res.get("status") == "SUCCEEDED"
+        and mid_res.get("parse_state") == "DISPATCHING"
+        and mid_res.get("ragflow_document_id")
+    ):
+        _assert_session_connection_idle(session)
+        parse_plan = replace(
+            plan,
+            action="TRIGGER_PARSE",
+            ragflow_document_id=mid_res["ragflow_document_id"],
+            metadata_synced=True,
+            parse_state="DISPATCHING",
+            expected_upload_state="UPLOADED",
+            expected_parse_state="DISPATCHING",
+        )
+        parse_outcome = execute_source_document_sync_io(
+            parse_plan,
+            ingestion_connector=ingestion_connector,
+        )
+        with session.command(scope) as ctx:
+            return commit_source_document_sync_result(ctx, plan=parse_plan, outcome=parse_outcome)
+    return mid_res
 
 
 def prepare_document_index_reconcile(
@@ -1791,7 +2344,7 @@ def prepare_document_index_reconcile(
                d.source_uri, d.source_hash, d.index_state, d.revoked_at,
                v.source_revision, v.usage, v.confirmed,
                source_allowed(v.id, v.revision, v.purpose, 'DERIVE'),
-               d.operation_key
+               d.operation_key, d.source_mode, d.snapshot_verified, d.snapshot_size
         FROM ragflow_document_sync d
         JOIN source_version v
           ON (d.tenant_id, d.source_id, d.revision) = (v.tenant_id, v.id, v.revision)
@@ -1825,7 +2378,13 @@ def prepare_document_index_reconcile(
         confirmed,
         derive_allowed,
         operation_key,
+        source_mode,
+        snapshot_verified,
+        snapshot_size,
     ) = row
+    source_mode = str(source_mode)
+    snapshot_verified = bool(snapshot_verified)
+    snapshot_size = int(snapshot_size) if snapshot_size is not None else None
     remote_document_name = build_remote_document_name(document_name, operation_key)
 
     if revoked_at is not None or current_state in ("WITHDRAW_PENDING", "DELETED") or usage != "ACTIVE":
@@ -1862,6 +2421,9 @@ def prepare_document_index_reconcile(
                 "ragflow_document_id": ragflow_doc_id,
                 "index_state": current_state,
             },
+            source_mode=source_mode,
+            snapshot_verified=snapshot_verified,
+            snapshot_size=snapshot_size,
         )
 
     registered = _resolve_registered_dataset(
@@ -1872,6 +2434,65 @@ def prepare_document_index_reconcile(
     )
     _require_boundary_match(ctx, ingestion_connector, registered=registered)
     boundary_spec = _boundary_from_registered(registered)
+
+    web_uri_invalid = False
+    if source_mode == "web":
+        try:
+            validate_external_web_url(source_uri)
+        except UnsafeSourceUrlError:
+            web_uri_invalid = True
+    if not snapshot_verified or web_uri_invalid:
+        _clear_indexed_provenance_sql(
+            ctx,
+            tenant_id=ctx.tenant,
+            source_id=clean_source_id,
+            revision=revision,
+            new_state="LAGGING",
+        )
+        ctx.audit(
+            "RAGFLOW_DOC_RECONCILE",
+            clean_source_id,
+            revision=revision,
+            index_state="LAGGING",
+            reason="SNAPSHOT_NOT_VERIFIED",
+        )
+        return ReconcileIndexPlan(
+            action="EARLY_RETURN",
+            tenant_id=ctx.tenant,
+            store_id=str(store_id),
+            source_id=clean_source_id,
+            revision=revision,
+            source_revision=source_revision,
+            instance_id=instance_id,
+            dataset_id=dataset_id,
+            operation_key=operation_key,
+            ragflow_document_id=ragflow_doc_id,
+            document_name=document_name,
+            remote_document_name=remote_document_name,
+            source_uri=source_uri,
+            source_hash=source_hash,
+            channel=channel,
+            service_id=service_id,
+            language=language,
+            purpose=purpose,
+            source_context_purpose=source_context_purpose,
+            visibility=visibility,
+            indexed_at=indexed_at,
+            registered_boundary=boundary_spec,
+            early_result={
+                "status": "FAILED",
+                "reason": "SNAPSHOT_NOT_VERIFIED",
+                "retryable": False,
+                "source_id": clean_source_id,
+                "revision": revision,
+                "dataset_id": dataset_id,
+                "ragflow_document_id": ragflow_doc_id,
+                "index_state": "LAGGING",
+            },
+            source_mode=source_mode,
+            snapshot_verified=snapshot_verified,
+            snapshot_size=snapshot_size,
+        )
 
     if not confirmed or not derive_allowed:
         _clear_indexed_provenance_sql(
@@ -1921,6 +2542,9 @@ def prepare_document_index_reconcile(
                 "ragflow_document_id": ragflow_doc_id,
                 "index_state": "LAGGING",
             },
+            source_mode=source_mode,
+            snapshot_verified=snapshot_verified,
+            snapshot_size=snapshot_size,
         )
 
     if upload_state != "UPLOADED" or not ragflow_doc_id:
@@ -1957,6 +2581,9 @@ def prepare_document_index_reconcile(
                 "ragflow_document_id": None,
                 "index_state": current_state,
             },
+            source_mode=source_mode,
+            snapshot_verified=snapshot_verified,
+            snapshot_size=snapshot_size,
         )
 
     return ReconcileIndexPlan(
@@ -1982,6 +2609,9 @@ def prepare_document_index_reconcile(
         visibility=visibility,
         indexed_at=indexed_at,
         registered_boundary=boundary_spec,
+        source_mode=source_mode,
+        snapshot_verified=snapshot_verified,
+        snapshot_size=snapshot_size,
     )
 
 
@@ -2026,6 +2656,7 @@ def execute_document_index_reconcile_io(
             provenance_mismatch=True,
         )
 
+    remote_run = str(status_res.data.get("run", "")).upper()
     remote_state = str(status_res.data.get("index_state", "LAGGING"))
     if remote_state == "INDEXED":
         drift_reason, drift_fields, verified = _verify_remote_indexed_evidence(
@@ -2047,6 +2678,9 @@ def execute_document_index_reconcile_io(
             purpose=plan.purpose,
             source_context_purpose=plan.source_context_purpose,
             visibility=plan.visibility,
+            source_mode=plan.source_mode,
+            snapshot_verified=plan.snapshot_verified,
+            snapshot_size=plan.snapshot_size,
         )
         if drift_reason is not None:
             return ReconcileIndexIoOutcome(
@@ -2056,6 +2690,7 @@ def execute_document_index_reconcile_io(
                 new_index_state="LAGGING",
                 drift_fields=tuple(drift_fields),
                 verified={},
+                remote_run=remote_run,
             )
         return ReconcileIndexIoOutcome(
             status="SUCCEEDED",
@@ -2064,6 +2699,7 @@ def execute_document_index_reconcile_io(
             new_index_state="INDEXED",
             drift_fields=(),
             verified=verified,
+            remote_run=remote_run,
         )
 
     if remote_state not in ("PENDING", "LAGGING", "FAILED"):
@@ -2075,6 +2711,7 @@ def execute_document_index_reconcile_io(
         new_index_state=remote_state,
         drift_fields=(),
         verified={},
+        remote_run=remote_run,
     )
 
 
@@ -2084,14 +2721,15 @@ def commit_document_index_reconcile_result(
     plan: ReconcileIndexPlan,
     outcome: ReconcileIndexIoOutcome,
 ) -> dict[str, Any]:
-    """TX2：重開命令複核身分與最新撤回／同意狀態後回寫對帳結果。"""
+    """TX2：重開命令複核身分與最新撤回／同意／快照狀態後回寫對帳結果。"""
     ctx.require("MANAGER")
     if ctx.tenant != plan.tenant_id:
         raise PermissionError("對帳結果回寫之租戶與目前執行上下文不符")
     row = ctx.conn.execute(
         """
         SELECT d.index_state, d.revoked_at, v.usage, v.confirmed,
-               source_allowed(v.id, v.revision, v.purpose, 'DERIVE')
+               source_allowed(v.id, v.revision, v.purpose, 'DERIVE'),
+               d.snapshot_verified
         FROM ragflow_document_sync d
         JOIN source_version v
           ON (d.tenant_id, d.source_id, d.revision) = (v.tenant_id, v.id, v.revision)
@@ -2102,7 +2740,7 @@ def commit_document_index_reconcile_result(
     ).fetchone()
     if not row:
         raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
-    cur_state, cur_revoked_at, cur_usage, cur_confirmed, cur_derive_allowed = row
+    cur_state, cur_revoked_at, cur_usage, cur_confirmed, cur_derive_allowed, cur_snapshot_verified = row
     if cur_revoked_at is not None or cur_state in ("WITHDRAW_PENDING", "DELETED") or cur_usage != "ACTIVE":
         return {
             "status": "SKIPPED_WITHDRAWN",
@@ -2113,6 +2751,31 @@ def commit_document_index_reconcile_result(
             "dataset_id": plan.dataset_id,
             "ragflow_document_id": plan.ragflow_document_id,
             "index_state": cur_state,
+        }
+    if not bool(cur_snapshot_verified):
+        _clear_indexed_provenance_sql(
+            ctx,
+            tenant_id=ctx.tenant,
+            source_id=plan.source_id,
+            revision=plan.revision,
+            new_state="LAGGING",
+        )
+        ctx.audit(
+            "RAGFLOW_DOC_RECONCILE",
+            plan.source_id,
+            revision=plan.revision,
+            index_state="LAGGING",
+            reason="SNAPSHOT_NOT_VERIFIED",
+        )
+        return {
+            "status": "FAILED",
+            "reason": "SNAPSHOT_NOT_VERIFIED",
+            "retryable": False,
+            "source_id": plan.source_id,
+            "revision": plan.revision,
+            "dataset_id": plan.dataset_id,
+            "ragflow_document_id": plan.ragflow_document_id,
+            "index_state": "LAGGING",
         }
     if not cur_confirmed or not cur_derive_allowed:
         _clear_indexed_provenance_sql(
@@ -2146,6 +2809,8 @@ def commit_document_index_reconcile_result(
             """
             UPDATE ragflow_document_sync
             SET index_state = 'INDEXED',
+                metadata_synced = true,
+                parse_state = 'DONE',
                 indexed_dataset_id = %s,
                 indexed_document_id = %s,
                 indexed_document_name = %s,
@@ -2179,6 +2844,23 @@ def commit_document_index_reconcile_result(
             revision=plan.revision,
             new_state=outcome.new_index_state,
         )
+        derived_parse_state: str | None = None
+        if outcome.remote_run in ("FAIL", "4", "CANCEL", "2"):
+            derived_parse_state = "FAILED"
+        elif outcome.remote_run in ("RUNNING", "1"):
+            derived_parse_state = "SCHEDULED"
+        elif outcome.remote_run in ("DONE", "3"):
+            derived_parse_state = "DONE"
+        if derived_parse_state is not None:
+            ctx.conn.execute(
+                """
+                UPDATE ragflow_document_sync
+                SET parse_state = %s,
+                    updated_at = clock_timestamp()
+                WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                """,
+                (derived_parse_state, ctx.tenant, plan.source_id, plan.revision),
+            )
 
     audit_detail: dict[str, Any] = {
         "revision": plan.revision,
@@ -2818,7 +3500,7 @@ class PostgresRagflowMappingStore:
                    source_allowed(v.id, v.revision, v.purpose, 'READ'),
                    ragflow_source_index_allowed(v.id, v.revision, v.purpose),
                    (v.observed_at <= statement_timestamp()),
-                   d.instance_id, d.document_name
+                   d.instance_id, d.document_name, d.source_mode, d.snapshot_verified
             FROM ragflow_document_sync d
             JOIN ragflow_tenant_dataset td
               ON (d.tenant_id, d.instance_id, d.dataset_id) = (td.tenant_id, td.instance_id, td.dataset_id)
@@ -2878,43 +3560,61 @@ class PostgresRagflowMappingStore:
                 observed_ready,
                 row_instance_id,
                 document_name,
+                row_source_mode,
+                row_snapshot_verified,
             ) = row
 
             tenant_str = str(tenant_id)
             store_str = str(store_id)
             source_str = str(source_id)
             rev_int = int(revision)
+            source_mode_str = str(row_source_mode)
+            snapshot_ok = bool(row_snapshot_verified)
+            if source_mode_str == "web":
+                try:
+                    validate_external_web_url(source_uri)
+                except UnsafeSourceUrlError:
+                    snapshot_ok = False
             dt_eff_from = _require_aware_datetime(effective_from, "effective_from")
             dt_eff_until = _require_aware_datetime(effective_until, "effective_until")
             dt_approved_at = _require_aware_datetime(approved_at, "approved_at")
 
-            expected_payload = build_sync_approval_payload(
-                tenant_id=tenant_str,
-                store_id=store_str,
-                source_id=source_str,
-                revision=rev_int,
-                instance_id=row_instance_id,
-                dataset_id=dataset_id,
-                channel=channel,
-                service_id=service_id,
-                language=language,
-                purpose=purpose,
-                source_context_purpose=source_context_purpose,
-                visibility=visibility,
-                source_uri=source_uri,
-                source_hash=source_hash,
-                document_name=document_name,
-                effective_from=dt_eff_from,
-                effective_until=dt_eff_until,
-            )
-            approval_valid, _, approval_expiry = _verify_sync_approval(
-                self._ctx,
-                approval_id=str(approval_id),
-                expected_payload=expected_payload,
-                revision=rev_int,
-                check_time=check_time,
-                expected_approved_at=dt_approved_at,
-            )
+            if snapshot_ok:
+                try:
+                    expected_payload = build_sync_approval_payload(
+                        tenant_id=tenant_str,
+                        store_id=store_str,
+                        source_id=source_str,
+                        revision=rev_int,
+                        instance_id=row_instance_id,
+                        dataset_id=dataset_id,
+                        channel=channel,
+                        service_id=service_id,
+                        language=language,
+                        purpose=purpose,
+                        source_context_purpose=source_context_purpose,
+                        visibility=visibility,
+                        source_mode=source_mode_str,
+                        source_uri=source_uri,
+                        actual_source_uri=source_uri,
+                        source_hash=source_hash,
+                        document_name=document_name,
+                        effective_from=dt_eff_from,
+                        effective_until=dt_eff_until,
+                    )
+                    approval_valid, _, approval_expiry = _verify_sync_approval(
+                        self._ctx,
+                        approval_id=str(approval_id),
+                        expected_payload=expected_payload,
+                        revision=rev_int,
+                        check_time=check_time,
+                        expected_approved_at=dt_approved_at,
+                    )
+                except (ValueError, UnsafeSourceUrlError):
+                    approval_valid, approval_expiry = False, None
+                    snapshot_ok = False
+            else:
+                approval_valid, approval_expiry = False, None
             if approval_expiry is not None and approval_expiry < dt_eff_until:
                 if approval_expiry > dt_eff_from:
                     dt_eff_until = approval_expiry
@@ -2932,7 +3632,8 @@ class PostgresRagflowMappingStore:
                 scope_service_id=getattr(scope, "service_id", None),
             )
             consent_granted = (
-                bool(read_allowed)
+                snapshot_ok
+                and bool(read_allowed)
                 and bool(derive_index_allowed)
                 and bool(observed_ready)
                 and fact_ok
@@ -2957,7 +3658,8 @@ class PostgresRagflowMappingStore:
 
             indexed_doc: IndexedDocumentVersion | None = None
             if (
-                indexed_dataset_id is not None
+                snapshot_ok
+                and indexed_dataset_id is not None
                 and indexed_document_id is not None
                 and indexed_document_name is not None
                 and indexed_source_uri is not None

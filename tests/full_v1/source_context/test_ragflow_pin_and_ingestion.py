@@ -14,6 +14,7 @@ from connectors.ragflow.ingestion import (
     SyncHttpResponse,
     TenantInstanceBoundary,
     UnsafeSourceUrlError,
+    UnverifiedWebSnapshotError,
     validate_external_web_url,
 )
 from connectors.ragflow.pin import (
@@ -276,6 +277,22 @@ class TestRagflowIngestionConnector(unittest.TestCase):
         self.assertEqual(incomplete_status.data["document_id"], "")
         self.assertEqual(incomplete_status.data["dataset_id"], "")
         self.assertIsNone(incomplete_status.data["enabled"])
+
+        # get_document_status 缺 docs 鍵 → UNKNOWN / INVALID_DOCUMENT_LIST；docs=[] → FAILED / DOCUMENT_NOT_FOUND
+        bad_status_conn = RagflowIngestionConnector(
+            _boundary(),
+            transport=FakeTransport([
+                _json_response({"code": 0, "data": {}}),
+                _json_response({"code": 0, "data": {"docs": []}}),
+            ]),
+        )
+        missing_docs_res = bad_status_conn.get_document_status("ds-tenant-a", "doc-1")
+        self.assertEqual(missing_docs_res.status, "UNKNOWN")
+        self.assertEqual(missing_docs_res.reason, "INVALID_DOCUMENT_LIST")
+        self.assertTrue(missing_docs_res.retryable)
+        empty_docs_res = bad_status_conn.get_document_status("ds-tenant-a", "doc-1")
+        self.assertEqual(empty_docs_res.status, "FAILED")
+        self.assertEqual(empty_docs_res.reason, "DOCUMENT_NOT_FOUND")
 
         # 跨 dataset 阻擋
         with self.assertRaises(PermissionError):
@@ -555,12 +572,15 @@ class TestHoldoutBridgeAndPromptInjectionBoundary(unittest.TestCase):
         self.assertEqual(local_tr.requests[0].headers.get("X-Idempotency-Key"), op_key_a)
         self.assertIn(f'filename="{name_txt}"'.encode("utf-8"), local_tr.requests[0].body or b"")
 
-        # web 模式首次上傳亦攜帶綁定 op_key 之遠端檔名與 X-Idempotency-Key
+        # web 模式核准快照正例：提供與 source_hash 一致之 content_bytes，改送 multipart 快照位元組而非 ?type=web
+        web_bytes = b"<html><body>Check-in at 15:00</body></html>"
         web_payload = DocumentPayload(
             document_name="guide.html",
             source_uri="https://example.com/guide.html",
-            source_hash=sha256(b"web").hexdigest(),
+            source_hash=sha256(web_bytes).hexdigest(),
             mode="web",
+            content_bytes=web_bytes,
+            content_type="text/html",
             web_url="https://example.com/guide.html",
         )
         web_name = build_remote_document_name("guide.html", op_key_a)
@@ -570,8 +590,54 @@ class TestHoldoutBridgeAndPromptInjectionBoundary(unittest.TestCase):
             web_conn.upload_document("ds-tenant-a", web_payload, operation_key=op_key_a).status,
             "SUCCEEDED",
         )
+        self.assertNotIn("type=web", web_tr.requests[0].url)
         self.assertEqual(web_tr.requests[0].headers.get("X-Idempotency-Key"), op_key_a)
-        self.assertIn(web_name.encode("utf-8"), web_tr.requests[0].body or b"")
+        self.assertIn(f'filename="{web_name}"'.encode("utf-8"), web_tr.requests[0].body or b"")
+        self.assertIn(web_bytes, web_tr.requests[0].body or b"")
+
+        # web 模式未核實快照（content_bytes=None）必須拒絕且零外送
+        unverified_web = DocumentPayload(
+            document_name="guide.html",
+            source_uri="https://example.com/guide.html",
+            source_hash=sha256(web_bytes).hexdigest(),
+            mode="web",
+            web_url="https://example.com/guide.html",
+        )
+        self.assertFalse(unverified_web.snapshot_verified)
+        blocked_tr = FakeTransport([])
+        blocked_conn = RagflowIngestionConnector(_boundary(dataset_id="ds-tenant-a"), transport=blocked_tr)
+        with self.assertRaises(UnverifiedWebSnapshotError):
+            blocked_conn.upload_document("ds-tenant-a", unverified_web, operation_key=op_key_a)
+        self.assertEqual(blocked_tr.requests, [])
+
+        # local 帶 web_url、web source_uri != web_url、web 快照 hash 不符皆必須拒絕
+        with self.assertRaises(ValueError):
+            DocumentPayload(
+                document_name="checkin.txt",
+                source_uri="gs://travel-sources/checkin.txt",
+                source_hash=sha256(content).hexdigest(),
+                mode="local",
+                content_bytes=content,
+                web_url="https://example.com/guide.html",
+            )
+        with self.assertRaises(ValueError):
+            DocumentPayload(
+                document_name="guide.html",
+                source_uri="gs://travel-sources/checkin.txt",
+                source_hash=sha256(web_bytes).hexdigest(),
+                mode="web",
+                content_bytes=web_bytes,
+                web_url="https://example.com/guide.html",
+            )
+        with self.assertRaises(ValueError):
+            DocumentPayload(
+                document_name="guide.html",
+                source_uri="https://example.com/guide.html",
+                source_hash="0" * 64,
+                mode="web",
+                content_bytes=web_bytes,
+                web_url="https://example.com/guide.html",
+            )
 
         # list_documents 支援 page / page_size 參數驗證
         list_tr = FakeTransport([_json_response({"code": 0, "data": {"docs": []}})])

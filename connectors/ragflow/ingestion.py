@@ -80,6 +80,10 @@ class UnsafeSourceUrlError(ValueError, RagflowIngestionError):
     """來源 URL 違反 SSRF／安全協議白名單。"""
 
 
+class UnverifiedWebSnapshotError(ValueError, RagflowIngestionError):
+    """網頁來源缺少與 ``source_hash`` 一致之已驗證快照內容。"""
+
+
 def _require_non_empty(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} 必須為非空字串")
@@ -310,6 +314,8 @@ class DocumentPayload:
         if not isinstance(self.source_hash, str) or not _SHA256_RE.fullmatch(self.source_hash):
             raise ValueError("source_hash 必須為 64 碼小寫 SHA-256")
         if self.mode == "local":
+            if self.web_url is not None:
+                raise ValueError("local 模式不得指定 web_url")
             if not isinstance(self.content_bytes, (bytes, bytearray)) or not self.content_bytes:
                 raise ValueError("local 模式必須提供非空 content_bytes")
             actual = sha256(bytes(self.content_bytes)).hexdigest()
@@ -317,9 +323,33 @@ class DocumentPayload:
                 raise ValueError("content_bytes 與 source_hash 不一致")
             object.__setattr__(self, "content_bytes", bytes(self.content_bytes))
         elif self.mode == "web":
-            object.__setattr__(self, "web_url", validate_external_web_url(self.web_url))
+            clean_url = validate_external_web_url(self.web_url)
+            if self.source_uri != clean_url:
+                raise ValueError("web 模式之 source_uri 必須與 web_url 完全一致")
+            object.__setattr__(self, "web_url", clean_url)
+            if self.content_bytes is not None:
+                if not isinstance(self.content_bytes, (bytes, bytearray)) or not self.content_bytes:
+                    raise ValueError("web 模式快照 content_bytes 必須為非空位元組")
+                actual = sha256(bytes(self.content_bytes)).hexdigest()
+                if actual != self.source_hash:
+                    raise ValueError("web 模式快照 content_bytes 與 source_hash 不一致")
+                object.__setattr__(self, "content_bytes", bytes(self.content_bytes))
         else:
             raise ValueError(f"不支援的 upload mode: {self.mode}")
+
+    @property
+    def snapshot_verified(self) -> bool:
+        return self.content_bytes is not None
+
+    @property
+    def content_size(self) -> int | None:
+        return len(self.content_bytes) if self.content_bytes is not None else None
+
+    @property
+    def effective_source_uri(self) -> str:
+        if self.mode == "web" and self.web_url is not None:
+            return self.web_url
+        return self.source_uri
 
 
 @dataclass(frozen=True)
@@ -512,24 +542,19 @@ class RagflowIngestionConnector(Connector):
                 content_type=content_type,
                 extra_headers=extra_headers,
             )
-        assert payload.web_url is not None
-        boundary = f"----TravelRagflowWeb{uuid4().hex}"
-        body = b"".join(
-            [
-                f"--{boundary}\r\n".encode("ascii"),
-                b'Content-Disposition: form-data; name="name"\r\n\r\n',
-                upload_name.encode("utf-8"),
-                f"\r\n--{boundary}\r\n".encode("ascii"),
-                b'Content-Disposition: form-data; name="url"\r\n\r\n',
-                payload.web_url.encode("utf-8"),
-                f"\r\n--{boundary}--\r\n".encode("ascii"),
-            ]
+        if not payload.snapshot_verified or payload.content_bytes is None:
+            raise UnverifiedWebSnapshotError(
+                "web 來源必須提供與 source_hash 一致之已驗證快照 content_bytes，禁止未核實遠端即時抓取"
+            )
+        # 以已通過 SHA-256 驗證之快照位元組走 multipart 上傳，避免 RAGFlow 遠端自行即時抓取未核實內容。
+        body, content_type = _encode_multipart_file(
+            upload_name, payload.content_bytes, payload.content_type
         )
         return self._send_json(
             "POST",
-            f"/api/v1/datasets/{quote(ds, safe='')}/documents?type=web",
+            f"/api/v1/datasets/{quote(ds, safe='')}/documents",
             raw_body=body,
-            content_type=f"multipart/form-data; boundary={boundary}",
+            content_type=content_type,
             extra_headers=extra_headers,
         )
 
@@ -651,7 +676,11 @@ class RagflowIngestionConnector(Connector):
             return result
         raw_data = result.data.get("raw_data")
         docs = raw_data.get("docs") if isinstance(raw_data, Mapping) else None
-        if not isinstance(docs, list) or not docs:
+        if not isinstance(docs, list):
+            return SyncOperationResult(
+                "UNKNOWN", "INVALID_DOCUMENT_LIST", True, http_status=result.http_status
+            )
+        if not docs:
             return SyncOperationResult("FAILED", "DOCUMENT_NOT_FOUND", False, http_status=result.http_status)
         doc = docs[0]
         if not isinstance(doc, Mapping):
@@ -661,6 +690,8 @@ class RagflowIngestionConnector(Connector):
         raw_doc_id = doc.get("id")
         raw_ds = doc.get("dataset_id") if doc.get("dataset_id") is not None else doc.get("kb_id")
         enabled_val = doc.get("status") if "status" in doc else doc.get("enabled")
+        source_type = doc.get("source_type") if "source_type" in doc else doc.get("type")
+        content_sha256 = doc.get("content_sha256") if "content_sha256" in doc else doc.get("sha256")
         return SyncOperationResult(
             "SUCCEEDED",
             "OK",
@@ -673,6 +704,9 @@ class RagflowIngestionConnector(Connector):
                 "index_state": mapped_state,
                 "enabled": enabled_val,
                 "chunk_count": doc.get("chunk_count", 0),
+                "size": doc.get("size"),
+                "source_type": source_type,
+                "content_sha256": content_sha256,
                 "meta_fields": dict(doc.get("meta_fields") or {})
                 if isinstance(doc.get("meta_fields"), Mapping)
                 else {},
@@ -771,6 +805,7 @@ __all__ = [
     "SyncOperationResult",
     "TenantInstanceBoundary",
     "UnsafeSourceUrlError",
+    "UnverifiedWebSnapshotError",
     "UrllibSyncTransport",
     "build_remote_document_name",
     "default_sync_capability",
