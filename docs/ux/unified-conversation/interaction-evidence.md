@@ -36,7 +36,7 @@ log、provider receipt、operation receipt 與負向證據，本卡沒有取得�
 | --- | --- | --- | --- | --- |
 | UI-01 | `workspace`；`connect/switchStore/logout/revoke`；`SIGNED_OUT/LOADING/EXPIRED/DENIED` | J-01 | 非 J loop：切店、帳號、案件隔離測試；Python `journey_assertions.py::assert_j01` | 無範圍畫面、導覽、登入元件、手機與真實 session |
 | UI-02 | `onboarding/importSource/retry` | J-01 | J-01：`onboarding/importSource` | 無導入表單、來源讀取 UI、真實能力啟用 |
-| UI-03 | `home/propose` 定義 | J-04、J-11、J-13、J-15 | **未測 `home/propose`**；鍵盤僅 Python 合成 trace | 無總覽卡片、待辦排序、真實焦點管理 |
+| UI-03 | `home/propose` 定義；合法 proposal 進入 `WAITING_INPUT` | J-04、J-11、J-13、J-15 | adapter→WSGI：`test_client.py::test_application_client` 先以四種非法欄位拒絕，`sent.length === 2`（只有 context/home 兩個 GET，零 proposal POST），再送合法 `home/propose`，斷言 receipt 為 `WAITING_INPUT`；鍵盤僅 Python 合成 trace | 無總覽卡片、待辦排序、真實焦點管理；此 adapter 測試不是 J loop、DOM 或 browser |
 | UI-04 | `conversation/text/take-over/return-to-ai/link/unlink` | J-02、04、05、06、07、08、10、14、15 | J-02：`conversation/unlink`；其他列屬規格關聯，未由 J loop 以 conversation 操作 | 無多渠道 Timeline／訊息實際渲染 |
 | UI-05 | `voice/call/interrupt/resume/callback/verify`；`CHECK_ORIGINAL` | J-03、J-04、J-15 | J-03：`voice/interrupt`；J-04：`voice/resume`；Python `accessibility_assertions.py::assert_without_audio`、`test_without_audio_controls.py`（合成） | 無通話、轉接 receipt、audio player 與實機無音訊操作 |
 | UI-06 | `traveler/ask/correct/attach/accept/human/resume` 定義 | J-02、03、05、08 | 非 J loop：`traveler/ask`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無旅客入口、驗身及安全付款返回 UI |
@@ -44,8 +44,8 @@ log、provider receipt、operation receipt 與負向證據，本卡沒有取得�
 | UI-08 | `package/compare/select/consent/followUp` | J-06、07、09 | J-09：`package/consent` | 無四分項明細、期限與部分確認元件 |
 | UI-09 | `aftercare/refund/change/cancel/complain/redeliver`；未知時查核 | J-05、07、08、10 | J-07：`aftercare/change`；J-08：`aftercare/redeliver`；J-10：`aftercare/cancel` | 無售後／客訴畫面及退款／通知實際狀態 |
 | UI-10 | `works/schedule/pause/resume/stopSchedule` 定義 | J-11 | 非 J loop：`works/schedule`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version`。J-11 另為 `work/stop` | 無工作清單、篩選、排程控制與資料來源 |
-| UI-11 | `work/verify/report/stop/take-over/return-to-ai`；`SUBMITTING/RECEIVED/CHECK_ORIGINAL` | J-03、04、05、06、07、08、09、10、11、12、13、15、16 | J-11：`work/stop`；J-15：`work/take-over`；Python `assert_j11/assert_j15` 是合成 trace | 無工作詳情、分項結果或真實停復操作 |
-| UI-12 | `decision/choose/clarify/alternative` | J-06、07、09、10、11、12、15 | J-06：`decision/choose`；Python `assert_mobile_decision`／`test_mobile_decision_controls.py`（合成） | 無決策卡 DOM、實機小螢幕與觸控驗證 |
+| UI-11 | `work/verify/report/stop/take-over/return-to-ai`；`SUBMITTING/RECEIVED/CHECK_ORIGINAL` | J-03、04、05、06、07、08、09、10、11、12、13、15、16 | J-11：`work/stop`；J-15：`work/take-over`；另 adapter→WSGI 的 `test_client.py::test_application_client` 讀 `work`，以 `input` 補件，再以 `request-decision` 轉入可提交決策；Python `assert_j11/assert_j15` 是合成 trace | 無工作詳情、分項結果或真實停復操作；adapter sequence 不等於 injected-domain J loop 或 UI runtime |
+| UI-12 | `decision/choose/clarify/alternative`；adapter 的 `request-decision/submit` | J-06、07、09、10、11、12、15 | J-06：injected-domain `decision/choose`；另 adapter→WSGI 的 `test_client.py::test_application_client` 取得服務端 options、拒絕 fake option，並以服務端 revision／payload hash／nonce 提交 `submit` 至 `RUNNING`（與 injected `decision/choose` 分開）；Python `assert_mobile_decision`／`test_mobile_decision_controls.py`（合成） | 無決策卡 DOM、實機小螢幕與觸控驗證 |
 | UI-13 | `metrics/explain/improve`；`PARTIAL` | J-12、13 | J-12：`metrics/improve`；非 J loop 有缺資料投影 | 無四面向儀表板、口徑圖表或更新失敗畫面 |
 | UI-14 | `plan/compare/adjust/delegate/defer` | J-12、13 | J-13：`plan/delegate` | 無方案比較／授權內執行元件 |
 | UI-15 | `outcomes/recalculate/followUp` 定義 | J-12、13 | 非 J loop：`outcomes/recalculate`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無成效期間、樣本與歸因限制呈現 |
@@ -135,7 +135,8 @@ Node 與 repository checks 已在本輪退修文件寫入後重新執行；最�
 | --- | --- | --- | --- |
 | 第二輪最小重現 | `node --test --test-name-pattern='其餘群組可讀寫' tests/full_v1_interaction/interaction.test.mjs` | `PASS`，exit 0，1 pass／0 fail | 直接覆蓋第二輪退修所列八個 non-J route/action 的 read／缺欄拒絕／未授權拒絕／`edit`／`submit`／`body`／`version`；不含完整旅程或 UI runtime |
 | Node controller 旅程 | `node --test tests/full_v1_interaction/interaction.test.mjs`；Node 既有系統版本 | `PASS`，exit 0，48 pass／0 fail（第二輪修正後重跑） | 每條 J-01～16 各有正常與例外 injected-domain case，另有切店、焦點、stale token、UNKNOWN 與 route 測試；不含 UI runtime／外部 I/O |
-| adapter→WSGI 操作契約 | `/tmp/fv1-recovery-canary-review-venv/bin/python -m pytest tests/full_v1_interaction/test_client.py -vv`；Python `3.12.3`、pytest `8.3.4`、psycopg `3.2.3`、Node `v24.22.3` | `PASS`，exit 0；`test_application_client`、`test_interaction_journeys` 共 2 passed（23 個既有 `jsonschema.RefResolver` deprecation warnings） | Node adapter 經 Python `call()` 直接進 WSGI，驗證範圍見 [application review](application-review.md)；非 listener、production repository、DB 或 UI。系統 `/usr/bin/python3` 沒有 pytest，故不把無 venv 命令列為通過 |
+| adapter→WSGI 操作契約 | `/tmp/fv1-recovery-canary-review-venv/bin/python -m pytest tests/full_v1_interaction/test_client.py::test_application_client -vv`；Python `3.12.3`、pytest `8.3.4`、psycopg `3.2.3`、Node `v24.22.3` | `PASS`，exit 0；`test_application_client` 1 passed（執行整份 `test_client.py` 時另有 23 個既有 `jsonschema.RefResolver` deprecation warnings） | Node adapter 經 Python `call()` 直接進 WSGI，驗證範圍見 [application review](application-review.md)；非 listener、production repository、DB 或 UI。系統 `/usr/bin/python3` 沒有 pytest，故不把無 venv 命令列為通過 |
+| Node journey 重跑（pytest wrapper 為 `test_interaction_journeys`） | `node --test tests/full_v1_interaction/interaction.test.mjs`；Node `v24.22.3` | `PASS`，exit 0，48 pass／0 fail；同一輪以 pytest 跑 `test_interaction_journeys` 亦為 1 passed | injected domain 層；不是 adapter→WSGI、HTTP service、browser 或外部 connector |
 | 文件連結、原始檔與 prototype syntax | `python3 scripts/validate_repository.py` | `PASS`，exit 0；12 original files、1088 local links、5 JavaScript syntax checks（本輪重跑） | 此檢查明示不驗 browser UI、accessibility、DB、backend、external provider 或 deployment |
 | UI/J 編號靜態核對 | 本文件兩張對照表及 `google-design-specification.md` §7、§8 | `PASS`（人工逐列比對） | UI-01～23 與 J-01～16 全列；這是文件完整性，不是畫面或旅程驗收 |
 
@@ -149,8 +150,9 @@ provider 和正式驗收仍為 `NOT RUN`，需由擁有相應環境的後續工�
 `WAITING_INPUT`、決策 options、revision／payload hash／nonce／idempotency key 綁定、
 提交後 `RUNNING`，以及 partner／traveler 的可讀投影與 traveler 對 merchant work
 `DENIED`。本機 Node `v24.22.3` 的 controller suite 為 48 pass；具 pytest 的既有 venv
-以同一工作樹實跑 adapter→WSGI 測試為 2 passed。系統 `/usr/bin/python3` 沒有 `pytest`，
-所以只有列出完整 venv 路徑的命令可重跑此結果。相同未變更 source 的 #311 hosted validate
+以同一工作樹實跑 `test_application_client`（adapter→WSGI）為 1 passed，整份
+`test_client.py` 則由該項與 `test_interaction_journeys`（Node wrapper）構成 2 passed。
+系統 `/usr/bin/python3` 沒有 `pytest`，所以只有列出完整 venv 路徑的命令可重跑此結果。相同未變更 source 的 #311 hosted validate
 run `50719979396`（commit `684c7fc604a9522745b74d9efb6ddc72466c464d`）亦有
 `test_application_client`、`test_interaction_journeys` 各一項 `PASSED`；它是可追溯的 CI
 證據，並非本卡候選的 CI。Google 設計、完整 Timeline、實機／browser／裝置、真實 DB／provider
