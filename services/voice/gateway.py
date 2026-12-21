@@ -219,6 +219,7 @@ class TravelGateway:
 
     def request_transfer(self, tenant_id, provider_ref, destination):
         route, _ = self._current(tenant_id, provider_ref)
+        self._require_projected(tenant_id, provider_ref)
         with self.store.control(route) as (conn, voice):
             local = voice.request_transfer(conn, **route.local(), destination_ref=destination)
             return self.store.link_transfer(conn, route, local, lambda: self.boundary.request_transfer(
