@@ -96,8 +96,25 @@ def test_line_voice_http_replay_takeover(conn, stores, app_database_url):
     assert request("inbound", dict(data, signature="bad"))[0] == 403
     assert request("inbound", dict(data, provider="unknown"))[0] == 422
     assert request("inbound", data, token="south")[0] == 403
-    assert request("inbound", data)[1]["outcome"] == "CREATED"
-    assert request("inbound", dict(data, provider="voice"))[1]["outcome"] == "CREATED"
+    # 同一案兩個不同渠道並發，兩種提交順序都合法，但不能共用渠道序號或覆蓋彼此。
+    start = Barrier(2)
+
+    def receive(channel):
+        start.wait(timeout=10)
+        return request("inbound", dict(data, provider=channel))
+
+    with ThreadPoolExecutor(2) as workers:
+        results = list(workers.map(receive, ("line", "voice")))
+    assert [(status, result["outcome"]) for status, result in results] == [(202, "CREATED")] * 2
+    assert len({result["inbox_event_id"] for _, result in results}) == 2
+    assert providers["line"].acks == providers["voice"].acks == ["CREATED"]
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        from services.conversations.text import load_text_thread_state
+        events = load_text_thread_state(conn, thread_id=thread)["events"]
+        assert [e["sequence"] for e in events] == [1, 2]
+        assert {(e["session"]["id"], e["channel_sequence"]) for e in events} == {(line[0], 1), (voice[0], 1)}
+        assert all(e["case"] == ref(x, x["case"]) for e in events)
+        line_sequence = next(e["sequence"] for e in events if e["session"]["id"] == line[0])
     assert request("inbound", dict(data, provider="voice"))[1]["outcome"] == "DUPLICATE"
     assert request("inbound", dict(data, provider="voice", payload="changed"))[0] == 409
     assert providers["voice"].acks == ["CREATED", "DUPLICATE"]
@@ -112,7 +129,7 @@ def test_line_voice_http_replay_takeover(conn, stores, app_database_url):
         assert sorted(workers.map(send, range(2))) == ["CREATED", "DUPLICATE"]
     status, timeline = request("timeline")
     assert status == 200 and timeline["header"]["revision"] == 3
-    assert [e["sequence"] for e in timeline["events"]] == [1, 3]
+    assert [e["sequence"] for e in timeline["events"]] == [line_sequence, 3]
     assert request("timeline", token="south")[0] == 403
     assert request("audio")[1]["sessions"][0]["audio"]["access_status"] != "PLAYABLE"
     assert request("receipts") == (200, {"receipts": []})
