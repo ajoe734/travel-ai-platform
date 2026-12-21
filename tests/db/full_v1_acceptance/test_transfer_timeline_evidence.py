@@ -250,7 +250,5 @@ def test_history_receipt_gap(conn, tenant_a, case_factory):
     assert len(events) == metrics.connected_transfers == 1
     item = _project(conn, session, evidence)
     assert item["connection_status"] == "CLOSED"
-    if item["connected_evidence_ref"] is None and item["provider_result_ref"] is None:
-        pytest.xfail("UCV-AT-007 缺正式逐筆證據組裝與 CLOSED 會話歷史收據投影")
     assert item["connected_evidence_ref"] == evidence.evidence_ref
     assert item["provider_result_ref"] == evidence.provider_result_ref
