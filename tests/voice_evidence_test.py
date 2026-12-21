@@ -141,3 +141,58 @@ def test_duplicate_and_invalid_input(tmp_path):
     assert "duplicate_id" in report["gaps"][KEYS[0]]
     path.write_text('[{"id":"x","id":"y"}]')
     assert "duplicate_json_field" in run(path, 2)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("media_source", "SIP_TEST"), ("simulated", True), ("source_project", "DRTS"),
+])
+def test_conflicting_provenance(tmp_path, field, value):
+    path = bundle(tmp_path)
+    receipt = tmp_path / "native_voice_media.json"
+    write(receipt, {**json.loads(receipt.read_text()), field: value})
+    assert "unexpected_field" in run(path, 1)["gaps"]["native_voice_media"]
+
+
+@pytest.mark.parametrize(("field", "value", "issue"), [
+    ("channel_session_id", "text", "invalid_channel_session_id"),
+    ("event_id", "e1", "invalid_event_id"),
+    ("channel", "web", "missing_text_voice"),
+    ("owner_epoch", True, "invalid_owner_epoch"),
+])
+def test_channel_event_integrity(tmp_path, field, value, issue):
+    path = bundle(tmp_path)
+    receipt = tmp_path / "UCV-AT-006.json"
+    data = json.loads(receipt.read_text())
+    data["events"][1][field] = value
+    write(receipt, data)
+    assert any(item.endswith(issue) for item in run(path, 1)["gaps"]["UCV-AT-006"])
+
+
+def test_matching_foreign_claims_and_environment_drift(tmp_path):
+    path = bundle(tmp_path)
+    rows = json.loads(path.read_text())
+    for row, changes in zip(rows[1:], [
+        {"project": "drts-fleet-platform"}, {"environment": "production"},
+        {"data_source": "fixture"}, {"tenant_id": "tenant-b"},
+    ]):
+        row.update(changes)
+        receipt = tmp_path / row["receipt"]
+        write(receipt, {**json.loads(receipt.read_text()), **changes})
+    write(path, rows)
+    gaps = run(path, 1)["gaps"]
+    assert "invalid_project" in gaps["real_channels"]
+    assert "invalid_environment" in gaps["native_voice_media"]
+    assert "invalid_data_source" in gaps["ragflow_measurements"]
+    assert "tenant_scope_mismatch" in gaps["design_and_devices"]
+
+
+def test_missing_evidence_with_all_nineteen_rows_present(tmp_path):
+    path = bundle(tmp_path)
+    for key in KEYS:
+        receipt = tmp_path / f"{key}.json"
+        write(receipt, {**json.loads(receipt.read_text()), "refs": {}})
+    report = run(path, 1)
+    assert report["structurally_valid"] == list(CASES)
+    assert set(report["gaps"]) == set(KEYS)
+    for issues in report["gaps"].values():
+        assert any(item.startswith("missing_ref_") for item in issues)
