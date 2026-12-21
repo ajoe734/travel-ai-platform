@@ -16,7 +16,8 @@ QUOTE_FIELDS，沿用所在事件的租戶及案件。proposal_id、source_id、
 金額為最小單位十進位整數字串，幣別為三碼大寫，精度與來源版本均須保留。
 UCV-AT-004 對 PHONE、EMAIL 各列一組 contact_match 與 identity_resolution。
 兩者共用 Subject、conversation、channel_identity、challenge、工作階段與來源。
-新增識別碼用隨機 UUIDv4 代碼，不存聯絡值或其直接雜湊。contact_ref 與
+兩組獨立取樣，refs 各鍵、工作階段與新增識別碼均用不同的隨機 UUIDv4 代碼，
+不存聯絡值或其直接雜湊。contact_ref 與
 matched_contact_ref 表示同次比對的相等代碼。source_event_id 對來源 event_id，
 判決 event_id 對 refs.phone_decision 或 refs.email_decision，negative_result_ref
 對 refs.negative_result。依 IdentityChallenge 1.1 摘錄 ISSUED 且無驗證憑證的情境，
@@ -560,12 +561,18 @@ IDENTITY_FIELDS = {
 }
 # 對應 services/conversations/identity_link.py 的 PRIVATE_IDENTITY_ACCESS。
 PRIVATE_ACCESS = ("ORDER", "PAYMENT", "ADDRESS", "RECORDING", "INTERNAL_NOTE")
-TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+IDENTITY_TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
 def check_identity(events, refs):
     issues = []
     seen = set()
+    for name in UCV_REFS:
+        value = refs.get(name)
+        if not isinstance(value, str) or not IDENTITY_TOKEN.fullmatch(value) or value in seen:
+            issues.append("invalid_identity_ref_" + name)
+        else:
+            seen.add(value)
     for kind, ref in IDENTITY_REFS.items():
         source = events.get((kind, "contact_match"))
         decision = events.get((kind, "identity_resolution"))
@@ -581,7 +588,7 @@ def check_identity(events, refs):
             issues.append("invalid_identity_binding_" + kind)
         tokens = [source.get(k) for k in (*IDENTITY_SCOPE, "contact_ref", "channel_session_id")]
         tokens.append(decision.get("event_id"))
-        if any(not isinstance(t, str) or not TOKEN.fullmatch(t) for t in tokens):
+        if any(not isinstance(t, str) or not IDENTITY_TOKEN.fullmatch(t) for t in tokens):
             issues.append("invalid_identity_token_" + kind)
         elif len(set(tokens)) != len(tokens) or seen.intersection(tokens):
             issues.append("reused_identity_token_" + kind)
@@ -819,8 +826,9 @@ def check_travel(row, data, environment, tenant):
     required = REQUIRED_REFS.get(key, UCV_REFS)
     if key == "UCV-AT-004":
         required = (*UCV_REFS, *IDENTITY_REFS.values())
-        for value in (*refs.values(), *(data.get(k) for k in LINKS)):
-            if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value) or value.isdigit():
+        for value in (data.get(k) for k in LINKS):
+            if (not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value)
+                    or re.fullmatch(r"[0-9_-]+", value)):
                 issues.append("invalid_identity_ref")
                 break
     if refs.keys() - set(required):

@@ -70,6 +70,7 @@ def bundle(directory, simulated=False):
                 source_revision="rev-2", source_hash="d" * 64, citation="citation-a")
             line["line_query"] = dict(phone["phone_quote"], quote_event_id=phone["event_id"])
         if key == "UCV-AT-004":
+            refs.update({name: str(uuid4()) for name in voice.UCV_REFS})
             data["events"] = []
             for kind in ("PHONE", "EMAIL"):
                 source, decision, contact = (str(uuid4()) for _ in range(3))
