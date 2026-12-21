@@ -57,6 +57,12 @@ event_id 即各讀取憑證的同租戶 ID，對應 RESUME 的五個 *_read。�
 AgentContext 1.1 的 latest_events、binding.identity_grant、binding.work、
 work_revision、receipts 及來源變更證據，不存原文。RESUME 取得 AI_ACTIVE
 後，閘道 human_owner_released 的 refreshed_state_ref 必須指向 RESUME。
+UCV-AT-009 各取一筆 TRANSCRIPT 來源與 timeline_projection 收據，順序不限。
+後者 event_id 對 refs.negative_result，transcript_event_id 對來源 event_id。
+兩筆均摘錄同一版事件與同一通話，content_ref 攤平為同租戶 UUIDv4 代碼。
+viewer 只摘錄本次有效權限，restricted 表示可見性集合包含 restricted。
+recording_access 只摘錄同事件錄音的狀態與政策、同意有效性，audio 保留投影的
+拒絕結果及空 audio_ref。不得附逐字稿、音檔、播放連結或原始同意資料。
 UCV-AT-011 每份收據追蹤一個已驗證來源。verified_ingress 的 event_id 是各次
 投遞紀錄 ID，須有一次 CREATED 及至少一次 DUPLICATE，均為 commit 後 ACK。
 依 ADR 0007，租戶、環境沿用本列，SOURCE_FIELDS 取自相同 inbox capture，
@@ -606,6 +612,60 @@ def check_identity(events, refs):
     return issues
 
 
+TRANSCRIPT_FIELDS = ("schema_version", "aggregate_version", "visibility", "retention", "content_ref")
+MEDIA_ACCESS_FIELDS = {
+    "TRANSCRIPT": TRANSCRIPT_FIELDS,
+    "timeline_projection": (*TRANSCRIPT_FIELDS, "transcript_event_id", "content_available",
+                            "viewer", "recording_access", "audio"),
+}
+
+
+def exact_snapshot(value, **expected):
+    # Python 的 0/1 與 False/True 相等，收據的 JSON 型別也必須一致。
+    return (isinstance(value, dict) and value.keys() == expected.keys()
+            and all(type(value[k]) is type(v) and value[k] == v for k, v in expected.items()))
+
+
+def check_media_access(events, receipt):
+    issues = []
+    source = events.get("TRANSCRIPT")
+    projection = events.get("timeline_projection")
+    if not source:
+        issues.append("missing_transcript")
+    if not projection:
+        issues.append("missing_audio_denial")
+    if issues:
+        return issues
+
+    refs = receipt.get("refs")
+    scope = (*TRANSCRIPT_FIELDS, "channel", "channel_session_id", "media_source", "owner_epoch")
+    if (any(source.get(k) != projection.get(k) for k in scope)
+            or projection.get("transcript_event_id") != source.get("event_id")
+            or not isinstance(refs, dict) or projection.get("event_id") != refs.get("negative_result")):
+        issues.append("media_access_binding_mismatch")
+    content = source.get("content_ref")
+    version = source.get("aggregate_version")
+    if (source.get("schema_version") != "1.1" or type(version) is not int or version < 1
+            or type(projection.get("aggregate_version")) is not int
+            or source.get("visibility") != "restricted" or source.get("retention") != "RETAINED"
+            or not isinstance(content, str) or not IDENTITY_TOKEN.fullmatch(content)
+            or projection.get("content_available") is not True):
+        issues.append("invalid_transcript_projection")
+    tenant = receipt.get("tenant_id")
+    if not exact_snapshot(projection.get("viewer"), tenant_id=tenant, can_read=True,
+                          restricted=True, can_view_transcript=True, can_play_audio=False,
+                          audio_access_purpose=None):
+        issues.append("invalid_media_viewer")
+    if not exact_snapshot(projection.get("recording_access"), tenant_id=tenant,
+                          session_id=source.get("channel_session_id"), event_id=source.get("event_id"),
+                          recording_status="RECORDING", retention="RETAINED",
+                          policy_permitted=True, consent_valid=True):
+        issues.append("invalid_recording_access")
+    if not exact_snapshot(projection.get("audio"), access_status="DENIED", playable=False, audio_ref=None):
+        issues.append("invalid_audio_denial")
+    return issues
+
+
 def check_events(key, receipt, simulated):
     issues = []
     for field in LINKS:
@@ -614,6 +674,9 @@ def check_events(key, receipt, simulated):
     events = receipt.get("events")
     if not isinstance(events, list) or not events:
         issues.append("missing_events")
+        if key == "UCV-AT-009":
+            issues.append("missing_voice")
+            issues.extend(check_media_access({}, receipt))
         if key == "UCV-AT-002":
             issues.extend(check_quotes({}))
         if key == "UCV-AT-011":
@@ -621,6 +684,7 @@ def check_events(key, receipt, simulated):
         return issues
     identity_events = {}
     handback_events = {}
+    media_events = {}
     replay_events = []
     reconciliation_events = {}
     transfer_events = {}
@@ -693,6 +757,15 @@ def check_events(key, receipt, simulated):
                 if role in handback_events:
                     issues.append("duplicate_" + role)
                 handback_events[role] = event
+        if key == "UCV-AT-009":
+            role = event.get("event_type")
+            if channel not in MEDIA or not isinstance(role, str) or role not in MEDIA_ACCESS_FIELDS:
+                issues.append(prefix + "invalid_media_access_event")
+            else:
+                allowed_fields.update({"event_type", *MEDIA_ACCESS_FIELDS[role]})
+                if role in media_events:
+                    issues.append("duplicate_" + role)
+                media_events[role] = event
         if key == "UCV-AT-011":
             role = event.get("event_type")
             if not isinstance(role, str) or role not in REPLAY_FIELDS:
@@ -735,8 +808,10 @@ def check_events(key, receipt, simulated):
     elif key == "UCV-AT-008":
         refs = receipt.get("refs")
         issues.extend(check_handback(handback_events, refs if isinstance(refs, dict) else {}))
-    elif key == "UCV-AT-009" and not channels.intersection(MEDIA):
-        issues.append("missing_voice")
+    elif key == "UCV-AT-009":
+        if not channels.intersection(MEDIA):
+            issues.append("missing_voice")
+        issues.extend(check_media_access(media_events, receipt))
     elif key == "UCV-AT-011":
         issues.extend(check_replay(replay_events, receipt.get("refs")))
     return issues

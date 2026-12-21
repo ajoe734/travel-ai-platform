@@ -124,5 +124,7 @@ def test_009_still_requires_media(tmp_path):
     key = "UCV-AT-009"
     data = json.loads((tmp_path / f"{key}.json").read_text())
     assert voice.check_events(key, data, False) == []
-    data["events"].pop()
-    assert voice.check_events(key, data, False) == ["missing_voice"]
+    for event in data["events"]:
+        event["channel"] = "line"
+        del event["media_source"]
+    assert "missing_voice" in voice.check_events(key, data, False)
