@@ -59,8 +59,9 @@ thread/session ingress 或新渠道的實作範本。預設值仍為 app-role �
 ## 驗收與目前證據
 
 本輪修復基線為被 reopen 的候選
-`93e77899059a5df1cb23e32cd481d51683e1f568`。以下表格保留該候選的舊證據；本輪
-尚未建立新 candidate，不能將本機 skip 或舊 CI 當成 hosted PostgreSQL 通過。
+`93e77899059a5df1cb23e32cd481d51683e1f568`；正式 receiver probe 實作 anchor 為
+`3befafb780dc24cb94cc35600740e5135bedf6a3`。以下表格保留舊 finding 與本輪可重跑
+證據；本機 skip 或舊 CI 均不能當成 hosted PostgreSQL 通過。
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
