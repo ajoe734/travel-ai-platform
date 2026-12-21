@@ -149,7 +149,9 @@ def test_latest_revision_race_rechecks_submit_and_delivery_separately(
     with full_v1.store_transaction(conn, **store):
         link, binding = _prepared(conn, north)
     ready, submit_finished, revocation_committed = Barrier(2), Barrier(2), Barrier(2)
-    callbacks = []
+    # Keep the attempted boundaries separate from effect callbacks: an empty
+    # callback list alone cannot establish that the submit path was exercised.
+    boundaries, callbacks = [], []
 
     with full_v1.store_transaction(conn, **store):
         event = _event(north, session=binding["session"]["id"], grant=link["identity_grant"])
@@ -182,20 +184,40 @@ def test_latest_revision_race_rechecks_submit_and_delivery_separately(
                 # The submit boundary was valid before the distinct revoke
                 # transaction commits.  Delivery is a new boundary and must
                 # re-read after that commit.
+                boundaries.append("submit")
                 submit_or_deliver(binding, tenant_id=north["store"], read_current=reader,
                                   perform=lambda: callbacks.append("submit"))
                 submit_finished.wait(timeout=10)
             revocation_committed.wait(timeout=10)
-            with pytest.raises(IdentityLinkDenied):
-                submit_or_deliver(binding, tenant_id=north["store"], read_current=reader,
-                                  perform=lambda: callbacks.append("delivery"))
+            # When revocation commits before either effect boundary, exercise
+            # both submit and delivery.  Each call traverses
+            # submit_or_deliver -> authorize_current_link -> reader and must
+            # stop before its callback.
+            for boundary in (("submit", "submit"), ("delivery", "delivery")):
+                if order == "reader_finishes_first" and boundary[0] == "submit":
+                    continue
+                boundaries.append(boundary[0])
+                with pytest.raises(IdentityLinkDenied):
+                    submit_or_deliver(binding, tenant_id=north["store"], read_current=reader,
+                                      perform=lambda boundary=boundary: callbacks.append(boundary[1]))
 
     with ThreadPoolExecutor(max_workers=2) as workers:
         list(workers.map(lambda fn: fn(), (revoke, submit)))
+    assert boundaries == ["submit", "delivery"]
     assert callbacks == (["submit"] if order == "reader_finishes_first" else [])
     with full_v1.store_transaction(conn, **store):
         assert conn.execute("SELECT revision,status FROM identity_link ORDER BY revision").fetchall() == [
             (1, "VERIFIED"), (2, "REVOKED" if mutation == "revoked" else "VERIFIED")]
+        if mutation == "reverified_with_same_proof":
+            # This binding now has the latest revision and the same proof, so
+            # _check_identity alone would accept it.  The reader must still
+            # reject the retained revision-1 grant before that shared gate.
+            latest_binding = dict(binding, link_revision=2)
+            with pytest.raises(IdentityLinkDenied):
+                authorize_current_link(
+                    latest_binding, tenant_id=north["store"],
+                    read_current=PostgresIdentityLinkReader(conn, latest_binding),
+                )
         assert conn.execute("SELECT count(*) FROM conversation_event").fetchone() == (1,)
         # replay uses the same current grant/revision rule and retains the
         # immutable event while withholding it from the stale binding.
@@ -206,20 +228,49 @@ def test_split_reconnect_and_new_account_preserve_history_but_deny_old_binding(c
     actor, north, _ = scenario
     with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
         thread = uid()
-        session, conversation = _room(conn, north, thread=thread, status="CLOSED")
+        session, conversation = _room(conn, north, thread=thread)
         link = _grant(conn, north, session=session, conversation=conversation)
         binding = _binding(link, session=session, thread=thread)
-        with pytest.raises(PermissionError):
-            PostgresIdentityLinkReader(conn, binding).read()
-        # An independent split link is usable; the closed session/grant is retained.
+        event = _event(north, session=session, grant=link["identity_grant"])
+        account = conn.execute(
+            "SELECT account_id FROM channel_session WHERE id=%s", (session,),
+        ).fetchone()[0]
+        assert conversations.append_event(
+            conn, thread_id=thread, account_id=account, expected_revision=0, event=event,
+        ) == "CREATED"
+        assert _replay(conn, binding) == [{"event_id": event["event_id"], "sequence": 1,
+                                           "event_type": "INBOUND_MESSAGE", "content_ref": event["content_ref"]}]
+
+        # The wrong old link is append-only revoked before a separate account
+        # reconnects.  The old grant and its event remain durable, but cannot
+        # authorize either a new submit or delivery.
+        full_v1.append_identity(
+            conn, dict(link["identity"], revision=2, status="REVOKED",
+                       revocation=ref(north["store"], uid())),
+            case_id=north["case"],
+        )
+        old_callbacks = []
+        for boundary in ("submit", "delivery"):
+            with pytest.raises(IdentityLinkDenied):
+                submit_or_deliver(binding, tenant_id=north["store"],
+                                  read_current=PostgresIdentityLinkReader(conn, binding),
+                                  perform=lambda boundary=boundary: old_callbacks.append(boundary))
+        assert old_callbacks == []
+        assert _replay(conn, binding) == []
+
+        # A newly established account/link is independent and remains usable.
         active_link, active_binding = _prepared(conn, north)
         delivered = []
         submit_or_deliver(active_binding, tenant_id=north["store"],
                           read_current=PostgresIdentityLinkReader(conn, active_binding),
                           perform=lambda: delivered.append("once"))
         assert delivered == ["once"]
-        assert conn.execute("SELECT count(*) FROM identity_link").fetchone() == (2,)
+        assert conn.execute("SELECT count(*) FROM identity_link").fetchone() == (3,)
         assert conn.execute("SELECT count(*) FROM session_grant").fetchone() == (2,)
+        assert conn.execute(
+            "SELECT grant_id::text,thread_id::text,session_id::text FROM conversation_event WHERE id=%s",
+            (event["event_id"],),
+        ).fetchone() == (link["identity_grant"]["id"], thread, session)
         assert link["identity_grant"] != active_link["identity_grant"]
         assert binding["channel_identity"] != active_binding["channel_identity"]
         assert binding["session"] != active_binding["session"]
