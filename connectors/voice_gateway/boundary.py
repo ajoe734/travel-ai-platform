@@ -83,6 +83,44 @@ CAP_TRANSPORT_MAP: dict[TransportKind, str] = {
     TransportKind.WEBRTC: "voice.gateway.transport.webrtc",
 }
 
+ALLOWED_MEDIA_EVENT_KINDS: frozenset[str] = frozenset(
+    {
+        "session_admitted",
+        "media_start",
+        "session_ready",
+        "response_started",
+        "audio_output",
+        "audio_output_done",
+        "media_xoff",
+        "media_xon",
+        "playback_flushed",
+        "playback_confirmed",
+        "input_speech_started",
+        "input_speech_stopped",
+        "input_transcript",
+        "barge_in_truncated",
+        "response_cancelled",
+        "response_terminal",
+        "tool_proposal",
+        "tool_result_submitted",
+        "application_event_appended",
+        "reconnecting",
+        "reconnected",
+        "disconnected",
+        "ended",
+        "diagnostic",
+        "error",
+    }
+)
+
+_PENDING_TRANSFER_STATES: frozenset[TransferState] = frozenset(
+    {
+        TransferState.REQUESTED,
+        TransferState.RESERVED,
+        TransferState.RINGING,
+    }
+)
+
 FORBIDDEN_MODEL_ARG_KEYS: frozenset[str] = frozenset(
     {
         "tenant_id",
@@ -285,8 +323,9 @@ class VoiceGatewayBoundary(Connector):
         self._pending_grants: dict[str, _PendingGrant] = {}
         self._sessions: dict[str, _SessionSlot] = {}
         self._idempotency = IdempotencyStore()
-        self._operations: dict[str, tuple[str, str, ToolExecutionResult]] = {}
+        self._operations: dict[tuple[str, str, str], tuple[str, str, ToolExecutionResult]] = {}
         self._callbacks: list[CallbackRecord] = []
+        self._callback_delivery_failures: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------
     # Catalog registration
@@ -362,6 +401,101 @@ class VoiceGatewayBoundary(Connector):
             )
         return slot
 
+    def _has_pending_transfer(self, slot: _SessionSlot) -> bool:
+        if slot.active_transfer_id is None:
+            return False
+        transfer = slot.transfers.get(slot.active_transfer_id)
+        return transfer is not None and transfer.state in _PENDING_TRANSFER_STATES
+
+    def _store_operation_receipt(
+        self,
+        tenant_id: str,
+        catalog_id: str,
+        op_ref: str,
+        result: ToolExecutionResult,
+    ) -> None:
+        self._operations[(tenant_id, catalog_id, op_ref)] = (tenant_id, catalog_id, result)
+
+    def _lookup_operation_receipt(
+        self,
+        tenant_id: str,
+        catalog_id: str,
+        operation_ref: str,
+    ) -> ToolExecutionResult:
+        entry = self._operations.get((tenant_id, catalog_id, operation_ref))
+        if entry is not None:
+            owner_tenant, owner_catalog, result = entry
+            if owner_tenant != tenant_id:
+                raise TenantIsolationError("CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant")
+            if owner_catalog != catalog_id:
+                raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
+            return result
+        for other_tenant, other_catalog, other_ref in self._operations:
+            if other_ref == operation_ref:
+                if other_tenant != tenant_id:
+                    raise TenantIsolationError("CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant")
+                if other_catalog != catalog_id:
+                    raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
+        raise OperationConflictError("OPERATION_NOT_FOUND", f"operation {operation_ref} not found")
+
+    def _transition_to_disconnected(
+        self,
+        slot: _SessionSlot,
+        *,
+        reason: str,
+        now: datetime,
+        event_type: str = "disconnected",
+    ) -> dict[str, Any]:
+        flush = slot.fence.flush_for_barge_in(f"{event_type}:{reason}")
+        # Preserves control_owner (especially HUMAN), pending transfers, and accepted operations.
+        slot.record = replace(
+            slot.record,
+            state=SessionState.DISCONNECTED,
+            session_version=slot.record.session_version + 1,
+        )
+        self._emit_callback(
+            slot=slot,
+            event_type=event_type,
+            correlation_ref=f"session:{slot.record.voice_session_id}:gen:{slot.record.connection_generation}",
+            payload={
+                "reason": reason,
+                "control_owner_preserved": slot.record.control_owner.value,
+                "owner_epoch": slot.record.owner_epoch,
+                "active_transfer_id": slot.active_transfer_id,
+                "flushed_queued_audio_ms": flush["discarded_queued_audio_ms"],
+            },
+            now=now,
+        )
+        return flush
+
+    def _transition_to_closed(
+        self,
+        slot: _SessionSlot,
+        *,
+        reason: str,
+        now: datetime,
+    ) -> dict[str, Any]:
+        flush = slot.fence.flush_for_barge_in(f"ended:{reason}")
+        slot.record = replace(
+            slot.record,
+            state=SessionState.CLOSED,
+            session_version=slot.record.session_version + 1,
+        )
+        self._emit_callback(
+            slot=slot,
+            event_type="session_ended",
+            correlation_ref=f"session:{slot.record.voice_session_id}:gen:{slot.record.connection_generation}",
+            payload={
+                "reason": reason,
+                "control_owner_preserved": slot.record.control_owner.value,
+                "owner_epoch": slot.record.owner_epoch,
+                "active_transfer_id": slot.active_transfer_id,
+                "flushed_queued_audio_ms": flush["discarded_queued_audio_ms"],
+            },
+            now=now,
+        )
+        return flush
+
     def _emit_callback(
         self,
         *,
@@ -385,7 +519,22 @@ class VoiceGatewayBoundary(Connector):
         )
         self._callbacks.append(cb)
         if catalog.callback_sink is not None:
-            catalog.callback_sink(cb)
+            try:
+                catalog.callback_sink(cb)
+            except Exception as exc:
+                self._callback_delivery_failures.append(
+                    {
+                        "callback_id": cb.callback_id,
+                        "tenant_id": cb.tenant_id,
+                        "catalog_id": cb.catalog_id,
+                        "voice_session_id": cb.voice_session_id,
+                        "event_type": cb.event_type,
+                        "correlation_ref": cb.correlation_ref,
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc),
+                        "occurred_at": cb.occurred_at,
+                    }
+                )
         return cb
 
     # ------------------------------------------------------------------
@@ -418,21 +567,43 @@ class VoiceGatewayBoundary(Connector):
         if type(admission_epoch) is not int or admission_epoch < 1:
             raise SessionAuthorityError("INVALID_ADMISSION_EPOCH", "admission_epoch must be >= 1")
 
-        # Reject regression against existing grant or active session for the same id.
+        # Reject cross-tenant/cross-catalog takeover and epoch regression for the same session id.
         existing_slot = self._sessions.get(voice_session_id)
-        if existing_slot is not None and admission_epoch <= existing_slot.record.admission_epoch:
-            raise SessionAuthorityError(
-                "STALE_ADMISSION_EPOCH",
-                f"admission_epoch {admission_epoch} must exceed {existing_slot.record.admission_epoch}",
-            )
-        for pending in self._pending_grants.values():
-            if pending.grant.voice_session_id == voice_session_id and not pending.consumed:
-                if admission_epoch <= pending.grant.admission_epoch:
+        if existing_slot is not None:
+            if existing_slot.record.tenant_id != tenant_id:
+                raise TenantIsolationError(
+                    "CROSS_TENANT_SESSION_ADMISSION",
+                    f"tenant {tenant_id} cannot supersede session {voice_session_id} owned by another tenant",
+                )
+            if existing_slot.record.catalog_id != catalog_id:
+                raise CatalogIsolationError(
+                    "CROSS_CATALOG_SESSION_ADMISSION",
+                    f"catalog {catalog_id} cannot supersede session {voice_session_id} owned by another catalog",
+                )
+            if admission_epoch <= existing_slot.record.admission_epoch:
+                raise SessionAuthorityError(
+                    "STALE_ADMISSION_EPOCH",
+                    f"admission_epoch {admission_epoch} must exceed {existing_slot.record.admission_epoch}",
+                )
+        existing_pending = self._pending_grants.get(voice_session_id)
+        if existing_pending is not None:
+            if existing_pending.grant.tenant_id != tenant_id:
+                raise TenantIsolationError(
+                    "CROSS_TENANT_SESSION_ADMISSION",
+                    f"tenant {tenant_id} cannot supersede pending grant for session {voice_session_id}",
+                )
+            if existing_pending.grant.catalog_id != catalog_id:
+                raise CatalogIsolationError(
+                    "CROSS_CATALOG_SESSION_ADMISSION",
+                    f"catalog {catalog_id} cannot supersede pending grant for session {voice_session_id}",
+                )
+            if not existing_pending.consumed:
+                if admission_epoch <= existing_pending.grant.admission_epoch:
                     raise SessionAuthorityError(
                         "STALE_ADMISSION_EPOCH",
-                        f"admission_epoch {admission_epoch} must exceed {pending.grant.admission_epoch}",
+                        f"admission_epoch {admission_epoch} must exceed {existing_pending.grant.admission_epoch}",
                     )
-                pending.superseded = True
+                existing_pending.superseded = True
 
         current = now or _utc_now()
         expires_at = current + timedelta(seconds=self._grant_ttl_seconds)
@@ -469,6 +640,22 @@ class VoiceGatewayBoundary(Connector):
         pending = self._pending_grants.get(voice_session_id)
         if pending is None:
             raise SessionAuthorityError("GRANT_NOT_FOUND", f"no admission grant for session {voice_session_id}")
+        if pending.grant.tenant_id != tenant_id:
+            raise TenantIsolationError("CROSS_TENANT_GRANT", "grant tenant mismatch")
+        if pending.grant.catalog_id != catalog_id:
+            raise CatalogIsolationError("CROSS_CATALOG_GRANT", "grant catalog mismatch")
+        existing_slot = self._sessions.get(voice_session_id)
+        if existing_slot is not None:
+            if existing_slot.record.tenant_id != tenant_id:
+                raise TenantIsolationError(
+                    "CROSS_TENANT_SESSION_ACCESS",
+                    f"tenant {tenant_id} cannot access session {voice_session_id}",
+                )
+            if existing_slot.record.catalog_id != catalog_id:
+                raise CatalogIsolationError(
+                    "CROSS_CATALOG_SESSION_ACCESS",
+                    f"catalog {catalog_id} cannot access session {voice_session_id}",
+                )
         if not hmac.compare_digest(pending.grant.grant_token, grant_token):
             raise SessionAuthorityError("GRANT_TOKEN_INVALID", "admission grant token mismatch")
         if pending.superseded:
@@ -478,10 +665,6 @@ class VoiceGatewayBoundary(Connector):
         current = now or _utc_now()
         if current >= pending.expires_at:
             raise SessionAuthorityError("GRANT_EXPIRED", "admission grant has expired")
-        if pending.grant.tenant_id != tenant_id:
-            raise TenantIsolationError("CROSS_TENANT_GRANT", "grant tenant mismatch")
-        if pending.grant.catalog_id != catalog_id:
-            raise CatalogIsolationError("CROSS_CATALOG_GRANT", "grant catalog mismatch")
 
         validate_transport_start(pending.grant.transport, media_start_payload)
         pending.consumed = True
@@ -552,11 +735,12 @@ class VoiceGatewayBoundary(Connector):
             raise SessionAuthorityError("SESSION_CLOSED", "cannot reconnect a closed session")
         slot.fence.flush_for_barge_in("reconnect")
         next_gen = slot.record.connection_generation + 1
-        next_state = (
-            SessionState.HUMAN_CONTROLLED
-            if slot.record.control_owner is ControlOwner.HUMAN
-            else SessionState.ACTIVE
-        )
+        if slot.record.control_owner is ControlOwner.HUMAN:
+            next_state = SessionState.HUMAN_CONTROLLED
+        elif self._has_pending_transfer(slot):
+            next_state = SessionState.TRANSFERRING
+        else:
+            next_state = SessionState.ACTIVE
         slot.record = replace(
             slot.record,
             connection_generation=next_gen,
@@ -571,6 +755,8 @@ class VoiceGatewayBoundary(Connector):
                 "connection_generation": next_gen,
                 "owner_epoch": slot.record.owner_epoch,
                 "control_owner": slot.record.control_owner.value,
+                "state": next_state.value,
+                "active_transfer_id": slot.active_transfer_id,
             },
             now=now or _utc_now(),
         )
@@ -586,25 +772,9 @@ class VoiceGatewayBoundary(Connector):
         now: datetime | None = None,
     ) -> VoiceSessionRecord:
         slot = self._require_session(tenant_id, catalog_id, voice_session_id)
-        flush = slot.fence.flush_for_barge_in(f"disconnect:{reason}")
-        # Preserves control_owner (especially HUMAN) and all pending/accepted operations.
-        slot.record = replace(
-            slot.record,
-            state=SessionState.DISCONNECTED,
-            session_version=slot.record.session_version + 1,
-        )
-        self._emit_callback(
-            slot=slot,
-            event_type="disconnected",
-            correlation_ref=f"session:{voice_session_id}:gen:{slot.record.connection_generation}",
-            payload={
-                "reason": reason,
-                "control_owner_preserved": slot.record.control_owner.value,
-                "owner_epoch": slot.record.owner_epoch,
-                "flushed_queued_audio_ms": flush["discarded_queued_audio_ms"],
-            },
-            now=now or _utc_now(),
-        )
+        if slot.record.state is SessionState.CLOSED:
+            raise SessionAuthorityError("SESSION_CLOSED", "session is already closed")
+        self._transition_to_disconnected(slot, reason=reason, now=now or _utc_now())
         return slot.record
 
     def get_session(
@@ -637,6 +807,36 @@ class VoiceGatewayBoundary(Connector):
             raise MediaContractError(
                 "REAL_MEDIA_NOT_ENABLED",
                 "REAL_MEDIA_CARRIER events are rejected in development/mock gateway mode",
+            )
+        if event.kind not in ALLOWED_MEDIA_EVENT_KINDS:
+            raise MediaContractError(
+                "UNSUPPORTED_EVENT_KIND",
+                f"unsupported event kind: {event.kind!r}",
+            )
+        if event.transport != slot.record.transport:
+            raise MediaContractError(
+                "TRANSPORT_MISMATCH",
+                f"event transport {event.transport.value} does not match session transport {slot.record.transport.value}",
+            )
+        if slot.record.state is SessionState.CLOSED:
+            raise MediaContractError(
+                "SESSION_CLOSED",
+                f"session {slot.record.voice_session_id} is closed",
+            )
+        if event.connection_generation > slot.record.connection_generation:
+            raise MediaContractError(
+                "INVALID_CONNECTION_GENERATION",
+                f"event connection_generation {event.connection_generation} exceeds current {slot.record.connection_generation}",
+            )
+        if event.owner_epoch > slot.record.owner_epoch:
+            raise MediaContractError(
+                "INVALID_OWNER_EPOCH",
+                f"event owner_epoch {event.owner_epoch} exceeds current {slot.record.owner_epoch}",
+            )
+        if slot.record.state is SessionState.DISCONNECTED and event.kind not in ("disconnected", "ended", "error"):
+            raise MediaContractError(
+                "SESSION_DISCONNECTED",
+                f"session {slot.record.voice_session_id} is disconnected; reconnect before sending {event.kind}",
             )
         current = now or _utc_now()
 
@@ -756,6 +956,57 @@ class VoiceGatewayBoundary(Connector):
         if event.kind == "tool_proposal":
             return self._handle_tool_proposal(slot, event, current)
 
+        if event.kind == "disconnected":
+            if slot.record.state is SessionState.DISCONNECTED:
+                return {
+                    "status": "diagnostic",
+                    "code": "session_already_disconnected",
+                    "dispatched": False,
+                    "kind": "disconnected",
+                    "session_state": SessionState.DISCONNECTED.value,
+                }
+            flush = self._transition_to_disconnected(
+                slot,
+                reason=str(event.payload.get("reason") or "media_disconnected"),
+                now=current,
+            )
+            return {
+                "status": "ok",
+                "dispatched": False,
+                "kind": "disconnected",
+                "session_state": slot.record.state.value,
+                "flushed_queued_audio_ms": flush["discarded_queued_audio_ms"],
+            }
+
+        if event.kind == "reconnecting":
+            flush = self._transition_to_disconnected(
+                slot,
+                reason=str(event.payload.get("reason") or "media_reconnecting"),
+                now=current,
+                event_type="reconnecting",
+            )
+            return {
+                "status": "ok",
+                "dispatched": False,
+                "kind": "reconnecting",
+                "session_state": slot.record.state.value,
+                "flushed_queued_audio_ms": flush["discarded_queued_audio_ms"],
+            }
+
+        if event.kind == "ended":
+            flush = self._transition_to_closed(
+                slot,
+                reason=str(event.payload.get("reason") or "media_ended"),
+                now=current,
+            )
+            return {
+                "status": "ok",
+                "dispatched": False,
+                "kind": "ended",
+                "session_state": slot.record.state.value,
+                "flushed_queued_audio_ms": flush["discarded_queued_audio_ms"],
+            }
+
         if event.kind == "error":
             self._emit_callback(
                 slot=slot,
@@ -808,9 +1059,26 @@ class VoiceGatewayBoundary(Connector):
                 f"tool {tool_name} param mismatch: missing={missing}, extra={extra}",
             )
 
-        # Handoff wait & human control gating for mutating/prepare tools.
+        # Handoff wait & human control gating.
+        if slot.record.control_owner not in tool_def.allowed_owners:
+            rejected = ToolExecutionResult(
+                tool_name=tool_name,
+                outcome=ToolOutcome.REJECTED,
+                correlation_ref=event.call_id or event.event_id,
+                operation_ref=None,
+                business_operation_key=business_operation_key,
+                reconciliation_token=None,
+                data={},
+                error_code="OWNER_CHANGED",
+                error_message=f"tool {tool_name} is not allowed under owner {slot.record.control_owner.value}",
+                retryable=False,
+                evidence_refs=(),
+                source_connection_generation=slot.record.connection_generation,
+            )
+            return {"status": "rejected", "dispatched": False, "result": rejected.to_dict()}
+
         if tool_def.side_effect in (ToolSideEffect.PREPARE, ToolSideEffect.MUTATE):
-            if slot.record.state is SessionState.TRANSFERRING:
+            if slot.record.state is SessionState.TRANSFERRING or self._has_pending_transfer(slot):
                 rejected = ToolExecutionResult(
                     tool_name=tool_name,
                     outcome=ToolOutcome.REJECTED,
@@ -873,9 +1141,15 @@ class VoiceGatewayBoundary(Connector):
                         "BUSINESS_KEY_CONFLICT",
                         f"business_operation_key {business_operation_key} reused with different payload",
                     ) from exc
-                cached = self._operations.get(existing.external_reference)
+                cached = self._operations.get(
+                    (slot.record.tenant_id, slot.record.catalog_id, existing.external_reference)
+                )
                 if cached is None:
                     raise OperationConflictError("RECEIPT_MISSING", "cached receipt missing for reused operation")
+                if cached[0] != slot.record.tenant_id:
+                    raise TenantIsolationError("CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant")
+                if cached[1] != slot.record.catalog_id:
+                    raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
                 return {
                     "status": "reused",
                     "dispatched": False,
@@ -927,9 +1201,12 @@ class VoiceGatewayBoundary(Connector):
         )
 
         # Invoke isolated catalog executor. Timeouts become UNKNOWN (never auto-retried).
+        timed_out = False
+        timeout_payload: dict[str, Any] | None = None
         try:
             result = catalog.registration.executor(req)
         except TimeoutError as exc:
+            timed_out = True
             op_ref = f"op_unknown_{uuid4().hex[:16]}"
             rec_token = f"rec_{uuid4().hex[:16]}"
             result = ToolExecutionResult(
@@ -946,21 +1223,16 @@ class VoiceGatewayBoundary(Connector):
                 evidence_refs=(f"dispatch:{ctx.execution_ref}",),
                 source_connection_generation=slot.record.connection_generation,
             )
-            self._emit_callback(
-                slot=slot,
-                event_type="tool_timeout_unknown",
-                correlation_ref=call_id,
-                payload={
-                    "operation_ref": op_ref,
-                    "reconciliation_token": rec_token,
-                    "business_operation_key": business_operation_key,
-                    "error_code": "PROVIDER_TIMEOUT",
-                },
-                now=now,
-            )
+            timeout_payload = {
+                "operation_ref": op_ref,
+                "reconciliation_token": rec_token,
+                "business_operation_key": business_operation_key,
+                "error_code": "PROVIDER_TIMEOUT",
+            }
 
+        # Persist receipt & idempotency state BEFORE emitting any callbacks so sink failures cannot cause re-execution.
         op_ref = result.operation_ref or result.correlation_ref
-        self._operations[op_ref] = (slot.record.tenant_id, slot.record.catalog_id, result)
+        self._store_operation_receipt(slot.record.tenant_id, slot.record.catalog_id, op_ref, result)
         if business_operation_key:
             self._idempotency.record_dispatch(
                 slot.record.tenant_id,
@@ -971,6 +1243,15 @@ class VoiceGatewayBoundary(Connector):
                 req_hash,
                 op_ref,
                 _to_operation_result(result, _iso(now)),
+            )
+
+        if timed_out and timeout_payload is not None:
+            self._emit_callback(
+                slot=slot,
+                event_type="tool_timeout_unknown",
+                correlation_ref=call_id,
+                payload=timeout_payload,
+                now=now,
             )
 
         self._emit_callback(
@@ -993,15 +1274,7 @@ class VoiceGatewayBoundary(Connector):
         self, *, tenant_id: str, catalog_id: str, operation_ref: str
     ) -> ToolExecutionResult:
         self._require_catalog_for_tenant(tenant_id, catalog_id)
-        entry = self._operations.get(operation_ref)
-        if entry is None:
-            raise OperationConflictError("OPERATION_NOT_FOUND", f"operation {operation_ref} not found")
-        owner_tenant, owner_catalog, result = entry
-        if owner_tenant != tenant_id:
-            raise TenantIsolationError("CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant")
-        if owner_catalog != catalog_id:
-            raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
-        return result
+        return self._lookup_operation_receipt(tenant_id, catalog_id, operation_ref)
 
     # ------------------------------------------------------------------
     # Recording consent (isolated per tenant/catalog/session)
@@ -1210,9 +1483,14 @@ class VoiceGatewayBoundary(Connector):
         elif state in (TransferState.RESERVED, TransferState.RINGING):
             updated = replace(existing, state=state, occurred_at=_iso(current))
         elif state is TransferState.CANCELLED:
+            next_state = (
+                SessionState.DISCONNECTED
+                if slot.record.state is SessionState.DISCONNECTED
+                else SessionState.ACTIVE
+            )
             slot.record = replace(
                 slot.record,
-                state=SessionState.ACTIVE,
+                state=next_state,
                 session_version=slot.record.session_version + 1,
             )
             updated = replace(existing, state=state, occurred_at=_iso(current))
@@ -1295,4 +1573,22 @@ class VoiceGatewayBoundary(Connector):
             if cb.tenant_id == tenant_id
             and cb.catalog_id == catalog_id
             and (voice_session_id is None or cb.voice_session_id == voice_session_id)
+        )
+
+    def list_callback_delivery_failures(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str | None = None,
+    ) -> tuple[dict[str, Any], ...]:
+        self._require_catalog_for_tenant(tenant_id, catalog_id)
+        if voice_session_id is not None:
+            self._require_session(tenant_id, catalog_id, voice_session_id)
+        return tuple(
+            dict(entry)
+            for entry in self._callback_delivery_failures
+            if entry["tenant_id"] == tenant_id
+            and entry["catalog_id"] == catalog_id
+            and (voice_session_id is None or entry["voice_session_id"] == voice_session_id)
         )

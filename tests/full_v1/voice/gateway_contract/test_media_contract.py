@@ -15,6 +15,8 @@ from connectors.voice_gateway import (
     CatalogRegistration,
     MediaContractError,
     MediaEventEnvelope,
+    SessionState,
+    TenantIsolationError,
     ToolDefinition,
     ToolExecutionRequest,
     ToolExecutionResult,
@@ -416,6 +418,242 @@ class MediaContractTest(unittest.TestCase):
                 make_event(event_id="p1-tamper", source_event_id="src-p1", seq=3, kind="tool_proposal", payload=tampered)
             )
         self.assertEqual(ctx.exception.code, "REPLAY_PAYLOAD_CONFLICT")
+        self.assertEqual(self.exec_count, 1)
+
+    def test_disconnected_session_rejects_tool_and_media_disconnected_event_takes_effect(self) -> None:
+        # 1. After disconnect_session, gen=1 tool must be rejected
+        self.gw.disconnect_session(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1", now=T0)
+        ev_after_disc = make_event(
+            event_id="d1",
+            seq=1,
+            kind="tool_proposal",
+            gen=1,
+            payload={
+                "tool_name": "media.update_order",
+                "arguments": {"party_size": 2},
+                "business_operation_key": "media:disc:1",
+            },
+        )
+        validate_media_event(ev_after_disc.to_dict())
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(ev_after_disc)
+        self.assertEqual(ctx.exception.code, "SESSION_DISCONNECTED")
+        self.assertEqual(self.exec_count, 0)
+
+        # Duplicate disconnected event reports diagnostic and stays DISCONNECTED
+        disc_again = self.gw.ingest_media_event(
+            make_event(event_id="d2", seq=2, kind="disconnected", gen=1, payload={"reason": "late_hangup"})
+        )
+        self.assertEqual(disc_again["status"], "diagnostic")
+        self.assertEqual(disc_again["code"], "session_already_disconnected")
+        self.assertEqual(disc_again["session_state"], SessionState.DISCONNECTED.value)
+
+        # Reconnect to gen=2; stale gen=1 disconnected event must be ignored
+        self.gw.reconnect_session(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            now=T0 + timedelta(seconds=5),
+        )
+        stale_disc = self.gw.ingest_media_event(
+            make_event(event_id="d3", seq=3, kind="disconnected", gen=1, payload={"reason": "old_leg"})
+        )
+        self.assertEqual(stale_disc["code"], "stale_generation_ignored")
+        self.assertEqual(
+            self.gw.get_session(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1").state,
+            SessionState.ACTIVE,
+        )
+
+        # 2. Direct schema-validated kind="disconnected" at current gen=2 transitions state & flushes queued audio
+        # (disconnect_session + reconnect_session each incremented playback_generation: 1 -> 2 -> 3)
+        self.gw.ingest_media_event(make_event(event_id="d4", seq=4, kind="response_started", gen=2, playback_gen=3))
+        self.gw.ingest_media_event(make_event(event_id="d5", seq=5, kind="media_xoff", gen=2, playback_gen=3))
+        self.gw.ingest_media_event(
+            make_event(event_id="d6", seq=6, kind="audio_output", gen=2, playback_gen=3, payload={"duration_ms": 20})
+        )
+        disc_ev = make_event(
+            event_id="d7", seq=7, kind="disconnected", gen=2, playback_gen=3, payload={"reason": "caller_hangup"}
+        )
+        validate_media_event(disc_ev.to_dict())
+        disc_res = self.gw.ingest_media_event(disc_ev)
+        self.assertEqual(disc_res["status"], "ok")
+        self.assertEqual(disc_res["session_state"], SessionState.DISCONNECTED.value)
+        self.assertEqual(disc_res["flushed_queued_audio_ms"], 20)
+        self.assertEqual(
+            self.gw.get_session(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1").state,
+            SessionState.DISCONNECTED,
+        )
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id="d8",
+                    seq=8,
+                    kind="tool_proposal",
+                    gen=2,
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 2},
+                        "business_operation_key": "media:disc:2",
+                    },
+                )
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_DISCONNECTED")
+        self.assertEqual(self.exec_count, 0)
+
+        # 3. kind="ended" transitions to CLOSED and rejects further events/reconnect
+        ended_ev = make_event(event_id="d9", seq=9, kind="ended", gen=2, payload={"reason": "call_complete"})
+        validate_media_event(ended_ev.to_dict())
+        ended_res = self.gw.ingest_media_event(ended_ev)
+        self.assertEqual(ended_res["session_state"], SessionState.CLOSED.value)
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(make_event(event_id="d10", seq=10, kind="error", gen=2, payload={"code": "x"}))
+        self.assertEqual(ctx.exception.code, "SESSION_CLOSED")
+
+    def test_future_generation_future_owner_epoch_and_transport_mismatch_rejected(self) -> None:
+        # Future connection_generation=99 while current is 1
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id="g99",
+                    seq=1,
+                    kind="tool_proposal",
+                    gen=99,
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 2},
+                        "business_operation_key": "media:gen99:1",
+                    },
+                )
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_CONNECTION_GENERATION")
+
+        # Future owner_epoch=99 while current is 0
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id="e99",
+                    seq=2,
+                    kind="tool_proposal",
+                    gen=1,
+                    owner_epoch=99,
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 2},
+                        "business_operation_key": "media:epoch99:1",
+                    },
+                )
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_OWNER_EPOCH")
+
+        # Transport mismatch (SIP_TRUNK event on PBX_ARI_EXTERNAL_MEDIA session)
+        body = {
+            "tool_name": "media.update_order",
+            "arguments": {"party_size": 2},
+            "business_operation_key": "media:tr:mismatch",
+        }
+        wrong_transport = MediaEventEnvelope(
+            event_version=MEDIA_EVENT_VERSION,
+            event_id="tm1",
+            source_event_id="src-tm1",
+            sequence=3,
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            transport=TransportKind.SIP_TRUNK,
+            verification_tier=VerificationTier.CONTRACT_UNIT,
+            connection_generation=1,
+            owner_epoch=0,
+            playback_generation=1,
+            playback_sequence=0,
+            response_id="resp-tm1",
+            item_id="item-tm1",
+            call_id="call-tm1",
+            kind="tool_proposal",
+            occurred_at="2026-12-21T03:00:05Z",
+            payload_hash=request_hash(body),
+            payload=body,
+        )
+        with self.assertRaises(MediaContractError) as ctx:
+            self.gw.ingest_media_event(wrong_transport)
+        self.assertEqual(ctx.exception.code, "TRANSPORT_MISMATCH")
+        self.assertEqual(self.exec_count, 0)
+
+    def test_timeout_unknown_persisted_before_callback_and_sink_failure_isolated(self) -> None:
+        self.mode = "timeout"
+
+        def flaky_sink(cb) -> None:
+            if cb.event_type == "tool_timeout_unknown":
+                raise RuntimeError("synthetic callback sink outage")
+
+        # Inject flaky sink on the registered catalog
+        self.gw._catalogs[CAT].callback_sink = flaky_sink
+
+        first = self.gw.ingest_media_event(
+            make_event(
+                event_id="to-sink-1",
+                seq=1,
+                kind="tool_proposal",
+                call_id="call-to-1",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 2},
+                    "business_operation_key": "media:to-sink:1",
+                },
+            )
+        )
+        self.assertTrue(first["dispatched"])
+        self.assertEqual(first["result"]["outcome"], "unknown")
+        self.assertIsNotNone(first["result"]["reconciliation_token"])
+        self.assertEqual(self.exec_count, 1)
+
+        # Receipt is durably retrievable even though callback sink raised RuntimeError
+        receipt = self.gw.get_operation_receipt(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            operation_ref=first["result"]["operation_ref"],
+        )
+        self.assertEqual(receipt.outcome, ToolOutcome.UNKNOWN)
+
+        # Both callbacks are recorded locally and the sink failure is isolated & recorded
+        cbs = self.gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+        event_types = [cb.event_type for cb in cbs]
+        self.assertIn("tool_timeout_unknown", event_types)
+        self.assertIn("tool_result_submitted", event_types)
+        failures = self.gw.list_callback_delivery_failures(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+        )
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["event_type"], "tool_timeout_unknown")
+        self.assertEqual(failures[0]["error_type"], "RuntimeError")
+
+        # Cross-tenant failure inspection is rejected
+        with self.assertRaises(TenantIsolationError):
+            self.gw.list_callback_delivery_failures(
+                tenant_id=str(UUID(int=9999)),
+                catalog_id=CAT,
+                voice_session_id="sess-media-1",
+            )
+
+        # Retrying same business_operation_key with new event_id/call_id returns UNKNOWN without re-executing
+        retry = self.gw.ingest_media_event(
+            make_event(
+                event_id="to-sink-2",
+                seq=2,
+                kind="tool_proposal",
+                call_id="call-to-2",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 2},
+                    "business_operation_key": "media:to-sink:1",
+                },
+            )
+        )
+        self.assertEqual(retry["status"], "reused")
+        self.assertFalse(retry["dispatched"])
+        self.assertEqual(retry["result"]["outcome"], "unknown")
+        self.assertEqual(retry["result"]["operation_ref"], first["result"]["operation_ref"])
         self.assertEqual(self.exec_count, 1)
 
 

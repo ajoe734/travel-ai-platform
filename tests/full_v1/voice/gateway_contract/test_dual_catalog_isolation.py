@@ -653,6 +653,378 @@ class DualCatalogIsolationTest(unittest.TestCase):
             SessionState.ACTIVE,
         )
 
+    def test_same_operation_ref_isolated_across_catalogs_for_reuse_and_lookup(self) -> None:
+        from dataclasses import replace
+
+        # Both executors return the exact same external operation_ref="op_001".
+        def wrap_same_ref(fn):
+            def wrapped(req: ToolExecutionRequest) -> ToolExecutionResult:
+                res = fn(req)
+                return replace(res, operation_ref="op_001")
+
+            return wrapped
+
+        gw = VoiceGatewayBoundary()
+        calls_a: list[ToolExecutionRequest] = []
+        calls_b: list[ToolExecutionRequest] = []
+
+        def exec_a(req: ToolExecutionRequest) -> ToolExecutionResult:
+            calls_a.append(req)
+            return ToolExecutionResult(
+                tool_name=req.tool_name,
+                outcome=ToolOutcome.OK,
+                correlation_ref=req.trusted_context.provider_call_id,
+                operation_ref="op_001",
+                business_operation_key=req.trusted_context.business_operation_key,
+                reconciliation_token=None,
+                data={"catalog": CAT_A, "item": req.arguments.get("item_code")},
+                error_code=None,
+                error_message=None,
+                retryable=False,
+                evidence_refs=("ev:alpha:shared",),
+                source_connection_generation=req.trusted_context.connection_generation,
+            )
+
+        def exec_b(req: ToolExecutionRequest) -> ToolExecutionResult:
+            calls_b.append(req)
+            return ToolExecutionResult(
+                tool_name=req.tool_name,
+                outcome=ToolOutcome.OK,
+                correlation_ref=req.trusted_context.provider_call_id,
+                operation_ref="op_001",
+                business_operation_key=req.trusted_context.business_operation_key,
+                reconciliation_token=None,
+                data={"catalog": CAT_B, "offer": req.arguments.get("offer_ref")},
+                error_code=None,
+                error_message=None,
+                retryable=False,
+                evidence_refs=("ev:travel:shared",),
+                source_connection_generation=req.trusted_context.connection_generation,
+            )
+
+        gw.register_catalog(
+            CatalogRegistration(
+                catalog_id=CAT_A,
+                domain_namespace="synthetic.alpha",
+                allowed_tenant_ids=(TENANT_A,),
+                callback_endpoint_ref="cb://alpha/voice",
+                recording_policy_namespace="rec.alpha",
+                transfer_queue_namespace="queue.alpha",
+                tools=(
+                    ToolDefinition(
+                        name="alpha.reserve_slot",
+                        description="Reserve synthetic slot in catalog A",
+                        side_effect=ToolSideEffect.MUTATE,
+                        required_params=("item_code",),
+                    ),
+                ),
+                executor=wrap_same_ref(exec_a),
+            )
+        )
+        gw.register_catalog(
+            CatalogRegistration(
+                catalog_id=CAT_B,
+                domain_namespace="synthetic.travel",
+                allowed_tenant_ids=(TENANT_B,),
+                callback_endpoint_ref="cb://travel/voice",
+                recording_policy_namespace="rec.travel",
+                transfer_queue_namespace="queue.travel",
+                tools=(
+                    ToolDefinition(
+                        name="travel.submit_request",
+                        description="Submit synthetic request in catalog B",
+                        side_effect=ToolSideEffect.MUTATE,
+                        required_params=("offer_ref",),
+                    ),
+                ),
+                executor=wrap_same_ref(exec_b),
+            )
+        )
+        ga = gw.admit_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            conversation_thread_id=uid(1101),
+            case_id=uid(1102),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            now=T0,
+        )
+        gb = gw.admit_session(
+            tenant_id=TENANT_B,
+            catalog_id=CAT_B,
+            voice_session_id="sess-b",
+            conversation_thread_id=uid(2101),
+            case_id=uid(2102),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            now=T0,
+        )
+        gw.connect_media(
+            grant_token=ga.grant_token,
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            media_start_payload=pbx_start("conn-a1"),
+            now=T0 + timedelta(seconds=1),
+        )
+        gw.connect_media(
+            grant_token=gb.grant_token,
+            tenant_id=TENANT_B,
+            catalog_id=CAT_B,
+            voice_session_id="sess-b",
+            media_start_payload=pbx_start("conn-b1"),
+            now=T0 + timedelta(seconds=1),
+        )
+
+        r_a1 = gw.ingest_media_event(
+            make_tool_event(
+                event_id="ev-same-a1",
+                sequence=1,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a"},
+                business_operation_key="alpha:ok:1",
+            )
+        )
+        r_b1 = gw.ingest_media_event(
+            make_tool_event(
+                event_id="ev-same-b1",
+                sequence=1,
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                session_id="sess-b",
+                tool_name="travel.submit_request",
+                arguments={"offer_ref": "b"},
+                business_operation_key="travel:ok:1",
+            )
+        )
+        self.assertEqual(r_a1["result"]["operation_ref"], "op_001")
+        self.assertEqual(r_b1["result"]["operation_ref"], "op_001")
+
+        # Reusing key with new event_id/call_id must return each tenant's own receipt
+        r_a2 = gw.ingest_media_event(
+            make_tool_event(
+                event_id="ev-same-a2",
+                sequence=2,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a"},
+                business_operation_key="alpha:ok:1",
+                call_id="call-same-a2",
+            )
+        )
+        r_b2 = gw.ingest_media_event(
+            make_tool_event(
+                event_id="ev-same-b2",
+                sequence=2,
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                session_id="sess-b",
+                tool_name="travel.submit_request",
+                arguments={"offer_ref": "b"},
+                business_operation_key="travel:ok:1",
+                call_id="call-same-b2",
+            )
+        )
+        self.assertEqual(r_a2["status"], "reused")
+        self.assertFalse(r_a2["dispatched"])
+        self.assertEqual(r_a2["result"]["data"], {"catalog": CAT_A, "item": "a"})
+        self.assertEqual(r_b2["status"], "reused")
+        self.assertFalse(r_b2["dispatched"])
+        self.assertEqual(r_b2["result"]["data"], {"catalog": CAT_B, "offer": "b"})
+        self.assertEqual(len(calls_a), 1)
+        self.assertEqual(len(calls_b), 1)
+
+        # Direct receipt lookup returns each tenant's own op_001
+        rec_a = gw.get_operation_receipt(tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref="op_001")
+        rec_b = gw.get_operation_receipt(tenant_id=TENANT_B, catalog_id=CAT_B, operation_ref="op_001")
+        self.assertEqual(rec_a.data, {"catalog": CAT_A, "item": "a"})
+        self.assertEqual(rec_b.data, {"catalog": CAT_B, "offer": "b"})
+
+    def test_cross_tenant_cannot_overwrite_active_or_pending_session(self) -> None:
+        # Active session: B cannot admit with A's voice_session_id="sess-a" even at higher epoch
+        with self.assertRaises(TenantIsolationError) as ctx:
+            self.gw.admit_session(
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                voice_session_id="sess-a",
+                conversation_thread_id=uid(9001),
+                case_id=uid(9002),
+                transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+                admission_epoch=2,
+                now=T0 + timedelta(seconds=5),
+            )
+        self.assertEqual(ctx.exception.code, "CROSS_TENANT_SESSION_ADMISSION")
+        sess_a = self.gw.get_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a")
+        self.assertEqual(sess_a.tenant_id, TENANT_A)
+        self.assertEqual(sess_a.state, SessionState.ACTIVE)
+
+        # Pending session: A admits sess-pending; B cannot supersede or connect it
+        grant_a = self.gw.admit_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-pending",
+            conversation_thread_id=uid(1201),
+            case_id=uid(1202),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            now=T0 + timedelta(seconds=5),
+        )
+        with self.assertRaises(TenantIsolationError) as ctx:
+            self.gw.admit_session(
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                voice_session_id="sess-pending",
+                conversation_thread_id=uid(2201),
+                case_id=uid(2202),
+                transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+                admission_epoch=2,
+                now=T0 + timedelta(seconds=6),
+            )
+        self.assertEqual(ctx.exception.code, "CROSS_TENANT_SESSION_ADMISSION")
+        with self.assertRaises(TenantIsolationError) as ctx:
+            self.gw.connect_media(
+                grant_token=grant_a.grant_token,
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                voice_session_id="sess-pending",
+                media_start_payload=pbx_start("conn-hijack"),
+                now=T0 + timedelta(seconds=6),
+            )
+        self.assertEqual(ctx.exception.code, "CROSS_TENANT_GRANT")
+
+        # Original grant for A still connects cleanly
+        connected_a = self.gw.connect_media(
+            grant_token=grant_a.grant_token,
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-pending",
+            media_start_payload=pbx_start("conn-orig"),
+            now=T0 + timedelta(seconds=7),
+        )
+        self.assertEqual(connected_a.tenant_id, TENANT_A)
+        self.assertEqual(connected_a.state, SessionState.ACTIVE)
+
+    def test_pending_transfer_preserved_across_disconnect_and_reconnect(self) -> None:
+        # Scenario 1: FAILED_NO_AGENT resolves wait and re-enables AI writes
+        tr_a = self.gw.request_transfer(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            target_queue="queue.alpha:test",
+            now=T0 + timedelta(seconds=2),
+        )
+        self.gw.disconnect_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            now=T0 + timedelta(seconds=3),
+        )
+        reconnected_a = self.gw.reconnect_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            now=T0 + timedelta(seconds=4),
+        )
+        self.assertEqual(reconnected_a.connection_generation, 2)
+        self.assertEqual(reconnected_a.state, SessionState.TRANSFERRING)
+
+        blocked = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="ev-tr-wait-gen2",
+                sequence=1,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a"},
+                business_operation_key="alpha:tr:1",
+                connection_generation=2,
+            )
+        )
+        self.assertFalse(blocked["dispatched"])
+        self.assertEqual(blocked["result"]["error_code"], "HANDOFF_WAIT_ACTIVE")
+        self.assertEqual(len(self.calls_a), 0)
+
+        self.gw.apply_transfer_result(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-a",
+            transfer_id=tr_a.transfer_id,
+            state=TransferState.FAILED_NO_AGENT,
+            now=T0 + timedelta(seconds=5),
+        )
+        allowed = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="ev-tr-after-fail",
+                sequence=2,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a"},
+                business_operation_key="alpha:tr:2",
+                connection_generation=2,
+            )
+        )
+        self.assertTrue(allowed["dispatched"])
+        self.assertEqual(len(self.calls_a), 1)
+
+        # Scenario 2: BRIDGED_CONNECTED after reconnect transitions to HUMAN_CONTROLLED and blocks AI writes
+        tr_b = self.gw.request_transfer(
+            tenant_id=TENANT_B,
+            catalog_id=CAT_B,
+            voice_session_id="sess-b",
+            target_queue="queue.travel:test",
+            now=T0 + timedelta(seconds=2),
+        )
+        self.gw.disconnect_session(
+            tenant_id=TENANT_B,
+            catalog_id=CAT_B,
+            voice_session_id="sess-b",
+            now=T0 + timedelta(seconds=3),
+        )
+        reconnected_b = self.gw.reconnect_session(
+            tenant_id=TENANT_B,
+            catalog_id=CAT_B,
+            voice_session_id="sess-b",
+            now=T0 + timedelta(seconds=4),
+        )
+        self.assertEqual(reconnected_b.state, SessionState.TRANSFERRING)
+        self.gw.apply_transfer_result(
+            tenant_id=TENANT_B,
+            catalog_id=CAT_B,
+            voice_session_id="sess-b",
+            transfer_id=tr_b.transfer_id,
+            state=TransferState.BRIDGED_CONNECTED,
+            connected_evidence_ref="pbx:bridge:reconn-1",
+            now=T0 + timedelta(seconds=5),
+        )
+        sess_b = self.gw.get_session(tenant_id=TENANT_B, catalog_id=CAT_B, voice_session_id="sess-b")
+        self.assertEqual(sess_b.state, SessionState.HUMAN_CONTROLLED)
+        blocked_b = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="ev-tr-human-block",
+                sequence=1,
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                session_id="sess-b",
+                tool_name="travel.submit_request",
+                arguments={"offer_ref": "o-human"},
+                business_operation_key="travel:tr:human",
+                connection_generation=2,
+                owner_epoch=1,
+            )
+        )
+        self.assertFalse(blocked_b["dispatched"])
+        self.assertEqual(blocked_b["result"]["error_code"], "OWNER_CHANGED")
+        self.assertEqual(len(self.calls_b), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
