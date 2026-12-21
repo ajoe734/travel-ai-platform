@@ -18,6 +18,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 import re
+from types import MappingProxyType
 from typing import Any, Literal
 
 from connectors.base import Connector
@@ -53,12 +54,15 @@ CAPABILITY_INBOUND = "text.inbound"
 CAPABILITY_OUTBOUND = "text.outbound"
 CAPABILITY_DELIVERY_RECEIPT = "text.delivery_receipt"
 CAPABILITY_READ_RECEIPT = "text.read_receipt"
-TEXT_CAPABILITY_KEYS = (
-    CAPABILITY_INBOUND,
-    CAPABILITY_OUTBOUND,
-    CAPABILITY_DELIVERY_RECEIPT,
-    CAPABILITY_READ_RECEIPT,
+TEXT_CAPABILITY_SIDE_EFFECTS: Mapping[str, SideEffect] = MappingProxyType(
+    {
+        CAPABILITY_INBOUND: SideEffect.READ,
+        CAPABILITY_OUTBOUND: SideEffect.WRITE,
+        CAPABILITY_DELIVERY_RECEIPT: SideEffect.READ,
+        CAPABILITY_READ_RECEIPT: SideEffect.READ,
+    }
 )
+TEXT_CAPABILITY_KEYS = tuple(TEXT_CAPABILITY_SIDE_EFFECTS)
 
 ALLOWED_ATTACHMENT_VISIBILITIES: dict[str, frozenset[str]] = {
     "INQUIRY_ATTACHMENT": frozenset({"traveler_visible", "internal", "restricted"}),
@@ -287,6 +291,29 @@ def missing_capability_dimensions(descriptor: CapabilityDescriptor) -> tuple[str
     return tuple(missing)
 
 
+def text_capability_side_effect(capability_key: str) -> SideEffect:
+    """回傳正式文字操作鍵對應的預期 SideEffect。"""
+    expected = TEXT_CAPABILITY_SIDE_EFFECTS.get(capability_key)
+    if expected is None:
+        raise EnvelopeValidationError(f"unsupported text capability_key: {capability_key!r}")
+    return expected
+
+
+def _text_capability_mismatches(
+    capability_key: str,
+    descriptor: CapabilityDescriptor,
+    expected_side_effect: SideEffect,
+) -> tuple[str, ...]:
+    """回傳單一能力描述不符正式操作契約的所有條件（四維、能力鍵與讀寫條件）。"""
+    mismatches = list(missing_capability_dimensions(descriptor))
+    if descriptor.capability_key != capability_key:
+        mismatches.append(f"capability_key={descriptor.capability_key}")
+    if descriptor.side_effect is not expected_side_effect:
+        actual = getattr(descriptor.side_effect, "value", str(descriptor.side_effect))
+        mismatches.append(f"side_effect={actual}")
+    return tuple(mismatches)
+
+
 def _capability_gap_code(capability_key: str, dimension: str | None = None) -> str:
     """將正式能力鍵與四維狀態轉為穩定、可呈現的缺件識別碼。"""
     key = capability_key.replace(".", "_")
@@ -296,14 +323,14 @@ def _capability_gap_code(capability_key: str, dimension: str | None = None) -> s
 def _account_capability_gaps(
     capabilities: Mapping[str, CapabilityDescriptor],
 ) -> tuple[ChannelCapabilityGap, ...]:
-    """逐一摘要文字帳號的正式能力鍵與不可呼叫維度。
+    """逐一摘要文字帳號的正式能力鍵與不可呼叫條件。
 
     ``None`` 表示呼叫端採用既有合成預設；空 mapping 則是帳號明示沒有
     能力證據，兩者不能混為一談。未知鍵保留在摘要的 capabilities 中，但不會
     取代四個正式文字操作的證據。
     """
     gaps: list[ChannelCapabilityGap] = []
-    for capability_key in TEXT_CAPABILITY_KEYS:
+    for capability_key, expected_side_effect in TEXT_CAPABILITY_SIDE_EFFECTS.items():
         descriptor = capabilities.get(capability_key)
         if descriptor is None:
             gaps.append(
@@ -315,15 +342,38 @@ def _account_capability_gaps(
                 )
             )
             continue
-        for dimension in missing_capability_dimensions(descriptor):
-            gaps.append(
-                ChannelCapabilityGap(
-                    code=_capability_gap_code(capability_key, dimension),
-                    area="account_availability",
-                    summary=f"帳號的 {capability_key} 未滿足 {dimension}。",
-                    contract_ref="docs/sd/connector-result-and-reconciliation.md#2",
+        for mismatch in _text_capability_mismatches(
+            capability_key, descriptor, expected_side_effect
+        ):
+            if mismatch.startswith("capability_key="):
+                actual = mismatch.split("=", 1)[1]
+                gaps.append(
+                    ChannelCapabilityGap(
+                        code=_capability_gap_code(capability_key, "capability_key_mismatch"),
+                        area="capability",
+                        summary=f"帳號的 {capability_key} 能力鍵錯配（宣告為 {actual!r}，預期為 {capability_key!r}）。",
+                        contract_ref="docs/sd/connector-result-and-reconciliation.md#2",
+                    )
                 )
-            )
+            elif mismatch.startswith("side_effect="):
+                actual = mismatch.split("=", 1)[1]
+                gaps.append(
+                    ChannelCapabilityGap(
+                        code=_capability_gap_code(capability_key, mismatch),
+                        area="capability",
+                        summary=f"帳號的 {capability_key} 宣告 side_effect={actual}，但正式操作需要 {expected_side_effect.value}。",
+                        contract_ref="docs/sd/connector-result-and-reconciliation.md#2",
+                    )
+                )
+            else:
+                gaps.append(
+                    ChannelCapabilityGap(
+                        code=_capability_gap_code(capability_key, mismatch),
+                        area="account_availability",
+                        summary=f"帳號的 {capability_key} 未滿足 {mismatch}。",
+                        contract_ref="docs/sd/connector-result-and-reconciliation.md#2",
+                    )
+                )
     return tuple(gaps)
 
 
@@ -359,15 +409,15 @@ def default_text_capabilities(
             side_effect=side_effect,
         )
 
+    support_by_key = {
+        CAPABILITY_INBOUND: True,
+        CAPABILITY_OUTBOUND: True,
+        CAPABILITY_DELIVERY_RECEIPT: delivery_receipt_supported,
+        CAPABILITY_READ_RECEIPT: read_supported,
+    }
     return {
-        CAPABILITY_INBOUND: _desc(CAPABILITY_INBOUND, SideEffect.READ, True),
-        CAPABILITY_OUTBOUND: _desc(CAPABILITY_OUTBOUND, SideEffect.WRITE, True),
-        CAPABILITY_DELIVERY_RECEIPT: _desc(
-            CAPABILITY_DELIVERY_RECEIPT, SideEffect.READ, delivery_receipt_supported
-        ),
-        CAPABILITY_READ_RECEIPT: _desc(
-            CAPABILITY_READ_RECEIPT, SideEffect.READ, read_supported
-        ),
+        key: _desc(key, side_effect, support_by_key[key])
+        for key, side_effect in TEXT_CAPABILITY_SIDE_EFFECTS.items()
     }
 
 
@@ -671,6 +721,38 @@ class TextChannelAdapter(Connector):
     def channel_scope_id(self) -> str:
         return f"{self._channel_type}:{self._account_id}:{self._environment}"
 
+    def ensure_capability(
+        self, capability_key: str, side_effect: SideEffect
+    ) -> CapabilityDescriptor:
+        """以統一文字操作契約核對能力鍵、四維可用性與讀寫條件。"""
+        required_side_effect = TEXT_CAPABILITY_SIDE_EFFECTS.get(capability_key)
+        raw_descriptor = self._capabilities.get(capability_key)
+        if raw_descriptor is None:
+            raise CapabilityUnavailableError(
+                capability_key, self.describe_capability(capability_key)
+            )
+        if required_side_effect is not None:
+            if side_effect is not required_side_effect:
+                raise CapabilityUnavailableError(capability_key, raw_descriptor)
+            if _text_capability_mismatches(
+                capability_key, raw_descriptor, required_side_effect
+            ):
+                raise CapabilityUnavailableError(capability_key, raw_descriptor)
+            return super().ensure_capability(capability_key, required_side_effect)
+        if _text_capability_mismatches(capability_key, raw_descriptor, side_effect):
+            raise CapabilityUnavailableError(capability_key, raw_descriptor)
+        return super().ensure_capability(capability_key, side_effect)
+
+    def ensure_text_capability(self, capability_key: str) -> CapabilityDescriptor:
+        """依文字操作統一契約驗證四項正式文字能力之一。"""
+        return self.ensure_capability(
+            capability_key, text_capability_side_effect(capability_key)
+        )
+
+    def capability_summary(self) -> ChannelCapabilitySummary:
+        """回傳此帳號實例在共用契約下的能力與缺件摘要。"""
+        return describe_channel_support(self._channel_type, self._capabilities)
+
     def _check_envelope_scope(
         self, envelope: VerifiedInboundTextEnvelope | VerifiedDeliveryReceiptEnvelope
     ) -> None:
@@ -751,7 +833,7 @@ class TextChannelAdapter(Connector):
         consent_id: str | None = None,
     ) -> MappedInboundText:
         """將已驗證的入站文字及附件封套轉成共用事件結構（1.1）。"""
-        self.ensure_capability(CAPABILITY_INBOUND, SideEffect.READ)
+        self.ensure_text_capability(CAPABILITY_INBOUND)
         if not isinstance(envelope, VerifiedInboundTextEnvelope):
             raise EnvelopeValidationError("envelope must be VerifiedInboundTextEnvelope")
         self._check_envelope_scope(envelope)
@@ -925,11 +1007,20 @@ class TextChannelAdapter(Connector):
 
     def read_receipt_status_without_event(self) -> ReadReceiptEvidence:
         """依帳號能力判定尚未收到已讀回執時的誠實狀態，絕不偽造已讀。"""
-        desc = self.describe_capability(CAPABILITY_READ_RECEIPT)
-        if not desc.is_callable() or desc.side_effect is not SideEffect.READ:
-            missing = missing_capability_dimensions(desc)
-            if desc.side_effect is not SideEffect.READ:
-                missing = (*missing, f"side_effect={desc.side_effect.value}")
+        expected_side_effect = TEXT_CAPABILITY_SIDE_EFFECTS[CAPABILITY_READ_RECEIPT]
+        raw_desc = self._capabilities.get(CAPABILITY_READ_RECEIPT)
+        if raw_desc is None:
+            return ReadReceiptEvidence(
+                status="UNAVAILABLE",
+                reason="account lacks callable read receipt capability",
+                missing_dimensions=missing_capability_dimensions(
+                    self.describe_capability(CAPABILITY_READ_RECEIPT)
+                ),
+            )
+        missing = _text_capability_mismatches(
+            CAPABILITY_READ_RECEIPT, raw_desc, expected_side_effect
+        )
+        if missing:
             return ReadReceiptEvidence(
                 status="UNAVAILABLE",
                 reason="account lacks callable read receipt capability",
@@ -990,7 +1081,7 @@ class TextChannelAdapter(Connector):
         )
 
         if envelope.receipt_kind == "READ":
-            self.ensure_capability(CAPABILITY_READ_RECEIPT, SideEffect.READ)
+            self.ensure_text_capability(CAPABILITY_READ_RECEIPT)
             read_evidence = ReadReceiptEvidence(
                 status="CONFIRMED",
                 reason="provider read receipt verified against account capability",
@@ -1019,7 +1110,7 @@ class TextChannelAdapter(Connector):
             )
 
         if envelope.receipt_kind == "DELIVERED":
-            self.ensure_capability(CAPABILITY_DELIVERY_RECEIPT, SideEffect.READ)
+            self.ensure_text_capability(CAPABILITY_DELIVERY_RECEIPT)
 
         delivery: dict[str, Any] = {
             "schema_version": "1.0",
