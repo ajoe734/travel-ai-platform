@@ -47,3 +47,53 @@ def test_case_first(reply, caplog, monkeypatch, mode, reason):
         ownership.commit_ai_reply(**reply)
     reply["enqueue"].assert_not_called()
     assert records(caplog) == [dict(event="ai_reply_fence", tenant_id=TENANT, outcome=reason)]
+
+
+@pytest.mark.parametrize("change", [
+    {"expected_epoch": 3, "owner": ref(8)}, {"thread": ref(8)},
+    {"thread": dict(AI["thread"], tenant_id=ref(8)["id"])},
+    *[{"expected_epoch": epoch} for epoch in (True, "2", 0, -1, 4)],
+])
+def test_other_rejections(reply, caplog, change):
+    with pytest.raises(ValueError):
+        ownership.commit_ai_reply(**(reply | change))
+    reply["enqueue"].assert_not_called()
+    assert records(caplog) == []
+
+
+def test_tenant_mismatch_and_non_commit_checks(reply, caplog):
+    with pytest.raises(PermissionError, match="case reply"):
+        ownership.commit_ai_reply(**(reply | {"output": replace(reply["output"], tenant_id=ref(8)["id"])}))
+    with pytest.raises(ValueError, match="stale thread or epoch"):
+        ownership.check_ai_reply(AI, tenant_id=TENANT, now=NOW, thread=AI["thread"],
+                                 owner=AI["owner"], expected_epoch=2)
+    assert records(caplog) == []
+
+
+def test_distinct_tenants(reply, monkeypatch, caplog):
+    tenants = [TENANT, ref(8)["id"]]
+    for tenant in tenants:
+        thread = dict(AI["thread"], tenant_id=tenant)
+        owner = dict(AI["owner"], tenant_id=tenant)
+        lease = dict(AI, tenant_id=tenant, thread=thread, owner=owner)
+        output = replace(reply["output"], tenant_id=tenant)
+        monkeypatch.setattr(ownership, "locked_lease", lambda *_: lease)
+        monkeypatch.setattr(durable, "read_handoff_state", lambda *a, **kw: HandoffState(tenant, output.case_id))
+        with pytest.raises(ValueError, match="stale thread or epoch"):
+            ownership.commit_ai_reply(**dict(reply, output=output, thread=thread, owner=owner))
+    assert [r["tenant_id"] for r in records(caplog)] == tenants
+
+
+def test_logger_failure_and_unrelated_exception(reply, monkeypatch):
+    sink = Mock(side_effect=RuntimeError("unavailable"))
+    monkeypatch.setattr(logging.getLogger(LOGGER), "info", sink)
+    with pytest.raises(ValueError, match="stale thread or epoch"):
+        ownership.commit_ai_reply(**reply)
+    reply["enqueue"].assert_not_called()
+    reply["expected_epoch"] = 3
+    ownership.commit_ai_reply(**reply)
+    reply["enqueue"].side_effect = ValueError("stale thread or epoch")
+    with pytest.raises(ValueError, match="stale thread or epoch"):
+        ownership.commit_ai_reply(**reply)
+    assert reply["enqueue"].call_count == 2
+    sink.assert_called_once()
