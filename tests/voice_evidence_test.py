@@ -162,8 +162,15 @@ def holdout_report(refs, run_id, simulated):
         observations.update(source_kind="recorded_ragflow", engine=dict(
             release=RAGFLOW_V1_1_0_PIN.release, image_digest=RAGFLOW_V1_1_0_PIN.image_digest))
     report = evaluate_holdout(annotations, observations, require_pinned_engine=True)
-    return dict(holdout_ref=refs["holdout"], image_digest_ref=refs["image_digest"],
-                **{k: report[k] for k in ("schema_version", "data_source", "coverage", "gate")})
+    excerpt = {k: report[k] for k in ("schema_version", "data_source", "coverage", "gate",
+                                      "isolation_metrics")}
+    excerpt.update(holdout_ref=refs["holdout"], image_digest_ref=refs["image_digest"],
+                   retrieval_metrics={"mrr": report["retrieval_metrics"]["mrr"]},
+                   answer_metrics={"citation_correctness": report["answer_metrics"]["citation_correctness"]},
+                   telemetry_metrics={k: report["telemetry_metrics"][k]
+                                      for k in ("query_latency_ms", "cost_per_1k_queries")})
+    refs.update({k: voice.holdout_measurement_ref(k, excerpt) for k in voice.HOLDOUT_MEASUREMENTS})
+    return excerpt
 
 
 def bundle(directory, simulated=False):

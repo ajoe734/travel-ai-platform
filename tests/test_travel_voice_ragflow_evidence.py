@@ -95,3 +95,21 @@ def test_bound_report_keeps_external_pending(tmp_path, simulated):
     assert result["structure_complete"]
     assert {KEY, "UCV-AT-012"} <= set(result["structurally_valid"])
     assert result["external_acceptance"] == "external_pending"
+
+
+MEASUREMENTS = ("quality", "latency", "cost", "isolation")
+
+
+@pytest.mark.parametrize("key", MEASUREMENTS)
+def test_unrelated_measurement(tmp_path, receipt, key):
+    receipt["refs"][key] = "another-evidence-id"
+    reject(tmp_path, receipt, f"invalid_holdout_{key}_ref")
+
+
+@pytest.mark.parametrize("left,right", [
+    (left, right) for i, left in enumerate(MEASUREMENTS) for right in MEASUREMENTS[i + 1:]
+])
+def test_swapped_measurements(tmp_path, receipt, left, right):
+    refs = receipt["refs"]
+    refs[left], refs[right] = refs[right], refs[left]
+    reject(tmp_path, receipt, f"invalid_holdout_{left}_ref")
