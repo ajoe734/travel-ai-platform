@@ -1,0 +1,65 @@
+# RAGFlow `v1.1.0` 隔離部署與維運手冊
+
+- 對應任務：`RAG-ENGINE-01`（`[engine_pin]`、`[dataset_isolation]`）
+- 機械設定：
+  - [deploy/ragflow/engine-pin.json](../../deploy/ragflow/engine-pin.json)
+  - [deploy/ragflow/docker-compose.isolated.yml](../../deploy/ragflow/docker-compose.isolated.yml)
+  - [deploy/ragflow/docker-compose.dedicated-tenant.yml](../../deploy/ragflow/docker-compose.dedicated-tenant.yml)
+  - [deploy/ragflow/.env.example](../../deploy/ragflow/.env.example)
+  - [deploy/ragflow/gcp-topology.json](../../deploy/ragflow/gcp-topology.json)
+- 安全與授權清冊：[docs/architecture/oss-inventory/ragflow/README.md](../architecture/oss-inventory/ragflow/README.md)
+
+> [!CAUTION]
+> 本手冊描述目標 GCP staging／production 拓撲與作業流程。**禁止在開發／Supervisor VM 上啟動 `docker compose` 或常駐服務**；實際部署與實測由 `VOICE-E2E-TRAVEL-01` 執行。
+
+## 1. GCP 拓撲與網路隔離
+
+- **零公開 IP**：RAGFlow API（`9380`）僅掛載於內部負載平衡器／Private VPC subnet，管理 Web UI（`80`/`443`）與 `sandbox-executor-manager` 預設關閉且不納入部署藍圖。
+- **服務間最小權限**：僅允許 Travel API service account 透過 VPC 防火牆連線 TCP `9380`；Cloud NAT 僅放行已核准之 embedding／rerank 模型端點出站。
+- **高敏感租戶實體拆分（`DEDICATED_INSTANCE`）**：
+  - 使用 [docker-compose.dedicated-tenant.yml](../../deploy/ragflow/docker-compose.dedicated-tenant.yml)（需 Docker Compose v2.24+）配合 `TENANT_ISOLATION_ID` 與獨立 `TENANT_RAGFLOW_HTTP_PORT`：以 `ports: !override` 替換 base 檔共用 `9380` 避免雙租戶埠衝突，同步覆寫 `ragflow-api.MYSQL_DBNAME` 與 `mysql.MYSQL_DATABASE` 為 `rag_flow_<tenant>`，並配置獨立內部網路（`ragflow-net-<tenant>`）、獨立 volume（含 `ragflow-kvrocks-<tenant>` 與 `ragflow-nats-<tenant>`）、獨立 Secret Manager API Key 與獨立加密金鑰。
+  - 資料庫層由 `ragflow_tenant_dataset` 的 `DEDICATED_INSTANCE` 局部唯一索引與混合模式 trigger（`guard_ragflow_tenant_dataset_isolation`）強制保證高敏感租戶之實例與憑證參照不可與其他租戶共用（含混合 `DEDICATED_INSTANCE` / `DEDICATED_DATASET` 雙向插入與更新）。
+- **相依服務啟動與健康檢查契約（兩種部署共用）**：
+  - **Kvrocks**：`apache/kvrocks:2.16.0` 預設監聽 `6666` 且未啟用 `requirepass`，亦不展開設定檔環境變數或接受 `--requirepass`。部署藍圖掛載 [kvrocks-entrypoint.sh](../../deploy/ragflow/kvrocks-entrypoint.sh) 並以 `user: "0:0"` 啟動，於容器啟動時將 `REDIS_PASSWORD` 與 `KVROCKS_PORT=6379` 渲染至 `/var/lib/kvrocks/kvrocks.conf`（`umask 077`），healthcheck 顯式以 `REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli -h 127.0.0.1 -p 6379 ping | grep -qx PONG` 驗證正確憑證通過、錯誤或缺少憑證失敗。
+  - **NATS**：`nats:2.14.2`（`FROM scratch`）無 `/bin/sh` 與 `wget`，且 `nats-server` `v2.14.2` 未實作 `--health-check` CLI 旗標。部署藍圖固定官方 `nats:2.14.2-alpine3.22@sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32`（同版 `nats-server` 二進位），以 `-js -sd /data --http_port 8222` 啟用 JetStream 並掛載持久卷 `nats_data:/data`（專屬租戶隔離為 `ragflow-nats-<tenant>`），採原生 `["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"]` 探測就緒狀態且不對宿主暴露埠。
+  - **OpenSearch 與物件儲存**：`ragflow-api` 顯式傳入 `OS_HOST=opensearch`／`OS_USER=admin` 對齊 `v1.1.0` `service_conf.yaml.template`；`object-store` 顯式指定 `command: ["server", "--console-address", ":9001", "/data"]` 與原生 `CMD curl` 健康檢查。
+
+## 2. 資源配置與備份還原
+
+- **最低啟動規格**（對齊上游 `v1.1.0` quickstart，DeepDoc ONNX Runtime CPU 推論）：`4 vCPU`、`16 GiB RAM`、`50 GiB disk`（不含獨立文件引擎叢集與模型權重）。
+- **建議 HA 生產拓撲**（詳見 `deploy/ragflow/gcp-topology.json`）：
+  - `ragflow-api`：2 replicas × `4 vCPU` / `8 GiB RAM`
+  - 文件引擎：OpenSearch `3.9.0`（3 nodes × `4 vCPU` / `16 GiB RAM` / `200 GiB SSD`）
+  - 中繼資料 DB：Cloud SQL MySQL 8.0 HA（自動備份 + PITR，目標 RPO 5 分鐘 / RTO 30 分鐘）
+  - 物件儲存：GCS regional bucket（Uniform bucket-level access、物件版本控制、可選 CMEK）
+  - 快取／佇列：Kvrocks `2.16.0` StatefulSet + NATS `2.14.2` StatefulSet
+- **權威備份原則**：Travel PostgreSQL（`source_version`、`source_consent`、`ragflow_tenant_dataset`、`ragflow_document_sync`）與核准原始檔（GCS）為唯一權威來源；RAGFlow 索引屬可重建衍生資料。每日執行 OpenSearch 快照至 GCS；還原演練狀態目前為 `DESIGNED_NOT_EXECUTED`。
+
+## 3. 憑證管理與輪替（不影響即時交易）
+
+- 所有密碼、加密金鑰（`RAGFLOW_CRYPTO_KEY`、`RAGFLOW_CONNECTOR_KEY`）與 API key 均存放於 GCP Secret Manager，**嚴禁**寫入 Git、前端、模型 prompt 或日誌。
+- `RAGFLOW_API_KEY` 建議每 90 天輪替：
+  1. 在目標 RAGFlow 實例建立新 API key 並寫入 Secret Manager 新版本。
+  2. 更新同一個不可變實體端點列之 `ragflow_tenant_dataset.credential_ref`（或重新載入對應環境 secret），驗證 `GET /api/v1/system/healthz` 與單筆探測檢索正常。
+  3. 觀察完成後撤銷舊 API key。
+  - 若需遷移至不同實體端點（`base_url`），**禁止**原地修改既有 `base_url`；須先將舊 mapping 設為 `active = false` 並另建新 `instance_id`／`base_url` mapping，以確保既有 `WITHDRAW_PENDING` 撤回與重試仍精準送往原實體端點。
+- 輪替與故障期間，Travel 的即時訂位、報價、付款與退款 API **完全獨立運作**，不得受 RAGFlow 輪替或中斷影響。
+
+## 4. TCO 規劃假設（非實測報價）
+
+下表來自 `deploy/ragflow/gcp-topology.json`，**僅為容量規劃假設（`PLANNING_ASSUMPTION_NOT_LIVE_MEASURED`）**，不得冒充 GCP 正式報價或實測成本：
+
+- 單一隔離 VM 基線（開發／驗證環境估算）：Compute 4 vCPU / 16 GiB ≈ `$140`/月、100 GiB PD-SSD ≈ `$17`/月、GCS 50 GiB ≈ `$2`/月（另計 embedding/rerank API 變動費用）。
+- HA 生產叢集估算：不含模型 API 變動費用之基礎設施小計 ≈ `$1,310`/月（OpenSearch 3 節點為主體）。
+- **每千次查詢成本（`cost_per_1k_queries_usd`）**：目前為 `null`，須於 `VOICE-E2E-TRAVEL-01` 以真實工作負載搭配 `scripts/ragflow_holdout.py` 實測取得。
+
+## 5. 故障降級、撤回傳播與索引重建
+
+- **故障降級**：當 RAGFlow 逾時、5xx、連線中斷或索引落後時，`RagflowRetrievalConnector` 一律回傳 `status="UNKNOWN"` 且 `fallback_used=false`。**不得**啟用任何自製分段、embedding、BM25 或向量備用管線。
+- **撤回傳播**：呼叫 `services/source_context/ragflow_sync.py::withdraw_source_document(session, scope, ...)` 時，採三段式 `StoreSession` 流程：TX1 執行 `governance.withdraw` 並立即提交 `ragflow_document_sync` 之 `revoked_at` 與 `index_state='WITHDRAW_PENDING'`（檢索端立即停止回傳），連線釋放至 `IDLE` 後才於交易外執行嚴格歸屬確認、RAGFlow `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`，最後 TX2 重開命令複核身分並回寫回執。若遠端文件尚未確認歸屬（例如延遲可見或同名異件無匹配識別），維持 `WITHDRAW_PENDING` 禁止誤刪或宣稱已刪；即使外部刪除逾時或崩潰，原來源亦不會再被檢索。已成交訂單（`order_terms`）與法定／商務稽核（`historical_evidence`）維持不變。
+- **索引重建與退出**：
+  1. 依 `deploy/ragflow/engine-pin.json` 部署新固定摘要實例（或核准替代引擎）。
+  2. 從 Travel PostgreSQL 篩選所有 `confirmed=true`、`usage='ACTIVE'`、有效且具同意紀錄的 `source_version`。
+  3. 從 GCS 讀回核准原檔，經 `sync_source_document` 重新上傳並附帶可信伺服器 `meta_fields`，待 `reconcile_document_index` 全部收斂為 `INDEXED`。
+  4. 以人工標註 holdout 語料執行 `python3 scripts/ragflow_holdout.py evaluate ...`，確認跨租戶洩漏為 `0` 與品質／延遲指標達標後切換流量。
+  5. 保留回滾視窗完成對帳後，再移除舊索引磁碟區。
