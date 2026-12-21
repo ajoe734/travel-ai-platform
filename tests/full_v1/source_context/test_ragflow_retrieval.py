@@ -2292,6 +2292,443 @@ class TestRagflowRetrievalConnector(unittest.TestCase):
                 self.assertIn("AMBIGUOUS_MAPPING", out_poth.rejected_chunks[0].reasons)
                 self._assert_no_unauthorized_leak(out_poth, post_forbidden_mixed)
 
+    def test_inflight_index_recovery_drift_and_missing_provenance_empty_nonempty_and_mixed(
+        self,
+    ) -> None:
+        a = _make_mapping()
+        v = _make_mapping(revision=2, source_revision="v2", source_hash=HASH_A_V2)
+        lag = replace(v, index_state="LAGGING", indexed_document=a.indexed_document)
+        assert a.indexed_document is not None
+
+        # 1. Codex exact minimal repros (empty & non-empty) and pre-read recovery exclusion.
+        for label, snaps, chunks, forbidden in (
+            (
+                "lag_to_v_empty",
+                [[lag], [v]],
+                [],
+                ("before-recovery", "after-recovery", a.dataset_id, a.document),
+            ),
+            (
+                "lag_to_v_chunk_a",
+                [[lag], [v]],
+                [_make_chunk(a, content="before-recovery")],
+                ("before-recovery", a.dataset_id, a.document),
+            ),
+            (
+                "lag_to_v_chunk_v",
+                [[lag], [v]],
+                [_make_chunk(v, content="after-recovery")],
+                ("after-recovery", v.dataset_id, v.document),
+            ),
+            (
+                "lag_to_lag_empty",
+                [[lag], [lag]],
+                [],
+                (a.dataset_id, a.document),
+            ),
+            (
+                "lag_to_lag_chunk_a",
+                [[lag], [lag]],
+                [_make_chunk(a, content="before-recovery")],
+                ("before-recovery", a.dataset_id, a.document),
+            ),
+        ):
+            with self.subTest(repro=label):
+                t = FakeTransport(_ok_response(chunks))
+                out = _build_connector(FakeMappingStore(snaps), t).retrieve(_make_scope(), "入住")
+                self.assertEqual(t.call_count, 0)
+                self.assertEqual(out.status, "UNKNOWN")
+                self.assertEqual(out.reason_code, "INDEX_LAG")
+                self.assertTrue(out.retryable)
+                self.assertFalse(out.fallback_used)
+                self.assertFalse(out.isolation_breach)
+                self.assertEqual(out.verified_citations, ())
+                self.assertEqual(out.knowledge_result["citations"], [])
+                self._assert_no_unauthorized_leak(out, forbidden)
+
+        for state in ("LAGGING", "PENDING", "FAILED"):
+            pre_unready = replace(a, index_state=state)
+            for resp_label, chunks in (
+                ("chunk_before_recovery", [_make_chunk(a, content="before-recovery")]),
+                ("empty", []),
+            ):
+                with self.subTest(preread_state=state, resp=resp_label):
+                    t = FakeTransport(_ok_response(chunks))
+                    out = _build_connector(
+                        FakeMappingStore([[pre_unready], [a]]),
+                        t,
+                    ).retrieve(_make_scope(), "入住")
+                    self.assertEqual(t.call_count, 0)
+                    self.assertEqual(out.status, "UNKNOWN")
+                    self.assertEqual(out.reason_code, "INDEX_LAG")
+                    self.assertTrue(out.retryable)
+                    self.assertFalse(out.fallback_used)
+                    self.assertEqual(out.verified_citations, ())
+                    self._assert_no_unauthorized_leak(out, ("before-recovery", a.dataset_id, a.document))
+
+        # Pre-read INDEXED with stale/mismatched indexed_document recovering in post-read.
+        for label, pre_stale, post_ok in (
+            ("stale_receipt_version", replace(v, indexed_document=a.indexed_document), v),
+            (
+                "mismatched_receipt_dataset",
+                replace(a, indexed_document=replace(a.indexed_document, dataset_id="ds-other")),
+                a,
+            ),
+            (
+                "mismatched_receipt_document",
+                replace(a, indexed_document=replace(a.indexed_document, document_id="doc-other")),
+                a,
+            ),
+        ):
+            for resp_label, chunks in (
+                ("empty", []),
+                ("chunk", [_make_chunk(post_ok, content="recovered-chunk")]),
+            ):
+                with self.subTest(preread_stale=label, resp=resp_label):
+                    t = FakeTransport(_ok_response(chunks))
+                    out = _build_connector(
+                        FakeMappingStore([[pre_stale], [post_ok]]),
+                        t,
+                    ).retrieve(_make_scope(), "入住")
+                    self.assertEqual(t.call_count, 0)
+                    self.assertEqual(out.status, "UNKNOWN")
+                    self.assertEqual(out.reason_code, "INDEX_LAG")
+                    self.assertTrue(out.retryable)
+                    self.assertEqual(out.verified_citations, ())
+                    self._assert_no_unauthorized_leak(out, ("recovered-chunk",))
+
+        # 2. Mid-flight drift & missing provenance on bound pairs (empty & non-empty).
+        for label, post_map, chunks in (
+            ("a_to_v_empty", v, []),
+            ("a_to_v_chunk_a", v, [_make_chunk(a, content="stale-a")]),
+            ("a_to_v_chunk_v", v, [_make_chunk(v, content="new-v")]),
+            (
+                "indexed_at_drift_empty",
+                replace(a, indexed_document=_make_indexed_doc(a, indexed_at=_iso(T_NOW))),
+                [],
+            ),
+            (
+                "indexed_at_drift_chunk",
+                replace(a, indexed_document=_make_indexed_doc(a, indexed_at=_iso(T_NOW))),
+                [_make_chunk(a, content="drifted-a")],
+            ),
+            (
+                "mismatched_ds_receipt_empty",
+                replace(a, indexed_document=replace(a.indexed_document, dataset_id="ds-other")),
+                [],
+            ),
+            (
+                "mismatched_ds_receipt_chunk",
+                replace(a, indexed_document=replace(a.indexed_document, dataset_id="ds-other")),
+                [_make_chunk(a, content="bad-ds-a")],
+            ),
+            (
+                "mismatched_doc_receipt_empty",
+                replace(a, indexed_document=replace(a.indexed_document, document_id="doc-other")),
+                [],
+            ),
+            (
+                "mismatched_doc_receipt_chunk",
+                replace(a, indexed_document=replace(a.indexed_document, document_id="doc-other")),
+                [_make_chunk(a, content="bad-doc-a")],
+            ),
+            (
+                "lagging_and_missing_receipt_empty",
+                replace(a, index_state="LAGGING", indexed_document=None),
+                [],
+            ),
+            (
+                "lagging_and_missing_receipt_chunk",
+                replace(a, index_state="LAGGING", indexed_document=None),
+                [_make_chunk(a, content="lag-missing-a")],
+            ),
+        ):
+            with self.subTest(midflight_lag=label):
+                t = FakeTransport(_ok_response(chunks))
+                out = _build_connector(FakeMappingStore([[a], [post_map]]), t).retrieve(
+                    _make_scope(), "入住"
+                )
+                self.assertEqual(t.call_count, 1)
+                self.assertEqual(out.status, "UNKNOWN")
+                self.assertEqual(out.reason_code, "INDEX_LAG")
+                self.assertTrue(out.retryable)
+                self.assertFalse(out.fallback_used)
+                self.assertEqual(out.verified_citations, ())
+                self._assert_no_unauthorized_leak(
+                    out,
+                    ("stale-a", "new-v", "drifted-a", "bad-ds-a", "bad-doc-a", "lag-missing-a"),
+                )
+
+        for state in ("LAGGING", "PENDING", "FAILED"):
+            for resp_label, chunks in (("empty", []), ("chunk", [_make_chunk(a, content="post-unready")])):
+                with self.subTest(midflight_state=state, resp=resp_label):
+                    t = FakeTransport(_ok_response(chunks))
+                    out = _build_connector(
+                        FakeMappingStore([[a], [replace(a, index_state=state)]]),
+                        t,
+                    ).retrieve(_make_scope(), "入住")
+                    self.assertEqual(t.call_count, 1)
+                    self.assertEqual(out.status, "UNKNOWN")
+                    self.assertEqual(out.reason_code, "INDEX_LAG")
+                    self.assertTrue(out.retryable)
+                    self.assertEqual(out.verified_citations, ())
+                    self._assert_no_unauthorized_leak(out, ("post-unready",))
+
+        # Mid-flight missing receipt (INDEXED -> indexed_document=None) preserves MISSING_INDEX_PROVENANCE.
+        no_proof = replace(a, indexed_document=None)
+        for resp_label, chunks in (("empty", []), ("chunk", [_make_chunk(a, content="no-proof-secret")])):
+            with self.subTest(midflight_missing_provenance=resp_label):
+                t = FakeTransport(_ok_response(chunks))
+                out = _build_connector(FakeMappingStore([[a], [no_proof]]), t).retrieve(
+                    _make_scope(), "入住"
+                )
+                self.assertEqual(t.call_count, 1)
+                self.assertEqual(out.status, "UNKNOWN")
+                self.assertEqual(out.reason_code, "MISSING_INDEX_PROVENANCE")
+                self.assertFalse(out.retryable)
+                self.assertFalse(out.fallback_used)
+                self.assertEqual(out.verified_citations, ())
+                self._assert_no_unauthorized_leak(out, ("no-proof-secret",))
+
+        # 3. Mixed legitimate document + affected document (same-dataset & separate-dataset).
+        for sc_label, safe_ds, aff_ds, is_separate_ds in (
+            ("same_dataset", "ds-tenant-a", "ds-tenant-a", False),
+            ("separate_dataset", "ds-tenant-a-safe", "ds-tenant-a-aff", True),
+        ):
+            ok_doc = _make_mapping(
+                dataset_id=safe_ds,
+                document="doc-ok",
+                document_name="ok-policy.pdf",
+                source_uri="https://docs.example.invalid/a/ok-policy.pdf",
+                source_hash=HASH_A_V1,
+            )
+            a_doc = _make_mapping(
+                dataset_id=aff_ds,
+                document="doc-aff",
+                document_name="aff-policy.pdf",
+                source=SOURCE_A_2,
+                source_uri="https://docs.example.invalid/a/aff-policy.pdf",
+                source_hash=HASH_A_2,
+            )
+            v_doc = _make_mapping(
+                dataset_id=aff_ds,
+                document="doc-aff",
+                document_name="aff-policy.pdf",
+                source=SOURCE_A_2,
+                source_uri="https://docs.example.invalid/a/aff-policy.pdf",
+                source_hash=HASH_A_V2,
+                source_revision="v2",
+                revision=2,
+            )
+            chunk_ok = _make_chunk(ok_doc, chunk_id="c-ok", document_keyword="ok-policy.pdf", content="OK-CONTENT")
+            chunk_aff = _make_chunk(
+                a_doc, chunk_id="chunk-aff-secret", document_keyword="aff-policy.pdf", content="AFF-SECRET"
+            )
+            aff_forbidden = ("AFF-SECRET", "chunk-aff-secret", "aff-policy.pdf", "doc-aff")
+            if is_separate_ds:
+                aff_forbidden = aff_forbidden + (aff_ds,)
+
+            # 3a. Pre-read unready (LAGGING/PENDING/FAILED) recovering in post-read.
+            for state in ("LAGGING", "PENDING", "FAILED"):
+                lag_doc = replace(v_doc, index_state=state, indexed_document=a_doc.indexed_document)
+                snaps = [[ok_doc, lag_doc], [ok_doc, v_doc]]
+
+                with self.subTest(mixed=sc_label, state=state, resp="clean_ok"):
+                    t = FakeTransport(_ok_response([chunk_ok]))
+                    out = _build_connector(FakeMappingStore(snaps), t).retrieve(_make_scope(), "入住")
+                    self.assertEqual(t.call_count, 1)
+                    self.assertEqual(out.request_dataset_ids, (safe_ds,))
+                    self.assertEqual(out.request_document_ids, ("doc-ok",))
+                    self.assertEqual(out.status, "FOUND")
+                    self.assertEqual(out.reason_code, "OK")
+                    self.assertEqual([c.document_id for c in out.verified_citations], ["doc-ok"])
+                    self._assert_no_unauthorized_leak(out, aff_forbidden)
+
+                with self.subTest(mixed=sc_label, state=state, resp="mixed_ok_and_aff"):
+                    t = FakeTransport(_ok_response([chunk_ok, chunk_aff]))
+                    out = _build_connector(FakeMappingStore(snaps), t).retrieve(_make_scope(), "入住")
+                    self.assertEqual(t.call_count, 1)
+                    self.assertEqual(out.request_document_ids, ("doc-ok",))
+                    if is_separate_ds:
+                        self.assertEqual(out.status, "UNKNOWN")
+                        self.assertEqual(out.reason_code, "CROSS_TENANT_BREACH")
+                        self.assertTrue(out.isolation_breach)
+                        self.assertEqual(out.verified_citations, ())
+                    else:
+                        self.assertEqual(out.status, "FOUND")
+                        self.assertEqual([c.document_id for c in out.verified_citations], ["doc-ok"])
+                        self.assertIn("UNBOUND_DOCUMENT", out.rejected_chunks[0].reasons)
+                        self.assertIn("INDEX_LAG", out.rejected_chunks[0].reasons)
+                    self._assert_no_unauthorized_leak(out, aff_forbidden)
+
+                with self.subTest(mixed=sc_label, state=state, resp="only_aff"):
+                    t = FakeTransport(_ok_response([chunk_aff]))
+                    out = _build_connector(FakeMappingStore(snaps), t).retrieve(_make_scope(), "入住")
+                    self.assertEqual(t.call_count, 1)
+                    if is_separate_ds:
+                        self.assertEqual(out.status, "UNKNOWN")
+                        self.assertEqual(out.reason_code, "CROSS_TENANT_BREACH")
+                        self.assertTrue(out.isolation_breach)
+                    else:
+                        self.assertEqual(out.status, "UNKNOWN")
+                        self.assertEqual(out.reason_code, "INDEX_LAG")
+                        self.assertTrue(out.retryable)
+                    self.assertEqual(out.verified_citations, ())
+                    self._assert_no_unauthorized_leak(out, aff_forbidden)
+
+                with self.subTest(mixed=sc_label, state=state, resp="empty"):
+                    t = FakeTransport(_ok_response([]))
+                    out = _build_connector(FakeMappingStore(snaps), t).retrieve(_make_scope(), "入住")
+                    self.assertEqual(t.call_count, 1)
+                    self.assertEqual(out.status, "UNKNOWN")
+                    self.assertEqual(out.reason_code, "INDEX_LAG")
+                    self.assertTrue(out.retryable)
+                    self.assertEqual(out.verified_citations, ())
+                    self._assert_no_unauthorized_leak(out, aff_forbidden)
+
+            # 3b. Mid-flight drift on bound pair.
+            drift_snaps = [[ok_doc, a_doc], [ok_doc, v_doc]]
+            with self.subTest(mixed=sc_label, case="midflight_drift_ok"):
+                out = _build_connector(
+                    FakeMappingStore(drift_snaps), FakeTransport(_ok_response([chunk_ok]))
+                ).retrieve(_make_scope(), "入住")
+                self.assertEqual(out.status, "FOUND")
+                self.assertEqual([c.document_id for c in out.verified_citations], ["doc-ok"])
+            with self.subTest(mixed=sc_label, case="midflight_drift_mixed"):
+                out = _build_connector(
+                    FakeMappingStore(drift_snaps), FakeTransport(_ok_response([chunk_ok, chunk_aff]))
+                ).retrieve(_make_scope(), "入住")
+                self.assertEqual(out.status, "FOUND")
+                self.assertEqual([c.document_id for c in out.verified_citations], ["doc-ok"])
+                self.assertIn("INDEX_PROVENANCE_DRIFT", out.rejected_chunks[0].reasons)
+                self._assert_no_unauthorized_leak(out, ("AFF-SECRET", "chunk-aff-secret", "aff-policy.pdf"))
+            for resp_label, chunks in (("only_aff", [chunk_aff]), ("empty", [])):
+                with self.subTest(mixed=sc_label, case=f"midflight_drift_{resp_label}"):
+                    out = _build_connector(
+                        FakeMappingStore(drift_snaps), FakeTransport(_ok_response(chunks))
+                    ).retrieve(_make_scope(), "入住")
+                    self.assertEqual(out.status, "UNKNOWN")
+                    self.assertEqual(out.reason_code, "INDEX_LAG")
+                    self.assertTrue(out.retryable)
+                    self.assertEqual(out.verified_citations, ())
+                    self._assert_no_unauthorized_leak(out, ("AFF-SECRET", "chunk-aff-secret", "aff-policy.pdf"))
+
+            # 3c. Mid-flight missing provenance on bound pair.
+            miss_snaps = [[ok_doc, a_doc], [ok_doc, replace(a_doc, indexed_document=None)]]
+            with self.subTest(mixed=sc_label, case="midflight_missing_ok"):
+                out = _build_connector(
+                    FakeMappingStore(miss_snaps), FakeTransport(_ok_response([chunk_ok]))
+                ).retrieve(_make_scope(), "入住")
+                self.assertEqual(out.status, "FOUND")
+                self.assertEqual([c.document_id for c in out.verified_citations], ["doc-ok"])
+            with self.subTest(mixed=sc_label, case="midflight_missing_mixed"):
+                out = _build_connector(
+                    FakeMappingStore(miss_snaps), FakeTransport(_ok_response([chunk_ok, chunk_aff]))
+                ).retrieve(_make_scope(), "入住")
+                self.assertEqual(out.status, "FOUND")
+                self.assertEqual([c.document_id for c in out.verified_citations], ["doc-ok"])
+                self.assertIn("MISSING_INDEX_PROVENANCE", out.rejected_chunks[0].reasons)
+                self._assert_no_unauthorized_leak(out, ("AFF-SECRET", "chunk-aff-secret", "aff-policy.pdf"))
+            for resp_label, chunks in (("only_aff", [chunk_aff]), ("empty", [])):
+                with self.subTest(mixed=sc_label, case=f"midflight_missing_{resp_label}"):
+                    out = _build_connector(
+                        FakeMappingStore(miss_snaps), FakeTransport(_ok_response(chunks))
+                    ).retrieve(_make_scope(), "入住")
+                    self.assertEqual(out.status, "UNKNOWN")
+                    self.assertEqual(out.reason_code, "MISSING_INDEX_PROVENANCE")
+                    self.assertFalse(out.retryable)
+                    self.assertEqual(out.verified_citations, ())
+                    self._assert_no_unauthorized_leak(out, ("AFF-SECRET", "chunk-aff-secret", "aff-policy.pdf"))
+
+            # 3d. Pre-read missing provenance recovering in post-read.
+            pre_miss_snaps = [[ok_doc, replace(a_doc, indexed_document=None)], [ok_doc, a_doc]]
+            with self.subTest(mixed=sc_label, case="preread_missing_ok"):
+                out = _build_connector(
+                    FakeMappingStore(pre_miss_snaps), FakeTransport(_ok_response([chunk_ok]))
+                ).retrieve(_make_scope(), "入住")
+                self.assertEqual(out.status, "FOUND")
+                self.assertEqual([c.document_id for c in out.verified_citations], ["doc-ok"])
+            with self.subTest(mixed=sc_label, case="preread_missing_empty"):
+                out = _build_connector(
+                    FakeMappingStore(pre_miss_snaps), FakeTransport(_ok_response([]))
+                ).retrieve(_make_scope(), "入住")
+                self.assertEqual(out.status, "UNKNOWN")
+                self.assertEqual(out.reason_code, "MISSING_INDEX_PROVENANCE")
+                self.assertFalse(out.retryable)
+                self.assertEqual(out.verified_citations, ())
+
+            # 3e. Pre-read lagging doc revoked in post-read no longer forces INDEX_LAG.
+            revoked_snaps = [
+                [ok_doc, replace(v_doc, index_state="LAGGING", indexed_document=a_doc.indexed_document)],
+                [ok_doc, replace(v_doc, revoked_at=_iso(T_NOW))],
+            ]
+            with self.subTest(mixed=sc_label, case="preread_lag_then_revoked_empty"):
+                out = _build_connector(
+                    FakeMappingStore(revoked_snaps), FakeTransport(_ok_response([]))
+                ).retrieve(_make_scope(), "入住")
+                self.assertEqual(out.status, "NO_ANSWER")
+                self.assertEqual(out.reason_code, "NO_MATCHES")
+                self.assertFalse(out.retryable)
+
+        # 4. Next-call stable [[v], [v]] recovery & normal empty controls.
+        class SequentialMappingStore:
+            def __init__(self, seq: list[list[TrustedSourceMapping]]) -> None:
+                self._seq = list(seq)
+                self.calls = 0
+
+            def list_mappings(self, scope: ServerRetrievalScope) -> list[TrustedSourceMapping]:
+                idx = min(self.calls, len(self._seq) - 1)
+                self.calls += 1
+                return list(self._seq[idx])
+
+        seq_store = SequentialMappingStore([[lag], [v], [v]])
+        seq_transport = FakeTransport([_ok_response([_make_chunk(v, content="v2-recovered")])])
+        seq_connector = _build_connector(seq_store, seq_transport)
+
+        first = seq_connector.retrieve(_make_scope(), "入住")
+        self.assertEqual(first.status, "UNKNOWN")
+        self.assertEqual(first.reason_code, "INDEX_LAG")
+        self.assertTrue(first.retryable)
+        self.assertEqual(seq_transport.call_count, 0)
+        self.assertEqual(first.verified_citations, ())
+
+        second = seq_connector.retrieve(_make_scope(), "入住")
+        self.assertEqual(second.status, "FOUND")
+        self.assertEqual(second.reason_code, "OK")
+        self.assertFalse(second.retryable)
+        self.assertEqual(seq_transport.call_count, 1)
+        self.assertEqual(len(second.verified_citations), 1)
+        self.assertEqual(second.verified_citations[0].revision, 2)
+        self.assertEqual(second.verified_citations[0].source_revision, "v2")
+        self.assertEqual(second.verified_citations[0].source_hash, HASH_A_V2)
+        self.assertEqual(second.verified_citations[0].chunk_text, "v2-recovered")
+        check_knowledge(
+            second.knowledge_result,
+            mapping=[v.to_dataset_mapping()],
+            tenant_id=TENANT_A,
+            store=STORE_A,
+            channel="LINE",
+            purpose="POLICY",
+            visibility="traveler_visible",
+            now=_iso(T_NOW),
+        )
+
+        # Normal empty controls remain NO_ANSWER / NO_MATCHES retryable=False.
+        ok_ctrl = _make_mapping(document="doc-ctrl-ok", source=SOURCE_A_2, source_hash=HASH_A_2)
+        for label, snaps in (
+            ("stable_v_empty", [[v], [v]]),
+            ("stable_a_empty", [[a], [a]]),
+            ("stable_ok_and_v_empty", [[ok_ctrl, v], [ok_ctrl, v]]),
+        ):
+            with self.subTest(normal_empty=label):
+                t = FakeTransport(_ok_response([]))
+                out = _build_connector(FakeMappingStore(snaps), t).retrieve(_make_scope(), "入住")
+                self.assertEqual(t.call_count, 1)
+                self.assertEqual(out.status, "NO_ANSWER")
+                self.assertEqual(out.reason_code, "NO_MATCHES")
+                self.assertFalse(out.retryable)
+                self.assertEqual(out.verified_citations, ())
+
     def test_holdout_scorer_compatibility_and_zero_leakage(self) -> None:
         map_a = _make_mapping(tenant_id=TENANT_A, store=STORE_A, dataset_id="ds-tenant-a", source=SOURCE_A)
         map_b = _make_mapping(

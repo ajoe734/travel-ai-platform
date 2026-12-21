@@ -34,12 +34,14 @@ GCP 部署與真實引擎品質量測仍保留於母卡 ``RAG-ENGINE-01``。
   不會被執行，因此本連接器**不依賴** ``metadata_condition`` 作為第二層強制隔離閘門
   （呼叫端仍禁止指定或覆寫）。權威隔離與版本綁定來自服務端綁定的
   ``dataset_ids`` + ``document_ids``、檢索前後 ``(dataset_id, document)`` 配對交集、
-  前後讀皆同時核對現行 ``(dataset_id, document)`` 與 ``indexed_document`` 收據鍵的
-  跨租戶衝突與同租戶（含跨店）歸屬歧義（單筆 mapping 去重不自我重複；僅有衝突配對時
-  零傳輸並回 ``UNKNOWN`` / ``CROSS_TENANT_KEY_CONFLICT`` 或 ``AMBIGUOUS_MAPPING``；
-  後讀衝突消失仍不得接受，後讀新增衝突則拒絕相關引用且在無其他合法引用時回
-  ``UNKNOWN``）、可核實的 ``IndexedDocumentVersion`` 索引文件版本連結，以及
-  ``check_knowledge``。
+  前讀即排除 ``LAGGING``／``PENDING``／``FAILED`` 與過期或錯置 ``indexed_document``
+  收據之配對並保留於配對層追蹤、前後讀皆同時核對現行 ``(dataset_id, document)`` 與
+  ``indexed_document`` 收據鍵的跨租戶衝突與同租戶（含跨店）歸屬歧義（單筆 mapping
+  去重不自我重複；僅有衝突配對時零傳輸並回 ``UNKNOWN`` / ``CROSS_TENANT_KEY_CONFLICT``
+  或 ``AMBIGUOUS_MAPPING``；後讀衝突消失仍不得接受，後讀新增衝突則拒絕相關引用且在
+  無其他合法引用時回 ``UNKNOWN``）、後讀不依賴 chunk 是否出現即於配對層保留索引落後、
+  缺收據與前後版本／收據漂移、可核實的 ``IndexedDocumentVersion`` 索引文件版本連結，
+  以及 ``check_knowledge``。
 - 每次檢索前後皆強制核對 ``source_context_purpose`` 與 ``(scope.actor_role, scope.visibility)``
   （對齊 ``services/source_context/service.py::lookup`` 與 ``services/source_context/install.sql::read_fact``）：
   - ``TRAVELER`` 或 ``visibility == "traveler_visible"`` 僅允許 ``guest_terms``。
@@ -160,6 +162,8 @@ _INDEX_LAG_REASONS = frozenset(
     {
         "INDEX_LAG",
         "INDEX_PROVENANCE_DRIFT",
+        "INDEX_DATASET_MISMATCH",
+        "INDEX_DOCUMENT_MISMATCH",
         "SOURCE_REVISION_MISMATCH",
         "SOURCE_HASH_MISMATCH",
         "REVISION_MISMATCH",
@@ -631,14 +635,16 @@ class TrustedSourceMapping:
         return reasons
 
     def is_index_lagging(self) -> bool:
-        """若索引狀態非 INDEXED 或已索引版本落後於權威來源，回傳 True。"""
+        """若索引狀態非 INDEXED 或已索引版本／定位與權威來源不一致，回傳 True。"""
         if self.index_state != "INDEXED":
             return True
         indexed = self.indexed_document
         if indexed is None:
             return False
         if (
-            indexed.source_uri != self.source_uri
+            indexed.dataset_id != self.dataset_id
+            or indexed.document_id != self.document
+            or indexed.source_uri != self.source_uri
             or indexed.source_hash != self.source_hash
             or indexed.source_revision != self.source_revision
             or indexed.revision != self.revision
@@ -1034,6 +1040,30 @@ def _mapping_scope_and_governance_reasons(
     return reasons, cross_tenant
 
 
+def _mapping_pair_drift_reasons(
+    pre_mapping: TrustedSourceMapping,
+    post_mapping: TrustedSourceMapping,
+) -> list[str]:
+    """比對同一 ``(dataset_id, document)`` 配對在檢索前後的版本、用途與收據漂移。"""
+    reasons: list[str] = []
+    if pre_mapping.source_uri != post_mapping.source_uri:
+        reasons.append("SOURCE_URI_MISMATCH")
+    if pre_mapping.source_hash != post_mapping.source_hash:
+        reasons.append("SOURCE_HASH_MISMATCH")
+    if pre_mapping.source_revision != post_mapping.source_revision:
+        reasons.append("SOURCE_REVISION_MISMATCH")
+    if pre_mapping.revision != post_mapping.revision:
+        reasons.append("REVISION_MISMATCH")
+    if pre_mapping.source_context_purpose != post_mapping.source_context_purpose:
+        reasons.append("SOURCE_CONTEXT_PURPOSE_CHANGED")
+    if (
+        post_mapping.indexed_document is not None
+        and pre_mapping.indexed_document != post_mapping.indexed_document
+    ):
+        reasons.append("INDEX_PROVENANCE_DRIFT")
+    return reasons
+
+
 def _is_non_empty_str(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -1280,6 +1310,8 @@ class RagflowRetrievalConnector(Connector):
         pre_other_tenant_keys: frozenset[tuple[str, str]] = frozenset(),
         pre_other_tenant_doc_ids: frozenset[str] = frozenset(),
         pre_ambiguous_keys: frozenset[tuple[str, str]] = frozenset(),
+        pre_index_lag_keys: frozenset[tuple[str, str]] = frozenset(),
+        pre_missing_provenance_keys: frozenset[tuple[str, str]] = frozenset(),
     ) -> tuple[
         list[VerifiedCitation],
         list[RejectedChunk],
@@ -1304,7 +1336,15 @@ class RagflowRetrievalConnector(Connector):
             prior_ambiguous_keys=pre_ambiguous_keys,
         )
 
+        tracked_keys = (
+            set(bound_mappings)
+            | set(pre_index_lag_keys)
+            | set(pre_missing_provenance_keys)
+        )
         post_eligible_mappings: list[TrustedSourceMapping] = []
+        pair_index_lag_keys: set[tuple[str, str]] = set()
+        pair_missing_provenance_keys: set[tuple[str, str]] = set()
+
         for key, items in same_tenant_by_key.items():
             if key in other_tenant_keys or any(
                 wire_key in other_tenant_keys
@@ -1328,21 +1368,42 @@ class RagflowRetrievalConnector(Connector):
             reasons, cross_tenant = _mapping_scope_and_governance_reasons(
                 item, scope, (retrieved_at, verified_at)
             )
-            if not reasons and not cross_tenant and key in bound_mappings:
-                post_eligible_mappings.append(item)
+            if reasons or cross_tenant:
+                continue
 
-        saw_post_bound_conflict = any(key in other_tenant_keys for key in bound_mappings)
+            if key in bound_mappings:
+                post_eligible_mappings.append(item)
+                drift_reasons = _mapping_pair_drift_reasons(bound_mappings[key], item)
+                prov_reasons = item.provenance_mismatch_reasons()
+                if (
+                    item.is_index_lagging()
+                    or any(reason in _INDEX_LAG_REASONS for reason in drift_reasons)
+                    or any(reason in _INDEX_LAG_REASONS for reason in prov_reasons)
+                ):
+                    pair_index_lag_keys.add(key)
+                if item.indexed_document is None:
+                    pair_missing_provenance_keys.add(key)
+            elif key in pre_index_lag_keys:
+                pair_index_lag_keys.add(key)
+                if item.indexed_document is None:
+                    pair_missing_provenance_keys.add(key)
+            elif key in pre_missing_provenance_keys:
+                pair_missing_provenance_keys.add(key)
+                if item.is_index_lagging():
+                    pair_index_lag_keys.add(key)
+
+        saw_post_bound_conflict = any(key in other_tenant_keys for key in tracked_keys)
         saw_post_bound_ambiguity = any(
             key in ambiguous_keys and key not in other_tenant_keys
-            for key in bound_mappings
+            for key in tracked_keys
         )
 
         verified: list[VerifiedCitation] = []
         rejected: list[RejectedChunk] = []
         seen_chunk_keys: set[tuple[str, str, str]] = set()
         isolation_breach = False
-        saw_index_lag = False
-        saw_missing_provenance = False
+        saw_index_lag = bool(pair_index_lag_keys)
+        saw_missing_provenance = bool(pair_missing_provenance_keys)
 
         for chunk_index, raw_chunk in enumerate(raw_chunks):
             if not isinstance(raw_chunk, Mapping):
@@ -1489,27 +1550,17 @@ class RagflowRetrievalConnector(Connector):
                         if document_name is not None and document_name != indexed_doc.document_name:
                             reasons.append("DOCUMENT_NAME_MISMATCH")
 
-                    if mapping.is_index_lagging():
+                    if mapping.is_index_lagging() or key in pre_index_lag_keys:
                         reasons.append("INDEX_LAG")
+                    if (
+                        key in pre_missing_provenance_keys
+                        and "MISSING_INDEX_PROVENANCE" not in reasons
+                    ):
+                        reasons.append("MISSING_INDEX_PROVENANCE")
 
-                    # In-flight pre-vs-post version drift check on the same (dataset_id, document).
+                    # In-flight pre-vs-post version/purpose/receipt drift check on the same (dataset_id, document).
                     if key in bound_mappings:
-                        pre_mapping = bound_mappings[key]
-                        if pre_mapping.source_uri != mapping.source_uri:
-                            reasons.append("SOURCE_URI_MISMATCH")
-                        if pre_mapping.source_hash != mapping.source_hash:
-                            reasons.append("SOURCE_HASH_MISMATCH")
-                        if pre_mapping.source_revision != mapping.source_revision:
-                            reasons.append("SOURCE_REVISION_MISMATCH")
-                        if pre_mapping.revision != mapping.revision:
-                            reasons.append("REVISION_MISMATCH")
-                        if pre_mapping.source_context_purpose != mapping.source_context_purpose:
-                            reasons.append("SOURCE_CONTEXT_PURPOSE_CHANGED")
-                        if (
-                            mapping.indexed_document is not None
-                            and pre_mapping.indexed_document != mapping.indexed_document
-                        ):
-                            reasons.append("INDEX_PROVENANCE_DRIFT")
+                        reasons.extend(_mapping_pair_drift_reasons(bound_mappings[key], mapping))
 
             # Deduplicate identical chunk keys.
             if (
@@ -1528,7 +1579,13 @@ class RagflowRetrievalConnector(Connector):
                 isolation_breach = True
 
             if reasons:
-                if mapping_eligible and not chunk_breach:
+                if (
+                    mapping_eligible
+                    and not chunk_breach
+                    and resolved_dataset_id is not None
+                    and document_id is not None
+                    and (resolved_dataset_id, document_id) in tracked_keys
+                ):
                     if any(reason in _INDEX_LAG_REASONS for reason in reasons):
                         saw_index_lag = True
                     if "MISSING_INDEX_PROVENANCE" in reasons:
@@ -1641,7 +1698,8 @@ class RagflowRetrievalConnector(Connector):
         ) = _index_mapping_snapshot(pre_mappings, scope)
 
         bound_mappings: dict[tuple[str, str], TrustedSourceMapping] = {}
-        saw_pre_missing_provenance = False
+        pre_index_lag_keys: set[tuple[str, str]] = set()
+        pre_missing_provenance_keys: set[tuple[str, str]] = set()
         for key, items in pre_grouped.items():
             if key in pre_other_tenant_keys or any(
                 wire_key in pre_other_tenant_keys
@@ -1665,8 +1723,11 @@ class RagflowRetrievalConnector(Connector):
             item = items[0]
             reasons, cross_tenant = _mapping_scope_and_governance_reasons(item, scope, (pre_now,))
             if not reasons and not cross_tenant:
-                if item.index_state == "INDEXED" and item.indexed_document is None:
-                    saw_pre_missing_provenance = True
+                if item.is_index_lagging():
+                    pre_index_lag_keys.add(key)
+                    continue
+                if item.indexed_document is None:
+                    pre_missing_provenance_keys.add(key)
                     continue
                 bound_mappings[key] = item
 
@@ -1674,17 +1735,23 @@ class RagflowRetrievalConnector(Connector):
         document_ids = tuple(sorted({doc for _, doc in bound_mappings}))
 
         if not bound_mappings:
+            pre_retryable = False
             if saw_pre_cross_tenant_conflict:
                 pre_status = "UNKNOWN"
                 pre_reason_code = "CROSS_TENANT_KEY_CONFLICT"
                 pre_isolation_breach = True
-            elif saw_pre_missing_provenance:
-                pre_status = "UNKNOWN"
-                pre_reason_code = "MISSING_INDEX_PROVENANCE"
-                pre_isolation_breach = False
             elif pre_ambiguous_keys:
                 pre_status = "UNKNOWN"
                 pre_reason_code = "AMBIGUOUS_MAPPING"
+                pre_isolation_breach = False
+            elif pre_index_lag_keys:
+                pre_status = "UNKNOWN"
+                pre_reason_code = "INDEX_LAG"
+                pre_retryable = True
+                pre_isolation_breach = False
+            elif pre_missing_provenance_keys:
+                pre_status = "UNKNOWN"
+                pre_reason_code = "MISSING_INDEX_PROVENANCE"
                 pre_isolation_breach = False
             else:
                 pre_status = "NO_ANSWER"
@@ -1698,7 +1765,7 @@ class RagflowRetrievalConnector(Connector):
                 rejected_chunks=(),
                 eligible_mappings=(),
                 verified_at_iso=pre_now_iso,
-                retryable=False,
+                retryable=pre_retryable,
                 isolation_breach=pre_isolation_breach,
                 request_dataset_ids=(),
                 request_document_ids=(),
@@ -1856,6 +1923,8 @@ class RagflowRetrievalConnector(Connector):
             pre_other_tenant_keys=frozenset(pre_other_tenant_keys),
             pre_other_tenant_doc_ids=frozenset(pre_other_tenant_doc_ids),
             pre_ambiguous_keys=frozenset(pre_ambiguous_keys),
+            pre_index_lag_keys=frozenset(pre_index_lag_keys),
+            pre_missing_provenance_keys=frozenset(pre_missing_provenance_keys),
         )
 
         # 8. Assemble outcome & unconditionally pass thread_scope.check_knowledge.
