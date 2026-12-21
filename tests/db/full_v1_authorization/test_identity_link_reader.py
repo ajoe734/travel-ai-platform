@@ -11,7 +11,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 
-from db.repository import case_repository, db, full_v1
+from db.repository import db, full_v1
 from db.repository import conversation_repository as conversations
 from db.repository.full_v1 import thread_scope
 from db.seeds import full_v1 as seed
@@ -36,7 +36,11 @@ def scenario(conn, admin_database_url):
     namespace, actor = uuid4(), uid()
     with psycopg.connect(admin_database_url) as admin:
         seed.baseline(admin, namespace)
-        login = conn.execute("SELECT session_user").fetchone()[0]
+        # The app connection is intentionally non-autocommit.  Finish this
+        # authentication lookup before store_transaction(), which only accepts
+        # an IDLE connection and establishes its own tenant-local transaction.
+        with conn.transaction():
+            login = conn.execute("SELECT session_user").fetchone()[0]
         seed.enroll(admin, namespace, actor, login)
     return actor, seed.ids(namespace, "north"), seed.ids(namespace, "south")
 
@@ -53,7 +57,7 @@ def _room(conn, x, *, thread, channel="WEB", status="ACTIVE"):
     return session, conversation
 
 
-def _grant(conn, x, *, session, conversation, subject=None):
+def _grant(conn, x, *, session, conversation, subject=None, expires_at=END):
     subject, channel_identity, link_id, proof = subject or uid(), uid(), uid(), uid()
     identity = {
         "schema_version": "1.0", "tenant_id": x["store"], "link": ref(x["store"], link_id),
@@ -72,7 +76,7 @@ def _grant(conn, x, *, session, conversation, subject=None):
             "evidence_ref": ref(x["store"], proof),
         },
         "identity_grant": ref(x["store"], uid()), "case": ref(x["store"], x["case"]),
-        "resource": ref(x["store"], x["order"]), "purpose": "BOOK", "expires_at": END,
+        "resource": ref(x["store"], x["order"]), "purpose": "BOOK", "expires_at": expires_at,
         "revoked_at": None,
     }
     thread_scope.issue_grant(conn, link, session_id=session)
@@ -100,6 +104,29 @@ def _prepared(conn, x):
     return link, _binding(link, session=session, thread=thread)
 
 
+def _event(x, *, session, grant, sequence=1):
+    return {
+        "schema_version": "1.1", "tenant_id": x["store"], "event_id": uid(),
+        "session": ref(x["store"], session), "case": ref(x["store"], x["case"]),
+        "sequence": sequence, "aggregate_version": sequence, "channel_sequence": sequence,
+        "occurred_at": START, "received_at": VERIFIED, "causation_id": None,
+        "correlation_id": uid(), "actor": {"actor_kind": "CUSTOMER", "actor_id": uid()},
+        "visibility": "traveler_visible", "event_type": "INBOUND_MESSAGE", "producer": "fixture",
+        "source_event_id": uid(), "content_hash": "a" * 64,
+        "content_ref": ref(x["store"], uid()), "retention": "RETAINED",
+        "identity_grant": grant,
+    }
+
+
+def _replay(conn, binding):
+    return conversations.replay(
+        conn, thread_id=binding["thread"]["id"], case_id=binding["case"]["id"],
+        session_id=binding["session"]["id"], subject_id=binding["subject"]["id"],
+        channel_identity_id=binding["channel_identity"]["id"],
+        resource_id=binding["resource"]["id"], purpose=binding["purpose"],
+    )
+
+
 def test_reader_allows_current_scoped_grant_and_rejects_cross_store(conn, scenario):
     actor, north, south = scenario
     with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
@@ -108,30 +135,42 @@ def test_reader_allows_current_scoped_grant_and_rejects_cross_store(conn, scenar
                                          read_current=PostgresIdentityLinkReader(conn, binding))
         assert current.link["identity_grant"] == link["identity_grant"]
     with full_v1.store_transaction(conn, tenant_id=south["store"], actor_id=actor):
-        with pytest.raises(PermissionError):
+        with pytest.raises(IdentityLinkDenied):
             PostgresIdentityLinkReader(conn, binding).read()
 
 
 @pytest.mark.parametrize("order", ["revocation_commits_first", "reader_finishes_first"])
-@pytest.mark.parametrize("mutation", ["revoked", "reverified_with_new_proof"])
-def test_latest_revision_race_never_runs_callback_after_fresh_reader(
+@pytest.mark.parametrize("mutation", ["revoked", "reverified_with_new_proof", "reverified_with_same_proof"])
+def test_latest_revision_race_rechecks_submit_and_delivery_separately(
     conn, app_database_url, scenario, order, mutation,
 ):
     actor, north, _ = scenario
     store = {"tenant_id": north["store"], "actor_id": actor}
     with full_v1.store_transaction(conn, **store):
         link, binding = _prepared(conn, north)
-    ready, reader_finished, revocation_committed = Barrier(2), Barrier(2), Barrier(2)
+    ready, submit_finished, revocation_committed = Barrier(2), Barrier(2), Barrier(2)
     callbacks = []
+
+    with full_v1.store_transaction(conn, **store):
+        event = _event(north, session=binding["session"]["id"], grant=link["identity_grant"])
+        assert conversations.append_event(
+            conn, thread_id=binding["thread"]["id"], account_id=conn.execute(
+                "SELECT account_id FROM channel_session WHERE id=%s", (binding["session"]["id"],),
+            ).fetchone()[0], expected_revision=0, event=event,
+        ) == "CREATED"
+        assert _replay(conn, binding) == [{"event_id": event["event_id"], "sequence": 1,
+                                           "event_type": "INBOUND_MESSAGE", "content_ref": event["content_ref"]}]
 
     def revoke():
         with db.connect(app_database_url) as other, full_v1.store_transaction(other, **store):
             ready.wait(timeout=10)
             if order == "reader_finishes_first":
-                reader_finished.wait(timeout=10)
+                submit_finished.wait(timeout=10)
             change = (dict(link["identity"], revision=2, status="REVOKED",
                            revocation=ref(north["store"], uid())) if mutation == "revoked" else
-                      dict(link["identity"], revision=2, proof=ref(north["store"], uid())))
+                      dict(link["identity"], revision=2,
+                           proof=(ref(north["store"], uid()) if mutation == "reverified_with_new_proof"
+                                  else link["identity"]["proof"])))
             full_v1.append_identity(other, change, case_id=north["case"])
         revocation_committed.wait(timeout=10)
 
@@ -140,22 +179,30 @@ def test_latest_revision_race_never_runs_callback_after_fresh_reader(
             reader = PostgresIdentityLinkReader(other, binding)
             ready.wait(timeout=10)
             if order == "reader_finishes_first":
-                authorize_current_link(binding, tenant_id=north["store"], read_current=reader)
-                reader_finished.wait(timeout=10)
+                # The submit boundary was valid before the distinct revoke
+                # transaction commits.  Delivery is a new boundary and must
+                # re-read after that commit.
+                submit_or_deliver(binding, tenant_id=north["store"], read_current=reader,
+                                  perform=lambda: callbacks.append("submit"))
+                submit_finished.wait(timeout=10)
             revocation_committed.wait(timeout=10)
             with pytest.raises(IdentityLinkDenied):
                 submit_or_deliver(binding, tenant_id=north["store"], read_current=reader,
-                                  perform=lambda: callbacks.append("effect"))
+                                  perform=lambda: callbacks.append("delivery"))
 
     with ThreadPoolExecutor(max_workers=2) as workers:
         list(workers.map(lambda fn: fn(), (revoke, submit)))
-    assert callbacks == []
+    assert callbacks == (["submit"] if order == "reader_finishes_first" else [])
     with full_v1.store_transaction(conn, **store):
         assert conn.execute("SELECT revision,status FROM identity_link ORDER BY revision").fetchall() == [
             (1, "VERIFIED"), (2, "REVOKED" if mutation == "revoked" else "VERIFIED")]
+        assert conn.execute("SELECT count(*) FROM conversation_event").fetchone() == (1,)
+        # replay uses the same current grant/revision rule and retains the
+        # immutable event while withholding it from the stale binding.
+        assert _replay(conn, binding) == []
 
 
-def test_invalid_session_or_expired_grant_preserve_history_but_deny_old_binding(conn, admin_database_url, scenario):
+def test_split_reconnect_and_new_account_preserve_history_but_deny_old_binding(conn, scenario):
     actor, north, _ = scenario
     with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
         thread = uid()
@@ -174,10 +221,28 @@ def test_invalid_session_or_expired_grant_preserve_history_but_deny_old_binding(
         assert conn.execute("SELECT count(*) FROM identity_link").fetchone() == (2,)
         assert conn.execute("SELECT count(*) FROM session_grant").fetchone() == (2,)
         assert link["identity_grant"] != active_link["identity_grant"]
-    with psycopg.connect(admin_database_url, autocommit=True) as admin:
-        admin.execute("UPDATE session_grant SET expires_at=clock_timestamp() WHERE tenant_id=%s AND id=%s",
-                      (north["store"], active_link["identity_grant"]["id"]))
-    with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
+        assert binding["channel_identity"] != active_binding["channel_identity"]
+        assert binding["session"] != active_binding["session"]
+        assert binding["conversation"] != active_binding["conversation"]
+
+
+def test_short_lived_grant_uses_pg_clock_and_cannot_be_renewed_by_new_proof(conn, scenario):
+    actor, north, _ = scenario
+    store = {"tenant_id": north["store"], "actor_id": actor}
+    with full_v1.store_transaction(conn, **store):
+        thread = uid()
+        session, conversation = _room(conn, north, thread=thread)
+        expires_at = conn.execute(
+            "SELECT clock_timestamp() + interval '0.2 second'"
+        ).fetchone()[0].isoformat()
+        link = _grant(conn, north, session=session, conversation=conversation, expires_at=expires_at)
+        binding = _binding(link, session=session, thread=thread)
+        assert authorize_current_link(binding, tenant_id=north["store"],
+                                      read_current=PostgresIdentityLinkReader(conn, binding))
+    with full_v1.store_transaction(conn, **store):
+        # This wait and subsequent reader query both use PostgreSQL's clock,
+        # never a test-process/client time source.
+        conn.execute("SELECT pg_sleep(0.25)")
         with pytest.raises(IdentityLinkDenied):
-            authorize_current_link(active_binding, tenant_id=north["store"],
-                                   read_current=PostgresIdentityLinkReader(conn, active_binding))
+            authorize_current_link(binding, tenant_id=north["store"],
+                                   read_current=PostgresIdentityLinkReader(conn, binding))

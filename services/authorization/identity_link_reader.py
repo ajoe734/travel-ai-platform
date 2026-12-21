@@ -57,6 +57,11 @@ class PostgresIdentityLinkReader:
                     AND g.case_id=%s AND g.conversation_id=%s
                     AND g.channel_identity_id=%s AND g.subject_id=%s
                     AND g.resource_id=%s AND g.purpose=%s
+                    -- A grant is a historical immutable record.  It is only
+                    -- usable when it is itself for the latest identity-link
+                    -- revision and its proof; a new VERIFIED proof is not a
+                    -- renewal of an old grant.
+                    AND g.revision=l.revision AND g.proof_id=l.proof_id
                     AND s.status='ACTIVE'
                     AND (s.voice_id IS NULL OR EXISTS (
                         SELECT FROM voice_session v
