@@ -55,8 +55,8 @@ tenant、store、帳號、原鍵、hash、結果及計數，不會傳遞程序�
 | `adapter_results` | `controlled.py` injected `ProviderTransport`、`IdempotencyStore.begin_dispatch/update_result`、`ControlledProviderAdapter.reconcile` | `f417955` timeout 無 ledger 且會二次 dispatch；後續修正版 pre-I/O UNKNOWN intent、PENDING/UNKNOWN convergence、`REVERSED` refund 與 payload 變更皆不重派。本候選另證明 write capability 暫停／撤權後，仍只透過 active 的指定 READ lookup 回查，新的 write 仍受阻 | 同上；`test_controlled_provider_adapter.py` 合成 transport 直接覆蓋 timeout、restart、PENDING、refund、read query、跨店隔離與撤權回查 | transport 是合成邊界；未測真實 PMS/OTA/支付/供應商/通知端點，亦未測真實（非合成）partial-success payload |
 | `provider_ledger` | `capability_receipt.py`、`ProviderAccount`、`provider_status(tenant_id, store_id)`、`IdempotencyStore.snapshot/restore`；本文件 SIMULATION 限制 | #305 的 spawn 會嘗試傳遞 `RLock` 而失敗；本候選以兩個 booking/refund ledger 在新 interpreter 還原，核對 tenant/store/原鍵/hash/UNKNOWN 結果與建立/呼叫次數，異內容仍拒絕。並行同鍵只派送一次，UNKNOWN 僅能以原鍵查核 | `/tmp/fvenv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/connectors tests/connector_contract_test.py`：99 passed、22 subtests passed，exit 0 | SDK ledger 僅 process-level；正式持久 receipt、通知恢復與逐操作 production evidence 交 execution/onboarding 與 VOICE-E2E-TRAVEL-01 |
 
-完整非 DB 合成回歸：`/tmp/v/bin/python -B -m pytest -p no:cacheprovider -q tests --ignore=tests/db`
-在 Python 3.12 環境得到 `3261 passed, 399 subtests passed`（1390 warnings，exit 0）。資料庫、瀏覽器、
+完整非 DB 合成回歸：`/tmp/fvenv/bin/python -B -m pytest -p no:cacheprovider -q tests --ignore=tests/db`
+在 Python 3.12 環境得到 `3355 passed, 407 subtests passed`（1390 warnings，exit 0）。資料庫、瀏覽器、
 真實供應商與上線驗收未執行；本卡不持有真實帳號、文件選用或商家同意。
 
 依據 [SD 外部核對契約](../../../docs/sd/connector-result-and-reconciliation.md)、
