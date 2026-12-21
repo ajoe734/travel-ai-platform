@@ -97,6 +97,7 @@ class WorkbenchService:
         due_at: str,
         merchant_text: str,
         fields: dict,
+        *, reply_binding: dict | None = None,
     ) -> dict:
         if case_id.get("tenant_id") != tenant_id:
             raise CrossTenantReferenceRejectedError(
@@ -139,6 +140,7 @@ class WorkbenchService:
             principal=actor,
             waiting_input=waiting_input,
             draft=dict(fields),
+            **({"reply_binding": reply_binding} if reply_binding is not None else {}),
             now=now_iso,
         )
         schema_validation.validate_work(work)
