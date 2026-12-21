@@ -104,23 +104,23 @@ class ThreadRuntime:
 
     def work_trace(self, context, work_id):
         from .journey import trace
+        if context.actor["actor_kind"] != "EMPLOYEE":
+            raise PermissionError
         try:
             if str(UUID(work_id)) != work_id:
                 raise ValueError
         except ValueError as exc:
             raise InvalidApplicationRequest("工作識別無效") from exc
-        with self.connect() as conn, full_v1.store_transaction(
-            conn, tenant_id=context.tenant_id, actor_id=context.actor["actor_id"]
-        ):
-            if (repository.scope(conn) != (context.tenant_id, self.environment)
-                    or self.authorize(conn, context, work_id, "work.trace") is not True):
-                raise PermissionError
-            view = trace(conn, context.tenant_id, work_id)
-            view["threads"] = [tid for tid, in conn.execute(
-                "SELECT thread_id::text FROM thread_case WHERE tenant_id=%s AND case_id=%s ORDER BY thread_id",
-                (context.tenant_id, view["case_id"]))
-                if self.authorize(conn, context, tid, "timeline") is True]
-            return view
+        try:
+            with self.transaction(context, work_id, "work.trace") as conn:
+                view = trace(conn, context.tenant_id, work_id)
+                rows = conn.execute(
+                    "SELECT thread_id::text FROM thread_case WHERE tenant_id=%s AND case_id=%s ORDER BY thread_id",
+                    (context.tenant_id, view["case_id"])).fetchall()
+                view["threads"] = [tid for tid, in rows if self.authorize(conn, context, tid, "timeline") is True]
+                return view
+        except (ConnectionError, TimeoutError, OperationalError) as exc:
+            raise _HttpError(503, "CHANNEL_UNAVAILABLE", "工作追蹤暫時不可用") from exc
 
     @contextmanager
     def transaction(self, context, thread, action):

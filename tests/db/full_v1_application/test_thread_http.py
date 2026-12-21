@@ -486,3 +486,26 @@ def test_audio_access_reloads_consent_and_case(conn, stores, app_database_url):
     assert call(app, "GET", path + "audio", token="supervisor")[1]["sessions"][0]["audio"]["audio_ref"] == audio_ref
     revoked = True
     assert call(app, "GET", path + "audio", token="supervisor")[1]["sessions"][0]["audio"]["audio_ref"] is None
+
+
+def test_work_trace_filters_threads_and_rechecks_work(conn, stores, app_database_url):
+    actor, x, other = stores
+    visible, hidden = uid(), uid()
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        for thread in (visible, hidden):
+            room(conn, x, "LINE", thread, [x["case"]])
+
+    allowed = {(x["work"], "work.trace"), (visible, "timeline")}
+    runtime = ThreadRuntime(lambda: db.connect(app_database_url),
+                            lambda c, ctx, resource, action: (resource, action) in allowed, "MOCK")
+    user = login(x, actor)
+    agent = replace(user, actor=dict(user.actor, actor_kind="AI_AGENT"))
+    target = Application(sessions=StaticSessionResolver({"merchant": user, "agent": agent}),
+                         workbench=None, threads=runtime)
+    path = f"/v1/journeys/{x['work']}/trace"
+    status, view, _ = call(target, "GET", path)
+    assert status == 200 and view["case_id"] == x["case"] and view["threads"] == [visible]
+    assert call(target, "GET", path, token="agent")[0] == 403
+    assert call(target, "GET", f"/v1/journeys/{other['work']}/trace")[0] == 403
+    allowed.remove((x["work"], "work.trace"))
+    assert call(target, "GET", path)[0] == 403

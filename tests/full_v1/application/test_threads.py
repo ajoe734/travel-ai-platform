@@ -87,3 +87,26 @@ def test_inbound_error_mapping(failure, status, code):
                               body=dict(provider="LINE", payload="{}", signature="signed", timestamp="1"))
     assert (actual, problem["code"]) == (status, code)
     assert "private" not in problem["detail"]
+
+
+TRACE = f"/v1/journeys/{THREAD}/trace"
+
+
+@pytest.mark.parametrize("failure", [ConnectionError, TimeoutError, OperationalError])
+def test_work_trace_outage(failure):
+    def connect():
+        raise failure("private")
+
+    target = Application(sessions=app()._sessions, workbench=None,
+                         threads=ThreadRuntime(connect, lambda *_: True, "MOCK"))
+    status, problem, _ = call(target, "GET", TRACE)
+    assert (status, problem["code"]) == (503, "CHANNEL_UNAVAILABLE")
+    assert "private" not in problem["detail"]
+
+
+def test_work_trace_rejects_non_employee_before_connect():
+    user = app()._sessions.resolve("Bearer merchant")
+    agent = replace(user, actor=dict(user.actor, actor_kind="AI_AGENT"))
+    target = Application(sessions=StaticSessionResolver({"merchant": agent}), workbench=None,
+                         threads=ThreadRuntime(lambda: pytest.fail("unexpected connection"), lambda *_: True, "MOCK"))
+    assert call(target, "GET", TRACE)[0] == 403
