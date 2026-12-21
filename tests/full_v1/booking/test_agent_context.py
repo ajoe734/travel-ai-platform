@@ -234,3 +234,60 @@ def test_accepted_proposal_revision_keeps_one_operation(change):
                 build_agent_context(**scope, receipts=rows)
         else:
             assert build_agent_context(**scope, receipts=rows)["receipts"] == [ref(46), ref(98)]
+
+
+def receipt_event(row, sequence):
+    from services.authorization.canonical_json import payload_hash
+
+    result = row.result
+    event = dict(event_id=result["receipt"]["id"], sequence=sequence, retention="RETAINED",
+                 content_hash=payload_hash(result), content_ref=result["receipt"],
+                 correlation_id=result["task"]["id"])
+    event.update({key: result[key] for key in ("task", "business_key", "request_hash",
+                                               "proposal", "proposal_revision")})
+    event.update({key: result["binding"][key] for key in ("tenant_id", "case", "work", "session",
+                                                         "identity_grant", "owner_epoch", "owner_revision")})
+    return event, dict(result=result, accepted=row.accepted, operation=row.operation)
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "tampered", "task", "grant", "future",
+                                    "subject", "resource", "conflict", "reconciled", "pending"])
+def test_latest_booking_receipt_projection(change):
+    from services.conversations.context import _latest_booking_receipts
+
+    scope = channel(True)
+    b = scope["binding"]
+    b["thread_revision"] = 5
+    first = receipt_for(b, "UNKNOWN")
+    later = receipt_for(b, "PENDING" if change == "pending" else "SUCCEEDED")
+    later.result.update(receipt=ref(39), evidence_ref=ref(97))
+    if change in ("subject", "resource"):
+        later.result["binding"][change] = ref(99)
+        later.accepted["binding"][change] = ref(99)
+    if change == "conflict":
+        for item in (later.result, later.operation):
+            item.update(task=ref(99), business_key="booking:create:99")
+    event, payload = receipt_event(later, 5)
+    history = [receipt_event(first, 4), (event, payload)]
+    if change == "missing":
+        history[-1] = event, None
+    elif change == "duplicate":
+        history.append(history[-1])
+    elif change == "tampered":
+        payload["result"]["status"] = "UNKNOWN"
+    elif change == "task":
+        event["task"] = ref(80)
+    elif change == "grant":
+        event["identity_grant"] = b["identity_grant"]
+    elif change == "future":
+        b["thread_revision"] = 4
+    elif change in ("subject", "resource", "reconciled", "pending"):
+        before = deepcopy(history)
+        rows = _latest_booking_receipts(b, history)
+        expected = first if change in ("subject", "resource") else later
+        assert rows == [expected]
+        assert build_agent_context(**scope, receipts=rows)["receipts"] == [expected.result["receipt"]]
+        assert history == before
+        return
+    with pytest.raises(ValueError):
+        _latest_booking_receipts(b, history)
