@@ -186,6 +186,8 @@ def test_unpaid_order_cost_is_visible_before_capture_without_a_sale(stores):
     order_at = datetime.combine(day, time(9), timezone.utc)
     cost_at = datetime.combine(day, time(10), timezone.utc)
     payment_at = datetime.combine(day + timedelta(days=1), time(9), timezone.utc)
+    before_payment_as_of = datetime.combine(day + timedelta(days=1), time.min, timezone.utc)
+    after_payment_as_of = datetime.combine(day + timedelta(days=2), time.min, timezone.utc)
 
     with session.command(session.switch(north["store"])) as ctx:
         case_id = _uid()
@@ -205,7 +207,7 @@ def test_unpaid_order_cost_is_visible_before_capture_without_a_sale(stores):
         )
 
         before_payment, = build_store_sources_for_context(
-            ctx, timezone="UTC", as_of=(day + timedelta(days=1)).isoformat(),
+            ctx, timezone="UTC", as_of=before_payment_as_of.isoformat(),
             version="db-unpaid-order-cost-v1", include_kinds=("order",),
         )
         before_profit = next(row for row in calculate_observations(
@@ -219,7 +221,7 @@ def test_unpaid_order_cost_is_visible_before_capture_without_a_sale(stores):
         assert before_profit["coverage"]["non_order_cost_source_ids"] == [cost["id"]]
 
         after_payment, = build_store_sources_for_context(
-            ctx, timezone="UTC", as_of=(day + timedelta(days=2)).isoformat(),
+            ctx, timezone="UTC", as_of=after_payment_as_of.isoformat(),
             version="db-unpaid-order-cost-v1", include_kinds=("order",),
         )
         after_profit = next(row for row in calculate_observations(
