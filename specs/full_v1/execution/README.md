@@ -531,3 +531,34 @@ services/conversations/context.py 的 _authorize_read 現透過 locked_lease 取
   的變更清單未包含 connectors/voice_gateway/boundary.py。待 Supervisor 協調該檔修復。
   context_policy、operation_once、durable_gap 的跨領域整合仍待驗。本輪未確認 hosted、
   瀏覽器、真實 SDK、供應商、金流或部署，正式整合交 VOICE-E2E-TRAVEL-01。
+
+### 2026-12-21｜UCV-05 單一 Agent 派送、受理與重啟
+
+本節接續前述四項驗收。合入 dev `ddda20e2b1db0f6289d568dae004f8f48100ed64` 後，
+共用契約已提供售後工具與收據。先前 #316、#321 和 Gateway 阻塞紀錄保留供追溯。
+以下是開發證據，候選與合併後驗收另由 PR 和同版工作流記錄。
+
+| 驗收項 | 觸發、修正與證據 | 驗證界線 |
+| --- | --- | --- |
+| context_policy | `services/conversations/context.py` 的 read_agent_events、read_tool_receipts 依原事件與 outbox 重建。test_agent_replay.py 換連線及渠道重讀，保留原案授權，拒絕過期版本、撤權與缺失配對。test_agent_context.py 排除備註及其他案件。 | PG 用合成主線。模型用注入的 Responses client 測試替身。 |
+| trusted_execution | `5fa33d6b9ba56f416586032d63b8a16de2239080` 的 run_turn 對三種售後提案誤走訂位。依前輪重現，test_aftercare_never_consumes_booking_authority 三例失敗。`714d48c9d0c8b531bd5bc822ae5e75eacece29a3` 起按目的分派，`da4922c73a77eb56f66dfeaf5fc791e0d2e6ac18` 接 AgentAftercare，`50523eb186c2084944e87051fd42839935ed6c71` 對齊模型及 Gateway。test_submit_denied_before_provider 核對撤權、版本與資源不符時無 action、零外送。 | 渠道權限、當前試算與領域來源由服務端注入。實際帳號、權限和營運可用性未驗。 |
+| operation_once | test_thread_tools_pg.py 用正式 Aftercare、兩條連線及供應商替身驗證改期、取消、退款。競爭只送一次，重連後 PENDING 等待，UNKNOWN 以原鍵查核，退款核對原付款保留與已退金額。訂位透過 _Dispatch 在 TX1 寫 ACCEPTED，以 task 作收據、attempt 作證據，TX2 另記觀察。 | 受理僅證明本地工作已派送至執行流程。外部完成、查證與通知各有獨立證據，收到聯絡不等於接受。 |
+| durable_gap | test_execution_worker_and_lifecycle.py 驗等待、排程、失效與重啟，test_conversation_ownership.py 驗人工接手。補齊訂位中斷、背景查核與 webhook 未回寫的缺口，使用原租約、fence、Thread 與 outbox。 | 現有執行器可復原這些情境，未發現需要第二執行器或 Temporal 遷移的缺口。未增加 OSS 元件。 |
+
+- `e5415ef66c2a70e3c25a2ff1e5b39a74d9e36566` 的 [hosted 50758481217](https://github.com/ajoe734/travel-ai-platform/actions/runs/50758481217)
+  在 Ubuntu 24.04、PostgreSQL 16 執行 repository-validation.yml 三個 job 皆成功。
+  非 DB 3776、DB 1093 通過，含售後外部成功後 TX2 回滾、重新連線與雙連線競爭。此版尚無後續訂位修正。
+- 以「檢查環境與界線」的 Python 執行
+  `python -m pytest -q tests/full_v1/booking/test_agent_orchestration.py --tb=short --disable-warnings`。
+  `4c1ad725d2d5ca9747078779d0794ec61c4a392c` 加 `-k booking_crash`，派送中斷後無收據，1 失敗，exit 1。
+  `9581e7912a6cf71463cf161ff8b60c2cf1b7adb5` 整檔 38 通過，exit 0。切換渠道重提只返回受理，補查呼叫原鍵一次。
+- `bdc5541b6d7994dd3504c5eca7e295f3822b312b` 加 `-k background_booking`，背景查核未產生新觀察，1 失敗，exit 1。
+  `e20bfdd494ff9ca57ef1bee02cf98f62ac5e71dd` 由 FulfillmentService._project_booking_check 回寫，
+  以同參數改跑 tests/full_v1/booking，252 通過，exit 0。
+  `d92d2f4afe8dfd21d8b5568a4e3fdb47c20a7a5a` 加 `-k pending_booking_webhook`，2 通過，exit 0。
+  模擬儲存與供應商邊界，正式 worker、原鍵、主線驗證及模型工具路由均參與，驗證接受與拒絕後跨渠道讀回不再外呼。
+- Linux、Python 3.12.3、pytest 8.3.4、Node 24.22.3。沿用「檢查環境與界線」命令，
+  e20bfdd 全倉非 DB 加 `--tb=short` 3778 通過，d92d2f4 六目錄加 ownership、knowledge
+  875 通過，皆 exit 0。d92d2f4 本機 DB 三目錄缺連線，222 略過，exit 0。
+  訂位 Agent 的中斷與 webhook 組合在本機使用儲存替身，與正式 PG 的 worker、重建及售後案例分列。
+  VM 未啟動服務。未跑瀏覽器、真實 SDK、電話、供應商、金流或部署，正式整合交 VOICE-E2E-TRAVEL-01。
