@@ -71,10 +71,24 @@ unblock task 的範圍。故本任務僅解除「無法推送」的環境阻塞�
 - 本 VM 禁止啟動 dev server／browser／Docker，本次驗證僅涵蓋上列兩個離線命令。
   訂正：父任務原驗收第四項「正式驗證入口及設計收據回歸實跑並附同版獨審與 CI
   證據」範圍大於這兩個離線命令——本次僅重跑既有單元測試（`test_validate_design_receipt.py`）
-  與倉庫層級檢查（`validate_repository.py`），**未**另以 CLI 正式入口直接呼叫驗證、
-  **未**取得同版 Codex 獨審（原 SHA 從未公開推送供審查）、**未**取得任何 CI 證據
-  （未推送、無 PR、無 CI run）。此三項不受本 VM runtime 限制影響，純因原 SHA 尚未
-  同步與正式交接所致，留待 Claude2 於同步後的新 SHA 補齊，詳見下節表格。
+  與倉庫層級檢查（`validate_repository.py`），**未**另以 CLI 正式入口直接呼叫驗證。
+  再訂正（本輪 Codex reopen 指出前版下列敘述與上節「採取的 unblock 動作」矛盾）：
+  原 SHA `088ec9d8ae2c8dbac1fcfe3167723574f55ff1e4` **已**由本 unblock task 代推至
+  `origin/claude2/fv1-interaction-design-dev-9`（見上節，exit 0），並非「從未推送」。
+  該次代推（`git push`）本身已以 push 事件觸發一次 GitHub Actions 執行：run id
+  `50908713722`（`event=push`，`headSha=088ec9d8ae2c8dbac1fcfe3167723574f55ff1e4`，
+  https://github.com/ajoe734/travel-ai-platform/actions/runs/50908713722 ）。其中
+  `db-repository-tests`、`db-migration-lifecycle` 兩 job 成功；但 `validate` job 的
+  `ENG-09 secret hygiene and unit regression` 步驟**失敗**——`pytest tests
+  --ignore=tests/db -v` 於該 SHA 上為 `1 failed, 4904 passed`，失敗測試為
+  `tests/full_v1/voice/gateway_contract/test_gateway_boundary.py::GatewayBoundaryContractTest::test_tool_execution_result_schema_version_and_contract_enforced`
+  （與本卡 `mobile_scaled_desktop_only` 變更的檔案無交集）。故須區分四件不同的事，
+  不可互相替代：①**代推成功**（本 unblock task 已完成，見上節）；②**未正式交審**
+  （尚未建立 PR，尚未以此 SHA 向 Codex 發起正式 `handoff`；Codex 迄今僅審過本 unblock
+  文件本身，未審過父任務程式碼）；③**原 SHA 的 CI 已有結果且為失敗**（並非「無 CI
+  run」，見上段 run 50908713722）；④**同步 `origin/dev` 後的新 SHA 仍須重新觸發 CI
+  並由 Codex 對該新 SHA 做同版獨審**，不因代推動作或原 SHA 的 CI 結果而免除。詳見
+  下節表格。
 
 ## 父任務下一步（以 `note` 寫回嘗試被 guard 拒絕，未實際寫入）
 
@@ -84,24 +98,30 @@ task，即 `FV1-INTERACTION-DESIGN-DEV-9-UNBLOCK-MANUAL-UNBLOCK`），寫回**�
 父任務的 `next`／`last_update` 欄位未被本任務修改。上一版本小節標題聲稱「已以
 `note` 寫回」與此事實矛盾，已更正為本標題。
 
-`AI_NAME=Claude ai-status.sh show FV1-INTERACTION-DESIGN-DEV-9` 顯示父任務目前
-`status` 仍為 `in_progress`、`last_update` 為 `2026-12-21T22:01:39Z`，其 `next`
-欄位（非本任務寫入，為既有機器真相）已記載：接回分支
+本記錄前一版曾引用 `AI_NAME=Claude ai-status.sh show FV1-INTERACTION-DESIGN-DEV-9`
+的 `last_update` 為 `2026-12-21T22:01:39Z`，其 `next` 欄位記載：接回分支
 `claude2/fv1-interaction-design-dev-9`、保留 commit
 `088ec9d8ae2c8dbac1fcfe3167723574f55ff1e4`、核對遠端與現有 PR、同步
 `origin/dev`、「實跑正式驗證入口、23 項設計收據回歸及
 `python3 scripts/validate_repository.py`」、核對七種非布林拒收與布林正反例、
-「以實際最終 SHA 和原分支正式交接 Codex 獨審及同版 CI」。本記錄不重複或縮減
-該欄位內容，僅在下方依父卡 `acceptance` 第四項（「正式驗證入口及設計收據回歸
-實跑並附同版獨審與 CI 證據」）逐項列出哪些已由本 unblock task 以原 SHA 離線
-核實、哪些仍待 Claude2 在同步後的新 SHA 上補做：
+「以實際最終 SHA 和原分支正式交接 Codex 獨審及同版 CI」。**訂正：該時間點僅為
+歷史快照**——本輪 Codex reopen 後重新查詢，父任務 `last_update` 已前進為
+`2026-12-21T22:19:24Z`（`status` 仍為 `in_progress`），其 `next` 顯示父卡已自行
+完成 `git merge origin/dev`（`d134530`，與本卡 `validate_design_receipt.py`／
+`test_validate_design_receipt.py` 兩檔案無衝突），並已在同步後自行排查到本節所述
+同一次 CI 失敗（run `50908713722` 的 `validate` job ENG-09 步驟），初步記錄為本機
+VM 資源競爭造成的環境性假陽性、非本卡變更引入的回歸，但尚待可讀 traceback 佐證
+定論。本記錄不重複或縮減父卡 `next` 欄位內容，亦不對父任務重推分支或跨卡寫入
+（見下節「父任務下一步」小節標題下方說明），僅在下方依父卡 `acceptance` 第四項
+（「正式驗證入口及設計收據回歸實跑並附同版獨審與 CI 證據」）逐項列出哪些已由本
+unblock task 以原 SHA 離線／CI 核實、哪些仍待 Claude2 在同步後的新 SHA 上補做：
 
 | 父卡 acceptance 第四項子項 | 原 SHA（`088ec9d8a...`）離線結果（本 unblock task 核實） | 同步後待驗項（留給 Claude2） |
 | --- | --- | --- |
 | 設計收據回歸（23 項單元測試） | 已重跑 `python3 docs/ux/unified-conversation/test_validate_design_receipt.py -v`，23 tests OK，exit 0（見上節驗證表） | 與 `origin/dev` 合併／rebase 後須在新 SHA 上重跑，確認合併未改變行為 |
 | 正式驗證入口（CLI `validate_design_receipt.py` 的 `main()`／`argparse` 入口，直接以收據檔案或 stdin 呼叫，非僅呼叫測試檔） | **未執行**：本 unblock task 僅重跑單元測試與 `scripts/validate_repository.py`，未以實際合成或既有收據檔直接呼叫 CLI 入口驗證七種非布林拒收與布林正反例的實際輸出／exit code | 待補：Claude2 需在同步後的 SHA 上另以 CLI 直接呼叫（例如餵入 `mobile_scaled_desktop_only` 為 `"true"`、`1`、`null`、`{}` 等收據），核對 `report["exit_code"]` 與拒收定位欄位，區分「單元測試覆蓋」與「正式入口實跑」 |
-| 同版獨審（Codex 對同一 `CANDIDATE_SHA` 審查） | 不適用於原 SHA：原 SHA 從未公開 push 供審查（Claude2 三輪回報皆因無推送權限卡住），Codex 僅審查過本 unblock helper task 本身的文件變更，未審查過父任務程式碼 | 待補：合併／同步後以新 `CANDIDATE_SHA` 正式 `handoff`，由 Codex 對該確切 SHA 獨立審查 |
-| CI 證據 | 不適用：原 SHA 未推送、無 PR，未觸發任何 CI run | 待補：開 PR 後讀取 hosted CI（lint／test workflow）實際結果，區分 pass／fail／pending，不得以本機 exit 0 替代 |
+| 同版獨審（Codex 對同一 `CANDIDATE_SHA` 審查） | **未取得**（訂正：非「不適用」）：原 SHA 已由本 unblock task 代推至 remote（見「採取的 unblock 動作」節，非「從未 push」），但尚未建立 PR、尚未以該 SHA 向 Codex 正式 `handoff`；Codex 迄今僅審查過本 unblock helper task 的文件變更，未審查過父任務程式碼本身 | 待補：合併／同步後以新 `CANDIDATE_SHA` 正式 `handoff`，由 Codex 對該確切 SHA 獨立審查 |
+| CI 證據 | **已有結果，且為失敗**（訂正：非「無 CI run」）：代推動作以 push 事件觸發 run `50908713722`（headSha `088ec9d8ae2c8dbac1fcfe3167723574f55ff1e4`）；`validate` job 的 `ENG-09 secret hygiene and unit regression` 步驟失敗——`pytest tests --ignore=tests/db -v` 為 `1 failed, 4904 passed`，失敗測試 `tests/full_v1/voice/gateway_contract/test_gateway_boundary.py::GatewayBoundaryContractTest::test_tool_execution_result_schema_version_and_contract_enforced`（與本卡兩檔案無交集）；`db-repository-tests`、`db-migration-lifecycle` 兩 job 成功。證據：https://github.com/ajoe734/travel-ai-platform/actions/runs/50908713722 。尚無 PR | 待補：同步 `origin/dev` 後的新 SHA 須重新觸發 CI 並讀取其結果，不得沿用原 SHA 的失敗結果或以本機 exit 0 替代；父卡（`last_update` 2026-12-21T22:19:24Z）已在同步後自行排查此同一失敗，初步判斷為本機環境性假陽性而非本卡變更回歸，待 Claude2 補可讀 traceback 佐證後定論 |
 
 `python3 scripts/validate_repository.py` passed（exit 0）僅涵蓋倉庫層級連結與
 文件檢查，不涵蓋上表「正式驗證入口」與「CI 證據」兩項，原文件曾將兩者一併列入
