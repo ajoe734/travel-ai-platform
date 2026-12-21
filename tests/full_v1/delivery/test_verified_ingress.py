@@ -260,8 +260,8 @@ def receive(
 class SharedAdapter:
     """Synthetic TEXT/VOICE adapter: the shared receiver owns ACK ordering."""
 
-    def __init__(self, *, channel: str, outcome: str = "CREATED"):
-        self.channel, self.outcome = channel, outcome
+    def __init__(self, *, channel: str, source_body: str = "original"):
+        self.channel, self.source_body = channel, source_body
         self.calls: list[str] = []
 
     def verify_signature(self, raw_event):
@@ -275,7 +275,7 @@ class SharedAdapter:
         message = Message(Subject(TENANT, f"{self.channel}:trusted", "customer"), "shared-event",
                           CONVERSATION, "customer", "合成測試", None)
         raw_payload = {
-            "source": {"channel": self.channel},
+            "source": {"channel": self.channel, "body": self.source_body},
             "retention": "METADATA_ONLY",
             "receipt": {"tenant_id": TENANT, "channel": message.subject.channel,
                         "subject_id": "customer", "source_event_id": "shared-event",
@@ -292,11 +292,6 @@ class SharedAdapter:
         self.calls.append("persist")
         assert account.producer == f"trusted-{self.channel.lower()}"
         assert normalized.occurred_at < normalized.received_at
-        if self.outcome == "CONFLICT":
-            # This represents an adapter-local canonical projection conflict
-            # after its source capture was already quarantined by the shared
-            # inbox path; the receiver must not ACK it.
-            return InboundReceipt("CONFLICT", inbox_event_id)
         return receive_inbound_message(
             conn, resolver=resolver, message=normalized.message, inbox_event_id=inbox_event_id,
             connector_account_id=account.connector_account_id, environment=account.environment,
@@ -319,12 +314,21 @@ def test_shared_channel_adapter_orders_verify_persist_then_ack_for_text_and_voic
 
 
 def test_shared_channel_adapter_conflict_is_durable_but_never_acknowledged():
-    adapter = SharedAdapter(channel="VOICE", outcome="CONFLICT")
-    result = receive_verified_inbound(ObservableConnection(), adapter=adapter,
+    # Drive an actual changed-payload conflict through the common receiver.
+    # The adapter must not manufacture a CONFLICT receipt itself: doing that
+    # would bypass durable inbox conflict evidence and ACK ordering.
+    conn = ObservableConnection()
+    first = SharedAdapter(channel="VOICE", source_body="original")
+    changed = SharedAdapter(channel="VOICE", source_body="changed")
+    assert receive_verified_inbound(conn, adapter=first,
+                                    raw_event={"untrusted": True}, resolver=resolver(),
+                                    inbox_event_id=uid(63)).outcome == "CREATED"
+    result = receive_verified_inbound(conn, adapter=changed,
                                       raw_event={"untrusted": True}, resolver=resolver(),
-                                      inbox_event_id=uid(63))
+                                      inbox_event_id=uid(64))
     assert result.outcome == "CONFLICT"
-    assert adapter.calls == ["verify", "normalize", "account", "persist"]
+    assert first.calls == ["verify", "normalize", "account", "persist", "ack:CREATED"]
+    assert changed.calls == ["verify", "normalize", "account", "persist"]
 
 
 def _captured_media(normalized, reference):
