@@ -19,7 +19,8 @@ UCV-AT-006 使用三筆去識別摘要，依 Thread sequence 判序。event_type
 受理與查回均攤平 ToolResult 1.1 的原操作欄位，租戶引用沿用事件 tenant_id。
 受理 event_id 即原 receipt.id、task.id 和 refs.operation_receipt。文字列以
 original_receipt_ref 查回它，另列查核結果 result_receipt_ref 與 evidence_ref。
-booking_calls、refund_calls 為 worker_log 對本旅程所有鍵的累計實際派送次數，
+worker_log_ref 對 refs.worker_log。booking_calls、refund_calls 為該紀錄中
+本旅程所有鍵的累計實際派送次數，
 不含唯讀 RECONCILE。UNKNOWN 仍待查核，不能作為已查明結果。
 UCV-AT-007 在 events 各放一列 TRANSFER_FIELDS 所列的電話證據，順序不限。
 四列共用轉接 transfer_id、channel_session_id 與接通後的閘道 owner_epoch。
@@ -172,7 +173,7 @@ RECONCILIATION_FIELDS = {
     "DISCONNECTED": {"accepted_event_id"},
     "receipt.lookup": {*OPERATION_FIELDS, "disconnected_event_id", "original_receipt_ref",
                        "result_receipt_ref", "evidence_ref", "status", "attempt_kind",
-                       "booking_calls", "refund_calls"},
+                       "worker_log_ref", "booking_calls", "refund_calls"},
 }
 
 
@@ -196,6 +197,8 @@ def check_reconciliation(events, refs):
             or lookup.get("disconnected_event_id") != disconnected.get("event_id")):
         issues.append("invalid_reconciliation_chain")
     for role, event in events.items():
+        if event.get("owner_epoch") == 0:
+            issues.append(role + ".invalid_owner_epoch")
         if event.get("schema_version") != "1.1":
             issues.append(role + ".invalid_schema_version")
     for field in sorted(OPERATION_FIELDS):
@@ -228,7 +231,8 @@ def check_reconciliation(events, refs):
     calls = (lookup.get("booking_calls"), lookup.get("refund_calls"))
     expected = {"book": (1, 0), "aftercare.refund": (0, 1)}
     operation = accepted.get("operation")
-    if (not shared.present(operation) or any(type(n) is not int for n in calls)
+    if (not shared.present(lookup.get("worker_log_ref")) or lookup["worker_log_ref"] != refs.get("worker_log")
+            or not shared.present(operation) or any(type(n) is not int for n in calls)
             or calls != expected.get(operation)):
         issues.append("invalid_dispatch_counts")
     return issues

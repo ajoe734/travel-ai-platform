@@ -70,7 +70,8 @@ def bundle(directory, simulated=False):
             line["line_query"] = dict(phone["phone_quote"], quote_event_id=phone["event_id"])
         if key == "UCV-AT-006":
             line, phone = data["events"]
-            refs["operation_receipt"] = phone["event_id"]
+            phone.update(event_id=refs["operation_receipt"], owner_epoch=1)
+            line.update(owner_epoch=2)
             operation = dict(schema_version="1.1", work_id="work-a", task_id=phone["event_id"],
                              operation="book", business_key="booking:create:quote-a", request_hash="c" * 64,
                              proposal_id="proposal-a", proposal_revision=2)
@@ -80,7 +81,7 @@ def bundle(directory, simulated=False):
             line.update(operation, event_type="receipt.lookup", sequence=6, disconnected_event_id="disconnect",
                         original_receipt_ref=phone["event_id"], result_receipt_ref="attempt-a",
                         evidence_ref=refs["provider_receipt"], attempt_kind="RECONCILE",
-                        status="SUCCEEDED", booking_calls=1, refund_calls=0)
+                        status="SUCCEEDED", worker_log_ref=refs["worker_log"], booking_calls=1, refund_calls=0)
         if key == "UCV-AT-007":
             phone = dict(data["events"][1], transfer_id="handoff-a")
             data["events"] = [
