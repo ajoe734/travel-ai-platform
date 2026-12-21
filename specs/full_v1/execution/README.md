@@ -293,3 +293,5 @@ Linux、Python 3.12.3、pytest 8.3.4、Node 24.22.3。下列程式版本為
 - 沿用上節環境與命令，修正提交六目錄與 ownership、knowledge 共 779 通過，exit 0。三個 DB 目錄 206 略過，exit 0。validate_repository、check_secret_hygiene、eng09_preflight、full_v1_inventory、inventory unittest、兩個 Node 檢查及 git diff --check 均 exit 0。
 - `14b199c0582df06e9798184d80df8cd0cef17946` 擴充 `tests/db/full_v1_execution/test_agent_replay.py`，以另一條 app_role 連線在解析中提交撤權。該檔 `python -m pytest -q -rs --disable-warnings` 缺 PG 連線，1 略過，exit 0，未驗資料庫行為。
 - 同一版本隔離副本加入上節 #316 兩檔，兩套測試 51 通過，exit 0。另在副本的 run fixture 以 ResponsesModel 取代直接 return output，注入合成 SDK 回傳、history 事件、文字和 _snapshot 當前上下文，單跑 test_line_voice_and_timeout 通過 1，exit 0。模擬訂位逾時後換渠道查原鍵，首送及補查各一次。此為隔離實驗，未變更 #316 或將它納入本分支。
+- 修正提交 0501938 全倉非 DB 3533 通過、24 失敗，exit 1，與 aca5889 的 gateway_contract 比對 FAILED 名單 diff exit 0。仍見 RECEIPT_MISSING。
+- 檢查期間 dev 合入 #310 語音主線綁定，普通合併 `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 後，本卡 `99fd1c427b0e38e762822bbb5f89d159128faed5` 重跑上述範圍回歸 779 通過，exit 0。三個 DB 目錄另加 tests/db/full_v1_voice/test_thread_binding.py，222 略過，exit 0。兩版分別跑 gateway_contract 各 32 通過、24 失敗，exit 1，同名比對 diff exit 0。同步後未再跑全倉。#316 仍開啟，共享售後提案及收據契約未變。未交審或執行真實外驗。
