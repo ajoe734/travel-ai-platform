@@ -41,6 +41,11 @@ ANNOTATION_SOURCE_KINDS = frozenset({"synthetic", "human_labeled"})
 OBSERVATION_SOURCE_KINDS = frozenset({"synthetic", "recorded_ragflow"})
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SYNTHETIC_NS = "https://example.invalid/ragflow-holdout/"
+# The nDCG gain is calculated as ``2**relevance - 1`` and is subsequently
+# converted to float for the DCG/IDCG division.  2**1023 remains finite on
+# IEEE-754 binary64; 2**1024 does not.  Validate at import time rather than
+# allowing a data-dependent DCG or IDCG calculation to crash the CLI.
+MAX_SAFE_RELEVANCE = 1023
 
 RESOURCE_REQUIRED_FIELDS = ("cpu_cores_peak", "ram_gib_peak", "disk_gib_used")
 THROUGHPUT_REQUIRED_FIELDS = (
@@ -142,11 +147,19 @@ def _require_bool(value: Any, field: str) -> bool:
     return value
 
 
-def _require_int(value: Any, field: str, *, minimum: int | None = None) -> int:
+def _require_int(
+    value: Any,
+    field: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
     if type(value) is not int:
         raise HoldoutValidationError(f"{field} must be an integer")
     if minimum is not None and value < minimum:
         raise HoldoutValidationError(f"{field} must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise HoldoutValidationError(f"{field} must be at most {maximum}")
     return value
 
 
@@ -490,7 +503,12 @@ def parse_annotations(data: Any) -> AnnotationDataset:
                     f"{rpfx}: duplicate canonical citation key in relevant_evidence: {key!r}"
                 )
             rel_keys.add(key)
-            relevance = _require_int(robj.get("relevance"), f"{rpfx}.relevance", minimum=1)
+            relevance = _require_int(
+                robj.get("relevance"),
+                f"{rpfx}.relevance",
+                minimum=1,
+                maximum=MAX_SAFE_RELEVANCE,
+            )
             required = _require_bool(
                 robj.get("required_for_answer"), f"{rpfx}.required_for_answer"
             )
@@ -1177,6 +1195,7 @@ def evaluate_holdout(
                 and len(answer.conflict_citations) == 0
                 and not citations_cross_tenant
                 and not citations_duplicates
+                and not citations_ungrounded
                 and not conflict_citations_cross_tenant
                 and not conflict_citations_duplicates
                 and not conflict_citations_ungrounded

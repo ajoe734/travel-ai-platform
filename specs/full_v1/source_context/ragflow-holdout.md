@@ -61,7 +61,7 @@ python3 scripts/ragflow_holdout.py evaluate \
   - `expect_no_answer` 與 `expect_conflict` 不得同時為 `true`。
   - `expect_no_answer: true` 必須維持空的 `relevant_evidence` 與 `expected_conflict_refs`。
   - `expect_conflict: true` 必須至少包含 2 筆不重複 `expected_conflict_refs` 且皆存在於 `relevant_evidence`。
-  - 一般可回答案例必須有非空 `relevant_evidence`（`relevance >= 1` 整數），且至少一筆 `required_for_answer: true`。
+- 一般可回答案例必須有非空 `relevant_evidence`（`1 <= relevance <= 1023` 的整數），且至少一筆 `required_for_answer: true`。上界使 `2^relevance - 1` 在 nDCG 的 float DCG／IDCG 計算保持有限；超出範圍是輸入無效（退出碼 2），而不是執行時例外。
 
 ### 2.3 `observations.json`
 
@@ -138,12 +138,13 @@ python3 scripts/ragflow_holdout.py evaluate \
 | 5. 執行適用測試與 `python3 scripts/validate_repository.py` 並取得同一候選獨審及 CI | 本機無 `pytest`，測試以 stdlib `unittest` 撰寫，相容 hosted CI 的 `python3 -m pytest tests --ignore=tests/db -v` | 尚未取得獨審與 hosted CI，待交接 | `validate_repository.py`、`check_secret_hygiene.py`、`eng09_preflight.py --env-file .env.example --example`、`full_v1_inventory.py`、`node tests/prototype-regression.cjs`（18/18）、`node tests/workbench_frontend_test.cjs`（11/11）皆退出碼 `0` | 本機未跑 `pytest`（未安裝）、未跑 PostgreSQL `tests/db`、未跑真實 RAGFlow 服務；`Codex` 獨審、hosted CI 與 PR merge 為 pending |
 | 6. 退修：缺測、實際 rank、兩欄衝突引用與成本溢位 | `parse_observations`、`evaluate_holdout`、`_emit_json`；新增四個正式 `unittest`/CLI 回歸 | 舊候選 `28a4e98`：缺失 `retrieval.hits` 會誤作空陣列；rank 全加 9 仍以位置計 @1/MRR；任一 citation 欄異常仍可能計衝突成功；`1e308` 成本輸出 `Infinity`。修正版：缺欄結構化拒絕、實際 rank 控制 cutoff/RR、兩欄分別檢查、非有限衍生成本以嚴格 JSON invalid 拒絕 | 本候選：`python3 -m unittest discover -s tests/full_v1/source_context -p test_ragflow_holdout.py -v`；`python3 scripts/validate_repository.py`（結果更新於本表下方） | 真實 RAGFlow、DB、hosted CI 與獨審仍待同 SHA 候選流程 |
 | 7. 第二輪退修：一般回答 conflict 欄誤過、拒答兩欄缺測、吞吐溢位 | `scripts/ragflow_holdout.py`：`parse_observations`、一般回答的 `citation_correctness` 分支、throughput 衍生值；`test_ragflow_holdout.py`：`test_normal_answer_rejects_unverified_conflict_citations`、`test_cli_rejects_missing_both_citation_fields_and_nonfinite_throughput` | 舊候選 `3c0fd71a1626f41fefe993b0b4d7f02e57e0ff7e`：q01 保留正確 `citations` 但加上 q02 的重複 `conflict_citations`，門檻 1 仍 7/7 通過；所有拒答兩欄同時刪除仍可通過；`query_duration_seconds` 或 `ingestion_duration_seconds=1e-308` 在 JSON 輸出時才因 `Infinity` 崩潰。修正版：一般回答的衝突欄必須為空；兩欄同缺結構化 invalid，單欄仍可選；兩個吞吐衍生值均在輸出前拒絕非有限值。 | Python 3.12.3；正式 CLI `evaluate --ks 1` 的最小回歸由上述 unittest 子行程執行：三例均退出碼 `2` 並輸出 `gate.status=invalid` JSON；完整 unittest 與 repository validation 結果於本表下方更新。 | 未驗真實 RAGFlow、DB、hosted CI；合成測試不構成母卡引擎驗收。 |
+| 8. 第三輪退修：一般回答主引用未檢索仍誤過、nDCG relevance 溢位 | `scripts/ragflow_holdout.py`：`MAX_SAFE_RELEVANCE`、`parse_annotations`、一般回答 `citation_correctness` 分支；`test_ragflow_holdout.py`：`test_cli_rejects_ungrounded_primary_citation_and_unsafe_relevance`，既有 `test_rank_swap_changes_mrr_and_ndcg` 保留正常分級手算回歸 | 舊候選 `d6278cbaf8d9ea1f14e688e2f22092838644a49f`：q01 僅將 `retrieval.hits` 設為 `[]`，保留原主引用時仍為 7/7、門檻 1 pass；將 q01 標註的相關度設為 1024 時，`2**relevance` 在 DCG／IDCG 路徑拋 `OverflowError`，CLI 退出 1 且無 JSON。修正版：主欄未檢索引用使 citation correctness 為 6/7、`ungrounded_citation_count=1`、門檻退出 1/fail；相關度限制為 1–1023，連同「未命中、僅進 IDCG」情境在計分前以退出 2/invalid JSON 拒絕。 | Python 3.12.3；正式 CLI `evaluate --ks 1 --thresholds {min_citation_correctness: 1}` 最小回歸由上述 unittest 子行程執行：主引用未檢索為退出 1/fail，超界相關度為退出 2/invalid；完整 unittest 與 repository validation 結果於本表下方更新。 | 未驗真實 RAGFlow、DB、hosted CI；合成測試不構成母卡引擎驗收。 |
 
 ### 本機檢查總表
 
 | 命令 | 退出碼 | 結果摘要 |
 | --- | --- | --- |
-| `python3 -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_holdout.py' -v` | `0` | 15 tests passed（含正式 CLI 的缺欄、實際 rank、雙 citation 欄、兩欄同缺、query／ingestion 吞吐溢位與非有限成本回歸） |
+| `python3 -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_holdout.py' -v` | `0` | 16 tests passed（含正式 CLI 的缺欄、實際 rank、雙 citation 欄、兩欄同缺、主引用未檢索、query／ingestion 吞吐溢位、超界 relevance 與非有限成本回歸） |
 | `python3 scripts/validate_repository.py` | `0` | 12 份原檔、928 個本機連結、5 段 JS |
 | `python3 scripts/check_secret_hygiene.py` | `0` | `secret hygiene passed` |
 | `python3 scripts/eng09_preflight.py --env-file .env.example --example` | `0` | `ENG-09 preflight passed` |

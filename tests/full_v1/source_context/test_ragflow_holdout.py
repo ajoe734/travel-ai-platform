@@ -611,8 +611,19 @@ class TestRagflowHoldout(unittest.TestCase):
             rh.evaluate_holdout(ann, missing_hits)
         explicit_zero_hits = copy.deepcopy(obs)
         explicit_zero_hits["observations"][0]["retrieval"]["hits"] = []
-        zero_report = rh.evaluate_holdout(ann, explicit_zero_hits)
-        self.assertIn(zero_report["gate"]["status"], ("pass", "fail", "incomplete"))
+        zero_report = rh.evaluate_holdout(
+            ann, explicit_zero_hits, thresholds={"min_citation_correctness": 1}
+        )
+        self.assertEqual(zero_report["gate"]["status"], "fail")
+        self.assertEqual(
+            zero_report["answer_metrics"]["citation_correctness"]["numerator"], 6
+        )
+        self.assertEqual(
+            zero_report["answer_metrics"]["citation_correctness"]["denominator"], 7
+        )
+        self.assertEqual(
+            zero_report["answer_metrics"]["citation_correctness"]["ungrounded_citation_count"], 1
+        )
 
     def test_explicit_ranks_control_cutoffs_and_mrr(self) -> None:
         relevant = _make_ref("ranked")
@@ -743,6 +754,62 @@ class TestRagflowHoldout(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["gate"]["status"], "invalid")
             self.assertIn("derived values must be finite", payload["errors"][0])
+
+    def test_cli_rejects_ungrounded_primary_citation_and_unsafe_relevance(self) -> None:
+        """Both review triggers must use the public evaluate CLI contract."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            annotations, observations = rh.build_synthetic_holdout()
+            ann_path = out_dir / "annotations.json"
+            obs_path = out_dir / "observations.json"
+            thresholds_path = out_dir / "thresholds.json"
+            thresholds_path.write_text(
+                json.dumps({"min_citation_correctness": 1}), encoding="utf-8"
+            )
+
+            # q01's primary citation remains annotation-relevant but is no
+            # longer retrieved.  Explicit [] is a valid zero-hit observation,
+            # and therefore scores the answer rather than invalidating input.
+            ungrounded = copy.deepcopy(observations)
+            ungrounded["observations"][0]["retrieval"]["hits"] = []
+            ann_path.write_text(json.dumps(annotations), encoding="utf-8")
+            obs_path.write_text(json.dumps(ungrounded), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable, str(CLI_SCRIPT), "evaluate",
+                    "--annotations", str(ann_path), "--observations", str(obs_path),
+                    "--ks", "1", "--thresholds", str(thresholds_path),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            report = json.loads(proc.stdout)
+            correctness = report["answer_metrics"]["citation_correctness"]
+            self.assertEqual(report["gate"]["status"], "fail")
+            self.assertEqual(correctness["numerator"], 6)
+            self.assertEqual(correctness["denominator"], 7)
+            self.assertEqual(correctness["ungrounded_citation_count"], 1)
+
+            # Make the high-grade item miss retrieval entirely: it contributes
+            # only to IDCG on the old path, which still used to overflow at
+            # relevance 1024.  Parsing must reject it before scoring either sum.
+            unsafe = copy.deepcopy(annotations)
+            unsafe["cases"][0]["relevant_evidence"][0]["relevance"] = 1024
+            unsafe_obs = copy.deepcopy(observations)
+            unsafe_obs["observations"][0]["retrieval"]["hits"] = []
+            ann_path.write_text(json.dumps(unsafe), encoding="utf-8")
+            obs_path.write_text(json.dumps(unsafe_obs), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable, str(CLI_SCRIPT), "evaluate",
+                    "--annotations", str(ann_path), "--observations", str(obs_path), "--ks", "1",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
+            error = json.loads(proc.stdout)
+            self.assertEqual(error["gate"]["status"], "invalid")
+            self.assertIn("at most 1023", error["errors"][0])
 
     def test_cli_evaluate_telemetry_availability_and_missing_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
