@@ -75,3 +75,56 @@ git archive 8ec4b9b241356e283968a407439189cfbf80faff \
 2. **路徑 B（需 push 與 PR 皆綠或必須推進 head）**：依 candidate lifecycle 解除候選鎖定，由原 owner `Codex2` 在 `codex2/fv1-accept-cross-dev-2` 執行普通 `git fetch origin && git merge origin/dev`（禁止 rebase／amend／force-push），確認相對 `origin/dev` 差異仍僅 `tests/full_v1/acceptance/test_cross_channel_knowledge.py`，重跑上述三份 knowledge/UCV-AT-010 pytest、`python3 scripts/validate_repository.py` 與 `git diff --check origin/dev...HEAD`，普通推送至 PR #317，以新 `CANDIDATE_SHA` 交 `Antigravity` 重做同版獨審並等待三項 hosted CI 轉綠。
 
 合併後由 `FV1-ACCEPT-CROSS` 接回原 60＋12 證據矩陣並供 `RAG-VOICE-TOOL-01` 共用；禁止將合成結果列為真實 RAGFlow 實測。
+
+## 2026-12-21 續辦：#346 已合入後的決議增量
+
+本段續接原作者 `Antigravity` 的候選
+`da9e7f94cb36512b15d10ed64b4231dbb74d2d30`（PR #352），不改寫其
+`Codex` 同 SHA 審查或失敗記錄；本卡新的候選僅攜帶這份原決議文件與本段增量。
+
+### 已結案的規劃問題
+
+PR #346 已於 2026-12-21 合入 `dev`，merge commit 為
+`e6bb498621d2ebe87a4a95e8faa2c897306bafa0`。因此原先「#317 的非本卡
+語音收據回歸由誰修」不是待選的產品／契約決策：修正已由指定單一寫入者的
+`IdempotencyStore.update_result(..., update_external_reference=False)` 預設保留
+語音 receipt binding，且只有 `ControlledProviderAdapter` 明確 opt-in 更新
+provider reference。父卡的唯一差異仍是
+`tests/full_v1/acceptance/test_cross_channel_knowledge.py`（相對最新 `origin/dev`
+仍為一檔 +209 行）。
+
+原 #352 的 hosted 結果也已完整讀取並保留，而不是以 #346 的合併覆蓋它：
+
+| Run | 觸發／候選 | 最終結果 | 判讀 |
+| --- | --- | --- | --- |
+| `50746009296` | `push`／`da9e7f9` | `validate` failure；`db-migration-lifecycle`、`db-repository-tests` success | 候選樹不含 #346；失敗發生在 ENG-09 unit regression 的既有語音 receipt 回歸。 |
+| `50746036442` | `pull_request`／`da9e7f9` | `validate` failure；`db-migration-lifecycle`、`db-repository-tests` success | 同一舊樹與同一原因；不可當成 #346 後的 CI 結果。 |
+| PR #346 checks | 修復候選 | `validate`、`db-migration-lifecycle`、`db-repository-tests` 均 success | 證明修復 PR 自身的 hosted CI 已綠；不取代 #317 新候選的 CI。 |
+
+### 父卡仍保持 blocked：具體接續而非直接解除
+
+本解阻卡只消除了「缺少產品／契約決策」這一項。`FV1-ACCEPT-CROSS-DEV-2`
+目前仍須保持 `blocked`、`waiting_for=Codex2`：它的 `299411a` 已鎖定且兩個舊
+`validate` run 均為紅燈，不能藉由本文件或本機合成測試替代正式 lifecycle。
+
+下一個可執行單元由原 owner `Codex2` 在父卡 worktree 進行，且必須先經原生
+`resume-blocked`／寫入租約流程：
+
+1. `git fetch origin`，在已發布的 `codex2/fv1-accept-cross-dev-2` 使用普通
+   `git merge origin/dev`；不得 rebase、amend 或 force-push。
+2. 確認相對新 `origin/dev` 的差異仍僅該 UCV-AT-010 acceptance test，執行
+   knowledge/UCV-AT-010 三檔 pytest、`tests/full_v1/voice/gateway_contract`、
+   `tests/full_v1/connectors/test_controlled_provider_adapter.py`、
+   `python3 -B scripts/validate_repository.py` 和 `git diff --check origin/dev...HEAD`。
+3. 普通 push 產生新的 #317 candidate；由 `Antigravity` 對新 SHA 重做獨立審查，
+   再等待該 SHA 的 `validate`、`db-migration-lifecycle` 與
+   `db-repository-tests` hosted CI。新 SHA 合併後才可恢復原 60＋12 證據矩陣；
+   `UCV-AT-010` 的離線 RAGFlow transport mock 仍不等同真實 RAGFlow 驗收。
+
+### 本輪證據表（AI Collaboration Guide §0.7）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 舊 #352 CI 失敗的結論與 #346 修復邊界 | 本檔本段；`e6bb498` 的 `connectors/idempotency.py`、`connectors/providers/controlled.py`、`tests/full_v1/connectors/test_controlled_provider_adapter.py` | `da9e7f9` 的 `50746009296`／`50746036442` 皆 validate failure；`origin/dev` 含 `e6bb498` 後 gateway contract + controlled adapter 83 passed／155 subtests | `gh run view 50746009296`、`gh run view 50746036442`、`/tmp/fvenv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/voice/gateway_contract tests/full_v1/connectors/test_controlled_provider_adapter.py`；exit 0，Python 3.12.3 | 本機 mock／單元回歸不取代 #317 的新 hosted CI、PG、browser 或真實 RAGFlow。 |
+| canonical 規劃決議與 scope cut | 本檔；`git diff --stat origin/dev...origin/codex2/fv1-accept-cross-dev-2` | 父卡相對修復後 dev 仍只改一檔 +209；不擴充 write scope，且不改寫已發布候選 | `git diff --stat`、`git diff --check origin/dev...origin/codex2/fv1-accept-cross-dev-2`；exit 0 | 父卡必須產生新 SHA、重審與三項 hosted CI；本卡不直接解除 blocked。 |
+| 本卡文件候選靜態核對 | 本檔（純文件） | 不適用產品前後重現 | `python3 -B scripts/validate_repository.py`；exit 0（12 original files、1089 links、5 JS scripts）；`git diff --check origin/dev...HEAD`；exit 0 | 新候選的 hosted CI 由 handoff 後收錄；不宣稱已通過。 |
