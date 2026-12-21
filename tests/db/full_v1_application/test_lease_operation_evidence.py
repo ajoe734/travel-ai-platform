@@ -282,13 +282,17 @@ def _single_claim_payload_verified(conn, x, *, tenant, actor, actor_ref, overrid
 def test_payload_mismatch_against_single_claim_history_is_rejected(conn, stores):
     """單一 CLAIM 鍵、單一獨立 Thread，不與任何其他鍵共用 resulting_epoch，
     因此不會被衝突 resulting_epoch 規則提前擋下。分別只竄改 payload 的
-    state／accepted／connected 其中一欄，各自都須被拒絕；三欄皆與實際
-    reply_lease 歷史一致的完整 payload 才回報已驗證。"""
+    state／accepted／connected 其中一欄，各自都須被拒絕；owner_epoch 改為
+    JSON 浮點字面 4.0（數值上等於 resulting_epoch=4，但不是嚴格的整數字面）
+    同樣須被拒絕——單鍵核對必須嚴格核實整數，不能因為 Python 的
+    ``4.0 == 4`` 為 True 就放行非整數字面。四欄皆與實際 reply_lease 歷史
+    一致、owner_epoch 為整數 4 的完整 payload 才回報已驗證。"""
     actor, x, _ = stores
     tenant = x["store"]
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
         actor_ref = ref(x, actor)
-        for overrides in ({"state": "AI_ACTIVE"}, {"accepted": None}, {"connected": None}):
+        for overrides in ({"state": "AI_ACTIVE"}, {"accepted": None}, {"connected": None},
+                          {"owner_epoch": 4.0}):
             assert _single_claim_payload_verified(
                 conn, x, tenant=tenant, actor=actor, actor_ref=actor_ref, overrides=overrides) is False
         assert _single_claim_payload_verified(
@@ -469,6 +473,38 @@ def test_conflicting_resulting_epoch_from_other_operation_key_is_rejected(conn, 
             conn, tenant_id=tenant, thread_id=thread, event_id=claim_id_k2,
             kind="CLAIM", attempt=request.attempt, expected_epoch=3).verified is False
         assert _counts(conn, tenant, thread) == (before[0] + 1, before[1])
+
+
+def test_conflicting_resulting_epoch_survives_numeric_literal_mismatch(conn, stores):
+    """jsonb 保留輸入時的數字字面（PostgreSQL 16 文件 §8.14.1），同一數值可能
+    以 4（整數）或 4.0（帶小數點）等不同字面出現。K1／K2 是同一個獨立 Thread
+    裡聲稱同一個 resulting_epoch 的兩個操作鍵，其餘欄位皆與唯一一筆歷史一致，
+    差別只在 owner_epoch 的 JSON 字面——分別涵蓋「整數 vs 浮點」與「兩個都是
+    浮點」兩種組合。衝突偵測若只用文字比對 ``payload ->> 'owner_epoch'``，兩筆
+    不同字面都找不到對方、誤判為沒有衝突；偵測須按數值等價核對，兩鍵仍須
+    因為聲稱同一轉移而皆回報未驗證。"""
+    actor, x, _ = stores
+    tenant = x["store"]
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        actor_ref = ref(x, actor)
+        for k1_epoch, k2_epoch in ((4, 4.0), (4.0, 4.0)):
+            thread, claim_request, accepted, connected = _single_claim_history(
+                conn, x, tenant=tenant, actor=actor)
+            base = dict(kind="CLAIM", source="INBOX", attempt=claim_request.attempt,
+                       actor=actor_ref, state="HUMAN_ACTIVE", accepted=accepted,
+                       connected=connected, reads=None)
+            claim_id_k1, claim_id_k2 = uid(), uid()
+            _insert_outbox_event(conn, tenant=tenant, thread=thread,
+                                 payload=dict(base, event_id=claim_id_k1, owner_epoch=k1_epoch))
+            _insert_outbox_event(conn, tenant=tenant, thread=thread,
+                                 payload=dict(base, event_id=claim_id_k2, owner_epoch=k2_epoch))
+
+            assert read_lease_operation_evidence(
+                conn, tenant_id=tenant, thread_id=thread, event_id=claim_id_k1,
+                kind="CLAIM", attempt=claim_request.attempt, expected_epoch=3).verified is False
+            assert read_lease_operation_evidence(
+                conn, tenant_id=tenant, thread_id=thread, event_id=claim_id_k2,
+                kind="CLAIM", attempt=claim_request.attempt, expected_epoch=3).verified is False
 
 
 def test_busy_or_disconnect_does_not_create_false_epoch_conflict(conn, stores):

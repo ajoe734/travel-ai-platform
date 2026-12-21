@@ -129,22 +129,32 @@ def read_lease_operation_evidence(
     # 皆不可信，一律回傳未驗證。BUSY／NO_ANSWER／DISCONNECT 在等待或持有期間
     # 本就不推進 epoch，會合法地回報與當時 current owner_epoch 相同的值（可能
     # 恰好等於另一次真正轉移的 resulting_epoch），排除在外才不會誤判為衝突。
+    # jsonb 保留輸入時的數字格式（PostgreSQL 16 文件 §8.14.1），同一數值可能
+    # 以 4 或 4.0 等不同字面出現；比對須按數值等價，不能用 ``payload ->> ...``
+    # 的純文字比較，否則不同字面會被誤判為「沒有衝突」。只在確認該欄位本身
+    # 是 JSON number（``jsonb_typeof`` = 'number'）才轉成 numeric 比較數值，
+    # 避免對不可信的非數字文字做轉型而中止目前交易。
     if conn.execute(
             """SELECT 1 FROM outbox_event
                WHERE tenant_id = %s AND aggregate_type = 'Thread' AND aggregate_id = %s
                  AND event_type = 'Thread.LeaseEvent' AND payload ->> 'event_id' <> %s
                  AND payload ->> 'kind' NOT IN ('BUSY', 'NO_ANSWER', 'DISCONNECT')
-                 AND payload ->> 'owner_epoch' = %s
+                 AND jsonb_typeof(payload -> 'owner_epoch') = 'number'
+                 AND (payload ->> 'owner_epoch')::numeric = %s::numeric
                LIMIT 1""",
-            (tenant_id, thread_id, event_id, str(resulting_epoch)),
+            (tenant_id, thread_id, event_id, resulting_epoch),
     ).fetchone():
         return rejected
     (payload, after_state, after_owner, after_attempt, accepted, connected,
      before_state, before_owner, before_attempt, before_accepted, before_connected) = rows[0]
     actor = _ref(tenant_id, actor_id)
+    # payload.owner_epoch 必須嚴格是 JSON 整數字面且數值等於 resulting_epoch；
+    # Python 的 ``4.0 == 4`` 為 True，若只比對數值會接受 4.0 這種非整數字面，
+    # 與上方衝突查詢（按 jsonb 數值等價核對任何字面）的判定基準不一致。
     if (not isinstance(payload, dict) or payload.get("event_id") != event_id
             or payload.get("kind") != kind or payload.get("actor") != actor
-            or payload.get("attempt") != attempt or payload.get("owner_epoch") != resulting_epoch
+            or payload.get("attempt") != attempt
+            or type(payload.get("owner_epoch")) is not int or payload.get("owner_epoch") != resulting_epoch
             or after_attempt != attempt["id"] or before_attempt != attempt["id"]
             or payload.get("state") != after_state
             or payload.get("accepted") != _ref(tenant_id, accepted)
