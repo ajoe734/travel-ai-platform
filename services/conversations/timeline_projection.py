@@ -360,41 +360,63 @@ def _resolve_audio_access(
     if rec_sess is not None:
         governing[(rec_sess["session_id"], rec_sess["event_id"])] = rec_sess
 
+    consent_anchors = [
+        ref for ref in (
+            primary["recording_consent_ref"],
+            rec_sess["recording_consent_ref"] if rec_sess is not None else None,
+        )
+        if ref is not None
+    ]
     for rec in recordings_by_session.get(session_id, ()):
-        rec_key = (rec["session_id"], rec["event_id"])
         same_consent_restricted = (
             rec["recording_consent_ref"] is not None
-            and rec["recording_consent_ref"] == primary["recording_consent_ref"]
+            and any(rec["recording_consent_ref"] == anchor for anchor in consent_anchors)
             and (
                 rec["consent_revoked"]
                 or not _recording_policy_permitted(rec["recording_policy"])
                 or rec["recording_status"] in ("NOT_REQUESTED", "NOTICE_GIVEN", "DECLINED", "REDACTED")
+                or rec["retention"] == "REDACTED"
             )
         )
-        if event_id is None:
-            if (
-                rec["audio_ref"] is None
-                or primary["audio_ref"] is None
-                or rec["audio_ref"] == primary["audio_ref"]
-                or same_consent_restricted
-            ):
-                governing[rec_key] = rec
-        elif same_consent_restricted:
-            governing[rec_key] = rec
+        if same_consent_restricted:
+            governing[(rec["session_id"], rec["event_id"])] = rec
 
+    expanded_sessions: set[str] = set()
     expanded_audio_ids: set[str] = set()
     while True:
+        added = False
+        session_anchors = [
+            rec
+            for rec in list(governing.values())
+            if rec["event_id"] is None and rec["session_id"] not in expanded_sessions
+        ]
+        for anchor in session_anchors:
+            anchor_session_id = anchor["session_id"]
+            expanded_sessions.add(anchor_session_id)
+            for rec in recordings_by_session.get(anchor_session_id, ()):
+                if (
+                    rec["audio_ref"] is None
+                    or anchor["audio_ref"] is None
+                    or rec["audio_ref"] == anchor["audio_ref"]
+                ):
+                    rec_key = (rec["session_id"], rec["event_id"])
+                    if rec_key not in governing:
+                        governing[rec_key] = rec
+                        added = True
         new_audio_ids = {
             rec["audio_ref"]["id"]
             for rec in governing.values()
             if rec["audio_ref"] is not None and rec["audio_ref"]["id"] not in expanded_audio_ids
         }
-        if not new_audio_ids:
-            break
         for audio_id in new_audio_ids:
             expanded_audio_ids.add(audio_id)
             for rec in recordings_by_audio_id.get(audio_id, ()):
-                governing[(rec["session_id"], rec["event_id"])] = rec
+                rec_key = (rec["session_id"], rec["event_id"])
+                if rec_key not in governing:
+                    governing[rec_key] = rec
+                    added = True
+        if not added:
+            break
 
     results = [_evaluate_audio_access(rec, viewer, now_dt) for rec in governing.values()]
     strictest = min(results, key=lambda item: _AUDIO_STATUS_SEVERITY[item["access_status"]])
@@ -882,30 +904,55 @@ def project_workbench_timeline(
                 now_dt=now_dt,
             )
 
+        projected_work: dict[str, Any] | None = None
+        projected_task: dict[str, Any] | None = None
+        projected_operation: str | None = None
+        projected_business_key: str | None = None
+        projected_request_hash: str | None = None
         if kind == "TOOL_RECEIPT":
             work_ref = event["work"]
             work_case_ids = work_cases_from_events.get(work_ref["id"], set())
-            if can_view_work and _work_case_ids_allowed(work_case_ids, viewer.allowed_case_ids):
+            can_expose_event_work = (
+                can_view_work and _work_case_ids_allowed(work_case_ids, viewer.allowed_case_ids)
+            )
+            if can_expose_event_work:
                 visible_works[work_ref["id"]] = deepcopy(work_ref)
-            elif viewer.allowed_case_ids is not None:
+                op_key = (event["operation"], event["business_key"])
+                if op_key not in operations_map:
+                    operations_map[op_key] = {
+                        "operation": event["operation"],
+                        "business_key": event["business_key"],
+                        "task_id": event["task"]["id"],
+                        "work_id": work_ref["id"],
+                        "case_id": event["case"]["id"] if event["case"] is not None else None,
+                        "request_hash": event["request_hash"],
+                        "transaction_status": "UNKNOWN",
+                        "authorizes_execution": False,
+                    }
+                projected_work = deepcopy(work_ref)
+                projected_task = deepcopy(event["task"])
+                projected_operation = event["operation"]
+                projected_business_key = event["business_key"]
+                projected_request_hash = event["request_hash"]
+            else:
                 has_omitted_items = True
-            op_key = (event["operation"], event["business_key"])
-            if op_key not in operations_map:
-                operations_map[op_key] = {
-                    "operation": event["operation"],
-                    "business_key": event["business_key"],
-                    "task_id": event["task"]["id"],
-                    "work_id": work_ref["id"],
-                    "case_id": event["case"]["id"] if event["case"] is not None else None,
-                    "request_hash": event["request_hash"],
-                    "transaction_status": "UNKNOWN",
-                    "authorizes_execution": False,
-                }
 
         raw_identity_grant = event.get("identity_grant")
         if raw_identity_grant is not None and not can_expose_identity_pii:
             has_omitted_items = True
         projected_identity_grant = deepcopy(raw_identity_grant) if can_expose_identity_pii else None
+
+        raw_approval = event.get("approval")
+        if raw_approval is not None and not can_view_work:
+            has_omitted_items = True
+        projected_approval = deepcopy(raw_approval) if can_view_work else None
+
+        raw_proposal = event.get("proposal")
+        raw_proposal_revision = event.get("proposal_revision")
+        if (raw_proposal is not None or raw_proposal_revision is not None) and not can_view_work:
+            has_omitted_items = True
+        projected_proposal = deepcopy(raw_proposal) if can_view_work else None
+        projected_proposal_revision = raw_proposal_revision if can_view_work else None
 
         projected_events.append(
             {
@@ -939,17 +986,17 @@ def project_workbench_timeline(
                 "evidence_links": visible_links,
                 "identity_grant": projected_identity_grant,
                 "consent": deepcopy(event.get("consent")),
-                "approval": deepcopy(event.get("approval")),
+                "approval": projected_approval,
                 "owner_revision": event.get("owner_revision"),
                 "owner_epoch": event_epoch,
                 "owner_epoch_status": owner_epoch_status,
-                "proposal": deepcopy(event.get("proposal")),
-                "proposal_revision": event.get("proposal_revision"),
-                "work": deepcopy(event.get("work")),
-                "task": deepcopy(event.get("task")),
-                "operation": event.get("operation"),
-                "business_key": event.get("business_key"),
-                "request_hash": event.get("request_hash"),
+                "proposal": projected_proposal,
+                "proposal_revision": projected_proposal_revision,
+                "work": projected_work,
+                "task": projected_task,
+                "operation": projected_operation,
+                "business_key": projected_business_key,
+                "request_hash": projected_request_hash,
                 "authorizes_execution": False,
             }
         )

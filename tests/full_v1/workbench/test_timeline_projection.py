@@ -1240,6 +1240,232 @@ class TimelineProjectionTest(unittest.TestCase):
         self.assertIsNone(cust["header"]["identity"]["active_identity_grant"])
         self.assertTrue(cust["has_omitted_items"])
 
+    def test_multi_segment_session_recording_restriction_consistency(self):
+        thread = make_mixed_thread_11()
+        seg2 = deepcopy(thread["events"][1])
+        seg2.update(
+            event_id=uid(49),
+            sequence=9,
+            aggregate_version=9,
+            channel_sequence=2,
+            source_event_id="asr-2",
+            content_ref=ref(69),
+        )
+        seg2["segment"].update(sequence=2, start_ms=1200, end_ms=2400)
+        thread["events"].append(seg2)
+        thread["revision"] = 9
+
+        def _extract_three(proj):
+            voice = next(s for s in proj["sessions"] if s["session_id"] == uid(33))
+            tr1 = next(e for e in proj["events"] if e["event_id"] == uid(42))
+            tr2 = next(e for e in proj["events"] if e["event_id"] == uid(49))
+            return voice["audio"], tr1["audio"], tr2["audio"]
+
+        expected_exp = {"playable": False, "audio_ref": None, "access_status": "EXPIRED"}
+        expected_red = {"playable": False, "audio_ref": None, "access_status": "REDACTED"}
+        expected_ok = {"playable": True, "audio_ref": ref(802), "access_status": "PLAYABLE"}
+        expected_denied = {"playable": False, "audio_ref": None, "access_status": "DENIED"}
+
+        negative_cases = (
+            ("expired_fwd", [valid_recording(event_id=None), valid_recording(retention="EXPIRED", audio_ref=None)], expected_exp),
+            ("expired_rev", [valid_recording(retention="EXPIRED", audio_ref=None), valid_recording(event_id=None)], expected_exp),
+            ("clock_expired_fwd", [valid_recording(event_id=None), valid_recording(expires_at=NOW, audio_ref=None)], expected_exp),
+            ("clock_expired_rev", [valid_recording(expires_at=NOW, audio_ref=None), valid_recording(event_id=None)], expected_exp),
+            ("redacted_fwd", [valid_recording(event_id=None), valid_recording(retention="REDACTED", audio_ref=None)], expected_red),
+            ("explicit_seg2_same_audio", [
+                valid_recording(event_id=None),
+                valid_recording(event_id=uid(49)),
+                valid_recording(retention="EXPIRED", audio_ref=None),
+            ], expected_exp),
+        )
+        for label, recs, expected in negative_cases:
+            with self.subTest(case=label):
+                proj = project_workbench_timeline(
+                    thread, viewer=full_operator(), environment="MOCK", now=NOW,
+                    recording_access=recs,
+                )
+                for outlet in _extract_three(proj):
+                    self.assertEqual(outlet, expected)
+
+        # Positive: valid session-only record makes all 3 outlets PLAYABLE
+        proj_ok = project_workbench_timeline(
+            thread, viewer=full_operator(), environment="MOCK", now=NOW,
+            recording_access=[valid_recording(event_id=None)],
+        )
+        for outlet in _extract_three(proj_ok):
+            self.assertEqual(outlet, expected_ok)
+
+        # Positive: transcript-only viewer keeps both segments' content_ref while all 3 audio outlets are DENIED
+        proj_tr_only = project_workbench_timeline(
+            thread, viewer=full_operator(can_play_audio=False), environment="MOCK", now=NOW,
+            recording_access=[valid_recording(event_id=None)],
+        )
+        tr1_ev = next(e for e in proj_tr_only["events"] if e["event_id"] == uid(42))
+        tr2_ev = next(e for e in proj_tr_only["events"] if e["event_id"] == uid(49))
+        self.assertEqual(tr1_ev["content_ref"], ref(62))
+        self.assertEqual(tr2_ev["content_ref"], ref(69))
+        for outlet in _extract_three(proj_tr_only):
+            self.assertEqual(outlet, expected_denied)
+
+    def test_traveler_visible_tool_receipt_internal_field_isolation(self):
+        thread = make_mixed_thread_11()
+        thread["events"][-1]["visibility"] = "traveler_visible"
+
+        # Customer viewer: keeps public event/content_ref, hides all internal Work/operation/governance fields
+        cust = project_workbench_timeline(
+            thread, viewer=customer_viewer(), environment="MOCK", now=NOW, active_work=ref(73),
+        )
+        self.assertEqual(cust["view_state"], "PARTIAL")
+        self.assertTrue(cust["has_omitted_items"])
+        self.assertEqual(cust["header"]["works"], [])
+        self.assertIsNone(cust["header"]["active_work"])
+        self.assertEqual(cust["header"]["active_work_status"], "UNKNOWN")
+        self.assertEqual(cust["operations"], [])
+        ev48_cust = next(e for e in cust["events"] if e["event_id"] == uid(48))
+        self.assertEqual(ev48_cust["event_type"], "TOOL_RECEIPT")
+        self.assertEqual(ev48_cust["visibility"], "traveler_visible")
+        self.assertTrue(ev48_cust["content_available"])
+        self.assertEqual(ev48_cust["content_ref"], ref(68))
+        self.assertEqual(ev48_cust["content_hash"], "8" * 64)
+        self.assertEqual(ev48_cust["retention"], "RETAINED")
+        for field in ("work", "task", "operation", "business_key", "request_hash", "approval", "identity_grant"):
+            self.assertIsNone(ev48_cust[field], f"customer should not see {field}")
+        ev43_cust = next(e for e in cust["events"] if e["event_id"] == uid(43))
+        ev45_cust = next(e for e in cust["events"] if e["event_id"] == uid(45))
+        self.assertIsNone(ev43_cust["proposal"])
+        self.assertIsNone(ev43_cust["proposal_revision"])
+        self.assertIsNone(ev45_cust["approval"])
+
+        # Employee without internal permission (both flags / either flag missing)
+        no_internal_viewers = (
+            ("neither", full_operator(
+                allowed_visibilities=frozenset({"traveler_visible"}),
+                can_view_internal_notes=False,
+                can_view_pii=False,
+                can_view_transcript=False,
+                can_play_audio=False,
+            )),
+            ("missing_notes_flag", full_operator(
+                allowed_visibilities=frozenset({"traveler_visible", "internal"}),
+                can_view_internal_notes=False,
+            )),
+            ("missing_internal_visibility", full_operator(
+                allowed_visibilities=frozenset({"traveler_visible"}),
+                can_view_internal_notes=True,
+            )),
+        )
+        for label, viewer in no_internal_viewers:
+            with self.subTest(no_internal=label):
+                proj = project_workbench_timeline(thread, viewer=viewer, environment="MOCK", now=NOW)
+                self.assertEqual(proj["view_state"], "PARTIAL")
+                self.assertTrue(proj["has_omitted_items"])
+                self.assertEqual(proj["header"]["works"], [])
+                self.assertEqual(proj["operations"], [])
+                ev48 = next(e for e in proj["events"] if e["event_id"] == uid(48))
+                self.assertEqual(ev48["content_ref"], ref(68))
+                for field in ("work", "task", "operation", "business_key", "request_hash", "approval"):
+                    self.assertIsNone(ev48[field], f"{label} should not see {field}")
+
+        # Positive: full authorized employee sees Work, operation, and internal fields
+        op_full = project_workbench_timeline(
+            thread, viewer=full_operator(), environment="MOCK", now=NOW,
+        )
+        self.assertEqual(op_full["header"]["works"], [ref(73)])
+        self.assertEqual(len(op_full["operations"]), 1)
+        self.assertEqual(op_full["operations"][0], {
+            "operation": "book",
+            "business_key": "booking:create:74",
+            "task_id": uid(74),
+            "work_id": uid(73),
+            "case_id": uid(2),
+            "request_hash": "f" * 64,
+            "transaction_status": "UNKNOWN",
+            "authorizes_execution": False,
+        })
+        ev48_full = next(e for e in op_full["events"] if e["event_id"] == uid(48))
+        self.assertEqual(ev48_full["work"], ref(73))
+        self.assertEqual(ev48_full["task"], ref(74))
+        self.assertEqual(ev48_full["operation"], "book")
+        self.assertEqual(ev48_full["business_key"], "booking:create:74")
+        self.assertEqual(ev48_full["request_hash"], "f" * 64)
+        self.assertEqual(ev48_full["approval"], ref(720))
+        self.assertEqual(ev48_full["identity_grant"], ref(605))
+        self.assertEqual(ev48_full["content_ref"], ref(68))
+
+        # Positive: authorized internal employee without PII keeps Work/op/approval, redacts identity_grant
+        op_no_pii = project_workbench_timeline(
+            thread,
+            viewer=full_operator(
+                allowed_visibilities=frozenset({"traveler_visible", "internal"}),
+                can_view_internal_notes=True,
+                can_view_pii=False,
+                can_view_transcript=False,
+                can_play_audio=False,
+            ),
+            environment="MOCK",
+            now=NOW,
+        )
+        self.assertEqual(op_no_pii["header"]["works"], [ref(73)])
+        self.assertEqual(len(op_no_pii["operations"]), 1)
+        ev48_no_pii = next(e for e in op_no_pii["events"] if e["event_id"] == uid(48))
+        self.assertEqual(ev48_no_pii["work"], ref(73))
+        self.assertEqual(ev48_no_pii["task"], ref(74))
+        self.assertEqual(ev48_no_pii["operation"], "book")
+        self.assertEqual(ev48_no_pii["business_key"], "booking:create:74")
+        self.assertEqual(ev48_no_pii["request_hash"], "f" * 64)
+        self.assertEqual(ev48_no_pii["approval"], ref(720))
+        self.assertIsNone(ev48_no_pii["identity_grant"])
+
+        # Case-scoped authorized employee: in-scope exposes Work/op, out-of-scope hides event/Work/op
+        in_scope = project_workbench_timeline(
+            thread,
+            viewer=full_operator(allowed_case_ids=frozenset({uid(2)})),
+            environment="MOCK",
+            now=NOW,
+        )
+        self.assertEqual(in_scope["header"]["works"], [ref(73)])
+        self.assertEqual(len(in_scope["operations"]), 1)
+        ev48_in_scope = next(e for e in in_scope["events"] if e["event_id"] == uid(48))
+        self.assertEqual(ev48_in_scope["work"], ref(73))
+        self.assertEqual(ev48_in_scope["task"], ref(74))
+
+        out_scope = project_workbench_timeline(
+            thread,
+            viewer=full_operator(allowed_case_ids=frozenset({uid(3)})),
+            environment="MOCK",
+            now=NOW,
+        )
+        self.assertEqual(out_scope["header"]["works"], [])
+        self.assertEqual(out_scope["operations"], [])
+        self.assertNotIn(uid(48), [e["event_id"] for e in out_scope["events"]])
+        self.assertTrue(out_scope["has_omitted_items"])
+
+        # Formal ConversationThread validator rejects a single Work bound to two different cases
+        shared_work_thread = deepcopy(thread)
+        extra_receipt = deepcopy(shared_work_thread["events"][-1])
+        extra_receipt.update(
+            event_id=uid(49),
+            case=ref(3),
+            sequence=9,
+            aggregate_version=9,
+            channel_sequence=4,
+            occurred_at="2026-12-20T10:09:00Z",
+            source_event_id="exec-2",
+            content_ref=ref(69),
+            content_hash="9" * 64,
+            task=ref(75),
+            business_key="booking:create:75",
+        )
+        shared_work_thread["events"].append(extra_receipt)
+        shared_work_thread["revision"] = 9
+        with self.assertRaisesRegex(ValueError, "^work$"):
+            project_workbench_timeline(
+                shared_work_thread,
+                viewer=full_operator(allowed_case_ids=frozenset({uid(2)})),
+                environment="MOCK",
+                now=NOW,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
