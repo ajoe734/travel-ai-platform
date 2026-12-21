@@ -6,6 +6,7 @@ real supplier.  The database-level binding is covered by the companion suite.
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import UUID
 
 from services.voice.gateway_receipt import (TrustedGatewayReceiptBinding, _event_id,
                                             _receipt_snapshot)
@@ -38,6 +39,13 @@ class GatewayReceiptUnitTest(unittest.TestCase):
         self.assertNotEqual(original, _event_id(
             tenant_id="tenant", thread_id="thread", task_id="task", operation_ref="op-other",
         ))
+
+    def test_uuid_task_aliases_have_one_canonical_event_identity(self):
+        task_id = "abcdef01-2345-4678-9123-abcdef012345"
+        self.assertEqual(
+            _event_id(tenant_id="tenant", thread_id="thread", task_id=str(UUID(task_id)), operation_ref="op"),
+            _event_id(tenant_id="tenant", thread_id="thread", task_id=str(UUID(task_id.upper())), operation_ref="op"),
+        )
 
     def test_voice_service_delegates_only_to_receipt_projection(self):
         binding = TrustedGatewayReceiptBinding(

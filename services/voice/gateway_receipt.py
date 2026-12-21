@@ -203,9 +203,13 @@ def project_gateway_receipt(
         # The boundary resolves aliases to the original operation receipt.  Its
         # canonical operation_ref (rather than the reconnect query alias or
         # mutable receipt body) is the one timeline identity.
+        # PostgreSQL accepts equivalent UUID spellings on lookup (for example
+        # upper-case text from a reconnecting caller).  Never let that caller
+        # spelling become part of the immutable timeline identity: the row we
+        # just read is the repository's canonical task identifier.
         event_id = _event_id(
             tenant_id=binding.tenant_id, thread_id=binding.thread_id,
-            task_id=task_id, operation_ref=receipt["operation_ref"],
+            task_id=str(task["id"]), operation_ref=receipt["operation_ref"],
         )
         existing = conn.execute(
             "SELECT 1 FROM conversation_event WHERE tenant_id=%s AND thread_id=%s AND id=%s",

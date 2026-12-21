@@ -1,8 +1,10 @@
 """PostgreSQL receipt projection through the production repositories."""
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 
 import psycopg
+import pytest
 
 from connectors.idempotency import request_hash
 from connectors.voice_gateway import (CatalogRegistration, MediaEventEnvelope, ToolDefinition,
@@ -67,7 +69,7 @@ def admitted_gateway(*, tenant_id, thread_id, case_id, business_key):
         payload_hash=request_hash(payload), payload=payload,
     ))
     assert result["status"] == "ok"
-    return gateway, calls
+    return gateway, calls, result
 
 
 def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn, admin_database_url, app_database_url):
@@ -106,48 +108,84 @@ def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn,
                 "owner_epoch": 1,
             }}, postcondition_version="1", postcondition={},
         )
-        gateway, executor_calls = admitted_gateway(
+        gateway, executor_calls, dispatched = admitted_gateway(
             tenant_id=ids["store"], thread_id=thread, case_id=ids["case"],
             business_key=task["business_key"],
         )
+        # The public receipt result exposes the boundary's internal execution
+        # reference as evidence.  It is a real lookup alias, not a hand-made
+        # replacement receipt.
+        execution_ref = dispatched["result"]["evidence_refs"][0].removeprefix("dispatch:")
         binding = TrustedGatewayReceiptBinding(
             tenant_id=ids["store"], catalog_id="catalog", thread_id=thread,
             conversation_id=conversation, account_id=account, case_id=ids["case"],
             voice_session_id=session["id"], gateway_voice_session_id="gateway-session",
             principal_grant_ref="pgrant:gateway-session:e1", owner_epoch=1,
         )
+        # None of the caller-visible binding fields are authority.  A rejected
+        # reconnect must leave both the timeline and the already-dispatched
+        # gateway operation untouched.
+        rejected = (
+            (replace(binding, gateway_voice_session_id="gateway-other"), task_id),
+            (replace(binding, principal_grant_ref="pgrant:other:e1"), task_id),
+            (replace(binding, owner_epoch=2), task_id),
+            (replace(binding, account_id=uid()), task_id),
+            (replace(binding, case_id=uid()), task_id),
+            (binding, uid()),
+        )
+        for rejected_binding, rejected_task_id in rejected:
+            with pytest.raises((PermissionError, ValueError)):
+                VoiceService().project_gateway_receipt(
+                    conn, gateway=gateway, binding=rejected_binding,
+                    operation_ref="operation-1", task_id=rejected_task_id,
+                )
+        assert conn.execute("SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+                            (ids["store"], thread)).fetchone() == (0,)
+        assert len(executor_calls) == 1
         first = VoiceService().project_gateway_receipt(
             conn, gateway=gateway, binding=binding, operation_ref="operation-1", task_id=task_id,
         )
         assert first["outcome"] == "CREATED"
         assert conn.execute("SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
                             (ids["store"], thread)).fetchone() == (1,)
+        assert conn.execute(
+            "SELECT count(*) FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s AND event_type='TOOL_RECEIPT'",
+            (ids["store"], thread),
+        ).fetchone() == (1,)
         actor_id, owner_revision = conn.execute(
             "SELECT envelope#>>'{actor,actor_id}',(envelope->>'owner_revision')::int "
             "FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
             (ids["store"], thread),
         ).fetchone()
         assert (actor_id, owner_revision) == (VOICE_GATEWAY_SYSTEM_ACTOR_ID, task["owner_revision"])
-        # The formal boundary resolves the reconnect alias to its original
-        # receipt.  This only reads; the synthetic executor remains once.
-        same_operation = VoiceService().project_gateway_receipt(
-            conn, gateway=gateway, binding=binding, operation_ref="operation-1", task_id=task_id,
-        )
-        assert same_operation["outcome"] == "DUPLICATE"
-        assert same_operation["receipt_outcome"] == "unknown"
-        assert conn.execute("SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
-                            (ids["store"], thread)).fetchone() == (1,)
+        # The formal boundary preserves the source generation on the original
+        # receipt after a disconnect/reconnect.  It must not dispatch again.
+        assert gateway.disconnect_session(
+            tenant_id=ids["store"], catalog_id="catalog", voice_session_id="gateway-session",
+        ).connection_generation == 1
+        assert gateway.reconnect_session(
+            tenant_id=ids["store"], catalog_id="catalog", voice_session_id="gateway-session",
+        ).connection_generation == 2
     # The reconnect path uses a fresh app_role connection.  Its only gateway
     # method is the read-side receipt query; no executor is available here.
     with db.connect(app_database_url) as reconnect, full_v1.store_transaction(
             reconnect, tenant_id=ids["store"], actor_id=actor):
         second = VoiceService().project_gateway_receipt(
-            reconnect, gateway=gateway, binding=binding, operation_ref="operation-1", task_id=task_id,
+            reconnect, gateway=gateway, binding=binding, operation_ref=execution_ref, task_id=task_id.upper(),
         )
         assert second["outcome"] == "DUPLICATE"
-        assert first["receipt_outcome"] == second["receipt_outcome"] == "UNKNOWN"
+        assert first["receipt_outcome"] == second["receipt_outcome"] == "unknown"
         assert len(executor_calls) == 1
         assert reconnect.execute("SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
                                  (ids["store"], thread)).fetchone() == (1,)
+        assert reconnect.execute(
+            "SELECT count(*) FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s AND event_type='TOOL_RECEIPT'",
+            (ids["store"], thread),
+        ).fetchone() == (1,)
         assert reconnect.execute("SELECT count(*) FROM execution_task WHERE tenant_id=%s AND id=%s",
                             (ids["store"], task_id)).fetchone() == (1,)
+        assert gateway.get_operation_receipt(
+            tenant_id=ids["store"], catalog_id="catalog", operation_ref="operation-1",
+            voice_session_id="gateway-session", conversation_thread_id=thread,
+            case_id=ids["case"], principal_grant_ref="pgrant:gateway-session:e1",
+        ).to_dict()["source_connection_generation"] == 1
