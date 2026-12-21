@@ -50,8 +50,9 @@ class ScopeTest(unittest.TestCase):
                         "dataset_id", "api_key", "filter", "receipt", "extra"):
                 with self.subTest(key=key), self.assertRaises(ValidationError):
                     check_agent_output({**value, key: True})
-        with self.assertRaises(ValidationError):
-            check_agent_output(dict(tool="booking.execute"))
+        for value in (dict(tool="booking.execute"), dict(tool="aftercare.credit_grant.propose")):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                check_agent_output(value)
 
     def test_versions_and_identity(self):
         check_proposal(PROPOSAL, **TRUST)
