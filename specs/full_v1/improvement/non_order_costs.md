@@ -44,7 +44,10 @@
 | 退修②：成交成本 ID／補正鏈 | `Order.cost_records`、`_effective_order_costs`、Profit coverage | 舊候選只以 kind 合計，`paid-final`／`paid-incomplete` 關係消失；修正版 coverage 留 `order_cost_source_ids=[paid-final]` 與 `order_cost_corrections`，不增加訂單分母 | 同上；混合成交／未成交案例走正式 builder 與計量函式 | 未驗真實渠道耗用映射 |
 | 退修③：純未成交、估算與精度 | `NonOrderCost` → `calculate_observations` | 無訂單的 TWD ACTUAL 7 與 USD `usd-v2` ESTIMATED 3 分幣別／精度輸出，兩者 orders 均為 0，estimate 保持 partial | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python -m pytest tests/full_v1/improvement -q`：412 passed、9 subtests passed，exit 0；兩個同名檔案併跑採 `--import-mode=importlib`：4 passed、1 skipped | DB skip 原因同上；未跑真實外部 |
 
-所有案例只使用合成 UUID、金額與來源資料；未啟動產品 server、未連接支付、渠道或真實供應商。
+本輪本機驗證（候選建立前）為：`tests/full_v1/improvement` 412 passed、9 subtests
+passed；`tests --ignore=tests/db` 3259 passed、407 subtests passed；
+`python3 scripts/validate_repository.py` exit 0。所有案例只使用合成 UUID、金額與來源
+資料；未啟動產品 server、未連接支付、渠道或真實供應商。
 本機 DB test 的 skip 是環境限制而非 PostgreSQL 驗收通過；repository-validation 的 non-DB
 workflow 與 DB workflow 原本分開收集，若要在單一 pytest 命令同時收集兩個同名
 `test_non_order_costs.py`，使用 `--import-mode=importlib`，避免 Python basename import
