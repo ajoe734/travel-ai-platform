@@ -257,6 +257,24 @@ marketing purpose 或 proposal；0010 的 schema 與 `insight_repository` 因而
 
 ## FV1-CHANNELS-DEV-9 識別集合修訂 v1.1
 
+## FV1-AUTH-LINK：提交／投遞前的正式 link 重查
+
+`services/conversations/identity_link.py::PostgresIdentityLinkReader` 由已驗證的
+`Binding` 建立，必須在既有 `full_v1.store_transaction`（`app_role`）內使用。每次
+`submit_or_deliver` 都重新讀取 `session_grant`、其指定的不可變 `identity_link`
+revision、`channel_session` 與 `thread_case`；查詢同時綁定 tenant、grant、session、
+thread、conversation、channel identity、subject、Case、resource 與 purpose。只要有較新的
+identity revision（含 REVOKED）、驗證／grant 已過期或 RLS 的 tenant 不同，就不執行 callback。
+這不是以電話、Email、姓名或裝置推斷旅客，也不將 reader cache 成 session grant。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| `verified_scope`／UCV-AT-001、004、012 | `identity_link.py::{PostgresIdentityLinkReader,authorize_current_link}`；`tests/full_v1/authorization/test_identity_link.py` | 舊 gate 只可接收合成 current snapshot；新版正式 reader 將 grant 與完整 scope 重新查回，任何 resource／subject／channel 替換皆無 row 而拒絕。 | `/tmp/fv1thread-env/bin/python -m pytest -q tests/full_v1/authorization/test_identity_link.py tests/full_v1/authorization/test_policy.py tests/full_v1/authorization/test_manifest.py tests/db/full_v1_authorization/test_postgres_identity_link.py --tb=short -rs`：16 passed、1 skipped、exit 0（Python 3、pytest 8.3.4）。 | 本 VM 無 disposable PostgreSQL URL；正式 PG case 已收集但不能在本機宣稱通過。 |
+| `revoke_relink`／UCV-AT-004 | 同上；`test_postgres_identity_link.py::test_app_role_rechecks_current_grant_before_submit_and_delivery` | 同一 binding 先提交，另一條 app-role 連線 append REVOKED revision 後，投遞前重讀拒絕，歷史仍為 VERIFIED→REVOKED。獨立 scope 不因其他 grant 被撤回而推定失效。 | 同上；DB case 因 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL` 未設定而 skip。 | hosted `db-repository-tests` 必須以 migrations 0001–0015、兩條 app-role 連線實跑此 case。未連接真實渠道或 IdP。 |
+| `identity_db`／F03、F11、V1-AT-010..012、043、051 | `PostgresIdentityLinkReader.read` 只在 `conversation_repository.scope` 已確認 app-role tenant 後查詢；`session_grant` + latest `identity_link` 的正式 schema；同上 PG case。 | DB case 建立 BOOKING_CONTACT grant，測同一資源可用、tenant B 拒絕，並在提交與投遞間插入撤權。`submit_or_deliver` 是工具提交與 delivery 前都可呼叫的同一介面。 | 同上；`python3 -m py_compile services/conversations/identity_link.py tests/db/full_v1_authorization/test_postgres_identity_link.py` exit 0；`git diff --check` exit 0。 | PG/RLS 的動態結果待 hosted CI；不以 unit mock 取代。 |
+
+未新增套件、外部服務或 OSS 元件；故 OSS-02 的版本、授權、成本、退出與復原欄位不適用。復原方式是停止呼叫此 reader 的新入口並回到已存在的唯讀 resolver／repository 路徑；不可刪除 append-only link 或 audit history。
+
 接續 #158，基線為 dev `1227d94190b71b02afbc20727f59ba91e80b921d`。
 FV1-CHANNELS 接回時，案件可見性查詢與交還查詢均須回傳正式 `CaseView` 或 None。
 `CaseView.__post_init__` 要求租戶、案件、旅客識別非空白，order_ids 與 work_ids
