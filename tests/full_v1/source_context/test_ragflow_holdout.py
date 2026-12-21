@@ -108,8 +108,8 @@ def _single_query_fixture(relevant: list[dict], hits: list[dict],
         "run_id": "test-run",
         "source_kind": "recorded_ragflow",
         "engine": {
-            "release": "v0.15.0",
-            "image_digest": "sha256:" + "a" * 64,
+            "release": rh.PINNED_ENGINE_RELEASE,
+            "image_digest": rh.PINNED_ENGINE_IMAGE_DIGEST,
         },
         "observations": [
             {
@@ -169,7 +169,10 @@ class TestRagflowHoldout(unittest.TestCase):
             "schema_version": "1.0",
             "run_id": "hand-calc-run",
             "source_kind": "recorded_ragflow",
-            "engine": {"release": "v0.15.0", "image_digest": "sha256:" + "1" * 64},
+            "engine": {
+                "release": rh.PINNED_ENGINE_RELEASE,
+                "image_digest": rh.PINNED_ENGINE_IMAGE_DIGEST,
+            },
             "observations": [
                 {
                     "query_id": "q1", "tenant_id": north,
@@ -193,6 +196,7 @@ class TestRagflowHoldout(unittest.TestCase):
         report = rh.evaluate_holdout(ann, obs, ks=(1, 2, 3))
         ret = report["retrieval_metrics"]
         self.assertTrue(report["gate"]["passed"])
+        self.assertTrue(report["gate"]["engine_pin_matched"])
         self.assertTrue(report["gate"]["live_acceptance_eligible"])
         self.assertFalse(report["gate"]["synthetic_only"])
 
@@ -573,6 +577,27 @@ class TestRagflowHoldout(unittest.TestCase):
         obs_bad_digest["engine"]["image_digest"] = "not-a-digest"
         with self.assertRaises(rh.HoldoutValidationError):
             rh.evaluate_holdout(ann_live, obs_bad_digest)
+
+        # 異版 release / 異摘要不得標為本版 live_acceptance_eligible，且 require_pinned_engine=True 必拒
+        for bad_release, bad_digest in (
+            ("v0.0.0", "sha256:" + "0" * 64),
+            ("v0.15.0", rh.PINNED_ENGINE_IMAGE_DIGEST),
+            (rh.PINNED_ENGINE_RELEASE, "sha256:" + "0" * 64),
+        ):
+            obs_unpinned = copy.deepcopy(obs_latest)
+            obs_unpinned["engine"] = {
+                "release": bad_release,
+                "image_digest": bad_digest,
+            }
+            rep_unpinned = rh.evaluate_holdout(ann_live, obs_unpinned)
+            self.assertFalse(rep_unpinned["gate"]["engine_pin_matched"])
+            self.assertFalse(rep_unpinned["gate"]["live_acceptance_eligible"])
+            self.assertEqual(
+                rep_unpinned["data_source"]["expected_engine_release"],
+                rh.PINNED_ENGINE_RELEASE,
+            )
+            with self.assertRaises(rh.HoldoutValidationError):
+                rh.evaluate_holdout(ann_live, obs_unpinned, require_pinned_engine=True)
 
         # Missing observation (缺測) must NOT pass
         miss_obs = copy.deepcopy(obs)

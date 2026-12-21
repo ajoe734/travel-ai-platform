@@ -9,6 +9,14 @@ from .validation import HERE, SCHEMA, STORE, _check_scope, _check_timestamp, val
 SCOPE = json.loads((HERE / "thread-scope.schema.json").read_text())
 REGISTRY = {**STORE, SCHEMA["$id"]: SCHEMA, SCOPE["$id"]: SCOPE}
 
+# 僅允許已實作、可由正式 ExecutionTask 核對的外部操作。模型工具名稱不構成授權。
+PROPOSAL_TOOL_BY_OPERATION = {
+    "book": "booking.propose",
+    "aftercare.reschedule": "aftercare.reschedule.propose",
+    "aftercare.cancel": "aftercare.cancel.propose",
+    "aftercare.refund": "aftercare.refund.propose",
+}
+
 
 def _time(value):
     _check_timestamp(value)
@@ -101,9 +109,9 @@ def check_tool_result(result, *, accepted, operation, tenant_id, environment):
     _validate("Proposal", accepted, tenant_id)
     validate(operation, tenant_id=tenant_id, environment=environment)
     binding = result["binding"]
+    expected_tool = PROPOSAL_TOOL_BY_OPERATION.get(operation.get("operation"))
     if (binding["environment"] != environment or "ownership" not in operation
-            or operation["operation"] != "book"
-            or accepted["output"] != {"tool": "booking.propose"}
+            or expected_tool is None or accepted["output"] != {"tool": expected_tool}
             or any(result[k] != accepted[k] for k in ("proposal", "proposal_revision", "binding", "request_hash"))
             or any(result[k] != operation[k] for k in ("task", "operation", "business_key", "request_hash"))
             or any(binding[k] != operation["ownership"].get(k) for k in ("case", "work", "owner_revision"))
