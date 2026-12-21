@@ -141,12 +141,13 @@ def _project_thread(tenant_id, case_id, sid, provider_ref, status, event):
 
 
 def _viewer(tenant_id, *, can_view_transcript=True, can_play_audio=False, audio_access_purpose=None,
-           allowed_visibilities=frozenset({"traveler_visible", "internal", "restricted"})):
+           allowed_visibilities=frozenset({"traveler_visible", "internal", "restricted"}),
+           revoked_at=None, expires_at=None):
     return ViewerAccess(
         tenant_id=tenant_id, viewer_id=uid(), viewer_kind="EMPLOYEE", can_read=True,
         allowed_visibilities=allowed_visibilities, can_view_internal_notes=True, can_view_pii=True,
         can_view_transcript=can_view_transcript, can_play_audio=can_play_audio,
-        audio_access_purpose=audio_access_purpose,
+        audio_access_purpose=audio_access_purpose, revoked_at=revoked_at, expires_at=expires_at,
     )
 
 
@@ -231,7 +232,7 @@ def test_workbench_audio_access_matrix(conn, stores, app_database_url):
         (
             "transcript_visible_audio_not_playable_no_permission",
             _recording(tenant_id, session_reread, sid, event_id, expires_at=future),
-            _viewer(tenant_id, can_play_audio=False),
+            _viewer(tenant_id, can_play_audio=False, audio_access_purpose="QUALITY_AUDIT"),
             "DENIED",
         ),
         (
@@ -334,6 +335,25 @@ def test_workbench_audio_access_cross_tenant_and_denied_permission_leak_nothing(
     )
     assert no_restricted_proj["has_omitted_items"] is True
     assert all(e["event_id"] != event_id for e in no_restricted_proj["events"])
+
+    # 檢視者授權本身已撤回（revoked_at）：即使錄音有效、用途相符且音檔原可播放，
+    # 投影仍須在任何事件輸出前整體拒絕，不得以「文字可見但音檔不可播」的降級結果洩漏。
+    with pytest.raises(TimelineAccessError, match="viewer access revoked or read denied"):
+        project_workbench_timeline(
+            thread_in,
+            viewer=_viewer(tenant_id, can_play_audio=True, audio_access_purpose="QUALITY_AUDIT",
+                          revoked_at=now),
+            environment="MOCK", now=now, recording_access=[valid_recording],
+        )
+
+    # 檢視者授權已過期（expires_at<=now）：同樣整體拒絕，不得回傳受限文字或音檔參照。
+    with pytest.raises(TimelineAccessError, match="viewer access expired"):
+        project_workbench_timeline(
+            thread_in,
+            viewer=_viewer(tenant_id, can_play_audio=True, audio_access_purpose="QUALITY_AUDIT",
+                          expires_at=now),
+            environment="MOCK", now=now, recording_access=[valid_recording],
+        )
 
     # 同一批已持久化資料重播投影本身是純函式，不增加事件筆數；PG 事件筆數亦維持 1。
     authorized_viewer = _viewer(tenant_id, can_play_audio=True, audio_access_purpose="QUALITY_AUDIT")
