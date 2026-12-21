@@ -417,3 +417,32 @@ request_hash，單筆符合 check_tool_result 的後續觀察仍可置換提案�
 
 context_policy、trusted_execution、durable_gap 的整合缺口沿用前節。#316 仍 OPEN，
 共用售後契約尚未擴充。未驗本版 hosted、瀏覽器、真實服務及部署，未交審。
+
+### 2026-12-21 續驗｜context_policy 回放前核對原始事件
+
+基線 `205525532bf273b1f209ac08d614dfef3bc42f04`，程式與測試
+`e16d6ef4ba0936bf6a5be9d9d1c55d3b83d21f93`。conversation_repository.replay
+按主體與案件核對來源授權，但精簡投影不含 work、consent、approval。當傳入的
+latest_events 包含同案其他 Work、同意或批准事件時，舊 _message_refs 仍會解析文字。
+
+- services/conversations/context.py 的 read_agent_events 在 store_transaction 內鎖定主線，
+  依 PostgresIdentityLinkReader 核對當前 grant，透過 execution_repository.agent_event_envelopes
+  讀取 replay 允許的原始事件，與 build_agent_context 共用 _is_message。
+  services/execution/travel_tools.py 在讀文字及送模型前都重建可見集合。
+- 沿用「檢查環境與界線」環境。將本版最小案例套至基線，
+  `python -m pytest -q tests/full_v1/execution/test_travel_tools.py -k rechecks_envelope --tb=short --disable-warnings`
+  三項未拒絕，exit 1。修正後移除篩選整檔 24 通過，exit 0。以合成 replay、事件列與
+  身分讀取邊界呼叫正式 replay_messages。正式 grant、LINE 轉語音及撤權測試見
+  tests/db/full_v1_execution/test_agent_replay.py，本機缺資料庫連線，未驗 PG 行為。
+- 依前述命令重跑六目錄與 ownership、knowledge，807 通過，三個 DB 目錄 207 略過，
+  均 exit 0。隔離加入 #316 `8a920bfe2a3c1fe66858f276f51e412686834bfb` 的 agent.py 和
+  test_agent_orchestration.py，後者與 test_travel_tools.py 共 58 通過，exit 0。
+  validate_repository、check_secret_hygiene、eng09_preflight、full_v1_inventory、
+  inventory unittest、兩項 Node 檢查、git diff --check 均 exit 0。
+- `python -m pytest tests --ignore=tests/db -q --disable-warnings --tb=short` 3561 通過、
+  24 失敗，exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離執行
+  tests/full_v1/voice/gateway_contract，32 通過、24 失敗，exit 1。FAILED 清單排序後
+  diff exit 0，兩者均見 RECEIPT_MISSING，待 connectors 寫入者核對。
+- [程式錨點 hosted run](https://github.com/ajoe734/travel-ai-platform/actions/runs/50732098864)
+  尚在排隊。trusted_execution、operation_once、durable_gap 整合缺口沿用前節。
+  #316 尚未合入，售後共用契約待協調。未驗真實 SDK、供應商、瀏覽器與部署，未交審。
