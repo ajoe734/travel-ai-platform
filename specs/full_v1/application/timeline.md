@@ -28,6 +28,32 @@ conversation state（依 UCV-10 單一 writer 限制）。暫無正式視覺稿�
 >    `services/application/threads.py:reply()` 的既有規則核對原因事件，新增拒絕非法原因的
 >    回歸案例；`active_work` 與實際操作 `work.take-over` 的前提一致；交還時的 `ai_proposal`
 >    帶著真人這次新增的資訊與未完成事項，不是空殼佔位物件。
+>
+> 修訂（Codex 三輪獨審 PR #412 `cc75cd1` 退修）：
+> 1. 錯誤復原：無論重整幾次，任何有限次數的輪詢都無法排除「原逾時請求比這些輪詢全部加起來
+>    還慢」的可能，這是 `confirmWeak()` 本身承認、無法靠加大確認次數徹底消除的殘留機率。
+>    `interaction.mjs` 新增 `#lastAttempt`：重送同一個 thread 動作、同一份內容（`action`＋
+>    `body` 完全相同）一律沿用上一次用過的 Idempotency-Key，不是每次重送都換一把新的，讓伺服器
+>    既有的鍵去重（`claim`／`release` 的 `'replayed event'`、`reply` 的 `'duplicate reply'`，
+>    均為 409）兜住任何可能的重複效果——即使原逾時請求其實比兩次確認輪詢加起來還慢，重送最壞
+>    也只會收到一個乾淨的 409，不會造成兩筆真正的事件。
+> 2. `human_workflow`：`thread-workbench.mjs` 補上 claim／release 按鈕真的依序接到既有
+>    `groups.work` 的 `take-over`／`return-to-ai`（有活動 Work 時不再停在 `AI_RESUME_PENDING`）；
+>    轉接下拉選單改為只列 `raw_status==='ACTIVE'` 的語音 session，轉接收據在被 `refresh()`
+>    覆蓋前先行呈現。
+> 3. `timeline_projection`：修正事件 `actor` 讀法（`services/conversations/text.py` 寫入的原始
+>    形狀是 `actor_id`，不是 `id`——與 `header.ownership.owner.id` 鍵名不同，先前版本連同測試
+>    夾具都讀錯），補上 `owner.id` 顯示；新增「查看引用／送達收據／錄音存取狀態」三個可點擊
+>    入口，接線既有 `threadCitations`／`threadReceipts`／`threadAudio` 讀取分支，不再只轉發
+>    資料給測試讀卻沒有畫面入口。
+> 4. `access_controls`：`thread-heading`／`home-heading` 補上 `tabindex="-1"`，讓 `back()`
+>    的備援聚焦目標在真實瀏覽器下真的能取得焦點（先前即使選對了備援 id，`<h2>` 沒有
+>    `tabindex` 也無法被 `.focus()`）；新增切店失敗的 `switchError` 顯示。
+>    `thread_workbench_dom.test.mjs` 的最小 DOM 替身先前對任何 id／`data-act` 都照單全收，
+>    即使那個元件當下根本沒被 `render()` 畫出來，這會把「元件存不存在」「觸發器能不能被點擊」
+>    的判斷結果直接餵成 `true`，蓋掉上述焦點與可操作性邏輯是否正確；改成只承認「目前這次
+>    `innerHTML` 字串裡確實出現過」，並讓 `click()` 驗證該 `data-act` 真的在目前畫面上才能
+>    點擊，新增觸發元件存在／消失兩種情境的獨立案例。
 
 ## 用戶端讀取面
 
@@ -205,23 +231,45 @@ Thread 的回覆租約（`reply_lease`），不會變更 Case／Work 的 `curren
 `open()`／`submit()`／`refresh()`／`back()`／`switchStore()`／`logout()`，不另建第二份
 conversation state、不自己 fetch 重試或用計時器假裝完成：
 
-- 登入、開啟指定 Thread id、claim／reply（含旅客入站訊息下拉選單）／transfer（含 session
-  下拉選單）／release 按鈕、換店家、登出。
+- 登入、開啟指定 Thread id、claim／reply（含旅客入站訊息下拉選單）／transfer（僅列
+  `raw_status==='ACTIVE'` 的語音 session）／release 按鈕、換店家、登出。
 - `CHECK_ORIGINAL` 期間操作面板不顯示任何可寫動作，只給「重新查核」按鈕（呼叫既有
-  `refresh()`），解除後才恢復。
-- 開啟 Thread 帶 `entry`/`trigger`/`fallback` 三元組；`back()` 後依既有機制呼叫
-  `document.getElementById(id).focus()` 做實際 DOM 焦點回復。
+  `refresh()`），解除後才恢復；正常畫面也有一顆通用的「重新整理」按鈕（同樣呼叫
+  `refresh()`），不是只有卡住時才能手動重整。
+- 開啟 Thread 帶 `entry`/`trigger`/`fallback` 三元組；`back()` 的 `exists()` 只能在目的頁
+  render() 之前核對「正在離開的那一頁」有沒有觸發元件（多半查不到，因為觸發元件通常屬於目的
+  頁），`mount()` 在目的頁實際 render() 之後，另外用 `lastFocusTriple` 重新核對一次目的地
+  DOM 是否真的有這個觸發元件，有才覆寫回去，而不是只信任 render() 之前、必然偏向備援的那個
+  結果。`thread-heading`／`home-heading` 補上 `tabindex="-1"`，讓備援聚焦目標在真實瀏覽器下
+  真的能被 `.focus()` 取得焦點（`<h2>` 預設不可聚焦）。查看引用／送達收據／錄音存取狀態三個
+  子畫面套用同一套機制，回到 Thread 時聚焦回原本點擊的按鈕。
+- 有活動 Work 時，claim／release 按鈕真的依序接到既有 `groups.work` 的
+  `take-over`／`return-to-ai`（分別收集 `reason`／`ai_proposal` 的 `summary`＋逐行的
+  `unresolved` 事項），不是只送 Thread 本身的 POST + refresh 就停在 `AI_RESUME_PENDING`；
+  串接途中暫時卡在 `work` 路由的 `CHECK_ORIGINAL`（例如 take-over 逾時）會顯示獨立的查核
+  畫面，不會悄悄落到首頁分支。
+- 新增「查看引用」「查看送達收據」「查看錄音存取狀態」三個按鈕，接線既有
+  `threadCitations`／`threadReceipts`／`threadAudio` 讀取分支，不再只轉發資料給測試讀、沒有
+  畫面入口；轉接送出後的收據（`REQUESTED`／`FAILED`／`transfer_id`）在被下一次 `refresh()`
+  覆蓋前先行呈現，不悄悄丟棄。
 - 分層備註／PII／錄音：原樣轉發伺服器已過濾的事件與 `audio.access_status`，不可播放時顯示
   中文化的無音訊替代說明；事件正文因「已知缺口：事件正文沒有可讀端點」只能顯示「有/無內容」，
-  不假造內容文字。
-- `DENIED`／`EXPIRED`／`ERROR` 各自呈現對應訊息與可操作的重試／登出，不是空白畫面。
+  不假造內容文字。事件 `actor` 讀 `actor_id`（`services/conversations/text.py` 寫入的原始
+  形狀），`header.ownership.owner` 讀 `id`——兩者鍵名不同，畫面各自讀對欄位、都忠實顯示。
+- `DENIED`／`EXPIRED`／`ERROR` 各自呈現對應訊息與可操作的重試／登出，不是空白畫面；切店失敗
+  時顯示 `switchError`，不假裝已取得新綁定。
 
 `tests/full_v1_interaction/thread_workbench_dom.test.mjs` 用與
 `tests/workbench_frontend_test.cjs` 同一脈絡的最小 DOM 替身驗證上述行為（忠實呈現、按鈕真的
-接到 `submit()`、分層備註差異、`CHECK_ORIGINAL` 停用操作面板、焦點回復、換帳號／撤權、錯誤
-畫面）。CSS／breakpoint（窄螢幕版面重排、縮放下的實際渲染）與正式視覺稿待設計
-（Google 設計規格 §10.2／V1-AT-060），`thread-workbench.html` 的 `<style>` 僅用相對單位與一條
-窄螢幕媒體查詢示範方向，未經真實瀏覽器／裝置驗收。
+接到 `submit()`、分層備註差異、`CHECK_ORIGINAL` 停用操作面板、焦點回復存在／消失兩種情境、
+換帳號／撤權／切店失敗、錯誤畫面、引用／收據／錄音入口、轉接目標過濾、work.take-over／
+return-to-ai 串接）。`getElementById()` 只承認目前這次 `innerHTML` 字串裡確實出現過的 id，
+`click()` 也驗證該 `data-act` 真的在目前畫面上才能點擊——先前的替身對任何 id／`data-act` 都
+照單全收，即使從未被 `render()` 畫出來，會把「元件存不存在」「觸發器能不能被點擊」的判斷
+結果直接餵成 `true`，蓋掉上述焦點與可操作性邏輯是否正確。CSS／breakpoint（窄螢幕版面重排、
+縮放下的實際渲染）與正式視覺稿待設計（Google 設計規格 §10.2／V1-AT-060），
+`thread-workbench.html` 的 `<style>` 僅用相對單位與一條窄螢幕媒體查詢示範方向，未經真實
+瀏覽器／裝置驗收。
 
 ## 驗證邊界
 
@@ -241,20 +289,20 @@ conversation state、不自己 fetch 重試或用計時器假裝完成：
 
 | # | 驗收鍵 | 實作位置 | 測試 |
 | --- | --- | --- | --- |
-| 1 | timeline_projection：忠實呈現 header／sessions／events／operations，重整不沿用前端快照 | `application.mjs` `thread` case、`interaction.mjs` `scoped`；**可操作畫面**：`thread-workbench.mjs` `renderThread()` | `thread_timeline.test.mjs` 第 1、7 項；`thread_workbench_dom.test.mjs`「開啟 Thread 後忠實呈現…」 |
-| 1 | timeline_projection／access_controls：分層錄音、引用與送達收據有正式呼叫端，無音訊替代原樣轉發 | `application.mjs` `threadAudio`／`threadCitations`／`threadReceipts` case、`forms.mjs`／`interaction.mjs` 對應 group；**可操作畫面**：`thread-workbench.mjs` `audioLine()` | 同檔「threadAudio／threadCitations／threadReceipts…」、「唯讀能力可讀…」兩項；`thread_workbench_dom.test.mjs`「開啟 Thread 後忠實呈現…」（無音訊替代文字） |
+| 1 | timeline_projection：忠實呈現 header（含 `owner.id`）／sessions／events（含 `actor.actor_id`）／operations，重整不沿用前端快照 | `application.mjs` `thread` case、`interaction.mjs` `scoped`；**可操作畫面**：`thread-workbench.mjs` `renderThread()`／`renderEvent()` | `thread_timeline.test.mjs` 第 1、7 項；`thread_workbench_dom.test.mjs`「開啟 Thread 後忠實呈現…」「owner.id 與事件 actor.actor_id 都忠實顯示…」 |
+| 1 | timeline_projection／access_controls：分層錄音、引用與送達收據有正式呼叫端與可點擊畫面入口，無音訊替代原樣轉發 | `application.mjs` `threadAudio`／`threadCitations`／`threadReceipts` case、`forms.mjs`／`interaction.mjs` 對應 group；**可操作畫面**：`thread-workbench.mjs` `audioLine()`／`renderCitations()`／`renderReceipts()`／`renderAudio()`／`handle()` 的 `view-citations`／`view-receipts`／`view-audio` 分支 | 同檔「threadAudio／threadCitations／threadReceipts…」、「唯讀能力可讀…」兩項；`thread_workbench_dom.test.mjs`「開啟 Thread 後忠實呈現…」（無音訊替代文字）、「引用／送達收據／錄音存取狀態三個唯讀子畫面有真的可點擊入口…」 |
 | 1 | access_controls：分層備註依 capability 由伺服器先行過濾，用戶端對不同結果各自忠實轉發 | `projection()`（既有泛用邏輯，未改） | 同檔「分層備註由伺服器依 capability…」項；`thread_workbench_dom.test.mjs`「分層備註：有 threads:internal 能力時…」 |
-| 2 | human_workflow：claim／reply／transfer／release 各自送往固定路徑與欄位，AI 恢復沿用既有 `work.return-to-ai`；畫面上的按鈕真的接到這些操作 | `forms.mjs` `groups.thread`＋`validate`、`application.mjs` `command()` 的 `thread` 分支；**可操作畫面**：`thread-workbench.mjs` `handle()` 的 claim／release／reply／transfer 分支 | 同檔第 4～6、9 項；`thread_workbench_dom.test.mjs`「claim／reply／transfer／release 按鈕是真的接到…」 |
-| 2 | human_workflow：有活動 Work 時完整 `claim → work.take-over → 回覆 → release → work.return-to-ai`，新 epoch 的 `AI_ACTIVE`、未接通轉接、舊 AI 事件不顯示為已送；reply 的原因事件須真實存在且合法 | 無新增程式碼，沿用既有 `thread`／`work` 兩個 group；夾具修正見本節修訂 2 | 同檔「完整 human_workflow：claim → work.take-over…」「human_workflow 拒絕非法原因…」兩項 |
-| 2 | 錯誤復原：`claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 需連續兩次重整觀察到一致的收據查核結果才解除，不得換鍵重送或靠單次觀察猜成功；`transfer` 無收據則維持卡住 | `interaction.mjs` 的 `threadReconciliation()`／`confirmWeak()`，`#load()` 接線 | 同檔「claim 的 POST 已生效…」「claim 延遲提交…」「claim 他人搶接…」「claim 確定未套用…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 延遲提交…」「reply 真的沒有生效…」「transfer 逾時後查明…」十項；`thread_workbench_dom.test.mjs`「CHECK_ORIGINAL 期間操作面板…」 |
+| 2 | human_workflow：claim／reply／transfer／release 各自送往固定路徑與欄位，AI 恢復沿用既有 `work.return-to-ai`；畫面上的按鈕真的接到這些操作；transfer 下拉選單只列可轉接的語音 session，送出收據先行呈現 | `forms.mjs` `groups.thread`＋`validate`、`application.mjs` `command()` 的 `thread` 分支；**可操作畫面**：`thread-workbench.mjs` `handle()` 的 claim／release／reply／transfer 分支、`transferable()`、`renderTransferReceipt()` | 同檔第 4～6、9 項；`thread_workbench_dom.test.mjs`「claim／reply／transfer／release 按鈕是真的接到…」「轉接下拉選單只列出 raw_status=ACTIVE 的語音 session…」 |
+| 2 | human_workflow：有活動 Work 時完整 `claim → work.take-over → 回覆 → release → work.return-to-ai`，新 epoch 的 `AI_ACTIVE`、未接通轉接、舊 AI 事件不顯示為已送；reply 的原因事件須真實存在且合法；畫面上的 claim／release 按鈕真的依序接到 work.take-over／work.return-to-ai，不停在 AI_RESUME_PENDING | 沿用既有 `thread`／`work` 兩個 group，夾具修正見本節修訂 2；**可操作畫面**：`thread-workbench.mjs` `handle()` 的 claim／release 分支串接 `ui.open({group:'work',...})`＋`submit('take-over'/'return-to-ai')` | 同檔「完整 human_workflow：claim → work.take-over…」「human_workflow 拒絕非法原因…」兩項；`thread_workbench_dom.test.mjs`「有活動 Work 時，claim 按鈕真的會依序完成…」 |
+| 2 | 錯誤復原：`claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 需連續兩次重整觀察到一致的收據查核結果才解除，不得靠單次觀察猜成功；重送一律沿用原 Idempotency-Key（不是換一把新的），命中伺服器既有鍵去重最壞只得到乾淨的 409；`transfer` 無收據則維持卡住 | `interaction.mjs` 的 `threadReconciliation()`／`confirmWeak()`／`#lastAttempt`，`#load()`／`submit()` 接線 | 同檔「claim 的 POST 已生效…」「claim 延遲提交…」「claim 他人搶接…」「claim 確定未套用…」「claim 連續兩次重整解除卡住之後…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 延遲提交…」「reply 真的沒有生效…」「reply 的 CHECK_ORIGINAL 連續兩次查無事件而解除…（Codex 三輪獨審重現案例）」「transfer 逾時後查明…」十二項；`thread_workbench_dom.test.mjs`「CHECK_ORIGINAL 期間操作面板…」 |
 | 3 | access_controls：逐字稿可見與錄音可播放分離、owner_epoch 過期狀態原樣呈現、未授權能力不給操作 | `projection()`（既有泛用邏輯，未改）＋本卡 `thread` 讀取分支 | 同檔第 2、3、8 項 |
-| — | 換帳號、撤權、焦點回返套用於 `thread` 路由，且真的有可點擊的 DOM 可操作 | 無新增程式碼，沿用既有 `switchStore`／`revoke`／`open(route,focus)`／`back()`；**可操作畫面**：`thread-workbench.mjs` `mount()` 的 focus 回復與登入／登出／換店表單 | 同檔「商家切店時…」「claim 送出中被撤權…」「開啟 Thread 帶 focus 三元組…」三項；`thread_workbench_dom.test.mjs`「登入前顯示登入表單…」「鍵盤焦點回返…」「換帳號（切店）…」「讀取失敗時顯示錯誤畫面…」四項 |
+| — | 換帳號、撤權、切店失敗、焦點回返（含觸發元件消失的備援，備援標題 `tabindex="-1"`）套用於 `thread` 路由，且真的有可點擊的 DOM 可操作 | 沿用既有 `switchStore`／`revoke`／`open(route,focus)`／`back()`；**可操作畫面**：`thread-workbench.mjs` `mount()` 的 `focusAfterRender()`／`lastFocusTriple`、`renderHome()` 的 `switchError` 顯示 | 同檔「商家切店時…」「claim 送出中被撤權…」「開啟 Thread 帶 focus 三元組…」三項；`thread_workbench_dom.test.mjs`「登入前顯示登入表單…」「鍵盤焦點回返：返回時觸發元件仍存在…」「鍵盤焦點回返：目的頁渲染後才判斷…元件消失時…」「換帳號（切店）…」「切店失敗時保留原店資料並顯示 switchError…」「讀取失敗時顯示錯誤畫面…」六項 |
 
 驗證紀錄（本機、語法／單元層級）：
 
-- `node --test tests/full_v1_interaction/thread_timeline.test.mjs`：Node 24.22.3，27 passed、0 failed。
-- `node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs`：8 passed、0 failed。
-- `node --test tests/full_v1_interaction/*.test.mjs`：83 passed、0 failed（含既有 48 項 J-01～16／其餘群組回歸，數量不變）。
+- `node --test tests/full_v1_interaction/thread_timeline.test.mjs`：Node 24.22.3，29 passed、0 failed。
+- `node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs`：14 passed、0 failed。
+- `node --test tests/full_v1_interaction/*.test.mjs`：91 passed、0 failed（含既有 48 項 J-01～16／其餘群組回歸，數量不變）。
 - `node tests/prototype-regression.cjs`、`node tests/workbench_frontend_test.cjs`：與本卡無關的既有
   前端回歸，確認改動未波及，結果見本卡 handoff。
 - `python3 scripts/validate_repository.py`：完整結果與退出碼見本卡 handoff。

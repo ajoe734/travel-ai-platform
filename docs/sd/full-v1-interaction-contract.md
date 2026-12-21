@@ -472,6 +472,19 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
   （[互動元件與證據對照](../ux/unified-conversation/interaction-evidence.md) UCV-10 列）一致。
   事件正文（`content_ref`）仍無可讀端點，列為缺口交 Supervisor 協調，見
   [時間線消費契約](../../specs/full_v1/application/timeline.md)「已知缺口：事件正文」一節。
+- **v2.3 修訂**（Codex 三輪獨審 `cc75cd1` 退修）：`thread-workbench.mjs` 補上 `claim`／
+  `release` 真的依序接到既有 `groups.work` 的 `take-over`／`return-to-ai`（有活動 Work 時不再
+  停在 `AI_RESUME_PENDING`）、修正事件 `actor` 讀法（`actor_id`，不是 `id`——與
+  `header.ownership.owner.id` 鍵名不同）並補上 `owner.id` 顯示、新增「查看引用／送達收據／
+  錄音存取狀態」三個可點擊入口（接線既有 `threadCitations`／`threadReceipts`／`threadAudio`
+  讀取分支）、轉接下拉選單改為只列 `raw_status==='ACTIVE'` 的語音 session、轉接收據在被
+  `refresh()` 覆蓋前先行呈現、新增切店失敗的 `switchError` 顯示、`thread-heading`／
+  `home-heading` 補上 `tabindex="-1"` 讓備援聚焦目標在真實瀏覽器下真的能取得焦點、修正
+  `back()` 的觸發元件存在性檢查改在目的頁渲染後才判斷（見「錯誤復原」與下列「access_controls」
+  節）。`thread_workbench_dom.test.mjs` 的最小 DOM 替身先前對任何 id／`data-act` 都照單全收，
+  即使那個元件當下根本沒被 `render()` 畫出來，這會把「元件是否存在」的判斷結果直接餵成
+  `true`，蓋掉上述焦點與可操作性邏輯是否正確；改成只承認「目前這次 `innerHTML` 字串裡確實
+  出現過」，並讓 `click()` 驗證該 `data-act` 真的在目前畫面上才能點擊。
 
 ### human_workflow 與 AI 恢復邊界
 
@@ -517,6 +530,17 @@ Idempotency-Key 是否等於下次重讀時 `events[].event_id`（伺服器把�
 `services/application/http.py` 或新增伺服器端讀取動作，非本卡 `write_scopes`，交 Supervisor 協調
 後續任務。
 
+**v2.3 修訂**：無論重整幾次，任何有限次數的輪詢都無法排除「原逾時請求比這些輪詢全部加起來還
+慢」的可能——這是 `confirmWeak()` 本身承認、無法靠加大確認次數徹底消除的殘留機率。真正讓
+「之後允許重送」安全的不是輪詢次數本身，是 `interaction.mjs` 新增的 `#lastAttempt`：重送同一個
+thread 動作、同一份內容（`action`＋`body` 完全相同）時沿用上一次用過的 Idempotency-Key，而不是
+每次重送都 `crypto.randomUUID()` 換一把新的。伺服器既有的鍵去重（`claim`／`release` 命中
+`services/conversations/ownership.py:apply_thread_event` 的 `payload->>'event_id'=key` 比對會
+拋 `ValueError('replayed event')`→409；`reply` 命中 `services/application/threads.py:reply()` 的
+`any(e["event_id"]==key for e in history)` 會拋 `ValueError('duplicate reply')`→409）因此只會讓
+重送拿到一個乾淨的 409 衝突通知，不會造成兩筆真正的租約事件或回覆事件——即使原逾時請求其實
+比兩次確認輪詢加起來還慢。動作或內容一變就是新的意圖，照常換發新鍵。
+
 ### access_controls
 
 逐字稿可見（`content_available`）與錄音可播放（`audio.playable`／`access_status`）是投影中两個
@@ -547,16 +571,16 @@ Idempotency-Key 是否等於下次重讀時 `events[].event_id`（伺服器把�
 | `threadAudio`／`threadCitations`／`threadReceipts` 忠實轉發、禁止 query、唯讀能力可讀、旅客拒絕 | 同檔「threadAudio…」「唯讀能力可讀…」兩項 | 通過 | 正式瀏覽器渲染、真實錄音內容 |
 | 分層備註依 capability 由伺服器先行過濾，用戶端對不同結果各自忠實轉發 | 同檔「分層備註由伺服器依 capability…」項 | 通過 | 實際權限系統核發 capability |
 | 完整 `claim → work.take-over → 回覆 → 轉接未接 → release → work.return-to-ai`，新 epoch `AI_ACTIVE`、舊 AI 事件與未接通 session 不顯示為已完成；非法回覆原因遭拒 | 同檔「完整 human_workflow…」「human_workflow 拒絕非法原因…」兩項 | 通過 | PG、真實語音 Gateway、供應商收據 |
-| `claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 須連續兩次重整觀察到一致結果才解除（含延遲提交、他人搶接案例），`transfer` 逾時後查明仍維持卡住 | 同檔「claim 的 POST 已生效…」「claim 延遲提交…」「claim 他人搶接…」「claim 確定未套用…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 延遲提交…」「reply 真的沒有生效…」「transfer 逾時後查明…」十項 | 通過 | `/v1/context` 的 `actor_id` 缺口、真實網路中斷時序 |
+| `claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 須連續兩次重整觀察到一致結果才解除（含延遲提交、他人搶接案例），`transfer` 逾時後查明仍維持卡住；重送一律沿用原 Idempotency-Key，命中伺服器既有鍵去重只會得到乾淨的 409 | 同檔「claim 的 POST 已生效…」「claim 延遲提交…」「claim 他人搶接…」「claim 確定未套用…」「claim 連續兩次重整解除卡住之後…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 延遲提交…」「reply 真的沒有生效…」「reply 的 CHECK_ORIGINAL 連續兩次查無事件而解除…（Codex 三輪獨審重現案例）」「transfer 逾時後查明…」十二項 | 通過 | `/v1/context` 的 `actor_id` 缺口、`transfer` 逐次嘗試收據缺口、真實網路中斷時序 |
 | claim 送出中撤權進 DENIED；切店不沿用舊店 Thread；focus 三元組回返到觸發點或備援 | 同檔「claim 送出中被撤權…」「商家切店時…」「開啟 Thread 帶 focus 三元組…」三項 | 通過 | 真實瀏覽器焦點可見性、手機單手操作、縮放 |
-| 可操作畫面：忠實呈現、按鈕真的接到 `submit()`、分層備註差異、`CHECK_ORIGINAL` 停用操作面板、焦點回復、換帳號／撤權、錯誤畫面 | `tests/full_v1_interaction/thread_workbench_dom.test.mjs` 全 8 項 | 通過 | 真實瀏覽器渲染、CSS／breakpoint、縮放、鍵盤可見焦點樣式 |
+| 可操作畫面：忠實呈現（含 `owner.id`／事件 `actor.actor_id`）、按鈕真的接到 `submit()`、分層備註差異、`CHECK_ORIGINAL` 停用操作面板、焦點回復（存在／消失兩種情境、備援標題有 `tabindex="-1"`）、換帳號／撤權／切店失敗 `switchError`、引用／送達收據／錄音存取狀態可點擊入口、轉接目標過濾與收據呈現、有活動 Work 時 claim／release 真的依序接到 `work.take-over`／`work.return-to-ai`、錯誤畫面 | `tests/full_v1_interaction/thread_workbench_dom.test.mjs` 全 14 項 | 通過 | 真實瀏覽器渲染、CSS／breakpoint、縮放、鍵盤可見焦點樣式 |
 
-`node --test tests/full_v1_interaction/thread_timeline.test.mjs` 得 27 項通過，退出碼 0（Node
-24.22.3）。`node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs` 得 8 項通過。
-`node --test tests/full_v1_interaction/*.test.mjs` 合計 83 項通過，退出碼 0，含既有
+`node --test tests/full_v1_interaction/thread_timeline.test.mjs` 得 29 項通過，退出碼 0（Node
+24.22.3）。`node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs` 得 14 項通過。
+`node --test tests/full_v1_interaction/*.test.mjs` 合計 91 項通過，退出碼 0，含既有
 J-01～16 與其餘群組 48 項回歸，數量不變。`node tests/prototype-regression.cjs`（18 項）、
 `node tests/workbench_frontend_test.cjs`（11 項）確認與本卡無關的既有前端回歸未受影響。
 `python3 scripts/validate_repository.py` 結果與完整候選 SHA、退出碼見本卡 handoff。僅驗證合成
-資料與無頭 controller 的轉發行為；未執行母卡既有 Python 觀測套件（本卡未改動其任何檔案）、
-瀏覽器、裝置、PostgreSQL、真實語音 Gateway、供應商或上線驗收。
+資料與無頭 controller／最小 DOM 替身的轉發與接線行為；未執行母卡既有 Python 觀測套件（本卡
+未改動其任何檔案）、瀏覽器、裝置、PostgreSQL、真實語音 Gateway、供應商或上線驗收。
 VOICE-E2E-TRAVEL-01 另行追蹤正式整合與各環境缺件。

@@ -22,7 +22,12 @@ function decisionInfo(value) {
 //   形狀，無法比對是否真的是本人——/v1/context 不含 actor_id，見已知缺口；reply 的「查無事件」
 //   也只能證明「目前還沒看到」，不能證明「以後也不會出現」，因為逾時的原請求可能稍後才真正落地）。
 //   這類結果只在同一個方向連續被兩次重整各自獨立重新讀取後才生效，避免「剛好重整時原請求還在
-//   路上」被誤判為確定結果而換鍵重送或誤判失敗；任何一次重整改變了方向都會重置確認次數，維持卡住。
+//   路上」被誤判為確定結果；任何一次重整改變了方向都會重置確認次數，維持卡住。但無論重整幾次，
+//   任何有限次數的輪詢都無法排除「原請求比這些輪詢全部加起來還慢」的可能——這是這個機制本身
+//   承認的殘留機率，不能靠加大次數徹底消除。真正讓「之後允許重送」安全的不是這個輪詢機制本身，
+//   是 Interaction#lastAttempt：重送同一份內容時沿用同一把 Idempotency-Key，即使原逾時請求其實
+//   稍後才真正落地，伺服器既有的鍵去重（claim／release 的 'replayed event'、reply 的
+//   'duplicate reply'，均為 409）也只會讓重送拿到一個乾淨的衝突通知，不會造成兩筆真正的事件。
 // - undefined：維持既有 verify/reconcile 攔阻——transfer 永遠回傳 undefined。
 //   sessions[].connection_status 只反映「目前是否接通」，不區分這是轉接前就存在的既有接通，
 //   還是本次轉接造成的結果（services/conversations/timeline_projection.py 的 connection_evidences
@@ -83,6 +88,19 @@ export class Interaction {
   #history = [];
   #drafts = new Map();
   #pending = new Map();
+  // thread 的 claim／release／reply／transfer 送出逾時後，若畫面判定（無論對或錯）原請求
+  // 「看起來還沒套用」而允許重送，重送仍可能剛好追上原逾時請求稍後才真正落地——這是
+  // threadReconciliation／confirmWeak 本身承認無法排除的殘留機率（見該函式註解），不能靠
+  // 加大確認次數徹底消除（任何有限次數的重整都無法排除「原請求比這些重整全部加起來還慢」）。
+  // 真正能讓「重送」本身安全的辦法，是重送時沿用同一個 Idempotency-Key，而不是每次都換一把新
+  // 的：伺服器對 claim／release（services/conversations/ownership.py:apply_thread_event 的
+  // `payload->>'event_id'=key` 比對，命中即拋 ValueError('replayed event')→409）與 reply
+  // （services/application/threads.py:reply() 的 `any(e["event_id"]==key for e in history)`，
+  // 命中即拋 ValueError('duplicate reply')→409）都已經用這把鍵做去重；只要重送沿用同一把鍵，
+  // 「原請求其實稍後才真正落地」最壞只會讓重送拿到一個乾淨的 409（提示重新查核），不會造成
+  // 兩筆真正的租約事件或回覆事件。只有送出內容（action／body）與上一次完全相同才重用；
+  // 使用者換了動作或欄位內容視為新的意圖，重新產生一把鍵。
+  #lastAttempt = new Map();
   #approval;
   #serial = 0;
   #state = { phase: 'SIGNED_OUT', actions: [] };
@@ -95,6 +113,7 @@ export class Interaction {
     ++this.#serial;
     this.#history = [];
     this.#session = this.#approval = undefined;
+    this.#lastAttempt.clear();
     this.#state = { phase, actions: [] };
   }
 
@@ -275,7 +294,14 @@ export class Interaction {
     const previous = this.#pending.get(resource);
     check(!previous || (previous.unknown && ['verify', 'reconcile'].includes(action)), 'CHECK_ORIGINAL');
     const draft = this.#draftKey(action);
-    const command = { action, body, version, key: crypto.randomUUID() };
+    // 重送同一個 thread 動作、同一份內容時沿用上一次用過的 Idempotency-Key（見 #lastAttempt
+    // 宣告處的說明），讓伺服器既有的鍵去重擋下任何可能的重複效果；動作或內容一變就是新的
+    // 意圖，換發新鍵。
+    const remembered = route.group === 'thread' ? this.#lastAttempt.get(resource) : undefined;
+    const reuseKey = remembered && remembered.action === action && JSON.stringify(remembered.body) === JSON.stringify(body);
+    const key = reuseKey ? remembered.key : crypto.randomUUID();
+    const command = { action, body, version, key };
+    if (route.group === 'thread') this.#lastAttempt.set(resource, { action, body, key });
     const pending = { action, key: command.key, body };
     this.#pending.set(resource, pending);
     const current = ++this.#serial;
