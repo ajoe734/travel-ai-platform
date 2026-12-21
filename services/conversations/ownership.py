@@ -1,0 +1,118 @@
+"""Thread 回覆租約的純判定。呼叫端須在同一交易重讀、比對 epoch 並去重。
+
+事件由可信服務核實來源、角色及證據歸屬後封裝，不能由模型或渠道原文直接建構。
+不更新 Case／Work，不授權交易。已受理操作走 check_tool_result 與原鍵查核，
+即使換手也不重新提交。
+"""
+from copy import deepcopy
+from dataclasses import dataclass
+
+from specs.full_v1.shared.thread_scope import _validate, check_lease
+from specs.full_v1.shared.validation import validate
+
+
+@dataclass(frozen=True, kw_only=True)
+class LeaseEvent:
+    """證據須對應本事件的 tenant、Thread、attempt、actor 和 expected_epoch。
+
+    CLAIM 由 inbox／PBX 提供已核實的認領及接通紀錄。RETURN 的 actor 是
+    交還者，RESUME 的 actor 是重讀後可接續的 AI。event_id 由來源去重。
+    """
+    event_id: str
+    thread: dict
+    expected_epoch: int
+    kind: str
+    attempt: dict | None = None
+    actor: dict | None = None
+    source: str | None = None
+    accepted_evidence: dict | None = None
+    connected_evidence: dict | None = None
+    updates_read: dict | None = None
+    work_read: dict | None = None
+    authorization_read: dict | None = None
+
+
+def _check_current(current, *, tenant_id, now, thread, expected_epoch):
+    check_lease(current, tenant_id=tenant_id, now=now)
+    if (thread != current["thread"] or type(expected_epoch) is not int
+            or expected_epoch != current["owner_epoch"]):
+        raise ValueError("stale thread or epoch")
+
+
+def transition_lease(current, event: LeaseEvent, *, tenant_id: str, now: str,
+                     applied_event_ids: frozenset[str]) -> dict:
+    """回傳待條件寫入的新 OwnerLease。忙線、未接與斷線維持原快照，不續期。"""
+    _check_current(current, tenant_id=tenant_id, now=now, thread=event.thread,
+                   expected_epoch=event.expected_epoch)
+    if (not isinstance(event.event_id, str) or not event.event_id.strip()
+            or not isinstance(applied_event_ids, frozenset) or event.event_id in applied_event_ids):
+        raise ValueError("invalid or replayed event")
+    state, kind = current["state"], event.kind
+    if state == "CLOSED":
+        raise ValueError("closed")
+    waiting = state in ("HUMAN_REQUESTED", "HUMAN_QUEUED")
+    if kind != "REQUEST" and event.attempt != current["handoff_attempt"]:
+        raise ValueError("handoff attempt")
+    for ref in (event.actor, event.attempt, event.accepted_evidence, event.connected_evidence,
+                event.updates_read, event.work_read, event.authorization_read):
+        if ref is not None:
+            _validate("TenantScopedRef", ref, tenant_id)
+
+    result = dict(current, owner_epoch=event.expected_epoch + 1)
+    if kind == "REQUEST" and state == "AI_ACTIVE" and event.attempt:
+        result.update(state="HUMAN_REQUESTED", handoff_attempt=event.attempt,
+                      accepted_evidence=None, connected_evidence=None)
+    elif kind == "QUEUE" and state == "HUMAN_REQUESTED":
+        result.update(state="HUMAN_QUEUED")
+    elif kind == "CLAIM" and waiting:
+        if (event.source not in ("INBOX", "PBX") or not event.actor
+                or event.actor == current["owner"]
+                or current["accepted_evidence"] not in (None, event.accepted_evidence)
+                or not event.accepted_evidence or not event.connected_evidence):
+            raise ValueError("claim evidence")
+        result.update(state="HUMAN_ACTIVE", owner=event.actor,
+                      accepted_evidence=event.accepted_evidence,
+                      connected_evidence=event.connected_evidence)
+    elif (kind in ("BUSY", "NO_ANSWER") and waiting
+          or kind == "DISCONNECT" and (waiting or state == "HUMAN_ACTIVE")):
+        return current
+    elif kind == "RETURN" and state == "HUMAN_ACTIVE" and event.actor == current["owner"]:
+        result.update(state="AI_RESUME_PENDING")
+    elif kind == "RESUME" and state == "AI_RESUME_PENDING":
+        if (not event.actor or not current["handoff_attempt"] or not current["accepted_evidence"]
+                or not current["connected_evidence"] or event.actor == current["owner"]
+                or not (event.updates_read and event.work_read and event.authorization_read)):
+            raise ValueError("resume evidence")
+        result.update(state="AI_ACTIVE", owner=event.actor, handoff_attempt=None,
+                      accepted_evidence=None, connected_evidence=None)
+    elif kind == "SUSPEND" and state != "SUSPENDED":
+        result.update(state="SUSPENDED")
+    elif kind == "CLOSE":
+        result.update(state="CLOSED")
+    else:
+        raise ValueError("illegal lease transition")
+    check_lease(result, previous=current, tenant_id=tenant_id, now=now)
+    return deepcopy(result)
+
+
+def check_ai_reply(current, *, tenant_id, now, thread, owner, expected_epoch):
+    """實際送出前核對伺服器保存的擬稿範圍。此檢查只涵蓋 Thread 回覆權。"""
+    _check_current(current, tenant_id=tenant_id, now=now, thread=thread,
+                   expected_epoch=expected_epoch)
+    if current["state"] != "AI_ACTIVE" or current["owner"] != owner:
+        raise ValueError("AI reply owner")
+
+
+def check_ai_submission(current, *, ownership, binding, tenant_id, environment, now):
+    """提交前額外核對執行權。binding 取自已通過 check_proposal 的提案。
+
+    不取代執行層的授權與批准檢查，不接受模型自行宣告的版本。
+    """
+    _validate("Binding", binding, tenant_id)
+    check_ai_reply(current, tenant_id=tenant_id, now=now, thread=binding["thread"],
+                   owner=binding["owner"], expected_epoch=binding["owner_epoch"])
+    validate(ownership, tenant_id=tenant_id, environment=environment)
+    if (binding["environment"] != environment or ownership.get("scope") != "EXECUTION"
+            or ownership["owner"] != {"actor_kind": "AI_AGENT", "actor_id": binding["owner"]["id"]}
+            or any(ownership[key] != binding[key] for key in ("case", "work", "owner_revision"))):
+        raise ValueError("execution ownership")

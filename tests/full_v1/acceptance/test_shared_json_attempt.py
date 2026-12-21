@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from test_full_v1_evidence import audit, run, sample, write  # noqa: F401
+from test_full_v1_evidence import audit, evidence, run, sample, write  # noqa: F401
 
 
 def test_conflicting_attempts(tmp_path, sample):
@@ -16,7 +16,7 @@ def test_conflicting_attempts(tmp_path, sample):
         cli = run(tmp_path, order)
         assert json.loads(cli.stdout) == report
         assert cli.returncode == 1, cli.stderr
-    assert report["counts"]["passed"] == 58 and not report["raw_receipts"]
+    assert report["counts"]["passed"] == len(evidence.read_matrix()) - 2 and not report["raw_receipts"]
     assert [(g["id"], g["status"], g["issues"]) for g in report["gaps"]] == [
         ("V1-AT-001", "not_run", ["conflicting_run_attempt"]),
         ("V1-AT-002", "not_run", ["conflicting_run_attempt"])]
@@ -35,7 +35,7 @@ def test_invalid_attempt_is_local(tmp_path, sample, invalid):
     rows[0]["run_attempt"], rows[1]["run_attempt"] = invalid, 2
     report = audit(tmp_path, rows)
     assert audit(tmp_path, rows[::-1]) == report
-    assert report["counts"]["passed"] == 59
+    assert report["counts"]["passed"] == len(evidence.read_matrix()) - 1
     assert [(g["id"], g["issues"]) for g in report["gaps"]] == [
         ("V1-AT-001", ["run_attempt_mismatch"])]
 
@@ -51,11 +51,10 @@ def test_resolved_path_and_independent_receipts(tmp_path, sample):
     rows[2].update(receipt="other.json", run_attempt=3)
     rows[3]["run_attempt"] = "1"
     rows[4]["run_attempt"] = False
-    rows[58]["run_attempt"] = 4
-    assert rows[58]["id"] == "V1-AT-059"
+    next(row for row in rows if row["id"] == "V1-AT-059")["run_attempt"] = 4
     report = audit(tmp_path, rows)
     assert audit(tmp_path, rows[::-1]) == report
-    assert report["counts"]["passed"] == 56
+    assert report["counts"]["passed"] == len(evidence.read_matrix()) - 4
     assert {g["id"]: g["issues"] for g in report["gaps"]} == {
         "V1-AT-001": ["conflicting_run_attempt"],
         "V1-AT-002": ["conflicting_run_attempt"],

@@ -143,3 +143,30 @@ criteria above as **not yet demonstrated**, not as passing.
 | 跨店、撤權、錯誤外鍵，003、043、051 | store_transaction、fv1_store_guard、check_work_obligation。 [6333cde](https://github.com/ajoe734/travel-ai-platform/actions/runs/50053687222) 的跨店工作回 23514，改為 23503，已完成工作仍用 23514 | pytest tests/db -v 退出 0，84 項通過，含 test_store_switch_and_revocation、test_account_capability | 驗證 DB 角色與合成 SDK，未驗瀏覽器與外部帳號 |
 | 帶資料升級、回滾、重建 | repository-validation.yml 原固定 13，新增 [upgrade.py](../tests/db/full_v1_schema/upgrade.py) | PYTHONPATH=. python3 tests/db/full_v1_schema/upgrade.py 退出 0，13 → 14 → 13 逐列相等，再降至 0 | 僅測試庫 |
 | 舊案、承諾、授權、帳務與多店合成資料，012、020、045、049、052、055、057 | baseline 比對七表，itinerary 建立 TWD／JPY 兩店、OTA／DIRECT、四供應商，沿用既有 Case、Work、Order | 同一 pytest 退出 0，含 test_identity_split_and_takeover、test_partial_supply_and_delivery、test_recovery_and_withdrawal | 新連線讀回待辦，未驗災備還原、真實供應商、通知發送或正式上線 |
+
+## FV1-DATA-THREAD · 0015 統一對話持久層
+
+基線為 FV1-DATA、ENG-02、FV1-SCOPE 與 1.1 契約。沿用 PostgreSQL 16、psycopg 及現有清冊，無新增執行依賴。設計依據為 #27 固定提交 `20d55580c830a55f6616b92825ba7850fe0ca8d8` 的 ADR 0007–0009、UCV-02/03/04/06/09，延續 AOH-01、AOH-08。涵蓋 F03、F04、F10、F11、V1-AT-045/051/055、UCV-AT-001/011/012 的資料層部分。
+
+### 讀寫邊界
+
+- 可信登入先開 `full_v1.store_transaction`。每筆操作由 0014 的 login、actor、據點與會員有效期限制。TEST 對應合成 MOCK。渠道服務完成驗簽與解析後傳入已登記的 source_account 和會話，呼叫 [register_session](repository/conversation_repository.py)。VOICE 沿用原 session、case、provider ref 及 turn。既有 case_conversation 寫入端仍可先建關聯。
+- `append_event` 以同一短交易鎖定主線，比對 expected_revision，使用 shared.validate 驗證完整順序與因果，記錄 0005 收件、事件與只含 ID 的 outbox。版次是最後 sequence，空主線為 0。不同內容回 CONFLICT 時提交隔離結果。讀取同一操作的 UNKNOWN 收據不會再次派送。完整歷史驗證成本隨單條主線長度增加，正式放量前須量測長對話。
+- [thread_scope](repository/full_v1/thread_scope.py) 只接收驗證服務、控制權服務與來源管理服務的可信紀錄。grant 限本案、其訂單或 Work。撤回時追加 identity_link 新版，或將 source_version 新版設為 HISTORICAL_ONLY，禁止退回舊版。回覆 epoch 與 Case/Work 執行權分開。dataset 的 approval 為來源審核參照，不授予交易權。
+- `replay` 從事件依序重建旅客可見參照，分別驗證讀取端與來源 grant。原文、錄音及附件由外部受控儲存依期限刪除，取用時仍需重驗授權及有效期。METADATA_ONLY 不恢復內容。稽核表和 security_invoker 檢視限據點內部服務，不能直接供模型或旅客查詢。
+
+### 升級、保留及復原
+
+1. 暫停寫入，備份 0014 資料與遷移清冊，在隔離副本驗證可還原。記錄各據點 case_record、case_conversation、order_record、voice_session、work、execution_authorization 筆數及逐列校驗。執行 `python3 db/migrate.py upgrade --to 0015`，再以 `python3 db/migrate.py status` 確認。
+2. 每個既有 conversation_id 回填同 ID 主線，沒有房間的案件各自建立獨立主線。比對原表校驗、案件關聯集合、舊訂單及通話的 case_id，確認無遺漏或額外 grant。缺渠道帳號或驗證證據時保持未綁定，禁止以聯絡資料自動合併。
+3. 僅空測試庫可 `python3 db/migrate.py downgrade --to 0014`。有主線或映射時交易拒絕降版。發現差異時停止新入口與派送，保留事件、grant、來源版本、收據及 inbox/outbox。先於副本重現，以後續編號 migration 前向修正，重播比對後恢復。若需災備還原，先封存新增事件與外部操作鍵，逐筆查核已受理及未知結果，再接回已驗證的備份，禁止直接重送。
+
+### 同候選驗收索引
+
+| 驗收鍵 | 基線缺口與正式驗證 | 結果位置 |
+| --- | --- | --- |
+| tenant_storage | 0014 無主線，0015 加入複合鍵、RLS、同店與跨店讀寫、撤權、來源與租約檢查 | [app_role 測試](../tests/db/full_v1_schema/test_thread.py) |
+| projection_replay | 原本僅有離線契約。驗證 LINE、WEB、VOICE 多案、雙連線競寫、衝突隔離、重連與撤回 | 同上，hosted PG16 的 db-repository-tests |
+| migration_run | 保留 [13→14→13](../tests/db/full_v1_schema/upgrade.py)，另驗 [14→15 舊單與降版拒絕](../tests/db/full_v1_schema/test_populated_upgrade.py) 和空庫 15→0→15 | [Repository validation](../.github/workflows/repository-validation.yml) 的兩個 PG16 jobs |
+
+實際 SHA、命令、退出碼與結果見本卡 PR。合成資料不驗證真實供應商、PBX、RAGFlow 或正式部署，外部驗收交 VOICE-E2E-TRAVEL-01。

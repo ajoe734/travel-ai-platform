@@ -16,10 +16,18 @@ run_attempt 須為正整數或無前導零的正整數字串。雙方明列時�
 059 另需供應商測試或正式環境收據的 非空 account_scope。
 operations 陣列必須恰含 read、write、verify、transfer 各一次，順序不限。
 缺項逐一列為 missing_operation_<名稱>，重複、未知或格式錯誤亦保留 external_pending。
+047 需 device_test 或 production 的實機資料來源。清單與收據的 data_source
+必須（去除首尾空白、壓縮空白及不分大小寫後）完全等於 physical device、physical
+mobile device、physical phone device、physical device interaction、實機或實機操作；
+兩者必須一致。以及收據的
+external_evidence: ["mobile_device"]；060 同樣需實機環境與
+external_evidence: ["physical_keyboard", "zoom", "no_audio"]。同一收據可
+同時保存兩列的外證；缺項或模擬成功均保留 external_pending。
 歸屬索引、清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕該份輸入。
 三者均拒絕未加引號的 NaN、Infinity、-Infinity，包含巢狀欄位。
 
-報告 rows 依矩陣列出每項 status、issues，核對一致的執行另附 evidence（不含日誌）。
+報告 rows 依 V1 矩陣及 unified_conversation.acceptance 列出每項 status、issues，
+並保留 spec_source；核對一致的執行另附 evidence（不含日誌）。
 evidence.raw_sha256 核對收據原始位元組，同行 manifest_row_sha256 核對清單申報。
 後者取上述 10 欄及 run_id、run_attempt、job 中實際存在的原值，依鍵排序，
 以 json.dumps 的 ensure_ascii=True、separators=(",", ":") 編碼成 UTF-8 再算 SHA-256。
@@ -39,6 +47,19 @@ ROOT = Path(__file__).resolve().parents[1]
 MATRIX = ROOT / "docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md"
 INDEX = ROOT / "docs/verification/full-v1-traceability.json"
 EXTERNAL_OPERATIONS = ("read", "write", "verify", "transfer")
+DEVICE_EVIDENCE = {
+    "V1-AT-047": ("mobile_device",),
+    "V1-AT-060": ("physical_keyboard", "zoom", "no_audio"),
+}
+DEVICE_ENVIRONMENTS = ("device_test", "production")
+PHYSICAL_DEVICE_SOURCES = frozenset({
+    "physical device",
+    "physical mobile device",
+    "physical phone device",
+    "physical device interaction",
+    "實機",
+    "實機操作",
+})
 STATUSES = ("passed", "failed", "skipped", "not_run", "external_pending")
 PYTEST_RESULT = re.compile(r"(?<!\S)(?P<result>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?=$|\s)")
 PYTEST_PROGRESS = re.compile(r"\s+\[\s*\d+%\]\s*$")
@@ -65,7 +86,12 @@ def present(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def read_matrix(path=MATRIX, index=INDEX):
+def is_physical_device_source(value):
+    """只接受完整、正向且可稽核的實機來源聲明。"""
+    return present(value) and " ".join(value.split()).casefold() in PHYSICAL_DEVICE_SOURCES
+
+
+def read_matrix(path=MATRIX, index=INDEX, *, require_index=False):
     matrix = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         cells = [cell.strip() for cell in line.split("|")]
@@ -75,11 +101,18 @@ def read_matrix(path=MATRIX, index=INDEX):
         if len(cells) != 9 or key in matrix or not cells[3] or not cells[4]:
             raise ValueError(f"矩陣重複或欄位不完整 {key}")
         matrix[key] = {"features": cells[2].split("、"), "expected": cells[4]}
-    if set(matrix) != {f"V1-AT-{n:03}" for n in range(1, 61)}:
+    v1_ids = {f"V1-AT-{n:03}" for n in range(1, 61)}
+    if set(matrix) != v1_ids:
         raise ValueError("矩陣編號缺漏或未知")
-    # 歸屬索引為選填，僅補充任務歸屬，不能用它推定通過。
+    for spec in matrix.values():
+        spec["spec_source"] = str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
+    # 裸矩陣讀取可不帶歸屬索引，供既有歸屬相容性檢查使用；正式入口
+    # 則必須同時讀取 V1 與 UCV 的完整索引，不能把前 60 項當成完整驗收。
+    if require_index and not index.exists():
+        raise ValueError("正式驗收缺少跨渠道驗收索引")
     if index.exists():
-        owners = parse_evidence_json(index.read_bytes())["acceptance"]
+        document = parse_evidence_json(index.read_bytes())
+        owners = document["acceptance"]
         if not isinstance(owners, dict) or owners.keys() != matrix.keys():
             raise ValueError("歸屬索引編號不符")
         for key, spec in matrix.items():
@@ -90,6 +123,29 @@ def read_matrix(path=MATRIX, index=INDEX):
             if not isinstance(tasks, list) or not tasks or not all(map(present, tasks)):
                 raise ValueError(f"歸屬索引缺少任務 {key}")
             spec["tasks"] = tasks
+        try:
+            conversation = document["unified_conversation"]["acceptance"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("缺少跨渠道驗收索引") from exc
+        ucv_ids = {f"UCV-AT-{n:03}" for n in range(1, 13)}
+        if not isinstance(conversation, dict) or set(conversation) != ucv_ids:
+            raise ValueError("跨渠道驗收編號缺漏或未知")
+        source = f"{str(index.relative_to(ROOT)) if index.is_relative_to(ROOT) else index}:unified_conversation.acceptance"
+        for key in sorted(conversation):
+            spec = conversation[key]
+            if (not isinstance(spec, dict)
+                    or not isinstance(spec.get("features"), list)
+                    or not spec["features"] or not all(map(present, spec["features"]))
+                    or not present(spec.get("scenario"))
+                    or not present(spec.get("expected"))
+                    or not isinstance(spec.get("definitions"), list)
+                    or not spec["definitions"] or not all(map(present, spec["definitions"]))):
+                raise ValueError(f"跨渠道驗收欄位不完整 {key}")
+            matrix[key] = {"features": spec["features"], "scenario": spec["scenario"],
+                           "expected": spec["expected"], "definitions": spec["definitions"],
+                           "spec_source": source}
+    if require_index and set(matrix) != v1_ids | ucv_ids:
+        raise ValueError("正式驗收編號缺漏或未知")
     return matrix
 
 
@@ -382,6 +438,31 @@ def check_row(row, spec, sha, prepared, cache, bindings, json_claims, directory)
         if issues:
             return "external_pending", issues, None
 
+    if actual == "passed" and row["id"] in DEVICE_EVIDENCE:
+        if (row["environment"] not in DEVICE_ENVIRONMENTS
+                or receipt.get("environment") != row["environment"]):
+            issues.append("missing_external_device_environment")
+        # 自由文字「不是 mock」或包含「實機」的敘述不足以證明實機；清單與
+        # 收據都必須使用 PHYSICAL_DEVICE_SOURCES 的完整、正向來源聲明。
+        if not (is_physical_device_source(row["data_source"])
+                and is_physical_device_source(receipt.get("data_source"))):
+            issues.append("missing_external_device_source")
+        evidence = receipt.get("external_evidence")
+        valid_list = isinstance(evidence, list)
+        if not valid_list:
+            evidence = []
+        required = DEVICE_EVIDENCE[row["id"]]
+        allowed = {item for values in DEVICE_EVIDENCE.values() for item in values}
+        counts = Counter(item for item in evidence if item in required)
+        issues.extend(f"missing_external_evidence_{item}" for item in required if not counts[item])
+        issues.extend(f"duplicate_external_evidence_{item}" for item in required if counts[item] > 1)
+        if not valid_list:
+            issues.append("invalid_external_evidence")
+        elif any(item not in allowed for item in evidence):
+            issues.append("invalid_external_evidence")
+        if issues:
+            return "external_pending", issues, None
+
     source = {"receipt": str(path.relative_to(directory)), "candidate_sha": receipt["candidate_sha"],
               "raw_sha256": receipt["raw_sha256"]}
     for field in BINDING_FIELDS:
@@ -459,7 +540,7 @@ def main():
     args = parser.parse_args()
     try:
         rows = parse_evidence_json(args.manifest.read_bytes())
-        report = audit(rows, args.sha, args.manifest.parent, read_matrix())
+        report = audit(rows, args.sha, args.manifest.parent, read_matrix(require_index=True))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     print(json.dumps(report, ensure_ascii=False, indent=2))

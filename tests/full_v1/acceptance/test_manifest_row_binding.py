@@ -30,7 +30,7 @@ def test_recompute_from_manifest(tmp_path, sample):
     report = json.loads(process.stdout)
     assert report == audit(tmp_path, rows)
     assert "marker" not in json.dumps(report, ensure_ascii=False) + process.stderr
-    assert len(report["rows"]) == 60
+    assert len(report["rows"]) == len(evidence.read_matrix())
     for row, result in zip(rows, report["rows"], strict=True):
         claim = {k: v for k, v in row.items() if k not in ("manifest_row_sha256", "note")}
         payload = json.dumps(claim, sort_keys=True, separators=(",", ":")).encode()
@@ -66,7 +66,7 @@ def test_only_verified_rows(tmp_path, sample):
     rows[4]["id"] = rows[5]["id"]
     rows[6]["status"] = "not_run"
     rows[7]["status"] = "failed"  # 日誌仍為 PASSED
-    rows[58].update(environment="mock", receipt="run.json")
+    next(row for row in rows if row["id"] == "V1-AT-059").update(environment="mock", receipt="run.json")
     receipt = sample[1]
     for row, status in zip(rows[8:10], ("failed", "skipped")):
         row["status"] = status
@@ -79,7 +79,7 @@ def test_only_verified_rows(tmp_path, sample):
     report = json.loads(process.stdout)
     assert report == audit(tmp_path, rows)
     assert not report["raw_receipts"] and "private-marker" not in process.stdout
-    assert report["rows"][58]["status"] == "external_pending"
+    assert next(row for row in report["rows"] if row["id"] == "V1-AT-059")["status"] == "external_pending"
     for index, result in enumerate(report["rows"]):
-        verified = index >= 8 and index != 58
+        verified = index >= 8 and result["id"] != "V1-AT-059"
         assert ("manifest_row_sha256" in result) == ("evidence" in result) == verified

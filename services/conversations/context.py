@@ -1,0 +1,109 @@
+"""FV1-EXECUTION-TOOLS 的文字、語音共用讀取入口。只接受可信服務的當前投影。"""
+from copy import deepcopy
+from dataclasses import dataclass
+from typing import Iterable
+
+from specs.full_v1.shared.thread_scope import (
+    _check_identity, _time, _validate, check_lease, check_proposal, check_tool_result,
+)
+from specs.full_v1.shared.validation import _check_scope
+
+
+@dataclass(frozen=True)
+class ScopedEvent:
+    """服務端依當前 grant 篩選的 ConversationEvent。保留事件原本的渠道及 grant。"""
+
+    read_binding: dict
+    event: dict
+
+
+@dataclass(frozen=True)
+class ScopedReceipt:
+    """依讀取權限取得的原始受理紀錄，執行時的 binding 可早於本次讀取。"""
+
+    read_binding: dict
+    result: dict
+    accepted: dict
+    operation: dict
+
+
+def _visible_events(rows, binding, now):
+    visible = {}
+    for row in rows:
+        event = row.event
+        if (row.read_binding != binding or event["tenant_id"] != binding["tenant_id"]
+                or event["case"] != binding["case"] or event.get("work", binding["work"]) != binding["work"]
+                or event["visibility"] != "traveler_visible" or event["retention"] != "RETAINED"
+                or event["sequence"] > binding["thread_revision"]
+                or "consent" in event or "approval" in event):
+            continue
+        _check_scope(event, binding["tenant_id"])
+        if visible.setdefault(event["event_id"], event) != event:
+            raise ValueError("conflicting event")
+    evidence = {}
+    ordered = sorted(visible.values(), key=lambda e: e["sequence"])
+    for event in ordered:
+        for link in event.get("evidence_links", ()):
+            source = link["source"]
+            if (link["visibility"] == "traveler_visible" and "evidence_ref" in link
+                    and source["usage"] == "ACTIVE" and _time(source["observed_at"]) <= now):
+                ref = link["evidence_ref"]
+                evidence[ref["id"]] = ref
+    return [e["event_id"] for e in ordered], list(evidence.values())
+
+
+def _accepted_receipts(rows, binding):
+    receipts, tasks, keys, consumed = {}, {}, {}, set()
+    for row in rows:
+        result = row.result
+        if row.read_binding != binding or any(
+                result["binding"][k] != binding[k] for k in (
+                    "tenant_id", "environment", "thread", "subject", "case", "work", "resource", "purpose")):
+            continue
+        check_tool_result(result, accepted=row.accepted, operation=row.operation,
+                          tenant_id=binding["tenant_id"], environment=binding["environment"])
+        task, key = result["task"]["id"], result["business_key"]
+        receipt = result["receipt"]
+        if (tasks.setdefault(task, (key, result["request_hash"])) != (key, result["request_hash"])
+                or keys.setdefault(key, task) != task
+                or receipts.setdefault(receipt["id"], task) != task):
+            raise ValueError("conflicting operation receipt")
+        consumed.add(result["proposal"]["id"])
+    return [dict(tenant_id=binding["tenant_id"], id=i) for i in receipts], consumed
+
+
+def build_agent_context(*, tenant_id: str, environment: str, binding: dict, lease: dict,
+                        link: dict, now: str, events: Iterable[ScopedEvent] = (),
+                        proposals: Iterable[dict] = (), receipts: Iterable[ScopedReceipt] = ()) -> dict:
+    """以同一讀取快照重建 AgentContext 1.1，不重綁舊提案、不產生確認或執行交易。
+
+    binding 由服務端解析當前會話與案件。events 來自已驗證主線的授權投影，
+    proposals 僅收現行開放版本。模型輸出另走 check_agent_output。
+    """
+    _validate("Binding", binding, tenant_id)
+    _validate("ChannelIdentityLink", link, tenant_id)
+    check_lease(lease, tenant_id=tenant_id, now=now)
+    if binding["environment"] != environment:
+        raise ValueError("environment")
+    if lease["state"] != "AI_ACTIVE" or any(
+            lease[k] != binding[k] for k in ("thread", "owner", "owner_epoch")):
+        raise ValueError("owner")
+    instant = _time(now)
+    _check_identity(link, binding, instant)
+    latest, evidence = _visible_events(events, binding, instant)
+    accepted, consumed = _accepted_receipts(receipts, binding)
+    current = {}
+    for proposal in proposals:
+        if proposal["binding"] != binding or _time(proposal["expires_at"]) <= instant:
+            continue
+        pid = proposal["proposal"]["id"]
+        if pid not in consumed and current.setdefault(pid, proposal) != proposal:
+            raise ValueError("conflicting current proposal")
+    context = dict(schema_version="1.1", tenant_id=tenant_id, binding=binding,
+                   latest_events=latest, evidence_links=evidence, receipts=accepted,
+                   open_proposals=[p["proposal"] for p in current.values()])
+    _validate("AgentContext", context, tenant_id)
+    for proposal in current.values():
+        check_proposal(proposal, current=proposal, context=context, lease=lease, link=link,
+                       tenant_id=tenant_id, environment=environment, now=now)
+    return deepcopy(context)
