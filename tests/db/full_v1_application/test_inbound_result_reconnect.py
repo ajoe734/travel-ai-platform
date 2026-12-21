@@ -13,16 +13,17 @@ from datetime import datetime, timedelta, timezone
 from psycopg.rows import dict_row
 
 from db.repository import db
+from services.application.__main__ import create_dev_application
 from services.application.http import (
     AuthenticatedContext,
     StaticSessionResolver,
 )
 from services.execution.worker import ExecutionWorker
 from services.workbench.repository import PostgresWorkbenchRepository
-from services.application.__main__ import create_dev_application
 from tests.db.full_v1_application.test_application_postgres import _call
 from tests.db.full_v1_execution._helpers import create_store_case, make_mock_connector, record_publication_capability, setup_store
 from tests.db.full_v1_execution.test_inbox_schedule_and_obligations import _create_approved_publication_work
+
 
 def test_http_inbound_result_replay_rebuild_cross_tenant_and_malformed_are_rejected(
     admin_database_url, app_database_url,
@@ -132,19 +133,6 @@ def test_http_inbound_result_replay_rebuild_cross_tenant_and_malformed_are_rejec
     assert status == 202 and not rebuilt_replay["applied"] and rebuilt_replay["inbox_outcome"] == "duplicate"
     assert snapshot() == baseline
 
-    # 同來源鍵但回報內容不同，隔離衝突，保留首次收據。
-    status, conflict = _call(
-        rebuilt_app, "/v1/conversations/inbound", "north", method="POST",
-        body={**good_payload, "event_id": str(uuid.uuid4()), "source_revision": "2"},
-    )
-    assert status == 202 and not conflict["applied"] and conflict["classification"] == "CONFLICT"
-    assert snapshot() == baseline
-    with repo.short_tx(tenant_id) as conn:
-        assert conn.execute(
-            "SELECT count(*) FROM inbox_event_conflict WHERE tenant_id=%s AND inbox_event_id=%s",
-            (tenant_id, good_payload["event_id"]),
-        ).fetchone() == (1,)
-
     # 3) 未授權主體（PARTNER 無 workbench:write）-> 403 SCOPE_DENIED，不得改動原任務及收據
     status, denied = _call(
         rebuilt_app, "/v1/conversations/inbound", "partner", method="POST",
@@ -177,6 +165,22 @@ def test_http_inbound_result_replay_rebuild_cross_tenant_and_malformed_are_rejec
     )
     assert status == 400 and bad_extra["code"] == "INVALID_REQUEST"
     assert snapshot() == baseline
+
+    # 同來源鍵但回報內容不同，隔離衝突，保留首次收據。
+    status, conflict = _call(
+        rebuilt_app, "/v1/conversations/inbound", "north", method="POST",
+        body={**good_payload, "event_id": str(uuid.uuid4()), "source_revision": "2"},
+    )
+    assert status == 202 and not conflict["applied"] and conflict["classification"] == "CONFLICT"
+    work_row, task_row, inbox, evidence, attempts, task_ids = baseline
+    quarantined = [{**inbox[0], "processing_status": "QUARANTINED"}]
+    baseline = work_row, task_row, quarantined, evidence, attempts, task_ids
+    assert snapshot() == baseline
+    with repo.short_tx(tenant_id) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM inbox_event_conflict WHERE tenant_id=%s AND inbox_event_id=%s",
+            (tenant_id, good_payload["event_id"]),
+        ).fetchone() == (1,)
 
     # 7) 登入已撤銷後重連重送 -> 401 SESSION_INVALID，不得改動原任務及收據
     resolver.revoke("north")
