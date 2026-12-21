@@ -9,11 +9,23 @@ supplier_test / production 搭配 real_provider，simulation 搭配 fixture。
 欄位採白名單，不接受未定義的來源聲明。收據另填 refs（各鍵為去識別的非空證據識別碼，見 REQUIRED_REFS）。
 UCV 收據另填 thread_id、case_id、operation_ref 及 events，事件欄位見
 EVENT_FIELDS。原操作查回沿用相同 operation_ref。語音事件另填 media_source。
+UCV-AT-001 依主線 sequence 核對 LINE INBOUND_MESSAGE 的已確認需求、來電
+TRANSCRIPT 與 AI_RESPONSE，陣列可亂序。欄位見 CONTINUATION_FIELDS。兩筆來源
+各附 identity_link，為 read_at 時服務端重查的 session_grant、最新 IdentityLink 與
+challenge 去識別投影。latest_events 依序列本次採用的兩個來源 ID，used_demand_ref
+沿用確認時的去識別需求引用，asked_again 為是否重問已確認資料的負例觀察。
 UCV-AT-002 各指定一個 phone 事件的 phone_quote 和 line 事件的 line_query。
 line_query.quote_event_id 指向該電話 event_id，events 陣列可亂序。兩者均填
 QUOTE_FIELDS，沿用所在事件的租戶及案件。proposal_id、source_id、citation
 只存去識別代碼。proposal_revision 為正整數，expires_at 為含時區的 RFC3339，
 金額為最小單位十進位整數字串，幣別為三碼大寫，精度與來源版本均須保留。
+UCV-AT-003 依 RESCHEDULE_FIELDS 順序及 Thread sequence 摘錄改期後一次成功訂位。
+Proposal、Binding 與 ToolResult 1.1 採攤平摘要，租戶與環境沿用收據，resource 選 Case。
+新增識別碼及 refs 用 UUIDv4 代碼，service_date_ref 為同一旅程內日期的穩定代碼。
+date_change.invalidated 記錄被取代的電話回合及舊 booking_confirmation 重驗回傳 null。
+read_offer 以 event_id 連到新報價的 price_read_ref，價格可相同。accepted 與 result
+為同一操作的受理及派送結果，booking_calls 與 orders_created 為 worker_log 所涵蓋
+本旅程所有 business_key 的派送及建單總數。分類名稱只用於收證，不收逐字稿。
 UCV-AT-004 對 PHONE、EMAIL 各列一組 contact_match 與 identity_resolution。
 兩者共用 Subject、conversation、channel_identity、challenge、工作階段與來源。
 兩組獨立取樣，refs 各鍵、工作階段與新增識別碼均用不同的隨機 UUIDv4 代碼，
@@ -24,6 +36,13 @@ matched_contact_ref 表示同次比對的相等代碼。source_event_id 對來�
 Receipt 必須 CREATED 且無 continuation。denials 按 require_identity_access
 各私有類別記錄 IdentityLinkDenied。另列合併與實際揭露結果，均須為 false。
 事件分類及結果摘要僅供離線收證，不含原文、訂單內容或內部備註。
+UCV-AT-005 依 TAKEOVER_FIELDS 順序摘錄同次轉接，sequence 為旅程順序。
+response_started 保存 AI 原始版本，transfer_result 保存閘道接通結果。
+文字 INBOX CLAIM 摘錄 Thread 經 REQUEST、QUEUE 後的租約，TAKEOVER 為 Case 接手。
+owner_epoch 為閘道版本，reply_owner_epoch 為 Thread 版本，owner_revision 為 Case 版本。
+晚到音訊與寫入各保留原版本及閘道回傳 current_owner_epoch。worker_log_ref 對應
+整段旅程的派送紀錄，worker_snapshot 以事件、回覆及工具呼叫鍵對回拒絕結果，reply_calls、operation_calls 為該舊回覆及其所有寫入鍵
+截至各次拒絕的累計外送次數。operation_receipt_ref 指查核紀錄，不表示已執行。
 UCV-AT-006 使用三筆去識別摘要，依 Thread sequence 判序。event_type 在此標示
 語音 TOOL_RECEIPT、同一通話 DISCONNECTED 快照與文字 receipt.lookup。
 受理與查回均攤平 ToolResult 1.1 的原操作欄位，租戶引用沿用事件 tenant_id。
@@ -64,6 +83,14 @@ event_id、channel_session_id、content_ref 與 viewer_id 用同租戶 UUIDv4 �
 viewer 只摘錄本次有效權限，restricted 表示可見性集合包含 restricted。
 recording_access 只摘錄同事件錄音的狀態與政策、同意有效性，audio 保留投影的
 拒絕結果及空 audio_ref。不得附逐字稿、音檔、播放連結或原始同意資料。
+UCV-AT-010 文字、語音各一筆 knowledge。scope 摘錄 ServerRetrievalScope，
+mapping 摘錄同一 KnowledgeResult 1.1 引文的 DatasetMapping，兩者將 store.id
+攤平為 store_id。各引用沿用所屬 tenant_id，只能在確認同租戶後投影。
+policy_ref 表示同一政策問題，與 store_id、source_id、citation、evidence_ref、
+account_id 一律使用穩定的去識別 UUIDv4 代碼。不收問題、片段、標籤或網址。
+文字事件另附 transaction，記錄 availability 的知識拒答、零次檢索與正式查詢路由，
+api_log_ref 對 refs.api_log。read_offer、read_inventory 各摘錄成功 Reading 的
+SourceRef 1.0，保留來源、帳號、版本、用途及觀測時間，不附交易內容。
 UCV-AT-011 每份收據追蹤一個已驗證來源。verified_ingress 的 event_id 是各次
 投遞紀錄 ID，須有一次 CREATED 及至少一次 DUPLICATE，均為 commit 後 ACK。
 依 ADR 0007，租戶、環境沿用本列，SOURCE_FIELDS 取自相同 inbox capture，
@@ -75,6 +102,12 @@ cross_channel_replay 摘錄 conversation_repository.replay 讀回的 ID、sequen
 兩筆 Conversation.DeliveryAttempt* 取 submit_customer_reply 的 outbox 摘要，
 共用回覆、嘗試與關聯 ID。Recorded 的 provider_message_id 對 refs.provider_receipt，
 只收已送達的正例。各類必填欄位見 REPLAY_FIELDS，順序不限。
+UCV-AT-012 以主租戶的兩筆事件各附一份 read_access，resource_type 分別為
+Thread、dataset。兩筆 target_tenant_ref 用同一去識別租戶代碼，與主 tenant_id
+沿用相同代碼空間。resource_ref 各指向一個目標資源，event_id 分別對
+refs.thread_denial、refs.dataset_denial，negative_result_ref 對 refs.negative_result。
+上述目標、資源與結果引用使用各自獨立的 UUIDv4。read_access 沿用收據版本、
+環境、執行與主租戶，記錄拒絕結果及實際洩漏筆數，不附其他租戶資料。
 canary_recovery 收據除決策引用外，另填 retirement_decision。KEEP_LEGACY
 保留舊入口，不附退役資料。REQUEST_REVIEW 僅申請人工覆核，須在清單列獨立填
 deployment_inventory（candidate_sha、tenant_id、environment、assessment_id、
@@ -99,6 +132,7 @@ else:
     import full_v1_evidence as shared
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from services.source_context.model import STATIC
 from services.ops.retirement import RetirementEvidence, assess_retirement_inventory
 
 
@@ -216,6 +250,120 @@ RECONCILIATION_FIELDS = {
 }
 
 
+PRICE_FIELDS = {"source_id", "source_revision", "total_currency", "total_currency_scale_ref",
+                "total_amount_minor_units"}
+BOOKING_FIELDS = {*OPERATION_FIELDS, "work_revision", "quote_id", "quote_revision", "order_id",
+                  "confirmation_ref", "decision_id", "target_hash", "proposal_event_id", "status", "evidence_ref"}
+RESCHEDULE_SCOPE = {"schema_version", "sequence", "event_type", "subject_id", "resource_id", "purpose",
+                    "owner_revision", "demand_revision", "service_date_ref"}
+RESCHEDULE_FIELDS = {
+    "phone_quote": {"proposal", "confirmation"},
+    "date_change": {"quote_event_id", "prior_demand_revision", "prior_service_date_ref", "invalidated"},
+    "read_offer": {*PRICE_FIELDS, "change_event_id", "api_log_ref", "purpose_of_read",
+                   "account_id", "observed_at", "usage"},
+    "line_quote": {"proposal", "confirmation"},
+    "accepted": BOOKING_FIELDS,
+    "result": {*BOOKING_FIELDS, "worker_log_ref", "booking_calls", "orders_created"},
+}
+
+
+def valid_reschedule_quote(event, spoken):
+    quote, proof = event["proposal"], event["confirmation"]
+    fields = {*PRICE_FIELDS, "proposal_id", "proposal_revision", "work_id", "work_revision",
+              "quote_id", "expires_at", "request_hash", "price_read_ref"}
+    if (not knowledge_projection(quote, fields, quote_revision=1)
+            or not knowledge_tokens(quote, "proposal_id", "work_id", "quote_id", "price_read_ref", "source_id")
+            or not knowledge_revision(quote["source_revision"])
+            or not knowledge_revision(quote["total_currency_scale_ref"])
+            or len(quote["total_currency_scale_ref"]) > 100
+            or any(quote_value(k, quote[k]) is None for k in
+                   ("proposal_revision", "expires_at", "total_currency", "total_amount_minor_units"))
+            or type(quote["work_revision"]) is not int or quote["work_revision"] < 1
+            or not isinstance(quote["request_hash"], str) or not re.fullmatch("[0-9a-f]{64}", quote["request_hash"])):
+        return False
+    if not isinstance(proof, dict):
+        return False
+    digest = proof.get("target_hash")
+    return (isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
+            and knowledge_projection(
+                proof, ("decision_id", "evidence_ref", "target_hash"), purpose="BOOKING_QUOTE_CONSENT",
+                method="VOICE_CONFIRMATION" if spoken else "TEXT_CONFIRMATION", response="EXPLICIT_ACCEPT",
+                target_type="QUOTE", target_id=quote["quote_id"], target_revision=quote["quote_revision"],
+                confirmation_nonce_id=proof.get("evidence_ref"), **({"readback_hash": digest} if spoken else {}))
+            and knowledge_tokens(proof, "decision_id", "evidence_ref"))
+
+
+def check_reschedule(events, refs):
+    missing = ["missing_" + role for role in RESCHEDULE_FIELDS if role not in events]
+    if missing:
+        return missing
+    phone, change, read, line, accepted, result = rows = [events[k] for k in RESCHEDULE_FIELDS]
+    sequence = [row["sequence"] for row in rows]
+    if (any(type(n) is not int or n < 1 for n in sequence)
+            or sequence != sorted(set(sequence)) or phone["channel"] != "phone"
+            or change["channel"] != "line" or change["quote_event_id"] != phone["event_id"]
+            or read["change_event_id"] != change["event_id"]):
+        return ["invalid_reschedule_chain"]
+    for row in rows:
+        if (row["schema_version"] != "1.1" or row["purpose"] != "BOOK"
+                or row["resource_id"] != row["case_id"] or row["subject_id"] != phone["subject_id"]
+                or not knowledge_tokens(row, "subject_id", "channel_session_id", "event_id", "service_date_ref")
+                or type(row["owner_revision"]) is not int or row["owner_revision"] < 0
+                or type(row["owner_epoch"]) is not int or row["owner_epoch"] < 1
+                or type(row["demand_revision"]) is not int or row["demand_revision"] < 1):
+            return ["invalid_reschedule_binding"]
+    if (type(change["prior_demand_revision"]) is not int
+            or change["prior_demand_revision"] != phone["demand_revision"]
+            or change["demand_revision"] != phone["demand_revision"] + 1
+            or change["prior_service_date_ref"] != phone["service_date_ref"]
+            or change["service_date_ref"] == phone["service_date_ref"]
+            or change["owner_epoch"] < phone["owner_epoch"]
+            or change["owner_revision"] != phone["owner_revision"]
+            or any(row[k] != change[k] for row in rows[2:] for k in
+                   ("channel", "channel_session_id", "owner_epoch", "owner_revision",
+                    "demand_revision", "service_date_ref"))):
+        return ["invalid_date_change"]
+    if not valid_reschedule_quote(phone, True) or not valid_reschedule_quote(line, False):
+        return ["invalid_reschedule_quote"]
+    old, new = phone["proposal"], line["proposal"]
+    spoken, text = phone["confirmation"], line["confirmation"]
+    if (not exact_snapshot(change["invalidated"], proposal_id=old["proposal_id"],
+                           proposal_revision=old["proposal_revision"], request_hash=old["request_hash"],
+                           quote_id=old["quote_id"], work_id=old["work_id"], decision_id=spoken["decision_id"],
+                           session_id=phone["channel_session_id"], owner_revision=phone["owner_revision"],
+                           work_revision=old["work_revision"], turn_id=spoken["evidence_ref"],
+                           target_hash=spoken["target_hash"],
+                           turn_status="SUPERSEDED", booking_confirmation=None,
+                           negative_result_ref=refs.get("negative_result"))
+            or old["request_hash"] == new["request_hash"] or old["quote_id"] == new["quote_id"]
+            or (old["proposal_id"] == new["proposal_id"] and new["proposal_revision"] <= old["proposal_revision"])
+            or any(spoken[k] == text[k] for k in ("decision_id", "evidence_ref", "target_hash"))):
+        return ["invalid_supersession"]
+    observed = expiry(read["observed_at"]) if shared.present(read["observed_at"]) else None
+    if (read["purpose_of_read"] != "PRICE" or read["api_log_ref"] != refs.get("api_log")
+            or not knowledge_tokens(read, "account_id") or read["usage"] != "ACTIVE"
+            or not observed or observed >= expiry(new["expires_at"])
+            or read["event_id"] != new["price_read_ref"] or read["event_id"] == old["price_read_ref"]
+            or any(read[k] != new[k] for k in PRICE_FIELDS)):
+        return ["invalid_price_read"]
+    # agent._match、thread_receipts._project：首次受理用 task id，結果用 attempt id。
+    if (not knowledge_tokens(accepted, "order_id") or not knowledge_tokens(refs, *refs)
+            or len(set(refs.values())) != len(refs) or accepted["event_id"] != refs.get("operation_receipt")
+            or accepted["evidence_ref"] != result["event_id"] or result["evidence_ref"] != refs.get("provider_receipt")
+            or accepted["status"] != "ACCEPTED" or result["status"] != "SUCCEEDED"
+            or result["worker_log_ref"] != refs.get("worker_log")
+            or any(type(result[k]) is not int or result[k] != 1 for k in ("orders_created", "booking_calls"))):
+        return ["invalid_booking_result"]
+    expected = dict(operation="book", business_key="booking.create:" + new["quote_id"],
+                    order_id=accepted["order_id"], task_id=accepted["event_id"], proposal_event_id=line["event_id"],
+                    confirmation_ref=text["evidence_ref"], decision_id=text["decision_id"], target_hash=text["target_hash"],
+                    **{k: new[k] for k in ("proposal_id", "proposal_revision", "request_hash",
+                                           "work_id", "work_revision", "quote_id", "quote_revision")})
+    if any(not exact_snapshot({k: row[k] for k in expected}, **expected) for row in (accepted, result)):
+        return ["invalid_booking_operation"]
+    return []
+
+
 def check_reconciliation(events, refs):
     issues = ["missing_" + role for role in RECONCILIATION_FIELDS if role not in events]
     if issues:
@@ -274,6 +422,99 @@ def check_reconciliation(events, refs):
             or not shared.present(operation) or any(type(n) is not int for n in calls)
             or calls != expected.get(operation)):
         issues.append("invalid_dispatch_counts")
+    return issues
+
+
+FENCE_FIELDS = {"response_id", "actor_id", "takeover_event_id", "current_owner_epoch",
+                "status", "code", "dispatched", "worker_log_ref", "negative_result_ref",
+                "worker_snapshot"}
+TAKEOVER_FIELDS = {
+    "response_started": {"response_id", "actor_id", "state", "status"},
+    "transfer_result": {"state", "connected_evidence_ref", "owner_epoch_before"},
+    "CLAIM": {"source", "outcome", "state", "actor_id", "accepted_evidence_ref",
+              "connected_evidence_ref", "expected_epoch"},
+    "TAKEOVER": {"claim_event_id", "actor_id", "mode"},
+    "audio_output": FENCE_FIELDS | {"playback_allowed"},
+    "tool_proposal": FENCE_FIELDS | {"side_effect", "call_id", "business_operation_key",
+                                    "operation_receipt_ref"},
+}
+TAKEOVER_SCOPE = {"event_type", "sequence", "transfer_id", "reply_owner_epoch", "owner_revision"}
+
+
+def check_takeover(events, refs):
+    issues = ["missing_" + role for role in TAKEOVER_FIELDS if role not in events]
+    for role, row in events.items():
+        for field in TAKEOVER_FIELDS[role] | TAKEOVER_SCOPE | {"owner_epoch"}:
+            value = row.get(field)
+            if field in ("sequence", "reply_owner_epoch", "expected_epoch"):
+                valid = type(value) is int and value > 0
+            elif field in ("owner_epoch", "owner_epoch_before", "current_owner_epoch", "owner_revision"):
+                valid = type(value) is int and value >= 0
+            elif field == "worker_snapshot":
+                valid = isinstance(value, dict)
+            elif field in ("dispatched", "playback_allowed"):
+                valid = value is False
+            else:
+                valid = shared.present(value)
+            if not valid:
+                issues.append(f"{role}.invalid_{field}")
+    if issues:
+        return issues
+
+    start, bridge, claim, takeover, audio, tool = (events[k] for k in TAKEOVER_FIELDS)
+    sequence = [row["sequence"] for row in events.values()]
+    if list(events) != list(TAKEOVER_FIELDS) or sequence != sorted(set(sequence)):
+        issues.append("invalid_takeover_order")
+    if any(row["transfer_id"] != bridge["transfer_id"] for row in events.values()):
+        issues.append("transfer_id_mismatch")
+    if (start.get("channel") not in MEDIA or any(
+            row.get(k) != start.get(k) for row in (bridge, audio, tool)
+            for k in ("channel", "channel_session_id", "media_source"))):
+        issues.append("invalid_takeover_voice_session")
+    if (claim.get("channel") not in ("line", "web", "email", "ota")
+            or any(claim.get(k) != takeover.get(k) for k in ("channel", "channel_session_id"))):
+        issues.append("invalid_takeover_text_session")
+    if start["state"] != "AI_ACTIVE" or start["status"] != "ok":
+        issues.append("invalid_response_started")
+    if (bridge["state"] != "BRIDGED_CONNECTED" or bridge["owner_epoch_before"] != start["owner_epoch"]
+            or bridge["owner_epoch"] != start["owner_epoch"] + 1
+            or bridge["connected_evidence_ref"] != refs.get("provider_receipt")):
+        issues.append("invalid_takeover_bridge")
+    if (claim["source"] != "INBOX" or claim["outcome"] != "CLAIMED" or claim["state"] != "HUMAN_ACTIVE"
+            or claim["actor_id"] == start["actor_id"]
+            or claim["connected_evidence_ref"] != bridge["connected_evidence_ref"]
+            or claim["transfer_id"] in (claim["accepted_evidence_ref"], claim["connected_evidence_ref"])
+            or claim["owner_epoch"] != bridge["owner_epoch"]
+            or bridge["reply_owner_epoch"] != start["reply_owner_epoch"] + 2
+            or claim["expected_epoch"] != bridge["reply_owner_epoch"]
+            or claim["reply_owner_epoch"] != claim["expected_epoch"] + 1):
+        issues.append("invalid_takeover_claim")
+    if (takeover["mode"] != "HUMAN" or takeover["claim_event_id"] != claim.get("event_id")
+            or any(takeover[k] != claim[k] for k in ("actor_id", "owner_epoch", "reply_owner_epoch"))
+            or bridge["owner_revision"] != start["owner_revision"]
+            or claim["owner_revision"] != start["owner_revision"]
+            or takeover["owner_revision"] != claim["owner_revision"] + 1):
+        issues.append("invalid_case_takeover")
+
+    # ingest_media_event 在派送前攔截舊版本。OWNER_CHANGED 屬另一條當代工具守門路徑。
+    for row in (audio, tool):
+        operation = ({"call_id": tool["call_id"], "business_operation_key": tool["business_operation_key"]}
+                     if row is tool else {})
+        if not exact_snapshot(row["worker_snapshot"], event_id=row.get("event_id"),
+                              response_id=start["response_id"], operation_ref=start.get("operation_ref"),
+                              reply_calls=0, operation_calls=0, **operation):
+            issues.append(row["event_type"] + ".invalid_worker_snapshot")
+        if (any(row[k] != start[k] for k in ("response_id", "actor_id", "owner_epoch",
+                                             "reply_owner_epoch", "owner_revision"))
+                or row["takeover_event_id"] != takeover.get("event_id")
+                or row["current_owner_epoch"] != bridge["owner_epoch"]
+                or row["status"] != "diagnostic" or row["code"] != "stale_owner_epoch_fenced"
+                or row["worker_log_ref"] != refs.get("worker_log")
+                or row["negative_result_ref"] != refs.get("negative_result")):
+            issues.append(row["event_type"] + ".invalid_owner_fence")
+    if (tool["side_effect"] != "MUTATE"
+            or tool["operation_receipt_ref"] != refs.get("operation_receipt")):
+        issues.append("invalid_takeover_mutation")
     return issues
 
 
@@ -675,6 +916,201 @@ def check_media_access(events, receipt):
     return issues
 
 
+def knowledge_projection(value, fields, **fixed):
+    """只接受指定欄位，固定值依 JSON 型別比對，動態欄位由呼叫處驗證。"""
+    return (isinstance(value, dict) and value.keys() == {*fields, *fixed}
+            and exact_snapshot({k: value[k] for k in fixed}, **fixed))
+
+
+def knowledge_tokens(row, *fields):
+    return all(isinstance(row[k], str) and IDENTITY_TOKEN.fullmatch(row[k]) for k in fields)
+
+
+def knowledge_revision(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value)
+
+
+def check_transaction(value, tenant, api_log):
+    if not knowledge_projection(
+            value, ("read_offer", "read_inventory"), tenant_id=tenant, predicate="availability",
+            route="CHECK_DESIGNATED_SOURCE", knowledge_status="UNKNOWN", citations=[],
+            retrieval_calls=0, api_log_ref=api_log):
+        return ["invalid_transaction_route"]
+    issues = []
+    for tool, purpose in (("read_offer", "PRICE"), ("read_inventory", "INVENTORY")):
+        row = value[tool]
+        if (not knowledge_projection(row, ("source_id", "account_id", "source_revision", "observed_at"),
+                                     schema_version="1.0", tenant_id=tenant, purpose=purpose, usage="ACTIVE")
+                or not knowledge_tokens(row, "source_id", "account_id")
+                or not knowledge_revision(row["source_revision"])
+                or not shared.present(row["observed_at"]) or not expiry(row["observed_at"])):
+            issues.append("invalid_" + tool)
+    return issues
+
+
+def check_knowledge(events, receipt):
+    issues = []
+    tenant = receipt.get("tenant_id")
+    policies = {}
+    for role in ("text", "voice"):
+        if role not in events:
+            issues.append("missing_" + role + "_knowledge")
+            continue
+        event = events[role]
+        if role == "text":
+            refs = receipt.get("refs")
+            api_log = refs.get("api_log") if isinstance(refs, dict) else None
+            issues.extend(check_transaction(event.get("transaction"), tenant, api_log))
+        result = event.get("knowledge")
+        if (not knowledge_projection(result, ("scope", "mapping", "policy_ref", "citation", "evidence_ref"),
+                                     schema_version="1.1", tenant_id=tenant, tool="knowledge.search", status="FOUND")
+                or not knowledge_tokens(result, "policy_ref", "citation", "evidence_ref")):
+            issues.append("invalid_" + role + "_knowledge")
+            continue
+        scope, mapping = result["scope"], result["mapping"]
+        channel = "VOICE" if role == "voice" else event["channel"].upper()
+        binding = dict(tenant_id=tenant, channel=channel, purpose="POLICY", visibility="traveler_visible")
+        if (not knowledge_projection(scope, ("store_id", "predicate"), actor_role="TRAVELER", **binding)
+                or not knowledge_tokens(scope, "store_id")
+                or not isinstance(scope["predicate"], str) or scope["predicate"] not in STATIC):
+            issues.append("invalid_" + role + "_scope")
+            continue
+        if (not knowledge_projection(mapping, ("source_id", "source_revision", "source_hash"),
+                                     schema_version="1.1", store_id=scope["store_id"], **binding)
+                or not knowledge_tokens(mapping, "source_id")
+                or not knowledge_revision(mapping["source_revision"])
+                or not quote_value("source_hash", mapping["source_hash"])):
+            issues.append("invalid_" + role + "_mapping")
+            continue
+        policies[role] = (scope["store_id"], scope["predicate"], result["policy_ref"], mapping["source_id"],
+                          mapping["source_revision"], mapping["source_hash"], result["citation"])
+    if len(policies) == 2 and policies["text"] != policies["voice"]:
+        issues.append("knowledge_policy_mismatch")
+    return issues
+
+
+# AgentContext.latest_events 只投影本次續談所用的兩筆來源。兩份 grant
+# 都是 read_agent_events / replay 在 read_at 重查的結果，不沿用開案時的快照。
+CONTINUATION_SCOPE = {"schema_version", "event_type", "sequence", "subject_id", "resource_id",
+                      "purpose", "demand_revision", "conversation_id", "channel_identity_id",
+                      "identity_grant", "link_revision", "retention", "visibility"}
+CONTINUATION_FIELDS = {
+    "INBOUND_MESSAGE": {"identity_link", "confirmed", "demand_ref"},
+    "TRANSCRIPT": {"identity_link", "voice_status", "session_status", "provider_receipt_ref", "owner_id"},
+    "AI_RESPONSE": {"read_at", "latest_events", "thread_revision", "causation_id", "used_demand_ref",
+                    "asked_again", "negative_result_ref", "api_log_ref", "owner_state", "owner_id",
+                    "lease_expires_at"},
+}
+LINK_BINDING = ("tenant_id", "thread_id", "case_id", "channel_session_id", "conversation_id",
+                "channel_identity_id", "subject_id", "identity_grant", "resource_id", "purpose")
+PROOF_IDS = ("link_id", "challenge_id", "proof_id")
+
+
+def valid_continuation_link(event, now):
+    link = event["identity_link"]
+    if not isinstance(link, dict):
+        return False
+    dates = ("issued_at", "verified_at", "challenge_expiry", "expires_at")
+    if (not knowledge_projection(link, (*dates, *PROOF_IDS, "method"),
+                                 **{k: event[k] for k in LINK_BINDING},
+                                 revision=event["link_revision"], status="VERIFIED", revoked_at=None,
+                                 evidence_ref=link.get("proof_id"))
+            or not knowledge_tokens(link, *PROOF_IDS)
+            or link["method"] not in ("OTP", "AUTHENTICATED_SESSION", "BOOKING_CONTACT")):
+        return False
+    times = [expiry(link[k]) if isinstance(link[k], str) else None for k in dates]
+    if not all(times):
+        return False
+    issued, verified, challenge_expiry, grant_expiry = times
+    # Challenge 只須在驗證時有效。讀取時核對的是當前 grant 的有效期。
+    return issued <= verified < challenge_expiry and verified <= now < grant_expiry
+
+
+def check_continuation(events, refs):
+    missing = ["missing_" + role for role in CONTINUATION_FIELDS if role not in events]
+    if missing:
+        return missing
+    line, call, reply = rows = [events[k] for k in CONTINUATION_FIELDS]
+    for row in rows:
+        if (row["schema_version"] != "1.1" or row["purpose"] != "BOOK"
+                or row["visibility"] != "traveler_visible" or row["retention"] != "RETAINED"
+                or any(type(row[k]) is not int or row[k] < 1 for k in
+                       ("sequence", "owner_epoch", "link_revision", "demand_revision"))
+                or not knowledge_tokens(row, "event_id", "subject_id", "resource_id", "conversation_id",
+                                        "channel_session_id", "channel_identity_id", "identity_grant")):
+            return ["invalid_continuation_scope"]
+    if (line["channel"] != "line" or call["channel"] != "phone" or reply["channel"] != "phone"
+            or type(reply["thread_revision"]) is not int
+            or not line["sequence"] < call["sequence"] <= reply["thread_revision"] < reply["sequence"]
+            or reply["causation_id"] != call["event_id"]
+            or reply["latest_events"] != [line["event_id"], call["event_id"]]):
+        return ["invalid_continuation_chain"]
+    if (any(call[k] != line[k] for k in ("subject_id", "resource_id"))
+            or any(reply[k] != call[k] for k in (*LINK_BINDING, "media_source", "owner_epoch", "owner_id", "link_revision"))
+            or call["owner_epoch"] < line["owner_epoch"] or reply["owner_state"] != "AI_ACTIVE"
+            or call["session_status"] != "ACTIVE" or call["voice_status"] != "ACTIVE"):
+        return ["invalid_continuation_binding"]
+    now = expiry(reply["read_at"]) if isinstance(reply["read_at"], str) else None
+    if not now or not all(valid_continuation_link(row, now) for row in (line, call)):
+        return ["invalid_continuation_identity"]
+    lease_end = expiry(reply["lease_expires_at"]) if isinstance(reply["lease_expires_at"], str) else None
+    if not lease_end or now >= lease_end or not knowledge_tokens(call, "owner_id"):
+        return ["invalid_continuation_lease"]
+    tokens = [row[k] for row in (line, call) for k in
+              ("channel_session_id", "channel_identity_id", "identity_grant")]
+    tokens += [row["identity_link"][k] for row in (line, call) for k in PROOF_IDS]
+    tokens += [row["event_id"] for row in rows]
+    if (not knowledge_tokens(line, "demand_ref") or set(UCV_REFS) - refs.keys()
+            or not knowledge_tokens(refs, *UCV_REFS)
+            or call["provider_receipt_ref"] != refs["provider_receipt"]
+            or reply["api_log_ref"] != refs["api_log"] or reply["negative_result_ref"] != refs["negative_result"]):
+        return ["invalid_continuation_refs"]
+    tokens.extend([call["owner_id"], line["subject_id"], line["demand_ref"], *(refs[k] for k in UCV_REFS)])
+    if len(set(tokens)) != len(tokens):
+        return ["reused_continuation_ref"]
+    if (line["confirmed"] is not True or reply["asked_again"] is not False
+            or reply["used_demand_ref"] != line["demand_ref"]
+            or not line["demand_revision"] == call["demand_revision"] == reply["demand_revision"]):
+        return ["invalid_continuation_demand"]
+    return []
+
+
+ISOLATION_REFS = {"Thread": "thread_denial", "dataset": "dataset_denial"}
+
+
+def check_isolation(events, receipt):
+    issues = []
+    refs = receipt.get("refs")
+    if not isinstance(refs, dict):
+        refs = {}
+    binding = {k: receipt[k] for k in ("candidate_sha", "environment", "tenant_id",
+                                       *shared.BINDING_FIELDS) if k in receipt}
+    tokens = [refs.get("negative_result")]
+    if events.keys() != ISOLATION_REFS.keys():
+        return ["missing_" + name for kind, name in ISOLATION_REFS.items() if kind not in events]
+    target = events["Thread"]["read_access"].get("target_tenant_ref")
+    for kind, name in ISOLATION_REFS.items():
+        event = events[kind]
+        access = event["read_access"]
+        tenant = access.get("target_tenant_ref")
+        resource = access.get("resource_ref")
+        if tenant != target or tenant == str(receipt.get("tenant_id")).lower():
+            issues.append("invalid_isolation_target")
+        if event.get("event_id") != refs.get(name):
+            issues.append(name + "_mismatch")
+        tokens.extend((resource, refs.get(name)))
+        if not exact_snapshot(access, **binding, resource_type=kind, target_tenant_ref=tenant,
+                              resource_ref=resource, negative_result_ref=refs.get("negative_result"),
+                              outcome="DENIED", leaked_records=0):
+            issues.append("invalid_" + name)
+    tokens.append(target)
+    if (any(not isinstance(t, str) or not IDENTITY_TOKEN.fullmatch(t) for t in tokens)
+            or len(set(tokens)) != len(tokens)
+            or any(receipt.get(k) in tokens for k in LINKS)):
+        issues.append("invalid_isolation_ref")
+    return issues
+
+
 def check_events(key, receipt, simulated):
     issues = []
     for field in LINKS:
@@ -683,21 +1119,36 @@ def check_events(key, receipt, simulated):
     events = receipt.get("events")
     if not isinstance(events, list) or not events:
         issues.append("missing_events")
+        if key == "UCV-AT-001":
+            issues.extend(check_continuation({}, {}))
+        if key == "UCV-AT-005":
+            issues.extend(check_takeover({}, {}))
         if key == "UCV-AT-009":
             issues.append("missing_voice")
             issues.extend(check_media_access({}, receipt))
         if key == "UCV-AT-002":
             issues.extend(check_quotes({}))
+        if key == "UCV-AT-003":
+            issues.extend(check_reschedule({}, {}))
+        if key == "UCV-AT-010":
+            issues.extend(check_knowledge({}, receipt))
         if key == "UCV-AT-011":
             issues.extend(check_replay([], receipt.get("refs")))
+        if key == "UCV-AT-012":
+            issues.extend(check_isolation({}, receipt))
         return issues
+    isolation_events = {}
+    continuation_events = {}
     identity_events = {}
     handback_events = {}
+    knowledge_events = {}
     media_events = {}
     replay_events = []
     reconciliation_events = {}
     transfer_events = {}
+    takeover_events = {}
     quote_events = {}
+    reschedule_events = {}
     channels = set()
     sessions = {}
     event_ids = set()
@@ -719,6 +1170,18 @@ def check_events(key, receipt, simulated):
         allowed_fields = set(EVENT_FIELDS)
         if channel in MEDIA:
             allowed_fields.add("media_source")
+        if key == "UCV-AT-001":
+            role = event.get("event_type")
+            if not isinstance(role, str) or role not in CONTINUATION_FIELDS:
+                issues.append(prefix + "invalid_continuation_event")
+            else:
+                allowed_fields.update(CONTINUATION_SCOPE | CONTINUATION_FIELDS[role])
+                if allowed_fields - event.keys():
+                    issues.append(prefix + "missing_continuation_field")
+                elif role in continuation_events:
+                    issues.append("duplicate_" + role)
+                else:
+                    continuation_events[role] = event
         if key == "UCV-AT-002" and channel in QUOTE_ROLES:
             role = QUOTE_ROLES[channel]
             allowed_fields.add(role)
@@ -726,6 +1189,18 @@ def check_events(key, receipt, simulated):
                 if role in quote_events:
                     issues.append("duplicate_" + role)
                 quote_events[role] = event
+        if key == "UCV-AT-003":
+            role = event.get("event_type")
+            if not isinstance(role, str) or role not in RESCHEDULE_FIELDS:
+                issues.append(prefix + "invalid_reschedule_event")
+            else:
+                allowed_fields.update(RESCHEDULE_SCOPE | RESCHEDULE_FIELDS[role])
+                if allowed_fields - event.keys():
+                    issues.append(prefix + "missing_reschedule_field")
+                elif role in reschedule_events:
+                    issues.append("duplicate_" + role)
+                else:
+                    reschedule_events[role] = event
         if key == "UCV-AT-004":
             kind, role = event.get("contact_kind"), event.get("event_type")
             if (not isinstance(kind, str) or kind not in IDENTITY_REFS
@@ -747,6 +1222,15 @@ def check_events(key, receipt, simulated):
                 if role in reconciliation_events:
                     issues.append("duplicate_" + role)
                 reconciliation_events[role] = event
+        if key == "UCV-AT-005":
+            role = event.get("event_type")
+            if not isinstance(role, str) or role not in TAKEOVER_FIELDS:
+                issues.append(prefix + "invalid_takeover_event")
+            else:
+                allowed_fields.update(TAKEOVER_SCOPE | TAKEOVER_FIELDS[role])
+                if role in takeover_events:
+                    issues.append("duplicate_" + role)
+                takeover_events[role] = event
         if key == "UCV-AT-007":
             role = event.get("event_type")
             if channel != "phone" or not isinstance(role, str) or role not in TRANSFER_FIELDS:
@@ -775,6 +1259,14 @@ def check_events(key, receipt, simulated):
                 if role in media_events:
                     issues.append("duplicate_" + role)
                 media_events[role] = event
+        if key == "UCV-AT-010":
+            role = "voice" if channel in MEDIA else "text"
+            allowed_fields.add("knowledge")
+            if role == "text":
+                allowed_fields.add("transaction")
+            if channel == "ota" or role in knowledge_events:
+                issues.append(prefix + "invalid_knowledge_channel")
+            knowledge_events[role] = event
         if key == "UCV-AT-011":
             role = event.get("event_type")
             if not isinstance(role, str) or role not in REPLAY_FIELDS:
@@ -782,6 +1274,16 @@ def check_events(key, receipt, simulated):
             else:
                 allowed_fields.update({"event_type", *REPLAY_FIELDS[role]})
                 replay_events.append(event)
+        if key == "UCV-AT-012":
+            allowed_fields.add("read_access")
+            access = event.get("read_access")
+            kind = access.get("resource_type") if isinstance(access, dict) else None
+            if not isinstance(kind, str) or kind not in ISOLATION_REFS:
+                issues.append(prefix + "invalid_isolation_resource")
+            elif kind in isolation_events:
+                issues.append("duplicate_" + ISOLATION_REFS[kind])
+            else:
+                isolation_events[kind] = event
         if event.keys() - allowed_fields:
             issues.append(prefix + "unexpected_field")
         channels.add(channel)
@@ -800,18 +1302,23 @@ def check_events(key, receipt, simulated):
 
     if key == "UCV-AT-002":
         issues.extend(check_quotes(quote_events))
-    elif key in ("UCV-AT-001", "UCV-AT-003"):
-        if not {"line", "phone"} <= channels:
-            issues.append("missing_line_phone")
+    elif key == "UCV-AT-003":
+        refs = receipt.get("refs")
+        issues.extend(check_reschedule(reschedule_events, refs if isinstance(refs, dict) else {}))
+    elif key == "UCV-AT-001":
+        refs = receipt.get("refs")
+        issues.extend(check_continuation(continuation_events, refs if isinstance(refs, dict) else {}))
     elif key == "UCV-AT-004":
         refs = receipt.get("refs")
         issues.extend(check_identity(identity_events, refs if isinstance(refs, dict) else {}))
     elif key == "UCV-AT-006":
         refs = receipt.get("refs")
         issues.extend(check_reconciliation(reconciliation_events, refs if isinstance(refs, dict) else {}))
-    elif key in ("UCV-AT-005", "UCV-AT-010"):
-        if not channels.intersection(MEDIA) or not channels.difference(MEDIA):
-            issues.append("missing_text_voice")
+    elif key == "UCV-AT-010":
+        issues.extend(check_knowledge(knowledge_events, receipt))
+    elif key == "UCV-AT-005":
+        refs = receipt.get("refs")
+        issues.extend(check_takeover(takeover_events, refs if isinstance(refs, dict) else {}))
     elif key == "UCV-AT-007":
         issues.extend(check_transfer(transfer_events, receipt.get("refs")))
     elif key == "UCV-AT-008":
@@ -823,6 +1330,8 @@ def check_events(key, receipt, simulated):
         issues.extend(check_media_access(media_events, receipt))
     elif key == "UCV-AT-011":
         issues.extend(check_replay(replay_events, receipt.get("refs")))
+    elif key == "UCV-AT-012":
+        issues.extend(check_isolation(isolation_events, receipt))
     return issues
 
 
@@ -910,6 +1419,9 @@ def check_travel(row, data, environment, tenant):
     required = REQUIRED_REFS.get(key, UCV_REFS)
     if key == "UCV-AT-004":
         required = (*UCV_REFS, *IDENTITY_REFS.values())
+    if key == "UCV-AT-012":
+        required = (*UCV_REFS, *ISOLATION_REFS.values())
+    if key in ("UCV-AT-001", "UCV-AT-004", "UCV-AT-012"):
         for value in (data.get(k) for k in LINKS):
             if (not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value)
                     or re.fullmatch(r"[0-9_-]+", value)):

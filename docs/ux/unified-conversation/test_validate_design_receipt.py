@@ -589,6 +589,51 @@ class TestValidateDesignReceipt(unittest.TestCase):
             self.assertFalse(report["acceptance_boundaries"]["v1_at_060_credited"])
             self.assertFalse(report["acceptance_boundaries"]["external_links_reachability_verified"])
 
+    def test_external_url_rejects_missing_host_invalid_port_and_malformed_ipv6(self) -> None:
+        bad_urls = [
+            "https://:443/x",
+            "https://example.org:99999/x",
+            "https://[bad/x",
+        ]
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=bad_url), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["url"] = bad_url
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                self.assertEqual(report["status"], "REJECTED")
+                self.assertIn("INVALID_EXTERNAL_URL", _error_codes(report))
+
+    def test_external_url_malformed_values_do_not_raise_through_validate_receipt(self) -> None:
+        malformed_urls = [
+            "https://example.org:abc/x",  # non-numeric port
+            "https://@/x",  # blank host
+            "https://[::1/x",  # malformed IPv6 (missing closing bracket)
+        ]
+        for malformed_url in malformed_urls:
+            with self.subTest(malformed_url=malformed_url), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["url"] = malformed_url
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                self.assertEqual(report["status"], "REJECTED")
+                self.assertIn("INVALID_EXTERNAL_URL", _error_codes(report))
+
+    def test_external_url_preserves_valid_http_https_port_and_bracketed_ipv6(self) -> None:
+        good_urls = [
+            "http://example.org/x",
+            "https://example.org:8443/x",
+            "https://[2001:db8::1]:8080/x",
+        ]
+        for good_url in good_urls:
+            with self.subTest(good_url=good_url), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["url"] = good_url
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                self.assertEqual(report["status"], "VALID_COMPLETE")
+                self.assertNotIn("INVALID_EXTERNAL_URL", _error_codes(report))
+
     def test_rejects_verified_status_with_gaps_and_journey_missing_mapped_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

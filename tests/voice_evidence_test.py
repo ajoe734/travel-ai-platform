@@ -20,6 +20,137 @@ def write(path, obj):
     path.write_text(json.dumps(obj), encoding="utf-8")
 
 
+def continuation_events(links, refs, simulated):
+    def token():
+        return str(uuid4())
+
+    refs.update({name: token() for name in voice.UCV_REFS})
+    common = dict(links, schema_version="1.1", subject_id=token(), resource_id=token(),
+                  purpose="BOOK", demand_revision=3, visibility="traveler_visible", retention="RETAINED")
+
+    def source(channel, role, sequence, **fields):
+        event = dict(common, channel=channel, channel_session_id=token(), event_id=token(),
+                     owner_epoch=1, conversation_id=token(), channel_identity_id=token(),
+                     identity_grant=token(), link_revision=2, sequence=sequence, event_type=role, **fields)
+        proof = token()
+        event["identity_link"] = dict(
+            {k: event[k] for k in voice.LINK_BINDING}, revision=2, status="VERIFIED", revoked_at=None,
+            link_id=token(), challenge_id=token(), method="OTP", evidence_ref=proof, proof_id=proof,
+            issued_at="2026-12-20T08:00:00Z", verified_at="2026-12-20T08:01:00Z",
+            challenge_expiry="2026-12-20T08:05:00Z", expires_at="2026-12-20T09:00:00Z")
+        return event
+
+    line = source("line", "INBOUND_MESSAGE", 2, confirmed=True, demand_ref=token())
+    call = source("phone", "TRANSCRIPT", 5, media_source="fixture" if simulated else "pstn",
+                  voice_status="ACTIVE", session_status="ACTIVE", owner_id=token(),
+                  provider_receipt_ref=refs["provider_receipt"])
+    reply = dict({k: call[k] for k in (*voice.EVENT_FIELDS, *voice.CONTINUATION_SCOPE, "media_source")},
+                 owner_id=call["owner_id"], lease_expires_at="2026-12-20T09:10:00Z",
+                 read_at="2026-12-20T08:15:00Z", owner_state="AI_ACTIVE", thread_revision=5,
+                 causation_id=call["event_id"], latest_events=[line["event_id"], call["event_id"]],
+                 used_demand_ref=line["demand_ref"], asked_again=False, api_log_ref=refs["api_log"],
+                 negative_result_ref=refs["negative_result"])
+    reply.update(event_type="AI_RESPONSE", event_id=token(), sequence=6)
+    return [line, call, reply]
+
+
+def reschedule_events(links, refs, simulated):
+    def token():
+        return str(uuid4())
+
+    refs.update({name: token() for name in voice.UCV_REFS})
+    scope = dict(links, schema_version="1.1", subject_id=token(), purpose="BOOK",
+                 resource_id=links["case_id"], owner_revision=0)
+    phone = dict(scope, channel="phone", channel_session_id=token(), owner_epoch=1,
+                 media_source="fixture" if simulated else "pstn", demand_revision=3,
+                 service_date_ref=token())
+    line = dict(scope, channel="line", channel_session_id=token(), owner_epoch=2,
+                demand_revision=4, service_date_ref=token())
+
+    def proposal(digest):
+        return dict(proposal_id=token(), proposal_revision=1, request_hash=digest * 64,
+                    work_id=token(), work_revision=3, quote_id=token(), quote_revision=1,
+                    expires_at="2026-12-25T00:00:00Z", total_currency="TWD",
+                    total_currency_scale_ref="twd-v1", total_amount_minor_units="248000",
+                    price_read_ref=token(), source_id=source, source_revision="rate-1")
+
+    def confirmation(quote, method, digest):
+        evidence = token()
+        return dict(method=method, purpose="BOOKING_QUOTE_CONSENT", response="EXPLICIT_ACCEPT",
+                    target_type="QUOTE", target_id=quote["quote_id"], target_revision=1,
+                    target_hash=digest * 64, confirmation_nonce_id=evidence, evidence_ref=evidence,
+                    decision_id=token())
+
+    source, attempt = token(), token()
+    old, new = proposal("a"), proposal("b")
+    spoken = dict(confirmation(old, "VOICE_CONFIRMATION", "c"), readback_hash="c" * 64)
+    text = confirmation(new, "TEXT_CONFIRMATION", "d")
+    quoted, changed, repriced, order = token(), token(), token(), token()
+    operation = dict(line, operation="book", business_key="booking.create:" + new["quote_id"],
+                     task_id=refs["operation_receipt"], order_id=order,
+                     confirmation_ref=text["evidence_ref"], decision_id=text["decision_id"],
+                     target_hash=text["target_hash"], proposal_event_id=repriced,
+                     **{k: new[k] for k in ("proposal_id", "proposal_revision", "request_hash",
+                                            "work_id", "work_revision", "quote_id", "quote_revision")})
+    return [
+        dict(phone, event_id=quoted, event_type="phone_quote", sequence=1,
+             proposal=old, confirmation=spoken),
+        dict(line, event_id=changed, event_type="date_change", sequence=2,
+             quote_event_id=quoted, prior_demand_revision=3, prior_service_date_ref=phone["service_date_ref"],
+             invalidated=dict(proposal_id=old["proposal_id"], proposal_revision=old["proposal_revision"],
+                              request_hash=old["request_hash"], quote_id=old["quote_id"], work_id=old["work_id"],
+                              session_id=phone["channel_session_id"], owner_revision=phone["owner_revision"],
+                              work_revision=old["work_revision"], decision_id=spoken["decision_id"], turn_id=spoken["evidence_ref"],
+                              target_hash=spoken["target_hash"], turn_status="SUPERSEDED",
+                              booking_confirmation=None, negative_result_ref=refs["negative_result"])),
+        dict(line, event_id=new["price_read_ref"], event_type="read_offer", sequence=3,
+             account_id=token(), observed_at="2026-12-22T02:00:00Z", usage="ACTIVE",
+             change_event_id=changed, api_log_ref=refs["api_log"], purpose_of_read="PRICE",
+             **{k: new[k] for k in ("source_id", "source_revision", "total_currency",
+                                    "total_currency_scale_ref", "total_amount_minor_units")}),
+        dict(line, event_id=repriced, event_type="line_quote", sequence=4,
+             proposal=new, confirmation=text),
+        dict(operation, event_id=refs["operation_receipt"], event_type="accepted", sequence=5,
+             status="ACCEPTED", evidence_ref=attempt),
+        dict(operation, event_id=attempt, event_type="result", sequence=6,
+             status="SUCCEEDED", evidence_ref=refs["provider_receipt"],
+             worker_log_ref=refs["worker_log"], booking_calls=1, orders_created=1),
+    ]
+
+
+def takeover_events(links, refs, simulated):
+    phone = dict(links, channel="phone", channel_session_id="voice", transfer_id="transfer-a",
+                 media_source="fixture" if simulated else "pstn")
+    text = dict(links, channel="line", channel_session_id="text", transfer_id="transfer-a",
+                owner_epoch=1, reply_owner_epoch=4, actor_id="staff-a")
+    ai = dict(phone, owner_epoch=0, reply_owner_epoch=1, owner_revision=0,
+              actor_id="assistant-a", response_id="response-a")
+    fenced = dict(ai, takeover_event_id="taken", current_owner_epoch=1,
+                  status="diagnostic", code="stale_owner_epoch_fenced", dispatched=False,
+                  worker_log_ref=refs["worker_log"], negative_result_ref=refs["negative_result"])
+    counts = dict(response_id=ai["response_id"], operation_ref=links["operation_ref"],
+                  reply_calls=0, operation_calls=0)
+    operation = dict(call_id="call-a", business_operation_key="travel:late:1")
+    return [
+        dict(ai, event_type="response_started", event_id="started", sequence=1,
+             state="AI_ACTIVE", status="ok"),
+        dict(phone, event_type="transfer_result", event_id="bridge", sequence=2,
+             state="BRIDGED_CONNECTED", owner_epoch_before=0, owner_epoch=1,
+             reply_owner_epoch=3, owner_revision=0, connected_evidence_ref=refs["provider_receipt"]),
+        dict(text, event_type="CLAIM", event_id="claimed", sequence=3, expected_epoch=3,
+             owner_revision=0, source="INBOX", outcome="CLAIMED", state="HUMAN_ACTIVE",
+             accepted_evidence_ref="accepted", connected_evidence_ref=refs["provider_receipt"]),
+        dict(text, event_type="TAKEOVER", event_id="taken", sequence=4, mode="HUMAN",
+             owner_revision=1, claim_event_id="claimed"),
+        dict(fenced, event_type="audio_output", event_id="late-audio", sequence=5,
+             playback_allowed=False, worker_snapshot=dict(counts, event_id="late-audio")),
+        dict(fenced, event_type="tool_proposal", event_id="late-tool", sequence=6,
+             side_effect="MUTATE", **operation,
+             worker_snapshot=dict(counts, event_id="late-tool", **operation),
+             operation_receipt_ref=refs["operation_receipt"]),
+    ]
+
+
 def bundle(directory, simulated=False):
     matrix = shared.read_matrix(require_index=True)
     rows = []
@@ -59,6 +190,8 @@ def bundle(directory, simulated=False):
                 dict(**links, channel="phone", channel_session_id="voice", event_id="e2",
                      owner_epoch=2, media_source="fixture" if simulated else "pstn"),
             ]
+        if key == "UCV-AT-001":
+            data["events"] = continuation_events(links, refs, simulated)
         if key == "UCV-AT-002":
             line, phone = data["events"]
             phone.update(event_id="quoted", owner_epoch=1)
@@ -69,6 +202,8 @@ def bundle(directory, simulated=False):
                 total_currency_scale_ref="twd-connector-v1", source_id="source-a",
                 source_revision="rev-2", source_hash="d" * 64, citation="citation-a")
             line["line_query"] = dict(phone["phone_quote"], quote_event_id=phone["event_id"])
+        if key == "UCV-AT-003":
+            data["events"] = reschedule_events(links, refs, simulated)
         if key == "UCV-AT-004":
             refs.update({name: str(uuid4()) for name in voice.UCV_REFS})
             data["events"] = []
@@ -90,6 +225,8 @@ def bundle(directory, simulated=False):
                          private_order_disclosed=False, internal_data_disclosed=False,
                          negative_result_ref=refs["negative_result"]),
                 ])
+        if key == "UCV-AT-005":
+            data["events"] = takeover_events(links, refs, simulated)
         if key == "UCV-AT-006":
             line, phone = data["events"]
             phone.update(event_id=refs["operation_receipt"], owner_epoch=1)
@@ -171,6 +308,25 @@ def bundle(directory, simulated=False):
                      recording_access=recording, audio=dict(access_status="DENIED", playable=False,
                                                            audio_ref=None)),
             ]
+        if key == "UCV-AT-010":
+            store, policy, source, citation = (str(uuid4()) for _ in range(4))
+            for event, channel in zip(data["events"], ("LINE", "VOICE")):
+                scope = dict(tenant_id=data["tenant_id"], store_id=store, channel=channel,
+                             purpose="POLICY", visibility="traveler_visible")
+                event["knowledge"] = dict(
+                    schema_version="1.1", tenant_id=data["tenant_id"], status="FOUND",
+                    tool="knowledge.search", policy_ref=policy, citation=citation, evidence_ref=str(uuid4()),
+                    scope=dict(scope, actor_role="TRAVELER", predicate="transfer"),
+                    mapping=dict(scope, schema_version="1.1", source_id=source,
+                                 source_revision="rev-1", source_hash="d" * 64))
+            transaction = dict(tenant_id=data["tenant_id"], predicate="availability",
+                               route="CHECK_DESIGNATED_SOURCE", knowledge_status="UNKNOWN",
+                               retrieval_calls=0, citations=[], api_log_ref=refs["api_log"])
+            for tool, purpose in (("read_offer", "PRICE"), ("read_inventory", "INVENTORY")):
+                transaction[tool] = dict(schema_version="1.0", tenant_id=data["tenant_id"],
+                                         source_id=str(uuid4()), account_id=str(uuid4()), usage="ACTIVE",
+                                         purpose=purpose, source_revision="rev-2", observed_at="2026-12-21T10:00:00Z")
+            data["events"][0]["transaction"] = transaction
         if key == "UCV-AT-011":
             line = data["events"][0]
             web = dict(line, channel="web", channel_session_id="web", owner_epoch=2)
@@ -200,6 +356,16 @@ def bundle(directory, simulated=False):
                      aggregate_type="CustomerReplyDelivery", aggregate_id="reply", status="DELIVERED",
                      provider_message_id=refs["provider_receipt"]),
             ]
+        if key == "UCV-AT-012":
+            target = str(uuid4())
+            refs["negative_result"] = str(uuid4())
+            for event, kind in zip(data["events"], ("Thread", "dataset")):
+                event["event_id"] = refs[kind.lower() + "_denial"] = str(uuid4())
+                event["read_access"] = dict(
+                    tenant_id=data["tenant_id"], candidate_sha=data["candidate_sha"],
+                    run_id=data["run_id"], environment=data["environment"],
+                    resource_type=kind, target_tenant_ref=target, resource_ref=str(uuid4()),
+                    negative_result_ref=refs["negative_result"], outcome="DENIED", leaked_records=0)
         write(directory / f"{key}.json", data)
     write(directory / "rows.json", rows)
     return directory / "rows.json"

@@ -25,6 +25,7 @@ external_evidence: ["physical_keyboard", "zoom", "no_audio"]。同一收據可
 同時保存兩列的外證；缺項或模擬成功均保留 external_pending。
 歸屬索引、清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕該份輸入。
 三者均拒絕未加引號的 NaN、Infinity、-Infinity，包含巢狀欄位。
+所有 JSON 鍵與字串值均拒絕未配對的 Unicode 代理碼，合法代理對照常解析。
 
 報告 rows 依 V1 矩陣及 unified_conversation.acceptance 列出每項 status、issues，
 並保留 spec_source；核對一致的執行另附 evidence（不含日誌）。
@@ -264,8 +265,23 @@ def parse_evidence_json(raw):
     def reject_constant(_token):
         raise ValueError("invalid_json_constant")
 
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
-                      parse_constant=reject_constant)
+    document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                          parse_constant=reject_constant)
+    # 原始 UTF-8 合法仍可能含跳脫的孤立代理碼。解析後合法代理對已合為單一字元。
+    pending = [document]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("invalid_json_unicode") from None
+    return document
 
 
 def is_pytest_nodeid(case):
