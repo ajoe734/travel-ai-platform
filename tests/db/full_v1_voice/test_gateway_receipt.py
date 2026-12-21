@@ -33,7 +33,11 @@ def admitted_gateway(*, tenant_id, thread_id, case_id, business_key):
             correlation_ref=request.trusted_context.provider_call_id, operation_ref="operation-1",
             business_operation_key=request.trusted_context.business_operation_key,
             reconciliation_token="reconcile:operation-1", data={}, error_code=None,
-            error_message=None, retryable=True, evidence_refs=(),
+            # The formal boundary publishes its generated execution reference
+            # as a dispatch evidence alias.  A reconnect must use that alias
+            # to read the already-created receipt, not synthesize an alias.
+            error_message=None, retryable=True,
+            evidence_refs=(f"dispatch:{request.trusted_context.execution_ref}",),
             source_connection_generation=request.trusted_context.connection_generation,
         )
 
@@ -122,16 +126,45 @@ def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn,
             voice_session_id=session["id"], gateway_voice_session_id="gateway-session",
             principal_grant_ref="pgrant:gateway-session:e1", owner_epoch=1,
         )
+        # A distinct local VOICE session in the same Thread/Case is not a
+        # substitute for the original gateway session.  Its provider binding
+        # is authoritative even though every other local relation is shared.
+        local_b = VoiceService().create_thread_bound_session(
+            conn,
+            binding=replace(trusted, external_ref="gateway:receipt:b", provider_ref="gateway-session-b"),
+            transport="WEBRTC", provider_session_ref="gateway-session-b",
+            recording_policy={}, recording_notice_given=False,
+        )
+        local_b_with_gateway_a = replace(binding, voice_session_id=local_b["id"])
+        receipt_binding = {
+            "gateway_voice_session_id": "gateway-session",
+            "principal_grant_ref": "pgrant:gateway-session:e1",
+            "owner_epoch": 1,
+        }
+        wrong_tool = execution_repository.create_execution_task(
+            conn, tenant_id=ids["store"], task_id=uid(), work_id=work_id, kind="SINGLE",
+            operation="booking.cancel", business_key=task["business_key"], request_hash="b" * 64,
+            request_snapshot={"voice_gateway_receipt_binding": receipt_binding},
+            postcondition_version="1", postcondition={},
+        )
+        wrong_key = execution_repository.create_execution_task(
+            conn, tenant_id=ids["store"], task_id=uid(), work_id=work_id, kind="SINGLE",
+            operation="booking.create", business_key="booking:create:other", request_hash="c" * 64,
+            request_snapshot={"voice_gateway_receipt_binding": receipt_binding},
+            postcondition_version="1", postcondition={},
+        )
         # None of the caller-visible binding fields are authority.  A rejected
         # reconnect must leave both the timeline and the already-dispatched
         # gateway operation untouched.
         rejected = (
+            (local_b_with_gateway_a, task_id),
             (replace(binding, gateway_voice_session_id="gateway-other"), task_id),
             (replace(binding, principal_grant_ref="pgrant:other:e1"), task_id),
-            (replace(binding, owner_epoch=2), task_id),
             (replace(binding, account_id=uid()), task_id),
             (replace(binding, case_id=uid()), task_id),
             (binding, uid()),
+            (binding, wrong_tool["id"]),
+            (binding, wrong_key["id"]),
         )
         for rejected_binding, rejected_task_id in rejected:
             with pytest.raises((PermissionError, ValueError)):
@@ -158,6 +191,13 @@ def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn,
             (ids["store"], thread),
         ).fetchone()
         assert (actor_id, owner_revision) == (VOICE_GATEWAY_SYSTEM_ACTOR_ID, task["owner_revision"])
+        event_task, event_key = conn.execute(
+            "SELECT envelope->'task',envelope->>'business_key' "
+            "FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+            (ids["store"], thread),
+        ).fetchone()
+        assert event_task == {"tenant_id": ids["store"], "id": task_id}
+        assert event_key == task["business_key"]
         # The formal boundary preserves the source generation on the original
         # receipt after a disconnect/reconnect.  It must not dispatch again.
         assert gateway.disconnect_session(
@@ -189,3 +229,27 @@ def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn,
             voice_session_id="gateway-session", conversation_thread_id=thread,
             case_id=ids["case"], principal_grant_ref="pgrant:gateway-session:e1",
         ).to_dict()["source_connection_generation"] == 1
+    # A real, newer active lease cannot authorize receipt projection for the
+    # task's immutable epoch-1 snapshot.  This happens after the replay check
+    # so the latter can exercise the original valid binding on a fresh DB
+    # connection.
+    with db.connect(app_database_url) as epoch_changed, full_v1.store_transaction(
+            epoch_changed, tenant_id=ids["store"], actor_id=actor):
+        epoch_changed.execute(
+            "INSERT INTO reply_lease VALUES (%s,%s,2,%s,'AI_ACTIVE',clock_timestamp()+interval '1 hour',NULL,NULL,NULL)",
+            (ids["store"], thread, actor),
+        )
+        with pytest.raises(PermissionError, match="operation authority"):
+            VoiceService().project_gateway_receipt(
+                epoch_changed, gateway=gateway, binding=replace(binding, owner_epoch=2),
+                operation_ref="operation-1", task_id=task_id,
+            )
+        assert epoch_changed.execute(
+            "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+            (ids["store"], thread),
+        ).fetchone() == (1,)
+        assert epoch_changed.execute(
+            "SELECT count(*) FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s AND event_type='TOOL_RECEIPT'",
+            (ids["store"], thread),
+        ).fetchone() == (1,)
+        assert len(executor_calls) == 1
