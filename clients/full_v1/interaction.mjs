@@ -18,15 +18,22 @@ function decisionInfo(value) {
 // 只能用操作本身已經是永久事實的欄位核對。回傳三種形狀之一：
 // - 'RESOLVED'：強證據（append-only 的事件 id 命中），單次讀到即可立即解除，因為這類事實一旦
 //   出現不會再消失。
-// - { weak: 'RESOLVED' | 'CLEARED' }：弱證據（claim／release 只能比對 owner_epoch／state 的
-//   形狀，無法比對是否真的是本人——/v1/context 不含 actor_id，見已知缺口；reply 的「查無事件」
+// - { weak: 'RESOLVED' | 'CLEARED', owner }：弱證據（claim／release 只能比對 owner_epoch／state
+//   的形狀，無法比對是否真的是本人——/v1/context 不含 actor_id，見已知缺口；reply 的「查無事件」
 //   也只能證明「目前還沒看到」，不能證明「以後也不會出現」，因為逾時的原請求可能稍後才真正落地）。
-//   這類結果只在同一個方向連續被兩次重整各自獨立重新讀取後才生效，避免「剛好重整時原請求還在
-//   路上」被誤判為確定結果；任何一次重整改變了方向都會重置確認次數，維持卡住。但無論重整幾次，
-//   任何有限次數的輪詢都無法排除「原請求比這些輪詢全部加起來還慢」的可能——這是這個機制本身
-//   承認的殘留機率，不能靠加大次數徹底消除。真正讓「之後允許重送」安全的不是這個輪詢機制本身，
-//   是 Interaction#lastAttempt：重送同一份內容時沿用同一把 Idempotency-Key，即使原逾時請求其實
-//   稍後才真正落地，伺服器既有的鍵去重（claim／release 的 'replayed event'、reply 的
+//   這類結果只在同一個方向、且 header.ownership.owner.id 也相同，連續被兩次重整各自獨立重新讀取
+//   後才生效，避免「剛好重整時原請求還在路上」被誤判為確定結果；任何一次重整改變了方向或 owner
+//   都會重置確認次數，維持卡住——owner 不同代表這兩次觀察到的不是同一個租約轉移（例如相同
+//   Case/Work 下別人先一步取得或釋放了租約，只是恰好造成一模一樣的 owner_epoch／state 轉移
+//   形狀；見 thread-workbench.mjs 的 continuationApplied 說明），不能把它們湊成「同一次操作的
+//   兩次確認」。owner 仍然只是用來偵測「兩次觀察其實不是同一回事」的一致性檢查，不是身分核對
+//   （沒有 actor_id 可核對是不是本人）：若 owner 本身連續兩次都不變，目前仍無法分辨這是本次操作
+//   真的生效、還是別人剛好也取得了同一個轉移形狀且一樣穩定——這部分殘留風險只能靠伺服器新增
+//   可核對原操作與 actor 的服務契約解決（已知缺口，見本檔 #load 呼叫處與 timeline.md）。但無論
+//   重整幾次，任何有限次數的輪詢都無法排除「原請求比這些輪詢全部加起來還慢」的可能——這是這個
+//   機制本身承認的殘留機率，不能靠加大次數徹底消除。真正讓「之後允許重送」安全的不是這個輪詢
+//   機制本身，是 Interaction#lastAttempt：重送同一份內容時沿用同一把 Idempotency-Key，即使原
+//   逾時請求其實稍後才真正落地，伺服器既有的鍵去重（claim／release 的 'replayed event'、reply 的
 //   'duplicate reply'，均為 409）也只會讓重送拿到一個乾淨的衝突通知，不會造成兩筆真正的事件。
 // - undefined：維持既有 verify/reconcile 攔阻——transfer 永遠回傳 undefined。
 //   sessions[].connection_status 只反映「目前是否接通」，不區分這是轉接前就存在的既有接通，
@@ -44,24 +51,29 @@ function threadReconciliation(pending, data) {
   if (pending.action === 'transfer') return undefined;
   const epoch = pending.body?.expected_epoch;
   if (!Number.isSafeInteger(epoch)) return undefined;
+  const owner = ownership.owner?.id;
   if (pending.action === 'claim') {
-    if (ownership.owner_epoch === epoch + 1 && ownership.state === 'HUMAN_ACTIVE') return { weak: 'RESOLVED' };
-    if (ownership.owner_epoch === epoch && ownership.state !== 'HUMAN_ACTIVE') return { weak: 'CLEARED' };
+    if (ownership.owner_epoch === epoch + 1 && ownership.state === 'HUMAN_ACTIVE') return { weak: 'RESOLVED', owner };
+    if (ownership.owner_epoch === epoch && ownership.state !== 'HUMAN_ACTIVE') return { weak: 'CLEARED', owner };
   }
   if (pending.action === 'release') {
-    if (ownership.owner_epoch === epoch + 1 && ownership.state === 'AI_RESUME_PENDING') return { weak: 'RESOLVED' };
-    if (ownership.owner_epoch === epoch && ownership.state === 'HUMAN_ACTIVE') return { weak: 'CLEARED' };
+    if (ownership.owner_epoch === epoch + 1 && ownership.state === 'AI_RESUME_PENDING') return { weak: 'RESOLVED', owner };
+    if (ownership.owner_epoch === epoch && ownership.state === 'HUMAN_ACTIVE') return { weak: 'CLEARED', owner };
   }
   return undefined;
 }
 
-// 弱證據需要連續兩次方向一致的重整才算數；任何一次改變方向都代表上一次的觀察只是過渡態，重置計數。
+// 弱證據需要連續兩次方向一致、且 owner 也一致的重整才算數；任何一次改變方向或 owner 都代表上一次
+// 的觀察只是過渡態（或根本是另一次無關的租約轉移），重置計數，不能湊成「同一次操作的兩次確認」。
 const THREAD_WEAK_CONFIRMATIONS = 2;
 function confirmWeak(pending, outcome) {
-  if (!outcome || typeof outcome !== 'object') return { settled: outcome, pending: { ...pending, weak: undefined, confirmed: 0 } };
-  const confirmed = pending.weak === outcome.weak ? pending.confirmed + 1 : 1;
-  if (confirmed >= THREAD_WEAK_CONFIRMATIONS) return { settled: outcome.weak, pending: { ...pending, weak: undefined, confirmed: 0 } };
-  return { settled: undefined, pending: { ...pending, weak: outcome.weak, confirmed } };
+  if (!outcome || typeof outcome !== 'object') return { settled: outcome, pending: { ...pending, weak: undefined, owner: undefined, confirmed: 0 } };
+  const sameObservation = pending.weak === outcome.weak && pending.owner === outcome.owner;
+  const confirmed = sameObservation ? pending.confirmed + 1 : 1;
+  if (confirmed >= THREAD_WEAK_CONFIRMATIONS) {
+    return { settled: outcome.weak, pending: { ...pending, weak: undefined, owner: undefined, confirmed: 0 } };
+  }
+  return { settled: undefined, pending: { ...pending, weak: outcome.weak, owner: outcome.owner, confirmed } };
 }
 
 function projection(group, result, context) {

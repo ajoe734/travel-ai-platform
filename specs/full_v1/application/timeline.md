@@ -249,6 +249,51 @@ conversation state（依 UCV-10 單一 writer 限制）。暫無正式視覺稿�
 >    查核記錄），說明與行號同上一輪、未再重複列出；這些端點不在本卡 `write_scopes` 內，用戶端
 >    已是目前資料能給的全部忠實呈現，無法再透過用戶端修改消除。
 
+> 修訂（Codex 九輪獨審 PR #412 退修）：
+> 1. **P0 human_workflow（`confirmWeak()` 的兩次確認沒有核對 owner，無原操作證據仍自動續辦）**：
+>    八輪為止的弱證據確認只比對 `owner_epoch`／`state` 的轉移形狀是否連續兩次一致，從未核對
+>    `header.ownership.owner.id` 本身是否一致。相同 Case/Work 下，若在我們自己這次 `claim`／
+>    `release` 逾時查核期間，另一位員工先一步取得或釋放了同一個 Thread 的租約，造成的
+>    `owner_epoch`／`state` 轉移形狀跟我們自己那次操作若生效時完全相同，但兩次重整觀察到的
+>    `owner.id` 不同（第一次是我們自己那次請求造成的 `owner`，第二次已經換成別人）——先前的
+>    `confirmWeak()` 仍會把這兩次不相干的觀察湊成「同一個方向連續兩次」而判定弱 `RESOLVED`，
+>    `thread-workbench.mjs` 的 `continuationApplied()` 接著對一個其實不是我們自己造成的轉移
+>    自動續辦 `work.take-over`。最小重現：
+>    `tests/full_v1_interaction/thread_workbench_dom.test.mjs`「claim 送出後回應遺失（逾時），
+>    相同 Case/Work 下別人先接手，兩次重整觀察到的 owner 不同…」——先在八輪（修正前）的
+>    `threadReconciliation()`／`confirmWeak()` 上跑過，實測 `takeOverCalls === 1`（誤續辦），
+>    與 Codex 回報的現象一致，確認重現後再套用修正；`release` 側的對稱案例同一檔案新增，重現
+>    結果相同。修正為 `threadReconciliation()` 回傳的弱證據物件一併帶上這次讀到的
+>    `ownership.owner?.id`，`confirmWeak()` 的「同一個方向」判準改成同時要求 `weak` 標籤**與**
+>    `owner` 都連續兩次一致，任一項改變都重置確認次數（視為過渡態或另一次不相干的租約轉移，
+>    不是同一次操作的兩次確認）——不是身分核對本身（仍然沒有 `actor_id` 可比對是不是本人，見
+>    下方已知缺口），只偵測「這兩次觀察其實不是同一回事」這個用戶端自己可判定的一致性訊號。
+>    修正後重跑上述兩個最小重現案例，`takeOverCalls`／`returnToAiCalls` 均為 0，查核入口與
+>    人工填寫的接手原因／交還摘要仍保留，不續送（`claimAttempts`／不重送 `release` 本身維持
+>    原有行為）、不清除 `pending`。
+>    **殘留限制（不在本輪宣稱解決）**：若別人取得的 `owner` 在我們還沒確認之前就已經**穩定**
+>    （連續兩次重整都觀察到同一個「別人的」`owner`，從一開始就沒有經過跟我們自己那次請求一致
+>    的過渡期），用戶端仍無法分辨這是不是本人——這與既有
+>    `tests/full_v1_interaction/thread_timeline.test.mjs`「claim 他人搶接」案例文件化的缺口是
+>    同一道理（該案例的 `owner` 從第一次讀取就穩定是 `other-staff`，不是本輪處理的「兩次觀察
+>    之間發生變化」子情境），本輪不重複宣稱解決、也不下修該案例既有的已知缺口註記。完整解法仍是
+>    下方「已知缺口（claim／release 的身分對應）」要求的 `/v1/context` 補 `actor_id`。
+> 2. **已知缺口（連續第七輪未解，`timeline_projection`／`access_controls`／`human_workflow` 交接
+>    受管內容與逐次轉接結果，再次請求 Supervisor 協調擴大 scope 或另立任務）**：`events[].
+>    content_ref`（正文／逐字稿文字）、`audio_ref`（可下載播放）、`/v1/context` 的 `actor_id`、
+>    `transfer` 的逐次嘗試可查核記錄——四項伺服器端缺口連續七輪（四～九輪）在本文件重複列出、
+>    均已附上具體檔案與行號，用戶端現有程式碼已是目前資料能給的全部忠實呈現（誠實標示「有/無
+>    內容」「可播放／不可播放＋原因」「上次轉接結果」，不杜撰看不到的正文、逐字稿或收據），
+>    不在本卡 `write_scopes`（`clients/full_v1/`、`tests/full_v1_interaction/`、
+>    `docs/sd/full-v1-interaction-contract.md`、`specs/full_v1/application/timeline.md`）內，
+>    無法再透過用戶端修改消除。這不是用戶端遺漏接線、是缺少可讀的伺服器端點；在對應服務契約
+>    （`services/conversations/timeline_projection.py`、`services/application/threads.py`、
+>    `services/application/http.py`）新增之前，本卡在 `timeline_projection`／`access_controls`
+>    兩項驗收上已達用戶端可達成的上限。請 Supervisor 明確決定：(a) 擴大本卡或另立新卡的
+>    `write_scopes` 涵蓋上述 `services/` 檔案並指定單一寫入者，或 (b) 將這兩項驗收的「實際接通
+>    受管內容服務」部分正式移交 `VOICE-E2E-TRAVEL-01`，僅保留「用戶端對現有欄位忠實呈現且不
+>    杜撰」作為本卡可驗收的範圍——兩者擇一，不再於本卡重複退回相同、已知無法由用戶端修正的缺口。
+
 ## 用戶端讀取面
 
 `clients/full_v1/interaction.mjs` 的 `Interaction` 以 `route = { group: 'thread', id: threadId }`
@@ -397,16 +442,23 @@ Thread 的回覆租約（`reply_lease`），不會變更 Case／Work 的 `curren
     `owner_epoch === expected_epoch 且 state === 'HUMAN_ACTIVE'`（租約完全沒有變化）→ 弱 `CLEARED`。
   - `reply` 查無事件 → 弱 `CLEARED`。
   - 其餘情形（epoch 已前進但狀態組合與預期不符）維持 `undefined`，不解除 `CHECK_ORIGINAL`。
-  弱證據只在**連續兩次重整各自獨立重新讀取、觀察到同一個方向**後才真正生效（解除 `pending`、
-  允許換新 key 重送或恢復正常操作）；任何一次重整改變了方向（例如第一次看起來未套用、第二次
-  卻看起來已完成——代表原請求就是在這兩次重整之間才真正落地）都會重置確認次數，維持卡住，不
-  假裝已有確定結果。這個確認視窗只是降低、不是消除「剛好重整時原請求還在路上」被誤判的機率；
+  弱證據只在**連續兩次重整各自獨立重新讀取、觀察到同一個方向、且 `header.ownership.owner.id`
+  也相同**後才真正生效（解除 `pending`、允許換新 key 重送或恢復正常操作）；任何一次重整改變了
+  方向或 `owner`（例如第一次看起來未套用、第二次卻看起來已完成——代表原請求就是在這兩次重整
+  之間才真正落地；或者方向沒變但 `owner` 換了人——代表這兩次觀察其實是兩次不相干的租約轉移，
+  不是同一次操作的兩次確認，見「九輪」條目）都會重置確認次數，維持卡住，不假裝已有確定結果。
+  這個確認視窗只是降低、不是消除「剛好重整時原請求還在路上」被誤判的機率；
   `tests/full_v1_interaction/thread_timeline.test.mjs` 的「claim／reply 延遲提交」「claim 他人
   搶接」等案例覆蓋了這個行為與其殘留限制。
 - **已知缺口（claim／release 的身分對應）**：`/v1/context` 目前只回傳
   `tenant_id`／`subject_kind`／`capabilities`，不含呼叫者自己的 `actor_id`
   （`services/application/http.py:_dispatch` 的 `v1/context` 分支），用戶端因此無法比對
-  `header.ownership.owner.id` 是不是「我自己」。`owner_epoch+state` 的核對已經是在不新增伺服器
+  `header.ownership.owner.id` 是不是「我自己」。`confirmWeak()` 要求 `owner.id` 連續兩次一致
+  （見上方「九輪」修訂）只能偵測「這兩次觀察其實不是同一回事」，不是身分核對本身——若別人取得
+  的 `owner` 從第一次重整開始就已經穩定（兩次都是同一個「別人的」`owner`，中間沒有經過跟我們
+  自己那次請求一致的過渡期，見 `thread_timeline.test.mjs`「claim 他人搶接」案例），用戶端仍
+  無法分辨這是不是本人，仍會被判定為弱 `RESOLVED`。`owner_epoch+state`（＋`owner` 連續一致）的
+  核對已經是在不新增伺服器
   呼叫、不更動 `/v1/context` 的前提下能做到的最強查核；理論上仍存在「另一位員工剛好在同一個
   epoch 轉移上搶先成功」而被誤判為 `RESOLVED` 的極小機率缺口（兩個分支都要求前後 `state` 轉移
   形狀完全吻合，但不驗證 owner 身分）。修正需要在 `/v1/context` 增加 `actor_id`
