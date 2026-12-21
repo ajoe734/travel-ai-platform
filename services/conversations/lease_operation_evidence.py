@@ -131,16 +131,17 @@ def read_lease_operation_evidence(
     # 恰好等於另一次真正轉移的 resulting_epoch），排除在外才不會誤判為衝突。
     # jsonb 保留輸入時的數字格式（PostgreSQL 16 文件 §8.14.1），同一數值可能
     # 以 4 或 4.0 等不同字面出現；比對須按數值等價，不能用 ``payload ->> ...``
-    # 的純文字比較，否則不同字面會被誤判為「沒有衝突」。只在確認該欄位本身
-    # 是 JSON number（``jsonb_typeof`` = 'number'）才轉成 numeric 比較數值，
-    # 避免對不可信的非數字文字做轉型而中止目前交易。
+    # 的純文字比較，否則不同字面會被誤判為「沒有衝突」。改以 jsonb 本身的
+    # 等價比較（``payload -> 'owner_epoch'`` 對 ``to_jsonb(...::numeric)``），
+    # 不對不可信的 payload 文字做任何轉型；WHERE 子句求值順序不保證
+    # （PostgreSQL 16 §4.2.14），用型別檢查「保護」文字轉型一樣可能先轉型而
+    # 中止交易，這裡完全避開轉型，型別或數值不符時單純比較結果為 false。
     if conn.execute(
             """SELECT 1 FROM outbox_event
                WHERE tenant_id = %s AND aggregate_type = 'Thread' AND aggregate_id = %s
                  AND event_type = 'Thread.LeaseEvent' AND payload ->> 'event_id' <> %s
                  AND payload ->> 'kind' NOT IN ('BUSY', 'NO_ANSWER', 'DISCONNECT')
-                 AND jsonb_typeof(payload -> 'owner_epoch') = 'number'
-                 AND (payload ->> 'owner_epoch')::numeric = %s::numeric
+                 AND (payload -> 'owner_epoch') = to_jsonb(%s::numeric)
                LIMIT 1""",
             (tenant_id, thread_id, event_id, resulting_epoch),
     ).fetchone():
