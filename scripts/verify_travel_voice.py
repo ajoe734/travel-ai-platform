@@ -31,6 +31,13 @@ matched_contact_ref 表示同次比對的相等代碼。source_event_id 對來�
 Receipt 必須 CREATED 且無 continuation。denials 按 require_identity_access
 各私有類別記錄 IdentityLinkDenied。另列合併與實際揭露結果，均須為 false。
 事件分類及結果摘要僅供離線收證，不含原文、訂單內容或內部備註。
+UCV-AT-005 依 TAKEOVER_FIELDS 順序摘錄同次轉接，sequence 為旅程順序。
+response_started 保存 AI 原始版本，transfer_result 保存閘道接通結果。
+文字 INBOX CLAIM 摘錄 Thread 經 REQUEST、QUEUE 後的租約，TAKEOVER 為 Case 接手。
+owner_epoch 為閘道版本，reply_owner_epoch 為 Thread 版本，owner_revision 為 Case 版本。
+晚到音訊與寫入各保留原版本及閘道回傳 current_owner_epoch。worker_log_ref 對應
+整段旅程的派送紀錄，reply_calls、operation_calls 為該舊回覆及其所有寫入鍵
+截至各次拒絕的累計外送次數。operation_receipt_ref 指查核紀錄，不表示已執行。
 UCV-AT-006 使用三筆去識別摘要，依 Thread sequence 判序。event_type 在此標示
 語音 TOOL_RECEIPT、同一通話 DISCONNECTED 快照與文字 receipt.lookup。
 受理與查回均攤平 ToolResult 1.1 的原操作欄位，租戶引用沿用事件 tenant_id。
@@ -404,6 +411,93 @@ def check_reconciliation(events, refs):
             or not shared.present(operation) or any(type(n) is not int for n in calls)
             or calls != expected.get(operation)):
         issues.append("invalid_dispatch_counts")
+    return issues
+
+
+FENCE_FIELDS = {"response_id", "actor_id", "takeover_event_id", "current_owner_epoch",
+                "status", "code", "dispatched", "worker_log_ref", "negative_result_ref",
+                "reply_calls", "operation_calls"}
+TAKEOVER_FIELDS = {
+    "response_started": {"response_id", "actor_id", "state", "status"},
+    "transfer_result": {"state", "connected_evidence_ref", "owner_epoch_before"},
+    "CLAIM": {"source", "outcome", "state", "actor_id", "accepted_evidence_ref",
+              "connected_evidence_ref", "expected_epoch"},
+    "TAKEOVER": {"claim_event_id", "actor_id", "mode"},
+    "audio_output": FENCE_FIELDS | {"playback_allowed"},
+    "tool_proposal": FENCE_FIELDS | {"side_effect", "call_id", "business_operation_key",
+                                    "operation_receipt_ref"},
+}
+TAKEOVER_SCOPE = {"event_type", "sequence", "transfer_id", "reply_owner_epoch", "owner_revision"}
+
+
+def check_takeover(events, refs):
+    issues = ["missing_" + role for role in TAKEOVER_FIELDS if role not in events]
+    for role, row in events.items():
+        for field in TAKEOVER_FIELDS[role] | TAKEOVER_SCOPE | {"owner_epoch"}:
+            value = row.get(field)
+            if field in ("sequence", "reply_owner_epoch", "expected_epoch"):
+                valid = type(value) is int and value > 0
+            elif field in ("owner_epoch", "owner_epoch_before", "current_owner_epoch", "owner_revision"):
+                valid = type(value) is int and value >= 0
+            elif field in ("operation_calls", "reply_calls"):
+                valid = type(value) is int and value == 0
+            elif field in ("dispatched", "playback_allowed"):
+                valid = value is False
+            else:
+                valid = shared.present(value)
+            if not valid:
+                issues.append(f"{role}.invalid_{field}")
+    if issues:
+        return issues
+
+    start, bridge, claim, takeover, audio, tool = (events[k] for k in TAKEOVER_FIELDS)
+    sequence = [row["sequence"] for row in events.values()]
+    if list(events) != list(TAKEOVER_FIELDS) or sequence != sorted(set(sequence)):
+        issues.append("invalid_takeover_order")
+    if any(row["transfer_id"] != bridge["transfer_id"] for row in events.values()):
+        issues.append("transfer_id_mismatch")
+    if (start.get("channel") not in MEDIA or any(
+            row.get(k) != start.get(k) for row in (bridge, audio, tool)
+            for k in ("channel", "channel_session_id", "media_source"))):
+        issues.append("invalid_takeover_voice_session")
+    if (claim.get("channel") not in ("line", "web", "email", "ota")
+            or any(claim.get(k) != takeover.get(k) for k in ("channel", "channel_session_id"))):
+        issues.append("invalid_takeover_text_session")
+    if start["state"] != "AI_ACTIVE" or start["status"] != "ok":
+        issues.append("invalid_response_started")
+    if (bridge["state"] != "BRIDGED_CONNECTED" or bridge["owner_epoch_before"] != start["owner_epoch"]
+            or bridge["owner_epoch"] != start["owner_epoch"] + 1
+            or bridge["connected_evidence_ref"] != refs.get("provider_receipt")):
+        issues.append("invalid_takeover_bridge")
+    if (claim["source"] != "INBOX" or claim["outcome"] != "CLAIMED" or claim["state"] != "HUMAN_ACTIVE"
+            or claim["actor_id"] == start["actor_id"]
+            or claim["connected_evidence_ref"] != bridge["connected_evidence_ref"]
+            or claim["transfer_id"] in (claim["accepted_evidence_ref"], claim["connected_evidence_ref"])
+            or claim["owner_epoch"] != bridge["owner_epoch"]
+            or bridge["reply_owner_epoch"] != start["reply_owner_epoch"] + 2
+            or claim["expected_epoch"] != bridge["reply_owner_epoch"]
+            or claim["reply_owner_epoch"] != claim["expected_epoch"] + 1):
+        issues.append("invalid_takeover_claim")
+    if (takeover["mode"] != "HUMAN" or takeover["claim_event_id"] != claim.get("event_id")
+            or any(takeover[k] != claim[k] for k in ("actor_id", "owner_epoch", "reply_owner_epoch"))
+            or bridge["owner_revision"] != start["owner_revision"]
+            or claim["owner_revision"] != start["owner_revision"]
+            or takeover["owner_revision"] != claim["owner_revision"] + 1):
+        issues.append("invalid_case_takeover")
+
+    # ingest_media_event 在派送前攔截舊版本。OWNER_CHANGED 屬另一條當代工具守門路徑。
+    for row in (audio, tool):
+        if (any(row[k] != start[k] for k in ("response_id", "actor_id", "owner_epoch",
+                                             "reply_owner_epoch", "owner_revision"))
+                or row["takeover_event_id"] != takeover.get("event_id")
+                or row["current_owner_epoch"] != bridge["owner_epoch"]
+                or row["status"] != "diagnostic" or row["code"] != "stale_owner_epoch_fenced"
+                or row["worker_log_ref"] != refs.get("worker_log")
+                or row["negative_result_ref"] != refs.get("negative_result")):
+            issues.append(row["event_type"] + ".invalid_owner_fence")
+    if (tool["side_effect"] != "MUTATE"
+            or tool["operation_receipt_ref"] != refs.get("operation_receipt")):
+        issues.append("invalid_takeover_mutation")
     return issues
 
 
@@ -886,6 +980,8 @@ def check_events(key, receipt, simulated):
     events = receipt.get("events")
     if not isinstance(events, list) or not events:
         issues.append("missing_events")
+        if key == "UCV-AT-005":
+            issues.extend(check_takeover({}, {}))
         if key == "UCV-AT-009":
             issues.append("missing_voice")
             issues.extend(check_media_access({}, receipt))
@@ -905,6 +1001,7 @@ def check_events(key, receipt, simulated):
     replay_events = []
     reconciliation_events = {}
     transfer_events = {}
+    takeover_events = {}
     quote_events = {}
     reschedule_events = {}
     channels = set()
@@ -968,6 +1065,15 @@ def check_events(key, receipt, simulated):
                 if role in reconciliation_events:
                     issues.append("duplicate_" + role)
                 reconciliation_events[role] = event
+        if key == "UCV-AT-005":
+            role = event.get("event_type")
+            if not isinstance(role, str) or role not in TAKEOVER_FIELDS:
+                issues.append(prefix + "invalid_takeover_event")
+            else:
+                allowed_fields.update(TAKEOVER_SCOPE | TAKEOVER_FIELDS[role])
+                if role in takeover_events:
+                    issues.append("duplicate_" + role)
+                takeover_events[role] = event
         if key == "UCV-AT-007":
             role = event.get("event_type")
             if channel != "phone" or not isinstance(role, str) or role not in TRANSFER_FIELDS:
@@ -1044,8 +1150,8 @@ def check_events(key, receipt, simulated):
     elif key == "UCV-AT-010":
         issues.extend(check_knowledge(knowledge_events, receipt))
     elif key == "UCV-AT-005":
-        if not channels.intersection(MEDIA) or not channels.difference(MEDIA):
-            issues.append("missing_text_voice")
+        refs = receipt.get("refs")
+        issues.extend(check_takeover(takeover_events, refs if isinstance(refs, dict) else {}))
     elif key == "UCV-AT-007":
         issues.extend(check_transfer(transfer_events, receipt.get("refs")))
     elif key == "UCV-AT-008":
