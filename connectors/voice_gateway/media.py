@@ -241,8 +241,6 @@ class PlaybackOutputFence:
         if owner_epoch != self.owner_epoch:
             return False, "stale_owner_epoch_fenced", None
         if playback_generation != self.playback_generation:
-            if response_id is not None and playback_generation < self.playback_generation:
-                self._cancelled_responses.setdefault(response_id, playback_generation)
             return False, "stale_response_ignored", None
         if response_id is not None and response_id in self._cancelled_responses:
             return False, "stale_response_ignored", None
@@ -251,7 +249,6 @@ class PlaybackOutputFence:
             and self.active_response_id is not None
             and response_id != self.active_response_id
         ):
-            self._cancelled_responses.setdefault(response_id, playback_generation)
             return False, "stale_response_ignored", None
         flush_info = self.flush_for_barge_in(
             kind,

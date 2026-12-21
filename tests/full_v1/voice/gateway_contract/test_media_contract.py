@@ -1336,6 +1336,429 @@ class MediaContractTest(unittest.TestCase):
         self.assertEqual(valid_new["result"]["data"]["playback_generation"], 2)
         self.assertEqual(self.exec_count, 4)
 
+    def _create_loopback_gateway(self) -> tuple[VoiceGatewayBoundary, list[str]]:
+        gw = VoiceGatewayBoundary()
+        calls: list[str] = []
+
+        def executor(req: ToolExecutionRequest) -> ToolExecutionResult:
+            calls.append(req.trusted_context.provider_call_id)
+            return ToolExecutionResult(
+                tool_name=req.tool_name,
+                outcome=ToolOutcome.OK,
+                correlation_ref=req.trusted_context.provider_call_id,
+                operation_ref=f"op_fresh_{len(calls)}",
+                business_operation_key=req.trusted_context.business_operation_key,
+                reconciliation_token=None,
+                data={
+                    "playback_generation": req.trusted_context.playback_generation,
+                    "playback_sequence": req.trusted_context.playback_sequence,
+                    "party_size": req.arguments["party_size"],
+                },
+                error_code=None,
+                error_message=None,
+                retryable=False,
+                evidence_refs=(f"ev:fresh:{len(calls)}",),
+                source_connection_generation=req.trusted_context.connection_generation,
+            )
+
+        gw.register_catalog(
+            CatalogRegistration(
+                catalog_id=CAT,
+                domain_namespace="synthetic.media",
+                allowed_tenant_ids=(TENANT,),
+                callback_endpoint_ref="cb://media/voice",
+                recording_policy_namespace="rec.media",
+                transfer_queue_namespace="queue.media",
+                tools=(
+                    ToolDefinition(
+                        name="media.update_order",
+                        description="Synthetic mutating tool",
+                        side_effect=ToolSideEffect.MUTATE,
+                        required_params=("party_size",),
+                    ),
+                ),
+                executor=executor,
+            )
+        )
+        grant = gw.admit_session(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            conversation_thread_id=str(UUID(int=304)),
+            case_id=str(UUID(int=305)),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            verification_tier=VerificationTier.LOOPBACK_SIMULATION,
+            now=T0,
+        )
+        gw.connect_media(
+            grant_token=grant.grant_token,
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            media_start_payload={
+                "connection_id": "conn-m1",
+                "channel": "PJSIP/loopback-1",
+                "format": "alaw",
+                "optimal_frame_size": 160,
+                "ptime_ms": 20,
+            },
+            now=T0 + timedelta(seconds=1),
+        )
+        return gw, calls
+
+    def test_invalid_tool_proposal_validation_does_not_poison_call_id_or_idempotency(self) -> None:
+        # 1. Exact F11 probe sequence with distinct call_ids: deadline_ms 0 -> 5000 -> 5000
+        with self.assertRaises(ValueError):
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id="f11-1",
+                    source_event_id="src-f11-1",
+                    seq=1,
+                    kind="tool_proposal",
+                    call_id="f11-c1",
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 3},
+                        "business_operation_key": "media:update:1",
+                        "deadline_ms": 0,
+                    },
+                )
+            )
+        self.assertEqual(self.exec_count, 0)
+
+        second = self.gw.ingest_media_event(
+            make_event(
+                event_id="f11-2",
+                source_event_id="src-f11-2",
+                seq=2,
+                kind="tool_proposal",
+                call_id="f11-c2",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:update:1",
+                    "deadline_ms": 5000,
+                },
+            )
+        )
+        self.assertEqual(second["status"], "ok")
+        self.assertTrue(second["dispatched"])
+        self.assertEqual(second["result"]["outcome"], "ok")
+        self.assertEqual(self.exec_count, 1)
+
+        third = self.gw.ingest_media_event(
+            make_event(
+                event_id="f11-3",
+                source_event_id="src-f11-3",
+                seq=3,
+                kind="tool_proposal",
+                call_id="f11-c3",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:update:1",
+                    "deadline_ms": 5000,
+                },
+            )
+        )
+        self.assertEqual(third["status"], "reused")
+        self.assertFalse(third["dispatched"])
+        self.assertEqual(third["result"]["operation_ref"], second["result"]["operation_ref"])
+        self.assertEqual(self.exec_count, 1)
+
+        # 2. Same call_id retry after invalid deadline_ms values (0, 30001, True, None)
+        seq = 4
+        for bad_deadline in (0, 30001, True, None):
+            with self.subTest(bad_deadline=bad_deadline):
+                with self.assertRaises(ValueError):
+                    self.gw.ingest_media_event(
+                        make_event(
+                            event_id=f"f11-dl-{seq}",
+                            source_event_id=f"src-f11-dl-{seq}",
+                            seq=seq,
+                            kind="tool_proposal",
+                            call_id="same-call-dl",
+                            payload={
+                                "tool_name": "media.update_order",
+                                "arguments": {"party_size": 3},
+                                "business_operation_key": "media:update:same-call",
+                                "deadline_ms": bad_deadline,
+                            },
+                        )
+                    )
+                seq += 1
+                self.assertEqual(self.exec_count, 1)
+
+        same_call_ok = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f11-dl-{seq}",
+                source_event_id=f"src-f11-dl-{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                call_id="same-call-dl",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:update:same-call",
+                    "deadline_ms": 5000,
+                },
+            )
+        )
+        seq += 1
+        self.assertEqual(same_call_ok["status"], "ok")
+        self.assertTrue(same_call_ok["dispatched"])
+        self.assertEqual(self.exec_count, 2)
+
+        same_key_reuse = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f11-dl-{seq}",
+                source_event_id=f"src-f11-dl-{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                call_id="new-call-dl",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:update:same-call",
+                    "deadline_ms": 5000,
+                },
+            )
+        )
+        seq += 1
+        self.assertEqual(same_key_reuse["status"], "reused")
+        self.assertFalse(same_key_reuse["dispatched"])
+        self.assertEqual(same_key_reuse["result"]["operation_ref"], same_call_ok["result"]["operation_ref"])
+        self.assertEqual(self.exec_count, 2)
+
+        # 3. Invalid business_operation_key format / non-string does not consume call_id
+        for bad_key in ("invalid-no-colon", 123):
+            with self.subTest(bad_key=bad_key):
+                with self.assertRaises(ValueError):
+                    self.gw.ingest_media_event(
+                        make_event(
+                            event_id=f"f11-key-{seq}",
+                            source_event_id=f"src-f11-key-{seq}",
+                            seq=seq,
+                            kind="tool_proposal",
+                            call_id="same-call-bad-key",
+                            payload={
+                                "tool_name": "media.update_order",
+                                "arguments": {"party_size": 3},
+                                "business_operation_key": bad_key,
+                                "deadline_ms": 5000,
+                            },
+                        )
+                    )
+                seq += 1
+                self.assertEqual(self.exec_count, 2)
+
+        after_bad_key = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f11-key-{seq}",
+                source_event_id=f"src-f11-key-{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                call_id="same-call-bad-key",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:update:after-bad-key",
+                    "deadline_ms": 5000,
+                },
+            )
+        )
+        seq += 1
+        self.assertTrue(after_bad_key["dispatched"])
+        self.assertEqual(self.exec_count, 3)
+
+        # 4. Whitespace-only call_id fails validation without reserving business_operation_key
+        with self.assertRaises(ValueError):
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id=f"f11-ws-{seq}",
+                    source_event_id=f"src-f11-ws-{seq}",
+                    seq=seq,
+                    kind="tool_proposal",
+                    call_id="   ",
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 3},
+                        "business_operation_key": "media:update:ws-call",
+                        "deadline_ms": 5000,
+                    },
+                )
+            )
+        seq += 1
+        self.assertEqual(self.exec_count, 3)
+
+        ws_ok = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f11-ws-{seq}",
+                source_event_id=f"src-f11-ws-{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                call_id="valid-after-ws",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:update:ws-call",
+                    "deadline_ms": 5000,
+                },
+            )
+        )
+        seq += 1
+        self.assertTrue(ws_ok["dispatched"])
+        self.assertEqual(self.exec_count, 4)
+
+        ws_reuse = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f11-ws-{seq}",
+                source_event_id=f"src-f11-ws-{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                call_id="valid-after-ws-2",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:update:ws-call",
+                    "deadline_ms": 5000,
+                },
+            )
+        )
+        self.assertEqual(ws_reuse["status"], "reused")
+        self.assertFalse(ws_reuse["dispatched"])
+        self.assertEqual(ws_reuse["result"]["operation_ref"], ws_ok["result"]["operation_ref"])
+        self.assertEqual(self.exec_count, 4)
+
+    def test_wrong_generation_playback_controls_with_active_response_id_do_not_cancel_active_response(self) -> None:
+        for control_kind in ("response_cancelled", "barge_in_truncated", "playback_flushed"):
+            with self.subTest(control_kind=control_kind):
+                gw, calls = self._create_loopback_gateway()
+                seq = 0
+
+                def ev(**kw):
+                    nonlocal seq
+                    seq += 1
+                    return make_event(
+                        event_id=f"f12-{control_kind}-{seq}",
+                        source_event_id=f"src-f12-{control_kind}-{seq}",
+                        seq=seq,
+                        **kw,
+                    )
+
+                gw.ingest_media_event(ev(kind="response_started", response_id="resp-1", playback_gen=1))
+                gw.ingest_media_event(ev(kind="barge_in_truncated", response_id="resp-1", playback_gen=1))
+                gw.ingest_media_event(ev(kind="response_started", response_id="resp-2", playback_gen=2))
+                gw.ingest_media_event(ev(kind="media_xoff", response_id="resp-2", playback_gen=2))
+                gw.ingest_media_event(
+                    ev(kind="audio_output", response_id="resp-2", playback_gen=2, payload={"duration_ms": 20})
+                )
+                cbs_before = len(gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"))
+
+                stale_ctrl = gw.ingest_media_event(ev(kind=control_kind, response_id="resp-2", playback_gen=1))
+                self.assertEqual(stale_ctrl["status"], "diagnostic")
+                self.assertEqual(stale_ctrl["code"], "stale_response_ignored")
+                self.assertFalse(stale_ctrl["dispatched"])
+                self.assertEqual(stale_ctrl["playback"]["playback_generation"], 2)
+                self.assertEqual(stale_ctrl["playback"]["queued_audio_ms"], 20)
+                self.assertEqual(
+                    len(gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")),
+                    cbs_before,
+                )
+
+                xon = gw.ingest_media_event(ev(kind="media_xon", response_id="resp-2", playback_gen=2))
+                self.assertEqual(xon["status"], "ok")
+                self.assertEqual(xon["flushed_sent_ms"], 20)
+                self.assertEqual(xon["playback"]["sent_audio_ms"], 20)
+                self.assertEqual(xon["playback"]["queued_audio_ms"], 0)
+                self.assertEqual(xon["playback"]["playback_generation"], 2)
+
+                tp = gw.ingest_media_event(
+                    ev(
+                        kind="tool_proposal",
+                        response_id="resp-2",
+                        playback_gen=2,
+                        call_id=f"f12-call-{control_kind}",
+                        payload={
+                            "tool_name": "media.update_order",
+                            "arguments": {"party_size": 3},
+                            "business_operation_key": "media:update:1",
+                            "deadline_ms": 5000,
+                        },
+                    )
+                )
+                self.assertEqual(tp["status"], "ok")
+                self.assertTrue(tp["dispatched"])
+                self.assertEqual(tp["result"]["data"]["playback_generation"], 2)
+                self.assertEqual(len(calls), 1)
+
+                # Contrast: genuine cancellation of active resp-2 gen=2 still rejects late writes
+                cancel_ok = gw.ingest_media_event(ev(kind="response_cancelled", response_id="resp-2", playback_gen=2))
+                self.assertEqual(cancel_ok["status"], "ok")
+                self.assertEqual(cancel_ok["playback"]["playback_generation"], 3)
+                for late_gen in (2, 3):
+                    late_write = gw.ingest_media_event(
+                        ev(
+                            kind="tool_proposal",
+                            response_id="resp-2",
+                            playback_gen=late_gen,
+                            call_id=f"f12-late-{control_kind}-{late_gen}",
+                            payload={
+                                "tool_name": "media.update_order",
+                                "arguments": {"party_size": 3},
+                                "business_operation_key": "media:update:after-cancel",
+                                "deadline_ms": 5000,
+                            },
+                        )
+                    )
+                    self.assertEqual(late_write["status"], "diagnostic")
+                    self.assertEqual(late_write["code"], "stale_response_ignored")
+                    self.assertFalse(late_write["dispatched"])
+                    self.assertEqual(len(calls), 1)
+
+        # Same-generation mismatched-response control must not pre-poison a future response ID
+        gw, calls = self._create_loopback_gateway()
+        seq = 0
+
+        def ev_mismatch(**kw):
+            nonlocal seq
+            seq += 1
+            return make_event(event_id=f"f12-mm-{seq}", source_event_id=f"src-f12-mm-{seq}", seq=seq, **kw)
+
+        gw.ingest_media_event(ev_mismatch(kind="response_started", response_id="resp-1", playback_gen=1))
+        gw.ingest_media_event(ev_mismatch(kind="barge_in_truncated", response_id="resp-1", playback_gen=1))
+        gw.ingest_media_event(ev_mismatch(kind="response_started", response_id="resp-2", playback_gen=2))
+
+        mismatch = gw.ingest_media_event(ev_mismatch(kind="response_cancelled", response_id="resp-3", playback_gen=2))
+        self.assertEqual(mismatch["status"], "diagnostic")
+        self.assertEqual(mismatch["code"], "stale_response_ignored")
+        self.assertEqual(mismatch["playback"]["playback_generation"], 2)
+
+        cancel_r2 = gw.ingest_media_event(ev_mismatch(kind="response_cancelled", response_id="resp-2", playback_gen=2))
+        self.assertEqual(cancel_r2["status"], "ok")
+        self.assertEqual(cancel_r2["playback"]["playback_generation"], 3)
+
+        start_r3 = gw.ingest_media_event(ev_mismatch(kind="response_started", response_id="resp-3", playback_gen=3))
+        self.assertEqual(start_r3["status"], "ok")
+        tp_r3 = gw.ingest_media_event(
+            ev_mismatch(
+                kind="tool_proposal",
+                response_id="resp-3",
+                playback_gen=3,
+                call_id="f12-mm-call-r3",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:update:r3",
+                    "deadline_ms": 5000,
+                },
+            )
+        )
+        self.assertEqual(tp_r3["status"], "ok")
+        self.assertTrue(tp_r3["dispatched"])
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

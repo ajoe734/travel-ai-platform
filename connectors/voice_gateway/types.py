@@ -128,6 +128,16 @@ def _require_pos_int(value: int, name: str) -> None:
         raise ValueError(f"{name} must be a positive integer")
 
 
+def validate_business_operation_key(value: Any) -> None:
+    if value is not None and (not isinstance(value, str) or not _BIZ_KEY_RE.fullmatch(value)):
+        raise ValueError("invalid business_operation_key format")
+
+
+def validate_deadline_ms(value: Any) -> None:
+    if type(value) is not int or not (1 <= value <= 30_000):
+        raise ValueError("deadline_ms must be between 1 and 30000")
+
+
 @dataclass(frozen=True)
 class ToolDefinition:
     """Domain-neutral declaration of a single injectable tool."""
@@ -201,10 +211,7 @@ class TrustedExecutionContext:
         _require_nonblank(self.provider_response_id, "provider_response_id")
         _require_nonblank(self.provider_call_id, "provider_call_id")
         _require_nonblank(self.execution_ref, "execution_ref")
-        if self.business_operation_key is not None and not _BIZ_KEY_RE.fullmatch(
-            self.business_operation_key
-        ):
-            raise ValueError("invalid business_operation_key format")
+        validate_business_operation_key(self.business_operation_key)
         _require_nonneg_int(self.input_epoch, "input_epoch")
         _require_nonneg_int(self.last_processed_input_sequence, "last_processed_input_sequence")
         _require_pos_int(self.playback_generation, "playback_generation")
@@ -246,8 +253,7 @@ class ToolExecutionRequest:
     def __post_init__(self) -> None:
         if not _TOOL_NAME_RE.fullmatch(self.tool_name):
             raise ValueError(f"invalid tool_name: {self.tool_name!r}")
-        if type(self.deadline_ms) is not int or not (1 <= self.deadline_ms <= 30_000):
-            raise ValueError("deadline_ms must be between 1 and 30000")
+        validate_deadline_ms(self.deadline_ms)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -279,10 +285,7 @@ class ToolExecutionResult:
         if not _TOOL_NAME_RE.fullmatch(self.tool_name):
             raise ValueError(f"invalid tool_name: {self.tool_name!r}")
         _require_nonblank(self.correlation_ref, "correlation_ref")
-        if self.business_operation_key is not None and not _BIZ_KEY_RE.fullmatch(
-            self.business_operation_key
-        ):
-            raise ValueError("invalid business_operation_key format")
+        validate_business_operation_key(self.business_operation_key)
         if not isinstance(self.retryable, bool):
             raise ValueError("retryable must be a boolean")
         _require_pos_int(self.source_connection_generation, "source_connection_generation")

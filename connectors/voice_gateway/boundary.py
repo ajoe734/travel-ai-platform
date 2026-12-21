@@ -75,6 +75,8 @@ from .types import (
     TrustedExecutionContext,
     VerificationTier,
     VoiceSessionRecord,
+    validate_business_operation_key,
+    validate_deadline_ms,
 )
 
 CAP_SESSION_CONTROL = "voice.gateway.session_control"
@@ -1199,6 +1201,10 @@ class VoiceGatewayBoundary(Connector):
                     f"tool {tool_name} with side_effect={tool_def.side_effect.value} requires business_operation_key",
                 )
 
+        # Validate fallible request fields BEFORE touching dispatch lock, call_id, or idempotency ledger.
+        validate_business_operation_key(business_operation_key)
+        validate_deadline_ms(deadline_ms)
+
         # Idempotency lookup & atomic pre-dispatch reservation scoped strictly to
         # (tenant_id, catalog_id, env, tool_name, business_operation_key).
         req_hash = request_hash({"tool_name": tool_name, "arguments": arguments})
@@ -1290,19 +1296,40 @@ class VoiceGatewayBoundary(Connector):
                     "playback": slot.fence.snapshot().to_dict(),
                 }
 
-            if not slot.replay_guard.submit_tool_result_once(
-                slot.record.tenant_id,
-                slot.record.voice_session_id,
-                slot.record.connection_generation,
-                call_id,
-            ):
-                return {
-                    "status": "diagnostic",
-                    "code": "duplicate_tool_result_ignored",
-                    "dispatched": False,
-                }
+            # Build and validate TrustedExecutionContext, ToolExecutionRequest, and any
+            # in-flight receipt BEFORE consuming call_id or reserving business_operation_key.
+            snap = slot.fence.snapshot()
+            ctx = TrustedExecutionContext(
+                tenant_id=slot.record.tenant_id,
+                catalog_id=slot.record.catalog_id,
+                voice_session_id=slot.record.voice_session_id,
+                conversation_thread_id=slot.record.conversation_thread_id,
+                case_id=slot.record.case_id,
+                principal_grant_ref=slot.record.principal_grant_ref,
+                control_owner=slot.record.control_owner,
+                owner_epoch=slot.record.owner_epoch,
+                session_version=slot.record.session_version,
+                connection_generation=slot.record.connection_generation,
+                provider_response_id=event.response_id or event.event_id,
+                provider_call_id=call_id,
+                execution_ref=execution_ref,
+                business_operation_key=business_operation_key,
+                source_utterance_refs=tuple(slot.seen_utterance_refs[-8:]),
+                input_epoch=slot.input_epoch,
+                last_processed_input_sequence=slot.last_input_sequence,
+                playback_generation=snap.playback_generation,
+                playback_sequence=snap.playback_sequence,
+                confirmation_evidence_ref=event.payload.get("confirmation_evidence_ref"),
+            )
+            req = ToolExecutionRequest(
+                tool_name=tool_name,
+                arguments=dict(arguments),
+                trusted_context=ctx,
+                deadline_ms=deadline_ms,
+            )
 
-            # Register dispatch intent BEFORE calling the executor (connectors/idempotency.py contract).
+            in_flight_result: ToolExecutionResult | None = None
+            in_flight_op_result = None
             if business_operation_key and idem_key is not None:
                 in_flight_result = ToolExecutionResult(
                     tool_name=tool_name,
@@ -1318,6 +1345,22 @@ class VoiceGatewayBoundary(Connector):
                     evidence_refs=(f"dispatch:{execution_ref}",),
                     source_connection_generation=slot.record.connection_generation,
                 )
+                in_flight_op_result = _to_operation_result(in_flight_result, observed_at)
+
+            if not slot.replay_guard.submit_tool_result_once(
+                slot.record.tenant_id,
+                slot.record.voice_session_id,
+                slot.record.connection_generation,
+                call_id,
+            ):
+                return {
+                    "status": "diagnostic",
+                    "code": "duplicate_tool_result_ignored",
+                    "dispatched": False,
+                }
+
+            # Register dispatch intent BEFORE calling the executor (connectors/idempotency.py contract).
+            if business_operation_key and idem_key is not None and in_flight_result is not None and in_flight_op_result is not None:
                 self._idempotency.record_dispatch(
                     slot.record.tenant_id,
                     slot.record.catalog_id,
@@ -1326,44 +1369,12 @@ class VoiceGatewayBoundary(Connector):
                     business_operation_key,
                     req_hash,
                     execution_ref,
-                    _to_operation_result(in_flight_result, observed_at),
+                    in_flight_op_result,
                 )
                 self._store_operation_receipt(
                     slot.record.tenant_id, slot.record.catalog_id, execution_ref, in_flight_result
                 )
                 self._in_flight_keys.add(idem_key)
-
-            snap = slot.fence.snapshot()
-
-        # Build server-owned TrustedExecutionContext.
-        ctx = TrustedExecutionContext(
-            tenant_id=slot.record.tenant_id,
-            catalog_id=slot.record.catalog_id,
-            voice_session_id=slot.record.voice_session_id,
-            conversation_thread_id=slot.record.conversation_thread_id,
-            case_id=slot.record.case_id,
-            principal_grant_ref=slot.record.principal_grant_ref,
-            control_owner=slot.record.control_owner,
-            owner_epoch=slot.record.owner_epoch,
-            session_version=slot.record.session_version,
-            connection_generation=slot.record.connection_generation,
-            provider_response_id=event.response_id or event.event_id,
-            provider_call_id=call_id,
-            execution_ref=execution_ref,
-            business_operation_key=business_operation_key,
-            source_utterance_refs=tuple(slot.seen_utterance_refs[-8:]),
-            input_epoch=slot.input_epoch,
-            last_processed_input_sequence=slot.last_input_sequence,
-            playback_generation=snap.playback_generation,
-            playback_sequence=snap.playback_sequence,
-            confirmation_evidence_ref=event.payload.get("confirmation_evidence_ref"),
-        )
-        req = ToolExecutionRequest(
-            tool_name=tool_name,
-            arguments=dict(arguments),
-            trusted_context=ctx,
-            deadline_ms=deadline_ms,
-        )
 
         # Invoke isolated catalog executor OUTSIDE _dispatch_lock so reentrant calls never deadlock.
         # Timeouts become UNKNOWN (never auto-retried).
