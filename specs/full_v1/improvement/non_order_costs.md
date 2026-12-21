@@ -73,3 +73,11 @@ mismatch，未改動全域 pytest 收集設定。
 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL`；`python3 scripts/validate_repository.py` 與
 `git diff --check origin/dev...HEAD` 均 exit 0。這些是合成資料／本機靜態證據，hosted PostgreSQL、
 CI、merge 及真實外部仍未驗。
+
+退修⑨修正版於本機以 `PYTHONPATH=. /tmp/fvenv/bin/python -m pytest -p no:cacheprovider
+--import-mode=importlib tests/full_v1/improvement/test_non_order_costs.py -q -rs` 得 25 passed，exit 0；
+以相同解譯器執行 `tests/full_v1/improvement tests/db/full_v1_improvement/test_non_order_costs.py -q -rs`
+得 433 passed、3 skipped、9 subtests passed，exit 0。三個 skip 都是未設定
+`ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL`，不是 PostgreSQL 驗收通過；
+`python3 scripts/validate_repository.py` 與 `git diff --check origin/dev...HEAD` 均 exit 0。這些是
+合成資料／本機靜態證據；hosted PostgreSQL、CI、merge 與真實外部仍未驗。
