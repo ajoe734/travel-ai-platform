@@ -1,0 +1,95 @@
+"""只替換主線儲存、模型與供應商邊界。"""
+from contextlib import nullcontext
+from copy import deepcopy
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from jsonschema import Draft202012Validator, ValidationError
+
+from services.conversations.context import ScopedEvent, build_agent_context
+from services.execution import travel_tools as tools
+from tests.full_v1.booking import test_quote_availability as prices
+from tests.full_v1.booking.test_agent_context import channel, events, ref
+from tests.full_v1.contracts.test_thread_scope import NOW, TENANT
+from tests.full_v1 import test_conversation_knowledge as faq
+
+
+def model_turn(monkeypatch, output, *, revoked=False):
+    scope = channel(True)
+    rows = events()
+    context = build_agent_context(**scope, events=[ScopedEvent(scope["binding"], e) for e in rows])
+    monkeypatch.setattr(tools.threads, "scope", lambda c: (TENANT, "MOCK"))
+    monkeypatch.setattr(tools.threads, "replay", Mock(return_value=rows[1:] if revoked else rows))
+    content = {ref(61)["id"]: "12 月 24 日兩位", ref(63)["id"]: "延續剛才的日期"}
+    client = Mock()
+    client.responses.create.return_value = SimpleNamespace(
+        status="completed", output_text=json.dumps({"output": output}))
+    model = tools.ResponsesModel(client, "synthetic", nullcontext,
+                                 lambda c, tenant, key: content[key], lambda c: context)
+    return model, context, client.responses.create
+
+
+def test_responses_receives_only_replayed_text(monkeypatch):
+    output = {"tool": "quote.lookup"}
+    model, context, create = model_turn(monkeypatch, output)
+    assert model(context) == output
+    args = create.call_args.kwargs
+    assert args["store"] is False and TENANT not in args["input"]
+    assert json.loads(args["input"])["messages"] == [
+        dict(kind="INBOUND_MESSAGE", text="12 月 24 日兩位"),
+        dict(kind="TRANSCRIPT", text="延續剛才的日期")]
+    schema = Draft202012Validator(args["text"]["format"]["schema"])
+    for item in (output, {"response": "好"}, faq.REQUEST, {"tool": "receipt.lookup"}, {"tool": "booking.propose"}):
+        schema.validate({"output": item})
+    assert not schema.is_valid({"output": dict(output, confirmed=True)})
+    model, context, create = model_turn(monkeypatch, output, revoked=True)
+    with pytest.raises(PermissionError):
+        model(context)
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["tenant_id", "confirmed", "identity_grant", "owner_epoch", "resource"])
+def test_sdk_output_is_untrusted(monkeypatch, field):
+    model, context, _ = model_turn(monkeypatch, {"tool": "booking.propose", field: True})
+    with pytest.raises(ValidationError):
+        model(context)
+
+
+def test_live_quote_reloads_both_sources_and_rechecks_authority():
+    catalog = prices.experience()
+    key = prices.STOCK.external_ref
+    product = catalog.products[prices.TENANT, key]
+    supplier = prices.SupplierMock(prices.MockAccount(prices.TENANT, prices.PRICE.account_id, prices.NOW),
+                                   {product.price.external_ref: prices.Offer(300, "TWD", "v2", prices.EXPIRES_AT)})
+    stock = prices.ExperienceReservationMock({key: 3, "gear": 2}, account=prices.account(prices.TENANT))
+    request = tools.QuoteRequest(key, 2, prices.EXPIRES_AT, prices.EXPIRES_AT, catalog, supplier, stock)
+    context = dict(binding=dict(tenant_id=prices.TENANT, purpose="BOOK"))
+    current = Mock(return_value=(context, prices.NOW))
+    read = tools.ReadTools(current, lambda b: request, None, {})
+    output = dict(tool="quote.lookup")
+    result = read(context, output)["result"]
+    assert result["total_amount_minor_units"] == "600"
+    assert result["price_source"]["source_revision"] == "v2"
+    current.side_effect = [(context, prices.NOW), ({}, prices.NOW)]
+    with pytest.raises(PermissionError):
+        read(context, output)
+    current.side_effect = None
+    stock.query_availability = Mock(side_effect=TimeoutError)
+    with pytest.raises(prices.Unavailable):
+        read(context, output)
+
+
+def test_knowledge_search_bound_to_current_session():
+    source = faq.KnowledgeTest()
+    source.setUp()
+    source.run_search()
+    context = dict(binding=deepcopy(source.access.binding))
+    read = tools.ReadTools(lambda: (context, NOW), None, lambda: source.access,
+                           dict(scope_factory=SimpleNamespace, retrieve=source.retrieve,
+                                allow_evidence=lambda query, result: True))
+    assert read(context, faq.REQUEST)["result"]["citations"][0]["chunk"] == faq.TEXT
+    source.access.binding["session"] = ref(92)
+    with pytest.raises(PermissionError):
+        read(context, faq.REQUEST)
