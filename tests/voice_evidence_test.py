@@ -42,8 +42,10 @@ def continuation_events(links, refs, simulated):
 
     line = source("line", "INBOUND_MESSAGE", 2, confirmed=True, demand_ref=token())
     call = source("phone", "TRANSCRIPT", 5, media_source="fixture" if simulated else "pstn",
-                  voice_status="ACTIVE", session_status="ACTIVE", provider_receipt_ref=refs["provider_receipt"])
+                  voice_status="ACTIVE", session_status="ACTIVE", owner_id=token(),
+                  provider_receipt_ref=refs["provider_receipt"])
     reply = dict({k: call[k] for k in (*voice.EVENT_FIELDS, *voice.CONTINUATION_SCOPE, "media_source")},
+                 owner_id=call["owner_id"], lease_expires_at="2026-12-20T09:10:00Z",
                  read_at="2026-12-20T08:15:00Z", owner_state="AI_ACTIVE", thread_revision=5,
                  causation_id=call["event_id"], latest_events=[line["event_id"], call["event_id"]],
                  used_demand_ref=line["demand_ref"], asked_again=False, api_log_ref=refs["api_log"],

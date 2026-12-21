@@ -990,9 +990,10 @@ CONTINUATION_SCOPE = {"schema_version", "event_type", "sequence", "subject_id", 
                       "identity_grant", "link_revision", "retention", "visibility"}
 CONTINUATION_FIELDS = {
     "INBOUND_MESSAGE": {"identity_link", "confirmed", "demand_ref"},
-    "TRANSCRIPT": {"identity_link", "voice_status", "session_status", "provider_receipt_ref"},
+    "TRANSCRIPT": {"identity_link", "voice_status", "session_status", "provider_receipt_ref", "owner_id"},
     "AI_RESPONSE": {"read_at", "latest_events", "thread_revision", "causation_id", "used_demand_ref",
-                    "asked_again", "negative_result_ref", "api_log_ref", "owner_state"},
+                    "asked_again", "negative_result_ref", "api_log_ref", "owner_state", "owner_id",
+                    "lease_expires_at"},
 }
 LINK_BINDING = ("tenant_id", "thread_id", "case_id", "channel_session_id", "conversation_id",
                 "channel_identity_id", "subject_id", "identity_grant", "resource_id", "purpose")
@@ -1039,23 +1040,26 @@ def check_continuation(events, refs):
             or reply["latest_events"] != [line["event_id"], call["event_id"]]):
         return ["invalid_continuation_chain"]
     if (any(call[k] != line[k] for k in ("subject_id", "resource_id"))
-            or any(reply[k] != call[k] for k in (*LINK_BINDING, "media_source", "owner_epoch", "link_revision"))
+            or any(reply[k] != call[k] for k in (*LINK_BINDING, "media_source", "owner_epoch", "owner_id", "link_revision"))
             or call["owner_epoch"] < line["owner_epoch"] or reply["owner_state"] != "AI_ACTIVE"
             or call["session_status"] != "ACTIVE" or call["voice_status"] != "ACTIVE"):
         return ["invalid_continuation_binding"]
     now = expiry(reply["read_at"]) if isinstance(reply["read_at"], str) else None
     if not now or not all(valid_continuation_link(row, now) for row in (line, call)):
         return ["invalid_continuation_identity"]
+    lease_end = expiry(reply["lease_expires_at"]) if isinstance(reply["lease_expires_at"], str) else None
+    if not lease_end or now >= lease_end or not knowledge_tokens(call, "owner_id"):
+        return ["invalid_continuation_lease"]
     tokens = [row[k] for row in (line, call) for k in
               ("channel_session_id", "channel_identity_id", "identity_grant")]
     tokens += [row["identity_link"][k] for row in (line, call) for k in PROOF_IDS]
     tokens += [row["event_id"] for row in rows]
-    if (not knowledge_tokens(line, "demand_ref") or not refs.keys() >= set(UCV_REFS)
+    if (not knowledge_tokens(line, "demand_ref") or set(UCV_REFS) - refs.keys()
             or not knowledge_tokens(refs, *UCV_REFS)
             or call["provider_receipt_ref"] != refs["provider_receipt"]
             or reply["api_log_ref"] != refs["api_log"] or reply["negative_result_ref"] != refs["negative_result"]):
         return ["invalid_continuation_refs"]
-    tokens.extend([line["subject_id"], line["demand_ref"], *(refs[k] for k in UCV_REFS)])
+    tokens.extend([call["owner_id"], line["subject_id"], line["demand_ref"], *(refs[k] for k in UCV_REFS)])
     if len(set(tokens)) != len(tokens):
         return ["reused_continuation_ref"]
     if (line["confirmed"] is not True or reply["asked_again"] is not False
