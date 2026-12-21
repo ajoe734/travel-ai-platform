@@ -129,7 +129,6 @@ channels 渠道陣列），收據另填 assessment_id 及 snapshots（Retirement
 """
 import argparse
 import hashlib
-import math
 import json
 import re
 import sys
@@ -1453,7 +1452,8 @@ def valid_cost(metric, source):
     parts = {k: metric[k] for k in ("embedding_cost_usd", "rerank_cost_usd", "infra_cost_usd")}
     if type(n) is not int or n <= 0 or not all(map(nonnegative_number, parts.values())):
         return False
-    total = sum(parts.values(), 0.0)
+    # 與 evaluate_holdout 逐項相加的浮點順序一致，避免 Python 3.12 sum 的捨入差異。
+    total = parts["embedding_cost_usd"] + parts["rerank_cost_usd"] + parts["infra_cost_usd"]
     return exact_snapshot(metric, status="available", available=True, currency="USD",
                           query_count=n, **parts, total_cost_usd=total,
                           cost_per_1k_queries_usd=total / n * 1000.0, missing_fields=[],

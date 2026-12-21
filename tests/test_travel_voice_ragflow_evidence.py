@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from scripts.ragflow_holdout import build_synthetic_holdout, evaluate_holdout
 from scripts.verify_travel_voice import holdout_measurement_ref
 from voice_evidence_test import bundle, holdout_report, run, write
 
@@ -202,3 +203,18 @@ def test_synthetic_cannot_claim_live_eligibility(tmp_path):
     receipt["holdout_report"]["gate"].update(synthetic_only=False, live_acceptance_eligible=True)
     rebind(receipt)
     reject(tmp_path, receipt, "invalid_holdout_gate")
+
+
+def test_fractional_cost_matches_holdout_arithmetic(tmp_path):
+    bundle(tmp_path, True)
+    receipt = json.loads((tmp_path / f"{KEY}.json").read_text())
+    annotations, observations = build_synthetic_holdout()
+    observations["run_id"] = receipt["run_id"]
+    observations["telemetry"]["cost"].update(
+        embedding_cost_usd=0.1, rerank_cost_usd=0.2, infra_cost_usd=0.3)
+    report = evaluate_holdout(annotations, observations, require_pinned_engine=True)
+    section(receipt, COST).update(report["telemetry_metrics"]["cost_per_1k_queries"])
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    result = run(tmp_path / "rows.json", 1)
+    assert result["structure_complete"] and result["mode"] == "simulation"
