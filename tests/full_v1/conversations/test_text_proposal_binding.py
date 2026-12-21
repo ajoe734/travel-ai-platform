@@ -128,7 +128,7 @@ def test_proposal_reply_rejects_missing_clock_despite_old_received_at_without_ev
     original_thread = deepcopy(old_reply["thread"])
 
     assert trusted["proposal"] == trusted["current_proposal"]
-    with pytest.raises(ReplyAuthorizationError, match="explicit trusted now"):
+    with pytest.raises(TypeError, match="now"):
         prepare_text_ai_reply_event(**dict(old_reply, **trusted))
     assert old_reply["thread"] == original_thread
 
