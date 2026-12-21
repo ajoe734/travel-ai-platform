@@ -163,12 +163,26 @@ def receive_verified_text_inbound(
             previous_thread=None,
             resolver=None,
         )
+    resolver_for_submission = resolver
+    if projection_conflict is not None:
+        # ``receive_inbound_message`` is also responsible for recovering a
+        # durable RECEIVED event.  Do not let an already-rejected projection
+        # reach that recovery path: for a new/RECEIVED same-hash capture this
+        # raises inside the outer transaction and rolls back the attempted
+        # insert or status transition.  A different raw capture is returned
+        # as a durable CONFLICT before ``resolve`` is called, so its evidence
+        # and quarantine still commit.
+        class RejectProjectionContinuation:
+            def resolve(self, message: object) -> CaseView:
+                raise projection_conflict
+
+        resolver_for_submission = RejectProjectionContinuation()  # type: ignore[assignment]
     # ``tenant_transaction`` must be the outer transaction.  Its nested
     # savepoint would only RELEASE and cannot make a provider ACK safe.
     with db.tenant_transaction(conn, verified.adapter.tenant_id):
         receipt = receive_inbound_message(
             conn,
-            resolver=resolver,
+            resolver=resolver_for_submission,
             message=mapped.capture.message,
             inbox_event_id=inbox_event_id,
             connector_account_id=verified.connector_account_id,

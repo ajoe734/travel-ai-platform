@@ -16,12 +16,13 @@ from connectors.messaging import (
     VerifiedInboundTextEnvelope,
     default_text_capabilities,
 )
+from db.repository import db, outbox_inbox_repository
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject, VerifiedLink
 from services.conversations.ingress import (
     VerifiedTextIngress,
     receive_verified_text_inbound,
 )
-from services.conversations.text import TextThreadBinding
+from services.conversations.text import TextThreadBinding, ingest_text_inbound
 
 
 def uid(number: int) -> str:
@@ -217,6 +218,32 @@ def receive(
     )
 
 
+def mapped_capture() -> object:
+    ingress = verified()
+    return ingest_text_inbound(
+        adapter=ingress.adapter,
+        envelope=ingress.envelope,
+        binding=ingress.binding,
+        event_id=uid(11),
+        resolver=None,
+    )
+
+
+def seed_received(conn: ObservableConnection, mapped) -> None:
+    with db.tenant_transaction(conn, TENANT):
+        outbox_inbox_repository.record_inbound_event(
+            conn,
+            tenant_id=TENANT,
+            event_id=uid(51),
+            connector_account_id=ACCOUNT_A,
+            environment="MOCK",
+            producer="trusted-web",
+            source_event_id="evt-1",
+            raw_hash=mapped.capture.raw_hash,
+            raw_payload=mapped.capture.raw_payload,
+        )
+
+
 def test_submission_commits_before_ack_and_continuation_is_not_resolved_before_inbox():
     conn = ObservableConnection()
     verifier = Verifier(verified(), [])
@@ -372,17 +399,14 @@ def test_previous_thread_appends_for_same_account_but_rejects_cross_account_befo
     ),
     ids=("different-text", "different-actor"),
 )
-def test_known_projection_conflict_with_same_capture_hash_is_not_acknowledged(changed):
+def test_projection_conflict_with_same_capture_hash_rolls_back_empty_or_received_inbox(changed):
     conn = ObservableConnection()
     acknowledged: list[str] = []
-    first = receive(
-        Verifier(verified(), []),
-        conn=conn,
-        inbox_event_id=uid(51),
-        event_id=uid(11),
-        acknowledge=lambda receipt: acknowledged.append(receipt.outcome),
-    )
-    assert first.receipt.outcome == "CREATED"
+    resolved: list[str] = []
+    mapped = mapped_capture()
+    actual = resolver()
+    original_resolve = actual.resolve
+    actual.resolve = lambda message: resolved.append(message.source_event_id) or original_resolve(message)  # type: ignore[method-assign]
     conn.calls.clear()
 
     with pytest.raises(ReplayConflictError, match="same source_event_id replayed"):
@@ -391,12 +415,78 @@ def test_known_projection_conflict_with_same_capture_hash_is_not_acknowledged(ch
             conn=conn,
             inbox_event_id=uid(52),
             event_id=uid(11),
-            previous_thread=first.mapped.thread,
+            previous_thread=mapped.thread,
+            resolver_instance=actual,
             acknowledge=lambda receipt: acknowledged.append(receipt.outcome),
         )
 
-    assert acknowledged == ["CREATED"]
-    assert conn.calls == ["SELECT", "INSERT", "SELECT", "COMMIT"]
+    assert acknowledged == []
+    assert resolved == []
+    assert conn.calls == ["SELECT", "INSERT", "ROLLBACK"]
+    assert conn.inbox == {}
+
+
+@pytest.mark.parametrize(
+    "changed",
+    (
+        lambda ingress: replace(ingress, envelope=replace(ingress.envelope, text="不同文字")),
+        lambda ingress: replace(ingress, binding=replace(ingress.binding, actor_id=uid(75))),
+    ),
+    ids=("different-text", "different-actor"),
+)
+def test_projection_conflict_with_same_capture_hash_leaves_received_event_recoverable(changed):
+    conn = ObservableConnection()
+    acknowledged: list[str] = []
+    resolved: list[str] = []
+    mapped = mapped_capture()
+    seed_received(conn, mapped)
+    conn.calls.clear()
+    actual = resolver()
+    original_resolve = actual.resolve
+    actual.resolve = lambda message: resolved.append(message.source_event_id) or original_resolve(message)  # type: ignore[method-assign]
+
+    with pytest.raises(ReplayConflictError, match="same source_event_id replayed"):
+        receive(
+            Verifier(changed(verified()), []),
+            conn=conn,
+            inbox_event_id=uid(52),
+            event_id=uid(11),
+            previous_thread=mapped.thread,
+            resolver_instance=actual,
+            acknowledge=lambda receipt: acknowledged.append(receipt.outcome),
+        )
+
+    assert acknowledged == []
+    assert resolved == []
+    assert conn.calls == ["SELECT", "INSERT", "SELECT", "ROLLBACK"]
+    assert next(iter(conn.inbox.values()))[9] == "RECEIVED"
+
+
+def test_received_event_with_matching_projection_recovers_and_acknowledges():
+    conn = ObservableConnection()
+    acknowledged: list[str] = []
+    resolved: list[str] = []
+    mapped = mapped_capture()
+    seed_received(conn, mapped)
+    conn.calls.clear()
+    actual = resolver()
+    original_resolve = actual.resolve
+    actual.resolve = lambda message: resolved.append(message.source_event_id) or original_resolve(message)  # type: ignore[method-assign]
+
+    recovered = receive(
+        Verifier(verified(), []),
+        conn=conn,
+        inbox_event_id=uid(52),
+        event_id=uid(12),
+        previous_thread=mapped.thread,
+        resolver_instance=actual,
+        acknowledge=lambda receipt: acknowledged.append(receipt.outcome),
+    )
+
+    assert recovered.receipt.outcome == "CREATED" and recovered.acknowledged
+    assert resolved == ["evt-1"] and acknowledged == ["CREATED"]
+    assert conn.calls == ["SELECT", "INSERT", "SELECT", "UPDATE", "COMMIT"]
+    assert next(iter(conn.inbox.values()))[9] == "PROCESSED"
 
 
 def test_same_content_replay_acknowledges_durable_duplicate_without_continuation():
