@@ -168,7 +168,7 @@ def test_launch_improvement_work_rejects_cross_tenant_evidence_and_review_expose
             conn=conn,
             tenant_id=tenant_a,
             case_id=case_a,
-            business_key="bk-1",
+            business_key="imp:bk-1",
             objective="Improve FAQ",
             insight_id=str(uuid4()),
             evidence_refs=evidence_refs,
@@ -331,3 +331,338 @@ def test_launch_improvement_work_rejects_cross_tenant_evidence_and_review_expose
     assert review["execution"]["unverified_proposal_evidence_refs"] == [{"ref": "opaque"}]
     assert review["execution"]["source_channels"] == [{"thread_id": "t-1", "channel": "LINE", "session_id": "s-1"}]
     assert review["causality"] == "not_established"
+
+
+def test_evidence_ref_alias_normalization_rejection_and_review_quarantine():
+    from uuid import UUID, uuid4
+    from db.repository import insight_repository
+    from services.insights import InsightService
+
+    tenant_a = str(UUID(int=1))
+    tenant_b = str(UUID(int=99))
+    case_a = str(UUID(int=2))
+    work_a = str(UUID(int=10))
+    svc_id = str(UUID(int=11))
+    tid_a = str(UUID(int=3))
+    tid_b = str(UUID(int=4))
+    sid_a = str(UUID(int=5))
+    sid_b = str(UUID(int=6))
+    cid_a = str(UUID(int=7))
+    cid_b = str(UUID(int=8))
+    stid_a = str(UUID(int=9))
+    stid_b = str(UUID(int=12))
+    iid_a = str(UUID(int=13))
+    iid_b = str(UUID(int=14))
+    hash_a = "a" * 64
+    hash_b = "b" * 64
+
+    class _EmptyCursor:
+        def fetchall(self):
+            return []
+
+        def fetchone(self):
+            return None
+
+    class _Rows:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _AliasDB:
+        def __init__(self, valid_threads=()):
+            self.valid_threads = set(valid_threads)
+            self.valid_sessions = {sid_a: tid_a, sid_b: tid_b}
+            self.valid_costs = {cid_a, cid_b}
+            self.valid_settlements = {stid_a, stid_b}
+            self.valid_insights = {iid_a: hash_a, iid_b: hash_b}
+            self.inserts = 0
+
+        def transaction(self):
+            class _Tx:
+                def __enter__(self_inner):
+                    return self_inner
+
+                def __exit__(self_inner, exc_type, exc, tb):
+                    return False
+
+            return _Tx()
+
+        def execute(self, sql, params=()):
+            q = " ".join(sql.split())
+            if "pg_advisory_xact_lock" in q or "FROM idempotency_key_record" in q:
+                return _EmptyCursor()
+            if "SELECT owner_revision FROM case_record" in q:
+                class _Row:
+                    def fetchone(self_inner):
+                        return (1,)
+
+                return _Row()
+            if "SELECT thread_id::text FROM thread_case" in q:
+                _, _, tids = params
+                return _Rows([(t,) for t in tids if t in self.valid_threads])
+            if "FROM channel_session cs" in q:
+                _, _, sids = params
+                return _Rows([(s, self.valid_sessions[s]) for s in sids if s in self.valid_sessions])
+            if "FROM operational_cost_record" in q:
+                _, cids = params
+                return _Rows([(c,) for c in cids if c in self.valid_costs])
+            if "FROM settlement_entry" in q:
+                _, stids = params
+                return _Rows([(s,) for s in stids if s in self.valid_settlements])
+            if "FROM operating_insight" in q:
+                _, iids = params
+                return _Rows([(i, self.valid_insights[i]) for i in iids if i in self.valid_insights])
+            if "INSERT INTO" in q:
+                self.inserts += 1
+            raise AssertionError(f"Unexpected SQL: {q}")
+
+    def launch_kwargs(evidence_refs, conn):
+        return dict(
+            conn=conn,
+            tenant_id=tenant_a,
+            case_id=case_a,
+            business_key="imp:bk-alias",
+            objective="Alias check",
+            insight_id=iid_a,
+            evidence_refs=evidence_refs,
+            hypothesis_refs=[],
+            content_diff={"faq": "updated"},
+            cost_impact={"estimated_minor_units": 0},
+            shared_resource_impact={"channels": ["LINE"]},
+            required_material=[],
+            principal={"actor_kind": "AI_AGENT"},
+            operation="publication.update",
+            purpose="improve",
+            data_purpose="operations",
+            target_type="SERVICE",
+            target_id={"tenant_id": tenant_a, "id": svc_id},
+            target_revision=1,
+            service_or_policy_version="v1",
+            manifest_items=[{
+                "item_id": "i1",
+                "resource_ref": {"tenant_id": tenant_a, "id": svc_id},
+                "resource_revision": 1,
+                "operation": "publication.update",
+                "purpose": "improve",
+                "expires_at": "2026-12-31T00:00:00Z",
+            }],
+            expires_at="2026-12-31T00:00:00Z",
+            now="2026-02-01T00:00:00Z",
+            customer_impact="low",
+        )
+
+    # Positive: equivalent normalized aliases pass verify and classify as verified.
+    positive_refs = [
+        {"thread_id": tid_a, "thread": {"id": tid_a.upper()}},
+        {"thread_id": UUID(tid_a).hex, "thread": {"id": tid_a}},
+        {"thread_id": tid_a, "session_id": sid_a, "session": {"id": UUID(sid_a).hex}},
+        {"kind": "operating_insight", "insight_id": iid_a, "id": iid_a.upper(), "result_hash": hash_a},
+        {"insight_id": iid_a, "operating_insight": {"id": UUID(iid_a).hex}, "result_hash": hash_a},
+        {"kind": "operational_cost_record", "cost_id": cid_a, "id": cid_a.upper()},
+        {"kind": "settlement_entry", "settlement_id": stid_a, "id": UUID(stid_a).hex},
+    ]
+    db_only_a = _AliasDB(valid_threads=(tid_a,))
+    insight_repository.verify_proposal_evidence_refs(
+        db_only_a, tenant_id=tenant_a, case_id=case_a, evidence_refs=positive_refs,
+    )
+    verified, unverified = insight_repository.classify_proposal_evidence_refs(
+        db_only_a, tenant_id=tenant_a, case_id=case_a, evidence_refs=positive_refs,
+    )
+    assert verified == positive_refs
+    assert unverified == []
+
+    # Negative: conflicting aliases (even when both exist in DB) & malformed aliases fail closed with zero writes.
+    invalid_refs = [
+        {"thread_id": tid_a, "thread": {"id": tid_b}},
+        {"session_id": sid_a, "session": {"id": sid_b}},
+        {"kind": "operating_insight", "insight_id": iid_a, "id": iid_b},
+        {"insight_id": iid_a, "operating_insight": {"id": iid_b}},
+        {"kind": "operational_cost_record", "cost_id": cid_a, "id": cid_b},
+        {"kind": "settlement_entry", "settlement_id": stid_a, "id": stid_b},
+        {"thread": "bad"},
+        {"thread": {}},
+        {"thread": {"id": None}},
+        {"thread": {"id": "bad"}},
+        {"session": "bad"},
+        {"session": {"id": "bad"}},
+        {"operating_insight": "bad"},
+        {"operating_insight": {"id": "bad"}},
+        {"kind": "operating_insight", "insight_id": iid_a, "id": "bad"},
+        {"kind": "operating_insight"},
+    ]
+    db_both = _AliasDB(valid_threads=(tid_a, tid_b))
+    svc = InsightService()
+    for bad_ref in invalid_refs:
+        with pytest.raises(ValueError, match="IMPROVEMENT_EVIDENCE_INVALID"):
+            insight_repository.verify_proposal_evidence_refs(
+                db_both, tenant_id=tenant_a, case_id=case_a, evidence_refs=[bad_ref],
+            )
+        with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_INVALID"):
+            launch_improvement_work(**launch_kwargs([bad_ref], conn=db_both))
+        with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_INVALID"):
+            svc.propose_change(
+                db_both, tenant_id=tenant_a, case_id=case_a, work_id=work_a, insight_id=iid_a,
+                evidence_refs=[bad_ref], hypothesis_refs=[], content_diff={"faq": "x"},
+                cost_impact={"estimated_minor_units": 0}, shared_resource_impact={"channels": ["LINE"]},
+                required_material=[],
+            )
+        with pytest.raises(ValueError, match="IMPROVEMENT_EVIDENCE_INVALID"):
+            insight_repository.create_proposal(
+                db_both, tenant_id=tenant_a, proposal_id=str(uuid4()), case_id=case_a, work_id=work_a,
+                insight_id=iid_a, evidence_refs=[bad_ref], hypothesis_refs=[], content_diff={"faq": "x"},
+                cost_impact={"estimated_minor_units": 0}, shared_resource_impact={"channels": ["LINE"]},
+                required_material=[],
+            )
+        with pytest.raises(ValueError, match="IMPROVEMENT_EVIDENCE_INVALID"):
+            insight_repository.create_insight(
+                db_both, tenant_id=tenant_a, insight_id=str(uuid4()), case_id=case_a,
+                query_version="v1", metric_key="m", period_start="2026-02-01T00:00:00Z",
+                period_end="2026-02-02T00:00:00Z", numerator={"value": 1}, denominator={"value": 1},
+                coverage={"axis": "Profit"}, case_dedupe_version="v1", observed_facts=[{"source_ref": "x"}],
+                hypotheses=[], evidence_refs=[bad_ref], result_hash="0" * 64,
+            )
+    assert db_both.inserts == 0
+
+    # Nested foreign tenant claim inside matching alias triggers scope mismatch before syntax check.
+    foreign_alias = [{"thread_id": tid_a, "thread": {"tenant_id": tenant_b, "id": tid_a}}]
+    with pytest.raises(ValueError, match="IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"):
+        insight_repository.verify_proposal_evidence_refs(
+            db_both, tenant_id=tenant_a, case_id=case_a, evidence_refs=foreign_alias,
+        )
+    assert db_both.inserts == 0
+
+    # Exact Codex probe: [{"thread_id": A, "thread": {"id": B}}] with only A in thread_case is quarantined whole.
+    probe_ref = {"thread_id": tid_a, "thread": {"id": tid_b}}
+    with pytest.raises(ValueError, match="IMPROVEMENT_EVIDENCE_INVALID"):
+        insight_repository.verify_proposal_evidence_refs(
+            db_only_a, tenant_id=tenant_a, case_id=case_a, evidence_refs=[probe_ref],
+        )
+    mixed_refs = [positive_refs[0], probe_ref, *invalid_refs]
+    v_mixed, u_mixed = insight_repository.classify_proposal_evidence_refs(
+        db_only_a, tenant_id=tenant_a, case_id=case_a, evidence_refs=mixed_refs,
+    )
+    assert v_mixed == [positive_refs[0]]
+    assert u_mixed == [probe_ref, *invalid_refs]
+
+    review = build_effect_review(
+        proposal={"id": "p-mixed", "revision": 1, "status": "DISCUSSING", "evidence_refs": mixed_refs},
+        work={"id": "w1", "status": "COMPLETED", "revision": 1},
+        tasks=[],
+        evidence=[],
+        publications=[],
+        decisions=[],
+        authorizations=[],
+        observation_view=None,
+        source_channels=[{"thread_id": tid_a, "channel": "LINE", "session_id": sid_a}],
+        verified_proposal_evidence_refs=v_mixed,
+        unverified_proposal_evidence_refs=u_mixed,
+    )
+    assert review["execution"]["proposal_evidence_refs"] == [positive_refs[0]]
+    assert review["execution"]["unverified_proposal_evidence_refs"] == [probe_ref, *invalid_refs]
+
+
+def test_summarize_cost_provenance_separates_unconverted_failed_cancelled_and_unlinked_order():
+    order_data = {
+        "settlements": [],
+        "costs": [
+            {
+                "id": "FAILED",
+                "case_id": "c-1",
+                "order_id": "ord-1",
+                "cost_kind": "MESSAGE",
+                "cost_status": "INCOMPLETE",
+                "outcome": "FAILED",
+                "manual_remediation": False,
+                "amount_minor_units": None,
+                "currency": None,
+                "currency_scale_ref": None,
+                "occurred_at": "2026-12-20T00:00:00Z",
+                "supersedes_cost_id": None,
+                "evidence": {"channel": "LINE"},
+            },
+            {
+                "id": "SUCCEEDED",
+                "case_id": "c-1",
+                "order_id": None,
+                "cost_kind": "MESSAGE",
+                "cost_status": "INCOMPLETE",
+                "outcome": "SUCCEEDED",
+                "manual_remediation": False,
+                "amount_minor_units": None,
+                "currency": None,
+                "currency_scale_ref": None,
+                "occurred_at": "2026-12-20T00:00:00Z",
+                "supersedes_cost_id": None,
+                "evidence": {"channel": "LINE"},
+            },
+            {
+                "id": "UNCONVERTED",
+                "case_id": "c-2",
+                "order_id": None,
+                "cost_kind": "MESSAGE",
+                "cost_status": "INCOMPLETE",
+                "outcome": "UNCONVERTED",
+                "manual_remediation": False,
+                "amount_minor_units": None,
+                "currency": None,
+                "currency_scale_ref": None,
+                "occurred_at": "2026-12-20T00:00:00Z",
+                "supersedes_cost_id": None,
+                "evidence": {"channel": "LINE"},
+            },
+            {
+                "id": "CANCELLED",
+                "case_id": "c-1",
+                "order_id": "ord-1",
+                "cost_kind": "MESSAGE",
+                "cost_status": "ACTUAL",
+                "outcome": "CANCELLED",
+                "manual_remediation": False,
+                "amount_minor_units": 3,
+                "currency": "TWD",
+                "currency_scale_ref": "twd-v1",
+                "occurred_at": "2026-12-20T00:00:00Z",
+                "supersedes_cost_id": None,
+                "evidence": {"channel": "LINE"},
+            },
+            {
+                "id": "SUCCEEDED_ACTUAL",
+                "case_id": "c-1",
+                "order_id": "ord-1",
+                "cost_kind": "MESSAGE",
+                "cost_status": "ACTUAL",
+                "outcome": "SUCCEEDED",
+                "manual_remediation": False,
+                "amount_minor_units": 5,
+                "currency": "TWD",
+                "currency_scale_ref": "twd-v1",
+                "occurred_at": "2026-12-20T00:00:00Z",
+                "supersedes_cost_id": None,
+                "evidence": {"channel": "LINE"},
+            },
+        ],
+    }
+
+    res = summarize_cost_provenance(order_data)
+    assert res["unconverted_cost_ids"] == ["UNCONVERTED"]
+    assert res["failed_cost_ids"] == ["FAILED"]
+    assert res["cancelled_cost_ids"] == ["CANCELLED"]
+    assert res["unlinked_order_cost_ids"] == ["SUCCEEDED", "UNCONVERTED"]
+    assert res["missing_cost_ids"] == ["FAILED", "SUCCEEDED", "UNCONVERTED"]
+    assert res["cost_ids_by_outcome"] == {
+        "CANCELLED": ["CANCELLED"],
+        "FAILED": ["FAILED"],
+        "SUCCEEDED": ["SUCCEEDED", "SUCCEEDED_ACTUAL"],
+        "UNCONVERTED": ["UNCONVERTED"],
+    }
+    assert res["costs_by_kind"]["MESSAGE"]["by_outcome"] == {
+        "CANCELLED": 1,
+        "FAILED": 1,
+        "SUCCEEDED": 2,
+        "UNCONVERTED": 1,
+    }
+    assert res["costs_by_kind"]["MESSAGE"]["actual_by_unit"] == {"TWD:twd-v1": 8}
+    assert res["costs_by_kind"]["MESSAGE"]["incomplete_count"] == 3
+    assert res["missing_cost_is_not_zero"] is True

@@ -1748,7 +1748,18 @@ def test_cross_tenant_isolation_for_cost_observations_and_improvement_work(cost_
             with read_session.command(scope_b) as ctx:
                 svc.launch_improvement_work(
                     ctx.conn,
-                    **(base_b_launch | {"case_id": case_b, "insight_id": insight_a_twd["id"]}),
+                    **(base_b_launch | {
+                        "case_id": case_b,
+                        "insight_id": insight_a_twd["id"],
+                        "evidence_refs": [{"kind": "operating_insight", "insight_id": insight_b_jpy["id"]}],
+                    }),
+                )
+
+        with read_session.command(scope_b) as ctx:
+            with pytest.raises(InsightError, match="IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"):
+                svc.launch_improvement_work(
+                    ctx.conn,
+                    **(base_b_launch | {"case_id": case_b, "insight_id": None}),
                 )
 
         with read_session.command(scope_b) as ctx:

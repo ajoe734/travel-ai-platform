@@ -600,6 +600,10 @@ def summarize_cost_provenance(
     costs_by_kind: dict[str, dict[str, Any]] = {}
     costs_by_channel: dict[str, dict[str, Any]] = {}
     unconverted_cost_ids: list[str] = []
+    failed_cost_ids: list[str] = []
+    cancelled_cost_ids: list[str] = []
+    unlinked_order_cost_ids: list[str] = []
+    cost_ids_by_outcome: dict[str, list[str]] = {}
     missing_cost_ids: list[str] = []
 
     for cost in sorted(all_costs, key=lambda c: (str(c["occurred_at"]), str(c["id"]))):
@@ -647,8 +651,16 @@ def summarize_cost_provenance(
                 "id": cost_id,
                 "supersedes_cost_id": str(cost["supersedes_cost_id"]),
             })
-        if outcome != "SUCCEEDED" or cost.get("order_id") is None:
+        cost_ids_by_outcome.setdefault(outcome, []).append(cost_id)
+        if outcome == "UNCONVERTED":
             unconverted_cost_ids.append(cost_id)
+        elif outcome == "FAILED":
+            failed_cost_ids.append(cost_id)
+        elif outcome == "CANCELLED":
+            cancelled_cost_ids.append(cost_id)
+        order_ref = cost.get("order_id")
+        if order_ref is None or (isinstance(order_ref, str) and not order_ref.strip()):
+            unlinked_order_cost_ids.append(cost_id)
 
         if status == "INCOMPLETE":
             kind_bucket["incomplete_count"] += 1
@@ -698,6 +710,10 @@ def summarize_cost_provenance(
             for k, v in sorted(costs_by_channel.items())
         },
         "unconverted_cost_ids": unconverted_cost_ids,
+        "failed_cost_ids": failed_cost_ids,
+        "cancelled_cost_ids": cancelled_cost_ids,
+        "unlinked_order_cost_ids": unlinked_order_cost_ids,
+        "cost_ids_by_outcome": dict(sorted(cost_ids_by_outcome.items())),
         "missing_cost_ids": missing_cost_ids,
         "gmv_is_not_revenue": True,
         "missing_cost_is_not_zero": True,
