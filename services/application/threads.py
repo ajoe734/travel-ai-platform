@@ -145,3 +145,142 @@ class ThreadRuntime:
             return {"citations": [dict(event_id=e["event_id"], links=e["evidence_links"])
                                   for e in timeline["events"] if e["evidence_links"]]}
         return {"receipts": [e for e in timeline["events"] if e["event_type"] in {"TOOL_RECEIPT", "DELIVERY"}]}
+
+    def reply(self, conn, context, history, lease, body, key):
+        if self.replies is None:
+            unavailable()
+        cause = next((e for e in history["events"] if e["event_id"] == body["causation_id"]), None)
+        if not cause or cause["event_type"] != "INBOUND_MESSAGE" or not cause["case"]:
+            raise PermissionError
+        if any(e["event_id"] == key for e in history["events"]):
+            raise ValueError("duplicate reply")
+        route = self.replies(conn, context, cause)
+        if route is None:
+            unavailable()
+        now = ownership.database_now(conn)
+        result = text.record_text_human_reply_event(
+            adapter=route.adapter, thread=history, session_id=cause["session"]["id"],
+            event_id=key, causation_id=cause["event_id"], correlation_id=cause["correlation_id"],
+            actor_id=context.actor["actor_id"], owner_epoch=body["expected_epoch"],
+            owner_lease=lease, owner_revision=route.owner_revision, text=body["text"],
+            occurred_at=now, received_at=now, now=now, case_id=cause["case"]["id"],
+            content_ref_id=key, recipient_resolver=route.recipient_resolver, channel_opt_in=route.opt_in)
+        outcome = repository.append_event(conn, thread_id=history["thread"]["id"],
+            account_id=route.adapter.account_id, expected_revision=history["revision"], event=result.event)
+        if outcome != "CREATED":
+            raise ValueError("reply conflict")
+        # 保存內容與排隊均在本地交易內，不能把事件寫入當作已送達。
+        route.enqueue(conn, result)
+        return dict(event_id=key, status="QUEUED")
+
+    def receive(self, context, thread, provider, payload, signature):
+        from services.conversations.durable import PersistentIdentityResolver
+        from services.conversations.ingress import receive_verified_inbound
+
+        if self.channels is None:
+            unavailable()
+        with self.transaction(context, thread, "inbound") as conn:
+            route = self.channels(conn, context, thread, provider)
+        if not route or route.account.connector_account_id is None:
+            unavailable()
+        if route.account.tenant_id != context.tenant_id or route.account.environment != self.environment:
+            raise PermissionError
+        with self.connect() as conn:
+            receipt = receive_verified_inbound(conn, adapter=_Ingress(self, context, thread, route),
+                raw_event=(payload.encode("utf-8"), signature),
+                resolver=PersistentIdentityResolver(conn, route.identity_ids), inbox_event_id=str(uuid4()))
+        return dict(outcome=receipt.outcome, inbox_event_id=receipt.inbox_event_id)
+
+    def run_turn(self, context, thread, session_id):
+        """HTTP 與背景 worker 共用此方法。read 與模型只由可信組裝提供。"""
+        if self.turns is None:
+            unavailable()
+
+        def transaction():
+            return self.transaction(context, thread, "turn")
+
+        with transaction() as conn:
+            options = self.turns(conn, context, thread, session_id)
+        if not options:
+            unavailable()
+        options = dict(options)
+        reader = options.pop("read")
+        delivery = options.pop("delivery", None)
+
+        def read(conn):
+            view = reader(conn)
+            b = view.binding
+            if (b["tenant_id"] != context.tenant_id or b["environment"] != self.environment
+                    or b["thread"]["id"] != thread or b["session"]["id"] != session_id):
+                raise PermissionError
+            return view
+
+        result = agent.run_turn(transaction=transaction, read=read, **options)
+        if "receipt" in result:
+            return dict(receipt=result["receipt"], status=result["status"])
+        if delivery is None:
+            return {"status": "DRAFT", "tool": result.get("tool")}
+        from services.conversations.delivery import submit_customer_reply
+        with transaction() as conn:
+            current = read(conn)
+            if current.binding != result["binding"]:
+                raise PermissionError
+            request = delivery(conn, result)
+        with self.connect() as conn:
+            receipt = submit_customer_reply(conn, binding=current.binding, **request)
+        return dict(status=receipt.status, event_id=request["reply_event_id"])
+
+
+@dataclass(frozen=True)
+class _Ingress:
+    runtime: ThreadRuntime
+    context: object
+    thread: str
+    route: object
+
+    def verify_signature(self, raw_event):
+        return self.route.verify_signature(raw_event)
+
+    def normalize_event(self, verified_event):
+        return self.route.normalize_event(verified_event)
+
+    def resolve_channel_account(self, normalized):
+        account = self.route.resolve_channel_account(normalized)
+        if account != self.route.account:
+            raise PermissionError
+        return account
+
+    def persist_inbound(self, conn, *, normalized, account, resolver, inbox_event_id):
+        from services.conversations.inbound import receive_inbound_message
+        if (repository.scope(conn) != (account.tenant_id, account.environment)
+                or self.runtime.authorize(conn, self.context, self.thread, "inbound") is not True):
+            raise PermissionError
+        event = self.route.event(conn, normalized)
+        message = normalized.message
+        if (event["occurred_at"] != normalized.occurred_at or event["received_at"] != normalized.received_at
+                or event["case"] != dict(tenant_id=account.tenant_id, id=message.case_id)
+                or not conn.execute("""SELECT 1 FROM channel_session
+                    WHERE tenant_id=%s AND thread_id=%s AND id=%s AND conversation_id=%s AND account_id=%s""",
+                    (account.tenant_id, self.thread, event["session"]["id"], message.conversation_id,
+                     account.connector_account_id)).fetchone()):
+            raise PermissionError
+
+        def project(receipt):
+            repository.project_inbound_event(conn, thread_id=self.thread, account_id=account.connector_account_id,
+                inbox_event_id=receipt.inbox_event_id, raw_hash=normalized.raw_hash, event=event)
+
+        return receive_inbound_message(conn, resolver=resolver, message=message, inbox_event_id=inbox_event_id,
+            connector_account_id=account.connector_account_id, environment=account.environment,
+            producer=account.producer, raw_hash=normalized.raw_hash, raw_payload=normalized.raw_payload,
+            processed_at=ownership.database_now(conn), before_processed=project)
+
+    def acknowledge_provider(self, receipt):
+        self.route.acknowledge_provider(receipt)
+
+
+def create_application(*, sessions, workbench, threads):
+    """正式組裝不載入 dev bootstrap、合成帳號或離線 provider。"""
+    if (isinstance(sessions, StaticSessionResolver) or not callable(getattr(sessions, "resolve", None))
+            or threads.environment != "PRODUCTION" or not callable(threads.authorize)):
+        raise ValueError("需要正式登入與對話授權")
+    return Application(sessions=sessions, workbench=workbench, threads=threads)
