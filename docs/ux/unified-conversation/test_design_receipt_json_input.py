@@ -527,6 +527,188 @@ class TestDesignReceiptJsonInput(unittest.TestCase):
             vdr.parse_receipt_json('{"a": ')
         self.assertEqual(bad_ctx.exception.errors[0]["code"], "INVALID_RECEIPT_INPUT")
 
+    def _run_cli_modes(
+        self,
+        raw_bytes: bytes,
+        root: Path,
+        *,
+        filename: str,
+        json_output: bool,
+    ) -> list[tuple[str, subprocess.CompletedProcess[bytes]]]:
+        """Run CLI across file path, stdin ('-'), and /dev/stdin (when available)."""
+        results = [
+            ("file", _run_cli_raw(raw_bytes, root, mode="file", json_output=json_output, filename=filename)),
+            ("stdin", _run_cli_raw(raw_bytes, root, mode="stdin", json_output=json_output, filename=filename)),
+        ]
+        if Path("/dev/stdin").exists():
+            cmd = [sys.executable, str(MODULE_PATH), "/dev/stdin", "--repo-root", str(root)]
+            if json_output:
+                cmd.append("--json")
+            results.append(
+                (
+                    "dev_stdin",
+                    subprocess.run(cmd, input=raw_bytes, capture_output=True, check=False),
+                )
+            )
+        return results
+
+    def test_integer_digit_limit_rejected_cleanly_file_and_stdin(self) -> None:
+        oversized_int = "9" * 5000
+        payloads = [
+            ("int_limit_dup.json", f'{{"source_commit":1,"source_commit":{oversized_int}}}'),
+            ("int_limit_single.json", f'{{"delivery_state":"pending","oversized":{oversized_int}}}'),
+        ]
+        limit_before = sys.get_int_max_str_digits()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for filename, raw_text in payloads:
+                raw_bytes = raw_text.encode("utf-8")
+                for mode, proc in self._run_cli_modes(raw_bytes, root, filename=filename, json_output=True):
+                    with self.subTest(case=filename, mode=mode, output="json"):
+                        stdout = proc.stdout.decode("utf-8")
+                        stderr = proc.stderr.decode("utf-8")
+                        self.assertEqual(proc.returncode, 1, stdout + stderr)
+                        self.assertEqual(stderr, "")
+                        self.assertNotIn("Traceback", stdout + stderr)
+                        self.assertNotIn("99999999", stdout + stderr)
+                        report = json.loads(stdout)
+                        self.assertEqual(report["status"], "REJECTED")
+                        self.assertEqual(report["exit_code"], 1)
+                        self.assertIn("INVALID_RECEIPT_INPUT", {e["code"] for e in report["errors"]})
+                        self.assertFalse(report["acceptance_boundaries"]["v1_at_047_credited"])
+                        self.assertFalse(report["acceptance_boundaries"]["v1_at_060_credited"])
+
+                for mode, proc_text in self._run_cli_modes(raw_bytes, root, filename=filename, json_output=False):
+                    with self.subTest(case=filename, mode=mode, output="text"):
+                        stdout_text = proc_text.stdout.decode("utf-8")
+                        stderr_text = proc_text.stderr.decode("utf-8")
+                        self.assertEqual(proc_text.returncode, 1, stdout_text + stderr_text)
+                        self.assertEqual(stderr_text, "")
+                        self.assertNotIn("Traceback", stdout_text + stderr_text)
+                        self.assertNotIn("99999999", stdout_text + stderr_text)
+                        self.assertIn("REJECTED", stdout_text)
+                        self.assertIn("INVALID_RECEIPT_INPUT", stdout_text)
+                        self.assertIn("不認列 V1-AT-047／V1-AT-060", stdout_text)
+
+                with self.subTest(case=filename, mode="direct_api"):
+                    with self.assertRaises(vdr.ReceiptJsonError) as ctx:
+                        vdr.parse_receipt_json(raw_text)
+                    self.assertEqual(ctx.exception.errors[0]["code"], "INVALID_RECEIPT_INPUT")
+                    self.assertNotIn("99999999", str(ctx.exception))
+
+        self.assertEqual(sys.get_int_max_str_digits(), limit_before)
+
+    def test_unknown_duplicate_keys_and_ancestor_paths_redacted_while_preserving_known_fields(self) -> None:
+        email_a = "example-person@example.invalid"
+        email_b = "other-person@example.invalid"
+        redacted = vdr.REDACTED_KEY_PLACEHOLDER
+        cases = [
+            (
+                "email_root.json",
+                f'{{"{email_a}":0,"{email_a}":1}}',
+                {f"$[{redacted}]"},
+                (email_a, "example-person", "example.invalid"),
+            ),
+            (
+                "email_nested_width.json",
+                f'{{"{email_a}":{{"width":0,"width":1}}}}',
+                {f"$[{redacted}][{redacted}]"},
+                (email_a, "example-person", "example.invalid"),
+            ),
+            (
+                "email_escaped_root.json",
+                '{"example-person\\u0040example.invalid":0,"example-person@example.invalid":1}',
+                {f"$[{redacted}]"},
+                (email_a, "example-person", "example.invalid"),
+            ),
+            (
+                "email_under_viewports.json",
+                f'{{"viewports":{{"{email_a}":0,"{email_a}":1}}}}',
+                {f"viewports[{redacted}]"},
+                (email_a, "example-person", "example.invalid"),
+            ),
+            (
+                "email_under_viewports_nested.json",
+                f'{{"viewports":{{"{email_a}":{{"width":0,"width":1}}}}}}',
+                {f"viewports[{redacted}][{redacted}]"},
+                (email_a, "example-person", "example.invalid"),
+            ),
+            (
+                "secret_unknown_root.json",
+                f'{{"{SECRET_SENTINEL_1}":0,"{SECRET_SENTINEL_1}":1}}',
+                {f"$[{redacted}]"},
+                (SECRET_SENTINEL_1,),
+            ),
+            (
+                "email_nested_and_shadowed_ancestor.json",
+                f'{{"{email_a}":{{"{email_b}":0,"{email_b}":1}},"{email_a}":{{}}}}',
+                {f"$[{redacted}]", f"$[{redacted}][{redacted}]"},
+                (email_a, email_b, "example-person", "other-person", "example.invalid"),
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for filename, raw_text, expected_locs, forbidden in cases:
+                raw_bytes = raw_text.encode("utf-8")
+                for mode, proc in self._run_cli_modes(raw_bytes, root, filename=filename, json_output=True):
+                    with self.subTest(case=filename, mode=mode, output="json"):
+                        stdout = proc.stdout.decode("utf-8")
+                        stderr = proc.stderr.decode("utf-8")
+                        self.assertEqual(proc.returncode, 1, stdout + stderr)
+                        self.assertEqual(stderr, "")
+                        self.assertNotIn("Traceback", stdout + stderr)
+                        report = json.loads(stdout)
+                        self.assertEqual(report["status"], "REJECTED")
+                        self.assertEqual(report["exit_code"], 1)
+                        self.assertFalse(report["acceptance_boundaries"]["v1_at_047_credited"])
+                        self.assertFalse(report["acceptance_boundaries"]["v1_at_060_credited"])
+                        dup_errors = [e for e in report["errors"] if e["code"] == "DUPLICATE_JSON_KEY"]
+                        self.assertEqual({e["location"] for e in dup_errors}, expected_locs)
+                        for err in dup_errors:
+                            self.assertEqual(err["details"]["key"], redacted)
+                            self.assertTrue(err["details"]["key_redacted"])
+                            self.assertEqual(err["details"]["occurrences"], 2)
+                        for sensitive in forbidden:
+                            self.assertNotIn(sensitive, stdout)
+                            self.assertNotIn(sensitive, stderr)
+
+                for mode, proc_text in self._run_cli_modes(raw_bytes, root, filename=filename, json_output=False):
+                    with self.subTest(case=filename, mode=mode, output="text"):
+                        stdout_text = proc_text.stdout.decode("utf-8")
+                        stderr_text = proc_text.stderr.decode("utf-8")
+                        self.assertEqual(proc_text.returncode, 1, stdout_text + stderr_text)
+                        self.assertEqual(stderr_text, "")
+                        self.assertNotIn("Traceback", stdout_text + stderr_text)
+                        self.assertIn("REJECTED", stdout_text)
+                        self.assertIn("DUPLICATE_JSON_KEY", stdout_text)
+                        for loc in expected_locs:
+                            self.assertIn(loc, stdout_text)
+                        self.assertIn("不認列 V1-AT-047／V1-AT-060", stdout_text)
+                        for sensitive in forbidden:
+                            self.assertNotIn(sensitive, stdout_text)
+                            self.assertNotIn(sensitive, stderr_text)
+
+            # Known contract fields retain exact locations and are not marked redacted.
+            known_cases = [
+                ("known_root.json", f'{{"source_commit":"{SHA_A}","source_commit":"{SHA_B}"}}', "source_commit", "source_commit"),
+                ("known_nested.json", '{"viewports":{"narrow":{"width":390,"width":400}}}', "viewports.narrow.width", "width"),
+            ]
+            for filename, raw_text, expected_loc, expected_key in known_cases:
+                raw_bytes = raw_text.encode("utf-8")
+                proc = _run_cli_raw(raw_bytes, root, mode="stdin", json_output=True, filename=filename)
+                stdout = proc.stdout.decode("utf-8")
+                stderr = proc.stderr.decode("utf-8")
+                self.assertEqual(proc.returncode, 1, stdout + stderr)
+                self.assertEqual(stderr, "")
+                report = json.loads(stdout)
+                dup_errors = [e for e in report["errors"] if e["code"] == "DUPLICATE_JSON_KEY"]
+                self.assertEqual(len(dup_errors), 1)
+                self.assertEqual(dup_errors[0]["location"], expected_loc)
+                self.assertEqual(dup_errors[0]["details"]["key"], expected_key)
+                self.assertNotIn("key_redacted", dup_errors[0]["details"])
+
 
 if __name__ == "__main__":
     unittest.main()
