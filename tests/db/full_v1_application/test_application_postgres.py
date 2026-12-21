@@ -4,6 +4,7 @@ import json
 import uuid
 
 import psycopg
+import pytest
 from wsgiref.util import setup_testing_defaults
 
 from db.repository import db
@@ -70,13 +71,15 @@ def test_application_postgres_context_and_rls_work_read(admin_database_url, app_
     assert status == 404 and error["code"] == "WORK_NOT_FOUND"
 
 
-def test_application_postgres_decision_uses_nonce_and_persists_fv1_auth_records(admin_database_url, app_database_url):
+@pytest.fixture
+def pending_decision(admin_database_url, app_database_url):
     ctx = setup_store(admin_database_url, app_database_url)
     owner = {"actor_kind": "EMPLOYEE", "actor_id": ctx["actor"]}
     capabilities = frozenset({"workbench:read", "workbench:write"})
     repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=ctx["actor"])
-    app = Application(sessions=StaticSessionResolver({"north": AuthenticatedContext(ctx["tenant_id"], owner, "MERCHANT_USER", capabilities)}),
-                      workbench=WorkbenchService(repository=repo))
+    session = AuthenticatedContext(ctx["tenant_id"], owner, "MERCHANT_USER", capabilities)
+    resolver = StaticSessionResolver({"north": session})
+    app = Application(sessions=resolver, workbench=WorkbenchService(repository=repo))
 
     status, work = _call(app, "/v1/workbench/works", "north", method="POST", body=_proposal(ctx["case_id"]))
     assert status == 201
@@ -87,13 +90,48 @@ def test_application_postgres_decision_uses_nonce_and_persists_fv1_auth_records(
                          body={"expires_at": "2099-12-21T02:00:00Z"})
     assert status == 200 and card["work"]["status"] == "WAITING_DECISION"
     decision = card["decision"]
-    payload = {"selected_option_id": "approve", "if_match_revision": decision["revision"], "if_match_payload_hash": decision["payload_hash"]}
-    status, error = _call(app, f"/v1/workbench/decisions/{decision['id']}/submit", "north", method="POST", body=payload,
-                          headers={"HTTP_X_APPROVAL_NONCE": "forged-nonce", "HTTP_IDEMPOTENCY_KEY": "db-approval-1"})
+    assert card["work"]["id"] == work["id"] and card["approval_nonce_id"]
+    submit = {
+        "path": f"/v1/workbench/decisions/{decision['id']}/submit",
+        "token": "north",
+        "method": "POST",
+        "body": {
+            "selected_option_id": "approve",
+            "if_match_revision": decision["revision"],
+            "if_match_payload_hash": decision["payload_hash"],
+        },
+        "headers": {"HTTP_X_APPROVAL_NONCE": card["approval_nonce_id"], "HTTP_IDEMPOTENCY_KEY": "db-approval-1"},
+    }
+
+    def persisted_state():
+        with repo.short_tx(ctx["tenant_id"]) as conn:
+            return conn.execute(
+                """SELECT w.status,
+                          (SELECT count(*) FROM approval_record WHERE tenant_id=w.tenant_id AND decision_id=%s),
+                          (SELECT count(*) FROM execution_authorization WHERE tenant_id=w.tenant_id AND work_id=w.id)
+                     FROM work w WHERE w.tenant_id=%s AND w.id=%s""",
+                (decision["id"], ctx["tenant_id"], work["id"]),
+            ).fetchone()
+
+    assert persisted_state() == ("WAITING_DECISION", 0, 0)
+    return app, resolver, submit, persisted_state
+
+
+def test_application_postgres_revoked_session_rejects_decision_and_replay(pending_decision):
+    app, resolver, submit, persisted_state = pending_decision
+    resolver.revoke(submit["token"])
+    for _ in range(2):
+        status, error = _call(app, **submit)
+        assert status == 401 and error["code"] == "SESSION_INVALID"
+        assert persisted_state() == ("WAITING_DECISION", 0, 0)
+
+
+def test_application_postgres_decision_uses_nonce_and_persists_fv1_auth_records(pending_decision):
+    app, _, submit, persisted_state = pending_decision
+    forged = {**submit["headers"], "HTTP_X_APPROVAL_NONCE": "forged-nonce"}
+    status, error = _call(app, **{**submit, "headers": forged})
     assert status == 403 and error["code"] == "UNVERIFIED_APPROVAL_REJECTED"
-    status, running = _call(app, f"/v1/workbench/decisions/{decision['id']}/submit", "north", method="POST", body=payload,
-                            headers={"HTTP_X_APPROVAL_NONCE": card["approval_nonce_id"], "HTTP_IDEMPOTENCY_KEY": "db-approval-1"})
+    assert persisted_state() == ("WAITING_DECISION", 0, 0)
+    status, running = _call(app, **submit)
     assert status == 200 and running["status"] == "RUNNING"
-    with repo.short_tx(ctx["tenant_id"]) as conn:
-        assert conn.execute("SELECT count(*) FROM approval_record WHERE tenant_id=%s AND decision_id=%s", (ctx["tenant_id"], decision["id"])).fetchone()[0] == 1
-        assert conn.execute("SELECT count(*) FROM execution_authorization WHERE tenant_id=%s AND work_id=%s", (ctx["tenant_id"], work["id"])).fetchone()[0] == 1
+    assert persisted_state() == ("RUNNING", 1, 1)
