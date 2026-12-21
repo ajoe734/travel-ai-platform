@@ -187,3 +187,132 @@ def test_receipts_cannot_reassign_task_or_key_across_rows():
         other.operation.update(change)
         with pytest.raises(ValueError, match="conflicting operation"):
             build_agent_context(**scope, receipts=[row, other])
+
+
+def test_replay_rejects_conflicting_sequence_and_receipt_status():
+    scope = channel(True)
+    binding = scope["binding"]
+    line = events()[0]
+    with pytest.raises(ValueError, match="sequence"):
+        build_agent_context(**scope, events=[ScopedEvent(binding, line),
+                                             ScopedEvent(binding, dict(line, event_id=uid(84)))])
+    with pytest.raises(ValueError, match="conflicting operation"):
+        build_agent_context(**scope, receipts=[receipt_for(binding, "UNKNOWN"),
+                                               receipt_for(binding, "SUCCEEDED")])
+
+
+def test_replay_excludes_other_purpose_and_delivery_metadata():
+    scope = channel(True)
+    line, _, voice = events()
+    line["evidence_links"][0]["source"]["purpose"] = "REFUND"
+    voice.update(event_type="DELIVERY")
+    context = build_agent_context(**scope, events=[ScopedEvent(scope["binding"], e) for e in (line, voice)])
+    assert context["latest_events"] == [line["event_id"]]
+    assert context["evidence_links"] == []
+
+
+@pytest.mark.parametrize("change", ["second_operation", "changed_request", "reconcile", "independent"])
+def test_accepted_proposal_revision_keeps_one_operation(change):
+    scope = channel(True)
+    first = receipt_for(scope["binding"], "UNKNOWN")
+    later = receipt_for(scope["binding"], "SUCCEEDED")
+    later.result.update(receipt=ref(98), evidence_ref=ref(97))
+    if change != "reconcile":
+        keys = dict(task=ref(99), business_key="booking:create:99")
+        later.result.update(keys)
+        later.operation.update(keys)
+    if change in ("changed_request", "independent"):
+        for item in (later.accepted, later.result, later.operation):
+            item["request_hash"] = "b" * 64
+    if change == "independent":
+        later.accepted["proposal"] = later.result["proposal"] = ref(96)
+    # 每筆單獨都符合正式契約，矛盾只會出現在跨渠道合併時。
+    assert build_agent_context(**scope, receipts=[later])["receipts"] == [ref(98)]
+    for rows in ([first, later], [later, first]):
+        if change in ("second_operation", "changed_request"):
+            with pytest.raises(ValueError, match="conflicting operation"):
+                build_agent_context(**scope, receipts=rows)
+        else:
+            assert build_agent_context(**scope, receipts=rows)["receipts"] == [ref(46), ref(98)]
+
+
+def receipt_event(row, sequence):
+    from services.authorization.canonical_json import payload_hash
+
+    result = row.result
+    event = dict(operation="booking.create" if result["operation"] == "book" else result["operation"],
+                 event_id=result["receipt"]["id"], sequence=sequence, retention="RETAINED",
+                 content_hash=payload_hash(result), content_ref=result["receipt"],
+                 correlation_id=result["task"]["id"])
+    event.update({key: result[key] for key in ("task", "business_key", "request_hash",
+                                               "proposal", "proposal_revision")})
+    event.update({key: result["binding"][key] for key in ("tenant_id", "case", "work", "session",
+                                                         "identity_grant", "owner_epoch", "owner_revision")})
+    return event, dict(result=result, accepted=row.accepted, operation=row.operation)
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "tampered", "task", "grant", "future",
+                                    "subject", "resource", "conflict", "reconciled", "pending"])
+def test_latest_booking_receipt_projection(change):
+    from services.conversations.context import _latest_booking_receipts
+
+    scope = channel(True)
+    b = scope["binding"]
+    b["thread_revision"] = 5
+    first = receipt_for(b, "UNKNOWN")
+    later = receipt_for(b, "PENDING" if change == "pending" else "SUCCEEDED")
+    later.result.update(receipt=ref(39), evidence_ref=ref(97))
+    if change in ("subject", "resource"):
+        later.result["binding"][change] = ref(99)
+        later.accepted["binding"][change] = ref(99)
+    if change == "conflict":
+        for item in (later.result, later.operation):
+            item.update(task=ref(99), business_key="booking:create:99")
+    event, payload = receipt_event(later, 5)
+    history = [receipt_event(first, 4), (event, payload)]
+    if change == "missing":
+        history[-1] = event, None
+    elif change == "duplicate":
+        history.append(history[-1])
+    elif change == "tampered":
+        payload["result"]["status"] = "UNKNOWN"
+    elif change == "task":
+        event["task"] = ref(80)
+    elif change == "grant":
+        event["identity_grant"] = b["identity_grant"]
+    elif change == "future":
+        b["thread_revision"] = 4
+    elif change in ("subject", "resource", "reconciled", "pending"):
+        before = deepcopy(history)
+        rows = _latest_booking_receipts(b, history)
+        expected = first if change in ("subject", "resource") else later
+        assert rows == [expected]
+        assert build_agent_context(**scope, receipts=rows)["receipts"] == [expected.result["receipt"]]
+        assert history == before
+        return
+    with pytest.raises(ValueError):
+        _latest_booking_receipts(b, history)
+
+
+@pytest.mark.parametrize("change", ["proposal", "revision", "policy", "SUCCEEDED", "FAILED", "retry"])
+def test_booking_history_preserves_accepted_snapshot_and_terminal_result(change):
+    from services.conversations.context import _latest_booking_receipts
+
+    b = channel(True)["binding"]
+    b["thread_revision"] = 5
+    first = receipt_for(b, change if change in ("SUCCEEDED", "FAILED") else "UNKNOWN")
+    later = deepcopy(first)
+    later.result.update(receipt=ref(99), evidence_ref=ref(98), status="UNKNOWN")
+    if change == "proposal":
+        later.accepted["proposal"] = later.result["proposal"] = ref(97)
+    elif change == "revision":
+        later.accepted["proposal_revision"] = later.result["proposal_revision"] = 3
+    elif change == "policy":
+        later.operation["policy_version"] = "2"
+    history = [receipt_event(first, 4), receipt_event(later, 5)]
+    assert _latest_booking_receipts(b, history[1:]) == [later]
+    if change == "retry":
+        assert _latest_booking_receipts(b, history) == [later]
+    else:
+        with pytest.raises(ValueError, match="booking history"):
+            _latest_booking_receipts(b, history)

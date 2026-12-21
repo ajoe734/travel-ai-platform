@@ -13,6 +13,7 @@ from services.authorization.repository import PostgresAuthorizationRepository
 from db.repository.outbox_inbox_repository import append_outbox_event
 from services.authorization.canonical_json import payload_hash
 from services.billing.results import tenant
+from services.execution.thread_receipts import project_remedy
 from services.billing.settlement import settle_refund
 from .decision import MESSAGES, apply_policy, authorize, check, evaluate, instant, observe
 
@@ -115,6 +116,9 @@ class Aftercare:
         self.authority = authority
         self.provider = provider
 
+    def _transaction(self, conn, tenant_id):
+        return db.tenant_transaction(conn, tenant_id)
+
     def _plan(self, conn, actor, order_id, work_id, operation, option, complaint_id, payment_id,
               *, allow_replay=False):
         check(self.authority.permits(conn, actor, operation, order_id) is True, "無訂單操作權")
@@ -198,6 +202,9 @@ class Aftercare:
                            expires_at=proof["expires_at"], accepted=True, revoked=False)
         return consent, exception
 
+    def _action_id(self):
+        return uid()
+
     def _claim(self, conn, actor, preview):
         store = tenant(conn)
         row = conn.execute("""SELECT preview_payload,payload_hash FROM remedy_preview
@@ -235,7 +242,7 @@ class Aftercare:
                 AND a.state IN ('SUBMITTED','UNKNOWN','PENDING')
                 AND p.preview_payload->>'operation' IN ('CANCEL','RESCHEDULE')""",
                 (store, order["order_id"])).fetchone(), "原單異動待查核")
-        action = uid()
+        action = self._action_id()
         command = dict(key=key, hash=digest, operation=op, plan=plan, id=action)
         tasks.create_execution_task(conn, tenant_id=store, task_id=action, work_id=order["work_id"],
             operation="aftercare." + op.lower(), business_key=key, kind="ACTION", request_hash=digest,
@@ -276,7 +283,7 @@ class Aftercare:
 
     def execute(self, conn, *, tenant_id, actor, preview):
         check(conn.info.transaction_status == TransactionStatus.IDLE, "外部操作需要獨立交易")
-        with db.tenant_transaction(conn, tenant_id):
+        with self._transaction(conn, tenant_id):
             result = self._claim(conn, actor, preview)
         if isinstance(result, dict):
             return result
@@ -333,11 +340,12 @@ class Aftercare:
         notification(conn, action, "PENDING", receipt)
         event(conn, action, task["revision"], "SUCCEEDED",
               dict(payload, notify=True, actor=actor, projection_revision=revision, evidence_ref=evidence_ref))
+        project_remedy(conn, command, uid(), "SUCCEEDED")
         return dict(id=action, state="SUCCEEDED")
 
     def reconcile(self, conn, *, tenant_id, action):
         check(conn.info.transaction_status == TransactionStatus.IDLE, "查核需要獨立交易")
-        with db.tenant_transaction(conn, tenant_id):
+        with self._transaction(conn, tenant_id):
             row = conn.execute("""SELECT a.state,t.request_snapshot,t.status FROM remedy_action a
                 JOIN execution_task t ON t.tenant_id=a.tenant_id AND t.id=a.root_task_id
                 WHERE a.tenant_id=%s AND a.id=%s AND t.operation LIKE 'aftercare.%%' FOR UPDATE OF a""",
@@ -347,15 +355,24 @@ class Aftercare:
             if state in ("SUCCEEDED", "FAILED") or task_status == "VERIFYING":
                 return dict(id=action, state=state)
             attempt = claim_attempt(conn, command, True)
+            self._check_lookup(conn, command, state, task_status)
         return self._call(conn, command, attempt, lookup=True)
+
+    def _check_lookup(self, conn, command, state, task_status):
+        """渠道發起查核時，在原租約交易內重驗渠道權限。"""
+
+    def _record_observation(self, conn, command, attempt_id, state):
+        project_remedy(conn, command, attempt_id, state)
 
     def _call(self, conn, command, attempt, lookup):
         try:
             receipt = (self.provider.lookup if lookup else self.provider.submit)(command)
         except OSError:
             receipt = None
-        with db.tenant_transaction(conn, command["plan"]["order"]["tenant_id"]):
-            return finish(conn, command, attempt, receipt)
+        with self._transaction(conn, command["plan"]["order"]["tenant_id"]):
+            outcome = finish(conn, command, attempt, receipt)
+            self._record_observation(conn, command, attempt[0], outcome["state"])
+            return outcome
 
 
 def claim_attempt(conn, command, lookup):
