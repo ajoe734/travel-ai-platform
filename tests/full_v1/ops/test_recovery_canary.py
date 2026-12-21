@@ -1,16 +1,11 @@
 """合成 OTA 與資料庫邊界，直接執行 RecoveryWorker 的交易內決策。"""
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from services.ops import recovery
 from tests.db.full_v1_execution._helpers import make_mock_connector
-
-
-@dataclass(frozen=True)
-class Policy(recovery.OperationPolicy):
-    stopped_channels: frozenset[str] = frozenset()
 
 
 def test_live_stop_is_scoped_to_dispatch_and_source(monkeypatch):
@@ -29,7 +24,7 @@ def test_live_stop_is_scoped_to_dispatch_and_source(monkeypatch):
     workers = {}
     for tenant in ("north", "south"):
         for kind, op in (("DISPATCH", "publication.update"), ("RECONCILE", "publication.read")):
-            policies[tenant, "account", "TEST", "publication.update", kind] = Policy(
+            policies[tenant, "account", "TEST", "publication.update", kind] = recovery.OperationPolicy(
                 op, timedelta(hours=1), 2, timedelta(minutes=1))
         workers[tenant] = recovery.RecoveryWorker(
             lambda: None, actor_id="actor", policies=policies,
