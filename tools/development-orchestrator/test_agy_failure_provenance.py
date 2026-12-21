@@ -7,6 +7,16 @@ from control_plane.runtime import supervisor_runtime as supervisor
 
 
 class AntigravityFailureProvenanceTests(unittest.TestCase):
+    def test_rotation_availability_precedes_queue_delivery(self):
+        with (mock.patch.object(supervisor, "provider_info_for_agent", return_value={"auth_ready": True}),
+              mock.patch.object(supervisor, "_antigravity_rotation_for_worker", return_value={"enabled": True}),
+              mock.patch.object(supervisor, "provider_report_key_for_agent", return_value="lane"),
+              mock.patch.object(supervisor, "select_rotation_model") as select):
+            for cooling in (True, False):
+                select.return_value = (None, None, cooling)
+                self.assertEqual(supervisor.is_agent_dispatch_paused(
+                    {}, {}, "lane", provider_report={}), cooling)
+
     quota = "........[2026-09-12 00:39:52] quota pause: agent=codex2 reset_in=14400s reason=You've hit your usage limit. Resets in 96h."
 
     def step(self, step_type, state="DONE"):

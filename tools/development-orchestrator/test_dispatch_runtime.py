@@ -1047,6 +1047,7 @@ class ProcessQueueDispatchGuardTests(EvidenceOutputIsolation, unittest.TestCase)
         request = object()
         delivery = {"manual_confirmation_required": False, "auto_delivered": True}
 
+        state["workers"]["run-123"] = {"status": "running"}
         with (
             mock.patch.object(supervisor, "load_event_queue", return_value=[queue_payload]),
             mock.patch.object(supervisor, "load_status", return_value={"tasks": [current_task]}),

@@ -2506,6 +2506,10 @@ def start_worker_for_request(
     return True, worker_run_id, result.as_dict()
 
 
+def _queue_worker_status(worker: dict[str, Any]) -> str:
+    return "manual_pending" if worker["status"] in {"manual_pending", "waiting_approval", "suspended_approval"} else "started"
+
+
 def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any]) -> bool:
     changed = False
     task_map = task_index_from_status(config, load_status(config))
@@ -2530,7 +2534,7 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             None,
         )
         if active_worker:
-            desired_status = "manual_pending" if active_worker.get("status") in {"manual_pending", "waiting_approval", "suspended_approval"} else "started"
+            desired_status = _queue_worker_status(active_worker)
             if record.get("status") != desired_status or record.get("run_id") != active_worker.get("run_id"):
                 record["status"] = desired_status
                 record["run_id"] = active_worker.get("run_id") or event_id
@@ -2585,7 +2589,7 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             continue
         request = build_request(config, event)
         next_attempt = int(record.get("attempt_count", 0)) + 1
-        ok, outcome, delivery = start_worker_for_request(
+        ok, outcome, _ = start_worker_for_request(
             config,
             state,
             provider_report,
@@ -2616,12 +2620,9 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             if receipt.get("generation") != generation:
                 receipt = receipts[event["task_id"]] = {"generation": generation, "keys": []}
             receipt["keys"].append(event["event_key"])
-        worker_run_id = outcome or event_id
-        record["attempt_count"] = next_attempt
-        record["last_attempt_at"] = utc_now()
-        record["status"] = "manual_pending" if delivery and delivery.get("manual_confirmation_required") and not delivery.get("auto_delivered") else "started"
-        record["run_id"] = worker_run_id
-        record["processed_at"] = utc_now()
+        now = utc_now()
+        record.update(attempt_count=next_attempt, last_attempt_at=now, processed_at=now,
+                      run_id=outcome, status=_queue_worker_status(state["workers"][outcome]))
         record.pop("error", None)
         record.pop("blocked_reason", None)
         record.pop("next_retry_at", None)
@@ -3322,6 +3323,12 @@ def is_agent_dispatch_paused(
     provider_info = provider_info_for_agent(config, report, normalized)
     if provider_info.get("auth_ready") is False:
         return True
+    rotation = _antigravity_rotation_for_worker(config, {"agent_id": normalized})
+    if rotation["enabled"]:
+        key = provider_report_key_for_agent(config, normalized)
+        _, _, cooling = select_rotation_model(config, key, rotation)
+        if cooling:
+            return True
     for entry in provider_pause_registry(state).values():
         if not isinstance(entry, dict) or not pause_covers_lane(config, report, entry, normalized):
             continue

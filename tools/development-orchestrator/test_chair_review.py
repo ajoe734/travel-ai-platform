@@ -1533,6 +1533,7 @@ class ChairmanFlowTests(unittest.TestCase):
             self.assertTrue(queued)
             event_id = state["chair_review"]["active_review"]["queue_event_id"]
 
+            state["workers"]["run-1"] = {"status": "running"}
             with mock.patch.object(
                 supervisor, "start_worker_for_request", return_value=(True, "run-1", {})
             ) as start_worker:
@@ -2072,6 +2073,7 @@ class ChairmanFlowTests(unittest.TestCase):
             self.assertTrue(queued)
             event_id = state["chair_review"]["active_review"]["queue_event_id"]
 
+            state["workers"]["run-1"] = {"status": "running"}
             with mock.patch.object(
                 supervisor, "start_worker_for_request", return_value=(True, "run-1", {})
             ) as start_worker:
