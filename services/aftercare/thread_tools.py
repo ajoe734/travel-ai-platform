@@ -2,7 +2,7 @@
 from copy import deepcopy
 from dataclasses import dataclass
 
-from db.repository import conversation_repository as threads
+from db.repository import conversation_repository as threads, full_v1
 from services.authorization.canonical_json import payload_hash
 from services.authorization.identity_link_reader import PostgresIdentityLinkReader
 from services.conversations import ownership
@@ -44,10 +44,16 @@ def check_selection(selected, *, current, plan, lease, identity, execution_owner
 class ThreadAftercare(Aftercare):
     """每次提交使用獨立實例。reload 在同一交易內讀取當前版本、執行權與渠道能力。"""
 
-    def __init__(self, authority, provider, *, selected, reload):
+    def __init__(self, authority, provider, *, selected, reload, store_actor):
         super().__init__(authority, provider)
         self.selected = deepcopy(selected)
         self.reload = reload
+        self.store_actor = store_actor
+
+    def _transaction(self, conn, tenant_id):
+        if tenant_id != self.selected.binding["tenant_id"]:
+            raise PermissionError("store")
+        return full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=self.store_actor)
 
     def _claim(self, conn, actor, preview):
         selected = self.selected
@@ -62,14 +68,20 @@ class ThreadAftercare(Aftercare):
         row = conn.execute("""SELECT p.preview_payload, a.business_key FROM remedy_action a
               JOIN remedy_preview p ON (p.tenant_id,p.id)=(a.tenant_id,a.preview_id)
               JOIN work w ON (w.tenant_id,w.id,w.case_id)=(p.tenant_id,p.work_id,p.case_id)
-              WHERE a.tenant_id=%s AND a.id=%s AND p.id=%s AND w.revision=%s
+              JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
+              WHERE c.revision=%s AND c.demand_revision=%s AND c.owner_revision=%s
+                AND a.tenant_id=%s AND a.id=%s AND p.id=%s AND w.revision=%s
                 AND (SELECT max(sequence) FROM conversation_event
-                     WHERE tenant_id=a.tenant_id AND thread_id=%s)=%s FOR SHARE OF w""",
-              (b["tenant_id"], command["id"], preview, b["work_revision"],
+                     WHERE tenant_id=a.tenant_id AND thread_id=%s)=%s FOR SHARE OF w,c""",
+              (b["case_revision"], b["demand_revision"], b["owner_revision"],
+               b["tenant_id"], command["id"], preview, b["work_revision"],
                b["thread"]["id"], b["thread_revision"])).fetchone()
         if not row or row[1] != operation_key(row[0]["order"], row[0]["operation"], row[0]["source"]):
             raise PermissionError("aftercare operation")
         current, owner, permitted = self.reload(conn, deepcopy(b))
+        if not isinstance(result, dict):
+            # 主線鎖等待可能跨越同意或例外批准期限。重驗同一份不可變證據。
+            self._proofs(conn, actor, preview, row[0], selected.digest)
         identity = PostgresIdentityLinkReader(conn, b).read()
         check_selection(selected, current=current, plan=row[0], lease=lease, identity=identity,
                         execution_owner=owner, channel_permitted=permitted, now=ownership.database_now(conn))

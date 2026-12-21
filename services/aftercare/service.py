@@ -115,6 +115,9 @@ class Aftercare:
         self.authority = authority
         self.provider = provider
 
+    def _transaction(self, conn, tenant_id):
+        return db.tenant_transaction(conn, tenant_id)
+
     def _plan(self, conn, actor, order_id, work_id, operation, option, complaint_id, payment_id,
               *, allow_replay=False):
         check(self.authority.permits(conn, actor, operation, order_id) is True, "無訂單操作權")
@@ -276,7 +279,7 @@ class Aftercare:
 
     def execute(self, conn, *, tenant_id, actor, preview):
         check(conn.info.transaction_status == TransactionStatus.IDLE, "外部操作需要獨立交易")
-        with db.tenant_transaction(conn, tenant_id):
+        with self._transaction(conn, tenant_id):
             result = self._claim(conn, actor, preview)
         if isinstance(result, dict):
             return result
@@ -337,7 +340,7 @@ class Aftercare:
 
     def reconcile(self, conn, *, tenant_id, action):
         check(conn.info.transaction_status == TransactionStatus.IDLE, "查核需要獨立交易")
-        with db.tenant_transaction(conn, tenant_id):
+        with self._transaction(conn, tenant_id):
             row = conn.execute("""SELECT a.state,t.request_snapshot,t.status FROM remedy_action a
                 JOIN execution_task t ON t.tenant_id=a.tenant_id AND t.id=a.root_task_id
                 WHERE a.tenant_id=%s AND a.id=%s AND t.operation LIKE 'aftercare.%%' FOR UPDATE OF a""",
@@ -354,7 +357,7 @@ class Aftercare:
             receipt = (self.provider.lookup if lookup else self.provider.submit)(command)
         except OSError:
             receipt = None
-        with db.tenant_transaction(conn, command["plan"]["order"]["tenant_id"]):
+        with self._transaction(conn, command["plan"]["order"]["tenant_id"]):
             return finish(conn, command, attempt, receipt)
 
 
