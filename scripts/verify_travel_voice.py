@@ -14,6 +14,13 @@ line_query.quote_event_id 指向該電話 event_id，events 陣列可亂序。�
 QUOTE_FIELDS，沿用所在事件的租戶及案件。proposal_id、source_id、citation
 只存去識別代碼。proposal_revision 為正整數，expires_at 為含時區的 RFC3339，
 金額為最小單位十進位整數字串，幣別為三碼大寫，精度與來源版本均須保留。
+UCV-AT-003 依 RESCHEDULE_FIELDS 順序及 Thread sequence 摘錄改期後一次成功訂位。
+Proposal、Binding 與 ToolResult 1.1 採攤平摘要，租戶與環境沿用收據，resource 選 Case。
+新增識別碼及 refs 用 UUIDv4 代碼，service_date_ref 為同一旅程內日期的穩定代碼。
+date_change.invalidated 記錄被取代的電話回合及舊 booking_confirmation 重驗回傳 null。
+read_offer 以 event_id 連到新報價的 price_read_ref，價格可相同。accepted 與 result
+為同一操作的受理及派送結果，booking_calls 與 orders_created 為 worker_log 所涵蓋
+本旅程所有 business_key 的派送及建單總數。分類名稱只用於收證，不收逐字稿。
 UCV-AT-004 對 PHONE、EMAIL 各列一組 contact_match 與 identity_resolution。
 兩者共用 Subject、conversation、channel_identity、challenge、工作階段與來源。
 兩組獨立取樣，refs 各鍵、工作階段與新增識別碼均用不同的隨機 UUIDv4 代碼，
@@ -223,6 +230,120 @@ RECONCILIATION_FIELDS = {
                        "result_receipt_ref", "evidence_ref", "status", "attempt_kind",
                        "worker_log_ref", "booking_calls", "refund_calls"},
 }
+
+
+PRICE_FIELDS = {"source_id", "source_revision", "total_currency", "total_currency_scale_ref",
+                "total_amount_minor_units"}
+BOOKING_FIELDS = {*OPERATION_FIELDS, "work_revision", "quote_id", "quote_revision", "order_id",
+                  "confirmation_ref", "decision_id", "target_hash", "proposal_event_id", "status", "evidence_ref"}
+RESCHEDULE_SCOPE = {"schema_version", "sequence", "event_type", "subject_id", "resource_id", "purpose",
+                    "owner_revision", "demand_revision", "service_date_ref"}
+RESCHEDULE_FIELDS = {
+    "phone_quote": {"proposal", "confirmation"},
+    "date_change": {"quote_event_id", "prior_demand_revision", "prior_service_date_ref", "invalidated"},
+    "read_offer": {*PRICE_FIELDS, "change_event_id", "api_log_ref", "purpose_of_read",
+                   "account_id", "observed_at", "usage"},
+    "line_quote": {"proposal", "confirmation"},
+    "accepted": BOOKING_FIELDS,
+    "result": {*BOOKING_FIELDS, "worker_log_ref", "booking_calls", "orders_created"},
+}
+
+
+def valid_reschedule_quote(event, spoken):
+    quote, proof = event["proposal"], event["confirmation"]
+    fields = {*PRICE_FIELDS, "proposal_id", "proposal_revision", "work_id", "work_revision",
+              "quote_id", "expires_at", "request_hash", "price_read_ref"}
+    if (not knowledge_projection(quote, fields, quote_revision=1)
+            or not knowledge_tokens(quote, "proposal_id", "work_id", "quote_id", "price_read_ref", "source_id")
+            or not knowledge_revision(quote["source_revision"])
+            or not knowledge_revision(quote["total_currency_scale_ref"])
+            or len(quote["total_currency_scale_ref"]) > 100
+            or any(quote_value(k, quote[k]) is None for k in
+                   ("proposal_revision", "expires_at", "total_currency", "total_amount_minor_units"))
+            or type(quote["work_revision"]) is not int or quote["work_revision"] < 1
+            or not isinstance(quote["request_hash"], str) or not re.fullmatch("[0-9a-f]{64}", quote["request_hash"])):
+        return False
+    if not isinstance(proof, dict):
+        return False
+    digest = proof.get("target_hash")
+    return (isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
+            and knowledge_projection(
+                proof, ("decision_id", "evidence_ref", "target_hash"), purpose="BOOKING_QUOTE_CONSENT",
+                method="VOICE_CONFIRMATION" if spoken else "TEXT_CONFIRMATION", response="EXPLICIT_ACCEPT",
+                target_type="QUOTE", target_id=quote["quote_id"], target_revision=quote["quote_revision"],
+                confirmation_nonce_id=proof.get("evidence_ref"), **({"readback_hash": digest} if spoken else {}))
+            and knowledge_tokens(proof, "decision_id", "evidence_ref"))
+
+
+def check_reschedule(events, refs):
+    missing = ["missing_" + role for role in RESCHEDULE_FIELDS if role not in events]
+    if missing:
+        return missing
+    phone, change, read, line, accepted, result = rows = [events[k] for k in RESCHEDULE_FIELDS]
+    sequence = [row["sequence"] for row in rows]
+    if (any(type(n) is not int or n < 1 for n in sequence)
+            or sequence != sorted(set(sequence)) or phone["channel"] != "phone"
+            or change["channel"] != "line" or change["quote_event_id"] != phone["event_id"]
+            or read["change_event_id"] != change["event_id"]):
+        return ["invalid_reschedule_chain"]
+    for row in rows:
+        if (row["schema_version"] != "1.1" or row["purpose"] != "BOOK"
+                or row["resource_id"] != row["case_id"] or row["subject_id"] != phone["subject_id"]
+                or not knowledge_tokens(row, "subject_id", "channel_session_id", "event_id", "service_date_ref")
+                or type(row["owner_revision"]) is not int or row["owner_revision"] < 0
+                or type(row["owner_epoch"]) is not int or row["owner_epoch"] < 1
+                or type(row["demand_revision"]) is not int or row["demand_revision"] < 1):
+            return ["invalid_reschedule_binding"]
+    if (type(change["prior_demand_revision"]) is not int
+            or change["prior_demand_revision"] != phone["demand_revision"]
+            or change["demand_revision"] != phone["demand_revision"] + 1
+            or change["prior_service_date_ref"] != phone["service_date_ref"]
+            or change["service_date_ref"] == phone["service_date_ref"]
+            or change["owner_epoch"] < phone["owner_epoch"]
+            or change["owner_revision"] != phone["owner_revision"]
+            or any(row[k] != change[k] for row in rows[2:] for k in
+                   ("channel", "channel_session_id", "owner_epoch", "owner_revision",
+                    "demand_revision", "service_date_ref"))):
+        return ["invalid_date_change"]
+    if not valid_reschedule_quote(phone, True) or not valid_reschedule_quote(line, False):
+        return ["invalid_reschedule_quote"]
+    old, new = phone["proposal"], line["proposal"]
+    spoken, text = phone["confirmation"], line["confirmation"]
+    if (not exact_snapshot(change["invalidated"], proposal_id=old["proposal_id"],
+                           proposal_revision=old["proposal_revision"], request_hash=old["request_hash"],
+                           quote_id=old["quote_id"], work_id=old["work_id"], decision_id=spoken["decision_id"],
+                           session_id=phone["channel_session_id"], owner_revision=phone["owner_revision"],
+                           work_revision=old["work_revision"], turn_id=spoken["evidence_ref"],
+                           target_hash=spoken["target_hash"],
+                           turn_status="SUPERSEDED", booking_confirmation=None,
+                           negative_result_ref=refs.get("negative_result"))
+            or old["request_hash"] == new["request_hash"] or old["quote_id"] == new["quote_id"]
+            or (old["proposal_id"] == new["proposal_id"] and new["proposal_revision"] <= old["proposal_revision"])
+            or any(spoken[k] == text[k] for k in ("decision_id", "evidence_ref", "target_hash"))):
+        return ["invalid_supersession"]
+    observed = expiry(read["observed_at"]) if shared.present(read["observed_at"]) else None
+    if (read["purpose_of_read"] != "PRICE" or read["api_log_ref"] != refs.get("api_log")
+            or not knowledge_tokens(read, "account_id") or read["usage"] != "ACTIVE"
+            or not observed or observed >= expiry(new["expires_at"])
+            or read["event_id"] != new["price_read_ref"] or read["event_id"] == old["price_read_ref"]
+            or any(read[k] != new[k] for k in PRICE_FIELDS)):
+        return ["invalid_price_read"]
+    # agent._match、thread_receipts._project：首次受理用 task id，結果用 attempt id。
+    if (not knowledge_tokens(accepted, "order_id") or not knowledge_tokens(refs, *refs)
+            or len(set(refs.values())) != len(refs) or accepted["event_id"] != refs.get("operation_receipt")
+            or accepted["evidence_ref"] != result["event_id"] or result["evidence_ref"] != refs.get("provider_receipt")
+            or accepted["status"] != "ACCEPTED" or result["status"] != "SUCCEEDED"
+            or result["worker_log_ref"] != refs.get("worker_log")
+            or any(type(result[k]) is not int or result[k] != 1 for k in ("orders_created", "booking_calls"))):
+        return ["invalid_booking_result"]
+    expected = dict(operation="book", business_key="booking.create:" + new["quote_id"],
+                    order_id=accepted["order_id"], task_id=accepted["event_id"], proposal_event_id=line["event_id"],
+                    confirmation_ref=text["evidence_ref"], decision_id=text["decision_id"], target_hash=text["target_hash"],
+                    **{k: new[k] for k in ("proposal_id", "proposal_revision", "request_hash",
+                                           "work_id", "work_revision", "quote_id", "quote_revision")})
+    if any(not exact_snapshot({k: row[k] for k in expected}, **expected) for row in (accepted, result)):
+        return ["invalid_booking_operation"]
+    return []
 
 
 def check_reconciliation(events, refs):
@@ -770,6 +891,8 @@ def check_events(key, receipt, simulated):
             issues.extend(check_media_access({}, receipt))
         if key == "UCV-AT-002":
             issues.extend(check_quotes({}))
+        if key == "UCV-AT-003":
+            issues.extend(check_reschedule({}, {}))
         if key == "UCV-AT-010":
             issues.extend(check_knowledge({}, receipt))
         if key == "UCV-AT-011":
@@ -783,6 +906,7 @@ def check_events(key, receipt, simulated):
     reconciliation_events = {}
     transfer_events = {}
     quote_events = {}
+    reschedule_events = {}
     channels = set()
     sessions = {}
     event_ids = set()
@@ -811,6 +935,18 @@ def check_events(key, receipt, simulated):
                 if role in quote_events:
                     issues.append("duplicate_" + role)
                 quote_events[role] = event
+        if key == "UCV-AT-003":
+            role = event.get("event_type")
+            if not isinstance(role, str) or role not in RESCHEDULE_FIELDS:
+                issues.append(prefix + "invalid_reschedule_event")
+            else:
+                allowed_fields.update(RESCHEDULE_SCOPE | RESCHEDULE_FIELDS[role])
+                if allowed_fields - event.keys():
+                    issues.append(prefix + "missing_reschedule_field")
+                elif role in reschedule_events:
+                    issues.append("duplicate_" + role)
+                else:
+                    reschedule_events[role] = event
         if key == "UCV-AT-004":
             kind, role = event.get("contact_kind"), event.get("event_type")
             if (not isinstance(kind, str) or kind not in IDENTITY_REFS
@@ -893,7 +1029,10 @@ def check_events(key, receipt, simulated):
 
     if key == "UCV-AT-002":
         issues.extend(check_quotes(quote_events))
-    elif key in ("UCV-AT-001", "UCV-AT-003"):
+    elif key == "UCV-AT-003":
+        refs = receipt.get("refs")
+        issues.extend(check_reschedule(reschedule_events, refs if isinstance(refs, dict) else {}))
+    elif key == "UCV-AT-001":
         if not {"line", "phone"} <= channels:
             issues.append("missing_line_phone")
     elif key == "UCV-AT-004":
