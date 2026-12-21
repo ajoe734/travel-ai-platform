@@ -322,3 +322,27 @@ def test_aftercare_never_consumes_booking_authority(run, action):
     execution.claim_new_task_for_dispatch.assert_not_called()
     state["read_tool"].assert_not_called()
     assert not writes
+
+
+def test_booking_crash_before_result_keeps_accepted_for_voice_lookup(run):
+    turn, switch, state, writes, connector, execution, task = run
+    connector.create_booking.side_effect = RuntimeError("worker interrupted")
+    with pytest.raises(RuntimeError, match="worker interrupted"):
+        turn({"tool": "booking.propose"})
+    assert [w["result"]["status"] for w in writes] == ["ACCEPTED"]
+    accepted = writes[0]["result"]
+    assert accepted["receipt"] == accepted["task"]
+    assert accepted["evidence_ref"]["id"] == execution.record_attempt.call_args.kwargs["attempt_id"]
+    switch(True)
+    state["now"] = LATER
+    assert turn({"tool": "booking.propose"}) == accepted
+    running = dict(task, status="EXECUTING", lease_fence_token=1)
+    leased = dict(running, lease_fence_token=2)
+    execution.acquire_lease.return_value = leased
+    execution.get_execution_task.side_effect = [running, leased]
+    execution.list_attempts_for_task.return_value.append(
+        dict(fence_token=2, id=ref(81)["id"], request_hash=task["request_hash"]))
+    connector.lookup_booking.side_effect = TimeoutError
+    assert turn({"tool": "receipt.lookup"})["status"] == "UNKNOWN"
+    assert connector.create_booking.call_count == 1
+    assert connector.lookup_booking.call_args_list == [call(booking.TENANT, task["business_key"])]
