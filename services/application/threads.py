@@ -1,8 +1,12 @@
 """共用對話入口。路由、授權與內容保存由部署端的可信目錄逐次解析。"""
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from collections.abc import Callable
 from uuid import UUID, uuid4
 
+from connectors.errors import CapabilityUnavailableError
+from services.fulfillment.quote_availability import Unavailable
+from .thread_channels import SignedTextRoute
 from db.repository import conversation_repository as repository, full_v1
 from services.conversations import agent, ownership, text
 from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
@@ -32,7 +36,10 @@ def dispatch(runtime, context, method, thread, action, body, key):
     if runtime is None:
         unavailable()
     if method == "POST":
-        if set(body) != _COMMANDS[action] or any(
+        fields = _COMMANDS[action]
+        if action == "inbound" and "timestamp" in body:
+            fields = fields | {"timestamp"}
+        if set(body) != fields or any(
                 type(v) is not str or not v.strip() for k, v in body.items() if k != "expected_epoch"):
             raise InvalidApplicationRequest("對話命令欄位不符")
         if "expected_epoch" in body and (type(body["expected_epoch"]) is not int or body["expected_epoch"] < 1):
@@ -54,6 +61,8 @@ def dispatch(runtime, context, method, thread, action, body, key):
         if action == "turn":
             return 200, runtime.run_turn(context, thread, **body)
         return 200, runtime.workbench(context, thread, action, body, key)
+    except (Unavailable, CapabilityUnavailableError):
+        unavailable()
     except (ValueError, VoiceError) as exc:
         raise _HttpError(409, "THREAD_CONFLICT", "對話狀態或證據不符，請重新讀取") from exc
     except OSError as exc:
@@ -62,15 +71,15 @@ def dispatch(runtime, context, method, thread, action, body, key):
 
 @dataclass(frozen=True)
 class ThreadRuntime:
-    connect: object
-    authorize: object
+    connect: Callable
+    authorize: Callable
     environment: str
-    channels: object = None
-    evidence: object = None
-    claims: object = None
-    replies: object = None
-    voice: object = None
-    turns: object = None
+    channels: Callable | None = None
+    evidence: Callable | None = None
+    claims: Callable | None = None
+    replies: Callable | None = None
+    voice: Callable | None = None
+    turns: Callable | None = None
 
     @contextmanager
     def transaction(self, context, thread, action):
@@ -100,7 +109,6 @@ class ThreadRuntime:
                 if action == "claim":
                     if self.claims is None:
                         unavailable()
-                    from dataclasses import replace
                     source, accepted, connected, reader = self.claims(conn, context, event)
                     event = replace(event, source=source, accepted_evidence=accepted, connected_evidence=connected)
                 result = ownership.apply_thread_event(conn, event, read_evidence=reader)
@@ -114,7 +122,10 @@ class ThreadRuntime:
                     c["conversation"] == session["conversation"] and c["channel_type"] == "VOICE"
                     for c in history["conversations"]):
                 raise PermissionError
-            gateway, destination = self.voice(conn, context, session)
+            route = self.voice(conn, context, session)
+            if not route:
+                unavailable()
+            gateway, destination = route
         transfer = gateway.request_transfer(context.tenant_id, session["provider_session_ref"], destination)
         return dict(state="REQUESTED", transfer_id=transfer.transfer_id) if transfer else dict(state="FAILED")
 
@@ -164,7 +175,7 @@ class ThreadRuntime:
             actor_id=context.actor["actor_id"], owner_epoch=body["expected_epoch"],
             owner_lease=lease, owner_revision=route.owner_revision, text=body["text"],
             occurred_at=now, received_at=now, now=now, case_id=cause["case"]["id"],
-            content_ref_id=key, recipient_resolver=route.recipient_resolver, channel_opt_in=route.opt_in)
+            content_ref_id=key, recipient_resolver=text.PostgresSessionRecipientResolver(conn), channel_opt_in=route.opt_in)
         outcome = repository.append_event(conn, thread_id=history["thread"]["id"],
             account_id=route.adapter.account_id, expected_revision=history["revision"], event=result.event)
         if outcome != "CREATED":
@@ -173,7 +184,7 @@ class ThreadRuntime:
         route.enqueue(conn, result)
         return dict(event_id=key, status="QUEUED")
 
-    def receive(self, context, thread, provider, payload, signature):
+    def receive(self, context, thread, provider, payload, signature, timestamp=None):
         from services.conversations.durable import PersistentIdentityResolver
         from services.conversations.ingress import receive_verified_inbound
 
@@ -181,14 +192,21 @@ class ThreadRuntime:
             unavailable()
         with self.transaction(context, thread, "inbound") as conn:
             route = self.channels(conn, context, thread, provider)
+            now = ownership.database_now(conn)
         if not route or route.account.connector_account_id is None:
             unavailable()
         if route.account.tenant_id != context.tenant_id or route.account.environment != self.environment:
             raise PermissionError
         with self.connect() as conn:
-            receipt = receive_verified_inbound(conn, adapter=_Ingress(self, context, thread, route),
-                raw_event=(payload.encode("utf-8"), signature),
-                resolver=PersistentIdentityResolver(conn, route.identity_ids), inbox_event_id=str(uuid4()))
+            resolver = PersistentIdentityResolver(conn, route.identity_ids)
+            if isinstance(route, SignedTextRoute):
+                receipt = route.receive(conn, thread=thread, provider=provider, payload=payload,
+                    signature=signature, timestamp=timestamp, now=now, resolver=resolver, inbox_id=str(uuid4()))
+            else:
+                if timestamp is not None:
+                    raise InvalidApplicationRequest("此渠道不接受額外時間戳記")
+                receipt = receive_verified_inbound(conn, adapter=_Ingress(self, context, thread, route),
+                    raw_event=(payload.encode("utf-8"), signature), resolver=resolver, inbox_event_id=str(uuid4()))
         return dict(outcome=receipt.outcome, inbox_event_id=receipt.inbox_event_id)
 
     def run_turn(self, context, thread, session_id):
@@ -215,10 +233,36 @@ class ThreadRuntime:
                 raise PermissionError
             return view
 
+        quote = options.pop("quote_request", None)
+        retrieval = options.pop("knowledge", None)
+        if quote or retrieval:
+            from services.conversations import knowledge
+            from services.execution.travel_tools import ReadTools
+
+            def current():
+                with transaction() as conn:
+                    _, snapshot, identity = agent._snapshot(conn, read)
+                    return snapshot, identity.now
+
+            def quote_request(binding):
+                if not quote:
+                    unavailable()
+                return quote(binding)
+
+            if retrieval:
+                options["read_tool"] = knowledge.read_tools(current=current, quote_request=quote_request, **retrieval)
+            else:
+                options["read_tool"] = ReadTools(current, quote_request, unavailable, {})
+
         result = agent.run_turn(transaction=transaction, read=read, **options)
         if "receipt" in result:
             return dict(receipt=result["receipt"], status=result["status"])
         if delivery is None:
+            if result.get("tool") == "quote.lookup":
+                return dict(status="QUOTED", quote={k: result["result"][k] for k in (
+                    "product_id", "party_size", "total_amount_minor_units", "currency", "expires_at")})
+            if result.get("tool") == "knowledge.search":
+                return dict(status=result["result"]["status"], tool="knowledge.search")
             return {"status": "DRAFT", "tool": result.get("tool")}
         from services.conversations.delivery import submit_customer_reply
         with transaction() as conn:
