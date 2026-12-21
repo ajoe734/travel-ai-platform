@@ -66,7 +66,7 @@ python3 scripts/ragflow_holdout.py evaluate \
 ### 2.3 `observations.json`
 
 - 頂層：`schema_version: "1.0"`、`run_id`、`source_kind`（`synthetic` 或 `recorded_ragflow`）、可選 `engine`、非空 `observations`、可選 `telemetry`。
-- 當 `source_kind == "recorded_ragflow"` 時，`engine.release` 為必填且禁用 `latest`（不分大小寫）；`engine.image_digest` 必須符合 `^sha256:[0-9a-f]{64}$`。
+- 當 `source_kind == "recorded_ragflow"` 時，`engine.release` 為必填且禁用 `latest`（不分大小寫）；`engine.image_digest` 必須符合 `^sha256:[0-9a-f]{64}$`。`evaluate_holdout` 會對照 `connectors/ragflow/pin.py::RAGFLOW_V1_1_0_PIN` 輸出 `gate.engine_pin_matched`；唯有 `human_labeled` + `recorded_ragflow` + `engine_pin_matched == true` 才會標記 `gate.live_acceptance_eligible: true`。`build_observations_from_retrieval_outcomes` 預設強制 `require_pinned_engine=True` 拒絕異版或異摘要。
 - 禁止重複 `query_id`；對照同一 `query_id` 時若 `observation.tenant_id != annotation.tenant_id` 立即拒絕（驗證錯誤退出碼 2）。
 - 檢索命中（`retrieval.hits[]`）與回答引用（`answer.citations[]`、`answer.conflict_citations[]`）刻意**允許**跨租戶 `ref.tenant_id`，以便將跨租戶內容計為洩漏而非崩潰略過。
 - `retrieval` 或 `answer` 為 `null` 時標記為 `incomplete_observation_query_ids`，閘門不得通過。非 `null` 的 `retrieval` 必須明示 `hits`；省略 `hits` 是無法完成的觀測，只有明示 `hits: []` 才是合法零命中。`answer` 至少必須明示 `citations` 或 `conflict_citations` 其中一欄；單欄省略仍依既有可選欄位語義補為空清單，但**兩欄同時省略**無法證明拒答無引用，屬輸入無效（退出碼 2）。

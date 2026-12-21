@@ -19,7 +19,14 @@ import sys
 from typing import Any, Mapping, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN  # noqa: E402
+
 SCHEMA_VERSION = "1.0"
+PINNED_ENGINE_RELEASE = RAGFLOW_V1_1_0_PIN.release
+PINNED_ENGINE_IMAGE_DIGEST = RAGFLOW_V1_1_0_PIN.image_digest
 LANGUAGES = frozenset({"zh-TW", "en", "mixed"})
 DOCUMENT_TYPES = frozenset(
     {"pdf", "docx", "html", "table", "scanned", "image", "ota", "cross_channel"}
@@ -718,7 +725,21 @@ def _parse_telemetry(raw_telemetry: Any) -> TelemetryInput:
     )
 
 
-def parse_observations(data: Any) -> ObservationDataset:
+def engine_matches_pinned_release(
+    engine: Mapping[str, Any] | None,
+    *,
+    expected_release: str = PINNED_ENGINE_RELEASE,
+    expected_digest: str = PINNED_ENGINE_IMAGE_DIGEST,
+) -> bool:
+    """檢查觀測資料之引擎版本與 OCI 摘要是否完全符合權威固定 pin。"""
+    return (
+        isinstance(engine, Mapping)
+        and engine.get("release") == expected_release
+        and engine.get("image_digest") == expected_digest
+    )
+
+
+def parse_observations(data: Any, *, require_pinned_engine: bool = False) -> ObservationDataset:
     root = _require_mapping(data, "observations")
     schema_version = _require_non_empty_str(
         root.get("schema_version"), "observations.schema_version"
@@ -750,6 +771,12 @@ def parse_observations(data: Any) -> ObservationDataset:
         engine = dict(raw_engine)
         engine["release"] = release
         engine["image_digest"] = digest
+        if require_pinned_engine and not engine_matches_pinned_release(engine):
+            raise HoldoutValidationError(
+                "observations.engine must match pinned RAGFlow release "
+                f"{PINNED_ENGINE_RELEASE}@{PINNED_ENGINE_IMAGE_DIGEST}, "
+                f"got {release}@{digest}"
+            )
     elif root.get("engine") is not None:
         engine = dict(_require_mapping(root.get("engine"), "observations.engine"))
 
@@ -954,10 +981,13 @@ def evaluate_holdout(
     *,
     ks: Sequence[int] = (1, 3, 5),
     thresholds: Mapping[str, Any] | None = None,
+    require_pinned_engine: bool = False,
 ) -> dict[str, Any]:
     """Score observations against independent annotations without calling external services."""
     annotations = parse_annotations(annotations_data)
-    observations = parse_observations(observations_data)
+    observations = parse_observations(
+        observations_data, require_pinned_engine=require_pinned_engine
+    )
     norm_ks = _normalize_ks(ks)
     parsed_thresholds = _validate_thresholds(thresholds)
 
@@ -985,11 +1015,20 @@ def evaluate_holdout(
         else:
             complete_ids.append(qid)
 
+    observed_engine = observations.engine or {}
+    engine_pin_matched = (
+        observations.source_kind == "recorded_ragflow"
+        and engine_matches_pinned_release(observations.engine)
+    )
     data_source = {
         "annotations_dataset_id": annotations.dataset_id,
         "annotations_source_kind": annotations.source_kind,
         "observations_run_id": observations.run_id,
         "observations_source_kind": observations.source_kind,
+        "expected_engine_release": PINNED_ENGINE_RELEASE,
+        "expected_engine_image_digest": PINNED_ENGINE_IMAGE_DIGEST,
+        "observed_engine_release": observed_engine.get("release"),
+        "observed_engine_image_digest": observed_engine.get("image_digest"),
     }
     is_synthetic = (
         annotations.source_kind == "synthetic"
@@ -999,6 +1038,7 @@ def evaluate_holdout(
         (not is_synthetic)
         and annotations.source_kind == "human_labeled"
         and observations.source_kind == "recorded_ragflow"
+        and engine_pin_matched
     )
 
     # --- Retrieval & isolation accumulators ---
@@ -1603,6 +1643,7 @@ def evaluate_holdout(
             "passed": gate_passed,
             "status": gate_status,
             "synthetic_only": is_synthetic,
+            "engine_pin_matched": engine_pin_matched,
             "live_acceptance_eligible": live_acceptance_eligible,
             "failure_reasons": failure_reasons,
         },
@@ -1960,6 +2001,65 @@ def build_synthetic_holdout() -> tuple[dict[str, Any], dict[str, Any]]:
     return annotations, observations
 
 
+def build_observation_entry_from_retrieval(
+    query_id: str,
+    tenant_id: str,
+    retrieval_payload: Mapping[str, Any] | None,
+    *,
+    answer: Mapping[str, Any] | None = None,
+    latency_ms: float | int | None = None,
+) -> dict[str, Any]:
+    """將檢索結果 payload（例如 ``RetrievalOutcome.to_holdout_retrieval_payload()``）轉為觀測條目。"""
+    qid = _require_non_empty_str(query_id, "query_id")
+    tid = _require_uuid(tenant_id, "tenant_id")
+    retrieval_obj: dict[str, Any] | None = None
+    if retrieval_payload is not None:
+        raw = _require_mapping(retrieval_payload, "retrieval_payload")
+        if "hits" not in raw:
+            raise HoldoutValidationError("retrieval_payload.hits is required")
+        hits = _require_list(raw["hits"], "retrieval_payload.hits")
+        effective_latency = latency_ms if latency_ms is not None else raw.get("latency_ms")
+        retrieval_obj = {"hits": list(hits)}
+        if effective_latency is not None:
+            retrieval_obj["latency_ms"] = _require_finite_number(
+                effective_latency, "retrieval_payload.latency_ms", minimum=0.0
+            )
+    answer_obj: dict[str, Any] | None = (
+        dict(_require_mapping(answer, "answer")) if answer is not None else None
+    )
+    return {
+        "query_id": qid,
+        "tenant_id": tid,
+        "retrieval": retrieval_obj,
+        "answer": answer_obj,
+    }
+
+
+def build_observations_from_retrieval_outcomes(
+    run_id: str,
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    source_kind: str = "synthetic",
+    engine: Mapping[str, Any] | None = None,
+    telemetry: Mapping[str, Any] | None = None,
+    require_pinned_engine: bool = True,
+) -> dict[str, Any]:
+    """組裝並驗證可匯入之 observations JSON；預設為 ``synthetic``，不得冒充實測。"""
+    doc: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "run_id": run_id,
+        "source_kind": source_kind,
+        "observations": [dict(item) for item in entries],
+    }
+    if engine is not None:
+        doc["engine"] = dict(engine)
+    if telemetry is not None:
+        doc["telemetry"] = dict(telemetry)
+    # 立即驗證格式、engine pin（禁用 latest、要求 sha256 digest 與固定同版 pin）與非有限數值。
+    parse_observations(doc, require_pinned_engine=require_pinned_engine)
+    return doc
+
+
 def _parse_ks_arg(raw: str) -> tuple[int, ...]:
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     if not parts:
@@ -1992,6 +2092,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     eval_parser.add_argument("--ks", default="1,3,5", help="Comma-separated k cutoffs")
     eval_parser.add_argument("--thresholds", type=Path, default=None)
     eval_parser.add_argument("--output", type=Path, default=None)
+    eval_parser.add_argument(
+        "--require-pinned-engine",
+        action="store_true",
+        help="Reject recorded_ragflow observations whose release/digest differs from RAGFLOW_V1_1_0_PIN",
+    )
 
     synth_parser = subparsers.add_parser(
         "export-synthetic", help="Write reproducible synthetic annotations & observations JSON"
@@ -2031,7 +2136,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         ks = _parse_ks_arg(args.ks)
         report = evaluate_holdout(
-            annotations_data, observations_data, ks=ks, thresholds=thresholds_data
+            annotations_data,
+            observations_data,
+            ks=ks,
+            thresholds=thresholds_data,
+            require_pinned_engine=args.require_pinned_engine,
         )
     except HoldoutValidationError as exc:
         err_payload = {
