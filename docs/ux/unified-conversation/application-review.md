@@ -28,7 +28,7 @@ listener。Node fixture 先 `Interaction.connect()`／`open(home)`，其 fetch �
 
 | Finding／驗收項 | 原始碼依據與正式契約 | 實際 assertion／結果 | 可重跑命令、版本與證據 | 未驗項與限制 |
 | --- | --- | --- | --- | --- |
-| 非法 proposal 零送出 | Node fixture L19–27 依序改 `capacity`、`content`、重複 `channels`、非整數 `amount_minor_units`；`Interaction.submit` 拒絕；WSGI `Application._dispatch` 的 `POST /v1/workbench/works` 只接合格欄位 | 四次 `assert.rejects` 後 `assert.equal(sent.length, 2)`；兩筆只是 `GET /v1/context`、`GET /v1/workbench/home`，所以到 `/v1/workbench/works` 的 `POST` 為零 | 本機指定 pytest 無法載入（見下）；同 source hosted run 的 `test_application_client PASSED` | 不是 browser form；沒有真實 API gateway 或 DB schema |
+| 非法 proposal 零送出 | Node fixture L19–27 依序改 `capacity`、`content`、重複 `channels`、非整數 `amount_minor_units`；`Interaction.submit` 拒絕；WSGI `Application._dispatch` 的 `POST /v1/workbench/works` 只接合格欄位 | 四次 `assert.rejects` 後 `assert.equal(sent.length, 2)`；兩筆只是 `GET /v1/context`、`GET /v1/workbench/home`，所以到 `/v1/workbench/works` 的 `POST` 為零 | 本輪 adapter→WSGI pytest 2 passed（見下）；同 source hosted run 另有 `test_application_client PASSED` | 不是 browser form；沒有真實 API gateway 或 DB schema |
 | 正常 proposal 與補件 | `application.mjs` 將 `home/propose` 對應 `POST /v1/workbench/works`；WSGI 呼叫 `propose_service_revision` | 合法送出後 `receipt.status === 'WAITING_INPUT'`；works/search/link 指向同一 `id`；不合法 asset input 被拒，合法 `asset_ref` + `rights_confirmed` 後 `missing_fields === []` | 同上 | 記憶體 repository，不是耐久 worker／外部來源 |
 | 決策選項與版本 | `request-decision` 走 `POST /v1/workbench/works/{id}/request-decision`；WSGI 取回 decision 與 `approval_nonce_id`；adapter 的 `submit` 將選項送到 `/v1/workbench/decisions/{id}/submit` | fixture 讀到服務端 `evidence_summary`、`reason`，options 恰為 `approve`,`defer`；`fake` option 被 reject | 同上；另 `tests/full_v1/application/test_http_entrypoint.py::test_decision_http_path_uses_nonce_actor_and_idempotency_boundary` 直接測 WSGI nonce 缺失拒絕與成功轉 `RUNNING` | 未證明 UI 卡片渲染、觸控或服務端以外的選項來源 |
 | revision／payload hash／nonce 與 key 綁定 | `application.mjs: command()` 忽略 caller 偽造的 `if_match_revision`，使用 approval 的 `decision.revision`／`payload_hash`；`X-Approval-Nonce` 與 `Idempotency-Key` 送入 `Application`；WSGI 再傳給 `WorkbenchService.submit_decision` | caller 故意傳 `if_match_revision: 99`；`sent.at(-1).body` 仍等於 data 的 revision/hash，且兩 header 均為真值；提交後 receipt/status 為 `RUNNING` | 同上 | 只驗 memory service；沒有跨程序重送、DB immutable record 或外部 booking receipt |
@@ -38,10 +38,10 @@ listener。Node fixture 先 `Interaction.connect()`／`open(home)`，其 fetch �
 
 | 檢查 | 命令／環境 | 結果 | 判讀 |
 | --- | --- | --- | --- |
-| adapter 至 WSGI | `python3 -m pytest tests/full_v1_interaction/test_client.py -vv`；Python `3.12.3` | `BLOCKED`，exit 1：`No module named pytest` | 命令確實啟動但未收集測試；不可把讀碼或 Node pass 當 Python pass。本 VM 不安裝替代依賴。 |
+| adapter 至 WSGI | `/tmp/fv1-recovery-canary-review-venv/bin/python -m pytest tests/full_v1_interaction/test_client.py -vv`；Python `3.12.3`、pytest `8.3.4`、psycopg `3.2.3`、Node `v24.22.3` | `PASS`，exit 0，`test_application_client`、`test_interaction_journeys` 共 2 passed；23 個既有 `jsonschema.RefResolver` deprecation warnings | 直接以 Python `call()` 將 Node adapter 所送 method/path/body/兩個 security headers 交給 WSGI；不開 listener。系統 `/usr/bin/python3` 沒有 pytest，故不可把無 venv 的同名命令說成通過。 |
 | 同 source hosted pytest | PR #311 的 GitHub Actions run `50719979396`，validate job「ENG-09 secret hygiene and unit regression」；commit `684c7fc604a9522745b74d9efb6ddc72466c464d` | `test_application_client PASSED`、`test_interaction_journeys PASSED`；整體 `3415 passed` | `git diff 684c7fc..aca5889 --` 上述五個 adapter／WSGI／fixture 檔為空，故可用作未變更測試 source 的 hosted 結果；它不是本卡新 candidate 的 CI。 |
 | injected-domain controller | `node --test tests/full_v1_interaction/interaction.test.mjs`；Node `v24.22.3` | `PASS`，exit 0，48 pass／0 fail（closeout 前重跑） | 只證明 injected domain 層；不是 WSGI 或 UI。 |
-| repository static check | `python3 scripts/validate_repository.py`；Python `3.12.3` | `PASS`，exit 0；12 originals、1084 links、5 JavaScript syntax checks | 不驗 adapter 行為、browser、DB 或 external integration。 |
+| repository static check | `python3 scripts/validate_repository.py`；Python `3.12.3` | `PASS`，exit 0；12 originals、1088 links、5 JavaScript syntax checks | 不驗 adapter 行為、browser、DB 或 external integration。 |
 
 ## 待驗與母卡接回
 

@@ -135,8 +135,8 @@ Node 與 repository checks 已在本輪退修文件寫入後重新執行；最�
 | --- | --- | --- | --- |
 | 第二輪最小重現 | `node --test --test-name-pattern='其餘群組可讀寫' tests/full_v1_interaction/interaction.test.mjs` | `PASS`，exit 0，1 pass／0 fail | 直接覆蓋第二輪退修所列八個 non-J route/action 的 read／缺欄拒絕／未授權拒絕／`edit`／`submit`／`body`／`version`；不含完整旅程或 UI runtime |
 | Node controller 旅程 | `node --test tests/full_v1_interaction/interaction.test.mjs`；Node 既有系統版本 | `PASS`，exit 0，48 pass／0 fail（第二輪修正後重跑） | 每條 J-01～16 各有正常與例外 injected-domain case，另有切店、焦點、stale token、UNKNOWN 與 route 測試；不含 UI runtime／外部 I/O |
-| Python interaction assertions | `python3 -m pytest tests/full_v1_interaction -q`；`/usr/bin/python3` | `NOT RUN`，exit 1：`No module named pytest` | `requirements-validation.txt` 刻意只有標準函式庫；`db/requirements.txt` 指定 pytest 但本 VM 無此依賴，未安裝或以替代測試冒充通過 |
-| 文件連結、原始檔與 prototype syntax | `python3 scripts/validate_repository.py` | `PASS`，exit 0；12 original files、1081 local links、5 JavaScript syntax checks（第二輪修正後重跑） | 此檢查明示不驗 browser UI、accessibility、DB、backend、external provider 或 deployment |
+| adapter→WSGI 操作契約 | `/tmp/fv1-recovery-canary-review-venv/bin/python -m pytest tests/full_v1_interaction/test_client.py -vv`；Python `3.12.3`、pytest `8.3.4`、psycopg `3.2.3`、Node `v24.22.3` | `PASS`，exit 0；`test_application_client`、`test_interaction_journeys` 共 2 passed（23 個既有 `jsonschema.RefResolver` deprecation warnings） | Node adapter 經 Python `call()` 直接進 WSGI，驗證範圍見 [application review](application-review.md)；非 listener、production repository、DB 或 UI。系統 `/usr/bin/python3` 沒有 pytest，故不把無 venv 命令列為通過 |
+| 文件連結、原始檔與 prototype syntax | `python3 scripts/validate_repository.py` | `PASS`，exit 0；12 original files、1088 local links、5 JavaScript syntax checks（本輪重跑） | 此檢查明示不驗 browser UI、accessibility、DB、backend、external provider 或 deployment |
 | UI/J 編號靜態核對 | 本文件兩張對照表及 `google-design-specification.md` §7、§8 | `PASS`（人工逐列比對） | UI-01～23 與 J-01～16 全列；這是文件完整性，不是畫面或旅程驗收 |
 
 Google 設計、真實連結／尺寸／設計版本、browser、裝置、audio、DB、API、worker、
@@ -148,9 +148,10 @@ provider 和正式驗收仍為 `NOT RUN`，需由擁有相應環境的後續工�
 正式 adapter→WSGI 交界拆開：四種非法 proposal 欄位零 `POST`、有效 proposal 的
 `WAITING_INPUT`、決策 options、revision／payload hash／nonce／idempotency key 綁定、
 提交後 `RUNNING`，以及 partner／traveler 的可讀投影與 traveler 對 merchant work
-`DENIED`。本機 Node `v24.22.3` 的 controller suite 為 48 pass；本機 Python `3.12.3`
-沒有 `pytest`，所以指定 Python 命令退出 1，未把它誤列為 pass。相同未變更 source 的
-#311 hosted validate run `50719979396`（commit `684c7fc604a9522745b74d9efb6ddc72466c464d`）
-有 `test_application_client`、`test_interaction_journeys` 各一項 `PASSED`；它是可追溯的
-CI 證據，並非本卡候選的 CI。Google 設計、完整 Timeline、實機／browser／裝置、真實
-DB／provider 與母卡驗收仍待原卡及後續同 SHA 證據。
+`DENIED`。本機 Node `v24.22.3` 的 controller suite 為 48 pass；具 pytest 的既有 venv
+以同一工作樹實跑 adapter→WSGI 測試為 2 passed。系統 `/usr/bin/python3` 沒有 `pytest`，
+所以只有列出完整 venv 路徑的命令可重跑此結果。相同未變更 source 的 #311 hosted validate
+run `50719979396`（commit `684c7fc604a9522745b74d9efb6ddc72466c464d`）亦有
+`test_application_client`、`test_interaction_journeys` 各一項 `PASSED`；它是可追溯的 CI
+證據，並非本卡候選的 CI。Google 設計、完整 Timeline、實機／browser／裝置、真實 DB／provider
+與母卡驗收仍待原卡及後續同 SHA 證據。
