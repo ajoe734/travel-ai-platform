@@ -310,3 +310,12 @@ def test_quote_deadline_stops_remaining_provider_reads(deadline, allowed):
         read(context, dict(tool="quote.lookup"))
     assert supplier.quote.call_count == min(1, allowed)
     assert stock.query_availability.call_count == max(0, allowed - 1)
+
+
+@pytest.mark.parametrize("action", ["reschedule", "cancel", "refund"])
+def test_schema_extension_cannot_enable_unrouted_proposals(monkeypatch, action):
+    output = {"tool": f"aftercare.{action}.propose"}
+    model, context, _ = model_turn(monkeypatch, output)
+    with pytest.raises((ValidationError, PermissionError)):
+        model(context)
+    assert not Draft202012Validator(tools.catalog()).is_valid({"output": output})
