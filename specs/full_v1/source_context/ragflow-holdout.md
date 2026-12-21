@@ -143,7 +143,7 @@ python3 scripts/ragflow_holdout.py evaluate \
 
 | 命令 | 退出碼 | 結果摘要 |
 | --- | --- | --- |
-| `python3 -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_holdout.py' -v` | `0` | 13 tests passed（含正式 CLI 的缺欄、實際 rank、雙 citation 欄與非有限成本回歸） |
+| `python3 -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_holdout.py' -v` | `0` | 15 tests passed（含正式 CLI 的缺欄、實際 rank、雙 citation 欄、兩欄同缺、query／ingestion 吞吐溢位與非有限成本回歸） |
 | `python3 scripts/validate_repository.py` | `0` | 12 份原檔、928 個本機連結、5 段 JS |
 | `python3 scripts/check_secret_hygiene.py` | `0` | `secret hygiene passed` |
 | `python3 scripts/eng09_preflight.py --env-file .env.example --example` | `0` | `ENG-09 preflight passed` |
