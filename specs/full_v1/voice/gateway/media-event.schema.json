@@ -89,7 +89,9 @@
         "INVALID_CONNECTION_GENERATION",
         "INVALID_OWNER_EPOCH",
         "UNSUPPORTED_EVENT_KIND",
-        "REPLAY_PAYLOAD_CONFLICT"
+        "REPLAY_PAYLOAD_CONFLICT",
+        "PAYLOAD_HASH_MISMATCH",
+        "PAYLOAD_INVALID"
       ]
     },
     "PlaybackTimingEvidence": {
@@ -261,7 +263,8 @@
         "occurred_at": { "$ref": "#/$defs/Timestamp" },
         "payload_hash": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 lowercase hex digest of canonical UTF-8 JSON of payload (sort_keys=true, separators=(',',':'), ensure_ascii=true, allow_nan=false; strictly JSON-representable acyclic object)."
         },
         "payload": { "type": "object" }
       }

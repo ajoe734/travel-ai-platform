@@ -57,6 +57,7 @@ from .types import (
     TrustedExecutionContext,
     VerificationTier,
     VoiceSessionRecord,
+    media_event_payload_hash,
 )
 
 __all__ = [
@@ -105,6 +106,7 @@ __all__ = [
     "VoiceSessionRecord",
     "default_development_capabilities",
     "load_upstream_gaps",
+    "media_event_payload_hash",
     "validate_boundary_payload",
     "validate_media_event",
     "validate_transport_start",

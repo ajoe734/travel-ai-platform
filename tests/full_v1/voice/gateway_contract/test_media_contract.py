@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
 import threading
 import unittest
 from uuid import UUID
@@ -19,6 +20,7 @@ from connectors.voice_gateway import (
     MediaContractError,
     MediaEventEnvelope,
     OperationConflictError,
+    ReplayGuard,
     SessionState,
     TenantIsolationError,
     ToolDefinition,
@@ -30,6 +32,7 @@ from connectors.voice_gateway import (
     TransportKind,
     VerificationTier,
     VoiceGatewayBoundary,
+    media_event_payload_hash,
     validate_boundary_payload,
     validate_media_event,
     validate_transport_start,
@@ -4099,7 +4102,7 @@ class MediaContractTest(unittest.TestCase):
         self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in new_cbs))
         mismatch_cbs = [cb for cb in new_cbs if cb.event_type == "tool_result_mismatch_unknown"]
         self.assertEqual(len(mismatch_cbs), 1)
-        self.assertEqual(mismatch_cbs[0].payload["mismatches"], ["data:not_copyable"])
+        self.assertEqual(mismatch_cbs[0].payload["mismatches"], ["data:not_json_serializable"])
         self.assertNotIn(
             (TENANT, CAT, "MOCK", "media.update_order", "media:f24:uncopy"),
             self.gw._in_flight_keys,
@@ -4124,6 +4127,481 @@ class MediaContractTest(unittest.TestCase):
         self.assertEqual(r_uncopy_retry["result"]["outcome"], "unknown")
         self.assertEqual(r_uncopy_retry["result"]["error_code"], "EXECUTOR_RESULT_MISMATCH")
         self.assertEqual(len(seen_calls), calls_before_retry)
+
+    def test_payload_hash_verified_on_single_snapshot_before_replay_and_dispatch(self) -> None:
+        """F25: verify canonical payload_hash on a single independent snapshot before replay & dispatch."""
+        # 1. Canonical hash matches request_hash for ASCII, non-ASCII, and DAG-shared nested dicts
+        ascii_payload = {"tool_name": "media.update_order", "arguments": {"party_size": 3, "note": "ok"}}
+        unicode_payload = {"tool_name": "media.update_order", "arguments": {"party_size": 2, "note": "靠窗座位"}}
+        shared_leaf = {"k": "v", "nums": [1, 2]}
+        dag_payload = {"left": shared_leaf, "right": shared_leaf}
+        self.assertEqual(media_event_payload_hash(ascii_payload), request_hash(ascii_payload))
+        self.assertEqual(media_event_payload_hash(unicode_payload), request_hash(unicode_payload))
+        self.assertEqual(media_event_payload_hash(dag_payload), request_hash(dag_payload))
+
+        # 2. Mutating payload after construction (valid schema, stale payload_hash) fails without occupying state
+        ev_tampered = make_event(
+            event_id="f25-e1",
+            source_event_id="f25-src-1",
+            seq=1,
+            kind="tool_proposal",
+            call_id="f25-c1",
+            payload={
+                "tool_name": "media.update_order",
+                "arguments": {"party_size": 2},
+                "business_operation_key": "media:f25:1",
+            },
+        )
+        ev_tampered.payload["arguments"]["party_size"] = 99
+        validate_media_event(ev_tampered.to_dict())
+        self.assertNotEqual(request_hash(ev_tampered.payload), ev_tampered.payload_hash)
+        cbs_before = len(
+            self.gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+        )
+        with self.assertRaises(MediaContractError) as mismatch_ctx:
+            self.gw.ingest_media_event(ev_tampered)
+        self.assertEqual(mismatch_ctx.exception.code, "PAYLOAD_HASH_MISMATCH")
+        self.assertEqual(self.exec_count, 0)
+        self.assertEqual(
+            len(self.gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")),
+            cbs_before,
+        )
+
+        # Original event with matching hash now runs exactly once with party_size=2
+        ev_orig = make_event(
+            event_id="f25-e1",
+            source_event_id="f25-src-1",
+            seq=1,
+            kind="tool_proposal",
+            call_id="f25-c1",
+            payload={
+                "tool_name": "media.update_order",
+                "arguments": {"party_size": 2},
+                "business_operation_key": "media:f25:1",
+            },
+        )
+        r_ok = self.gw.ingest_media_event(ev_orig)
+        self.assertEqual(r_ok["status"], "ok")
+        self.assertTrue(r_ok["dispatched"])
+        self.assertEqual(r_ok["result"]["data"]["party_size"], 2)
+        self.assertEqual(self.exec_count, 1)
+
+        # 3. Post-acceptance tampered replay carrying old payload_hash is rejected (not duplicate_event_ignored)
+        ev_tampered_after = make_event(
+            event_id="f25-e1",
+            source_event_id="f25-src-1",
+            seq=1,
+            kind="tool_proposal",
+            call_id="f25-c1",
+            payload={
+                "tool_name": "media.update_order",
+                "arguments": {"party_size": 2},
+                "business_operation_key": "media:f25:1",
+            },
+        )
+        ev_tampered_after.payload["arguments"]["party_size"] = 77
+        with self.assertRaises(MediaContractError) as post_ctx:
+            self.gw.ingest_media_event(ev_tampered_after)
+        self.assertEqual(post_ctx.exception.code, "PAYLOAD_HASH_MISMATCH")
+        self.assertEqual(self.exec_count, 1)
+
+        # 4. Legitimate verbatim replay returns duplicate_event_ignored
+        r_dup = self.gw.ingest_media_event(ev_orig)
+        self.assertEqual(r_dup["status"], "diagnostic")
+        self.assertEqual(r_dup["code"], "duplicate_event_ignored")
+        self.assertFalse(r_dup["dispatched"])
+        self.assertEqual(self.exec_count, 1)
+
+        # 5. Same event_id or source_event_id with different content + matching new hash raises REPLAY_PAYLOAD_CONFLICT
+        ev_conflict_eid = make_event(
+            event_id="f25-e1",
+            source_event_id="f25-src-other",
+            seq=2,
+            kind="tool_proposal",
+            call_id="f25-c2",
+            payload={
+                "tool_name": "media.update_order",
+                "arguments": {"party_size": 5},
+                "business_operation_key": "media:f25:1",
+            },
+        )
+        with self.assertRaises(MediaContractError) as eid_ctx:
+            self.gw.ingest_media_event(ev_conflict_eid)
+        self.assertEqual(eid_ctx.exception.code, "REPLAY_PAYLOAD_CONFLICT")
+
+        ev_conflict_sid = make_event(
+            event_id="f25-e-other",
+            source_event_id="f25-src-1",
+            seq=3,
+            kind="tool_proposal",
+            call_id="f25-c3",
+            payload={
+                "tool_name": "media.update_order",
+                "arguments": {"party_size": 5},
+                "business_operation_key": "media:f25:1",
+            },
+        )
+        with self.assertRaises(MediaContractError) as sid_ctx:
+            self.gw.ingest_media_event(ev_conflict_sid)
+        self.assertEqual(sid_ctx.exception.code, "REPLAY_PAYLOAD_CONFLICT")
+        self.assertEqual(self.exec_count, 1)
+
+        # 6. Post-construction circular or NaN payload fails with PAYLOAD_INVALID without occupying event/op
+        ev_circ = make_event(
+            event_id="f25-circ",
+            source_event_id="f25-src-circ",
+            seq=4,
+            kind="tool_proposal",
+            call_id="f25-c-circ",
+            payload={
+                "tool_name": "media.update_order",
+                "arguments": {"party_size": 4},
+                "business_operation_key": "media:f25:circ",
+            },
+        )
+        ev_circ.payload["self"] = ev_circ.payload
+        with self.assertRaises(MediaContractError) as circ_ctx:
+            self.gw.ingest_media_event(ev_circ)
+        self.assertEqual(circ_ctx.exception.code, "PAYLOAD_INVALID")
+
+        ev_nan = make_event(
+            event_id="f25-nan",
+            source_event_id="f25-src-nan",
+            seq=5,
+            kind="tool_proposal",
+            call_id="f25-c-nan",
+            payload={
+                "tool_name": "media.update_order",
+                "arguments": {"party_size": 4},
+                "business_operation_key": "media:f25:nan",
+            },
+        )
+        ev_nan.payload["arguments"]["bad"] = float("nan")
+        with self.assertRaises(MediaContractError) as nan_ctx:
+            self.gw.ingest_media_event(ev_nan)
+        self.assertEqual(nan_ctx.exception.code, "PAYLOAD_INVALID")
+
+        # Valid retry using the same event_id after PAYLOAD_INVALID succeeds
+        ev_circ_fixed = make_event(
+            event_id="f25-circ",
+            source_event_id="f25-src-circ",
+            seq=4,
+            kind="tool_proposal",
+            call_id="f25-c-circ",
+            payload={
+                "tool_name": "media.update_order",
+                "arguments": {"party_size": 4},
+                "business_operation_key": "media:f25:circ",
+            },
+        )
+        r_fixed = self.gw.ingest_media_event(ev_circ_fixed)
+        self.assertEqual(r_fixed["status"], "ok")
+        self.assertEqual(r_fixed["result"]["data"]["party_size"], 4)
+        self.assertEqual(self.exec_count, 2)
+
+        # 7. Non-tool_proposal event (audio_output) with mutated payload fails without mutating playback fence
+        self.gw.ingest_media_event(make_event(event_id="f25-rs", seq=6, kind="response_started", response_id="r-f25"))
+        ev_audio_tampered = make_event(
+            event_id="f25-ao-1",
+            seq=7,
+            kind="audio_output",
+            response_id="r-f25",
+            payload={"duration_ms": 20},
+        )
+        ev_audio_tampered.payload["duration_ms"] = 500
+        with self.assertRaises(MediaContractError) as audio_ctx:
+            self.gw.ingest_media_event(ev_audio_tampered)
+        self.assertEqual(audio_ctx.exception.code, "PAYLOAD_HASH_MISMATCH")
+        timing = self.gw.get_playback_timing(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+        self.assertEqual(timing["generated_audio_ms"], 0)
+        self.assertEqual(timing["sent_audio_ms"], 0)
+
+        # 8. Direct ReplayGuard.check_event rejects mismatch & circular payload without occupying IDs
+        guard = ReplayGuard()
+        ev_g_bad = make_event(
+            event_id="f25-g1",
+            source_event_id="f25-gsrc-1",
+            seq=8,
+            kind="audio_output",
+            payload={"duration_ms": 20},
+        )
+        ev_g_bad.payload["duration_ms"] = 40
+        with self.assertRaises(MediaContractError) as g_mismatch_ctx:
+            guard.check_event(ev_g_bad)
+        self.assertEqual(g_mismatch_ctx.exception.code, "PAYLOAD_HASH_MISMATCH")
+
+        ev_g_circ = make_event(
+            event_id="f25-g1",
+            source_event_id="f25-gsrc-1",
+            seq=8,
+            kind="audio_output",
+            payload={"duration_ms": 20},
+        )
+        ev_g_circ.payload["loop"] = ev_g_circ.payload
+        with self.assertRaises(MediaContractError) as g_circ_ctx:
+            guard.check_event(ev_g_circ)
+        self.assertEqual(g_circ_ctx.exception.code, "PAYLOAD_INVALID")
+
+        ev_g_ok = make_event(
+            event_id="f25-g1",
+            source_event_id="f25-gsrc-1",
+            seq=8,
+            kind="audio_output",
+            payload={"duration_ms": 20},
+        )
+        self.assertEqual(guard.check_event(ev_g_ok), "ACCEPT")
+        self.assertEqual(guard.check_event(ev_g_ok), "DUPLICATE")
+
+    def test_non_json_and_circular_executor_data_fails_closed_unknown_while_shared_dag_succeeds(self) -> None:
+        """F26: circular and non-JSON executor data fail closed to UNKNOWN; legitimate DAG-shared data succeeds."""
+        orig_exec = self.gw._catalogs[CAT].registration.executor
+        seen_calls: list[str] = []
+        current_mode: list[str] = ["construct_cycle"]
+
+        def make_bad_data(mode: str) -> dict:
+            if mode == "construct_cycle":
+                d: dict = {}
+                d["self"] = d
+                return d
+            if mode == "inplace_cycle":
+                d2: dict = {}
+                d2["self"] = d2
+                return d2
+            if mode == "list_cycle":
+                lst: list = []
+                lst.append(lst)
+                return {"items": lst}
+            if mode == "indirect_cycle":
+                a: dict = {}
+                b: dict = {"a": a}
+                a["b"] = b
+                return a
+            if mode == "nan":
+                return {"value": float("nan")}
+            if mode == "inf":
+                return {"value": float("inf")}
+            if mode == "non_str_key":
+                return {"nested": {1: "x"}}
+            if mode == "set":
+                return {"tags": {"a", "b"}}
+            if mode == "bytes":
+                return {"raw": b"abc"}
+            if mode == "object":
+                return {"obj": object()}
+            raise AssertionError(f"unexpected mode: {mode}")
+
+        def exec_f26(req: ToolExecutionRequest) -> ToolExecutionResult:
+            seen_calls.append(req.trusted_context.provider_call_id)
+            base = orig_exec(req)
+            mode = current_mode[0]
+            if mode == "construct_cycle":
+                return replace(base, data=make_bad_data(mode))
+            if mode == "shared_dag":
+                leaf = {"code": "ok", "tags": ["a"]}
+                return replace(base, data={"left": leaf, "right": leaf, "items": [leaf, leaf]})
+            object.__setattr__(base, "data", make_bad_data(mode))
+            return base
+
+        self.gw._catalogs[CAT].registration = replace(
+            self.gw._catalogs[CAT].registration, executor=exec_f26
+        )
+
+        # 1. Construction-time circular dict raises ValueError, clears _in_flight_keys, persists UNKNOWN (EXECUTOR_EXCEPTION)
+        seq = 1
+        cbs_before = len(
+            self.gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+        )
+        calls_before = len(seen_calls)
+        with self.assertRaises(ValueError):
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id=f"f26-e{seq}",
+                    seq=seq,
+                    kind="tool_proposal",
+                    call_id=f"f26-c{seq}",
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 2},
+                        "business_operation_key": "media:f26:construct_cycle",
+                    },
+                )
+            )
+        seq += 1
+        self.assertEqual(len(seen_calls), calls_before + 1)
+        self.assertNotIn(
+            (TENANT, CAT, "MOCK", "media.update_order", "media:f26:construct_cycle"),
+            self.gw._in_flight_keys,
+        )
+        new_cbs = self.gw.list_callbacks(
+            tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"
+        )[cbs_before:]
+        self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in new_cbs))
+        r_retry = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f26-e{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                call_id=f"f26-c{seq}",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 2},
+                    "business_operation_key": "media:f26:construct_cycle",
+                },
+            )
+        )
+        seq += 1
+        self.assertEqual(r_retry["status"], "reused")
+        self.assertFalse(r_retry["dispatched"])
+        self.assertEqual(r_retry["result"]["outcome"], "unknown")
+        self.assertEqual(r_retry["result"]["error_code"], "EXECUTOR_EXCEPTION")
+        self.assertEqual(len(seen_calls), calls_before + 1)
+        json.dumps(r_retry, allow_nan=False)
+        validate_boundary_payload(r_retry["result"])
+
+        # 2. All post-construction/bypass invalid JSON shapes fail closed to UNKNOWN with fixed token
+        bypass_modes = [
+            "inplace_cycle",
+            "list_cycle",
+            "indirect_cycle",
+            "nan",
+            "inf",
+            "non_str_key",
+            "set",
+            "bytes",
+            "object",
+        ]
+        for mode in bypass_modes:
+            with self.subTest(mode=mode):
+                current_mode[0] = mode
+                bkey = f"media:f26:{mode}"
+                cbs_before = len(
+                    self.gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+                )
+                calls_before = len(seen_calls)
+                with self.assertRaises(OperationConflictError) as ctx:
+                    self.gw.ingest_media_event(
+                        make_event(
+                            event_id=f"f26-e{seq}",
+                            seq=seq,
+                            kind="tool_proposal",
+                            call_id=f"f26-c{seq}",
+                            payload={
+                                "tool_name": "media.update_order",
+                                "arguments": {"party_size": 3},
+                                "business_operation_key": bkey,
+                            },
+                        )
+                    )
+                seq += 1
+                self.assertEqual(ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
+                self.assertNotIn(
+                    (TENANT, CAT, "MOCK", "media.update_order", bkey),
+                    self.gw._in_flight_keys,
+                )
+                new_cbs = self.gw.list_callbacks(
+                    tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"
+                )[cbs_before:]
+                self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in new_cbs))
+                mismatch_cbs = [cb for cb in new_cbs if cb.event_type == "tool_result_mismatch_unknown"]
+                self.assertEqual(len(mismatch_cbs), 1)
+                self.assertEqual(mismatch_cbs[0].payload["mismatches"], ["data:not_json_serializable"])
+                json.dumps(mismatch_cbs[0].to_dict(), allow_nan=False)
+
+                r_retry = self.gw.ingest_media_event(
+                    make_event(
+                        event_id=f"f26-e{seq}",
+                        seq=seq,
+                        kind="tool_proposal",
+                        call_id=f"f26-c{seq}",
+                        payload={
+                            "tool_name": "media.update_order",
+                            "arguments": {"party_size": 3},
+                            "business_operation_key": bkey,
+                        },
+                    )
+                )
+                seq += 1
+                self.assertEqual(r_retry["status"], "reused")
+                self.assertFalse(r_retry["dispatched"])
+                self.assertEqual(r_retry["result"]["outcome"], "unknown")
+                self.assertEqual(r_retry["result"]["data"], {})
+                self.assertEqual(r_retry["result"]["error_code"], "EXECUTOR_RESULT_MISMATCH")
+                self.assertEqual(len(seen_calls), calls_before + 1)
+                json.dumps(r_retry, allow_nan=False)
+                validate_boundary_payload(r_retry["result"])
+                receipt = self.gw.get_operation_receipt(
+                    tenant_id=TENANT,
+                    catalog_id=CAT,
+                    operation_ref=r_retry["result"]["operation_ref"],
+                )
+                json.dumps(receipt.to_dict(), allow_nan=False)
+
+        # 3. Unkeyed READ with circular data writes no receipt
+        current_mode[0] = "inplace_cycle"
+        before_d = len(self.gw._dispatch_receipts)
+        before_a = len(self.gw._operations)
+        with self.assertRaises(OperationConflictError) as read_ctx:
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id=f"f26-e{seq}",
+                    seq=seq,
+                    kind="tool_proposal",
+                    call_id=f"f26-c{seq}",
+                    payload={"tool_name": "media.lookup_status", "arguments": {"ref": "r1"}},
+                )
+            )
+        seq += 1
+        self.assertEqual(read_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
+        self.assertEqual(len(self.gw._dispatch_receipts), before_d)
+        self.assertEqual(len(self.gw._operations), before_a)
+
+        # 4. Legitimate DAG-shared nested dict/list succeeds with independent per-branch clones
+        current_mode[0] = "shared_dag"
+        calls_before = len(seen_calls)
+        r_dag1 = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f26-e{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                call_id=f"f26-c{seq}",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 4},
+                    "business_operation_key": "media:f26:dag",
+                },
+            )
+        )
+        seq += 1
+        self.assertEqual(r_dag1["status"], "ok")
+        self.assertTrue(r_dag1["dispatched"])
+        json.dumps(r_dag1, allow_nan=False)
+        validate_boundary_payload(r_dag1["result"])
+        # Mutating left branch must not affect right branch, items, receipt, or retry
+        r_dag1["result"]["data"]["left"]["tags"].append("mutated")
+        self.assertEqual(r_dag1["result"]["data"]["right"]["tags"], ["a"])
+        self.assertEqual(r_dag1["result"]["data"]["items"][0]["tags"], ["a"])
+        self.assertEqual(r_dag1["result"]["data"]["items"][1]["tags"], ["a"])
+
+        r_dag2 = self.gw.ingest_media_event(
+            make_event(
+                event_id=f"f26-e{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                call_id=f"f26-c{seq}",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 4},
+                    "business_operation_key": "media:f26:dag",
+                },
+            )
+        )
+        self.assertEqual(r_dag2["status"], "reused")
+        self.assertFalse(r_dag2["dispatched"])
+        self.assertEqual(r_dag2["result"]["data"]["left"]["tags"], ["a"])
+        self.assertEqual(r_dag2["result"]["data"]["right"]["tags"], ["a"])
+        self.assertEqual(len(seen_calls), calls_before + 1)
+        json.dumps(r_dag2, allow_nan=False)
+        validate_boundary_payload(r_dag2["result"])
 
 
 if __name__ == "__main__":

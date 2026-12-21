@@ -12,7 +12,10 @@ and verifies strict isolation across:
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
+from typing import Any
 import unittest
 from uuid import UUID
 
@@ -2886,6 +2889,153 @@ class DualCatalogIsolationTest(unittest.TestCase):
         )
         self.assertEqual(len(calls_a2), 2)
         self.assertEqual(len(calls_b2), 1)
+
+    def test_f25_payload_hash_tamper_and_f26_circular_vs_shared_nested_data_isolated_across_catalogs(self) -> None:
+        """F25 & F26: payload_hash tamper rejection and circular vs DAG-shared data across dual catalogs."""
+        def event_a(i: int, *, item_code: str = "aaaa", bkey: str = "order:mine:aaaa") -> MediaEventEnvelope:
+            return make_tool_event(
+                event_id=f"e{i}",
+                sequence=i,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": item_code},
+                business_operation_key=bkey,
+            )
+
+        # --- F25 exact Codex probe on Catalog A ---
+        ev_tampered = event_a(1)
+        ev_tampered.payload["arguments"]["item_code"] = "bbbb"
+        validate_media_event(ev_tampered.to_dict())
+        self.assertNotEqual(request_hash(ev_tampered.payload), ev_tampered.payload_hash)
+        with self.assertRaises(MediaContractError) as hash_ctx:
+            self.gw.ingest_media_event(ev_tampered)
+        self.assertEqual(hash_ctx.exception.code, "PAYLOAD_HASH_MISMATCH")
+        self.assertEqual(len(self.calls_a), 0)
+        self.assertEqual(len(self.calls_b), 0)
+
+        # Original event(1) executes "aaaa" exactly once
+        r_a1 = self.gw.ingest_media_event(event_a(1))
+        self.assertEqual(r_a1["status"], "ok")
+        self.assertTrue(r_a1["dispatched"])
+        self.assertEqual(len(self.calls_a), 1)
+        self.assertEqual(self.calls_a[0].arguments, {"item_code": "aaaa"})
+
+        # Verbatim replay returns duplicate_event_ignored; different content + matching hash raises conflict
+        r_a1_dup = self.gw.ingest_media_event(event_a(1))
+        self.assertEqual(r_a1_dup["status"], "diagnostic")
+        self.assertEqual(r_a1_dup["code"], "duplicate_event_ignored")
+        with self.assertRaises(MediaContractError) as replay_ctx:
+            self.gw.ingest_media_event(event_a(1, item_code="cccc"))
+        self.assertEqual(replay_ctx.exception.code, "REPLAY_PAYLOAD_CONFLICT")
+        self.assertEqual(len(self.calls_a), 1)
+
+        # Catalog B remains completely unaffected
+        r_b1 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="eb1",
+                sequence=1,
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                session_id="sess-b",
+                tool_name="travel.submit_request",
+                arguments={"offer_ref": "off-1"},
+                business_operation_key="order:travel:off1",
+            )
+        )
+        self.assertEqual(r_b1["status"], "ok")
+        self.assertEqual(len(self.calls_b), 1)
+
+        # --- F26 exact Codex probe (construction-time circular dict) on a fresh instance ---
+        t2 = DualCatalogIsolationTest()
+        t2.setUp()
+        reg_a = t2.gw._catalogs[CAT_A].registration
+        orig_exec_a = reg_a.executor
+
+        def circular_exec_a(req: ToolExecutionRequest) -> ToolExecutionResult:
+            d: dict[str, Any] = {}
+            d["self"] = d
+            return replace(orig_exec_a(req), data=d)
+
+        t2.gw._catalogs[CAT_A].registration = replace(reg_a, executor=circular_exec_a)
+        with self.assertRaises(ValueError):
+            t2.gw.ingest_media_event(event_a(1))
+        self.assertEqual(len(t2.calls_a), 1)
+        self.assertNotIn(
+            (TENANT_A, CAT_A, "MOCK", "alpha.reserve_slot", "order:mine:aaaa"),
+            t2.gw._in_flight_keys,
+        )
+        cbs_a = t2.gw.list_callbacks(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a")
+        self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in cbs_a))
+        r_f26_retry = t2.gw.ingest_media_event(event_a(2))
+        self.assertEqual(r_f26_retry["status"], "reused")
+        self.assertFalse(r_f26_retry["dispatched"])
+        self.assertEqual(r_f26_retry["result"]["outcome"], "unknown")
+        self.assertEqual(r_f26_retry["result"]["error_code"], "EXECUTOR_EXCEPTION")
+        self.assertEqual(len(t2.calls_a), 1)
+        json.dumps(r_f26_retry, allow_nan=False)
+        validate_boundary_payload(r_f26_retry["result"])
+
+        # --- F26 in-place bypass circular dict (hits first-receipt validation) ---
+        def bypass_circular_exec_a(req: ToolExecutionRequest) -> ToolExecutionResult:
+            res = orig_exec_a(req)
+            res.data["self"] = res.data
+            return res
+
+        t2.gw._catalogs[CAT_A].registration = replace(reg_a, executor=bypass_circular_exec_a)
+        with self.assertRaises(OperationConflictError) as bypass_ctx:
+            t2.gw.ingest_media_event(event_a(3, bkey="order:mine:bypass"))
+        self.assertEqual(bypass_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
+        cbs_a_after = t2.gw.list_callbacks(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a")
+        self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in cbs_a_after))
+        mismatch_cbs = [cb for cb in cbs_a_after if cb.event_type == "tool_result_mismatch_unknown"]
+        self.assertEqual(len(mismatch_cbs), 1)
+        self.assertEqual(mismatch_cbs[0].payload["mismatches"], ["data:not_json_serializable"])
+        r_bypass_retry = t2.gw.ingest_media_event(event_a(4, bkey="order:mine:bypass"))
+        self.assertEqual(r_bypass_retry["status"], "reused")
+        self.assertFalse(r_bypass_retry["dispatched"])
+        self.assertEqual(r_bypass_retry["result"]["outcome"], "unknown")
+        self.assertEqual(r_bypass_retry["result"]["error_code"], "EXECUTOR_RESULT_MISMATCH")
+        self.assertEqual(len(t2.calls_a), 2)
+        json.dumps(r_bypass_retry, allow_nan=False)
+        validate_boundary_payload(r_bypass_retry["result"])
+
+        # --- Legitimate DAG-shared nested dict/list across Catalog A and Catalog B ---
+        shared_leaf: dict[str, Any] = {"code": "ok", "tags": ["shared"]}
+
+        def dag_exec_a(req: ToolExecutionRequest) -> ToolExecutionResult:
+            return replace(orig_exec_a(req), data={"left": shared_leaf, "right": shared_leaf})
+
+        reg_b = t2.gw._catalogs[CAT_B].registration
+        orig_exec_b = reg_b.executor
+
+        def dag_exec_b(req: ToolExecutionRequest) -> ToolExecutionResult:
+            return replace(orig_exec_b(req), data={"left": shared_leaf, "right": shared_leaf})
+
+        t2.gw._catalogs[CAT_A].registration = replace(reg_a, executor=dag_exec_a)
+        t2.gw._catalogs[CAT_B].registration = replace(reg_b, executor=dag_exec_b)
+        r_dag_a = t2.gw.ingest_media_event(event_a(5, bkey="order:mine:dag"))
+        r_dag_b = t2.gw.ingest_media_event(
+            make_tool_event(
+                event_id="eb-dag",
+                sequence=1,
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                session_id="sess-b",
+                tool_name="travel.submit_request",
+                arguments={"offer_ref": "off-dag"},
+                business_operation_key="order:travel:dag",
+            )
+        )
+        self.assertEqual(r_dag_a["status"], "ok")
+        self.assertEqual(r_dag_b["status"], "ok")
+        json.dumps(r_dag_a, allow_nan=False)
+        json.dumps(r_dag_b, allow_nan=False)
+        r_dag_a["result"]["data"]["left"]["tags"].append("mutated-a")
+        self.assertEqual(r_dag_a["result"]["data"]["right"]["tags"], ["shared"])
+        self.assertEqual(r_dag_b["result"]["data"]["left"]["tags"], ["shared"])
+        self.assertEqual(r_dag_b["result"]["data"]["right"]["tags"], ["shared"])
 
 
 if __name__ == "__main__":

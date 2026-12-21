@@ -8,6 +8,7 @@ Mirrors the domain-neutral media invariants audited in DRTS 5dc60fef:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hmac
 from typing import Any, Literal, Mapping
 
 from .errors import MediaContractError
@@ -16,6 +17,8 @@ from .types import (
     MediaEventEnvelope,
     PlaybackTimingEvidence,
     TransportKind,
+    canonical_json_hash,
+    deep_snapshot_dict,
 )
 
 ALLOWED_PBX_CODECS: frozenset[str] = frozenset({"ulaw", "alaw"})
@@ -434,27 +437,48 @@ class ReplayGuard:
         self._source_event_ids: dict[tuple[str, str, str], str] = {}
         self._submitted_results: dict[tuple[str, str, int, str], tuple[str, str | None, str, str]] = {}
 
-    def check_event(self, event: MediaEventEnvelope) -> Literal["ACCEPT", "DUPLICATE"]:
+    def check_event(
+        self,
+        event: MediaEventEnvelope,
+        *,
+        verified_payload_hash: str | None = None,
+    ) -> Literal["ACCEPT", "DUPLICATE"]:
+        if verified_payload_hash is None:
+            try:
+                payload_snapshot = deep_snapshot_dict(event.payload)
+            except Exception as exc:
+                raise MediaContractError(
+                    "PAYLOAD_INVALID",
+                    "event payload must be a strictly JSON-representable object without circular references",
+                ) from exc
+            computed_hash = canonical_json_hash(payload_snapshot)
+        else:
+            computed_hash = verified_payload_hash
+        if not isinstance(event.payload_hash, str) or not hmac.compare_digest(computed_hash, event.payload_hash):
+            raise MediaContractError(
+                "PAYLOAD_HASH_MISMATCH",
+                "event payload_hash does not match canonical SHA-256 digest of event payload",
+            )
         ekey = (event.tenant_id, event.voice_session_id, event.event_id)
         skey = (event.tenant_id, event.voice_session_id, event.source_event_id)
         seen_e = self._event_ids.get(ekey)
         seen_s = self._source_event_ids.get(skey)
         if seen_e is not None:
-            if seen_e != event.payload_hash:
+            if seen_e != computed_hash:
                 raise MediaContractError(
                     "REPLAY_PAYLOAD_CONFLICT",
                     f"event_id {event.event_id} replayed with different payload_hash",
                 )
             return "DUPLICATE"
         if seen_s is not None:
-            if seen_s != event.payload_hash:
+            if seen_s != computed_hash:
                 raise MediaContractError(
                     "REPLAY_PAYLOAD_CONFLICT",
                     f"source_event_id {event.source_event_id} replayed with different payload_hash",
                 )
             return "DUPLICATE"
-        self._event_ids[ekey] = event.payload_hash
-        self._source_event_ids[skey] = event.payload_hash
+        self._event_ids[ekey] = computed_hash
+        self._source_event_ids[skey] = computed_hash
         return "ACCEPT"
 
     def get_tool_call_binding(

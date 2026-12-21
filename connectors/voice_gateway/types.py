@@ -8,7 +8,9 @@ tool names, and NO database or network I/O.
 """
 from __future__ import annotations
 
-import copy
+import hashlib
+import json
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -146,43 +148,81 @@ def validate_deadline_ms(value: Any) -> None:
         raise ValueError("deadline_ms must be between 1 and 30000")
 
 
-def _deep_snapshot_value(value: Any, _memo: dict[int, Any]) -> Any:
-    """Recursively build an isolated snapshot, neutralizing mutable container aliases."""
-    if value is None or isinstance(value, (str, int, float, bool, bytes)):
+def _deep_snapshot_json_value(value: Any, _active: set[int]) -> Any:
+    """Recursively validate and clone a strictly JSON-representable value.
+
+    - Permits None, bool, int, finite float, str, list, and dict with str keys.
+    - Rejects circular references by tracking containers on the active recursion stack.
+    - Permits legitimate DAG-shared (non-circular) nested dicts/lists, cloning each
+      occurrence independently so downstream mutation never aliases across branches.
+    - Rejects non-finite floats (NaN/Inf), non-str dict keys, and non-JSON types
+      (bytes, set, tuple, Lock, custom objects, non-plain dict/list/scalar subclasses).
+    """
+    if value is None:
+        return None
+    vtype = type(value)
+    if vtype is bool or vtype is int or vtype is str:
         return value
-    obj_id = id(value)
-    if obj_id in _memo:
-        return _memo[obj_id]
-    if isinstance(value, dict):
-        out: dict[Any, Any] = {}
-        _memo[obj_id] = out
-        for k, v in value.items():
-            out[_deep_snapshot_value(k, _memo)] = _deep_snapshot_value(v, _memo)
-        return out
-    if isinstance(value, list):
-        out_list: list[Any] = []
-        _memo[obj_id] = out_list
-        for item in value:
-            out_list.append(_deep_snapshot_value(item, _memo))
-        return out_list
-    if type(value) is tuple:
-        placeholder = object()
-        _memo[obj_id] = placeholder
-        items = tuple(_deep_snapshot_value(item, _memo) for item in value)
-        _memo[obj_id] = items
-        return items
-    if isinstance(value, set):
-        out_set: set[Any] = set()
-        _memo[obj_id] = out_set
-        for item in value:
-            out_set.add(_deep_snapshot_value(item, _memo))
-        return out_set
-    return copy.deepcopy(value, _memo)
+    if vtype is float:
+        if not math.isfinite(value):
+            raise ValueError("non-finite float is not JSON-representable")
+        return value
+    if vtype is dict:
+        obj_id = id(value)
+        if obj_id in _active:
+            raise ValueError("circular reference detected")
+        _active.add(obj_id)
+        try:
+            out: dict[str, Any] = {}
+            for k, v in value.items():
+                if type(k) is not str:
+                    raise ValueError("JSON object keys must be strings")
+                out[k] = _deep_snapshot_json_value(v, _active)
+            return out
+        finally:
+            _active.remove(obj_id)
+    if vtype is list:
+        obj_id = id(value)
+        if obj_id in _active:
+            raise ValueError("circular reference detected")
+        _active.add(obj_id)
+        try:
+            return [_deep_snapshot_json_value(item, _active) for item in value]
+        finally:
+            _active.remove(obj_id)
+    raise ValueError("value is not JSON-representable")
 
 
 def deep_snapshot_dict(mapping: dict[str, Any]) -> dict[str, Any]:
-    """Return an independent plain dict deep copy of mapping."""
-    return _deep_snapshot_value(mapping, {})
+    """Return an independent plain dict deep copy of a strictly JSON-representable mapping."""
+    if type(mapping) is not dict:
+        raise ValueError("value must be a plain JSON object dict")
+    try:
+        return _deep_snapshot_json_value(mapping, set())
+    except RecursionError as exc:
+        raise ValueError("maximum nesting depth exceeded") from exc
+
+
+def canonical_json_hash(snapshot: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 hex digest of an already-snapshotted JSON object dict.
+
+    Canonicalization rule: UTF-8 JSON with sort_keys=True, separators=(',', ':'),
+    ensure_ascii=True, allow_nan=False. Identical to connectors.idempotency.request_hash
+    for all strictly JSON-representable objects.
+    """
+    canonical = json.dumps(
+        snapshot,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def media_event_payload_hash(payload: dict[str, Any]) -> str:
+    """Validate JSON-representability and compute canonical SHA-256 payload_hash."""
+    return canonical_json_hash(deep_snapshot_dict(payload))
 
 
 @dataclass(frozen=True)
@@ -302,12 +342,12 @@ class ToolExecutionRequest:
             raise ValueError(f"schema_version must equal {GATEWAY_SCHEMA_VERSION!r}")
         if not isinstance(self.tool_name, str) or not _TOOL_NAME_RE.fullmatch(self.tool_name):
             raise ValueError("invalid tool_name")
-        if not isinstance(self.arguments, dict) or not all(isinstance(k, str) for k in self.arguments):
+        if type(self.arguments) is not dict or not all(type(k) is str for k in self.arguments):
             raise ValueError("arguments must be a dict with string keys")
         try:
             args_snapshot = deep_snapshot_dict(self.arguments)
         except Exception as exc:
-            raise ValueError("arguments must be deep-copyable") from exc
+            raise ValueError("arguments must be JSON-representable without circular references") from exc
         object.__setattr__(self, "arguments", args_snapshot)
         validate_deadline_ms(self.deadline_ms)
 
@@ -348,12 +388,12 @@ class ToolExecutionResult:
         _require_optional_nonblank(self.operation_ref, "operation_ref")
         validate_business_operation_key(self.business_operation_key)
         _require_optional_nonblank(self.reconciliation_token, "reconciliation_token")
-        if not isinstance(self.data, dict) or not all(isinstance(k, str) for k in self.data):
+        if type(self.data) is not dict or not all(type(k) is str for k in self.data):
             raise ValueError("data must be a dict with string keys")
         try:
             data_snapshot = deep_snapshot_dict(self.data)
         except Exception as exc:
-            raise ValueError("data must be deep-copyable") from exc
+            raise ValueError("data must be JSON-representable without circular references") from exc
         object.__setattr__(self, "data", data_snapshot)
         _require_optional_nonblank(self.error_code, "error_code")
         if self.error_message is not None and (
@@ -577,8 +617,13 @@ class CallbackRecord:
     schema_version: str = GATEWAY_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        if isinstance(self.payload, dict):
-            object.__setattr__(self, "payload", deep_snapshot_dict(self.payload))
+        if type(self.payload) is not dict:
+            raise ValueError("payload must be a plain JSON object dict")
+        try:
+            payload_snapshot = deep_snapshot_dict(self.payload)
+        except Exception as exc:
+            raise ValueError("payload must be JSON-representable without circular references") from exc
+        object.__setattr__(self, "payload", payload_snapshot)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -660,6 +705,13 @@ class MediaEventEnvelope:
         _require_timestamp(self.occurred_at, "occurred_at")
         if not isinstance(self.payload_hash, str) or not _HEX64_RE.fullmatch(self.payload_hash):
             raise ValueError("payload_hash must be 64 lowercase hex characters")
+        if type(self.payload) is not dict:
+            raise ValueError("payload must be a plain JSON object dict")
+        try:
+            payload_snapshot = deep_snapshot_dict(self.payload)
+        except Exception as exc:
+            raise ValueError("payload must be JSON-representable without circular references") from exc
+        object.__setattr__(self, "payload", payload_snapshot)
 
     def to_dict(self) -> dict[str, Any]:
         return {

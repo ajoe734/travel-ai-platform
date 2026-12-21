@@ -76,6 +76,7 @@ from .types import (
     TrustedExecutionContext,
     VerificationTier,
     VoiceSessionRecord,
+    canonical_json_hash,
     deep_snapshot_dict,
     validate_business_operation_key,
     validate_deadline_ms,
@@ -383,13 +384,13 @@ def _validate_and_snapshot_executor_result(
     ):
         mismatches.append("reconciliation_token:invalid_value")
     data_snapshot: dict[str, Any] | None = None
-    if not isinstance(result.data, dict) or not all(isinstance(k, str) for k in result.data):
+    if type(result.data) is not dict or not all(type(k) is str for k in result.data):
         mismatches.append("data:invalid_value")
     else:
         try:
             data_snapshot = deep_snapshot_dict(result.data)
         except Exception:
-            mismatches.append("data:not_copyable")
+            mismatches.append("data:not_json_serializable")
     if result.error_code is not None and (
         not isinstance(result.error_code, str) or not result.error_code.strip()
     ):
@@ -1172,8 +1173,27 @@ class VoiceGatewayBoundary(Connector):
         _validate_optional_nonblank_id(event.call_id, "call_id")
         current = now or _utc_now()
 
+        # 0. Take a single independent JSON snapshot and verify payload_hash BEFORE replay registration or dispatch.
+        try:
+            payload_snapshot = deep_snapshot_dict(event.payload)
+        except Exception as exc:
+            raise MediaContractError(
+                "PAYLOAD_INVALID",
+                "event payload must be a strictly JSON-representable object without circular references",
+            ) from exc
+        computed_payload_hash = canonical_json_hash(payload_snapshot)
+        if not isinstance(event.payload_hash, str) or not hmac.compare_digest(
+            computed_payload_hash, event.payload_hash
+        ):
+            raise MediaContractError(
+                "PAYLOAD_HASH_MISMATCH",
+                "event payload_hash does not match canonical SHA-256 digest of event payload",
+            )
+
         # 1. Replay / payload tamper check BEFORE any mutation or tool dispatch.
-        replay_status = slot.replay_guard.check_event(event)
+        replay_status = slot.replay_guard.check_event(
+            event, verified_payload_hash=computed_payload_hash
+        )
         if replay_status == "DUPLICATE":
             return {
                 "status": "diagnostic",
@@ -1228,7 +1248,7 @@ class VoiceGatewayBoundary(Connector):
             }
 
         if event.kind == "audio_output":
-            duration_ms = event.payload.get("duration_ms", 0)
+            duration_ms = payload_snapshot.get("duration_ms", 0)
             disposition = slot.fence.write_audio_chunk(
                 response_id="" if event.response_id is None else event.response_id,
                 duration_ms=duration_ms,
@@ -1308,7 +1328,7 @@ class VoiceGatewayBoundary(Connector):
             }
 
         if event.kind == "playback_confirmed":
-            confirmed_ms = event.payload.get("confirmed_audio_ms")
+            confirmed_ms = payload_snapshot.get("confirmed_audio_ms")
             ok = slot.fence.mark_playback_confirmed(
                 response_id="" if event.response_id is None else event.response_id,
                 confirmed_ms=confirmed_ms,
@@ -1359,7 +1379,7 @@ class VoiceGatewayBoundary(Connector):
             return {"status": "ok", "dispatched": False, "input_sequence": slot.last_input_sequence}
 
         if event.kind == "tool_proposal":
-            return self._handle_tool_proposal(slot, event, current)
+            return self._handle_tool_proposal(slot, event, payload_snapshot, current)
 
         if event.kind == "disconnected":
             if slot.record.state is SessionState.DISCONNECTED:
@@ -1372,7 +1392,7 @@ class VoiceGatewayBoundary(Connector):
                 }
             flush = self._transition_to_disconnected(
                 slot,
-                reason=str(event.payload.get("reason") or "media_disconnected"),
+                reason=str(payload_snapshot.get("reason") or "media_disconnected"),
                 now=current,
             )
             return {
@@ -1386,7 +1406,7 @@ class VoiceGatewayBoundary(Connector):
         if event.kind == "reconnecting":
             flush = self._transition_to_disconnected(
                 slot,
-                reason=str(event.payload.get("reason") or "media_reconnecting"),
+                reason=str(payload_snapshot.get("reason") or "media_reconnecting"),
                 now=current,
                 event_type="reconnecting",
             )
@@ -1401,7 +1421,7 @@ class VoiceGatewayBoundary(Connector):
         if event.kind == "ended":
             flush = self._transition_to_closed(
                 slot,
-                reason=str(event.payload.get("reason") or "media_ended"),
+                reason=str(payload_snapshot.get("reason") or "media_ended"),
                 now=current,
             )
             return {
@@ -1421,7 +1441,7 @@ class VoiceGatewayBoundary(Connector):
                     if event.call_id is not None
                     else (event.response_id if event.response_id is not None else event.event_id)
                 ),
-                payload=deep_snapshot_dict(event.payload),
+                payload=deep_snapshot_dict(payload_snapshot),
                 now=current,
             )
             return {"status": "error_recorded", "dispatched": False}
@@ -1432,15 +1452,16 @@ class VoiceGatewayBoundary(Connector):
         self,
         slot: _SessionSlot,
         event: MediaEventEnvelope,
+        payload: dict[str, Any],
         now: datetime,
     ) -> dict[str, Any]:
         call_id = _resolve_optional_nonblank_id(event.call_id, event.event_id, "provider_call_id")
         provider_response_id = _resolve_optional_nonblank_id(event.response_id, event.event_id, "provider_response_id")
         catalog = self._catalogs[slot.record.catalog_id]
-        tool_name = event.payload.get("tool_name")
-        arguments = event.payload.get("arguments")
-        business_operation_key = event.payload.get("business_operation_key")
-        deadline_ms = event.payload.get("deadline_ms", 5000)
+        tool_name = payload.get("tool_name")
+        arguments = payload.get("arguments")
+        business_operation_key = payload.get("business_operation_key")
+        deadline_ms = payload.get("deadline_ms", 5000)
 
         if not isinstance(tool_name, str) or not isinstance(arguments, dict):
             raise CatalogIsolationError("TOOL_SCHEMA_VIOLATION", "tool_proposal requires tool_name and dict arguments")
@@ -1671,7 +1692,7 @@ class VoiceGatewayBoundary(Connector):
                 last_processed_input_sequence=slot.last_input_sequence,
                 playback_generation=snap.playback_generation,
                 playback_sequence=snap.playback_sequence,
-                confirmation_evidence_ref=event.payload.get("confirmation_evidence_ref"),
+                confirmation_evidence_ref=payload.get("confirmation_evidence_ref"),
             )
             req = ToolExecutionRequest(
                 tool_name=tool_name,
