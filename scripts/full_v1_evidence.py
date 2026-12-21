@@ -19,7 +19,8 @@ operations 陣列必須恰含 read、write、verify、transfer 各一次，順�
 歸屬索引、清單與 JSON 收據的每個物件內欄位名稱須唯一。重複時拒絕該份輸入。
 三者均拒絕未加引號的 NaN、Infinity、-Infinity，包含巢狀欄位。
 
-報告 rows 依矩陣列出每項 status、issues，核對一致的執行另附 evidence（不含日誌）。
+報告 rows 依 V1 矩陣及 unified_conversation.acceptance 列出每項 status、issues，
+並保留 spec_source；核對一致的執行另附 evidence（不含日誌）。
 evidence.raw_sha256 核對收據原始位元組，同行 manifest_row_sha256 核對清單申報。
 後者取上述 10 欄及 run_id、run_attempt、job 中實際存在的原值，依鍵排序，
 以 json.dumps 的 ensure_ascii=True、separators=(",", ":") 編碼成 UTF-8 再算 SHA-256。
@@ -75,11 +76,15 @@ def read_matrix(path=MATRIX, index=INDEX):
         if len(cells) != 9 or key in matrix or not cells[3] or not cells[4]:
             raise ValueError(f"矩陣重複或欄位不完整 {key}")
         matrix[key] = {"features": cells[2].split("、"), "expected": cells[4]}
-    if set(matrix) != {f"V1-AT-{n:03}" for n in range(1, 61)}:
+    v1_ids = {f"V1-AT-{n:03}" for n in range(1, 61)}
+    if set(matrix) != v1_ids:
         raise ValueError("矩陣編號缺漏或未知")
+    for spec in matrix.values():
+        spec["spec_source"] = str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
     # 歸屬索引為選填，僅補充任務歸屬，不能用它推定通過。
     if index.exists():
-        owners = parse_evidence_json(index.read_bytes())["acceptance"]
+        document = parse_evidence_json(index.read_bytes())
+        owners = document["acceptance"]
         if not isinstance(owners, dict) or owners.keys() != matrix.keys():
             raise ValueError("歸屬索引編號不符")
         for key, spec in matrix.items():
@@ -90,6 +95,27 @@ def read_matrix(path=MATRIX, index=INDEX):
             if not isinstance(tasks, list) or not tasks or not all(map(present, tasks)):
                 raise ValueError(f"歸屬索引缺少任務 {key}")
             spec["tasks"] = tasks
+        try:
+            conversation = document["unified_conversation"]["acceptance"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("缺少跨渠道驗收索引") from exc
+        ucv_ids = {f"UCV-AT-{n:03}" for n in range(1, 13)}
+        if not isinstance(conversation, dict) or set(conversation) != ucv_ids:
+            raise ValueError("跨渠道驗收編號缺漏或未知")
+        source = f"{str(index.relative_to(ROOT)) if index.is_relative_to(ROOT) else index}:unified_conversation.acceptance"
+        for key in sorted(conversation):
+            spec = conversation[key]
+            if (not isinstance(spec, dict)
+                    or not isinstance(spec.get("features"), list)
+                    or not spec["features"] or not all(map(present, spec["features"]))
+                    or not present(spec.get("scenario"))
+                    or not present(spec.get("expected"))
+                    or not isinstance(spec.get("definitions"), list)
+                    or not spec["definitions"] or not all(map(present, spec["definitions"]))):
+                raise ValueError(f"跨渠道驗收欄位不完整 {key}")
+            matrix[key] = {"features": spec["features"], "scenario": spec["scenario"],
+                           "expected": spec["expected"], "definitions": spec["definitions"],
+                           "spec_source": source}
     return matrix
 
 
