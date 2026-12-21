@@ -12,6 +12,7 @@ from datetime import datetime
 import hashlib
 import json
 from typing import Any
+from uuid import uuid4
 
 from db.repository import outbox_inbox_repository
 from db.repository.full_v1 import store_transaction
@@ -78,6 +79,33 @@ def _authorize_delivery(conn: Any, binding: Mapping[str, Any], tenant_id: str) -
     )
 
 
+def _recorded_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event_id: str,
+                      retry_key: str, correlation_id: str, payload: Mapping[str, Any]) -> DeliveryReceipt | None:
+    """Read an immutable prior attempt before any provider call.
+
+    Reusing an attempt id is replay, not permission to call a provider again.
+    A different binding or body is an auditable conflict and fails closed.
+    """
+    row = conn.execute(
+        """SELECT payload FROM outbox_event
+             WHERE tenant_id=%s AND id=%s AND aggregate_type='CustomerReplyDelivery'
+               AND aggregate_id=%s AND event_type='Conversation.DeliveryAttemptRecorded'""",
+        (tenant_id, attempt_id, reply_event_id),
+    ).fetchone()
+    if row is None:
+        return None
+    prior = row[0]
+    if isinstance(prior, str):
+        prior = json.loads(prior)
+    expected = {"reply_event_id": reply_event_id, "attempt_id": attempt_id,
+                "retry_key": retry_key, "correlation_id": correlation_id,
+                "payload_hash": _payload_hash(payload)}
+    if not isinstance(prior, dict) or any(prior.get(key) != value for key, value in expected.items()):
+        raise ValueError("delivery attempt replay conflict")
+    return DeliveryReceipt(prior["status"], prior.get("provider_message_id"), prior.get("provider_version"),
+                           prior["occurred_at"], prior["received_at"])
+
+
 def submit_customer_reply(
     conn: Any,
     *,
@@ -115,7 +143,39 @@ def submit_customer_reply(
     # store transaction; a handoff/revocation between them is recorded by the
     # receipt, never hidden by a long-lived row lock.
     with store_transaction(conn, tenant_id=tenant_id, actor_id=binding["owner"]["id"]):
-        _authorize_delivery(conn, binding, tenant_id)
+        recorded = _recorded_attempt(
+            conn, tenant_id=tenant_id, attempt_id=attempt_id, reply_event_id=reply_event_id,
+            retry_key=retry_key, correlation_id=correlation_id, payload=payload,
+        )
+        if recorded is not None:
+            # An UNKNOWN receipt is never a resend signal.  The optional
+            # callback is a provider receipt lookup, not a delivery callback.
+            # Its result is appended below as a reconciliation fact.
+            pass
+        else:
+            _authorize_delivery(conn, binding, tenant_id)
+    if recorded is not None:
+        if recorded.status != "UNKNOWN" or reconcile_unknown is None:
+            return recorded
+        reconciled = reconcile_unknown()
+        if reconciled is None:
+            return recorded
+        if not isinstance(reconciled, DeliveryReceipt) or reconciled.status == "UNKNOWN":
+            raise ValueError("UNKNOWN delivery reconciliation must return a final receipt")
+        _timestamp(reconciled.occurred_at, "reconciled occurred_at")
+        _timestamp(reconciled.received_at, "reconciled received_at")
+        with store_transaction(conn, tenant_id=tenant_id, actor_id=binding["owner"]["id"]):
+            outbox_inbox_repository.append_next_outbox_event(
+                conn, tenant_id=tenant_id, event_id=str(uuid4()), aggregate_type="CustomerReplyDelivery",
+                aggregate_id=reply_event_id, event_type="Conversation.DeliveryAttemptReconciled",
+                schema_version="1.0", payload={"attempt_id": attempt_id, "status": reconciled.status,
+                                                "provider_message_id": reconciled.provider_message_id,
+                                                "provider_version": reconciled.provider_version,
+                                                "occurred_at": reconciled.occurred_at,
+                                                "received_at": reconciled.received_at},
+                occurred_at=reconciled.received_at, causation_id=attempt_id, correlation_id=correlation_id,
+            )
+        return reconciled
     receipt = submit()
     if not isinstance(receipt, DeliveryReceipt):
         raise TypeError("submit must return DeliveryReceipt")

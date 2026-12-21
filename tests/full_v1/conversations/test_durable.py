@@ -1,6 +1,8 @@
 """Unit regressions for the durable adapter; SQL semantics are covered by DB acceptance."""
 from __future__ import annotations
 
+import pytest
+
 from services.conversations.durable import (
     IdentityIds, PersistentIdentityResolver, append_verified_identity, apply_handoff,
     queue_customer_reply, read_handoff_state, read_order_terms, resume_after_return, revoke_identity,
@@ -112,7 +114,7 @@ def test_durable_reply_is_blocked_by_human(monkeypatch):
                                 occurred_at="now", reply_kwargs={}) is None
 
 
-def test_durable_reply_binds_server_read_terms_for_both_public_purposes(monkeypatch):
+def test_durable_reply_requires_current_grant_before_it_can_queue_public_text(monkeypatch):
     conn = _Conn()
     ai = {"owner_revision": 1, "current_owner": {"actor_kind": "AI_AGENT"}}
     monkeypatch.setattr("services.conversations.durable.case_repository.get_case", lambda *args, **kwargs: ai)
@@ -127,10 +129,11 @@ def test_durable_reply_binds_server_read_terms_for_both_public_purposes(monkeypa
     monkeypatch.setattr("services.conversations.durable.read_order_terms", lambda *args: "server terms")
     output = AiOutput("t", "c", "REPLY", "turn", 1)
     for purpose in ("ORDER_TERMS", "COMPLAINT"):
-        assert queue_customer_reply(
-            conn, subject=Subject("t", "web", "u"), output=output, resolver=object(), event_id=f"reply-{purpose}",
-            occurred_at="now", reply_kwargs={"purpose": purpose, "read_terms": lambda *_: "untrusted"},
-        ) == "public reply"
+        with pytest.raises(PermissionError, match="reply binding"):
+            queue_customer_reply(
+                conn, subject=Subject("t", "web", "u"), output=output, resolver=object(), event_id=f"reply-{purpose}",
+                occurred_at="now", reply_kwargs={"purpose": purpose, "read_terms": lambda *_: "untrusted"},
+            )
     assert [entry["read_terms"]("t", "c", "traveler", "order") for entry in captured] == ["server terms", "server terms"]
 
 

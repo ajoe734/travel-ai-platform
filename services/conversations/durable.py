@@ -7,7 +7,7 @@ identity, revocation, ownership, order visibility, or a customer reply.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -20,6 +20,9 @@ from services.conversations.handoff import (
 )
 from services.conversations.identity_resolution import CaseView, Message, Subject, VerifiedLink
 from services.conversations.outbound import OrderTerms, ReplyAccess, prepare_reply
+from services.authorization.identity_link_reader import PostgresIdentityLinkReader
+from services.conversations.identity_link import submit_or_deliver
+from services.conversations.ownership import commit_ai_reply
 
 
 @dataclass(frozen=True)
@@ -278,8 +281,17 @@ def apply_handoff(conn: Any, *, event: HandoffEvent, work_id: str, owner: dict[s
 
 def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resolver: PersistentIdentityResolver,
                          event_id: str,
-                         occurred_at: str, reply_kwargs: dict[str, Any]) -> str | None:
-    """Render public text and append delivery intent in one transaction; no channel I/O occurs here."""
+                         occurred_at: str, reply_kwargs: dict[str, Any],
+                         reply_binding: Mapping[str, Any] | None = None) -> str | None:
+    """Render and durably queue a reply under a fresh grant and reply lease.
+
+    This is intentionally an *intent* boundary: it only appends
+    ``CustomerReplyRequested``.  Provider I/O belongs to
+    :func:`services.conversations.delivery.submit_customer_reply`, which
+    repeats both checks immediately before an attempt.  A legacy caller which
+    cannot provide the signed session/grant/thread binding is not allowed to
+    queue an AI reply.
+    """
     # The Case row serializes a reply against a concurrent human take-over.
     state = read_handoff_state(conn, tenant_id=output.tenant_id, case_id=output.case_id, for_update=True)
     if state is None or not decide_output(state, output).allowed:
@@ -296,10 +308,33 @@ def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resol
     text = prepare_reply(subject=subject, output=output, access=ReplyAccess(resolver, lambda *_: state), **kwargs)
     if text is None:
         return None
-    outbox_inbox_repository.append_next_outbox_event(
-        conn, tenant_id=output.tenant_id, event_id=event_id, aggregate_type="Case", aggregate_id=output.case_id,
-        event_type="Conversation.CustomerReplyRequested", schema_version="1.0",
-        payload={"case_id": output.case_id, "turn_id": output.turn_id, "text": text},
-        occurred_at=occurred_at, resource_revision=state.version,
+    if reply_binding is None:
+        raise PermissionError("reply binding is required for durable customer reply")
+    if (reply_binding.get("tenant_id") != output.tenant_id
+            or reply_binding.get("case", {}).get("id") != output.case_id):
+        raise PermissionError("reply binding does not match output")
+
+    def enqueue(_conn: Any, _output: AiOutput) -> str:
+        outbox_inbox_repository.append_next_outbox_event(
+            _conn, tenant_id=output.tenant_id, event_id=event_id, aggregate_type="Case", aggregate_id=output.case_id,
+            event_type="Conversation.CustomerReplyRequested", schema_version="1.1",
+            payload={"case_id": output.case_id, "turn_id": output.turn_id, "text": text,
+                     "thread_id": reply_binding["thread"]["id"],
+                     "identity_grant_id": reply_binding["identity_grant"]["id"],
+                     "owner_epoch": reply_binding["owner_epoch"]},
+            occurred_at=occurred_at, resource_revision=state.version,
+        )
+        return text
+
+    # ``PostgresIdentityLinkReader`` reads the current append-only link and
+    # session grant in this transaction. ``commit_ai_reply`` then acquires the
+    # thread advisory lock and rechecks the owner epoch before the intent is
+    # appended. Neither check accepts a process-local resolver snapshot.
+    return submit_or_deliver(
+        reply_binding, tenant_id=output.tenant_id,
+        read_current=PostgresIdentityLinkReader(conn, reply_binding),
+        perform=lambda: commit_ai_reply(
+            conn, output=output, thread=reply_binding["thread"], owner=reply_binding["owner"],
+            expected_epoch=reply_binding["owner_epoch"], enqueue=enqueue),
     )
     return text

@@ -23,6 +23,8 @@ class _Conn:
     def __init__(self, lease): self.lease, self.calls = lease, []
     def execute(self, sql, args=()):
         self.calls.append((sql, args))
+        if "FROM outbox_event" in sql:
+            return _Result(None)
         if "FROM reply_lease" in sql:
             return _Result(self.lease)
         raise AssertionError(sql)
