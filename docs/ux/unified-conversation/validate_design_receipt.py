@@ -1708,14 +1708,17 @@ def validate_receipt(
     for d_id, declared_set in deliverable_declared_reqs.items():
         actual_set = referenced_reqs_by_deliverable.get(d_id, set())
         only_in_deliverable = sorted(declared_set - actual_set)
-        if only_in_deliverable:
+        only_in_requirements = sorted(actual_set - declared_set)
+        if only_in_deliverable or only_in_requirements:
             errors.append(
                 _error(
                     "DELIVERABLE_REQUIREMENT_MISMATCH",
                     "deliverables",
-                    f"成果 {d_id} 宣告對應 {only_in_deliverable}，但這些需求未反向參照 {d_id}",
+                    f"成果 {d_id} 的需求對應不一致，僅成果宣告：{only_in_deliverable}，"
+                    f"僅需求參照：{only_in_requirements}",
                     deliverable_id=d_id,
                     unreferenced_requirements=only_in_deliverable,
+                    undeclared_requirements=only_in_requirements,
                 )
             )
 
