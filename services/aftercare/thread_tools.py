@@ -1,0 +1,76 @@
+"""已由伺服器選定的售後試算。沿用 Aftercare 的交易、原鍵、查核與收據。"""
+from copy import deepcopy
+from dataclasses import dataclass
+
+from db.repository import conversation_repository as threads
+from services.authorization.canonical_json import payload_hash
+from services.authorization.identity_link_reader import PostgresIdentityLinkReader
+from services.conversations import ownership
+from services.conversations.identity_link import authorize_current_link
+from specs.full_v1.shared.thread_scope import _time
+from .service import Aftercare, operation_key
+
+
+@dataclass(frozen=True)
+class RemedySelection:
+    binding: dict
+    preview: str
+    digest: str
+    policy_version: str
+
+
+def check_selection(selected, *, current, plan, lease, identity, execution_owner,
+                    channel_permitted, now):
+    """選擇及渠道能力由服務端重讀，旅客同意及例外批准仍由原 _claim 驗證。"""
+    b = selected.binding
+    order, source = plan["order"], plan["source"]
+    if (current != selected or channel_permitted is not True
+            or plan["operation"] not in ("RESCHEDULE", "CANCEL", "REFUND")
+            or plan["operation"] != b["purpose"] or source["operation"] != plan["operation"]
+            or selected.digest != payload_hash(plan) or source["policy_version"] != selected.policy_version
+            or order["tenant_id"] != b["tenant_id"] or order["work_id"] != b["work"]["id"]
+            or order["case_id"] != b["case"]["id"] or order["order_id"] != b["resource"]["id"]
+            or source["subject"] != dict(actor_kind="CUSTOMER", actor_id=b["subject"]["id"])
+            or order["owner_revision"] != b["owner_revision"] or order["owner"] != execution_owner["owner"]
+            or plan["actor"] != b["owner"]["id"] or _time(now) >= _time(source["expires_at"])):
+        raise PermissionError("stale aftercare selection")
+    authorize_current_link(b, tenant_id=b["tenant_id"], read_current=lambda: identity)
+    if _time(now) >= _time(identity.link["expires_at"]):
+        raise PermissionError("expired grant")
+    ownership.check_ai_submission(lease, ownership=execution_owner, binding=b,
+                                  tenant_id=b["tenant_id"], environment=b["environment"], now=now)
+
+
+class ThreadAftercare(Aftercare):
+    """每次提交使用獨立實例。reload 在同一交易內讀取當前版本、執行權與渠道能力。"""
+
+    def __init__(self, authority, provider, *, selected, reload):
+        super().__init__(authority, provider)
+        self.selected = deepcopy(selected)
+        self.reload = reload
+
+    def _claim(self, conn, actor, preview):
+        selected = self.selected
+        b = selected.binding
+        if (actor != b["owner"]["id"] or preview != selected.preview
+                or threads.scope(conn) != (b["tenant_id"], b["environment"])):
+            raise PermissionError("aftercare scope")
+        # 原服務在交易外才呼叫 provider。完成所有可能等待的鎖後再驗，拒絕會回滾整筆 claim。
+        result = super()._claim(conn, actor, preview)
+        command = result if isinstance(result, dict) else result[0]
+        lease = ownership.locked_lease(conn, b["thread"]["id"])
+        row = conn.execute("""SELECT p.preview_payload, a.business_key FROM remedy_action a
+              JOIN remedy_preview p ON (p.tenant_id,p.id)=(a.tenant_id,a.preview_id)
+              JOIN work w ON (w.tenant_id,w.id,w.case_id)=(p.tenant_id,p.work_id,p.case_id)
+              WHERE a.tenant_id=%s AND a.id=%s AND p.id=%s AND w.revision=%s
+                AND (SELECT max(sequence) FROM conversation_event
+                     WHERE tenant_id=a.tenant_id AND thread_id=%s)=%s FOR SHARE OF w""",
+              (b["tenant_id"], command["id"], preview, b["work_revision"],
+               b["thread"]["id"], b["thread_revision"])).fetchone()
+        if not row or row[1] != operation_key(row[0]["order"], row[0]["operation"], row[0]["source"]):
+            raise PermissionError("aftercare operation")
+        current, owner, permitted = self.reload(conn, deepcopy(b))
+        identity = PostgresIdentityLinkReader(conn, b).read()
+        check_selection(selected, current=current, plan=row[0], lease=lease, identity=identity,
+                        execution_owner=owner, channel_permitted=permitted, now=ownership.database_now(conn))
+        return result
