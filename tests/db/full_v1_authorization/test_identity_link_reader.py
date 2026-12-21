@@ -57,7 +57,7 @@ def _room(conn, x, *, thread, channel="WEB", status="ACTIVE"):
     return session, conversation
 
 
-def _grant(conn, x, *, session, conversation, subject=None, expires_at=END):
+def _grant(conn, x, *, session, conversation, subject=None, expires_at=END, method="OTP"):
     subject, channel_identity, link_id, proof = subject or uid(), uid(), uid(), uid()
     identity = {
         "schema_version": "1.0", "tenant_id": x["store"], "link": ref(x["store"], link_id),
@@ -72,7 +72,7 @@ def _grant(conn, x, *, session, conversation, subject=None, expires_at=END):
             "schema_version": "1.1", "tenant_id": x["store"], "challenge": ref(x["store"], uid()),
             "conversation": ref(x["store"], conversation),
             "channel_identity": ref(x["store"], channel_identity), "subject": ref(x["store"], subject),
-            "method": "OTP", "issued_at": START, "verified_at": VERIFIED, "expires_at": END,
+            "method": method, "issued_at": START, "verified_at": VERIFIED, "expires_at": END,
             "evidence_ref": ref(x["store"], proof),
         },
         "identity_grant": ref(x["store"], uid()), "case": ref(x["store"], x["case"]),
@@ -127,10 +127,14 @@ def _replay(conn, binding):
     )
 
 
-def test_reader_allows_current_scoped_grant_and_rejects_cross_store(conn, scenario):
+@pytest.mark.parametrize("method", ["OTP", "AUTHENTICATED_SESSION", "BOOKING_CONTACT"])
+def test_reader_allows_current_scoped_grant_and_rejects_cross_store(conn, scenario, method):
     actor, north, south = scenario
     with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
-        link, binding = _prepared(conn, north)
+        thread = uid()
+        session, conversation = _room(conn, north, thread=thread)
+        link = _grant(conn, north, session=session, conversation=conversation, method=method)
+        binding = _binding(link, session=session, thread=thread)
         current = authorize_current_link(binding, tenant_id=north["store"],
                                          read_current=PostgresIdentityLinkReader(conn, binding))
         assert current.link["identity_grant"] == link["identity_grant"]

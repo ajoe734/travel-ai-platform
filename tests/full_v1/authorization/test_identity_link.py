@@ -4,6 +4,7 @@ from uuid import UUID
 
 import pytest
 
+from services.authorization import identity_link_reader
 from services.conversations.identity_link import (
     CurrentIdentityLink, IdentityLinkDenied, authorize_current_link, submit_or_deliver,
 )
@@ -61,6 +62,25 @@ class Authority:
     def read(self):
         self.reads += 1
         return CurrentIdentityLink(deepcopy(self.link), self.now)
+
+
+class NoSqlConnection:
+    """Any execution here proves reader validation happened too late."""
+
+    def execute(self, *_args, **_kwargs):
+        pytest.fail("invalid identity binding reached PostgreSQL")
+
+
+@pytest.mark.parametrize("change", [
+    lambda value: value["session"].update(id="not-a-uuid"),
+    lambda value: value.update(environment="SANDBOX"),
+])
+def test_reader_rejects_invalid_or_wrong_environment_before_query(change, monkeypatch):
+    value = binding()
+    change(value)
+    monkeypatch.setattr(identity_link_reader, "scope", lambda _conn: (TENANT, "MOCK"))
+    with pytest.raises(IdentityLinkDenied):
+        identity_link_reader.PostgresIdentityLinkReader(NoSqlConnection(), value).read()
 
 
 def test_only_authorized_resource_is_visible_within_same_case():

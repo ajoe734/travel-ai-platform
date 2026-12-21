@@ -11,8 +11,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from jsonschema import ValidationError
+
 from db.repository.conversation_repository import scope
 from services.conversations.identity_link import CurrentIdentityLink, IdentityLinkDenied
+from specs.full_v1.shared.thread_scope import _validate
 
 
 class PostgresIdentityLinkReader:
@@ -35,8 +38,13 @@ class PostgresIdentityLinkReader:
 
     def read(self) -> CurrentIdentityLink:
         try:
-            tenant, _ = scope(self._conn)
+            tenant, environment = scope(self._conn)
             binding = self._binding
+            # Validate UUID-bearing references before PostgreSQL sees them and
+            # bind the request to this app-role transaction's environment.
+            _validate("Binding", binding, tenant)
+            if binding["environment"] != environment:
+                raise IdentityLinkDenied("binding environment")
             row = self._conn.execute(
                 """SELECT clock_timestamp(),
                           g.id::text,g.session_id::text,g.case_id::text,g.conversation_id::text,
@@ -73,7 +81,7 @@ class PostgresIdentityLinkReader:
                  binding["channel_identity"]["id"], binding["subject"]["id"],
                  binding["resource"]["id"], binding["purpose"]),
             ).fetchone()
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, ValueError, ValidationError):
             raise IdentityLinkDenied("identity link binding") from None
         if not row:
             raise IdentityLinkDenied("current session grant")
