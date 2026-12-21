@@ -201,7 +201,9 @@ def test_transfer_id_rejects_contradictory_mapping_for_same_remote(call):
     payload.local 寫成 B 的 local。以 A 查核時只按 id 查詢仍會取出 A 原本的
     合法事件（local=A 的 local），必須額外核對是否有其他事件也聲稱
     payload.transfer_id=A 卻指向不同 local，並一律拒絕；B 自身仍可正常查到
-    等待中、尚未接通的狀態。"""
+    等待中、尚未接通的狀態。A 的正向核對須在發起 B 前完成：交還只把 session
+    快照更新到既有收據契約認可的 ACTIVE，發起 B 會把 session 轉成
+    TRANSFERRING，不在該契約核對的狀態範圍內。"""
     ctx = _bridge_to_human_active(call)
     gateway, route, b, args = ctx["gateway"], ctx["route"], ctx["b"], ctx["args"]
 
@@ -213,11 +215,14 @@ def test_transfer_id_rejects_contradictory_mapping_for_same_remote(call):
     route = replace(route, owner_epoch=record.owner_epoch, thread_epoch=5)
     gateway.resolve = lambda *_: route
 
-    next_transfer = gateway.request_transfer(*args, "desk")
+    # 發起 B 前：A 仍可讀到自己已交還的歷史接通。
     with gateway.store.control(route) as (conn, _):
-        # 注入前：A 仍可讀到自己已交還的歷史接通，B 等待中、尚未接通。
         prior = gateway.store.attempt_evidence(conn, route, ctx["transfer"].transfer_id)
         assert prior.status == "CONNECTED" and prior.connection is not None
+
+    next_transfer = gateway.request_transfer(*args, "desk")
+    with gateway.store.control(route) as (conn, _):
+        # 注入前：B 等待中、尚未接通。
         evidence = gateway.store.attempt_evidence(conn, route, next_transfer.transfer_id)
         assert evidence.status == "REQUESTED" and evidence.connection is None
         next_local = evidence.transfer_id
