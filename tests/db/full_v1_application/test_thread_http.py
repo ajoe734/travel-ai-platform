@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
 
+import pytest
+
 from db.repository import db, full_v1, voice_repository
 from db.repository.full_v1 import thread_scope
 from services.application.http import Application, AuthenticatedContext, StaticSessionResolver
@@ -122,7 +124,8 @@ def test_line_voice_http_replay_takeover(conn, stores, app_database_url):
     assert request("timeline")[0] == 401
 
 
-def test_voice_reschedule_timeout_then_line_worker(conn, stores, app_database_url):
+@pytest.mark.parametrize("interruption", ["timeout", "disconnect"])
+def test_voice_reschedule_timeout_then_line_worker(conn, stores, app_database_url, interruption, monkeypatch):
     """已核准改期，電話執行逾時後由 LINE 查原操作，重建 worker 不重派。"""
     from db.repository.full_v1.thread_scope import issue_grant
     from services.aftercare.service import operation_key
@@ -180,8 +183,27 @@ def test_voice_reschedule_timeout_then_line_worker(conn, stores, app_database_ur
         runtime = ThreadRuntime(lambda: db.connect(app_database_url), lambda *_: True, "MOCK", turns=options)
         return Application(sessions=StaticSessionResolver({"merchant": login(x, actor)}), workbench=None, threads=runtime)
 
-    status, initial, _ = call(build(conn), "POST", path, body=dict(session_id=sid))
-    assert status == 200 and initial["status"] == "UNKNOWN"
+    if interruption == "disconnect":
+        from datetime import timedelta
+        from services.aftercare import service
+        source.replies = ["SUCCEEDED", "SUCCEEDED"]
+        submit = source.submit
+
+        def disconnect(command):
+            submit(command)
+            raise RuntimeError("channel disconnected after acceptance")
+
+        source.submit = disconnect
+        with pytest.raises(RuntimeError, match="channel disconnected"):
+            call(build(conn), "POST", path, body=dict(session_id=sid))
+        with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+            receipt, = read_tool_receipts(conn, dict(voice, thread_revision=2))
+            assert receipt.result["status"] == "ACCEPTED"
+        clock = service.clock
+        monkeypatch.setattr(service, "clock", lambda c: clock(c) + timedelta(minutes=3))
+    else:
+        status, initial, _ = call(build(conn), "POST", path, body=dict(session_id=sid))
+        assert status == 200 and initial["status"] == "UNKNOWN"
     with db.connect(app_database_url) as fresh:
         app = build(fresh)
         final = app.run_thread_worker("Bearer merchant", thread, line["session"]["id"])
