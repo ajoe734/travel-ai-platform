@@ -45,7 +45,7 @@ def test_explicit_empty_capability_table_lists_each_formal_text_capability() -> 
 
 def test_synthesized_default_is_distinct_from_explicit_empty_capability_table() -> None:
     capabilities = default_text_capabilities("LINE")
-    summary = describe_channel_support("LINE", capabilities)
+    summary = describe_channel_support("LINE")
 
     assert summary.supported_by_shared_contract is True
     assert summary.capabilities == capabilities
