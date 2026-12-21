@@ -108,8 +108,8 @@ def test_thread_cancel_rolls_back_lost_channel_and_replays_once(conn, stores):
 
 
 @pytest.mark.parametrize("purpose", ["CANCEL", "REFUND", "RESCHEDULE"])
-@pytest.mark.parametrize("initial", ["TIMEOUT", "PENDING"])
-def test_agent_aftercare_restart(conn, stores, app_database_url, purpose, initial):
+@pytest.mark.parametrize("initial", ["TIMEOUT", "PENDING", "CRASH"])
+def test_agent_aftercare_restart(conn, stores, app_database_url, purpose, initial, monkeypatch):
     from dataclasses import replace
     from db.repository import db
     from services.aftercare.service import operation_key
@@ -156,9 +156,38 @@ def test_agent_aftercare_restart(conn, stores, app_database_url, purpose, initia
         assert not read_tool_receipts(conn, b)
         assert not conn.execute("SELECT 1 FROM remedy_action WHERE business_key=%s", (key,)).fetchone()
     assert source.calls == []
-    source.replies = [initial, "SUCCEEDED"]
-    result = turn(conn, b, tool, valid)
-    assert result["status"] == ("UNKNOWN" if initial == "TIMEOUT" else "PENDING")
+    revision = 3
+    if initial == "CRASH":
+        from datetime import timedelta
+        from services.aftercare import service
+        from services.execution import thread_receipts
+        outbox = thread_receipts.outbox_inbox_repository
+        append = outbox.append_next_outbox_event
+
+        def crash_after_write(c, **kwargs):
+            append(c, **kwargs)
+            if kwargs["payload"]["result"]["status"] == "SUCCEEDED":
+                raise RuntimeError("simulated crash before commit")
+
+        source.replies = ["SUCCEEDED", "SUCCEEDED"]
+        with monkeypatch.context() as patch:
+            patch.setattr(outbox, "append_next_outbox_event", crash_after_write)
+            with pytest.raises(RuntimeError, match="simulated crash"):
+                turn(conn, b, tool, valid)
+        revision = 2
+        with full_v1.store_transaction(conn, **store):
+            result = read_tool_receipts(conn, dict(b, thread_revision=revision))[0].result
+            assert result["status"] == "ACCEPTED"
+            assert conn.execute("SELECT state FROM remedy_action WHERE id=%s",
+                                (operation["task"]["id"],)).fetchone() == ("SUBMITTED",)
+            assert conn.execute("SELECT revision,status FROM order_record WHERE id=%s",
+                                (x["order"],)).fetchone() == (operation["target_revision"], "CONFIRMED")
+        clock = service.clock
+        monkeypatch.setattr(service, "clock", lambda c: clock(c) + timedelta(minutes=3))
+    else:
+        source.replies = [initial, "SUCCEEDED"]
+        result = turn(conn, b, tool, valid)
+        assert result["status"] == ("UNKNOWN" if initial == "TIMEOUT" else "PENDING")
     assert result["operation"] == name and result["task"] == operation["task"]
     with db.connect(app_database_url) as fresh:
         source.conn = fresh
@@ -168,18 +197,18 @@ def test_agent_aftercare_restart(conn, stores, app_database_url, purpose, initia
             link.update(purpose=purpose, identity_grant=ref(x, uid()),
                         challenge=dict(link["challenge"], challenge=ref(x, uid())))
             issue_grant(fresh, link, session_id=sid)
-            voice = dict(b, thread_revision=3, session=ref(x, sid), conversation=ref(x, conversation),
+            voice = dict(b, thread_revision=revision, session=ref(x, sid), conversation=ref(x, conversation),
                          identity_grant=link["identity_grant"], channel_identity=link["identity"]["channel_identity"])
             assert read_tool_receipts(fresh, voice)[0].result == result
         assert turn(fresh, voice, tool, valid) == result
         assert source.calls == [("submit", key)]
-        if initial == "TIMEOUT":
+        if initial != "PENDING":
             with pytest.raises(PermissionError):
                 turn(fresh, voice, "receipt.lookup", lambda c, binding: (None, owner, False))
             assert source.calls == [("submit", key)]
         final = turn(fresh, voice, "receipt.lookup", valid)
         assert final["binding"] == b and final["business_key"] == key
-        if initial == "TIMEOUT":
+        if initial != "PENDING":
             assert final["status"] == "SUCCEEDED"
             assert source.calls == [("submit", key), ("lookup", key)]
             voice["thread_revision"] += 1
@@ -194,7 +223,7 @@ def test_agent_aftercare_restart(conn, stores, app_database_url, purpose, initia
                 assert fresh.execute("""SELECT refunded_amount_minor_units,reserved_amount_minor_units
                                       FROM payment WHERE tenant_id=%s AND id=%s AND order_id=%s""",
                                      (tenant, plan["order"]["payment"]["id"], x["order"])).fetchone() == (
-                                         (60, 0) if initial == "TIMEOUT" else (0, 60))
+                                         (60, 0) if initial != "PENDING" else (0, 60))
         if initial == "PENDING":
             # 既有背景 worker 帶登入身分查核。渠道重播只能看到新收據，不得再補查。
             with fresh.transaction():
@@ -227,3 +256,35 @@ def test_submit_denied_before_provider(conn, stores, purpose):
     assert not source.calls
     with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
         assert not conn.execute("SELECT 1 FROM remedy_action WHERE preview_id=%s", (chosen.preview,)).fetchone()
+
+
+@pytest.mark.parametrize("purpose", ["CANCEL", "RESCHEDULE", "REFUND"])
+def test_submit_race_uses_one_original_key(conn, stores, app_database_url, purpose):
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import copy
+    from threading import Barrier
+    from db.repository import db
+    from services.aftercare.service import operation_key
+
+    actor, x, _ = stores
+    source, selected, execution, _ = prepare(conn, stores, purpose)
+    plan = source.approved["plan"]
+    key = operation_key(plan["order"], purpose, plan["source"])
+    ready = Barrier(2)
+    source.replies = ["PENDING"]
+
+    def dispatch(_):
+        with db.connect(app_database_url) as independent:
+            boundary = copy(source)
+            boundary.conn = independent
+            ready.wait(timeout=15)
+            return submit_remedy(independent, authority=boundary, provider=boundary, selected=selected,
+                                 store_actor=actor, reload=lambda c, b: (selected, execution, True))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(dispatch, range(2))
+    assert first["id"] == second["id"]
+    assert source.calls == [("submit", key)]
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        assert conn.execute("""SELECT id::text,state FROM remedy_action WHERE tenant_id=%s
+                            AND business_key=%s""", (x["store"], key)).fetchall() == [(first["id"], "PENDING")]
