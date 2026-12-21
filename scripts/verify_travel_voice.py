@@ -271,12 +271,12 @@ def check_travel(row, data, environment, tenant):
     key = row["id"]
     issues = []
     allowed = RECEIPT_FIELDS.copy()
+    row_fields = ROW_FIELDS
     if key.startswith("UCV-"):
         allowed.update((*LINKS, "events"))
     elif key == "native_voice_media":
         allowed.update(("phone_source", "webrtc_source"))
-    row_fields = ROW_FIELDS
-    if key == "canary_recovery":
+    elif key == "canary_recovery":
         row_fields = ROW_FIELDS | {"deployment_inventory"}
         allowed.update(("retirement_decision", "assessment_id", "snapshots"))
         issues.extend(check_retirement(row, data))
@@ -343,13 +343,14 @@ def verify(sha, manifest):
                     issues.append("receipt_changed")
                 else:
                     issues.extend(check_travel(by_id[key], data, environment, scope.get("tenant_id")))
+                    if key == "canary_recovery" and not issues:
+                        decision = data["retirement_decision"]
         if issues:
             gaps[key] = issues
         else:
             checked.append(key)
-            if key == "canary_recovery":
-                decision = data["retirement_decision"]
-    return {"candidate_sha": sha, "retirement_decision": decision, "structure_complete": not gaps and not common["errors"],
+    return {"candidate_sha": sha, "retirement_decision": decision,
+            "structure_complete": not gaps and not common["errors"],
             "mode": {"simulation": "simulation", "supplier_test": "supplier_test_claim",
                      "production": "production_claim"}.get(environment, "unknown")
             if isinstance(environment, str) else "unknown",
