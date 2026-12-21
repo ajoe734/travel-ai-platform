@@ -1248,6 +1248,7 @@ def test_over_reversal_and_cross_tenant_references_preserve_ledgers_and_snapshot
         )
 
         # 1. Over-reversal on Store A (61 > remaining 60) must be rejected.
+        scope_a = check_session.switch(store_a)
         with pytest.raises(RepositoryError, match="exceed the original entry amount"):
             with check_session.command(scope_a) as ctx:
                 billing_repository.record_settlement_reversal(
@@ -1263,6 +1264,7 @@ def test_over_reversal_and_cross_tenant_references_preserve_ledgers_and_snapshot
                 )
 
         # 2. Cross-tenant original settlement entry from Store B must be rejected.
+        scope_b = check_session.switch(store_b)
         with pytest.raises(RepositoryError, match="original settlement entry not found"):
             with check_session.command(scope_b) as ctx:
                 billing_repository.record_settlement_reversal(
