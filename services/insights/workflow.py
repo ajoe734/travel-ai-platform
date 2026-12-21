@@ -227,6 +227,12 @@ def launch_improvement_work(
         raise _err("IMPROVEMENT_EXPIRED")
     if not evidence_refs and not hypothesis_refs:
         raise _err("PROPOSAL_EVIDENCE_OR_HYPOTHESIS_REQUIRED")
+    try:
+        repo.validate_proposal_evidence_refs_syntax(
+            tenant_id=tenant_id, case_id=case_id, evidence_refs=evidence_refs,
+        )
+    except ValueError as exc:
+        raise _err(str(exc)) from exc
     if not cost_impact or not shared_resource_impact:
         raise _err("COST_AND_SHARED_RESOURCE_IMPACT_REQUIRED")
     try:
@@ -302,6 +308,12 @@ def launch_improvement_work(
         if case_row is None:
             raise _err("CASE_NOT_FOUND")
         owner_revision = case_row[0]
+        try:
+            repo.verify_proposal_evidence_refs(
+                conn, tenant_id=tenant_id, case_id=case_id, evidence_refs=evidence_refs,
+            )
+        except ValueError as exc:
+            raise _err(str(exc)) from exc
 
         work_id = str(uuid.uuid4())
         work = work_repository.create_work(
@@ -779,4 +791,7 @@ def review_improvement_effect(
         decisions=state["decisions"],
         authorizations=state["authorizations"],
         observation_view=observation_view,
+        source_channels=state.get("source_channels"),
+        verified_proposal_evidence_refs=state.get("verified_proposal_evidence_refs"),
+        unverified_proposal_evidence_refs=state.get("unverified_proposal_evidence_refs"),
     )

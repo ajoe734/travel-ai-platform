@@ -215,6 +215,12 @@ class InsightService:
             raise InsightError("INSIGHT_REPRODUCIBILITY_METADATA_REQUIRED")
         if not all(isinstance(value, dict) and value for value in (numerator, denominator, coverage)):
             raise InsightError("INSIGHT_MEASURE_STRUCTURE_REQUIRED")
+        try:
+            repo.verify_proposal_evidence_refs(
+                conn, tenant_id=tenant_id, case_id=case_id, evidence_refs=evidence_refs,
+            )
+        except ValueError as exc:
+            raise InsightError(str(exc)) from exc
         item = dict(tenant_id=tenant_id, case_id=case_id, query_version=query_version,
                     metric_key=metric_key, period_start=period_start, period_end=period_end,
                     numerator=numerator, denominator=denominator, coverage=coverage,
@@ -232,6 +238,12 @@ class InsightService:
             raise InsightError("COST_AND_SHARED_RESOURCE_IMPACT_REQUIRED")
         for item in required_material:
             _required_key(item)
+        try:
+            repo.verify_proposal_evidence_refs(
+                conn, tenant_id=tenant_id, case_id=case_id, evidence_refs=evidence_refs,
+            )
+        except ValueError as exc:
+            raise InsightError(str(exc)) from exc
         return repo.create_proposal(conn, tenant_id=tenant_id, proposal_id=_id(proposal_id), case_id=case_id, work_id=work_id,
             insight_id=insight_id, evidence_refs=evidence_refs, hypothesis_refs=hypothesis_refs, content_diff=content_diff,
             cost_impact=cost_impact, shared_resource_impact=shared_resource_impact, required_material=required_material)

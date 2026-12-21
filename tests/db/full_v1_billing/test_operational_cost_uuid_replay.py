@@ -133,3 +133,40 @@ def test_shared_lock(conn, app_database_url, tenant_a, case_factory, provider_on
             assert future.result(timeout=12) == first
         assert waiting == ("advisory",)
     assert len(_rows(conn, tenant_a)) == 1
+
+
+def test_evidence_session_uuid_replay_and_conflict(conn, tenant_a, case_factory):
+    case = case_factory(tenant_a)
+    s1, s2 = str(uuid4()), str(uuid4())
+    args = _cost(tenant_a, case)
+    pending = _record(
+        conn, args, cost_status="INCOMPLETE", quantity="2.00",
+        amount_minor_units=None, currency=None, currency_scale_ref=None,
+        provider_usage_ref=None, evidence={"session_id": s1.upper(), "actual": False},
+    )
+    assert pending["evidence"]["session_id"] == s1
+    assert _record(
+        conn, args, cost_status="INCOMPLETE", quantity="2.00",
+        amount_minor_units=None, currency=None, currency_scale_ref=None,
+        provider_usage_ref=None, evidence={"session_id": s1.replace("-", ""), "actual": False},
+    ) == pending
+
+    for bad_ev in ({"session_id": s2}, {}):
+        with pytest.raises(IdempotencyConflict):
+            _record(
+                conn, args, cost_status="INCOMPLETE", quantity="2.00",
+                amount_minor_units=None, currency=None, currency_scale_ref=None,
+                provider_usage_ref=None, evidence=bad_ev,
+            )
+        with pytest.raises(IdempotencyConflict):
+            _record(conn, args, evidence=bad_ev)
+    assert len(_rows(conn, tenant_a)) == 1
+
+    final = _record(conn, args, evidence={"session_id": s1.replace("-", ""), "actual": True})
+    assert final["supersedes_cost_id"] == pending["id"]
+    assert final["evidence"]["session_id"] == s1
+    assert len(_rows(conn, tenant_a)) == 2
+    assert _record(conn, args, evidence={"session_id": s1.upper(), "actual": True}) == final
+    with pytest.raises(IdempotencyConflict):
+        _record(conn, args, evidence={"session_id": s2, "actual": True})
+    assert len(_rows(conn, tenant_a)) == 2

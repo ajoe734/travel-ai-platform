@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 import psycopg
 
@@ -58,12 +59,49 @@ def _lock_keys(conn: psycopg.Connection, *keys: str) -> None:
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
 
 
+def _evidence_session_key(evidence: Any) -> tuple[type, Any] | None:
+    if isinstance(evidence, str):
+        try:
+            evidence = json.loads(evidence)
+        except ValueError:
+            return None
+    if not isinstance(evidence, dict):
+        return None
+    raw = evidence.get("session_id")
+    if raw is None:
+        return None
+    if isinstance(raw, UUID):
+        return (str, str(raw))
+    if isinstance(raw, str):
+        try:
+            return (str, str(UUID(raw)))
+        except ValueError:
+            return (str, raw)
+    return (type(raw), raw)
+
+
+def _normalize_evidence_session(evidence: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(evidence, dict) or "session_id" not in evidence:
+        return evidence
+    raw = evidence["session_id"]
+    if isinstance(raw, UUID):
+        return {**evidence, "session_id": str(raw)}
+    if isinstance(raw, str):
+        try:
+            canonical = str(UUID(raw))
+        except ValueError:
+            return evidence
+        if canonical != raw:
+            return {**evidence, "session_id": canonical}
+    return evidence
+
+
 def _same_cost(result: dict[str, Any], expected: tuple[Any, ...]) -> bool:
     actual = (result["case_id"], result["order_id"],
               result["request_hash"], result["cost_kind"], result["outcome"], result["cost_status"],
               result["manual_remediation"], Decimal(str(result["quantity"])), result["unit"],
               result["amount_minor_units"], result["currency"], result["currency_scale_ref"],
-              result["provider_usage_ref"])
+              result["provider_usage_ref"], _evidence_session_key(result["evidence"]))
     return actual == (*expected[:7], Decimal(str(expected[7])), *expected[8:])
 
 
@@ -347,6 +385,8 @@ def record_operational_cost(
         "SELECT %s::uuid::text, %s::uuid::text, %s::uuid::text",
         (tenant_id, case_id, order_id),
     ).fetchone()
+    incoming_evidence = _normalize_evidence_session(evidence)
+    incoming_session = _evidence_session_key(incoming_evidence)
     final_key = f"{business_key}:final"
     _lock_keys(
         conn,
@@ -368,7 +408,8 @@ def record_operational_cost(
     if existing is not None:
         result = _row(_COST_COLUMNS, existing)
         expected = (case_id, order_id, request_hash, cost_kind, outcome, cost_status, manual_remediation,
-                    quantity, unit, amount_minor_units, currency, currency_scale_ref, provider_usage_ref)
+                    quantity, unit, amount_minor_units, currency, currency_scale_ref, provider_usage_ref,
+                    incoming_session)
         if not _same_cost(result, expected):
             # Provider final usage corrects an immutable INCOMPLETE evidence row
             # by appending one linked ACTUAL row; it never rewrites or re-bills it.
@@ -377,10 +418,12 @@ def record_operational_cost(
                     result["case_id"], result["order_id"],
                     result["request_hash"], result["cost_kind"], result["outcome"],
                     result["manual_remediation"], Decimal(str(result["quantity"])), result["unit"],
+                    _evidence_session_key(result["evidence"]),
                 )
                 incoming_identity = (
                     case_id, order_id, request_hash, cost_kind,
                     outcome, manual_remediation, Decimal(str(quantity)), unit,
+                    incoming_session,
                 )
                 if (correction_identity != incoming_identity
                         or (result["provider_usage_ref"] is not None
@@ -411,7 +454,7 @@ def record_operational_cost(
                         ON CONFLICT DO NOTHING RETURNING {', '.join(_COST_COLUMNS)}""",
                     (tenant_id, cost_id, case_id, order_id, final_key, request_hash, cost_kind, outcome,
                      cost_status, manual_remediation, quantity, unit, amount_minor_units, currency,
-                     currency_scale_ref, provider_usage_ref, occurred_at, json.dumps(evidence), result["id"]),
+                     currency_scale_ref, provider_usage_ref, occurred_at, json.dumps(incoming_evidence), result["id"]),
                 ).fetchone()
                 if row is not None:
                     return _row(_COST_COLUMNS, row)
@@ -434,7 +477,7 @@ def record_operational_cost(
             RETURNING {', '.join(_COST_COLUMNS)}""",
         (tenant_id, cost_id, case_id, order_id, business_key, request_hash, cost_kind, outcome,
          cost_status, manual_remediation, quantity, unit, amount_minor_units, currency,
-         currency_scale_ref, provider_usage_ref, occurred_at, json.dumps(evidence)),
+         currency_scale_ref, provider_usage_ref, occurred_at, json.dumps(incoming_evidence)),
     ).fetchone()
     return _row(_COST_COLUMNS, row)
 
@@ -473,11 +516,44 @@ def cost_summary_by_outcome(
                          WHERE human.tenant_id=p.tenant_id AND human.case_id=p.case_id
                            AND human.occurred_at < %s
                            AND (human.manual_remediation OR human.cost_kind='HUMAN')
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM outbox_event oe
+                         WHERE oe.tenant_id=p.tenant_id AND oe.aggregate_type='Case'
+                           AND oe.aggregate_id=p.case_id AND oe.event_type='Conversation.TAKEOVER'
+                           AND oe.occurred_at < %s
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM thread_case tc
+                         JOIN outbox_event oe ON oe.tenant_id=tc.tenant_id
+                           AND oe.aggregate_type='Thread' AND oe.aggregate_id=tc.thread_id
+                           AND oe.event_type='Thread.LeaseEvent'
+                         WHERE tc.tenant_id=p.tenant_id AND tc.case_id=p.case_id
+                           AND oe.occurred_at < %s
+                           AND oe.payload->>'state' IN ('HUMAN_REQUESTED', 'HUMAN_QUEUED', 'HUMAN_ACTIVE', 'AI_RESUME_PENDING')
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM thread_case tc
+                         JOIN conversation_event ce ON ce.tenant_id=tc.tenant_id AND ce.thread_id=tc.thread_id
+                         JOIN case_conversation cc
+                           ON (cc.tenant_id, cc.case_id, cc.conversation_id)
+                            = (tc.tenant_id, tc.case_id, ce.conversation_id)
+                         WHERE tc.tenant_id=p.tenant_id AND tc.case_id=p.case_id
+                           AND ce.event_type='HUMAN_RESPONSE'
+                           AND (ce.case_id IS NULL OR ce.case_id=p.case_id)
+                           AND (ce.envelope->>'occurred_at')::timestamptz < %s
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM voice_session vs
+                         JOIN voice_transfer vt ON vt.tenant_id=vs.tenant_id AND vt.session_id=vs.id
+                         WHERE vs.tenant_id=p.tenant_id AND vs.case_id=p.case_id
+                           AND vt.status='CONNECTED'
+                           AND vt.updated_at < %s
                      )) AS automatic_success_case_count
            FROM period_costs
            GROUP BY outcome, cost_status, currency, currency_scale_ref
            ORDER BY outcome, cost_status, currency, currency_scale_ref""",
-        (tenant_id, period_start, period_end, period_end, period_end),
+        (tenant_id, period_start, period_end, period_end, period_end, period_end, period_end, period_end, period_end),
     ).fetchall()
     return {
         "period_start": period_start,
