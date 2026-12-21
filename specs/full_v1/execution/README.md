@@ -446,3 +446,29 @@ latest_events 包含同案其他 Work、同意或批准事件時，舊 _message_
 - [程式錨點 hosted run](https://github.com/ajoe734/travel-ai-platform/actions/runs/50732098864)
   尚在排隊。trusted_execution、operation_once、durable_gap 整合缺口沿用前節。
   #316 尚未合入，售後共用契約待協調。未驗真實 SDK、供應商、瀏覽器與部署，未交審。
+
+### context_policy｜可見訊息未變時也要核對主線版本
+
+基線 `18de59452605af85fa364aeade232b9a5efc2538`，修正與測試
+`6ea73bf0c60c1694246040b074da13d7395a6243`。若兩次讀取之間新增內部事件，
+即使 current 回傳舊快照、可見文字參照也未改變，ResponsesModel 送出前仍須拒絕。
+read_agent_events 在主線鎖內與 booking_receipt_history 共用
+db/repository/execution_repository.py 的 assert_thread_revision。
+
+- 沿用「檢查環境與界線」命令與環境。基線加入最小案例執行
+  `python -m pytest -q tests/full_v1/execution/test_travel_tools.py -k checks_thread_revision --tb=short --disable-warnings`，
+  版本前進未拒絕，1 失敗、1 通過，exit 1。修正後移除篩選，26 通過，exit 0。
+  使用合成主線查詢結果與 SDK，驗證過期時零次呼叫、版本一致時一次。
+- 六目錄與 ownership、knowledge 共 809 通過，exit 0。三個 DB 目錄 207 略過，
+  exit 0，缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL。test_agent_replay.py 已加入
+  真實 repository 寫入內部收據後新舊版本的對照，尚未驗證 PostgreSQL。
+- 隔離加入 #316 `8a920bfe2a3c1fe66858f276f51e412686834bfb` 的兩個檔案，
+  同跑 test_agent_orchestration.py 與 test_travel_tools.py，60 通過，exit 0。
+  validate_repository、check_secret_hygiene、eng09_preflight、full_v1_inventory、
+  inventory unittest、兩項 Node 檢查、git diff --check 均 exit 0。
+- 全倉非 DB 加 `--tb=short` 為 3563 通過、24 失敗，exit 1。隔離 dev
+  `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 的 gateway_contract 為 32 通過、
+  24 失敗，exit 1。排序 FAILED 清單的 diff exit 0，仍見 RECEIPT_MISSING。
+  #316 尚未合入，售後 AgentOutput 與 check_tool_result 仍待共用契約寫入者協調。
+  trusted_execution、operation_once、durable_gap 未完成整合，未驗真實模型、供應商、
+  瀏覽器、部署或外部驗收。
