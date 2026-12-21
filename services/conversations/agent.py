@@ -2,15 +2,15 @@
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
-from uuid import uuid4
 
-from db.repository import conversation_repository as threads, execution_repository, outbox_inbox_repository
+from db.repository import conversation_repository as threads, execution_repository
 from services.aftercare.thread_tools import AgentAftercare, operation_key
 from services.authorization.canonical_json import payload_hash
 from services.authorization.identity_link_reader import PostgresIdentityLinkReader
 from services.authorization.temporal import parse_timestamp
+from services.execution.thread_receipts import record_result
 from services.fulfillment import service as fulfillment
-from specs.full_v1.shared.thread_scope import PROPOSAL_TOOL_BY_OPERATION, check_agent_output, check_tool_result
+from specs.full_v1.shared.thread_scope import PROPOSAL_TOOL_BY_OPERATION, check_agent_output
 from specs.full_v1.shared.validation import check_operation_snapshot
 from . import ownership
 from .context import ScopedEvent, ScopedReceipt, build_agent_context
@@ -145,40 +145,6 @@ class _Reconcile(_Booking):
         return self.guard(conn, task, lambda: verify(conn, tenant_id, task))
 
 
-def _append_receipt(conn, row):
-    result = row.result
-    b = result["binding"]
-    thread, tenant = b["thread"]["id"], b["tenant_id"]
-    if threads.lock_thread(conn, thread) != (tenant, b["environment"]):
-        raise ValueError("thread scope")
-    history = threads._history(conn, tenant, b["environment"], thread)
-    digest = payload_hash(result)
-    for event in history["events"]:
-        if event["event_id"] == result["receipt"]["id"]:
-            if event["event_type"] != "TOOL_RECEIPT" or event["content_hash"] != digest:
-                raise ValueError("receipt conflict")
-            return
-    account = _only(r["account"] for r in history["conversations"] if r["conversation"] == b["conversation"])
-    position = max((e["channel_sequence"] for e in history["events"] if e["session"] == b["session"]), default=0)
-    now = ownership.database_now(conn)
-    sequence = history["revision"] + 1
-    event = dict(schema_version="1.1", tenant_id=tenant, event_id=result["receipt"]["id"],
-                 event_type="TOOL_RECEIPT", visibility="internal", retention="RETAINED",
-                 content_ref=result["receipt"], content_hash=digest, sequence=sequence,
-                 aggregate_version=sequence, channel_sequence=position + 1, occurred_at=now, received_at=now,
-                 actor=dict(actor_kind="AI_AGENT", actor_id=b["owner"]["id"]), causation_id=None,
-                 correlation_id=result["task"]["id"], operation="booking.create" if result["operation"] == "book" else result["operation"],
-                 **{k: b[k] for k in ("session", "case", "work", "identity_grant", "owner_epoch", "owner_revision")},
-                 **{k: result[k] for k in ("task", "business_key", "request_hash", "proposal", "proposal_revision")})
-    if threads.append_event(conn, thread_id=thread, account_id=account["id"],
-                            expected_revision=sequence - 1, event=event) != "CREATED":
-        raise ValueError("receipt append")
-    outbox_inbox_repository.append_next_outbox_event(
-        conn, tenant_id=tenant, event_id=str(uuid4()), aggregate_type="Thread", aggregate_id=thread,
-        event_type="Thread.ToolResult", schema_version="1.1", occurred_at=now, causation_id=event["event_id"],
-        correlation_id=event["correlation_id"], payload=dict(result=result, accepted=row.accepted, operation=row.operation))
-
-
 def _match_remedy(conn, command, proposal, operation):
     b = proposal["binding"]
     task = execution_repository.get_execution_task(conn, tenant_id=b["tenant_id"], task_id=operation["task"]["id"])
@@ -272,14 +238,7 @@ def run_turn(*, transaction, read, model, holder, read_tool=None, aftercare=None
             _match(task, proposal, operation)
         else:
             _match_remedy(conn, task, proposal, operation)
-        ref = dict(tenant_id=b["tenant_id"], id=str(attempt_id))
-        result = dict(schema_version="1.1", tenant_id=b["tenant_id"], status=status, receipt=ref,
-                      evidence_ref=dict(ref, id=str(evidence["id"])) if evidence else ref,
-                      **{k: proposal[k] for k in ("binding", "proposal", "proposal_revision", "request_hash")},
-                      **{k: operation[k] for k in ("task", "operation", "business_key")})
-        check_tool_result(result, accepted=proposal, operation=operation, **scope)
-        _append_receipt(conn, ScopedReceipt(b, result, proposal, operation))
-        return result
+        return record_result(conn, proposal, operation, attempt_id, status, evidence)
 
     if expected != "book":
         if aftercare is None:

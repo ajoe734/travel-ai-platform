@@ -50,12 +50,12 @@ def prepare(conn, stores, purpose="CANCEL"):
     execution = dict(schema_version="1.0", tenant_id=tenant, scope="EXECUTION", case=b["case"],
                      work=b["work"], owner_revision=0, owner=dict(actor_kind="AI_AGENT", actor_id=owner))
 
-    return source, selected, execution
+    return source, selected, execution, link["identity"]
 
 
 def test_thread_cancel_rolls_back_lost_channel_and_replays_once(conn, stores):
     actor, x, _ = stores
-    source, selected, execution = prepare(conn, stores)
+    source, selected, execution, _ = prepare(conn, stores)
     b = selected.binding
     tenant, thread, owner = x["store"], b["thread"]["id"], source.actor
 
@@ -118,7 +118,7 @@ def test_agent_aftercare_restart(conn, stores, app_database_url, purpose, initia
     from services.conversations.context import read_tool_receipts
 
     actor, x, _ = stores
-    source, chosen, owner = prepare(conn, stores, purpose)
+    source, chosen, owner, _ = prepare(conn, stores, purpose)
     b = chosen.binding
     tenant, plan = x["store"], source.approved["plan"]
     key = operation_key(plan["order"], purpose, plan["source"])
@@ -195,3 +195,35 @@ def test_agent_aftercare_restart(conn, stores, app_database_url, purpose, initia
                                       FROM payment WHERE tenant_id=%s AND id=%s AND order_id=%s""",
                                      (tenant, plan["order"]["payment"]["id"], x["order"])).fetchone() == (
                                          (60, 0) if initial == "TIMEOUT" else (0, 60))
+        if initial == "PENDING":
+            # 既有背景 worker 帶登入身分查核。渠道重播只能看到新收據，不得再補查。
+            with fresh.transaction():
+                fresh.execute("SELECT set_config('app.actor_id',%s,false)", (actor,))
+            observation = Aftercare(source, source).reconcile(fresh, tenant_id=tenant, action=operation["task"]["id"])
+            assert observation["state"] == "SUCCEEDED"
+            voice["thread_revision"] += 1
+            assert turn(fresh, voice, "receipt.lookup", valid)["status"] == "SUCCEEDED"
+            assert source.calls == [("submit", key), ("lookup", key)]
+
+
+@pytest.mark.parametrize("purpose", ["CANCEL", "RESCHEDULE", "REFUND"])
+def test_submit_denied_before_provider(conn, stores, purpose):
+    from dataclasses import replace
+    actor, x, _ = stores
+    source, chosen, execution, identity = prepare(conn, stores, purpose)
+    b = chosen.binding
+    for change in (dict(demand_revision=2), dict(owner_revision=1), dict(owner_epoch=2),
+                   dict(case_revision=2), dict(work_revision=2), dict(resource=ref(x, x["case"]))):
+        current = replace(chosen, binding=dict(b, **change))
+        with pytest.raises((ValueError, PermissionError)):
+            submit_remedy(conn, authority=source, provider=source, selected=current, store_actor=actor,
+                          reload=lambda c, binding: (current, execution, True))
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        full_v1.append_identity(conn, dict(identity, status="REVOKED", revision=2,
+                                           revocation=ref(x, uid())), case_id=x["case"])
+    with pytest.raises(PermissionError):
+        submit_remedy(conn, authority=source, provider=source, selected=chosen, store_actor=actor,
+                      reload=lambda c, binding: (chosen, execution, True))
+    assert not source.calls
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        assert not conn.execute("SELECT 1 FROM remedy_action WHERE preview_id=%s", (chosen.preview,)).fetchone()

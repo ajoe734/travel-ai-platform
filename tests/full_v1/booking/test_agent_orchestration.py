@@ -11,6 +11,7 @@ from jsonschema import ValidationError
 
 from services.authorization.errors import AuthorizationError
 from services.conversations import agent, ownership
+from services.execution import thread_receipts
 from services.conversations.context import ScopedEvent, ScopedReceipt
 from services.conversations.identity_link import CurrentIdentityLink
 from tests.full_v1.booking import test_quote_revision as booking
@@ -90,7 +91,7 @@ def run(monkeypatch):
     monkeypatch.setattr(agent.threads, "lock_thread", lambda c, t: agent.threads.scope(c))
     monkeypatch.setattr(agent.threads, "_history", lambda *args: history)
     monkeypatch.setattr(agent.threads, "append_event", append)
-    monkeypatch.setattr(agent.outbox_inbox_repository, "append_next_outbox_event",
+    monkeypatch.setattr(thread_receipts.outbox_inbox_repository, "append_next_outbox_event",
                         lambda c, **kw: writes.append(kw["payload"]))
 
     def turn(output, change=lambda: None):

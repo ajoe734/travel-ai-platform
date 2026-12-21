@@ -652,3 +652,21 @@ def assert_agent_revisions(conn, binding):
     if row != (binding["case_revision"], binding["demand_revision"],
                binding["owner_revision"], binding["work_revision"]):
         raise ValueError("stale case or work")
+
+
+def accepted_thread_operation(conn, *, tenant_id, task_id):
+    """Agent 受理事件以原 task ID 識別。非渠道任務沒有此事件。"""
+    rows = conn.execute(
+        """SELECT e.envelope->>'content_hash', o.payload
+           FROM conversation_event e LEFT JOIN outbox_event o
+             ON (o.tenant_id,o.aggregate_id,o.causation_id,o.correlation_id)
+              = (e.tenant_id,e.thread_id,e.id,e.task_id)
+            AND o.aggregate_type='Thread' AND o.event_type='Thread.ToolResult'
+            AND o.schema_version='1.1'
+           WHERE e.tenant_id=%s AND e.task_id=%s AND e.id=e.task_id
+             AND e.event_type='TOOL_RECEIPT'""", (tenant_id, task_id)).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1 or not rows[0][1]:
+        raise ValueError("missing or ambiguous accepted receipt")
+    return rows[0]

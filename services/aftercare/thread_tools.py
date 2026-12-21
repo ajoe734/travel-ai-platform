@@ -155,7 +155,5 @@ class AgentAftercare(_ThreadAftercare):
         ownership.check_ai_submission(lease, ownership=owner, binding=b, tenant_id=b["tenant_id"],
                                       environment=b["environment"], now=ownership.database_now(conn))
 
-    def _finish(self, conn, command, attempt, receipt):
-        outcome = super()._finish(conn, command, attempt, receipt)
-        self.receipt = self.record(conn, command, attempt[0], outcome["state"], None)
-        return outcome
+    def _record_observation(self, conn, command, attempt_id, state):
+        self.receipt = self.record(conn, command, attempt_id, state, None)

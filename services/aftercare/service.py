@@ -13,6 +13,7 @@ from services.authorization.repository import PostgresAuthorizationRepository
 from db.repository.outbox_inbox_repository import append_outbox_event
 from services.authorization.canonical_json import payload_hash
 from services.billing.results import tenant
+from services.execution.thread_receipts import project_remedy
 from services.billing.settlement import settle_refund
 from .decision import MESSAGES, apply_policy, authorize, check, evaluate, instant, observe
 
@@ -339,6 +340,7 @@ class Aftercare:
         notification(conn, action, "PENDING", receipt)
         event(conn, action, task["revision"], "SUCCEEDED",
               dict(payload, notify=True, actor=actor, projection_revision=revision, evidence_ref=evidence_ref))
+        project_remedy(conn, command, uid(), "SUCCEEDED")
         return dict(id=action, state="SUCCEEDED")
 
     def reconcile(self, conn, *, tenant_id, action):
@@ -359,8 +361,8 @@ class Aftercare:
     def _check_lookup(self, conn, command, state, task_status):
         """渠道發起查核時，在原租約交易內重驗渠道權限。"""
 
-    def _finish(self, conn, command, attempt, receipt):
-        return finish(conn, command, attempt, receipt)
+    def _record_observation(self, conn, command, attempt_id, state):
+        project_remedy(conn, command, attempt_id, state)
 
     def _call(self, conn, command, attempt, lookup):
         try:
@@ -368,7 +370,9 @@ class Aftercare:
         except OSError:
             receipt = None
         with self._transaction(conn, command["plan"]["order"]["tenant_id"]):
-            return self._finish(conn, command, attempt, receipt)
+            outcome = finish(conn, command, attempt, receipt)
+            self._record_observation(conn, command, attempt[0], outcome["state"])
+            return outcome
 
 
 def claim_attempt(conn, command, lookup):
