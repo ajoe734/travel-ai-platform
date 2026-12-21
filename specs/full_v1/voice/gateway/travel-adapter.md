@@ -1,0 +1,22 @@
+# FV1-VOICE-GATEWAY 開發交付紀錄
+
+本卡以 UCV-08（Travel 20d55580c830a55f6616b92825ba7850fe0ca8d8）為基線，接續 FV1-VOICE、ENG-10、DRTS-VOICE-REUSE-01、AOH-03、AOH-06。對照 F04、F05、V1-AT-015～019、035、058～059、UCV-AT-001～003、005～009。原始 DRTS 參照為 5dc60feff7d3b0c087433b3a985906cf35c091de，沿用 [契約與能力盤點](upstream-gaps.json) 的獨立 Gateway 邊界，未抽取 DRTS 程式或引入新套件。
+
+## 使用方式與權威來源
+
+由可信 ingress 在原案呼叫 VoiceService.create_thread_bound_session 和 start_session，經既有驗身流程核發 session_grant。每個 Gateway 註冊一個 TravelGateway，注入租戶白名單、resolve 與 GatewayStore。resolve 只從當前已驗證渠道連線取得 VoiceRoute，拒絕由來電號碼、語音或模型參數選擇身分。GatewayStore.transaction 開啟該據點與登入者的短 store_transaction。segment 依可信來源事件讀取已核實的 Segment，agent_options 提供當前 View、read_tool、holder 及既有 worker 或售後 runtime。resume_reader 只從本地授權來源重讀交還證據。這些都是伺服端接線點，不能從 webhook 反序列化。
+
+| 驗收項 | 實作與觸發情境 | 可重跑證據及限制 |
+| --- | --- | --- |
+| voice_binding | services/voice/gateway.py 的 connect、ingest、reconnect 逐次比對已准入 route。gateway_store.py 的 _lock 核對 Thread、channel_session、voice_session、session_grant 與最新 identity_link。會話代次、Gateway owner epoch 和 Thread lease 分開。非同步附件仍走 receive_asynchronous_media。 | test_travel_gateway.py 的 foreign_event、identity_switch 和 reconnect。正式 PG 的原生電話 transport 受 0006 限制，見下。 |
+| barge_in | Gateway 停止舊回覆，record 中斷未播完的播放，_turn 拒絕被插話取代的回合。correct 才提高需求版本。訂位須再經 booking_confirmation、verify_consent 與可信決策快照，含日期時區、總價幣別與完整退改條件。人工未接沿用 transfer_followup。接通須保存真實橋接證據，交還須核對相同 transfer、已驗證 PBX CLAIM、登入者 RETURN 及五類 RESUME 讀取。 | test_travel_gateway_pg.py 覆蓋等候、改口、未接、接通、交還及重連。Thread 服務負責驗證並寫入 REQUEST、CLAIM，attempt 使用本地 transfer UUID。暫停授權時拒絕接手。 |
+| media_rights | 告知和錄音決定分開。拒錄仍可通話。語音回合的逐字稿參照需同時符合 Gateway 與 Travel 政策。VoiceGateway.Media outbox 只留識別、語言、可信度、時序與收據關聯，不存原文或音檔。播放時由 access 重讀當前角色、用途、案件、保留期限與錄音狀態。付款僅由既有安全連結流程處理。 | test_separate_media_rights、test_denied_recording_live_turn_and_barge_in。未連真實音檔庫。 |
+| gateway_tests | gateway_tools 投影共用目錄，所有業務工具進入 run_turn。Thread.ToolResult 與 TOOL_RECEIPT 由原執行層寫入。語音回傳同一 receipt_id、結果與 call_id。UNKNOWN 保持未知。斷線後文字端只用 receipt.lookup。 | test_receipt_survives_barge_in_and_reconnect 模擬 PG snapshot。test_voice_submission_then_line_lookup_reads_same_receipt 使用正式 repository、合成售後來源、WebRTC 契約握手，檢查 LINE 的 receipt 與一次 submit。 |
+
+## 驗證與缺件
+
+開發環境 Linux、Python 3.12、db/requirements.txt。執行 python3 scripts/validate_repository.py、python3 -m pytest tests --ignore=tests/db -q、python3 -m pytest tests/full_v1/voice -q、git diff --check。Hosted Ubuntu 24.04 依 repository-validation.yml 執行 PostgreSQL 16 migration lifecycle 及 pytest tests/db -v。版本、退出碼及實測計數隨同一 SHA 的分支檢查及機器交接紀錄核對。先前 anchor 的檢查不代替後續版本。
+
+- 0006_voice_multimedia_handoff.up.sql 的 voice_session.transport 限 WEBRTC、SIP_TEST。GatewayStore 嚴格比對原生 transport，拒絕將 SIP_TRUNK 或 PBX_ARI_EXTERNAL_MEDIA 冒充其中任一值。需 Supervisor 指定 migration 單一寫入者及版號，才可開通原生電話落庫。預設 connector 拒絕未配置 WebRTC 和 SIP；測試注入 MOCK 能力，只驗契約。
+- VOICE-E2E-TRAVEL-01 需取得書面重用授權、測試租戶與角色、商家同意和保留政策、實名測試號碼與 carrier trunk、PJSIP 及 ARI/ExternalMedia 端點、真人佇列、WebRTC 信令與 ICE/TURN、原生雙工 provider 帳號及可追溯媒體證據。分環境核實編解碼、時序、重撥、拒錄、播放與實際轉接。SIP_TEST、loopback 和合成接聽不能列為真實驗收。
+- 未部署，未操作真實交易。沿用既有版本與授權邊界，未新增執行成本。真實通話、媒體與儲存費率待供應商核實。退出時停用新准入並保留原 Thread、收據與查核，恢復時重驗授權及原操作，禁止重送。Gateway 的連線狀態仍由原邊界在程序內管理，程序重啟後需重新驗身，不得由歷史紀錄推定仍在通話。
