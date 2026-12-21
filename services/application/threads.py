@@ -149,7 +149,7 @@ class ThreadRuntime:
             visible.add("internal")
         if restricted:
             visible.add("restricted")
-        viewer = ViewerAccess(context.tenant_id, context.actor["actor_id"],
+        viewer = ViewerAccess(tenant_id=context.tenant_id, viewer_id=context.actor["actor_id"],
             allowed_visibilities=frozenset(visible), can_view_internal_notes=internal,
             can_view_pii="threads:pii" in caps, can_view_transcript="threads:transcript" in caps,
             can_play_audio=audio, audio_access_purpose="CASE_REVIEW" if audio else None,

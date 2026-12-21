@@ -193,7 +193,7 @@ def test_voice_reschedule_timeout_then_line_worker(conn, stores, app_database_ur
     assert source.calls == [("submit", key), ("lookup", key)]
 
 
-def test_signed_line_voice_line_quote_and_delivery(conn, stores, app_database_url):
+def test_signed_line_voice_line_quote_and_delivery(conn, stores, app_database_url, admin_database_url):
     import json
     from unittest.mock import Mock
 
@@ -226,6 +226,13 @@ def test_signed_line_voice_line_quote_and_delivery(conn, stores, app_database_ur
                 link_revision=1, identity_grant=link["identity_grant"], owner=lease["owner"], owner_epoch=1,
                 owner_revision=0, work=ref(x, x["work"]), work_revision=1, case_revision=1,
                 resource=link["resource"], purpose="BOOK", demand_revision=1)
+    # submit_customer_reply 使用實際租約 owner 開啟獨立交易，須為該據點的已授權服務帳號。
+    import psycopg
+    with conn.transaction():
+        login_role = conn.execute("SELECT session_user").fetchone()[0]
+    with psycopg.connect(admin_database_url) as admin:
+        admin.execute("INSERT INTO store_membership (tenant_id, actor_id, login_role) VALUES (%s,%s,%s)",
+                      (tenant, lease["owner"]["id"], login_role))
     adapter = TextChannelAdapter(tenant_id=tenant, account_id=account, environment="MOCK", channel_type="LINE",
         producer="line-fixture", capabilities=default_text_capabilities("LINE"), external_inbox_ref="inbox-line")
     binding = TextThreadBinding(tenant, "MOCK", thread, conversation, sid, actor, uid(), x["case"],
