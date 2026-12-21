@@ -3360,11 +3360,26 @@ class MediaContractTest(unittest.TestCase):
         self.assertEqual(mcb.payload["outcome"], "unknown")
         self.assertEqual(mcb.payload["business_operation_key"], "order:mine:0001")
         self.assertEqual(mcb.payload["error_code"], "EXECUTOR_RESULT_MISMATCH")
+        self.assertEqual(
+            mcb.payload["mismatches"],
+            [
+                "correlation_ref:mismatch",
+                "business_operation_key:mismatch",
+                "source_connection_generation:mismatch",
+            ],
+        )
         self.assertEqual(mcb.payload["source_connection_generation"], 1)
         unknown_op_ref = mcb.payload["operation_ref"]
         unknown_rec_token = mcb.payload["reconciliation_token"]
         self.assertIsNotNone(unknown_op_ref)
         self.assertIsNotNone(unknown_rec_token)
+        # F21: no untrusted spoofed values leak via callback, exception, or receipt
+        for surface_name, text in (
+            ("callback", str(mcb.to_dict())),
+            ("exception", str(ctx.exception)),
+        ):
+            for leak in ("another-call", "order:other:0002", "op_media_1"):
+                self.assertNotIn(leak, text, f"{surface_name} leaked {leak}")
 
         # Untrusted operation_ref from spoofed result must NOT be stored
         with self.assertRaises(OperationConflictError) as missing_ctx:
@@ -3381,6 +3396,8 @@ class MediaContractTest(unittest.TestCase):
         self.assertEqual(stored_unknown.source_connection_generation, 1)
         self.assertFalse(stored_unknown.retryable)
         self.assertEqual(stored_unknown.error_code, "EXECUTOR_RESULT_MISMATCH")
+        for leak in ("another-call", "order:other:0002", "op_media_1"):
+            self.assertNotIn(leak, str(stored_unknown.error_message))
 
         # Retrying same key returns UNKNOWN receipt with original key/gen and never re-dispatches
         r2 = self.gw.ingest_media_event(
@@ -3505,16 +3522,17 @@ class MediaContractTest(unittest.TestCase):
                 self.assertEqual(self.exec_count, before_calls + 1)
                 seq += 2
 
-        # 3. Unkeyed READ tool mismatches emit no tool_result_submitted and store no receipt
+        # 3. Unkeyed READ tool mismatches emit no tool_result_submitted, store no receipt, and leak no spoofed value
         read_cases = [
-            ("read_tool_name", {"tool_name": "media.update_order"}),
-            ("read_correlation_ref", {"correlation_ref": "other-read-call"}),
-            ("read_unexpected_key", {"business_operation_key": "order:other:0002"}),
-            ("read_generation", {"source_connection_generation": 2}),
+            ("read_tool_name", {"tool_name": "media.update_order"}, "media.update_order"),
+            ("read_correlation_ref", {"correlation_ref": "other-read-call"}, "other-read-call"),
+            ("read_unexpected_key", {"business_operation_key": "order:other:0002"}, "order:other:0002"),
+            ("read_generation", {"source_connection_generation": 2}, "got=2"),
         ]
-        for label, override in read_cases:
+        for label, override, secret in read_cases:
             with self.subTest(case=label):
                 before_ops = len(self.gw._operations)
+                before_dispatch = len(self.gw._dispatch_receipts)
 
                 def read_bad(req: ToolExecutionRequest, _ovr=override) -> ToolExecutionResult:
                     out = replace(orig_exec(req), **_ovr)
@@ -3537,7 +3555,49 @@ class MediaContractTest(unittest.TestCase):
                     )
                 self.assertEqual(rc_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
                 self.assertEqual(len(self.gw._operations), before_ops)
+                self.assertEqual(len(self.gw._dispatch_receipts), before_dispatch)
+                self.assertNotIn(secret, str(rc_ctx.exception))
+                latest_cb = [
+                    cb
+                    for cb in self.gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+                    if cb.event_type == "tool_result_mismatch_unknown"
+                ][-1]
+                self.assertNotIn(secret, str(latest_cb.to_dict()))
                 seq += 1
+
+        # 3b. Non-ToolExecutionResult return type must not leak custom class name
+        class SecretCustomReturnType:
+            pass
+
+        before_ops = len(self.gw._operations)
+        before_dispatch = len(self.gw._dispatch_receipts)
+        self.gw._catalogs[CAT].registration = replace(
+            self.gw._catalogs[CAT].registration,
+            executor=lambda req: SecretCustomReturnType(),  # type: ignore[return-value]
+        )
+        with self.assertRaises(OperationConflictError) as type_ctx:
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id=f"f21-type-{seq}",
+                    seq=seq,
+                    kind="tool_proposal",
+                    call_id=f"ctype-{seq}",
+                    gen=1,
+                    payload={"tool_name": "media.lookup_status", "arguments": {"ref": "r-type"}},
+                )
+            )
+        self.assertEqual(type_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
+        self.assertNotIn("SecretCustomReturnType", str(type_ctx.exception))
+        latest_cb = [
+            cb
+            for cb in self.gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+            if cb.event_type == "tool_result_mismatch_unknown"
+        ][-1]
+        self.assertEqual(latest_cb.payload["mismatches"], ["result:invalid_type"])
+        self.assertNotIn("SecretCustomReturnType", str(latest_cb.to_dict()))
+        self.assertEqual(len(self.gw._operations), before_ops)
+        self.assertEqual(len(self.gw._dispatch_receipts), before_dispatch)
+        seq += 1
 
         # 4. Sink failure during mismatch callback still persists UNKNOWN and clears in-flight key
         def flaky_mismatch_sink(cb) -> None:
@@ -3735,6 +3795,112 @@ class MediaContractTest(unittest.TestCase):
         self.assertEqual(valid_g2["status"], "ok")
         self.assertTrue(valid_g2["dispatched"])
         self.assertEqual(valid_g2["result"]["source_connection_generation"], 2)
+
+    def test_in_flight_operation_ref_collision_and_receipt_binding_tamper_rejected(self) -> None:
+        """F22: reentrant collision against in-flight execution_ref fails closed without affecting e1."""
+        orig_exec = self.gw._catalogs[CAT].registration.executor
+        nested_error_codes: list[str] = []
+        entered_reentrant = False
+
+        def exec_with_reentrant_collision(req: ToolExecutionRequest) -> ToolExecutionResult:
+            nonlocal entered_reentrant
+            if not entered_reentrant and req.trusted_context.business_operation_key == "order:inf:1":
+                entered_reentrant = True
+                target_exec_ref = req.trusted_context.execution_ref
+                self.gw._catalogs[CAT].registration = replace(
+                    self.gw._catalogs[CAT].registration,
+                    executor=lambda inner_req: replace(orig_exec(inner_req), operation_ref=target_exec_ref),
+                )
+                try:
+                    self.gw.ingest_media_event(
+                        make_event(
+                            event_id="f22-inf-e2",
+                            seq=2,
+                            kind="tool_proposal",
+                            call_id="f22-inf-c2",
+                            gen=1,
+                            payload={
+                                "tool_name": "media.update_order",
+                                "arguments": {"party_size": 9},
+                                "business_operation_key": "order:inf:2",
+                            },
+                        )
+                    )
+                except OperationConflictError as exc:
+                    nested_error_codes.append(exc.code)
+                finally:
+                    self.gw._catalogs[CAT].registration = replace(
+                        self.gw._catalogs[CAT].registration, executor=exec_with_reentrant_collision
+                    )
+            return orig_exec(req)
+
+        self.gw._catalogs[CAT].registration = replace(
+            self.gw._catalogs[CAT].registration, executor=exec_with_reentrant_collision
+        )
+        r1 = self.gw.ingest_media_event(
+            make_event(
+                event_id="f22-inf-e1",
+                seq=1,
+                kind="tool_proposal",
+                call_id="f22-inf-c1",
+                gen=1,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "order:inf:1",
+                },
+            )
+        )
+        self.assertEqual(nested_error_codes, ["OPERATION_REF_COLLISION"])
+        self.assertEqual(r1["status"], "ok")
+        self.assertTrue(r1["dispatched"])
+        self.assertEqual(r1["result"]["business_operation_key"], "order:inf:1")
+        self.assertEqual(r1["result"]["data"]["party_size"], 3)
+
+        r2_retry = self.gw.ingest_media_event(
+            make_event(
+                event_id="f22-inf-e2-retry",
+                seq=3,
+                kind="tool_proposal",
+                call_id="f22-inf-c2-retry",
+                gen=1,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 9},
+                    "business_operation_key": "order:inf:2",
+                },
+            )
+        )
+        self.assertEqual(r2_retry["status"], "reused")
+        self.assertFalse(r2_retry["dispatched"])
+        self.assertEqual(r2_retry["result"]["outcome"], "unknown")
+        self.assertEqual(r2_retry["result"]["error_code"], "OPERATION_REF_COLLISION")
+        self.assertEqual(r2_retry["result"]["business_operation_key"], "order:inf:2")
+
+        # Tampered internal receipt binding is caught during reuse instead of returning wrong receipt
+        idem_rec = self.gw._idempotency.get(TENANT, CAT, "MOCK", "media.update_order", "order:inf:1")
+        assert idem_rec is not None
+        dispatch_key = (TENANT, CAT, idem_rec.external_reference)
+        orig_receipt = self.gw._dispatch_receipts[dispatch_key]
+        self.gw._dispatch_receipts[dispatch_key] = replace(
+            orig_receipt, business_operation_key="order:inf:tampered"
+        )
+        with self.assertRaises(OperationConflictError) as tamper_ctx:
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id="f22-tamper-reuse",
+                    seq=4,
+                    kind="tool_proposal",
+                    call_id="f22-tamper-c",
+                    gen=1,
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 3},
+                        "business_operation_key": "order:inf:1",
+                    },
+                )
+            )
+        self.assertEqual(tamper_ctx.exception.code, "RECEIPT_BINDING_MISMATCH")
 
 
 if __name__ == "__main__":

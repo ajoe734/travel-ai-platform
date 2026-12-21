@@ -53,6 +53,7 @@ from .errors import (
 )
 from .media import PlaybackOutputFence, ReplayGuard, validate_transport_start
 from .types import (
+    GATEWAY_SCHEMA_VERSION,
     MEDIA_EVENT_VERSION,
     PINNED_DRTS_SHA,
     AdmissionGrant,
@@ -292,35 +293,94 @@ def _resolve_optional_nonblank_id(raw: Any, fallback: str, name: str) -> str:
     return resolved
 
 
+def _truncate_error_message(message: str, limit: int = 950) -> str:
+    if len(message) > limit:
+        return message[: limit - 3] + "..."
+    return message
+
+
+def _build_mismatch_detail(
+    req: ToolExecutionRequest,
+    mismatches: list[str],
+    *,
+    prefix: str = "executor result mismatch",
+) -> str:
+    """Build a leak-free diagnostic using only fixed reason tokens and authoritative context."""
+    bkey = req.trusted_context.business_operation_key or "none"
+    detail = (
+        f"{prefix} for tool={req.tool_name} "
+        f"business_operation_key={bkey} "
+        f"connection_generation={req.trusted_context.connection_generation}: "
+        + "; ".join(mismatches)
+    )
+    return _truncate_error_message(detail)
+
+
 def _find_executor_result_mismatches(result: Any, req: ToolExecutionRequest) -> list[str]:
-    """Verify first-received executor result identity/correlation against dispatched request."""
+    """Verify first-received executor result contract and correlation without echoing untrusted values."""
     if not isinstance(result, ToolExecutionResult):
-        return [f"type(expected=ToolExecutionResult,got={type(result).__name__})"]
+        return ["result:invalid_type"]
     mismatches: list[str] = []
+    if not isinstance(result.schema_version, str) or result.schema_version != GATEWAY_SCHEMA_VERSION:
+        mismatches.append("schema_version:unsupported_version")
     if not isinstance(result.outcome, ToolOutcome):
-        mismatches.append(f"outcome(got={result.outcome!r})")
-    if result.tool_name != req.tool_name:
-        mismatches.append(f"tool_name(expected={req.tool_name!r},got={result.tool_name!r})")
-    if result.correlation_ref != req.trusted_context.provider_call_id:
-        mismatches.append(
-            f"correlation_ref(expected={req.trusted_context.provider_call_id!r},got={result.correlation_ref!r})"
-        )
+        mismatches.append("outcome:invalid_value")
+    if not isinstance(result.tool_name, str) or result.tool_name != req.tool_name:
+        mismatches.append("tool_name:mismatch")
+    if not isinstance(result.correlation_ref, str) or result.correlation_ref != req.trusted_context.provider_call_id:
+        mismatches.append("correlation_ref:mismatch")
+    if result.operation_ref is not None and (
+        not isinstance(result.operation_ref, str) or not result.operation_ref.strip()
+    ):
+        mismatches.append("operation_ref:invalid_value")
     if result.business_operation_key != req.trusted_context.business_operation_key:
-        mismatches.append(
-            "business_operation_key("
-            f"expected={req.trusted_context.business_operation_key!r},"
-            f"got={result.business_operation_key!r})"
-        )
+        mismatches.append("business_operation_key:mismatch")
+    if result.reconciliation_token is not None and (
+        not isinstance(result.reconciliation_token, str) or not result.reconciliation_token.strip()
+    ):
+        mismatches.append("reconciliation_token:invalid_value")
+    if not isinstance(result.data, dict) or not all(isinstance(k, str) for k in result.data):
+        mismatches.append("data:invalid_value")
+    if result.error_code is not None and (
+        not isinstance(result.error_code, str) or not result.error_code.strip()
+    ):
+        mismatches.append("error_code:invalid_value")
+    if result.error_message is not None and (
+        not isinstance(result.error_message, str) or len(result.error_message) > 1000
+    ):
+        mismatches.append("error_message:invalid_value")
+    if not isinstance(result.retryable, bool):
+        mismatches.append("retryable:invalid_value")
+    if not isinstance(result.evidence_refs, tuple) or not all(
+        isinstance(ref, str) and bool(ref.strip()) for ref in result.evidence_refs
+    ):
+        mismatches.append("evidence_refs:invalid_value")
     if (
         type(result.source_connection_generation) is not int
         or result.source_connection_generation != req.trusted_context.connection_generation
     ):
-        mismatches.append(
-            "source_connection_generation("
-            f"expected={req.trusted_context.connection_generation},"
-            f"got={result.source_connection_generation!r})"
-        )
+        mismatches.append("source_connection_generation:mismatch")
     return mismatches
+
+
+@dataclass(frozen=True)
+class _DispatchReceipt:
+    tenant_id: str
+    catalog_id: str
+    execution_ref: str
+    tool_name: str
+    business_operation_key: str | None
+    request_hash: str
+    source_connection_generation: int
+    result: ToolExecutionResult
+
+
+@dataclass(frozen=True)
+class _OperationAlias:
+    tenant_id: str
+    catalog_id: str
+    execution_ref: str
+    result: ToolExecutionResult
 
 
 @dataclass
@@ -378,7 +438,8 @@ class VoiceGatewayBoundary(Connector):
         self._pending_grants: dict[str, _PendingGrant] = {}
         self._sessions: dict[str, _SessionSlot] = {}
         self._idempotency = IdempotencyStore()
-        self._operations: dict[tuple[str, str, str], tuple[str, str, ToolExecutionResult]] = {}
+        self._dispatch_receipts: dict[tuple[str, str, str], _DispatchReceipt] = {}
+        self._operations: dict[tuple[str, str, str], _OperationAlias] = {}
         self._dispatch_lock = threading.Lock()
         self._in_flight_keys: set[tuple[str, str, str, str, str]] = set()
         self._callbacks: list[CallbackRecord] = []
@@ -473,14 +534,112 @@ class VoiceGatewayBoundary(Connector):
             return SessionState.TRANSFERRING
         return SessionState.ACTIVE
 
-    def _store_operation_receipt(
+    def _reserve_dispatch_receipt(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        execution_ref: str,
+        tool_name: str,
+        business_operation_key: str | None,
+        req_hash: str,
+        source_connection_generation: int,
+        result: ToolExecutionResult,
+    ) -> None:
+        key = (tenant_id, catalog_id, execution_ref)
+        if key in self._dispatch_receipts or key in self._operations:
+            raise OperationConflictError(
+                "OPERATION_REF_COLLISION",
+                "internal execution_ref collides with an existing operation binding",
+            )
+        self._dispatch_receipts[key] = _DispatchReceipt(
+            tenant_id=tenant_id,
+            catalog_id=catalog_id,
+            execution_ref=execution_ref,
+            tool_name=tool_name,
+            business_operation_key=business_operation_key,
+            request_hash=req_hash,
+            source_connection_generation=source_connection_generation,
+            result=result,
+        )
+
+    def _update_dispatch_receipt(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        execution_ref: str,
+        tool_name: str,
+        business_operation_key: str | None,
+        req_hash: str,
+        source_connection_generation: int,
+        result: ToolExecutionResult,
+    ) -> None:
+        key = (tenant_id, catalog_id, execution_ref)
+        existing = self._dispatch_receipts.get(key)
+        if existing is None:
+            self._reserve_dispatch_receipt(
+                tenant_id=tenant_id,
+                catalog_id=catalog_id,
+                execution_ref=execution_ref,
+                tool_name=tool_name,
+                business_operation_key=business_operation_key,
+                req_hash=req_hash,
+                source_connection_generation=source_connection_generation,
+                result=result,
+            )
+            return
+        if (
+            existing.tenant_id != tenant_id
+            or existing.catalog_id != catalog_id
+            or existing.execution_ref != execution_ref
+            or existing.tool_name != tool_name
+            or existing.business_operation_key != business_operation_key
+            or existing.request_hash != req_hash
+            or existing.source_connection_generation != source_connection_generation
+        ):
+            raise OperationConflictError(
+                "RECEIPT_BINDING_MISMATCH",
+                "dispatch receipt does not match original operation binding",
+            )
+        self._dispatch_receipts[key] = replace(existing, result=result)
+
+    def _has_operation_alias_collision(
         self,
         tenant_id: str,
         catalog_id: str,
+        execution_ref: str,
+        op_ref: str,
+    ) -> bool:
+        key = (tenant_id, catalog_id, op_ref)
+        dispatch_entry = self._dispatch_receipts.get(key)
+        if dispatch_entry is not None and dispatch_entry.execution_ref != execution_ref:
+            return True
+        alias_entry = self._operations.get(key)
+        if alias_entry is not None and alias_entry.execution_ref != execution_ref:
+            return True
+        return False
+
+    def _bind_operation_alias(
+        self,
+        tenant_id: str,
+        catalog_id: str,
+        execution_ref: str,
         op_ref: str,
         result: ToolExecutionResult,
     ) -> None:
-        self._operations[(tenant_id, catalog_id, op_ref)] = (tenant_id, catalog_id, result)
+        if self._has_operation_alias_collision(tenant_id, catalog_id, execution_ref, op_ref):
+            raise OperationConflictError(
+                "OPERATION_REF_COLLISION",
+                "external operation_ref collides with another operation binding",
+            )
+        if op_ref != execution_ref:
+            self._operations[(tenant_id, catalog_id, op_ref)] = _OperationAlias(
+                tenant_id=tenant_id,
+                catalog_id=catalog_id,
+                execution_ref=execution_ref,
+                result=result,
+            )
 
     def _lookup_operation_receipt(
         self,
@@ -488,14 +647,27 @@ class VoiceGatewayBoundary(Connector):
         catalog_id: str,
         operation_ref: str,
     ) -> ToolExecutionResult:
-        entry = self._operations.get((tenant_id, catalog_id, operation_ref))
-        if entry is not None:
-            owner_tenant, owner_catalog, result = entry
-            if owner_tenant != tenant_id:
+        dispatch_entry = self._dispatch_receipts.get((tenant_id, catalog_id, operation_ref))
+        if dispatch_entry is not None:
+            if dispatch_entry.tenant_id != tenant_id:
                 raise TenantIsolationError("CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant")
-            if owner_catalog != catalog_id:
+            if dispatch_entry.catalog_id != catalog_id:
                 raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
-            return result
+            return dispatch_entry.result
+        alias_entry = self._operations.get((tenant_id, catalog_id, operation_ref))
+        if alias_entry is not None:
+            if alias_entry.tenant_id != tenant_id:
+                raise TenantIsolationError("CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant")
+            if alias_entry.catalog_id != catalog_id:
+                raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
+            target = self._dispatch_receipts.get((tenant_id, catalog_id, alias_entry.execution_ref))
+            return target.result if target is not None else alias_entry.result
+        for other_tenant, other_catalog, other_ref in self._dispatch_receipts:
+            if other_ref == operation_ref:
+                if other_tenant != tenant_id:
+                    raise TenantIsolationError("CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant")
+                if other_catalog != catalog_id:
+                    raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
         for other_tenant, other_catalog, other_ref in self._operations:
             if other_ref == operation_ref:
                 if other_tenant != tenant_id:
@@ -1311,18 +1483,31 @@ class VoiceGatewayBoundary(Connector):
                             "BUSINESS_KEY_CONFLICT",
                             f"business_operation_key {business_operation_key} reused with different payload",
                         )
-                    cached = self._operations.get(
+                    cached = self._dispatch_receipts.get(
                         (slot.record.tenant_id, slot.record.catalog_id, existing.external_reference)
                     )
                     if cached is None:
                         raise OperationConflictError("RECEIPT_MISSING", "cached receipt missing for reused operation")
-                    if cached[0] != slot.record.tenant_id:
+                    if cached.tenant_id != slot.record.tenant_id:
                         raise TenantIsolationError(
                             "CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant"
                         )
-                    if cached[1] != slot.record.catalog_id:
+                    if cached.catalog_id != slot.record.catalog_id:
                         raise CatalogIsolationError(
                             "CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog"
+                        )
+                    if (
+                        cached.execution_ref != existing.external_reference
+                        or cached.tool_name != tool_name
+                        or cached.business_operation_key != business_operation_key
+                        or cached.request_hash != existing.request_hash
+                        or cached.result.tool_name != tool_name
+                        or cached.result.business_operation_key != business_operation_key
+                        or cached.result.schema_version != GATEWAY_SCHEMA_VERSION
+                    ):
+                        raise OperationConflictError(
+                            "RECEIPT_BINDING_MISMATCH",
+                            "cached operation receipt does not match idempotency binding",
                         )
                     expected_binding = (tool_name, business_operation_key, req_hash, existing.external_reference)
                     bind_state = slot.replay_guard.bind_tool_call(
@@ -1345,7 +1530,7 @@ class VoiceGatewayBoundary(Connector):
                         business_operation_key,
                         req_hash,
                     )
-                    original_result = cached[2]
+                    original_result = cached.result
                     correlated_result = replace(original_result, correlation_ref=call_id)
                     if idem_key in self._in_flight_keys:
                         return {
@@ -1477,8 +1662,15 @@ class VoiceGatewayBoundary(Connector):
                     execution_ref,
                     in_flight_op_result,
                 )
-                self._store_operation_receipt(
-                    slot.record.tenant_id, slot.record.catalog_id, execution_ref, in_flight_result
+                self._reserve_dispatch_receipt(
+                    tenant_id=slot.record.tenant_id,
+                    catalog_id=slot.record.catalog_id,
+                    execution_ref=execution_ref,
+                    tool_name=tool_name,
+                    business_operation_key=business_operation_key,
+                    req_hash=req_hash,
+                    source_connection_generation=ctx.connection_generation,
+                    result=in_flight_result,
                 )
                 self._in_flight_keys.add(idem_key)
 
@@ -1501,7 +1693,9 @@ class VoiceGatewayBoundary(Connector):
                 reconciliation_token=rec_token,
                 data={},
                 error_code="PROVIDER_TIMEOUT",
-                error_message=str(exc) or "executor timed out; reconcile before retrying",
+                error_message=_truncate_error_message(
+                    str(exc) or "executor timed out; reconcile before retrying"
+                ),
                 retryable=False,
                 evidence_refs=(f"dispatch:{ctx.execution_ref}",),
                 source_connection_generation=ctx.connection_generation,
@@ -1525,17 +1719,28 @@ class VoiceGatewayBoundary(Connector):
                     reconciliation_token=rec_token,
                     data={},
                     error_code="EXECUTOR_EXCEPTION",
-                    error_message=str(exc) or type(exc).__name__,
+                    error_message=_truncate_error_message(str(exc) or type(exc).__name__),
                     retryable=False,
                     evidence_refs=(f"dispatch:{ctx.execution_ref}",),
                     source_connection_generation=ctx.connection_generation,
                 )
                 with self._dispatch_lock:
-                    self._store_operation_receipt(
-                        slot.record.tenant_id, slot.record.catalog_id, execution_ref, unknown_result
+                    self._update_dispatch_receipt(
+                        tenant_id=slot.record.tenant_id,
+                        catalog_id=slot.record.catalog_id,
+                        execution_ref=execution_ref,
+                        tool_name=tool_name,
+                        business_operation_key=business_operation_key,
+                        req_hash=req_hash,
+                        source_connection_generation=ctx.connection_generation,
+                        result=unknown_result,
                     )
-                    self._store_operation_receipt(
-                        slot.record.tenant_id, slot.record.catalog_id, op_ref, unknown_result
+                    self._bind_operation_alias(
+                        slot.record.tenant_id,
+                        slot.record.catalog_id,
+                        execution_ref,
+                        op_ref,
+                        unknown_result,
                     )
                     self._idempotency.update_result(
                         slot.record.tenant_id,
@@ -1551,12 +1756,7 @@ class VoiceGatewayBoundary(Connector):
         if not timed_out:
             mismatches = _find_executor_result_mismatches(result, req)
             if mismatches:
-                mismatch_detail = (
-                    "executor result mismatch with dispatched trusted_context: "
-                    + "; ".join(mismatches)
-                )
-                if len(mismatch_detail) > 950:
-                    mismatch_detail = mismatch_detail[:947] + "..."
+                mismatch_detail = _build_mismatch_detail(req, mismatches)
                 op_ref_unknown: str | None = None
                 rec_token_unknown: str | None = None
                 if business_operation_key and idem_key is not None:
@@ -1577,11 +1777,22 @@ class VoiceGatewayBoundary(Connector):
                         source_connection_generation=ctx.connection_generation,
                     )
                     with self._dispatch_lock:
-                        self._store_operation_receipt(
-                            slot.record.tenant_id, slot.record.catalog_id, execution_ref, unknown_result
+                        self._update_dispatch_receipt(
+                            tenant_id=slot.record.tenant_id,
+                            catalog_id=slot.record.catalog_id,
+                            execution_ref=execution_ref,
+                            tool_name=req.tool_name,
+                            business_operation_key=business_operation_key,
+                            req_hash=req_hash,
+                            source_connection_generation=ctx.connection_generation,
+                            result=unknown_result,
                         )
-                        self._store_operation_receipt(
-                            slot.record.tenant_id, slot.record.catalog_id, op_ref_unknown, unknown_result
+                        self._bind_operation_alias(
+                            slot.record.tenant_id,
+                            slot.record.catalog_id,
+                            execution_ref,
+                            op_ref_unknown,
+                            unknown_result,
                         )
                         self._idempotency.update_result(
                             slot.record.tenant_id,
@@ -1611,22 +1822,123 @@ class VoiceGatewayBoundary(Connector):
                 raise OperationConflictError("EXECUTOR_RESULT_MISMATCH", mismatch_detail)
 
         # Finalize receipt & idempotency result BEFORE emitting any callbacks so sink failures cannot cause re-execution.
-        op_ref = result.operation_ref or result.correlation_ref
+        external_op_ref = result.operation_ref
+        collision_detected = False
+        collision_op_ref: str | None = None
+        collision_rec_token: str | None = None
+        collision_detail: str | None = None
         with self._dispatch_lock:
-            self._store_operation_receipt(slot.record.tenant_id, slot.record.catalog_id, op_ref, result)
-            if business_operation_key and idem_key is not None:
-                self._store_operation_receipt(
-                    slot.record.tenant_id, slot.record.catalog_id, execution_ref, result
+            if external_op_ref is not None and self._has_operation_alias_collision(
+                slot.record.tenant_id, slot.record.catalog_id, execution_ref, external_op_ref
+            ):
+                collision_detected = True
+                collision_detail = _build_mismatch_detail(
+                    req,
+                    ["operation_ref:collision"],
+                    prefix="executor result operation_ref collision",
                 )
-                self._idempotency.update_result(
-                    slot.record.tenant_id,
-                    slot.record.catalog_id,
-                    self._environment,
-                    tool_name,
-                    business_operation_key,
-                    _to_operation_result(result, observed_at),
-                )
-                self._in_flight_keys.discard(idem_key)
+                if business_operation_key and idem_key is not None:
+                    collision_op_ref = f"op_unknown_{uuid4().hex[:16]}"
+                    collision_rec_token = f"rec_{uuid4().hex[:16]}"
+                    unknown_result = ToolExecutionResult(
+                        tool_name=req.tool_name,
+                        outcome=ToolOutcome.UNKNOWN,
+                        correlation_ref=call_id,
+                        operation_ref=collision_op_ref,
+                        business_operation_key=business_operation_key,
+                        reconciliation_token=collision_rec_token,
+                        data={},
+                        error_code="OPERATION_REF_COLLISION",
+                        error_message=collision_detail,
+                        retryable=False,
+                        evidence_refs=(f"dispatch:{ctx.execution_ref}",),
+                        source_connection_generation=ctx.connection_generation,
+                    )
+                    self._update_dispatch_receipt(
+                        tenant_id=slot.record.tenant_id,
+                        catalog_id=slot.record.catalog_id,
+                        execution_ref=execution_ref,
+                        tool_name=req.tool_name,
+                        business_operation_key=business_operation_key,
+                        req_hash=req_hash,
+                        source_connection_generation=ctx.connection_generation,
+                        result=unknown_result,
+                    )
+                    self._bind_operation_alias(
+                        slot.record.tenant_id,
+                        slot.record.catalog_id,
+                        execution_ref,
+                        collision_op_ref,
+                        unknown_result,
+                    )
+                    self._idempotency.update_result(
+                        slot.record.tenant_id,
+                        slot.record.catalog_id,
+                        self._environment,
+                        tool_name,
+                        business_operation_key,
+                        _to_operation_result(unknown_result, observed_at),
+                    )
+                    self._in_flight_keys.discard(idem_key)
+            else:
+                if business_operation_key and idem_key is not None:
+                    self._update_dispatch_receipt(
+                        tenant_id=slot.record.tenant_id,
+                        catalog_id=slot.record.catalog_id,
+                        execution_ref=execution_ref,
+                        tool_name=req.tool_name,
+                        business_operation_key=business_operation_key,
+                        req_hash=req_hash,
+                        source_connection_generation=ctx.connection_generation,
+                        result=result,
+                    )
+                    self._idempotency.update_result(
+                        slot.record.tenant_id,
+                        slot.record.catalog_id,
+                        self._environment,
+                        tool_name,
+                        business_operation_key,
+                        _to_operation_result(result, observed_at),
+                    )
+                    self._in_flight_keys.discard(idem_key)
+                else:
+                    self._reserve_dispatch_receipt(
+                        tenant_id=slot.record.tenant_id,
+                        catalog_id=slot.record.catalog_id,
+                        execution_ref=execution_ref,
+                        tool_name=req.tool_name,
+                        business_operation_key=None,
+                        req_hash=req_hash,
+                        source_connection_generation=ctx.connection_generation,
+                        result=result,
+                    )
+                if external_op_ref is not None:
+                    self._bind_operation_alias(
+                        slot.record.tenant_id,
+                        slot.record.catalog_id,
+                        execution_ref,
+                        external_op_ref,
+                        result,
+                    )
+
+        if collision_detected and collision_detail is not None:
+            self._emit_callback(
+                slot=slot,
+                event_type="tool_result_mismatch_unknown",
+                correlation_ref=call_id,
+                payload={
+                    "tool_name": req.tool_name,
+                    "outcome": ToolOutcome.UNKNOWN.value,
+                    "operation_ref": collision_op_ref,
+                    "reconciliation_token": collision_rec_token,
+                    "business_operation_key": business_operation_key,
+                    "error_code": "OPERATION_REF_COLLISION",
+                    "mismatches": ["operation_ref:collision"],
+                    "source_connection_generation": ctx.connection_generation,
+                },
+                now=now,
+            )
+            raise OperationConflictError("OPERATION_REF_COLLISION", collision_detail)
 
         if timed_out and timeout_payload is not None:
             self._emit_callback(

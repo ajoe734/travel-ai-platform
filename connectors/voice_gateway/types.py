@@ -105,6 +105,11 @@ def _require_nonblank(value: str, name: str) -> None:
         raise ValueError(f"{name} must be a non-blank string")
 
 
+def _require_optional_nonblank(value: Any, name: str) -> None:
+    if value is not None and (not isinstance(value, str) or not value.strip()):
+        raise ValueError(f"{name} must be None or a non-blank string")
+
+
 def _require_uuid(value: str, name: str) -> None:
     _require_nonblank(value, name)
     parsed = UUID(value)
@@ -129,7 +134,9 @@ def _require_pos_int(value: int, name: str) -> None:
 
 
 def validate_business_operation_key(value: Any) -> None:
-    if value is not None and (not isinstance(value, str) or not _BIZ_KEY_RE.fullmatch(value)):
+    if value is not None and (
+        not isinstance(value, str) or len(value) > 200 or not _BIZ_KEY_RE.fullmatch(value)
+    ):
         raise ValueError("invalid business_operation_key format")
 
 
@@ -251,8 +258,10 @@ class ToolExecutionRequest:
     schema_version: str = GATEWAY_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        if not _TOOL_NAME_RE.fullmatch(self.tool_name):
-            raise ValueError(f"invalid tool_name: {self.tool_name!r}")
+        if not isinstance(self.schema_version, str) or self.schema_version != GATEWAY_SCHEMA_VERSION:
+            raise ValueError(f"schema_version must equal {GATEWAY_SCHEMA_VERSION!r}")
+        if not isinstance(self.tool_name, str) or not _TOOL_NAME_RE.fullmatch(self.tool_name):
+            raise ValueError("invalid tool_name")
         validate_deadline_ms(self.deadline_ms)
 
     def to_dict(self) -> dict[str, Any]:
@@ -282,12 +291,29 @@ class ToolExecutionResult:
     schema_version: str = GATEWAY_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        if not _TOOL_NAME_RE.fullmatch(self.tool_name):
-            raise ValueError(f"invalid tool_name: {self.tool_name!r}")
+        if not isinstance(self.schema_version, str) or self.schema_version != GATEWAY_SCHEMA_VERSION:
+            raise ValueError(f"schema_version must equal {GATEWAY_SCHEMA_VERSION!r}")
+        if not isinstance(self.tool_name, str) or not _TOOL_NAME_RE.fullmatch(self.tool_name):
+            raise ValueError("invalid tool_name")
+        if not isinstance(self.outcome, ToolOutcome):
+            raise ValueError("outcome must be a ToolOutcome")
         _require_nonblank(self.correlation_ref, "correlation_ref")
+        _require_optional_nonblank(self.operation_ref, "operation_ref")
         validate_business_operation_key(self.business_operation_key)
+        _require_optional_nonblank(self.reconciliation_token, "reconciliation_token")
+        if not isinstance(self.data, dict) or not all(isinstance(k, str) for k in self.data):
+            raise ValueError("data must be a dict with string keys")
+        _require_optional_nonblank(self.error_code, "error_code")
+        if self.error_message is not None and (
+            not isinstance(self.error_message, str) or len(self.error_message) > 1000
+        ):
+            raise ValueError("error_message must be None or a string of at most 1000 characters")
         if not isinstance(self.retryable, bool):
             raise ValueError("retryable must be a boolean")
+        if not isinstance(self.evidence_refs, tuple) or not all(
+            isinstance(ref, str) and bool(ref.strip()) for ref in self.evidence_refs
+        ):
+            raise ValueError("evidence_refs must be a tuple of non-blank strings")
         _require_pos_int(self.source_connection_generation, "source_connection_generation")
 
     def to_dict(self) -> dict[str, Any]:
@@ -344,6 +370,10 @@ class CatalogRegistration:
         tool_names = [tool.name for tool in self.tools]
         if len(set(tool_names)) != len(tool_names):
             raise ValueError("duplicate tool names inside catalog")
+        if not isinstance(self.schema_version, str) or self.schema_version != GATEWAY_SCHEMA_VERSION:
+            raise ValueError(f"schema_version must equal {GATEWAY_SCHEMA_VERSION!r}")
+        if not isinstance(self.contract_version, str) or self.contract_version != GATEWAY_CONTRACT_VERSION:
+            raise ValueError(f"contract_version must equal {GATEWAY_CONTRACT_VERSION!r}")
         if self.pinned_drts_sha != PINNED_DRTS_SHA:
             raise ValueError(f"pinned_drts_sha must equal {PINNED_DRTS_SHA}")
 

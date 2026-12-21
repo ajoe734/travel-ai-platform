@@ -2012,6 +2012,12 @@ class DualCatalogIsolationTest(unittest.TestCase):
                         side_effect=ToolSideEffect.MUTATE,
                         required_params=("item_code",),
                     ),
+                    ToolDefinition(
+                        name="alpha.read",
+                        description="alpha read",
+                        side_effect=ToolSideEffect.READ,
+                        required_params=("item_code",),
+                    ),
                 ),
                 executor=exec_a,
             ),
@@ -2165,6 +2171,15 @@ class DualCatalogIsolationTest(unittest.TestCase):
         a_mismatch_cbs = [cb for cb in cbs_a if cb.event_type == "tool_result_mismatch_unknown"]
         self.assertEqual(len(a_mismatch_cbs), 1)
         self.assertEqual(a_mismatch_cbs[0].payload["business_operation_key"], "alpha:mine:0001")
+        self.assertEqual(
+            a_mismatch_cbs[0].payload["mismatches"],
+            [
+                "tool_name:mismatch",
+                "correlation_ref:mismatch",
+                "business_operation_key:mismatch",
+                "source_connection_generation:mismatch",
+            ],
+        )
         self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in cbs_a))
         self.assertFalse(any(cb.event_type == "tool_result_mismatch_unknown" for cb in cbs_b))
 
@@ -2189,6 +2204,54 @@ class DualCatalogIsolationTest(unittest.TestCase):
         self.assertEqual(retry_a["result"]["source_connection_generation"], 1)
         self.assertEqual(len(calls_a), 1)
 
+        # F21: none of the four egress surfaces may leak spoofed catalog B values or untrusted operation_ref
+        receipt_a = gw.get_operation_receipt(
+            tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref=retry_a["result"]["operation_ref"]
+        )
+        forbidden_leaks = ("shared:op:0001", "travel.submit_request", "spoof-b-call", "op_dc_a_1")
+        egress_surfaces = {
+            "callback": str(a_mismatch_cbs[0].to_dict()),
+            "exception": str(mismatch_ctx.exception),
+            "retry_result": str(retry_a["result"]),
+            "receipt_error_message": str(receipt_a.error_message),
+        }
+        for surface_name, text in egress_surfaces.items():
+            for leak in forbidden_leaks:
+                with self.subTest(surface=surface_name, leak=leak):
+                    self.assertNotIn(leak, text)
+
+        # F21: unkeyed READ mismatch also omits spoofed values and writes no receipt
+        before_dispatch_receipts = len(gw._dispatch_receipts)
+        before_aliases = len(gw._operations)
+        with self.assertRaises(OperationConflictError) as read_mismatch_ctx:
+            gw.ingest_media_event(
+                make_tool_event(
+                    event_id="dc-a-read-spoof",
+                    sequence=5,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-dc-a",
+                    tool_name="alpha.read",
+                    arguments={"item_code": "r-1"},
+                    call_id="dc-call-a5",
+                )
+            )
+        self.assertEqual(read_mismatch_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
+        self.assertEqual(len(gw._dispatch_receipts), before_dispatch_receipts)
+        self.assertEqual(len(gw._operations), before_aliases)
+        a_mismatch_cbs_after_read = [cb for cb in cbs_a if cb.event_type == "tool_result_mismatch_unknown"]
+        self.assertEqual(len(a_mismatch_cbs_after_read), 2)
+        read_cb = a_mismatch_cbs_after_read[1]
+        self.assertIsNone(read_cb.payload["business_operation_key"])
+        self.assertIsNone(read_cb.payload["operation_ref"])
+        for surface_name, text in (
+            ("read_callback", str(read_cb.to_dict())),
+            ("read_exception", str(read_mismatch_ctx.exception)),
+        ):
+            for leak in ("shared:op:0001", "travel.submit_request", "spoof-b-call", "op_dc_a_2"):
+                with self.subTest(surface=surface_name, leak=leak):
+                    self.assertNotIn(leak, text)
+
         b_rec = gw.get_operation_receipt(
             tenant_id=TENANT_B, catalog_id=CAT_B, operation_ref=ok_b["result"]["operation_ref"]
         )
@@ -2199,6 +2262,254 @@ class DualCatalogIsolationTest(unittest.TestCase):
                 tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref=ok_b["result"]["operation_ref"]
             )
         self.assertEqual(cross_ctx.exception.code, "CROSS_TENANT_OPERATION_ACCESS")
+
+    def test_operation_ref_collision_cannot_overwrite_internal_dispatch_or_external_alias(self) -> None:
+        """F22: executor operation_ref cannot overwrite another operation's internal or external receipt binding."""
+        from dataclasses import replace
+
+        cbs_a: list[CallbackRecord] = []
+        cbs_b: list[CallbackRecord] = []
+        self.gw._catalogs[CAT_A].callback_sink = cbs_a.append
+        self.gw._catalogs[CAT_B].callback_sink = cbs_b.append
+
+        orig_exec_a = self.gw._catalogs[CAT_A].registration.executor
+        orig_exec_b = self.gw._catalogs[CAT_B].registration.executor
+        collide_mode = "none"
+
+        def exec_a(req: ToolExecutionRequest) -> ToolExecutionResult:
+            res = orig_exec_a(req)
+            if collide_mode == "internal_exec_ref":
+                return replace(res, operation_ref=self.calls_a[0].trusted_context.execution_ref)
+            if collide_mode == "external_alias":
+                return replace(res, operation_ref="op_alpha_1")
+            return res
+
+        def exec_b(req: ToolExecutionRequest) -> ToolExecutionResult:
+            return replace(orig_exec_b(req), operation_ref="op_alpha_1")
+
+        self.gw._catalogs[CAT_A].registration = replace(self.gw._catalogs[CAT_A].registration, executor=exec_a)
+        self.gw._catalogs[CAT_B].registration = replace(self.gw._catalogs[CAT_B].registration, executor=exec_b)
+
+        # 1. Exact Codex F22 probe: e1 (aaaa), e2 (bbbb) tries to reuse e1's internal execution_ref, e3 (aaaa)
+        r1 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f22-e1",
+                sequence=1,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:aaaa",
+                call_id="f22-c1",
+            )
+        )
+        self.assertEqual(r1["status"], "ok")
+        self.assertTrue(r1["dispatched"])
+        self.assertEqual(r1["result"]["business_operation_key"], "order:mine:aaaa")
+        self.assertEqual(r1["result"]["data"]["item"], "aaaa")
+        e1_exec_ref = self.calls_a[0].trusted_context.execution_ref
+
+        collide_mode = "internal_exec_ref"
+        with self.assertRaises(OperationConflictError) as col1_ctx:
+            self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id="f22-e2",
+                    sequence=2,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-a",
+                    tool_name="alpha.reserve_slot",
+                    arguments={"item_code": "bbbb"},
+                    business_operation_key="order:mine:bbbb",
+                    call_id="f22-c2",
+                )
+            )
+        self.assertEqual(col1_ctx.exception.code, "OPERATION_REF_COLLISION")
+        self.assertNotIn(e1_exec_ref, str(col1_ctx.exception))
+        col_cbs = [cb for cb in cbs_a if cb.event_type == "tool_result_mismatch_unknown"]
+        self.assertEqual(len(col_cbs), 1)
+        self.assertEqual(col_cbs[0].payload["error_code"], "OPERATION_REF_COLLISION")
+        self.assertEqual(col_cbs[0].payload["mismatches"], ["operation_ref:collision"])
+        self.assertNotIn(e1_exec_ref, str(col_cbs[0].to_dict()))
+        # Only e1 emitted tool_result_submitted
+        self.assertEqual(sum(1 for cb in cbs_a if cb.event_type == "tool_result_submitted"), 1)
+        self.assertEqual(len(self.calls_a), 2)
+
+        # e3 retries order:mine:aaaa -> must return e1's receipt (NOT bbbb) without re-dispatching
+        r3 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f22-e3",
+                sequence=3,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:aaaa",
+                call_id="f22-c3",
+            )
+        )
+        self.assertEqual(r3["status"], "reused")
+        self.assertFalse(r3["dispatched"])
+        self.assertEqual(r3["result"]["business_operation_key"], "order:mine:aaaa")
+        self.assertEqual(r3["result"]["data"]["item"], "aaaa")
+        self.assertEqual(r3["result"]["operation_ref"], "op_alpha_1")
+        self.assertEqual(len(self.calls_a), 2)
+
+        # Retrying colliding order:mine:bbbb returns UNKNOWN (OPERATION_REF_COLLISION), never re-dispatches
+        r2_retry = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f22-e2-retry",
+                sequence=4,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "bbbb"},
+                business_operation_key="order:mine:bbbb",
+                call_id="f22-c2-retry",
+            )
+        )
+        self.assertEqual(r2_retry["status"], "reused")
+        self.assertFalse(r2_retry["dispatched"])
+        self.assertEqual(r2_retry["result"]["outcome"], "unknown")
+        self.assertEqual(r2_retry["result"]["error_code"], "OPERATION_REF_COLLISION")
+        self.assertEqual(r2_retry["result"]["business_operation_key"], "order:mine:bbbb")
+        self.assertEqual(r2_retry["result"]["source_connection_generation"], 1)
+        self.assertEqual(len(self.calls_a), 2)
+
+        # 2. External alias collision (e4 attempts operation_ref="op_alpha_1")
+        collide_mode = "external_alias"
+        with self.assertRaises(OperationConflictError) as col2_ctx:
+            self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id="f22-e4",
+                    sequence=5,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-a",
+                    tool_name="alpha.reserve_slot",
+                    arguments={"item_code": "cccc"},
+                    business_operation_key="order:mine:cccc",
+                    call_id="f22-c4",
+                )
+            )
+        self.assertEqual(col2_ctx.exception.code, "OPERATION_REF_COLLISION")
+        self.assertNotIn("op_alpha_1", str(col2_ctx.exception))
+        rec_e1_alias = self.gw.get_operation_receipt(
+            tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref="op_alpha_1"
+        )
+        self.assertEqual(rec_e1_alias.business_operation_key, "order:mine:aaaa")
+        self.assertEqual(rec_e1_alias.data["item"], "aaaa")
+        rec_e1_exec = self.gw.get_operation_receipt(
+            tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref=e1_exec_ref
+        )
+        self.assertEqual(rec_e1_exec.business_operation_key, "order:mine:aaaa")
+        self.assertEqual(rec_e1_exec.data["item"], "aaaa")
+
+        # 3. Unkeyed READ collision with external alias leaves existing receipts untouched
+        read_def = ToolDefinition(
+            name="alpha.lookup",
+            description="Synthetic read in catalog A",
+            side_effect=ToolSideEffect.READ,
+            required_params=("query",),
+        )
+        reg_a = self.gw._catalogs[CAT_A].registration
+        self.gw._catalogs[CAT_A].registration = replace(reg_a, tools=reg_a.tools + (read_def,))
+        self.gw._catalogs[CAT_A].tools_by_name[read_def.name] = read_def
+        before_dispatch_receipts = len(self.gw._dispatch_receipts)
+        before_aliases = len(self.gw._operations)
+        with self.assertRaises(OperationConflictError) as col3_ctx:
+            self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id="f22-read-col",
+                    sequence=6,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-a",
+                    tool_name="alpha.lookup",
+                    arguments={"query": "q1"},
+                    call_id="f22-read-c",
+                )
+            )
+        self.assertEqual(col3_ctx.exception.code, "OPERATION_REF_COLLISION")
+        self.assertEqual(len(self.gw._dispatch_receipts), before_dispatch_receipts)
+        self.assertEqual(len(self.gw._operations), before_aliases)
+
+        # 4. Cross-reconnect reuse preserves original bindings without re-dispatching
+        calls_before_reconnect = len(self.calls_a)
+        self.gw.disconnect_session(
+            tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a", now=T0 + timedelta(seconds=10)
+        )
+        reconn = self.gw.reconnect_session(
+            tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a", now=T0 + timedelta(seconds=11)
+        )
+        self.assertEqual(reconn.connection_generation, 2)
+        r_aaaa_g2 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f22-aaaa-g2",
+                sequence=7,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:aaaa",
+                call_id="f22-c-aaaa-g2",
+                connection_generation=2,
+            )
+        )
+        self.assertEqual(r_aaaa_g2["status"], "reused")
+        self.assertFalse(r_aaaa_g2["dispatched"])
+        self.assertEqual(r_aaaa_g2["result"]["outcome"], "ok")
+        self.assertEqual(r_aaaa_g2["result"]["data"]["item"], "aaaa")
+        self.assertEqual(r_aaaa_g2["result"]["source_connection_generation"], 1)
+
+        r_bbbb_g2 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f22-bbbb-g2",
+                sequence=8,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "bbbb"},
+                business_operation_key="order:mine:bbbb",
+                call_id="f22-c-bbbb-g2",
+                connection_generation=2,
+            )
+        )
+        self.assertEqual(r_bbbb_g2["status"], "reused")
+        self.assertFalse(r_bbbb_g2["dispatched"])
+        self.assertEqual(r_bbbb_g2["result"]["outcome"], "unknown")
+        self.assertEqual(r_bbbb_g2["result"]["error_code"], "OPERATION_REF_COLLISION")
+        self.assertEqual(r_bbbb_g2["result"]["source_connection_generation"], 1)
+        self.assertEqual(len(self.calls_a), calls_before_reconnect)
+
+        # 5. Positive cross-catalog same external operation_ref="op_alpha_1" stays isolated
+        rb = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f22-b-ok",
+                sequence=1,
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                session_id="sess-b",
+                tool_name="travel.submit_request",
+                arguments={"offer_ref": "offer-b1"},
+                business_operation_key="order:mine:aaaa",
+                call_id="f22-cb1",
+            )
+        )
+        self.assertEqual(rb["status"], "ok")
+        self.assertTrue(rb["dispatched"])
+        self.assertEqual(rb["result"]["operation_ref"], "op_alpha_1")
+        rec_a = self.gw.get_operation_receipt(tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref="op_alpha_1")
+        rec_b = self.gw.get_operation_receipt(tenant_id=TENANT_B, catalog_id=CAT_B, operation_ref="op_alpha_1")
+        self.assertEqual(rec_a.tool_name, "alpha.reserve_slot")
+        self.assertEqual(rec_a.data["item"], "aaaa")
+        self.assertEqual(rec_b.tool_name, "travel.submit_request")
+        self.assertEqual(rec_b.data["offer"], "offer-b1")
 
 
 if __name__ == "__main__":
