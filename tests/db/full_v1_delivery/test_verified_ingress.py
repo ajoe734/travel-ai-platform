@@ -150,14 +150,14 @@ def _inbox_rows(conn, tenant_id):
         ).fetchall()
 
 
-def _wait_for_blocker(observer, second_pid, future):
+def _wait_for_blocker(observer, first_pid, second_pid, future):
     """Prove the second app connection waits for the first transaction lock."""
     deadline = monotonic() + 10
     while monotonic() < deadline:
         if future.done():
             pytest.fail(f"second ingress returned before first commit: {future.result()}")
         if observer.execute(
-            "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", (second_pid,),
+            "SELECT %s = ANY(pg_blocking_pids(%s))", (first_pid, second_pid),
         ).fetchone()[0]:
             return
         sleep(0.01)
@@ -174,6 +174,8 @@ def test_concurrent_same_verified_source_continues_once_and_ack_reads_committed_
     ack_lock = Lock()
 
     with db.connect(app_database_url) as first, db.connect(app_database_url) as second, ThreadPoolExecutor(max_workers=2) as pool:
+        first_pid = first.info.backend_pid
+        second_pid = second.info.backend_pid
         first_future = pool.submit(
             _receive, first, verifier, resolver,
             inbox_event_id=event_ids[0],
@@ -182,16 +184,18 @@ def test_concurrent_same_verified_source_continues_once_and_ack_reads_committed_
             ),
         )
         assert resolver.resolving.wait(timeout=10), "first ingress did not reach resolver"
-        second_future = pool.submit(
-            _receive, second, verifier, resolver,
-            inbox_event_id=event_ids[1],
-            acknowledge=_ack_after_committed_read(
-                app_database_url, tenant_a, "source-1", acknowledgements, ack_lock,
-            ),
-        )
-        with conn.transaction():
-            _wait_for_blocker(conn, second.info.backend_pid, second_future)
-        resolver.release.set()
+        try:
+            second_future = pool.submit(
+                _receive, second, verifier, resolver,
+                inbox_event_id=event_ids[1],
+                acknowledge=_ack_after_committed_read(
+                    app_database_url, tenant_a, "source-1", acknowledgements, ack_lock,
+                ),
+            )
+            with conn.transaction():
+                _wait_for_blocker(conn, first_pid, second_pid, second_future)
+        finally:
+            resolver.release.set()
         results = [first_future.result(timeout=20), second_future.result(timeout=20)]
 
     assert sorted(result.receipt.outcome for result in results) == ["CREATED", "DUPLICATE"]
