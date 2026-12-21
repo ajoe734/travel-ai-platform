@@ -5,9 +5,9 @@
 `services.conversations.inbound.receive_inbound_message`。共用 transport 編排是
 `services.conversations.ingress.ChannelAdapter` 與
 `receive_verified_inbound`：文字與語音 adapter 都必須依序驗簽、正規化、解析可信帳號、
-持久化，commit 後才 ACK。既有文字 transport 仍由
-`receive_verified_text_inbound` 接入相同 durable receiver；語音 adapter 不得自行以
-記憶體去重或直接建立交易。
+持久化，commit 後才 ACK。既有文字 transport 的相容入口
+`receive_verified_text_inbound` 使用同一 `store_transaction`／durable inbox fence；語音
+adapter 不得自行以記憶體去重或直接建立交易。
 
 ## 收件順序與責任
 
@@ -47,8 +47,8 @@
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| `verified_ingress`：先驗證、持久化再 ACK | `services/conversations/ingress.py::{ChannelAdapter,receive_verified_inbound,receive_verified_text_inbound}`、`inbound.py::receive_inbound_message` | 新增 TEXT/VOICE synthetic adapter 走同一 verify→normalize→account→persist→ACK 路徑；CONFLICT 永不 ACK | `/tmp/fv1-channels-ingress-venv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/delivery/ tests/full_v1/conversations/`，498 passed、Python 3.12，exit 0 | adapter 真實簽章／語音 provider 與 hosted PG 未跑；本機未啟動服務。
-| `event_replay`：五欄 source key、hash 衝突、重啟與亂序 | `db/repository/outbox_inbox_repository.py::record_inbound_event`、`inbound.py`；migration 0005 unique/RLS/immutable trigger | 同 key/hash 回傳原 row；不同 hash append conflict 後 quarantine，不覆寫較新投影；ACK timeout 回歸在 ingress unit suite | `tests/db/full_v1_conversations/test_inbound_receipt.py` 是正式 schema/repository 路徑；本候選尚未在隔離 PG 執行 | 本 VM 沒有隔離 PG URL；並發、重啟、跨渠道 canonical sequence 與舊 revision 必須由同 SHA hosted DB CI 驗證，不能列為已通過。
+| `verified_ingress`：先驗證、持久化再 ACK | `services/conversations/ingress.py::{ChannelAdapter,receive_verified_inbound,receive_verified_text_inbound}`、`inbound.py::receive_inbound_message` | legacy text 改以 binding actor 進入 `store_transaction`；TEXT/VOICE synthetic adapter 共用 verify→normalize→account→persist→ACK，CONFLICT 永不 ACK | `/tmp/fv1-channels-ingress-venv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/delivery/ tests/full_v1/conversations/`，502 passed、Python 3.12，exit 0；`tests/full_v1/conversations/test_ingress.py` | adapter 真實簽章／語音 provider 與 hosted PG 未跑；本機未啟動服務。
+| `event_replay`：五欄 source key、hash 衝突、重啟與亂序 | `db/repository/outbox_inbox_repository.py::record_inbound_event`、`inbound.py`；migration 0005 unique/RLS/immutable trigger | 同 key/hash 回傳原 row；不同 hash append conflict 後 quarantine，不覆寫較新投影；新增正式 schema 的 TEXT/VOICE restart-equivalent replay/ACK 測試 | `tests/db/full_v1_conversations/test_inbound_receipt.py::test_shared_ingress_pg_replay_commits_before_ack`；本候選尚未在隔離 PG 執行 | 本 VM 沒有隔離 PG URL；並發、亂序不覆蓋 quote/proposal、跨渠道 canonical sequence 與舊 revision必須由同 SHA hosted DB CI 驗證，不能列為已通過。
 | `delivery_receipt`：response 與 attempt 分離，UNKNOWN 先查 | `services/conversations/delivery.py::submit_customer_reply` | 新增 revoked grant、stale owner epoch 阻止 provider callback；成功後將 UNKNOWN receipt 寫成獨立 attempt outbox fact | `/tmp/fv1-channels-ingress-venv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/delivery/test_customer_reply_delivery.py`，3 passed、Python 3.12，exit 0 | provider callback 與 PG/RLS grant/lease integration 未跑；真實渠道及 production acceptance 交 `VOICE-E2E-TRAVEL-01`/hosted workflow。
 
 本文件只記錄共用 ingress 邊界與可重跑的程式依據；不將歷史報告、mock 或 HTTP ACK

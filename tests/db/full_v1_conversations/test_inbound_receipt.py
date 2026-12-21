@@ -16,6 +16,7 @@ from services.conversations.durable import (
 from services.conversations.handoff import AiOutput, ContextItem, HandoffEvent
 from services.conversations.identity_resolution import CaseView, Message, Subject
 from services.conversations.inbound import _canonical_hash, receive_inbound_message
+from services.conversations.ingress import ChannelAccount, NormalizedInbound, receive_verified_inbound
 
 
 def _grant_store(admin_database_url, tenant_id):
@@ -29,6 +30,67 @@ def _grant_store(admin_database_url, tenant_id):
         admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,'eng02_test_app_user')",
                       (tenant_id, actor_id))
     return actor_id
+
+
+class _SharedIngressAdapter:
+    """Formal TEXT/VOICE adapter used against the real inbox schema."""
+
+    def __init__(self, *, tenant_id, actor_id, channel, acknowledgements):
+        self.tenant_id, self.actor_id, self.channel = tenant_id, actor_id, channel
+        self.acknowledgements = acknowledgements
+
+    def verify_signature(self, raw_event):
+        if raw_event != {"provider": "verified"}:
+            raise PermissionError("signature")
+        return raw_event
+
+    def normalize_event(self, _verified):
+        message = Message(Subject(self.tenant_id, self.channel, "opaque-subject"), "provider-event",
+                          str(uuid.UUID(int=99)), "traveler", "continue")
+        payload = {"source": {"channel": self.channel}, "retention": "METADATA_ONLY",
+                   "receipt": {"tenant_id": self.tenant_id, "channel": self.channel,
+                               "subject_id": "opaque-subject", "source_event_id": "provider-event",
+                               "conversation_id": message.conversation_id, "case_id": None}}
+        return NormalizedInbound(message, payload, _canonical_hash(payload),
+                                 "2026-12-21T09:00:00+00:00", "2026-12-21T09:01:00+00:00")
+
+    def resolve_channel_account(self, _normalized):
+        return ChannelAccount(self.tenant_id, None, "MOCK", f"shared-{self.channel}", self.actor_id)
+
+    def persist_inbound(self, conn, *, normalized, account, resolver, inbox_event_id):
+        return receive_inbound_message(
+            conn, resolver=resolver, message=normalized.message, inbox_event_id=inbox_event_id,
+            connector_account_id=None, environment=account.environment, producer=account.producer,
+            raw_hash=normalized.raw_hash, raw_payload=normalized.raw_payload,
+            processed_at=normalized.received_at,
+        )
+
+    def acknowledge_provider(self, receipt):
+        self.acknowledgements.append(receipt.outcome)
+
+
+@pytest.mark.parametrize("channel", ("TEXT", "VOICE"))
+def test_shared_ingress_pg_replay_commits_before_ack(conn, admin_database_url, tenant_a, channel):
+    """Restart-equivalent second call is a durable duplicate and re-ACKs only it."""
+    actor_id = _grant_store(admin_database_url, tenant_a)
+    acknowledgements = []
+    adapter = _SharedIngressAdapter(tenant_id=tenant_a, actor_id=actor_id, channel=channel,
+                                    acknowledgements=acknowledgements)
+    resolver = PersistentIdentityResolver(conn, lambda _subject: None)
+    first = receive_verified_inbound(conn, adapter=adapter, raw_event={"provider": "verified"},
+                                     resolver=resolver, inbox_event_id=str(uuid.uuid4()))
+    assert first.outcome == "CREATED" and acknowledgements == ["CREATED"]
+    # Rebuild the adapter/resolver as a process-restart probe.  The provider
+    # source key and capture hash, not in-memory objects, decide the replay.
+    replay = receive_verified_inbound(
+        conn,
+        adapter=_SharedIngressAdapter(tenant_id=tenant_a, actor_id=actor_id, channel=channel,
+                                      acknowledgements=acknowledgements),
+        raw_event={"provider": "verified"}, resolver=PersistentIdentityResolver(conn, lambda _subject: None),
+        inbox_event_id=str(uuid.uuid4()),
+    )
+    assert replay.outcome == "DUPLICATE" and replay.continuation is None
+    assert acknowledgements == ["CREATED", "DUPLICATE"]
 
 
 def test_identity_link_revision_is_durable_across_resolvers(conn, admin_database_url, tenant_a):

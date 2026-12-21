@@ -358,7 +358,7 @@ def test_submission_commits_before_ack_and_continuation_is_not_resolved_before_i
     assert result.continuation == CaseView(TENANT, CASE, "traveler-1", ("order-1",), ("work-1",))
     assert result.mapped.continuation is None
     assert result.acknowledged is True
-    assert conn.calls == ["SELECT", "INSERT", "UPDATE", "COMMIT", "ACK:CREATED"]
+    assert conn.calls == ["SELECT", "SELECT", "INSERT", "UPDATE", "COMMIT", "ACK:CREATED"]
 
 
 def test_forged_transport_flag_and_wrong_trusted_scope_have_zero_submission_or_ack():
@@ -405,7 +405,7 @@ def test_commit_failure_never_acknowledges_and_ack_loss_retries_without_continua
     with pytest.raises(RuntimeError, match="commit failed"):
         receive(verifier, conn=failed_commit, acknowledge=lambda receipt: acked.append(receipt.outcome))
     assert acked == []
-    assert failed_commit.calls == ["SELECT", "INSERT", "UPDATE", "COMMIT"]
+    assert failed_commit.calls == ["SELECT", "SELECT", "INSERT", "UPDATE", "COMMIT"]
 
     conn = ObservableConnection()
     resolved: list[str] = []
@@ -523,7 +523,7 @@ def test_projection_conflict_with_same_capture_hash_rolls_back_empty_or_received
 
     assert acknowledged == []
     assert resolved == []
-    assert conn.calls == ["SELECT", "INSERT", "ROLLBACK"]
+    assert conn.calls == ["SELECT", "SELECT", "INSERT", "ROLLBACK"]
     assert conn.inbox == {}
 
 
@@ -559,7 +559,7 @@ def test_projection_conflict_with_same_capture_hash_leaves_received_event_recove
 
     assert acknowledged == []
     assert resolved == []
-    assert conn.calls == ["SELECT", "INSERT", "SELECT", "ROLLBACK"]
+    assert conn.calls == ["SELECT", "SELECT", "INSERT", "SELECT", "ROLLBACK"]
     assert next(iter(conn.inbox.values()))[9] == "RECEIVED"
 
 
@@ -586,7 +586,7 @@ def test_received_event_with_matching_projection_recovers_and_acknowledges():
 
     assert recovered.receipt.outcome == "CREATED" and recovered.acknowledged
     assert resolved == ["evt-1"] and acknowledged == ["CREATED"]
-    assert conn.calls == ["SELECT", "INSERT", "SELECT", "UPDATE", "COMMIT"]
+    assert conn.calls == ["SELECT", "SELECT", "INSERT", "SELECT", "UPDATE", "COMMIT"]
     assert next(iter(conn.inbox.values()))[9] == "PROCESSED"
 
 
@@ -632,7 +632,7 @@ def test_processed_projection_conflict_with_same_capture_hash_is_not_acknowledge
 
     assert acknowledged == []
     assert resolved == []
-    assert conn.calls == ["SELECT", "INSERT", "SELECT", "COMMIT"]
+    assert conn.calls == ["SELECT", "SELECT", "INSERT", "SELECT", "COMMIT"]
     assert conn.inbox == inbox_before
 
 
@@ -660,4 +660,4 @@ def test_same_content_replay_acknowledges_durable_duplicate_without_continuation
     assert replay.receipt.outcome == "DUPLICATE"
     assert replay.continuation is None and replay.acknowledged
     assert acknowledged == ["CREATED", "DUPLICATE"]
-    assert conn.calls == ["SELECT", "INSERT", "SELECT", "COMMIT"]
+    assert conn.calls == ["SELECT", "SELECT", "INSERT", "SELECT", "COMMIT"]

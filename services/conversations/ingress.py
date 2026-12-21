@@ -27,7 +27,6 @@ from connectors.messaging.text import (
     TextChannelAdapter,
     VerifiedInboundTextEnvelope,
 )
-from db.repository import db
 from db.repository.full_v1 import store_transaction
 from services.conversations.identity_resolution import CaseView, IdentityResolver
 from services.conversations.inbound import InboundReceipt, receive_inbound_message
@@ -343,12 +342,17 @@ def receive_verified_text_inbound(
                 raise projection_conflict
 
         resolver_for_submission = RejectProjectionContinuation()  # type: ignore[assignment]
-    # The legacy text projection only owns inbox/case continuation and is
-    # invoked by its authenticated adapter transaction.  It must not create a
-    # nested store transaction here: nested commits would make the ACK boundary
-    # ambiguous.  The common ChannelAdapter receiver above is the direct
-    # app-role entry point for new text/voice adapters.
-    with db.tenant_transaction(conn, verified.adapter.tenant_id):
+    # Keep the legacy text facade on the same app-role transaction boundary as
+    # the common receiver.  ``TextThreadBinding.actor_id`` is selected by the
+    # trusted verifier/session binding, rather than by the transport payload.
+    # This is intentionally one transaction: inbox capture, continuation
+    # decision and PROCESSED marker either commit together or leave a
+    # recoverable RECEIVED row.  In particular, do not fall back to the old
+    # tenant-only context; it bypasses the membership/actor fence used by the
+    # canonical conversation repositories.
+    with store_transaction(
+        conn, tenant_id=verified.adapter.tenant_id, actor_id=verified.binding.actor_id,
+    ):
         receipt = receive_inbound_message(
             conn,
             resolver=resolver_for_submission,
