@@ -436,16 +436,18 @@ def _reconcile_order_granularity(rows):
     return reconciled
 
 
-def _effective_order_costs(order: Order, cutoff: datetime):
+def _effective_order_costs(order: Order, cutoff: datetime, start: datetime | None = None):
     """Return a period-effective cost view while retaining compatible summaries."""
     if not order.cost_records or order.allocation_id is not None:
         return (order.costs, order.estimated_costs, order.missing_costs, (), ())
-    active = [cost for cost in order.cost_records if parse_timestamp(cost.at) < cutoff]
+    visible = [cost for cost in order.cost_records if parse_timestamp(cost.at) < cutoff]
     superseded = {
-        cost.supersedes_cost_id for cost in active
+        cost.supersedes_cost_id for cost in visible
         if cost.cost_status == "ACTUAL" and cost.supersedes_cost_id is not None
     }
-    active = [cost for cost in active if cost.id not in superseded]
+    active = [cost for cost in visible
+              if cost.id not in superseded
+              and (start is None or parse_timestamp(cost.at) >= start)]
     names = {cost.cost_kind.lower() for cost in order.cost_records}
     costs = {name: amount for name, amount in order.costs.items() if name not in names}
     estimates = {name: amount for name, amount in order.estimated_costs.items() if name not in names}
@@ -484,7 +486,8 @@ def _order_cost_carriers(sources, start: datetime, end: datetime, measured_cost_
     Cost records are immutable event identities, so the later event can be
     deduplicated independently and represented as a zero-denominator carrier.
     """
-    events: dict[str, tuple[Order, CostRecord]] = {}
+    carriers: dict[str, tuple[Order, dict[str, CostRecord], set[str]]] = {}
+    formal_costs: dict[str, CostRecord] = {}
     for source in sources:
         if source.status in ("failed", "disconnected"):
             continue
@@ -493,24 +496,31 @@ def _order_cost_carriers(sources, start: datetime, end: datetime, measured_cost_
                 continue
             _validate(order)
             for cost in order.cost_records:
-                if not start <= parse_timestamp(cost.at) < end:
-                    continue
-                previous = events.get(cost.id)
-                if previous is not None and previous[1] != cost:
+                previous = formal_costs.get(cost.id)
+                if previous is not None and previous != cost:
                     raise ValueError("conflicting order cost record")
-                events[cost.id] = (order, cost)
+                formal_costs[cost.id] = cost
+                carrier_id = order.verified_order_id or order.id
+                template, records, in_period_ids = carriers.get(
+                    carrier_id, (order, {}, set()))
+                records[cost.id] = cost
+                if start <= parse_timestamp(cost.at) < end and cost.id not in measured_cost_ids:
+                    in_period_ids.add(cost.id)
+                carriers[carrier_id] = (template, records, in_period_ids)
     return tuple(
         replace(
-            order, id=f"{order.id}:cost:{cost.id}", at=cost.at,
+            order, id=f"{carrier_id}:cost:{min(in_period_ids)}",
             revenue=0, refund=0, costs={}, estimated_costs={}, missing_costs=(),
-            required_cost_kinds=(), cost_records=(cost,), cost_only=True,
+            allocation_id=None, required_cost_kinds=(),
+            cost_records=tuple(sorted(records.values(), key=lambda cost: (parse_timestamp(cost.at), cost.id))),
+            cost_only=True,
         )
-        for cost_id, (order, cost) in sorted(events.items())
-        if cost_id not in measured_cost_ids and order.allocation_id is None
+        for carrier_id, (order, records, in_period_ids) in sorted(carriers.items())
+        if in_period_ids
     )
 
 
-def _measures(kind, rows, cutoff):
+def _measures(kind, rows, cutoff, start=None):
     """各指標自行定義母體，無樣本時保留空值。"""
     if kind == "work":
         eligible = [w for w in rows if w.eligible]
@@ -571,7 +581,7 @@ def _measures(kind, rows, cutoff):
             order_cost_corrections = set()
             for order in (*orders, *cost_only_orders):
                 costs, estimated_costs, missing_costs, source_ids, corrections = _effective_order_costs(
-                    order, cutoff)
+                    order, cutoff, start=start)
                 order_cost_source_ids.update(source_ids)
                 order_cost_corrections.update(corrections)
                 for name, amount in costs.items():
@@ -607,7 +617,7 @@ def _measures(kind, rows, cutoff):
                 all((lambda costs, estimates, missing_costs, *_: bool(costs)
                     and None not in costs.values()
                     and not missing_costs
-                    and not estimates)(*_effective_order_costs(order, cutoff))
+                    and not estimates)(*_effective_order_costs(order, cutoff, start=start))
                     for order in slices)
                 for slices in order_costs.values()
             )
@@ -744,7 +754,8 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
                 rows = [o for o in orders if isinstance(o, Order)
                         and lower <= parse_timestamp(o.at) < upper]
                 measured_cost_ids = {
-                    cost.id for order in rows for cost in order.cost_records
+                    cost.id for order in rows if order.allocation_id is None
+                    for cost in order.cost_records
                 }
                 rows.extend(_order_cost_carriers(group, lower, upper, measured_cost_ids))
                 rows.extend(row for row in _unique_rows(group, lower, upper)
@@ -762,7 +773,7 @@ def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, mini
     cutoff = upper.astimezone(timezone.utc)
     stale = [s.ref for s in group if s.status == "ok" and parse_timestamp(s.updated_at) < cutoff]
     version = "v2" if kind == "order" else "v1"
-    for axis, metric, unit, count, covered, numerator, details in _measures(kind, rows, cutoff):
+    for axis, metric, unit, count, covered, numerator, details in _measures(kind, rows, cutoff, lower):
         evidence = [{"ref": s.ref, "version": s.version, "updated_at": s.updated_at,
                      "status": s.status, "promotion": s.promotion} for s in group]
         population = details.get("total_cases", count)

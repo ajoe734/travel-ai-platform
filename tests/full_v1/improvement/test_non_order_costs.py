@@ -9,13 +9,14 @@ from services.insights.improvement_metrics import NonOrderCost, calculate_observ
 from services.insights.sources import build_store_sources
 
 
-def _source_data(*, costs, include_order=True):
+def _source_data(*, costs, include_order=True, payment_at="2026-02-01T09:05:00Z",
+                 extra_payments=()):
     return {
         "orders": ([{"id": "order-1", "case_id": "case-order", "status": "CONFIRMED",
                      "created_at": "2026-02-01T09:00:00Z"}] if include_order else []),
         "payments": ([{"id": "payment-1", "order_id": "order-1", "currency": "TWD",
                        "currency_scale_ref": "twd-v1", "captured_amount_minor_units": 100,
-                       "created_at": "2026-02-01T09:05:00Z"}] if include_order else []),
+                       "created_at": payment_at}, *extra_payments] if include_order else []),
         "refunds": [], "attributions": [], "settlements": [], "costs": costs,
     }
 
@@ -227,6 +228,93 @@ def test_order_cost_records_survive_replica_deduplication_in_both_source_orders(
             None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
             as_of="2026-02-02T00:00:00Z", version="test-v1", include_kinds=("order",),
         )
+
+
+def test_payment_basis_counts_order_cost_only_in_its_occurrence_period():
+    """A later payment date must not replay an already measured formal cost."""
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(
+                   costs=[_cost(cost_id="paid", order_id="order-1", amount=11)],
+                   payment_at="2026-02-02T09:00:00Z")):
+        source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", date_basis="payment",
+            include_kinds=("order",),
+        )
+    first, second = calculate_periods(
+        (source,), tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+        boundaries=(date(2026, 2, 1), date(2026, 2, 2), date(2026, 2, 3)), minimum_sample=1,
+    )
+    first_profit = _profit_for_period(first)
+    second_profit = _profit_for_period(second)
+    whole_profit = next(row for row in calculate_observations(
+        (source,), tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+        start=date(2026, 2, 1), end=date(2026, 2, 3), minimum_sample=1,
+    ) if row["metric_key"] == "known_cost_contribution"
+           and row["numerator"]["currency"] == "TWD")
+    assert first_profit["numerator"]["known_cost"] == 11
+    assert first_profit["coverage"]["order_cost_source_ids"] == ["paid"]
+    assert first_profit["denominator"]["value"] == 0
+    assert second_profit["numerator"]["known_cost"] is None
+    assert second_profit["denominator"]["value"] == 1
+    assert whole_profit["numerator"]["known_cost"] == 11
+    assert whole_profit["denominator"]["value"] == 1
+
+
+def test_order_cost_correction_is_effective_as_one_chain_in_its_later_period():
+    costs = [
+        _cost(cost_id="missing", order_id="order-1", status="INCOMPLETE",
+              occurred_at="2026-02-02T10:00:00Z"),
+        _cost(cost_id="final", order_id="order-1", amount=11, supersedes="missing",
+              occurred_at="2026-02-02T11:00:00Z"),
+    ]
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=costs)):
+        source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", include_kinds=("order",),
+        )
+    first, second = calculate_periods(
+        (source,), tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+        boundaries=(date(2026, 2, 1), date(2026, 2, 2), date(2026, 2, 3)), minimum_sample=1,
+    )
+    first_profit = _profit_for_period(first)
+    second_profit = _profit_for_period(second)
+    assert first_profit["denominator"]["value"] == 1
+    assert first_profit["numerator"]["known_cost"] is None
+    assert first_profit["coverage"]["missing_costs"] == {"unspecified": 1}
+    assert second_profit["denominator"]["value"] == 0
+    assert second_profit["numerator"]["known_cost"] == 11
+    assert second_profit["coverage"]["order_cost_source_ids"] == ["final"]
+    assert second_profit["coverage"]["order_cost_corrections"] == [
+        {"id": "final", "supersedes_cost_id": "missing"},
+    ]
+    assert second_profit["coverage"]["missing_costs"] == {}
+
+
+def test_split_payment_keeps_unallocated_cost_as_one_formal_cost_carrier():
+    second_payment = {
+        "id": "payment-2", "order_id": "order-1", "currency": "TWD",
+        "currency_scale_ref": "twd-v1", "captured_amount_minor_units": 100,
+        "created_at": "2026-02-01T12:00:00Z",
+    }
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(
+                   costs=[_cost(cost_id="paid", order_id="order-1", amount=11)],
+                   extra_payments=(second_payment,))):
+        source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", date_basis="payment",
+            include_kinds=("order",),
+        )
+    profit = _profit_for_period(calculate_periods(
+        (source,), tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+        boundaries=(date(2026, 2, 1), date(2026, 2, 2)), minimum_sample=1,
+    )[0])
+    assert profit["denominator"]["value"] == 1
+    assert profit["numerator"]["known_cost"] == 11
+    assert profit["coverage"]["order_cost_source_ids"] == ["paid"]
+    assert profit["coverage"]["missing_costs"] == {"payment_cost_allocation": 2}
     replica_rows = tuple(replace(row, cost_records=(), costs={}) if not isinstance(row, NonOrderCost)
                          else row for row in source.rows)
     for ref in ("aaa", "zzz"):
