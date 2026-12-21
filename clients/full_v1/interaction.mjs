@@ -100,6 +100,15 @@ export class Interaction {
   // 「原請求其實稍後才真正落地」最壞只會讓重送拿到一個乾淨的 409（提示重新查核），不會造成
   // 兩筆真正的租約事件或回覆事件。只有送出內容（action／body）與上一次完全相同才重用；
   // 使用者換了動作或欄位內容視為新的意圖，重新產生一把鍵。
+  //
+  // 這把記憶必須撐過「同一個已驗證登入底下」的任何中途事件，否則安全網本身會被戳破：
+  // - 鍵依 (resource, action) 存放，不是單一 resource 一格——同一個 thread 上插入另一種動作
+  //   （例如 reply 卡住查核時又送 transfer）不會蓋掉前一個動作的鍵，兩種動作各自獨立記憶。
+  // - 只在真正的身分終止（logout／revoke）才清空；#reset() 本身（連線中、切店開始時）不清，
+  //   否則切店失敗、回退原身分後，原本卡住的動作會因為記憶被清空而在重送時換成新鍵，讓「原請求
+  //   稍後才真正落地」與「重送」變成兩筆真正的事件——這正是安全網要防的事。resource 鍵名本身
+  //   已經內含登入身分（owner／tenant_id／subject_kind），不同身分不會撞到同一把鍵，故不需要
+  //   另外在識別別人身分時清空。
   #lastAttempt = new Map();
   #approval;
   #serial = 0;
@@ -113,17 +122,20 @@ export class Interaction {
     ++this.#serial;
     this.#history = [];
     this.#session = this.#approval = undefined;
-    this.#lastAttempt.clear();
     this.#state = { phase, actions: [] };
   }
 
+  // 身分真正終止（使用者主動登出，或伺服器撤權）才清空重送記憶；switchStore／connect 走的
+  // #reset() 不清——見 #lastAttempt 宣告處的說明，否則會戳破重送安全網。
   logout() {
     this.#drafts.clear();
+    this.#lastAttempt.clear();
     this.#reset('SIGNED_OUT');
   }
 
   revoke() {
     this.#drafts.clear();
+    this.#lastAttempt.clear();
     this.#reset('DENIED');
   }
 
@@ -296,12 +308,13 @@ export class Interaction {
     const draft = this.#draftKey(action);
     // 重送同一個 thread 動作、同一份內容時沿用上一次用過的 Idempotency-Key（見 #lastAttempt
     // 宣告處的說明），讓伺服器既有的鍵去重擋下任何可能的重複效果；動作或內容一變就是新的
-    // 意圖，換發新鍵。
-    const remembered = route.group === 'thread' ? this.#lastAttempt.get(resource) : undefined;
-    const reuseKey = remembered && remembered.action === action && JSON.stringify(remembered.body) === JSON.stringify(body);
+    // 意圖，換發新鍵。鍵依 (resource, action) 存放，插入另一種動作不會蓋掉這一個的記憶。
+    const attemptKey = JSON.stringify([resource, action]);
+    const remembered = route.group === 'thread' ? this.#lastAttempt.get(attemptKey) : undefined;
+    const reuseKey = remembered && JSON.stringify(remembered.body) === JSON.stringify(body);
     const key = reuseKey ? remembered.key : crypto.randomUUID();
     const command = { action, body, version, key };
-    if (route.group === 'thread') this.#lastAttempt.set(resource, { action, body, key });
+    if (route.group === 'thread') this.#lastAttempt.set(attemptKey, { body, key });
     const pending = { action, key: command.key, body };
     this.#pending.set(resource, pending);
     const current = ++this.#serial;

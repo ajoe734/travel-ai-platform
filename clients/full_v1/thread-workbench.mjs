@@ -6,23 +6,33 @@
 // 待設計（specs/full_v1/application/timeline.md）。
 //
 // 已知未接通的服務（不在本卡 write_scopes，已於 timeline.md 列為缺口，交 Supervisor 協調）：
-// - events[].content_ref 沒有可讀端點，畫面只能顯示「有/無正文」，無法顯示正文本身。
+// - events[].content_ref 沒有可讀端點，畫面只能顯示「有/無正文」，無法顯示正文本身；
+//   TRANSCRIPT 事件的 segment（services/conversations/timeline_projection.py:1122 原樣透傳）
+//   本身也只有 turn／sequence／start_ms／end_ms／confidence／language 等時間與可信度中繼資料，
+//   沒有任何文字欄位——逐字稿文字一樣要靠同一個尚未接通的 content_ref 端點，不是漏讀、是
+//   伺服器目前真的沒有另一個管道可以給。
 // - sessions[].audio.audio_ref／events[].audio.audio_ref 即使 playable=true 也沒有可下載的
-//   URL 端點，畫面只顯示「可播放／不可播放＋原因」，不會嘗試渲染 <audio src>。
+//   URL 端點，畫面只顯示「可播放／不可播放＋原因」，不會嘗試渲染 <audio src>；同一個原因，
+//   畫面也不能宣稱「有文字轉錄可替代」卻什麼都生不出來。
 // - /v1/context 不含呼叫者自己的 actor_id，claim／release 的弱證據查核無法比對 owner 是否
 //   真的是本人；transfer 沒有逐次嘗試的可查核記錄。兩者見 interaction.mjs 開頭註解。
+// - events[].approval／proposal 都只是 {tenant_id,id} 的參照（services/conversations/
+//   timeline_projection.py:1085-1095，對照 tests/full_v1/workbench/test_timeline_projection.py
+//   的夾具），沒有 reason／options／status／核准或拒絕結果等欄位可讀；APPROVAL_REQUEST／
+//   DECISION 這類事件型別在目前的服務層根本不存在。畫面忠實呈現「這筆事件掛著哪個授權或提案
+//   參照」已是目前資料能給的全部，不能編造裡面沒有的核准／拒絕明細。
 import { application } from './application.mjs';
 import { Interaction } from './interaction.mjs';
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 const AUDIO_FALLBACK = {
-  CONSENT_REQUIRED: '需要先取得錄音同意才能播放，目前以文字轉錄替代。',
-  NOT_RECORDED: '這段沒有錄音，僅有文字轉錄。',
-  REDACTED: '錄音已依保留政策刪除，僅保留文字轉錄。',
-  EXPIRED: '錄音保存期限已過，僅保留文字轉錄。',
-  METADATA_ONLY: '僅保留錄音中繼資料，無法播放，請改看文字轉錄。',
-  UNKNOWN: '目前無法判定錄音存取狀態，暫以文字轉錄替代。',
+  CONSENT_REQUIRED: '需要先取得錄音同意才能播放。',
+  NOT_RECORDED: '這段沒有錄音。',
+  REDACTED: '錄音已依保留政策刪除。',
+  EXPIRED: '錄音保存期限已過。',
+  METADATA_ONLY: '僅保留錄音中繼資料，無法播放。',
+  UNKNOWN: '目前無法判定錄音存取狀態。',
 };
 
 const VISIBILITY_LABEL = { traveler_visible: '旅客可見', internal: '內部備註', restricted: '分層限制' };
@@ -40,7 +50,10 @@ function connectionLabel(session) {
 function audioLine(audio) {
   if (!audio) return '無錄音資訊';
   if (audio.playable) return '可播放錄音（目前沒有可下載的錄音服務端點，已知缺口，見 timeline.md）';
-  return AUDIO_FALLBACK[audio.access_status] || AUDIO_FALLBACK.UNKNOWN;
+  const reason = AUDIO_FALLBACK[audio.access_status] || AUDIO_FALLBACK.UNKNOWN;
+  // 不能宣稱「有文字轉錄可替代」卻什麼都顯示不出來：逐字稿文字本身也還沒有可讀端點
+  // （見本檔開頭的已知缺口說明），這裡誠實標註，不是漏做文字替代、是目前真的拿不到。
+  return `${reason}目前也沒有可呈現的文字替代內容（已知缺口，見 timeline.md）。`;
 }
 
 function renderSession(s) {
@@ -49,6 +62,24 @@ function renderSession(s) {
     <span class="badge ${s.connection_status === 'CONNECTED' ? 'ok' : 'wait'}">${connectionLabel(s)}</span>
     <div class="muted">${esc(audioLine(s.audio))}</div>
   </li>`;
+}
+
+// 事件可能掛著的授權明細：approval／proposal 只是 {tenant_id,id} 參照（見本檔開頭已知缺口
+// 說明），TOOL_RECEIPT 掛 work／task／operation／business_key／request_hash（services/
+// conversations/timeline_projection.py:1052-1076），DELIVERY 掛自己的 delivery（attempt／
+// status／external_ref，與掛在 AI_RESPONSE／HUMAN_RESPONSE 上的 delivery_summary 是兩件事，
+// 不能共用同一個讀法）。忠實列出這些參照，不是補出裡面沒有的核准／拒絕原因。
+function eventDetailLines(e) {
+  const lines = [];
+  if (e.approval) lines.push(`核准依據 ${esc(e.approval.id)}`);
+  if (e.proposal) lines.push(`提案依據 ${esc(e.proposal.id)}${e.proposal_revision != null ? `（revision ${esc(String(e.proposal_revision))}）` : ''}`);
+  if (e.event_type === 'TOOL_RECEIPT' && e.operation) {
+    lines.push(`工具操作 ${esc(e.operation)}（business_key ${esc(e.business_key)}，work ${esc(e.work?.id)}，task ${esc(e.task?.id)}）`);
+  }
+  if (e.event_type === 'DELIVERY' && e.delivery) {
+    lines.push(`送達嘗試 #${esc(String(e.delivery.attempt))} ${esc(e.delivery.status)}${e.delivery.external_ref ? `（外部編號 ${esc(e.delivery.external_ref)}）` : ''}`);
+  }
+  return lines.map(line => `<div class="muted">${line}</div>`).join('');
 }
 
 function renderEvent(e) {
@@ -67,6 +98,7 @@ function renderEvent(e) {
   return `<li class="event" data-event-id="${esc(e.event_id)}">
     <div>${esc(e.actor?.actor_kind)} ${esc(e.actor?.actor_id)}　<em>${esc(e.event_type)}</em> ${visBadge} ${epochBadge}${confidence}${citations}</div>
     <div class="muted">${content}</div>
+    ${eventDetailLines(e)}
     ${delivery}
   </li>`;
 }
@@ -90,6 +122,28 @@ function renderTransferReceipt(receipt) {
   const label = receipt.state === 'REQUESTED' ? `已送出轉接請求（transfer_id ${esc(receipt.transfer_id)}），尚未接通` :
     receipt.state === 'FAILED' ? '轉接失敗，渠道未能提出轉接' : esc(receipt.state);
   return `<p class="muted">上次轉接結果：${label}</p>`;
+}
+
+// lastTransferReceipt 必須按「已驗證登入 × tenant × Thread」隔離，不能是整個 mount 共用的
+// 一格——否則 A 店的轉接結果會在登出換 B 店之後還殘留在畫面上（跨租戶洩漏）。鍵不含
+// session／attempt 是因為畫面本來就只呈現「這個 Thread 上次一次轉接嘗試」的結果，同一把鍵
+// 被下一次嘗試覆寫是預期行為，不是洩漏。
+function transferReceiptKey(context, threadId) {
+  if (!context || !threadId) return undefined;
+  return JSON.stringify([context.tenant_id, context.subject_kind, threadId]);
+}
+
+// data.operations（services/conversations/timeline_projection.py:1248，與 data.events 一起
+// 隨主要的 timeline 讀取回來，不是另一個端點）：依 operation／business_key 去重後的工具操作
+// 彙總；transaction_status 目前伺服器固定回 'UNKNOWN'（同檔 1069 行），忠實顯示，不能自己
+// 判斷成功或失敗。
+function renderOperations(operations) {
+  if (!operations?.length) return '';
+  return `
+  <section class="card">
+    <h3>工具操作彙總</h3>
+    <ul id="operations-list">${operations.map(op => `<li>${esc(op.operation)}　business_key ${esc(op.business_key)}　work ${esc(op.work_id)}　task ${esc(op.task_id)}　交易狀態 ${esc(op.transaction_status)}</li>`).join('')}</ul>
+  </section>`;
 }
 
 function renderThread(state, lastTransferReceipt) {
@@ -129,6 +183,7 @@ function renderThread(state, lastTransferReceipt) {
     <ol id="events-list">${(data.events || []).map(renderEvent).join('')}</ol>
     ${data.has_omitted_items ? '<p class="muted">部分項目因權限層級被伺服器省略。</p>' : ''}
   </section>
+  ${renderOperations(data.operations)}
   <section class="card">
     <h3>相關資料</h3>
     <button data-act="view-citations" id="view-citations-btn">查看引用</button>
@@ -178,14 +233,43 @@ function renderThread(state, lastTransferReceipt) {
   `;
 }
 
+// evidence_links 的真實形狀（services/conversations/timeline_projection.py:994-1007，對照
+// tests/full_v1/workbench/test_timeline_projection.py 的夾具）沒有 `id` 欄位——link.evidence_ref
+// 才是指向證據本體的 {tenant_id,id} 參照（schema 1.0 的舊連結甚至整個沒有 evidence_ref），
+// link.source 才是來源中繼資料（purpose／usage／external_ref…）。先前讀 l.id 永遠是
+// undefined，不是忠實呈現、是讀錯欄位。
+function renderCitationLink(l) {
+  const ref = l.evidence_ref ? esc(l.evidence_ref.id) : '（schema 1.0 連結，無 evidence_ref）';
+  const purpose = l.source?.purpose ? `　${esc(l.source.purpose)}` : '';
+  return `${ref}${purpose}（${esc(VISIBILITY_LABEL[l.visibility] || l.visibility)}）`;
+}
+
 function renderCitations(state, threadId) {
   const citations = state.data?.citations || [];
   return `
   <h2 id="citations-heading" tabindex="-1">Thread ${esc(threadId)} · 引用</h2>
   <section class="card">
-    <ul>${citations.length ? citations.map(c => `<li>${esc(c.event_id)}　引用：${c.links.map(l => esc(l.id)).join('、') || '（無）'}</li>`).join('') : '<li class="muted">沒有引用</li>'}</ul>
+    <ul>${citations.length ? citations.map(c => `<li>${esc(c.event_id)}　引用：${c.links?.length ? c.links.map(renderCitationLink).join('、') : '（無）'}</li>`).join('') : '<li class="muted">沒有引用</li>'}</ul>
   </section>
   <button data-act="back" id="back-btn">返回 Thread</button>`;
+}
+
+// receipts 是異質清單（services/application/threads.py:219-233）：真正的回覆送達收據有
+// reply_event_id／attempt_id／status／received_at；但 TOOL_RECEIPT／DELIVERY 這兩種事件型別
+// 是直接把投影過的原始事件塞進同一個陣列，鍵名是 event_id／event_type，沒有 reply_event_id
+// 也沒有 attempt_id——先前一律用 reply 收據的讀法顯示，這兩種事件只會看到空欄，不是真的
+// 沒有收據內容可顯示。
+function renderReceiptItem(r) {
+  if (r.reply_event_id) {
+    return `<li>${esc(r.reply_event_id)}　${esc(r.event_type)}　attempt ${esc(r.attempt_id)}　${esc(r.status)}　${esc(r.received_at || '')}</li>`;
+  }
+  if (r.event_type === 'TOOL_RECEIPT') {
+    return `<li>工具收據 ${esc(r.event_id)}　operation ${esc(r.operation)}　business_key ${esc(r.business_key)}　work ${esc(r.work?.id)}　task ${esc(r.task?.id)}</li>`;
+  }
+  if (r.event_type === 'DELIVERY' && r.delivery) {
+    return `<li>送達收據 ${esc(r.event_id)}　attempt ${esc(r.delivery.attempt)}　${esc(r.delivery.status)}${r.delivery.external_ref ? `　外部編號 ${esc(r.delivery.external_ref)}` : ''}</li>`;
+  }
+  return `<li>${esc(r.event_id ?? r.reply_event_id)}　${esc(r.event_type)}</li>`;
 }
 
 function renderReceipts(state, threadId) {
@@ -193,7 +277,7 @@ function renderReceipts(state, threadId) {
   return `
   <h2 id="receipts-heading" tabindex="-1">Thread ${esc(threadId)} · 送達收據</h2>
   <section class="card">
-    <ul>${receipts.length ? receipts.map(r => `<li>${esc(r.reply_event_id)}　${esc(r.event_type)}　attempt ${esc(r.attempt_id)}　${esc(r.status)}　${esc(r.received_at || '')}</li>`).join('') : '<li class="muted">沒有送達收據</li>'}</ul>
+    <ul>${receipts.length ? receipts.map(renderReceiptItem).join('') : '<li class="muted">沒有送達收據</li>'}</ul>
   </section>
   <button data-act="back" id="back-btn">返回 Thread</button>`;
 }
@@ -259,7 +343,8 @@ export function mount(doc, fetchSession, domains) {
   // Thread 時使用的 focus 三元組，在渲染完成後重新核對一次目的地 DOM，而不是只信任 render() 之前
   // 已經決定好、而且必然偏向備援的那個結果。
   let lastFocusTriple;
-  let lastTransferReceipt;
+  // Thread 鍵 → 上次轉接收據；見 transferReceiptKey() 的隔離說明。
+  const transferReceipts = new Map();
 
   function focusAfterRender() {
     let id = ui.state.focus;
@@ -274,6 +359,9 @@ export function mount(doc, fetchSession, domains) {
   function render() {
     const state = ui.state;
     const threadId = state.route?.id;
+    // 身分真正終止時（登出、撤權、逾時重新登入）清掉所有按身分隔離的畫面記憶，不留殘跡給
+    // 下一個登入或不同租戶的畫面；見 transferReceiptKey() 的隔離說明。
+    if (['SIGNED_OUT', 'DENIED', 'EXPIRED'].includes(state.phase)) { transferReceipts.clear(); pendingWorkContinuation = undefined; }
     if (state.phase === 'SIGNED_OUT') root.innerHTML = renderLogin();
     else if (state.phase === 'EXPIRED') root.innerHTML = renderLogin('登入逾時，請重新登入。');
     else if (state.phase === 'DENIED') root.innerHTML = renderLogin('目前身分沒有這個範圍的存取權，或工作階段已被收回，請重新登入。');
@@ -287,7 +375,7 @@ export function mount(doc, fetchSession, domains) {
       <div class="notice" role="alert">上一個操作的結果尚未確認，請勿重新送出。<button data-act="recheck" id="recheck-btn">重新查核</button></div>
       <button data-act="logout" id="logout-btn">登出</button>`;
     else if (THREAD_SUBVIEWS[state.route?.group]) root.innerHTML = THREAD_SUBVIEWS[state.route.group](state, threadId);
-    else if (state.route?.group === 'thread') root.innerHTML = renderThread(state, lastTransferReceipt);
+    else if (state.route?.group === 'thread') root.innerHTML = renderThread(state, transferReceipts.get(transferReceiptKey(state.context, threadId)));
     else root.innerHTML = renderHome(state);
     focusAfterRender();
   }
@@ -314,6 +402,39 @@ export function mount(doc, fetchSession, domains) {
   // 既有的 work.take-over；release 之後走既有的 work.return-to-ai 真正完成 AI 恢復（thread.release
   // 本身只把租約轉到 AI_RESUME_PENDING）。這裡不是另造一條會同時完成兩段轉移的捷徑動作，是
   // 依序呼叫既有 thread／work 兩個 route group 自己的讀寫動作。
+  //
+  // thread.claim／release 送出後逾時（CHECK_ORIGINAL），不能因為「這一次 handle() 呼叫裡沒有
+  // 立刻拿到 RECEIVED」就放棄第二段：伺服器可能已經生效，之後 recheck 用既有的 threadReconciliation
+  // 弱證據查核確定生效時，若不續辦 work.take-over／work.return-to-ai，租約會永遠停在
+  // HUMAN_ACTIVE／AI_RESUME_PENDING，使用者當下填的接手原因／交還摘要／未完事項也會整個遺失
+  // ——而且不能重送 thread.claim／release 本身（伺服器已生效，重送只換來 409 或狀態不符）。
+  // pendingWorkContinuation 記住「這個 Thread 的這個動作一旦查核確定生效，要續辦哪個 Work、
+  // 帶什麼人工資訊」，在送出當下與每次 recheck 之後都檢查是否到了可以續辦的時機。
+  let pendingWorkContinuation;
+
+  function continuationApplied(continuation, header) {
+    if (!continuation || !header?.ownership) return false;
+    const target = continuation.act === 'claim' ? 'HUMAN_ACTIVE' : 'AI_RESUME_PENDING';
+    return header.ownership.state === target && header.ownership.owner_epoch === continuation.fromEpoch + 1;
+  }
+
+  async function continueWork(continuation) {
+    pendingWorkContinuation = undefined;
+    await ui.open({ group: 'work', id: continuation.workId });
+    if (continuation.act === 'claim') await ui.submit(ui.state.token, 'take-over', { case_id: continuation.caseId, reason: continuation.reason });
+    else await ui.submit(ui.state.token, 'return-to-ai', { case_id: continuation.caseId, ai_proposal: continuation.proposal });
+    if (ui.state.phase === 'RECEIVED') await openThread(continuation.threadId);
+  }
+
+  // recheck 確定了卡住的 claim／release 到底有沒有生效之後，若正好有一筆等待續辦的 Work，
+  // 依查核結果決定續辦或放棄（放棄不是遺失——是這次 claim／release 確定沒有生效，使用者
+  // 本來就可以、也應該重新操作，下一次送出會設定一筆新的 continuation）。
+  async function maybeContinueWork() {
+    if (!pendingWorkContinuation || ui.state.route?.group !== 'thread' ||
+        ui.state.route.id !== pendingWorkContinuation.threadId || ui.state.phase !== 'READY' || ui.state.pending) return;
+    if (continuationApplied(pendingWorkContinuation, ui.state.data?.header)) await continueWork(pendingWorkContinuation);
+    else pendingWorkContinuation = undefined;
+  }
 
   async function handle(act) {
     if (act === 'login') return guarded(() => ui.connect(api, field('login-owner').value));
@@ -335,7 +456,10 @@ export function mount(doc, fetchSession, domains) {
       return guarded(() => ui.open({ group, id: threadId }, focus));
     }
     if (act === 'back') return guarded(() => ui.back(id => !!doc.getElementById(id)));
-    if (act === 'recheck') return guarded(() => ui.refresh());
+    if (act === 'recheck') return guarded(async () => {
+      await ui.refresh();
+      await maybeContinueWork();
+    });
     if (act === 'claim') {
       const threadId = ui.state.route.id;
       const header = ui.state.data?.header;
@@ -344,12 +468,14 @@ export function mount(doc, fetchSession, domains) {
       const activeCase = header?.active_case;
       const reason = field('take-over-reason')?.value;
       return guarded(async () => {
+        pendingWorkContinuation = activeWork ? { threadId, act: 'claim', fromEpoch: expected_epoch, workId: activeWork.id, caseId: activeCase.id, reason } : undefined;
         await ui.submit(ui.state.token, 'claim', { expected_epoch });
-        if (ui.state.phase !== 'RECEIVED') return;
-        if (!activeWork) { await ui.refresh(); return; }
-        await ui.open({ group: 'work', id: activeWork.id });
-        await ui.submit(ui.state.token, 'take-over', { case_id: activeCase.id, reason });
-        if (ui.state.phase === 'RECEIVED') await openThread(threadId);
+        if (ui.state.phase === 'RECEIVED') {
+          if (!activeWork) { pendingWorkContinuation = undefined; await ui.refresh(); return; }
+          await continueWork(pendingWorkContinuation);
+          return;
+        }
+        if (ui.state.phase !== 'CHECK_ORIGINAL') pendingWorkContinuation = undefined;
       });
     }
     if (act === 'release') {
@@ -361,12 +487,14 @@ export function mount(doc, fetchSession, domains) {
       const summary = field('return-summary')?.value;
       const unresolved = (field('return-unresolved')?.value || '').split('\n').map(s => s.trim()).filter(Boolean);
       return guarded(async () => {
+        pendingWorkContinuation = activeWork ? { threadId, act: 'release', fromEpoch: expected_epoch, workId: activeWork.id, caseId: activeCase.id, proposal: { summary, unresolved } } : undefined;
         await ui.submit(ui.state.token, 'release', { expected_epoch });
-        if (ui.state.phase !== 'RECEIVED') return;
-        if (!activeWork) { await ui.refresh(); return; }
-        await ui.open({ group: 'work', id: activeWork.id });
-        await ui.submit(ui.state.token, 'return-to-ai', { case_id: activeCase.id, ai_proposal: { summary, unresolved } });
-        if (ui.state.phase === 'RECEIVED') await openThread(threadId);
+        if (ui.state.phase === 'RECEIVED') {
+          if (!activeWork) { pendingWorkContinuation = undefined; await ui.refresh(); return; }
+          await continueWork(pendingWorkContinuation);
+          return;
+        }
+        if (ui.state.phase !== 'CHECK_ORIGINAL') pendingWorkContinuation = undefined;
       });
     }
     if (act === 'reply') {
@@ -376,11 +504,16 @@ export function mount(doc, fetchSession, domains) {
       return guarded(() => submitThenRefresh('reply', { expected_epoch, causation_id, text }));
     }
     if (act === 'transfer') {
+      const threadId = ui.state.route.id;
       const session_id = field('transfer-session').value;
       return guarded(async () => {
         await ui.submit(ui.state.token, 'transfer', { session_id });
+        // ui.state.phase === 'RECEIVED' 已確保這不是一個因為中途身分切換而被 Interaction
+        // 自己放棄（序號不符）的晚到回應——見 interaction.mjs submit() 的 serial 比對；此時
+        // state.context／route.id 必然仍是送出當下的那個身分與 Thread，用它們算出的鍵不會
+        // 把這次收據寫到別的租戶或別的 Thread 格子裡。
         if (ui.state.phase === 'RECEIVED') {
-          lastTransferReceipt = ui.state.receipt;
+          transferReceipts.set(transferReceiptKey(ui.state.context, threadId), ui.state.receipt);
           await ui.refresh();
         }
       });

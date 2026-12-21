@@ -81,7 +81,11 @@ function timelineFixture(overrides = {}) {
         delivery_summary: null, audio: null },
       { event_id: 'e2', event_type: 'HUMAN_RESPONSE', occurred_at: '2026-12-21T23:49:00Z', visibility: 'traveler_visible',
         actor: { tenant_id: 'A', actor_id: 'staff-1', actor_kind: 'EMPLOYEE' }, content_available: true, segment: null,
-        evidence_links: [{ tenant_id: 'A', id: 'cite-1' }], owner_epoch: 3, owner_epoch_status: 'CURRENT',
+        // services/conversations/timeline_projection.py:994-1007 的真實形狀：沒有 l.id，
+        // 證據本體的參照在 evidence_ref，來源中繼資料在 source。
+        evidence_links: [{ tenant_id: 'A', schema_version: '1.1', source: { tenant_id: 'A', purpose: 'POLICY', usage: 'ACTIVE' },
+          evidence_ref: { tenant_id: 'A', id: 'cite-1' }, payload_hash: 'a'.repeat(64), visibility: 'traveler_visible' }],
+        owner_epoch: 3, owner_epoch_status: 'CURRENT',
         delivery_summary: { status: 'QUEUED', confirmed: false, work_notification_verified: false, attempts: [] }, audio: null },
     ],
     operations: [], authorizes_execution: false, read_only: true,
@@ -396,4 +400,358 @@ test('有活動 Work 時，claim 按鈕真的會依序完成 claim → work.take
   assert.equal(m.ui.state.data.header.ownership.state, 'AI_ACTIVE');
   assert.equal(m.ui.state.data.header.ownership.owner_epoch, 5);
   assert.deepEqual(returnedProposal, { summary: '已為旅客查核保留，請續以語音佇列或改回文字跟進', unresolved: ['尚未完成付款確認'] });
+});
+
+// --- Codex 四輪獨審重現案例（P0 access_controls：跨租戶轉接收據殘留） ---
+test('P0 access_controls：轉接收據按已驗證登入、tenant、Thread 隔離，登出換租戶、開別的 Thread 不殘留上一格的收據（跨租戶洩漏）', async () => {
+  const srv = server();
+  const { x, m } = await openThread(srv);
+  x.e('transfer-session').value = 's1';
+  await m.handle('transfer');
+  await flush();
+  assert.ok(x.e('threadApp').innerHTML.includes('已送出轉接請求'), '合法原頁：同一個已驗證登入、同一個 Thread 應該看得到剛送出的轉接結果');
+
+  await m.handle('logout');
+  await flush();
+
+  const t2Fixture = {
+    schema_version: '1.1', view_state: 'READY', has_omitted_items: false,
+    header: {
+      tenant_id: 'B', thread: { tenant_id: 'B', id: 't2' }, revision: 5, schema_version: '1.1', environment: 'MOCK',
+      identity: { status: 'VERIFIED', verified: true, method: 'OTP', subject: null, active_identity_grant: null, authorizes_execution: false },
+      ownership: { state: 'AI_ACTIVE', owner: { tenant_id: 'B', id: 'ai-1' }, owner_epoch: 1, expires_at: null,
+        lease_active: true, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null, authorizes_execution: false },
+      cases: [], works: [], active_case: null, active_case_status: 'UNKNOWN', active_work: null, active_work_status: 'UNKNOWN',
+      source_of_truth: 'SERVER_EVENT_LOG', uses_browser_storage: false, authorizes_execution: false,
+    },
+    sessions: [], events: [], operations: [], authorizes_execution: false, read_only: true,
+  };
+  srv.addRoute('/v1/threads/t2/timeline', () => json(t2Fixture));
+  srv.setContext({ tenant_id: 'B', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] });
+
+  x.e('login-owner').value = 'staffB';
+  x.click('login');
+  await flush();
+  x.e('thread-id-input').value = 't2';
+  x.click('open-thread');
+  await flush();
+
+  assert.equal(m.ui.state.data.header.tenant_id, 'B');
+  assert.equal(m.ui.state.route.id, 't2');
+  assert.ok(!x.e('threadApp').innerHTML.includes('已送出轉接請求'),
+    '登出換租戶、開啟另一個 Thread 之後，不得殘留前一個已驗證登入、前一個 Thread 的轉接收據');
+});
+
+test('access_controls：同帳號換到不同 Thread，不沿用前一個 Thread 的轉接收據；回到合法原 Thread 仍正確顯示', async () => {
+  const srv = server();
+  const { x, m } = await openThread(srv);
+  x.e('transfer-session').value = 's1';
+  await m.handle('transfer');
+  await flush();
+  assert.ok(x.e('threadApp').innerHTML.includes('已送出轉接請求'));
+
+  const t2Fixture = timelineFixture({ header: { ...timelineFixture().header, thread: { tenant_id: 'A', id: 't2' } },
+    sessions: [], events: [] });
+  srv.addRoute('/v1/threads/t2/timeline', () => json(t2Fixture));
+  await m.handle('back');
+  await flush();
+  x.e('thread-id-input').value = 't2';
+  x.click('open-thread');
+  await flush();
+  assert.equal(m.ui.state.route.id, 't2');
+  assert.ok(!x.e('threadApp').innerHTML.includes('已送出轉接請求'), '同帳號換到不同 Thread 不應沿用另一個 Thread 的轉接收據');
+
+  await m.handle('back');
+  await flush();
+  x.e('thread-id-input').value = 't1';
+  x.click('open-thread');
+  await flush();
+  assert.equal(m.ui.state.route.id, 't1');
+  assert.ok(x.e('threadApp').innerHTML.includes('已送出轉接請求'), '回到合法原 Thread 時收據仍應正確顯示，不是被整個清掉');
+});
+
+// --- Codex 四輪獨審重現案例（human_workflow：UNKNOWN 重送換鍵） ---
+test('human_workflow：reply 逾時卡住解除後遇到切店失敗（STORE_MISMATCH），重開同一個 Thread 重送同一段內容仍沿用原 Idempotency-Key（跨導覽／失敗切店不得換鍵）', async () => {
+  const srv = server();
+  const { x, m } = await openThread(srv);
+  const keys = [];
+  const originalFetch = srv.fetchSession;
+  let firstReplyLost = true;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/reply') {
+      keys.push(options.headers['Idempotency-Key']);
+      if (firstReplyLost) { firstReplyLost = false; throw new TypeError('network lost'); }
+    }
+    return originalFetch(path, options);
+  };
+
+  x.e('reply-causation').value = 'inbound-1';
+  x.e('reply-text').value = 'hello';
+  x.click('reply');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+
+  x.click('recheck');
+  await flush();
+  x.click('recheck');
+  await flush();
+  assert.equal(m.ui.state.pending, undefined, '兩次重整都查無這段內容對應的事件，弱證據確定未套用，應解除卡住');
+
+  x.click('back');
+  await flush();
+  // context 的 /v1/context 固定回傳 tenant A（server() 預設），切到 B 必然 STORE_MISMATCH。
+  x.e('switch-tenant-input').value = 'B';
+  x.click('switch-store');
+  await flush();
+  assert.equal(m.ui.state.context.tenant_id, 'A', '切店失敗後應回退到原本的身分');
+
+  x.e('thread-id-input').value = 't1';
+  x.click('open-thread');
+  await flush();
+  x.e('reply-causation').value = 'inbound-1';
+  x.e('reply-text').value = 'hello';
+  x.click('reply');
+  await flush();
+
+  assert.equal(keys.length, 2);
+  assert.equal(keys[0], keys[1],
+    '切店失敗、重新開啟同一個 Thread 之後，重送同一段內容應沿用原本的 Idempotency-Key，不能因為中途的切店失敗換成一把新的');
+});
+
+test('human_workflow：reply 逾時卡住解除後插入另一種動作（transfer），重送同一段回覆內容仍沿用原 Idempotency-Key（插入別動作不得互相覆寫）', async () => {
+  const srv = server();
+  const { x, m } = await openThread(srv);
+  const keys = [];
+  const originalFetch = srv.fetchSession;
+  let firstReplyLost = true;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/reply') {
+      keys.push(options.headers['Idempotency-Key']);
+      if (firstReplyLost) { firstReplyLost = false; throw new TypeError('network lost'); }
+    }
+    return originalFetch(path, options);
+  };
+
+  x.e('reply-causation').value = 'inbound-1';
+  x.e('reply-text').value = 'hello';
+  x.click('reply');
+  await flush();
+  x.click('recheck');
+  await flush();
+  x.click('recheck');
+  await flush();
+  assert.equal(m.ui.state.pending, undefined);
+
+  x.e('transfer-session').value = 's1';
+  x.click('transfer');
+  await flush();
+  assert.ok(x.e('threadApp').innerHTML.includes('已送出轉接請求'), '插入的 transfer 動作本身應該正常送出');
+
+  x.e('reply-causation').value = 'inbound-1';
+  x.e('reply-text').value = 'hello';
+  x.click('reply');
+  await flush();
+
+  assert.equal(keys.length, 2);
+  assert.equal(keys[0], keys[1], '插入一個不同的動作（transfer）不應覆寫 reply 自己的重送記憶');
+});
+
+test('human_workflow：reply 逾時卡住解除後改送不同內容，視為新意圖、換發新的 Idempotency-Key（已確認後新意圖）', async () => {
+  const srv = server();
+  const { x, m } = await openThread(srv);
+  const keys = [];
+  const originalFetch = srv.fetchSession;
+  let firstReplyLost = true;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/reply') {
+      keys.push(options.headers['Idempotency-Key']);
+      if (firstReplyLost) { firstReplyLost = false; throw new TypeError('network lost'); }
+    }
+    return originalFetch(path, options);
+  };
+
+  x.e('reply-causation').value = 'inbound-1';
+  x.e('reply-text').value = 'hello';
+  x.click('reply');
+  await flush();
+  x.click('recheck');
+  await flush();
+  x.click('recheck');
+  await flush();
+
+  x.e('reply-causation').value = 'inbound-1';
+  x.e('reply-text').value = '內容不同，這是新的意圖，不是重送';
+  x.click('reply');
+  await flush();
+
+  assert.equal(keys.length, 2);
+  assert.notEqual(keys[0], keys[1], '內容不同就是新的意圖，必須換發新的 Idempotency-Key，不能沿用舊的');
+});
+
+// --- Codex 四輪獨審重現案例（human_workflow：release／claim 逾時中斷第二段 work 續辦） ---
+test('human_workflow：release 送出後已生效但回應遺失（逾時），查核確定生效後續辦 work.return-to-ai，不重送 release、不遺失人工摘要與未完事項', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  let releaseAttempts = 0;
+  srv.addRoute('/v1/threads/t1/release', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_RESUME_PENDING', owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
+    return json({ state: 'AI_RESUME_PENDING' });
+  });
+  const originalFetch = srv.fetchSession;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/release') {
+      releaseAttempts += 1;
+      const result = await originalFetch(path, options); // 伺服器端真的生效了
+      if (releaseAttempts === 1) throw new TypeError('response lost'); // 但這一次的回應遺失
+      return result;
+    }
+    return originalFetch(path, options);
+  };
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  let returnedProposal;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', options => {
+    returnToAiCalls += 1;
+    returnedProposal = JSON.parse(options.body).ai_proposal;
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-2' }, owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
+    return json({ owner_epoch: srv.served.header.ownership.owner_epoch });
+  });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL', '回應遺失，當下不能假裝已完成');
+  assert.equal(returnToAiCalls, 0, '還沒查核確定 release 生效之前，不能提早續辦');
+
+  x.click('recheck');
+  await flush();
+  assert.equal(returnToAiCalls, 0, '第一次重整只是第一次觀察，還不足以確定生效');
+
+  x.click('recheck');
+  await flush();
+  // 連續兩次重整都觀察到同一組 owner_epoch／AI_RESUME_PENDING，弱證據確定生效，續辦 work.return-to-ai。
+  assert.equal(releaseAttempts, 1, '不能重送 release 本身——伺服器已生效，重送只會換來錯誤的狀態轉移或 409');
+  assert.equal(returnToAiCalls, 1, '確定生效後應該自動續辦 work.return-to-ai，不是停在 AI_RESUME_PENDING 等人工重新操作');
+  assert.deepEqual(returnedProposal, { summary: 'hello', unresolved: ['todo'] }, '逾時期間填寫的人工摘要與未完事項不能遺失');
+  assert.equal(m.ui.state.route.group, 'thread');
+  assert.equal(m.ui.state.data.header.ownership.state, 'AI_ACTIVE');
+});
+
+test('human_workflow：claim 送出後已生效但回應遺失（逾時），查核確定生效後續辦 work.take-over，不重送 claim', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
+    ownership: { ...timelineFixture().header.ownership, state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' },
+      owner_epoch: 2, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null } } });
+  const srv = server({ fixture });
+  let claimAttempts = 0;
+  srv.addRoute('/v1/threads/t1/claim', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' }, owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: true } } };
+    return json({ state: 'HUMAN_ACTIVE' });
+  });
+  const originalFetch = srv.fetchSession;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/claim') {
+      claimAttempts += 1;
+      const result = await originalFetch(path, options);
+      if (claimAttempts === 1) throw new TypeError('response lost');
+      return result;
+    }
+    return originalFetch(path, options);
+  };
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let takeOverCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/take-over', () => { takeOverCalls += 1; return json({ accepted: true }); });
+
+  const { x, m } = await openThread(srv);
+  x.e('take-over-reason').value = 'inbox';
+  x.click('claim');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+  x.click('recheck');
+  await flush();
+  x.click('recheck');
+  await flush();
+
+  assert.equal(claimAttempts, 1, '不能重送 claim 本身');
+  assert.equal(takeOverCalls, 1, '確定生效後應該自動續辦 work.take-over');
+  assert.equal(m.ui.state.data.header.ownership.state, 'HUMAN_ACTIVE');
+});
+
+// --- timeline_projection：事件授權明細、工具操作彙總、異質收據清單 ---
+test('timeline_projection：approval／proposal 只是參照，忠實顯示 id 與 revision，不杜撰裡面沒有的核准或拒絕明細', async () => {
+  const fixture = timelineFixture({ events: [...timelineFixture().events,
+    { event_id: 'e3', event_type: 'HUMAN_RESPONSE', occurred_at: '2026-12-21T23:50:00Z', visibility: 'traveler_visible',
+      actor: { tenant_id: 'A', actor_id: 'staff-1', actor_kind: 'EMPLOYEE' }, content_available: true, segment: null,
+      evidence_links: [], owner_epoch: 3, owner_epoch_status: 'CURRENT', delivery_summary: null, audio: null,
+      approval: { tenant_id: 'A', id: 'approval-1' } },
+    { event_id: 'e4', event_type: 'AI_RESPONSE', occurred_at: '2026-12-21T23:51:00Z', visibility: 'traveler_visible',
+      actor: { tenant_id: 'A', actor_id: 'ai-1', actor_kind: 'AI_AGENT' }, content_available: true, segment: null,
+      evidence_links: [], owner_epoch: 3, owner_epoch_status: 'CURRENT', delivery_summary: null, audio: null,
+      proposal: { tenant_id: 'A', id: 'proposal-1' }, proposal_revision: 2 }] });
+  const srv = server({ fixture });
+  const { x } = await openThread(srv);
+  const html = x.e('threadApp').innerHTML;
+  assert.ok(html.includes('核准依據 approval-1'));
+  assert.ok(html.includes('提案依據 proposal-1') && html.includes('revision 2'));
+});
+
+test('timeline_projection：TOOL_RECEIPT／DELIVERY 事件忠實顯示 work／task／operation／business_key／送達嘗試明細，不當成空白的回覆收據', async () => {
+  const fixture = timelineFixture({ events: [...timelineFixture().events,
+    { event_id: 'e5', event_type: 'TOOL_RECEIPT', occurred_at: '2026-12-21T23:52:00Z', visibility: 'internal',
+      actor: { tenant_id: 'A', actor_id: 'sys-1', actor_kind: 'SYSTEM' }, content_available: true, segment: null,
+      evidence_links: [], owner_epoch: 3, owner_epoch_status: 'CURRENT', delivery_summary: null, audio: null,
+      work: { tenant_id: 'A', id: 'w1' }, task: { tenant_id: 'A', id: 'task-1' }, operation: 'book',
+      business_key: 'booking:create:1', request_hash: 'f'.repeat(64) },
+    { event_id: 'e6', event_type: 'DELIVERY', occurred_at: '2026-12-21T23:53:00Z', visibility: 'traveler_visible',
+      actor: { tenant_id: 'A', actor_id: 'chan-1', actor_kind: 'CHANNEL_PRINCIPAL' }, content_available: true, segment: null,
+      evidence_links: [], owner_epoch: 3, owner_epoch_status: 'CURRENT', delivery_summary: null, audio: null,
+      delivery: { tenant_id: 'A', attempt: 1, status: 'DELIVERED', external_ref: 'msg-ext-1' } }],
+    operations: [{ operation: 'book', business_key: 'booking:create:1', task_id: 'task-1', work_id: 'w1', case_id: 'case-1',
+      request_hash: 'f'.repeat(64), transaction_status: 'UNKNOWN', authorizes_execution: false }] });
+  const srv = server({ fixture });
+  // /receipts 端點回傳同一種異質清單，貼近 services/application/threads.py:219-233。
+  srv.addRoute('/v1/threads/t1/receipts', () => json({ receipts: [
+    { event_id: 'e5', event_type: 'TOOL_RECEIPT', work: { tenant_id: 'A', id: 'w1' }, task: { tenant_id: 'A', id: 'task-1' },
+      operation: 'book', business_key: 'booking:create:1' },
+    { event_id: 'e6', event_type: 'DELIVERY', delivery: { tenant_id: 'A', attempt: 1, status: 'DELIVERED', external_ref: 'msg-ext-1' } },
+    { reply_event_id: 'e2', event_type: 'Conversation.DeliveryAttemptRecorded', attempt_id: 'att-1', status: 'SENT', received_at: '2026-12-21T23:49:05Z' },
+  ] }));
+  const { x } = await openThread(srv);
+  const html = x.e('threadApp').innerHTML;
+  assert.ok(html.includes('工具操作 book'));
+  assert.ok(html.includes('business_key booking:create:1'));
+  assert.ok(html.includes('送達嘗試 #1 DELIVERED'));
+  assert.ok(html.includes('外部編號 msg-ext-1'));
+  assert.ok(html.includes('工具操作彙總'));
+  assert.ok(html.includes('交易狀態 UNKNOWN'));
+
+  x.click('view-receipts');
+  await flush();
+  const receiptsHtml = x.e('threadApp').innerHTML;
+  assert.ok(receiptsHtml.includes('工具收據 e5') && receiptsHtml.includes('operation book'), 'TOOL_RECEIPT 不應顯示成空白的回覆收據欄位');
+  assert.ok(receiptsHtml.includes('送達收據 e6') && receiptsHtml.includes('DELIVERED'), 'DELIVERY 不應顯示成空白的回覆收據欄位');
+  assert.ok(receiptsHtml.includes('att-1'), '真正的回覆收據仍正常顯示');
+});
+
+test('access_controls：沒有可下載錄音、也沒有可讀文字替代內容時，誠實標註，不宣稱已有文字轉錄可替代', async () => {
+  const closedVoice = { session_id: 's2', conversation_id: 'c2', channel_type: 'VOICE', account: { tenant_id: 'A', id: 'acct-1' },
+    provider_session_ref: 'ref-2', case: { tenant_id: 'A', id: 'case-1' }, consent: null,
+    raw_status: 'CLOSED', connection_status: 'CLOSED', connected_confirmed: false,
+    connected_evidence_ref: null, provider_result_ref: null, connected_at: null,
+    audio: { playable: false, audio_ref: null, access_status: 'NOT_RECORDED' } };
+  const fixture = timelineFixture({ sessions: [...timelineFixture().sessions, closedVoice] });
+  const srv = server({ fixture });
+  const { x } = await openThread(srv);
+  x.click('view-audio');
+  await flush();
+  const html = x.e('threadApp').innerHTML;
+  assert.ok(html.includes('這段沒有錄音'));
+  assert.ok(html.includes('目前也沒有可呈現的文字替代內容'), '不能宣稱有文字轉錄可替代卻什麼都不顯示');
+  assert.ok(!html.includes('僅有文字轉錄'), '沒有真的可讀文字內容時不能宣稱已有文字轉錄替代');
 });
