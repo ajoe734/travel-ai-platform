@@ -240,3 +240,57 @@ ACTION 沿用 v1.5。只有純文字回覆可以省略清單通過。
 
 Antigravity2 獨審與 CI 由候選流程按交審 SHA 記錄。FV1-CHANNELS 於上文步驟 (1)
 接回正式送出前判定。未驗證持久交易、跨程序執行、實際送達、真實渠道、供應商或上線。
+
+## FV1-EXECUTION-LEASE 修訂 1.1
+
+開發基線為 `98261e0083a2bd5a62cf4bd4ce7a63e44a8aefb2`。設計取自 #27
+`20d55580c830a55f6616b92825ba7850fe0ca8d8` 的 UCV-04、ADR 0007–0009。
+接續 FV1-EXECUTION、FV1-CHANNELS、FV1-VOICE、ENG-03、ENG-05、ENG-10、
+AOH-03、AOH-05、AOH-06、DRTS-VOICE-REUSE-01。對照 F03、F04、F10、
+V1-AT-018、033–035、049 與 UCV-AT-005、007–008。沿用 migration 0015、
+psycopg 和既有 outbox，無新增元件或供應商。上文各次歷史驗證維持原範圍。
+
+### 交易與責任
+
+- 渠道服務在 `store_transaction` 內呼叫 `ownership.apply_thread_event`。
+  同一 Thread 的事件與租約共用交易鎖。先核對預期 epoch，事件識別由
+  `Thread.LeaseEvent` 去重。REQUEST 進入 HUMAN_REQUESTED，QUEUE 進入 HUMAN_QUEUED。
+  認領須由伺服器注入的 `read_evidence(source, event_id)` 查回已驗簽紀錄。
+  INBOX 要求 CLAIMED，PBX 要求 BRIDGED，另核對主線、嘗試、人員、版本及兩項證據。
+  忙線、未接、斷線只記錄事件。到期當下即拒絕輸出，排程可用 EXPIRE 與新的
+  `suspended_until` 記錄 SUSPENDED，保留責任人。CLOSED 不再轉移。
+- 回覆權屬 Thread。文字和語音的 `commit_ai_reply` 以擬稿時版本檢查 Case 和
+  Thread，再執行同交易的本地 enqueue。工具確認及提交走 `commit_ai_tool`，
+  `reload_authority` 從可信資料重建當前提案、身分、上下文和執行權。
+  `submit` 仍須獨立驗證批准、政策與操作鍵。這些回呼不得來自模型或執行網路 I/O。
+- 工作台建立服務改版時，可信呼叫端以 `reply_binding` 傳入原始 case、thread
+  租戶參照和 owner_epoch、owner_revision。記入不可變的 work.accepted。
+  補資料、建卡、批准、派送及送交 connector 前均重查。無租約舊案沿用 Case 流程。
+  同案多條已啟用租約的主線目前拒絕工作台提交與聯動換手，避免任選一條授權。
+  已受理或派送意圖已提交的工作只走原鍵查核。交易結束至供應商接收之間仍有競態，
+  外部強制隔離需供應商支援。
+- 需同步接管執行時，在認領交易內接續呼叫 `engine.take_over_work`。
+  真人以自己的登入執行 RETURN，先進 AI_RESUME_PENDING。聯動交還呼叫
+  `return_work_to_ai`，先核對原 Work、接管嘗試和人員，交易外重讀來源，
+  再鎖定授權、Thread 和 Case，比對版本。讀取事件、身分授權、撤回、未完成工作、
+  原鍵和收據後，將讀取參照與快照寫入 work.returned_to_ai，同交易遞增兩種版本。
+  單獨交還回覆權則由可信 resume_reader 提供五項讀取證據。交還並不重發 UNKNOWN。
+
+### 驗證紀錄
+
+合成資料，Python 3.12.3、pytest 8.3.4、psycopg 3.2.3。實作及測試版本
+`a061e93818753588d9f93b5ef7b891b26a98db4f`。下表服務測試命令為
+`python3 -m pytest -q tests/full_v1/conversations/test_ownership.py tests/full_v1/test_conversation_ownership.py`，
+14 passed，退出 0。資料庫命令為
+`python3 -m pytest -q tests/db/full_v1_execution/test_thread_lease.py -rs`，
+本機未設定測試 DB URL，3 skipped，退出 0。PG16 結果須另查同一候選的 hosted CI。
+
+| 驗收 | 正式入口與重現 | 結果及待驗 |
+| --- | --- | --- |
+| owner_states | `transition_lease` 曾接受 attempt 充當接通證據。基線執行新增測試檔首例 1 failed，退出 1 | 修正後拒絕。服務測試涵蓋兩來源、排隊、忙線、未接、斷線、暫停與結束。驗簽邊界用合成紀錄 |
+| epoch_fence | `commit_ai_tool` 替換資料庫讀取和接收端，實際比對提案、身分和執行權。PG 測試走 `commit_ai_reply`、工作台與 ExecutionWorker | 服務測試拒絕舊版本及過期提交。PG 雙連線競爭、確認和派送攔截待驗 |
+| resume_evidence | `read_resume_evidence` 檢查五種讀取，逐一注入跨租戶參照。PG 路徑走 `resume_snapshot` 和原鍵 UNKNOWN 收據 | 服務測試通過。PG 人工改價、查回與交還待驗 |
+
+舊 `durable.queue_customer_reply` 只核 Case，未納入本次寫入範圍。已請 Supervisor
+協調渠道接入共用入口。未驗證真實 inbox、PBX、外部工具、送達或部署，
+端到端驗收由 VOICE-E2E-TRAVEL-01 使用核准的環境與帳號執行。

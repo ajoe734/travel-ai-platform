@@ -47,6 +47,18 @@ def inspect_operation(progress, field, operation, connector, now):
     source = next(s for s in progress.sources if s.ref == ref)
     result["source_version"] = source.version
     gaps = result["gaps"]
+    provider_status = getattr(connector, "provider_status", None)
+    provider_disabled_reason = None
+    if callable(provider_status):
+        status = provider_status(progress.scope.tenant_id, progress.scope.merchant_id)
+        result["provider"] = {
+            "provider_id": status["provider_id"],
+            "selected": status["selected"],
+            "disabled_reason": status["disabled_reason"],
+        }
+        provider_disabled_reason = status["disabled_reason"]
+        if provider_disabled_reason:
+            gaps.append(provider_disabled_reason)
     if source.state != ReadState.READ:
         gaps.append(source.state.value)
     account = getattr(connector, "account", None)
@@ -101,6 +113,9 @@ def inspect_operation(progress, field, operation, connector, now):
         result["verification"] = asdict(proof)
     if store_binding_gap:
         result["next_step"] = "VERIFY_STORE"
+    elif provider_disabled_reason:
+        result["next_step"] = ("SELECT_PROVIDER" if not result["provider"]["selected"]
+                               else "INJECT_OFFICIAL_ADAPTER")
     elif gaps:
         result["next_step"] = ("AUTHORIZE" if any(g.startswith(("AUTHORIZATION_", "CONSENT_"))
                                or g == "MISSING_AUTHORIZATION" for g in gaps) else "USE_DESIGNATED_SOURCE")
