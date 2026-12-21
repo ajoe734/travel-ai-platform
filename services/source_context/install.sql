@@ -107,9 +107,12 @@ CREATE TABLE ragflow_document_sync (
     effective_from timestamptz NOT NULL,
     effective_until timestamptz NOT NULL CHECK (effective_until > effective_from),
     index_state text NOT NULL CHECK (index_state IN ('PENDING','INDEXED','LAGGING','FAILED','WITHDRAW_PENDING','DELETED')),
+    indexed_dataset_id text,
+    indexed_document_id text,
     indexed_source_uri text,
     indexed_source_hash text CHECK (indexed_source_hash IS NULL OR indexed_source_hash ~ '^[0-9a-f]{64}$'),
     indexed_source_revision text,
+    indexed_revision integer CHECK (indexed_revision IS NULL OR indexed_revision >= 1),
     indexed_document_name text,
     indexed_at timestamptz,
     revoked_at timestamptz,
@@ -117,6 +120,19 @@ CREATE TABLE ragflow_document_sync (
     deleted_at timestamptz,
     delete_receipt text,
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK (
+        index_state <> 'INDEXED'
+        OR (
+            indexed_dataset_id IS NOT NULL
+            AND indexed_document_id IS NOT NULL
+            AND indexed_document_name IS NOT NULL
+            AND indexed_source_uri IS NOT NULL
+            AND indexed_source_hash IS NOT NULL
+            AND indexed_source_revision IS NOT NULL
+            AND indexed_revision IS NOT NULL
+            AND indexed_at IS NOT NULL
+        )
+    ),
     PRIMARY KEY (tenant_id, source_id, revision),
     UNIQUE (instance_id, dataset_id, ragflow_document_id),
     FOREIGN KEY (tenant_id, source_id, revision) REFERENCES source_version (tenant_id, id, revision),
