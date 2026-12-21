@@ -1147,9 +1147,8 @@ def project_workbench_timeline(
         conversation = conversations_by_id[session["conversation"]["id"]]
         raw_status = session["status"]
         conn_ev = connection_by_session.get(session_id)
-        connected_confirmed = (
-            raw_status == "ACTIVE"
-            and conn_ev is not None
+        has_connection_evidence = (
+            conn_ev is not None
             and conn_ev["verified"] is True
             and conn_ev["evidence_ref"] is not None
             and isinstance(conn_ev["provider_result_ref"], str)
@@ -1157,9 +1156,14 @@ def project_workbench_timeline(
             and conn_ev["connected_at"] is not None
             and _time(conn_ev["connected_at"]) <= now_dt
         )
+        # CLOSED 會話已結束，不能再被視為「目前仍連線」；但已驗證的接通證據仍是
+        # 可信歷史收據，須與「目前連線」分開保留，不可互相冒充。
+        connected_confirmed = raw_status == "ACTIVE" and has_connection_evidence
+        trusted_closed_history = raw_status == "CLOSED" and has_connection_evidence
         connection_status = (
             "CONNECTED" if connected_confirmed else (raw_status if raw_status != "ACTIVE" else "UNKNOWN")
         )
+        show_connection_evidence = connected_confirmed or trusted_closed_history
         session_projection: dict[str, Any] = {
             "session_id": session_id,
             "conversation_id": conversation["conversation"]["id"],
@@ -1171,9 +1175,9 @@ def project_workbench_timeline(
             "raw_status": raw_status,
             "connection_status": connection_status,
             "connected_confirmed": connected_confirmed,
-            "connected_evidence_ref": deepcopy(conn_ev["evidence_ref"]) if connected_confirmed else None,
-            "provider_result_ref": conn_ev["provider_result_ref"] if connected_confirmed else None,
-            "connected_at": conn_ev["connected_at"] if connected_confirmed else None,
+            "connected_evidence_ref": deepcopy(conn_ev["evidence_ref"]) if show_connection_evidence else None,
+            "provider_result_ref": conn_ev["provider_result_ref"] if show_connection_evidence else None,
+            "connected_at": conn_ev["connected_at"] if show_connection_evidence else None,
         }
         if conversation["channel_type"] == "VOICE":
             session_projection["audio"] = _resolve_audio_access(
