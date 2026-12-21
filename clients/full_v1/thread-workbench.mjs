@@ -644,16 +644,38 @@ export function mount(doc, fetchSession, domains) {
     });
     // claim 側弱證據確定生效之後交由真人明確確認是不是本人（見 maybeContinueWork() 的說明），
     // 才真的送出 work.take-over——不是這裡另外猜一個核對條件。
+    //
+    // Codex 十四輪獨審重現（P0 human_workflow）：先前這裡只拿 ui.state.data?.header（render()
+    // 當下畫面算出確認按鈕時已經快取的那份投影）核對，完全沒有真的重讀一次原 Thread——即使真人
+    // 完全沒有離開確認畫面（不經過十三輪新增的、只在 render() 被重新觸發時才會跑的
+    // continuationStillPending 核對），只要伺服器端在這段等待期間被直接改動（例如別的操作把
+    // active_work 從 w1 換成 w2），這份快取完全不會反映，確認按鈕原樣呈現、真人點下去送出的
+    // 會是一次對著已經不是目前活動 Work 的 w1 送出的真正 work.take-over 寫入。這裡改為送出前
+    // 先呼叫既有 ui.refresh() 真的重讀一次原 Thread，再用這份剛讀回來的投影核對同一筆待確認、
+    // 身分、Case／Work、owner／epoch、狀態與權限是否仍然吻合；讀取失敗（網路錯誤、ERROR 畫面）
+    // 或撤權（403→DENIED）時 ui.state.data?.header 不是吻合的投影，continuationStillPending
+    // 一律回傳 false，同樣不送出。不符合時刻意不在這裡自己清空 pendingWorkContinuation 或另外
+    // 顯示通知——下面 guarded() 收尾呼叫的 render() 會用這次剛重讀到的同一份投影，走既有的
+    // thread 分支重新核對一次並自動撤銷、顯示 TAKE_OVER_REVOKED_NOTICE（撤權則落到既有的
+    // DENIED 分支回登入提示），不是另外發明第二套判斷。
     if (act === 'confirm-take-over') {
-      if (!pendingWorkContinuation?.awaitingConfirmation) return;
+      if (!pendingWorkContinuation?.awaitingConfirmation || pendingWorkContinuation.confirming) return;
       const continuation = pendingWorkContinuation;
-      // 送出前再核對一次（不只信任 render() 當下算出的結果，防禦畫面與點擊之間可能存在的
-      // 競態）；見 continuationStillPending() 的說明。不符合就撤銷，不自動送出、也不把舊原因
-      // 套到新的 Work 上——render() 下一輪會呈現 TAKE_OVER_REVOKED_NOTICE。
-      if (!continuationStillPending(continuation, ui.state.data?.header, ui.state.context, ui.state.actions)) {
-        return guarded(async () => { pendingWorkContinuation = undefined; });
-      }
-      return guarded(() => continueWork(continuation));
+      // 連點防護：畫面與點擊之間、甚至兩次點擊之間都可能沒有任何重新整理機會，第二次點擊必須
+      // 被擋下，不能各自觸發一次重讀＋送出，變成兩次真正的 work.take-over。這把旗標只擋「同一筆
+      // continuation 的重讀仍在進行中」的重複點擊，不擋真人之後重新操作 claim 建立的新 continuation
+      // （那會是全新的物件參照）。
+      continuation.confirming = true;
+      return guarded(async () => {
+        await ui.refresh();
+        // 這段 await 期間若 pendingWorkContinuation 已經被其他路徑（登出、撤權、放棄續辦……）
+        // 換掉或清空，交給那些既有路徑自己的收尾邏輯處理，不送出一個可能已經過期的 continuation。
+        if (pendingWorkContinuation !== continuation) return;
+        continuation.confirming = false;
+        if (continuationStillPending(continuation, ui.state.data?.header, ui.state.context, ui.state.actions)) {
+          await continueWork(continuation);
+        }
+      });
     }
     // 真人核對後認為不是自己接手，放棄續辦；不是悄悄遺失——是真人明確做出的選擇，之後可以
     // 重新操作 claim 建立一筆新的 continuation。

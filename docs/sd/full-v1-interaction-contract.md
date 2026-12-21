@@ -642,6 +642,21 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      `TAKE_OVER_REVOKED_NOTICE` 提示真人，不自動送出、也不把舊接手原因套到新的 Work 上。
      完整修正細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「Codex
      十三輪獨審 PR #412 `6e5e5dd`→`296f31a` 退修」節。
+- **v2.14 修訂**（Codex 十四輪獨審 `296f31a`→`a1e97f9` 退修）：
+  1. **P0**：十三輪的 `continuationStillPending()` 核對只在 `render()` 被重新觸發（`recheck`、
+     子頁導覽＋返回）或 `confirm-take-over` 的 `handle()` 分支讀取 `ui.state.data?.header` 時
+     執行——但後者拿的是上一次 `render()` 當下已經快取的那份舊投影，從未真的重讀一次原
+     Thread。真人完全沒有離開確認畫面（不觸發任何 `render()`）時，伺服器端被直接改動（例如
+     活動 Work 從 `w1` 換成 `w2`）不會反映到這份快取，確認按鈕原樣呈現，點擊確認仍會對著
+     已經不相關的舊 Work 送出一次真正的 `work.take-over` 寫入——這是獨立於十三輪已修正路徑
+     （子頁導覽＋返回）之外的另一個呼叫端，不是同一個 finding 的回歸。`thread-workbench.mjs`
+     的 `confirm-take-over` 分支改為送出前先呼叫既有 `Interaction.refresh()` 真的重讀一次原
+     Thread，拿這份剛讀回來的投影呼叫 `continuationStillPending()` 核對；讀取失敗或撤權時
+     這份投影不吻合，同樣不送出，交由 `guarded()` 收尾呼叫的 `render()` 用同一份剛重讀到的
+     投影自動撤銷並顯示通知（撤權則落到既有的 `DENIED` 分支）。另新增 `continuation.confirming`
+     旗標防止重讀期間被連點第二下，造成兩次真正送出。完整修正細節見
+     [時間線消費契約](../../specs/full_v1/application/timeline.md)「Codex 十四輪獨審 PR #412
+     `296f31a`→`a1e97f9` 退修」節。
 
 ### human_workflow 與 AI 恢復邊界
 
