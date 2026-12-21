@@ -17,7 +17,7 @@ UCV-12 的 rollout／retirement 邊界。F01–F12、V1-AT-051、V1-AT-055 的�
 
 ## 本輪命令、環境與狀態
 
-環境為 Linux、CPython 3.12.3、Node v24.22.3；未建立 venv、未安裝套件，且 VM 不啟動服務或 PostgreSQL。下列「通過」只表示工作樹／候選內容的本機結果；「未跑」不表示通過。
+環境為 Linux、CPython 3.12.3、Node v24.22.3；2026-12-21 已完成下列本機命令。未建立 venv、未安裝套件，且 VM 不啟動服務或 PostgreSQL；確認 `pytest`、`python3 -m pytest` 與 `psql` 均不可用。下列「通過」只表示工作樹／候選內容的本機結果；「未跑」不表示通過。
 
 | workflow job／檢查 | 命令 | 狀態、退出碼與明細 | 限制 |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@ UCV-12 的 rollout／retirement 邊界。F01–F12、V1-AT-051、V1-AT-055 的�
 | `validate`／inventory unittest | `python3 -m unittest discover -s tests/full_v1/inventory -v` | 通過，exit 0；11 passed、0 failed、0 skipped | 合成 fixture 加實際工作樹的靜態 gate，非 runtime supply-chain scan。 |
 | `validate`／prototype state transitions | `node tests/prototype-regression.cjs` | 通過，exit 0 | Node VM 模擬，非瀏覽器／正式供應商。 |
 | `validate`／workbench frontend regression | `node tests/workbench_frontend_test.cjs` | 通過，exit 0 | Node VM 模擬，非瀏覽器／正式供應商。 |
-| `validate`／MJS interaction | `node --test tests/full_v1_interaction/interaction.test.mjs` | 通過，exit 0 | 僅 Node 原生 test；完整 Python interaction suite 仍屬 pytest。 |
+| 本機補充／MJS interaction | `node --test tests/full_v1_interaction/interaction.test.mjs` | 通過，exit 0 | workflow 不直接呼叫此命令；它補查 CI pytest 會涵蓋的 MJS caller。完整 Python interaction suite 仍屬 pytest。 |
 | `validate`／ENG-09 preflight | `python3 scripts/eng09_preflight.py --env-file .env.example --example` | 通過，exit 0 | 範例設定靜態檢查。 |
 | `validate`／secret hygiene | `python3 scripts/check_secret_hygiene.py` | 通過，exit 0 | repository 靜態掃描，不是憑證或供應商稽核。 |
 | `validate`／Python unit regression | `python3 -m pytest tests --ignore=tests/db -v` | 未跑：本機無 pytest／相依 venv | 待同一 candidate SHA 的 hosted `validate` job 安裝 `db/requirements.txt` 後執行。 |
