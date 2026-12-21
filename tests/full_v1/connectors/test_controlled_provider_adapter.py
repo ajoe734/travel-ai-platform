@@ -224,7 +224,7 @@ def test_reconcile_uses_declared_lookup_and_updates_correlation_reference():
         subject.reconcile("tenant-a", "store-a", "booking.create", "availability.read", "book-1", NOW)
     assert transport.lookups == []
     subject.reconcile("tenant-a", "store-a", "booking.create", "booking.lookup", "book-1", NOW)
-    assert subject._ledger.get("tenant-a", "account-a", "sandbox", "booking.create", "book-1").external_reference == "external-1"
+    assert subject._ledger.get("tenant-a", "account-a", "sandbox", "booking.create", "book-1", "store-a").external_reference == "external-1"
 
 
 def test_write_requires_declared_callable_lookup_and_store_scope_before_transport():
@@ -270,6 +270,68 @@ def test_read_query_and_production_verification_are_fail_closed():
         adapter(transport, account=production, capabilities=production_disabled).dispatch(
             "tenant-a", "store-a", "booking.create", "book-2", {}, NOW)
     assert transport.dispatches == []
+
+
+@pytest.mark.parametrize("environment", ("PRODUCTION", "prod", "staging"))
+def test_provider_account_rejects_noncanonical_or_non_sandbox_environment(environment):
+    with pytest.raises(ValueError, match="environment must be sandbox, test, or production"):
+        ProviderAccount("tenant-a", "store-a", "account-a", environment, "contract-1", "api-2026-12", NOW)
+
+
+def test_production_verification_requires_literal_true_not_a_truthy_value():
+    transport = Transport(Succeeded("external-1", {}, ("synthetic:dispatch",), NOW))
+    production = ProviderAccount("tenant-a", "store-a", "account-a", "production", "contract-1", "api-2026-12", NOW)
+    truthy_but_not_boolean = {
+        "booking.create": replace(descriptor("booking.create", SideEffect.WRITE), verification=CapabilityVerification(
+            "account-a", "production", "api-2026-12", NOW, "synthetic-proof", "yes")),
+        "booking.lookup": replace(descriptor("booking.lookup", SideEffect.READ), verification=CapabilityVerification(
+            "account-a", "production", "api-2026-12", NOW, "synthetic-proof", "yes")),
+    }
+    with pytest.raises(ProviderNotConfiguredError, match="PRODUCTION_CAPABILITY_NOT_ENABLED"):
+        adapter(transport, account=production, capabilities=truthy_but_not_boolean).dispatch(
+            "tenant-a", "store-a", "booking.create", "book-1", {}, NOW)
+    assert transport.dispatches == []
+
+
+def test_shared_account_ledger_keeps_store_dispatch_and_reconcile_records_isolated():
+    class StoreTransport(Transport):
+        def lookup(self, operation, business_key, external_reference, now):
+            self.lookups.append((operation, business_key, external_reference, now))
+            return Succeeded(f"resolved:{external_reference}", {"store_reference": external_reference},
+                             ("synthetic:lookup",), now)
+
+    ledger = IdempotencyStore()
+    first_transport = StoreTransport(Pending("external-store-a", "token-a", "UPSTREAM_REVIEW", ("synthetic:accepted",), NOW))
+    second_transport = StoreTransport(Pending("external-store-b", "token-b", "UPSTREAM_REVIEW", ("synthetic:accepted",), NOW))
+    second_account = ProviderAccount("tenant-a", "store-b", "account-a", "sandbox", "contract-1", "api-2026-12", NOW)
+    first = adapter(first_transport, ledger=ledger)
+    second = adapter(second_transport, account=second_account, ledger=ledger)
+
+    assert first.dispatch("tenant-a", "store-a", "booking.create", "book-1", {"room": "101"}, NOW).external_reference == "external-store-a"
+    assert second.dispatch("tenant-a", "store-b", "booking.create", "book-1", {"room": "101"}, NOW).external_reference == "external-store-b"
+    assert first.reconcile("tenant-a", "store-a", "booking.create", "booking.lookup", "book-1", NOW).external_reference == "resolved:external-store-a"
+    assert second.reconcile("tenant-a", "store-b", "booking.create", "booking.lookup", "book-1", NOW).external_reference == "resolved:external-store-b"
+    assert len(first_transport.dispatches) == len(second_transport.dispatches) == 1
+    assert ledger.get("tenant-a", "account-a", "sandbox", "booking.create", "book-1", "store-a").external_reference == "resolved:external-store-a"
+    assert ledger.get("tenant-a", "account-a", "sandbox", "booking.create", "book-1", "store-b").external_reference == "resolved:external-store-b"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    (("authorization_state", AuthorizationState.REVOKED),
+     ("merchant_consent", MerchantConsentState.WITHDRAWN),
+     ("operational_availability", OperationalAvailability.UNAVAILABLE)),
+)
+def test_reconcile_uses_active_lookup_after_write_capability_is_paused(field, value):
+    transport = Transport(Pending("external-1", "token", "UPSTREAM_REVIEW", ("synthetic:accepted",), NOW))
+    subject = adapter(transport)
+    subject.dispatch("tenant-a", "store-a", "booking.create", "book-1", {}, NOW)
+    subject._capabilities["booking.create"] = replace(subject.describe_capability("booking.create"), **{field: value})
+
+    assert subject.reconcile("tenant-a", "store-a", "booking.create", "booking.lookup", "book-1", NOW).status == "SUCCEEDED"
+    with pytest.raises(Exception, match="capability 'booking.create' unavailable"):
+        subject.dispatch("tenant-a", "store-a", "booking.create", "book-2", {}, NOW)
+    assert len(transport.dispatches) == 1
 
 
 def test_auth_revocation_recovers_by_reconcile_before_any_new_dispatch():

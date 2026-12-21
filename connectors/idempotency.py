@@ -45,20 +45,22 @@ class DispatchRecord:
 
 class IdempotencyStore:
     def __init__(self) -> None:
-        self._records: dict[tuple[str, str, str, str, str], DispatchRecord] = {}
+        self._records: dict[tuple[str, str, str, str, str, str | None], DispatchRecord] = {}
         self._lock = RLock()
 
     @staticmethod
     def _key(
-        tenant_id: str, account_id: str, environment: str, capability_key: str, business_key: str
-    ) -> tuple[str, str, str, str, str]:
-        return (tenant_id, account_id, environment, capability_key, business_key)
+        tenant_id: str, account_id: str, environment: str, capability_key: str, business_key: str,
+        store_id: str | None = None,
+    ) -> tuple[str, str, str, str, str, str | None]:
+        return (tenant_id, account_id, environment, capability_key, business_key, store_id)
 
     def get(
-        self, tenant_id: str, account_id: str, environment: str, capability_key: str, business_key: str
+        self, tenant_id: str, account_id: str, environment: str, capability_key: str, business_key: str,
+        store_id: str | None = None,
     ) -> DispatchRecord | None:
         with self._lock:
-            return self._records.get(self._key(tenant_id, account_id, environment, capability_key, business_key))
+            return self._records.get(self._key(tenant_id, account_id, environment, capability_key, business_key, store_id))
 
     def begin_dispatch(
         self,
@@ -69,6 +71,7 @@ class IdempotencyStore:
         business_key: str,
         req_hash: str,
         intent: Unknown,
+        store_id: str | None = None,
     ) -> tuple[DispatchRecord, bool]:
         """Persist an UNKNOWN intent before I/O and atomically decide retry.
 
@@ -77,7 +80,7 @@ class IdempotencyStore:
         retryable.  Every other result, notably UNKNOWN and REVERSED, is
         returned to the caller without another outbound call.
         """
-        key = self._key(tenant_id, account_id, environment, capability_key, business_key)
+        key = self._key(tenant_id, account_id, environment, capability_key, business_key, store_id)
         with self._lock:
             record = self._records.get(key)
             if record is None:
@@ -105,13 +108,14 @@ class IdempotencyStore:
         req_hash: str,
         external_reference: str,
         result: OperationResult,
+        store_id: str | None = None,
     ) -> DispatchRecord:
         """Called exactly once per business_key, the first time it is seen,
         before the external side effect (SD §6: 'dispatch intent 在發送前記錄
         穩定 reference'). A later retry must go through reuse(), never this
         method again, so created_count never exceeds 1 for one business_key.
         """
-        key = self._key(tenant_id, account_id, environment, capability_key, business_key)
+        key = self._key(tenant_id, account_id, environment, capability_key, business_key, store_id)
         with self._lock:
             if key in self._records:
                 raise BusinessKeyConflictError(business_key)
@@ -127,12 +131,13 @@ class IdempotencyStore:
         capability_key: str,
         business_key: str,
         req_hash: str,
+        store_id: str | None = None,
     ) -> DispatchRecord:
         """Looks up an existing dispatch for a retry. Raises
         BusinessKeyConflictError if the retry's payload hash differs from
         the original (SD §6.1)."""
         with self._lock:
-            record = self.get(tenant_id, account_id, environment, capability_key, business_key)
+            record = self.get(tenant_id, account_id, environment, capability_key, business_key, store_id)
             if record is None:
                 raise KeyError(business_key)
             if record.request_hash != req_hash:
@@ -148,6 +153,7 @@ class IdempotencyStore:
         capability_key: str,
         business_key: str,
         result: OperationResult,
+        store_id: str | None = None,
     ) -> DispatchRecord:
         """Overwrites only the stored OperationResult (e.g. PENDING/UNKNOWN
         resolving to a terminal SUCCEEDED/FAILED after reconciliation).
@@ -155,7 +161,7 @@ class IdempotencyStore:
         authoritative external reference; created_count remains untouched
         because reconciliation never creates an external resource."""
         with self._lock:
-            record = self.get(tenant_id, account_id, environment, capability_key, business_key)
+            record = self.get(tenant_id, account_id, environment, capability_key, business_key, store_id)
             if record is None:
                 raise KeyError(business_key)
             record.result = result

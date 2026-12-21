@@ -41,6 +41,8 @@ class ProviderAccount:
     def __post_init__(self) -> None:
         if not all(isinstance(value, str) and value.strip() for value in vars(self).values()):
             raise ValueError("provider account binding is incomplete")
+        if self.environment not in ("sandbox", "test", "production"):
+            raise ValueError("provider account environment must be sandbox, test, or production")
         if datetime.fromisoformat(self.checked_at.replace("Z", "+00:00")).tzinfo is None:
             raise ValueError("provider account checked_at requires a time zone")
 
@@ -146,14 +148,14 @@ class ControlledProviderAdapter(Connector):
             raise ProviderNotConfiguredError(self.config.provider_id, "CAPABILITY_VERIFICATION_INVALID") from exc
         if checked_at > observed_at:
             raise ProviderNotConfiguredError(self.config.provider_id, "CAPABILITY_VERIFICATION_NOT_YET_VALID")
-        if self.account.environment == "production" and not proof.production_enabled:
+        if self.account.environment not in ("sandbox", "test") and proof.production_enabled is not True:
             raise ProviderNotConfiguredError(self.config.provider_id, "PRODUCTION_CAPABILITY_NOT_ENABLED")
 
-    def _record_key(self, capability_key: str, business_key: str) -> tuple[str, str, str, str, str]:
+    def _record_key(self, capability_key: str, business_key: str) -> tuple[str, str, str, str, str, str]:
         if not isinstance(business_key, str) or not business_key.strip():
             raise ValueError("business_key is required")
         return (self.account.tenant_id, self.account.account_id, self.account.environment,
-                capability_key, business_key)
+                capability_key, business_key, self.account.store_id)
 
     def dispatch(self, tenant_id: str, store_id: str, capability_key: str, business_key: str, payload: dict, now) -> OperationResult:
         self._require_ready(tenant_id, store_id)
@@ -169,13 +171,15 @@ class ControlledProviderAdapter(Connector):
         digest = request_hash(payload)
         intent = Unknown(f"dispatch:{business_key}", "DISPATCH_IN_FLIGHT", "provider:dispatch-intent", str(now),
                          f"correlation:{business_key}")
-        record, should_dispatch = self._ledger.begin_dispatch(*scope, digest, intent)
+        record, should_dispatch = self._ledger.begin_dispatch(
+            *scope[:5], digest, intent, store_id=scope[5]
+        )
         if not should_dispatch:
             return record.result
         result = self._transport.dispatch(capability_key, business_key, dict(payload), now)
         if not isinstance(result, (Succeeded, Pending, Unknown, Failed)):
             raise ProviderProtocolError("dispatch must return OperationResult")
-        return self._ledger.update_result(*scope, result).result
+        return self._ledger.update_result(*scope[:5], result, store_id=scope[5]).result
 
     def query(self, tenant_id: str, store_id: str, capability_key: str, payload: dict, now) -> OperationResult:
         """Execute a declared READ (quote, availability, or provider read-back)."""
@@ -194,8 +198,9 @@ class ControlledProviderAdapter(Connector):
         self, tenant_id: str, store_id: str, capability_key: str, lookup_capability_key: str, business_key: str, now
     ) -> OperationResult:
         self._require_ready(tenant_id, store_id)
-        write = self.ensure_capability(capability_key, SideEffect.WRITE)
-        self._require_verified(write, now)
+        write = self.describe_capability(capability_key)
+        if write.side_effect is not SideEffect.WRITE:
+            raise ProviderNotConfiguredError(self.config.provider_id, "WRITE_CAPABILITY_REQUIRED")
         if not write.lookup or lookup_capability_key != write.lookup.method:
             raise ProviderNotConfiguredError(self.config.provider_id, "LOOKUP_CAPABILITY_MISMATCH")
         lookup = self.ensure_capability(lookup_capability_key, SideEffect.READ)
@@ -209,4 +214,4 @@ class ControlledProviderAdapter(Connector):
         result = self._transport.lookup(capability_key, business_key, record.external_reference, now)
         if not isinstance(result, (Succeeded, Pending, Unknown, Failed)):
             raise ProviderProtocolError("lookup must return OperationResult")
-        return self._ledger.update_result(*scope, result).result
+        return self._ledger.update_result(*scope[:5], result, store_id=scope[5]).result
