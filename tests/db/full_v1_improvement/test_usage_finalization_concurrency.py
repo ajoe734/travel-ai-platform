@@ -674,7 +674,12 @@ def test_reconnect_preserves_missing_then_finalized_cost_without_double_counting
         )
         assert prof_twd_before["numerator"]["known_cost"] is None
         assert prof_twd_before["numerator"]["value"] is None
-        assert prof_twd_before["coverage"]["missing_costs"] == {"non_order_currency_unknown": 1}
+        # "unspecified" is this plain order's own empty cost declaration (no
+        # cost_records, no required_cost_kinds); "non_order_currency_unknown"
+        # is the still-INCOMPLETE query usage recorded in another currency.
+        assert prof_twd_before["coverage"]["missing_costs"] == {
+            "non_order_currency_unknown": 1, "unspecified": 1,
+        }
         assert prof_twd_before["coverage"]["non_order_cost_source_ids"] == []
         assert prof_twd_before["denominator"] == {"value": 1, "unit": "orders"}
 
@@ -794,7 +799,7 @@ def test_reconnect_preserves_missing_then_finalized_cost_without_double_counting
             if r["metric_key"] == "known_cost_contribution" and r["numerator"]["currency"] == "TWD"
         )
         assert p1_twd["numerator"] == prof_twd_before["numerator"]
-        assert p1_twd["coverage"]["missing_costs"] == {"non_order_currency_unknown": 1}
+        assert p1_twd["coverage"]["missing_costs"] == prof_twd_before["coverage"]["missing_costs"]
         assert p1_twd["coverage"]["non_order_cost_source_ids"] == []
 
         # The other three axes must agree identically between the pre- and
