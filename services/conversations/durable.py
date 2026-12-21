@@ -7,7 +7,7 @@ identity, revocation, ownership, order visibility, or a customer reply.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -20,6 +20,9 @@ from services.conversations.handoff import (
 )
 from services.conversations.identity_resolution import CaseView, Message, Subject, VerifiedLink
 from services.conversations.outbound import OrderTerms, ReplyAccess, prepare_reply
+from services.authorization.identity_link_reader import PostgresIdentityLinkReader
+from services.conversations.identity_link import submit_or_deliver
+from services.conversations.ownership import commit_ai_reply
 
 
 @dataclass(frozen=True)
@@ -278,28 +281,68 @@ def apply_handoff(conn: Any, *, event: HandoffEvent, work_id: str, owner: dict[s
 
 def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resolver: PersistentIdentityResolver,
                          event_id: str,
-                         occurred_at: str, reply_kwargs: dict[str, Any]) -> str | None:
-    """Render public text and append delivery intent in one transaction; no channel I/O occurs here."""
-    # The Case row serializes a reply against a concurrent human take-over.
-    state = read_handoff_state(conn, tenant_id=output.tenant_id, case_id=output.case_id, for_update=True)
+                         occurred_at: str, reply_kwargs: dict[str, Any],
+                         reply_binding: Mapping[str, Any] | None = None) -> str | None:
+    """Render and durably queue a reply under a fresh grant and reply lease.
+
+    This is intentionally an *intent* boundary: it only appends
+    ``CustomerReplyRequested``.  Provider I/O belongs to
+    :func:`services.conversations.delivery.submit_customer_reply`, which
+    repeats both checks immediately before an attempt.  A legacy caller which
+    cannot provide the signed session/grant/thread binding is not allowed to
+    queue an AI reply.
+    """
+    # This is only a render-time snapshot.  Do not take the Case lock here:
+    # commit_ai_reply deliberately takes the thread advisory lock first and
+    # then locks the Case, matching append_event/lease writers.
+    state = read_handoff_state(conn, tenant_id=output.tenant_id, case_id=output.case_id, for_update=False)
     if state is None or not decide_output(state, output).allowed:
         return None
     # A caller may choose locale and scale lookup but cannot substitute an
-    # untrusted read_terms callback.  Order facts are always reloaded here
-    # while the Case row remains locked against a handoff.
+    # untrusted read_terms callback. Order facts are always reloaded here;
+    # commit_ai_reply repeats the Case/lease decision at enqueue time.
     kwargs = dict(reply_kwargs)
     kwargs["read_terms"] = lambda tenant, case_id, traveler, order: read_order_terms(
         conn, tenant, case_id, traveler, order)
-    # The Case lock stays held to commit.  Reusing this durable snapshot for
-    # both confirmation checks prevents a process-local handoff cache from
-    # reviving an AI turn after a staff take-over.
     text = prepare_reply(subject=subject, output=output, access=ReplyAccess(resolver, lambda *_: state), **kwargs)
     if text is None:
         return None
-    outbox_inbox_repository.append_next_outbox_event(
-        conn, tenant_id=output.tenant_id, event_id=event_id, aggregate_type="Case", aggregate_id=output.case_id,
-        event_type="Conversation.CustomerReplyRequested", schema_version="1.0",
-        payload={"case_id": output.case_id, "turn_id": output.turn_id, "text": text},
-        occurred_at=occurred_at, resource_revision=state.version,
+    if reply_binding is None:
+        raise PermissionError("reply binding is required for durable customer reply")
+    if (reply_binding.get("tenant_id") != output.tenant_id
+            or reply_binding.get("case", {}).get("id") != output.case_id):
+        raise PermissionError("reply binding does not match output")
+    # The binding is a server-generated identity grant, not merely a Case
+    # token.  Ensure it belongs to this exact channel subject/conversation
+    # before any reply text can become a durable intent.
+    if not isinstance(resolver, PersistentIdentityResolver):
+        raise PermissionError("durable reply requires persistent identity resolver")
+    ids = resolver._identity_ids(subject)
+    if (ids is None or subject.tenant_id != output.tenant_id or subject.subject_id != ids.subject_id
+            or reply_binding.get("subject", {}).get("id") != ids.subject_id
+            or reply_binding.get("conversation", {}).get("id") != ids.conversation_id):
+        raise PermissionError("reply binding does not match subject or conversation")
+
+    def enqueue(_conn: Any, _output: AiOutput) -> str:
+        outbox_inbox_repository.append_next_outbox_event(
+            _conn, tenant_id=output.tenant_id, event_id=event_id, aggregate_type="Case", aggregate_id=output.case_id,
+            event_type="Conversation.CustomerReplyRequested", schema_version="1.1",
+            payload={"case_id": output.case_id, "turn_id": output.turn_id, "text": text,
+                     "thread_id": reply_binding["thread"]["id"],
+                     "identity_grant_id": reply_binding["identity_grant"]["id"],
+                     "owner_epoch": reply_binding["owner_epoch"]},
+            occurred_at=occurred_at, resource_revision=state.version,
+        )
+        return text
+
+    # ``PostgresIdentityLinkReader`` reads the current append-only link and
+    # session grant in this transaction. ``commit_ai_reply`` then acquires the
+    # thread advisory lock and rechecks the owner epoch before the intent is
+    # appended. Neither check accepts a process-local resolver snapshot.
+    return submit_or_deliver(
+        reply_binding, tenant_id=output.tenant_id,
+        read_current=PostgresIdentityLinkReader(conn, reply_binding),
+        perform=lambda: commit_ai_reply(
+            conn, output=output, thread=reply_binding["thread"], owner=reply_binding["owner"],
+            expected_epoch=reply_binding["owner_epoch"], enqueue=enqueue),
     )
-    return text

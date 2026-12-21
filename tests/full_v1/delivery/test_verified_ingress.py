@@ -17,11 +17,15 @@ from connectors.messaging import (
     default_text_capabilities,
 )
 from db.repository import db, outbox_inbox_repository
-from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject, VerifiedLink
+from services.conversations.identity_resolution import CaseView, IdentityResolver, Message, Subject, VerifiedLink
 from services.conversations.ingress import (
+    ChannelAccount,
+    NormalizedInbound,
     VerifiedTextIngress,
+    receive_verified_inbound,
     receive_verified_text_inbound,
 )
+from services.conversations.inbound import InboundReceipt, _canonical_hash, receive_inbound_message
 from services.conversations.text import TextThreadBinding, ingest_text_inbound
 
 
@@ -48,6 +52,9 @@ class QueryResult:
     def fetchone(self):
         return self.row
 
+    def __iter__(self):
+        return iter(self.row or ())
+
 
 class ObservableTransaction(AbstractContextManager):
     def __init__(self, conn, *, fail_commit=False):
@@ -56,19 +63,19 @@ class ObservableTransaction(AbstractContextManager):
         self.before = None
 
     def __enter__(self):
-        self.before = dict(self.conn.inbox)
+        self.before = (dict(self.conn.inbox), list(self.conn.events))
         self.conn.info.transaction_status = TransactionStatus.INTRANS
         return self.conn
 
     def __exit__(self, exc_type, exc, traceback):
         self.conn.info.transaction_status = TransactionStatus.IDLE
         if exc_type is not None:
-            self.conn.inbox = self.before
+            self.conn.inbox, self.conn.events = self.before
             self.conn.calls.append("ROLLBACK")
             return False
         self.conn.calls.append("COMMIT")
         if self.fail_commit:
-            self.conn.inbox = self.before
+            self.conn.inbox, self.conn.events = self.before
             raise RuntimeError("commit failed")
         return False
 
@@ -81,6 +88,7 @@ class ObservableConnection:
         self.fail_commit = fail_commit
         self.calls: list[str] = []
         self.inbox: dict[tuple[str, str | None, str | None, str, str], tuple] = {}
+        self.events: list[dict] = []
 
     def transaction(self):
         return ObservableTransaction(self, fail_commit=self.fail_commit)
@@ -89,6 +97,16 @@ class ObservableConnection:
         normalized = " ".join(sql.split())
         if normalized.startswith("SELECT set_config"):
             self.calls.append("SELECT")
+            return QueryResult()
+        # ``store_transaction`` is part of the production ingress boundary.
+        # The synthetic connection models its app-role membership check rather
+        # than bypassing it, so the test cannot accidentally regress to an
+        # unscoped ``tenant_transaction``.
+        if normalized.startswith("SELECT organization_id FROM tenant"):
+            return QueryResult((uid(12),))
+        if normalized.startswith("SELECT id::text,CASE environment"):
+            return QueryResult((TENANT, "MOCK"))
+        if normalized.startswith("SELECT pg_advisory_xact_lock"):
             return QueryResult()
         if normalized.startswith("INSERT INTO inbox_event "):
             self.calls.append("INSERT")
@@ -103,6 +121,27 @@ class ObservableConnection:
             self.calls.append("SELECT")
             tenant, account, environment, producer, source = args
             return QueryResult(self.inbox[(tenant, account, environment, producer, source)])
+        if normalized.startswith("SELECT id::text,connector_account_id::text,environment,producer"):
+            tenant, inbox_id = args
+            for row in self.inbox.values():
+                if row[0] == tenant and row[1] == inbox_id:
+                    return QueryResult((row[1], row[2], row[3], row[4], row[5], row[6], row[9]))
+            return QueryResult()
+        if normalized.startswith("SELECT 1 FROM conversation_event"):
+            return QueryResult()
+        if normalized.startswith("SELECT case_id FROM thread_case"):
+            return QueryResult([(CASE,)])
+        if normalized.startswith("SELECT id,account_id,channel,external_ref FROM channel_conversation"):
+            return QueryResult([(CONVERSATION, ACCOUNT_A, "WEB", "external-room")])
+        if normalized.startswith("SELECT s.id,s.conversation_id,s.provider_ref"):
+            return QueryResult([(SESSION, CONVERSATION, "provider-session", "ACTIVE", CASE, None)])
+        if normalized.startswith("SELECT envelope FROM conversation_event"):
+            return QueryResult([(row,) for row in self.events])
+        if normalized.startswith("INSERT INTO conversation_event"):
+            self.events.append(args[-1].obj)
+            return QueryResult()
+        if normalized.startswith("INSERT INTO outbox_event"):
+            return QueryResult()
         if normalized.startswith("INSERT INTO inbox_event_conflict"):
             self.calls.append("CONFLICT")
             return QueryResult()
@@ -218,6 +257,115 @@ def receive(
     )
 
 
+class SharedAdapter:
+    """Synthetic TEXT/VOICE adapter: the shared receiver owns ACK ordering."""
+
+    def __init__(self, *, channel: str, source_body: str = "original"):
+        self.channel, self.source_body = channel, source_body
+        self.calls: list[str] = []
+
+    def verify_signature(self, raw_event):
+        self.calls.append("verify")
+        assert raw_event == {"untrusted": True}
+        return {"server_verified": True}
+
+    def normalize_event(self, verified_event):
+        self.calls.append("normalize")
+        assert verified_event == {"server_verified": True}
+        message = Message(Subject(TENANT, f"{self.channel}:trusted", "customer"), "shared-event",
+                          CONVERSATION, "customer", "合成測試", None)
+        raw_payload = {
+            "source": {"channel": self.channel, "body": self.source_body},
+            "retention": "METADATA_ONLY",
+            "receipt": {"tenant_id": TENANT, "channel": message.subject.channel,
+                        "subject_id": "customer", "source_event_id": "shared-event",
+                        "conversation_id": CONVERSATION, "case_id": None},
+        }
+        return NormalizedInbound(message, raw_payload, _canonical_hash(raw_payload),
+                                 "2026-12-21T09:59:00Z", NOW)
+
+    def resolve_channel_account(self, normalized):
+        self.calls.append("account")
+        return ChannelAccount(TENANT, ACCOUNT_A, "MOCK", f"trusted-{self.channel.lower()}", ACTOR)
+
+    def persist_inbound(self, conn, *, normalized, account, resolver, inbox_event_id):
+        self.calls.append("persist")
+        assert account.producer == f"trusted-{self.channel.lower()}"
+        assert normalized.occurred_at < normalized.received_at
+        return receive_inbound_message(
+            conn, resolver=resolver, message=normalized.message, inbox_event_id=inbox_event_id,
+            connector_account_id=account.connector_account_id, environment=account.environment,
+            producer=account.producer, raw_hash=normalized.raw_hash,
+            raw_payload=normalized.raw_payload, processed_at=normalized.received_at,
+        )
+
+    def acknowledge_provider(self, receipt):
+        self.calls.append(f"ack:{receipt.outcome}")
+
+
+@pytest.mark.parametrize("channel", ["TEXT", "VOICE"])
+def test_shared_channel_adapter_orders_verify_persist_then_ack_for_text_and_voice(channel):
+    adapter = SharedAdapter(channel=channel)
+    result = receive_verified_inbound(ObservableConnection(), adapter=adapter,
+                                      raw_event={"untrusted": True}, resolver=resolver(),
+                                      inbox_event_id=uid(61 if channel == "TEXT" else 62))
+    assert result.outcome == "CREATED"
+    assert adapter.calls == ["verify", "normalize", "account", "persist", "ack:CREATED"]
+
+
+def test_shared_channel_adapter_conflict_is_durable_but_never_acknowledged():
+    # Drive an actual changed-payload conflict through the common receiver.
+    # The adapter must not manufacture a CONFLICT receipt itself: doing that
+    # would bypass durable inbox conflict evidence and ACK ordering.
+    conn = ObservableConnection()
+    first = SharedAdapter(channel="VOICE", source_body="original")
+    changed = SharedAdapter(channel="VOICE", source_body="changed")
+    assert receive_verified_inbound(conn, adapter=first,
+                                    raw_event={"untrusted": True}, resolver=resolver(),
+                                    inbox_event_id=uid(63)).outcome == "CREATED"
+    result = receive_verified_inbound(conn, adapter=changed,
+                                      raw_event={"untrusted": True}, resolver=resolver(),
+                                      inbox_event_id=uid(64))
+    assert result.outcome == "CONFLICT"
+    assert first.calls == ["verify", "normalize", "account", "persist", "ack:CREATED"]
+    assert changed.calls == ["verify", "normalize", "account", "persist"]
+
+
+def _captured_media(normalized, reference):
+    payload = {**normalized.raw_payload, "media": [dict(reference)]}
+    return replace(normalized, media_references=(dict(reference),), raw_payload=payload,
+                   raw_hash=_canonical_hash(payload))
+
+
+@pytest.mark.parametrize(
+    ("mutate", "error"),
+    (
+        (lambda normalized: replace(normalized, message={}), "message must be a Message"),
+        (lambda normalized: replace(normalized, retention="RETAINED"), "retention must be bound"),
+        (lambda normalized: replace(normalized, media_references=({"content_ref": uid(64)},)),
+         "media references must be bound"),
+        (lambda normalized: (lambda payload: replace(
+            normalized, media_references=({"content_ref": uid(66), "content_hash": "a" * 64,
+                                            "purpose": "TRANSCRIBE", "retention": "METADATA_ONLY"},),
+            raw_payload=payload, raw_hash=_canonical_hash(payload),
+        ))({**normalized.raw_payload, "media": None}), "media references must be bound"),
+        (lambda normalized: _captured_media(normalized, {
+            "content_ref": "", "content_hash": "not-a-hash", "purpose": "", "retention": "BOGUS",
+        }), "media references contain invalid metadata"),
+    ),
+)
+def test_shared_receiver_rejects_unbound_normalized_capture_before_persistence_or_ack(mutate, error):
+    adapter = SharedAdapter(channel="VOICE")
+    original = adapter.normalize_event
+    adapter.normalize_event = lambda verified_event: mutate(original(verified_event))
+
+    with pytest.raises((TypeError, ValueError), match=error):
+        receive_verified_inbound(ObservableConnection(), adapter=adapter,
+                                 raw_event={"untrusted": True}, resolver=resolver(),
+                                 inbox_event_id=uid(65))
+    assert adapter.calls == ["verify", "normalize", "account"]
+
+
 def mapped_capture() -> object:
     ingress = verified()
     return ingest_text_inbound(
@@ -257,7 +405,7 @@ def test_submission_commits_before_ack_and_continuation_is_not_resolved_before_i
     assert result.continuation == CaseView(TENANT, CASE, "traveler-1", ("order-1",), ("work-1",))
     assert result.mapped.continuation is None
     assert result.acknowledged is True
-    assert conn.calls == ["SELECT", "INSERT", "UPDATE", "COMMIT", "ACK:CREATED"]
+    assert conn.calls == ["SELECT", "SELECT", "INSERT", "UPDATE", "COMMIT", "ACK:CREATED"]
 
 
 def test_forged_transport_flag_and_wrong_trusted_scope_have_zero_submission_or_ack():
@@ -304,7 +452,7 @@ def test_commit_failure_never_acknowledges_and_ack_loss_retries_without_continua
     with pytest.raises(RuntimeError, match="commit failed"):
         receive(verifier, conn=failed_commit, acknowledge=lambda receipt: acked.append(receipt.outcome))
     assert acked == []
-    assert failed_commit.calls == ["SELECT", "INSERT", "UPDATE", "COMMIT"]
+    assert failed_commit.calls == ["SELECT", "SELECT", "INSERT", "UPDATE", "COMMIT"]
 
     conn = ObservableConnection()
     resolved: list[str] = []
@@ -332,14 +480,18 @@ def test_changed_replay_is_durably_quarantined_without_ack_and_account_scope_iso
     acknowledgements: list[str] = []
     first = receive(verifiers[0], conn=conn, inbox_event_id="inbox-a", acknowledge=lambda receipt: acknowledgements.append(receipt.outcome))
     assert first.acknowledged
-    assert receive(verifiers[1], conn=conn, inbox_event_id="inbox-b", acknowledge=lambda receipt: acknowledgements.append(receipt.outcome)).acknowledged
+    # A different account cannot claim the same persisted session/thread
+    # binding.  It needs its own trusted session before entering the shared
+    # canonical projection; no ACK is allowed for this mismatch.
+    with pytest.raises(ValueError, match="account"):
+        receive(verifiers[1], conn=conn, inbox_event_id="inbox-b", acknowledge=lambda receipt: acknowledgements.append(receipt.outcome))
     quarantined = receive(
         verifiers[2], conn=conn, inbox_event_id="inbox-c",
         previous_thread=first.mapped.thread,
         acknowledge=lambda receipt: acknowledgements.append(receipt.outcome),
     )
     assert quarantined.receipt.outcome == "CONFLICT" and not quarantined.acknowledged
-    assert acknowledgements == ["CREATED", "CREATED"]
+    assert acknowledgements == ["CREATED"]
     assert conn.calls[-5:] == ["SELECT", "INSERT", "SELECT", "CONFLICT", "QUARANTINE", "COMMIT"][-5:]
 
 
@@ -422,7 +574,7 @@ def test_projection_conflict_with_same_capture_hash_rolls_back_empty_or_received
 
     assert acknowledged == []
     assert resolved == []
-    assert conn.calls == ["SELECT", "INSERT", "ROLLBACK"]
+    assert conn.calls == ["SELECT", "SELECT", "INSERT", "ROLLBACK"]
     assert conn.inbox == {}
 
 
@@ -458,7 +610,7 @@ def test_projection_conflict_with_same_capture_hash_leaves_received_event_recove
 
     assert acknowledged == []
     assert resolved == []
-    assert conn.calls == ["SELECT", "INSERT", "SELECT", "ROLLBACK"]
+    assert conn.calls == ["SELECT", "SELECT", "INSERT", "SELECT", "ROLLBACK"]
     assert next(iter(conn.inbox.values()))[9] == "RECEIVED"
 
 
@@ -485,7 +637,7 @@ def test_received_event_with_matching_projection_recovers_and_acknowledges():
 
     assert recovered.receipt.outcome == "CREATED" and recovered.acknowledged
     assert resolved == ["evt-1"] and acknowledged == ["CREATED"]
-    assert conn.calls == ["SELECT", "INSERT", "SELECT", "UPDATE", "COMMIT"]
+    assert conn.calls == ["SELECT", "SELECT", "INSERT", "SELECT", "UPDATE", "COMMIT"]
     assert next(iter(conn.inbox.values()))[9] == "PROCESSED"
 
 
@@ -531,7 +683,7 @@ def test_processed_projection_conflict_with_same_capture_hash_is_not_acknowledge
 
     assert acknowledged == []
     assert resolved == []
-    assert conn.calls == ["SELECT", "INSERT", "SELECT", "COMMIT"]
+    assert conn.calls == ["SELECT", "SELECT", "INSERT", "SELECT", "COMMIT"]
     assert conn.inbox == inbox_before
 
 
@@ -559,4 +711,4 @@ def test_same_content_replay_acknowledges_durable_duplicate_without_continuation
     assert replay.receipt.outcome == "DUPLICATE"
     assert replay.continuation is None and replay.acknowledged
     assert acknowledged == ["CREATED", "DUPLICATE"]
-    assert conn.calls == ["SELECT", "INSERT", "SELECT", "COMMIT"]
+    assert conn.calls == ["SELECT", "SELECT", "INSERT", "SELECT", "COMMIT"]

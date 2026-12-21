@@ -7,6 +7,7 @@ does not turn message text into identity proof, ownership, or tool authority.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import json
@@ -95,6 +96,7 @@ def receive_inbound_message(
     raw_hash: str,
     raw_payload: dict[str, Any],
     processed_at: str,
+    before_processed: Callable[[InboundReceipt], None] | None = None,
 ) -> InboundReceipt:
     """Store a channel event and apply it once in the caller's transaction.
 
@@ -139,10 +141,16 @@ def receive_inbound_message(
         raise RuntimeError("unknown inbox outcome")
 
     continuation = resolver.resolve(message)
+    # Keep an optional canonical projection inside the same durable receipt
+    # transaction.  It must reuse this inbox capture; it must not create a
+    # second source-event record from parsed message content.
+    receipt = InboundReceipt("CREATED", str(result.row["id"]), continuation)
+    if before_processed is not None:
+        before_processed(receipt)
     outbox_inbox_repository.mark_inbox_processed(
         conn,
         tenant_id=message.subject.tenant_id,
         event_id=str(result.row["id"]),
         processed_at=processed_at,
     )
-    return InboundReceipt("CREATED", str(result.row["id"]), continuation)
+    return receipt
