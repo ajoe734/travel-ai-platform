@@ -234,6 +234,14 @@ class ConnectionEvidence:
         _require_bool(self.verified, "connection_evidence.verified")
 
 
+@dataclass(frozen=True, kw_only=True)
+class _TransferHistory(ConnectionEvidence):
+    """僅由逐筆讀取入口建立，不能用於即時連線判斷。"""
+
+    case_id: str
+    provider_session_ref: str
+
+
 def _check_viewer_access(viewer: ViewerAccess, now_dt: datetime) -> None:
     if not viewer.can_read or viewer.revoked or viewer.revoked_at is not None:
         raise TimelineAccessError("viewer access revoked or read denied")
@@ -299,6 +307,8 @@ def _normalize_connection_snapshot(entry: ConnectionEvidence, tenant_id: str) ->
         "provider_result_ref": entry.provider_result_ref,
         "connected_at": entry.connected_at,
         "verified": entry.verified,
+        "history_scope": (entry.case_id, entry.provider_session_ref)
+        if isinstance(entry, _TransferHistory) else None,
     }
 
 
@@ -1156,14 +1166,18 @@ def project_workbench_timeline(
             and conn_ev["connected_at"] is not None
             and _time(conn_ev["connected_at"]) <= now_dt
         )
-        # CLOSED 會話已結束，不能再被視為「目前仍連線」；但已驗證的接通證據仍是
-        # 可信歷史收據，須與「目前連線」分開保留，不可互相冒充。
-        connected_confirmed = raw_status == "ACTIVE" and has_connection_evidence
-        trusted_closed_history = raw_status == "CLOSED" and has_connection_evidence
+        # 交還後同一 session 回到 ACTIVE。舊轉接收據只證明歷史接通。
+        history_scope = conn_ev["history_scope"] if conn_ev else None
+        connected_confirmed = raw_status == "ACTIVE" and has_connection_evidence and history_scope is None
+        trusted_history = (
+            has_connection_evidence and raw_status in ("CLOSED", "ACTIVE")
+            and conversation["channel_type"] == "VOICE" and session_case is not None
+            and history_scope == (session_case["id"], session["provider_session_ref"])
+        )
         connection_status = (
             "CONNECTED" if connected_confirmed else (raw_status if raw_status != "ACTIVE" else "UNKNOWN")
         )
-        show_connection_evidence = connected_confirmed or trusted_closed_history
+        show_connection_evidence = connected_confirmed or trusted_history
         session_projection: dict[str, Any] = {
             "session_id": session_id,
             "conversation_id": conversation["conversation"]["id"],

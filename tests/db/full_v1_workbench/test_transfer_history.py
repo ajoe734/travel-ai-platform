@@ -10,11 +10,16 @@ Case、``correlation_id`` 後才產生可信證據，並接回
 完全走正式入口，見 tests/db/conftest.py。真實電話、同 Thread 真人活動與 AI
 禁言仍由原卡 FV1-INTERACTION-TIMELINE 驗收。
 """
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
 
+from connectors.voice_gateway.types import TransferState
+from db.repository.full_v1.thread_scope import append_lease
+from services.conversations.ownership import LeaseEvent, apply_thread_event
+from tests.db.full_v1_voice.test_travel_gateway_pg import call, ref
 from db.repository import case_repository, db, outbox_inbox_repository, voice_repository
 from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
 from services.conversations.transfer_evidence import read_transfer_connection_evidence
@@ -247,44 +252,54 @@ def test_tenant_transaction_and_tenant_id_are_required(conn, tenant_a, tenant_b,
             read_transfer_connection_evidence(conn, tenant_id=tenant_b, transfer_id=ctx["transfer_id"])
 
 
-def test_forged_case_owner_revision_mismatch_never_verifies(conn, tenant_a, case_factory):
-    """重現反例：event 的 case_owner_revision 與 voice_session 實際持久化的快照不同，
-    卻仍落在舊版單純大小判斷（case_owner_revision <= owner_revision <= 目前 Case
-    owner_revision）允許的範圍內。正式入口須逐筆比對持久化版本，不能只憑大小關係
-    採信；比對不上一律回傳未驗證，不代表接管成功。
-    """
-    ctx = _start_ringing_transfer(conn, tenant_a, case_factory)
+@pytest.mark.parametrize("fault", [
+    "missing", "schema", "snapshot", "reversed", "correlation", "session_id", "case_id",
+    "ownership", "boolean", "future_revision",
+])
+def test_inconsistent_first_event_never_verifies(conn, tenant_a, case_factory, fault):
+    """先建立非零快照及更新的 Case，再於首次附加時製造單一不一致。"""
+    case_id = case_factory(tenant_a)
     with db.tenant_transaction(conn, tenant_a):
-        # 轉接響鈴期間案件被人工搶先接手兩次，讓目前 owner_revision 推進到 2，
-        # 但 voice_session.case_owner_revision 快照仍固定在建立 session 當下的 0。
-        case_repository.take_over_ownership(conn, tenant_id=tenant_a, case_id=ctx["case_id"], new_owner=HUMAN_DESK)
-        case_repository.take_over_ownership(
-            conn, tenant_id=tenant_a, case_id=ctx["case_id"],
-            new_owner={"actor_kind": "HUMAN_MERCHANT", "actor_id": "desk-agent-2"},
+        initial = case_repository.take_over_ownership(
+            conn, tenant_id=tenant_a, case_id=case_id,
+            new_owner={"actor_kind": "AI_AGENT", "actor_id": _uuid()},
         )
-        ctx["voice"].apply_transfer_result(
-            conn, tenant_id=tenant_a, transfer_id=ctx["transfer_id"], status="CONNECTED",
-            provider_result_ref="answered",
-        )
-
-    # 偽造前：正式寫入的事件（case_owner_revision=0, owner_revision=2）與持久化
-    # 快照一致，可信。
-    assert _read(conn, tenant_a, ctx["transfer_id"]).verified is True
-
+    ctx = _start_ringing_transfer(conn, tenant_a, lambda _: case_id)
     with db.tenant_transaction(conn, tenant_a):
-        # 竄改／損壞事件：宣稱 case_owner_revision=1。對舊版判斷而言
-        # 1 <= 2 <= 2 仍然成立，但 voice_session 實際持久化的快照是 0，對不上。
-        conn.execute(
-            """UPDATE outbox_event SET payload = payload || '{"case_owner_revision": 1}'::jsonb
-               WHERE tenant_id = %s AND aggregate_type = 'VoiceTransfer' AND aggregate_id = %s
-                 AND event_type = 'VoiceTransferConnected'""",
-            (tenant_a, ctx["transfer_id"]),
+        current = case_repository.take_over_ownership(
+            conn, tenant_id=tenant_a, case_id=case_id, new_owner=HUMAN_DESK,
         )
-
-    forged = _read(conn, tenant_a, ctx["transfer_id"])
-    assert forged.verified is False
-    assert forged.evidence_ref is None
-    assert forged.provider_result_ref is None
+        result = voice_repository.set_transfer_status(
+            conn, tenant_id=tenant_a, transfer_id=ctx["transfer_id"],
+            status="CONNECTED", provider_result_ref="answered",
+        )
+        assert result["changed"] and not result["can_transfer_case"]
+        assert 0 < initial == result["case_owner_revision"] < current == result["owner_revision"]
+        payload = dict(case_id=case_id, session_id=ctx["session_id"], ownership="SKIPPED_OWNER_CHANGED",
+                       case_owner_revision=initial, owner_revision=current)
+        if fault == "snapshot":
+            payload["case_owner_revision"] = initial - 1
+        elif fault == "reversed":
+            payload["owner_revision"] = initial - 1
+        elif fault in ("session_id", "case_id"):
+            payload[fault] = _uuid()
+        elif fault == "ownership":
+            payload["ownership"] = "TRANSFERRED"
+        elif fault == "boolean":
+            payload["case_owner_revision"] = True
+        elif fault == "future_revision":
+            payload["owner_revision"] = current + 1
+        if fault != "missing":
+            outbox_inbox_repository.append_outbox_event(
+                conn, tenant_id=tenant_a, event_id=_uuid(), aggregate_type="VoiceTransfer",
+                aggregate_id=ctx["transfer_id"], sequence=1, event_type="VoiceTransferConnected",
+                schema_version="2" if fault == "schema" else "1",
+                correlation_id=_uuid() if fault == "correlation" else ctx["session_id"],
+                occurred_at=datetime.now(timezone.utc).isoformat(), payload=payload,
+            )
+    evidence = _read(conn, tenant_a, ctx["transfer_id"])
+    assert not evidence.verified
+    assert evidence.evidence_ref is evidence.provider_result_ref is evidence.connected_at is None
 
 
 def test_duplicate_connected_event_never_verifies(conn, tenant_a, case_factory):
@@ -312,20 +327,52 @@ def test_duplicate_connected_event_never_verifies(conn, tenant_a, case_factory):
     assert duplicated.evidence_ref is None
 
 
-def test_connected_without_recorded_event_never_verifies(conn, tenant_a, case_factory):
-    """voice_transfer 已是終態 CONNECTED 且 session 已 CLOSED，但
-    VoiceTransferConnected 事件缺漏（遺失／從未送達 outbox）時，不可冒充歷史。"""
-    ctx = _start_ringing_transfer(conn, tenant_a, case_factory)
-    with db.tenant_transaction(conn, tenant_a):
-        ctx["voice"].apply_transfer_result(
-            conn, tenant_id=tenant_a, transfer_id=ctx["transfer_id"], status="CONNECTED",
-            provider_result_ref="answered",
+def test_gateway_handback_preserves_only_history(call):
+    """真實 GatewayStore.handback 更新同一 session，快取與重讀都不得變成即時連線。"""
+    gateway, route = call
+    b = route.binding
+    args = (b.tenant_id, b.provider_ref)
+    x = {"store": b.tenant_id}
+    thread = ref(x, b.thread_id)
+    bridge = _uuid()
+    with gateway.store.control(route) as (conn, _):
+        _, case = voice_repository.lock_session_and_case(conn, **route.local())
+        owner = case["current_owner"]
+        actor = conn.execute("SELECT current_setting('app.actor_id')").fetchone()[0]
+        lease = dict(schema_version="1.1", tenant_id=b.tenant_id, thread=thread, owner=ref(x, owner["actor_id"]),
+                     owner_epoch=1, state="AI_ACTIVE", handoff_attempt=None, accepted_evidence=None,
+                     connected_evidence=None, expires_at="2099-01-01T00:00:00Z")
+        append_lease(conn, lease, expected_epoch=0)
+    transfer = gateway.request_transfer(*args, "desk")
+    gateway.transfer_result(*args, transfer.transfer_id, TransferState.RINGING)
+    with gateway.store.control(route) as (conn, _):
+        local = gateway.store.transfer_id(conn, route, transfer.transfer_id)
+        request = LeaseEvent(thread=thread, event_id=_uuid(), kind="REQUEST", expected_epoch=1, attempt=ref(x, local))
+        apply_thread_event(conn, request)
+        claim = replace(request, event_id=_uuid(), kind="CLAIM", expected_epoch=2, source="PBX",
+                        actor=ref(x, actor), accepted_evidence=ref(x, _uuid()), connected_evidence=ref(x, bridge))
+        proof = dict(thread=thread, attempt=claim.attempt, actor=claim.actor, expected_epoch=2,
+                     accepted=claim.accepted_evidence, connected=claim.connected_evidence, outcome="BRIDGED")
+        apply_thread_event(conn, claim, read_evidence=lambda *_: proof)
+    gateway.transfer_result(*args, transfer.transfer_id, TransferState.BRIDGED_CONNECTED, connected_ref=bridge)
+    ctx = dict(session_id=route.session_id, case_id=b.case_id)
+    with gateway.store.transaction(route) as conn:
+        before = read_transfer_connection_evidence(conn, tenant_id=b.tenant_id, transfer_id=local)
+        assert before.verified and before.provider_result_ref == bridge
+        assert _project(conn, b.tenant_id, ctx, before)["connection_status"] == "CLOSED"
+
+    gateway.resolve = lambda *_: replace(route, owner_epoch=2)
+    gateway.store.resume_reader = lambda *_: ref(x, _uuid())
+    gateway.release(*args, transfer.transfer_id)
+    with gateway.store.transaction(route) as conn:
+        replay = gateway.store.voice.apply_transfer_result(
+            conn, tenant_id=b.tenant_id, transfer_id=local, status="CONNECTED", provider_result_ref=bridge,
         )
-        conn.execute(
-            """DELETE FROM outbox_event WHERE tenant_id = %s AND aggregate_type = 'VoiceTransfer'
-               AND aggregate_id = %s AND event_type = 'VoiceTransferConnected'""",
-            (tenant_a, ctx["transfer_id"]),
-        )
-    missing = _read(conn, tenant_a, ctx["transfer_id"])
-    assert missing.verified is False
-    assert missing.evidence_ref is None
+        assert replay["provider_result_ref"] == bridge
+        after = read_transfer_connection_evidence(conn, tenant_id=b.tenant_id, transfer_id=local)
+        assert after == before
+        item = _project(conn, b.tenant_id, ctx, before, after)
+        assert item["raw_status"] == "ACTIVE" and item["connection_status"] == "UNKNOWN"
+        assert not item["connected_confirmed"]
+        assert item["connected_evidence_ref"] == before.evidence_ref
+        assert item["connected_at"] == before.connected_at and item["provider_result_ref"] == bridge

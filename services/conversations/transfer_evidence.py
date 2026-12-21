@@ -19,7 +19,7 @@ from typing import Any
 import psycopg
 from psycopg.pq import TransactionStatus
 
-from services.conversations.timeline_projection import ConnectionEvidence
+from services.conversations.timeline_projection import ConnectionEvidence, _TransferHistory
 from services.delivery.receipt_replay import _uuid
 
 
@@ -27,8 +27,8 @@ def _require_tenant_transaction(conn: Any, tenant_id: str) -> None:
     """只允許 app_role 已釘選的 tenant transaction 進行讀取。"""
     if conn.info.transaction_status != TransactionStatus.INTRANS:
         raise ValueError("caller tenant transaction required")
-    current = conn.execute("SELECT current_setting('app.tenant_id', true)").fetchone()[0]
-    if current != tenant_id or _uuid(tenant_id) != tenant_id:
+    current = conn.execute("SELECT current_setting('app.tenant_id', true) WHERE current_user = 'app_role'").fetchone()
+    if current != (tenant_id,) or _uuid(tenant_id) != tenant_id:
         raise ValueError("tenant mismatch")
 
 
@@ -42,105 +42,81 @@ def _unverified(tenant_id: str, session_id: str) -> ConnectionEvidence:
 def read_transfer_connection_evidence(
     conn: psycopg.Connection, *, tenant_id: str, transfer_id: str,
 ) -> ConnectionEvidence:
-    """重讀單筆持久化轉接，逐項核對通過才回傳可信接通證據。
-
-    核對鏈：``voice_transfer`` 終態與非空 ``provider_result_ref`` →
-    ``voice_session`` 確實已 ``CLOSED`` → 該 session 的 Case 仍存在 →
-    恰好一筆 ``VoiceTransferConnected`` outbox 事件，且其 ``correlation_id``
-    與 payload 的 ``session_id``／``case_id``／owner revision 鏈與目前重讀的
-    session、Case 一致 → 該事件發生時間不晚於資料庫目前時鐘。任一項不成立都
-    回傳未驗證證據，不猜測、不半信任。
-
-    找不到該 ``transfer_id``（不存在或屬於其他租戶、已被 RLS 擋下）時，回傳
-    與「存在但未接通」相同的未驗證證據，避免以是否拋出例外洩漏其他租戶資料
-    是否存在。
-    """
+    """在同一 SQL 快照核對轉接、會話、案件與唯一事件，不鎖定或改寫資料。"""
     _require_tenant_transaction(conn, tenant_id)
     if _uuid(transfer_id) != transfer_id:
         raise ValueError("transfer_id must be a lowercase UUID string")
 
-    transfer = conn.execute(
-        """SELECT session_id::text, status, provider_result_ref
-           FROM voice_transfer WHERE tenant_id = %s AND id = %s""",
-        (tenant_id, transfer_id),
-    ).fetchone()
-    if transfer is None:
-        return _unverified(tenant_id, transfer_id)
-    session_id, transfer_status, provider_result_ref = transfer
-    if transfer_status != "CONNECTED":
-        return _unverified(tenant_id, session_id)
-    if not isinstance(provider_result_ref, str) or not provider_result_ref.strip():
-        return _unverified(tenant_id, session_id)
-
-    session = conn.execute(
-        """SELECT case_id::text, status, case_owner_revision
-           FROM voice_session WHERE tenant_id = %s AND id = %s""",
-        (tenant_id, session_id),
-    ).fetchone()
-    if session is None or session[1] != "CLOSED":
-        return _unverified(tenant_id, session_id)
-    case_id, _session_status, session_case_owner_revision = session
-
-    case = conn.execute(
-        """SELECT owner_revision FROM case_record WHERE tenant_id = %s AND id = %s""",
-        (tenant_id, case_id),
-    ).fetchone()
-    if case is None:
-        return _unverified(tenant_id, session_id)
-    (case_owner_revision_now,) = case
-
-    events = conn.execute(
-        """SELECT correlation_id::text, payload, occurred_at
-           FROM outbox_event
-           WHERE tenant_id = %s AND aggregate_type = 'VoiceTransfer' AND aggregate_id = %s
-             AND event_type = 'VoiceTransferConnected'
-           ORDER BY sequence""",
+    rows = conn.execute(
+        """SELECT t.session_id::text, t.status, t.provider_result_ref,
+                  s.case_id::text, s.status, s.case_owner_revision, s.provider_session_ref,
+                  c.owner_revision, c.current_owner,
+                  e.sequence, e.schema_version, e.correlation_id::text, e.payload,
+                  e.occurred_at, clock_timestamp(),
+                  EXISTS (
+                      SELECT 1 FROM channel_session ch
+                      JOIN reply_lease h USING (tenant_id, thread_id)
+                      JOIN reply_lease p USING (tenant_id, thread_id)
+                      JOIN reply_lease a USING (tenant_id, thread_id)
+                      WHERE ch.tenant_id=t.tenant_id AND ch.voice_id=s.id AND ch.case_id=s.case_id
+                        AND h.state='HUMAN_ACTIVE' AND h.handoff_attempt=t.id
+                        AND h.connected_evidence::text=t.provider_result_ref
+                        AND p.owner_epoch=h.owner_epoch+1 AND p.state='AI_RESUME_PENDING'
+                        AND p.handoff_attempt=t.id AND p.connected_evidence=h.connected_evidence
+                        AND p.owner_id=h.owner_id AND ch.provider_ref=s.provider_session_ref
+                        AND a.owner_epoch=h.owner_epoch+2 AND a.state='AI_ACTIVE'
+                  )
+           FROM voice_transfer t
+           JOIN voice_session s ON (s.tenant_id,s.id)=(t.tenant_id,t.session_id)
+           JOIN case_record c ON (c.tenant_id,c.id)=(s.tenant_id,s.case_id)
+           LEFT JOIN outbox_event e ON e.tenant_id=t.tenant_id AND e.aggregate_id=t.id
+                AND e.aggregate_type='VoiceTransfer' AND e.event_type='VoiceTransferConnected'
+           WHERE t.tenant_id=%s AND t.id=%s LIMIT 2""",
         (tenant_id, transfer_id),
     ).fetchall()
-    if len(events) != 1:
-        # 缺事件、或同一轉接出現超過一筆接通事件都無法核對為單一可信結果；
-        # append-only 保證資料未被竄改，但重複／缺漏一律視為不可信，不採信
-        # 任一筆。
-        return _unverified(tenant_id, session_id)
-    correlation_id, payload, occurred_at = events[0]
-    if correlation_id != session_id:
-        return _unverified(tenant_id, session_id)
+    if not rows:
+        return _unverified(tenant_id, transfer_id)
+    rejected = _unverified(tenant_id, rows[0][0])
+    if len(rows) != 1:
+        return rejected
+    (session_id, status, result_ref, case_id, session_status, snapshot, provider_session,
+     current, owner, sequence, version, correlation, payload, occurred, now, handed_back) = rows[0]
     if (
-        not isinstance(payload, dict)
-        or payload.get("session_id") != session_id
-        or payload.get("case_id") != case_id
-        or payload.get("ownership") not in ("TRANSFERRED", "SKIPPED_OWNER_CHANGED")
+        status != "CONNECTED" or not isinstance(result_ref, str) or not result_ref.strip()
+        or sequence != 1 or version != "1" or correlation != session_id
+        or not isinstance(payload, dict) or payload.get("session_id") != session_id
+        or payload.get("case_id") != case_id or occurred is None or occurred > now
     ):
-        return _unverified(tenant_id, session_id)
+        return rejected
 
-    owner_revision = payload.get("owner_revision")
-    case_owner_revision = payload.get("case_owner_revision")
-    ownership = payload.get("ownership")
-    if (
-        type(owner_revision) is not int
-        or type(case_owner_revision) is not int
-        # 不能只憑大小關係採信：event 宣稱的 case_owner_revision 必須與該
-        # session 建立時實際持久化的快照逐筆相等，單純 <= 的大小判斷無法擋下
-        # 數值上「合理」但與持久化版本對不上的偽造或損壞事件。
-        or case_owner_revision != session_case_owner_revision
-        or owner_revision > case_owner_revision_now
-        # ownership 標記不可單憑自身宣告採信：TRANSFERRED 必須對應沒有權屬
-        # 變動（兩個 revision 相等），SKIPPED_OWNER_CHANGED 必須對應確實已經
-        # 變動（owner_revision 嚴格大於快照），接通不得推定接管。
-        or (ownership == "TRANSFERRED") != (owner_revision == case_owner_revision)
-    ):
-        # Case 權屬只會單調遞增；事件當下的 revision 鏈與目前重讀的 Case 對不
-        # 上即視為歸屬衝突，不代表接管成功，也不能被信任為接通歷史。
-        return _unverified(tenant_id, session_id)
+    # set_transfer_status 在鎖內保存接管前版本，_transfer_result 成功接管才加一。
+    initial = payload.get("case_owner_revision")
+    observed = payload.get("owner_revision")
+    if type(initial) is not int or type(observed) is not int or not 0 <= initial <= observed <= current:
+        return rejected
+    if payload.get("ownership") == "SKIPPED_OWNER_CHANGED":
+        if observed == initial or initial != snapshot or session_status != "CLOSED":
+            return rejected
+    elif payload.get("ownership") == "TRANSFERRED":
+        if observed != initial or current <= observed:
+            return rejected
+        if snapshot == initial:
+            if session_status != "CLOSED":
+                return rejected
+            if current == observed + 1 and owner != {
+                "actor_kind": "HUMAN_MERCHANT", "actor_id": "transfer:" + transfer_id,
+            }:
+                return rejected
+        # GatewayStore.handback 再加一並更新 session 快照，必須另有交還紀錄。
+        elif (not handed_back or snapshot != observed + 2 or snapshot > current
+              or session_status not in ("ACTIVE", "CLOSED")):
+            return rejected
+    else:
+        return rejected
 
-    (now,) = conn.execute("SELECT clock_timestamp()").fetchone()
-    if occurred_at > now:
-        return _unverified(tenant_id, session_id)
-
-    return ConnectionEvidence(
-        tenant_id=tenant_id, session_id=session_id,
+    return _TransferHistory(
+        tenant_id=tenant_id, session_id=session_id, case_id=case_id,
+        provider_session_ref=provider_session,
         evidence_ref={"tenant_id": tenant_id, "id": transfer_id},
-        provider_result_ref=provider_result_ref,
-        connected_at=occurred_at.isoformat(),
-        verified=True,
+        provider_result_ref=result_ref, connected_at=occurred.isoformat(), verified=True,
     )

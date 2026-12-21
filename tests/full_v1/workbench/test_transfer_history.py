@@ -12,7 +12,13 @@ CLOSED/ACTIVE 狀態、時間超前與跨租戶資料皆不可冒充可信接通
 組出可信 ``ConnectionEvidence`` 由 tests/db/full_v1_workbench/test_transfer_history.py
 的 PostgreSQL 案例驗證。
 """
+from dataclasses import replace
+from datetime import datetime
+from unittest.mock import Mock
 from uuid import UUID
+
+from psycopg.pq import TransactionStatus
+from services.conversations.transfer_evidence import read_transfer_connection_evidence
 import unittest
 
 from services.conversations.timeline_projection import (
@@ -30,7 +36,7 @@ def uid(n: int) -> str:
 TENANT = uid(1)
 OTHER_TENANT = uid(999)
 NOW = "2026-12-21T11:00:00Z"
-CONNECTED_AT = "2026-12-21T10:45:00Z"
+CONNECTED_AT = "2026-12-21T10:45:00+00:00"
 FUTURE = "2026-12-21T11:30:00Z"
 BASE_10 = dict(schema_version="1.0", tenant_id=TENANT)
 BASE_11 = dict(schema_version="1.1", tenant_id=TENANT)
@@ -79,13 +85,22 @@ def make_voice_thread(session_status: str) -> dict:
     )
 
 
-def trusted_evidence(**overrides) -> ConnectionEvidence:
-    params = dict(
-        tenant_id=TENANT, session_id=uid(33), evidence_ref=ref(913),
-        provider_result_ref="answered", connected_at=CONNECTED_AT, verified=True,
-    )
-    params.update(overrides)
-    return ConnectionEvidence(**params)
+def trusted_evidence(*, initial=1, observed=1, ownership="TRANSFERRED",
+                     snapshot=1, current=2, status="CLOSED", handed_back=False):
+    """只模擬 PG 回傳列，逐筆核對與投影走正式入口。"""
+    conn = Mock()
+    conn.info.transaction_status = TransactionStatus.INTRANS
+    payload = dict(session_id=uid(33), case_id=uid(2), ownership=ownership,
+                   case_owner_revision=initial, owner_revision=observed)
+    owner = dict(actor_kind="HUMAN_MERCHANT", actor_id="transfer:" + uid(913))
+    if handed_back:
+        owner = dict(actor_kind="AI_AGENT", actor_id=uid(71))
+    row = (uid(33), "CONNECTED", "answered", uid(2), status, snapshot, "sess-voice",
+           current, owner, 1, "1", uid(33), payload, datetime.fromisoformat(CONNECTED_AT),
+           datetime.fromisoformat(NOW), handed_back)
+    conn.execute.return_value.fetchone.return_value = (TENANT,)
+    conn.execute.return_value.fetchall.return_value = [row]
+    return read_transfer_connection_evidence(conn, tenant_id=TENANT, transfer_id=uid(913))
 
 
 def _session(proj: dict) -> dict:
@@ -110,28 +125,54 @@ class TrustedClosedHistoryTest(unittest.TestCase):
         self.assertEqual(item["provider_result_ref"], "answered")
         self.assertEqual(item["connected_at"], CONNECTED_AT)
 
-    def test_active_session_live_connection_regression(self):
-        """既有 ACTIVE 即時接通判定不受 CLOSED 歷史收據變更影響。"""
-        thread = make_voice_thread("ACTIVE")
-        proj = project_workbench_timeline(
-            thread, viewer=operator(), environment="MOCK", now=NOW,
-            connection_evidences=[trusted_evidence()],
-        )
-        item = _session(proj)
-        self.assertEqual(item["connection_status"], "CONNECTED")
-        self.assertTrue(item["connected_confirmed"])
+    def test_handback_never_converts_history_to_live_connection(self):
+        before = trusted_evidence()
+        after = trusted_evidence(snapshot=3, current=3, status="ACTIVE", handed_back=True)
+        self.assertEqual(before, after)
+        item = _session(project_workbench_timeline(
+            make_voice_thread("ACTIVE"), viewer=operator(), environment="MOCK", now=NOW,
+            connection_evidences=[before, after],
+        ))
+        self.assertEqual(item["connection_status"], "UNKNOWN")
+        self.assertFalse(item["connected_confirmed"])
         self.assertEqual(item["connected_evidence_ref"], ref(913))
         self.assertEqual(item["provider_result_ref"], "answered")
+
+    def test_revision_and_handback_conflicts(self):
+        skipped = "SKIPPED_OWNER_CHANGED"
+        self.assertTrue(trusted_evidence(ownership=skipped, observed=2).verified)
+        for options in (
+            dict(ownership=skipped, observed=0), dict(ownership=skipped),
+            dict(ownership=skipped, observed=3), dict(snapshot=0), dict(current=1),
+            dict(snapshot=3, current=3, status="ACTIVE"), dict(status="ACTIVE"),
+        ):
+            with self.subTest(options=options):
+                self.assertFalse(trusted_evidence(**options).verified)
+
+    def test_history_requires_persisted_scope(self):
+        evidence = trusted_evidence()
+        thread = make_voice_thread("CLOSED")
+        for mismatched in (replace(evidence, case_id=uid(99)),
+                           replace(evidence, provider_session_ref="other"),
+                           ConnectionEvidence(tenant_id=TENANT, session_id=uid(33),
+                                              evidence_ref=evidence.evidence_ref,
+                                              provider_result_ref=evidence.provider_result_ref,
+                                              connected_at=evidence.connected_at, verified=evidence.verified)):
+            item = _session(project_workbench_timeline(
+                thread, viewer=operator(), environment="MOCK", now=NOW,
+                connection_evidences=[mismatched],
+            ))
+            self.assertIsNone(item["connected_evidence_ref"])
 
     def test_rejections_never_produce_trusted_history(self):
         """未驗證、空白引用、缺漏欄位、時間超前及非 CLOSED/ACTIVE 狀態都不可信。"""
         cases = {
-            "unverified": ("CLOSED", trusted_evidence(verified=False), "CLOSED"),
-            "blank_provider_ref": ("CLOSED", trusted_evidence(provider_result_ref="   "), "CLOSED"),
-            "missing_evidence_ref": ("CLOSED", trusted_evidence(evidence_ref=None), "CLOSED"),
-            "missing_provider_ref": ("CLOSED", trusted_evidence(provider_result_ref=None), "CLOSED"),
-            "missing_connected_at": ("CLOSED", trusted_evidence(connected_at=None), "CLOSED"),
-            "future_connected_at": ("CLOSED", trusted_evidence(connected_at=FUTURE), "CLOSED"),
+            "unverified": ("CLOSED", replace(trusted_evidence(), verified=False), "CLOSED"),
+            "blank_provider_ref": ("CLOSED", replace(trusted_evidence(), provider_result_ref="   "), "CLOSED"),
+            "missing_evidence_ref": ("CLOSED", replace(trusted_evidence(), evidence_ref=None), "CLOSED"),
+            "missing_provider_ref": ("CLOSED", replace(trusted_evidence(), provider_result_ref=None), "CLOSED"),
+            "missing_connected_at": ("CLOSED", replace(trusted_evidence(), connected_at=None), "CLOSED"),
+            "future_connected_at": ("CLOSED", replace(trusted_evidence(), connected_at=FUTURE), "CLOSED"),
             "disconnected_not_closed": ("DISCONNECTED", trusted_evidence(), "DISCONNECTED"),
             "transferring_not_connected": ("TRANSFERRING", trusted_evidence(), "TRANSFERRING"),
             "no_evidence_at_all": ("CLOSED", None, "CLOSED"),
@@ -156,7 +197,7 @@ class TrustedClosedHistoryTest(unittest.TestCase):
         with self.assertRaises(TimelineAccessError):
             project_workbench_timeline(
                 thread, viewer=operator(), environment="MOCK", now=NOW,
-                connection_evidences=[trusted_evidence(evidence_ref=ref(913, OTHER_TENANT))],
+                connection_evidences=[replace(trusted_evidence(), evidence_ref=ref(913, OTHER_TENANT))],
             )
         with self.assertRaises(TimelineAccessError):
             project_workbench_timeline(
