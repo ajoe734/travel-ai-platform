@@ -1,0 +1,494 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.travel-ai-platform.invalid/full_v1/voice/gateway/gateway-boundary.schema.json",
+  "title": "DRTS-VOICE-REUSE-01｜Voice Gateway Neutral Boundary Contract 1.0",
+  "description": "領域中立的 Voice Gateway 邊界契約，固定參考 DRTS commit 5dc60feff7d3b0c087433b3a985906cf35c091de。禁止內含單一領域工具名稱、叫車派遣欄位或跨租戶資料庫直連。",
+  "oneOf": [
+    { "$ref": "#/$defs/CatalogManifest" },
+    { "$ref": "#/$defs/SessionAdmission" },
+    { "$ref": "#/$defs/TrustedExecutionContext" },
+    { "$ref": "#/$defs/ToolExecutionRequest" },
+    { "$ref": "#/$defs/ToolExecutionResult" },
+    { "$ref": "#/$defs/RecordingConsentState" },
+    { "$ref": "#/$defs/TransferEvent" },
+    { "$ref": "#/$defs/CallbackEnvelope" }
+  ],
+  "$defs": {
+    "Uuid": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Uuid"
+    },
+    "TenantId": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantId"
+    },
+    "Id": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Id"
+    },
+    "TenantScopedRef": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantScopedRef"
+    },
+    "Revision": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Revision"
+    },
+    "OwnerRevision": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/OwnerRevision"
+    },
+    "BusinessOperationKey": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/BusinessOperationKey"
+    },
+    "Timestamp": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Timestamp"
+    },
+    "NonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "VerificationTier": {
+      "type": "string",
+      "enum": [
+        "CONTRACT_UNIT",
+        "LOOPBACK_SIMULATION",
+        "REAL_MEDIA_CARRIER"
+      ]
+    },
+    "TransportKind": {
+      "type": "string",
+      "enum": [
+        "PBX_ARI_EXTERNAL_MEDIA",
+        "SIP_TRUNK",
+        "WEBRTC"
+      ]
+    },
+    "ControlOwner": {
+      "type": "string",
+      "enum": [
+        "AI",
+        "COORDINATOR",
+        "HUMAN"
+      ]
+    },
+    "ToolSideEffect": {
+      "type": "string",
+      "enum": [
+        "READ",
+        "PREPARE",
+        "MUTATE",
+        "HANDOFF"
+      ]
+    },
+    "ToolOutcome": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "needs_input",
+        "needs_identity",
+        "needs_confirmation",
+        "pending",
+        "unknown",
+        "rejected",
+        "unavailable"
+      ]
+    },
+    "ToolDefinition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "description",
+        "side_effect",
+        "required_params",
+        "optional_params",
+        "allowed_owners",
+        "schema_version"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_.-]{0,99}$"
+        },
+        "description": { "$ref": "#/$defs/NonEmptyString" },
+        "side_effect": { "$ref": "#/$defs/ToolSideEffect" },
+        "required_params": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/NonEmptyString" },
+          "uniqueItems": true
+        },
+        "optional_params": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/NonEmptyString" },
+          "uniqueItems": true
+        },
+        "allowed_owners": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ControlOwner" },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "schema_version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+$"
+        }
+      }
+    },
+    "CatalogManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "contract_version",
+        "pinned_drts_sha",
+        "catalog_id",
+        "domain_namespace",
+        "allowed_tenant_ids",
+        "callback_endpoint_ref",
+        "recording_policy_namespace",
+        "transfer_queue_namespace",
+        "tools"
+      ],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "contract_version": { "const": "2026-12-21.v1" },
+        "pinned_drts_sha": { "const": "5dc60feff7d3b0c087433b3a985906cf35c091de" },
+        "catalog_id": { "$ref": "#/$defs/NonEmptyString" },
+        "domain_namespace": { "$ref": "#/$defs/NonEmptyString" },
+        "allowed_tenant_ids": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TenantId" },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "callback_endpoint_ref": { "$ref": "#/$defs/NonEmptyString" },
+        "recording_policy_namespace": { "$ref": "#/$defs/NonEmptyString" },
+        "transfer_queue_namespace": { "$ref": "#/$defs/NonEmptyString" },
+        "tools": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ToolDefinition" },
+          "minItems": 1
+        }
+      }
+    },
+    "SessionAdmission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "catalog_id",
+        "voice_session_id",
+        "conversation_thread_id",
+        "case_id",
+        "transport",
+        "admission_epoch",
+        "owner_epoch",
+        "control_owner",
+        "verification_tier",
+        "grant_expires_at",
+        "production_enabled"
+      ],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "tenant_id": { "$ref": "#/$defs/TenantId" },
+        "catalog_id": { "$ref": "#/$defs/NonEmptyString" },
+        "voice_session_id": { "$ref": "#/$defs/NonEmptyString" },
+        "conversation_thread_id": { "$ref": "#/$defs/Id" },
+        "case_id": { "$ref": "#/$defs/Id" },
+        "transport": { "$ref": "#/$defs/TransportKind" },
+        "admission_epoch": { "type": "integer", "minimum": 1 },
+        "owner_epoch": { "$ref": "#/$defs/OwnerRevision" },
+        "control_owner": { "$ref": "#/$defs/ControlOwner" },
+        "verification_tier": { "$ref": "#/$defs/VerificationTier" },
+        "grant_expires_at": { "$ref": "#/$defs/Timestamp" },
+        "production_enabled": { "type": "boolean" }
+      }
+    },
+    "TrustedExecutionContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tenant_id",
+        "catalog_id",
+        "voice_session_id",
+        "conversation_thread_id",
+        "case_id",
+        "principal_grant_ref",
+        "control_owner",
+        "owner_epoch",
+        "session_version",
+        "connection_generation",
+        "provider_response_id",
+        "provider_call_id",
+        "execution_ref",
+        "business_operation_key",
+        "source_utterance_refs",
+        "input_epoch",
+        "last_processed_input_sequence",
+        "playback_generation",
+        "playback_sequence",
+        "confirmation_evidence_ref"
+      ],
+      "properties": {
+        "tenant_id": { "$ref": "#/$defs/TenantId" },
+        "catalog_id": { "$ref": "#/$defs/NonEmptyString" },
+        "voice_session_id": { "$ref": "#/$defs/NonEmptyString" },
+        "conversation_thread_id": { "$ref": "#/$defs/Id" },
+        "case_id": { "$ref": "#/$defs/Id" },
+        "principal_grant_ref": { "$ref": "#/$defs/NonEmptyString" },
+        "control_owner": { "$ref": "#/$defs/ControlOwner" },
+        "owner_epoch": { "$ref": "#/$defs/OwnerRevision" },
+        "session_version": { "type": "integer", "minimum": 1 },
+        "connection_generation": { "type": "integer", "minimum": 1 },
+        "provider_response_id": { "$ref": "#/$defs/NonEmptyString" },
+        "provider_call_id": { "$ref": "#/$defs/NonEmptyString" },
+        "execution_ref": { "$ref": "#/$defs/NonEmptyString" },
+        "business_operation_key": {
+          "oneOf": [
+            { "$ref": "#/$defs/BusinessOperationKey" },
+            { "type": "null" }
+          ]
+        },
+        "source_utterance_refs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/NonEmptyString" },
+          "maxItems": 64
+        },
+        "input_epoch": { "type": "integer", "minimum": 0 },
+        "last_processed_input_sequence": { "type": "integer", "minimum": 0 },
+        "playback_generation": { "type": "integer", "minimum": 1 },
+        "playback_sequence": { "type": "integer", "minimum": 0 },
+        "confirmation_evidence_ref": {
+          "oneOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "ToolExecutionRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tool_name",
+        "arguments",
+        "trusted_context",
+        "deadline_ms"
+      ],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "tool_name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_.-]{0,99}$"
+        },
+        "arguments": { "type": "object" },
+        "trusted_context": { "$ref": "#/$defs/TrustedExecutionContext" },
+        "deadline_ms": { "type": "integer", "minimum": 1, "maximum": 30000 }
+      }
+    },
+    "ToolExecutionResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "tool_name",
+        "outcome",
+        "correlation_ref",
+        "operation_ref",
+        "business_operation_key",
+        "reconciliation_token",
+        "data",
+        "error_code",
+        "error_message",
+        "retryable",
+        "evidence_refs",
+        "source_connection_generation"
+      ],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "tool_name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_.-]{0,99}$"
+        },
+        "outcome": { "$ref": "#/$defs/ToolOutcome" },
+        "correlation_ref": { "$ref": "#/$defs/NonEmptyString" },
+        "operation_ref": {
+          "oneOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        },
+        "business_operation_key": {
+          "oneOf": [
+            { "$ref": "#/$defs/BusinessOperationKey" },
+            { "type": "null" }
+          ]
+        },
+        "reconciliation_token": {
+          "oneOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        },
+        "data": { "type": "object" },
+        "error_code": {
+          "oneOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        },
+        "error_message": {
+          "oneOf": [
+            { "type": "string", "maxLength": 1000 },
+            { "type": "null" }
+          ]
+        },
+        "retryable": { "type": "boolean" },
+        "evidence_refs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/NonEmptyString" }
+        },
+        "source_connection_generation": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "RecordingConsentState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "consent_id",
+        "tenant_id",
+        "catalog_id",
+        "voice_session_id",
+        "notice_ref",
+        "notice_played_evidence_ref",
+        "decision",
+        "channel_proof",
+        "recording_active",
+        "live_voice_allowed",
+        "transcript_retention_allowed",
+        "manifest_ref"
+      ],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "consent_id": { "$ref": "#/$defs/NonEmptyString" },
+        "tenant_id": { "$ref": "#/$defs/TenantId" },
+        "catalog_id": { "$ref": "#/$defs/NonEmptyString" },
+        "voice_session_id": { "$ref": "#/$defs/NonEmptyString" },
+        "notice_ref": {
+          "oneOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        },
+        "notice_played_evidence_ref": {
+          "oneOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "NOT_REQUESTED",
+            "NOTICE_GIVEN",
+            "GRANTED",
+            "DECLINED",
+            "REVOKED"
+          ]
+        },
+        "channel_proof": {
+          "type": "string",
+          "enum": [
+            "DTMF",
+            "SPOKEN_ATTESTATION",
+            "POLICY_DISABLED",
+            "NONE"
+          ]
+        },
+        "recording_active": { "type": "boolean" },
+        "live_voice_allowed": { "type": "boolean" },
+        "transcript_retention_allowed": { "type": "boolean" },
+        "manifest_ref": {
+          "oneOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "TransferEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "transfer_id",
+        "tenant_id",
+        "catalog_id",
+        "voice_session_id",
+        "target_queue",
+        "state",
+        "owner_epoch_before",
+        "owner_epoch_after",
+        "connected_evidence_ref",
+        "followup_preserved",
+        "occurred_at"
+      ],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "transfer_id": { "$ref": "#/$defs/NonEmptyString" },
+        "tenant_id": { "$ref": "#/$defs/TenantId" },
+        "catalog_id": { "$ref": "#/$defs/NonEmptyString" },
+        "voice_session_id": { "$ref": "#/$defs/NonEmptyString" },
+        "target_queue": { "$ref": "#/$defs/NonEmptyString" },
+        "state": {
+          "type": "string",
+          "enum": [
+            "REQUESTED",
+            "RESERVED",
+            "RINGING",
+            "BRIDGED_CONNECTED",
+            "FAILED_NO_AGENT",
+            "CANCELLED"
+          ]
+        },
+        "owner_epoch_before": { "$ref": "#/$defs/OwnerRevision" },
+        "owner_epoch_after": { "$ref": "#/$defs/OwnerRevision" },
+        "connected_evidence_ref": {
+          "oneOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        },
+        "followup_preserved": { "type": "boolean" },
+        "occurred_at": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "CallbackEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "callback_id",
+        "tenant_id",
+        "catalog_id",
+        "voice_session_id",
+        "callback_endpoint_ref",
+        "event_type",
+        "correlation_ref",
+        "occurred_at",
+        "payload"
+      ],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "callback_id": { "$ref": "#/$defs/NonEmptyString" },
+        "tenant_id": { "$ref": "#/$defs/TenantId" },
+        "catalog_id": { "$ref": "#/$defs/NonEmptyString" },
+        "voice_session_id": { "$ref": "#/$defs/NonEmptyString" },
+        "callback_endpoint_ref": { "$ref": "#/$defs/NonEmptyString" },
+        "event_type": { "$ref": "#/$defs/NonEmptyString" },
+        "correlation_ref": { "$ref": "#/$defs/NonEmptyString" },
+        "occurred_at": { "$ref": "#/$defs/Timestamp" },
+        "payload": { "type": "object" }
+      }
+    }
+  }
+}

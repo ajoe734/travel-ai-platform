@@ -1,0 +1,1298 @@
+"""Domain-neutral Voice Gateway boundary reusing Travel's Connector SDK.
+
+This boundary enforces:
+- 4-dimension CapabilityDescriptor gating (support/auth/consent/availability)
+- Disjoint dual-catalog registration and tenant/catalog/tool/operation/callback/
+  recording-consent/transfer isolation
+- Single-use expiring AdmissionGrant with epoch superseding
+- Server-owned TrustedExecutionContext (rejects forbidden privilege keys in model args)
+- Native duplex media event version pinning, replay/tamper guard, barge-in output
+  fence, reconnect generation fencing, and timeout -> UNKNOWN reconciliation
+- Explicit separation of CONTRACT_UNIT, LOOPBACK_SIMULATION, and REAL_MEDIA_CARRIER
+
+Pinned read-only DRTS reference: 5dc60feff7d3b0c087433b3a985906cf35c091de.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+import hmac
+import secrets
+from typing import Any, Callable, Mapping
+from uuid import uuid4
+
+from connectors.base import Connector
+from connectors.errors import BusinessKeyConflictError
+from connectors.idempotency import IdempotencyStore, request_hash
+from connectors.types import (
+    AuthorizationState,
+    CapabilityDescriptor,
+    CapabilityVerification,
+    ConnectorMode,
+    Failed,
+    MerchantConsentState,
+    OperationalAvailability,
+    Pending,
+    SideEffect,
+    SideEffectDisposition,
+    Succeeded,
+    SupportLevel,
+    Unknown,
+)
+
+from .errors import (
+    CallbackIsolationError,
+    CatalogIsolationError,
+    HandoffIsolationError,
+    MediaContractError,
+    OperationConflictError,
+    RecordingConsentError,
+    SessionAuthorityError,
+    TenantIsolationError,
+)
+from .media import PlaybackOutputFence, ReplayGuard, validate_transport_start
+from .types import (
+    MEDIA_EVENT_VERSION,
+    PINNED_DRTS_SHA,
+    AdmissionGrant,
+    CallbackRecord,
+    CatalogRegistration,
+    ControlOwner,
+    MediaEventEnvelope,
+    RecordingConsentRecord,
+    RecordingDecision,
+    RecordingProofKind,
+    SessionState,
+    ToolDefinition,
+    ToolExecutionRequest,
+    ToolExecutionResult,
+    ToolOutcome,
+    ToolSideEffect,
+    TransferRecord,
+    TransferState,
+    TransportKind,
+    TrustedExecutionContext,
+    VerificationTier,
+    VoiceSessionRecord,
+)
+
+CAP_SESSION_CONTROL = "voice.gateway.session_control"
+CAP_TRANSPORT_MAP: dict[TransportKind, str] = {
+    TransportKind.PBX_ARI_EXTERNAL_MEDIA: "voice.gateway.transport.pbx_ari_external_media",
+    TransportKind.SIP_TRUNK: "voice.gateway.transport.sip_trunk",
+    TransportKind.WEBRTC: "voice.gateway.transport.webrtc",
+}
+
+FORBIDDEN_MODEL_ARG_KEYS: frozenset[str] = frozenset(
+    {
+        "tenant_id",
+        "catalog_id",
+        "owner_epoch",
+        "control_owner",
+        "confirmed",
+        "principal_grant_ref",
+        "admission_epoch",
+        "case_id",
+        "conversation_thread_id",
+        "voice_session_id",
+    }
+)
+
+
+def default_development_capabilities(
+    *, account_id: str = "dev-voice-gateway-contract", checked_at: str = "2026-12-21T00:00:00Z"
+) -> dict[str, CapabilityDescriptor]:
+    """Development/contract-only capability map. Every production_enabled is False."""
+    return {
+        CAP_SESSION_CONTROL: CapabilityDescriptor(
+            capability_key=CAP_SESSION_CONTROL,
+            support=SupportLevel.SUPPORTED,
+            authorization_state=AuthorizationState.ACTIVE,
+            merchant_consent=MerchantConsentState.GRANTED,
+            operational_availability=OperationalAvailability.AVAILABLE,
+            mode=ConnectorMode.SYNC,
+            inventory_model="VOICE_SESSION",
+            side_effect=SideEffect.WRITE,
+            verification=CapabilityVerification(
+                account_id=account_id,
+                environment="MOCK",
+                api_product_version=f"drts-{PINNED_DRTS_SHA[:8]}-contract",
+                checked_at=checked_at,
+                sandbox_evidence="contract-only-no-live-media",
+                production_enabled=False,
+            ),
+        ),
+        CAP_TRANSPORT_MAP[TransportKind.PBX_ARI_EXTERNAL_MEDIA]: CapabilityDescriptor(
+            capability_key=CAP_TRANSPORT_MAP[TransportKind.PBX_ARI_EXTERNAL_MEDIA],
+            support=SupportLevel.SUPPORTED,
+            authorization_state=AuthorizationState.ACTIVE,
+            merchant_consent=MerchantConsentState.GRANTED,
+            operational_availability=OperationalAvailability.AVAILABLE,
+            mode=ConnectorMode.SYNC,
+            inventory_model="PBX_MEDIA_LEG",
+            side_effect=SideEffect.WRITE,
+            restrictions=("loopback_only_not_real_carrier",),
+            verification=CapabilityVerification(
+                account_id=account_id,
+                environment="MOCK",
+                api_product_version="asterisk-22.6.0-chan_websocket",
+                checked_at=checked_at,
+                sandbox_evidence="drts-5dc60fef-contract-and-loopback-only",
+                production_enabled=False,
+            ),
+        ),
+        CAP_TRANSPORT_MAP[TransportKind.SIP_TRUNK]: CapabilityDescriptor(
+            capability_key=CAP_TRANSPORT_MAP[TransportKind.SIP_TRUNK],
+            support=SupportLevel.UNVERIFIED,
+            authorization_state=AuthorizationState.MISSING,
+            merchant_consent=MerchantConsentState.MISSING,
+            operational_availability=OperationalAvailability.UNAVAILABLE,
+            mode=ConnectorMode.SYNC,
+            inventory_model="SIP_CALL_LEG",
+            side_effect=SideEffect.WRITE,
+            restrictions=("requires_external_sip_carrier_and_pjsip_trunk",),
+            verification=CapabilityVerification(
+                account_id=account_id,
+                environment="MOCK",
+                api_product_version="unverified",
+                checked_at=checked_at,
+                sandbox_evidence=None,
+                production_enabled=False,
+            ),
+        ),
+        CAP_TRANSPORT_MAP[TransportKind.WEBRTC]: CapabilityDescriptor(
+            capability_key=CAP_TRANSPORT_MAP[TransportKind.WEBRTC],
+            support=SupportLevel.UNSUPPORTED,
+            authorization_state=AuthorizationState.MISSING,
+            merchant_consent=MerchantConsentState.MISSING,
+            operational_availability=OperationalAvailability.UNAVAILABLE,
+            mode=ConnectorMode.SYNC,
+            inventory_model="WEBRTC_PEER",
+            side_effect=SideEffect.WRITE,
+            restrictions=("UPSTREAM-GAP-05: no WebRTC implementation in DRTS 5dc60fef",),
+            verification=CapabilityVerification(
+                account_id=account_id,
+                environment="MOCK",
+                api_product_version="missing",
+                checked_at=checked_at,
+                sandbox_evidence=None,
+                production_enabled=False,
+            ),
+        ),
+    }
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso(value: str) -> datetime:
+    return datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
+
+
+def _to_operation_result(result: ToolExecutionResult, observed_at: str):
+    if result.outcome is ToolOutcome.PENDING:
+        return Pending(
+            external_reference=result.operation_ref or result.correlation_ref,
+            reconciliation_token=result.reconciliation_token or f"rec:{result.correlation_ref}",
+            pending_reason=result.error_message or "pending_external_operation",
+            evidence_refs=result.evidence_refs,
+            observed_at=observed_at,
+        )
+    if result.outcome is ToolOutcome.UNKNOWN:
+        return Unknown(
+            reconciliation_token=result.reconciliation_token or f"rec:{result.correlation_ref}",
+            reason_code=result.error_code or "PROVIDER_TIMEOUT",
+            dispatch_evidence_ref=(
+                result.evidence_refs[0] if result.evidence_refs else f"ev:{result.correlation_ref}"
+            ),
+            observed_at=observed_at,
+            external_reference=result.operation_ref,
+        )
+    if result.outcome in (ToolOutcome.REJECTED, ToolOutcome.UNAVAILABLE):
+        return Failed(
+            code=result.error_code or result.outcome.value.upper(),
+            message=result.error_message or result.outcome.value,
+            retryable=result.retryable,
+            side_effect_disposition=SideEffectDisposition.NOT_APPLIED,
+            evidence_refs=result.evidence_refs,
+            observed_at=observed_at,
+        )
+    return Succeeded(
+        external_reference=result.operation_ref or result.correlation_ref,
+        data=result.data,
+        evidence_refs=result.evidence_refs or (f"ev:{result.correlation_ref}",),
+        observed_at=observed_at,
+    )
+
+
+@dataclass
+class _RegisteredCatalog:
+    registration: CatalogRegistration
+    tools_by_name: dict[str, ToolDefinition]
+    callback_sink: Callable[[CallbackRecord], None] | None
+
+
+@dataclass
+class _PendingGrant:
+    grant: AdmissionGrant
+    expires_at: datetime
+    consumed: bool = False
+    superseded: bool = False
+
+
+@dataclass
+class _SessionSlot:
+    record: VoiceSessionRecord
+    fence: PlaybackOutputFence
+    replay_guard: ReplayGuard
+    consent: RecordingConsentRecord
+    transfers: dict[str, TransferRecord]
+    active_transfer_id: str | None = None
+    last_input_sequence: int = 0
+    input_epoch: int = 0
+    seen_utterance_refs: list[str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.seen_utterance_refs is None:
+            self.seen_utterance_refs = []
+
+
+class VoiceGatewayBoundary(Connector):
+    """Domain-neutral, dual-catalog-isolated Voice Gateway boundary."""
+
+    def __init__(
+        self,
+        capabilities: Mapping[str, CapabilityDescriptor] | None = None,
+        *,
+        environment: str = "MOCK",
+        allow_real_media: bool = False,
+        grant_ttl_seconds: int = 30,
+    ) -> None:
+        super().__init__(capabilities if capabilities is not None else default_development_capabilities())
+        self._environment = environment
+        self._allow_real_media = allow_real_media
+        self._grant_ttl_seconds = grant_ttl_seconds
+        self._catalogs: dict[str, _RegisteredCatalog] = {}
+        self._tenant_to_catalog: dict[str, str] = {}
+        self._callback_endpoints: set[str] = set()
+        self._recording_namespaces: set[str] = set()
+        self._transfer_namespaces: set[str] = set()
+        self._pending_grants: dict[str, _PendingGrant] = {}
+        self._sessions: dict[str, _SessionSlot] = {}
+        self._idempotency = IdempotencyStore()
+        self._operations: dict[str, tuple[str, str, ToolExecutionResult]] = {}
+        self._callbacks: list[CallbackRecord] = []
+
+    # ------------------------------------------------------------------
+    # Catalog registration
+    # ------------------------------------------------------------------
+
+    def register_catalog(
+        self,
+        catalog: CatalogRegistration,
+        *,
+        callback_sink: Callable[[CallbackRecord], None] | None = None,
+    ) -> None:
+        if catalog.catalog_id in self._catalogs:
+            raise CatalogIsolationError("DUPLICATE_CATALOG", f"catalog {catalog.catalog_id} already registered")
+        if catalog.callback_endpoint_ref in self._callback_endpoints:
+            raise CallbackIsolationError(
+                "DUPLICATE_CALLBACK_ENDPOINT",
+                f"callback endpoint {catalog.callback_endpoint_ref} already bound",
+            )
+        if catalog.recording_policy_namespace in self._recording_namespaces:
+            raise RecordingConsentError(
+                "DUPLICATE_RECORDING_NAMESPACE",
+                f"recording namespace {catalog.recording_policy_namespace} already bound",
+            )
+        if catalog.transfer_queue_namespace in self._transfer_namespaces:
+            raise HandoffIsolationError(
+                "DUPLICATE_TRANSFER_NAMESPACE",
+                f"transfer namespace {catalog.transfer_queue_namespace} already bound",
+            )
+        for tid in catalog.allowed_tenant_ids:
+            if tid in self._tenant_to_catalog:
+                raise TenantIsolationError(
+                    "TENANT_ALREADY_BOUND",
+                    f"tenant {tid} is already bound to catalog {self._tenant_to_catalog[tid]}",
+                )
+
+        self._catalogs[catalog.catalog_id] = _RegisteredCatalog(
+            registration=catalog,
+            tools_by_name={tool.name: tool for tool in catalog.tools},
+            callback_sink=callback_sink,
+        )
+        for tid in catalog.allowed_tenant_ids:
+            self._tenant_to_catalog[tid] = catalog.catalog_id
+        self._callback_endpoints.add(catalog.callback_endpoint_ref)
+        self._recording_namespaces.add(catalog.recording_policy_namespace)
+        self._transfer_namespaces.add(catalog.transfer_queue_namespace)
+
+    def _require_catalog_for_tenant(self, tenant_id: str, catalog_id: str) -> _RegisteredCatalog:
+        entry = self._catalogs.get(catalog_id)
+        if entry is None:
+            raise CatalogIsolationError("UNKNOWN_CATALOG", f"catalog {catalog_id} is not registered")
+        bound_catalog = self._tenant_to_catalog.get(tenant_id)
+        if bound_catalog != catalog_id:
+            raise TenantIsolationError(
+                "TENANT_CATALOG_MISMATCH",
+                f"tenant {tenant_id} is not authorized for catalog {catalog_id}",
+            )
+        return entry
+
+    def _require_session(self, tenant_id: str, catalog_id: str, voice_session_id: str) -> _SessionSlot:
+        self._require_catalog_for_tenant(tenant_id, catalog_id)
+        slot = self._sessions.get(voice_session_id)
+        if slot is None:
+            raise SessionAuthorityError("SESSION_NOT_FOUND", f"session {voice_session_id} not admitted")
+        if slot.record.tenant_id != tenant_id:
+            raise TenantIsolationError(
+                "CROSS_TENANT_SESSION_ACCESS",
+                f"tenant {tenant_id} cannot access session {voice_session_id}",
+            )
+        if slot.record.catalog_id != catalog_id:
+            raise CatalogIsolationError(
+                "CROSS_CATALOG_SESSION_ACCESS",
+                f"catalog {catalog_id} cannot access session {voice_session_id}",
+            )
+        return slot
+
+    def _emit_callback(
+        self,
+        *,
+        slot: _SessionSlot,
+        event_type: str,
+        correlation_ref: str,
+        payload: dict[str, Any],
+        now: datetime,
+    ) -> CallbackRecord:
+        catalog = self._catalogs[slot.record.catalog_id]
+        cb = CallbackRecord(
+            callback_id=f"cb_{uuid4().hex}",
+            tenant_id=slot.record.tenant_id,
+            catalog_id=slot.record.catalog_id,
+            voice_session_id=slot.record.voice_session_id,
+            callback_endpoint_ref=catalog.registration.callback_endpoint_ref,
+            event_type=event_type,
+            correlation_ref=correlation_ref,
+            occurred_at=_iso(now),
+            payload=dict(payload),
+        )
+        self._callbacks.append(cb)
+        if catalog.callback_sink is not None:
+            catalog.callback_sink(cb)
+        return cb
+
+    # ------------------------------------------------------------------
+    # Session admission, connect, reconnect, disconnect
+    # ------------------------------------------------------------------
+
+    def admit_session(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str,
+        conversation_thread_id: str,
+        case_id: str,
+        transport: TransportKind,
+        admission_epoch: int,
+        owner_epoch: int = 0,
+        control_owner: ControlOwner = ControlOwner.AI,
+        verification_tier: VerificationTier = VerificationTier.CONTRACT_UNIT,
+        now: datetime | None = None,
+    ) -> AdmissionGrant:
+        self.ensure_capability(CAP_SESSION_CONTROL, SideEffect.WRITE)
+        self.ensure_capability(CAP_TRANSPORT_MAP[transport], SideEffect.WRITE)
+        if verification_tier is VerificationTier.REAL_MEDIA_CARRIER and not self._allow_real_media:
+            raise MediaContractError(
+                "REAL_MEDIA_NOT_ENABLED",
+                "REAL_MEDIA_CARRIER cannot be claimed in development/mock gateway mode",
+            )
+        self._require_catalog_for_tenant(tenant_id, catalog_id)
+        if type(admission_epoch) is not int or admission_epoch < 1:
+            raise SessionAuthorityError("INVALID_ADMISSION_EPOCH", "admission_epoch must be >= 1")
+
+        # Reject regression against existing grant or active session for the same id.
+        existing_slot = self._sessions.get(voice_session_id)
+        if existing_slot is not None and admission_epoch <= existing_slot.record.admission_epoch:
+            raise SessionAuthorityError(
+                "STALE_ADMISSION_EPOCH",
+                f"admission_epoch {admission_epoch} must exceed {existing_slot.record.admission_epoch}",
+            )
+        for pending in self._pending_grants.values():
+            if pending.grant.voice_session_id == voice_session_id and not pending.consumed:
+                if admission_epoch <= pending.grant.admission_epoch:
+                    raise SessionAuthorityError(
+                        "STALE_ADMISSION_EPOCH",
+                        f"admission_epoch {admission_epoch} must exceed {pending.grant.admission_epoch}",
+                    )
+                pending.superseded = True
+
+        current = now or _utc_now()
+        expires_at = current + timedelta(seconds=self._grant_ttl_seconds)
+        token = f"grant_{secrets.token_urlsafe(24)}"
+        grant = AdmissionGrant(
+            grant_token=token,
+            admission_epoch=admission_epoch,
+            tenant_id=tenant_id,
+            catalog_id=catalog_id,
+            voice_session_id=voice_session_id,
+            conversation_thread_id=conversation_thread_id,
+            case_id=case_id,
+            transport=transport,
+            owner_epoch=owner_epoch,
+            control_owner=control_owner,
+            verification_tier=verification_tier,
+            grant_expires_at=_iso(expires_at),
+            production_enabled=False,
+        )
+        self._pending_grants[voice_session_id] = _PendingGrant(grant=grant, expires_at=expires_at)
+        return grant
+
+    def connect_media(
+        self,
+        *,
+        grant_token: str,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str,
+        media_start_payload: Mapping[str, Any],
+        now: datetime | None = None,
+    ) -> VoiceSessionRecord:
+        self._require_catalog_for_tenant(tenant_id, catalog_id)
+        pending = self._pending_grants.get(voice_session_id)
+        if pending is None:
+            raise SessionAuthorityError("GRANT_NOT_FOUND", f"no admission grant for session {voice_session_id}")
+        if not hmac.compare_digest(pending.grant.grant_token, grant_token):
+            raise SessionAuthorityError("GRANT_TOKEN_INVALID", "admission grant token mismatch")
+        if pending.superseded:
+            raise SessionAuthorityError("GRANT_SUPERSEDED", "admission grant was superseded by newer epoch")
+        if pending.consumed:
+            raise SessionAuthorityError("GRANT_ALREADY_CONSUMED", "admission grant is single-use")
+        current = now or _utc_now()
+        if current >= pending.expires_at:
+            raise SessionAuthorityError("GRANT_EXPIRED", "admission grant has expired")
+        if pending.grant.tenant_id != tenant_id:
+            raise TenantIsolationError("CROSS_TENANT_GRANT", "grant tenant mismatch")
+        if pending.grant.catalog_id != catalog_id:
+            raise CatalogIsolationError("CROSS_CATALOG_GRANT", "grant catalog mismatch")
+
+        validate_transport_start(pending.grant.transport, media_start_payload)
+        pending.consumed = True
+
+        g = pending.grant
+        record = VoiceSessionRecord(
+            tenant_id=g.tenant_id,
+            catalog_id=g.catalog_id,
+            voice_session_id=g.voice_session_id,
+            conversation_thread_id=g.conversation_thread_id,
+            case_id=g.case_id,
+            transport=g.transport,
+            state=SessionState.ACTIVE,
+            admission_epoch=g.admission_epoch,
+            owner_epoch=g.owner_epoch,
+            control_owner=g.control_owner,
+            session_version=1,
+            connection_generation=1,
+            verification_tier=g.verification_tier,
+            principal_grant_ref=f"pgrant:{g.voice_session_id}:e{g.admission_epoch}",
+        )
+        consent = RecordingConsentRecord(
+            consent_id=f"rc_{uuid4().hex}",
+            tenant_id=g.tenant_id,
+            catalog_id=g.catalog_id,
+            voice_session_id=g.voice_session_id,
+            notice_ref=None,
+            notice_played_evidence_ref=None,
+            decision=RecordingDecision.NOT_REQUESTED,
+            channel_proof=RecordingProofKind.NONE,
+            recording_active=False,
+            live_voice_allowed=True,
+            transcript_retention_allowed=False,
+            manifest_ref=None,
+        )
+        slot = _SessionSlot(
+            record=record,
+            fence=PlaybackOutputFence(initial_owner=g.control_owner, initial_epoch=g.owner_epoch),
+            replay_guard=ReplayGuard(),
+            consent=consent,
+            transfers={},
+        )
+        self._sessions[voice_session_id] = slot
+        self._emit_callback(
+            slot=slot,
+            event_type="session_ready",
+            correlation_ref=f"session:{voice_session_id}:gen:1",
+            payload={
+                "transport": g.transport.value,
+                "connection_generation": 1,
+                "owner_epoch": g.owner_epoch,
+                "verification_tier": g.verification_tier.value,
+            },
+            now=current,
+        )
+        return record
+
+    def reconnect_session(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str,
+        now: datetime | None = None,
+    ) -> VoiceSessionRecord:
+        slot = self._require_session(tenant_id, catalog_id, voice_session_id)
+        if slot.record.state is SessionState.CLOSED:
+            raise SessionAuthorityError("SESSION_CLOSED", "cannot reconnect a closed session")
+        slot.fence.flush_for_barge_in("reconnect")
+        next_gen = slot.record.connection_generation + 1
+        next_state = (
+            SessionState.HUMAN_CONTROLLED
+            if slot.record.control_owner is ControlOwner.HUMAN
+            else SessionState.ACTIVE
+        )
+        slot.record = replace(
+            slot.record,
+            connection_generation=next_gen,
+            session_version=slot.record.session_version + 1,
+            state=next_state,
+        )
+        self._emit_callback(
+            slot=slot,
+            event_type="reconnected",
+            correlation_ref=f"session:{voice_session_id}:gen:{next_gen}",
+            payload={
+                "connection_generation": next_gen,
+                "owner_epoch": slot.record.owner_epoch,
+                "control_owner": slot.record.control_owner.value,
+            },
+            now=now or _utc_now(),
+        )
+        return slot.record
+
+    def disconnect_session(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str,
+        reason: str = "closed_by_caller",
+        now: datetime | None = None,
+    ) -> VoiceSessionRecord:
+        slot = self._require_session(tenant_id, catalog_id, voice_session_id)
+        flush = slot.fence.flush_for_barge_in(f"disconnect:{reason}")
+        # Preserves control_owner (especially HUMAN) and all pending/accepted operations.
+        slot.record = replace(
+            slot.record,
+            state=SessionState.DISCONNECTED,
+            session_version=slot.record.session_version + 1,
+        )
+        self._emit_callback(
+            slot=slot,
+            event_type="disconnected",
+            correlation_ref=f"session:{voice_session_id}:gen:{slot.record.connection_generation}",
+            payload={
+                "reason": reason,
+                "control_owner_preserved": slot.record.control_owner.value,
+                "owner_epoch": slot.record.owner_epoch,
+                "flushed_queued_audio_ms": flush["discarded_queued_audio_ms"],
+            },
+            now=now or _utc_now(),
+        )
+        return slot.record
+
+    def get_session(
+        self, *, tenant_id: str, catalog_id: str, voice_session_id: str
+    ) -> VoiceSessionRecord:
+        return self._require_session(tenant_id, catalog_id, voice_session_id).record
+
+    def get_playback_timing(
+        self, *, tenant_id: str, catalog_id: str, voice_session_id: str
+    ) -> dict[str, Any]:
+        return self._require_session(tenant_id, catalog_id, voice_session_id).fence.snapshot().to_dict()
+
+    # ------------------------------------------------------------------
+    # Media event ingestion & tool dispatch
+    # ------------------------------------------------------------------
+
+    def ingest_media_event(
+        self,
+        event: MediaEventEnvelope,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        if event.event_version != MEDIA_EVENT_VERSION:
+            raise MediaContractError(
+                "UNSUPPORTED_EVENT_VERSION",
+                f"expected event_version={MEDIA_EVENT_VERSION}, got {event.event_version!r}",
+            )
+        slot = self._require_session(event.tenant_id, event.catalog_id, event.voice_session_id)
+        if event.verification_tier is VerificationTier.REAL_MEDIA_CARRIER and not self._allow_real_media:
+            raise MediaContractError(
+                "REAL_MEDIA_NOT_ENABLED",
+                "REAL_MEDIA_CARRIER events are rejected in development/mock gateway mode",
+            )
+        current = now or _utc_now()
+
+        # 1. Replay / payload tamper check BEFORE any mutation or tool dispatch.
+        replay_status = slot.replay_guard.check_event(event)
+        if replay_status == "DUPLICATE":
+            return {
+                "status": "diagnostic",
+                "code": "duplicate_event_ignored",
+                "dispatched": False,
+                "event_id": event.event_id,
+            }
+
+        # 2. Abandoned connection generation fence.
+        if event.connection_generation < slot.record.connection_generation:
+            return {
+                "status": "diagnostic",
+                "code": "stale_generation_ignored",
+                "dispatched": False,
+                "current_generation": slot.record.connection_generation,
+            }
+
+        # 3. Owner epoch fence for AI output / tool proposal events (UCV-AT-005).
+        ai_fenced_kinds = {
+            "response_started",
+            "audio_output",
+            "audio_output_done",
+            "playback_confirmed",
+            "tool_proposal",
+        }
+        if event.kind in ai_fenced_kinds and event.owner_epoch < slot.record.owner_epoch:
+            return {
+                "status": "diagnostic",
+                "code": "stale_owner_epoch_fenced",
+                "dispatched": False,
+                "current_owner_epoch": slot.record.owner_epoch,
+            }
+
+        # 4. Event dispatch
+        if event.kind == "response_started":
+            started = slot.fence.start_response(event.response_id or event.event_id, event.owner_epoch)
+            return {
+                "status": "ok" if started else "diagnostic",
+                "code": None if started else "stale_owner_epoch_fenced",
+                "dispatched": False,
+                "playback": slot.fence.snapshot().to_dict(),
+            }
+
+        if event.kind == "audio_output":
+            duration_ms = event.payload.get("duration_ms", 0)
+            disposition = slot.fence.write_audio_chunk(
+                response_id=event.response_id or "",
+                duration_ms=duration_ms,
+                playback_generation=event.playback_generation,
+                owner_epoch=event.owner_epoch,
+            )
+            return {
+                "status": "diagnostic" if disposition == "fenced" else "ok",
+                "code": "stale_response_ignored" if disposition == "fenced" else None,
+                "disposition": disposition,
+                "dispatched": False,
+                "playback": slot.fence.snapshot().to_dict(),
+            }
+
+        if event.kind == "media_xoff":
+            slot.fence.apply_media_xoff()
+            return {"status": "ok", "dispatched": False, "playback": slot.fence.snapshot().to_dict()}
+
+        if event.kind == "media_xon":
+            flushed = slot.fence.apply_media_xon()
+            return {
+                "status": "ok",
+                "flushed_sent_ms": flushed,
+                "dispatched": False,
+                "playback": slot.fence.snapshot().to_dict(),
+            }
+
+        if event.kind == "playback_confirmed":
+            confirmed_ms = event.payload.get("confirmed_audio_ms")
+            ok = slot.fence.mark_playback_confirmed(
+                response_id=event.response_id or "",
+                confirmed_ms=confirmed_ms,
+                playback_generation=event.playback_generation,
+            )
+            return {
+                "status": "ok" if ok else "diagnostic",
+                "code": None if ok else "stale_response_ignored",
+                "dispatched": False,
+                "playback": slot.fence.snapshot().to_dict(),
+            }
+
+        if event.kind in ("barge_in_truncated", "playback_flushed", "response_cancelled"):
+            flush_info = slot.fence.flush_for_barge_in(event.kind)
+            slot.input_epoch += 1
+            self._emit_callback(
+                slot=slot,
+                event_type=event.kind,
+                correlation_ref=event.response_id or event.event_id,
+                payload=flush_info,
+                now=current,
+            )
+            return {
+                "status": "ok",
+                "dispatched": False,
+                "flush": flush_info,
+                "playback": slot.fence.snapshot().to_dict(),
+            }
+
+        if event.kind in ("input_speech_started", "input_speech_stopped", "input_transcript"):
+            slot.last_input_sequence += 1
+            if event.item_id:
+                slot.seen_utterance_refs.append(event.item_id)
+                if len(slot.seen_utterance_refs) > 64:
+                    slot.seen_utterance_refs = slot.seen_utterance_refs[-64:]
+            return {"status": "ok", "dispatched": False, "input_sequence": slot.last_input_sequence}
+
+        if event.kind == "tool_proposal":
+            return self._handle_tool_proposal(slot, event, current)
+
+        if event.kind == "error":
+            self._emit_callback(
+                slot=slot,
+                event_type="media_error",
+                correlation_ref=event.call_id or event.response_id or event.event_id,
+                payload=dict(event.payload),
+                now=current,
+            )
+            return {"status": "error_recorded", "dispatched": False}
+
+        return {"status": "ok", "dispatched": False, "kind": event.kind}
+
+    def _handle_tool_proposal(
+        self,
+        slot: _SessionSlot,
+        event: MediaEventEnvelope,
+        now: datetime,
+    ) -> dict[str, Any]:
+        catalog = self._catalogs[slot.record.catalog_id]
+        tool_name = event.payload.get("tool_name")
+        arguments = event.payload.get("arguments")
+        business_operation_key = event.payload.get("business_operation_key")
+        deadline_ms = event.payload.get("deadline_ms", 5000)
+
+        if not isinstance(tool_name, str) or not isinstance(arguments, dict):
+            raise CatalogIsolationError("TOOL_SCHEMA_VIOLATION", "tool_proposal requires tool_name and dict arguments")
+
+        # Model arguments must never smuggle server-owned tenant/authority fields.
+        forbidden = sorted(FORBIDDEN_MODEL_ARG_KEYS & set(arguments.keys()))
+        if forbidden:
+            raise TenantIsolationError(
+                "FORBIDDEN_PRIVILEGE_ARGUMENT",
+                f"model tool arguments cannot supply server-owned fields: {forbidden}",
+            )
+
+        tool_def = catalog.tools_by_name.get(tool_name)
+        if tool_def is None:
+            raise CatalogIsolationError(
+                "UNKNOWN_TOOL",
+                f"tool {tool_name!r} is not declared in catalog {slot.record.catalog_id}",
+            )
+
+        # Validate required and allowed parameters strictly.
+        missing = [p for p in tool_def.required_params if p not in arguments]
+        allowed = set(tool_def.required_params) | set(tool_def.optional_params)
+        extra = sorted(set(arguments.keys()) - allowed)
+        if missing or extra:
+            raise CatalogIsolationError(
+                "TOOL_SCHEMA_VIOLATION",
+                f"tool {tool_name} param mismatch: missing={missing}, extra={extra}",
+            )
+
+        # Handoff wait & human control gating for mutating/prepare tools.
+        if tool_def.side_effect in (ToolSideEffect.PREPARE, ToolSideEffect.MUTATE):
+            if slot.record.state is SessionState.TRANSFERRING:
+                rejected = ToolExecutionResult(
+                    tool_name=tool_name,
+                    outcome=ToolOutcome.REJECTED,
+                    correlation_ref=event.call_id or event.event_id,
+                    operation_ref=None,
+                    business_operation_key=business_operation_key,
+                    reconciliation_token=None,
+                    data={},
+                    error_code="HANDOFF_WAIT_ACTIVE",
+                    error_message="mutating tool blocked while human handoff is waiting",
+                    retryable=False,
+                    evidence_refs=(),
+                    source_connection_generation=slot.record.connection_generation,
+                )
+                return {"status": "rejected", "dispatched": False, "result": rejected.to_dict()}
+            if slot.record.control_owner is ControlOwner.HUMAN:
+                rejected = ToolExecutionResult(
+                    tool_name=tool_name,
+                    outcome=ToolOutcome.REJECTED,
+                    correlation_ref=event.call_id or event.event_id,
+                    operation_ref=None,
+                    business_operation_key=business_operation_key,
+                    reconciliation_token=None,
+                    data={},
+                    error_code="OWNER_CHANGED",
+                    error_message="mutating tool blocked while human owns session",
+                    retryable=False,
+                    evidence_refs=(),
+                    source_connection_generation=slot.record.connection_generation,
+                )
+                return {"status": "rejected", "dispatched": False, "result": rejected.to_dict()}
+            if not business_operation_key:
+                raise OperationConflictError(
+                    "BUSINESS_KEY_REQUIRED",
+                    f"tool {tool_name} with side_effect={tool_def.side_effect.value} requires business_operation_key",
+                )
+
+        # Idempotency lookup scoped strictly to (tenant_id, catalog_id, env, tool_name, business_operation_key).
+        req_hash = request_hash({"tool_name": tool_name, "arguments": arguments})
+        if business_operation_key:
+            existing = self._idempotency.get(
+                slot.record.tenant_id,
+                slot.record.catalog_id,
+                self._environment,
+                tool_name,
+                business_operation_key,
+            )
+            if existing is not None:
+                try:
+                    self._idempotency.reuse(
+                        slot.record.tenant_id,
+                        slot.record.catalog_id,
+                        self._environment,
+                        tool_name,
+                        business_operation_key,
+                        req_hash,
+                    )
+                except BusinessKeyConflictError as exc:
+                    raise OperationConflictError(
+                        "BUSINESS_KEY_CONFLICT",
+                        f"business_operation_key {business_operation_key} reused with different payload",
+                    ) from exc
+                cached = self._operations.get(existing.external_reference)
+                if cached is None:
+                    raise OperationConflictError("RECEIPT_MISSING", "cached receipt missing for reused operation")
+                return {
+                    "status": "reused",
+                    "dispatched": False,
+                    "result": cached[2].to_dict(),
+                }
+
+        # Build server-owned TrustedExecutionContext.
+        call_id = event.call_id or event.event_id
+        if not slot.replay_guard.submit_tool_result_once(
+            slot.record.tenant_id,
+            slot.record.voice_session_id,
+            slot.record.connection_generation,
+            call_id,
+        ):
+            return {
+                "status": "diagnostic",
+                "code": "duplicate_tool_result_ignored",
+                "dispatched": False,
+            }
+
+        snap = slot.fence.snapshot()
+        ctx = TrustedExecutionContext(
+            tenant_id=slot.record.tenant_id,
+            catalog_id=slot.record.catalog_id,
+            voice_session_id=slot.record.voice_session_id,
+            conversation_thread_id=slot.record.conversation_thread_id,
+            case_id=slot.record.case_id,
+            principal_grant_ref=slot.record.principal_grant_ref,
+            control_owner=slot.record.control_owner,
+            owner_epoch=slot.record.owner_epoch,
+            session_version=slot.record.session_version,
+            connection_generation=slot.record.connection_generation,
+            provider_response_id=event.response_id or event.event_id,
+            provider_call_id=call_id,
+            execution_ref=f"exec_{uuid4().hex}",
+            business_operation_key=business_operation_key,
+            source_utterance_refs=tuple(slot.seen_utterance_refs[-8:]),
+            input_epoch=slot.input_epoch,
+            last_processed_input_sequence=slot.last_input_sequence,
+            playback_generation=snap.playback_generation,
+            playback_sequence=snap.playback_sequence,
+            confirmation_evidence_ref=event.payload.get("confirmation_evidence_ref"),
+        )
+        req = ToolExecutionRequest(
+            tool_name=tool_name,
+            arguments=dict(arguments),
+            trusted_context=ctx,
+            deadline_ms=deadline_ms,
+        )
+
+        # Invoke isolated catalog executor. Timeouts become UNKNOWN (never auto-retried).
+        try:
+            result = catalog.registration.executor(req)
+        except TimeoutError as exc:
+            op_ref = f"op_unknown_{uuid4().hex[:16]}"
+            rec_token = f"rec_{uuid4().hex[:16]}"
+            result = ToolExecutionResult(
+                tool_name=tool_name,
+                outcome=ToolOutcome.UNKNOWN,
+                correlation_ref=call_id,
+                operation_ref=op_ref,
+                business_operation_key=business_operation_key,
+                reconciliation_token=rec_token,
+                data={},
+                error_code="PROVIDER_TIMEOUT",
+                error_message=str(exc) or "executor timed out; reconcile before retrying",
+                retryable=False,
+                evidence_refs=(f"dispatch:{ctx.execution_ref}",),
+                source_connection_generation=slot.record.connection_generation,
+            )
+            self._emit_callback(
+                slot=slot,
+                event_type="tool_timeout_unknown",
+                correlation_ref=call_id,
+                payload={
+                    "operation_ref": op_ref,
+                    "reconciliation_token": rec_token,
+                    "business_operation_key": business_operation_key,
+                    "error_code": "PROVIDER_TIMEOUT",
+                },
+                now=now,
+            )
+
+        op_ref = result.operation_ref or result.correlation_ref
+        self._operations[op_ref] = (slot.record.tenant_id, slot.record.catalog_id, result)
+        if business_operation_key:
+            self._idempotency.record_dispatch(
+                slot.record.tenant_id,
+                slot.record.catalog_id,
+                self._environment,
+                tool_name,
+                business_operation_key,
+                req_hash,
+                op_ref,
+                _to_operation_result(result, _iso(now)),
+            )
+
+        self._emit_callback(
+            slot=slot,
+            event_type="tool_result_submitted",
+            correlation_ref=call_id,
+            payload={
+                "tool_name": tool_name,
+                "outcome": result.outcome.value,
+                "operation_ref": result.operation_ref,
+                "business_operation_key": business_operation_key,
+                "playback_generation": snap.playback_generation,
+                "playback_sequence": snap.playback_sequence,
+            },
+            now=now,
+        )
+        return {"status": "ok", "dispatched": True, "result": result.to_dict()}
+
+    def get_operation_receipt(
+        self, *, tenant_id: str, catalog_id: str, operation_ref: str
+    ) -> ToolExecutionResult:
+        self._require_catalog_for_tenant(tenant_id, catalog_id)
+        entry = self._operations.get(operation_ref)
+        if entry is None:
+            raise OperationConflictError("OPERATION_NOT_FOUND", f"operation {operation_ref} not found")
+        owner_tenant, owner_catalog, result = entry
+        if owner_tenant != tenant_id:
+            raise TenantIsolationError("CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant")
+        if owner_catalog != catalog_id:
+            raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
+        return result
+
+    # ------------------------------------------------------------------
+    # Recording consent (isolated per tenant/catalog/session)
+    # ------------------------------------------------------------------
+
+    def record_recording_notice(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str,
+        notice_ref: str,
+        notice_played_evidence_ref: str,
+    ) -> RecordingConsentRecord:
+        slot = self._require_session(tenant_id, catalog_id, voice_session_id)
+        catalog = self._catalogs[catalog_id]
+        expected_prefix = f"{catalog.registration.recording_policy_namespace}:"
+        if not notice_ref.startswith(expected_prefix):
+            raise RecordingConsentError(
+                "RECORDING_NAMESPACE_MISMATCH",
+                f"notice_ref must start with {expected_prefix!r}",
+            )
+        if not notice_played_evidence_ref.strip():
+            raise RecordingConsentError("NOTICE_EVIDENCE_REQUIRED", "notice_played_evidence_ref is required")
+        slot.consent = replace(
+            slot.consent,
+            notice_ref=notice_ref,
+            notice_played_evidence_ref=notice_played_evidence_ref,
+            decision=RecordingDecision.NOTICE_GIVEN,
+        )
+        return slot.consent
+
+    def apply_recording_consent(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str,
+        decision: RecordingDecision,
+        channel_proof: RecordingProofKind,
+        transcript_retention_allowed: bool = False,
+        manifest_ref: str | None = None,
+    ) -> RecordingConsentRecord:
+        slot = self._require_session(tenant_id, catalog_id, voice_session_id)
+        if decision is RecordingDecision.GRANTED:
+            if not slot.consent.notice_played_evidence_ref:
+                raise RecordingConsentError(
+                    "NOTICE_NOT_PLAYED",
+                    "recording consent cannot be GRANTED before notice playback evidence exists",
+                )
+            if channel_proof not in (RecordingProofKind.DTMF, RecordingProofKind.SPOKEN_ATTESTATION):
+                raise RecordingConsentError(
+                    "INVALID_CONSENT_PROOF",
+                    f"GRANTED requires DTMF or SPOKEN_ATTESTATION, got {channel_proof.value}",
+                )
+            slot.consent = replace(
+                slot.consent,
+                decision=RecordingDecision.GRANTED,
+                channel_proof=channel_proof,
+                recording_active=True,
+                live_voice_allowed=True,
+                transcript_retention_allowed=transcript_retention_allowed,
+                manifest_ref=manifest_ref or f"manifest:{catalog_id}:{voice_session_id}",
+            )
+        elif decision in (RecordingDecision.DECLINED, RecordingDecision.REVOKED):
+            # V1-AT-019: recording off does not disable live voice; never claim non-existent manifest.
+            slot.consent = replace(
+                slot.consent,
+                decision=decision,
+                channel_proof=channel_proof,
+                recording_active=False,
+                live_voice_allowed=True,
+                transcript_retention_allowed=transcript_retention_allowed,
+                manifest_ref=None,
+            )
+        else:
+            raise RecordingConsentError("INVALID_DECISION", f"unsupported consent transition: {decision.value}")
+        return slot.consent
+
+    def get_recording_state(
+        self, *, tenant_id: str, catalog_id: str, voice_session_id: str
+    ) -> RecordingConsentRecord:
+        return self._require_session(tenant_id, catalog_id, voice_session_id).consent
+
+    # ------------------------------------------------------------------
+    # Transfer / human handoff (isolated per tenant/catalog/session)
+    # ------------------------------------------------------------------
+
+    def request_transfer(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str,
+        target_queue: str,
+        now: datetime | None = None,
+    ) -> TransferRecord:
+        slot = self._require_session(tenant_id, catalog_id, voice_session_id)
+        catalog = self._catalogs[catalog_id]
+        expected_prefix = f"{catalog.registration.transfer_queue_namespace}:"
+        if not target_queue.startswith(expected_prefix):
+            raise HandoffIsolationError(
+                "CROSS_CATALOG_TRANSFER_QUEUE",
+                f"target_queue must start with {expected_prefix!r}",
+            )
+        current = now or _utc_now()
+        transfer_id = f"tr_{uuid4().hex}"
+        record = TransferRecord(
+            transfer_id=transfer_id,
+            tenant_id=tenant_id,
+            catalog_id=catalog_id,
+            voice_session_id=voice_session_id,
+            target_queue=target_queue,
+            state=TransferState.REQUESTED,
+            owner_epoch_before=slot.record.owner_epoch,
+            owner_epoch_after=slot.record.owner_epoch,
+            connected_evidence_ref=None,
+            followup_preserved=False,
+            occurred_at=_iso(current),
+        )
+        slot.transfers[transfer_id] = record
+        slot.active_transfer_id = transfer_id
+        slot.record = replace(
+            slot.record,
+            state=SessionState.TRANSFERRING,
+            session_version=slot.record.session_version + 1,
+        )
+        self._emit_callback(
+            slot=slot,
+            event_type="transfer_requested",
+            correlation_ref=transfer_id,
+            payload={"target_queue": target_queue, "state": TransferState.REQUESTED.value},
+            now=current,
+        )
+        return record
+
+    def apply_transfer_result(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str,
+        transfer_id: str,
+        state: TransferState,
+        connected_evidence_ref: str | None = None,
+        now: datetime | None = None,
+    ) -> TransferRecord:
+        slot = self._require_session(tenant_id, catalog_id, voice_session_id)
+        existing = slot.transfers.get(transfer_id)
+        if existing is None:
+            raise HandoffIsolationError("TRANSFER_NOT_FOUND", f"transfer {transfer_id} not found")
+        # Idempotent replay of an identical terminal transfer state.
+        if existing.state in (
+            TransferState.BRIDGED_CONNECTED,
+            TransferState.FAILED_NO_AGENT,
+            TransferState.CANCELLED,
+        ):
+            if existing.state is state and existing.connected_evidence_ref == connected_evidence_ref:
+                return existing
+            raise HandoffIsolationError("TRANSFER_ALREADY_TERMINAL", f"transfer {transfer_id} already {existing.state.value}")
+
+        current = now or _utc_now()
+        if state is TransferState.BRIDGED_CONNECTED:
+            if not connected_evidence_ref or not connected_evidence_ref.strip():
+                raise HandoffIsolationError(
+                    "CONNECTED_EVIDENCE_REQUIRED",
+                    "BRIDGED_CONNECTED requires verified connected_evidence_ref",
+                )
+            new_epoch = slot.record.owner_epoch + 1
+            slot.fence.fence_for_owner_change(ControlOwner.HUMAN, new_epoch)
+            slot.record = replace(
+                slot.record,
+                owner_epoch=new_epoch,
+                control_owner=ControlOwner.HUMAN,
+                state=SessionState.HUMAN_CONTROLLED,
+                session_version=slot.record.session_version + 1,
+            )
+            updated = replace(
+                existing,
+                state=state,
+                owner_epoch_after=new_epoch,
+                connected_evidence_ref=connected_evidence_ref,
+                followup_preserved=False,
+                occurred_at=_iso(current),
+            )
+            slot.active_transfer_id = None
+        elif state is TransferState.FAILED_NO_AGENT:
+            # V1-AT-018: exit wait cleanly and preserve follow-up responsibility.
+            next_state = (
+                SessionState.DISCONNECTED
+                if slot.record.state is SessionState.DISCONNECTED
+                else SessionState.ACTIVE
+            )
+            slot.record = replace(
+                slot.record,
+                state=next_state,
+                session_version=slot.record.session_version + 1,
+            )
+            updated = replace(
+                existing,
+                state=state,
+                followup_preserved=True,
+                occurred_at=_iso(current),
+            )
+            slot.active_transfer_id = None
+        elif state in (TransferState.RESERVED, TransferState.RINGING):
+            updated = replace(existing, state=state, occurred_at=_iso(current))
+        elif state is TransferState.CANCELLED:
+            slot.record = replace(
+                slot.record,
+                state=SessionState.ACTIVE,
+                session_version=slot.record.session_version + 1,
+            )
+            updated = replace(existing, state=state, occurred_at=_iso(current))
+            slot.active_transfer_id = None
+        else:
+            raise HandoffIsolationError("INVALID_TRANSFER_STATE", f"unsupported state {state.value}")
+
+        slot.transfers[transfer_id] = updated
+        self._emit_callback(
+            slot=slot,
+            event_type=f"transfer_{state.value.lower()}",
+            correlation_ref=transfer_id,
+            payload=updated.to_dict(),
+            now=current,
+        )
+        return updated
+
+    def release_human_owner(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str,
+        human_actor_ref: str,
+        refreshed_state_ref: str,
+        now: datetime | None = None,
+    ) -> VoiceSessionRecord:
+        slot = self._require_session(tenant_id, catalog_id, voice_session_id)
+        if slot.record.control_owner is not ControlOwner.HUMAN:
+            raise HandoffIsolationError("NOT_HUMAN_OWNED", "session is not currently owned by HUMAN")
+        if not refreshed_state_ref or not refreshed_state_ref.strip():
+            raise HandoffIsolationError(
+                "REFRESHED_STATE_REQUIRED",
+                "UCV-AT-008: releasing human ownership requires refreshed_state_ref",
+            )
+        new_epoch = slot.record.owner_epoch + 1
+        slot.fence.fence_for_owner_change(ControlOwner.AI, new_epoch)
+        next_state = (
+            SessionState.DISCONNECTED
+            if slot.record.state is SessionState.DISCONNECTED
+            else SessionState.ACTIVE
+        )
+        slot.record = replace(
+            slot.record,
+            owner_epoch=new_epoch,
+            control_owner=ControlOwner.AI,
+            state=next_state,
+            session_version=slot.record.session_version + 1,
+        )
+        self._emit_callback(
+            slot=slot,
+            event_type="human_owner_released",
+            correlation_ref=f"session:{voice_session_id}:epoch:{new_epoch}",
+            payload={
+                "human_actor_ref": human_actor_ref,
+                "refreshed_state_ref": refreshed_state_ref,
+                "owner_epoch": new_epoch,
+            },
+            now=now or _utc_now(),
+        )
+        return slot.record
+
+    # ------------------------------------------------------------------
+    # Callbacks query (isolated per tenant/catalog)
+    # ------------------------------------------------------------------
+
+    def list_callbacks(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str | None = None,
+    ) -> tuple[CallbackRecord, ...]:
+        self._require_catalog_for_tenant(tenant_id, catalog_id)
+        if voice_session_id is not None:
+            self._require_session(tenant_id, catalog_id, voice_session_id)
+        return tuple(
+            cb
+            for cb in self._callbacks
+            if cb.tenant_id == tenant_id
+            and cb.catalog_id == catalog_id
+            and (voice_session_id is None or cb.voice_session_id == voice_session_id)
+        )

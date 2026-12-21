@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.travel-ai-platform.invalid/full_v1/voice/gateway/media-event.schema.json",
+  "title": "DRTS-VOICE-REUSE-01｜Native Duplex Media Event Contract 1.0",
+  "description": "供應商中立的 native duplex 語音事件信封與傳輸契約（對照 DRTS 5dc60fef duplex-transport.ts、external-media-protocol.ts、output-fence.ts）。",
+  "$ref": "#/$defs/MediaEventEnvelope",
+  "$defs": {
+    "TenantId": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/TenantId"
+    },
+    "OwnerRevision": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/OwnerRevision"
+    },
+    "Timestamp": {
+      "$ref": "https://contracts.travel-ai-platform.invalid/domain/v1/common/identifiers.schema.json#/$defs/Timestamp"
+    },
+    "NonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "VerificationTier": {
+      "type": "string",
+      "enum": [
+        "CONTRACT_UNIT",
+        "LOOPBACK_SIMULATION",
+        "REAL_MEDIA_CARRIER"
+      ]
+    },
+    "TransportKind": {
+      "type": "string",
+      "enum": [
+        "PBX_ARI_EXTERNAL_MEDIA",
+        "SIP_TRUNK",
+        "WEBRTC"
+      ]
+    },
+    "MediaEventKind": {
+      "type": "string",
+      "enum": [
+        "session_admitted",
+        "media_start",
+        "session_ready",
+        "response_started",
+        "audio_output",
+        "audio_output_done",
+        "media_xoff",
+        "media_xon",
+        "playback_flushed",
+        "playback_confirmed",
+        "input_speech_started",
+        "input_speech_stopped",
+        "input_transcript",
+        "barge_in_truncated",
+        "response_cancelled",
+        "response_terminal",
+        "tool_proposal",
+        "tool_result_submitted",
+        "application_event_appended",
+        "reconnecting",
+        "reconnected",
+        "disconnected",
+        "ended",
+        "diagnostic",
+        "error"
+      ]
+    },
+    "DiagnosticCode": {
+      "type": "string",
+      "enum": [
+        "duplicate_event_ignored",
+        "stale_response_ignored",
+        "stale_generation_ignored",
+        "stale_owner_epoch_fenced",
+        "duplicate_tool_result_ignored"
+      ]
+    },
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "PROVIDER_TIMEOUT",
+        "DEADLINE_EXCEEDED",
+        "TRANSPORT_ERROR",
+        "MEDIA_START_INVALID",
+        "CAPABILITY_UNAVAILABLE",
+        "SESSION_CLOSED",
+        "REPLAY_PAYLOAD_CONFLICT"
+      ]
+    },
+    "PlaybackTimingEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "playback_generation",
+        "playback_sequence",
+        "outcome",
+        "generated_audio_ms",
+        "sent_audio_ms",
+        "queued_audio_ms",
+        "confirmed_audio_ms",
+        "recorded_audio_ms"
+      ],
+      "properties": {
+        "playback_generation": { "type": "integer", "minimum": 1 },
+        "playback_sequence": { "type": "integer", "minimum": 0 },
+        "outcome": {
+          "type": "string",
+          "enum": ["idle", "playing", "completed", "cleared", "unknown"]
+        },
+        "generated_audio_ms": { "type": "integer", "minimum": 0 },
+        "sent_audio_ms": { "type": "integer", "minimum": 0 },
+        "queued_audio_ms": { "type": "integer", "minimum": 0 },
+        "confirmed_audio_ms": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "null" }
+          ]
+        },
+        "recorded_audio_ms": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "PbxMediaStartPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "connection_id",
+        "channel",
+        "format",
+        "optimal_frame_size",
+        "ptime_ms"
+      ],
+      "properties": {
+        "connection_id": { "$ref": "#/$defs/NonEmptyString" },
+        "channel": { "$ref": "#/$defs/NonEmptyString" },
+        "format": {
+          "type": "string",
+          "enum": ["ulaw", "alaw"]
+        },
+        "optimal_frame_size": { "type": "integer", "minimum": 1 },
+        "ptime_ms": {
+          "type": "integer",
+          "enum": [10, 20, 30]
+        }
+      }
+    },
+    "SipTransportPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sip_call_id",
+        "endpoint_name",
+        "codec",
+        "ptime_ms"
+      ],
+      "properties": {
+        "sip_call_id": { "$ref": "#/$defs/NonEmptyString" },
+        "endpoint_name": { "$ref": "#/$defs/NonEmptyString" },
+        "codec": {
+          "type": "string",
+          "enum": ["ulaw", "alaw"]
+        },
+        "ptime_ms": {
+          "type": "integer",
+          "enum": [10, 20, 30]
+        }
+      }
+    },
+    "WebRtcTransportPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "peer_connection_ref",
+        "codec",
+        "sample_rate_hz",
+        "ice_state"
+      ],
+      "properties": {
+        "peer_connection_ref": { "$ref": "#/$defs/NonEmptyString" },
+        "codec": {
+          "type": "string",
+          "enum": ["opus", "pcm16"]
+        },
+        "sample_rate_hz": {
+          "type": "integer",
+          "enum": [16000, 24000, 48000]
+        },
+        "ice_state": {
+          "type": "string",
+          "enum": ["new", "checking", "connected", "disconnected", "closed"]
+        }
+      }
+    },
+    "MediaEventEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_version",
+        "event_id",
+        "source_event_id",
+        "sequence",
+        "tenant_id",
+        "catalog_id",
+        "voice_session_id",
+        "transport",
+        "verification_tier",
+        "connection_generation",
+        "owner_epoch",
+        "playback_generation",
+        "playback_sequence",
+        "response_id",
+        "item_id",
+        "call_id",
+        "kind",
+        "occurred_at",
+        "payload_hash",
+        "payload"
+      ],
+      "properties": {
+        "event_version": { "const": "1.0" },
+        "event_id": { "$ref": "#/$defs/NonEmptyString" },
+        "source_event_id": { "$ref": "#/$defs/NonEmptyString" },
+        "sequence": { "type": "integer", "minimum": 1 },
+        "tenant_id": { "$ref": "#/$defs/TenantId" },
+        "catalog_id": { "$ref": "#/$defs/NonEmptyString" },
+        "voice_session_id": { "$ref": "#/$defs/NonEmptyString" },
+        "transport": { "$ref": "#/$defs/TransportKind" },
+        "verification_tier": { "$ref": "#/$defs/VerificationTier" },
+        "connection_generation": { "type": "integer", "minimum": 1 },
+        "owner_epoch": { "$ref": "#/$defs/OwnerRevision" },
+        "playback_generation": { "type": "integer", "minimum": 1 },
+        "playback_sequence": { "type": "integer", "minimum": 0 },
+        "response_id": {
+          "oneOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        },
+        "item_id": {
+          "oneOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        },
+        "call_id": {
+          "oneOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        },
+        "kind": { "$ref": "#/$defs/MediaEventKind" },
+        "occurred_at": { "$ref": "#/$defs/Timestamp" },
+        "payload_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "payload": { "type": "object" }
+      }
+    }
+  }
+}
