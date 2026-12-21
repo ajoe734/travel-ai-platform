@@ -71,6 +71,7 @@
 - `DELIVERED`：須具備可呼叫的 `text.delivery_receipt` 能力與非空白 `external_ref`；`work_notification_verified` 固定為 `False`（單一渠道回執不直接等於 Work 通知條件驗證完成）。
 - `READ`：不偽造；僅在帳號具備可呼叫 `text.read_receipt` 能力、已有同一 `(session_id, response_event_id, attempt, external_ref)` 的 `DELIVERED` 紀錄，且封套帶 `read_at` 與 `read_evidence_ref_id` 時回傳 `ReadReceiptEvidence(status="CONFIRMED")`。非 `READ` 回執禁止夾帶 `read_at` 或 `read_evidence_ref_id`。
 - `READ` 重播：inbox 以來源五元鍵索引，但保存並比對 `ReadReceiptReplay` 完整快照（`payload_hash`、`session_id`、`response_event_id`、`attempt`、`external_ref`、已讀證據），不可只比較顯示用的 `ReadReceiptEvidence`。重播回 `DUPLICATE` 前仍須重新檢查當前 `text.read_receipt` 能力與同一筆 `DELIVERED`；任何綁定或原始內容差異均拒絕，且不新增事件或交易。
+- 收據來源鍵衝突：`apply_text_delivery_receipt` 在分支前同時查核 Thread 已保存事件及提供的 READ replay 索引。完全相同的來源五元鍵不得跨入站、一般投遞回執與 READ 重用：Thread 已有來源事件時 `READ` 一律 `ReplayConflictError`，已知 READ 時一般投遞回執一律 `ReplayConflictError`。只有鍵不同的合法 READ 可以確認；其完整快照重播才回 `DUPLICATE`，仍重驗當前能力和同一筆 DELIVERED 綁定。
 - 內部備註（`HUMAN_RESPONSE` 且 `visibility="internal"`）拒絕掛載任何 `DELIVERY`。
 - 重播相同來源五元鍵 `(tenant_id, account_id, environment, producer, source_event_id)`：內容完全相符回 `DUPLICATE` 且保留既定較新狀態（如重播舊 `ACCEPTED` 不倒退 `DELIVERED`）；內容或歸屬不同拋出 `ReplayConflictError`。
 
