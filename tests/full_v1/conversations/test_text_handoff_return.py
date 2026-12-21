@@ -289,15 +289,63 @@ def _assert_single_resumed_ai_append(
     )
 
 
+_CHANNEL_CASES = [
+    ("LINE", 201, 101, 301),
+    ("WEB", 202, 102, 302),
+    ("EMAIL", 203, 103, 303),
+]
+
+
 @pytest.mark.parametrize(
     "channel_type,account_num,conversation_num,session_num",
-    [
-        ("LINE", 201, 101, 301),
-        ("WEB", 202, 102, 302),
-        ("EMAIL", 203, 103, 303),
-    ],
+    _CHANNEL_CASES,
 )
 def test_return_rejects_stale_draft_version_only_and_succeeds_with_latest_version(
+    channel_type: str,
+    account_num: int,
+    conversation_num: int,
+    session_num: int,
+):
+    scenario = _build_returned_scenario(channel_type, account_num, conversation_num, session_num)
+    thread_before = deepcopy(scenario.human_reply.thread)
+
+    assert scenario.returned_state.mode == "AI"
+    assert scenario.returned_state.version == 2
+
+    # 固定 turn_id 與其餘全部參數，僅替換 output.state_version（0、1）以隔離版本拒絕原因
+    base_output = scenario.resumed_reply_kwargs["output"]
+    assert base_output.state_version == 2
+    assert decide_output(scenario.returned_state, base_output) == Verdict(True, "OK")
+
+    for stale_version in (scenario.initial_state.version, scenario.takeover_state.version):
+        stale_output = replace(base_output, state_version=stale_version)
+        assert stale_output.turn_id == base_output.turn_id
+        assert decide_output(scenario.returned_state, stale_output) == Verdict(
+            False, "STALE_VERSION"
+        )
+        with pytest.raises(
+            ReplyAuthorizationError, match="reply denied by handoff or identity authorization"
+        ):
+            prepare_text_ai_reply_event(**dict(scenario.resumed_reply_kwargs, output=stale_output))
+        assert scenario.human_reply.thread == thread_before
+        assert scenario.human_reply.thread["revision"] == 2
+        assert len(scenario.human_reply.thread["events"]) == 2
+
+    # 對照組：同一 turn_id、完全不變參數，僅使用最新版本 output (state_version=2)
+    resumed = prepare_text_ai_reply_event(**scenario.resumed_reply_kwargs)
+    _assert_single_resumed_ai_append(
+        resumed,
+        thread_before=thread_before,
+        human_event_id=scenario.human_reply.event["event_id"],
+    )
+    assert scenario.human_reply.thread == thread_before
+
+
+@pytest.mark.parametrize(
+    "channel_type,account_num,conversation_num,session_num",
+    _CHANNEL_CASES,
+)
+def test_return_rejects_pre_takeover_draft_and_succeeds_with_latest_version(
     channel_type: str,
     account_num: int,
     conversation_num: int,
@@ -312,7 +360,7 @@ def test_return_rejects_stale_draft_version_only_and_succeeds_with_latest_versio
         False, "STALE_VERSION"
     )
 
-    # 只替換 output 為接管前版本 (0) 或接管中版本 (1)，保留最新有效租約與 epoch (4)
+    # 保留真實接管前擬稿 (turn-pre-takeover, version=0) 與接管中擬稿 (turn-during-takeover, version=1) 案例
     stale_outputs = (
         scenario.pre_takeover_output,
         AiOutput(TENANT, CASE_ID, "REPLY", "turn-during-takeover", scenario.takeover_state.version),
@@ -326,7 +374,7 @@ def test_return_rejects_stale_draft_version_only_and_succeeds_with_latest_versio
         assert scenario.human_reply.thread["revision"] == 2
         assert len(scenario.human_reply.thread["events"]) == 2
 
-    # 對照組：完全不變，僅使用最新版本 output (state_version=2)
+    # 對照組：完全不變，使用最新版本 output (state_version=2)
     resumed = prepare_text_ai_reply_event(**scenario.resumed_reply_kwargs)
     _assert_single_resumed_ai_append(
         resumed,
