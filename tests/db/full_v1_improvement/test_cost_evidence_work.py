@@ -706,8 +706,16 @@ def test_cost_metrics_observation_and_policy_authorized_work_reread_and_replay(c
         assert details_a["fees"][0]["amount_minor_units"] == "25"
         twd_group = next(g for g in details_a["groups"] if g["currency"] == "TWD")
         assert twd_group["metrics"]["CHANNEL_COMMISSION"]["amount_minor_units"] == "100"
-        assert twd_group["metrics"]["AI_COST"]["amount_minor_units"] == "12"
+        assert twd_group["metrics"]["CHANNEL_COMMISSION"]["source_ids"] == [seeded["commission_twd"]["id"]]
+        # Store A also has an INCOMPLETE MODEL record (unknown currency), so reconcile()
+        # preserves known_minor_units ("12") while keeping total AI_COST amount_minor_units None
+        # instead of treating missing pricing as zero.
+        assert twd_group["metrics"]["AI_COST"]["amount_minor_units"] is None
+        assert twd_group["metrics"]["AI_COST"]["known_minor_units"] == "12"
+        assert twd_group["metrics"]["AI_COST"]["source_ids"] == [seeded["model_cost"]["id"]]
         assert twd_group["metrics"]["HUMAN"]["amount_minor_units"] == "50"
+        assert twd_group["metrics"]["HUMAN"]["known_minor_units"] == "50"
+        assert twd_group["metrics"]["HUMAN"]["source_ids"] == [seeded["human_cost"]["id"]]
 
         # Tx 2a (Store A): compute four-axis metrics BEFORE adding policy_work_a so eligible_work stays clean.
         with write_session.command(scope_a) as ctx:
