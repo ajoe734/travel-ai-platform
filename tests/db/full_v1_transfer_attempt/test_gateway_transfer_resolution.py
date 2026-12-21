@@ -1,15 +1,20 @@
-"""DEV-FIX-23F68CDBDF10D8DE：GatewayStore.transfer_id 唯讀解析遠端 Gateway
-transfer_id 時的完整歸屬核對。
+"""DEV-FIX-23F68CDBDF10D8DE：GatewayStore.attempt_evidence／transfer_id 唯讀
+解析遠端 Gateway transfer_id 時的完整歸屬核對。
 
 原卡 FV1-ACCEPT-CROSS 保留原交付與外部驗收；本檔案只做可獨立驗證的回歸，
 不發起轉接、不重送、不操作真實供應商，也不臆測 UNKNOWN 為成功。
 
 舊版 GatewayStore.transfer_id 只取 outbox_event.payload->>'local'，未核對
 tenant、Thread、Case、session、事件類型、版本或關聯識別，也未核對該 local
-是否真的屬於同一筆轉接。本檔案以隔離 PG 合成資料重現：遠端識別與事件內容
-不一致，或 payload.local 指向其他租戶／其他 session 的轉接時，舊查詢仍會
-取出該 local 值。修正版改為重用 services.conversations.transfer_evidence.
-read_transfer_attempt_evidence 做完整驗證，缺失或矛盾一律拒絕。
+是否真的屬於同一筆轉接；同一 session 內另一筆遠端轉接的事件若把 payload.local
+指向同一個 local，舊查詢也會讓新的遠端識別碼沿用該 local 既有的歷史接通證據。
+本檔案以隔離 PG 合成資料重現：遠端識別與事件內容不一致、payload.local 指向
+其他租戶／其他 session 的轉接、或同一 session 內多個遠端識別碼矛盾地指向同一
+local 時，舊查詢仍會取出該 local 值或沿用其歷史接通狀態。修正版新增
+GatewayStore.attempt_evidence 作為唯一正式入口，重用
+services.conversations.transfer_evidence.read_transfer_attempt_evidence 做完整
+驗證並拒絕同範圍內的矛盾多重映射；transfer_id() 委派該入口取得 local 字串，
+維持既有字串契約。缺失或矛盾一律拒絕。
 """
 from dataclasses import replace
 from uuid import UUID, uuid4, uuid5
@@ -19,7 +24,6 @@ import pytest
 
 from connectors.voice_gateway.types import TransferState
 from db.repository import case_repository, outbox_inbox_repository
-from services.conversations.transfer_evidence import read_transfer_attempt_evidence
 from tests.db.full_v1_acceptance.test_gateway_handback_atomicity import _bridge_to_human_active
 from tests.db.full_v1_schema.test_thread import ref, room
 from tests.db.full_v1_voice.test_travel_gateway_pg import call
@@ -45,21 +49,17 @@ def _forge_transfer_requested(conn, *, tenant_id, session_id, thread_id,
 
 
 def test_transfer_id_resolves_same_local_attempt_and_status(call):
-    """正常查核：遠端 transfer_id 唯讀解析出同一筆本地轉接及其目前持久化狀態。"""
+    """正常查核：遠端 transfer_id 從唯一的正式入口（attempt_evidence）唯讀解析出
+    同一筆本地轉接及其目前持久化狀態；transfer_id() 回傳的字串須與該入口一致。"""
     gateway, route = call
     args = (route.binding.tenant_id, route.binding.provider_ref)
     transfer = gateway.request_transfer(*args, "desk")
     gateway.transfer_result(*args, transfer.transfer_id, TransferState.RINGING)
     with gateway.store.control(route) as (conn, _):
+        evidence = gateway.store.attempt_evidence(conn, route, transfer.transfer_id)
+        assert evidence.status == "RINGING" and evidence.connection is None
         local = gateway.store.transfer_id(conn, route, transfer.transfer_id)
-        status, = conn.execute(
-            "SELECT status FROM voice_transfer WHERE tenant_id=%s AND id=%s",
-            (route.binding.tenant_id, local)).fetchone()
-        assert status == "RINGING"
-        evidence = read_transfer_attempt_evidence(
-            conn, tenant_id=route.binding.tenant_id, thread_id=route.binding.thread_id,
-            case_id=route.binding.case_id, session_id=route.session_id, transfer_id=local)
-        assert evidence.transfer_id == local and evidence.status == "RINGING" and evidence.connection is None
+        assert local == evidence.transfer_id
 
 
 def test_transfer_id_repeat_lookup_has_no_side_effect(call):
@@ -142,10 +142,10 @@ def test_transfer_id_rejects_local_from_a_different_tenant(call, tenant_b, admin
 
 def test_new_transfer_after_handback_excludes_prior_connected_evidence(call):
     """既有轉接與交還回歸：沿用 test_gateway_handback_atomicity 的 handback 情境。
-    同一通話先接通再交還後，在同一 session 發起的新轉接，真正接通前唯讀解析
-    不得帶出前一次轉接留下的接通證據。"""
+    同一通話先接通再交還後，在同一 session 發起的新轉接，真正接通前從正式入口
+    （attempt_evidence）唯讀解析，不得帶出前一次轉接留下的接通證據。"""
     ctx = _bridge_to_human_active(call)
-    gateway, route, b, args = ctx["gateway"], ctx["route"], ctx["b"], ctx["args"]
+    gateway, route, args = ctx["gateway"], ctx["route"], ctx["args"]
 
     def good_reader(name, current, epoch):
         return ref(ctx["x"], uid())
@@ -158,16 +158,37 @@ def test_new_transfer_after_handback_excludes_prior_connected_evidence(call):
     next_transfer = gateway.request_transfer(*args, "desk")
     assert next_transfer.transfer_id != ctx["transfer"].transfer_id
     with gateway.store.control(route) as (conn, _):
-        next_local = gateway.store.transfer_id(conn, route, next_transfer.transfer_id)
-        assert next_local != ctx["local"]
-        evidence = read_transfer_attempt_evidence(
-            conn, tenant_id=b.tenant_id, thread_id=b.thread_id, case_id=b.case_id,
-            session_id=route.session_id, transfer_id=next_local)
+        evidence = gateway.store.attempt_evidence(conn, route, next_transfer.transfer_id)
+        assert evidence.transfer_id != ctx["local"]
         assert evidence.status == "REQUESTED" and evidence.connection is None
+        next_local = evidence.transfer_id
 
     gateway.transfer_result(*args, next_transfer.transfer_id, TransferState.RINGING)
     with gateway.store.control(route) as (conn, _):
-        evidence = read_transfer_attempt_evidence(
-            conn, tenant_id=b.tenant_id, thread_id=b.thread_id, case_id=b.case_id,
-            session_id=route.session_id, transfer_id=next_local)
+        evidence = gateway.store.attempt_evidence(conn, route, next_transfer.transfer_id)
+        assert evidence.transfer_id == next_local
         assert evidence.status == "RINGING" and evidence.connection is None
+
+
+def test_transfer_id_rejects_contradictory_mapping_in_same_session(call):
+    """同 session 矛盾映射：原轉接 A 已接通並交還後，另一遠端 B 的事件把
+    payload.local 指向 A 留下的 local，必須拒絕；不得讓 B 沿用 A 已交還的
+    歷史接通證據，也不得破壞 A 自身原有的合法 local 歸屬。"""
+    ctx = _bridge_to_human_active(call)
+    gateway, route, b, args = ctx["gateway"], ctx["route"], ctx["b"], ctx["args"]
+
+    def good_reader(name, current, epoch):
+        return ref(ctx["x"], uid())
+
+    gateway.store.resume_reader = good_reader
+    gateway.release(*args, ctx["transfer"].transfer_id)
+
+    forged_remote = uid()
+    with gateway.store.transaction(route) as conn:
+        _forge_transfer_requested(
+            conn, tenant_id=b.tenant_id, session_id=route.session_id, thread_id=b.thread_id,
+            event_key_transfer_id=forged_remote, payload_transfer_id=forged_remote, local=ctx["local"])
+        with pytest.raises(PermissionError, match="ambiguous transfer mapping"):
+            gateway.store.transfer_id(conn, route, forged_remote)
+        with pytest.raises(PermissionError, match="ambiguous transfer mapping"):
+            gateway.store.attempt_evidence(conn, route, forged_remote)

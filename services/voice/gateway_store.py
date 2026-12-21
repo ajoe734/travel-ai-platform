@@ -86,9 +86,12 @@ class GatewayStore:
             correlation_id=route.binding.thread_id)
         return remote
 
-    def transfer_id(self, conn, route, transfer_id):
-        """唯讀解析遠端 transfer_id。只信任同一筆完整核對過的本地轉接，
-        不代表任何接通結果，呼叫端仍須自行判斷目前狀態。"""
+    def attempt_evidence(self, conn, route, transfer_id):
+        """唯讀解析遠端 transfer_id 並回傳該筆本地轉接的完整持久化狀態
+        （``TransferAttemptEvidence``）。只信任同一筆完整核對過的本地轉接；
+        回傳的狀態與接通證據不代表呼叫端已自行判斷目前狀態。``transfer_id()``
+        委派本方法取得 local 字串，供既有呼叫端沿用；需要完整狀態／接通證據
+        的呼叫端（含測試）應改走本方法，不得另外重查以繞過同一套核對。"""
         b = route.binding
         row = conn.execute(
             """SELECT payload FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s
@@ -100,11 +103,29 @@ class GatewayStore:
         local = payload.get("local") if isinstance(payload, dict) else None
         if not isinstance(payload, dict) or payload.get("transfer_id") != transfer_id or not isinstance(local, str):
             raise PermissionError("unknown transfer")
-        if not read_transfer_attempt_evidence(
-                conn, tenant_id=b.tenant_id, thread_id=b.thread_id, case_id=b.case_id,
-                session_id=route.session_id, transfer_id=local):
+        # 同一 session 內，若另一筆遠端 transfer_id 的事件也把 payload.local 指向
+        # 這個 local，代表這個 local 同時被兩個互相矛盾的遠端轉接聲稱擁有；
+        # migration 0005 的唯一鍵只限制 (aggregate, sequence)，不保證 local 的
+        # 反向歸屬，不能只核對目前這筆事件自身就信任結果。
+        claims, = conn.execute(
+            """SELECT count(*) FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s
+               AND aggregate_type='VoiceGatewayTransfer' AND event_type='VoiceGateway.TransferRequested'
+               AND schema_version='1.0' AND correlation_id=%s AND payload->>'local'=%s""",
+            (b.tenant_id, route.session_id, b.thread_id, local)).fetchone()
+        if claims != 1:
+            raise PermissionError("ambiguous transfer mapping")
+        evidence = read_transfer_attempt_evidence(
+            conn, tenant_id=b.tenant_id, thread_id=b.thread_id, case_id=b.case_id,
+            session_id=route.session_id, transfer_id=local)
+        if not evidence:
             raise PermissionError("unverified transfer")
-        return local
+        return evidence
+
+    def transfer_id(self, conn, route, transfer_id):
+        """唯讀解析遠端 transfer_id。只信任同一筆完整核對過的本地轉接，
+        不代表任何接通結果，呼叫端仍須自行判斷目前狀態。委派 ``attempt_evidence``
+        取得驗證結果，維持既有字串契約供 gateway.py 與 handback 共用。"""
+        return self.attempt_evidence(conn, route, transfer_id).transfer_id
 
     def handback(self, conn, route, transfer_id):
         local = self.transfer_id(conn, route, transfer_id)
