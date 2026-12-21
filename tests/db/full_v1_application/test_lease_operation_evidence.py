@@ -243,35 +243,155 @@ def _insert_outbox_event(conn, *, tenant, thread, payload):
         (tenant, thread, json.dumps(payload), tenant, thread))
 
 
-def test_contradictory_outbox_payload_is_rejected(conn, stores):
-    """本人原始 CLAIM（claim_id）確實持久化 HUMAN_QUEUED(3) → HUMAN_ACTIVE(4) 且兩證據
-    皆有值；另一個操作鍵（contradiction_id）在合法不可變的 outbox 上以獨立 INSERT
-    （不 UPDATE claim_id 既有列）聲稱同一次轉移，但其 payload 本身與持久化的
-    reply_lease 歷史矛盾（state=AI_ACTIVE、accepted／connected=null）。查核須比對
-    payload 與實際歷史列而拒絕，不能只因 reply_lease 的實際轉移本身合法就回報
-    verified=True；本人原始 claim_id 的證據不受影響。"""
+def _single_claim_history(conn, x, *, tenant, actor):
+    """比照 L406-417：每次呼叫都用 ``start`` 開一個全新、獨立的 Thread，
+    僅安排一個 CLAIM 鍵的歷史（HUMAN_QUEUED(3) → HUMAN_ACTIVE(4)，直接
+    INSERT reply_lease，不經過 apply_thread_event 的 CLAIM 分支），不與
+    任何其他鍵共用 thread 或 resulting_epoch，核對 payload 與這筆歷史是否
+    一致時才不會被「衝突 resulting_epoch」規則提前擋下、遮蔽真正要測的
+    欄位比對邏輯。回傳 thread、claim_request 與這筆歷史實際使用的
+    accepted／connected 證據。"""
+    _, claim_request = start(conn, x)
+    thread = claim_request.thread["id"]
+    apply_thread_event(conn, claim_request)
+    apply_thread_event(conn, replace(claim_request, kind="QUEUE", expected_epoch=2, event_id=uid()))
+    accepted = {"tenant_id": tenant, "id": uid()}
+    connected = {"tenant_id": tenant, "id": uid()}
+    conn.execute(
+        """INSERT INTO reply_lease (tenant_id, thread_id, owner_epoch, owner_id, state,
+               expires_at, handoff_attempt, accepted_evidence, connected_evidence)
+           VALUES (%s, %s, 4, %s, 'HUMAN_ACTIVE', clock_timestamp() + interval '1 hour',
+                   %s, %s, %s)""",
+        (tenant, thread, actor, claim_request.attempt["id"], accepted["id"], connected["id"]))
+    return thread, claim_request, accepted, connected
+
+
+def _single_claim_payload_verified(conn, x, *, tenant, actor, actor_ref, overrides):
+    thread, claim_request, accepted, connected = _single_claim_history(conn, x, tenant=tenant, actor=actor)
+    event_id = uid()
+    payload = dict(event_id=event_id, kind="CLAIM", source="INBOX", attempt=claim_request.attempt,
+                  actor=actor_ref, owner_epoch=4, state="HUMAN_ACTIVE", accepted=accepted,
+                  connected=connected, reads=None)
+    payload.update(overrides)
+    _insert_outbox_event(conn, tenant=tenant, thread=thread, payload=payload)
+    return read_lease_operation_evidence(
+        conn, tenant_id=tenant, thread_id=thread, event_id=event_id,
+        kind="CLAIM", attempt=claim_request.attempt, expected_epoch=3).verified
+
+
+def test_payload_mismatch_against_single_claim_history_is_rejected(conn, stores):
+    """單一 CLAIM 鍵、單一獨立 Thread，不與任何其他鍵共用 resulting_epoch，
+    因此不會被衝突 resulting_epoch 規則提前擋下。分別只竄改 payload 的
+    state／accepted／connected 其中一欄，各自都須被拒絕；三欄皆與實際
+    reply_lease 歷史一致的完整 payload 才回報已驗證。"""
     actor, x, _ = stores
     tenant = x["store"]
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
-        _, request = start(conn, x)
-        thread = request.thread["id"]
-        apply_thread_event(conn, request)
-        apply_thread_event(conn, replace(request, kind="QUEUE", expected_epoch=2, event_id=uid()))
-        claim_id = uid()
         actor_ref = ref(x, actor)
-        event, proof = _claim_event(request, event_id=claim_id, expected_epoch=3, actor_ref=actor_ref)
-        assert apply_thread_event(conn, event, read_evidence=lambda *_: proof)["state"] == "HUMAN_ACTIVE"
+        for overrides in ({"state": "AI_ACTIVE"}, {"accepted": None}, {"connected": None}):
+            assert _single_claim_payload_verified(
+                conn, x, tenant=tenant, actor=actor, actor_ref=actor_ref, overrides=overrides) is False
+        assert _single_claim_payload_verified(
+            conn, x, tenant=tenant, actor=actor, actor_ref=actor_ref, overrides={}) is True
 
-        before = _counts(conn, tenant, thread)
-        contradiction_id = uid()
+
+def test_claim_attempt_reused_as_evidence_is_rejected(conn, stores):
+    """transition_lease 禁止 CLAIM 的 accepted_evidence／connected_evidence
+    與原 handoff attempt 同值（冒用原 attempt 當作接管證據）；單一獨立
+    Thread、歷史與 payload 其餘欄位皆一致，僅 accepted.id 等於 attempt.id，
+    仍須拒絕。"""
+    actor, x, _ = stores
+    tenant = x["store"]
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        _, claim_request = start(conn, x)
+        thread = claim_request.thread["id"]
+        apply_thread_event(conn, claim_request)
+        apply_thread_event(conn, replace(claim_request, kind="QUEUE", expected_epoch=2, event_id=uid()))
+        actor_ref = ref(x, actor)
+        accepted = {"tenant_id": tenant, "id": claim_request.attempt["id"]}
+        connected = {"tenant_id": tenant, "id": uid()}
+        conn.execute(
+            """INSERT INTO reply_lease (tenant_id, thread_id, owner_epoch, owner_id, state,
+                   expires_at, handoff_attempt, accepted_evidence, connected_evidence)
+               VALUES (%s, %s, 4, %s, 'HUMAN_ACTIVE', clock_timestamp() + interval '1 hour',
+                       %s, %s, %s)""",
+            (tenant, thread, actor, claim_request.attempt["id"], accepted["id"], connected["id"]))
+        forged_id = uid()
         _insert_outbox_event(conn, tenant=tenant, thread=thread, payload=dict(
-            event_id=contradiction_id, kind="CLAIM", source="INBOX", attempt=request.attempt,
-            actor=actor_ref, owner_epoch=4, state="AI_ACTIVE", accepted=None, connected=None, reads=None))
-
+            event_id=forged_id, kind="CLAIM", source="INBOX", attempt=claim_request.attempt,
+            actor=actor_ref, owner_epoch=4, state="HUMAN_ACTIVE", accepted=accepted,
+            connected=connected, reads=None))
         assert read_lease_operation_evidence(
-            conn, tenant_id=tenant, thread_id=thread, event_id=contradiction_id,
-            kind="CLAIM", attempt=request.attempt, expected_epoch=3).verified is False
-        assert _counts(conn, tenant, thread) == (before[0] + 1, before[1])
+            conn, tenant_id=tenant, thread_id=thread, event_id=forged_id,
+            kind="CLAIM", attempt=claim_request.attempt, expected_epoch=3).verified is False
+
+
+def _claimed_thread(conn, x, *, tenant, actor, actor_ref):
+    """開一個全新獨立 Thread，以正式 apply_thread_event 完成真正的
+    CLAIM（HUMAN_QUEUED(3) → HUMAN_ACTIVE(4)），回傳 thread、request 與
+    這次真正持有的 accepted／connected 證據，供下方安排 RETURN(epoch 5)
+    的歷史。app_role 對 reply_lease／outbox_event 只有 SELECT、INSERT
+    權限，沒有 UPDATE／DELETE，因此每個案例都用獨立 Thread，不重用或
+    回收同一筆列。"""
+    _, request = start(conn, x)
+    thread = request.thread["id"]
+    apply_thread_event(conn, request)
+    apply_thread_event(conn, replace(request, kind="QUEUE", expected_epoch=2, event_id=uid()))
+    event, proof = _claim_event(request, event_id=uid(), expected_epoch=3, actor_ref=actor_ref)
+    claimed = apply_thread_event(conn, event, read_evidence=lambda *_: proof)
+    assert claimed["state"] == "HUMAN_ACTIVE"
+    return thread, request, claimed["accepted_evidence"], claimed["connected_evidence"]
+
+
+def _return_payload_verified(conn, x, *, tenant, actor, actor_ref, accepted_evidence, connected_evidence):
+    thread, request, _, _ = _claimed_thread(conn, x, tenant=tenant, actor=actor, actor_ref=actor_ref)
+    conn.execute(
+        """INSERT INTO reply_lease (tenant_id, thread_id, owner_epoch, owner_id, state,
+               expires_at, handoff_attempt, accepted_evidence, connected_evidence)
+           VALUES (%s, %s, 5, %s, 'AI_RESUME_PENDING', clock_timestamp() + interval '1 hour', %s, %s, %s)""",
+        (tenant, thread, actor, request.attempt["id"],
+         accepted_evidence and accepted_evidence["id"], connected_evidence and connected_evidence["id"]))
+    return_id = uid()
+    _insert_outbox_event(conn, tenant=tenant, thread=thread, payload=dict(
+        event_id=return_id, kind="RETURN", source=None, attempt=request.attempt,
+        actor=actor_ref, owner_epoch=5, state="AI_RESUME_PENDING",
+        accepted=accepted_evidence, connected=connected_evidence, reads=None))
+    return read_lease_operation_evidence(
+        conn, tenant_id=tenant, thread_id=thread, event_id=return_id,
+        kind="RETURN", attempt=request.attempt, expected_epoch=4).verified
+
+
+def test_return_losing_or_replacing_claim_evidence_is_rejected(conn, stores):
+    """ownership.transition_lease 的 RETURN 只改 state 並推進 epoch，HUMAN_ACTIVE
+    的 accepted／connected 證據必須原樣保留到 AI_RESUME_PENDING。這裡各自以
+    獨立 Thread 完成真正的 CLAIM 到 epoch 4，再對 epoch 5 直接 INSERT
+    （不 UPDATE 既有不可變列）分別安排「證據被清成 NULL」與「證據被替換成
+    別的值」兩種矛盾的 RETURN 歷史，payload 與各自的歷史列完全一致，仍須
+    因為與 CLAIM 當時的證據不符而拒絕；證據原樣保留的正常 RETURN 維持
+    已驗證。"""
+    actor, x, _ = stores
+    tenant = x["store"]
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        actor_ref = ref(x, actor)
+
+        assert _return_payload_verified(
+            conn, x, tenant=tenant, actor=actor, actor_ref=actor_ref,
+            accepted_evidence=None, connected_evidence=None) is False
+        assert _return_payload_verified(
+            conn, x, tenant=tenant, actor=actor, actor_ref=actor_ref,
+            accepted_evidence={"tenant_id": tenant, "id": uid()},
+            connected_evidence={"tenant_id": tenant, "id": uid()}) is False
+
+        thread, request, claim_accepted, claim_connected = _claimed_thread(
+            conn, x, tenant=tenant, actor=actor, actor_ref=actor_ref)
+        return_id = uid()
+        return_event = _return_event(request, event_id=return_id, expected_epoch=4, actor_ref=actor_ref)
+        returned = apply_thread_event(conn, return_event)
+        assert returned["state"] == "AI_RESUME_PENDING"
+        assert returned["accepted_evidence"] == claim_accepted and returned["connected_evidence"] == claim_connected
+        assert read_lease_operation_evidence(
+            conn, tenant_id=tenant, thread_id=thread, event_id=return_id,
+            kind="RETURN", attempt=request.attempt, expected_epoch=4).verified is True
 
 
 def test_non_numeric_owner_epoch_is_rejected_without_aborting_transaction(conn, stores):

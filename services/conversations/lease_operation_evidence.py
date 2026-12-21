@@ -107,7 +107,8 @@ def read_lease_operation_evidence(
         """SELECT e.payload,
                   after.state, after.owner_id::text, after.handoff_attempt::text,
                   after.accepted_evidence::text, after.connected_evidence::text,
-                  before.state, before.owner_id::text, before.handoff_attempt::text
+                  before.state, before.owner_id::text, before.handoff_attempt::text,
+                  before.accepted_evidence::text, before.connected_evidence::text
            FROM outbox_event e
            LEFT JOIN reply_lease after
                 ON after.tenant_id = e.tenant_id AND after.thread_id = e.aggregate_id
@@ -139,7 +140,7 @@ def read_lease_operation_evidence(
     ).fetchone():
         return rejected
     (payload, after_state, after_owner, after_attempt, accepted, connected,
-     before_state, before_owner, before_attempt) = rows[0]
+     before_state, before_owner, before_attempt, before_accepted, before_connected) = rows[0]
     actor = _ref(tenant_id, actor_id)
     if (not isinstance(payload, dict) or payload.get("event_id") != event_id
             or payload.get("kind") != kind or payload.get("actor") != actor
@@ -150,14 +151,25 @@ def read_lease_operation_evidence(
             or payload.get("connected") != _ref(tenant_id, connected)):
         return rejected
     if kind == "CLAIM":
+        # transition_lease 的 CLAIM 禁止 attempt 與 accepted／connected 同值
+        # （冒用原 handoff attempt 當作接管證據），且若 before（等待狀態）已有
+        # accepted_evidence，必須與這次 CLAIM 的 accepted 一致；否則即使
+        # reply_lease 的轉移本身合法，證據來源也已矛盾，不可信。
         if (before_state not in _CLAIM_WAITING_STATES or after_state != "HUMAN_ACTIVE"
                 or after_owner != actor_id or before_owner == actor_id
                 or not accepted or not connected
+                or attempt["id"] in (accepted, connected)
+                or before_accepted not in (None, accepted)
                 or payload.get("source") not in ("INBOX", "PBX")):
             return rejected
     else:
+        # transition_lease 的 RETURN 只改 state 並推進 epoch，HUMAN_ACTIVE 的
+        # accepted／connected 證據必須原樣保留到 AI_RESUME_PENDING，遺失
+        # （被清成 NULL）或替換成別的值都代表持久化歷史與 CLAIM 當時不一致。
         if (before_state != "HUMAN_ACTIVE" or before_owner != actor_id
-                or after_state != "AI_RESUME_PENDING" or after_owner != actor_id):
+                or after_state != "AI_RESUME_PENDING" or after_owner != actor_id
+                or not before_accepted or not before_connected
+                or accepted != before_accepted or connected != before_connected):
             return rejected
     return LeaseOperationEvidence(
         tenant_id, thread_id, event_id, True, kind=kind, actor=actor,
