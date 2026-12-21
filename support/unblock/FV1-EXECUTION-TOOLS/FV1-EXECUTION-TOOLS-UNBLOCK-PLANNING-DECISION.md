@@ -22,6 +22,6 @@
 
 | 驗收項 | 依據與結果 | 限制 |
 | --- | --- | --- |
-| 決策、範圍與父卡下一步 | 依上述固定版本以 git show 核對 UCV-05、run_turn、check_tool_result、gateway_tools 與售後入口。以 ai-status.sh note 記入父卡，保留 blocked。 | 本卡僅規劃，沒有產品修正版。 |
+| 決策、範圍與父卡下一步 | 依上述固定版本以 git show 核對 UCV-05、run_turn、check_tool_result、gateway_tools 與售後入口。本次 dispatch 禁止跨卡寫入，父卡 note 遭拒。由本卡 handoff 交 Supervisor 透過父卡解阻流程回寫第 1 步，保留第 2 步的合入條件。 | 本卡僅規劃，沒有產品修正版。 |
 | 共用失敗定位 | dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 執行 `python3 -m unittest discover -s tests/full_v1/voice/gateway_contract`，exit 1。56 例中 23 個 RECEIPT_MISSING 錯誤，另 1 例以該錯誤遮蔽 BUSINESS_KEY_CONFLICT。 | 基線重現，未修復。 |
 | 文件與交付 | `python3 scripts/validate_repository.py`、`git diff --cached --check` 均 exit 0。完整 commit、遠端及 PR head 對照記於本卡 handoff。 | 未執行產品整合、PG、瀏覽器、真實渠道或部署。候選 CI 另計。 |
