@@ -1,0 +1,468 @@
+"""共用對話入口。路由、授權與內容保存由部署端的可信目錄逐次解析。"""
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from uuid import UUID, uuid4
+
+from jsonschema import ValidationError
+from psycopg import OperationalError
+
+from connectors.errors import CapabilityUnavailableError
+from connectors.messaging.text import EnvelopeValidationError, ScopeMismatchError
+from services.fulfillment.quote_availability import Unavailable
+from db.repository import conversation_repository as repository, full_v1
+from services.conversations import agent, ownership, text
+from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
+from services.voice.errors import VoiceError
+from .thread_channels import SignedTextRoute
+from .http import Application, InvalidApplicationRequest, StaticSessionResolver, _HttpError
+
+
+_READS = {"timeline", "audio", "citations", "receipts"}
+_COMMANDS = {
+    "claim": {"expected_epoch"}, "release": {"expected_epoch"},
+    "reply": {"expected_epoch", "causation_id", "text"},
+    "transfer": {"session_id"}, "turn": {"session_id"},
+    "inbound": {"provider", "payload", "signature"},
+}
+
+
+def unavailable():
+    raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未配置有效的對話服務或渠道帳號")
+
+
+def dispatch(runtime, context, method, thread, action, body, key):
+    if not ((method == "GET" and action in _READS) or
+            (method == "POST" and action in _COMMANDS)):
+        raise _HttpError(404, "RESOURCE_NOT_FOUND", "未知對話操作")
+    if context.actor["actor_kind"] != "EMPLOYEE":
+        raise PermissionError
+    if runtime is None:
+        unavailable()
+    if method == "POST":
+        fields = _COMMANDS[action]
+        if action == "inbound" and "timestamp" in body:
+            fields = fields | {"timestamp"}
+        if set(body) != fields or any(
+                type(v) is not str or not v.strip() for k, v in body.items() if k != "expected_epoch"):
+            raise InvalidApplicationRequest("對話命令欄位不符")
+        if "expected_epoch" in body and (type(body["expected_epoch"]) is not int or body["expected_epoch"] < 1):
+            raise InvalidApplicationRequest("租約版本無效")
+        if action in {"claim", "release", "reply"} and not key:
+            raise InvalidApplicationRequest("缺少 Idempotency-Key")
+    try:
+        for value in [thread] + [body[k] for k in ("session_id", "causation_id") if k in body]:
+            if str(UUID(value)) != value:
+                raise ValueError
+        if action in {"claim", "release", "reply"} and str(UUID(key)) != key:
+            raise ValueError
+    except ValueError as exc:
+        raise InvalidApplicationRequest("需要標準 UUID") from exc
+    try:
+        if action == "inbound":
+            result = runtime.receive(context, thread, **body)
+            return (409 if result["outcome"] == "CONFLICT" else 202), result
+        if action == "turn":
+            return 200, runtime.run_turn(context, thread, **body)
+        return 200, runtime.workbench(context, thread, action, body, key)
+    except (Unavailable, CapabilityUnavailableError):
+        unavailable()
+    except InvalidApplicationRequest:
+        raise
+    except ScopeMismatchError as exc:
+        raise PermissionError from exc
+    except EnvelopeValidationError as exc:
+        raise InvalidApplicationRequest("渠道事件格式無效") from exc
+    except (ValidationError, ValueError, VoiceError) as exc:
+        raise _HttpError(409, "THREAD_CONFLICT", "對話狀態或證據不符，請重新讀取") from exc
+    except PermissionError:
+        raise
+    except (ConnectionError, TimeoutError, OperationalError) as exc:
+        raise _HttpError(503, "CHANNEL_UNAVAILABLE", "渠道暫時不可用，請先查核收據") from exc
+
+
+@dataclass(frozen=True)
+class ThreadRuntime:
+    connect: Callable
+    authorize: Callable
+    environment: str
+    channels: Callable | None = None
+    evidence: Callable | None = None
+    claims: Callable | None = None
+    replies: Callable | None = None
+    voice: Callable | None = None
+    turns: Callable | None = None
+    provider_allowed: Callable | None = None
+
+    def require_provider(self, conn, context, action, route):
+        if not route:
+            unavailable()
+        if self.environment == "PRODUCTION" and (
+            not self.provider_allowed or self.provider_allowed(conn, context, action, route) is not True
+        ):
+            unavailable()
+
+    def work_trace(self, context, work_id):
+        from .journey import trace
+        if context.actor["actor_kind"] != "EMPLOYEE":
+            raise PermissionError
+        try:
+            if str(UUID(work_id)) != work_id:
+                raise ValueError
+        except ValueError as exc:
+            raise InvalidApplicationRequest("工作識別無效") from exc
+        try:
+            with self.transaction(context, work_id, "work.trace") as conn:
+                view = trace(conn, context.tenant_id, work_id)
+                rows = conn.execute(
+                    "SELECT thread_id::text FROM thread_case WHERE tenant_id=%s AND case_id=%s ORDER BY thread_id",
+                    (context.tenant_id, view["case_id"])).fetchall()
+                view["threads"] = [tid for tid, in rows if self.authorize(conn, context, tid, "timeline") is True]
+                return view
+        except (ConnectionError, TimeoutError, OperationalError) as exc:
+            raise _HttpError(503, "CHANNEL_UNAVAILABLE", "工作追蹤暫時不可用") from exc
+
+    @contextmanager
+    def transaction(self, context, thread, action):
+        with self.connect() as conn, full_v1.store_transaction(
+            conn, tenant_id=context.tenant_id, actor_id=context.actor["actor_id"]
+        ):
+            if repository.scope(conn) != (context.tenant_id, self.environment):
+                raise PermissionError
+            if self.authorize(conn, context, thread, action) is not True:
+                raise PermissionError
+            yield conn
+
+    def workbench(self, context, thread, action, body, key):
+        with self.transaction(context, thread, action) as conn:
+            lease = ownership.locked_lease(conn, thread, required=action in {"claim", "release", "reply"})
+            history = text.load_text_thread_state(conn, thread_id=thread)
+            if not history["sessions"]:
+                raise PermissionError
+            if action in _READS:
+                return self.project(conn, context, history, lease, action)
+            if action in {"claim", "release"}:
+                actor = dict(tenant_id=context.tenant_id, id=context.actor["actor_id"])
+                event = ownership.LeaseEvent(event_id=key, thread=history["thread"],
+                    expected_epoch=body["expected_epoch"], actor=actor, attempt=lease["handoff_attempt"],
+                    kind="CLAIM" if action == "claim" else "RETURN")
+                reader = None
+                if action == "claim":
+                    if self.claims is None:
+                        unavailable()
+                    claim = self.claims(conn, context, event)
+                    if not claim:
+                        raise PermissionError
+                    source, accepted, connected, reader = claim
+                    event = replace(event, source=source, accepted_evidence=accepted, connected_evidence=connected)
+                result = ownership.apply_thread_event(conn, event, read_evidence=reader)
+                return dict(state=result["state"], owner_epoch=result["owner_epoch"])
+            if action == "reply":
+                return self.reply(conn, context, history, lease, body, key)
+            if action != "transfer" or self.voice is None:
+                unavailable()
+            session = next((s for s in history["sessions"] if s["session"]["id"] == body["session_id"]), None)
+            if not session or session["status"] != "ACTIVE" or not any(
+                    c["conversation"] == session["conversation"] and c["channel_type"] == "VOICE"
+                    for c in history["conversations"]):
+                raise PermissionError
+            route = self.voice(conn, context, session)
+            self.require_provider(conn, context, action, route)
+            gateway, destination = route
+        from connectors.voice_gateway.types import VerificationTier
+        resolved, _ = gateway._current(context.tenant_id, session["provider_session_ref"])
+        if (resolved.session_id != body["session_id"] or resolved.binding.thread_id != thread
+                or resolved.binding.conversation_id != session["conversation"]["id"]
+                or session.get("case", {}).get("id") != resolved.binding.case_id):
+            raise PermissionError
+        if self.environment == "PRODUCTION" and resolved.tier is not VerificationTier.REAL_MEDIA_CARRIER:
+            unavailable()
+        transfer = gateway.request_transfer(context.tenant_id, session["provider_session_ref"], destination)
+        return dict(state="REQUESTED", transfer_id=transfer.transfer_id) if transfer else dict(state="FAILED")
+
+    def project(self, conn, context, history, lease, action):
+        caps = context.capabilities
+        internal = "threads:internal" in caps
+        restricted = "threads:restricted" in caps
+        audio = restricted and "threads:audio" in caps
+        visible = {"traveler_visible"}
+        if internal:
+            visible.add("internal")
+        if restricted:
+            visible.add("restricted")
+        viewer = ViewerAccess(tenant_id=context.tenant_id, viewer_id=context.actor["actor_id"],
+            allowed_visibilities=frozenset(visible), can_view_internal_notes=internal,
+            can_view_pii="threads:pii" in caps, can_view_transcript="threads:transcript" in caps,
+            can_play_audio=audio, audio_access_purpose="CASE_REVIEW" if audio else None,
+            expires_at=context.expires_at)
+        if self.environment == "PRODUCTION" and not self.evidence:
+            unavailable()
+        evidence = dict(self.evidence(conn, context, history)) if self.evidence else {}
+        from services.conversations.transfer_evidence import read_transfer_connection_evidence
+        transfers = conn.execute("""SELECT DISTINCT ON (s.id) t.id::text FROM voice_transfer t
+            JOIN channel_session s ON (s.tenant_id,s.voice_id)=(t.tenant_id,t.session_id)
+            WHERE s.tenant_id=%s AND s.thread_id=%s AND t.status='CONNECTED'
+            ORDER BY s.id, t.updated_at DESC, t.created_at DESC, t.id DESC""",
+            (context.tenant_id, history["thread"]["id"])).fetchall()
+        evidence["connection_evidences"] = [
+            read_transfer_connection_evidence(conn, tenant_id=context.tenant_id, transfer_id=row[0])
+            for row in transfers]
+        timeline = project_workbench_timeline(history, viewer=viewer, environment=self.environment,
+            now=ownership.database_now(conn), lease=lease, **evidence)
+        if action == "timeline":
+            return timeline
+        if action == "audio":
+            return {"sessions": [{"session_id": s["session_id"], "audio": s["audio"]}
+                                 for s in timeline["sessions"] if "audio" in s]}
+        if action == "citations":
+            return {"citations": [dict(event_id=e["event_id"], links=e["evidence_links"])
+                                  for e in timeline["events"] if e["evidence_links"]]}
+        receipts = [e for e in timeline["events"] if e["event_type"] in {"TOOL_RECEIPT", "DELIVERY"}]
+        visible = [e["event_id"] for e in timeline["events"] if e["event_type"] in {"AI_RESPONSE", "HUMAN_RESPONSE"}]
+        if visible:
+            for reply, kind, payload in conn.execute("""SELECT aggregate_id::text,event_type,payload
+                FROM outbox_event WHERE tenant_id=%s AND aggregate_type='CustomerReplyDelivery'
+                AND aggregate_id=ANY(%s::uuid[]) AND event_type IN
+                ('Conversation.DeliveryAttemptRecorded','Conversation.DeliveryAttemptReconciled')
+                ORDER BY aggregate_id,sequence""", (context.tenant_id, visible)):
+                receipts.append(dict(reply_event_id=reply, event_type=kind,
+                    attempt_id=payload["attempt_id"], status=payload["status"], received_at=payload["received_at"]))
+        return {"receipts": receipts}
+
+    def reply(self, conn, context, history, lease, body, key):
+        if self.replies is None:
+            unavailable()
+        cause = next((e for e in history["events"] if e["event_id"] == body["causation_id"]), None)
+        if (not cause or cause["event_type"] != "INBOUND_MESSAGE" or not cause["case"]
+                or cause["visibility"] != "traveler_visible"):
+            raise PermissionError
+        if any(e["event_id"] == key for e in history["events"]):
+            raise ValueError("duplicate reply")
+        route = self.replies(conn, context, cause)
+        self.require_provider(conn, context, "reply", route)
+        if not conn.execute("""SELECT 1 FROM case_record
+                WHERE tenant_id=%s AND id=%s AND owner_revision=%s AND status='OPEN' FOR SHARE""",
+                (context.tenant_id, cause["case"]["id"], route.owner_revision)).fetchone():
+            raise PermissionError
+        now = ownership.database_now(conn)
+        result = text.record_text_human_reply_event(
+            adapter=route.adapter, thread=history, session_id=cause["session"]["id"],
+            event_id=key, causation_id=cause["event_id"], correlation_id=cause["correlation_id"],
+            actor_id=context.actor["actor_id"], owner_epoch=body["expected_epoch"],
+            owner_lease=lease, owner_revision=route.owner_revision, text=body["text"],
+            occurred_at=now, received_at=now, now=now, case_id=cause["case"]["id"],
+            content_ref_id=key, recipient_resolver=text.PostgresSessionRecipientResolver(conn), channel_opt_in=route.opt_in)
+        outcome = repository.append_event(conn, thread_id=history["thread"]["id"],
+            account_id=route.adapter.account_id, expected_revision=history["revision"], event=result.event)
+        if outcome != "CREATED":
+            raise ValueError("reply conflict")
+        # 保存內容與排隊均在本地交易內，不能把事件寫入當作已送達。
+        route.enqueue(conn, result)
+        return dict(event_id=key, status="QUEUED")
+
+    def receive(self, context, thread, provider, payload, signature, timestamp=None):
+        from services.conversations.durable import PersistentIdentityResolver
+        from services.conversations.ingress import receive_verified_inbound
+
+        if self.channels is None:
+            unavailable()
+        with self.transaction(context, thread, "inbound") as conn:
+            route = self.channels(conn, context, thread, provider)
+            self.require_provider(conn, context, "inbound", route)
+            now = ownership.database_now(conn)
+        if route.account.connector_account_id is None:
+            unavailable()
+        if route.account.tenant_id != context.tenant_id or route.account.environment != self.environment:
+            raise PermissionError
+        with self.connect() as conn:
+            resolver = PersistentIdentityResolver(conn, route.identity_ids)
+            if isinstance(route, SignedTextRoute):
+                receipt = route.receive(conn, thread=thread, provider=provider, payload=payload,
+                    signature=signature, timestamp=timestamp, now=now, resolver=resolver, inbox_id=str(uuid4()))
+            else:
+                if timestamp is not None:
+                    raise InvalidApplicationRequest("此渠道不接受額外時間戳記")
+                receipt = receive_verified_inbound(conn, adapter=_Ingress(self, context, thread, route),
+                    raw_event=(payload.encode("utf-8"), signature), resolver=resolver, inbox_event_id=str(uuid4()))
+        return dict(outcome=receipt.outcome, inbox_event_id=receipt.inbox_event_id)
+
+    def run_turn(self, context, thread, session_id):
+        """HTTP 與背景 worker 共用此方法。read 與模型只由可信組裝提供。"""
+        if self.turns is None:
+            unavailable()
+
+        def transaction():
+            return self.transaction(context, thread, "turn")
+
+        with transaction() as conn:
+            route = self.turns(conn, context, thread, session_id)
+            self.require_provider(conn, context, "turn", route)
+        options = dict(route)
+        reader = options.pop("read")
+        delivery = options.pop("delivery", None)
+
+        def read(conn):
+            if self.authorize(conn, context, thread, "turn") is not True:
+                raise PermissionError
+            self.require_provider(conn, context, "turn", route)
+            view = reader(conn)
+            b = view.binding
+            if (b["tenant_id"] != context.tenant_id or b["environment"] != self.environment
+                    or b["thread"]["id"] != thread or b["session"]["id"] != session_id):
+                raise PermissionError
+            return view
+
+        quote = options.pop("quote_request", None)
+        retrieval = options.pop("knowledge", None)
+        if quote or retrieval:
+            from services.conversations import knowledge
+            from services.execution.travel_tools import ReadTools
+
+            def current():
+                with transaction() as conn:
+                    _, snapshot, identity = agent._snapshot(conn, read)
+                    return snapshot, identity.now
+
+            def quote_request(binding):
+                if not quote:
+                    unavailable()
+                request = quote(binding)
+                if request is None:
+                    unavailable()
+                if self.environment == "PRODUCTION":
+                    for connector in (request.price_connector, request.inventory_connector):
+                        if not _production_account(connector):
+                            unavailable()
+                return request
+
+            if retrieval:
+                def access():
+                    # knowledge.search 會將 OSError（含 PermissionError）降為 UNKNOWN。
+                    # 本地授權明確拒絕時，保留 HTTP 的範圍錯誤。
+                    try:
+                        with retrieval.connector.session.command(retrieval.connector.selected) as ctx:
+                            if ctx.tenant != context.tenant_id or ctx.actor != context.actor["actor_id"]:
+                                raise PermissionError
+                            return knowledge.session_access(ctx, read=read, retrieval=retrieval.connector,
+                                                            predicate=retrieval.predicate)
+                    except PermissionError as exc:
+                        raise _HttpError(403, "SCOPE_DENIED", "目前身分沒有此工作範圍") from exc
+
+                options["read_tool"] = knowledge.read_tools(current=current, quote_request=quote_request,
+                    knowledge_access=access, connector=retrieval.connector, allow_evidence=retrieval.allow_evidence)
+            else:
+                options["read_tool"] = ReadTools(current, quote_request, unavailable, {})
+
+        result = agent.run_turn(transaction=transaction, read=read, **options)
+        if "receipt" in result:
+            return dict(receipt=result["receipt"], status=result["status"])
+        if result.get("tool") == "knowledge.search":
+            status = result["result"]["status"]
+            if status != "FOUND" or not retrieval:
+                return dict(status="UNKNOWN", tool="knowledge.search")
+            with retrieval.connector.session.command(retrieval.connector.selected) as ctx:
+                if (ctx.tenant != context.tenant_id or ctx.actor != context.actor["actor_id"]
+                        or self.authorize(ctx.conn, context, thread, "turn") is not True):
+                    raise PermissionError
+                event = retrieval.response(ctx, result)
+                if knowledge.append_response(ctx, read=read, retrieval=retrieval.connector,
+                        predicate=retrieval.predicate, turn=result, event=event) != "CREATED":
+                    raise ValueError("knowledge response conflict")
+            return dict(status=status, event_id=event["event_id"])
+        if delivery is None:
+            if result.get("tool") == "quote.lookup":
+                return dict(status="QUOTED", quote={k: result["result"][k] for k in (
+                    "product_id", "party_size", "total_amount_minor_units", "currency", "expires_at")})
+            return {"status": "DRAFT", "tool": result.get("tool")}
+        from services.conversations.delivery import submit_customer_reply
+        with transaction() as conn:
+            current, _, _ = agent._snapshot(conn, read)
+            if current.binding != result["binding"]:
+                raise PermissionError
+            request = delivery(conn, result)
+            if not conn.execute("""SELECT 1 FROM conversation_event WHERE tenant_id=%s AND thread_id=%s
+                AND session_id=%s AND id=%s AND event_type='AI_RESPONSE'
+                AND envelope->>'correlation_id'=%s AND envelope->'identity_grant'->>'id'=%s
+                AND envelope->>'owner_epoch'=%s""", (context.tenant_id, thread, session_id,
+                request["reply_event_id"], request["correlation_id"], current.binding["identity_grant"]["id"],
+                str(current.binding["owner_epoch"]))).fetchone():
+                raise PermissionError
+        with self.connect() as conn:
+            receipt = submit_customer_reply(conn, binding=current.binding, **request)
+        return dict(status=receipt.status, event_id=request["reply_event_id"])
+
+
+@dataclass(frozen=True)
+class _Ingress:
+    runtime: ThreadRuntime
+    context: object
+    thread: str
+    route: object
+
+    def verify_signature(self, raw_event):
+        return self.route.verify_signature(raw_event)
+
+    def normalize_event(self, verified_event):
+        return self.route.normalize_event(verified_event)
+
+    def resolve_channel_account(self, normalized):
+        account = self.route.resolve_channel_account(normalized)
+        if account != self.route.account:
+            raise PermissionError
+        return account
+
+    def persist_inbound(self, conn, *, normalized, account, resolver, inbox_event_id):
+        from services.conversations.inbound import receive_inbound_message
+        if (repository.scope(conn) != (account.tenant_id, account.environment)
+                or self.runtime.authorize(conn, self.context, self.thread, "inbound") is not True):
+            raise PermissionError
+        self.runtime.require_provider(conn, self.context, "inbound", self.route)
+        event = self.route.event(conn, normalized)
+        message = normalized.message
+        if (event["occurred_at"] != normalized.occurred_at or event["received_at"] != normalized.received_at
+                or event["case"] != dict(tenant_id=account.tenant_id, id=message.case_id)
+                or not conn.execute("""SELECT 1 FROM channel_session
+                    WHERE tenant_id=%s AND thread_id=%s AND id=%s AND conversation_id=%s AND account_id=%s""",
+                    (account.tenant_id, self.thread, event["session"]["id"], message.conversation_id,
+                     account.connector_account_id)).fetchone()):
+            raise PermissionError
+
+        def project(receipt):
+            repository.project_inbound_event(conn, thread_id=self.thread, account_id=account.connector_account_id,
+                inbox_event_id=receipt.inbox_event_id, raw_hash=normalized.raw_hash, event=event)
+
+        return receive_inbound_message(conn, resolver=resolver, message=message, inbox_event_id=inbox_event_id,
+            connector_account_id=account.connector_account_id, environment=account.environment,
+            producer=account.producer, raw_hash=normalized.raw_hash, raw_payload=normalized.raw_payload,
+            processed_at=ownership.database_now(conn), before_processed=project)
+
+    def acknowledge_provider(self, receipt):
+        self.route.acknowledge_provider(receipt)
+
+
+def _production_account(connector):
+    environment = getattr(getattr(connector, "account", None), "environment", None)
+    return isinstance(environment, str) and environment.upper() == "PRODUCTION"
+
+
+def create_application(*, sessions, repository, connector, threads, source_reader=None, ai_owner=None):
+    """正式組裝不載入 dev bootstrap、合成帳號或離線 provider。"""
+    from services.workbench.service import WorkbenchService
+    from services.workbench.repository import PostgresWorkbenchRepository
+    if (isinstance(sessions, StaticSessionResolver) or not callable(getattr(sessions, "resolve", None))
+            or threads.environment != "PRODUCTION" or not callable(threads.authorize)
+            or not callable(threads.provider_allowed) or not isinstance(repository, PostgresWorkbenchRepository)
+            or not repository._actor_id or not connector or not _production_account(connector)):
+        raise ValueError("需要正式登入與對話授權")
+
+    class BoundSessions:
+        def resolve(self, authorization):
+            context = sessions.resolve(authorization)
+            if context is None:
+                return None
+            if context.actor["actor_id"] != repository._actor_id or "journeys:offline" in context.capabilities:
+                raise PermissionError
+            return context
+
+    return Application(sessions=BoundSessions(), workbench=WorkbenchService(repository, connector),
+                       threads=threads, source_reader=source_reader, ai_owner=ai_owner)

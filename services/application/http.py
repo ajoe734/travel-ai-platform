@@ -118,6 +118,7 @@ class Application:
                  booking: Callable | None = None,
                  store_view: Callable | None = None,
                  journey: Callable | None = None,
+                 threads: Any | None = None,
                  notification_center: Callable[[str, str], list[Mapping[str, Any]]] | None = None) -> None:
         self._sessions, self._workbench, self._clock = sessions, workbench, clock
         self._traveler_work, self._source_reader, self._ai_owner = traveler_work, source_reader, ai_owner
@@ -125,6 +126,7 @@ class Application:
         self._booking = booking
         self._store_view = store_view
         self._journey = journey
+        self._threads = threads
         self._notification_center = notification_center
 
     def __call__(self, environ: Mapping[str, Any], start_response: Callable[..., Any]):
@@ -271,6 +273,16 @@ class Application:
         if method == "GET" and parts == ("healthz",):
             return 200, {"status": "ok"}
         context, query = self._context(environ), self._query(environ)
+        if len(parts) == 4 and parts[:2] == ("v1", "threads"):
+            from .threads import dispatch
+            self._require(context, "workbench:read", subject=_MERCHANT)
+            if method == "POST":
+                self._require(context, "workbench:write", subject=_MERCHANT)
+            if query:
+                raise InvalidApplicationRequest("對話不接受額外範圍")
+            return dispatch(self._threads, context, method, parts[2], parts[3],
+                            self._body(environ) if method == "POST" else {},
+                            environ.get("HTTP_IDEMPOTENCY_KEY"))
         if method == "GET" and parts == ("v1", "context"):
             return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind, "capabilities": sorted(context.capabilities)}
         if (method == "POST" and len(parts) == 4 and parts[:2] == ("v1", "refunds")
@@ -305,10 +317,12 @@ class Application:
             self._require(context, "workbench:read", subject=_MERCHANT)
             if method == "POST":
                 self._require(context, "workbench:write", subject=_MERCHANT)
-            if self._journey is None:
-                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝案件服務")
             if query:
                 raise InvalidApplicationRequest("不接受額外案件參數")
+            if self._journey is None:
+                if self._threads and parts[3] == "trace":
+                    return 200, self._threads.work_trace(context, parts[2])
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝案件服務")
             body = self._body(environ) if method == "POST" else {}
             return 200, self._journey(context, parts[2], parts[3], body, environ.get("HTTP_IDEMPOTENCY_KEY", ""))
         if method == "GET" and parts in {("v1", "workbench", "home"), ("v1", "works")}:
@@ -406,3 +420,11 @@ class Application:
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝收件服務")
             return 202, dict(self._inbound_event(context.tenant_id, self._body(environ)))
         raise _HttpError(404, "RESOURCE_NOT_FOUND", "找不到資源或目前無權存取")
+
+    def run_thread_worker(self, authorization: str, thread_id: str, session_id: str):
+        """每次喚醒重新解析授權。排程不保存 bearer，呼叫端須提供當次登入。"""
+        from .threads import dispatch
+        context = self._context({"HTTP_AUTHORIZATION": authorization})
+        self._require(context, "workbench:read", subject=_MERCHANT)
+        self._require(context, "workbench:write", subject=_MERCHANT)
+        return dispatch(self._threads, context, "POST", thread_id, "turn", {"session_id": session_id}, None)[1]

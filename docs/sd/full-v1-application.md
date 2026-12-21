@@ -56,3 +56,60 @@ Work 的建立、補件、決策與決策提交都直接委派 ENG-06 的正式 
 
 靜態驗證與測試分開報告；不得把 WSGI route 測試視為 PostgreSQL、瀏覽器、電話、渠道
 或上線驗收。
+
+## FV1-INTEGRATE-THREAD 共用對話入口 v1.1
+
+延伸 FV1-APP、FV1-INTEGRATE、ENG-06 與 AOH-03／05／06。以
+`7f3e3e76c8aa776c14d2815ba696a783f33bc141` 開工，保留 #27 草稿與結案歷史。
+規劃依據為 `20d55580c830a55f6616b92825ba7850fe0ca8d8` 第 18 章、UCV-05 至 10
+與該版 ADR 0007–0009。收件以目前 [ADR 0007](../adr/0007-canonical-inbound-conversation-projection.md)
+的一份 capture、同交易投影、提交後 ACK 為準。沿用既有框架與依賴，沒有新增 OSS。
+F01–F12、V1-AT-013 至 019、028 至 035、UCV-AT-001 至 012 仍須逐項驗收。
+
+### 受管組裝
+
+- [HTTP 契約](../../specs/full_v1/application/README.md) 的商家入口使用
+  `services.application.threads.create_application`。host 為登入者提供 actor 相符的
+  PostgresWorkbenchRepository 與已核准的正式 connector。SessionResolver 每次驗證登入、
+  有效期、撤權與據點。需要交還時另注入該店的 ai_owner 和 source_reader。
+  `ThreadRuntime.connect` 每次提供獨立閒置 app_role 連線。
+- `authorize(conn, context, resource_id, action)` 重新核對主線和涵蓋的案件，
+  work.trace 使用工作 ID。只接受明確 True。正式 `provider_allowed` 必須依據點、
+  帳號、操作、版本與當前能力證據檢查技術支援、有效授權、商家同意和營運可用性。
+  目錄缺件、環境不符或失效時拒絕。不得把模型參數當作目錄輸出。
+- `channels` 解析 SignedTextRoute 或已驗證來源的 adapter。後者由 _Ingress
+  在同一交易檢查 Session、帳號及主線，再經 receive_inbound_message 與
+  project_inbound_event 寫入。僅允許既有的可信繫結。原生媒體仍交 TravelGateway。
+  `voice` 供應同一 session 的 gateway 和目的地，轉接接通只認 PG 的可信證據。
+- `evidence` 每次提供保存、同意、錄音與可見狀態，正式缺件時停用投影。
+  `claims` 查詢認領、接通及來源憑據，`replies` 提供 adapter、owner_revision、
+  opt_in 與同交易的 enqueue。真人回覆從已驗簽收件重讀對象。認領回覆權後，
+  Work 執行權仍須經 take-over，交還經 release 與 return-to-ai 重讀人工更新。
+- `turns` 依已核對的 thread 與 session 提供 agent.run_turn 的 read、model、
+  holder 及既有領域 worker 組裝。read 必須於每次交易重建 View，售後另供獨立連線。
+  quote_request 提供指定價格及容量來源，KnowledgeRoute 以原 StoreSession 重驗來源並
+  寫入引用。可選的 delivery 在同交易寫入 AI_RESPONSE 並回傳固定嘗試識別與傳輸函式，
+  submit_customer_reply 在交易外投遞，查核沿用同一 attempt。未綁定外部投遞的回覆
+  不會標為已送達。操作復原見[開發驗證](../operations/full-v1-dev.md)。
+
+### 修復與驗證紀錄
+
+下列是開發檢查點。最終同版命令、退出碼、完整 SHA、CI run 與差異以本卡 PR 為準。
+HTTP 測試在程序內呼叫實際 WSGI，PG 在 hosted Ubuntu 的 PostgreSQL 16 執行。
+
+| 驗收或觸發情境 | 來源與位置 | 重現與修正 | 命令及證據 | 限制 |
+| --- | --- | --- | --- | --- |
+| application_path | Application、ThreadRuntime、test_thread_http.py、test_thread_knowledge.py | 開工版缺入口，3 個狀態測試失敗。改接收件、工具、引用、投遞與工作台 | python3 -m pytest tests/full_v1/application -q，修正後 exit 0。[PG](https://github.com/ajoe734/travel-ai-platform/actions/runs/50825181143) 五項新案例通過 | 模型、登入、引擎、供應商為合成邊界 |
+| channel_continuity | run_thread_worker、read_tool_receipts、RemedyRuntime | LINE 與電話讀同一來源事件。改期逾時後一次 submit、一次原鍵 lookup，重連不再派送 | 同上 hosted pytest tests/db -v，exit 0。後續斷線與完整交還見候選 PR | 未撥真實電話，未送真實訂單 |
+| environment_isolation | dispatch、ViewerAccess、submit_customer_reply | [舊版](https://github.com/ajoe734/travel-ai-platform/actions/runs/50823487310) 簽章拒絕誤回 503。分開處理權限與傳輸例外。[後續](https://github.com/ajoe734/travel-ai-platform/actions/runs/50824373346) 發現投影必須具名呼叫，測試須為實際投遞 actor 建立會員資格 | 兩次 PG exit 1。修正後 e2988df234f607a8b60bf3a315232b9bea30e07d 的 50825181143 為 1251 passed、1 xfailed、exit 0 | test_history_receipt_gap 為既有預期失敗，真實媒體與同意證據待 VOICE-E2E-TRAVEL-01 |
+
+[PR #406 退修](https://github.com/ajoe734/travel-ai-platform/pull/406#issuecomment-7916642731)基線為
+`6ea5885376c580c405111ecb1e508eb916a192ab`。以下記錄各修復前的窄測與修復位置。
+最終候選 SHA、完整命令與 hosted 結果沿用該 PR 的驗證紀錄。
+
+| Finding／驗收 | 正式呼叫與修改位置 | 修正前 → 修正後 | 回歸證據 | 限制 |
+| --- | --- | --- | --- | --- |
+| F1 application_path | WSGI → threads.dispatch | 3 種請求與範圍錯誤均誤回 409 → 分別回 400、400、403，一般衝突維持 409 | test_threads.py -k inbound，3 failed → 4 passed | 模擬渠道例外 |
+| F2 channel_continuity | ThreadRuntime.project → read_transfer_connection_evidence | 同一 CLOSED session 兩筆不同接通證據在 timeline_projection.py:942 拋 ValueError → 每個 session 依更新時間、建立時間、ID 降序選一筆並先讀完結果 | test_thread_http.py::test_transfer_uses_bound_live_session 核對四個 GET、最新引用與非即時連線 | 舊紀錄用合成列，新紀錄走 Gateway，PG 以同版 CI 為準 |
+| F3 environment_isolation | journeys trace → work_trace → transaction | 非員工進入連線，三種連線故障逸出 → 403、503 | test_threads.py -k work_trace，4 failed → 4 passed。test_work_trace_filters_threads_and_rechecks_work 驗證同案過濾與撤權 | PG 以同版 CI 為準 |
+| F4 environment_isolation | run_turn.read → View reader | 次級交易撤權後仍讀取 → 讀取前拒絕 | test_threads.py -k secondary，1 failed → 1 passed。test_http_citations 在 StoreSession 撤權時檢查零次檢索，復權後一次 | 單元模擬 Agent 呼叫，PG 模擬檢索引擎 |
