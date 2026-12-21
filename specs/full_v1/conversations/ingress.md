@@ -35,6 +35,9 @@ adapter 不得自行以記憶體去重或直接建立交易。
   mutation。這些操作仍由 execution policy、grant 與 business operation key 管理。
 - `Conversation.CustomerReplyRequested` 與每次
   `Conversation.DeliveryAttemptRecorded` outbox event 分離。
+  `queue_customer_reply` 亦必須收到與 Case/output 相符的 session-grant/thread binding，
+  在追加 intent 前重新讀取目前 grant 並確認 reply lease；只有 Case 或記憶體 resolver
+  的舊呼叫端會被拒絕。
   `services.conversations.delivery.submit_customer_reply` 保存 provider message、版本、
   retry key、payload hash、發生/接收時間與 correlation；`UNKNOWN` 僅記錄待查收據，
   不重送交易或推測 read。
@@ -49,7 +52,7 @@ adapter 不得自行以記憶體去重或直接建立交易。
 | --- | --- | --- | --- | --- |
 | `verified_ingress`：先驗證、持久化再 ACK | `services/conversations/ingress.py::{ChannelAdapter,receive_verified_inbound,receive_verified_text_inbound}`、`inbound.py::receive_inbound_message` | legacy text 改以 binding actor 進入 `store_transaction`；TEXT/VOICE synthetic adapter 共用 verify→normalize→account→persist→ACK，CONFLICT 永不 ACK | `/tmp/fv1-channels-ingress-venv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/delivery/ tests/full_v1/conversations/`，502 passed、Python 3.12，exit 0；`tests/full_v1/conversations/test_ingress.py` | adapter 真實簽章／語音 provider 與 hosted PG 未跑；本機未啟動服務。
 | `event_replay`：五欄 source key、hash 衝突、重啟與亂序 | `db/repository/outbox_inbox_repository.py::record_inbound_event`、`inbound.py`；migration 0005 unique/RLS/immutable trigger | 同 key/hash 回傳原 row；不同 hash append conflict 後 quarantine，不覆寫較新投影；新增正式 schema 的 TEXT/VOICE restart-equivalent replay/ACK 測試 | `tests/db/full_v1_conversations/test_inbound_receipt.py::test_shared_ingress_pg_replay_commits_before_ack`；本候選尚未在隔離 PG 執行 | 本 VM 沒有隔離 PG URL；並發、亂序不覆蓋 quote/proposal、跨渠道 canonical sequence 與舊 revision必須由同 SHA hosted DB CI 驗證，不能列為已通過。
-| `delivery_receipt`：response 與 attempt 分離，UNKNOWN 先查 | `services/conversations/delivery.py::submit_customer_reply` | 新增 revoked grant、stale owner epoch 阻止 provider callback；成功後將 UNKNOWN receipt 寫成獨立 attempt outbox fact | `/tmp/fv1-channels-ingress-venv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/delivery/test_customer_reply_delivery.py`，3 passed、Python 3.12，exit 0 | provider callback 與 PG/RLS grant/lease integration 未跑；真實渠道及 production acceptance 交 `VOICE-E2E-TRAVEL-01`/hosted workflow。
+| `delivery_receipt`：response 與 attempt 分離，UNKNOWN 先查 | `durable.py::queue_customer_reply`、`delivery.py::submit_customer_reply` | queue intent 沒有 current grant/thread owner binding 時拒絕；同 attempt id 改為讀既有 immutable receipt、絕不再送 provider；UNKNOWN 僅走 receipt lookup/reconciliation event。 | `/tmp/fv1-channels-ingress-venv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/conversations/ tests/full_v1/delivery/ tests/db/full_v1_conversations/test_inbound_receipt.py tests/db/full_v1_delivery/test_customer_reply_delivery_pg.py`：502 passed、9 skipped、Python 3.12，exit 0；新增 `test_customer_reply_delivery_pg.py` 走正式 schema、app_role/RLS、grant、lease、attempt replay。 | 本 VM 無隔離 PostgreSQL，9 個 DB case（含新增兩例）skip；hosted 同 SHA 必跑。provider callback 為合成 callback，真實渠道及 production acceptance 交 `VOICE-E2E-TRAVEL-01`。
 
 本文件只記錄共用 ingress 邊界與可重跑的程式依據；不將歷史報告、mock 或 HTTP ACK
 宣稱為真實供應商交付或正式交易完成。

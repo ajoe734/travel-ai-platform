@@ -1,0 +1,97 @@
+"""Formal app_role/RLS coverage for the customer-reply delivery boundary."""
+from __future__ import annotations
+
+from uuid import uuid4
+
+import psycopg
+import pytest
+
+from db.repository import full_v1
+from db.repository.full_v1 import thread_scope
+from db.seeds import full_v1 as seed
+from services.conversations.delivery import DeliveryReceipt, submit_customer_reply
+from tests.db.full_v1_authorization.test_identity_link_reader import _binding, _grant, _room
+
+
+def uid() -> str:
+    return str(uuid4())
+
+
+def ref(tenant_id: str, value: str) -> dict[str, str]:
+    return {"tenant_id": tenant_id, "id": value}
+
+
+@pytest.fixture
+def delivery_scope(conn, admin_database_url):
+    namespace, actor = uuid4(), uid()
+    with conn.transaction():
+        login = conn.execute("SELECT session_user").fetchone()[0]
+    with psycopg.connect(admin_database_url) as admin:
+        seed.baseline(admin, namespace)
+        seed.enroll(admin, namespace, actor, login)
+    x = seed.ids(namespace, "north")
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        thread = uid()
+        session, conversation = _room(conn, x, thread=thread)
+        link = _grant(conn, x, session=session, conversation=conversation)
+        binding = _binding(link, session=session, thread=thread)
+        binding.update(owner=ref(x["store"], actor), owner_epoch=1)
+        lease = {
+            "schema_version": "1.1", "tenant_id": x["store"], "thread": binding["thread"],
+            "owner": binding["owner"], "owner_epoch": 1, "state": "AI_ACTIVE",
+            "handoff_attempt": None, "accepted_evidence": None, "connected_evidence": None,
+            "expires_at": "2099-01-01T00:00:00Z",
+        }
+        thread_scope.append_lease(conn, lease, expected_epoch=0)
+    return actor, x, binding
+
+
+def test_delivery_rechecks_app_role_grant_and_lease_and_replays_attempt(conn, delivery_scope):
+    actor, x, binding = delivery_scope
+    reply, attempt, correlation = uid(), uid(), uid()
+    payload = {"text": "合成客服回覆"}
+    sent: list[str] = []
+
+    def provider() -> DeliveryReceipt:
+        sent.append("provider")
+        return DeliveryReceipt("DELIVERED", "provider-message-1", "mock-v1",
+                               "2026-12-21T10:00:01Z", "2026-12-21T10:00:02Z")
+
+    kwargs = dict(binding=binding, reply_event_id=reply, attempt_id=attempt,
+                  retry_key="retry-key-1", correlation_id=correlation, payload=payload,
+                  occurred_at="2026-12-21T10:00:00Z", submit=provider)
+    first = submit_customer_reply(conn, **kwargs)
+    assert first.status == "DELIVERED" and sent == ["provider"]
+    # Restart/retry with the same immutable attempt id reads the receipt.  It
+    # must not invoke the provider a second time.
+    assert submit_customer_reply(conn, **kwargs) == first
+    assert sent == ["provider"]
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        event = conn.execute(
+            "SELECT event_type,payload->>'provider_message_id',payload->>'retry_key' FROM outbox_event "
+            "WHERE tenant_id=%s AND id=%s", (x["store"], attempt),
+        ).fetchone()
+        assert event == ("Conversation.DeliveryAttemptRecorded", "provider-message-1", "retry-key-1")
+        # app_role deliberately has no UPDATE privilege on reply_lease; the
+        # production boundary uses the thread advisory lock instead.
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+            conn.execute("SELECT 1 FROM reply_lease WHERE tenant_id=%s FOR UPDATE", (x["store"],))
+
+
+def test_stale_reply_lease_denies_provider_before_submit(conn, delivery_scope):
+    actor, x, binding = delivery_scope
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        thread_scope.append_lease(conn, {
+            "schema_version": "1.1", "tenant_id": x["store"], "thread": binding["thread"],
+            "owner": binding["owner"], "owner_epoch": 2, "state": "HUMAN_ACTIVE",
+            "handoff_attempt": ref(x["store"], uid()), "accepted_evidence": ref(x["store"], uid()),
+            "connected_evidence": ref(x["store"], uid()), "expires_at": "2099-01-01T00:00:00Z",
+        }, expected_epoch=1)
+    sent: list[str] = []
+    with pytest.raises(PermissionError, match="reply lease"):
+        submit_customer_reply(
+            conn, binding=binding, reply_event_id=uid(), attempt_id=uid(), retry_key="retry-key-2",
+            correlation_id=uid(), payload={"text": "不可送出"}, occurred_at="2026-12-21T10:00:00Z",
+            submit=lambda: sent.append("provider"),
+        )
+    assert sent == []

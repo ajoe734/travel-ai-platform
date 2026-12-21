@@ -326,19 +326,23 @@ def test_return_resume_and_customer_replies_use_real_work_order_and_outbox(conn,
         assert plan is not None and plan.pending_checks == ("booking:unknown",)
         assert plan.context == (ContextItem(work_id, "WORK", True),)
         output = AiOutput(tenant_a, case_id, "REPLY", "order-turn", returned.version)
-        order_text = queue_customer_reply(
-            conn, subject=subject, output=output, resolver=resolver, event_id=str(uuid.uuid4()),
-            occurred_at="2026-12-20T00:02:00+00:00",
-            reply_kwargs={"locale": "zh-TW", "purpose": "ORDER_TERMS", "order_id": order_id,
-                          "scale_for": lambda currency, ref: 0},
-        )
-        assert order_text is not None and "TWD 2480" in order_text
-        complaint_text = queue_customer_reply(
-            conn, subject=subject, output=AiOutput(tenant_a, case_id, "REPLY", "complaint-turn", returned.version),
-            resolver=resolver, event_id=str(uuid.uuid4()), occurred_at="2026-12-20T00:03:00+00:00",
-            reply_kwargs={"locale": "zh-TW", "purpose": "COMPLAINT", "scale_for": lambda *_: 0},
-        )
-        assert complaint_text is not None and "訂單號" in complaint_text
+        # A Case/identity snapshot alone is deliberately insufficient after
+        # UCV-06: a reply intent also needs the current channel session grant
+        # and thread reply lease binding.
+        with pytest.raises(PermissionError, match="reply binding"):
+            queue_customer_reply(
+                conn, subject=subject, output=output, resolver=resolver, event_id=str(uuid.uuid4()),
+                occurred_at="2026-12-20T00:02:00+00:00",
+                reply_kwargs={"locale": "zh-TW", "purpose": "ORDER_TERMS", "order_id": order_id,
+                              "scale_for": lambda currency, ref: 0},
+            )
+        with pytest.raises(PermissionError, match="reply binding"):
+            queue_customer_reply(
+                conn, subject=subject,
+                output=AiOutput(tenant_a, case_id, "REPLY", "complaint-turn", returned.version),
+                resolver=resolver, event_id=str(uuid.uuid4()), occurred_at="2026-12-20T00:03:00+00:00",
+                reply_kwargs={"locale": "zh-TW", "purpose": "COMPLAINT", "scale_for": lambda *_: 0},
+            )
         apply_handoff(
             conn, event=HandoffEvent(tenant_a, case_id, str(uuid.uuid4()), "TAKEOVER", 2), work_id=work_id,
             owner={"actor_kind": "HUMAN", "actor_id": staff_id}, occurred_at="2026-12-20T00:04:00+00:00",
@@ -352,4 +356,4 @@ def test_return_resume_and_customer_replies_use_real_work_order_and_outbox(conn,
             "SELECT event_type FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s "
             "AND event_type='Conversation.CustomerReplyRequested' ORDER BY sequence", (tenant_a, case_id),
         ).fetchall()
-        assert reply_events == [("Conversation.CustomerReplyRequested",), ("Conversation.CustomerReplyRequested",)]
+        assert reply_events == []
