@@ -8,7 +8,7 @@
 
 | 驗收項 | 實作與觸發情境 | 可重跑證據及限制 |
 | --- | --- | --- |
-| voice_binding | services/voice/gateway.py 的 connect、ingest、reconnect 逐次比對已准入 route。gateway_store.py 的 _lock 核對 Thread、channel_session、voice_session、session_grant 與最新 identity_link。會話代次、Gateway owner epoch 和 Thread lease 分開。非同步附件仍走 receive_asynchronous_media。 | test_travel_gateway.py 的 foreign_event、identity_switch 和 reconnect。正式 PG 的原生電話 transport 受 0006 限制，見下。 |
+| voice_binding | services/voice/gateway.py 的 connect、ingest、reconnect 逐次比對已准入 route。gateway_store.py 的 _lock 核對 Thread、channel_session、voice_session、session_grant 與最新 identity_link。會話代次、Gateway owner epoch 和 Thread lease 分開。非同步附件仍走 receive_asynchronous_media。 | test_travel_gateway.py 的 foreign_event、identity_switch 和 reconnect。正式 PG 的兩種電話綁定與降版見末節 0016 回歸。 |
 | barge_in | Gateway 停止舊回覆，record 中斷未播完的播放，_turn 拒絕被插話取代的回合。correct 才提高需求版本。訂位須再經 booking_confirmation、verify_consent 與可信決策快照，含日期時區、總價幣別與完整退改條件。人工未接沿用 transfer_followup。接通須保存真實橋接證據，交還須核對相同 transfer、已驗證 PBX CLAIM、登入者 RETURN 及五類 RESUME 讀取。 | test_travel_gateway_pg.py 覆蓋等候、改口、未接、接通、交還及重連。Thread 服務負責驗證並寫入 REQUEST、CLAIM，attempt 使用本地 transfer UUID。暫停授權時拒絕接手。 |
 | media_rights | 告知和錄音決定分開。拒錄仍可通話。語音回合的逐字稿參照需同時符合 Gateway 與 Travel 政策。VoiceGateway.Media outbox 只留識別、語言、可信度、時序與收據關聯，不存原文或音檔。播放時由 access 重讀當前角色、用途、案件、保留期限與錄音狀態。付款僅由既有安全連結流程處理。 | test_separate_media_rights、test_denied_recording_live_turn_and_barge_in。未連真實音檔庫。 |
 | gateway_tests | gateway_tools 投影共用目錄，所有業務工具進入 run_turn。Thread.ToolResult 與 TOOL_RECEIPT 由原執行層寫入。語音回傳同一 receipt_id、結果與 call_id。UNKNOWN 保持未知。斷線後文字端只用 receipt.lookup。 | test_receipt_survives_barge_in_and_reconnect 模擬 PG snapshot。test_voice_submission_then_line_lookup_reads_same_receipt 使用正式 repository、合成售後來源、WebRTC 契約握手，檢查 LINE 的 receipt 與一次 submit。 |
@@ -17,7 +17,7 @@
 
 開發環境 Linux、Python 3.12、db/requirements.txt。執行 python3 scripts/validate_repository.py、python3 -m pytest tests --ignore=tests/db -q、python3 -m pytest tests/full_v1/voice -q、git diff --check。Hosted Ubuntu 24.04 依 repository-validation.yml 執行 PostgreSQL 16 migration lifecycle 及 pytest tests/db -v。版本、退出碼及實測計數隨同一 SHA 的分支檢查及機器交接紀錄核對。先前 anchor 的檢查不代替後續版本。
 
-- 0006_voice_multimedia_handoff.up.sql 的 voice_session.transport 限 WEBRTC、SIP_TEST。GatewayStore 嚴格比對原生 transport，拒絕將 SIP_TRUNK 或 PBX_ARI_EXTERNAL_MEDIA 冒充其中任一值。需 Supervisor 指定 migration 單一寫入者及版號，才可開通原生電話落庫。預設 connector 拒絕未配置 WebRTC 和 SIP；測試注入 MOCK 能力，只驗契約。
+- 0006_voice_multimedia_handoff.up.sql 的 voice_session.transport 限 WEBRTC、SIP_TEST。GatewayStore 嚴格比對原生 transport，拒絕將 SIP_TRUNK 或 PBX_ARI_EXTERNAL_MEDIA 冒充其中任一值。0016 僅擴充傳輸值，正式電話准入仍需完成供應商驗收。預設 connector 拒絕未配置 WebRTC 和 SIP；測試注入 MOCK 能力，只驗契約。
 - VOICE-E2E-TRAVEL-01 需取得書面重用授權、測試租戶與角色、商家同意和保留政策、實名測試號碼與 carrier trunk、PJSIP 及 ARI/ExternalMedia 端點、真人佇列、WebRTC 信令與 ICE/TURN、原生雙工 provider 帳號及可追溯媒體證據。分環境核實編解碼、時序、重撥、拒錄、播放與實際轉接。SIP_TEST、loopback 和合成接聽不能列為真實驗收。
 - 未部署，未操作真實交易。沿用既有版本與授權邊界，未新增執行成本。真實通話、媒體與儲存費率待供應商核實。退出時停用新准入並保留原 Thread、收據與查核，恢復時重驗授權及原操作，禁止重送。Gateway 的連線狀態仍由原邊界在程序內管理，程序重啟後需重新驗身，不得由歷史紀錄推定仍在通話。
 
@@ -37,7 +37,7 @@ e3f05b7ca990c49acb59e423ba16b030b11a08f5 加入 tests/full_v1/voice/test_native_
 
 合成 repository 回應驗證原值傳入、同一 session 重播、拒絕跨傳輸類型與未綁定電話。/tmp/fvenv/bin/python -m pytest tests/full_v1/voice -q --disable-warnings 共 164 passed，退出 0。tests/db/full_v1_voice/test_thread_binding.py 另檢查 WEBRTC 重播不能改成任一電話類型。此項可以在 0015 執行。首次電話 INSERT 仍會被 0006 的 CHECK 拒絕，交易回滾。待共用檔 owner 擴充限制、核對含電話資料時拒絕降版，並在正式 PG 測兩種電話建立及重播後才可開通。
 
-### 0015 正式資料庫首次電話寫入失敗（voice_binding，待修）
+### 0015 正式資料庫首次電話寫入失敗（voice_binding，0016 修復前）
 
 0fd8ccae89221011189d27a24079cd1ee220b333 只以合成 repository 驗證電話正向流程。03df5d79008b8ab44723f43e2b329a17ecabba52 新增 tests/db/full_v1_voice/test_thread_binding.py 的 test_native_phone_persists_and_replays_without_transport_substitution。[Hosted PG16 job](https://github.com/ajoe734/travel-ai-platform/actions/runs/50790720161/job/156739993202) 在 Ubuntu 24.04 以 pytest tests/db -v 跑正式 migration、合成租戶及 VoiceService.create_thread_bound_session → bind_voice_session → voice_repository.create_session。SIP_TRUNK 與 PBX_ARI_EXTERNAL_MEDIA 均在首次 INSERT 觸發 voice_session_transport_check。兩例都先確認 savepoint 回滾後 VoiceSession、ChannelSession、Thread 為零，Case 和 Order 數量不變，再重拋原始 CheckViolation。跨交易重播及禁止替換 transport 的後續斷言尚未執行。
 
@@ -63,7 +63,7 @@ e3f05b7ca990c49acb59e423ba16b030b11a08f5 加入 tests/full_v1/voice/test_native_
 
 合併 dev 5f07dc518ec3510252db32407f8b8ded32498b96 後，7329075f9bbc09db69607ea31bb98d1123dcde52 在 Linux Python 3.12.3 執行 /tmp/fvenv/bin/python -m pytest tests/full_v1/voice tests/full_v1/conversations -q --disable-warnings，655 passed、0 failed、0 skipped。python3 scripts/validate_repository.py 和 git diff origin/dev...HEAD --check 均退出 0。未測真實提交失聯、電信媒體或部署。
 
-### 共用 migration 尚未納入（voice_binding）
+### 0016 納入前的重現（voice_binding）
 
 cdfea3a27c241f8be574b85c404f4a8b1d8abc0d 的 [PG16 job](https://github.com/ajoe734/travel-ai-platform/actions/runs/50798130756/job/156765094441) 執行 pytest tests/db -v，1188 passed、4 failed、1 xfailed、0 skipped，退出 1。兩種原生電話首次 INSERT 遭 0006 限制拒絕。另兩例在 migrate.upgrade 回傳空清單時停止。dev 5f07dc518ec3510252db32407f8b8ded32498b96 仍缺 0016，待 Supervisor 協調 migration 與工作流版數的單一寫入者。原生電話重播、禁止替換、舊資料降版和含電話拒絕降版仍待正式 PG 驗證。
 
@@ -74,3 +74,18 @@ cdfea3a27c241f8be574b85c404f4a8b1d8abc0d 的 [PG16 job](https://github.com/ajoe7
 9e1da227e9d80d44733baf08f75eee858bbf5b50 的 TravelGateway.recording 在已驗證路由的 REVOKED 請求失敗時讀回 Gateway 狀態。若先前仍錄音或保存逐字稿，以 POLICY_DISABLED 停止保存並清除 manifest 參照，保留即時通話及原始錯誤。資料庫撤回紀錄仍須另行查核。同檔 `-q --disable-warnings` 共 14 passed、0 failed、0 skipped，退出 0。使用實際 VoiceGatewayBoundary，模擬資料庫邊界，未接電信或真實媒體。
 
 同一基線的 [PG16 job](https://github.com/ajoe734/travel-ai-platform/actions/runs/50799643441/job/156770198307) 為 1191 passed、4 failed、1 xfailed、0 skipped，退出 1。voice_binding 仍缺共用 migration，兩種電話各有首次寫入及升級版號檢查失敗。dev 1bc41ea0325f15489697ee1978a99b8f9d5929ae 仍止於 0015。
+
+### 0016 回歸（voice_binding）
+
+依本卡新增寫入範圍保留 0006，新增 db/migrations/0016_voice_transport.up.sql 和 .down.sql。兩個方向都在同一 ALTER TABLE 取代並驗證 voice_session_transport_check。降版遇到不相容的通話，PostgreSQL 拒絕整個變更，db.migrate.downgrade 不會執行後續版本刪除。保留 0016 和原始通話供查核，不可改寫成 SIP_TEST。repository-validation.yml 空庫與重建兩處均核對 16 版。
+
+原提交 abf94d3de503a265e33bff0d87fb5d96c4900ad6 的 [PG16](https://github.com/ajoe734/travel-ai-platform/actions/runs/50801412892/job/156776199370) 為 1191 passed、4 failed。正常合併 dev 248fb996b20d5be68c51745360829a13e1599fac 後，98b57ddcc9801e0df8146b7dd475483b7a189b46 的 [重現](https://github.com/ajoe734/travel-ai-platform/actions/runs/50803400624/job/156782966835) 為 1196 passed、4 failed。兩次皆退出 1。
+
+修復提交 609c8ae921f37b939766a8b31c5076146aa76e78 在 Ubuntu 24.04、Python 3.12.3、PG16 的 [pytest tests/db -v](https://github.com/ajoe734/travel-ai-platform/actions/runs/50803519086/job/156783373625) 為 1200 passed、0 failed，退出 0。三次皆 0 skipped、1 xfailed，唯一預期失敗是 tests/db/full_v1_acceptance/test_transfer_timeline_evidence.py 的 test_history_receipt_gap，工作台歷史接通收據仍未驗收。
+
+| tests/db/full_v1_voice/test_thread_binding.py | 修復前 | 修復後，SIP_TRUNK 和 PBX_ARI_EXTERNAL_MEDIA 各一例 |
+| --- | --- | --- |
+| test_native_phone_persists_and_replays_without_transport_substitution | 兩例首次 INSERT 遭 0006 拒絕 | 兩例 PASSED。跨交易取得同一 session，拒絕其他三種傳輸，案件和訂單數不變。 |
+| test_populated_voice_upgrade_and_refused_downgrade | 兩例升版回傳空清單 | 兩例 PASSED。保留 WEBRTC 和 SIP_TEST 降至 0015，拒絕電話後再升版。寫入電話後降版觸發指定 CHECK，三表快照和版本不變，原通話可重播。 |
+
+同版 [lifecycle](https://github.com/ajoe734/travel-ai-platform/actions/runs/50803519086/job/156783373605) 依序核對 16 → 0 → 16，[非 DB](https://github.com/ajoe734/travel-ai-platform/actions/runs/50803519086/job/156783373183) 4011 passed。Linux Python 3.12.3 本機執行 `/tmp/fvenv/bin/python -m pytest tests/full_v1/voice tests/full_v1/conversations -q --disable-warnings` 為 657 passed，均 0 failed、0 skipped。`python3 scripts/validate_repository.py` 和 `git diff origin/dev...HEAD --check` 均退出 0。開頭驗收表的 barge_in、media_rights 和 gateway_tests使用 test_travel_gateway_pg.py 五例，均 PASSED，供應商回應為合成資料。最終候選同版檢查另見 PR 與 handoff。
