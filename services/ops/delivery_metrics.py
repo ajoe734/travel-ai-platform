@@ -1,4 +1,4 @@
-"""從正式通知回執重播量測去識別化投遞延遲，完全唯讀。"""
+"""從正式通知回執重播量測去識別化派送次數與投遞延遲，完全唯讀。"""
 from __future__ import annotations
 
 from collections import Counter
@@ -21,6 +21,8 @@ class DeliveryMetrics:
     delivery_latency_seconds_total: float = 0
     receipt_observation_delay_seconds_total: float = 0
     exclusions: tuple[tuple[str, int], ...] = ()
+    initial_dispatches: int = 0
+    resends: int = 0
 
     @property
     def average_delivery_latency_seconds(self) -> float | None:
@@ -122,6 +124,8 @@ def _delivery_sample(conn: Any, tenant_id: str, replay: Any) -> tuple[float, flo
 def measure_delivery_metrics(conn: psycopg.Connection, *, tenant_id: str) -> DeliveryMetrics:
     """在既有 tenant_transaction 中從正式 replay 量測該租戶，且不寫入任何資料表。
 
+    每筆通知的首個已核對 DISPATCH 計為首次派送，其餘各計一次補送。
+    派送次數不受延遲樣本資格影響。
     發送時間以已綁定 dispatch attempt 的 ``started_at`` 為準；實際送達時間只採
     已採信 ``DELIVERED`` receipt 的 ``delivered_at``；回執觀測延遲是 inbox 的
     ``received_at - delivered_at``。缺少任一時間、未歸屬／隔離、重複 attempt 或時間
@@ -139,10 +143,15 @@ def measure_delivery_metrics(conn: psycopg.Connection, *, tenant_id: str) -> Del
     ).fetchall()
     exclusions: Counter[str] = Counter()
     latency_total = observation_total = 0.0
+    initial_dispatches = resends = 0
     valid = 0
     for (notification_id,) in notifications:
         try:
             replay = replay_notification(conn, tenant_id=tenant_id, notification_id=notification_id)
+            attempts = len(replay.state.attempts)
+            if attempts:
+                initial_dispatches += 1
+                resends += attempts - 1
             sample = _delivery_sample(conn, tenant_id, replay)
         except ValueError:
             exclusions["unreadable_replay"] += 1
@@ -156,6 +165,8 @@ def measure_delivery_metrics(conn: psycopg.Connection, *, tenant_id: str) -> Del
         observation_total += observation_delay
     return DeliveryMetrics(
         notifications_considered=len(notifications),
+        initial_dispatches=initial_dispatches,
+        resends=resends,
         valid_delivery_samples=valid,
         delivery_latency_seconds_total=latency_total,
         receipt_observation_delay_seconds_total=observation_total,
