@@ -143,13 +143,13 @@ def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn,
             "owner_epoch": 1,
         }
         wrong_tool = execution_repository.create_execution_task(
-            conn, tenant_id=ids["store"], task_id=uid(), work_id=work_id, kind="SINGLE",
+            conn, tenant_id=ids["store"], task_id=uid(), work_id=work_id, kind="ACTION",
             operation="booking.cancel", business_key=task["business_key"], request_hash="b" * 64,
             request_snapshot={"voice_gateway_receipt_binding": receipt_binding},
             postcondition_version="1", postcondition={},
         )
         wrong_key = execution_repository.create_execution_task(
-            conn, tenant_id=ids["store"], task_id=uid(), work_id=work_id, kind="SINGLE",
+            conn, tenant_id=ids["store"], task_id=uid(), work_id=work_id, kind="ACTION",
             operation="booking.create", business_key="booking:create:other", request_hash="c" * 64,
             request_snapshot={"voice_gateway_receipt_binding": receipt_binding},
             postcondition_version="1", postcondition={},
