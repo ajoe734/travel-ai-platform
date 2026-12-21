@@ -418,3 +418,11 @@ class Application:
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝收件服務")
             return 202, dict(self._inbound_event(context.tenant_id, self._body(environ)))
         raise _HttpError(404, "RESOURCE_NOT_FOUND", "找不到資源或目前無權存取")
+
+    def run_thread_worker(self, authorization: str, thread_id: str, session_id: str):
+        """每次喚醒重新解析授權。排程不保存 bearer，呼叫端須提供當次登入。"""
+        from .threads import dispatch
+        context = self._context({"HTTP_AUTHORIZATION": authorization})
+        self._require(context, "workbench:read", subject=_MERCHANT)
+        self._require(context, "workbench:write", subject=_MERCHANT)
+        return dispatch(self._threads, context, "POST", thread_id, "turn", {"session_id": session_id}, None)[1]

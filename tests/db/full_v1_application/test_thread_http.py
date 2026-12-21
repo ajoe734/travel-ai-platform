@@ -109,7 +109,7 @@ def test_line_voice_http_replay_takeover(conn, stores, app_database_url):
     assert status == 200 and timeline["header"]["revision"] == 3
     assert [e["sequence"] for e in timeline["events"]] == [1, 3]
     assert request("timeline", token="south")[0] == 403
-    assert request("audio")[1]["sessions"][0]["audio"]["status"] != "PLAYABLE"
+    assert request("audio")[1]["sessions"][0]["audio"]["access_status"] != "PLAYABLE"
     assert request("receipts") == (200, {"receipts": []})
     assert request("citations") == (200, {"citations": []})
     assert request("claim", {"expected_epoch": 2}, headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403
@@ -120,3 +120,74 @@ def test_line_voice_http_replay_takeover(conn, stores, app_database_url):
         200, {"state": "AI_RESUME_PENDING", "owner_epoch": 4})
     sessions.revoke("merchant")
     assert request("timeline")[0] == 401
+
+
+def test_voice_reschedule_timeout_then_line_worker(conn, stores, app_database_url):
+    """已核准改期，電話執行逾時後由 LINE 查原操作，重建 worker 不重派。"""
+    from db.repository.full_v1.thread_scope import issue_grant
+    from services.aftercare.service import operation_key
+    from services.aftercare.thread_tools import RemedyRuntime
+    from services.conversations.agent import View
+    from services.conversations.context import read_tool_receipts
+    from tests.db.full_v1_aftercare.test_thread_tools_pg import prepare
+    from tests.db.full_v1_schema.test_thread import grant
+
+    actor, x, _ = stores
+    source, selected, owner, _ = prepare(conn, stores, "RESCHEDULE")
+    line = selected.binding
+    thread = line["thread"]["id"]
+    tenant = x["store"]
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        sid, _, conversation = room(conn, x, "VOICE", thread, [x["case"]])
+        link = grant(conn, x, sid, conversation, source.subject["actor_id"])
+        link.update(purpose="RESCHEDULE", identity_grant=ref(x, uid()),
+                    challenge=dict(link["challenge"], challenge=ref(x, uid())))
+        issue_grant(conn, link, session_id=sid)
+        voice = dict(line, session=ref(x, sid), conversation=ref(x, conversation),
+                     identity_grant=link["identity_grant"], channel_identity=link["identity"]["channel_identity"])
+    chosen = replace(selected, binding=voice)
+    plan = source.approved["plan"]
+    key = operation_key(plan["order"], "RESCHEDULE", plan["source"])
+    tool = "aftercare.reschedule.propose"
+    proposal = dict(schema_version="1.1", tenant_id=tenant, binding=voice, proposal=ref(x, chosen.preview),
+                    proposal_revision=1, request_hash=chosen.digest, expires_at=plan["source"]["expires_at"],
+                    output=dict(tool=tool))
+    origin = dict(schema_version="1.0", tenant_id=tenant, source=ref(x, x["source"]), account=ref(x, x["account"]),
+                  scope=ref(x, tenant), external_ref="mock", observed_at="2026-01-01T00:00:00Z",
+                  source_revision="1", usage="ACTIVE", purpose="RESCHEDULE")
+    operation = dict(schema_version="1.0", tenant_id=tenant, actor=owner["owner"], ownership=owner,
+                     task=ref(x, uid()), resource=voice["resource"], target_revision=plan["order"]["revision"],
+                     demand_revision=1, operation="aftercare.reschedule", business_key=key, request_hash=chosen.digest,
+                     policy_version="v1", source=origin)
+    source.replies = ["TIMEOUT", "SUCCEEDED"]
+    path = f"/v1/threads/{thread}/turn"
+
+    def build(connection):
+        source.conn = connection
+
+        def options(_, ctx, tid, session):
+            def read(c):
+                from services.conversations.text import load_text_thread_state
+                revision = load_text_thread_state(c, thread_id=tid)["revision"]
+                binding = dict(voice if session == sid else line, thread_revision=revision)
+                rows = read_tool_receipts(c, binding)
+                return View(binding, [], [] if rows else [proposal], rows, operation if not rows else None)
+
+            return dict(read=read, model=lambda _: dict(tool=tool if session == sid else "receipt.lookup"),
+                        holder="worker", aftercare=RemedyRuntime(connection, actor, source, source,
+                                                               lambda *_: (chosen, owner, True)))
+
+        runtime = ThreadRuntime(lambda: db.connect(app_database_url), lambda *_: True, "MOCK", turns=options)
+        return Application(sessions=StaticSessionResolver({"merchant": login(x, actor)}), workbench=None, threads=runtime)
+
+    status, initial, _ = call(build(conn), "POST", path, body=dict(session_id=sid))
+    assert status == 200 and initial["status"] == "UNKNOWN"
+    with db.connect(app_database_url) as fresh:
+        app = build(fresh)
+        final = app.run_thread_worker("Bearer merchant", thread, line["session"]["id"])
+        assert final["status"] == "SUCCEEDED"
+        assert call(app, "POST", path, body=dict(session_id=line["session"]["id"]))[:2] == (200, final)
+        with full_v1.store_transaction(fresh, tenant_id=tenant, actor_id=actor):
+            assert fresh.execute("SELECT id::text,state FROM remedy_action WHERE tenant_id=%s AND business_key=%s",
+                                 (tenant, key)).fetchall() == [(operation["task"]["id"], "SUCCEEDED")]
+    assert source.calls == [("submit", key), ("lookup", key)]
