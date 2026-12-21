@@ -23,11 +23,11 @@
 | --- | --- | --- |
 | F1 共用 gateway 修復已接回 | parent task `next` 記錄 stable `execution_ref`／validated alias 的重用查核；PR #327 head 為 `4d780c02...` | 不要以舊 `21ddacb2` 或本 helper 的舊定位重新阻擋 parent。 |
 | 同 SHA 已有實作驗證 | PR #327 push run `50747249124` 的 `validate`、`db-migration-lifecycle`、`db-repository-tests` 均為 success | 這是候選 `4d780c02...` 的 CI 證據，不移植到本 helper 或舊 candidate。 |
-| 尚未完成的 integration gate | PR #327 的 pull-request run `50747256195` 尚 queued；PR 尚 open，`mergeStateStatus=UNSTABLE` | GitHub bus 應收錄這個同 SHA PR workflow 結果，通過後依一般 merge lifecycle 推進；沒有新的 owner-side 程式修復。 |
+| integration gate 已解除 | PR #327 的 pull-request run `50747256195` 在 `2026-12-21T07:14:55Z` 完成；`validate`、`db-migration-lifecycle`、`db-repository-tests` 均為 success（同 SHA `4d780c02...`） | 父卡已具備同 SHA review 與完整 CI；剩餘動作僅是 GitHub bus 的 merge／acceptance lifecycle，沒有待修 blocker 或 owner-side 程式工作。 |
 | 本 helper PR #350 的 failure | `1ee202c...` 仍從修復前 gateway 基線執行 validate；run `50746673989` 的 failure 是舊 `RECEIPT_MISSING` 回歸 | 該文件 PR 的失敗不能推翻 parent 新候選的綠色 run，也不構成 parent dependency；本文件只保留診斷歷史。 |
 
 本 dispatched worker 不跨 task 改寫 parent machine truth。Parent 的 concrete unblocked
-next step 已在其 task `next` 指向 PR #327 同 SHA PR workflow 及 merge；Supervisor／GitHub
+next step 已完成同 SHA PR workflow，現僅指向 PR #327 的 merge／acceptance；Supervisor／GitHub
 bus 依該 lifecycle 更新即可。
 
 ## 最小重現與定位
