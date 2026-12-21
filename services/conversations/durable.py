@@ -292,19 +292,18 @@ def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resol
     cannot provide the signed session/grant/thread binding is not allowed to
     queue an AI reply.
     """
-    # The Case row serializes a reply against a concurrent human take-over.
-    state = read_handoff_state(conn, tenant_id=output.tenant_id, case_id=output.case_id, for_update=True)
+    # This is only a render-time snapshot.  Do not take the Case lock here:
+    # commit_ai_reply deliberately takes the thread advisory lock first and
+    # then locks the Case, matching append_event/lease writers.
+    state = read_handoff_state(conn, tenant_id=output.tenant_id, case_id=output.case_id, for_update=False)
     if state is None or not decide_output(state, output).allowed:
         return None
     # A caller may choose locale and scale lookup but cannot substitute an
-    # untrusted read_terms callback.  Order facts are always reloaded here
-    # while the Case row remains locked against a handoff.
+    # untrusted read_terms callback. Order facts are always reloaded here;
+    # commit_ai_reply repeats the Case/lease decision at enqueue time.
     kwargs = dict(reply_kwargs)
     kwargs["read_terms"] = lambda tenant, case_id, traveler, order: read_order_terms(
         conn, tenant, case_id, traveler, order)
-    # The Case lock stays held to commit.  Reusing this durable snapshot for
-    # both confirmation checks prevents a process-local handoff cache from
-    # reviving an AI turn after a staff take-over.
     text = prepare_reply(subject=subject, output=output, access=ReplyAccess(resolver, lambda *_: state), **kwargs)
     if text is None:
         return None
@@ -313,6 +312,15 @@ def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resol
     if (reply_binding.get("tenant_id") != output.tenant_id
             or reply_binding.get("case", {}).get("id") != output.case_id):
         raise PermissionError("reply binding does not match output")
+    # The binding is a server-generated identity grant, not merely a Case
+    # token.  Ensure it belongs to this exact channel subject/conversation
+    # before any reply text can become a durable intent.
+    if not isinstance(resolver, PersistentIdentityResolver):
+        raise PermissionError("durable reply requires persistent identity resolver")
+    ids = resolver._identity_ids(subject)
+    if (ids is None or reply_binding.get("subject", {}).get("id") != ids.subject_id
+            or reply_binding.get("conversation", {}).get("id") != ids.conversation_id):
+        raise PermissionError("reply binding does not match subject or conversation")
 
     def enqueue(_conn: Any, _output: AiOutput) -> str:
         outbox_inbox_repository.append_next_outbox_event(
@@ -337,4 +345,3 @@ def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resol
             conn, output=output, thread=reply_binding["thread"], owner=reply_binding["owner"],
             expected_epoch=reply_binding["owner_epoch"], enqueue=enqueue),
     )
-    return text

@@ -254,8 +254,15 @@ def _validate_normalized_inbound(normalized: NormalizedInbound) -> None:
         raise ValueError("unsupported media retention")
     if not isinstance(normalized.media_references, tuple) or any(not isinstance(item, dict) for item in normalized.media_references):
         raise ValueError("media_references must be immutable metadata objects")
-    if normalized.media_references and "media" not in normalized.raw_payload:
-        raise ValueError("media references must be bound into the durable capture")
+    if normalized.media_references:
+        media = normalized.raw_payload.get("media")
+        if not isinstance(media, list) or len(media) != len(normalized.media_references):
+            raise ValueError("media references must be bound into the durable capture")
+        required = {"content_ref", "content_hash", "purpose", "retention"}
+        for reference, captured in zip(normalized.media_references, media, strict=True):
+            if (not required.issubset(reference) or not isinstance(captured, dict)
+                    or any(captured.get(key) != reference[key] for key in required)):
+                raise ValueError("media references must exactly match the durable capture")
     if normalized.raw_payload.get("retention") != normalized.retention:
         raise ValueError("retention must be bound into the durable capture")
 

@@ -187,6 +187,11 @@ def project_inbound_event(conn, *, thread_id, account_id, inbox_event_id, raw_ha
     event hash causes a false conflict, so this function only binds the exact
     receipt to the conversation event and its outbox record.
     """
+    # This narrow writer consumes an authenticated inbox receipt.  Response
+    # and tool receipt events must use append_event, where their lease/task/
+    # evidence guards are enforced.
+    if not isinstance(event, dict) or event.get("event_type") not in {"INBOUND_MESSAGE", "TRANSCRIPT"}:
+        raise ValueError("canonical projection only accepts inbound events")
     tenant, environment = lock_thread(conn, thread_id)
     receipt = conn.execute(
         """SELECT id::text,connector_account_id::text,environment,producer,

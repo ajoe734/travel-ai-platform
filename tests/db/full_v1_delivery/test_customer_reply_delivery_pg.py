@@ -95,3 +95,39 @@ def test_stale_reply_lease_denies_provider_before_submit(conn, delivery_scope):
             submit=lambda: sent.append("provider"),
         )
     assert sent == []
+
+
+def test_unknown_attempt_is_durable_before_lookup_and_never_resubmits(conn, delivery_scope):
+    _actor, _x, binding = delivery_scope
+    reply, attempt, correlation = uid(), uid(), uid()
+    calls: list[str] = []
+
+    def provider():
+        calls.append("submit")
+        return DeliveryReceipt("UNKNOWN", None, "mock-v1", "2026-12-21T10:00:01Z", "2026-12-21T10:00:02Z")
+
+    kwargs = dict(binding=binding, reply_event_id=reply, attempt_id=attempt, retry_key="unknown-key",
+                  correlation_id=correlation, payload={"text": "unknown"},
+                  occurred_at="2026-12-21T10:00:00Z", submit=provider)
+    assert submit_customer_reply(conn, **kwargs).status == "UNKNOWN"
+    # A retry is a receipt lookup, not another provider send.  The final
+    # provider receipt becomes a distinct immutable reconciliation fact.
+    final = submit_customer_reply(
+        conn, **kwargs, reconcile_unknown=lambda: DeliveryReceipt(
+            "DELIVERED", "provider-message-2", "mock-v1", "2026-12-21T10:01:01Z", "2026-12-21T10:01:02Z"),
+    )
+    assert final.status == "DELIVERED" and calls == ["submit"]
+
+
+def test_reconciliation_rejects_forged_read_receipt(conn, delivery_scope):
+    _actor, _x, binding = delivery_scope
+    kwargs = dict(binding=binding, reply_event_id=uid(), attempt_id=uid(), retry_key="read-key",
+                  correlation_id=uid(), payload={"text": "unknown"},
+                  occurred_at="2026-12-21T10:00:00Z",
+                  submit=lambda: DeliveryReceipt("UNKNOWN", None, "mock-v1", "2026-12-21T10:00:01Z", "2026-12-21T10:00:02Z"))
+    assert submit_customer_reply(conn, **kwargs).status == "UNKNOWN"
+    with pytest.raises(ValueError, match="unsupported delivery receipt status"):
+        submit_customer_reply(
+            conn, **kwargs, reconcile_unknown=lambda: DeliveryReceipt(
+                "READ", "forged", "mock-v1", "not-even-a-timestamp", "also-bad"),
+        )

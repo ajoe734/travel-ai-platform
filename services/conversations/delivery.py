@@ -106,6 +106,61 @@ def _recorded_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event
                            prior["occurred_at"], prior["received_at"])
 
 
+def _reconciled_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event_id: str,
+                        correlation_id: str) -> DeliveryReceipt | None:
+    """Return the immutable reconciliation, if an UNKNOWN attempt has one."""
+    row = conn.execute(
+        """SELECT payload FROM outbox_event
+             WHERE tenant_id=%s AND aggregate_type='CustomerReplyDelivery'
+               AND aggregate_id=%s AND event_type='Conversation.DeliveryAttemptReconciled'
+               AND payload->>'attempt_id'=%s AND correlation_id=%s""",
+        (tenant_id, reply_event_id, attempt_id, correlation_id),
+    ).fetchone()
+    if row is None:
+        return None
+    prior = row[0]
+    if isinstance(prior, str):
+        prior = json.loads(prior)
+    if not isinstance(prior, dict):
+        raise ValueError("delivery reconciliation receipt is malformed")
+    receipt = DeliveryReceipt(prior.get("status"), prior.get("provider_message_id"),
+                              prior.get("provider_version"), prior.get("occurred_at"),
+                              prior.get("received_at"))
+    _validate_receipt(receipt, reconciliation=True)
+    return receipt
+
+
+def _validate_receipt(receipt: object, *, reconciliation: bool = False) -> DeliveryReceipt:
+    if not isinstance(receipt, DeliveryReceipt):
+        raise TypeError("delivery receipt must be DeliveryReceipt")
+    permitted = {"QUEUED", "ACCEPTED", "DELIVERED", "FAILED", "UNKNOWN"}
+    if reconciliation:
+        permitted -= {"UNKNOWN"}
+    if type(receipt.status) is not str or receipt.status not in permitted:
+        raise ValueError("unsupported delivery receipt status")
+    if receipt.provider_message_id is not None and type(receipt.provider_message_id) is not str:
+        raise ValueError("provider_message_id must be a string or null")
+    if receipt.provider_version is not None and type(receipt.provider_version) is not str:
+        raise ValueError("provider_version must be a string or null")
+    _timestamp(receipt.occurred_at, "receipt occurred_at")
+    _timestamp(receipt.received_at, "receipt received_at")
+    return receipt
+
+
+def _append_reconciliation(conn: Any, *, tenant_id: str, reply_event_id: str, attempt_id: str,
+                           correlation_id: str, receipt: DeliveryReceipt) -> None:
+    outbox_inbox_repository.append_next_outbox_event(
+        conn, tenant_id=tenant_id, event_id=str(uuid4()), aggregate_type="CustomerReplyDelivery",
+        aggregate_id=reply_event_id, event_type="Conversation.DeliveryAttemptReconciled",
+        schema_version="1.0", payload={"attempt_id": attempt_id, "status": receipt.status,
+                                        "provider_message_id": receipt.provider_message_id,
+                                        "provider_version": receipt.provider_version,
+                                        "occurred_at": receipt.occurred_at,
+                                        "received_at": receipt.received_at},
+        occurred_at=receipt.received_at, causation_id=attempt_id, correlation_id=correlation_id,
+    )
+
+
 def submit_customer_reply(
     conn: Any,
     *,
@@ -157,38 +212,23 @@ def submit_customer_reply(
     if recorded is not None:
         if recorded.status != "UNKNOWN" or reconcile_unknown is None:
             return recorded
+        with store_transaction(conn, tenant_id=tenant_id, actor_id=binding["owner"]["id"]):
+            prior_reconciliation = _reconciled_attempt(
+                conn, tenant_id=tenant_id, attempt_id=attempt_id, reply_event_id=reply_event_id,
+                correlation_id=correlation_id,
+            )
+        if prior_reconciliation is not None:
+            return prior_reconciliation
         reconciled = reconcile_unknown()
         if reconciled is None:
             return recorded
-        if not isinstance(reconciled, DeliveryReceipt) or reconciled.status == "UNKNOWN":
-            raise ValueError("UNKNOWN delivery reconciliation must return a final receipt")
-        _timestamp(reconciled.occurred_at, "reconciled occurred_at")
-        _timestamp(reconciled.received_at, "reconciled received_at")
+        _validate_receipt(reconciled, reconciliation=True)
         with store_transaction(conn, tenant_id=tenant_id, actor_id=binding["owner"]["id"]):
-            outbox_inbox_repository.append_next_outbox_event(
-                conn, tenant_id=tenant_id, event_id=str(uuid4()), aggregate_type="CustomerReplyDelivery",
-                aggregate_id=reply_event_id, event_type="Conversation.DeliveryAttemptReconciled",
-                schema_version="1.0", payload={"attempt_id": attempt_id, "status": reconciled.status,
-                                                "provider_message_id": reconciled.provider_message_id,
-                                                "provider_version": reconciled.provider_version,
-                                                "occurred_at": reconciled.occurred_at,
-                                                "received_at": reconciled.received_at},
-                occurred_at=reconciled.received_at, causation_id=attempt_id, correlation_id=correlation_id,
-            )
+            _append_reconciliation(conn, tenant_id=tenant_id, reply_event_id=reply_event_id,
+                                   attempt_id=attempt_id, correlation_id=correlation_id, receipt=reconciled)
         return reconciled
     receipt = submit()
-    if not isinstance(receipt, DeliveryReceipt):
-        raise TypeError("submit must return DeliveryReceipt")
-    if receipt.status not in {"QUEUED", "ACCEPTED", "DELIVERED", "FAILED", "UNKNOWN"}:
-        raise ValueError("unsupported delivery receipt status")
-    _timestamp(receipt.occurred_at, "receipt occurred_at")
-    _timestamp(receipt.received_at, "receipt received_at")
-    if receipt.status == "UNKNOWN":
-        if reconcile_unknown is None:
-            raise ValueError("UNKNOWN delivery receipt requires reconciliation before retry")
-        reconciled = reconcile_unknown()
-        if reconciled is not None:
-            receipt = reconciled
+    _validate_receipt(receipt)
     body = {
         "reply_event_id": reply_event_id, "attempt_id": attempt_id, "retry_key": retry_key,
         "correlation_id": correlation_id, "payload_hash": _payload_hash(payload),
@@ -203,4 +243,14 @@ def submit_customer_reply(
             schema_version="1.0", payload=body, occurred_at=receipt.received_at,
             causation_id=reply_event_id, correlation_id=correlation_id,
         )
+    # UNKNOWN is durable before any lookup.  A missing lookup result preserves
+    # the receipt and makes a later retry reconcile rather than submit again.
+    if receipt.status == "UNKNOWN" and reconcile_unknown is not None:
+        reconciled = reconcile_unknown()
+        if reconciled is not None:
+            _validate_receipt(reconciled, reconciliation=True)
+            with store_transaction(conn, tenant_id=tenant_id, actor_id=binding["owner"]["id"]):
+                _append_reconciliation(conn, tenant_id=tenant_id, reply_event_id=reply_event_id,
+                                       attempt_id=attempt_id, correlation_id=correlation_id, receipt=reconciled)
+            return reconciled
     return receipt

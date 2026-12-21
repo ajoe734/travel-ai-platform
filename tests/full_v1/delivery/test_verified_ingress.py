@@ -334,6 +334,11 @@ def test_shared_channel_adapter_conflict_is_durable_but_never_acknowledged():
         (lambda normalized: replace(normalized, retention="RETAINED"), "retention must be bound"),
         (lambda normalized: replace(normalized, media_references=({"content_ref": uid(64)},)),
          "media references must be bound"),
+        (lambda normalized: (lambda payload: replace(
+            normalized, media_references=({"content_ref": uid(66), "content_hash": "a" * 64,
+                                            "purpose": "TRANSCRIBE", "retention": "METADATA_ONLY"},),
+            raw_payload=payload, raw_hash=_canonical_hash(payload),
+        ))({**normalized.raw_payload, "media": None}), "media references must be bound"),
     ),
 )
 def test_shared_receiver_rejects_unbound_normalized_capture_before_persistence_or_ack(mutate, error):
