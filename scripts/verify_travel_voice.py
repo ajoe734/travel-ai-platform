@@ -64,6 +64,14 @@ event_id、channel_session_id、content_ref 與 viewer_id 用同租戶 UUIDv4 �
 viewer 只摘錄本次有效權限，restricted 表示可見性集合包含 restricted。
 recording_access 只摘錄同事件錄音的狀態與政策、同意有效性，audio 保留投影的
 拒絕結果及空 audio_ref。不得附逐字稿、音檔、播放連結或原始同意資料。
+UCV-AT-010 文字、語音各一筆 knowledge。scope 摘錄 ServerRetrievalScope，
+mapping 摘錄同一 KnowledgeResult 1.1 引文的 DatasetMapping，兩者將 store.id
+攤平為 store_id。各引用沿用所屬 tenant_id，只能在確認同租戶後投影。
+policy_ref 表示同一政策問題，與 store_id、source_id、citation、evidence_ref、
+account_id 一律使用穩定的去識別 UUIDv4 代碼。不收問題、片段、標籤或網址。
+文字事件另附 transaction，記錄 availability 的知識拒答、零次檢索與正式查詢路由，
+api_log_ref 對 refs.api_log。read_offer、read_inventory 各摘錄成功 Reading 的
+SourceRef 1.0，保留來源、帳號、版本、用途及觀測時間，不附交易內容。
 UCV-AT-011 每份收據追蹤一個已驗證來源。verified_ingress 的 event_id 是各次
 投遞紀錄 ID，須有一次 CREATED 及至少一次 DUPLICATE，均為 commit 後 ACK。
 依 ADR 0007，租戶、環境沿用本列，SOURCE_FIELDS 取自相同 inbox capture，
@@ -99,6 +107,7 @@ else:
     import full_v1_evidence as shared
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from services.source_context.model import STATIC
 from services.ops.retirement import RetirementEvidence, assess_retirement_inventory
 
 
@@ -675,6 +684,79 @@ def check_media_access(events, receipt):
     return issues
 
 
+def knowledge_projection(value, fields, **fixed):
+    """只接受指定欄位，固定值依 JSON 型別比對，動態欄位由呼叫處驗證。"""
+    return (isinstance(value, dict) and value.keys() == {*fields, *fixed}
+            and exact_snapshot({k: value[k] for k in fixed}, **fixed))
+
+
+def knowledge_tokens(row, *fields):
+    return all(isinstance(row[k], str) and IDENTITY_TOKEN.fullmatch(row[k]) for k in fields)
+
+
+def knowledge_revision(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value)
+
+
+def check_transaction(value, tenant, api_log):
+    if not knowledge_projection(
+            value, ("read_offer", "read_inventory"), tenant_id=tenant, predicate="availability",
+            route="CHECK_DESIGNATED_SOURCE", knowledge_status="UNKNOWN", citations=[],
+            retrieval_calls=0, api_log_ref=api_log):
+        return ["invalid_transaction_route"]
+    issues = []
+    for tool, purpose in (("read_offer", "PRICE"), ("read_inventory", "INVENTORY")):
+        row = value[tool]
+        if (not knowledge_projection(row, ("source_id", "account_id", "source_revision", "observed_at"),
+                                     schema_version="1.0", tenant_id=tenant, purpose=purpose, usage="ACTIVE")
+                or not knowledge_tokens(row, "source_id", "account_id")
+                or not knowledge_revision(row["source_revision"])
+                or not shared.present(row["observed_at"]) or not expiry(row["observed_at"])):
+            issues.append("invalid_" + tool)
+    return issues
+
+
+def check_knowledge(events, receipt):
+    issues = []
+    tenant = receipt.get("tenant_id")
+    policies = {}
+    for role in ("text", "voice"):
+        if role not in events:
+            issues.append("missing_" + role + "_knowledge")
+            continue
+        event = events[role]
+        if role == "text":
+            refs = receipt.get("refs")
+            api_log = refs.get("api_log") if isinstance(refs, dict) else None
+            issues.extend(check_transaction(event.get("transaction"), tenant, api_log))
+        result = event.get("knowledge")
+        if (not knowledge_projection(result, ("scope", "mapping", "policy_ref", "citation", "evidence_ref"),
+                                     schema_version="1.1", tenant_id=tenant, tool="knowledge.search", status="FOUND")
+                or not knowledge_tokens(result, "policy_ref", "citation", "evidence_ref")):
+            issues.append("invalid_" + role + "_knowledge")
+            continue
+        scope, mapping = result["scope"], result["mapping"]
+        channel = "VOICE" if role == "voice" else event["channel"].upper()
+        binding = dict(tenant_id=tenant, channel=channel, purpose="POLICY", visibility="traveler_visible")
+        if (not knowledge_projection(scope, ("store_id", "predicate"), actor_role="TRAVELER", **binding)
+                or not knowledge_tokens(scope, "store_id")
+                or not isinstance(scope["predicate"], str) or scope["predicate"] not in STATIC):
+            issues.append("invalid_" + role + "_scope")
+            continue
+        if (not knowledge_projection(mapping, ("source_id", "source_revision", "source_hash"),
+                                     schema_version="1.1", store_id=scope["store_id"], **binding)
+                or not knowledge_tokens(mapping, "source_id")
+                or not knowledge_revision(mapping["source_revision"])
+                or not quote_value("source_hash", mapping["source_hash"])):
+            issues.append("invalid_" + role + "_mapping")
+            continue
+        policies[role] = (scope["store_id"], scope["predicate"], result["policy_ref"], mapping["source_id"],
+                          mapping["source_revision"], mapping["source_hash"], result["citation"])
+    if len(policies) == 2 and policies["text"] != policies["voice"]:
+        issues.append("knowledge_policy_mismatch")
+    return issues
+
+
 def check_events(key, receipt, simulated):
     issues = []
     for field in LINKS:
@@ -688,11 +770,14 @@ def check_events(key, receipt, simulated):
             issues.extend(check_media_access({}, receipt))
         if key == "UCV-AT-002":
             issues.extend(check_quotes({}))
+        if key == "UCV-AT-010":
+            issues.extend(check_knowledge({}, receipt))
         if key == "UCV-AT-011":
             issues.extend(check_replay([], receipt.get("refs")))
         return issues
     identity_events = {}
     handback_events = {}
+    knowledge_events = {}
     media_events = {}
     replay_events = []
     reconciliation_events = {}
@@ -775,6 +860,14 @@ def check_events(key, receipt, simulated):
                 if role in media_events:
                     issues.append("duplicate_" + role)
                 media_events[role] = event
+        if key == "UCV-AT-010":
+            role = "voice" if channel in MEDIA else "text"
+            allowed_fields.add("knowledge")
+            if role == "text":
+                allowed_fields.add("transaction")
+            if channel == "ota" or role in knowledge_events:
+                issues.append(prefix + "invalid_knowledge_channel")
+            knowledge_events[role] = event
         if key == "UCV-AT-011":
             role = event.get("event_type")
             if not isinstance(role, str) or role not in REPLAY_FIELDS:
@@ -809,7 +902,9 @@ def check_events(key, receipt, simulated):
     elif key == "UCV-AT-006":
         refs = receipt.get("refs")
         issues.extend(check_reconciliation(reconciliation_events, refs if isinstance(refs, dict) else {}))
-    elif key in ("UCV-AT-005", "UCV-AT-010"):
+    elif key == "UCV-AT-010":
+        issues.extend(check_knowledge(knowledge_events, receipt))
+    elif key == "UCV-AT-005":
         if not channels.intersection(MEDIA) or not channels.difference(MEDIA):
             issues.append("missing_text_voice")
     elif key == "UCV-AT-007":
