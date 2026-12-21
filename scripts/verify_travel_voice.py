@@ -9,6 +9,11 @@ supplier_test / production 搭配 real_provider，simulation 搭配 fixture。
 欄位採白名單，不接受未定義的來源聲明。收據另填 refs（各鍵為去識別的非空證據識別碼，見 REQUIRED_REFS）。
 UCV 收據另填 thread_id、case_id、operation_ref 及 events，事件欄位見
 EVENT_FIELDS。原操作查回沿用相同 operation_ref。語音事件另填 media_source。
+UCV-AT-001 依主線 sequence 核對 LINE INBOUND_MESSAGE 的已確認需求、來電
+TRANSCRIPT 與 AI_RESPONSE，陣列可亂序。欄位見 CONTINUATION_FIELDS。兩筆來源
+各附 identity_link，為 read_at 時服務端重查的 session_grant、最新 IdentityLink 與
+challenge 去識別投影。latest_events 依序列本次採用的兩個來源 ID，used_demand_ref
+沿用確認時的去識別需求引用，asked_again 為是否重問已確認資料的負例觀察。
 UCV-AT-002 各指定一個 phone 事件的 phone_quote 和 line 事件的 line_query。
 line_query.quote_event_id 指向該電話 event_id，events 陣列可亂序。兩者均填
 QUOTE_FIELDS，沿用所在事件的租戶及案件。proposal_id、source_id、citation
@@ -978,6 +983,92 @@ def check_knowledge(events, receipt):
     return issues
 
 
+# AgentContext.latest_events 只投影本次續談所用的兩筆來源。兩份 grant
+# 都是 read_agent_events / replay 在 read_at 重查的結果，不沿用開案時的快照。
+CONTINUATION_SCOPE = {"schema_version", "event_type", "sequence", "subject_id", "resource_id",
+                      "purpose", "demand_revision", "conversation_id", "channel_identity_id",
+                      "identity_grant", "link_revision", "retention", "visibility"}
+CONTINUATION_FIELDS = {
+    "INBOUND_MESSAGE": {"identity_link", "confirmed", "demand_ref"},
+    "TRANSCRIPT": {"identity_link", "voice_status", "session_status", "provider_receipt_ref", "owner_id"},
+    "AI_RESPONSE": {"read_at", "latest_events", "thread_revision", "causation_id", "used_demand_ref",
+                    "asked_again", "negative_result_ref", "api_log_ref", "owner_state", "owner_id",
+                    "lease_expires_at"},
+}
+LINK_BINDING = ("tenant_id", "thread_id", "case_id", "channel_session_id", "conversation_id",
+                "channel_identity_id", "subject_id", "identity_grant", "resource_id", "purpose")
+PROOF_IDS = ("link_id", "challenge_id", "proof_id")
+
+
+def valid_continuation_link(event, now):
+    link = event["identity_link"]
+    if not isinstance(link, dict):
+        return False
+    dates = ("issued_at", "verified_at", "challenge_expiry", "expires_at")
+    if (not knowledge_projection(link, (*dates, *PROOF_IDS, "method"),
+                                 **{k: event[k] for k in LINK_BINDING},
+                                 revision=event["link_revision"], status="VERIFIED", revoked_at=None,
+                                 evidence_ref=link.get("proof_id"))
+            or not knowledge_tokens(link, *PROOF_IDS)
+            or link["method"] not in ("OTP", "AUTHENTICATED_SESSION", "BOOKING_CONTACT")):
+        return False
+    times = [expiry(link[k]) if isinstance(link[k], str) else None for k in dates]
+    if not all(times):
+        return False
+    issued, verified, challenge_expiry, grant_expiry = times
+    # Challenge 只須在驗證時有效。讀取時核對的是當前 grant 的有效期。
+    return issued <= verified < challenge_expiry and verified <= now < grant_expiry
+
+
+def check_continuation(events, refs):
+    missing = ["missing_" + role for role in CONTINUATION_FIELDS if role not in events]
+    if missing:
+        return missing
+    line, call, reply = rows = [events[k] for k in CONTINUATION_FIELDS]
+    for row in rows:
+        if (row["schema_version"] != "1.1" or row["purpose"] != "BOOK"
+                or row["visibility"] != "traveler_visible" or row["retention"] != "RETAINED"
+                or any(type(row[k]) is not int or row[k] < 1 for k in
+                       ("sequence", "owner_epoch", "link_revision", "demand_revision"))
+                or not knowledge_tokens(row, "event_id", "subject_id", "resource_id", "conversation_id",
+                                        "channel_session_id", "channel_identity_id", "identity_grant")):
+            return ["invalid_continuation_scope"]
+    if (line["channel"] != "line" or call["channel"] != "phone" or reply["channel"] != "phone"
+            or type(reply["thread_revision"]) is not int
+            or not line["sequence"] < call["sequence"] <= reply["thread_revision"] < reply["sequence"]
+            or reply["causation_id"] != call["event_id"]
+            or reply["latest_events"] != [line["event_id"], call["event_id"]]):
+        return ["invalid_continuation_chain"]
+    if (any(call[k] != line[k] for k in ("subject_id", "resource_id"))
+            or any(reply[k] != call[k] for k in (*LINK_BINDING, "media_source", "owner_epoch", "owner_id", "link_revision"))
+            or call["owner_epoch"] < line["owner_epoch"] or reply["owner_state"] != "AI_ACTIVE"
+            or call["session_status"] != "ACTIVE" or call["voice_status"] != "ACTIVE"):
+        return ["invalid_continuation_binding"]
+    now = expiry(reply["read_at"]) if isinstance(reply["read_at"], str) else None
+    if not now or not all(valid_continuation_link(row, now) for row in (line, call)):
+        return ["invalid_continuation_identity"]
+    lease_end = expiry(reply["lease_expires_at"]) if isinstance(reply["lease_expires_at"], str) else None
+    if not lease_end or now >= lease_end or not knowledge_tokens(call, "owner_id"):
+        return ["invalid_continuation_lease"]
+    tokens = [row[k] for row in (line, call) for k in
+              ("channel_session_id", "channel_identity_id", "identity_grant")]
+    tokens += [row["identity_link"][k] for row in (line, call) for k in PROOF_IDS]
+    tokens += [row["event_id"] for row in rows]
+    if (not knowledge_tokens(line, "demand_ref") or set(UCV_REFS) - refs.keys()
+            or not knowledge_tokens(refs, *UCV_REFS)
+            or call["provider_receipt_ref"] != refs["provider_receipt"]
+            or reply["api_log_ref"] != refs["api_log"] or reply["negative_result_ref"] != refs["negative_result"]):
+        return ["invalid_continuation_refs"]
+    tokens.extend([call["owner_id"], line["subject_id"], line["demand_ref"], *(refs[k] for k in UCV_REFS)])
+    if len(set(tokens)) != len(tokens):
+        return ["reused_continuation_ref"]
+    if (line["confirmed"] is not True or reply["asked_again"] is not False
+            or reply["used_demand_ref"] != line["demand_ref"]
+            or not line["demand_revision"] == call["demand_revision"] == reply["demand_revision"]):
+        return ["invalid_continuation_demand"]
+    return []
+
+
 def check_events(key, receipt, simulated):
     issues = []
     for field in LINKS:
@@ -986,6 +1077,8 @@ def check_events(key, receipt, simulated):
     events = receipt.get("events")
     if not isinstance(events, list) or not events:
         issues.append("missing_events")
+        if key == "UCV-AT-001":
+            issues.extend(check_continuation({}, {}))
         if key == "UCV-AT-005":
             issues.extend(check_takeover({}, {}))
         if key == "UCV-AT-009":
@@ -1000,6 +1093,7 @@ def check_events(key, receipt, simulated):
         if key == "UCV-AT-011":
             issues.extend(check_replay([], receipt.get("refs")))
         return issues
+    continuation_events = {}
     identity_events = {}
     handback_events = {}
     knowledge_events = {}
@@ -1031,6 +1125,18 @@ def check_events(key, receipt, simulated):
         allowed_fields = set(EVENT_FIELDS)
         if channel in MEDIA:
             allowed_fields.add("media_source")
+        if key == "UCV-AT-001":
+            role = event.get("event_type")
+            if not isinstance(role, str) or role not in CONTINUATION_FIELDS:
+                issues.append(prefix + "invalid_continuation_event")
+            else:
+                allowed_fields.update(CONTINUATION_SCOPE | CONTINUATION_FIELDS[role])
+                if allowed_fields - event.keys():
+                    issues.append(prefix + "missing_continuation_field")
+                elif role in continuation_events:
+                    issues.append("duplicate_" + role)
+                else:
+                    continuation_events[role] = event
         if key == "UCV-AT-002" and channel in QUOTE_ROLES:
             role = QUOTE_ROLES[channel]
             allowed_fields.add(role)
@@ -1145,8 +1251,8 @@ def check_events(key, receipt, simulated):
         refs = receipt.get("refs")
         issues.extend(check_reschedule(reschedule_events, refs if isinstance(refs, dict) else {}))
     elif key == "UCV-AT-001":
-        if not {"line", "phone"} <= channels:
-            issues.append("missing_line_phone")
+        refs = receipt.get("refs")
+        issues.extend(check_continuation(continuation_events, refs if isinstance(refs, dict) else {}))
     elif key == "UCV-AT-004":
         refs = receipt.get("refs")
         issues.extend(check_identity(identity_events, refs if isinstance(refs, dict) else {}))
@@ -1256,6 +1362,7 @@ def check_travel(row, data, environment, tenant):
     required = REQUIRED_REFS.get(key, UCV_REFS)
     if key == "UCV-AT-004":
         required = (*UCV_REFS, *IDENTITY_REFS.values())
+    if key in ("UCV-AT-001", "UCV-AT-004"):
         for value in (data.get(k) for k in LINKS):
             if (not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value)
                     or re.fullmatch(r"[0-9_-]+", value)):
