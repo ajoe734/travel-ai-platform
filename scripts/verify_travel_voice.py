@@ -350,7 +350,8 @@ def check_replay(events, refs):
     """核對同一個 inbox 的重送與另一個 session 讀回的唯一投影。"""
     issues = []
     refs = refs if isinstance(refs, dict) else {}
-    groups = {role: [] for role in (*REPLAY_FIELDS, "CREATED", "DUPLICATE")}
+    groups = {role: [] for role in REPLAY_FIELDS if role != "verified_ingress"}
+    groups.update(CREATED=[], DUPLICATE=[])
     for event in events:
         role = event["event_type"]
         for field in sorted(REPLAY_FIELDS[role]):
@@ -373,8 +374,6 @@ def check_replay(events, refs):
         groups[role].append(event)
 
     for role, rows in groups.items():
-        if role == "verified_ingress":
-            continue
         if not rows:
             issues.append("missing_" + role)
         elif role != "DUPLICATE" and len(rows) != 1:
@@ -387,7 +386,8 @@ def check_replay(events, refs):
     tool = groups["TOOL_RECEIPT"][0]
     reply = groups["AI_RESPONSE"][0]
     started, recorded = groups[STARTED][0], groups[RECORDED][0]
-    if canonical["aggregate_version"] != canonical["sequence"]:
+    if (canonical["aggregate_version"] != canonical["sequence"]
+            or canonical["channel_sequence"] > canonical["sequence"]):
         issues.append("invalid_projection_version")
     for delivery in groups["CREATED"] + groups["DUPLICATE"]:
         if (delivery["canonical_event_id"] != canonical.get("event_id")
