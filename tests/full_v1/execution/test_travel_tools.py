@@ -91,5 +91,6 @@ def test_knowledge_search_bound_to_current_session():
                                 allow_evidence=lambda query, result: True))
     assert read(context, faq.REQUEST)["result"]["citations"][0]["chunk"] == faq.TEXT
     source.access.binding["session"] = ref(92)
-    with pytest.raises(PermissionError):
-        read(context, faq.REQUEST)
+    source.retrieve.reset_mock()
+    assert read(context, faq.REQUEST)["result"]["status"] == "UNKNOWN"
+    source.retrieve.assert_not_called()
