@@ -1818,6 +1818,125 @@ class DualCatalogIsolationTest(unittest.TestCase):
         self.assertEqual(rec_a.tool_name, "alpha.reserve_slot")
         self.assertEqual(rec_b.tool_name, "travel.submit_request")
 
+    def test_reused_tool_call_id_binding_isolated_across_catalogs(self) -> None:
+        r_a1 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f16-cat-a1",
+                sequence=1,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a1"},
+                business_operation_key="alpha:op:1",
+                call_id="a",
+            )
+        )
+        self.assertEqual(r_a1["status"], "ok")
+        self.assertTrue(r_a1["dispatched"])
+        op_a = r_a1["result"]["operation_ref"]
+
+        r_a2 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f16-cat-a2",
+                sequence=2,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "a1"},
+                business_operation_key="alpha:op:1",
+                call_id="shared-b",
+            )
+        )
+        self.assertEqual(r_a2["status"], "reused")
+        self.assertFalse(r_a2["dispatched"])
+        self.assertEqual(r_a2["call_id"], "shared-b")
+        self.assertEqual(r_a2["original_correlation_ref"], "a")
+        self.assertEqual(r_a2["result"]["correlation_ref"], "shared-b")
+        self.assertEqual(
+            self.gw.get_operation_receipt(tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref=op_a).correlation_ref,
+            "a",
+        )
+        with self.assertRaises(OperationConflictError) as ctx:
+            self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id="f16-cat-a3",
+                    sequence=3,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-a",
+                    tool_name="alpha.reserve_slot",
+                    arguments={"item_code": "a2"},
+                    business_operation_key="alpha:op:2",
+                    call_id="shared-b",
+                )
+            )
+        self.assertEqual(ctx.exception.code, "CALL_ID_CONFLICT")
+
+        # Catalog B can use the same call_id "shared-b" in connection_generation=1 independently
+        r_b1 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f16-cat-b1",
+                sequence=1,
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                session_id="sess-b",
+                tool_name="travel.submit_request",
+                arguments={"offer_ref": "b1"},
+                business_operation_key="travel:op:1",
+                call_id="shared-b",
+            )
+        )
+        self.assertEqual(r_b1["status"], "ok")
+        self.assertTrue(r_b1["dispatched"])
+        self.assertEqual(r_b1["result"]["correlation_ref"], "shared-b")
+        op_b = r_b1["result"]["operation_ref"]
+
+        r_b2 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f16-cat-b2",
+                sequence=2,
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                session_id="sess-b",
+                tool_name="travel.submit_request",
+                arguments={"offer_ref": "b1"},
+                business_operation_key="travel:op:1",
+                call_id="shared-b2",
+            )
+        )
+        self.assertEqual(r_b2["status"], "reused")
+        self.assertFalse(r_b2["dispatched"])
+        self.assertEqual(r_b2["result"]["correlation_ref"], "shared-b2")
+        self.assertEqual(r_b2["original_correlation_ref"], "shared-b")
+        with self.assertRaises(OperationConflictError) as ctx:
+            self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id="f16-cat-b3",
+                    sequence=3,
+                    tenant_id=TENANT_B,
+                    catalog_id=CAT_B,
+                    session_id="sess-b",
+                    tool_name="travel.submit_request",
+                    arguments={"offer_ref": "b2"},
+                    business_operation_key="travel:op:2",
+                    call_id="shared-b2",
+                )
+            )
+        self.assertEqual(ctx.exception.code, "CALL_ID_CONFLICT")
+
+        self.assertEqual(len(self.calls_a), 1)
+        self.assertEqual(len(self.calls_b), 1)
+        self.assertEqual(
+            self.gw.get_operation_receipt(tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref=op_a).correlation_ref,
+            "a",
+        )
+        self.assertEqual(
+            self.gw.get_operation_receipt(tenant_id=TENANT_B, catalog_id=CAT_B, operation_ref=op_b).correlation_ref,
+            "shared-b",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -977,18 +977,33 @@ class VoiceGatewayBoundary(Connector):
                 "playback": slot.fence.snapshot().to_dict(),
             }
 
-        if event.kind in ("audio_output_done", "response_terminal"):
-            if not slot.fence.is_current_playback_scope(
+        if event.kind == "audio_output_done":
+            applied, code = slot.fence.mark_audio_output_done(
                 response_id=event.response_id,
                 playback_generation=event.playback_generation,
-            ):
-                return {
-                    "status": "diagnostic",
-                    "code": "stale_response_ignored",
-                    "dispatched": False,
-                    "playback": slot.fence.snapshot().to_dict(),
-                }
-            return {"status": "ok", "dispatched": False, "kind": event.kind, "playback": slot.fence.snapshot().to_dict()}
+                owner_epoch=event.owner_epoch,
+            )
+            return {
+                "status": "ok" if applied else "diagnostic",
+                "code": code,
+                "dispatched": False,
+                "kind": event.kind,
+                "playback": slot.fence.snapshot().to_dict(),
+            }
+
+        if event.kind == "response_terminal":
+            applied, code = slot.fence.mark_response_terminal(
+                response_id=event.response_id,
+                playback_generation=event.playback_generation,
+                owner_epoch=event.owner_epoch,
+            )
+            return {
+                "status": "ok" if applied else "diagnostic",
+                "code": code,
+                "dispatched": False,
+                "kind": event.kind,
+                "playback": slot.fence.snapshot().to_dict(),
+            }
 
         if event.kind == "playback_confirmed":
             confirmed_ms = event.payload.get("confirmed_audio_ms")
@@ -1207,11 +1222,16 @@ class VoiceGatewayBoundary(Connector):
         # Validate fallible request fields BEFORE touching dispatch lock, call_id, or idempotency ledger.
         validate_business_operation_key(business_operation_key)
         validate_deadline_ms(deadline_ms)
+        call_id = event.call_id or event.event_id
+        provider_response_id = event.response_id or event.event_id
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise ValueError("provider_call_id must be a non-blank string")
+        if not isinstance(provider_response_id, str) or not provider_response_id.strip():
+            raise ValueError("provider_response_id must be a non-blank string")
 
         # Idempotency lookup & atomic pre-dispatch reservation scoped strictly to
         # (tenant_id, catalog_id, env, tool_name, business_operation_key).
         req_hash = request_hash({"tool_name": tool_name, "arguments": arguments})
-        call_id = event.call_id or event.event_id
         execution_ref = f"exec_{uuid4().hex}"
         idem_key = (
             (slot.record.tenant_id, slot.record.catalog_id, self._environment, tool_name, business_operation_key)
@@ -1230,20 +1250,11 @@ class VoiceGatewayBoundary(Connector):
                     business_operation_key,
                 )
                 if existing is not None:
-                    try:
-                        self._idempotency.reuse(
-                            slot.record.tenant_id,
-                            slot.record.catalog_id,
-                            self._environment,
-                            tool_name,
-                            business_operation_key,
-                            req_hash,
-                        )
-                    except BusinessKeyConflictError as exc:
+                    if existing.request_hash != req_hash:
                         raise OperationConflictError(
                             "BUSINESS_KEY_CONFLICT",
                             f"business_operation_key {business_operation_key} reused with different payload",
-                        ) from exc
+                        )
                     cached = self._operations.get(
                         (slot.record.tenant_id, slot.record.catalog_id, existing.external_reference)
                     )
@@ -1257,17 +1268,44 @@ class VoiceGatewayBoundary(Connector):
                         raise CatalogIsolationError(
                             "CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog"
                         )
+                    expected_binding = (tool_name, business_operation_key, req_hash, existing.external_reference)
+                    bind_state = slot.replay_guard.bind_tool_call(
+                        slot.record.tenant_id,
+                        slot.record.voice_session_id,
+                        slot.record.connection_generation,
+                        call_id,
+                        expected_binding,
+                    )
+                    if bind_state == "CONFLICT":
+                        raise OperationConflictError(
+                            "CALL_ID_CONFLICT",
+                            f"call_id {call_id!r} is already bound to a different operation in connection_generation={slot.record.connection_generation}",
+                        )
+                    self._idempotency.reuse(
+                        slot.record.tenant_id,
+                        slot.record.catalog_id,
+                        self._environment,
+                        tool_name,
+                        business_operation_key,
+                        req_hash,
+                    )
+                    original_result = cached[2]
+                    correlated_result = replace(original_result, correlation_ref=call_id)
                     if idem_key in self._in_flight_keys:
                         return {
                             "status": "in_flight",
                             "code": "operation_in_flight",
                             "dispatched": False,
-                            "result": cached[2].to_dict(),
+                            "call_id": call_id,
+                            "original_correlation_ref": original_result.correlation_ref,
+                            "result": correlated_result.to_dict(),
                         }
                     return {
                         "status": "reused",
                         "dispatched": False,
-                        "result": cached[2].to_dict(),
+                        "call_id": call_id,
+                        "original_correlation_ref": original_result.correlation_ref,
+                        "result": correlated_result.to_dict(),
                     }
 
             # Fence late/stale response-scoped proposals BEFORE consuming call_id or reserving business_operation_key.
@@ -1313,7 +1351,7 @@ class VoiceGatewayBoundary(Connector):
                 owner_epoch=slot.record.owner_epoch,
                 session_version=slot.record.session_version,
                 connection_generation=slot.record.connection_generation,
-                provider_response_id=event.response_id or event.event_id,
+                provider_response_id=provider_response_id,
                 provider_call_id=call_id,
                 execution_ref=execution_ref,
                 business_operation_key=business_operation_key,
@@ -1350,17 +1388,31 @@ class VoiceGatewayBoundary(Connector):
                 )
                 in_flight_op_result = _to_operation_result(in_flight_result, observed_at)
 
-            if not slot.replay_guard.submit_tool_result_once(
+            existing_binding = slot.replay_guard.get_tool_call_binding(
                 slot.record.tenant_id,
                 slot.record.voice_session_id,
                 slot.record.connection_generation,
                 call_id,
-            ):
-                return {
-                    "status": "diagnostic",
-                    "code": "duplicate_tool_result_ignored",
-                    "dispatched": False,
-                }
+            )
+            if existing_binding is not None:
+                if business_operation_key is None and existing_binding[:3] == (tool_name, None, req_hash):
+                    return {
+                        "status": "diagnostic",
+                        "code": "duplicate_tool_result_ignored",
+                        "dispatched": False,
+                        "call_id": call_id,
+                    }
+                raise OperationConflictError(
+                    "CALL_ID_CONFLICT",
+                    f"call_id {call_id!r} is already bound to a different operation in connection_generation={slot.record.connection_generation}",
+                )
+            slot.replay_guard.bind_tool_call(
+                slot.record.tenant_id,
+                slot.record.voice_session_id,
+                slot.record.connection_generation,
+                call_id,
+                (tool_name, business_operation_key, req_hash, execution_ref),
+            )
 
             # Register dispatch intent BEFORE calling the executor (connectors/idempotency.py contract).
             if business_operation_key and idem_key is not None and in_flight_result is not None and in_flight_op_result is not None:

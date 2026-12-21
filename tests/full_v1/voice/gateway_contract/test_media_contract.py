@@ -27,6 +27,7 @@ from connectors.voice_gateway import (
     TransportKind,
     VerificationTier,
     VoiceGatewayBoundary,
+    validate_boundary_payload,
     validate_media_event,
     validate_transport_start,
 )
@@ -2047,6 +2048,495 @@ class MediaContractTest(unittest.TestCase):
         self.assertEqual(ok_c["status"], "ok")
         self.assertEqual(ok_c["playback"]["outcome"], "completed")
         self.assertEqual(ok_c["playback"]["confirmed_audio_ms"], 20)
+
+    def test_response_terminal_and_audio_output_done_fence_late_chunks_and_allow_zero_audio_next_response(self) -> None:
+        # 1. F15a exact sequence: late audio_output after playback_confirmed + response_terminal
+        gw_a, _ = self._create_loopback_gateway()
+        seq_a = 0
+
+        def ev_a(**kw):
+            nonlocal seq_a
+            seq_a += 1
+            return make_event(event_id=f"f15a-{seq_a}", source_event_id=f"src-f15a-{seq_a}", seq=seq_a, **kw)
+
+        gw_a.ingest_media_event(ev_a(kind="response_started", response_id="A", playback_gen=1))
+        out_a = gw_a.ingest_media_event(
+            ev_a(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20})
+        )
+        self.assertEqual(out_a["disposition"], "sent")
+        conf_a = gw_a.ingest_media_event(
+            ev_a(kind="playback_confirmed", response_id="A", playback_gen=1, payload={"confirmed_audio_ms": 20})
+        )
+        self.assertEqual(conf_a["status"], "ok")
+        self.assertEqual(conf_a["playback"]["outcome"], "completed")
+        self.assertEqual(conf_a["playback"]["confirmed_audio_ms"], 20)
+
+        term_a = gw_a.ingest_media_event(ev_a(kind="response_terminal", response_id="A", playback_gen=1))
+        self.assertEqual(term_a["status"], "ok")
+        self.assertEqual(term_a["playback"]["outcome"], "completed")
+        self.assertEqual(term_a["playback"]["confirmed_audio_ms"], 20)
+
+        late_a = gw_a.ingest_media_event(
+            ev_a(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20})
+        )
+        self.assertEqual(late_a["status"], "diagnostic")
+        self.assertEqual(late_a["code"], "stale_response_ignored")
+        self.assertEqual(late_a["disposition"], "fenced")
+        self.assertEqual(late_a["playback"]["outcome"], "completed")
+        self.assertEqual(late_a["playback"]["generated_audio_ms"], 20)
+        self.assertEqual(late_a["playback"]["sent_audio_ms"], 20)
+        self.assertEqual(late_a["playback"]["queued_audio_ms"], 0)
+        self.assertEqual(late_a["playback"]["playback_sequence"], 1)
+        self.assertEqual(late_a["playback"]["confirmed_audio_ms"], 20)
+
+        start_b = gw_a.ingest_media_event(ev_a(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(start_b["status"], "ok")
+        self.assertEqual(start_b["playback"]["outcome"], "playing")
+        self.assertIsNone(start_b["playback"]["confirmed_audio_ms"])
+        out_b = gw_a.ingest_media_event(
+            ev_a(kind="audio_output", response_id="B", playback_gen=1, payload={"duration_ms": 20})
+        )
+        self.assertEqual(out_b["status"], "ok")
+        self.assertEqual(out_b["disposition"], "sent")
+        self.assertEqual(out_b["playback"]["generated_audio_ms"], 40)
+        self.assertEqual(out_b["playback"]["sent_audio_ms"], 40)
+
+        # 2. F15b exact zero-audio sequence: terminal closes A without fabricating confirmed_audio_ms
+        gw_z, _ = self._create_loopback_gateway()
+        seq_z = 0
+
+        def ev_z(**kw):
+            nonlocal seq_z
+            seq_z += 1
+            return make_event(event_id=f"f15z-{seq_z}", source_event_id=f"src-f15z-{seq_z}", seq=seq_z, **kw)
+
+        gw_z.ingest_media_event(ev_z(kind="response_started", response_id="A", playback_gen=1))
+        term_z = gw_z.ingest_media_event(ev_z(kind="response_terminal", response_id="A", playback_gen=1))
+        self.assertEqual(term_z["status"], "ok")
+        self.assertEqual(term_z["playback"]["outcome"], "idle")
+        self.assertIsNone(term_z["playback"]["confirmed_audio_ms"])
+
+        late_z = gw_z.ingest_media_event(
+            ev_z(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20})
+        )
+        self.assertEqual(late_z["status"], "diagnostic")
+        self.assertEqual(late_z["code"], "stale_response_ignored")
+        self.assertEqual(late_z["disposition"], "fenced")
+        self.assertEqual(late_z["playback"]["generated_audio_ms"], 0)
+        self.assertEqual(late_z["playback"]["sent_audio_ms"], 0)
+        self.assertEqual(late_z["playback"]["queued_audio_ms"], 0)
+        self.assertEqual(late_z["playback"]["outcome"], "idle")
+        self.assertIsNone(late_z["playback"]["confirmed_audio_ms"])
+
+        dup_term_z = gw_z.ingest_media_event(ev_z(kind="response_terminal", response_id="A", playback_gen=1))
+        self.assertEqual(dup_term_z["status"], "diagnostic")
+        self.assertEqual(dup_term_z["code"], "stale_response_ignored")
+        restart_z = gw_z.ingest_media_event(ev_z(kind="response_started", response_id="A", playback_gen=1))
+        self.assertEqual(restart_z["status"], "diagnostic")
+        self.assertEqual(restart_z["code"], "stale_response_ignored")
+
+        start_bz = gw_z.ingest_media_event(ev_z(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(start_bz["status"], "ok")
+        self.assertEqual(start_bz["playback"]["outcome"], "playing")
+        self.assertIsNone(start_bz["playback"]["confirmed_audio_ms"])
+        out_bz = gw_z.ingest_media_event(
+            ev_z(kind="audio_output", response_id="B", playback_gen=1, payload={"duration_ms": 20})
+        )
+        self.assertEqual(out_bz["status"], "ok")
+        self.assertEqual(out_bz["disposition"], "sent")
+
+        # Zero-audio A paused with media_xoff before response_terminal must not leave B paused
+        gw_zx, _ = self._create_loopback_gateway()
+        seq_zx = 0
+
+        def ev_zx(**kw):
+            nonlocal seq_zx
+            seq_zx += 1
+            return make_event(event_id=f"f15zx-{seq_zx}", source_event_id=f"src-f15zx-{seq_zx}", seq=seq_zx, **kw)
+
+        gw_zx.ingest_media_event(ev_zx(kind="response_started", response_id="A", playback_gen=1))
+        gw_zx.ingest_media_event(ev_zx(kind="media_xoff", response_id="A", playback_gen=1))
+        term_zx = gw_zx.ingest_media_event(ev_zx(kind="response_terminal", response_id="A", playback_gen=1))
+        self.assertEqual(term_zx["playback"]["outcome"], "idle")
+        self.assertIsNone(term_zx["playback"]["confirmed_audio_ms"])
+        self.assertFalse(gw_zx._sessions["sess-media-1"].fence.xoff_paused)
+        gw_zx.ingest_media_event(ev_zx(kind="response_started", response_id="B", playback_gen=1))
+        out_bzx = gw_zx.ingest_media_event(
+            ev_zx(kind="audio_output", response_id="B", playback_gen=1, payload={"duration_ms": 20})
+        )
+        self.assertEqual(out_bzx["disposition"], "sent")
+
+        # 3. Queued drain + audio_output_done + response_terminal + late legitimate playback_confirmed
+        gw_q, _ = self._create_loopback_gateway()
+        seq_q = 0
+
+        def ev_q(**kw):
+            nonlocal seq_q
+            seq_q += 1
+            return make_event(event_id=f"f15q-{seq_q}", source_event_id=f"src-f15q-{seq_q}", seq=seq_q, **kw)
+
+        gw_q.ingest_media_event(ev_q(kind="response_started", response_id="A", playback_gen=1))
+        gw_q.ingest_media_event(ev_q(kind="media_xoff", response_id="A", playback_gen=1))
+        q_out = gw_q.ingest_media_event(
+            ev_q(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20})
+        )
+        self.assertEqual(q_out["disposition"], "queued")
+        done_q = gw_q.ingest_media_event(ev_q(kind="audio_output_done", response_id="A", playback_gen=1))
+        self.assertEqual(done_q["status"], "ok")
+        late_q1 = gw_q.ingest_media_event(
+            ev_q(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20})
+        )
+        self.assertEqual(late_q1["disposition"], "fenced")
+        self.assertEqual(late_q1["playback"]["queued_audio_ms"], 20)
+        self.assertEqual(late_q1["playback"]["generated_audio_ms"], 20)
+
+        term_q = gw_q.ingest_media_event(ev_q(kind="response_terminal", response_id="A", playback_gen=1))
+        self.assertEqual(term_q["status"], "ok")
+        self.assertEqual(term_q["playback"]["outcome"], "playing")
+        self.assertIsNone(term_q["playback"]["confirmed_audio_ms"])
+        premature_bq1 = gw_q.ingest_media_event(ev_q(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(premature_bq1["status"], "diagnostic")
+        self.assertEqual(premature_bq1["code"], "stale_response_ignored")
+
+        xon_q = gw_q.ingest_media_event(ev_q(kind="media_xon", response_id="A", playback_gen=1))
+        self.assertEqual(xon_q["status"], "ok")
+        self.assertEqual(xon_q["flushed_sent_ms"], 20)
+        self.assertEqual(xon_q["playback"]["sent_audio_ms"], 20)
+        self.assertEqual(xon_q["playback"]["queued_audio_ms"], 0)
+        premature_bq2 = gw_q.ingest_media_event(ev_q(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(premature_bq2["code"], "stale_response_ignored")
+        late_q2 = gw_q.ingest_media_event(
+            ev_q(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20})
+        )
+        self.assertEqual(late_q2["disposition"], "fenced")
+        self.assertEqual(late_q2["playback"]["sent_audio_ms"], 20)
+
+        conf_q = gw_q.ingest_media_event(
+            ev_q(kind="playback_confirmed", response_id="A", playback_gen=1, payload={"confirmed_audio_ms": 20})
+        )
+        self.assertEqual(conf_q["status"], "ok")
+        self.assertEqual(conf_q["playback"]["outcome"], "completed")
+        self.assertEqual(conf_q["playback"]["confirmed_audio_ms"], 20)
+        start_bq = gw_q.ingest_media_event(ev_q(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(start_bq["status"], "ok")
+        out_bq = gw_q.ingest_media_event(
+            ev_q(kind="audio_output", response_id="B", playback_gen=1, payload={"duration_ms": 15})
+        )
+        self.assertEqual(out_bq["disposition"], "sent")
+        self.assertEqual(out_bq["playback"]["sent_audio_ms"], 35)
+
+        # 4. Late legitimate playback_confirmed after response_terminal (without XOFF)
+        gw_l, _ = self._create_loopback_gateway()
+        seq_l = 0
+
+        def ev_l(**kw):
+            nonlocal seq_l
+            seq_l += 1
+            return make_event(event_id=f"f15l-{seq_l}", source_event_id=f"src-f15l-{seq_l}", seq=seq_l, **kw)
+
+        gw_l.ingest_media_event(ev_l(kind="response_started", response_id="A", playback_gen=1))
+        gw_l.ingest_media_event(
+            ev_l(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20})
+        )
+        term_l = gw_l.ingest_media_event(ev_l(kind="response_terminal", response_id="A", playback_gen=1))
+        self.assertEqual(term_l["status"], "ok")
+        self.assertEqual(term_l["playback"]["outcome"], "playing")
+        self.assertIsNone(term_l["playback"]["confirmed_audio_ms"])
+        late_l = gw_l.ingest_media_event(
+            ev_l(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20})
+        )
+        self.assertEqual(late_l["disposition"], "fenced")
+        self.assertEqual(late_l["playback"]["sent_audio_ms"], 20)
+        premature_bl = gw_l.ingest_media_event(ev_l(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(premature_bl["code"], "stale_response_ignored")
+        conf_l = gw_l.ingest_media_event(
+            ev_l(kind="playback_confirmed", response_id="A", playback_gen=1, payload={"confirmed_audio_ms": 20})
+        )
+        self.assertEqual(conf_l["status"], "ok")
+        self.assertEqual(conf_l["playback"]["outcome"], "completed")
+        self.assertEqual(conf_l["playback"]["confirmed_audio_ms"], 20)
+        start_bl = gw_l.ingest_media_event(ev_l(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(start_bl["status"], "ok")
+
+        # 5. Zero-audio audio_output_done alone does not allow switching to B, and fences late chunks
+        gw_d, _ = self._create_loopback_gateway()
+        seq_d = 0
+
+        def ev_d(**kw):
+            nonlocal seq_d
+            seq_d += 1
+            return make_event(event_id=f"f15d-{seq_d}", source_event_id=f"src-f15d-{seq_d}", seq=seq_d, **kw)
+
+        gw_d.ingest_media_event(ev_d(kind="response_started", response_id="A", playback_gen=1))
+        done_d = gw_d.ingest_media_event(ev_d(kind="audio_output_done", response_id="A", playback_gen=1))
+        self.assertEqual(done_d["status"], "ok")
+        late_d = gw_d.ingest_media_event(
+            ev_d(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20})
+        )
+        self.assertEqual(late_d["disposition"], "fenced")
+        self.assertEqual(late_d["playback"]["generated_audio_ms"], 0)
+        blocked_bd = gw_d.ingest_media_event(ev_d(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(blocked_bd["code"], "stale_response_ignored")
+        term_d = gw_d.ingest_media_event(ev_d(kind="response_terminal", response_id="A", playback_gen=1))
+        self.assertEqual(term_d["status"], "ok")
+        self.assertEqual(term_d["playback"]["outcome"], "idle")
+        self.assertIsNone(term_d["playback"]["confirmed_audio_ms"])
+        start_bd = gw_d.ingest_media_event(ev_d(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(start_bd["status"], "ok")
+
+        # 6. XON flushing queued audio after earlier 0ms confirmation resets outcome to playing
+        gw_x, _ = self._create_loopback_gateway()
+        seq_x = 0
+
+        def ev_x(**kw):
+            nonlocal seq_x
+            seq_x += 1
+            return make_event(event_id=f"f15x-{seq_x}", source_event_id=f"src-f15x-{seq_x}", seq=seq_x, **kw)
+
+        gw_x.ingest_media_event(ev_x(kind="response_started", response_id="A", playback_gen=1))
+        gw_x.ingest_media_event(ev_x(kind="media_xoff", response_id="A", playback_gen=1))
+        gw_x.ingest_media_event(
+            ev_x(kind="audio_output", response_id="A", playback_gen=1, payload={"duration_ms": 20})
+        )
+        conf_zero = gw_x.ingest_media_event(
+            ev_x(kind="playback_confirmed", response_id="A", playback_gen=1, payload={"confirmed_audio_ms": 0})
+        )
+        self.assertEqual(conf_zero["playback"]["outcome"], "completed")
+        xon_x = gw_x.ingest_media_event(ev_x(kind="media_xon", response_id="A", playback_gen=1))
+        self.assertEqual(xon_x["flushed_sent_ms"], 20)
+        self.assertEqual(xon_x["playback"]["outcome"], "playing")
+        blocked_bx = gw_x.ingest_media_event(ev_x(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(blocked_bx["code"], "stale_response_ignored")
+        conf_20 = gw_x.ingest_media_event(
+            ev_x(kind="playback_confirmed", response_id="A", playback_gen=1, payload={"confirmed_audio_ms": 20})
+        )
+        self.assertEqual(conf_20["playback"]["outcome"], "completed")
+        start_bx = gw_x.ingest_media_event(ev_x(kind="response_started", response_id="B", playback_gen=1))
+        self.assertEqual(start_bx["status"], "ok")
+
+    def test_tool_call_id_bound_on_reuse_and_in_flight_rejects_key_swap_and_preserves_receipt(self) -> None:
+        # 1. F16 exact sequence: (a, media:update:1) -> (b, media:update:1) -> (b, media:update:2)
+        def prop(seq: int, call_id: str, bkey: str, *, response_id: str = "A", gen: int = 1, playback_gen: int = 1, deadline_ms: int = 5000, party_size: int = 2, tag: str = "f16"):
+            return make_event(
+                event_id=f"{tag}-{seq}",
+                source_event_id=f"src-{tag}-{seq}",
+                seq=seq,
+                kind="tool_proposal",
+                response_id=response_id,
+                call_id=call_id,
+                gen=gen,
+                playback_gen=playback_gen,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": party_size},
+                    "business_operation_key": bkey,
+                    "deadline_ms": deadline_ms,
+                },
+            )
+
+        r1 = self.gw.ingest_media_event(prop(1, "a", "media:update:1"))
+        self.assertEqual(r1["status"], "ok")
+        self.assertTrue(r1["dispatched"])
+        self.assertEqual(r1["result"]["correlation_ref"], "a")
+        op1 = r1["result"]["operation_ref"]
+        self.assertEqual(self.exec_count, 1)
+
+        r2 = self.gw.ingest_media_event(prop(2, "b", "media:update:1"))
+        self.assertEqual(r2["status"], "reused")
+        self.assertFalse(r2["dispatched"])
+        self.assertEqual(r2["call_id"], "b")
+        self.assertEqual(r2["original_correlation_ref"], "a")
+        self.assertEqual(r2["result"]["correlation_ref"], "b")
+        self.assertEqual(r2["result"]["operation_ref"], op1)
+        validate_boundary_payload(r2["result"])
+        rec1 = self.gw.get_operation_receipt(tenant_id=TENANT, catalog_id=CAT, operation_ref=op1)
+        self.assertEqual(rec1.correlation_ref, "a")
+        self.assertEqual(self.exec_count, 1)
+
+        with self.assertRaises(OperationConflictError) as ctx:
+            self.gw.ingest_media_event(prop(3, "b", "media:update:2"))
+        self.assertEqual(ctx.exception.code, "CALL_ID_CONFLICT")
+        self.assertEqual(self.exec_count, 1)
+
+        # Swapped key media:update:2 was NOT reserved/poisoned; fresh call_id "c" succeeds
+        r4 = self.gw.ingest_media_event(prop(4, "c", "media:update:2"))
+        self.assertEqual(r4["status"], "ok")
+        self.assertTrue(r4["dispatched"])
+        self.assertEqual(r4["result"]["correlation_ref"], "c")
+        self.assertEqual(self.exec_count, 2)
+
+        # 2. Key swap to an ALREADY existing key still raises CALL_ID_CONFLICT
+        with self.assertRaises(OperationConflictError) as ctx:
+            self.gw.ingest_media_event(prop(5, "b", "media:update:2"))
+        self.assertEqual(ctx.exception.code, "CALL_ID_CONFLICT")
+        self.assertEqual(self.exec_count, 2)
+
+        # 3. Same-key legal retries for both "b" and "a" keep working and preserve original receipt
+        r6 = self.gw.ingest_media_event(prop(6, "b", "media:update:1"))
+        self.assertEqual(r6["status"], "reused")
+        self.assertEqual(r6["result"]["correlation_ref"], "b")
+        self.assertEqual(r6["original_correlation_ref"], "a")
+        self.assertEqual(r6["result"]["operation_ref"], op1)
+        r7 = self.gw.ingest_media_event(prop(7, "a", "media:update:1"))
+        self.assertEqual(r7["status"], "reused")
+        self.assertEqual(r7["result"]["correlation_ref"], "a")
+        self.assertEqual(r7["original_correlation_ref"], "a")
+        self.assertEqual(r7["result"]["operation_ref"], op1)
+        self.assertEqual(self.gw.get_operation_receipt(tenant_id=TENANT, catalog_id=CAT, operation_ref=op1).correlation_ref, "a")
+        self.assertEqual(self.exec_count, 2)
+
+        # 4. In-flight reentrancy binds call_id on in_flight and rejects key swap inside executor
+        nested_results: list[dict] = []
+        nested_conflicts: list[OperationConflictError] = []
+        gw_inf = VoiceGatewayBoundary()
+        exec_inf: list[str] = []
+
+        def inf_executor(req: ToolExecutionRequest) -> ToolExecutionResult:
+            exec_inf.append(req.trusted_context.provider_call_id)
+            if len(exec_inf) == 1:
+                nested_results.append(
+                    gw_inf.ingest_media_event(prop(2, "b", "media:update:1", tag="f16i"))
+                )
+                nested_results.append(
+                    gw_inf.ingest_media_event(prop(3, "b", "media:update:1", tag="f16i"))
+                )
+                try:
+                    gw_inf.ingest_media_event(prop(4, "b", "media:update:2", tag="f16i"))
+                except OperationConflictError as exc:
+                    nested_conflicts.append(exc)
+            return ToolExecutionResult(
+                tool_name=req.tool_name,
+                outcome=ToolOutcome.OK,
+                correlation_ref=req.trusted_context.provider_call_id,
+                operation_ref=f"op_inf_{len(exec_inf)}",
+                business_operation_key=req.trusted_context.business_operation_key,
+                reconciliation_token=None,
+                data={"party_size": req.arguments["party_size"]},
+                error_code=None,
+                error_message=None,
+                retryable=False,
+                evidence_refs=(f"ev:inf:{len(exec_inf)}",),
+                source_connection_generation=req.trusted_context.connection_generation,
+            )
+
+        gw_inf.register_catalog(
+            CatalogRegistration(
+                catalog_id=CAT,
+                domain_namespace="synthetic.media",
+                allowed_tenant_ids=(TENANT,),
+                callback_endpoint_ref="cb://media/voice",
+                recording_policy_namespace="rec.media",
+                transfer_queue_namespace="queue.media",
+                tools=(
+                    ToolDefinition(
+                        name="media.update_order",
+                        description="Synthetic mutating tool",
+                        side_effect=ToolSideEffect.MUTATE,
+                        required_params=("party_size",),
+                    ),
+                ),
+                executor=inf_executor,
+            )
+        )
+        g_inf = gw_inf.admit_session(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            conversation_thread_id=str(UUID(int=304)),
+            case_id=str(UUID(int=305)),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            verification_tier=VerificationTier.LOOPBACK_SIMULATION,
+            now=T0,
+        )
+        gw_inf.connect_media(
+            grant_token=g_inf.grant_token,
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-1",
+            media_start_payload={
+                "connection_id": "conn-m1",
+                "channel": "PJSIP/loopback-1",
+                "format": "alaw",
+                "optimal_frame_size": 160,
+                "ptime_ms": 20,
+            },
+            now=T0 + timedelta(seconds=1),
+        )
+        inf_r1 = gw_inf.ingest_media_event(prop(1, "a", "media:update:1", tag="f16i"))
+        self.assertEqual(inf_r1["status"], "ok")
+        self.assertTrue(inf_r1["dispatched"])
+        self.assertEqual(exec_inf, ["a"])
+        self.assertEqual(len(nested_results), 2)
+        for nr in nested_results:
+            self.assertEqual(nr["status"], "in_flight")
+            self.assertEqual(nr["code"], "operation_in_flight")
+            self.assertFalse(nr["dispatched"])
+            self.assertEqual(nr["call_id"], "b")
+            self.assertEqual(nr["original_correlation_ref"], "a")
+            self.assertEqual(nr["result"]["correlation_ref"], "b")
+            validate_boundary_payload(nr["result"])
+        self.assertEqual(len(nested_conflicts), 1)
+        self.assertEqual(nested_conflicts[0].code, "CALL_ID_CONFLICT")
+        inf_rec = gw_inf.get_operation_receipt(tenant_id=TENANT, catalog_id=CAT, operation_ref="op_inf_1")
+        self.assertEqual(inf_rec.correlation_ref, "a")
+
+        inf_reuse = gw_inf.ingest_media_event(prop(5, "b", "media:update:1", tag="f16i"))
+        self.assertEqual(inf_reuse["status"], "reused")
+        self.assertEqual(inf_reuse["result"]["correlation_ref"], "b")
+        self.assertEqual(inf_reuse["original_correlation_ref"], "a")
+        self.assertEqual(inf_reuse["result"]["operation_ref"], "op_inf_1")
+        with self.assertRaises(OperationConflictError) as ctx:
+            gw_inf.ingest_media_event(prop(6, "b", "media:update:2", tag="f16i"))
+        self.assertEqual(ctx.exception.code, "CALL_ID_CONFLICT")
+        inf_c = gw_inf.ingest_media_event(prop(7, "c", "media:update:2", tag="f16i"))
+        self.assertTrue(inf_c["dispatched"])
+        self.assertEqual(exec_inf, ["a", "c"])
+
+        # 5. Invalid requests (deadline_ms, key format, whitespace call_id, payload conflict) do not occupy call_id
+        with self.assertRaises(ValueError):
+            self.gw.ingest_media_event(prop(8, "free-id", "media:update:free", deadline_ms=0))
+        with self.assertRaises(ValueError):
+            self.gw.ingest_media_event(prop(9, "free-id", "bad-key-no-colon"))
+        with self.assertRaises(ValueError):
+            self.gw.ingest_media_event(prop(10, "   ", "media:update:1"))
+        with self.assertRaises(OperationConflictError) as ctx:
+            self.gw.ingest_media_event(prop(11, "free-id", "media:update:1", party_size=9))
+        self.assertEqual(ctx.exception.code, "BUSINESS_KEY_CONFLICT")
+        r_free = self.gw.ingest_media_event(prop(12, "free-id", "media:update:free"))
+        self.assertEqual(r_free["status"], "ok")
+        self.assertTrue(r_free["dispatched"])
+        self.assertEqual(self.exec_count, 3)
+
+        # 6. Cross-playback-generation (same connection_generation=1) remains bound;
+        # cross-connection-generation (reconnect -> gen=2) is isolated
+        self.gw.ingest_media_event(make_event(event_id="f16-start-a", seq=13, kind="response_started", response_id="A"))
+        self.gw.ingest_media_event(make_event(event_id="f16-barge-a", seq=14, kind="barge_in_truncated", response_id="A"))
+        with self.assertRaises(OperationConflictError) as ctx:
+            self.gw.ingest_media_event(prop(15, "b", "media:update:3", response_id="B", gen=1, playback_gen=2))
+        self.assertEqual(ctx.exception.code, "CALL_ID_CONFLICT")
+        self.assertEqual(self.exec_count, 3)
+
+        self.gw.disconnect_session(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1", now=T0)
+        reconn = self.gw.reconnect_session(
+            tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1", now=T0 + timedelta(seconds=5)
+        )
+        self.assertEqual(reconn.connection_generation, 2)
+        r_gen2 = self.gw.ingest_media_event(prop(16, "b", "media:update:gen2", response_id="B", gen=2, playback_gen=2))
+        self.assertEqual(r_gen2["status"], "ok")
+        self.assertTrue(r_gen2["dispatched"])
+        self.assertEqual(r_gen2["result"]["correlation_ref"], "b")
+        self.assertEqual(self.exec_count, 4)
+
+        r_gen2_reuse = self.gw.ingest_media_event(prop(17, "b2", "media:update:1", response_id="B", gen=2, playback_gen=2))
+        self.assertEqual(r_gen2_reuse["status"], "reused")
+        self.assertEqual(r_gen2_reuse["result"]["correlation_ref"], "b2")
+        self.assertEqual(r_gen2_reuse["original_correlation_ref"], "a")
+        self.assertEqual(r_gen2_reuse["result"]["source_connection_generation"], 1)
+        with self.assertRaises(OperationConflictError) as ctx:
+            self.gw.ingest_media_event(prop(18, "b2", "media:update:gen2-swap", response_id="B", gen=2, playback_gen=2))
+        self.assertEqual(ctx.exception.code, "CALL_ID_CONFLICT")
+        self.assertEqual(self.exec_count, 4)
 
 
 if __name__ == "__main__":

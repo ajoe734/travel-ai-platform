@@ -85,6 +85,8 @@ class _ResponsePlaybackState:
     sent_audio_ms: int = 0
     queued_chunks_ms: list[int] = field(default_factory=list)
     confirmed_audio_ms: int | None = None
+    audio_output_done: bool = False
+    terminal: bool = False
 
     @property
     def queued_audio_ms(self) -> int:
@@ -157,7 +159,8 @@ class PlaybackOutputFence:
             return False, "stale_response_ignored"
         if self.active_response_id is not None:
             if self.active_response_id == response_id:
-                if self.outcome == "completed":
+                prev_state = self._active_state()
+                if self.outcome == "completed" or (prev_state is not None and prev_state.terminal):
                     return False, "stale_response_ignored"
                 return True, None
             prev_state = self._active_state()
@@ -200,10 +203,15 @@ class PlaybackOutputFence:
             or self.active_response_id != response_id
         ):
             return "fenced"
-        state = self._response_states.setdefault(
-            (response_id, playback_generation),
-            _ResponsePlaybackState(response_id=response_id, playback_generation=playback_generation),
-        )
+        state = self._response_states.get((response_id, playback_generation))
+        if state is not None and (state.audio_output_done or state.terminal):
+            return "fenced"
+        if state is None:
+            state = _ResponsePlaybackState(
+                response_id=response_id,
+                playback_generation=playback_generation,
+            )
+            self._response_states[(response_id, playback_generation)] = state
         state.generated_audio_ms += duration_ms
         self.generated_audio_ms += duration_ms
         self.playback_sequence += 1
@@ -242,7 +250,58 @@ class PlaybackOutputFence:
         state.sent_audio_ms += flushed
         self.queued_audio_ms = max(0, self.queued_audio_ms - flushed)
         self.sent_audio_ms += flushed
+        if flushed > 0:
+            self.outcome = "playing"
         return flushed
+
+    def mark_audio_output_done(
+        self,
+        *,
+        response_id: str | None,
+        playback_generation: int,
+        owner_epoch: int,
+    ) -> tuple[bool, str | None]:
+        if owner_epoch != self.owner_epoch:
+            return False, "stale_owner_epoch_fenced"
+        if self.active_response_id is None or not self.is_current_playback_scope(
+            response_id=response_id,
+            playback_generation=playback_generation,
+        ):
+            return False, "stale_response_ignored"
+        state = self._active_state()
+        if state is None or state.audio_output_done or state.terminal:
+            return False, "stale_response_ignored"
+        state.audio_output_done = True
+        return True, None
+
+    def mark_response_terminal(
+        self,
+        *,
+        response_id: str | None,
+        playback_generation: int,
+        owner_epoch: int,
+    ) -> tuple[bool, str | None]:
+        if owner_epoch != self.owner_epoch:
+            return False, "stale_owner_epoch_fenced"
+        if self.active_response_id is None or not self.is_current_playback_scope(
+            response_id=response_id,
+            playback_generation=playback_generation,
+        ):
+            return False, "stale_response_ignored"
+        state = self._active_state()
+        if state is None or state.terminal:
+            return False, "stale_response_ignored"
+        state.audio_output_done = True
+        state.terminal = True
+        # Zero-audio terminal response has no audio to confirm; close it cleanly
+        # without fabricating confirmed_audio_ms so the next response can start.
+        if state.generated_audio_ms == 0 and state.sent_audio_ms == 0 and state.queued_audio_ms == 0:
+            self._completed_responses.add(self.active_response_id)
+            self.active_response_id = None
+            self.xoff_paused = False
+            if state.confirmed_audio_ms is None:
+                self.outcome = "idle"
+        return True, None
 
     def mark_playback_confirmed(
         self,
@@ -361,7 +420,7 @@ class ReplayGuard:
     def __init__(self) -> None:
         self._event_ids: dict[tuple[str, str, str], str] = {}
         self._source_event_ids: dict[tuple[str, str, str], str] = {}
-        self._submitted_results: set[tuple[str, str, int, str]] = set()
+        self._submitted_results: dict[tuple[str, str, int, str], tuple[str, str | None, str, str]] = {}
 
     def check_event(self, event: MediaEventEnvelope) -> Literal["ACCEPT", "DUPLICATE"]:
         ekey = (event.tenant_id, event.voice_session_id, event.event_id)
@@ -386,6 +445,32 @@ class ReplayGuard:
         self._source_event_ids[skey] = event.payload_hash
         return "ACCEPT"
 
+    def get_tool_call_binding(
+        self,
+        tenant_id: str,
+        voice_session_id: str,
+        connection_generation: int,
+        call_id: str,
+    ) -> tuple[str, str | None, str, str] | None:
+        return self._submitted_results.get((tenant_id, voice_session_id, connection_generation, call_id))
+
+    def bind_tool_call(
+        self,
+        tenant_id: str,
+        voice_session_id: str,
+        connection_generation: int,
+        call_id: str,
+        binding: tuple[str, str | None, str, str],
+    ) -> Literal["BOUND", "MATCHED", "CONFLICT"]:
+        key = (tenant_id, voice_session_id, connection_generation, call_id)
+        existing = self._submitted_results.get(key)
+        if existing is None:
+            self._submitted_results[key] = binding
+            return "BOUND"
+        if existing == binding:
+            return "MATCHED"
+        return "CONFLICT"
+
     def submit_tool_result_once(
         self,
         tenant_id: str,
@@ -396,5 +481,5 @@ class ReplayGuard:
         key = (tenant_id, voice_session_id, connection_generation, call_id)
         if key in self._submitted_results:
             return False
-        self._submitted_results.add(key)
+        self._submitted_results[key] = ("", None, "", "")
         return True
