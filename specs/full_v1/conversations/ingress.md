@@ -40,7 +40,7 @@
   不重送交易或推測 read。
 - 每一次送出／補送前，delivery boundary 以 `PostgresIdentityLinkReader` 重新讀取
   session grant（包含有效 link revision、purpose/resource、active channel/voice session），
-  並 `FOR UPDATE` 比對目前 reply lease 的 owner/epoch。失敗時 provider callback 不執行；
+  並以既有 thread advisory transaction lock 比對目前 reply lease 的 owner/epoch。失敗時 provider callback 不執行；
   delivery receipt 只描述通知效果，不能重做原交易。
 
 ## 驗收與目前證據
