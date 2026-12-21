@@ -14,6 +14,8 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
+import psycopg
+from psycopg import sql
 
 from connectors.messaging import TextChannelAdapter, VerifiedInboundTextEnvelope, default_text_capabilities
 from db.repository import db
@@ -223,6 +225,77 @@ def test_apply_failure_rolls_back_formal_submission_and_never_acknowledges(conn,
 
     assert acknowledgements == []
     # A different real connection proves rollback left no retry-looking row.
+    with db.connect(app_database_url) as reader:
+        assert _inbox_rows(reader, tenant_a) == []
+
+
+def test_deferred_postgres_commit_failure_never_acknowledges_or_leaves_ingress(
+    conn, admin_database_url, app_database_url, tenant_a,
+):
+    """Exercise a real failure from PostgreSQL's outer transaction COMMIT.
+
+    The apply-failure regression above exits the transaction by raising from
+    the resolver.  This probe instead installs a one-event deferred constraint
+    trigger using the admin fixture: inbox insertion and continuation both
+    succeed, then PostgreSQL rejects the transaction only as the formal
+    ``tenant_transaction`` commits.  It proves the ACK is after COMMIT rather
+    than merely after the application write calls.
+    """
+    verifier, case_id, account_id = _ingress(tenant_a, source="commit-failure")
+    resolver = CountingResolver(tenant_a, case_id, account_id)
+    acknowledgements: list[str] = []
+    event_id = str(uuid4())
+    suffix = event_id.replace("-", "")
+    function_name = f"verified_ingress_commit_fail_{suffix}"
+    trigger_name = f"verified_ingress_commit_fail_{suffix}"
+
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        admin.execute(
+            sql.SQL(
+                """
+                CREATE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.id::text = TG_ARGV[0] THEN
+                        RAISE EXCEPTION 'injected deferred verified ingress commit failure';
+                    END IF;
+                    RETURN NULL;
+                END;
+                $$
+                """
+            ).format(sql.Identifier(function_name))
+        )
+        admin.execute(
+            sql.SQL(
+                """
+                CREATE CONSTRAINT TRIGGER {}
+                AFTER INSERT ON inbox_event
+                DEFERRABLE INITIALLY DEFERRED
+                FOR EACH ROW EXECUTE FUNCTION {}({})
+                """
+            ).format(
+                sql.Identifier(trigger_name), sql.Identifier(function_name), sql.Literal(event_id),
+            )
+        )
+    try:
+        with pytest.raises(psycopg.Error, match="injected deferred verified ingress commit failure"):
+            _receive(
+                conn,
+                verifier,
+                resolver,
+                inbox_event_id=event_id,
+                acknowledge=lambda receipt: acknowledgements.append(receipt.outcome),
+            )
+    finally:
+        with psycopg.connect(admin_database_url, autocommit=True) as admin:
+            admin.execute(
+                sql.SQL("DROP TRIGGER IF EXISTS {} ON inbox_event").format(sql.Identifier(trigger_name))
+            )
+            admin.execute(sql.SQL("DROP FUNCTION IF EXISTS {}()").format(sql.Identifier(function_name)))
+
+    assert acknowledgements == []
+    assert resolver.calls == ["commit-failure"]
+    # A distinct application connection proves the aborted commit persisted
+    # neither the durable inbox event nor its continuation-visible outcome.
     with db.connect(app_database_url) as reader:
         assert _inbox_rows(reader, tenant_a) == []
 
