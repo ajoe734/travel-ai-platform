@@ -1,11 +1,11 @@
-"""正式主線與 grant。只替換去識別文字讀取。"""
+"""正式主線與 grant。合成文字、模型與當前語音投影。"""
 from unittest.mock import Mock
 
 import pytest
 
 from db.repository import conversation_repository as threads, db, full_v1
 from services.conversations.context import ScopedEvent, build_agent_context
-from services.execution.travel_tools import replay_messages
+from services.execution.travel_tools import ResponsesModel, replay_messages
 from tests.db.full_v1_execution.test_thread_lease import start
 from tests.db.full_v1_schema.test_thread import grant, inbound, ref, room, stores, uid
 
@@ -38,8 +38,21 @@ def test_voice_replay_loses_revoked_line_content(conn, stores, app_database_url)
     text = Mock(return_value="兩人")
     with db.connect(app_database_url) as fresh, full_v1.store_transaction(fresh, **store):
         assert replay_messages(fresh, context, text) == [dict(kind="INBOUND_MESSAGE", text="兩人")]
-        full_v1.append_identity(fresh, dict(line["identity"], status="REVOKED", revision=2,
-                                           revocation=ref(x, uid())), case_id=x["case"])
+
+    def revoke_during_read(reader, tenant_id, key):
+        with db.connect(app_database_url) as writer, full_v1.store_transaction(writer, **store):
+            full_v1.append_identity(writer, dict(line["identity"], status="REVOKED", revision=2,
+                                                 revocation=ref(x, uid())), case_id=x["case"])
+        return text(reader, tenant_id, key)
+
+    client = Mock()
+    model = ResponsesModel(client, "synthetic", lambda: full_v1.store_transaction(conn, **store),
+                           revoke_during_read, lambda reader: context)
+    text.reset_mock()
+    with pytest.raises(PermissionError, match="event no longer visible"):
+        model(context)
+    client.responses.create.assert_not_called()
+    with db.connect(app_database_url) as fresh, full_v1.store_transaction(fresh, **store):
         with pytest.raises(PermissionError):
             replay_messages(fresh, context, text)
-        text.assert_called_once_with(fresh, tenant, event["content_ref"]["id"])
+        text.assert_called_once_with(conn, tenant, event["content_ref"]["id"])
