@@ -9,6 +9,7 @@ from tests.full_v1.contracts.test_conversation_event import thread
 import pytest
 from jsonschema import ValidationError
 
+from services.authorization.errors import AuthorizationError
 from services.conversations import agent, ownership
 from services.conversations.context import ScopedEvent, ScopedReceipt
 from services.conversations.identity_link import CurrentIdentityLink
@@ -44,7 +45,7 @@ def run(monkeypatch):
     history["sessions"][2]["case"] = case
     for event in history["events"]:
         event["case"] = case
-    state = dict(history=history)
+    state = dict(history=history, now=SENT_AT, read_tool=Mock())
     writes = []
     db_execute = conn.execute.side_effect
     session = Mock()
@@ -76,9 +77,9 @@ def run(monkeypatch):
     switch(False)
     monkeypatch.setattr(agent.threads, "scope", lambda c: (booking.TENANT, "MOCK"))
     monkeypatch.setattr(ownership, "locked_lease", lambda c, t: state["scope"]["lease"])
-    monkeypatch.setattr(ownership, "database_now", lambda c: SENT_AT)
+    monkeypatch.setattr(ownership, "database_now", lambda c: state["now"])
     monkeypatch.setattr(agent, "PostgresIdentityLinkReader",
-                        lambda c, b: lambda: CurrentIdentityLink(state["scope"]["link"], SENT_AT))
+                        lambda c, b: lambda: CurrentIdentityLink(state["scope"]["link"], state["now"]))
     def append(c, *, thread_id, account_id, expected_revision, event):
         assert thread_id == history["thread"]["id"] and history["revision"] == expected_revision
         history["events"].append(event)
@@ -99,7 +100,7 @@ def run(monkeypatch):
             return output
 
         return agent.run_turn(transaction=lambda: nullcontext(conn), read=lambda c: state["view"],
-                              model=model, holder="worker", connector=connector, catalog=svc.catalog,
+                              model=model, read_tool=state["read_tool"], holder="worker", connector=connector, catalog=svc.catalog,
                               worker_connection_factory=lambda: conn)
 
     return turn, switch, state, writes, connector, execution, task
@@ -222,3 +223,73 @@ def test_outstanding_receipt_blocks_changed_proposal_and_revoked_read(run):
         turn({"tool": "receipt.lookup"}, lambda: state["scope"]["link"].update(revoked_at=SENT_AT))
     assert len(writes) == 1 and execution.record_attempt.call_count == 1
     assert (connector.create_booking.call_count, connector.lookup_booking.call_count) == (1, 0)
+
+
+LATER = "2026-12-01T00:10:00Z"
+
+
+def test_model_delay_starts_fresh_lease(run):
+    turn, _, state, _, connector, execution, _ = run
+    connector.create_booking.side_effect = TimeoutError
+    assert turn({"tool": "booking.propose"}, lambda: state.update(now=LATER))["status"] == "UNKNOWN"
+    claim = execution.claim_new_task_for_dispatch.call_args.kwargs
+    assert claim["now"] == LATER and claim["lease_until"] == "2026-12-01T00:10:30+00:00"
+    assert execution.record_attempt.call_args.kwargs["started_at"] == LATER
+    assert connector.create_booking.call_count == 1
+
+
+@pytest.mark.parametrize("stage", ["model", "tx1"])
+@pytest.mark.parametrize("reason", ["approval", "quote", "merchant", "grant"])
+def test_dispatch_clock_rejects_stale_authority(run, stage, reason, monkeypatch):
+    turn, _, state, writes, connector, execution, task = run
+    repo = execution.auth_repo
+    connector.create_booking.side_effect = TimeoutError
+    delayed = LATER
+    if reason == "approval":
+        booking.service.approval_repository.get_approval_record.return_value["expires_at"] = LATER
+    elif reason == "quote":
+        # 正式 accept_order 會將決策截止時間縮至報價期限。
+        delayed = "2026-12-01T01:05:00Z"
+        monkeypatch.setattr(booking.service.approval_repository, "revoke_approval", Mock())
+    elif reason == "merchant":
+        merchant = store(ref(88))
+        authorization = repo.get_authorization.return_value
+        authorization.pop("grant_refs")
+        authorization["approval_refs"] = [merchant]
+        repo.is_approval_effective.side_effect = lambda tenant, key, at: key != merchant["id"] or at < LATER
+    else:
+        repo.get_grant.return_value["expiry"] = LATER
+
+    def load(*args, **kwargs):
+        if stage == "tx1":
+            state.update(now=delayed)
+        if execution.claim_new_task_for_dispatch.called:
+            return execution.claim_new_task_for_dispatch.return_value
+        return task
+
+    execution.get_execution_task.side_effect = load
+
+    def delay():
+        if stage == "model":
+            state.update(now=delayed)
+
+    error = AuthorizationError if reason in ("merchant", "grant") else booking.WorkPhaseMismatchError
+    with pytest.raises(error, match={"approval": "approval is expired", "quote": "approval is expired",
+                                    "merchant": "revoked", "grant": "grant .* expired"}[reason]):
+        turn({"tool": "booking.propose"}, delay)
+    execution.claim_new_task_for_dispatch.assert_not_called()
+    execution.record_attempt.assert_not_called()
+    repo.mark_dispatched.assert_not_called()
+    assert not writes and (connector.create_booking.call_count, connector.lookup_booking.call_count) == (0, 0)
+
+
+@pytest.mark.parametrize("output", [{"tool": "knowledge.search", "query": "入住政策"}, {"tool": "quote.lookup"}])
+def test_read_tool_rechecks_link_after_model(run, output):
+    turn, _, state, writes, connector, execution, _ = run
+    assert turn(output) is state["read_tool"].return_value
+    state["read_tool"].assert_called_once_with(state["context"], output)
+    with pytest.raises(PermissionError):
+        turn(output, lambda: state["scope"]["link"].update(revoked_at=SENT_AT))
+    assert state["read_tool"].call_count == 1
+    assert not writes and not execution.record_attempt.called
+    assert (connector.create_booking.call_count, connector.lookup_booking.call_count) == (0, 0)
