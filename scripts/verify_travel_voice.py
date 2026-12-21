@@ -14,6 +14,11 @@ line_query.quote_event_id 指向該電話 event_id，events 陣列可亂序。�
 QUOTE_FIELDS，沿用所在事件的租戶及案件。proposal_id、source_id、citation
 只存去識別代碼。proposal_revision 為正整數，expires_at 為含時區的 RFC3339，
 金額為最小單位十進位整數字串，幣別為三碼大寫，精度與來源版本均須保留。
+canary_recovery 收據除決策引用外，另填 retirement_decision。KEEP_LEGACY
+保留舊入口，不附退役資料。REQUEST_REVIEW 僅申請人工覆核，須在清單列獨立填
+deployment_inventory（candidate_sha、tenant_id、environment、assessment_id、
+channels 渠道陣列），收據另填 assessment_id 及 snapshots（RetirementEvidence
+陣列）。快照沿用收據版本與環境，每列明列租戶、渠道和批次。
 範例見 tests/voice_evidence_test.py。不要放個資、音訊或憑證。
 
 0 僅表示實測申報結構齊備，1 缺件或模擬，2 輸入無法解析。只讀取本機檔案。
@@ -22,6 +27,8 @@ QUOTE_FIELDS，沿用所在事件的租戶及案件。proposal_id、source_id、
 import argparse
 import json
 import re
+import sys
+from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
 
@@ -29,6 +36,9 @@ if __package__:
     from . import full_v1_evidence as shared
 else:
     import full_v1_evidence as shared
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from services.ops.retirement import RetirementEvidence, assess_retirement_inventory
 
 
 REQUIRED_REFS = {
@@ -207,15 +217,70 @@ def check_events(key, receipt, simulated):
     return issues
 
 
+INVENTORY_BINDING = ("candidate_sha", "tenant_id", "environment", "assessment_id")
+SNAPSHOT_FIELDS = {field.name for field in fields(RetirementEvidence)}
+
+
+def check_retirement(row, data):
+    decision = data.get("retirement_decision")
+    if decision == "KEEP_LEGACY":
+        if "deployment_inventory" in row or {"assessment_id", "snapshots"} & data.keys():
+            return ["conflicting_retirement_evidence"]
+        return []
+    if decision != "REQUEST_REVIEW":
+        return ["invalid_retirement_decision" if decision is not None else "missing_retirement_decision"]
+
+    inventory = row.get("deployment_inventory")
+    if not isinstance(inventory, dict):
+        return ["missing_deployment_inventory"]
+    issues = []
+    if inventory.keys() - {*INVENTORY_BINDING, "channels"}:
+        issues.append("deployment_inventory.unexpected_field")
+    for field in INVENTORY_BINDING:
+        value = inventory.get(field)
+        if not shared.present(value) or value != data.get(field):
+            issues.append(f"deployment_inventory.{field}_mismatch")
+    channels = inventory.get("channels")
+    if not isinstance(channels, list):
+        issues.append("invalid_channels")
+    snapshots = data.get("snapshots")
+    if not isinstance(snapshots, list):
+        issues.append("missing_snapshots")
+    if issues:
+        return issues
+
+    evidence = []
+    for index, snapshot in enumerate(snapshots):
+        if not isinstance(snapshot, dict) or not {"tenant_id", "channel", "assessment_id"} <= snapshot.keys():
+            issues.append(f"snapshots[{index}].invalid_scope")
+        elif snapshot.keys() - SNAPSHOT_FIELDS:
+            issues.append(f"snapshots[{index}].unexpected_field")
+        else:
+            evidence.append(RetirementEvidence(**snapshot))
+    expected = [(inventory["tenant_id"], channel, inventory["assessment_id"])
+                for channel in channels]
+    review = assess_retirement_inventory(evidence, expected=expected)
+    if not review.ready_for_review:
+        issues.extend(review.blockers)
+        for index, (_, group) in enumerate(review.groups):
+            issues.extend(f"groups[{index}].{reason}" for reason in group.blockers)
+    return issues
+
+
 def check_travel(row, data, environment, tenant):
     key = row["id"]
     issues = []
     allowed = RECEIPT_FIELDS.copy()
+    row_fields = ROW_FIELDS
     if key.startswith("UCV-"):
         allowed.update((*LINKS, "events"))
     elif key == "native_voice_media":
         allowed.update(("phone_source", "webrtc_source"))
-    if row.keys() - ROW_FIELDS or data.keys() - allowed:
+    elif key == "canary_recovery":
+        row_fields = ROW_FIELDS | {"deployment_inventory"}
+        allowed.update(("retirement_decision", "assessment_id", "snapshots"))
+        issues.extend(check_retirement(row, data))
+    if row.keys() - row_fields or data.keys() - allowed:
         issues.append("unexpected_field")
     for field in ("id", "case", "entry", "run_id", "environment", "data_source", "tenant_id"):
         if not shared.present(row.get(field)) or row[field] != data.get(field):
@@ -264,6 +329,7 @@ def verify(sha, manifest):
     environment = scope.get("environment")
     gaps = {}
     checked = []
+    decision = None
     for result in common["rows"]:
         key = result["id"]
         issues = result["issues"]
@@ -277,11 +343,14 @@ def verify(sha, manifest):
                     issues.append("receipt_changed")
                 else:
                     issues.extend(check_travel(by_id[key], data, environment, scope.get("tenant_id")))
+                    if key == "canary_recovery" and not issues:
+                        decision = data["retirement_decision"]
         if issues:
             gaps[key] = issues
         else:
             checked.append(key)
-    return {"candidate_sha": sha, "structure_complete": not gaps and not common["errors"],
+    return {"candidate_sha": sha, "retirement_decision": decision,
+            "structure_complete": not gaps and not common["errors"],
             "mode": {"simulation": "simulation", "supplier_test": "supplier_test_claim",
                      "production": "production_claim"}.get(environment, "unknown")
             if isinstance(environment, str) else "unknown",
