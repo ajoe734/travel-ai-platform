@@ -248,6 +248,69 @@ def test_independent_missing_summary_survives_formal_correction_history():
         assert profit["coverage"]["covered"] == 0
 
 
+def test_independent_missing_is_not_reclassified_by_another_source_formal_summary():
+    """A same-name billing summary cannot turn a PMS gap into a correction."""
+    costs = [
+        _cost(cost_id="final", order_id="order-1", amount=20, kind="MODEL",
+              occurred_at="2026-02-01T10:00:00Z"),
+        _cost(cost_id="old", order_id="order-1", status="INCOMPLETE", kind="MODEL",
+              occurred_at="2026-02-02T09:30:00Z"),
+    ]
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=costs)):
+        billing, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", include_kinds=("order",),
+        )
+    pms = replace(billing, ref="pms", rows=(replace(
+        billing.rows[0], cost_records=(), formal_summary_missing_costs=(), costs={},
+        missing_costs=("model",)),))
+    assert _profit(billing)["coverage"]["complete"] is True
+    for ref in ("pms", "aaa"):
+        profit = _profit_for_period(calculate_periods(
+            (billing, replace(pms, ref=ref)), tenant_id="tenant-a", store_id="store-a",
+            case_id="case-order", boundaries=(date(2026, 2, 1), date(2026, 2, 2)),
+            minimum_sample=1,
+        )[0])
+        assert profit["numerator"]["known_cost"] == 20
+        assert profit["coverage"]["missing_costs"] == {"model": 1}
+        assert profit["coverage"]["covered"] == 0
+        assert profit["coverage"]["partial"] is True
+
+
+def test_old_replica_does_not_clear_independent_missing_after_formal_correction():
+    """A pre-correction replica remains formal evidence, never PMS provenance."""
+    old = _cost(cost_id="old", order_id="order-1", status="INCOMPLETE", kind="MODEL",
+                occurred_at="2026-02-01T09:30:00Z")
+    final = _cost(cost_id="final", order_id="order-1", amount=20, kind="MODEL",
+                  supersedes="old", occurred_at="2026-02-01T10:00:00Z")
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[old, final])):
+        billing, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", include_kinds=("order",),
+        )
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[old])):
+        replica, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-01T09:45:00Z", version="test-v1", include_kinds=("order",),
+        )
+    pms = replace(billing, ref="pms", rows=(replace(
+        billing.rows[0], cost_records=(), formal_summary_missing_costs=(), costs={},
+        missing_costs=("model",)),))
+    for ref in ("replica", "aaa"):
+        profit = _profit_for_period(calculate_periods(
+            (billing, pms, replace(replica, ref=ref)), tenant_id="tenant-a", store_id="store-a",
+            case_id="case-order", boundaries=(date(2026, 2, 1), date(2026, 2, 2)),
+            minimum_sample=1,
+        )[0])
+        assert profit["numerator"]["known_cost"] == 20
+        assert profit["coverage"]["missing_costs"] == {"model": 1}
+        assert profit["coverage"]["covered"] == 0
+        assert profit["coverage"]["partial"] is True
+
+
 def test_period_cutoff_preserves_prior_missing_cost_and_paid_cost_lineage():
     """A 2/2 correction cannot make the closed 2/1 view claim completeness."""
     costs = [
