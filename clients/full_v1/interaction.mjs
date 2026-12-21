@@ -14,30 +14,49 @@ function decisionInfo(value) {
   return value;
 }
 
-// thread 的 claim/release/reply 沒有伺服器端 verify/reconcile 動作，也沒有 resolved_key；
-// 只能用操作本身已經是永久事實的欄位核對：reply 的 Idempotency-Key 就是伺服器寫入的 event_id
-// （services/application/threads.py:reply() content_ref_id=key），claim/release 則是租約
-// owner_epoch 嚴格遞增且一次只有一位 owner，epoch 原封不動代表沒有任何人的請求套用成功。
-// 兩者都回傳 'RESOLVED'（已完成，恢復正常操作）或 'CLEARED'（確定未完成，可安全換新 key 重送）；
-// 其餘情況回傳 undefined，維持既有 verify/reconcile 攔阻——transfer 沒有收據可查，
-// 身分不吻合時也不得只靠 epoch 猜成功（見 specs/full_v1/application/timeline.md 已知缺口）。
+// thread 的 claim/release/reply/transfer 沒有伺服器端 verify/reconcile 動作，也沒有 resolved_key；
+// 只能用操作本身已經是永久事實的欄位核對。回傳三種形狀之一：
+// - 'RESOLVED'：強證據（append-only 的事件 id 命中），單次讀到即可立即解除，因為這類事實一旦
+//   出現不會再消失。
+// - { weak: 'RESOLVED' | 'CLEARED' }：弱證據（claim／release 只能比對 owner_epoch／state 的
+//   形狀，無法比對是否真的是本人——/v1/context 不含 actor_id，見已知缺口；reply 的「查無事件」
+//   也只能證明「目前還沒看到」，不能證明「以後也不會出現」，因為逾時的原請求可能稍後才真正落地）。
+//   這類結果只在同一個方向連續被兩次重整各自獨立重新讀取後才生效，避免「剛好重整時原請求還在
+//   路上」被誤判為確定結果而換鍵重送或誤判失敗；任何一次重整改變了方向都會重置確認次數，維持卡住。
+// - undefined：維持既有 verify/reconcile 攔阻——transfer 永遠回傳 undefined。
+//   sessions[].connection_status 只反映「目前是否接通」，不區分這是轉接前就存在的既有接通，
+//   還是本次轉接造成的結果（services/conversations/timeline_projection.py 的 connection_evidences
+//   是逐 session、不是逐次轉接嘗試），用它來判斷「這次轉接是否成功」會在暖轉接（轉接一個本來就
+//   已接通的 session）時把轉接前既有的接通誤判為本次轉接的證據。查明只能到「沒有可歸因於這次
+//   嘗試的收據」為止，維持卡住，不得只靠猜測解除——修正需要伺服器端新增逐次轉接的可查核記錄
+//   （已於 specs/full_v1/application/timeline.md 列為已知缺口，交 Supervisor 協調後續任務）。
 function threadReconciliation(pending, data) {
   const ownership = data?.header?.ownership;
   if (!ownership) return undefined;
   if (pending.action === 'reply') {
-    return data.events?.some(e => e.event_id === pending.key) ? 'RESOLVED' : 'CLEARED';
+    return data.events?.some(e => e.event_id === pending.key) ? 'RESOLVED' : { weak: 'CLEARED' };
   }
+  if (pending.action === 'transfer') return undefined;
   const epoch = pending.body?.expected_epoch;
   if (!Number.isSafeInteger(epoch)) return undefined;
   if (pending.action === 'claim') {
-    if (ownership.owner_epoch === epoch + 1 && ownership.state === 'HUMAN_ACTIVE') return 'RESOLVED';
-    if (ownership.owner_epoch === epoch && ownership.state !== 'HUMAN_ACTIVE') return 'CLEARED';
+    if (ownership.owner_epoch === epoch + 1 && ownership.state === 'HUMAN_ACTIVE') return { weak: 'RESOLVED' };
+    if (ownership.owner_epoch === epoch && ownership.state !== 'HUMAN_ACTIVE') return { weak: 'CLEARED' };
   }
   if (pending.action === 'release') {
-    if (ownership.owner_epoch === epoch + 1 && ownership.state === 'AI_RESUME_PENDING') return 'RESOLVED';
-    if (ownership.owner_epoch === epoch && ownership.state === 'HUMAN_ACTIVE') return 'CLEARED';
+    if (ownership.owner_epoch === epoch + 1 && ownership.state === 'AI_RESUME_PENDING') return { weak: 'RESOLVED' };
+    if (ownership.owner_epoch === epoch && ownership.state === 'HUMAN_ACTIVE') return { weak: 'CLEARED' };
   }
   return undefined;
+}
+
+// 弱證據需要連續兩次方向一致的重整才算數；任何一次改變方向都代表上一次的觀察只是過渡態，重置計數。
+const THREAD_WEAK_CONFIRMATIONS = 2;
+function confirmWeak(pending, outcome) {
+  if (!outcome || typeof outcome !== 'object') return { settled: outcome, pending: { ...pending, weak: undefined, confirmed: 0 } };
+  const confirmed = pending.weak === outcome.weak ? pending.confirmed + 1 : 1;
+  if (confirmed >= THREAD_WEAK_CONFIRMATIONS) return { settled: outcome.weak, pending: { ...pending, weak: undefined, confirmed: 0 } };
+  return { settled: undefined, pending: { ...pending, weak: outcome.weak, confirmed } };
 }
 
 function projection(group, result, context) {
@@ -188,14 +207,21 @@ export class Interaction {
       if (result.confirmation) this.#approval = result.confirmation;
       this.#state = { route, focus, ...view };
       const resource = this.#resource();
-      const pending = this.#pending.get(resource);
+      let pending = this.#pending.get(resource);
       if (pending?.unknown) {
         const outcome = result.resolved_key === pending.key ? 'RESOLVED' :
           route.group === 'thread' ? threadReconciliation(pending, result.data) : undefined;
-        if (outcome === 'RESOLVED' || outcome === 'CLEARED') {
+        if (outcome === 'RESOLVED') {
           this.#pending.delete(resource);
           return;
         }
+        const { settled, pending: next } = confirmWeak(pending, outcome);
+        if (settled === 'RESOLVED' || settled === 'CLEARED') {
+          this.#pending.delete(resource);
+          return;
+        }
+        pending = next;
+        this.#pending.set(resource, pending);
       }
       if (pending) {
         this.#state.actions = pending.unknown ? view.actions.filter(a => ['verify', 'reconcile'].includes(a)) : [];
