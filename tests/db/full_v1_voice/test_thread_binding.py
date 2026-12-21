@@ -322,3 +322,28 @@ def test_ambiguous_existing_provider_ref_is_rejected_without_new_rows(conn, stor
         with pytest.raises(ValueError, match="ambiguous"):
             create(conn, first)
         assert count(conn) == (2, 2, 2)
+
+
+@pytest.mark.parametrize("transport", ("SIP_TRUNK", "PBX_ARI_EXTERNAL_MEDIA"))
+def test_native_phone_persists_and_replays_without_transport_substitution(conn, stores, transport):
+    actor, north, _ = stores
+    with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
+        binding = resolved(conn, north["store"], north["case"], provider_ref="drts:" + uid())
+        before = case_and_order_count(conn)
+        try:
+            first = create_with_transport(conn, binding, transport)
+        except psycopg.errors.CheckViolation:
+            # 0015 仍受 0006 限制。確認 savepoint 回滾後保留原始錯誤。
+            assert count(conn) == (0, 0, 0)
+            assert case_and_order_count(conn) == before
+            raise
+
+    with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
+        replay = create_with_transport(conn, binding, transport)
+        assert replay["id"] == first["id"]
+        assert replay["transport"] == first["transport"] == transport
+        for other in {"WEBRTC", "SIP_TEST", "SIP_TRUNK", "PBX_ARI_EXTERNAL_MEDIA"} - {transport}:
+            with pytest.raises(ValueError, match="transport does not match"):
+                create_with_transport(conn, binding, other)
+        assert count(conn) == (1, 1, 1)
+        assert case_and_order_count(conn) == before
