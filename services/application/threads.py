@@ -337,11 +337,16 @@ class ThreadRuntime:
 
             if retrieval:
                 def access():
-                    with retrieval.connector.session.command(retrieval.connector.selected) as ctx:
-                        if ctx.tenant != context.tenant_id or ctx.actor != context.actor["actor_id"]:
-                            raise PermissionError
-                        return knowledge.session_access(ctx, read=read, retrieval=retrieval.connector,
-                                                        predicate=retrieval.predicate)
+                    # knowledge.search 會將 OSError（含 PermissionError）降為 UNKNOWN。
+                    # 本地授權明確拒絕時，保留 HTTP 的範圍錯誤。
+                    try:
+                        with retrieval.connector.session.command(retrieval.connector.selected) as ctx:
+                            if ctx.tenant != context.tenant_id or ctx.actor != context.actor["actor_id"]:
+                                raise PermissionError
+                            return knowledge.session_access(ctx, read=read, retrieval=retrieval.connector,
+                                                            predicate=retrieval.predicate)
+                    except PermissionError as exc:
+                        raise _HttpError(403, "SCOPE_DENIED", "目前身分沒有此工作範圍") from exc
 
                 options["read_tool"] = knowledge.read_tools(current=current, quote_request=quote_request,
                     knowledge_access=access, connector=retrieval.connector, allow_evidence=retrieval.allow_evidence)

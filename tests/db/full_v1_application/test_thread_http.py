@@ -399,6 +399,7 @@ def test_signed_line_voice_line_quote_and_delivery(conn, stores, app_database_ur
 
 def test_transfer_uses_bound_live_session(conn, stores, app_database_url):
     from connectors.voice_gateway.types import TransportKind, VerificationTier, TransferState
+    from db.repository import conversation_repository
     from services.voice.gateway import VoiceRoute
     from services.voice.gateway_store import GatewayStore
     from services.voice.service import VoiceService
@@ -424,6 +425,9 @@ def test_transfer_uses_bound_live_session(conn, stores, app_database_url):
         route = VoiceRoute(binding, sid, subject, link["identity_grant"]["id"], 1, 1,
                            TransportKind.WEBRTC, VerificationTier.CONTRACT_UNIT)
         voice.start_session(conn, **route.local())
+        # 時間線契約要求至少一個已提交的事件。
+        assert conversation_repository.append_event(conn, thread_id=thread, account_id=binding.account_id,
+            expected_revision=0, event=inbound(x, sid, 1)) == "CREATED"
     gateway = connected(GatewayStore(voice=voice, transaction=transaction, agent_options=None, segment=None), route)
     runtime = ThreadRuntime(lambda: db.connect(app_database_url), lambda *_: True, "MOCK",
                             voice=lambda *_: (gateway, "desk"))
