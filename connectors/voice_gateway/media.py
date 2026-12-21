@@ -121,6 +121,15 @@ class PlaybackOutputFence:
             return None
         return self._response_states.get((self.active_response_id, self.playback_generation))
 
+    def _is_response_playback_complete(self, state: _ResponsePlaybackState | None) -> bool:
+        if state is None:
+            return False
+        return (
+            state.queued_audio_ms == 0
+            and state.sent_audio_ms > 0
+            and state.confirmed_audio_ms == state.sent_audio_ms
+        )
+
     def is_response_cancelled(self, response_id: str | None) -> bool:
         return bool(response_id and response_id in self._cancelled_responses)
 
@@ -164,8 +173,7 @@ class PlaybackOutputFence:
                     return False, "stale_response_ignored"
                 return True, None
             prev_state = self._active_state()
-            prev_queued = prev_state.queued_audio_ms if prev_state is not None else self.queued_audio_ms
-            if self.outcome != "completed" or prev_queued > 0:
+            if self.outcome != "completed" or not self._is_response_playback_complete(prev_state):
                 return False, "stale_response_ignored"
             self._completed_responses.add(self.active_response_id)
             self.xoff_paused = False
@@ -299,8 +307,7 @@ class PlaybackOutputFence:
             self._completed_responses.add(self.active_response_id)
             self.active_response_id = None
             self.xoff_paused = False
-            if state.confirmed_audio_ms is None:
-                self.outcome = "idle"
+            self.outcome = "idle" if state.confirmed_audio_ms is None else "completed"
         return True, None
 
     def mark_playback_confirmed(
@@ -319,10 +326,15 @@ class PlaybackOutputFence:
                 "PLAYBACK_CURSOR_INVALID",
                 f"confirmed_ms={confirmed_ms} must be within 0..response_sent_audio_ms({response_sent_ms})",
             )
+        if state is not None and state.confirmed_audio_ms is not None and confirmed_ms < state.confirmed_audio_ms:
+            return False
         if state is not None:
             state.confirmed_audio_ms = confirmed_ms
         self.confirmed_audio_ms = confirmed_ms
-        self.outcome = "completed"
+        if self._is_response_playback_complete(state):
+            self.outcome = "completed"
+        else:
+            self.outcome = "playing"
         return True
 
     def flush_for_barge_in(

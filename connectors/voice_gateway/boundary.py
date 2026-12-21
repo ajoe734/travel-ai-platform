@@ -271,6 +271,19 @@ def _to_operation_result(result: ToolExecutionResult, observed_at: str):
     )
 
 
+def _validate_optional_nonblank_id(raw: Any, name: str) -> None:
+    if raw is not None and (not isinstance(raw, str) or not raw.strip()):
+        raise ValueError(f"{name} must be None or a non-blank string")
+
+
+def _resolve_optional_nonblank_id(raw: Any, fallback: str, name: str) -> str:
+    _validate_optional_nonblank_id(raw, name)
+    resolved = fallback if raw is None else raw
+    if not isinstance(resolved, str) or not resolved.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    return resolved
+
+
 @dataclass
 class _RegisteredCatalog:
     registration: CatalogRegistration
@@ -868,6 +881,9 @@ class VoiceGatewayBoundary(Connector):
                 "SESSION_DISCONNECTED",
                 f"session {slot.record.voice_session_id} is disconnected; reconnect before sending {event.kind}",
             )
+        _validate_optional_nonblank_id(event.response_id, "response_id")
+        _validate_optional_nonblank_id(event.item_id, "item_id")
+        _validate_optional_nonblank_id(event.call_id, "call_id")
         current = now or _utc_now()
 
         # 1. Replay / payload tamper check BEFORE any mutation or tool dispatch.
@@ -914,7 +930,7 @@ class VoiceGatewayBoundary(Connector):
         # 4. Event dispatch
         if event.kind == "response_started":
             started, code = slot.fence.start_response_checked(
-                event.response_id or event.event_id,
+                event.event_id if event.response_id is None else event.response_id,
                 event.owner_epoch,
                 event.playback_generation,
             )
@@ -928,7 +944,7 @@ class VoiceGatewayBoundary(Connector):
         if event.kind == "audio_output":
             duration_ms = event.payload.get("duration_ms", 0)
             disposition = slot.fence.write_audio_chunk(
-                response_id=event.response_id or "",
+                response_id="" if event.response_id is None else event.response_id,
                 duration_ms=duration_ms,
                 playback_generation=event.playback_generation,
                 owner_epoch=event.owner_epoch,
@@ -1008,7 +1024,7 @@ class VoiceGatewayBoundary(Connector):
         if event.kind == "playback_confirmed":
             confirmed_ms = event.payload.get("confirmed_audio_ms")
             ok = slot.fence.mark_playback_confirmed(
-                response_id=event.response_id or "",
+                response_id="" if event.response_id is None else event.response_id,
                 confirmed_ms=confirmed_ms,
                 playback_generation=event.playback_generation,
             )
@@ -1037,7 +1053,7 @@ class VoiceGatewayBoundary(Connector):
             self._emit_callback(
                 slot=slot,
                 event_type=event.kind,
-                correlation_ref=event.response_id or event.event_id,
+                correlation_ref=event.event_id if event.response_id is None else event.response_id,
                 payload=flush_info,
                 now=current,
             )
@@ -1114,7 +1130,11 @@ class VoiceGatewayBoundary(Connector):
             self._emit_callback(
                 slot=slot,
                 event_type="media_error",
-                correlation_ref=event.call_id or event.response_id or event.event_id,
+                correlation_ref=(
+                    event.call_id
+                    if event.call_id is not None
+                    else (event.response_id if event.response_id is not None else event.event_id)
+                ),
                 payload=dict(event.payload),
                 now=current,
             )
@@ -1128,6 +1148,8 @@ class VoiceGatewayBoundary(Connector):
         event: MediaEventEnvelope,
         now: datetime,
     ) -> dict[str, Any]:
+        call_id = _resolve_optional_nonblank_id(event.call_id, event.event_id, "provider_call_id")
+        provider_response_id = _resolve_optional_nonblank_id(event.response_id, event.event_id, "provider_response_id")
         catalog = self._catalogs[slot.record.catalog_id]
         tool_name = event.payload.get("tool_name")
         arguments = event.payload.get("arguments")
@@ -1167,7 +1189,7 @@ class VoiceGatewayBoundary(Connector):
             rejected = ToolExecutionResult(
                 tool_name=tool_name,
                 outcome=ToolOutcome.REJECTED,
-                correlation_ref=event.call_id or event.event_id,
+                correlation_ref=call_id,
                 operation_ref=None,
                 business_operation_key=business_operation_key,
                 reconciliation_token=None,
@@ -1185,7 +1207,7 @@ class VoiceGatewayBoundary(Connector):
                 rejected = ToolExecutionResult(
                     tool_name=tool_name,
                     outcome=ToolOutcome.REJECTED,
-                    correlation_ref=event.call_id or event.event_id,
+                    correlation_ref=call_id,
                     operation_ref=None,
                     business_operation_key=business_operation_key,
                     reconciliation_token=None,
@@ -1201,7 +1223,7 @@ class VoiceGatewayBoundary(Connector):
                 rejected = ToolExecutionResult(
                     tool_name=tool_name,
                     outcome=ToolOutcome.REJECTED,
-                    correlation_ref=event.call_id or event.event_id,
+                    correlation_ref=call_id,
                     operation_ref=None,
                     business_operation_key=business_operation_key,
                     reconciliation_token=None,
@@ -1222,12 +1244,6 @@ class VoiceGatewayBoundary(Connector):
         # Validate fallible request fields BEFORE touching dispatch lock, call_id, or idempotency ledger.
         validate_business_operation_key(business_operation_key)
         validate_deadline_ms(deadline_ms)
-        call_id = event.call_id or event.event_id
-        provider_response_id = event.response_id or event.event_id
-        if not isinstance(call_id, str) or not call_id.strip():
-            raise ValueError("provider_call_id must be a non-blank string")
-        if not isinstance(provider_response_id, str) or not provider_response_id.strip():
-            raise ValueError("provider_response_id must be a non-blank string")
 
         # Idempotency lookup & atomic pre-dispatch reservation scoped strictly to
         # (tenant_id, catalog_id, env, tool_name, business_operation_key).
