@@ -99,4 +99,7 @@ PostgreSQL skip、hosted CI、merge 或真實外部說成已驗。
 兩個 `as_of` 測試資料：原本 date-only 值在任何資料查詢前就被拒絕；改為
 `2026-02-02T00:00:00+00:00`／`2026-02-03T00:00:00+00:00` 型態的 UTC 午夜後，才會走到既有
 未收款 `known_cost=11, orders=0` 與付款後 `known_cost=11, orders=1` 對帳。實際日期由測試的
-相對 `day` 產生。適用本機 pytest 結果及 PG skip／hosted 限制記於本輪 handoff。
+相對 `day` 產生。最小 parser probe 已實測 date-only 為 `ValueError`、帶 offset 的值可解析；
+`tests/db/full_v1_improvement/test_non_order_costs.py::test_unpaid_order_cost_is_visible_before_capture_without_a_sale`
+在本機因未設 PG URL 而正確 skip，完整受影響範圍 pytest 為 437 passed、3 skipped、9 subtests
+passed，exit 0。skip 不代表 PG 驗收通過；hosted PG／CI、merge 與真實外部仍待驗。
