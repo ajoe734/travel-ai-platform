@@ -41,7 +41,7 @@ from connectors.types import SideEffect
 from services.conversations.handoff import AiOutput
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject
 from services.conversations.outbound import OrderTerms, ReplyAccess, ScaleLookup, prepare_reply
-from specs.full_v1.shared.thread_scope import check_lease
+from specs.full_v1.shared.thread_scope import check_lease, check_proposal
 from specs.full_v1.shared.validation import validate
 
 
@@ -330,6 +330,34 @@ def _validate_lease(
         )
 
 
+def _validate_reply_proposal_binding(
+    *,
+    context: dict[str, Any],
+    adapter: TextChannelAdapter,
+    thread: dict[str, Any],
+    session: dict[str, Any],
+    subject: Subject,
+    output: AiOutput,
+    actor_id: str,
+    owner_epoch: int,
+) -> None:
+    """將通過 ``check_proposal`` 的快照再綁到這次實際要追加的回覆。"""
+    binding = context["binding"]
+    expected = {
+        "thread": thread["thread"],
+        "thread_revision": thread["revision"],
+        "session": _tenant_ref(adapter.tenant_id, session["session"]["id"]),
+        "conversation": session["conversation"],
+        "subject": _tenant_ref(adapter.tenant_id, subject.subject_id),
+        "case": _tenant_ref(adapter.tenant_id, output.case_id),
+        "owner": _tenant_ref(adapter.tenant_id, actor_id),
+        "owner_epoch": owner_epoch,
+        "owner_revision": output.state_version,
+    }
+    if any(binding[key] != value for key, value in expected.items()):
+        raise ReplyAuthorizationError("proposal binding does not match this AI reply")
+
+
 def ingest_text_inbound(
     *,
     adapter: TextChannelAdapter,
@@ -502,8 +530,10 @@ def prepare_text_ai_reply_event(
     retention: str = "RETAINED",
     channel_sequence: int | None = None,
     now: str | None = None,
-    proposal_id: str | None = None,
-    proposal_revision: int | None = None,
+    proposal: dict[str, Any] | None = None,
+    current_proposal: dict[str, Any] | None = None,
+    agent_context: dict[str, Any] | None = None,
+    identity_link: dict[str, Any] | None = None,
     evidence_links: tuple[dict[str, Any], ...] = (),
 ) -> TextReplyResult:
     """經可信 ``OwnerLease``（``AI_ACTIVE``）、既有 ``prepare_reply`` 與帳號能力核對後，追加 ``AI_RESPONSE`` 事件。"""
@@ -520,11 +550,13 @@ def prepare_text_ai_reply_event(
     if type(retention) is not str or retention not in RETENTIONS:
         raise EnvelopeValidationError(f"unsupported retention policy: {retention!r}")
     _require_retention_ref(retention, content_ref_id)
-    if (proposal_id is None) != (proposal_revision is None):
-        raise EnvelopeValidationError("proposal_id and proposal_revision must be paired")
-    if proposal_id is not None:
-        _require_uuid(proposal_id, "proposal_id")
-        _require_pos_int(proposal_revision, "proposal_revision")
+    proposal_snapshot = (proposal, current_proposal, agent_context, identity_link)
+    if any(value is not None for value in proposal_snapshot) and any(
+        value is None for value in proposal_snapshot
+    ):
+        raise ReplyAuthorizationError(
+            "proposal reply requires proposal, current_proposal, agent_context, and identity_link"
+        )
     if type(evidence_links) is not tuple:
         raise EnvelopeValidationError("evidence_links must be a tuple")
 
@@ -549,6 +581,27 @@ def prepare_text_ai_reply_event(
         expected_state="AI_ACTIVE",
         now=effective_now,
     )
+    if proposal is not None:
+        check_proposal(
+            proposal,
+            current=current_proposal,
+            context=agent_context,
+            lease=owner_lease,
+            link=identity_link,
+            tenant_id=adapter.tenant_id,
+            environment=adapter.environment,
+            now=effective_now,
+        )
+        _validate_reply_proposal_binding(
+            context=agent_context,
+            adapter=adapter,
+            thread=prior_projection,
+            session=session,
+            subject=subject,
+            output=output,
+            actor_id=actor_id,
+            owner_epoch=owner_epoch,
+        )
 
     for link in evidence_links:
         if not isinstance(link, dict) or not isinstance(link.get("source"), dict):
@@ -609,9 +662,9 @@ def prepare_text_ai_reply_event(
         "owner_revision": output.state_version,
         "owner_epoch": owner_epoch,
     }
-    if proposal_id is not None and proposal_revision is not None:
-        event["proposal"] = _tenant_ref(adapter.tenant_id, proposal_id)
-        event["proposal_revision"] = proposal_revision
+    if proposal is not None:
+        event["proposal"] = deepcopy(proposal["proposal"])
+        event["proposal_revision"] = proposal["proposal_revision"]
     if evidence_links:
         event["evidence_links"] = deepcopy(list(evidence_links))
 
