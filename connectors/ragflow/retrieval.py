@@ -1,26 +1,26 @@
 """RAGFlow HTTP API v1 (``POST /api/v1/retrieval``) 租戶隔離檢索連接器。
 
-本模組為 ``RAG-ENGINE-01-DEV-2`` 的可獨立驗證開發交付，對應母卡 ``RAG-ENGINE-01``
-（UCV-09、ADR 0008、第 17 章 §5）。接回母卡時應掛載於正式來源同步與共用
-``knowledge.search`` 查詢入口；RAGFlow release / image digest 固定、SBOM、授權稽核、
-GCP 部署與真實引擎品質量測仍保留於母卡 ``RAG-ENGINE-01``。
+本模組為 ``RAG-ENGINE-01``（UCV-09、ADR 0008、第 17 章 §5）之正式檢索連接器，
+沿用 ``RAG-ENGINE-01-DEV-2``（PR #300）租戶隔離驗證邏輯，並已固定引擎版本與契約至
+``infiniflow/ragflow`` ``v1.1.0``（commit ``43ee1ef65c11b15f6979c7a487fed7cc47a3da98``，
+OCI index ``sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc``）。
+真實引擎品質量測、容器掃描與 GCP 正式環境部署驗收仍交由 ``VOICE-E2E-TRAVEL-01``。
 
 可查證的 API 契約依據：
-- ``infiniflow/ragflow`` tag ``v0.23.0`` REST API v1 ``POST /api/v1/retrieval``
-  （``api/apps/sdk/doc.py`` 與 ``rag/nlp/search.py``）。本模組不宣稱已固定正式
-  引擎版本或 image digest（``ENGINE_PIN_STATUS == "UNPINNED_OFFLINE_CONTRACT"``）。
+- ``infiniflow/ragflow`` tag ``v1.1.0`` REST API v1 ``POST /api/v1/retrieval``
+  （``docs/references/http_api_reference.md`` REST API v1；``ENGINE_PIN_STATUS == "PINNED_V1_1_0"``）。
 - 請求：``Authorization: Bearer <API_KEY>``、``Content-Type: application/json``，
   body 含 ``question``、``dataset_ids``、``document_ids``、``page``、``page_size``、
-  ``similarity_threshold``、``vector_similarity_weight``、``top_k``、``keyword``、
-  ``highlight``、``metadata_condition``（``{logic: "and", conditions: [...]}``），
+  ``similarity_threshold``、``vector_similarity_weight``、``keywords_similarity_weight``
+  （固定 ``round(1.0 - vector_similarity_weight, 6)``）、``top_k``、``knn_top_k``、
+  ``keyword``、``highlight``、``include_knowledge_compilation: false``、
+  ``metadata_condition``（``{logic: "and", conditions: [...]}``），
   以及選填 ``rerank_id``、``cross_languages``。
 - 回應：``{code: 0, message, data: {chunks: [...], doc_aggs?: [...]|{}, total?: int}}``。
-  依 ``v0.23.0`` ``rag/nlp/search.py`` L458–480 與 ``api/apps/sdk/doc.py`` L1583–1604，
   標準 chunk wire 欄位為 ``id``、``content``、``content_ltks``、``document_id``、
   ``document_keyword``、``dataset_id``（或相容舊版 ``kb_id``）、``important_keywords``、
   ``image_id``、``similarity``、``vector_similarity``、``term_similarity``、``positions``、
-  ``doc_type_kwd``、``mom_id``，以及選填 ``highlight``；標準 ``v0.23.0`` 檢索回應
-  **不含** ``metadata`` 欄位（空結果 ``doc_aggs`` 可能為 ``{}``）。
+  ``doc_type_kwd``、``mom_id``，以及選填 ``highlight``；檢索回應不依賴 ``metadata`` 欄位。
 
 安全邊界：
 - 沿用 ``connectors.base.Connector`` 的四維度能力檢查（``knowledge.search`` / ``READ``）。
@@ -74,6 +74,7 @@ from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from connectors.base import Connector
+from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN, normalize_ragflow_base_url
 from connectors.types import (
     AuthorizationState,
     CapabilityDescriptor,
@@ -88,19 +89,20 @@ from specs.full_v1.shared.thread_scope import check_agent_output, check_knowledg
 
 CAPABILITY_KNOWLEDGE_SEARCH = "knowledge.search"
 RAGFLOW_RETRIEVAL_PATH = "/api/v1/retrieval"
-RAGFLOW_API_CONTRACT_VERSION = "ragflow-http-v1"
-RAGFLOW_API_CONTRACT_BASIS = (
-    "infiniflow/ragflow tag v0.23.0 REST API v1 POST /api/v1/retrieval "
-    "(api/apps/sdk/doc.py & rag/nlp/search.py; engine release/image digest unpinned in DEV-2)"
-)
-ENGINE_PIN_STATUS = "UNPINNED_OFFLINE_CONTRACT"
+RAGFLOW_API_CONTRACT_VERSION = RAGFLOW_V1_1_0_PIN.api_contract_version
+RAGFLOW_API_CONTRACT_BASIS = RAGFLOW_V1_1_0_PIN.api_contract_basis
+RAGFLOW_ENGINE_RELEASE = RAGFLOW_V1_1_0_PIN.release
+RAGFLOW_IMAGE_DIGEST = RAGFLOW_V1_1_0_PIN.image_digest
+ENGINE_PIN_STATUS = "PINNED_V1_1_0"
 
 SUPPORTED_CHANNELS = frozenset({"LINE", "WEB", "EMAIL", "VOICE"})
 SUPPORTED_PURPOSES = frozenset({"POLICY", "FAQ"})
 SUPPORTED_VISIBILITIES = frozenset({"traveler_visible", "internal", "restricted"})
 SUPPORTED_ACTOR_ROLES = frozenset({"TRAVELER", "OPERATOR", "MANAGER"})
 SUPPORTED_USAGES = frozenset({"ACTIVE", "HISTORICAL_ONLY"})
-SUPPORTED_INDEX_STATES = frozenset({"INDEXED", "PENDING", "LAGGING", "FAILED"})
+SUPPORTED_INDEX_STATES = frozenset(
+    {"INDEXED", "PENDING", "LAGGING", "FAILED", "WITHDRAW_PENDING", "DELETED"}
+)
 SUPPORTED_SOURCE_CONTEXT_PURPOSES = frozenset(
     {
         "guest_terms",
@@ -150,6 +152,11 @@ FORBIDDEN_CALLER_OVERRIDE_FIELDS = frozenset(
         "owner_epoch",
         "resource",
         "mapping",
+        "keywords_similarity_weight",
+        "knn_top_k",
+        "include_knowledge_compilation",
+        "instance_id",
+        "credential_ref",
     }
 )
 
@@ -309,15 +316,7 @@ def _assert_finite_tree(value: Any) -> None:
 
 
 def _validate_base_url(base_url: Any) -> str:
-    text = _require_non_empty_str(base_url, "base_url").rstrip("/")
-    parsed = urlsplit(text)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("base_url must be an http:// or https:// URL with a hostname")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("base_url must not embed credentials")
-    if parsed.query or parsed.fragment:
-        raise ValueError("base_url must not include query string or fragment")
-    return text
+    return normalize_ragflow_base_url(base_url)
 
 
 def _now_utc(clock: Callable[[], datetime]) -> datetime:
@@ -368,6 +367,8 @@ class RagflowConfig:
     base_url: str
     api_key_provider: Callable[[], str]
     timeout_seconds: float = 5.0
+    instance_id: str | None = None
+    credential_ref: str | None = None
 
     def __post_init__(self) -> None:
         normalized = _validate_base_url(self.base_url)
@@ -380,10 +381,16 @@ class RagflowConfig:
             strictly_positive=True,
         )
         object.__setattr__(self, "timeout_seconds", timeout)
+        if self.instance_id is not None:
+            object.__setattr__(self, "instance_id", _require_non_empty_str(self.instance_id, "instance_id").strip())
+        if self.credential_ref is not None:
+            object.__setattr__(self, "credential_ref", _require_non_empty_str(self.credential_ref, "credential_ref").strip())
 
     def __repr__(self) -> str:
         return (
             f"RagflowConfig(base_url={self.base_url!r}, "
+            f"instance_id={self.instance_id!r}, "
+            f"credential_ref={self.credential_ref!r}, "
             f"api_key_provider=<redacted>, timeout_seconds={self.timeout_seconds!r})"
         )
 
@@ -635,7 +642,9 @@ class TrustedSourceMapping:
         return reasons
 
     def is_index_lagging(self) -> bool:
-        """若索引狀態非 INDEXED 或已索引版本／定位與權威來源不一致，回傳 True。"""
+        """若索引狀態非 INDEXED（撤回中／已刪除除外）或已索引版本／定位與權威來源不一致，回傳 True。"""
+        if self.index_state in ("WITHDRAW_PENDING", "DELETED"):
+            return False
         if self.index_state != "INDEXED":
             return True
         indexed = self.indexed_document
@@ -1013,6 +1022,8 @@ def _mapping_scope_and_governance_reasons(
     if scope.language is not None and mapping.language not in (None, "*", scope.language):
         reasons.append("LANGUAGE_MISMATCH")
     if mapping.revoked_at is not None:
+        reasons.append("REVOKED")
+    if mapping.index_state in ("WITHDRAW_PENDING", "DELETED") and "REVOKED" not in reasons:
         reasons.append("REVOKED")
     if mapping.usage != "ACTIVE":
         reasons.append("HISTORICAL_ONLY")
@@ -1784,9 +1795,12 @@ class RagflowRetrievalConnector(Connector):
             "page_size": opts.page_size,
             "similarity_threshold": opts.similarity_threshold,
             "vector_similarity_weight": opts.vector_similarity_weight,
+            "keywords_similarity_weight": round(1.0 - opts.vector_similarity_weight, 6),
             "top_k": opts.top_k,
+            "knn_top_k": opts.top_k,
             "keyword": opts.keyword,
             "highlight": opts.highlight,
+            "include_knowledge_compilation": False,
             "metadata_condition": _build_metadata_condition(scope),
         }
         if opts.rerank_id is not None:
