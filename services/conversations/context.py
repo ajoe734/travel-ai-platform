@@ -28,16 +28,19 @@ class ScopedReceipt:
 
 
 def _visible_events(rows, binding, now):
-    visible = {}
+    visible, positions = {}, {}
     for row in rows:
         event = row.event
         if (row.read_binding != binding or event["tenant_id"] != binding["tenant_id"]
                 or event["case"] != binding["case"] or event.get("work", binding["work"]) != binding["work"]
                 or event["visibility"] != "traveler_visible" or event["retention"] != "RETAINED"
+                or event["event_type"] not in ("INBOUND_MESSAGE", "TRANSCRIPT", "AI_RESPONSE", "HUMAN_RESPONSE")
                 or event["sequence"] > binding["thread_revision"]
                 or "consent" in event or "approval" in event):
             continue
         _check_scope(event, binding["tenant_id"])
+        if positions.setdefault(event["sequence"], event["event_id"]) != event["event_id"]:
+            raise ValueError("conflicting thread sequence")
         if visible.setdefault(event["event_id"], event) != event:
             raise ValueError("conflicting event")
     evidence = {}
@@ -46,6 +49,7 @@ def _visible_events(rows, binding, now):
         for link in event.get("evidence_links", ()):
             source = link["source"]
             if (link["visibility"] == "traveler_visible" and "evidence_ref" in link
+                    and source["purpose"] == binding["purpose"]
                     and source["usage"] == "ACTIVE" and _time(source["observed_at"]) <= now):
                 ref = link["evidence_ref"]
                 evidence[ref["id"]] = ref
@@ -66,10 +70,10 @@ def _accepted_receipts(rows, binding):
         receipt = result["receipt"]
         if (tasks.setdefault(task, (key, result["request_hash"])) != (key, result["request_hash"])
                 or keys.setdefault(key, task) != task
-                or receipts.setdefault(receipt["id"], task) != task):
+                or receipts.setdefault(receipt["id"], row) != row):
             raise ValueError("conflicting operation receipt")
         consumed.add(result["proposal"]["id"])
-    return [dict(tenant_id=binding["tenant_id"], id=i) for i in receipts], consumed
+    return [dict(tenant_id=binding["tenant_id"], id=i) for i in sorted(receipts)], consumed
 
 
 def build_agent_context(*, tenant_id: str, environment: str, binding: dict, lease: dict,
@@ -101,7 +105,7 @@ def build_agent_context(*, tenant_id: str, environment: str, binding: dict, leas
             raise ValueError("conflicting current proposal")
     context = dict(schema_version="1.1", tenant_id=tenant_id, binding=binding,
                    latest_events=latest, evidence_links=evidence, receipts=accepted,
-                   open_proposals=[p["proposal"] for p in current.values()])
+                   open_proposals=[current[i]["proposal"] for i in sorted(current)])
     _validate("AgentContext", context, tenant_id)
     for proposal in current.values():
         check_proposal(proposal, current=proposal, context=context, lease=lease, link=link,
