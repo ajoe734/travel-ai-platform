@@ -1,0 +1,116 @@
+{
+  "schema_version": "1.0",
+  "engine": "ragflow",
+  "repository": "https://github.com/infiniflow/ragflow",
+  "release": "v1.1.0",
+  "commit_sha": "43ee1ef65c11b15f6979c7a487fed7cc47a3da98",
+  "published_at": "2026-12-07T11:54:31Z",
+  "license": "Apache-2.0",
+  "api_contract_version": "ragflow-http-v1",
+  "api_contract_basis": "infiniflow/ragflow tag v1.1.0 (commit 43ee1ef65c11b15f6979c7a487fed7cc47a3da98) docs/references/http_api_reference.md REST API v1",
+  "security_scan_status": "ADVISORIES_REVIEWED_CONTAINER_SCAN_PENDING",
+  "primary_image": {
+    "role": "ragflow-server",
+    "repository": "infiniflow/ragflow",
+    "tag": "v1.1.0",
+    "digest": "sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc",
+    "pinned_ref": "infiniflow/ragflow:v1.1.0@sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc",
+    "license": "Apache-2.0",
+    "platform_digests": {
+      "linux/amd64": "sha256:e469f9b718d006ca22c92cb8dc6e030a60ca59896411c697797c8d09ffd80b47",
+      "linux/arm64": "sha256:1367a1be5b5cc0197fc2be9680ab608d6e7f8ffa3265acb1d700edc944bd8ba2"
+    },
+    "notes": "Unified multi-arch Go+Python release; DeepDoc ONNX Runtime 1.29.0 runs in-process on CPU. No v1.1.0-slim image exists upstream (404 on Docker Hub)."
+  },
+  "dependencies": [
+    {
+      "role": "doc-engine-default",
+      "repository": "opensearchproject/opensearch",
+      "tag": "3.9.0",
+      "digest": "sha256:3bf4fe26aeb9f7b03c0ebcb1302bb24e855ee6b89fd926d26a71a83ef6f7e076",
+      "pinned_ref": "opensearchproject/opensearch:3.9.0@sha256:3bf4fe26aeb9f7b03c0ebcb1302bb24e855ee6b89fd926d26a71a83ef6f7e076",
+      "license": "Apache-2.0",
+      "optional_profile": "opensearch",
+      "notes": "Recommended default doc engine to avoid Elastic License 2.0 / SSPL obligations."
+    },
+    {
+      "role": "doc-engine-optional-es",
+      "repository": "elasticsearch",
+      "tag": "8.11.3",
+      "digest": "sha256:58a3a280935d830215802322e9a0373faaacdfd646477aa7e718939c2f29292a",
+      "pinned_ref": "elasticsearch:8.11.3@sha256:58a3a280935d830215802322e9a0373faaacdfd646477aa7e718939c2f29292a",
+      "license": "Elastic-2.0 OR SSPL-1.0",
+      "optional_profile": "elasticsearch",
+      "notes": "Upstream default doc engine; requires legal review for SaaS/managed hosting."
+    },
+    {
+      "role": "doc-engine-optional-infinity",
+      "repository": "infiniflow/infinity",
+      "tag": "v0.7.5-x64-v3",
+      "digest": "sha256:1ef4343acd44e99162d70a8ce45a73c235a5ec1cfa5e53a3a0a638b1cc17ece8",
+      "pinned_ref": "infiniflow/infinity:v0.7.5-x64-v3@sha256:1ef4343acd44e99162d70a8ce45a73c235a5ec1cfa5e53a3a0a638b1cc17ece8",
+      "license": "Apache-2.0",
+      "optional_profile": "infinity",
+      "notes": "x86-64 AVX2/v3 only; verify host CPU flags before enabling."
+    },
+    {
+      "role": "metadata-db",
+      "repository": "mysql",
+      "tag": "8.0.40",
+      "digest": "sha256:d58ac93387f644e4e040c636b8f50494e78e5afc27ca0a87348b2f577da2b7ff",
+      "pinned_ref": "mysql:8.0.40@sha256:d58ac93387f644e4e040c636b8f50494e78e5afc27ca0a87348b2f577da2b7ff",
+      "license": "GPL-2.0-only",
+      "optional_profile": null,
+      "notes": "GCP production should use managed Cloud SQL MySQL 8.0 instead of bundled container."
+    },
+    {
+      "role": "object-storage",
+      "repository": "pgsty/silo",
+      "tag": "RELEASE.2026-08-06T00-00-00Z",
+      "digest": "sha256:29a498b24669cae1fed11c1a2fb2b3d73c68829a0a9c0b14e71b386671d38fac",
+      "pinned_ref": "pgsty/silo:RELEASE.2026-08-06T00-00-00Z@sha256:29a498b24669cae1fed11c1a2fb2b3d73c68829a0a9c0b14e71b386671d38fac",
+      "license": "AGPL-3.0",
+      "optional_profile": null,
+      "notes": "S3-compatible object store; GCP production should use Cloud Storage (GCS) per isolation boundary."
+    },
+    {
+      "role": "cache-queue",
+      "repository": "apache/kvrocks",
+      "tag": "2.16.0",
+      "digest": "sha256:9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7",
+      "pinned_ref": "apache/kvrocks:2.16.0@sha256:9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7",
+      "license": "Apache-2.0",
+      "optional_profile": null,
+      "notes": "Redis-protocol RocksDB-backed cache/queue used by Go services in v1.1.0."
+    },
+    {
+      "role": "message-broker",
+      "repository": "nats",
+      "tag": "2.14.2-alpine3.22",
+      "digest": "sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32",
+      "pinned_ref": "nats:2.14.2-alpine3.22@sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32",
+      "license": "Apache-2.0",
+      "optional_profile": null,
+      "notes": "Internal JetStream message queue (-js -sd /data --http_port 8222); uses official 2.14.2-alpine3.22 image because nats:2.14.2 is scratch (no shell/wget) and nats-server v2.14.2 lacks a --health-check CLI flag."
+    }
+  ],
+  "required_endpoints": [
+    "POST /api/v1/datasets",
+    "POST /api/v1/datasets/{dataset_id}/documents",
+    "PATCH /api/v1/datasets/{dataset_id}/documents/{document_id}",
+    "GET /api/v1/datasets/{dataset_id}/documents?id={document_id}",
+    "DELETE /api/v1/datasets/{dataset_id}/documents",
+    "POST /api/v1/datasets/{dataset_id}/chunks",
+    "DELETE /api/v1/datasets/{dataset_id}/chunks",
+    "POST /api/v1/retrieval",
+    "GET /api/v1/system/healthz"
+  ],
+  "deprecated_or_forbidden_endpoints": [
+    "GET /v1/system/healthz",
+    "POST /api/v1/chats/{chat_id}/completions",
+    "POST /api/v1/chat/completions",
+    "POST /api/v1/agents/chat/completions",
+    "POST /api/v1/openai/{chat_id}/chat/completions",
+    "PUT /api/v1/datasets/{dataset_id}/documents/{document_id}/chunks/{chunk_id}"
+  ]
+}
