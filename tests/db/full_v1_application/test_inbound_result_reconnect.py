@@ -14,46 +14,23 @@ from psycopg.rows import dict_row
 
 from db.repository import db
 from services.application.http import (
-    Application,
     AuthenticatedContext,
-    InvalidApplicationRequest,
     StaticSessionResolver,
 )
 from services.execution.worker import ExecutionWorker
 from services.workbench.repository import PostgresWorkbenchRepository
-from services.workbench.service import WorkbenchService
+from services.application.__main__ import create_dev_application
 from tests.db.full_v1_application.test_application_postgres import _call
 from tests.db.full_v1_execution._helpers import create_store_case, make_mock_connector, record_publication_capability, setup_store
 from tests.db.full_v1_execution.test_inbox_schedule_and_obligations import _create_approved_publication_work
 
-# 與 services/application/__main__.py 的 inbound_event 完全相同的邊界驗證：
-# 該 closure 無法單獨 import，HTTP 入口必須重現同一組必要/允許欄位。
-_REQUIRED_FIELDS = {"task_id", "event_id", "source_event_id", "producer", "outcome", "now"}
-_ALLOWED_OPTIONAL_FIELDS = {
-    "external_ref", "source_sequence", "source_revision", "environment",
-    "connector_account_id", "waiting_on", "next_check_at", "fail_reason", "evidence_type",
-    "escalation_owner", "observed_sales_state", "channel", "listing_id", "observed_payload",
-    "submission_ref", "reconciliation_token", "business_key",
-}
-
-
-def _inbound_event(workbench):
-    def handler(tenant_id, payload):
-        if not isinstance(payload, dict) or set(payload) - (_REQUIRED_FIELDS | _ALLOWED_OPTIONAL_FIELDS) or any(
-            not isinstance(payload.get(key), str) or not payload[key].strip() for key in _REQUIRED_FIELDS
-        ):
-            raise InvalidApplicationRequest("收件 webhook 欄位不完整或格式無效")
-        try:
-            return workbench.process_inbound_event(tenant_id=tenant_id, **payload)
-        except (KeyError, TypeError, ValueError) as exc:
-            raise InvalidApplicationRequest(str(exc)) from exc
-    return handler
-
-
 def test_http_inbound_result_replay_rebuild_cross_tenant_and_malformed_are_rejected(
     admin_database_url, app_database_url,
 ):
-    ctx = setup_store(admin_database_url, app_database_url)
+    # 沿用正式組裝的 actor 與 inbound_event，只替換合成登入的據點。
+    app = create_dev_application(app_database_url)
+    employee = app._sessions.resolve("Bearer dev-merchant").actor
+    ctx = setup_store(admin_database_url, app_database_url, actor_id=uuid.UUID(employee["actor_id"]))
     tenant_id, actor_id, account_id = ctx["tenant_id"], ctx["actor"], ctx["account_id"]
     south_tenant_id = ctx["south_tenant_id"]
 
@@ -69,7 +46,7 @@ def test_http_inbound_result_replay_rebuild_cross_tenant_and_malformed_are_rejec
         record_publication_capability(conn, tenant_id=tenant_id, account_id=account_id, checked_at=cap_t)
 
     case_id = create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id)
-    repo, svc, work, task = _create_approved_publication_work(
+    repo, _, work, task = _create_approved_publication_work(
         app_database_url=app_database_url, tenant_id=tenant_id, case_id=case_id,
         actor_id=actor_id, connector=connector, now=now, due=due, channel="WEB",
     )
@@ -89,15 +66,10 @@ def test_http_inbound_result_replay_rebuild_cross_tenant_and_malformed_are_rejec
     south_merchant = AuthenticatedContext(south_tenant_id, owner, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
     resolver = StaticSessionResolver({"north": merchant, "partner": partner, "south": south_merchant})
 
-    def connect_application():
-        connected_repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor_id)
-        connected_svc = WorkbenchService(repository=connected_repo, connector=connector)
-        return Application(sessions=resolver, workbench=connected_svc, inbound_event=_inbound_event(connected_svc)), connected_repo
-
-    app, app_repo = connect_application()
+    app._sessions = resolver
 
     def snapshot():
-        with app_repo.short_tx(tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        with repo.short_tx(tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
             work_row = cur.execute(
                 "SELECT * FROM work WHERE tenant_id=%s AND id=%s", (tenant_id, work_id)
             ).fetchone()
@@ -112,10 +84,14 @@ def test_http_inbound_result_replay_rebuild_cross_tenant_and_malformed_are_rejec
                 (tenant_id, work_id),
             ).fetchall()
             attempt_rows = cur.execute(
-                "SELECT * FROM execution_attempt WHERE tenant_id=%s AND task_id=%s ORDER BY id",
+                "SELECT * FROM execution_attempt WHERE tenant_id=%s AND task_id=%s ORDER BY attempt_no",
                 (tenant_id, task_id),
             ).fetchall()
-        return work_row, task_row, inbox_rows, evidence_rows, attempt_rows
+            task_ids = cur.execute(
+                "SELECT id FROM execution_task WHERE tenant_id=%s AND work_id=%s ORDER BY id",
+                (tenant_id, work_id),
+            ).fetchall()
+        return work_row, task_row, inbox_rows, evidence_rows, attempt_rows, task_ids
 
     good_payload = {
         "task_id": task_id, "event_id": str(uuid.uuid4()), "source_event_id": "ota-evt-1",
@@ -133,7 +109,12 @@ def test_http_inbound_result_replay_rebuild_cross_tenant_and_malformed_are_rejec
     assert baseline[1]["status"] == "DONE"
     assert len(baseline[2]) == 1  # 單一 inbox_event
     assert len(baseline[3]) == 1  # 單一 completion_evidence
-    assert len(baseline[4]) == 1  # 單一 VERIFY execution_attempt
+    assert applied["work"]["id"] == work_id and applied["task"]["id"] == task_id
+    assert str(baseline[2][0]["id"]) == good_payload["event_id"]
+    assert baseline[2][0]["processing_status"] == "PROCESSED"
+    assert baseline[3][0]["payload_ref"] == f"inbox:{good_payload['event_id']}"
+    assert str(baseline[3][0]["task_id"]) == task_id
+    assert [row["attempt_kind"] for row in baseline[4]] == ["DISPATCH", "VERIFY"]
 
     # 1) 相同來源事件重送（新 event_id、同業務欄位）-> DUPLICATE，不得新增業務操作或重複改寫完成結果
     replay_payload = {**good_payload, "event_id": str(uuid.uuid4()), "now": (now_dt + timedelta(seconds=20)).isoformat()}
@@ -142,13 +123,27 @@ def test_http_inbound_result_replay_rebuild_cross_tenant_and_malformed_are_rejec
     assert snapshot() == baseline
 
     # 2) 重建應用（新連線、新 PostgresWorkbenchRepository、新 Application 實例）後再補查重送 -> 仍 DUPLICATE
-    rebuilt_app, _ = connect_application()
+    rebuilt_app = create_dev_application(app_database_url)
+    rebuilt_app._sessions = resolver
     status, rebuilt_replay = _call(
         rebuilt_app, "/v1/conversations/inbound", "north", method="POST",
         body={**good_payload, "event_id": str(uuid.uuid4()), "now": (now_dt + timedelta(seconds=30)).isoformat()},
     )
     assert status == 202 and not rebuilt_replay["applied"] and rebuilt_replay["inbox_outcome"] == "duplicate"
     assert snapshot() == baseline
+
+    # 同來源鍵但回報內容不同，隔離衝突，保留首次收據。
+    status, conflict = _call(
+        rebuilt_app, "/v1/conversations/inbound", "north", method="POST",
+        body={**good_payload, "event_id": str(uuid.uuid4()), "source_revision": "2"},
+    )
+    assert status == 202 and not conflict["applied"] and conflict["classification"] == "CONFLICT"
+    assert snapshot() == baseline
+    with repo.short_tx(tenant_id) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM inbox_event_conflict WHERE tenant_id=%s AND inbox_event_id=%s",
+            (tenant_id, good_payload["event_id"]),
+        ).fetchone() == (1,)
 
     # 3) 未授權主體（PARTNER 無 workbench:write）-> 403 SCOPE_DENIED，不得改動原任務及收據
     status, denied = _call(
@@ -169,7 +164,7 @@ def test_http_inbound_result_replay_rebuild_cross_tenant_and_malformed_are_rejec
     # 5) 格式錯誤（缺 producer 必要欄位）-> 400 INVALID_REQUEST，不得改動原任務及收據
     missing_producer = {key: value for key, value in good_payload.items() if key != "producer"}
     status, bad_missing = _call(
-        rebuilt_app, "/v1/conversations/inbound", "south", method="POST",
+        rebuilt_app, "/v1/conversations/inbound", "north", method="POST",
         body={**missing_producer, "event_id": str(uuid.uuid4())},
     )
     assert status == 400 and bad_missing["code"] == "INVALID_REQUEST"
@@ -177,7 +172,7 @@ def test_http_inbound_result_replay_rebuild_cross_tenant_and_malformed_are_rejec
 
     # 6) 格式錯誤（帶入未核准欄位）-> 400 INVALID_REQUEST，不得改動原任務及收據
     status, bad_extra = _call(
-        rebuilt_app, "/v1/conversations/inbound", "south", method="POST",
+        rebuilt_app, "/v1/conversations/inbound", "north", method="POST",
         body={**good_payload, "event_id": str(uuid.uuid4()), "unapproved_field": "x"},
     )
     assert status == 400 and bad_extra["code"] == "INVALID_REQUEST"
