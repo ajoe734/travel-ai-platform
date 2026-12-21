@@ -24,3 +24,36 @@ def test_authority_denial_and_transport_outage_are_distinct():
         target = Application(sessions=app()._sessions, workbench=None,
                              threads=ThreadRuntime(connect, lambda *_: True, "MOCK"))
         assert call(target, "GET", PATH + "timeline")[0] == expected
+
+
+def test_production_requires_managed_login_and_provider():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from services.application.threads import ThreadRuntime, create_application
+    from services.application.http import StaticSessionResolver, _HttpError
+    from services.workbench.repository import PostgresWorkbenchRepository
+
+    runtime = ThreadRuntime(lambda: None, lambda *_: True, "PRODUCTION", provider_allowed=lambda *_: False)
+    sessions = SimpleNamespace(resolve=lambda token: None)
+    config = dict(sessions=sessions, repository=PostgresWorkbenchRepository(lambda: None),
+                  connector=SimpleNamespace(account=SimpleNamespace(environment="PRODUCTION")), threads=runtime)
+    assert call(create_application(**config), "GET", PATH + "timeline")[0] == 401
+    for invalid in [dict(sessions=StaticSessionResolver({})), dict(threads=replace(runtime, environment="MOCK")),
+                    dict(threads=replace(runtime, provider_allowed=None)), dict(connector=None),
+                    dict(connector=SimpleNamespace(account=SimpleNamespace(environment="sandbox")))]:
+        with pytest.raises(ValueError):
+            create_application(**(config | invalid))
+    with pytest.raises(_HttpError) as denied:
+        runtime.require_provider(None, None, "turn", object())
+    assert denied.value.status == 422
+
+
+@pytest.mark.parametrize("action,body", [
+    ("claim", {"expected_epoch": True}), ("claim", {"expected_epoch": 1, "connected": True}),
+    ("turn", {"session_id": THREAD, "confirmed": True}), ("transfer", {"session_id": THREAD, "destination": "other"}),
+    ("reply", {"expected_epoch": 1, "causation_id": THREAD, "text": "ok", "actor": "other"}),
+])
+def test_commands_never_accept_authority_fields(action, body):
+    from services.application.http import Application
+    target = Application(sessions=app()._sessions, workbench=None, threads=object())
+    assert call(target, "POST", PATH + action, body=body, headers={"HTTP_IDEMPOTENCY_KEY": THREAD})[0] == 400

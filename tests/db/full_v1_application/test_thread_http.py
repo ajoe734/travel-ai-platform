@@ -372,3 +372,34 @@ def test_transfer_uses_bound_live_session(conn, stores, app_database_url):
     with transaction(None):
         assert conn.execute("SELECT status FROM voice_transfer WHERE tenant_id=%s AND session_id=%s",
                             (tenant, sid)).fetchall() == [("RINGING",)]
+
+
+def test_audio_access_reloads_consent_and_case(conn, stores, app_database_url):
+    from tests.db.full_v1_acceptance.test_transcript_audio_access import _persist_transcript, _recording
+
+    actor, x, _ = stores
+    thread = uid()
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        saved = _persist_transcript(conn, x, thread)
+    sid, audio_ref = saved["sid"], ref(x, uid())
+    revoked = False
+
+    def evidence(c, ctx, history):
+        session = voice_repository.get_session(c, tenant_id=ctx.tenant_id, session_id=sid)
+        recording = _recording(ctx.tenant_id, session, sid, saved["event"]["event_id"], expires_at=END,
+                               audio_ref=audio_ref, allowed_purposes=frozenset({"CASE_REVIEW"}), consent_revoked=revoked)
+        return dict(recording_access=[recording])
+
+    user = login(x, actor)
+    reader = replace(user, capabilities=user.capabilities | {"threads:restricted"})
+    supervisor = replace(reader, capabilities=reader.capabilities | {"threads:audio"})
+    runtime = ThreadRuntime(lambda: db.connect(app_database_url), lambda *_: True, "MOCK", evidence=evidence)
+    app = Application(sessions=StaticSessionResolver({"merchant": reader, "supervisor": supervisor}),
+                      workbench=None, threads=runtime)
+    path = f"/v1/threads/{thread}/"
+    event, = call(app, "GET", path + "timeline")[1]["events"]
+    assert event["event_type"] == "TRANSCRIPT" and event["audio"]["audio_ref"] is None
+    assert call(app, "GET", path + "audio")[1]["sessions"][0]["audio"]["audio_ref"] is None
+    assert call(app, "GET", path + "audio", token="supervisor")[1]["sessions"][0]["audio"]["audio_ref"] == audio_ref
+    revoked = True
+    assert call(app, "GET", path + "audio", token="supervisor")[1]["sessions"][0]["audio"]["audio_ref"] is None
