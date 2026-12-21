@@ -28,6 +28,7 @@ from connectors.messaging.text import (
     VerifiedInboundTextEnvelope,
 )
 from db.repository import conversation_repository
+from db.repository import db
 from db.repository.full_v1 import store_transaction
 from services.conversations.identity_resolution import CaseView, IdentityResolver
 from services.conversations.inbound import InboundReceipt, receive_inbound_message
@@ -278,6 +279,7 @@ def receive_verified_text_inbound(
     acknowledge: Acknowledgement,
     previous_thread: dict[str, Any] | None = None,
     event_id: str | None = None,
+    canonical_projection: bool = True,
 ) -> VerifiedIngressResult:
     """Verify, durably submit, then acknowledge one inbound text event.
 
@@ -368,9 +370,16 @@ def receive_verified_text_inbound(
         ) != "CREATED":
             raise RuntimeError("canonical inbound projection already exists")
 
-    with store_transaction(
-        conn, tenant_id=verified.adapter.tenant_id, actor_id=verified.binding.actor_id,
-    ):
+    # A migration-only compatibility caller may deliberately use the durable
+    # inbox without a registered Full V1 thread/session.  It is explicitly
+    # opt-in, cannot project a conversation event, and is retained solely for
+    # prior inbox clients while they migrate.  All new thread-capable ingress
+    # must keep the default app-role canonical path.
+    transaction = (
+        store_transaction(conn, tenant_id=verified.adapter.tenant_id, actor_id=verified.binding.actor_id)
+        if canonical_projection else db.tenant_transaction(conn, verified.adapter.tenant_id)
+    )
+    with transaction:
         receipt = receive_inbound_message(
             conn,
             resolver=resolver_for_submission,
@@ -382,7 +391,7 @@ def receive_verified_text_inbound(
             raw_hash=mapped.capture.raw_hash,
             raw_payload=mapped.capture.raw_payload,
             processed_at=processed_at,
-            before_processed=project,
+            before_processed=project if canonical_projection else None,
         )
     if receipt.outcome == "CONFLICT":
         return VerifiedIngressResult(receipt, mapped, None, False)

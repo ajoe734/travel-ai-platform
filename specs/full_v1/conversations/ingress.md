@@ -10,6 +10,10 @@ inbox。正式入口是
 `receive_verified_text_inbound` 使用同一 `store_transaction`／durable inbox fence；語音
 adapter 不得自行以記憶體去重或直接建立交易。
 
+歷史純 inbox client 可明確傳入 `canonical_projection=False`，只保留既有
+`tenant_transaction` 的 inbox 收件相容路徑；它不能建立 ConversationEvent/outbox，亦不能當作
+thread/session ingress 或新渠道的實作範本。預設值仍為 app-role 的 canonical projection。
+
 ## 收件順序與責任
 
 1. provider verifier 在 adapter 外驗證簽章，並以伺服器帳號設定決定 tenant、account、

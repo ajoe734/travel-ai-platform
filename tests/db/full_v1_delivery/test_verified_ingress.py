@@ -142,6 +142,7 @@ def _receive(conn, verifier, resolver, *, inbox_event_id, acknowledge):
         processed_at=NOW,
         acknowledge=acknowledge,
         event_id=str(uuid4()),
+        canonical_projection=False,
     )
 
 
