@@ -499,3 +499,35 @@ services/conversations/context.py 的 _authorize_read 現透過 locked_lease 取
   #316 仍 OPEN，FV1-EXECUTION-TOOLS-DEV-3 已 blocked。待 Supervisor 協調 Gateway
   及售後共用契約寫入者，operation_once、durable_gap 仍缺整合驗證。本版未確認 hosted，
   未驗真實 SDK、供應商、瀏覽器、部署或外部驗收。
+
+### trusted_execution｜查價期限與共用工具擴充
+
+- 基線 `0f40acd3349294484e9a3397e382a853853d8db6` 加入
+  `tests/full_v1/execution/test_travel_tools.py` 的期限回歸後，以「檢查環境與界線」
+  的 Python 執行 `python -m pytest -q tests/full_v1/execution/test_travel_tools.py -k quote_deadline --tb=short`，
+  4 失敗，exit 1。決策期限已到仍查價，庫存或價格到期仍查場次，查完場次後價格到期仍查設備。
+  `89162d2ef71967f89f124750aa2c69a189f79b60` 的 ReadTools 在各次讀取前核對決策與庫存期限，
+  QuoteCatalog.refresh 在每次庫存查詢前核對價格期限。模擬時鐘與供應商，核對實際呼叫次數。
+  同命令移除篩選並加 `--disable-warnings`，37 通過，exit 0。
+- 共用契約已有寫入者 Codex2。隔離匯出上述修正版，覆入 #316
+  `8a920bfe2a3c1fe66858f276f51e412686834bfb` 的 agent.py、test_agent_orchestration.py
+  及 #321 `7cfae1a2f8619d4c47ffcff39b7f85eda2ea5818` 的 thread-scope.schema.json、
+  thread_scope.py、test_thread_scope.py。加入本輪案例後以同工具測試命令改用
+  `-k 'gateway_uses or schema_extension'`，4 失敗，exit 1。gateway_tools 查無改期說明，
+  ResponsesModel 仍放行三種尚無派送路由的提案。#316 run_turn 對其餘工具會進入訂位分支。
+- 修正 `1975cb4128dcbd3d9017b006d97432d4249985cc` 讓 SDK 結果、模型 schema 與 Gateway
+  共用已接通的工具清單。隔離重跑 4 通過，exit 0。隔離執行
+  `python -m pytest -q --disable-warnings tests/full_v1/{booking/test_agent_orchestration,execution/test_travel_tools,contracts/test_thread_scope}.py --tb=short`
+  82 通過，exit 0。這項保護限於 ResponsesModel，待 #316、#321 合入才可在唯一 run_turn
+  逐動作分派、重驗授權與回寫收據。尚未對模型開放改期、取消及退款。
+- 以修正 SHA 沿用「檢查環境與界線」命令。六目錄加 ownership、knowledge 823 通過，
+  exit 0。DB 三目錄缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL，207 略過，exit 0。
+  全倉非 DB 加 `--tb=short`，3577 通過、24 失敗，exit 1。隔離 dev
+  `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 的 gateway_contract 32 通過、24 失敗，
+  exit 1。排序 FAILED 清單 diff exit 0，兩邊均見 RECEIPT_MISSING。
+  validate_repository、check_secret_hygiene、eng09_preflight、full_v1_inventory、
+  inventory unittest、兩項 Node 及 diff --check 均 exit 0。
+- #316、#321 的 validate 仍失敗，#327 `a96ee111eeaa1ef242065bc80d36c90f0a7ce25f`
+  的變更清單未包含 connectors/voice_gateway/boundary.py。待 Supervisor 協調該檔修復。
+  context_policy、operation_once、durable_gap 的跨領域整合仍待驗。本輪未確認 hosted、
+  瀏覽器、真實 SDK、供應商、金流或部署，正式整合交 VOICE-E2E-TRAVEL-01。
