@@ -53,6 +53,12 @@ CAPABILITY_INBOUND = "text.inbound"
 CAPABILITY_OUTBOUND = "text.outbound"
 CAPABILITY_DELIVERY_RECEIPT = "text.delivery_receipt"
 CAPABILITY_READ_RECEIPT = "text.read_receipt"
+TEXT_CAPABILITY_KEYS = (
+    CAPABILITY_INBOUND,
+    CAPABILITY_OUTBOUND,
+    CAPABILITY_DELIVERY_RECEIPT,
+    CAPABILITY_READ_RECEIPT,
+)
 
 ALLOWED_ATTACHMENT_VISIBILITIES: dict[str, frozenset[str]] = {
     "INQUIRY_ATTACHMENT": frozenset({"traveler_visible", "internal", "restricted"}),
@@ -281,6 +287,46 @@ def missing_capability_dimensions(descriptor: CapabilityDescriptor) -> tuple[str
     return tuple(missing)
 
 
+def _capability_gap_code(capability_key: str, dimension: str | None = None) -> str:
+    """將正式能力鍵與四維狀態轉為穩定、可呈現的缺件識別碼。"""
+    key = capability_key.replace(".", "_")
+    return f"missing_{key}" if dimension is None else f"{key}_{dimension.replace('=', '_').lower()}"
+
+
+def _account_capability_gaps(
+    capabilities: Mapping[str, CapabilityDescriptor],
+) -> tuple[ChannelCapabilityGap, ...]:
+    """逐一摘要文字帳號的正式能力鍵與不可呼叫維度。
+
+    ``None`` 表示呼叫端採用既有合成預設；空 mapping 則是帳號明示沒有
+    能力證據，兩者不能混為一談。未知鍵保留在摘要的 capabilities 中，但不會
+    取代四個正式文字操作的證據。
+    """
+    gaps: list[ChannelCapabilityGap] = []
+    for capability_key in TEXT_CAPABILITY_KEYS:
+        descriptor = capabilities.get(capability_key)
+        if descriptor is None:
+            gaps.append(
+                ChannelCapabilityGap(
+                    code=_capability_gap_code(capability_key),
+                    area="capability",
+                    summary=f"帳號能力表未宣告正式文字能力 {capability_key}。",
+                    contract_ref="docs/sd/connector-result-and-reconciliation.md#2",
+                )
+            )
+            continue
+        for dimension in missing_capability_dimensions(descriptor):
+            gaps.append(
+                ChannelCapabilityGap(
+                    code=_capability_gap_code(capability_key, dimension),
+                    area="account_availability",
+                    summary=f"帳號的 {capability_key} 未滿足 {dimension}。",
+                    contract_ref="docs/sd/connector-result-and-reconciliation.md#2",
+                )
+            )
+    return tuple(gaps)
+
+
 def default_text_capabilities(
     channel_type: str,
     *,
@@ -329,7 +375,7 @@ def describe_channel_support(
     channel_type: str,
     capabilities: Mapping[str, CapabilityDescriptor] | None = None,
 ) -> ChannelCapabilitySummary:
-    """回傳渠道能力摘要；OTA 不拋錯以便呼叫端檢視缺件清單並停止操作。"""
+    """回傳渠道契約與帳號能力摘要；OTA 仍以既有缺件停止操作。"""
     if type(channel_type) is not str or not channel_type.strip():
         raise EnvelopeValidationError("channel_type must be a non-blank string")
     normalized = channel_type.strip().upper()
@@ -346,7 +392,7 @@ def describe_channel_support(
         channel_type=normalized,
         supported_by_shared_contract=True,
         capabilities=caps,
-        missing_items=(),
+        missing_items=_account_capability_gaps(caps),
     )
 
 
