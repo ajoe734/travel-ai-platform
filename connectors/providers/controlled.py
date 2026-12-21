@@ -98,26 +98,56 @@ class ControlledProviderAdapter(Connector):
     def account(self) -> ProviderAccount:
         return self.config.account
 
-    def provider_status(self) -> dict:
+    def provider_status(self, tenant_id: str, store_id: str) -> dict:
         """Safe inventory row; does not claim production access or emit secrets."""
+        self._require_scope(tenant_id, store_id)
+        disabled_reason = None
+        if not self.config.selected:
+            disabled_reason = self.config.disabled_reason or "NOT_SELECTED"
+        elif self._transport is None:
+            disabled_reason = "OFFICIAL_ADAPTER_NOT_INJECTED"
         return {
             "provider_id": self.config.provider_id,
             "selected": self.config.selected,
             "official_api_document_ref": self.config.official_api_document_ref,
-            "disabled_reason": None if self.config.selected else self.config.disabled_reason,
+            "disabled_reason": disabled_reason,
             "account_id": self.account.account_id,
             "environment": self.account.environment,
             "contract_version": self.account.contract_version,
             "api_product_version": self.account.api_product_version,
         }
 
-    def _require_ready(self, tenant_id: str) -> None:
+    def _require_scope(self, tenant_id: str, store_id: str) -> None:
         if tenant_id != self.account.tenant_id:
             raise PermissionError("tenant mismatch")
+        if store_id != self.account.store_id:
+            raise PermissionError("store mismatch")
+
+    def _require_ready(self, tenant_id: str, store_id: str) -> None:
+        self._require_scope(tenant_id, store_id)
         if not self.config.selected:
             raise ProviderNotConfiguredError(self.config.provider_id, self.config.disabled_reason or "NOT_SELECTED")
         if self._transport is None:
             raise ProviderNotConfiguredError(self.config.provider_id, "OFFICIAL_ADAPTER_NOT_INJECTED")
+
+    def _require_verified(self, descriptor: CapabilityDescriptor, now) -> None:
+        proof = descriptor.verification
+        if proof is None:
+            raise ProviderNotConfiguredError(self.config.provider_id, "CAPABILITY_VERIFICATION_REQUIRED")
+        if (proof.account_id, proof.environment, proof.api_product_version, proof.checked_at) != (
+            self.account.account_id, self.account.environment,
+            self.account.api_product_version, self.account.checked_at,
+        ):
+            raise ProviderNotConfiguredError(self.config.provider_id, "CAPABILITY_VERIFICATION_SCOPE_MISMATCH")
+        try:
+            checked_at = datetime.fromisoformat(proof.checked_at.replace("Z", "+00:00"))
+            observed_at = datetime.fromisoformat(str(now).replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ProviderNotConfiguredError(self.config.provider_id, "CAPABILITY_VERIFICATION_INVALID") from exc
+        if checked_at > observed_at:
+            raise ProviderNotConfiguredError(self.config.provider_id, "CAPABILITY_VERIFICATION_NOT_YET_VALID")
+        if self.account.environment == "production" and not proof.production_enabled:
+            raise ProviderNotConfiguredError(self.config.provider_id, "PRODUCTION_CAPABILITY_NOT_ENABLED")
 
     def _record_key(self, capability_key: str, business_key: str) -> tuple[str, str, str, str, str]:
         if not isinstance(business_key, str) or not business_key.strip():
@@ -125,34 +155,51 @@ class ControlledProviderAdapter(Connector):
         return (self.account.tenant_id, self.account.account_id, self.account.environment,
                 capability_key, business_key)
 
-    def dispatch(self, tenant_id: str, capability_key: str, business_key: str, payload: dict, now) -> OperationResult:
-        self._require_ready(tenant_id)
+    def dispatch(self, tenant_id: str, store_id: str, capability_key: str, business_key: str, payload: dict, now) -> OperationResult:
+        self._require_ready(tenant_id, store_id)
         descriptor = self.ensure_capability(capability_key, SideEffect.WRITE)
+        self._require_verified(descriptor, now)
         if not descriptor.idempotency or not descriptor.idempotency.supported:
             raise ProviderNotConfiguredError(self.config.provider_id, "IDEMPOTENCY_NOT_VERIFIED")
+        if not descriptor.lookup or not descriptor.lookup.method:
+            raise ProviderNotConfiguredError(self.config.provider_id, "LOOKUP_CAPABILITY_REQUIRED")
+        lookup = self.ensure_capability(descriptor.lookup.method, SideEffect.READ)
+        self._require_verified(lookup, now)
         scope = self._record_key(capability_key, business_key)
         digest = request_hash(payload)
-        prior = self._ledger.get(*scope)
-        if prior is not None:
-            if prior.request_hash != digest:
-                raise BusinessKeyConflictError(business_key)
-            return self._ledger.reuse(*scope, digest).result
+        intent = Unknown(f"dispatch:{business_key}", "DISPATCH_IN_FLIGHT", "provider:dispatch-intent", str(now),
+                         f"correlation:{business_key}")
+        record, should_dispatch = self._ledger.begin_dispatch(*scope, digest, intent)
+        if not should_dispatch:
+            return record.result
         result = self._transport.dispatch(capability_key, business_key, dict(payload), now)
         if not isinstance(result, (Succeeded, Pending, Unknown, Failed)):
             raise ProviderProtocolError("dispatch must return OperationResult")
-        # A definite pre-dispatch failure can be retried under the same key;
-        # all possibly-applied outcomes are durably pinned before any retry.
-        if isinstance(result, Failed):
-            return result
-        reference = result.external_reference if not isinstance(result, Unknown) else result.external_reference
-        self._ledger.record_dispatch(*scope, digest, reference or f"correlation:{business_key}", result)
+        return self._ledger.update_result(*scope, result).result
+
+    def query(self, tenant_id: str, store_id: str, capability_key: str, payload: dict, now) -> OperationResult:
+        """Execute a declared READ (quote, availability, or provider read-back)."""
+        self._require_ready(tenant_id, store_id)
+        descriptor = self.ensure_capability(capability_key, SideEffect.READ)
+        self._require_verified(descriptor, now)
+        read = getattr(self._transport, "query", None)
+        if not callable(read):
+            raise ProviderNotConfiguredError(self.config.provider_id, "OFFICIAL_READ_ADAPTER_NOT_INJECTED")
+        result = read(capability_key, dict(payload), now)
+        if not isinstance(result, (Succeeded, Pending, Unknown, Failed)):
+            raise ProviderProtocolError("query must return OperationResult")
         return result
 
     def reconcile(
-        self, tenant_id: str, capability_key: str, lookup_capability_key: str, business_key: str, now
+        self, tenant_id: str, store_id: str, capability_key: str, lookup_capability_key: str, business_key: str, now
     ) -> OperationResult:
-        self._require_ready(tenant_id)
-        self.ensure_capability(lookup_capability_key, SideEffect.READ)
+        self._require_ready(tenant_id, store_id)
+        write = self.ensure_capability(capability_key, SideEffect.WRITE)
+        self._require_verified(write, now)
+        if not write.lookup or lookup_capability_key != write.lookup.method:
+            raise ProviderNotConfiguredError(self.config.provider_id, "LOOKUP_CAPABILITY_MISMATCH")
+        lookup = self.ensure_capability(lookup_capability_key, SideEffect.READ)
+        self._require_verified(lookup, now)
         scope = self._record_key(capability_key, business_key)
         record = self._ledger.get(*scope)
         if record is None:

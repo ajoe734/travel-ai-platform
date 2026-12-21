@@ -9,24 +9,53 @@
 `ProviderNotConfiguredError` 停止，`provider_status()` 保留可交回導入流程的停用原因。
 
 實際操作仍逐一走 `CapabilityDescriptor` 的技術支援、帳號授權、商家同意、營運可用性及
-read/write side effect gate。寫入還要求已驗證的 idempotency；`PENDING` 與 `UNKNOWN`
-只可用原 business key 呼叫 `reconcile()` 的 read capability，不能重送 create/refund。
-這個 SDK ledger 是 process-level 合成測試防線，不是正式持久帳本；正式帳本、憑證與每次
-provider I/O evidence 仍由 execution/onboarding 的受控環境保存。能力收據維持
+read/write side effect gate。`ProviderAccount` 的 tenant、store、account、environment 與
+驗證版本會在每個 `provider_status`、query、dispatch、reconcile 入口重新核對；未選定或
+未注入時，逐帳號檢查與收據的 `gaps` 會保留停用原因，不能得到 `READY`。寫入還要求已驗證的
+idempotency 及 descriptor 指定、可呼叫的 lookup；production 必須以同一
+account/environment/API version/checked_at 的 verification 明確標示 `production_enabled`。
+`PENDING` 與 `UNKNOWN` 只可用原 business key 和指定 read capability 呼叫 `reconcile()`，
+不能重送 create/refund。
+dispatch 在 transport I/O 前以 lock 寫入 `UNKNOWN` intent；timeout、程序接手與外部結果不明
+都保留該原鍵供查核。僅 `FAILED(retryable=True, NOT_APPLIED)` 可用完全相同 payload 重派；
+`REVERSED`、不可重試失敗、`PENDING` 及 `UNKNOWN` 都固定原紀錄。查核取得外部 reference 後
+會更新 intent 的 correlation reference。這個 SDK ledger 是 process-level 合成測試防線，
+不是正式持久帳本；正式帳本、憑證與每次 provider I/O evidence 仍由 execution/onboarding 的
+受控環境保存。能力收據維持
 `SIMULATION` 且去識別，不能啟用 production。
 
-`tests/full_v1/connectors/test_controlled_provider_adapter.py` 以合成 transport 驗證未選定停用、
-撤權、限流、UNKNOWN 原鍵查核與 payload/tenant 衝突；它沒有呼叫真實供應商。五類服務的
+`tests/full_v1/connectors/test_controlled_provider_adapter.py` 以合成 transport 驗證未選定/未注入
+停用、撤權再恢復後先查核、限流、timeout、PENDING、UNKNOWN 原鍵查核、重啟共享 ledger、退款
+不重派與 payload/tenant/store 衝突；它沒有呼叫真實供應商。五類服務的
 容量語意仍各自由 room-night、場次、交通、票券與供應商 adapter 宣告，禁止以此泛用邊界
 壓成單一庫存模型。
+
+### 類別／服務類型可用性矩陣
+
+下表是 adapter 邊界的可選性清冊，不是品牌、帳號或 API 權限的聲稱。每一格皆維持
+`UPSTREAM_PROVIDER_SELECTION_REQUIRED`，直到導入流程記錄官方文件、選取帳號、逐操作驗證與
+商家同意；production 還必須取得 production verification。`ControlledProviderAdapter.query()`
+用於 quote、availability 與無副作用 read-back，write/reconcile 則各自要求對應 descriptor。
+
+| provider 類別 | 住宿房晚 | 活動場次 | 交通座位 | 票券核銷 | 餐飲預約 |
+| --- | --- | --- | --- | --- | --- |
+| PMS | 可注入；ROOM_NIGHT | 未選定 | 未選定 | 未選定 | 未選定 |
+| OTA／渠道 | 可注入發布/讀回 | 可注入發布/讀回 | 可注入發布/讀回 | 可注入發布/讀回 | 可注入發布/讀回 |
+| 支付 | 原單付款/退款可注入 | 原單付款/退款可注入 | 原單付款/退款可注入 | 原單付款/退款可注入 | 原單付款/退款可注入 |
+| 供應商 | 可注入報價/確認 | 可注入報價/確認 | 可注入報價/確認 | 可注入報價/確認 | 可注入報價/確認 |
+| 通知／轉接 | 可注入讀取/送達/轉接 | 可注入讀取/送達/轉接 | 可注入讀取/送達/轉接 | 可注入讀取/送達/轉接 | 可注入讀取/送達/轉接 |
 
 ### 本卡交接證據
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 合成重現 → 結果 | 命令與結果 | 未驗項／限制 |
 | --- | --- | --- | --- | --- |
-| `capability_scope` | `ControlledProviderAdapter._require_ready`、`dispatch`、`reconcile`；既有 `inspect_operation` | 未選定、tenant 不符、撤回 lookup 時 transport 呼叫數為 0；已選定 sandbox account 可被既有逐帳號清冊讀取 | `/tmp/v/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/connectors tests/connector_contract_test.py`：80 passed、22 subtests passed，exit 0 | 未取得任何真實帳號、API 文件選用或商家同意；production 不啟用 |
-| `adapter_results` | `connectors/providers/controlled.py` 的 injected `ProviderTransport`、`IdempotencyStore` | `UNKNOWN` 同 key 不重派送、以 read lookup 查回；`RATE_LIMITED/NOT_APPLIED` 可原 key 重試；payload 衝突拒絕 | 同上；`test_controlled_provider_adapter.py` 覆蓋 5 個情境 | transport 是合成邊界，未測真實 PMS/OTA/支付/供應商/通知端點、timeout 或 provider partial response |
-| `provider_ledger` | `capability_receipt.py`、`ProviderAccount`、`provider_status()`；本文件的 SIMULATION 限制 | 收據去識別且重跑綁定 scope；official adapter 不含憑證且未選定時回停用原因 | `python3 -B scripts/validate_repository.py`：exit 0；原始檔 12、文件連結 939 | SDK ledger 僅 process-level；正式持久 receipt、通知恢復與逐操作 production evidence 交 execution/onboarding 與 VOICE-E2E-TRAVEL-01 |
+| `capability_scope` | `ControlledProviderAdapter._require_scope/_require_verified`、`dispatch/query/reconcile`、`inspect_operation` | `f417955` 時未選定/未注入清冊為 `READY`；修正版將停用原因放入 gaps，tenant/store、撤權、production scope 均在 I/O 前停止 | `/tmp/v/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/connectors tests/connector_contract_test.py`：88 passed、22 subtests passed，exit 0 | 未取得任何真實帳號、API 文件選用或商家同意；production 未啟用 |
+| `adapter_results` | `controlled.py` injected `ProviderTransport`、`IdempotencyStore.begin_dispatch/update_result` | `f417955` timeout 無 ledger 且會二次 dispatch；修正版 pre-I/O UNKNOWN intent、PENDING/UNKNOWN convergence、撤權恢復先 lookup、`REVERSED` refund 與 payload 變更皆不重派 | 同上；`test_controlled_provider_adapter.py` 合成 transport 直接覆蓋 timeout、restart、PENDING、refund、read query | transport 是合成邊界；未測真實 PMS/OTA/支付/供應商/通知端點或 provider partial-success payload |
+| `provider_ledger` | `capability_receipt.py`、`ProviderAccount`、`provider_status(tenant_id, store_id)`；本文件 SIMULATION 限制 | receipt 重跑維持去識別 binding；未選定/未注入原因可重跑而不成為啟用證明 | `/tmp/v/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/connectors/test_capability_receipt.py`：16 passed，exit 0（包含在 scoped run） | SDK ledger 僅 process-level；正式持久 receipt、通知恢復與逐操作 production evidence 交 execution/onboarding 與 VOICE-E2E-TRAVEL-01 |
+
+完整非 DB 合成回歸：`/tmp/v/bin/python -B -m pytest -p no:cacheprovider -q tests --ignore=tests/db`
+在 Python 3.12 環境得到 `3253 passed, 399 subtests passed`（1390 warnings，exit 0）。資料庫、瀏覽器、
+真實供應商與上線驗收未執行；本卡不持有真實帳號、文件選用或商家同意。
 
 依據 [SD 外部核對契約](../../../docs/sd/connector-result-and-reconciliation.md)、
 [ADR 0002](../../../docs/adr/0002-external-results-and-evidence.md) 及

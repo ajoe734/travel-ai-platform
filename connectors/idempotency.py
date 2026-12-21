@@ -17,9 +17,10 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from threading import RLock
 
 from .errors import BusinessKeyConflictError
-from .types import OperationResult
+from .types import Failed, OperationResult, SideEffectDisposition, Unknown
 
 
 def request_hash(payload: dict) -> str:
@@ -45,6 +46,7 @@ class DispatchRecord:
 class IdempotencyStore:
     def __init__(self) -> None:
         self._records: dict[tuple[str, str, str, str, str], DispatchRecord] = {}
+        self._lock = RLock()
 
     @staticmethod
     def _key(
@@ -55,7 +57,43 @@ class IdempotencyStore:
     def get(
         self, tenant_id: str, account_id: str, environment: str, capability_key: str, business_key: str
     ) -> DispatchRecord | None:
-        return self._records.get(self._key(tenant_id, account_id, environment, capability_key, business_key))
+        with self._lock:
+            return self._records.get(self._key(tenant_id, account_id, environment, capability_key, business_key))
+
+    def begin_dispatch(
+        self,
+        tenant_id: str,
+        account_id: str,
+        environment: str,
+        capability_key: str,
+        business_key: str,
+        req_hash: str,
+        intent: Unknown,
+    ) -> tuple[DispatchRecord, bool]:
+        """Persist an UNKNOWN intent before I/O and atomically decide retry.
+
+        ``should_dispatch`` is true only for a new key, or a definite
+        ``FAILED/NOT_APPLIED`` result which the provider explicitly made
+        retryable.  Every other result, notably UNKNOWN and REVERSED, is
+        returned to the caller without another outbound call.
+        """
+        key = self._key(tenant_id, account_id, environment, capability_key, business_key)
+        with self._lock:
+            record = self._records.get(key)
+            if record is None:
+                record = DispatchRecord(req_hash, intent.external_reference or f"correlation:{business_key}", intent)
+                self._records[key] = record
+                return record, True
+            if record.request_hash != req_hash:
+                raise BusinessKeyConflictError(business_key)
+            prior = record.result
+            if (isinstance(prior, Failed) and prior.retryable
+                    and prior.side_effect_disposition is SideEffectDisposition.NOT_APPLIED):
+                record.result = intent
+                record.call_count += 1
+                return record, True
+            record.call_count += 1
+            return record, False
 
     def record_dispatch(
         self,
@@ -74,11 +112,12 @@ class IdempotencyStore:
         method again, so created_count never exceeds 1 for one business_key.
         """
         key = self._key(tenant_id, account_id, environment, capability_key, business_key)
-        if key in self._records:
-            raise BusinessKeyConflictError(business_key)
-        record = DispatchRecord(request_hash=req_hash, external_reference=external_reference, result=result)
-        self._records[key] = record
-        return record
+        with self._lock:
+            if key in self._records:
+                raise BusinessKeyConflictError(business_key)
+            record = DispatchRecord(request_hash=req_hash, external_reference=external_reference, result=result)
+            self._records[key] = record
+            return record
 
     def reuse(
         self,
@@ -92,13 +131,14 @@ class IdempotencyStore:
         """Looks up an existing dispatch for a retry. Raises
         BusinessKeyConflictError if the retry's payload hash differs from
         the original (SD §6.1)."""
-        record = self.get(tenant_id, account_id, environment, capability_key, business_key)
-        if record is None:
-            raise KeyError(business_key)
-        if record.request_hash != req_hash:
-            raise BusinessKeyConflictError(business_key)
-        record.call_count += 1
-        return record
+        with self._lock:
+            record = self.get(tenant_id, account_id, environment, capability_key, business_key)
+            if record is None:
+                raise KeyError(business_key)
+            if record.request_hash != req_hash:
+                raise BusinessKeyConflictError(business_key)
+            record.call_count += 1
+            return record
 
     def update_result(
         self,
@@ -110,11 +150,16 @@ class IdempotencyStore:
         result: OperationResult,
     ) -> DispatchRecord:
         """Overwrites only the stored OperationResult (e.g. PENDING/UNKNOWN
-        resolving to a terminal SUCCEEDED/FAILED after reconciliation);
-        external_reference and created_count are untouched, since no new
-        external resource is ever created by a reconcile."""
-        record = self.get(tenant_id, account_id, environment, capability_key, business_key)
-        if record is None:
-            raise KeyError(business_key)
-        record.result = result
-        return record
+        resolving to a terminal SUCCEEDED/FAILED after reconciliation).
+        A lookup may replace the correlation reference with the provider's
+        authoritative external reference; created_count remains untouched
+        because reconciliation never creates an external resource."""
+        with self._lock:
+            record = self.get(tenant_id, account_id, environment, capability_key, business_key)
+            if record is None:
+                raise KeyError(business_key)
+            record.result = result
+            reference = getattr(result, "external_reference", None)
+            if isinstance(reference, str) and reference.strip():
+                record.external_reference = reference
+            return record
