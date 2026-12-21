@@ -87,5 +87,9 @@ CI、merge 及真實外部仍未驗。
 --import-mode=importlib tests/full_v1/improvement/test_non_order_costs.py -q -rs`，修正版為
 29 passed，exit 0。上述 `3dd99ec` 基線失敗行為來自 reviewer 以同一正式 builder→calculator
 probe 實跑（`aaa` 靜默完整、`zzz` 衝突）；新回歸將該 probe 的兩種排序、ACTUAL 與 ESTIMATED
-都固定於受控測試。完整受影響範圍、repository validation、diff check 與 PostgreSQL skip／hosted
-CI 結果將在本候選完成後另列，不能以本段 29 passed 取代。
+都固定於受控測試。本候選同步 `origin/dev` 後的完整受影響範圍為
+`PYTHONPATH=. /tmp/fvenv/bin/python -m pytest -p no:cacheprovider --import-mode=importlib
+tests/full_v1/improvement tests/db/full_v1_improvement/test_non_order_costs.py -q -rs`：437 passed、
+9 subtests passed、3 skipped（未設定 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL`）；
+`python3 scripts/validate_repository.py` 與 `git diff --check origin/dev...HEAD` 均 exit 0。這些不把
+PostgreSQL skip、hosted CI、merge 或真實外部說成已驗。
