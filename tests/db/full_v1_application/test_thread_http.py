@@ -291,6 +291,77 @@ def test_signed_line_voice_line_quote_and_delivery(conn, stores, app_database_ur
     assert seen[0] == seen[1] and len(seen[0]) == 1
     assert supplier.quote.call_count == stock.query_availability.call_count == 2
     assert sent == [reply]
+    assert call(app, "GET", path + "receipts")[1]["receipts"][0]["status"] == "DELIVERED"
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
         assert conn.execute("SELECT payload->>'status' FROM outbox_event WHERE tenant_id=%s AND id=%s",
                             (tenant, attempt)).fetchone() == ("DELIVERED",)
+
+    # 同一份簽章收件提供真人回覆的 session recipient，租約競態不能讓舊 AI 再發送。
+    from types import SimpleNamespace
+    from connectors.messaging import ChannelOptIn
+    from services.conversations.ownership import LeaseEvent, apply_thread_event
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        request = LeaseEvent(event_id=uid(), thread=lease["thread"], expected_epoch=1, kind="REQUEST",
+                             attempt=ref(x, uid()))
+        apply_thread_event(conn, request)
+        claim = replace(request, event_id=uid(), kind="CLAIM", source="INBOX", expected_epoch=2,
+                        actor=ref(x, actor), accepted_evidence=ref(x, uid()), connected_evidence=ref(x, uid()))
+        apply_thread_event(conn, claim, read_evidence=lambda *_: dict(
+            thread=claim.thread, attempt=claim.attempt, actor=claim.actor, expected_epoch=2,
+            accepted=claim.accepted_evidence, connected=claim.connected_evidence, outcome="CLAIMED"))
+    opt_in = ChannelOptIn(tenant, account, "MOCK", "LINE", "guest", "GRANTED", "CUSTOMER_REPLY",
+                          evidence_ref_id=uid(), granted_at=START, expires_at=END, external_inbox_ref="inbox-line")
+    queue = []
+    replies = SimpleNamespace(adapter=adapter, owner_revision=0, opt_in=opt_in,
+                              enqueue=lambda c, result: queue.append(result.event))
+    app = Application(sessions=StaticSessionResolver({"merchant": login(x, actor)}), workbench=None,
+                      threads=replace(runtime, replies=lambda *_: replies))
+    command = dict(expected_epoch=3, causation_id=seen[0][0], text="已接手核對")
+    headers = {"HTTP_IDEMPOTENCY_KEY": uid()}
+    assert call(app, "POST", path + "reply", body=command, headers=headers)[0] == 200
+    assert call(app, "POST", path + "reply", body=command, headers=headers)[0] == 409
+    assert len(queue) == 1 and queue[0]["actor"]["actor_id"] == actor
+    assert call(app, "POST", path + "turn", body=dict(session_id=sid))[0] in (403, 409)
+    assert sent == [reply]
+    assert call(app, "GET", path + "receipts")[1]["receipts"][0]["status"] == "DELIVERED"
+
+
+def test_transfer_uses_bound_live_session(conn, stores, app_database_url):
+    from connectors.voice_gateway.types import TransportKind, VerificationTier, TransferState
+    from services.voice.gateway import VoiceRoute
+    from services.voice.gateway_store import GatewayStore
+    from services.voice.service import VoiceService
+    from services.voice.thread_binding import TrustedVoiceBinding
+    from tests.db.full_v1_schema.test_thread import grant
+    from tests.db.full_v1_voice.test_travel_gateway_pg import connected
+
+    actor, x, _ = stores
+    tenant, thread, subject = x["store"], uid(), uid()
+    binding = TrustedVoiceBinding(tenant, thread, uid(), uid(), uid(), x["case"], uid())
+    voice = VoiceService(transfer_destinations={"desk"})
+
+    def transaction(_):
+        return full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor)
+
+    with transaction(None):
+        conn.execute("INSERT INTO source_account VALUES (%s,%s,%s,'VOICE')", (tenant, binding.account_id, uid()))
+        session = voice.create_thread_bound_session(conn, binding=binding, transport="WEBRTC",
+            provider_session_ref=binding.provider_ref, recording_policy={"recording": False},
+            recording_notice_given=False)
+        sid = session["id"]
+        link = grant(conn, x, sid, binding.conversation_id, subject)
+        route = VoiceRoute(binding, sid, subject, link["identity_grant"]["id"], 1, 1,
+                           TransportKind.WEBRTC, VerificationTier.CONTRACT_UNIT)
+        voice.start_session(conn, **route.local())
+    gateway = connected(GatewayStore(voice=voice, transaction=transaction, agent_options=None, segment=None), route)
+    runtime = ThreadRuntime(lambda: db.connect(app_database_url), lambda *_: True, "MOCK",
+                            voice=lambda *_: (gateway, "desk"))
+    app = Application(sessions=StaticSessionResolver({"merchant": login(x, actor)}), workbench=None, threads=runtime)
+    path = f"/v1/threads/{thread}/transfer"
+    assert call(app, "POST", path, body=dict(session_id=uid()))[0] == 403
+    status, result, _ = call(app, "POST", path, body=dict(session_id=sid))
+    assert status == 200 and result["state"] == "REQUESTED"
+    gateway.transfer_result(tenant, binding.provider_ref, result["transfer_id"], TransferState.RINGING)
+    with transaction(None):
+        assert conn.execute("SELECT status FROM voice_transfer WHERE tenant_id=%s AND session_id=%s",
+                            (tenant, sid)).fetchall() == [("RINGING",)]

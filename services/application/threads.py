@@ -128,6 +128,14 @@ class ThreadRuntime:
             if not route:
                 unavailable()
             gateway, destination = route
+        from connectors.voice_gateway.types import VerificationTier
+        resolved, _ = gateway._current(context.tenant_id, session["provider_session_ref"])
+        if (resolved.session_id != body["session_id"] or resolved.binding.thread_id != thread
+                or resolved.binding.conversation_id != session["conversation"]["id"]
+                or session.get("case", {}).get("id") != resolved.binding.case_id):
+            raise PermissionError
+        if self.environment == "PRODUCTION" and resolved.tier is not VerificationTier.REAL_MEDIA_CARRIER:
+            unavailable()
         transfer = gateway.request_transfer(context.tenant_id, session["provider_session_ref"], destination)
         return dict(state="REQUESTED", transfer_id=transfer.transfer_id) if transfer else dict(state="FAILED")
 
@@ -144,9 +152,17 @@ class ThreadRuntime:
         viewer = ViewerAccess(context.tenant_id, context.actor["actor_id"],
             allowed_visibilities=frozenset(visible), can_view_internal_notes=internal,
             can_view_pii="threads:pii" in caps, can_view_transcript="threads:transcript" in caps,
-            can_play_audio=audio, audio_access_purpose="SUPPORT" if audio else None,
+            can_play_audio=audio, audio_access_purpose="CASE_REVIEW" if audio else None,
             expires_at=context.expires_at)
         evidence = self.evidence(conn, context, history) if self.evidence else {}
+        from services.conversations.transfer_evidence import read_transfer_connection_evidence
+        transfers = conn.execute("""SELECT t.id::text FROM voice_transfer t
+            JOIN channel_session s ON (s.tenant_id,s.voice_id)=(t.tenant_id,t.session_id)
+            WHERE s.tenant_id=%s AND s.thread_id=%s AND t.status='CONNECTED'""",
+            (context.tenant_id, history["thread"]["id"]))
+        evidence["connection_evidences"] = [
+            read_transfer_connection_evidence(conn, tenant_id=context.tenant_id, transfer_id=row[0])
+            for row in transfers]
         timeline = project_workbench_timeline(history, viewer=viewer, environment=self.environment,
             now=ownership.database_now(conn), lease=lease, **evidence)
         if action == "timeline":
@@ -157,7 +173,17 @@ class ThreadRuntime:
         if action == "citations":
             return {"citations": [dict(event_id=e["event_id"], links=e["evidence_links"])
                                   for e in timeline["events"] if e["evidence_links"]]}
-        return {"receipts": [e for e in timeline["events"] if e["event_type"] in {"TOOL_RECEIPT", "DELIVERY"}]}
+        receipts = [e for e in timeline["events"] if e["event_type"] in {"TOOL_RECEIPT", "DELIVERY"}]
+        visible = [e["event_id"] for e in timeline["events"] if e["event_type"] in {"AI_RESPONSE", "HUMAN_RESPONSE"}]
+        if visible:
+            for reply, kind, payload in conn.execute("""SELECT aggregate_id::text,event_type,payload
+                FROM outbox_event WHERE tenant_id=%s AND aggregate_type='CustomerReplyDelivery'
+                AND aggregate_id=ANY(%s::uuid[]) AND event_type IN
+                ('Conversation.DeliveryAttemptRecorded','Conversation.DeliveryAttemptReconciled')
+                ORDER BY aggregate_id,sequence""", (context.tenant_id, visible)):
+                receipts.append(dict(reply_event_id=reply, event_type=kind,
+                    attempt_id=payload["attempt_id"], status=payload["status"], received_at=payload["received_at"]))
+        return {"receipts": receipts}
 
     def reply(self, conn, context, history, lease, body, key):
         if self.replies is None:
@@ -268,10 +294,17 @@ class ThreadRuntime:
             return {"status": "DRAFT", "tool": result.get("tool")}
         from services.conversations.delivery import submit_customer_reply
         with transaction() as conn:
-            current = read(conn)
+            current, _, _ = agent._snapshot(conn, read)
             if current.binding != result["binding"]:
                 raise PermissionError
             request = delivery(conn, result)
+            if not conn.execute("""SELECT 1 FROM conversation_event WHERE tenant_id=%s AND thread_id=%s
+                AND session_id=%s AND id=%s AND event_type='AI_RESPONSE'
+                AND envelope->>'correlation_id'=%s AND envelope->'identity_grant'->>'id'=%s
+                AND envelope->>'owner_epoch'=%s""", (context.tenant_id, thread, session_id,
+                request["reply_event_id"], request["correlation_id"], current.binding["identity_grant"]["id"],
+                str(current.binding["owner_epoch"]))).fetchone():
+                raise PermissionError
         with self.connect() as conn:
             receipt = submit_customer_reply(conn, binding=current.binding, **request)
         return dict(status=receipt.status, event_id=request["reply_event_id"])
