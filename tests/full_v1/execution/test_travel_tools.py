@@ -245,3 +245,41 @@ def test_model_checks_thread_revision_even_when_visible_refs_are_unchanged(monke
     else:
         assert model(context) == output
         create.assert_called_once()
+
+
+@pytest.mark.parametrize("changed", ["case_revision", "demand_revision", "work_revision",
+                                     "owner_revision", "owner_epoch", "missing_work", None])
+def test_readers_reject_changed_case_or_owner_without_new_messages(monkeypatch, changed):
+    from services.conversations import identity_link, ownership
+
+    scope = channel(True)
+    b = scope["binding"]
+    live = deepcopy(b)
+    if changed and changed != "missing_work":
+        live[changed] += 1
+    monkeypatch.setattr(tools.threads, "scope", lambda c: (TENANT, "MOCK"))
+    monkeypatch.setattr(tools.threads, "replay", Mock(return_value=[]))
+    monkeypatch.setattr(identity_link, "authorize_current_link", Mock())
+    monkeypatch.setattr(ownership, "locked_lease", Mock(return_value=dict(
+        scope["lease"], owner_epoch=live["owner_epoch"])))
+    monkeypatch.setattr(ownership, "database_now", lambda c: NOW)
+
+    def execute(sql, params):
+        cursor = Mock()
+        if "FROM case_record" in sql:
+            cursor.fetchone.return_value = None if changed == "missing_work" else (
+                live["case_revision"], live["demand_revision"], live["owner_revision"], live["work_revision"])
+        else:
+            cursor.fetchone.return_value = (b["thread_revision"],)
+        cursor.fetchall.return_value = []
+        return cursor
+
+    conn = Mock(execute=execute)
+    for read in (tools.agent_context.read_agent_events, tools.agent_context.read_booking_receipts):
+        if changed:
+            with pytest.raises(ValueError, match="stale"):
+                read(conn, b)
+        else:
+            assert read(conn, b) == []
+    if changed:
+        tools.threads.replay.assert_not_called()

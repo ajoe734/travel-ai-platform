@@ -122,15 +122,21 @@ def build_agent_context(*, tenant_id: str, environment: str, binding: dict, leas
 
 
 def _authorize_read(conn, binding):
-    from db.repository import conversation_repository as threads
+    from db.repository import conversation_repository as threads, execution_repository
+    from services.conversations import ownership
     from services.authorization.identity_link_reader import PostgresIdentityLinkReader
     from services.conversations.identity_link import authorize_current_link
 
-    tenant, environment = threads.lock_thread(conn, binding["thread"]["id"])
+    tenant, environment = threads.scope(conn)
     _validate("Binding", binding, tenant)
     if binding["environment"] != environment:
         raise PermissionError("environment")
+    lease = ownership.locked_lease(conn, binding["thread"]["id"])
+    execution_repository.assert_agent_revisions(conn, binding)
     authorize_current_link(binding, tenant_id=tenant, read_current=PostgresIdentityLinkReader(conn, binding))
+    ownership.check_ai_reply(lease, tenant_id=tenant, now=ownership.database_now(conn),
+                             thread=binding["thread"], owner=binding["owner"],
+                             expected_epoch=binding["owner_epoch"])
     return tenant
 
 

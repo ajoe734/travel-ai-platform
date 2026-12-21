@@ -92,6 +92,12 @@ def test_booking_receipt_restart_and_revocation(conn, stores, app_database_url):
         message = dict(inbound(x, line["session"]["id"], 1), identity_grant=line["identity_grant"])
         assert threads.append_event(conn, thread_id=thread, account_id=account,
                                     expected_revision=0, event=message) == "CREATED"
+        for reader in (read_agent_events, read_booking_receipts):
+            for field in ("case_revision", "demand_revision", "work_revision", "owner_revision", "owner_epoch"):
+                with pytest.raises(ValueError, match="stale"):
+                    reader(conn, dict(voice, **{field: voice[field] + 1}))
+            with pytest.raises(ValueError, match="stale case or work"):
+                reader(conn, dict(voice, work=ref(x, uid())))
         assert read_booking_receipts(conn, voice) == []
         execution_repository.create_execution_task(
             conn, tenant_id=tenant, task_id=task, work_id=x["work"], kind="ACTION", operation="booking.create",

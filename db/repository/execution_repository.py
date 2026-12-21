@@ -640,3 +640,15 @@ def agent_event_envelopes(conn, *, tenant_id, thread_id, case_id, event_ids):
         """SELECT envelope FROM conversation_event
            WHERE tenant_id=%s AND thread_id=%s AND case_id=%s AND id=ANY(%s::uuid[])
            ORDER BY sequence""", (tenant_id, thread_id, case_id, list(event_ids))).fetchall()]
+
+
+def assert_agent_revisions(conn, binding):
+    """主線沒有新增事件時，案件需求、執行權或 Work 仍可能獨立改版。"""
+    row = conn.execute(
+        """SELECT c.revision, c.demand_revision, c.owner_revision, w.revision
+           FROM case_record c JOIN work w ON (w.tenant_id,w.case_id)=(c.tenant_id,c.id)
+           WHERE c.tenant_id=%s AND c.id=%s AND w.id=%s""",
+        (binding["tenant_id"], binding["case"]["id"], binding["work"]["id"])).fetchone()
+    if row != (binding["case_revision"], binding["demand_revision"],
+               binding["owner_revision"], binding["work_revision"]):
+        raise ValueError("stale case or work")
