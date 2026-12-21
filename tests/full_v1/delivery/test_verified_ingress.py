@@ -240,17 +240,6 @@ def test_forged_transport_flag_and_wrong_trusted_scope_have_zero_submission_or_a
         receive(Verifier(PermissionError("signature not verified"), []), conn=conn, acknowledge=acked.append)
     assert conn.calls == acked == []
 
-
-def test_nested_transaction_is_rejected_before_any_inbox_write_or_ack():
-    conn = ObservableConnection()
-    conn.info.transaction_status = TransactionStatus.INTRANS
-    acknowledged: list[str] = []
-
-    with pytest.raises(RuntimeError, match="idle connection"):
-        receive(Verifier(verified(), []), conn=conn, acknowledge=lambda receipt: acknowledged.append(receipt.outcome))
-
-    assert conn.calls == acknowledged == []
-
     base = verified()
     for field, value in (
         ("tenant_id", uid(99)),
@@ -269,6 +258,16 @@ def test_nested_transaction_is_rejected_before_any_inbox_write_or_ack():
         replace(base, connector_account_id=ACCOUNT_B)
     assert conn.calls == acked == []
 
+
+def test_nested_transaction_is_rejected_before_any_inbox_write_or_ack():
+    conn = ObservableConnection()
+    conn.info.transaction_status = TransactionStatus.INTRANS
+    acknowledged: list[str] = []
+
+    with pytest.raises(RuntimeError, match="idle connection"):
+        receive(Verifier(verified(), []), conn=conn, acknowledge=lambda receipt: acknowledged.append(receipt.outcome))
+
+    assert conn.calls == acknowledged == []
 
 def test_commit_failure_never_acknowledges_and_ack_loss_retries_without_continuation():
     verifier = Verifier(verified(), [])
