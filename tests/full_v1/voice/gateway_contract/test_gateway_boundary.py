@@ -472,6 +472,8 @@ class GatewayBoundaryContractTest(unittest.TestCase):
                 contract_version="2099-01-01.v9",
             )
 
+        probe_now = T0 + timedelta(seconds=22, microseconds=54792)
+
         # Helper to run gateway probes
         def make_gw_and_session(executor):
             gw = VoiceGatewayBoundary()
@@ -571,12 +573,12 @@ class GatewayBoundaryContractTest(unittest.TestCase):
             )
 
         gw_ok, cbs_ok = make_gw_and_session(ok_exec)
-        r_ok1 = gw_ok.ingest_media_event(make_proposal("ok-e1", 1, "alpha.mutate", "order:ok:aaaa"))
+        r_ok1 = gw_ok.ingest_media_event(make_proposal("ok-e1", 1, "alpha.mutate", "order:ok:aaaa"), now=probe_now)
         self.assertEqual(r_ok1["status"], "ok")
         self.assertEqual(r_ok1["result"]["schema_version"], "1.0")
         validate_boundary_payload(r_ok1["result"])
         self.assertTrue(any(cb.event_type == "tool_result_submitted" for cb in cbs_ok))
-        r_ok2 = gw_ok.ingest_media_event(make_proposal("ok-e2", 2, "alpha.mutate", "order:ok:aaaa"))
+        r_ok2 = gw_ok.ingest_media_event(make_proposal("ok-e2", 2, "alpha.mutate", "order:ok:aaaa"), now=probe_now)
         self.assertEqual(r_ok2["status"], "reused")
         self.assertEqual(r_ok2["result"]["schema_version"], "1.0")
         validate_boundary_payload(r_ok2["result"])
@@ -591,15 +593,16 @@ class GatewayBoundaryContractTest(unittest.TestCase):
 
         gw_bad1, cbs_bad1 = make_gw_and_session(bad_replace_exec)
         with self.assertRaises(ValueError):
-            gw_bad1.ingest_media_event(make_proposal("bad1-e1", 1, "alpha.mutate", "order:mine:aaaa"))
+            gw_bad1.ingest_media_event(make_proposal("bad1-e1", 1, "alpha.mutate", "order:mine:aaaa"), now=probe_now)
         self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in cbs_bad1))
-        r_bad1_retry = gw_bad1.ingest_media_event(make_proposal("bad1-e3", 2, "alpha.mutate", "order:mine:aaaa"))
+        r_bad1_retry = gw_bad1.ingest_media_event(make_proposal("bad1-e3", 2, "alpha.mutate", "order:mine:aaaa"), now=probe_now)
         self.assertEqual(r_bad1_retry["status"], "reused")
         self.assertFalse(r_bad1_retry["dispatched"])
         self.assertEqual(r_bad1_retry["result"]["outcome"], "unknown")
         self.assertEqual(r_bad1_retry["result"]["schema_version"], "1.0")
         validate_boundary_payload(r_bad1_retry["result"])
         self.assertEqual(len(bad_replace_calls), 1)
+        self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in cbs_bad1))
 
         # Gateway probe 3: bypassing __post_init__ via object.__setattr__ is still caught on first receipt
         bypass_calls = []
@@ -625,27 +628,55 @@ class GatewayBoundaryContractTest(unittest.TestCase):
 
         gw_bad2, cbs_bad2 = make_gw_and_session(bypass_exec)
         with self.assertRaises(OperationConflictError) as ver_ctx:
-            gw_bad2.ingest_media_event(make_proposal("bad2-e1", 1, "alpha.mutate", "order:mine:aaaa"))
+            gw_bad2.ingest_media_event(make_proposal("bad2-e1", 1, "alpha.mutate", "order:mine:aaaa"), now=probe_now)
         self.assertEqual(ver_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
         self.assertNotIn("2.0", str(ver_ctx.exception))
         self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in cbs_bad2))
         mismatch_cbs = [cb for cb in cbs_bad2 if cb.event_type == "tool_result_mismatch_unknown"]
         self.assertEqual(len(mismatch_cbs), 1)
         self.assertEqual(mismatch_cbs[0].payload["mismatches"], ["schema_version:unsupported_version"])
-        self.assertNotIn("2.0", str(mismatch_cbs[0].to_dict()))
-        r_bad2_retry = gw_bad2.ingest_media_event(make_proposal("bad2-e3", 2, "alpha.mutate", "order:mine:aaaa"))
+        callback = mismatch_cbs[0].to_dict()
+        self.assertEqual(callback["occurred_at"], "2026-12-21T01:00:22.054792Z")
+        self.assertEqual(callback["schema_version"], GATEWAY_SCHEMA_VERSION)
+        self.assertEqual(callback["correlation_ref"], "call-1")
+        r_bad2_retry = gw_bad2.ingest_media_event(make_proposal("bad2-e3", 2, "alpha.mutate", "order:mine:aaaa"), now=probe_now)
         self.assertEqual(r_bad2_retry["status"], "reused")
         self.assertFalse(r_bad2_retry["dispatched"])
         self.assertEqual(r_bad2_retry["result"]["outcome"], "unknown")
         self.assertEqual(r_bad2_retry["result"]["schema_version"], "1.0")
         validate_boundary_payload(r_bad2_retry["result"])
         self.assertEqual(len(bypass_calls), 1)
+        self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in cbs_bad2))
+
+        def assert_mismatch_payload(payload):
+            for field in ("operation_ref", "reconciliation_token"):
+                self.assertNotIn("2.0", payload[field])
+            self.assertEqual(payload, {
+                "error_code": "EXECUTOR_RESULT_MISMATCH",
+                "mismatches": ["schema_version:unsupported_version"],
+                "tool_name": "alpha.mutate",
+                "outcome": "unknown",
+                "operation_ref": r_bad2_retry["result"]["operation_ref"],
+                "reconciliation_token": r_bad2_retry["result"]["reconciliation_token"],
+                "business_operation_key": "order:mine:aaaa",
+                "source_connection_generation": 1,
+            })
+
+        payload = callback["payload"]
+        assert_mismatch_payload(payload)
+        for field, leaked in (
+            ("mismatches", ["schema_version:unsupported_version:2.0"]),
+            ("operation_ref", "op_unknown_2.0"),
+            ("data", {"schema_version": "2.0"}),
+        ):
+            with self.subTest(leak=field), self.assertRaises(AssertionError):
+                assert_mismatch_payload({**payload, field: leaked})
 
         # Unkeyed READ with bypassed schema_version="2.0" writes no receipt
         before_d = len(gw_bad2._dispatch_receipts)
         before_a = len(gw_bad2._operations)
         with self.assertRaises(OperationConflictError) as read_ver_ctx:
-            gw_bad2.ingest_media_event(make_proposal("bad2-read", 3, "alpha.read", None))
+            gw_bad2.ingest_media_event(make_proposal("bad2-read", 3, "alpha.read", None), now=probe_now)
         self.assertEqual(read_ver_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
         self.assertEqual(len(gw_bad2._dispatch_receipts), before_d)
         self.assertEqual(len(gw_bad2._operations), before_a)
