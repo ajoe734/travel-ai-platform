@@ -1,6 +1,7 @@
 """FV1-RECOVERY-CANARY 在正式 migration 與 app_role 下驗證唯讀量測。"""
 from dataclasses import asdict
 from datetime import datetime, timezone
+from unittest.mock import patch
 from uuid import uuid4
 
 from db.repository import db, execution_repository as execution
@@ -57,7 +58,9 @@ def test_tenant_trace_and_read_only_replay(conn, tenant_a, tenant_b, case_factor
             "open_wait_seconds": None, "unreadable_reason": None,
         }
         assert report.sample_count == 2
-        assert measure_reconciliation(conn, tenant_id=tenant_a, task_id=task, now=NOW) == report
+        with patch("socket.socket.connect", side_effect=AssertionError("unexpected network call")) as connect:
+            assert measure_reconciliation(conn, tenant_id=tenant_a, task_id=task, now=NOW) == report
+            connect.assert_not_called()
         assert measure_reconciliation(conn, tenant_id=tenant_a, task_id=other, now=NOW) is None
         assert measure_reconciliation(conn, tenant_id=tenant_b, task_id=other, now=NOW) is None
         assert _counts(conn) == before
@@ -75,3 +78,17 @@ def test_left_join_without_observation_is_unreadable(conn, tenant_a, case_factor
         report = measure_reconciliation(conn, tenant_id=tenant_a, task_id=task, now=NOW)
         assert report.unreadable_reason == "missing_sequence"
         assert report.sample_count == 0 and report.open_wait_seconds is None
+
+
+def test_same_instant_is_a_measured_zero(conn, tenant_a, case_factory, work_factory):
+    task = _seed(conn, tenant_a, work_factory(tenant_a, case_factory(tenant_a)), [
+        [(8, "UNKNOWN")],
+    ])
+    with db.tenant_transaction(conn, tenant_a):
+        report = measure_reconciliation(
+            conn, tenant_id=tenant_a, task_id=task,
+            now=datetime.fromisoformat("2026-01-01T08:00:08+08:00"),
+        )
+        assert report.unreadable_reason is None
+        assert report.sample_count == 1 and report.open_wait_seconds == 0
+        assert not report.resolved
