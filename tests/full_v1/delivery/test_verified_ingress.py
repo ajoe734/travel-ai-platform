@@ -489,6 +489,52 @@ def test_received_event_with_matching_projection_recovers_and_acknowledges():
     assert next(iter(conn.inbox.values()))[9] == "PROCESSED"
 
 
+@pytest.mark.parametrize(
+    "changed",
+    (
+        lambda ingress: replace(ingress, envelope=replace(ingress.envelope, text="不同文字")),
+        lambda ingress: replace(ingress, binding=replace(ingress.binding, actor_id=uid(75))),
+    ),
+    ids=("different-text", "different-actor"),
+)
+def test_processed_projection_conflict_with_same_capture_hash_is_not_acknowledged(changed):
+    """A known processed projection conflict is never downgraded to an ACKed duplicate."""
+    conn = ObservableConnection()
+    acknowledged: list[str] = []
+    resolved: list[str] = []
+    actual = resolver()
+    original_resolve = actual.resolve
+    actual.resolve = lambda message: resolved.append(message.source_event_id) or original_resolve(message)  # type: ignore[method-assign]
+    first = receive(
+        Verifier(verified(), []),
+        conn=conn,
+        inbox_event_id=uid(51),
+        event_id=uid(11),
+        resolver_instance=actual,
+        acknowledge=lambda receipt: acknowledged.append(receipt.outcome),
+    )
+    inbox_before = dict(conn.inbox)
+    conn.calls.clear()
+    acknowledged.clear()
+    resolved.clear()
+
+    with pytest.raises(ReplayConflictError, match="same source_event_id replayed"):
+        receive(
+            Verifier(changed(verified()), []),
+            conn=conn,
+            inbox_event_id=uid(52),
+            event_id=uid(12),
+            previous_thread=first.mapped.thread,
+            resolver_instance=actual,
+            acknowledge=lambda receipt: acknowledged.append(receipt.outcome),
+        )
+
+    assert acknowledged == []
+    assert resolved == []
+    assert conn.calls == ["SELECT", "INSERT", "SELECT", "COMMIT"]
+    assert conn.inbox == inbox_before
+
+
 def test_same_content_replay_acknowledges_durable_duplicate_without_continuation():
     conn = ObservableConnection()
     acknowledged: list[str] = []
