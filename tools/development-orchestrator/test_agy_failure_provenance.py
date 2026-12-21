@@ -65,6 +65,38 @@ class AntigravityFailureProvenanceTests(unittest.TestCase):
         self.assertEqual(signal.source, "raw_process_line")
         self.assertTrue(signal.provider_pause_authorized)
 
+    def test_group_quota_native_sources_and_success_precedence(self):
+        reason = "Model quota exhausted for gemini group"
+        step = json.dumps({"event": "step_update", "step_update": {
+            "step_type": "error_message", "error_message": reason}})
+        result = json.dumps({"event": "result", "result": {"status": "ERROR", "error": reason}})
+        for line, source in ((reason, "raw_process_line"), (step, "antigravity_stream_error_message"),
+                             (result, "antigravity_stream_result_error")):
+            with self.subTest(source=source):
+                signal = detect_failure_signal_in_lines([line])
+                self.assertEqual(signal.source, source)
+                self.assertTrue(signal.provider_pause_authorized)
+                self.assertEqual(signal.reason, reason)
+                self.assertEqual(supervisor.classify_worker_failure(
+                    {}, {"provider": "gemini"}, signal.reason)["kind"], "quota_terminal")
+                for status in ("DONE", "OK"):
+                    done = json.dumps({"event": "result", "result": {"status": status, "response": reason}})
+                    self.assertIsNone(detect_failure_signal_in_lines([line, done]))
+
+    def test_group_quota_cannot_be_authorized_by_embedded_text(self):
+        reason = "Model quota exhausted for gemini group"
+        for lines in (["exec", reason], ["tokens used", reason], ["> " + reason],
+                      [json.dumps({"type": "result", "is_error": True, "result": reason})],
+                      [json.dumps({"error": reason})],
+                      *([json.dumps({"event": "step_update", "step_update": {
+                          "step_type": kind, "error_message": reason, "text": reason}})]
+                        for kind in ("tool", "agent_response", "user_input"))):
+            with self.subTest(lines=lines):
+                self.assertIsNone(detect_failure_signal_in_lines(lines))
+        for fields in ({"response": reason}, {"error": "Reported: " + reason}):
+            event = json.dumps({"event": "result", "result": {"status": "ERROR", **fields}})
+            self.assertFalse(detect_failure_signal_in_lines([event]).provider_pause_authorized)
+
     def test_bare_quota_requires_native_terminal_error(self):
         error = "Individual quota reached. Resets in 61h."
         for kind in ("tool", "user_input", "agent_response"):

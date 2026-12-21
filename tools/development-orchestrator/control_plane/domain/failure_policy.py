@@ -59,6 +59,8 @@ AUTH_MARKERS = frozenset(
         "restricted_dasher_user",
     }
 )
+
+
 def is_model_group_quota_error(reason: str) -> bool:
     # Match the complete provider message, never prose quoting a rejection.
     return re.fullmatch(
