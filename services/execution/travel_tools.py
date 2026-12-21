@@ -129,7 +129,8 @@ class ReadTools:
             q = self.quote_request(deepcopy(b))
             # 每次查詢各自保存兩份讀值，不能混合其他輪次、渠道或舊快取。
             catalog = QuoteCatalog(products={(tenant, q.product_id): deepcopy(q.catalog.products[tenant, q.product_id])})
-            catalog.refresh(tenant, q.product_id, q.price_connector, q.inventory_connector, now, q.inventory_expiry)
+            catalog.refresh(tenant, q.product_id, q.price_connector, q.inventory_connector, now, q.inventory_expiry,
+                            before_read=refresh)
             result = catalog.quote(tenant, q.product_id, q.party, refresh(), q.decision_expiry)
         else:
             raise PermissionError("not a permitted read")
