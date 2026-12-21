@@ -219,6 +219,30 @@
 | `tests/full_v1/source_context/test_resolution.py`、`test_source_cases.py` | 未於本機執行 | 本機缺 `pytest`（非本輪改動範圍） |
 | `tests/db/full_v1_source_context/test_ragflow_isolation.py`（PG16） | 未於本機執行 | 本機無 PostgreSQL / `psycopg` / `pytest`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
 
+## Codex 獨審 `9b9116712c47369611cc785c4b7f481043f01abb` 退修逐項重現、修正與回歸表（§0.7）
+
+前輪 `0d2926f` 端點不可變與防改送已在 SQL 靜態與模擬回歸確認修復，`engine_pin`／`holdout_runner` 無新增阻擋；本輪針對 `9b91167` 新 P1（新 PG16 回歸測試在 `session.switch(b["store"])` 後重用已失效 `scope_a`，導致後續斷言不可達）修正並保留全部歷史驗證紀錄（僅改動 `write_scopes` 內 `tests/db/full_v1_source_context/test_ragflow_isolation.py` 與本檔，未動 `services/organization/context.py`）：
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`9b91167`） → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| P1 `[dataset_isolation / retrieval_contract]` `test_endpoint_immutability_fk_binding_rotation_migration_and_concurrent_sync` 在 `session.switch(b["store"])` 測 `UniqueViolation` 後重用已失效 `scope_a` | `tests/db/full_v1_source_context/test_ragflow_isolation.py`（L3039-L3040：於 `# 3. 合法等價正規化 UPDATE` 前重新賦值 `scope_a = session.switch(a["store"])`）；`services/organization/context.py`（未修改，保留嚴格 `_selected` 驗證） | 舊版 `9b91167` AST `StoreSession` probe（Python 3.12.3 `-B` exit 0）：`OLD_REPRO_ERR: PermissionError 請重新選取據點`（交易回滾不復原 Python `_selected`，後續等價正規化、憑證輪替、`UNKNOWN`、停用遷移與 retry 斷言不可達） → 修正版：`FIXED_REPRO_OK: re-switched to A succeeded`；全檔 AST 稽核 `AST_AUDIT_TESTS=12 STALE_SCOPE_HITS=0`（全部 12 支 `test_*` 函式皆無 `switch()` 後重用舊 scope） | Python 3.12.3；AST probe exit 0、`test_ragflow_*.py` 64/64 OK（exit 0）、`test_inventory.py` 11/11 OK（exit 0）、`py_compile`／`validate_repository.py`／`check_secret_hygiene.py`／`full_v1_inventory.py`／`eng09_preflight.py`／`git diff --check` 皆 exit 0；另註前版 `0d2926f` hosted CI `db-repository-tests` 已通過（runs `50737978787`／`50737985272`），而 `9b91167` 同 SHA runs `50739353391`／`50739358321` 於審查與修正當下為 `queued` | 本機無 PostgreSQL / `psycopg` / `pytest` 且 VM 禁啟 Docker Compose；完整 PG16 `tests/db/full_v1_source_context/test_ragflow_isolation.py` 實測交由新候選 SHA 之 PR #314 hosted CI `db-repository-tests` 執行；真實 RAGFlow `v1.1.0`、Compose、Syft/Trivy 掃描與 TCO 交 `VOICE-E2E-TRAVEL-01` |
+
+## 本機驗證總表（`9b91167` 退修修正版，Python 3.12.3）
+
+| 命令 | 退出碼 | 結果摘要 |
+| --- | --- | --- |
+| `python3 -B -c "..."`（AST `StoreSession` probe + 全檔 12 支 PG16 測試 scope 稽核） | `0` | `OLD_REPRO_ERR: PermissionError 請重新選取據點`、`FIXED_REPRO_OK: re-switched to A succeeded`、`AST_AUDIT_TESTS=12 STALE_SCOPE_HITS=0` |
+| `python3 -B -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_*.py' -v` | `0` | 64 passed（17 `test_ragflow_holdout.py` + 12 `test_ragflow_pin_and_ingestion.py` + 16 `test_ragflow_retrieval.py` + 19 `test_ragflow_sync_unit.py`） |
+| `python3 -B -m unittest discover -s tests/full_v1/inventory -p 'test_inventory.py' -v` | `0` | 11 passed |
+| `python3 -m py_compile connectors/ragflow/__init__.py connectors/ragflow/pin.py connectors/ragflow/ingestion.py connectors/ragflow/retrieval.py services/source_context/ragflow_sync.py tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py tests/full_v1/source_context/test_ragflow_sync_unit.py tests/db/full_v1_source_context/test_ragflow_isolation.py` | `0` | `py_compile OK` |
+| `python3 scripts/validate_repository.py` | `0` | `Repository checks: passed`（12 original files, 1113 doc links, 5 JS scripts） |
+| `python3 scripts/check_secret_hygiene.py` | `0` | `secret hygiene passed` |
+| `python3 scripts/full_v1_inventory.py` | `0` | 無未登錄外部 Python import |
+| `python3 scripts/eng09_preflight.py --env-file .env.example --example` | `0` | `ENG-09 preflight passed (configuration values intentionally redacted)` |
+| `git diff --check origin/dev...HEAD && git diff --check` | `0` | 無空白／格式錯誤 |
+| `tests/full_v1/source_context/test_resolution.py`、`test_source_cases.py` | 未於本機執行 | 本機缺 `pytest`（非本輪改動範圍） |
+| `tests/db/full_v1_source_context/test_ragflow_isolation.py`（PG16） | 未於本機執行 | 本機無 PostgreSQL / `psycopg` / `pytest`；交由 PR #314 hosted CI `db-repository-tests` 同候選 SHA 執行 |
+
 ## 交給 `VOICE-E2E-TRAVEL-01` 的環境缺件
 
 1. 隔離 GCP 專案與私有 VPC（Zero public IP）上的 RAGFlow `v1.1.0`（`@sha256:98de5858...`）與 OpenSearch `3.9.0`／Cloud SQL MySQL 8.0／GCS／Kvrocks／NATS 實例。

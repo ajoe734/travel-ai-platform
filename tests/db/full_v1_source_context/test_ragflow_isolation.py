@@ -3036,6 +3036,9 @@ def test_endpoint_immutability_fk_binding_rotation_migration_and_concurrent_sync
                 embedding_model="BAAI/bge-m3@BAAI",
             )
 
+    # 切回租戶 A：session.switch(b["store"]) 已更新 Python 端 _selected，交易回滾不會復原
+    scope_a = session.switch(a["store"])
+
     # 3. 合法等價正規化 UPDATE 成功且保留 canonical base_url
     with session.command(scope_a) as ctx:
         ctx.conn.execute(
