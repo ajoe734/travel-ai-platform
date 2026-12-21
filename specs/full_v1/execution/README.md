@@ -562,3 +562,31 @@ services/conversations/context.py 的 _authorize_read 現透過 locked_lease 取
   875 通過，皆 exit 0。d92d2f4 本機 DB 三目錄缺連線，222 略過，exit 0。
   訂位 Agent 的中斷與 webhook 組合在本機使用儲存替身，與正式 PG 的 worker、重建及售後案例分列。
   VM 未啟動服務。未跑瀏覽器、真實 SDK、電話、供應商、金流或部署，正式整合交 VOICE-E2E-TRAVEL-01。
+
+### PR #361 退修補驗（人工接手後交還 AI）
+
+Antigravity 審查 `2d4012f1e300dba0659569d8da8d974b6688c560`。原送出時的
+`operation.ownership` 保留為歷史證據，交還 AI 後執行權版本已遞增。
+`AgentAftercare._check_lookup` 若要求兩版相等，重新取得權限者無法補查。
+同步 dev `1d31f8a9eddb4cf58878eb46a07a36ed0f98200a` 後，
+`f9d4482d0ed34a833bdae0dc4458cd95188898fa` 保留舊產品碼並加入 PG 重現，
+[push](https://github.com/ajoe734/travel-ai-platform/actions/runs/50762902664)
+與 [PR](https://github.com/ajoe734/travel-ai-platform/actions/runs/50762912531) 僅供定位。
+修正 commit 為 `5fcb49ab3d4d7da23432e4c9790068445438acc9`。
+
+| 驗收項 | 正式路徑與回歸 |
+| --- | --- |
+| context_policy | `run_turn` 經 `_snapshot`、`read_tool_receipts` 由語音讀回 LINE 原案，最終收據仍綁原提案與原版本。 |
+| trusted_execution | `_check_lookup` 移除對歷史執行權的相等要求。保留渠道、資源、`remedy_guard` 版本與交易核對、`check_ai_submission` 當前雙重歸屬。舊執行權拒絕。 |
+| operation_once | `test_agent_aftercare_restart[HANDOFF-…]` 涵蓋取消、改期、退款。逾時後人工持有時零補查，交還後同鍵一次 submit、一次 lookup，核對唯一 remedy_action、SUCCEEDED 收據與退款保留額。 |
+| durable_gap | 使用既有 `apply_thread_event`、`take_over_work`、`return_work_to_ai` 與重連，驗證 owner_epoch 1 → 5、owner_revision 0 → 2。無新增執行器或依賴。 |
+
+Linux、Python 3.12.3、pytest 8.3.4。本機以
+`python -m pytest tests/full_v1/aftercare/test_thread_tools.py -q -k lookup --tb=short`
+對修正前產品碼注入合成租約、時鐘及授權來源，正式查核在 UNKNOWN、SUBMITTED
+均拋 PermissionError（2 失敗，exit 1）。修正後整檔 5 通過（exit 0）。
+`python -m pytest -q --disable-warnings tests/db/full_v1_{booking,execution,aftercare}`
+缺本機 PG 連線，225 略過（exit 0）。正式 schema 由 hosted
+`pytest tests/db -v` 驗證。最終候選完整 SHA、同版 CI、各項命令及結果記於
+[PR #361](https://github.com/ajoe734/travel-ai-platform/pull/361)。
+僅合成渠道證據與模擬外部來源，未跑真實供應商、電話、模型、金流、瀏覽器或部署。
