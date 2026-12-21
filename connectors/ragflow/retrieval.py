@@ -34,10 +34,12 @@ GCP 部署與真實引擎品質量測仍保留於母卡 ``RAG-ENGINE-01``。
   不會被執行，因此本連接器**不依賴** ``metadata_condition`` 作為第二層強制隔離閘門
   （呼叫端仍禁止指定或覆寫）。權威隔離與版本綁定來自服務端綁定的
   ``dataset_ids`` + ``document_ids``、檢索前後 ``(dataset_id, document)`` 配對交集、
-  前讀即保留的跨租戶 ``(dataset_id, document)`` 鍵衝突（含 ``indexed_document``）
-  與歧義排除判定（僅有衝突配對時零傳輸並回 ``UNKNOWN`` / ``CROSS_TENANT_KEY_CONFLICT``；
-  後讀衝突消失仍不得接受，相關回傳一律 fail-closed 為 ``CROSS_TENANT_BREACH``）、
-  可核實的 ``IndexedDocumentVersion`` 索引文件版本連結，以及 ``check_knowledge``。
+  前後讀皆同時核對現行 ``(dataset_id, document)`` 與 ``indexed_document`` 收據鍵的
+  跨租戶衝突與同租戶（含跨店）歸屬歧義（單筆 mapping 去重不自我重複；僅有衝突配對時
+  零傳輸並回 ``UNKNOWN`` / ``CROSS_TENANT_KEY_CONFLICT`` 或 ``AMBIGUOUS_MAPPING``；
+  後讀衝突消失仍不得接受，後讀新增衝突則拒絕相關引用且在無其他合法引用時回
+  ``UNKNOWN``）、可核實的 ``IndexedDocumentVersion`` 索引文件版本連結，以及
+  ``check_knowledge``。
 - 每次檢索前後皆強制核對 ``source_context_purpose`` 與 ``(scope.actor_role, scope.visibility)``
   （對齊 ``services/source_context/service.py::lookup`` 與 ``services/source_context/install.sql::read_fact``）：
   - ``TRAVELER`` 或 ``visibility == "traveler_visible"`` 僅允許 ``guest_terms``。
@@ -913,6 +915,72 @@ def _is_other_tenant_mapping(
     )
 
 
+def _mapping_wire_keys(mapping: TrustedSourceMapping) -> tuple[tuple[str, str], ...]:
+    """回傳單筆 mapping 佔用的 wire ``(dataset_id, document_id)`` 鍵（現行鍵與收據鍵去重，避免自我重複）。"""
+    current_key = (mapping.dataset_id, mapping.document)
+    if mapping.indexed_document is None:
+        return (current_key,)
+    indexed_key = (
+        mapping.indexed_document.dataset_id,
+        mapping.indexed_document.document_id,
+    )
+    if indexed_key == current_key:
+        return (current_key,)
+    return (current_key, indexed_key)
+
+
+def _index_mapping_snapshot(
+    mappings: Sequence[TrustedSourceMapping],
+    scope: ServerRetrievalScope,
+    *,
+    prior_other_tenant_keys: frozenset[tuple[str, str]] = frozenset(),
+    prior_other_tenant_doc_ids: frozenset[str] = frozenset(),
+    prior_ambiguous_keys: frozenset[tuple[str, str]] = frozenset(),
+) -> tuple[
+    dict[tuple[str, str], list[TrustedSourceMapping]],
+    set[tuple[str, str]],
+    set[str],
+    set[tuple[str, str]],
+    bool,
+]:
+    other_tenant_keys: set[tuple[str, str]] = set(prior_other_tenant_keys)
+    other_tenant_doc_ids: set[str] = set(prior_other_tenant_doc_ids)
+    same_tenant_current_by_key: dict[tuple[str, str], list[TrustedSourceMapping]] = {}
+    same_tenant_claimants_by_key: dict[tuple[str, str], list[TrustedSourceMapping]] = {}
+
+    for mapping in mappings:
+        if not isinstance(mapping, TrustedSourceMapping):
+            raise ValueError("mapping_store must return TrustedSourceMapping instances")
+        wire_keys = _mapping_wire_keys(mapping)
+        if _is_other_tenant_mapping(mapping, scope):
+            for wire_key in wire_keys:
+                other_tenant_keys.add(wire_key)
+                other_tenant_doc_ids.add(wire_key[1])
+            continue
+        current_key = wire_keys[0]
+        same_tenant_current_by_key.setdefault(current_key, []).append(mapping)
+        # 單筆 mapping 透過 _mapping_wire_keys 去重，每個 wire 鍵至多計入一次（不自我重複）。
+        for wire_key in wire_keys:
+            same_tenant_claimants_by_key.setdefault(wire_key, []).append(mapping)
+
+    ambiguous_keys: set[tuple[str, str]] = set(prior_ambiguous_keys)
+    saw_cross_tenant_key_conflict = False
+    for wire_key, claimants in same_tenant_claimants_by_key.items():
+        if wire_key in other_tenant_keys:
+            saw_cross_tenant_key_conflict = True
+            continue
+        if len(claimants) > 1:
+            ambiguous_keys.add(wire_key)
+
+    return (
+        same_tenant_current_by_key,
+        other_tenant_keys,
+        other_tenant_doc_ids,
+        ambiguous_keys,
+        saw_cross_tenant_key_conflict,
+    )
+
+
 def _mapping_scope_and_governance_reasons(
     mapping: TrustedSourceMapping,
     scope: ServerRetrievalScope,
@@ -1220,30 +1288,40 @@ class RagflowRetrievalConnector(Connector):
         bool,
         bool,
         bool,
+        bool,
     ]:
-        other_tenant_keys: set[tuple[str, str]] = set(pre_other_tenant_keys)
-        other_tenant_doc_ids: set[str] = set(pre_other_tenant_doc_ids)
-        same_tenant_by_key: dict[tuple[str, str], list[TrustedSourceMapping]] = {}
-
-        for mapping in post_all_mappings:
-            key = (mapping.dataset_id, mapping.document)
-            if _is_other_tenant_mapping(mapping, scope):
-                other_tenant_keys.add(key)
-                other_tenant_doc_ids.add(mapping.document)
-                if mapping.indexed_document is not None:
-                    other_tenant_keys.add(
-                        (mapping.indexed_document.dataset_id, mapping.indexed_document.document_id)
-                    )
-                    other_tenant_doc_ids.add(mapping.indexed_document.document_id)
-            else:
-                same_tenant_by_key.setdefault(key, []).append(mapping)
+        (
+            same_tenant_by_key,
+            other_tenant_keys,
+            other_tenant_doc_ids,
+            ambiguous_keys,
+            _,
+        ) = _index_mapping_snapshot(
+            post_all_mappings,
+            scope,
+            prior_other_tenant_keys=pre_other_tenant_keys,
+            prior_other_tenant_doc_ids=pre_other_tenant_doc_ids,
+            prior_ambiguous_keys=pre_ambiguous_keys,
+        )
 
         post_eligible_mappings: list[TrustedSourceMapping] = []
-        ambiguous_keys: set[tuple[str, str]] = set(pre_ambiguous_keys)
         for key, items in same_tenant_by_key.items():
-            if key in other_tenant_keys:
+            if key in other_tenant_keys or any(
+                wire_key in other_tenant_keys
+                for item in items
+                for wire_key in _mapping_wire_keys(item)
+            ):
+                other_tenant_keys.add(key)
                 continue
-            if len(items) > 1 or key in ambiguous_keys:
+            if (
+                len(items) > 1
+                or key in ambiguous_keys
+                or any(
+                    wire_key in ambiguous_keys
+                    for item in items
+                    for wire_key in _mapping_wire_keys(item)
+                )
+            ):
                 ambiguous_keys.add(key)
                 continue
             item = items[0]
@@ -1254,6 +1332,10 @@ class RagflowRetrievalConnector(Connector):
                 post_eligible_mappings.append(item)
 
         saw_post_bound_conflict = any(key in other_tenant_keys for key in bound_mappings)
+        saw_post_bound_ambiguity = any(
+            key in ambiguous_keys and key not in other_tenant_keys
+            for key in bound_mappings
+        )
 
         verified: list[VerifiedCitation] = []
         rejected: list[RejectedChunk] = []
@@ -1512,6 +1594,7 @@ class RagflowRetrievalConnector(Connector):
             saw_index_lag,
             saw_missing_provenance,
             saw_post_bound_conflict,
+            saw_post_bound_ambiguity,
         )
 
     def retrieve(
@@ -1549,33 +1632,34 @@ class RagflowRetrievalConnector(Connector):
         pre_now_iso = _format_timestamp(pre_now)
         pre_mappings = tuple(self._mapping_store.list_mappings(scope))
 
-        pre_other_tenant_keys: set[tuple[str, str]] = set()
-        pre_other_tenant_doc_ids: set[str] = set()
-        pre_grouped: dict[tuple[str, str], list[TrustedSourceMapping]] = {}
-        for mapping in pre_mappings:
-            if not isinstance(mapping, TrustedSourceMapping):
-                raise ValueError("mapping_store must return TrustedSourceMapping instances")
-            key = (mapping.dataset_id, mapping.document)
-            if _is_other_tenant_mapping(mapping, scope):
-                pre_other_tenant_keys.add(key)
-                pre_other_tenant_doc_ids.add(mapping.document)
-                if mapping.indexed_document is not None:
-                    pre_other_tenant_keys.add(
-                        (mapping.indexed_document.dataset_id, mapping.indexed_document.document_id)
-                    )
-                    pre_other_tenant_doc_ids.add(mapping.indexed_document.document_id)
-                continue
-            pre_grouped.setdefault(key, []).append(mapping)
+        (
+            pre_grouped,
+            pre_other_tenant_keys,
+            pre_other_tenant_doc_ids,
+            pre_ambiguous_keys,
+            saw_pre_cross_tenant_conflict,
+        ) = _index_mapping_snapshot(pre_mappings, scope)
 
         bound_mappings: dict[tuple[str, str], TrustedSourceMapping] = {}
-        pre_ambiguous_keys: set[tuple[str, str]] = set()
-        saw_pre_cross_tenant_conflict = False
         saw_pre_missing_provenance = False
         for key, items in pre_grouped.items():
-            if key in pre_other_tenant_keys:
+            if key in pre_other_tenant_keys or any(
+                wire_key in pre_other_tenant_keys
+                for item in items
+                for wire_key in _mapping_wire_keys(item)
+            ):
                 saw_pre_cross_tenant_conflict = True
+                pre_other_tenant_keys.add(key)
                 continue
-            if len(items) != 1:
+            if (
+                len(items) != 1
+                or key in pre_ambiguous_keys
+                or any(
+                    wire_key in pre_ambiguous_keys
+                    for item in items
+                    for wire_key in _mapping_wire_keys(item)
+                )
+            ):
                 pre_ambiguous_keys.add(key)
                 continue
             item = items[0]
@@ -1759,6 +1843,7 @@ class RagflowRetrievalConnector(Connector):
             saw_index_lag,
             saw_missing_provenance,
             saw_post_bound_conflict,
+            saw_post_bound_ambiguity,
         ) = self._verify_chunks(
             raw_chunks=data["chunks"],
             scope=scope,
@@ -1788,6 +1873,10 @@ class RagflowRetrievalConnector(Connector):
             reason_code = "CROSS_TENANT_KEY_CONFLICT"
             retryable = False
             isolation_breach = True
+        elif saw_post_bound_ambiguity:
+            status = "UNKNOWN"
+            reason_code = "AMBIGUOUS_MAPPING"
+            retryable = False
         elif saw_index_lag or any(m.is_index_lagging() for m in post_eligible_mappings):
             status = "UNKNOWN"
             reason_code = "INDEX_LAG"
