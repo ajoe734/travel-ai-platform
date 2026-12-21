@@ -193,3 +193,34 @@ def test_pending_turn_precedes_correction_and_owner_change(native, monkeypatch):
     assert gw.ingest(media)["status"] == "ok"
     gw.correct(*args, **correction)
     assert changes == [1]
+
+
+@pytest.mark.parametrize("decision", ["GRANTED", "DECLINED"])
+def test_recording_commit_failure_disables_retention_but_keeps_call(native, monkeypatch, decision):
+    from contextlib import contextmanager
+    from connectors.voice_gateway.types import RecordingDecision, RecordingProofKind
+
+    gw, store, route = native
+    args = route.binding.tenant_id, route.binding.provider_ref
+
+    class Voice:
+        def set_recording_status(self, conn, *, status, **kwargs):
+            self.status = status
+
+    @contextmanager
+    def control(route):
+        voice = Voice()
+        yield None, voice
+        if voice.status != "NOTICE_GIVEN":
+            raise ConnectionError("commit outcome unknown")
+
+    monkeypatch.setattr(store, "control", control, raising=False)
+    gw.notice(*args, notice_ref="travel:notice", played_ref="played")
+    with pytest.raises(ConnectionError, match="commit outcome unknown"):
+        gw.recording(*args, decision=RecordingDecision(decision), proof=RecordingProofKind.DTMF,
+                     retain_transcript=True)
+    state = gw.boundary.get_recording_state(**route.gateway())
+    assert not state.recording_active and state.manifest_ref is None
+    assert not state.transcript_retention_allowed
+    assert state.live_voice_allowed
+    assert gw.ingest(event(route, 1, "input_transcript"))["status"] == "ok"

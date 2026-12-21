@@ -196,11 +196,23 @@ class TravelGateway:
             raise ValueError("invalid recording proof")
         status = {RecordingDecision.GRANTED: "RECORDING", RecordingDecision.DECLINED: "DECLINED",
                   RecordingDecision.REVOKED: "REDACTED"}[decision]
-        with self.store.control(route) as (conn, voice):
-            voice.set_recording_status(conn, **route.local(), status=status)
-            return self.boundary.apply_recording_consent(
-                **route.gateway(), decision=decision, channel_proof=proof,
-                transcript_retention_allowed=retain_transcript)
+        applied = None
+        try:
+            with self.store.control(route) as (conn, voice):
+                voice.set_recording_status(conn, **route.local(), status=status)
+                applied = self.boundary.apply_recording_consent(
+                    **route.gateway(), decision=decision, channel_proof=proof,
+                    transcript_retention_allowed=retain_transcript)
+        except Exception:
+            # The gateway is outside the PG transaction. An uncertain commit
+            # cannot authorize capture or retention, even with live voice enabled.
+            if applied is not None and (applied.recording_active or applied.transcript_retention_allowed):
+                self.boundary.apply_recording_consent(
+                    **route.gateway(), decision=RecordingDecision.REVOKED,
+                    channel_proof=RecordingProofKind.POLICY_DISABLED,
+                    transcript_retention_allowed=False)
+            raise
+        return applied
 
     def request_transfer(self, tenant_id, provider_ref, destination):
         route, _ = self._current(tenant_id, provider_ref)
