@@ -76,6 +76,13 @@ class Order:
     # snapshot summary above: equal cost-kind names do not establish that the
     # two sources describe the same missing usage.
     independent_missing_costs: tuple[str, ...] = field(default=(), kw_only=True)
+    # `_unique_rows` records `(status, kind)` summary keys whose amount was
+    # formally explained by same-unit `cost_records` on at least one source.
+    # `_effective_order_costs` suppresses only those explained summaries (or
+    # summaries explained by `order`'s own non-superseded same-unit records)
+    # so an independent local-unit summary is never erased by foreign-unit or
+    # superseded formal events.
+    formal_explained_summaries: tuple[tuple[str, str], ...] = field(default=(), kw_only=True)
     # Internal period rows can carry a later order-scoped cost without
     # manufacturing another sale or order denominator.
     cost_only: bool = field(default=False, kw_only=True)
@@ -231,6 +238,33 @@ def _validate_cost_record(cost: CostRecord) -> None:
         _require_text(cost.supersedes_cost_id)
 
 
+def _formal_summary_explains(order: Order, status: str, name: str,
+                             amount: int | None) -> bool:
+    """Whether this order's own non-superseded same-unit events explain a summary.
+
+    A formal event from another source, or from a different currency/scale, is
+    deliberately insufficient: it may validate an equal summary, but cannot
+    turn a different or unlinked local-unit summary into a stale snapshot.
+    Corrections follow the same explicit ``supersedes_cost_id`` rule as the
+    source builder.
+    """
+    if amount is None:
+        return False
+    superseded = {
+        cost.supersedes_cost_id for cost in order.cost_records
+        if cost.cost_status == "ACTUAL" and cost.supersedes_cost_id is not None
+    }
+    matching = [
+        cost for cost in order.cost_records
+        if cost.id not in superseded
+        and cost.cost_status == status
+        and cost.cost_kind.lower() == name
+        and (cost.currency, cost.currency_scale_ref) ==
+        (order.currency, order.currency_scale_ref)
+    ]
+    return bool(matching) and sum(cost.amount_minor_units for cost in matching) == amount
+
+
 def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
                  aggregate_context_order_ids=()):
     """Deduplicate rows in a measurement interval and needed payment context.
@@ -264,37 +298,12 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
     # on source order.
     summary_declarations = defaultdict(lambda: defaultdict(list))
 
-    def formal_summary_explains(order: Order, status: str, name: str,
-                                amount: int | None) -> bool:
-        """Whether this source's own immutable events explain its summary.
-
-        A formal event from another source is deliberately insufficient: it
-        may validate an equal summary, but cannot turn a different, unlinked
-        summary into a stale snapshot.  Corrections follow the same explicit
-        ``supersedes_cost_id`` rule as the source builder.
-        """
-        if amount is None:
-            return False
-        superseded = {
-            cost.supersedes_cost_id for cost in order.cost_records
-            if cost.cost_status == "ACTUAL" and cost.supersedes_cost_id is not None
-        }
-        matching = [
-            cost for cost in order.cost_records
-            if cost.id not in superseded
-            and cost.cost_status == status
-            and cost.cost_kind.lower() == name
-            and (cost.currency, cost.currency_scale_ref) ==
-            (order.currency, order.currency_scale_ref)
-        ]
-        return bool(matching) and sum(cost.amount_minor_units for cost in matching) == amount
-
     def declare_summaries(key, order: Order) -> None:
         for status, summary in (("ACTUAL", order.costs),
                                 ("ESTIMATED", order.estimated_costs)):
             for name, amount in summary.items():
                 declarations = summary_declarations[key][(status, name)]
-                explained = formal_summary_explains(order, status, name, amount)
+                explained = _formal_summary_explains(order, status, name, amount)
                 for existing, existing_explained in declarations:
                     if (amount is not None and existing not in (None, amount)
                             and not (explained and existing_explained)):
@@ -414,6 +423,15 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
                 )
             elif parse_timestamp(previous.at) != instant or replace(previous, at=row.at) != row:
                 raise ValueError("conflicting work or case snapshot")
+    for key, row in list(unique.items()):
+        if not isinstance(row, Order):
+            continue
+        explained_keys = tuple(sorted(
+            pair for pair, declarations in summary_declarations[key].items()
+            if any(explained for _, explained in declarations)
+        ))
+        if explained_keys:
+            unique[key] = replace(row, formal_explained_summaries=explained_keys)
     return _reconcile_order_granularity(list(unique.values()))
 
 
@@ -545,13 +563,16 @@ def _effective_order_costs(order: Order, cutoff: datetime, start: datetime | Non
     formal_names_by_status = defaultdict(set)
     for cost in order.cost_records:
         formal_names_by_status[cost.cost_status].add(cost.cost_kind.lower())
+    explained_summaries = set(order.formal_explained_summaries)
     costs = {
         name: amount for name, amount in order.costs.items()
-        if name not in formal_names_by_status["ACTUAL"]
+        if ("ACTUAL", name) not in explained_summaries
+        and not _formal_summary_explains(order, "ACTUAL", name, amount)
     }
     estimates = {
         name: amount for name, amount in order.estimated_costs.items()
-        if name not in formal_names_by_status["ESTIMATED"]
+        if ("ESTIMATED", name) not in explained_summaries
+        and not _formal_summary_explains(order, "ESTIMATED", name, amount)
     }
     # An independent source can declare a gap after `_unique_rows` combines
     # its summary with billing's correction history.  Retain its provenance
@@ -580,7 +601,12 @@ def _effective_order_costs(order: Order, cutoff: datetime, start: datetime | Non
             if include_currency_mismatch and len(same_unit) != len(selected):
                 missing.append(f"{name}_currency_mismatch")
             if same_unit:
-                target[name] = sum(event.amount_minor_units for event in same_unit)
+                total = sum(event.amount_minor_units for event in same_unit)
+                if name in target and target[name] not in (None, total):
+                    error = ("conflicting order costs" if status == "ACTUAL" else
+                             "conflicting estimated order costs")
+                    raise ValueError(error)
+                target[name] = total
     for name in order.required_cost_kinds:
         if (name not in costs and name not in estimates and name not in grouped
                 and name not in missing):
@@ -633,6 +659,7 @@ def _order_cost_carriers(sources, start: datetime, end: datetime, measured_cost_
             # missing state solely from formal events active in this interval.
             allocation_id=None, required_cost_kinds=(),
             formal_summary_missing_costs=(), independent_missing_costs=(),
+            formal_explained_summaries=(),
             missing_refund_allocation=False, unreconciled_order_snapshot=False,
             cost_records=tuple(sorted(records.values(), key=lambda cost: (parse_timestamp(cost.at), cost.id))),
             cost_only=True,
