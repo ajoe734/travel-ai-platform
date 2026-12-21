@@ -7,11 +7,16 @@ from connectors.messaging import EnvelopeValidationError
 from services.conversations.handoff import AiOutput, HandoffState
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject, VerifiedLink
 from services.conversations.outbound import ReplyAccess
-from services.conversations.text import ReplyAuthorizationError, prepare_text_ai_reply_event, ingest_text_inbound
+from services.conversations.text import (
+    ReplyAuthorizationError,
+    TextSessionRecipientDirectory,
+    ingest_text_inbound,
+    prepare_text_ai_reply_event,
+)
 from tests.full_v1.contracts.test_thread_scope import BASE, BINDING, LEASE, LINK, PROPOSAL, ref
 from tests.full_v1.conversations.test_text_mapping import (
     ACTOR_AI, CASE_ID, CORRELATION_ID, EXPIRES, LATER, NOW, TENANT, THREAD_ID,
-    _adapter, _binding, _envelope, _lease, _terms, uid,
+    _adapter, _binding, _envelope, _granted_opt_in, _lease, _terms, uid,
 )
 
 
@@ -25,8 +30,14 @@ def _reply_and_scope():
         lambda value: link if value == subject else None,
         lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
     )
+    recipients = TextSessionRecipientDirectory()
     inbound = ingest_text_inbound(
-        adapter=adapter, envelope=_envelope(adapter), binding=binding, event_id=uid(701), resolver=resolver
+        adapter=adapter,
+        envelope=_envelope(adapter, external_actor_ref=uid(700)),
+        binding=binding,
+        event_id=uid(701),
+        resolver=resolver,
+        recipient_directory=recipients,
     )
     output = AiOutput(TENANT, CASE_ID, "REPLY", "proposal-turn", 0)
     reply = dict(
@@ -50,6 +61,8 @@ def _reply_and_scope():
         received_at=LATER,
         order_id="order-1",
         content_ref_id=uid(703),
+        recipient_resolver=recipients,
+        channel_opt_in=_granted_opt_in(adapter, external_actor_ref=uid(700), purpose="ORDER_TERMS"),
         now=LATER,
     )
     proposal_binding = dict(

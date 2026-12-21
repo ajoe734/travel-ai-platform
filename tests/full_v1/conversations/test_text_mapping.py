@@ -12,6 +12,7 @@ from connectors.messaging import (
     CAPABILITY_INBOUND,
     CAPABILITY_OUTBOUND,
     OTA_MISSING_CAPABILITIES,
+    ChannelOptIn,
     EnvelopeValidationError,
     ReplayConflictError,
     ScopeMismatchError,
@@ -39,6 +40,7 @@ from services.conversations.inbound import receive_inbound_message
 from services.conversations.outbound import OrderTerms, ReplyAccess
 from services.conversations.text import (
     ReplyAuthorizationError,
+    TextSessionRecipientDirectory,
     TextThreadBinding,
     ingest_text_inbound,
     prepare_text_ai_reply_event,
@@ -117,6 +119,30 @@ def _envelope(
     }
     data.update(overrides)
     return VerifiedInboundTextEnvelope(**data)
+
+
+def _granted_opt_in(
+    adapter: TextChannelAdapter,
+    *,
+    external_actor_ref: str = "user-1",
+    purpose: str = "ORDER_TERMS",
+    granted_at: str = NOW,
+    expires_at: str = "2026-12-21T23:59:59Z",
+    evidence_ref_id: str | None = None,
+) -> ChannelOptIn:
+    return ChannelOptIn(
+        tenant_id=adapter.tenant_id,
+        account_id=adapter.account_id,
+        environment=adapter.environment,
+        channel_type=adapter.channel_type,
+        external_actor_ref=external_actor_ref,
+        status="GRANTED",
+        purpose=purpose,
+        evidence_ref_id=evidence_ref_id or uid(950),
+        granted_at=granted_at,
+        expires_at=expires_at,
+        external_inbox_ref=adapter.external_inbox_ref,
+    )
 
 
 def _binding(
@@ -560,8 +586,14 @@ def test_provisional_verified_revocation_human_takeover_and_outbound_capability(
         lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
     )
 
+    recipients = TextSessionRecipientDirectory()
     inbound = ingest_text_inbound(
-        adapter=web, envelope=env, binding=binding, event_id=uid(401), resolver=resolver
+        adapter=web,
+        envelope=env,
+        binding=binding,
+        event_id=uid(401),
+        resolver=resolver,
+        recipient_directory=recipients,
     )
     assert inbound.continuation == view
 
@@ -588,6 +620,8 @@ def test_provisional_verified_revocation_human_takeover_and_outbound_capability(
         order_id="order-1",
         content_ref_id=uid(502),
         owner_lease=_lease("AI_ACTIVE", epoch=1),
+        recipient_resolver=recipients,
+        channel_opt_in=_granted_opt_in(web, external_actor_ref="user-1", purpose="ORDER_TERMS"),
         now=LATER,
     )
     ok = prepare_text_ai_reply_event(**reply_kwargs)
@@ -638,6 +672,7 @@ def test_provisional_verified_revocation_human_takeover_and_outbound_capability(
                 event_id=uid(406),
                 purpose="COMPLAINT",
                 order_id=None,
+                channel_opt_in=_granted_opt_in(web, external_actor_ref="user-1", purpose="COMPLAINT"),
                 access=ReplyAccess(resolver, lambda *_: takeover.state),
             )
         )
@@ -657,6 +692,8 @@ def test_provisional_verified_revocation_human_takeover_and_outbound_capability(
         case_id=CASE_ID,
         content_ref_id=uid(507),
         owner_lease=_lease("HUMAN_ACTIVE", epoch=2, owner_id=ACTOR_HUMAN),
+        recipient_resolver=recipients,
+        channel_opt_in=_granted_opt_in(web, external_actor_ref="user-1", purpose="CUSTOMER_REPLY"),
         now=LATER,
     )
     assert human_res.event["event_type"] == "HUMAN_RESPONSE"
@@ -687,8 +724,14 @@ def test_reply_events_require_valid_owner_lease_for_ai_and_human():
         lambda s: link if s == subject else None,
         lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
     )
+    recipients = TextSessionRecipientDirectory()
     inbound = ingest_text_inbound(
-        adapter=web, envelope=env, binding=binding, event_id=uid(401), resolver=resolver
+        adapter=web,
+        envelope=env,
+        binding=binding,
+        event_id=uid(401),
+        resolver=resolver,
+        recipient_directory=recipients,
     )
 
     state = HandoffState(TENANT, CASE_ID, "AI", 0)
@@ -713,6 +756,8 @@ def test_reply_events_require_valid_owner_lease_for_ai_and_human():
         received_at=LATER,
         order_id="order-1",
         content_ref_id=uid(502),
+        recipient_resolver=recipients,
+        channel_opt_in=_granted_opt_in(web, external_actor_ref="user-1", purpose="ORDER_TERMS"),
         now=LATER,
     )
     human_base = dict(
@@ -730,6 +775,8 @@ def test_reply_events_require_valid_owner_lease_for_ai_and_human():
         received_at=LATER,
         case_id=CASE_ID,
         content_ref_id=uid(503),
+        recipient_resolver=recipients,
+        channel_opt_in=_granted_opt_in(web, external_actor_ref="user-1", purpose="CUSTOMER_REPLY"),
         now=LATER,
     )
 
@@ -837,6 +884,8 @@ def test_reply_events_require_valid_owner_lease_for_ai_and_human():
             visibility="internal",
             text="內部交接紀錄。",
             owner_lease=valid_human_lease,
+            recipient_resolver=None,
+            channel_opt_in=None,
         )
     )
     assert human_internal.event["event_type"] == "HUMAN_RESPONSE"
