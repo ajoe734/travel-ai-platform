@@ -1,0 +1,76 @@
+{
+  "schema_version": "1.0",
+  "engine_release": "v1.1.0",
+  "engine_image_digest": "sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc",
+  "measurement_status": "PLANNING_ASSUMPTION_NOT_LIVE_MEASURED",
+  "verified_environment": "NONE (deferred to VOICE-E2E-TRAVEL-01)",
+  "region_assumption": "asia-east1 (Taiwan)",
+  "network_topology": {
+    "ingress": "Internal Application Load Balancer only; zero public IP on RAGFlow API/UI",
+    "subnet": "Private VPC subnet with Cloud NAT restricted to approved embedding/rerank provider egress",
+    "travel_api_link": "Private Service Connect / internal VPC firewall allowing TCP 9380 from Travel API service account only",
+    "high_sensitivity_tenants": "Dedicated VPC subnet or isolated GKE namespace + dedicated RAGFlow instance + separate Cloud SQL DB, GCS bucket, and Secret Manager key"
+  },
+  "compute_baseline": {
+    "runtime": "GKE Autopilot or Compute Engine (n2-standard-4 / c3-standard-4)",
+    "minimum_per_instance": {
+      "vcpu": 4,
+      "ram_gib": 16,
+      "disk_gib": 50,
+      "note": "Matches upstream v1.1.0 quickstart minimum (DeepDoc ONNX Runtime CPU inference); doc engine sized separately."
+    },
+    "recommended_production_ha": {
+      "ragflow_replicas": 2,
+      "ragflow_per_replica": {"vcpu": 4, "ram_gib": 8, "disk_gib": 20},
+      "doc_engine": "OpenSearch 3.9.0 cluster (3 nodes x 4 vCPU / 16 GiB RAM / 200 GiB SSD) or Cloud SQL/managed equivalent",
+      "metadata_db": "Cloud SQL MySQL 8.0 HA (2 vCPU / 8 GiB RAM / 100 GiB SSD, automated backups + PITR)",
+      "object_storage": "Cloud Storage (GCS) regional bucket with uniform bucket-level access, versioning, CMEK optional per tenant",
+      "cache_queue": "Kvrocks 2.16.0 StatefulSet (1 vCPU / 2 GiB RAM / 20 GiB SSD)",
+      "message_broker": "NATS 2.14.2 StatefulSet (1 vCPU / 1 GiB RAM / 10 GiB SSD)"
+    }
+  },
+  "backup_and_restore": {
+    "authority_source_of_truth": "Travel PostgreSQL source_version + source_consent + ragflow_document_sync + original approved files in GCS",
+    "metadata_db_rpo_minutes": 5,
+    "metadata_db_rto_minutes": 30,
+    "doc_engine_snapshot_schedule": "Daily incremental snapshot to GCS; full rebuild supported from Travel authority store",
+    "object_store_versioning": true,
+    "drill_status": "DESIGNED_NOT_EXECUTED"
+  },
+  "credential_rotation": {
+    "secret_store": "GCP Secret Manager",
+    "ragflow_api_key_cadence_days": 90,
+    "encryption_keys": ["RAGFLOW_CRYPTO_KEY", "RAGFLOW_CONNECTOR_KEY"],
+    "strategy": "Dual-key overlap or staged rollout; Travel live booking/payment/refund APIs remain isolated and unaffected during rotation"
+  },
+  "tco_assumptions_monthly_usd": {
+    "disclaimer": "Planning assumptions only — NOT GCP quotes, billing records, or measured workload cost.",
+    "single_isolated_vm_baseline": {
+      "compute_4vcpu_16gib_usd": 140,
+      "disk_100gib_pd_ssd_usd": 17,
+      "gcs_50gib_usd": 2,
+      "embedding_and_rerank_api_variable": "Depends on corpus size, re-index frequency, and QPS (not measured)"
+    },
+    "ha_production_cluster_estimate": {
+      "ragflow_compute_usd": 280,
+      "opensearch_3node_usd": 650,
+      "cloud_sql_mysql_ha_usd": 220,
+      "kvrocks_nats_compute_usd": 70,
+      "gcs_and_snapshots_usd": 25,
+      "internal_lb_logging_nat_usd": 65,
+      "estimated_infra_subtotal_excluding_models_usd": 1310
+    },
+    "cost_per_1k_queries_usd": null,
+    "cost_per_1k_queries_reason": "Requires live embedding/rerank model pricing and measured QPS via scripts/ragflow_holdout.py in VOICE-E2E-TRAVEL-01"
+  },
+  "exit_and_rebuild": {
+    "vendor_lock_in_mitigation": "Travel keeps canonical source_id, revision, source_hash, source_uri, approvals, and withdrawal records in PostgreSQL; RAGFlow IDs are replaceable index mappings only.",
+    "rebuild_steps": [
+      "Provision new pinned engine instance or alternative retrieval engine.",
+      "Enumerate active, confirmed, consented source_version rows from Travel PostgreSQL.",
+      "Re-upload original objects from GCS with server-verified metadata and rebuild index.",
+      "Run scripts/ragflow_holdout.py against human-labeled holdout set before switching traffic.",
+      "Verify cross-tenant leakage == 0 and delete old index volumes after rollback window."
+    ]
+  }
+}

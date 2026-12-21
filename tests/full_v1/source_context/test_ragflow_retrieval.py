@@ -21,6 +21,9 @@ from connectors.ragflow import (
     CAPABILITY_KNOWLEDGE_SEARCH,
     ENGINE_PIN_STATUS,
     RAGFLOW_API_CONTRACT_VERSION,
+    RAGFLOW_ENGINE_RELEASE,
+    RAGFLOW_IMAGE_DIGEST,
+    RAGFLOW_V1_1_0_PIN,
     DatasetOverrideError,
     IndexedDocumentVersion,
     LiveSourceBoundaryError,
@@ -738,7 +741,10 @@ class TestRagflowRetrievalConnector(unittest.TestCase):
         self.assertEqual(req.body["page_size"], 15)
         self.assertEqual(req.body["similarity_threshold"], 0.35)
         self.assertEqual(req.body["vector_similarity_weight"], 0.45)
+        self.assertEqual(req.body["keywords_similarity_weight"], 0.55)
         self.assertEqual(req.body["top_k"], 128)
+        self.assertEqual(req.body["knn_top_k"], 128)
+        self.assertIs(req.body["include_knowledge_compilation"], False)
         self.assertTrue(req.body["keyword"])
         self.assertTrue(req.body["highlight"])
         self.assertEqual(req.body["rerank_id"], "rerank-model-v1")
@@ -2825,6 +2831,38 @@ class TestRagflowRetrievalConnector(unittest.TestCase):
         self.assertEqual(report["retrieval_metrics"]["recall_at_k"]["1"]["value"], 1.0)
         self.assertTrue(report["gate"]["synthetic_only"])
         self.assertFalse(report["gate"]["live_acceptance_eligible"])
+
+    def test_v1_1_0_pin_constants_withdraw_states_and_override_guards(self) -> None:
+        self.assertEqual(ENGINE_PIN_STATUS, "PINNED_V1_1_0")
+        self.assertEqual(RAGFLOW_ENGINE_RELEASE, "v1.1.0")
+        self.assertEqual(RAGFLOW_IMAGE_DIGEST, RAGFLOW_V1_1_0_PIN.image_digest)
+
+        for state in ("WITHDRAW_PENDING", "DELETED"):
+            mapping = _make_mapping(index_state=state)
+            self.assertFalse(mapping.is_index_lagging())
+            store = FakeMappingStore([[mapping]])
+            transport = FakeTransport([_ok_response([_make_chunk(mapping)])])
+            connector = _build_connector(store, transport)
+            outcome = connector.retrieve(_make_scope(), "入住政策")
+            self.assertEqual(outcome.status, "NO_ANSWER")
+            self.assertEqual(outcome.reason_code, "NO_ELIGIBLE_DATASETS")
+            self.assertEqual(transport.call_count, 0)
+            self.assertFalse(outcome.fallback_used)
+
+        for field, value in (
+            ("keywords_similarity_weight", 0.9),
+            ("knn_top_k", 1),
+            ("include_knowledge_compilation", True),
+            ("instance_id", "other-instance"),
+            ("credential_ref", "other-secret"),
+        ):
+            mapping = _make_mapping()
+            store = FakeMappingStore([[mapping]])
+            transport = FakeTransport([_ok_response([_make_chunk(mapping)])])
+            connector = _build_connector(store, transport)
+            with self.assertRaises(DatasetOverrideError):
+                connector.retrieve(_make_scope(), "入住政策", request_overrides={field: value})
+            self.assertEqual(transport.call_count, 0)
 
 
 if __name__ == "__main__":
