@@ -55,3 +55,34 @@ def test_thread_cancel_rolls_back_lost_channel_and_replays_once(conn, stores):
     assert first["state"] == "UNKNOWN"
     assert submit(True)["id"] == first["id"]
     assert [method for method, _ in source.calls] == ["submit"]
+
+    # 同一旅客在語音重新試算，不能把新 preview 當成另一筆取消，也不能沿用 LINE grant。
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        voice, _, room_id = room(conn, x, "VOICE", thread, [x["case"]])
+        voice_link = grant(conn, x, voice, room_id, source.subject["actor_id"])
+        voice_link.update(purpose="CANCEL", identity_grant=ref(x, uid()),
+                          challenge=dict(voice_link["challenge"], challenge=ref(x, uid())))
+        issue_grant(conn, voice_link, session_id=voice)
+        voice_binding = dict(b, session=ref(x, voice), conversation=ref(x, room_id),
+                             channel_identity=voice_link["identity"]["channel_identity"],
+                             identity_grant=voice_link["identity_grant"])
+        request = dict(actor=owner, order_id=x["order"], work_id=x["work"],
+                       operation="CANCEL", option="standard")
+        renewed = Aftercare(source, source).preview(conn, **request)
+        assert renewed["id"] != selected.preview and renewed["hash"] == selected.digest
+    selected = RemedySelection(voice_binding, renewed["id"], renewed["hash"], "v1")
+    with pytest.raises(PermissionError, match="selection"):
+        submit(False)
+    assert submit(True) == dict(id=first["id"], state="UNKNOWN")
+
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        source.changes.update(fee=1)
+        changed = Aftercare(source, source).preview(conn, **request)
+    selected = RemedySelection(voice_binding, changed["id"], changed["hash"], "v1")
+    with pytest.raises(ValueError, match="相同操作內容不同"):
+        submit(True)
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        assert conn.execute("""SELECT id::text,business_key,state FROM remedy_action
+                               WHERE tenant_id=%s AND work_id=%s""", (tenant, x["work"])).fetchall() == [
+            (first["id"], source.calls[0][1], "UNKNOWN")]
+    assert [method for method, _ in source.calls] == ["submit"]
