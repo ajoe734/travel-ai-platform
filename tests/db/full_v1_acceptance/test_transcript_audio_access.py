@@ -61,44 +61,64 @@ def _voice_room(conn, x, thread):
     return sid, account, conversation
 
 
-def _persist_transcript(conn, x, thread):
-    """正式寫入 VOICE session、voice_turn 與單一 TRANSCRIPT 事件，回傳可重讀鍵值。"""
+def _persist_transcripts(conn, x, thread, *, count=1):
+    """正式寫入 VOICE session 及 count 筆 voice_turn／TRANSCRIPT 事件；同一會話多筆事件各自
+    對應不同 turn、event_id 與 content_ref（inbound() 每次呼叫都重新產生）。回傳依寫入順序
+    排列的可重讀鍵值列表。
+    """
     sid, account, conversation = _voice_room(conn, x, thread)
-    turn_id = uid()
-    voice_repository.append_turn(
-        conn, tenant_id=x["store"], turn_id=turn_id, session_id=sid, demand_revision=1,
-        status="FINAL", transcript_ref="offline-asr-fixture",
-    )
-    event = dict(
-        inbound(x, sid, 1), event_type="TRANSCRIPT", visibility="restricted",
-        segment=dict(
-            schema_version="1.0", tenant_id=x["store"], turn=ref(x, turn_id), sequence=1,
-            start_ms=0, end_ms=1200, confidence=0.91, language="zh-TW",
-        ),
-    )
-    args = dict(thread_id=thread, account_id=account, expected_revision=0, event=event)
-    assert repo.append_event(conn, **args) == "CREATED"
-    assert repo.append_event(conn, **args) == "DUPLICATE"
+    persisted = []
+    for n in range(1, count + 1):
+        turn_id = uid()
+        voice_repository.append_turn(
+            conn, tenant_id=x["store"], turn_id=turn_id, session_id=sid, demand_revision=n,
+            status="FINAL", transcript_ref=f"offline-asr-fixture-{n}",
+        )
+        event = dict(
+            inbound(x, sid, n), event_type="TRANSCRIPT", visibility="restricted",
+            segment=dict(
+                schema_version="1.0", tenant_id=x["store"], turn=ref(x, turn_id), sequence=n,
+                start_ms=(n - 1) * 1200, end_ms=n * 1200, confidence=0.91, language="zh-TW",
+            ),
+        )
+        args = dict(thread_id=thread, account_id=account, expected_revision=n - 1, event=event)
+        assert repo.append_event(conn, **args) == "CREATED"
+        assert repo.append_event(conn, **args) == "DUPLICATE"
+        persisted.append(dict(sid=sid, account=account, conversation=conversation, turn_id=turn_id, event=event))
     assert conn.execute(
         "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
         (x["store"], thread),
-    ).fetchone() == (1,)
-    return dict(sid=sid, account=account, conversation=conversation, turn_id=turn_id, event=event)
+    ).fetchone() == (count,)
+    return persisted
 
 
-def _reread(app_database_url, x, thread, actor):
-    """經新連線重讀逐字稿事件與語音回合，核對租戶身分，不信任同一連線的寫入快取。"""
+def _persist_transcript(conn, x, thread):
+    """單筆逐字稿事件的既有入口，沿用 _persist_transcripts(count=1) 保留原呼叫端的回傳形狀。"""
+    return _persist_transcripts(conn, x, thread, count=1)[0]
+
+
+def _reread_many(app_database_url, x, thread, actor, *, expected_count):
+    """經新連線依 sequence 重讀多筆逐字稿事件與語音回合，核對租戶身分，不信任同一連線的
+    寫入快取；回傳依寫入順序排列的事件列表與共用的 voice_session 列。
+    """
     with db.connect(app_database_url) as fresh:
         with full_v1.store_transaction(fresh, tenant_id=x["store"], actor_id=actor):
             rows = fresh.execute(
                 "SELECT envelope FROM conversation_event WHERE tenant_id=%s AND thread_id=%s ORDER BY sequence",
                 (x["store"], thread),
             ).fetchall()
-            assert len(rows) == 1
+            assert len(rows) == expected_count
+            events = [row[0] for row in rows]
             session = voice_repository.get_session(
-                fresh, tenant_id=x["store"], session_id=rows[0][0]["session"]["id"],
+                fresh, tenant_id=x["store"], session_id=events[0]["session"]["id"],
             )
-    return rows[0][0], session
+    return events, session
+
+
+def _reread(app_database_url, x, thread, actor):
+    """單筆逐字稿事件的既有入口，沿用 _reread_many(expected_count=1) 保留原呼叫端的回傳形狀。"""
+    events, session = _reread_many(app_database_url, x, thread, actor, expected_count=1)
+    return events[0], session
 
 
 def _time_anchors(conn, tenant_id):
@@ -112,16 +132,18 @@ def _time_anchors(conn, tenant_id):
     return now.isoformat(), future.isoformat(), past.isoformat()
 
 
-def _project_thread(tenant_id, case_id, sid, provider_ref, status, event):
+def _project_thread(tenant_id, case_id, sid, provider_ref, status, events):
     """ConversationThread 外殼：session／conversation 的 id 為投影 schema 要求的結構填充，
     與本卡驗證的逐字稿、音檔分權事實（tenant、session、event、recording）無關，不冒充額外證據；
-    session 的 provider_ref／status 與 events 皆取自重讀的正式 PG 資料。
+    session 的 provider_ref／status 與 events 皆取自重讀的正式 PG 資料。events 接受一筆或多筆
+    （同一會話的多筆逐字稿），依傳入順序放入投影輸入。
     """
     conversation_id, account_id = uid(), uid()
+    events = list(events)
     return dict(
         schema_version="1.1", tenant_id=tenant_id,
         thread=dict(tenant_id=tenant_id, id=uid()),
-        revision=1, environment="MOCK",
+        revision=len(events), environment="MOCK",
         cases=[dict(tenant_id=tenant_id, id=case_id)],
         conversations=[dict(
             schema_version="1.0", tenant_id=tenant_id,
@@ -136,7 +158,7 @@ def _project_thread(tenant_id, case_id, sid, provider_ref, status, event):
             provider_session_ref=provider_ref, status=status,
             case=dict(tenant_id=tenant_id, id=case_id),
         )],
-        events=[event],
+        events=list(events),
     )
 
 
@@ -225,7 +247,7 @@ def test_workbench_audio_access_matrix(conn, stores, app_database_url):
     now, future, past = _time_anchors(conn, tenant_id)
     thread_in = _project_thread(
         tenant_id, x["case"], sid, session_reread["provider_session_ref"], session_reread["status"],
-        reread_event,
+        [reread_event],
     )
 
     cases = [
@@ -294,7 +316,7 @@ def test_workbench_audio_access_cross_tenant_and_denied_permission_leak_nothing(
     now, future, _past = _time_anchors(conn, tenant_id)
     thread_in = _project_thread(
         tenant_id, x["case"], sid, session_reread["provider_session_ref"], session_reread["status"],
-        reread_event,
+        [reread_event],
     )
     valid_recording = _recording(tenant_id, session_reread, sid, event_id, expires_at=future)
 
@@ -369,3 +391,100 @@ def test_workbench_audio_access_cross_tenant_and_denied_permission_leak_nothing(
             "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
             (tenant_id, thread),
         ).fetchone() == (1,)
+
+
+def test_shared_audio_revocation_blocks_both_transcripts_and_distinct_audio_remains_independent(
+    conn, stores, app_database_url,
+):
+    """驗收④：同一會話正式寫入兩筆不同 turn、事件與內容引用的逐字稿，經新連線重讀後核對
+    持久化識別及寫入順序。其中一筆同意已撤回且兩筆共用同一音檔時，交換 RecordingAccess
+    輸入順序，兩筆逐字稿的音檔皆須判為不可播放且不得洩漏 audio_ref；逐字稿文字本身仍依
+    各自可見性規則正常呈現，不因音檔授權被拒而跟著省略。另以兩個各自獨立音檔及有效同意
+    的對照組核對正例仍可播放且互不洩漏彼此的 audio_ref，並與未授權檢視者（同一組錄音）
+    的全面拒絕結果對照。
+    """
+    actor, x, _ = stores
+    thread = uid()
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        persisted = _persist_transcripts(conn, x, thread, count=2)
+    events, session_reread = _reread_many(app_database_url, x, thread, actor, expected_count=2)
+
+    assert events[0] == persisted[0]["event"]
+    assert events[1] == persisted[1]["event"]
+    event_ids = [e["event_id"] for e in events]
+    assert len(set(event_ids)) == 2
+    assert events[0]["content_ref"] != events[1]["content_ref"]
+    assert events[0]["segment"]["turn"] != events[1]["segment"]["turn"]
+    assert events[0]["segment"]["sequence"] == 1
+    assert events[1]["segment"]["sequence"] == 2
+
+    tenant_id = x["store"]
+    sid = persisted[0]["sid"]
+    now, future, _past = _time_anchors(conn, tenant_id)
+    thread_in = _project_thread(
+        tenant_id, x["case"], sid, session_reread["provider_session_ref"], session_reread["status"],
+        events,
+    )
+    authorized_viewer = _viewer(tenant_id, can_play_audio=True, audio_access_purpose="QUALITY_AUDIT")
+
+    def _transcript_for(proj, event_id):
+        return next(e for e in proj["events"] if e["event_id"] == event_id)
+
+    # ① 共用音檔：其中一筆的同意撤回，交換輸入順序後兩筆逐字稿的音檔皆須判為
+    # CONSENT_REQUIRED，且文字仍完整可見（content_available／content_ref 不受音檔授權影響）。
+    shared_audio_ref = dict(tenant_id=tenant_id, id=uid())
+    rec_valid = _recording(
+        tenant_id, session_reread, sid, event_ids[0], expires_at=future, audio_ref=shared_audio_ref,
+    )
+    rec_revoked = _recording(
+        tenant_id, session_reread, sid, event_ids[1], expires_at=future, audio_ref=shared_audio_ref,
+        consent_revoked=True,
+    )
+    for order_label, ordered in (("fwd", [rec_valid, rec_revoked]), ("rev", [rec_revoked, rec_valid])):
+        proj = project_workbench_timeline(
+            thread_in, viewer=authorized_viewer, environment="MOCK", now=now, recording_access=ordered,
+        )
+        for idx, event_id in enumerate(event_ids):
+            tr = _transcript_for(proj, event_id)
+            assert tr["content_available"] is True, (order_label, idx)
+            assert tr["content_ref"] == events[idx]["content_ref"], (order_label, idx)
+            audio = tr["audio"]
+            assert audio["access_status"] == "CONSENT_REQUIRED", (order_label, idx)
+            assert audio["playable"] is False, (order_label, idx)
+            assert audio["audio_ref"] is None, (order_label, idx)
+
+    # ② 對照組：兩筆各自獨立音檔與有效同意，皆可播放且互不洩漏彼此的 audio_ref。
+    audio_ref_a, audio_ref_b = dict(tenant_id=tenant_id, id=uid()), dict(tenant_id=tenant_id, id=uid())
+    rec_a = _recording(tenant_id, session_reread, sid, event_ids[0], expires_at=future, audio_ref=audio_ref_a)
+    rec_b = _recording(tenant_id, session_reread, sid, event_ids[1], expires_at=future, audio_ref=audio_ref_b)
+    proj_independent = project_workbench_timeline(
+        thread_in, viewer=authorized_viewer, environment="MOCK", now=now, recording_access=[rec_a, rec_b],
+    )
+    audio_0 = _transcript_for(proj_independent, event_ids[0])["audio"]
+    audio_1 = _transcript_for(proj_independent, event_ids[1])["audio"]
+    assert audio_0["access_status"] == "PLAYABLE"
+    assert audio_0["audio_ref"] == audio_ref_a
+    assert audio_1["access_status"] == "PLAYABLE"
+    assert audio_1["audio_ref"] == audio_ref_b
+    assert audio_0["audio_ref"] != audio_1["audio_ref"]
+
+    # ③ 未授權檢視者：即使錄音本身有效（沿用②的獨立音檔），仍不得取得任一筆的 audio_ref；
+    # 逐字稿文字本身不因音檔授權被拒而跟著省略（文字與音檔播放權是獨立軸線）。
+    unauthorized_viewer = _viewer(tenant_id, can_play_audio=False, audio_access_purpose="QUALITY_AUDIT")
+    proj_denied = project_workbench_timeline(
+        thread_in, viewer=unauthorized_viewer, environment="MOCK", now=now, recording_access=[rec_a, rec_b],
+    )
+    for event_id in event_ids:
+        tr = _transcript_for(proj_denied, event_id)
+        assert tr["content_available"] is True
+        audio = tr["audio"]
+        assert audio["access_status"] == "DENIED"
+        assert audio["playable"] is False
+        assert audio["audio_ref"] is None
+
+    # 多次投影重播（純函式）與跨組合不改變正式 PG 事件筆數，維持本測試寫入的 2 筆。
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        assert conn.execute(
+            "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+            (tenant_id, thread),
+        ).fetchone() == (2,)
