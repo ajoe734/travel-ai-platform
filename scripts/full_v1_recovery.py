@@ -1208,6 +1208,86 @@ def _seed_conversation_inbound(conn: Any, *, tenant_id: str, label: str, now: st
     }
 
 
+def _fetch_conversation_restore_facts(conn: Any, *, tenant_id: str, seeded: dict[str, Any]) -> dict[str, Any]:
+    """還原後單一租戶對話收件投影的唯讀查核事實，供 `_verify_conversation_restore_identity` 核對。"""
+    event_row = conn.execute(
+        """SELECT id::text, thread_id::text, session_id::text, inbox_id::text, sequence
+           FROM conversation_event WHERE tenant_id = %s AND id = %s""",
+        (tenant_id, seeded["event_id"]),
+    ).fetchone()
+    thread_event_count = conn.execute(
+        "SELECT count(*) FROM conversation_event WHERE tenant_id = %s AND thread_id = %s",
+        (tenant_id, seeded["thread_id"]),
+    ).fetchone()[0]
+    inbox_row = conn.execute(
+        """SELECT id::text, connector_account_id::text, processing_status
+           FROM inbox_event WHERE tenant_id = %s AND id = %s""",
+        (tenant_id, seeded["inbox_event_id"]),
+    ).fetchone()
+    # 互不可見：帳號與來源識別碼並非全域唯一，僅租戶 RLS 隔離；不在 WHERE 子句加 tenant_id，
+    # 核對本租戶（經 RLS 範圍限制）僅見自己的一筆，缺列或錯接帳號都會使此筆數偏離 1。
+    shared_identity_count = conn.execute(
+        "SELECT count(*) FROM inbox_event WHERE connector_account_id = %s AND source_event_id = %s",
+        (seeded["account_id"], seeded["source_event_id"]),
+    ).fetchone()[0]
+    return {
+        "event_row": event_row, "thread_event_count": thread_event_count,
+        "inbox_row": inbox_row, "shared_identity_count": shared_identity_count,
+    }
+
+
+def _verify_conversation_restore_identity(
+    conn: Any, *, tenant_id: str, seeded: dict[str, Any], label: str,
+) -> dict[str, Any]:
+    """核對單一租戶還原後對話收件事件識別、主線筆數與帳號關聯；缺列、重複或錯誤關聯觸發 StartupError。
+
+    正式演練（`run_rehearsal` 的 `step_verify_conversation`）與反例測試共用同一入口；
+    反例測試以替身查核輸入置換 `_fetch_conversation_restore_facts`，證明每個缺陷維度都會被此函式攔下。
+    """
+    facts = _fetch_conversation_restore_facts(conn, tenant_id=tenant_id, seeded=seeded)
+    require(
+        facts["event_row"] == (seeded["event_id"], seeded["thread_id"], seeded["session_id"],
+                                seeded["inbox_event_id"], 1),
+        f"{label} 還原後對話收件事件識別或序號不符",
+    )
+    require(facts["thread_event_count"] == 1, f"{label} 還原後對話主線事件筆數不為 1")
+    require(
+        facts["inbox_row"] == (seeded["inbox_event_id"], seeded["account_id"], "PROCESSED"),
+        f"{label} 還原後收件帳號關聯或狀態不符",
+    )
+    require(
+        facts["shared_identity_count"] == 1,
+        f"{label} 不得查見其他租戶共用帳號與來源識別碼下的對話收件",
+    )
+    return facts
+
+
+def _fetch_conversation_replay_facts(conn: Any, *, tenant_id: str, thread_id: str) -> dict[str, Any]:
+    """重播後單一租戶對話主線與派送筆數的唯讀查核事實，供 `_verify_conversation_replay_integrity` 核對。"""
+    thread_event_count = conn.execute(
+        "SELECT count(*) FROM conversation_event WHERE tenant_id = %s AND thread_id = %s",
+        (tenant_id, thread_id),
+    ).fetchone()[0]
+    outbox_count = conn.execute(
+        "SELECT count(*) FROM outbox_event WHERE tenant_id = %s AND aggregate_id = %s",
+        (tenant_id, thread_id),
+    ).fetchone()[0]
+    return {"thread_event_count": thread_event_count, "outbox_count": outbox_count}
+
+
+def _verify_conversation_replay_integrity(
+    conn: Any, *, tenant_id: str, thread_id: str, label: str,
+) -> dict[str, Any]:
+    """核對兩次重播後未新增 canonical event 或重複派送；任一筆數偏離 1 即觸發 StartupError。
+
+    正式演練與反例測試共用同一入口；反例測試以替身查核輸入置換 `_fetch_conversation_replay_facts`。
+    """
+    facts = _fetch_conversation_replay_facts(conn, tenant_id=tenant_id, thread_id=thread_id)
+    require(facts["thread_event_count"] == 1, f"{label} 兩次重播後新增了 canonical event")
+    require(facts["outbox_count"] == 1, f"{label} 兩次重播後新增了對話回覆派送事件")
+    return facts
+
+
 def _prepare_source(config: dict[str, dict[str, str]]):
     sys.addaudithook(offline)
     import psycopg
@@ -1950,44 +2030,13 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
         conversation_state = state["conversation"]
         tenant_a, tenant_b = state["tenants"]["tenant_a"], state["tenants"]["tenant_b"]
         source_event_id = CONVERSATION_SOURCE_EVENT_ID
-        account_id = CONVERSATION_ACCOUNT_ID
         replay_outcomes: dict[str, list[str]] = {"tenant_a": [], "tenant_b": []}
 
         with db.connect(target_app_dsn) as conn:
             for label, tenant_id in (("tenant_a", tenant_a), ("tenant_b", tenant_b)):
                 seeded = conversation_state[label]
                 with db.tenant_transaction(conn, tenant_id):
-                    row = conn.execute(
-                        """SELECT id::text, thread_id::text, session_id::text, inbox_id::text, sequence
-                           FROM conversation_event WHERE tenant_id = %s AND id = %s""",
-                        (tenant_id, seeded["event_id"]),
-                    ).fetchone()
-                    require(
-                        row == (seeded["event_id"], seeded["thread_id"], seeded["session_id"],
-                                 seeded["inbox_event_id"], 1),
-                        f"{label} 還原後對話收件事件識別或序號不符",
-                    )
-                    require(
-                        conn.execute(
-                            "SELECT count(*) FROM conversation_event WHERE tenant_id = %s AND thread_id = %s",
-                            (tenant_id, seeded["thread_id"]),
-                        ).fetchone()[0] == 1,
-                        f"{label} 還原後對話主線事件筆數不為 1",
-                    )
-                    inbox_row = conn.execute(
-                        "SELECT id::text, processing_status FROM inbox_event WHERE tenant_id = %s AND id = %s",
-                        (tenant_id, seeded["inbox_event_id"]),
-                    ).fetchone()
-                    require(inbox_row == (seeded["inbox_event_id"], "PROCESSED"), f"{label} 還原後收件狀態不符")
-                    # 互不可見：帳號與來源識別碼並非全域唯一，僅租戶 RLS 隔離；
-                    # 不在 WHERE 子句加 tenant_id，核對各租戶僅見自己的一筆。
-                    require(
-                        conn.execute(
-                            "SELECT count(*) FROM inbox_event WHERE connector_account_id = %s AND source_event_id = %s",
-                            (account_id, source_event_id),
-                        ).fetchone()[0] == 1,
-                        f"{label} 不得查見其他租戶共用帳號與來源識別碼下的對話收件",
-                    )
+                    _verify_conversation_restore_identity(conn, tenant_id=tenant_id, seeded=seeded, label=label)
 
             for label, tenant_id in (("tenant_a", tenant_a), ("tenant_b", tenant_b)):
                 seeded = conversation_state[label]
@@ -2014,19 +2063,8 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                     replay_outcomes[label].append(result.receipt.outcome)
 
                 with db.tenant_transaction(conn, tenant_id):
-                    require(
-                        conn.execute(
-                            "SELECT count(*) FROM conversation_event WHERE tenant_id = %s AND thread_id = %s",
-                            (tenant_id, seeded["thread_id"]),
-                        ).fetchone()[0] == 1,
-                        f"{label} 兩次重播後新增了 canonical event",
-                    )
-                    require(
-                        conn.execute(
-                            "SELECT count(*) FROM outbox_event WHERE tenant_id = %s AND aggregate_id = %s",
-                            (tenant_id, seeded["thread_id"]),
-                        ).fetchone()[0] == 1,
-                        f"{label} 兩次重播後新增了對話回覆派送事件",
+                    _verify_conversation_replay_integrity(
+                        conn, tenant_id=tenant_id, thread_id=seeded["thread_id"], label=label,
                     )
 
         return {

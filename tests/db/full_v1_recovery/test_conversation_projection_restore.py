@@ -11,6 +11,13 @@
    inbox_event 全欄位（含 envelope、raw_payload、raw_hash）在來源與還原後完全一致。
 2. 還原後以新連線對同一來源識別碼送出內容不同的重播，確認耐久 inbox 以 CONFLICT 隔離原事件，
    不建立新的 canonical event，且租戶 B 的對照對話與原已處理事件皆不受影響。
+
+以下四則反例（缺列、錯誤帳號關聯、重複 canonical event、重複派送）直接呼叫
+`scripts.full_v1_recovery` 正式演練（`run_rehearsal` 的 `step_verify_conversation`）沿用的
+`_verify_conversation_restore_identity` 與 `_verify_conversation_replay_integrity` 這兩個共用查核
+入口本身，以查核輸入（monkeypatch 置換底層 `_fetch_conversation_restore_facts` /
+`_fetch_conversation_replay_facts`）模擬還原資料各缺陷維度，斷言正式 `StartupError` 與對應原因，
+且正常資料仍保持通過；不停用任何資料庫觸發器，也不僅止於比較快照差異。
 """
 from __future__ import annotations
 
@@ -18,17 +25,21 @@ import json
 from uuid import uuid4
 
 import psycopg
+import pytest
 from psycopg.conninfo import make_conninfo
 
+import scripts.full_v1_recovery as full_v1_recovery
 from db.repository import db
 from scripts.full_v1_recovery import (
     CONVERSATION_ACCOUNT_ID,
     CONVERSATION_PRODUCER,
     CONVERSATION_SOURCE_EVENT_ID,
     REHEARSAL_ACTOR,
+    StartupError,
     _NoOpContinuationResolver,
     _build_text_verifier,
-    _snapshot_tenant_db,
+    _verify_conversation_replay_integrity,
+    _verify_conversation_restore_identity,
 )
 from services.conversations.ingress import receive_verified_text_inbound
 from tests.db.full_v1_recovery.test_restore_rehearsal import (
@@ -173,121 +184,108 @@ def test_conversation_projection_full_column_integrity_and_conflict_rejection(re
         }), flush=True)
 
 
-def _lookup_tenants(cfg: dict[str, dict[str, str]]) -> dict[str, str]:
-    with psycopg.connect(**cfg["target_admin"]) as target_admin:
-        by_name = dict(target_admin.execute("SELECT name, id::text FROM tenant").fetchall())
-    tenant_a = next(tid for name, tid in by_name.items() if "rehearsal-a" in name)
-    tenant_b = next(tid for name, tid in by_name.items() if "rehearsal-b" in name)
-    return {"tenant_a": tenant_a, "tenant_b": tenant_b}
+def _seeded_identity() -> dict[str, str]:
+    """反例測試共用的合成還原身分，欄位形狀與 `_seed_conversation_inbound` 回傳值一致。"""
+    return {
+        "event_id": str(uuid4()), "thread_id": str(uuid4()), "session_id": str(uuid4()),
+        "inbox_event_id": str(uuid4()), "account_id": CONVERSATION_ACCOUNT_ID,
+        "source_event_id": CONVERSATION_SOURCE_EVENT_ID,
+    }
 
 
-def test_restored_conversation_event_missing_row_fails_projection_verification(recovery_sandbox):
-    """反例 1／缺列：主演練已成功完成一次正式備份還原後，若目標庫遺失一筆對話事件，
-    `verify_restore_counts_and_keys` 沿用的 `_snapshot_tenant_db` 逐筆鍵值比對必須偵測到，
-    而非被現行報告靜默放行（原基線缺陷：六張對話表完全不在任何快照範圍內）。
+def _baseline_restore_facts(seeded: dict[str, str]) -> dict[str, object]:
+    """`_fetch_conversation_restore_facts` 在正常還原下應回傳的查核事實基準值。"""
+    return {
+        "event_row": (seeded["event_id"], seeded["thread_id"], seeded["session_id"],
+                      seeded["inbox_event_id"], 1),
+        "thread_event_count": 1,
+        "inbox_row": (seeded["inbox_event_id"], seeded["account_id"], "PROCESSED"),
+        "shared_identity_count": 1,
+    }
+
+
+def test_conversation_restore_identity_passes_on_normal_restore_facts(monkeypatch):
+    """基準：`_verify_conversation_restore_identity` 在正常還原查核事實下不得拋出。"""
+    seeded = _seeded_identity()
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_restore_facts",
+        lambda conn, *, tenant_id, seeded: _baseline_restore_facts(seeded),
+    )
+    facts = _verify_conversation_restore_identity(
+        object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a",
+    )
+    assert facts == _baseline_restore_facts(seeded)
+
+
+def test_restored_conversation_event_missing_row_fails_projection_verification(monkeypatch):
+    """反例 1／缺列：還原後查無對話主線事件列（主線筆數歸零），
+    正式演練與反例共用的 `_verify_conversation_restore_identity` 入口必須以 `StartupError` 攔下，
+    而非僅證明快照資料與基準不同。
     """
-    env, cfg, maint_cfg = recovery_sandbox
-    mark_recovery_pair(maint_cfg, cfg)
-    report = _launch(env, 0)
-    conv_a = report["conversation"]["tenant_a"]
-    tenants = _lookup_tenants(cfg)
-
-    baseline = _snapshot_tenant_db(cfg["target_app"], tenants)
-    assert baseline["counts"]["tenant_a"]["conversation_event"] == 1
-    assert len(baseline["keys"]["tenant_a"]["conversation_event"]) == 1
-
-    with psycopg.connect(**cfg["target_admin"], autocommit=True) as admin:
-        admin.execute(
-            "DELETE FROM conversation_event WHERE tenant_id = %s AND id = %s",
-            (tenants["tenant_a"], conv_a["event_id"]),
-        )
-
-    corrupted = _snapshot_tenant_db(cfg["target_app"], tenants)
-    assert corrupted != baseline
-    assert corrupted["counts"]["tenant_a"]["conversation_event"] == 0
-    assert corrupted["keys"]["tenant_a"]["conversation_event"] == []
-    assert corrupted["counts"]["tenant_b"] == baseline["counts"]["tenant_b"]
-    assert corrupted["keys"]["tenant_b"] == baseline["keys"]["tenant_b"]
+    seeded = _seeded_identity()
+    facts = {**_baseline_restore_facts(seeded), "event_row": None, "thread_event_count": 0}
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_restore_facts",
+        lambda conn, *, tenant_id, seeded: facts,
+    )
+    with pytest.raises(StartupError, match="事件識別或序號不符"):
+        _verify_conversation_restore_identity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
 
 
-def test_restored_inbox_event_wrong_account_linkage_fails_projection_verification(recovery_sandbox):
-    """反例 2／錯誤關聯：若還原資料把 `inbox_event.connector_account_id` 錯接到同租戶另一帳號
-    （對話入口原用 `CONVERSATION_ACCOUNT_ID`／WEB，這裡置換成發布流程已建立的 OTA 帳號），
-    `_snapshot_tenant_db` 的 `inbox_event` 鍵值比對必須偵測到。
-
-    `inbox_event_guard_mutation` 觸發器平常禁止經由正式寫入路徑改動 `connector_account_id`
-    （耐久 inbox 身分不可變）；本測試以管理連線暫時停用該觸發器，只為模擬備份還原管線本身
-    把錯誤關聯寫入還原資料列的情境（而非經由應用程式寫入路徑製造這筆資料）。
+def test_restored_inbox_event_wrong_account_linkage_fails_projection_verification(monkeypatch):
+    """反例 2／錯誤關聯：還原後 `inbox_event.connector_account_id` 錯接到另一帳號，
+    `_verify_conversation_restore_identity` 必須以 `StartupError` 攔下，而非僅止於比較快照差異。
     """
-    env, cfg, maint_cfg = recovery_sandbox
-    mark_recovery_pair(maint_cfg, cfg)
-    report = _launch(env, 0)
-    conv_a = report["conversation"]["tenant_a"]
-    tenants = _lookup_tenants(cfg)
-    tenant_a = tenants["tenant_a"]
-
-    baseline = _snapshot_tenant_db(cfg["target_app"], tenants)
-
-    with psycopg.connect(**cfg["target_admin"]) as admin:
-        other_account = admin.execute(
-            "SELECT id::text FROM source_account WHERE tenant_id = %s AND channel = 'OTA' LIMIT 1",
-            (tenant_a,),
-        ).fetchone()
-    assert other_account is not None and other_account[0] != conv_a["account_id"]
-
-    with psycopg.connect(**cfg["target_admin"], autocommit=True) as admin:
-        admin.execute("ALTER TABLE inbox_event DISABLE TRIGGER inbox_event_guard_mutation")
-        try:
-            admin.execute(
-                "UPDATE inbox_event SET connector_account_id = %s WHERE tenant_id = %s AND id = %s",
-                (other_account[0], tenant_a, conv_a["inbox_event_id"]),
-            )
-        finally:
-            admin.execute("ALTER TABLE inbox_event ENABLE TRIGGER inbox_event_guard_mutation")
-
-    corrupted = _snapshot_tenant_db(cfg["target_app"], tenants)
-    assert corrupted != baseline
-    assert corrupted["keys"]["tenant_a"]["inbox_event"] != baseline["keys"]["tenant_a"]["inbox_event"]
-    assert corrupted["counts"] == baseline["counts"]
-    assert corrupted["keys"]["tenant_b"] == baseline["keys"]["tenant_b"]
+    seeded = _seeded_identity()
+    wrong_account = str(uuid4())
+    facts = {
+        **_baseline_restore_facts(seeded),
+        "inbox_row": (seeded["inbox_event_id"], wrong_account, "PROCESSED"),
+    }
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_restore_facts",
+        lambda conn, *, tenant_id, seeded: facts,
+    )
+    with pytest.raises(StartupError, match="收件帳號關聯或狀態不符"):
+        _verify_conversation_restore_identity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
 
 
-def test_restored_duplicate_reply_dispatch_fails_projection_verification(recovery_sandbox):
-    """反例 3／重複事件：若還原資料對同一對話主線多出一筆回覆派送（`outbox_event`），
-    `verify_conversation_projection_restore_and_replay` 沿用的
-    `count(*) FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s) == 1` 查核必須偵測到，
+def test_restored_duplicate_canonical_event_fails_projection_verification(monkeypatch):
+    """反例 3／重複 canonical event：同一對話主線還原後多出一筆事件（主線筆數為 2），
+    `_verify_conversation_restore_identity` 必須以 `StartupError` 攔下。
+    """
+    seeded = _seeded_identity()
+    facts = {**_baseline_restore_facts(seeded), "thread_event_count": 2}
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_restore_facts",
+        lambda conn, *, tenant_id, seeded: facts,
+    )
+    with pytest.raises(StartupError, match="主線事件筆數不為 1"):
+        _verify_conversation_restore_identity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
+def test_conversation_replay_integrity_passes_on_normal_replay_facts(monkeypatch):
+    """基準：`_verify_conversation_replay_integrity` 在正常重播查核事實下不得拋出。"""
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_replay_facts",
+        lambda conn, *, tenant_id, thread_id: {"thread_event_count": 1, "outbox_count": 1},
+    )
+    facts = _verify_conversation_replay_integrity(
+        object(), tenant_id="tenant_a", thread_id=str(uuid4()), label="tenant_a",
+    )
+    assert facts == {"thread_event_count": 1, "outbox_count": 1}
+
+
+def test_restored_duplicate_reply_dispatch_fails_projection_verification(monkeypatch):
+    """反例 4／重複派送：兩次重播後對話主線多出一筆回覆派送（`outbox_event` 筆數為 2），
+    正式演練與反例共用的 `_verify_conversation_replay_integrity` 入口必須以 `StartupError` 攔下，
     證明重複派送不會被靜默放行。
     """
-    env, cfg, maint_cfg = recovery_sandbox
-    mark_recovery_pair(maint_cfg, cfg)
-    report = _launch(env, 0)
-    conv_a = report["conversation"]["tenant_a"]
-    tenants = _lookup_tenants(cfg)
-    tenant_a = tenants["tenant_a"]
-    thread_id = conv_a["thread_id"]
-
-    with psycopg.connect(**cfg["target_admin"]) as admin:
-        original = admin.execute(
-            """SELECT aggregate_type, sequence, event_type, schema_version, payload, occurred_at
-               FROM outbox_event WHERE tenant_id = %s AND aggregate_id = %s""",
-            (tenant_a, thread_id),
-        ).fetchall()
-    assert len(original) == 1
-    aggregate_type, sequence, event_type, schema_version, payload, occurred_at = original[0]
-
-    with psycopg.connect(**cfg["target_admin"], autocommit=True) as admin:
-        admin.execute(
-            """INSERT INTO outbox_event
-                   (tenant_id, id, aggregate_type, aggregate_id, sequence, event_type,
-                    schema_version, payload, occurred_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-            (tenant_a, str(uuid4()), aggregate_type, thread_id, sequence + 1, event_type,
-             schema_version, json.dumps(payload, default=str), occurred_at),
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_replay_facts",
+        lambda conn, *, tenant_id, thread_id: {"thread_event_count": 1, "outbox_count": 2},
+    )
+    with pytest.raises(StartupError, match="新增了對話回覆派送事件"):
+        _verify_conversation_replay_integrity(
+            object(), tenant_id="tenant_a", thread_id=str(uuid4()), label="tenant_a",
         )
-
-    with psycopg.connect(**cfg["target_admin"]) as admin:
-        dup_count = admin.execute(
-            "SELECT count(*) FROM outbox_event WHERE tenant_id = %s AND aggregate_id = %s",
-            (tenant_a, thread_id),
-        ).fetchone()[0]
-    assert dup_count == 2
