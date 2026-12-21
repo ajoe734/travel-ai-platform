@@ -1,13 +1,13 @@
-"""Thread 回覆租約的純判定。呼叫端須在同一交易重讀、比對 epoch 並去重。
+"""Thread 回覆租約判定與交易入口。
 
 事件由可信服務核實來源、角色及證據歸屬後封裝，不能由模型或渠道原文直接建構。
-不更新 Case／Work，不授權交易。已受理操作走 check_tool_result 與原鍵查核，
+回覆租約不授權交易。已受理操作走 check_tool_result 與原鍵查核，
 即使換手也不重新提交。
 """
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from specs.full_v1.shared.thread_scope import _validate, check_lease
+from specs.full_v1.shared.thread_scope import _time, _validate, check_lease, check_proposal
 from specs.full_v1.shared.validation import validate
 
 
@@ -30,6 +30,7 @@ class LeaseEvent:
     updates_read: dict | None = None
     work_read: dict | None = None
     authorization_read: dict | None = None
+    suspended_until: str | None = None
 
 
 def _check_current(current, *, tenant_id, now, thread, expected_epoch):
@@ -39,11 +40,22 @@ def _check_current(current, *, tenant_id, now, thread, expected_epoch):
         raise ValueError("stale thread or epoch")
 
 
+def _check_event_epoch(current, event, tenant_id, now):
+    if event.kind != "EXPIRE":
+        _check_current(current, tenant_id=tenant_id, now=now, thread=event.thread,
+                       expected_epoch=event.expected_epoch)
+        return
+    _validate("OwnerLease", current, tenant_id)
+    if (type(event.expected_epoch) is not int or current["owner_epoch"] != event.expected_epoch
+            or event.thread != current["thread"] or _time(now) < _time(current["expires_at"])
+            or not event.suspended_until):
+        raise ValueError("expiry fence")
+
+
 def transition_lease(current, event: LeaseEvent, *, tenant_id: str, now: str,
                      applied_event_ids: frozenset[str]) -> dict:
     """回傳待條件寫入的新 OwnerLease。忙線、未接與斷線維持原快照，不續期。"""
-    _check_current(current, tenant_id=tenant_id, now=now, thread=event.thread,
-                   expected_epoch=event.expected_epoch)
+    _check_event_epoch(current, event, tenant_id, now)
     if (not isinstance(event.event_id, str) or not event.event_id.strip()
             or not isinstance(applied_event_ids, frozenset) or event.event_id in applied_event_ids):
         raise ValueError("invalid or replayed event")
@@ -86,6 +98,8 @@ def transition_lease(current, event: LeaseEvent, *, tenant_id: str, now: str,
             raise ValueError("resume evidence")
         result.update(state="AI_ACTIVE", owner=event.actor, handoff_attempt=None,
                       accepted_evidence=None, connected_evidence=None)
+    elif kind == "EXPIRE" and state != "SUSPENDED":
+        result.update(state="SUSPENDED", expires_at=event.suspended_until)
     elif kind == "SUSPEND" and state != "SUSPENDED":
         result.update(state="SUSPENDED")
     elif kind == "CLOSE":
@@ -134,7 +148,7 @@ def verified_claim(event: LeaseEvent, *, read_evidence):
         raise PermissionError("unverified claim")
 
 
-def locked_lease(conn, thread_id):
+def locked_lease(conn, thread_id, *, required=True):
     """與 append_event、append_lease 使用同一把 Thread 交易鎖。"""
     from db.repository.conversation_repository import lock_thread
     from psycopg.rows import dict_row
@@ -147,6 +161,8 @@ def locked_lease(conn, thread_id):
                WHERE tenant_id=%s AND thread_id=%s ORDER BY owner_epoch DESC LIMIT 1""",
             (tenant, thread_id)).fetchone()
     if not row:
+        if not required:
+            return None
         raise ValueError("missing lease")
     row.update(schema_version="1.1", tenant_id=tenant, thread=thread_id,
                expires_at=row["expires_at"].isoformat())
@@ -193,7 +209,6 @@ def read_resume_evidence(event, reader):
 
 def apply_thread_event(conn, event: LeaseEvent, *, read_evidence=None, resume_reader=None):
     """在 store_transaction 內依序核實、轉移並記錄。reader 由服務注入，禁止外部 I/O。"""
-    from dataclasses import replace
     from uuid import uuid4
 
     from db.repository.full_v1.thread_scope import append_lease
@@ -202,11 +217,10 @@ def apply_thread_event(conn, event: LeaseEvent, *, read_evidence=None, resume_re
     thread_id = event.thread["id"]
     current = locked_lease(conn, thread_id)
     tenant = current["tenant_id"]
-    _check_current(current, tenant_id=tenant, now=database_now(conn), thread=event.thread,
-                   expected_epoch=event.expected_epoch)
+    _check_event_epoch(current, event, tenant, database_now(conn))
     if conn.execute(
             """SELECT 1 FROM outbox_event WHERE tenant_id=%s AND aggregate_type='Thread'
-               AND aggregate_id=%s AND event_type='Thread.OwnerChanged'
+               AND aggregate_id=%s AND event_type='Thread.LeaseEvent'
                AND payload->>'event_id'=%s""", (tenant, thread_id, event.event_id)).fetchone():
         raise ValueError("replayed event")
     reads = None
@@ -230,8 +244,26 @@ def apply_thread_event(conn, event: LeaseEvent, *, read_evidence=None, resume_re
         append_lease(conn, result, expected_epoch=event.expected_epoch)
     append_next_outbox_event(
         conn, tenant_id=tenant, event_id=str(uuid4()), aggregate_type="Thread", aggregate_id=thread_id,
-        event_type="Thread.OwnerChanged", schema_version="1.1", occurred_at=now,
+        event_type="Thread.LeaseEvent", schema_version="1.1", occurred_at=now,
         payload=dict(event_id=event.event_id, kind=event.kind, source=event.source, attempt=event.attempt,
                      actor=event.actor, owner_epoch=result["owner_epoch"], state=result["state"],
                      accepted=result["accepted_evidence"], connected=result["connected_evidence"], reads=reads))
     return result
+
+
+def commit_ai_tool(conn, *, proposal, reload_authority, submit):
+    """確認與工具提交共用。鎖內重建提案、身分、Work 與執行權，submit 負責批准及原鍵寫入。"""
+    from db.repository.approval_repository import lock_authority
+    from db.repository.conversation_repository import scope
+
+    tenant, environment = scope(conn)
+    lock_authority(conn, tenant)
+    binding = proposal["binding"]
+    current = locked_lease(conn, binding["thread"]["id"])
+    authority = reload_authority(conn, deepcopy(binding))
+    now = database_now(conn)
+    check_proposal(proposal, current=authority["proposal"], context=authority["context"],
+                   lease=current, link=authority["link"], tenant_id=tenant, environment=environment, now=now)
+    check_ai_submission(current, ownership=authority["ownership"], binding=binding,
+                        tenant_id=tenant, environment=environment, now=now)
+    return submit(conn, proposal)

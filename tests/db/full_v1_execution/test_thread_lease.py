@@ -11,6 +11,8 @@ from db.repository.full_v1.thread_scope import append_lease
 from services.conversations.handoff import AiOutput
 from services.conversations.ownership import LeaseEvent, apply_thread_event, commit_ai_reply, locked_lease
 from services.execution import engine
+from services.execution.worker import ExecutionWorker
+from tests.db.full_v1_execution._helpers import make_mock_connector, record_publication_capability
 from services.workbench.repository import PostgresWorkbenchRepository
 from services.workbench.service import WorkbenchService
 from tests.db.full_v1_execution.test_workbench_persistence_and_auth import MERCHANT_TEXT, _fields
@@ -89,15 +91,22 @@ def test_claim_race_and_return(conn, stores, app_database_url):
     assert len(sent) == 2
 
 
-def test_workbench_confirmation_cannot_rebind(conn, stores, app_database_url):
+@pytest.mark.parametrize("stage", ["confirmation", "dispatch"])
+def test_workbench_confirmation_cannot_rebind(conn, stores, app_database_url, stage):
     actor, x, _ = stores
     tenant = x["store"]
     scope = dict(tenant_id=tenant, actor_id=actor)
     with full_v1.store_transaction(conn, **scope):
         lease, request = start(conn, x)
     repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor)
-    service = WorkbenchService(repo)
     dt = datetime.now(timezone.utc)
+    account = uid()
+    checked = (dt - timedelta(minutes=1)).isoformat()
+    with repo.short_tx(tenant) as setup:
+        setup.execute("INSERT INTO source_account VALUES (%s,%s,%s,'OTA')", (tenant, account, uid()))
+        record_publication_capability(setup, tenant_id=tenant, account_id=account, checked_at=checked)
+    connector = make_mock_connector(tenant, account, checked)
+    service = WorkbenchService(repo, connector)
     now, due = dt.isoformat(), (dt + timedelta(hours=1)).isoformat()
     case = ref(x, x["case"])
     args = dict(tenant_id=tenant, case_id=case, actor=dict(actor_kind="EMPLOYEE", actor_id=actor),
@@ -108,12 +117,25 @@ def test_workbench_confirmation_cannot_rebind(conn, stores, app_database_url):
     work = service.propose_service_revision(**args, reply_binding=binding)
     service.submit_missing_input(tenant, work["id"], now=now, asset_ref="card", rights_confirmed=True)
     _, decision, nonce = service.request_decision_with_nonce(tenant, work["id"], now=now, expires_at=due)
+
+    def approve():
+        return service.submit_decision(tenant, decision["id"], now, "approve", decision["revision"],
+                                       decision["payload_hash"], approved_by=args["actor"], nonce_id=nonce,
+                                       verified_actor_ref="employee:verified-1", idempotency_key=uid())
+
+    if stage == "dispatch":
+        approve()
     with full_v1.store_transaction(conn, **scope):
         apply_thread_event(conn, request)
         with pytest.raises(PermissionError):
             work_repository.check_work_fence(conn, tenant, work["id"])
-    with pytest.raises(PermissionError):
-        service.submit_decision(tenant, decision["id"], now, "approve", decision["revision"],
-                                decision["payload_hash"], approved_by=args["actor"], nonce_id=nonce,
-                                verified_actor_ref="employee:verified-1", idempotency_key=uid())
-    assert repo.list_tasks_for_work(tenant, work["id"]) == []
+    if stage == "confirmation":
+        with pytest.raises(PermissionError):
+            approve()
+        assert repo.list_tasks_for_work(tenant, work["id"]) == []
+    else:
+        task = next(t for t in repo.list_tasks_for_work(tenant, work["id"]) if t["kind"] == "ACTION")
+        worker = ExecutionWorker(repo.as_execution_storage(), connector)
+        result = worker.dispatch_task(tenant, task["id"], holder="late", now=(dt + timedelta(seconds=5)).isoformat())
+        assert result["action"] == "BLOCK" and result["reasons"] == ("REPLY_LEASE",)
+        assert repo.get_task(tenant, task["id"])["status"] == task["status"]

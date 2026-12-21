@@ -518,6 +518,7 @@ class PostgresWorkbenchRepository:
         from db.repository import approval_repository, outbox_inbox_repository, work_repository
 
         with self.short_tx(tenant_id) as conn:
+            approval_repository.lock_authority(conn, tenant_id)
             work_repository.check_work_fence(conn, tenant_id, work_id)
             nonce_id: str | None = None
             if issue_auth_nonce:

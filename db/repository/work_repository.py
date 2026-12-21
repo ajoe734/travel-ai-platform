@@ -483,11 +483,9 @@ def lock_case_leases(conn, tenant_id, case_id):
         (tenant_id, case_id)).fetchall()
     leases = []
     for (thread_id,) in threads:
-        from .conversation_repository import lock_thread
-        lock_thread(conn, thread_id)
-        if conn.execute("SELECT 1 FROM reply_lease WHERE tenant_id=%s AND thread_id=%s",
-                        (tenant_id, thread_id)).fetchone():
-            leases.append(locked_lease(conn, thread_id))
+        lease = locked_lease(conn, thread_id, required=False)
+        if lease:
+            leases.append(lease)
     return leases
 
 
@@ -498,7 +496,8 @@ def proposal_fence(conn, tenant_id, case_id, binding):
     leases = lock_case_leases(conn, tenant_id, case_id)
     if not leases and binding is None:
         return
-    if not binding or len(leases) != 1:
+    if (not isinstance(binding, dict) or set(binding) != {"case", "thread", "owner_epoch", "owner_revision"}
+            or len(leases) != 1):
         raise PermissionError("missing or ambiguous proposal lease")
     case = conn.execute(
         "SELECT current_owner,owner_revision FROM case_record WHERE tenant_id=%s AND id=%s FOR SHARE",
