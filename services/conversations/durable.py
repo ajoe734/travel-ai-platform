@@ -318,7 +318,8 @@ def queue_customer_reply(conn: Any, *, subject: Subject, output: AiOutput, resol
     if not isinstance(resolver, PersistentIdentityResolver):
         raise PermissionError("durable reply requires persistent identity resolver")
     ids = resolver._identity_ids(subject)
-    if (ids is None or reply_binding.get("subject", {}).get("id") != ids.subject_id
+    if (ids is None or subject.tenant_id != output.tenant_id or subject.subject_id != ids.subject_id
+            or reply_binding.get("subject", {}).get("id") != ids.subject_id
             or reply_binding.get("conversation", {}).get("id") != ids.conversation_id):
         raise PermissionError("reply binding does not match subject or conversation")
 

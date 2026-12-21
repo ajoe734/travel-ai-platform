@@ -62,3 +62,16 @@ def test_delivery_receipt_requires_timezone_bearing_timestamps():
         delivery._validate_receipt(delivery.DeliveryReceipt(
             "DELIVERED", "provider-message", "mock-v1", "2026-12-21T10:00:01", "2026-12-21T10:00:02Z",
         ))
+
+
+def test_psycopg_uuid_aggregate_matches_json_reply_id():
+    from uuid import uuid4
+
+    reply = uuid4()
+    row = ("CustomerReplyDelivery", reply, "Conversation.DeliveryAttemptRecorded",
+           _receipt_payload(reply_event_id=str(reply)))
+    receipt = delivery._recorded_attempt(
+        _AttemptReader(row), tenant_id="tenant", attempt_id="attempt", reply_event_id=str(reply),
+        retry_key="retry-key", correlation_id="correlation", payload=_payload(),
+    )
+    assert receipt.status == "DELIVERED"

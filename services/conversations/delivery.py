@@ -99,7 +99,7 @@ def _recorded_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event
     expected = {"reply_event_id": reply_event_id, "attempt_id": attempt_id,
                 "retry_key": retry_key, "correlation_id": correlation_id,
                 "payload_hash": _payload_hash(payload)}
-    if (aggregate_type != "CustomerReplyDelivery" or aggregate_id != reply_event_id
+    if (aggregate_type != "CustomerReplyDelivery" or str(aggregate_id) != reply_event_id
             or event_type != "Conversation.DeliveryAttemptRecorded"
             or not isinstance(prior, dict)
             or any(prior.get(key) != value for key, value in expected.items())):
