@@ -161,3 +161,35 @@ def test_retry_projection_without_dispatching_again(native, monkeypatch):
     assert gw.ingest(media)["code"] == "duplicate_event_ignored"
     assert attempts == ["source-1", "source-1"]
     assert len(store.events) == 1
+
+
+def test_pending_turn_precedes_correction_and_owner_change(native, monkeypatch):
+    from connectors.voice_gateway.types import TransferState
+
+    gw, store, route = native
+    args = route.binding.tenant_id, route.binding.provider_ref
+    media = event(route, 1, "input_transcript")
+    with monkeypatch.context() as patch:
+        def unavailable(*args, **kwargs):
+            raise ConnectionError("projection unavailable")
+
+        patch.setattr(store, "record", unavailable)
+        with pytest.raises(ConnectionError):
+            gw.ingest(media)
+
+    changes = []
+
+    class Voice:
+        def interrupt_for_correction(self, conn, **kwargs):
+            changes.append(kwargs["expected_demand_revision"])
+
+    monkeypatch.setattr(store, "control", lambda _: nullcontext((None, Voice())), raising=False)
+    correction = dict(generation=1, demand_revision=1, resume_count=0)
+    with pytest.raises(PermissionError, match="pending media projection"):
+        gw.correct(*args, **correction)
+    with pytest.raises(PermissionError, match="pending media projection"):
+        gw.transfer_result(*args, "transfer", TransferState.BRIDGED_CONNECTED, connected_ref="bridge")
+    assert not changes
+    assert gw.ingest(media)["status"] == "ok"
+    gw.correct(*args, **correction)
+    assert changes == [1]

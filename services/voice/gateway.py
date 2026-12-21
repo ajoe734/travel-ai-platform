@@ -168,10 +168,14 @@ class TravelGateway:
             data=data, error_code=None, error_message=None, retryable=False,
             evidence_refs=(turn.turn_id,), source_connection_generation=ctx.connection_generation)
 
-    def reconnect(self, tenant_id, provider_ref, *, challenge_id, proof):
-        route, record = self._current(tenant_id, provider_ref)
+    def _require_projected(self, tenant_id, provider_ref):
+        # 補寫必須沿用原連線、控制權和需求版本。
         if (tenant_id, provider_ref) in self._pending:
             raise PermissionError("pending media projection")
+
+    def reconnect(self, tenant_id, provider_ref, *, challenge_id, proof):
+        route, record = self._current(tenant_id, provider_ref)
+        self._require_projected(tenant_id, provider_ref)
         if record.state is not SessionState.DISCONNECTED:
             raise PermissionError("not disconnected")
         continuation = self.store.resume(route, challenge_id, proof)
@@ -207,6 +211,7 @@ class TravelGateway:
 
     def transfer_result(self, tenant_id, provider_ref, transfer_id, state, *, connected_ref=None):
         route, _ = self._current(tenant_id, provider_ref)
+        self._require_projected(tenant_id, provider_ref)
         status = {TransferState.RINGING: "RINGING", TransferState.BRIDGED_CONNECTED: "CONNECTED",
                   TransferState.FAILED_NO_AGENT: "FAILED", TransferState.CANCELLED: "FAILED"}[state]
         if (state is TransferState.BRIDGED_CONNECTED) != bool(connected_ref):
@@ -223,6 +228,7 @@ class TravelGateway:
     def release(self, tenant_id, provider_ref, transfer_id):
         """Thread RETURN authenticates the merchant. RESUME re-reads all five evidence groups."""
         route, current = self._current(tenant_id, provider_ref)
+        self._require_projected(tenant_id, provider_ref)
         if current.state is not SessionState.HUMAN_CONTROLLED:
             raise PermissionError("not a connected human transfer")
         with self.store.control(route) as (conn, _):
@@ -244,6 +250,7 @@ class TravelGateway:
     def correct(self, tenant_id, provider_ref, *, generation, demand_revision, resume_count):
         """Only a trusted change of intent revises demand. A playback flush alone cannot."""
         route, record = self._current(tenant_id, provider_ref)
+        self._require_projected(tenant_id, provider_ref)
         if generation != record.connection_generation or record.state is not SessionState.ACTIVE:
             raise PermissionError("stale correction")
         with self.store.control(route) as (conn, voice):

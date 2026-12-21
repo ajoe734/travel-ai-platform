@@ -24,3 +24,9 @@
 ### Gateway 已消耗事件但 PG 寫入失敗
 
 在 4cae3aa4d1b51f87a688b34f0e0e13fa646793f7 加入 test_retry_projection_without_dispatching_again，模擬首次 record 連線失敗。重送只得到 diagnostic，未補寫，pytest -k retry_projection 退出 1。修正後同一程序依 session 暫存無原始音訊或逐字稿的 envelope 與結果，要求依序投遞。重送須符合完整識別與內容雜湊，重查身分與保留權限，只重試冪等 record。異動 item 或內容會被拒絕。測試檔 test_travel_gateway.py 共 9 項通過，退出 0。程序中斷仍須依原執行收據查核，不可重送。此處只模擬資料庫連線失敗。
+
+### 媒體補寫前改口或切換控制權（barge_in、voice_binding）
+
+在 e8b330f9e28f8b6dc8a6ecfd02095de8a4ff9726 套入新案例，Linux Python 3.12.3 執行 /tmp/fvenv/bin/python -m pytest tests/full_v1/voice/test_travel_gateway.py -q -k pending_turn，1 failed，退出 1。首次逐字稿寫入失敗後，correct 仍能先改變需求版本。GatewayStore.record 會在補寫時讀取當下版本，舊回合可能因此歸到新需求。若此時先接通或交還，舊事件也會被 ingest 的 owner_epoch 檢查拒絕。
+
+TravelGateway._require_projected 將原有重連限制套用至 correct、transfer_result 和 release。呼叫端須依 session 序列處理，先補寫完全相符的事件，再重試控制操作。錄音撤回仍可進行。上述測試使用實際 Gateway 和 adapter，模擬儲存失敗與控制操作，確認改口及接通被拒、補寫後可改口。修正後同一檔案 10 passed，退出 0。未模擬多程序並行或真實電話。
