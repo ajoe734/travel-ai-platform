@@ -187,3 +187,25 @@ def test_receipts_cannot_reassign_task_or_key_across_rows():
         other.operation.update(change)
         with pytest.raises(ValueError, match="conflicting operation"):
             build_agent_context(**scope, receipts=[row, other])
+
+
+def test_replay_rejects_conflicting_sequence_and_receipt_status():
+    scope = channel(True)
+    binding = scope["binding"]
+    line = events()[0]
+    with pytest.raises(ValueError, match="sequence"):
+        build_agent_context(**scope, events=[ScopedEvent(binding, line),
+                                             ScopedEvent(binding, dict(line, event_id=uid(84)))])
+    with pytest.raises(ValueError, match="conflicting operation"):
+        build_agent_context(**scope, receipts=[receipt_for(binding, "UNKNOWN"),
+                                               receipt_for(binding, "SUCCEEDED")])
+
+
+def test_replay_excludes_other_purpose_and_delivery_metadata():
+    scope = channel(True)
+    line, _, voice = events()
+    line["evidence_links"][0]["source"]["purpose"] = "REFUND"
+    voice.update(event_type="DELIVERY")
+    context = build_agent_context(**scope, events=[ScopedEvent(scope["binding"], e) for e in (line, voice)])
+    assert context["latest_events"] == [line["event_id"]]
+    assert context["evidence_links"] == []
