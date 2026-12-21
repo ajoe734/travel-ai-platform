@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from test_full_v1_evidence import audit, run, sample, write  # noqa: F401
+from test_full_v1_evidence import audit, evidence, run, sample, write  # noqa: F401
 
 REQUIRED = ["read", "write", "verify", "transfer"]
 
@@ -15,7 +15,7 @@ def check_report(tmp_path, rows, issues):
     assert json.loads(cli.stdout) == report
     assert report["complete"] == (not issues)
     assert not report["errors"]
-    assert report["counts"]["passed"] == (59 if issues else 60)
+    assert report["counts"]["passed"] == (len(evidence.read_matrix()) - 1 if issues else len(evidence.read_matrix()))
     assert report["counts"]["external_pending"] == (1 if issues else 0)
     assert [(g["id"], g["status"], g["issues"]) for g in report["gaps"]] == (
         [("V1-AT-059", "external_pending", issues)] if issues else [])
