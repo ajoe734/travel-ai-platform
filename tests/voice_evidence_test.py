@@ -171,6 +171,25 @@ def bundle(directory, simulated=False):
                      recording_access=recording, audio=dict(access_status="DENIED", playable=False,
                                                            audio_ref=None)),
             ]
+        if key == "UCV-AT-010":
+            store, policy, source, citation = (str(uuid4()) for _ in range(4))
+            for event, channel in zip(data["events"], ("LINE", "VOICE")):
+                scope = dict(tenant_id=data["tenant_id"], store_id=store, channel=channel,
+                             purpose="POLICY", visibility="traveler_visible")
+                event["knowledge"] = dict(
+                    schema_version="1.1", tenant_id=data["tenant_id"], status="FOUND",
+                    tool="knowledge.search", policy_ref=policy, citation=citation, evidence_ref=str(uuid4()),
+                    scope=dict(scope, actor_role="TRAVELER", predicate="transfer"),
+                    mapping=dict(scope, schema_version="1.1", source_id=source,
+                                 source_revision="rev-1", source_hash="d" * 64))
+            transaction = dict(tenant_id=data["tenant_id"], predicate="availability",
+                               route="CHECK_DESIGNATED_SOURCE", knowledge_status="UNKNOWN",
+                               retrieval_calls=0, citations=[], api_log_ref=refs["api_log"])
+            for tool, purpose in (("read_offer", "PRICE"), ("read_inventory", "INVENTORY")):
+                transaction[tool] = dict(schema_version="1.0", tenant_id=data["tenant_id"],
+                                         source_id=str(uuid4()), account_id=str(uuid4()), usage="ACTIVE",
+                                         purpose=purpose, source_revision="rev-2", observed_at="2026-12-21T10:00:00Z")
+            data["events"][0]["transaction"] = transaction
         if key == "UCV-AT-011":
             line = data["events"][0]
             web = dict(line, channel="web", channel_session_id="web", owner_epoch=2)
