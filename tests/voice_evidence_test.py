@@ -93,8 +93,10 @@ def takeover_events(links, refs, simulated):
               actor_id="assistant-a", response_id="response-a")
     fenced = dict(ai, takeover_event_id="taken", current_owner_epoch=1,
                   status="diagnostic", code="stale_owner_epoch_fenced", dispatched=False,
-                  worker_log_ref=refs["worker_log"], negative_result_ref=refs["negative_result"],
+                  worker_log_ref=refs["worker_log"], negative_result_ref=refs["negative_result"])
+    counts = dict(response_id=ai["response_id"], operation_ref=links["operation_ref"],
                   reply_calls=0, operation_calls=0)
+    operation = dict(call_id="call-a", business_operation_key="travel:late:1")
     return [
         dict(ai, event_type="response_started", event_id="started", sequence=1,
              state="AI_ACTIVE", status="ok"),
@@ -107,9 +109,10 @@ def takeover_events(links, refs, simulated):
         dict(text, event_type="TAKEOVER", event_id="taken", sequence=4, mode="HUMAN",
              owner_revision=1, claim_event_id="claimed"),
         dict(fenced, event_type="audio_output", event_id="late-audio", sequence=5,
-             playback_allowed=False),
+             playback_allowed=False, worker_snapshot=dict(counts, event_id="late-audio")),
         dict(fenced, event_type="tool_proposal", event_id="late-tool", sequence=6,
-             side_effect="MUTATE", call_id="call-a", business_operation_key="travel:late:1",
+             side_effect="MUTATE", **operation,
+             worker_snapshot=dict(counts, event_id="late-tool", **operation),
              operation_receipt_ref=refs["operation_receipt"]),
     ]
 

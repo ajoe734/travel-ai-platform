@@ -112,11 +112,27 @@ def test_takeover_integrity(tmp_path, receipt, index, field, value, issue):
     ("owner_revision", 1), ("reply_owner_epoch", 4), ("current_owner_epoch", 4),
     ("takeover_event_id", "other"), ("code", "OWNER_CHANGED"), ("status", "ok"),
     ("worker_log_ref", "other"), ("negative_result_ref", "other"),
-    ("dispatched", True), ("dispatched", 0), ("reply_calls", 1),
-    ("operation_calls", 1), ("operation_calls", False), ("reply_calls", -1),
+    ("dispatched", True), ("dispatched", 0),
 ])
 def test_late_fence(tmp_path, receipt, index, field, value):
     row = receipt["events"][index]
     row[field] = value
-    invalid = field if field in ("dispatched", "reply_calls", "operation_calls") else "owner_fence"
+    invalid = field if field == "dispatched" else "owner_fence"
     reject(tmp_path, receipt, f"{row['event_type']}.invalid_{invalid}")
+
+
+@pytest.mark.parametrize("index", [4, 5])
+@pytest.mark.parametrize("field,value", [
+    ("event_id", "other"), ("response_id", "other"), ("operation_ref", "other"),
+    ("reply_calls", 1), ("operation_calls", 1), ("operation_calls", False), ("reply_calls", -1),
+])
+def test_worker_snapshot(tmp_path, receipt, index, field, value):
+    row = receipt["events"][index]
+    row["worker_snapshot"][field] = value
+    reject(tmp_path, receipt, row["event_type"] + ".invalid_worker_snapshot")
+
+
+@pytest.mark.parametrize("field", ["call_id", "business_operation_key"])
+def test_unrelated_zero_count(tmp_path, receipt, field):
+    receipt["events"][5][field] = "unrelated"
+    reject(tmp_path, receipt, "tool_proposal.invalid_worker_snapshot")

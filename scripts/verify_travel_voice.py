@@ -36,7 +36,7 @@ response_started 保存 AI 原始版本，transfer_result 保存閘道接通結�
 文字 INBOX CLAIM 摘錄 Thread 經 REQUEST、QUEUE 後的租約，TAKEOVER 為 Case 接手。
 owner_epoch 為閘道版本，reply_owner_epoch 為 Thread 版本，owner_revision 為 Case 版本。
 晚到音訊與寫入各保留原版本及閘道回傳 current_owner_epoch。worker_log_ref 對應
-整段旅程的派送紀錄，reply_calls、operation_calls 為該舊回覆及其所有寫入鍵
+整段旅程的派送紀錄，worker_snapshot 以事件、回覆及工具呼叫鍵對回拒絕結果，reply_calls、operation_calls 為該舊回覆及其所有寫入鍵
 截至各次拒絕的累計外送次數。operation_receipt_ref 指查核紀錄，不表示已執行。
 UCV-AT-006 使用三筆去識別摘要，依 Thread sequence 判序。event_type 在此標示
 語音 TOOL_RECEIPT、同一通話 DISCONNECTED 快照與文字 receipt.lookup。
@@ -416,7 +416,7 @@ def check_reconciliation(events, refs):
 
 FENCE_FIELDS = {"response_id", "actor_id", "takeover_event_id", "current_owner_epoch",
                 "status", "code", "dispatched", "worker_log_ref", "negative_result_ref",
-                "reply_calls", "operation_calls"}
+                "worker_snapshot"}
 TAKEOVER_FIELDS = {
     "response_started": {"response_id", "actor_id", "state", "status"},
     "transfer_result": {"state", "connected_evidence_ref", "owner_epoch_before"},
@@ -439,8 +439,8 @@ def check_takeover(events, refs):
                 valid = type(value) is int and value > 0
             elif field in ("owner_epoch", "owner_epoch_before", "current_owner_epoch", "owner_revision"):
                 valid = type(value) is int and value >= 0
-            elif field in ("operation_calls", "reply_calls"):
-                valid = type(value) is int and value == 0
+            elif field == "worker_snapshot":
+                valid = isinstance(value, dict)
             elif field in ("dispatched", "playback_allowed"):
                 valid = value is False
             else:
@@ -487,6 +487,12 @@ def check_takeover(events, refs):
 
     # ingest_media_event 在派送前攔截舊版本。OWNER_CHANGED 屬另一條當代工具守門路徑。
     for row in (audio, tool):
+        operation = ({"call_id": tool["call_id"], "business_operation_key": tool["business_operation_key"]}
+                     if row is tool else {})
+        if not exact_snapshot(row["worker_snapshot"], event_id=row.get("event_id"),
+                              response_id=start["response_id"], operation_ref=start.get("operation_ref"),
+                              reply_calls=0, operation_calls=0, **operation):
+            issues.append(row["event_type"] + ".invalid_worker_snapshot")
         if (any(row[k] != start[k] for k in ("response_id", "actor_id", "owner_epoch",
                                              "reply_owner_epoch", "owner_revision"))
                 or row["takeover_event_id"] != takeover.get("event_id")
