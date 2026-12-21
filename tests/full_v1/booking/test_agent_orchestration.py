@@ -46,7 +46,7 @@ def run(monkeypatch):
     history["sessions"][2]["case"] = case
     for event in history["events"]:
         event["case"] = case
-    state = dict(service=svc, history=history, now=SENT_AT, read_tool=Mock())
+    state = dict(conn=conn, service=svc, history=history, now=SENT_AT, read_tool=Mock())
     writes = []
     db_execute = conn.execute.side_effect
     session = Mock()
@@ -367,3 +367,33 @@ def test_background_booking_lookup_projects_original_receipt(run, monkeypatch):
     assert writes[-1]["result"]["receipt"]["id"] == execution.record_attempt.call_args.kwargs["attempt_id"]
     assert writes[-1]["accepted"] == original["accepted"]
     assert connector.create_booking.call_count == connector.lookup_booking.call_count == 1
+
+
+@pytest.mark.parametrize("outcome, status", [("CONFIRMED", "SUCCEEDED"), ("REJECTED", "FAILED")])
+def test_pending_booking_webhook_projects_terminal_receipt(run, monkeypatch, outcome, status):
+    turn, switch, state, writes, connector, execution, task = run
+    connector.create_booking.return_value = Pending("external", task["business_key"], "WAIT", ("ev",), SENT_AT)
+    turn({"tool": "booking.propose"})
+    original = writes[0]
+    monkeypatch.setattr(thread_receipts.execution_repository, "accepted_thread_operation",
+                        lambda *a, **kw: (thread_receipts.payload_hash(original["result"]), original))
+    waiting = dict(task, status="WAITING", lease_fence_token=1)
+    execution.get_execution_task.side_effect = [waiting]
+    execution.acquire_lease.return_value = dict(waiting, lease_fence_token=2)
+    inbox = booking.service.outbox_inbox_repository
+    monkeypatch.setattr(inbox, "record_inbound_event",
+                        Mock(return_value=inbox.InboxOutcome(inbox.InboxOutcome.CREATED, None)))
+    monkeypatch.setattr(inbox, "mark_inbox_processed", Mock())
+    booking.service.work_repository.create_completion_evidence.return_value = {"id": ref(91)["id"]}
+    result = state["service"].process_booking_webhook(
+        state["conn"], tenant_id=booking.TENANT, task_id=task["id"], event_id=ref(92)["id"],
+        producer="supplier", source_event_id="event-1", outcome=outcome, external_ref="external", now=LATER)
+    assert result["applied"]
+    assert [w["result"]["status"] for w in writes] == ["ACCEPTED", "PENDING", status]
+    assert writes[-1]["accepted"] == original["accepted"]
+    if outcome == "CONFIRMED":
+        assert writes[-1]["result"]["evidence_ref"]["id"] == ref(91)["id"]
+    switch(True)
+    assert turn({"tool": "receipt.lookup"}) == writes[-1]["result"]
+    assert connector.create_booking.call_count == 1
+    connector.lookup_booking.assert_not_called()
