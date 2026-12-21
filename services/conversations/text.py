@@ -546,6 +546,13 @@ def prepare_text_ai_reply_event(
     _require_pos_int(owner_epoch, "owner_epoch")
     _require_timestamp(occurred_at, "occurred_at")
     _require_timestamp(received_at, "received_at")
+    # `received_at` describes the inbound/outbound event, not the instant at
+    # which this reply is authorized.  It is therefore safe as the legacy
+    # event-time default only when no Proposal is being consumed.  A proposal
+    # reference must be checked against a caller-supplied server clock so an
+    # old queued event cannot make an expired proposal appear current.
+    if proposal is not None and now is None:
+        raise ReplyAuthorizationError("proposal reply requires explicit trusted now")
     effective_now = received_at if now is None else _require_timestamp(now, "now")
     if type(retention) is not str or retention not in RETENTIONS:
         raise EnvelopeValidationError(f"unsupported retention policy: {retention!r}")

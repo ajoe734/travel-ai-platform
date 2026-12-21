@@ -107,6 +107,32 @@ def test_proposal_reply_rejects_expired_revoked_or_missing_snapshot_without_even
         assert reply["thread"] == original_thread
 
 
+def test_proposal_reply_rejects_same_expired_snapshots_at_trusted_clock_boundary_without_event():
+    reply, trusted = _reply_and_scope()
+    expired = dict(trusted["proposal"], expires_at=LATER)
+    trusted.update(proposal=expired, current_proposal=deepcopy(expired))
+    original_thread = deepcopy(reply["thread"])
+
+    assert trusted["proposal"] == trusted["current_proposal"]
+    with pytest.raises((ValueError, ReplyAuthorizationError)):
+        prepare_text_ai_reply_event(**dict(reply, **trusted, now=LATER))
+    assert reply["thread"] == original_thread
+
+
+def test_proposal_reply_rejects_missing_clock_despite_old_received_at_without_event():
+    reply, trusted = _reply_and_scope()
+    expired = dict(trusted["proposal"], expires_at=LATER)
+    trusted.update(proposal=expired, current_proposal=deepcopy(expired))
+    old_reply = dict(reply, occurred_at=NOW, received_at=NOW)
+    old_reply.pop("now")
+    original_thread = deepcopy(old_reply["thread"])
+
+    assert trusted["proposal"] == trusted["current_proposal"]
+    with pytest.raises(ReplyAuthorizationError, match="explicit trusted now"):
+        prepare_text_ai_reply_event(**dict(old_reply, **trusted))
+    assert old_reply["thread"] == original_thread
+
+
 def test_current_proposal_is_preserved_and_plain_reply_needs_no_snapshot():
     reply, trusted = _reply_and_scope()
     result = prepare_text_ai_reply_event(**dict(reply, **trusted))
