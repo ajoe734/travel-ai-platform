@@ -98,34 +98,40 @@ def read_lease_operation_evidence(
             or attempt["tenant_id"] != tenant_id or _uuid(attempt["id"]) != attempt["id"]):
         raise ValueError("attempt must be a tenant-scoped ref")
     rejected = _unverified(tenant_id, thread_id, event_id)
+    resulting_epoch = expected_epoch + 1
 
+    # 用呼叫端已知的 expected_epoch／resulting_epoch 做 join 鍵，不對 payload 的
+    # JSON 欄位直接 ::bigint；payload 本身的數值改在下方以純 Python 嚴格核對，
+    # 格式不符只會回傳未驗證，不會讓目前交易因無效轉型而中止、無法續用。
     rows = conn.execute(
         """SELECT e.payload,
-                  after.owner_epoch, after.state, after.owner_id::text, after.handoff_attempt::text,
+                  after.state, after.owner_id::text, after.handoff_attempt::text,
                   after.accepted_evidence::text, after.connected_evidence::text,
-                  before.owner_epoch, before.state, before.owner_id::text
+                  before.state, before.owner_id::text, before.handoff_attempt::text
            FROM outbox_event e
            LEFT JOIN reply_lease after
                 ON after.tenant_id = e.tenant_id AND after.thread_id = e.aggregate_id
-               AND after.owner_epoch = (e.payload ->> 'owner_epoch')::bigint
+               AND after.owner_epoch = %s
            LEFT JOIN reply_lease before
                 ON before.tenant_id = after.tenant_id AND before.thread_id = after.thread_id
-               AND before.owner_epoch = after.owner_epoch - 1
+               AND before.owner_epoch = %s
            WHERE e.tenant_id = %s AND e.aggregate_type = 'Thread' AND e.aggregate_id = %s
              AND e.event_type = 'Thread.LeaseEvent' AND e.payload ->> 'event_id' = %s
            LIMIT 2""",
-        (tenant_id, thread_id, event_id),
+        (resulting_epoch, expected_epoch, tenant_id, thread_id, event_id),
     ).fetchall()
     if len(rows) != 1:
         return rejected
-    (payload, after_epoch, after_state, after_owner, after_attempt, accepted, connected,
-     before_epoch, before_state, before_owner) = rows[0]
+    (payload, after_state, after_owner, after_attempt, accepted, connected,
+     before_state, before_owner, before_attempt) = rows[0]
     actor = _ref(tenant_id, actor_id)
     if (not isinstance(payload, dict) or payload.get("event_id") != event_id
             or payload.get("kind") != kind or payload.get("actor") != actor
-            or payload.get("attempt") != attempt or payload.get("owner_epoch") != expected_epoch + 1
-            or after_epoch != expected_epoch + 1 or before_epoch != expected_epoch
-            or after_attempt != attempt["id"]):
+            or payload.get("attempt") != attempt or payload.get("owner_epoch") != resulting_epoch
+            or after_attempt != attempt["id"] or before_attempt != attempt["id"]
+            or payload.get("state") != after_state
+            or payload.get("accepted") != _ref(tenant_id, accepted)
+            or payload.get("connected") != _ref(tenant_id, connected)):
         return rejected
     if kind == "CLAIM":
         if (before_state not in _CLAIM_WAITING_STATES or after_state != "HUMAN_ACTIVE"
@@ -138,5 +144,5 @@ def read_lease_operation_evidence(
             return rejected
     return LeaseOperationEvidence(
         tenant_id, thread_id, event_id, True, kind=kind, actor=actor,
-        attempt=attempt, expected_epoch=expected_epoch, resulting_epoch=after_epoch, state=after_state,
+        attempt=attempt, expected_epoch=expected_epoch, resulting_epoch=resulting_epoch, state=after_state,
     )
