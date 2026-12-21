@@ -10,7 +10,7 @@ from tests.db.full_v1_execution.test_thread_lease import start
 from tests.db.full_v1_schema.test_thread import grant, inbound, ref, room, stores, uid
 
 
-def test_thread_cancel_rolls_back_lost_channel_and_replays_once(conn, stores):
+def prepare(conn, stores, purpose="CANCEL"):
     actor, x, _ = stores
     tenant = x["store"]
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
@@ -18,10 +18,20 @@ def test_thread_cancel_rolls_back_lost_channel_and_replays_once(conn, stores):
         thread = lease["thread"]["id"]
         owner = lease["owner"]["id"]
         source = Source(owner, conn)
-        source.changes.update(amount=0)
+        payment = None
+        if purpose == "REFUND":
+            payment = uid()
+            conn.execute("""INSERT INTO payment (tenant_id,id,order_id,collector_account,environment,
+                         currency,currency_scale_ref,captured_amount_minor_units,external_transaction_id)
+                         VALUES (%s,%s,%s,'mock-collector','MOCK','TWD','iso4217-TWD',1800,'original')""",
+                         (tenant, payment, x["order"]))
+        else:
+            source.changes.update(amount=0)
+        if purpose == "RESCHEDULE":
+            source.changes.update(available=True, new_slot="tomorrow", original_price=1800, new_price=1800)
         sid, account, conversation = room(conn, x, "LINE", thread, [x["case"]])
         link = grant(conn, x, sid, conversation, source.subject["actor_id"])
-        link.update(purpose="CANCEL", identity_grant=ref(x, uid()),
+        link.update(purpose=purpose, identity_grant=ref(x, uid()),
                     challenge=dict(link["challenge"], challenge=ref(x, uid())))
         issue_grant(conn, link, session_id=sid)
         event = dict(inbound(x, sid, 1), identity_grant=link["identity_grant"])
@@ -33,12 +43,21 @@ def test_thread_cancel_rolls_back_lost_channel_and_replays_once(conn, stores):
                  channel_identity=link["identity"]["channel_identity"], link_revision=1,
                  identity_grant=link["identity_grant"], owner=lease["owner"], owner_epoch=1,
                  owner_revision=0, work=ref(x, x["work"]), work_revision=1, case_revision=1,
-                 resource=link["resource"], purpose="CANCEL", demand_revision=1)
+                 resource=link["resource"], purpose=purpose, demand_revision=1)
         source.approved = Aftercare(source, source).preview(
-            conn, actor=owner, order_id=x["order"], work_id=x["work"], operation="CANCEL", option="standard")
+            conn, actor=owner, order_id=x["order"], work_id=x["work"], operation=purpose, payment_id=payment, option="standard")
     selected = RemedySelection(b, source.approved["id"], source.approved["hash"], "v1")
     execution = dict(schema_version="1.0", tenant_id=tenant, scope="EXECUTION", case=b["case"],
                      work=b["work"], owner_revision=0, owner=dict(actor_kind="AI_AGENT", actor_id=owner))
+
+    return source, selected, execution
+
+
+def test_thread_cancel_rolls_back_lost_channel_and_replays_once(conn, stores):
+    actor, x, _ = stores
+    source, selected, execution = prepare(conn, stores)
+    b = selected.binding
+    tenant, thread, owner = x["store"], b["thread"]["id"], source.actor
 
     def submit(enabled):
         return submit_remedy(conn, authority=source, provider=source, selected=selected, store_actor=actor,
@@ -86,3 +105,93 @@ def test_thread_cancel_rolls_back_lost_channel_and_replays_once(conn, stores):
                                WHERE tenant_id=%s AND work_id=%s""", (tenant, x["work"])).fetchall() == [
             (first["id"], source.calls[0][1], "UNKNOWN")]
     assert [method for method, _ in source.calls] == ["submit"]
+
+
+@pytest.mark.parametrize("purpose", ["CANCEL", "REFUND", "RESCHEDULE"])
+@pytest.mark.parametrize("initial", ["TIMEOUT", "PENDING"])
+def test_agent_aftercare_restart(conn, stores, app_database_url, purpose, initial):
+    from dataclasses import replace
+    from db.repository import db
+    from services.aftercare.service import operation_key
+    from services.aftercare.thread_tools import RemedyRuntime
+    from services.conversations.agent import View, run_turn
+    from services.conversations.context import read_tool_receipts
+
+    actor, x, _ = stores
+    source, chosen, owner = prepare(conn, stores, purpose)
+    b = chosen.binding
+    tenant, plan = x["store"], source.approved["plan"]
+    key = operation_key(plan["order"], purpose, plan["source"])
+    name = "aftercare." + purpose.lower()
+    tool = name + ".propose"
+    proposal = dict(schema_version="1.1", tenant_id=tenant, binding=b, proposal=ref(x, chosen.preview),
+                    proposal_revision=1, request_hash=chosen.digest, expires_at=plan["source"]["expires_at"],
+                    output=dict(tool=tool))
+    origin = dict(schema_version="1.0", tenant_id=tenant, source=ref(x, x["source"]), account=ref(x, x["account"]),
+                  scope=ref(x, tenant), external_ref="mock", observed_at="2026-01-01T00:00:00Z",
+                  source_revision="1", usage="ACTIVE", purpose=purpose)
+    operation = dict(schema_version="1.0", tenant_id=tenant, actor=owner["owner"], ownership=owner,
+                     task=ref(x, uid()), resource=b["resource"], target_revision=plan["order"]["revision"],
+                     demand_revision=1, operation=name, business_key=key, request_hash=chosen.digest,
+                     policy_version="v1", source=origin)
+    store = dict(tenant_id=tenant, actor_id=actor)
+
+    def turn(connection, binding, request, reload):
+        def read(c):
+            rows = read_tool_receipts(c, binding)
+            return View(binding, [], [] if rows else [proposal], rows, operation if not rows else None)
+
+        return run_turn(transaction=lambda: full_v1.store_transaction(connection, **store), read=read,
+                        model=lambda context: dict(tool=request), holder="test",
+                        aftercare=RemedyRuntime(connection, actor, source, source, reload))
+
+    def valid(c, binding):
+        return chosen, owner, True
+
+    for wrong in [(chosen, owner, False), (replace(chosen, policy_version="v2"), owner, True),
+                  (chosen, dict(owner, owner_revision=1), True)]:
+        with pytest.raises((ValueError, PermissionError)):
+            turn(conn, b, tool, lambda c, binding: wrong)
+    with full_v1.store_transaction(conn, **store):
+        assert not read_tool_receipts(conn, b)
+        assert not conn.execute("SELECT 1 FROM remedy_action WHERE business_key=%s", (key,)).fetchone()
+    assert source.calls == []
+    source.replies = [initial, "SUCCEEDED"]
+    result = turn(conn, b, tool, valid)
+    assert result["status"] == ("UNKNOWN" if initial == "TIMEOUT" else "PENDING")
+    assert result["operation"] == name and result["task"] == operation["task"]
+    with db.connect(app_database_url) as fresh:
+        source.conn = fresh
+        with full_v1.store_transaction(fresh, **store):
+            sid, _, conversation = room(fresh, x, "VOICE", b["thread"]["id"], [x["case"]])
+            link = grant(fresh, x, sid, conversation, source.subject["actor_id"])
+            link.update(purpose=purpose, identity_grant=ref(x, uid()),
+                        challenge=dict(link["challenge"], challenge=ref(x, uid())))
+            issue_grant(fresh, link, session_id=sid)
+            voice = dict(b, thread_revision=3, session=ref(x, sid), conversation=ref(x, conversation),
+                         identity_grant=link["identity_grant"], channel_identity=link["identity"]["channel_identity"])
+            assert read_tool_receipts(fresh, voice)[0].result == result
+        assert turn(fresh, voice, tool, valid) == result
+        assert source.calls == [("submit", key)]
+        if initial == "TIMEOUT":
+            with pytest.raises(PermissionError):
+                turn(fresh, voice, "receipt.lookup", lambda c, binding: (None, owner, False))
+            assert source.calls == [("submit", key)]
+        final = turn(fresh, voice, "receipt.lookup", valid)
+        assert final["binding"] == b and final["business_key"] == key
+        if initial == "TIMEOUT":
+            assert final["status"] == "SUCCEEDED"
+            assert source.calls == [("submit", key), ("lookup", key)]
+            voice["thread_revision"] += 1
+        else:
+            assert final == result and source.calls == [("submit", key)]
+        with full_v1.store_transaction(fresh, **store):
+            assert read_tool_receipts(fresh, voice)[0].result == final
+            assert fresh.execute("""SELECT id::text,state FROM remedy_action WHERE tenant_id=%s
+                                  AND business_key=%s""", (tenant, key)).fetchall() == [
+                                      (operation["task"]["id"], final["status"])]
+            if purpose == "REFUND":
+                assert fresh.execute("""SELECT refunded_amount_minor_units,reserved_amount_minor_units
+                                      FROM payment WHERE tenant_id=%s AND id=%s AND order_id=%s""",
+                                     (tenant, plan["order"]["payment"]["id"], x["order"])).fetchone() == (
+                                         (60, 0) if initial == "TIMEOUT" else (0, 60))
