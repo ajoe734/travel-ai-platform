@@ -453,12 +453,12 @@ def check_row(row, spec, sha, prepared, cache, bindings, json_claims, directory)
             evidence = []
         required = DEVICE_EVIDENCE[row["id"]]
         allowed = {item for values in DEVICE_EVIDENCE.values() for item in values}
-        counts = Counter(item for item in evidence if item in required)
+        counts = Counter(item for item in evidence if isinstance(item, str) and item in required)
         issues.extend(f"missing_external_evidence_{item}" for item in required if not counts[item])
         issues.extend(f"duplicate_external_evidence_{item}" for item in required if counts[item] > 1)
         if not valid_list:
             issues.append("invalid_external_evidence")
-        elif any(item not in allowed for item in evidence):
+        elif any(not isinstance(item, str) or item not in allowed for item in evidence):
             issues.append("invalid_external_evidence")
         if issues:
             return "external_pending", issues, None
