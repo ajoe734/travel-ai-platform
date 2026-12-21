@@ -162,9 +162,10 @@ class GatewayStore:
                 conn.execute("""UPDATE voice_playback SET status='INTERRUPTED'
                                 WHERE tenant_id=%s AND session_id=%s AND status IN ('QUEUED','PLAYING')""",
                              (event.tenant_id, route.session_id))
-            elif event.kind in ("disconnected", "reconnecting"):
+            # 人工接通已關閉 AI 通話，後續媒體事件仍須寫入 outbox。
+            elif event.kind in ("disconnected", "reconnecting") and session["status"] != "CLOSED":
                 self.voice.disconnect_session(conn, **local)
-            elif event.kind == "ended":
+            elif event.kind == "ended" and session["status"] != "CLOSED":
                 self.voice.close_session(conn, **local)
             elif event.kind == "tool_proposal":
                 outcome = result["result"]
