@@ -3902,6 +3902,229 @@ class MediaContractTest(unittest.TestCase):
             )
         self.assertEqual(tamper_ctx.exception.code, "RECEIPT_BINDING_MISMATCH")
 
+    def test_receipt_and_in_flight_data_snapshots_survive_mutations_and_reconnect_and_reject_uncopyable_data(
+        self,
+    ) -> None:
+        """F24: media receipt, in-flight, reconnect reuse, callbacks, and uncopyable data isolation."""
+        orig_exec = self.gw._catalogs[CAT].registration.executor
+        seen_calls: list[str] = []
+        nested_in_flight: list[dict] = []
+        cbs: list = []
+        self.gw._catalogs[CAT].callback_sink = lambda cb: (
+            cb.payload.update({"mutated_by_sink": True}),
+            cbs.append(cb),
+        )
+        mode = "nested"
+
+        def exec_f24(req: ToolExecutionRequest) -> ToolExecutionResult:
+            seen_calls.append(req.trusted_context.provider_call_id)
+            base = orig_exec(req)
+            if mode == "nested":
+                return replace(
+                    base,
+                    data={
+                        "detail": {
+                            "party_size": req.arguments.get("party_size"),
+                            "tags": ["media", "ok"],
+                        }
+                    },
+                )
+            if mode == "in_flight":
+                nested = self.gw.ingest_media_event(
+                    make_event(
+                        event_id="f24-inf-e2",
+                        seq=4,
+                        kind="tool_proposal",
+                        call_id="f24-inf-c2",
+                        gen=2,
+                        payload={
+                            "tool_name": "media.update_order",
+                            "arguments": {"party_size": 5},
+                            "business_operation_key": "media:f24:inf",
+                        },
+                    )
+                )
+                nested_in_flight.append(nested)
+                nested["result"]["data"]["in_flight"] = False
+                inf_rec = self.gw.get_operation_receipt(
+                    tenant_id=TENANT,
+                    catalog_id=CAT,
+                    operation_ref=nested["result"]["operation_ref"],
+                )
+                self.assertEqual(inf_rec.data, {"in_flight": True})
+                inf_rec.data["in_flight"] = "tampered"
+                self.assertEqual(
+                    self.gw.get_operation_receipt(
+                        tenant_id=TENANT,
+                        catalog_id=CAT,
+                        operation_ref=nested["result"]["operation_ref"],
+                    ).data,
+                    {"in_flight": True},
+                )
+                return replace(base, data={"detail": {"party_size": 5, "tags": ["final"]}})
+            # mode == "uncopyable": bypass __post_init__ with a threading.Lock inside data
+            object.__setattr__(base, "data", {"lock": threading.Lock()})
+            return base
+
+        self.gw._catalogs[CAT].registration = replace(
+            self.gw._catalogs[CAT].registration, executor=exec_f24
+        )
+
+        # 1. Keyed write op across disconnect -> reconnect (gen=1 -> gen=2)
+        r1 = self.gw.ingest_media_event(
+            make_event(
+                event_id="f24-m-e1",
+                seq=1,
+                kind="tool_proposal",
+                call_id="f24-m-c1",
+                gen=1,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 4},
+                    "business_operation_key": "media:f24:1",
+                },
+            )
+        )
+        self.assertEqual(r1["status"], "ok")
+        op_ref = r1["result"]["operation_ref"]
+        r1["result"]["data"]["detail"]["party_size"] = 99
+        r1["result"]["data"]["detail"]["tags"].append("corrupted")
+
+        rec_before = self.gw.get_operation_receipt(
+            tenant_id=TENANT, catalog_id=CAT, operation_ref=op_ref
+        )
+        self.assertEqual(rec_before.data, {"detail": {"party_size": 4, "tags": ["media", "ok"]}})
+        rec_before.data["detail"]["party_size"] = 77
+        rec_before.data["detail"]["tags"].clear()
+
+        self.gw.disconnect_session(
+            tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1", now=T0 + timedelta(seconds=10)
+        )
+        self.gw.reconnect_session(
+            tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1", now=T0 + timedelta(seconds=11)
+        )
+        r2 = self.gw.ingest_media_event(
+            make_event(
+                event_id="f24-m-e2",
+                seq=2,
+                kind="tool_proposal",
+                call_id="f24-m-c2",
+                gen=2,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 4},
+                    "business_operation_key": "media:f24:1",
+                },
+            )
+        )
+        self.assertEqual(r2["status"], "reused")
+        self.assertFalse(r2["dispatched"])
+        self.assertEqual(r2["result"]["data"], {"detail": {"party_size": 4, "tags": ["media", "ok"]}})
+        r2["result"]["data"]["detail"]["tags"].append("after-reuse")
+        self.assertEqual(
+            self.gw.get_operation_receipt(
+                tenant_id=TENANT, catalog_id=CAT, operation_ref=op_ref
+            ).data,
+            {"detail": {"party_size": 4, "tags": ["media", "ok"]}},
+        )
+        idem = self.gw._idempotency.get(TENANT, CAT, "MOCK", "media.update_order", "media:f24:1")
+        assert idem is not None
+        self.assertEqual(idem.result.data, {"detail": {"party_size": 4, "tags": ["media", "ok"]}})
+        self.assertEqual(seen_calls, ["f24-m-c1"])
+
+        # 2. Callback payloads mutated by sink or query do not affect stored callbacks
+        stored_cbs = self.gw.list_callbacks(
+            tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"
+        )
+        self.assertTrue(stored_cbs)
+        self.assertTrue(all("mutated_by_sink" not in cb.payload for cb in stored_cbs))
+        stored_cbs[0].payload["mutated_by_caller"] = True
+        stored_cbs_again = self.gw.list_callbacks(
+            tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"
+        )
+        self.assertNotIn("mutated_by_caller", stored_cbs_again[0].payload)
+
+        # 3. In-flight reentrant snapshot isolation
+        mode = "in_flight"
+        r_inf = self.gw.ingest_media_event(
+            make_event(
+                event_id="f24-inf-e1",
+                seq=3,
+                kind="tool_proposal",
+                call_id="f24-inf-c1",
+                gen=2,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 5},
+                    "business_operation_key": "media:f24:inf",
+                },
+            )
+        )
+        self.assertEqual(nested_in_flight[0]["status"], "in_flight")
+        self.assertEqual(r_inf["status"], "ok")
+        self.assertEqual(r_inf["result"]["data"], {"detail": {"party_size": 5, "tags": ["final"]}})
+        self.assertEqual(
+            self.gw.get_operation_receipt(
+                tenant_id=TENANT,
+                catalog_id=CAT,
+                operation_ref=nested_in_flight[0]["result"]["operation_ref"],
+            ).data,
+            {"detail": {"party_size": 5, "tags": ["final"]}},
+        )
+
+        # 4. Uncopyable data via __post_init__ bypass fails closed, clears _in_flight_keys, records UNKNOWN
+        mode = "uncopyable"
+        cbs_before = len(
+            self.gw.list_callbacks(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+        )
+        with self.assertRaises(OperationConflictError) as uncopy_ctx:
+            self.gw.ingest_media_event(
+                make_event(
+                    event_id="f24-uncopy-e1",
+                    seq=5,
+                    kind="tool_proposal",
+                    call_id="f24-uncopy-c1",
+                    gen=2,
+                    payload={
+                        "tool_name": "media.update_order",
+                        "arguments": {"party_size": 6},
+                        "business_operation_key": "media:f24:uncopy",
+                    },
+                )
+            )
+        self.assertEqual(uncopy_ctx.exception.code, "EXECUTOR_RESULT_MISMATCH")
+        new_cbs = self.gw.list_callbacks(
+            tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1"
+        )[cbs_before:]
+        self.assertFalse(any(cb.event_type == "tool_result_submitted" for cb in new_cbs))
+        mismatch_cbs = [cb for cb in new_cbs if cb.event_type == "tool_result_mismatch_unknown"]
+        self.assertEqual(len(mismatch_cbs), 1)
+        self.assertEqual(mismatch_cbs[0].payload["mismatches"], ["data:not_copyable"])
+        self.assertNotIn(
+            (TENANT, CAT, "MOCK", "media.update_order", "media:f24:uncopy"),
+            self.gw._in_flight_keys,
+        )
+        calls_before_retry = len(seen_calls)
+        r_uncopy_retry = self.gw.ingest_media_event(
+            make_event(
+                event_id="f24-uncopy-e2",
+                seq=6,
+                kind="tool_proposal",
+                call_id="f24-uncopy-c2",
+                gen=2,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 6},
+                    "business_operation_key": "media:f24:uncopy",
+                },
+            )
+        )
+        self.assertEqual(r_uncopy_retry["status"], "reused")
+        self.assertFalse(r_uncopy_retry["dispatched"])
+        self.assertEqual(r_uncopy_retry["result"]["outcome"], "unknown")
+        self.assertEqual(r_uncopy_retry["result"]["error_code"], "EXECUTOR_RESULT_MISMATCH")
+        self.assertEqual(len(seen_calls), calls_before_retry)
+
 
 if __name__ == "__main__":
     unittest.main()

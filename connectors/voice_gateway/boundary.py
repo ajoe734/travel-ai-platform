@@ -76,6 +76,7 @@ from .types import (
     TrustedExecutionContext,
     VerificationTier,
     VoiceSessionRecord,
+    deep_snapshot_dict,
     validate_business_operation_key,
     validate_deadline_ms,
 )
@@ -244,6 +245,43 @@ def _parse_iso(value: str) -> datetime:
     return datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
 
 
+def _clone_tool_result(
+    result: ToolExecutionResult, *, correlation_ref: str | None = None
+) -> ToolExecutionResult:
+    """Return an independent deep-snapshotted copy of a ToolExecutionResult."""
+    return ToolExecutionResult(
+        tool_name=result.tool_name,
+        outcome=result.outcome,
+        correlation_ref=result.correlation_ref if correlation_ref is None else correlation_ref,
+        operation_ref=result.operation_ref,
+        business_operation_key=result.business_operation_key,
+        reconciliation_token=result.reconciliation_token,
+        data=deep_snapshot_dict(result.data),
+        error_code=result.error_code,
+        error_message=result.error_message,
+        retryable=result.retryable,
+        evidence_refs=tuple(result.evidence_refs),
+        source_connection_generation=result.source_connection_generation,
+        schema_version=result.schema_version,
+    )
+
+
+def _clone_callback_record(cb: CallbackRecord) -> CallbackRecord:
+    """Return an independent deep-snapshotted copy of a CallbackRecord."""
+    return CallbackRecord(
+        callback_id=cb.callback_id,
+        tenant_id=cb.tenant_id,
+        catalog_id=cb.catalog_id,
+        voice_session_id=cb.voice_session_id,
+        callback_endpoint_ref=cb.callback_endpoint_ref,
+        event_type=cb.event_type,
+        correlation_ref=cb.correlation_ref,
+        occurred_at=cb.occurred_at,
+        payload=deep_snapshot_dict(cb.payload),
+        schema_version=cb.schema_version,
+    )
+
+
 def _to_operation_result(result: ToolExecutionResult, observed_at: str):
     if result.outcome is ToolOutcome.PENDING:
         return Pending(
@@ -274,7 +312,7 @@ def _to_operation_result(result: ToolExecutionResult, observed_at: str):
         )
     return Succeeded(
         external_reference=result.operation_ref or result.correlation_ref,
-        data=result.data,
+        data=deep_snapshot_dict(result.data),
         evidence_refs=result.evidence_refs or (f"ev:{result.correlation_ref}",),
         observed_at=observed_at,
     )
@@ -316,10 +354,15 @@ def _build_mismatch_detail(
     return _truncate_error_message(detail)
 
 
-def _find_executor_result_mismatches(result: Any, req: ToolExecutionRequest) -> list[str]:
-    """Verify first-received executor result contract and correlation without echoing untrusted values."""
+def _validate_and_snapshot_executor_result(
+    result: Any, req: ToolExecutionRequest
+) -> tuple[list[str], ToolExecutionResult | None]:
+    """Verify first-received executor result contract and return an independent deep snapshot.
+
+    Uses only fixed reason tokens so untrusted executor values never leak across catalogs.
+    """
     if not isinstance(result, ToolExecutionResult):
-        return ["result:invalid_type"]
+        return ["result:invalid_type"], None
     mismatches: list[str] = []
     if not isinstance(result.schema_version, str) or result.schema_version != GATEWAY_SCHEMA_VERSION:
         mismatches.append("schema_version:unsupported_version")
@@ -339,8 +382,14 @@ def _find_executor_result_mismatches(result: Any, req: ToolExecutionRequest) -> 
         not isinstance(result.reconciliation_token, str) or not result.reconciliation_token.strip()
     ):
         mismatches.append("reconciliation_token:invalid_value")
+    data_snapshot: dict[str, Any] | None = None
     if not isinstance(result.data, dict) or not all(isinstance(k, str) for k in result.data):
         mismatches.append("data:invalid_value")
+    else:
+        try:
+            data_snapshot = deep_snapshot_dict(result.data)
+        except Exception:
+            mismatches.append("data:not_copyable")
     if result.error_code is not None and (
         not isinstance(result.error_code, str) or not result.error_code.strip()
     ):
@@ -360,6 +409,32 @@ def _find_executor_result_mismatches(result: Any, req: ToolExecutionRequest) -> 
         or result.source_connection_generation != req.trusted_context.connection_generation
     ):
         mismatches.append("source_connection_generation:mismatch")
+    if mismatches or data_snapshot is None:
+        return mismatches, None
+    try:
+        snapshot_result = ToolExecutionResult(
+            tool_name=result.tool_name,
+            outcome=result.outcome,
+            correlation_ref=result.correlation_ref,
+            operation_ref=result.operation_ref,
+            business_operation_key=result.business_operation_key,
+            reconciliation_token=result.reconciliation_token,
+            data=data_snapshot,
+            error_code=result.error_code,
+            error_message=result.error_message,
+            retryable=result.retryable,
+            evidence_refs=tuple(result.evidence_refs),
+            source_connection_generation=result.source_connection_generation,
+            schema_version=result.schema_version,
+        )
+    except Exception:
+        return ["result:invalid_snapshot"], None
+    return [], snapshot_result
+
+
+def _find_executor_result_mismatches(result: Any, req: ToolExecutionRequest) -> list[str]:
+    """Verify first-received executor result contract and correlation without echoing untrusted values."""
+    mismatches, _ = _validate_and_snapshot_executor_result(result, req)
     return mismatches
 
 
@@ -560,7 +635,7 @@ class VoiceGatewayBoundary(Connector):
             business_operation_key=business_operation_key,
             request_hash=req_hash,
             source_connection_generation=source_connection_generation,
-            result=result,
+            result=_clone_tool_result(result),
         )
 
     def _update_dispatch_receipt(
@@ -602,7 +677,7 @@ class VoiceGatewayBoundary(Connector):
                 "RECEIPT_BINDING_MISMATCH",
                 "dispatch receipt does not match original operation binding",
             )
-        self._dispatch_receipts[key] = replace(existing, result=result)
+        self._dispatch_receipts[key] = replace(existing, result=_clone_tool_result(result))
 
     def _has_operation_alias_collision(
         self,
@@ -638,7 +713,7 @@ class VoiceGatewayBoundary(Connector):
                 tenant_id=tenant_id,
                 catalog_id=catalog_id,
                 execution_ref=execution_ref,
-                result=result,
+                result=_clone_tool_result(result),
             )
 
     def _lookup_operation_receipt(
@@ -653,7 +728,7 @@ class VoiceGatewayBoundary(Connector):
                 raise TenantIsolationError("CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant")
             if dispatch_entry.catalog_id != catalog_id:
                 raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
-            return dispatch_entry.result
+            return _clone_tool_result(dispatch_entry.result)
         alias_entry = self._operations.get((tenant_id, catalog_id, operation_ref))
         if alias_entry is not None:
             if alias_entry.tenant_id != tenant_id:
@@ -661,7 +736,7 @@ class VoiceGatewayBoundary(Connector):
             if alias_entry.catalog_id != catalog_id:
                 raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
             target = self._dispatch_receipts.get((tenant_id, catalog_id, alias_entry.execution_ref))
-            return target.result if target is not None else alias_entry.result
+            return _clone_tool_result(target.result if target is not None else alias_entry.result)
         for other_tenant, other_catalog, other_ref in self._dispatch_receipts:
             if other_ref == operation_ref:
                 if other_tenant != tenant_id:
@@ -753,12 +828,12 @@ class VoiceGatewayBoundary(Connector):
             event_type=event_type,
             correlation_ref=correlation_ref,
             occurred_at=_iso(now),
-            payload=dict(payload),
+            payload=deep_snapshot_dict(payload),
         )
         self._callbacks.append(cb)
         if catalog.callback_sink is not None:
             try:
-                catalog.callback_sink(cb)
+                catalog.callback_sink(_clone_callback_record(cb))
             except Exception as exc:
                 self._callback_delivery_failures.append(
                     {
@@ -773,7 +848,7 @@ class VoiceGatewayBoundary(Connector):
                         "occurred_at": cb.occurred_at,
                     }
                 )
-        return cb
+        return _clone_callback_record(cb)
 
     # ------------------------------------------------------------------
     # Session admission, connect, reconnect, disconnect
@@ -1346,7 +1421,7 @@ class VoiceGatewayBoundary(Connector):
                     if event.call_id is not None
                     else (event.response_id if event.response_id is not None else event.event_id)
                 ),
-                payload=dict(event.payload),
+                payload=deep_snapshot_dict(event.payload),
                 now=current,
             )
             return {"status": "error_recorded", "dispatched": False}
@@ -1531,7 +1606,7 @@ class VoiceGatewayBoundary(Connector):
                         req_hash,
                     )
                     original_result = cached.result
-                    correlated_result = replace(original_result, correlation_ref=call_id)
+                    correlated_result = _clone_tool_result(original_result, correlation_ref=call_id)
                     if idem_key in self._in_flight_keys:
                         return {
                             "status": "in_flight",
@@ -1600,7 +1675,7 @@ class VoiceGatewayBoundary(Connector):
             )
             req = ToolExecutionRequest(
                 tool_name=tool_name,
-                arguments=dict(arguments),
+                arguments=deep_snapshot_dict(arguments),
                 trusted_context=ctx,
                 deadline_ms=deadline_ms,
             )
@@ -1754,8 +1829,8 @@ class VoiceGatewayBoundary(Connector):
             raise
 
         if not timed_out:
-            mismatches = _find_executor_result_mismatches(result, req)
-            if mismatches:
+            mismatches, snapshot_result = _validate_and_snapshot_executor_result(result, req)
+            if mismatches or snapshot_result is None:
                 mismatch_detail = _build_mismatch_detail(req, mismatches)
                 op_ref_unknown: str | None = None
                 rec_token_unknown: str | None = None
@@ -1820,6 +1895,7 @@ class VoiceGatewayBoundary(Connector):
                     now=now,
                 )
                 raise OperationConflictError("EXECUTOR_RESULT_MISMATCH", mismatch_detail)
+            result = snapshot_result
 
         # Finalize receipt & idempotency result BEFORE emitting any callbacks so sink failures cannot cause re-execution.
         external_op_ref = result.operation_ref
@@ -2279,7 +2355,7 @@ class VoiceGatewayBoundary(Connector):
         if voice_session_id is not None:
             self._require_session(tenant_id, catalog_id, voice_session_id)
         return tuple(
-            cb
+            _clone_callback_record(cb)
             for cb in self._callbacks
             if cb.tenant_id == tenant_id
             and cb.catalog_id == catalog_id
@@ -2297,7 +2373,7 @@ class VoiceGatewayBoundary(Connector):
         if voice_session_id is not None:
             self._require_session(tenant_id, catalog_id, voice_session_id)
         return tuple(
-            dict(entry)
+            deep_snapshot_dict(entry)
             for entry in self._callback_delivery_failures
             if entry["tenant_id"] == tenant_id
             and entry["catalog_id"] == catalog_id

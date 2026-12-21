@@ -2511,6 +2511,382 @@ class DualCatalogIsolationTest(unittest.TestCase):
         self.assertEqual(rec_b.tool_name, "travel.submit_request")
         self.assertEqual(rec_b.data["offer"], "offer-b1")
 
+    def test_receipt_data_snapshot_isolated_from_query_retry_and_shared_executor_scratch(self) -> None:
+        """F24: receipt, alias, idempotency, first/reused responses, and query never expose mutable data."""
+        from dataclasses import replace
+        from typing import Any
+
+        # 1. Exact Codex F24 probe 1: mutating get_operation_receipt().data must not pollute retries or receipts
+        r1 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f24-p1-e1",
+                sequence=1,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:aaaa",
+                call_id="f24-p1-c1",
+            )
+        )
+        self.assertEqual(r1["status"], "ok")
+        self.assertTrue(r1["dispatched"])
+        exec_ref_a1 = self.calls_a[0].trusted_context.execution_ref
+
+        rec_ext = self.gw.get_operation_receipt(
+            tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref="op_alpha_1"
+        )
+        rec_ext.data["item"] = "bbbb"
+        rec_int = self.gw.get_operation_receipt(
+            tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref=exec_ref_a1
+        )
+        self.assertEqual(rec_int.data["item"], "aaaa")
+        rec_int.data["item"] = "bbbb_internal"
+
+        r2 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f24-p1-e2",
+                sequence=2,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:aaaa",
+                call_id="f24-p1-c2",
+            )
+        )
+        self.assertEqual(r2["status"], "reused")
+        self.assertFalse(r2["dispatched"])
+        self.assertEqual(r2["result"]["data"]["item"], "aaaa")
+        r2["result"]["data"]["item"] = "cccc"
+
+        self.assertEqual(
+            self.gw.get_operation_receipt(
+                tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref="op_alpha_1"
+            ).data["item"],
+            "aaaa",
+        )
+        self.assertEqual(
+            self.gw.get_operation_receipt(
+                tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref=exec_ref_a1
+            ).data["item"],
+            "aaaa",
+        )
+        r3 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="f24-p1-e3",
+                sequence=3,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:aaaa",
+                call_id="f24-p1-c3",
+            )
+        )
+        self.assertEqual(r3["status"], "reused")
+        self.assertFalse(r3["dispatched"])
+        self.assertEqual(r3["result"]["data"]["item"], "aaaa")
+        self.assertEqual(len(self.calls_a), 1)
+
+        # 2. Direct ToolExecutionResult.to_dict() deep copy isolation on nested dict/list
+        sample_res = ToolExecutionResult(
+            tool_name="alpha.reserve_slot",
+            outcome=ToolOutcome.OK,
+            correlation_ref="f24-direct",
+            operation_ref="op_direct",
+            business_operation_key="order:direct:1",
+            reconciliation_token=None,
+            data={"detail": {"item": "aaaa", "tags": ["a", "init"]}},
+            error_code=None,
+            error_message=None,
+            retryable=False,
+            evidence_refs=("ev:direct:1",),
+            source_connection_generation=1,
+        )
+        dumped = sample_res.to_dict()
+        dumped["data"]["detail"]["item"] = "edited"
+        dumped["data"]["detail"]["tags"].append("mutated")
+        self.assertEqual(sample_res.data, {"detail": {"item": "aaaa", "tags": ["a", "init"]}})
+
+        # 3. Exact Codex F24 probe 2: shared scratch dict across dual catalogs + nested dict/list mutations
+        gw2 = VoiceGatewayBoundary()
+        calls_a2: list[ToolExecutionRequest] = []
+        calls_b2: list[ToolExecutionRequest] = []
+        shared: dict[str, Any] = {}
+
+        def exec_a2(req: ToolExecutionRequest) -> ToolExecutionResult:
+            calls_a2.append(req)
+            shared.clear()
+            shared["detail"] = {"item": req.arguments["item_code"], "tags": ["a", "init"]}
+            base = ToolExecutionResult(
+                tool_name=req.tool_name,
+                outcome=ToolOutcome.OK,
+                correlation_ref=req.trusted_context.provider_call_id,
+                operation_ref=f"op_alpha_{len(calls_a2)}",
+                business_operation_key=req.trusted_context.business_operation_key,
+                reconciliation_token=None,
+                data={},
+                error_code=None,
+                error_message=None,
+                retryable=False,
+                evidence_refs=(f"ev:a2:{len(calls_a2)}",),
+                source_connection_generation=req.trusted_context.connection_generation,
+            )
+            if len(calls_a2) == 2:
+                # Bypass __post_init__ to ensure boundary first-receipt snapshot protects against raw aliasing
+                object.__setattr__(base, "data", shared)
+                return base
+            return replace(base, data=shared)
+
+        def exec_b2(req: ToolExecutionRequest) -> ToolExecutionResult:
+            calls_b2.append(req)
+            shared.clear()
+            shared["detail"] = {"item": req.arguments["offer_ref"], "tags": ["b", "init"]}
+            return ToolExecutionResult(
+                tool_name=req.tool_name,
+                outcome=ToolOutcome.OK,
+                correlation_ref=req.trusted_context.provider_call_id,
+                operation_ref=f"op_travel_{len(calls_b2)}",
+                business_operation_key=req.trusted_context.business_operation_key,
+                reconciliation_token=None,
+                data=shared,
+                error_code=None,
+                error_message=None,
+                retryable=False,
+                evidence_refs=(f"ev:b2:{len(calls_b2)}",),
+                source_connection_generation=req.trusted_context.connection_generation,
+            )
+
+        gw2.register_catalog(
+            CatalogRegistration(
+                catalog_id=CAT_A,
+                domain_namespace="synthetic.alpha",
+                allowed_tenant_ids=(TENANT_A,),
+                callback_endpoint_ref="cb://alpha/f24",
+                recording_policy_namespace="rec.alpha.f24",
+                transfer_queue_namespace="queue.alpha.f24",
+                tools=(
+                    ToolDefinition(
+                        name="alpha.reserve_slot",
+                        description="Reserve synthetic slot in catalog A",
+                        side_effect=ToolSideEffect.MUTATE,
+                        required_params=("item_code",),
+                    ),
+                ),
+                executor=exec_a2,
+            )
+        )
+        gw2.register_catalog(
+            CatalogRegistration(
+                catalog_id=CAT_B,
+                domain_namespace="synthetic.travel",
+                allowed_tenant_ids=(TENANT_B,),
+                callback_endpoint_ref="cb://travel/f24",
+                recording_policy_namespace="rec.travel.f24",
+                transfer_queue_namespace="queue.travel.f24",
+                tools=(
+                    ToolDefinition(
+                        name="travel.submit_request",
+                        description="Submit synthetic request in catalog B",
+                        side_effect=ToolSideEffect.MUTATE,
+                        required_params=("offer_ref",),
+                    ),
+                ),
+                executor=exec_b2,
+            )
+        )
+        grant_a2 = gw2.admit_session(
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-f24-a",
+            conversation_thread_id=uid(5001),
+            case_id=uid(5002),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            now=T0,
+        )
+        grant_b2 = gw2.admit_session(
+            tenant_id=TENANT_B,
+            catalog_id=CAT_B,
+            voice_session_id="sess-f24-b",
+            conversation_thread_id=uid(6001),
+            case_id=uid(6002),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            now=T0,
+        )
+        gw2.connect_media(
+            grant_token=grant_a2.grant_token,
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            voice_session_id="sess-f24-a",
+            media_start_payload=pbx_start("conn-f24-a"),
+            now=T0 + timedelta(seconds=1),
+        )
+        gw2.connect_media(
+            grant_token=grant_b2.grant_token,
+            tenant_id=TENANT_B,
+            catalog_id=CAT_B,
+            voice_session_id="sess-f24-b",
+            media_start_payload=pbx_start("conn-f24-b"),
+            now=T0 + timedelta(seconds=1),
+        )
+
+        ra1 = gw2.ingest_media_event(
+            make_tool_event(
+                event_id="f24-p2-a1",
+                sequence=1,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-f24-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:aaaa",
+                call_id="f24-p2-ca1",
+            )
+        )
+        exec_ref_a2_1 = calls_a2[0].trusted_context.execution_ref
+        self.assertEqual(ra1["result"]["data"], {"detail": {"item": "aaaa", "tags": ["a", "init"]}})
+        # Mutate first return nested dict and list
+        ra1["result"]["data"]["detail"]["item"] = "edited"
+        ra1["result"]["data"]["detail"]["tags"].append("mutated")
+
+        rec_a_after_edit = gw2.get_operation_receipt(
+            tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref="op_alpha_1"
+        )
+        self.assertEqual(rec_a_after_edit.data, {"detail": {"item": "aaaa", "tags": ["a", "init"]}})
+        rec_a_after_edit.data["detail"]["item"] = "edited_receipt"
+        rec_a_after_edit.data["detail"]["tags"].append("mutated_receipt")
+
+        # Catalog B overwrites the shared scratch dict with its own independent key and operation_ref
+        rb1 = gw2.ingest_media_event(
+            make_tool_event(
+                event_id="f24-p2-b1",
+                sequence=1,
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                session_id="sess-f24-b",
+                tool_name="travel.submit_request",
+                arguments={"offer_ref": "bbbb"},
+                business_operation_key="order:travel:bbbb",
+                call_id="f24-p2-cb1",
+            )
+        )
+        self.assertEqual(rb1["status"], "ok")
+        self.assertEqual(rb1["result"]["data"], {"detail": {"item": "bbbb", "tags": ["b", "init"]}})
+
+        # Catalog A receipt (external & internal), idempotency Succeeded.data, and retry stay "aaaa"
+        self.assertEqual(
+            gw2.get_operation_receipt(
+                tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref="op_alpha_1"
+            ).data,
+            {"detail": {"item": "aaaa", "tags": ["a", "init"]}},
+        )
+        self.assertEqual(
+            gw2.get_operation_receipt(
+                tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref=exec_ref_a2_1
+            ).data,
+            {"detail": {"item": "aaaa", "tags": ["a", "init"]}},
+        )
+        idem_a = gw2._idempotency.get(TENANT_A, CAT_A, "MOCK", "alpha.reserve_slot", "order:mine:aaaa")
+        assert idem_a is not None
+        self.assertEqual(idem_a.result.data, {"detail": {"item": "aaaa", "tags": ["a", "init"]}})
+
+        ra2 = gw2.ingest_media_event(
+            make_tool_event(
+                event_id="f24-p2-a2",
+                sequence=2,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-f24-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:aaaa",
+                call_id="f24-p2-ca2",
+            )
+        )
+        self.assertEqual(ra2["status"], "reused")
+        self.assertFalse(ra2["dispatched"])
+        self.assertEqual(ra2["result"]["data"], {"detail": {"item": "aaaa", "tags": ["a", "init"]}})
+        ra2["result"]["data"]["detail"]["item"] = "edited_retry"
+        ra2["result"]["data"]["detail"]["tags"].append("mutated_retry")
+
+        ra3 = gw2.ingest_media_event(
+            make_tool_event(
+                event_id="f24-p2-a3",
+                sequence=3,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-f24-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:aaaa",
+                call_id="f24-p2-ca3",
+            )
+        )
+        self.assertEqual(ra3["status"], "reused")
+        self.assertFalse(ra3["dispatched"])
+        self.assertEqual(ra3["result"]["data"], {"detail": {"item": "aaaa", "tags": ["a", "init"]}})
+        self.assertEqual(len(calls_a2), 1)
+        self.assertEqual(len(calls_b2), 1)
+
+        # Catalog B remains intact as well
+        self.assertEqual(
+            gw2.get_operation_receipt(
+                tenant_id=TENANT_B, catalog_id=CAT_B, operation_ref="op_travel_1"
+            ).data,
+            {"detail": {"item": "bbbb", "tags": ["b", "init"]}},
+        )
+
+        # 4. object.__setattr__ bypass in executor A still cannot poison receipt when shared scratch is overwritten
+        ra_bypass = gw2.ingest_media_event(
+            make_tool_event(
+                event_id="f24-p2-a-bypass",
+                sequence=4,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-f24-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "xxxx"},
+                business_operation_key="order:mine:xxxx",
+                call_id="f24-p2-ca-bypass",
+            )
+        )
+        self.assertEqual(ra_bypass["status"], "ok")
+        self.assertEqual(ra_bypass["result"]["data"], {"detail": {"item": "xxxx", "tags": ["a", "init"]}})
+        shared.clear()
+        shared["detail"] = {"item": "poisoned", "tags": ["evil"]}
+        self.assertEqual(
+            gw2.get_operation_receipt(
+                tenant_id=TENANT_A, catalog_id=CAT_A, operation_ref="op_alpha_2"
+            ).data,
+            {"detail": {"item": "xxxx", "tags": ["a", "init"]}},
+        )
+        ra_bypass_retry = gw2.ingest_media_event(
+            make_tool_event(
+                event_id="f24-p2-a-bypass-retry",
+                sequence=5,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-f24-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "xxxx"},
+                business_operation_key="order:mine:xxxx",
+                call_id="f24-p2-ca-bypass-retry",
+            )
+        )
+        self.assertEqual(ra_bypass_retry["status"], "reused")
+        self.assertFalse(ra_bypass_retry["dispatched"])
+        self.assertEqual(
+            ra_bypass_retry["result"]["data"], {"detail": {"item": "xxxx", "tags": ["a", "init"]}}
+        )
+        self.assertEqual(len(calls_a2), 2)
+        self.assertEqual(len(calls_b2), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

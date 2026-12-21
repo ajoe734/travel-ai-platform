@@ -8,6 +8,7 @@ tool names, and NO database or network I/O.
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -145,6 +146,45 @@ def validate_deadline_ms(value: Any) -> None:
         raise ValueError("deadline_ms must be between 1 and 30000")
 
 
+def _deep_snapshot_value(value: Any, _memo: dict[int, Any]) -> Any:
+    """Recursively build an isolated snapshot, neutralizing mutable container aliases."""
+    if value is None or isinstance(value, (str, int, float, bool, bytes)):
+        return value
+    obj_id = id(value)
+    if obj_id in _memo:
+        return _memo[obj_id]
+    if isinstance(value, dict):
+        out: dict[Any, Any] = {}
+        _memo[obj_id] = out
+        for k, v in value.items():
+            out[_deep_snapshot_value(k, _memo)] = _deep_snapshot_value(v, _memo)
+        return out
+    if isinstance(value, list):
+        out_list: list[Any] = []
+        _memo[obj_id] = out_list
+        for item in value:
+            out_list.append(_deep_snapshot_value(item, _memo))
+        return out_list
+    if type(value) is tuple:
+        placeholder = object()
+        _memo[obj_id] = placeholder
+        items = tuple(_deep_snapshot_value(item, _memo) for item in value)
+        _memo[obj_id] = items
+        return items
+    if isinstance(value, set):
+        out_set: set[Any] = set()
+        _memo[obj_id] = out_set
+        for item in value:
+            out_set.add(_deep_snapshot_value(item, _memo))
+        return out_set
+    return copy.deepcopy(value, _memo)
+
+
+def deep_snapshot_dict(mapping: dict[str, Any]) -> dict[str, Any]:
+    """Return an independent plain dict deep copy of mapping."""
+    return _deep_snapshot_value(mapping, {})
+
+
 @dataclass(frozen=True)
 class ToolDefinition:
     """Domain-neutral declaration of a single injectable tool."""
@@ -262,13 +302,20 @@ class ToolExecutionRequest:
             raise ValueError(f"schema_version must equal {GATEWAY_SCHEMA_VERSION!r}")
         if not isinstance(self.tool_name, str) or not _TOOL_NAME_RE.fullmatch(self.tool_name):
             raise ValueError("invalid tool_name")
+        if not isinstance(self.arguments, dict) or not all(isinstance(k, str) for k in self.arguments):
+            raise ValueError("arguments must be a dict with string keys")
+        try:
+            args_snapshot = deep_snapshot_dict(self.arguments)
+        except Exception as exc:
+            raise ValueError("arguments must be deep-copyable") from exc
+        object.__setattr__(self, "arguments", args_snapshot)
         validate_deadline_ms(self.deadline_ms)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "tool_name": self.tool_name,
-            "arguments": dict(self.arguments),
+            "arguments": deep_snapshot_dict(self.arguments),
             "trusted_context": self.trusted_context.to_dict(),
             "deadline_ms": self.deadline_ms,
         }
@@ -303,6 +350,11 @@ class ToolExecutionResult:
         _require_optional_nonblank(self.reconciliation_token, "reconciliation_token")
         if not isinstance(self.data, dict) or not all(isinstance(k, str) for k in self.data):
             raise ValueError("data must be a dict with string keys")
+        try:
+            data_snapshot = deep_snapshot_dict(self.data)
+        except Exception as exc:
+            raise ValueError("data must be deep-copyable") from exc
+        object.__setattr__(self, "data", data_snapshot)
         _require_optional_nonblank(self.error_code, "error_code")
         if self.error_message is not None and (
             not isinstance(self.error_message, str) or len(self.error_message) > 1000
@@ -325,7 +377,7 @@ class ToolExecutionResult:
             "operation_ref": self.operation_ref,
             "business_operation_key": self.business_operation_key,
             "reconciliation_token": self.reconciliation_token,
-            "data": dict(self.data),
+            "data": deep_snapshot_dict(self.data),
             "error_code": self.error_code,
             "error_message": self.error_message,
             "retryable": self.retryable,
@@ -524,6 +576,10 @@ class CallbackRecord:
     payload: dict[str, Any]
     schema_version: str = GATEWAY_SCHEMA_VERSION
 
+    def __post_init__(self) -> None:
+        if isinstance(self.payload, dict):
+            object.__setattr__(self, "payload", deep_snapshot_dict(self.payload))
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
@@ -535,7 +591,7 @@ class CallbackRecord:
             "event_type": self.event_type,
             "correlation_ref": self.correlation_ref,
             "occurred_at": self.occurred_at,
-            "payload": dict(self.payload),
+            "payload": deep_snapshot_dict(self.payload),
         }
 
 
@@ -626,5 +682,5 @@ class MediaEventEnvelope:
             "kind": self.kind,
             "occurred_at": self.occurred_at,
             "payload_hash": self.payload_hash,
-            "payload": dict(self.payload),
+            "payload": deep_snapshot_dict(self.payload),
         }
