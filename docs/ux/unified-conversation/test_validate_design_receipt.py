@@ -502,6 +502,16 @@ class TestValidateDesignReceipt(unittest.TestCase):
                     self.assertFalse(report["acceptance_boundaries"]["v1_at_047_credited"])
                     self.assertFalse(report["acceptance_boundaries"]["v1_at_060_credited"])
 
+                    # Drive the same value through the formal CLI entry point
+                    # (subprocess over stdin, not just the direct function call)
+                    # so the type-confusion rejection is proven for the path
+                    # Codex/CI actually invokes, not only the library function.
+                    cli_report = self._stdin_report(receipt, root, 1)
+                    self.assertEqual(cli_report["status"], "REJECTED")
+                    cli_codes = _error_codes(cli_report)
+                    self.assertIn("INVALID_MOBILE_SCALED_DESKTOP_ONLY_FLAG", cli_codes)
+                    self.assertNotIn("MOBILE_SCALED_DESKTOP_ONLY", cli_codes)
+
             # Boolean True must still be rejected via the dedicated MOBILE_SCALED_DESKTOP_ONLY
             # code (not the type-confusion code), and boolean False must still pass.
             true_receipt = _make_complete_synthetic_receipt(self.baseline, root)
@@ -511,12 +521,16 @@ class TestValidateDesignReceipt(unittest.TestCase):
             true_codes = _error_codes(true_report)
             self.assertIn("MOBILE_SCALED_DESKTOP_ONLY", true_codes)
             self.assertNotIn("INVALID_MOBILE_SCALED_DESKTOP_ONLY_FLAG", true_codes)
+            true_cli_codes = _error_codes(self._stdin_report(true_receipt, root, 1))
+            self.assertIn("MOBILE_SCALED_DESKTOP_ONLY", true_cli_codes)
+            self.assertNotIn("INVALID_MOBILE_SCALED_DESKTOP_ONLY_FLAG", true_cli_codes)
 
             false_receipt = _make_complete_synthetic_receipt(self.baseline, root)
             false_receipt["viewports"]["mobile_scaled_desktop_only"] = False
             false_report = vdr.validate_receipt(false_receipt, self.baseline, repo_root=root)
             self.assertEqual(false_report["status"], "VALID_COMPLETE")
             self.assertEqual(false_report["errors"], [])
+            self.assertEqual(self._stdin_report(false_receipt, root, 0)["status"], "VALID_COMPLETE")
 
             # The field stays optional: omitting it entirely must not be treated as
             # an explicit non-boolean value, and pending receipts must keep their
@@ -526,6 +540,7 @@ class TestValidateDesignReceipt(unittest.TestCase):
             omitted_report = vdr.validate_receipt(omitted_receipt, self.baseline, repo_root=root)
             self.assertEqual(omitted_report["status"], "VALID_COMPLETE")
             self.assertEqual(omitted_report["errors"], [])
+            self.assertEqual(self._stdin_report(omitted_receipt, root, 0)["status"], "VALID_COMPLETE")
 
             pending_receipt = _make_honest_pending_receipt(self.baseline, minimal=True)
             pending_report = vdr.validate_receipt(pending_receipt, self.baseline, repo_root=root)
