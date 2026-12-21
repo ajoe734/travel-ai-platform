@@ -292,7 +292,7 @@ result = worker.dispatch_task(tenant_id, task_id, holder="ops", now=now)
 
 ## FV1-RECOVERY-CANARY-DEV-3　舊入口退役前覆核
 
-接回原卡 `FV1-RECOVERY-CANARY` 的 UCV-12「回復與舊入口退役」。依原稿 `20d55580c830a55f6616b92825ba7850fe0ca8d8` 的 [UCV-12](../collaboration/unified-conversation-implementation-tasks.md#ucv-12逐步啟用觀測回復與舊入口退役)，接續 #285 `579e4fff8c506419e16a47ce3a7d43690dfbe14d` 的日誌欄位與 #302 `61c0ff952063e26030b0a564e5817e04431f4393` 的發布停寫。**本版仍有直接 caller，沒有現場零流量證據，不可退役。** 跨渠道單一 owner 演練、現場取證、切換和刪除決定均留原卡。
+接回原卡 `FV1-RECOVERY-CANARY` 的 UCV-12「回復與舊入口退役」。依原稿 `20d55580c830a55f6616b92825ba7850fe0ca8d8` 的 [UCV-12](https://github.com/ajoe734/travel-ai-platform/blob/20d55580c830a55f6616b92825ba7850fe0ca8d8/docs/collaboration/unified-conversation-implementation-tasks.md#L162-L166)，接續 #285 `579e4fff8c506419e16a47ce3a7d43690dfbe14d` 的日誌欄位與 #302 `61c0ff952063e26030b0a564e5817e04431f4393` 的發布停寫。**本版仍有直接 caller，沒有現場零流量證據，不可退役。** 跨渠道單一 owner 演練、現場取證、切換和刪除決定均留原卡。
 
 ### 固定版本重查
 
