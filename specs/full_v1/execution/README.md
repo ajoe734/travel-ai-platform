@@ -335,3 +335,18 @@ exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本僅跑
 diff exit 0，仍見 RECEIPT_MISSING。#316 `8a920bfe2a3c1fe66858f276f51e412686834bfb`
 仍 OPEN。共用 AgentOutput、check_tool_result 尚未支援售後提案與收據，待 Supervisor 協調。
 context_policy、trusted_execution、durable_gap 既有未驗項沿用上節。未驗 hosted、真實整合或部署。
+
+### 2026-12-21 續驗｜context_policy、operation_once 同版提案的交易歸屬
+
+基線 `dd4e24c38ee0af1ba6af0367a9ac71fe05c77643`。原本每筆收據通過
+`check_tool_result` 後，`services/conversations/context.py::_accepted_receipts`
+只檢查 task 與 business_key 互相對應。兩者同時換掉時，同一 proposal 與
+proposal_revision 仍會指向兩筆交易。修正後在目前可見的收據內核對該版提案的唯一
+task，沿用原 task 對 business_key、request_hash 的檢查。這只驗證投影一致性，
+不能據此推論供應商實際只收到一次請求。
+
+- `e8b0d0ba83bfbe5aa44211e533e79643977849ec` 執行 `python -m pytest -q tests/full_v1/booking/test_agent_context.py -k accepted_proposal_revision --tb=short`，2 失敗、2 通過，exit 1。相同摘要與更換摘要兩種衝突都未拒絕。
+- `acb748364df36e7706328e1ba98258ac0b209600` 執行 `python -m pytest -q tests/full_v1/booking/test_agent_context.py --disable-warnings`，20 通過，exit 0。合成收據逐筆合法，兩種順序合併皆拒絕衝突。原筆 UNKNOWN 後補查成功、獨立提案皆保留兩張收據。
+- 同修正版沿用「檢查環境與界線」命令。六目錄與 ownership、knowledge 787 通過，三個 DB 目錄 206 略過（缺連線），均 exit 0。靜態檢查、inventory unittest、兩項 Node 檢查與 git diff --check 均 exit 0。#316 隔離副本合跑 test_agent_orchestration.py 和 test_travel_tools.py 共 55 通過，exit 0。
+- 同修正版 `python -m pytest tests --ignore=tests/db -q --disable-warnings --tb=short` 3541 通過、24 失敗，exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本只跑 tests/full_v1/voice/gateway_contract，32 通過、24 失敗，exit 1。兩份 FAILED 清單排序後 diff exit 0，皆見 RECEIPT_MISSING，待 connectors owner 核對。
+- trusted_execution 與 durable_gap 未驗項沿用前節。#316 `8a920bfe2a3c1fe66858f276f51e412686834bfb` 仍 OPEN，售後 AgentOutput、check_tool_result 仍待共用契約寫入者協調。未驗 hosted、真實服務或部署，未交審。
