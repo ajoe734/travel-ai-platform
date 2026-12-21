@@ -10,6 +10,7 @@ from connectors.errors import CapabilityUnavailableError
 from connectors.messaging import (
     CAPABILITY_DELIVERY_RECEIPT,
     CAPABILITY_READ_RECEIPT,
+    ChannelOptIn,
     EnvelopeValidationError,
     ReplayConflictError,
     ScopeMismatchError,
@@ -24,7 +25,9 @@ from connectors.types import (
     MerchantConsentState,
     OperationalAvailability,
 )
+from services.conversations.identity_resolution import Subject
 from services.conversations.text import (
+    TextSessionRecipientDirectory,
     TextThreadBinding,
     apply_text_delivery_receipt,
     ingest_text_inbound,
@@ -109,7 +112,27 @@ def _setup_thread_with_reply(adapter: TextChannelAdapter, *, session_num: int = 
         signature_ref="sig-in-1",
         content_ref_id=uid(501),
     )
-    inbound = ingest_text_inbound(adapter=adapter, envelope=inbound_env, binding=binding, event_id=INBOUND_EVENT_ID)
+    recipients = TextSessionRecipientDirectory()
+    inbound = ingest_text_inbound(
+        adapter=adapter,
+        envelope=inbound_env,
+        binding=binding,
+        event_id=INBOUND_EVENT_ID,
+        recipient_directory=recipients,
+    )
+    opt_in = ChannelOptIn(
+        tenant_id=adapter.tenant_id,
+        account_id=adapter.account_id,
+        environment=adapter.environment,
+        channel_type=adapter.channel_type,
+        external_actor_ref="user-1",
+        status="GRANTED",
+        purpose="CUSTOMER_REPLY",
+        evidence_ref_id=uid(950),
+        granted_at=NOW,
+        expires_at="2026-12-21T23:59:59Z",
+        external_inbox_ref=adapter.external_inbox_ref,
+    )
     reply = record_text_human_reply_event(
         adapter=adapter,
         thread=inbound.thread,
@@ -126,6 +149,8 @@ def _setup_thread_with_reply(adapter: TextChannelAdapter, *, session_num: int = 
         received_at=LATER,
         case_id=CASE_ID,
         content_ref_id=uid(502),
+        recipient_resolver=recipients,
+        channel_opt_in=opt_in,
         now=LATER,
     )
     return binding, reply.thread

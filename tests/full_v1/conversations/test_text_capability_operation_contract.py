@@ -14,6 +14,7 @@ from connectors.messaging import (
     CAPABILITY_OUTBOUND,
     CAPABILITY_READ_RECEIPT,
     OTA_MISSING_CAPABILITIES,
+    ChannelOptIn,
     EnvelopeValidationError,
     TextChannelAdapter,
     VerifiedDeliveryReceiptEnvelope,
@@ -42,6 +43,7 @@ from services.conversations.identity_resolution import (
 )
 from services.conversations.outbound import OrderTerms, ReplyAccess
 from services.conversations.text import (
+    TextSessionRecipientDirectory,
     TextThreadBinding,
     apply_text_delivery_receipt,
     ingest_text_inbound,
@@ -186,7 +188,20 @@ def _terms() -> OrderTerms:
     )
 
 
-def _ai_reply_kwargs(adapter: TextChannelAdapter, thread: dict, *, event_id: str = uid(402)) -> dict:
+def _ai_reply_kwargs(
+    adapter: TextChannelAdapter,
+    thread: dict,
+    *,
+    event_id: str = uid(402),
+    recipient_resolver: TextSessionRecipientDirectory | None = None,
+) -> dict:
+    if recipient_resolver is None:
+        recipient_resolver = TextSessionRecipientDirectory()
+        recipient_resolver.bind_inbound(
+            adapter=adapter,
+            envelope=_inbound_envelope(adapter),
+            binding=_binding(),
+        )
     subject = Subject(TENANT, adapter.channel_scope_id, "user-1")
     link = VerifiedLink(subject, "traveler-1", "proof-1")
     view = CaseView(TENANT, CASE_ID, "traveler-1", ("order-1",), ("work-1",))
@@ -217,6 +232,20 @@ def _ai_reply_kwargs(adapter: TextChannelAdapter, thread: dict, *, event_id: str
         "received_at": LATER,
         "order_id": "order-1",
         "content_ref_id": uid(502),
+        "recipient_resolver": recipient_resolver,
+        "channel_opt_in": ChannelOptIn(
+            tenant_id=adapter.tenant_id,
+            account_id=adapter.account_id,
+            environment=adapter.environment,
+            channel_type=adapter.channel_type,
+            external_actor_ref="user-1",
+            status="GRANTED",
+            purpose="ORDER_TERMS",
+            evidence_ref_id=uid(950),
+            granted_at=NOW,
+            expires_at="2026-12-21T23:59:59Z",
+            external_inbox_ref=adapter.external_inbox_ref,
+        ),
         "now": LATER,
     }
 
@@ -225,13 +254,17 @@ def _seed_threads() -> tuple[TextChannelAdapter, dict, dict, dict]:
     """建立含 inbound、outbound AI_RESPONSE、DELIVERED 的合成 WEB 主線。"""
     web = _adapter("WEB", default_text_capabilities("WEB"))
     binding = _binding()
+    recipients = TextSessionRecipientDirectory()
     inbound = ingest_text_inbound(
         adapter=web,
         envelope=_inbound_envelope(web),
         binding=binding,
         event_id=uid(401),
+        recipient_directory=recipients,
     )
-    ai_reply = prepare_text_ai_reply_event(**_ai_reply_kwargs(web, inbound.thread))
+    ai_reply = prepare_text_ai_reply_event(
+        **_ai_reply_kwargs(web, inbound.thread, recipient_resolver=recipients)
+    )
     delivered = apply_text_delivery_receipt(
         adapter=web,
         thread=ai_reply.thread,
@@ -350,6 +383,8 @@ def test_web_outbound_declared_read_reports_gap_and_rejects_formal_writes() -> N
         )
     assert exc_ai.value.capability_key == CAPABILITY_OUTBOUND
 
+    recipients = TextSessionRecipientDirectory()
+    recipients.bind_inbound(adapter=adapter, envelope=_inbound_envelope(adapter), binding=_binding())
     with pytest.raises(CapabilityUnavailableError) as exc_human:
         record_text_human_reply_event(
             adapter=adapter,
@@ -368,6 +403,20 @@ def test_web_outbound_declared_read_reports_gap_and_rejects_formal_writes() -> N
             visibility="traveler_visible",
             case_id=CASE_ID,
             content_ref_id=uid(521),
+            recipient_resolver=recipients,
+            channel_opt_in=ChannelOptIn(
+                tenant_id=adapter.tenant_id,
+                account_id=adapter.account_id,
+                environment=adapter.environment,
+                channel_type=adapter.channel_type,
+                external_actor_ref="user-1",
+                status="GRANTED",
+                purpose="CUSTOMER_REPLY",
+                evidence_ref_id=uid(951),
+                granted_at=NOW,
+                expires_at="2026-12-21T23:59:59Z",
+                external_inbox_ref=adapter.external_inbox_ref,
+            ),
             now=LATER,
         )
     assert exc_human.value.capability_key == CAPABILITY_OUTBOUND
