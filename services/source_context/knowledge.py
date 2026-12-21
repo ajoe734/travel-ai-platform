@@ -110,3 +110,59 @@ def search_work(request, *, session, selected, case_id, work_id, authorize, conn
     return search(request, tenant_id=selected.principal.tenant_id, environment=None,
                   current=current, scope_factory=ServerRetrievalScope,
                   retrieve=connector.retrieve, allow_evidence=allow_evidence)
+
+
+@dataclass(frozen=True)
+class RegisteredRetrieval:
+    """每次讀取以 StoreSession 重建 PG mapping store。不可跨交易保存 ctx。"""
+
+    session: object
+    selected: object
+    config: object
+    transport: object
+    capability: object
+    service_id: str
+    language: str
+
+    def _target(self, scope):
+        return replace(scope, service_id=self.service_id, language=self.language)
+
+    def list_mappings(self, scope):
+        with self.session.command(self.selected) as ctx:
+            return self._rows(ctx, scope)
+
+    def _rows(self, ctx, scope):
+        from services.source_context import ragflow_sync as sync
+
+        if (ctx.scope != self.selected or scope.tenant_id != ctx.tenant
+                or scope.store != dict(tenant_id=ctx.tenant, id=ctx.tenant)):
+            raise PermissionError("store")
+        sync._resolve_effective_actor_role(ctx.role, scope.actor_role)
+        _, instance, url, credential, _ = sync._resolve_retrieval_endpoint(
+            ctx, instance_id=self.config.instance_id, config=self.config,
+            credential_resolver=None, timeout_seconds=self.config.timeout_seconds)
+        if instance is None:
+            return []
+        return sync.PostgresRagflowMappingStore(
+            ctx, instance_id=instance, base_url=url, credential_ref=credential
+        ).list_mappings(scope)
+
+    def active_mappings(self, ctx, scope):
+        """在授權或追加引用的同一交易內重驗核准、同意、索引及來源版本。"""
+        from connectors.ragflow.retrieval import _mapping_scope_and_governance_reasons
+
+        target = self._target(scope)
+        rows = self._rows(ctx, target)
+        now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        return [m.to_dataset_mapping() for m in rows
+                if not _mapping_scope_and_governance_reasons(m, target, (now,))[0]
+                and m.indexed_document and not m.is_index_lagging()
+                and not m.provenance_mismatch_reasons()]
+
+    def retrieve(self, scope, query):
+        from connectors.ragflow import CAPABILITY_KNOWLEDGE_SEARCH, RagflowRetrievalConnector
+
+        connector = RagflowRetrievalConnector(
+            capabilities={CAPABILITY_KNOWLEDGE_SEARCH: self.capability},
+            config=self.config, mapping_store=self, transport=self.transport)
+        return connector.retrieve(self._target(scope), query)
