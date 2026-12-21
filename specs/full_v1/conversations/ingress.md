@@ -1,7 +1,8 @@
 # Full V1 共用 Channel Ingress
 
-本契約實作 UCV-06，並沿用 `inbox_event`、`inbox_event_conflict` 與
-`conversation_event` 的既有 schema；它不建立另一套文字或語音 inbox。正式入口是
+本契約實作 UCV-06 的 shared durable inbox 邊界，並沿用 `inbox_event`、
+`inbox_event_conflict` 與 `conversation_event` 的既有 schema；它不建立另一套文字或語音
+inbox。正式入口是
 `services.conversations.inbound.receive_inbound_message`。共用 transport 編排是
 `services.conversations.ingress.ChannelAdapter` 與
 `receive_verified_inbound`：文字與語音 adapter 都必須依序驗簽、正規化、解析可信帳號、
@@ -29,8 +30,13 @@ adapter 不得自行以記憶體去重或直接建立交易。
 
 ## 順序、投影與交付
 
-- canonical thread sequence 和 session channel sequence 由既有 conversation projection 維護；
-  `occurred_at` 的亂序來源不能回寫或覆蓋後來的 quote/proposal revision。
+- canonical thread sequence 和 session channel sequence 應由同一 durable source event 的
+  conversation projection 維護；`occurred_at` 的亂序來源不能回寫或覆蓋後來的
+  quote/proposal revision。**目前 shared receiver 只寫 durable inbox**：
+  `conversation_repository.append_event` 會以另一個 payload/hash 再次呼叫
+  `record_inbound_event`，故尚不可把它接到同一 source event。此落差不可由 adapter
+  的記憶體 sequence 或第二個 inbox 寫入掩蓋；需先將該 repository 納入同一單一寫入
+  scope，讓 canonical projection 取得既有 inbox id/raw capture。
 - channel adapter 只映射/驗證/持久化/ACK，不能呼叫 booking、payment、refund 或其他交易
   mutation。這些操作仍由 execution policy、grant 與 business operation key 管理。
 - `Conversation.CustomerReplyRequested` 與每次
@@ -51,7 +57,7 @@ adapter 不得自行以記憶體去重或直接建立交易。
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
 | `verified_ingress`：先驗證、持久化再 ACK | `services/conversations/ingress.py::{ChannelAdapter,receive_verified_inbound,receive_verified_text_inbound}`、`inbound.py::receive_inbound_message` | legacy text 改以 binding actor 進入 `store_transaction`；TEXT/VOICE synthetic adapter 共用 verify→normalize→account→persist→ACK，CONFLICT 永不 ACK | `/tmp/fv1-channels-ingress-venv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/delivery/ tests/full_v1/conversations/`，502 passed、Python 3.12，exit 0；`tests/full_v1/conversations/test_ingress.py` | adapter 真實簽章／語音 provider 與 hosted PG 未跑；本機未啟動服務。
-| `event_replay`：五欄 source key、hash 衝突、重啟與亂序 | `db/repository/outbox_inbox_repository.py::record_inbound_event`、`inbound.py`；migration 0005 unique/RLS/immutable trigger | 同 key/hash 回傳原 row；不同 hash append conflict 後 quarantine，不覆寫較新投影；新增正式 schema 的 TEXT/VOICE restart-equivalent replay/ACK 測試 | `tests/db/full_v1_conversations/test_inbound_receipt.py::test_shared_ingress_pg_replay_commits_before_ack`；本候選尚未在隔離 PG 執行 | 本 VM 沒有隔離 PG URL；並發、亂序不覆蓋 quote/proposal、跨渠道 canonical sequence 與舊 revision必須由同 SHA hosted DB CI 驗證，不能列為已通過。
+| `event_replay`：五欄 source key、hash 衝突、重啟與亂序 | `db/repository/outbox_inbox_repository.py::record_inbound_event`、`inbound.py::receive_inbound_message`；但 `db/repository/conversation_repository.py::append_event` 仍另寫 inbox，未在本卡 scope | 同 key/hash 回傳原 row；不同 hash append conflict 後 quarantine；TEXT/VOICE restart-equivalent inbox replay/ACK 已有正式-schema test。F2 最小重現則確認同一來源事件若再進 `append_event`，其 `raw_payload={"event_id": ...}`／`content_hash` 與 capture 不同，會進入第二個 dedupe 口徑，不能宣稱已有 canonical projection。 | 本輪 `/tmp/fv1-channels-ingress-venv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/conversations/test_ingress.py tests/full_v1/delivery/test_verified_ingress.py tests/full_v1/delivery/test_customer_reply_delivery.py`：24 passed、4 warnings、Python 3.12、exit 0；`tests/db/full_v1_conversations/test_inbound_receipt.py::test_shared_ingress_pg_replay_commits_before_ack` 是待 hosted PG probe。 | 本 VM 沒有隔離 PG URL；並發、亂序不覆蓋 quote/proposal、跨渠道 canonical sequence 與舊 revision **尚未實作/驗證**。需 Supervisor 將 `conversation_repository.py` 加入本 task 單一寫入 scope，重構為重用既有 inbox id/raw capture 後，再以同 SHA 執行 PG tests；不能以 hosted CI 或本文件宣稱通過。
 | `delivery_receipt`：response 與 attempt 分離，UNKNOWN 先查 | `durable.py::queue_customer_reply`、`delivery.py::submit_customer_reply` | queue intent 沒有 current grant/thread owner binding 時拒絕；同 attempt id 改為讀既有 immutable receipt、絕不再送 provider；UNKNOWN 僅走 receipt lookup/reconciliation event。 | `/tmp/fv1-channels-ingress-venv/bin/python -B -m pytest -p no:cacheprovider -q tests/full_v1/conversations/ tests/full_v1/delivery/ tests/db/full_v1_conversations/test_inbound_receipt.py tests/db/full_v1_delivery/test_customer_reply_delivery_pg.py`：502 passed、9 skipped、Python 3.12，exit 0；新增 `test_customer_reply_delivery_pg.py` 走正式 schema、app_role/RLS、grant、lease、attempt replay。 | 本 VM 無隔離 PostgreSQL，9 個 DB case（含新增兩例）skip；hosted 同 SHA 必跑。provider callback 為合成 callback，真實渠道及 production acceptance 交 `VOICE-E2E-TRAVEL-01`。
 
 本文件只記錄共用 ingress 邊界與可重跑的程式依據；不將歷史報告、mock 或 HTTP ACK
