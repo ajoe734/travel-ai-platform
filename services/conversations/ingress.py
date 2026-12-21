@@ -94,6 +94,100 @@ class VerifiedIngressResult:
 Acknowledgement = Callable[[InboundReceipt], None]
 
 
+@dataclass(frozen=True)
+class ChannelAccount:
+    """可信 verifier 所選出的單一 channel/account scope。
+
+    這個值只能由 adapter 的伺服器端帳號路由建立；它不是 provider
+    payload 中可自稱的 tenant、環境或 verified flag。
+    """
+
+    tenant_id: str
+    connector_account_id: str | None
+    environment: str | None
+    producer: str
+
+
+@dataclass(frozen=True)
+class NormalizedInbound:
+    """文字與語音 adapter 共用的耐久收件 capture。
+
+    ``occurred_at`` 是 provider event time，``received_at`` 是本服務收到
+    的時間；兩者絕不可互相覆寫。附件、音訊等內容只以 adapter 已驗證的
+    reference/hash/retention metadata 留在 ``raw_payload``，而非成為身分
+    或交易授權。
+    """
+
+    message: Any
+    raw_payload: dict[str, Any]
+    raw_hash: str
+    occurred_at: str
+    received_at: str
+
+
+class ChannelAdapter(Protocol):
+    """所有文字／語音 transport 的最小共用 ingress contract.
+
+    adapter 必須按此順序實作：驗簽、正規化、伺服器端帳號解析、共用
+    inbox 持久化、commit 後 ACK。它可在 ``persist_inbound`` 同一個交易
+    內追加自己的 canonical projection，但不得直接執行訂位、付款或退款。
+    """
+
+    def verify_signature(self, raw_event: object) -> object: ...
+
+    def normalize_event(self, verified_event: object) -> NormalizedInbound: ...
+
+    def resolve_channel_account(self, normalized: NormalizedInbound) -> ChannelAccount: ...
+
+    def persist_inbound(
+        self, conn: Any, *, normalized: NormalizedInbound, account: ChannelAccount,
+        resolver: IdentityResolver, inbox_event_id: str,
+    ) -> InboundReceipt: ...
+
+    def acknowledge_provider(self, receipt: InboundReceipt) -> None: ...
+
+
+def receive_verified_inbound(
+    conn: Any,
+    *,
+    adapter: ChannelAdapter,
+    raw_event: object,
+    resolver: IdentityResolver,
+    inbox_event_id: str,
+) -> InboundReceipt:
+    """執行跨文字／語音一致的 verify -> persist -> ACK 編排。
+
+    ``persist_inbound`` 必須使用 ``receive_inbound_message`` 與同一個
+    tenant transaction；本函式只在已成功持久化 CREATED 或同內容
+    DUPLICATE 後 ACK。衝突保留隔離證據、永不 ACK，以便 provider 查核。
+    """
+    for method in (
+        "verify_signature", "normalize_event", "resolve_channel_account",
+        "persist_inbound", "acknowledge_provider",
+    ):
+        if not callable(getattr(adapter, method, None)):
+            raise TypeError(f"channel adapter must provide {method}")
+    verified_event = adapter.verify_signature(raw_event)
+    normalized = adapter.normalize_event(verified_event)
+    if not isinstance(normalized, NormalizedInbound):
+        raise TypeError("channel adapter must return NormalizedInbound")
+    account = adapter.resolve_channel_account(normalized)
+    if not isinstance(account, ChannelAccount):
+        raise TypeError("channel adapter must return ChannelAccount")
+    if normalized.message.subject.tenant_id != account.tenant_id:
+        raise ScopeMismatchError("normalized inbound tenant does not match trusted account")
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        raise RuntimeError("verified ingress requires an idle connection for durable submission")
+    with db.tenant_transaction(conn, account.tenant_id):
+        receipt = adapter.persist_inbound(
+            conn, normalized=normalized, account=account, resolver=resolver,
+            inbox_event_id=inbox_event_id,
+        )
+    if receipt.outcome != "CONFLICT":
+        adapter.acknowledge_provider(receipt)
+    return receipt
+
+
 def receive_verified_text_inbound(
     conn: Any,
     *,

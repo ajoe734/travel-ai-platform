@@ -19,9 +19,13 @@ from connectors.messaging import (
 from db.repository import db, outbox_inbox_repository
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject, VerifiedLink
 from services.conversations.ingress import (
+    ChannelAccount,
+    NormalizedInbound,
     VerifiedTextIngress,
+    receive_verified_inbound,
     receive_verified_text_inbound,
 )
+from services.conversations.inbound import InboundReceipt
 from services.conversations.text import TextThreadBinding, ingest_text_inbound
 
 
@@ -216,6 +220,58 @@ def receive(
         previous_thread=previous_thread,
         event_id=event_id,
     )
+
+
+class SharedAdapter:
+    """Synthetic TEXT/VOICE adapter: the shared receiver owns ACK ordering."""
+
+    def __init__(self, *, channel: str, outcome: str = "CREATED"):
+        self.channel, self.outcome = channel, outcome
+        self.calls: list[str] = []
+
+    def verify_signature(self, raw_event):
+        self.calls.append("verify")
+        assert raw_event == {"untrusted": True}
+        return {"server_verified": True}
+
+    def normalize_event(self, verified_event):
+        self.calls.append("normalize")
+        assert verified_event == {"server_verified": True}
+        message = SimpleNamespace(subject=Subject(TENANT, f"{self.channel}:trusted", "customer"))
+        return NormalizedInbound(message, {"source": {"channel": self.channel}}, "a" * 64,
+                                 "2026-12-21T09:59:00Z", NOW)
+
+    def resolve_channel_account(self, normalized):
+        self.calls.append("account")
+        return ChannelAccount(TENANT, ACCOUNT_A, "MOCK", f"trusted-{self.channel.lower()}")
+
+    def persist_inbound(self, conn, *, normalized, account, resolver, inbox_event_id):
+        self.calls.append("persist")
+        assert account.producer == f"trusted-{self.channel.lower()}"
+        assert normalized.occurred_at < normalized.received_at
+        return InboundReceipt(self.outcome, inbox_event_id)
+
+    def acknowledge_provider(self, receipt):
+        self.calls.append(f"ack:{receipt.outcome}")
+
+
+@pytest.mark.parametrize("channel", ["TEXT", "VOICE"])
+def test_shared_channel_adapter_orders_verify_persist_then_ack_for_text_and_voice(channel):
+    adapter = SharedAdapter(channel=channel)
+    result = receive_verified_inbound(ObservableConnection(), adapter=adapter,
+                                      raw_event={"untrusted": True}, resolver=resolver(),
+                                      inbox_event_id=f"inbox-{channel.lower()}")
+    assert result.outcome == "CREATED"
+    assert adapter.calls == ["verify", "normalize", "account", "persist", "ack:CREATED"]
+
+
+def test_shared_channel_adapter_conflict_is_durable_but_never_acknowledged():
+    adapter = SharedAdapter(channel="VOICE", outcome="CONFLICT")
+    result = receive_verified_inbound(ObservableConnection(), adapter=adapter,
+                                      raw_event={"untrusted": True}, resolver=resolver(),
+                                      inbox_event_id="inbox-voice")
+    assert result.outcome == "CONFLICT"
+    assert adapter.calls == ["verify", "normalize", "account", "persist"]
 
 
 def mapped_capture() -> object:
