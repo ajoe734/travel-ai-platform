@@ -17,9 +17,12 @@
 
 `TrustedVoiceBinding.provider_ref` 必須逐字等於要建立的 Voice provider reference；
 `channel_session.voice_id=id`、`case_id` 和 `provider_ref` 由 0015 的複合 FK 對應原
-`voice_session`，沒有第二套 session 儲存。相同 `(tenant, account, provider_ref)` 重播在鎖內讀回
-原 VoiceSession；任何 Thread、Conversation、帳號、Case 或外部渠道參照不一致均拒絕。斷線後的
-相同來源重送仍回傳原 session，不會開新 Case 或交易。
+`voice_session`，沒有第二套 session 儲存。`channel_session` 是不可變表，app role 只有
+SELECT/INSERT；重播在既有 Thread advisory lock 內以普通 SELECT 讀回，絕不對它要求列級
+UPDATE lock。相同 `(tenant, account, provider_ref)` 重播只會讀回原 VoiceSession；其 transport
+仍須是 `WEBRTC` 或 `SIP_TEST` 且必須與原 session 相同。任何 Thread、Conversation、帳號、Case、
+外部渠道參照或 transport 不一致均拒絕。斷線後的相同來源重送仍回傳原 `DISCONNECTED` session，
+必須經既有 resume proof 流程才能回 ACTIVE，且不會開新 Case 或交易。
 
 ## 驗收證據
 
@@ -28,7 +31,7 @@
 | 原子建立與重播 | `VoiceService.create_thread_bound_session` → `bind_voice_session` → `register_session` | `test_trusted_binding_is_atomic_and_replay_returns_original_session` | 需 hosted PostgreSQL |
 | 交叉 Case／帳號／Thread/Conversation、跨 tenant | 同上及 0015 FK/RLS | `test_replay_binding_mismatch_rejects_without_orphans`、`test_cross_tenant_case_rejected_without_session` | 不驗證真實 gateway 身份 |
 | provider 參照與失敗回滾 | binding 比對與 0015 `channel_session` → `voice_session` 複合 FK | `test_provider_ref_mismatch_rejects_before_creating_any_session`、`test_register_failure_rolls_back_voice_and_thread_rows` | 不呼叫 SIP/PBX |
-| 斷線重連與並發 | Thread transaction advisory lock | `test_disconnect_reconnect_returns_same_binding_without_case_or_transaction`、`test_concurrent_replay_keeps_one_binding` | 不送交易；並發需 hosted PostgreSQL |
+| transport 重播、斷線重連與並發 | Thread transaction advisory lock、`VoiceService._validate_transport`、既有 resume proof | `test_invalid_transport_rejects_before_creating_or_replaying`、`test_replay_transport_must_match_original_voice_session`、`test_disconnect_reconnect_returns_same_binding_without_case_or_transaction`、`test_concurrent_replay_keeps_one_binding` | 不送交易；並發需 hosted PostgreSQL |
 
 ## 交接驗證紀錄
 
@@ -38,10 +41,11 @@
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、結果與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| 同一交易建立 Voice 與 Channel session | `VoiceService.create_thread_bound_session`、`bind_voice_session`、`conversation_repository.register_session` | 舊基線無此正式入口；新案例檢查 voice/channel/thread 各一筆且鍵相同 | `tests/db/full_v1_voice/test_thread_binding.py::test_trusted_binding_is_atomic_and_replay_returns_original_session` | 本機沒有 pytest/psycopg 或 PostgreSQL，待同 SHA hosted PG CI |
+| F1：首次建立在正式 app role 被阻斷 | 舊候選 `74f4315` `thread_binding.py::_existing_session` 的 `FOR UPDATE OF s`；0015:167–175 只 GRANT channel_session SELECT/INSERT；修正版僅用 `lock_thread` 的 transaction advisory lock + 普通 SELECT | 舊候選靜態可證 FOR UPDATE 需要缺少的 UPDATE 權限，即使無列仍拒絕；修正版不再發出列鎖，`test_trusted_binding_is_atomic_and_replay_returns_original_session` 走正式 `store_transaction` 重播，並由 `test_concurrent_replay_keeps_one_binding` 回歸同 binding 競態 | `python3 -m pytest -q tests/db/full_v1_voice/test_thread_binding.py`（修正版，待 hosted PG）；migration／呼叫路徑定位如左 | 本機缺 pytest/psycopg 與 PostgreSQL；不能把靜態定位說成 PG pass |
+| F2：重播略過 transport 檢查 | 舊候選 `74f4315` 在 existing return 前未驗 transport；修正版 `VoiceService._validate_transport` 在 create/replay 共用，並比對既有 `voice_session.transport` | 舊候選先建 WEBRTC 再重播 SIP_TEST 會直接回原 session；修正版同型 WEBRTC 回原 session，SIP_TEST 不同型與 SIP/UNKNOWN/空白均拒絕且不增列 | `test_replay_transport_must_match_original_voice_session`、`test_invalid_transport_rejects_before_creating_or_replaying`（待 hosted PG） | 同上 |
 | 重播／跨 tenant、帳號、案件、Thread、Conversation 或 provider 參照 | `thread_binding.py::_existing_session`、0015 `channel_session` 複合 FK | 舊基線無綁定入口；新案例拒絕不一致 binding 並計數無孤立資料 | `test_replay_binding_mismatch_rejects_without_orphans`、`test_cross_tenant_case_rejected_without_session`、`test_provider_ref_mismatch_rejects_before_creating_any_session` | 同上；不驗證 gateway 身分本身 |
 | register 失敗回滾 | `create_thread_bound_session` 外層交易與 `register_session` savepoint | 舊基線無綁定入口；新案例以不存在的來源帳號觸發 0015 FK，斷言三表皆為零 | `test_register_failure_rolls_back_voice_and_thread_rows` | 同上 |
-| 斷線重連與同一來源競態 | 既有 thread advisory lock、`VoiceService.start_session`／`disconnect_session` | 舊基線無綁定入口；新案例先合法啟用後斷線，重連回同一 session；兩連線競態只留一筆 | `test_disconnect_reconnect_returns_same_binding_without_case_or_transaction`、`test_concurrent_replay_keeps_one_binding` | 同上；不送 SIP/PBX 或交易 |
+| F3：斷線重播不可跳過 proof 或新增業務資料 | `VoiceService.disconnect_session`、`issue_resume_challenge`、`resume_session`；`thread_case`、`case_record`、`order_record` | 舊候選僅呼叫 create 且讀回仍為 DISCONNECTED，未驗 proof/ACTIVE/業務列；修正版先確認重播仍 DISCONNECTED，空 proof 與錯誤 resume proof 都拒絕，再用合法 challenge/resume 回 ACTIVE；驗原 `thread_case`、Case 與 Order 計數皆不增 | `test_disconnect_reconnect_returns_same_binding_without_case_or_transaction`（待 hosted PG） | 同上；不送 SIP/PBX 或交易 |
 | repository 靜態檢查 | 全部本卡檔案 | 不適用（新實作） | `python3 scripts/validate_repository.py`，2026-12-21 exit 0 | 非 PG 行為驗收 |
 
 本機曾執行 `python3 -m pytest -q tests/db/full_v1_voice/test_thread_binding.py`，exit 1，原因為

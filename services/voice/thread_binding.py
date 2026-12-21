@@ -36,8 +36,7 @@ def _existing_session(conn: Any, binding: TrustedVoiceBinding, provider_session_
              JOIN channel_conversation c ON (c.tenant_id,c.id)=(s.tenant_id,s.conversation_id)
              LEFT JOIN voice_session v ON (v.tenant_id,v.id)=(s.tenant_id,s.voice_id)
             WHERE s.tenant_id=%s AND s.provider_ref=%s
-              AND s.channel='VOICE'
-            FOR UPDATE OF s""",
+              AND s.channel='VOICE'""",
         (binding.tenant_id, provider_session_ref),
     ).fetchone()
     if row is None:
@@ -69,11 +68,16 @@ def bind_voice_session(
         raise ValueError("trusted voice binding requires non-blank identifiers")
     if binding.provider_ref != provider_session_ref:
         raise ValueError("trusted voice provider reference mismatch")
+    # 重播也必須先遵守 create_session 的 transport 邊界，不能因已有 session
+    # 而把 SIP 或未知值靜默視為先前的 WEBRTC。
+    voice_service._validate_transport(transport)
     tenant_id, _environment = conversation_repository.lock_thread(conn, binding.thread_id)
     if tenant_id != binding.tenant_id:
         raise PermissionError("trusted voice binding tenant mismatch")
     existing = _existing_session(conn, binding, provider_session_ref)
     if existing is not None:
+        if existing["transport"] != transport:
+            raise ValueError("trusted voice binding transport does not match existing voice session")
         return existing
     session = voice_service.create_session(
         conn, tenant_id=binding.tenant_id, case_id=binding.case_id, transport=transport,

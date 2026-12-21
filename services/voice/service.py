@@ -47,13 +47,17 @@ class VoiceService:
         self.transfer_destinations = transfer_destinations or set()
 
     def create_session(self, conn: Any, *, tenant_id: str, case_id: str, transport: str, provider_session_ref: str, recording_policy: dict[str, Any], recording_notice_given: bool) -> dict[str, Any]:
-        if transport not in {"WEBRTC", "SIP_TEST"}:
-            raise ValueError("only WEBRTC or explicitly test-scoped SIP_TEST are supported")
+        self._validate_transport(transport)
         case = case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id)
         if not case:
             raise VoiceSessionNotFound("case not found")
         self._require_live(tenant_id, case["id"])
         return voice_repository.create_session(conn, tenant_id=tenant_id, session_id=_id(), case_id=case_id, transport=transport, provider_session_ref=provider_session_ref, recording_policy=recording_policy, recording_status="NOTICE_GIVEN" if recording_notice_given is True else "NOT_REQUESTED", case_owner_revision=case["owner_revision"])
+
+    @staticmethod
+    def _validate_transport(transport: str) -> None:
+        if transport not in {"WEBRTC", "SIP_TEST"}:
+            raise ValueError("only WEBRTC or explicitly test-scoped SIP_TEST are supported")
 
     def create_thread_bound_session(
             self, conn: Any, *, binding: TrustedVoiceBinding, transport: str,
