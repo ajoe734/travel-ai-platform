@@ -14,7 +14,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 from psycopg.pq import TransactionStatus
 
@@ -26,6 +28,7 @@ from connectors.messaging.text import (
     VerifiedInboundTextEnvelope,
 )
 from db.repository import db
+from db.repository.full_v1 import store_transaction
 from services.conversations.identity_resolution import CaseView, IdentityResolver
 from services.conversations.inbound import InboundReceipt, receive_inbound_message
 from services.conversations.text import TextInboundResult, TextThreadBinding, ingest_text_inbound
@@ -106,6 +109,9 @@ class ChannelAccount:
     connector_account_id: str | None
     environment: str | None
     producer: str
+    # The authenticated service actor which is allowed to enter the store
+    # transaction.  A provider account is not itself an application actor.
+    actor_id: str
 
 
 @dataclass(frozen=True)
@@ -123,6 +129,8 @@ class NormalizedInbound:
     raw_hash: str
     occurred_at: str
     received_at: str
+    media_references: tuple[dict[str, Any], ...] = ()
+    retention: str = "METADATA_ONLY"
 
 
 class ChannelAdapter(Protocol):
@@ -174,18 +182,72 @@ def receive_verified_inbound(
     account = adapter.resolve_channel_account(normalized)
     if not isinstance(account, ChannelAccount):
         raise TypeError("channel adapter must return ChannelAccount")
+    _validate_normalized_inbound(normalized)
+    _validate_channel_account(account)
     if normalized.message.subject.tenant_id != account.tenant_id:
         raise ScopeMismatchError("normalized inbound tenant does not match trusted account")
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise RuntimeError("verified ingress requires an idle connection for durable submission")
-    with db.tenant_transaction(conn, account.tenant_id):
+    # This is not a generic tenant transaction: the conversation repositories
+    # are RLS-protected and require both the trusted tenant and actor context.
+    with store_transaction(conn, tenant_id=account.tenant_id, actor_id=account.actor_id):
         receipt = adapter.persist_inbound(
             conn, normalized=normalized, account=account, resolver=resolver,
             inbox_event_id=inbox_event_id,
         )
-    if receipt.outcome != "CONFLICT":
+    if not isinstance(receipt, InboundReceipt) or receipt.outcome not in {"CREATED", "DUPLICATE", "CONFLICT"}:
+        raise TypeError("channel adapter must return a persisted InboundReceipt")
+    if receipt.outcome in {"CREATED", "DUPLICATE"}:
         adapter.acknowledge_provider(receipt)
     return receipt
+
+
+def _parse_timestamp(value: object, name: str) -> datetime:
+    if type(value) is not str or not value.strip():
+        raise ValueError(f"{name} must be an RFC3339 timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an RFC3339 timestamp") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"{name} must include a timezone")
+    return parsed
+
+
+def _uuid(value: object, name: str) -> None:
+    try:
+        UUID(str(value))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ValueError(f"{name} must be a UUID") from exc
+
+
+def _validate_channel_account(account: ChannelAccount) -> None:
+    _uuid(account.tenant_id, "account tenant_id")
+    if account.connector_account_id is not None:
+        _uuid(account.connector_account_id, "connector_account_id")
+    _uuid(account.actor_id, "account actor_id")
+    if account.environment not in {"PRODUCTION", "SANDBOX", "MOCK"}:
+        raise ValueError("unsupported channel environment")
+    if type(account.producer) is not str or not account.producer.strip():
+        raise ValueError("channel producer must be non-blank")
+
+
+def _validate_normalized_inbound(normalized: NormalizedInbound) -> None:
+    if not isinstance(normalized.raw_payload, dict):
+        raise ValueError("normalized raw_payload must be an object")
+    from services.conversations.inbound import _canonical_hash
+    if normalized.raw_hash != _canonical_hash(normalized.raw_payload):
+        raise ValueError("normalized raw_hash does not match raw_payload")
+    occurred, received = (_parse_timestamp(normalized.occurred_at, "occurred_at"),
+                          _parse_timestamp(normalized.received_at, "received_at"))
+    if occurred > received:
+        raise ValueError("occurred_at cannot be after received_at")
+    if normalized.retention not in {"RETAINED", "METADATA_ONLY"}:
+        raise ValueError("unsupported media retention")
+    if not isinstance(normalized.media_references, tuple) or any(not isinstance(item, dict) for item in normalized.media_references):
+        raise ValueError("media_references must be immutable metadata objects")
+    if normalized.media_references and "media" not in normalized.raw_payload:
+        raise ValueError("media references must be bound into the durable capture")
 
 
 def receive_verified_text_inbound(

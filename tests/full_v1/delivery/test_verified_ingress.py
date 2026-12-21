@@ -250,7 +250,7 @@ class SharedAdapter:
 
     def resolve_channel_account(self, normalized):
         self.calls.append("account")
-        return ChannelAccount(TENANT, ACCOUNT_A, "MOCK", f"trusted-{self.channel.lower()}")
+        return ChannelAccount(TENANT, ACCOUNT_A, "MOCK", f"trusted-{self.channel.lower()}", ACTOR)
 
     def persist_inbound(self, conn, *, normalized, account, resolver, inbox_event_id):
         self.calls.append("persist")
