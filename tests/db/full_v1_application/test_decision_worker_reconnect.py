@@ -119,12 +119,24 @@ def test_decision_worker_reconnect(sandbox, monkeypatch, replay, unknown):
     def snapshot():
         return _snapshot(repo, tenant, wid), _history(repo, tenant, wid), tuple(calls)
 
+    def south_snapshot():
+        south = seed.ids(seed.DEFAULT, "south")["store"]
+        with repo.short_tx(south) as conn:
+            tree = conn.execute(
+                """SELECT w.id, t.id, a.id FROM work w
+                     LEFT JOIN execution_task t ON (t.tenant_id,t.work_id)=(w.tenant_id,w.id)
+                     LEFT JOIN execution_attempt a ON (a.tenant_id,a.task_id)=(t.tenant_id,t.id)
+                    WHERE w.tenant_id=%s ORDER BY w.id,t.id,a.id""", (south,),
+            ).fetchall()
+        return tree, _history(repo, south, wid)
+
     def rejected(client, request, expected, code, detail):
         before = snapshot()
         status, error = _call(client, **request)
         assert status == expected and error["code"] == code
-        assert set(error) == {"type", "title", "status", "detail", "code", "trace_id", "retryable"}
-        assert error["detail"] == detail
+        assert error.pop("trace_id")
+        assert error == dict(type=f"https://travel.example.invalid/problems/{code}", title=code,
+                             status=expected, detail=detail, code=code, retryable=False)
         assert snapshot() == before
 
     def retry():
@@ -185,8 +197,10 @@ def test_decision_worker_reconnect(sandbox, monkeypatch, replay, unknown):
         retry()
         south = create_dev_application(url, store_label="south")
         read = dict(path=status_path, token="dev-merchant")
+        other_store = south_snapshot()
         rejected(south, submit, 404, "WORK_NOT_FOUND", f"no decision {decision}")
-        rejected(south, read, 404, "WORK_NOT_FOUND", f"no work {wid} for this tenant")
+        rejected(south, read, 404, "WORK_NOT_FOUND", "查無工作")
+        assert south_snapshot() == other_store
         app._sessions.revoke("dev-merchant")
         for request in (submit, read):
             rejected(app, request, 401, "SESSION_INVALID", "登入已失效或憑證無效")
