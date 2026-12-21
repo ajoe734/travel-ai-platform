@@ -40,6 +40,7 @@ from services.conversations.inbound import receive_inbound_message
 from services.conversations.outbound import OrderTerms, ReplyAccess
 from services.conversations.text import (
     ReplyAuthorizationError,
+    TextSessionRecipientDirectory,
     TextThreadBinding,
     ingest_text_inbound,
     prepare_text_ai_reply_event,
@@ -585,8 +586,14 @@ def test_provisional_verified_revocation_human_takeover_and_outbound_capability(
         lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
     )
 
+    recipients = TextSessionRecipientDirectory()
     inbound = ingest_text_inbound(
-        adapter=web, envelope=env, binding=binding, event_id=uid(401), resolver=resolver
+        adapter=web,
+        envelope=env,
+        binding=binding,
+        event_id=uid(401),
+        resolver=resolver,
+        recipient_directory=recipients,
     )
     assert inbound.continuation == view
 
@@ -613,6 +620,7 @@ def test_provisional_verified_revocation_human_takeover_and_outbound_capability(
         order_id="order-1",
         content_ref_id=uid(502),
         owner_lease=_lease("AI_ACTIVE", epoch=1),
+        recipient_resolver=recipients,
         channel_opt_in=_granted_opt_in(web, external_actor_ref="user-1", purpose="ORDER_TERMS"),
         now=LATER,
     )
@@ -684,7 +692,7 @@ def test_provisional_verified_revocation_human_takeover_and_outbound_capability(
         case_id=CASE_ID,
         content_ref_id=uid(507),
         owner_lease=_lease("HUMAN_ACTIVE", epoch=2, owner_id=ACTOR_HUMAN),
-        subject=subject,
+        recipient_resolver=recipients,
         channel_opt_in=_granted_opt_in(web, external_actor_ref="user-1", purpose="CUSTOMER_REPLY"),
         now=LATER,
     )
@@ -716,8 +724,14 @@ def test_reply_events_require_valid_owner_lease_for_ai_and_human():
         lambda s: link if s == subject else None,
         lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
     )
+    recipients = TextSessionRecipientDirectory()
     inbound = ingest_text_inbound(
-        adapter=web, envelope=env, binding=binding, event_id=uid(401), resolver=resolver
+        adapter=web,
+        envelope=env,
+        binding=binding,
+        event_id=uid(401),
+        resolver=resolver,
+        recipient_directory=recipients,
     )
 
     state = HandoffState(TENANT, CASE_ID, "AI", 0)
@@ -742,6 +756,7 @@ def test_reply_events_require_valid_owner_lease_for_ai_and_human():
         received_at=LATER,
         order_id="order-1",
         content_ref_id=uid(502),
+        recipient_resolver=recipients,
         channel_opt_in=_granted_opt_in(web, external_actor_ref="user-1", purpose="ORDER_TERMS"),
         now=LATER,
     )
@@ -760,7 +775,7 @@ def test_reply_events_require_valid_owner_lease_for_ai_and_human():
         received_at=LATER,
         case_id=CASE_ID,
         content_ref_id=uid(503),
-        subject=subject,
+        recipient_resolver=recipients,
         channel_opt_in=_granted_opt_in(web, external_actor_ref="user-1", purpose="CUSTOMER_REPLY"),
         now=LATER,
     )
@@ -869,7 +884,7 @@ def test_reply_events_require_valid_owner_lease_for_ai_and_human():
             visibility="internal",
             text="內部交接紀錄。",
             owner_lease=valid_human_lease,
-            subject=None,
+            recipient_resolver=None,
             channel_opt_in=None,
         )
     )

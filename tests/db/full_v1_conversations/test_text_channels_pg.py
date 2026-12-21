@@ -60,12 +60,14 @@ from services.conversations.ingress import receive_verified_text_inbound
 from services.conversations.outbound import OrderTerms, ReplyAccess
 from services.conversations.ownership import LeaseEvent, apply_thread_event, locked_lease
 from services.conversations.text import (
+    PostgresSessionRecipientResolver,
     ReplyAuthorizationError,
     TextThreadBinding,
     ingest_text_inbound,
     load_text_thread_state,
     persist_external_conversation_close,
     prepare_text_ai_reply_event,
+    record_text_human_reply_event,
 )
 from tests.db.full_v1_authorization.test_identity_link_reader import _binding, _grant
 
@@ -685,6 +687,7 @@ def test_cross_channel_same_thread_date_change_revocation_and_external_close_pre
                 occurred_at=LATER,
                 received_at=LATER,
                 content_ref_id=uid(),
+                recipient_resolver=PostgresSessionRecipientResolver(verify_conn),
                 channel_opt_in=web_opt_in,
                 now=LATER,
             )
@@ -1191,13 +1194,54 @@ def test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_
 
 
 def test_text_channel_opt_in_and_original_source_traceability_pg(conn, admin_database_url):
-    """[text_mapping][text_handoff] Opt-in fence prevents unauthorized AI_RESPONSE; evidence_link keeps source."""
+    """[text_mapping][text_handoff] Server-side session recipient binding, opt-in fence, and evidence_link traceability."""
     actor, north, _south = _setup_stores(conn, admin_database_url)
     tenant = north["store"]
     thread_id = uid()
 
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
         line_room = _register_text_room(conn, north, thread_id=thread_id, channel="LINE")
+        # Same LINE account with a second traveler session and one session with no inbound event.
+        line_room_b = {
+            "account_id": line_room["account_id"],
+            "source_id": line_room["source_id"],
+            "conversation_id": uid(),
+            "session_id": uid(),
+        }
+        line_room_b["external_ref"] = line_room_b["conversation_id"]
+        line_room_b["provider_ref"] = line_room_b["session_id"]
+        conversation_repository.register_session(
+            conn,
+            thread_id=thread_id,
+            conversation_id=line_room_b["conversation_id"],
+            session_id=line_room_b["session_id"],
+            account_id=line_room_b["account_id"],
+            channel="LINE",
+            external_ref=line_room_b["external_ref"],
+            provider_ref=line_room_b["provider_ref"],
+            case_ids=[north["case"]],
+        )
+        line_room_empty = {
+            "account_id": line_room["account_id"],
+            "source_id": line_room["source_id"],
+            "conversation_id": uid(),
+            "session_id": uid(),
+        }
+        line_room_empty["external_ref"] = line_room_empty["conversation_id"]
+        line_room_empty["provider_ref"] = line_room_empty["session_id"]
+        conversation_repository.register_session(
+            conn,
+            thread_id=thread_id,
+            conversation_id=line_room_empty["conversation_id"],
+            session_id=line_room_empty["session_id"],
+            account_id=line_room_empty["account_id"],
+            channel="LINE",
+            external_ref=line_room_empty["external_ref"],
+            provider_ref=line_room_empty["provider_ref"],
+            case_ids=[north["case"]],
+        )
+        web_room = _register_text_room(conn, north, thread_id=thread_id, channel="WEB")
+
         source_version_id = uid()
         source_ref = {
             "schema_version": "1.0",
@@ -1228,62 +1272,149 @@ def test_text_channel_opt_in_and_original_source_traceability_pg(conn, admin_dat
         }
         thread_scope.append_lease(conn, ai_lease, expected_epoch=0)
 
-        adapter = TextChannelAdapter(
-            tenant_id=tenant,
-            account_id=line_room["account_id"],
-            environment="MOCK",
-            channel_type="LINE",
-            producer="pg-line",
-            capabilities=default_text_capabilities("LINE"),
-            external_inbox_ref="inbox-line-optin",
+    adapter = TextChannelAdapter(
+        tenant_id=tenant,
+        account_id=line_room["account_id"],
+        environment="MOCK",
+        channel_type="LINE",
+        producer="pg-line",
+        capabilities=default_text_capabilities("LINE"),
+        external_inbox_ref="inbox-line-optin",
+    )
+    web_adapter = TextChannelAdapter(
+        tenant_id=tenant,
+        account_id=web_room["account_id"],
+        environment="MOCK",
+        channel_type="WEB",
+        producer="pg-web",
+        capabilities=default_text_capabilities("WEB"),
+        external_inbox_ref="inbox-web-optin",
+    )
+    binding = TextThreadBinding(
+        tenant_id=tenant,
+        environment="MOCK",
+        thread_id=thread_id,
+        conversation_id=line_room["conversation_id"],
+        session_id=line_room["session_id"],
+        actor_id=actor,
+        correlation_id=uid(),
+        case_id=north["case"],
+    )
+    binding_b = TextThreadBinding(
+        tenant_id=tenant,
+        environment="MOCK",
+        thread_id=thread_id,
+        conversation_id=line_room_b["conversation_id"],
+        session_id=line_room_b["session_id"],
+        actor_id=actor,
+        correlation_id=uid(),
+        case_id=north["case"],
+    )
+    binding_web = TextThreadBinding(
+        tenant_id=tenant,
+        environment="MOCK",
+        thread_id=thread_id,
+        conversation_id=web_room["conversation_id"],
+        session_id=web_room["session_id"],
+        actor_id=actor,
+        correlation_id=uid(),
+        case_id=north["case"],
+    )
+    bindings_by_conv = {
+        line_room["external_ref"]: binding,
+        line_room_b["external_ref"]: binding_b,
+        web_room["external_ref"]: binding_web,
+    }
+    verifier = SignedTextWebhookVerifier(
+        {
+            "line": WebhookAccountConfig("line", adapter, SYNTHETIC_SECRET),
+            "web": WebhookAccountConfig("web", web_adapter, SYNTHETIC_SECRET, require_timestamp=True),
+        },
+        resolve_binding=lambda _adapter, env: bindings_by_conv[env.external_conversation_ref],
+        clock=lambda: NOW,
+    )
+
+    def _ingest_signed(
+        channel_type: str,
+        route_key: str,
+        room: dict[str, str],
+        *,
+        source_event_id: str,
+        actor_ref: str,
+        inbox_ref: str,
+        text: str,
+    ):
+        payload = {
+            "source_event_id": source_event_id,
+            "external_conversation_ref": room["external_ref"],
+            "provider_session_ref": room["provider_ref"],
+            "external_actor_ref": actor_ref,
+            "external_inbox_ref": inbox_ref,
+            "occurred_at": NOW,
+            "text": text,
+            "content_ref_id": uid(),
+        }
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        result = receive_verified_text_inbound(
+            conn,
+            verifier=verifier,
+            raw_event=RawWebhookRequest(
+                channel_type, route_key, _signed_headers(channel_type, body), body, NOW
+            ),
+            resolver=_CountingResolver(tenant, north["case"]),
+            inbox_event_id=uid(),
+            processed_at=NOW,
+            acknowledge=lambda _receipt: None,
         )
-        binding = TextThreadBinding(
-            tenant_id=tenant,
-            environment="MOCK",
-            thread_id=thread_id,
-            conversation_id=line_room["conversation_id"],
-            session_id=line_room["session_id"],
-            actor_id=actor,
-            correlation_id=uid(),
-            case_id=north["case"],
-        )
+        assert result.receipt.outcome == "CREATED"
+        return result
+
+    # Persist real signed inbound events (and inbox_event receipts) while conn is IDLE.
+    line_in_a = _ingest_signed(
+        "LINE",
+        "line",
+        line_room,
+        source_event_id="line-optin-in-a",
+        actor_ref="line-traveler",
+        inbox_ref="inbox-line-optin",
+        text="查詢取消規定",
+    )
+    line_in_b = _ingest_signed(
+        "LINE",
+        "line",
+        line_room_b,
+        source_event_id="line-optin-in-b",
+        actor_ref="other-traveler",
+        inbox_ref="inbox-line-optin",
+        text="我是另一位旅客",
+    )
+    web_in = _ingest_signed(
+        "WEB",
+        "web",
+        web_room,
+        source_event_id="web-optin-in-1",
+        actor_ref="web-traveler",
+        inbox_ref="inbox-web-optin",
+        text="網頁渠道確認",
+    )
+    assert line_in_b.receipt.outcome == "CREATED" and web_in.receipt.outcome == "CREATED"
+
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        pg_recipients = PostgresSessionRecipientResolver(conn)
+        thread_state = load_text_thread_state(conn, thread_id=thread_id)
         subject = Subject(tenant, adapter.channel_scope_id, "line-traveler")
-        link = VerifiedLink(subject, "traveler-1", "proof-1")
+        other_subject = Subject(tenant, adapter.channel_scope_id, "other-traveler")
+        web_subject = Subject(tenant, web_adapter.channel_scope_id, "web-traveler")
+        links = {
+            subject: VerifiedLink(subject, "traveler-1", "proof-1"),
+            other_subject: VerifiedLink(other_subject, "traveler-1", "proof-2"),
+            web_subject: VerifiedLink(web_subject, "traveler-1", "proof-web"),
+        }
         view = CaseView(tenant, north["case"], "traveler-1", ("order-1",), (north["work"],))
         resolver = IdentityResolver(
-            lambda value: link if value == subject else None,
+            lambda value: links.get(value),
             lambda *scope: view if scope == (tenant, north["case"], "traveler-1") else None,
         )
-        from connectors.messaging import VerifiedInboundTextEnvelope
-
-        inbound = ingest_text_inbound(
-            adapter=adapter,
-            envelope=VerifiedInboundTextEnvelope(
-                tenant_id=tenant,
-                account_id=line_room["account_id"],
-                environment="MOCK",
-                channel_type="LINE",
-                producer="pg-line",
-                source_event_id="line-optin-in-1",
-                external_conversation_ref=line_room["external_ref"],
-                provider_session_ref=line_room["provider_ref"],
-                external_actor_ref="line-traveler",
-                occurred_at=NOW,
-                received_at=NOW,
-                text="查詢取消規定",
-                raw_source={"id": "line-optin-in-1"},
-                signature_verified=True,
-                signature_ref="sig-1",
-                content_ref_id=uid(),
-                external_inbox_ref="inbox-line-optin",
-            ),
-            binding=binding,
-            event_id=uid(),
-            resolver=resolver,
-        )
-        assert conversation_repository.append_event(
-            conn, thread_id=thread_id, account_id=line_room["account_id"], expected_revision=0, event=inbound.event
-        ) == "CREATED"
 
         evidence_ref_id = uid()
         citation = {
@@ -1307,10 +1438,10 @@ def test_text_channel_opt_in_and_original_source_traceability_pg(conn, admin_dat
         )
         base_reply = dict(
             adapter=adapter,
-            thread=inbound.thread,
+            thread=thread_state,
             session_id=binding.session_id,
             event_id=uid(),
-            causation_id=inbound.event["event_id"],
+            causation_id=line_in_a.mapped.event["event_id"],
             correlation_id=binding.correlation_id,
             actor_id=actor,
             owner_epoch=1,
@@ -1328,9 +1459,122 @@ def test_text_channel_opt_in_and_original_source_traceability_pg(conn, admin_dat
             content_ref_id=uid(),
             now=LATER,
             evidence_links=(citation,),
+            recipient_resolver=pg_recipients,
         )
 
-        # Missing, wrong-actor, wrong-purpose, and revoked opt-in reject BEFORE appending AI_RESPONSE.
+        # Missing recipient_resolver, unbound session, wrong-actor swap, wrong-purpose, and revoked opt-in reject.
+        with pytest.raises(ReplyAuthorizationError, match="recipient resolver"):
+            prepare_text_ai_reply_event(
+                **{
+                    **base_reply,
+                    "recipient_resolver": None,
+                    "channel_opt_in": ChannelOptIn(
+                        tenant_id=tenant,
+                        account_id=line_room["account_id"],
+                        environment="MOCK",
+                        channel_type="LINE",
+                        external_actor_ref="line-traveler",
+                        status="GRANTED",
+                        purpose="ORDER_TERMS",
+                        evidence_ref_id=uid(),
+                        granted_at=NOW,
+                        expires_at=END,
+                        external_inbox_ref="inbox-line-optin",
+                    ),
+                }
+            )
+        with pytest.raises(ReplyAuthorizationError, match="missing server-side recipient binding"):
+            prepare_text_ai_reply_event(
+                **{
+                    **base_reply,
+                    "session_id": line_room_empty["session_id"],
+                    "channel_opt_in": ChannelOptIn(
+                        tenant_id=tenant,
+                        account_id=line_room["account_id"],
+                        environment="MOCK",
+                        channel_type="LINE",
+                        external_actor_ref="line-traveler",
+                        status="GRANTED",
+                        purpose="ORDER_TERMS",
+                        evidence_ref_id=uid(),
+                        granted_at=NOW,
+                        expires_at=END,
+                        external_inbox_ref="inbox-line-optin",
+                    ),
+                }
+            )
+        # Same-account two-person swap rejected for both ORDER_TERMS and COMPLAINT.
+        for purpose, order_id in (("ORDER_TERMS", "order-1"), ("COMPLAINT", None)):
+            with pytest.raises(ScopeMismatchError, match="target session recipient"):
+                prepare_text_ai_reply_event(
+                    **{
+                        **base_reply,
+                        "subject": other_subject,
+                        "purpose": purpose,
+                        "order_id": order_id,
+                        "channel_opt_in": ChannelOptIn(
+                            tenant_id=tenant,
+                            account_id=line_room["account_id"],
+                            environment="MOCK",
+                            channel_type="LINE",
+                            external_actor_ref="other-traveler",
+                            status="GRANTED",
+                            purpose=purpose,
+                            evidence_ref_id=uid(),
+                            granted_at=NOW,
+                            expires_at=END,
+                            external_inbox_ref="inbox-line-optin",
+                        ),
+                    }
+                )
+        with pytest.raises(ScopeMismatchError, match="target session recipient"):
+            prepare_text_ai_reply_event(
+                **{
+                    **base_reply,
+                    "session_id": line_room_b["session_id"],
+                    "causation_id": line_in_b.mapped.event["event_id"],
+                    "subject": subject,
+                    "channel_opt_in": ChannelOptIn(
+                        tenant_id=tenant,
+                        account_id=line_room["account_id"],
+                        environment="MOCK",
+                        channel_type="LINE",
+                        external_actor_ref="line-traveler",
+                        status="GRANTED",
+                        purpose="ORDER_TERMS",
+                        evidence_ref_id=uid(),
+                        granted_at=NOW,
+                        expires_at=END,
+                        external_inbox_ref="inbox-line-optin",
+                    ),
+                }
+            )
+        # Cross-channel reply on WEB using LINE causation_id rejects LINE causation actor, accepts WEB recipient.
+        with pytest.raises(ScopeMismatchError, match="target session recipient"):
+            prepare_text_ai_reply_event(
+                **{
+                    **base_reply,
+                    "adapter": web_adapter,
+                    "session_id": binding_web.session_id,
+                    "subject": Subject(tenant, web_adapter.channel_scope_id, "line-traveler"),
+                    "purpose": "COMPLAINT",
+                    "order_id": None,
+                    "evidence_links": (),
+                    "channel_opt_in": ChannelOptIn(
+                        tenant_id=tenant,
+                        account_id=web_room["account_id"],
+                        environment="MOCK",
+                        channel_type="WEB",
+                        external_actor_ref="line-traveler",
+                        status="GRANTED",
+                        purpose="COMPLAINT",
+                        evidence_ref_id=uid(),
+                        granted_at=NOW,
+                        expires_at=END,
+                        external_inbox_ref="inbox-web-optin",
+                    ),
+                }
+            )
         with pytest.raises(TypeError, match="channel_opt_in"):
             prepare_text_ai_reply_event(**base_reply)
         with pytest.raises(ChannelOptInError):
@@ -1400,10 +1644,151 @@ def test_text_channel_opt_in_and_original_source_traceability_pg(conn, admin_dat
         )
         reply = prepare_text_ai_reply_event(**base_reply, channel_opt_in=granted)
         assert conversation_repository.append_event(
-            conn, thread_id=thread_id, account_id=line_room["account_id"], expected_revision=1, event=reply.event
+            conn, thread_id=thread_id, account_id=line_room["account_id"], expected_revision=3, event=reply.event
         ) == "CREATED"
         ev_rows = conn.execute(
             "SELECT evidence_id::text, visibility FROM evidence_link WHERE tenant_id=%s AND id=%s",
             (tenant, reply.event["event_id"]),
         ).fetchall()
         assert ev_rows == [(evidence_ref_id, "traveler_visible")]
+
+        # Human reply path: swap, unbound session, cross-channel causation spoof, revoke rejected;
+        # valid own-recipient reply and internal note succeed.
+        human_lease = {
+            "schema_version": "1.1",
+            "tenant_id": tenant,
+            "thread": ref(tenant, thread_id),
+            "owner": ref(tenant, actor),
+            "owner_epoch": 2,
+            "state": "HUMAN_ACTIVE",
+            "handoff_attempt": ref(tenant, uid()),
+            "accepted_evidence": ref(tenant, uid()),
+            "connected_evidence": ref(tenant, uid()),
+            "expires_at": END,
+        }
+        thread_scope.append_lease(conn, human_lease, expected_epoch=1)
+        human_thread = load_text_thread_state(conn, thread_id=thread_id)
+        human_base = dict(
+            adapter=adapter,
+            thread=human_thread,
+            session_id=binding.session_id,
+            event_id=uid(),
+            causation_id=line_in_a.mapped.event["event_id"],
+            correlation_id=binding.correlation_id,
+            actor_id=actor,
+            owner_epoch=2,
+            owner_lease=human_lease,
+            owner_revision=1,
+            text="客服回覆",
+            occurred_at=LATER,
+            received_at=LATER,
+            visibility="traveler_visible",
+            case_id=north["case"],
+            content_ref_id=uid(),
+            now=LATER,
+            recipient_resolver=pg_recipients,
+        )
+        with pytest.raises(ChannelOptInError):
+            record_text_human_reply_event(
+                **human_base,
+                channel_opt_in=ChannelOptIn(
+                    tenant_id=tenant,
+                    account_id=line_room["account_id"],
+                    environment="MOCK",
+                    channel_type="LINE",
+                    external_actor_ref="other-traveler",
+                    status="GRANTED",
+                    purpose="CUSTOMER_REPLY",
+                    evidence_ref_id=uid(),
+                    granted_at=NOW,
+                    expires_at=END,
+                    external_inbox_ref="inbox-line-optin",
+                ),
+            )
+        with pytest.raises(ReplyAuthorizationError, match="missing server-side recipient binding"):
+            record_text_human_reply_event(
+                **{
+                    **human_base,
+                    "session_id": line_room_empty["session_id"],
+                    "channel_opt_in": ChannelOptIn(
+                        tenant_id=tenant,
+                        account_id=line_room["account_id"],
+                        environment="MOCK",
+                        channel_type="LINE",
+                        external_actor_ref="line-traveler",
+                        status="GRANTED",
+                        purpose="CUSTOMER_REPLY",
+                        evidence_ref_id=uid(),
+                        granted_at=NOW,
+                        expires_at=END,
+                        external_inbox_ref="inbox-line-optin",
+                    ),
+                }
+            )
+        # Cross-channel on WEB with LINE causation_id: reject LINE actor, accept WEB recipient.
+        with pytest.raises(ChannelOptInError):
+            record_text_human_reply_event(
+                **{
+                    **human_base,
+                    "adapter": web_adapter,
+                    "session_id": binding_web.session_id,
+                    "channel_opt_in": ChannelOptIn(
+                        tenant_id=tenant,
+                        account_id=web_room["account_id"],
+                        environment="MOCK",
+                        channel_type="WEB",
+                        external_actor_ref="line-traveler",
+                        status="GRANTED",
+                        purpose="CUSTOMER_REPLY",
+                        evidence_ref_id=uid(),
+                        granted_at=NOW,
+                        expires_at=END,
+                        external_inbox_ref="inbox-web-optin",
+                    ),
+                }
+            )
+        cross_human = record_text_human_reply_event(
+            **{
+                **human_base,
+                "adapter": web_adapter,
+                "session_id": binding_web.session_id,
+                "channel_opt_in": ChannelOptIn(
+                    tenant_id=tenant,
+                    account_id=web_room["account_id"],
+                    environment="MOCK",
+                    channel_type="WEB",
+                    external_actor_ref="web-traveler",
+                    status="GRANTED",
+                    purpose="CUSTOMER_REPLY",
+                    evidence_ref_id=uid(),
+                    granted_at=NOW,
+                    expires_at=END,
+                    external_inbox_ref="inbox-web-optin",
+                ),
+            }
+        )
+        assert conversation_repository.append_event(
+            conn, thread_id=thread_id, account_id=web_room["account_id"], expected_revision=4, event=cross_human.event
+        ) == "CREATED"
+        internal_note = record_text_human_reply_event(
+            adapter=adapter,
+            thread=load_text_thread_state(conn, thread_id=thread_id),
+            session_id=binding.session_id,
+            event_id=uid(),
+            causation_id=line_in_a.mapped.event["event_id"],
+            correlation_id=binding.correlation_id,
+            actor_id=actor,
+            owner_epoch=2,
+            owner_lease=human_lease,
+            owner_revision=1,
+            text="內部備註免收件人與 opt-in",
+            occurred_at=LATER,
+            received_at=LATER,
+            visibility="internal",
+            case_id=north["case"],
+            content_ref_id=uid(),
+            now=LATER,
+        )
+        assert conversation_repository.append_event(
+            conn, thread_id=thread_id, account_id=line_room["account_id"], expected_revision=5, event=internal_note.event
+        ) == "CREATED"

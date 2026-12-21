@@ -28,6 +28,7 @@ from services.conversations.outbound import ReplyAccess
 from services.conversations.text import (
     ReplyAuthorizationError,
     TextReplyDraft,
+    TextSessionRecipientDirectory,
     TextThreadBinding,
     apply_external_conversation_close,
     apply_text_delivery_receipt,
@@ -116,6 +117,7 @@ def test_provisional_blocked_and_verified_cross_channel_keeps_same_case_work_pro
     )
 
     # 1. LINE 已驗證開案
+    recipients = TextSessionRecipientDirectory()
     line_binding = _binding(conversation_num=101, session_num=301)
     step1 = ingest_text_inbound(
         adapter=line,
@@ -131,6 +133,7 @@ def test_provisional_blocked_and_verified_cross_channel_keeps_same_case_work_pro
         binding=line_binding,
         event_id=uid(701),
         resolver=resolver,
+        recipient_directory=recipients,
     )
     assert step1.continuation == case_view
 
@@ -154,6 +157,8 @@ def test_provisional_blocked_and_verified_cross_channel_keeps_same_case_work_pro
     assert provisional.continuation is None
 
     # 3. WEB 驗證後轉入同一 Thread，沿用同一 Case / Work / Proposal / 金額 / 到期日 / 來源
+    web_subject_uuid = Subject(TENANT, web.channel_scope_id, uid(705))
+    links[web_subject_uuid] = VerifiedLink(web_subject_uuid, "traveler-1", "proof-web-uuid")
     web_binding = _binding(conversation_num=102, session_num=302)
     step2 = ingest_text_inbound(
         adapter=web,
@@ -162,13 +167,14 @@ def test_provisional_blocked_and_verified_cross_channel_keeps_same_case_work_pro
             source_event_id="web-verified-1",
             external_conversation_ref="web-room-1",
             provider_session_ref="web-sess-1",
-            external_actor_ref="web-verified-1",
+            external_actor_ref=uid(705),
             text="我已完成驗證，繼續確認報價",
         ),
         binding=web_binding,
         event_id=uid(703),
         previous_thread=step1.thread,
         resolver=resolver,
+        recipient_directory=recipients,
     )
     assert step2.continuation == case_view
     assert step2.thread["thread"] == step1.thread["thread"]
@@ -219,8 +225,6 @@ def test_provisional_blocked_and_verified_cross_channel_keeps_same_case_work_pro
         expires_at=EXPIRES,
     )
     # Use UUID-backed external_actor_ref matching subject ref(705)
-    web_subject_uuid = Subject(TENANT, web.channel_scope_id, uid(705))
-    links[web_subject_uuid] = VerifiedLink(web_subject_uuid, "traveler-1", "proof-web-uuid")
     citation = _source_citation(web)
     ai_reply = prepare_text_ai_reply_event(
         adapter=web,
@@ -243,6 +247,7 @@ def test_provisional_blocked_and_verified_cross_channel_keeps_same_case_work_pro
         received_at=LATER,
         order_id="order-1",
         content_ref_id=uid(711),
+        recipient_resolver=recipients,
         channel_opt_in=_granted_opt_in(web, external_actor_ref=uid(705), purpose="ORDER_TERMS"),
         now=LATER,
         proposal=proposal,
@@ -272,10 +277,38 @@ def test_provisional_blocked_and_verified_cross_channel_keeps_same_case_work_pro
         event_id=uid(712),
         previous_thread=ai_reply.thread,
         resolver=resolver,
+        recipient_directory=recipients,
     )
     assert step3.continuation == case_view
     assert step3.thread["thread"] == step1.thread["thread"]
     assert step3.thread["cases"] == [{"tenant_id": TENANT, "id": CASE_ID}]
+
+    # 跨渠道以 EMAIL 入站作 causation_id 回覆 WEB session 時，不得以 EMAIL actor 取代 WEB 收件人
+    with pytest.raises(ScopeMismatchError, match="target session recipient"):
+        prepare_text_ai_reply_event(
+            adapter=web,
+            thread=step3.thread,
+            session_id=web_binding.session_id,
+            event_id=uid(715),
+            causation_id=step3.event["event_id"],
+            correlation_id=CORRELATION_ID,
+            actor_id=ACTOR_AI,
+            owner_epoch=1,
+            owner_lease=_lease("AI_ACTIVE", epoch=1, owner_id=ACTOR_AI),
+            output=AiOutput(TENANT, CASE_ID, "REPLY", "cross-causation-spoof", 0),
+            subject=Subject(TENANT, web.channel_scope_id, "email-verified-1"),
+            access=ReplyAccess(resolver, lambda *_: HandoffState(TENANT, CASE_ID, "AI", 0)),
+            locale="zh-TW",
+            purpose="COMPLAINT",
+            read_terms=lambda *_: _terms(),
+            scale_for=_scale_twd,
+            occurred_at=LATER,
+            received_at=LATER,
+            content_ref_id=uid(716),
+            recipient_resolver=recipients,
+            channel_opt_in=_granted_opt_in(web, external_actor_ref="email-verified-1", purpose="COMPLAINT"),
+            now=LATER,
+        )
 
     stale_binding = dict(
         proposal_binding,
@@ -311,6 +344,7 @@ def test_provisional_blocked_and_verified_cross_channel_keeps_same_case_work_pro
             received_at=LATER,
             order_id="order-1",
             content_ref_id=uid(714),
+            recipient_resolver=recipients,
             channel_opt_in=_granted_opt_in(web, external_actor_ref=uid(705), purpose="ORDER_TERMS"),
             now=LATER,
             proposal=proposal,
@@ -334,6 +368,7 @@ def test_external_helpdesk_close_does_not_close_unfinished_work_or_case() -> Non
     verifier = SignedTextWebhookVerifier(
         {"desk": WebhookAccountConfig("desk", adapter, SYNTHETIC_SECRET, require_timestamp=True)}
     )
+    recipients = TextSessionRecipientDirectory()
     binding = _binding(conversation_num=102, session_num=302)
     inbound = ingest_text_inbound(
         adapter=adapter,
@@ -345,6 +380,7 @@ def test_external_helpdesk_close_does_not_close_unfinished_work_or_case() -> Non
         ),
         binding=binding,
         event_id=uid(701),
+        recipient_directory=recipients,
     )
     body = json.dumps(
         {
@@ -408,6 +444,7 @@ def test_external_helpdesk_close_does_not_close_unfinished_work_or_case() -> Non
         binding=line_binding,
         event_id=uid(702),
         previous_thread=inbound.thread,
+        recipient_directory=recipients,
     )
     closed_multi = apply_external_conversation_close(
         adapter=adapter,
@@ -452,6 +489,7 @@ def test_external_helpdesk_close_does_not_close_unfinished_work_or_case() -> Non
             received_at=LATER,
             order_id="order-1",
             content_ref_id=uid(704),
+            recipient_resolver=recipients,
             channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="ORDER_TERMS"),
             now=LATER,
         )
@@ -473,7 +511,7 @@ def test_external_helpdesk_close_does_not_close_unfinished_work_or_case() -> Non
             visibility="traveler_visible",
             case_id=CASE_ID,
             content_ref_id=uid(706),
-            subject=web_subject,
+            recipient_resolver=recipients,
             channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="CUSTOMER_REPLY"),
             now=LATER,
         )
@@ -519,6 +557,7 @@ def test_external_helpdesk_close_does_not_close_unfinished_work_or_case() -> Non
         received_at=LATER,
         order_id="order-1",
         content_ref_id=uid(710),
+        recipient_resolver=recipients,
         channel_opt_in=_granted_opt_in(line_adapter, external_actor_ref="user-1", purpose="ORDER_TERMS"),
         now=LATER,
     )
@@ -708,12 +747,14 @@ def test_draft_internal_note_sent_message_separation_and_retry_never_fabricates_
         lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
     )
 
+    recipients = TextSessionRecipientDirectory()
     inbound = ingest_text_inbound(
         adapter=adapter,
         envelope=_envelope(adapter),
         binding=binding,
         event_id=uid(701),
         resolver=resolver,
+        recipient_directory=recipients,
     )
     # 1. 未送草稿：不進 thread events、不可見旅客、不授權投遞或交易
     draft = create_text_reply_draft(
@@ -810,7 +851,7 @@ def test_draft_internal_note_sent_message_separation_and_retry_never_fabricates_
         visibility="traveler_visible",
         case_id=CASE_ID,
         content_ref_id=uid(706),
-        subject=subject,
+        recipient_resolver=recipients,
         channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="CUSTOMER_REPLY"),
         now=LATER,
     )
@@ -930,7 +971,7 @@ def test_draft_internal_note_sent_message_separation_and_retry_never_fabricates_
         visibility="traveler_visible",
         case_id=CASE_ID,
         content_ref_id=uid(717),
-        subject=subject,
+        recipient_resolver=recipients,
         channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="CUSTOMER_REPLY"),
         now=LATER,
     )

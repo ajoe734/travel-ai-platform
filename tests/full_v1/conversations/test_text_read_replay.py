@@ -20,6 +20,7 @@ from connectors.messaging import (
 from connectors.types import AuthorizationState
 from services.conversations.identity_resolution import Subject
 from services.conversations.text import (
+    TextSessionRecipientDirectory,
     TextThreadBinding,
     apply_text_delivery_receipt,
     ingest_text_inbound,
@@ -67,6 +68,7 @@ def setup() -> tuple[TextChannelAdapter, TextThreadBinding, dict]:
         tenant_id=TENANT, environment="MOCK", thread_id=THREAD, conversation_id=uid(101),
         session_id=uid(301), actor_id=CUSTOMER, correlation_id=CORRELATION, case_id=CASE,
     )
+    recipients = TextSessionRecipientDirectory()
     inbound = ingest_text_inbound(
         adapter=channel,
         envelope=VerifiedInboundTextEnvelope(
@@ -75,14 +77,17 @@ def setup() -> tuple[TextChannelAdapter, TextThreadBinding, dict]:
             provider_session_ref="session-1", external_actor_ref="guest-1", occurred_at=NOW,
             received_at=NOW, text="您好", raw_source={"in": 1}, signature_verified=True,
             signature_ref="sig-in", content_ref_id=uid(501),
-        ), binding=binding, event_id=INBOUND,
+        ),
+        binding=binding,
+        event_id=INBOUND,
+        recipient_directory=recipients,
     )
     reply = record_text_human_reply_event(
         adapter=channel, thread=inbound.thread, session_id=binding.session_id, event_id=REPLY,
         causation_id=INBOUND, correlation_id=CORRELATION, actor_id=HUMAN, owner_epoch=1,
         owner_lease=lease(), owner_revision=1, text="您好，請問需要什麼協助？", occurred_at=LATER,
         received_at=LATER, case_id=CASE, content_ref_id=uid(502),
-        subject=Subject(TENANT, channel.channel_scope_id, "guest-1"),
+        recipient_resolver=recipients,
         channel_opt_in=ChannelOptIn(
             tenant_id=TENANT, account_id=channel.account_id, environment="MOCK",
             channel_type="WEB", external_actor_ref="guest-1", status="GRANTED",

@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from connectors.messaging.text import (
     CAPABILITY_OUTBOUND,
+    ENVIRONMENTS,
     RETENTIONS,
     SESSION_STATUSES,
     ChannelOptIn,
@@ -34,6 +35,8 @@ from connectors.messaging.text import (
     VerifiedDeliveryReceiptEnvelope,
     VerifiedExternalConversationCloseEnvelope,
     VerifiedInboundTextEnvelope,
+    _UUID_RE,
+    _canonical_hash,
     _require_nonblank,
     _require_nonneg_int,
     _require_pos_int,
@@ -41,8 +44,8 @@ from connectors.messaging.text import (
     _require_timestamp,
     _require_uuid,
     _tenant_ref,
-    _canonical_hash,
     check_channel_opt_in,
+    ensure_supported_text_channel,
 )
 from connectors.types import SideEffect
 from services.conversations.handoff import AiOutput
@@ -122,6 +125,368 @@ class TextThreadBinding:
 
 
 @dataclass(frozen=True)
+class SessionRecipientQuery:
+    """由已驗證的目標主線、會話與帳號範圍推導之服務端收件人查詢鍵。"""
+
+    tenant_id: str
+    account_id: str
+    environment: str
+    channel_type: str
+    thread_id: str
+    conversation_id: str
+    session_id: str
+    external_conversation_ref: str
+    provider_session_ref: str
+    external_inbox_ref: str | None = None
+
+    def __post_init__(self) -> None:
+        normalized_channel = ensure_supported_text_channel(self.channel_type)
+        if self.channel_type != normalized_channel:
+            object.__setattr__(self, "channel_type", normalized_channel)
+        _require_uuid(self.tenant_id, "recipient_query.tenant_id")
+        _require_uuid(self.account_id, "recipient_query.account_id")
+        if type(self.environment) is not str or self.environment not in ENVIRONMENTS:
+            raise EnvelopeValidationError(f"unsupported environment: {self.environment!r}")
+        _require_uuid(self.thread_id, "recipient_query.thread_id")
+        _require_uuid(self.conversation_id, "recipient_query.conversation_id")
+        _require_uuid(self.session_id, "recipient_query.session_id")
+        _require_nonblank(self.external_conversation_ref, "recipient_query.external_conversation_ref")
+        _require_nonblank(self.provider_session_ref, "recipient_query.provider_session_ref")
+        if self.external_inbox_ref is not None:
+            _require_nonblank(self.external_inbox_ref, "recipient_query.external_inbox_ref")
+
+
+@dataclass(frozen=True)
+class TextSessionRecipient:
+    """可信服務端保存的目標 ``session``／``conversation`` 實際收件人綁定。"""
+
+    tenant_id: str
+    account_id: str
+    environment: str
+    channel_type: str
+    thread_id: str
+    conversation_id: str
+    session_id: str
+    external_conversation_ref: str
+    provider_session_ref: str
+    subject: Subject
+    external_inbox_ref: str | None = None
+    revoked_at: str | None = None
+
+    def __post_init__(self) -> None:
+        normalized_channel = ensure_supported_text_channel(self.channel_type)
+        if self.channel_type != normalized_channel:
+            object.__setattr__(self, "channel_type", normalized_channel)
+        _require_uuid(self.tenant_id, "recipient.tenant_id")
+        _require_uuid(self.account_id, "recipient.account_id")
+        if type(self.environment) is not str or self.environment not in ENVIRONMENTS:
+            raise EnvelopeValidationError(f"unsupported environment: {self.environment!r}")
+        _require_uuid(self.thread_id, "recipient.thread_id")
+        _require_uuid(self.conversation_id, "recipient.conversation_id")
+        _require_uuid(self.session_id, "recipient.session_id")
+        _require_nonblank(self.external_conversation_ref, "recipient.external_conversation_ref")
+        _require_nonblank(self.provider_session_ref, "recipient.provider_session_ref")
+        if self.external_inbox_ref is not None:
+            _require_nonblank(self.external_inbox_ref, "recipient.external_inbox_ref")
+        if not isinstance(self.subject, Subject):
+            raise EnvelopeValidationError("recipient.subject must be a trusted Subject")
+        expected_scope = f"{normalized_channel}:{self.account_id}:{self.environment}"
+        if self.subject.tenant_id != self.tenant_id or self.subject.channel != expected_scope:
+            raise ScopeMismatchError("recipient.subject does not match recipient scope")
+        if self.revoked_at is not None:
+            _require_timestamp(self.revoked_at, "recipient.revoked_at")
+
+    @property
+    def binding_key(self) -> tuple[str, str, str, str, str, str, str]:
+        return (
+            self.tenant_id,
+            self.account_id,
+            self.environment,
+            self.channel_type,
+            self.thread_id,
+            self.conversation_id,
+            self.session_id,
+        )
+
+
+SessionRecipientResolver = Callable[[SessionRecipientQuery], TextSessionRecipient | None]
+
+
+class TextSessionRecipientDirectory:
+    """記憶體／無狀態服務端收件人綁定目錄，防覆寫、防跨 session 混用、防復活已撤銷綁定。"""
+
+    def __init__(self) -> None:
+        self._bindings: dict[tuple[str, str, str, str, str, str, str], TextSessionRecipient] = {}
+
+    def bind(self, recipient: TextSessionRecipient) -> TextSessionRecipient:
+        if not isinstance(recipient, TextSessionRecipient):
+            raise EnvelopeValidationError("recipient must be a TextSessionRecipient")
+        key = recipient.binding_key
+        existing = self._bindings.get(key)
+        if existing is not None:
+            if existing.revoked_at is not None:
+                raise ReplyAuthorizationError(
+                    f"session recipient binding for {recipient.session_id!r} has been revoked"
+                )
+            if existing == recipient:
+                return existing
+            raise ScopeMismatchError(
+                "session already bound to a different recipient or channel ref"
+            )
+        self._bindings[key] = recipient
+        return recipient
+
+    def bind_inbound(
+        self,
+        *,
+        adapter: TextChannelAdapter,
+        envelope: VerifiedInboundTextEnvelope,
+        binding: TextThreadBinding,
+    ) -> TextSessionRecipient:
+        adapter._check_envelope_scope(envelope)
+        if binding.tenant_id != adapter.tenant_id or binding.environment != adapter.environment:
+            raise ScopeMismatchError("binding tenant_id or environment does not match adapter")
+        recipient = TextSessionRecipient(
+            tenant_id=adapter.tenant_id,
+            account_id=adapter.account_id,
+            environment=adapter.environment,
+            channel_type=adapter.channel_type,
+            thread_id=binding.thread_id,
+            conversation_id=binding.conversation_id,
+            session_id=binding.session_id,
+            external_conversation_ref=envelope.external_conversation_ref,
+            provider_session_ref=envelope.provider_session_ref,
+            subject=Subject(adapter.tenant_id, adapter.channel_scope_id, envelope.external_actor_ref),
+            external_inbox_ref=adapter.external_inbox_ref,
+        )
+        return self.bind(recipient)
+
+    def revoke(
+        self,
+        *,
+        tenant_id: str,
+        account_id: str,
+        environment: str,
+        channel_type: str,
+        thread_id: str,
+        conversation_id: str,
+        session_id: str,
+        revoked_at: str,
+    ) -> TextSessionRecipient:
+        normalized_channel = ensure_supported_text_channel(channel_type)
+        _require_timestamp(revoked_at, "revoked_at")
+        key = (
+            tenant_id,
+            account_id,
+            environment,
+            normalized_channel,
+            thread_id,
+            conversation_id,
+            session_id,
+        )
+        existing = self._bindings.get(key)
+        if existing is None:
+            raise ScopeMismatchError(
+                f"no session recipient binding found for session {session_id!r}"
+            )
+        revoked = TextSessionRecipient(
+            tenant_id=existing.tenant_id,
+            account_id=existing.account_id,
+            environment=existing.environment,
+            channel_type=existing.channel_type,
+            thread_id=existing.thread_id,
+            conversation_id=existing.conversation_id,
+            session_id=existing.session_id,
+            external_conversation_ref=existing.external_conversation_ref,
+            provider_session_ref=existing.provider_session_ref,
+            subject=existing.subject,
+            external_inbox_ref=existing.external_inbox_ref,
+            revoked_at=revoked_at,
+        )
+        self._bindings[key] = revoked
+        return revoked
+
+    def resolve(self, query: SessionRecipientQuery) -> TextSessionRecipient | None:
+        if not isinstance(query, SessionRecipientQuery):
+            raise EnvelopeValidationError("query must be a SessionRecipientQuery")
+        key = (
+            query.tenant_id,
+            query.account_id,
+            query.environment,
+            query.channel_type,
+            query.thread_id,
+            query.conversation_id,
+            query.session_id,
+        )
+        existing = self._bindings.get(key)
+        if existing is None:
+            return None
+        if (
+            existing.external_conversation_ref != query.external_conversation_ref
+            or existing.provider_session_ref != query.provider_session_ref
+            or existing.external_inbox_ref != query.external_inbox_ref
+        ):
+            return None
+        return existing
+
+    def __call__(self, query: SessionRecipientQuery) -> TextSessionRecipient | None:
+        return self.resolve(query)
+
+
+class PostgresSessionRecipientResolver:
+    """從真實 PG RLS 資料表查詢目標 ``session``／``conversation`` 的已驗簽入站收件人。"""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def __call__(self, query: SessionRecipientQuery) -> TextSessionRecipient | None:
+        if not isinstance(query, SessionRecipientQuery):
+            raise EnvelopeValidationError("query must be a SessionRecipientQuery")
+        channel_scope = f"{query.channel_type}:{query.account_id}:{query.environment}"
+        rows = list(
+            self._conn.execute(
+                """SELECT DISTINCT i.raw_payload->'receipt'->>'subject_id'
+                     FROM conversation_event e
+                     JOIN channel_session s
+                       ON (s.tenant_id, s.id, s.thread_id, s.conversation_id, s.account_id)
+                        = (e.tenant_id, e.session_id, e.thread_id, e.conversation_id, e.account_id)
+                     JOIN channel_conversation c
+                       ON (c.tenant_id, c.id, c.thread_id, c.account_id, c.channel)
+                        = (s.tenant_id, s.conversation_id, s.thread_id, s.account_id, s.channel)
+                     JOIN inbox_event i
+                       ON (i.tenant_id, i.id) = (e.tenant_id, e.inbox_id)
+                    WHERE e.tenant_id = %s
+                      AND e.thread_id = %s
+                      AND e.conversation_id = %s
+                      AND e.session_id = %s
+                      AND e.account_id = %s
+                      AND e.event_type = 'INBOUND_MESSAGE'
+                      AND s.channel = %s
+                      AND s.provider_ref = %s
+                      AND c.external_ref = %s
+                      AND i.connector_account_id = %s
+                      AND i.environment = %s
+                      AND i.processing_status = 'PROCESSED'
+                      AND i.raw_payload->'receipt'->>'tenant_id' = %s
+                      AND i.raw_payload->'receipt'->>'channel' = %s
+                      AND i.raw_payload->'receipt'->>'conversation_id' = %s
+                      AND (i.raw_payload->>'external_inbox_ref') IS NOT DISTINCT FROM %s""",
+                (
+                    query.tenant_id,
+                    query.thread_id,
+                    query.conversation_id,
+                    query.session_id,
+                    query.account_id,
+                    query.channel_type,
+                    query.provider_session_ref,
+                    query.external_conversation_ref,
+                    query.account_id,
+                    query.environment,
+                    query.tenant_id,
+                    channel_scope,
+                    query.conversation_id,
+                    query.external_inbox_ref,
+                ),
+            )
+        )
+        if len(rows) != 1:
+            return None
+        subject_id = rows[0][0]
+        if type(subject_id) is not str or not subject_id.strip():
+            return None
+        if _UUID_RE.fullmatch(subject_id) is not None:
+            latest_link = self._conn.execute(
+                """SELECT status FROM identity_link
+                    WHERE tenant_id = %s AND conversation_id = %s AND subject_id = %s
+                    ORDER BY revision DESC LIMIT 1""",
+                (query.tenant_id, query.conversation_id, subject_id),
+            ).fetchone()
+            if latest_link is not None and latest_link[0] == "REVOKED":
+                return None
+        return TextSessionRecipient(
+            tenant_id=query.tenant_id,
+            account_id=query.account_id,
+            environment=query.environment,
+            channel_type=query.channel_type,
+            thread_id=query.thread_id,
+            conversation_id=query.conversation_id,
+            session_id=query.session_id,
+            external_conversation_ref=query.external_conversation_ref,
+            provider_session_ref=query.provider_session_ref,
+            subject=Subject(query.tenant_id, channel_scope, subject_id),
+            external_inbox_ref=query.external_inbox_ref,
+        )
+
+
+def _resolve_verified_session_recipient(
+    *,
+    resolve_recipient: Any,
+    adapter: TextChannelAdapter,
+    thread_id: str,
+    session: dict[str, Any],
+    conversation: dict[str, Any],
+    claimed_subject: Subject | None = None,
+) -> TextSessionRecipient:
+    """透過可信服務端解析器取得目標 ``session``／``conversation`` 的實際收件人並核對範圍。"""
+    if not callable(resolve_recipient):
+        raise ReplyAuthorizationError(
+            "traveler_visible reply requires trusted server-side recipient resolver"
+        )
+    query = SessionRecipientQuery(
+        tenant_id=adapter.tenant_id,
+        account_id=adapter.account_id,
+        environment=adapter.environment,
+        channel_type=adapter.channel_type,
+        thread_id=thread_id,
+        conversation_id=conversation["conversation"]["id"],
+        session_id=session["session"]["id"],
+        external_conversation_ref=conversation["external_ref"],
+        provider_session_ref=session["provider_session_ref"],
+        external_inbox_ref=adapter.external_inbox_ref,
+    )
+    resolved = resolve_recipient(query)
+    if resolved is None:
+        raise ReplyAuthorizationError(
+            f"missing server-side recipient binding for session {query.session_id!r}"
+        )
+    if not isinstance(resolved, TextSessionRecipient):
+        raise EnvelopeValidationError(
+            "recipient resolver must return TextSessionRecipient or None"
+        )
+    if resolved.revoked_at is not None:
+        raise ReplyAuthorizationError(
+            f"recipient binding for session {query.session_id!r} has been revoked"
+        )
+    if (
+        resolved.tenant_id != query.tenant_id
+        or resolved.account_id != query.account_id
+        or resolved.environment != query.environment
+        or resolved.channel_type != query.channel_type
+        or resolved.thread_id != query.thread_id
+        or resolved.conversation_id != query.conversation_id
+        or resolved.session_id != query.session_id
+        or resolved.external_conversation_ref != query.external_conversation_ref
+        or resolved.provider_session_ref != query.provider_session_ref
+        or resolved.external_inbox_ref != query.external_inbox_ref
+        or resolved.subject.tenant_id != adapter.tenant_id
+        or resolved.subject.channel != adapter.channel_scope_id
+    ):
+        raise ScopeMismatchError(
+            "resolved session recipient does not match target session/conversation scope"
+        )
+    if claimed_subject is not None:
+        if not isinstance(claimed_subject, Subject):
+            raise EnvelopeValidationError("subject must be a trusted Subject")
+        if (
+            claimed_subject.tenant_id != adapter.tenant_id
+            or claimed_subject.channel != adapter.channel_scope_id
+            or claimed_subject != resolved.subject
+        ):
+            raise ScopeMismatchError("subject does not match target session recipient")
+    return resolved
+
+
+@dataclass(frozen=True)
 class TextInboundResult:
     """入站文字映射與主線投影結果。"""
 
@@ -130,6 +495,7 @@ class TextInboundResult:
     event: dict[str, Any]
     capture: InboundCapture
     continuation: CaseView | None
+    recipient: TextSessionRecipient | None = None
 
 
 @dataclass(frozen=True)
@@ -379,6 +745,7 @@ def ingest_text_inbound(
     source_revision: str | None = None,
     source_purpose: str = "INQUIRY",
     source_usage: str = "ACTIVE",
+    recipient_directory: TextSessionRecipientDirectory | None = None,
 ) -> TextInboundResult:
     """映射已驗證入站文字事件並透過共用 ``validate`` 產生主線投影。
 
@@ -440,6 +807,19 @@ def ingest_text_inbound(
         adapter.producer,
         envelope.source_event_id,
     )
+    recipient = TextSessionRecipient(
+        tenant_id=adapter.tenant_id,
+        account_id=adapter.account_id,
+        environment=adapter.environment,
+        channel_type=adapter.channel_type,
+        thread_id=binding.thread_id,
+        conversation_id=binding.conversation_id,
+        session_id=binding.session_id,
+        external_conversation_ref=envelope.external_conversation_ref,
+        provider_session_ref=envelope.provider_session_ref,
+        subject=mapped.capture.message.subject,
+        external_inbox_ref=adapter.external_inbox_ref,
+    )
     if prior_projection is not None:
         for existing in prior_projection["events"]:
             if _event_source_key(prior_projection, existing) == source_key:
@@ -450,6 +830,7 @@ def ingest_text_inbound(
                         event=deepcopy(existing),
                         capture=mapped.capture,
                         continuation=None,
+                        recipient=recipient,
                     )
                 raise ReplayConflictError(
                     "same source_event_id replayed with different content or binding",
@@ -502,6 +883,8 @@ def ingest_text_inbound(
         environment=adapter.environment,
         previous_thread=previous_thread,
     )
+    if recipient_directory is not None:
+        recipient_directory.bind(recipient)
     continuation = resolver.resolve(mapped.capture.message) if resolver is not None else None
     return TextInboundResult(
         outcome="CREATED",
@@ -509,6 +892,7 @@ def ingest_text_inbound(
         event=deepcopy(mapped.event),
         capture=mapped.capture,
         continuation=continuation,
+        recipient=recipient,
     )
 
 
@@ -544,8 +928,9 @@ def prepare_text_ai_reply_event(
     identity_link: dict[str, Any] | None = None,
     evidence_links: tuple[dict[str, Any], ...] = (),
     channel_opt_in: ChannelOptIn,
+    recipient_resolver: SessionRecipientResolver,
 ) -> TextReplyResult:
-    """經可信 ``OwnerLease``（``AI_ACTIVE``）、``channel_opt_in``、既有 ``prepare_reply`` 與帳號能力核對後，追加 ``AI_RESPONSE`` 事件。"""
+    """經可信 ``OwnerLease``（``AI_ACTIVE``）、目標 session 收件人解析、``channel_opt_in``、既有 ``prepare_reply`` 與帳號能力核對後，追加 ``AI_RESPONSE`` 事件。"""
     adapter.ensure_capability(CAPABILITY_OUTBOUND, SideEffect.WRITE)
     _require_uuid(session_id, "session_id")
     _require_uuid(event_id, "event_id")
@@ -573,7 +958,7 @@ def prepare_text_ai_reply_event(
         raise EnvelopeValidationError("evidence_links must be a tuple")
 
     prior_projection = _validate_thread(thread, adapter)
-    session, _ = _resolve_session_and_conversation(prior_projection, adapter, session_id)
+    session, conversation = _resolve_session_and_conversation(prior_projection, adapter, session_id)
     events_by_id = {e["event_id"]: e for e in prior_projection["events"]}
     if causation_id not in events_by_id:
         raise EnvelopeValidationError(f"causation_id {causation_id!r} not found in thread")
@@ -599,12 +984,23 @@ def prepare_text_ai_reply_event(
         raise ReplyAuthorizationError(
             f"session {session_id!r} is not ACTIVE (status={session['status']})"
         )
-    # Enforce channel opt-in against the authenticated Subject and actual reply
-    # purpose; callers cannot omit or override either dimension.
+    # Resolve the authoritative recipient bound to the target session/conversation
+    # from the trusted server-side directory/store; callers cannot substitute
+    # another actor's Subject+opt-in pair or reuse a cross-channel causation actor.
+    resolved_recipient = _resolve_verified_session_recipient(
+        resolve_recipient=recipient_resolver,
+        adapter=adapter,
+        thread_id=prior_projection["thread"]["id"],
+        session=session,
+        conversation=conversation,
+        claimed_subject=subject,
+    )
+    # Enforce channel opt-in against the resolved session recipient and actual
+    # reply purpose; callers cannot omit or override either dimension.
     check_channel_opt_in(
         channel_opt_in,
         adapter=adapter,
-        external_actor_ref=subject.subject_id,
+        external_actor_ref=resolved_recipient.subject.subject_id,
         purpose=purpose,
         now=effective_now,
     )
@@ -624,7 +1020,7 @@ def prepare_text_ai_reply_event(
             adapter=adapter,
             thread=prior_projection,
             session=session,
-            subject=subject,
+            subject=resolved_recipient.subject,
             output=output,
             actor_id=actor_id,
             owner_epoch=owner_epoch,
@@ -641,7 +1037,7 @@ def prepare_text_ai_reply_event(
             )
 
     rendered = prepare_reply(
-        subject=subject,
+        subject=resolved_recipient.subject,
         output=output,
         access=access,
         locale=locale,
@@ -741,7 +1137,7 @@ def record_text_human_reply_event(
     retention: str = "RETAINED",
     channel_sequence: int | None = None,
     now: str,
-    subject: Subject | None = None,
+    recipient_resolver: SessionRecipientResolver | None = None,
     channel_opt_in: ChannelOptIn | None = None,
 ) -> TextReplyResult:
     """經可信 ``OwnerLease``（``HUMAN_ACTIVE``）核對後，記錄真人對客回覆或內部備註（``internal`` 不可掛載對客 ``DELIVERY``）。"""
@@ -749,9 +1145,9 @@ def record_text_human_reply_event(
         raise EnvelopeValidationError(f"unsupported human reply visibility: {visibility!r}")
     if visibility == "traveler_visible":
         adapter.ensure_capability(CAPABILITY_OUTBOUND, SideEffect.WRITE)
-    elif channel_opt_in is not None or subject is not None:
+    elif channel_opt_in is not None or recipient_resolver is not None:
         raise EnvelopeValidationError(
-            "internal notes do not use customer subject or channel opt-in"
+            "internal notes do not use customer recipient resolver or channel opt-in"
         )
     _require_uuid(session_id, "session_id")
     _require_uuid(event_id, "event_id")
@@ -771,7 +1167,7 @@ def record_text_human_reply_event(
         _require_uuid(case_id, "case_id")
 
     prior_projection = _validate_thread(thread, adapter)
-    session, _ = _resolve_session_and_conversation(prior_projection, adapter, session_id)
+    session, conversation = _resolve_session_and_conversation(prior_projection, adapter, session_id)
     events_by_id = {e["event_id"]: e for e in prior_projection["events"]}
     if causation_id not in events_by_id:
         raise EnvelopeValidationError(f"causation_id {causation_id!r} not found in thread")
@@ -793,10 +1189,13 @@ def record_text_human_reply_event(
             raise ReplyAuthorizationError(
                 f"session {session_id!r} is not ACTIVE (status={session['status']})"
             )
-        if not isinstance(subject, Subject):
-            raise EnvelopeValidationError("traveler_visible human reply requires trusted Subject")
-        if subject.tenant_id != adapter.tenant_id or subject.channel != adapter.channel_scope_id:
-            raise ScopeMismatchError("subject does not match adapter tenant/channel scope")
+        resolved_recipient = _resolve_verified_session_recipient(
+            resolve_recipient=recipient_resolver,
+            adapter=adapter,
+            thread_id=prior_projection["thread"]["id"],
+            session=session,
+            conversation=conversation,
+        )
         if channel_opt_in is None:
             raise ChannelOptInError(
                 "traveler_visible human reply requires valid channel_opt_in"
@@ -804,7 +1203,7 @@ def record_text_human_reply_event(
         check_channel_opt_in(
             channel_opt_in,
             adapter=adapter,
-            external_actor_ref=subject.subject_id,
+            external_actor_ref=resolved_recipient.subject.subject_id,
             purpose="CUSTOMER_REPLY",
             now=effective_now,
         )

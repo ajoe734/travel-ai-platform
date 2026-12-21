@@ -34,6 +34,9 @@ from services.conversations.identity_resolution import (
 )
 from services.conversations.outbound import ReplyAccess
 from services.conversations.text import (
+    ReplyAuthorizationError,
+    TextSessionRecipient,
+    TextSessionRecipientDirectory,
     TextThreadBinding,
     apply_text_delivery_receipt,
     ingest_text_inbound,
@@ -759,8 +762,14 @@ def test_signed_delivery_receipt_webhook_and_read_capability_boundary() -> None:
             lambda value: link if value == subject else None,
             lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
         )
+        recipients = TextSessionRecipientDirectory()
         inbound = ingest_text_inbound(
-            adapter=adapter, envelope=env, binding=binding, event_id=uid(710 + conv_num), resolver=resolver
+            adapter=adapter,
+            envelope=env,
+            binding=binding,
+            event_id=uid(710 + conv_num),
+            resolver=resolver,
+            recipient_directory=recipients,
         )
         reply = prepare_text_ai_reply_event(
             adapter=adapter,
@@ -784,6 +793,7 @@ def test_signed_delivery_receipt_webhook_and_read_capability_boundary() -> None:
             order_id="order-1",
             content_ref_id=uid(730 + conv_num),
             now=LATER,
+            recipient_resolver=recipients,
             channel_opt_in=_opt_in(adapter, purpose="ORDER_TERMS"),
         )
         return binding, reply
@@ -900,12 +910,14 @@ def test_channel_opt_in_enforced_for_ai_and_human_outbound_and_skipped_for_inter
     )
     from tests.full_v1.conversations.test_text_mapping import _envelope
 
+    recipients = TextSessionRecipientDirectory()
     inbound = ingest_text_inbound(
         adapter=adapter,
         envelope=_envelope(adapter, external_actor_ref="actor-ext-1", external_inbox_ref=adapter.external_inbox_ref),
         binding=binding,
         event_id=uid(701),
         resolver=resolver,
+        recipient_directory=recipients,
     )
     base_ai = dict(
         adapter=adapter,
@@ -946,34 +958,97 @@ def test_channel_opt_in_enforced_for_ai_and_human_outbound_and_skipped_for_inter
     ]
     for bad in bad_opt_ins:
         with pytest.raises(ChannelOptInError):
-            prepare_text_ai_reply_event(**base_ai, channel_opt_in=bad)
+            prepare_text_ai_reply_event(
+                **base_ai, recipient_resolver=recipients, channel_opt_in=bad
+            )
         assert inbound.thread == before
 
-    # 省略 channel_opt_in、傳 None、或試圖以已移除參數成對覆寫 actor/purpose 均必須拒絕
+    # 省略 recipient_resolver / channel_opt_in、傳 None、缺失綁定、或試圖成對覆寫 actor/purpose 均必須拒絕
+    with pytest.raises(TypeError, match="recipient_resolver"):
+        prepare_text_ai_reply_event(
+            **base_ai, channel_opt_in=_opt_in(adapter, purpose="ORDER_TERMS")
+        )
+    with pytest.raises(ReplyAuthorizationError, match="recipient resolver"):
+        prepare_text_ai_reply_event(
+            **base_ai,
+            recipient_resolver=None,  # type: ignore[arg-type]
+            channel_opt_in=_opt_in(adapter, purpose="ORDER_TERMS"),
+        )
+    with pytest.raises(ReplyAuthorizationError, match="missing server-side recipient binding"):
+        prepare_text_ai_reply_event(
+            **base_ai,
+            recipient_resolver=lambda _query: None,
+            channel_opt_in=_opt_in(adapter, purpose="ORDER_TERMS"),
+        )
     with pytest.raises(TypeError, match="channel_opt_in"):
-        prepare_text_ai_reply_event(**base_ai)
+        prepare_text_ai_reply_event(**base_ai, recipient_resolver=recipients)
     with pytest.raises(ChannelOptInError):
-        prepare_text_ai_reply_event(**base_ai, channel_opt_in=None)  # type: ignore[arg-type]
+        prepare_text_ai_reply_event(
+            **base_ai,
+            recipient_resolver=recipients,
+            channel_opt_in=None,  # type: ignore[arg-type]
+        )
     with pytest.raises(TypeError, match="opt_in_actor_ref"):
         prepare_text_ai_reply_event(
             **base_ai,
+            recipient_resolver=recipients,
             channel_opt_in=_opt_in(adapter, external_actor_ref="other-actor"),
             opt_in_actor_ref="other-actor",
         )
     with pytest.raises(TypeError, match="opt_in_purpose"):
         prepare_text_ai_reply_event(
             **base_ai,
+            recipient_resolver=recipients,
             channel_opt_in=_opt_in(adapter, purpose="MARKETING"),
             opt_in_purpose="MARKETING",
         )
+    # AI 同類入口（COMPLAINT 無 order_id、ORDER_TERMS 有案件權限）：成對傳入 other Subject + other opt-in 均拒絕
+    other = Subject(TENANT, adapter.channel_scope_id, "other-actor")
+    assert resolver.current_view(other, CASE_ID) is None
+    with pytest.raises(ScopeMismatchError, match="target session recipient"):
+        prepare_text_ai_reply_event(
+            **{
+                **base_ai,
+                "subject": other,
+                "purpose": "COMPLAINT",
+                "order_id": None,
+                "recipient_resolver": recipients,
+                "channel_opt_in": _opt_in(
+                    adapter, external_actor_ref="other-actor", purpose="COMPLAINT"
+                ),
+            }
+        )
+    other_link = VerifiedLink(other, "traveler-1", "proof-other")
+    dual_resolver = IdentityResolver(
+        lambda value: link if value == subject else (other_link if value == other else None),
+        lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
+    )
+    with pytest.raises(ScopeMismatchError, match="target session recipient"):
+        prepare_text_ai_reply_event(
+            **{
+                **base_ai,
+                "subject": other,
+                "access": ReplyAccess(
+                    dual_resolver, lambda *_: HandoffState(TENANT, CASE_ID, "AI", 0)
+                ),
+                "recipient_resolver": recipients,
+                "channel_opt_in": _opt_in(
+                    adapter, external_actor_ref="other-actor", purpose="ORDER_TERMS"
+                ),
+            }
+        )
     assert inbound.thread == before
 
-    # 有效同意正例（可信 subject=actor-ext-1、實際用途=ORDER_TERMS）
-    ai_ok = prepare_text_ai_reply_event(**base_ai, channel_opt_in=_opt_in(adapter, purpose="ORDER_TERMS"))
+    # 有效同意正例（目標 session 收件人=actor-ext-1、實際用途=ORDER_TERMS）
+    ai_ok = prepare_text_ai_reply_event(
+        **base_ai,
+        recipient_resolver=recipients,
+        channel_opt_in=_opt_in(adapter, purpose="ORDER_TERMS"),
+    )
     assert ai_ok.event["event_type"] == "AI_RESPONSE"
 
-    # 真人對客回覆同樣強制依可信 subject 與 CUSTOMER_REPLY 用途核對 opt-in；
-    # 內部備註不受 opt-in 管控且禁止夾帶 subject 或 opt-in
+    # 真人對客回覆不再接受呼叫端 subject，一律改由可信服務端依目標 session/conversation 解析實際收件人；
+    # 內部備註不受 opt-in／recipient_resolver 管控且禁止夾帶任何客戶對象欄位
     human_lease = _lease("HUMAN_ACTIVE", epoch=2, owner_id=ACTOR_HUMAN)
     human_base = dict(
         adapter=adapter,
@@ -994,29 +1069,61 @@ def test_channel_opt_in_enforced_for_ai_and_human_outbound_and_skipped_for_inter
         content_ref_id=uid(705),
         now=LATER,
     )
-    with pytest.raises(EnvelopeValidationError, match="trusted Subject"):
+    assert inbound.recipient is not None
+    with pytest.raises(ReplyAuthorizationError, match="recipient resolver"):
         record_text_human_reply_event(
             **human_base, channel_opt_in=_opt_in(adapter, purpose="CUSTOMER_REPLY")
         )
-    with pytest.raises(ScopeMismatchError, match="subject"):
+    with pytest.raises(ReplyAuthorizationError, match="recipient resolver"):
         record_text_human_reply_event(
             **human_base,
-            subject=Subject(OTHER_TENANT, adapter.channel_scope_id, "actor-ext-1"),
+            recipient_resolver=inbound.recipient,  # type: ignore[arg-type]
             channel_opt_in=_opt_in(adapter, purpose="CUSTOMER_REPLY"),
         )
+    with pytest.raises(ReplyAuthorizationError, match="missing server-side recipient binding"):
+        record_text_human_reply_event(
+            **human_base,
+            recipient_resolver=lambda _query: None,
+            channel_opt_in=_opt_in(adapter, purpose="CUSTOMER_REPLY"),
+        )
+    with pytest.raises(ScopeMismatchError, match="target session/conversation scope"):
+        wrong_session_recipient = TextSessionRecipient(
+            tenant_id=adapter.tenant_id,
+            account_id=adapter.account_id,
+            environment=adapter.environment,
+            channel_type=adapter.channel_type,
+            thread_id=binding.thread_id,
+            conversation_id=binding.conversation_id,
+            session_id=uid(399),
+            external_conversation_ref="room-1",
+            provider_session_ref="sess-1",
+            subject=other,
+            external_inbox_ref=adapter.external_inbox_ref,
+        )
+        record_text_human_reply_event(
+            **human_base,
+            recipient_resolver=lambda _query: wrong_session_recipient,
+            channel_opt_in=_opt_in(adapter, external_actor_ref="other-actor", purpose="CUSTOMER_REPLY"),
+        )
+    with pytest.raises(TypeError, match="subject"):
+        record_text_human_reply_event(
+            **human_base,
+            subject=other,
+            channel_opt_in=_opt_in(adapter, external_actor_ref="other-actor", purpose="CUSTOMER_REPLY"),
+        )
     with pytest.raises(ChannelOptInError):
-        record_text_human_reply_event(**human_base, subject=subject)
+        record_text_human_reply_event(**human_base, recipient_resolver=recipients)
     with pytest.raises(TypeError, match="opt_in_actor_ref"):
         record_text_human_reply_event(
             **human_base,
-            subject=subject,
+            recipient_resolver=recipients,
             channel_opt_in=_opt_in(adapter, external_actor_ref="other-actor", purpose="CUSTOMER_REPLY"),
             opt_in_actor_ref="other-actor",
         )
     with pytest.raises(TypeError, match="opt_in_purpose"):
         record_text_human_reply_event(
             **human_base,
-            subject=subject,
+            recipient_resolver=recipients,
             channel_opt_in=_opt_in(adapter, purpose="MARKETING"),
             opt_in_purpose="MARKETING",
         )
@@ -1028,13 +1135,13 @@ def test_channel_opt_in_enforced_for_ai_and_human_outbound_and_skipped_for_inter
     ):
         with pytest.raises(ChannelOptInError):
             record_text_human_reply_event(
-                **human_base, subject=subject, channel_opt_in=bad_human_opt_in
+                **human_base, recipient_resolver=recipients, channel_opt_in=bad_human_opt_in
             )
     assert inbound.thread == before
 
     human_ok = record_text_human_reply_event(
         **human_base,
-        subject=subject,
+        recipient_resolver=recipients,
         channel_opt_in=_opt_in(adapter, purpose="CUSTOMER_REPLY"),
     )
     assert human_ok.event["event_type"] == "HUMAN_RESPONSE"
@@ -1062,6 +1169,27 @@ def test_channel_opt_in_enforced_for_ai_and_human_outbound_and_skipped_for_inter
             channel_opt_in=_opt_in(adapter, purpose="CUSTOMER_REPLY"),
         )
     with pytest.raises(EnvelopeValidationError, match="internal notes"):
+        record_text_human_reply_event(
+            adapter=adapter,
+            thread=inbound.thread,
+            session_id=binding.session_id,
+            event_id=uid(706),
+            causation_id=inbound.event["event_id"],
+            correlation_id=CORRELATION_ID,
+            actor_id=ACTOR_HUMAN,
+            owner_epoch=2,
+            owner_lease=human_lease,
+            owner_revision=1,
+            text="內部備註",
+            occurred_at=LATER,
+            received_at=LATER,
+            visibility="internal",
+            case_id=CASE_ID,
+            content_ref_id=uid(707),
+            now=LATER,
+            recipient_resolver=recipients,
+        )
+    with pytest.raises(TypeError, match="subject"):
         record_text_human_reply_event(
             adapter=adapter,
             thread=inbound.thread,
@@ -1109,6 +1237,416 @@ def test_channel_opt_in_enforced_for_ai_and_human_outbound_and_skipped_for_inter
         purpose="ORDER_TERMS",
         now=LATER,
     )
+
+
+def test_session_recipient_isolation_swap_revoke_cross_channel_and_internal_note() -> None:
+    """驗證同帳號雙人互換、撤銷收件人、合法跨渠道不採 causation actor 及內部備註豁免。"""
+    from tests.full_v1.conversations.test_text_mapping import _envelope
+
+    line = _inbox_adapter("LINE", 201)
+    web = _inbox_adapter("WEB", 202)
+    recipients = TextSessionRecipientDirectory()
+
+    # 同一個 LINE 帳號＋inbox 下的兩位不同旅客 session（兩位皆有合法 GRANTED opt-in 與案件權限）
+    binding_a = TextThreadBinding(
+        tenant_id=TENANT,
+        environment="MOCK",
+        thread_id=uid(10),
+        conversation_id=uid(101),
+        session_id=uid(301),
+        actor_id=ACTOR_CUSTOMER,
+        correlation_id=CORRELATION_ID,
+        case_id=CASE_ID,
+    )
+    binding_b = TextThreadBinding(
+        tenant_id=TENANT,
+        environment="MOCK",
+        thread_id=uid(10),
+        conversation_id=uid(102),
+        session_id=uid(302),
+        actor_id=ACTOR_CUSTOMER,
+        correlation_id=CORRELATION_ID,
+        case_id=CASE_ID,
+    )
+    binding_web = TextThreadBinding(
+        tenant_id=TENANT,
+        environment="MOCK",
+        thread_id=uid(10),
+        conversation_id=uid(103),
+        session_id=uid(303),
+        actor_id=ACTOR_CUSTOMER,
+        correlation_id=CORRELATION_ID,
+        case_id=CASE_ID,
+    )
+
+    subject_a = Subject(TENANT, line.channel_scope_id, "actor-a")
+    subject_b = Subject(TENANT, line.channel_scope_id, "actor-b")
+    subject_web = Subject(TENANT, web.channel_scope_id, "web-actor-1")
+    links = {
+        subject_a: VerifiedLink(subject_a, "traveler-1", "proof-a"),
+        subject_b: VerifiedLink(subject_b, "traveler-1", "proof-b"),
+        subject_web: VerifiedLink(subject_web, "traveler-1", "proof-web"),
+    }
+    view = CaseView(TENANT, CASE_ID, "traveler-1", ("order-1",), ("work-1",))
+    resolver = IdentityResolver(
+        lambda value: links.get(value),
+        lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
+    )
+
+    in_a = ingest_text_inbound(
+        adapter=line,
+        envelope=_envelope(
+            line,
+            source_event_id="line-in-a",
+            external_conversation_ref="line-room-a",
+            provider_session_ref="line-sess-a",
+            external_actor_ref="actor-a",
+            external_inbox_ref=line.external_inbox_ref,
+        ),
+        binding=binding_a,
+        event_id=uid(801),
+        resolver=resolver,
+        recipient_directory=recipients,
+    )
+    in_b = ingest_text_inbound(
+        adapter=line,
+        envelope=_envelope(
+            line,
+            source_event_id="line-in-b",
+            external_conversation_ref="line-room-b",
+            provider_session_ref="line-sess-b",
+            external_actor_ref="actor-b",
+            external_inbox_ref=line.external_inbox_ref,
+        ),
+        binding=binding_b,
+        event_id=uid(802),
+        previous_thread=in_a.thread,
+        resolver=resolver,
+        recipient_directory=recipients,
+    )
+    in_web = ingest_text_inbound(
+        adapter=web,
+        envelope=_envelope(
+            web,
+            source_event_id="web-in-1",
+            external_conversation_ref="web-room-1",
+            provider_session_ref="web-sess-1",
+            external_actor_ref="web-actor-1",
+            external_inbox_ref=web.external_inbox_ref,
+        ),
+        binding=binding_web,
+        event_id=uid(803),
+        previous_thread=in_b.thread,
+        resolver=resolver,
+        recipient_directory=recipients,
+    )
+    base_thread = in_web.thread
+    before = deepcopy(base_thread)
+    human_lease = _lease("HUMAN_ACTIVE", epoch=2, owner_id=ACTOR_HUMAN)
+    ai_lease = _lease("AI_ACTIVE", epoch=1, owner_id=ACTOR_AI)
+
+    # 1. 入站嘗試把既有 session_a 改綁給 actor-b 必須拒絕
+    with pytest.raises(ScopeMismatchError, match="different recipient"):
+        recipients.bind_inbound(
+            adapter=line,
+            envelope=_envelope(
+                line,
+                source_event_id="line-hijack-a",
+                external_conversation_ref="line-room-a",
+                provider_session_ref="line-sess-a",
+                external_actor_ref="actor-b",
+                external_inbox_ref=line.external_inbox_ref,
+            ),
+            binding=binding_a,
+        )
+
+    # 2. 同帳號雙人互換：A session 不可用 B 的 Subject/opt-in，B session 不可用 A 的
+    for sess_id, cause_id, wrong_actor, right_actor, wrong_subj, right_subj, ev_base in (
+        (binding_a.session_id, in_a.event["event_id"], "actor-b", "actor-a", subject_b, subject_a, 810),
+        (binding_b.session_id, in_b.event["event_id"], "actor-a", "actor-b", subject_a, subject_b, 820),
+    ):
+        with pytest.raises(ChannelOptInError):
+            record_text_human_reply_event(
+                adapter=line,
+                thread=base_thread,
+                session_id=sess_id,
+                event_id=uid(ev_base),
+                causation_id=cause_id,
+                correlation_id=CORRELATION_ID,
+                actor_id=ACTOR_HUMAN,
+                owner_epoch=2,
+                owner_lease=human_lease,
+                owner_revision=1,
+                text="錯人回覆",
+                occurred_at=LATER,
+                received_at=LATER,
+                visibility="traveler_visible",
+                case_id=CASE_ID,
+                content_ref_id=uid(ev_base + 1),
+                recipient_resolver=recipients,
+                channel_opt_in=_opt_in(line, external_actor_ref=wrong_actor, purpose="CUSTOMER_REPLY"),
+                now=LATER,
+            )
+        for purpose, order_id in (("ORDER_TERMS", "order-1"), ("COMPLAINT", None)):
+            with pytest.raises(ScopeMismatchError, match="target session recipient"):
+                prepare_text_ai_reply_event(
+                    adapter=line,
+                    thread=base_thread,
+                    session_id=sess_id,
+                    event_id=uid(ev_base + 2),
+                    causation_id=cause_id,
+                    correlation_id=CORRELATION_ID,
+                    actor_id=ACTOR_AI,
+                    owner_epoch=1,
+                    owner_lease=ai_lease,
+                    output=AiOutput(TENANT, CASE_ID, "REPLY", f"swap-{ev_base}-{purpose}", 0),
+                    subject=wrong_subj,
+                    access=ReplyAccess(resolver, lambda *_: HandoffState(TENANT, CASE_ID, "AI", 0)),
+                    locale="zh-TW",
+                    purpose=purpose,
+                    read_terms=lambda *_: _terms(),
+                    scale_for=_scale_twd,
+                    occurred_at=LATER,
+                    received_at=LATER,
+                    order_id=order_id,
+                    content_ref_id=uid(ev_base + 3),
+                    recipient_resolver=recipients,
+                    channel_opt_in=_opt_in(line, external_actor_ref=wrong_actor, purpose=purpose),
+                    now=LATER,
+                )
+        assert base_thread == before
+
+        # 正常本人雙邊皆成功
+        ok_human = record_text_human_reply_event(
+            adapter=line,
+            thread=base_thread,
+            session_id=sess_id,
+            event_id=uid(ev_base + 4),
+            causation_id=cause_id,
+            correlation_id=CORRELATION_ID,
+            actor_id=ACTOR_HUMAN,
+            owner_epoch=2,
+            owner_lease=human_lease,
+            owner_revision=1,
+            text="本人回覆",
+            occurred_at=LATER,
+            received_at=LATER,
+            visibility="traveler_visible",
+            case_id=CASE_ID,
+            content_ref_id=uid(ev_base + 5),
+            recipient_resolver=recipients,
+            channel_opt_in=_opt_in(line, external_actor_ref=right_actor, purpose="CUSTOMER_REPLY"),
+            now=LATER,
+        )
+        assert ok_human.event["event_type"] == "HUMAN_RESPONSE"
+        ok_ai = prepare_text_ai_reply_event(
+            adapter=line,
+            thread=base_thread,
+            session_id=sess_id,
+            event_id=uid(ev_base + 6),
+            causation_id=cause_id,
+            correlation_id=CORRELATION_ID,
+            actor_id=ACTOR_AI,
+            owner_epoch=1,
+            owner_lease=ai_lease,
+            output=AiOutput(TENANT, CASE_ID, "REPLY", f"ok-{ev_base}", 0),
+            subject=right_subj,
+            access=ReplyAccess(resolver, lambda *_: HandoffState(TENANT, CASE_ID, "AI", 0)),
+            locale="zh-TW",
+            purpose="ORDER_TERMS",
+            read_terms=lambda *_: _terms(),
+            scale_for=_scale_twd,
+            occurred_at=LATER,
+            received_at=LATER,
+            order_id="order-1",
+            content_ref_id=uid(ev_base + 7),
+            recipient_resolver=recipients,
+            channel_opt_in=_opt_in(line, external_actor_ref=right_actor, purpose="ORDER_TERMS"),
+            now=LATER,
+        )
+        assert ok_ai.event["event_type"] == "AI_RESPONSE"
+
+    # 3. 合法跨渠道回覆：以 LINE 事件作 causation_id 回覆 WEB session，必須用目標 WEB 收件人而非原 causation actor
+    cross_human_ok = record_text_human_reply_event(
+        adapter=web,
+        thread=base_thread,
+        session_id=binding_web.session_id,
+        event_id=uid(830),
+        causation_id=in_a.event["event_id"],
+        correlation_id=CORRELATION_ID,
+        actor_id=ACTOR_HUMAN,
+        owner_epoch=2,
+        owner_lease=human_lease,
+        owner_revision=1,
+        text="跨渠道於 WEB 回覆本人",
+        occurred_at=LATER,
+        received_at=LATER,
+        visibility="traveler_visible",
+        case_id=CASE_ID,
+        content_ref_id=uid(831),
+        recipient_resolver=recipients,
+        channel_opt_in=_opt_in(web, external_actor_ref="web-actor-1", purpose="CUSTOMER_REPLY"),
+        now=LATER,
+    )
+    assert cross_human_ok.event["session"]["id"] == binding_web.session_id
+    with pytest.raises(ChannelOptInError):
+        record_text_human_reply_event(
+            adapter=web,
+            thread=base_thread,
+            session_id=binding_web.session_id,
+            event_id=uid(832),
+            causation_id=in_a.event["event_id"],
+            correlation_id=CORRELATION_ID,
+            actor_id=ACTOR_HUMAN,
+            owner_epoch=2,
+            owner_lease=human_lease,
+            owner_revision=1,
+            text="誤用 causation actor",
+            occurred_at=LATER,
+            received_at=LATER,
+            visibility="traveler_visible",
+            case_id=CASE_ID,
+            content_ref_id=uid(833),
+            recipient_resolver=recipients,
+            channel_opt_in=_opt_in(web, external_actor_ref="actor-a", purpose="CUSTOMER_REPLY"),
+            now=LATER,
+        )
+    cross_ai_ok = prepare_text_ai_reply_event(
+        adapter=web,
+        thread=base_thread,
+        session_id=binding_web.session_id,
+        event_id=uid(834),
+        causation_id=in_a.event["event_id"],
+        correlation_id=CORRELATION_ID,
+        actor_id=ACTOR_AI,
+        owner_epoch=1,
+        owner_lease=ai_lease,
+        output=AiOutput(TENANT, CASE_ID, "REPLY", "cross-web-ok", 0),
+        subject=subject_web,
+        access=ReplyAccess(resolver, lambda *_: HandoffState(TENANT, CASE_ID, "AI", 0)),
+        locale="zh-TW",
+        purpose="COMPLAINT",
+        read_terms=lambda *_: _terms(),
+        scale_for=_scale_twd,
+        occurred_at=LATER,
+        received_at=LATER,
+        content_ref_id=uid(835),
+        recipient_resolver=recipients,
+        channel_opt_in=_opt_in(web, external_actor_ref="web-actor-1", purpose="COMPLAINT"),
+        now=LATER,
+    )
+    assert cross_ai_ok.event["session"]["id"] == binding_web.session_id
+    with pytest.raises(ScopeMismatchError, match="target session recipient"):
+        prepare_text_ai_reply_event(
+            adapter=web,
+            thread=base_thread,
+            session_id=binding_web.session_id,
+            event_id=uid(836),
+            causation_id=in_a.event["event_id"],
+            correlation_id=CORRELATION_ID,
+            actor_id=ACTOR_AI,
+            owner_epoch=1,
+            owner_lease=ai_lease,
+            output=AiOutput(TENANT, CASE_ID, "REPLY", "cross-web-bad", 0),
+            subject=Subject(TENANT, web.channel_scope_id, "actor-a"),
+            access=ReplyAccess(resolver, lambda *_: HandoffState(TENANT, CASE_ID, "AI", 0)),
+            locale="zh-TW",
+            purpose="COMPLAINT",
+            read_terms=lambda *_: _terms(),
+            scale_for=_scale_twd,
+            occurred_at=LATER,
+            received_at=LATER,
+            content_ref_id=uid(837),
+            recipient_resolver=recipients,
+            channel_opt_in=_opt_in(web, external_actor_ref="actor-a", purpose="COMPLAINT"),
+            now=LATER,
+        )
+
+    # 4. 撤銷 session 收件人綁定後，即使 opt-in 仍 GRANTED 與 VerifiedLink 有效，AI/真人皆拒且不可重綁復活
+    recipients.revoke(
+        tenant_id=TENANT,
+        account_id=line.account_id,
+        environment="MOCK",
+        channel_type="LINE",
+        thread_id=binding_a.thread_id,
+        conversation_id=binding_a.conversation_id,
+        session_id=binding_a.session_id,
+        revoked_at=LATER,
+    )
+    with pytest.raises(ReplyAuthorizationError, match="revoked"):
+        recipients.bind(in_a.recipient)  # type: ignore[arg-type]
+    with pytest.raises(ReplyAuthorizationError, match="revoked"):
+        record_text_human_reply_event(
+            adapter=line,
+            thread=base_thread,
+            session_id=binding_a.session_id,
+            event_id=uid(840),
+            causation_id=in_a.event["event_id"],
+            correlation_id=CORRELATION_ID,
+            actor_id=ACTOR_HUMAN,
+            owner_epoch=2,
+            owner_lease=human_lease,
+            owner_revision=1,
+            text="撤銷後不應送出",
+            occurred_at=LATER,
+            received_at=LATER,
+            visibility="traveler_visible",
+            case_id=CASE_ID,
+            content_ref_id=uid(841),
+            recipient_resolver=recipients,
+            channel_opt_in=_opt_in(line, external_actor_ref="actor-a", purpose="CUSTOMER_REPLY"),
+            now=LATER,
+        )
+    for purpose, order_id in (("ORDER_TERMS", "order-1"), ("COMPLAINT", None)):
+        with pytest.raises(ReplyAuthorizationError, match="revoked"):
+            prepare_text_ai_reply_event(
+                adapter=line,
+                thread=base_thread,
+                session_id=binding_a.session_id,
+                event_id=uid(842),
+                causation_id=in_a.event["event_id"],
+                correlation_id=CORRELATION_ID,
+                actor_id=ACTOR_AI,
+                owner_epoch=1,
+                owner_lease=ai_lease,
+                output=AiOutput(TENANT, CASE_ID, "REPLY", f"revoked-{purpose}", 0),
+                subject=subject_a,
+                access=ReplyAccess(resolver, lambda *_: HandoffState(TENANT, CASE_ID, "AI", 0)),
+                locale="zh-TW",
+                purpose=purpose,
+                read_terms=lambda *_: _terms(),
+                scale_for=_scale_twd,
+                occurred_at=LATER,
+                received_at=LATER,
+                order_id=order_id,
+                content_ref_id=uid(843),
+                recipient_resolver=recipients,
+                channel_opt_in=_opt_in(line, external_actor_ref="actor-a", purpose=purpose),
+                now=LATER,
+            )
+
+    # 撤銷後內部備註仍不受阻
+    note_after_revoke = record_text_human_reply_event(
+        adapter=line,
+        thread=base_thread,
+        session_id=binding_a.session_id,
+        event_id=uid(844),
+        causation_id=in_a.event["event_id"],
+        correlation_id=CORRELATION_ID,
+        actor_id=ACTOR_HUMAN,
+        owner_epoch=2,
+        owner_lease=human_lease,
+        owner_revision=1,
+        text="收件人綁定撤銷後的內部稽核備註",
+        occurred_at=LATER,
+        received_at=LATER,
+        visibility="internal",
+        case_id=CASE_ID,
+        content_ref_id=uid(845),
+        now=LATER,
+    )
+    assert note_after_revoke.event["visibility"] == "internal"
+    assert base_thread == before
 
 
 def test_read_permission_and_revocation_hide_internal_notes_and_split_identity() -> None:

@@ -9,6 +9,7 @@ from services.conversations.identity_resolution import CaseView, IdentityResolve
 from services.conversations.outbound import ReplyAccess
 from services.conversations.text import (
     ReplyAuthorizationError,
+    TextSessionRecipientDirectory,
     ingest_text_inbound,
     prepare_text_ai_reply_event,
     record_text_human_reply_event,
@@ -42,12 +43,14 @@ def _reply_bases():
         lambda value: link if value == subject else None,
         lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
     )
+    recipients = TextSessionRecipientDirectory()
     inbound = ingest_text_inbound(
         adapter=adapter,
         envelope=_envelope(adapter, source_event_id="lease-clock-inbound"),
         binding=binding,
         event_id=uid(901),
         resolver=resolver,
+        recipient_directory=recipients,
     )
     ai = dict(
         adapter=adapter,
@@ -70,6 +73,7 @@ def _reply_bases():
         received_at=NOW,
         order_id="order-1",
         content_ref_id=uid(903),
+        recipient_resolver=recipients,
         channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="ORDER_TERMS"),
     )
     human = dict(
@@ -88,7 +92,7 @@ def _reply_bases():
         received_at=NOW,
         case_id=CASE_ID,
         content_ref_id=uid(905),
-        subject=subject,
+        recipient_resolver=recipients,
         channel_opt_in=_granted_opt_in(adapter, external_actor_ref="user-1", purpose="CUSTOMER_REPLY"),
     )
     return ai, human
@@ -99,7 +103,7 @@ def _case_kwargs(ai, human, entry, visibility):
         return ai
     extra = {"visibility": visibility}
     if visibility == "internal":
-        extra["subject"] = None
+        extra["recipient_resolver"] = None
         extra["channel_opt_in"] = None
     return dict(human, **extra)
 

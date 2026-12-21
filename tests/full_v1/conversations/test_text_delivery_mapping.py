@@ -27,6 +27,7 @@ from connectors.types import (
 )
 from services.conversations.identity_resolution import Subject
 from services.conversations.text import (
+    TextSessionRecipientDirectory,
     TextThreadBinding,
     apply_text_delivery_receipt,
     ingest_text_inbound,
@@ -111,8 +112,14 @@ def _setup_thread_with_reply(adapter: TextChannelAdapter, *, session_num: int = 
         signature_ref="sig-in-1",
         content_ref_id=uid(501),
     )
-    inbound = ingest_text_inbound(adapter=adapter, envelope=inbound_env, binding=binding, event_id=INBOUND_EVENT_ID)
-    subject = Subject(adapter.tenant_id, adapter.channel_scope_id, "user-1")
+    recipients = TextSessionRecipientDirectory()
+    inbound = ingest_text_inbound(
+        adapter=adapter,
+        envelope=inbound_env,
+        binding=binding,
+        event_id=INBOUND_EVENT_ID,
+        recipient_directory=recipients,
+    )
     opt_in = ChannelOptIn(
         tenant_id=adapter.tenant_id,
         account_id=adapter.account_id,
@@ -142,7 +149,7 @@ def _setup_thread_with_reply(adapter: TextChannelAdapter, *, session_num: int = 
         received_at=LATER,
         case_id=CASE_ID,
         content_ref_id=uid(502),
-        subject=subject,
+        recipient_resolver=recipients,
         channel_opt_in=opt_in,
         now=LATER,
     )
