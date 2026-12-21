@@ -1,7 +1,7 @@
 # FV1-IMPROVEMENT-COST：Thread／渠道成本溯源與四面向經營改善 §0.7 驗收紀錄
 
 - **基線 SHA**：`2b16298e811df8fd602446ef667fa43c5f9218e6`（`origin/dev`）
-- **修訂沿革**：初版候選 `8af8c3e3db4c2358bf0615fb1f4c6d48a9e49915`（Codex 退修 3 項）→ `7607acd7851ab711158acfab616707a55224a675` / `6b27252bffc2dda17c0aa5f8efc0473fb9fd2181`（Codex 退修 2 項 + hosted PG16 CI run `50815011555` 失敗 2 項）→ `661944c6a9e325c624ea14b67078b1e8a488851d` / `04c51c47592f66a1eb846ded6cb8813aeb2f7e3f`（Codex 退修 1 項 + hosted PG16 CI run `50816819967` 失敗 1 項）→ 本輪修復提交 `367ffe05b50be1cb1c92d52f6eaf24f8d1e2e624`
+- **修訂沿革**：初版候選 `8af8c3e3db4c2358bf0615fb1f4c6d48a9e49915`（Codex 退修 3 項）→ `7607acd7851ab711158acfab616707a55224a675` / `6b27252bffc2dda17c0aa5f8efc0473fb9fd2181`（Codex 退修 2 項 + hosted PG16 CI run `50815011555` 失敗 2 項）→ `661944c6a9e325c624ea14b67078b1e8a488851d` / `04c51c47592f66a1eb846ded6cb8813aeb2f7e3f`（Codex 退修 1 項 + hosted PG16 CI run `50816819967` 失敗 1 項）→ `367ffe05b50be1cb1c92d52f6eaf24f8d1e2e624` / `20d11f29f638cb68552e79c44b17c35d4a382132`（hosted CI run `50818550504`：`validate` / `db-migration-lifecycle` / `db-repository-tests` 全數 `success`；Codex 獨審新增同渠道換 session 補正歸屬 finding）→ 本輪修復提交 `35f1c8a1b6a76bf1257f8938e3b84fcd6bcc06ea`
 - **對應規格**：UCV-05、UCV-12、ADR 0007–0009、F09、F11、`V1-AT-037..042`、`V1-AT-048`、`V1-AT-054`、`V1-AT-056`、`ENG-11`、`ENG-12`、`AOH-07`、`AOH-08`
 - **無新增外部元件**：本次未新增任何第三方套件、服務或 migration（符合 OSS-02 既有邊界）。
 - **接回原則**：沿用既有 `services/insights/`、`services/billing/`、`db/repository/{insight,billing}_repository.py` 單一分析與計費帳本，保留 #27 草稿及 `FV1-IMPROVEMENT-COST-DEV*` 全部既有契約與回歸歷史。
@@ -29,11 +29,17 @@
 - `review.py::build_effect_review` 與 `workflow.py::review_improvement_effect`：將 `source_channels`（案件權威渠道）、`proposal_evidence_refs`（僅含 DB 核實通過之引用）與 `unverified_proposal_evidence_refs`（未核實或原始透明引用）明確分離；未傳核實結果時不原樣回傳原始 `proposal["evidence_refs"]` 冒充已核實。
 
 ### 1.3 `services/billing/results.py` 與 `db/repository/billing_repository.py`
-- 契約與 `REPLY_DELIVERY` 穩定起點、`_verify_session_for_case` 詳見 [thread_usage_cost.md](../billing/thread_usage_cost.md)。
+- 契約、`REPLY_DELIVERY` 穩定起點、`_verify_session_for_case` 及正規化 `session_id` 身分綁定（`request_hash` 與 `_evidence_session_key`／`_normalize_evidence_session`）詳見 [thread_usage_cost.md](../billing/thread_usage_cost.md)。
 
 ## 2. §0.7 驗收與退修核對表
 
-### 2.0 本輪修復（`04c51c47592f66a1eb846ded6cb8813aeb2f7e3f` → `367ffe05b50be1cb1c92d52f6eaf24f8d1e2e624`）
+### 2.0 本輪修復（`20d11f29f638cb68552e79c44b17c35d4a382132` → `35f1c8a1b6a76bf1257f8938e3b84fcd6bcc06ea`）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`20d11f29`）→ 修正版結果（`35f1c8a1`） | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| Codex `20d11f29` Finding / `[cost_replay]`、`[metric_provenance]`（F09、F11、V1-AT-054）：同渠道換合法 `session_id` 可改寫 `INCOMPLETE→ACTUAL` 補正歸屬 | [results.py](../../../services/billing/results.py) `record_thread_usage_cost`（正規化 `resolved_session` 並納入 `request_hash`）；[billing_repository.py](../../../db/repository/billing_repository.py) `_evidence_session_key`／`_normalize_evidence_session`／`_same_cost`／`record_operational_cost`（`evidence.session_id` 正規化並納入重播與補正身分、統一存標準小寫 UUID）；既有無 `session_id` 呼叫維持相容 | 舊版 `20d11f29` 最小 probe（`t,A,X,C,S1,S2,M,U = UUID(int=1..8)`，僅模擬 SQL cursor 讀寫與鎖，執行正式 `record_thread_usage_cost` → `record_operational_cost`）：`BEFORE_BUG_REPRO: orig_sess= 0005 fin_sess= 0006 same_hash= True supersedes_orig= True rows= 2`。修正版 `35f1c8a1`：`AFTER_S1_TO_S2: IdempotencyConflict: final provider usage must retain its incomplete cost identity rows= 1`、`AFTER_S1_ALIAS_FINAL: orig_sess= 0005 fin_sess= 0005 same_hash= True supersedes_orig= True replay_same= True rows= 2`。新增單測覆蓋 `ASYNC_MEDIA`、`Thread.LeaseEvent`、`Conversation.TAKEOVER` 的同渠道異 session／有無 session 重播與補正拒絕、同 session 大小寫與去連字號 UUID 別名成功，及直接 `billing_repository` 路徑（含無 `session_id` 向下相容） | `tests/full_v1/billing/test_thread_usage_cost.py`（exit 0，`6 passed in 0.23s`）；`tests/full_v1/billing/ tests/full_v1/improvement/ tests/insight_service_test.py`（exit 0，`517 passed, 2 warnings in 1.97s`）；PG16 回歸新增於 [test_operational_cost_uuid_replay.py](../../../tests/db/full_v1_billing/test_operational_cost_uuid_replay.py) 與 [test_thread_cost_improvement_e2e.py](../../../tests/db/full_v1_improvement/test_thread_cost_improvement_e2e.py)（本機無 PG：`201 skipped, 11 warnings in 1.48s`） | 本機 VM 無 PostgreSQL，PG16 實跑交 PR #399 新候選 hosted CI `db-repository-tests`；瀏覽器 E2E 與真實供應商待 `VOICE-E2E-TRAVEL-01` |
+
+### 2.0.1 前輪修復（`04c51c47592f66a1eb846ded6cb8813aeb2f7e3f` → `367ffe05b50be1cb1c92d52f6eaf24f8d1e2e624` / `20d11f29`，保留歷史；hosted CI run `50818550504` 三項 job 全數 `success`）
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`04c51c47`）→ 修正版結果（`367ffe05`） | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
@@ -59,7 +65,19 @@
 
 ## 3. 本機驗證紀錄（VM 環境）
 
-### 3.0 本輪修復版 `367ffe05b50be1cb1c92d52f6eaf24f8d1e2e624` 檢查結果
+### 3.0 本輪修復版 `35f1c8a1b6a76bf1257f8938e3b84fcd6bcc06ea` 檢查結果
+- 執行環境：Python 3.12.3（`/tmp/aftercare2env/bin/python`）；依 VM 限制不啟動 Docker Compose、dev server、Playwright 或本地 PostgreSQL。
+- `python3 -m py_compile services/billing/results.py db/repository/billing_repository.py tests/full_v1/billing/test_thread_usage_cost.py tests/db/full_v1_billing/test_operational_cost_uuid_replay.py tests/db/full_v1_improvement/test_thread_cost_improvement_e2e.py`：exit 0。
+- Codex 最小重現 probe（`t,A,X,C,S1,S2,M,U = UUID(int=1..8)`，`_FakeCostSQLDB` 僅模擬 SQL cursor 與鎖，執行正式 `record_thread_usage_cost` → `record_operational_cost`）：
+  - 舊版 `20d11f29`：exit 0，`BEFORE_BUG_REPRO: orig_sess= 0005 fin_sess= 0006 same_hash= True supersedes_orig= True rows= 2`。
+  - 修正版 `35f1c8a1`：exit 0，`AFTER_S1_TO_S2: IdempotencyConflict: final provider usage must retain its incomplete cost identity rows= 1`、`AFTER_S1_ALIAS_FINAL: orig_sess= 0005 fin_sess= 0005 same_hash= True supersedes_orig= True replay_same= True rows= 2`。
+- `PYTHONPATH=. /tmp/aftercare2env/bin/python -m pytest -p no:cacheprovider -q tests/full_v1/billing/test_thread_usage_cost.py`：exit 0，`6 passed in 0.23s`。
+- `PYTHONPATH=. /tmp/aftercare2env/bin/python -m pytest -p no:cacheprovider -q tests/full_v1/billing/ tests/full_v1/improvement/ tests/insight_service_test.py`：exit 0，`517 passed, 2 warnings in 1.97s`。
+- `PYTHONPATH=. /tmp/aftercare2env/bin/python -m pytest -p no:cacheprovider -q tests/db/full_v1_billing/ tests/db/full_v1_improvement/`：exit 0，`201 skipped, 11 warnings in 1.48s`（無 PG 連線環境變數）。
+- `20d11f29` 同 SHA hosted CI run `50818550504`：`validate`（job `156834790525`）、`db-migration-lifecycle`（job `156834791271`）、`db-repository-tests`（job `156834791297`）已全數完成且為 `success`。
+- 未執行項：本輪未跑完整非 DB 全量回歸、本地 PG16（交 PR #399 新候選 hosted CI）、瀏覽器 E2E 與真實供應商／電信／RAGFlow／金流交易（交 `VOICE-E2E-TRAVEL-01`）。
+
+### 3.0.0 前輪修復版 `367ffe05b50be1cb1c92d52f6eaf24f8d1e2e624` / `20d11f29` 檢查結果（保留歷史）
 - 執行環境：Python 3.12.3（`/tmp/aftercare2env/bin/python`）；依 VM 限制不啟動 Docker Compose、dev server、Playwright 或本地 PostgreSQL。
 - `python3 -m py_compile db/repository/insight_repository.py tests/full_v1/improvement/test_thread_cost_provenance.py tests/db/full_v1_improvement/test_thread_cost_improvement_e2e.py`：exit 0。
 - `PYTHONPATH=. /tmp/aftercare2env/bin/python -m pytest -p no:cacheprovider -q tests/full_v1/improvement/test_thread_cost_provenance.py`：exit 0，`7 passed in 0.33s`。

@@ -1,7 +1,7 @@
 # FV1-IMPROVEMENT-COST：Thread／媒體／訊息／檢索／模型／人工接手耗用歸屬契約 v1
 
 - **基線 SHA**：`2b16298e811df8fd602446ef667fa43c5f9218e6`（`origin/dev`）
-- **修訂沿革**：初版候選 `8af8c3e3db4c2358bf0615fb1f4c6d48a9e49915`（Codex 唯讀獨審退修 3 項）→ 修復提交 `7607acd7851ab711158acfab616707a55224a675`
+- **修訂沿革**：初版候選 `8af8c3e3db4c2358bf0615fb1f4c6d48a9e49915`（Codex 唯讀獨審退修 3 項）→ 修復提交 `7607acd7851ab711158acfab616707a55224a675` → `20d11f29f638cb68552e79c44b17c35d4a382132`（Codex 唯讀獨審新增同渠道異 session 補正歸屬 finding；同 SHA hosted CI run `50818550504` 三項 job 全綠）→ 本輪修復提交 `35f1c8a1b6a76bf1257f8938e3b84fcd6bcc06ea`
 - **對應規格**：UCV-05、UCV-12、ADR 0007–0009、F09、F11、`V1-AT-037..042`、`V1-AT-048`、`V1-AT-054`、`V1-AT-056`
 - **接回原則**：沿用既有 `operational_cost_record` 單一帳本、`billing_repository.record_operational_cost`、`services/billing/reconciliation.py` 與 `services/billing/audit.py`，不建立第二套計費引擎或帳本，且保留既有 `record_usage_cost` 與 `record_notification_usage_cost` 契約不變。
 
@@ -31,6 +31,7 @@
    - `amount_minor_units` 為非負整數時須帶 `currency`、`currency_scale_ref`、`provider_usage_ref`，記為 `ACTUAL`。
    - `REPLY_DELIVERY` 兩筆事件（`DeliveryAttemptStarted` 與 `DeliveryAttemptRecorded`）在 `services/conversations/delivery.py:232–253` 本就分時寫入；起點固定採 `DeliveryAttemptStarted.occurred_at`（`ORDER BY occurred_at ASC, id ASC LIMIT 1`），回執到達前後以相同參數重播皆回傳同一列，早於開始時間在回執前後皆拒絕，`INCOMPLETE→ACTUAL` 補正保留 `delivery_status` 與 `supersedes_cost_id`。
    - 同一 `usage_id` 沿用 `business_key = usage:{usage_id}`，後續取得實價時追加 `usage:{usage_id}:final`（`supersedes_cost_id` 指向原 `INCOMPLETE` 列）。
+   - **session 身分綁定（重播與補正）**：`record_thread_usage_cost` 正規化 `resolved_session = _optional_uuid(resolved_session, "session_id")` 並納入 `request_hash`（緊接 `channel` 之後）。`db/repository/billing_repository.py::record_operational_cost` 另透過 `_normalize_evidence_session` 與 `_evidence_session_key` 將 `evidence.session_id` 正規化（含 UUID 大小寫與去連字號別名，不變動無 `session_id` 之既有呼叫）並納入 `_same_cost` 與 `correction_identity`／`incoming_identity` 比對，寫入前統一存為標準小寫 UUID 字串；同渠道不同 session（例如同房兩個合法 `LINE` session）或有無 session 混用，在重播與 `INCOMPLETE→ACTUAL` 補正時皆拋 `IdempotencyConflict` 零新增列。
    - **補正身分穩定性**：非人工接手類耗用不讀取可變的後續 `reply_lease` 狀態，確保跨期人工接手不會改變原 `INCOMPLETE` 列的 `manual_remediation` 身分。
 4. **業務費與技術耗用分離**：技術耗用（含重送、重連跨 `generation`、失敗與未成交案件）皆記於 `operational_cost_record`；業務費仍由 `charge_result`（`WORK_COMPLETED`、`NOTIFICATION_DELIVERED`）按穩定業務操作鍵單次計費。
 5. **無副作用重讀與租戶隔離**：所有查詢均限定 `tenant_id`，失敗時 fail-closed 零寫入；觀測時間不得早於來源事件發生時間。
@@ -43,7 +44,15 @@
 - `thread_case` JOIN `conversation_event` JOIN `case_conversation`：`event_type='HUMAN_RESPONSE'` 且 `(ce.case_id IS NULL OR ce.case_id=p.case_id)`（避免未指定 `case_id` 之他案房間事件外溢）
 - `voice_session` JOIN `voice_transfer`：`status='CONNECTED'`, `updated_at < period_end`
 
-## 4. Codex 退修核對（`8af8c3e3` → `7607acd7`）
+## 4. Codex 退修核對
+
+### 4.1 本輪（`20d11f29` → `35f1c8a1`）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`20d11f29`）→ 修正版結果（`35f1c8a1`） | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| `cost_replay`／`metric_provenance`：同渠道換 session 可改寫補正歸屬 | [results.py](../../../services/billing/results.py) `record_thread_usage_cost`；[billing_repository.py](../../../db/repository/billing_repository.py) `_evidence_session_key`／`_normalize_evidence_session`／`_same_cost`／`record_operational_cost`；[test_thread_usage_cost.py](../../../tests/full_v1/billing/test_thread_usage_cost.py)；[test_operational_cost_uuid_replay.py](../../../tests/db/full_v1_billing/test_operational_cost_uuid_replay.py)；[test_thread_cost_improvement_e2e.py](../../../tests/db/full_v1_improvement/test_thread_cost_improvement_e2e.py) | 舊版 `20d11f29` probe（`t,A,X,C,S1,S2,M,U = UUID(int=1..8)`，正式 `record_thread_usage_cost` → `record_operational_cost`）：`BEFORE_BUG_REPRO: orig_sess= 0005 fin_sess= 0006 same_hash= True supersedes_orig= True rows= 2`。修正版 `35f1c8a1`：`AFTER_S1_TO_S2: IdempotencyConflict: final provider usage must retain its incomplete cost identity rows= 1`、`AFTER_S1_ALIAS_FINAL: orig_sess= 0005 fin_sess= 0005 same_hash= True supersedes_orig= True replay_same= True rows= 2`；涵蓋 `ASYNC_MEDIA`、`Thread.LeaseEvent`、`Conversation.TAKEOVER` 與 direct `billing_repository` 路徑 | `tests/full_v1/billing/test_thread_usage_cost.py`（exit 0，`6 passed in 0.23s`）；`tests/full_v1/billing/ tests/full_v1/improvement/ tests/insight_service_test.py`（exit 0，`517 passed, 2 warnings in 1.97s`）；`tests/db/full_v1_billing/ tests/db/full_v1_improvement/`（本機無 PG：`201 skipped, 11 warnings in 1.48s`） | 本機 VM 無 PostgreSQL，新增 PG16 回歸待 PR #399 新候選 hosted CI `db-repository-tests` |
+
+### 4.2 前輪（`8af8c3e3` → `7607acd7`，保留歷史）
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`8af8c3e3`）→ 修正版結果（`7607acd7`） | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
