@@ -14,7 +14,7 @@ from typing import Any
 
 from db.repository import insight_repository as repo
 from services.authorization.temporal import parse_timestamp
-from .improvement_metrics import Case, Order, Source, Work, source_zone
+from .improvement_metrics import Case, NonOrderCost, Order, Source, Work, source_zone
 
 _VALID_DATE_BASES = ("order", "payment")
 _VALID_KINDS = ("order", "work", "case")
@@ -46,7 +46,7 @@ def _nonneg_int(value: Any) -> int | None:
 
 def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
                       date_basis: str,
-                      required_cost_kinds: tuple[str, ...]) -> tuple[Order, ...]:
+                      required_cost_kinds: tuple[str, ...]) -> tuple[Order | NonOrderCost, ...]:
     payments_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for payment in data["payments"]:
         payments_by_order[payment["order_id"]].append(payment)
@@ -76,7 +76,7 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
         if cost.get("order_id") is not None and cost["id"] not in superseded_cost_ids:
             costs_by_order[cost["order_id"]].append(cost)
 
-    result: list[Order] = []
+    result: list[Order | NonOrderCost] = []
     for order in data["orders"]:
         order_id = order["id"]
         order_payments = payments_by_order.get(order_id, ())
@@ -196,6 +196,20 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
                 estimated_costs={}, missing_costs=("payment_cost_allocation",),
                 allocation_id=payment["id"], missing_refund_allocation=unallocated_refunds,
             ))
+    # Costs for unconverted, failed, cancelled, or manually remediated cases
+    # legitimately have no order_id.  Keep their formal source identity and
+    # correction link in this source; do not manufacture a zero-value order.
+    for cost in data["costs"]:
+        if cost.get("order_id") is not None:
+            continue
+        result.append(NonOrderCost(
+            id=cost["id"], case_id=cost["case_id"], at=_iso(cost["occurred_at"]),
+            cost_kind=cost["cost_kind"], cost_status=cost["cost_status"],
+            outcome=cost["outcome"], manual_remediation=cost["manual_remediation"],
+            amount_minor_units=cost["amount_minor_units"], currency=cost["currency"],
+            currency_scale_ref=cost["currency_scale_ref"],
+            supersedes_cost_id=cost.get("supersedes_cost_id"),
+        ))
     return tuple(result)
 
 

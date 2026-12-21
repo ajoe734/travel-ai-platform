@@ -298,14 +298,15 @@ def read_improvement_order_rows(conn: Any, *, tenant_id: str, as_of: str) -> dic
     cost_cols = [
         "id", "case_id", "order_id", "cost_kind", "cost_status",
         "manual_remediation", "amount_minor_units", "currency",
-        "currency_scale_ref", "occurred_at",
+        "currency_scale_ref", "occurred_at", "outcome", "supersedes_cost_id",
     ]
     costs = [
         row_as_dict(cost_cols, row)
         for row in conn.execute(
             """SELECT c.id::text, c.case_id::text, c.order_id::text, c.cost_kind,
                       c.cost_status, c.manual_remediation, c.amount_minor_units,
-                      c.currency, c.currency_scale_ref, c.occurred_at
+                      c.currency, c.currency_scale_ref, c.occurred_at, c.outcome,
+                      c.supersedes_cost_id::text
                FROM operational_cost_record c
                WHERE c.tenant_id = %s AND c.occurred_at <= %s::timestamptz
                  AND NOT EXISTS (

@@ -46,6 +46,23 @@ class Order:
 
 
 @dataclass(frozen=True)
+class NonOrderCost:
+    """正式成本列；沒有訂單關聯時不虛構收入或訂單分母。"""
+
+    id: str
+    case_id: str
+    at: str
+    cost_kind: str
+    cost_status: Literal["ACTUAL", "ESTIMATED", "INCOMPLETE"]
+    outcome: str
+    manual_remediation: bool
+    amount_minor_units: int | None
+    currency: str | None
+    currency_scale_ref: str | None
+    supersedes_cost_id: str | None = None
+
+
+@dataclass(frozen=True)
 class Work:
     id: str
     at: str
@@ -133,6 +150,20 @@ def _validate(row):
                    *row.estimated_costs.values()]
         if any(type(v) is not int or v < 0 for v in amounts):
             raise ValueError("expected nonnegative integer minor units")
+    elif isinstance(row, NonOrderCost):
+        _require_text(row.case_id, row.cost_kind, row.cost_status, row.outcome)
+        if type(row.manual_remediation) is not bool:
+            raise ValueError("explicit manual remediation state required")
+        if row.cost_status == "INCOMPLETE":
+            if any(value is not None for value in
+                   (row.amount_minor_units, row.currency, row.currency_scale_ref)):
+                raise ValueError("incomplete cost must not have an amount or currency")
+        elif (type(row.amount_minor_units) is not int or row.amount_minor_units < 0
+              or not isinstance(row.currency, str) or not row.currency.strip()
+              or not isinstance(row.currency_scale_ref, str) or not row.currency_scale_ref.strip()):
+            raise ValueError("final or estimated cost requires nonnegative money")
+        if row.supersedes_cost_id is not None:
+            _require_text(row.supersedes_cost_id)
     elif isinstance(row, Work):
         if any(type(v) is not bool for v in
                (row.eligible, row.verified, row.automated, row.manual_recovery)):
@@ -163,7 +194,8 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
         if source.status in ("failed", "disconnected"):
             continue  # 不重用失敗來源的舊快照
         for row in source.rows:
-            if not isinstance(row, {"order": Order, "work": Work, "case": Case}[source.kind]):
+            if not isinstance(row, {"order": (Order, NonOrderCost), "work": Work,
+                                    "case": Case}[source.kind]):
                 raise ValueError("source kind mismatch")
             instant = parse_timestamp(row.at)
             if start is not None and end is None:
@@ -184,7 +216,7 @@ def _unique_rows(sources, start=None, end=None, *, reconciliation_order_ids=(),
             if not in_interval and not reconciliation_context:
                 continue
             _validate(row)
-            key = (row.id,)
+            key = (("cost", row.id) if isinstance(row, NonOrderCost) else (row.id,))
             if isinstance(row, Order):
                 local = (source.ref, row.id)
                 # Keep identity domains disjoint.  A source-local, unlinked
@@ -349,10 +381,19 @@ def _measures(kind, rows):
                len(known), {"value": sum(known) if known else None}, {"total_cases": len(rows)})
     else:
         by_unit = defaultdict(list)
-        for order in rows:
-            by_unit[order.currency, order.currency_scale_ref].append(order)
-        for currency, scale in sorted(by_unit) or [(None, None)]:
-            orders = by_unit[currency, scale]
+        unpriced_non_order_costs = [
+            row for row in rows
+            if isinstance(row, NonOrderCost) and row.currency is None
+        ]
+        for row in rows:
+            if isinstance(row, Order):
+                by_unit[row.currency, row.currency_scale_ref].append(row)
+            else:
+                by_unit[row.currency, row.currency_scale_ref].append(row)
+        for currency, scale in sorted(by_unit, key=lambda unit: (unit[0] is not None, unit)) or [(None, None)]:
+            unit_rows = by_unit[currency, scale]
+            orders = [row for row in unit_rows if isinstance(row, Order)]
+            non_order_costs = [row for row in unit_rows if isinstance(row, NonOrderCost)]
             # A payment allocation is not another order.  Keep the order
             # denominator stable for same-day split captures and across-period
             # totals, while each allocation still contributes its own amount.
@@ -388,6 +429,18 @@ def _measures(kind, rows):
                 estimates.update(order.estimated_costs)
                 if not order.costs and not order.missing_costs and not order.estimated_costs:
                     missing["unspecified"] += 1
+            for cost in non_order_costs:
+                if cost.cost_status == "ACTUAL":
+                    known.append(cost.amount_minor_units)
+                elif cost.cost_status == "ESTIMATED":
+                    estimates[cost.cost_kind.lower()] += cost.amount_minor_units
+                else:
+                    missing[cost.cost_kind.lower()] += 1
+            # INCOMPLETE records deliberately have no money unit.  Do not
+            # assign them to a currency, but a known-currency contribution
+            # must remain partial while such a case-level cost is unresolved.
+            if currency is not None and unpriced_non_order_costs:
+                missing["non_order_currency_unknown"] += len(unpriced_non_order_costs)
             # Coverage is an order-level claim, not a count of payments.  A
             # split payment order is covered only when every included slice
             # has final actual costs; known slices still contribute to the
@@ -410,6 +463,14 @@ def _measures(kind, rows):
                     "estimated_cost": sum(estimates.values()) if estimates else None, **unit},
                    {**links, "missing_costs": dict(sorted(missing.items())),
                     "estimated_costs": dict(sorted(estimates.items())),
+                    "non_order_cost_source_ids": [cost.id for cost in non_order_costs],
+                    "non_order_cost_corrections": [
+                        {"id": cost.id, "supersedes_cost_id": cost.supersedes_cost_id}
+                        for cost in non_order_costs if cost.supersedes_cost_id is not None
+                    ],
+                    "unpriced_non_order_cost_source_ids": [
+                        cost.id for cost in unpriced_non_order_costs
+                    ],
                     "missing_refund_allocations": missing_refunds,
                     "unreconciled_order_snapshots": sum(
                         o.unreconciled_order_snapshot for o in orders)})
@@ -538,6 +599,7 @@ def _group_metrics(group, rows, lower, upper, tenant_id, store_id, case_id, mini
                    or any(s.status == "partial" for s in group))
         partial |= bool(details.get("missing_refund_allocations"))
         partial |= bool(details.get("unreconciled_order_snapshots"))
+        partial |= bool(details.get("missing_costs")) or bool(details.get("estimated_costs"))
         failed = any(s.status == "failed" for s in group)
         disconnected = any(s.status == "disconnected" for s in group)
         partial |= bool(rows) and (failed or disconnected)
