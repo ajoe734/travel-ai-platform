@@ -62,6 +62,10 @@ class PostgresIdentityLinkReader:
                         LIMIT 1
                    ) l ON true
                   WHERE g.tenant_id=%s AND g.id=%s AND g.session_id=%s
+                    -- A session grant cannot be replayed on a different
+                    -- conversation thread, even if every other UUID happens
+                    -- to be valid for the same tenant.
+                    AND s.thread_id=%s
                     AND g.case_id=%s AND g.conversation_id=%s
                     AND g.channel_identity_id=%s AND g.subject_id=%s
                     AND g.resource_id=%s AND g.purpose=%s
@@ -77,6 +81,7 @@ class PostgresIdentityLinkReader:
                            AND v.status='ACTIVE'
                     ))""",
                 (tenant, binding["identity_grant"]["id"], binding["session"]["id"],
+                 binding["thread"]["id"],
                  binding["case"]["id"], binding["conversation"]["id"],
                  binding["channel_identity"]["id"], binding["subject"]["id"],
                  binding["resource"]["id"], binding["purpose"]),

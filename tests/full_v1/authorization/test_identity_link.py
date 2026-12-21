@@ -5,9 +5,12 @@ from uuid import UUID
 import pytest
 
 from services.authorization import identity_link_reader
+from services.conversations.context import build_agent_context
 from services.conversations.identity_link import (
-    CurrentIdentityLink, IdentityLinkDenied, authorize_current_link, submit_or_deliver,
+    CurrentIdentityLink, IdentityLinkDenied, authorize_current_link, identity_challenge_state,
+    require_identity_access, submit_or_deliver,
 )
+from specs.full_v1.shared.thread_scope import check_proposal
 
 
 TENANT = str(UUID(int=1))
@@ -71,6 +74,15 @@ class NoSqlConnection:
         pytest.fail("invalid identity binding reached PostgreSQL")
 
 
+class SpyConnection:
+    def __init__(self):
+        self.calls = []
+
+    def execute(self, sql, params):
+        self.calls.append((sql, params))
+        return type("Result", (), {"fetchone": lambda _self: None})()
+
+
 @pytest.mark.parametrize("change", [
     lambda value: value["session"].update(id="not-a-uuid"),
     lambda value: value.update(environment="SANDBOX"),
@@ -81,6 +93,94 @@ def test_reader_rejects_invalid_or_wrong_environment_before_query(change, monkey
     monkeypatch.setattr(identity_link_reader, "scope", lambda _conn: (TENANT, "MOCK"))
     with pytest.raises(IdentityLinkDenied):
         identity_link_reader.PostgresIdentityLinkReader(NoSqlConnection(), value).read()
+
+
+def test_reader_rejects_native_tenant_before_sql_but_exercises_rls_for_retenanted_binding(monkeypatch):
+    native = binding()
+    spy = SpyConnection()
+    monkeypatch.setattr(identity_link_reader, "scope", lambda _conn: (OTHER_TENANT, "MOCK"))
+    with pytest.raises(IdentityLinkDenied, match="identity link binding"):
+        identity_link_reader.PostgresIdentityLinkReader(spy, native).read()
+    assert spy.calls == []
+
+    # This mimics a hostile cross-store replay: keep north's UUIDs but present
+    # south tenant references.  It is schema-valid, reaches the production SQL
+    # / app-role boundary, and is denied because RLS exposes no south grant.
+    def retenant(value):
+        if isinstance(value, dict):
+            return {key: (OTHER_TENANT if key == "tenant_id" else retenant(item))
+                    for key, item in value.items()}
+        if isinstance(value, list):
+            return [retenant(item) for item in value]
+        return value
+    with pytest.raises(IdentityLinkDenied, match="current session grant"):
+        identity_link_reader.PostgresIdentityLinkReader(spy, retenant(native)).read()
+    assert len(spy.calls) == 1
+    sql, params = spy.calls[0]
+    assert "s.thread_id=%s" in sql
+    assert params[3] == native["thread"]["id"]
+
+
+def test_wrong_thread_is_denied_by_database_reader_before_identity_gate(monkeypatch):
+    value = binding()
+    value["thread"] = ref(999)
+    spy = SpyConnection()
+    monkeypatch.setattr(identity_link_reader, "scope", lambda _conn: (TENANT, "MOCK"))
+    with pytest.raises(IdentityLinkDenied, match="current session grant"):
+        identity_link_reader.PostgresIdentityLinkReader(spy, value).read()
+    assert "s.thread_id=%s" in spy.calls[0][0]
+    assert spy.calls[0][1][3] == value["thread"]["id"]
+
+
+def test_challenge_lifecycle_and_public_only_gate_do_not_turn_contact_clues_into_private_access():
+    challenge = identity_link()["challenge"]
+    expected = {key: challenge[key] for key in ("conversation", "channel_identity", "subject")}
+    assert identity_challenge_state(challenge, tenant_id=TENANT, now=NOW, expected=expected) == "VERIFIED"
+    require_identity_access("PUBLIC", challenge=challenge, tenant_id=TENANT, now=NOW, expected=expected)
+    for access in ("ORDER", "PAYMENT", "ADDRESS", "RECORDING", "INTERNAL_NOTE"):
+        require_identity_access(access, challenge=challenge, tenant_id=TENANT, now=NOW, expected=expected)
+    issued = dict(challenge, verified_at=None, evidence_ref=None)
+    assert identity_challenge_state(issued, tenant_id=TENANT, now=NOW, expected=expected) == "ISSUED"
+    assert identity_challenge_state(challenge, tenant_id=TENANT, now=END, expected=expected) == "EXPIRED"
+    assert identity_challenge_state(challenge, tenant_id=TENANT, now=NOW,
+                                    expected=dict(expected, subject=ref(99))) == "MISMATCH"
+    for access in ("ORDER", "PAYMENT", "ADDRESS", "RECORDING", "INTERNAL_NOTE"):
+        with pytest.raises(IdentityLinkDenied, match="public-only"):
+            require_identity_access(access, challenge=issued, tenant_id=TENANT, now=NOW, expected=expected)
+
+
+@pytest.mark.parametrize("change", [
+    lambda link: link.update(revoked_at=NOW),
+    lambda link: link["identity"].update(revision=2),
+    lambda link: link["identity"].update(subject=ref(99)),
+    lambda link: link["challenge"].update(subject=ref(99)),
+])
+def test_revoke_relink_invalidates_rebuilt_agent_context_and_uncommitted_proposal(change):
+    current_binding = binding()
+    current_link = identity_link()
+    lease = {
+        "schema_version": "1.1", "tenant_id": TENANT, "thread": current_binding["thread"],
+        "owner": current_binding["owner"], "owner_epoch": current_binding["owner_epoch"],
+        "expires_at": END, "state": "AI_ACTIVE", "handoff_attempt": None,
+        "accepted_evidence": None, "connected_evidence": None,
+    }
+    proposal = {
+        "schema_version": "1.1", "tenant_id": TENANT, "binding": current_binding,
+        "proposal": ref(16), "proposal_revision": 1, "expires_at": END,
+        "output": {"tool": "booking.propose"}, "request_hash": "a" * 64,
+    }
+    context = build_agent_context(tenant_id=TENANT, environment="MOCK", binding=current_binding,
+                                  lease=lease, link=current_link, now=NOW, proposals=[proposal])
+    check_proposal(proposal, current=proposal, context=context, lease=lease, link=current_link,
+                   tenant_id=TENANT, environment="MOCK", now=NOW)
+    changed = deepcopy(current_link)
+    change(changed)
+    with pytest.raises(ValueError):
+        build_agent_context(tenant_id=TENANT, environment="MOCK", binding=current_binding,
+                            lease=lease, link=changed, now=NOW, proposals=[proposal])
+    with pytest.raises(ValueError):
+        check_proposal(proposal, current=proposal, context=context, lease=lease, link=changed,
+                       tenant_id=TENANT, environment="MOCK", now=NOW)
 
 
 def test_only_authorized_resource_is_visible_within_same_case():
