@@ -67,6 +67,7 @@ def transition_lease(current, event: LeaseEvent, *, tenant_id: str, now: str,
     elif kind == "CLAIM" and waiting:
         if (event.source not in ("INBOX", "PBX") or not event.actor
                 or event.actor == current["owner"]
+                or event.attempt in (event.accepted_evidence, event.connected_evidence)
                 or current["accepted_evidence"] not in (None, event.accepted_evidence)
                 or not event.accepted_evidence or not event.connected_evidence):
             raise ValueError("claim evidence")
@@ -81,6 +82,7 @@ def transition_lease(current, event: LeaseEvent, *, tenant_id: str, now: str,
     elif kind == "RESUME" and state == "AI_RESUME_PENDING":
         if (not event.actor or not current["handoff_attempt"] or not current["accepted_evidence"]
                 or not current["connected_evidence"] or event.actor == current["owner"]
+                or event.attempt in (event.accepted_evidence, event.connected_evidence)
                 or not (event.updates_read and event.work_read and event.authorization_read)):
             raise ValueError("resume evidence")
         result.update(state="AI_ACTIVE", owner=event.actor, handoff_attempt=None,
@@ -116,3 +118,63 @@ def check_ai_submission(current, *, ownership, binding, tenant_id, environment, 
             or ownership["owner"] != {"actor_kind": "AI_AGENT", "actor_id": binding["owner"]["id"]}
             or any(ownership[key] != binding[key] for key in ("case", "work", "owner_revision"))):
         raise ValueError("execution ownership")
+
+
+def verified_claim(event: LeaseEvent, *, read_evidence):
+    """由已驗簽的 inbox 或 PBX 紀錄核對完整認領，不能只信任來源字串。"""
+    if event.kind != "CLAIM" or event.source not in ("INBOX", "PBX"):
+        raise ValueError("claim source")
+    record = read_evidence(event.source, event.event_id)
+    expected = {
+        "thread": event.thread, "attempt": event.attempt, "actor": event.actor,
+        "expected_epoch": event.expected_epoch, "accepted": event.accepted_evidence,
+        "connected": event.connected_evidence,
+        "outcome": "CLAIMED" if event.source == "INBOX" else "BRIDGED",
+    }
+    if record != expected:
+        raise PermissionError("unverified claim")
+
+
+def locked_lease(conn, thread_id):
+    """與 append_event、append_lease 使用同一把 Thread 交易鎖。"""
+    from db.repository.conversation_repository import lock_thread
+    from psycopg.rows import dict_row
+
+    tenant, _ = lock_thread(conn, thread_id)
+    with conn.cursor(row_factory=dict_row) as cur:
+        row = cur.execute(
+            """SELECT owner_epoch, owner_id AS owner, state, expires_at, handoff_attempt,
+                      accepted_evidence, connected_evidence FROM reply_lease
+               WHERE tenant_id=%s AND thread_id=%s ORDER BY owner_epoch DESC LIMIT 1""",
+            (tenant, thread_id)).fetchone()
+    if not row:
+        raise ValueError("missing lease")
+    row.update(schema_version="1.1", tenant_id=tenant, thread=thread_id,
+               expires_at=row["expires_at"].isoformat())
+    for key in ("thread", "owner", "handoff_attempt", "accepted_evidence", "connected_evidence"):
+        if row[key] is not None:
+            row[key] = dict(tenant_id=tenant, id=str(row[key]))
+    return row
+
+
+def database_now(conn):
+    return conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+
+
+def commit_ai_reply(conn, *, output, thread, owner, expected_epoch, enqueue):
+    """僅在 store_transaction 內提交本地 outbox；enqueue 不可執行外部 I/O。"""
+    from services.conversations.durable import read_handoff_state
+    from services.conversations.handoff import decide_output
+
+    tenant = output.tenant_id
+    lease = locked_lease(conn, thread["id"])
+    if not output.is_plain_reply or not conn.execute(
+            "SELECT 1 FROM thread_case WHERE tenant_id=%s AND thread_id=%s AND case_id=%s",
+            (tenant, thread["id"], output.case_id)).fetchone():
+        raise PermissionError("reply scope")
+    state = read_handoff_state(conn, tenant_id=tenant, case_id=output.case_id, for_update=True)
+    if not state or not decide_output(state, output).allowed:
+        raise PermissionError("case reply")
+    check_ai_reply(lease, tenant_id=tenant, now=database_now(conn), thread=thread,
+                   owner=owner, expected_epoch=expected_epoch)
+    return enqueue(conn, output)
