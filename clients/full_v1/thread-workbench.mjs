@@ -146,7 +146,24 @@ function renderOperations(operations) {
   </section>`;
 }
 
-function renderThread(state, lastTransferReceipt) {
+// claim 側弱證據查核確定生效時沒有 release 的 priorOwnerId 錨點可以自動排除「剛好是別人取得
+// 同一個轉移形狀」（已知缺口，見 continuationApplied() 與 maybeContinueWork() 的說明），不能悄悄
+// 自動送出一次真正的 work.take-over；改為明確呈現查核結果、交由真人核對目前的 Owner 是否真的是
+// 自己之後再按鈕確認，接手原因與查核資訊都還保留在畫面上，不是悄悄消失。
+function renderTakeOverConfirmation(continuation) {
+  if (!continuation) return '';
+  return `
+  <div class="notice" role="alert">
+    claim 查核已確定生效（Owner ${esc(continuation.confirmedOwnerId)}、epoch ${esc(String(continuation.fromEpoch + 1))}），
+    但用戶端無法核對這是不是您本人（已知缺口，見 specs/full_v1/application/timeline.md）。
+    請先核對上方 Owner 欄位確實是您本人，再決定是否繼續併入既有 Work（work.take-over，原因：
+    ${esc(continuation.reason || '')}）。
+    <button data-act="confirm-take-over" id="confirm-take-over-btn">確認是本人，繼續 work.take-over</button>
+    <button data-act="abandon-take-over" id="abandon-take-over-btn">不是本人，放棄續辦</button>
+  </div>`;
+}
+
+function renderThread(state, lastTransferReceipt, pendingTakeOver) {
   const { data, actions, pending, error } = state;
   // 送出失敗的當下（#fail()）Interaction 還沒有機會重新讀取投影，此時 state.data 還不存在——
   // 這不是「資料遺失」，是「原本就還沒查到最新結果」，必須先讓真人查核，不能假裝畫面仍完整。
@@ -168,6 +185,7 @@ function renderThread(state, lastTransferReceipt) {
   return `
   <h2 id="thread-heading" tabindex="-1">Thread ${esc(h.thread?.id)}</h2>
   ${stuck ? `<div class="notice" role="alert">上一個操作的結果尚未確認，請勿重新送出。<button data-act="recheck" id="recheck-btn">重新查核</button></div>` : ''}
+  ${renderTakeOverConfirmation(pendingTakeOver)}
   <section class="card">
     <p>租戶 ${esc(h.tenant_id)}　環境 ${esc(h.environment)}</p>
     <p>身分查核：${esc(h.identity?.status)}（${esc(h.identity?.method)}）</p>
@@ -378,7 +396,9 @@ export function mount(doc, fetchSession, domains) {
       <div class="notice" role="alert">上一個操作的結果尚未確認，請勿重新送出。<button data-act="recheck" id="recheck-btn">重新查核</button></div>
       <button data-act="logout" id="logout-btn">登出</button>`;
     else if (THREAD_SUBVIEWS[state.route?.group]) root.innerHTML = THREAD_SUBVIEWS[state.route.group](state, threadId);
-    else if (state.route?.group === 'thread') root.innerHTML = renderThread(state, transferReceipts.get(transferReceiptKey(state.context, threadId)));
+    else if (state.route?.group === 'thread') root.innerHTML = renderThread(state, transferReceipts.get(transferReceiptKey(state.context, threadId)),
+      pendingWorkContinuation?.awaitingConfirmation && pendingWorkContinuation.threadId === threadId &&
+      sameIdentity(pendingWorkContinuation, state.context) ? pendingWorkContinuation : undefined);
     else root.innerHTML = renderHome(state);
     focusAfterRender();
   }
@@ -454,6 +474,14 @@ export function mount(doc, fetchSession, domains) {
   // services/application/http.py:287 與 specs/full_v1/application/timeline.md 已知缺口），
   // 無法比對新 owner 是否真的是自己，這部分殘留風險只能靠伺服器契約補齊，不在本卡 write_scopes
   // 內用猜測解決。
+  //
+  // Codex 十二輪獨審重現：release 有 priorOwnerId 錨點可以直接排除，claim 沒有——但「沒有錨點
+  // 可以自動排除」不等於「可以直接當作自動排除了」。十一輪只把 claim 側這個殘留風險記成已知
+  // 缺口、測試斷言維持誤續辦（`takeOverCalls === 1`）照樣算通過，等於放任 `maybeContinueWork()`
+  // 對一個真假不明的轉移自動送出一次真正的 work.take-over（把接手原因併到一個可能根本不是我們
+  // 租約的 Work，是一次真正的錯誤寫入，不是單純顯示誤判）。這個風險不需要等伺服器新增 actor_id
+  // 才能在前端擋下：見下面 maybeContinueWork() 對 claim 動作改為要求真人明確點擊確認，才會真的
+  // 呼叫 continueWork()，而不是這裡再新增猜不出來的核對條件。
   function continuationApplied(continuation, header, context) {
     if (!continuation || !header?.ownership || !sameIdentity(continuation, context) ||
         !continuationCurrent(continuation, header)) return false;
@@ -508,13 +536,25 @@ export function mount(doc, fetchSession, domains) {
   // 續辦本身（work.take-over／return-to-ai）送出後也可能逾時，卡在 work 路由；這種情況不能
   // 對同一個 work 資源重送（見 returnToAiConfirmed() 的說明），只能在能查核的範圍內（目前只有
   // return-to-ai）靠重讀原 Thread 確認，查不到證據就維持查核中，不假裝已經解決。
+  //
+  // Codex 十二輪獨審重現：claim 側沒有 release 的 priorOwnerId 錨點（見 continuationApplied()
+  // 的說明），`continuationApplied()` 對 claim 回傳 true 只代表「轉移形狀連續兩次一致」，不代表
+  // 「真的是我們這次 claim 生效」——用戶端沒有 actor_id 可排除「剛好是別人取得同一個轉移形狀」
+  // 這個已知缺口。不能因為缺乏伺服器契約就放任自動送出一次真正的 work.take-over（那是一次真正
+  // 的錯誤寫入，不只是顯示誤判）；也不能因為缺乏錨點就乾脆放棄這筆續辦（會悄悄弄丟人工填寫的
+  // 接手原因，讓真人以為操作已經結束）。claim 改為交由真人明確點擊確認（見 handle() 的
+  // confirm-take-over／abandon-take-over 分支）才真的呼叫 continueWork()，查核畫面與人工資訊
+  // 持續保留；release 仍有 priorOwnerId 可驗證，維持自動續辦。這個阻擋純粹在前端完成，不需要
+  // 等伺服器新增 actor_id 之類的契約。
   async function maybeContinueWork() {
     if (!pendingWorkContinuation) return;
     const continuation = pendingWorkContinuation;
     if (ui.state.route?.group === 'thread' && ui.state.route.id === continuation.threadId) {
       if (ui.state.phase !== 'READY' || ui.state.pending) return;
-      if (continuationApplied(continuation, ui.state.data?.header, ui.state.context)) await continueWork(continuation);
-      else pendingWorkContinuation = undefined;
+      if (!continuationApplied(continuation, ui.state.data?.header, ui.state.context)) { pendingWorkContinuation = undefined; return; }
+      if (continuation.act === 'release') { await continueWork(continuation); return; }
+      pendingWorkContinuation = { ...continuation, awaitingConfirmation: true,
+        confirmedOwnerId: ui.state.data.header.ownership.owner?.id };
       return;
     }
     if (ui.state.route?.group === 'work' && ui.state.route.id === continuation.workId &&
@@ -558,6 +598,19 @@ export function mount(doc, fetchSession, domains) {
       await ui.refresh();
       await maybeContinueWork();
     });
+    // claim 側弱證據確定生效之後交由真人明確確認是不是本人（見 maybeContinueWork() 的說明），
+    // 才真的送出 work.take-over——不是這裡另外猜一個核對條件。
+    if (act === 'confirm-take-over') {
+      if (!pendingWorkContinuation?.awaitingConfirmation) return;
+      const continuation = pendingWorkContinuation;
+      return guarded(() => continueWork(continuation));
+    }
+    // 真人核對後認為不是自己接手，放棄續辦；不是悄悄遺失——是真人明確做出的選擇，之後可以
+    // 重新操作 claim 建立一筆新的 continuation。
+    if (act === 'abandon-take-over') {
+      if (!pendingWorkContinuation?.awaitingConfirmation) return;
+      return guarded(async () => { pendingWorkContinuation = undefined; });
+    }
     if (act === 'claim') {
       const threadId = ui.state.route.id;
       const header = ui.state.data?.header;

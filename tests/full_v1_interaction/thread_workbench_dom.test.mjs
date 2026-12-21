@@ -678,7 +678,12 @@ test('human_workflow：release 送出後回應遺失（逾時），兩次重整�
   assert.deepEqual(m.ui.state.actions, [], '查核期間不給任何操作');
 });
 
-test('human_workflow：claim 送出後已生效但回應遺失（逾時），查核確定生效後續辦 work.take-over，不重送 claim', async () => {
+// Codex 十二輪獨審重現：claim 側沒有 release 的 priorOwnerId 錨點，弱證據確定生效不能代表
+// 「真的是本人這次 claim 生效」，不得自動對外送出一次真正的 work.take-over（見
+// thread-workbench.mjs 的 maybeContinueWork()／confirm-take-over 說明）——即使這裡用的夾具
+// 確實是本人這次操作真的生效，用戶端在查核層面仍然無從分辨，必須先呈現確認畫面，交由真人
+// 明確點擊確認之後才送出，不是自動續辦。
+test('human_workflow：claim 送出後已生效但回應遺失（逾時），查核確定生效後呈現確認畫面，真人明確點擊確認才續辦 work.take-over，不重送 claim、不自動送出', async () => {
   const fixture = timelineFixture({ header: { ...timelineFixture().header,
     active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
     ownership: { ...timelineFixture().header.ownership, state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' },
@@ -715,7 +720,14 @@ test('human_workflow：claim 送出後已生效但回應遺失（逾時），查
   await flush();
 
   assert.equal(claimAttempts, 1, '不能重送 claim 本身');
-  assert.equal(takeOverCalls, 1, '確定生效後應該自動續辦 work.take-over');
+  assert.equal(takeOverCalls, 0, '查核確定生效不代表用戶端已核對是本人，不得自動送出 work.take-over');
+  assert.equal(m.ui.state.data.header.ownership.state, 'HUMAN_ACTIVE');
+  assert.ok(x.e('threadApp').innerHTML.includes('confirm-take-over-btn'), '應呈現確認畫面讓真人核對是不是本人');
+  assert.ok(x.e('threadApp').innerHTML.includes('staff-1'), '確認畫面應顯示目前的 Owner，供真人核對是不是自己');
+
+  x.click('confirm-take-over');
+  await flush();
+  assert.equal(takeOverCalls, 1, '真人明確點擊確認是本人之後才真正送出 work.take-over');
   assert.equal(m.ui.state.data.header.ownership.state, 'HUMAN_ACTIVE');
 });
 
@@ -891,18 +903,20 @@ test('human_workflow：release 送出後回應遺失（逾時），owner 從查�
   assert.equal(returnToAiCalls, 0, 'owner 從查核一開始就跟送出前不一致，確定不是我們這次 release 造成的轉移，不得續辦 work.return-to-ai');
 });
 
-// --- Codex 十一輪獨審重現案例（human_workflow：claim 側同一道理的對稱情形——owner 從查核一
+// --- Codex 十二輪獨審重現案例（P0 human_workflow：claim 側同一道理的對稱情形——owner 從查核一
 //     開始就已經是別人且從未變動過。claim 沒有 release 側可比對的「送出前 owner 應該原封不動」
 //     錨點（claim 本來就該換人，見 interaction.mjs 的 sameDirection；services/conversations/
 //     ownership.py 的 CLAIM 轉移本來就把 owner 改寫成 event.actor），用戶端也沒有 actor_id 可
 //     核對新 owner 是否真的是自己（/v1/context 未回傳，見 services/application/http.py:287）。
-//     這是既有、文件化的殘留缺口（與 tests/full_v1_interaction/thread_timeline.test.mjs 的
-//     「claim 他人搶接」案例同一道理，只是這裡額外證明它也會讓 thread-workbench.mjs 的續辦層
-//     對外送出一次真正的 work.take-over），round 11 只能在 release 側補上可驗證的錨點；claim
-//     側仍待 Supervisor 協調 services/ 契約補 actor_id 後修正（見 specs/full_v1/application/
-//     timeline.md、docs/sd/full-v1-interaction-contract.md 的已知缺口記錄），不在本卡
-//     write_scopes 內用猜測解決——本測試記錄目前的實際行為，不宣稱已修正。 ---
-test('human_workflow（已知缺口，待 /v1/context 補 actor_id 後修正，不在本卡 write_scopes 內）：claim 送出後回應遺失（逾時），owner 從查核一開始就已經是別人且從未變動過，用戶端沒有可比對的錨點，仍會誤續辦 work.take-over', async () => {
+//     round 11 把這個殘留風險記成「已知缺口」、斷言維持誤續辦（takeOverCalls===1）算通過——
+//     等於放任 continuationApplied()／maybeContinueWork() 對一個真假不明的轉移自動送出一次
+//     真正的 work.take-over（錯誤寫入，不只是顯示誤判）。round 12 改為：這個阻擋不需要等
+//     /v1/context 補 actor_id 才能做——缺乏可驗證的錨點時，前端一律不自動續辦，只呈現確認
+//     畫面交由真人核對目前的 Owner 是否真的是自己，本案例（owner 其實是別人）示範真人應該
+//     看到查核中斷在「待確認」而不是已經自動送出。身分核對本身（分辨 staff-2 是不是我們）
+//     仍是待 Supervisor 協調 services/ 契約補 actor_id 的已知缺口，但「不自動送出」已經是
+//     可由本卡 write_scopes 達成、立即生效的防呆，不再等同視為已修正範圍之外。 ---
+test('P0 human_workflow：claim 送出後回應遺失（逾時），owner 從查核一開始就已經是別人且從未變動過，用戶端沒有可比對的錨點，不得自動續辦 work.take-over，只能停在待真人確認的查核畫面', async () => {
   const fixture = timelineFixture({ header: { ...timelineFixture().header,
     active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
     ownership: { ...timelineFixture().header.ownership, state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' },
@@ -927,10 +941,19 @@ test('human_workflow（已知缺口，待 /v1/context 補 actor_id 後修正，�
   x.click('recheck');
   await flush();
 
-  // 已知、文件化的殘留缺口，不是本測試宣稱的正確行為：owner_epoch／state 的轉移形狀吻合，
-  // 兩次重整也彼此一致，但實際 owner 是別人（staff-2），用戶端無從分辨，仍誤續辦。
-  assert.equal(takeOverCalls, 1);
+  // owner_epoch／state 的轉移形狀吻合，兩次重整也彼此一致（弱證據確定生效），但實際 owner
+  // 是別人（staff-2），用戶端無從分辨是不是本人——不得自動送出 work.take-over，只呈現確認
+  // 畫面；人工填寫的接手原因保留在 pendingWorkContinuation 裡，不悄悄遺失。
+  assert.equal(takeOverCalls, 0, '用戶端無法核對新 owner 是否真的是自己，不得自動續辦 work.take-over');
   assert.equal(m.ui.state.data.header.ownership.owner.id, 'staff-2');
+  assert.ok(x.e('threadApp').innerHTML.includes('confirm-take-over-btn'), '應呈現確認畫面讓真人核對 Owner 是否是自己');
+  assert.ok(x.e('threadApp').innerHTML.includes('staff-2'), '確認畫面應顯示目前的 Owner（staff-2），供真人察覺這不是自己');
+
+  // 真人察覺 Owner 不是自己，明確選擇放棄續辦——不是自動歸位，也不是悄悄卡死。
+  x.click('abandon-take-over');
+  await flush();
+  assert.equal(takeOverCalls, 0, '放棄續辦後仍不得送出 work.take-over');
+  assert.ok(!x.e('threadApp').innerHTML.includes('confirm-take-over-btn'), '放棄後確認畫面應該收起');
 });
 
 // --- timeline_projection：事件授權明細、工具操作彙總、異質收據清單 ---

@@ -612,6 +612,21 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      已知缺口回歸案例（不宣稱已修正）。完整修正細節見
      [時間線消費契約](../../specs/full_v1/application/timeline.md)「Codex 十一輪獨審 PR #412
      `b0d4d9b` 退修」節。
+- **v2.12 修訂**（Codex 十二輪獨審 `b0d4d9b`→`6e5e5dd` 退修）：
+  1. **P0**：十一輪把 `claim` 側缺乏 `priorOwnerId` 等同錨點記成「已知缺口」，測試斷言維持誤
+     續辦（`takeOverCalls === 1`）照樣算通過；但「沒有可驗證的錨點」不等於「可以直接對外送出
+     一次真正的 `work.take-over`」（把人工填寫的接手原因併到一個可能根本不是我們租約的
+     Work，是一次真正的錯誤寫入）。這個阻擋不需要等伺服器新增 `actor_id` 才能在前端擋下：
+     `thread-workbench.mjs` 的 `maybeContinueWork()` 對 `claim` 改為不自動呼叫
+     `continueWork()`，而是把弱證據確定生效的結果（含目前查到的 Owner）明確呈現給真人
+     （`renderTakeOverConfirmation()`），交由真人核對是不是自己之後，明確點擊
+     `confirm-take-over` 才真正送出，或明確點擊 `abandon-take-over` 放棄（放棄不是遺失——
+     可重新操作 `claim` 建立新的續辦記憶）。`release` 側因為有 `priorOwnerId` 不變量，維持
+     原有的自動續辦不變。身分核對本身（`claim` 新 owner 是否真的是自己）仍待
+     `services/application/http.py:287` 補 `actor_id` 之後才能升級為自動核對，殘留為已知
+     缺口；本輪消除的是「在沒有任何人工核對的情況下自動對外寫入」這個更嚴重的風險。完整修正
+     細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「Codex 十二輪獨審
+     PR #412 `b0d4d9b`→`6e5e5dd` 退修」節。
 
 ### human_workflow 與 AI 恢復邊界
 
@@ -703,7 +718,7 @@ thread 動作、同一份內容（`action`＋`body` 完全相同）時沿用上�
 | 可操作畫面：忠實呈現（含 `owner.id`／事件 `actor.actor_id`）、按鈕真的接到 `submit()`、分層備註差異、`CHECK_ORIGINAL` 停用操作面板、焦點回復（存在／消失兩種情境、備援標題有 `tabindex="-1"`）、換帳號／撤權／切店失敗 `switchError`、引用／送達收據／錄音存取狀態可點擊入口、轉接目標過濾與收據呈現、有活動 Work 時 claim／release 真的依序接到 `work.take-over`／`work.return-to-ai`、錯誤畫面 | `tests/full_v1_interaction/thread_workbench_dom.test.mjs` 前 14 項 | 通過 | 真實瀏覽器渲染、CSS／breakpoint、縮放、鍵盤可見焦點樣式 |
 | P0：轉接收據依已驗證登入／tenant／Thread 隔離，登出換租戶、同帳號換 Thread 不殘留上一格收據，身分終止整個清空，合法原頁仍正確顯示 | 同檔「P0 access_controls：轉接收據按已驗證登入、tenant、Thread 隔離…」「同帳號換到不同 Thread，不沿用前一個 Thread 的轉接收據…」兩項（Codex 四輪獨審重現案例） | 通過 | 真實多分頁／多裝置並發登入 |
 | 重送記憶撐過切店失敗、插入別動作等中途事件，只在身分真正終止時清空，依 `(resource, action)` 分別記憶，已確認後新意圖仍換發新鍵 | 同檔「reply 逾時卡住解除後遇到切店失敗…」「reply 逾時卡住解除後插入另一種動作…」「reply 逾時卡住解除後改送不同內容…」三項（Codex 四輪獨審重現案例） | 通過 | 真實網路中斷時序 |
-| `claim`／`release` 逾時卡住、查核確定生效後自動續辦 `work.take-over`／`work.return-to-ai`，不重送本身動作、不遺失逾時當下填的人工資訊 | 同檔「release 送出後已生效但回應遺失…」「claim 送出後已生效但回應遺失…」兩項（Codex 四輪獨審重現案例） | 通過 | PG、真實語音 Gateway 時序 |
+| `claim`／`release` 逾時卡住、查核確定生效後不重送本身動作、不遺失逾時當下填的人工資訊；`release` 自動續辦 `work.return-to-ai`，`claim` 呈現確認畫面交由真人明確點擊確認是不是本人後才續辦 `work.take-over`（十二輪修正，見 v2.12） | 同檔「release 送出後已生效但回應遺失…」「claim 送出後已生效但回應遺失…查核確定生效後呈現確認畫面，真人明確點擊確認才續辦 work.take-over…」兩項（Codex 四／十二輪獨審重現案例） | 通過 | PG、真實語音 Gateway 時序 |
 | 事件掛著的 `approval`／`proposal`／`TOOL_RECEIPT`／`DELIVERY` 明細與 `operations` 彙總忠實呈現；引用依真實 `evidence_ref`／`source` 形狀顯示；異質收據清單依事件型別各自正確顯示，不當成空白的回覆收據；無文字替代內容時誠實標註 | 同檔「approval／proposal 只是參照…」「TOOL_RECEIPT／DELIVERY 事件忠實顯示…」「沒有可下載錄音、也沒有可讀文字替代內容時，誠實標註…」三項 | 通過 | 事件正文／逐字稿文字本身仍無可讀端點 |
 | P0：`pendingWorkContinuation` 補當前 Case／Work 關聯核對，同租戶內另一個無關操作造成相同轉移形狀但換了別的 Work 不得被誤判成查核確定生效 | 同檔「P0 human_workflow：release 完全未套用，同店另一操作恰好造成一模一樣的 ownership 轉移但換了別的 active_work…」（Codex 六輪獨審重現案例） | 通過 | `/v1/context` 的 `actor_id` 缺口 |
 | `work.return-to-ai` 透過重讀原 Thread 間接確認成功後，明確釋放 `Interaction` 內部殘留的 `#pending`，同一個 Work 之後全新的動作不被永久鎖住；兩次完全成功、互不相關的 reply 送出相同文字各自成為獨立事件，不被誤判成重送 | 同檔「release 的 work.return-to-ai 透過重讀原 Thread 間接確認成功後，同一個 Work 之後的新 claim 真的能再次送出 work.take-over…」「兩次完全成功、沒有逾時的獨立 reply 送出同樣內容，必須各自產生新的事件…」兩項（Codex 六輪獨審重現案例） | 通過 | `work.take-over`／`return-to-ai` 無 Idempotency-Key 的伺服器端缺口 |
@@ -711,11 +726,12 @@ thread 動作、同一份內容（`action`＋`body` 完全相同）時沿用上�
 | P0：`returnToAiConfirmed()` 同時須核對目前的 `active_case` 是否仍是這次續辦記住的那一個，與既有的 `active_work` 核對並列、缺一不可；換 Case 或解除 Case 關聯成 `UNKNOWN` 都不得被誤判成這次 `w1` 的 `return-to-ai` 真的生效 | 同檔「P0 human_workflow：release 的 work.return-to-ai 逾時後…目前的 active_case 已經換成別的 Case…（當前關聯核對：return-to-ai 換 Case）」「…目前的 active_case 已經解除關聯變成 UNKNOWN…（當前關聯核對：return-to-ai 解除 Case 關聯）」兩項（Codex 八輪獨審重現案例） | 通過 | `/v1/context` 的 `actor_id` 缺口 |
 | P0：`confirmWeak()` 的弱證據確認須同時核對 `owner.id` 連續兩次一致，相同 Case/Work 下別人先一步取得或釋放租約造成一模一樣的轉移形狀，不得被誤判成我們自己這次 `claim`／`release` 確定生效 | 同檔「release／claim 送出後回應遺失，相同 Case/Work 下別人先接手，兩次重整觀察到的 owner 不同…」兩項（Codex 九輪獨審重現案例） | 通過 | `/v1/context` 的 `actor_id` 缺口 |
 | P0：owner 同一個方向下真的換過人之後，新 owner 自己再怎麼連續穩定都不再視為我們這次操作的確認（`ownerConflict` 永久標記），方向翻轉時 owner 換人不算衝突，不得誤傷既有「claim 延遲提交」正例 | 同檔「release／claim 送出後回應遺失，owner 先改變（A→B）、之後維持穩定在 B…」兩項（Codex 十輪獨審重現案例）；`thread_timeline.test.mjs`「claim 延遲提交…」正例重跑確認未被誤傷 | 通過 | `/v1/context` 的 `actor_id` 缺口 |
-| P0（release 側通過，claim 側已知缺口）：查核一開始 owner 就已經是別人、兩次重整之間從未變動過（B→B）時，`release` 側依 `ownership.py:96-97` 的 `RETURN` 不變量核對送出前 `owner`（`priorOwnerId`）不得續辦 `work.return-to-ai`；`claim` 側無等同錨點，記錄為已知缺口，不宣稱已修正 | 同檔「release 送出後回應遺失，owner 從查核一開始就已經是別人且兩次重整之間從未變動過…」（已修正，通過）；「claim 送出後回應遺失，owner 從查核一開始就已經是別人且從未變動過…」（已知缺口，待 `/v1/context` 補 `actor_id` 後修正）兩項（Codex 十一輪獨審重現案例） | release 側通過；claim 側已知缺口 | `/v1/context` 的 `actor_id` 缺口（claim 側尚待補齊） |
+| P0：查核一開始 owner 就已經是別人、兩次重整之間從未變動過（B→B）時，`release` 側依 `ownership.py:96-97` 的 `RETURN` 不變量核對送出前 `owner`（`priorOwnerId`）不得續辦 `work.return-to-ai`；`claim` 側無等同錨點，改為一律不自動續辦，交由真人明確點擊確認是不是本人才送出 `work.take-over`，或明確點擊放棄 | 同檔「release 送出後回應遺失，owner 從查核一開始就已經是別人且兩次重整之間從未變動過…」（通過，Codex 十一輪獨審重現案例）；「P0 human_workflow：claim 送出後回應遺失，owner 從查核一開始就已經是別人且從未變動過…不得自動續辦…只能停在待真人確認的查核畫面」（通過，Codex 十二輪獨審重現案例，取代十一輪的已知缺口斷言） | 通過 | `/v1/context` 的 `actor_id` 缺口（真人目視核對 Owner 字串取代自動核對，殘留身分核對本身待補齊） |
 
 `node --test tests/full_v1_interaction/thread_timeline.test.mjs` 得 29 項通過，退出碼 0（Node
 24.22.3）。`node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs` 得 39 項通過
-（本輪（Codex 十一輪退修）新增 2 項，十輪退修新增 2 項）。`node --test tests/full_v1_interaction/*.test.mjs`
+（本輪（Codex 十二輪退修）修改既有 2 項斷言與畫面核對，未新增或刪除測試項目，數量與上一輪
+持平）。`node --test tests/full_v1_interaction/*.test.mjs`
 合計 116 項通過，退出碼 0，含既有 J-01～16 與其餘群組 48 項回歸，數量不變。
 `python3 -B -m pytest -p no:cacheprovider -q tests/full_v1_interaction tests/full_v1/workbench/test_timeline_projection.py --ignore=tests/full_v1_interaction/test_client.py`
 得 876 項通過，退出碼 0（Python 3.12.3；`test_client.py` 缺 `psycopg` 單獨收集會 exit 2，非本輪
