@@ -171,3 +171,36 @@ def test_model_rechecks_visibility_after_reading_text(monkeypatch, change):
         with pytest.raises(PermissionError):
             guarded(context)
         create.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["channel", "grant", "mapping", None])
+def test_knowledge_rechecks_before_sending_query(change):
+    source = faq.KnowledgeTest()
+    source.setUp()
+    source.run_search()
+    source.retrieve.reset_mock()
+    context = dict(binding=deepcopy(source.access.binding))
+    live = deepcopy(context)
+
+    def prepare(**scope):
+        if change == "channel":
+            live.clear()
+        elif change == "grant":
+            source.access.link["revoked_at"] = NOW
+        elif change == "mapping":
+            source.access.mappings.clear()
+        return SimpleNamespace(**scope)
+
+    read = tools.ReadTools(lambda: (live, NOW), None, lambda: source.access,
+                           dict(scope_factory=prepare, retrieve=source.retrieve,
+                                allow_evidence=lambda query, result: True))
+    if change == "channel":
+        with pytest.raises(PermissionError, match="stale read"):
+            read(context, faq.REQUEST)
+    elif change:
+        assert read(context, faq.REQUEST)["result"] == dict(faq.BASE, status="UNKNOWN", citations=[])
+    else:
+        assert read(context, faq.REQUEST)["result"]["status"] == "FOUND"
+        source.retrieve.assert_called_once()
+        return
+    source.retrieve.assert_not_called()
