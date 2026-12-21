@@ -162,8 +162,9 @@ def test_replay_transport_must_match_original_voice_session(conn, stores):
         binding = resolved(conn, north["store"], north["case"], provider_ref="drts:transport-replay")
         first = create(conn, binding)
         assert create(conn, binding)["id"] == first["id"]
-        with pytest.raises(ValueError, match="transport"):
-            create_with_transport(conn, binding, "SIP_TEST")
+        for transport in ("SIP_TEST", "SIP_TRUNK", "PBX_ARI_EXTERNAL_MEDIA"):
+            with pytest.raises(ValueError, match="transport does not match"):
+                create_with_transport(conn, binding, transport)
         assert count(conn) == (1, 1, 1)
 
 

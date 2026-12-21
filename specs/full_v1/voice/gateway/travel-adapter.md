@@ -30,3 +30,9 @@
 在 e8b330f9e28f8b6dc8a6ecfd02095de8a4ff9726 套入新案例，Linux Python 3.12.3 執行 /tmp/fvenv/bin/python -m pytest tests/full_v1/voice/test_travel_gateway.py -q -k pending_turn，1 failed，退出 1。首次逐字稿寫入失敗後，correct 仍能先改變需求版本。GatewayStore.record 會在補寫時讀取當下版本，舊回合可能因此歸到新需求。若此時先接通或交還，舊事件也會被 ingest 的 owner_epoch 檢查拒絕。
 
 TravelGateway._require_projected 將原有重連限制套用至 correct、transfer_result 和 release。呼叫端須依 session 序列處理，先補寫完全相符的事件，再重試控制操作。錄音撤回仍可進行。上述測試使用實際 Gateway 和 adapter，模擬儲存失敗與控制操作，確認改口及接通被拒、補寫後可改口。修正後同一檔案 10 passed，退出 0。未模擬多程序並行或真實電話。
+
+### 原生電話建立與重播（voice_binding，部分驗證）
+
+e3f05b7ca990c49acb59e423ba16b030b11a08f5 加入 tests/full_v1/voice/test_native_binding.py，Linux Python 3.12.3 執行 /tmp/fvenv/bin/python -m pytest tests/full_v1/voice/test_native_binding.py -q，兩項皆在 VoiceService._validate_transport 拋出 ValueError，退出 1。修正後 bind_voice_session 只在可信 Thread 入口接受 SIP_TRUNK 和 PBX_ARI_EXTERNAL_MEDIA。一般 create_session 仍限 WEBRTC、SIP_TEST。兩者共用 _create_session 的案件和媒體政策檢查。重播先比對原綁定與傳輸類型。
+
+合成 repository 回應驗證原值傳入、同一 session 重播、拒絕跨傳輸類型與未綁定電話。/tmp/fvenv/bin/python -m pytest tests/full_v1/voice -q --disable-warnings 共 164 passed，退出 0。tests/db/full_v1_voice/test_thread_binding.py 另檢查 WEBRTC 重播不能改成任一電話類型。此項可以在 0015 執行。首次電話 INSERT 仍會被 0006 的 CHECK 拒絕，交易回滾。待共用檔 owner 擴充限制、核對含電話資料時拒絕降版，並在正式 PG 測兩種電話建立及重播後才可開通。

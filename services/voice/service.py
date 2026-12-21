@@ -1,8 +1,8 @@
 """Commands implementing the durable boundaries of SA UC-03/UC-04.
 
 All methods are called inside the caller's tenant transaction.  Provider I/O
-is intentionally outside this module: only WEBRTC and SIP_TEST identifiers are
-accepted, so no mock result can be mistaken for a real telephone connection.
+is outside this module. Native telephone transports require a trusted Thread
+binding. Transport identifiers alone never establish a carrier connection.
 """
 from __future__ import annotations
 
@@ -50,6 +50,18 @@ class VoiceService:
 
     def create_session(self, conn: Any, *, tenant_id: str, case_id: str, transport: str, provider_session_ref: str, recording_policy: dict[str, Any], recording_notice_given: bool) -> dict[str, Any]:
         self._validate_transport(transport)
+        return self._create_session(
+            conn, tenant_id=tenant_id, case_id=case_id, transport=transport,
+            provider_session_ref=provider_session_ref, recording_policy=recording_policy,
+            recording_notice_given=recording_notice_given,
+        )
+
+    def _create_session(
+            self, conn: Any, *, tenant_id: str, case_id: str, transport: str,
+            provider_session_ref: str, recording_policy: dict[str, Any],
+            recording_notice_given: bool,
+    ) -> dict[str, Any]:
+        """共用已驗證傳輸類型的寫入路徑，保留案件和即時媒體政策檢查。"""
         case = case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id)
         if not case:
             raise VoiceSessionNotFound("case not found")
@@ -57,9 +69,11 @@ class VoiceService:
         return voice_repository.create_session(conn, tenant_id=tenant_id, session_id=_id(), case_id=case_id, transport=transport, provider_session_ref=provider_session_ref, recording_policy=recording_policy, recording_status="NOTICE_GIVEN" if recording_notice_given is True else "NOT_REQUESTED", case_owner_revision=case["owner_revision"])
 
     @staticmethod
-    def _validate_transport(transport: str) -> None:
+    def _validate_transport(transport: str, *, thread_bound: bool = False) -> None:
+        if thread_bound and transport in {"SIP_TRUNK", "PBX_ARI_EXTERNAL_MEDIA"}:
+            return
         if transport not in {"WEBRTC", "SIP_TEST"}:
-            raise ValueError("only WEBRTC or explicitly test-scoped SIP_TEST are supported")
+            raise ValueError("expected WEBRTC, SIP_TEST or a Thread-bound SIP_TRUNK or PBX_ARI_EXTERNAL_MEDIA")
 
     def create_thread_bound_session(
             self, conn: Any, *, binding: TrustedVoiceBinding, transport: str,
