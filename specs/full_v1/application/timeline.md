@@ -962,3 +962,39 @@ owner 續接可操作的 UI 範圍，不在缺少伺服器契約的情況下猜�
 >    重跑，無回歸）；`python3 -B scripts/validate_repository.py` 1259 links、exit 0（合併後重跑，
 >    連結數與十五輪一致，未變動）。僅驗證合成資料與靜態連結完整性，未執行瀏覽器、裝置、
 >    PostgreSQL、真實語音 Gateway 或上線驗收。
+
+> 修訂（第十七輪，merge `origin/dev` 帶入 `DEV-FIX-2C5E8CEFDE320BDC`，向 Supervisor 具名請求擴大
+> `write_scopes`）：
+> 1. `git merge origin/dev`（commit `85f458f`，無衝突）帶入 `DEV-FIX-2C5E8CEFDE320BDC`（owner
+>    claude、reviewer Codex，commit `39f0c6f`）新增的
+>    `services/conversations/lease_operation_evidence.py`
+>    `read_lease_operation_evidence(conn, *, tenant_id, thread_id, event_id, kind, attempt,
+>    expected_epoch)`——針對本卡第九至十五輪反覆點名的「`claim`／`release` 的弱證據續辦缺少本人與
+>    原操作鍵的權威核對、`/v1/context` 未回 `actor_id`」缺口，以 `Thread.LeaseEvent` outbox 事件與
+>    前後兩筆 `reply_lease` 歷史列重新核對 CLAIM／RETURN 是否確實由本次連線 session 的
+>    `app.actor_id` 完成、`event_id`／`attempt`／`expected_epoch` 與持久化結果一致；`verified=False`
+>    時不嘗試修復或臆測，不產生任何副作用。`tests/db/full_v1_application/test_lease_operation_evidence.py`
+>    以正式 `apply_thread_event` 寫入後用 PostgreSQL 驗證本人成功、他人接手、錯鍵、錯租戶、錯
+>    Thread、過期 epoch 與重複／衝突事件皆被正確拒絕或驗證。
+> 2. 這個模組的 docstring（第 1–5 行）明文寫著「交回 `FV1-INTERACTION-TIMELINE` 由時間軸與
+>    `application` 唯一寫入者接入」——即產生這個資料層函式的任務本身就預期由本卡（或本卡的唯一
+>    寫入者）把它接進 `services/application/threads.py`／`http.py`，而不是由本卡自行在
+>    `services/conversations/` 之外另造一條路。核對結果與第十六輪的 `transfer_evidence.py` 完全
+>    相同：`grep -rn "lease_operation_evidence" services/application/ clients/full_v1/` 無任何結果，
+>    函式只被測試檔直接呼叫，未接進 `project()`、`/v1/context`（`http.py:286–287` 仍只回
+>    `tenant_id`／`subject_kind`／`capabilities`）或 `take-over`／`return-to-ai`（`http.py:376–383`）
+>    的方法簽章，client 端走不到。
+> 3. 結論：目前已有兩個相依任務（`FV1-INTERACTION-TIMELINE-DEV-2` 的 `transfer_evidence.py`、
+>    `DEV-FIX-2C5E8CEFDE320BDC` 的 `lease_operation_evidence.py`）各自在 `services/conversations/`
+>    交付了本卡第九至十五輪點名所需的資料層核對函式，且後者的 docstring 直接指名本卡為接線方；
+>    本卡 `write_scopes`（`clients/full_v1/`、`tests/full_v1_interaction/`、本檔、
+>    `docs/sd/full-v1-interaction-contract.md`）仍不含 `services/application/`，無法接線。本輪未改動
+>    任何 `clients/full_v1/` 或測試程式碼本身，驗證：`node --test
+>    tests/full_v1_interaction/*.test.mjs` 127 passed、0 failed（Node 24.22.3，合併後重跑，無
+>    回歸）；`python3 -B scripts/validate_repository.py` 1259 links、exit 0（合併後重跑，連結數與
+>    十六輪一致，未變動）。僅驗證合成資料與靜態連結完整性，未執行瀏覽器、裝置、PostgreSQL、真實
+>    語音 Gateway 或上線驗收。已透過 `ai-status.sh progress` 向 Supervisor具名引用這份 docstring，
+>    具體請求：將本卡 `write_scopes` 擴大涵蓋 `services/application/`（`threads.py`、`http.py`），
+>    由本卡直接把 `read_transfer_attempt_evidence`、`read_lease_operation_evidence` 接進
+>    `project()`／回應欄位、`/v1/context` 補 `actor_id`、`take-over`／`return-to-ai` 補 epoch 前置
+>    條件；或改指派一個具 `services/application/` 寫入權的任務完成接線後，交回本卡續接用戶端。
