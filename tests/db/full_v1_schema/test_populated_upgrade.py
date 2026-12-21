@@ -11,8 +11,8 @@ from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 
 from db import migrate
-from db.seeds.full_v1 import baseline as seed_two_tenants
 from db.repository import case_repository, db, work_repository
+from db.seeds.full_v1 import baseline as seed_two_tenants
 
 
 @pytest.fixture
@@ -104,7 +104,12 @@ def test_snapshot_detects_changed_or_missing_link(upgrade_database):
         ):
             with conn.transaction(force_rollback=True):
                 assert conn.execute(change + where, key).rowcount == 1
-                assert _snapshot(conn) != before
+                after = _snapshot(conn)
+                # 原本只比較這三表，關聯遺失或錯置仍會通過。
+                for table in ("case_record", "work", "execution_authorization"):
+                    assert after[table] == before[table]
+                assert after["case_conversation"] != links
+            assert _snapshot(conn) == before
 
 
 def test_populated_upgrade_preserves_evidence(upgrade_database):
