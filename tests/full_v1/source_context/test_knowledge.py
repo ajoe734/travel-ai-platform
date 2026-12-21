@@ -71,3 +71,27 @@ def test_same_session_and_citation_no_unsafe_partial_answer():
                 citation, = turn["result"]["citations"]
                 refs.append((citation["citation"], citation["evidence_ref"], citation["chunk_hash"]))
     assert refs[0] == refs[1]
+
+
+def test_authorized_subset_limits_outgoing_document_ids(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from connectors.ragflow import default_read_capability
+    from services.source_context.knowledge import RegisteredRetrieval
+    from tests.full_v1.source_context.test_ragflow_retrieval import T_NOW
+
+    mapping = _make_mapping()
+    other = _make_mapping(document="other", dataset_id="other-dataset")
+    transport = FakeTransport(_ok_response([_make_chunk(mapping)]))
+    config = _build_connector(FakeMappingStore([]), transport)._config
+    session = SimpleNamespace(command=lambda selected: nullcontext())
+    retrieval = RegisteredRetrieval(session, None, config, transport, default_read_capability(), "room", "zh-TW")
+    monkeypatch.setattr(RegisteredRetrieval, "_rows", lambda self, ctx, scope: [mapping, other])
+    # 僅替代 PG 資料與 connector 時鐘，讓固定有效期的合成來源可重跑。
+    from connectors.ragflow import retrieval as adapter
+    monkeypatch.setattr(adapter, "_now_utc", lambda clock: T_NOW)
+    result = invoke(_access(mapping, channel="LINE"), retrieval, lambda *_: True)["result"]
+    assert result["status"] == "FOUND"
+    body = transport.requests[0].body
+    assert body["dataset_ids"] == [mapping.dataset_id]
+    assert body["document_ids"] == [mapping.document]

@@ -11,6 +11,13 @@ from services.source_context.model import STATIC
 from specs.full_v1.shared.thread_scope import _time, _validate, check_agent_output, check_knowledge
 
 
+@dataclass(frozen=True, kw_only=True)
+class _ApprovedScope(ServerRetrievalScope):
+    """僅存在服務端，本次核准清單不序列化進 HTTP metadata。"""
+
+    mappings: list[dict]
+
+
 def check_chunks(result):
     for item in result["citations"]:
         if sha256(item["chunk"].encode()).hexdigest() != item["chunk_hash"]:
@@ -37,6 +44,8 @@ def search(request, *, tenant_id, environment, current, scope_factory, retrieve,
                 return unknown
         target = scope_factory(**deepcopy(scope), actor_role=before.actor_role,
                                predicate=before.predicate)
+        if isinstance(target, ServerRetrievalScope):
+            target = _ApprovedScope(**vars(target), mappings=deepcopy(before.mappings))
         outcome = retrieve(target, query)
         result = deepcopy(outcome.knowledge_result)
         if (outcome.fallback_used is not False or outcome.isolation_breach is not False
@@ -82,8 +91,7 @@ class _WorkAccess(WorkPolicy):
     now: str
 
     def scope(self, tenant_id, environment):
-        if (tenant_id != self.tenant or self.actor_role not in ("OPERATOR", "MANAGER")
-                or self.visibility == "restricted" and self.actor_role != "MANAGER"):
+        if tenant_id != self.tenant or self.actor_role not in ("OPERATOR", "MANAGER"):
             raise PermissionError("work scope")
         return dict(tenant_id=tenant_id, store=dict(tenant_id=tenant_id, id=tenant_id),
                     channel=self.channel, purpose=self.purpose, visibility=self.visibility)
@@ -128,8 +136,13 @@ class RegisteredRetrieval:
         return replace(scope, service_id=self.service_id, language=self.language)
 
     def list_mappings(self, scope):
+        if not isinstance(scope, _ApprovedScope):
+            raise PermissionError("missing authorized mappings")
         with self.session.command(self.selected) as ctx:
-            return self._rows(ctx, scope)
+            rows = self._rows(ctx, scope)
+        # 保留同鍵異源碰撞供 connector 偵測，但不得向引擎查詢未獲本輪授權的文件。
+        return [m if m.to_dataset_mapping() in scope.mappings else replace(m, consent_granted=False)
+                for m in rows]
 
     def _rows(self, ctx, scope):
         from services.source_context import ragflow_sync as sync
@@ -162,6 +175,9 @@ class RegisteredRetrieval:
     def retrieve(self, scope, query):
         from connectors.ragflow import CAPABILITY_KNOWLEDGE_SEARCH, RagflowRetrievalConnector
 
+        from services.source_context.ragflow_sync import _assert_session_connection_idle
+
+        _assert_session_connection_idle(self.session)
         connector = RagflowRetrievalConnector(
             capabilities={CAPABILITY_KNOWLEDGE_SEARCH: self.capability},
             config=self.config, mapping_store=self, transport=self.transport)
