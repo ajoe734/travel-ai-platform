@@ -770,12 +770,12 @@ def validate_receipt(
         errors.append(_error("INVALID_SYNTHETIC_FLAG", "synthetic", "synthetic 必須為布林值"))
 
     delivery_state = receipt.get("delivery_state")
-    if delivery_state not in DELIVERY_STATES:
+    if not isinstance(delivery_state, str) or delivery_state not in DELIVERY_STATES:
         errors.append(
             _error(
                 "INVALID_DELIVERY_STATE",
                 "delivery_state",
-                f"delivery_state 必須為 {sorted(DELIVERY_STATES)} 之一，目前為 {delivery_state!r}",
+                f"delivery_state 必須為 {sorted(DELIVERY_STATES)} 之一",
             )
         )
         return report
@@ -975,14 +975,15 @@ def validate_receipt(
         errors.append(_error("MISSING_REVIEW", "review", "缺少 review 物件"))
     else:
         review_status = review.get("status")
-        if review_status not in REVIEW_STATUSES:
+        if not isinstance(review_status, str) or review_status not in REVIEW_STATUSES:
             errors.append(
                 _error(
                     "INVALID_REVIEW_STATUS",
                     "review.status",
-                    f"review.status 必須為 {sorted(REVIEW_STATUSES)} 之一，目前為 {review_status!r}",
+                    f"review.status 必須為 {sorted(REVIEW_STATUSES)} 之一",
                 )
             )
+            review_status = None
         elif review_status in {"partial", "reviewed"}:
             _check_required_text(errors, review.get("reviewer"), "review.reviewer", "MISSING_REVIEWER", "審查者")
             if not _is_valid_iso_date(review.get("reviewed_date")):
@@ -1067,12 +1068,12 @@ def validate_receipt(
         _check_required_text(errors, item.get("title"), f"{loc}.title", "MISSING_DELIVERABLE_TITLE", "成果標題")
 
         kind = item.get("kind")
-        if kind not in DELIVERABLE_KINDS:
+        if not isinstance(kind, str) or kind not in DELIVERABLE_KINDS:
             errors.append(
                 _error(
                     "INVALID_DELIVERABLE_KIND",
                     f"{loc}.kind",
-                    f"kind 必須為 {sorted(DELIVERABLE_KINDS)} 之一，目前為 {kind!r}",
+                    f"kind 必須為 {sorted(DELIVERABLE_KINDS)} 之一",
                 )
             )
         elif kind == "local_export":
@@ -1420,12 +1421,12 @@ def validate_receipt(
                     )
 
             status = item.get("status")
-            if status not in ITEM_STATUSES:
+            if not isinstance(status, str) or status not in ITEM_STATUSES:
                 errors.append(
                     _error(
                         "INVALID_REQUIREMENT_STATUS",
                         f"{loc}.status",
-                        f"{req_id} 的 status 必須為 {sorted(ITEM_STATUSES)} 之一，目前為 {status!r}",
+                        f"{req_id} 的 status 必須為 {sorted(ITEM_STATUSES)} 之一",
                         requirement_id=req_id,
                     )
                 )
@@ -1446,15 +1447,16 @@ def validate_receipt(
                     item_review_status = None
             else:
                 item_review_status = item["review_status"]
-                if item_review_status not in ITEM_REVIEW_STATUSES:
+                if not isinstance(item_review_status, str) or item_review_status not in ITEM_REVIEW_STATUSES:
                     errors.append(
                         _error(
                             "INVALID_ITEM_REVIEW_STATUS",
                             f"{loc}.review_status",
-                            f"{req_id} 的 review_status 必須為 {sorted(ITEM_REVIEW_STATUSES)} 之一，目前為 {item_review_status!r}",
+                            f"{req_id} 的 review_status 必須為 {sorted(ITEM_REVIEW_STATUSES)} 之一",
                             requirement_id=req_id,
                         )
                     )
+                    item_review_status = None
 
             raw_refs = item.get("deliverable_ids", [])
             valid_refs: list[str] = []
@@ -1708,14 +1710,17 @@ def validate_receipt(
     for d_id, declared_set in deliverable_declared_reqs.items():
         actual_set = referenced_reqs_by_deliverable.get(d_id, set())
         only_in_deliverable = sorted(declared_set - actual_set)
-        if only_in_deliverable:
+        only_in_requirements = sorted(actual_set - declared_set)
+        if only_in_deliverable or only_in_requirements:
             errors.append(
                 _error(
                     "DELIVERABLE_REQUIREMENT_MISMATCH",
                     "deliverables",
-                    f"成果 {d_id} 宣告對應 {only_in_deliverable}，但這些需求未反向參照 {d_id}",
+                    f"成果 {d_id} 的需求對應不一致，僅成果宣告：{only_in_deliverable}，"
+                    f"僅需求參照：{only_in_requirements}",
                     deliverable_id=d_id,
                     unreferenced_requirements=only_in_deliverable,
+                    undeclared_requirements=only_in_requirements,
                 )
             )
 
