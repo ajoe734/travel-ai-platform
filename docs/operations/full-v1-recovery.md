@@ -68,7 +68,7 @@ python3 scripts/full_v1_recovery.py
 
 ## 演練流程、查核順序與實測／模擬邊界
 
-現行演練共 13 個有序步驟，依 [正式腳本](../../scripts/full_v1_recovery.py) 的 `STEP_NAMES` 排列。`StepRecorder` 在 `steps` 逐項記錄 `step`、`status` 和 `elapsed_ms`。成功報告的 `summary` 須為 `total_steps=13`、`passed=13`、`failed=0`、`skipped=0`，且每一步均為 `passed`。
+現行演練共 14 個有序步驟，依 [正式腳本](../../scripts/full_v1_recovery.py) 的 `STEP_NAMES` 排列。`StepRecorder` 在 `steps` 逐項記錄 `step`、`status` 和 `elapsed_ms`。成功報告的 `summary` 須為 `total_steps=14`、`passed=14`、`failed=0`、`skipped=0`，且每一步均為 `passed`。
 
 1. `validate_isolation` 核對前述雙庫標記、空庫、角色與來源鎖。
 2. `migrate_source` 以 [db/migrate.py](../../db/migrate.py) 套用全部正式遷移，核對版本與名稱。
@@ -87,13 +87,18 @@ python3 scripts/full_v1_recovery.py
    - 分別切換兩租戶的 `tenant_transaction`，用 `app_role` 僅按同一 `business_key` 查 `business_fee_charge`，不加租戶篩選，各只可見自己的一筆。核對 `billing.tenant_a` 與 `billing.tenant_b` 的 `fee_id`、`contract_version_id` 各自不同，幣別皆為 TWD，`amount_minor_units` 分別為 500、750。
    - 以租戶 A 呼叫 `billing_repository.record_business_fee`，同鍵同內容須回傳原計費 ID。保留原鍵、金額加 1 重播須拋出 `IdempotencyConflict`。另開連線確認仍只有原 ID 與原金額的一筆紀錄。
    - 核對 `billing.replay` 的 `replay_same_content_kept_original`、`replay_conflicting_content_rejected`、`original_unchanged_after_conflict` 皆為 `true`。演練結束再逐租戶比對 `restored_fee_id`、`final_fee_id` 與原 ID，以及 `restored_amount_minor_units`、`final_amount_minor_units` 與原金額，確認歷史未被覆寫或重複計費。
-10. `restart_reconcile_first_check` 重啟後先查核未知結果。
+10. `verify_conversation_projection_restore_and_replay` 在目標庫驗證正式對話收件投影的還原與重播。
+    - `seed_synthetic_operations` 已以正式 [services.conversations.ingress.receive_verified_text_inbound](../../services/conversations/ingress.py)（`canonical_projection=True`）為 `tenant_a`、`tenant_b` 各建立一筆對話收件；兩租戶刻意共用同一 `CONVERSATION_ACCOUNT_ID` 與 `CONVERSATION_SOURCE_EVENT_ID`，僅以 `tenant_id` 區分。
+    - 還原後逐筆核對 `conversation_event`（`thread_id`、`session_id`、`inbox_id`、`sequence=1`）與 `inbox_event`（`processing_status=PROCESSED`）的識別碼與來源庫一致；並在不加 `tenant_id` 篩選下按共用帳號與來源識別碼查詢，確認兩租戶各自僅查見自己的一筆，證明僅靠 RLS 隔離。
+    - 以新連線分別對 `tenant_a`、`tenant_b` 重播同一來源事件兩次，皆須回傳 `DUPLICATE` 且 `inbox_event_id` 與原收件相同；重播後 `conversation_event`、`outbox_event`（依 `thread_id`）筆數維持 1，證明無新增 canonical event 或重複回覆派送。
+    - 核對 `conversation.replay` 的 `replay_outcomes`（兩租戶各 `["DUPLICATE","DUPLICATE"]`）、`replay_kept_original_no_new_event`、`replay_no_duplicate_dispatch`、`cross_tenant_isolated` 皆為 `true`。
+11. `restart_reconcile_first_check` 重啟後先查核未知結果。
     - 僅連線目標庫並建立全新 [FulfillmentService](../../services/fulfillment/service.py) 與 [PublicationService](../../services/publication/service.py) 實例。
     - 先驗證四類操作的防重送保護（`dispatch_booking`、`claim_new_task_for_dispatch`、`submit_refund_to_original_collector`、`release_refund_reservation`、`retry_failed_publication`、`send_notification` 均不得重送或誤釋放）。
     - 對四項 `UNKNOWN` 先執行唯讀查核（`READ` lookup）：訂位轉 `DONE`/`COMPLETED`、退款轉 `SUCCEEDED`（付款餘額更新為 `captured=1000, refunded=300, reserved=200`）、渠道發布轉 `LIVE`、通知轉 `DONE`；同時兩項外部審核中（`PENDING` 退款與 `PENDING` 發布）維持獨立 `PENDING` 狀態。
-11. `restart_replay_1` 第一次重播，確認已查核的操作不再發起外部寫入。
-12. `restart_replay_2` 再次重播，確認重複執行仍無新增外部寫入。
-13. `verify_invariants_and_tenant_b` 核對四類未知操作重啟後首筆呼叫皆為 `READ`，重啟與兩輪重播各為零次 `WRITE`。六筆原操作各只寫入一次，租戶 B 的筆數與鍵值快照不變。
+12. `restart_replay_1` 第一次重播，確認已查核的操作不再發起外部寫入。
+13. `restart_replay_2` 再次重播，確認重複執行仍無新增外部寫入。
+14. `verify_invariants_and_tenant_b` 核對四類未知操作重啟後首筆呼叫皆為 `READ`，重啟與兩輪重播各為零次 `WRITE`。六筆原操作各只寫入一次，租戶 B 的筆數與鍵值快照不變。
 
 ### 跨程序與失敗紀錄
 
