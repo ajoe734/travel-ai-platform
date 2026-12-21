@@ -41,6 +41,23 @@ def _iter_tenant_claims(obj: Any):
             yield from _iter_tenant_claims(item)
 
 
+def _iter_case_claims(obj: Any):
+    if isinstance(obj, dict):
+        if "case_id" in obj and obj["case_id"] is not None:
+            yield ("case_id", obj["case_id"])
+        if "case" in obj and obj["case"] is not None:
+            case_obj = obj["case"]
+            if isinstance(case_obj, dict) and "id" in case_obj and case_obj["id"] is not None:
+                yield ("case.id", case_obj["id"])
+            else:
+                yield ("case_invalid", case_obj)
+        for value in obj.values():
+            yield from _iter_case_claims(value)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_case_claims(item)
+
+
 def _extract_direct_uuid_field(ref: dict[str, Any], key: str) -> str | None:
     if key not in ref or ref[key] is None:
         return None
@@ -75,18 +92,19 @@ def _extract_single_ref_entities(
 ) -> dict[str, Any]:
     if not isinstance(ref, dict):
         raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
-    # Check tenant_id and case_id scope mismatches BEFORE UUID syntax checks.
+    # Check tenant_id and case_id/case.id scope mismatches recursively BEFORE UUID syntax checks.
     for claim in _iter_tenant_claims(ref):
         if not _same_scope_id(claim, tenant_id):
             raise ValueError("IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH")
-    if "case_id" in ref and ref["case_id"] is not None:
-        if not _same_scope_id(ref["case_id"], case_id):
+    has_invalid_case = False
+    for kind, claim in _iter_case_claims(ref):
+        if kind == "case_invalid":
+            has_invalid_case = True
+            continue
+        if not _same_scope_id(claim, case_id):
             raise ValueError("IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH")
-    if "case" in ref and ref["case"] is not None:
-        case_obj = ref["case"]
-        if isinstance(case_obj, dict) and "id" in case_obj and case_obj["id"] is not None:
-            if not _same_scope_id(case_obj["id"], case_id):
-                raise ValueError("IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH")
+    if has_invalid_case:
+        raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
 
     threads: set[str] = set()
     sessions: list[tuple[str, str | None]] = []
@@ -101,6 +119,10 @@ def _extract_single_ref_entities(
     ):
         if candidate is not None:
             thread_candidates.append(candidate)
+    if isinstance(ref.get("thread"), dict):
+        nested_tid = _extract_direct_uuid_field(ref["thread"], "thread_id")
+        if nested_tid is not None:
+            thread_candidates.append(nested_tid)
     raw_thread = _resolve_unique_alias(thread_candidates)
     if raw_thread is not None:
         threads.add(raw_thread)
@@ -112,14 +134,36 @@ def _extract_single_ref_entities(
     ):
         if candidate is not None:
             session_candidates.append(candidate)
+    session_thread_candidates: list[str] = []
+    if raw_thread is not None:
+        session_thread_candidates.append(raw_thread)
+    if isinstance(ref.get("session"), dict):
+        session_obj = ref["session"]
+        nested_sid = _extract_direct_uuid_field(session_obj, "session_id")
+        if nested_sid is not None:
+            session_candidates.append(nested_sid)
+        for candidate in (
+            _extract_direct_uuid_field(session_obj, "thread_id"),
+            _extract_nested_entity_id(session_obj, "thread"),
+        ):
+            if candidate is not None:
+                session_thread_candidates.append(candidate)
+        if isinstance(session_obj.get("thread"), dict):
+            nested_session_tid = _extract_direct_uuid_field(session_obj["thread"], "thread_id")
+            if nested_session_tid is not None:
+                session_thread_candidates.append(nested_session_tid)
     resolved_session = _resolve_unique_alias(session_candidates)
+    resolved_session_thread = _resolve_unique_alias(session_thread_candidates)
     if resolved_session is not None:
-        sessions.append((resolved_session, raw_thread))
+        sessions.append((resolved_session, resolved_session_thread))
 
     cost_candidates: list[str] = []
-    direct_cost = _extract_direct_uuid_field(ref, "cost_id")
-    if direct_cost is not None:
-        cost_candidates.append(direct_cost)
+    for candidate in (
+        _extract_direct_uuid_field(ref, "cost_id"),
+        _extract_nested_entity_id(ref, "operational_cost_record"),
+    ):
+        if candidate is not None:
+            cost_candidates.append(candidate)
     if ref.get("kind") == "operational_cost_record":
         if "id" in ref and ref["id"] is not None:
             cid = _parse_uuid_field(ref["id"])
@@ -133,9 +177,12 @@ def _extract_single_ref_entities(
         costs.add(resolved_cost)
 
     settlement_candidates: list[str] = []
-    direct_settlement = _extract_direct_uuid_field(ref, "settlement_id")
-    if direct_settlement is not None:
-        settlement_candidates.append(direct_settlement)
+    for candidate in (
+        _extract_direct_uuid_field(ref, "settlement_id"),
+        _extract_nested_entity_id(ref, "settlement_entry"),
+    ):
+        if candidate is not None:
+            settlement_candidates.append(candidate)
     if ref.get("kind") == "settlement_entry":
         if "id" in ref and ref["id"] is not None:
             sid = _parse_uuid_field(ref["id"])
@@ -150,7 +197,9 @@ def _extract_single_ref_entities(
 
     if "result_hash" in ref and ref["result_hash"] is not None and not isinstance(ref["result_hash"], str):
         raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
-    expected_hash = ref.get("result_hash")
+    hash_candidates: list[str] = []
+    if ref.get("result_hash") is not None:
+        hash_candidates.append(ref["result_hash"])
     insight_candidates: list[str] = []
     for candidate in (
         _extract_direct_uuid_field(ref, "insight_id"),
@@ -158,6 +207,15 @@ def _extract_single_ref_entities(
     ):
         if candidate is not None:
             insight_candidates.append(candidate)
+    if isinstance(ref.get("operating_insight"), dict):
+        insight_obj = ref["operating_insight"]
+        nested_iid = _extract_direct_uuid_field(insight_obj, "insight_id")
+        if nested_iid is not None:
+            insight_candidates.append(nested_iid)
+        if "result_hash" in insight_obj and insight_obj["result_hash"] is not None:
+            if not isinstance(insight_obj["result_hash"], str):
+                raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
+            hash_candidates.append(insight_obj["result_hash"])
     if ref.get("kind") == "operating_insight":
         if "id" in ref and ref["id"] is not None:
             iid = _parse_uuid_field(ref["id"])
@@ -167,6 +225,7 @@ def _extract_single_ref_entities(
         if not insight_candidates:
             raise ValueError("IMPROVEMENT_EVIDENCE_INVALID")
     resolved_insight = _resolve_unique_alias(insight_candidates)
+    expected_hash = _resolve_unique_alias(hash_candidates)
     if resolved_insight is not None:
         insights.append((resolved_insight, expected_hash))
 

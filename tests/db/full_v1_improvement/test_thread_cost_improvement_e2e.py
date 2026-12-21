@@ -708,6 +708,13 @@ def test_improvement_work_traces_back_to_source_channels_and_cross_tenant_fails_
                 ([{"tenant_id": store_a, "insight_id": insight["id"], "operating_insight": {"id": _uid()}}], "IMPROVEMENT_EVIDENCE_INVALID"),
                 ([{"tenant_id": store_a, "thread": "malformed"}], "IMPROVEMENT_EVIDENCE_INVALID"),
                 ([{"tenant_id": store_a, "session": {"id": "not-uuid"}}], "IMPROVEMENT_EVIDENCE_INVALID"),
+                ([{"tenant_id": store_a, "case_id": case_id, "session": {"id": line_room_a["session_id"], "case_id": case_other}}], "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+                ([{"tenant_id": store_a, "case_id": case_id, "session": {"id": line_room_a["session_id"], "case": {"id": case_other}}}], "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+                ([{"tenant_id": store_a, "case_id": case_id, "session": {"id": line_room_a["session_id"], "thread_id": thread_other}}], "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+                ([{"tenant_id": store_a, "case_id": case_id, "session": {"id": line_room_a["session_id"], "thread": {"id": thread_other}}}], "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+                ([{"tenant_id": store_a, "case_id": case_id, "thread_id": thread_id, "session": {"id": line_room_a["session_id"], "thread_id": thread_other}}], "IMPROVEMENT_EVIDENCE_INVALID"),
+                ([{"tenant_id": store_a, "case_id": case_id, "thread": {"id": thread_id, "case_id": case_other}}], "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+                ([{"tenant_id": store_a, "case_id": case_id, "operating_insight": {"id": insight["id"], "case_id": case_other}}], "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
             ]
             works_before = conn.execute("SELECT count(*) FROM work WHERE tenant_id=%s", (store_a,)).fetchone()[0]
             props_before = conn.execute("SELECT count(*) FROM change_proposal WHERE tenant_id=%s", (store_a,)).fetchone()[0]
@@ -756,11 +763,23 @@ def test_improvement_work_traces_back_to_source_channels_and_cross_tenant_fails_
                 },
                 {
                     "tenant_id": store_a,
+                    "case_id": case_id,
+                    "session": {
+                        "id": line_room_a["session_id"],
+                        "case_id": case_id.upper(),
+                        "case": {"id": UUID(case_id).hex},
+                        "thread_id": thread_id.upper(),
+                        "thread": {"id": UUID(thread_id).hex},
+                    },
+                },
+                {
+                    "tenant_id": store_a,
                     "kind": "operating_insight",
                     "insight_id": insight["id"],
                     "id": insight["id"].upper(),
                     "operating_insight": {"id": UUID(insight["id"]).hex},
                     "result_hash": insight["result_hash"],
+                    "sources": insight["evidence_refs"],
                 },
             ]
             direct_prop = svc.propose_change(
@@ -817,13 +836,41 @@ def test_improvement_work_traces_back_to_source_channels_and_cross_tenant_fails_
             conflicting_thread_ref = {"tenant_id": store_a, "thread_id": thread_id, "thread": {"id": nonexistent_tid}}
             conflicting_session_ref = {"tenant_id": store_a, "session_id": line_room_a["session_id"], "session": {"id": _uid()}}
             conflicting_insight_ref = {"tenant_id": store_a, "kind": "operating_insight", "insight_id": insight["id"], "id": _uid()}
+            nested_pos_session_ref = {
+                "tenant_id": store_a,
+                "case_id": case_id,
+                "session": {
+                    "id": line_room_a["session_id"],
+                    "case_id": case_id,
+                    "thread_id": thread_id,
+                },
+            }
+            nested_bad_case_ref = {
+                "tenant_id": store_a,
+                "case_id": case_id,
+                "session": {
+                    "id": line_room_a["session_id"],
+                    "case_id": case_other,
+                },
+            }
+            nested_bad_thread_ref = {
+                "tenant_id": store_a,
+                "case_id": case_id,
+                "session": {
+                    "id": line_room_a["session_id"],
+                    "thread_id": thread_other,
+                },
+            }
             legacy_refs = [
                 {"tenant_id": store_a, "thread_id": thread_id},
+                nested_pos_session_ref,
                 {"tenant_id": store_a, "thread_id": thread_other},
                 {"tenant_id": store_a, "thread_id": nonexistent_tid},
                 conflicting_thread_ref,
                 conflicting_session_ref,
                 conflicting_insight_ref,
+                nested_bad_case_ref,
+                nested_bad_thread_ref,
             ]
             conn.execute(
                 """INSERT INTO change_proposal
@@ -838,24 +885,34 @@ def test_improvement_work_traces_back_to_source_channels_and_cross_tenant_fails_
                 conn, tenant_id=store_a, proposal_id=legacy_prop_id, revision=1, now=now_iso,
             )
             assert sorted(ch["channel"] for ch in legacy_review["execution"]["source_channels"]) == ["LINE", "VOICE"]
-            assert legacy_review["execution"]["proposal_evidence_refs"] == [{"tenant_id": store_a, "thread_id": thread_id}]
+            assert legacy_review["execution"]["proposal_evidence_refs"] == [
+                {"tenant_id": store_a, "thread_id": thread_id},
+                nested_pos_session_ref,
+            ]
             assert legacy_review["execution"]["unverified_proposal_evidence_refs"] == [
                 {"tenant_id": store_a, "thread_id": thread_other},
                 {"tenant_id": store_a, "thread_id": nonexistent_tid},
                 conflicting_thread_ref,
                 conflicting_session_ref,
                 conflicting_insight_ref,
+                nested_bad_case_ref,
+                nested_bad_thread_ref,
             ]
 
-            # Record cross-tenant negative check: Store B cannot see Store A's thread/proposal/cases
+            # Record cross-tenant negative check: Store B only sees its own seeded case_b, never Store A data
         scope_b = _scope_open(session, store_b)
         with session.command(scope_b) as ctx_b:
             assert insight_repository.read_proposal_execution_state(
                 ctx_b.conn, tenant_id=store_b, proposal_id=over["proposal"]["id"],
             ) is None
-            assert insight_repository.read_improvement_case_rows(
+            store_b_cases = insight_repository.read_improvement_case_rows(
                 ctx_b.conn, tenant_id=store_b, as_of=exp_iso,
-            ) == []
+            )
+            assert [row["id"] for row in store_b_cases] == [case_b]
+            assert store_b_cases[0]["thread_ids"] == [thread_b]
+            assert case_id not in {row["id"] for row in store_b_cases}
+            assert case_other not in {row["id"] for row in store_b_cases}
+            assert all(thread_id not in row["thread_ids"] for row in store_b_cases)
             with pytest.raises(RepositoryError):
                 billing_results.record_thread_usage_cost(
                     ctx_b.conn, thread_id=thread_id, source_kind="CONVERSATION_EVENT",

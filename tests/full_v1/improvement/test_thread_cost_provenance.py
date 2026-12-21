@@ -666,3 +666,265 @@ def test_summarize_cost_provenance_separates_unconverted_failed_cancelled_and_un
     assert res["costs_by_kind"]["MESSAGE"]["actual_by_unit"] == {"TWD:twd-v1": 8}
     assert res["costs_by_kind"]["MESSAGE"]["incomplete_count"] == 3
     assert res["missing_cost_is_not_zero"] is True
+
+
+def test_nested_case_and_session_thread_claims_verified_and_quarantined():
+    from uuid import UUID, uuid4
+    from db.repository import insight_repository
+    from services.insights import InsightService
+
+    tenant_a = str(UUID(int=1))
+    case_a = str(UUID(int=2))
+    case_b = str(UUID(int=3))
+    session_s = str(UUID(int=4))
+    thread_x = str(UUID(int=5))
+    thread_y = str(UUID(int=6))
+    cost_c = str(UUID(int=7))
+    settlement_st = str(UUID(int=8))
+    insight_i = str(UUID(int=9))
+    work_a = str(UUID(int=10))
+    svc_id = str(UUID(int=11))
+    hash_i = "c" * 64
+    hash_wrong = "d" * 64
+
+    class _Rows:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _EmptyCursor:
+        def fetchall(self):
+            return []
+
+        def fetchone(self):
+            return None
+
+    class _SessionOnlyDB:
+        """Simulates Codex minimal repro: only channel_session query (t, A, [S]) -> [(S, X)]."""
+        def execute(self, sql, params=()):
+            q = " ".join(sql.split())
+            if "FROM channel_session cs" in q:
+                assert params == (tenant_a, case_a, [session_s])
+                return _Rows([(session_s, thread_x)])
+            raise AssertionError(f"Unexpected SQL: {q} {params}")
+
+    repro_db = _SessionOnlyDB()
+    repro_case_mismatch = {"case_id": case_a, "session": {"id": session_s, "case_id": case_b}}
+    repro_thread_mismatch = {"case_id": case_a, "session": {"id": session_s, "thread_id": thread_y}}
+    repro_positive = {"case_id": case_a, "session": {"id": session_s, "case_id": case_a, "thread_id": thread_x}}
+
+    for bad_ref in (repro_case_mismatch, repro_thread_mismatch):
+        with pytest.raises(ValueError, match="IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"):
+            insight_repository.verify_proposal_evidence_refs(
+                repro_db, tenant_id=tenant_a, case_id=case_a, evidence_refs=[bad_ref],
+            )
+        assert insight_repository.classify_proposal_evidence_refs(
+            repro_db, tenant_id=tenant_a, case_id=case_a, evidence_refs=[bad_ref],
+        ) == ([], [bad_ref])
+
+    insight_repository.verify_proposal_evidence_refs(
+        repro_db, tenant_id=tenant_a, case_id=case_a, evidence_refs=[repro_positive],
+    )
+    assert insight_repository.classify_proposal_evidence_refs(
+        repro_db, tenant_id=tenant_a, case_id=case_a, evidence_refs=[repro_positive],
+    ) == ([repro_positive], [])
+
+    class _NestedDB:
+        def __init__(self):
+            self.inserts = 0
+
+        def transaction(self):
+            class _Tx:
+                def __enter__(self_inner):
+                    return self_inner
+
+                def __exit__(self_inner, exc_type, exc, tb):
+                    return False
+
+            return _Tx()
+
+        def execute(self, sql, params=()):
+            q = " ".join(sql.split())
+            if "pg_advisory_xact_lock" in q or "FROM idempotency_key_record" in q:
+                return _EmptyCursor()
+            if "SELECT owner_revision FROM case_record" in q:
+                class _Row:
+                    def fetchone(self_inner):
+                        return (1,)
+
+                return _Row()
+            if "SELECT thread_id::text FROM thread_case" in q:
+                _, cid, tids = params
+                if cid == case_a:
+                    return _Rows([(t,) for t in tids if t == thread_x])
+                return _Rows([])
+            if "FROM channel_session cs" in q:
+                _, cid, sids = params
+                if cid == case_a:
+                    return _Rows([(s, thread_x) for s in sids if s == session_s])
+                return _Rows([])
+            if "FROM operational_cost_record" in q:
+                _, cids = params
+                return _Rows([(c,) for c in cids if c == cost_c])
+            if "FROM settlement_entry" in q:
+                _, stids = params
+                return _Rows([(s,) for s in stids if s == settlement_st])
+            if "FROM operating_insight" in q:
+                _, iids = params
+                return _Rows([(i, hash_i) for i in iids if i == insight_i])
+            if "INSERT INTO" in q:
+                self.inserts += 1
+            raise AssertionError(f"Unexpected SQL: {q} {params}")
+
+    def launch_kwargs(evidence_refs, conn):
+        return dict(
+            conn=conn,
+            tenant_id=tenant_a,
+            case_id=case_a,
+            business_key="imp:bk-nested",
+            objective="Nested claim check",
+            insight_id=insight_i,
+            evidence_refs=evidence_refs,
+            hypothesis_refs=[],
+            content_diff={"faq": "updated"},
+            cost_impact={"estimated_minor_units": 0},
+            shared_resource_impact={"channels": ["LINE"]},
+            required_material=[],
+            principal={"actor_kind": "AI_AGENT"},
+            operation="publication.update",
+            purpose="improve",
+            data_purpose="operations",
+            target_type="SERVICE",
+            target_id={"tenant_id": tenant_a, "id": svc_id},
+            target_revision=1,
+            service_or_policy_version="v1",
+            manifest_items=[{
+                "item_id": "i1",
+                "resource_ref": {"tenant_id": tenant_a, "id": svc_id},
+                "resource_revision": 1,
+                "operation": "publication.update",
+                "purpose": "improve",
+                "expires_at": "2026-12-31T00:00:00Z",
+            }],
+            expires_at="2026-12-31T00:00:00Z",
+            now="2026-02-01T00:00:00Z",
+            customer_impact="low",
+        )
+
+    db = _NestedDB()
+    svc = InsightService()
+
+    positive_refs = [
+        repro_positive,
+        {
+            "case_id": case_a.upper(),
+            "session": {
+                "id": UUID(session_s).hex,
+                "case": {"id": UUID(case_a).hex},
+                "thread": {"id": thread_x.upper()},
+            },
+        },
+        {
+            "kind": "operating_insight",
+            "insight_id": insight_i,
+            "result_hash": hash_i,
+            "sources": [{"ref": "platform:order", "version": "v1", "status": "VERIFIED", "promotion": False}],
+        },
+        {"kind": "operational_cost_record", "id": cost_c},
+        {"kind": "settlement_entry", "id": settlement_st},
+    ]
+    insight_repository.verify_proposal_evidence_refs(
+        db, tenant_id=tenant_a, case_id=case_a, evidence_refs=positive_refs,
+    )
+    v_pos, u_pos = insight_repository.classify_proposal_evidence_refs(
+        db, tenant_id=tenant_a, case_id=case_a, evidence_refs=positive_refs,
+    )
+    assert v_pos == positive_refs
+    assert u_pos == []
+
+    # Pure opaque summary ref stays valid on write and lands in unverified on classification.
+    opaque_ref = {"ref": "query-run:7"}
+    insight_repository.verify_proposal_evidence_refs(
+        db, tenant_id=tenant_a, case_id=case_a, evidence_refs=[opaque_ref],
+    )
+    assert insight_repository.classify_proposal_evidence_refs(
+        db, tenant_id=tenant_a, case_id=case_a, evidence_refs=[opaque_ref],
+    ) == ([], [opaque_ref])
+
+    negative_cases = [
+        (repro_case_mismatch, "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+        (repro_thread_mismatch, "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+        ({"case_id": case_a, "session": {"id": session_s, "case": {"id": case_b}}}, "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+        ({"case_id": case_a, "session": {"id": session_s, "thread": {"id": thread_y}}}, "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+        ({"case_id": case_a, "thread": {"id": thread_x, "case_id": case_b}}, "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+        ({"case_id": case_a, "operating_insight": {"id": insight_i, "case_id": case_b}}, "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+        ({"case_id": case_a, "operating_insight": {"id": insight_i, "result_hash": hash_wrong}}, "IMPROVEMENT_EVIDENCE_SCOPE_MISMATCH"),
+        ({"case_id": case_a, "thread_id": thread_x, "session": {"id": session_s, "thread_id": thread_y}}, "IMPROVEMENT_EVIDENCE_INVALID"),
+        ({"case_id": case_a, "session": {"id": session_s, "thread_id": thread_x, "thread": {"id": thread_y}}}, "IMPROVEMENT_EVIDENCE_INVALID"),
+        ({"case_id": case_a, "session": {"id": session_s, "thread_id": "bad"}}, "IMPROVEMENT_EVIDENCE_INVALID"),
+        ({"case_id": case_a, "session": {"id": session_s, "case": "bad"}}, "IMPROVEMENT_EVIDENCE_INVALID"),
+        ({"case_id": case_a, "insight_id": insight_i, "result_hash": hash_i, "operating_insight": {"id": insight_i, "result_hash": hash_wrong}}, "IMPROVEMENT_EVIDENCE_INVALID"),
+    ]
+    for bad_ref, err_code in negative_cases:
+        with pytest.raises(ValueError, match=err_code):
+            insight_repository.verify_proposal_evidence_refs(
+                db, tenant_id=tenant_a, case_id=case_a, evidence_refs=[bad_ref],
+            )
+        with pytest.raises(InsightError, match=err_code):
+            launch_improvement_work(**launch_kwargs([bad_ref], conn=db))
+        with pytest.raises(InsightError, match=err_code):
+            svc.propose_change(
+                db, tenant_id=tenant_a, case_id=case_a, work_id=work_a, insight_id=insight_i,
+                evidence_refs=[bad_ref], hypothesis_refs=[], content_diff={"faq": "x"},
+                cost_impact={"estimated_minor_units": 0}, shared_resource_impact={"channels": ["LINE"]},
+                required_material=[],
+            )
+        with pytest.raises(InsightError, match=err_code):
+            svc.record_observation(
+                db, tenant_id=tenant_a, case_id=case_a, query_version="v1", metric_key="m",
+                period_start="2026-02-01T00:00:00Z", period_end="2026-02-02T00:00:00Z",
+                numerator={"value": 1}, denominator={"value": 1}, coverage={"axis": "Profit"},
+                case_dedupe_version="v1", observed_facts=[{"source_ref": "x"}], hypotheses=[],
+                evidence_refs=[bad_ref],
+            )
+        with pytest.raises(ValueError, match=err_code):
+            insight_repository.create_proposal(
+                db, tenant_id=tenant_a, proposal_id=str(uuid4()), case_id=case_a, work_id=work_a,
+                insight_id=insight_i, evidence_refs=[bad_ref], hypothesis_refs=[], content_diff={"faq": "x"},
+                cost_impact={"estimated_minor_units": 0}, shared_resource_impact={"channels": ["LINE"]},
+                required_material=[],
+            )
+        with pytest.raises(ValueError, match=err_code):
+            insight_repository.create_insight(
+                db, tenant_id=tenant_a, insight_id=str(uuid4()), case_id=case_a,
+                query_version="v1", metric_key="m", period_start="2026-02-01T00:00:00Z",
+                period_end="2026-02-02T00:00:00Z", numerator={"value": 1}, denominator={"value": 1},
+                coverage={"axis": "Profit"}, case_dedupe_version="v1", observed_facts=[{"source_ref": "x"}],
+                hypotheses=[], evidence_refs=[bad_ref], result_hash="0" * 64,
+            )
+    assert db.inserts == 0
+
+    mixed_refs = [repro_positive, *(r for r, _ in negative_cases), opaque_ref]
+    verified, unverified = insight_repository.classify_proposal_evidence_refs(
+        db, tenant_id=tenant_a, case_id=case_a, evidence_refs=mixed_refs,
+    )
+    assert verified == [repro_positive]
+    assert unverified == [*(r for r, _ in negative_cases), opaque_ref]
+
+    review = build_effect_review(
+        proposal={"id": "p-nested", "revision": 1, "status": "DISCUSSING", "evidence_refs": mixed_refs},
+        work={"id": "w1", "status": "COMPLETED", "revision": 1},
+        tasks=[],
+        evidence=[],
+        publications=[],
+        decisions=[],
+        authorizations=[],
+        observation_view=None,
+        source_channels=[{"thread_id": thread_x, "channel": "LINE", "session_id": session_s}],
+        verified_proposal_evidence_refs=verified,
+        unverified_proposal_evidence_refs=unverified,
+    )
+    assert review["execution"]["proposal_evidence_refs"] == [repro_positive]
+    assert review["execution"]["unverified_proposal_evidence_refs"] == [*(r for r, _ in negative_cases), opaque_ref]
