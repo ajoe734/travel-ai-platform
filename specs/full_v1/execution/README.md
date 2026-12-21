@@ -313,3 +313,25 @@ Linux、Python 3.12.3、pytest 8.3.4、Node 24.22.3。下列程式版本為
 - 六目錄及 ownership、knowledge 回歸 783 通過，exit 0。三個 DB 目錄因缺連線 206 略過，exit 0。靜態檢查、inventory unittest、兩個 Node 檢查與 git diff --check 均 exit 0。
 - 全倉非 DB 3537 通過、24 失敗，exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本的 gateway_contract 32 通過、24 失敗，exit 1，仍見 RECEIPT_MISSING。兩邊 FAILED 名單排序後 diff exit 0。
 - 同上節 #316 隔離副本兩套測試合計 55 通過，exit 0。#316 仍 OPEN，未併入 run_turn。共享售後提案與收據限制未解。未驗 hosted、真實整合或部署，未交審。
+
+### 2026-12-21 續驗｜operation_once 跨渠道重新試算
+
+基線 `80ccda6cb0d52ba12d154cf065406cba338f3953`。LINE 取消逾時後，語音渠道
+以同一旅客、訂單與內容取得新試算。靜態定位如下。
+
+- `services/aftercare/service.py::Aftercare._claim` 依 business_key 讀回既有動作並比對 business_hash。命中時回傳原 id 與狀態，execute 不呼叫 provider。
+- 原 `services/aftercare/thread_tools.py::_ThreadAftercare._claim` 同時要求 p.id 等於 a.preview_id 及本次 preview。新試算 ID 不同，查詢必為空，會拒絕原操作。
+- 回歸案例 `5cfd1d3906f0f586af26dd43b34747688f3a5598` 的 `tests/db/full_v1_aftercare/test_thread_tools_pg.py` 使用正式 store_transaction、session_grant 與 Aftercare，外部來源及供應商為合成資料。斷言語音渠道未授權時拒絕，授權後查回原 UNKNOWN，改費用同鍵拒絕，資料庫保留一筆且只呼叫 submit 一次。`python -m pytest -q -rs tests/db/full_v1_aftercare/test_thread_tools_pg.py --disable-warnings` 略過 1，exit 0。缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL，未能動態重現。
+- 修正 `9545529fd70a0f3232897322dadece920b131fbf` 只在原服務判定重播後允許同 tenant、同 Work 的本次試算，重驗原鍵、明示的 replay_of、完整試算摘要及現行授權。首次送出仍綁原 preview_id。既有動作與批准不變，未新增執行器。此路徑僅讀取既有狀態，UNKNOWN 的供應商查核仍由原 reconcile 處理。
+
+沿用「檢查環境與界線」環境與命令。修正版本售後 28 通過、上述 PG 案例 1 略過，exit 0。
+六目錄與 ownership、knowledge 合計 783 通過，三個 DB 目錄 206 略過，均 exit 0。
+validate_repository、full_v1_inventory、inventory unittest（11 通過）、check_secret_hygiene、
+eng09_preflight、兩項 Node 檢查及 git diff --check 均 exit 0。PG 行為待 hosted 實測。
+
+`python -m pytest tests --ignore=tests/db -q --disable-warnings --tb=short` 通過 3537、失敗 24，
+exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本僅跑
+`tests/full_v1/voice/gateway_contract`，通過 32、失敗 24，exit 1。兩版 FAILED 名單排序後
+diff exit 0，仍見 RECEIPT_MISSING。#316 `8a920bfe2a3c1fe66858f276f51e412686834bfb`
+仍 OPEN。共用 AgentOutput、check_tool_result 尚未支援售後提案與收據，待 Supervisor 協調。
+context_policy、trusted_execution、durable_gap 既有未驗項沿用上節。未驗 hosted、真實整合或部署。
