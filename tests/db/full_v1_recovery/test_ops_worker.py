@@ -155,6 +155,9 @@ def test_stop_restart_and_resume(admin_database_url, app_database_url, lost, ini
                                     now=(start + timedelta(seconds=seconds)).isoformat(), **kwargs)
 
     def history(task):
+        work = repo.get_work(tenant, task["work_id"]["id"])
+        auth = work["authority_context"]["execution_authorization_id"]
+        assert auth["tenant_id"] == tenant
         with repo.short_tx(tenant) as conn:
             attempts = conn.execute("""
                 SELECT attempt_kind FROM execution_attempt
@@ -164,11 +167,8 @@ def test_stop_restart_and_resume(admin_database_url, app_database_url, lost, ini
                 SELECT count(*) FROM work_event WHERE tenant_id=%s AND work_id=%s
                 AND event_type='ops.operation_reserved'
             """, (tenant, task["work_id"]["id"])).fetchone()[0]
-            marked = conn.execute("""
-                SELECT count(*) FROM idempotency_key_record k JOIN execution_authorization a
-                ON a.tenant_id=k.tenant_id AND a.id::text=k.idempotency_key
-                WHERE a.tenant_id=%s AND a.work_id=%s AND k.operation='authorization.dispatch'
-            """, (tenant, task["work_id"]["id"])).fetchone()[0]
+            authorizations = repo.build_auth_service(conn, tenant).repository
+            marked = authorizations.is_dispatched(tenant, auth["id"])
             return [row[0] for row in attempts], reserved, marked
 
     worker = restart()
@@ -180,7 +180,7 @@ def test_stop_restart_and_resume(admin_database_url, app_database_url, lost, ini
     for current in (worker, restart()):
         assert dispatch(current, fresh, 10)["outcome"] == "DISPATCH_STOPPED"
         assert repo.get_task(tenant, fresh["id"]) == before
-        assert history(fresh) == ([], 0, 0)
+        assert history(fresh) == ([], 0, False)
     original = (tenant, sent["business_key"])
     assert writes == [original] and not reads
     assert dispatch(other_restart(), independent, 15)["outcome"] == "PENDING"
@@ -195,13 +195,13 @@ def test_stop_restart_and_resume(admin_database_url, app_database_url, lost, ini
 
     read_health(AuthorizationState.EXPIRED, 3)
     assert dispatch(restart(), sent, 45)["outcome"] == "EXPIRED"
-    assert reads == [original] and history(sent) == (["DISPATCH", "RECONCILE"], 2, 1)
+    assert reads == [original] and history(sent) == (["DISPATCH", "RECONCILE"], 2, True)
     read_health(AuthorizationState.ACTIVE, 1)
     connector.advance_review(*original, "LIVE_VERIFIED")
     policies[key] = active
     assert dispatch(restart(), sent, 60)["outcome"] == "SUCCEEDED"
-    assert history(sent) == (["DISPATCH", "RECONCILE", "RECONCILE"], 3, 1)
+    assert history(sent) == (["DISPATCH", "RECONCILE", "RECONCILE"], 3, True)
     assert dispatch(restart(), fresh, 65)["outcome"] == "PENDING"
-    assert history(fresh) == (["DISPATCH"], 1, 1)
+    assert history(fresh) == (["DISPATCH"], 1, True)
     assert reads == [original, original]
     assert writes == [original, (other[0], independent["business_key"]), (tenant, fresh["business_key"])]
