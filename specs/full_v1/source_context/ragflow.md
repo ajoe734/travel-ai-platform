@@ -10,7 +10,8 @@
   - 維運與復原手冊：[docs/operations/ragflow.md](../../../docs/operations/ragflow.md)
   - 離線 holdout 評分契約：[ragflow-holdout.md](ragflow-holdout.md)
   - 既有來源治理契約：[README.md](README.md)（`FV1-SOURCES`）
-  - 子卡檢索連接器：`RAG-ENGINE-01-DEV-2`（PR #300；待合併至 `dev` 後由本卡接回 `connectors/ragflow/retrieval.py` 並升級至 `v1.1.0`）
+  - 檢索與同步整合層：[connectors/ragflow/retrieval.py](../../../connectors/ragflow/retrieval.py)（接回 `RAG-ENGINE-01-DEV-2` PR #300 並升級固定 `v1.1.0`）、[connectors/ragflow/__init__.py](../../../connectors/ragflow/__init__.py)、[services/source_context/ragflow_sync.py](../../../services/source_context/ragflow_sync.py)
+  - 隔離與整合測試：[tests/full_v1/source_context/test_ragflow_retrieval.py](../../../tests/full_v1/source_context/test_ragflow_retrieval.py)、[tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py](../../../tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py)、[tests/full_v1/source_context/test_ragflow_sync_unit.py](../../../tests/full_v1/source_context/test_ragflow_sync_unit.py)、[tests/db/full_v1_source_context/test_ragflow_isolation.py](../../../tests/db/full_v1_source_context/test_ragflow_isolation.py)
 
 ## 1. 固定引擎版本（`engine_pin`）
 
@@ -30,7 +31,7 @@
    - RLS：`SELECT` 限有效 `store_membership`；`INSERT`/`UPDATE` 限 `MANAGER`。
 2. `ragflow_document_sync`：
    - 紀錄來源對應與檢索範圍：`source_id`、`revision`、`instance_id`、`dataset_id`、`ragflow_document_id`、`store_id`、`channel`、`service_id`、`language`、`purpose`、`source_context_purpose`、`visibility`、`source_uri`、`source_hash`（SHA-256）、`document_name`、`approval_id`、`approved_at`、`effective_from`、`effective_until`。
-   - 紀錄索引狀態與刪除傳播：`index_state`（`PENDING`/`INDEXED`/`LAGGING`/`FAILED`/`WITHDRAW_PENDING`/`DELETED`）、`indexed_source_uri`、`indexed_source_hash`、`indexed_source_revision`、`indexed_document_name`、`indexed_at`、`revoked_at`、`delete_requested_at`、`deleted_at`、`delete_receipt`。
+   - 紀錄索引狀態與刪除傳播：`index_state`（`PENDING`/`INDEXED`/`LAGGING`/`FAILED`/`WITHDRAW_PENDING`/`DELETED`）、`indexed_dataset_id`、`indexed_document_id`、`indexed_document_name`、`indexed_source_uri`、`indexed_source_hash`、`indexed_source_revision`、`indexed_revision`、`indexed_at`、`revoked_at`、`delete_requested_at`、`deleted_at`、`delete_receipt`；並以 `CHECK` 約束強制 `index_state = 'INDEXED'` 時全部 8 個 `indexed_*` provenance 欄位均不可為 `NULL`。
    - `UNIQUE (instance_id, dataset_id, ragflow_document_id)` 防止跨租戶文件識別碰撞。
    - 外鍵強制綁定 `(tenant_id, source_id, revision) -> source_version` 與 `(tenant_id, instance_id, dataset_id) -> ragflow_tenant_dataset`。
    - RLS：`SELECT` 僅對 `traveler_visible` + `guest_terms` 開放給一般成員，其餘限 `MANAGER`/`OPERATOR`；`INSERT`/`UPDATE` 一律限 `MANAGER`（採最小權限，對齊 `record`、`consent` 與 `withdraw`；`reconcile_document_index` 亦限 `MANAGER`）。
@@ -66,7 +67,7 @@
 
 | 追溯項目 | 對應契約與證據 | 本卡狀態與限制 |
 | --- | --- | --- |
-| `FV1-SOURCES` / `F02` / `V1-AT-004..008` | `services/source_context/{install,uninstall}.sql`、`ragflow_sync.py`（待 PR #300 併入後接回）、`order_terms`／`historical_evidence` 保留規則 | 離線／SQL 設計完成；PG 實測由 hosted CI `db-repository-tests` 執行 |
+| `FV1-SOURCES` / `F02` / `V1-AT-004..008` | `services/source_context/{install,uninstall}.sql`、`services/source_context/ragflow_sync.py`、`order_terms`／`historical_evidence` 保留規則 | 離線／SQL 與編排單元測試完成；PG 實測由 hosted CI `db-repository-tests` 執行 |
 | `FV1-REUSE` / `OSS-01` / `OSS-02` | [docs/architecture/oss-inventory/ragflow/README.md](../../../docs/architecture/oss-inventory/ragflow/README.md)、`source-manifests.cdx.json`、`deploy/ragflow/*` | Manifest 級 SBOM 與 8 筆 GHSA 核對完成；容器 OS/二進位 Trivy/Syft 掃描交 `VOICE-E2E-TRAVEL-01` |
-| `FV1-SCOPE` / `F11` / `V1-AT-050..052` | `ragflow_tenant_dataset`／`ragflow_document_sync` RLS 與局部唯一索引、`MANAGER` 寫入限制、`traveler_visible`／`guest_terms` 分流 | DB schema 備妥；跨租戶零洩漏單元與 PG 回歸待接回 PR #300 與 hosted CI |
+| `FV1-SCOPE` / `F11` / `V1-AT-050..052` | `ragflow_tenant_dataset`／`ragflow_document_sync` RLS 與局部唯一索引、`MANAGER` 寫入限制、`traveler_visible`／`guest_terms` 分流、`tests/db/full_v1_source_context/test_ragflow_isolation.py` | 離線單元與跨租戶零洩漏測試通過；PG RLS 實測交 hosted CI `db-repository-tests` 執行 |
 | `AOH-01` / `AOH-04` / `F01` / `UCV-AT-010` / `UCV-AT-012` | 共用唯讀 `knowledge.search`、文字／語音同範圍同引用、`RAGFLOW_V1_1_0_PIN`、`ragflow_holdout.py` 橋接 | 完整真實文字／語音跨渠道 E2E 與真實模型／TCO 量測交 `VOICE-E2E-TRAVEL-01` |
