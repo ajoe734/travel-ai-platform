@@ -152,6 +152,25 @@ def bundle(directory, simulated=False):
                 step("human_owner_released", 12, owner_epoch=3, reply_owner_epoch=9,
                      refreshed_state_ref="id-RESUME", human_actor_ref="staff-a"),
             ]
+        if key == "UCV-AT-009":
+            refs["negative_result"] = str(uuid4())
+            source = dict(data["events"][1], event_type="TRANSCRIPT", schema_version="1.1",
+                          event_id=str(uuid4()), channel_session_id=str(uuid4()), sequence=1,
+                          aggregate_version=1, visibility="restricted", retention="RETAINED",
+                          content_ref=str(uuid4()))
+            viewer = dict(tenant_id=source["tenant_id"], viewer_id=str(uuid4()), viewer_kind="EMPLOYEE",
+                          can_read=True, revoked=False, expired=False, restricted=True,
+                          can_view_transcript=True, can_play_audio=False, audio_access_purpose=None)
+            recording = dict(tenant_id=source["tenant_id"], session_id=source["channel_session_id"],
+                             event_id=source["event_id"], recording_status="RECORDING",
+                             retention="RETAINED", policy_permitted=True, consent_valid=True)
+            data["events"] = [
+                source,
+                dict(source, event_type="timeline_projection", event_id=refs["negative_result"],
+                     transcript_event_id=source["event_id"], content_available=True, viewer=viewer,
+                     recording_access=recording, audio=dict(access_status="DENIED", playable=False,
+                                                           audio_ref=None)),
+            ]
         if key == "UCV-AT-011":
             line = data["events"][0]
             web = dict(line, channel="web", channel_session_id="web", owner_epoch=2)
