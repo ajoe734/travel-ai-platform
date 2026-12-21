@@ -68,19 +68,45 @@ unblock task 的範圍。故本任務僅解除「無法推送」的環境阻塞�
 - 未建立 PR：依 Supervisor 攔截意見，留給原 owner Claude2。
 - 未與目前 `origin/dev`（領先父任務 commit parent 10 筆）同步重跑回歸；Claude2 續做時
   需重新 merge/rebase 並重新驗證後才能 `handoff`。
-- 本 VM 禁止啟動 dev server／browser／Docker，本次驗證僅涵蓋上列兩個離線命令，未涉及
-  任何需要 runtime 的驗收項（父任務原驗收項本身也僅要求這兩類離線驗證與同版獨審）。
+- 本 VM 禁止啟動 dev server／browser／Docker，本次驗證僅涵蓋上列兩個離線命令。
+  訂正：父任務原驗收第四項「正式驗證入口及設計收據回歸實跑並附同版獨審與 CI
+  證據」範圍大於這兩個離線命令——本次僅重跑既有單元測試（`test_validate_design_receipt.py`）
+  與倉庫層級檢查（`validate_repository.py`），**未**另以 CLI 正式入口直接呼叫驗證、
+  **未**取得同版 Codex 獨審（原 SHA 從未公開推送供審查）、**未**取得任何 CI 證據
+  （未推送、無 PR、無 CI run）。此三項不受本 VM runtime 限制影響，純因原 SHA 尚未
+  同步與正式交接所致，留待 Claude2 於同步後的新 SHA 補齊，詳見下節表格。
 
-## 父任務下一步（已以 `note` 寫回 FV1-INTERACTION-DESIGN-DEV-9）
+## 父任務下一步（以 `note` 寫回嘗試被 guard 拒絕，未實際寫入）
 
-分支 `claude2/fv1-interaction-design-dev-9` 已在 `origin` 上可用
-（SHA `088ec9d8ae2c8dbac1fcfe3167723574f55ff1e4`）。Claude2 下一步：
-1. 於可推送的 worktree 上 `git fetch origin && git merge origin/dev`
-   （或視既有協議改 rebase，依是否已發布判斷），解決與目前 10 筆領先提交的衝突；
-2. 重新跑 `python3 docs/ux/unified-conversation/test_validate_design_receipt.py -v`
-   與 `python3 scripts/validate_repository.py`，確認同步後仍 23 tests OK / passed；
-3. 一般（非 force）push 更新後的分支，`gh pr create` 開 PR 進 `dev`；
-4. 以新 `CANDIDATE_SHA`／`CANDIDATE_BRANCH`／`PR_URL` 向 Codex `handoff`。
+訂正：本任務曾嘗試對父任務 `FV1-INTERACTION-DESIGN-DEV-9` 執行 `note` 寫回，
+但被 dispatched worker guard 擋下（guard 規則為本 worker 僅能 mutate 自己持有的
+task，即 `FV1-INTERACTION-DESIGN-DEV-9-UNBLOCK-MANUAL-UNBLOCK`），寫回**未成功**，
+父任務的 `next`／`last_update` 欄位未被本任務修改。上一版本小節標題聲稱「已以
+`note` 寫回」與此事實矛盾，已更正為本標題。
+
+`AI_NAME=Claude ai-status.sh show FV1-INTERACTION-DESIGN-DEV-9` 顯示父任務目前
+`status` 仍為 `in_progress`、`last_update` 為 `2026-12-21T22:01:39Z`，其 `next`
+欄位（非本任務寫入，為既有機器真相）已記載：接回分支
+`claude2/fv1-interaction-design-dev-9`、保留 commit
+`088ec9d8ae2c8dbac1fcfe3167723574f55ff1e4`、核對遠端與現有 PR、同步
+`origin/dev`、「實跑正式驗證入口、23 項設計收據回歸及
+`python3 scripts/validate_repository.py`」、核對七種非布林拒收與布林正反例、
+「以實際最終 SHA 和原分支正式交接 Codex 獨審及同版 CI」。本記錄不重複或縮減
+該欄位內容，僅在下方依父卡 `acceptance` 第四項（「正式驗證入口及設計收據回歸
+實跑並附同版獨審與 CI 證據」）逐項列出哪些已由本 unblock task 以原 SHA 離線
+核實、哪些仍待 Claude2 在同步後的新 SHA 上補做：
+
+| 父卡 acceptance 第四項子項 | 原 SHA（`088ec9d8a...`）離線結果（本 unblock task 核實） | 同步後待驗項（留給 Claude2） |
+| --- | --- | --- |
+| 設計收據回歸（23 項單元測試） | 已重跑 `python3 docs/ux/unified-conversation/test_validate_design_receipt.py -v`，23 tests OK，exit 0（見上節驗證表） | 與 `origin/dev` 合併／rebase 後須在新 SHA 上重跑，確認合併未改變行為 |
+| 正式驗證入口（CLI `validate_design_receipt.py` 的 `main()`／`argparse` 入口，直接以收據檔案或 stdin 呼叫，非僅呼叫測試檔） | **未執行**：本 unblock task 僅重跑單元測試與 `scripts/validate_repository.py`，未以實際合成或既有收據檔直接呼叫 CLI 入口驗證七種非布林拒收與布林正反例的實際輸出／exit code | 待補：Claude2 需在同步後的 SHA 上另以 CLI 直接呼叫（例如餵入 `mobile_scaled_desktop_only` 為 `"true"`、`1`、`null`、`{}` 等收據），核對 `report["exit_code"]` 與拒收定位欄位，區分「單元測試覆蓋」與「正式入口實跑」 |
+| 同版獨審（Codex 對同一 `CANDIDATE_SHA` 審查） | 不適用於原 SHA：原 SHA 從未公開 push 供審查（Claude2 三輪回報皆因無推送權限卡住），Codex 僅審查過本 unblock helper task 本身的文件變更，未審查過父任務程式碼 | 待補：合併／同步後以新 `CANDIDATE_SHA` 正式 `handoff`，由 Codex 對該確切 SHA 獨立審查 |
+| CI 證據 | 不適用：原 SHA 未推送、無 PR，未觸發任何 CI run | 待補：開 PR 後讀取 hosted CI（lint／test workflow）實際結果，區分 pass／fail／pending，不得以本機 exit 0 替代 |
+
+`python3 scripts/validate_repository.py` passed（exit 0）僅涵蓋倉庫層級連結與
+文件檢查，不涵蓋上表「正式驗證入口」與「CI 證據」兩項，原文件曾將兩者一併列入
+已完成的驗證範圍，屬縮減父卡驗收範圍，已於本次更正。
 
 Supervisor 可在確認本 unblock helper task 為 `done` 後，依既有協議對父任務執行
-`resume-blocked` 或由 Claude2 直接以 `progress`/`start` 續做。
+`resume-blocked` 或由 Claude2 直接以 `progress`/`start` 續做，依上表「同步後待驗項」
+欄位補齊正式驗證入口實跑、同版獨審與 CI 證據，再以新 `CANDIDATE_SHA` 正式 `handoff`。
