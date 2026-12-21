@@ -18,6 +18,7 @@
 - [完整產品與工作規格](docs/architecture/travel-ai-operating-heart/12-first-release-complete-system.md)
 - [完整第一版驗收與歷次交付](docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)
 - [OSS 優先選型與重用原則](docs/architecture/travel-ai-operating-heart/15-oss-first-architecture.md)，工程交付見 [OSS-01 與 OSS-02](docs/collaboration/backlog.md#oss-01)
+- [完整第一版 OSS 選用與整合規格](docs/architecture/travel-ai-operating-heart/16-oss-adoption-and-integration.md)：現有程式證據、重用分工與接續工程
 - [完整文件索引](docs/README.md)、[開發任務](docs/collaboration/backlog.md)、[AGENTS.md](AGENTS.md)
 
 ## 歷史與行為參考
@@ -32,3 +33,13 @@
     node tests/prototype-regression.cjs
 
 文件檢查、原型模擬、供應商測試與正式部署各自記錄。最新規格工作沒有變更HTML或後端實作。
+
+
+## DRTS 語音與 RAG 重用決策
+
+旅行平台語音客服以 DRTS voice runtime／PBX／native voice／handoff 作為重用來源；店家知識檢索以 RAGFlow 為第一優先成熟 RAG 引擎，不自行開發完整檢索 pipeline。完整程式盤點、目前進度與待驗收工作見 [跨專案重用與進度複核](docs/architecture/travel-ai-operating-heart/17-cross-project-reuse-and-progress-audit.md) 與 [ADR 0008](docs/adr/0008-drts-voice-and-ragflow-adoption.md)。
+
+
+## 統一文字與語音客服
+
+文字與語音是同一客服系統的兩種渠道，共用 Conversation Thread、Case／Work、Agent、知識搜尋、授權、交易結果與人工接手。完整架構見 [第 18 章](docs/architecture/travel-ai-operating-heart/18-unified-text-voice-conversation-architecture.md)，工程拆解見 [UCV-01～12 Tasks](docs/collaboration/unified-conversation-implementation-tasks.md)，決策見 [ADR 0009](docs/adr/0009-unified-text-voice-conversation.md)。

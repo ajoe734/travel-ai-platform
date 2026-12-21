@@ -32,3 +32,8 @@
 
 AI Operating Heart與本輪Google交付規格均屬後續設計。原始SA／SD保留來源身分；需求差異依目前決策及ADR對齊，實作前須完成契約映射與驗收。最新使用者要求規格先行，舊HTML及視覺值不作定稿，也不代表Google工具已產出。
 
+
+- [DRTS 語音重用與 RAGFlow 進度複核](architecture/travel-ai-operating-heart/17-cross-project-reuse-and-progress-audit.md)：跨專案程式盤點、RAG 引擎缺口、PR/CI 狀態及接續任務。
+
+- [統一文字與語音客服架構](architecture/travel-ai-operating-heart/18-unified-text-voice-conversation-architecture.md)：跨渠道共用對話、案件、工作、Agent、RAG、授權及真人接手。
+- [統一對話實作 Tasks](collaboration/unified-conversation-implementation-tasks.md)：UCV-01～12 工程拆解、依賴、驗收及 Supervisor 派工規則。

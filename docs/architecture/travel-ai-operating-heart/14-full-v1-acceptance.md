@@ -130,3 +130,25 @@
 2026-12-15依使用者最新要求，新增[Google工具完整設計規格](../../ux/google-design-specification.md)與[設計交付審查表](../../ux/google-design-review.md)。前述原型操作紀錄屬前一輪檢查，不代表本輪Google畫面已產出。原型保留行為參考，視覺與布局不作定稿。
 
 本輪只編寫及檢查文件，未改HTML、未執行Google設計、未新增正式整合。60項正式驗收責任維持；設計覆蓋與實作通過分別記錄。文字規格檢查結果見設計交付審查表。
+
+
+## 跨渠道統一對話補充驗收（新增設計案例，不改原 60 項編號）
+
+以下為 Full V1 F03/F04/F05/F07/F10/F11/F12 的跨渠道整合驗收補充。這些案例尚未執行，不能將原 60 項完成狀態或本補充的設計狀態直接標為正式通過。
+
+| 新增案例 | 情境 | 必須觀察到的結果 |
+|---|---|---|
+| UCV-AT-001 | LINE 開案後，旅客驗證身份並打電話續談 | 同一 Thread／Case；AI 延續已確認需求，不要求重複提供 |
+| UCV-AT-002 | 電話中取得報價，旅客回 LINE 查詢 | 同一 proposal version、金額、有效期與來源 citation |
+| UCV-AT-003 | 電話詢價後，旅客在 LINE 修改日期 | 舊 proposal／確認失效；重新查價，不重複建立訂單 |
+| UCV-AT-004 | 只知道相同電話號碼或 Email，未完成驗證 | 不合併身份，不揭露私人訂單或內部資料 |
+| UCV-AT-005 | 真人在文字渠道接手時，舊 Voice AI response 晚到 | owner epoch fencing 阻止舊 AI 回覆與 mutation |
+| UCV-AT-006 | 語音交易已 accepted 後斷線，旅客改用文字查詢 | 查回原 operation receipt，不重複預訂／退款 |
+| UCV-AT-007 | 真人接聽電話並在同一 Thread 回覆 | AI 停止對客回覆；真人 actor 與通話接通證據可追溯 |
+| UCV-AT-008 | 真人交還後 AI 恢復服務 | 先讀回真人新訊息、來源變更及未完成 Work，再取得新 owner epoch |
+| UCV-AT-009 | transcript 顯示於工作台，但使用者無錄音權限 | 可讀取被授權 transcript，不可播放受限錄音 |
+| UCV-AT-010 | 文字與語音詢問相同店家政策 | 相同 RAGFlow retrieval scope、source/version/citation；即時交易資訊仍查正式 API |
+| UCV-AT-011 | 同一 webhook／訊息跨渠道重送 | canonical event 去重，不產生重複回覆或副作用 |
+| UCV-AT-012 | tenant A 嘗試讀取 tenant B thread/dataset | 全部拒絕，cross-tenant leakage = 0 |
+
+驗收實作、環境、SHA、provider receipt 與測試證據依[統一對話 Tasks](../../collaboration/unified-conversation-implementation-tasks.md) UCV-11 記錄。
