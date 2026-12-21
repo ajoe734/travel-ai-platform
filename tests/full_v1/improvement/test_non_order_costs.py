@@ -149,6 +149,104 @@ def test_replica_estimate_stays_partial_beside_an_independent_formal_actual():
         assert profit["coverage"]["complete"] is False
 
 
+@pytest.mark.parametrize("date_basis", ("order", "payment"))
+def test_unpaid_and_paid_snapshots_share_one_formal_cost_id(date_basis):
+    """Capture visibility must not turn one billing cost into two uses."""
+    human = _cost(cost_id="human-11", case_id="case-order", order_id="order-1", amount=11,
+                  occurred_at="2026-02-01T10:00:00Z")
+    unpaid = _source_data(costs=[human], payment_at="2026-02-02T09:00:00Z")
+    unpaid["payments"] = []
+    paid = _source_data(costs=[human], payment_at="2026-02-02T09:00:00Z")
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=unpaid):
+        before_payment, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", date_basis=date_basis,
+            include_kinds=("order",),
+        )
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=paid):
+        after_payment, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", date_basis=date_basis,
+            include_kinds=("order",),
+        )
+
+    for sources, source_ids in (((before_payment,), []), ((after_payment,), ["human-11"])):
+        profit = _profit_for_period(calculate_periods(
+            sources, tenant_id="tenant-a", store_id="store-a", case_id="case-order",
+            boundaries=(date(2026, 2, 1), date(2026, 2, 2)), minimum_sample=1,
+        )[0])
+        assert profit["numerator"]["known_cost"] == 11
+        assert profit["coverage"]["order_cost_source_ids"] == source_ids
+    for ref in ("aaa", "zzz"):
+        merged = _profit_for_period(calculate_periods(
+            (after_payment, replace(before_payment, ref=ref)), tenant_id="tenant-a",
+            store_id="store-a", case_id="case-order",
+            boundaries=(date(2026, 2, 1), date(2026, 2, 2)), minimum_sample=1,
+        )[0])
+        assert merged["denominator"] == {
+            "value": 1 if date_basis == "order" else 0, "unit": "orders",
+        }
+        assert merged["numerator"]["value"] == (89 if date_basis == "order" else None)
+        assert merged["coverage"]["non_order_cost_source_ids"] == []
+
+    conflicting = replace(before_payment, ref="conflict", rows=tuple(
+        replace(row, amount_minor_units=12) if isinstance(row, NonOrderCost) else row
+        for row in before_payment.rows))
+    with pytest.raises(ValueError, match="conflicting formal cost representation"):
+        calculate_observations(
+            (after_payment, conflicting), tenant_id="tenant-a", store_id="store-a",
+            case_id="case-order", start=date(2026, 2, 1), end=date(2026, 2, 2),
+            minimum_sample=1,
+        )
+
+
+def test_independent_missing_summary_survives_formal_correction_history():
+    """A billing correction cannot erase a separate PMS declared gap by kind."""
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=_source_data(
+            costs=[_cost(cost_id="plain-final", order_id="order-1", amount=20, kind="MODEL")])):
+        plain_billing, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", include_kinds=("order",),
+        )
+    pms_only = replace(plain_billing, ref="pms", rows=(replace(
+        plain_billing.rows[0], cost_records=(), costs={}, missing_costs=("model",)),))
+    standalone = _profit(pms_only)
+    assert standalone["coverage"]["missing_costs"] == {"model": 1}
+    assert standalone["coverage"]["complete"] is False
+    plain_merged = _profit_for_period(calculate_periods(
+        (plain_billing, pms_only), tenant_id="tenant-a", store_id="store-a", case_id="case-order",
+        boundaries=(date(2026, 2, 1), date(2026, 2, 2)), minimum_sample=1,
+    )[0])
+    assert plain_merged["coverage"]["missing_costs"] == {"model": 1}
+    assert plain_merged["coverage"]["complete"] is False
+
+    costs = [
+        _cost(cost_id="old", order_id="order-1", status="INCOMPLETE", kind="MODEL",
+              occurred_at="2026-02-01T09:30:00Z"),
+        _cost(cost_id="final", order_id="order-1", amount=20, kind="MODEL",
+              supersedes="old", occurred_at="2026-02-01T10:00:00Z"),
+    ]
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=costs)):
+        billing, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", include_kinds=("order",),
+        )
+    pms = replace(billing, ref="aaa", rows=(replace(
+        billing.rows[0], cost_records=(), costs={}, missing_costs=("model",)),))
+    assert _profit(billing)["coverage"]["complete"] is True
+    for ref in ("aaa", "zzz"):
+        profit = _profit_for_period(calculate_periods(
+            (billing, replace(pms, ref=ref)), tenant_id="tenant-a", store_id="store-a",
+            case_id="case-order", boundaries=(date(2026, 2, 1), date(2026, 2, 2)),
+            minimum_sample=1,
+        )[0])
+        assert profit["numerator"]["known_cost"] == 20
+        assert profit["coverage"]["missing_costs"] == {"model": 1}
+        assert profit["coverage"]["partial"] is True
+        assert profit["coverage"]["covered"] == 0
+
+
 def test_period_cutoff_preserves_prior_missing_cost_and_paid_cost_lineage():
     """A 2/2 correction cannot make the closed 2/1 view claim completeness."""
     costs = [

@@ -464,10 +464,12 @@ def _effective_order_costs(order: Order, cutoff: datetime, start: datetime | Non
         name: amount for name, amount in order.estimated_costs.items()
         if name not in formal_names_by_status["ESTIMATED"]
     }
-    names = set().union(*formal_names_by_status.values())
-    missing = [name for name in order.missing_costs
-               if name not in formal_names_by_status["INCOMPLETE"]
-               and not any(name == f"{kind}_currency_mismatch" for kind in names)]
+    # ``missing_costs`` has no formal-record identity.  It can therefore be
+    # an independent source's declared gap after `_unique_rows` combines its
+    # order summary with billing's correction history.  Do not infer that an
+    # INCOMPLETE CostRecord with the same kind owns that declaration: only the
+    # record's explicit ``supersedes_cost_id`` may close a formal gap.
+    missing = list(order.missing_costs)
     grouped = defaultdict(list)
     for cost in active:
         grouped[cost.cost_kind.lower()].append(cost)
@@ -533,6 +535,39 @@ def _order_cost_carriers(sources, start: datetime, end: datetime, measured_cost_
         for carrier_id, (order, records, in_period_ids) in sorted(carriers.items())
         if in_period_ids
     )
+
+
+def _deduplicate_order_cost_representations(rows):
+    """Suppress a NonOrderCost only when the same formal CostRecord is present.
+
+    An unpaid source can expose an order-linked cost as ``NonOrderCost`` while
+    a later captured-payment source exposes that *same* billing record on its
+    ``Order``. These are alternate representations, not two uses. Compare the
+    complete common formal identity before suppressing the former so a corrupt
+    cross-source record is never silently accepted.
+    """
+    formal = {}
+    for row in rows:
+        if not isinstance(row, Order):
+            continue
+        for cost in row.cost_records:
+            previous = formal.get(cost.id)
+            if previous is not None and previous != cost:
+                raise ValueError("conflicting order cost record")
+            formal[cost.id] = cost
+
+    unique = []
+    for row in rows:
+        if not isinstance(row, NonOrderCost) or row.id not in formal:
+            unique.append(row)
+            continue
+        cost = formal[row.id]
+        if (row.at, row.cost_kind, row.cost_status, row.amount_minor_units,
+                row.currency, row.currency_scale_ref, row.supersedes_cost_id) != (
+                    cost.at, cost.cost_kind, cost.cost_status, cost.amount_minor_units,
+                    cost.currency, cost.currency_scale_ref, cost.supersedes_cost_id):
+            raise ValueError("conflicting formal cost representation")
+    return unique
 
 
 def _measures(kind, rows, cutoff, start=None):
@@ -778,6 +813,7 @@ def calculate_periods(sources: Iterable[Source], *, tenant_id: str, store_id: st
                 rows.extend(_order_cost_carriers(group, lower, upper, measured_cost_ids))
                 rows.extend(row for row in _unique_rows(group, lower, upper)
                             if isinstance(row, NonOrderCost))
+                rows = _deduplicate_order_cost_representations(rows)
             else:
                 rows = _unique_rows(group, lower, upper)
             results.extend(_group_metrics(group, rows, lower, upper, tenant_id, store_id,
