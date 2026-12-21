@@ -28,10 +28,15 @@ def measure_operation_metrics(
     派送只計一次，其餘不同派送各計一次，不依查詢順序或外部結果判定。
     """
     _require_tenant_transaction(conn, tenant_id)
+    # 只轉型參數，不讀表。沿用 PostgreSQL 對 UUID 拼法與無效輸入的判定。
+    ids = list(task_ids)
+    if any(task_id is None for task_id in ids):
+        raise ValueError("task_id cannot be null")
+    task_keys = conn.execute("SELECT %s::uuid[]", (ids,)).fetchone()[0] if ids else []
     groups: dict[tuple[str, str, str], set[str]] = defaultdict(set)
     unavailable = without_dispatch = 0
-    for task_id in dict.fromkeys(task_ids):
-        trace = ops_repository.assemble_trace(conn, tenant_id=tenant_id, task_id=task_id)
+    for task_key in dict.fromkeys(task_keys):
+        trace = ops_repository.assemble_trace(conn, tenant_id=tenant_id, task_id=str(task_key))
         if trace is None:
             unavailable += 1
             continue
