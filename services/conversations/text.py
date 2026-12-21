@@ -24,6 +24,7 @@ from connectors.messaging.text import (
     EnvelopeValidationError,
     InboundCapture,
     ReadReceiptEvidence,
+    ReadReceiptReplay,
     ReplayConflictError,
     ScopeMismatchError,
     TextChannelAdapter,
@@ -152,6 +153,7 @@ class TextDeliveryResult:
     next_action: str
     delivery_confirmed: bool
     work_notification_verified: bool = False
+    read_replay: ReadReceiptReplay | None = None
 
 
 def _index_by_ref(rows: list[dict[str, Any]], field: str) -> dict[str, dict[str, Any]]:
@@ -529,7 +531,7 @@ def prepare_text_ai_reply_event(
     content_ref_id: str | None = None,
     retention: str = "RETAINED",
     channel_sequence: int | None = None,
-    now: str | None = None,
+    now: str,
     proposal: dict[str, Any] | None = None,
     current_proposal: dict[str, Any] | None = None,
     agent_context: dict[str, Any] | None = None,
@@ -546,14 +548,10 @@ def prepare_text_ai_reply_event(
     _require_pos_int(owner_epoch, "owner_epoch")
     _require_timestamp(occurred_at, "occurred_at")
     _require_timestamp(received_at, "received_at")
-    # `received_at` describes the inbound/outbound event, not the instant at
-    # which this reply is authorized.  It is therefore safe as the legacy
-    # event-time default only when no Proposal is being consumed.  A proposal
-    # reference must be checked against a caller-supplied server clock so an
-    # old queued event cannot make an expired proposal appear current.
-    if proposal is not None and now is None:
-        raise ReplyAuthorizationError("proposal reply requires explicit trusted now")
-    effective_now = received_at if now is None else _require_timestamp(now, "now")
+    # `received_at` is event metadata, never the authorization clock.  The
+    # caller must obtain `now` from a trusted server clock immediately before
+    # this append so a delayed queue item cannot revive an expired lease.
+    effective_now = _require_timestamp(now, "now")
     if type(retention) is not str or retention not in RETENTIONS:
         raise EnvelopeValidationError(f"unsupported retention policy: {retention!r}")
     _require_retention_ref(retention, content_ref_id)
@@ -720,7 +718,7 @@ def record_text_human_reply_event(
     content_ref_id: str | None = None,
     retention: str = "RETAINED",
     channel_sequence: int | None = None,
-    now: str | None = None,
+    now: str,
 ) -> TextReplyResult:
     """經可信 ``OwnerLease``（``HUMAN_ACTIVE``）核對後，記錄真人對客回覆或內部備註（``internal`` 不可掛載對客 ``DELIVERY``）。"""
     if type(visibility) is not str or visibility not in ("traveler_visible", "internal"):
@@ -737,7 +735,9 @@ def record_text_human_reply_event(
     _require_nonblank(text, "text")
     _require_timestamp(occurred_at, "occurred_at")
     _require_timestamp(received_at, "received_at")
-    effective_now = received_at if now is None else _require_timestamp(now, "now")
+    # As for AI replies, event receipt time cannot authorize a delayed human
+    # response or internal note after the current owner lease has expired.
+    effective_now = _require_timestamp(now, "now")
     _require_retention_ref(retention, content_ref_id)
     if case_id is not None:
         _require_uuid(case_id, "case_id")
@@ -831,7 +831,7 @@ def apply_text_delivery_receipt(
     actor_id: str,
     actor_kind: str = "CHANNEL_PRINCIPAL",
     channel_sequence: int | None = None,
-    known_read_receipts: Mapping[tuple[str, str, str, str, str], ReadReceiptEvidence] | None = None,
+    known_read_receipts: Mapping[tuple[str, str, str, str, str], ReadReceiptReplay] | None = None,
 ) -> TextDeliveryResult:
     """套用已驗證投遞／已讀回執至共用主線。
 
@@ -875,29 +875,9 @@ def apply_text_delivery_receipt(
     )
 
     if envelope.receipt_kind == "READ":
-        if known_read_receipts is not None and mapped.source_key in known_read_receipts:
-            existing_read = known_read_receipts[mapped.source_key]
-            if existing_read == mapped.read_evidence:
-                current_status, _ = _attempt_state(
-                    prior_projection, envelope.response_event_id, session_id, envelope.attempt
-                )
-                return TextDeliveryResult(
-                    outcome="DUPLICATE",
-                    thread=deepcopy(thread),
-                    event=None,
-                    delivery_status=current_status or "UNKNOWN",
-                    read_evidence=existing_read,
-                    reconciliation_required=(current_status != "DELIVERED"),
-                    can_auto_resend=False,
-                    next_action=_NEXT_ACTION_BY_STATUS.get(current_status or "UNKNOWN", "RECONCILE"),
-                    delivery_confirmed=(current_status == "DELIVERED"),
-                    work_notification_verified=False,
-                )
-            raise ReplayConflictError(
-                "same read receipt source_event_id replayed with different evidence",
-                source_event_id=envelope.source_event_id,
-            )
-
+        # ``map_delivery_receipt`` has just rechecked current read capability.  Check the
+        # present thread too before treating a source-key replay as harmless: an old READ
+        # receipt must not confirm a later attempt, reply, session, or revoked account.
         current_status, current_external_ref = _attempt_state(
             prior_projection, envelope.response_event_id, session_id, envelope.attempt
         )
@@ -905,6 +885,28 @@ def apply_text_delivery_receipt(
             raise EnvelopeValidationError(
                 "read receipt requires a matching DELIVERED attempt with the same external_ref"
             )
+        assert mapped.read_replay is not None
+        if known_read_receipts is not None and mapped.source_key in known_read_receipts:
+            existing_read = known_read_receipts[mapped.source_key]
+            if existing_read == mapped.read_replay:
+                return TextDeliveryResult(
+                    outcome="DUPLICATE",
+                    thread=deepcopy(thread),
+                    event=None,
+                    delivery_status=current_status or "UNKNOWN",
+                    read_evidence=existing_read.read_evidence,
+                    reconciliation_required=False,
+                    can_auto_resend=False,
+                    next_action="NONE",
+                    delivery_confirmed=True,
+                    work_notification_verified=False,
+                    read_replay=existing_read,
+                )
+            raise ReplayConflictError(
+                "same read receipt source_event_id replayed with different evidence",
+                source_event_id=envelope.source_event_id,
+            )
+
         return TextDeliveryResult(
             outcome="APPLIED",
             thread=deepcopy(thread),
@@ -916,6 +918,7 @@ def apply_text_delivery_receipt(
             next_action="NONE",
             delivery_confirmed=True,
             work_notification_verified=False,
+            read_replay=mapped.read_replay,
         )
 
     assert mapped.event is not None and mapped.delivery_status is not None

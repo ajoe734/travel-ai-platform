@@ -34,6 +34,24 @@
 - 新條件不改寫舊單承諾；個案記憶不自動外溢為全店或其他租戶規則。
 - 成本、用量、工時及改善結果有資料口徑；未知不是零，預測不是已驗證收益。
 
+## 2026-12-21：跨文字／語音的 canonical inbound projection
+
+已決定：同一個已驗證的來源事件只可有一份不可變的 inbox capture。其
+`source_event_id`、provider 帳號／環境／producer、原始 `raw_payload` 與
+`raw_hash` 是文字與語音共同的重播身分；不能為了追加 `ConversationEvent`
+而以合成 `{event_id}` 或 event content hash 再寫第二筆 inbox。
+
+當 capture 是新事件時，canonical projection 必須在同一 tenant transaction
+寫入該 inbox、`ConversationEvent`、session／thread 順序及對應 outbox；來源
+ACK 一律在 commit 後。相同 hash 的重送只能恢復或讀取既有投影，異 hash
+必須隔離；亂序或舊 revision 可留下可稽核的拒絕／查核結果，但不可覆蓋較新的
+quote、proposal 或其他商業投影。此決定不新增渠道、外部 I/O 或 schema migration。
+
+實作由 `FV1-CHANNELS-INGRESS` 取得
+`db/repository/conversation_repository.py` 的單一寫入範圍後進行；其餘入口不得
+自行複製 inbox 寫入。完整取捨、範圍與驗收見
+[ADR 0007](../adr/0007-canonical-inbound-conversation-projection.md)。
+
 ## 來源與版本
 
 原始規劃、SA、UX與執行角色規格保留歷史身分；既有SD延續工作、授權、外部結果、退款與隔離語意。本次要求擴充較窄的歷史先行案例，不覆寫originals。來源檔與缺失附件以[來源紀錄](../provenance/README.md)為準。

@@ -1,0 +1,60 @@
+# Dedicated-instance override for high-sensitivity tenants (ADR 0008 / dataset_isolation).
+# Requires Docker Compose v2.24+ for `ports: !override` list replacement.
+# Usage (staging/production GCP only; never on supervisor VM):
+#   TENANT_ISOLATION_ID=<tenant-slug> docker compose -p "ragflow-${TENANT_ISOLATION_ID}" \
+#     -f docker-compose.isolated.yml -f docker-compose.dedicated-tenant.yml up -d
+# Enforces isolated internal network, dedicated storage volumes, unified tenant DB name
+# (`MYSQL_DBNAME` == `MYSQL_DATABASE` == `rag_flow_<tenant>`), replaced host port (no 9380 clash),
+# and separate API credential secret.
+
+services:
+  ragflow-api:
+    image: infiniflow/ragflow:v1.1.0@sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc
+    labels:
+      com.travel-ai.isolation-mode: "DEDICATED_INSTANCE"
+      com.travel-ai.tenant-isolation-id: "${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"
+    ports: !override
+      - "127.0.0.1:${TENANT_RAGFLOW_HTTP_PORT:?TENANT_RAGFLOW_HTTP_PORT must be set}:9380"
+    environment:
+      RAGFLOW_INSTANCE_ID: "ragflow-dedicated-${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"
+      MYSQL_DBNAME: "rag_flow_${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"
+    secrets:
+      - tenant_ragflow_api_key
+      - tenant_crypto_key
+
+  mysql:
+    image: mysql:8.0.40@sha256:d58ac93387f644e4e040c636b8f50494e78e5afc27ca0a87348b2f577da2b7ff
+    labels:
+      com.travel-ai.isolation-mode: "DEDICATED_INSTANCE"
+      com.travel-ai.tenant-isolation-id: "${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"
+    environment:
+      MYSQL_DATABASE: "rag_flow_${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"
+
+networks:
+  ragflow-internal:
+    name: "ragflow-net-${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"
+    internal: true
+
+volumes:
+  ragflow_logs:
+    name: "ragflow-logs-${TENANT_ISOLATION_ID}"
+  opensearch_data:
+    name: "ragflow-opensearch-${TENANT_ISOLATION_ID}"
+  es_data:
+    name: "ragflow-es-${TENANT_ISOLATION_ID}"
+  infinity_data:
+    name: "ragflow-infinity-${TENANT_ISOLATION_ID}"
+  mysql_data:
+    name: "ragflow-mysql-${TENANT_ISOLATION_ID}"
+  object_store_data:
+    name: "ragflow-object-${TENANT_ISOLATION_ID}"
+  kvrocks_data:
+    name: "ragflow-kvrocks-${TENANT_ISOLATION_ID}"
+  nats_data:
+    name: "ragflow-nats-${TENANT_ISOLATION_ID}"
+
+secrets:
+  tenant_ragflow_api_key:
+    file: "${TENANT_API_KEY_SECRET_FILE:?TENANT_API_KEY_SECRET_FILE must point to a secret manager mounted file}"
+  tenant_crypto_key:
+    file: "${TENANT_CRYPTO_KEY_SECRET_FILE:?TENANT_CRYPTO_KEY_SECRET_FILE must point to a secret manager mounted file}"

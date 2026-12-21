@@ -214,18 +214,23 @@ class IdempotencyStore:
         business_key: str,
         result: OperationResult,
         store_id: str | None = None,
+        *,
+        update_external_reference: bool = False,
     ) -> DispatchRecord:
-        """Overwrites only the stored OperationResult (e.g. PENDING/UNKNOWN
+        """Overwrites the stored OperationResult (e.g. PENDING/UNKNOWN
         resolving to a terminal SUCCEEDED/FAILED after reconciliation).
-        A lookup may replace the correlation reference with the provider's
-        authoritative external reference; created_count remains untouched
-        because reconciliation never creates an external resource."""
+        ``external_reference`` and ``created_count`` remain untouched by
+        default so callers keyed on the dispatch reference (such as the
+        voice gateway receipt cache) keep their original binding; callers
+        whose pre-dispatch record held a placeholder correlation reference
+        may opt in with ``update_external_reference=True``."""
         with self._lock:
             record = self.get(tenant_id, account_id, environment, capability_key, business_key, store_id)
             if record is None:
                 raise KeyError(business_key)
             record.result = result
-            reference = getattr(result, "external_reference", None)
-            if isinstance(reference, str) and reference.strip():
-                record.external_reference = reference
+            if update_external_reference:
+                reference = getattr(result, "external_reference", None)
+                if isinstance(reference, str) and reference.strip():
+                    record.external_reference = reference
             return record

@@ -490,3 +490,35 @@ def test_auth_revocation_recovers_by_reconcile_before_any_new_dispatch():
     assert subject.reconcile("tenant-a", "store-a", "booking.create", "booking.lookup", "book-1", NOW).status == "SUCCEEDED"
     assert subject.dispatch("tenant-a", "store-a", "booking.create", "book-1", {}, NOW).status == "SUCCEEDED"
     assert len(transport.dispatches) == 1
+
+
+def test_idempotency_update_result_preserves_external_reference_by_default_and_updates_when_opted_in():
+    ledger = IdempotencyStore()
+    scope = ("tenant-a", "account-a", "sandbox", "booking.create", "book-ref-1")
+    ledger.record_dispatch(
+        *scope,
+        request_hash({"room": "101"}),
+        "exec_internal_1",
+        Unknown("token-1", "DISPATCH_IN_FLIGHT", "synthetic:dispatch", NOW, "exec_internal_1"),
+    )
+
+    default_updated = ledger.update_result(
+        *scope,
+        Succeeded("op_provider_1", {"ok": True}, ("synthetic:done",), NOW),
+    )
+    assert default_updated.external_reference == "exec_internal_1"
+    assert default_updated.result.status == "SUCCEEDED"
+
+    opted_in = ledger.update_result(
+        *scope,
+        Succeeded("op_provider_2", {"ok": True}, ("synthetic:lookup",), NOW),
+        update_external_reference=True,
+    )
+    assert opted_in.external_reference == "op_provider_2"
+
+    none_ref = ledger.update_result(
+        *scope,
+        Unknown("token-none", "TIMEOUT", "synthetic:lookup-none", NOW, None),
+        update_external_reference=True,
+    )
+    assert none_ref.external_reference == "op_provider_2"

@@ -284,3 +284,25 @@ FV1-CHANNELS 接回時，案件可見性查詢與交還查詢均須回傳正式 
 - `python -m pytest -q tests/full_v1/conversations/` 共 249 通過，無失敗或略過（退出 0）。
 - `python3 scripts/validate_repository.py` 通過（退出 0），核對 12 原檔、636 本機文件連結及 5 段 JavaScript。
 - Antigravity2 獨審及 hosted CI 由候選流程記錄。未跑資料庫、瀏覽器、真實供應商或部署，未發送訊息。正式持久化、派送與外部驗收仍由 FV1-CHANNELS 接回。
+
+## FV1-AUTH-LINK：提交／投遞前的正式 link 重查
+
+本卡沿用 `services/conversations/identity_link.py` 的共同 gate，唯一的 PostgreSQL
+adapter 是 `services/authorization/identity_link_reader.py::PostgresIdentityLinkReader`；不在
+conversation 層保留第二套 reader。它先從 `scope` 取得 app-role/RLS tenant 與 environment，
+在任何 UUID 送入 SQL 前驗證完整 `Binding`，再重讀 `session_grant`、最新不可變
+`identity_link` revision 與 session 狀態。讀取同時綁定 tenant、grant、session、conversation、
+channel identity、subject、Case、resource 與 purpose；channel 或 voice session 不再 ACTIVE、
+environment 不同、撤權／換 proof／到期或跨 tenant 時，都在 callback 前拒絕。這不以電話、
+Email、姓名或裝置推斷旅客，也不快取 session grant。
+
+### §0.7 finding／驗收證據表
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| reader 重複／session liveness | `authorization/identity_link_reader.py`；`conversations/identity_link.py`；`test_identity_link_reader.py::{test_closed_session_denies_submit_and_delivery_before_callbacks,test_latest_revision_race_rechecks_submit_and_delivery_separately}` | 原本有兩套不相容 reader，conversation reader 未檢查 closed／disconnected session；現僅保留 authorization reader，查詢要求 ACTIVE channel 與 voice session，並以兩條 app-role connection 模擬撤權競態。 | hosted disposable PostgreSQL 必跑此正式 migration 0001–0015 case；本機未提供 DB URL。 | VM 無 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL`；不可把 skip 視為 PG 通過。 |
+| `verified_scope`／UCV-AT-001、004、012 | `identity_link.py::{identity_challenge_state,require_identity_access}`；`PostgresIdentityLinkReader.read`；`test_identity_link.py::{test_challenge_lifecycle_and_public_only_gate_do_not_turn_contact_clues_into_private_access,test_reader_rejects_invalid_or_wrong_environment_before_query}` | challenge 明確區分 `ISSUED`、`VERIFIED`、`EXPIRED`、`MISMATCH`；電話／email／姓名／裝置線索在未驗證時只可 `PUBLIC`，拒絕 ORDER／PAYMENT／ADDRESS／RECORDING／INTERNAL_NOTE。VERIFIED 仍必須走完整 grant/case/resource/purpose gate；`BOOKING_CONTACT` 與 OTP／登入主體同樣由 grant SQL 綁定特定 order resource 與 purpose。 | `/tmp/fv1thread-env/bin/python -m pytest -q tests/full_v1/authorization tests/db/full_v1_authorization/test_identity_link_reader.py --tb=short -rs`：21 passed、14 skipped、exit 0（pytest 8.3.4）。 | VM 無 disposable PostgreSQL；RLS 與三種 method 的正式 schema case 待 hosted。 |
+| `revoke_relink`／UCV-AT-004 | `context.build_agent_context`、`thread_scope.check_proposal`、`identity_link.py::authorize_current_link`；`test_identity_link.py::test_revoke_relink_invalidates_rebuilt_agent_context_and_uncommitted_proposal`；`test_identity_link_reader.py::{test_latest_revision_race_rechecks_submit_and_delivery_separately,test_split_reconnect_and_new_account_preserve_history_but_deny_old_binding,test_short_lived_grant_uses_pg_clock_and_cannot_be_renewed_by_new_proof}` | current snapshot rebuild and proposal validation reject revoked、revision changed、account switch and split/relink; submit/delivery independently reread the session grant. Append-only conversation event／identity audit is never deleted. | 同上；hosted disposable PostgreSQL 必跑競態、expiry、session grant/replay 與 split/reconnect case。 | durable ingress 的 cache eviction 接線不在本卡可寫範圍；本卡不保留或重用 context/grant/proposal，而是在每個讀取／效果邊界重建並拒絕陳舊值。 |
+| `identity_db`／F03、F11、V1-AT-010..012、043、051 | `PostgresIdentityLinkReader` 使用 `conversation_repository.scope`、`session_grant`、`identity_link`、`channel_session` 及 `voice_session` 的正式 schema，並以 `s.thread_id` 綁定 Binding thread。 | native 跨店 binding 在 SQL 前拒絕；re-tenanted 的 foreign UUID binding 會到 app-role/RLS SQL 後以無 current grant 拒絕。錯 thread 同樣無 grant；VOICE 的 `voice_session` DISCONNECTED／CLOSED 即使 channel_session 仍 ACTIVE 亦拒絕。 | 同上；`python3 -m py_compile services/authorization/identity_link_reader.py services/conversations/identity_link.py tests/full_v1/authorization/test_identity_link.py tests/db/full_v1_authorization/test_identity_link_reader.py`：exit 0；`git diff --check`：exit 0。 | 所有 14 PG case 因未設 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL` skipped，必須由 hosted `db-repository-tests` 提供正式 PG 成功證據；未連接真實 IdP、渠道或供應商。 |
+
+未新增套件、外部服務或 OSS 元件，OSS-02 的版本、授權、成本、退出與復原欄位不適用。回復是停止新 reader 的呼叫端並保留 append-only identity／audit 歷史；不得刪除或改寫已存在的 link／event。

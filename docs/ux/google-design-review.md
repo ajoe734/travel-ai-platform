@@ -112,3 +112,21 @@
 - 任務：既有backlog全文保留，只新增本輪設計交付任務；ENG-01～12未被改寫或關閉。
 - 內容複核：已修正「每次恢復都逐操作重測」及「只覆蓋一個例外」的表述，改為沿用有效能力證據、只驗證必要缺口，以及覆蓋各旅程列出的必要例外。人工回報明示待來源核對。
 - 本地工作區是文字審閱副本，未包含所有原始二進位附件；沒有宣稱本機完整repository原檔驗證通過。完整儲存庫檢查以本次候選commit的GitHub Actions為準。
+
+## 7. 開發期元件與互動證據補充（FV1-INTERACTION-DESIGN-DEV）
+
+2026-12-21。這是母卡 `FV1-INTERACTION-DESIGN` 的開發期對照，不是 Google
+工具交付的替代品，也不改變本表第 2、3 節的「待 Google 產出／待設計審查」。
+它只核對目前 `clients/full_v1` 的無頭互動控制器和 `tests/full_v1_interaction`
+可證明的行為；元件、畫面、尺寸、設計版本、真實裝置與外部渠道仍以實際交付另驗。
+
+- 可追溯的逐項結果、元件識別、可重跑操作與缺口見
+  [interaction-evidence.md](unified-conversation/interaction-evidence.md)。
+- 該證據表把「規格旅程關聯」與 Node 實測的單一 `route/action` 分開；其 Python
+  assertion 是未執行的合成 trace。V1-AT-047 與 V1-AT-060 的手機、鍵盤、
+  100%／200%／400% 縮放、無音訊重現步驟及 `NOT RUN` 邊界，亦在該表逐項記錄。
+- UCV-10、UCV-11 的需求基線為 #27 指定提交
+  [`20d55580c830a55f6616b92825ba7850fe0ca8d8`](https://github.com/ajoe734/travel-ai-platform/blob/20d55580c830a55f6616b92825ba7850fe0ca8d8/docs/collaboration/unified-conversation-implementation-tasks.md)
+  的相應章節；該規劃不是同版實作或驗收結果。
+- 本項不執行 Google 設計工具、真實電話／供應商／支付，亦不認列 V1-AT-047 或
+  V1-AT-060。待母卡在實際設計與時間線交付後，依該文件的缺口重新審查與修復。

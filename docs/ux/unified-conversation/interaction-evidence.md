@@ -1,0 +1,162 @@
+# Full V1 互動元件與證據對照
+
+版本：FV1-INTERACTION-DESIGN-DEV-2｜2026-12-21。程式核對基線：`origin/dev`
+`e6bb498621d2ebe87a4a95e8faa2c897306bafa0`（含 #311、指定祖先
+`f8e4962b6d3b697ebe5066bcfba9282c88c42a6c`，及修復原 PR #320 阻塞回歸之 #346）；設計需求為
+[Design Specification 1.0](../google-design-specification.md)。本文件承接母卡
+`FV1-INTERACTION-DESIGN` 的開發期核對，並在
+[Google 設計交付與審查表](../google-design-review.md#7-開發期元件與互動證據補充fv1-interaction-design-dev)
+留下接回位置。
+
+本卡不改母卡候選或外部驗收；補驗 `application.mjs` 至正式 WSGI 的操作契約，細節、
+逐項 assertion 與可重跑步驟見
+[application-review.md](application-review.md)。該文件明確把 injected-domain Node loop、
+記憶體 WSGI adapter 與實機／外部環境分開，不能以其中任一較窄結果認列另一層。
+
+## 判讀範圍
+
+現有 `clients/full_v1/forms.mjs` 定義路由群組與可送動作；
+`clients/full_v1/interaction.mjs` 是 session、草稿、返回、操作提交及未知結果的無頭
+控制器；`clients/full_v1/application.mjs` 是同一控制器的 HTTP adapter。它們**不是**
+瀏覽器可渲染元件庫，沒有 CSS／frame／breakpoint／design token 或真正的 audio player。
+下表的「現有」只指這些可讀的程式識別，不能推論已有 Google 設計、可操作 UI 或
+UCV-10 完整 Timeline。
+
+`interaction.test.mjs` 的 J-01～16 loop 每條只開啟一個 `group`，送出一個指定
+`action`，再讀回正常或 `PARTIAL` 合成 projection；它不能覆蓋該旅程在設計規格中關聯
+的全部 UI。例如 J-04 實測是 `voice/resume`，不是 UI-03 `home/propose` 或 UI-22
+`support`；J-11 實測是 `work/stop`，不是 UI-10 `works/schedule`。Python assertion
+檔則以人工提供的 event trace 驗欄位／順序，未在本機執行。兩者都不是 DB、API、worker、
+provider、瀏覽器或實機輔助科技的結果。UCV-11 要求的同 SHA 跨渠道 DB／API／worker
+log、provider receipt、operation receipt 與負向證據，本卡沒有取得。
+
+## UI-01～23 對照
+
+| 需求 | 現有程式識別／狀態 | 規格旅程關聯（非測試覆蓋） | Node 實測 route/action 或其他實測 | 實際缺件／待驗 |
+| --- | --- | --- | --- | --- |
+| UI-01 | `workspace`；`connect/switchStore/logout/revoke`；`SIGNED_OUT/LOADING/EXPIRED/DENIED` | J-01 | 非 J loop：切店、帳號、案件隔離測試；Python `journey_assertions.py::assert_j01` | 無範圍畫面、導覽、登入元件、手機與真實 session |
+| UI-02 | `onboarding/importSource/retry` | J-01 | J-01：`onboarding/importSource` | 無導入表單、來源讀取 UI、真實能力啟用 |
+| UI-03 | `home/propose` 定義；合法 proposal 進入 `WAITING_INPUT` | J-04、J-11、J-13、J-15 | adapter→WSGI：`test_client.py::test_application_client` 先以四種非法欄位拒絕，`sent.length === 2`（只有 context/home 兩個 GET，零 proposal POST），再送合法 `home/propose`，斷言 receipt 為 `WAITING_INPUT`；鍵盤僅 Python 合成 trace | 無總覽卡片、待辦排序、真實焦點管理；此 adapter 測試不是 J loop、DOM 或 browser |
+| UI-04 | `conversation/text/take-over/return-to-ai/link/unlink` | J-02、04、05、06、07、08、10、14、15 | J-02：`conversation/unlink`；其他列屬規格關聯，未由 J loop 以 conversation 操作 | 無多渠道 Timeline／訊息實際渲染 |
+| UI-05 | `voice/call/interrupt/resume/callback/verify`；`CHECK_ORIGINAL` | J-03、J-04、J-15 | J-03：`voice/interrupt`；J-04：`voice/resume`；Python `accessibility_assertions.py::assert_without_audio`、`test_without_audio_controls.py`（合成） | 無通話、轉接 receipt、audio player 與實機無音訊操作 |
+| UI-06 | `traveler/ask/correct/attach/accept/human/resume` 定義 | J-02、03、05、08 | 非 J loop：`traveler/ask`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無旅客入口、驗身及安全付款返回 UI |
+| UI-07 | `quote/inquire/book/consent/revise/verify` | J-02、03、05、06、07、09 | J-05：`quote/consent`；其餘為規格關聯 | 無報價畫面、正式價格／庫存來源與付款接續 |
+| UI-08 | `package/compare/select/consent/followUp` | J-06、07、09 | J-09：`package/consent` | 無四分項明細、期限與部分確認元件 |
+| UI-09 | `aftercare/refund/change/cancel/complain/redeliver`；未知時查核 | J-05、07、08、10 | J-07：`aftercare/change`；J-08：`aftercare/redeliver`；J-10：`aftercare/cancel` | 無售後／客訴畫面及退款／通知實際狀態 |
+| UI-10 | `works/schedule/pause/resume/stopSchedule` 定義 | J-11 | 非 J loop：`works/schedule`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version`。J-11 另為 `work/stop` | 無工作清單、篩選、排程控制與資料來源 |
+| UI-11 | `work/verify/report/stop/take-over/return-to-ai`；`SUBMITTING/RECEIVED/CHECK_ORIGINAL` | J-03、04、05、06、07、08、09、10、11、12、13、15、16 | J-11：`work/stop`；J-15：`work/take-over`；另 adapter→WSGI 的 `test_client.py::test_application_client` 讀 `work`，以 `input` 補件，再以 `request-decision` 轉入可提交決策；Python `assert_j11/assert_j15` 是合成 trace | 無工作詳情、分項結果或真實停復操作；adapter sequence 不等於 injected-domain J loop 或 UI runtime |
+| UI-12 | `decision/choose/clarify/alternative`；adapter 的 `request-decision/submit` | J-06、07、09、10、11、12、15 | J-06：injected-domain `decision/choose`；另 adapter→WSGI 的 `test_client.py::test_application_client` 取得服務端 options、拒絕 fake option，並以服務端 revision／payload hash／nonce 提交 `submit` 至 `RUNNING`（與 injected `decision/choose` 分開）；Python `assert_mobile_decision`／`test_mobile_decision_controls.py`（合成） | 無決策卡 DOM、實機小螢幕與觸控驗證 |
+| UI-13 | `metrics/explain/improve`；`PARTIAL` | J-12、13 | J-12：`metrics/improve`；非 J loop 有缺資料投影 | 無四面向儀表板、口徑圖表或更新失敗畫面 |
+| UI-14 | `plan/compare/adjust/delegate/defer` | J-12、13 | J-13：`plan/delegate` | 無方案比較／授權內執行元件 |
+| UI-15 | `outcomes/recalculate/followUp` 定義 | J-12、13 | 非 J loop：`outcomes/recalculate`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無成效期間、樣本與歸因限制呈現 |
+| UI-16 | `knowledge/correct/supplement/withdraw` 定義 | J-01、02、14 | 非 J loop：`knowledge/correct`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無理解差異、範圍與衝突 UI |
+| UI-17 | `source/reread/withdraw/replace` 定義 | J-02、05、12、14 | J-14：`source/withdraw` | 無來源版本、撤回與在途影響畫面 |
+| UI-18 | `relationships/compare/report/correct` 定義 | J-01、02、06、08、09、14 | 非 J loop：`relationships/report`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無關係圖、文字替代與錯誤關聯修正 UI |
+| UI-19 | `connection/connect/renew/inspect/reconcile`；`CAPABILITY_UNAVAILABLE` | J-01、03、11、16 | J-16：`connection/renew` | 無能力矩陣、恢復流程、真實帳號權限證據 |
+| UI-20 | `rules/preview/save/pause/withdraw` 定義 | J-01、10、11、14、16 | 非 J loop：`rules/preview`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無持續授權規則、衝突與效期 UI |
+| UI-21 | `settings/permissions/export/erase/notify/dispute` 定義 | J-03、14、15、16 | 非 J loop：`settings/dispute`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無設定頁、稽核、費用或資料匯出 UI |
+| UI-22 | `support/verify/resume/redeliver/open` 定義 | J-04、16 | 非 J loop：`support/open`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無維運／支援視圖、重啟與受控支援證據 |
+| UI-23 | `search`、`notifications/markRead/snooze`；`back()` focus fallback | J-04、16 | 非 J loop：搜尋／通知返回、晚到資料不搶焦；`notifications/markRead` 只在群組可讀寫測試 | 無搜尋／通知中心、深連結、已讀與完成分離 UI |
+
+## J-01～16 對照
+
+此表沒有把 loop 的 mock receipt 當作旅程完成。`interaction.test.mjs` 的每列只證明：
+控制器把該 route/action 交給 injected domain 一次、收到後續 read projection，且 stale
+token 不可再次提交。`partial` 分支也只是一筆合成資料。
+
+| 旅程 | Node 實測 route／action | Python 合成斷言（均為 NOT RUN） | 未證明的必要部分 |
+| --- | --- | --- | --- |
+| J-01 | `onboarding/importSource` | `journey_assertions.py::assert_j01` | 真實來源、範圍、能力與演練／啟用 |
+| J-02 | `conversation/unlink` | `contact_journey_assertions.py::assert_j02` | 渠道收件、身分驗證、查單與對客送達 |
+| J-03 | `voice/interrupt` | `contact_journey_assertions.py::assert_j03`；無音訊另見 `accessibility_assertions.py::assert_without_audio` | 語音媒體、舊操作查核、真實轉錄與重新報價 |
+| J-04 | `voice/resume` | `contact_journey_assertions.py::assert_j04` | 斷線、真人接通 receipt、回撥與通知 |
+| J-05 | `quote/consent` | `fulfillment_journey_assertions.py::assert_j05` | 住宿庫存／付款、預訂與行前通知 |
+| J-06 | `decision/choose` | `fulfillment_journey_assertions.py::assert_j06` | 交通供應、期限、替代方案與旅中異動 |
+| J-07 | `aftercare/change` | `fulfillment_journey_assertions.py::assert_j07` | 天候、場次、名額與接送的正式來源結果 |
+| J-08 | `aftercare/redeliver` | `fulfillment_journey_assertions.py::assert_j08`；`test_j08_contact_denial.py` | 票券發行／送達 receipt、聯絡驗證 |
+| J-09 | `package/consent` | 無對應 `assert_j09`；**未測 Python 合成旅程** | 四供應商回執、支付、部分確認與期限 |
+| J-10 | `aftercare/cancel` | `aftercare_journey_assertions.py::assert_j10` | 原路退款、通知、Complaint 分離與結案 |
+| J-11 | `work/stop` | `journey_assertions.py::assert_j11`；`recurring_authorization_assertions.py::assert_recurring_authorization` | 跨渠道寫入、UNKNOWN 查回、人工回報與停止的實際 side effect |
+| J-12 | `metrics/improve` | `improvement_journey_assertions.py::assert_j12` | Revenue／Profit 來源、成本口徑與成效資料 |
+| J-13 | `plan/delegate` | `improvement_journey_assertions.py::assert_j13` | Operations／Customer 資料、渠道更新及歸因 |
+| J-14 | `source/withdraw` | `source_recovery_assertions.py::assert_j14` | 記憶範圍、來源撤回、歷史責任與權限 |
+| J-15 | `work/take-over` | `journey_assertions.py::assert_j15`；`handoff_revocation_assertions.py::assert_handoff_revocation` | 真實 owner lease、人工／AI fencing、讀回與渠道交還 |
+| J-16 | `connection/renew` | `source_recovery_assertions.py::assert_j16` | 帳號／授權恢復、費用紀錄、受影響工作接續 |
+
+## 可重跑的操作判定
+
+下列步驟是對現有合成觀測的可重跑檢查；不是瀏覽器操作腳本。執行時不啟動服務。
+
+| 需求 | 步驟 | 預期結果 | 覆蓋界線 |
+| --- | --- | --- | --- |
+| 手機決策（UI-12） | `python3 -m pytest tests/full_v1_interaction/test_accessibility_assertions.py tests/full_v1_interaction/test_mobile_decision_controls.py -q` | 有效控制項可操作；授權到期、切店或晚到結果後，決策內容與 controls 清空 | 合成 trace，無 viewport、DOM、觸控或螢幕閱讀器 |
+| 鍵盤焦點（UI-03/12） | `python3 -m pytest tests/full_v1_interaction/test_accessibility_assertions.py tests/full_v1_interaction/test_draft_focus_identity.py -q` | 關閉後回 trigger 或 fallback；通知晚到不搶草稿焦點 | 合成 focus target，非真實 tab order／瀏覽器焦點 |
+| 無音訊操作（UI-05） | `python3 -m pytest tests/full_v1_interaction/test_accessibility_assertions.py tests/full_v1_interaction/test_without_audio_controls.py -q` | `audio_available=False` 時仍見文字 transcript、結果及「查核保留」；通話結束不標完成 | 無音訊裝置／轉錄、沒有真實 player 或輔助科技 |
+| 縮放（V1-AT-060） | 在桌面及窄螢幕各開啟必要決策、鍵盤操作和無音訊替代；瀏覽器縮放依序設為 `100%`、`200%`、`400%`，重做選項檢閱／送出或返回 | 原因、證據摘要、完整選項與目前焦點仍可辨識及操作；不以水平捲動或只靠顏色隱藏資訊 | **NOT RUN**：現有無 DOM／browser／代表尺寸；規格 §10.2 僅要求列為待驗，不可由合成 trace 推定 |
+| 16 J 指定 route/action | `node --test tests/full_v1_interaction/interaction.test.mjs` | 每個 J 的指定 domain command 只送一次，正常與 partial read projection 可被 controller 讀取 | injected domain、非 HTTP service／browser／外部 connector；**不是 23 UI 的 Node 實跑** |
+
+## UCV-10／UCV-11 差距與證據狀態
+
+| 規格項 | 現有靜態依據 | 本卡結論 |
+| --- | --- | --- |
+| UCV-10 統一真人工作台與 Timeline | `Interaction` 有 `take-over/return-to-ai`、草稿隔離與 `back()`；`assert_j15` 模擬 owner 競爭 | **未完成／待實作驗證**：沒有由 event log 重建的 Timeline、header、audio consent／role／purpose／retention 控制、電話轉接 connected evidence 或真正元件 |
+| UCV-11 跨渠道 E2E 與競態／故障 | J-01/J-11/J-15 合成序列及 16 條 injected-domain loop | **未完成／待同版整合驗收**：沒有同 SHA DB migration、API/worker log、channel event ID、provider／operation receipt；不得用本地 unit pass 認列 12 項情境 |
+| V1-AT-047（手機必要事項） | 規格 §11.3：手機可看原因、證據摘要及作出具體決定；現有合成 `assert_mobile_decision` 有同三類欄位 | **未認列／NOT RUN**：實機以手機開啟必要決策，核對原因、證據摘要及選項完整可見並可作出一項具體決定；現有僅合成 trace，無 viewport／觸控／真實決策結果 |
+| V1-AT-060（鍵盤、手機、縮放、無音訊） | 規格 §11.3；合成 `assert_keyboard_focus`、`assert_mobile_decision`、`assert_without_audio`；本文件的 100/200/400% 步驟 | **未認列／NOT RUN**：鍵盤逐 Tab 到關鍵動作、關閉後焦點回 trigger/fallback；手機重驗完整原因與具體決定；於 100/200/400% 重做；關閉／不可用音訊時核對 transcript、結果與「查核保留」。沒有 browser、裝置、audio 或輔助科技證據 |
+
+## 退修修正與複驗（候選 `469fd81a4270dbd1460731b27e88f827533ed82d`）
+
+| Finding／驗收項 | 原始碼／規格依據與修正位置 | 舊版問題 → 修正版結論 | 命令、結果與證據 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| ① V1-AT-047／060 的手機、鍵盤、縮放與無音訊 | 規格 `google-design-specification.md` §10.2、§11.3（V1-AT-047、060）；本文件「可重跑」及 UCV 表 | 舊候選無縮放操作／倍率，且將 047／060 合併成真人接手或外部語音待驗；修正版分列 047 的手機原因／證據摘要／決策，及 060 的鍵盤／手機／100%・200%・400% 縮放／無音訊 | 本文件靜態逐列核對；browser 實機命令不在 VM 執行，結果 `NOT RUN` | 沒有 DOM、代表尺寸、browser、裝置、audio 或輔助科技；不得認列驗收 |
+| ② UI-01～23 與 J-01～16 Node 映射 | `tests/full_v1_interaction/interaction.test.mjs:26-96` 的 `journeys` loop；本文件兩張對照表 | 舊候選以規格關聯寫成 J loop 覆蓋（例如 J-11→UI-10、J-04→UI-03/UI-22）；修正版逐列列出唯一實測 route/action，其他標為規格關聯、非 J loop 或未測 | `node --test tests/full_v1_interaction/interaction.test.mjs`；結果見本文件「本次執行結果記錄」 | injected domain；非 23 UI runtime／browser／外部 connector |
+| ③ Python 檔名與合成斷言範圍 | `test_without_audio_controls.py`；`contact_journey_assertions.py::assert_j02-04`、`fulfillment_journey_assertions.py::assert_j05-08`、`aftercare_journey_assertions.py::assert_j10`、`improvement_journey_assertions.py::assert_j12-13`、`source_recovery_assertions.py::assert_j14/j16` | 舊候選引用不存在的 `test_without_audio.py`，且未逐條標記合成 assertion；修正版改正檔名並在 J 表分列每個函式／J-09 缺件 | `python3 -m pytest tests/full_v1_interaction -q`；本 VM 結果 `NOT RUN`（缺 `pytest`），不得以讀碼當 pass | 合成 trace 不呼叫正式 UI／API；本 VM 無 pytest，未安裝替代依賴 |
+
+## 第二輪退修修正與複驗（候選 `5d99886caac8675ae4f2273c26fdfd34843edf32`）
+
+本節保留上一節候選 `469fd81a4270dbd1460731b27e88f827533ed82d` 的定位，再針對
+`5d99886caac8675ae4f2273c26fdfd34843edf32` 的同一張 UI 表複驗。修正邊界僅為本文件
+的「規格旅程關聯」與「Node 實測」文字；不修改 `clients/` 或 `tests/`，也不把非 J
+loop 的群組測試擴稱為完整旅程或可渲染 UI 證據。
+
+| Finding／驗收項 | 舊候選精確定位與實際路徑 | 本次修正／複驗結論 | 命令、結果與證據 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| ②a 非 J loop route/action 被標為「未測」 | `5d99886` 的本檔 UI-06、10、15、16、18、20～22（舊 L36、40、45、46、48、50～52）稱未測；但 `interaction.test.mjs:269-292` 逐項呼叫 `Interaction.open`→`edit`→`submit`（`clients/full_v1/interaction.mjs:126,193,203,228`）→`application.mjs:151` injected `domain.command`，並驗必要欄位、未授權 action、`body`、`version` | 改列實測 `traveler/ask`、`works/schedule`、`outcomes/recalculate`、`knowledge/correct`、`relationships/report`、`rules/preview`、`settings/dispute`、`support/open`；保留它們是**非 J loop**，不推論對應 J 全旅程、23 UI、HTTP 或 browser | `node --test --test-name-pattern='其餘群組可讀寫' tests/full_v1_interaction/interaction.test.mjs`；本輪結果見「本次執行結果記錄」 | injected domain；未跑真實 HTTP／DOM／裝置／外部渠道 |
+| ②b UI↔J 規格集合失準 | `5d99886` 的 UI-04 漏 J-06、UI-12 漏 J-10，UI-11 以 `J-03～16` 多列 J-14；權威來源為 `google-design-specification.md` §8 的 J-06 L644、J-10 L712、J-14 L780 與完整 16 條「對應畫面」集合 | UI-04 改含 J-06；UI-12 改含 J-10；UI-11 改為 J-03、04、05、06、07、08、09、10、11、12、13、15、16，明確排除 J-14。其餘 20 列反向以 §8 逐列核對 | 文件靜態反向比對 §8 的 16 組集合與本表 23 列；結果見「本次執行結果記錄」 | 這是規格映射完整性；不是 UI／旅程完成證據 |
+| ②c 047／060 章節引用 | `5d99886` 的本檔 UCV 表與上輪修正表曾指 `§11.2`；`google-design-specification.md:978` 起為 §11.3，V1-AT-047/060 在 L1031、L1044 | 對應表及上輪修正表一律改為 §11.3；§10.2 保留為操作／可及性設計要求的來源 | 文件靜態核對規格標題與行號；結果見「本次執行結果記錄」 | browser／實機檢查仍為 `NOT RUN` |
+
+## 本次執行結果記錄
+
+原設計基線為 `origin/dev` 的 `61c0ff952063e26030b0a564e5817e04431f4393`。下列
+Node 與 repository checks 已在本輪退修文件寫入後重新執行；最終 candidate SHA 以
+交接時 Git 的完整 SHA 為準。
+
+| 檢查 | 命令／版本 | 結果 | 證明與限制 |
+| --- | --- | --- | --- |
+| 第二輪最小重現 | `node --test --test-name-pattern='其餘群組可讀寫' tests/full_v1_interaction/interaction.test.mjs` | `PASS`，exit 0，1 pass／0 fail | 直接覆蓋第二輪退修所列八個 non-J route/action 的 read／缺欄拒絕／未授權拒絕／`edit`／`submit`／`body`／`version`；不含完整旅程或 UI runtime |
+| Node controller 旅程 | `node --test tests/full_v1_interaction/interaction.test.mjs`；Node 既有系統版本 | `PASS`，exit 0，48 pass／0 fail（第二輪修正後重跑） | 每條 J-01～16 各有正常與例外 injected-domain case，另有切店、焦點、stale token、UNKNOWN 與 route 測試；不含 UI runtime／外部 I/O |
+| adapter→WSGI 操作契約 | `/tmp/fv1-recovery-canary-review-venv/bin/python -m pytest tests/full_v1_interaction/test_client.py::test_application_client -vv`；Python `3.12.3`、pytest `8.3.4`、psycopg `3.2.3`、Node `v24.22.3` | `PASS`，exit 0；`test_application_client` 1 passed（執行整份 `test_client.py` 時為 2 passed／23 個既有 `jsonschema.RefResolver` deprecation warnings） | Node adapter 經 Python `call()` 直接進 WSGI，驗證範圍見 [application review](application-review.md)；非 listener、production repository、DB 或 UI。系統 `/usr/bin/python3` 沒有 pytest，故不把無 venv 命令列為通過 |
+| Node journey 重跑（pytest wrapper 為 `test_interaction_journeys`） | `node --test tests/full_v1_interaction/interaction.test.mjs`；Node `v24.22.3` | `PASS`，exit 0，48 pass／0 fail；同一輪以 pytest 跑 `test_interaction_journeys` 亦為 1 passed | injected domain 層；不是 adapter→WSGI、HTTP service、browser 或外部 connector |
+| 文件連結、原始檔與 prototype syntax | `python3 scripts/validate_repository.py` | `PASS`，exit 0；12 original files、1091 local links、5 JavaScript syntax checks（本輪重跑） | 此檢查明示不驗 browser UI、accessibility、DB、backend、external provider 或 deployment |
+| UI/J 編號靜態核對 | 本文件兩張對照表及 `google-design-specification.md` §7、§8 | `PASS`（人工逐列比對） | UI-01～23 與 J-01～16 全列；這是文件完整性，不是畫面或旅程驗收 |
+
+Google 設計、真實連結／尺寸／設計版本、browser、裝置、audio、DB、API、worker、
+provider 和正式驗收仍為 `NOT RUN`，需由擁有相應環境的後續工作留下同 SHA 證據。
+
+## DEV-2 補驗接回點
+
+本卡新增的 [application review](application-review.md) 已把先前表格沒有逐項列出的
+正式 adapter→WSGI 交界拆開：四種非法 proposal 欄位零 `POST`、有效 proposal 的
+`WAITING_INPUT`、決策 options、revision／payload hash／nonce／idempotency key 綁定、
+提交後 `RUNNING`，以及 partner／traveler 的可讀投影與 traveler 對 merchant work
+`DENIED`（明記該次在 adapter `requireAccess` 即攔截，無該次 WSGI GET）。本機 Node
+`v24.22.3` 的 controller suite 為 48 pass；具 pytest 的既有 venv 以同一工作樹實跑
+`test_application_client`（adapter→WSGI）為 1 passed，整份 `test_client.py` 則由該項與
+`test_interaction_journeys`（Node wrapper）構成 2 passed；另直測 WSGI
+`test_http_entrypoint.py` 兩項關鍵案例（缺 nonce 403 與旅客投影白名單）為 2 passed。
+系統 `/usr/bin/python3` 沒有 `pytest`，所以只有列出完整 venv 路徑的命令可重跑此結果。
+相同未變更測試 source 的 #311 hosted validate run `50719979396`（commit
+`684c7fc604a9522745b74d9efb6ddc72466c464d`）亦有 `test_application_client`、
+`test_interaction_journeys` 各一項 `PASSED`；它僅作歷史 source 參考，並非本卡新候選的
+CI（待 PR 推送後執行）。Google 設計、完整 Timeline、實機／browser／裝置、真實 DB／provider
+與母卡驗收仍待原卡及後續同 SHA 證據。

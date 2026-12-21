@@ -168,8 +168,9 @@ def test_four_axis_db_sources_dedupe_and_gaps(stores):
             payload={"ai_processing_minutes": 1, "external_wait_minutes": 20, "released_minutes": 12},
             occurred_at=created,
         )
+        human_cost_id = _uid()
         billing_repository.record_operational_cost(
-            conn, tenant_id=t_a, cost_id=_uid(), case_id=c_rescued, order_id=None,
+            conn, tenant_id=t_a, cost_id=human_cost_id, case_id=c_rescued, order_id=None,
             business_key=f"cost:{w_rescued}:human", request_hash="2" * 64, cost_kind="HUMAN",
             outcome="SUCCEEDED", cost_status="ACTUAL", manual_remediation=True,
             quantity="10", unit="minute", amount_minor_units=50, currency="TWD",
@@ -199,7 +200,10 @@ def test_four_axis_db_sources_dedupe_and_gaps(stores):
         assert rev_twd["numerator"]["value"] == 1000
         assert rev_twd["denominator"]["value"] == 1
         prof_twd = next(r for r in obs if r["metric_key"] == "known_cost_contribution" and r["numerator"]["currency"] == "TWD")
-        assert prof_twd["numerator"]["value"] == 900  # 1000 - 100 known commission
+        assert prof_twd["numerator"]["value"] == 850  # 1000 - 100 known commission - 50 non-order human remediation
+        assert prof_twd["numerator"]["known_cost"] == 150  # 100 commission + 50 HUMAN/ACTUAL counted once
+        assert prof_twd["denominator"]["value"] == 1
+        assert prof_twd["coverage"]["non_order_cost_source_ids"] == [human_cost_id]
         assert prof_twd["coverage"]["missing_costs"] == {"fulfillment": 1, "model": 1}
 
         ops_row = next(r for r in obs if r["metric_key"] == "fully_automated_rate")
