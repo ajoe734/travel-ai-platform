@@ -2,7 +2,34 @@
 
 2026-12-21 · FV1-INTEGRATE-THREAD-DEV-2-UNBLOCK-PLANNING-DECISION · Codex 提交，Codex2 獨審
 
-## 決策與接回條件
+## 最終決策與父卡狀態
+
+共用收據回歸已由 [#346](https://github.com/ajoe734/travel-ai-platform/pull/346)
+合入 dev（`e6bb498621d2ebe87a4a95e8faa2c897306bafa0`）。HTTP 重播契約維持原樣。
+父卡 [#318](https://github.com/ajoe734/travel-ai-platform/pull/318) 已合併，機器狀態為
+`done`。下方舊版的 blocked、指派與重送條件均已解除。父卡不重開、不重送。
+FV1-INTEGRATE-THREAD 可直接引用下列重連與撤權證據核對 `application_path`、
+`environment_isolation`，渠道及真實環境仍須另驗。
+
+- `connectors/idempotency.py` 的 `IdempotencyStore.update_result` 預設
+  `update_external_reference=False`，只更新結果，保留原 `external_reference` 與
+  `created_count`。語音 gateway 沿用預設值，以原 `execution_ref` 找回派送收據。
+- `connectors/providers/controlled.py` 的 `ControlledProviderAdapter` 在派送與查核後
+  都明示 `update_external_reference=True`，以非空白字串更新參照。
+  `_transport.lookup` 使用紀錄當下的 `external_reference`，UNKNOWN 先查核，不重派。
+
+### 本輪驗收
+
+| 項目 | 證據與結果 | 驗證範圍 |
+| --- | --- | --- |
+| #318 最終交付 | 獨審與 CI 候選 `4197528da4f80b959b6e2bd889594bd78c3e381c` 含 #346，合併為 `59fec887af2c9393648cbdae54dc475c61b560aa` | `git merge-base --is-ancestor` 核對 #346 → 候選及 #318 合併 → 本輪基線均 exit 0。[同版 CI](https://github.com/ajoe734/travel-ai-platform/actions/runs/50749667651) 的 validate、db-repository-tests、db-migration-lifecycle 均成功 |
+| 重連與撤權 | `tests/db/full_v1_application/test_decision_reconnect.py` 的 `test_approved_decision_reconnect_and_revoked_replay` 在批准 200 後重建 Application 與 repository，重播得 409 DECISION_NOT_PENDING，撤銷登入後得 401 SESSION_INVALID。兩次都以 tenant、work 比對原始 `_snapshot`，工作、批准、授權與使用紀錄、GROUP／ACTION 及業務鍵均未變 | [#318 hosted PG](https://github.com/ajoe734/travel-ai-platform/actions/runs/50749667651/job/156603445415) 日誌含該檔，整組 1055 passed、598 warnings。測試檔與本輪基線相同，VM 未另啟 PG |
+| 收據回歸 | 下方舊版最小反例由失敗轉通過，語音契約 56 項通過。以 pytest 執行 `tests/full_v1/connectors/test_controlled_provider_adapter.py`，27 項通過 | 同步基線 `f97b5a8f5a5e5e9c2526fc2cbc60daceb03b3945`，下方兩條 unittest 及 `/tmp/fv1dev2-env/bin/python -m pytest -q tests/full_v1/connectors/test_controlled_provider_adapter.py` 均 exit 0。外部工具及 provider 為模擬 |
+| 規劃交接 | [#328 舊版 validate 失敗](https://github.com/ajoe734/travel-ai-platform/actions/runs/50733586146/job/156552829580)，保留原判斷與分流歷史。本輪只更新本文 | 以 `git diff --check`、兩條相對連結及 `python3 scripts/validate_repository.py` 核對。新版 SHA、推送及 PR head 見 #328 與本卡 handoff，須由 Codex2 重新獨審並取得同版完整 CI |
+
+## 歷史紀錄（#328 舊候選 1e4d3b280a5c6de0c1a9132afa68d431e56d1256）
+
+### 當時決策與接回條件
 
 保留 [#318](https://github.com/ajoe734/travel-ai-platform/pull/318) 已審候選
 `ac5637167c2e9984e32f91590b8e8cb3b2e266d0`，父卡維持 blocked。HTTP 決策重播契約不變。
@@ -22,7 +49,7 @@
 3. #318 合併後另記 merge SHA，將重連與撤權證據接回 FV1-INTEGRATE-THREAD 的
    application_path、environment_isolation。渠道整合及真實環境驗收仍須另驗。
 
-## 收據遺失的觸發條件
+### 收據遺失的觸發條件
 
 `connectors/voice_gateway/boundary.py` 的 `_handle_tool_proposal` 以 execution_ref
 預留派送收據。若工具回傳不同的外部參照，`connectors/idempotency.py:228–230`
@@ -36,7 +63,7 @@
 不可全域取消更新。修復驗收涵蓋成功重播、UNKNOWN 先查核且不重派、同權異內容衝突、
 跨租戶／目錄／會話拒絕、真缺收據拒絕及 provider 查核與快照還原。
 
-## 驗收證據
+### 當時驗收證據
 
 | 項目 | 依據與結果 | 驗證方式與限制 |
 | --- | --- | --- |
