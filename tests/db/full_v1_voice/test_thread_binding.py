@@ -7,7 +7,10 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
+from db import migrate
 from db.repository import case_repository, conversation_repository, db, full_v1
 from db.seeds import full_v1 as seed
 from services.voice.errors import ResumeChallengeRejected, VoiceSessionNotFound
@@ -347,3 +350,66 @@ def test_native_phone_persists_and_replays_without_transport_substitution(conn, 
                 create_with_transport(conn, binding, other)
         assert count(conn) == (1, 1, 1)
         assert case_and_order_count(conn) == before
+
+
+@pytest.fixture
+def voice_upgrade_database(admin_database_url, app_database_url):
+    # 正式 migration 自行 COMMIT，只在獨立空庫驗證降版。
+    name = "voice_upgrade_" + uuid4().hex
+    identifier = sql.Identifier(name)
+    with psycopg.connect(admin_database_url, autocommit=True) as root:
+        root.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(identifier))
+        try:
+            yield (make_conninfo(admin_database_url, dbname=name),
+                   make_conninfo(app_database_url, dbname=name))
+        finally:
+            root.execute(sql.SQL("DROP DATABASE {}").format(identifier))
+
+
+def binding_snapshot(admin):
+    return {
+        table: admin.execute(sql.SQL("SELECT * FROM {} ORDER BY tenant_id, id").format(
+            sql.Identifier(table))).fetchall()
+        for table in ("voice_session", "channel_session", "conversation_thread")
+    }
+
+
+@pytest.mark.parametrize("transport", ("SIP_TRUNK", "PBX_ARI_EXTERNAL_MEDIA"))
+def test_populated_voice_upgrade_and_refused_downgrade(voice_upgrade_database, transport):
+    admin_url, app_url = voice_upgrade_database
+    migrations = migrate.discover_migrations()
+    namespace, actor = uuid4(), uid()
+    north = seed.ids(namespace, "north")
+    with psycopg.connect(admin_url, autocommit=True) as admin:
+        migrate.upgrade(admin, migrations, "0015")
+        with admin.transaction():
+            seed.baseline(admin, namespace)
+            seed.enroll(admin, namespace, actor, "eng02_test_app_user")
+
+        def add_session(kind):
+            with db.connect(app_url) as app, full_v1.store_transaction(
+                app, tenant_id=north["store"], actor_id=actor,
+            ):
+                binding = resolved(app, north["store"], north["case"], provider_ref="drts:" + uid())
+                return binding, create_with_transport(app, binding, kind)["id"]
+
+        add_session("WEBRTC")
+        add_session("SIP_TEST")
+        legacy = binding_snapshot(admin)
+        assert all(len(rows) == 2 for rows in legacy.values())
+        migrate.upgrade(admin, migrations, "0016")
+        assert binding_snapshot(admin) == legacy
+        binding, session_id = add_session(transport)
+        before = binding_snapshot(admin)
+        versions = migrate.applied_versions(admin)
+        assert "0016" in versions
+        with pytest.raises((psycopg.errors.CheckViolation, psycopg.errors.RaiseException)):
+            migrate.downgrade(admin, migrations, "0015")
+        admin.execute("ROLLBACK")
+        assert migrate.applied_versions(admin) == versions
+        assert binding_snapshot(admin) == before
+        with db.connect(app_url) as app, full_v1.store_transaction(
+            app, tenant_id=north["store"], actor_id=actor,
+        ):
+            assert create_with_transport(app, binding, transport)["id"] == session_id
+            assert count(app) == (3, 3, 3)

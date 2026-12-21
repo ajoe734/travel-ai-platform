@@ -44,3 +44,7 @@ e3f05b7ca990c49acb59e423ba16b030b11a08f5 加入 tests/full_v1/voice/test_native_
 該次 DB 1150 passed、2 failed、1 xfailed（test_history_receipt_gap）、0 skipped，退出 1。現有 15 版 migration lifecycle 與非 DB 3945 passed，退出 0。Linux Python 3.12.3 本機 /tmp/fvenv/bin/python -m pytest tests/full_v1/voice -q --disable-warnings 共 164 passed，python3 scripts/validate_repository.py 與 git diff HEAD^ HEAD --check 均退出 0。
 
 待 Supervisor 指派共用檔單一寫入者。下一版 migration 須保留既有資料並允許兩個原生值，含電話資料時降版須拒絕且維持資料及版本。同步 repository-validation.yml 升級與重建版數，重跑上述兩例及含資料降版驗證。未執行真實電信、媒體或部署。
+
+### 含資料升降版回歸（voice_binding）
+
+基線 f933e21324e7c9aef37adca0237498ea6195a94d 的 [PG16 回歸](https://github.com/ajoe734/travel-ai-platform/actions/runs/50791512121) 仍有兩種電話首次寫入失敗。tests/db/full_v1_voice/test_thread_binding.py 新增 test_populated_voice_upgrade_and_refused_downgrade，依目前預計的 0016 版設計。每種原生通話各自使用獨立空庫，先在 0015 透過 app_role 建立 WEBRTC 與 SIP_TEST，再比較升級前後完整 VoiceSession、ChannelSession 及 Thread。寫入原生通話後以 db.migrate.downgrade 嘗試退回 0015，要求拒絕、版本及資料均保留，且可用原識別重播。若 Supervisor 改派其他版號，需同步調整升降版目標。尚缺共用 migration，不能將測試收集成功視為 PG 驗收。
