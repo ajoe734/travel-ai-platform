@@ -199,7 +199,13 @@ class TravelGateway:
         applied = None
         try:
             with self.store.control(route) as (conn, voice):
-                voice.set_recording_status(conn, **route.local(), status=status)
+                # 拒錄時沒有音檔可遮蔽，僅撤回已開啟的逐字稿保存。
+                if decision is RecordingDecision.REVOKED and not retain_transcript:
+                    prior = self.boundary.get_recording_state(**route.gateway())
+                    if prior.decision is RecordingDecision.DECLINED and prior.transcript_retention_allowed:
+                        status = None
+                if status is not None:
+                    voice.set_recording_status(conn, **route.local(), status=status)
                 applied = self.boundary.apply_recording_consent(
                     **route.gateway(), decision=decision, channel_proof=proof,
                     transcript_retention_allowed=retain_transcript)
