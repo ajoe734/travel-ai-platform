@@ -20,6 +20,68 @@ def write(path, obj):
     path.write_text(json.dumps(obj), encoding="utf-8")
 
 
+def reschedule_events(links, refs, simulated):
+    def token():
+        return str(uuid4())
+
+    refs.update({name: token() for name in voice.UCV_REFS})
+    scope = dict(links, schema_version="1.1", subject_id=token(), purpose="BOOK",
+                 resource_id=links["case_id"], owner_revision=0)
+    phone = dict(scope, channel="phone", channel_session_id=token(), owner_epoch=1,
+                 media_source="fixture" if simulated else "pstn", demand_revision=3,
+                 service_date_ref=token())
+    line = dict(scope, channel="line", channel_session_id=token(), owner_epoch=2,
+                demand_revision=4, service_date_ref=token())
+
+    def proposal(digest):
+        return dict(proposal_id=token(), proposal_revision=1, request_hash=digest * 64,
+                    work_id=token(), work_revision=3, quote_id=token(), quote_revision=1,
+                    expires_at="2026-12-25T00:00:00Z", total_currency="TWD",
+                    total_currency_scale_ref="twd-v1", total_amount_minor_units="248000",
+                    price_read_ref=token(), source_id=source, source_revision="rate-1")
+
+    def confirmation(quote, method, digest):
+        evidence = token()
+        return dict(method=method, purpose="BOOKING_QUOTE_CONSENT", response="EXPLICIT_ACCEPT",
+                    target_type="QUOTE", target_id=quote["quote_id"], target_revision=1,
+                    target_hash=digest * 64, confirmation_nonce_id=evidence, evidence_ref=evidence,
+                    decision_id=token())
+
+    source, attempt = token(), token()
+    old, new = proposal("a"), proposal("b")
+    spoken = dict(confirmation(old, "VOICE_CONFIRMATION", "c"), readback_hash="c" * 64)
+    text = confirmation(new, "TEXT_CONFIRMATION", "d")
+    quoted, changed, repriced, order = token(), token(), token(), token()
+    operation = dict(line, operation="book", business_key="booking.create:" + new["quote_id"],
+                     task_id=refs["operation_receipt"], order_id=order,
+                     confirmation_ref=text["evidence_ref"], decision_id=text["decision_id"],
+                     target_hash=text["target_hash"], proposal_event_id=repriced,
+                     **{k: new[k] for k in ("proposal_id", "proposal_revision", "request_hash",
+                                            "work_id", "work_revision", "quote_id", "quote_revision")})
+    return [
+        dict(phone, event_id=quoted, event_type="phone_quote", sequence=1,
+             proposal=old, confirmation=spoken),
+        dict(line, event_id=changed, event_type="date_change", sequence=2,
+             quote_event_id=quoted, prior_demand_revision=3, prior_service_date_ref=phone["service_date_ref"],
+             invalidated=dict(proposal_id=old["proposal_id"], proposal_revision=old["proposal_revision"],
+                              request_hash=old["request_hash"], quote_id=old["quote_id"], work_id=old["work_id"],
+                              decision_id=spoken["decision_id"], turn_id=spoken["evidence_ref"],
+                              target_hash=spoken["target_hash"], turn_status="SUPERSEDED",
+                              booking_confirmation=None, negative_result_ref=refs["negative_result"])),
+        dict(line, event_id=new["price_read_ref"], event_type="read_offer", sequence=3,
+             change_event_id=changed, api_log_ref=refs["api_log"], purpose_of_read="PRICE",
+             **{k: new[k] for k in ("source_id", "source_revision", "total_currency",
+                                    "total_currency_scale_ref", "total_amount_minor_units")}),
+        dict(line, event_id=repriced, event_type="line_quote", sequence=4,
+             proposal=new, confirmation=text),
+        dict(operation, event_id=refs["operation_receipt"], event_type="accepted", sequence=5,
+             status="ACCEPTED", evidence_ref=attempt),
+        dict(operation, event_id=attempt, event_type="result", sequence=6,
+             status="SUCCEEDED", evidence_ref=refs["provider_receipt"],
+             worker_log_ref=refs["worker_log"], booking_calls=1, orders_created=1),
+    ]
+
+
 def bundle(directory, simulated=False):
     matrix = shared.read_matrix(require_index=True)
     rows = []
@@ -69,6 +131,8 @@ def bundle(directory, simulated=False):
                 total_currency_scale_ref="twd-connector-v1", source_id="source-a",
                 source_revision="rev-2", source_hash="d" * 64, citation="citation-a")
             line["line_query"] = dict(phone["phone_quote"], quote_event_id=phone["event_id"])
+        if key == "UCV-AT-003":
+            data["events"] = reschedule_events(links, refs, simulated)
         if key == "UCV-AT-004":
             refs.update({name: str(uuid4()) for name in voice.UCV_REFS})
             data["events"] = []
