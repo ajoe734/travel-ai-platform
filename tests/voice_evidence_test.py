@@ -100,6 +100,34 @@ def bundle(directory, simulated=False):
                      handoff_attempt_ref="handoff-a", accepted_evidence_ref="claim-a",
                      connected_evidence_ref=refs["provider_receipt"], expires_at="2026-12-21T12:01:00Z"),
             ]
+        if key == "UCV-AT-008":
+            phone = dict(data["events"][1], transfer_id="handoff-a", reply_owner_epoch=7)
+
+            def step(role, sequence, **fields):
+                return dict(phone, event_type=role, event_id=f"id-{role}", sequence=sequence) | fields
+
+            reads = ("updates", "sources", "authorization", "work", "receipts")
+            work = dict(work_id="work-a", work_revision=3, status="RUNNING")
+            source = dict(source_id="source-a", source_revision="rev-2")
+            data["events"] = [
+                step("CLAIM", 1, state="HUMAN_ACTIVE", source="PBX", actor_id="staff-a",
+                     prior_ai_ref="assistant-a", accepted_evidence_ref="claim-a",
+                     connected_evidence_ref=refs["provider_receipt"]),
+                step("HUMAN_RESPONSE", 2, actor_kind="EMPLOYEE", actor_id="staff-a"),
+                step("source_change", 3, **source, previous_revision="rev-1"),
+                step("open_work", 4, **work),
+                step("RETURN", 5, reply_owner_epoch=8, state="AI_RESUME_PENDING",
+                     actor_id="staff-a", claim_event_id="id-CLAIM"),
+                step("updates", 6, reply_owner_epoch=8, latest_event_id="id-HUMAN_RESPONSE"),
+                step("sources", 7, reply_owner_epoch=8, **source, change_event_id="id-source_change"),
+                step("authorization", 8, reply_owner_epoch=8, identity_grant_ref="grant-a"),
+                step("work", 9, reply_owner_epoch=8, **work, work_event_id="id-open_work"),
+                step("receipts", 10, reply_owner_epoch=8, receipt_ref=refs["operation_receipt"]),
+                step("RESUME", 11, reply_owner_epoch=9, state="AI_ACTIVE", actor_id="assistant-a",
+                     return_event_id="id-RETURN", **{f"{name}_read": f"id-{name}" for name in reads}),
+                step("human_owner_released", 12, owner_epoch=3, reply_owner_epoch=9,
+                     refreshed_state_ref="id-RESUME", human_actor_ref="staff-a"),
+            ]
         if key == "UCV-AT-011":
             line = data["events"][0]
             web = dict(line, channel="web", channel_session_id="web", owner_epoch=2)
