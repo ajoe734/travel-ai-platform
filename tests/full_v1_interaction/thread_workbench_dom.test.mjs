@@ -956,6 +956,159 @@ test('P0 human_workflow：claim 送出後回應遺失（逾時），owner 從查
   assert.ok(!x.e('threadApp').innerHTML.includes('confirm-take-over-btn'), '放棄後確認畫面應該收起');
 });
 
+// --- Codex 十三輪獨審重現（P0 human_workflow）：claim 弱證據確定生效、呈現確認畫面等待真人
+//     明確點擊確認期間，真人切去查看引用／送達收據／錄音子頁；這段導覽不會經過
+//     maybeContinueWork()（只有 recheck／claim／release 的呼叫路徑才會跑到那裡），單純是
+//     open(threadAudio/threadCitations/threadReceipts) 再 back() 重新整理資料、重新呼叫
+//     render()。伺服器上的活動 Work／Case／Owner／epoch／狀態在這段等待期間被別的操作改變後，
+//     返回若只比對身分與 Thread 本身（修正前的 render()），確認按鈕仍會原樣呈現，真人點下去
+//     送出的會是一次用舊接手原因、對著一個已經不相關的 Work 送出的真正 work.take-over 寫入。
+//     以下共用的建置／到達確認畫面兩個 helper 複用自前面 686、919 行兩個既有測試的夾具與
+//     server 路由設定，差異只在於到達確認畫面之後再額外做哪一步變動。 ---
+function buildClaimPendingServer() {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
+    ownership: { ...timelineFixture().header.ownership, state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' },
+      owner_epoch: 2, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null } } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/claim', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' }, owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: true } } };
+    throw new TypeError('response lost');
+  });
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  srv.addRoute('/v1/workbench/works/w2/status', () => json({ work_id: 'w2', status: 'BOOKING', work_type: 'BOOKING' }));
+  const takeOverCalls = {};
+  srv.addRoute('/v1/workbench/works/w1/take-over', () => { takeOverCalls.w1 = (takeOverCalls.w1 || 0) + 1; return json({ accepted: true }); });
+  srv.addRoute('/v1/workbench/works/w2/take-over', () => { takeOverCalls.w2 = (takeOverCalls.w2 || 0) + 1; return json({ accepted: true }); });
+  return { srv, takeOverCalls };
+}
+
+async function reachTakeOverConfirmation(srv) {
+  const { x, m } = await openThread(srv);
+  x.e('take-over-reason').value = 'inbox';
+  x.click('claim');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+  x.click('recheck');
+  await flush();
+  x.click('recheck');
+  await flush();
+  assert.ok(x.e('threadApp').innerHTML.includes('confirm-take-over-btn'), '查核確定生效後應先呈現確認畫面');
+  return { x, m };
+}
+
+test('P0 human_workflow：claim 等待真人確認期間切去查看錄音子頁，伺服器活動 Work 由 w1 換成 w2，返回 Thread 後必須撤銷舊確認並提示真人（不得對已經不是目前活動 Work 的 w1 送出 work.take-over，也不把舊接手原因套到新的 w2 上）', async () => {
+  const { srv, takeOverCalls } = buildClaimPendingServer();
+  const { x, m } = await reachTakeOverConfirmation(srv);
+
+  x.click('view-audio');
+  await flush();
+  // 另一位員工在真人等待確認期間把這個 Thread 的活動 Work 從 w1 換成了 w2（伺服器端單一次真實寫入）。
+  srv.served = { ...srv.served, header: { ...srv.served.header, active_work: { tenant_id: 'A', id: 'w2' } } };
+  x.click('back');
+  await flush();
+
+  assert.equal(m.ui.state.data.header.active_work.id, 'w2', '返回後應讀到最新的 w2');
+  assert.ok(!x.e('threadApp').innerHTML.includes('confirm-take-over-btn'),
+    'Work 已經換成別筆，舊的接手確認必須撤銷，不能繼續呈現確認按鈕');
+  assert.ok(x.e('threadApp').innerHTML.includes('已自動撤銷'), '應提示真人舊確認已撤銷');
+  assert.equal(takeOverCalls.w1 ?? 0, 0, '不得對已經不是目前活動 Work 的 w1 送出 work.take-over');
+  assert.equal(takeOverCalls.w2 ?? 0, 0, '也不能把舊的接手原因悄悄套到新的 w2 上');
+});
+
+test('P0 human_workflow：claim 等待真人確認期間切去查看送達收據子頁，伺服器活動 Case 由 case-1 換成別的 Case，返回後必須撤銷舊確認，不得送出 work.take-over（Case 側對稱案例）', async () => {
+  const { srv, takeOverCalls } = buildClaimPendingServer();
+  const { x } = await reachTakeOverConfirmation(srv);
+
+  x.click('view-receipts');
+  await flush();
+  srv.served = { ...srv.served, header: { ...srv.served.header, active_case: { tenant_id: 'A', id: 'case-2' } } };
+  x.click('back');
+  await flush();
+
+  assert.ok(!x.e('threadApp').innerHTML.includes('confirm-take-over-btn'), 'Case 已經換成別筆，舊的接手確認必須撤銷');
+  assert.equal(takeOverCalls.w1 ?? 0, 0, 'Case 不符，不得送出 work.take-over');
+});
+
+test('P0 human_workflow：claim 等待真人確認期間切去查看引用子頁，伺服器 Owner 換成別人（owner_epoch／狀態未變），返回後必須撤銷舊確認，不得送出 work.take-over（owner 側對稱案例：確認當下記下的是 staff-1，不是 priorOwnerId）', async () => {
+  const { srv, takeOverCalls } = buildClaimPendingServer();
+  const { x } = await reachTakeOverConfirmation(srv);
+
+  x.click('view-citations');
+  await flush();
+  srv.served = { ...srv.served, header: { ...srv.served.header,
+    ownership: { ...srv.served.header.ownership, owner: { tenant_id: 'A', id: 'staff-9' } } } };
+  x.click('back');
+  await flush();
+
+  assert.ok(!x.e('threadApp').innerHTML.includes('confirm-take-over-btn'), 'Owner 已經換成別人，舊的接手確認必須撤銷');
+  assert.equal(takeOverCalls.w1 ?? 0, 0, 'Owner 不符，不得送出 work.take-over');
+});
+
+test('P0 human_workflow：claim 等待真人確認期間，另一次操作把 owner_epoch 再推進一次（狀態仍是 HUMAN_ACTIVE），返回後必須撤銷舊確認，不得送出 work.take-over（epoch 側對稱案例）', async () => {
+  const { srv, takeOverCalls } = buildClaimPendingServer();
+  const { x } = await reachTakeOverConfirmation(srv);
+
+  x.click('view-audio');
+  await flush();
+  srv.served = { ...srv.served, header: { ...srv.served.header,
+    ownership: { ...srv.served.header.ownership, owner_epoch: srv.served.header.ownership.owner_epoch + 1 } } };
+  x.click('back');
+  await flush();
+
+  assert.ok(!x.e('threadApp').innerHTML.includes('confirm-take-over-btn'), 'epoch 已經被別的操作再推進一次，舊的接手確認必須撤銷');
+  assert.equal(takeOverCalls.w1 ?? 0, 0, 'epoch 不符，不得送出 work.take-over');
+});
+
+test('P0 human_workflow：claim 等待真人確認期間，Thread 的 ownership 狀態已經不再是 HUMAN_ACTIVE，返回後必須撤銷舊確認，不得送出 work.take-over（狀態側對稱案例）', async () => {
+  const { srv, takeOverCalls } = buildClaimPendingServer();
+  const { x } = await reachTakeOverConfirmation(srv);
+
+  x.click('view-receipts');
+  await flush();
+  srv.served = { ...srv.served, header: { ...srv.served.header,
+    ownership: { ...srv.served.header.ownership, state: 'AI_RESUME_PENDING' } } };
+  x.click('back');
+  await flush();
+
+  assert.ok(!x.e('threadApp').innerHTML.includes('confirm-take-over-btn'), '狀態已經不再是 HUMAN_ACTIVE，舊的接手確認必須撤銷');
+  assert.equal(takeOverCalls.w1 ?? 0, 0, '狀態不符，不得送出 work.take-over');
+});
+
+test('P0 human_workflow／access_controls：claim 等待真人確認期間伺服器撤權（403 SCOPE_DENIED），畫面必須回到登入提示並撤銷舊確認，不得送出 work.take-over', async () => {
+  const { srv, takeOverCalls } = buildClaimPendingServer();
+  const { x, m } = await reachTakeOverConfirmation(srv);
+
+  const originalFetch = srv.fetchSession;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/timeline') return json({ code: 'SCOPE_DENIED' }, 403);
+    return originalFetch(path, options);
+  };
+  x.click('recheck');
+  await flush();
+
+  assert.equal(m.ui.state.phase, 'DENIED');
+  assert.ok(!x.e('threadApp').innerHTML.includes('confirm-take-over-btn'), '撤權後必須回到登入提示，不能繼續呈現確認按鈕');
+  assert.equal(takeOverCalls.w1 ?? 0, 0, '撤權後不得送出 work.take-over');
+});
+
+test('human_workflow：claim 等待真人確認期間，所有欄位（Thread／Case／Work／Owner／epoch／狀態／權限）都未變動，真人點擊確認仍只送出一次 work.take-over（回歸：確認新增的重新核對不得誤擋正常路徑）', async () => {
+  const { srv, takeOverCalls } = buildClaimPendingServer();
+  const { x, m } = await reachTakeOverConfirmation(srv);
+
+  x.click('view-citations');
+  await flush();
+  x.click('back');
+  await flush();
+  assert.ok(x.e('threadApp').innerHTML.includes('confirm-take-over-btn'), '所有欄位未變，確認畫面應該維持呈現，不得被誤撤銷');
+
+  x.click('confirm-take-over');
+  await flush();
+  assert.equal(takeOverCalls.w1 ?? 0, 1, '所有欄位未變，真人確認後應該真的送出一次 work.take-over');
+  assert.equal(m.ui.state.data.header.ownership.state, 'HUMAN_ACTIVE');
+});
+
 // --- timeline_projection：事件授權明細、工具操作彙總、異質收據清單 ---
 test('timeline_projection：approval／proposal 只是參照，忠實顯示 id 與 revision，不杜撰裡面沒有的核准或拒絕明細', async () => {
   const fixture = timelineFixture({ events: [...timelineFixture().events,

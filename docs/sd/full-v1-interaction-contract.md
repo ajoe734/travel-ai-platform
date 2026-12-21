@@ -627,6 +627,21 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      缺口；本輪消除的是「在沒有任何人工核對的情況下自動對外寫入」這個更嚴重的風險。完整修正
      細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「Codex 十二輪獨審
      PR #412 `b0d4d9b`→`6e5e5dd` 退修」節。
+- **v2.13 修訂**（Codex 十三輪獨審 `6e5e5dd`→`296f31a` 退修）：
+  1. **P0**：十二輪新增的 `claim` 確認畫面（`awaitingConfirmation`）在等待真人明確點擊確認
+     期間，`render()` 算出要不要呈現確認畫面時只比對身分與 Thread 本身，沒有重新核對 Case／
+     Work／Owner／epoch／狀態／權限——真人切去查看引用／送達收據／錄音子頁，伺服器上的
+     Case／Work／Owner／epoch／狀態在這段等待期間被別的操作改變（例如另一位員工把這個
+     Thread 的活動 Work 換了別筆）後再按返回，不會經過 `maybeContinueWork()`（只有
+     `recheck`／`claim`／`release` 的呼叫路徑才會跑到那裡），單純的子頁導覽＋返回只會重新
+     整理資料、重新呼叫 `render()`。確認按鈕會原樣呈現，真人點下去送出的會是一次用舊接手
+     原因、對著一個已經不相關的 Work 送出的真正 `work.take-over` 寫入，不只是顯示過期。
+     `thread-workbench.mjs` 新增 `continuationStillPending()`，`render()` 的 `thread` 分支
+     與 `confirm-take-over` 的 `handle()` 分支（送出前再核對一次，防禦畫面與點擊之間可能
+     存在的競態）都改為先呼叫它；任何一項不符，撤銷這筆等待確認的續辦並呈現新增的
+     `TAKE_OVER_REVOKED_NOTICE` 提示真人，不自動送出、也不把舊接手原因套到新的 Work 上。
+     完整修正細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「Codex
+     十三輪獨審 PR #412 `6e5e5dd`→`296f31a` 退修」節。
 
 ### human_workflow 與 AI 恢復邊界
 

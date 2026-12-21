@@ -163,7 +163,7 @@ function renderTakeOverConfirmation(continuation) {
   </div>`;
 }
 
-function renderThread(state, lastTransferReceipt, pendingTakeOver) {
+function renderThread(state, lastTransferReceipt, pendingTakeOver, takeOverRevokedNotice) {
   const { data, actions, pending, error } = state;
   // 送出失敗的當下（#fail()）Interaction 還沒有機會重新讀取投影，此時 state.data 還不存在——
   // 這不是「資料遺失」，是「原本就還沒查到最新結果」，必須先讓真人查核，不能假裝畫面仍完整。
@@ -185,6 +185,7 @@ function renderThread(state, lastTransferReceipt, pendingTakeOver) {
   return `
   <h2 id="thread-heading" tabindex="-1">Thread ${esc(h.thread?.id)}</h2>
   ${stuck ? `<div class="notice" role="alert">上一個操作的結果尚未確認，請勿重新送出。<button data-act="recheck" id="recheck-btn">重新查核</button></div>` : ''}
+  ${takeOverRevokedNotice ? `<div class="notice" role="alert">${esc(takeOverRevokedNotice)}</div>` : ''}
   ${renderTakeOverConfirmation(pendingTakeOver)}
   <section class="card">
     <p>租戶 ${esc(h.tenant_id)}　環境 ${esc(h.environment)}</p>
@@ -350,6 +351,17 @@ function renderError(state) {
 
 const THREAD_SUBVIEWS = { threadCitations: renderCitations, threadReceipts: renderReceipts, threadAudio: renderAudio };
 
+// Codex 十三輪獨審重現（P0 human_workflow）：claim 弱證據確定生效、呈現確認畫面等待真人明確
+// 點擊確認期間，真人切去查看引用／送達收據／錄音子頁，伺服器上的活動 Work／Case／Owner／
+// epoch／狀態在這段等待期間被別的操作改變（例如另一位員工把這個 Thread 的 Work 換了別筆），
+// 真人再按返回回到 Thread——這不會經過 maybeContinueWork()（只有 recheck／claim／release 的
+// 呼叫路徑才會跑到那裡），單純的子頁導覽＋返回只會重新整理資料、重新呼叫 render()。先前
+// render() 算出要不要顯示確認畫面時只比對身分與 Thread 本身，完全沒有重新核對 Case／Work／
+// Owner／epoch／狀態——確認按鈕會原樣呈現，真人點下去送出的會是一次用舊接手原因、對著一個
+// 已經不是目前活動 Work 的 Work 送出的真正 work.take-over 寫入，不是單純顯示過期。
+const TAKE_OVER_REVOKED_NOTICE = '上一筆等待確認的接手已經不符合目前的 Thread 狀態'
+  + '（Case／Work／Owner／epoch／狀態或權限已變動），已自動撤銷，請重新操作 claim。';
+
 export function mount(doc, fetchSession, domains) {
   const ui = new Interaction();
   const api = application(fetchSession, domains);
@@ -396,9 +408,21 @@ export function mount(doc, fetchSession, domains) {
       <div class="notice" role="alert">上一個操作的結果尚未確認，請勿重新送出。<button data-act="recheck" id="recheck-btn">重新查核</button></div>
       <button data-act="logout" id="logout-btn">登出</button>`;
     else if (THREAD_SUBVIEWS[state.route?.group]) root.innerHTML = THREAD_SUBVIEWS[state.route.group](state, threadId);
-    else if (state.route?.group === 'thread') root.innerHTML = renderThread(state, transferReceipts.get(transferReceiptKey(state.context, threadId)),
-      pendingWorkContinuation?.awaitingConfirmation && pendingWorkContinuation.threadId === threadId &&
-      sameIdentity(pendingWorkContinuation, state.context) ? pendingWorkContinuation : undefined);
+    else if (state.route?.group === 'thread') {
+      // 不論這次 render() 是怎麼被觸發的（recheck、子頁返回、或任何其他重整），只要還有一筆
+      // 等待真人確認的接手，就在這裡重新核對一次目前的投影是否仍與確認當下一致；不一致就撤銷
+      // 並提示真人，不是只比對身分與 Thread——見本檔 TAKE_OVER_REVOKED_NOTICE 旁的說明。
+      let pendingTakeOver, takeOverRevokedNotice;
+      if (pendingWorkContinuation?.awaitingConfirmation && pendingWorkContinuation.threadId === threadId) {
+        if (continuationStillPending(pendingWorkContinuation, state.data?.header, state.context, state.actions)) {
+          pendingTakeOver = pendingWorkContinuation;
+        } else {
+          pendingWorkContinuation = undefined;
+          takeOverRevokedNotice = TAKE_OVER_REVOKED_NOTICE;
+        }
+      }
+      root.innerHTML = renderThread(state, transferReceipts.get(transferReceiptKey(state.context, threadId)), pendingTakeOver, takeOverRevokedNotice);
+    }
     else root.innerHTML = renderHome(state);
     focusAfterRender();
   }
@@ -455,6 +479,26 @@ export function mount(doc, fetchSession, domains) {
   // Case／Work 送出 work.take-over／return-to-ai。
   function continuationCurrent(continuation, header) {
     return header?.active_case?.id === continuation.caseId && header?.active_work?.id === continuation.workId;
+  }
+
+  // claim 側確認之後（awaitingConfirmation=true）畫面會持續呈現這筆續辦，直到真人明確點擊
+  // 確認或放棄；但確認之前的任何一次 render 或送出之前，都可能讀到一個已經不是當初核對確認
+  // 畫面那一刻的新投影——真人在這段等待期間切去查看引用／收據／錄音子頁，伺服器上的 Case／
+  // Work／Owner／epoch／狀態被別的操作改變後再按返回，不會經過 maybeContinueWork()（只有
+  // recheck／claim／release 的呼叫路徑才會跑到那裡）。這裡重新核對 Thread（由呼叫端比對
+  // threadId）、Case、Work（continuationCurrent）、Owner（跟當初呈現確認畫面時記下的
+  // confirmedOwnerId 比，不是跟 priorOwnerId 比——claim 本來就該換成新 owner）、epoch 與狀態
+  // （必須仍是 HUMAN_ACTIVE 且 epoch 仍是 fromEpoch+1，不能是又被別的操作推進過的新轉移）、
+  // 以及權限（actions 仍包含 claim，涵蓋撤權或範圍被收回的情形）。任何一項不符，一律視為這筆
+  // 確認已經失效，由呼叫端撤銷並提示真人，不自動送出、也不把舊接手原因套到新的 Work 上。
+  function continuationStillPending(continuation, header, context, actions) {
+    if (!continuation?.awaitingConfirmation) return false;
+    if (!sameIdentity(continuation, context)) return false;
+    if (!continuationCurrent(continuation, header)) return false;
+    if (!(actions || []).includes('claim')) return false;
+    const ownership = header?.ownership;
+    return !!ownership && ownership.owner?.id === continuation.confirmedOwnerId &&
+      ownership.state === 'HUMAN_ACTIVE' && ownership.owner_epoch === continuation.fromEpoch + 1;
   }
 
   // Codex 十一輪獨審重現：owner 若從查核一開始就已經是「別人」且從未在兩次重整之間變動過
@@ -603,6 +647,12 @@ export function mount(doc, fetchSession, domains) {
     if (act === 'confirm-take-over') {
       if (!pendingWorkContinuation?.awaitingConfirmation) return;
       const continuation = pendingWorkContinuation;
+      // 送出前再核對一次（不只信任 render() 當下算出的結果，防禦畫面與點擊之間可能存在的
+      // 競態）；見 continuationStillPending() 的說明。不符合就撤銷，不自動送出、也不把舊原因
+      // 套到新的 Work 上——render() 下一輪會呈現 TAKE_OVER_REVOKED_NOTICE。
+      if (!continuationStillPending(continuation, ui.state.data?.header, ui.state.context, ui.state.actions)) {
+        return guarded(async () => { pendingWorkContinuation = undefined; });
+      }
       return guarded(() => continueWork(continuation));
     }
     // 真人核對後認為不是自己接手，放棄續辦；不是悄悄遺失——是真人明確做出的選擇，之後可以
