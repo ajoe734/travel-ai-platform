@@ -278,19 +278,38 @@ class ThreadRuntime:
                 return quote(binding)
 
             if retrieval:
-                options["read_tool"] = knowledge.read_tools(current=current, quote_request=quote_request, **retrieval)
+                def access():
+                    with retrieval.connector.session.command(retrieval.connector.selected) as ctx:
+                        if ctx.tenant != context.tenant_id or ctx.actor != context.actor["actor_id"]:
+                            raise PermissionError
+                        return knowledge.session_access(ctx, read=read, retrieval=retrieval.connector,
+                                                        predicate=retrieval.predicate)
+
+                options["read_tool"] = knowledge.read_tools(current=current, quote_request=quote_request,
+                    knowledge_access=access, connector=retrieval.connector, allow_evidence=retrieval.allow_evidence)
             else:
                 options["read_tool"] = ReadTools(current, quote_request, unavailable, {})
 
         result = agent.run_turn(transaction=transaction, read=read, **options)
         if "receipt" in result:
             return dict(receipt=result["receipt"], status=result["status"])
+        if result.get("tool") == "knowledge.search":
+            status = result["result"]["status"]
+            if status != "FOUND" or not retrieval:
+                return dict(status="UNKNOWN", tool="knowledge.search")
+            with retrieval.connector.session.command(retrieval.connector.selected) as ctx:
+                if (ctx.tenant != context.tenant_id or ctx.actor != context.actor["actor_id"]
+                        or self.authorize(ctx.conn, context, thread, "turn") is not True):
+                    raise PermissionError
+                event = retrieval.response(ctx, result)
+                if knowledge.append_response(ctx, read=read, retrieval=retrieval.connector,
+                        predicate=retrieval.predicate, turn=result, event=event) != "CREATED":
+                    raise ValueError("knowledge response conflict")
+            return dict(status=status, event_id=event["event_id"])
         if delivery is None:
             if result.get("tool") == "quote.lookup":
                 return dict(status="QUOTED", quote={k: result["result"][k] for k in (
                     "product_id", "party_size", "total_amount_minor_units", "currency", "expires_at")})
-            if result.get("tool") == "knowledge.search":
-                return dict(status=result["result"]["status"], tool="knowledge.search")
             return {"status": "DRAFT", "tool": result.get("tool")}
         from services.conversations.delivery import submit_customer_reply
         with transaction() as conn:
