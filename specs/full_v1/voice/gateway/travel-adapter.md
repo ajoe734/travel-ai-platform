@@ -20,3 +20,7 @@
 - 0006_voice_multimedia_handoff.up.sql 的 voice_session.transport 限 WEBRTC、SIP_TEST。GatewayStore 嚴格比對原生 transport，拒絕將 SIP_TRUNK 或 PBX_ARI_EXTERNAL_MEDIA 冒充其中任一值。需 Supervisor 指定 migration 單一寫入者及版號，才可開通原生電話落庫。預設 connector 拒絕未配置 WebRTC 和 SIP；測試注入 MOCK 能力，只驗契約。
 - VOICE-E2E-TRAVEL-01 需取得書面重用授權、測試租戶與角色、商家同意和保留政策、實名測試號碼與 carrier trunk、PJSIP 及 ARI/ExternalMedia 端點、真人佇列、WebRTC 信令與 ICE/TURN、原生雙工 provider 帳號及可追溯媒體證據。分環境核實編解碼、時序、重撥、拒錄、播放與實際轉接。SIP_TEST、loopback 和合成接聽不能列為真實驗收。
 - 未部署，未操作真實交易。沿用既有版本與授權邊界，未新增執行成本。真實通話、媒體與儲存費率待供應商核實。退出時停用新准入並保留原 Thread、收據與查核，恢復時重驗授權及原操作，禁止重送。Gateway 的連線狀態仍由原邊界在程序內管理，程序重啟後需重新驗身，不得由歷史紀錄推定仍在通話。
+
+### Gateway 已消耗事件但 PG 寫入失敗
+
+在 4cae3aa4d1b51f87a688b34f0e0e13fa646793f7 加入 test_retry_projection_without_dispatching_again，模擬首次 record 連線失敗。重送只得到 diagnostic，未補寫，pytest -k retry_projection 退出 1。修正後同一程序依 session 暫存無原始音訊或逐字稿的 envelope 與結果，要求依序投遞。重送須符合完整識別與內容雜湊，重查身分與保留權限，只重試冪等 record。異動 item 或內容會被拒絕。測試檔 test_travel_gateway.py 共 9 項通過，退出 0。程序中斷仍須依原執行收據查核，不可重送。此處只模擬資料庫連線失敗。

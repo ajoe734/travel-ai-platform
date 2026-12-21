@@ -137,3 +137,27 @@ def test_separate_media_rights(native):
     for confidence in (True, 1.1, float("nan")):
         with pytest.raises(ValueError):
             Segment("zh-TW", confidence, "FINAL")
+
+
+def test_retry_projection_without_dispatching_again(native, monkeypatch):
+    gw, store, route = native
+    original = store.record
+    attempts = []
+
+    def transient(route, media, result, *, retain):
+        attempts.append(media.source_event_id)
+        if len(attempts) == 1:
+            raise ConnectionError("projection unavailable")
+        original(route, media, result, retain=retain)
+
+    monkeypatch.setattr(store, "record", transient)
+    media = event(route, 1, "input_transcript", text="synthetic")
+    with pytest.raises(ConnectionError):
+        gw.ingest(media)
+    for changed in (replace(media, item_id="other"), replace(media, payload={"text": "changed"})):
+        with pytest.raises(PermissionError, match="exact replay"):
+            gw.ingest(changed)
+    assert gw.ingest(media)["status"] == "ok"
+    assert gw.ingest(media)["code"] == "duplicate_event_ignored"
+    assert attempts == ["source-1", "source-1"]
+    assert len(store.events) == 1

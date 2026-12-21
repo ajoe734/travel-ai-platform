@@ -5,6 +5,7 @@ from typing import Callable
 from connectors.voice_gateway.types import (
     CatalogRegistration, ControlOwner, SessionState, ToolExecutionResult, ToolOutcome,
     TransportKind, VerificationTier, TransferState, RecordingDecision, RecordingProofKind,
+    media_event_payload_hash,
 )
 from services.conversations.agent import run_turn
 from services.execution.travel_tools import gateway_tools
@@ -67,6 +68,7 @@ class TravelGateway:
         # resolve rechecks authenticated identity, route and active grant on each call.
         self.boundary, self.resolve, self.store = boundary, resolve, store
         self._routes = {}
+        self._pending = {}
         boundary.register_catalog(CatalogRegistration(
             catalog_id="travel", domain_namespace="travel", allowed_tenant_ids=tuple(tenants),
             callback_endpoint_ref="travel://voice", recording_policy_namespace="travel",
@@ -109,6 +111,18 @@ class TravelGateway:
                 or event.verification_tier is not route.tier or event.owner_epoch != route.owner_epoch
                 or event.connection_generation != record.connection_generation):
             raise PermissionError("foreign media scope")
+        # The boundary consumes its replay key before the PG projection commits.
+        # Keep only the envelope metadata and outcome until the same event commits.
+        key = event.tenant_id, event.voice_session_id
+        envelope = replace(event, payload={})
+        if key in self._pending:
+            expected, result, retain = self._pending[key]
+            if expected != envelope or media_event_payload_hash(event.payload) != event.payload_hash:
+                raise PermissionError("pending media projection requires exact replay")
+            consent = self.boundary.get_recording_state(**route.gateway())
+            self.store.record(route, event, result, retain=retain and consent.transcript_retention_allowed)
+            del self._pending[key]
+            return result
         if event.kind == "tool_proposal":
             if (not event.call_id or not event.response_id or not event.item_id
                     or record.state is not SessionState.ACTIVE or record.control_owner is not ControlOwner.AI):
@@ -118,7 +132,9 @@ class TravelGateway:
         result = self.boundary.ingest_media_event(event)
         if result["status"] in ("ok", "reused", "in_flight", "error_recorded"):
             consent = self.boundary.get_recording_state(**route.gateway())
+            self._pending[key] = envelope, result, consent.transcript_retention_allowed
             self.store.record(route, event, result, retain=consent.transcript_retention_allowed)
+            del self._pending[key]
         return result
 
     def _execute(self, request):
@@ -154,6 +170,8 @@ class TravelGateway:
 
     def reconnect(self, tenant_id, provider_ref, *, challenge_id, proof):
         route, record = self._current(tenant_id, provider_ref)
+        if (tenant_id, provider_ref) in self._pending:
+            raise PermissionError("pending media projection")
         if record.state is not SessionState.DISCONNECTED:
             raise PermissionError("not disconnected")
         continuation = self.store.resume(route, challenge_id, proof)
