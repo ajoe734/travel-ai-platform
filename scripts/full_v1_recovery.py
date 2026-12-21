@@ -37,6 +37,8 @@ REFUND_CONNECTOR_ACCOUNT_ID = str(uuid5(NAMESPACE_DNS, "fv1-recovery-refund-conn
 REHEARSAL_ACTOR = str(uuid5(NAMESPACE_DNS, "fv1-recovery-operator"))
 PRODUCT_ID = "fv1-recovery-experience"
 BOOKING_SOURCE_ACCOUNT = str(uuid5(NAMESPACE_DNS, "fv1-recovery-inventory-account"))
+BILLING_CONTRACT_ID = "fv1-recovery-rehearsal-contract"
+BILLING_CURRENCY_SCALE_REF = "iso4217-minor-unit-2"
 
 T0 = "2026-12-01T00:00:00+00:00"
 T_APPROVE = "2026-12-01T00:05:00+00:00"
@@ -73,6 +75,8 @@ TENANT_SCOPED_TABLES = (
     "execution_attempt_observation",
     "completion_evidence",
     "escalation",
+    "billing_contract_version",
+    "business_fee_charge",
 )
 
 
@@ -436,8 +440,9 @@ class StepEntry:
 STEP_NAMES = (
     "validate_isolation", "migrate_source", "seed_synthetic_operations", "snapshot_source",
     "pg_dump_backup", "pg_restore_target", "verify_restore_counts_and_keys",
-    "verify_rls_and_affected_operations", "restart_reconcile_first_check",
-    "restart_replay_1", "restart_replay_2", "verify_invariants_and_tenant_b",
+    "verify_rls_and_affected_operations", "verify_billing_restore_and_replay",
+    "restart_reconcile_first_check", "restart_replay_1", "restart_replay_2",
+    "verify_invariants_and_tenant_b",
 )
 
 
@@ -571,6 +576,15 @@ def _snapshot_tenant_db(app_params: dict[str, str], tenants: dict[str, str]) -> 
                             """SELECT id, captured_amount_minor_units, refunded_amount_minor_units,
                                       reserved_amount_minor_units
                                FROM payment WHERE tenant_id = %s ORDER BY id""",
+                            (tenant_id,),
+                        ).fetchall()
+                    ],
+                    "business_fee_charge": [
+                        [str(r[0]), str(r[1]), r[2], int(r[3]), r[4], r[5]]
+                        for r in conn.execute(
+                            """SELECT id, contract_version_id, business_key, amount_minor_units,
+                                      currency, currency_scale_ref
+                               FROM business_fee_charge WHERE tenant_id = %s ORDER BY business_key""",
                             (tenant_id,),
                         ).fetchall()
                     ],
@@ -1050,6 +1064,36 @@ def _run_replay_checks(
     }
 
 
+def _seed_billing_fee(
+    conn: Any, *, tenant_id: str, business_key: str, contract_version: int, amount_minor_units: int, now: str,
+) -> dict[str, Any]:
+    """以正式 billing_repository 寫入一筆契約計費，供跨租戶同業務鍵的還原比對。"""
+    from connectors.idempotency import request_hash
+    from db.repository import billing_repository as billing
+
+    contract_version_id = str(uuid4())
+    terms = {"case": amount_minor_units}
+    billing.create_contract_version(
+        conn, tenant_id=tenant_id, contract_version_id=contract_version_id,
+        contract_id=BILLING_CONTRACT_ID, version=contract_version, terms=terms,
+        terms_hash=hashlib.sha256(json.dumps(terms, sort_keys=True).encode()).hexdigest(),
+        currency="TWD", currency_scale_ref=BILLING_CURRENCY_SCALE_REF, effective_at=T0,
+    )
+    payload = {"business_key": business_key, "amount_minor_units": amount_minor_units}
+    fee = billing.record_business_fee(
+        conn, fee_id=str(uuid4()), tenant_id=tenant_id, contract_version_id=contract_version_id,
+        business_key=business_key, request_hash=request_hash(payload), usage_kind="CASE",
+        usage_quantity=1, unit="case", amount_minor_units=amount_minor_units, currency="TWD",
+        currency_scale_ref=BILLING_CURRENCY_SCALE_REF, occurred_at=now,
+        evidence={"rehearsal": "FV1-RECOVERY-CANARY-DEV-15"},
+    )
+    return {
+        "fee_id": str(fee["id"]), "contract_version_id": contract_version_id,
+        "amount_minor_units": amount_minor_units, "currency": "TWD",
+        "currency_scale_ref": BILLING_CURRENCY_SCALE_REF,
+    }
+
+
 def _prepare_source(config: dict[str, dict[str, str]]):
     sys.addaudithook(offline)
     import psycopg
@@ -1081,6 +1125,7 @@ def _prepare_source(config: dict[str, dict[str, str]]):
         "refund": {},
         "publication": {},
         "notification": {},
+        "billing": {},
         "source_snapshot": {},
         "target_snapshot": {},
         "backup": {},
@@ -1432,6 +1477,20 @@ def _prepare_source(config: dict[str, dict[str, str]]):
                         external_reference="control-ref", reconciliation_token="control-token",
                     )
 
+                # 3f. 計費（兩租戶共用同一業務鍵，驗證各自契約與金額歷史獨立保存且互不可見）
+                billing_key = "rehearsal:billing:enterprise-usage"
+                with db.tenant_transaction(app_conn, tenant_a):
+                    billing_a = _seed_billing_fee(
+                        app_conn, tenant_id=tenant_a, business_key=billing_key,
+                        contract_version=1, amount_minor_units=500, now=T_DISPATCH,
+                    )
+                with db.tenant_transaction(app_conn, tenant_b):
+                    billing_b = _seed_billing_fee(
+                        app_conn, tenant_id=tenant_b, business_key=billing_key,
+                        contract_version=2, amount_minor_units=750, now=T_DISPATCH,
+                    )
+                state["billing"] = {"business_key": billing_key, "tenant_a": billing_a, "tenant_b": billing_b}
+
                 # 僅用來源建立時的識別與排程，核對資料不寫入演練報告。
                 due = datetime.fromisoformat(T_RECONCILE_DUE)
                 deadline = datetime.fromisoformat(T_DEADLINE)
@@ -1517,7 +1576,10 @@ def _verify_restore_alerts(
 def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
     import psycopg
     from psycopg.conninfo import make_conninfo
+    from connectors.idempotency import request_hash
+    from db.repository import billing_repository as billing
     from db.repository import db, execution_repository, ops_repository, publication_repository, refund_repository
+    from db.repository.errors import IdempotencyConflict
     from services.fulfillment.errors import TaskLeaseContendedError, WorkPhaseMismatchError
     from services.fulfillment.service import FulfillmentService
     from services.publication.service import PublicationError, PublicationService
@@ -1664,7 +1726,102 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
 
     steps.run("verify_rls_and_affected_operations", "database", step_verify_ops_queries)
 
-    # 9. 程序重啟後對 UNKNOWN 先唯讀查核（只連 target_db，全新服務實例）
+    # 9. 還原後以新連線核對兩租戶同業務鍵的計費歷史各自完整、互不可見，並重播兩次驗證冪等與衝突拒絕
+    def step_verify_billing() -> dict[str, Any]:
+        billing_state = state["billing"]
+        key = billing_state["business_key"]
+        tenant_a, tenant_b = state["tenants"]["tenant_a"], state["tenants"]["tenant_b"]
+
+        with db.connect(target_app_dsn) as conn:
+            for label, tenant_id in (("tenant_a", tenant_a), ("tenant_b", tenant_b)):
+                expected = billing_state[label]
+                with db.tenant_transaction(conn, tenant_id):
+                    rows = conn.execute(
+                        """SELECT id::text, contract_version_id::text, business_key,
+                                  amount_minor_units, currency, currency_scale_ref
+                           FROM business_fee_charge WHERE tenant_id = %s""",
+                        (tenant_id,),
+                    ).fetchall()
+                    require(
+                        rows == [(
+                            expected["fee_id"], expected["contract_version_id"], key,
+                            expected["amount_minor_units"], expected["currency"], expected["currency_scale_ref"],
+                        )],
+                        f"{label} 還原後計費記錄、契約版本或金額不符",
+                    )
+
+            # 互不可見：business_key 並非全域唯一（僅 (tenant_id, operation, business_key) 唯一），
+            # 兩租戶各自都有一筆同業務鍵的列；若不靠 app.tenant_id 的 RLS 過濾，僅憑業務鍵查詢
+            # 會看到兩筆。這裡刻意不在 WHERE 子句加 tenant_id，讓 RLS 是唯一的過濾邊界。
+            with db.tenant_transaction(conn, tenant_a):
+                require(
+                    conn.execute(
+                        "SELECT count(*) FROM business_fee_charge WHERE business_key = %s", (key,),
+                    ).fetchone()[0] == 1,
+                    "租戶 A 不得查見租戶 B 計費記錄",
+                )
+            with db.tenant_transaction(conn, tenant_b):
+                require(
+                    conn.execute(
+                        "SELECT count(*) FROM business_fee_charge WHERE business_key = %s", (key,),
+                    ).fetchone()[0] == 1,
+                    "租戶 B 不得查見租戶 A 計費記錄",
+                )
+
+            # 重播 1（新連線、同鍵同內容）：維持原計費，不新增列。
+            with db.tenant_transaction(conn, tenant_a):
+                same_payload = {"business_key": key, "amount_minor_units": billing_state["tenant_a"]["amount_minor_units"]}
+                replay_same = billing.record_business_fee(
+                    conn, fee_id=str(uuid4()), tenant_id=tenant_a,
+                    contract_version_id=billing_state["tenant_a"]["contract_version_id"],
+                    business_key=key, request_hash=request_hash(same_payload),
+                    usage_kind="CASE", usage_quantity=1, unit="case",
+                    amount_minor_units=billing_state["tenant_a"]["amount_minor_units"], currency="TWD",
+                    currency_scale_ref=billing_state["tenant_a"]["currency_scale_ref"], occurred_at=T_REPLAY_1,
+                    evidence={"rehearsal": "FV1-RECOVERY-CANARY-DEV-15", "replay": 1},
+                )
+                require(str(replay_same["id"]) == billing_state["tenant_a"]["fee_id"], "同鍵同內容重播應回傳原計費")
+
+        # 重播 2（另一條新連線、同鍵異內容）：必須拒絕，不得影響原計費。
+        with db.connect(target_app_dsn) as conn2, db.tenant_transaction(conn2, tenant_a):
+            different_payload = {
+                "business_key": key, "amount_minor_units": billing_state["tenant_a"]["amount_minor_units"] + 1,
+            }
+            try:
+                billing.record_business_fee(
+                    conn2, fee_id=str(uuid4()), tenant_id=tenant_a,
+                    contract_version_id=billing_state["tenant_a"]["contract_version_id"],
+                    business_key=key, request_hash=request_hash(different_payload),
+                    usage_kind="CASE", usage_quantity=1, unit="case",
+                    amount_minor_units=billing_state["tenant_a"]["amount_minor_units"] + 1, currency="TWD",
+                    currency_scale_ref=billing_state["tenant_a"]["currency_scale_ref"], occurred_at=T_REPLAY_2,
+                    evidence={"rehearsal": "FV1-RECOVERY-CANARY-DEV-15", "replay": 2},
+                )
+                raise AssertionError("同鍵異內容計費重播應被拒絕")
+            except IdempotencyConflict:
+                pass
+
+        with db.connect(target_app_dsn) as conn3, db.tenant_transaction(conn3, tenant_a):
+            unchanged = conn3.execute(
+                "SELECT id::text, amount_minor_units FROM business_fee_charge WHERE tenant_id = %s AND business_key = %s",
+                (tenant_a, key),
+            ).fetchall()
+            require(
+                unchanged == [(billing_state["tenant_a"]["fee_id"], billing_state["tenant_a"]["amount_minor_units"])],
+                "計費重播衝突後原資料遭改動",
+            )
+
+        return {
+            "tenant_a_fee_id": billing_state["tenant_a"]["fee_id"],
+            "tenant_b_fee_id": billing_state["tenant_b"]["fee_id"],
+            "replay_same_content_kept_original": True,
+            "replay_conflicting_content_rejected": True,
+            "original_unchanged_after_conflict": True,
+        }
+
+    billing_replay_result = steps.run("verify_billing_restore_and_replay", "database", step_verify_billing)
+
+    # 10. 程序重啟後對 UNKNOWN 先唯讀查核（只連 target_db，全新服務實例）
     def step_restart_reconcile() -> dict[str, Any]:
         recorder.phase = "restart_first_check"
         tenant_a = state["tenants"]["tenant_a"]
@@ -1831,7 +1988,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
 
     steps.run("restart_reconcile_first_check", "database_and_provider_mock", step_restart_reconcile)
 
-    # 10 & 11. 兩次重播反例
+    # 11 & 12. 兩次重播反例
     steps.run(
         "restart_replay_1", "database_and_provider_mock",
         lambda: _run_replay_checks(
@@ -1849,7 +2006,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
         ),
     )
 
-    # 12. 驗證全體不變條件與租戶 B 未受影響
+    # 13. 驗證全體不變條件與租戶 B 未受影響
     def step_verify_invariants() -> dict[str, Any]:
         for phase in ("restart_first_check", "replay_1", "replay_2"):
             require(recorder.count(phase=phase, kind="WRITE") == 0, f"{phase} 期間出現重複外部寫入")
@@ -1907,6 +2064,25 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
     final_refunds = {row[2]: row[3] for row in final_keys["refund"]}
     restored_pubs = {row[3]: row[4] for row in restored_keys["channel_publication"]}
     final_pubs = {row[3]: row[4] for row in final_keys["channel_publication"]}
+    restored_fees_a = {row[2]: row for row in restored_keys["business_fee_charge"]}
+    final_fees_a = {row[2]: row for row in final_keys["business_fee_charge"]}
+    restored_fees_b = {row[2]: row for row in state["target_snapshot"]["keys"]["tenant_b"]["business_fee_charge"]}
+    final_fees_b = {row[2]: row for row in state["final_snapshot"]["keys"]["tenant_b"]["business_fee_charge"]}
+    billing_key = state["billing"]["business_key"]
+
+    def _billing_tenant_report(label: str, restored_by_key: dict, final_by_key: dict) -> dict[str, Any]:
+        seeded = state["billing"][label]
+        restored_row, final_row = restored_by_key[billing_key], final_by_key[billing_key]
+        return {
+            "fee_id": seeded["fee_id"],
+            "contract_version_id": seeded["contract_version_id"],
+            "amount_minor_units": seeded["amount_minor_units"],
+            "currency": seeded["currency"],
+            "restored_fee_id": restored_row[0],
+            "restored_amount_minor_units": restored_row[3],
+            "final_fee_id": final_row[0],
+            "final_amount_minor_units": final_row[3],
+        }
 
     return {
         "mode": "offline",
@@ -1921,6 +2097,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                 "app_role RLS 跨租戶隔離與 tenant_transaction",
                 "ops_repository.affected_operations 與 operational_alerts",
                 "FulfillmentService / PublicationService / refund_repository / execution_repository 狀態與租約防重送",
+                "billing_repository.create_contract_version / record_business_fee 的跨租戶歷史與重播",
             ],
             "provider_mock": [
                 "ExperienceReservationMock（合成場次訂位）",
@@ -1964,6 +2141,12 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                 "booking": "rehearsal:tenant-b:booking",
                 "publication": "rehearsal:tenant-b:pub",
             },
+        },
+        "billing": {
+            "business_key": billing_key,
+            "tenant_a": _billing_tenant_report("tenant_a", restored_fees_a, final_fees_a),
+            "tenant_b": _billing_tenant_report("tenant_b", restored_fees_b, final_fees_b),
+            "replay": billing_replay_result,
         },
         "operations": {
             "booking": {

@@ -176,7 +176,7 @@ def test_failed_step_reports_remaining_skips_without_exception_payload(capsys):
     assert "private-connection-details" not in stderr
     report = json.loads(stderr)
     summary = report["summary"]
-    assert (summary["passed"], summary["failed"], summary["skipped"]) == (1, 1, 10)
+    assert (summary["passed"], summary["failed"], summary["skipped"]) == (1, 1, 11)
     assert report["steps"][1]["status"] == "failed"
     assert all(s["status"] == "skipped" and s["elapsed_ms"] == 0 for s in report["steps"][2:])
 
@@ -279,7 +279,7 @@ def test_isolation_guards_reject_unmarked_swapped_and_nonempty_databases(recover
     failure = _launch(env, 1)
     assert "未標記" in failure
     summary = json.loads(failure.splitlines()[0])["summary"]
-    assert (summary["passed"], summary["failed"], summary["skipped"]) == (0, 1, 11)
+    assert (summary["passed"], summary["failed"], summary["skipped"]) == (0, 1, 12)
 
     # 2. 來源與目標標記對調時必須拒絕。
     mark_db(maint_cfg, source_db, TARGET_MARKER)
@@ -342,12 +342,12 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
 
     # 驗收 4：步驟、耗時、成功/失敗/略過數與實測/模擬區分
     summary = report["summary"]
-    assert summary["passed"] == 12
+    assert summary["passed"] == 13
     assert summary["failed"] == 0
     assert summary["skipped"] == 0
-    assert summary["total_steps"] == 12
+    assert summary["total_steps"] == 13
     assert summary["total_elapsed_ms"] > 0
-    assert len(report["steps"]) == 12
+    assert len(report["steps"]) == 13
     assert all(
         step["status"] == "passed"
         and step["elapsed_ms"] >= 0
@@ -417,6 +417,27 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
                 c for c in calls if c["phase"] == phase and c["domain"] == domain and c["business_key"] == bkey
             ]
             assert phase_calls and all(c["kind"] == "READ" for c in phase_calls)
+
+    # 驗收 5：兩租戶同業務鍵的計費歷史各自完整保存，還原前後識別碼、契約版本、金額與幣別不變，
+    # 且還原後新連線重播維持冪等、拒絕異內容並保留原計費。
+    billing_report = report["billing"]
+    assert billing_report["business_key"] == "rehearsal:billing:enterprise-usage"
+    for label, amount in (("tenant_a", 500), ("tenant_b", 750)):
+        tenant_billing = billing_report[label]
+        assert tenant_billing["amount_minor_units"] == amount
+        assert tenant_billing["currency"] == "TWD"
+        assert tenant_billing["restored_fee_id"] == tenant_billing["fee_id"]
+        assert tenant_billing["restored_amount_minor_units"] == amount
+        assert tenant_billing["final_fee_id"] == tenant_billing["fee_id"]
+        assert tenant_billing["final_amount_minor_units"] == amount
+    assert billing_report["tenant_a"]["fee_id"] != billing_report["tenant_b"]["fee_id"]
+    assert billing_report["tenant_a"]["contract_version_id"] != billing_report["tenant_b"]["contract_version_id"]
+    replay = billing_report["replay"]
+    assert replay["tenant_a_fee_id"] == billing_report["tenant_a"]["fee_id"]
+    assert replay["tenant_b_fee_id"] == billing_report["tenant_b"]["fee_id"]
+    assert replay["replay_same_content_kept_original"] is True
+    assert replay["replay_conflicting_content_rejected"] is True
+    assert replay["original_unchanged_after_conflict"] is True
 
     # 直接連線 target_db（app_role + RLS）與 source_db 覆核最終真實資料庫狀態
     with psycopg.connect(**cfg["target_admin"]) as target_admin:
@@ -503,6 +524,15 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
             ]
             assert len(pub_ids_a) == 2
             assert app_conn.execute("SELECT count(*) FROM refund WHERE tenant_id = %s", (tenant_b,)).fetchone() == (0,)
+            fee_row_a = app_conn.execute(
+                """SELECT id::text, business_key, amount_minor_units, currency
+                   FROM business_fee_charge WHERE tenant_id = %s""",
+                (tenant_a,),
+            ).fetchone()
+            assert fee_row_a == (report["billing"]["tenant_a"]["fee_id"], report["billing"]["business_key"], 500, "TWD")
+            assert app_conn.execute(
+                "SELECT count(*) FROM business_fee_charge WHERE tenant_id = %s", (tenant_b,),
+            ).fetchone() == (0,)
 
         with db.tenant_transaction(app_conn, tenant_b):
             assert fulfillment_repository.get_quote_snapshot(
@@ -519,6 +549,15 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
             assert publication_repository.get_publication(
                 app_conn, tenant_id=tenant_a, publication_id=pub_ids_a[0]
             ) is None
+            fee_row_b = app_conn.execute(
+                """SELECT id::text, business_key, amount_minor_units, currency
+                   FROM business_fee_charge WHERE tenant_id = %s""",
+                (tenant_b,),
+            ).fetchone()
+            assert fee_row_b == (report["billing"]["tenant_b"]["fee_id"], report["billing"]["business_key"], 750, "TWD")
+            assert app_conn.execute(
+                "SELECT count(*) FROM business_fee_charge WHERE tenant_id = %s", (tenant_a,),
+            ).fetchone() == (0,)
 
     # 來源資料庫在備份與重啟演練後仍保持原始 UNKNOWN/PENDING 狀態，未受目標重啟查核改動
     with psycopg.connect(**cfg["source_admin"]) as source_admin:
@@ -556,3 +595,8 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
             "SELECT status FROM channel_publication WHERE tenant_id = %s AND channel = 'ota-review'",
             (tenant_a,),
         ).fetchone() == ("PENDING",)
+        assert source_admin.execute(
+            """SELECT id::text, amount_minor_units FROM business_fee_charge
+               WHERE tenant_id = %s AND business_key = %s""",
+            (tenant_a, report["billing"]["business_key"]),
+        ).fetchone() == (report["billing"]["tenant_a"]["fee_id"], 500)
