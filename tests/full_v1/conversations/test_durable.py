@@ -183,3 +183,45 @@ def test_resume_after_return_requires_durable_unknown_reconciliation(monkeypatch
     sql, args = conn.calls[-1]
     assert "JOIN work w" in sql and "t.business_key" in sql and "w.case_id=%s" in sql
     assert args == ("t", "c")
+
+
+@pytest.mark.parametrize("mismatch", [None, "subject", "conversation"])
+def test_reply_intent_binds_resolved_subject_and_conversation(monkeypatch, mismatch):
+    from services.conversations import durable, ownership
+    from tests.full_v1.authorization.test_identity_link import Authority, END, NOW, TENANT, binding, identity_link, ref
+
+    grant = binding()
+    authority = Authority(identity_link())
+    lease = dict(schema_version="1.1", tenant_id=TENANT, thread=grant["thread"], owner=grant["owner"],
+                 owner_epoch=grant["owner_epoch"], state="AI_ACTIVE", expires_at=END,
+                 handoff_attempt=None, accepted_evidence=None, connected_evidence=None)
+    conn, events = _Conn(), []
+    ids = IdentityIds(*(ref(i)["id"] for i in (2, 3, 5, 4, 20, 6)))
+    subject = Subject(TENANT, "web", ref(99)["id"] if mismatch == "subject" else ids.subject_id)
+    if mismatch == "conversation":
+        grant["conversation"] = ref(99)
+    # Substitute storage reads/writes only. Rendering, identity authorization,
+    # commit_ai_reply and the lease/Case decisions run in production code.
+    monkeypatch.setattr(durable, "PostgresIdentityLinkReader", lambda *_: authority.read)
+    monkeypatch.setattr(ownership, "locked_lease", lambda *_: lease)
+    monkeypatch.setattr(ownership, "database_now", lambda _: NOW)
+    monkeypatch.setattr(durable.outbox_inbox_repository, "append_next_outbox_event",
+                        lambda _, **event: events.append(event))
+
+    def queue():
+        return queue_customer_reply(
+            conn, subject=subject, output=AiOutput(TENANT, grant["case"]["id"], "REPLY", ref(22)["id"], 0),
+            resolver=PersistentIdentityResolver(conn, lambda _: ids), event_id=ref(23)["id"], occurred_at=NOW,
+            reply_kwargs=dict(locale="zh-TW", purpose="COMPLAINT", scale_for=lambda *_: 0), reply_binding=grant,
+        )
+
+    if mismatch:
+        with pytest.raises(PermissionError, match="subject or conversation"):
+            queue()
+        assert events == []
+    else:
+        text = queue()
+        assert text and authority.reads == 1 and len(events) == 1
+        assert events[0]["event_type"] == "Conversation.CustomerReplyRequested"
+        assert events[0]["payload"]["identity_grant_id"] == grant["identity_grant"]["id"]
+        assert events[0]["payload"]["text"] == text

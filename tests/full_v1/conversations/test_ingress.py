@@ -58,3 +58,35 @@ def test_shared_receiver_rejects_untrusted_transport_before_adapter_persistence(
                                  resolver=IdentityResolver(lambda _: None, lambda *_: None),
                                  inbox_event_id=uid(3))
     assert adapter.acks == []
+
+
+@pytest.mark.parametrize("change", [
+    {}, {"content_ref": " "}, {"purpose": ""}, {"content_hash": "not-a-hash"},
+    {"content_hash": "A" * 64}, {"retention": "BOGUS"},
+])
+def test_shared_receiver_checks_media_even_when_capture_and_hash_agree(change):
+    from dataclasses import replace
+    from tests.full_v1.delivery.test_verified_ingress import ObservableConnection, resolver, SharedAdapter
+
+    class AudioAdapter(SharedAdapter):
+        def normalize_event(self, verified):
+            data = super().normalize_event(verified)
+            media = dict(content_ref="mock:audio", content_hash="a" * 64, purpose="TRANSCRIPT",
+                         retention="METADATA_ONLY") | change
+            capture = dict(data.raw_payload, media=[media])
+            return replace(data, raw_payload=capture, raw_hash=_canonical_hash(capture),
+                           media_references=(media,))
+
+    adapter = AudioAdapter(channel="VOICE")
+
+    def receive():
+        return receive_verified_inbound(ObservableConnection(), adapter=adapter, raw_event={"untrusted": True},
+                                        resolver=resolver(), inbox_event_id=uid(76))
+
+    if change:
+        with pytest.raises(ValueError, match="invalid metadata"):
+            receive()
+        assert adapter.calls == ["verify", "normalize", "account"]
+    else:
+        assert receive().outcome == "CREATED"
+        assert adapter.calls[-2:] == ["persist", "ack:CREATED"]
