@@ -3037,6 +3037,479 @@ class DualCatalogIsolationTest(unittest.TestCase):
         self.assertEqual(r_dag_b["result"]["data"]["left"]["tags"], ["shared"])
         self.assertEqual(r_dag_b["result"]["data"]["right"]["tags"], ["shared"])
 
+    def test_f27_cross_case_and_principal_cannot_read_or_redispatch_existing_operation(self) -> None:
+        """F27: same tenant/catalog different session/thread/case/grant cannot reuse or re-dispatch receipt."""
+        t5 = T0 + timedelta(seconds=5)
+
+        def admit_and_connect(
+            gw: VoiceGatewayBoundary,
+            session_id: str,
+            thread_id: str,
+            case_id: str,
+            conn_id: str,
+        ) -> None:
+            grant = gw.admit_session(
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                voice_session_id=session_id,
+                conversation_thread_id=thread_id,
+                case_id=case_id,
+                transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+                admission_epoch=1,
+                now=T0,
+            )
+            gw.connect_media(
+                grant_token=grant.grant_token,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                voice_session_id=session_id,
+                media_start_payload=pbx_start(conn_id),
+                now=T0 + timedelta(seconds=1),
+            )
+
+        # 1. Exact Codex probe — Succeeded path
+        admit_and_connect(self.gw, "sess-other", uid(3001), uid(3002), "conn-other")
+        e1 = make_tool_event(
+            event_id="e1",
+            sequence=1,
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            session_id="sess-a",
+            tool_name="alpha.reserve_slot",
+            arguments={"item_code": "aaaa"},
+            business_operation_key="order:mine:aaaa",
+        )
+        e2 = make_tool_event(
+            event_id="e2",
+            sequence=2,
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            session_id="sess-other",
+            tool_name="alpha.reserve_slot",
+            arguments={"item_code": "aaaa"},
+            business_operation_key="order:mine:aaaa",
+        )
+        e3 = make_tool_event(
+            event_id="e3",
+            sequence=3,
+            tenant_id=TENANT_A,
+            catalog_id=CAT_A,
+            session_id="sess-a",
+            tool_name="alpha.reserve_slot",
+            arguments={"item_code": "aaaa"},
+            business_operation_key="order:mine:aaaa",
+        )
+
+        r1 = self.gw.ingest_media_event(e1, now=t5)
+        self.assertEqual(r1["status"], "ok")
+        self.assertTrue(r1["dispatched"])
+        self.assertEqual(r1["result"]["operation_ref"], "op_alpha_1")
+        exec_ref_1 = self.calls_a[0].trusted_context.execution_ref
+        self.assertEqual(len(self.calls_a), 1)
+        self.assertEqual(self.calls_a[0].trusted_context.principal_grant_ref, "pgrant:sess-a:e1")
+
+        # Cross-case same payload rejected without leak, re-dispatch, or call_id occupation
+        with self.assertRaises(SessionAuthorityError) as ctx_other:
+            self.gw.ingest_media_event(e2, now=t5)
+        self.assertEqual(ctx_other.exception.code, "OPERATION_AUTHORITY_MISMATCH")
+        msg_other = str(ctx_other.exception)
+        for secret in ("sess-a", uid(1001), uid(1002), "pgrant:sess-a:e1", "op_alpha_1", "ev:alpha:1", "exec_"):
+            self.assertNotIn(secret, msg_other)
+        self.assertEqual(len(self.calls_a), 1)
+
+        # Cross-case different payload MUST also fail with OPERATION_AUTHORITY_MISMATCH (no payload oracle)
+        with self.assertRaises(SessionAuthorityError) as ctx_oracle:
+            self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id="e2-diff",
+                    sequence=4,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id="sess-other",
+                    tool_name="alpha.reserve_slot",
+                    arguments={"item_code": "zzzz"},
+                    business_operation_key="order:mine:aaaa",
+                    call_id="call-e2-diff",
+                ),
+                now=t5,
+            )
+        self.assertEqual(ctx_oracle.exception.code, "OPERATION_AUTHORITY_MISMATCH")
+        self.assertEqual(len(self.calls_a), 1)
+
+        # Verify call-e2 was NOT occupied on sess-other
+        r_other_own = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="e2-own",
+                sequence=5,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-other",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "bbbb"},
+                business_operation_key="order:other:bbbb",
+                call_id="call-e2",
+            ),
+            now=t5,
+        )
+        self.assertEqual(r_other_own["status"], "ok")
+        self.assertTrue(r_other_own["dispatched"])
+        self.assertEqual(r_other_own["result"]["correlation_ref"], "call-e2")
+        self.assertEqual(r_other_own["result"]["operation_ref"], "op_alpha_2")
+        self.assertEqual(len(self.calls_a), 2)
+
+        # Owner session gen=1 reuse still succeeds and returns original receipt
+        r3 = self.gw.ingest_media_event(e3, now=t5)
+        self.assertEqual(r3["status"], "reused")
+        self.assertFalse(r3["dispatched"])
+        self.assertEqual(r3["result"]["operation_ref"], "op_alpha_1")
+        self.assertEqual(r3["result"]["evidence_refs"], ["ev:alpha:1"])
+        self.assertEqual(r3["result"]["correlation_ref"], "call-e3")
+        self.assertEqual(r3["original_correlation_ref"], "call-e1")
+        self.assertEqual(r3["result"]["source_connection_generation"], 1)
+        self.assertEqual(len(self.calls_a), 2)
+
+        # Owner session disconnect -> reconnect gen=2 reuse preserves original receipt and gen=1
+        self.gw.disconnect_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a", now=t5)
+        reconn_a = self.gw.reconnect_session(
+            tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a", now=t5 + timedelta(seconds=1)
+        )
+        self.assertEqual(reconn_a.connection_generation, 2)
+        r4 = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="e4",
+                sequence=6,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:aaaa",
+                connection_generation=2,
+            ),
+            now=t5 + timedelta(seconds=2),
+        )
+        self.assertEqual(r4["status"], "reused")
+        self.assertFalse(r4["dispatched"])
+        self.assertEqual(r4["result"]["operation_ref"], "op_alpha_1")
+        self.assertEqual(r4["result"]["correlation_ref"], "call-e4")
+        self.assertEqual(r4["original_correlation_ref"], "call-e1")
+        self.assertEqual(r4["result"]["source_connection_generation"], 1)
+        self.assertEqual(len(self.calls_a), 2)
+
+        # Scoped get_operation_receipt enforces ownership while unscoped tenant/catalog lookup stays compatible
+        for ref in ("op_alpha_1", exec_ref_1):
+            with self.assertRaises(SessionAuthorityError) as rec_ctx:
+                self.gw.get_operation_receipt(
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    operation_ref=ref,
+                    voice_session_id="sess-other",
+                    case_id=uid(3002),
+                )
+            self.assertEqual(rec_ctx.exception.code, "OPERATION_AUTHORITY_MISMATCH")
+            self.assertEqual(
+                self.gw.get_operation_receipt(
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    operation_ref=ref,
+                    voice_session_id="sess-a",
+                ).operation_ref,
+                "op_alpha_1",
+            )
+            self.assertEqual(
+                self.gw.get_operation_receipt(
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    operation_ref=ref,
+                ).operation_ref,
+                "op_alpha_1",
+            )
+
+        # Mismatched explicit authority fields on get_operation_receipt also reject
+        with self.assertRaises(SessionAuthorityError) as rec_mismatch:
+            self.gw.get_operation_receipt(
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                operation_ref="op_alpha_1",
+                voice_session_id="sess-a",
+                case_id=uid(3002),
+            )
+        self.assertEqual(rec_mismatch.exception.code, "OPERATION_AUTHORITY_MISMATCH")
+
+        # Partial ownership mismatches (same TENANT_A/CAT_A)
+        partial_variants = [
+            ("sess-same-thread", uid(1001), uid(3102), "conn-pt"),
+            ("sess-same-case", uid(3201), uid(1002), "conn-pc"),
+            ("sess-same-both", uid(1001), uid(1002), "conn-pb"),
+        ]
+        for idx, (sid, th_id, cs_id, conn_id) in enumerate(partial_variants, start=1):
+            admit_and_connect(self.gw, sid, th_id, cs_id, conn_id)
+            cid = f"call-partial-{idx}"
+            with self.assertRaises(SessionAuthorityError) as p_ctx:
+                self.gw.ingest_media_event(
+                    make_tool_event(
+                        event_id=f"ep-{idx}",
+                        sequence=1,
+                        tenant_id=TENANT_A,
+                        catalog_id=CAT_A,
+                        session_id=sid,
+                        tool_name="alpha.reserve_slot",
+                        arguments={"item_code": "aaaa"},
+                        business_operation_key="order:mine:aaaa",
+                        call_id=cid,
+                    ),
+                    now=t5,
+                )
+            self.assertEqual(p_ctx.exception.code, "OPERATION_AUTHORITY_MISMATCH")
+            # call_id stays unoccupied for this session's own business key
+            r_own = self.gw.ingest_media_event(
+                make_tool_event(
+                    event_id=f"ep-own-{idx}",
+                    sequence=2,
+                    tenant_id=TENANT_A,
+                    catalog_id=CAT_A,
+                    session_id=sid,
+                    tool_name="alpha.reserve_slot",
+                    arguments={"item_code": f"own{idx}"},
+                    business_operation_key=f"order:partial:{idx}",
+                    call_id=cid,
+                ),
+                now=t5,
+            )
+            self.assertEqual(r_own["status"], "ok")
+            self.assertEqual(r_own["result"]["correlation_ref"], cid)
+
+        # Cross-catalog isolation: CAT_B / TENANT_B uses the exact same business_operation_key cleanly
+        r_b = self.gw.ingest_media_event(
+            make_tool_event(
+                event_id="eb-same-key",
+                sequence=1,
+                tenant_id=TENANT_B,
+                catalog_id=CAT_B,
+                session_id="sess-b",
+                tool_name="travel.submit_request",
+                arguments={"offer_ref": "aaaa"},
+                business_operation_key="order:mine:aaaa",
+            ),
+            now=t5,
+        )
+        self.assertEqual(r_b["status"], "ok")
+        self.assertTrue(r_b["dispatched"])
+        self.assertEqual(r_b["result"]["operation_ref"], "op_travel_1")
+        self.assertEqual(len(self.calls_b), 1)
+        self.assertFalse(any(cb.voice_session_id == "sess-a" for cb in self.cbs_b))
+        self.assertFalse(any(cb.voice_session_id == "sess-b" for cb in self.cbs_a))
+
+        # 2. Exact Codex probe — Timeout -> UNKNOWN path on a fresh instance
+        t_to = DualCatalogIsolationTest()
+        t_to.setUp()
+        reg_a = t_to.gw._catalogs[CAT_A].registration
+        orig_exec_a = reg_a.executor
+
+        def timeout_exec(req: ToolExecutionRequest) -> ToolExecutionResult:
+            t_to.calls_a.append(req)
+            raise TimeoutError("simulated timeout")
+
+        t_to.gw._catalogs[CAT_A].registration = replace(reg_a, executor=timeout_exec)
+        admit_and_connect(t_to.gw, "sess-other", uid(3001), uid(3002), "conn-other")
+
+        r_to_1 = t_to.gw.ingest_media_event(e1, now=t5)
+        self.assertEqual(r_to_1["status"], "ok")
+        self.assertEqual(r_to_1["result"]["outcome"], "unknown")
+        unknown_op_ref = r_to_1["result"]["operation_ref"]
+        unknown_rec_tok = r_to_1["result"]["reconciliation_token"]
+        self.assertTrue(unknown_op_ref.startswith("op_unknown_"))
+        self.assertTrue(unknown_rec_tok.startswith("rec_"))
+        self.assertEqual(len(t_to.calls_a), 1)
+
+        with self.assertRaises(SessionAuthorityError) as ctx_to_other:
+            t_to.gw.ingest_media_event(e2, now=t5)
+        self.assertEqual(ctx_to_other.exception.code, "OPERATION_AUTHORITY_MISMATCH")
+        self.assertNotIn(unknown_op_ref, str(ctx_to_other.exception))
+        self.assertNotIn(unknown_rec_tok, str(ctx_to_other.exception))
+        self.assertNotIn("op_unknown_", str(ctx_to_other.exception))
+        self.assertNotIn("rec_", str(ctx_to_other.exception))
+        self.assertEqual(len(t_to.calls_a), 1)
+
+        # Restore normal executor and verify call-e2 is still free on sess-other
+        t_to.gw._catalogs[CAT_A].registration = replace(reg_a, executor=orig_exec_a)
+        r_to_other_own = t_to.gw.ingest_media_event(
+            make_tool_event(
+                event_id="e2-to-own",
+                sequence=4,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-other",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "own"},
+                business_operation_key="order:other:to",
+                call_id="call-e2",
+            ),
+            now=t5,
+        )
+        self.assertEqual(r_to_other_own["status"], "ok")
+        self.assertEqual(r_to_other_own["result"]["correlation_ref"], "call-e2")
+
+        # Owner session gen=1 & post-reconnect gen=2 still reuse the exact same UNKNOWN receipt
+        r_to_3 = t_to.gw.ingest_media_event(e3, now=t5)
+        self.assertEqual(r_to_3["status"], "reused")
+        self.assertFalse(r_to_3["dispatched"])
+        self.assertEqual(r_to_3["result"]["outcome"], "unknown")
+        self.assertEqual(r_to_3["result"]["operation_ref"], unknown_op_ref)
+        self.assertEqual(r_to_3["result"]["reconciliation_token"], unknown_rec_tok)
+        self.assertEqual(r_to_3["result"]["source_connection_generation"], 1)
+
+        t_to.gw.disconnect_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a", now=t5)
+        t_to.gw.reconnect_session(
+            tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a", now=t5 + timedelta(seconds=1)
+        )
+        r_to_4 = t_to.gw.ingest_media_event(
+            make_tool_event(
+                event_id="e4-to",
+                sequence=5,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:aaaa",
+                connection_generation=2,
+            ),
+            now=t5 + timedelta(seconds=2),
+        )
+        self.assertEqual(r_to_4["status"], "reused")
+        self.assertFalse(r_to_4["dispatched"])
+        self.assertEqual(r_to_4["result"]["operation_ref"], unknown_op_ref)
+        self.assertEqual(r_to_4["result"]["reconciliation_token"], unknown_rec_tok)
+        self.assertEqual(r_to_4["result"]["source_connection_generation"], 1)
+        self.assertEqual(len(t_to.calls_a), 2)
+
+        # 3. In-flight cross-case rejection (reentrant inside executor)
+        t_inf = DualCatalogIsolationTest()
+        t_inf.setUp()
+        admit_and_connect(t_inf.gw, "sess-other", uid(3001), uid(3002), "conn-other")
+        reg_inf = t_inf.gw._catalogs[CAT_A].registration
+        orig_exec_inf = reg_inf.executor
+        nested_other_errors: list[tuple[str, str]] = []
+        nested_owner_results: list[dict[str, Any]] = []
+        entered_inf = False
+
+        def inflight_exec(req: ToolExecutionRequest) -> ToolExecutionResult:
+            nonlocal entered_inf
+            if not entered_inf and req.trusted_context.business_operation_key == "order:mine:inflight":
+                entered_inf = True
+                for ev_id, seq_n, item_val, cid in (
+                    ("inf-other-same", 1, "aaaa", "call-inf-other"),
+                    ("inf-other-diff", 2, "zzzz", "call-inf-other-diff"),
+                ):
+                    try:
+                        t_inf.gw.ingest_media_event(
+                            make_tool_event(
+                                event_id=ev_id,
+                                sequence=seq_n,
+                                tenant_id=TENANT_A,
+                                catalog_id=CAT_A,
+                                session_id="sess-other",
+                                tool_name="alpha.reserve_slot",
+                                arguments={"item_code": item_val},
+                                business_operation_key="order:mine:inflight",
+                                call_id=cid,
+                            ),
+                            now=t5,
+                        )
+                    except SessionAuthorityError as exc:
+                        nested_other_errors.append((exc.code, str(exc)))
+                nested_owner_results.append(
+                    t_inf.gw.ingest_media_event(
+                        make_tool_event(
+                            event_id="inf-owner-reenter",
+                            sequence=2,
+                            tenant_id=TENANT_A,
+                            catalog_id=CAT_A,
+                            session_id="sess-a",
+                            tool_name="alpha.reserve_slot",
+                            arguments={"item_code": "aaaa"},
+                            business_operation_key="order:mine:inflight",
+                            call_id="call-inf-owner-2",
+                        ),
+                        now=t5,
+                    )
+                )
+            return orig_exec_inf(req)
+
+        t_inf.gw._catalogs[CAT_A].registration = replace(reg_inf, executor=inflight_exec)
+        r_inf_1 = t_inf.gw.ingest_media_event(
+            make_tool_event(
+                event_id="inf-owner-1",
+                sequence=1,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:inflight",
+                call_id="call-inf-owner-1",
+            ),
+            now=t5,
+        )
+        self.assertEqual(r_inf_1["status"], "ok")
+        self.assertEqual(len(t_inf.calls_a), 1)
+        self.assertEqual(len(nested_other_errors), 2)
+        for err_code, err_msg in nested_other_errors:
+            self.assertEqual(err_code, "OPERATION_AUTHORITY_MISMATCH")
+            self.assertNotIn("rec_inflight_", err_msg)
+            self.assertNotIn("exec_", err_msg)
+            self.assertNotIn("sess-a", err_msg)
+        self.assertEqual(len(nested_owner_results), 1)
+        self.assertEqual(nested_owner_results[0]["status"], "in_flight")
+        self.assertEqual(nested_owner_results[0]["code"], "operation_in_flight")
+        self.assertFalse(nested_owner_results[0]["dispatched"])
+
+        # call-inf-other stayed unoccupied on sess-other
+        r_inf_other_own = t_inf.gw.ingest_media_event(
+            make_tool_event(
+                event_id="inf-other-own",
+                sequence=3,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-other",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "other"},
+                business_operation_key="order:other:inflight",
+                call_id="call-inf-other",
+            ),
+            now=t5,
+        )
+        self.assertEqual(r_inf_other_own["status"], "ok")
+        self.assertEqual(r_inf_other_own["result"]["correlation_ref"], "call-inf-other")
+        self.assertEqual(len(t_inf.calls_a), 2)
+
+        # Owner reconnect reuse still succeeds
+        t_inf.gw.disconnect_session(tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a", now=t5)
+        t_inf.gw.reconnect_session(
+            tenant_id=TENANT_A, catalog_id=CAT_A, voice_session_id="sess-a", now=t5 + timedelta(seconds=1)
+        )
+        r_inf_owner_g2 = t_inf.gw.ingest_media_event(
+            make_tool_event(
+                event_id="inf-owner-g2",
+                sequence=3,
+                tenant_id=TENANT_A,
+                catalog_id=CAT_A,
+                session_id="sess-a",
+                tool_name="alpha.reserve_slot",
+                arguments={"item_code": "aaaa"},
+                business_operation_key="order:mine:inflight",
+                call_id="call-inf-owner-g2",
+                connection_generation=2,
+            ),
+            now=t5 + timedelta(seconds=2),
+        )
+        self.assertEqual(r_inf_owner_g2["status"], "reused")
+        self.assertFalse(r_inf_owner_g2["dispatched"])
+        self.assertEqual(r_inf_owner_g2["result"]["operation_ref"], r_inf_1["result"]["operation_ref"])
+        self.assertEqual(r_inf_owner_g2["result"]["source_connection_generation"], 1)
+        self.assertEqual(len(t_inf.calls_a), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

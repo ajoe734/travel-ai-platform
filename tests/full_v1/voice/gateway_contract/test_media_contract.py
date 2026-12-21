@@ -21,6 +21,7 @@ from connectors.voice_gateway import (
     MediaEventEnvelope,
     OperationConflictError,
     ReplayGuard,
+    SessionAuthorityError,
     SessionState,
     TenantIsolationError,
     ToolDefinition,
@@ -4602,6 +4603,265 @@ class MediaContractTest(unittest.TestCase):
         self.assertEqual(len(seen_calls), calls_before + 1)
         json.dumps(r_dag2, allow_nan=False)
         validate_boundary_payload(r_dag2["result"])
+
+    def test_cross_case_in_flight_and_reconnect_reuse_authority_boundary(self) -> None:
+        """F27: second same-tenant session is rejected across in-flight, UNKNOWN, and OK without re-dispatch."""
+        other_grant = self.gw.admit_session(
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-other",
+            conversation_thread_id=str(UUID(int=901)),
+            case_id=str(UUID(int=902)),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            now=T0,
+        )
+        self.gw.connect_media(
+            grant_token=other_grant.grant_token,
+            tenant_id=TENANT,
+            catalog_id=CAT,
+            voice_session_id="sess-media-other",
+            media_start_payload={
+                "connection_id": "conn-media-other",
+                "channel": "PJSIP/conn-media-other",
+                "format": "ulaw",
+                "optimal_frame_size": 160,
+                "ptime_ms": 20,
+            },
+            now=T0 + timedelta(seconds=1),
+        )
+
+        def make_other_event(
+            event_id: str,
+            seq: int,
+            *,
+            bkey: str,
+            party_size: int = 2,
+            call_id: str,
+        ) -> MediaEventEnvelope:
+            body = {
+                "tool_name": "media.update_order",
+                "arguments": {"party_size": party_size},
+                "business_operation_key": bkey,
+            }
+            return MediaEventEnvelope(
+                event_version=MEDIA_EVENT_VERSION,
+                event_id=event_id,
+                source_event_id=f"src-{event_id}",
+                sequence=seq,
+                tenant_id=TENANT,
+                catalog_id=CAT,
+                voice_session_id="sess-media-other",
+                transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+                verification_tier=VerificationTier.CONTRACT_UNIT,
+                connection_generation=1,
+                owner_epoch=0,
+                playback_generation=1,
+                playback_sequence=0,
+                response_id=f"resp-{event_id}",
+                item_id=f"item-{event_id}",
+                call_id=call_id,
+                kind="tool_proposal",
+                occurred_at="2026-12-21T03:00:05Z",
+                payload_hash=request_hash(body),
+                payload=body,
+            )
+
+        reg = self.gw._catalogs[CAT].registration
+        orig_exec = reg.executor
+        nested_other_codes: list[str] = []
+        nested_owner_status: list[str] = []
+        in_flight_mode = "ok"
+        entered = False
+
+        def wrapped_exec(req: ToolExecutionRequest) -> ToolExecutionResult:
+            nonlocal entered
+            if not entered:
+                entered = True
+                try:
+                    self.gw.ingest_media_event(
+                        make_other_event(
+                            f"f27-inf-other-{in_flight_mode}",
+                            10 if in_flight_mode == "ok" else 20,
+                            bkey=req.trusted_context.business_operation_key or "",
+                            party_size=req.arguments["party_size"],
+                            call_id=f"c-inf-other-{in_flight_mode}",
+                        ),
+                        now=T0 + timedelta(seconds=5),
+                    )
+                except SessionAuthorityError as exc:
+                    nested_other_codes.append(exc.code)
+                owner_re = self.gw.ingest_media_event(
+                    make_event(
+                        event_id=f"f27-inf-owner-{in_flight_mode}",
+                        seq=10 if in_flight_mode == "ok" else 20,
+                        kind="tool_proposal",
+                        call_id=f"c-inf-owner-{in_flight_mode}",
+                        payload={
+                            "tool_name": "media.update_order",
+                            "arguments": {"party_size": req.arguments["party_size"]},
+                            "business_operation_key": req.trusted_context.business_operation_key,
+                        },
+                    ),
+                    now=T0 + timedelta(seconds=5),
+                )
+                nested_owner_status.append(owner_re["status"])
+            if in_flight_mode == "timeout":
+                self.exec_count += 1
+                raise TimeoutError("simulated timeout")
+            return orig_exec(req)
+
+        self.gw._catalogs[CAT].registration = replace(reg, executor=wrapped_exec)
+
+        # OK path (with in-flight probe)
+        r_ok = self.gw.ingest_media_event(
+            make_event(
+                event_id="f27-ok-1",
+                seq=1,
+                kind="tool_proposal",
+                call_id="c-ok-1",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 2},
+                    "business_operation_key": "media:f27:ok",
+                },
+            ),
+            now=T0 + timedelta(seconds=5),
+        )
+        self.assertEqual(r_ok["status"], "ok")
+        self.assertEqual(nested_other_codes, ["OPERATION_AUTHORITY_MISMATCH"])
+        self.assertEqual(nested_owner_status, ["in_flight"])
+        self.assertEqual(self.exec_count, 1)
+
+        with self.assertRaises(SessionAuthorityError) as post_ok_ctx:
+            self.gw.ingest_media_event(
+                make_other_event(
+                    "f27-ok-other-post",
+                    11,
+                    bkey="media:f27:ok",
+                    party_size=2,
+                    call_id="c-inf-other-ok",
+                ),
+                now=T0 + timedelta(seconds=6),
+            )
+        self.assertEqual(post_ok_ctx.exception.code, "OPERATION_AUTHORITY_MISMATCH")
+        self.assertEqual(self.exec_count, 1)
+
+        # Verify c-inf-other-ok stayed free
+        r_other_own = self.gw.ingest_media_event(
+            make_other_event(
+                "f27-ok-other-own",
+                12,
+                bkey="media:f27:other:own",
+                party_size=5,
+                call_id="c-inf-other-ok",
+            ),
+            now=T0 + timedelta(seconds=6),
+        )
+        self.assertEqual(r_other_own["status"], "ok")
+        self.assertEqual(r_other_own["result"]["correlation_ref"], "c-inf-other-ok")
+        self.assertEqual(self.exec_count, 2)
+
+        # Timeout -> UNKNOWN path (with in-flight probe)
+        nested_other_codes.clear()
+        nested_owner_status.clear()
+        in_flight_mode = "timeout"
+        entered = False
+        r_unk = self.gw.ingest_media_event(
+            make_event(
+                event_id="f27-unk-1",
+                seq=2,
+                kind="tool_proposal",
+                call_id="c-unk-1",
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:f27:unk",
+                },
+            ),
+            now=T0 + timedelta(seconds=7),
+        )
+        self.assertEqual(r_unk["status"], "ok")
+        self.assertEqual(r_unk["result"]["outcome"], "unknown")
+        self.assertEqual(nested_other_codes, ["OPERATION_AUTHORITY_MISMATCH"])
+        self.assertEqual(nested_owner_status, ["in_flight"])
+        self.assertEqual(self.exec_count, 3)
+
+        with self.assertRaises(SessionAuthorityError) as post_unk_ctx:
+            self.gw.ingest_media_event(
+                make_other_event(
+                    "f27-unk-other-post",
+                    21,
+                    bkey="media:f27:unk",
+                    party_size=3,
+                    call_id="c-inf-other-timeout",
+                ),
+                now=T0 + timedelta(seconds=8),
+            )
+        self.assertEqual(post_unk_ctx.exception.code, "OPERATION_AUTHORITY_MISMATCH")
+        self.assertNotIn("op_unknown_", str(post_unk_ctx.exception))
+        self.assertEqual(self.exec_count, 3)
+
+        # Owner disconnect -> reconnect gen=2 reuses both OK and UNKNOWN receipts without re-dispatch
+        self.gw.disconnect_session(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1", now=T0 + timedelta(seconds=9))
+        self.gw.reconnect_session(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1", now=T0 + timedelta(seconds=10))
+        r_ok_g2 = self.gw.ingest_media_event(
+            make_event(
+                event_id="f27-ok-g2",
+                seq=3,
+                kind="tool_proposal",
+                call_id="c-ok-g2",
+                gen=2,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 2},
+                    "business_operation_key": "media:f27:ok",
+                },
+            ),
+            now=T0 + timedelta(seconds=11),
+        )
+        r_unk_g2 = self.gw.ingest_media_event(
+            make_event(
+                event_id="f27-unk-g2",
+                seq=4,
+                kind="tool_proposal",
+                call_id="c-unk-g2",
+                gen=2,
+                payload={
+                    "tool_name": "media.update_order",
+                    "arguments": {"party_size": 3},
+                    "business_operation_key": "media:f27:unk",
+                },
+            ),
+            now=T0 + timedelta(seconds=11),
+        )
+        self.assertEqual(r_ok_g2["status"], "reused")
+        self.assertEqual(r_ok_g2["result"]["operation_ref"], r_ok["result"]["operation_ref"])
+        self.assertEqual(r_ok_g2["result"]["source_connection_generation"], 1)
+        self.assertEqual(r_unk_g2["status"], "reused")
+        self.assertEqual(r_unk_g2["result"]["operation_ref"], r_unk["result"]["operation_ref"])
+        self.assertEqual(r_unk_g2["result"]["reconciliation_token"], r_unk["result"]["reconciliation_token"])
+        self.assertEqual(r_unk_g2["result"]["source_connection_generation"], 1)
+        self.assertEqual(self.exec_count, 3)
+
+        # Verify scoped receipt lookup rejects other session and accepts owner session
+        with self.assertRaises(SessionAuthorityError) as rec_ctx:
+            self.gw.get_operation_receipt(
+                tenant_id=TENANT,
+                catalog_id=CAT,
+                operation_ref=r_unk["result"]["operation_ref"],
+                voice_session_id="sess-media-other",
+            )
+        self.assertEqual(rec_ctx.exception.code, "OPERATION_AUTHORITY_MISMATCH")
+        self.assertEqual(
+            self.gw.get_operation_receipt(
+                tenant_id=TENANT,
+                catalog_id=CAT,
+                operation_ref=r_unk["result"]["operation_ref"],
+                voice_session_id="sess-media-1",
+            ).operation_ref,
+            r_unk["result"]["operation_ref"],
+        )
 
 
 if __name__ == "__main__":

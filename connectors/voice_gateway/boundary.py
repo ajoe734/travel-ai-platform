@@ -443,6 +443,10 @@ def _find_executor_result_mismatches(result: Any, req: ToolExecutionRequest) -> 
 class _DispatchReceipt:
     tenant_id: str
     catalog_id: str
+    voice_session_id: str
+    conversation_thread_id: str
+    case_id: str
+    principal_grant_ref: str
     execution_ref: str
     tool_name: str
     business_operation_key: str | None
@@ -610,11 +614,51 @@ class VoiceGatewayBoundary(Connector):
             return SessionState.TRANSFERRING
         return SessionState.ACTIVE
 
+    @staticmethod
+    def _ensure_receipt_authority(
+        receipt: _DispatchReceipt,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str | None = None,
+        conversation_thread_id: str | None = None,
+        case_id: str | None = None,
+        principal_grant_ref: str | None = None,
+    ) -> None:
+        if receipt.tenant_id != tenant_id:
+            raise TenantIsolationError(
+                "CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant"
+            )
+        if receipt.catalog_id != catalog_id:
+            raise CatalogIsolationError(
+                "CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog"
+            )
+        if (
+            (voice_session_id is not None and receipt.voice_session_id != voice_session_id)
+            or (
+                conversation_thread_id is not None
+                and receipt.conversation_thread_id != conversation_thread_id
+            )
+            or (case_id is not None and receipt.case_id != case_id)
+            or (
+                principal_grant_ref is not None
+                and receipt.principal_grant_ref != principal_grant_ref
+            )
+        ):
+            raise SessionAuthorityError(
+                "OPERATION_AUTHORITY_MISMATCH",
+                "session authority does not match existing operation owner",
+            )
+
     def _reserve_dispatch_receipt(
         self,
         *,
         tenant_id: str,
         catalog_id: str,
+        voice_session_id: str,
+        conversation_thread_id: str,
+        case_id: str,
+        principal_grant_ref: str,
         execution_ref: str,
         tool_name: str,
         business_operation_key: str | None,
@@ -631,6 +675,10 @@ class VoiceGatewayBoundary(Connector):
         self._dispatch_receipts[key] = _DispatchReceipt(
             tenant_id=tenant_id,
             catalog_id=catalog_id,
+            voice_session_id=voice_session_id,
+            conversation_thread_id=conversation_thread_id,
+            case_id=case_id,
+            principal_grant_ref=principal_grant_ref,
             execution_ref=execution_ref,
             tool_name=tool_name,
             business_operation_key=business_operation_key,
@@ -644,6 +692,10 @@ class VoiceGatewayBoundary(Connector):
         *,
         tenant_id: str,
         catalog_id: str,
+        voice_session_id: str,
+        conversation_thread_id: str,
+        case_id: str,
+        principal_grant_ref: str,
         execution_ref: str,
         tool_name: str,
         business_operation_key: str | None,
@@ -657,6 +709,10 @@ class VoiceGatewayBoundary(Connector):
             self._reserve_dispatch_receipt(
                 tenant_id=tenant_id,
                 catalog_id=catalog_id,
+                voice_session_id=voice_session_id,
+                conversation_thread_id=conversation_thread_id,
+                case_id=case_id,
+                principal_grant_ref=principal_grant_ref,
                 execution_ref=execution_ref,
                 tool_name=tool_name,
                 business_operation_key=business_operation_key,
@@ -668,6 +724,10 @@ class VoiceGatewayBoundary(Connector):
         if (
             existing.tenant_id != tenant_id
             or existing.catalog_id != catalog_id
+            or existing.voice_session_id != voice_session_id
+            or existing.conversation_thread_id != conversation_thread_id
+            or existing.case_id != case_id
+            or existing.principal_grant_ref != principal_grant_ref
             or existing.execution_ref != execution_ref
             or existing.tool_name != tool_name
             or existing.business_operation_key != business_operation_key
@@ -722,13 +782,27 @@ class VoiceGatewayBoundary(Connector):
         tenant_id: str,
         catalog_id: str,
         operation_ref: str,
+        *,
+        voice_session_id: str | None = None,
+        conversation_thread_id: str | None = None,
+        case_id: str | None = None,
+        principal_grant_ref: str | None = None,
     ) -> ToolExecutionResult:
+        has_authority_scope = any(
+            v is not None
+            for v in (voice_session_id, conversation_thread_id, case_id, principal_grant_ref)
+        )
         dispatch_entry = self._dispatch_receipts.get((tenant_id, catalog_id, operation_ref))
         if dispatch_entry is not None:
-            if dispatch_entry.tenant_id != tenant_id:
-                raise TenantIsolationError("CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant")
-            if dispatch_entry.catalog_id != catalog_id:
-                raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
+            self._ensure_receipt_authority(
+                dispatch_entry,
+                tenant_id=tenant_id,
+                catalog_id=catalog_id,
+                voice_session_id=voice_session_id,
+                conversation_thread_id=conversation_thread_id,
+                case_id=case_id,
+                principal_grant_ref=principal_grant_ref,
+            )
             return _clone_tool_result(dispatch_entry.result)
         alias_entry = self._operations.get((tenant_id, catalog_id, operation_ref))
         if alias_entry is not None:
@@ -737,7 +811,23 @@ class VoiceGatewayBoundary(Connector):
             if alias_entry.catalog_id != catalog_id:
                 raise CatalogIsolationError("CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog")
             target = self._dispatch_receipts.get((tenant_id, catalog_id, alias_entry.execution_ref))
-            return _clone_tool_result(target.result if target is not None else alias_entry.result)
+            if target is not None:
+                self._ensure_receipt_authority(
+                    target,
+                    tenant_id=tenant_id,
+                    catalog_id=catalog_id,
+                    voice_session_id=voice_session_id,
+                    conversation_thread_id=conversation_thread_id,
+                    case_id=case_id,
+                    principal_grant_ref=principal_grant_ref,
+                )
+                return _clone_tool_result(target.result)
+            if has_authority_scope:
+                raise OperationConflictError(
+                    "RECEIPT_MISSING",
+                    "authoritative dispatch receipt missing for operation alias",
+                )
+            return _clone_tool_result(alias_entry.result)
         for other_tenant, other_catalog, other_ref in self._dispatch_receipts:
             if other_ref == operation_ref:
                 if other_tenant != tenant_id:
@@ -1574,23 +1664,26 @@ class VoiceGatewayBoundary(Connector):
                     business_operation_key,
                 )
                 if existing is not None:
-                    if existing.request_hash != req_hash:
-                        raise OperationConflictError(
-                            "BUSINESS_KEY_CONFLICT",
-                            f"business_operation_key {business_operation_key} reused with different payload",
-                        )
                     cached = self._dispatch_receipts.get(
                         (slot.record.tenant_id, slot.record.catalog_id, existing.external_reference)
                     )
                     if cached is None:
                         raise OperationConflictError("RECEIPT_MISSING", "cached receipt missing for reused operation")
-                    if cached.tenant_id != slot.record.tenant_id:
-                        raise TenantIsolationError(
-                            "CROSS_TENANT_OPERATION_ACCESS", "operation belongs to another tenant"
-                        )
-                    if cached.catalog_id != slot.record.catalog_id:
-                        raise CatalogIsolationError(
-                            "CROSS_CATALOG_OPERATION_ACCESS", "operation belongs to another catalog"
+                    # Verify authoritative ownership BEFORE payload-hash comparison,
+                    # call_id binding, idempotency reuse(), or returning any receipt data.
+                    self._ensure_receipt_authority(
+                        cached,
+                        tenant_id=slot.record.tenant_id,
+                        catalog_id=slot.record.catalog_id,
+                        voice_session_id=slot.record.voice_session_id,
+                        conversation_thread_id=slot.record.conversation_thread_id,
+                        case_id=slot.record.case_id,
+                        principal_grant_ref=slot.record.principal_grant_ref,
+                    )
+                    if existing.request_hash != req_hash:
+                        raise OperationConflictError(
+                            "BUSINESS_KEY_CONFLICT",
+                            f"business_operation_key {business_operation_key} reused with different payload",
                         )
                     if (
                         cached.execution_ref != existing.external_reference
@@ -1761,6 +1854,10 @@ class VoiceGatewayBoundary(Connector):
                 self._reserve_dispatch_receipt(
                     tenant_id=slot.record.tenant_id,
                     catalog_id=slot.record.catalog_id,
+                    voice_session_id=ctx.voice_session_id,
+                    conversation_thread_id=ctx.conversation_thread_id,
+                    case_id=ctx.case_id,
+                    principal_grant_ref=ctx.principal_grant_ref,
                     execution_ref=execution_ref,
                     tool_name=tool_name,
                     business_operation_key=business_operation_key,
@@ -1824,6 +1921,10 @@ class VoiceGatewayBoundary(Connector):
                     self._update_dispatch_receipt(
                         tenant_id=slot.record.tenant_id,
                         catalog_id=slot.record.catalog_id,
+                        voice_session_id=ctx.voice_session_id,
+                        conversation_thread_id=ctx.conversation_thread_id,
+                        case_id=ctx.case_id,
+                        principal_grant_ref=ctx.principal_grant_ref,
                         execution_ref=execution_ref,
                         tool_name=tool_name,
                         business_operation_key=business_operation_key,
@@ -1876,6 +1977,10 @@ class VoiceGatewayBoundary(Connector):
                         self._update_dispatch_receipt(
                             tenant_id=slot.record.tenant_id,
                             catalog_id=slot.record.catalog_id,
+                            voice_session_id=ctx.voice_session_id,
+                            conversation_thread_id=ctx.conversation_thread_id,
+                            case_id=ctx.case_id,
+                            principal_grant_ref=ctx.principal_grant_ref,
                             execution_ref=execution_ref,
                             tool_name=req.tool_name,
                             business_operation_key=business_operation_key,
@@ -1954,6 +2059,10 @@ class VoiceGatewayBoundary(Connector):
                     self._update_dispatch_receipt(
                         tenant_id=slot.record.tenant_id,
                         catalog_id=slot.record.catalog_id,
+                        voice_session_id=ctx.voice_session_id,
+                        conversation_thread_id=ctx.conversation_thread_id,
+                        case_id=ctx.case_id,
+                        principal_grant_ref=ctx.principal_grant_ref,
                         execution_ref=execution_ref,
                         tool_name=req.tool_name,
                         business_operation_key=business_operation_key,
@@ -1982,6 +2091,10 @@ class VoiceGatewayBoundary(Connector):
                     self._update_dispatch_receipt(
                         tenant_id=slot.record.tenant_id,
                         catalog_id=slot.record.catalog_id,
+                        voice_session_id=ctx.voice_session_id,
+                        conversation_thread_id=ctx.conversation_thread_id,
+                        case_id=ctx.case_id,
+                        principal_grant_ref=ctx.principal_grant_ref,
                         execution_ref=execution_ref,
                         tool_name=req.tool_name,
                         business_operation_key=business_operation_key,
@@ -2002,6 +2115,10 @@ class VoiceGatewayBoundary(Connector):
                     self._reserve_dispatch_receipt(
                         tenant_id=slot.record.tenant_id,
                         catalog_id=slot.record.catalog_id,
+                        voice_session_id=ctx.voice_session_id,
+                        conversation_thread_id=ctx.conversation_thread_id,
+                        case_id=ctx.case_id,
+                        principal_grant_ref=ctx.principal_grant_ref,
                         execution_ref=execution_ref,
                         tool_name=req.tool_name,
                         business_operation_key=None,
@@ -2063,11 +2180,56 @@ class VoiceGatewayBoundary(Connector):
         return {"status": "ok", "dispatched": True, "result": result.to_dict()}
 
     def get_operation_receipt(
-        self, *, tenant_id: str, catalog_id: str, operation_ref: str
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        operation_ref: str,
+        voice_session_id: str | None = None,
+        conversation_thread_id: str | None = None,
+        case_id: str | None = None,
+        principal_grant_ref: str | None = None,
     ) -> ToolExecutionResult:
         self._require_catalog_for_tenant(tenant_id, catalog_id)
+        _validate_optional_nonblank_id(voice_session_id, "voice_session_id")
+        _validate_optional_nonblank_id(conversation_thread_id, "conversation_thread_id")
+        _validate_optional_nonblank_id(case_id, "case_id")
+        _validate_optional_nonblank_id(principal_grant_ref, "principal_grant_ref")
+        scope_session_id = voice_session_id
+        scope_thread_id = conversation_thread_id
+        scope_case_id = case_id
+        scope_principal = principal_grant_ref
+        if voice_session_id is not None:
+            slot = self._require_session(tenant_id, catalog_id, voice_session_id)
+            if (
+                (
+                    conversation_thread_id is not None
+                    and slot.record.conversation_thread_id != conversation_thread_id
+                )
+                or (case_id is not None and slot.record.case_id != case_id)
+                or (
+                    principal_grant_ref is not None
+                    and slot.record.principal_grant_ref != principal_grant_ref
+                )
+            ):
+                raise SessionAuthorityError(
+                    "OPERATION_AUTHORITY_MISMATCH",
+                    "session authority does not match existing operation owner",
+                )
+            scope_session_id = slot.record.voice_session_id
+            scope_thread_id = slot.record.conversation_thread_id
+            scope_case_id = slot.record.case_id
+            scope_principal = slot.record.principal_grant_ref
         with self._dispatch_lock:
-            return self._lookup_operation_receipt(tenant_id, catalog_id, operation_ref)
+            return self._lookup_operation_receipt(
+                tenant_id,
+                catalog_id,
+                operation_ref,
+                voice_session_id=scope_session_id,
+                conversation_thread_id=scope_thread_id,
+                case_id=scope_case_id,
+                principal_grant_ref=scope_principal,
+            )
 
     # ------------------------------------------------------------------
     # Recording consent (isolated per tenant/catalog/session)
