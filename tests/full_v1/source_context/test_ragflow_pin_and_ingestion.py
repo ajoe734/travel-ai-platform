@@ -20,12 +20,14 @@ from connectors.ragflow.ingestion import (
 from connectors.ragflow.pin import (
     EnginePinError,
     RAGFLOW_V1_1_0_PIN,
+    normalize_ragflow_base_url,
     parse_env_file,
     validate_compose_file_pins,
     validate_dedicated_tenant_compose_pair,
     validate_engine_pin_json,
     validate_image_ref,
 )
+from connectors.ragflow.retrieval import RagflowConfig
 
 from scripts import ragflow_holdout as rh
 
@@ -660,6 +662,127 @@ class TestHoldoutBridgeAndPromptInjectionBoundary(unittest.TestCase):
                 "/api/v1/system/healthz",
                 extra_headers={"authorization": "Bearer evil"},
             )
+
+    def test_base_url_canonicalization_and_boundary_endpoint_validation(self) -> None:
+        # 等價 URL 正規化（大小寫、尾端斜線、DNS 尾端句點、預設埠、路徑尾端斜線、IPv6 壓縮）
+        equivalences = [
+            ("http://ragflow.internal:9380", "HTTP://RAGFLOW.INTERNAL:9380/"),
+            ("http://ragflow.internal:9380", "http://ragflow.internal.:9380///"),
+            ("http://ragflow.internal", "HTTP://RAGFLOW.INTERNAL:80/"),
+            ("https://ragflow.internal", "HTTPS://RAGFLOW.INTERNAL:443///"),
+            ("https://gw.internal/ragflow", "HTTPS://GW.INTERNAL.:443/ragflow///"),
+            ("http://[2001:db8::1]:9380", "HTTP://[2001:0DB8:0000:0000:0000:0000:0000:0001]:9380/"),
+            ("https://[::1]", "https://[0:0:0:0:0:0:0:1]:443/"),
+            ("http://127.0.0.1:9380", "http://127.0.0.1:9380/"),
+        ]
+        for expected, variant in equivalences:
+            self.assertEqual(normalize_ragflow_base_url(expected), expected)
+            self.assertEqual(normalize_ragflow_base_url(variant), expected)
+            boundary = TenantInstanceBoundary(
+                tenant_id=str(uuid4()),
+                instance_id="inst-canon",
+                dataset_id="ds-canon",
+                base_url=variant,
+                api_key="test-only-placeholder-key",
+                credential_ref="projects/demo/secrets/canon/versions/1",
+                isolation_mode="DEDICATED_DATASET",
+            )
+            self.assertEqual(boundary.base_url, expected)
+            cfg = RagflowConfig(base_url=variant, api_key_provider=lambda: "test-only-placeholder-key")
+            self.assertEqual(cfg.base_url, expected)
+
+        # 不同 host / port / scheme / path prefix 保持區分
+        distinct = {
+            normalize_ragflow_base_url(u)
+            for u in (
+                "http://ragflow.internal:9380",
+                "https://ragflow.internal:9380",
+                "http://ragflow.internal:9381",
+                "http://ragflow-b.internal:9380",
+                "http://ragflow.internal:9380/api-proxy",
+            )
+        }
+        self.assertEqual(len(distinct), 5)
+
+        # 非法或繞過型 URL 一律拒絕
+        invalid_urls = [
+            "",
+            "   ",
+            "ftp://ragflow.internal:9380",
+            "http://user:pass@ragflow.internal:9380",
+            "http://@ragflow.internal:9380",
+            "http://ragflow.internal:9380?foo=bar",
+            "http://ragflow.internal:9380#frag",
+            "http://ragflow.internal:9380/a/../b",
+            "http://ragflow.internal:9380/a/./b",
+            "http://ragflow.internal:9380/a//b",
+            "http://ragflow.internal:9380/%2f",
+            "http://ragflow.internal:9380\\path",
+            "http://ragflow.internal:0",
+            "http://ragflow.internal:65536",
+            "http://ragflow.internal:09380",
+            "http://ragflow.internal:",
+            "http://ragflow..internal:9380",
+            "http://127.0.0.1.:9380",
+            "http://0127.0.0.1:9380",
+            "http://[::ffff:10.0.0.1]:9380",
+            "http://ragflow.internal :9380",
+            "http://ragflow.internal\t:9380",
+        ]
+        for bad in invalid_urls:
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                normalize_ragflow_base_url(bad)
+
+        # Connector 正反例：同正規化端點輸出統一 URL 且阻擋跨 dataset；不同端點可合法同名 dataset
+        tr_same = FakeTransport([_json_response({"code": 0, "data": {"docs": []}})])
+        conn_same = RagflowIngestionConnector(
+            TenantInstanceBoundary(
+                tenant_id=str(uuid4()),
+                instance_id="ragflow-shared-01",
+                dataset_id="ds-a",
+                base_url="HTTP://RAGFLOW.INTERNAL:9380/",
+                api_key="test-only-placeholder-key",
+                credential_ref="projects/demo/secrets/a/versions/1",
+                isolation_mode="DEDICATED_DATASET",
+            ),
+            transport=tr_same,
+        )
+        self.assertEqual(conn_same.list_documents("ds-a").status, "SUCCEEDED")
+        self.assertEqual(tr_same.requests[0].url, "http://ragflow.internal:9380/api/v1/datasets/ds-a/documents")
+        with self.assertRaises(PermissionError):
+            conn_same.list_documents("ds-b")
+
+        tr_alpha = FakeTransport([_json_response({"code": 0, "data": {"docs": []}})])
+        tr_beta = FakeTransport([_json_response({"code": 0, "data": {"docs": []}})])
+        conn_alpha = RagflowIngestionConnector(
+            TenantInstanceBoundary(
+                tenant_id=str(uuid4()),
+                instance_id="inst-alpha",
+                dataset_id="ds-common",
+                base_url="https://ragflow-alpha.internal:443/",
+                api_key="test-only-placeholder-key",
+                credential_ref="projects/demo/secrets/alpha/versions/1",
+                isolation_mode="DEDICATED_INSTANCE",
+            ),
+            transport=tr_alpha,
+        )
+        conn_beta = RagflowIngestionConnector(
+            TenantInstanceBoundary(
+                tenant_id=str(uuid4()),
+                instance_id="inst-beta",
+                dataset_id="ds-common",
+                base_url="https://ragflow-beta.internal:443/",
+                api_key="test-only-placeholder-key",
+                credential_ref="projects/demo/secrets/beta/versions/1",
+                isolation_mode="DEDICATED_INSTANCE",
+            ),
+            transport=tr_beta,
+        )
+        self.assertEqual(conn_alpha.list_documents("ds-common").status, "SUCCEEDED")
+        self.assertEqual(conn_beta.list_documents("ds-common").status, "SUCCEEDED")
+        self.assertNotEqual(tr_alpha.requests[0].url, tr_beta.requests[0].url)
+        self.assertEqual(tr_alpha.requests[0].url, "https://ragflow-alpha.internal/api/v1/datasets/ds-common/documents")
+        self.assertEqual(tr_beta.requests[0].url, "https://ragflow-beta.internal/api/v1/datasets/ds-common/documents")
 
 
 if __name__ == "__main__":

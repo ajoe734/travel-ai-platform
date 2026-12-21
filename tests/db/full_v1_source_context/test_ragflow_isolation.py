@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
+import threading
+import time
 from uuid import uuid4
 
 import psycopg
@@ -24,7 +26,7 @@ from connectors.ragflow import (
     SyncHttpResponse,
     TenantInstanceBoundary,
 )
-from db.repository import approval_repository
+from db.repository import approval_repository, db as repo_db
 from db.seeds import full_v1 as seed
 from services.authorization import canonical_json
 from services.data_governance import access as governance
@@ -52,12 +54,21 @@ def install(admin_database_url):
         elif (
             admin.execute("SELECT to_regproc('public.ragflow_source_index_allowed')").fetchone()[0] is None
             or admin.execute("SELECT to_regproc('public.guard_ragflow_tenant_dataset_isolation')").fetchone()[0] is None
+            or admin.execute("SELECT to_regproc('public.normalize_ragflow_base_url')").fetchone()[0] is None
             or admin.execute(
                 """
                 SELECT 1 FROM information_schema.columns
                 WHERE table_schema = 'public'
                   AND table_name = 'ragflow_document_sync'
                   AND column_name = 'parse_state'
+                """
+            ).fetchone() is None
+            or admin.execute(
+                """
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'ragflow_document_sync'
+                  AND column_name = 'reconcile_version'
                 """
             ).fetchone() is None
         ):
@@ -756,18 +767,35 @@ def test_sync_reconcile_drift_recovery_unknown_retry_and_cross_tenant_zero_leak(
                 transport=_FakeRetrievalTransport([]),
             )
 
-    # 租戶 B 查不到租戶 A 的已索引文件
+    # 租戶 B 查不到租戶 A 的已索引文件（指定 A 的 instance_id 拒絕；未指定時回 NO_ANSWER 零外送）
     with session.command(session.switch(b["store"])) as ctx:
+        tr_blocked = _FakeRetrievalTransport([])
+        with pytest.raises(PermissionError):
+            ragflow_sync.knowledge_search(
+                ctx,
+                channel="LINE",
+                purpose="POLICY",
+                visibility="traveler_visible",
+                query="幾點入住",
+                config=cfg,
+                transport=tr_blocked,
+            )
+        assert tr_blocked.requests == []
+        tr_empty = _FakeRetrievalTransport([])
         empty = ragflow_sync.knowledge_search(
             ctx,
             channel="LINE",
             purpose="POLICY",
             visibility="traveler_visible",
             query="幾點入住",
-            config=cfg,
-            transport=_FakeRetrievalTransport([]),
+            config=RagflowConfig(
+                base_url="http://ragflow.internal:9380",
+                api_key_provider=lambda: "ci-test-only-placeholder",
+            ),
+            transport=tr_empty,
         )
         assert empty.status == "NO_ANSWER"
+        assert tr_empty.requests == []
 
 
 def test_approval_derive_consent_channel_scope_and_visibility_isolation(stores, conn):
@@ -1332,7 +1360,7 @@ def test_unknown_durability_second_connection_visibility_crash_recovery_and_stri
     remote_doc_id = f"doc-dur-{uuid4().hex[:8]}"
     post_count = 0
 
-    with psycopg.connect(app_database_url) as conn2:
+    with repo_db.connect(app_database_url) as conn2:
         observer = StoreSession(conn2, organization_id=session.org, actor_id=session.actor)
         obs_scope = observer.switch(a["store"])
 
@@ -1691,7 +1719,7 @@ def test_missing_code_unknown_and_dual_connection_reconcile_interleaving(
     assert first["reason"] == "MISSING_CODE"
     assert post_count == 1
 
-    with psycopg.connect(app_database_url) as conn2:
+    with repo_db.connect(app_database_url) as conn2:
         session2 = StoreSession(conn2, organization_id=session.org, actor_id=session.actor)
         scope2 = session2.switch(a["store"])
         with session2.command(scope2) as ctx2:
@@ -1942,7 +1970,7 @@ def test_parse_unknown_reconcile_deferred_parse_and_web_snapshot_isolation(
                 return _sync_ok({"id": doc1})
             if req.method == "POST" and path.endswith("/chunks"):
                 assert conn.info.transaction_status == TransactionStatus.IDLE
-                with psycopg.connect(app_database_url) as conn2:
+                with repo_db.connect(app_database_url) as conn2:
                     s2 = StoreSession(conn2, organization_id=session.org, actor_id=session.actor)
                     with s2.command(s2.switch(a["store"])) as ctx2:
                         seen_before_chunks.append(
@@ -2094,7 +2122,7 @@ def test_parse_attempt_version_guards_interleaved_sync_and_index_reconcile(
             effective_from=EFF_FROM, effective_until=EFF_UNTIL,
         )
 
-    with psycopg.connect(app_database_url) as conn2:
+    with repo_db.connect(app_database_url) as conn2:
         session2 = StoreSession(conn2, organization_id=session.org, actor_id=session.actor)
         scope2 = session2.switch(a["store"])
 
@@ -2131,7 +2159,7 @@ def test_parse_attempt_version_guards_interleaved_sync_and_index_reconcile(
                 class _ObserveCTransport:
                     def send(self, creq: SyncHttpRequest) -> SyncHttpResponse:
                         assert creq.method == "POST" and creq.url.split("?")[0].endswith("/chunks")
-                        with psycopg.connect(app_database_url) as conn3:
+                        with repo_db.connect(app_database_url) as conn3:
                             s3 = StoreSession(conn3, organization_id=session.org, actor_id=session.actor)
                             with s3.command(s3.switch(a["store"])) as ctx3:
                                 seen_c_dispatch.append(
@@ -2288,14 +2316,14 @@ def test_reconcile_version_guards_same_attempt_interleaved_reconcile_and_recover
         )
         src1, rev1 = _seed_source(ctx, a, purpose="guest_terms")
         aid1, ts1 = _seed_sync_approval(
-            ctx, tenant_id=a["store"], source_id=src1, revision=rev1,
+            ctx, a, source_id=src1, revision=rev1,
             instance_id=inst, dataset_id=ds,
             channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
             source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
         )
         src2, rev2 = _seed_source(ctx, a, purpose="guest_terms")
         aid2, ts2 = _seed_sync_approval(
-            ctx, tenant_id=a["store"], source_id=src2, revision=rev2,
+            ctx, a, source_id=src2, revision=rev2,
             instance_id=inst, dataset_id=ds,
             channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
             source_context_purpose="guest_terms", visibility="traveler_visible", payload=payload,
@@ -2310,7 +2338,7 @@ def test_reconcile_version_guards_same_attempt_interleaved_reconcile_and_recover
             effective_from=EFF_FROM, effective_until=EFF_UNTIL,
         )
 
-    with psycopg.connect(app_database_url) as conn2:
+    with repo_db.connect(app_database_url) as conn2:
         session2 = StoreSession(conn2, organization_id=session.org, actor_id=session.actor)
         scope2 = session2.switch(a["store"])
 
@@ -2435,3 +2463,405 @@ def test_reconcile_version_guards_same_attempt_interleaved_reconcile_and_recover
                     transport=_FakeSyncTransport([_sync_ok({}), _sync_ok({})]),
                 ),
             )
+
+
+def _wait_for_advisory_lock_waiter(admin_database_url: str, waiter_thread: threading.Thread, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        while time.monotonic() < deadline:
+            if not waiter_thread.is_alive():
+                return
+            row = admin.execute(
+                "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1"
+            ).fetchone()
+            if row is not None:
+                return
+            time.sleep(0.02)
+    raise AssertionError("timed out waiting for concurrent advisory lock contention")
+
+
+def test_physical_endpoint_dataset_uniqueness_dedicated_endpoint_and_concurrency(
+    stores, conn, admin_database_url, app_database_url
+):
+    """PG16 實測 9cbdcf2 P1：實體 (base_url, dataset_id) 唯一歸屬、URL 正規化、dedicated 端點隔離與並行競爭。"""
+    session, a, b, _ = stores
+    suffix = uuid4().hex[:8]
+    ep_shared = f"http://ragflow-p1-{suffix}.internal:9380"
+    ep_shared_upper = f"HTTP://RAGFLOW-P1-{suffix.upper()}.INTERNAL:9380/"
+    ep_shared_dot = f"http://ragflow-p1-{suffix}.internal.:9380///"
+    ep_ded = f"https://ragflow-ded-{suffix}.internal"
+    ep_ded_port = f"HTTPS://RAGFLOW-DED-{suffix.upper()}.INTERNAL:443/"
+    ep_tls = f"https://ragflow-tls-{suffix}.internal"
+    ep_tls_port = f"HTTPS://RAGFLOW-TLS-{suffix.upper()}.INTERNAL:443/"
+    ep_v6 = f"http://[2001:db8::{int(suffix[:4], 16) or 1:x}]:9380"
+    ep_v6_expanded = f"HTTP://[2001:0DB8:0000:0000:0000:0000:0000:{int(suffix[:4], 16) or 1:04x}]:9380/"
+    ds_same = f"ds-same-{suffix}"
+    inst_a = f"inst-a-{suffix}"
+    inst_b = f"inst-b-{suffix}"
+    cred_shared = f"projects/ci/secrets/p1-shared-{suffix}/versions/1"
+
+    # 1. Codex 最小重現（經 app_role + FORCE RLS）：A 登記成功，B 用不同 instance_id 登記同一實體 dataset 必拒
+    with session.command(session.switch(a["store"])) as ctx:
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=inst_a,
+            dataset_id=ds_same,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=cred_shared,
+            base_url=ep_shared,
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with session.command(session.switch(b["store"])) as ctx:
+            ragflow_sync.register_tenant_dataset(
+                ctx,
+                instance_id=inst_b,
+                dataset_id=ds_same,
+                isolation_mode="DEDICATED_DATASET",
+                credential_ref=cred_shared,
+                base_url=ep_shared,
+                embedding_model="BAAI/bge-m3@BAAI",
+            )
+    with session.command(session.switch(b["store"])) as ctx:
+        with pytest.raises(PermissionError):
+            ragflow_sync.create_ingestion_connector(
+                ctx,
+                instance_id=inst_b,
+                dataset_id=ds_same,
+                credential_resolver=lambda _r: "ci-test-only-placeholder",
+                transport=_FakeSyncTransport([]),
+            )
+
+    # 2. URL 正規化繞過變體（register_tenant_dataset 與直接 SQL INSERT）皆以 UniqueViolation 拒絕
+    for variant_url in (ep_shared_upper, ep_shared_dot):
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            with session.command(session.switch(b["store"])) as ctx:
+                ragflow_sync.register_tenant_dataset(
+                    ctx,
+                    instance_id=inst_b,
+                    dataset_id=ds_same,
+                    isolation_mode="DEDICATED_DATASET",
+                    credential_ref=f"projects/ci/secrets/p1-var-{uuid4().hex[:6]}/versions/1",
+                    base_url=variant_url,
+                    embedding_model="BAAI/bge-m3@BAAI",
+                )
+
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        for variant_url in (ep_shared_upper, ep_shared_dot):
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                admin.execute(
+                    """
+                    INSERT INTO ragflow_tenant_dataset (
+                        tenant_id, instance_id, dataset_id, isolation_mode,
+                        credential_ref, base_url, embedding_model
+                    ) VALUES (%s, %s, %s, 'DEDICATED_DATASET', %s, %s, 'BAAI/bge-m3@BAAI')
+                    """,
+                    (b["store"], f"inst-sql-{uuid4().hex[:6]}", ds_same, f"ref-{uuid4().hex[:6]}", variant_url),
+                )
+        # 預設埠與 IPv6 展開衝突
+        admin.execute(
+            """
+            INSERT INTO ragflow_tenant_dataset (
+                tenant_id, instance_id, dataset_id, isolation_mode,
+                credential_ref, base_url, embedding_model
+            ) VALUES (%s, %s, %s, 'DEDICATED_DATASET', %s, %s, 'BAAI/bge-m3@BAAI')
+            """,
+            (a["store"], f"inst-tls-a-{suffix}", f"ds-tls-{suffix}", f"ref-tls-a-{suffix}", ep_tls),
+        )
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_tenant_dataset (
+                    tenant_id, instance_id, dataset_id, isolation_mode,
+                    credential_ref, base_url, embedding_model
+                ) VALUES (%s, %s, %s, 'DEDICATED_DATASET', %s, %s, 'BAAI/bge-m3@BAAI')
+                """,
+                (b["store"], f"inst-tls-b-{suffix}", f"ds-tls-{suffix}", f"ref-tls-b-{suffix}", ep_tls_port),
+            )
+        admin.execute(
+            """
+            INSERT INTO ragflow_tenant_dataset (
+                tenant_id, instance_id, dataset_id, isolation_mode,
+                credential_ref, base_url, embedding_model
+            ) VALUES (%s, %s, %s, 'DEDICATED_DATASET', %s, %s, 'BAAI/bge-m3@BAAI')
+            """,
+            (a["store"], f"inst-v6-a-{suffix}", f"ds-v6-{suffix}", f"ref-v6-a-{suffix}", ep_v6),
+        )
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_tenant_dataset (
+                    tenant_id, instance_id, dataset_id, isolation_mode,
+                    credential_ref, base_url, embedding_model
+                ) VALUES (%s, %s, %s, 'DEDICATED_DATASET', %s, %s, 'BAAI/bge-m3@BAAI')
+                """,
+                (b["store"], f"inst-v6-b-{suffix}", f"ds-v6-{suffix}", f"ref-v6-b-{suffix}", ep_v6_expanded),
+            )
+
+        # 非法 URL 與含空白的 dataset_id 皆以 CheckViolation 拒絕
+        for bad_url in (
+            "ftp://bad.internal:9380",
+            "http://user:pass@bad.internal:9380",
+            "http://bad.internal:9380?x=1",
+            "http://bad.internal:9380/a/../b",
+            "http://[::ffff:10.0.0.1]:9380",
+            "http://0127.0.0.1:9380",
+            "http://bad.internal:09380",
+        ):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                admin.execute(
+                    """
+                    INSERT INTO ragflow_tenant_dataset (
+                        tenant_id, instance_id, dataset_id, isolation_mode,
+                        credential_ref, base_url, embedding_model
+                    ) VALUES (%s, %s, %s, 'DEDICATED_DATASET', %s, %s, 'BAAI/bge-m3@BAAI')
+                    """,
+                    (b["store"], f"inst-bad-{uuid4().hex[:6]}", f"ds-bad-{uuid4().hex[:6]}", f"ref-{uuid4().hex[:6]}", bad_url),
+                )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_tenant_dataset (
+                    tenant_id, instance_id, dataset_id, isolation_mode,
+                    credential_ref, base_url, embedding_model
+                ) VALUES (%s, %s, %s, 'DEDICATED_DATASET', %s, %s, 'BAAI/bge-m3@BAAI')
+                """,
+                (b["store"], f"inst-ws-{suffix}", f" ds-ws-{suffix} ", f"ref-ws-{suffix}", f"http://ws-{suffix}.internal:9380"),
+            )
+
+        # 同一 instance_id 綁定不同 base_url 必拒
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_tenant_dataset (
+                    tenant_id, instance_id, dataset_id, isolation_mode,
+                    credential_ref, base_url, embedding_model
+                ) VALUES (%s, %s, %s, 'DEDICATED_DATASET', %s, %s, 'BAAI/bge-m3@BAAI')
+                """,
+                (a["store"], inst_a, f"ds-diff-url-{suffix}", f"ref-du-{suffix}", f"http://other-{suffix}.internal:9380"),
+            )
+
+        # 3. DEDICATED_INSTANCE 端點隔離（雙向 INSERT 與 UPDATE，含 URL 變體）
+        admin.execute(
+            """
+            INSERT INTO ragflow_tenant_dataset (
+                tenant_id, instance_id, dataset_id, isolation_mode,
+                credential_ref, base_url, embedding_model
+            ) VALUES (%s, %s, %s, 'DEDICATED_INSTANCE', %s, %s, 'BAAI/bge-m3@BAAI')
+            """,
+            (a["store"], f"inst-ded-{suffix}", f"ds-ded-{suffix}", f"ref-ded-{suffix}", ep_ded),
+        )
+        for clash_mode in ("DEDICATED_DATASET", "DEDICATED_INSTANCE"):
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                admin.execute(
+                    """
+                    INSERT INTO ragflow_tenant_dataset (
+                        tenant_id, instance_id, dataset_id, isolation_mode,
+                        credential_ref, base_url, embedding_model
+                    ) VALUES (%s, %s, %s, %s, %s, %s, 'BAAI/bge-m3@BAAI')
+                    """,
+                    (
+                        b["store"],
+                        f"inst-ded-cl-{uuid4().hex[:6]}",
+                        f"ds-ded-cl-{uuid4().hex[:6]}",
+                        clash_mode,
+                        f"ref-ded-cl-{uuid4().hex[:6]}",
+                        ep_ded_port,
+                    ),
+                )
+        # 反向：ep_shared 已存在 DEDICATED_DATASET，不得插入 DEDICATED_INSTANCE
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin.execute(
+                """
+                INSERT INTO ragflow_tenant_dataset (
+                    tenant_id, instance_id, dataset_id, isolation_mode,
+                    credential_ref, base_url, embedding_model
+                ) VALUES (%s, %s, %s, 'DEDICATED_INSTANCE', %s, %s, 'BAAI/bge-m3@BAAI')
+                """,
+                (b["store"], f"inst-rev-ded-{suffix}", f"ds-rev-ded-{suffix}", f"ref-rev-ded-{suffix}", ep_shared_upper),
+            )
+        # UPDATE 不可把獨立列改到 DEDICATED_INSTANCE 端點，或把共用端點列升級為 DEDICATED_INSTANCE
+        indep_inst = f"inst-indep-{suffix}"
+        indep_ds = f"ds-indep-{suffix}"
+        admin.execute(
+            """
+            INSERT INTO ragflow_tenant_dataset (
+                tenant_id, instance_id, dataset_id, isolation_mode,
+                credential_ref, base_url, embedding_model
+            ) VALUES (%s, %s, %s, 'DEDICATED_DATASET', %s, %s, 'BAAI/bge-m3@BAAI')
+            """,
+            (b["store"], indep_inst, indep_ds, f"ref-indep-{suffix}", f"https://indep-{suffix}.internal"),
+        )
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin.execute(
+                "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                (ep_ded_port, b["store"], indep_inst, indep_ds),
+            )
+
+    # 4. 正例：同端點不同 dataset（同 instance 與不同 instance）皆合法共用，connector 輸出相異 URL
+    ds_b_same = f"ds-b-same-{suffix}"
+    ds_b_diff = f"ds-b-diff-{suffix}"
+    with session.command(session.switch(b["store"])) as ctx:
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=inst_a,
+            dataset_id=ds_b_same,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=cred_shared,
+            base_url=ep_shared_upper,
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=inst_b,
+            dataset_id=ds_b_diff,
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=f"projects/ci/secrets/b-diff-{suffix}/versions/1",
+            base_url=ep_shared_dot,
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        tr_b = _FakeSyncTransport([_sync_ok({"docs": []})])
+        c_b = ragflow_sync.create_ingestion_connector(
+            ctx, instance_id=inst_b, dataset_id=ds_b_diff, credential_resolver=lambda _r: "ci-test-only-placeholder", transport=tr_b
+        )
+        assert c_b.list_documents(ds_b_diff).status == "SUCCEEDED"
+        assert tr_b.requests[0].url == f"{ep_shared}/api/v1/datasets/{ds_b_diff}/documents"
+    with session.command(session.switch(a["store"])) as ctx:
+        tr_a = _FakeSyncTransport([_sync_ok({"docs": []})])
+        c_a = ragflow_sync.create_ingestion_connector(
+            ctx, instance_id=inst_a, dataset_id=ds_same, credential_resolver=lambda _r: "ci-test-only-placeholder", transport=tr_a
+        )
+        assert c_a.list_documents(ds_same).status == "SUCCEEDED"
+        assert tr_a.requests[0].url == f"{ep_shared}/api/v1/datasets/{ds_same}/documents"
+
+    # 共用端點不可升級為 DEDICATED_INSTANCE
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            admin.execute(
+                "UPDATE ragflow_tenant_dataset SET isolation_mode = 'DEDICATED_INSTANCE' WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                (a["store"], inst_a, ds_same),
+            )
+
+    # 5. 正例：不同實體端點可合法同名 dataset（DEDICATED_INSTANCE 與 DEDICATED_DATASET 皆驗證）
+    common_ds = f"ds-common-{suffix}"
+    ep_alpha = f"https://ragflow-alpha-{suffix}.internal"
+    ep_beta = f"https://ragflow-beta-{suffix}.internal"
+    with session.command(session.switch(a["store"])) as ctx:
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=f"inst-alpha-{suffix}",
+            dataset_id=common_ds,
+            isolation_mode="DEDICATED_INSTANCE",
+            credential_ref=f"projects/ci/secrets/alpha-{suffix}/versions/1",
+            base_url=ep_alpha + ":443/",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        tr_alpha = _FakeSyncTransport([_sync_ok({"docs": []})])
+        c_alpha = ragflow_sync.create_ingestion_connector(
+            ctx, instance_id=f"inst-alpha-{suffix}", dataset_id=common_ds, credential_resolver=lambda _r: "ci-test-only-placeholder", transport=tr_alpha
+        )
+        assert c_alpha.list_documents(common_ds).status == "SUCCEEDED"
+    with session.command(session.switch(b["store"])) as ctx:
+        ragflow_sync.register_tenant_dataset(
+            ctx,
+            instance_id=f"inst-beta-{suffix}",
+            dataset_id=common_ds,
+            isolation_mode="DEDICATED_INSTANCE",
+            credential_ref=f"projects/ci/secrets/beta-{suffix}/versions/1",
+            base_url=ep_beta + ":443/",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        tr_beta = _FakeSyncTransport([_sync_ok({"docs": []})])
+        c_beta = ragflow_sync.create_ingestion_connector(
+            ctx, instance_id=f"inst-beta-{suffix}", dataset_id=common_ds, credential_resolver=lambda _r: "ci-test-only-placeholder", transport=tr_beta
+        )
+        assert c_beta.list_documents(common_ds).status == "SUCCEEDED"
+    assert tr_alpha.requests[0].url == f"{ep_alpha}/api/v1/datasets/{common_ds}/documents"
+    assert tr_beta.requests[0].url == f"{ep_beta}/api/v1/datasets/{common_ds}/documents"
+
+    # 6. 並行 INSERT / UPDATE 競爭測試（兩條獨立 app_role 連線 + advisory lock contention）
+    def _run_race(winner_fn, waiter_fn) -> None:
+        winner_ready = threading.Event()
+        release_winner = threading.Event()
+        errors: dict[str, BaseException | None] = {"winner": None, "waiter": None}
+
+        def _winner() -> None:
+            try:
+                with repo_db.connect(app_database_url) as wc:
+                    ws = StoreSession(wc, organization_id=session.org, actor_id=session.actor)
+                    with ws.command(ws.switch(a["store"])) as wctx:
+                        winner_fn(wctx)
+                        winner_ready.set()
+                        assert release_winner.wait(timeout=5.0)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors["winner"] = exc
+                winner_ready.set()
+
+        def _waiter() -> None:
+            try:
+                with repo_db.connect(app_database_url) as lc:
+                    ls = StoreSession(lc, organization_id=session.org, actor_id=session.actor)
+                    with ls.command(ls.switch(b["store"])) as lctx:
+                        waiter_fn(lctx)
+            except BaseException as exc:
+                errors["waiter"] = exc
+
+        wt = threading.Thread(target=_winner, daemon=True)
+        lt = threading.Thread(target=_waiter, daemon=True)
+        wt.start()
+        assert winner_ready.wait(timeout=5.0)
+        lt.start()
+        _wait_for_advisory_lock_waiter(admin_database_url, lt, timeout=5.0)
+        release_winner.set()
+        wt.join(timeout=10.0)
+        lt.join(timeout=10.0)
+        assert not wt.is_alive() and not lt.is_alive()
+        assert errors["winner"] is None, f"winner failed unexpectedly: {errors['winner']!r}"
+        assert isinstance(errors["waiter"], psycopg.errors.UniqueViolation), f"expected UniqueViolation, got {errors['waiter']!r}"
+
+    # Race 1: 並行 INSERT 同一正規化 (base_url, dataset_id) 不同 instance_id 與非正規化 URL
+    r1_ep = f"http://race1-{suffix}.internal:9380"
+    r1_ds = f"ds-race1-{suffix}"
+    _run_race(
+        lambda ctx: ragflow_sync.register_tenant_dataset(
+            ctx, instance_id=f"r1-a-{suffix}", dataset_id=r1_ds, isolation_mode="DEDICATED_DATASET",
+            credential_ref=f"ref-r1-a-{suffix}", base_url=r1_ep, embedding_model="BAAI/bge-m3@BAAI",
+        ),
+        lambda ctx: ragflow_sync.register_tenant_dataset(
+            ctx, instance_id=f"r1-b-{suffix}", dataset_id=r1_ds, isolation_mode="DEDICATED_DATASET",
+            credential_ref=f"ref-r1-b-{suffix}", base_url=r1_ep.upper() + "/", embedding_model="BAAI/bge-m3@BAAI",
+        ),
+    )
+
+    # Race 2: 並行 INSERT DEDICATED_INSTANCE 與 DEDICATED_DATASET 搶同一正規化 base_url
+    r2_ep = f"https://race2-{suffix}.internal"
+    _run_race(
+        lambda ctx: ragflow_sync.register_tenant_dataset(
+            ctx, instance_id=f"r2-a-{suffix}", dataset_id=f"ds-r2-a-{suffix}", isolation_mode="DEDICATED_INSTANCE",
+            credential_ref=f"ref-r2-a-{suffix}", base_url=r2_ep, embedding_model="BAAI/bge-m3@BAAI",
+        ),
+        lambda ctx: ragflow_sync.register_tenant_dataset(
+            ctx, instance_id=f"r2-b-{suffix}", dataset_id=f"ds-r2-b-{suffix}", isolation_mode="DEDICATED_DATASET",
+            credential_ref=f"ref-r2-b-{suffix}", base_url=r2_ep.upper() + ":443/", embedding_model="BAAI/bge-m3@BAAI",
+        ),
+    )
+
+    # Race 3: 並行 UPDATE 將獨立列 base_url 移至剛插入的 DEDICATED_INSTANCE 端點
+    r3_ep = f"https://race3-{suffix}.internal"
+    r3_wait_inst = f"r3-b-{suffix}"
+    r3_wait_ds = f"ds-r3-b-{suffix}"
+    with session.command(session.switch(b["store"])) as ctx:
+        ragflow_sync.register_tenant_dataset(
+            ctx, instance_id=r3_wait_inst, dataset_id=r3_wait_ds, isolation_mode="DEDICATED_DATASET",
+            credential_ref=f"ref-r3-b-{suffix}", base_url=f"https://r3-init-{suffix}.internal", embedding_model="BAAI/bge-m3@BAAI",
+        )
+    _run_race(
+        lambda ctx: ragflow_sync.register_tenant_dataset(
+            ctx, instance_id=f"r3-a-{suffix}", dataset_id=f"ds-r3-a-{suffix}", isolation_mode="DEDICATED_INSTANCE",
+            credential_ref=f"ref-r3-a-{suffix}", base_url=r3_ep, embedding_model="BAAI/bge-m3@BAAI",
+        ),
+        lambda ctx: ctx.conn.execute(
+            "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+            (r3_ep.upper() + ":443/", b["store"], r3_wait_inst, r3_wait_ds),
+        ),
+    )

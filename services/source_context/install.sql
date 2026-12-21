@@ -52,19 +52,170 @@ CREATE POLICY dependency_scope ON context_dependency TO app_role USING (
 GRANT SELECT,INSERT ON context_fact,context_dependency TO app_role;
 
 -- RAG-ENGINE-01: RAGFlow v1.1.0 租戶專屬 dataset 與文件同步狀態（不存原始檔案內容或 API key 明文）。
+-- 與 connectors/ragflow/pin.py::normalize_ragflow_base_url 逐項等價。
+CREATE FUNCTION normalize_ragflow_base_url(raw_url text)
+RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    trimmed text;
+    scheme text;
+    rest text;
+    slash_idx integer;
+    authority text;
+    raw_path text;
+    bracket_end integer;
+    colon_idx integer;
+    host_part text;
+    tail text;
+    port_text text;
+    port_num integer;
+    had_trailing_dot boolean;
+    parsed_ip inet;
+    norm_host text;
+    norm_path text;
+BEGIN
+    trimmed := btrim(raw_url);
+    IF trimmed = '' THEN
+        RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: base_url cannot be empty' USING ERRCODE = '23514';
+    END IF;
+    IF trimmed ~ '[[:space:][:cntrl:]\\?#%]' THEN
+        RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: disallowed whitespace, control, or reserved character' USING ERRCODE = '23514';
+    END IF;
+
+    IF lower(trimmed) ~ '^https://' THEN
+        scheme := 'https';
+        rest := substr(trimmed, 9);
+    ELSIF lower(trimmed) ~ '^http://' THEN
+        scheme := 'http';
+        rest := substr(trimmed, 8);
+    ELSE
+        RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: scheme must be http or https' USING ERRCODE = '23514';
+    END IF;
+
+    slash_idx := strpos(rest, '/');
+    IF slash_idx = 0 THEN
+        authority := rest;
+        raw_path := '';
+    ELSE
+        authority := substr(rest, 1, slash_idx - 1);
+        raw_path := substr(rest, slash_idx);
+    END IF;
+
+    IF authority = '' OR strpos(authority, '@') > 0 THEN
+        RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: empty authority or embedded userinfo is forbidden' USING ERRCODE = '23514';
+    END IF;
+
+    IF left(authority, 1) = '[' THEN
+        bracket_end := strpos(authority, ']');
+        IF bracket_end <= 2 THEN
+            RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: malformed IPv6 host brackets' USING ERRCODE = '23514';
+        END IF;
+        host_part := substr(authority, 2, bracket_end - 2);
+        tail := substr(authority, bracket_end + 1);
+        IF tail = '' THEN
+            port_text := NULL;
+        ELSIF left(tail, 1) = ':' THEN
+            port_text := substr(tail, 2);
+        ELSE
+            RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: invalid trailing characters after IPv6 host' USING ERRCODE = '23514';
+        END IF;
+        IF strpos(host_part, ':') = 0 OR strpos(host_part, '.') > 0 OR host_part !~ '^[0-9A-Fa-f:]+$' THEN
+            RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: invalid IPv6 host literal' USING ERRCODE = '23514';
+        END IF;
+        BEGIN
+            parsed_ip := host_part::inet;
+        EXCEPTION WHEN invalid_text_representation THEN
+            RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: unparseable IPv6 host literal' USING ERRCODE = '23514';
+        END;
+        IF family(parsed_ip) <> 6 OR masklen(parsed_ip) <> 128 OR (parsed_ip <<= '::ffff:0:0/96'::inet) THEN
+            RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: invalid or IPv4-mapped IPv6 host' USING ERRCODE = '23514';
+        END IF;
+        norm_host := '[' || host(parsed_ip) || ']';
+    ELSE
+        colon_idx := strpos(authority, ':');
+        IF colon_idx = 0 THEN
+            host_part := authority;
+            port_text := NULL;
+        ELSE
+            host_part := substr(authority, 1, colon_idx - 1);
+            port_text := substr(authority, colon_idx + 1);
+        END IF;
+        IF host_part = '' THEN
+            RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: empty host' USING ERRCODE = '23514';
+        END IF;
+        host_part := lower(host_part);
+        had_trailing_dot := (right(host_part, 1) = '.');
+        IF had_trailing_dot THEN
+            host_part := left(host_part, length(host_part) - 1);
+        END IF;
+        IF host_part = '' THEN
+            RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: empty host' USING ERRCODE = '23514';
+        END IF;
+        IF host_part ~ '^[0-9.]+$' THEN
+            IF had_trailing_dot THEN
+                RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: trailing dot not allowed on IPv4 literal' USING ERRCODE = '23514';
+            END IF;
+            IF host_part !~ '^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$' THEN
+                RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: invalid IPv4 literal format' USING ERRCODE = '23514';
+            END IF;
+            BEGIN
+                parsed_ip := host_part::inet;
+            EXCEPTION WHEN invalid_text_representation THEN
+                RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: unparseable IPv4 literal' USING ERRCODE = '23514';
+            END;
+            IF family(parsed_ip) <> 4 OR masklen(parsed_ip) <> 32 THEN
+                RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: invalid IPv4 host' USING ERRCODE = '23514';
+            END IF;
+            norm_host := host(parsed_ip);
+        ELSE
+            IF host_part !~ '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$' THEN
+                RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: invalid hostname format' USING ERRCODE = '23514';
+            END IF;
+            norm_host := host_part;
+        END IF;
+    END IF;
+
+    IF port_text IS NOT NULL THEN
+        IF port_text !~ '^[1-9][0-9]{0,4}$' THEN
+            RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: invalid port format' USING ERRCODE = '23514';
+        END IF;
+        port_num := port_text::integer;
+        IF port_num < 1 OR port_num > 65535 THEN
+            RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: port out of range' USING ERRCODE = '23514';
+        END IF;
+        IF (scheme = 'http' AND port_num = 80) OR (scheme = 'https' AND port_num = 443) THEN
+            port_text := NULL;
+        END IF;
+    END IF;
+
+    norm_path := regexp_replace(raw_path, '/+$', '');
+    IF norm_path <> '' THEN
+        IF strpos(norm_path, '//') > 0 OR norm_path ~ '(^|/)\.\.?(/|$)' THEN
+            RAISE EXCEPTION 'INVALID_RAGFLOW_BASE_URL: empty or dot path segment is forbidden' USING ERRCODE = '23514';
+        END IF;
+    END IF;
+
+    IF port_text IS NOT NULL THEN
+        RETURN scheme || '://' || norm_host || ':' || port_text || norm_path;
+    END IF;
+    RETURN scheme || '://' || norm_host || norm_path;
+END $$;
+REVOKE ALL ON FUNCTION normalize_ragflow_base_url(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION normalize_ragflow_base_url(text) TO app_role;
+
 CREATE TABLE ragflow_tenant_dataset (
     tenant_id uuid NOT NULL REFERENCES tenant,
-    instance_id text NOT NULL CHECK (btrim(instance_id) <> ''),
-    dataset_id text NOT NULL CHECK (btrim(dataset_id) <> ''),
+    instance_id text NOT NULL CHECK (instance_id = btrim(instance_id) AND instance_id <> ''),
+    dataset_id text NOT NULL CHECK (dataset_id = btrim(dataset_id) AND dataset_id <> ''),
     isolation_mode text NOT NULL CHECK (isolation_mode IN ('DEDICATED_DATASET','DEDICATED_INSTANCE')),
-    credential_ref text NOT NULL CHECK (btrim(credential_ref) <> ''),
-    base_url text NOT NULL CHECK (base_url ~ '^https?://'),
+    credential_ref text NOT NULL CHECK (credential_ref = btrim(credential_ref) AND credential_ref <> ''),
+    base_url text NOT NULL CHECK (base_url = normalize_ragflow_base_url(base_url)),
     embedding_model text NOT NULL CHECK (btrim(embedding_model) <> ''),
     active boolean NOT NULL DEFAULT true,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, instance_id, dataset_id),
-    UNIQUE (instance_id, dataset_id)
+    UNIQUE (instance_id, dataset_id),
+    UNIQUE (base_url, dataset_id)
 );
 CREATE UNIQUE INDEX ragflow_dedicated_instance_unique
     ON ragflow_tenant_dataset(instance_id)
@@ -72,28 +223,56 @@ CREATE UNIQUE INDEX ragflow_dedicated_instance_unique
 CREATE UNIQUE INDEX ragflow_dedicated_credential_unique
     ON ragflow_tenant_dataset(credential_ref)
     WHERE isolation_mode = 'DEDICATED_INSTANCE';
--- 涵蓋混合模式（A DEDICATED_INSTANCE vs B DEDICATED_DATASET，雙向 INSERT 與 UPDATE）：
--- 任一側為 DEDICATED_INSTANCE 時，另一租戶或不同模式不得共用同一 instance_id 或 credential_ref。
--- 使用 SECURITY DEFINER 避免 RLS 隱藏其他租戶列而繞過檢查；兩側皆為 DEDICATED_DATASET 且不同 dataset_id 時合法放行。
+CREATE UNIQUE INDEX ragflow_dedicated_endpoint_unique
+    ON ragflow_tenant_dataset(base_url)
+    WHERE isolation_mode = 'DEDICATED_INSTANCE';
+-- 涵蓋實體端點＋dataset 唯一歸屬、單一 instance_id 綁定單一端點、以及混合模式隔離（雙向 INSERT 與 UPDATE）：
+-- 1) 同一正規化 (base_url, dataset_id) 禁止跨租戶或同租戶以不同 instance_id 重複登記；
+-- 2) 同一 instance_id 禁止對應不同正規化 base_url；
+-- 3) 任一側為 DEDICATED_INSTANCE 時，不得共用同一 instance_id、credential_ref 或正規化 base_url。
+-- 使用 SECURITY DEFINER 避免 RLS 隱藏其他租戶列，並以排序後的 advisory lock 防止並行死結；
+-- 兩租戶皆採 DEDICATED_DATASET 且同端點不同 dataset_id，或不同實體端點同名 dataset_id 時皆合法放行。
 CREATE FUNCTION guard_ragflow_tenant_dataset_isolation()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    lock_keys bigint[];
+    lock_key bigint;
 BEGIN
-    PERFORM pg_advisory_xact_lock(hashtextextended('ragflow_credential:' || NEW.credential_ref, 0));
-    PERFORM pg_advisory_xact_lock(hashtextextended('ragflow_instance:' || NEW.instance_id, 0));
+    NEW.base_url := normalize_ragflow_base_url(NEW.base_url);
+    lock_keys := ARRAY[
+        hashtextextended('ragflow_credential:' || NEW.credential_ref, 0),
+        hashtextextended('ragflow_instance:' || NEW.instance_id, 0),
+        hashtextextended('ragflow_endpoint:' || NEW.base_url, 0)
+    ];
+    IF TG_OP = 'UPDATE' THEN
+        lock_keys := lock_keys || ARRAY[
+            hashtextextended('ragflow_credential:' || OLD.credential_ref, 0),
+            hashtextextended('ragflow_instance:' || OLD.instance_id, 0),
+            hashtextextended('ragflow_endpoint:' || OLD.base_url, 0)
+        ];
+    END IF;
+    FOR lock_key IN
+        SELECT DISTINCT k FROM unnest(lock_keys) AS t(k) ORDER BY k
+    LOOP
+        PERFORM pg_advisory_xact_lock(lock_key);
+    END LOOP;
     IF EXISTS (
         SELECT 1 FROM ragflow_tenant_dataset r
         WHERE (TG_OP = 'INSERT' OR (r.tenant_id, r.instance_id, r.dataset_id) IS DISTINCT FROM (OLD.tenant_id, OLD.instance_id, OLD.dataset_id))
           AND (
-              (r.instance_id = NEW.instance_id
-               AND (NEW.isolation_mode = 'DEDICATED_INSTANCE' OR r.isolation_mode = 'DEDICATED_INSTANCE')
-               AND (r.tenant_id <> NEW.tenant_id OR r.isolation_mode <> NEW.isolation_mode))
+              (r.base_url = NEW.base_url AND r.dataset_id = NEW.dataset_id)
               OR
-              (r.credential_ref = NEW.credential_ref
-               AND (NEW.isolation_mode = 'DEDICATED_INSTANCE' OR r.isolation_mode = 'DEDICATED_INSTANCE')
-               AND (r.tenant_id <> NEW.tenant_id OR r.isolation_mode <> NEW.isolation_mode))
+              (r.instance_id = NEW.instance_id AND r.base_url <> NEW.base_url)
+              OR
+              ((NEW.isolation_mode = 'DEDICATED_INSTANCE' OR r.isolation_mode = 'DEDICATED_INSTANCE')
+               AND (
+                   r.instance_id = NEW.instance_id
+                   OR r.credential_ref = NEW.credential_ref
+                   OR r.base_url = NEW.base_url
+               ))
           )
     ) THEN
-        RAISE EXCEPTION 'RAGFLOW_ISOLATION_CONFLICT: dedicated instance/credential cannot be shared across tenants or mixed isolation modes'
+        RAISE EXCEPTION 'RAGFLOW_ISOLATION_CONFLICT: physical dataset endpoint or dedicated instance/credential/endpoint cannot be shared across tenants or mixed isolation modes'
             USING ERRCODE = '23505';
     END IF;
     RETURN NEW;

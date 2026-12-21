@@ -25,9 +25,11 @@
 於 `services/source_context/install.sql` 保留既有 `context_fact` 與 `context_dependency`，新增兩張強制 RLS 表：
 
 1. `ragflow_tenant_dataset`：
-   - 紀錄 `(tenant_id, instance_id, dataset_id, isolation_mode, credential_ref, base_url, embedding_model, active)`。
-   - `UNIQUE (instance_id, dataset_id)` 防止不同租戶共用同一個 dataset。
-   - `isolation_mode = 'DEDICATED_INSTANCE'` 時，局部唯一索引 `ragflow_dedicated_instance_unique` 與 `ragflow_dedicated_credential_unique` 強制保證高敏感租戶之實例與憑證參照不可共用。
+   - 紀錄 `(tenant_id, instance_id, dataset_id, isolation_mode, credential_ref, base_url, embedding_model, active)`，並以 `CHECK` 強制 `instance_id`、`dataset_id`、`credential_ref` 為無前後空白之非空字串。
+   - 新增 `IMMUTABLE STRICT` 函式 `normalize_ragflow_base_url(text)`（與 `connectors/ragflow/pin.py::normalize_ragflow_base_url` 逐項等價，拒絕非 `http(s)`、空白／控制字元／`\?#%`、帳密或空 userinfo、IPv4-mapped IPv6、前導零 IPv4／埠號與 `.`/`..`/`//` 路徑；統一 scheme／host 小寫、去 DNS 尾端單一點、去預設埠 `:80`/`:443`、壓縮 IPv6 與移除路徑尾端斜線），並強制 `CHECK (base_url = normalize_ragflow_base_url(base_url))`（對 `app_role` 授權 `EXECUTE`）。
+   - `UNIQUE (instance_id, dataset_id)` 與 `UNIQUE (base_url, dataset_id)` 防止不同租戶或同租戶以不同 `instance_id` 別名重複登記同一實體 dataset；同一 `instance_id` 僅能對應單一正規化 `base_url`。
+   - `isolation_mode = 'DEDICATED_INSTANCE'` 時，局部唯一索引 `ragflow_dedicated_instance_unique`、`ragflow_dedicated_credential_unique` 與 `ragflow_dedicated_endpoint_unique` 強制保證高敏感租戶之實例、憑證參照與正規化端點皆不可共用。
+   - 同實體端點不同 `dataset_id`（兩側皆為 `DEDICATED_DATASET`）合法共用；不同實體端點可合法使用同名 `dataset_id`。
    - RLS：`SELECT` 限有效 `store_membership`；`INSERT`/`UPDATE` 限 `MANAGER`。
 2. `ragflow_document_sync`：
    - 紀錄來源對應、穩定操作識別與檢索範圍：`source_id`、`revision`、`instance_id`、`dataset_id`、`operation_key`（`UNIQUE (tenant_id, operation_key)`）、`upload_state`（`DISPATCHING`/`UPLOADED`/`UNKNOWN`/`FAILED`）、`metadata_synced`（`boolean`）、`parse_state`（`NOT_REQUESTED`/`DISPATCHING`/`SCHEDULED`/`UNKNOWN`/`FAILED`/`DONE`）、`parse_attempt`（`integer NOT NULL DEFAULT 0 CHECK (parse_attempt >= 0)`）、`reconcile_version`（`bigint NOT NULL DEFAULT 0 CHECK (reconcile_version >= 0)`）、`ragflow_document_id`（`UPLOADED` 狀態前可為 `NULL`）、`store_id`、`channel`、`service_id`、`language`、`purpose`、`source_context_purpose`、`visibility`、`source_mode`（`local`/`web`）、`snapshot_verified`（`boolean`）、`snapshot_size`（`integer` 正整數或 `NULL`）、`source_uri`、`source_hash`（SHA-256）、`document_name`、`approval_id`、`approved_at`、`effective_from`、`effective_until`。
@@ -39,9 +41,9 @@
      - `index_state = 'INDEXED'` 時，`upload_state = 'UPLOADED'`、`metadata_synced = true`、`parse_state = 'DONE'`、`snapshot_verified = true`、`reconcile_version >= 1`、`ragflow_document_id` 與全部 8 個 `indexed_*` provenance 欄位均不可為 `NULL`。
    - `UNIQUE (instance_id, dataset_id, ragflow_document_id)` 防止跨租戶文件識別碰撞。
    - 外鍵強制綁定 `(tenant_id, source_id, revision) -> source_version`、`(tenant_id, instance_id, dataset_id) -> ragflow_tenant_dataset` 與 `(tenant_id, approval_id) -> approval_record`。
-   - 混合模式隔離：除 `ragflow_dedicated_instance_unique`／`ragflow_dedicated_credential_unique` 局部唯一索引外，由 `SECURITY DEFINER` trigger `guard_ragflow_tenant_dataset_isolation` 於雙向 `INSERT`／`UPDATE` 阻止 `DEDICATED_INSTANCE` 與 `DEDICATED_DATASET` 跨租戶或混用同一 `instance_id`／`credential_ref`（兩租戶皆採 `DEDICATED_DATASET` 且不同 `dataset_id` 時合法放行）。
+   - 混合模式與實體端點隔離：除 `UNIQUE (base_url, dataset_id)` 與 `ragflow_dedicated_{instance,credential,endpoint}_unique` 局部唯一索引外，由 `SECURITY DEFINER` trigger `guard_ragflow_tenant_dataset_isolation` 於雙向 `INSERT`／`UPDATE` 先正規化 `NEW.base_url`、依排序後之 `DISTINCT` `pg_advisory_xact_lock`（涵蓋 `NEW` 與 `OLD` 的 `credential_ref`、`instance_id`、`base_url`）防止並行競態與死結，再強制阻止：同正規化 `(base_url, dataset_id)` 重複登記、同一 `instance_id` 混用不同 `base_url`，以及 `DEDICATED_INSTANCE` 與任何其他租戶或模式共用同一 `instance_id`／`credential_ref`／正規化 `base_url`（兩租戶皆採 `DEDICATED_DATASET` 且同端點不同 `dataset_id`，或不同實體端點同名 `dataset_id` 時合法放行）。
    - RLS 與授權：`ragflow_source_index_allowed`（`SECURITY DEFINER`）供檢索端（含 `VIEWER`）複核 `allow_derivation = true` 而不暴露 `source_consent`；`SELECT` 僅對 `traveler_visible` + `guest_terms` 開放給一般成員，其餘限 `MANAGER`/`OPERATOR`；`INSERT`/`UPDATE` 一律限 `MANAGER`。
-   - `services/source_context/uninstall.sql` 依外鍵反向順序移除 `ragflow_document_sync`、`ragflow_tenant_dataset`、`context_dependency`、`context_fact` 與兩個新增函式。
+   - `services/source_context/uninstall.sql` 依外鍵反向順序移除 `ragflow_document_sync`、`ragflow_tenant_dataset`、`context_dependency`、`context_fact` 與三個新增函式（含 `normalize_ragflow_base_url(text)`）。
 
 ### 來源同步與撤回傳播規則
 

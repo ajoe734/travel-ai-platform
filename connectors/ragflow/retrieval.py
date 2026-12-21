@@ -74,7 +74,7 @@ from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from connectors.base import Connector
-from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN
+from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN, normalize_ragflow_base_url
 from connectors.types import (
     AuthorizationState,
     CapabilityDescriptor,
@@ -316,15 +316,7 @@ def _assert_finite_tree(value: Any) -> None:
 
 
 def _validate_base_url(base_url: Any) -> str:
-    text = _require_non_empty_str(base_url, "base_url").rstrip("/")
-    parsed = urlsplit(text)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("base_url must be an http:// or https:// URL with a hostname")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("base_url must not embed credentials")
-    if parsed.query or parsed.fragment:
-        raise ValueError("base_url must not include query string or fragment")
-    return text
+    return normalize_ragflow_base_url(base_url)
 
 
 def _now_utc(clock: Callable[[], datetime]) -> datetime:

@@ -21,6 +21,7 @@ from connectors.ragflow import (
     SyncHttpRequest,
     SyncHttpResponse,
     TenantInstanceBoundary,
+    normalize_ragflow_base_url,
 )
 from services.authorization.canonical_json import payload_hash as canonical_payload_hash
 from services.source_context import ragflow_sync
@@ -44,6 +45,10 @@ class _FakeCursor:
 class _FakeTxStatus:
     def __init__(self, name: str):
         self.name = name
+
+
+class _FakeUniqueViolation(RuntimeError):
+    """模擬 PostgreSQL SQLSTATE 23505（UniqueViolation）。"""
 
 
 class _FakeDb:
@@ -111,20 +116,97 @@ class _FakeDb:
             return bool(consent.get("allow_derivation", False))
         return True
 
+    def _check_tenant_dataset_constraints(
+        self,
+        *,
+        tenant_id: str,
+        inst: str,
+        ds: str,
+        mode: str,
+        cred: str,
+        url: str,
+        old_key: tuple[str, str, str] | None = None,
+    ) -> str:
+        if not isinstance(inst, str) or inst != inst.strip() or not inst:
+            raise ValueError("instance_id CHECK violation")
+        if not isinstance(ds, str) or ds != ds.strip() or not ds:
+            raise ValueError("dataset_id CHECK violation")
+        if not isinstance(cred, str) or cred != cred.strip() or not cred:
+            raise ValueError("credential_ref CHECK violation")
+        norm_url = normalize_ragflow_base_url(url)
+        new_key = (tenant_id, inst, ds)
+        if old_key is None and new_key in self.datasets:
+            raise _FakeUniqueViolation("PK duplicate on ragflow_tenant_dataset")
+        if old_key is not None and new_key != old_key and new_key in self.datasets:
+            raise _FakeUniqueViolation("PK duplicate on ragflow_tenant_dataset")
+        for existing_key, r in self.datasets.items():
+            if old_key is not None and existing_key == old_key:
+                continue
+            if r["instance_id"] == inst and r["dataset_id"] == ds:
+                raise _FakeUniqueViolation("UNIQUE (instance_id, dataset_id) violation")
+            if r["base_url"] == norm_url and r["dataset_id"] == ds:
+                raise _FakeUniqueViolation("UNIQUE (base_url, dataset_id) violation")
+            if r["instance_id"] == inst and r["base_url"] != norm_url:
+                raise _FakeUniqueViolation("RAGFLOW_ISOLATION_CONFLICT: instance_id bound to different base_url")
+            if mode == "DEDICATED_INSTANCE" or r["isolation_mode"] == "DEDICATED_INSTANCE":
+                if r["instance_id"] == inst or r["credential_ref"] == cred or r["base_url"] == norm_url:
+                    raise _FakeUniqueViolation(
+                        "RAGFLOW_ISOLATION_CONFLICT: dedicated instance/credential/endpoint conflict"
+                    )
+        return norm_url
+
     def execute(self, sql: str, params=()):
         norm = " ".join(sql.split()).upper()
         if norm.startswith("INSERT INTO RAGFLOW_TENANT_DATASET"):
             tenant_id, inst, ds, mode, cred, url, model, active = params
+            norm_url = self._check_tenant_dataset_constraints(
+                tenant_id=tenant_id,
+                inst=inst,
+                ds=ds,
+                mode=mode,
+                cred=cred,
+                url=url,
+            )
             self.datasets[(tenant_id, inst, ds)] = {
                 "tenant_id": tenant_id,
                 "instance_id": inst,
                 "dataset_id": ds,
                 "isolation_mode": mode,
                 "credential_ref": cred,
-                "base_url": url,
+                "base_url": norm_url,
                 "embedding_model": model,
                 "active": active,
             }
+            return _FakeCursor()
+        if norm.startswith("UPDATE RAGFLOW_TENANT_DATASET SET BASE_URL = %S WHERE TENANT_ID = %S AND INSTANCE_ID = %S AND DATASET_ID = %S"):
+            url, tenant_id, inst, ds = params
+            key = (tenant_id, inst, ds)
+            cur = self.datasets[key]
+            norm_url = self._check_tenant_dataset_constraints(
+                tenant_id=cur["tenant_id"],
+                inst=cur["instance_id"],
+                ds=cur["dataset_id"],
+                mode=cur["isolation_mode"],
+                cred=cur["credential_ref"],
+                url=url,
+                old_key=key,
+            )
+            cur["base_url"] = norm_url
+            return _FakeCursor()
+        if norm.startswith("UPDATE RAGFLOW_TENANT_DATASET SET ISOLATION_MODE = %S WHERE TENANT_ID = %S AND INSTANCE_ID = %S AND DATASET_ID = %S"):
+            mode, tenant_id, inst, ds = params
+            key = (tenant_id, inst, ds)
+            cur = self.datasets[key]
+            self._check_tenant_dataset_constraints(
+                tenant_id=cur["tenant_id"],
+                inst=cur["instance_id"],
+                ds=cur["dataset_id"],
+                mode=mode,
+                cred=cur["credential_ref"],
+                url=cur["base_url"],
+                old_key=key,
+            )
+            cur["isolation_mode"] = mode
             return _FakeCursor()
         if norm.startswith("SELECT TENANT_ID, INSTANCE_ID, DATASET_ID") and "WHERE TENANT_ID = %S AND INSTANCE_ID = %S AND DATASET_ID = %S" in norm:
             tenant_id, inst, ds = params
@@ -3984,6 +4066,255 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         self.assertEqual((obs_s["sync"]["status"], obs_s["sync"]["parse_state"], obs_s["sync"]["index_state"]), ("SUCCEEDED", "SCHEDULED", "PENDING"))
         self.assertEqual((stale_rec_after_sync["reason"], stale_rec_after_sync["index_state"], stale_rec_after_sync["parse_state"]), ("STALE_RESULT_IGNORED", "PENDING", "SCHEDULED"))
         self.assertIsNone(self.db.committed_doc_syncs[(self.tenant_a, src_sync, 1)]["indexed_source_hash"])
+
+    def test_9cbdcf2_p1_physical_dataset_and_endpoint_isolation_guards(self) -> None:
+        """回歸 9cbdcf2 P1：同一實體 (base_url, dataset_id) 與 DEDICATED_INSTANCE 端點不得跨租戶或混用。"""
+        ctx_b = _FakeCtx(self.db, self.tenant_b, "MANAGER")
+        # 1. Codex 最小重現：A 以 ragflow-shared-01 登記 ds-a，B 改用 ragflow-shared-02 登記同一實體 dataset 必拒
+        ragflow_sync.register_tenant_dataset(
+            self.ctx_a,
+            instance_id="ragflow-shared-01",
+            dataset_id="ds-a",
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=self.cred_ref,
+            base_url="http://ragflow.internal:9380",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        with self.assertRaises(_FakeUniqueViolation):
+            ragflow_sync.register_tenant_dataset(
+                ctx_b,
+                instance_id="ragflow-shared-02",
+                dataset_id="ds-a",
+                isolation_mode="DEDICATED_DATASET",
+                credential_ref=self.cred_ref,
+                base_url="http://ragflow.internal:9380",
+                embedding_model="BAAI/bge-m3@BAAI",
+            )
+        # B 無法建立該實體 dataset 之 connector（零外送）
+        with self.assertRaises(PermissionError):
+            ragflow_sync.create_ingestion_connector(
+                ctx_b,
+                instance_id="ragflow-shared-02",
+                dataset_id="ds-a",
+                credential_resolver=lambda _ref: "k-b",
+                transport=_SyncFakeTransport([]),
+            )
+
+        # 2. URL 正規化繞過變體（大小寫、尾端斜線、尾端句點、預設埠、IPv6 展開）全數拒絕
+        for variant_url in (
+            "HTTP://RAGFLOW.INTERNAL:9380/",
+            "http://ragflow.internal.:9380///",
+        ):
+            with self.assertRaises(_FakeUniqueViolation, msg=f"variant={variant_url}"):
+                ragflow_sync.register_tenant_dataset(
+                    ctx_b,
+                    instance_id="ragflow-shared-02",
+                    dataset_id="ds-a",
+                    isolation_mode="DEDICATED_DATASET",
+                    credential_ref="projects/demo/secrets/b-alt/versions/1",
+                    base_url=variant_url,
+                    embedding_model="BAAI/bge-m3@BAAI",
+                )
+
+        # 同租戶以不同 instance_id 別名重複登記同一實體 dataset 必拒
+        with self.assertRaises(_FakeUniqueViolation):
+            ragflow_sync.register_tenant_dataset(
+                self.ctx_a,
+                instance_id="ragflow-shared-02",
+                dataset_id="ds-a",
+                isolation_mode="DEDICATED_DATASET",
+                credential_ref=self.cred_ref,
+                base_url="http://ragflow.internal:9380",
+                embedding_model="BAAI/bge-m3@BAAI",
+            )
+
+        # 同一 instance_id 綁定不同 base_url 必拒
+        with self.assertRaises(_FakeUniqueViolation):
+            ragflow_sync.register_tenant_dataset(
+                ctx_b,
+                instance_id="ragflow-shared-01",
+                dataset_id="ds-other-ep",
+                isolation_mode="DEDICATED_DATASET",
+                credential_ref="projects/demo/secrets/b-other-ep/versions/1",
+                base_url="http://ragflow-other.internal:9380",
+                embedding_model="BAAI/bge-m3@BAAI",
+            )
+
+        # 預設埠與 IPv6 展開衝突
+        ragflow_sync.register_tenant_dataset(
+            self.ctx_a,
+            instance_id="inst-tls-a",
+            dataset_id="ds-tls",
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref="projects/demo/secrets/tls-a/versions/1",
+            base_url="https://gw.internal",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        with self.assertRaises(_FakeUniqueViolation):
+            ragflow_sync.register_tenant_dataset(
+                ctx_b,
+                instance_id="inst-tls-b",
+                dataset_id="ds-tls",
+                isolation_mode="DEDICATED_DATASET",
+                credential_ref="projects/demo/secrets/tls-b/versions/1",
+                base_url="HTTPS://GW.INTERNAL:443/",
+                embedding_model="BAAI/bge-m3@BAAI",
+            )
+        ragflow_sync.register_tenant_dataset(
+            self.ctx_a,
+            instance_id="inst-v6-a",
+            dataset_id="ds-v6",
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref="projects/demo/secrets/v6-a/versions/1",
+            base_url="http://[2001:db8::1]:9380",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        with self.assertRaises(_FakeUniqueViolation):
+            ragflow_sync.register_tenant_dataset(
+                ctx_b,
+                instance_id="inst-v6-b",
+                dataset_id="ds-v6",
+                isolation_mode="DEDICATED_DATASET",
+                credential_ref="projects/demo/secrets/v6-b/versions/1",
+                base_url="HTTP://[2001:0DB8:0000:0000:0000:0000:0000:0001]:9380/",
+                embedding_model="BAAI/bge-m3@BAAI",
+            )
+
+        # 3. DEDICATED_INSTANCE 端點隔離（正向、反向、同端點不同 dataset/instance/cred 與 UPDATE）
+        ragflow_sync.register_tenant_dataset(
+            self.ctx_a,
+            instance_id="inst-ded-ep-a",
+            dataset_id="ds-ded-ep-a",
+            isolation_mode="DEDICATED_INSTANCE",
+            credential_ref="projects/demo/secrets/ded-ep-a/versions/1",
+            base_url="https://ragflow-ded-ep.internal",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        for clash_mode in ("DEDICATED_DATASET", "DEDICATED_INSTANCE"):
+            with self.assertRaises(_FakeUniqueViolation):
+                ragflow_sync.register_tenant_dataset(
+                    ctx_b,
+                    instance_id=f"inst-ded-clash-{clash_mode.lower()}",
+                    dataset_id=f"ds-ded-clash-{clash_mode.lower()}",
+                    isolation_mode=clash_mode,
+                    credential_ref=f"projects/demo/secrets/clash-{clash_mode.lower()}/versions/1",
+                    base_url="HTTPS://RAGFLOW-DED-EP.INTERNAL:443/",
+                    embedding_model="BAAI/bge-m3@BAAI",
+                )
+        # 反向：先登記 DEDICATED_DATASET，再於同端點插 DEDICATED_INSTANCE 必拒
+        with self.assertRaises(_FakeUniqueViolation):
+            ragflow_sync.register_tenant_dataset(
+                ctx_b,
+                instance_id="inst-rev-ded",
+                dataset_id="ds-rev-ded",
+                isolation_mode="DEDICATED_INSTANCE",
+                credential_ref="projects/demo/secrets/rev-ded/versions/1",
+                base_url="HTTP://RAGFLOW.INTERNAL:9380/",
+                embedding_model="BAAI/bge-m3@BAAI",
+            )
+        # UPDATE 不可把獨立列移至 DEDICATED_INSTANCE 端點，或將共用端點列升級為 DEDICATED_INSTANCE
+        ragflow_sync.register_tenant_dataset(
+            ctx_b,
+            instance_id="inst-b-indep",
+            dataset_id="ds-b-indep",
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref="projects/demo/secrets/b-indep/versions/1",
+            base_url="https://ragflow-b-indep.internal",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        with self.assertRaises(_FakeUniqueViolation):
+            self.db.execute(
+                "UPDATE ragflow_tenant_dataset SET base_url = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                ("HTTPS://RAGFLOW-DED-EP.INTERNAL:443/", self.tenant_b, "inst-b-indep", "ds-b-indep"),
+            )
+
+        # 4. 正例：同端點不同 dataset（同 instance 與不同 instance）皆合法共用
+        ragflow_sync.register_tenant_dataset(
+            ctx_b,
+            instance_id="ragflow-shared-01",
+            dataset_id="ds-b-same-inst",
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref=self.cred_ref,
+            base_url="HTTP://RAGFLOW.INTERNAL:9380/",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        ragflow_sync.register_tenant_dataset(
+            ctx_b,
+            instance_id="ragflow-shared-02",
+            dataset_id="ds-b-diff-inst",
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref="projects/demo/secrets/b-shared-02/versions/1",
+            base_url="http://ragflow.internal.:9380///",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        with self.assertRaises(_FakeUniqueViolation):
+            self.db.execute(
+                "UPDATE ragflow_tenant_dataset SET isolation_mode = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                ("DEDICATED_INSTANCE", self.tenant_a, "ragflow-shared-01", "ds-a"),
+            )
+        tr_a = _SyncFakeTransport([_sync_ok({"docs": []})])
+        tr_b = _SyncFakeTransport([_sync_ok({"docs": []})])
+        conn_a = ragflow_sync.create_ingestion_connector(
+            self.ctx_a, instance_id="ragflow-shared-01", dataset_id="ds-a", credential_resolver=lambda _r: "k-a", transport=tr_a
+        )
+        conn_b = ragflow_sync.create_ingestion_connector(
+            ctx_b, instance_id="ragflow-shared-02", dataset_id="ds-b-diff-inst", credential_resolver=lambda _r: "k-b", transport=tr_b
+        )
+        self.assertEqual(conn_a.list_documents("ds-a").status, "SUCCEEDED")
+        self.assertEqual(conn_b.list_documents("ds-b-diff-inst").status, "SUCCEEDED")
+        self.assertNotEqual(tr_a.requests[0].url, tr_b.requests[0].url)
+        with self.assertRaises(PermissionError):
+            conn_b.list_documents("ds-a")
+
+        # 5. 正例：不同實體端點可合法同名 dataset（DEDICATED_INSTANCE 與 DEDICATED_DATASET 成對皆可）
+        ragflow_sync.register_tenant_dataset(
+            self.ctx_a,
+            instance_id="inst-common-ded-a",
+            dataset_id="ds-common",
+            isolation_mode="DEDICATED_INSTANCE",
+            credential_ref="projects/demo/secrets/common-ded-a/versions/1",
+            base_url="https://ragflow-alpha.internal:443/",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        ragflow_sync.register_tenant_dataset(
+            ctx_b,
+            instance_id="inst-common-ded-b",
+            dataset_id="ds-common",
+            isolation_mode="DEDICATED_INSTANCE",
+            credential_ref="projects/demo/secrets/common-ded-b/versions/1",
+            base_url="https://ragflow-beta.internal:443/",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        ragflow_sync.register_tenant_dataset(
+            self.ctx_a,
+            instance_id="inst-common-ds-a",
+            dataset_id="ds-shared-name",
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref="projects/demo/secrets/common-ds-a/versions/1",
+            base_url="https://ragflow-gamma.internal",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        ragflow_sync.register_tenant_dataset(
+            ctx_b,
+            instance_id="inst-common-ds-b",
+            dataset_id="ds-shared-name",
+            isolation_mode="DEDICATED_DATASET",
+            credential_ref="projects/demo/secrets/common-ds-b/versions/1",
+            base_url="https://ragflow-delta.internal",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+        tr_alpha = _SyncFakeTransport([_sync_ok({"docs": []})])
+        tr_beta = _SyncFakeTransport([_sync_ok({"docs": []})])
+        c_alpha = ragflow_sync.create_ingestion_connector(
+            self.ctx_a, instance_id="inst-common-ded-a", dataset_id="ds-common", credential_resolver=lambda _r: "k-1", transport=tr_alpha
+        )
+        c_beta = ragflow_sync.create_ingestion_connector(
+            ctx_b, instance_id="inst-common-ded-b", dataset_id="ds-common", credential_resolver=lambda _r: "k-2", transport=tr_beta
+        )
+        self.assertEqual(c_alpha.list_documents("ds-common").status, "SUCCEEDED")
+        self.assertEqual(c_beta.list_documents("ds-common").status, "SUCCEEDED")
+        self.assertEqual(tr_alpha.requests[0].url, "https://ragflow-alpha.internal/api/v1/datasets/ds-common/documents")
+        self.assertEqual(tr_beta.requests[0].url, "https://ragflow-beta.internal/api/v1/datasets/ds-common/documents")
 
 
 if __name__ == "__main__":

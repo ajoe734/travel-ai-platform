@@ -67,6 +67,7 @@ from connectors.ragflow import (
     UrllibRagflowTransport,
     build_remote_document_name,
     default_read_capability,
+    normalize_ragflow_base_url,
     validate_external_web_url,
 )
 from services.authorization.canonical_json import payload_hash as canonical_payload_hash
@@ -281,15 +282,7 @@ def _format_ts(value: datetime | str) -> str:
 
 
 def _validate_base_url(value: Any) -> str:
-    url = _require_non_empty(value, "base_url").rstrip("/")
-    parsed = urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("base_url 必須為合法 http(s) URL")
-    if parsed.username or parsed.password:
-        raise ValueError("base_url 不得內嵌帳號或密碼")
-    if parsed.query or parsed.fragment:
-        raise ValueError("base_url 不得含 query 或 fragment")
-    return url
+    return normalize_ragflow_base_url(value)
 
 
 def _as_json_obj(value: Any) -> Any:
@@ -1074,7 +1067,7 @@ def list_tenant_datasets(
             "dataset_id": row[2],
             "isolation_mode": row[3],
             "credential_ref": row[4],
-            "base_url": row[5],
+            "base_url": _validate_base_url(row[5]),
             "embedding_model": row[6],
             "active": bool(row[7]),
         }

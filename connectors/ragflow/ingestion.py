@@ -28,7 +28,11 @@ from urllib.parse import quote, urlencode, urlsplit
 from uuid import UUID, uuid4
 
 from connectors.base import Connector
-from connectors.ragflow.pin import EnginePinManifest, RAGFLOW_V1_1_0_PIN
+from connectors.ragflow.pin import (
+    EnginePinManifest,
+    RAGFLOW_V1_1_0_PIN,
+    normalize_ragflow_base_url,
+)
 from connectors.types import (
     AuthorizationState,
     CapabilityDescriptor,
@@ -99,15 +103,7 @@ def _require_uuid(value: Any, field: str) -> str:
 
 
 def _validate_base_url(url: Any) -> str:
-    raw = _require_non_empty(url, "base_url").rstrip("/")
-    parsed = urlsplit(raw)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("base_url 必須為合法 http(s) URL")
-    if parsed.username or parsed.password:
-        raise ValueError("base_url 不得內嵌帳號或密碼")
-    if parsed.query or parsed.fragment:
-        raise ValueError("base_url 不得含 query 或 fragment")
-    return raw
+    return normalize_ragflow_base_url(url)
 
 
 def validate_external_web_url(url: Any) -> str:
@@ -809,5 +805,6 @@ __all__ = [
     "UrllibSyncTransport",
     "build_remote_document_name",
     "default_sync_capability",
+    "normalize_ragflow_base_url",
     "validate_external_web_url",
 ]

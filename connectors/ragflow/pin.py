@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import ipaddress
 import re
 from typing import Any
 
@@ -651,12 +652,125 @@ def validate_dedicated_tenant_compose_pair(
     return rendered_list
 
 
+def normalize_ragflow_base_url(url: Any) -> str:
+    """正規化 RAGFlow ``base_url``，確保與 PostgreSQL ``normalize_ragflow_base_url(text)`` 逐項等價。
+
+    拒絕非字串、空值、內嵌空白／控制字元／``\\``／``?``／``#``／``%``、帳密或空 userinfo（``@``）、
+    非 ``http(s)``、非法主機／IPv4／IPv6（含 IPv4-mapped IPv6 與前導零 IPv4）、
+    非法埠號（含前導零與越界）及含 ``//`` 或 ``.``/``..`` 區段之路徑。
+    """
+    if not isinstance(url, str):
+        raise ValueError("base_url 必須為非空字串")
+    trimmed = url.strip()
+    if not trimmed:
+        raise ValueError("base_url 必須為非空字串")
+    for ch in trimmed:
+        if ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in "\\?#%":
+            raise ValueError("base_url 含不允許之空白、控制字元或保留字元")
+
+    lower_trimmed = trimmed.lower()
+    if lower_trimmed.startswith("https://"):
+        scheme = "https"
+        rest = trimmed[8:]
+    elif lower_trimmed.startswith("http://"):
+        scheme = "http"
+        rest = trimmed[7:]
+    else:
+        raise ValueError("base_url 必須為合法 http(s) URL")
+
+    slash_idx = rest.find("/")
+    if slash_idx == -1:
+        authority = rest
+        raw_path = ""
+    else:
+        authority = rest[:slash_idx]
+        raw_path = rest[slash_idx:]
+
+    if not authority or "@" in authority:
+        raise ValueError("base_url 不得為空或內嵌帳號密碼／userinfo")
+
+    port_text: str | None = None
+    if authority.startswith("["):
+        bracket_end = authority.find("]")
+        if bracket_end <= 1:
+            raise ValueError("base_url IPv6 主機括號格式錯誤")
+        host_part = authority[1:bracket_end]
+        tail = authority[bracket_end + 1 :]
+        if tail == "":
+            port_text = None
+        elif tail.startswith(":"):
+            port_text = tail[1:]
+        else:
+            raise ValueError("base_url IPv6 主機後接非法字元")
+        if ":" not in host_part or "." in host_part or not re.fullmatch(r"[0-9A-Fa-f:]+", host_part):
+            raise ValueError("base_url IPv6 主機格式不合法")
+        try:
+            ip = ipaddress.IPv6Address(host_part)
+        except ValueError as exc:
+            raise ValueError("base_url IPv6 主機格式不合法") from exc
+        if ip.ipv4_mapped is not None:
+            raise ValueError("base_url 不允許 IPv4-mapped IPv6 位址")
+        norm_host = f"[{ip.compressed}]"
+    else:
+        colon_idx = authority.find(":")
+        if colon_idx == -1:
+            host_part = authority
+            port_text = None
+        else:
+            host_part = authority[:colon_idx]
+            port_text = authority[colon_idx + 1 :]
+        if not host_part:
+            raise ValueError("base_url 主機不可為空")
+        host_part = host_part.lower()
+        had_trailing_dot = host_part.endswith(".")
+        if had_trailing_dot:
+            host_part = host_part[:-1]
+        if not host_part:
+            raise ValueError("base_url 主機不可為空")
+        if re.fullmatch(r"[0-9.]+", host_part):
+            if had_trailing_dot:
+                raise ValueError("base_url IPv4 位址不得含尾端句點")
+            if not re.fullmatch(r"(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}", host_part):
+                raise ValueError("base_url IPv4 位址格式不合法")
+            try:
+                ip4 = ipaddress.IPv4Address(host_part)
+            except ValueError as exc:
+                raise ValueError("base_url IPv4 位址格式不合法") from exc
+            norm_host = str(ip4)
+        else:
+            if not re.fullmatch(
+                r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*",
+                host_part,
+            ):
+                raise ValueError("base_url 主機名稱格式不合法")
+            norm_host = host_part
+
+    if port_text is not None:
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", port_text):
+            raise ValueError("base_url 埠號格式不合法")
+        port_num = int(port_text)
+        if not (1 <= port_num <= 65535):
+            raise ValueError("base_url 埠號超出有效範圍 1..65535")
+        if (scheme == "http" and port_num == 80) or (scheme == "https" and port_num == 443):
+            port_text = None
+
+    norm_path = raw_path.rstrip("/")
+    if norm_path != "":
+        if "//" in norm_path or re.search(r"(^|/)\.\.?(/|$)", norm_path):
+            raise ValueError("base_url 路徑不得含空區段或相對路徑")
+
+    if port_text is not None:
+        return f"{scheme}://{norm_host}:{port_text}{norm_path}"
+    return f"{scheme}://{norm_host}{norm_path}"
+
+
 __all__ = [
     "ENGINE_PIN_HEX_RE",
     "EnginePinError",
     "EnginePinManifest",
     "ImagePin",
     "RAGFLOW_V1_1_0_PIN",
+    "normalize_ragflow_base_url",
     "parse_env_file",
     "render_dedicated_tenant_compose_config",
     "validate_compose_file_pins",
