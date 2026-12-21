@@ -525,7 +525,7 @@ class WorkbenchService:
         channels = {
             task["request_snapshot"]["channel"]: _CHANNEL_DISPLAY_STATE[task["status"]]
             for task in tasks
-            if task["kind"] == "ACTION"
+            if task["kind"] == "ACTION" and task["operation"] == "publication.update"
         }
         waiting_input = work.get("waiting_input")
         if work["status"] == "WAITING_INPUT" and waiting_input is not None:

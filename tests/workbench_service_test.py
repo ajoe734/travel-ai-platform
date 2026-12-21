@@ -149,6 +149,45 @@ class InvalidFieldsRejectedByBackend(unittest.TestCase):
             )
 
 
+class PublicationChannelProjection(unittest.TestCase):
+    def setUp(self) -> None:
+        self.repo = InMemoryWorkbenchRepository()
+        self.service = WorkbenchService(repository=self.repo)
+        work, _ = _propose_and_approve(self.service, channels=("WEB",))
+        self.work_id = work["id"]
+
+    def add_action(self, task_id: str, operation: str, snapshot: dict) -> None:
+        self.repo._tasks[(TENANT, task_id)] = {
+            "id": task_id, "tenant_id": TENANT, "work_id": {"tenant_id": TENANT, "id": self.work_id},
+            "kind": "ACTION", "operation": operation, "request_snapshot": snapshot, "status": "NEW",
+        }
+
+    def test_notification_only_has_no_publication_channels(self) -> None:
+        self.repo._tasks.clear()
+        self.add_action("notice", "notification.send", {"route": {"channel_id": "EMAIL"}})
+        self.assertEqual(self.service.get_work_status(TENANT, self.work_id)["channels"], {})
+
+    def test_only_publication_actions_contribute_channels(self) -> None:
+        # 核准流程已建立 publication.update GROUP 及 WEB ACTION。
+        self.service.run_worker_tick(TENANT, self.work_id, now="2026-11-27T01:11:00Z")
+        self.add_action("notice", "notification.send", {"route": {"channel_id": "EMAIL"}})
+        self.add_action("other", "order.create", {"channel": "DIRECT"})
+        self.assertEqual(self.service.get_work_status(TENANT, self.work_id)["channels"], {"WEB": "pending"})
+
+    def test_invalid_publication_data_still_raises(self) -> None:
+        action = next(task for task in self.repo._tasks.values() if task["kind"] == "ACTION")
+        del action["request_snapshot"]["channel"]
+        with self.assertRaises(KeyError) as missing:
+            self.service.get_work_status(TENANT, self.work_id)
+        self.assertEqual(missing.exception.args, ("channel",))
+
+        action["request_snapshot"]["channel"] = "WEB"
+        action["status"] = "INVALID"
+        with self.assertRaises(KeyError) as unknown:
+            self.service.get_work_status(TENANT, self.work_id)
+        self.assertEqual(unknown.exception.args, ("INVALID",))
+
+
 class PendingNeverShownAsSuccess(unittest.TestCase):
     """backlog ENG-06: 後端仍 pending 時首頁不顯示已成功."""
 
