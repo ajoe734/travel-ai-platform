@@ -546,7 +546,8 @@ def take_over_work(
     r = _repos()
     leases = r["work"].lock_case_leases(conn, tenant_id, case_id)
     if leases:
-        from services.conversations.ownership import check_lease, database_now
+        from services.conversations.ownership import database_now
+        from specs.full_v1.shared.thread_scope import check_lease
         from services.conversations.handoff import HandoffEvent, apply_event
         from services.conversations.durable import read_handoff_state
 
@@ -554,7 +555,8 @@ def take_over_work(
         check_lease(lease, tenant_id=tenant_id, now=database_now(conn))
         if (len(leases) != 1 or lease["state"] != "HUMAN_ACTIVE"
                 or new_owner.get("actor_kind") != "EMPLOYEE"
-                or lease["owner"]["id"] != new_owner.get("actor_id")):
+                or lease["owner"]["id"] != new_owner.get("actor_id")
+                or conn.execute("SELECT current_setting('app.actor_id',true)").fetchone()[0] != new_owner["actor_id"]):
             raise PermissionError("verified claim required")
         state = read_handoff_state(conn, tenant_id=tenant_id, case_id=case_id, for_update=True)
         event = HandoffEvent(tenant_id, case_id, lease["handoff_attempt"]["id"], "TAKEOVER", state.version)
@@ -591,6 +593,8 @@ def take_over_work(
     event_payload = {
         "owner_revision": new_rev,
         "new_owner": new_owner,
+        **({"thread": lease["thread"], "owner_epoch": lease["owner_epoch"],
+            "handoff_attempt": lease["handoff_attempt"]} if leases else {}),
         "scopes": ["REPLY", "EXECUTION"],
         "reason": reason,
         "at_takeover_snapshot": dict(at_takeover_snapshot or {}),
@@ -685,7 +689,13 @@ def return_work_to_ai(
             taken_events = r["work"].list_work_events(
                 conn, tenant_id=tenant_id, work_id=work_id, event_type="work.taken_over"
             )
-            at_takeover = (taken_events[-1]["payload"].get("at_takeover_snapshot") or {}) if taken_events else {}
+            taken = taken_events[-1]["payload"] if taken_events else {}
+            if leases and (taken.get("owner_revision") != takeover_rev
+                           or taken.get("thread") != pending["thread"]
+                           or taken.get("handoff_attempt") != pending["handoff_attempt"]
+                           or taken.get("owner_epoch") != pending["owner_epoch"] - 1):
+                raise PermissionError("work takeover mismatch")
+            at_takeover = taken.get("at_takeover_snapshot") or {}
 
     # 外部讀取必須在資料庫交易外進行。
     human_current = source_reader()

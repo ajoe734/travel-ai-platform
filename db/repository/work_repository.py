@@ -532,8 +532,15 @@ def resume_snapshot(conn, tenant_id, case_id, thread_id):
            tasks AS (SELECT id,work_id,business_key,status,revision FROM execution_task
                      WHERE tenant_id=%(t)s AND work_id IN (SELECT id FROM works))
            SELECT jsonb_build_object(
-             'updates', (SELECT max(sequence) FROM conversation_event
-                         WHERE tenant_id=%(t)s AND thread_id=%(th)s),
+             'updates', (SELECT jsonb_agg(jsonb_build_array(id,sequence,event_type,envelope->>'content_hash')
+                                           ORDER BY sequence) FROM conversation_event
+                         WHERE tenant_id=%(t)s AND thread_id=%(th)s AND (case_id=%(c)s OR case_id IS NULL)),
+             'grants', (SELECT jsonb_agg(jsonb_build_array(g.id,g.revision,g.expires_at,l.revision,l.status)
+                                         ORDER BY g.id) FROM session_grant g
+                 JOIN channel_session s ON (s.tenant_id,s.id)=(g.tenant_id,g.session_id)
+                 JOIN LATERAL (SELECT revision,status FROM identity_link
+                     WHERE tenant_id=g.tenant_id AND id=g.link_id ORDER BY revision DESC LIMIT 1) l ON true
+                 WHERE g.tenant_id=%(t)s AND g.case_id=%(c)s AND s.thread_id=%(th)s),
              'work', (SELECT jsonb_agg(w ORDER BY id) FROM works w
                       WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')),
              'work_events', (SELECT jsonb_object_agg(id,seq) FROM (

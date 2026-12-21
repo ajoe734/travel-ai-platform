@@ -6,7 +6,7 @@ from threading import Barrier
 
 import pytest
 
-from db.repository import db, full_v1, work_repository
+from db.repository import db, execution_repository, full_v1, work_repository
 from db.repository.full_v1.thread_scope import append_lease
 from services.conversations.handoff import AiOutput
 from services.conversations.ownership import LeaseEvent, apply_thread_event, commit_ai_reply, locked_lease
@@ -42,6 +42,17 @@ def test_claim_race_and_return(conn, stores, app_database_url):
         reply = dict(output=AiOutput(tenant, case, "REPLY", uid(), 0), thread=request.thread,
                      owner=lease["owner"], expected_epoch=1, enqueue=lambda c, output: sent.append(output))
         commit_ai_reply(conn, **reply)
+        task, attempt = uid(), uid()
+        now = datetime.now(timezone.utc).isoformat()
+        execution_repository.create_execution_task(
+            conn, tenant_id=tenant, task_id=task, work_id=work, kind="ACTION", operation="publication.update",
+            business_key="original:1", request_hash="a"*64, request_snapshot={"channel": "WEB"},
+            postcondition_version="v1", postcondition={}, owner_revision=0)
+        claimed = execution_repository.claim_unsent_task_for_dispatch(
+            conn, tenant_id=tenant, task_id=task, holder="first", now=now, lease_until=END)
+        execution_repository.record_attempt(
+            conn, tenant_id=tenant, attempt_id=attempt, task_id=task, attempt_no=1, attempt_kind="DISPATCH",
+            fence_token=claimed["lease_fence_token"], request_hash="a"*64, started_at=now)
         apply_thread_event(conn, request)
         apply_thread_event(conn, replace(request, kind="QUEUE", expected_epoch=2, event_id=uid()))
         missed = replace(request, kind="NO_ANSWER", expected_epoch=3, event_id=uid())
@@ -73,15 +84,21 @@ def test_claim_race_and_return(conn, stores, app_database_url):
     with full_v1.store_transaction(conn, **scope):
         event = replace(request, kind="DISCONNECT", expected_epoch=4, event_id=uid(), actor=ref(x, actor))
         assert apply_thread_event(conn, event)["state"] == "HUMAN_ACTIVE"
-        engine.take_over_work(conn, tenant_id=tenant, case_id=case, work_id=work,
+        taken = engine.take_over_work(conn, tenant_id=tenant, case_id=case, work_id=work,
                               new_owner=dict(actor_kind="EMPLOYEE", actor_id=actor),
                               reason="inbox", now=now, at_takeover_snapshot={"price": 100})
+        assert taken["reconcile"] == [task]
+        execution_repository.append_observation(
+            conn, tenant_id=tenant, attempt_id=attempt, sequence=1, observed_at=now,
+            transport_result="TIMEOUT", outcome="UNKNOWN")
         assert apply_thread_event(conn, replace(event, kind="RETURN", event_id=uid()))["state"] == "AI_RESUME_PENDING"
     result = engine.return_work_to_ai(lambda: db.connect(app_database_url), **scope, case_id=case,
                                      work_id=work, ai_owner=dict(actor_kind="AI_AGENT", actor_id=lease["owner"]["id"]),
                                      source_reader=lambda: {"price": 120}, ai_proposal={"price": 110}, now=now)
     assert result["merged"]["price"] == 120
     assert result["owner_epoch"] == 6 and result["owner_revision"] == 2
+    assert result["snapshot"]["tasks"][0]["business_key"] == "original:1"
+    assert result["snapshot"]["receipts"] == [[task, attempt, 1, "UNKNOWN", None]]
     assert result["snapshot"]["authorization"] and result["snapshot"]["work"]
     with full_v1.store_transaction(conn, **scope):
         assert locked_lease(conn, request.thread["id"])["state"] == "AI_ACTIVE"

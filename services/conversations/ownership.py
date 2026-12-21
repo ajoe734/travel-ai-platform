@@ -150,8 +150,11 @@ def verified_claim(event: LeaseEvent, *, read_evidence):
 
 def locked_lease(conn, thread_id, *, required=True):
     """與 append_event、append_lease 使用同一把 Thread 交易鎖。"""
-    from db.repository.conversation_repository import lock_thread
+    from uuid import UUID
     from psycopg.rows import dict_row
+    from db.repository.conversation_repository import lock_thread
+
+    thread_id = str(UUID(str(thread_id)))
 
     tenant, _ = lock_thread(conn, thread_id)
     with conn.cursor(row_factory=dict_row) as cur:
@@ -224,6 +227,10 @@ def apply_thread_event(conn, event: LeaseEvent, *, read_evidence=None, resume_re
                AND payload->>'event_id'=%s""", (tenant, thread_id, event.event_id)).fetchone():
         raise ValueError("replayed event")
     reads = None
+    if event.kind == "REQUEST" and event.attempt and conn.execute(
+            """SELECT 1 FROM reply_lease WHERE tenant_id=%s AND thread_id=%s AND handoff_attempt=%s""",
+            (tenant, thread_id, event.attempt["id"])).fetchone():
+        raise ValueError("replayed attempt")
     if event.kind == "CLAIM":
         if read_evidence is None:
             raise PermissionError("claim evidence required")
