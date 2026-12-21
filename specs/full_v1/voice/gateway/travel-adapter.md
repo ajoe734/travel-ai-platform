@@ -48,3 +48,9 @@ e3f05b7ca990c49acb59e423ba16b030b11a08f5 加入 tests/full_v1/voice/test_native_
 ### 含資料升降版回歸（voice_binding）
 
 基線 f933e21324e7c9aef37adca0237498ea6195a94d 的 [PG16 回歸](https://github.com/ajoe734/travel-ai-platform/actions/runs/50791512121) 仍有兩種電話首次寫入失敗。tests/db/full_v1_voice/test_thread_binding.py 新增 test_populated_voice_upgrade_and_refused_downgrade，依目前預計的 0016 版設計。每種原生通話各自使用獨立空庫，先在 0015 透過 app_role 建立 WEBRTC 與 SIP_TEST，再比較升級前後完整 VoiceSession、ChannelSession 及 Thread。寫入原生通話後以 db.migrate.downgrade 嘗試退回 0015，要求拒絕、版本及資料均保留，且可用原識別重播。若 Supervisor 改派其他版號，需同步調整升降版目標。尚缺共用 migration，不能將測試收集成功視為 PG 驗收。
+
+### 舊通話降版與再升級（voice_binding，待共用 migration）
+
+1564dba37bba53ff47f247a8f8ba3a919739fcc9 的 [PG16 job](https://github.com/ajoe734/travel-ai-platform/actions/runs/50795733591/job/156757044767) 執行 pytest tests/db -v，1150 passed、4 failed、1 xfailed、0 skipped，退出 1。兩種電話首次寫入及含資料升降版都在 INSERT 遭 voice_session_transport_check 拒絕。db.migrate.upgrade 以目標版號為上限，找不到 0016 也會回傳空清單。test_populated_voice_upgrade_and_refused_downgrade 現先核對實際套用版本，讓缺版與新限制不符能分別定位。
+
+正式 PG 回歸需先證明只有 WEBRTC 與 SIP_TEST 時可降回 0015、保留三表與版本、原生寫入重新遭舊限制拒絕。再升級後才測原生寫入、拒絕降版與重播。此正向降版能排除一律拒絕降版的實作。共用檔未到位前，兩種電話的後續斷言仍待驗。

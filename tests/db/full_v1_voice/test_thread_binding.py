@@ -397,7 +397,19 @@ def test_populated_voice_upgrade_and_refused_downgrade(voice_upgrade_database, t
         add_session("SIP_TEST")
         legacy = binding_snapshot(admin)
         assert all(len(rows) == 2 for rows in legacy.values())
-        migrate.upgrade(admin, migrations, "0016")
+        legacy_versions = migrate.applied_versions(admin)
+        # upgrade 的目標是上限，缺少 0016 時也會正常返回。
+        assert migrate.upgrade(admin, migrations, "0016") == ["0016"]
+        assert binding_snapshot(admin) == legacy
+        # 只含舊通話時必須可逆，不能用無條件拒絕降版來保護原生資料。
+        assert migrate.downgrade(admin, migrations, "0015") == ["0016"]
+        assert migrate.applied_versions(admin) == legacy_versions
+        assert binding_snapshot(admin) == legacy
+        with pytest.raises(psycopg.errors.CheckViolation) as refused:
+            add_session(transport)
+        assert refused.value.diag.constraint_name == "voice_session_transport_check"
+        assert binding_snapshot(admin) == legacy
+        assert migrate.upgrade(admin, migrations, "0016") == ["0016"]
         assert binding_snapshot(admin) == legacy
         binding, session_id = add_session(transport)
         before = binding_snapshot(admin)
