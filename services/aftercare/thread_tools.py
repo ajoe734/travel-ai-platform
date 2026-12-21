@@ -73,28 +73,33 @@ class _ThreadAftercare(Aftercare):
             raise PermissionError("aftercare scope")
         # 原服務在交易外才呼叫 provider。完成所有可能等待的鎖後再驗，拒絕會回滾整筆 claim。
         result = super()._claim(conn, actor, preview)
-        command = result if isinstance(result, dict) else result[0]
+        replay = isinstance(result, dict)
+        command = result if replay else result[0]
         lease = ownership.locked_lease(conn, b["thread"]["id"])
+        # 原 _claim 已依 business_key 與 business_hash 比對既有動作。
+        # 重播時核對本次選取的試算，不改寫原動作的 preview_id 或同意證據。
         row = conn.execute("""SELECT p.preview_payload, a.business_key FROM remedy_action a
-              JOIN remedy_preview p ON (p.tenant_id,p.id)=(a.tenant_id,a.preview_id)
+              JOIN remedy_preview p ON (p.tenant_id,p.work_id)=(a.tenant_id,a.work_id)
+                AND (p.id=a.preview_id OR %s)
               JOIN work w ON (w.tenant_id,w.id,w.case_id)=(p.tenant_id,p.work_id,p.case_id)
               JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
               WHERE c.revision=%s AND c.demand_revision=%s AND c.owner_revision=%s
                 AND a.tenant_id=%s AND a.id=%s AND p.id=%s AND w.revision=%s
                 AND (SELECT max(sequence) FROM conversation_event
                      WHERE tenant_id=a.tenant_id AND thread_id=%s)=%s FOR SHARE OF w,c""",
-              (b["case_revision"], b["demand_revision"], b["owner_revision"],
+              (replay, b["case_revision"], b["demand_revision"], b["owner_revision"],
                b["tenant_id"], command["id"], preview, b["work_revision"],
                b["thread"]["id"], b["thread_revision"])).fetchone()
-        if not row or row[1] != operation_key(row[0]["order"], row[0]["operation"], row[0]["source"]):
+        if (not row or row[0].get("replay_of", command["id"]) != command["id"]
+                or row[1] != operation_key(row[0]["order"], row[0]["operation"], row[0]["source"])):
             raise PermissionError("aftercare operation")
         current, owner, permitted = self.reload(conn, deepcopy(b))
-        if not isinstance(result, dict):
+        if not replay:
             # 主線鎖等待可能跨越同意或例外批准期限。重驗同一份不可變證據。
             proofs = self._proofs(conn, actor, preview, row[0], selected.digest)
         identity = PostgresIdentityLinkReader(conn, b).read()
         now = ownership.database_now(conn)
-        if not isinstance(result, dict):
+        if not replay:
             authorize(row[0], *proofs, instant(now))
         check_selection(selected, current=current, plan=row[0], lease=lease, identity=identity,
                         execution_owner=owner, channel_permitted=permitted, now=now)
