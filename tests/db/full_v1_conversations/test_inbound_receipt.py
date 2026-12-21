@@ -357,3 +357,95 @@ def test_return_resume_and_customer_replies_use_real_work_order_and_outbox(conn,
             "AND event_type='Conversation.CustomerReplyRequested' ORDER BY sequence", (tenant_a, case_id),
         ).fetchall()
         assert reply_events == []
+
+
+def test_shared_projection_orders_late_voice_and_quarantines_changed_capture(conn, admin_database_url):
+    from db.repository import conversation_repository as repo, voice_repository
+    from db.seeds import full_v1 as seed
+    from tests.db.full_v1_schema.test_thread import inbound, ref, room, uid
+
+    namespace, actor, thread, turn = uuid.uuid4(), uid(), uid(), uid()
+    with conn.transaction():
+        login = conn.execute("SELECT session_user").fetchone()[0]
+    with psycopg.connect(admin_database_url) as admin:
+        seed.baseline(admin, namespace)
+        seed.enroll(admin, namespace, actor, login)
+    x = seed.ids(namespace, "north")
+    tenant = x["store"]
+    store = dict(tenant_id=tenant, actor_id=actor)
+    quote_sql = "SELECT content,content_hash FROM quote_snapshot WHERE tenant_id=%s AND id=%s"
+    with full_v1.store_transaction(conn, **store):
+        web = room(conn, x, "WEB", thread, [x["case"]])
+        voice = room(conn, x, "VOICE", thread, [x["case"]])
+        voice_repository.append_turn(conn, tenant_id=tenant, turn_id=turn, session_id=voice[0],
+                                     demand_revision=1, status="FINAL", transcript_ref="fixture")
+        quote = conn.execute(quote_sql, (tenant, x["quote"])).fetchone()
+        assert quote is not None
+
+    acks = []
+
+    class Adapter(_SharedIngressAdapter):
+        def __init__(self, session, event):
+            super().__init__(tenant_id=tenant, actor_id=actor, channel="VOICE" if session == voice else "TEXT",
+                             acknowledgements=acks)
+            self.session, self.event = session, event
+
+        def normalize_event(self, verified):
+            msg = Message(Subject(tenant, self.channel, "opaque-subject"), self.event["source_event_id"],
+                          self.session[2], "", "", x["case"])
+            capture = {"source": dict(verified, content_hash=self.event["content_hash"]), "retention": "RETAINED",
+                       "receipt": dict(tenant_id=tenant, channel=self.channel, subject_id=msg.subject.subject_id,
+                                       source_event_id=msg.source_event_id, conversation_id=msg.conversation_id,
+                                       case_id=msg.case_id)}
+            return NormalizedInbound(msg, capture, _canonical_hash(capture), self.event["occurred_at"],
+                                     self.event["received_at"], retention="RETAINED")
+
+        def resolve_channel_account(self, _normalized):
+            return ChannelAccount(tenant, self.session[1], "MOCK", self.event["producer"], actor)
+
+        def persist_inbound(self, conn, *, normalized, account, resolver, inbox_event_id):
+            def project(receipt):
+                repo.project_inbound_event(conn, thread_id=thread, account_id=account.connector_account_id,
+                                           inbox_event_id=receipt.inbox_event_id, raw_hash=normalized.raw_hash,
+                                           event=self.event)
+
+            return receive_inbound_message(
+                conn, resolver=resolver, message=normalized.message, inbox_event_id=inbox_event_id,
+                connector_account_id=account.connector_account_id, environment=account.environment,
+                producer=account.producer, raw_hash=normalized.raw_hash, raw_payload=normalized.raw_payload,
+                processed_at=normalized.received_at, before_processed=project,
+            )
+
+    def receive(session, event):
+        return receive_verified_inbound(
+            conn, adapter=Adapter(session, event), raw_event={"provider": "verified"},
+            resolver=PersistentIdentityResolver(conn, lambda _: None), inbox_event_id=uid(),
+        )
+
+    newer = dict(inbound(x, web[0], 1), occurred_at="2020-01-01T00:00:30Z")
+    late = dict(inbound(x, voice[0], 1), event_type="TRANSCRIPT", segment=dict(
+        schema_version="1.0", tenant_id=tenant, turn=ref(x, turn), sequence=1,
+        start_ms=0, end_ms=40, confidence=0.9, language="zh-TW"))
+    assert receive(web, newer).outcome == "CREATED"
+    assert receive(voice, late).outcome == "CREATED"
+    assert receive(voice, late).outcome == "DUPLICATE"
+    assert receive(web, inbound(x, web[0], 1)).outcome == "CREATED"
+    conflict = receive(voice, dict(late, content_hash="b" * 64))
+    assert conflict.outcome == "CONFLICT"
+    assert acks == ["CREATED", "CREATED", "DUPLICATE", "CREATED"]
+    with full_v1.store_transaction(conn, **store):
+        assert conn.execute(
+            "SELECT count(*) FROM inbox_event_conflict WHERE tenant_id=%s AND inbox_event_id=%s",
+            (tenant, conflict.inbox_event_id),
+        ).fetchone() == (1,)
+        with pytest.raises(ValueError, match="revision"):
+            repo.append_event(conn, thread_id=thread, account_id=web[1], expected_revision=1,
+                              event=inbound(x, web[0], 4))
+        rows = conn.execute(
+            "SELECT envelope FROM conversation_event WHERE tenant_id=%s AND thread_id=%s ORDER BY sequence",
+            (tenant, thread),
+        ).fetchall()
+        assert [(e["sequence"], e["channel_sequence"], e["event_type"]) for e, in rows] == [
+            (1, 1, "INBOUND_MESSAGE"), (2, 1, "TRANSCRIPT"), (3, 2, "INBOUND_MESSAGE")]
+        assert rows[1][0]["occurred_at"] < rows[0][0]["occurred_at"]
+        assert conn.execute(quote_sql, (tenant, x["quote"])).fetchone() == quote

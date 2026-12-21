@@ -220,14 +220,17 @@ def test_queue_customer_reply_appends_intent_for_current_matching_binding(conn, 
                      binding["identity_grant"]["id"])
 
 
-def test_queue_customer_reply_rejects_subject_not_bound_to_grant(conn, delivery_scope):
+@pytest.mark.parametrize("mismatch", ["subject", "conversation"])
+def test_queue_customer_reply_rejects_subject_not_bound_to_grant(conn, delivery_scope, mismatch):
     actor, x, binding, link = delivery_scope
     ids = IdentityIds(
         link["identity"]["link"]["id"], link["identity"]["conversation"]["id"],
         link["identity"]["channel_identity"]["id"], link["identity"]["subject"]["id"], uid(),
         link["identity"]["proof"]["id"],
     )
-    subject = Subject(x["store"], "trusted-web", uid())
+    subject = Subject(x["store"], "trusted-web", uid() if mismatch == "subject" else ids.subject_id)
+    if mismatch == "conversation":
+        binding = dict(binding, conversation=ref(x["store"], uid()))
     resolver = PersistentIdentityResolver(conn, lambda _value: ids)
     with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor), pytest.raises(
         PermissionError, match="subject or conversation",
