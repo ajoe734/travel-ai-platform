@@ -773,6 +773,89 @@ test('human_workflow：claim 送出後回應遺失（逾時），相同 Case/Wor
   // 的子情境，不在此宣稱解決身分核對本身。
 });
 
+// --- Codex 十輪獨審重現案例（human_workflow：owner 真的改變過之後，新 owner 自己連續兩次穩定
+//     不能反過來證明是我們原本那次 release 生效；修正前：A→B→B 第三次重整會誤判歸位續辦） ---
+test('human_workflow：release 送出後回應遺失（逾時），owner 先改變（A→B）、之後維持穩定在 B（再多重整一次，B→B），仍不得當作本次 release 確定生效而續辦 work.return-to-ai（owner 曾經真的改變過，之後即使穩定也不能反過來證明是我們這次操作生效）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/release', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_RESUME_PENDING', owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
+    throw new TypeError('response lost');
+  });
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', () => { returnToAiCalls += 1; return json({ accepted: true }); });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+  x.click('recheck'); // 第一次：owner 仍是 staff-1（fixture 預設），建立候選，不是衝突。
+  await flush();
+  srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+    owner: { tenant_id: 'A', id: 'staff-2' } } } };
+  x.click('recheck'); // 第二次：owner 從 staff-1 真的換成 staff-2，這是真正的衝突，不是單純過渡態。
+  await flush();
+  assert.equal(returnToAiCalls, 0, '衝突剛發生，還不能續辦');
+  x.click('recheck'); // 第三次：owner 仍是 staff-2（沒有再變），若只是重置計數重新累積會在這裡湊成兩次一致而誤判歸位。
+  await flush();
+
+  assert.equal(returnToAiCalls, 0, 'owner 曾經真的改變過，新 owner 自己之後穩定不能反過來證明是我們這次 release 生效，不得續辦 work.return-to-ai');
+  assert.ok(m.ui.state.pending?.unknown, 'owner 衝突之後仍須永久保留查核入口，人工填寫的交還摘要與未完事項還沒遺失');
+  assert.deepEqual(m.ui.state.actions, [], '查核期間不給任何操作');
+});
+
+test('human_workflow：claim 送出後回應遺失（逾時），owner 先改變（A→B）、之後維持穩定在 B（再多重整一次，B→B），仍不得當作本次 claim 確定生效而續辦 work.take-over（同一道理，claim 側對稱案例）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
+    ownership: { ...timelineFixture().header.ownership, state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' },
+      owner_epoch: 2, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null } } });
+  const srv = server({ fixture });
+  let claimAttempts = 0;
+  srv.addRoute('/v1/threads/t1/claim', () => {
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' }, owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: true } } };
+    return json({ state: 'HUMAN_ACTIVE' });
+  });
+  const originalFetch = srv.fetchSession;
+  srv.fetchSession = async (path, options) => {
+    if (path === '/v1/threads/t1/claim') {
+      claimAttempts += 1;
+      const result = await originalFetch(path, options);
+      if (claimAttempts === 1) throw new TypeError('response lost');
+      return result;
+    }
+    return originalFetch(path, options);
+  };
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let takeOverCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/take-over', () => { takeOverCalls += 1; return json({ accepted: true }); });
+
+  const { x, m } = await openThread(srv);
+  x.e('take-over-reason').value = 'inbox';
+  x.click('claim');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+  x.click('recheck'); // 第一次：owner 是 staff-1（我們自己那次 claim 若生效時的 owner），建立候選。
+  await flush();
+  srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+    owner: { tenant_id: 'A', id: 'staff-2' } } } };
+  x.click('recheck'); // 第二次：別人（staff-2）先接手，owner 真的從 staff-1 換成 staff-2，真正的衝突。
+  await flush();
+  assert.equal(takeOverCalls, 0, '衝突剛發生，還不能續辦');
+  x.click('recheck'); // 第三次：owner 仍是 staff-2（沒有再變）。
+  await flush();
+
+  assert.equal(claimAttempts, 1, '不能重送 claim 本身');
+  assert.equal(takeOverCalls, 0, 'owner 曾經真的改變過，新 owner（staff-2）自己之後穩定不能反過來證明是我們這次 claim 生效，不得續辦 work.take-over');
+  assert.ok(m.ui.state.pending?.unknown, 'owner 衝突之後仍須永久保留查核入口，人工填寫的接手原因還沒遺失');
+  assert.deepEqual(m.ui.state.actions, [], '查核期間不給任何操作');
+});
+
 // --- timeline_projection：事件授權明細、工具操作彙總、異質收據清單 ---
 test('timeline_projection：approval／proposal 只是參照，忠實顯示 id 與 revision，不杜撰裡面沒有的核准或拒絕明細', async () => {
   const fixture = timelineFixture({ events: [...timelineFixture().events,

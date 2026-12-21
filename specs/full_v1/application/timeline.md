@@ -294,6 +294,36 @@ conversation state（依 UCV-10 單一 writer 限制）。暫無正式視覺稿�
 >    受管內容服務」部分正式移交 `VOICE-E2E-TRAVEL-01`，僅保留「用戶端對現有欄位忠實呈現且不
 >    杜撰」作為本卡可驗收的範圍——兩者擇一，不再於本卡重複退回相同、已知無法由用戶端修正的缺口。
 
+> 修訂（Codex 十輪獨審 PR #412 `f88c52c` 退修）：
+> 1. **P0 human_workflow（`confirmWeak()` 的 owner 一致性檢查只是重置計數，owner 真的換過人
+>    之後仍可能在新 owner 底下重新累積並誤判歸位）**：九輪修正讓 `confirmWeak()` 的「同一個
+>    方向」判準同時要求 `owner` 連續兩次一致，任一項改變重置確認次數——但重置之後仍允許在新的
+>    `owner` 底下重新累積，只要新 `owner` 自己連續兩次觀察一致，就視為弱 `RESOLVED`。`owner`
+>    若在同一個方向下真的換過人（不是方向翻轉時預期的 `owner` 變動，見下方修正範圍說明），代表
+>    我們自己這次 `claim`／`release` 的確認視窗已經被另一次不相干的租約轉移打斷；新 `owner`
+>    之後自己再怎麼穩定，只證明「那個新 `owner` 的轉移」穩定了，不能反過來證明是我們原本那次
+>    操作生效。最小重現：先重整一次觀察到我們自己那次操作若生效時的 `owner`，改變 `owner` 後
+>    再重整一次（`owner` 真的換過人，建立衝突），之後 `owner` 不再變動，再重整一次（新 `owner`
+>    自己連續第二次穩定）——先在九輪（修正前）的 `confirmWeak()` 上跑過，`release`／`claim`
+>    兩側皆實測 `returnToAiCalls`／`takeOverCalls` 為 `1`（誤續辦），與 Codex 回報的現象一致，
+>    確認重現後再套用修正。修正為 `confirmWeak()` 新增 `ownerConflict`：在同一個方向下一旦觀察
+>    到 `owner` 真的改變過，永久標記，之後不論任何 `owner` 再怎麼連續穩定都不再視為確認
+>    （`settled` 永遠維持 `undefined`），`pending.unknown`、人工填寫的接手原因／交還摘要與
+>    未完事項持續保留，不自動歸位也不清除。**修正範圍限定在同一個方向內**：方向本身翻轉（例如
+>    `claim` 從「看起來未套用」翻成「看起來已完成」）時 `owner` 本來就該換人（翻成「已完成」
+>    的 `owner` 是我們自己，翻成「未套用」之前的 `owner` 是接手前的 AI／原本人），不算衝突
+>    （`confirmWeak()` 的 `sameDirection`）——修正第一版未加此限制時，直接拿既有「`claim`
+>    延遲提交」正例（`tests/full_v1_interaction/thread_timeline.test.mjs:491`：原請求在兩次
+>    重整之間才真正落地，方向從 `CLEARED` 翻成 `RESOLVED`，`owner` 也跟著從接手前的 `ai-1`
+>    換成我們自己 `staff-1`）重跑，實測從既有「連續兩次重整後正確歸位」退化成「`owner` 被誤判
+>    成衝突、永久卡在查核中」（`ui.state.pending` 預期 `undefined`，實際仍是帶
+>    `ownerConflict: true` 的物件），確認誤傷後補上 `sameDirection` 限制，重跑全部既有回歸
+>    （含該正例）與新增的兩項最小重現均通過，確認修正後的範圍精準。
+> 2. **已知缺口（連續第八輪未解，`timeline_projection`／`access_controls`／`human_workflow` 交接
+>    受管內容與逐次轉接結果，再次請求 Supervisor 協調擴大 scope 或另立任務）**：說明與行號同
+>    上一輪、未再重複列出；不在本卡 `write_scopes` 內，用戶端已是目前資料能給的全部忠實呈現，
+>    無法再透過用戶端修改消除。
+
 ## 用戶端讀取面
 
 `clients/full_v1/interaction.mjs` 的 `Interaction` 以 `route = { group: 'thread', id: threadId }`
@@ -562,24 +592,28 @@ return-to-ai 串接）。`getElementById()` 只承認目前這次 `innerHTML` �
 | 1 | P0 human_workflow：Codex 七輪退修只補了 `active_work` 核對，`returnToAiConfirmed()` 仍未像 `continuationCurrent()` 一樣同時核對 `active_case`——同店另一操作把 `active_case` 換成別的 Case，或解除關聯變成 `UNKNOWN`／`null`（`active_work` 維持不變），仍會被誤判成這次 `w1` 的 `return-to-ai` 真的生效，悄悄 `forget()` 釋放查核 | `thread-workbench.mjs` `returnToAiConfirmed()` 加入 `header.active_case?.id === continuation.caseId` 核對，與既有 `active_work` 核對並列（缺一不可） | `thread_workbench_dom.test.mjs`「P0 human_workflow：release 的 work.return-to-ai 逾時後…目前的 active_case 已經換成別的 Case…（當前關聯核對：return-to-ai 換 Case）」「…目前的 active_case 已經解除關聯變成 UNKNOWN…（當前關聯核對：return-to-ai 解除 Case 關聯）」兩項（Codex 八輪獨審重現案例）；既有「release 的 work.return-to-ai 透過重讀原 Thread 間接確認成功後…」正例（active_case 不變）仍通過，確認未誤擋正常路徑 |
 | 2 | human_workflow：claim／reply／transfer／release 各自送往固定路徑與欄位，AI 恢復沿用既有 `work.return-to-ai`；畫面上的按鈕真的接到這些操作；transfer 下拉選單只列可轉接的語音 session，送出收據先行呈現 | `forms.mjs` `groups.thread`＋`validate`、`application.mjs` `command()` 的 `thread` 分支；**可操作畫面**：`thread-workbench.mjs` `handle()` 的 claim／release／reply／transfer 分支、`transferable()`、`renderTransferReceipt()` | 同檔第 4～6、9 項；`thread_workbench_dom.test.mjs`「claim／reply／transfer／release 按鈕是真的接到…」「轉接下拉選單只列出 raw_status=ACTIVE 的語音 session…」 |
 | 2 | human_workflow：有活動 Work 時完整 `claim → work.take-over → 回覆 → release → work.return-to-ai`，新 epoch 的 `AI_ACTIVE`、未接通轉接、舊 AI 事件不顯示為已送；reply 的原因事件須真實存在且合法；畫面上的 claim／release 按鈕真的依序接到 work.take-over／work.return-to-ai，不停在 AI_RESUME_PENDING；逾時進入 `CHECK_ORIGINAL` 之後，查核確定生效仍能自動續辦第二段，不重送 claim／release 本身，不遺失逾時當下填的人工資訊；若續辦本身又逾時，保留人工資訊與查核入口，能查核的範圍（return-to-ai）內查到證據即從查核畫面恢復；一旦透過查核原 Thread 獨立確定續辦結果，明確釋放 `Interaction` 內部殘留的 `#pending`，同一個 Work 之後全新的動作不被永久鎖住 | 沿用既有 `thread`／`work` 兩個 group，夾具修正見本節修訂 2；**可操作畫面**：`thread-workbench.mjs` `handle()` 的 claim／release 分支串接 `ui.open({group:'work',...})`＋`submit('take-over'/'return-to-ai')`、`pendingWorkContinuation`／`continueWork()`／`continuationApplied()`／`maybeContinueWork()`／`returnToAiConfirmed()`、`render()` 的 work 查核中分支；`interaction.mjs` `Interaction.forget()` | 同檔「完整 human_workflow：claim → work.take-over…」「human_workflow 拒絕非法原因…」兩項；`thread_workbench_dom.test.mjs`「有活動 Work 時，claim 按鈕真的會依序完成…」「release 送出後已生效但回應遺失…查核確定生效後續辦 work.return-to-ai…」「claim 送出後已生效但回應遺失…查核確定生效後續辦 work.take-over…」「release 查核確定生效、續辦 work.return-to-ai 本身又逾時卡住時…」四項（Codex 四／五輪獨審重現案例）；「release 的 work.return-to-ai 透過重讀原 Thread 間接確認成功後，同一個 Work 之後的新 claim 真的能再次送出 work.take-over…」一項（Codex 六輪獨審重現案例） |
-| 2 | 錯誤復原：`claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 需連續兩次重整觀察到一致的收據查核結果才解除，不得靠單次觀察猜成功；重送一律沿用原 Idempotency-Key（不是換一把新的），命中伺服器既有鍵去重最壞只得到乾淨的 409；重送記憶須撐過切店失敗、插入別動作、插入同一動作不同內容等中途事件，只在真正身分終止時清空、依 `(resource, action, body)` 分別記憶（每一份實際送出過的內容各自獨立記憶，不是只記最近一次）；一旦確定結果，`reply` 的強證據 `RESOLVED` 淘汰對應鍵（確認後再送同樣內容是全新意圖），`claim`／`release` 的弱證據 `RESOLVED` 刻意不淘汰（`expected_epoch` 生效後只會前進，同一個 `expected_epoch` 之後只可能是字面重送）；`transfer` 無收據則維持卡住 | `interaction.mjs` 的 `threadReconciliation()`／`confirmWeak()`／`#lastAttempt`，`#load()`／`submit()`／`logout()`／`revoke()` 接線 | 同檔「claim 的 POST 已生效…」「claim 延遲提交…」「claim 他人搶接…」「claim 確定未套用…」「claim 連續兩次重整解除卡住之後…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 延遲提交…」「reply 真的沒有生效…」「reply 的 CHECK_ORIGINAL 連續兩次查無事件而解除…（Codex 三輪獨審重現案例）」「transfer 逾時後查明…」十二項；`thread_workbench_dom.test.mjs`「CHECK_ORIGINAL 期間操作面板…」「reply 逾時卡住解除後遇到切店失敗…」「reply 逾時卡住解除後插入另一種動作…」「reply 逾時卡住解除後改送不同內容…」三項（Codex 四輪獨審重現案例）；「reply 逾時卡住兩次空查解除後，先插入另一段不同內容的回覆、再重送最初那段內容…」一項（Codex 五輪獨審重現案例）；「兩次完全成功、沒有逾時的獨立 reply 送出同樣內容，必須各自產生新的事件…」一項（Codex 六輪獨審重現案例） |
+| 2 | 錯誤復原：`claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 需連續兩次重整觀察到一致的收據查核結果才解除，不得靠單次觀察猜成功；重送一律沿用原 Idempotency-Key（不是換一把新的），命中伺服器既有鍵去重最壞只得到乾淨的 409；重送記憶須撐過切店失敗、插入別動作、插入同一動作不同內容等中途事件，只在真正身分終止時清空、依 `(resource, action, body)` 分別記憶（每一份實際送出過的內容各自獨立記憶，不是只記最近一次）；一旦確定結果，`reply` 的強證據 `RESOLVED` 淘汰對應鍵（確認後再送同樣內容是全新意圖），`claim`／`release` 的弱證據 `RESOLVED` 刻意不淘汰（`expected_epoch` 生效後只會前進，同一個 `expected_epoch` 之後只可能是字面重送）；`transfer` 無收據則維持卡住 | `interaction.mjs` 的 `threadReconciliation()`／`confirmWeak()`／`#lastAttempt`，`#load()`／`submit()`／`logout()`／`revoke()` 接線 | 同檔「claim 的 POST 已生效…」「claim 延遲提交…」「claim 他人搶接…」「claim 確定未套用…」「claim 連續兩次重整解除卡住之後…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 延遲提交…」「reply 真的沒有生效…」「reply 的 CHECK_ORIGINAL 連續兩次查無事件而解除…（Codex 三輪獨審重現案例）」「transfer 逾時後查明…」十二項；`thread_workbench_dom.test.mjs`「CHECK_ORIGINAL 期間操作面板…」「reply 逾時卡住解除後遇到切店失敗…」「reply 逾時卡住解除後插入另一種動作…」「reply 逾時卡住解除後改送不同內容…」三項（Codex 四輪獨審重現案例）；「reply 逾時卡住兩次空查解除後，先插入另一段不同內容的回覆、再重送最初那段內容…」一項（Codex 五輪獨審重現案例）；「兩次完全成功、沒有逾時的獨立 reply 送出同樣內容，必須各自產生新的事件…」一項（Codex 六輪獨審重現案例）；「release／claim 送出後回應遺失，相同 Case/Work 下別人先接手，兩次重整觀察到的 owner 不同…」兩項（Codex 九輪獨審重現案例）；「release／claim 送出後回應遺失，owner 先改變（A→B）、之後維持穩定在 B…」兩項（Codex 十輪獨審重現案例） |
 | 3 | access_controls：逐字稿可見與錄音可播放分離、owner_epoch 過期狀態原樣呈現、未授權能力不給操作 | `projection()`（既有泛用邏輯，未改）＋本卡 `thread` 讀取分支 | 同檔第 2、3、8 項 |
 | — | 換帳號、撤權、切店失敗、焦點回返（含觸發元件消失的備援，備援標題 `tabindex="-1"`）套用於 `thread` 路由，且真的有可點擊的 DOM 可操作 | 沿用既有 `switchStore`／`revoke`／`open(route,focus)`／`back()`；**可操作畫面**：`thread-workbench.mjs` `mount()` 的 `focusAfterRender()`／`lastFocusTriple`、`renderHome()` 的 `switchError` 顯示 | 同檔「商家切店時…」「claim 送出中被撤權…」「開啟 Thread 帶 focus 三元組…」三項；`thread_workbench_dom.test.mjs`「登入前顯示登入表單…」「鍵盤焦點回返：返回時觸發元件仍存在…」「鍵盤焦點回返：目的頁渲染後才判斷…元件消失時…」「換帳號（切店）…」「切店失敗時保留原店資料並顯示 switchError…」「讀取失敗時顯示錯誤畫面…」六項 |
 
 驗證紀錄（本機、語法／單元層級）：
 
-- `node --test tests/full_v1_interaction/thread_timeline.test.mjs`：Node 24.22.3，29 passed、0 failed。
-- `node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs`：33 passed、0 failed（本輪
-  （Codex 八輪退修）新增 2 項：`returnToAiConfirmed()` 補當前 `active_case` 關聯核對（換 Case、
-  解除 Case 關聯兩個負例）——先在 `bd594f0^..b5ae2ab`（即套用七輪 `active_work` 修正、尚未補
-  `active_case` 核對）的實作上跑這兩項新測試，實測與 Codex 回報一致失敗在
-  `assert.equal(m.ui.state.route.group, 'work', ...)`（實際 `'thread' !== 'work'`，即查核被誤判
-  解除、悄悄落回原 Thread；見本節「驗證：測到正式行為」操作過程），再套用 `thread-workbench.mjs`
-  的修正後對同一份測試重跑，33 passed、0 failed；既有「release 的 work.return-to-ai 透過重讀原
-  Thread 間接確認成功後…」正例（`active_case` 不變）同時重跑確認仍通過，不是新套件、新 fixture
-  造成的誤判，也未誤擋正常路徑）。
-- `node --test tests/full_v1_interaction/*.test.mjs`：110 passed、0 failed（含既有 48 項
-  J-01～16／其餘群組回歸，數量不變；本輪淨增 2 項，累計自六輪淨增 6 項）。
+- `node --test tests/full_v1_interaction/thread_timeline.test.mjs`：Node 24.22.3，29 passed、0 failed；
+  其中「claim 延遲提交…」一項是本輪（十輪）修正 `confirmWeak()` 的 `sameDirection` 範圍限定時，
+  直接重跑既有這項正例確認未被新的 `ownerConflict` 誤傷（見本節十輪修訂 1 的誤傷與補救過程）。
+- `node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs`：37 passed、0 failed（本輪
+  （Codex 十輪退修）新增 2 項：`confirmWeak()` 的 `ownerConflict`（owner 在同一個方向下真的換過
+  人之後，新 owner 自己再怎麼穩定都不再視為確認），release／claim 兩側對稱案例——先在九輪
+  （修正前）的 `confirmWeak()` 上跑這兩項新測試，實測與 Codex 回報一致失敗在
+  `assert.equal(returnToAiCalls, 0, ...)`／`assert.equal(takeOverCalls, 0, ...)`（實際皆為 `1`，
+  即誤判歸位並續辦；見本節「驗證：測到正式行為」操作過程），再套用 `interaction.mjs` 的修正後
+  對同一份測試重跑，37 passed、0 failed）。
+- `node --test tests/full_v1_interaction/*.test.mjs`：114 passed、0 failed（含既有 48 項
+  J-01～16／其餘群組回歸，數量不變；本輪淨增 2 項，累計自六輪淨增 10 項；此前驗證紀錄停留在
+  八輪的 110/33 計數，九輪修訂未同步更新本節計數，本輪一併補正為實測的 112→114）。
+- `python3 -B -m pytest -p no:cacheprovider -q tests/full_v1_interaction tests/full_v1/workbench/test_timeline_projection.py --ignore=tests/full_v1_interaction/test_client.py`：
+  Python 3.12.3，876 passed、0 failed（同前幾輪，`test_client.py` 缺 `psycopg` 單獨收集會 exit 2，
+  非本輪回歸，已排除）。
 - `node tests/prototype-regression.cjs`、`node tests/workbench_frontend_test.cjs`：與本卡無關的既有
   前端回歸，確認改動未波及，結果見本卡 handoff。
 - `python3 scripts/validate_repository.py`：完整結果與退出碼見本卡 handoff。

@@ -23,13 +23,19 @@ function decisionInfo(value) {
 //   也只能證明「目前還沒看到」，不能證明「以後也不會出現」，因為逾時的原請求可能稍後才真正落地）。
 //   這類結果只在同一個方向、且 header.ownership.owner.id 也相同，連續被兩次重整各自獨立重新讀取
 //   後才生效，避免「剛好重整時原請求還在路上」被誤判為確定結果；任何一次重整改變了方向或 owner
-//   都會重置確認次數，維持卡住——owner 不同代表這兩次觀察到的不是同一個租約轉移（例如相同
-//   Case/Work 下別人先一步取得或釋放了租約，只是恰好造成一模一樣的 owner_epoch／state 轉移
-//   形狀；見 thread-workbench.mjs 的 continuationApplied 說明），不能把它們湊成「同一次操作的
-//   兩次確認」。owner 仍然只是用來偵測「兩次觀察其實不是同一回事」的一致性檢查，不是身分核對
-//   （沒有 actor_id 可核對是不是本人）：若 owner 本身連續兩次都不變，目前仍無法分辨這是本次操作
-//   真的生效、還是別人剛好也取得了同一個轉移形狀且一樣穩定——這部分殘留風險只能靠伺服器新增
-//   可核對原操作與 actor 的服務契約解決（已知缺口，見本檔 #load 呼叫處與 timeline.md）。但無論
+//   ——owner 不同代表這兩次觀察到的不是同一個租約轉移（例如相同 Case/Work 下別人先一步取得或
+//   釋放了租約，只是恰好造成一模一樣的 owner_epoch／state 轉移形狀；見 thread-workbench.mjs 的
+//   continuationApplied 說明），不能把它們湊成「同一次操作的兩次確認」。同一個方向下 owner
+//   真的換過人之後，不是單純重置計數讓它可以在新 owner 底下重新累積——那個新 owner 之後自己
+//   再怎麼連續穩定，都只證明「那個新 owner 的轉移」穩定了，不能反過來證明是我們原本那次操作
+//   生效，兩者是不相干的兩次租約轉移；見 confirmWeak() 的 ownerConflict，一旦在同一個方向下
+//   真的換過人就永久停在查核中，不會再因為新 owner 穩定而誤判歸位（方向本身翻轉時 owner 本來
+//   就該換人，例如 claim 從「看起來未套用」翻成「看起來已完成」，不算衝突，見 confirmWeak()
+//   的 sameDirection）。owner 仍然只是用來偵測「兩次觀察其實不是同一回事」的一致性檢查，
+//   不是身分核對（沒有 actor_id 可核對是不是本人）：若 owner 從第一次觀察開始就已經穩定、從未
+//   真的改變過，目前仍無法分辨這是本次操作真的生效、還是別人剛好也取得了同一個轉移形狀且一樣
+//   穩定——這部分殘留風險只能靠伺服器新增可核對原操作與 actor 的服務契約解決（已知缺口，見本檔
+//   #load 呼叫處與 timeline.md）。但無論
 //   重整幾次，任何有限次數的輪詢都無法排除「原請求比這些輪詢全部加起來還慢」的可能——這是這個
 //   機制本身承認的殘留機率，不能靠加大次數徹底消除。真正讓「之後允許重送」安全的不是這個輪詢
 //   機制本身，是 Interaction#lastAttempt：重送同一份內容時沿用同一把 Idempotency-Key，即使原
@@ -65,15 +71,29 @@ function threadReconciliation(pending, data) {
 
 // 弱證據需要連續兩次方向一致、且 owner 也一致的重整才算數；任何一次改變方向或 owner 都代表上一次
 // 的觀察只是過渡態（或根本是另一次無關的租約轉移），重置計數，不能湊成「同一次操作的兩次確認」。
+//
+// Codex 十輪獨審重現：owner 曾經真的改變過（同一個方向下，從已經記過的某個值換成另一個不同的
+// 值，不是從 undefined 換成第一個候選值，也不是方向本身翻轉——方向翻轉時 owner 本來就該換成
+// 另一個人，例如 claim 從「看起來未套用」翻成「看起來已完成」，前者的 owner 是我們接手前的
+// AI／原本人，後者才是我們自己，兩者不同是預期中的事，不是衝突）之後，若新 owner 自己之後又
+// 連續兩次穩定，單純重置計數、讓它重新累積，仍會被判定成弱 RESOLVED——但這個「穩定」只證明
+// 新 owner 自己那次轉移穩定了，不能反過來證明是我們原本送出的那次操作生效（兩者是完全不相干
+// 的兩次租約轉移，只是形狀恰好相同）。一旦在同一個方向下觀察到真正的 owner 改變，這筆 pending
+// 永久標記 ownerConflict：不論之後任何 owner 再怎麼穩定，都不再視為我們這次操作的確認，持續
+// 停在查核中，不自動歸位（也不清除——人工輸入與查核入口仍保留）。這不是身分核對本身（仍然
+// 沒有 actor_id 可比對是不是本人，見已知缺口），只是不再把「事後證明我們的確認窗口已被打斷」
+// 這件事忘記，寧可永久查核也不能悄悄冒充成功。
 const THREAD_WEAK_CONFIRMATIONS = 2;
 function confirmWeak(pending, outcome) {
-  if (!outcome || typeof outcome !== 'object') return { settled: outcome, pending: { ...pending, weak: undefined, owner: undefined, confirmed: 0 } };
-  const sameObservation = pending.weak === outcome.weak && pending.owner === outcome.owner;
+  if (!outcome || typeof outcome !== 'object') return { settled: outcome, pending: { ...pending, weak: undefined, owner: undefined, confirmed: 0, ownerConflict: false } };
+  const sameDirection = pending.weak === outcome.weak;
+  const ownerConflict = pending.ownerConflict || (sameDirection && pending.owner !== undefined && pending.owner !== outcome.owner);
+  const sameObservation = !ownerConflict && sameDirection && pending.owner === outcome.owner;
   const confirmed = sameObservation ? pending.confirmed + 1 : 1;
-  if (confirmed >= THREAD_WEAK_CONFIRMATIONS) {
-    return { settled: outcome.weak, pending: { ...pending, weak: undefined, owner: undefined, confirmed: 0 } };
+  if (!ownerConflict && confirmed >= THREAD_WEAK_CONFIRMATIONS) {
+    return { settled: outcome.weak, pending: { ...pending, weak: undefined, owner: undefined, confirmed: 0, ownerConflict: false } };
   }
-  return { settled: undefined, pending: { ...pending, weak: outcome.weak, owner: outcome.owner, confirmed } };
+  return { settled: undefined, pending: { ...pending, weak: outcome.weak, owner: outcome.owner, confirmed, ownerConflict } };
 }
 
 function projection(group, result, context) {

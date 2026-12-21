@@ -583,6 +583,24 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      缺一不可；既有的 return-to-ai 間接確認成功正例（`active_case` 全程不變）重跑仍通過。
      完整修正細節見[時間線消費契約](../../specs/full_v1/application/timeline.md)
      「Codex 八輪獨審 `bd594f0`→`b5ae2ab` 退修」節。
+- **v2.9 修訂**（Codex 九輪獨審退修）：
+  1. **P0**：八輪為止的弱證據確認只比對 `owner_epoch`／`state` 的轉移形狀是否連續兩次一致，
+     從未核對 `header.ownership.owner.id` 本身——相同 Case/Work 下若在我們自己 `claim`／
+     `release` 逾時查核期間，另一位員工先一步取得或釋放同一個 Thread 的租約，造成的轉移形狀
+     與我們自己那次操作若生效時完全相同，但兩次觀察到的 `owner.id` 不同，仍會被誤判成弱
+     `RESOLVED` 並續辦 `work.take-over`／`return-to-ai`。修正為 `threadReconciliation()`
+     一併帶上 `owner.id`，`confirmWeak()` 要求 `weak` 標籤**與** `owner` 都連續兩次一致才算數，
+     任一項改變重置確認次數。完整修正細節見[時間線消費契約](../../specs/full_v1/application/timeline.md)
+     「Codex 九輪獨審 PR #412 退修」節。
+- **v2.10 修訂**（Codex 十輪獨審 `f88c52c` 退修）：
+  1. **P0**：九輪修正讓 owner 不一致時重置確認次數，但重置之後仍允許在新的 owner 底下重新
+     累積——若新 owner 自己連續兩次觀察一致，仍會被誤判成弱 `RESOLVED`，但這只證明「新 owner
+     自己的轉移」穩定了，不能反過來證明是我們原本那次操作生效。修正為 `confirmWeak()` 新增
+     `ownerConflict`：同一個方向下 owner 真的換過人之後永久標記，之後不論任何 owner 再怎麼
+     連續穩定都不再視為確認（方向翻轉時 owner 本來就該換人，不算衝突，見 `sameDirection`，
+     否則會誤傷既有「claim 延遲提交」正例）。完整修正細節見
+     [時間線消費契約](../../specs/full_v1/application/timeline.md)「Codex 十輪獨審 PR #412
+     `f88c52c` 退修」節。
 
 ### human_workflow 與 AI 恢復邊界
 
@@ -680,13 +698,17 @@ thread 動作、同一份內容（`action`＋`body` 完全相同）時沿用上�
 | `work.return-to-ai` 透過重讀原 Thread 間接確認成功後，明確釋放 `Interaction` 內部殘留的 `#pending`，同一個 Work 之後全新的動作不被永久鎖住；兩次完全成功、互不相關的 reply 送出相同文字各自成為獨立事件，不被誤判成重送 | 同檔「release 的 work.return-to-ai 透過重讀原 Thread 間接確認成功後，同一個 Work 之後的新 claim 真的能再次送出 work.take-over…」「兩次完全成功、沒有逾時的獨立 reply 送出同樣內容，必須各自產生新的事件…」兩項（Codex 六輪獨審重現案例） | 通過 | `work.take-over`／`return-to-ai` 無 Idempotency-Key 的伺服器端缺口 |
 | P0：`returnToAiConfirmed()`（`work.return-to-ai` 送出本身逾時，靠重讀原 Thread 間接確認）同樣須核對目前的 `active_work` 是否仍是這次續辦的那個 Work，光是 `ownership` 轉移形狀吻合不足以證明是這次 `w1` 的 `return-to-ai` 真的生效，不得悄悄 `forget()` 釋放 `w1` 的查核 | 同檔「P0 human_workflow：release 的 work.return-to-ai 逾時後，重讀原 Thread 發現 ownership 轉移形狀吻合，但目前的 active_work 已經換成別的 Work…（當前關聯核對：return-to-ai）」（Codex 七輪獨審重現案例） | 通過 | `/v1/context` 的 `actor_id` 缺口 |
 | P0：`returnToAiConfirmed()` 同時須核對目前的 `active_case` 是否仍是這次續辦記住的那一個，與既有的 `active_work` 核對並列、缺一不可；換 Case 或解除 Case 關聯成 `UNKNOWN` 都不得被誤判成這次 `w1` 的 `return-to-ai` 真的生效 | 同檔「P0 human_workflow：release 的 work.return-to-ai 逾時後…目前的 active_case 已經換成別的 Case…（當前關聯核對：return-to-ai 換 Case）」「…目前的 active_case 已經解除關聯變成 UNKNOWN…（當前關聯核對：return-to-ai 解除 Case 關聯）」兩項（Codex 八輪獨審重現案例） | 通過 | `/v1/context` 的 `actor_id` 缺口 |
+| P0：`confirmWeak()` 的弱證據確認須同時核對 `owner.id` 連續兩次一致，相同 Case/Work 下別人先一步取得或釋放租約造成一模一樣的轉移形狀，不得被誤判成我們自己這次 `claim`／`release` 確定生效 | 同檔「release／claim 送出後回應遺失，相同 Case/Work 下別人先接手，兩次重整觀察到的 owner 不同…」兩項（Codex 九輪獨審重現案例） | 通過 | `/v1/context` 的 `actor_id` 缺口 |
+| P0：owner 同一個方向下真的換過人之後，新 owner 自己再怎麼連續穩定都不再視為我們這次操作的確認（`ownerConflict` 永久標記），方向翻轉時 owner 換人不算衝突，不得誤傷既有「claim 延遲提交」正例 | 同檔「release／claim 送出後回應遺失，owner 先改變（A→B）、之後維持穩定在 B…」兩項（Codex 十輪獨審重現案例）；`thread_timeline.test.mjs`「claim 延遲提交…」正例重跑確認未被誤傷 | 通過 | `/v1/context` 的 `actor_id` 缺口 |
 
 `node --test tests/full_v1_interaction/thread_timeline.test.mjs` 得 29 項通過，退出碼 0（Node
-24.22.3）。`node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs` 得 33 項通過
-（本輪（Codex 八輪退修）新增 2 項）。`node --test tests/full_v1_interaction/*.test.mjs` 合計 110
-項通過，退出碼 0，含既有 J-01～16 與其餘群組 48 項回歸，數量不變。`node tests/prototype-regression.cjs`
-（18 項）、`node tests/workbench_frontend_test.cjs`（11 項）確認與本卡無關的既有前端回歸未受
-影響。
+24.22.3）。`node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs` 得 37 項通過
+（本輪（Codex 十輪退修）新增 2 項，九輪退修新增 2 項）。`node --test tests/full_v1_interaction/*.test.mjs`
+合計 114 項通過，退出碼 0，含既有 J-01～16 與其餘群組 48 項回歸，數量不變。
+`python3 -B -m pytest -p no:cacheprovider -q tests/full_v1_interaction tests/full_v1/workbench/test_timeline_projection.py --ignore=tests/full_v1_interaction/test_client.py`
+得 876 項通過，退出碼 0（Python 3.12.3；`test_client.py` 缺 `psycopg` 單獨收集會 exit 2，非本輪
+回歸，已排除）。`node tests/prototype-regression.cjs`（18 項）、`node tests/workbench_frontend_test.cjs`
+（11 項）確認與本卡無關的既有前端回歸未受影響。
 `python3 scripts/validate_repository.py` 結果與完整候選 SHA、退出碼見本卡 handoff。僅驗證合成
 資料與無頭 controller／最小 DOM 替身的轉發與接線行為；未執行母卡既有 Python 觀測套件（本卡
 未改動其任何檔案）、瀏覽器、裝置、PostgreSQL、真實語音 Gateway、供應商或上線驗收。
