@@ -3,6 +3,7 @@ from copy import deepcopy
 
 import pytest
 
+from connectors.messaging import EnvelopeValidationError
 from services.conversations.handoff import AiOutput, HandoffState
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject, VerifiedLink
 from services.conversations.outbound import ReplyAccess
@@ -128,8 +129,11 @@ def test_proposal_reply_rejects_missing_clock_despite_old_received_at_without_ev
     original_thread = deepcopy(old_reply["thread"])
 
     assert trusted["proposal"] == trusted["current_proposal"]
-    with pytest.raises(ReplyAuthorizationError, match="explicit trusted now"):
+    with pytest.raises(TypeError, match="now"):
         prepare_text_ai_reply_event(**dict(old_reply, **trusted))
+    assert old_reply["thread"] == original_thread
+    with pytest.raises(EnvelopeValidationError, match="now"):
+        prepare_text_ai_reply_event(**dict(old_reply, **trusted, now=None))
     assert old_reply["thread"] == original_thread
 
 

@@ -1,0 +1,148 @@
+"""文字回覆一律以服務端可信時鐘核驗 OwnerLease。"""
+from copy import deepcopy
+
+import pytest
+
+from connectors.messaging import EnvelopeValidationError
+from services.conversations.handoff import AiOutput, HandoffState
+from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject, VerifiedLink
+from services.conversations.outbound import ReplyAccess
+from services.conversations.text import (
+    ReplyAuthorizationError,
+    ingest_text_inbound,
+    prepare_text_ai_reply_event,
+    record_text_human_reply_event,
+)
+from tests.full_v1.conversations.test_text_mapping import (
+    ACTOR_AI,
+    ACTOR_HUMAN,
+    CASE_ID,
+    CORRELATION_ID,
+    EXPIRES,
+    LATER,
+    NOW,
+    TENANT,
+    _adapter,
+    _binding,
+    _envelope,
+    _lease,
+    _terms,
+    uid,
+)
+
+
+def _reply_bases():
+    adapter = _adapter("WEB", 202)
+    binding = _binding(conversation_num=102, session_num=302)
+    subject = Subject(TENANT, adapter.channel_scope_id, "user-1")
+    link = VerifiedLink(subject, "traveler-1", "proof-1")
+    view = CaseView(TENANT, CASE_ID, "traveler-1", ("order-1",), ("work-1",))
+    resolver = IdentityResolver(
+        lambda value: link if value == subject else None,
+        lambda *scope: view if scope == (TENANT, CASE_ID, "traveler-1") else None,
+    )
+    inbound = ingest_text_inbound(
+        adapter=adapter,
+        envelope=_envelope(adapter, source_event_id="lease-clock-inbound"),
+        binding=binding,
+        event_id=uid(901),
+        resolver=resolver,
+    )
+    ai = dict(
+        adapter=adapter,
+        thread=inbound.thread,
+        session_id=binding.session_id,
+        event_id=uid(902),
+        causation_id=uid(901),
+        correlation_id=CORRELATION_ID,
+        actor_id=ACTOR_AI,
+        owner_epoch=1,
+        owner_lease=_lease("AI_ACTIVE", epoch=1, owner_id=ACTOR_AI),
+        output=AiOutput(TENANT, CASE_ID, "REPLY", "lease-clock-turn", 0),
+        subject=subject,
+        access=ReplyAccess(resolver, lambda *_: HandoffState(TENANT, CASE_ID, "AI", 0)),
+        locale="zh-TW",
+        purpose="ORDER_TERMS",
+        read_terms=lambda *_: _terms(),
+        scale_for=lambda currency, revision: 0 if (currency, revision) == ("TWD", "twd-0") else None,
+        occurred_at=NOW,
+        received_at=NOW,
+        order_id="order-1",
+        content_ref_id=uid(903),
+    )
+    human = dict(
+        adapter=adapter,
+        thread=inbound.thread,
+        session_id=binding.session_id,
+        event_id=uid(904),
+        causation_id=uid(901),
+        correlation_id=CORRELATION_ID,
+        actor_id=ACTOR_HUMAN,
+        owner_epoch=2,
+        owner_lease=_lease("HUMAN_ACTIVE", epoch=2, owner_id=ACTOR_HUMAN),
+        owner_revision=1,
+        text="由客服處理。",
+        occurred_at=NOW,
+        received_at=NOW,
+        case_id=CASE_ID,
+        content_ref_id=uid(905),
+    )
+    return ai, human
+
+
+@pytest.mark.parametrize("entry,visibility", [("ai", None), ("human", "traveler_visible"), ("human", "internal")])
+def test_delayed_reply_needs_trusted_clock_and_never_uses_old_received_at(entry, visibility):
+    ai, human = _reply_bases()
+    kwargs = ai if entry == "ai" else dict(human, visibility=visibility)
+    append = prepare_text_ai_reply_event if entry == "ai" else record_text_human_reply_event
+    original_thread = deepcopy(kwargs["thread"])
+
+    # The event was received before expiry, but a missing current server clock
+    # must not silently authorize it with received_at.
+    with pytest.raises(TypeError, match="now"):
+        append(**kwargs)
+    assert kwargs["thread"] == original_thread
+
+    with pytest.raises(EnvelopeValidationError, match="now"):
+        append(**dict(kwargs, now=None))
+    assert kwargs["thread"] == original_thread
+
+    # The trusted processing clock at the expiry boundary rejects the same old
+    # queue item before candidate event construction.
+    with pytest.raises(ReplyAuthorizationError, match="expired"):
+        append(**dict(kwargs, now=EXPIRES))
+    assert kwargs["thread"] == original_thread
+
+    # A clock after expiry must reject the same queued event as well; this is
+    # distinct from the exact-expiry boundary above.
+    with pytest.raises(ReplyAuthorizationError, match="expired"):
+        append(**dict(kwargs, now="2026-12-21T12:00:01Z"))
+    assert kwargs["thread"] == original_thread
+
+    accepted = append(**dict(kwargs, now=LATER))
+    assert accepted.thread["revision"] == original_thread["revision"] + 1
+    assert len(accepted.thread["events"]) == len(original_thread["events"]) + 1
+    assert accepted.event["received_at"] == NOW
+    assert accepted.event["visibility"] == ("traveler_visible" if entry == "ai" else visibility)
+    assert kwargs["thread"] == original_thread
+
+
+@pytest.mark.parametrize("entry,visibility", [("ai", None), ("human", "traveler_visible"), ("human", "internal")])
+def test_trusted_clock_preserves_owner_and_epoch_checks(entry, visibility):
+    ai, human = _reply_bases()
+    kwargs = ai if entry == "ai" else dict(human, visibility=visibility)
+    append = prepare_text_ai_reply_event if entry == "ai" else record_text_human_reply_event
+    original_thread = deepcopy(kwargs["thread"])
+    bad_owner = deepcopy(kwargs["owner_lease"])
+    bad_owner["owner"] = {"tenant_id": TENANT, "id": uid(999)}
+
+    with pytest.raises(ReplyAuthorizationError, match="does not grant"):
+        append(**dict(kwargs, owner_lease=bad_owner, now=LATER))
+    with pytest.raises(ReplyAuthorizationError, match="epoch 99"):
+        append(**dict(kwargs, owner_epoch=99, now=LATER))
+    # Stale older epoch against a newer lease epoch must also be rejected.
+    newer_lease = deepcopy(kwargs["owner_lease"])
+    newer_lease["owner_epoch"] = kwargs["owner_epoch"] + 1
+    with pytest.raises(ReplyAuthorizationError, match=f"epoch {kwargs['owner_epoch']}"):
+        append(**dict(kwargs, owner_lease=newer_lease, now=LATER))
+    assert kwargs["thread"] == original_thread
