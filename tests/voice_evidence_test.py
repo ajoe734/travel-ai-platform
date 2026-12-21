@@ -356,6 +356,16 @@ def bundle(directory, simulated=False):
                      aggregate_type="CustomerReplyDelivery", aggregate_id="reply", status="DELIVERED",
                      provider_message_id=refs["provider_receipt"]),
             ]
+        if key == "UCV-AT-012":
+            target = str(uuid4())
+            refs["negative_result"] = str(uuid4())
+            for event, kind in zip(data["events"], ("Thread", "dataset")):
+                event["event_id"] = refs[kind.lower() + "_denial"] = str(uuid4())
+                event["read_access"] = dict(
+                    tenant_id=data["tenant_id"], candidate_sha=data["candidate_sha"],
+                    run_id=data["run_id"], environment=data["environment"],
+                    resource_type=kind, target_tenant_ref=target, resource_ref=str(uuid4()),
+                    negative_result_ref=refs["negative_result"], outcome="DENIED", leaked_records=0)
         write(directory / f"{key}.json", data)
     write(directory / "rows.json", rows)
     return directory / "rows.json"

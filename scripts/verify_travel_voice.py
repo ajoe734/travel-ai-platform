@@ -102,6 +102,12 @@ cross_channel_replay 摘錄 conversation_repository.replay 讀回的 ID、sequen
 兩筆 Conversation.DeliveryAttempt* 取 submit_customer_reply 的 outbox 摘要，
 共用回覆、嘗試與關聯 ID。Recorded 的 provider_message_id 對 refs.provider_receipt，
 只收已送達的正例。各類必填欄位見 REPLAY_FIELDS，順序不限。
+UCV-AT-012 以主租戶的兩筆事件各附一份 read_access，resource_type 分別為
+Thread、dataset。兩筆 target_tenant_ref 用同一去識別租戶代碼，與主 tenant_id
+沿用相同代碼空間。resource_ref 各指向一個目標資源，event_id 分別對
+refs.thread_denial、refs.dataset_denial，negative_result_ref 對 refs.negative_result。
+上述目標、資源與結果引用使用各自獨立的 UUIDv4。read_access 沿用收據版本、
+環境、執行與主租戶，記錄拒絕結果及實際洩漏筆數，不附其他租戶資料。
 canary_recovery 收據除決策引用外，另填 retirement_decision。KEEP_LEGACY
 保留舊入口，不附退役資料。REQUEST_REVIEW 僅申請人工覆核，須在清單列獨立填
 deployment_inventory（candidate_sha、tenant_id、environment、assessment_id、
@@ -1069,6 +1075,42 @@ def check_continuation(events, refs):
     return []
 
 
+ISOLATION_REFS = {"Thread": "thread_denial", "dataset": "dataset_denial"}
+
+
+def check_isolation(events, receipt):
+    issues = []
+    refs = receipt.get("refs")
+    if not isinstance(refs, dict):
+        refs = {}
+    binding = {k: receipt[k] for k in ("candidate_sha", "environment", "tenant_id",
+                                       *shared.BINDING_FIELDS) if k in receipt}
+    tokens = [refs.get("negative_result")]
+    if events.keys() != ISOLATION_REFS.keys():
+        return ["missing_" + name for kind, name in ISOLATION_REFS.items() if kind not in events]
+    target = events["Thread"]["read_access"].get("target_tenant_ref")
+    for kind, name in ISOLATION_REFS.items():
+        event = events[kind]
+        access = event["read_access"]
+        tenant = access.get("target_tenant_ref")
+        resource = access.get("resource_ref")
+        if tenant != target or tenant == str(receipt.get("tenant_id")).lower():
+            issues.append("invalid_isolation_target")
+        if event.get("event_id") != refs.get(name):
+            issues.append(name + "_mismatch")
+        tokens.extend((resource, refs.get(name)))
+        if not exact_snapshot(access, **binding, resource_type=kind, target_tenant_ref=tenant,
+                              resource_ref=resource, negative_result_ref=refs.get("negative_result"),
+                              outcome="DENIED", leaked_records=0):
+            issues.append("invalid_" + name)
+    tokens.append(target)
+    if (any(not isinstance(t, str) or not IDENTITY_TOKEN.fullmatch(t) for t in tokens)
+            or len(set(tokens)) != len(tokens)
+            or any(receipt.get(k) in tokens for k in LINKS)):
+        issues.append("invalid_isolation_ref")
+    return issues
+
+
 def check_events(key, receipt, simulated):
     issues = []
     for field in LINKS:
@@ -1092,7 +1134,10 @@ def check_events(key, receipt, simulated):
             issues.extend(check_knowledge({}, receipt))
         if key == "UCV-AT-011":
             issues.extend(check_replay([], receipt.get("refs")))
+        if key == "UCV-AT-012":
+            issues.extend(check_isolation({}, receipt))
         return issues
+    isolation_events = {}
     continuation_events = {}
     identity_events = {}
     handback_events = {}
@@ -1229,6 +1274,16 @@ def check_events(key, receipt, simulated):
             else:
                 allowed_fields.update({"event_type", *REPLAY_FIELDS[role]})
                 replay_events.append(event)
+        if key == "UCV-AT-012":
+            allowed_fields.add("read_access")
+            access = event.get("read_access")
+            kind = access.get("resource_type") if isinstance(access, dict) else None
+            if not isinstance(kind, str) or kind not in ISOLATION_REFS:
+                issues.append(prefix + "invalid_isolation_resource")
+            elif kind in isolation_events:
+                issues.append("duplicate_" + ISOLATION_REFS[kind])
+            else:
+                isolation_events[kind] = event
         if event.keys() - allowed_fields:
             issues.append(prefix + "unexpected_field")
         channels.add(channel)
@@ -1275,6 +1330,8 @@ def check_events(key, receipt, simulated):
         issues.extend(check_media_access(media_events, receipt))
     elif key == "UCV-AT-011":
         issues.extend(check_replay(replay_events, receipt.get("refs")))
+    elif key == "UCV-AT-012":
+        issues.extend(check_isolation(isolation_events, receipt))
     return issues
 
 
@@ -1362,7 +1419,9 @@ def check_travel(row, data, environment, tenant):
     required = REQUIRED_REFS.get(key, UCV_REFS)
     if key == "UCV-AT-004":
         required = (*UCV_REFS, *IDENTITY_REFS.values())
-    if key in ("UCV-AT-001", "UCV-AT-004"):
+    if key == "UCV-AT-012":
+        required = (*UCV_REFS, *ISOLATION_REFS.values())
+    if key in ("UCV-AT-001", "UCV-AT-004", "UCV-AT-012"):
         for value in (data.get(k) for k in LINKS):
             if (not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value)
                     or re.fullmatch(r"[0-9_-]+", value)):
