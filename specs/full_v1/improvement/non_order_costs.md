@@ -27,6 +27,11 @@
 - 成交訂單的 `Order.cost_records` 保留正式成本 `id`、發生時間、狀態、幣別精度與
   `supersedes_cost_id`；Profit coverage 輸出 `order_cost_source_ids` 與
   `order_cost_corrections`。payment allocation 不把 order-scoped 成本分攤或重複計入。
+  若已成交訂單附帶異幣別或異精度的正式 `ACTUAL`／`ESTIMATED` 成本，不進行換匯，
+  亦不將該筆成本 ID 掛到訂單單位；訂單在該期被量測時保留對應 `*_currency_mismatch`
+  與 `partial=true`，該筆正式耗用則依其自身 `(currency, currency_scale_ref)` 與
+  `occurred_at` 單列一次，訂單分母為 `0`、貢獻 `value=null`，保留來源 ID 與補正鏈。
+  若該期僅有異單位 `cost_only` 載體而無同單位訂單量測，不產生虛構的訂單單位列。
 
 這保留 `cost_summary_by_outcome` 的相同更正語意，且不另設平行成本報表或重收業務費。
 人工補救是否排除全自動成功，仍由 `read_improvement_work_rows` 的 HUMAN／
@@ -140,3 +145,15 @@ Supervisor 已將 `tests/db/full_v1_improvement/test_improvement_end_to_end.py` 
 | PostgreSQL 整合測試（`non_order_costs`、`improvement_end_to_end`） | `tests/db/full_v1_improvement/test_non_order_costs.py`、`tests/db/full_v1_improvement/test_improvement_end_to_end.py` | 本 VM 無 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL`，兩檔皆正確 skip（非 PG 通過） | `PYTHONPATH=. /tmp/fvenv/bin/python -m pytest -p no:cacheprovider --import-mode=importlib tests/db/full_v1_improvement/test_non_order_costs.py tests/db/full_v1_improvement/test_improvement_end_to_end.py -q -rs`：6 skipped、9 warnings，exit 0 | 需由 PR #295 新 SHA 的 hosted `db-repository-tests` 與 `db-migration-lifecycle` 補驗 |
 | 儲存庫靜態檢查與差異格式 | `scripts/validate_repository.py`、`origin/dev...HEAD` | 12 原始檔、1091 文件連結、5 JS 腳本通過；無空白／格式問題；範圍僅限 7 個 `write_scopes` 檔案 | `python3 scripts/validate_repository.py`、`git diff --check`、`git diff --check origin/dev...HEAD` 均 exit 0 | 不驗證正式後端或外部整合 |
 | 獨審、hosted CI、合併與母卡驗收 | 新候選將普通推送至 `origin/codex2/fv1-improvement-cost-dev`（PR #295）並交 `Codex` 重審 | 不沿用 `da0dd8a` 的舊獨審或失敗 CI | 完整 SHA 以 git 與 handoff 紀錄為準 | `Codex` 新 SHA 獨審、完整 hosted CI（`validate`、`db-repository-tests`、`db-migration-lifecycle`）、merge SHA 與母卡 `FV1-IMPROVEMENT-COST` 外部驗收皆待完成 |
+
+### `07a31d3` 獨審退修：收款後異幣／異精度訂單耗用按自身單位與 `occurred_at` 計列
+
+接續 PR #295 分支 `codex2/fv1-improvement-cost-dev`（基線 `07a31d3cb6fd65c6c0013379722117cf28d7e167`，未從 `aca5889` 重做、無 reset／rebase／force push），沿用 PR #325 既有規劃決策與母卡 `FV1-IMPROVEMENT-COST` 逐鍵驗收邊界。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| `07a31d3` 退修：收款後異幣／異精度人工補救金額消失 | `services/insights/sources.py`（`_build_order_rows` 的 `total_for` 先驗證所有狀態列之金額／幣別／精度，保留全部正式 `CostRecord`）；`services/insights/improvement_metrics.py`（`_effective_order_costs` 分離 `local_active` 與 `foreign_active`、加入 `include_currency_mismatch` 參數，不將異單位 ID／補正掛到訂單單位；`_measures` 依異單位自身 `(currency, currency_scale_ref)` 歸組、偵測同 ID 衝突、略過無本地事件的 `cost_only` 載體） | `07a31d3` 實跑最小重現（僅 mock `read_improvement_order_rows`，訂單維持 `CONFIRMED`，2/1 `human-11` `ACTUAL 11`，2/2 收 `TWD/twd-v1 100`，查 UTC `[2/1, 2/2)`）：`USD/usd-v2`、`TWD/twd-v2` 在 `as_of=2/3`（`order` 與 `payment` 兩種 basis）皆丟失原單位，僅剩 `TWD/twd-v1` `known_cost=null`、`missing={"human_currency_mismatch": 1}`、`order_cost_source_ids=["human-11"]`；對照 `TWD/twd-v1` 兩截點皆為 `11`。修正後重跑同 probe：兩種 basis 在 `2/2` 與 `2/3` 截點皆保留原單位 `known_cost=11`、`denom=0`、`value=null`（`2/2` 為 `non_order_ids=["human-11"]`，`2/3` 為 `order_ids=["human-11"]`、`complete=true`）；`order` basis 在 `2/3` 另留 `TWD/twd-v1` `denom=1`、`known_cost=null`、`missing={"human_currency_mismatch": 1}`、`order_ids=[]`、`partial=true`；`payment` basis 在 `2/3` 不產生虛構 `TWD/twd-v1` 列；對照 `TWD/twd-v1` 兩截點皆維持 `11` | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python - <<'PY' ... PY`（`07a31d3` 與修正後各跑一次）：均 exit 0（Python 3.12.3）；未換匯 | 未驗真實渠道耗用映射與外部帳單 |
+| 同單位、跨期更正、估算、分拆付款、快照合併去重與人工補救回歸 | `tests/full_v1/improvement/test_non_order_costs.py`（新增 6 組回歸：跨 `order`/`payment` 與三單位參數化、快照合併去重與衝突拒絕、異單位 `ESTIMATED`、跨期 `INCOMPLETE→USD/usd-v2 ACTUAL` 補正鏈、雙筆分拆付款保留兩單位與 `payment_cost_allocation`、異單位人工成本排除全自動成功） | 所有既有 437 項改善指標測試零回歸，新增 13 項單元案例全數通過 | `PYTHONPATH=. /tmp/fv1-pub2-env/bin/python -m pytest -q -p no:cacheprovider --import-mode=importlib tests/full_v1/improvement tests/db/full_v1_improvement -rs`：450 passed、26 skipped、9 warnings、9 subtests passed，exit 0（Python 3.12.3／pytest 9.2.0） | 26 個 skip 全屬 `tests/db/full_v1_improvement/`（本 VM 無 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL`） |
+| PostgreSQL 整合回歸（含新增異單位案例） | `tests/db/full_v1_improvement/test_non_order_costs.py`（新增 `test_foreign_unit_order_cost_stays_in_own_unit_before_and_after_payment`，核對 `USD/usd-v2` 11、`TWD/twd-v2` 13、`order`/`payment` basis 與 `cost_summary_by_outcome`） | 本機環境無 PostgreSQL URL，全部 DB 測試略過，非 PG 通過；明列 skip 項目：`test_improvement_end_to_end.py`（3）、`test_non_order_costs.py`（4）、`test_observation_binding.py`（3）、`test_observation_boundary_persistence.py`（1）、`test_observation_promotion_binding.py`（2）、`test_observation_result_integrity.py`（8）、`test_observation_source_binding.py`（2）、`test_observed_fact_source.py`（3），共 26 skipped | 同上 pytest 命令，`-rs` 明列原因 `ENG02_ADMIN_DATABASE_URL/DATABASE_URL is not set` | 待 PR #295 新 SHA 的 hosted `db-repository-tests` 與 `db-migration-lifecycle` 補驗 |
+| 儲存庫靜態檢查與範圍確認 | `scripts/validate_repository.py`、`origin/dev...HEAD` | `12` 原始檔、`1091` 文件連結、`5` JS 腳本通過；無格式／空白問題；異動檔案皆在授權 `write_scopes` 內（7 檔） | `python3 scripts/validate_repository.py`、`git diff --check`、`git diff --check origin/dev...HEAD` 均 exit 0 | 靜態檢查不代表正式 DB、外部整合或部署通過 |
+| 獨審、hosted CI、合併與母卡驗收 | 新候選普通推送至 `origin/codex2/fv1-improvement-cost-dev`（PR #295）並交 `Codex` 同版獨審 | 不沿用 `07a31d3` 舊結果 | 完整 SHA 以 git 與 handoff 紀錄為準 | `Codex` 同版獨審、hosted CI（`validate`、`db-repository-tests`、`db-migration-lifecycle`）、merge SHA 與母卡 `FV1-IMPROVEMENT-COST` 外部驗收皆待完成 |

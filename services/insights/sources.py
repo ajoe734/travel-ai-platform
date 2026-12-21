@@ -156,17 +156,23 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
             estimated_items = [item for item in items if item["cost_status"] == "ESTIMATED"]
 
             def total_for(status_items: list[dict[str, Any]], *, target: dict[str, int]) -> None:
+                for item in status_items:
+                    amt = item["amount_minor_units"]
+                    if type(amt) is not int or amt < 0:
+                        raise ValueError(f"invalid operational cost on order {order_id}")
+                    _require_text(item.get("currency"), "cost currency")
+                    _require_text(item.get("currency_scale_ref"), "cost currency_scale_ref")
                 same_unit = [item for item in status_items
                              if (item["currency"], item["currency_scale_ref"]) == (currency, scale_ref)]
                 if len(same_unit) != len(status_items):
-                    # Never add a foreign-currency amount to this order's unit.
+                    # Never add a foreign-currency/scale amount to this order's
+                    # unit.  The formal CostRecord stays attached below so
+                    # improvement_metrics measures it once in its own unit at
+                    # occurred_at while keeping this order's mismatch/partial.
                     missing_costs.append(f"{kind_name}_currency_mismatch")
                 if not same_unit:
                     return
-                amounts = [item["amount_minor_units"] for item in same_unit]
-                if any(type(amt) is not int or amt < 0 for amt in amounts):
-                    raise ValueError(f"invalid operational cost on order {order_id}")
-                target[kind_name] = sum(amounts)
+                target[kind_name] = sum(item["amount_minor_units"] for item in same_unit)
 
             total_for(actual_items, target=costs)
             total_for(estimated_items, target=estimated_costs)
@@ -182,6 +188,11 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
             if required_name not in costs and required_name not in estimated_costs:
                 missing_costs.append(required_name)
 
+        # Retain all formal CostRecords (including foreign-unit ones) on the
+        # converted order so improvement_metrics preserves order-unit
+        # ``*_currency_mismatch``/partial while measuring foreign-unit costs
+        # once in their own ``(currency, currency_scale_ref)`` unit at
+        # ``occurred_at``.
         cost_records = tuple(
             CostRecord(
                 id=cost["id"], at=_iso(cost["occurred_at"]), cost_kind=cost["cost_kind"],

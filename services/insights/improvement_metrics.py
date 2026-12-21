@@ -508,10 +508,16 @@ def _reconcile_order_granularity(rows):
     return reconciled
 
 
-def _effective_order_costs(order: Order, cutoff: datetime, start: datetime | None = None):
-    """Return a period-effective cost view while retaining compatible summaries."""
+def _effective_order_costs(order: Order, cutoff: datetime, start: datetime | None = None,
+                           *, include_currency_mismatch: bool = True):
+    """Return a period-effective cost view while retaining compatible summaries.
+
+    Foreign-currency or different-scale formal records are returned separately
+    so callers keep order-unit ``*_currency_mismatch``/partial flags without
+    converting money or attaching foreign-unit ids to the order's unit.
+    """
     if not order.cost_records or order.allocation_id is not None:
-        return (order.costs, order.estimated_costs, order.missing_costs, (), ())
+        return (order.costs, order.estimated_costs, order.missing_costs, (), (), ())
     visible = [cost for cost in order.cost_records if parse_timestamp(cost.at) < cutoff]
     superseded = {
         cost.supersedes_cost_id for cost in visible
@@ -520,6 +526,17 @@ def _effective_order_costs(order: Order, cutoff: datetime, start: datetime | Non
     active = [cost for cost in visible
               if cost.id not in superseded
               and (start is None or parse_timestamp(cost.at) >= start)]
+    order_unit = (order.currency, order.currency_scale_ref)
+    local_active = [
+        cost for cost in active
+        if cost.cost_status == "INCOMPLETE"
+        or (cost.currency, cost.currency_scale_ref) == order_unit
+    ]
+    foreign_active = [
+        cost for cost in active
+        if cost.cost_status in ("ACTUAL", "ESTIMATED")
+        and (cost.currency, cost.currency_scale_ref) != order_unit
+    ]
     # Aggregate maps can be a compatible summary of a formal CostRecord, but
     # a second source can also report independent estimated usage of the same
     # kind.  A formal ACTUAL never proves that such an estimate is the same
@@ -559,9 +576,8 @@ def _effective_order_costs(order: Order, cutoff: datetime, start: datetime | Non
         for status, target in (("ACTUAL", costs), ("ESTIMATED", estimates)):
             selected = [event for event in events if event.cost_status == status]
             same_unit = [event for event in selected
-                         if (event.currency, event.currency_scale_ref) ==
-                         (order.currency, order.currency_scale_ref)]
-            if len(same_unit) != len(selected):
+                         if (event.currency, event.currency_scale_ref) == order_unit]
+            if include_currency_mismatch and len(same_unit) != len(selected):
                 missing.append(f"{name}_currency_mismatch")
             if same_unit:
                 target[name] = sum(event.amount_minor_units for event in same_unit)
@@ -570,9 +586,10 @@ def _effective_order_costs(order: Order, cutoff: datetime, start: datetime | Non
                 and name not in missing):
             missing.append(name)
     return (costs, estimates, tuple(sorted(missing)),
-            tuple(cost.id for cost in active),
-            tuple({(cost.id, cost.supersedes_cost_id) for cost in active
-                   if cost.supersedes_cost_id is not None}))
+            tuple(cost.id for cost in local_active),
+            tuple({(cost.id, cost.supersedes_cost_id) for cost in local_active
+                   if cost.supersedes_cost_id is not None}),
+            tuple(foreign_active))
 
 
 def _order_cost_carriers(sources, start: datetime, end: datetime, measured_cost_ids: set[str]):
@@ -675,21 +692,50 @@ def _measures(kind, rows, cutoff, start=None):
                len(known), {"value": sum(known) if known else None}, {"total_cases": len(rows)})
     else:
         by_unit = defaultdict(list)
+        foreign_order_costs_by_unit: dict[tuple[str, str], dict[str, CostRecord]] = defaultdict(dict)
+        seen_foreign_order_costs: dict[str, CostRecord] = {}
+        effective_by_order: dict[int, tuple] = {}
+        measured_verified_order_ids = {
+            row.verified_order_id for row in rows
+            if isinstance(row, Order) and not row.cost_only and row.verified_order_id is not None
+        }
         unpriced_non_order_costs = [
             row for row in rows
             if isinstance(row, NonOrderCost) and row.currency is None
         ]
         for row in rows:
             if isinstance(row, Order):
+                include_mismatch = (
+                    not row.cost_only
+                    or (row.verified_order_id is not None
+                        and row.verified_order_id in measured_verified_order_ids)
+                )
+                effective = _effective_order_costs(
+                    row, cutoff, start=start, include_currency_mismatch=include_mismatch)
+                costs, estimated_costs, missing_costs, source_ids, _, foreign_costs = effective
+                for cost in foreign_costs:
+                    previous = seen_foreign_order_costs.get(cost.id)
+                    if previous is not None and previous != cost:
+                        raise ValueError("conflicting order cost record")
+                    seen_foreign_order_costs[cost.id] = cost
+                    foreign_order_costs_by_unit[cost.currency, cost.currency_scale_ref][cost.id] = cost
+                if row.cost_only and not (costs or estimated_costs or missing_costs or source_ids):
+                    continue
+                effective_by_order[id(row)] = effective
                 by_unit[row.currency, row.currency_scale_ref].append(row)
             else:
                 by_unit[row.currency, row.currency_scale_ref].append(row)
-        for currency, scale in sorted(by_unit, key=lambda unit: (unit[0] is not None, unit)) or [(None, None)]:
+        all_units = set(by_unit) | set(foreign_order_costs_by_unit)
+        for currency, scale in sorted(all_units, key=lambda unit: (unit[0] is not None, unit)) or [(None, None)]:
             unit_rows = by_unit[currency, scale]
             all_orders = [row for row in unit_rows if isinstance(row, Order)]
             orders = [row for row in all_orders if not row.cost_only]
             cost_only_orders = [row for row in all_orders if row.cost_only]
             non_order_costs = [row for row in unit_rows if isinstance(row, NonOrderCost)]
+            foreign_order_costs = tuple(sorted(
+                foreign_order_costs_by_unit[currency, scale].values(),
+                key=lambda cost: (parse_timestamp(cost.at), cost.id),
+            ))
             # A payment allocation is not another order.  Keep the order
             # denominator stable for same-day split captures and across-period
             # totals, while each allocation still contributes its own amount.
@@ -721,8 +767,7 @@ def _measures(kind, rows, cutoff, start=None):
             order_cost_source_ids = set()
             order_cost_corrections = set()
             for order in (*orders, *cost_only_orders):
-                costs, estimated_costs, missing_costs, source_ids, corrections = _effective_order_costs(
-                    order, cutoff, start=start)
+                costs, estimated_costs, missing_costs, source_ids, corrections, _ = effective_by_order[id(order)]
                 order_cost_source_ids.update(source_ids)
                 order_cost_corrections.update(corrections)
                 for name, amount in costs.items():
@@ -734,6 +779,14 @@ def _measures(kind, rows, cutoff, start=None):
                 estimates.update(estimated_costs)
                 if not costs and not missing_costs and not estimated_costs:
                     missing["unspecified"] += 1
+            for cost in foreign_order_costs:
+                order_cost_source_ids.add(cost.id)
+                if cost.supersedes_cost_id is not None:
+                    order_cost_corrections.add((cost.id, cost.supersedes_cost_id))
+                if cost.cost_status == "ACTUAL":
+                    known.append(cost.amount_minor_units)
+                elif cost.cost_status == "ESTIMATED":
+                    estimates[cost.cost_kind.lower()] += cost.amount_minor_units
             for cost in non_order_costs:
                 if cost.cost_status == "ACTUAL":
                     known.append(cost.amount_minor_units)
@@ -758,7 +811,7 @@ def _measures(kind, rows, cutoff, start=None):
                 all((lambda costs, estimates, missing_costs, *_: bool(costs)
                     and None not in costs.values()
                     and not missing_costs
-                    and not estimates)(*_effective_order_costs(order, cutoff, start=start))
+                    and not estimates)(*effective_by_order[id(order)])
                     for order in slices)
                 for slices in order_costs.values()
             )

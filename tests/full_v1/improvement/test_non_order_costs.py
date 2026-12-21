@@ -746,6 +746,335 @@ def test_split_payment_keeps_unallocated_cost_as_one_formal_cost_carrier():
         )
 
 
+def _profits_by_unit(rows):
+    return {
+        (item["numerator"]["currency"], item["numerator"]["currency_scale_ref"]): item
+        for item in rows if item["metric_key"] == "known_cost_contribution"
+    }
+
+
+@pytest.mark.parametrize("date_basis", ("order", "payment"))
+@pytest.mark.parametrize(
+    ("currency", "scale"),
+    (("USD", "usd-v2"), ("TWD", "twd-v2"), ("TWD", "twd-v1")),
+)
+def test_foreign_unit_order_cost_survives_payment_in_own_unit(date_basis, currency, scale):
+    """Payment visibility must never drop a foreign-currency or foreign-scale cost."""
+    human = _cost(cost_id="human-11", case_id="case-order", order_id="order-1",
+                  amount=11, currency=currency, scale=scale,
+                  occurred_at="2026-02-01T10:00:00Z")
+    unpaid = _source_data(costs=[human], payment_at="2026-02-02T09:00:00Z")
+    unpaid["payments"] = []
+    paid = _source_data(costs=[human], payment_at="2026-02-02T09:00:00Z")
+
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=unpaid):
+        before_payment, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", date_basis=date_basis,
+            include_kinds=("order",),
+        )
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=paid):
+        after_payment, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", date_basis=date_basis,
+            include_kinds=("order",),
+        )
+
+    before_units = _profits_by_unit(calculate_observations(
+        (before_payment,), tenant_id="tenant-a", store_id="store-a",
+        case_id="case-observation", start=date(2026, 2, 1), end=date(2026, 2, 2),
+        minimum_sample=1,
+    ))
+    assert list(before_units) == [(currency, scale)]
+    before = before_units[currency, scale]
+    assert before["denominator"] == {"value": 0, "unit": "orders"}
+    assert before["numerator"]["known_cost"] == 11
+    assert before["numerator"]["value"] is None
+    assert before["coverage"]["non_order_cost_source_ids"] == ["human-11"]
+
+    after_units = _profits_by_unit(calculate_observations(
+        (after_payment,), tenant_id="tenant-a", store_id="store-a",
+        case_id="case-observation", start=date(2026, 2, 1), end=date(2026, 2, 2),
+        minimum_sample=1,
+    ))
+    if (currency, scale) == ("TWD", "twd-v1"):
+        assert list(after_units) == [("TWD", "twd-v1")]
+        same = after_units["TWD", "twd-v1"]
+        assert same["numerator"]["known_cost"] == 11
+        assert same["coverage"]["order_cost_source_ids"] == ["human-11"]
+        assert same["denominator"]["value"] == (1 if date_basis == "order" else 0)
+        assert same["numerator"]["value"] == (89 if date_basis == "order" else None)
+        return
+
+    own = after_units[currency, scale]
+    assert own["denominator"] == {"value": 0, "unit": "orders"}
+    assert own["numerator"]["known_cost"] == 11
+    assert own["numerator"]["value"] is None
+    assert own["coverage"]["order_cost_source_ids"] == ["human-11"]
+    assert own["coverage"]["non_order_cost_source_ids"] == []
+    assert own["coverage"]["missing_costs"] == {}
+    assert own["coverage"]["complete"] is True
+
+    if date_basis == "order":
+        assert set(after_units) == {("TWD", "twd-v1"), (currency, scale)}
+        order_unit = after_units["TWD", "twd-v1"]
+        assert order_unit["denominator"] == {"value": 1, "unit": "orders"}
+        assert order_unit["numerator"]["known_cost"] is None
+        assert order_unit["numerator"]["value"] is None
+        assert order_unit["coverage"]["missing_costs"] == {"human_currency_mismatch": 1}
+        assert order_unit["coverage"]["order_cost_source_ids"] == []
+        assert order_unit["coverage"]["partial"] is True
+        assert order_unit["coverage"]["complete"] is False
+        assert order_unit["coverage"]["covered"] == 0
+    else:
+        assert list(after_units) == [(currency, scale)]
+        first, second = calculate_periods(
+            (after_payment,), tenant_id="tenant-a", store_id="store-a",
+            case_id="case-observation",
+            boundaries=(date(2026, 2, 1), date(2026, 2, 2), date(2026, 2, 3)),
+            minimum_sample=1,
+        )
+        assert list(_profits_by_unit(first)) == [(currency, scale)]
+        second_units = _profits_by_unit(second)
+        assert list(second_units) == [("TWD", "twd-v1")]
+        assert second_units["TWD", "twd-v1"]["denominator"] == {"value": 1, "unit": "orders"}
+        assert second_units["TWD", "twd-v1"]["numerator"]["known_cost"] is None
+        whole_units = _profits_by_unit(calculate_observations(
+            (after_payment,), tenant_id="tenant-a", store_id="store-a",
+            case_id="case-observation", start=date(2026, 2, 1), end=date(2026, 2, 3),
+            minimum_sample=1,
+        ))
+        assert set(whole_units) == {("TWD", "twd-v1"), (currency, scale)}
+        assert whole_units["TWD", "twd-v1"]["denominator"] == {"value": 1, "unit": "orders"}
+        assert whole_units["TWD", "twd-v1"]["coverage"]["missing_costs"] == {"human_currency_mismatch": 1}
+        assert whole_units["TWD", "twd-v1"]["coverage"]["order_cost_source_ids"] == []
+        assert whole_units["TWD", "twd-v1"]["coverage"]["partial"] is True
+        assert whole_units[currency, scale]["denominator"] == {"value": 0, "unit": "orders"}
+        assert whole_units[currency, scale]["numerator"]["known_cost"] == 11
+        assert whole_units[currency, scale]["numerator"]["value"] is None
+        assert whole_units[currency, scale]["coverage"]["order_cost_source_ids"] == ["human-11"]
+
+
+@pytest.mark.parametrize("date_basis", ("order", "payment"))
+def test_foreign_unit_unpaid_and_paid_snapshots_deduplicate_and_detect_conflict(date_basis):
+    human = _cost(cost_id="human-11", case_id="case-order", order_id="order-1",
+                  amount=11, currency="USD", scale="usd-v2",
+                  occurred_at="2026-02-01T10:00:00Z")
+    unpaid = _source_data(costs=[human], payment_at="2026-02-02T09:00:00Z")
+    unpaid["payments"] = []
+    paid = _source_data(costs=[human], payment_at="2026-02-02T09:00:00Z")
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=unpaid):
+        before_payment, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", date_basis=date_basis,
+            include_kinds=("order",),
+        )
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=paid):
+        after_payment, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", date_basis=date_basis,
+            include_kinds=("order",),
+        )
+
+    for ref in ("aaa", "zzz"):
+        merged = _profits_by_unit(calculate_periods(
+            (after_payment, replace(before_payment, ref=ref)), tenant_id="tenant-a",
+            store_id="store-a", case_id="case-order",
+            boundaries=(date(2026, 2, 1), date(2026, 2, 2)), minimum_sample=1,
+        )[0])
+        usd = merged["USD", "usd-v2"]
+        assert usd["denominator"] == {"value": 0, "unit": "orders"}
+        assert usd["numerator"]["known_cost"] == 11
+        assert usd["numerator"]["value"] is None
+        assert usd["coverage"]["order_cost_source_ids"] == ["human-11"]
+        assert usd["coverage"]["non_order_cost_source_ids"] == []
+        if date_basis == "order":
+            twd = merged["TWD", "twd-v1"]
+            assert twd["coverage"]["missing_costs"] == {"human_currency_mismatch": 1}
+            assert twd["coverage"]["order_cost_source_ids"] == []
+            assert twd["coverage"]["partial"] is True
+        else:
+            assert list(merged) == [("USD", "usd-v2")]
+
+    conflicting = replace(before_payment, ref="conflict", rows=tuple(
+        replace(row, amount_minor_units=12) if isinstance(row, NonOrderCost) else row
+        for row in before_payment.rows))
+    with pytest.raises(ValueError, match="conflicting formal cost representation"):
+        calculate_observations(
+            (after_payment, conflicting), tenant_id="tenant-a", store_id="store-a",
+            case_id="case-order", start=date(2026, 2, 1), end=date(2026, 2, 2),
+            minimum_sample=1,
+        )
+
+
+@pytest.mark.parametrize("date_basis", ("order", "payment"))
+def test_foreign_unit_estimated_order_cost_keeps_own_unit_and_partial_status(date_basis):
+    est = _cost(cost_id="human-est", case_id="case-order", order_id="order-1",
+                status="ESTIMATED", amount=11, currency="USD", scale="usd-v2",
+                occurred_at="2026-02-01T10:00:00Z")
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[est], payment_at="2026-02-01T09:05:00Z")):
+        source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", date_basis=date_basis,
+            include_kinds=("order",),
+        )
+    units = _profits_by_unit(calculate_observations(
+        (source,), tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+        start=date(2026, 2, 1), end=date(2026, 2, 2), minimum_sample=1,
+    ))
+    assert set(units) == {("TWD", "twd-v1"), ("USD", "usd-v2")}
+    usd = units["USD", "usd-v2"]
+    assert usd["denominator"] == {"value": 0, "unit": "orders"}
+    assert usd["numerator"]["known_cost"] is None
+    assert usd["numerator"]["estimated_cost"] == 11
+    assert usd["numerator"]["value"] is None
+    assert usd["coverage"]["estimated_costs"] == {"human": 11}
+    assert usd["coverage"]["order_cost_source_ids"] == ["human-est"]
+    assert usd["coverage"]["partial"] is True
+    assert usd["coverage"]["complete"] is False
+    twd = units["TWD", "twd-v1"]
+    assert twd["coverage"]["missing_costs"] == {"human_currency_mismatch": 1}
+    assert twd["coverage"]["order_cost_source_ids"] == []
+    assert twd["coverage"]["partial"] is True
+    assert twd["coverage"]["covered"] == 0
+
+
+def test_cross_period_correction_into_foreign_unit_tracks_lineage_per_period():
+    costs = [
+        _cost(cost_id="human-missing", case_id="case-order", order_id="order-1",
+              status="INCOMPLETE", occurred_at="2026-02-01T10:00:00Z"),
+        _cost(cost_id="human-final", case_id="case-order", order_id="order-1",
+              status="ACTUAL", amount=11, currency="USD", scale="usd-v2",
+              supersedes="human-missing", occurred_at="2026-02-02T10:00:00Z"),
+    ]
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=costs)):
+        source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", include_kinds=("order",),
+        )
+    first, second = calculate_periods(
+        (source,), tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+        boundaries=(date(2026, 2, 1), date(2026, 2, 2), date(2026, 2, 3)), minimum_sample=1,
+    )
+    first_units = _profits_by_unit(first)
+    assert list(first_units) == [("TWD", "twd-v1")]
+    assert first_units["TWD", "twd-v1"]["coverage"]["missing_costs"] == {"human": 1}
+    assert first_units["TWD", "twd-v1"]["coverage"]["order_cost_source_ids"] == ["human-missing"]
+    assert first_units["TWD", "twd-v1"]["coverage"]["partial"] is True
+
+    second_units = _profits_by_unit(second)
+    assert list(second_units) == [("USD", "usd-v2")]
+    usd_second = second_units["USD", "usd-v2"]
+    assert usd_second["denominator"] == {"value": 0, "unit": "orders"}
+    assert usd_second["numerator"]["known_cost"] == 11
+    assert usd_second["numerator"]["value"] is None
+    assert usd_second["coverage"]["order_cost_source_ids"] == ["human-final"]
+    assert usd_second["coverage"]["order_cost_corrections"] == [
+        {"id": "human-final", "supersedes_cost_id": "human-missing"},
+    ]
+    assert usd_second["coverage"]["missing_costs"] == {}
+
+    whole_units = _profits_by_unit(calculate_observations(
+        (source,), tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+        start=date(2026, 2, 1), end=date(2026, 2, 3), minimum_sample=1,
+    ))
+    assert set(whole_units) == {("TWD", "twd-v1"), ("USD", "usd-v2")}
+    assert whole_units["TWD", "twd-v1"]["denominator"] == {"value": 1, "unit": "orders"}
+    assert whole_units["TWD", "twd-v1"]["coverage"]["missing_costs"] == {"human_currency_mismatch": 1}
+    assert whole_units["TWD", "twd-v1"]["coverage"]["order_cost_source_ids"] == []
+    assert whole_units["TWD", "twd-v1"]["coverage"]["order_cost_corrections"] == []
+    assert whole_units["TWD", "twd-v1"]["coverage"]["partial"] is True
+    assert whole_units["USD", "usd-v2"]["denominator"] == {"value": 0, "unit": "orders"}
+    assert whole_units["USD", "usd-v2"]["numerator"]["known_cost"] == 11
+    assert whole_units["USD", "usd-v2"]["numerator"]["value"] is None
+    assert whole_units["USD", "usd-v2"]["coverage"]["order_cost_source_ids"] == ["human-final"]
+    assert whole_units["USD", "usd-v2"]["coverage"]["order_cost_corrections"] == [
+        {"id": "human-final", "supersedes_cost_id": "human-missing"},
+    ]
+
+
+def test_split_payment_with_foreign_unit_cost_keeps_both_units_and_partial_status():
+    second_payment = {
+        "id": "payment-2", "order_id": "order-1", "currency": "TWD",
+        "currency_scale_ref": "twd-v1", "captured_amount_minor_units": 100,
+        "created_at": "2026-02-01T12:00:00Z",
+    }
+    foreign = _cost(cost_id="human-11", case_id="case-order", order_id="order-1",
+                    amount=11, currency="USD", scale="usd-v2",
+                    occurred_at="2026-02-01T10:00:00Z")
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[foreign], extra_payments=(second_payment,))):
+        source, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", date_basis="payment",
+            include_kinds=("order",),
+        )
+    obs = calculate_observations(
+        (source,), tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+        start=date(2026, 2, 1), end=date(2026, 2, 2), minimum_sample=1,
+    )
+    twd_revenue = next(
+        item for item in obs
+        if item["metric_key"] == "refund_adjusted_revenue"
+        and item["numerator"]["currency"] == "TWD"
+    )
+    assert twd_revenue["denominator"] == {"value": 1, "unit": "orders"}
+    assert twd_revenue["numerator"]["revenue"] == 200
+    units = _profits_by_unit(obs)
+    assert set(units) == {("TWD", "twd-v1"), ("USD", "usd-v2")}
+    twd = units["TWD", "twd-v1"]
+    assert twd["denominator"] == {"value": 1, "unit": "orders"}
+    assert twd["coverage"]["missing_costs"] == {
+        "human_currency_mismatch": 1, "payment_cost_allocation": 2,
+    }
+    assert twd["coverage"]["order_cost_source_ids"] == []
+    assert twd["coverage"]["partial"] is True
+    usd = units["USD", "usd-v2"]
+    assert usd["denominator"] == {"value": 0, "unit": "orders"}
+    assert usd["numerator"]["known_cost"] == 11
+    assert usd["numerator"]["value"] is None
+    assert usd["coverage"]["order_cost_source_ids"] == ["human-11"]
+
+
+def test_foreign_unit_human_cost_keeps_manual_remediation_excluded_from_automation():
+    from services.insights.sources import summarize_operations_breakdown
+
+    work_rows = [{
+        "id": "work-1", "case_id": "case-order", "work_type": "BOOKING",
+        "status": "COMPLETED", "principal": {"actor_kind": "AI_AGENT"},
+        "completion_record": {"completed_at": "2026-02-01T10:05:00Z"},
+        "created_at": "2026-02-01T09:30:00Z", "has_verified_evidence": True,
+        "has_human_ownership": False, "has_escalation": False,
+        "has_human_cost": True, "has_manual_publication": False,
+        "timing_payload": None,
+    }]
+    foreign = _cost(cost_id="human-11", case_id="case-order", order_id="order-1",
+                    amount=11, currency="USD", scale="usd-v2",
+                    occurred_at="2026-02-01T10:00:00Z")
+    with patch("services.insights.sources.repo.read_improvement_order_rows",
+               return_value=_source_data(costs=[foreign])), \
+         patch("services.insights.sources.repo.read_improvement_work_rows",
+               return_value=work_rows):
+        sources = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1",
+            include_kinds=("order", "work"),
+        )
+    obs = calculate_observations(
+        sources, tenant_id="tenant-a", store_id="store-a", case_id="case-observation",
+        start=date(2026, 2, 1), end=date(2026, 2, 2), minimum_sample=1,
+    )
+    ops_metric = next(item for item in obs if item["metric_key"] == "fully_automated_rate")
+    assert ops_metric["denominator"] == {"value": 1, "unit": "eligible_work"}
+    assert ops_metric["numerator"]["value"] == 0
+    assert summarize_operations_breakdown(work_rows)["manual_recovery_excluded_count"] == 1
+    units = _profits_by_unit(obs)
+    assert units["USD", "usd-v2"]["numerator"]["known_cost"] == 11
+    assert units["TWD", "twd-v1"]["coverage"]["missing_costs"] == {"human_currency_mismatch": 1}
+
+
 def _profit_for_period(period):
     return next(item for item in period if item["metric_key"] == "known_cost_contribution"
                 and item["numerator"]["currency"] == "TWD")
