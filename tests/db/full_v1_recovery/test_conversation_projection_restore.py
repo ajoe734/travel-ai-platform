@@ -28,6 +28,7 @@ from scripts.full_v1_recovery import (
     REHEARSAL_ACTOR,
     _NoOpContinuationResolver,
     _build_text_verifier,
+    _snapshot_tenant_db,
 )
 from services.conversations.ingress import receive_verified_text_inbound
 from tests.db.full_v1_recovery.test_restore_rehearsal import (
@@ -170,3 +171,123 @@ def test_conversation_projection_full_column_integrity_and_conflict_rejection(re
             "conflict_quarantined_original": True,
             "tenant_b_unaffected": True,
         }), flush=True)
+
+
+def _lookup_tenants(cfg: dict[str, dict[str, str]]) -> dict[str, str]:
+    with psycopg.connect(**cfg["target_admin"]) as target_admin:
+        by_name = dict(target_admin.execute("SELECT name, id::text FROM tenant").fetchall())
+    tenant_a = next(tid for name, tid in by_name.items() if "rehearsal-a" in name)
+    tenant_b = next(tid for name, tid in by_name.items() if "rehearsal-b" in name)
+    return {"tenant_a": tenant_a, "tenant_b": tenant_b}
+
+
+def test_restored_conversation_event_missing_row_fails_projection_verification(recovery_sandbox):
+    """反例 1／缺列：主演練已成功完成一次正式備份還原後，若目標庫遺失一筆對話事件，
+    `verify_restore_counts_and_keys` 沿用的 `_snapshot_tenant_db` 逐筆鍵值比對必須偵測到，
+    而非被現行報告靜默放行（原基線缺陷：六張對話表完全不在任何快照範圍內）。
+    """
+    env, cfg, maint_cfg = recovery_sandbox
+    mark_recovery_pair(maint_cfg, cfg)
+    report = _launch(env, 0)
+    conv_a = report["conversation"]["tenant_a"]
+    tenants = _lookup_tenants(cfg)
+
+    baseline = _snapshot_tenant_db(cfg["target_app"], tenants)
+    assert baseline["counts"]["tenant_a"]["conversation_event"] == 1
+    assert len(baseline["keys"]["tenant_a"]["conversation_event"]) == 1
+
+    with psycopg.connect(**cfg["target_admin"], autocommit=True) as admin:
+        admin.execute(
+            "DELETE FROM conversation_event WHERE tenant_id = %s AND id = %s",
+            (tenants["tenant_a"], conv_a["event_id"]),
+        )
+
+    corrupted = _snapshot_tenant_db(cfg["target_app"], tenants)
+    assert corrupted != baseline
+    assert corrupted["counts"]["tenant_a"]["conversation_event"] == 0
+    assert corrupted["keys"]["tenant_a"]["conversation_event"] == []
+    assert corrupted["counts"]["tenant_b"] == baseline["counts"]["tenant_b"]
+    assert corrupted["keys"]["tenant_b"] == baseline["keys"]["tenant_b"]
+
+
+def test_restored_inbox_event_wrong_account_linkage_fails_projection_verification(recovery_sandbox):
+    """反例 2／錯誤關聯：若還原資料把 `inbox_event.connector_account_id` 錯接到同租戶另一帳號
+    （對話入口原用 `CONVERSATION_ACCOUNT_ID`／WEB，這裡置換成發布流程已建立的 OTA 帳號），
+    `_snapshot_tenant_db` 的 `inbox_event` 鍵值比對必須偵測到。
+
+    `inbox_event_guard_mutation` 觸發器平常禁止經由正式寫入路徑改動 `connector_account_id`
+    （耐久 inbox 身分不可變）；本測試以管理連線暫時停用該觸發器，只為模擬備份還原管線本身
+    把錯誤關聯寫入還原資料列的情境（而非經由應用程式寫入路徑製造這筆資料）。
+    """
+    env, cfg, maint_cfg = recovery_sandbox
+    mark_recovery_pair(maint_cfg, cfg)
+    report = _launch(env, 0)
+    conv_a = report["conversation"]["tenant_a"]
+    tenants = _lookup_tenants(cfg)
+    tenant_a = tenants["tenant_a"]
+
+    baseline = _snapshot_tenant_db(cfg["target_app"], tenants)
+
+    with psycopg.connect(**cfg["target_admin"]) as admin:
+        other_account = admin.execute(
+            "SELECT id::text FROM source_account WHERE tenant_id = %s AND channel = 'OTA' LIMIT 1",
+            (tenant_a,),
+        ).fetchone()
+    assert other_account is not None and other_account[0] != conv_a["account_id"]
+
+    with psycopg.connect(**cfg["target_admin"], autocommit=True) as admin:
+        admin.execute("ALTER TABLE inbox_event DISABLE TRIGGER inbox_event_guard_mutation")
+        try:
+            admin.execute(
+                "UPDATE inbox_event SET connector_account_id = %s WHERE tenant_id = %s AND id = %s",
+                (other_account[0], tenant_a, conv_a["inbox_event_id"]),
+            )
+        finally:
+            admin.execute("ALTER TABLE inbox_event ENABLE TRIGGER inbox_event_guard_mutation")
+
+    corrupted = _snapshot_tenant_db(cfg["target_app"], tenants)
+    assert corrupted != baseline
+    assert corrupted["keys"]["tenant_a"]["inbox_event"] != baseline["keys"]["tenant_a"]["inbox_event"]
+    assert corrupted["counts"] == baseline["counts"]
+    assert corrupted["keys"]["tenant_b"] == baseline["keys"]["tenant_b"]
+
+
+def test_restored_duplicate_reply_dispatch_fails_projection_verification(recovery_sandbox):
+    """反例 3／重複事件：若還原資料對同一對話主線多出一筆回覆派送（`outbox_event`），
+    `verify_conversation_projection_restore_and_replay` 沿用的
+    `count(*) FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s) == 1` 查核必須偵測到，
+    證明重複派送不會被靜默放行。
+    """
+    env, cfg, maint_cfg = recovery_sandbox
+    mark_recovery_pair(maint_cfg, cfg)
+    report = _launch(env, 0)
+    conv_a = report["conversation"]["tenant_a"]
+    tenants = _lookup_tenants(cfg)
+    tenant_a = tenants["tenant_a"]
+    thread_id = conv_a["thread_id"]
+
+    with psycopg.connect(**cfg["target_admin"]) as admin:
+        original = admin.execute(
+            """SELECT aggregate_type, sequence, event_type, schema_version, payload, occurred_at
+               FROM outbox_event WHERE tenant_id = %s AND aggregate_id = %s""",
+            (tenant_a, thread_id),
+        ).fetchall()
+    assert len(original) == 1
+    aggregate_type, sequence, event_type, schema_version, payload, occurred_at = original[0]
+
+    with psycopg.connect(**cfg["target_admin"], autocommit=True) as admin:
+        admin.execute(
+            """INSERT INTO outbox_event
+                   (tenant_id, id, aggregate_type, aggregate_id, sequence, event_type,
+                    schema_version, payload, occurred_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (tenant_a, str(uuid4()), aggregate_type, thread_id, sequence + 1, event_type,
+             schema_version, json.dumps(payload, default=str), occurred_at),
+        )
+
+    with psycopg.connect(**cfg["target_admin"]) as admin:
+        dup_count = admin.execute(
+            "SELECT count(*) FROM outbox_event WHERE tenant_id = %s AND aggregate_id = %s",
+            (tenant_a, thread_id),
+        ).fetchone()[0]
+    assert dup_count == 2
