@@ -1,0 +1,72 @@
+# RAG-ENGINE-01：RAGFlow `v1.1.0` 整合契約與隔離規格
+
+- 任務：`RAG-ENGINE-01`（`UCV-09`、ADR 0008、`16-oss-adoption-and-integration.md` §10、`17-cross-project-reuse-and-progress-audit.md` §5）
+- 規劃參考：`20d55580c830a55f6616b92825ba7850fe0ca8d8:docs/collaboration/unified-conversation-implementation-tasks.md` § UCV-09
+- 相關交付與固定元件：
+  - 版本固定模組：[connectors/ragflow/pin.py](../../../connectors/ragflow/pin.py)
+  - 隔離同步連接器：[connectors/ragflow/ingestion.py](../../../connectors/ragflow/ingestion.py)
+  - 隔離部署與拓撲：[deploy/ragflow/engine-pin.json](../../../deploy/ragflow/engine-pin.json)、[deploy/ragflow/docker-compose.isolated.yml](../../../deploy/ragflow/docker-compose.isolated.yml)、[deploy/ragflow/docker-compose.dedicated-tenant.yml](../../../deploy/ragflow/docker-compose.dedicated-tenant.yml)、[deploy/ragflow/gcp-topology.json](../../../deploy/ragflow/gcp-topology.json)
+  - OSS-02 清冊與 SBOM：[docs/architecture/oss-inventory/ragflow/README.md](../../../docs/architecture/oss-inventory/ragflow/README.md)、[source-manifests.cdx.json](../../../docs/architecture/oss-inventory/ragflow/source-manifests.cdx.json)
+  - 維運與復原手冊：[docs/operations/ragflow.md](../../../docs/operations/ragflow.md)
+  - 離線 holdout 評分契約：[ragflow-holdout.md](ragflow-holdout.md)
+  - 既有來源治理契約：[README.md](README.md)（`FV1-SOURCES`）
+  - 子卡檢索連接器：`RAG-ENGINE-01-DEV-2`（PR #300；待合併至 `dev` 後由本卡接回 `connectors/ragflow/retrieval.py` 並升級至 `v1.1.0`）
+
+## 1. 固定引擎版本（`engine_pin`）
+
+- 正式 release：`infiniflow/ragflow` `v1.1.0`（commit `43ee1ef65c11b15f6979c7a487fed7cc47a3da98`，published `2026-12-07T11:54:31Z`，授權 `Apache-2.0`）。
+- 映像摘要：`infiniflow/ragflow:v1.1.0@sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc`（`linux/amd64` `sha256:e469f9b718d006ca22c92cb8dc6e030a60ca59896411c697797c8d09ffd80b47`、`linux/arm64` `sha256:1367a1be5b5cc0197fc2be9680ab608d6e7f8ffa3265acb1d700edc944bd8ba2`）。
+- 所有相依映像皆鎖定版本標籤與 `@sha256:` 摘要，禁用 `latest` 與 `nightly`；預設文件引擎採 OpenSearch `3.9.0`（`Apache-2.0`），避免 Elastic License 2.0 / SSPL 疑慮。
+- 不啟用 `sandbox-executor-manager`、不暴露管理 Web UI（80/443）、不使用 RAGFlow chat／agent completion 取代 Travel 主 LLM。
+
+## 2. 租戶隔離與 PostgreSQL 權威結構（`dataset_isolation`）
+
+於 `services/source_context/install.sql` 保留既有 `context_fact` 與 `context_dependency`，新增兩張強制 RLS 表：
+
+1. `ragflow_tenant_dataset`：
+   - 紀錄 `(tenant_id, instance_id, dataset_id, isolation_mode, credential_ref, base_url, embedding_model, active)`。
+   - `UNIQUE (instance_id, dataset_id)` 防止不同租戶共用同一個 dataset。
+   - `isolation_mode = 'DEDICATED_INSTANCE'` 時，局部唯一索引 `ragflow_dedicated_instance_unique` 與 `ragflow_dedicated_credential_unique` 強制保證高敏感租戶之實例與憑證參照不可共用。
+   - RLS：`SELECT` 限有效 `store_membership`；`INSERT`/`UPDATE` 限 `MANAGER`。
+2. `ragflow_document_sync`：
+   - 紀錄來源對應與檢索範圍：`source_id`、`revision`、`instance_id`、`dataset_id`、`ragflow_document_id`、`store_id`、`channel`、`service_id`、`language`、`purpose`、`source_context_purpose`、`visibility`、`source_uri`、`source_hash`（SHA-256）、`document_name`、`approval_id`、`approved_at`、`effective_from`、`effective_until`。
+   - 紀錄索引狀態與刪除傳播：`index_state`（`PENDING`/`INDEXED`/`LAGGING`/`FAILED`/`WITHDRAW_PENDING`/`DELETED`）、`indexed_source_uri`、`indexed_source_hash`、`indexed_source_revision`、`indexed_document_name`、`indexed_at`、`revoked_at`、`delete_requested_at`、`deleted_at`、`delete_receipt`。
+   - `UNIQUE (instance_id, dataset_id, ragflow_document_id)` 防止跨租戶文件識別碰撞。
+   - 外鍵強制綁定 `(tenant_id, source_id, revision) -> source_version` 與 `(tenant_id, instance_id, dataset_id) -> ragflow_tenant_dataset`。
+   - RLS：`SELECT` 僅對 `traveler_visible` + `guest_terms` 開放給一般成員，其餘限 `MANAGER`/`OPERATOR`；`INSERT`/`UPDATE` 一律限 `MANAGER`（採最小權限，對齊 `record`、`consent` 與 `withdraw`；`reconcile_document_index` 亦限 `MANAGER`）。
+   - `services/source_context/uninstall.sql` 依外鍵反向順序移除 `ragflow_document_sync`、`ragflow_tenant_dataset`、`context_dependency`、`context_fact`。
+
+### 來源同步與撤回傳播規則
+
+- `RagflowIngestionConnector` 沿用 `connectors.base.Connector` 四維度能力檢查（`knowledge.sync` / `SideEffect.WRITE`）。
+- 建立 dataset 使用 `v1.1.0` 契約 `parse_type: 1` + `parser_id`（不送 1.x 已拒收之建立期 `chunk_method`）。
+- `type=web` 來源先經 `validate_external_web_url` 阻擋非 `http(s)`、認證內嵌、loopback／private／link-local／metadata IP。
+- `type=local` 上傳核對 `sha256(content_bytes) == source_hash`，不符即拒。
+- 更新 metadata 與停用使用 `PATCH /api/v1/datasets/{dataset_id}/documents/{document_id}`；觸發／停止解析使用 `POST`／`DELETE /api/v1/datasets/{dataset_id}/chunks`；狀態查詢映射 `DONE -> INDEXED`、`UNSTART/RUNNING -> PENDING`、`CANCEL -> LAGGING`、`FAIL -> FAILED`。
+- 撤回時：先於資料庫寫入 `governance.withdraw` 並將 `ragflow_document_sync` 標為 `revoked_at` 與 `index_state='WITHDRAW_PENDING'`（立即阻擋檢索），再依序呼叫 `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`。刪除遇逾時或 5xx 回傳 `DISABLED_DELETE_FAILED` 或 `FAILED`（絕不假報刪除成功）。**已成交承諾（`order_terms`）與稽核依據（`historical_evidence`）不受撤回影響。**
+
+## 3. 共用檢索契約與安全邊界（`retrieval_contract`）
+
+- 文字與語音渠道共用單一唯讀 `knowledge.search` 入口，呼叫 RAGFlow `POST /api/v1/retrieval`。
+- `v1.1.0` 檢索請求固定帶出：
+  - `keywords_similarity_weight = round(1.0 - vector_similarity_weight, 6)`（與 `vector_similarity_weight` 總和為 `1.0`）。
+  - `knn_top_k`（相容 `top_k`）。
+  - `include_knowledge_compilation: false`（排除未綁定單筆來源證據之彙編產物）。
+- 模型與呼叫端**不得**指定或覆寫 `tenant_id`、`dataset_id(s)`、`kb_id(s)`、`document_id(s)`、`metadata_condition`、`filter`、`store`、`channel`、`purpose`、`source_context_purpose`、`visibility`、`api_key`。
+- 不可信文件內嵌指令（prompt injection）僅作純文字片段處理，不可改寫查詢範圍、授權、確認狀態或工具呼叫。
+- 即時交易事實（`LIVE`：`price`、`availability`、`inventory`、`payment`、`redemption`、`refund`、`order_status`）一律由正式 API／connector 查詢，禁止由 RAG 回答。
+- 逾時、5xx、連線錯誤或索引落後一律回傳 `UNKNOWN` 且 `fallback_used=false`；**嚴禁**自製分段、embedding、BM25 或向量備用管線。
+
+## 4. Holdout 評測接回（`holdout_runner`）
+
+- [scripts/ragflow_holdout.py](../../../scripts/ragflow_holdout.py) 新增 `build_observation_entry_from_retrieval` 與 `build_observations_from_retrieval_outcomes`，將檢索結果 payload 轉換為可匯入之觀測 JSON。
+- 預設 `source_kind="synthetic"`，強制報告標記 `synthetic_only: true` 與 `live_acceptance_eligible: false`；僅在顯式提供真實 `recorded_ragflow` 與固定 `v1.1.0` release／`sha256:` digest 時才允許標記為實測觀測，禁止 `latest`。
+
+## 5. 需求與驗收追溯
+
+| 追溯項目 | 對應契約與證據 | 本卡狀態與限制 |
+| --- | --- | --- |
+| `FV1-SOURCES` / `F02` / `V1-AT-004..008` | `services/source_context/{install,uninstall}.sql`、`ragflow_sync.py`（待 PR #300 併入後接回）、`order_terms`／`historical_evidence` 保留規則 | 離線／SQL 設計完成；PG 實測由 hosted CI `db-repository-tests` 執行 |
+| `FV1-REUSE` / `OSS-01` / `OSS-02` | [docs/architecture/oss-inventory/ragflow/README.md](../../../docs/architecture/oss-inventory/ragflow/README.md)、`source-manifests.cdx.json`、`deploy/ragflow/*` | Manifest 級 SBOM 與 8 筆 GHSA 核對完成；容器 OS/二進位 Trivy/Syft 掃描交 `VOICE-E2E-TRAVEL-01` |
+| `FV1-SCOPE` / `F11` / `V1-AT-050..052` | `ragflow_tenant_dataset`／`ragflow_document_sync` RLS 與局部唯一索引、`MANAGER` 寫入限制、`traveler_visible`／`guest_terms` 分流 | DB schema 備妥；跨租戶零洩漏單元與 PG 回歸待接回 PR #300 與 hosted CI |
+| `AOH-01` / `AOH-04` / `F01` / `UCV-AT-010` / `UCV-AT-012` | 共用唯讀 `knowledge.search`、文字／語音同範圍同引用、`RAGFLOW_V1_1_0_PIN`、`ragflow_holdout.py` 橋接 | 完整真實文字／語音跨渠道 E2E 與真實模型／TCO 量測交 `VOICE-E2E-TRAVEL-01` |

@@ -1960,6 +1960,64 @@ def build_synthetic_holdout() -> tuple[dict[str, Any], dict[str, Any]]:
     return annotations, observations
 
 
+def build_observation_entry_from_retrieval(
+    query_id: str,
+    tenant_id: str,
+    retrieval_payload: Mapping[str, Any] | None,
+    *,
+    answer: Mapping[str, Any] | None = None,
+    latency_ms: float | int | None = None,
+) -> dict[str, Any]:
+    """將檢索結果 payload（例如 ``RetrievalOutcome.to_holdout_retrieval_payload()``）轉為觀測條目。"""
+    qid = _require_non_empty_str(query_id, "query_id")
+    tid = _require_uuid(tenant_id, "tenant_id")
+    retrieval_obj: dict[str, Any] | None = None
+    if retrieval_payload is not None:
+        raw = _require_mapping(retrieval_payload, "retrieval_payload")
+        if "hits" not in raw:
+            raise HoldoutValidationError("retrieval_payload.hits is required")
+        hits = _require_list(raw["hits"], "retrieval_payload.hits")
+        effective_latency = latency_ms if latency_ms is not None else raw.get("latency_ms")
+        retrieval_obj = {"hits": list(hits)}
+        if effective_latency is not None:
+            retrieval_obj["latency_ms"] = _require_finite_number(
+                effective_latency, "retrieval_payload.latency_ms", minimum=0.0
+            )
+    answer_obj: dict[str, Any] | None = (
+        dict(_require_mapping(answer, "answer")) if answer is not None else None
+    )
+    return {
+        "query_id": qid,
+        "tenant_id": tid,
+        "retrieval": retrieval_obj,
+        "answer": answer_obj,
+    }
+
+
+def build_observations_from_retrieval_outcomes(
+    run_id: str,
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    source_kind: str = "synthetic",
+    engine: Mapping[str, Any] | None = None,
+    telemetry: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """組裝並驗證可匯入之 observations JSON；預設為 ``synthetic``，不得冒充實測。"""
+    doc: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "run_id": run_id,
+        "source_kind": source_kind,
+        "observations": [dict(item) for item in entries],
+    }
+    if engine is not None:
+        doc["engine"] = dict(engine)
+    if telemetry is not None:
+        doc["telemetry"] = dict(telemetry)
+    # 立即驗證格式、engine pin（禁用 latest、要求 sha256 digest）與非有限數值。
+    parse_observations(doc)
+    return doc
+
+
 def _parse_ks_arg(raw: str) -> tuple[int, ...]:
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     if not parts:
