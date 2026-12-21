@@ -104,7 +104,7 @@ def test_disconnect_reconciliation_reads_original_receipt_once_in_timeline(conn,
             principal={"actor_kind": "AI_AGENT", "actor_id": actor},
         )
         task = execution_repository.create_execution_task(
-            conn, tenant_id=ids["store"], task_id=task_id, work_id=work_id, kind="SINGLE",
+            conn, tenant_id=ids["store"], task_id=task_id, work_id=work_id, kind="ACTION",
             operation="booking.create", business_key="booking:create:receipt", request_hash="a" * 64,
             request_snapshot={"voice_gateway_receipt_binding": {
                 "gateway_voice_session_id": "gateway-session",
