@@ -68,6 +68,21 @@ def bundle(directory, simulated=False):
                 total_currency_scale_ref="twd-connector-v1", source_id="source-a",
                 source_revision="rev-2", source_hash="d" * 64, citation="citation-a")
             line["line_query"] = dict(phone["phone_quote"], quote_event_id=phone["event_id"])
+        if key == "UCV-AT-007":
+            phone = dict(data["events"][1], transfer_id="handoff-a")
+            data["events"] = [
+                dict(phone, event_type="transfer_result", status="CONNECTED", owner_epoch_before=1,
+                     provider_result_ref=refs["provider_receipt"], case_owner_revision=3,
+                     owner_before_ref="desk-a", owner_after_ref="transfer:handoff-a"),
+                dict(phone, event_type="VoiceTransferConnected", event_id="connected", schema_version="1",
+                     aggregate_type="VoiceTransfer", aggregate_id="handoff-a", sequence=1,
+                     correlation_id="voice", session_id="voice", case_owner_revision=3,
+                     owner_revision=3, ownership="TRANSFERRED"),
+                dict(phone, event_type="HUMAN_RESPONSE", event_id="reply", connected_event_id="connected",
+                     owner_revision=4, actor_kind="EMPLOYEE", actor_id="staff-a", visibility="traveler_visible"),
+                dict(phone, event_type="ai_suppression", event_id="blocked", connected_event_id="connected",
+                     owner_revision=4, ai_reply_blocked=True),
+            ]
         write(directory / f"{key}.json", data)
     write(directory / "rows.json", rows)
     return directory / "rows.json"
