@@ -108,7 +108,7 @@ def test_thread_cancel_rolls_back_lost_channel_and_replays_once(conn, stores):
 
 
 @pytest.mark.parametrize("purpose", ["CANCEL", "REFUND", "RESCHEDULE"])
-@pytest.mark.parametrize("initial", ["TIMEOUT", "PENDING", "CRASH"])
+@pytest.mark.parametrize("initial", ["TIMEOUT", "PENDING", "CRASH", "HANDOFF"])
 def test_agent_aftercare_restart(conn, stores, app_database_url, purpose, initial, monkeypatch):
     from dataclasses import replace
     from db.repository import db
@@ -156,6 +156,9 @@ def test_agent_aftercare_restart(conn, stores, app_database_url, purpose, initia
         assert not read_tool_receipts(conn, b)
         assert not conn.execute("SELECT 1 FROM remedy_action WHERE business_key=%s", (key,)).fetchone()
     assert source.calls == []
+    handoff = initial == "HANDOFF"
+    if handoff:
+        initial = "TIMEOUT"
     revision = 3
     if initial == "CRASH":
         from datetime import timedelta
@@ -206,7 +209,49 @@ def test_agent_aftercare_restart(conn, stores, app_database_url, purpose, initia
             with pytest.raises(PermissionError):
                 turn(fresh, voice, "receipt.lookup", lambda c, binding: (None, owner, False))
             assert source.calls == [("submit", key)]
-        final = turn(fresh, voice, "receipt.lookup", valid)
+        lookup = valid
+        if handoff:
+            from datetime import datetime, timezone
+            from services.conversations.ownership import LeaseEvent, apply_thread_event
+            from services.execution import engine
+
+            now = datetime.now(timezone.utc).isoformat()
+            work = dict(case_id=x["case"], work_id=x["work"])
+            request = LeaseEvent(event_id=uid(), kind="REQUEST", expected_epoch=1,
+                                 thread=b["thread"], attempt=ref(x, uid()))
+            claim = replace(request, kind="CLAIM", event_id=uid(), expected_epoch=2,
+                            actor=ref(x, actor), source="INBOX", accepted_evidence=ref(x, uid()),
+                            connected_evidence=ref(x, uid()))
+            proof = dict(thread=request.thread, attempt=request.attempt, actor=claim.actor,
+                         expected_epoch=2, accepted=claim.accepted_evidence,
+                         connected=claim.connected_evidence, outcome="CLAIMED")
+            with full_v1.store_transaction(fresh, **store):
+                apply_thread_event(fresh, request)
+                human = apply_thread_event(fresh, claim, read_evidence=lambda *_: proof)
+                taken = engine.take_over_work(fresh, tenant_id=tenant, **work, reason="inbox", now=now,
+                                              new_owner=dict(actor_kind="EMPLOYEE", actor_id=actor))
+            assert human["state"] == "HUMAN_ACTIVE"
+            voice.update(owner_epoch=human["owner_epoch"], owner_revision=taken["owner_revision"],
+                         work_revision=taken["work"]["revision"])
+            with pytest.raises(ValueError, match="AI reply owner"):
+                turn(fresh, voice, "receipt.lookup", valid)
+            assert source.calls == [("submit", key)]
+            with full_v1.store_transaction(fresh, **store):
+                apply_thread_event(fresh, replace(request, kind="RETURN", event_id=uid(),
+                                                  expected_epoch=human["owner_epoch"], actor=claim.actor))
+            resumed = engine.return_work_to_ai(lambda: db.connect(app_database_url), **store, **work,
+                                               ai_owner=owner["owner"], source_reader=lambda: {"price": 1800},
+                                               ai_proposal={}, now=now)
+            assert resumed["owner_revision"] == 2 and resumed["owner_epoch"] == 5
+            voice.update(owner_epoch=resumed["owner_epoch"], owner_revision=resumed["owner_revision"])
+            with pytest.raises(ValueError, match="execution ownership"):
+                turn(fresh, voice, "receipt.lookup", valid)
+            assert source.calls == [("submit", key)]
+
+            def lookup(c, binding):
+                return None, dict(owner, owner_revision=resumed["owner_revision"]), True
+
+        final = turn(fresh, voice, "receipt.lookup", lookup)
         assert final["binding"] == b and final["business_key"] == key
         if initial != "PENDING":
             assert final["status"] == "SUCCEEDED"
