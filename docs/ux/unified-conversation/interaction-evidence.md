@@ -96,6 +96,16 @@ token 不可再次提交。`partial` 分支也只是一筆合成資料。
 
 ## 本次執行結果記錄
 
-候選建立後，將在本節填入候選 SHA 與本機命令退出碼。本文件預先列的是將執行的
-精確命令，不能視為已通過；Google 設計、真實連結／尺寸／設計版本、browser、裝置、
-audio、DB、API、worker、provider 和正式驗收均為 `NOT RUN`，需另行留下可追溯證據。
+本機基線為 `61c0ff952063e26030b0a564e5817e04431f4393`。下列結果只適用於這次
+文件工作樹；最終 candidate SHA 會因寫入這段結果而不同，交接時以 Git 的完整 SHA
+為準。
+
+| 檢查 | 命令／版本 | 結果 | 證明與限制 |
+| --- | --- | --- | --- |
+| Node controller 旅程 | `node --test tests/full_v1_interaction/interaction.test.mjs`；Node 既有系統版本 | `PASS`，exit 0，48 pass／0 fail | 每條 J-01～16 各有正常與例外 injected-domain case，另有切店、焦點、stale token、UNKNOWN 與 route 測試；不含 UI runtime／外部 I/O |
+| Python interaction assertions | `python3 -m pytest tests/full_v1_interaction -q`；`/usr/bin/python3` | `NOT RUN`，exit 1：`No module named pytest` | `requirements-validation.txt` 刻意只有標準函式庫；`db/requirements.txt` 指定 pytest 但本 VM 無此依賴，未安裝或以替代測試冒充通過 |
+| 文件連結、原始檔與 prototype syntax | `python3 scripts/validate_repository.py` | `PASS`，exit 0；12 original files、1081 local links、5 JavaScript syntax checks | 此檢查明示不驗 browser UI、accessibility、DB、backend、external provider 或 deployment |
+| UI/J 編號靜態核對 | 本文件兩張對照表及 `google-design-specification.md` §7、§8 | `PASS`（人工逐列比對） | UI-01～23 與 J-01～16 全列；這是文件完整性，不是畫面或旅程驗收 |
+
+Google 設計、真實連結／尺寸／設計版本、browser、裝置、audio、DB、API、worker、
+provider 和正式驗收仍為 `NOT RUN`，需由擁有相應環境的後續工作留下同 SHA 證據。
