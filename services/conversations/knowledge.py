@@ -1,5 +1,5 @@
 """RAG-VOICE-TOOL-01 的文字與語音共用唯讀入口。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from connectors.ragflow import ServerRetrievalScope
 
@@ -47,7 +47,29 @@ def read_tools(*, current, quote_request, knowledge_access, connector, allow_evi
                           allow_evidence=allow_evidence))
 
 
-def append_response(ctx, *, current, retrieval, turn, event):
+def session_access(ctx, *, read, retrieval, predicate):
+    """由正式 Agent 快照與渠道表解析，read 沿用 run_turn 的可信 View reader。"""
+    from services.conversations.agent import _snapshot
+    from services.conversations.ownership import locked_lease
+
+    conn = ctx.conn
+    view, _, identity = _snapshot(conn, read)
+    b = view.binding
+    row = conn.execute(
+        """SELECT s.channel FROM channel_session s JOIN work w ON w.tenant_id=s.tenant_id
+           WHERE s.tenant_id=%s AND s.id=%s AND w.id=%s AND w.case_id=%s""",
+        (ctx.tenant, b["session"]["id"], b["work"]["id"], b["case"]["id"])).fetchone()
+    if not row:
+        raise PermissionError("session work")
+    store = dict(tenant_id=ctx.tenant, id=ctx.tenant)
+    access = KnowledgeAccess(b, identity.link, locked_lease(conn, b["thread"]["id"]),
+                             store, row[0], "traveler_visible", predicate, [], identity.now)
+    target = ServerRetrievalScope(**access.scope(ctx.tenant, b["environment"]),
+                                  actor_role=access.actor_role, predicate=predicate)
+    return replace(access, mappings=retrieval.active_mappings(ctx, target))
+
+
+def append_response(ctx, *, read, retrieval, predicate, turn, event):
     """在原回覆交易內引用可信 ReadTools 結果。禁止將空結果或商家內文附到旅客主線。"""
     from db.repository import conversation_repository as threads
     from services.source_context.knowledge import check_chunks
@@ -57,11 +79,11 @@ def append_response(ctx, *, current, retrieval, turn, event):
     binding = turn["binding"]
     thread_id = binding["thread"]["id"]
     tenant, environment = threads.lock_thread(conn, thread_id)
-    access = current(ctx)
+    access = session_access(ctx, read=read, retrieval=retrieval, predicate=predicate)
     scope = access.scope(tenant, environment)
     result = turn["result"]
     if (turn["tool"] != "knowledge.search" or result["status"] != "FOUND"
-            or not isinstance(access, KnowledgeAccess) or access.binding != binding
+            or access.binding != binding or event.get("identity_grant") != binding["identity_grant"]
             or event["event_type"] != "AI_RESPONSE" or event.get("evidence_links")
             or event["visibility"] != "traveler_visible" or event["session"] != binding["session"]
             or event["case"] != binding["case"] or event["owner_epoch"] != binding["owner_epoch"]
@@ -74,9 +96,7 @@ def append_response(ctx, *, current, retrieval, turn, event):
          access.channel)).fetchone()
     if not room:
         raise PermissionError("channel session")
-    target = ServerRetrievalScope(**scope, actor_role="TRAVELER", predicate=access.predicate)
-    active = retrieval.active_mappings(ctx, target)
-    check_knowledge(result, mapping=[m for m in active if m in access.mappings], now=access.now, **scope)
+    check_knowledge(result, mapping=access.mappings, now=access.now, **scope)
     check_chunks(result)
     links = []
     for item in result["citations"]:
