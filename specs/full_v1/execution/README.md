@@ -391,3 +391,29 @@ diff exit 0，均見 RECEIPT_MISSING，仍待 connectors 寫入者核對。
 trusted_execution、durable_gap 既有未驗項沿用前節。#316 仍 OPEN，待合入後串接唯一
 run_turn。共用 AgentOutput 與 check_tool_result 的售後契約待 Supervisor 協調。
 未驗 hosted、真實 SDK、供應商、瀏覽器與部署，未交審。
+
+### 2026-12-21 續驗｜operation_once 補查不得改寫受理快照或重開終態
+
+基線 `235a966b18ce0061c5d42a55ecddd74fa17fc0e4`，程式與測試
+`5047603d865bb5eaa845b4b7fd7c42b997e96759`。#316
+`8a920bfe2a3c1fe66858f276f51e412686834bfb` 的 run_turn 在 UNKNOWN 補查時取用
+old.accepted、old.operation，record 以新 attempt 寫回原快照。舊投影只比對 task、鍵與
+request_hash，單筆符合 check_tool_result 的後續觀察仍可置換提案、版次或政策，
+也可將 SUCCEEDED／FAILED 退回 UNKNOWN。
+
+- services/conversations/context.py 的 _latest_booking_receipts 在可見範圍內按主線序號
+  核對同 task 的 accepted 與 operation，終態後拒收新觀察。此檢查只適用有序訂位歷程，
+  不限制通知重試。原鍵多次查核仍未知時保留最新收據。
+- 沿用「檢查環境與界線」環境。`python -m pytest -q tests/full_v1/booking/test_agent_context.py -k booking_history --tb=short --disable-warnings`
+  舊版 5 失敗、1 通過，exit 1，均為未拒絕矛盾歷程。修正後移除篩選執行整檔 37 通過，
+  exit 0。以合成主線和 outbox 輸入正式投影。依前節重跑 #316 隔離驗證 55 通過，exit 0。
+- 六目錄與 ownership、knowledge 共 804 通過，三個 DB 目錄 207 略過，均 exit 0。
+  缺 ENG02_ADMIN_DATABASE_URL／DATABASE_URL。validate_repository、check_secret_hygiene、
+  eng09_preflight、full_v1_inventory、inventory unittest、兩項 Node 檢查及 git diff --check 均 exit 0。
+- `python -m pytest tests --ignore=tests/db -q --disable-warnings --tb=short` 3558 通過、24 失敗，
+  exit 1。dev `13ddc093a2ac2abb2fcf60b935d97b6ca831f53b` 隔離副本跑
+  tests/full_v1/voice/gateway_contract 為 32 通過、24 失敗，exit 1。FAILED 清單排序後
+  diff exit 0，兩者均見 RECEIPT_MISSING。待 connectors 寫入者核對。
+
+context_policy、trusted_execution、durable_gap 的整合缺口沿用前節。#316 仍 OPEN，
+共用售後契約尚未擴充。未驗本版 hosted、瀏覽器、真實服務及部署，未交審。
