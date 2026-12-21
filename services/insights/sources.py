@@ -85,11 +85,17 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
         ]
 
     result: list[Order | NonOrderCost] = []
+    # A formal order does not become a measured sale until a positive capture
+    # is visible.  Retain its operational costs separately meanwhile: billing
+    # may record human remediation before payment, or after cancellation.
+    # The cost must not disappear merely because it has an ``order_id``.
+    converted_order_ids: set[str] = set()
     for order in data["orders"]:
         order_id = order["id"]
         order_payments = payments_by_order.get(order_id, ())
         if not order_payments:
             continue
+        converted_order_ids.add(order_id)
         units = {(p["currency"], p["currency_scale_ref"]) for p in order_payments}
         if len(units) != 1:
             raise ValueError(f"conflicting payment currency/scale on order {order_id}")
@@ -218,10 +224,11 @@ def _build_order_rows(data: dict[str, list[dict[str, Any]]], *,
                 cost_records=cost_records, required_cost_kinds=tuple(sorted(required_cost_kinds)),
             ))
     # Costs for unconverted, failed, cancelled, or manually remediated cases
-    # legitimately have no order_id.  Keep their formal source identity and
-    # correction link in this source; do not manufacture a zero-value order.
+    # can have no ``order_id`` or can point at an order which has not yet got a
+    # positive capture.  Keep their formal source identity and correction link
+    # in this source; do not manufacture a zero-value order.
     for cost in data["costs"]:
-        if cost.get("order_id") is not None:
+        if cost.get("order_id") in converted_order_ids:
             continue
         result.append(NonOrderCost(
             id=cost["id"], case_id=cost["case_id"], at=_iso(cost["occurred_at"]),

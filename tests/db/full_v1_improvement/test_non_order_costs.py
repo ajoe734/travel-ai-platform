@@ -177,3 +177,63 @@ def test_converted_cost_correction_uses_its_own_period_without_another_order(sto
             "outcome": "SUCCEEDED", "cost_status": "ACTUAL", "currency": "TWD",
             "currency_scale_ref": "twd-v1", "amount_minor_units": 11, "record_count": 1,
         }]
+
+
+def test_unpaid_order_cost_is_visible_before_capture_without_a_sale(stores):
+    """Formal order-linked remediation cost does not wait for a positive payment."""
+    session, north, _ = stores
+    day = datetime.now(timezone.utc).date() - timedelta(days=2)
+    order_at = datetime.combine(day, time(9), timezone.utc)
+    cost_at = datetime.combine(day, time(10), timezone.utc)
+    payment_at = datetime.combine(day + timedelta(days=1), time(9), timezone.utc)
+
+    with session.command(session.switch(north["store"])) as ctx:
+        case_id = _uid()
+        _case(ctx.conn, north["store"], case_id)
+        order_id = _create_order_chain(
+            ctx.conn, tenant_id=north["store"], case_id=case_id, currency="TWD",
+            scale="twd-v1", captured=100, refunded=0, created_at=order_at.isoformat(),
+        )
+        ctx.conn.execute(
+            "UPDATE payment SET created_at=%s WHERE tenant_id=%s AND order_id=%s",
+            (payment_at.isoformat(), north["store"], order_id),
+        )
+        cost = _record_cost(
+            ctx.conn, tenant_id=north["store"], case_id=case_id, order_id=order_id,
+            cost_id=_uid(), key="unpaid-human", status="ACTUAL", amount=11,
+            occurred_at=cost_at.isoformat(), outcome="SUCCEEDED",
+        )
+
+        before_payment, = build_store_sources_for_context(
+            ctx, timezone="UTC", as_of=(day + timedelta(days=1)).isoformat(),
+            version="db-unpaid-order-cost-v1", include_kinds=("order",),
+        )
+        before_profit = next(row for row in calculate_observations(
+            (before_payment,), tenant_id=north["store"], store_id=north["store"], case_id=case_id,
+            start=day, end=day + timedelta(days=1), minimum_sample=1,
+        ) if row["metric_key"] == "known_cost_contribution"
+               and row["numerator"]["currency"] == "TWD")
+        assert before_profit["denominator"] == {"value": 0, "unit": "orders"}
+        assert before_profit["numerator"]["known_cost"] == 11
+        assert before_profit["numerator"]["value"] is None
+        assert before_profit["coverage"]["non_order_cost_source_ids"] == [cost["id"]]
+
+        after_payment, = build_store_sources_for_context(
+            ctx, timezone="UTC", as_of=(day + timedelta(days=2)).isoformat(),
+            version="db-unpaid-order-cost-v1", include_kinds=("order",),
+        )
+        after_profit = next(row for row in calculate_observations(
+            (after_payment,), tenant_id=north["store"], store_id=north["store"], case_id=case_id,
+            start=day, end=day + timedelta(days=1), minimum_sample=1,
+        ) if row["metric_key"] == "known_cost_contribution"
+               and row["numerator"]["currency"] == "TWD")
+        assert after_profit["denominator"] == {"value": 1, "unit": "orders"}
+        assert after_profit["numerator"]["known_cost"] == 11
+        assert after_profit["coverage"]["order_cost_source_ids"] == [cost["id"]]
+        assert billing_repository.cost_summary_by_outcome(
+            ctx.conn, tenant_id=north["store"], period_start=day.isoformat(),
+            period_end=(day + timedelta(days=1)).isoformat(),
+        )["by_outcome"] == [{
+            "outcome": "SUCCEEDED", "cost_status": "ACTUAL", "currency": "TWD",
+            "currency_scale_ref": "twd-v1", "amount_minor_units": 11, "record_count": 1,
+        }]

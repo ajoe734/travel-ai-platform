@@ -86,6 +86,69 @@ def test_incomplete_non_order_cost_stays_missing_and_blocks_complete_profit_clai
     assert profit["coverage"]["unpriced_non_order_cost_source_ids"] == ["missing-1"]
 
 
+@pytest.mark.parametrize("date_basis", ("order", "payment"))
+def test_unpaid_or_cancelled_order_cost_is_measured_without_a_sale_until_payment(date_basis):
+    """An order id is not evidence of revenue; its recorded human cost remains evidence."""
+    human = _cost(cost_id="human-11", case_id="case-order", order_id="order-1", amount=11,
+                  occurred_at="2026-02-01T10:00:00Z")
+    unpaid = _source_data(costs=[human], payment_at="2026-02-02T09:00:00Z")
+    unpaid["payments"] = []
+    unpaid["orders"][0]["status"] = "CANCELLED"
+    paid = _source_data(costs=[human], payment_at="2026-02-02T09:00:00Z")
+
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=unpaid):
+        before_payment, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", date_basis=date_basis,
+            include_kinds=("order",),
+        )
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=paid):
+        after_payment, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-03T00:00:00Z", version="test-v1", date_basis=date_basis,
+            include_kinds=("order",),
+        )
+
+    before = _profit(before_payment)
+    after = _profit(after_payment)
+    assert before["denominator"] == {"value": 0, "unit": "orders"}
+    assert before["numerator"]["known_cost"] == 11
+    assert before["coverage"]["non_order_cost_source_ids"] == ["human-11"]
+    assert before["numerator"]["value"] is None
+    assert after["numerator"]["known_cost"] == 11
+    assert after["coverage"]["order_cost_source_ids"] == ["human-11"]
+    assert after["denominator"]["value"] == (1 if date_basis == "order" else 0)
+
+
+def test_replica_estimate_stays_partial_beside_an_independent_formal_actual():
+    """A same-kind ACTUAL has no authority to erase another source's estimate."""
+    with patch("services.insights.sources.repo.read_improvement_order_rows", return_value=_source_data(
+            costs=[_cost(cost_id="actual", order_id="order-1", amount=20, kind="MODEL")])):
+        billing, = build_store_sources(
+            None, tenant_id="tenant-a", store_id="store-a", timezone="UTC",
+            as_of="2026-02-02T00:00:00Z", version="test-v1", include_kinds=("order",),
+        )
+    pms = replace(
+        billing, ref="aaa",
+        rows=(replace(billing.rows[0], cost_records=(), costs={}, estimated_costs={"model": 7}),),
+    )
+    standalone = _profit(pms)
+    assert standalone["numerator"]["estimated_cost"] == 7
+    assert standalone["coverage"]["complete"] is False
+    for ref in ("aaa", "zzz"):
+        profit = next(row for row in calculate_periods(
+            (billing, replace(pms, ref=ref)), tenant_id="tenant-a", store_id="store-a",
+            case_id="case-order", boundaries=(date(2026, 2, 1), date(2026, 2, 2)),
+            minimum_sample=1,
+        )[0] if row["metric_key"] == "known_cost_contribution"
+                 and row["numerator"]["currency"] == "TWD")
+        assert profit["denominator"] == {"value": 1, "unit": "orders"}
+        assert profit["numerator"]["known_cost"] == 20
+        assert profit["numerator"]["estimated_cost"] == 7
+        assert profit["coverage"]["estimated_costs"] == {"model": 7}
+        assert profit["coverage"]["complete"] is False
+
+
 def test_period_cutoff_preserves_prior_missing_cost_and_paid_cost_lineage():
     """A 2/2 correction cannot make the closed 2/1 view claim completeness."""
     costs = [

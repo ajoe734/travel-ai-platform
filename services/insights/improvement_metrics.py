@@ -448,11 +448,26 @@ def _effective_order_costs(order: Order, cutoff: datetime, start: datetime | Non
     active = [cost for cost in visible
               if cost.id not in superseded
               and (start is None or parse_timestamp(cost.at) >= start)]
-    names = {cost.cost_kind.lower() for cost in order.cost_records}
-    costs = {name: amount for name, amount in order.costs.items() if name not in names}
-    estimates = {name: amount for name, amount in order.estimated_costs.items() if name not in names}
+    # Aggregate maps can be a compatible summary of a formal CostRecord, but
+    # a second source can also report independent estimated usage of the same
+    # kind.  A formal ACTUAL never proves that such an estimate is the same
+    # usage.  Only suppress a summary where a formal record of the *same
+    # status* already accounts for it; INCOMPLETE follows the same rule below.
+    formal_names_by_status = defaultdict(set)
+    for cost in order.cost_records:
+        formal_names_by_status[cost.cost_status].add(cost.cost_kind.lower())
+    costs = {
+        name: amount for name, amount in order.costs.items()
+        if name not in formal_names_by_status["ACTUAL"]
+    }
+    estimates = {
+        name: amount for name, amount in order.estimated_costs.items()
+        if name not in formal_names_by_status["ESTIMATED"]
+    }
+    names = set().union(*formal_names_by_status.values())
     missing = [name for name in order.missing_costs
-               if name not in names and not any(name == f"{kind}_currency_mismatch" for kind in names)]
+               if name not in formal_names_by_status["INCOMPLETE"]
+               and not any(name == f"{kind}_currency_mismatch" for kind in names)]
     grouped = defaultdict(list)
     for cost in active:
         grouped[cost.cost_kind.lower()].append(cost)
@@ -567,7 +582,10 @@ def _measures(kind, rows, cutoff, start=None):
             refunds = sum(o.refund for o in orders)
             missing_refunds = sum(o.missing_refund_allocation for o in orders)
             unreconciled_snapshots = sum(o.unreconciled_order_snapshot for o in orders)
-            revenue = gross - refunds if not missing_refunds else None
+            # Cost-only rows are deliberately not synthetic zero-value sales.
+            # Without an order denominator there is no formal revenue from
+            # which to claim a net result.
+            revenue = gross - refunds if count and not missing_refunds else None
             unit = {"currency": currency, "currency_scale_ref": scale, "unit": "minor"}
             yield ("Revenue", "refund_adjusted_revenue", "orders", count, count,
                    {"value": revenue if count else None, "revenue": gross if count else None,
