@@ -418,10 +418,12 @@ class PostgresWorkbenchRepository:
         waiting_input: dict[str, Any],
         draft: dict[str, Any],
         now: str,
+        reply_binding: dict | None = None,
     ) -> dict[str, Any]:
         from db.repository import outbox_inbox_repository, work_repository
 
         with self.short_tx(tenant_id) as conn:
+            work_repository.proposal_fence(conn, tenant_id, case_id, reply_binding)
             row = work_repository.create_work(
                 conn,
                 tenant_id=tenant_id,
@@ -441,7 +443,7 @@ class PostgresWorkbenchRepository:
                 work_id=work_id,
                 event_type="work.accepted",
                 schema_version="1.0",
-                payload={"case_id": case_id, "work_type": work_type},
+                payload={"case_id": case_id, "work_type": work_type, "reply_binding": reply_binding},
                 occurred_at=now,
                 resource_revision=row["revision"],
             )
@@ -482,6 +484,7 @@ class PostgresWorkbenchRepository:
         from db.repository import work_repository
 
         with self.short_tx(tenant_id) as conn:
+            work_repository.check_work_fence(conn, tenant_id, work_id)
             row = work_repository.update_work_status(
                 conn,
                 tenant_id=tenant_id,
@@ -515,6 +518,8 @@ class PostgresWorkbenchRepository:
         from db.repository import approval_repository, outbox_inbox_repository, work_repository
 
         with self.short_tx(tenant_id) as conn:
+            approval_repository.lock_authority(conn, tenant_id)
+            work_repository.check_work_fence(conn, tenant_id, work_id)
             nonce_id: str | None = None
             if issue_auth_nonce:
                 auth_svc = self.build_auth_service(conn, tenant_id)
@@ -670,6 +675,9 @@ class PostgresWorkbenchRepository:
         from db.repository import execution_repository, outbox_inbox_repository, work_repository
 
         with self.short_tx(tenant_id) as conn:
+            from db.repository import approval_repository
+            approval_repository.lock_authority(conn, tenant_id)
+            work_repository.check_work_fence(conn, tenant_id, work_id)
             display_payload = decision["display_payload"]
             use_fv1_auth = nonce_id is not None and approved_by is not None
             auth_context = None

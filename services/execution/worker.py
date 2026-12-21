@@ -803,6 +803,16 @@ class ExecutionWorker:
                 return res
             return {**res, "action": "RECONCILE"}
 
+        # TX1 後可能換手或逾期。此時已記錄 attempt，只允許原鍵查回。
+        if isinstance(self._storage, PostgresExecutionStorage):
+            from db.repository import work_repository
+
+            with self._storage.short_tx(tenant_id) as conn:
+                try:
+                    work_repository.check_work_fence(conn, tenant_id, work_id)
+                except PermissionError:
+                    return {"task": task, "outcome": "BLOCKED_OWNER_CHANGED",
+                            "action": "RECONCILE", "reasons": ("REPLY_LEASE",)}
         # 外部 I/O 在資料庫短交易外執行。
         result = self._call_dispatch(
             tenant_id,
