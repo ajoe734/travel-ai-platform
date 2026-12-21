@@ -234,6 +234,14 @@ class ConnectionEvidence:
         _require_bool(self.verified, "connection_evidence.verified")
 
 
+@dataclass(frozen=True, kw_only=True)
+class _TransferHistory(ConnectionEvidence):
+    """僅由逐筆讀取入口建立，不能用於即時連線判斷。"""
+
+    case_id: str
+    provider_session_ref: str
+
+
 def _check_viewer_access(viewer: ViewerAccess, now_dt: datetime) -> None:
     if not viewer.can_read or viewer.revoked or viewer.revoked_at is not None:
         raise TimelineAccessError("viewer access revoked or read denied")
@@ -299,6 +307,8 @@ def _normalize_connection_snapshot(entry: ConnectionEvidence, tenant_id: str) ->
         "provider_result_ref": entry.provider_result_ref,
         "connected_at": entry.connected_at,
         "verified": entry.verified,
+        "history_scope": (entry.case_id, entry.provider_session_ref)
+        if isinstance(entry, _TransferHistory) else None,
     }
 
 
@@ -1147,9 +1157,8 @@ def project_workbench_timeline(
         conversation = conversations_by_id[session["conversation"]["id"]]
         raw_status = session["status"]
         conn_ev = connection_by_session.get(session_id)
-        connected_confirmed = (
-            raw_status == "ACTIVE"
-            and conn_ev is not None
+        has_connection_evidence = (
+            conn_ev is not None
             and conn_ev["verified"] is True
             and conn_ev["evidence_ref"] is not None
             and isinstance(conn_ev["provider_result_ref"], str)
@@ -1157,9 +1166,18 @@ def project_workbench_timeline(
             and conn_ev["connected_at"] is not None
             and _time(conn_ev["connected_at"]) <= now_dt
         )
+        # 交還後同一 session 回到 ACTIVE。舊轉接收據只證明歷史接通。
+        history_scope = conn_ev["history_scope"] if conn_ev else None
+        connected_confirmed = raw_status == "ACTIVE" and has_connection_evidence and history_scope is None
+        trusted_history = (
+            has_connection_evidence and raw_status in ("CLOSED", "ACTIVE")
+            and conversation["channel_type"] == "VOICE" and session_case is not None
+            and history_scope == (session_case["id"], session["provider_session_ref"])
+        )
         connection_status = (
             "CONNECTED" if connected_confirmed else (raw_status if raw_status != "ACTIVE" else "UNKNOWN")
         )
+        show_connection_evidence = connected_confirmed or trusted_history
         session_projection: dict[str, Any] = {
             "session_id": session_id,
             "conversation_id": conversation["conversation"]["id"],
@@ -1171,9 +1189,9 @@ def project_workbench_timeline(
             "raw_status": raw_status,
             "connection_status": connection_status,
             "connected_confirmed": connected_confirmed,
-            "connected_evidence_ref": deepcopy(conn_ev["evidence_ref"]) if connected_confirmed else None,
-            "provider_result_ref": conn_ev["provider_result_ref"] if connected_confirmed else None,
-            "connected_at": conn_ev["connected_at"] if connected_confirmed else None,
+            "connected_evidence_ref": deepcopy(conn_ev["evidence_ref"]) if show_connection_evidence else None,
+            "provider_result_ref": conn_ev["provider_result_ref"] if show_connection_evidence else None,
+            "connected_at": conn_ev["connected_at"] if show_connection_evidence else None,
         }
         if conversation["channel_type"] == "VOICE":
             session_projection["audio"] = _resolve_audio_access(
