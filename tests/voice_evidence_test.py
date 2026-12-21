@@ -7,7 +7,9 @@ from uuid import uuid4
 
 import pytest
 
+from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN
 from scripts import full_v1_evidence as shared
+from scripts.ragflow_holdout import build_synthetic_holdout, evaluate_holdout
 from scripts import verify_travel_voice as voice
 
 SHA = "a" * 40
@@ -151,6 +153,19 @@ def takeover_events(links, refs, simulated):
     ]
 
 
+def holdout_report(refs, run_id, simulated):
+    # 僅在測試中模擬供應商申報格式，兩條路徑都使用正式離線計分器。
+    annotations, observations = build_synthetic_holdout()
+    observations["run_id"] = run_id
+    if not simulated:
+        annotations.update(source_kind="human_labeled", dataset_id="dataset-a")
+        observations.update(source_kind="recorded_ragflow", engine=dict(
+            release=RAGFLOW_V1_1_0_PIN.release, image_digest=RAGFLOW_V1_1_0_PIN.image_digest))
+    report = evaluate_holdout(annotations, observations, require_pinned_engine=True)
+    return dict(holdout_ref=refs["holdout"], image_digest_ref=refs["image_digest"],
+                **{k: report[k] for k in ("schema_version", "data_source", "coverage", "gate")})
+
+
 def bundle(directory, simulated=False):
     matrix = shared.read_matrix(require_index=True)
     rows = []
@@ -165,6 +180,8 @@ def bundle(directory, simulated=False):
                          observed="synthetic observation"))
         refs = {name: f"ref-{key}-{name}" for name in voice.REQUIRED_REFS.get(key, voice.UCV_REFS)}
         data = dict(**binding, refs=refs, log=f"{case} PASSED [100%]")
+        if key == "ragflow_measurements":
+            data["holdout_report"] = holdout_report(refs, binding["run_id"], simulated)
         if key == "canary_recovery":
             rows[-1]["deployment_inventory"] = dict(
                 candidate_sha=SHA, tenant_id="tenant-a", environment=binding["environment"],
