@@ -14,6 +14,7 @@ from connectors.voice_gateway.types import (
 )
 from db.repository import full_v1, voice_repository
 from db.seeds import full_v1 as seed
+from services.voice.errors import VoiceStateConflict
 from services.voice.gateway import TravelGateway, VoiceRoute
 from services.voice.gateway_store import GatewayStore, Segment
 from services.voice.service import VoiceService
@@ -26,7 +27,7 @@ def uid():
 
 
 @pytest.fixture
-def call(conn, admin_database_url):
+def call(conn, admin_database_url, request):
     namespace, actor = uuid4(), uid()
     with psycopg.connect(admin_database_url) as admin:
         seed.baseline(admin, namespace)
@@ -43,7 +44,7 @@ def call(conn, admin_database_url):
         conn.execute("INSERT INTO source_account VALUES (%s,%s,%s,'VOICE')", (tenant, binding.account_id, uid()))
         session = voice.create_thread_bound_session(
             conn, binding=binding, transport="WEBRTC", provider_session_ref=binding.provider_ref,
-            recording_policy={"recording": False}, recording_notice_given=False)
+            recording_policy={"recording": getattr(request, "param", False)}, recording_notice_given=False)
         subject = uid()
         link = grant(conn, north, session["id"], binding.conversation_id, subject)
         route = VoiceRoute(binding, session["id"], subject, link["identity_grant"]["id"], 1, 1, TransportKind.WEBRTC,
@@ -70,7 +71,7 @@ def send(gateway, route, index, kind, **payload):
     return gateway.ingest(MediaEventEnvelope(
         event_version="1.0", event_id=f"evt-{index}", source_event_id=f"src-{index}", sequence=index,
         **route.gateway(), transport=route.transport, verification_tier=route.tier, connection_generation=1,
-        owner_epoch=1, playback_generation=1, playback_sequence=0, response_id="response", item_id="item",
+        owner_epoch=route.owner_epoch, playback_generation=1, playback_sequence=0, response_id="response", item_id="item",
         call_id=f"call-{index}", kind=kind, occurred_at="2026-12-21T00:00:00Z",
         payload_hash=media_event_payload_hash(payload), payload=payload))
 
@@ -123,6 +124,53 @@ def test_missed_transfer_preserves_work_before_connected(call):
     with gateway.store.control(route) as (conn, _):
         _, case = voice_repository.lock_session_and_case(conn, **route.local())
         assert case["current_owner"]["actor_kind"] == "HUMAN_MERCHANT"
+
+
+@pytest.mark.parametrize("kind", ["ended", "disconnected", "reconnecting"])
+def test_media_after_human_bridge(call, kind):
+    gateway, route = call
+    args = route.binding.tenant_id, route.binding.provider_ref
+    transfer = gateway.request_transfer(*args, "desk")
+    gateway.transfer_result(*args, transfer.transfer_id, TransferState.RINGING)
+    bridge = gateway.transfer_result(*args, transfer.transfer_id, TransferState.BRIDGED_CONNECTED,
+                                     connected_ref="contract-bridge")
+    route = replace(route, owner_epoch=bridge.owner_epoch_after)
+    gateway.resolve = lambda *_: route
+    assert send(gateway, route, 1, kind)["status"] == "ok"
+    assert args not in gateway._pending
+    with gateway.store.control(route) as (conn, _):
+        session, case = voice_repository.lock_session_and_case(conn, **route.local())
+        assert session["status"] == "CLOSED"
+        assert case["current_owner"]["actor_kind"] == "HUMAN_MERCHANT"
+        assert conn.execute("""SELECT payload->>'kind', payload->>'owner_epoch' FROM outbox_event
+                               WHERE aggregate_id=%s AND event_type='VoiceGateway.Media'""",
+                            (route.session_id,)).fetchall() == [(kind, "2")]
+
+
+@pytest.mark.parametrize("call,initial,expected", [
+    (True, RecordingDecision.GRANTED, "REDACTED"),
+    (False, RecordingDecision.DECLINED, "DECLINED"),
+], indirect=["call"])
+def test_revoke_retention_after_decision(call, initial, expected):
+    gateway, route = call
+    args = route.binding.tenant_id, route.binding.provider_ref
+    revoke = dict(decision=RecordingDecision.REVOKED, proof=RecordingProofKind.DTMF)
+    with pytest.raises(VoiceStateConflict, match="invalid recording transition"):
+        gateway.recording(*args, **revoke)
+    gateway.notice(*args, notice_ref="travel:notice", played_ref="played")
+    with pytest.raises(VoiceStateConflict, match="invalid recording transition"):
+        gateway.recording(*args, **revoke)
+    prior = gateway.recording(*args, decision=initial, proof=RecordingProofKind.SPOKEN_ATTESTATION,
+                              retain_transcript=True)
+    assert prior.transcript_retention_allowed and prior.recording_active == (initial is RecordingDecision.GRANTED)
+    state = gateway.recording(*args, **revoke)
+    assert state == gateway.boundary.get_recording_state(**route.gateway())
+    assert state.decision is RecordingDecision.REVOKED and state.channel_proof is RecordingProofKind.DTMF
+    assert state.live_voice_allowed and not state.transcript_retention_allowed
+    assert not state.recording_active and state.manifest_ref is None
+    with gateway.store.control(route) as (conn, _):
+        session, _ = voice_repository.lock_session_and_case(conn, **route.local())
+        assert session["recording_status"] == expected
 
 
 def test_voice_submission_then_line_lookup_reads_same_receipt(conn, stores):

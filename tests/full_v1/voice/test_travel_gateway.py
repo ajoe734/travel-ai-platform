@@ -180,10 +180,17 @@ def test_pending_turn_precedes_correction_and_owner_change(native, monkeypatch):
     changes = []
 
     class Voice:
+        def request_transfer(self, conn, **kwargs):
+            changes.append(kwargs["destination_ref"])
+            return "local"
+
         def interrupt_for_correction(self, conn, **kwargs):
             changes.append(kwargs["expected_demand_revision"])
 
     monkeypatch.setattr(store, "control", lambda _: nullcontext((None, Voice())), raising=False)
+    monkeypatch.setattr(store, "link_transfer", lambda conn, route, local, request: request(), raising=False)
+    with pytest.raises(PermissionError, match="pending media projection"):
+        gw.request_transfer(*args, "desk")
     correction = dict(generation=1, demand_revision=1, resume_count=0)
     with pytest.raises(PermissionError, match="pending media projection"):
         gw.correct(*args, **correction)
@@ -192,7 +199,8 @@ def test_pending_turn_precedes_correction_and_owner_change(native, monkeypatch):
     assert not changes
     assert gw.ingest(media)["status"] == "ok"
     gw.correct(*args, **correction)
-    assert changes == [1]
+    assert gw.request_transfer(*args, "desk").transfer_id
+    assert changes == [1, "desk"]
 
 
 @pytest.mark.parametrize("decision", ["GRANTED", "DECLINED"])
