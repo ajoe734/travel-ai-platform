@@ -59,7 +59,8 @@ work_revision、receipts 及來源變更證據，不存原文。RESUME 取得 AI
 後，閘道 human_owner_released 的 refreshed_state_ref 必須指向 RESUME。
 UCV-AT-009 各取一筆 TRANSCRIPT 來源與 timeline_projection 收據，順序不限。
 後者 event_id 對 refs.negative_result，transcript_event_id 對來源 event_id。
-兩筆均摘錄同一版事件與同一通話，content_ref 攤平為同租戶 UUIDv4 代碼。
+兩筆均摘錄同一版事件與同一通話，sequence 等於 aggregate_version。
+event_id、channel_session_id、content_ref 與 viewer_id 用同租戶 UUIDv4 代碼。
 viewer 只摘錄本次有效權限，restricted 表示可見性集合包含 restricted。
 recording_access 只摘錄同事件錄音的狀態與政策、同意有效性，audio 保留投影的
 拒絕結果及空 audio_ref。不得附逐字稿、音檔、播放連結或原始同意資料。
@@ -612,7 +613,7 @@ def check_identity(events, refs):
     return issues
 
 
-TRANSCRIPT_FIELDS = ("schema_version", "aggregate_version", "visibility", "retention", "content_ref")
+TRANSCRIPT_FIELDS = ("schema_version", "sequence", "aggregate_version", "visibility", "retention", "content_ref")
 MEDIA_ACCESS_FIELDS = {
     "TRANSCRIPT": TRANSCRIPT_FIELDS,
     "timeline_projection": (*TRANSCRIPT_FIELDS, "transcript_event_id", "content_available",
@@ -643,16 +644,24 @@ def check_media_access(events, receipt):
             or projection.get("transcript_event_id") != source.get("event_id")
             or not isinstance(refs, dict) or projection.get("event_id") != refs.get("negative_result")):
         issues.append("media_access_binding_mismatch")
-    content = source.get("content_ref")
+    viewer = projection.get("viewer")
+    viewer_id = viewer.get("viewer_id") if isinstance(viewer, dict) else None
+    tokens = (source.get("channel_session_id"), source.get("event_id"), projection.get("event_id"),
+              source.get("content_ref"), viewer_id)
+    if (any(not isinstance(token, str) or not IDENTITY_TOKEN.fullmatch(token) for token in tokens)
+            or len(set(tokens)) != len(tokens)):
+        issues.append("invalid_media_access_ref")
     version = source.get("aggregate_version")
     if (source.get("schema_version") != "1.1" or type(version) is not int or version < 1
             or type(projection.get("aggregate_version")) is not int
             or source.get("visibility") != "restricted" or source.get("retention") != "RETAINED"
-            or not isinstance(content, str) or not IDENTITY_TOKEN.fullmatch(content)
+            or type(source.get("sequence")) is not int or source["sequence"] != version
+            or type(projection.get("sequence")) is not int
             or projection.get("content_available") is not True):
         issues.append("invalid_transcript_projection")
     tenant = receipt.get("tenant_id")
-    if not exact_snapshot(projection.get("viewer"), tenant_id=tenant, can_read=True,
+    if not exact_snapshot(viewer, tenant_id=tenant, viewer_id=viewer_id, viewer_kind="EMPLOYEE",
+                          can_read=True, revoked=False, expired=False,
                           restricted=True, can_view_transcript=True, can_play_audio=False,
                           audio_access_purpose=None):
         issues.append("invalid_media_viewer")

@@ -153,10 +153,13 @@ def bundle(directory, simulated=False):
                      refreshed_state_ref="id-RESUME", human_actor_ref="staff-a"),
             ]
         if key == "UCV-AT-009":
+            refs["negative_result"] = str(uuid4())
             source = dict(data["events"][1], event_type="TRANSCRIPT", schema_version="1.1",
+                          event_id=str(uuid4()), channel_session_id=str(uuid4()), sequence=1,
                           aggregate_version=1, visibility="restricted", retention="RETAINED",
                           content_ref=str(uuid4()))
-            viewer = dict(tenant_id=source["tenant_id"], can_read=True, restricted=True,
+            viewer = dict(tenant_id=source["tenant_id"], viewer_id=str(uuid4()), viewer_kind="EMPLOYEE",
+                          can_read=True, revoked=False, expired=False, restricted=True,
                           can_view_transcript=True, can_play_audio=False, audio_access_purpose=None)
             recording = dict(tenant_id=source["tenant_id"], session_id=source["channel_session_id"],
                              event_id=source["event_id"], recording_status="RECORDING",
