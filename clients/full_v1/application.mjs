@@ -106,6 +106,14 @@ export function application(fetchSession, domains = {}) {
             if (group === 'voice') actions.push(data.voice.at(-1)?.status === 'ACTIVE' ? 'end' : 'call');
           }
           return { data, actions, version: String(data.revision), view_state: data.view_state };
+        case 'thread': {
+          // FV1-INTERACTION-TIMELINE：受管入口禁止 query，見 specs/full_v1/application/README.md。
+          check(!Object.keys(query).length, 'UNSUPPORTED_FILTER');
+          data = await request('threads/' + segment(id) + '/timeline');
+          check(data.header?.tenant_id === context.tenant_id, 'INVALID_RESPONSE');
+          if (canWrite) actions = ['claim', 'release', 'reply', 'transfer'];
+          return { data, actions, version: String(data.header.revision), view_state: data.view_state };
+        }
         case 'partner': data = await request('partner/workbench/query', query); break;
         case 'travelerWork': data = await request('traveler/works/' + segment(id)); break;
         case 'home':
@@ -150,6 +158,8 @@ export function application(fetchSession, domains = {}) {
       if (route.group !== 'traveler') requireAccess(context, 'MERCHANT_USER', 'workbench:write');
       if (domain) return domain.command(route, command);
       const headers = { 'Idempotency-Key': key };
+      // claim／release／reply／transfer 都打同一個受管入口，session_id／expected_epoch 等欄位已由 forms.validate 核對。
+      if (route.group === 'thread') return request('threads/' + segment(route.id) + '/' + action, body, headers);
       if ((route.group === 'traveler' && action === 'accept') ||
           (route.group === 'decision' && action === 'choose')) {
         const customer = action === 'accept';

@@ -5,7 +5,7 @@ const sessionError = error => [401, 403].includes(error.status) ||
   ['SESSION_INVALID', 'SCOPE_DENIED'].includes(error.code);
 const scoped = new Set(['conversation', 'voice', 'traveler', 'quote', 'package', 'aftercare',
   'work', 'decision', 'plan', 'outcomes', 'knowledge', 'source', 'relationships',
-  'notifications', 'link', 'travelerWork']);
+  'notifications', 'link', 'travelerWork', 'thread']);
 const list = values => Array.isArray(values) && values.length && values.every(text);
 function decisionInfo(value) {
   check(text(value?.reason) && text(value.evidence_summary) && list(value.options?.map(o => o.option_id)) &&

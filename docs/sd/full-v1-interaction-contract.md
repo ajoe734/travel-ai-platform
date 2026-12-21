@@ -428,3 +428,71 @@ Python 3.12.3 執行
 | V1-AT-049、驗證邊界 | J-08、09、15 及 [WSGI 橋接](../../tests/full_v1_interaction/test_client.py) | 正式 Application 與 WorkbenchService 經記憶體 repository 批准後重讀 RUNNING。接手互斥與通知未完成用領域投影演練 | 未驗正式 DB、真人接手、供應商、通知送達或上線 |
 
 以上沒有修改既有 HTML。正式畫面收集器、Google 設計與瀏覽器／實機驗收仍待整合。
+
+## v2.1　FV1-INTERACTION-TIMELINE 工作台 Thread 時間線用戶端
+
+基線 `ad6cb9089301f50b8cd503b38a188f7a67115867`（#406 FV1-INTEGRATE-THREAD）。接回母卡
+FV1-INTERACTION，依 UCV-10（[統一對話驗收索引](../verification/oss/pr27-reuse.md)
+UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回覆、轉接及交還的用戶端。伺服器端
+投影與受管入口由 #406 交付並保持不變：欄位表見
+[應用入口契約](../../specs/full_v1/application/README.md#fv1-integrate-thread-增補契約-v11)，
+用戶端消費與存取層級不變量另立
+[時間線消費契約](../../specs/full_v1/application/timeline.md)，本節只記錄 `clients/full_v1`
+的接線與驗收結果，不重複列出欄位定義。沿用既有 Google 設計規格行為責任（UI-04／05／11、J-15
+的接手、轉接、交還語意）；Thread 時間線本身是新增、跨渠道合併的工作台視圖，原規格沒有對應
+畫面編號，暫無正式視覺稿，標待設計。
+
+### 接線範圍
+
+- `clients/full_v1/forms.mjs` 新增 `groups.thread`：`claim`（`expected_epoch`）、`release`
+  （`expected_epoch`）、`reply`（`expected_epoch causation_id text`）、`transfer`（`session_id`）。
+  `validate()` 對 `expected_epoch` 改走整數檢查（`Number.isSafeInteger(value) && value >= 1`），
+  不套用其餘欄位的非空字串規則。
+- `clients/full_v1/interaction.mjs` 的 `scoped` 集合加入 `thread`，強制開啟時必須帶 Thread id。
+- `clients/full_v1/application.mjs`：
+  - `read()` 新增 `thread` case，呼叫 `GET /v1/threads/{id}/timeline`，禁止任何 `query`
+    （與受管入口「禁止 query」的規則一致，否則回 `UNSUPPORTED_FILTER` 且不發送請求）；
+    回傳值即為伺服器投影本身，`actions` 僅在 `workbench:write` 時提供四個動作，交由既有
+    `projection()` 的通用 `view_state`／`actions` 檢查把關，未新增 thread 專屬的內容檢查。
+  - `command()` 新增 `thread` 分支，直接打 `POST /v1/threads/{id}/{action}`；沿用
+    `Interaction.submit()` 既有的 `crypto.randomUUID()` Idempotency-Key 機制，未另外實作。
+- 沒有新增 UI 元件、CSS 或畫面路由；本卡維持無頭 controller 的既有範圍，與 FV1-INTERACTION-DESIGN
+  先前「未完成／待實作驗證」的結論（[互動元件與證據對照](../ux/unified-conversation/interaction-evidence.md)
+  UCV-10 列）一致——本卡把 Timeline 讀寫接線補齊，畫面與真實瀏覽器／裝置驗收仍待母卡後續接回。
+
+### human_workflow 與 AI 恢復邊界
+
+`release` 只把租約轉到 `AI_RESUME_PENDING`；回到 `AI_ACTIVE` 的「AI 恢復」沿用既有
+`groups.work` 的 `return-to-ai`（不同 route、不同 id），不在本卡新增捷徑動作，見
+[時間線消費契約](../../specs/full_v1/application/timeline.md)「AI 恢復不是 Thread 的動作」一節。
+`transfer` 只接受 `session_id`；目的地由伺服器既有語音路由決定，用戶端沒有任何欄位可指定去向，
+多餘欄位由伺服器既定地回 `INVALID_REQUEST`（`_COMMANDS["transfer"]={"session_id"}` 的集合比對），
+用戶端不吞掉此錯誤，原樣呈現為 `ERROR` 階段。
+
+### access_controls
+
+逐字稿可見（`content_available`）與錄音可播放（`audio.playable`／`access_status`）是投影中两個
+獨立欄位，用戶端只轉發、不互相推論；`owner_epoch_status`（`STALE`／`CURRENT`／`UNKNOWN`）與
+`connection_status`／`human_connected` 同樣原樣呈現，不由前端依據其餘欄位重新判斷「已接通」或
+「現行回合」。身分程度、個資與內部備註的分層由 `header.identity`、事件 `visibility` 既有欄位
+承載，一樣不經用戶端改寫。手機、鍵盤焦點、縮放、換帳號與無音訊替代等實機驗收項，因本卡未新增
+畫面元件，維持母卡既有的「未執行」紀錄，不在此重複宣告通過。
+
+### 驗收證據
+
+| 觸發情境 | 斷言與測試位置 | 結果 | 未驗項 |
+| --- | --- | --- | --- |
+| timeline 讀取固定路徑、禁止 query、忠實回傳投影 | `tests/full_v1_interaction/thread_timeline.test.mjs` 第 1～3 項 | 通過 | 正式瀏覽器渲染、PG、真實 Session |
+| 必須帶 id；唯讀能力看得到時間線但沒有寫入操作 | 同檔第 2、4 項 | 通過 | 實際權限系統核發 capability |
+| claim／release／reply／transfer 送往固定 action、欄位與 Idempotency-Key 相符 | 同檔第 5 項 | 通過 | PBX／語音 Gateway 真實接通與收據 |
+| `expected_epoch` 整數檢查、非法欄位送出前即拒絕 | 同檔第 6 項 | 通過 | — |
+| transfer 多餘欄位由伺服器拒絕時如實呈現失敗 | 同檔第 7 項 | 通過 | 真實供應商路由 |
+| 逐字稿可見≠可播音檔、owner_epoch 過期狀態原樣呈現 | 同檔第 8 項 | 通過 | 真人耳朵核對音檔內容 |
+| 重整重讀伺服器投影，release 僅達 AI_RESUME_PENDING | 同檔第 9 項 | 通過 | `work.return-to-ai` 正式交易邊界 |
+
+`node --test tests/full_v1_interaction/thread_timeline.test.mjs` 得 9 項通過，退出碼 0（Node
+24.22.3）。`node --test tests/full_v1_interaction/*.test.mjs` 合計 57 項通過，退出碼 0，含既有
+J-01～16 與其餘群組 48 項回歸，數量不變。`python3 scripts/validate_repository.py` 結果與完整候選
+SHA、退出碼見本卡 handoff。僅驗證合成資料與無頭 controller 的轉發行為；未執行母卡既有 Python
+觀測套件（本卡未改動其任何檔案）、瀏覽器、裝置、PostgreSQL、真實語音 Gateway、供應商或上線驗收。
+VOICE-E2E-TRAVEL-01 另行追蹤正式整合與各環境缺件。
