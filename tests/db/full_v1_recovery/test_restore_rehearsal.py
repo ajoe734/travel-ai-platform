@@ -176,7 +176,7 @@ def test_failed_step_reports_remaining_skips_without_exception_payload(capsys):
     assert "private-connection-details" not in stderr
     report = json.loads(stderr)
     summary = report["summary"]
-    assert (summary["passed"], summary["failed"], summary["skipped"]) == (1, 1, 11)
+    assert (summary["passed"], summary["failed"], summary["skipped"]) == (1, 1, 12)
     assert report["steps"][1]["status"] == "failed"
     assert all(s["status"] == "skipped" and s["elapsed_ms"] == 0 for s in report["steps"][2:])
 
@@ -279,7 +279,7 @@ def test_isolation_guards_reject_unmarked_swapped_and_nonempty_databases(recover
     failure = _launch(env, 1)
     assert "未標記" in failure
     summary = json.loads(failure.splitlines()[0])["summary"]
-    assert (summary["passed"], summary["failed"], summary["skipped"]) == (0, 1, 12)
+    assert (summary["passed"], summary["failed"], summary["skipped"]) == (0, 1, 13)
 
     # 2. 來源與目標標記對調時必須拒絕。
     mark_db(maint_cfg, source_db, TARGET_MARKER)
@@ -342,12 +342,12 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
 
     # 驗收 4：步驟、耗時、成功/失敗/略過數與實測/模擬區分
     summary = report["summary"]
-    assert summary["passed"] == 13
+    assert summary["passed"] == 14
     assert summary["failed"] == 0
     assert summary["skipped"] == 0
-    assert summary["total_steps"] == 13
+    assert summary["total_steps"] == 14
     assert summary["total_elapsed_ms"] > 0
-    assert len(report["steps"]) == 13
+    assert len(report["steps"]) == 14
     assert all(
         step["status"] == "passed"
         and step["elapsed_ms"] >= 0
@@ -438,6 +438,33 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
     assert replay["replay_same_content_kept_original"] is True
     assert replay["replay_conflicting_content_rejected"] is True
     assert replay["original_unchanged_after_conflict"] is True
+
+    # 驗收 6：還原後逐筆核對同主線兩筆對話收件投影（inbox、thread、session、event 及關聯識別碼、
+    # 兩種序號與內容摘要），並以新連線分別對每則訊息的來源事件重播兩次驗證冪等且無新增
+    # canonical event、重複回覆派送或跨租戶互見。
+    conversation_report = report["conversation"]
+    assert conversation_report["source_event_ids"] == [
+        "rehearsal:conversation:shared-source", "rehearsal:conversation:shared-source-2",
+    ]
+    conv_a, conv_b = conversation_report["tenant_a"], conversation_report["tenant_b"]
+    assert conv_a["account_id"] == conv_b["account_id"]
+    assert len(conv_a["messages"]) == len(conv_b["messages"]) == 2
+    for msg_a, msg_b in zip(conv_a["messages"], conv_b["messages"]):
+        assert msg_a["source_event_id"] == msg_b["source_event_id"]
+        assert msg_a["event_id"] != msg_b["event_id"]
+        assert msg_a["inbox_event_id"] != msg_b["inbox_event_id"]
+        assert msg_a["content_hash"] != msg_b["content_hash"]
+    assert {m["source_event_id"] for m in conv_a["messages"]} == set(conversation_report["source_event_ids"])
+    assert conv_a["thread_id"] != conv_b["thread_id"]
+    conversation_replay = conversation_report["replay"]
+    assert conversation_replay["tenant_a_event_ids"] == [m["event_id"] for m in conv_a["messages"]]
+    assert conversation_replay["tenant_b_event_ids"] == [m["event_id"] for m in conv_b["messages"]]
+    assert conversation_replay["replay_outcomes"] == {
+        "tenant_a": ["DUPLICATE"] * 4, "tenant_b": ["DUPLICATE"] * 4,
+    }
+    assert conversation_replay["replay_kept_original_no_new_event"] is True
+    assert conversation_replay["replay_no_duplicate_dispatch"] is True
+    assert conversation_replay["cross_tenant_isolated"] is True
 
     # 直接連線 target_db（app_role + RLS）與 source_db 覆核最終真實資料庫狀態
     with psycopg.connect(**cfg["target_admin"]) as target_admin:

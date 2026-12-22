@@ -39,6 +39,10 @@ PRODUCT_ID = "fv1-recovery-experience"
 BOOKING_SOURCE_ACCOUNT = str(uuid5(NAMESPACE_DNS, "fv1-recovery-inventory-account"))
 BILLING_CONTRACT_ID = "fv1-recovery-rehearsal-contract"
 BILLING_CURRENCY_SCALE_REF = "iso4217-minor-unit-2"
+CONVERSATION_PRODUCER = "fv1-recovery-text-adapter"
+CONVERSATION_ACCOUNT_ID = str(uuid5(NAMESPACE_DNS, "fv1-recovery-conversation-account"))
+CONVERSATION_SOURCE_EVENT_ID = "rehearsal:conversation:shared-source"
+CONVERSATION_SOURCE_EVENT_ID_2 = "rehearsal:conversation:shared-source-2"
 
 T0 = "2026-12-01T00:00:00+00:00"
 T_APPROVE = "2026-12-01T00:05:00+00:00"
@@ -77,6 +81,12 @@ TENANT_SCOPED_TABLES = (
     "escalation",
     "billing_contract_version",
     "business_fee_charge",
+    "source_account",
+    "conversation_thread",
+    "channel_conversation",
+    "channel_session",
+    "conversation_event",
+    "inbox_event",
 )
 
 
@@ -441,6 +451,7 @@ STEP_NAMES = (
     "validate_isolation", "migrate_source", "seed_synthetic_operations", "snapshot_source",
     "pg_dump_backup", "pg_restore_target", "verify_restore_counts_and_keys",
     "verify_rls_and_affected_operations", "verify_billing_restore_and_replay",
+    "verify_conversation_projection_restore_and_replay",
     "restart_reconcile_first_check", "restart_replay_1", "restart_replay_2",
     "verify_invariants_and_tenant_b",
 )
@@ -585,6 +596,43 @@ def _snapshot_tenant_db(app_params: dict[str, str], tenants: dict[str, str]) -> 
                             """SELECT id, contract_version_id, business_key, amount_minor_units,
                                       currency, currency_scale_ref
                                FROM business_fee_charge WHERE tenant_id = %s ORDER BY business_key""",
+                            (tenant_id,),
+                        ).fetchall()
+                    ],
+                    # 僅計數不足以查出同一房間／連線 id 下 external_ref、provider_ref 等實際
+                    # 綁定欄位被改值；在此記下完整欄位，供租戶 B 不變條件逐欄位核對。
+                    "channel_conversation": [
+                        [str(r[0]), str(r[1]), str(r[2]), r[3], r[4]]
+                        for r in conn.execute(
+                            """SELECT id, thread_id, account_id, channel, external_ref
+                               FROM channel_conversation WHERE tenant_id = %s ORDER BY id""",
+                            (tenant_id,),
+                        ).fetchall()
+                    ],
+                    "channel_session": [
+                        [str(r[0]), str(r[1]), str(r[2]), str(r[3]), r[4], r[5], r[6]]
+                        for r in conn.execute(
+                            """SELECT id, thread_id, conversation_id, account_id, channel, provider_ref, status
+                               FROM channel_session WHERE tenant_id = %s ORDER BY id""",
+                            (tenant_id,),
+                        ).fetchall()
+                    ],
+                    "conversation_event": [
+                        [str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]), int(r[5]), int(r[6]),
+                         str(r[7]) if r[7] else None, r[8], r[9]]
+                        for r in conn.execute(
+                            """SELECT id, thread_id, conversation_id, account_id, session_id, sequence,
+                                      channel_sequence, inbox_id, event_type, envelope->>'content_hash'
+                               FROM conversation_event WHERE tenant_id = %s ORDER BY thread_id, sequence""",
+                            (tenant_id,),
+                        ).fetchall()
+                    ],
+                    "inbox_event": [
+                        [str(r[0]), str(r[1]) if r[1] else None, r[2], r[3], r[4], r[5], r[6]]
+                        for r in conn.execute(
+                            """SELECT id, connector_account_id, environment, producer, source_event_id,
+                                      raw_hash, processing_status
+                               FROM inbox_event WHERE tenant_id = %s ORDER BY id""",
                             (tenant_id,),
                         ).fetchall()
                     ],
@@ -1094,6 +1142,260 @@ def _seed_billing_fee(
     }
 
 
+@dataclass(frozen=True)
+class _StaticTextVerifier:
+    """合成演練用的固定驗簽結果，模擬已通過伺服器端驗簽的可信 verifier。"""
+
+    ingress: Any
+
+    def verify_inbound(self, raw_event: object) -> Any:
+        return self.ingress
+
+
+class _NoOpContinuationResolver:
+    """合成對話收件不解析任何案件接續，唯讀解析一律回傳 None。"""
+
+    def resolve(self, message: Any) -> None:
+        return None
+
+
+def _build_text_verifier(
+    *, tenant_id: str, account_id: str, thread_id: str, conversation_id: str, session_id: str,
+    actor_id: str, source_event_id: str, text: str, now: str,
+) -> _StaticTextVerifier:
+    """重建與首次收件完全相同範圍的可信 verifier，供還原後以新連線重播同一來源事件。"""
+    from connectors.messaging import TextChannelAdapter, VerifiedInboundTextEnvelope, default_text_capabilities
+    from services.conversations.ingress import VerifiedTextIngress
+    from services.conversations.text import TextThreadBinding
+
+    adapter = TextChannelAdapter(
+        tenant_id=tenant_id, account_id=account_id, environment="MOCK", channel_type="WEB",
+        producer=CONVERSATION_PRODUCER, capabilities=default_text_capabilities("WEB"),
+    )
+    envelope = VerifiedInboundTextEnvelope(
+        tenant_id=tenant_id, account_id=account_id, environment="MOCK", channel_type="WEB",
+        producer=CONVERSATION_PRODUCER, source_event_id=source_event_id,
+        external_conversation_ref=conversation_id, provider_session_ref=session_id,
+        external_actor_ref="rehearsal-customer", occurred_at=now, received_at=now, text=text,
+        raw_source={"provider_event": source_event_id, "text": text}, signature_verified=True,
+        signature_ref=f"rehearsal-verifier:{source_event_id}", content_ref_id=str(uuid4()),
+    )
+    binding = TextThreadBinding(
+        tenant_id=tenant_id, environment="MOCK", thread_id=thread_id, conversation_id=conversation_id,
+        session_id=session_id, actor_id=actor_id, correlation_id=str(uuid4()), case_id=None,
+    )
+    return _StaticTextVerifier(VerifiedTextIngress(adapter, envelope, binding, account_id))
+
+
+def _seed_conversation_inbound(conn: Any, *, tenant_id: str, label: str, now: str) -> dict[str, Any]:
+    """以正式 receive_verified_text_inbound 入口在同一主線建立兩筆不同內容訊息（canonical_projection=True）。
+
+    雙租戶刻意共用同一 CONVERSATION_ACCOUNT_ID 與兩個 source_event_id，僅以 tenant_id 區分，
+    用以驗證還原後跨租戶仍互相隔離；同主線兩筆訊息用以驗證還原與重播查核能核對完整序號、
+    內容摘要與關聯身分，而非只核對固定單筆序號或僅比對筆數。
+    """
+    from db.repository import conversation_repository, full_v1
+    from services.conversations.ingress import receive_verified_text_inbound
+
+    account_id = CONVERSATION_ACCOUNT_ID
+    thread_id, conversation_id, session_id = str(uuid4()), str(uuid4()), str(uuid4())
+    with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=REHEARSAL_ACTOR):
+        conn.execute(
+            "INSERT INTO source_account (tenant_id,id,source_id,channel) VALUES (%s,%s,%s,'WEB')",
+            (tenant_id, account_id, str(uuid4())),
+        )
+        conversation_repository.register_session(
+            conn, thread_id=thread_id, conversation_id=conversation_id, session_id=session_id,
+            account_id=account_id, channel="WEB", external_ref=conversation_id,
+            provider_ref=session_id, case_ids=[],
+        )
+
+    messages: list[dict[str, Any]] = []
+    for position, source_event_id in enumerate(
+        (CONVERSATION_SOURCE_EVENT_ID, CONVERSATION_SOURCE_EVENT_ID_2), start=1,
+    ):
+        event_id = str(uuid4())
+        text = f"合成旅客詢問（{label}）第{position}則"
+        verifier = _build_text_verifier(
+            tenant_id=tenant_id, account_id=account_id, thread_id=thread_id, conversation_id=conversation_id,
+            session_id=session_id, actor_id=REHEARSAL_ACTOR, source_event_id=source_event_id,
+            text=text, now=now,
+        )
+        acks: list[str] = []
+        result = receive_verified_text_inbound(
+            conn, verifier=verifier, raw_event={"opaque": f"rehearsal-conversation-{label}-{position}"},
+            resolver=_NoOpContinuationResolver(), inbox_event_id=str(uuid4()), processed_at=now,
+            acknowledge=lambda r: acks.append(r.outcome), event_id=event_id, canonical_projection=True,
+        )
+        require(result.receipt.outcome == "CREATED" and acks == ["CREATED"],
+                f"{label} 第{position}則對話收件應為 CREATED")
+        # receive_verified_text_inbound 的 store_transaction 已提交並回到 IDLE：
+        # SET LOCAL 設定的 app.tenant_id 已失效，裸查會被 conversation_event 的
+        # store_scope（經 tenant 的 visible_store）判定不可見。以獨立的短交易
+        # 重新取得 tenant 範圍讀回，離開後再收下一則，使下一次 ingress 仍是 IDLE。
+        with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=REHEARSAL_ACTOR):
+            content_hash = conn.execute(
+                "SELECT envelope->>'content_hash' FROM conversation_event WHERE tenant_id = %s AND id = %s",
+                (tenant_id, event_id),
+            ).fetchone()[0]
+        messages.append({
+            "event_id": event_id, "inbox_event_id": result.receipt.inbox_event_id,
+            "source_event_id": source_event_id, "text": text, "content_hash": content_hash,
+        })
+    return {
+        "account_id": account_id, "thread_id": thread_id, "conversation_id": conversation_id,
+        "session_id": session_id, "messages": messages,
+    }
+
+
+def _fetch_conversation_restore_facts(conn: Any, *, tenant_id: str, seeded: dict[str, Any]) -> dict[str, Any]:
+    """還原後單一租戶對話收件投影逐筆（依 sequence 排序）、room/session 實際綁定的唯讀查核事實，
+    供 `_verify_conversation_restore_identity` 與 `_verify_conversation_replay_integrity` 共用核對。"""
+    event_rows = conn.execute(
+        """SELECT id::text, thread_id::text, session_id::text, inbox_id::text, account_id::text,
+                  sequence, channel_sequence, envelope->>'content_hash'
+           FROM conversation_event WHERE tenant_id = %s AND thread_id = %s ORDER BY sequence""",
+        (tenant_id, seeded["thread_id"]),
+    ).fetchall()
+    inbox_event_ids = [message["inbox_event_id"] for message in seeded["messages"]]
+    inbox_rows = conn.execute(
+        """SELECT id::text, connector_account_id::text, processing_status, source_event_id
+           FROM inbox_event WHERE tenant_id = %s AND id = ANY(%s)""",
+        (tenant_id, inbox_event_ids),
+    ).fetchall()
+    # 互不可見：帳號與來源識別碼並非全域唯一，僅租戶 RLS 隔離；不在 WHERE 子句加 tenant_id，
+    # 核對本租戶（經 RLS 範圍限制）僅見自己的一筆，缺列或錯接帳號都會使此筆數偏離 1。
+    shared_identity_counts = {
+        message["source_event_id"]: conn.execute(
+            "SELECT count(*) FROM inbox_event WHERE connector_account_id = %s AND source_event_id = %s",
+            (seeded["account_id"], message["source_event_id"]),
+        ).fetchone()[0]
+        for message in seeded["messages"]
+    }
+    # 外部房間／連線識別碼（external_ref、provider_ref）以 id 查詢既有的同一列；
+    # 由 id 不變但這兩個實際綁定欄位被改值的反例證明只核對 id 不足以攔下綁定竄改。
+    room = conn.execute(
+        """SELECT thread_id::text, account_id::text, channel, external_ref
+           FROM channel_conversation WHERE tenant_id = %s AND id = %s""",
+        (tenant_id, seeded["conversation_id"]),
+    ).fetchone()
+    session = conn.execute(
+        """SELECT thread_id::text, conversation_id::text, account_id::text, channel, provider_ref, status
+           FROM channel_session WHERE tenant_id = %s AND id = %s""",
+        (tenant_id, seeded["session_id"]),
+    ).fetchone()
+    # 回覆派送事件與主線事件共用同一個 id（見 conversation_repository.project_inbound_event
+    # 呼叫 append_outbox_event 時 event_id=durable["event_id"]）；此合成演練從未啟動真正的
+    # 外部派送 worker，故每筆皆應維持 dispatch_attempts=0、published_at IS NULL。同一 id 下
+    # 這兩個派送簿記欄位被改動（例如 mark_outbox_published 曾被呼叫）不會改變 id 集合，
+    # 必須逐筆核對欄位值才能攔下。
+    outbox_dispatch_rows = conn.execute(
+        """SELECT id::text, dispatch_attempts, published_at
+           FROM outbox_event WHERE tenant_id = %s AND aggregate_id = %s""",
+        (tenant_id, seeded["thread_id"]),
+    ).fetchall()
+    outbox_dispatch = {row[0]: (row[1], row[2]) for row in outbox_dispatch_rows}
+    return {
+        "event_rows": event_rows, "inbox_rows": inbox_rows, "shared_identity_counts": shared_identity_counts,
+        "room": room, "session": session, "outbox_dispatch": outbox_dispatch,
+    }
+
+
+def _require_conversation_identity_facts(
+    facts: dict[str, Any], *, seeded: dict[str, Any], label: str,
+) -> None:
+    """核對一組對話收件查核事實（還原後或重播後皆可共用）的主線事件完整身分、兩種序號、
+    內容摘要、收件帳號關聯與 room/session 實際綁定；缺列、換序、重複、錯誤關聯或綁定被
+    改值（即使 id 不變）皆觸發 StartupError。
+
+    `_verify_conversation_restore_identity` 與 `_verify_conversation_replay_integrity` 共用同一入口，
+    使重播後也以與還原後相同的穩定鍵深度核對，而非只比對事件與 outbox 的 id 集合。
+    """
+    messages = seeded["messages"]
+    require(len(facts["event_rows"]) == len(messages), f"{label}對話主線事件筆數不符")
+    for position, (message, row) in enumerate(zip(messages, facts["event_rows"]), start=1):
+        expected = (
+            message["event_id"], seeded["thread_id"], seeded["session_id"], message["inbox_event_id"],
+            seeded["account_id"], position, position, message["content_hash"],
+        )
+        require(row == expected, f"{label}第{position}則對話收件事件識別、序號或內容摘要不符")
+        require(
+            facts["outbox_dispatch"].get(message["event_id"]) == (0, None),
+            f"{label}第{position}則對話回覆派送狀態已變動（dispatch_attempts/published_at 非未派送）",
+        )
+    inbox_by_id = {row[0]: row for row in facts["inbox_rows"]}
+    for message in messages:
+        row = inbox_by_id.get(message["inbox_event_id"])
+        require(
+            row == (message["inbox_event_id"], seeded["account_id"], "PROCESSED", message["source_event_id"]),
+            f"{label}收件帳號關聯或狀態不符",
+        )
+    require(
+        facts["room"] == (seeded["thread_id"], seeded["account_id"], "WEB", seeded["conversation_id"]),
+        f"{label}對話房間綁定（主線、帳號或外部識別碼）不符",
+    )
+    require(
+        facts["session"] == (
+            seeded["thread_id"], seeded["conversation_id"], seeded["account_id"], "WEB",
+            seeded["session_id"], "ACTIVE",
+        ),
+        f"{label}對話連線綁定（主線、房間、帳號或外部識別碼）不符",
+    )
+
+
+def _verify_conversation_restore_identity(
+    conn: Any, *, tenant_id: str, seeded: dict[str, Any], label: str,
+) -> dict[str, Any]:
+    """核對單一租戶還原後對話收件逐筆（依 sequence 排序）完整身分、兩種序號、內容摘要、
+    帳號關聯與 room/session 實際綁定；缺列、換序、重複、錯誤關聯或綁定竄改皆觸發 StartupError。
+
+    正式演練（`run_rehearsal` 的 `step_verify_conversation`）與反例測試共用同一入口；
+    反例測試以替身查核輸入置換 `_fetch_conversation_restore_facts`，證明每個缺陷維度都會被此函式攔下。
+    """
+    facts = _fetch_conversation_restore_facts(conn, tenant_id=tenant_id, seeded=seeded)
+    _require_conversation_identity_facts(facts, seeded=seeded, label=f"{label} 還原後")
+    for message in seeded["messages"]:
+        require(
+            facts["shared_identity_counts"].get(message["source_event_id"]) == 1,
+            f"{label} 不得查見其他租戶共用帳號與來源識別碼下的對話收件",
+        )
+    return facts
+
+
+def _fetch_conversation_replay_facts(conn: Any, *, tenant_id: str, seeded: dict[str, Any]) -> dict[str, Any]:
+    """重播後單一租戶對話主線事件、room/session 綁定、收件關聯與回覆派送身分序列的唯讀查核事實，
+    供 `_verify_conversation_replay_integrity` 核對。沿用與還原查核相同的全欄位事實入口，使同一
+    識別碼下的內容、序號或綁定被竄改，而不只是事件／outbox 的 id 集合被新增、遺漏或替換，也能被攔下。
+    """
+    identity_facts = _fetch_conversation_restore_facts(conn, tenant_id=tenant_id, seeded=seeded)
+    outbox_ids = {
+        row[0] for row in conn.execute(
+            "SELECT id::text FROM outbox_event WHERE tenant_id = %s AND aggregate_id = %s",
+            (tenant_id, seeded["thread_id"]),
+        ).fetchall()
+    }
+    return {**identity_facts, "outbox_ids": outbox_ids}
+
+
+def _verify_conversation_replay_integrity(
+    conn: Any, *, tenant_id: str, seeded: dict[str, Any], label: str,
+) -> dict[str, Any]:
+    """核對兩次重播後對話主線事件完整身分、兩種序號、內容摘要、收件關聯、room/session 綁定
+    與回覆派送身分序列，未被新增、遺漏、換序、等量替換或同 id 下的內容竄改；任一差異即觸發
+    StartupError。
+
+    正式演練與反例測試共用同一入口；反例測試以替身查核輸入置換 `_fetch_conversation_replay_facts`。
+    """
+    facts = _fetch_conversation_replay_facts(conn, tenant_id=tenant_id, seeded=seeded)
+    _require_conversation_identity_facts(facts, seeded=seeded, label=f"{label} 兩次重播後")
+    expected_event_ids = [message["event_id"] for message in seeded["messages"]]
+    require(
+        facts["outbox_ids"] == set(expected_event_ids),
+        f"{label} 兩次重播後對話回覆派送事件被新增、遺漏或替換",
+    )
+    return facts
+
+
 def _prepare_source(config: dict[str, dict[str, str]]):
     sys.addaudithook(offline)
     import psycopg
@@ -1126,6 +1428,7 @@ def _prepare_source(config: dict[str, dict[str, str]]):
         "publication": {},
         "notification": {},
         "billing": {},
+        "conversation": {},
         "source_snapshot": {},
         "target_snapshot": {},
         "backup": {},
@@ -1491,6 +1794,12 @@ def _prepare_source(config: dict[str, dict[str, str]]):
                     )
                 state["billing"] = {"business_key": billing_key, "tenant_a": billing_a, "tenant_b": billing_b}
 
+                # 3g. 對話收件（正式 receive_verified_text_inbound 入口，雙租戶共用同一帳號與來源識別碼）
+                state["conversation"] = {
+                    "tenant_a": _seed_conversation_inbound(app_conn, tenant_id=tenant_a, label="tenant-a", now=T_DISPATCH),
+                    "tenant_b": _seed_conversation_inbound(app_conn, tenant_id=tenant_b, label="tenant-b", now=T_DISPATCH),
+                }
+
                 # 僅用來源建立時的識別與排程，核對資料不寫入演練報告。
                 due = datetime.fromisoformat(T_RECONCILE_DUE)
                 deadline = datetime.fromisoformat(T_DEADLINE)
@@ -1821,7 +2130,64 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
 
     billing_replay_result = steps.run("verify_billing_restore_and_replay", "database", step_verify_billing)
 
-    # 10. 程序重啟後對 UNKNOWN 先唯讀查核（只連 target_db，全新服務實例）
+    # 10. 還原後逐筆核對對話收件投影（inbox、thread、session、event 及關聯識別碼），
+    #     並以新連線對同主線兩筆訊息各自的來源事件重播兩次驗證冪等、無新增 canonical event 或重複回覆派送
+    def step_verify_conversation() -> dict[str, Any]:
+        from services.conversations.ingress import receive_verified_text_inbound
+
+        conversation_state = state["conversation"]
+        tenant_a, tenant_b = state["tenants"]["tenant_a"], state["tenants"]["tenant_b"]
+        replay_outcomes: dict[str, list[str]] = {"tenant_a": [], "tenant_b": []}
+
+        with db.connect(target_app_dsn) as conn:
+            for label, tenant_id in (("tenant_a", tenant_a), ("tenant_b", tenant_b)):
+                seeded = conversation_state[label]
+                with db.tenant_transaction(conn, tenant_id):
+                    _verify_conversation_restore_identity(conn, tenant_id=tenant_id, seeded=seeded, label=label)
+
+            for label, tenant_id in (("tenant_a", tenant_a), ("tenant_b", tenant_b)):
+                seeded = conversation_state[label]
+                for message in seeded["messages"]:
+                    for replay_now in (T_REPLAY_1, T_REPLAY_2):
+                        with db.connect(target_app_dsn) as replay_conn:
+                            verifier = _build_text_verifier(
+                                tenant_id=tenant_id, account_id=seeded["account_id"],
+                                thread_id=seeded["thread_id"], conversation_id=seeded["conversation_id"],
+                                session_id=seeded["session_id"], actor_id=REHEARSAL_ACTOR,
+                                source_event_id=message["source_event_id"], text=message["text"], now=T_DISPATCH,
+                            )
+                            acks: list[str] = []
+                            result = receive_verified_text_inbound(
+                                replay_conn, verifier=verifier,
+                                raw_event={"opaque": f"rehearsal-conversation-{label}-replay"},
+                                resolver=_NoOpContinuationResolver(), inbox_event_id=str(uuid4()),
+                                processed_at=replay_now, acknowledge=lambda r: acks.append(r.outcome),
+                                event_id=str(uuid4()), canonical_projection=True,
+                            )
+                        require(result.receipt.outcome == "DUPLICATE" and acks == ["DUPLICATE"],
+                                f"{label} 重播來源事件 {message['source_event_id']} 應回傳 DUPLICATE")
+                        require(result.receipt.inbox_event_id == message["inbox_event_id"],
+                                f"{label} 重播改變了原收件識別碼")
+                        replay_outcomes[label].append(result.receipt.outcome)
+
+                with db.tenant_transaction(conn, tenant_id):
+                    _verify_conversation_replay_integrity(conn, tenant_id=tenant_id, seeded=seeded, label=label)
+
+        return {
+            "source_event_ids": [CONVERSATION_SOURCE_EVENT_ID, CONVERSATION_SOURCE_EVENT_ID_2],
+            "tenant_a_event_ids": [m["event_id"] for m in conversation_state["tenant_a"]["messages"]],
+            "tenant_b_event_ids": [m["event_id"] for m in conversation_state["tenant_b"]["messages"]],
+            "replay_outcomes": replay_outcomes,
+            "replay_kept_original_no_new_event": True,
+            "replay_no_duplicate_dispatch": True,
+            "cross_tenant_isolated": True,
+        }
+
+    conversation_replay_result = steps.run(
+        "verify_conversation_projection_restore_and_replay", "database", step_verify_conversation,
+    )
+
+    # 11. 程序重啟後對 UNKNOWN 先唯讀查核（只連 target_db，全新服務實例）
     def step_restart_reconcile() -> dict[str, Any]:
         recorder.phase = "restart_first_check"
         tenant_a = state["tenants"]["tenant_a"]
@@ -1988,7 +2354,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
 
     steps.run("restart_reconcile_first_check", "database_and_provider_mock", step_restart_reconcile)
 
-    # 11 & 12. 兩次重播反例
+    # 12 & 13. 兩次重播反例
     steps.run(
         "restart_replay_1", "database_and_provider_mock",
         lambda: _run_replay_checks(
@@ -2006,7 +2372,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
         ),
     )
 
-    # 13. 驗證全體不變條件與租戶 B 未受影響
+    # 14. 驗證全體不變條件與租戶 B 未受影響
     def step_verify_invariants() -> dict[str, Any]:
         for phase in ("restart_first_check", "replay_1", "replay_2"):
             require(recorder.count(phase=phase, kind="WRITE") == 0, f"{phase} 期間出現重複外部寫入")
@@ -2147,6 +2513,12 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
             "tenant_a": _billing_tenant_report("tenant_a", restored_fees_a, final_fees_a),
             "tenant_b": _billing_tenant_report("tenant_b", restored_fees_b, final_fees_b),
             "replay": billing_replay_result,
+        },
+        "conversation": {
+            "source_event_ids": [CONVERSATION_SOURCE_EVENT_ID, CONVERSATION_SOURCE_EVENT_ID_2],
+            "tenant_a": state["conversation"]["tenant_a"],
+            "tenant_b": state["conversation"]["tenant_b"],
+            "replay": conversation_replay_result,
         },
         "operations": {
             "booking": {
