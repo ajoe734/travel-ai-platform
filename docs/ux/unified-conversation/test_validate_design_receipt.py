@@ -1018,6 +1018,121 @@ class TestValidateDesignReceipt(unittest.TestCase):
                 self.assertNotIn("INVALID_EXTERNAL_URL", _error_codes(report))
                 self.assertEqual(report["external_links"][0]["url"], good_url)
 
+    def test_access_conditions_rejects_lone_surrogate_without_crash_or_echo(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-13: access_conditions passed _check_required_text
+        # (merely non-empty, non-placeholder) and was then echoed verbatim into
+        # report["external_links"], so a lone UTF-16 surrogate code point (e.g. from a
+        # JSON `\ud800` escape with no matching low surrogate) slipped through as
+        # "valid" and crashed report serialisation downstream with UnicodeEncodeError.
+        bad_values = [
+            "合成存取條件\ud800孤立高代理碼",
+            "合成存取條件\udfff孤立低代理碼",
+        ]
+        for bad_value in bad_values:
+            with self.subTest(bad_value=repr(bad_value)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["access_conditions"] = bad_value
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+
+                self.assertEqual(report["status"], "REJECTED")
+                located = [
+                    err
+                    for err in report["errors"]
+                    if err["code"] == "INVALID_EXTERNAL_ACCESS_CONDITIONS"
+                ]
+                self.assertEqual(len(located), 1)
+                self.assertEqual(located[0]["location"], "deliverables[2].access_conditions")
+                # The raw (unencodable) value must never be echoed back.
+                self.assertNotIn("access_conditions", located[0].get("details", {}))
+                self.assertNotIn(bad_value, located[0]["message"])
+
+                self.assertEqual(len(report["external_links"]), 1)
+                self.assertIsNone(report["external_links"][0]["access_conditions"])
+
+                # Serialising with the same options as --json must not raise
+                # UnicodeEncodeError (the original bug for the lone-surrogate case).
+                json.dumps(report, ensure_ascii=False).encode("utf-8")
+                vdr.format_report_text(report).encode("utf-8")
+
+    def test_access_conditions_cli_rejects_lone_surrogate_without_crash_in_text_and_json(
+        self,
+    ) -> None:
+        bad_values = [
+            "合成存取條件\ud800孤立高代理碼",
+            "合成存取條件\udfff孤立低代理碼",
+        ]
+        for bad_value in bad_values:
+            with self.subTest(bad_value=repr(bad_value)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["access_conditions"] = bad_value
+
+                for extra_args in (["--json"], []):
+                    proc = subprocess.run(
+                        [sys.executable, str(MODULE_PATH), "-", "--repo-root", str(root), *extra_args],
+                        input=json.dumps(receipt),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                    self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+                    self.assertNotIn("UnicodeEncodeError", proc.stdout + proc.stderr)
+                    self.assertTrue(proc.stdout, "CLI must still emit a structured report")
+
+                proc_json = subprocess.run(
+                    [sys.executable, str(MODULE_PATH), "-", "--repo-root", str(root), "--json"],
+                    input=json.dumps(receipt),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                cli_report = json.loads(proc_json.stdout)
+                self.assertEqual(cli_report["status"], "REJECTED")
+                self.assertIn("INVALID_EXTERNAL_ACCESS_CONDITIONS", _error_codes(cli_report))
+                self.assertIsNone(cli_report["external_links"][0]["access_conditions"])
+
+    def test_access_conditions_legit_traditional_chinese_and_non_bmp_remain_valid(self) -> None:
+        # Regression guard: legitimate Traditional Chinese text and an ordinary
+        # non-BMP code point (a single valid code point in a Python str, not a raw
+        # surrogate half) must keep their original VALID verdict and be echoed as-is.
+        good_values = [
+            "僅限具專案授權帳號於瀏覽器檢閱（合成範例，未連線驗證）",
+            "僅限授權帳號 🎉 檢閱（含非 BMP 表情符號）",
+        ]
+        for good_value in good_values:
+            with self.subTest(good_value=good_value), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["access_conditions"] = good_value
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                self.assertEqual(report["status"], "VALID_COMPLETE")
+                self.assertNotIn("INVALID_EXTERNAL_ACCESS_CONDITIONS", _error_codes(report))
+                self.assertEqual(report["external_links"][0]["access_conditions"], good_value)
+
+    def test_other_report_text_fields_with_lone_surrogate_do_not_crash_report(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-13 acceptance: a text field that is *not*
+        # individually validated for character class (unlike url/access_conditions)
+        # but is still echoed into the report's error details must not crash report
+        # serialisation either. root-level spec_version mismatch echoes the raw
+        # `actual` value into error["details"]; it must come back sanitised, not
+        # raise UnicodeEncodeError, and not silently swap the mismatch verdict.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            receipt["spec_version"] = "合成版本\ud800孤立代理碼"
+            report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+
+            self.assertEqual(report["status"], "REJECTED")
+            self.assertIn("SPEC_VERSION_MISMATCH", _error_codes(report))
+            mismatch = [e for e in report["errors"] if e["code"] == "SPEC_VERSION_MISMATCH"]
+            self.assertEqual(len(mismatch), 1)
+            self.assertNotIn("\ud800", mismatch[0]["details"]["actual"])
+
+            json.dumps(report, ensure_ascii=False).encode("utf-8")
+            vdr.format_report_text(report).encode("utf-8")
+
     def test_rejects_verified_status_with_gaps_and_journey_missing_mapped_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
