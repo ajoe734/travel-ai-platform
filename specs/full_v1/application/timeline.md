@@ -1482,3 +1482,29 @@ owner 續接可操作的 UI 範圍，不在缺少伺服器契約的情況下猜�
 > 更新 7 項既有測試的斷言與點擊序列以符合新的人工確認流程），未改動 `services/`／
 > `tests/db/`，沿用前輪已交 hosted CI 的 PG 測試結果。未跑瀏覽器／裝置實機、PostgreSQL、
 > 真實語音 Gateway／供應商、部署、hosted CI。
+>
+> 第二項（timeline_projection／access_controls 合法文字／逐字稿／可播放錄音正例）本輪重新
+> 核對：`DEV-FIX-5DD240EDEFDF6D2E` 已於本輪之前 merge（`2b8aaa5e30767db3cf84352cc06b4bb556969d23`），
+> 透過 `git merge origin/dev` 取得 `db/repository/conversation_content_repository.py`、
+> `services/conversations/content_access.py`、`db/migrations/0017_conversation_content.*.sql`。
+> 逐一確認 `content_access.read_text()`／`play_audio()` 本身可呼叫、`events[].content_ref`／
+> `content_hash` 與 `case.id`／`session.id` 已在既有投影齊備，足夠用戶端組出
+> `ContentKey`——但 `0017_conversation_content.up.sql` 的 `live_content` SELECT policy
+> （`conversation_content` 資料表 `FORCE ROW LEVEL SECURITY`）唯一允許路徑要求存在一筆
+> `conversation_content_grant`（綁定 `event_id`／`kind`／`actor_id`／`consent_id`，未撤銷且
+> 仍在有效期間）與對應的 `customer_consent`（`purpose` 須與呼叫端相同、`target_hash` 須等於
+> 實際內容雜湊）。全 repo 搜尋（`grep -rl conversation_content_grant`）確認：除了這份
+> migration 本身與 `tests/db/full_v1_conversations/test_conversation_content_access.py`
+> 測試自己手動插入的治具列之外，沒有任何程式碼會建立這張表的列；migration 注解本身寫明
+> 「由受信任的政策管理端核發及撤回」，是這份受管內容儲存層之外、尚未落地的另一個子系統。
+> 這代表不論本卡 `clients/full_v1/`／`services/application/http.py`／
+> `services/application/threads.py`／`services/workbench/*`／`services/execution/engine.py`
+> 怎麼接線、傳入什麼 `purpose`，在沒有核發授權的情況下，`read_text()`／`play_audio()` 對任何
+> 呼叫者都只會回傳 `None`——RLS 在沒有符合的 grant 列時無條件拒絕讀取，不是本卡接線可以繞過
+> 或補上的缺口，也不是本卡忘記接線；即使本卡在 write_scopes 內接上 HTTP／UI，目前也只能
+> 證明負例（未核發授權時安全回報不可讀、不假裝有內容），無法證明正例（授權核發後能正確顯示
+> 文字或播放錄音），因為這個環境裡從未有任何路徑核發過一筆有效的
+> `conversation_content_grant`。請 Supervisor 協調開立新任務（核發
+> `conversation_content_grant`／`customer_consent` 的政策管理端點，職責與既有
+> `DEV-FIX-5DD240EDEFDF6D2E`（受管內容持久化本身）不同），完成後列為本卡 `depends_on` 並
+> 重新分派，不在依賴未完成前反覆重送相同的已知缺口敘述。

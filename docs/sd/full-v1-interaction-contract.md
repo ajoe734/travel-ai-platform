@@ -764,6 +764,43 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      一律仍是 `FAILED`（沿用上一輪既有行為不受影響）。
      完整細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「修訂（接續第
      二十二輪）」節。
+- **v2.24 修訂**（接續第二十二輪，第二十三輪，Codex 獨審候選 `69c19db` 退修 1 項）：
+  1. P0：上一輪的 `leaseEvidenceUnconfirmedFailureStreak`（連續兩次 404 視為 `NO_CHANNEL`）
+     仍可被構造的序列繞過——重複的 `RESOURCE_NOT_FOUND` 本身無法獨立確認端點不存在或原鍵
+     成功，任何固定門檻都能用同一手法（`sed` 把既有回歸的模擬回應換成 404→404→false→true）
+     構造出反例：門檻在真正查到 `verified:false` 之前就先被觸發，誤放行 `return-to-ai`。不再
+     提高門檻次數，改為徹底移除 404 次數門檻：`leaseEvidenceOutcome()` 的 404 一律與逾時／
+     5xx／網路同一處理（`FAILED`），任意次數都保留 `pendingLeaseAttempt` 與人工摘要，只有
+     `verified:true` 才自動續辦一次。`release` 因此可能永遠查不到 `verified:true`（端點未
+     部署）；`maybeContinueWork()` 改為此時與既有 `claim` 走同一條人工確認路徑
+     （`awaitingConfirmation`，新增 `confirm-return-to-ai`／`abandon-return-to-ai`），不再
+     讓「弱證據吻合＋查無法證實端點不存在」直接自動送出真正的 `work.return-to-ai` 寫入；一旦
+     真的查到 `verified:true`，仍用強證據略過確認直接續辦，維持 release 既有自動續辦行為。
+     完整細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「修訂（接續第
+     二十二輪，第二十三輪）」節。
+  2. timeline_projection／access_controls 的合法文字／逐字稿／可播放錄音正例：
+     `DEV-FIX-5DD240EDEFDF6D2E`（`db/repository/conversation_content_repository.py`、
+     `services/conversations/content_access.py`、`db/migrations/0017_conversation_content.*`）
+     已於本輪之前 merge（`2b8aaa5`），本卡 worktree 已透過 `git merge origin/dev` 取得。重新
+     逐一核對：`content_access.read_text()`／`play_audio()` 本身可呼叫，但
+     `0017_conversation_content.up.sql` 的 `live_content` SELECT policy（`FORCE ROW LEVEL
+     SECURITY`）唯一允許路徑要求存在一筆 `conversation_content_grant`（綁定
+     `event_id`／`kind`／`actor_id`／`consent_id`，且未撤銷、仍在有效期間）與對應的
+     `customer_consent`（`purpose` 須與呼叫端傳入值相同、`target_hash` 須等於實際內容雜湊）。
+     全repo（`grep -rl conversation_content_grant`）搜尋確認：除了這份 migration 本身與
+     `tests/db/full_v1_conversations/test_conversation_content_access.py`（測試自己手動插入
+     的治具列）之外，沒有任何程式碼會建立 `conversation_content_grant` 列——migration
+     注解本身也寫明這是「由受信任的政策管理端核發及撤回」，是這份受管內容儲存層之外、
+     尚未落地的另一個子系統。這代表不論本卡用戶端／HTTP 層怎麼接線、傳入什麼 `purpose`，
+     在沒有核發授權的情況下，`read_text()`／`play_audio()` 對任何呼叫者都只會回傳 `None`
+     （RLS 在沒有符合的 grant 列時無條件拒絕讀取，不是本卡接線可以繞過或補上的缺口）。
+     這不是本卡 `write_scopes`（`clients/full_v1/`、`services/application/http.py`、
+     `services/application/threads.py`、`services/workbench/*`、`services/execution/
+     engine.py`）能處理的工作台／執行層問題，是另一個尚未存在、職責與既有
+     `DEV-FIX-5DD240EDEFDF6D2E` 不同的授權核發子系統；請 Supervisor 協調開立新任務（核發
+     `conversation_content_grant`／`customer_consent` 的政策管理端點），完成後將其列為本卡
+     `depends_on` 並重新分派，屆時才能實際驗證正例（目前即使接上 HTTP／UI，也只能證明負例
+     ──未核發授權時安全回報不可讀，無法證明授權核發後能正確顯示文字或播放錄音）。
 
 ### human_workflow 與 AI 恢復邊界
 
