@@ -166,9 +166,10 @@ def holdout_report(refs, run_id, simulated):
                                       "isolation_metrics")}
     excerpt.update(holdout_ref=refs["holdout"], image_digest_ref=refs["image_digest"],
                    retrieval_metrics={"mrr": report["retrieval_metrics"]["mrr"]},
-                   answer_metrics={"citation_correctness": report["answer_metrics"]["citation_correctness"]},
+                   answer_metrics=report["answer_metrics"],
                    telemetry_metrics={k: report["telemetry_metrics"][k]
-                                      for k in ("query_latency_ms", "cost_per_1k_queries")})
+                                      for k in ("query_latency_ms", "cost_per_1k_queries",
+                                                "index_update_lag_ms", "resources")})
     refs.update({k: voice.holdout_measurement_ref(k, excerpt) for k in voice.HOLDOUT_MEASUREMENTS})
     return excerpt
 

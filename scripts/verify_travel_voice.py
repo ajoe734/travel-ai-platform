@@ -117,8 +117,11 @@ refs.thread_denial、refs.dataset_denial，negative_result_ref 對 refs.negative
 ragflow_measurements 另填 holdout_report。holdout_ref、image_digest_ref 分別對應
 refs.holdout、refs.image_digest，兩者為不同的證據識別碼。其餘欄位從
 scripts/ragflow_holdout.py 的 evaluate_holdout 報告原樣摘錄 schema_version、
-data_source、coverage、gate，以及 retrieval_metrics.mrr、answer_metrics.citation_correctness、
-telemetry_metrics 的 query_latency_ms 與 cost_per_1k_queries、完整 isolation_metrics。
+data_source、coverage、gate，以及 retrieval_metrics.mrr、完整 isolation_metrics。
+answer_metrics 恰含 citation_correctness、abstention、conflict_detection，三類分母合計
+等於完整查詢數，拒答與衝突樣本均不可為零。telemetry_metrics 恰含 query_latency_ms、
+cost_per_1k_queries、index_update_lag_ms、resources，更新延遲須有樣本，資源三項均須有值。
+此處只核對摘錄前後一致，不判定各項比率、延遲或資源用量是否達標。
 refs 的 quality、latency、cost、isolation 由 holdout_measurement_ref 依項目名稱與
 整份摘錄計算，僅供核對內容一致性。成本按其獨立查詢量計算。observations_run_id 對應收據 run_id，標註集 ID
 須去識別。只收完整且通過的非空樣本。實測申報須人工標註與固定版引擎紀錄，
@@ -150,7 +153,11 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN
-from scripts.ragflow_holdout import SCHEMA_VERSION as HOLDOUT_SCHEMA_VERSION, percentile_linear
+from scripts.ragflow_holdout import (
+    RESOURCE_REQUIRED_FIELDS,
+    SCHEMA_VERSION as HOLDOUT_SCHEMA_VERSION,
+    percentile_linear,
+)
 from services.source_context.model import STATIC
 from services.ops.retirement import RetirementEvidence, assess_retirement_inventory
 
@@ -1470,6 +1477,33 @@ def valid_quality(mrr, citation, count, source, hits):
     )
 
 
+def valid_abstention_conflict(answer, count, excluded, source):
+    """每筆查詢恰屬引用、拒答或衝突其中一類，誤判分母為其餘類別之和。"""
+    cited = answer["citation_correctness"]["denominator"]
+    abstention = answer["abstention"]
+    conflict = answer["conflict_detection"]
+    n, correct, over = (abstention[k] for k in (
+        "denominator", "numerator", "false_abstention_count"))
+    m, detected, false = (conflict[k] for k in (
+        "denominator", "numerator", "false_positive_count"))
+    leaked = abstention["no_answer_queries_with_retrieval_hits"]
+    return (
+        all(type(v) is int for v in (n, correct, over, m, detected, false))
+        and n == len(excluded) and n > 0 and m > 0 and cited + n + m == count
+        and 0 <= correct <= n and 0 <= over <= cited + m
+        and 0 <= detected <= m and 0 <= false <= cited + n
+        and isinstance(leaked, list) and len(set(leaked)) == len(leaked)
+        and set(leaked) <= set(excluded)
+        and exact_snapshot(abstention, numerator=correct, denominator=n, value=correct / n,
+                           false_abstention_count=over, false_abstention_denominator=cited + m,
+                           false_abstention_rate=over / (cited + m),
+                           no_answer_queries_with_retrieval_hits=leaked, data_source=source)
+        and exact_snapshot(conflict, numerator=detected, denominator=m, value=detected / m,
+                           false_positive_count=false, false_positive_denominator=cited + n,
+                           false_positive_rate=false / (cited + n), data_source=source)
+    )
+
+
 def valid_latency(metric, count, source):
     low, median, p95, high = values = [metric[k] for k in ("min_ms", "p50_ms", "p95_ms", "max_ms")]
     if not (all(map(nonnegative_number, values)) and low <= median <= p95 <= high
@@ -1514,6 +1548,22 @@ def valid_cost(metric, source):
                           data_source=source)
 
 
+def valid_index_lag(metric, source):
+    n = metric["sample_count"]
+    median, p95, high = values = [metric[k] for k in ("p50_ms", "p95_ms", "max_ms")]
+    return (type(n) is int and n > 0 and all(map(nonnegative_number, values))
+            and median <= p95 <= high
+            and exact_snapshot(metric, status="available", available=True, sample_count=n,
+                               p50_ms=median, p95_ms=p95, max_ms=high, data_source=source))
+
+
+def valid_resources(metric, source):
+    usage = {k: metric[k] for k in RESOURCE_REQUIRED_FIELDS}
+    return (all(map(nonnegative_number, usage.values()))
+            and exact_snapshot(metric, status="available", available=True, **usage,
+                               missing_fields=[], data_source=source))
+
+
 def valid_isolation(isolation, count, source):
     hits = isolation["cross_tenant_hits"]
     retrieved = hits["retrieval_total_hits"]
@@ -1539,13 +1589,19 @@ def valid_holdout_metrics(report, count, source):
         isolation = report["isolation_metrics"]
         return (
             type(count) is int and count > 0 and isinstance(source, dict)
-            and set(retrieval) == {"mrr"} and set(answer) == {"citation_correctness"}
-            and set(telemetry) == {"query_latency_ms", "cost_per_1k_queries"}
+            and set(retrieval) == {"mrr"}
+            and set(answer) == {"citation_correctness", "abstention", "conflict_detection"}
+            and set(telemetry) == {"query_latency_ms", "cost_per_1k_queries",
+                                   "index_update_lag_ms", "resources"}
             and valid_isolation(isolation, count, source)
             and valid_quality(retrieval["mrr"], answer["citation_correctness"], count, source,
                               isolation["cross_tenant_hits"])
+            and valid_abstention_conflict(
+                answer, count, retrieval["mrr"]["excluded_no_answer_query_ids"], source)
             and valid_latency(telemetry["query_latency_ms"], count, source)
             and valid_cost(telemetry["cost_per_1k_queries"], source)
+            and valid_index_lag(telemetry["index_update_lag_ms"], source)
+            and valid_resources(telemetry["resources"], source)
         )
     except (KeyError, TypeError, OverflowError):
         return False

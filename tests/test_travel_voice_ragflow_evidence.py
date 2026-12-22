@@ -142,6 +142,10 @@ CITATION = "answer_metrics.citation_correctness"
 LATENCY = "telemetry_metrics.query_latency_ms"
 COST = "telemetry_metrics.cost_per_1k_queries"
 HITS = "isolation_metrics.cross_tenant_hits"
+ABSTENTION = "answer_metrics.abstention"
+CONFLICT = "answer_metrics.conflict_detection"
+LAG = "telemetry_metrics.index_update_lag_ms"
+RESOURCES = "telemetry_metrics.resources"
 
 
 def section(receipt, path):
@@ -149,7 +153,8 @@ def section(receipt, path):
     return receipt["holdout_report"][group][key]
 
 
-@pytest.mark.parametrize("path", [MRR, CITATION, LATENCY, COST, HITS])
+@pytest.mark.parametrize("path", [MRR, CITATION, LATENCY, COST, HITS,
+                                  ABSTENTION, CONFLICT, LAG, RESOURCES])
 def test_detached_metric_source(tmp_path, receipt, path):
     section(receipt, path)["data_source"]["observations_run_id"] = "other-run"
     rebind(receipt)
@@ -183,6 +188,8 @@ def test_contradiction_even_with_recomputed_refs(tmp_path, receipt, path, field,
 @pytest.mark.parametrize("path,field", [
     (MRR, "value"), (CITATION, "value"), (LATENCY, "p95_ms"),
     (COST, "total_cost_usd"), (HITS, "total_cross_tenant_hits"),
+    (ABSTENTION, "false_abstention_rate"), (CONFLICT, "value"),
+    (LAG, "max_ms"), (RESOURCES, "cpu_cores_peak"),
 ])
 def test_nonfinite_metric(tmp_path, receipt, path, field):
     section(receipt, path)[field] = float("inf")
@@ -353,3 +360,219 @@ def test_impossible_latency_bounds(samples, field, value):
     metric = generated_latency(samples)
     metric[field] = value
     assert not valid_latency(metric, len(samples), metric["data_source"])
+
+
+NEW_METRICS = (ABSTENTION, CONFLICT, LAG, RESOURCES)
+
+
+@pytest.mark.parametrize("paths", [*((path,) for path in NEW_METRICS), NEW_METRICS])
+def test_missing_new_metric_after_rebinding(tmp_path, receipt, paths):
+    for path in paths:
+        group, key = path.split(".")
+        del receipt["holdout_report"][group][key]
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("group,key", [("answer_metrics", "faithfulness"),
+                                       ("telemetry_metrics", "throughput")])
+def test_extra_metric_after_rebinding(tmp_path, receipt, group, key):
+    receipt["holdout_report"][group][key] = {}
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+# 共用測資為 12 筆查詢：引用 7、拒答 4、衝突 1。
+def test_shared_answer_denominators(receipt):
+    assert [section(receipt, p)["denominator"] for p in (CITATION, ABSTENTION, CONFLICT)] == [7, 4, 1]
+    assert section(receipt, ABSTENTION)["false_abstention_denominator"] == 8
+    assert section(receipt, CONFLICT)["false_positive_denominator"] == 11
+
+
+@pytest.mark.parametrize("path,field,value", [
+    (path, field, value)
+    for path, fields in (
+        (ABSTENTION, ("numerator", "denominator", "false_abstention_count",
+                      "false_abstention_denominator")),
+        (CONFLICT, ("numerator", "denominator", "false_positive_count",
+                    "false_positive_denominator")),
+        (LAG, ("sample_count",)),
+    )
+    for field in fields for value in (99, -1, True, 1.0, "1", None)
+    if (path, value) != (LAG, 99)
+] + [
+    (path, field, value)
+    for path, fields in ((LAG, ("p50_ms", "p95_ms", "max_ms")),
+                         (RESOURCES, ("cpu_cores_peak", "ram_gib_peak", "disk_gib_used")))
+    for field in fields for value in (-1, True, "1", None)
+] + [
+    (ABSTENTION, "value", 0.5), (ABSTENTION, "value", 1), (ABSTENTION, "value", None),
+    (ABSTENTION, "false_abstention_rate", 0.1), (ABSTENTION, "false_abstention_rate", None),
+    (CONFLICT, "value", 0.5), (CONFLICT, "value", None),
+    (CONFLICT, "false_positive_rate", 0.1), (CONFLICT, "false_positive_rate", None),
+    (LAG, "sample_count", 0), (LAG, "available", 1), (LAG, "status", "missing"),
+    (RESOURCES, "available", False), (RESOURCES, "status", "partial"),
+    (RESOURCES, "missing_fields", ["cpu_cores_peak"]),
+])
+def test_new_metric_contradiction_after_rebinding(tmp_path, receipt, path, field, value):
+    section(receipt, path)[field] = value
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("path,count,total,rate", [
+    (ABSTENTION, "numerator", "denominator", "value"),
+    (ABSTENTION, "false_abstention_count", "false_abstention_denominator", "false_abstention_rate"),
+    (CONFLICT, "numerator", "denominator", "value"),
+    (CONFLICT, "false_positive_count", "false_positive_denominator", "false_positive_rate"),
+])
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_count_out_of_range_with_matching_rate(tmp_path, receipt, path, count, total, rate, offset):
+    metric = section(receipt, path)
+    value = -1 if offset < 0 else metric[total] + 1
+    metric.update({count: value, rate: value / metric[total]})
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("path", NEW_METRICS)
+def test_new_metric_fields_are_exact(tmp_path, receipt, path):
+    metric = section(receipt, path)
+    for field in list(metric):
+        value = metric.pop(field)
+        rebind(receipt)
+        reject(tmp_path, receipt, "invalid_holdout_metrics")
+        metric[field] = value
+    metric["extra"] = "unverified"
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+def set_answer_counts(receipt, cited, no_answer, conflict):
+    """一致改寫三類分母與比率，使案例只剩分類合計或樣本數的矛盾。"""
+    section(receipt, CITATION).update(numerator=cited, denominator=cited, value=1.0)
+    section(receipt, ABSTENTION).update(
+        numerator=no_answer, denominator=no_answer, value=1.0 if no_answer else None,
+        false_abstention_denominator=cited + conflict)
+    section(receipt, CONFLICT).update(
+        numerator=conflict, denominator=conflict, value=1.0 if conflict else None,
+        false_positive_denominator=cited + no_answer)
+
+
+def exclude_queries(receipt, excluded_count):
+    mrr = section(receipt, MRR)
+    ids = mrr["evaluated_query_ids"] + mrr["excluded_no_answer_query_ids"]
+    split = len(ids) - excluded_count
+    mrr.update(evaluated_query_ids=ids[:split], excluded_no_answer_query_ids=ids[split:],
+               denominator=split, value=mrr["numerator_sum"] / split)
+
+
+def test_zero_abstention_sample_after_rebinding(tmp_path, receipt):
+    exclude_queries(receipt, 0)
+    set_answer_counts(receipt, 11, 0, 1)
+    section(receipt, ABSTENTION)["no_answer_queries_with_retrieval_hits"] = []
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+def test_zero_conflict_sample_after_rebinding(tmp_path, receipt):
+    set_answer_counts(receipt, 8, 4, 0)
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("counts", [
+    (6, 4, 1), (7, 4, 2),  # 合計少於或多於 12 筆完整查詢。
+    (6, 5, 1), (8, 3, 1),  # 合計相符，但拒答分母不等於 4 筆 MRR 排除查詢。
+])
+def test_answer_denominators_disagree_with_queries(tmp_path, receipt, counts):
+    set_answer_counts(receipt, *counts)
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+def test_excluded_queries_disagree_with_abstention(tmp_path, receipt):
+    exclude_queries(receipt, 3)
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("path,field,value", [
+    (ABSTENTION, "false_abstention_denominator", 7),
+    (CONFLICT, "false_positive_denominator", 7),
+])
+def test_wrong_error_denominator_with_zero_rate(tmp_path, receipt, path, field, value):
+    metric = section(receipt, path)
+    assert metric[field] != value
+    metric[field] = value
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+def test_no_answer_retrieval_hits_stay_within_excluded(tmp_path, receipt):
+    mrr = section(receipt, MRR)
+    excluded, evaluated = mrr["excluded_no_answer_query_ids"], mrr["evaluated_query_ids"]
+    abstention = section(receipt, ABSTENTION)
+    for leaked in (excluded * 2, evaluated[:1], ["unknown"], [1], [[]], None, "", {},
+                   {excluded[0]: 1}):
+        abstention["no_answer_queries_with_retrieval_hits"] = leaked
+        rebind(receipt)
+        reject(tmp_path, receipt, "invalid_holdout_metrics")
+    for leaked in ([], list(excluded)):
+        abstention["no_answer_queries_with_retrieval_hits"] = leaked
+        rebind(receipt)
+        write(tmp_path / f"{KEY}.json", receipt)
+        assert run(tmp_path / "rows.json", 0)["structure_complete"]
+
+
+@pytest.mark.parametrize("p50,p95,high", [(300, 200, 400), (100, 500, 400), (500, 450, 400)])
+def test_index_lag_quantile_order(tmp_path, receipt, p50, p95, high):
+    section(receipt, LAG).update(p50_ms=p50, p95_ms=p95, max_ms=high)
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("path,update", [
+    # 低比率、零用量與極端延遲仍合乎契約，合格門檻待決，收證工具不代為判定。
+    (ABSTENTION, dict(numerator=0, value=0.0)),
+    (CONFLICT, dict(numerator=0, value=0.0)),
+    (LAG, dict(sample_count=1, p50_ms=0, p95_ms=0, max_ms=0)),
+    (RESOURCES, dict(cpu_cores_peak=0, ram_gib_peak=0.0, disk_gib_used=1e9)),
+])
+def test_consistent_values_do_not_imply_threshold(tmp_path, receipt, path, update):
+    section(receipt, path).update(update)
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    result = run(tmp_path / "rows.json", 0)
+    assert result["structure_complete"] and result["external_acceptance"] == "external_pending"
+
+
+def test_scored_failures_keep_consistent_counts(tmp_path):
+    """由正式計分器產生誤拒答、漏拒答與衝突誤報，摘錄仍須前後一致。"""
+    rows = bundle(tmp_path, True)
+    receipt = json.loads((tmp_path / f"{KEY}.json").read_text())
+    annotations, observations = build_synthetic_holdout()
+    observations["run_id"] = receipt["run_id"]
+    rows_by_id = {o["query_id"]: o for o in observations["observations"]}
+    answers = {k: o["answer"] for k, o in rows_by_id.items()}
+    kinds = {kind: [c["query_id"] for c in annotations["cases"]
+                    if (c["expect_no_answer"], c["expect_conflict"]) == flags]
+             for kind, flags in (("cited", (False, False)), ("none", (True, False)),
+                                 ("conflict", (False, True)))}
+    answers[kinds["none"][0]].update(abstained=False, conflict_detected=True)
+    rows_by_id[kinds["none"][1]]["retrieval"]["hits"] = rows_by_id[kinds["cited"][0]]["retrieval"]["hits"]
+    answers[kinds["cited"][0]].update(abstained=True, citations=[])
+    answers[kinds["conflict"][0]].update(conflict_detected=False)
+    report = evaluate_holdout(annotations, observations, require_pinned_engine=True)
+    excerpt = receipt["holdout_report"]
+    excerpt["answer_metrics"] = report["answer_metrics"]
+    excerpt["isolation_metrics"] = report["isolation_metrics"]
+    assert section(receipt, ABSTENTION)["numerator"] == 3
+    assert section(receipt, ABSTENTION)["no_answer_queries_with_retrieval_hits"] == [kinds["none"][1]]
+    assert section(receipt, ABSTENTION)["false_abstention_count"] == 1
+    assert section(receipt, CONFLICT)["numerator"] == 0
+    assert section(receipt, CONFLICT)["false_positive_count"] == 1
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    result = run(rows, 1)
+    assert result["structure_complete"] and result["external_acceptance"] == "external_pending"
