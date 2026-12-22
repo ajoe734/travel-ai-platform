@@ -8,7 +8,7 @@ project 固定 travel-ai-platform。整批使用同一隔離 tenant、環境與�
 supplier_test / production 搭配 real_provider，simulation 搭配 fixture。
 欄位採白名單，不接受未定義的來源聲明。收據另填 refs（各鍵為去識別的非空證據識別碼，見 REQUIRED_REFS）。
 release_matrix 的 refs.v1、refs.ucv 分別填與主清單同目錄的相對檔名。
-兩份 JSON 陣列依 full_v1_evidence 契約列出 60 筆 V1 與 12 筆 UCV，合併稽核。
+兩份 JSON 陣列依 full_v1_evidence 契約列出 60 筆 V1 與 12 筆 UCV，與七項主驗收合併稽核。
 UCV 須沿用本次旅程清單列與原收據。V1 實測申報沿用旅程環境與來源，047、060
 依共用實機規則，059 須有供應商範圍與四項操作。模擬旅程也不可免除上述外證欄位。
 V1 可用共用 CI 原始日誌或 JSON 收據，明列的 project、tenant_id、id、case
@@ -1665,7 +1665,7 @@ def read_release_rows(directory, ref, name):
     return rows, issues
 
 
-def check_release_matrix(refs, directory, sha, matrix, travel, scope):
+def check_release_matrix(refs, directory, sha, matrix, travel, main_rows, scope):
     rows = []
     issues = []
     for name in ("v1", "ucv"):
@@ -1675,7 +1675,10 @@ def check_release_matrix(refs, directory, sha, matrix, travel, scope):
     if issues:
         return issues
 
-    # 一起稽核，讓跨清單重複案例及同份收據的執行衝突也能被發現。
+    # UCV 只計發布列，稍後比對主清單摘要。七項主驗收保留所有申報，
+    # 接在發布列之後，避免改變 unknown_matrix_row 的列號。
+    rows.extend(row for row in main_rows if isinstance(row, dict)
+                and shared.present(row.get("id")) and row["id"] in REQUIRED_REFS)
     report = shared.audit(rows, sha, directory, matrix)
     issues.extend(f"unknown_matrix_row_{error['row']}" for error in report["errors"])
     claims = {row["id"]: row for row in rows}
@@ -1690,6 +1693,8 @@ def check_release_matrix(refs, directory, sha, matrix, travel, scope):
                 repeated.add("status_mismatch")
             issues.extend(f"{key}.{issue}" for issue in result["issues"] if issue not in repeated)
             continue
+        if key in REQUIRED_REFS:
+            continue  # 主驗收的收據與領域規則已由 verify 核對。
         row = claims[key]
         source = result["evidence"]
         if key.startswith("UCV-AT-"):
@@ -1764,7 +1769,7 @@ def verify(sha, manifest):
             checked.append(key)
     # 先核對所有主清單收據的原始摘要，再啟動第二次跨矩陣稽核。
     if release_refs is not None:
-        issues = check_release_matrix(release_refs, directory, sha, full_matrix, common, scope)
+        issues = check_release_matrix(release_refs, directory, sha, full_matrix | matrix, common, rows, scope)
         if issues:
             gaps["release_matrix"] = issues
             checked.remove("release_matrix")
