@@ -255,3 +255,30 @@ def test_shared_conflict_citations_are_counted_in_both_fields(tmp_path):
     assert section(receipt, CITATION)["duplicate_citation_count"] == 0
     result = run(rows, 1)
     assert result["structure_complete"] and result["external_acceptance"] == "external_pending"
+
+
+def test_mrr_exceeds_retrieval_hits_after_rebinding(tmp_path, receipt):
+    assert section(receipt, MRR)["numerator_sum"] == 8.0
+    section(receipt, HITS)["retrieval_total_hits"] = 1
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("total", [0.0, 0.5, 1.0])
+def test_mrr_within_one_hit_after_rebinding(tmp_path, receipt, total):
+    section(receipt, HITS)["retrieval_total_hits"] = 1
+    mrr = section(receipt, MRR)
+    mrr.update(numerator_sum=total, value=total / mrr["denominator"])
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    result = run(tmp_path / "rows.json", 0)
+    assert result["structure_complete"] and result["external_acceptance"] == "external_pending"
+
+
+def test_mrr_exceeds_evaluated_queries_after_rebinding(tmp_path, receipt):
+    mrr = section(receipt, MRR)
+    total = mrr["denominator"] + 1.0
+    section(receipt, HITS)["retrieval_total_hits"] = int(total)
+    mrr.update(numerator_sum=total, value=total / mrr["denominator"])
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
