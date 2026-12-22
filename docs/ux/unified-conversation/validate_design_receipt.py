@@ -620,8 +620,11 @@ def _check_local_export_path(
     Replaces unguarded `Path.resolve()` / `is_relative_to()` / `is_file()` / `stat()`
     calls: any invalid path (e.g. an embedded NUL byte) or filesystem-level failure
     (resolution loop, permission error, name-too-long, etc.) is rejected with a
-    stable error code instead of letting the underlying exception escape. Error
-    details never include the raw exception text, only the offending field value.
+    stable error code instead of letting the underlying exception escape. The
+    offending field's raw value is never echoed in the message or details: it may
+    contain unencodable code points (e.g. a lone surrogate) that would crash report
+    serialisation downstream, or content that must not be reflected back verbatim.
+    `location` already identifies which deliverable and field failed.
     """
     try:
         rel_path = Path(rel_path_str)
@@ -631,7 +634,6 @@ def _check_local_export_path(
                 "INVALID_LOCAL_DELIVERABLE_PATH",
                 location,
                 "本機匯出檔案路徑格式無效",
-                path=rel_path_str,
             )
         )
         return
@@ -641,8 +643,7 @@ def _check_local_export_path(
             _error(
                 "DELIVERABLE_PATH_ESCAPES_ROOT",
                 location,
-                f"本機匯出路徑必須為相對路徑：{rel_path_str}",
-                path=rel_path_str,
+                "本機匯出路徑必須為相對路徑",
             )
         )
         return
@@ -656,7 +657,6 @@ def _check_local_export_path(
                 "INVALID_LOCAL_DELIVERABLE_PATH",
                 location,
                 "本機匯出檔案路徑無法解析",
-                path=rel_path_str,
             )
         )
         return
@@ -666,8 +666,7 @@ def _check_local_export_path(
             _error(
                 "DELIVERABLE_PATH_ESCAPES_ROOT",
                 location,
-                f"本機匯出路徑超出 repo root：{rel_path_str}",
-                path=rel_path_str,
+                "本機匯出路徑超出 repo root",
             )
         )
         return
@@ -680,7 +679,6 @@ def _check_local_export_path(
                 "INVALID_LOCAL_DELIVERABLE_PATH",
                 location,
                 "本機匯出檔案無法查核（檔案系統錯誤）",
-                path=rel_path_str,
             )
         )
         return
@@ -690,8 +688,7 @@ def _check_local_export_path(
             _error(
                 "MISSING_LOCAL_DELIVERABLE_FILE",
                 location,
-                f"本機匯出檔案不存在：{rel_path_str}",
-                path=rel_path_str,
+                "本機匯出檔案不存在",
             )
         )
         return
@@ -704,7 +701,6 @@ def _check_local_export_path(
                 "INVALID_LOCAL_DELIVERABLE_PATH",
                 location,
                 "本機匯出檔案無法查核（檔案系統錯誤）",
-                path=rel_path_str,
             )
         )
         return
@@ -714,8 +710,7 @@ def _check_local_export_path(
             _error(
                 "EMPTY_LOCAL_DELIVERABLE_FILE",
                 location,
-                f"本機匯出檔案為空檔（0 bytes）：{rel_path_str}",
-                path=rel_path_str,
+                "本機匯出檔案為空檔（0 bytes）",
             )
         )
 
