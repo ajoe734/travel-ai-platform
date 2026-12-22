@@ -173,6 +173,29 @@ def holdout_report(refs, run_id, simulated):
     return excerpt
 
 
+def write_release_matrix(directory, matrix, rows):
+    # 即使旅程為模擬，實機與供應商專列仍用獨立合成收據測試正式欄位。
+    v1 = []
+    for key, spec in matrix.items():
+        if not key.startswith("V1-AT-"):
+            continue
+        case = f"tests/test_release.py::test_result[{key}]"
+        binding = dict(id=key, candidate_sha=SHA, case=case, run_id="release-run",
+                       environment="supplier_test", data_source="real_provider",
+                       tenant_id="tenant-a", project="travel-ai-platform", entry="release")
+        extra = {}
+        if key in shared.DEVICE_EVIDENCE:
+            binding.update(environment="device_test", data_source="physical device")
+            extra["external_evidence"] = list(shared.DEVICE_EVIDENCE[key])
+        if key == "V1-AT-059":
+            extra.update(account_scope="synthetic", operations=list(shared.EXTERNAL_OPERATIONS))
+        v1.append(dict(**binding, expected=spec["expected"], observed="synthetic observation",
+                       status="passed", receipt=f"{key}.json"))
+        write(directory / f"{key}.json", dict(**binding, **extra, log=f"{case} PASSED"))
+    write(directory / "v1.json", v1)
+    write(directory / "ucv.json", [row for row in rows if row["id"] in CASES])
+
+
 def bundle(directory, simulated=False):
     matrix = shared.read_matrix(require_index=True)
     rows = []
@@ -187,6 +210,8 @@ def bundle(directory, simulated=False):
                          observed="synthetic observation"))
         refs = {name: f"ref-{key}-{name}" for name in voice.REQUIRED_REFS.get(key, voice.UCV_REFS)}
         data = dict(**binding, refs=refs, log=f"{case} PASSED [100%]")
+        if key == "release_matrix":
+            refs.update(v1="v1.json", ucv="ucv.json")
         if key == "ragflow_measurements":
             data["holdout_report"] = holdout_report(refs, binding["run_id"], simulated)
         if key == "canary_recovery":
@@ -391,6 +416,7 @@ def bundle(directory, simulated=False):
                     resource_type=kind, target_tenant_ref=target, resource_ref=str(uuid4()),
                     negative_result_ref=refs["negative_result"], outcome="DENIED", leaked_records=0)
         write(directory / f"{key}.json", data)
+    write_release_matrix(directory, matrix, rows)
     write(directory / "rows.json", rows)
     return directory / "rows.json"
 
