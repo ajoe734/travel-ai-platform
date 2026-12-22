@@ -1856,8 +1856,8 @@ test('P0 human_workflow：claim 逾時後，伺服器端 lease-evidence 核對 v
   assert.equal(claimAttempts, 1, '不能重送 claim 本身');
   assert.equal(leaseEvidenceCalls.length, 1, '只在卡住的 claim 真的是我們自己記下 attempt 的那一筆時才查核');
   assert.deepEqual(leaseEvidenceCalls[0], { event_id: claimKey, kind: 'CLAIM',
-    attempt: { tenant_id: 'A', id: 'attempt-1' }, expected_epoch: 2 },
-    'lease-evidence 送出的 event_id／attempt／expected_epoch 必須是原本那次 claim 實際使用的值，不是查核當下另外猜的');
+    attempt_id: 'attempt-1', expected_epoch: 2 },
+    'lease-evidence 送出的 event_id／attempt_id／expected_epoch 必須是原本那次 claim 實際使用的值，不是查核當下另外猜的');
   assert.equal(takeOverCalls, 0, 'verified:true 只解除查核，不代表用戶端已核對是本人，仍需真人明確點擊確認才送出 work.take-over');
   assert.ok(x.e('threadApp').innerHTML.includes('confirm-take-over-btn'),
     '單次 recheck（不是既有弱證據機制要求的兩次）就應該呈現確認畫面，因為 lease-evidence 已經是伺服器端核對過的結果');

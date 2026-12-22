@@ -1016,7 +1016,14 @@ class InMemoryWorkbenchRepository:
         reason: str,
         now: str,
         at_takeover_snapshot: dict[str, Any] | None = None,
+        expected_thread: dict[str, Any] | None = None,
+        expected_attempt: dict[str, Any] | None = None,
+        expected_epoch: int | None = None,
     ) -> dict[str, Any]:
+        # 這個記憶體替身沒有 services/execution/engine.py 的 Thread 租約概念（lock_case_leases()
+        # 永遠查無租約列可核對），expected_thread／expected_attempt／expected_epoch 只接受不核對
+        # ——與正式 engine.take_over_work() 在完全無租約時「有預期值即拒絕」的行為不同，因為本
+        # 替身本來就不支援任何 Thread 租約場景；僅供無資料庫的 Work/Execution 流程單元測試使用。
         with self._lock:
             case = self._cases.get((tenant_id, case_id)) or self.seed_case(tenant_id, case_id)
             case["owner_revision"] += 1
@@ -1081,7 +1088,11 @@ class InMemoryWorkbenchRepository:
         source_reader: Callable[[], dict[str, Any]],
         ai_proposal: dict[str, Any],
         now: str,
+        expected_thread: dict[str, Any] | None = None,
+        expected_attempt: dict[str, Any] | None = None,
+        expected_epoch: int | None = None,
     ) -> dict[str, Any]:
+        # 同 take_over() 的說明：本替身無 Thread 租約概念，expected_* 只接受不核對。
         with self._lock:
             case = self._cases[(tenant_id, case_id)]
             takeover_rev = case["owner_revision"]

@@ -595,7 +595,7 @@ export function mount(doc, fetchSession, domains) {
     if (!kind || !attempt.attempt || !Number.isSafeInteger(attempt.expected_epoch)) return { outcome: 'NO_CHANNEL' };
     try {
       const result = await api.command(context, { group: 'thread', id: threadId }, { action: 'lease-evidence',
-        body: { event_id: attempt.key, kind, attempt: attempt.attempt, expected_epoch: attempt.expected_epoch } });
+        body: { event_id: attempt.key, kind, attempt_id: attempt.attempt.id, expected_epoch: attempt.expected_epoch } });
       return { outcome: result?.verified === true ? 'VERIFIED' : 'UNVERIFIED' };
     } catch (error) {
       return { outcome: 'FAILED', error };
@@ -699,7 +699,7 @@ export function mount(doc, fetchSession, domains) {
     // expected_lease：回報這筆續辦原本查核／送出那次 claim／release 當時使用的 Thread、
     // handoff attempt 與（送出後）結果 epoch，交 services/execution/engine.py 在 Work
     // 寫入鎖內核對目前租約是否仍是同一筆——不是只核對「目前 owner 剛好是誰」。
-    const expected_lease = { thread_id: continuation.threadId, attempt: continuation.attempt ?? null,
+    const expected_lease = { thread_id: continuation.threadId, attempt_id: continuation.attempt?.id ?? null,
       owner_epoch: continuation.fromEpoch + 1 };
     if (continuation.act === 'claim') await ui.submit(ui.state.token, 'take-over',
       { case_id: continuation.caseId, reason: continuation.reason, expected_lease });

@@ -57,7 +57,7 @@ def _request_thread(conn, x, actor):
 
 
 def test_lease_evidence_http_verifies_own_claim_and_return(conn, stores, app_database_url):
-    """claim／release 逾時後，用戶端用原本送出那次操作的 event_id／attempt／expected_epoch
+    """claim／release 逾時後，用戶端用原本送出那次操作的 event_id／attempt_id／expected_epoch
     查核，必須且只能得到「本次連線 session 已授權的 actor」真正完成的那一筆；用錯 event_id
     不得被目前狀態看起來像誰反推成功；release 一樣可查核。"""
     actor, x, _ = stores
@@ -83,7 +83,7 @@ def test_lease_evidence_http_verifies_own_claim_and_return(conn, stores, app_dat
 
     def evidence(event_id, kind, expected_epoch):
         return call(app, "POST", path + "lease-evidence", body={
-            "event_id": event_id, "kind": kind, "attempt": request.attempt, "expected_epoch": expected_epoch})
+            "event_id": event_id, "kind": kind, "attempt_id": request.attempt["id"], "expected_epoch": expected_epoch})
 
     status, result, _ = evidence(claim_id, "CLAIM", 3)
     assert status == 200 and result == {"verified": True, "state": "HUMAN_ACTIVE", "resulting_epoch": 4}
@@ -109,27 +109,29 @@ def test_lease_evidence_http_verifies_own_claim_and_return(conn, stores, app_dat
 
 def test_lease_evidence_http_rejects_malformed_requests(conn, stores, app_database_url):
     """HTTP 邊界先擋下不合格式的 lease-evidence 請求，不讓這些請求走到會改變交易狀態的
-    資料庫呼叫；跨租戶的 attempt 參照一律視為格式不符（attempt.tenant_id 必須等於呼叫端
-    自己的 context.tenant_id）。"""
-    actor, x, other = stores
+    資料庫呼叫。``attempt_id`` 只傳本地識別值（不是 ``{tenant_id, id}`` 參照）——body 任何
+    位置出現 "tenant_id" 鍵都會被 Application._untrusted() 當成偽造受信任上下文而整請求拒收
+    （見 services/application/http.py 的 _body()），伺服器端一律用 context.tenant_id 重組內部
+    參照，呼叫端無從、也不需要宣告一個不同的 tenant_id。"""
+    actor, x, _ = stores
     thread, request = _request_thread(conn, x, actor)
     runtime = ThreadRuntime(lambda: db.connect(app_database_url), lambda *_: True, "MOCK")
     app = Application(sessions=StaticSessionResolver({"merchant": login(x, actor)}), workbench=None, threads=runtime)
     path = f"/v1/threads/{thread}/lease-evidence"
 
     status, result, _ = call(app, "POST", path, body={
-        "event_id": uid(), "kind": "RESUME", "attempt": request.attempt, "expected_epoch": 2})
+        "event_id": uid(), "kind": "RESUME", "attempt_id": request.attempt["id"], "expected_epoch": 2})
     assert status == 400 and result["code"] == "INVALID_REQUEST"
 
     status, result, _ = call(app, "POST", path, body={"event_id": uid(), "kind": "CLAIM", "expected_epoch": 2})
     assert status == 400 and result["code"] == "INVALID_REQUEST"
 
     status, result, _ = call(app, "POST", path, body={
-        "event_id": uid(), "kind": "CLAIM", "attempt": ref(other, uid()), "expected_epoch": 2})
+        "event_id": uid(), "kind": "CLAIM", "attempt_id": "not-a-uuid", "expected_epoch": 2})
     assert status == 400 and result["code"] == "INVALID_REQUEST"
 
     status, result, _ = call(app, "POST", path, body={
-        "event_id": "not-a-uuid", "kind": "CLAIM", "attempt": request.attempt, "expected_epoch": 2})
+        "event_id": "not-a-uuid", "kind": "CLAIM", "attempt_id": request.attempt["id"], "expected_epoch": 2})
     assert status == 400 and result["code"] == "INVALID_REQUEST"
 
 
@@ -164,7 +166,7 @@ def test_lease_evidence_concurrent_reads_serialize_with_a_write(conn, stores, ap
     def read_claim_evidence(_):
         start_gate.wait(timeout=10)
         return call(app, "POST", path + "lease-evidence", body={
-            "event_id": claim_id, "kind": "CLAIM", "attempt": request.attempt, "expected_epoch": 3})[:2]
+            "event_id": claim_id, "kind": "CLAIM", "attempt_id": request.attempt["id"], "expected_epoch": 3})[:2]
 
     def send_release():
         start_gate.wait(timeout=10)
@@ -183,7 +185,7 @@ def test_lease_evidence_concurrent_reads_serialize_with_a_write(conn, stores, ap
     assert all(r == expected_claim_evidence for r in read_results)
 
     status, result, _ = call(app, "POST", path + "lease-evidence", body={
-        "event_id": return_id, "kind": "RETURN", "attempt": request.attempt, "expected_epoch": 4})
+        "event_id": return_id, "kind": "RETURN", "attempt_id": request.attempt["id"], "expected_epoch": 4})
     assert status == 200 and result == {"verified": True, "state": "AI_RESUME_PENDING", "resulting_epoch": 5}
 
 
@@ -350,26 +352,27 @@ def test_take_over_and_return_to_ai_without_any_thread_lease(conn, stores, app_d
     now = "2026-12-22T00:00:00+00:00"
     bogus_thread, bogus_attempt = ref(x, uid()), ref(x, uid())
 
-    before_case = case_repository.get_case(conn, tenant_id=tenant, case_id=x["case"])
-    before_work = work_repository.get_work(conn, tenant_id=tenant, work_id=x["work"])
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        before_case = case_repository.get_case(conn, tenant_id=tenant, case_id=x["case"])
+        before_work = work_repository.get_work(conn, tenant_id=tenant, work_id=x["work"])
 
-    with pytest.raises(PermissionError):
-        engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
-            new_owner=new_owner, reason="inbox", now=now,
-            expected_thread=bogus_thread, expected_attempt=bogus_attempt, expected_epoch=1)
-    # 只傳 expected_epoch（其餘省略）同樣必須拒絕——不是只有三者同時給出才核對。
-    with pytest.raises(PermissionError):
-        engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
-            new_owner=new_owner, reason="inbox", now=now, expected_epoch=1)
+        with pytest.raises(PermissionError):
+            engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
+                new_owner=new_owner, reason="inbox", now=now,
+                expected_thread=bogus_thread, expected_attempt=bogus_attempt, expected_epoch=1)
+        # 只傳 expected_epoch（其餘省略）同樣必須拒絕——不是只有三者同時給出才核對。
+        with pytest.raises(PermissionError):
+            engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
+                new_owner=new_owner, reason="inbox", now=now, expected_epoch=1)
 
-    # 拒絕時不得變動 Work 或 Case——沒有走到任何寫入分支。
-    assert case_repository.get_case(conn, tenant_id=tenant, case_id=x["case"]) == before_case
-    assert work_repository.get_work(conn, tenant_id=tenant, work_id=x["work"]) == before_work
+        # 拒絕時不得變動 Work 或 Case——沒有走到任何寫入分支。
+        assert case_repository.get_case(conn, tenant_id=tenant, case_id=x["case"]) == before_case
+        assert work_repository.get_work(conn, tenant_id=tenant, work_id=x["work"]) == before_work
 
-    # 未傳 expected_lease：既有無租約相容路徑維持不變，正常完成接手與交還。
-    taken = engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
-        new_owner=new_owner, reason="inbox", now=now)
-    assert taken["owner_revision"] == 1
+        # 未傳 expected_lease：既有無租約相容路徑維持不變，正常完成接手與交還。
+        taken = engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
+            new_owner=new_owner, reason="inbox", now=now)
+        assert taken["owner_revision"] == 1
 
     with pytest.raises(PermissionError):
         engine.return_work_to_ai(lambda: db.connect(app_database_url), tenant_id=tenant, case_id=x["case"],

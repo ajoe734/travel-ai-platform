@@ -265,21 +265,27 @@ class Application:
         claim／release 當時使用的 Thread、handoff attempt 與 owner_epoch，交
         services.execution.engine 在鎖內核對目前租約是否仍是同一筆，不是只核對
         「目前 owner 剛好是誰」。省略整個欄位時回傳全 None，維持既有呼叫端既有行為。
+
+        ``attempt_id`` 只傳本地識別值（不是 ``{tenant_id, id}`` 參照）：這個 attempt 一律屬於
+        呼叫端自己已驗證登入的 tenant（Thread handoff attempt 不可能跨租戶），伺服器端直接以
+        ``tenant_id`` 重組成內部參照，不信任、也不需要請求 body 自己宣告 tenant_id——body 任何
+        位置出現 "tenant_id" 鍵都會被 ``_untrusted()`` 當成偽造受信任上下文而整請求拒收
+        （見 ``_body()``），這個欄位因此不能、也不必是巢狀 dict。
         """
         lease = body.get("expected_lease")
         if lease is None:
             return None, None, None
         try:
-            if (not isinstance(lease, dict) or set(lease) != {"thread_id", "attempt", "owner_epoch"}
+            if (not isinstance(lease, dict) or set(lease) != {"thread_id", "attempt_id", "owner_epoch"}
                     or not isinstance(lease["thread_id"], str) or str(uuid.UUID(lease["thread_id"])) != lease["thread_id"]
                     or type(lease["owner_epoch"]) is not int or lease["owner_epoch"] < 1):
                 raise InvalidApplicationRequest("expected_lease 格式不符")
-            attempt = lease["attempt"]
-            if attempt is not None:
-                if (not isinstance(attempt, dict) or set(attempt) != {"tenant_id", "id"}
-                        or attempt["tenant_id"] != tenant_id
-                        or not isinstance(attempt["id"], str) or str(uuid.UUID(attempt["id"])) != attempt["id"]):
-                    raise InvalidApplicationRequest("expected_lease.attempt 格式不符")
+            attempt_id = lease["attempt_id"]
+            attempt = None
+            if attempt_id is not None:
+                if not isinstance(attempt_id, str) or str(uuid.UUID(attempt_id)) != attempt_id:
+                    raise InvalidApplicationRequest("expected_lease.attempt_id 格式不符")
+                attempt = {"tenant_id": tenant_id, "id": attempt_id}
         except (ValueError, TypeError) as exc:
             raise InvalidApplicationRequest("expected_lease 格式不符") from exc
         return {"tenant_id": tenant_id, "id": lease["thread_id"]}, attempt, lease["owner_epoch"]

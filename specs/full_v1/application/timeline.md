@@ -1508,3 +1508,70 @@ owner 續接可操作的 UI 範圍，不在缺少伺服器契約的情況下猜�
 > `conversation_content_grant`／`customer_consent` 的政策管理端點，職責與既有
 > `DEV-FIX-5DD240EDEFDF6D2E`（受管內容持久化本身）不同），完成後列為本卡 `depends_on` 並
 > 重新分派，不在依賴未完成前反覆重送相同的已知缺口敘述。
+
+> 修訂（第二十五輪，hosted CI 對候選 `dda4f67` 回報失敗，非 Codex 獨審退修，由 owner 依
+> §0.7 直接定位修復）：
+>
+> hosted CI（PR #412，run `50970881170`）對候選 `dda4f679aa21a158c30729ac5e58c88e018ae02b`
+> 回報 `validate`、`db-repository-tests` 兩個 job 失敗：
+>
+> 1. `db-repository-tests`：`tests/db/full_v1_application/test_thread_workbench_evidence.py::
+>    test_lease_evidence_http_verifies_own_claim_and_return` 原本預期 `status == 200`，
+>    hosted CI 實得 `400`，`result["code"] == "UNTRUSTED_CONTEXT_CLAIM"`。定位：
+>    `expected_lease.attempt` 傳的是 `{tenant_id, id}` 巢狀參照，而
+>    `services/application/http.py` 的 `_body()`／`Application._untrusted()` 會掃整個請求
+>    body，任何位置出現 `"tenant_id"` 鍵都視為偽造受信任上下文而整請求拒收——這個檢查早於
+>    `lease-evidence` 本身的欄位格式驗證就生效，連帶擋下合法的查核請求（本機先前只跑過
+>    Python 側的 `tests/full_v1_interaction`／`test_timeline_projection.py`，沒有 `psycopg`
+>    無法跑 `tests/db/`，因此這個缺陷在候選交出前沒有被本機複現，只能等 hosted CI）。
+>    修正：`expected_lease.attempt`、`services/application/threads.py` 的
+>    `lease-evidence` 命令欄位 `attempt`，都改為只傳本地 `attempt_id`（純字串，不含
+>    `tenant_id`）；伺服器端在 `Application._parse_expected_lease()`／
+>    `ThreadRuntime.dispatch()` 內一律用呼叫端自己已驗證登入的 `context.tenant_id`／
+>    `tenant_id` 重組成內部 `{tenant_id, id}` 參照——Thread handoff attempt 一律屬於呼叫端
+>    自己的 tenant，不可能跨租戶，伺服器不信任、也不需要請求 body 自己宣告
+>    `tenant_id`。`clients/full_v1/thread-workbench.mjs` 的 `leaseEvidenceOutcome()`／
+>    `maybeContinueWork()` 同步改送 `attempt_id`；`tests/full_v1_interaction/
+>    thread_workbench_dom.test.mjs`、`tests/db/full_v1_application/
+>    test_thread_workbench_evidence.py` 的既有斷言與請求體同步改為 `attempt_id`。
+> 2. `validate`：`tests/full_v1/execution/test_execution_worker_and_lifecycle.py::
+>    ExecutionWorkerAndLifecycleTests::test_atomic_takeover_and_return_to_ai_reread_outside_tx`
+>    報 `TypeError: InMemoryWorkbenchRepository.take_over() got an unexpected keyword
+>    argument 'expected_thread'`。定位：`services/workbench/service.py` 的
+>    `take_over()`／`return_to_ai()` 已在前幾輪改為無條件把 `expected_thread`／
+>    `expected_attempt`／`expected_epoch` 轉傳給 `self._repo.take_over()`／
+>    `return_to_ai()`，但 `tests/full_v1/execution/memory.py` 的
+>    `InMemoryWorkbenchRepository`（無資料庫、供 Work/Execution 流程單元測試使用的替身，
+>    沒有 `services/execution/engine.py` 的 Thread 租約概念）尚未加上這三個關鍵字參數，
+>    先前輪次只跑過 `tests/full_v1_interaction`／`tests/full_v1/workbench/
+>    test_timeline_projection.py`，沒有把範圍更大的 `tests/full_v1/execution/` 一併
+>    本機跑過，因此沒有在候選交出前抓到這個簽章不符。修正：補上
+>    `expected_thread`／`expected_attempt`／`expected_epoch` 三個關鍵字參數給
+>    `take_over()`／`return_to_ai()`，只接受、不核對（這個記憶體替身本來就不支援任何
+>    Thread 租約場景，`lock_case_leases()` 永遠查無租約列可核對，與正式
+>    `engine.take_over_work()` 在完全無租約時「有預期值即拒絕」的行為不同），並以程式
+>    註解說明原因，避免之後被誤認為兩者行為一致。
+>
+> 驗證：先在 hosted CI 回報的 SHA `dda4f67` 上本機重跑
+> `python3 -m pytest -q tests/full_v1/execution/test_execution_worker_and_lifecycle.py -k
+> test_atomic_takeover_and_return_to_ai_reread_outside_tx` 確認重現
+> `TypeError`（本機無 `psycopg`，`db-repository-tests` 項目改以 hosted CI 失敗訊息＋
+> 閱讀 `services/application/http.py` `_untrusted()` 原始碼靜態核對定位，未在本機以 PG
+> 複現，因為本機沒有該測試需要的 PostgreSQL）；套用修正後，`python3 -m pytest -q
+> tests/full_v1/execution/test_execution_worker_and_lifecycle.py` 22 passed、exit 0；
+> `node --test tests/full_v1_interaction/*.test.mjs` 142 passed、0 failed（未新增/刪除
+> 項目，Node 24.22.3）；`node tests/prototype-regression.cjs` 18/18 exit 0；
+> `node tests/workbench_frontend_test.cjs` 11/11 exit 0；`python3 -B -m pytest
+> -p no:cacheprovider -q tests/full_v1_interaction tests/full_v1/workbench/
+> test_timeline_projection.py --ignore=tests/full_v1_interaction/test_client.py`
+> 876 passed、exit 0（Python 3.12.3，數量與前輪相同，`test_client.py` 缺 `psycopg` 同前
+> 幾輪，非本輪回歸）；`python3 -B scripts/validate_repository.py` 1265 links、exit 0；
+> `git diff --check` exit 0。本輪改動 `clients/full_v1/thread-workbench.mjs`、
+> `services/application/http.py`、`services/application/threads.py`、
+> `tests/full_v1_interaction/thread_workbench_dom.test.mjs`、`tests/db/
+> full_v1_application/test_thread_workbench_evidence.py`、`tests/full_v1/execution/
+> memory.py`。未跑瀏覽器／裝置實機、PostgreSQL（本機缺 `psycopg`，`attempt_id` 修正對
+> `tests/db/` 的效果需等 hosted CI 針對新候選重跑確認）、真實語音 Gateway／供應商、部署。
+> timeline_projection／access_controls 第二項（合法文字／逐字稿／可播放錄音正例，依賴
+> `conversation_content_grant`／`customer_consent` 核發子系統）沿用前輪結論，本輪未重新
+> 診斷。

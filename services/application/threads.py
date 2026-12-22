@@ -27,8 +27,12 @@ _COMMANDS = {
     # 唯讀核對：呼叫端回報自己原本送出那次 claim／release 用的原始鍵與條件，由伺服器依
     # services.conversations.lease_operation_evidence.read_lease_operation_evidence 逐筆
     # 核對持久化歷史是否確實是「本次連線 session 已授權的 actor」完成，不接受以「目前狀態
-    # 看起來像誰」反推成功。本身不是 claim／release，不會寫入或觸發任何操作。
-    "lease-evidence": {"event_id", "kind", "attempt", "expected_epoch"},
+    # 看起來像誰」反推成功。本身不是 claim／release，不會寫入或觸發任何操作。``attempt_id``
+    # 只傳本地識別值（不是 ``{tenant_id, id}`` 參照）：attempt 一律屬於呼叫端自己的 tenant，
+    # tenant_id 由伺服器用 context.tenant_id 重組，不信任、也不接受請求 body 自己宣告
+    # tenant_id——body 任何位置出現 "tenant_id" 鍵都會被 Application._untrusted() 當成偽造
+    # 受信任上下文而整請求拒收（見 http.py 的 _body()）。
+    "lease-evidence": {"event_id", "kind", "attempt_id", "expected_epoch"},
     # 唯讀核對：呼叫端回報自己發起那次 transfer 拿到的 attempt_id（"transfer" 動作回應新增的
     # 本地值，不是同一個回應裡 provider 端的 transfer_id——兩者是不同的識別空間，見 workbench()
     # 的 transfer 分支），由伺服器依 services.conversations.transfer_evidence.
@@ -55,24 +59,19 @@ def dispatch(runtime, context, method, thread, action, body, key):
         fields = _COMMANDS[action]
         if action == "inbound" and "timestamp" in body:
             fields = fields | {"timestamp"}
-        non_string_fields = {"expected_epoch"} | ({"attempt"} if action == "lease-evidence" else set())
+        non_string_fields = {"expected_epoch"}
         if set(body) != fields or any(
                 type(v) is not str or not v.strip() for k, v in body.items() if k not in non_string_fields):
             raise InvalidApplicationRequest("對話命令欄位不符")
         if "expected_epoch" in body and (type(body["expected_epoch"]) is not int or body["expected_epoch"] < 1):
             raise InvalidApplicationRequest("租約版本無效")
-        if action == "lease-evidence":
-            attempt = body.get("attempt")
-            if (body.get("kind") not in _LEASE_EVIDENCE_KINDS or not isinstance(attempt, dict)
-                    or set(attempt) != {"tenant_id", "id"} or attempt.get("tenant_id") != context.tenant_id):
-                raise InvalidApplicationRequest("lease-evidence 欄位不符")
+        if action == "lease-evidence" and body.get("kind") not in _LEASE_EVIDENCE_KINDS:
+            raise InvalidApplicationRequest("lease-evidence 欄位不符")
         if action in {"claim", "release", "reply"} and not key:
             raise InvalidApplicationRequest("缺少 Idempotency-Key")
     try:
         uuid_values = [thread] + [
             body[k] for k in ("session_id", "causation_id", "case_id", "attempt_id", "event_id") if k in body]
-        if action == "lease-evidence":
-            uuid_values.append(body["attempt"]["id"])
         for value in uuid_values:
             if str(UUID(value)) != value:
                 raise ValueError
@@ -183,8 +182,9 @@ class ThreadRuntime:
                 return self.reply(conn, context, history, lease, body, key)
             if action == "lease-evidence":
                 from services.conversations.lease_operation_evidence import read_lease_operation_evidence
+                attempt = {"tenant_id": context.tenant_id, "id": body["attempt_id"]}
                 evidence = read_lease_operation_evidence(conn, tenant_id=context.tenant_id, thread_id=thread,
-                    event_id=body["event_id"], kind=body["kind"], attempt=body["attempt"],
+                    event_id=body["event_id"], kind=body["kind"], attempt=attempt,
                     expected_epoch=body["expected_epoch"])
                 return dict(verified=evidence.verified, state=evidence.state, resulting_epoch=evidence.resulting_epoch)
             if action == "transfer-evidence":

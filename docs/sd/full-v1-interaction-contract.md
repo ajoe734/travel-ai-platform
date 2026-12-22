@@ -801,6 +801,34 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      `conversation_content_grant`／`customer_consent` 的政策管理端點），完成後將其列為本卡
      `depends_on` 並重新分派，屆時才能實際驗證正例（目前即使接上 HTTP／UI，也只能證明負例
      ──未核發授權時安全回報不可讀，無法證明授權核發後能正確顯示文字或播放錄音）。
+- **v2.25 修訂**（hosted CI 對候選 `dda4f67` 回報 `validate`／`db-repository-tests` 兩個 job
+  失敗，非 Codex 獨審退修，由 owner 依 §0.7 直接定位修復）：
+  1. `db-repository-tests`：`test_lease_evidence_http_verifies_own_claim_and_return` 原本預期
+     200，實得 400 `UNTRUSTED_CONTEXT_CLAIM`。原因是 `expected_lease.attempt` 傳的是
+     `{tenant_id, id}` 巢狀參照，而 `services/application/http.py` 的 `_body()`／
+     `Application._untrusted()` 會掃整個請求 body，任何位置出現 `"tenant_id"` 鍵都視為偽造
+     受信任上下文而整請求拒收——這個檢查早於 `lease-evidence` 欄位格式驗證生效，於是連帶擋下
+     合法請求。`expected_lease.attempt`／`lease-evidence` 的 `attempt` 欄位都改為只傳本地
+     `attempt_id`（字串，不含 `tenant_id`）；伺服器端在 `_parse_expected_lease()`／
+     `ThreadRuntime.dispatch()` 內一律用呼叫端自己已驗證登入的 `context.tenant_id`／
+     `tenant_id` 重組成內部 `{tenant_id, id}` 參照（Thread handoff attempt 本來就不可能跨
+     租戶），不信任、也不需要請求 body 自己宣告 `tenant_id`。`clients/full_v1/
+     thread-workbench.mjs` 的 `leaseEvidenceOutcome()`／`maybeContinueWork()` 同步改送
+     `attempt_id`；`tests/full_v1_interaction/thread_workbench_dom.test.mjs`、
+     `tests/db/full_v1_application/test_thread_workbench_evidence.py` 的既有斷言與請求體
+     同步更新為 `attempt_id`。
+  2. `validate`：`test_atomic_takeover_and_return_to_ai_reread_outside_tx` 報
+     `TypeError: InMemoryWorkbenchRepository.take_over() got an unexpected keyword argument
+     'expected_thread'`。原因是 `services/workbench/service.py` 的 `take_over()`／
+     `return_to_ai()` 已無條件把 `expected_thread`／`expected_attempt`／`expected_epoch`
+     轉傳給 `self._repo.take_over()`／`return_to_ai()`，但
+     `tests/full_v1/execution/memory.py` 的 `InMemoryWorkbenchRepository`（無資料庫的
+     Work/Execution 流程單元測試替身，沒有 `services/execution/engine.py` 的 Thread 租約
+     概念）尚未加上這三個參數。補上這三個關鍵字參數（只接受、不核對，因為這個替身本來就不
+     支援任何 Thread 租約場景，與正式 `engine.take_over_work()` 在完全無租約時「有預期值即
+     拒絕」的行為不同），並以註解說明原因避免誤認為兩者行為一致。
+     完整細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「修訂（第
+     二十五輪，hosted CI 失敗）」節。
 
 ### human_workflow 與 AI 恢復邊界
 
