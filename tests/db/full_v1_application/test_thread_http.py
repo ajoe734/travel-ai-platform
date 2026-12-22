@@ -185,23 +185,34 @@ def test_line_voice_http_replay_takeover(conn, stores, app_database_url, admin_d
         claim_evidence = read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
             event_id=claim_id, kind="CLAIM", attempt=attempt, expected_epoch=2)
         assert claim_evidence.verified and claim_evidence.actor == ref(x, actor)
-        assert claim_evidence.resulting_epoch == 3 and claim_evidence.state == "HUMAN_ACTIVE"
+        assert claim_evidence.kind == "CLAIM" and claim_evidence.attempt == attempt
+        assert claim_evidence.expected_epoch == 2 and claim_evidence.resulting_epoch == 3
+        assert claim_evidence.state == "HUMAN_ACTIVE"
         # 重讀同一本人真實鍵得到完全相同結果，查核本身不持久化任何東西。
         assert claim_evidence == read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
             event_id=claim_id, kind="CLAIM", attempt=attempt, expected_epoch=2)
 
         return_evidence = read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
             event_id=release_id, kind="RETURN", attempt=attempt, expected_epoch=3)
-        assert return_evidence.verified and return_evidence.resulting_epoch == 4
+        assert return_evidence.verified and return_evidence.actor == ref(x, actor)
+        assert return_evidence.kind == "RETURN" and return_evidence.attempt == attempt
+        assert return_evidence.expected_epoch == 3 and return_evidence.resulting_epoch == 4
         assert return_evidence.state == "AI_RESUME_PENDING"
-        # 交還並恢復 AI 至 epoch 5 後，本人原始 CLAIM 證據仍保留已驗證。
+        # 交還並恢復 AI 至 epoch 5 後，本人原始 CLAIM／RETURN 證據逐欄（含 kind、
+        # 原 attempt、2／3 與本人）仍與恢復前完全相同，結果 epoch 與狀態不變。
         assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
-            event_id=claim_id, kind="CLAIM", attempt=attempt, expected_epoch=2).verified
+            event_id=claim_id, kind="CLAIM", attempt=attempt, expected_epoch=2) == claim_evidence
+        assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+            event_id=release_id, kind="RETURN", attempt=attempt, expected_epoch=3) == return_evidence
 
         assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
             event_id=foreign_claim_id, kind="CLAIM", attempt=attempt, expected_epoch=2).verified is False
         assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
             event_id=stale_release_id, kind="RETURN", attempt=attempt, expected_epoch=3).verified is False
+        # 409 當時遭 HTTP 拒絕的原始組合（stale_release_id + RETURN + attempt +
+        # expected_epoch=2，即該次 release 請求實際送出的鍵）本身也不得取得有效收據。
+        assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+            event_id=stale_release_id, kind="RETURN", attempt=attempt, expected_epoch=2).verified is False
         for stale_epoch in (1, 3, 4):
             assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
                 event_id=claim_id, kind="CLAIM", attempt=attempt, expected_epoch=stale_epoch).verified is False
