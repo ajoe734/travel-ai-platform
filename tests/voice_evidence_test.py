@@ -173,7 +173,7 @@ def holdout_report(refs, run_id, simulated):
     return excerpt
 
 
-def write_release_matrix(directory, matrix, rows):
+def write_release_matrix(directory, matrix, rows, simulated):
     # 即使旅程為模擬，實機與供應商專列仍用獨立合成收據測試正式欄位。
     v1 = []
     for key, spec in matrix.items():
@@ -187,8 +187,10 @@ def write_release_matrix(directory, matrix, rows):
         if key in shared.DEVICE_EVIDENCE:
             binding.update(environment="device_test", data_source="physical device")
             extra["external_evidence"] = list(shared.DEVICE_EVIDENCE[key])
-        if key == "V1-AT-059":
+        elif key == "V1-AT-059":
             extra.update(account_scope="synthetic", operations=list(shared.EXTERNAL_OPERATIONS))
+        elif simulated:
+            binding.update(environment="simulation", data_source="fixture")
         v1.append(dict(**binding, expected=spec["expected"], observed="synthetic observation",
                        status="passed", receipt=f"{key}.json"))
         write(directory / f"{key}.json", dict(**binding, **extra, log=f"{case} PASSED"))
@@ -416,7 +418,7 @@ def bundle(directory, simulated=False):
                     resource_type=kind, target_tenant_ref=target, resource_ref=str(uuid4()),
                     negative_result_ref=refs["negative_result"], outcome="DENIED", leaked_records=0)
         write(directory / f"{key}.json", data)
-    write_release_matrix(directory, matrix, rows)
+    write_release_matrix(directory, matrix, rows, simulated)
     write(directory / "rows.json", rows)
     return directory / "rows.json"
 

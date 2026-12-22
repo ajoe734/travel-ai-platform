@@ -1684,8 +1684,11 @@ def check_release_matrix(refs, directory, sha, matrix, travel, scope):
         key = result["id"]
         if result["issues"]:
             # 同一旅程收據在兩次稽核都失敗時，沿用主清單的逐列缺件。
-            if key not in journey or not journey[key]["issues"]:
-                issues.extend(f"{key}.{issue}" for issue in result["issues"])
+            original_issues = journey.get(key, {}).get("issues", [])
+            repeated = set(original_issues)
+            if repeated.intersection(result["issues"]) & {"failed", "skipped"}:
+                repeated.add("status_mismatch")
+            issues.extend(f"{key}.{issue}" for issue in result["issues"] if issue not in repeated)
             continue
         row = claims[key]
         source = result["evidence"]
