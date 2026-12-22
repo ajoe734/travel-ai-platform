@@ -1,4 +1,4 @@
-"""FV1-ACCEPT-CROSS / UCV-AT-009，開發卡 FV1-ACCEPT-CROSS-DEV-4。
+"""FV1-ACCEPT-CROSS / UCV-AT-009，開發卡 FV1-ACCEPT-CROSS-DEV-4、FV1-ACCEPT-CROSS-DEV-12。
 
 正式 migration 與 app_role 由 tests/db/conftest.py 提供。VOICE session（含
 recording_status／recording_policy）、voice_turn 與 TRANSCRIPT 事件皆為正式
@@ -430,6 +430,9 @@ def test_shared_audio_revocation_blocks_both_transcripts_and_distinct_audio_rema
     def _transcript_for(proj, event_id):
         return next(e for e in proj["events"] if e["event_id"] == event_id)
 
+    def _session_audio(proj, session_id):
+        return next(s for s in proj["sessions"] if s["session_id"] == session_id)["audio"]
+
     # ① 共用音檔：其中一筆的同意撤回，交換輸入順序後兩筆逐字稿的音檔皆須判為
     # CONSENT_REQUIRED，且文字仍完整可見（content_available／content_ref 不受音檔授權影響）。
     shared_audio_ref = dict(tenant_id=tenant_id, id=uid())
@@ -452,6 +455,46 @@ def test_shared_audio_revocation_blocks_both_transcripts_and_distinct_audio_rema
             assert audio["access_status"] == "CONSENT_REQUIRED", (order_label, idx)
             assert audio["playable"] is False, (order_label, idx)
             assert audio["audio_ref"] is None, (order_label, idx)
+        # 這組只有事件級 RecordingAccess，沒有 session 級（event_id=None）記錄；
+        # 會話投影（proj['sessions']）同樣不得洩漏 audio_ref。
+        assert _session_audio(proj, sid)["audio_ref"] is None, order_label
+
+    # ①b：補 session 級有效 RecordingAccess（event_id=None）共用同一 shared_audio_ref；
+    # 交換順序後，兩筆事件與會話投影都必須因共用同意撤回而判為 CONSENT_REQUIRED，
+    # 不得讓 session 級記錄成為洩漏共用音檔的另一條路徑。
+    rec_session_shared = _recording(
+        tenant_id, session_reread, sid, None, expires_at=future, audio_ref=shared_audio_ref,
+    )
+    for order_label, ordered in (
+        ("fwd", [rec_valid, rec_revoked, rec_session_shared]),
+        ("rev", [rec_session_shared, rec_revoked, rec_valid]),
+    ):
+        proj = project_workbench_timeline(
+            thread_in, viewer=authorized_viewer, environment="MOCK", now=now, recording_access=ordered,
+        )
+        for idx, event_id in enumerate(event_ids):
+            audio = _transcript_for(proj, event_id)["audio"]
+            assert audio["access_status"] == "CONSENT_REQUIRED", (order_label, idx)
+            assert audio["playable"] is False, (order_label, idx)
+            assert audio["audio_ref"] is None, (order_label, idx)
+        session_audio = _session_audio(proj, sid)
+        assert session_audio["access_status"] == "CONSENT_REQUIRED", order_label
+        assert session_audio["playable"] is False, order_label
+        assert session_audio["audio_ref"] is None, order_label
+
+    # ①c：共用撤回情境下，檢視者不可檢視逐字稿但可播放音檔（can_view_transcript=False,
+    # can_play_audio=True）時，兩筆事件皆須整筆省略，has_omitted_items 為 True；
+    # 會話投影仍不得洩漏 audio_ref。
+    no_transcript_shared_viewer = _viewer(
+        tenant_id, can_view_transcript=False, can_play_audio=True, audio_access_purpose="QUALITY_AUDIT",
+    )
+    proj_no_transcript_shared = project_workbench_timeline(
+        thread_in, viewer=no_transcript_shared_viewer, environment="MOCK", now=now,
+        recording_access=[rec_valid, rec_revoked],
+    )
+    assert proj_no_transcript_shared["has_omitted_items"] is True
+    assert all(e["event_id"] not in event_ids for e in proj_no_transcript_shared["events"])
+    assert _session_audio(proj_no_transcript_shared, sid)["audio_ref"] is None
 
     # ② 對照組：兩筆各自獨立音檔與有效同意，皆可播放且互不洩漏彼此的 audio_ref。
     audio_ref_a, audio_ref_b = dict(tenant_id=tenant_id, id=uid()), dict(tenant_id=tenant_id, id=uid())
@@ -468,19 +511,51 @@ def test_shared_audio_revocation_blocks_both_transcripts_and_distinct_audio_rema
     assert audio_1["audio_ref"] == audio_ref_b
     assert audio_0["audio_ref"] != audio_1["audio_ref"]
 
-    # ③ 未授權檢視者：即使錄音本身有效（沿用②的獨立音檔），仍不得取得任一筆的 audio_ref；
-    # 逐字稿文字本身不因音檔授權被拒而跟著省略（文字與音檔播放權是獨立軸線）。
-    unauthorized_viewer = _viewer(tenant_id, can_play_audio=False, audio_access_purpose="QUALITY_AUDIT")
-    proj_denied = project_workbench_timeline(
-        thread_in, viewer=unauthorized_viewer, environment="MOCK", now=now, recording_access=[rec_a, rec_b],
+    # ②b：不同音檔且各自獨立 recording_consent_ref，其中一筆撤回、另一筆有效；交換順序後
+    # 有效筆仍須 PLAYABLE 並回傳自身 audio_ref，撤回筆判 CONSENT_REQUIRED/audio_ref=None，
+    # 兩者互不牽連——區分「精準阻斷共用音檔」與「過度阻斷同會話全部事件」；會話投影不洩漏。
+    audio_ref_c, audio_ref_d = dict(tenant_id=tenant_id, id=uid()), dict(tenant_id=tenant_id, id=uid())
+    rec_c_valid = _recording(tenant_id, session_reread, sid, event_ids[0], expires_at=future, audio_ref=audio_ref_c)
+    rec_d_revoked = _recording(
+        tenant_id, session_reread, sid, event_ids[1], expires_at=future, audio_ref=audio_ref_d,
+        consent_revoked=True,
     )
-    for event_id in event_ids:
+    for order_label, ordered in (("fwd", [rec_c_valid, rec_d_revoked]), ("rev", [rec_d_revoked, rec_c_valid])):
+        proj_mixed = project_workbench_timeline(
+            thread_in, viewer=authorized_viewer, environment="MOCK", now=now, recording_access=ordered,
+        )
+        audio_valid = _transcript_for(proj_mixed, event_ids[0])["audio"]
+        audio_revoked = _transcript_for(proj_mixed, event_ids[1])["audio"]
+        assert audio_valid["access_status"] == "PLAYABLE", order_label
+        assert audio_valid["audio_ref"] == audio_ref_c, order_label
+        assert audio_revoked["access_status"] == "CONSENT_REQUIRED", order_label
+        assert audio_revoked["audio_ref"] is None, order_label
+        assert _session_audio(proj_mixed, sid)["audio_ref"] is None, order_label
+
+    # ③ 未授權檢視者：即使錄音本身有效（沿用②的獨立音檔，並補一筆 session 級有效記錄），
+    # 仍不得取得任一筆的 audio_ref，session 級亦判 DENIED/audio_ref=None；逐字稿文字與
+    # content_ref 本身不因音檔授權被拒而跟著省略或改變（文字與音檔播放權是獨立軸線）。
+    unauthorized_viewer = _viewer(tenant_id, can_play_audio=False, audio_access_purpose="QUALITY_AUDIT")
+    rec_session_for_denied = _recording(
+        tenant_id, session_reread, sid, None, expires_at=future,
+        audio_ref=dict(tenant_id=tenant_id, id=uid()),
+    )
+    proj_denied = project_workbench_timeline(
+        thread_in, viewer=unauthorized_viewer, environment="MOCK", now=now,
+        recording_access=[rec_a, rec_b, rec_session_for_denied],
+    )
+    for idx, event_id in enumerate(event_ids):
         tr = _transcript_for(proj_denied, event_id)
-        assert tr["content_available"] is True
+        assert tr["content_available"] is True, idx
+        assert tr["content_ref"] == events[idx]["content_ref"], idx
         audio = tr["audio"]
-        assert audio["access_status"] == "DENIED"
-        assert audio["playable"] is False
-        assert audio["audio_ref"] is None
+        assert audio["access_status"] == "DENIED", idx
+        assert audio["playable"] is False, idx
+        assert audio["audio_ref"] is None, idx
+    session_audio_denied = _session_audio(proj_denied, sid)
+    assert session_audio_denied["access_status"] == "DENIED"
+    assert session_audio_denied["playable"] is False
+    assert session_audio_denied["audio_ref"] is None
 
     # 多次投影重播（純函式）與跨組合不改變正式 PG 事件筆數，維持本測試寫入的 2 筆。
     with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
