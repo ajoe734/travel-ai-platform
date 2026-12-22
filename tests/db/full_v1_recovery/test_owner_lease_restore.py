@@ -62,11 +62,14 @@ def _store(conn, side):
     return full_v1.store_transaction(conn, tenant_id=side.tenant, actor_id=side.actor)
 
 
-def _claimed_thread(conn, x, actor):
-    """REQUEST、QUEUE、NO_ANSWER、CLAIM。Thread 已由真人認領，Case 仍由 AI 回覆。"""
+def _claimed_thread(conn, x, actor, *, opening=start, steps=4):
+    """REQUEST、QUEUE、NO_ANSWER、CLAIM。Thread 已由真人認領，Case 仍由 AI 回覆。
+
+    opening 建立首筆租約，steps 只送出前幾個事件，其餘留在 side.events 供呼叫端使用。
+    """
     side = SimpleNamespace(tenant=x["store"], actor=actor, case=x["case"], work=x["work"])
     with _store(conn, side):
-        lease, request = start(conn, x)
+        lease, request = opening(conn, x)
         side.thread, side.ai = lease["thread"], lease["owner"]
         session, conversation = conn.execute(
             "SELECT id::text, conversation_id::text FROM channel_session WHERE tenant_id=%s AND thread_id=%s",
@@ -82,7 +85,7 @@ def _claimed_thread(conn, x, actor):
                           accepted=claim.accepted_evidence, connected=claim.connected_evidence, outcome="CLAIMED")
         side.events = [request, replace(request, kind="QUEUE", expected_epoch=2, event_id=uid()),
                        replace(request, kind="NO_ANSWER", expected_epoch=3, event_id=uid()), claim]
-        for event in side.events:
+        for event in side.events[:steps]:
             apply_thread_event(conn, event, read_evidence=lambda *_: side.proof)
     return side
 
@@ -160,10 +163,9 @@ def _dump_and_restore(cfg):
     return timings
 
 
-@pytest.fixture()
-def restored(recovery_sandbox):
-    """租戶 A 停在 HUMAN_ACTIVE，租戶 B 已交還為 AI_ACTIVE。來源連線全部關閉後才備份。"""
-    _, cfg, maintenance = recovery_sandbox
+def _prepare_source(sandbox):
+    """標記雙庫，遷移並植入來源庫的兩個據點。Thread 與租約由呼叫端建立。"""
+    _, cfg, maintenance = sandbox
     mark_recovery_pair(maintenance, cfg)
     source = cfg["source_admin"]
     source_dsn, target_dsn = make_conninfo(**cfg["source_app"]), make_conninfo(**cfg["target_app"])
@@ -178,22 +180,31 @@ def restored(recovery_sandbox):
             seed.enroll(admin, namespace, actor, cfg["source_app"]["user"])
             admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,%s)",
                           (south["store"], outsider, cfg["source_app"]["user"]))
+    return SimpleNamespace(cfg=cfg, source_dsn=source_dsn, target_dsn=target_dsn,
+                           north=north, south=south, actor=actor, outsider=outsider)
+
+
+@pytest.fixture()
+def restored(recovery_sandbox):
+    """租戶 A 停在 HUMAN_ACTIVE，租戶 B 已交還為 AI_ACTIVE。來源連線全部關閉後才備份。"""
+    pair = _prepare_source(recovery_sandbox)
+    source_dsn, actor = pair.source_dsn, pair.actor
     with db.connect(source_dsn) as conn:
-        a, b = _claimed_thread(conn, north, actor), _claimed_thread(conn, south, actor)
+        a, b = _claimed_thread(conn, pair.north, actor), _claimed_thread(conn, pair.south, actor)
         _hand_back(conn, source_dsn, b)
     before = {side.tenant: _read(source_dsn, side) for side in (a, b)}
-    timings = _dump_and_restore(cfg)
-    yield SimpleNamespace(a=a, b=b, outsider=outsider, before=before, timings=timings,
-                          source_dsn=source_dsn, target_dsn=target_dsn)
+    timings = _dump_and_restore(pair.cfg)
+    yield SimpleNamespace(a=a, b=b, outsider=pair.outsider, before=before, timings=timings,
+                          source_dsn=source_dsn, target_dsn=pair.target_dsn)
     # 目標庫的後續操作不得回寫來源庫。
     assert {side.tenant: _read(source_dsn, side) for side in (a, b)} == before
 
 
-def _report(capsys, restored, **facts):
+def _report(capsys, restored, *, task="FV1-RECOVERY-CANARY-DEV-18", **facts):
     with db.connect(restored.target_dsn) as conn:
         version = conn.execute("SHOW server_version").fetchone()[0]
     with capsys.disabled():
-        print(json.dumps({"task": "FV1-RECOVERY-CANARY-DEV-18", "server_version": version,
+        print(json.dumps({"task": task, "server_version": version,
                           "elapsed_ms": restored.timings, **facts,
                           "skipped": ["real provider channel", "production database"]}), flush=True)
 
