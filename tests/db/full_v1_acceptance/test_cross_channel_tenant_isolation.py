@@ -54,9 +54,11 @@ def test_cross_tenant_actor_reads_zero_identity_thread_and_dataset(conn, stores)
         secret = message(north, line, 1)
         assert append(conn, line, account, secret) == "CREATED"
         source, version = publish(conn, north, channels=["LINE"], document="north-policy")
-        with pytest.raises(ValueError, match="store"):
-            thread_scope.map_dataset(conn, dict(mapping(north, source, "LINE"), store=ref(south, south["store"])),
-                                     version_id=version, revision=1)
+        # 外租戶參照先被範圍檢查拒絕，偽裝成本租戶參照的外店識別再由店家檢查拒絕。
+        for store, reason in ((ref(south, south["store"]), "tenant_id"), (ref(north, south["store"]), "store")):
+            with pytest.raises(ValueError, match=reason):
+                thread_scope.map_dataset(conn, dict(mapping(north, source, "LINE"), store=store),
+                                         version_id=version, revision=1)
         assert [row.event for row in read_agent_events(conn, line)] == [secret]
         assert [row["document"] for row in datasets(conn, "LINE")] == ["north-policy"]
         # 對照：每張表在 north 都有資料，south 的 0 筆不是因為沒有寫入。
