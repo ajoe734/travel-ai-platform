@@ -153,6 +153,57 @@ def takeover_events(links, refs, simulated):
     ]
 
 
+def channel_operations(refs, binding):
+    # 不連線供應商。各來源只取一或兩種操作，不補成來源與情境的全組合。
+    def token():
+        return str(uuid4())
+
+    refs.update({name: token() for name in voice.REQUIRED_REFS["real_channels"]})
+    accounts = {source: token() for source in voice.CHANNEL_OPERATIONS}
+
+    def result(status, **fields):
+        return dict(status=status, evidence_refs=[token()], observed_at="2026-12-22T02:00:00Z", **fields)
+
+    def succeeded():
+        return result("SUCCEEDED", external_reference=token())
+
+    def failed(code, retryable=False):
+        return result("FAILED", code=code, retryable=retryable, side_effect_disposition="NOT_APPLIED",
+                      compensation_ref=None)
+
+    def step(source, scenario, operation, outcome, count, key=None):
+        return dict({k: binding[k] for k in voice.CHANNEL_BINDING}, receipt_ref=token(), source=source,
+                    source_ref=refs[source], scenario=scenario, operation=operation,
+                    account_id=accounts[source], business_key=key and f"{key}:{token()}",
+                    request_hash=key and "e" * 64, dispatch_count=count, result=outcome,
+                    authorization=dict(authorization_ref=token(), evidence_ref=refs["authorization"],
+                                       source=source, account_id=accounts[source], operation=operation,
+                                       tenant_id=binding["tenant_id"], environment=binding["environment"],
+                                       state="ACTIVE", checked_at="2026-12-22T01:59:00Z", revoked_at=None))
+
+    refund = step("payment", "refund", "aftercare.refund", dict(
+        status="UNKNOWN", external_reference=None, reconciliation_token=token(), reason_code="RESPONSE_LOST",
+        dispatch_evidence_ref=token(), observed_at="2026-12-22T02:00:00Z"), 1, "aftercare")
+    lookup = step("payment", "refund_lookup", "receipt.lookup", succeeded(), 0, "aftercare")
+    lookup.update({k: refund[k] for k in ("business_key", "request_hash")},
+                  original_receipt_ref=refund["receipt_ref"])
+    lookup["result"]["observed_at"] = "2026-12-22T02:05:00Z"
+    revoked = step("web", "revoked", "aftercare.cancel", failed("AUTHORIZATION_REVOKED"), 0, "aftercare")
+    revoked["authorization"].update(state="REVOKED", revoked_at="2026-12-22T01:58:00Z")
+    partial = dict(status="PARTIAL", completed=[dict(item_ref=token(), result=succeeded())],
+                   incomplete=[dict(item_ref=token(), result=failed("CAPABILITY_UNAVAILABLE"))])
+    return dict(ota=dict(applicable=False, reason_ref=token()), operations=[
+        step("line", "quote", "quote.lookup", succeeded(), 0),
+        step("web", "book", "book", succeeded(), 1, "booking.create"),
+        step("email", "reschedule", "aftercare.reschedule", succeeded(), 1, "aftercare"),
+        step("line", "cancel", "aftercare.cancel", succeeded(), 1, "aftercare"),
+        refund, lookup, revoked,
+        step("notification", "rate_limited", "notification.send", failed("RATE_LIMITED", True), 0,
+             "notification.send"),
+        step("pms", "partial", "book", partial, 1, "booking.create"),
+    ])
+
+
 def holdout_report(refs, run_id, simulated):
     # 僅在測試中模擬供應商申報格式，兩條路徑都使用正式離線計分器。
     annotations, observations = build_synthetic_holdout()
@@ -215,6 +266,8 @@ def bundle(directory, simulated=False):
         data = dict(**binding, refs=refs, log=f"{case} PASSED [100%]")
         if key == "release_matrix":
             refs.update(v1="v1.json", ucv="ucv.json")
+        if key == "real_channels":
+            data["channel_operations"] = channel_operations(refs, binding)
         if key == "ragflow_measurements":
             data["holdout_report"] = holdout_report(refs, binding["run_id"], simulated)
         if key == "canary_recovery":
