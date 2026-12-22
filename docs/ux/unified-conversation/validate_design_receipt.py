@@ -240,14 +240,16 @@ def _has_placeholder_in_text_or_list(value: Any) -> bool:
     return False
 
 
-def _has_forbidden_raw_url_char(value: str) -> bool:
+def _has_forbidden_raw_text_char(value: str) -> bool:
     """True if value contains a raw C0 control, DEL, or lone UTF-16 surrogate code point.
 
-    `urlsplit()` performs no character-class validation, so a NUL/ESC/DEL byte embedded
-    in the host or path previously slipped through as a "valid" URL (FV1-INTERACTION-
-    DESIGN-DEV-12). A lone surrogate (e.g. from a JSON `\\ud800` escape with no matching
-    low surrogate) is also rejected here: it cannot be UTF-8 encoded, which otherwise
-    only surfaces later as a `UnicodeEncodeError` when `--json` report output is printed.
+    None of these are rejected by plain `isinstance(value, str)` / non-empty checks, so a
+    NUL/ESC/DEL byte or a lone surrogate (e.g. from a JSON `\\ud800` escape with no matching
+    low surrogate) can slip through field-presence checks as "valid" text (FV1-INTERACTION-
+    DESIGN-DEV-12, FV1-INTERACTION-DESIGN-DEV-13). A lone surrogate cannot be UTF-8 encoded,
+    which otherwise only surfaces later as a `UnicodeEncodeError` when the report is printed
+    or serialised with `--json`. Used for any text field (URL, access_conditions, ...) that
+    is echoed verbatim into the report.
     """
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
 
@@ -257,7 +259,7 @@ def _is_valid_external_url(value: Any) -> bool:
         return False
     if any(ch.isspace() for ch in value):
         return False
-    if _has_forbidden_raw_url_char(value):
+    if _has_forbidden_raw_text_char(value):
         return False
     try:
         parts = urlsplit(value)
@@ -278,6 +280,46 @@ def _error(code: str, location: str, message: str, **details: Any) -> dict[str, 
     if details:
         entry["details"] = details
     return entry
+
+
+_UNENCODABLE_TEXT_PLACEHOLDER = "<值含不可編碼之孤立代理碼，已略去>"
+
+
+def _has_lone_surrogate(value: str) -> bool:
+    """True if value contains a raw UTF-16 lone surrogate code point.
+
+    Unlike C0 control/DEL characters, a lone surrogate cannot be UTF-8 encoded at
+    all, which is what actually crashes `print()`/`json.dumps(...).encode()` on
+    report output. Control/DEL characters (e.g. a trailing `\\n`) encode fine and
+    may legitimately need to be echoed back verbatim in an error's raw-value detail
+    (see `_has_forbidden_raw_text_char`, which also rejects those for field
+    *validity*, a stricter and separate concern from mere encodability).
+    """
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
+def _sanitize_unencodable_report_text(value: Any) -> Any:
+    """Recursively replace any string containing a lone surrogate with a placeholder.
+
+    Most known unsafe input fields (url, local_export path, access_conditions) are
+    already rejected before they reach the report and are never echoed back. This is
+    the last line of defence for every other text field (e.g. a deliverable id used
+    verbatim in error `details`, or a mismatched `spec_version`/`source_commit` value)
+    that is not individually validated for character class before being placed into
+    the report: such a field must still not raise `UnicodeEncodeError` when the report
+    is printed or serialised with `--json` (FV1-INTERACTION-DESIGN-DEV-13). Legitimate
+    non-BMP characters (which are single, valid code points in a Python `str`, not raw
+    surrogate halves) are unaffected.
+    """
+    if isinstance(value, str):
+        if _has_lone_surrogate(value):
+            return _UNENCODABLE_TEXT_PLACEHOLDER
+        return value
+    if isinstance(value, dict):
+        return {key: _sanitize_unencodable_report_text(val) for key, val in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_unencodable_report_text(val) for val in value]
+    return value
 
 
 def _check_offline_boolean_claim_flag(
@@ -1296,13 +1338,30 @@ def validate_receipt(
                         deliverable_id=d_id,
                     )
                 )
+            access_conditions_value = item.get("access_conditions")
             access_ok = _check_required_text(
                 errors,
-                item.get("access_conditions"),
+                access_conditions_value,
                 f"{loc}.access_conditions",
                 "MISSING_EXTERNAL_ACCESS_CONDITIONS",
                 "外部連結存取條件（access_conditions）",
             )
+            if access_ok and isinstance(access_conditions_value, str) and _has_forbidden_raw_text_char(
+                access_conditions_value
+            ):
+                # Never echo the raw access_conditions back: like the url field
+                # above, it may carry a raw control byte or a lone surrogate that
+                # would crash report serialisation downstream (FV1-INTERACTION-
+                # DESIGN-DEV-13). The location already pinpoints the failing field.
+                access_ok = False
+                errors.append(
+                    _error(
+                        "INVALID_EXTERNAL_ACCESS_CONDITIONS",
+                        f"{loc}.access_conditions",
+                        "外部連結存取條件（access_conditions）含不可編碼或控制字元",
+                        deliverable_id=d_id,
+                    )
+                )
             for flag_key in ("reachability_verified", "claims_accessible_offline"):
                 _check_offline_boolean_claim_flag(
                     errors,
@@ -1321,7 +1380,7 @@ def validate_receipt(
                 {
                     "deliverable_id": d_id,
                     "url": url if url_is_valid else None,
-                    "access_conditions": item.get("access_conditions") if access_ok else None,
+                    "access_conditions": access_conditions_value if access_ok else None,
                     "reachability_verified": False,
                     "note": (
                         "僅離線核對連結格式與存取條件登錄；未連線，不代表可存取或已認列 V1-AT-047／V1-AT-060"
@@ -1991,7 +2050,7 @@ def validate_receipt(
 
     report["status"] = status
     report["exit_code"] = EXIT_CODES[status]
-    return report
+    return _sanitize_unencodable_report_text(report)
 
 
 def format_report_text(report: dict[str, Any]) -> str:
