@@ -663,6 +663,155 @@ class TestValidateDesignReceipt(unittest.TestCase):
             self.assertFalse(report["acceptance_boundaries"]["v1_at_060_credited"])
             self.assertFalse(report["acceptance_boundaries"]["external_links_reachability_verified"])
 
+    def test_rejects_non_boolean_acceptance_and_access_claim_flags_type_confusion(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-10: v1_at_047_credited / v1_at_060_credited (root),
+        # external_acceptance_claims.<target>.credited (nested), and external_link
+        # reachability_verified / claims_accessible_offline must all be validated with
+        # isinstance(..., bool), not `value is True` alone. Previously, non-boolean
+        # values such as the digit 1 or the string "true" passed through silently
+        # (neither flagged as invalid nor as a forbidden claim) instead of being
+        # structurally rejected with a located, dedicated error code.
+        non_boolean_values = ["true", "false", 1, 0, None, {}, []]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Root-level v1_at_047_credited / v1_at_060_credited.
+            for key in ("v1_at_047_credited", "v1_at_060_credited"):
+                for bad_value in non_boolean_values:
+                    with self.subTest(field=key, value=bad_value):
+                        receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                        receipt[key] = bad_value
+                        report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                        self.assertEqual(report["status"], "REJECTED")
+                        codes = _error_codes(report)
+                        self.assertIn("INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG", codes)
+                        self.assertNotIn("FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM", codes)
+                        located = [
+                            err
+                            for err in report["errors"]
+                            if err["code"] == "INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG"
+                        ]
+                        self.assertEqual(len(located), 1)
+                        self.assertEqual(located[0]["location"], key)
+                        self.assertFalse(report["acceptance_boundaries"]["v1_at_047_credited"])
+                        self.assertFalse(report["acceptance_boundaries"]["v1_at_060_credited"])
+
+                        cli_codes = _error_codes(self._stdin_report(receipt, root, 1))
+                        self.assertIn("INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG", cli_codes)
+                        self.assertNotIn("FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM", cli_codes)
+
+                # Boolean True must still hit the dedicated forbidden code (not the
+                # type-confusion code); False and an omitted key keep the original
+                # optional-field contract (no error, VALID_COMPLETE unaffected).
+                true_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                true_receipt[key] = True
+                true_report = vdr.validate_receipt(true_receipt, self.baseline, repo_root=root)
+                self.assertEqual(true_report["status"], "REJECTED")
+                true_codes = _error_codes(true_report)
+                self.assertIn("FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM", true_codes)
+                self.assertNotIn("INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG", true_codes)
+                true_cli_codes = _error_codes(self._stdin_report(true_receipt, root, 1))
+                self.assertIn("FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM", true_cli_codes)
+
+                false_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                false_receipt[key] = False
+                false_report = vdr.validate_receipt(false_receipt, self.baseline, repo_root=root)
+                self.assertEqual(false_report["status"], "VALID_COMPLETE")
+                self.assertEqual(false_report["errors"], [])
+                self.assertEqual(self._stdin_report(false_receipt, root, 0)["status"], "VALID_COMPLETE")
+
+                omitted_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                self.assertNotIn(key, omitted_receipt)
+                omitted_report = vdr.validate_receipt(omitted_receipt, self.baseline, repo_root=root)
+                self.assertEqual(omitted_report["status"], "VALID_COMPLETE")
+                self.assertEqual(omitted_report["errors"], [])
+
+            # 2. Nested external_acceptance_claims.<target>.credited.
+            for target in ("V1-AT-047", "V1-AT-060"):
+                for bad_value in non_boolean_values:
+                    with self.subTest(target=target, value=bad_value):
+                        receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                        receipt["external_acceptance_claims"] = {
+                            target: {"status": "pending", "credited": bad_value}
+                        }
+                        report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                        self.assertEqual(report["status"], "REJECTED")
+                        codes = _error_codes(report)
+                        self.assertIn("INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG", codes)
+                        self.assertNotIn("FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM", codes)
+                        located = [
+                            err
+                            for err in report["errors"]
+                            if err["code"] == "INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG"
+                            and err["location"] == f"external_acceptance_claims.{target}.credited"
+                        ]
+                        self.assertEqual(len(located), 1)
+
+                # Nested True must still hit forbidden; nested False/omitted with a
+                # benign pending status keep passing (legal text status not regressed).
+                true_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                true_receipt["external_acceptance_claims"] = {
+                    target: {"status": "pending", "credited": True}
+                }
+                true_report = vdr.validate_receipt(true_receipt, self.baseline, repo_root=root)
+                self.assertEqual(true_report["status"], "REJECTED")
+                true_codes = _error_codes(true_report)
+                self.assertIn("FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM", true_codes)
+                self.assertNotIn("INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG", true_codes)
+
+                false_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                false_receipt["external_acceptance_claims"] = {
+                    target: {"status": "pending", "credited": False}
+                }
+                false_report = vdr.validate_receipt(false_receipt, self.baseline, repo_root=root)
+                self.assertEqual(false_report["status"], "VALID_COMPLETE")
+                self.assertEqual(false_report["errors"], [])
+
+                omitted_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                omitted_receipt["external_acceptance_claims"] = {target: {"status": "pending"}}
+                omitted_report = vdr.validate_receipt(omitted_receipt, self.baseline, repo_root=root)
+                self.assertEqual(omitted_report["status"], "VALID_COMPLETE")
+                self.assertEqual(omitted_report["errors"], [])
+
+            # 3. External link deliverable's reachability_verified / claims_accessible_offline.
+            for flag_key in ("reachability_verified", "claims_accessible_offline"):
+                for bad_value in non_boolean_values:
+                    with self.subTest(flag=flag_key, value=bad_value):
+                        receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                        receipt["deliverables"][2][flag_key] = bad_value
+                        report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                        self.assertEqual(report["status"], "REJECTED")
+                        codes = _error_codes(report)
+                        self.assertIn("INVALID_EXTERNAL_ACCESS_FLAG", codes)
+                        self.assertNotIn("FORBIDDEN_EXTERNAL_ACCESS_ASSUMPTION", codes)
+                        located = [
+                            err for err in report["errors"] if err["code"] == "INVALID_EXTERNAL_ACCESS_FLAG"
+                        ]
+                        self.assertEqual(len(located), 1)
+                        self.assertEqual(located[0]["location"], f"deliverables[2].{flag_key}")
+
+                # True must still hit the existing forbidden-assumption code; False and
+                # an omitted key keep passing (partial/complete deliveries not regressed).
+                true_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                true_receipt["deliverables"][2][flag_key] = True
+                true_report = vdr.validate_receipt(true_receipt, self.baseline, repo_root=root)
+                self.assertEqual(true_report["status"], "REJECTED")
+                true_codes = _error_codes(true_report)
+                self.assertIn("FORBIDDEN_EXTERNAL_ACCESS_ASSUMPTION", true_codes)
+                self.assertNotIn("INVALID_EXTERNAL_ACCESS_FLAG", true_codes)
+
+                false_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                false_receipt["deliverables"][2][flag_key] = False
+                false_report = vdr.validate_receipt(false_receipt, self.baseline, repo_root=root)
+                self.assertEqual(false_report["status"], "VALID_COMPLETE")
+                self.assertEqual(false_report["errors"], [])
+
+                omitted_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                self.assertNotIn(flag_key, omitted_receipt["deliverables"][2])
+                omitted_report = vdr.validate_receipt(omitted_receipt, self.baseline, repo_root=root)
+                self.assertEqual(omitted_report["status"], "VALID_COMPLETE")
+                self.assertEqual(omitted_report["errors"], [])
+
     def test_external_url_rejects_missing_host_invalid_port_and_malformed_ipv6(self) -> None:
         bad_urls = [
             "https://:443/x",
