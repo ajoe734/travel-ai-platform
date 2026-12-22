@@ -828,6 +828,7 @@ return-to-ai 串接）。`getElementById()` 只承認目前這次 `innerHTML` �
 | 2 | 錯誤復原：`claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 需連續兩次重整觀察到一致的收據查核結果才解除，不得靠單次觀察猜成功；重送一律沿用原 Idempotency-Key（不是換一把新的），命中伺服器既有鍵去重最壞只得到乾淨的 409；重送記憶須撐過切店失敗、插入別動作、插入同一動作不同內容等中途事件，只在真正身分終止時清空、依 `(resource, action, body)` 分別記憶（每一份實際送出過的內容各自獨立記憶，不是只記最近一次）；一旦確定結果，`reply` 的強證據 `RESOLVED` 淘汰對應鍵（確認後再送同樣內容是全新意圖），`claim`／`release` 的弱證據 `RESOLVED` 刻意不淘汰（`expected_epoch` 生效後只會前進，同一個 `expected_epoch` 之後只可能是字面重送）；`transfer` 無收據則維持卡住 | `interaction.mjs` 的 `threadReconciliation()`／`confirmWeak()`／`#lastAttempt`，`#load()`／`submit()`／`logout()`／`revoke()` 接線 | 同檔「claim 的 POST 已生效…」「claim 延遲提交…」「claim 他人搶接…」「claim 確定未套用…」「claim 連續兩次重整解除卡住之後…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 延遲提交…」「reply 真的沒有生效…」「reply 的 CHECK_ORIGINAL 連續兩次查無事件而解除…（Codex 三輪獨審重現案例）」「transfer 逾時後查明…」十二項；`thread_workbench_dom.test.mjs`「CHECK_ORIGINAL 期間操作面板…」「reply 逾時卡住解除後遇到切店失敗…」「reply 逾時卡住解除後插入另一種動作…」「reply 逾時卡住解除後改送不同內容…」三項（Codex 四輪獨審重現案例）；「reply 逾時卡住兩次空查解除後，先插入另一段不同內容的回覆、再重送最初那段內容…」一項（Codex 五輪獨審重現案例）；「兩次完全成功、沒有逾時的獨立 reply 送出同樣內容，必須各自產生新的事件…」一項（Codex 六輪獨審重現案例）；「release／claim 送出後回應遺失，相同 Case/Work 下別人先接手，兩次重整觀察到的 owner 不同…」兩項（Codex 九輪獨審重現案例）；「release／claim 送出後回應遺失，owner 先改變（A→B）、之後維持穩定在 B…」兩項（Codex 十輪獨審重現案例） |
 | 3 | access_controls：逐字稿可見與錄音可播放分離、owner_epoch 過期狀態原樣呈現、未授權能力不給操作 | `projection()`（既有泛用邏輯，未改）＋本卡 `thread` 讀取分支 | 同檔第 2、3、8 項 |
 | 2 | P0 human_workflow：`write_scopes` 擴大後，`services/application/threads.py` 新增 `lease-evidence`／`transfer-evidence` 兩個唯讀核對動作，分別接線既有的 `read_lease_operation_evidence`（依本次連線 session 已授權的 `app.actor_id`、原 `event_id`／`attempt`／`expected_epoch` 核對 CLAIM／RETURN 是否確實由本人完成）與 `read_transfer_attempt_evidence`（依單一轉接嘗試本身查核，不把 session 目前是否接通冒充成這次轉接的結果）；`/v1/context` 補回呼叫者自己的 `actor_id`。用戶端 `thread-workbench.mjs` 在 `recheck` 期間主動呼叫 `lease-evidence`，`verified:true` 時以其短路既有弱證據兩次觀察、`verified:false` 或端點不可用時完全回退既有流程不受影響；轉接新增「查核轉接結果」按鈕呼叫 `transfer-evidence`（用新增的 `attempt_id` 本地值，不是顯示用的 provider 端 `transfer_id`，兩者是不同識別空間） | `services/application/http.py`（`/v1/context` 加 `actor_id`）；`services/application/threads.py`（`_COMMANDS` 新增 `lease-evidence`／`transfer-evidence`、`dispatch()` 驗證、`workbench()` 兩個新分支、`transfer` 分支新增 `attempt_id` 本地值解析）；`clients/full_v1/application.mjs`（`command()` 無 key 時不送出 `Idempotency-Key: undefined`）；`clients/full_v1/interaction.mjs`／`thread-workbench.mjs`（`pendingLeaseAttempt`、`leaseEvidenceVerified()`、`check-transfer` 分支） | `tests/full_v1_interaction/thread_workbench_dom.test.mjs`「P0 human_workflow：claim 逾時後，伺服器端 lease-evidence 核對 verified:true，單次 recheck 就能解除查核…」「release 逾時後，伺服器端 lease-evidence 核對 verified:false…完全不影響既有弱證據查核流程…」「轉接送出後（REQUESTED），真人點擊查核轉接結果會呼叫 transfer-evidence…」三項；`tests/db/full_v1_application/test_thread_workbench_evidence.py`（PG、本機無 psycopg 未執行，見驗證紀錄）`test_lease_evidence_http_verifies_own_claim_and_return`／`test_lease_evidence_http_rejects_malformed_requests`／`test_lease_evidence_concurrent_reads_serialize_with_a_write`／`test_transfer_evidence_http_uses_attempt_id_not_remote_transfer_id` 四項 |
+| 2 | P0 human_workflow：`leaseEvidenceOutcome()` 不得把「查核這一筆的第一次呼叫就 404」與「這個部署已經證明過有這個端點之後才出現的 404」當成同一回事——一旦曾經對同一條 `lease-evidence` 查核管道收到過任何非 404 回應（`verified:true`／`false`，或端點存在但本身暫時失敗的 5xx），後續同一筆查核再收到 404 一律視為查核管道本身的暫時狀況（`FAILED`），不得清空 `pendingLeaseAttempt` 退回弱證據機制而誤放行 `return-to-ai`；只有「從未確認過這個端點存在」時的 404 才是真正的 `NO_CHANNEL` | `thread-workbench.mjs` `leaseEvidenceChannelConfirmed`、`leaseEvidenceOutcome()` | `thread_workbench_dom.test.mjs`「P0 human_workflow：release 逾時後，lease-evidence 第一次已查到 verified:false（證明端點存在），之後接連幾次 404…（Codex 二十二輪獨審重現：單次 404 誤判 NO_CHANNEL 放行 return-to-ai）」一項 |
 | — | 換帳號、撤權、切店失敗、焦點回返（含觸發元件消失的備援，備援標題 `tabindex="-1"`）套用於 `thread` 路由，且真的有可點擊的 DOM 可操作 | 沿用既有 `switchStore`／`revoke`／`open(route,focus)`／`back()`；**可操作畫面**：`thread-workbench.mjs` `mount()` 的 `focusAfterRender()`／`lastFocusTriple`、`renderHome()` 的 `switchError` 顯示 | 同檔「商家切店時…」「claim 送出中被撤權…」「開啟 Thread 帶 focus 三元組…」三項；`thread_workbench_dom.test.mjs`「登入前顯示登入表單…」「鍵盤焦點回返：返回時觸發元件仍存在…」「鍵盤焦點回返：目的頁渲染後才判斷…元件消失時…」「換帳號（切店）…」「切店失敗時保留原店資料並顯示 switchError…」「讀取失敗時顯示錯誤畫面…」六項 |
 
 驗證紀錄（本機、語法／單元層級）：
@@ -1308,3 +1309,48 @@ owner 續接可操作的 UI 範圍，不在缺少伺服器契約的情況下猜�
 > 新增的 `test_take_over_and_return_to_ai_without_any_thread_lease` 本機無 psycopg／
 > PostgreSQL 無法收集或執行（與既有五項同），交 hosted CI 執行。未跑瀏覽器／裝置、
 > PostgreSQL、真實語音 Gateway／供應商、hosted CI 或部署。
+
+> 修訂（第二十二輪，Codex 獨審候選 `0822c5c037e58e35dc98c00c059a523e67c6270e` 退修 1 項，
+> 第二項 timeline_projection／access_controls 受管內容缺口沿用第二十、二十一輪已記錄的
+> `DEV-FIX-5DD240EDEFDF6D2E` 依賴，本輪未再重複診斷）：
+>
+> 1. P0 human_workflow：`leaseEvidenceOutcome()` 把任一次 404 都當成「這個部署根本沒有這個
+>    端點」（`NO_CHANNEL`），不分這是查核這一筆的第一次呼叫、還是在已經拿到過非 404 回應之後
+>    才出現的 404。重現：`lease-evidence` 第一次回 `verified:false`（伺服器端已經用原始
+>    `event_id`／`attempt` 核對過，明確查到未套用——這同時證明了這個部署確實有這個端點），
+>    第二次回 404 `RESOURCE_NOT_FOUND`。先前的 `recheck` 分支看到 `outcome === 'NO_CHANNEL'`
+>    就清空 `pendingLeaseAttempt`，而 `ui.refresh()` 內部既有弱證據機制（`confirmWeak()`）
+>    可能已經連續兩次一致觀察判定弱 `RESOLVED`，兩者疊加之下 `maybeContinueWork()`
+>    （`thread-workbench.mjs:702-704` 判斷式）因為 `pendingLeaseAttempt` 已被清空而失去攔阻，
+>    對一筆從未真正查核到明確結果的原鍵自動送出一次真正的 `return-to-ai`——第一次查核已經
+>    證明這個部署有這個端點，第二次 404 不可能是「這個部署沒有這個端點」，只能是查核管道
+>    本身的暫時狀況，不應該被當成「確定沒有這個端點」而放棄查核、退回弱證據。
+>
+>    修正：新增 `leaseEvidenceChannelConfirmed`（`mount()` 生命週期內持續有效的旗標，記錄
+>    「這個部署是否曾經對 `lease-evidence` 回應過任何非 404 結果」這個部署本身的事實，不隨
+>    單筆 `pendingLeaseAttempt` 建立／清空而重置）。`leaseEvidenceOutcome()` 成功取得回應
+>    （不論 `verified` 是 `true` 或 `false`）或收到非 404 的錯誤時，都把這個旗標設為
+>    `true`；收到 404 時，只有這個旗標仍是 `false`（代表這個部署從未證明過有這個端點）才
+>    回傳 `NO_CHANNEL`，旗標已是 `true` 時一律回傳 `FAILED`（與逾時／5xx／網路同一處理：
+>    維持 `pendingLeaseAttempt`、下次 `recheck` 繼續查核，期間繼續攔阻
+>    `maybeContinueWork()` 的自動續辦）。既有「從未部署這個端點、第一次查核就 404」的既有
+>    行為（退回純弱證據機制）不受影響——這類部署的旗標從頭到尾都是 `false`。
+>
+>    新增 1 項 DOM 回歸：`lease-evidence` 第一次 `verified:false`、接著連續兩次 404、第四次
+>    才查到明確 `verified:true`；先在本輪修正前的 `thread-workbench.mjs` 上重現，第二次
+>    `recheck` 後 `returnToAiCalls` 從預期 `0` 變成實際 `1`（與 Codex 回報現象一致），套用
+>    修正後四次 `recheck` 的 `leaseEvidenceCalls`／`returnToAiCalls` 均符合預期，且人工填寫
+>    的交還摘要全程保留、`verified:true` 之後只續辦一次不重複送出。
+>
+> 驗證：`node --test tests/full_v1_interaction/*.test.mjs` 139 passed、0 failed（新增 1 項，
+> Node 24.22.3）；`node tests/prototype-regression.cjs` 18/18 exit 0；
+> `node tests/workbench_frontend_test.cjs` 11/11 exit 0；
+> `python3 -B -m pytest -p no:cacheprovider -q tests/full_v1_interaction
+> tests/full_v1/workbench/test_timeline_projection.py
+> --ignore=tests/full_v1_interaction/test_client.py` 876 passed、exit 0（Python 3.12.3，
+> 本輪未改動 Python 檔案，數量與前輪相同；`test_client.py` 缺 `psycopg` 同前幾輪，非本輪
+> 回歸）；`python3 -B scripts/validate_repository.py` 1263 links、exit 0；`git diff --check`
+> exit 0。本輪只改動 `clients/full_v1/thread-workbench.mjs`（`leaseEvidenceOutcome()`）與
+> `tests/full_v1_interaction/thread_workbench_dom.test.mjs`（新增回歸），未改動
+> `services/`／`tests/db/`，沿用前輪已交 hosted CI 的 PG 測試結果。未跑瀏覽器／裝置實機、
+> PostgreSQL、真實語音 Gateway／供應商、部署、hosted CI。

@@ -540,19 +540,37 @@ export function mount(doc, fetchSession, domains) {
   // 記憶影響到這次全新、合法的操作。
   let pendingLeaseAttempt;
 
+  // Codex 二十二輪獨審重現（P0 human_workflow）：先前把任一次 404 都當成「這個部署根本沒有
+  // 這個端點」（NO_CHANNEL），不分這是查核這一筆的第一次呼叫、還是在已經拿到過非 404 回應
+  // （verified:true／false，或這個端點本身存在但暫時失敗的 5xx）之後才出現的 404。一旦第一次
+  // 呼叫已經證明這個端點確實存在於這個部署（不論回應是 verified 或任何非 404 的錯誤——見
+  // services/application/threads.py:dispatch() 只有「完全不認得這個 action」才會在還沒進入
+  // lease-evidence 本身的邏輯之前就回 404，其餘情況都已經進了這個動作的處理，不會再回
+  // 404），之後同一筆查核再收到 404 就不可能是「這個部署沒有這個端點」，只能是查核管道本身
+  // 的暫時狀況（例如中間代理、路由暫時性問題）——清空 pendingLeaseAttempt 並退回既有弱證據
+  // 機制，會讓一筆從未真正查核到明確結果的原鍵被弱證據誤放行續辦。一旦確認過這個端點存在，
+  // 就記住這件事（leaseEvidenceChannelConfirmed，整個 mount() 生命週期內持續有效，不隨單筆
+  // pendingLeaseAttempt 重置——這是部署本身是否具備這個端點的事實，不是某一筆查核的狀態），
+  // 之後的 404 一律當作 FAILED（維持這筆記憶、下次 recheck 再試），只有「從未確認過這個端點
+  // 存在」時的 404 才真的是 NO_CHANNEL。
+  let leaseEvidenceChannelConfirmed = false;
+
   async function leaseEvidenceOutcome(threadId, context, attempt) {
     const kind = { claim: 'CLAIM', release: 'RETURN' }[attempt?.action];
     if (!kind || !attempt.attempt || !Number.isSafeInteger(attempt.expected_epoch)) return { outcome: 'NO_CHANNEL' };
     try {
       const result = await api.command(context, { group: 'thread', id: threadId }, { action: 'lease-evidence',
         body: { event_id: attempt.key, kind, attempt: attempt.attempt, expected_epoch: attempt.expected_epoch } });
+      leaseEvidenceChannelConfirmed = true;
       return { outcome: result?.verified === true ? 'VERIFIED' : 'UNVERIFIED' };
     } catch (error) {
-      // 404：這個部署根本沒有這個端點（尚未部署），不是「查核到確定未套用」，退回既有純弱
-      // 證據機制，不再嘗試查核這一筆——見既有說明，不能因為查無法連上這個查核管道，就連帶
-      // 鎖住所有沒有部署這個端點的既有部署。其餘（逾時／5xx／網路）是這個查核管道本身暫時
-      // 用不了，維持這筆記憶、下次 recheck 再試，期間繼續攔阻 maybeContinueWork() 的自動續辦。
-      return error.status === 404 ? { outcome: 'NO_CHANNEL' } : { outcome: 'FAILED', error };
+      // 404：只有在這個部署從未對這一條查核管道回應過非 404（亦即從未證明過這個端點存在）
+      // 時，才真的是「這個部署根本沒有這個端點」，退回既有純弱證據機制，不再嘗試查核這一筆。
+      // 一旦曾經確認過端點存在，後續 404 跟其餘（逾時／5xx／網路）一樣只是這個查核管道本身
+      // 暫時用不了，不能反過來推翻「端點存在」這個已經證明過的事實，維持這筆記憶、下次
+      // recheck 再試，期間繼續攔阻 maybeContinueWork() 的自動續辦。
+      if (error.status !== 404) { leaseEvidenceChannelConfirmed = true; return { outcome: 'FAILED', error }; }
+      return leaseEvidenceChannelConfirmed ? { outcome: 'FAILED', error } : { outcome: 'NO_CHANNEL' };
     }
   }
 

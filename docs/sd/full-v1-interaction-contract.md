@@ -742,6 +742,17 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      Supervisor 協調已落地為獨立任務 `DEV-FIX-5DD240EDEFDF6D2E`（`in_progress`，尚未提供可讀回
      端點），請 Supervisor 待其完成後列為本卡 `depends_on` 並重新分派。
      完整細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「修訂（第二十一輪）」節。
+- **v2.22 修訂**（Codex 獨審候選 `0822c5c` 退修 1 項）：
+  1. P0：`leaseEvidenceOutcome()` 把任一次 404 都當成「這個部署根本沒有這個端點」
+     （`NO_CHANNEL`），不分這是查核這一筆的第一次呼叫、還是在已經拿到過非 404 回應（例如明確
+     `verified:false`，已經證明這個部署確實有這個端點）之後才出現的 404。第一次已查到
+     `verified:false`、第二次改回 404 時，`recheck` 分支清空 `pendingLeaseAttempt`，疊加既有
+     弱證據機制的誤判，對一筆從未真正查核到明確結果的原鍵自動送出一次 `return-to-ai`。改為
+     新增 `leaseEvidenceChannelConfirmed`（`mount()` 生命週期內持續有效，記錄這個部署是否曾經
+     對 `lease-evidence` 回應過任何非 404 結果），只有這個旗標仍是 `false`（從未證明過有這個
+     端點）時收到 404 才回傳 `NO_CHANNEL`；旗標已是 `true` 時一律回傳 `FAILED`（與逾時／5xx／
+     網路同一處理，維持這筆記憶、下次 `recheck` 繼續查核）。
+     完整細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「修訂（第二十二輪）」節。
 
 ### human_workflow 與 AI 恢復邊界
 
