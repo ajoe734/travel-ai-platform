@@ -11,6 +11,8 @@ from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import parse_qs
 
 from services.authorization.errors import AuthorizationError, unverified_approval_rejected
+from services.ops.cross_tenant_metrics import observe_scope_rejection
+from services.ops.telemetry import request_span
 from services.workbench.errors import WorkbenchError
 from services.fulfillment.errors import FulfillmentError
 
@@ -131,8 +133,22 @@ class Application:
 
     def __call__(self, environ: Mapping[str, Any], start_response: Callable[..., Any]):
         trace_id = str(uuid.uuid4())
+        parts = _segments(environ.get("PATH_INFO", ""))
+        if len(parts) != 4 or parts[:2] != ("v1", "threads"):
+            status, payload = self._respond(environ, trace_id, {})
+        else:
+            with request_span("http.threads", trace_id=trace_id) as span:
+                status, payload = self._respond(environ, trace_id, span)
+                span.update(outcome=payload.get("code", "CONFLICT") if status >= 400 else "OK",
+                            status="ERROR" if status >= 500 else "OK")
+        body = json.dumps(payload, default=_wire, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        start_response(f"{status} {HTTPStatus(status).phrase}", [("Content-Type", "application/problem+json" if status >= 400 else "application/json"), ("Content-Length", str(len(body))), ("X-Trace-Id", trace_id)])
+        return [body]
+
+    def _respond(self, environ: Mapping[str, Any], trace_id: str, scope: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """scope 收登入租戶及已驗證的關聯欄位，供拒絕觀測與 span 使用。"""
         try:
-            status, payload = self._dispatch(environ)
+            status, payload = self._dispatch(environ, scope)
         except (WorkbenchError, FulfillmentError) as exc:
             status, payload = exc.http_status, self._problem(exc.http_status, exc.code, exc.detail, trace_id, retryable=False)
         except AuthorizationError as exc:
@@ -145,9 +161,9 @@ class Application:
             status, payload = 403, self._problem(403, "SCOPE_DENIED", "目前身分沒有此工作範圍", trace_id, retryable=False)
         except (json.JSONDecodeError, UnicodeDecodeError):
             status, payload = 400, self._problem(400, "INVALID_REQUEST", "JSON body 格式無效", trace_id, retryable=False)
-        body = json.dumps(payload, default=_wire, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        start_response(f"{status} {HTTPStatus(status).phrase}", [("Content-Type", "application/problem+json" if status >= 400 else "application/json"), ("Content-Length", str(len(body))), ("X-Trace-Id", trace_id)])
-        return [body]
+        if status >= 400:
+            observe_scope_rejection(scope.get("tenant_id"), payload.get("code"))
+        return status, payload
 
     @staticmethod
     def _problem(status: int, code: str, detail: str, trace_id: str, *, retryable: bool) -> dict[str, Any]:
@@ -300,13 +316,16 @@ class Application:
             raise _HttpError(400, "INVALID_REQUEST", f"{field} 必須是 ISO-8601 時間") from exc
         return value
 
-    def _dispatch(self, environ: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _dispatch(self, environ: Mapping[str, Any], scope: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         method, parts = environ.get("REQUEST_METHOD", "GET"), _segments(environ.get("PATH_INFO", ""))
         if method == "GET" and parts == ("healthz",):
             return 200, {"status": "ok"}
-        context, query = self._context(environ), self._query(environ)
+        context = self._context(environ)
+        scope["tenant_id"] = context.tenant_id
+        query = self._query(environ)
         if len(parts) == 4 and parts[:2] == ("v1", "threads"):
-            from .threads import dispatch
+            from .threads import dispatch, span_fields
+            scope.update(span_fields(parts[2], parts[3]))
             self._require(context, "workbench:read", subject=_MERCHANT)
             if method == "POST":
                 self._require(context, "workbench:write", subject=_MERCHANT)
@@ -462,4 +481,6 @@ class Application:
         context = self._context({"HTTP_AUTHORIZATION": authorization})
         self._require(context, "workbench:read", subject=_MERCHANT)
         self._require(context, "workbench:write", subject=_MERCHANT)
-        return dispatch(self._threads, context, "POST", thread_id, "turn", {"session_id": session_id}, None)[1]
+        with request_span("worker.turn", trace_id=str(uuid.uuid4())) as span:
+            span["tenant_id"] = context.tenant_id
+            return dispatch(self._threads, context, "POST", thread_id, "turn", {"session_id": session_id}, None)[1]

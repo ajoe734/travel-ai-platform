@@ -1,0 +1,182 @@
+# 統一文字與語音客服：分租戶放量、遙測、回復演練與舊入口退役手冊（UCV-12）
+
+本文件是 `FV1-RECOVERY-CANARY` 的開發交付與操作程序，對應 `20d55580c830a55f6616b92825ba7850fe0ca8d8:docs/collaboration/unified-conversation-implementation-tasks.md § UCV-12` 與 [ADR 0007](../adr/0007-canonical-inbound-conversation-projection.md)。備份還原、租約查核與舊入口逐項盤點以 [full-v1-recovery.md](./full-v1-recovery.md) 為準，本文只補放量開關、遙測與停止條件。
+
+> [!IMPORTANT]
+> 這是開發環境交付與隔離演練，不代表真實渠道、供應商或正式環境的放量已獲批准。真實整合與正式驗收由 `VOICE-E2E-TRAVEL-01` 承接。
+
+## 1. 基線與既有成果
+
+- 來源成果為 `d7c08681a24864feb38cf4175d9e4b0907a55367`，合併基線為 `dev` 的 `d9a28c0510aed18d6169f4d4422cda7addbf1ceb`，已含 DEV-20。
+- 追溯 `FV1-RECOVERY`、`FV1-EXECUTION`、`ENG-09`、`ENG-12`、`AOH-06`、`AOH-08`、`AOH-10`、`OSS-02`，以及 `F10`、`F11`、`F12`、`V1-AT-028`、`V1-AT-032`、`V1-AT-044..045`、`V1-AT-048`、`V1-AT-051`、`V1-AT-055`、`UCV-AT-005..008`、`UCV-AT-011..012`。
+- OSS-02：[canary.py](../../services/ops/canary.py)、[telemetry.py](../../services/ops/telemetry.py) 與 [cross_tenant_metrics.py](../../services/ops/cross_tenant_metrics.py) 只用 Python 標準函式庫及既有相依，沒有新增第三方元件、授權或費用。退出方式是停止掛上 `TelemetryHandler`，並把渠道設為 `DISABLED`。沒有資料表變更，不需資料回復。
+
+### DEV 至 DEV-20 已合併成果盤點（不重做）
+
+| 子卡 | 合併提交 | 已交付範圍與模組 | 對應驗收項 |
+| --- | --- | --- | --- |
+| DEV | `579e4ff`（#285） | 補齊 `thread_id`／`case_id`／`channel_session_id`／`event_id`／`owner_epoch`／`operation_ref` 日誌白名單並排除巢狀敏感值（[logging.py](../../services/ops/logging.py)） | `telemetry` |
+| DEV-2 | `61c0ff9`（#302） | `RecoveryWorker` 依 `(tenant, account, environment, operation, DISPATCH)` 停寫發布渠道並保留 `RECONCILE` 查詢（[recovery.py](../../services/ops/recovery.py)） | `recovery_drill` |
+| DEV-3 | `aca5889`（#312） | 舊文字與語音入口直接／間接 caller 盤點及單組 `assess_retirement` 唯讀守衛（[retirement.py](../../services/ops/retirement.py)） | `retirement_inventory` |
+| DEV-4 | `0baf4ad`（#322） | 分租戶唯讀量測 `UNKNOWN` 等待區間與查核恢復（[reconciliation_metrics.py](../../services/ops/reconciliation_metrics.py)） | `telemetry` |
+| DEV-5 | `49956bf`（#360） | 由正式通知回執重播量測投遞延遲與回執觀測延遲（[delivery_metrics.py](../../services/ops/delivery_metrics.py)） | `telemetry` |
+| DEV-6 | `20f7943`（#364） | 由持久化語音轉接收據量測轉接結果（[transfer_metrics.py](../../services/ops/transfer_metrics.py)） | `telemetry` |
+| DEV-7 | `d928c62`（#368） | 由 `identity_link` 最新修訂量測身分連結狀態（[identity_metrics.py](../../services/ops/identity_metrics.py)） | `telemetry` |
+| DEV-8 | `103f9ae`（#374） | 由正式通知重播量測首次派送與補送次數（[delivery_metrics.py](../../services/ops/delivery_metrics.py)） | `telemetry` |
+| DEV-9 | `f9b9d5b`（#379） | 依租戶與業務操作量測首次與額外派送（[operation_metrics.py](../../services/ops/operation_metrics.py)） | `telemetry` |
+| DEV-10 | `9693105`（#382） | 依 PostgreSQL UUID 規範去重未派送與不可見任務（[operation_metrics.py](../../services/ops/operation_metrics.py)） | `telemetry` |
+| DEV-11 | `f8605c7`（#384） | 由正式提交入口量測舊 `owner_epoch` 與 `HUMAN_HANDLING` 攔截（[reply_fence_metrics.py](../../services/ops/reply_fence_metrics.py)） | `telemetry` |
+| DEV-12 | `5dabddd`（#386） | 依租戶記錄正式文字收件 `CREATED`／`DUPLICATE`（[inbound_metrics.py](../../services/ops/inbound_metrics.py)） | `telemetry` |
+| DEV-13 | `248fb99`（#388） | 依租戶記錄正式文字收件案件接續結果（[inbound_metrics.py](../../services/ops/inbound_metrics.py)） | `telemetry` |
+| DEV-14 | `2b16298`（#395） | 依獨立部署清冊逐組核對 `assess_retirement_inventory`（[retirement.py](../../services/ops/retirement.py)） | `retirement_inventory` |
+| DEV-15 | `f250992`（#402） | 隔離雙庫合成計費全欄位備份還原與多欄位異內容重播拒絕（[test_billing_restore.py](../../tests/db/full_v1_recovery/test_billing_restore.py)） | `recovery_drill` |
+| DEV-16 | `a8f3779`（#404） | 同步復原手冊與演練步數自動檢查（[test_recovery_runbook_steps.py](../../tests/full_v1/ops/test_recovery_runbook_steps.py)） | `recovery_drill` |
+| DEV-17 | `9287310`（#419） | 隔離雙庫 14 步演練納入對話收件投影還原與重播冪等（[full_v1_recovery.py](../../scripts/full_v1_recovery.py)） | `recovery_drill` |
+| DEV-18 | `f389a1d`（#461） | 還原後回覆租約單一 owner、舊 epoch 攔截與跨租戶隔離（[test_owner_lease_restore.py](../../tests/db/full_v1_recovery/test_owner_lease_restore.py)） | `recovery_drill` |
+| DEV-19 | `ad96adb`（#465） | 停機期間到期租約的還原攔截與單次停用（見 [full-v1-recovery.md](./full-v1-recovery.md)） | `recovery_drill` |
+| DEV-20 | `d9a28c0`（#466） | 逾期停用租約的再停用、關閉與受權操作入口（[threads.py](../../services/application/threads.py)） | `recovery_drill` |
+
+### 接續 `d7c0868` 時的整併
+
+| 原狀 | 處理 |
+| --- | --- |
+| `CanaryGate` 只由測試建立，`http.py` 只攔截它的例外，正式入口沒有實際閘門 | 閘門併入 [ThreadRuntime](../../services/application/threads.py)，由 `Application` 的對話入口與 `run_thread_worker` 共用。刪除 `canary_gate.py` |
+| 回退判定重寫了計數與識別碼規則 | 與 [retirement.py](../../services/ops/retirement.py) 共用 `count_blockers`、`is_identifier` |
+| 回退計數由呼叫端填入 | `measure_unresolved` 由資料庫讀取，範圍見第 4 節 |
+| 跨店觀測自成一種日誌格式 | 改為與其他 `*_metrics.py` 相同的結構日誌，統一由 `TelemetryHandler` 轉成 OTel 格式 |
+| 收件、攔截與跨店次數沒有來源，須由呼叫端提供 | `TelemetryHandler` 由既有觀測 logger 依租戶彙總 |
+| 未列入 `unknown_task_ids` 的 UNKNOWN 不會告警 | 未結任務一律由復原責任清單補入 |
+
+## 2. 分租戶、分渠道開關
+
+部署端提供 `ThreadRuntime(canary=...)`，每次判定都呼叫它取得目前的 `CanaryRegistry`。登錄表不可變，變更時整份替換，所有副本須換到同一版本才算停寫。渠道由資料庫的 `channel_session` 或 `source_account` 決定，不採信請求或 provider 自報。
+
+| 狀態 | inbound、reply、transfer | turn | 讀取、lease-evidence、transfer-evidence、claim、release、expire、close |
+| --- | --- | --- | --- |
+| 未登錄、`DISABLED`、環境不符 | 422 | 只接續未決收據 | 沿用既有授權 |
+| `ENABLED`（須明確設定 `single_owner=True`） | 放行 | 放行 | 沿用既有授權 |
+| `STOPPED` | 422 | 只接續未決收據 | 沿用既有授權 |
+
+- 拒絕沿用既有契約 `422 CAPABILITY_UNAVAILABLE`。沒有設定 `canary` 時，只有 `MOCK` 測試組裝不設限，`SANDBOX` 與 `PRODUCTION` 一律關閉。`TEST` 租戶在對話 runtime 的環境代碼是 `MOCK`。
+- **inbound 未放行時不寫入也不 ACK。** 轉送者須保留原事件，開放後以原 `source_event_id` 重送。轉送者沒有保留能力時，不可停這個渠道，須先改由既有入口接手。
+- **turn 在每次重讀授權時重新判定。** 停寫後，同一 binding 沒有 `PENDING`、`UNKNOWN` 或 `ACCEPTED` 收據就不呼叫模型。有未決收據時移除全部提案，只能用 `receipt.lookup` 以原鍵查核。模型執行期間停寫，也不會再投遞回覆。已送往供應商的操作不會中斷，結果照常記錄。
+- 租約動作不受開關限制，停寫時仍可由真人接手、停用或關閉。停寫期間交還 AI 不會恢復 AI 回覆。
+
+### 放量步驟（逐 tenant、逐 channel）
+
+| 階段 | 範圍 | 進入下一階段的條件 |
+| --- | --- | --- |
+| 0 開發隔離 | 合成 `TEST` 租戶與隔離 PostgreSQL 16 | 本文第 6 節案例與 14 步演練在同一候選通過 |
+| 1 單店單渠道 | `VOICE-E2E-TRAVEL-01` 核准的一店一渠道，其餘不登錄 | 單一 owner 已核定，收集器收得到該租戶紀錄，沒有停止條件，未決操作歸零 |
+| 2 同店第二渠道 | 逐一增加渠道，共用 Thread 與 reply_lease | 跨渠道接續、交接與舊 AI 攔截正常，雙回覆為零 |
+| 3 其他租戶 | 逐店重做階段 1、2 | 前一店完成觀測窗口並保留回退判定紀錄 |
+
+### 停止條件
+
+[evaluate_canary_alerts](../../services/ops/telemetry.py) 只產生告警，不會自行改開關。`stop_rollout=True` 時，值班人員須立即以 `stop_mutations` 產生新登錄表並替換。`UNKNOWN` 門檻預設 300 秒，由部署端依渠道調整。
+
+| 告警 | 要求停寫 | 責任域 | 條件與處置 |
+| --- | --- | --- | --- |
+| `DUAL_REPLY_DETECTED` | 是 | `conversation_ownership` | AI 在非 `AI_ACTIVE` 租約回覆，或同一 epoch 有 AI 與真人回覆。保存事件與租約 |
+| `CROSS_TENANT_REJECTION` | 是 | `tenant_isolation_boundary` | 領域層判定跨店參照。核查登入範圍與 RLS |
+| `DUPLICATE_OPERATION_DISPATCH` | 是 | `execution_idempotency` | 同一業務操作有額外派送。查核原 `business_key` 與外部收據，額外派送不等於重複成交 |
+| `UNKNOWN_OPERATION_OVERDUE` | 是 | `reconciliation_ops` | 任一 `UNKNOWN` 等待達門檻。維持停寫，以原鍵查核 |
+| `OVERDUE_RECONCILIATION` | 是 | `reconciliation_ops` | 任務已過查核時間或期限 |
+| `EXPIRED_EXECUTION_LEASE` | 是 | `reconciliation_ops` | 執行租約過期而任務未收尾 |
+| `INBOX_EXCEPTION` | 是 | `ingress_projection` | 收件隔離、死信或異內容衝突 |
+| `STALE_OWNER_EPOCH_FENCED` | 否 | `conversation_ownership` | 晚到回覆已被攔截。追查來源 |
+| `SCOPE_DENIED` | 否 | `tenant_isolation_boundary` | 登入身分沒有該範圍。RLS 不揭露資源屬於他店或不存在，須人工判讀 |
+| `STUCK_PUBLICATION` | 否 | `publication_delivery` | 發布逾時未決。依原鍵查核，不重送 |
+
+## 3. OTel 相容遙測
+
+部署端呼叫 `TelemetryHandler(export).attach()`，把既有觀測日誌、請求 span 與交易收據紀錄交給收集器。本卡只產生 OTel 相容結構，沒有內建網路匯出，也沒有接上任何收集器。
+
+- `/v1/threads/*` 每次請求輸出一個 span，`trace_id` 是回應標頭 `X-Trace-Id` 去掉連字號，期間的日誌共用同一 trace。背景 `run_thread_worker` 有自己的 trace。
+- `canary_gate` 帶 `thread_id`、`channel_session_id`，並在已知時帶 `case_id`、`event_id`、`owner_epoch`。交易收據提交後的 `conversation_operation` 帶齊六個關聯欄位，`operation_ref` 與語音閘道一致，使用收據識別碼。
+- 輸出一律再經 [logging.py](../../services/ops/logging.py) 白名單，值只接受單一識別碼。憑證、個資、音檔、錄音、逐字稿、提示詞與模型原文以 `[REDACTED]` 取代，未列入的欄位捨棄。路徑上只有標準 UUID 與已知動作會進入 span。
+- 計數只涵蓋本程序，`drain(tenant_id)` 取走一個觀測窗口。多副本須由收集器彙總。`export_failures` 大於零表示觀測有缺口，不可用來證明零流量。INFO 日誌不是耐久稽核。
+
+| 量測 | 來源 | 指標 |
+| --- | --- | --- |
+| 驗證與接續 | `measure_identity_link_metrics`、`observe_text_inbound` | `travel.identity_links`、`travel.inbound.continuation` |
+| 重送與補送 | `observe_text_inbound`、`measure_delivery_metrics` | `travel.inbound.events`、`travel.delivery.dispatches` |
+| 晚到攔截、雙回覆 | `observe_rejection`、`detect_dual_reply_anomalies` | `travel.reply_fence.rejections`、`travel.reply.dual_reply_anomalies` |
+| 人工轉接 | `measure_transfer_metrics` | `travel.voice.transfers` |
+| 重複操作 | `measure_operation_metrics` | `travel.operations.dispatches` |
+| 跨店拒絕 | `observe_scope_rejection` | `travel.security.cross_tenant_rejections`、`travel.security.scope_denied` |
+| UNKNOWN 等待 | `measure_reconciliation` | `travel.reconciliation.unknown_open_count`、`unknown_resolved_count`、`unknown_open_max_wait_seconds`、`unreadable_count` |
+| 投遞延遲 | `measure_delivery_metrics` | `travel.delivery.valid_samples`、`latency_avg_seconds`、`observation_delay_avg_seconds`，沒有有效樣本時不輸出平均值 |
+
+## 4. 停寫、復原與回退
+
+備份、還原、租約查核與重播步驟依 [full-v1-recovery.md](./full-v1-recovery.md)。加入放量開關後的順序如下。
+
+1. **停寫。** 以 `stop_mutations` 停止該租戶渠道並替換所有副本的登錄表。發布 worker 另以 `OperationPolicy.stopped_channels` 停止，兩者管理不同渠道，不能互相代替。舊入口不受本開關控制，須依原手冊逐一停止。
+2. **查核。** 以 `measure_unresolved` 及 `incident_report` 清點，用原 `business_key` 查核 `PENDING` 與 `UNKNOWN`。對話交易可繼續以 `turn` 查核，投遞 `UNKNOWN` 由部署端以 `submit_customer_reply` 的 `reconcile_unknown` 補查。不得換鍵重送。計數範圍與須另查的項目見下表。
+3. **還原與重播。** 只在已標記的隔離空庫演練。遷移、回填、投影重建與重播去重依原手冊，重播後事件、outbox、計費及通知不得增加。
+4. **判定。** 以目前開關設定呼叫 `assess_rollback_readiness`。未決數依整個租戶計算，因為任務沒有對話渠道欄位，其他渠道的未決操作也會阻擋。
+
+`measure_unresolved` 的計數範圍如下，任何一項不為零都會阻擋回退。
+
+| 資料 | 計為 `pending` | 計為 `unknown` | 解除條件 |
+| --- | --- | --- | --- |
+| `recovery_backlog` 的任務、退款與通知 | 等待、排隊或已受理 | 結果 `UNKNOWN` | 原鍵查得結果並收尾。其餘未結任務計為 `in_flight` |
+| 客戶回覆投遞 | 已要求但未派送 | 已開始但沒有紀錄，或 `UNKNOWN` 未補查 | 派送並取得結果，或以 `reconcile_unknown` 補查 |
+| `voice_transfer` | `REQUESTED`、`RINGING` | `CONNECTED` 但缺供應商結果或通話未關閉，以及無法判讀的列 | 轉接為 `FAILED`，或 `CONNECTED` 且證據完整 |
+| `inbox_event` | `RECEIVED`，不含通知回執 | — | 經原入口以原 `source_event_id` 重送並處理完成，成為 `PROCESSED` |
+
+- 通知回執由重播器直接讀取，會一直停在 `RECEIVED`，未決與否看 `recovery_backlog` 的通知狀態。
+- 執行結果與訂位回呼不受停寫影響，可直接重送。對話收件與投影在同一交易提交，正常不會留下 `RECEIVED`。停寫時對話入口會拒絕重送，若仍有這種殘留，維持 `BLOCKED` 並追查來源。
+- 轉接未有結果就關閉的通話，供應商結果無法再經正式入口寫入，計數不會自行歸零。轉接接通後交還 AI 的通話，在關閉前也會阻擋。兩者都須先向供應商查證。前者維持 `BLOCKED` 並向前修復，不得直接改寫狀態來解除。
+- **以下不在計數內，判定前須另查：** 隔離與死信收件（`operational_alerts` 的 `inbox_exceptions`，告警為 `INBOX_EXCEPTION`）、進行中的通話、媒體處理、回覆租約，以及客戶回覆以外的 outbox 積壓。步驟依[原手冊](./full-v1-recovery.md)的「排空並查原鍵」。計數歸零不代表這些項目已排空。
+
+| 條件 | 結果 | 可執行 |
+| --- | --- | --- |
+| 未停寫，未決數不為零或缺少，相容性或外部成交未核實 | `BLOCKED` | 維持停寫並續查 |
+| 已停寫且排空，但舊版不相容或外部已成交 | `FORWARD_FIX_REQUIRED` | 保留帳本，向前修復。禁止以舊備份覆寫 |
+| 已停寫且排空，舊版相容且外部未成交 | `ROLLBACK_READY` | `registry.rollback` 改為 `DISABLED` |
+
+判定後開關又有變更，`rollback` 會拒絕舊判定，須重新核對。
+
+5. **恢復。** 解除停止條件並經原卡核准後，才以新的 `policy_version` 設為 `ENABLED`。
+
+## 5. 舊入口退役盤點
+
+**目前不可退役，全部維持相容。** 仍有直接 caller，也沒有現場零流量與零未決證據。逐項 caller、在途資料與取證步驟見 [DEV-3 盤點](./full-v1-recovery.md#fv1-recovery-canary-dev-3舊入口退役前覆核)。下表是在 `d9a28c0510aed18d6169f4d4422cda7addbf1ceb` 重查的現況，本卡沒有增加或移除舊入口的 caller。
+
+```bash
+rev=d9a28c0510aed18d6169f4d4422cda7addbf1ceb
+git grep -nE 'journeys|channels\.apply|inbound_event|run_worker_tick|dispatch_due_notifications|VoiceContinuationRequested' "$rev" -- clients services scripts
+git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inbound|TextChannelAdapter|prepare_text_ai_reply_event|record_text_human_reply_event|apply_text_delivery_receipt|queue_customer_reply|VoiceService|VoiceGatewayBoundary|booking_confirmation|receive_asynchronous_media|verify_consent' "$rev" -- services scripts
+```
+
+| 入口 | 直接與間接 caller | 在途資料 | 遷移與回退依據 | 判定 |
+| --- | --- | --- | --- | --- |
+| `POST /v1/journeys/{work}/{action}` | `clients/full_v1/application.mjs` → `http.py` → `journey.py` → `channels.py` 的 `apply` | `work_event`、`inbox_event`、`voice_session`、`outbox_event` | 限合成 `TEST` 租戶。核對原 `Idempotency-Key` 後才切換 | 保留，有直接 caller |
+| `receive_inbound_message` | `channels.py`、`threads.py` 的 `_Ingress.persist_inbound`、`ingress.py` 的 `receive_verified_text_inbound` | `inbox_event`、`conversation_event` | 新入口仍委派它，依 `source_event_id` 與 `raw_hash` 去重 | 保留，核心函式 |
+| `receive_verified_text_inbound` | `thread_channels.py`、`scripts/full_v1_recovery.py` | `inbox_event`、`conversation_event`、`outbox_event` | ADR 0007 的標準入口 | 保留，現行標準 |
+| 文字回覆 `record_text_human_reply_event`、`queue_customer_reply` | 前者由 `threads.py` 的 `reply` 呼叫，後者只見測試 caller | `conversation_event`、`outbox_event`、`reply_lease` | 綁定 `owner_epoch`，回退前核對未派送回覆 | 保留。無靜態 caller 不等於零流量 |
+| 語音 `VoiceService`、`VoiceContinuationRequested` | `channels.py`、`gateway_store.py`、`booking.py`、`continuation.py` | `voice_session`、`voice_transfer`、`outbox_event` | `0016_voice_transport`。斷線不取消未完成工作 | 保留，有直接 caller |
+| `POST /v1/conversations/inbound` | `http.py` → `__main__.py` → `WorkbenchService` → `engine.py` 的 `process_inbound_event` | `inbox_event`、`execution_task`、`execution_attempt` | 這是執行結果回呼，不是旅客訊息，停寫時仍須保留以查核 | 保留，查核必要 |
+| `run_worker_tick`、`dispatch_due_notifications` | `runtime.py`、`receipts.py`，由 `scripts/run_full_v1.py` 排程 | `execution_task`、`notification_condition`、`outbox_event` | 未裝配 `RecoveryWorker`，不能推定已停寫 | 保留，有直接 caller |
+
+送人工覆核前，部署端須以獨立清冊通過 [assess_retirement_inventory](../../services/ops/retirement.py)。該函式只判定證據，不會刪除入口。
+
+## 6. 驗收與證據對照（AI Collaboration Guide §0.7）
+
+候選完整 SHA、hosted run、退出碼與通過、失敗、略過、未跑數記錄在 PR。本表不預填尚未取得的結果。
+
+| 驗收項 | 修改位置 | `d7c0868` 的缺口 → 本版 | 驗證 | 未驗項 |
+| --- | --- | --- | --- | --- |
+| `telemetry` | `services/ops/telemetry.py`、`canary.py`、`cross_tenant_metrics.py`、`operation_metrics.py`、`logging.py`，`http.py` 的 `__call__` | OTel 紀錄沒有匯出接點，執行期計數沒有來源 → 既有 logger 統一彙總與轉換，同一請求共用 trace | `tests/full_v1/ops/test_canary_flags_and_telemetry.py`，以及 PG 案例 `test_canary_thread_gate.py` 核對實際收據的關聯欄位 | 真實收集器與告警管線 |
+| `recovery_drill` | `services/application/threads.py`、`services/ops/canary.py` | 正式入口未呼叫閘門，回退計數寫死 → 四種新操作都受檢，計數由 PG 讀取 | PG 案例 `test_canary_thread_gate.py`、`test_canary_rollout_recovery_drill.py`，連同既有 14 步、租約、通知與計費還原測試。舊資料遷移由 CI 的 `db-migration-lifecycle` 執行 | 本機沒有 PostgreSQL 16，PG 案例以 hosted CI 為準。演練的供應商與渠道均為合成 |
+| `recovery_drill`，F1：轉接未決仍判定可回退 | `measure_unresolved` 沿用 `measure_transfer_metrics`，並計入 `RECEIVED` 收件。範圍見第 4 節 | `c822b7d` 對 `REQUESTED`、`RINGING` 回 `ROLLBACK_READY` → `BLOCKED`，直到 `FAILED` 或證據完整的 `CONNECTED` | PG 案例 `test_open_voice_transfer_blocks_rollback_until_terminal`、`test_unresolved_counts_received_inbox_until_processed`，離線案例 `test_unresolved_includes_transfers_without_trusted_terminal`。`ffcad47` 只加測試，用來在舊產品碼上重現 | 供應商轉接結果為合成 |
+| `retirement_inventory` | 本文第 2、4、5 節、`services/ops/retirement.py` | 盤點停在 `ddd3d92` → 於 `d9a28c0` 重查 | `test_retirement.py`、`test_retirement_inventory.py` 與第 5 節命令 | 沒有現場 `RUNTIME` 零流量證據 |
+
+## 7. 限制與後續交接（`VOICE-E2E-TRAVEL-01`）
+
+- **語音閘道的即時工具呼叫不受本開關控制。** `services/voice/gateway.py` 直接執行 `run_turn`，不經 HTTP 對話入口，也不在本卡寫入範圍。啟用 VOICE 前，部署端須在 `GatewayStore` 的 `agent_options` 套用同一登錄表，否則不得宣稱語音已停寫。
+- 舊旅程、訂位、工作台與發布入口同樣不受本開關控制，依 [full-v1-recovery.md](./full-v1-recovery.md) 的既有方式停寫。
+- 登錄表的儲存、多副本同步與變更授權由部署端提供，本卡沒有管理介面。
+- 尚缺真實 LINE、Web Chat、Email 驗簽與回執，DRTS Voice Gateway、PBX、SIP、WebRTC 媒體與錄音授權，RAGFlow 實機，供應商、金流、OTA 帳號，正式環境 RPO／RTO，收集器接線，以及舊入口的現場零流量窗口。
