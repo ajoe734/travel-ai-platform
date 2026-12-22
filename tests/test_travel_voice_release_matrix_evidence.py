@@ -138,6 +138,18 @@ def test_release_rejects_reused_travel_case(tmp_path, key, v1_id, reverse):
     assert f"{v1_id}.duplicate_case" in matrix_gaps(path)
 
 
+def test_different_run_does_not_make_a_reused_case_unique(tmp_path):
+    path = bundle(tmp_path)
+    share_travel_run(path, "real_channels", "V1-AT-001", reuse_case=True)
+    manifest = tmp_path / "v1.json"
+    rows = json.loads(manifest.read_text())
+    receipt = tmp_path / rows[0]["receipt"]
+    rows[0]["run_id"] = "another-run"
+    write(manifest, rows)
+    write(receipt, {**json.loads(receipt.read_text()), "run_id": "another-run"})
+    assert "V1-AT-001.duplicate_case" in matrix_gaps(path)
+
+
 def test_distinct_cases_in_one_run_with_shared_ucv_rows(tmp_path):
     path = bundle(tmp_path)
     share_travel_run(path, "real_channels", "V1-AT-001", reuse_case=False, reverse=True)
