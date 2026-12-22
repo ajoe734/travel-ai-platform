@@ -25,6 +25,7 @@ from tests.db.full_v1_recovery.test_restore_rehearsal import recovery_sandbox  #
 from tests.db.full_v1_schema.test_thread import ref, room, uid
 
 TASK = "FV1-RECOVERY-CANARY-DEV-19"
+RESUSPEND_TASK = "FV1-RECOVERY-CANARY-DEV-20"
 # 須涵蓋建立租約、備份、還原及到期前的反例。時間不足會由斷言指出，不會略過。
 LEASE_SECONDS = 30
 # 現任狀態對應已送出的事件數、租約歷史長度，以及到期前可成立的下一個狀態。
@@ -181,17 +182,32 @@ def test_lease_expired_during_downtime_rejects_replies_and_handoffs(expiring, ca
     with db.connect(dsn) as conn, _store(conn, other), conn.transaction(force_rollback=True):
         assert _apply(conn, other, _next_event("HUMAN_ACTIVE", other))["state"] == "AI_RESUME_PENDING"
 
-    # 限制。停用期限也過期後，現行入口無法再關閉或停用這條 Thread。
+    # 停用期限也過期後仍不能直接關閉，須先以新事件再次停用，才能在新期限內關閉。
     with db.connect(dsn) as conn, _store(conn, ai), conn.transaction(force_rollback=True):
-        short = datetime.fromisoformat(database_now(conn)) + timedelta(seconds=2)
+        def soon():
+            return datetime.fromisoformat(database_now(conn)) + timedelta(seconds=2)
+
+        def wait(moment):
+            _wait_until(lambda: datetime.fromisoformat(database_now(conn)), moment)
+
+        short = soon()
         event = _expire(ai, before["AI_ACTIVE"][1], short)
         suspended = _apply(conn, ai, event)
-        _wait_until(lambda: datetime.fromisoformat(database_now(conn)), short)
+        wait(short)
         for stuck, match in ((_close(ai, suspended), "expired lease"),
                              (replace(event, expected_epoch=2), "replayed event"),
-                             (_expire(ai, suspended, until), "illegal lease transition")):
+                             (_expire(ai, suspended, short), "expired lease")):
             with pytest.raises(ValueError, match=match):
                 _apply(conn, ai, stuck)
+        short = soon()
+        again = _apply(conn, ai, _expire(ai, suspended, short))
+        assert again == dict(suspended, owner_epoch=3, expires_at=short.isoformat())
+        closed = _apply(conn, ai, _close(ai, again))
+        assert closed == dict(again, state="CLOSED", owner_epoch=4)
+        # 已關閉的租約即使到期也不再轉移。
+        wait(short)
+        with pytest.raises(ValueError, match="^closed$"):
+            _apply(conn, ai, _expire(ai, closed, until))
 
     assert expiring.read(dsn) == before
     _report(capsys, expiring, task=TASK, case="expired_lease_fence", lease_seconds=LEASE_SECONDS,
@@ -265,3 +281,101 @@ def test_concurrent_expire_suspends_once_and_keeps_ai_silent(expiring, caplog, c
     assert _read(dsn, other) == expiring.before["other"]
     _report(capsys, expiring, task=TASK, case="concurrent_expire", lease_seconds=LEASE_SECONDS,
             suspended_epochs=epochs, rejected=rejected, replies_queued=len(_replies(final)))
+
+
+def test_expired_suspension_resuspends_once_then_closes(expiring, capsys):
+    """DEV-20：停用期限也過期後，兩條連線同時再停用只成立一筆，隨後可在新期限內關閉。"""
+    dsn, other = expiring.target_dsn, expiring.other
+    _wait_until(lambda: _clock(dsn), expiring.expires_at)
+    short = _clock(dsn) + timedelta(seconds=10)
+    first = {}
+    for state, side in expiring.sides.items():
+        first[state] = _expire(side, expiring.before[state][1], short)
+        with db.connect(dsn) as conn, _store(conn, side):
+            assert _apply(conn, side, first[state])["state"] == "SUSPENDED"
+    until = short + timedelta(hours=1)
+    epochs = {}
+    rejected = 0
+    for state, side in expiring.sides.items():
+        rejected += _rejected(dsn, side, "expiry fence",
+                              lambda conn: _apply(conn, side, _expire(side, _read(dsn, side)[1], until)))
+    assert _clock(dsn) < short, "反例未在停用期限前完成"
+    _wait_until(lambda: _clock(dsn), short)
+
+    for state, side in expiring.sides.items():
+        original = expiring.before[state][1]
+        snapshot, suspended = _read(dsn, side)
+        old = suspended["owner_epoch"]
+        assert suspended == dict(original, owner_epoch=original["owner_epoch"] + 1, state="SUSPENDED",
+                                 expires_at=suspended["expires_at"])
+        # 逾期時直接關閉、重播、舊 epoch、已過的新期限與錯置的 attempt 均不得寫入。
+        fresh = _expire(side, suspended, until)
+        for event, match in ((_close(side, suspended), "expired lease"),
+                             (first[state], "expiry fence"),
+                             (replace(first[state], expected_epoch=old, suspended_until=until.isoformat()),
+                              "replayed event"),
+                             (replace(fresh, expected_epoch=old - 1), "expiry fence"),
+                             (_expire(side, suspended, short), "expired lease"),
+                             (replace(fresh, attempt=dict(tenant_id=side.tenant, id=uid())), "handoff attempt")):
+            rejected += _rejected(dsn, side, match, lambda conn: _apply(conn, side, event))
+        rejected += _rejected(dsn, other, "missing lease", lambda conn: _apply(conn, other, fresh))
+        for epoch in range(1, old + 1):
+            rejected += _rejected(dsn, side, "expired lease", lambda conn: _reply(conn, side, epoch))
+
+        events = [fresh, _expire(side, suspended, until)]
+        barrier = Barrier(2)
+
+        def send(event):
+            with db.connect(dsn) as conn, _store(conn, side):
+                barrier.wait(timeout=10)
+                try:
+                    return _apply(conn, side, event)["state"]
+                except ValueError as exc:
+                    return str(exc)
+
+        with ThreadPoolExecutor(2) as pool:
+            outcomes = list(pool.map(send, events))
+        assert sorted(outcomes) == ["SUSPENDED", "expiry fence"]
+        winner = events[outcomes.index("SUSPENDED")]
+
+        after, current = _read(dsn, side)
+        epoch = epochs[state] = old + 1
+        # owner、交接 attempt 與認領證據保留。只新增一列租約與一筆事件。
+        assert current == dict(suspended, owner_epoch=epoch, expires_at=current["expires_at"])
+        assert datetime.fromisoformat(current["expires_at"]) == until
+        assert [(row["thread_id"], row["owner_epoch"], row["state"]) for row in _added(
+            snapshot["reply_lease"], after["reply_lease"])] == [(side.thread["id"], epoch, "SUSPENDED")]
+        (added,) = _added(snapshot["outbox_event"], after["outbox_event"])
+        assert (added["event_type"], added["aggregate_id"]) == ("Thread.LeaseEvent", side.thread["id"])
+        payload = added["payload"]
+        assert (payload["event_id"], payload["kind"], payload["state"], str(payload["owner_epoch"])) == (
+            winner.event_id, "EXPIRE", "SUSPENDED", str(epoch))
+
+        for event in (*events, replace(winner, expected_epoch=epoch)):
+            rejected += _rejected(dsn, side, "expiry fence", lambda conn: _apply(conn, side, event))
+        for stale in range(1, epoch):
+            rejected += _rejected(dsn, side, "stale thread or epoch", lambda conn: _reply(conn, side, stale))
+        rejected += _rejected(dsn, side, "AI reply owner", lambda conn: _reply(conn, side, epoch))
+
+        close = _close(side, current)
+        rejected += _rejected(dsn, side, "stale thread or epoch",
+                              lambda conn: _apply(conn, side, replace(close, expected_epoch=old)))
+        rejected += _rejected(dsn, other, "missing lease", lambda conn: _apply(conn, other, close))
+        with db.connect(dsn) as conn, _store(conn, side):
+            assert _apply(conn, side, close)["state"] == "CLOSED"
+        final, closed = _read(dsn, side)
+        assert closed == dict(current, owner_epoch=epoch + 1, state="CLOSED")
+        assert [len(_added(after[table], final[table])) for table in after] == [1, 1]
+        rejected += _rejected(dsn, side, "^closed$", lambda conn: _apply(
+            conn, side, replace(close, event_id=uid(), expected_epoch=epoch + 1)))
+        rejected += _rejected(dsn, side, "AI reply owner", lambda conn: _reply(conn, side, epoch + 1))
+
+    final, _ = _read(dsn, expiring.sides["AI_ACTIVE"])
+    assert _replies(final) == []
+    baseline = expiring.before["AI_ACTIVE"][0]
+    # 每條 Thread 依序為停用、再停用、關閉，既有列原樣保留。
+    assert {table: len(_added(baseline[table], final[table])) for table in baseline} == {
+        "reply_lease": 3 * len(THREADS), "outbox_event": 3 * len(THREADS)}
+    assert _read(dsn, other) == expiring.before["other"]
+    _report(capsys, expiring, task=RESUSPEND_TASK, case="resuspend_then_close", lease_seconds=LEASE_SECONDS,
+            resuspended_epochs=epochs, rejected=rejected, replies_queued=len(_replies(final)))

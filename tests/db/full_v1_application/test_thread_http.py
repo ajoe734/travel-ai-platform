@@ -590,3 +590,165 @@ def test_work_trace_filters_threads_and_rechecks_work(conn, stores, app_database
     assert call(target, "GET", f"/v1/journeys/{other['work']}/trace")[0] == 403
     allowed.remove((x["work"], "work.trace"))
     assert call(target, "GET", path)[0] == 403
+
+
+def test_expired_suspension_http_resuspend_and_close(conn, stores, app_database_url):
+    """逾期停用的再停用與關閉。逐動作授權，操作人取自登入，AI 全程不得回覆。"""
+    import time
+    from datetime import datetime, timedelta
+    from services.conversations.handoff import AiOutput
+    from services.conversations.ownership import (
+        LeaseEvent, apply_thread_event, commit_ai_reply, database_now, locked_lease,
+    )
+
+    actor, x, other = stores
+    thread, attempt = uid(), ref(x, uid())
+    accepted, connected = ref(x, uid()), ref(x, uid())
+    path = f"/v1/threads/{thread}/"
+
+    def store():
+        return full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor)
+
+    def clock():
+        with store():
+            return datetime.fromisoformat(database_now(conn))
+
+    def wait(moment):
+        deadline = time.monotonic() + 60
+        while clock() < moment:
+            assert time.monotonic() < deadline, "資料庫時鐘未在時限內越過期限"
+            time.sleep(0.2)
+
+    def snapshot():
+        with store():
+            return [conn.execute(query, (x["store"], thread)).fetchall() for query in (
+                "SELECT to_jsonb(t) FROM reply_lease t WHERE tenant_id=%s AND thread_id=%s ORDER BY owner_epoch",
+                "SELECT to_jsonb(t) FROM outbox_event t WHERE tenant_id=%s AND aggregate_id=%s ORDER BY sequence")]
+
+    expires_at = clock() + timedelta(seconds=10)
+    with store():
+        room(conn, x, "WEB", thread, [x["case"]])
+        ai = ref(x, conn.execute("SELECT current_owner FROM case_record WHERE tenant_id=%s AND id=%s",
+                                 (x["store"], x["case"])).fetchone()[0]["actor_id"])
+        lease = dict(schema_version="1.1", tenant_id=x["store"], thread=ref(x, thread), owner=ai, owner_epoch=1,
+                     state="AI_ACTIVE", expires_at=expires_at.isoformat(), handoff_attempt=None,
+                     accepted_evidence=None, connected_evidence=None)
+        thread_scope.append_lease(conn, lease, expected_epoch=0)
+        request_human = LeaseEvent(event_id=uid(), thread=lease["thread"], kind="REQUEST",
+                                   expected_epoch=1, attempt=attempt)
+        apply_thread_event(conn, request_human)
+        claim = replace(request_human, event_id=uid(), kind="CLAIM", expected_epoch=2, actor=ref(x, actor),
+                        source="INBOX", accepted_evidence=accepted, connected_evidence=connected)
+        proof = dict(thread=claim.thread, attempt=attempt, actor=claim.actor, expected_epoch=2,
+                     accepted=accepted, connected=connected, outcome="CLAIMED")
+        human = apply_thread_event(conn, claim, read_evidence=lambda *_: proof)
+    assert human["state"] == "HUMAN_ACTIVE"
+
+    granted = set()
+    app = Application(sessions=StaticSessionResolver({"merchant": login(x, actor), "south": login(other, actor)}),
+                      workbench=None, threads=ThreadRuntime(lambda: db.connect(app_database_url),
+                                                            lambda c, ctx, tid, action: action in granted, "MOCK"))
+
+    def send(action, epoch, until=None, *, key=None, token="merchant", **extra):
+        body = dict(expected_epoch=epoch, **extra)
+        if until is not None:
+            body["suspended_until"] = until if isinstance(until, str) else until.isoformat()
+        return call(app, "POST", path + action, body=body, token=token,
+                    headers={"HTTP_IDEMPOTENCY_KEY": key or uid()})[:2]
+
+    def refused(status, *args, **kwargs):
+        before = snapshot()
+        assert send(*args, **kwargs)[0] == status
+        assert snapshot() == before
+
+    def ai_refused(*epochs):
+        before = snapshot()
+        with store():
+            for epoch in epochs:
+                with pytest.raises(ValueError):
+                    commit_ai_reply(conn, output=AiOutput(x["store"], x["case"], "REPLY", uid(), 0),
+                                    thread=lease["thread"], owner=ai, expected_epoch=epoch,
+                                    enqueue=lambda *_: pytest.fail("unexpected enqueue"))
+        assert snapshot() == before
+
+    def latest():
+        with store():
+            return locked_lease(conn, thread)
+
+    far = clock() + timedelta(hours=1)
+    # 服務中的對話不能停用，也不能由此入口關閉。
+    granted.update({"expire", "close"})
+    refused(409, "expire", 3, far)
+    refused(409, "close", 3)
+    assert clock() < expires_at, "反例未在到期前完成"
+    wait(expires_at)
+
+    # 其他動作的授權不能代替 expire。
+    granted.clear()
+    granted.update({"claim", "release", "reply", "close"})
+    refused(403, "expire", 3, far)
+    granted.add("expire")
+    short = clock() + timedelta(seconds=5)
+    first = uid()
+    assert send("expire", 3, short, key=first) == (200, {"state": "SUSPENDED", "owner_epoch": 4})
+    refused(409, "expire", 4, far)
+    assert clock() < short, "反例未在停用期限前完成"
+    wait(short)
+
+    refused(409, "close", 4)
+    refused(409, "expire", 3, far, key=first)
+    refused(409, "expire", 4, far, key=first)
+    refused(409, "expire", 3, far)
+    refused(409, "expire", 4, short)
+    refused(409, "expire", 4, far, token="south")
+    for until in (far.replace(tzinfo=None), "tomorrow", None):
+        refused(400, "expire", 4, until)
+    for forged in (dict(actor=uid()), dict(tenant_id=other["store"])):
+        refused(400, "expire", 4, far, **forged)
+    ai_refused(1, 2, 3, 4)
+
+    before, suspended = snapshot(), latest()
+    start = Barrier(2)
+    keys = [uid(), uid()]
+
+    def resuspend(key):
+        start.wait(timeout=10)
+        return send("expire", 4, far, key=key)
+
+    with ThreadPoolExecutor(2) as workers:
+        results = list(workers.map(resuspend, keys))
+    assert sorted(status for status, _ in results) == [200, 409]
+    winner = [status for status, _ in results].index(200)
+    assert results[winner][1] == {"state": "SUSPENDED", "owner_epoch": 5}
+    leases, events = snapshot()
+    assert (leases[:-1], events[:-1]) == tuple(before)
+    current = latest()
+    assert current == dict(suspended, owner_epoch=5, expires_at=current["expires_at"])
+    assert datetime.fromisoformat(current["expires_at"]) == far
+    assert (current["owner"], current["handoff_attempt"], current["accepted_evidence"],
+            current["connected_evidence"]) == (ref(x, actor), attempt, accepted, connected)
+    payload = events[-1][0]["payload"]
+    assert (payload["event_id"], payload["kind"], payload["actor"], payload["attempt"]) == (
+        keys[winner], "EXPIRE", ref(x, actor), attempt)
+    ai_refused(1, 2, 3, 4, 5)
+
+    granted.remove("close")
+    refused(403, "close", 5)
+    granted.add("close")
+    refused(409, "close", 4)
+    refused(409, "close", 5, token="south")
+    refused(400, "close", 5, far)
+    closing = uid()
+    assert send("close", 5, key=closing) == (200, {"state": "CLOSED", "owner_epoch": 6})
+    leases, events = snapshot()
+    payload = events[-1][0]["payload"]
+    assert (payload["event_id"], payload["kind"], payload["actor"]) == (closing, "CLOSE", ref(x, actor))
+    refused(409, "close", 5, key=closing)
+    refused(409, "close", 6)
+    refused(409, "expire", 6, far + timedelta(hours=1))
+    ai_refused(5, 6)
+    assert [row["state"] for row, in leases] == [
+        "AI_ACTIVE", "HUMAN_REQUESTED", "HUMAN_ACTIVE", "SUSPENDED", "SUSPENDED", "CLOSED"]
+    with store():
+        assert conn.execute("""SELECT count(*) FROM outbox_event WHERE tenant_id=%s
+            AND event_type='Conversation.CustomerReplyRequested'""", (x["store"],)).fetchone() == (0,)

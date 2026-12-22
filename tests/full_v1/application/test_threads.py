@@ -14,6 +14,7 @@ from tests.full_v1.application.test_http_entrypoint import app, call
 
 THREAD = "00000000-0000-4000-8000-000000000001"
 PATH = f"/v1/threads/{THREAD}/"
+UNTIL = "2099-01-01T08:00:00+08:00"
 
 
 @pytest.mark.parametrize("token,status", [(None, 401), ("partner", 403), ("traveler", 403), ("merchant", 422)])
@@ -61,6 +62,17 @@ def test_production_requires_managed_login_and_provider():
     ("claim", {"expected_epoch": True}), ("claim", {"expected_epoch": 1, "connected": True}),
     ("turn", {"session_id": THREAD, "confirmed": True}), ("transfer", {"session_id": THREAD, "destination": "other"}),
     ("reply", {"expected_epoch": 1, "causation_id": THREAD, "text": "ok", "actor": "other"}),
+    ("expire", {"expected_epoch": 1}), ("expire", {"expected_epoch": 0, "suspended_until": UNTIL}),
+    ("expire", {"expected_epoch": 1, "suspended_until": UNTIL, "actor": "other"}),
+    ("expire", {"expected_epoch": 1, "suspended_until": UNTIL, "tenant_id": "other"}),
+    ("expire", {"expected_epoch": 1, "suspended_until": UNTIL, "attempt_id": THREAD}),
+    ("expire", {"expected_epoch": 1, "suspended_until": 1}), ("expire", {"expected_epoch": 1, "suspended_until": " "}),
+    ("expire", {"expected_epoch": 1, "suspended_until": "2099-01-01T00:00:00"}),
+    ("expire", {"expected_epoch": 1, "suspended_until": "2099-01-01"}),
+    ("expire", {"expected_epoch": 1, "suspended_until": "2099-02-30T00:00:00Z"}),
+    ("expire", {"expected_epoch": 1, "suspended_until": "9999-12-31T23:59:59-08:00"}),
+    ("close", {}), ("close", {"expected_epoch": "1"}), ("close", {"expected_epoch": 1, "suspended_until": UNTIL}),
+    ("close", {"expected_epoch": 1, "actor": "other"}),
 ])
 def test_commands_never_accept_authority_fields(action, body):
     target = Application(sessions=app()._sessions, workbench=None, threads=object())
@@ -128,3 +140,63 @@ def test_turn_rechecks_authority_before_secondary_read(monkeypatch):
                             turns=lambda *_: dict(read=lambda conn: pytest.fail("read after revocation")))
     target = Application(sessions=app()._sessions, workbench=None, threads=runtime)
     assert call(target, "POST", PATH + "turn", body=dict(session_id=THREAD))[0] == 403
+
+
+@pytest.mark.parametrize("action,body", [
+    ("expire", dict(expected_epoch=4, suspended_until=UNTIL)), ("close", dict(expected_epoch=4))])
+def test_suspension_commands_use_locked_attempt_and_login_actor(monkeypatch, action, body):
+    """只替代 PG 讀寫，核對授權動作名稱、事件內容與關閉的狀態限制。"""
+    from services.application import threads
+
+    user = app()._sessions.resolve("Bearer merchant")
+    thread, attempt = (dict(tenant_id=user.tenant_id, id=str(i)) for i in ("thread", "attempt"))
+    lease = dict(state="SUSPENDED", handoff_attempt=attempt)
+    allowed, asked, events = set(), [], []
+
+    def authorize(conn, context, resource, name):
+        asked.append((context, resource, name))
+        return name in allowed
+
+    def locked(conn, thread_id, *, required):
+        assert allowed and required and thread_id == THREAD
+        return lease
+
+    def record(conn, event, *, read_evidence):
+        assert read_evidence is None
+        events.append(event)
+        return dict(state="SUSPENDED" if event.kind == "EXPIRE" else "CLOSED", owner_epoch=5)
+
+    monkeypatch.setattr(threads.full_v1, "store_transaction", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(threads.repository, "scope", lambda conn: (user.tenant_id, "MOCK"))
+    monkeypatch.setattr(threads.ownership, "locked_lease", locked)
+    monkeypatch.setattr(threads.ownership, "apply_thread_event", record)
+    monkeypatch.setattr(threads.text, "load_text_thread_state", lambda conn, *, thread_id: dict(
+        thread=thread, sessions=[object()]))
+    target = Application(sessions=app()._sessions, workbench=None,
+                         threads=ThreadRuntime(lambda: nullcontext(object()), authorize, "MOCK"))
+
+    def send(key=THREAD):
+        return call(target, "POST", PATH + action, body=body,
+                    headers={} if key is None else {"HTTP_IDEMPOTENCY_KEY": key})[:2]
+
+    assert send(None)[0] == send("not-a-uuid")[0] == 400 and asked == []
+    # 其他動作的授權不能沿用，兩個新動作也不能互相代替。
+    for others in (set(), {"claim", "release", "reply"}, {"expire", "close"} - {action}):
+        allowed.clear()
+        allowed.update(others)
+        assert send()[0] == 403
+    assert asked == [(user, THREAD, action)] * 3 and events == []
+
+    allowed.add(action)
+    assert send() == (200, dict(state="SUSPENDED" if action == "expire" else "CLOSED", owner_epoch=5))
+    event, = events
+    assert (event.kind, event.event_id, event.thread, event.expected_epoch, event.attempt) == (
+        action.upper(), THREAD, thread, 4, attempt)
+    assert event.actor == dict(tenant_id=user.tenant_id, id=user.actor["actor_id"])
+    assert event.suspended_until == ("2099-01-01T00:00:00+00:00" if action == "expire" else None)
+
+    if action == "close":
+        for state in ("AI_ACTIVE", "HUMAN_REQUESTED", "HUMAN_QUEUED", "HUMAN_ACTIVE", "AI_RESUME_PENDING", "CLOSED"):
+            lease["state"] = state
+            assert send()[0] == 409
+        assert len(events) == 1
