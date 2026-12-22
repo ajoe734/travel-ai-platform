@@ -641,6 +641,32 @@ class TestValidateDesignReceipt(unittest.TestCase):
             self.assertEqual(report2["status"], "REJECTED")
             self.assertIn("DELIVERABLE_PATH_ESCAPES_ROOT", _error_codes(report2))
 
+    def test_local_export_path_resolution_failure_is_rejected_not_raised(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-11: an embedded NUL byte makes Path.resolve()
+        # raise ValueError. The validator must reject it as a structured finding,
+        # both as a direct function call and through the CLI, without a traceback.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            receipt["deliverables"][0]["path"] = "exports/core\x00frames.txt"
+
+            report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+            self.assertEqual(report["status"], "REJECTED")
+            codes = _error_codes(report)
+            self.assertIn("INVALID_LOCAL_DELIVERABLE_PATH", codes)
+            finding = next(e for e in report["errors"] if e["code"] == "INVALID_LOCAL_DELIVERABLE_PATH")
+            self.assertEqual(finding["location"], "deliverables[0].path")
+            self.assertNotIn("ValueError", finding["message"])
+            self.assertNotIn("embedded null byte", finding["message"])
+
+            cli_report = self._stdin_report(receipt, root, 1)
+            cli_codes = _error_codes(cli_report)
+            self.assertIn("INVALID_LOCAL_DELIVERABLE_PATH", cli_codes)
+
+            # The second deliverable's valid non-empty export is unaffected.
+            self.assertNotIn("MISSING_LOCAL_DELIVERABLE_FILE", codes)
+            self.assertNotIn("EMPTY_LOCAL_DELIVERABLE_FILE", codes)
+
     def test_external_link_requires_access_conditions_and_forbids_online_or_047_060_claims(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
