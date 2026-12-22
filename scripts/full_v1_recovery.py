@@ -1156,7 +1156,7 @@ def _build_text_verifier(
         producer=CONVERSATION_PRODUCER, source_event_id=source_event_id,
         external_conversation_ref=conversation_id, provider_session_ref=session_id,
         external_actor_ref="rehearsal-customer", occurred_at=now, received_at=now, text=text,
-        raw_source={"provider_event": source_event_id}, signature_verified=True,
+        raw_source={"provider_event": source_event_id, "text": text}, signature_verified=True,
         signature_ref=f"rehearsal-verifier:{source_event_id}", content_ref_id=str(uuid4()),
     )
     binding = TextThreadBinding(
@@ -1189,10 +1189,11 @@ def _seed_conversation_inbound(conn: Any, *, tenant_id: str, label: str, now: st
         )
 
     event_id = str(uuid4())
+    text = f"合成旅客詢問（{label}）"
     verifier = _build_text_verifier(
         tenant_id=tenant_id, account_id=account_id, thread_id=thread_id, conversation_id=conversation_id,
         session_id=session_id, actor_id=REHEARSAL_ACTOR, source_event_id=CONVERSATION_SOURCE_EVENT_ID,
-        text=f"合成旅客詢問（{label}）", now=now,
+        text=text, now=now,
     )
     acks: list[str] = []
     result = receive_verified_text_inbound(
@@ -1203,7 +1204,7 @@ def _seed_conversation_inbound(conn: Any, *, tenant_id: str, label: str, now: st
     require(result.receipt.outcome == "CREATED" and acks == ["CREATED"], f"{label} 對話收件應為 CREATED")
     return {
         "account_id": account_id, "thread_id": thread_id, "conversation_id": conversation_id,
-        "session_id": session_id, "source_event_id": CONVERSATION_SOURCE_EVENT_ID,
+        "session_id": session_id, "source_event_id": CONVERSATION_SOURCE_EVENT_ID, "text": text,
         "event_id": event_id, "inbox_event_id": result.receipt.inbox_event_id,
     }
 
@@ -2046,7 +2047,7 @@ def run_rehearsal(config: dict[str, dict[str, str]]) -> dict[str, Any]:
                             tenant_id=tenant_id, account_id=seeded["account_id"], thread_id=seeded["thread_id"],
                             conversation_id=seeded["conversation_id"], session_id=seeded["session_id"],
                             actor_id=REHEARSAL_ACTOR, source_event_id=seeded["source_event_id"],
-                            text=f"合成旅客詢問（{label}）", now=T_DISPATCH,
+                            text=seeded["text"], now=T_DISPATCH,
                         )
                         acks: list[str] = []
                         result = receive_verified_text_inbound(
