@@ -439,21 +439,28 @@ def test_full_backup_restore_and_restart_reconciliation_rehearsal(recovery_sandb
     assert replay["replay_conflicting_content_rejected"] is True
     assert replay["original_unchanged_after_conflict"] is True
 
-    # 驗收 6：還原後逐筆核對對話收件投影（inbox、thread、session、event 及關聯識別碼），
-    # 並以新連線重播同一來源事件兩次驗證冪等且無新增 canonical event 或重複回覆派送。
+    # 驗收 6：還原後逐筆核對同主線兩筆對話收件投影（inbox、thread、session、event 及關聯識別碼、
+    # 兩種序號與內容摘要），並以新連線分別對每則訊息的來源事件重播兩次驗證冪等且無新增
+    # canonical event、重複回覆派送或跨租戶互見。
     conversation_report = report["conversation"]
-    assert conversation_report["source_event_id"] == "rehearsal:conversation:shared-source"
+    assert conversation_report["source_event_ids"] == [
+        "rehearsal:conversation:shared-source", "rehearsal:conversation:shared-source-2",
+    ]
     conv_a, conv_b = conversation_report["tenant_a"], conversation_report["tenant_b"]
     assert conv_a["account_id"] == conv_b["account_id"]
-    assert conv_a["source_event_id"] == conv_b["source_event_id"] == conversation_report["source_event_id"]
+    assert len(conv_a["messages"]) == len(conv_b["messages"]) == 2
+    for msg_a, msg_b in zip(conv_a["messages"], conv_b["messages"]):
+        assert msg_a["source_event_id"] == msg_b["source_event_id"]
+        assert msg_a["event_id"] != msg_b["event_id"]
+        assert msg_a["inbox_event_id"] != msg_b["inbox_event_id"]
+        assert msg_a["content_hash"] != msg_b["content_hash"]
+    assert {m["source_event_id"] for m in conv_a["messages"]} == set(conversation_report["source_event_ids"])
     assert conv_a["thread_id"] != conv_b["thread_id"]
-    assert conv_a["event_id"] != conv_b["event_id"]
-    assert conv_a["inbox_event_id"] != conv_b["inbox_event_id"]
     conversation_replay = conversation_report["replay"]
-    assert conversation_replay["tenant_a_event_id"] == conv_a["event_id"]
-    assert conversation_replay["tenant_b_event_id"] == conv_b["event_id"]
+    assert conversation_replay["tenant_a_event_ids"] == [m["event_id"] for m in conv_a["messages"]]
+    assert conversation_replay["tenant_b_event_ids"] == [m["event_id"] for m in conv_b["messages"]]
     assert conversation_replay["replay_outcomes"] == {
-        "tenant_a": ["DUPLICATE", "DUPLICATE"], "tenant_b": ["DUPLICATE", "DUPLICATE"],
+        "tenant_a": ["DUPLICATE"] * 4, "tenant_b": ["DUPLICATE"] * 4,
     }
     assert conversation_replay["replay_kept_original_no_new_event"] is True
     assert conversation_replay["replay_no_duplicate_dispatch"] is True

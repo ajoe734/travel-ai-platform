@@ -2,21 +2,21 @@
 
 主演練（test_restore_rehearsal.py 的 test_full_backup_restore_and_restart_reconciliation_rehearsal）
 已在同一次 pg_dump / pg_restore 內，以正式 services.conversations.ingress.receive_verified_text_inbound
-入口為兩租戶各建立一筆共用帳號與來源識別碼的對話收件，核對還原後識別碼、序號與狀態，並以新連線
-重播兩次驗證冪等。
+入口為兩租戶各自同一主線建立兩筆不同內容的對話收件（共用帳號，兩租戶共用同一組來源識別碼），
+核對還原後逐筆完整身分、兩種序號與內容摘要，並以新連線對每則訊息的來源事件各重播兩次驗證冪等。
 
 本檔不另建備援演練，沿用同一隔離雙庫與 `_launch` 重跑一次同一支 scripts/full_v1_recovery.py，
 補強主演練未逐一核對的部分：
 1. source_account、conversation_thread、channel_conversation、channel_session、conversation_event、
-   inbox_event 全欄位（含 envelope、raw_payload、raw_hash）在來源與還原後完全一致。
-2. 還原後以新連線對同一來源識別碼送出內容不同的重播，確認耐久 inbox 以 CONFLICT 隔離原事件，
-   不建立新的 canonical event，且租戶 B 的對照對話與原已處理事件皆不受影響。
+   inbox_event 全欄位（含兩筆訊息的 envelope、raw_payload、raw_hash）在來源與還原後完全一致。
+2. 還原後以新連線對主線第一則訊息的來源識別碼送出內容不同的重播，確認耐久 inbox 以 CONFLICT
+   隔離原事件，不建立新的 canonical event，主線第二則訊息與租戶 B 的對照對話皆不受影響。
 
-以下四則反例（缺列、錯誤帳號關聯、重複 canonical event、重複派送）直接呼叫
-`scripts.full_v1_recovery` 正式演練（`run_rehearsal` 的 `step_verify_conversation`）沿用的
-`_verify_conversation_restore_identity` 與 `_verify_conversation_replay_integrity` 這兩個共用查核
-入口本身，以查核輸入（monkeypatch 置換底層 `_fetch_conversation_restore_facts` /
-`_fetch_conversation_replay_facts`）模擬還原資料各缺陷維度，斷言正式 `StartupError` 與對應原因，
+以下反例直接呼叫 `scripts.full_v1_recovery` 正式演練（`run_rehearsal` 的 `step_verify_conversation`）
+沿用的 `_verify_conversation_restore_identity` 與 `_verify_conversation_replay_integrity` 這兩個共用
+查核入口本身，以查核輸入（monkeypatch 置換底層 `_fetch_conversation_restore_facts` /
+`_fetch_conversation_replay_facts`）模擬還原資料各缺陷維度（缺列、錯誤關聯、重複事件、歷史換序、
+內容竄改、重播後事件缺列／換序、outbox 等量替換），斷言正式 `StartupError` 與對應原因，
 且正常資料仍保持通過；不停用任何資料庫觸發器，也不僅止於比較快照差異。
 """
 from __future__ import annotations
@@ -34,6 +34,7 @@ from scripts.full_v1_recovery import (
     CONVERSATION_ACCOUNT_ID,
     CONVERSATION_PRODUCER,
     CONVERSATION_SOURCE_EVENT_ID,
+    CONVERSATION_SOURCE_EVENT_ID_2,
     REHEARSAL_ACTOR,
     StartupError,
     _NoOpContinuationResolver,
@@ -85,7 +86,7 @@ def test_conversation_projection_full_column_integrity_and_conflict_rejection(re
     tenant_a = next(tid for name, tid in tenants.items() if "rehearsal-a" in name)
     tenant_b = next(tid for name, tid in tenants.items() if "rehearsal-b" in name)
 
-    # 1. 來源與還原後，對話收件投影涉及的六張表全欄位完全一致。
+    # 1. 來源與還原後，對話收件投影涉及的六張表（含兩筆訊息）全欄位完全一致。
     with psycopg.connect(**cfg["source_admin"]) as source_admin, \
          psycopg.connect(**cfg["target_admin"]) as target_admin:
         for label, tenant_id, seeded in (("tenant_a", tenant_a, conv_a), ("tenant_b", tenant_b, conv_b)):
@@ -108,39 +109,48 @@ def test_conversation_projection_full_column_integrity_and_conflict_rejection(re
             assert source_session[2:6] == (seeded["thread_id"], seeded["conversation_id"], seeded["account_id"], "WEB")
             assert source_session[8] == "ACTIVE"
 
-            source_event = _fetch_one(source_admin, "conversation_event", _EVENT_COLUMNS, tenant_id, seeded["event_id"])
-            target_event = _fetch_one(target_admin, "conversation_event", _EVENT_COLUMNS, tenant_id, seeded["event_id"])
-            assert source_event == target_event
-            assert source_event[2:6] == (
-                seeded["thread_id"], seeded["conversation_id"], seeded["account_id"], seeded["inbox_event_id"],
-            )
-            assert source_event[7] == seeded["session_id"]
-            assert source_event[8] == 1
-            assert source_event[10] == "INBOUND_MESSAGE"
-            envelope = source_event[6]
-            assert envelope["source_event_id"] == seeded["source_event_id"] == CONVERSATION_SOURCE_EVENT_ID
+            assert len(seeded["messages"]) == 2
+            for position, message in enumerate(seeded["messages"], start=1):
+                source_event = _fetch_one(source_admin, "conversation_event", _EVENT_COLUMNS, tenant_id, message["event_id"])
+                target_event = _fetch_one(target_admin, "conversation_event", _EVENT_COLUMNS, tenant_id, message["event_id"])
+                assert source_event == target_event
+                assert source_event[2:6] == (
+                    seeded["thread_id"], seeded["conversation_id"], seeded["account_id"], message["inbox_event_id"],
+                )
+                assert source_event[7] == seeded["session_id"]
+                assert source_event[8:10] == (position, position)
+                assert source_event[10] == "INBOUND_MESSAGE"
+                envelope = source_event[6]
+                assert envelope["source_event_id"] == message["source_event_id"]
+                assert envelope["content_hash"] == message["content_hash"]
 
-            source_inbox = _fetch_one(source_admin, "inbox_event", _INBOX_COLUMNS, tenant_id, seeded["inbox_event_id"])
-            target_inbox = _fetch_one(target_admin, "inbox_event", _INBOX_COLUMNS, tenant_id, seeded["inbox_event_id"])
-            assert source_inbox == target_inbox
-            assert source_inbox[2:6] == (seeded["account_id"], "MOCK", CONVERSATION_PRODUCER, seeded["source_event_id"])
-            assert source_inbox[8] == "PROCESSED"
+                source_inbox = _fetch_one(source_admin, "inbox_event", _INBOX_COLUMNS, tenant_id, message["inbox_event_id"])
+                target_inbox = _fetch_one(target_admin, "inbox_event", _INBOX_COLUMNS, tenant_id, message["inbox_event_id"])
+                assert source_inbox == target_inbox
+                assert source_inbox[2:6] == (seeded["account_id"], "MOCK", CONVERSATION_PRODUCER, message["source_event_id"])
+                assert source_inbox[8] == "PROCESSED"
 
-    # 2. 跨租戶共用帳號與來源識別碼不可互相查見（僅租戶 RLS 隔離，業務鍵並非全域唯一）。
+    # 2. 跨租戶共用帳號與相同來源識別碼集合不可互相查見；兩租戶主線、事件身分與內容摘要各自不同。
     assert conv_a["account_id"] == conv_b["account_id"] == CONVERSATION_ACCOUNT_ID
-    assert conv_a["source_event_id"] == conv_b["source_event_id"] == CONVERSATION_SOURCE_EVENT_ID
+    expected_source_event_ids = [CONVERSATION_SOURCE_EVENT_ID, CONVERSATION_SOURCE_EVENT_ID_2]
+    assert [m["source_event_id"] for m in conv_a["messages"]] == expected_source_event_ids
+    assert [m["source_event_id"] for m in conv_b["messages"]] == expected_source_event_ids
     assert conv_a["thread_id"] != conv_b["thread_id"]
-    assert conv_a["event_id"] != conv_b["event_id"]
-    assert conv_a["inbox_event_id"] != conv_b["inbox_event_id"]
+    for msg_a, msg_b in zip(conv_a["messages"], conv_b["messages"]):
+        assert msg_a["event_id"] != msg_b["event_id"]
+        assert msg_a["inbox_event_id"] != msg_b["inbox_event_id"]
+        assert msg_a["content_hash"] != msg_b["content_hash"]
+    assert conv_a["messages"][0]["content_hash"] != conv_a["messages"][1]["content_hash"]
 
-    # 3. 還原後以新連線對同一來源識別碼送出內容不同的重播：耐久 inbox 以 CONFLICT 隔離原事件，
-    #    不建立新的 canonical event，且租戶 B 的對照對話與其原已處理事件完全不受影響。
+    # 3. 還原後以新連線對主線第一則訊息的來源識別碼送出內容不同的重播：耐久 inbox 以 CONFLICT
+    #    隔離原事件，不建立新的 canonical event，主線第二則訊息與租戶 B 的對照對話皆不受影響。
+    first_message = conv_a["messages"][0]
     target_app_dsn = make_conninfo(**cfg["target_app"])
     with db.connect(target_app_dsn) as conn:
         verifier = _build_text_verifier(
             tenant_id=tenant_a, account_id=conv_a["account_id"], thread_id=conv_a["thread_id"],
             conversation_id=conv_a["conversation_id"], session_id=conv_a["session_id"],
-            actor_id=REHEARSAL_ACTOR, source_event_id=conv_a["source_event_id"],
+            actor_id=REHEARSAL_ACTOR, source_event_id=first_message["source_event_id"],
             text="與首次收件內容不同的衝突探測", now="2026-12-01T00:20:00+00:00",
         )
         acks: list[str] = []
@@ -151,57 +161,69 @@ def test_conversation_projection_full_column_integrity_and_conflict_rejection(re
             event_id=str(uuid4()), canonical_projection=True,
         )
         assert result.receipt.outcome == "CONFLICT" and acks == []
-        assert result.receipt.inbox_event_id == conv_a["inbox_event_id"]
+        assert result.receipt.inbox_event_id == first_message["inbox_event_id"]
 
     with psycopg.connect(**cfg["target_admin"]) as target_admin:
         quarantined = target_admin.execute(
             "SELECT processing_status FROM inbox_event WHERE tenant_id = %s AND id = %s",
-            (tenant_a, conv_a["inbox_event_id"]),
+            (tenant_a, first_message["inbox_event_id"]),
         ).fetchone()
         assert quarantined == ("QUARANTINED",)
         assert target_admin.execute(
-            "SELECT id::text FROM conversation_event WHERE tenant_id = %s AND thread_id = %s",
+            "SELECT id::text FROM conversation_event WHERE tenant_id = %s AND thread_id = %s ORDER BY sequence",
             (tenant_a, conv_a["thread_id"]),
-        ).fetchall() == [(conv_a["event_id"],)]
+        ).fetchall() == [(m["event_id"],) for m in conv_a["messages"]]
 
         unaffected = target_admin.execute(
             "SELECT processing_status FROM inbox_event WHERE tenant_id = %s AND id = %s",
-            (tenant_b, conv_b["inbox_event_id"]),
+            (tenant_b, conv_b["messages"][0]["inbox_event_id"]),
         ).fetchone()
         assert unaffected == ("PROCESSED",)
         assert target_admin.execute(
-            "SELECT id::text FROM conversation_event WHERE tenant_id = %s AND thread_id = %s",
+            "SELECT id::text FROM conversation_event WHERE tenant_id = %s AND thread_id = %s ORDER BY sequence",
             (tenant_b, conv_b["thread_id"]),
-        ).fetchall() == [(conv_b["event_id"],)]
+        ).fetchall() == [(m["event_id"],) for m in conv_b["messages"]]
 
     with capsys.disabled():
         print(json.dumps({
-            "conversation_source_event_id": conv_a["source_event_id"],
-            "tenant_a_event_id": conv_a["event_id"],
-            "tenant_b_event_id": conv_b["event_id"],
+            "conversation_source_event_ids": [m["source_event_id"] for m in conv_a["messages"]],
+            "tenant_a_event_ids": [m["event_id"] for m in conv_a["messages"]],
+            "tenant_b_event_ids": [m["event_id"] for m in conv_b["messages"]],
             "conflict_quarantined_original": True,
             "tenant_b_unaffected": True,
         }), flush=True)
 
 
-def _seeded_identity() -> dict[str, str]:
-    """反例測試共用的合成還原身分，欄位形狀與 `_seed_conversation_inbound` 回傳值一致。"""
+def _seeded_identity() -> dict[str, object]:
+    """反例測試共用的合成還原身分，欄位形狀與 `_seed_conversation_inbound` 回傳值一致（同主線兩筆訊息）。"""
     return {
-        "event_id": str(uuid4()), "thread_id": str(uuid4()), "session_id": str(uuid4()),
-        "inbox_event_id": str(uuid4()), "account_id": CONVERSATION_ACCOUNT_ID,
-        "source_event_id": CONVERSATION_SOURCE_EVENT_ID,
+        "thread_id": str(uuid4()), "session_id": str(uuid4()), "account_id": CONVERSATION_ACCOUNT_ID,
+        "messages": [
+            {
+                "event_id": str(uuid4()), "inbox_event_id": str(uuid4()),
+                "source_event_id": CONVERSATION_SOURCE_EVENT_ID, "content_hash": "1" * 64,
+            },
+            {
+                "event_id": str(uuid4()), "inbox_event_id": str(uuid4()),
+                "source_event_id": CONVERSATION_SOURCE_EVENT_ID_2, "content_hash": "2" * 64,
+            },
+        ],
     }
 
 
-def _baseline_restore_facts(seeded: dict[str, str]) -> dict[str, object]:
+def _baseline_restore_facts(seeded: dict[str, object]) -> dict[str, object]:
     """`_fetch_conversation_restore_facts` 在正常還原下應回傳的查核事實基準值。"""
-    return {
-        "event_row": (seeded["event_id"], seeded["thread_id"], seeded["session_id"],
-                      seeded["inbox_event_id"], 1),
-        "thread_event_count": 1,
-        "inbox_row": (seeded["inbox_event_id"], seeded["account_id"], "PROCESSED"),
-        "shared_identity_count": 1,
-    }
+    event_rows = [
+        (message["event_id"], seeded["thread_id"], seeded["session_id"], message["inbox_event_id"],
+         seeded["account_id"], position, position, message["content_hash"])
+        for position, message in enumerate(seeded["messages"], start=1)
+    ]
+    inbox_rows = [
+        (message["inbox_event_id"], seeded["account_id"], "PROCESSED", message["source_event_id"])
+        for message in seeded["messages"]
+    ]
+    shared_identity_counts = {message["source_event_id"]: 1 for message in seeded["messages"]}
+    return {"event_rows": event_rows, "inbox_rows": inbox_rows, "shared_identity_counts": shared_identity_counts}
 
 
 def test_conversation_restore_identity_passes_on_normal_restore_facts(monkeypatch):
@@ -218,30 +240,30 @@ def test_conversation_restore_identity_passes_on_normal_restore_facts(monkeypatc
 
 
 def test_restored_conversation_event_missing_row_fails_projection_verification(monkeypatch):
-    """反例 1／缺列：還原後查無對話主線事件列（主線筆數歸零），
+    """反例／缺列：還原後查無主線第二則事件列（主線筆數少於種子訊息數），
     正式演練與反例共用的 `_verify_conversation_restore_identity` 入口必須以 `StartupError` 攔下，
     而非僅證明快照資料與基準不同。
     """
     seeded = _seeded_identity()
-    facts = {**_baseline_restore_facts(seeded), "event_row": None, "thread_event_count": 0}
+    facts = _baseline_restore_facts(seeded)
+    facts["event_rows"] = facts["event_rows"][:1]
     monkeypatch.setattr(
         full_v1_recovery, "_fetch_conversation_restore_facts",
         lambda conn, *, tenant_id, seeded: facts,
     )
-    with pytest.raises(StartupError, match="事件識別或序號不符"):
+    with pytest.raises(StartupError, match="主線事件筆數不符"):
         _verify_conversation_restore_identity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
 
 
 def test_restored_inbox_event_wrong_account_linkage_fails_projection_verification(monkeypatch):
-    """反例 2／錯誤關聯：還原後 `inbox_event.connector_account_id` 錯接到另一帳號，
+    """反例／錯誤關聯：還原後其中一則 `inbox_event.connector_account_id` 錯接到另一帳號，
     `_verify_conversation_restore_identity` 必須以 `StartupError` 攔下，而非僅止於比較快照差異。
     """
     seeded = _seeded_identity()
+    facts = _baseline_restore_facts(seeded)
     wrong_account = str(uuid4())
-    facts = {
-        **_baseline_restore_facts(seeded),
-        "inbox_row": (seeded["inbox_event_id"], wrong_account, "PROCESSED"),
-    }
+    first = facts["inbox_rows"][0]
+    facts["inbox_rows"] = [(first[0], wrong_account, first[2], first[3]), facts["inbox_rows"][1]]
     monkeypatch.setattr(
         full_v1_recovery, "_fetch_conversation_restore_facts",
         lambda conn, *, tenant_id, seeded: facts,
@@ -251,41 +273,131 @@ def test_restored_inbox_event_wrong_account_linkage_fails_projection_verificatio
 
 
 def test_restored_duplicate_canonical_event_fails_projection_verification(monkeypatch):
-    """反例 3／重複 canonical event：同一對話主線還原後多出一筆事件（主線筆數為 2），
+    """反例／重複事件：同一對話主線還原後多出一筆事件（主線筆數多於種子訊息數），
     `_verify_conversation_restore_identity` 必須以 `StartupError` 攔下。
     """
     seeded = _seeded_identity()
-    facts = {**_baseline_restore_facts(seeded), "thread_event_count": 2}
+    facts = _baseline_restore_facts(seeded)
+    facts["event_rows"] = facts["event_rows"] + [facts["event_rows"][0]]
     monkeypatch.setattr(
         full_v1_recovery, "_fetch_conversation_restore_facts",
         lambda conn, *, tenant_id, seeded: facts,
     )
-    with pytest.raises(StartupError, match="主線事件筆數不為 1"):
+    with pytest.raises(StartupError, match="主線事件筆數不符"):
         _verify_conversation_restore_identity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
+def test_restored_reordered_conversation_history_fails_projection_verification(monkeypatch):
+    """反例／歷史換序：還原後主線事件筆數不變，但依 sequence 排序出的順序被對調，
+    `_verify_conversation_restore_identity` 必須以 `StartupError` 攔下，而非僅比對筆數。
+    """
+    seeded = _seeded_identity()
+    facts = _baseline_restore_facts(seeded)
+    facts["event_rows"] = [facts["event_rows"][1], facts["event_rows"][0]]
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_restore_facts",
+        lambda conn, *, tenant_id, seeded: facts,
+    )
+    with pytest.raises(StartupError, match="事件識別、序號或內容摘要不符"):
+        _verify_conversation_restore_identity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
+def test_restored_tampered_conversation_content_fails_projection_verification(monkeypatch):
+    """反例／內容竄改：還原後主線事件身分、序號與筆數皆正常，但其中一則的內容摘要
+    （envelope 的 content_hash）與原收件不符，`_verify_conversation_restore_identity`
+    必須以 `StartupError` 攔下，證明只比身分與筆數不足以查出內容被竄改。
+    """
+    seeded = _seeded_identity()
+    facts = _baseline_restore_facts(seeded)
+    first = facts["event_rows"][0]
+    facts["event_rows"] = [first[:-1] + ("f" * 64,), facts["event_rows"][1]]
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_restore_facts",
+        lambda conn, *, tenant_id, seeded: facts,
+    )
+    with pytest.raises(StartupError, match="事件識別、序號或內容摘要不符"):
+        _verify_conversation_restore_identity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
+def _baseline_replay_facts(seeded: dict[str, object]) -> dict[str, object]:
+    """`_fetch_conversation_replay_facts` 在正常重播下應回傳的查核事實基準值。"""
+    event_ids = [message["event_id"] for message in seeded["messages"]]
+    return {"thread_event_ids": event_ids, "outbox_ids": set(event_ids)}
 
 
 def test_conversation_replay_integrity_passes_on_normal_replay_facts(monkeypatch):
     """基準：`_verify_conversation_replay_integrity` 在正常重播查核事實下不得拋出。"""
+    seeded = _seeded_identity()
     monkeypatch.setattr(
         full_v1_recovery, "_fetch_conversation_replay_facts",
-        lambda conn, *, tenant_id, thread_id: {"thread_event_count": 1, "outbox_count": 1},
+        lambda conn, *, tenant_id, thread_id: _baseline_replay_facts(seeded),
     )
     facts = _verify_conversation_replay_integrity(
-        object(), tenant_id="tenant_a", thread_id=str(uuid4()), label="tenant_a",
+        object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a",
     )
-    assert facts == {"thread_event_count": 1, "outbox_count": 1}
+    assert facts == _baseline_replay_facts(seeded)
+
+
+def test_restored_missing_replay_event_fails_projection_verification(monkeypatch):
+    """反例／重播後缺列：兩次重播後主線事件身分序列少了一筆，
+    `_verify_conversation_replay_integrity` 必須以 `StartupError` 攔下。
+    """
+    seeded = _seeded_identity()
+    facts = _baseline_replay_facts(seeded)
+    facts["thread_event_ids"] = facts["thread_event_ids"][:1]
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_replay_facts",
+        lambda conn, *, tenant_id, thread_id: facts,
+    )
+    with pytest.raises(StartupError, match="新增、遺漏或換序"):
+        _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
+def test_restored_reordered_replay_events_fails_projection_verification(monkeypatch):
+    """反例／重播後換序：兩次重播後主線事件身分序列筆數不變，但依 sequence 排序出的
+    順序被對調，`_verify_conversation_replay_integrity` 必須以 `StartupError` 攔下，
+    而非僅比對筆數。
+    """
+    seeded = _seeded_identity()
+    facts = _baseline_replay_facts(seeded)
+    facts["thread_event_ids"] = list(reversed(facts["thread_event_ids"]))
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_replay_facts",
+        lambda conn, *, tenant_id, thread_id: facts,
+    )
+    with pytest.raises(StartupError, match="新增、遺漏或換序"):
+        _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
 
 
 def test_restored_duplicate_reply_dispatch_fails_projection_verification(monkeypatch):
-    """反例 4／重複派送：兩次重播後對話主線多出一筆回覆派送（`outbox_event` 筆數為 2），
+    """反例／重複派送：兩次重播後對話主線多出一筆回覆派送身分（`outbox` 身分集合筆數變多），
     正式演練與反例共用的 `_verify_conversation_replay_integrity` 入口必須以 `StartupError` 攔下，
     證明重複派送不會被靜默放行。
     """
+    seeded = _seeded_identity()
+    facts = _baseline_replay_facts(seeded)
+    facts["outbox_ids"] = facts["outbox_ids"] | {str(uuid4())}
     monkeypatch.setattr(
         full_v1_recovery, "_fetch_conversation_replay_facts",
-        lambda conn, *, tenant_id, thread_id: {"thread_event_count": 1, "outbox_count": 2},
+        lambda conn, *, tenant_id, thread_id: facts,
     )
-    with pytest.raises(StartupError, match="新增了對話回覆派送事件"):
-        _verify_conversation_replay_integrity(
-            object(), tenant_id="tenant_a", thread_id=str(uuid4()), label="tenant_a",
-        )
+    with pytest.raises(StartupError, match="新增、遺漏或替換"):
+        _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
+def test_restored_outbox_identity_substituted_fails_projection_verification(monkeypatch):
+    """反例／等量替換 outbox：兩次重播後 outbox 身分集合筆數與原本相同，但其中一筆身分
+    被替換成另一個識別碼，`_verify_conversation_replay_integrity` 必須以 `StartupError`
+    攔下，證明只比筆數不足以查出同數量下的身分被置換。
+    """
+    seeded = _seeded_identity()
+    facts = _baseline_replay_facts(seeded)
+    kept = next(iter(facts["outbox_ids"]))
+    assert len(facts["outbox_ids"]) == 2
+    facts["outbox_ids"] = {kept, str(uuid4())}
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_replay_facts",
+        lambda conn, *, tenant_id, thread_id: facts,
+    )
+    with pytest.raises(StartupError, match="新增、遺漏或替換"):
+        _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
