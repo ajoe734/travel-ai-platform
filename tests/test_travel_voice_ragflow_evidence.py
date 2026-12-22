@@ -4,7 +4,7 @@ import json
 import pytest
 
 from scripts.ragflow_holdout import build_synthetic_holdout, evaluate_holdout
-from scripts.verify_travel_voice import holdout_measurement_ref
+from scripts.verify_travel_voice import holdout_measurement_ref, valid_latency
 from voice_evidence_test import bundle, holdout_report, run, write
 
 KEY = "ragflow_measurements"
@@ -283,3 +283,41 @@ def test_mrr_exceeds_evaluated_queries_after_rebinding(tmp_path, receipt):
     mrr.update(numerator_sum=total, value=total / mrr["denominator"])
     rebind(receipt)
     reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+def generated_latency(samples):
+    annotations, observations = build_synthetic_holdout()
+    case, observation = annotations["cases"][0], observations["observations"][0]
+    annotations["cases"] = [dict(case, query_id=f"q{i}") for i in range(len(samples))]
+    observations["observations"] = [
+        dict(observation, query_id=f"q{i}", retrieval=dict(observation["retrieval"], latency_ms=ms))
+        for i, ms in enumerate(samples)
+    ]
+    report = evaluate_holdout(annotations, observations, require_pinned_engine=True)
+    return report["telemetry_metrics"]["query_latency_ms"]
+
+
+@pytest.mark.parametrize("samples", [
+    [0], [0.3, 0.1], [0.1, 0.2, 0.7], [0.1, 0.1, 0.3, 0.9],
+    [1, 4, 4, 9], [2] * 5, [120] + [230] * 10 + [340],
+    [0.1] * 19 + [0.7], [0.1] * 20 + [0.7], list(range(50)),
+])
+def test_generated_latency_bounds(samples):
+    metric = generated_latency(samples)
+    assert valid_latency(metric, len(samples), metric["data_source"])
+
+
+@pytest.mark.parametrize("samples,field,value", [
+    ([1], "max_ms", 2),
+    ([0, 100], "p50_ms", 49), ([0, 100], "p95_ms", 96),
+    ([0, 20, 100], "p95_ms", 93),
+    # 兩個中間值的平均為 20，倒數第二筆至多 40，故 p95 至多 91。
+    ([0, 0, 40, 100], "p95_ms", 92),
+    ([0, 20, 20, 100], "p95_ms", 87),
+    ([120] + [230] * 10 + [340], "p95_ms", 279.49),
+    ([0] * 19 + [100], "p95_ms", 0),
+])
+def test_impossible_latency_bounds(samples, field, value):
+    metric = generated_latency(samples)
+    metric[field] = value
+    assert not valid_latency(metric, len(samples), metric["data_source"])
