@@ -1740,6 +1740,7 @@ def verify(sha, manifest):
     gaps = {}
     checked = []
     decision = None
+    release_refs = None
     for result in common["rows"]:
         key = result["id"]
         issues = result["issues"]
@@ -1754,14 +1755,19 @@ def verify(sha, manifest):
                 else:
                     issues.extend(check_travel(by_id[key], data, environment, scope.get("tenant_id")))
                     if key == "release_matrix" and not issues:
-                        issues.extend(check_release_matrix(
-                            data["refs"], directory, sha, full_matrix, common, scope))
+                        release_refs = data["refs"]
                     if key == "canary_recovery" and not issues:
                         decision = data["retirement_decision"]
         if issues:
             gaps[key] = issues
         else:
             checked.append(key)
+    # 先核對所有主清單收據的原始摘要，再啟動第二次跨矩陣稽核。
+    if release_refs is not None:
+        issues = check_release_matrix(release_refs, directory, sha, full_matrix, common, scope)
+        if issues:
+            gaps["release_matrix"] = issues
+            checked.remove("release_matrix")
     return {"candidate_sha": sha, "retirement_decision": decision,
             "structure_complete": not gaps and not common["errors"],
             "mode": {"simulation": "simulation", "supplier_test": "supplier_test_claim",
