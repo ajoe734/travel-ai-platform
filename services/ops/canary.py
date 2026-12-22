@@ -12,9 +12,11 @@ import logging
 import psycopg
 
 from db.repository.ops_repository import recovery_backlog
+from services.delivery.receipt_replay import RECEIPT_SCHEMA
 from services.ops.delivery_metrics import _require_tenant_transaction
 from services.ops.logging import ENVIRONMENTS, structured_operation_log
 from services.ops.retirement import count_blockers, is_identifier
+from services.ops.transfer_metrics import measure_transfer_metrics
 
 CANARY_MODES = frozenset({"DISABLED", "ENABLED", "STOPPED"})
 # 與 0015 channel_conversation 的渠道約束一致。
@@ -65,7 +67,12 @@ class UnresolvedOperations:
 
 
 def measure_unresolved(conn: psycopg.Connection, *, tenant_id: str) -> UnresolvedOperations:
-    """在既有 tenant_transaction 內唯讀計數，涵蓋復原責任清單與客戶回覆投遞。"""
+    """在既有 tenant_transaction 內唯讀計數。
+
+    涵蓋復原責任清單、客戶回覆投遞、語音轉接，以及已收未投影（RECEIVED）的收件。
+    通知回執由重播器直接讀取，會一直停在 RECEIVED，未決與否由責任清單的通知狀態計數。
+    隔離與死信收件、進行中的通話、媒體處理及其他 outbox 事件不在此計數，須依手冊另查。
+    """
     _require_tenant_transaction(conn, tenant_id)
     counts = dict(pending=0, unknown=0, in_flight=0)
     for row in recovery_backlog(conn, tenant_id=tenant_id):
@@ -96,6 +103,15 @@ def measure_unresolved(conn: psycopg.Connection, *, tenant_id: str) -> Unresolve
         """SELECT count(*) FROM outbox_event WHERE tenant_id = %s
            AND event_type = 'Conversation.CustomerReplyRequested' AND published_at IS NULL""",
         (tenant_id,),
+    ).fetchone()[0]
+    transfers = measure_transfer_metrics(conn, tenant_id=tenant_id)
+    counts["pending"] += transfers.pending_transfers
+    # 接通證據不足或無法判讀，都不能視為已有結果。
+    counts["unknown"] += transfers.insufficient_evidence_transfers + transfers.unreadable_transfers
+    counts["pending"] += conn.execute(
+        """SELECT count(*) FROM inbox_event WHERE tenant_id = %s AND processing_status = 'RECEIVED'
+           AND raw_payload->>'schema' IS DISTINCT FROM %s""",
+        (tenant_id, RECEIPT_SCHEMA),
     ).fetchone()[0]
     return UnresolvedOperations(**counts)
 
