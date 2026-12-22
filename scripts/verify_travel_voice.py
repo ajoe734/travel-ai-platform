@@ -1410,7 +1410,8 @@ def nonnegative_number(value):
     return type(value) in (float, int) and 0 <= value <= sys.float_info.max
 
 
-def valid_quality(mrr, citation, count, source, total_citations):
+def valid_quality(mrr, citation, count, source, hits):
+    total_citations = hits["answer_total_citations"]
     evaluated = mrr["evaluated_query_ids"]
     excluded = mrr["excluded_no_answer_query_ids"]
     if not isinstance(evaluated, list) or not isinstance(excluded, list):
@@ -1425,7 +1426,8 @@ def valid_quality(mrr, citation, count, source, total_citations):
     duplicates = citation["duplicate_citation_count"]
     ungrounded = citation["ungrounded_citation_count"]
     return (
-        nonnegative_number(total) and total <= len(evaluated)
+        # 每筆查詢最多貢獻 1 分，且正分至少需要一次檢索命中。
+        nonnegative_number(total) and total <= min(len(evaluated), hits["retrieval_total_hits"])
         and exact_snapshot(mrr, numerator_sum=total, denominator=len(evaluated),
                            value=total / len(evaluated), evaluated_query_ids=evaluated,
                            excluded_no_answer_query_ids=excluded, data_source=source)
@@ -1491,7 +1493,7 @@ def valid_holdout_metrics(report, count, source):
             and set(telemetry) == {"query_latency_ms", "cost_per_1k_queries"}
             and valid_isolation(isolation, count, source)
             and valid_quality(retrieval["mrr"], answer["citation_correctness"], count, source,
-                              isolation["cross_tenant_hits"]["answer_total_citations"])
+                              isolation["cross_tenant_hits"])
             and valid_latency(telemetry["query_latency_ms"], count, source)
             and valid_cost(telemetry["cost_per_1k_queries"], source)
         )
