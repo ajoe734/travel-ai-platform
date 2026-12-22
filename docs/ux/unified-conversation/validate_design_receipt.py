@@ -240,10 +240,24 @@ def _has_placeholder_in_text_or_list(value: Any) -> bool:
     return False
 
 
+def _has_forbidden_raw_url_char(value: str) -> bool:
+    """True if value contains a raw C0 control, DEL, or lone UTF-16 surrogate code point.
+
+    `urlsplit()` performs no character-class validation, so a NUL/ESC/DEL byte embedded
+    in the host or path previously slipped through as a "valid" URL (FV1-INTERACTION-
+    DESIGN-DEV-12). A lone surrogate (e.g. from a JSON `\\ud800` escape with no matching
+    low surrogate) is also rejected here: it cannot be UTF-8 encoded, which otherwise
+    only surfaces later as a `UnicodeEncodeError` when `--json` report output is printed.
+    """
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
 def _is_valid_external_url(value: Any) -> bool:
     if not _is_non_empty_str(value):
         return False
     if any(ch.isspace() for ch in value):
+        return False
+    if _has_forbidden_raw_url_char(value):
         return False
     try:
         parts = urlsplit(value)
@@ -1268,13 +1282,18 @@ def validate_receipt(
         elif kind == "external_link":
             external_link_count += 1
             url = item.get("url")
-            if not _is_valid_external_url(url):
+            url_is_valid = _is_valid_external_url(url)
+            if not url_is_valid:
+                # Never echo the raw url: it may carry raw control bytes or a lone
+                # surrogate that would crash --json report serialisation downstream
+                # (FV1-INTERACTION-DESIGN-DEV-12). The location already pinpoints
+                # which deliverable's url field failed.
                 errors.append(
                     _error(
                         "INVALID_EXTERNAL_URL",
                         f"{loc}.url",
-                        f"外部設計連結必須為合法 http/https URL：{url!r}",
-                        url=url,
+                        "外部設計連結必須為合法 http/https URL",
+                        deliverable_id=d_id,
                     )
                 )
             access_ok = _check_required_text(
@@ -1301,10 +1320,14 @@ def validate_receipt(
             report["external_links"].append(
                 {
                     "deliverable_id": d_id,
-                    "url": url,
+                    "url": url if url_is_valid else None,
                     "access_conditions": item.get("access_conditions") if access_ok else None,
                     "reachability_verified": False,
-                    "note": "僅離線核對連結格式與存取條件登錄；未連線，不代表可存取或已認列 V1-AT-047／V1-AT-060",
+                    "note": (
+                        "僅離線核對連結格式與存取條件登錄；未連線，不代表可存取或已認列 V1-AT-047／V1-AT-060"
+                        if url_is_valid
+                        else "外部連結格式無效，未登錄原始值"
+                    ),
                 }
             )
 
