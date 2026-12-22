@@ -641,6 +641,75 @@ class TestValidateDesignReceipt(unittest.TestCase):
             self.assertEqual(report2["status"], "REJECTED")
             self.assertIn("DELIVERABLE_PATH_ESCAPES_ROOT", _error_codes(report2))
 
+    def test_local_export_path_resolution_failure_is_rejected_not_raised(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-11: an embedded NUL byte makes Path.resolve()
+        # raise ValueError. The validator must reject it as a structured finding,
+        # both as a direct function call and through the CLI, without a traceback,
+        # and must not echo the raw offending field value anywhere in the report
+        # (Codex reopen: the value previously leaked into error details/message).
+        marker = "PRIVATE_TEST_MARKER"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            receipt["deliverables"][0]["path"] = f"exports/{marker}\x00.txt"
+
+            report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+            self.assertEqual(report["status"], "REJECTED")
+            codes = _error_codes(report)
+            self.assertIn("INVALID_LOCAL_DELIVERABLE_PATH", codes)
+            finding = next(e for e in report["errors"] if e["code"] == "INVALID_LOCAL_DELIVERABLE_PATH")
+            self.assertEqual(finding["location"], "deliverables[0].path")
+            self.assertNotIn("ValueError", finding["message"])
+            self.assertNotIn("embedded null byte", finding["message"])
+            self.assertNotIn(marker, json.dumps(report, ensure_ascii=False))
+
+            proc = subprocess.run(
+                [sys.executable, str(MODULE_PATH), "-", "--json", "--repo-root", str(root)],
+                input=json.dumps(receipt), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr + proc.stdout)
+            self.assertNotIn(marker, proc.stdout)
+            cli_report = json.loads(proc.stdout)
+            self.assertEqual(cli_report["status"], "REJECTED")
+            cli_codes = _error_codes(cli_report)
+            self.assertIn("INVALID_LOCAL_DELIVERABLE_PATH", cli_codes)
+
+            # The second deliverable's valid non-empty export is unaffected.
+            self.assertNotIn("MISSING_LOCAL_DELIVERABLE_FILE", codes)
+            self.assertNotIn("EMPTY_LOCAL_DELIVERABLE_FILE", codes)
+
+    def test_local_export_path_with_unencodable_surrogate_is_rejected_not_raised(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-11 Codex reopen: a lone UTF-16 surrogate code
+        # point (e.g. from a JSON escape such as \ud800 with no matching low
+        # surrogate) makes Path.resolve() raise UnicodeEncodeError. The validator
+        # must reject it as a structured finding without the raw value leaking into
+        # the report, and the CLI must still emit a parseable JSON report instead of
+        # crashing with UnicodeEncodeError while printing it.
+        marker = "PRIVATE_TEST_MARKER"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            receipt["deliverables"][0]["path"] = f"exports/{marker}\ud800.txt"
+
+            report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+            self.assertEqual(report["status"], "REJECTED")
+            finding = next(e for e in report["errors"] if e["code"] == "INVALID_LOCAL_DELIVERABLE_PATH")
+            self.assertEqual(finding["location"], "deliverables[0].path")
+            self.assertNotIn(marker, json.dumps(report, ensure_ascii=False))
+
+            proc = subprocess.run(
+                [sys.executable, str(MODULE_PATH), "-", "--json", "--repo-root", str(root)],
+                input=json.dumps(receipt), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr + proc.stdout)
+            self.assertTrue(proc.stdout, "CLI must still emit a structured JSON report")
+            self.assertNotIn(marker, proc.stdout)
+            cli_report = json.loads(proc.stdout)
+            self.assertEqual(cli_report["status"], "REJECTED")
+            self.assertIn("INVALID_LOCAL_DELIVERABLE_PATH", _error_codes(cli_report))
+
     def test_external_link_requires_access_conditions_and_forbids_online_or_047_060_claims(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -856,6 +925,98 @@ class TestValidateDesignReceipt(unittest.TestCase):
                 report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
                 self.assertEqual(report["status"], "VALID_COMPLETE")
                 self.assertNotIn("INVALID_EXTERNAL_URL", _error_codes(report))
+
+    def test_external_url_rejects_raw_control_del_and_lone_surrogate_chars(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-12: urlsplit() performs no character-class
+        # validation, so a raw C0 control, DEL, or lone UTF-16 surrogate embedded in
+        # the host or path previously slipped through _is_valid_external_url() as
+        # "valid" and was then echoed verbatim into errors/external_links, which
+        # crashed --json report serialisation downstream on the lone surrogate.
+        bad_urls = [
+            "https://evil.com/\x00after",  # NUL in path
+            "https://ev\x00il.com/after",  # NUL in host
+            "https://evil.com/path\x1bafter",  # ESC in path
+            "https://evil.com/path\x7fafter",  # DEL in path
+            "https://evil.com/\ud800after",  # lone high surrogate
+            "https://evil.com/\udfffafter",  # lone low surrogate
+        ]
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=repr(bad_url)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["url"] = bad_url
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+
+                self.assertEqual(report["status"], "REJECTED")
+                located = [
+                    err for err in report["errors"] if err["code"] == "INVALID_EXTERNAL_URL"
+                ]
+                self.assertEqual(len(located), 1)
+                self.assertEqual(located[0]["location"], "deliverables[2].url")
+                # The raw (possibly dangerous) value must never be echoed back.
+                self.assertNotIn("url", located[0].get("details", {}))
+                self.assertNotIn(bad_url, located[0]["message"])
+
+                self.assertEqual(len(report["external_links"]), 1)
+                self.assertIsNone(report["external_links"][0]["url"])
+
+                # Serialising with the same options as --json must not raise
+                # UnicodeEncodeError (the original bug for the lone-surrogate case).
+                json.dumps(report, ensure_ascii=False).encode("utf-8")
+
+    def test_external_url_cli_rejects_control_and_surrogate_without_crash_or_echo(self) -> None:
+        bad_urls = [
+            "https://evil.com/\x00after",
+            "https://evil.com/path\x1bafter",
+            "https://evil.com/\ud800after",
+        ]
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=repr(bad_url)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["url"] = bad_url
+
+                for extra_args in (["--json"], []):
+                    proc = subprocess.run(
+                        [sys.executable, str(MODULE_PATH), "-", "--repo-root", str(root), *extra_args],
+                        input=json.dumps(receipt),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                    self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+                    self.assertNotIn("UnicodeEncodeError", proc.stdout + proc.stderr)
+                    self.assertTrue(proc.stdout, "CLI must still emit a structured report")
+
+                proc_json = subprocess.run(
+                    [sys.executable, str(MODULE_PATH), "-", "--repo-root", str(root), "--json"],
+                    input=json.dumps(receipt),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                cli_report = json.loads(proc_json.stdout)
+                self.assertEqual(cli_report["status"], "REJECTED")
+                self.assertIn("INVALID_EXTERNAL_URL", _error_codes(cli_report))
+                self.assertIsNone(cli_report["external_links"][0]["url"])
+
+    def test_external_url_percent_encoded_and_plain_unicode_values_remain_valid(self) -> None:
+        # Regression guard: percent-encoded literal text (not a raw control byte) and
+        # ordinary non-ASCII Unicode in the path must keep their original VALID verdict.
+        good_urls = [
+            "https://example.org/path%00%1b%7f",
+            "https://example.org/路徑/design",
+        ]
+        for good_url in good_urls:
+            with self.subTest(good_url=good_url), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["url"] = good_url
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                self.assertEqual(report["status"], "VALID_COMPLETE")
+                self.assertNotIn("INVALID_EXTERNAL_URL", _error_codes(report))
+                self.assertEqual(report["external_links"][0]["url"], good_url)
 
     def test_rejects_verified_status_with_gaps_and_journey_missing_mapped_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

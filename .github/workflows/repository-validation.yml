@@ -64,6 +64,7 @@ jobs:
       - name: backlog ENG-02 acceptance -- empty-db upgrade, rebuild, rollback
         run: |
           set -euo pipefail
+          migration_count=$(python3 -c "from db.migrate import discover_migrations; print(len(discover_migrations()))")
 
           assert_applied_count () {
             expected="$1"
@@ -86,7 +87,7 @@ jobs:
           echo "::group::upgrade from empty database"
           python3 db/migrate.py upgrade
           python3 db/migrate.py status
-          assert_applied_count 16
+          assert_applied_count "$migration_count"
           echo "::endgroup::"
 
           echo "::group::full rollback"
@@ -98,7 +99,7 @@ jobs:
           echo "::group::rebuild"
           python3 db/migrate.py upgrade
           python3 db/migrate.py status
-          assert_applied_count 16
+          assert_applied_count "$migration_count"
           echo "::endgroup::"
 
   db-repository-tests:

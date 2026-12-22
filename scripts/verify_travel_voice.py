@@ -7,6 +7,12 @@ tenant_id、run_id、environment、data_source、entry、case、id、candidate_s
 project 固定 travel-ai-platform。整批使用同一隔離 tenant、環境與版本。
 supplier_test / production 搭配 real_provider，simulation 搭配 fixture。
 欄位採白名單，不接受未定義的來源聲明。收據另填 refs（各鍵為去識別的非空證據識別碼，見 REQUIRED_REFS）。
+release_matrix 的 refs.v1、refs.ucv 分別填與主清單同目錄的相對檔名。
+兩份 JSON 陣列依 full_v1_evidence 契約列出 60 筆 V1 與 12 筆 UCV，與七項主驗收合併稽核。
+UCV 須沿用本次旅程清單列與原收據。V1 實測申報沿用旅程環境與來源，047、060
+依共用實機規則，059 須有供應商範圍與四項操作。模擬旅程也不可免除上述外證欄位。
+V1 可用共用 CI 原始日誌或 JSON 收據，明列的 project、tenant_id、id、case
+須相符。JSON 收據採 BINDING、log、original_log_sha256 與共用外證欄位。
 UCV 收據另填 thread_id、case_id、operation_ref 及 events，事件欄位見
 EVENT_FIELDS。原操作查回沿用相同 operation_ref。語音事件另填 media_source。
 UCV-AT-001 依主線 sequence 核對 LINE INBOUND_MESSAGE 的已確認需求、來電
@@ -130,6 +136,7 @@ channels 渠道陣列），收據另填 assessment_id 及 snapshots（Retirement
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from dataclasses import fields
@@ -143,7 +150,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN
-from scripts.ragflow_holdout import SCHEMA_VERSION as HOLDOUT_SCHEMA_VERSION
+from scripts.ragflow_holdout import SCHEMA_VERSION as HOLDOUT_SCHEMA_VERSION, percentile_linear
 from services.source_context.model import STATIC
 from services.ops.retirement import RetirementEvidence, assess_retirement_inventory
 
@@ -1444,11 +1451,33 @@ def valid_quality(mrr, citation, count, source, hits):
 
 def valid_latency(metric, count, source):
     low, median, p95, high = values = [metric[k] for k in ("min_ms", "p50_ms", "p95_ms", "max_ms")]
-    return (all(map(nonnegative_number, values)) and low <= median <= p95 <= high
-            and (count != 1 or low == high)
+    if not (all(map(nonnegative_number, values)) and low <= median <= p95 <= high
             and exact_snapshot(metric, status="available", available=True, sample_count=count,
                                expected_count=count, min_ms=low, p50_ms=median, p95_ms=p95,
-                               max_ms=high, data_source=source))
+                               max_ms=high, data_source=source)):
+        return False
+    if count == 1:
+        return low == high
+    if count == 2:
+        return (median == percentile_linear((low, high), 0.50)
+                and p95 == percentile_linear((low, high), 0.95))
+
+    # p95 落在最後兩筆之間時，倒數第二筆至少是中位數。從 21 筆起，
+    # 最大值不再參與插值，僅憑摘要無法進一步縮小範圍。
+    position = 0.95 * (count - 1)
+    if position <= count - 2:
+        return True
+    weight = position - (count - 2)
+    lower = percentile_linear((median, high), weight)
+    if count == 3:
+        return p95 == lower
+    # 四筆時兩個中間值的平均為 median，較小者至少為 low。
+    # 反推上界及再次插值可能累積數個浮點捨入誤差。
+    upper = high
+    if count == 4:
+        penultimate = min(high, median + (median - low))
+        upper = percentile_linear((penultimate, high), weight)
+    return lower - 4 * math.ulp(lower) <= p95 <= upper + 4 * math.ulp(upper)
 
 
 def valid_cost(metric, source):
@@ -1615,8 +1644,95 @@ def check_travel(row, data, environment, tenant):
     return issues
 
 
+def read_release_rows(directory, ref, name):
+    if not shared.present(ref):
+        return [], [f"missing_ref_{name}"]
+    try:
+        path = (directory / ref).resolve()
+        if Path(ref).is_absolute() or path.parent != directory:
+            return [], [f"invalid_{name}_matrix_path"]
+        if not path.is_file():
+            return [], [f"missing_{name}_matrix"]
+        rows = shared.parse_evidence_json(path.read_bytes())
+    except (ValueError, OSError, RuntimeError):
+        return [], [f"unreadable_{name}_matrix"]
+    if not isinstance(rows, list):
+        return [], [f"invalid_{name}_matrix"]
+    prefix = name.upper() + "-AT-"
+    issues = [f"invalid_{name}_row_{i}" for i, row in enumerate(rows, 1)
+              if not isinstance(row, dict) or not shared.present(row.get("id"))
+              or not row["id"].startswith(prefix)]
+    return rows, issues
+
+
+def check_release_matrix(refs, directory, sha, matrix, travel, main_rows, scope):
+    rows = []
+    issues = []
+    for name in ("v1", "ucv"):
+        claims, errors = read_release_rows(directory, refs.get(name), name)
+        rows.extend(claims)
+        issues.extend(errors)
+    if issues:
+        return issues
+
+    # UCV 只計發布列，稍後比對主清單摘要。七項主驗收保留所有申報，
+    # 接在發布列之後，避免改變 unknown_matrix_row 的列號。
+    rows.extend(row for row in main_rows if isinstance(row, dict)
+                and shared.present(row.get("id")) and row["id"] in REQUIRED_REFS)
+    report = shared.audit(rows, sha, directory, matrix)
+    issues.extend(f"unknown_matrix_row_{error['row']}" for error in report["errors"])
+    claims = {row["id"]: row for row in rows}
+    journey = {result["id"]: result for result in travel["rows"]}
+    for result in report["rows"]:
+        key = result["id"]
+        if result["issues"]:
+            # 同一旅程收據在兩次稽核都失敗時，沿用主清單的逐列缺件。
+            original_issues = journey.get(key, {}).get("issues", [])
+            repeated = set(original_issues)
+            if repeated.intersection(result["issues"]) & {"failed", "skipped"}:
+                repeated.add("status_mismatch")
+            issues.extend(f"{key}.{issue}" for issue in result["issues"] if issue not in repeated)
+            continue
+        if key in REQUIRED_REFS:
+            continue  # 主驗收的收據與領域規則已由 verify 核對。
+        row = claims[key]
+        source = result["evidence"]
+        if key.startswith("UCV-AT-"):
+            original = journey[key]
+            if (result["manifest_row_sha256"] != original.get("manifest_row_sha256")
+                    or source != original.get("evidence")
+                    or row.keys() - ROW_FIELDS
+                    or any(row.get(field) != scope.get(field) for field in ("project", "tenant_id"))):
+                issues.append(f"{key}.journey_mismatch")
+            continue
+
+        if key not in shared.DEVICE_EVIDENCE:
+            environment = row["environment"]
+            if environment not in SOURCES or row["data_source"] != SOURCES[environment]:
+                issues.append(f"{key}.invalid_data_source")
+            elif scope.get("environment") != "simulation" and environment != scope.get("environment"):
+                issues.append(f"{key}.environment_mismatch")
+        records = [row]
+        if "checkout_count" not in source:
+            receipt, _, _ = shared.read_receipt(directory / source["receipt"], sha)
+            if receipt["raw_sha256"] != source["raw_sha256"]:
+                issues.append(f"{key}.receipt_changed")
+            records.append(receipt)
+            if receipt.keys() - (BINDING | {"log", "raw_sha256", "account_scope", "operations",
+                                            "external_evidence", "original_log_sha256"}):
+                issues.append(f"{key}.unexpected_field")
+        if row.keys() - ROW_FIELDS:
+            issues.append(f"{key}.unexpected_field")
+        for field in ("project", "tenant_id", "case", "id"):
+            expected = scope.get(field) if field in ("project", "tenant_id") else row[field]
+            if any(field in record and record[field] != expected for record in records):
+                issues.append(f"{key}.{field}_mismatch")
+    return issues
+
+
 def verify(sha, manifest):
-    matrix = {key: spec for key, spec in shared.read_matrix(require_index=True).items()
+    full_matrix = shared.read_matrix(require_index=True)
+    matrix = {key: spec for key, spec in full_matrix.items()
               if key.startswith("UCV-AT-")}
     matrix.update({key: {"expected": key} for key in REQUIRED_REFS})
     rows = shared.parse_evidence_json(manifest.read_bytes())
@@ -1629,6 +1745,7 @@ def verify(sha, manifest):
     gaps = {}
     checked = []
     decision = None
+    release_refs = None
     for result in common["rows"]:
         key = result["id"]
         issues = result["issues"]
@@ -1642,12 +1759,20 @@ def verify(sha, manifest):
                     issues.append("receipt_changed")
                 else:
                     issues.extend(check_travel(by_id[key], data, environment, scope.get("tenant_id")))
+                    if key == "release_matrix" and not issues:
+                        release_refs = data["refs"]
                     if key == "canary_recovery" and not issues:
                         decision = data["retirement_decision"]
         if issues:
             gaps[key] = issues
         else:
             checked.append(key)
+    # 先核對所有主清單收據的原始摘要，再啟動第二次跨矩陣稽核。
+    if release_refs is not None:
+        issues = check_release_matrix(release_refs, directory, sha, full_matrix | matrix, common, rows, scope)
+        if issues:
+            gaps["release_matrix"] = issues
+            checked.remove("release_matrix")
     return {"candidate_sha": sha, "retirement_decision": decision,
             "structure_complete": not gaps and not common["errors"],
             "mode": {"simulation": "simulation", "supplier_test": "supplier_test_claim",

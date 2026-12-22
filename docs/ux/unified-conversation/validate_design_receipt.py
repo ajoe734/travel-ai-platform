@@ -240,10 +240,24 @@ def _has_placeholder_in_text_or_list(value: Any) -> bool:
     return False
 
 
+def _has_forbidden_raw_url_char(value: str) -> bool:
+    """True if value contains a raw C0 control, DEL, or lone UTF-16 surrogate code point.
+
+    `urlsplit()` performs no character-class validation, so a NUL/ESC/DEL byte embedded
+    in the host or path previously slipped through as a "valid" URL (FV1-INTERACTION-
+    DESIGN-DEV-12). A lone surrogate (e.g. from a JSON `\\ud800` escape with no matching
+    low surrogate) is also rejected here: it cannot be UTF-8 encoded, which otherwise
+    only surfaces later as a `UnicodeEncodeError` when `--json` report output is printed.
+    """
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
 def _is_valid_external_url(value: Any) -> bool:
     if not _is_non_empty_str(value):
         return False
     if any(ch.isspace() for ch in value):
+        return False
+    if _has_forbidden_raw_url_char(value):
         return False
     try:
         parts = urlsplit(value)
@@ -607,6 +621,112 @@ def _check_text_or_list(
         errors.append(_error(missing_code, location, f"缺少有效的{label}"))
         return False
     return True
+
+
+def _check_local_export_path(
+    errors: list[dict[str, Any]],
+    rel_path_str: str,
+    location: str,
+    repo_root_resolved: Path,
+) -> None:
+    """Single validation entry point for a local_export deliverable path.
+
+    Replaces unguarded `Path.resolve()` / `is_relative_to()` / `is_file()` / `stat()`
+    calls: any invalid path (e.g. an embedded NUL byte) or filesystem-level failure
+    (resolution loop, permission error, name-too-long, etc.) is rejected with a
+    stable error code instead of letting the underlying exception escape. The
+    offending field's raw value is never echoed in the message or details: it may
+    contain unencodable code points (e.g. a lone surrogate) that would crash report
+    serialisation downstream, or content that must not be reflected back verbatim.
+    `location` already identifies which deliverable and field failed.
+    """
+    try:
+        rel_path = Path(rel_path_str)
+    except ValueError:
+        errors.append(
+            _error(
+                "INVALID_LOCAL_DELIVERABLE_PATH",
+                location,
+                "本機匯出檔案路徑格式無效",
+            )
+        )
+        return
+
+    if rel_path.is_absolute():
+        errors.append(
+            _error(
+                "DELIVERABLE_PATH_ESCAPES_ROOT",
+                location,
+                "本機匯出路徑必須為相對路徑",
+            )
+        )
+        return
+
+    try:
+        resolved = (repo_root_resolved / rel_path).resolve()
+        is_within_root = resolved.is_relative_to(repo_root_resolved)
+    except (ValueError, OSError, RuntimeError):
+        errors.append(
+            _error(
+                "INVALID_LOCAL_DELIVERABLE_PATH",
+                location,
+                "本機匯出檔案路徑無法解析",
+            )
+        )
+        return
+
+    if not is_within_root:
+        errors.append(
+            _error(
+                "DELIVERABLE_PATH_ESCAPES_ROOT",
+                location,
+                "本機匯出路徑超出 repo root",
+            )
+        )
+        return
+
+    try:
+        is_file = resolved.is_file()
+    except (ValueError, OSError):
+        errors.append(
+            _error(
+                "INVALID_LOCAL_DELIVERABLE_PATH",
+                location,
+                "本機匯出檔案無法查核（檔案系統錯誤）",
+            )
+        )
+        return
+
+    if not is_file:
+        errors.append(
+            _error(
+                "MISSING_LOCAL_DELIVERABLE_FILE",
+                location,
+                "本機匯出檔案不存在",
+            )
+        )
+        return
+
+    try:
+        size = resolved.stat().st_size
+    except (ValueError, OSError):
+        errors.append(
+            _error(
+                "INVALID_LOCAL_DELIVERABLE_PATH",
+                location,
+                "本機匯出檔案無法查核（檔案系統錯誤）",
+            )
+        )
+        return
+
+    if size == 0:
+        errors.append(
+            _error(
+                "EMPTY_LOCAL_DELIVERABLE_FILE",
+                location,
+                "本機匯出檔案為空檔（0 bytes）",
+            )
+        )
 
 
 def _validate_viewport(
@@ -1155,60 +1275,25 @@ def validate_receipt(
         elif kind == "local_export":
             local_export_count += 1
             rel_path_str = item.get("path")
-            if not _check_required_text(
+            if _check_required_text(
                 errors, rel_path_str, f"{loc}.path", "MISSING_LOCAL_DELIVERABLE_PATH", "本機匯出檔案路徑"
             ):
-                pass
-            else:
-                rel_path = Path(rel_path_str)
-                if rel_path.is_absolute():
-                    errors.append(
-                        _error(
-                            "DELIVERABLE_PATH_ESCAPES_ROOT",
-                            f"{loc}.path",
-                            f"本機匯出路徑必須為相對路徑：{rel_path_str}",
-                            path=rel_path_str,
-                        )
-                    )
-                else:
-                    resolved = (repo_root_resolved / rel_path).resolve()
-                    if not resolved.is_relative_to(repo_root_resolved):
-                        errors.append(
-                            _error(
-                                "DELIVERABLE_PATH_ESCAPES_ROOT",
-                                f"{loc}.path",
-                                f"本機匯出路徑超出 repo root：{rel_path_str}",
-                                path=rel_path_str,
-                            )
-                        )
-                    elif not resolved.is_file():
-                        errors.append(
-                            _error(
-                                "MISSING_LOCAL_DELIVERABLE_FILE",
-                                f"{loc}.path",
-                                f"本機匯出檔案不存在：{rel_path_str}",
-                                path=rel_path_str,
-                            )
-                        )
-                    elif resolved.stat().st_size == 0:
-                        errors.append(
-                            _error(
-                                "EMPTY_LOCAL_DELIVERABLE_FILE",
-                                f"{loc}.path",
-                                f"本機匯出檔案為空檔（0 bytes）：{rel_path_str}",
-                                path=rel_path_str,
-                            )
-                        )
+                _check_local_export_path(errors, rel_path_str, f"{loc}.path", repo_root_resolved)
         elif kind == "external_link":
             external_link_count += 1
             url = item.get("url")
-            if not _is_valid_external_url(url):
+            url_is_valid = _is_valid_external_url(url)
+            if not url_is_valid:
+                # Never echo the raw url: it may carry raw control bytes or a lone
+                # surrogate that would crash --json report serialisation downstream
+                # (FV1-INTERACTION-DESIGN-DEV-12). The location already pinpoints
+                # which deliverable's url field failed.
                 errors.append(
                     _error(
                         "INVALID_EXTERNAL_URL",
                         f"{loc}.url",
-                        f"外部設計連結必須為合法 http/https URL：{url!r}",
-                        url=url,
+                        "外部設計連結必須為合法 http/https URL",
+                        deliverable_id=d_id,
                     )
                 )
             access_ok = _check_required_text(
@@ -1235,10 +1320,14 @@ def validate_receipt(
             report["external_links"].append(
                 {
                     "deliverable_id": d_id,
-                    "url": url,
+                    "url": url if url_is_valid else None,
                     "access_conditions": item.get("access_conditions") if access_ok else None,
                     "reachability_verified": False,
-                    "note": "僅離線核對連結格式與存取條件登錄；未連線，不代表可存取或已認列 V1-AT-047／V1-AT-060",
+                    "note": (
+                        "僅離線核對連結格式與存取條件登錄；未連線，不代表可存取或已認列 V1-AT-047／V1-AT-060"
+                        if url_is_valid
+                        else "外部連結格式無效，未登錄原始值"
+                    ),
                 }
             )
 
