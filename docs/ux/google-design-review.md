@@ -130,3 +130,16 @@
   的相應章節；該規劃不是同版實作或驗收結果。
 - 本項不執行 Google 設計工具、真實電話／供應商／支付，亦不認列 V1-AT-047 或
   V1-AT-060。待母卡在實際設計與時間線交付後，依該文件的缺口重新審查與修復。
+
+2026-12-22。`FV1-INTERACTION-TIMELINE`（PR #412）已交付真人工作台 Thread 時間線的
+實際可操作 DOM（`clients/full_v1/thread-workbench.mjs`／`.html`），把 claim／reply／
+transfer／release、電話轉接查核結果及無音訊文字替代接成真的元件，並由
+`tests/full_v1_interaction/thread_workbench_dom.test.mjs`／`thread_timeline.test.mjs`
+以 Node DOM 替身驗證。Chairman 將本母卡 owner 由 Antigravity 改派 Claude（Antigravity
+在前兩輪審查提前退出，未留下可接續的候選）；本輪複核已把這次合併對 UI-01、04、05、11、
+19 與 J-15、UCV-10／11、V1-AT-047／060 的影響，更新進
+[interaction-evidence.md 第三輪](unified-conversation/interaction-evidence.md#第三輪fv1-interaction-timeline-合併後複核)。
+這仍是開發期 DOM-stub 證據，不是 Google 工具交付，不改變本表第 2、3 節的
+「待 Google 產出／待設計審查」；手機（V1-AT-047）與瀏覽器縮放 100%／200%／400%
+（V1-AT-060）在本輪核對後確認仍完全沒有任何程式碼或測試，是目前唯一確認、且需要
+真實瀏覽器／裝置環境才能補齊的缺口。

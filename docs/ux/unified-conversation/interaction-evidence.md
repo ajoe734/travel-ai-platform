@@ -1,12 +1,19 @@
 # Full V1 互動元件與證據對照
 
-版本：FV1-INTERACTION-DESIGN-DEV-2｜2026-12-21。程式核對基線：`origin/dev`
+版本：FV1-INTERACTION-DESIGN｜2026-12-22（第三輪，母卡複核）。程式核對基線：`origin/dev`
 `e6bb498621d2ebe87a4a95e8faa2c897306bafa0`（含 #311、指定祖先
-`f8e4962b6d3b697ebe5066bcfba9282c88c42a6c`，及修復原 PR #320 阻塞回歸之 #346）；設計需求為
+`f8e4962b6d3b697ebe5066bcfba9282c88c42a6c`，及修復原 PR #320 阻塞回歸之 #346），本輪疊加
+`FV1-INTERACTION-TIMELINE` 合併候選
+`54922d952c13b8897210ab8b0bb1ad672b54e81b`（PR #412，Codex 獨審 25 輪）；設計需求為
 [Design Specification 1.0](../google-design-specification.md)。本文件承接母卡
-`FV1-INTERACTION-DESIGN` 的開發期核對，並在
+`FV1-INTERACTION-DESIGN` 的開發期核對（Chairman 將母卡 owner 由 Antigravity 改派 Claude；
+Antigravity 在前兩輪審查提前退出，未留下可接續的候選），並在
 [Google 設計交付與審查表](../google-design-review.md#7-開發期元件與互動證據補充fv1-interaction-design-dev)
-留下接回位置。
+留下接回位置。「第三輪」節只核對 `clients/full_v1/thread-workbench.mjs`／`.html` 新增的真人工作台
+DOM 對既有 UI/J 對照表及 UCV-10/11、V1-AT-047/060 的影響；不重複第一、二輪已核對的既有 23 UI
+對照，也不改動 `clients/full_v1/thread-workbench.mjs`、`interaction.mjs`、`application.mjs` 或
+`docs/sd/full-v1-interaction-contract.md`（這些檔案屬 `FV1-INTERACTION-TIMELINE` 已合併候選，
+本卡僅讀取核對，不重新開修）。
 
 本卡不改母卡候選或外部驗收；補驗 `application.mjs` 至正式 WSGI 的操作契約，細節、
 逐項 assertion 與可重跑步驟見
@@ -34,17 +41,17 @@ log、provider receipt、operation receipt 與負向證據，本卡沒有取得�
 
 | 需求 | 現有程式識別／狀態 | 規格旅程關聯（非測試覆蓋） | Node 實測 route/action 或其他實測 | 實際缺件／待驗 |
 | --- | --- | --- | --- | --- |
-| UI-01 | `workspace`；`connect/switchStore/logout/revoke`；`SIGNED_OUT/LOADING/EXPIRED/DENIED` | J-01 | 非 J loop：切店、帳號、案件隔離測試；Python `journey_assertions.py::assert_j01` | 無範圍畫面、導覽、登入元件、手機與真實 session |
+| UI-01 | `workspace`；`connect/switchStore/logout/revoke`；`SIGNED_OUT/LOADING/EXPIRED/DENIED` | J-01 | 非 J loop：切店、帳號、案件隔離測試；Python `journey_assertions.py::assert_j01`；**第三輪**：`thread-workbench.mjs` 的 `renderLogin()`（§385-393）、`renderError()`（§395-403）、切店輸入（§376-380）已是真的 DOM，`thread_workbench_dom.test.mjs` 以 Node DOM 替身驗證 `SIGNED_OUT/EXPIRED/DENIED` 各自導向對應畫面、切店後不沿用舊店 Thread | 無整體工作範圍導覽畫面；thread-workbench 的登入／撤權／切店已有 DOM-stub 證據，仍缺真實瀏覽器、手機與真實 session |
 | UI-02 | `onboarding/importSource/retry` | J-01 | J-01：`onboarding/importSource` | 無導入表單、來源讀取 UI、真實能力啟用 |
 | UI-03 | `home/propose` 定義；合法 proposal 進入 `WAITING_INPUT` | J-04、J-11、J-13、J-15 | adapter→WSGI：`test_client.py::test_application_client` 先以四種非法欄位拒絕，`sent.length === 2`（只有 context/home 兩個 GET，零 proposal POST），再送合法 `home/propose`，斷言 receipt 為 `WAITING_INPUT`；鍵盤僅 Python 合成 trace | 無總覽卡片、待辦排序、真實焦點管理；此 adapter 測試不是 J loop、DOM 或 browser |
-| UI-04 | `conversation/text/take-over/return-to-ai/link/unlink` | J-02、04、05、06、07、08、10、14、15 | J-02：`conversation/unlink`；其他列屬規格關聯，未由 J loop 以 conversation 操作 | 無多渠道 Timeline／訊息實際渲染 |
-| UI-05 | `voice/call/interrupt/resume/callback/verify`；`CHECK_ORIGINAL` | J-03、J-04、J-15 | J-03：`voice/interrupt`；J-04：`voice/resume`；Python `accessibility_assertions.py::assert_without_audio`、`test_without_audio_controls.py`（合成） | 無通話、轉接 receipt、audio player 與實機無音訊操作 |
+| UI-04 | `conversation/text/take-over/return-to-ai/link/unlink` | J-02、04、05、06、07、08、10、14、15 | J-02：`conversation/unlink`；其他列屬規格關聯，未由 J loop 以 conversation 操作；**第三輪**：`thread-workbench.mjs` 的 `renderThread()`（§219-306）已把單一 Thread 的 header／sessions／events／operations 及 claim/reply/transfer/release 接成真的 DOM（`thread_workbench_dom.test.mjs` 前 14 項） | 仍非「多渠道並列」呈現（目前是逐一 Thread 的單一時間線）；`events[].content_ref` 正文與逐字稿文字本身無可讀端點（已知缺口，見 `specs/full_v1/application/timeline.md`），且僅 Node DOM-stub，非真實瀏覽器渲染 |
+| UI-05 | `voice/call/interrupt/resume/callback/verify`；`CHECK_ORIGINAL` | J-03、J-04、J-15 | J-03：`voice/interrupt`；J-04：`voice/resume`；Python `accessibility_assertions.py::assert_without_audio`、`test_without_audio_controls.py`（合成）；**第三輪**：`thread-workbench.mjs` 的 `audioLine()`（§65-72）在 `CONSENT_REQUIRED/NOT_RECORDED/REDACTED/EXPIRED/METADATA_ONLY/DENIED/UNAVAILABLE` 各自顯示具體原因文字且誠實標註「目前也沒有可呈現的文字替代內容」（不佯稱有逐字稿），`renderTransferReceipt()`（§146-152）與「查核轉接結果」按鈕把 `transfer-evidence` 查核結果接成真的 DOM（`thread_workbench_dom.test.mjs`：`audioLine` 7 項、transfer 查核 3 項） | 轉接本身仍無可查核收據（維持卡住為已知缺口，見下方 UCV 差距表）；仍無真實通話、audio player 與實機無音訊操作；`events[].content_ref` 正文無可讀端點 |
 | UI-06 | `traveler/ask/correct/attach/accept/human/resume` 定義 | J-02、03、05、08 | 非 J loop：`traveler/ask`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無旅客入口、驗身及安全付款返回 UI |
 | UI-07 | `quote/inquire/book/consent/revise/verify` | J-02、03、05、06、07、09 | J-05：`quote/consent`；其餘為規格關聯 | 無報價畫面、正式價格／庫存來源與付款接續 |
 | UI-08 | `package/compare/select/consent/followUp` | J-06、07、09 | J-09：`package/consent` | 無四分項明細、期限與部分確認元件 |
 | UI-09 | `aftercare/refund/change/cancel/complain/redeliver`；未知時查核 | J-05、07、08、10 | J-07：`aftercare/change`；J-08：`aftercare/redeliver`；J-10：`aftercare/cancel` | 無售後／客訴畫面及退款／通知實際狀態 |
 | UI-10 | `works/schedule/pause/resume/stopSchedule` 定義 | J-11 | 非 J loop：`works/schedule`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version`。J-11 另為 `work/stop` | 無工作清單、篩選、排程控制與資料來源 |
-| UI-11 | `work/verify/report/stop/take-over/return-to-ai`；`SUBMITTING/RECEIVED/CHECK_ORIGINAL` | J-03、04、05、06、07、08、09、10、11、12、13、15、16 | J-11：`work/stop`；J-15：`work/take-over`；另 adapter→WSGI 的 `test_client.py::test_application_client` 讀 `work`，以 `input` 補件，再以 `request-decision` 轉入可提交決策；Python `assert_j11/assert_j15` 是合成 trace | 無工作詳情、分項結果或真實停復操作；adapter sequence 不等於 injected-domain J loop 或 UI runtime |
+| UI-11 | `work/verify/report/stop/take-over/return-to-ai`；`SUBMITTING/RECEIVED/CHECK_ORIGINAL` | J-03、04、05、06、07、08、09、10、11、12、13、15、16 | J-11：`work/stop`；J-15：`work/take-over`；另 adapter→WSGI 的 `test_client.py::test_application_client` 讀 `work`，以 `input` 補件，再以 `request-decision` 轉入可提交決策；Python `assert_j11/assert_j15` 是合成 trace；**第三輪**：`thread_timeline.test.mjs` 以 Node 端對端序列覆蓋完整 `thread.claim → work.take-over → reply → 轉接未接 → thread.release → work.return-to-ai`，含舊 AI 回合標記 `STALE` 不得顯示為已送達、`CHECK_ORIGINAL` 連續兩次重整一致才解除 | 無工作詳情頁的分項結果呈現；take-over／return-to-ai 的接線序列已有 Node 測試，仍是 injected-domain／DOM-stub，非真實停復操作或 UI runtime |
 | UI-12 | `decision/choose/clarify/alternative`；adapter 的 `request-decision/submit` | J-06、07、09、10、11、12、15 | J-06：injected-domain `decision/choose`；另 adapter→WSGI 的 `test_client.py::test_application_client` 取得服務端 options、拒絕 fake option，並以服務端 revision／payload hash／nonce 提交 `submit` 至 `RUNNING`（與 injected `decision/choose` 分開）；Python `assert_mobile_decision`／`test_mobile_decision_controls.py`（合成） | 無決策卡 DOM、實機小螢幕與觸控驗證 |
 | UI-13 | `metrics/explain/improve`；`PARTIAL` | J-12、13 | J-12：`metrics/improve`；非 J loop 有缺資料投影 | 無四面向儀表板、口徑圖表或更新失敗畫面 |
 | UI-14 | `plan/compare/adjust/delegate/defer` | J-12、13 | J-13：`plan/delegate` | 無方案比較／授權內執行元件 |
@@ -52,7 +59,7 @@ log、provider receipt、operation receipt 與負向證據，本卡沒有取得�
 | UI-16 | `knowledge/correct/supplement/withdraw` 定義 | J-01、02、14 | 非 J loop：`knowledge/correct`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無理解差異、範圍與衝突 UI |
 | UI-17 | `source/reread/withdraw/replace` 定義 | J-02、05、12、14 | J-14：`source/withdraw` | 無來源版本、撤回與在途影響畫面 |
 | UI-18 | `relationships/compare/report/correct` 定義 | J-01、02、06、08、09、14 | 非 J loop：`relationships/report`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無關係圖、文字替代與錯誤關聯修正 UI |
-| UI-19 | `connection/connect/renew/inspect/reconcile`；`CAPABILITY_UNAVAILABLE` | J-01、03、11、16 | J-16：`connection/renew` | 無能力矩陣、恢復流程、真實帳號權限證據 |
+| UI-19 | `connection/connect/renew/inspect/reconcile`；`CAPABILITY_UNAVAILABLE` | J-01、03、11、16 | J-16：`connection/renew`；**第三輪**：`thread-workbench.mjs` 的 `CHECK_ORIGINAL` 期間停用所有可寫操作、僅留 `recheck`／`logout`（§467-470），搭配伺服器端 `lease-evidence`／`transfer-evidence` 唯讀查核動作（`services/application/threads.py`）在重新連線後自動或人工觸發核對並解除卡住，是「恢復流程」的另一組具體 DOM-stub 證據 | 無能力矩陣總覽畫面；恢復流程現有 Thread 範圍內的 DOM-stub 證據，仍缺真實帳號權限、PBX／語音 Gateway 的真實收據 |
 | UI-20 | `rules/preview/save/pause/withdraw` 定義 | J-01、10、11、14、16 | 非 J loop：`rules/preview`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無持續授權規則、衝突與效期 UI |
 | UI-21 | `settings/permissions/export/erase/notify/dispute` 定義 | J-03、14、15、16 | 非 J loop：`settings/dispute`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無設定頁、稽核、費用或資料匯出 UI |
 | UI-22 | `support/verify/resume/redeliver/open` 定義 | J-04、16 | 非 J loop：`support/open`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無維運／支援視圖、重啟與受控支援證據 |
@@ -80,7 +87,7 @@ token 不可再次提交。`partial` 分支也只是一筆合成資料。
 | J-12 | `metrics/improve` | `improvement_journey_assertions.py::assert_j12` | Revenue／Profit 來源、成本口徑與成效資料 |
 | J-13 | `plan/delegate` | `improvement_journey_assertions.py::assert_j13` | Operations／Customer 資料、渠道更新及歸因 |
 | J-14 | `source/withdraw` | `source_recovery_assertions.py::assert_j14` | 記憶範圍、來源撤回、歷史責任與權限 |
-| J-15 | `work/take-over` | `journey_assertions.py::assert_j15`；`handoff_revocation_assertions.py::assert_handoff_revocation` | 真實 owner lease、人工／AI fencing、讀回與渠道交還 |
+| J-15 | `work/take-over` | `journey_assertions.py::assert_j15`；`handoff_revocation_assertions.py::assert_handoff_revocation` | **第三輪**：核心序列（`thread.claim→work.take-over→reply→轉接未接→thread.release→work.return-to-ai`，含 owner-lease 弱證據 fencing `confirmWeak()`／`ownerConflict` 及 `lease-evidence`／`transfer-evidence` 強證據查核）已有 `thread_timeline.test.mjs`／`thread_workbench_dom.test.mjs` 的 Node DOM-stub 證據；仍未證明：`/v1/context` 雖已回傳 `actor_id`，但既有弱證據 fencing 本身**仍不比對** `actor_id`（`interaction.mjs:17-58` 明文記錄為已知缺口，身分核對僅限於真人主動觸發的 `lease-evidence`／`transfer-evidence` 查核）、真人實際操作與真實語音／PBX 轉接收據 |
 | J-16 | `connection/renew` | `source_recovery_assertions.py::assert_j16` | 帳號／授權恢復、費用紀錄、受影響工作接續 |
 
 ## 可重跑的操作判定
@@ -94,15 +101,16 @@ token 不可再次提交。`partial` 分支也只是一筆合成資料。
 | 無音訊操作（UI-05） | `python3 -m pytest tests/full_v1_interaction/test_accessibility_assertions.py tests/full_v1_interaction/test_without_audio_controls.py -q` | `audio_available=False` 時仍見文字 transcript、結果及「查核保留」；通話結束不標完成 | 無音訊裝置／轉錄、沒有真實 player 或輔助科技 |
 | 縮放（V1-AT-060） | 在桌面及窄螢幕各開啟必要決策、鍵盤操作和無音訊替代；瀏覽器縮放依序設為 `100%`、`200%`、`400%`，重做選項檢閱／送出或返回 | 原因、證據摘要、完整選項與目前焦點仍可辨識及操作；不以水平捲動或只靠顏色隱藏資訊 | **NOT RUN**：現有無 DOM／browser／代表尺寸；規格 §10.2 僅要求列為待驗，不可由合成 trace 推定 |
 | 16 J 指定 route/action | `node --test tests/full_v1_interaction/interaction.test.mjs` | 每個 J 的指定 domain command 只送一次，正常與 partial read projection 可被 controller 讀取 | injected domain、非 HTTP service／browser／外部 connector；**不是 23 UI 的 Node 實跑** |
+| Thread 工作台 DOM（UI-04/05/11/19、UCV-10） | `node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs tests/full_v1_interaction/thread_timeline.test.mjs` | claim/reply/transfer/release 按鈕真的呼叫 `submit()`；焦點回 trigger 或 `tabindex="-1"` 備援；`CHECK_ORIGINAL` 期間停用可寫操作；無音訊時顯示具體原因文字 | Node 手造 DOM 替身（字串比對 `innerHTML` 取得 id，非真實 DOM tree／CSS／事件派送，見 `thread_workbench_dom.test.mjs:1-38`）；**不是瀏覽器、裝置、viewport 或縮放證據** |
 
 ## UCV-10／UCV-11 差距與證據狀態
 
 | 規格項 | 現有靜態依據 | 本卡結論 |
 | --- | --- | --- |
-| UCV-10 統一真人工作台與 Timeline | `Interaction` 有 `take-over/return-to-ai`、草稿隔離與 `back()`；`assert_j15` 模擬 owner 競爭 | **未完成／待實作驗證**：沒有由 event log 重建的 Timeline、header、audio consent／role／purpose／retention 控制、電話轉接 connected evidence 或真正元件 |
-| UCV-11 跨渠道 E2E 與競態／故障 | J-01/J-11/J-15 合成序列及 16 條 injected-domain loop | **未完成／待同版整合驗收**：沒有同 SHA DB migration、API/worker log、channel event ID、provider／operation receipt；不得用本地 unit pass 認列 12 項情境 |
-| V1-AT-047（手機必要事項） | 規格 §11.3：手機可看原因、證據摘要及作出具體決定；現有合成 `assert_mobile_decision` 有同三類欄位 | **未認列／NOT RUN**：實機以手機開啟必要決策，核對原因、證據摘要及選項完整可見並可作出一項具體決定；現有僅合成 trace，無 viewport／觸控／真實決策結果 |
-| V1-AT-060（鍵盤、手機、縮放、無音訊） | 規格 §11.3；合成 `assert_keyboard_focus`、`assert_mobile_decision`、`assert_without_audio`；本文件的 100/200/400% 步驟 | **未認列／NOT RUN**：鍵盤逐 Tab 到關鍵動作、關閉後焦點回 trigger/fallback；手機重驗完整原因與具體決定；於 100/200/400% 重做；關閉／不可用音訊時核對 transcript、結果與「查核保留」。沒有 browser、裝置、audio 或輔助科技證據 |
+| UCV-10 統一真人工作台與 Timeline | 第一、二輪：`Interaction` 有 `take-over/return-to-ai`、草稿隔離與 `back()`；`assert_j15` 模擬 owner 競爭。**第三輪新增**：`clients/full_v1/thread-workbench.mjs`（1068 行）＋`thread-workbench.html` 把 `timeline_projection` 的 header／sessions／events／operations 投影成真的 DOM，claim/reply/transfer/release 按鈕直接接回既有 `Interaction.submit()`，`thread_workbench_dom.test.mjs`（2391 行，39 項）與 `thread_timeline.test.mjs`（803 行，29 項）以 Node DOM-stub／adapter 層驗證 | **部分完成，仍非最終驗收**：真的 Timeline／header／claim-reply-transfer-release DOM 元件、電話轉接 connected evidence（`connection_status` 徽章＋`transfer-evidence` 查核結果，`renderSession()`／`renderTransferReceipt()`）、role／purpose（`identity.status/method`、引用 `source.purpose`）及 retention 相關原因文字（`REDACTED`／`EXPIRED`）**已存在且為顯示用途**——但這些是唯讀呈現，不是可互動的 consent 控制項（沒有錄音同意的開關 UI）。事件正文／逐字稿文字本身無可讀端點（已知缺口）。以上全部只在 Node 手造 DOM 替身（非 jsdom／真實瀏覽器，見 `thread_workbench_dom.test.mjs:1-38` 的 `environment()`／`element()`／`getElementById` 字串比對實作）下驗證，真實瀏覽器、裝置、CSS／breakpoint、縮放與真實鍵盤可見焦點仍是「未執行」 |
+| UCV-11 跨渠道 E2E 與競態／故障 | J-01/J-11/J-15 合成序列及 16 條 injected-domain loop；第三輪疊加 `thread_timeline.test.mjs` 的 claim／take-over／reply／轉接未接／release／return-to-ai 端對端序列與 25 輪 Codex 獨審重現案例 | **未完成／待同版整合驗收**：沒有同 SHA DB migration、API/worker log、channel event ID、provider／operation receipt；`/v1/context` 已回傳 `actor_id`，但既有弱證據 fencing 本身仍不比對 `actor_id`（見 J-15 列），`transfer` 仍無可查核收據（只能由真人主動觸發 `transfer-evidence` 查詢，不是自動和解）。不得用本地 unit/DOM-stub pass 認列 12 項情境 |
+| V1-AT-047（手機必要事項） | 規格 §11.3：手機可看原因、證據摘要及作出具體決定；現有合成 `assert_mobile_decision` 有同三類欄位。第三輪核對：`thread-workbench.html` 僅有一個 `@media (max-width:30rem)` 寬度斷點（按鈕改滿版），`thread-workbench.mjs`／`thread_workbench_dom.test.mjs` 全文無 `viewport`／`matchMedia`／窄螢幕渲染斷言（已查證：grep 無結果） | **未認列／NOT RUN**：實機以手機開啟必要決策，核對原因、證據摘要及選項完整可見並可作出一項具體決定；現有僅合成 trace 與一個未經驗證的 CSS 斷點，無 viewport／觸控／真實決策結果。本 VM 不得啟動瀏覽器或裝置模擬工具（指派限制），無法自行補上這項驗收 |
+| V1-AT-060（鍵盤、手機、縮放、無音訊） | 規格 §11.3；合成 `assert_keyboard_focus`、`assert_mobile_decision`、`assert_without_audio`；本文件的 100/200/400% 步驟。第三輪新增：`thread-workbench.mjs` 的 `focusAfterRender()`（§438-446）／`lastFocusTriple` 把關閉後焦點回 trigger／消失時回 `tabindex="-1"` 備援標題接成真的呼叫，`thread_workbench_dom.test.mjs` 以 DOM-stub 驗證兩種情境；`audioLine()` 把無音訊／不可播放時的文字替代接成真的 DOM，同檔驗證 7 種 `access_status` | **部分完成，仍 NOT RUN**：鍵盤焦點回 trigger/fallback、關閉／不可用音訊時的文字替代**已有 DOM-stub 證據**（非真實瀏覽器）；手機完整原因與具體決定的重驗、100/200/400% 縮放**仍完全沒有任何程式碼或測試**（已查證 grep `zoom|縮放|100%|200%|400%` 僅命中規格與免責聲明文字，無實作）。沒有 browser、裝置、真實縮放或輔助科技證據；本 VM 的服務限制不允許啟動瀏覽器驗證這兩項 |
 
 ## 退修修正與複驗（候選 `469fd81a4270dbd1460731b27e88f827533ed82d`）
 
@@ -160,3 +168,38 @@ provider 和正式驗收仍為 `NOT RUN`，需由擁有相應環境的後續工�
 `test_interaction_journeys` 各一項 `PASSED`；它僅作歷史 source 參考，並非本卡新候選的
 CI（待 PR 推送後執行）。Google 設計、完整 Timeline、實機／browser／裝置、真實 DB／provider
 與母卡驗收仍待原卡及後續同 SHA 證據。
+
+## 第三輪：FV1-INTERACTION-TIMELINE 合併後複核
+
+母卡 owner 由 Antigravity 改派 Claude 後，從最新 `origin/dev`（已含 #412
+`54922d952c13b8897210ab8b0bb1ad672b54e81b`）接續。本輪只讀取並核對
+`clients/full_v1/thread-workbench.mjs`／`.html`、`tests/full_v1_interaction/
+thread_workbench_dom.test.mjs`、`thread_timeline.test.mjs` 與
+`docs/sd/full-v1-interaction-contract.md` v2.1 節既有內容，更新上方兩張對照表與
+UCV-10／11、V1-AT-047／060 差距表的「現有」與「結論」欄；不修改這些檔案本身（屬
+`FV1-INTERACTION-TIMELINE` 已合併候選的 write_scopes）。
+
+| 檢查 | 命令／版本 | 結果 | 證明與限制 |
+| --- | --- | --- | --- |
+| 全部 Node 回歸（含 Thread 工作台） | `node --test tests/full_v1_interaction/*.test.mjs`；Node `v24.22.3` | `PASS`，exit 0，142 pass／0 fail | 含既有 J-01～16、其餘群組與本輪新核對的 `thread_timeline.test.mjs`（29 項）、`thread_workbench_dom.test.mjs`（39 項）；injected domain／Node DOM-stub，非瀏覽器或外部 I/O |
+| Python 既有觀測套件（排除需 `psycopg` 的 adapter 測試） | `python3 -m pytest -q tests/full_v1_interaction tests/full_v1/workbench/test_timeline_projection.py --ignore=tests/full_v1_interaction/test_client.py` | `PASS`，exit 0，876 pass（862＋14） | 本機 `/usr/bin/python3` 含 `pytest 8.3.4`，可直接執行；合成 trace／服務層 fixture，非真實 DB |
+| adapter→WSGI 操作契約 | `python3 -m pytest -q tests/full_v1_interaction/test_client.py` | **SKIPPED（環境缺件）**：collection error，`ModuleNotFoundError: No module named 'psycopg'` | 本 VM 系統 Python 未安裝 `psycopg`；沿用既有做法，不以缺依賴的失敗結果冒充通過或不通過，留待具完整 venv 的環境重跑 |
+| 文件連結、原始檔與 prototype syntax | `python3 scripts/validate_repository.py` | `PASS`，exit 0；12 original files、1266 local links、5 JavaScript syntax checks（本輪新增本文件及既有連結後的連結數上升） | 不驗 browser UI、accessibility、DB、backend、external provider 或 deployment |
+| 既有前端回歸（非本卡範圍，確認未受影響） | `node tests/prototype-regression.cjs`；`node tests/workbench_frontend_test.cjs` | `PASS`，兩者 exit 0，分別 18/18、11/11 | 與 `thread-workbench` 無關的既有原型回歸，僅作旁證未被本輪文件變更影響 |
+| 手機決策／鍵盤焦點／無音訊（既有合成觀測，確認未退化） | `python3 -m pytest tests/full_v1_interaction/test_accessibility_assertions.py tests/full_v1_interaction/test_mobile_decision_controls.py tests/full_v1_interaction/test_draft_focus_identity.py tests/full_v1_interaction/test_without_audio_controls.py -q` | `PASS`，exit 0 | 合成 trace，無 viewport／DOM／觸控／螢幕閱讀器，與第一、二輪結論一致 |
+
+**本輪未發現可在本卡 `write_scopes` 內修正的可用性缺口**：142 項 Node 測試與 876 項
+Python 測試全數通過，無失敗或回歸；`thread-workbench.mjs`／contract.md 已將已知缺口
+（`transfer` 無可查核收據、事件正文無可讀端點、`conversation_content_grant` 子系統未
+落地）明文記錄並交 Supervisor 協調，均需異動 `clients/full_v1/`、`tests/full_v1_interaction/`
+以外的共用服務層檔案（`services/application/http.py`、新 migration），非本卡 `write_scopes`
+可獨立修正，故不在本卡重複改動或冒充已修復。真正可修正、且在本卡範圍內的缺口，是本文件
+第一、二輪遺留、經第三輪核對仍然不準確的「完全沒有 DOM 證據」表述——已於上方對照表與
+UCV 差距表更正為「DOM-stub 證據已存在／手機與縮放仍完全缺席」的精確區分。
+
+**手機（V1-AT-047）與縮放（V1-AT-060）仍是本卡唯一確認的真實缺口**：repo 內沒有任何
+真實瀏覽器、裝置或 CSS／viewport 引擎可用（無 `package.json`、無 `node_modules`，未安裝
+jsdom／playwright 等），且本次 dispatch 的 VM 限制明示不得啟動瀏覽器或 preview 伺服器；
+引入新的 DOM／CSS 模擬套件本身屬新元件，需先依 OSS-02 走版本、授權、成本、測試、退出與
+復原核可，不是本卡可在單一輪內靜默新增的依賴。因此這兩項維持誠實記錄為 `NOT RUN`，交
+末卡或具瀏覽器／裝置環境的後續任務補齊，而不是降低驗收要求或以合成觀測頂替。
