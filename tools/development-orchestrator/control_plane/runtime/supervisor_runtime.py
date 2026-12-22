@@ -77,7 +77,6 @@ from control_plane.infra.review_source import task_is_dispatch_eligible_for_agen
 from control_plane.domain.task_records import (
     _has_dispatchable_backlog,
     _task_branch,
-    _task_is_open,
     build_dispatch_event,
     current_dispatch_event_key,
     dispatch_reason_priority,
@@ -86,7 +85,6 @@ from control_plane.domain.task_records import (
     task_index_from_status,
     task_is_noncanonical_report,
     task_role_for_dispatch_reason,
-    workspace_baseline_cover_task_ids,
 )
 from control_plane.infra.agent_directory import (
     adapter_info_for_agent,
@@ -151,7 +149,6 @@ from control_plane.infra.worktree_maintenance import (
 from control_plane.projections.control_plane_summary import (
     refresh_control_plane_summary,
 )
-from control_plane.policies.optional_automation import OptionalAutomation
 from control_plane.usecases.supervisor_tick import (
     SupervisorTickOptions,
     SupervisorTickPorts,
@@ -292,22 +289,6 @@ class SupervisorShutdown(BaseException):
 CHAIRMAN_JSON_TEMPLATE_PATH = THIS_DIR / "templates" / "chairman-decision-packet.example.json"
 CHAIRMAN_REPORT_TEMPLATE_PATH = THIS_DIR / "templates" / "chairman-review-report-template.md"
 PREMATURE_EXIT_REASON = "Worker exited before the task reached a terminal status."
-WORKSPACE_BASELINE_TASK_ID = "UI-BASELINE-001"
-WORKSPACE_BASELINE_HELPER_KIND = "workspace_baseline_repair"
-WORKSPACE_BASELINE_MARKERS = (
-    "workspace-baseline repair",
-    "workspace baseline repair",
-    "baseline repair task",
-    "shared workspace-baseline blocker",
-    "shared workspace baseline blocker",
-    "@drts/ui-tokens",
-    "@drts/contracts",
-    "module resolution",
-    "strict-ts",
-    "strict ts",
-    "isolated-worktree toolchain",
-    "worktree toolchain",
-)
 TASK_ID_MENTION_PATTERN = re.compile(r"\b[A-Z][A-Z0-9]+(?:-[A-Z0-9]+)+\b")
 
 
@@ -3644,40 +3625,15 @@ def worker_assignment_role(config: dict[str, Any], worker: dict[str, Any], task:
     return None
 
 
-def workspace_baseline_repair_task(status: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not isinstance(status, dict):
-        return None
-    candidates: list[dict[str, Any]] = []
-    for task in status.get("tasks", []) or []:
-        if not isinstance(task, dict):
-            continue
-        if not _task_is_open(task):
-            continue
-        task_id = str(task.get("id") or "").strip()
-        helper_kind = str(task.get("helper_kind") or "").strip()
-        if task_id != WORKSPACE_BASELINE_TASK_ID and helper_kind != WORKSPACE_BASELINE_HELPER_KIND:
-            continue
-        candidates.append(task)
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: str(item.get("last_update") or item.get("id") or ""))
-    return candidates[-1]
-
-
 def repeated_failure_records(
     state: dict[str, Any],
     status: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    records = [
+    return [
         dict(record)
         for record in failure_streak_registry(state).values()
         if isinstance(record, dict) and record.get("awaiting_chair")
     ]
-    baseline_task = workspace_baseline_repair_task(status)
-    covered_task_ids = workspace_baseline_cover_task_ids(baseline_task) if baseline_task else set()
-    if not covered_task_ids:
-        return records
-    return [record for record in records if str(record.get("task_id") or "").strip() not in covered_task_ids]
 
 
 def active_provider_pause_records(state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -3713,10 +3669,6 @@ def actionable_dispatch_pause_records(
         for item in state.get("dispatch_pauses", []) or []
         if isinstance(item, dict) and str(item.get("task_id") or "").strip()
     ]
-    baseline_task = workspace_baseline_repair_task(status)
-    covered_task_ids = workspace_baseline_cover_task_ids(baseline_task) if baseline_task else set()
-    if covered_task_ids:
-        records = [item for item in records if str(item.get("task_id") or "").strip() not in covered_task_ids]
     records.sort(key=lambda item: str(item.get("paused_at") or ""), reverse=True)
     return records[:limit]
 
@@ -6795,56 +6747,6 @@ def reassignment_followup_task_records(
     ]
 
 
-def synthesize_reassignment_followup_task_actions(
-    config: dict[str, Any],
-    payload: dict[str, Any],
-    status: dict[str, Any] | None,
-) -> list[dict[str, Any]]:
-    if not isinstance(payload, dict):
-        return []
-    action_index = chair_task_action_index(payload)
-    synthesized: list[dict[str, Any]] = []
-    followup_records = reassignment_followup_task_records(config, payload, status)
-    deferred = chair_reasoned_deferral_task_ids(config, payload, followup_records, status)
-    deferred |= set(stale_mixed_recovery_deferrals(config, payload, status))
-    for item in followup_records:
-        task_id = str(item.get("task_id") or "").strip()
-        action_name = str(item.get("action") or "").strip()
-        if not task_id or not action_name or action_name in action_index.get(task_id, set()):
-            continue
-        if has_explicit_parent_resume(payload, item) or task_id in deferred:
-            continue
-        if action_name == "create_unblock_task":
-            unblock_kind = str(item.get("kind") or "manual_unblock").strip() or "manual_unblock"
-            synthesized.append(
-                {
-                    "task_id": task_id,
-                    "action": "create_unblock_task",
-                    "unblock_kind": unblock_kind,
-                    "reason": (
-                        f"Chairman follow-up from reassignment_triage: {task_id} remains dependency-ready blocked; "
-                        f"materialize the {unblock_kind} unblock path now."
-                    ),
-                }
-            )
-        elif action_name == "resume_parent_task":
-            helper_task_id = str(item.get("helper_task_id") or "").strip()
-            synthesized.append(
-                {
-                    "task_id": task_id,
-                    "action": "resume_parent_task",
-                    "resume_status": "todo",
-                    "reason": (
-                        "Chairman follow-up from reassignment_triage: "
-                        f"{helper_task_id or 'a completed unblock child'} already resolved the blocker for {task_id}; "
-                        "resume the parent."
-                    ),
-                }
-            )
-        action_index.setdefault(task_id, set()).add(action_name)
-    return synthesized
-
-
 def _chair_review_summary_lines(
     config: dict[str, Any],
     approval_state: dict[str, Any],
@@ -7440,13 +7342,6 @@ def normalize_chair_review_payload_for_reason(
         # Approval triage must not mutate provider state, but a noisy chairman
         # response should not block safe approval decisions from being applied.
         normalized["provider_actions"] = []
-    if reason == "reassignment_triage" and config is not None:
-        task_actions = normalized.get("task_actions")
-        if not isinstance(task_actions, list):
-            task_actions = []
-        synthesized = synthesize_reassignment_followup_task_actions(config, normalized, status)
-        if synthesized:
-            normalized["task_actions"] = [*task_actions, *synthesized]
     return normalized
 
 
@@ -7943,219 +7838,6 @@ def unblock_task_acceptance(unblock_kind: str) -> list[str]:
         "Produce task-scoped commit/push/PR evidence for any canonical change",
         "Update the parent task with the concrete unblocked next step",
     ]
-
-
-def chair_requested_workspace_baseline_repair(payload: dict[str, Any]) -> bool:
-    text_parts = [
-        str(payload.get("reason") or ""),
-        *[str(item or "") for item in (payload.get("blocked_by") or [])],
-        *[str(item or "") for item in (payload.get("recommended_focus") or [])],
-    ]
-    text = "\n".join(text_parts).lower()
-    return any(marker in text for marker in WORKSPACE_BASELINE_MARKERS)
-
-
-def create_chair_workspace_baseline_task(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    payload: dict[str, Any],
-    provider_report: dict[str, Any],
-    *,
-    preferred_owner: str | None = None,
-) -> bool:
-    if not chair_requested_workspace_baseline_repair(payload):
-        return False
-
-    status = load_status(config)
-    if workspace_baseline_repair_task(status) is not None:
-        return False
-
-    failure_records = repeated_failure_records(state)
-    covered_task_ids = sorted(
-        {
-            str(record.get("task_id") or "").strip()
-            for record in failure_records
-            if str(record.get("task_id") or "").strip()
-        }
-    )
-    if not covered_task_ids:
-        return False
-
-    owner = chair_unblock_agent(
-        config,
-        state,
-        provider_report,
-        [preferred_owner or "", "Claude", "Codex", "Claude2", "Codex2", "Gemini2", "Gemini", "Copilot"],
-        exclude=set(),
-    )
-    if owner is None:
-        return False
-    reviewer = chair_unblock_agent(
-        config,
-        state,
-        provider_report,
-        ["Codex", "Claude", "Claude2", "Codex2", "Gemini2", "Gemini", "Copilot"],
-        exclude={owner},
-    )
-    if reviewer is None:
-        return False
-
-    metadata = {
-        "task_class": "execution",
-        "helper_kind": WORKSPACE_BASELINE_HELPER_KIND,
-        "auto_generated": True,
-        "mutates_canonical": True,
-        "auto_created_by": "chairman-reassignment-triage",
-        "covers_task_ids": covered_task_ids,
-    }
-    result = run_task_board_command(
-        config,
-        "assign",
-        [WORKSPACE_BASELINE_TASK_ID, owner, reviewer],
-        environ={
-            "AI_NAME": preferred_owner or owner,
-            "TASK_PHASE": "UI Completion Baseline Repair",
-            "TASK_TITLE": "Repair shared UI workspace baseline for isolated worktrees",
-            "TASK_SUMMARY_ZH": (
-                "修復共用 UI workspace baseline，處理 @drts/ui-tokens / @drts/contracts 模組解析、"
-                "packages/ui-web 既有 strict TS 錯誤，以及 isolated worktree 的 tsc/next/.next types 工具鏈缺口。"
-            ),
-            "TASK_ARTIFACTS": ",".join(
-                [
-                    "packages/ui-web/",
-                    "packages/ui-tokens/",
-                    "packages/contracts/",
-                    "apps/platform-admin-web/",
-                    "apps/tenant-console-web/",
-                ]
-            ),
-            "TASK_ACCEPTANCE": ",".join(
-                [
-                    "Fix @drts/ui-tokens and @drts/contracts module resolution for isolated worktrees",
-                    "Clear the pre existing packages/ui-web strict TypeScript failures blocking shared UI apps",
-                    "Restore isolated worktree toolchain readiness for pnpm exec tsc next and generated types",
-                    "Verify one representative platform admin and one tenant console build path no longer fail on the old baseline error",
-                ]
-            ),
-            "TASK_METADATA_JSON": json.dumps(metadata, ensure_ascii=False),
-        },
-    )
-    if not result.ok:
-        write_activity_log(
-            config,
-            {
-                "type": "chair_workspace_baseline_task_create_failed",
-                "task_id": WORKSPACE_BASELINE_TASK_ID,
-                "message": result.error,
-            },
-        )
-        return False
-
-    status = load_status(config)
-    task_map = task_index_from_status(config, status)
-    task = task_map.get(WORKSPACE_BASELINE_TASK_ID)
-    if task is not None:
-        state.setdefault("watcher", {}).setdefault("task_snapshots", {})[
-            WORKSPACE_BASELINE_TASK_ID
-        ] = snapshot_task(task, config.get("schema", {}))
-        dispatch_plan = chair_dispatch_action_reason(config, task, task_map)
-        if dispatch_plan is not None:
-            target_agent, dispatch_reason = dispatch_plan
-            active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
-            active_agent_counts = active_worker_agent_counts(state, active_statuses)
-            pending_agent_counts = outstanding_delivery_agent_counts(config, state)
-            lane_id = normalize_agent_id(target_agent)
-            lane_capacity = max_tasks_per_agent_for_lane(ready_dispatch_settings(config), lane_id)
-            lane_load = active_agent_counts.get(lane_id, 0) + pending_agent_counts.get(lane_id, 0)
-            if lane_load < lane_capacity and not is_agent_dispatch_paused(config, state, target_agent, provider_report=provider_report):
-                _pending_agents, _pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
-                event = build_dispatch_event(task, target_agent, dispatch_reason, task_map)
-                if event["key"] not in pending_event_keys and queue_delivery_event(config, event):
-                    state.setdefault("seen_event_keys", {})[event["key"]] = utc_now()
-
-    write_activity_log(
-        config,
-        {
-            "type": "chair_workspace_baseline_task_created",
-            "task_id": WORKSPACE_BASELINE_TASK_ID,
-            "owner": owner,
-            "reviewer": reviewer,
-            "message": (
-                f"Chairman materialized {WORKSPACE_BASELINE_TASK_ID} and assigned it to {owner} "
-                f"with reviewer {reviewer} after converged reassignment triage."
-            ),
-        },
-    )
-    return True
-
-
-def materialize_workspace_baseline_task_from_last_decision(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    provider_report: dict[str, Any],
-) -> bool:
-    chair_state = state.get("chair_review")
-    if not isinstance(chair_state, dict):
-        return False
-    if str(chair_state.get("last_reason") or "") != "reassignment_triage":
-        return False
-    payload = chair_state.get("last_decision")
-    if not isinstance(payload, dict):
-        return False
-    preferred_owner = str(chair_state.get("last_reviewer") or "").strip() or None
-    return create_chair_workspace_baseline_task(
-        config,
-        state,
-        payload,
-        provider_report,
-        preferred_owner=preferred_owner,
-    )
-
-
-def ensure_workspace_baseline_task_dispatch(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    provider_report: dict[str, Any],
-) -> bool:
-    status = load_status(config)
-    task_map = task_index_from_status(config, status)
-    task = task_map.get(WORKSPACE_BASELINE_TASK_ID)
-    if task is None or not _task_is_open(task):
-        return False
-    dispatch_plan = chair_dispatch_action_reason(config, task, task_map)
-    if dispatch_plan is None:
-        return False
-    target_agent, dispatch_reason = dispatch_plan
-    if is_agent_dispatch_paused(config, state, target_agent, provider_report=provider_report):
-        return False
-    active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
-    active_agent_counts = active_worker_agent_counts(state, active_statuses)
-    pending_agent_counts = outstanding_delivery_agent_counts(config, state)
-    lane_id = normalize_agent_id(target_agent)
-    lane_capacity = max_tasks_per_agent_for_lane(ready_dispatch_settings(config), lane_id)
-    lane_load = active_agent_counts.get(lane_id, 0) + pending_agent_counts.get(lane_id, 0)
-    if lane_load >= lane_capacity:
-        return False
-    _pending_agents, _pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
-    event = build_dispatch_event(task, target_agent, dispatch_reason, task_map)
-    if event["key"] in pending_event_keys:
-        return False
-    if not queue_delivery_event(config, event):
-        return False
-    state.setdefault("seen_event_keys", {})[event["key"]] = utc_now()
-    write_activity_log(
-        config,
-        {
-            "type": "workspace_baseline_dispatch_queued",
-            "task_id": WORKSPACE_BASELINE_TASK_ID,
-            "target_agent": target_agent,
-            "message": (
-                f"Queued dispatch for {WORKSPACE_BASELINE_TASK_ID} to {target_agent} "
-                f"after chairman materialized the shared baseline repair."
-            ),
-        },
-    )
-    return True
 
 
 def escalate_governance_recursion_for_human(
@@ -9124,14 +8806,6 @@ def refresh_chair_review_state(
         changed = apply_chair_provider_actions(config, state, payload) or changed
         changed = apply_chair_reassignment_actions(config, state, payload, provider_report) or changed
         changed = apply_chair_task_actions(config, state, payload, provider_report) or changed
-        if str(active.get("reason") or "") == "reassignment_triage":
-            changed = create_chair_workspace_baseline_task(
-                config,
-                state,
-                payload,
-                provider_report,
-                preferred_owner=str(active.get("agent") or "").strip() or None,
-            ) or changed
         chair_state["last_review_at"] = now
         chair_state["last_reviewer"] = active.get("agent")
         chair_state["last_reason"] = active.get("reason")
@@ -9613,10 +9287,6 @@ def break_full_deadlock(
     })
     return True
 def supervisor_tick_ports() -> SupervisorTickPorts:
-    optional_automation = OptionalAutomation(
-        materialize_workspace_baseline_task=materialize_workspace_baseline_task_from_last_decision,
-        ensure_workspace_baseline_dispatch=ensure_workspace_baseline_task_dispatch,
-    )
     return SupervisorTickPorts(
         utc_now=utc_now,
         current_pid=os.getpid,
@@ -9646,7 +9316,6 @@ def supervisor_tick_ports() -> SupervisorTickPorts:
         prune_unmatched_provider_pauses=prune_unmatched_provider_pauses,
         prune_failure_streaks=prune_failure_streaks,
         refresh_chair_review_state=refresh_chair_review_state,
-        reconcile_optional_automation=optional_automation.reconcile,
         ensure_planning_baton_dispatch=ensure_planning_baton_dispatch,
         queue_chair_review=queue_chair_review,
         break_full_deadlock=break_full_deadlock,

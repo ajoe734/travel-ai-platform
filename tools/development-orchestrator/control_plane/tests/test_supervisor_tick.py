@@ -55,7 +55,6 @@ def recording_ports(calls: list[str], *, focus_mode: str) -> SupervisorTickPorts
         prune_unmatched_provider_pauses=record("prune_provider_pauses", False),
         prune_failure_streaks=record("prune_failure_streaks", False),
         refresh_chair_review_state=record("refresh_chair", False),
-        reconcile_optional_automation=record("reconcile_optional", False),
         ensure_planning_baton_dispatch=record("planning_baton", False),
         queue_chair_review=record("queue_chair", False),
         break_full_deadlock=record("break_deadlock", False),

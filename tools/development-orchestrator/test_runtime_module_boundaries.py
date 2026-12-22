@@ -80,11 +80,11 @@ MOVED_FROM_RUNTIME = {
         "status_agent_names_by_lane",
     ),
     "task_records.py": (
-        "_has_dispatchable_backlog", "_task_branch", "_task_is_open", "build_dispatch_event",
+        "_has_dispatchable_backlog", "_task_branch", "build_dispatch_event",
         "current_dispatch_event_key", "dispatch_reason_priority",
         "outstanding_queue_event_references", "ready_dispatch_signature",
         "task_index_from_status", "task_is_dispatch_eligible_for_agent",
-        "task_role_for_dispatch_reason", "workspace_baseline_cover_task_ids",
+        "task_role_for_dispatch_reason",
     ),
     "worker_lifecycle.py": (
         "heartbeat_lag_seconds", "parse_worker_dispatched_at", "trim_worker_history",
