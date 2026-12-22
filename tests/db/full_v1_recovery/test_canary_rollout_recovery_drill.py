@@ -8,10 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
-import logging
-from uuid import UUID, uuid4
 
-import psycopg
 import pytest
 
 from connectors.idempotency import request_hash
@@ -29,14 +26,17 @@ from scripts.full_v1_recovery import (
     _NoOpContinuationResolver,
     _build_text_verifier,
 )
-from services.application.canary_gate import CanaryBlockedError, CanaryGate
-from services.application.http import AuthenticatedContext
 from services.conversations.ingress import receive_verified_text_inbound
 from services.conversations.ownership import apply_thread_event, locked_lease
-from services.ops.canary import CanaryRegistry, ChannelFlag, assess_rollback_readiness
+from services.ops.canary import (
+    CanaryRegistry,
+    ChannelFlag,
+    UnresolvedOperations,
+    assess_rollback_readiness,
+    measure_unresolved,
+)
 from services.ops.retirement import RetirementEvidence, assess_retirement_inventory
 from services.ops.telemetry import (
-    CROSS_TENANT_LOGGER,
     AlertThresholds,
     RuntimeTelemetryCounters,
     collect_tenant_telemetry,
@@ -186,7 +186,19 @@ def _seed_unknown_task(conn, tenant_id: str, actor_id: str, work_id: str) -> tup
             external_ref="synthetic-ext",
             evidence_ref="synthetic-evi",
         )
+        _set_status(conn, tenant_id, task_id, "UNKNOWN")
     return task_id, attempt_id
+
+
+def _set_status(conn, tenant_id: str, task_id: str, status: str) -> None:
+    task = execution.get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
+    execution.update_task_status(
+        conn, tenant_id=tenant_id, task_id=task_id, expected_revision=task["revision"], new_status=status)
+
+
+def _unresolved(conn, tenant_id: str, actor: str) -> UnresolvedOperations:
+    with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=actor):
+        return measure_unresolved(conn, tenant_id=tenant_id)
 
 
 def _seed_fee(conn, tenant_id: str, actor_id: str, business_key: str, amount: int) -> dict:
@@ -225,10 +237,7 @@ def _seed_fee(conn, tenant_id: str, actor_id: str, business_key: str, amount: in
     return {"fee_id": str(fee["id"]), "version_id": version_id, "payload": payload, "amount": amount}
 
 
-def test_isolated_pg16_canary_enable_stop_restore_reconcile_rollback_and_forward_fix(
-    recovery_sandbox, caplog
-):
-    caplog.set_level(logging.WARNING, logger=CROSS_TENANT_LOGGER)
+def test_isolated_pg16_canary_enable_stop_restore_reconcile_rollback_and_forward_fix(recovery_sandbox):
     pair = _prepare_source(recovery_sandbox)
     north_id, south_id = pair.north["store"], pair.south["store"]
     actor = pair.actor
@@ -260,63 +269,45 @@ def test_isolated_pg16_canary_enable_stop_restore_reconcile_rollback_and_forward
         fee_a = _seed_fee(conn, north_id, actor, fee_key, 500)
         fee_b = _seed_fee(conn, south_id, actor, fee_key, 750)
 
-    # 1. 預設關閉 -> 僅對 tenant_a（單一 owner）啟用 -> tenant_b 維持關閉。
+    # 1. 預設關閉，只對租戶 A 的 LINE、WEB 啟用，租戶 B 維持關閉。
     registry = CanaryRegistry()
-    assert registry.is_enabled(north_id, "WEB", environment="TEST") is False
-    assert registry.is_enabled(south_id, "WEB", environment="TEST") is False
+    assert not registry.evaluate(north_id, "WEB", environment="MOCK").allowed
+    for channel in ("WEB", "LINE"):
+        registry = registry.with_flag(
+            ChannelFlag(north_id, channel, "MOCK", mode="ENABLED", single_owner=True, policy_version="v1"))
+    assert registry.evaluate(north_id, "WEB", environment="MOCK").allowed
+    assert not registry.evaluate(south_id, "WEB", environment="MOCK").allowed
 
-    registry = registry.with_flag(
-        ChannelFlag(north_id, "WEB", "TEST", mode="ENABLED", single_owner=True, policy_version="v1")
-    )
-    registry = registry.with_flag(
-        ChannelFlag(north_id, "VOICE", "TEST", mode="ENABLED", single_owner=True, policy_version="v1")
-    )
-    assert registry.is_enabled(north_id, "WEB", environment="TEST") is True
-    assert registry.is_enabled(south_id, "WEB", environment="TEST") is False
-
-    # 2. 停止 tenant_a WEB 新 mutation，保留查詢與查核。
+    # 2. 只停 WEB 的新操作。UNKNOWN 未清零前不可回退。
+    # 正式 HTTP 入口的停寫與查核見 test_canary_thread_gate.py。
     registry = registry.stop_mutations(north_id, "WEB", policy_version="v2")
-    ctx_a = AuthenticatedContext(
-        north_id, {"actor_kind": "EMPLOYEE", "actor_id": actor}, "MERCHANT_USER", frozenset()
-    )
-    gate = CanaryGate(lambda: registry, environment="TEST")
-    with pytest.raises(CanaryBlockedError) as blocked_err:
-        gate.check(ctx_a, channel="WEB", action_kind="MUTATION", thread_id=inbound_a["thread_id"])
-    assert blocked_err.value.decision.reason == "MUTATIONS_STOPPED"
-    assert gate.check(ctx_a, channel="WEB", action_kind="READ").allowed is True
-    assert gate.check(ctx_a, channel="WEB", action_kind="RECONCILE").allowed is True
-    assert registry.is_enabled(north_id, "VOICE", environment="TEST") is True
+    assert registry.evaluate(north_id, "WEB", environment="MOCK").reason == "MUTATIONS_STOPPED"
+    assert registry.evaluate(north_id, "LINE", environment="MOCK").allowed
+    evidence = dict(schema_compatible=True, external_committed=False)
 
-    # 回退前因 UNKNOWN 未清零而必須阻擋。
-    pre_check = assess_rollback_readiness(
-        tenant_id=north_id,
-        channel="WEB",
-        mode="STOPPED",
-        pending_count=0,
-        unknown_count=1,
-        in_flight_count=0,
-        schema_compatible=True,
-        external_committed=False,
-    )
-    assert pre_check.action == "BLOCKED" and "UNKNOWN_ACTIVE" in pre_check.blockers
+    def assess(unresolved, **changes):
+        return assess_rollback_readiness(
+            registry.flag(north_id, "WEB"), unresolved=unresolved, **(evidence | changes))
+
+    with db.connect(pair.source_dsn) as conn:
+        before = _unresolved(conn, north_id, actor)
+        assert before == UnresolvedOperations(pending=0, unknown=1, in_flight=0)
+        assert _unresolved(conn, south_id, actor) == UnresolvedOperations(0, 0, 0)
+    assert (assess(before).action, assess(before).blockers) == ("BLOCKED", ("UNKNOWN",))
 
     # 3. 隔離雙庫 pg_dump / pg_restore。
     timings = _dump_and_restore(pair.cfg)
     assert timings["pg_dump"] >= 0 and timings["pg_restore"] >= 0
 
-    # 4. 還原後核對：單一 owner 租約、遙測告警、重播去重、計費冪等與跨店隔離。
+    # 4. 還原後未決數不變，再核對：單一 owner 租約、遙測告警、重播去重、計費冪等與跨店隔離。
     with db.connect(pair.target_dsn) as conn:
+        assert _unresolved(conn, north_id, actor) == before
         with full_v1.store_transaction(conn, tenant_id=north_id, actor_id=actor):
             restored_lease = locked_lease(conn, side_a.thread["id"])
             assert restored_lease["owner_epoch"] == 1 and restored_lease["state"] == "AI_ACTIVE"
+            # 呼叫端漏列任務時，仍須由責任清單量到 UNKNOWN。
             snap_before = collect_tenant_telemetry(
-                conn,
-                tenant_id=north_id,
-                now=NOW,
-                task_ids=[task_a],
-                unknown_task_ids=[task_a],
-                runtime=RuntimeTelemetryCounters(inbound_created=1, cross_tenant_rejections=0),
-            )
+                conn, tenant_id=north_id, now=NOW, task_ids=[], runtime=RuntimeTelemetryCounters(inbound_created=1))
             metric_names = {p["name"] for p in to_otel_metrics(snap_before)}
             assert "travel.reconciliation.unknown_open_max_wait_seconds" in metric_names
             assert "travel.reply.dual_reply_anomalies" in metric_names
@@ -388,13 +379,6 @@ def test_isolated_pg16_canary_enable_stop_restore_reconcile_rollback_and_forward
             assert south_fee_ids == [fee_b["fee_id"]]
             assert inbound_b["event_id"] != inbound_a["event_id"]
 
-        ctx_b = AuthenticatedContext(
-            south_id, {"actor_kind": "EMPLOYEE", "actor_id": actor}, "MERCHANT_USER", frozenset()
-        )
-        with pytest.raises(PermissionError, match="cross-tenant"):
-            gate.check(ctx_b, channel="WEB", target_tenant_id=north_id)
-        assert any(r.name == CROSS_TENANT_LOGGER for r in caplog.records)
-
         # 5. 查核 UNKNOWN -> SUCCEEDED，驗證回退與向前修復兩條路徑。
         with full_v1.store_transaction(conn, tenant_id=north_id, actor_id=actor):
             execution.append_observation(
@@ -408,14 +392,11 @@ def test_isolated_pg16_canary_enable_stop_restore_reconcile_rollback_and_forward
                 external_ref="synthetic-ext",
                 evidence_ref="synthetic-evi-2",
             )
+            _set_status(conn, north_id, task_a, "DONE")
             snap_after = collect_tenant_telemetry(
-                conn,
-                tenant_id=north_id,
-                now=NOW,
-                task_ids=[task_a],
-                unknown_task_ids=[task_a],
-                runtime=RuntimeTelemetryCounters(cross_tenant_rejections=1),
-            )
+                conn, tenant_id=north_id, now=NOW, task_ids=[task_a],
+                runtime=RuntimeTelemetryCounters(cross_tenant_rejections=1))
+            assert (snap_after.operations.initial_dispatches, snap_after.operations.additional_dispatches) == (1, 0)
             assert snap_after.reconciliations[0].open_wait_seconds is None
             assert snap_after.reconciliations[0].resolved[0].wait_seconds == 599.0
             cross_alerts = evaluate_canary_alerts(snap_after)
@@ -426,35 +407,19 @@ def test_isolated_pg16_canary_enable_stop_restore_reconcile_rollback_and_forward
                 for a in cross_alerts
             )
 
-    # Path A: 尚未外部成交且 schema 相容 -> 可回退至 DISABLED。
-    rollback_ok = assess_rollback_readiness(
-        tenant_id=north_id,
-        channel="WEB",
-        mode="STOPPED",
-        pending_count=0,
-        unknown_count=0,
-        in_flight_count=0,
-        schema_compatible=True,
-        external_committed=False,
-    )
-    assert rollback_ok.can_rollback is True
-    rolled_back = registry.rollback(north_id, "WEB", assessment=rollback_ok, policy_version="v3")
-    assert rolled_back.evaluate(north_id, "WEB", environment="TEST", action_kind="MUTATION").reason == "CHANNEL_DISABLED"
+        drained = _unresolved(conn, north_id, actor)
+        assert drained == UnresolvedOperations(0, 0, 0)
 
-    # Path B: 外部已成交或 schema 不相容 -> 強制向前修復，禁止回退。
-    forward_fix = assess_rollback_readiness(
-        tenant_id=north_id,
-        channel="WEB",
-        mode="STOPPED",
-        pending_count=0,
-        unknown_count=0,
-        in_flight_count=0,
-        schema_compatible=False,
-        external_committed=True,
-    )
+    # 路徑 A：外部已成交或舊版不相容，只能向前修復。
+    forward_fix = assess(drained, schema_compatible=False, external_committed=True)
     assert forward_fix.action == "FORWARD_FIX_REQUIRED"
     with pytest.raises(ValueError, match="FORWARD_FIX_REQUIRED"):
-        registry.rollback(north_id, "WEB", assessment=forward_fix, policy_version="v4")
+        registry.rollback(forward_fix, policy_version="v3")
+
+    # 路徑 B：已排空、相容且未成交，可回退至停用。
+    rolled_back = registry.rollback(assess(drained), policy_version="v3")
+    assert rolled_back.evaluate(north_id, "WEB", environment="MOCK").reason == "CHANNEL_DISABLED"
+    assert rolled_back.evaluate(north_id, "LINE", environment="MOCK").allowed
 
     # 6. 退役盤點守衛：尚有 caller 或無現場零流量證據時維持相容、不可刪除。
     review = assess_retirement_inventory(
@@ -539,7 +504,8 @@ def test_pg16_dual_reply_anomaly_detection_and_clean_single_owner_baseline(recov
             assert anomalies.same_epoch_ai_and_human_replies == 1
             assert anomalies.total_anomalies == 2
 
-            snap = collect_tenant_telemetry(conn, tenant_id=north_id, now=NOW)
+            snap = collect_tenant_telemetry(
+                conn, tenant_id=north_id, now=NOW, task_ids=[], runtime=RuntimeTelemetryCounters())
             alerts = evaluate_canary_alerts(snap)
             dual = next(a for a in alerts if a.code == "DUAL_REPLY_DETECTED")
             assert dual.severity == "CRITICAL"
