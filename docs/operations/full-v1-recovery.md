@@ -413,3 +413,43 @@ by_scope = dict(result.groups)
 
 - 本卡僅在既有單一演練腳本與手冊內新增對話收件投影的還原與重播查核，未新建平行還原入口、未改動 `#406` 既有寫入範圍（`services/conversations/*`、`clients/*`）、未操作任何真實渠道或供應商。
 - Reviewer（`Codex`）核對本節證據表與候選差異後，由同版 hosted CI `db-repository-tests` 的 `pytest tests/db -v` 結果確認第 10 步與既有 13 步全數 `passed`，再將候選 PR、merge SHA 與該次 CI job 接回母卡 `FV1-RECOVERY-CANARY` 的對話收件復原證據。真實渠道、供應商與現場驗收仍由原卡 `FV1-RECOVERY-CANARY` 處理。
+
+## FV1-RECOVERY-CANARY-DEV-18　還原後回覆租約與舊 epoch 攔截
+
+本卡基線為 `ae9af9d`，只新增 [test_owner_lease_restore.py](../../tests/db/full_v1_recovery/test_owner_lease_restore.py) 與本節，未改正式程式、`scripts/full_v1_recovery.py` 或上方 14 步演練。基線的還原測試未涵蓋 `reply_lease`，本卡補上這段驗證，沒有發現需修正的正式程式缺陷。
+
+測試在來源庫以正式 `apply_thread_event` 為兩租戶各走 REQUEST、QUEUE、NO_ANSWER、CLAIM。租戶 A 停在 epoch 4 的 `HUMAN_ACTIVE`，其 Case 仍由 AI 回覆。租戶 B 再經 RETURN 與 RESUME 回到 epoch 6 的 `AI_ACTIVE`。epoch 1 由正式 `append_lease` 建立，因為首筆租約沒有前一狀態可轉移。關閉來源連線後執行 `pg_dump` 與 `pg_restore`，其後每次核對都用目標庫新連線。兩個案例各自使用一組全新的隔離雙庫。
+
+在符合前述隔離條件的 PostgreSQL 16 環境設定 `ENG02_ADMIN_DATABASE_URL` 後執行下列命令。未設定時案例會略過，略過不算通過。
+
+```bash
+python -m pytest tests/db/full_v1_recovery/test_owner_lease_restore.py \
+  tests/db/full_v1_recovery/test_reply_fence_metrics.py \
+  tests/db/full_v1_recovery/test_restore_rehearsal.py -v
+python3 scripts/validate_repository.py
+```
+
+### 驗收與證據對照表
+
+案例一為 `test_restored_lease_history_owner_and_tenant_isolation`，案例二為 `test_restored_epoch_fences_replies_replays_and_resume`。
+
+| 驗收項 | 案例與正式入口 | 核對結果 |
+| --- | --- | --- |
+| 1. 租約歷史與 Thread.LeaseEvent 一致 | 案例一，`apply_thread_event` | 兩租戶的 `reply_lease` 與 `outbox_event` 全欄位相同。租約為 4 與 6 列，租約事件為 4 與 6 筆。反例在可回滾交易內以暫存 view 遮住最新 epoch，同一比對函式指出 `reply_lease` 不符，未停用觸發器 |
+| 2. 單一現任 owner | 案例一，`locked_lease`、`lock_case_leases` | 每條 Thread 只有一筆現任租約，owner、epoch 與狀態等於備份當下。同一 epoch 寫入第二個 owner 遭主鍵拒絕 |
+| 3. 攔截舊 AI epoch | 案例二，`queue_customer_reply`、`commit_ai_reply` | Case 仍可回覆時，epoch 1 兩次嘗試都遭拒並各留一筆 `STALE_OWNER_EPOCH`。拒絕後照常提交交易，回覆 outbox 仍為零筆 |
+| 4. 重播 LeaseEvent | 案例二，`apply_thread_event` | 原事件由 epoch 檢查拒絕，同一 `event_id` 改帶目前 epoch 則以 `replayed event` 拒絕。兩租戶及交還後合計 28 次，租約列與 outbox 不變 |
+| 5. 交還後只有新 epoch 可回覆 | 案例二，`take_over_work`、RETURN、`return_work_to_ai` | epoch 1 至 5 全部遭拒，epoch 6 入列一次。同一回覆重送遭 outbox 主鍵拒絕，舊 epoch 在入列後仍遭拒 |
+| 6. 跨租戶隔離 | 案例一，`locked_lease`、`apply_thread_event`、`append_lease` 及直接 SQL | 雙向讀取看不到對方租約，變更均遭拒，雙方內容不變。同一事件在所屬租戶可成立，確認拒絕來自租戶範圍 |
+| 7. 同版檢查與獨審 | 全部變更 | 測試提交 `dacae0ca92410a6b88e2cdd319b83e4d3046dcff` 的結果見下方。最終候選 SHA、同版 CI 與 Antigravity2 獨審以本卡 PR 及 handoff 為準 |
+
+### 執行結果與限制
+
+- 測試提交 `dacae0ca` 的 [hosted run 51097761790](https://github.com/ajoe734/travel-ai-platform/actions/runs/51097761790) 於 PostgreSQL 16.16 執行 `pytest tests/db -v`，工作 `db-repository-tests` 為 1327 通過、0 失敗、0 略過，兩個新案例及上述兩份既有測試均在其中。
+- 本機 `python3 scripts/validate_repository.py` 退出 0。本機沒有 PostgreSQL，兩個新案例只完成收集，執行時均略過。
+- 認領證據、身分證明與外部來源讀取為合成資料。租約到期設在 2099 年，未驗證租約在停機期間到期後的處理。
+- `STALE_OWNER_EPOCH` 是 INFO 日誌觀測，不能當作耐久稽核。真實渠道、現場放量、零流量取證及正式環境還原均未執行。
+
+### 本卡接回位置
+
+合併後將 merge SHA 與同版 `db-repository-tests` 工作接回母卡 `FV1-RECOVERY-CANARY` 的 `recovery_drill` 證據。母卡的三項驗收另行收證，本卡不代為完成。
