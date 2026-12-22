@@ -1,94 +1,113 @@
-"""FV1-ACCEPT-CROSS：UCV-AT-001 LINE 開案後驗證身份續接電話、UCV-AT-004 未驗證不合併身份。
+"""FV1-ACCEPT-CROSS：UCV-AT-001 LINE 驗證後改打電話續談、UCV-AT-004 未驗證不合併身分。
 
-沿用 tests/db/full_v1_schema/test_thread.py 的 stores/room/grant 與
-tests/db/full_v1_execution/test_thread_lease.py 的 start，建立真實 PG16 Thread／Case／
-ChannelIdentityLink，核對正式 services.conversations.context 讀取路徑；UCV-AT-004 另核對
-services.conversations.durable.PersistentIdentityResolver 這條獨立的 identity_link 解析路徑。
+正式 PG16、app_role 與換連線重讀。身分挑戰、渠道內容與登入為合成資料，不代表真實 LINE
+或電信驗證。
 """
-from db.repository import conversation_repository as threads
-from db.repository import full_v1
-from services.conversations.context import ScopedEvent, build_agent_context, read_agent_events
-from services.conversations.durable import IdentityIds, PersistentIdentityResolver, append_verified_identity
+from unittest.mock import Mock
+
+import pytest
+
+from db.repository import conversation_repository as threads, db, full_v1
+from db.repository.full_v1.thread_scope import issue_grant
+from services.conversations.context import read_agent_events
+from services.conversations.durable import IdentityIds, PersistentIdentityResolver
 from services.conversations.identity_resolution import Message, Subject
+from services.execution.travel_tools import replay_messages
+from tests.db.full_v1_acceptance.cross_channel import agent_context, append, message, open_channel
 from tests.db.full_v1_execution.test_thread_lease import start
-from tests.db.full_v1_schema.test_thread import grant, inbound, ref, room, stores, uid  # noqa: F401
+from tests.db.full_v1_schema.test_thread import ref, room, stores, uid  # noqa: F401
 
 
-def test_line_then_verified_phone_continues_same_case_without_reask(conn, stores):
-    """UCV-AT-001：LINE 開案並驗證身份後改打電話，仍是同一 Thread／Case，AI 從電話端
-    重讀即可取得 LINE 端已確認訊息，不須旅客重複提供。"""
+def test_line_then_verified_phone_continues_same_case_without_reask(conn, stores, app_database_url):
+    """UCV-AT-001：電話端從新連線重建時，同一 Thread／Case／Work 已含 LINE 確認的需求。"""
     actor, x, _ = stores
     store = dict(tenant_id=x["store"], actor_id=actor)
     subject = uid()
     with full_v1.store_transaction(conn, **store):
         lease, _ = start(conn, x)
-        thread = lease["thread"]["id"]
+        line, account, _ = open_channel(conn, x, lease, "LINE", subject)
+        confirmed = message(x, line, 1)
+        assert append(conn, line, account, confirmed) == "CREATED"
+        works = conn.execute("SELECT id::text FROM work WHERE tenant_id=%s AND case_id=%s",
+                             (x["store"], x["case"])).fetchall()
 
-        line_sid, line_account, line_room = room(conn, x, "LINE", thread, [x["case"]])
-        line_link = grant(conn, x, line_sid, line_room, subject)
-        confirmed = dict(inbound(x, line_sid, 1), identity_grant=line_link["identity_grant"])
-        assert threads.append_event(conn, thread_id=thread, account_id=line_account,
-                                    expected_revision=0, event=confirmed) == "CREATED"
-
-        # 旅客驗證身份並打電話續談：同一 subject 在同一 Thread／Case 建立第二個已驗證連結。
-        voice_sid, _, voice_room = room(conn, x, "VOICE", thread, [x["case"]])
-        voice_link = grant(conn, x, voice_sid, voice_room, subject)
-        assert voice_link["case"] == line_link["case"] == ref(x, x["case"])
-        assert voice_link["identity"]["subject"] == line_link["identity"]["subject"] == ref(x, subject)
-
-        tenant, environment = threads.scope(conn)
-        binding = dict(schema_version="1.1", tenant_id=tenant, environment=environment,
-                       thread=lease["thread"], thread_revision=1, session=ref(x, voice_sid),
-                       conversation=ref(x, voice_room), subject=ref(x, subject), case=voice_link["case"],
-                       channel_identity=voice_link["identity"]["channel_identity"], link_revision=1,
-                       identity_grant=voice_link["identity_grant"], owner=lease["owner"], owner_epoch=1,
-                       owner_revision=0, work=ref(x, x["work"]), work_revision=1, case_revision=1,
-                       resource=voice_link["resource"], purpose="BOOK", demand_revision=1)
-
-        # 電話端的 binding 重讀，取得 LINE 端送出的同一則訊息，證明同一 Thread／Case 延續。
-        rows = read_agent_events(conn, binding)
-        assert rows == [ScopedEvent(binding, confirmed)]
-
-        context = build_agent_context(tenant_id=tenant, environment=environment, binding=binding,
-                                      lease=lease, link=voice_link, now="2026-12-22T00:00:00Z", events=rows)
-        # AI 延續已確認需求：電話端 AgentContext 直接看到 LINE 端已確認的事件，不要求重問。
+    with db.connect(app_database_url) as fresh, full_v1.store_transaction(fresh, **store):
+        voice, _, link = open_channel(fresh, x, lease, "VOICE", subject)
+        # 只有會話、房間、渠道身分與 grant 不同，主線、案件、工作、需求版本與旅客相同。
+        assert {key for key in line if line[key] != voice[key]} == {
+            "session", "conversation", "channel_identity", "identity_grant"}
+        assert [row.event for row in read_agent_events(fresh, voice)] == [confirmed]
+        context = agent_context(fresh, voice, lease, link)
         assert context["latest_events"] == [confirmed["event_id"]]
-        assert context["binding"]["thread"] == lease["thread"]
-        assert context["binding"]["case"] == ref(x, x["case"])
+        text = Mock(return_value="一月十日兩位，要靠窗")
+        assert replay_messages(fresh, context, text) == [
+            dict(kind="INBOUND_MESSAGE", text="一月十日兩位，要靠窗")]
+        text.assert_called_once_with(fresh, x["store"], confirmed["content_ref"]["id"])
+        # 續談沒有另開主線、案件或工作，也沒有把 LINE 訊息複製成第二筆。
+        thread = lease["thread"]["id"]
+        assert fresh.execute("SELECT thread_id::text,case_id::text FROM thread_case WHERE tenant_id=%s",
+                             (x["store"],)).fetchall() == [(thread, x["case"])]
+        assert fresh.execute("SELECT id::text FROM work WHERE tenant_id=%s AND case_id=%s",
+                             (x["store"], x["case"])).fetchall() == works
+        assert fresh.execute("SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+                             (x["store"], thread)).fetchone() == (1,)
 
 
 def test_matching_contact_without_verification_blocks_merge_and_order_disclosure(conn, stores):
-    """UCV-AT-004：只知道相同電話號碼或 Email、未完成身份驗證，不得合併身份或揭露私人訂單。
-
-    對照組：同一案件先有一筆已驗證的 identity_link，resolve() 回傳含真實 order_id 的
-    CaseView。未驗證的第二個 subject 即使宣稱同一聯絡方式，resolve()／current_view()
-    都必須回傳 None，不能讀到案件、訂單或 Work。
-    """
+    """UCV-AT-004：來電者只提供相同電話或 Email，PG 內連結為 UNVERIFIED，不得取得案件與訂單。"""
     actor, x, _ = stores
-    store = dict(tenant_id=x["store"], actor_id=actor)
-    verified_subject = Subject(x["store"], "LINE", uid())
-    verified_ids = IdentityIds(link_id=uid(), conversation_id=uid(), channel_identity_id=uid(),
-                               subject_id=verified_subject.subject_id, traveler_id=uid(), proof_id=uid())
-    with full_v1.store_transaction(conn, **store):
-        append_verified_identity(conn, tenant_id=x["store"], case_id=x["case"], ids=verified_ids)
+    tenant = x["store"]
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        lease, _ = start(conn, x)
+        thread = lease["thread"]["id"]
+        line, account, link = open_channel(conn, x, lease, "LINE", uid())
+        private = message(x, line, 1)
+        assert append(conn, line, account, private) == "CREATED"
 
-        def identity_ids(subject):
-            return verified_ids if subject == verified_subject else None
+        sid, _, conversation = room(conn, x, "VOICE", thread, [x["case"]])
+        caller = dict(schema_version="1.0", tenant_id=tenant, link=ref(x, uid()), revision=1,
+                      conversation=ref(x, conversation), channel_identity=ref(x, uid()),
+                      subject=ref(x, uid()), status="UNVERIFIED")
+        full_v1.append_identity(conn, caller, case_id=x["case"])
 
-        resolver = PersistentIdentityResolver(conn, identity_ids)
+        # 呼叫端自稱已驗證也不能取得 grant，資料庫現行版本才是依據。
+        proof = ref(x, uid())
+        identity = {key: caller[key] for key in ("conversation", "channel_identity", "subject")}
+        challenge = {**link["challenge"], **identity, "challenge": ref(x, uid()), "evidence_ref": proof}
+        forged = dict(link, identity=dict(caller, status="VERIFIED", proof=proof), challenge=challenge,
+                      identity_grant=ref(x, uid()))
+        with pytest.raises(PermissionError, match="identity link"):
+            issue_grant(conn, forged, session_id=sid)
+        assert conn.execute("SELECT count(*) FROM session_grant WHERE tenant_id=%s AND session_id=%s",
+                            (tenant, sid)).fetchone() == (0,)
 
-        verified_view = resolver.resolve(Message(
-            verified_subject, "line-1", verified_ids.conversation_id, "旅客", "我要查訂單", x["case"]))
-        assert verified_view is not None
-        assert verified_view.case_id == x["case"] and x["order"] in verified_view.order_ids
+        # 冒用 LINE 的 grant 或旅客識別從電話端讀取，均不得看到既有訊息。
+        borrowed = dict(line, session=ref(x, sid), conversation=ref(x, conversation),
+                        channel_identity=caller["channel_identity"])
+        for binding in (borrowed, dict(borrowed, subject=caller["subject"])):
+            with pytest.raises(PermissionError):
+                read_agent_events(conn, binding)
+            assert threads.replay(
+                conn, thread_id=thread, case_id=x["case"], session_id=sid, subject_id=binding["subject"]["id"],
+                channel_identity_id=caller["channel_identity"]["id"], resource_id=x["order"], purpose="BOOK") == []
+        assert [row.event for row in read_agent_events(conn, line)] == [private]
 
-        # 只有相同電話／Email 線索，未完成驗證：resolver 找不到已驗證連結，回傳 None。
-        unverified_caller = Subject(x["store"], "VOICE", uid())
-        assert resolver.resolve(Message(
-            unverified_caller, "voice-1", verified_ids.conversation_id, "旅客", "我是本人", x["case"])) is None
-        assert resolver.current_view(unverified_caller, x["case"]) is None
+        def ids(record):
+            keys = ("link", "conversation", "channel_identity", "subject")
+            return IdentityIds(*(record[key]["id"] for key in keys), uid(), record.get("proof", {}).get("id", ""))
 
-        # 即使宣稱同一 conversation／case，身份仍未合併：current_view 仍須為 None，不揭露訂單。
-        assert resolver.current_view(verified_subject, x["case"]) is not None
-        claimed_as_verified = Subject(x["store"], "VOICE", verified_subject.subject_id)
-        assert resolver.current_view(claimed_as_verified, x["case"]) is None
+        known, unknown = Subject(tenant, "LINE", "guest"), Subject(tenant, "VOICE", "same-phone")
+        directory = {known: ids(link["identity"]), unknown: ids(caller)}
+        resolver = PersistentIdentityResolver(conn, directory.get)
+
+        def ask(subject):
+            return resolver.resolve(Message(subject, uid(), directory[subject].conversation_id, "同名旅客",
+                                            "我是本人，查訂單", x["case"]))
+
+        view = ask(known)
+        assert view.case_id == x["case"] and view.order_ids == (x["order"],)
+        assert ask(unknown) is None and resolver.current_view(unknown, x["case"]) is None
+        # 沒有因聯絡方式相同而合併成同一旅客或升級驗證狀態。
+        assert sorted(conn.execute("SELECT subject_id::text,status,revision FROM identity_link WHERE tenant_id=%s",
+                                   (tenant,)).fetchall()) == sorted([
+            (line["subject"]["id"], "VERIFIED", 1), (caller["subject"]["id"], "UNVERIFIED", 1)])
