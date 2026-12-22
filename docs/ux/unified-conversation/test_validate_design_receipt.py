@@ -641,6 +641,75 @@ class TestValidateDesignReceipt(unittest.TestCase):
             self.assertEqual(report2["status"], "REJECTED")
             self.assertIn("DELIVERABLE_PATH_ESCAPES_ROOT", _error_codes(report2))
 
+    def test_local_export_path_resolution_failure_is_rejected_not_raised(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-11: an embedded NUL byte makes Path.resolve()
+        # raise ValueError. The validator must reject it as a structured finding,
+        # both as a direct function call and through the CLI, without a traceback,
+        # and must not echo the raw offending field value anywhere in the report
+        # (Codex reopen: the value previously leaked into error details/message).
+        marker = "PRIVATE_TEST_MARKER"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            receipt["deliverables"][0]["path"] = f"exports/{marker}\x00.txt"
+
+            report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+            self.assertEqual(report["status"], "REJECTED")
+            codes = _error_codes(report)
+            self.assertIn("INVALID_LOCAL_DELIVERABLE_PATH", codes)
+            finding = next(e for e in report["errors"] if e["code"] == "INVALID_LOCAL_DELIVERABLE_PATH")
+            self.assertEqual(finding["location"], "deliverables[0].path")
+            self.assertNotIn("ValueError", finding["message"])
+            self.assertNotIn("embedded null byte", finding["message"])
+            self.assertNotIn(marker, json.dumps(report, ensure_ascii=False))
+
+            proc = subprocess.run(
+                [sys.executable, str(MODULE_PATH), "-", "--json", "--repo-root", str(root)],
+                input=json.dumps(receipt), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr + proc.stdout)
+            self.assertNotIn(marker, proc.stdout)
+            cli_report = json.loads(proc.stdout)
+            self.assertEqual(cli_report["status"], "REJECTED")
+            cli_codes = _error_codes(cli_report)
+            self.assertIn("INVALID_LOCAL_DELIVERABLE_PATH", cli_codes)
+
+            # The second deliverable's valid non-empty export is unaffected.
+            self.assertNotIn("MISSING_LOCAL_DELIVERABLE_FILE", codes)
+            self.assertNotIn("EMPTY_LOCAL_DELIVERABLE_FILE", codes)
+
+    def test_local_export_path_with_unencodable_surrogate_is_rejected_not_raised(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-11 Codex reopen: a lone UTF-16 surrogate code
+        # point (e.g. from a JSON escape such as \ud800 with no matching low
+        # surrogate) makes Path.resolve() raise UnicodeEncodeError. The validator
+        # must reject it as a structured finding without the raw value leaking into
+        # the report, and the CLI must still emit a parseable JSON report instead of
+        # crashing with UnicodeEncodeError while printing it.
+        marker = "PRIVATE_TEST_MARKER"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            receipt["deliverables"][0]["path"] = f"exports/{marker}\ud800.txt"
+
+            report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+            self.assertEqual(report["status"], "REJECTED")
+            finding = next(e for e in report["errors"] if e["code"] == "INVALID_LOCAL_DELIVERABLE_PATH")
+            self.assertEqual(finding["location"], "deliverables[0].path")
+            self.assertNotIn(marker, json.dumps(report, ensure_ascii=False))
+
+            proc = subprocess.run(
+                [sys.executable, str(MODULE_PATH), "-", "--json", "--repo-root", str(root)],
+                input=json.dumps(receipt), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr + proc.stdout)
+            self.assertTrue(proc.stdout, "CLI must still emit a structured JSON report")
+            self.assertNotIn(marker, proc.stdout)
+            cli_report = json.loads(proc.stdout)
+            self.assertEqual(cli_report["status"], "REJECTED")
+            self.assertIn("INVALID_LOCAL_DELIVERABLE_PATH", _error_codes(cli_report))
+
     def test_external_link_requires_access_conditions_and_forbids_online_or_047_060_claims(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

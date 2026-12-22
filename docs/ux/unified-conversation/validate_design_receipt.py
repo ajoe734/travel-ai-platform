@@ -609,6 +609,112 @@ def _check_text_or_list(
     return True
 
 
+def _check_local_export_path(
+    errors: list[dict[str, Any]],
+    rel_path_str: str,
+    location: str,
+    repo_root_resolved: Path,
+) -> None:
+    """Single validation entry point for a local_export deliverable path.
+
+    Replaces unguarded `Path.resolve()` / `is_relative_to()` / `is_file()` / `stat()`
+    calls: any invalid path (e.g. an embedded NUL byte) or filesystem-level failure
+    (resolution loop, permission error, name-too-long, etc.) is rejected with a
+    stable error code instead of letting the underlying exception escape. The
+    offending field's raw value is never echoed in the message or details: it may
+    contain unencodable code points (e.g. a lone surrogate) that would crash report
+    serialisation downstream, or content that must not be reflected back verbatim.
+    `location` already identifies which deliverable and field failed.
+    """
+    try:
+        rel_path = Path(rel_path_str)
+    except ValueError:
+        errors.append(
+            _error(
+                "INVALID_LOCAL_DELIVERABLE_PATH",
+                location,
+                "本機匯出檔案路徑格式無效",
+            )
+        )
+        return
+
+    if rel_path.is_absolute():
+        errors.append(
+            _error(
+                "DELIVERABLE_PATH_ESCAPES_ROOT",
+                location,
+                "本機匯出路徑必須為相對路徑",
+            )
+        )
+        return
+
+    try:
+        resolved = (repo_root_resolved / rel_path).resolve()
+        is_within_root = resolved.is_relative_to(repo_root_resolved)
+    except (ValueError, OSError, RuntimeError):
+        errors.append(
+            _error(
+                "INVALID_LOCAL_DELIVERABLE_PATH",
+                location,
+                "本機匯出檔案路徑無法解析",
+            )
+        )
+        return
+
+    if not is_within_root:
+        errors.append(
+            _error(
+                "DELIVERABLE_PATH_ESCAPES_ROOT",
+                location,
+                "本機匯出路徑超出 repo root",
+            )
+        )
+        return
+
+    try:
+        is_file = resolved.is_file()
+    except (ValueError, OSError):
+        errors.append(
+            _error(
+                "INVALID_LOCAL_DELIVERABLE_PATH",
+                location,
+                "本機匯出檔案無法查核（檔案系統錯誤）",
+            )
+        )
+        return
+
+    if not is_file:
+        errors.append(
+            _error(
+                "MISSING_LOCAL_DELIVERABLE_FILE",
+                location,
+                "本機匯出檔案不存在",
+            )
+        )
+        return
+
+    try:
+        size = resolved.stat().st_size
+    except (ValueError, OSError):
+        errors.append(
+            _error(
+                "INVALID_LOCAL_DELIVERABLE_PATH",
+                location,
+                "本機匯出檔案無法查核（檔案系統錯誤）",
+            )
+        )
+        return
+
+    if size == 0:
+        errors.append(
+            _error(
+                "EMPTY_LOCAL_DELIVERABLE_FILE",
+                location,
+                "本機匯出檔案為空檔（0 bytes）",
+            )
+        )
+
+
 def _validate_viewport(
     errors: list[dict[str, Any]],
     viewport: Any,
@@ -1155,50 +1261,10 @@ def validate_receipt(
         elif kind == "local_export":
             local_export_count += 1
             rel_path_str = item.get("path")
-            if not _check_required_text(
+            if _check_required_text(
                 errors, rel_path_str, f"{loc}.path", "MISSING_LOCAL_DELIVERABLE_PATH", "本機匯出檔案路徑"
             ):
-                pass
-            else:
-                rel_path = Path(rel_path_str)
-                if rel_path.is_absolute():
-                    errors.append(
-                        _error(
-                            "DELIVERABLE_PATH_ESCAPES_ROOT",
-                            f"{loc}.path",
-                            f"本機匯出路徑必須為相對路徑：{rel_path_str}",
-                            path=rel_path_str,
-                        )
-                    )
-                else:
-                    resolved = (repo_root_resolved / rel_path).resolve()
-                    if not resolved.is_relative_to(repo_root_resolved):
-                        errors.append(
-                            _error(
-                                "DELIVERABLE_PATH_ESCAPES_ROOT",
-                                f"{loc}.path",
-                                f"本機匯出路徑超出 repo root：{rel_path_str}",
-                                path=rel_path_str,
-                            )
-                        )
-                    elif not resolved.is_file():
-                        errors.append(
-                            _error(
-                                "MISSING_LOCAL_DELIVERABLE_FILE",
-                                f"{loc}.path",
-                                f"本機匯出檔案不存在：{rel_path_str}",
-                                path=rel_path_str,
-                            )
-                        )
-                    elif resolved.stat().st_size == 0:
-                        errors.append(
-                            _error(
-                                "EMPTY_LOCAL_DELIVERABLE_FILE",
-                                f"{loc}.path",
-                                f"本機匯出檔案為空檔（0 bytes）：{rel_path_str}",
-                                path=rel_path_str,
-                            )
-                        )
+                _check_local_export_path(errors, rel_path_str, f"{loc}.path", repo_root_resolved)
         elif kind == "external_link":
             external_link_count += 1
             url = item.get("url")
