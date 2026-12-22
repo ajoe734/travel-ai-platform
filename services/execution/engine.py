@@ -552,8 +552,11 @@ def take_over_work(
     owner_epoch，在這把鎖內與目前鎖到的租約核對——只核對「目前 owner 剛好是同一個
     actor」不足以證明這是呼叫端原本那次查核所對應的轉移，同一個 actor 之後可能已經
     用別的 attempt 重新接手了同一個 Case；三者任一回報值與目前租約不符即拒絕，不接受
-    以「目前狀態看起來像誰」反推成功。任一參數未提供（``None``）就不核對該項，維持
-    既有呼叫端（例如尚未補上這項查核的入口）既有行為。
+    以「目前狀態看起來像誰」反推成功。三者全部省略（皆 ``None``）時不核對，維持既有
+    呼叫端（例如尚未補上這項查核的入口）既有行為——但只要呼叫端傳入了任一個預期值，
+    這個 Case 卻完全沒有鎖到任何 Thread 租約可核對（``lock_case_leases()`` 回傳空
+    列），同樣視為不符而拒絕，不把「有預期值、但剛好查無租約列」悄悄當成「沒有預期
+    值」的既有無租約相容路徑而放行。
     """
     r = _repos()
     leases = r["work"].lock_case_leases(conn, tenant_id, case_id)
@@ -578,6 +581,13 @@ def take_over_work(
         event = HandoffEvent(tenant_id, case_id, lease["handoff_attempt"]["id"], "TAKEOVER", state.version)
         if apply_event(state, event).outcome != "APPLIED":
             raise PermissionError("case takeover")
+    elif expected_thread is not None or expected_attempt is not None or expected_epoch is not None:
+        # 呼叫端明確回報了它原本查核／送出那次 claim 當時使用的租約，但這個 Case
+        # 目前完全沒有鎖到任何 Thread 租約（lock_case_leases() 回傳空列）——不是
+        # 「沒有租約可核對，維持既有無租約行為」，是呼叫端的預期與目前狀態本身就不符，
+        # 必須拒絕；不能因為沒有租約列可比對，就把「有預期值」悄悄降級成「沒有預期值」
+        # 的既有相容路徑而放行續辦。
+        raise PermissionError("lease mismatch")
     org_row = conn.execute("SELECT organization_id FROM tenant WHERE id = %s", (tenant_id,)).fetchone()
     if org_row is not None and org_row[0] is not None:
         new_rev = r["full_v1"].take_over(
@@ -714,6 +724,11 @@ def return_work_to_ai(
                         or expected_attempt is not None and pending["handoff_attempt"] != expected_attempt
                         or expected_epoch is not None and pending["owner_epoch"] != expected_epoch):
                     raise PermissionError("lease mismatch")
+            elif expected_thread is not None or expected_attempt is not None or expected_epoch is not None:
+                # 同 take_over_work()：呼叫端明確回報了原本查核／送出那次 release 使用的
+                # 租約，但這個 Case 目前完全沒有鎖到任何 Thread 租約，不能把「有預期值」
+                # 悄悄降級成既有無租約相容路徑而放行續辦。
+                raise PermissionError("lease mismatch")
             takeover_rev = case["owner_revision"]
             taken_events = r["work"].list_work_events(
                 conn, tenant_id=tenant_id, work_id=work_id, event_type="work.taken_over"

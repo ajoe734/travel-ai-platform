@@ -506,20 +506,54 @@ export function mount(doc, fetchSession, domains) {
     return !!context && context.tenant_id === continuation.tenantId && context.subject_kind === continuation.subjectKind;
   }
 
-  // claim／release 送出前記住當次使用的 handoff_attempt（header.ownership.handoff_attempt，
-  // 與 services/application/threads.py:workbench() 實際建構 LeaseEvent 時使用的 attempt
-  // 同一個值），逾時後才能呼叫 lease-evidence 核對「這個 event_id／kind／attempt／
-  // expected_epoch 組合是否真的由本次連線 session 已授權的 actor 完成」——這個 attempt 不是
-  // claim／release 本身送出的 body 欄位（body 只有 expected_epoch），不能從 pending 反推，
-  // 只能在送出當下另外記住。同樣綁已驗證登入，身分不符一律放棄查核，不得代查別人的操作。
+  // claim／release 送出後逾時（CHECK_ORIGINAL）記住原本那次送出使用的 event_id（Idempotency-
+  // Key）、handoff_attempt（header.ownership.handoff_attempt，與 services/application/
+  // threads.py:workbench() 實際建構 LeaseEvent 時使用的 attempt 同一個值）與 expected_epoch，
+  // 逾時後才能呼叫 lease-evidence 核對「這個 event_id／kind／attempt／expected_epoch 組合是否
+  // 真的由本次連線 session 已授權的 actor 完成」。這三樣不是 claim／release 本身送出的 body
+  // 欄位（body 只有 expected_epoch），也不能從 Interaction 自己的 #pending 反推——見下方的說明。
+  //
+  // Codex 二十一輪獨審重現（P0 human_workflow）：先前這筆記憶只存 threadId／attempt／
+  // tenantId／subjectKind，查核當下的 event_id／expected_epoch 另外現讀 ui.state.pending（即
+  // Interaction 自己的 #pending），而且 recheck 要不要呼叫 lease-evidence 也是看
+  // ui.state.pending 還在不在。lease-evidence 查核管道本身暫時失敗（逾時／5xx／網路，例如
+  // CHANNEL_UNAVAILABLE 503——不是明確的 verified:false，也不是真的沒有部署這個端點的 404）
+  // 時，原本不會更動 pendingLeaseAttempt，但 ui.refresh() 內部既有的弱證據機制（threadReconciliation／
+  // confirmWeak）完全是另一條獨立路徑，不受這次查核失敗影響，連續兩次一致觀察就會自己把
+  // ui.state.pending 解除——這一解除就讓 maybeContinueWork() 判定「沒有明確查核為 verified:false
+  // 的旗標」而誤放行，對 Work 送出一次真正的 return-to-ai，即使原鍵從頭到尾都沒有被 lease-evidence
+  // 真正核對過。更糟的是：一旦 ui.state.pending 被弱證據解除，下一次 recheck 的
+  // `pending &&` 判斷就直接為假，查核管道本身從此再也不會被呼叫，原鍵永遠停在「沒有查到任何
+  // 結果」卻又完全沒有畫面提示——這正是「原鍵未核實仍可續辦，或無法再查」。
+  //
+  // 修正：這筆記憶獨立保存查核所需的全部欄位（event_id／expected_epoch／action，不再現讀
+  // ui.state.pending），其存在本身（而不是 ui.state.pending 是否還在）才是「這一筆 claim／
+  // release 的原鍵是否已經查核到明確結果」的唯一依據——只有查到 verified:true，或查到這個
+  // 部署根本沒有這個端點（404，見下方 recheck 分支），才清空這筆記憶；verified:false（可能只是
+  // 「原請求比查核還慢，還沒真的持久化」，不是「確定沒發生」，見 services/conversations/
+  // lease_operation_evidence.py 的 docstring）與查核管道本身的暫時性失敗（逾時／5xx／網路）一樣，
+  // 都維持這筆記憶、繼續在下一次 recheck 重新查核，直到真正查到明確結果——不會因為 Interaction
+  // 自己的弱證據機制提早解除了 #pending 就停止查核或放行續辦。maybeContinueWork() 改為只要這筆
+  // 記憶對目前 Thread／已驗證登入仍存在就一律攔阻，不是只攔阻其中標成 unverified 的那個子集。
+  // 同樣綁已驗證登入，身分不符一律放棄查核，不得代查別人的操作；每次真人重新操作 claim／release
+  // 都會先整個換成一筆全新的記憶（見 handle() 的 claim／release 分支），不會被上一筆尚未解除的
+  // 記憶影響到這次全新、合法的操作。
   let pendingLeaseAttempt;
 
-  async function leaseEvidenceVerified(threadId, context, pending, attempt) {
-    const kind = { claim: 'CLAIM', release: 'RETURN' }[pending?.action];
-    if (!kind || !attempt || !Number.isSafeInteger(pending.body?.expected_epoch)) return false;
-    const result = await api.command(context, { group: 'thread', id: threadId }, { action: 'lease-evidence',
-      body: { event_id: pending.key, kind, attempt, expected_epoch: pending.body.expected_epoch } });
-    return result?.verified === true;
+  async function leaseEvidenceOutcome(threadId, context, attempt) {
+    const kind = { claim: 'CLAIM', release: 'RETURN' }[attempt?.action];
+    if (!kind || !attempt.attempt || !Number.isSafeInteger(attempt.expected_epoch)) return { outcome: 'NO_CHANNEL' };
+    try {
+      const result = await api.command(context, { group: 'thread', id: threadId }, { action: 'lease-evidence',
+        body: { event_id: attempt.key, kind, attempt: attempt.attempt, expected_epoch: attempt.expected_epoch } });
+      return { outcome: result?.verified === true ? 'VERIFIED' : 'UNVERIFIED' };
+    } catch (error) {
+      // 404：這個部署根本沒有這個端點（尚未部署），不是「查核到確定未套用」，退回既有純弱
+      // 證據機制，不再嘗試查核這一筆——見既有說明，不能因為查無法連上這個查核管道，就連帶
+      // 鎖住所有沒有部署這個端點的既有部署。其餘（逾時／5xx／網路）是這個查核管道本身暫時
+      // 用不了，維持這筆記憶、下次 recheck 再試，期間繼續攔阻 maybeContinueWork() 的自動續辦。
+      return error.status === 404 ? { outcome: 'NO_CHANNEL' } : { outcome: 'FAILED', error };
+    }
   }
 
   // 光是 ownership.state／owner_epoch 剛好轉成續辦在等的形狀，不能證明「是這次 claim／release
@@ -653,18 +687,19 @@ export function mount(doc, fetchSession, domains) {
     const continuation = pendingWorkContinuation;
     if (ui.state.route?.group === 'thread' && ui.state.route.id === continuation.threadId) {
       if (ui.state.phase !== 'READY' || ui.state.pending) return;
-      // lease-evidence（leaseEvidenceVerified()／recheck 分支）按原始 event_id／attempt／
+      // lease-evidence（leaseEvidenceOutcome()／recheck 分支）按原始 event_id／attempt／
       // expected_epoch 查核持久化歷史，比 continuationApplied() 單純比對「轉移形狀連續兩次
       // 一致」更可信——後者承認無法排除「別次同一個 actor 的操作恰好造成一模一樣的轉移
-      // 形狀」（見 interaction.mjs 既有說明）。只有這個 Thread／已驗證登入還有一筆明確被
-      // lease-evidence 查核為 verified:false 的 pendingLeaseAttempt（見 recheck 分支設定
-      // 的 unverified 旗標）時，才不讓 continuationApplied() 的弱證據單獨驅動這裡對 Work
-      // 送出真正的寫入；這是伺服器端已經用更可信的管道明確回報「否」，不是「這個查核管道
-      // 暫時連不上」。查核管道本身失敗、尚未部署、或 attempt 本身是 null（例如第一次從
-      // AI_ACTIVE claim，當下還沒有任何 handoff attempt 可核對）都不會設這個旗標，維持既有
-      // 純弱證據機制——不能因為查無法連上這個查核管道，就連帶鎖住所有沒有部署這個端點的
-      // 既有部署。
-      if (pendingLeaseAttempt && pendingLeaseAttempt.unverified &&
+      // 形狀」（見 interaction.mjs 既有說明）。只要這個 Thread／已驗證登入還有一筆尚未解除的
+      // pendingLeaseAttempt（存在本身就代表還沒查到明確的 verified:true，也還沒確定這個部署
+      // 根本沒有這個端點——見該記憶宣告處的 Codex 二十一輪獨審重現說明），就不讓
+      // continuationApplied() 的弱證據單獨驅動這裡對 Work 送出真正的寫入；不論這筆記憶目前是
+      // 從未查到結果、查核管道暫時失敗、還是已經明確查到 verified:false（可能只是「原請求還
+      // 沒真的持久化」，不是「確定沒發生」），都一律攔阻，直到 recheck 真正查到 verified:true
+      // 或確定這個端點不存在（404）才清空這筆記憶、解除攔阻。attempt.attempt 本身是 null（例如
+      // 第一次從 AI_ACTIVE claim，當下還沒有任何 handoff attempt 可核對）時 pendingLeaseAttempt
+      // 不會被設定，維持既有純弱證據機制。
+      if (pendingLeaseAttempt && pendingLeaseAttempt.attempt &&
           pendingLeaseAttempt.threadId === continuation.threadId &&
           sameIdentity(pendingLeaseAttempt, ui.state.context)) return;
       if (!continuationApplied(continuation, ui.state.data?.header, ui.state.context)) { pendingWorkContinuation = undefined; return; }
@@ -710,77 +745,59 @@ export function mount(doc, fetchSession, domains) {
       return guarded(() => ui.open({ group, id: threadId }, focus));
     }
     if (act === 'back') return guarded(() => ui.back(id => !!doc.getElementById(id)));
-    // Codex 十九輪獨審重現（P0 human_workflow）：ui.refresh() 內部既有的弱證據查核
-    // （interaction.mjs 的 threadReconciliation／confirmWeak）在重整當下就可能把 pending
-    // 直接解除（兩次觀察一致就判定弱 RESOLVED），這個解除發生在 Interaction 自己的 #load()
-    // 內部，跟下面主動呼叫 lease-evidence 是完全獨立的兩條路徑；先前的寫法把 lease-evidence
-    // 查核放在 ui.refresh() 之後，若弱證據恰好在這次 refresh() 就先解除了 pending，lease-
-    // evidence 連呼叫的機會都沒有（`pending?.unknown` 已經是 false），直接落到
-    // maybeContinueWork() 對 Work 送出真正的寫入——即使 lease-evidence 這次／上次查核明確
-    // 回報 verified:false。弱證據機制本身承認「兩次觀察彼此一致」不能排除「別次同一個 actor
-    // 的操作恰好造成一模一樣的轉移形狀」（見 interaction.mjs 的既有說明），一旦有 lease-
-    // evidence 這種按原始 event_id／attempt 查核的更可信管道可用，就不能讓它被這個時序問題
-    // 完全繞過。改為：用「重整前」還卡著的那筆 pending（而不是重整後的結果）先嘗試查核，
-    // 查核結果底定之後才呼叫 ui.refresh()；pendingLeaseAttempt 只有在拿到明確的
-    // verified:true 時才清空——只要這個 Thread／動作的 pendingLeaseAttempt 還在（不論是
-    // verified:false、暫時性失敗、或根本沒機會查核），就不讓 maybeContinueWork() 對 Work
-    // 自動送出寫入，留在查核中等下一輪有確定結果，不得憑連續兩次相同觀察硬套。
+    // Codex 二十一輪獨審重現（P0 human_workflow）：先前這裡要不要呼叫 lease-evidence，看的是
+    // 「這一刻 ui.state.pending 還在不在」；ui.refresh() 內部既有的弱證據查核
+    // （interaction.mjs 的 threadReconciliation／confirmWeak）卻是完全獨立的另一條路徑，連續
+    // 兩次一致觀察就會自己把 ui.state.pending 解除，而且這個解除可能發生在 lease-evidence 連
+    // 續第二次查核都還沒拿到任何明確結果（查核管道本身暫時失敗、或明確查到 verified:false，
+    // 都不是確定結果，見 pendingLeaseAttempt 宣告處的說明）的時候——一旦 ui.state.pending
+    // 被這樣提早解除，不只讓 maybeContinueWork() 在原鍵從未真正查核到 verified:true 的情況下
+    // 誤放行續辦，連下一次 recheck 的「要不要查核」判斷也會跟著失效：pendingLeaseAttempt 明明
+    // 還在、原鍵明明還沒有明確結果，卻因為 ui.state.pending 已經不在而從此不再查核，真人即使
+    // 一直點「重新整理」也查不到任何結果。改為「這個 Thread／已驗證登入是否還有一筆尚未解除
+    // 的 pendingLeaseAttempt」本身（而不是 ui.state.pending）才是要不要查核的唯一依據——這筆
+    // 記憶獨立保存查核所需的全部欄位（見其宣告處），不受 ui.state.pending 何時被弱證據解除
+    // 影響，一路查核到真正拿到明確結果（verified:true，或確定這個部署沒有這個端點）才清空。
     if (act === 'recheck') return guarded(async () => {
-      const pending = ui.state.pending;
       const attempt = pendingLeaseAttempt;
       const threadId = ui.state.route?.id;
-      // 不檢查 pending?.unknown 本身：剛送出失敗、CHECK_ORIGINAL 這一刻的 state.pending
-      // 是 submit() catch 裡組出的那個尚未補上 unknown 旗標的物件（見 interaction.mjs
-      // submit() 的 `Object.assign(this.#state, { phase: 'CHECK_ORIGINAL', pending })`
-      // 用的是本地變數，不是存進 #pending map、補了 unknown:true 的那一份）；要等第一次
-      // ui.refresh() 之後 #load() 才會把 state.pending 換成 map 裡那份有 unknown 的物件。
-      // 在 'thread' route group 底下，只要 state.pending 存在就一定代表這筆 claim／release
-      // 還沒有確定結果（成功會變成 RECEIVED 並清空 pending，確定失敗也會被 #fail() 清空），
-      // 不需要另外比對這個瞬間是否剛好補上了 unknown 這個欄位。
-      // attempt.attempt（送出 claim／release 當下的 handoff_attempt）可能是 null——
-      // 例如從 AI_ACTIVE 第一次 claim，當下還沒有任何 handoff attempt 可核對；
-      // leaseEvidenceVerified() 這時會直接短路回傳 false，完全不會真的發出請求，
-      // 跟「發出請求、伺服器明確回報 verified:false」是兩回事，不能當成後者去攔阻
-      // maybeContinueWork()，否則會把「根本沒有管道可查核」誤判成「查核後確定未套用」。
-      const checking = ui.state.route?.group === 'thread' && pending &&
-        attempt && attempt.attempt && attempt.threadId === threadId && sameIdentity(attempt, ui.state.context);
-      let verified = false, failure, responded = false;
-      if (checking) {
-        try { verified = await leaseEvidenceVerified(threadId, ui.state.context, pending, attempt.attempt); responded = true; }
-        catch (error) { failure = error; }
-      }
-      // 查核期間身分或 Thread 已經換過（登出、撤權、換帳號、切換頁面……），這次結果不屬於
-      // 目前畫面，不套用、也不當作查核後確定的結果（晚到回應）。
-      const stillCurrent = checking && sameIdentity(attempt, ui.state.context) &&
+      // attempt.attempt（送出 claim／release 當下的 handoff_attempt）可能是 null——例如從
+      // AI_ACTIVE 第一次 claim，當下還沒有任何 handoff attempt 可核對；這種情況
+      // pendingLeaseAttempt 根本不會被設定（見 claim／release 分支），`checking` 直接為假，
+      // 完全不會真的發出請求，跟「發出請求、伺服器明確回報 verified:false」是兩回事，不能
+      // 當成後者去攔阻 maybeContinueWork()。
+      const checking = ui.state.route?.group === 'thread' && attempt &&
+        attempt.attempt && attempt.threadId === threadId && sameIdentity(attempt, ui.state.context);
+      let result;
+      if (checking) result = await leaseEvidenceOutcome(threadId, ui.state.context, attempt);
+      // 查核期間身分、Thread 或這筆記憶本身已經換過（登出、撤權、換帳號、切換頁面、真人
+      // 又重新操作了一次全新的 claim／release……），這次結果不屬於目前這一筆記憶，不套用、
+      // 也不當作查核後確定的結果（晚到回應）——pendingLeaseAttempt === attempt 的身分比對
+      // 確保不會把「原鍵」這次查到的結果誤套到真人之後重新操作建立的全新一筆記憶上。
+      const stillCurrent = checking && pendingLeaseAttempt === attempt &&
+        sameIdentity(attempt, ui.state.context) &&
         ui.state.route?.group === 'thread' && ui.state.route.id === threadId;
-      let explicitlyUnverified = false;
       if (stillCurrent) {
-        if (failure) {
-          if (ui.invalidateOn(failure)) return; // 401/403：清除受限資料並停止續辦。
-          // 其餘（逾時／5xx／網路，含端點尚未部署的 404）是這個查核管道本身暫時用不了，
-          // 不是「查核後確定未套用」——維持查核中，下次 recheck 可再試，也完全不影響既有
-          // 弱證據機制繼續運作（見下方 maybeContinueWork() 只在「明確拿到 verified:false」
-          // 時才攔阻，不是「這次沒查到結果」就攔阻）。
-        } else if (verified) {
+        if (result.outcome === 'FAILED') {
+          if (ui.invalidateOn(result.error)) return; // 401/403：清除受限資料並停止續辦。
+          // 其餘（逾時／5xx／網路）是這個查核管道本身暫時用不了，不是「查核後確定未套用」
+          // ——維持這筆記憶、下次 recheck 可再試，期間繼續攔阻 maybeContinueWork() 的自動續辦
+          // （見該函式的說明：記憶存在本身就攔阻，不分是暫時失敗還是明確 verified:false）。
+        } else if (result.outcome === 'VERIFIED') {
           ui.forget({ group: 'thread', id: threadId });
           pendingLeaseAttempt = undefined;
-        } else if (responded) {
-          explicitlyUnverified = true;
-          // 記下「這一筆已經被 lease-evidence 明確查核為 verified:false」，跟「根本沒有
-          // 機會查核」（端點不可用、尚未部署、attempt 本身是 null）區分開——只有前者才讓
-          // maybeContinueWork() 攔阻弱證據機制的自動續辦（見該函式的說明），後者維持既有
-          // 純弱證據機制，不能因為查無法連上這個查核管道就連帶鎖住所有沒有部署這個端點的
-          // 既有部署。
-          pendingLeaseAttempt = { ...attempt, unverified: true };
+        } else if (result.outcome === 'NO_CHANNEL') {
+          // 確定這個部署沒有這個端點（404），退回既有純弱證據機制，不再嘗試查核這一筆。
+          pendingLeaseAttempt = undefined;
+        } else {
+          // UNVERIFIED：伺服器明確回報 verified:false，但這可能只是「原請求比查核還慢，還沒
+          // 真的持久化」，不是「確定沒發生」（見 pendingLeaseAttempt 宣告處引用的
+          // lease_operation_evidence.py docstring）——維持這筆記憶，下次 recheck 繼續查核，
+          // 直到真正查到 verified:true 或確定端點不存在；期間同樣繼續攔阻自動續辦。
+          pendingLeaseAttempt = { ...attempt };
         }
       }
       await ui.refresh();
-      // lease-evidence 這次明確回報 verified:false（不是查核管道本身失敗、也不是沒機會
-      // 查核）時，即使 ui.refresh() 內部既有的弱證據機制自己把 pending 解除了，也不能讓它
-      // 驅動 maybeContinueWork() 對 Work 送出真正的寫入——見本段開頭的說明：弱證據的「兩次
-      // 觀察一致」無法排除「別次同一個 actor 的操作恰好造成一模一樣的轉移形狀」，一旦有更
-      // 可信的 lease-evidence 查核結果擺在眼前且是明確的「否」，就不能被這個時序問題繞過。
-      if (explicitlyUnverified) return;
       await maybeContinueWork();
     });
     // claim 側弱證據確定生效之後交由真人明確確認是不是本人（見 maybeContinueWork() 的說明），
@@ -844,7 +861,18 @@ export function mount(doc, fetchSession, domains) {
           await continueWork(pendingWorkContinuation);
           return;
         }
-        if (ui.state.phase !== 'CHECK_ORIGINAL') { pendingWorkContinuation = undefined; pendingLeaseAttempt = undefined; }
+        // CHECK_ORIGINAL：補上 leaseEvidenceOutcome() 查核需要的 action／event_id／
+        // expected_epoch——這把鍵（ui.state.pending.key）是 Interaction#submit() 內部才決定
+        // 的（新產生或沿用 #lastAttempt 記住的值），送出前無法預先得知，只能在 submit() 回來、
+        // 確定卡在 CHECK_ORIGINAL 之後，從 ui.state.pending（這次 submit() 真正送出的那個
+        // pending，不是之後可能被弱證據覆寫的版本）讀出，跟 attempt／tenantId／subjectKind
+        // 併成同一筆完整記憶。
+        if (ui.state.phase === 'CHECK_ORIGINAL') {
+          pendingLeaseAttempt = { ...pendingLeaseAttempt, action: 'claim',
+            key: ui.state.pending?.key, expected_epoch: ui.state.pending?.body?.expected_epoch };
+        } else {
+          pendingWorkContinuation = undefined; pendingLeaseAttempt = undefined;
+        }
       });
     }
     if (act === 'release') {
@@ -872,7 +900,14 @@ export function mount(doc, fetchSession, domains) {
           await continueWork(pendingWorkContinuation);
           return;
         }
-        if (ui.state.phase !== 'CHECK_ORIGINAL') { pendingWorkContinuation = undefined; pendingLeaseAttempt = undefined; }
+        // 見 claim 分支同一段說明：這把鍵只能在 submit() 回來、確定卡在 CHECK_ORIGINAL 之後，
+        // 從這次 submit() 真正送出的 ui.state.pending 讀出。
+        if (ui.state.phase === 'CHECK_ORIGINAL') {
+          pendingLeaseAttempt = { ...pendingLeaseAttempt, action: 'release',
+            key: ui.state.pending?.key, expected_epoch: ui.state.pending?.body?.expected_epoch };
+        } else {
+          pendingWorkContinuation = undefined; pendingLeaseAttempt = undefined;
+        }
       });
     }
     if (act === 'reply') {

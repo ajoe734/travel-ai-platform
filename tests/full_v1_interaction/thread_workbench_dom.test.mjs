@@ -1891,6 +1891,68 @@ test('P0 human_workflow：release 逾時後，伺服器端 lease-evidence 連續
   assert.equal(returnToAiCalls, 1, '合法的新一次 release 必須正常續辦 work.return-to-ai，不受第一筆未核實攔阻影響');
 });
 
+// Codex 二十一輪獨審重現（P0 human_workflow）：先前查不查核 lease-evidence 看的是
+// ui.state.pending 還在不在；既有弱證據機制（threadReconciliation／confirmWeak）連續兩次
+// 一致觀察就會把 pending 自己解除，這個解除跟 lease-evidence 查核管道本身暫時失敗
+// （CHANNEL_UNAVAILABLE 503，不是明確的 verified:false，也不是端點未部署的 404）完全無關、
+// 彼此獨立；pending 一旦被解除，recheck 就不再呼叫 lease-evidence（查核管道永遠卡住、原鍵
+// 再也查不到任何結果），且 maybeContinueWork() 會誤判「沒有明確查核為 verified:false」而對
+// Work 送出一次真正的 return-to-ai，即使原鍵從頭到尾都沒有被 lease-evidence 真正核對過。
+test('P0 human_workflow：release 逾時後，lease-evidence 查核管道連續暫時失敗（CHANNEL_UNAVAILABLE），即使既有弱證據機制自己把 pending 解除，仍須繼續每次 recheck 都嘗試查核、不得對 Work 送出 return-to-ai；原鍵之後查到明確 verified:true 才續辦一次，且保留人工填寫的交還摘要（Codex 二十一輪獨審重現）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/release', () => {
+    const owner_epoch = srv.served.header.ownership.owner_epoch + 1;
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_RESUME_PENDING', owner_epoch, human_connected: false } } };
+    throw new TypeError('response lost');
+  });
+  let leaseEvidenceCalls = 0;
+  srv.addRoute('/v1/threads/t1/lease-evidence', () => {
+    leaseEvidenceCalls += 1;
+    // 前兩次查核管道本身暫時不可用；第三次才真的查到明確結果。
+    if (leaseEvidenceCalls < 3) return json({ code: 'CHANNEL_UNAVAILABLE' }, 503);
+    return json({ verified: true, state: 'AI_RESUME_PENDING', resulting_epoch: 4 });
+  });
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', () => { returnToAiCalls += 1; return json({ accepted: true }); });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+
+  x.click('recheck');
+  await flush();
+  assert.equal(leaseEvidenceCalls, 1);
+  assert.equal(returnToAiCalls, 0, '查核管道暫時失敗，不是確定結果，不得送出 return-to-ai');
+
+  // 第二次 recheck：既有弱證據機制可能已經連續兩次觀察到一致的轉移形狀、自己判定弱
+  // RESOLVED（pending 被解除），但 lease-evidence 這次依然只是查核管道暫時失敗，不是明確
+  // verified:false／verified:true，也不能被這個解除動作擋住、不再嘗試查核。
+  x.click('recheck');
+  await flush();
+  assert.equal(leaseEvidenceCalls, 2, '不論既有弱證據機制是否已經把 pending 解除，查核管道暫時失敗期間每次 recheck 仍須繼續嘗試 lease-evidence');
+  assert.equal(returnToAiCalls, 0, '原鍵仍未查核到明確結果，即使畫面因弱證據解除而顯示正常，也不得送出 return-to-ai');
+  assert.equal(x.e('return-summary').value, 'hello', '人工填寫的交還摘要仍須保留，不因弱判定或查核暫時失敗而遺失');
+
+  // 第三次 recheck：lease-evidence 終於查到明確的 verified:true，必須續辦一次 return-to-ai。
+  x.click('recheck');
+  await flush();
+  assert.equal(leaseEvidenceCalls, 3);
+  assert.equal(returnToAiCalls, 1, 'lease-evidence 一旦明確查到 verified:true 必須續辦 return-to-ai');
+
+  // 第四次 recheck：原鍵已經查到明確結果並續辦完成，不得重複查核或重複送出。
+  x.click('recheck');
+  await flush();
+  assert.equal(leaseEvidenceCalls, 3, '原鍵已經查到明確結果，不應該再被重複查核');
+  assert.equal(returnToAiCalls, 1, '不得對同一筆已經續辦過的 return-to-ai 重複送出');
+});
+
 test('human_workflow：轉接送出後（REQUESTED），真人點擊查核轉接結果會呼叫 transfer-evidence（用 attempt_id，不是顯示用的 transfer_id）並更新畫面為實際查核到的接通狀態', async () => {
   const srv = server();
   const { x, m } = await openThread(srv);

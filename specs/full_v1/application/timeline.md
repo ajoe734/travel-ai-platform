@@ -1237,3 +1237,74 @@ owner 續接可操作的 UI 範圍，不在缺少伺服器契約的情況下猜�
 > `test_take_over_and_return_to_ai_require_matching_original_lease` 本機無 psycopg／
 > PostgreSQL 無法收集或執行（與既有四項同），交 hosted CI 執行。未跑瀏覽器／裝置、
 > PostgreSQL、真實語音 Gateway／供應商、hosted CI 或部署。
+
+> 修訂（第二十一輪，Codex 獨審候選 `d7826b792112171a21900b8dc1160db22dff3795`→
+> `4306bf15bab8d41d178b6748a2f73be8f1f0c6d6` 退修 3 項）：
+> 1. P0 human_workflow：第二十輪新增的 `unverified` 旗標只在 `lease-evidence` 明確回報
+>    `verified:false` 時設定；查核管道本身暫時失敗（逾時／5xx／網路，例如 `CHANNEL_UNAVAILABLE`
+>    503）時完全不設這個旗標，而 `recheck` 要不要呼叫 `lease-evidence` 看的是
+>    `ui.state.pending` 還在不在——`ui.refresh()` 內部既有弱證據機制（`threadReconciliation()`／
+>    `confirmWeak()`）連續兩次一致觀察會自己把 `pending` 解除，這個解除跟查核管道暫時失敗完全
+>    獨立；`pending` 一旦被解除，後續 `recheck` 的 `pending &&` 判斷直接為假，`lease-evidence`
+>    從此不再被呼叫（原鍵永遠查不到任何結果），`maybeContinueWork()` 同時誤判「沒有明確
+>    `unverified:true`」而對 Work 送出一次真正的 `return-to-ai`，即使原鍵從未被真正核對過。
+>    修正：`pendingLeaseAttempt` 改為獨立保存查核所需的全部欄位（`action`／`key`（送出當下的
+>    Idempotency-Key）／`expected_epoch`，不再現讀 `ui.state.pending`），其存在本身（而不是
+>    `ui.state.pending` 是否還在）才是「要不要繼續查核」與「要不要攔阻 `maybeContinueWork()`」
+>    的唯一依據；`leaseEvidenceVerified()` 改名 `leaseEvidenceOutcome()`，回傳
+>    `{outcome: 'VERIFIED'|'UNVERIFIED'|'NO_CHANNEL'|'FAILED'}` 取代布林值，分清「查到
+>    `verified:true`」「明確查到 `verified:false`」「確定沒有這個端點（404）」「查核管道本身暫時
+>    失敗」四種互斥結果。只有 `VERIFIED` 或 `NO_CHANNEL` 清空 `pendingLeaseAttempt`；
+>    `UNVERIFIED`（可能只是「原請求比查核還慢，還沒真的持久化」，不是「確定沒發生」，見
+>    `services/conversations/lease_operation_evidence.py` 的 docstring）與 `FAILED`（暫時性
+>    失敗）都維持這筆記憶、下次 `recheck` 繼續查核。`claim`／`release` 的 `handle()` 分支在卡進
+>    `CHECK_ORIGINAL` 之後才從這次真正送出的 `ui.state.pending` 補上 `action`／`key`／
+>    `expected_epoch`（這把鍵是 `Interaction#submit()` 內部才決定的，送出前無法預先得知）；真人
+>    每次重新操作 `claim`／`release` 都會換成一筆全新的記憶，不受上一筆尚未解除的記憶影響。新增
+>    1 項 DOM 回歸：`CHANNEL_UNAVAILABLE` 連續兩次後第三次才查到明確 `verified:true`，期間弱證據
+>    機制即使已把 `pending` 解除也不得送出 `return-to-ai`，且保留人工填寫的交還摘要，查到明確結果
+>    後只續辦一次、不重複送出。
+> 2. human_workflow 靜態證據：`services/execution/engine.py` 的 `take_over_work()`／
+>    `return_work_to_ai()` 先前只在 `lock_case_leases()` 回傳非空列時核對
+>    `expected_thread`／`expected_attempt`／`expected_epoch`；這個 Case 完全沒有鎖到任何 Thread
+>    租約（回傳空列，既有、合法的純 Work 流程）時整段核對被跳過，即使呼叫端明確傳入了預期值
+>    （代表呼叫端自己原本查核／送出那次 claim／release 時認定這個 Case 確實有租約），也被悄悄
+>    當成「沒有預期值」的既有無租約相容路徑放行，這個預期與目前狀態矛盾卻未被拒絕。修正：
+>    任一預期值非 `None`、但 `lock_case_leases()` 回傳空列時，直接 `PermissionError("lease
+>    mismatch")`，不改動 Work 或 Case；全部省略（皆 `None`）時維持既有無租約相容行為不變。新增
+>    `tests/db/full_v1_application/test_thread_workbench_evidence.py` 一項
+>    `test_take_over_and_return_to_ai_without_any_thread_lease`：無租約 Case 傳入預期值（含只傳
+>    `expected_epoch` 一項）必須拒絕且不變動 Work／Case；未傳預期值維持既有相容行為正常完成
+>    `take_over_work()`／`return_work_to_ai()`；本機無 psycopg 無法執行，見下方驗證紀錄。
+> 3. timeline_projection／access_controls（`content_ref`／逐字稿文字／`playable=true` 時的實際
+>    可下載錄音）：本輪重新逐一確認——`services/conversations/text.py`、
+>    `services/conversations/timeline_projection.py` 全系列搜尋 `content_ref`／`audio_ref`／
+>    `read_content`／`presigned`／`ContentStore`／`BlobStore` 等關鍵字，repo 內沒有任何
+>    repository／service 能憑這兩種參照讀出實際文字或簽出可播放 URL，確認與第二十輪記錄的結論
+>    相同：這不是本卡忘記接線，是受管正文／逐字稿／音訊串流的持久化儲存層本身在目前程式碼庫中
+>    根本不存在。第二十輪請求的 Supervisor 協調已經落地——`ai-status.json` 現有獨立任務
+>    `DEV-FIX-5DD240EDEFDF6D2E`（建立對話受管內容的 PostgreSQL 儲存及逐次授權讀取服務，
+>    `in_progress`，write_scopes 含 `db/migrations/0017_conversation_content.*.sql`、
+>    `db/repository/conversation_content_repository.py`、`services/conversations/
+>    content_access.py`——這些檔案在本卡 worktree 中全部不存在，確認確實是另一個尚未完成的
+>    任務，不是本卡 write_scopes 內可修的 wiring 缺口）。本卡 UI 端（`AUDIO_FALLBACK` 的
+>    `DENIED`／`UNAVAILABLE` 負例、送達收據已確認／未確認、授權／提案參照忠實呈現）已在
+>    第十九、二十輪完成並持續通過回歸；唯一仍缺的是「正例」——`content_available`／
+>    `playable=true` 時實際顯示文字、逐字稿或播放錄音——這必須等 `DEV-FIX-5DD240EDEFDF6D2E`
+>    落地並提供可讀回的端點後，由本卡原 owner 接手 UI 讀取與呈現，再補正例回歸；再次請
+>    Supervisor 在 `DEV-FIX-5DD240EDEFDF6D2E` 完成後，將其列為本卡 `depends_on`
+>    並重新分派，不在依賴未完成前反覆重送相同的已知缺口敘述。
+>
+> 驗證：`node --test tests/full_v1_interaction/*.test.mjs` 138 passed、0 failed（新增 1 項，
+> Node 24.22.3）；`node tests/prototype-regression.cjs` 18/18 exit 0；
+> `node tests/workbench_frontend_test.cjs` 11/11 exit 0；
+> `python3 -B -m pytest -p no:cacheprovider -q tests/full_v1_interaction
+> tests/full_v1/workbench/test_timeline_projection.py
+> --ignore=tests/full_v1_interaction/test_client.py` 876 passed、exit 0（Python 3.12.3，
+> `test_client.py` 缺 `psycopg` 同前幾輪，非本輪回歸）；
+> `python3 -B scripts/validate_repository.py` 1261 links、exit 0；
+> `python3 -c "import ast; ast.parse(open('services/execution/engine.py').read())"` exit 0；
+> `git diff --check` exit 0。`tests/db/full_v1_application/test_thread_workbench_evidence.py`
+> 新增的 `test_take_over_and_return_to_ai_without_any_thread_lease` 本機無 psycopg／
+> PostgreSQL 無法收集或執行（與既有五項同），交 hosted CI 執行。未跑瀏覽器／裝置、
+> PostgreSQL、真實語音 Gateway／供應商、hosted CI 或部署。

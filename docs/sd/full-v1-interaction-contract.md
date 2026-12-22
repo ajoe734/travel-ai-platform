@@ -722,6 +722,26 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      確認：這個受管內容的持久化儲存層在目前程式碼庫中根本不存在（不是忘記接線），需要一個新的
      子系統才能提供，已請 Supervisor 協調移交需要新子系統設計的任務。
      完整細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「修訂（第二十輪）」節。
+- **v2.21 修訂**（Codex 獨審候選 `d7826b7`→`4306bf1` 退修 3 項）：
+  1. P0：`pendingLeaseAttempt.unverified` 只在 `lease-evidence` 明確回報 `verified:false` 時
+     設定；查核管道本身暫時失敗（逾時／5xx／網路）時完全不設，而 `recheck` 要不要查核看的是
+     `ui.state.pending` 還在不在——`ui.refresh()` 內部既有弱證據機制可能連續兩次一致觀察就自己
+     把 `pending` 解除，跟查核管道暫時失敗完全獨立，一旦解除，`lease-evidence` 從此不再被呼叫，
+     `maybeContinueWork()` 同時誤判放行、對 Work 送出一次未核實的 `return-to-ai`。改為
+     `pendingLeaseAttempt` 獨立保存查核所需全部欄位（不再現讀 `ui.state.pending`），其存在本身
+     才是要不要查核、要不要攔阻續辦的唯一依據；`leaseEvidenceVerified()` 改名
+     `leaseEvidenceOutcome()`，回傳 `VERIFIED`／`UNVERIFIED`／`NO_CHANNEL`／`FAILED` 四種互斥
+     結果，只有前兩者之一清空這筆記憶。
+  2. `services/execution/engine.py` 的 `take_over_work()`／`return_work_to_ai()` 先前只在
+     `lock_case_leases()` 回傳非空列時核對 `expected_thread`／`expected_attempt`／
+     `expected_epoch`；無租約 Case（既有合法流程）回傳空列時整段核對被跳過，即使呼叫端明確傳入
+     預期值也被悄悄當成「沒有預期值」放行。改為：任一預期值非 `None` 但查無租約列時直接拒絕，
+     不改動 Work／Case；全部省略維持既有相容行為。
+  3. timeline_projection／access_controls 的 `content_ref`／逐字稿／可下載錄音正例：重新確認與
+     第二十輪結論相同——受管內容持久化儲存層本身不存在，不是本卡 wiring 缺口；第二十輪請求的
+     Supervisor 協調已落地為獨立任務 `DEV-FIX-5DD240EDEFDF6D2E`（`in_progress`，尚未提供可讀回
+     端點），請 Supervisor 待其完成後列為本卡 `depends_on` 並重新分派。
+     完整細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「修訂（第二十一輪）」節。
 
 ### human_workflow 與 AI 恢復邊界
 

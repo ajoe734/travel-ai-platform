@@ -13,6 +13,13 @@ expected_thread／expected_attempt／expected_epoch 參數（Codex 十九輪獨�
 用戶端原本查核／送出那次 claim／release 用的 Thread、handoff attempt 與結果 owner_epoch，
 必須在 Work 寫入鎖內與目前租約核對一致，不能只核對「目前 owner 剛好是誰」就放行續辦。
 
+Codex 二十輪獨審 finding 2：先前只在 ``lock_case_leases()`` 回傳非空列時核對
+expected_thread／expected_attempt／expected_epoch；這個 Case 完全沒有鎖到任何 Thread
+租約（回傳空列）時整段核對被跳過，即使呼叫端明確傳入了預期值，也被悄悄當成「沒有
+預期值」的既有無租約相容路徑放行。本檔新增測試覆蓋：無租約 Case 傳入預期值必須拒絕
+且不改動 Work／Case；未傳預期值（全部省略）維持既有相容行為；以及已存在的「有租約且
+三者皆相符才放行」正例。
+
 與既有測試一樣，本機沙箱沒有 psycopg／PostgreSQL，無法在此執行；見
 tests/db/conftest.py 與 db/README.md「本機無法執行的部分」，由具 ENG02_ADMIN_DATABASE_URL
 的 hosted CI 執行。
@@ -23,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
 
-from db.repository import db, full_v1
+from db.repository import case_repository, db, full_v1, work_repository
 from services.application.http import Application, StaticSessionResolver
 from services.application.threads import ThreadRuntime
 from services.conversations.ownership import apply_thread_event
@@ -324,4 +331,53 @@ def test_take_over_and_return_to_ai_require_matching_original_lease(conn, stores
     result = engine.return_work_to_ai(lambda: db.connect(app_database_url), tenant_id=tenant, case_id=x["case"],
         work_id=x["work"], ai_owner=ai_owner, source_reader=lambda: {"price": 100}, ai_proposal={"price": 100},
         now=now, actor_id=actor, expected_thread=request.thread, expected_attempt=request.attempt, expected_epoch=5)
+    assert result["owner_revision"] == 2
+
+
+def test_take_over_and_return_to_ai_without_any_thread_lease(conn, stores, app_database_url):
+    """Codex 二十輪獨審 finding 2：``lock_case_leases()`` 對完全沒有連結任何 Thread 的
+    Case 固定回傳空列——這是既有、合法的純 Work 流程（見 tests/db/full_v1_execution/
+    test_takeover_return_and_concurrency.py 既有的無租約 take-over），不是錯誤。但呼叫端
+    若仍然明確回報了 expected_thread／expected_attempt／expected_epoch（代表呼叫端自己
+    原本查核／送出那次 claim／release 時認定這個 Case 確實有租約），伺服器卻查無任何
+    租約列可核對——這個預期與目前狀態本身就矛盾，必須拒絕，不能因為沒有租約列可比對
+    就悄悄降級成「沒有預期值」的既有無租約相容路徑而放行；拒絕時不得變動 Work 或
+    Case。未傳 expected_lease（全部省略，皆 ``None``）則完全不受影響，維持既有相容
+    行為正常完成。"""
+    actor, x, _ = stores
+    tenant = x["store"]
+    new_owner = dict(actor_kind="EMPLOYEE", actor_id=actor)
+    now = "2026-12-22T00:00:00+00:00"
+    bogus_thread, bogus_attempt = ref(x, uid()), ref(x, uid())
+
+    before_case = case_repository.get_case(conn, tenant_id=tenant, case_id=x["case"])
+    before_work = work_repository.get_work(conn, tenant_id=tenant, work_id=x["work"])
+
+    with pytest.raises(PermissionError):
+        engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
+            new_owner=new_owner, reason="inbox", now=now,
+            expected_thread=bogus_thread, expected_attempt=bogus_attempt, expected_epoch=1)
+    # 只傳 expected_epoch（其餘省略）同樣必須拒絕——不是只有三者同時給出才核對。
+    with pytest.raises(PermissionError):
+        engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
+            new_owner=new_owner, reason="inbox", now=now, expected_epoch=1)
+
+    # 拒絕時不得變動 Work 或 Case——沒有走到任何寫入分支。
+    assert case_repository.get_case(conn, tenant_id=tenant, case_id=x["case"]) == before_case
+    assert work_repository.get_work(conn, tenant_id=tenant, work_id=x["work"]) == before_work
+
+    # 未傳 expected_lease：既有無租約相容路徑維持不變，正常完成接手與交還。
+    taken = engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
+        new_owner=new_owner, reason="inbox", now=now)
+    assert taken["owner_revision"] == 1
+
+    with pytest.raises(PermissionError):
+        engine.return_work_to_ai(lambda: db.connect(app_database_url), tenant_id=tenant, case_id=x["case"],
+            work_id=x["work"], ai_owner=dict(actor_kind="AI_AGENT", actor_id=uid()),
+            source_reader=lambda: {"price": 100}, ai_proposal={"price": 100}, now=now, actor_id=actor,
+            expected_thread=bogus_thread, expected_attempt=bogus_attempt, expected_epoch=1)
+
+    result = engine.return_work_to_ai(lambda: db.connect(app_database_url), tenant_id=tenant, case_id=x["case"],
+        work_id=x["work"], ai_owner=dict(actor_kind="AI_AGENT", actor_id=uid()),
+        source_reader=lambda: {"price": 100}, ai_proposal={"price": 100}, now=now, actor_id=actor)
     assert result["owner_revision"] == 2
