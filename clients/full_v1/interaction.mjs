@@ -5,13 +5,103 @@ const sessionError = error => [401, 403].includes(error.status) ||
   ['SESSION_INVALID', 'SCOPE_DENIED'].includes(error.code);
 const scoped = new Set(['conversation', 'voice', 'traveler', 'quote', 'package', 'aftercare',
   'work', 'decision', 'plan', 'outcomes', 'knowledge', 'source', 'relationships',
-  'notifications', 'link', 'travelerWork']);
+  'notifications', 'link', 'travelerWork', 'thread', 'threadAudio', 'threadCitations', 'threadReceipts']);
 const list = values => Array.isArray(values) && values.length && values.every(text);
 function decisionInfo(value) {
   check(text(value?.reason) && text(value.evidence_summary) && list(value.options?.map(o => o.option_id)) &&
     value.options.every(o => text(o.description)) &&
     new Set(value.options.map(o => o.option_id)).size === value.options.length, 'INCOMPLETE_DECISION');
   return value;
+}
+
+// thread 的 claim/release/reply/transfer 沒有伺服器端 verify/reconcile 動作，也沒有 resolved_key；
+// 只能用操作本身已經是永久事實的欄位核對。回傳三種形狀之一：
+// - 'RESOLVED'：強證據（append-only 的事件 id 命中），單次讀到即可立即解除，因為這類事實一旦
+//   出現不會再消失。
+// - { weak: 'RESOLVED' | 'CLEARED', owner }：弱證據（claim／release 只能比對 owner_epoch／state
+//   的形狀，無法比對是否真的是本人——/v1/context 不含 actor_id，見已知缺口；reply 的「查無事件」
+//   也只能證明「目前還沒看到」，不能證明「以後也不會出現」，因為逾時的原請求可能稍後才真正落地）。
+//   這類結果只在同一個方向、且 header.ownership.owner.id 也相同，連續被兩次重整各自獨立重新讀取
+//   後才生效，避免「剛好重整時原請求還在路上」被誤判為確定結果；任何一次重整改變了方向或 owner
+//   ——owner 不同代表這兩次觀察到的不是同一個租約轉移（例如相同 Case/Work 下別人先一步取得或
+//   釋放了租約，只是恰好造成一模一樣的 owner_epoch／state 轉移形狀；見 thread-workbench.mjs 的
+//   continuationApplied 說明），不能把它們湊成「同一次操作的兩次確認」。同一個方向下 owner
+//   真的換過人之後，不是單純重置計數讓它可以在新 owner 底下重新累積——那個新 owner 之後自己
+//   再怎麼連續穩定，都只證明「那個新 owner 的轉移」穩定了，不能反過來證明是我們原本那次操作
+//   生效，兩者是不相干的兩次租約轉移；見 confirmWeak() 的 ownerConflict，一旦在同一個方向下
+//   真的換過人就永久停在查核中，不會再因為新 owner 穩定而誤判歸位（方向本身翻轉時 owner 本來
+//   就該換人，例如 claim 從「看起來未套用」翻成「看起來已完成」，不算衝突，見 confirmWeak()
+//   的 sameDirection）。owner 仍然只是用來偵測「兩次觀察其實不是同一回事」的一致性檢查，
+//   不是身分核對（沒有 actor_id 可核對是不是本人）：若 owner 從第一次觀察開始就已經穩定、從未
+//   真的改變過，目前仍無法分辨這是本次操作真的生效、還是別人剛好也取得了同一個轉移形狀且一樣
+//   穩定——這個函式本身仍只比對「兩次觀察彼此是否一致」，不是身分核對，不因為 /v1/context
+//   現在已經回傳 actor_id 就改變行為（身分核對是額外的服務層契約，見下方）。/v1/context 現在
+//   已回傳 actor_id，services/application/threads.py 也新增了 lease-evidence／transfer-evidence
+//   兩個可核對原操作與本次連線 session 已授權 actor 的唯讀端點；呼叫端（thread-workbench.mjs）
+//   在這個弱證據機制之外另外主動呼叫該端點取得更快、更可信的結果後，呼叫既有 forget() 解除卡住
+//   的查核——這個函式本身維持不變，繼續作為該端點不可用或未驗證時的既有備援，不是相容旁路。但無論
+//   重整幾次，任何有限次數的輪詢都無法排除「原請求比這些輪詢全部加起來還慢」的可能——這是這個
+//   機制本身承認的殘留機率，不能靠加大次數徹底消除。真正讓「之後允許重送」安全的不是這個輪詢
+//   機制本身，是 Interaction#lastAttempt：重送同一份內容時沿用同一把 Idempotency-Key，即使原
+//   逾時請求其實稍後才真正落地，伺服器既有的鍵去重（claim／release 的 'replayed event'、reply 的
+//   'duplicate reply'，均為 409）也只會讓重送拿到一個乾淨的衝突通知，不會造成兩筆真正的事件。
+// - undefined：維持既有 verify/reconcile 攔阻——transfer 永遠回傳 undefined。
+//   sessions[].connection_status 只反映「目前是否接通」，不區分這是轉接前就存在的既有接通，
+//   還是本次轉接造成的結果（services/conversations/timeline_projection.py 的 connection_evidences
+//   是逐 session、不是逐次轉接嘗試），用它來判斷「這次轉接是否成功」會在暖轉接（轉接一個本來就
+//   已接通的 session）時把轉接前既有的接通誤判為本次轉接的證據。查明只能到「沒有可歸因於這次
+//   嘗試的收據」為止，維持卡住，不得只靠猜測解除。transfer-evidence（services/application/
+//   threads.py 新增，核對逐次轉接嘗試本身，不是 session 目前是否接通）已接通，但只在
+//   thread-workbench.mjs 以真人明確點擊「查核轉接結果」時呼叫，不是這裡被動解除——transfer
+//   本身沒有 Idempotency-Key 可重送（services/application/threads.py 的 _COMMANDS["transfer"]
+//   不要求 key），重送語意與 claim／release／reply 不同，這個函式繼續維持卡住，交由畫面另外
+//   呈現查核結果，不在這裡自動解除 #pending。
+function threadReconciliation(pending, data) {
+  const ownership = data?.header?.ownership;
+  if (!ownership) return undefined;
+  if (pending.action === 'reply') {
+    return data.events?.some(e => e.event_id === pending.key) ? 'RESOLVED' : { weak: 'CLEARED' };
+  }
+  if (pending.action === 'transfer') return undefined;
+  const epoch = pending.body?.expected_epoch;
+  if (!Number.isSafeInteger(epoch)) return undefined;
+  const owner = ownership.owner?.id;
+  if (pending.action === 'claim') {
+    if (ownership.owner_epoch === epoch + 1 && ownership.state === 'HUMAN_ACTIVE') return { weak: 'RESOLVED', owner };
+    if (ownership.owner_epoch === epoch && ownership.state !== 'HUMAN_ACTIVE') return { weak: 'CLEARED', owner };
+  }
+  if (pending.action === 'release') {
+    if (ownership.owner_epoch === epoch + 1 && ownership.state === 'AI_RESUME_PENDING') return { weak: 'RESOLVED', owner };
+    if (ownership.owner_epoch === epoch && ownership.state === 'HUMAN_ACTIVE') return { weak: 'CLEARED', owner };
+  }
+  return undefined;
+}
+
+// 弱證據需要連續兩次方向一致、且 owner 也一致的重整才算數；任何一次改變方向或 owner 都代表上一次
+// 的觀察只是過渡態（或根本是另一次無關的租約轉移），重置計數，不能湊成「同一次操作的兩次確認」。
+//
+// Codex 十輪獨審重現：owner 曾經真的改變過（同一個方向下，從已經記過的某個值換成另一個不同的
+// 值，不是從 undefined 換成第一個候選值，也不是方向本身翻轉——方向翻轉時 owner 本來就該換成
+// 另一個人，例如 claim 從「看起來未套用」翻成「看起來已完成」，前者的 owner 是我們接手前的
+// AI／原本人，後者才是我們自己，兩者不同是預期中的事，不是衝突）之後，若新 owner 自己之後又
+// 連續兩次穩定，單純重置計數、讓它重新累積，仍會被判定成弱 RESOLVED——但這個「穩定」只證明
+// 新 owner 自己那次轉移穩定了，不能反過來證明是我們原本送出的那次操作生效（兩者是完全不相干
+// 的兩次租約轉移，只是形狀恰好相同）。一旦在同一個方向下觀察到真正的 owner 改變，這筆 pending
+// 永久標記 ownerConflict：不論之後任何 owner 再怎麼穩定，都不再視為我們這次操作的確認，持續
+// 停在查核中，不自動歸位（也不清除——人工輸入與查核入口仍保留）。這不是身分核對本身（仍然
+// 沒有 actor_id 可比對是不是本人，見已知缺口），只是不再把「事後證明我們的確認窗口已被打斷」
+// 這件事忘記，寧可永久查核也不能悄悄冒充成功。
+const THREAD_WEAK_CONFIRMATIONS = 2;
+function confirmWeak(pending, outcome) {
+  if (!outcome || typeof outcome !== 'object') return { settled: outcome, pending: { ...pending, weak: undefined, owner: undefined, confirmed: 0, ownerConflict: false } };
+  const sameDirection = pending.weak === outcome.weak;
+  const ownerConflict = pending.ownerConflict || (sameDirection && pending.owner !== undefined && pending.owner !== outcome.owner);
+  const sameObservation = !ownerConflict && sameDirection && pending.owner === outcome.owner;
+  const confirmed = sameObservation ? pending.confirmed + 1 : 1;
+  if (!ownerConflict && confirmed >= THREAD_WEAK_CONFIRMATIONS) {
+    return { settled: outcome.weak, pending: { ...pending, weak: undefined, owner: undefined, confirmed: 0, ownerConflict: false } };
+  }
+  return { settled: undefined, pending: { ...pending, weak: outcome.weak, owner: outcome.owner, confirmed, ownerConflict } };
 }
 
 function projection(group, result, context) {
@@ -38,6 +128,38 @@ export class Interaction {
   #history = [];
   #drafts = new Map();
   #pending = new Map();
+  // thread 的 claim／release／reply／transfer 送出逾時後，若畫面判定（無論對或錯）原請求
+  // 「看起來還沒套用」而允許重送，重送仍可能剛好追上原逾時請求稍後才真正落地——這是
+  // threadReconciliation／confirmWeak 本身承認無法排除的殘留機率（見該函式註解），不能靠
+  // 加大確認次數徹底消除（任何有限次數的重整都無法排除「原請求比這些重整全部加起來還慢」）。
+  // 真正能讓「重送」本身安全的辦法，是重送時沿用同一個 Idempotency-Key，而不是每次都換一把新
+  // 的：伺服器對 claim／release（services/conversations/ownership.py:apply_thread_event 的
+  // `payload->>'event_id'=key` 比對，命中即拋 ValueError('replayed event')→409）與 reply
+  // （services/application/threads.py:reply() 的 `any(e["event_id"]==key for e in history)`，
+  // 命中即拋 ValueError('duplicate reply')→409）都已經用這把鍵做去重；只要重送沿用同一把鍵，
+  // 「原請求其實稍後才真正落地」最壞只會讓重送拿到一個乾淨的 409（提示重新查核），不會造成
+  // 兩筆真正的租約事件或回覆事件。只有送出內容（action／body）與上一次完全相同才重用；
+  // 使用者換了動作或欄位內容視為新的意圖，重新產生一把鍵。
+  //
+  // 這把記憶必須撐過「同一個已驗證登入底下」的任何中途事件，否則安全網本身會被戳破：
+  // - 鍵依 (resource, action, body) 存放，不是單一 resource 一格、也不是只記「最近一次」——
+  //   同一個 thread 上插入另一種動作（例如 reply 卡住查核時又送 transfer），或插入同一動作
+  //   但不同內容的另一次送出（例如 reply 卡住查核解除後先送了別的內容），都不會蓋掉前一份
+  //   內容自己的鍵；之後只要再送出完全相同的內容，無論中間插入過什麼，都能找回原本那把鍵，
+  //   不會因為查表只比對「最近一次」而把「原逾時請求其實還在路上、現在重送同一份內容」誤判成
+  //   全新意圖，讓原請求與重送變成兩筆真正的事件。
+  // - 只在真正的身分終止（logout／revoke）才清空；#reset() 本身（連線中、切店開始時）不清，
+  //   否則切店失敗、回退原身分後，原本卡住的動作會因為記憶被清空而在重送時換成新鍵，讓「原請求
+  //   稍後才真正落地」與「重送」變成兩筆真正的事件——這正是安全網要防的事。resource 鍵名本身
+  //   已經內含登入身分（owner／tenant_id／subject_kind），不同身分不會撞到同一把鍵，故不需要
+  //   另外在識別別人身分時清空。
+  // - 一旦這把鍵對應的結果被確定（直接送出就成功拿到 receipt，或 CHECK_ORIGINAL 期間查核出
+  //   RESOLVED——不論強證據單次命中、還是弱證據連續兩次確認），立刻淘汰這把鍵（見 submit()
+  //   與 #load() 對應的刪除呼叫）：這個結果已經確定發生過，往後再送出一模一樣的內容是真人
+  //   主動選擇要再說一次同樣的話／再做一次同樣的操作，是全新的意圖，必須換一把新鍵讓伺服器
+  //   當成新事件，不能被誤判成「原請求的重送」而沿用舊鍵、被伺服器的鍵去重擋成 409 或合併成
+  //   同一筆事件。只有確定為 CLEARED（弱證據、不能排除原請求晚到）才繼續保留這把鍵不淘汰。
+  #lastAttempt = new Map();
   #approval;
   #serial = 0;
   #state = { phase: 'SIGNED_OUT', actions: [] };
@@ -53,13 +175,17 @@ export class Interaction {
     this.#state = { phase, actions: [] };
   }
 
+  // 身分真正終止（使用者主動登出，或伺服器撤權）才清空重送記憶；switchStore／connect 走的
+  // #reset() 不清——見 #lastAttempt 宣告處的說明，否則會戳破重送安全網。
   logout() {
     this.#drafts.clear();
+    this.#lastAttempt.clear();
     this.#reset('SIGNED_OUT');
   }
 
   revoke() {
     this.#drafts.clear();
+    this.#lastAttempt.clear();
     this.#reset('DENIED');
   }
 
@@ -150,6 +276,30 @@ export class Interaction {
     return this.#load(this.#state.route);
   }
 
+  // 某些群組（例如 work 的 take-over／return-to-ai）伺服器沒有任何欄位能回報「這次動作到底有
+  // 沒有生效」（見 thread-workbench.mjs 的已知缺口說明），一旦 #pending 被標成 unknown 就只能
+  // 靠 verify／reconcile 解除——work 群組根本沒有這兩個動作，會永遠卡住，連帶擋住這個資源
+  // 之後任何動作（不分哪一種，見 #resource()：鍵只到 group／id，不分動作）。
+  // 這個方法只給應用層在「已經透過 Interaction 自己的查核機制以外的管道，獨立確定了這次動作
+  // 的結果」時使用（例如重讀另一個關聯資源的狀態間接證實），用來明確釋放卡住的 #pending；
+  // 不能無條件呼叫——那會戳破 CHECK_ORIGINAL 本身要擋的安全網，必須先握有確切結果才能呼叫。
+  forget(route) {
+    check(this.#session && text(route.group) && Object.hasOwn(groups, route.group), 'INVALID_ROUTE');
+    this.#pending.delete(JSON.stringify([...this.#session.identity, route.group, route.id]));
+  }
+
+  // 讓沒有經過 Interaction 自己路由的外部唯讀查核呼叫（lease-evidence／transfer-evidence，
+  // 見 thread-workbench.mjs）在拿到 401／403（SESSION_INVALID／SCOPE_DENIED）時，能走同一套
+  // 既有的身分終止轉換（#fail() 的 EXPIRED／DENIED 分支，會清空 #session／#history／#pending
+  // 等所有受限資料），不必在呼叫端另外複製一份判斷邏輯，也不會在不同呼叫點漏掉某一種狀態。
+  // 回傳是否已經處理；其餘錯誤（逾時、5xx、網路）不屬於身分終止，回傳 false，由呼叫端自行
+  // 決定要不要維持查核中並允許重試——不是每個外部查核失敗都要終止整個登入。
+  invalidateOn(error) {
+    if (!this.#session || !sessionError(error)) return false;
+    this.#fail(error);
+    return true;
+  }
+
   async #load(route, focus) {
     const token = ++this.#serial;
     const { api, context } = this.#session;
@@ -162,10 +312,29 @@ export class Interaction {
       if (result.confirmation) this.#approval = result.confirmation;
       this.#state = { route, focus, ...view };
       const resource = this.#resource();
-      const pending = this.#pending.get(resource);
-      if (pending?.unknown && result.resolved_key === pending.key) {
-        this.#pending.delete(resource);
-        return;
+      let pending = this.#pending.get(resource);
+      if (pending?.unknown) {
+        const outcome = result.resolved_key === pending.key ? 'RESOLVED' :
+          route.group === 'thread' ? threadReconciliation(pending, result.data) : undefined;
+        if (outcome === 'RESOLVED') {
+          this.#pending.delete(resource);
+          // 確定生效（強證據）：未來重送同一份內容是全新的意圖，不能沿用這把已經解決的鍵——
+          // 見 #lastAttempt 宣告處的說明，CLEARED（弱證據、可能晚到）才需要保留。
+          this.#lastAttempt.delete(JSON.stringify([resource, pending.action, pending.body]));
+          return;
+        }
+        const { settled, pending: next } = confirmWeak(pending, outcome);
+        if (settled === 'RESOLVED' || settled === 'CLEARED') {
+          this.#pending.delete(resource);
+          // 弱證據（claim／release）的 RESOLVED 刻意不淘汰鍵：body 帶的 expected_epoch 一旦真的
+          // 生效就會往前推進，同一個 expected_epoch 之後只可能是同一次嘗試的字面重送，不是真人
+          // 有意識選擇再做一次同樣的操作——繼續沿用鍵，讓伺服器既有的鍵去重擋下，不產生第二筆
+          // 租約事件。只有 reply 的強證據 RESOLVED（見上面的分支）才代表真人確認後選擇再送一次
+          // 一模一樣的文字也是全新意圖，才需要淘汰。
+          return;
+        }
+        pending = next;
+        this.#pending.set(resource, pending);
       }
       if (pending) {
         this.#state.actions = pending.unknown ? view.actions.filter(a => ['verify', 'reconcile'].includes(a)) : [];
@@ -219,8 +388,16 @@ export class Interaction {
     const previous = this.#pending.get(resource);
     check(!previous || (previous.unknown && ['verify', 'reconcile'].includes(action)), 'CHECK_ORIGINAL');
     const draft = this.#draftKey(action);
-    const command = { action, body, version, key: crypto.randomUUID() };
-    const pending = { action, key: command.key };
+    // 重送同一個 thread 動作、同一份內容時沿用上一次用過的 Idempotency-Key（見 #lastAttempt
+    // 宣告處的說明），讓伺服器既有的鍵去重擋下任何可能的重複效果；動作或內容一變就是新的
+    // 意圖，換發新鍵。鍵依 (resource, action, body) 存放，不是只記「最近一次」——插入另一種
+    // 動作、或插入同一動作但不同內容的另一次送出，都不會蓋掉這份內容自己的記憶。
+    const attemptKey = JSON.stringify([resource, action, body]);
+    const remembered = route.group === 'thread' ? this.#lastAttempt.get(attemptKey) : undefined;
+    const key = remembered ? remembered.key : crypto.randomUUID();
+    const command = { action, body, version, key };
+    if (route.group === 'thread') this.#lastAttempt.set(attemptKey, { key });
+    const pending = { action, key: command.key, body };
     this.#pending.set(resource, pending);
     const current = ++this.#serial;
     this.#state = { route, data, version, phase: 'SUBMITTING', actions: [], pending };
@@ -229,6 +406,9 @@ export class Interaction {
       check(object(receipt), 'INVALID_RESPONSE');
       if (previous) this.#pending.set(resource, previous);
       else this.#pending.delete(resource);
+      // 這次送出直接成功、完全沒有經過 CHECK_ORIGINAL——確定發生過，淘汰這把鍵（見 #lastAttempt
+      // 宣告處的說明），下一次送出同樣內容是全新的意圖。
+      this.#lastAttempt.delete(attemptKey);
       if (current !== this.#serial) return;
       ++this.#serial;
       if (action === 'request-decision') {

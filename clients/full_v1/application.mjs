@@ -106,6 +106,24 @@ export function application(fetchSession, domains = {}) {
             if (group === 'voice') actions.push(data.voice.at(-1)?.status === 'ACTIVE' ? 'end' : 'call');
           }
           return { data, actions, version: String(data.revision), view_state: data.view_state };
+        case 'thread': {
+          // FV1-INTERACTION-TIMELINE：受管入口禁止 query，見 specs/full_v1/application/README.md。
+          check(!Object.keys(query).length, 'UNSUPPORTED_FILTER');
+          data = await request('threads/' + segment(id) + '/timeline');
+          check(data.header?.tenant_id === context.tenant_id, 'INVALID_RESPONSE');
+          if (canWrite) actions = ['claim', 'release', 'reply', 'transfer'];
+          return { data, actions, version: String(data.header.revision), view_state: data.view_state };
+        }
+        // 唯讀分支：伺服器既有 _READS（audio／citations／receipts）本卡才接線，用於分層錄音存取、
+        // 引用與送達收據呈現；不重算授權，直接轉發同一受管入口的既有唯讀動作。
+        case 'threadAudio':
+        case 'threadCitations':
+        case 'threadReceipts': {
+          check(!Object.keys(query).length, 'UNSUPPORTED_FILTER');
+          const action = { threadAudio: 'audio', threadCitations: 'citations', threadReceipts: 'receipts' }[group];
+          data = await request('threads/' + segment(id) + '/' + action);
+          return { data, actions: [], view_state: 'READY' };
+        }
         case 'partner': data = await request('partner/workbench/query', query); break;
         case 'travelerWork': data = await request('traveler/works/' + segment(id)); break;
         case 'home':
@@ -149,7 +167,12 @@ export function application(fetchSession, domains = {}) {
       const domain = domains[route.group];
       if (route.group !== 'traveler') requireAccess(context, 'MERCHANT_USER', 'workbench:write');
       if (domain) return domain.command(route, command);
-      const headers = { 'Idempotency-Key': key };
+      // 唯讀核對動作（lease-evidence／transfer-evidence）不經過 Interaction.submit()，沒有
+      // Idempotency-Key 可帶（本身不是會寫入或觸發操作的命令，不需要去重）；key 為 falsy 時
+      // 不送出這個標頭，不送出字面 "undefined"。
+      const headers = key ? { 'Idempotency-Key': key } : {};
+      // claim／release／reply／transfer 都打同一個受管入口，session_id／expected_epoch 等欄位已由 forms.validate 核對。
+      if (route.group === 'thread') return request('threads/' + segment(route.id) + '/' + action, body, headers);
       if ((route.group === 'traveler' && action === 'accept') ||
           (route.group === 'decision' && action === 'choose')) {
         const customer = action === 'accept';

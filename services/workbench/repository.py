@@ -829,6 +829,9 @@ class PostgresWorkbenchRepository:
         reason: str,
         now: str,
         at_takeover_snapshot: dict[str, Any] | None = None,
+        expected_thread: dict[str, Any] | None = None,
+        expected_attempt: dict[str, Any] | None = None,
+        expected_epoch: int | None = None,
     ) -> dict[str, Any]:
         with self.short_tx(tenant_id) as conn:
             res = engine.take_over_work(
@@ -840,6 +843,9 @@ class PostgresWorkbenchRepository:
                 reason=reason,
                 now=now,
                 at_takeover_snapshot=at_takeover_snapshot,
+                expected_thread=expected_thread,
+                expected_attempt=expected_attempt,
+                expected_epoch=expected_epoch,
             )
             if res.get("work") is not None:
                 res["work"] = _work_to_wire(res["work"])
@@ -861,6 +867,9 @@ class PostgresWorkbenchRepository:
         source_reader: Callable[[], dict[str, Any]],
         ai_proposal: dict[str, Any],
         now: str,
+        expected_thread: dict[str, Any] | None = None,
+        expected_attempt: dict[str, Any] | None = None,
+        expected_epoch: int | None = None,
     ) -> dict[str, Any]:
         return engine.return_work_to_ai(
             self._connection_factory,
@@ -872,6 +881,9 @@ class PostgresWorkbenchRepository:
             ai_proposal=ai_proposal,
             now=now,
             actor_id=self._actor_id,
+            expected_thread=expected_thread,
+            expected_attempt=expected_attempt,
+            expected_epoch=expected_epoch,
         )
 
     def process_inbound_event(self, **kwargs) -> dict[str, Any]:

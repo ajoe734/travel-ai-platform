@@ -463,6 +463,9 @@ class WorkbenchService:
         reason: str,
         now: str,
         at_takeover_snapshot: dict[str, Any] | None = None,
+        expected_thread: dict[str, Any] | None = None,
+        expected_attempt: dict[str, Any] | None = None,
+        expected_epoch: int | None = None,
     ) -> dict:
         self._require_work(tenant_id, work_id)
         return self._repo.take_over(
@@ -473,6 +476,9 @@ class WorkbenchService:
             reason=reason,
             now=_utc_iso(now),
             at_takeover_snapshot=at_takeover_snapshot,
+            expected_thread=expected_thread,
+            expected_attempt=expected_attempt,
+            expected_epoch=expected_epoch,
         )
 
     def assert_ai_reply_allowed(self, tenant_id: str, *, case_id: str, request_owner_revision: int) -> bool:
@@ -490,6 +496,9 @@ class WorkbenchService:
         source_reader: Callable[[], dict[str, Any]],
         ai_proposal: dict[str, Any],
         now: str,
+        expected_thread: dict[str, Any] | None = None,
+        expected_attempt: dict[str, Any] | None = None,
+        expected_epoch: int | None = None,
     ) -> dict:
         self._require_work(tenant_id, work_id)
         return self._repo.return_to_ai(
@@ -500,6 +509,9 @@ class WorkbenchService:
             source_reader=source_reader,
             ai_proposal=ai_proposal,
             now=_utc_iso(now),
+            expected_thread=expected_thread,
+            expected_attempt=expected_attempt,
+            expected_epoch=expected_epoch,
         )
 
     def process_inbound_event(self, **kwargs) -> dict:
