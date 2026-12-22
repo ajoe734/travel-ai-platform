@@ -102,7 +102,8 @@ def transition_lease(current, event: LeaseEvent, *, tenant_id: str, now: str,
             raise ValueError("resume evidence")
         result.update(state="AI_ACTIVE", owner=event.actor, handoff_attempt=None,
                       accepted_evidence=None, connected_evidence=None)
-    elif kind == "EXPIRE" and state != "SUSPENDED":
+    elif kind == "EXPIRE":
+        # 是否到期已由 _check_event_epoch 核對。停用期限也過期時，以新期限再次停用，之後才能關閉。
         result.update(state="SUSPENDED", expires_at=event.suspended_until)
     elif kind == "SUSPEND" and state != "SUSPENDED":
         result.update(state="SUSPENDED")

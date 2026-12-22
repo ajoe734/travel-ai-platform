@@ -466,10 +466,11 @@ python3 scripts/validate_repository.py
 2. **核對歷史。** 依租戶比對 `reply_lease` 與 `outbox_event`，確認租約列與 `Thread.LeaseEvent` 等於備份當下。內容不符時停止，不要先停用租約。
 3. **以資料庫時鐘判定到期。** 在 `store_transaction` 內用 `locked_lease` 讀每條 Thread 的最新租約，與 `database_now` 比較。不要使用操作者電腦或應用主機的時間，也不要只看 `state`。
 4. **未到期者不動。** 期限前送出的 EXPIRE 會以 `expiry fence` 拒絕。這些 Thread 依 DEV-18 的 epoch 規則接續。
-5. **到期者單次停用。** 由可信服務以 `apply_thread_event` 送出 EXPIRE，`expected_epoch` 與 `attempt` 取自剛讀到的租約，`event_id` 使用新值，並指定 `suspended_until`。這個期限要涵蓋後續人工處理所需時間，理由見下方限制。
-6. **遇拒先重讀。** `expiry fence` 可能表示另一個程序已完成停用。以新連線重讀租約，已是 `SUSPENDED` 就停止，不要改用新 epoch 重送。
+5. **到期者單次停用。** 由獲授權的人員以 `POST /v1/threads/{thread_id}/expire` 送出，`expected_epoch` 取自剛讀到的租約，`Idempotency-Key` 使用新的 UUID，並指定含時區的 `suspended_until`。這個期限要涵蓋後續人工處理所需時間。attempt 與操作人由伺服器填入。
+6. **遇拒先重讀。** HTTP 409 可能表示另一個程序已完成停用。重讀 `timeline` 的 `header.ownership`，已是 `SUSPENDED` 且 `expires_at` 尚未到期就停止，不要改用新 epoch 重送。
 7. **核對結果。** 每條 Thread 應只增加一列租約及一筆 `Thread.LeaseEvent`，epoch 加一，owner、交接 attempt 與認領證據保留，且沒有新的 `Conversation.CustomerReplyRequested`。
-8. **處理完成後關閉。** 在 `suspended_until` 之前以 CLOSE 關閉。需要繼續服務的旅客交由人員以既有流程聯繫。
+8. **處理完成後關閉。** 在 `suspended_until` 之前以 `POST /v1/threads/{thread_id}/close` 關閉。需要繼續服務的旅客交由人員以既有流程聯繫。
+9. **停用期限也過期時再停用。** 逾期的 `SUSPENDED` 不能直接關閉。先確認資料庫時鐘已越過 `suspended_until`，再以目前 epoch、新的 `Idempotency-Key` 與新的未來期限重做第 5 至第 7 步，然後在新期限內關閉。
 
 不要改寫或刪除既有租約列、延長 `expires_at`、停用觸發器或調整資料庫時鐘，讓到期租約恢復可用。
 
@@ -503,10 +504,64 @@ python3 scripts/validate_repository.py
 
 - 本機沒有 PostgreSQL，兩個新案例只完成收集，執行時均略過。資料庫行為須以同版 hosted `db-repository-tests` 的結果為準。
 - 本機 `tests/full_v1/ops` 與 `test_ownership.py` 共 210 通過，`python3 scripts/validate_repository.py` 退出 0。
-- **停用後沒有重新啟用路徑。** `SUSPENDED` 只驗證到可以 CLOSE，REQUEST 與 RESUME 均遭拒。本卡沒有新增恢復流程。
-- **停用期限也會過期。** 超過 `suspended_until` 後，CLOSE 以 `expired lease` 拒絕，再次 EXPIRE 以 `illegal lease transition` 拒絕，現行入口無法再變更這條 Thread。是否補上處理方式由母卡與 `services/conversations` 的負責人決定。
-- **沒有現成的操作入口。** `apply_thread_event` 支援 EXPIRE 與 CLOSE，但現行服務、排程與工作台都沒有送出這兩種事件的呼叫端。上述第 5 與第 8 步目前只在測試中執行過，正式使用前須先由母卡決定入口與授權。
+- **停用後沒有重新啟用路徑。** `SUSPENDED` 只能在到期後再次停用，或在期限內關閉，REQUEST 與 RESUME 均遭拒。沒有恢復 AI 的流程。
+- 停用期限過期後的處理與操作入口由 [DEV-20](#fv1-recovery-canary-dev-20逾期停用的再停用關閉與操作入口) 補上。
 - 認領證據、身分證明與渠道均為合成資料。真實渠道、現場放量及正式環境還原均未執行。
+
+### 本卡接回位置
+
+合併後將 merge SHA 與同版 `db-repository-tests` 工作接回母卡 `FV1-RECOVERY-CANARY` 的 `recovery_drill` 證據。母卡的三項驗收另行收證，本卡不代為完成。
+
+## FV1-RECOVERY-CANARY-DEV-20　逾期停用的再停用、關閉與操作入口
+
+本卡基線為 `ad96adb7473d11eb53318f9ab05046ad96d90129`。查核 `20d55580c830a55f6616b92825ba7850fe0ca8d8` 的 UCV-04、UCV-12 與 ADR 0007 至 0009，沒有禁止再次停用的條文。ADR 0009 決策 7 要求控制權變更後舊 AI 回覆失效，本卡沿用同一 epoch 規則。
+
+- [transition_lease](../../services/conversations/ownership.py) 的 EXPIRE 分支不再排除 `SUSPENDED`。到期判斷、epoch 比對、事件去重與 `append_lease` 均沿用，`check_lease` 與 migration 未改。
+- [threads.py](../../services/application/threads.py) 新增 `expire` 與 `close` 兩個 POST 動作，契約見[應用 README](../../specs/full_v1/application/README.md)。操作步驟見上方 [DEV-19](#fv1-recovery-canary-dev-19還原後遇到到期租約的攔截與停用) 的第 5 至第 9 步。
+
+### 授權與操作界線
+
+- 部署端的 `authorize` 會收到動作名稱 `expire` 或 `close`。只有明確回傳 `True` 才會執行，程式沒有預設授予任何人。放行名單由母卡決定。
+- `close` 只接受 `SUSPENDED`。服務中的對話不能由此入口關閉，`expire` 也只處理已到期的租約。
+- 沒有排程或自動停用，每次都由人員送出。同一 `Idempotency-Key` 重送會得到 409，不會重複寫入。
+
+### 驗收與證據對照表
+
+「還原案例」為 [test_owner_lease_expiry_restore.py](../../tests/db/full_v1_recovery/test_owner_lease_expiry_restore.py) 的 `test_expired_suspension_resuspends_once_then_closes`。「HTTP 案例」為 [test_thread_http.py](../../tests/db/full_v1_application/test_thread_http.py) 的 `test_expired_suspension_http_resuspend_and_close`。兩者都在 PostgreSQL 執行，等待資料庫時鐘越過期限。「單元案例」為 [test_ownership.py](../../tests/full_v1/conversations/test_ownership.py) 與 [test_threads.py](../../tests/full_v1/application/test_threads.py) 的新增案例。
+
+| 驗收項 | 案例 | 核對內容 |
+| --- | --- | --- |
+| 1. 再次停用後可關閉 | 還原、HTTP、單元案例 | 三種原狀態的租約逾期停用後各再停用一次。epoch 加一，owner、交接 attempt 與認領證據不變，隨後關閉 |
+| 2. 時間與終止狀態 | 還原、單元案例，`test_lease_expired_during_downtime_rejects_replies_and_handoffs` 末段 | 未到期為 `expiry fence`，新期限已過為 `expired lease`，逾期直接關閉為 `expired lease`，CLOSED 到期後為 `closed` |
+| 3. 併發、重播與隔離 | 還原、HTTP 案例 | 兩條獨立連線同時送出，一筆成立，另一筆遭拒，只新增一列租約與一筆 `Thread.LeaseEvent`。重播、舊 epoch 與跨租戶事件遭拒，內容不變 |
+| 4. AI 維持靜默 | 還原、HTTP 案例，`queue_customer_reply`、`commit_ai_reply` | 再停用前後及關閉後，各 epoch 的 AI 回覆均遭拒，`Conversation.CustomerReplyRequested` 為零筆 |
+| 5. HTTP 授權與輸入 | HTTP、單元案例 | 未授權為 403 且租約與 outbox 不變。其他動作的授權不能代替。欄位、時區或鍵不符為 400，舊 epoch 為 409，`close` 對六種非停用狀態為 409 |
+| 6. 操作人 | HTTP、單元案例 | `Thread.LeaseEvent` 的 actor 等於登入人員。請求帶入 `actor` 或 `tenant_id` 為 400 |
+| 7. 文件 | 本手冊、[handoff.md](../../specs/full_v1/conversations/handoff.md)、應用 README | 移除無法再停用及沒有入口的說明，保留停用後不能恢復 AI 的限制 |
+| 8. 修正前後與同版檢查 | 全部新增案例 | 見下方。最終候選的 SHA、CI 與 Claude2 獨審以本卡 PR 及 handoff 為準 |
+
+```bash
+python -m pytest -q tests/full_v1/conversations/test_ownership.py \
+  tests/full_v1/application/test_threads.py tests/full_v1/ops
+python -m pytest -v tests/db/full_v1_recovery/test_owner_lease_expiry_restore.py \
+  tests/db/full_v1_application/test_thread_http.py
+python3 scripts/validate_repository.py
+```
+
+第二道命令需要符合 DEV-19 隔離條件的 PostgreSQL 16 與 `ENG02_ADMIN_DATABASE_URL`，未設定時略過，略過不算通過。
+
+### 執行結果與限制
+
+| 版本 | 本機指定測試 | PostgreSQL 16 工作 |
+| --- | --- | --- |
+| 修正前：基線程式加新增測試 `3cfe480` | 15 失敗、233 通過，退出 1 | [51140702310](https://github.com/ajoe734/travel-ai-platform/actions/runs/51140702310/job/157935346661)，3 失敗、1328 通過、0 略過。再次 EXPIRE 得 `illegal lease transition`，HTTP `expire` 得 404 |
+| 修正後 `bbb3da2` | 248 通過，退出 0 | [51141027368](https://github.com/ajoe734/travel-ai-platform/actions/runs/51141027368/job/157936484518)，PostgreSQL 16.16，1331 通過、0 失敗、0 略過 |
+
+- 修正前失敗的三個資料庫案例是還原案例、HTTP 案例，以及末段改為新行為的 `test_lease_expired_during_downtime_rejects_replies_and_handoffs`。還原案例在修正後共核對 70 次拒絕，回覆為零筆。
+- 新增的輸入案例中，請求帶入 `actor` 與 `tenant_id` 的 `expire` 兩例在修正前已由既有檢查拒絕，用來確認新動作沒有繞過它。
+- `bbb3da2` 之後只補本手冊，程式與測試不變。
+- 本機沒有執行 PostgreSQL，資料庫結果以同版 hosted `db-repository-tests` 的逐案紀錄為準。
+- 登入、認領證據、身分證明與渠道均為合成資料。未部署，也未驗證正式環境的授權名單、真實渠道或現場放量。
 
 ### 本卡接回位置
 

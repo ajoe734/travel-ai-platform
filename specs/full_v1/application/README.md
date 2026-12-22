@@ -106,9 +106,18 @@ POST 另需 workbench:write。逐次核對據點、環境與資源授權。禁�
 | POST inbound | provider、payload、signature，文字可加 timestamp | 受管轉送者保留原 UTF-8 字串。provider 只選伺服器目錄。驗簽後寫入，commit 後 ACK。202 CREATED 或 DUPLICATE，409 CONFLICT 無 ACK |
 | POST turn | session_id | 共用 Agent，回傳草稿狀態、報價摘要、知識結果、交易收據或投遞觀察。伺服器重讀 Work、授權與版本。不得指定工具、批准或交易鍵 |
 | POST claim、release | expected_epoch | 另需 UUID Idempotency-Key。claim 以此查核該次 INBOX 或 PBX 證據。release 僅由本人交還至 AI_RESUME_PENDING，沿用既有工作台 return-to-ai 重讀 |
+| POST expire | expected_epoch、suspended_until | 另需 UUID Idempotency-Key。只停用已到期且未關閉的租約，停用期限也過期時可再次停用。suspended_until 須含時區並晚於資料庫時鐘。無時區或無效時間為 400，未到期、epoch 過舊或期限已過為 409。成功回 SUSPENDED 與新的 owner_epoch |
+| POST close | expected_epoch | 另需 UUID Idempotency-Key。只關閉停用期限內的 SUSPENDED，其他狀態為 409。停用期限已過時須先 expire。成功回 CLOSED，之後不再轉移 |
 | POST reply | expected_epoch、causation_id、text | UUID Idempotency-Key 即事件 ID。從來源事件及 PG 收件人決定目標，核對真人租約與聯繫同意。QUEUED 不表示已送達 |
 | POST transfer | session_id | 由有效語音路由及允許的目的地提出轉接。REQUESTED 不代表接通，待 gateway 回寫證據 |
 
 登入失效為 401，範圍或驗簽拒絕為 403，資料格式錯誤為 400，版本或操作衝突為 409，
 缺少能力為 422，傳輸中斷為 503。接收回應遺失時沿用原來源事件查核。投遞與交易的
 UNKNOWN、ACCEPTED 均須先查原收據。各狀態不自動推進為 Work 完成。
+
+expire 與 close 由部署端 `authorize` 依動作名稱逐次判定，未授權為 403 且不寫入。
+claim、release 等既有授權不包含這兩個動作，部署時須明確指定可執行的人員。
+操作人與租戶取自登入身分並寫入 `Thread.LeaseEvent` 的 actor，請求不得自行宣告。
+同一鍵重送為 409，不會重複寫入，也不會重播原回應。回應遺失時先以 timeline 重讀
+`header.ownership` 的狀態與 epoch，不要直接改用新 epoch 重送。lease-evidence 只查核
+CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口恢復 AI。

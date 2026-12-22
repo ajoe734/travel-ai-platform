@@ -2,6 +2,7 @@
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import timezone
 from uuid import UUID, uuid4
 
 from jsonschema import ValidationError
@@ -14,6 +15,7 @@ from db.repository import conversation_repository as repository, full_v1
 from services.conversations import agent, ownership, text
 from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
 from services.voice.errors import VoiceError
+from specs.full_v1.shared.thread_scope import _time
 from .thread_channels import SignedTextRoute
 from .http import Application, InvalidApplicationRequest, StaticSessionResolver, _HttpError
 
@@ -21,6 +23,8 @@ from .http import Application, InvalidApplicationRequest, StaticSessionResolver,
 _READS = {"timeline", "audio", "citations", "receipts"}
 _COMMANDS = {
     "claim": {"expected_epoch"}, "release": {"expected_epoch"},
+    # 到期租約的停用與停用後的關閉。部署端 authorize 須依動作名稱另行授權。
+    "expire": {"expected_epoch", "suspended_until"}, "close": {"expected_epoch"},
     "reply": {"expected_epoch", "causation_id", "text"},
     "transfer": {"session_id"}, "turn": {"session_id"},
     "inbound": {"provider", "payload", "signature"},
@@ -41,6 +45,8 @@ _COMMANDS = {
     "transfer-evidence": {"case_id", "session_id", "attempt_id"},
 }
 _LEASE_EVIDENCE_KINDS = ("CLAIM", "RETURN")
+_LEASE_EVENTS = {"claim": "CLAIM", "release": "RETURN", "expire": "EXPIRE", "close": "CLOSE"}
+_KEYED = _LEASE_EVENTS.keys() | {"reply"}
 
 
 def unavailable():
@@ -67,15 +73,21 @@ def dispatch(runtime, context, method, thread, action, body, key):
             raise InvalidApplicationRequest("租約版本無效")
         if action == "lease-evidence" and body.get("kind") not in _LEASE_EVIDENCE_KINDS:
             raise InvalidApplicationRequest("lease-evidence 欄位不符")
-        if action in {"claim", "release", "reply"} and not key:
+        if action in _KEYED and not key:
             raise InvalidApplicationRequest("缺少 Idempotency-Key")
+        if action == "expire":
+            try:
+                until = _time(body["suspended_until"]).astimezone(timezone.utc)
+            except (ValueError, OverflowError) as exc:
+                raise InvalidApplicationRequest("停用期限須為含時區的有效時間") from exc
+            body = dict(body, suspended_until=until.isoformat())
     try:
         uuid_values = [thread] + [
             body[k] for k in ("session_id", "causation_id", "case_id", "attempt_id", "event_id") if k in body]
         for value in uuid_values:
             if str(UUID(value)) != value:
                 raise ValueError
-        if action in {"claim", "release", "reply"} and str(UUID(key)) != key:
+        if action in _KEYED and str(UUID(key)) != key:
             raise ValueError
     except (ValueError, TypeError) as exc:
         raise InvalidApplicationRequest("需要標準 UUID") from exc
@@ -156,17 +168,19 @@ class ThreadRuntime:
 
     def workbench(self, context, thread, action, body, key):
         with self.transaction(context, thread, action) as conn:
-            lease = ownership.locked_lease(conn, thread, required=action in {"claim", "release", "reply"})
+            lease = ownership.locked_lease(conn, thread, required=action in _KEYED)
             history = text.load_text_thread_state(conn, thread_id=thread)
             if not history["sessions"]:
                 raise PermissionError
             if action in _READS:
                 return self.project(conn, context, history, lease, action)
-            if action in {"claim", "release"}:
+            if action in _LEASE_EVENTS:
+                if action == "close" and lease["state"] != "SUSPENDED":
+                    raise ValueError("close requires suspended lease")
                 actor = dict(tenant_id=context.tenant_id, id=context.actor["actor_id"])
                 event = ownership.LeaseEvent(event_id=key, thread=history["thread"],
                     expected_epoch=body["expected_epoch"], actor=actor, attempt=lease["handoff_attempt"],
-                    kind="CLAIM" if action == "claim" else "RETURN")
+                    kind=_LEASE_EVENTS[action], suspended_until=body.get("suspended_until"))
                 reader = None
                 if action == "claim":
                     if self.claims is None:

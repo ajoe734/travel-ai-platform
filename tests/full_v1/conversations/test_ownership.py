@@ -66,6 +66,44 @@ def test_expiry_suspends_without_reassigning_human_responsibility():
         apply(suspended, RESUME, now=END)
 
 
+def test_expired_suspension_can_be_suspended_again_then_closed():
+    until, later = "2026-12-22T01:00:00Z", "2026-12-23T01:00:00Z"
+    human = apply(apply(apply(AI, REQUEST), QUEUE), CLAIM)
+    expiry = replace(RETURN, kind="EXPIRE", suspended_until=until)
+    suspended = apply(human, expiry, now=END)
+    again = replace(expiry, event_id="again", expected_epoch=7, suspended_until=later)
+    close = replace(again, kind="CLOSE", event_id="close", suspended_until=None)
+
+    # 停用期限內不得再停用。期限一到，關閉仍由 check_lease 攔下。
+    with pytest.raises(ValueError, match="expiry fence"):
+        apply(suspended, again, now=END)
+    with pytest.raises(ValueError, match="expired lease"):
+        apply(suspended, close, now=until)
+    for change, match in ((dict(suspended_until=None), "expiry fence"), (dict(suspended_until=until), "expired lease"),
+                          (dict(expected_epoch=6), "expiry fence"), (dict(expected_epoch=8), "expiry fence"),
+                          (dict(thread=ref(99)), "expiry fence"), (dict(attempt=ref(99)), "handoff attempt"),
+                          (dict(suspended_until="2026-12-23T01:00:00"), "timestamp")):
+        with pytest.raises(ValueError, match=match):
+            apply(suspended, replace(again, **change), now=until)
+    with pytest.raises(ValueError, match="replayed"):
+        apply(suspended, again, now=until, applied_event_ids=frozenset({"again"}))
+    with pytest.raises(ValueError):
+        apply(suspended, again, now=until, tenant_id=ref(99)["id"])
+
+    renewed = apply(suspended, again, now=until)
+    assert renewed == dict(human, state="SUSPENDED", owner_epoch=8, expires_at=later)
+    for epoch in (7, 8):
+        with pytest.raises(ValueError):
+            ownership.check_ai_reply(renewed, **dict(DRAFT, expected_epoch=epoch, now=until))
+    for kind in ("REQUEST", "CLAIM", "RETURN", "RESUME", "SUSPEND"):
+        with pytest.raises(ValueError):
+            apply(renewed, replace(CLAIM, kind=kind, event_id=kind, expected_epoch=8), now=until)
+    closed = apply(renewed, replace(close, expected_epoch=8), now=until)
+    assert closed == dict(renewed, state="CLOSED", owner_epoch=9)
+    with pytest.raises(ValueError, match="^closed$"):
+        apply(closed, replace(again, event_id="late", expected_epoch=9, suspended_until="2026-12-24T01:00:00Z"), now=later)
+
+
 def test_tool_commit_reloads_lease_and_execution_before_submit(monkeypatch):
     from db.repository import approval_repository, conversation_repository
     from tests.full_v1.contracts import test_thread_scope as data

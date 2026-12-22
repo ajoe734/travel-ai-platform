@@ -257,8 +257,14 @@ psycopg 和既有 outbox，無新增元件或供應商。上文各次歷史驗�
   `Thread.LeaseEvent` 去重。REQUEST 進入 HUMAN_REQUESTED，QUEUE 進入 HUMAN_QUEUED。
   認領須由伺服器注入的 `read_evidence(source, event_id)` 查回已驗簽紀錄。
   INBOX 要求 CLAIMED，PBX 要求 BRIDGED，另核對主線、嘗試、人員、版本及兩項證據。
-  忙線、未接、斷線只記錄事件。到期當下即拒絕輸出，排程可用 EXPIRE 與新的
-  `suspended_until` 記錄 SUSPENDED，保留責任人。CLOSED 不再轉移。
+  忙線、未接、斷線只記錄事件。到期當下即拒絕輸出。可信服務可對已到期且未關閉的租約
+  送出 EXPIRE，以晚於資料庫時鐘的 `suspended_until` 記錄 SUSPENDED，epoch 加一，
+  保留責任人、交接嘗試與認領證據。停用期限也過期後，CLOSE 仍以 `expired lease` 拒絕，
+  須以新事件再送 EXPIRE，才能在新期限內 CLOSE。未到期的停用不能重複送出。
+  停用後不能要求真人或恢復 AI，只能再停用或關閉。CLOSED 不再轉移。
+- 工作台以 `POST /v1/threads/{thread_id}/expire` 與 `close` 送出上述兩種事件，
+  契約見[應用 README](../application/README.md)。伺服器從鎖定的租約取 attempt，
+  從登入身分取 actor。沒有排程或自動停用。
 - 回覆權屬 Thread。文字和語音的 `commit_ai_reply` 以擬稿時版本檢查 Case 和
   Thread，再執行同交易的本地 enqueue。工具確認及提交走 `commit_ai_tool`，
   `reload_authority` 從可信資料重建當前提案、身分、上下文和執行權。
