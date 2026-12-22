@@ -62,9 +62,10 @@ def _capture(conn, x, actor, voice, body):
                                             now="2026-12-21T00:00:00Z")
     assert projection["events"][0]["content_ref"] == event["content_ref"]
     assert body not in repr((history, projection))
-    return ContentKey(tenant_id=x["store"], thread_id=thread, session_id=sid, case_id=x["case"],
-                      event_id=event["event_id"], content_ref=event["content_ref"]["id"],
-                      content_hash=event["content_hash"])
+    key = ContentKey(tenant_id=x["store"], thread_id=thread, session_id=sid, case_id=x["case"],
+                     event_id=event["event_id"], content_ref=event["content_ref"]["id"],
+                     content_hash=event["content_hash"])
+    return key, link["identity"]
 
 
 def _authorize(admin, key, actor, kind, payload, *, expires=END):
@@ -90,7 +91,7 @@ def test_managed_read(conn, stores, admin_database_url, app_database_url, voice)
     body = "合成逐字稿" if voice else "合成正文"
     store = dict(tenant_id=x["store"], actor_id=actor)
     with full_v1.store_transaction(conn, **store):
-        key = _capture(conn, x, actor, voice, body)
+        key, identity = _capture(conn, x, actor, voice, body)
         assert read_text(conn, key, purpose=PURPOSE) is None
         with pytest.raises(ValueError, match="hash"):
             store_content(conn, key, content="錯誤", retain_until=END)
@@ -145,6 +146,11 @@ def test_managed_read(conn, stores, admin_database_url, app_database_url, voice)
             assert read_text(fresh, key, purpose=PURPOSE) is None
             assert play_audio(fresh, key, purpose=PURPOSE) is None
         with full_v1.store_transaction(fresh, **store):
+            assert read_text(fresh, key, purpose=PURPOSE) == body
+            with fresh.transaction(force_rollback=True):
+                full_v1.append_identity(fresh, dict(identity, status="REVOKED", revision=2,
+                                                   revocation=ref(x, uid())), case_id=key.case_id)
+                assert read_text(fresh, key, purpose=PURPOSE) is None
             assert read_text(fresh, key, purpose=PURPOSE) == body
             admin.execute("UPDATE conversation_content SET retain_until=now() WHERE event_id=%s", (key.event_id,))
             assert read_text(fresh, key, purpose=PURPOSE) is None

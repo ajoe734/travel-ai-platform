@@ -67,6 +67,16 @@ CREATE POLICY live_content ON conversation_content FOR SELECT TO app_role USING 
         WHERE (g.tenant_id,g.event_id,g.kind)=
               (conversation_content.tenant_id,conversation_content.event_id,conversation_content.kind)
           AND (s.case_id IS NULL OR s.case_id=e.case_id)
+          -- 來源若綁定驗身證據，撤回或換版後不可藉工作台重讀舊身分內容。
+          AND (e.grant_id IS NULL OR EXISTS (
+              SELECT FROM session_grant source JOIN identity_link l
+                ON (l.tenant_id,l.id,l.revision)=(source.tenant_id,source.link_id,source.revision)
+              WHERE (source.tenant_id,source.id)=(e.tenant_id,e.grant_id)
+                AND source.verified_at<=statement_timestamp() AND source.expires_at>statement_timestamp()
+                AND l.status='VERIFIED' AND l.proof_id=source.proof_id
+                AND NOT EXISTS (SELECT FROM identity_link newer
+                                WHERE (newer.tenant_id,newer.id)=(l.tenant_id,l.id)
+                                  AND newer.revision>l.revision)))
           AND c.target_type='CONVERSATION_'||g.kind AND c.target_id=e.id
           AND c.target_revision=e.sequence AND c.target_hash=conversation_content.payload_hash
           AND c.purpose=current_setting('app.content_purpose',true) AND btrim(c.purpose)<>''
