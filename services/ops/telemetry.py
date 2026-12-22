@@ -1,15 +1,23 @@
-"""UCV-12 OTel 相容遙測、跨店拒絕觀測、雙回覆異常偵測與告警判定。"""
+"""UCV-12 遙測：把既有觀測日誌與唯讀量測轉為 OTel 相容結構，並判定 canary 告警。
+
+不自行連線匯出。部署端以 TelemetryHandler(export).attach() 接上收集器。
+"""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 import logging
 import re
 from typing import Any
+from uuid import uuid4
 
 import psycopg
 
+from db.repository.ops_repository import recovery_backlog
 from services.ops.delivery_metrics import (
     DeliveryMetrics,
     _require_tenant_transaction,
@@ -22,140 +30,62 @@ from services.ops.reconciliation_metrics import ReconciliationMetrics, measure_r
 from services.ops.transfer_metrics import TransferMetrics, measure_transfer_metrics
 
 OTEL_ATTRIBUTE_PREFIX = "travel."
-CROSS_TENANT_LOGGER = "services.ops.cross_tenant_metrics"
-CROSS_TENANT_OUTCOMES = frozenset({
-    "CROSS_TENANT_REFERENCE_REJECTED",
-    "CROSS_TENANT_SCOPE_DENIED",
-    "CROSS_TENANT_CHANNEL_MISMATCH",
-})
-_SEVERITIES = frozenset({"DEBUG", "INFO", "WARN", "ERROR"})
-_SPAN_STATUSES = frozenset({"UNSET", "OK", "ERROR"})
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*")
-_HEX_RE = re.compile(r"[0-9a-f]+")
-
-_cross_tenant_logger = logging.getLogger(CROSS_TENANT_LOGGER)
-
-
-def _valid_hex_id(value: str, length: int) -> bool:
-    return (
-        type(value) is str
-        and len(value) == length
-        and _HEX_RE.fullmatch(value) is not None
-        and value != ("0" * length)
-    )
+_SPAN_NAME = re.compile(r"[a-z][a-z0-9_.-]*")
+_trace: ContextVar[tuple[str, str] | None] = ContextVar("ops_trace", default=None)
+_span_logger = logging.getLogger("services.ops.request_trace")
 
 
 def _to_unix_nano(instant: datetime) -> int:
-    if not isinstance(instant, datetime) or instant.utcoffset() is None:
+    if instant.utcoffset() is None:
         raise ValueError("時間戳記必須包含時區")
-    utc = instant.astimezone(timezone.utc)
-    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
-    delta = utc - epoch
+    delta = instant.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
     return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
 
 
-def _prefixed_attributes(fields: Mapping[str, Any]) -> dict[str, Any]:
-    sanitized = structured_operation_log(**fields)
-    return {f"{OTEL_ATTRIBUTE_PREFIX}{key}": value for key, value in sanitized.items()}
+def _attributes(values: Mapping[str, Any]) -> dict[str, Any]:
+    return {f"{OTEL_ATTRIBUTE_PREFIX}{key}": value for key, value in structured_operation_log(**values).items()}
 
 
-def otel_log_record(
-    *,
-    event_name: str,
-    severity_text: str = "INFO",
-    trace_id: str | None = None,
-    span_id: str | None = None,
-    observed_at: datetime | None = None,
-    **fields: Any,
-) -> dict[str, Any]:
-    """產出 OTLP 相容的去識別化日誌紀錄，絕不夾帶自由文字、個資、音檔或模型原文。"""
-    if type(event_name) is not str or _TOKEN_RE.fullmatch(event_name) is None:
-        raise ValueError("event_name 格式無效")
-    if severity_text not in _SEVERITIES:
-        raise ValueError(f"severity_text 須為：{sorted(_SEVERITIES)}")
-    if trace_id is not None and not _valid_hex_id(trace_id, 32):
-        raise ValueError("trace_id 須為非全零的 32 位小寫十六進位字串")
-    if span_id is not None and not _valid_hex_id(span_id, 16):
-        raise ValueError("span_id 須為非全零的 16 位小寫十六進位字串")
-    ts = observed_at if observed_at is not None else datetime.now(timezone.utc)
+def otel_log_record(values: Mapping[str, Any], *, severity_text: str = "INFO",
+                    observed_at: datetime | None = None) -> dict[str, Any]:
+    """欄位一律再經 structured_operation_log 白名單。trace 取自目前請求。"""
+    trace_id, span_id = _trace.get() or (None, None)
     return {
-        "event_name": event_name,
+        "event_name": values["event"],
         "severity_text": severity_text,
-        "time_unix_nano": _to_unix_nano(ts),
+        "time_unix_nano": _to_unix_nano(observed_at or datetime.now(timezone.utc)),
         "trace_id": trace_id,
         "span_id": span_id,
-        "attributes": _prefixed_attributes(fields),
+        "attributes": _attributes(values),
     }
 
 
-def otel_span(
-    *,
-    name: str,
-    trace_id: str,
-    span_id: str,
-    start_time: datetime,
-    end_time: datetime,
-    parent_span_id: str | None = None,
-    status_code: str = "OK",
-    **fields: Any,
-) -> dict[str, Any]:
-    """產出 OTLP 相容的去識別化 span 結構，嚴格驗證 W3C trace/span 識別碼與時間順序。"""
-    if type(name) is not str or _TOKEN_RE.fullmatch(name) is None:
-        raise ValueError("span name 格式無效")
-    if not _valid_hex_id(trace_id, 32):
-        raise ValueError("trace_id 須為非全零的 32 位小寫十六進位字串")
-    if not _valid_hex_id(span_id, 16):
-        raise ValueError("span_id 須為非全零的 16 位小寫十六進位字串")
-    if parent_span_id is not None and not _valid_hex_id(parent_span_id, 16):
-        raise ValueError("parent_span_id 須為非全零的 16 位小寫十六進位字串")
-    if status_code not in _SPAN_STATUSES:
-        raise ValueError(f"status_code 須為：{sorted(_SPAN_STATUSES)}")
-    start_ns = _to_unix_nano(start_time)
-    end_ns = _to_unix_nano(end_time)
-    if end_ns < start_ns:
-        raise ValueError("end_time 不得早於 start_time")
-    return {
-        "name": name,
-        "trace_id": trace_id,
-        "span_id": span_id,
-        "parent_span_id": parent_span_id,
-        "start_time_unix_nano": start_ns,
-        "end_time_unix_nano": end_ns,
-        "status_code": status_code,
-        "attributes": _prefixed_attributes(fields),
-    }
+@contextmanager
+def request_span(name: str, *, trace_id: str):
+    """量測一次請求。呼叫端把結果欄位放進回傳的 dict，結束時才輸出 span。
 
-
-def observe_cross_tenant_rejection(
-    tenant_id: str,
-    *,
-    outcome: str = "CROSS_TENANT_REFERENCE_REJECTED",
-    trace_id: str | None = None,
-    span_id: str | None = None,
-    **correlation: Any,
-) -> dict[str, Any] | None:
-    """記錄單一租戶被拒的跨租戶存取事件；不記錄他店識別碼、個資或原始負載。"""
+    trace_id 沿用回應標頭 X-Trace-Id 的 UUID，期間的日誌共用同一 trace。
+    """
+    values: dict[str, Any] = {}
+    trace, span, started = trace_id.replace("-", ""), uuid4().hex[:16], datetime.now(timezone.utc)
+    token = _trace.set((trace, span))
+    status = "ERROR"
     try:
-        if outcome not in CROSS_TENANT_OUTCOMES:
-            return None
-        safe_fields = dict(correlation)
-        safe_fields["tenant_id"] = tenant_id
-        safe_fields["event"] = "security.cross_tenant_rejected"
-        safe_fields["outcome"] = outcome
-        record = otel_log_record(
-            event_name="security.cross_tenant_rejected",
-            severity_text="WARN",
-            trace_id=trace_id,
-            span_id=span_id,
-            **safe_fields,
-        )
-        if f"{OTEL_ATTRIBUTE_PREFIX}tenant_id" not in record["attributes"]:
-            return None
-        _cross_tenant_logger.warning(record)
-        return record
-    except Exception:
-        # 遙測失敗不得干擾既有授權拒絕。
-        return None
+        yield values
+        status = values.pop("status", "OK")
+    finally:
+        _trace.reset(token)
+        try:
+            if _SPAN_NAME.fullmatch(name):
+                _span_logger.info({
+                    "name": name, "trace_id": trace, "span_id": span, "status_code": status,
+                    "start_time_unix_nano": _to_unix_nano(started),
+                    "end_time_unix_nano": max(_to_unix_nano(started), _to_unix_nano(datetime.now(timezone.utc))),
+                    "attributes": _attributes(values),
+                })
+        except Exception:
+            # 觀測失敗不改變已完成的回應。
+            pass
 
 
 @dataclass(frozen=True)
@@ -213,7 +143,7 @@ def detect_dual_reply_anomalies(
 
 @dataclass(frozen=True)
 class RuntimeTelemetryCounters:
-    """從執行期／日誌彙總的去識別化計數（不含任何識別碼或原文）。"""
+    """單一觀測窗口內由執行期日誌彙總的次數，不含識別碼或原文。"""
 
     inbound_created: int = 0
     inbound_duplicates: int = 0
@@ -223,21 +153,81 @@ class RuntimeTelemetryCounters:
     human_handling_fenced: int = 0
     stale_version_fenced: int = 0
     cross_tenant_rejections: int = 0
+    scope_denied: int = 0
 
     def __post_init__(self) -> None:
-        for name in (
-            "inbound_created",
-            "inbound_duplicates",
-            "inbound_continued",
-            "inbound_not_continued",
-            "stale_epoch_fenced",
-            "human_handling_fenced",
-            "stale_version_fenced",
-            "cross_tenant_rejections",
-        ):
-            value = getattr(self, name)
+        for item in fields(self):
+            value = getattr(self, item.name)
             if type(value) is not int or value < 0:
-                raise ValueError(f"{name} 須為非負整數")
+                raise ValueError(f"{item.name} 須為非負整數")
+
+
+_COUNTED = {
+    ("verified_text_inbound", "CREATED"): "inbound_created",
+    ("verified_text_inbound", "DUPLICATE"): "inbound_duplicates",
+    ("verified_text_continuation", "CONTINUED"): "inbound_continued",
+    ("verified_text_continuation", "NOT_CONTINUED"): "inbound_not_continued",
+    ("ai_reply_fence", "STALE_OWNER_EPOCH"): "stale_epoch_fenced",
+    ("ai_reply_fence", "HUMAN_HANDLING"): "human_handling_fenced",
+    ("ai_reply_fence", "STALE_VERSION"): "stale_version_fenced",
+    ("scope_rejection", "CROSS_TENANT_REFERENCE_REJECTED"): "cross_tenant_rejections",
+    ("scope_rejection", "SCOPE_DENIED"): "scope_denied",
+}
+
+
+class TelemetryHandler(logging.Handler):
+    """接上既有觀測 logger，依租戶計數，並把紀錄以 OTel 相容結構交給 export。
+
+    只涵蓋本程序，重啟即歸零。多副本須由收集器彙總，計數不可當作耐久稽核。
+    """
+
+    LOGGERS = (
+        "services.ops.inbound_metrics",
+        "services.ops.inbound_continuation_metrics",
+        "services.ops.reply_fence_metrics",
+        "services.ops.cross_tenant_metrics",
+        "services.ops.operation_metrics",
+        "services.ops.canary",
+        "services.ops.request_trace",
+    )
+
+    def __init__(self, export: Callable[[dict[str, Any]], None] | None = None) -> None:
+        super().__init__(logging.INFO)
+        self._export = export
+        self._counts: dict[str, Counter[str]] = {}
+        self.export_failures = 0
+
+    def attach(self) -> TelemetryHandler:
+        for name in self.LOGGERS:
+            logger = logging.getLogger(name)
+            logger.setLevel(logging.INFO)
+            logger.addHandler(self)
+        return self
+
+    def close(self) -> None:
+        for name in self.LOGGERS:
+            logging.getLogger(name).removeHandler(self)
+        super().close()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        values = record.msg
+        if not isinstance(values, dict):
+            return
+        counter = _COUNTED.get((values.get("event"), values.get("outcome")))
+        if counter:
+            self._counts.setdefault(values["tenant_id"], Counter())[counter] += 1
+        if self._export is None:
+            return
+        try:
+            self._export(values if "start_time_unix_nano" in values else otel_log_record(values))
+        except Exception:
+            # 收集器中斷不影響業務路徑，但要看得出觀測有缺口。
+            self.export_failures += 1
+
+    def drain(self, tenant_id: str) -> RuntimeTelemetryCounters:
+        """取走該租戶自上次讀取後的計數，作為下一個觀測窗口的起點。"""
+        with self.lock:
+            return RuntimeTelemetryCounters(**self._counts.pop(tenant_id, {}))
 
 
 @dataclass(frozen=True)
@@ -260,30 +250,29 @@ def collect_tenant_telemetry(
     *,
     tenant_id: str,
     now: datetime,
-    task_ids: Iterable[str] = (),
-    unknown_task_ids: Iterable[str] = (),
-    runtime: RuntimeTelemetryCounters | None = None,
+    task_ids: Iterable[str],
+    runtime: RuntimeTelemetryCounters,
 ) -> TenantTelemetrySnapshot:
-    """整合既有唯讀 metrics 與雙回覆異常偵測，在既有 tenant_transaction 內讀取。"""
+    """在既有 tenant_transaction 內唯讀彙整。
+
+    task_ids 是要核對重複派送的觀測範圍。未結任務一律由復原責任清單補入，
+    呼叫端漏列時仍會量到 UNKNOWN 等待。
+    """
     _require_tenant_transaction(conn, tenant_id)
-    if not isinstance(now, datetime) or now.utcoffset() is None:
-        raise ValueError("now 必須包含時區")
     observed_at = now.astimezone(timezone.utc)
-    reconciliations: list[ReconciliationMetrics] = []
-    for task_id in unknown_task_ids:
-        metric = measure_reconciliation(conn, tenant_id=tenant_id, task_id=task_id, now=observed_at)
-        if metric is not None:
-            reconciliations.append(metric)
+    backlog = [str(row["task_id"]) for row in recovery_backlog(conn, tenant_id=tenant_id)]
+    tasks = list(dict.fromkeys([*map(str, task_ids), *backlog]))
+    waits = (measure_reconciliation(conn, tenant_id=tenant_id, task_id=task, now=observed_at) for task in tasks)
     return TenantTelemetrySnapshot(
         tenant_id=tenant_id,
         observed_at=observed_at,
         identity=measure_identity_link_metrics(conn, tenant_id=tenant_id),
         transfers=measure_transfer_metrics(conn, tenant_id=tenant_id),
         delivery=measure_delivery_metrics(conn, tenant_id=tenant_id),
-        operations=measure_operation_metrics(conn, tenant_id=tenant_id, task_ids=task_ids),
-        reconciliations=tuple(reconciliations),
+        operations=measure_operation_metrics(conn, tenant_id=tenant_id, task_ids=tasks),
+        reconciliations=tuple(wait for wait in waits if wait is not None),
         dual_reply=detect_dual_reply_anomalies(conn, tenant_id=tenant_id),
-        runtime=runtime if runtime is not None else RuntimeTelemetryCounters(),
+        runtime=runtime,
     )
 
 
@@ -382,12 +371,16 @@ def to_otel_metrics(snapshot: TenantTelemetrySnapshot) -> list[dict[str, Any]]:
             tid,
         )
     )
+    points.append(_metric_point("travel.security.scope_denied", "{rejection}", snapshot.runtime.scope_denied, ts, tid))
 
     # 7. UNKNOWN 等待時間與數量
     open_waits = [m.open_wait_seconds for m in snapshot.reconciliations if m.open_wait_seconds is not None]
     resolved_count = sum(len(m.resolved) for m in snapshot.reconciliations)
     points.append(_metric_point("travel.reconciliation.unknown_open_count", "{task}", len(open_waits), ts, tid))
     points.append(_metric_point("travel.reconciliation.unknown_resolved_count", "{resolution}", resolved_count, ts, tid))
+    # 尚無觀察的任務沒有等待可量，其餘無法判讀的列須另外揭露。
+    unreadable = sum(m.unreadable_reason not in (None, "missing_observations") for m in snapshot.reconciliations)
+    points.append(_metric_point("travel.reconciliation.unreadable_count", "{task}", unreadable, ts, tid))
     if open_waits:
         points.append(
             _metric_point(
@@ -456,12 +449,9 @@ def evaluate_canary_alerts(
         threshold: int | float,
     ) -> None:
         log = otel_log_record(
-            event_name=f"canary.alert.{code.lower()}",
+            dict(event=f"canary.alert.{code.lower()}", tenant_id=snapshot.tenant_id, outcome=code),
             severity_text="ERROR" if severity == "CRITICAL" else "WARN",
             observed_at=snapshot.observed_at,
-            tenant_id=snapshot.tenant_id,
-            event=f"canary.alert.{code.lower()}",
-            outcome=code,
         )
         alerts.append(
             CanaryAlert(
@@ -522,6 +512,9 @@ def evaluate_canary_alerts(
             snapshot.runtime.stale_epoch_fenced,
             thresholds.max_stale_epoch_fenced,
         )
+
+    if snapshot.runtime.scope_denied > 0:
+        emit("SCOPE_DENIED", "WARNING", False, "tenant_isolation_boundary", snapshot.runtime.scope_denied, 0)
 
     if operational_alerts is not None:
         overdue = len(operational_alerts.get("overdue_reconciliation") or ())

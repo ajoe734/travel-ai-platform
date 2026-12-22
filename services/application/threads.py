@@ -14,6 +14,8 @@ from services.fulfillment.quote_availability import Unavailable
 from db.repository import conversation_repository as repository, full_v1
 from services.conversations import agent, ownership, text
 from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
+from services.ops.canary import CanaryRegistry, observe_decision
+from services.ops.operation_metrics import observe_operation_receipt
 from services.voice.errors import VoiceError
 from specs.full_v1.shared.thread_scope import _time
 from .thread_channels import SignedTextRoute
@@ -51,6 +53,15 @@ _KEYED = _LEASE_EVENTS.keys() | {"reply"}
 
 def unavailable():
     raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未配置有效的對話服務或渠道帳號")
+
+
+def span_fields(thread, action):
+    """路徑由請求控制，只把已知動作與標準 UUID 放進遙測。"""
+    fields = dict(operation=action) if action in _READS | _COMMANDS.keys() else {}
+    try:
+        return fields | (dict(thread_id=thread) if str(UUID(thread)) == thread else {})
+    except ValueError:
+        return fields
 
 
 def dispatch(runtime, context, method, thread, action, body, key):
@@ -126,6 +137,30 @@ class ThreadRuntime:
     voice: Callable | None = None
     turns: Callable | None = None
     provider_allowed: Callable | None = None
+    # 每次判定都重讀目前的 CanaryRegistry。MOCK 測試組裝以外未設定即關閉。
+    canary: Callable[[], CanaryRegistry] | None = None
+
+    def canary_open(self, conn, context, thread, *, session_id=None, account_id=None, **correlation):
+        """新操作的渠道取自本店資料列，不採信請求或 provider 自報。"""
+        if self.canary is None and self.environment == "MOCK":
+            return True
+        if session_id:
+            row = conn.execute("SELECT channel FROM channel_session WHERE tenant_id=%s AND thread_id=%s AND id=%s",
+                               (context.tenant_id, thread, session_id)).fetchone()
+        else:
+            row = conn.execute("SELECT channel FROM source_account WHERE tenant_id=%s AND id=%s",
+                               (context.tenant_id, account_id)).fetchone()
+        if row is None:
+            raise PermissionError
+        registry = self.canary() if self.canary else CanaryRegistry()
+        decision = registry.evaluate(context.tenant_id, row[0], environment=self.environment)
+        observe_decision(context.tenant_id, row[0], self.environment, decision,
+                         thread_id=thread, channel_session_id=session_id, **correlation)
+        return decision.allowed
+
+    def require_canary(self, conn, context, thread, **scope):
+        if not self.canary_open(conn, context, thread, **scope):
+            raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "此據點與渠道目前未開放新操作")
 
     def require_provider(self, conn, context, action, route):
         if not route:
@@ -217,6 +252,8 @@ class ThreadRuntime:
                     c["conversation"] == session["conversation"] and c["channel_type"] == "VOICE"
                     for c in history["conversations"]):
                 raise PermissionError
+            self.require_canary(conn, context, thread, session_id=body["session_id"],
+                                case_id=(session.get("case") or {}).get("id"))
             route = self.voice(conn, context, session)
             self.require_provider(conn, context, action, route)
             gateway, destination = route
@@ -300,6 +337,8 @@ class ThreadRuntime:
             raise PermissionError
         if any(e["event_id"] == key for e in history["events"]):
             raise ValueError("duplicate reply")
+        self.require_canary(conn, context, history["thread"]["id"], session_id=cause["session"]["id"],
+                            case_id=cause["case"]["id"], event_id=key, owner_epoch=body["expected_epoch"])
         route = self.replies(conn, context, cause)
         self.require_provider(conn, context, "reply", route)
         if not conn.execute("""SELECT 1 FROM case_record
@@ -331,11 +370,13 @@ class ThreadRuntime:
         with self.transaction(context, thread, "inbound") as conn:
             route = self.channels(conn, context, thread, provider)
             self.require_provider(conn, context, "inbound", route)
+            if route.account.connector_account_id is None:
+                unavailable()
+            if route.account.tenant_id != context.tenant_id or route.account.environment != self.environment:
+                raise PermissionError
+            # 未放行時不寫入也不 ACK，由轉送者保留原事件，開放後以原 source_event_id 重送。
+            self.require_canary(conn, context, thread, account_id=route.account.connector_account_id)
             now = ownership.database_now(conn)
-        if route.account.connector_account_id is None:
-            unavailable()
-        if route.account.tenant_id != context.tenant_id or route.account.environment != self.environment:
-            raise PermissionError
         with self.connect() as conn:
             resolver = PersistentIdentityResolver(conn, route.identity_ids)
             if isinstance(route, SignedTextRoute):
@@ -363,6 +404,9 @@ class ThreadRuntime:
         reader = options.pop("read")
         delivery = options.pop("delivery", None)
 
+        def require_open(conn):
+            self.require_canary(conn, context, thread, session_id=session_id)
+
         def read(conn):
             if self.authorize(conn, context, thread, "turn") is not True:
                 raise PermissionError
@@ -372,7 +416,14 @@ class ThreadRuntime:
             if (b["tenant_id"] != context.tenant_id or b["environment"] != self.environment
                     or b["thread"]["id"] != thread or b["session"]["id"] != session_id):
                 raise PermissionError
-            return view
+            if self.canary_open(conn, context, thread, session_id=session_id, case_id=b["case"]["id"],
+                                owner_epoch=b["owner_epoch"]):
+                return view
+            # 停寫後只留原鍵查核。沒有未決收據就不呼叫模型，有則移除可提交的提案。
+            if not any(r.read_binding == b and r.result["status"] in ("PENDING", "UNKNOWN", "ACCEPTED")
+                       for r in view.receipts):
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "此據點與渠道目前未開放新操作")
+            return replace(view, proposals=[])
 
         quote = options.pop("quote_request", None)
         retrieval = options.pop("knowledge", None)
@@ -417,6 +468,7 @@ class ThreadRuntime:
 
         result = agent.run_turn(transaction=transaction, read=read, **options)
         if "receipt" in result:
+            observe_operation_receipt(result)
             return dict(receipt=result["receipt"], status=result["status"])
         if result.get("tool") == "knowledge.search":
             status = result["result"]["status"]
@@ -426,6 +478,7 @@ class ThreadRuntime:
                 if (ctx.tenant != context.tenant_id or ctx.actor != context.actor["actor_id"]
                         or self.authorize(ctx.conn, context, thread, "turn") is not True):
                     raise PermissionError
+                require_open(ctx.conn)
                 event = retrieval.response(ctx, result)
                 if knowledge.append_response(ctx, read=read, retrieval=retrieval.connector,
                         predicate=retrieval.predicate, turn=result, event=event) != "CREATED":
@@ -441,6 +494,7 @@ class ThreadRuntime:
             current, _, _ = agent._snapshot(conn, read)
             if current.binding != result["binding"]:
                 raise PermissionError
+            require_open(conn)
             request = delivery(conn, result)
             if not conn.execute("""SELECT 1 FROM conversation_event WHERE tenant_id=%s AND thread_id=%s
                 AND session_id=%s AND id=%s AND event_type='AI_RESPONSE'

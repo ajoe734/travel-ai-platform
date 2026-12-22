@@ -31,15 +31,29 @@ class RetirementReview:
         return not self.blockers
 
 
-def _identifier(value: object) -> bool:
+def is_identifier(value: object) -> bool:
     return type(value) is str and bool(value) and value == value.strip()
+
+
+def count_blockers(row: object, names: Iterable[str]) -> list[str]:
+    """缺值、非整數與非零都阻塞。退役與回退共用。"""
+    blockers = []
+    for name in names:
+        count = getattr(row, name)
+        if count is None:
+            blockers.append(f"MISSING_{name.upper()}")
+        elif type(count) is not int or count < 0:
+            blockers.append(f"INVALID_{name.upper()}")
+        elif count:
+            blockers.append(name.upper())
+    return blockers
 
 
 def assess_retirement(evidence: Iterable[RetirementEvidence], *, tenant_id: str,
                       channel: str, assessment_id: str) -> RetirementReview:
     """只採信同一批次的唯一完整快照，不跨列拼接、不以缺列補零。"""
     scope = tenant_id, channel, assessment_id
-    if not all(map(_identifier, scope)):
+    if not all(map(is_identifier, scope)):
         return RetirementReview(("INVALID_SCOPE",))
     matches = [row for row in evidence
                if (row.tenant_id, row.channel, row.assessment_id) == scope]
@@ -50,16 +64,9 @@ def assess_retirement(evidence: Iterable[RetirementEvidence], *, tenant_id: str,
 
     row = matches[0]
     blockers = []
-    if row.traffic_source != "RUNTIME" or not _identifier(row.runtime_ref):
+    if row.traffic_source != "RUNTIME" or not is_identifier(row.runtime_ref):
         blockers.append("MISSING_RUNTIME_EVIDENCE")
-    for name in ("remaining_callers", "calls", "in_flight", "pending", "unknown"):
-        count = getattr(row, name)
-        if count is None:
-            blockers.append(f"MISSING_{name.upper()}")
-        elif type(count) is not int or count < 0:
-            blockers.append(f"INVALID_{name.upper()}")
-        elif count:
-            blockers.append(name.upper())
+    blockers += count_blockers(row, ("remaining_callers", "calls", "in_flight", "pending", "unknown"))
     for name in ("writes_stopped", "migration_verified", "replay_verified", "rollback_verified"):
         verified = getattr(row, name)
         if verified is not True:
@@ -92,7 +99,7 @@ def assess_retirement_inventory(
     scopes = set()
     duplicates = set()
     for key in expected:
-        if not isinstance(key, tuple) or len(key) != 3 or not all(map(_identifier, key)):
+        if not isinstance(key, tuple) or len(key) != 3 or not all(map(is_identifier, key)):
             blockers.add("INVALID_SCOPE")
             continue
         if key in scopes:
@@ -104,7 +111,7 @@ def assess_retirement_inventory(
     snapshots: dict[RetirementScope, list[RetirementEvidence]] = {}
     for row in evidence:
         key = row.tenant_id, row.channel, row.assessment_id
-        if not all(map(_identifier, key)):
+        if not all(map(is_identifier, key)):
             blockers.add("INVALID_SNAPSHOT_SCOPE")
             continue
         snapshots.setdefault(key, []).append(row)

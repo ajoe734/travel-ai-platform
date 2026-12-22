@@ -19,8 +19,9 @@ ALLOWED_KEYS = {
     "tenant_id", "case_id", "work_id", "task_id", "attempt_id", "operation",
     "business_key", "environment", "correlation_id", "causation_id", "event",
     "outcome", "external_ref", "thread_id", "channel_session_id", "event_id",
-    "owner_epoch", "operation_ref",
+    "owner_epoch", "operation_ref", "channel", "policy_version",
 }
+ENVIRONMENTS = frozenset({"MOCK", "TEST", "SANDBOX", "PRODUCTION"})
 
 # 保留 UUID 與既有短代碼。日誌只接收單一識別碼，不接收自由文字或序列化內容。
 _LOG_TOKEN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*")
@@ -33,7 +34,7 @@ def _valid_log_value(key: str, value: Any) -> bool:
     if type(value) is not str:
         return False
     if key == "environment":
-        return value in {"MOCK", "TEST", "SANDBOX", "PRODUCTION"}
+        return value in ENVIRONMENTS
     return _LOG_TOKEN.fullmatch(value) is not None
 
 
