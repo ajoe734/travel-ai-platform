@@ -218,3 +218,67 @@ def test_fractional_cost_matches_holdout_arithmetic(tmp_path):
     write(tmp_path / f"{KEY}.json", receipt)
     result = run(tmp_path / "rows.json", 1)
     assert result["structure_complete"] and result["mode"] == "simulation"
+
+
+@pytest.mark.parametrize("field", ["duplicate_citation_count", "ungrounded_citation_count"])
+@pytest.mark.parametrize("value", [12, -1, True, 1.0, "1", None])
+def test_invalid_citation_count_after_rebinding(tmp_path, receipt, field, value):
+    assert section(receipt, HITS)["answer_total_citations"] == 11
+    section(receipt, CITATION)[field] = value
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("total", [1, 11])
+def test_citation_count_bounds_allow_overlap(tmp_path, receipt, total):
+    section(receipt, HITS)["answer_total_citations"] = total
+    quality = section(receipt, CITATION)
+    quality.update(duplicate_citation_count=total - 1, ungrounded_citation_count=total)
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    assert run(tmp_path / "rows.json", 0)["structure_complete"]
+
+    quality["duplicate_citation_count"] = total
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+def test_shared_conflict_citations_are_counted_in_both_fields(tmp_path):
+    _, observations = build_synthetic_holdout()
+    answers = [row["answer"] for row in observations["observations"]]
+    assert any(a["citations"] and a["citations"] == a["conflict_citations"] for a in answers)
+    rows = bundle(tmp_path, True)
+    receipt = json.loads((tmp_path / f"{KEY}.json").read_text())
+    assert section(receipt, HITS)["answer_total_citations"] == sum(
+        len(a["citations"]) + len(a["conflict_citations"]) for a in answers
+    )
+    assert section(receipt, CITATION)["duplicate_citation_count"] == 0
+    result = run(rows, 1)
+    assert result["structure_complete"] and result["external_acceptance"] == "external_pending"
+
+
+def test_mrr_exceeds_retrieval_hits_after_rebinding(tmp_path, receipt):
+    assert section(receipt, MRR)["numerator_sum"] == 8.0
+    section(receipt, HITS)["retrieval_total_hits"] = 1
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("total", [0.0, 0.5, 1.0])
+def test_mrr_within_one_hit_after_rebinding(tmp_path, receipt, total):
+    section(receipt, HITS)["retrieval_total_hits"] = 1
+    mrr = section(receipt, MRR)
+    mrr.update(numerator_sum=total, value=total / mrr["denominator"])
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    result = run(tmp_path / "rows.json", 0)
+    assert result["structure_complete"] and result["external_acceptance"] == "external_pending"
+
+
+def test_mrr_exceeds_evaluated_queries_after_rebinding(tmp_path, receipt):
+    mrr = section(receipt, MRR)
+    total = mrr["denominator"] + 1.0
+    section(receipt, HITS)["retrieval_total_hits"] = int(total)
+    mrr.update(numerator_sum=total, value=total / mrr["denominator"])
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")

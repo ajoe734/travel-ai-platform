@@ -266,6 +266,38 @@ def _error(code: str, location: str, message: str, **details: Any) -> dict[str, 
     return entry
 
 
+def _check_offline_boolean_claim_flag(
+    errors: list[dict[str, Any]],
+    container: dict[str, Any],
+    key: str,
+    location: str,
+    *,
+    invalid_type_code: str,
+    invalid_type_message: str,
+    forbidden_code: str,
+    forbidden_message: str,
+    **extra_details: Any,
+) -> None:
+    """Reject a boolean-only external-acceptance/access claim flag with a consistent contract.
+
+    Mirrors the viewports.mobile_scaled_desktop_only contract (FV1-INTERACTION-DESIGN-DEV-9):
+    checks field *presence* (not `value is True` alone), so any explicitly present
+    non-boolean value (string "true"/"false", 1, 0, explicit null, [], {}) is structurally
+    rejected instead of silently passing through. An omitted key keeps the original
+    optional-field contract (no error).
+    """
+    if key not in container:
+        return
+    value = container[key]
+    if not isinstance(value, bool):
+        errors.append(
+            _error(invalid_type_code, location, invalid_type_message, value=value, **extra_details)
+        )
+        return
+    if value is True:
+        errors.append(_error(forbidden_code, location, forbidden_message, **extra_details))
+
+
 def _child_path_and_schema(
     parent: str,
     schema_path: tuple[str, ...] | None,
@@ -646,14 +678,16 @@ def _check_external_acceptance_claims(
     receipt: dict[str, Any], errors: list[dict[str, Any]]
 ) -> None:
     for key in ("v1_at_047_credited", "v1_at_060_credited"):
-        if receipt.get(key) is True:
-            errors.append(
-                _error(
-                    "FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM",
-                    key,
-                    f"離線設計清單不可將 {key} 設為 true",
-                )
-            )
+        _check_offline_boolean_claim_flag(
+            errors,
+            receipt,
+            key,
+            key,
+            invalid_type_code="INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG",
+            invalid_type_message=f"{key} 如提供必須為布林值，不可為字串、數字或其他型別",
+            forbidden_code="FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM",
+            forbidden_message=f"離線設計清單不可將 {key} 設為 true",
+        )
     claims = receipt.get("external_acceptance_claims")
     if claims is None:
         return
@@ -691,8 +725,7 @@ def _check_external_acceptance_claims(
                 )
         elif isinstance(val, dict):
             status = str(val.get("status", "")).strip().lower()
-            credited = val.get("credited") is True
-            if credited or status in {"passed", "pass", "verified", "credited", "accepted", "done", "已驗", "通過", "已認列"}:
+            if status in {"passed", "pass", "verified", "credited", "accepted", "done", "已驗", "通過", "已認列"}:
                 errors.append(
                     _error(
                         "FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM",
@@ -700,6 +733,28 @@ def _check_external_acceptance_claims(
                         f"離線清單檢查不可認列 {target}",
                     )
                 )
+            _check_offline_boolean_claim_flag(
+                errors,
+                val,
+                "credited",
+                f"external_acceptance_claims.{target}.credited",
+                invalid_type_code="INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG",
+                invalid_type_message=(
+                    f"external_acceptance_claims.{target}.credited 如提供必須為布林值，"
+                    "不可為字串、數字或其他型別"
+                ),
+                forbidden_code="FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM",
+                forbidden_message=f"離線清單檢查不可認列 {target}",
+            )
+        else:
+            errors.append(
+                _error(
+                    "INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG",
+                    f"external_acceptance_claims.{target}",
+                    f"external_acceptance_claims.{target} 如提供必須為布林值、文字狀態或物件",
+                    value=val,
+                )
+            )
 
 
 def _base_report(baseline: SpecBaseline, synthetic: bool = False) -> dict[str, Any]:
@@ -942,14 +997,25 @@ def validate_receipt(
                 "MISSING_REFLOW_RULES",
                 "重排規則（reflow_rules）",
             )
-            if viewports.get("mobile_scaled_desktop_only") is True:
-                errors.append(
-                    _error(
-                        "MOBILE_SCALED_DESKTOP_ONLY",
-                        "viewports.mobile_scaled_desktop_only",
-                        "依規格 §10.2，手機不可只是縮小桌面截圖",
+            if "mobile_scaled_desktop_only" in viewports:
+                mobile_scaled_desktop_only = viewports["mobile_scaled_desktop_only"]
+                if not isinstance(mobile_scaled_desktop_only, bool):
+                    errors.append(
+                        _error(
+                            "INVALID_MOBILE_SCALED_DESKTOP_ONLY_FLAG",
+                            "viewports.mobile_scaled_desktop_only",
+                            "viewports.mobile_scaled_desktop_only 如提供必須為布林值，不可為字串、數字或其他型別",
+                            value=mobile_scaled_desktop_only,
+                        )
                     )
-                )
+                elif mobile_scaled_desktop_only is True:
+                    errors.append(
+                        _error(
+                            "MOBILE_SCALED_DESKTOP_ONLY",
+                            "viewports.mobile_scaled_desktop_only",
+                            "依規格 §10.2，手機不可只是縮小桌面截圖",
+                        )
+                    )
 
     # 3. Differences & round changes.
     if not is_pending:
@@ -1152,14 +1218,19 @@ def validate_receipt(
                 "MISSING_EXTERNAL_ACCESS_CONDITIONS",
                 "外部連結存取條件（access_conditions）",
             )
-            if item.get("reachability_verified") is True or item.get("claims_accessible_offline") is True:
-                errors.append(
-                    _error(
-                        "FORBIDDEN_EXTERNAL_ACCESS_ASSUMPTION",
-                        loc,
-                        "離線檢查禁止宣稱外部連結可達性已驗證",
-                        deliverable_id=d_id,
-                    )
+            for flag_key in ("reachability_verified", "claims_accessible_offline"):
+                _check_offline_boolean_claim_flag(
+                    errors,
+                    item,
+                    flag_key,
+                    f"{loc}.{flag_key}",
+                    invalid_type_code="INVALID_EXTERNAL_ACCESS_FLAG",
+                    invalid_type_message=(
+                        f"{loc}.{flag_key} 如提供必須為布林值，不可為字串、數字或其他型別"
+                    ),
+                    forbidden_code="FORBIDDEN_EXTERNAL_ACCESS_ASSUMPTION",
+                    forbidden_message="離線檢查禁止宣稱外部連結可達性已驗證",
+                    deliverable_id=d_id,
                 )
             report["external_links"].append(
                 {
