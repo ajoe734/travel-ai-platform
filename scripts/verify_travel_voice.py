@@ -1417,6 +1417,25 @@ def nonnegative_number(value):
     return type(value) in (float, int) and 0 <= value <= sys.float_info.max
 
 
+def sufficient_grounded_citations(duplicates, ungrounded, slack):
+    """slack（總引用數減去正確回答數）是否容得下重複與無依據引用。
+
+    依 ragflow_holdout.citation_field_quality，重複計數恆不含首筆，故一旦
+    duplicates>0 就還需額外至少 1 筆非重複引用佔用額度；該額外引用與無依據
+    引用至多疊為同一筆（即 1<=ungrounded<=duplicates 時仍需 duplicates+2
+    筆），其餘無依據引用各自另外佔用額度。
+    """
+    if duplicates == 0:
+        minimum = ungrounded
+    elif ungrounded == 0:
+        minimum = duplicates + 1
+    elif ungrounded > duplicates:
+        minimum = ungrounded
+    else:
+        minimum = duplicates + 2
+    return minimum <= slack
+
+
 def valid_quality(mrr, citation, count, source, hits):
     total_citations = hits["answer_total_citations"]
     evaluated = mrr["evaluated_query_ids"]
@@ -1443,8 +1462,8 @@ def valid_quality(mrr, citation, count, source, hits):
         # 每筆正確回答至少占一筆有依據且不重複的引用。其餘引用中，
         # 有重複的欄位還須保留首筆，且重複與無依據可重疊。
         and type(duplicates) is int and 0 <= duplicates
-        and (duplicates == 0 or duplicates < total_citations - correct)
-        and type(ungrounded) is int and 0 <= ungrounded <= total_citations - correct
+        and type(ungrounded) is int and 0 <= ungrounded
+        and sufficient_grounded_citations(duplicates, ungrounded, total_citations - correct)
         and exact_snapshot(citation, numerator=correct, denominator=n, value=correct / n,
                            duplicate_citation_count=duplicates, ungrounded_citation_count=ungrounded,
                            data_source=source)

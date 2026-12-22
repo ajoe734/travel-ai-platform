@@ -232,6 +232,9 @@ def test_invalid_citation_count_after_rebinding(tmp_path, receipt, field, value)
 
 @pytest.mark.parametrize("total,duplicates,ungrounded", [
     (1, 0, 0), (6, 0, 0), (11, 0, 5), (11, 4, 0), (11, 4, 4),
+    # 1<=ungrounded<=duplicates 時，重複的首筆至多與一筆無依據引用疊為同一筆，
+    # 其餘無依據引用仍須各自佔用額度；total=correct+duplicates+1 不足以容納。
+    (9, 1, 1), (12, 4, 2),
 ])
 def test_insufficient_citations_after_rebinding(tmp_path, receipt, total, duplicates, ungrounded):
     hits = section(receipt, HITS)
@@ -245,6 +248,8 @@ def test_insufficient_citations_after_rebinding(tmp_path, receipt, total, duplic
 
 @pytest.mark.parametrize("total,duplicates,ungrounded", [
     (7, 0, 0), (11, 3, 0), (11, 0, 4), (11, 3, 4),
+    # 同一組 duplicates/ungrounded，total 剛好等於 correct+duplicates+2 的最小可行邊界。
+    (10, 1, 1), (13, 4, 2),
 ])
 def test_minimum_citations_after_rebinding(tmp_path, receipt, total, duplicates, ungrounded):
     section(receipt, HITS)["answer_total_citations"] = total
