@@ -183,9 +183,17 @@ function renderOperations(operations) {
 // 同一個轉移形狀」（已知缺口，見 continuationApplied() 與 maybeContinueWork() 的說明），不能悄悄
 // 自動送出一次真正的 work.take-over；改為明確呈現查核結果、交由真人核對目前的 Owner 是否真的是
 // 自己之後再按鈕確認，接手原因與查核資訊都還保留在畫面上，不是悄悄消失。
-function renderTakeOverConfirmation(continuation) {
+//
+// Codex 獨審接續二十二輪重現（第二十三輪）：release 先前查到 lease-evidence 連續 404 達到門檻
+// 時會直接自動續辦，理由（404 次數可以獨立確認端點不存在）已經不成立，見
+// leaseEvidenceOutcome()／maybeContinueWork() 的說明。release 在 lease-evidence 還沒有查到
+// verified:true（pendingLeaseAttempt 仍未解除）時，現在走同一套人工確認：明確呈現「查無強證據、
+// 但弱證據已判定轉移形狀吻合」，交由真人核對後決定是否繼續，人工填寫的交還摘要與未完事項同樣
+// 保留在畫面上。
+function renderContinuationConfirmation(continuation) {
   if (!continuation) return '';
-  return `
+  if (continuation.act === 'claim') {
+    return `
   <div class="notice" role="alert">
     claim 查核已確定生效（Owner ${esc(continuation.confirmedOwnerId)}、epoch ${esc(String(continuation.fromEpoch + 1))}），
     但用戶端無法核對這是不是您本人（已知缺口，見 specs/full_v1/application/timeline.md）。
@@ -194,9 +202,21 @@ function renderTakeOverConfirmation(continuation) {
     <button data-act="confirm-take-over" id="confirm-take-over-btn">確認是本人，繼續 work.take-over</button>
     <button data-act="abandon-take-over" id="abandon-take-over-btn">不是本人，放棄續辦</button>
   </div>`;
+  }
+  return `
+  <div class="notice" role="alert">
+    release 的原始操作查核（lease-evidence）目前查不到明確的 verified:true（可能是這個部署尚未
+    提供這個查核端點、或查核管道暫時失敗——重複的失敗本身都不足以獨立確認任何一種情況，見
+    specs/full_v1/application/timeline.md），但既有弱證據機制（owner_epoch／狀態連續兩次一致
+    觀察）已經判定轉移形狀吻合（Owner ${esc(continuation.confirmedOwnerId)}、epoch
+    ${esc(String(continuation.fromEpoch + 1))}）。請人工核對後再決定是否繼續交還（work.return-to-ai，
+    摘要：${esc(continuation.proposal?.summary || '')}）。
+    <button data-act="confirm-return-to-ai" id="confirm-return-to-ai-btn">核對後確認，繼續 work.return-to-ai</button>
+    <button data-act="abandon-return-to-ai" id="abandon-return-to-ai-btn">放棄續辦</button>
+  </div>`;
 }
 
-function renderThread(state, lastTransferReceipt, pendingTakeOver, takeOverRevokedNotice) {
+function renderThread(state, lastTransferReceipt, pendingConfirmation, continuationRevokedNotice) {
   const { data, actions, pending, error } = state;
   // 送出失敗的當下（#fail()）Interaction 還沒有機會重新讀取投影，此時 state.data 還不存在——
   // 這不是「資料遺失」，是「原本就還沒查到最新結果」，必須先讓真人查核，不能假裝畫面仍完整。
@@ -218,8 +238,8 @@ function renderThread(state, lastTransferReceipt, pendingTakeOver, takeOverRevok
   return `
   <h2 id="thread-heading" tabindex="-1">Thread ${esc(h.thread?.id)}</h2>
   ${stuck ? `<div class="notice" role="alert">上一個操作的結果尚未確認，請勿重新送出。<button data-act="recheck" id="recheck-btn">重新查核</button></div>` : ''}
-  ${takeOverRevokedNotice ? `<div class="notice" role="alert">${esc(takeOverRevokedNotice)}</div>` : ''}
-  ${renderTakeOverConfirmation(pendingTakeOver)}
+  ${continuationRevokedNotice ? `<div class="notice" role="alert">${esc(continuationRevokedNotice)}</div>` : ''}
+  ${renderContinuationConfirmation(pendingConfirmation)}
   <section class="card">
     <p>租戶 ${esc(h.tenant_id)}　環境 ${esc(h.environment)}</p>
     <p>身分查核：${esc(h.identity?.status)}（${esc(h.identity?.method)}）</p>
@@ -391,9 +411,15 @@ const THREAD_SUBVIEWS = { threadCitations: renderCitations, threadReceipts: rend
 // 呼叫路徑才會跑到那裡），單純的子頁導覽＋返回只會重新整理資料、重新呼叫 render()。先前
 // render() 算出要不要顯示確認畫面時只比對身分與 Thread 本身，完全沒有重新核對 Case／Work／
 // Owner／epoch／狀態——確認按鈕會原樣呈現，真人點下去送出的會是一次用舊接手原因、對著一個
-// 已經不是目前活動 Work 的 Work 送出的真正 work.take-over 寫入，不是單純顯示過期。
-const TAKE_OVER_REVOKED_NOTICE = '上一筆等待確認的接手已經不符合目前的 Thread 狀態'
-  + '（Case／Work／Owner／epoch／狀態或權限已變動），已自動撤銷，請重新操作 claim。';
+// 已經不是目前活動 Work 的 Work 送出的真正 work.take-over 寫入，不是單純顯示過期。release
+// 的人工確認（第二十三輪新增，見 maybeContinueWork() 的說明）走同一套 render() 撤銷檢查，
+// 沿用同一個通知產生方式，只是改用這筆續辦自己的 act 決定要提示「重新操作 claim」還是
+// 「重新操作 release」。
+function continuationRevokedNoticeFor(act) {
+  const label = act === 'claim' ? '接手' : '交還';
+  return `上一筆等待確認的${label}已經不符合目前的 Thread 狀態` +
+    `（Case／Work／Owner／epoch／狀態或權限已變動），已自動撤銷，請重新操作 ${act}。`;
+}
 
 export function mount(doc, fetchSession, domains) {
   const ui = new Interaction();
@@ -445,18 +471,19 @@ export function mount(doc, fetchSession, domains) {
     else if (THREAD_SUBVIEWS[state.route?.group]) root.innerHTML = THREAD_SUBVIEWS[state.route.group](state, threadId);
     else if (state.route?.group === 'thread') {
       // 不論這次 render() 是怎麼被觸發的（recheck、子頁返回、或任何其他重整），只要還有一筆
-      // 等待真人確認的接手，就在這裡重新核對一次目前的投影是否仍與確認當下一致；不一致就撤銷
-      // 並提示真人，不是只比對身分與 Thread——見本檔 TAKE_OVER_REVOKED_NOTICE 旁的說明。
-      let pendingTakeOver, takeOverRevokedNotice;
+      // 等待真人確認的續辦（claim 或 release，見 maybeContinueWork() 的說明），就在這裡重新
+      // 核對一次目前的投影是否仍與確認當下一致；不一致就撤銷並提示真人，不是只比對身分與
+      // Thread——見 continuationRevokedNoticeFor() 旁的說明。
+      let pendingConfirmation, continuationRevokedNotice;
       if (pendingWorkContinuation?.awaitingConfirmation && pendingWorkContinuation.threadId === threadId) {
         if (continuationStillPending(pendingWorkContinuation, state.data?.header, state.context, state.actions)) {
-          pendingTakeOver = pendingWorkContinuation;
+          pendingConfirmation = pendingWorkContinuation;
         } else {
+          continuationRevokedNotice = continuationRevokedNoticeFor(pendingWorkContinuation.act);
           pendingWorkContinuation = undefined;
-          takeOverRevokedNotice = TAKE_OVER_REVOKED_NOTICE;
         }
       }
-      root.innerHTML = renderThread(state, transferReceipts.get(transferReceiptKey(state.context, threadId)), pendingTakeOver, takeOverRevokedNotice);
+      root.innerHTML = renderThread(state, transferReceipts.get(transferReceiptKey(state.context, threadId)), pendingConfirmation, continuationRevokedNotice);
     }
     else root.innerHTML = renderHome(state);
     focusAfterRender();
@@ -540,50 +567,38 @@ export function mount(doc, fetchSession, domains) {
   // 記憶影響到這次全新、合法的操作。
   let pendingLeaseAttempt;
 
-  // Codex 二十二輪獨審重現（P0 human_workflow）：先前把任一次 404 都當成「這個部署根本沒有
-  // 這個端點」（NO_CHANNEL），不分這是查核這一筆的第一次呼叫、還是在已經拿到過非 404 回應
-  // （verified:true／false，或這個端點本身存在但暫時失敗的 5xx）之後才出現的 404。一旦確認過
-  // 這個端點確實存在於這個部署（不論回應是 verified 或任何非 404 的錯誤——見
-  // services/application/threads.py:dispatch() 只有「完全不認得這個 action」才會在還沒進入
-  // lease-evidence 本身的邏輯之前就回 404，其餘情況都已經進了這個動作的處理，不會再回
-  // 404），之後同一筆查核再收到 404 就不可能是「這個部署沒有這個端點」，只能是查核管道本身
-  // 的暫時狀況（例如中間代理、路由暫時性問題）——退回既有弱證據機制會讓一筆從未真正查核到
-  // 明確結果的原鍵被弱證據誤放行續辦。一旦確認過這個端點存在，就記住這件事
-  // （leaseEvidenceChannelConfirmed，整個 mount() 生命週期內持續有效，不隨單筆
-  // pendingLeaseAttempt 重置——這是部署本身是否具備這個端點的事實，不是某一筆查核的狀態），
-  // 之後的 404 一律當作 FAILED（維持這筆記憶、下次 recheck 再試）。
-  let leaseEvidenceChannelConfirmed = false;
-
-  // Codex 獨審接續二十二輪重現（P0 human_workflow，候選 feb593554757d2d43743def38536b40c9f1fe68f
-  // 退修）：二十二輪的修正仍然把「從未確認過端點存在時收到的第一次 404」直接當成
-  // NO_CHANNEL——單次 404（RESOURCE_NOT_FOUND）既可能是這個部署真的不認得 lease-evidence 這個
-  // action，也可能是同一個錯誤碼涵蓋的其他暫時狀況（例如 Thread 本身暫時讀不到、中間代理或
-  // 路由暫時性問題），用戶端單憑一次樣本無法分辨，不該就此清空 pendingLeaseAttempt、退回弱
-  // 證據誤放行 return-to-ai。改為沿用這個檔案裡弱證據機制本身的既有慣例（confirmWeak／
-  // threadReconciliation 都要求連續兩次一致觀察才算數，見其宣告處）：只有在從未確認過端點
-  // 存在的情況下「連續兩次」查核這一筆都收到 404，才真的視為 NO_CHANNEL、退回弱證據機制；
-  // 第一次（尚未達到門檻）仍當作查核管道本身的暫時失敗（FAILED），維持 pendingLeaseAttempt、
-  // 下次 recheck 繼續查核，期間繼續攔阻 maybeContinueWork() 的自動續辦。一旦確認過這個端點
-  // 存在（leaseEvidenceChannelConfirmed 為 true），後續任何一次 404 都不再計入這個門檻，一律
-  // 是 FAILED（見上方宣告處）——「連續兩次」只用來判斷「從未確認過的部署，是否真的沒有這個
-  // 端點」，不能也不該用來推翻已經確認過的事實。若未來需要相容確實沒有部署這個端點的環境，
-  // 這就是目前能提供的獨立依據（同一條管道、連續兩次一致的「不存在」觀察），不是單憑一次
-  // 404 的猜測。
-  let leaseEvidenceUnconfirmedFailureStreak = 0;
-
+  // Codex 獨審接續二十二輪重現（第二十三輪，候選 69c19db3d979f6c91b15bf74b719f0feb919f322
+  // 退修）：二十一、二十二輪陸續把「尚未確認過端點存在時，連續幾次 404 才算數」的門檻從 1
+  // 提高到 2，但重複的 RESOURCE_NOT_FOUND 本身無法獨立確認「這個部署沒有這個端點」或「原鍵
+  // 已經查核到確定結果」——任何固定門檻都能用同樣手法構造出「門檻次數以內剛好都是 404、
+  // 門檻之後才查到明確結果」的序列（`sed '2052s/=== 2/=== 3/;2053s/=== 3/=== 2/'
+  // thread_workbench_dom.test.mjs` 把既有回歸的模擬回應換成 404→404→false→true 就重現：
+  // 門檻＝2 在真正查到 verified:false 之前就先被兩次 404 觸發，對一筆從未查核到任何明確結果
+  // 的原鍵誤放行 return-to-ai）。不再提高門檻次數——這個方向治標不治本。改為徹底不再用
+  // 404 的次數本身判斷「這個部署是否具備這個端點」：404（不論是否已確認過端點存在、不論第
+  // 幾次）一律與逾時／5xx／網路同一處理（FAILED，維持 pendingLeaseAttempt，下次 recheck
+  // 繼續查核）——任意次數的 404 都保留原鍵記憶與人工填寫的摘要，只有真正查到 verified:true
+  // 這個強證據才會自動續辦一次；lease-evidence 本身因此不再對外產生「確定這個部署沒有這個
+  // 端點」的判斷。
+  //
+  // 這個管道因此可能永遠查不到明確結果（例如這個部署真的從未部署這個端點，見下方
+  // maybeContinueWork() 對 release 新增的人工確認分支，以及既有相容測試改為驗證「安全停留
+  // ／改走明確人工確認」，不是改為驗證「仍然自動交還」）。claim 本來就一律要求真人明確點擊
+  // 確認（見 maybeContinueWork() 的既有說明：沒有 actor_id 錨點可以自動排除「剛好是別人取得
+  // 同一個轉移形狀」），release 現在在 lease-evidence 從未查到 verified:true 時也走同一條
+  // 人工確認路徑，不再無條件信任「弱證據 2 次一致觀察＋lease-evidence 連續 404」這個組合
+  // 自動送出真正的 work.return-to-ai 寫入；一旦真的查到 verified:true，兩者都仍會用這個
+  // 強證據略過人工確認直接續辦（release 維持既有自動續辦，claim 仍要求確認——claim 缺 actor_id
+  // 錨點的既知殘留風險與 lease-evidence 是否查得到端點無關，見 continuationApplied() 的說明）。
   async function leaseEvidenceOutcome(threadId, context, attempt) {
     const kind = { claim: 'CLAIM', release: 'RETURN' }[attempt?.action];
     if (!kind || !attempt.attempt || !Number.isSafeInteger(attempt.expected_epoch)) return { outcome: 'NO_CHANNEL' };
     try {
       const result = await api.command(context, { group: 'thread', id: threadId }, { action: 'lease-evidence',
         body: { event_id: attempt.key, kind, attempt: attempt.attempt, expected_epoch: attempt.expected_epoch } });
-      leaseEvidenceChannelConfirmed = true;
       return { outcome: result?.verified === true ? 'VERIFIED' : 'UNVERIFIED' };
     } catch (error) {
-      if (error.status !== 404) { leaseEvidenceChannelConfirmed = true; return { outcome: 'FAILED', error }; }
-      if (leaseEvidenceChannelConfirmed) return { outcome: 'FAILED', error };
-      leaseEvidenceUnconfirmedFailureStreak += 1;
-      return leaseEvidenceUnconfirmedFailureStreak >= 2 ? { outcome: 'NO_CHANNEL' } : { outcome: 'FAILED', error };
+      return { outcome: 'FAILED', error };
     }
   }
 
@@ -597,24 +612,27 @@ export function mount(doc, fetchSession, domains) {
     return header?.active_case?.id === continuation.caseId && header?.active_work?.id === continuation.workId;
   }
 
-  // claim 側確認之後（awaitingConfirmation=true）畫面會持續呈現這筆續辦，直到真人明確點擊
-  // 確認或放棄；但確認之前的任何一次 render 或送出之前，都可能讀到一個已經不是當初核對確認
-  // 畫面那一刻的新投影——真人在這段等待期間切去查看引用／收據／錄音子頁，伺服器上的 Case／
-  // Work／Owner／epoch／狀態被別的操作改變後再按返回，不會經過 maybeContinueWork()（只有
-  // recheck／claim／release 的呼叫路徑才會跑到那裡）。這裡重新核對 Thread（由呼叫端比對
-  // threadId）、Case、Work（continuationCurrent）、Owner（跟當初呈現確認畫面時記下的
-  // confirmedOwnerId 比，不是跟 priorOwnerId 比——claim 本來就該換成新 owner）、epoch 與狀態
-  // （必須仍是 HUMAN_ACTIVE 且 epoch 仍是 fromEpoch+1，不能是又被別的操作推進過的新轉移）、
-  // 以及權限（actions 仍包含 claim，涵蓋撤權或範圍被收回的情形）。任何一項不符，一律視為這筆
-  // 確認已經失效，由呼叫端撤銷並提示真人，不自動送出、也不把舊接手原因套到新的 Work 上。
+  // claim／release 側確認之後（awaitingConfirmation=true）畫面會持續呈現這筆續辦，直到真人
+  // 明確點擊確認或放棄；但確認之前的任何一次 render 或送出之前，都可能讀到一個已經不是當初
+  // 核對確認畫面那一刻的新投影——真人在這段等待期間切去查看引用／收據／錄音子頁，伺服器上的
+  // Case／Work／Owner／epoch／狀態被別的操作改變後再按返回，不會經過 maybeContinueWork()
+  // （只有 recheck／claim／release 的呼叫路徑才會跑到那裡）。這裡重新核對 Thread（由呼叫端
+  // 比對 threadId）、Case、Work（continuationCurrent）、Owner（跟當初呈現確認畫面時記下的
+  // confirmedOwnerId 比，不是跟 priorOwnerId 比——claim 本來就該換成新 owner，release 應用後
+  // confirmedOwnerId 必然等於 priorOwnerId，見 continuationApplied() 的 release 分支）、epoch
+  // 與狀態（必須仍是這個動作對應的目標狀態且 epoch 仍是 fromEpoch+1，不能是又被別的操作推進
+  // 過的新轉移）、以及權限（actions 仍包含這個動作本身，涵蓋撤權或範圍被收回的情形）。任何
+  // 一項不符，一律視為這筆確認已經失效，由呼叫端撤銷並提示真人，不自動送出、也不把舊人工資訊
+  // 套到新的 Work 上。
   function continuationStillPending(continuation, header, context, actions) {
     if (!continuation?.awaitingConfirmation) return false;
     if (!sameIdentity(continuation, context)) return false;
     if (!continuationCurrent(continuation, header)) return false;
-    if (!(actions || []).includes('claim')) return false;
+    if (!(actions || []).includes(continuation.act)) return false;
     const ownership = header?.ownership;
+    const target = continuation.act === 'claim' ? 'HUMAN_ACTIVE' : 'AI_RESUME_PENDING';
     return !!ownership && ownership.owner?.id === continuation.confirmedOwnerId &&
-      ownership.state === 'HUMAN_ACTIVE' && ownership.owner_epoch === continuation.fromEpoch + 1;
+      ownership.state === target && ownership.owner_epoch === continuation.fromEpoch + 1;
   }
 
   // Codex 十一輪獨審重現：owner 若從查核一開始就已經是「別人」且從未在兩次重整之間變動過
@@ -711,8 +729,25 @@ export function mount(doc, fetchSession, domains) {
   // 的錯誤寫入，不只是顯示誤判）；也不能因為缺乏錨點就乾脆放棄這筆續辦（會悄悄弄丟人工填寫的
   // 接手原因，讓真人以為操作已經結束）。claim 改為交由真人明確點擊確認（見 handle() 的
   // confirm-take-over／abandon-take-over 分支）才真的呼叫 continueWork()，查核畫面與人工資訊
-  // 持續保留；release 仍有 priorOwnerId 可驗證，維持自動續辦。這個阻擋純粹在前端完成，不需要
-  // 等伺服器新增 actor_id 之類的契約。
+  // 持續保留。
+  //
+  // Codex 獨審接續二十二輪重現（第二十三輪）：release 先前只要 priorOwnerId 可驗證就無條件
+  // 自動續辦，理由是「lease-evidence 連續 404 達到門檻代表這個部署真的沒有這個端點，退回
+  // 純弱證據機制」——但見 leaseEvidenceOutcome() 的說明，404 的次數本身無法獨立確認這件事，
+  // 門檻已經移除；lease-evidence 現在只會在真正查到 verified:true 時才清空 pendingLeaseAttempt
+  // 解除攔阻。這代表 pendingLeaseAttempt 可能因為這個部署真的從未部署這個端點而永遠查不到
+  // verified:true——這種情況不能無限期靜靜卡住不給任何出口（人工填寫的交還摘要與未完事項
+  // 雖然保留，但真人也需要知道「查不到強證據，但弱證據已經判定轉移形狀吻合」這件事，自己決定
+  // 要不要繼續），也不能像先前一樣把「弱證據吻合＋查無法證實端點不存在」直接當成足以自動送出
+  // 一次真正的 work.return-to-ai 寫入。release 現在在 pendingLeaseAttempt 仍未解除（lease-
+  // evidence 還沒查到 verified:true）時，與 claim 走同一條人工確認路徑（見下面
+  // renderContinuationConfirmation()／handle() 的 confirm-return-to-ai／abandon-return-to-ai
+  // 分支），不自動呼叫 continueWork()；一旦 lease-evidence 真正查到 verified:true（或這個
+  // attempt 本身從一開始就沒有可查核的 attempt，attempt.attempt 為 null，沿用既有純弱證據
+  // 機制)，pendingLeaseAttempt 已經清空，才用這個強證據略過人工確認直接續辦——claim 缺
+  // actor_id 錨點的既知殘留風險與 lease-evidence 是否查得到端點無關，即使查到 verified:true
+  // 仍要求人工確認（見 continuationApplied() 的說明），release 則沒有這個殘留風險，强證據
+  // 到手即可直接續辦。
   async function maybeContinueWork() {
     if (!pendingWorkContinuation) return;
     const continuation = pendingWorkContinuation;
@@ -722,19 +757,22 @@ export function mount(doc, fetchSession, domains) {
       // expected_epoch 查核持久化歷史，比 continuationApplied() 單純比對「轉移形狀連續兩次
       // 一致」更可信——後者承認無法排除「別次同一個 actor 的操作恰好造成一模一樣的轉移
       // 形狀」（見 interaction.mjs 既有說明）。只要這個 Thread／已驗證登入還有一筆尚未解除的
-      // pendingLeaseAttempt（存在本身就代表還沒查到明確的 verified:true，也還沒確定這個部署
-      // 根本沒有這個端點——見該記憶宣告處的 Codex 二十一輪獨審重現說明），就不讓
-      // continuationApplied() 的弱證據單獨驅動這裡對 Work 送出真正的寫入；不論這筆記憶目前是
-      // 從未查到結果、查核管道暫時失敗、還是已經明確查到 verified:false（可能只是「原請求還
-      // 沒真的持久化」，不是「確定沒發生」），都一律攔阻，直到 recheck 真正查到 verified:true
-      // 或確定這個端點不存在（404）才清空這筆記憶、解除攔阻。attempt.attempt 本身是 null（例如
-      // 第一次從 AI_ACTIVE claim，當下還沒有任何 handoff attempt 可核對）時 pendingLeaseAttempt
-      // 不會被設定，維持既有純弱證據機制。
-      if (pendingLeaseAttempt && pendingLeaseAttempt.attempt &&
+      // pendingLeaseAttempt（存在本身就代表還沒查到明確的 verified:true——見該記憶宣告處與
+      // leaseEvidenceOutcome() 的說明，404 不再能讓這筆記憶被清空），這筆原鍵就還沒有強證據，
+      // 不能單憑 continuationApplied() 的弱證據自動對 Work 送出真正的寫入。attempt.attempt
+      // 本身是 null（例如第一次從 AI_ACTIVE claim，當下還沒有任何 handoff attempt 可核對）時
+      // pendingLeaseAttempt 不會被設定，維持既有純弱證據機制（release 直接續辦、claim 仍要求
+      // 確認，見下方）。
+      const unresolved = pendingLeaseAttempt && pendingLeaseAttempt.attempt &&
           pendingLeaseAttempt.threadId === continuation.threadId &&
-          sameIdentity(pendingLeaseAttempt, ui.state.context)) return;
-      if (!continuationApplied(continuation, ui.state.data?.header, ui.state.context)) { pendingWorkContinuation = undefined; return; }
-      if (continuation.act === 'release') { await continueWork(continuation); return; }
+          sameIdentity(pendingLeaseAttempt, ui.state.context);
+      if (!continuationApplied(continuation, ui.state.data?.header, ui.state.context)) {
+        // 轉移形狀還不吻合：若這筆查核仍可能查到強證據，保留這筆續辦與人工資訊繼續等待，
+        // 不是確定失敗；否則（純弱證據，從一開始就沒有可查核的 attempt）才真的放棄。
+        if (!unresolved) pendingWorkContinuation = undefined;
+        return;
+      }
+      if (!unresolved && continuation.act === 'release') { await continueWork(continuation); return; }
       pendingWorkContinuation = { ...continuation, awaitingConfirmation: true,
         confirmedOwnerId: ui.state.data.header.ownership.owner?.id };
       return;
@@ -788,9 +826,9 @@ export function mount(doc, fetchSession, domains) {
     // 一直點「重新整理」也查不到任何結果。改為「這個 Thread／已驗證登入是否還有一筆尚未解除
     // 的 pendingLeaseAttempt」本身（而不是 ui.state.pending）才是要不要查核的唯一依據——這筆
     // 記憶獨立保存查核所需的全部欄位（見其宣告處），不受 ui.state.pending 何時被弱證據解除
-    // 影響，一路查核到真正拿到明確結果（verified:true，或連續兩次一致觀察到這個部署從未對
-    // 這個端點回應過任何非 404 結果，見 leaseEvidenceOutcome() 的說明——單次 404 不是獨立
-    // 依據，不能單憑一次樣本就清空這筆記憶）才清空。
+    // 影響，一路查核到真正拿到明確結果（verified:true，見 leaseEvidenceOutcome() 的說明——
+    // 404 不論次數都不是獨立依據，不會清空這筆記憶，maybeContinueWork() 改走人工確認而不是
+    // 單憑這筆記憶解除就自動續辦）才清空。
     if (act === 'recheck') return guarded(async () => {
       const attempt = pendingLeaseAttempt;
       const threadId = ui.state.route?.id;
@@ -813,18 +851,17 @@ export function mount(doc, fetchSession, domains) {
       if (stillCurrent) {
         if (result.outcome === 'FAILED') {
           if (ui.invalidateOn(result.error)) return; // 401/403：清除受限資料並停止續辦。
-          // 其餘（逾時／5xx／網路，或已確認端點存在、或尚未連續兩次的 404，見
-          // leaseEvidenceOutcome() 的說明）是這個查核管道本身暫時用不了，不是「查核後確定未
-          // 套用」——維持這筆記憶、下次 recheck 可再試，期間繼續攔阻 maybeContinueWork() 的
-          // 自動續辦（見該函式的說明：記憶存在本身就攔阻，不分是暫時失敗還是明確
-          // verified:false）。
+          // 其餘（逾時／5xx／網路，或任意次數的 404，見 leaseEvidenceOutcome() 的說明）是這個
+          // 查核管道本身暫時用不了或查不到結果，不是「查核後確定未套用」——維持這筆記憶、下次
+          // recheck 可再試，期間 maybeContinueWork() 改走人工確認而不是自動續辦（見該函式的
+          // 說明）。
         } else if (result.outcome === 'VERIFIED') {
           ui.forget({ group: 'thread', id: threadId });
           pendingLeaseAttempt = undefined;
         } else if (result.outcome === 'NO_CHANNEL') {
-          // 從未確認過這個端點存在、且連續兩次查核這一筆都收到 404（或連發出查核請求所需的
-          // 欄位都不足，見 leaseEvidenceOutcome() 的早退分支）——退回既有純弱證據機制，不再
-          // 嘗試查核這一筆。
+          // 只有呼叫端自己缺少查核所需欄位（event_id／kind／attempt／expected_epoch 不足，見
+          // leaseEvidenceOutcome() 的早退分支）才會是這個結果——這是呼叫端資料本身的問題，不是
+          // 伺服器回報的 404，退回既有純弱證據機制。
           pendingLeaseAttempt = undefined;
         } else {
           // UNVERIFIED：伺服器明確回報 verified:false，但這可能只是「原請求比查核還慢，還沒
@@ -837,29 +874,36 @@ export function mount(doc, fetchSession, domains) {
       await ui.refresh();
       await maybeContinueWork();
     });
-    // claim 側弱證據確定生效之後交由真人明確確認是不是本人（見 maybeContinueWork() 的說明），
-    // 才真的送出 work.take-over——不是這裡另外猜一個核對條件。
+    // claim 側弱證據確定生效之後、release 在 lease-evidence 未查到 verified:true 時，都交由
+    // 真人明確確認才真的送出 work.take-over／return-to-ai（見 maybeContinueWork() 的說明）——
+    // 不是這裡另外猜一個核對條件。CONFIRM_ACTIONS／ABANDON_ACTIONS 把這組資料集中成單一
+    // act → continuation.act 對照，確認與放棄只對自己這個動作的 continuation 生效，不會讓
+    // release 的確認誤放行一筆等待確認的 claim（反之亦然）。
     //
     // Codex 十四輪獨審重現（P0 human_workflow）：先前這裡只拿 ui.state.data?.header（render()
     // 當下畫面算出確認按鈕時已經快取的那份投影）核對，完全沒有真的重讀一次原 Thread——即使真人
     // 完全沒有離開確認畫面（不經過十三輪新增的、只在 render() 被重新觸發時才會跑的
     // continuationStillPending 核對），只要伺服器端在這段等待期間被直接改動（例如別的操作把
     // active_work 從 w1 換成 w2），這份快取完全不會反映，確認按鈕原樣呈現、真人點下去送出的
-    // 會是一次對著已經不是目前活動 Work 的 w1 送出的真正 work.take-over 寫入。這裡改為送出前
-    // 先呼叫既有 ui.refresh() 真的重讀一次原 Thread，再用這份剛讀回來的投影核對同一筆待確認、
-    // 身分、Case／Work、owner／epoch、狀態與權限是否仍然吻合；讀取失敗（網路錯誤、ERROR 畫面）
-    // 或撤權（403→DENIED）時 ui.state.data?.header 不是吻合的投影，continuationStillPending
-    // 一律回傳 false，同樣不送出。不符合時刻意不在這裡自己清空 pendingWorkContinuation 或另外
-    // 顯示通知——下面 guarded() 收尾呼叫的 render() 會用這次剛重讀到的同一份投影，走既有的
-    // thread 分支重新核對一次並自動撤銷、顯示 TAKE_OVER_REVOKED_NOTICE（撤權則落到既有的
-    // DENIED 分支回登入提示），不是另外發明第二套判斷。
-    if (act === 'confirm-take-over') {
-      if (!pendingWorkContinuation?.awaitingConfirmation || pendingWorkContinuation.confirming) return;
+    // 會是一次對著已經不是目前活動 Work 的 w1 送出的真正 work.take-over／return-to-ai 寫入。
+    // 這裡改為送出前先呼叫既有 ui.refresh() 真的重讀一次原 Thread，再用這份剛讀回來的投影核對
+    // 同一筆待確認、身分、Case／Work、owner／epoch、狀態與權限是否仍然吻合；讀取失敗（網路
+    // 錯誤、ERROR 畫面）或撤權（403→DENIED）時 ui.state.data?.header 不是吻合的投影，
+    // continuationStillPending 一律回傳 false，同樣不送出。不符合時刻意不在這裡自己清空
+    // pendingWorkContinuation 或另外顯示通知——下面 guarded() 收尾呼叫的 render() 會用這次
+    // 剛重讀到的同一份投影，走既有的 thread 分支重新核對一次並自動撤銷、顯示
+    // continuationRevokedNoticeFor()（撤權則落到既有的 DENIED 分支回登入提示），不是另外
+    // 發明第二套判斷。
+    const CONFIRM_ACTIONS = { 'confirm-take-over': 'claim', 'confirm-return-to-ai': 'release' };
+    const ABANDON_ACTIONS = { 'abandon-take-over': 'claim', 'abandon-return-to-ai': 'release' };
+    if (CONFIRM_ACTIONS[act]) {
+      if (!pendingWorkContinuation?.awaitingConfirmation || pendingWorkContinuation.act !== CONFIRM_ACTIONS[act] ||
+          pendingWorkContinuation.confirming) return;
       const continuation = pendingWorkContinuation;
       // 連點防護：畫面與點擊之間、甚至兩次點擊之間都可能沒有任何重新整理機會，第二次點擊必須
-      // 被擋下，不能各自觸發一次重讀＋送出，變成兩次真正的 work.take-over。這把旗標只擋「同一筆
-      // continuation 的重讀仍在進行中」的重複點擊，不擋真人之後重新操作 claim 建立的新 continuation
-      // （那會是全新的物件參照）。
+      // 被擋下，不能各自觸發一次重讀＋送出，變成兩次真正的 work.take-over／return-to-ai。這把
+      // 旗標只擋「同一筆 continuation 的重讀仍在進行中」的重複點擊，不擋真人之後重新操作
+      // claim／release 建立的新 continuation（那會是全新的物件參照）。
       continuation.confirming = true;
       return guarded(async () => {
         await ui.refresh();
@@ -872,10 +916,11 @@ export function mount(doc, fetchSession, domains) {
         }
       });
     }
-    // 真人核對後認為不是自己接手，放棄續辦；不是悄悄遺失——是真人明確做出的選擇，之後可以
-    // 重新操作 claim 建立一筆新的 continuation。
-    if (act === 'abandon-take-over') {
-      if (!pendingWorkContinuation?.awaitingConfirmation) return;
+    // 真人核對後認為這筆續辦不該繼續（claim：不是自己接手；release：查無強證據，人工判斷不該
+    // 視為已完成），放棄續辦；不是悄悄遺失——是真人明確做出的選擇，之後可以重新操作 claim／
+    // release 建立一筆新的 continuation。
+    if (ABANDON_ACTIONS[act]) {
+      if (!pendingWorkContinuation?.awaitingConfirmation || pendingWorkContinuation.act !== ABANDON_ACTIONS[act]) return;
       return guarded(async () => { pendingWorkContinuation = undefined; });
     }
     if (act === 'claim') {
