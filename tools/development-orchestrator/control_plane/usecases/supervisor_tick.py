@@ -67,7 +67,6 @@ class SupervisorTickPorts:
     prune_unmatched_provider_pauses: Callable[..., bool]
     prune_failure_streaks: Callable[[dict[str, Any], dict[str, Any]], bool]
     refresh_chair_review_state: Callable[..., bool]
-    reconcile_optional_automation: Callable[..., bool]
     ensure_planning_baton_dispatch: Callable[..., bool]
     queue_chair_review: Callable[..., bool]
     break_full_deadlock: Callable[..., bool]
@@ -246,9 +245,6 @@ class SupervisorTickRunner:
         changed = self.ports.cleanup_inactive_worker_worktrees(config, state) or changed
         changed = self._reconcile_queue(config, state, status, provider_report, changed)
         changed = self.ports.refresh_chair_review_state(
-            config, state, provider_report
-        ) or changed
-        changed = self.ports.reconcile_optional_automation(
             config, state, provider_report
         ) or changed
         return changed, self.ports.load_status(config)

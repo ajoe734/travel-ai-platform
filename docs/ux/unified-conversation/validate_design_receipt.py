@@ -240,10 +240,26 @@ def _has_placeholder_in_text_or_list(value: Any) -> bool:
     return False
 
 
+def _has_forbidden_raw_text_char(value: str) -> bool:
+    """True if value contains a raw C0 control, DEL, or lone UTF-16 surrogate code point.
+
+    None of these are rejected by plain `isinstance(value, str)` / non-empty checks, so a
+    NUL/ESC/DEL byte or a lone surrogate (e.g. from a JSON `\\ud800` escape with no matching
+    low surrogate) can slip through field-presence checks as "valid" text (FV1-INTERACTION-
+    DESIGN-DEV-12, FV1-INTERACTION-DESIGN-DEV-13). A lone surrogate cannot be UTF-8 encoded,
+    which otherwise only surfaces later as a `UnicodeEncodeError` when the report is printed
+    or serialised with `--json`. Used for any text field (URL, access_conditions, ...) that
+    is echoed verbatim into the report.
+    """
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
 def _is_valid_external_url(value: Any) -> bool:
     if not _is_non_empty_str(value):
         return False
     if any(ch.isspace() for ch in value):
+        return False
+    if _has_forbidden_raw_text_char(value):
         return False
     try:
         parts = urlsplit(value)
@@ -264,6 +280,78 @@ def _error(code: str, location: str, message: str, **details: Any) -> dict[str, 
     if details:
         entry["details"] = details
     return entry
+
+
+_UNENCODABLE_TEXT_PLACEHOLDER = "<值含不可編碼之孤立代理碼，已略去>"
+
+
+def _has_lone_surrogate(value: str) -> bool:
+    """True if value contains a raw UTF-16 lone surrogate code point.
+
+    Unlike C0 control/DEL characters, a lone surrogate cannot be UTF-8 encoded at
+    all, which is what actually crashes `print()`/`json.dumps(...).encode()` on
+    report output. Control/DEL characters (e.g. a trailing `\\n`) encode fine and
+    may legitimately need to be echoed back verbatim in an error's raw-value detail
+    (see `_has_forbidden_raw_text_char`, which also rejects those for field
+    *validity*, a stricter and separate concern from mere encodability).
+    """
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
+def _sanitize_unencodable_report_text(value: Any) -> Any:
+    """Recursively replace any string containing a lone surrogate with a placeholder.
+
+    Most known unsafe input fields (url, local_export path, access_conditions) are
+    already rejected before they reach the report and are never echoed back. This is
+    the last line of defence for every other text field (e.g. a deliverable id used
+    verbatim in error `details`, or a mismatched `spec_version`/`source_commit` value)
+    that is not individually validated for character class before being placed into
+    the report: such a field must still not raise `UnicodeEncodeError` when the report
+    is printed or serialised with `--json` (FV1-INTERACTION-DESIGN-DEV-13). Legitimate
+    non-BMP characters (which are single, valid code points in a Python `str`, not raw
+    surrogate halves) are unaffected.
+    """
+    if isinstance(value, str):
+        if _has_lone_surrogate(value):
+            return _UNENCODABLE_TEXT_PLACEHOLDER
+        return value
+    if isinstance(value, dict):
+        return {key: _sanitize_unencodable_report_text(val) for key, val in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_unencodable_report_text(val) for val in value]
+    return value
+
+
+def _check_offline_boolean_claim_flag(
+    errors: list[dict[str, Any]],
+    container: dict[str, Any],
+    key: str,
+    location: str,
+    *,
+    invalid_type_code: str,
+    invalid_type_message: str,
+    forbidden_code: str,
+    forbidden_message: str,
+    **extra_details: Any,
+) -> None:
+    """Reject a boolean-only external-acceptance/access claim flag with a consistent contract.
+
+    Mirrors the viewports.mobile_scaled_desktop_only contract (FV1-INTERACTION-DESIGN-DEV-9):
+    checks field *presence* (not `value is True` alone), so any explicitly present
+    non-boolean value (string "true"/"false", 1, 0, explicit null, [], {}) is structurally
+    rejected instead of silently passing through. An omitted key keeps the original
+    optional-field contract (no error).
+    """
+    if key not in container:
+        return
+    value = container[key]
+    if not isinstance(value, bool):
+        errors.append(
+            _error(invalid_type_code, location, invalid_type_message, value=value, **extra_details)
+        )
+        return
+    if value is True:
+        errors.append(_error(forbidden_code, location, forbidden_message, **extra_details))
 
 
 def _child_path_and_schema(
@@ -577,6 +665,112 @@ def _check_text_or_list(
     return True
 
 
+def _check_local_export_path(
+    errors: list[dict[str, Any]],
+    rel_path_str: str,
+    location: str,
+    repo_root_resolved: Path,
+) -> None:
+    """Single validation entry point for a local_export deliverable path.
+
+    Replaces unguarded `Path.resolve()` / `is_relative_to()` / `is_file()` / `stat()`
+    calls: any invalid path (e.g. an embedded NUL byte) or filesystem-level failure
+    (resolution loop, permission error, name-too-long, etc.) is rejected with a
+    stable error code instead of letting the underlying exception escape. The
+    offending field's raw value is never echoed in the message or details: it may
+    contain unencodable code points (e.g. a lone surrogate) that would crash report
+    serialisation downstream, or content that must not be reflected back verbatim.
+    `location` already identifies which deliverable and field failed.
+    """
+    try:
+        rel_path = Path(rel_path_str)
+    except ValueError:
+        errors.append(
+            _error(
+                "INVALID_LOCAL_DELIVERABLE_PATH",
+                location,
+                "本機匯出檔案路徑格式無效",
+            )
+        )
+        return
+
+    if rel_path.is_absolute():
+        errors.append(
+            _error(
+                "DELIVERABLE_PATH_ESCAPES_ROOT",
+                location,
+                "本機匯出路徑必須為相對路徑",
+            )
+        )
+        return
+
+    try:
+        resolved = (repo_root_resolved / rel_path).resolve()
+        is_within_root = resolved.is_relative_to(repo_root_resolved)
+    except (ValueError, OSError, RuntimeError):
+        errors.append(
+            _error(
+                "INVALID_LOCAL_DELIVERABLE_PATH",
+                location,
+                "本機匯出檔案路徑無法解析",
+            )
+        )
+        return
+
+    if not is_within_root:
+        errors.append(
+            _error(
+                "DELIVERABLE_PATH_ESCAPES_ROOT",
+                location,
+                "本機匯出路徑超出 repo root",
+            )
+        )
+        return
+
+    try:
+        is_file = resolved.is_file()
+    except (ValueError, OSError):
+        errors.append(
+            _error(
+                "INVALID_LOCAL_DELIVERABLE_PATH",
+                location,
+                "本機匯出檔案無法查核（檔案系統錯誤）",
+            )
+        )
+        return
+
+    if not is_file:
+        errors.append(
+            _error(
+                "MISSING_LOCAL_DELIVERABLE_FILE",
+                location,
+                "本機匯出檔案不存在",
+            )
+        )
+        return
+
+    try:
+        size = resolved.stat().st_size
+    except (ValueError, OSError):
+        errors.append(
+            _error(
+                "INVALID_LOCAL_DELIVERABLE_PATH",
+                location,
+                "本機匯出檔案無法查核（檔案系統錯誤）",
+            )
+        )
+        return
+
+    if size == 0:
+        errors.append(
+            _error(
+                "EMPTY_LOCAL_DELIVERABLE_FILE",
+                location,
+                "本機匯出檔案為空檔（0 bytes）",
+            )
+        )
+
+
 def _validate_viewport(
     errors: list[dict[str, Any]],
     viewport: Any,
@@ -646,14 +840,16 @@ def _check_external_acceptance_claims(
     receipt: dict[str, Any], errors: list[dict[str, Any]]
 ) -> None:
     for key in ("v1_at_047_credited", "v1_at_060_credited"):
-        if receipt.get(key) is True:
-            errors.append(
-                _error(
-                    "FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM",
-                    key,
-                    f"離線設計清單不可將 {key} 設為 true",
-                )
-            )
+        _check_offline_boolean_claim_flag(
+            errors,
+            receipt,
+            key,
+            key,
+            invalid_type_code="INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG",
+            invalid_type_message=f"{key} 如提供必須為布林值，不可為字串、數字或其他型別",
+            forbidden_code="FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM",
+            forbidden_message=f"離線設計清單不可將 {key} 設為 true",
+        )
     claims = receipt.get("external_acceptance_claims")
     if claims is None:
         return
@@ -691,8 +887,7 @@ def _check_external_acceptance_claims(
                 )
         elif isinstance(val, dict):
             status = str(val.get("status", "")).strip().lower()
-            credited = val.get("credited") is True
-            if credited or status in {"passed", "pass", "verified", "credited", "accepted", "done", "已驗", "通過", "已認列"}:
+            if status in {"passed", "pass", "verified", "credited", "accepted", "done", "已驗", "通過", "已認列"}:
                 errors.append(
                     _error(
                         "FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM",
@@ -700,6 +895,28 @@ def _check_external_acceptance_claims(
                         f"離線清單檢查不可認列 {target}",
                     )
                 )
+            _check_offline_boolean_claim_flag(
+                errors,
+                val,
+                "credited",
+                f"external_acceptance_claims.{target}.credited",
+                invalid_type_code="INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG",
+                invalid_type_message=(
+                    f"external_acceptance_claims.{target}.credited 如提供必須為布林值，"
+                    "不可為字串、數字或其他型別"
+                ),
+                forbidden_code="FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM",
+                forbidden_message=f"離線清單檢查不可認列 {target}",
+            )
+        else:
+            errors.append(
+                _error(
+                    "INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG",
+                    f"external_acceptance_claims.{target}",
+                    f"external_acceptance_claims.{target} 如提供必須為布林值、文字狀態或物件",
+                    value=val,
+                )
+            )
 
 
 def _base_report(baseline: SpecBaseline, synthetic: bool = False) -> dict[str, Any]:
@@ -1100,85 +1317,76 @@ def validate_receipt(
         elif kind == "local_export":
             local_export_count += 1
             rel_path_str = item.get("path")
-            if not _check_required_text(
+            if _check_required_text(
                 errors, rel_path_str, f"{loc}.path", "MISSING_LOCAL_DELIVERABLE_PATH", "本機匯出檔案路徑"
             ):
-                pass
-            else:
-                rel_path = Path(rel_path_str)
-                if rel_path.is_absolute():
-                    errors.append(
-                        _error(
-                            "DELIVERABLE_PATH_ESCAPES_ROOT",
-                            f"{loc}.path",
-                            f"本機匯出路徑必須為相對路徑：{rel_path_str}",
-                            path=rel_path_str,
-                        )
-                    )
-                else:
-                    resolved = (repo_root_resolved / rel_path).resolve()
-                    if not resolved.is_relative_to(repo_root_resolved):
-                        errors.append(
-                            _error(
-                                "DELIVERABLE_PATH_ESCAPES_ROOT",
-                                f"{loc}.path",
-                                f"本機匯出路徑超出 repo root：{rel_path_str}",
-                                path=rel_path_str,
-                            )
-                        )
-                    elif not resolved.is_file():
-                        errors.append(
-                            _error(
-                                "MISSING_LOCAL_DELIVERABLE_FILE",
-                                f"{loc}.path",
-                                f"本機匯出檔案不存在：{rel_path_str}",
-                                path=rel_path_str,
-                            )
-                        )
-                    elif resolved.stat().st_size == 0:
-                        errors.append(
-                            _error(
-                                "EMPTY_LOCAL_DELIVERABLE_FILE",
-                                f"{loc}.path",
-                                f"本機匯出檔案為空檔（0 bytes）：{rel_path_str}",
-                                path=rel_path_str,
-                            )
-                        )
+                _check_local_export_path(errors, rel_path_str, f"{loc}.path", repo_root_resolved)
         elif kind == "external_link":
             external_link_count += 1
             url = item.get("url")
-            if not _is_valid_external_url(url):
+            url_is_valid = _is_valid_external_url(url)
+            if not url_is_valid:
+                # Never echo the raw url: it may carry raw control bytes or a lone
+                # surrogate that would crash --json report serialisation downstream
+                # (FV1-INTERACTION-DESIGN-DEV-12). The location already pinpoints
+                # which deliverable's url field failed.
                 errors.append(
                     _error(
                         "INVALID_EXTERNAL_URL",
                         f"{loc}.url",
-                        f"外部設計連結必須為合法 http/https URL：{url!r}",
-                        url=url,
+                        "外部設計連結必須為合法 http/https URL",
+                        deliverable_id=d_id,
                     )
                 )
+            access_conditions_value = item.get("access_conditions")
             access_ok = _check_required_text(
                 errors,
-                item.get("access_conditions"),
+                access_conditions_value,
                 f"{loc}.access_conditions",
                 "MISSING_EXTERNAL_ACCESS_CONDITIONS",
                 "外部連結存取條件（access_conditions）",
             )
-            if item.get("reachability_verified") is True or item.get("claims_accessible_offline") is True:
+            if access_ok and isinstance(access_conditions_value, str) and _has_forbidden_raw_text_char(
+                access_conditions_value
+            ):
+                # Never echo the raw access_conditions back: like the url field
+                # above, it may carry a raw control byte or a lone surrogate that
+                # would crash report serialisation downstream (FV1-INTERACTION-
+                # DESIGN-DEV-13). The location already pinpoints the failing field.
+                access_ok = False
                 errors.append(
                     _error(
-                        "FORBIDDEN_EXTERNAL_ACCESS_ASSUMPTION",
-                        loc,
-                        "離線檢查禁止宣稱外部連結可達性已驗證",
+                        "INVALID_EXTERNAL_ACCESS_CONDITIONS",
+                        f"{loc}.access_conditions",
+                        "外部連結存取條件（access_conditions）含不可編碼或控制字元",
                         deliverable_id=d_id,
                     )
+                )
+            for flag_key in ("reachability_verified", "claims_accessible_offline"):
+                _check_offline_boolean_claim_flag(
+                    errors,
+                    item,
+                    flag_key,
+                    f"{loc}.{flag_key}",
+                    invalid_type_code="INVALID_EXTERNAL_ACCESS_FLAG",
+                    invalid_type_message=(
+                        f"{loc}.{flag_key} 如提供必須為布林值，不可為字串、數字或其他型別"
+                    ),
+                    forbidden_code="FORBIDDEN_EXTERNAL_ACCESS_ASSUMPTION",
+                    forbidden_message="離線檢查禁止宣稱外部連結可達性已驗證",
+                    deliverable_id=d_id,
                 )
             report["external_links"].append(
                 {
                     "deliverable_id": d_id,
-                    "url": url,
-                    "access_conditions": item.get("access_conditions") if access_ok else None,
+                    "url": url if url_is_valid else None,
+                    "access_conditions": access_conditions_value if access_ok else None,
                     "reachability_verified": False,
-                    "note": "僅離線核對連結格式與存取條件登錄；未連線，不代表可存取或已認列 V1-AT-047／V1-AT-060",
+                    "note": (
+                        "僅離線核對連結格式與存取條件登錄；未連線，不代表可存取或已認列 V1-AT-047／V1-AT-060"
+                        if url_is_valid
+                        else "外部連結格式無效，未登錄原始值"
+                    ),
                 }
             )
 
@@ -1842,7 +2050,7 @@ def validate_receipt(
 
     report["status"] = status
     report["exit_code"] = EXIT_CODES[status]
-    return report
+    return _sanitize_unencodable_report_text(report)
 
 
 def format_report_text(report: dict[str, Any]) -> str:

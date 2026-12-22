@@ -323,7 +323,7 @@ class ChairmanFlowTests(unittest.TestCase):
 
         self.assertEqual(reason, "provider_health_triage")
 
-    def test_repeated_failure_records_ignore_tasks_covered_by_workspace_baseline_task(self) -> None:
+    def test_repeated_failures_are_visible_even_with_a_helper(self) -> None:
         state = {
             "failure_streaks": {
                 "UI-FE-ADM-FLT:owner": {
@@ -343,9 +343,9 @@ class ChairmanFlowTests(unittest.TestCase):
         status = {
             "tasks": [
                 {
-                    "id": supervisor.WORKSPACE_BASELINE_TASK_ID,
+                    "id": "OPEN-HELPER",
                     "status": "in_progress",
-                    "helper_kind": supervisor.WORKSPACE_BASELINE_HELPER_KIND,
+                    "helper_kind": "existing_helper",
                     "covers_task_ids": ["UI-FE-ADM-FLT"],
                 }
             ]
@@ -353,7 +353,7 @@ class ChairmanFlowTests(unittest.TestCase):
 
         records = supervisor.repeated_failure_records(state, status)
 
-        self.assertEqual([item["task_id"] for item in records], ["UI-FE-TEN-PSG"])
+        self.assertCountEqual([item["task_id"] for item in records], ["UI-FE-ADM-FLT", "UI-FE-TEN-PSG"])
 
 
     def test_chair_review_message_requires_approval_actions_for_approval_triage(self) -> None:
@@ -447,7 +447,7 @@ class ChairmanFlowTests(unittest.TestCase):
 
         self.assertEqual(reason, "provider_health_triage")
 
-    def test_repeated_failure_records_ignore_tasks_covered_by_workspace_baseline_task(self) -> None:
+    def test_repeated_failures_are_visible_even_with_a_helper(self) -> None:
         state = {
             "failure_streaks": {
                 "UI-FE-ADM-FLT:owner": {
@@ -467,9 +467,9 @@ class ChairmanFlowTests(unittest.TestCase):
         status = {
             "tasks": [
                 {
-                    "id": supervisor.WORKSPACE_BASELINE_TASK_ID,
+                    "id": "OPEN-HELPER",
                     "status": "in_progress",
-                    "helper_kind": supervisor.WORKSPACE_BASELINE_HELPER_KIND,
+                    "helper_kind": "existing_helper",
                     "covers_task_ids": ["UI-FE-ADM-FLT"],
                 }
             ]
@@ -477,9 +477,9 @@ class ChairmanFlowTests(unittest.TestCase):
 
         records = supervisor.repeated_failure_records(state, status)
 
-        self.assertEqual([item["task_id"] for item in records], ["UI-FE-TEN-PSG"])
+        self.assertCountEqual([item["task_id"] for item in records], ["UI-FE-ADM-FLT", "UI-FE-TEN-PSG"])
 
-    def test_chair_review_reason_skips_reassignment_when_workspace_baseline_task_covers_loops(self) -> None:
+    def test_chair_review_sees_failures_with_an_open_helper(self) -> None:
         reason = supervisor.chair_review_reason(
             {
                 "failure_streaks": {
@@ -504,9 +504,9 @@ class ChairmanFlowTests(unittest.TestCase):
             status={
                 "tasks": [
                     {
-                        "id": supervisor.WORKSPACE_BASELINE_TASK_ID,
+                        "id": "OPEN-HELPER",
                         "status": "in_progress",
-                        "helper_kind": supervisor.WORKSPACE_BASELINE_HELPER_KIND,
+                        "helper_kind": "existing_helper",
                         "covers_task_ids": ["UI-FE-ADM-FLT"],
                     }
                 ]
@@ -514,7 +514,7 @@ class ChairmanFlowTests(unittest.TestCase):
             config={"paths": {}},
         )
 
-        self.assertEqual(reason, "operational_review")
+        self.assertEqual(reason, "reassignment_triage")
 
     def test_chair_review_reason_prioritizes_dependency_ready_blocked_tasks(self) -> None:
         status = {
@@ -696,7 +696,7 @@ class ChairmanFlowTests(unittest.TestCase):
             )
         )
 
-    def test_reassignment_triage_synthesizes_followup_unblock_action(self) -> None:
+    def test_reassignment_triage_requires_explicit_followup_unblock_action(self) -> None:
         payload = {
             "version": 1,
             "decision": "operational_review",
@@ -745,22 +745,9 @@ class ChairmanFlowTests(unittest.TestCase):
             status=status,
         )
 
-        self.assertEqual(
-            normalized["task_actions"],
-            [
-                {
-                    "task_id": "UI-FE-DRV-ONB",
-                    "action": "create_unblock_task",
-                    "unblock_kind": "history_repair",
-                    "reason": (
-                        "Chairman follow-up from reassignment_triage: UI-FE-DRV-ONB remains "
-                        "dependency-ready blocked; materialize the history_repair unblock path now."
-                    ),
-                }
-            ],
-        )
+        self.assertEqual(normalized["task_actions"], [])
         self.assertIsNone(supervisor.validate_chair_review_payload(normalized))
-        self.assertIsNone(
+        self.assertIsNotNone(
             supervisor.validate_chair_review_context(
                 normalized,
                 reason="reassignment_triage",
@@ -770,7 +757,7 @@ class ChairmanFlowTests(unittest.TestCase):
             )
         )
 
-    def test_reassignment_triage_synthesizes_resume_parent_followup_action(self) -> None:
+    def test_reassignment_triage_requires_explicit_resume_parent_followup_action(self) -> None:
         payload = {
             "version": 1,
             "decision": "operational_review",
@@ -817,22 +804,8 @@ class ChairmanFlowTests(unittest.TestCase):
             status=status,
         )
 
-        self.assertEqual(
-            normalized["task_actions"],
-            [
-                {
-                    "task_id": "ADM-UI-RD-006",
-                    "action": "resume_parent_task",
-                    "resume_status": "todo",
-                    "reason": (
-                        "Chairman follow-up from reassignment_triage: "
-                        "ADM-UI-RD-006-UNBLOCK-HISTORY-REPAIR already resolved the blocker for "
-                        "ADM-UI-RD-006; resume the parent."
-                    ),
-                }
-            ],
-        )
-        self.assertIsNone(
+        self.assertEqual(normalized["task_actions"], [])
+        self.assertIsNotNone(
             supervisor.validate_chair_review_context(
                 normalized,
                 reason="reassignment_triage",
@@ -2893,7 +2866,7 @@ class ChairmanFlowTests(unittest.TestCase):
             self.assertIsNone(state["chair_review"]["active_review"])
             self.assertEqual(state["chair_review"]["last_reason"], "blocked_task_triage")
 
-    def test_refresh_chair_review_state_materializes_workspace_baseline_task_from_reassignment_focus(self) -> None:
+    def test_review_prose_does_not_assign_work(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             review_dir = root / "chair-reviews"
@@ -2963,181 +2936,22 @@ class ChairmanFlowTests(unittest.TestCase):
 
             with (
                 mock.patch.object(supervisor, "safe_load_approval_state", return_value={"pending": [], "history": []}),
-                mock.patch.object(supervisor, "create_chair_workspace_baseline_task", return_value=True) as create_task,
+                mock.patch.object(supervisor, "create_chair_unblock_task") as create_task,
             ):
                 changed = supervisor.refresh_chair_review_state(config, state, provider_report={})
 
             self.assertTrue(changed)
-            create_task.assert_called_once()
-            self.assertEqual(create_task.call_args.kwargs["preferred_owner"], "Claude")
+            create_task.assert_not_called()
             self.assertIsNone(state["chair_review"]["active_review"])
             self.assertEqual(state["chair_review"]["last_reason"], "reassignment_triage")
 
-    def test_refresh_chair_review_state_synthesizes_reassignment_followup_unblock_action(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            review_dir = root / "chair-reviews"
-            review_dir.mkdir(parents=True, exist_ok=True)
-            markdown_path = review_dir / "20260528T000500Z-claude2.md"
-            json_path = review_dir / "20260528T000500Z-claude2.json"
-            status_path = root / "ai-status.json"
-            markdown_path.write_text("# Review\n", encoding="utf-8")
-            json_path.write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "decision": "operational_review",
-                        "approval_ttl_minutes": 45,
-                        "reason": "Move failing owner off Codex and unblock the blocked parent.",
-                        "blocked_by": [
-                            "UI-FE-DRV-ONB remains blocked (history_repair); not reassignable while blocked."
-                        ],
-                        "approval_actions": [],
-                        "reassignment_actions": [],
-                        "task_actions": [],
-                        "provider_actions": [],
-                        "recommended_focus": [
-                            "Run blocked_task_triage for UI-FE-DRV-ONB: create history_repair unblock task."
-                        ],
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            status_path.write_text(
-                json.dumps(
-                    {
-                        "tasks": [
-                            {"id": "DEP-001", "status": "done"},
-                            {
-                                "id": "UI-FE-DRV-ONB",
-                                "owner": "Codex2",
-                                "reviewer": "Claude2",
-                                "status": "blocked",
-                                "depends_on": ["DEP-001"],
-                                "next": "History repair audit still required.",
-                            },
-                        ]
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            (root / "activity-log.jsonl").write_text("", encoding="utf-8")
-            (root / "event-queue.jsonl").write_text("", encoding="utf-8")
-            config = {
-                "paths": {
-                    "status_file": str(status_path),
-                    "state_file": str(root / "state.json"),
-                    "approval_queue": str(root / "approval-queue.json"),
-                    "activity_log": str(root / "activity-log.jsonl"),
-                    "event_queue": str(root / "event-queue.jsonl"),
-                },
-                "agents": {
-                    "codex": {"display_name": "Codex", "provider": "codex"},
-                    "codex2": {"display_name": "Codex2", "provider": "codex2"},
-                    "claude2": {"display_name": "Claude2", "provider": "claude2"},
-                },
-                "chair_review": {"enabled": True, "cooldown_seconds": 900},
-            }
-            state = {
-                "queue": {"events": {"evt-chair": {"status": "completed"}}},
-                "workers": {},
-                "chair_review": {
-                    "active_review": {
-                        "agent_id": "claude2",
-                        "agent": "Claude2",
-                        "reason": "reassignment_triage",
-                        "queue_event_id": "evt-chair",
-                        "markdown_path": str(markdown_path),
-                        "json_path": str(json_path),
-                    }
-                },
-            }
+    def test_reassignment_does_not_turn_text_into_actions(self) -> None:
+        payload = {"blocked_by": ["TASK-1: history repair"], "task_actions": []}
+        result = supervisor.normalize_chair_review_payload_for_reason(
+            payload, reason="reassignment_triage", config={}, status={"tasks": [
+                {"id": "TASK-1", "status": "blocked", "owner": "Claude"}]})
+        self.assertEqual(result["task_actions"], [])
 
-            with (
-                mock.patch.object(supervisor, "safe_load_approval_state", return_value={"pending": [], "history": []}),
-                mock.patch.object(supervisor, "create_chair_unblock_task", return_value=True) as create_unblock,
-                mock.patch.object(supervisor, "create_chair_workspace_baseline_task", return_value=False),
-            ):
-                changed = supervisor.refresh_chair_review_state(config, state, provider_report={})
-
-            self.assertTrue(changed)
-            create_unblock.assert_called_once()
-            action = create_unblock.call_args.args[2]
-            self.assertEqual(action["task_id"], "UI-FE-DRV-ONB")
-            self.assertEqual(action["action"], "create_unblock_task")
-            self.assertEqual(action["unblock_kind"], "history_repair")
-            self.assertIn("reassignment_triage", action["reason"])
-            self.assertEqual(
-                state["chair_review"]["last_decision"]["task_actions"][0]["task_id"],
-                "UI-FE-DRV-ONB",
-            )
-            self.assertIsNone(state["chair_review"]["active_review"])
-            self.assertEqual(state["chair_review"]["last_reason"], "reassignment_triage")
-
-    def test_materialize_workspace_baseline_task_from_last_decision_uses_last_reviewer(self) -> None:
-        config = {"paths": {"status_file": "ai-status.json"}}
-        state = {
-            "chair_review": {
-                "last_reason": "reassignment_triage",
-                "last_reviewer": "Claude",
-                "last_decision": {
-                    "reason": "Shared workspace-baseline blocker",
-                    "blocked_by": ["@drts/ui-tokens and @drts/contracts module resolution"],
-                    "recommended_focus": ["Dispatch a workspace-baseline repair task"],
-                },
-            }
-        }
-
-        with mock.patch.object(supervisor, "create_chair_workspace_baseline_task", return_value=True) as create_task:
-            changed = supervisor.materialize_workspace_baseline_task_from_last_decision(
-                config,
-                state,
-                provider_report={},
-            )
-
-        self.assertTrue(changed)
-        create_task.assert_called_once_with(
-            config,
-            state,
-            state["chair_review"]["last_decision"],
-            {},
-            preferred_owner="Claude",
-        )
-
-    def test_ensure_workspace_baseline_task_dispatch_queues_owner_event(self) -> None:
-        task = {
-            "id": "UI-BASELINE-001",
-            "status": "backlog",
-            "owner": "Claude",
-            "reviewer": "Codex",
-        }
-        state = {}
-
-        with (
-            mock.patch.object(supervisor, "load_status", return_value={"tasks": [task]}),
-            mock.patch.object(supervisor, "chair_dispatch_action_reason", return_value=("Claude", "owned_ready_dispatch")),
-            mock.patch.object(supervisor, "is_agent_dispatch_paused", return_value=False),
-            mock.patch.object(supervisor, "ready_dispatch_settings", return_value={"active_worker_statuses": ["running"]}),
-            mock.patch.object(supervisor, "outstanding_delivery_agent_counts", return_value={}),
-            mock.patch.object(supervisor, "outstanding_delivery_indexes", return_value=(set(), {}, set())),
-            mock.patch.object(supervisor, "build_dispatch_event", return_value={"key": "evt-baseline", "task_id": "UI-BASELINE-001"}),
-            mock.patch.object(supervisor, "queue_delivery_event", return_value=True) as queue_event,
-            mock.patch.object(supervisor, "write_activity_log") as write_log,
-        ):
-            changed = supervisor.ensure_workspace_baseline_task_dispatch(
-                {"paths": {"status_file": "ai-status.json"}},
-                state,
-                provider_report={},
-            )
-
-        self.assertTrue(changed)
-        queue_event.assert_called_once()
-        write_log.assert_called_once()
-        self.assertIn("evt-baseline", state["seen_event_keys"])
 
     def test_refresh_chair_review_state_applies_resume_parent_task_action(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -4150,7 +3964,7 @@ class CandidateCiResumeTests(unittest.TestCase):
                 payload = {**base, "decision": reason, "task_actions": []}
                 normalized = supervisor.normalize_chair_review_payload_for_reason(payload, reason=reason, config={}, status=status)
                 if reason == "reassignment_triage":
-                    self.assertEqual([a["action"] for a in normalized["task_actions"]], ["create_unblock_task"])
+                    self.assertEqual([a["action"] for a in normalized["task_actions"]], [])
                 else:
                     self.assertIn(f"{self.task['id']}:create_unblock_task", supervisor.validate_chair_review_context(
                         normalized, reason=reason, approval_state={"pending": []}, config={}, status=status) or "")
@@ -4240,7 +4054,7 @@ class CandidateCiResumeTests(unittest.TestCase):
                 self.assertFalse(any("chair_unblock" in row or "chair_parent_resume" in row for row in rows))
                 self.assertFalse(self.board_log.exists())
 
-    def test_R2_task_without_explicit_decision_still_gets_reassignment_helper(self) -> None:
+    def test_R2_no_helper_without_explicit_decision(self) -> None:
         payload = {"version": 1, "decision": "reassignment_triage", "approval_ttl_minutes": 45,
                    "reason": "Route the blocked task", "blocked_by": [self.task["id"]], "approval_actions": [],
                    "reassignment_actions": [], "task_actions": [], "provider_actions": [],
@@ -4248,7 +4062,7 @@ class CandidateCiResumeTests(unittest.TestCase):
         normalized = supervisor.normalize_chair_review_payload_for_reason(
             payload, reason="reassignment_triage", config=self.config, status=json.loads(self.path.read_text()))
         self.assertEqual([(a["task_id"], a["action"]) for a in normalized["task_actions"]],
-                         [(self.task["id"], "create_unblock_task")])
+                         [])
 
     def test_R1_dependency_regressed_or_added_during_github_read_fails_closed(self) -> None:
         import github_bus
@@ -4390,7 +4204,7 @@ class CandidateCiResumeTests(unittest.TestCase):
         normalized = supervisor.normalize_chair_review_payload_for_reason(
             {**payload, "decision": "reassignment_triage", "task_actions": [], "blocked_by": [self.task["id"]]},
             reason="reassignment_triage", config=self.config, status=board)
-        self.assertEqual([a["action"] for a in normalized["task_actions"]], ["create_unblock_task"])
+        self.assertEqual([a["action"] for a in normalized["task_actions"]], [])
 
 
     HELD_DEFERRAL = ("HELD-UNBLOCK: Existing governance helper requires original human triage; no nested helper "
@@ -4472,7 +4286,7 @@ class CandidateCiResumeTests(unittest.TestCase):
                     self.mixed_payload("reassignment_triage", blocked_by), reason="reassignment_triage",
                     config=self.config, status=snapshot)
                 synthesized = [a["task_id"] for a in normalized["task_actions"] if a["action"] == "create_unblock_task"]
-                self.assertEqual(synthesized, [] if kind == "no_task_named" else ["HELD-UNBLOCK"])
+                self.assertEqual(synthesized, [])
 
     def test_R6_deferral_never_waives_an_ordinary_or_non_blocked_task(self) -> None:
         # Ordinary blocked task (helper route can succeed): a reasoned deferral is not a waiver.
@@ -4487,7 +4301,7 @@ class CandidateCiResumeTests(unittest.TestCase):
             "blocked_task_triage must resolve blocked tasks via CI-RECOVERY-EXAMPLE:create_unblock_task")
         normalized = supervisor.normalize_chair_review_payload_for_reason(
             {**payload, "decision": "reassignment_triage"}, reason="reassignment_triage", config=self.config, status=self.board)
-        self.assertEqual([a["action"] for a in normalized["task_actions"]], ["create_unblock_task"])
+        self.assertEqual([a["action"] for a in normalized["task_actions"]], [])
         # Named governance task that is not actually blocked: nothing to defer, nothing changes.
         self.add_held_governance_helper(status="in_progress")
         selection = supervisor.chair_blocked_task_selection(self.config, self.board)
@@ -4538,7 +4352,7 @@ class CandidateCiResumeTests(unittest.TestCase):
                 self.assertEqual(self.runtime_rows(), ["chair_parent_resume_applied", "chair_review_applied"])
                 self.assertEqual(runtime.get("governance_escalations", {}), {})
 
-    def test_R6_operator_deferral_outside_a_valid_mixed_batch_keeps_helper_route(self) -> None:
+    def test_R6_operator_deferral_is_not_a_helper_request(self) -> None:
         import github_bus
         self.add_operator_hold()
         snapshot = json.loads(json.dumps(self.board))
@@ -4572,7 +4386,7 @@ class CandidateCiResumeTests(unittest.TestCase):
                      if kind == "unmatched_id" else blocked_by},
                     reason="reassignment_triage", config=self.config, status=snapshot)
                 if kind != "unmatched_id":
-                    self.assertIn(("OPERATOR-ONLY", "create_unblock_task"),
+                    self.assertNotIn(("OPERATOR-ONLY", "create_unblock_task"),
                                   [(a["task_id"], a["action"]) for a in normalized["task_actions"]])
 
     def use_real_agent_config(self) -> None:
@@ -4654,15 +4468,14 @@ class CandidateCiResumeTests(unittest.TestCase):
                 self.assertEqual(effects["state"]["tasks"][0]["status"], "review")
                 self.assertEqual(effects["state"]["tasks"][1:], [governance, operator])
                 self.assertEqual(effects["rows"], ["chair_parent_resume_applied", "chair_review_applied"])
-        # Ordinary batch without recovery: the existing synthesized helper route still materializes,
-        # which also shows this config really reaches the assign writer and queue port.
+        # Prose alone cannot authorize a helper or enqueue work.
         self.board = json.loads(json.dumps(base))
         self.add_operator_hold()
         payload = {**self.mixed_payload("reassignment_triage", [self.OPERATOR_DEFERRAL]), "task_actions": []}
         effects = self.refresh_side_effects("reassignment_triage", payload)
-        self.assertEqual(effects["helpers"], ["OPERATOR-ONLY-UNBLOCK-MANUAL-UNBLOCK"])
-        self.assertEqual(effects["wakes"], 1)
-        self.assertIn("chair_unblock_task_created", effects["rows"])
+        self.assertEqual(effects["helpers"], [])
+        self.assertEqual(effects["wakes"], 0)
+        self.assertNotIn("chair_unblock_task_created", effects["rows"])
         # An explicit helper action in an otherwise valid mixed batch keeps its normal path too.
         self.board = json.loads(json.dumps(base))
         self.add_operator_hold()
@@ -4686,7 +4499,7 @@ class CandidateCiResumeTests(unittest.TestCase):
              "recommended_focus": ["ORDINARY-ACTIONABLE"]},
             reason="reassignment_triage", config=self.config, status=self.board)
         self.assertEqual([(a["task_id"], a["action"]) for a in normalized["task_actions"]],
-                         [(self.task["id"], "resume_parent_task"), ("ORDINARY-ACTIONABLE", "create_unblock_task")])
+                         [(self.task["id"], "resume_parent_task")])
 
     # Compact adaptation of the native 20261028T104828Z-claude.json blocked_by, not a verbatim copy:
     # the fourth entry's ancestor/next wording differs from the on-disk original. It keeps the
@@ -4983,9 +4796,9 @@ class CandidateCiResumeTests(unittest.TestCase):
     def deferred_and_synthesized(self, payload: dict, status: dict) -> tuple[set, list]:
         selection = supervisor.chair_blocked_task_selection(self.config, status)
         deferred = supervisor.chair_reasoned_deferral_task_ids(self.config, payload, selection, status)
-        synthesized = supervisor.synthesize_reassignment_followup_task_actions(
-            self.config, {**payload, "decision": "reassignment_triage"}, status)
-        return deferred, [(a["task_id"], a["action"]) for a in synthesized]
+        synthesized = supervisor.normalize_chair_review_payload_for_reason(
+            payload, reason="reassignment_triage", config=self.config, status=status).get("task_actions", [])
+        return deferred, [a for a in synthesized if a not in payload.get("task_actions", [])]
 
     def test_R7_chair_prompt_teaches_reasoned_deferral_eligibility_and_grammar(self) -> None:
         message = self.chair_message(self.board)
@@ -5085,7 +4898,7 @@ class CandidateCiResumeTests(unittest.TestCase):
         self.assertEqual(supervisor.chair_deferral_entry_task_ids(ordinary), {"OPERATOR-ONLY"})
         deferred, synthesized = self.deferred_and_synthesized(ordinary, snapshot)
         self.assertEqual(deferred, set())
-        self.assertIn(("OPERATOR-ONLY", "create_unblock_task"), synthesized)
+        self.assertNotIn(("OPERATOR-ONLY", "create_unblock_task"), synthesized)
         # Stale or malformed explicit recovery voids every deferral of the mixed batch up front.
         for kind, action in {"stale_fingerprint": {**self.action, "blocker_fingerprint": "0" * 64},
                              "stale_generation": {**self.action, "candidate_generation": "generation-two"},
@@ -5350,7 +5163,7 @@ class SupervisorMergedAcceptanceResumeTests(unittest.TestCase):
                 plain = supervisor.normalize_chair_review_payload_for_reason(
                     self.chair_payload(reason=reason), reason=reason, config=self.config, status=status)
                 if reason == "reassignment_triage":
-                    self.assertEqual([a["action"] for a in plain["task_actions"]], ["create_unblock_task"])
+                    self.assertEqual([a["action"] for a in plain["task_actions"]], [])
                 else:
                     self.assertIn(f"{self.task['id']}:create_unblock_task", supervisor.validate_chair_review_context(
                         plain, reason=reason, approval_state={"pending": []}, config=self.config, status=status) or "")
@@ -5401,8 +5214,6 @@ class SupervisorMergedAcceptanceResumeTests(unittest.TestCase):
                     normalized = supervisor.normalize_chair_review_payload_for_reason(
                         self.chair_payload(explicit, reason=reason), reason=reason, config=self.config, status=status)
                     self.assertEqual(normalized["task_actions"], [explicit])
-                    self.assertEqual(supervisor.synthesize_reassignment_followup_task_actions(
-                        self.config, self.chair_payload(explicit, reason=reason), status), [])
                     with mock.patch.object(supervisor, "queue_delivery_event") as wake:
                         error, changed = self.run_native_chair_review(self.chair_payload(explicit, reason=reason), reason)
                     self.assertIsNone(error)
@@ -5413,7 +5224,7 @@ class SupervisorMergedAcceptanceResumeTests(unittest.TestCase):
                     plain = supervisor.normalize_chair_review_payload_for_reason(
                         self.chair_payload(reason=reason), reason=reason, config=self.config, status=status)
                     if reason == "reassignment_triage":
-                        self.assertEqual([a["action"] for a in plain["task_actions"]], ["create_unblock_task"])
+                        self.assertEqual([a["action"] for a in plain["task_actions"]], [])
                     else:
                         self.assertIn(f"{self.task['id']}:create_unblock_task", supervisor.validate_chair_review_context(
                             plain, reason=reason, approval_state={"pending": []}, config=self.config, status=status) or "")
@@ -6038,8 +5849,6 @@ class ExistingMergedAcceptanceBoundedAdmissionTests(unittest.TestCase):
         mention = self.payload("reassignment_triage", [], [self.TARGET])
         self.assertEqual([r["task_id"] for r in supervisor.reassignment_followup_task_records(self.config, mention, status)],
                          [self.TARGET])
-        self.assertEqual(supervisor.synthesize_reassignment_followup_task_actions(
-            self.config, self.payload("reassignment_triage", [action], [self.TARGET]), status), [])
 
         # Actual mixed batch: one exact merged resume plus specific deferrals for the
         # unrelated window records. The deferral is only valid because the resume matches.
@@ -6089,7 +5898,7 @@ class ExistingMergedAcceptanceBoundedAdmissionTests(unittest.TestCase):
             self.payload("reassignment_triage", [], self.deferrals()), reason="reassignment_triage",
             config=self.config, status=status)
         self.assertEqual([(a["task_id"], a["action"]) for a in plain["task_actions"]],
-                         [(t, "create_unblock_task") for t in self.window()])
+                         [])
 
     def stale_actions(self, status: dict) -> dict[str, dict]:
         return {
@@ -6378,8 +6187,6 @@ class ExistingMergedAcceptanceBoundedAdmissionTests(unittest.TestCase):
                 self.assertIn("merged_acceptance=eligible", lines[-1])
                 # It requires no action and synthesizes none; the old helper is never reused.
                 self.assertIsNone(self.context_error(self.payload("blocked_task_triage", self.window_helpers()), board))
-                self.assertEqual(supervisor.synthesize_reassignment_followup_task_actions(
-                    self.config, self.payload("reassignment_triage", [], [self.TARGET]), board), [])
                 self.assertFalse(supervisor.apply_chair_parent_resume_action(
                     self.config, {}, {"task_id": self.TARGET, "action": "resume_parent_task", "reason": "old helper"}))
                 self.assert_untouched(before)

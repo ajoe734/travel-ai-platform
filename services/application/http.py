@@ -259,6 +259,38 @@ class Application:
         return tuple(body[field] for field in fields)
 
     @staticmethod
+    def _expected_lease(body: Mapping[str, Any], tenant_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int | None]:
+        """FV1-INTERACTION-TIMELINE：work.take-over／work.return-to-ai 可選的
+        ``expected_lease``——呼叫端（例如工作台）回報自己原本查核／送出那次
+        claim／release 當時使用的 Thread、handoff attempt 與 owner_epoch，交
+        services.execution.engine 在鎖內核對目前租約是否仍是同一筆，不是只核對
+        「目前 owner 剛好是誰」。省略整個欄位時回傳全 None，維持既有呼叫端既有行為。
+
+        ``attempt_id`` 只傳本地識別值（不是 ``{tenant_id, id}`` 參照）：這個 attempt 一律屬於
+        呼叫端自己已驗證登入的 tenant（Thread handoff attempt 不可能跨租戶），伺服器端直接以
+        ``tenant_id`` 重組成內部參照，不信任、也不需要請求 body 自己宣告 tenant_id——body 任何
+        位置出現 "tenant_id" 鍵都會被 ``_untrusted()`` 當成偽造受信任上下文而整請求拒收
+        （見 ``_body()``），這個欄位因此不能、也不必是巢狀 dict。
+        """
+        lease = body.get("expected_lease")
+        if lease is None:
+            return None, None, None
+        try:
+            if (not isinstance(lease, dict) or set(lease) != {"thread_id", "attempt_id", "owner_epoch"}
+                    or not isinstance(lease["thread_id"], str) or str(uuid.UUID(lease["thread_id"])) != lease["thread_id"]
+                    or type(lease["owner_epoch"]) is not int or lease["owner_epoch"] < 1):
+                raise InvalidApplicationRequest("expected_lease 格式不符")
+            attempt_id = lease["attempt_id"]
+            attempt = None
+            if attempt_id is not None:
+                if not isinstance(attempt_id, str) or str(uuid.UUID(attempt_id)) != attempt_id:
+                    raise InvalidApplicationRequest("expected_lease.attempt_id 格式不符")
+                attempt = {"tenant_id": tenant_id, "id": attempt_id}
+        except (ValueError, TypeError) as exc:
+            raise InvalidApplicationRequest("expected_lease 格式不符") from exc
+        return {"tenant_id": tenant_id, "id": lease["thread_id"]}, attempt, lease["owner_epoch"]
+
+    @staticmethod
     def _timestamp(value: Any, field: str) -> str:
         if not isinstance(value, str):
             raise _HttpError(400, "INVALID_REQUEST", f"{field} 必須是 ISO-8601 時間")
@@ -284,7 +316,8 @@ class Application:
                             self._body(environ) if method == "POST" else {},
                             environ.get("HTTP_IDEMPOTENCY_KEY"))
         if method == "GET" and parts == ("v1", "context"):
-            return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind, "capabilities": sorted(context.capabilities)}
+            return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind,
+                         "capabilities": sorted(context.capabilities), "actor_id": context.actor["actor_id"]}
         if (method == "POST" and len(parts) == 4 and parts[:2] == ("v1", "refunds")
                 and parts[3] in ("challenge", "confirm") and self._journey):
             self._require(context, "traveler:refund:confirm", subject="TRAVELER")
@@ -375,12 +408,14 @@ class Application:
                 return 200, self._workbench.stop_work(context.tenant_id, work_id, reason=reason, now=self._clock())
             if action == "take-over":
                 case_id, reason = self._required(body, "case_id", "reason")
-                return 200, self._workbench.take_over(context.tenant_id, case_id=case_id, work_id=work_id, new_owner=dict(context.actor), reason=reason, now=self._clock(), at_takeover_snapshot=body.get("at_takeover_snapshot"))
+                expected_thread, expected_attempt, expected_epoch = self._expected_lease(body, context.tenant_id)
+                return 200, self._workbench.take_over(context.tenant_id, case_id=case_id, work_id=work_id, new_owner=dict(context.actor), reason=reason, now=self._clock(), at_takeover_snapshot=body.get("at_takeover_snapshot"), expected_thread=expected_thread, expected_attempt=expected_attempt, expected_epoch=expected_epoch)
             if action == "return-to-ai":
                 if self._source_reader is None or self._ai_owner is None:
                     raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝權威來源讀取器或 AI owner")
                 case_id, ai_proposal = self._required(body, "case_id", "ai_proposal")
-                return 200, self._workbench.return_to_ai(context.tenant_id, case_id=case_id, work_id=work_id, ai_owner=dict(self._ai_owner), source_reader=lambda: dict(self._source_reader(context, work_id)), ai_proposal=ai_proposal, now=self._clock())
+                expected_thread, expected_attempt, expected_epoch = self._expected_lease(body, context.tenant_id)
+                return 200, self._workbench.return_to_ai(context.tenant_id, case_id=case_id, work_id=work_id, ai_owner=dict(self._ai_owner), source_reader=lambda: dict(self._source_reader(context, work_id)), ai_proposal=ai_proposal, now=self._clock(), expected_thread=expected_thread, expected_attempt=expected_attempt, expected_epoch=expected_epoch)
         if method == "POST" and len(parts) == 5 and parts[:3] == ("v1", "workbench", "decisions") and parts[4] == "submit":
             self._require(context, "workbench:write", subject=_MERCHANT)
             body, nonce = self._body(environ), environ.get("HTTP_X_APPROVAL_NONCE")

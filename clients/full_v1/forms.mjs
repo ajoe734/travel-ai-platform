@@ -25,6 +25,10 @@ export const groups = {
   search: { markRead: 'notification', snooze: 'notification until' }, // UI-23
   notifications: { markRead: 'notification', snooze: 'notification until' },
   link: {}, travelerWork: {}, partner: {},
+  // FV1-INTERACTION-TIMELINE：工作台 Thread 時間線，接 /v1/threads/{id}/{action}，待設計正式視覺稿。
+  thread: { claim: 'expected_epoch', release: 'expected_epoch', reply: 'expected_epoch causation_id text', transfer: 'session_id' },
+  // 唯讀：/v1/threads/{id}/{audio,citations,receipts}，分層錄音存取、引用與送達收據，無獨立寫入動作。
+  threadAudio: {}, threadCitations: {}, threadReceipts: {},
 };
 
 export const text = v => typeof v === 'string' && v.trim().length > 0;
@@ -38,6 +42,10 @@ const bounded = (s, min, max) => text(s) && within([...s].length, min, max);
 export function validate(group, action, body) {
   check(Object.hasOwn(groups, group) && Object.hasOwn(groups[group], action) && object(body));
   for (const field of groups[group][action].split(' ').filter(Boolean)) {
+    if (field === 'expected_epoch') {
+      check(Number.isSafeInteger(body[field]) && body[field] >= 1, field);
+      continue;
+    }
     check(text(body[field]), field);
     if (['expires_at', 'due_at', 'until'].includes(field)) {
       check(/T.*(Z|[+-]\d\d:\d\d)$/.test(body[field]) && Number.isFinite(Date.parse(body[field])), field);

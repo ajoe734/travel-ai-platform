@@ -641,6 +641,75 @@ class TestValidateDesignReceipt(unittest.TestCase):
             self.assertEqual(report2["status"], "REJECTED")
             self.assertIn("DELIVERABLE_PATH_ESCAPES_ROOT", _error_codes(report2))
 
+    def test_local_export_path_resolution_failure_is_rejected_not_raised(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-11: an embedded NUL byte makes Path.resolve()
+        # raise ValueError. The validator must reject it as a structured finding,
+        # both as a direct function call and through the CLI, without a traceback,
+        # and must not echo the raw offending field value anywhere in the report
+        # (Codex reopen: the value previously leaked into error details/message).
+        marker = "PRIVATE_TEST_MARKER"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            receipt["deliverables"][0]["path"] = f"exports/{marker}\x00.txt"
+
+            report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+            self.assertEqual(report["status"], "REJECTED")
+            codes = _error_codes(report)
+            self.assertIn("INVALID_LOCAL_DELIVERABLE_PATH", codes)
+            finding = next(e for e in report["errors"] if e["code"] == "INVALID_LOCAL_DELIVERABLE_PATH")
+            self.assertEqual(finding["location"], "deliverables[0].path")
+            self.assertNotIn("ValueError", finding["message"])
+            self.assertNotIn("embedded null byte", finding["message"])
+            self.assertNotIn(marker, json.dumps(report, ensure_ascii=False))
+
+            proc = subprocess.run(
+                [sys.executable, str(MODULE_PATH), "-", "--json", "--repo-root", str(root)],
+                input=json.dumps(receipt), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr + proc.stdout)
+            self.assertNotIn(marker, proc.stdout)
+            cli_report = json.loads(proc.stdout)
+            self.assertEqual(cli_report["status"], "REJECTED")
+            cli_codes = _error_codes(cli_report)
+            self.assertIn("INVALID_LOCAL_DELIVERABLE_PATH", cli_codes)
+
+            # The second deliverable's valid non-empty export is unaffected.
+            self.assertNotIn("MISSING_LOCAL_DELIVERABLE_FILE", codes)
+            self.assertNotIn("EMPTY_LOCAL_DELIVERABLE_FILE", codes)
+
+    def test_local_export_path_with_unencodable_surrogate_is_rejected_not_raised(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-11 Codex reopen: a lone UTF-16 surrogate code
+        # point (e.g. from a JSON escape such as \ud800 with no matching low
+        # surrogate) makes Path.resolve() raise UnicodeEncodeError. The validator
+        # must reject it as a structured finding without the raw value leaking into
+        # the report, and the CLI must still emit a parseable JSON report instead of
+        # crashing with UnicodeEncodeError while printing it.
+        marker = "PRIVATE_TEST_MARKER"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            receipt["deliverables"][0]["path"] = f"exports/{marker}\ud800.txt"
+
+            report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+            self.assertEqual(report["status"], "REJECTED")
+            finding = next(e for e in report["errors"] if e["code"] == "INVALID_LOCAL_DELIVERABLE_PATH")
+            self.assertEqual(finding["location"], "deliverables[0].path")
+            self.assertNotIn(marker, json.dumps(report, ensure_ascii=False))
+
+            proc = subprocess.run(
+                [sys.executable, str(MODULE_PATH), "-", "--json", "--repo-root", str(root)],
+                input=json.dumps(receipt), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr + proc.stdout)
+            self.assertTrue(proc.stdout, "CLI must still emit a structured JSON report")
+            self.assertNotIn(marker, proc.stdout)
+            cli_report = json.loads(proc.stdout)
+            self.assertEqual(cli_report["status"], "REJECTED")
+            self.assertIn("INVALID_LOCAL_DELIVERABLE_PATH", _error_codes(cli_report))
+
     def test_external_link_requires_access_conditions_and_forbids_online_or_047_060_claims(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -662,6 +731,155 @@ class TestValidateDesignReceipt(unittest.TestCase):
             self.assertFalse(report["acceptance_boundaries"]["v1_at_047_credited"])
             self.assertFalse(report["acceptance_boundaries"]["v1_at_060_credited"])
             self.assertFalse(report["acceptance_boundaries"]["external_links_reachability_verified"])
+
+    def test_rejects_non_boolean_acceptance_and_access_claim_flags_type_confusion(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-10: v1_at_047_credited / v1_at_060_credited (root),
+        # external_acceptance_claims.<target>.credited (nested), and external_link
+        # reachability_verified / claims_accessible_offline must all be validated with
+        # isinstance(..., bool), not `value is True` alone. Previously, non-boolean
+        # values such as the digit 1 or the string "true" passed through silently
+        # (neither flagged as invalid nor as a forbidden claim) instead of being
+        # structurally rejected with a located, dedicated error code.
+        non_boolean_values = ["true", "false", 1, 0, None, {}, []]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Root-level v1_at_047_credited / v1_at_060_credited.
+            for key in ("v1_at_047_credited", "v1_at_060_credited"):
+                for bad_value in non_boolean_values:
+                    with self.subTest(field=key, value=bad_value):
+                        receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                        receipt[key] = bad_value
+                        report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                        self.assertEqual(report["status"], "REJECTED")
+                        codes = _error_codes(report)
+                        self.assertIn("INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG", codes)
+                        self.assertNotIn("FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM", codes)
+                        located = [
+                            err
+                            for err in report["errors"]
+                            if err["code"] == "INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG"
+                        ]
+                        self.assertEqual(len(located), 1)
+                        self.assertEqual(located[0]["location"], key)
+                        self.assertFalse(report["acceptance_boundaries"]["v1_at_047_credited"])
+                        self.assertFalse(report["acceptance_boundaries"]["v1_at_060_credited"])
+
+                        cli_codes = _error_codes(self._stdin_report(receipt, root, 1))
+                        self.assertIn("INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG", cli_codes)
+                        self.assertNotIn("FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM", cli_codes)
+
+                # Boolean True must still hit the dedicated forbidden code (not the
+                # type-confusion code); False and an omitted key keep the original
+                # optional-field contract (no error, VALID_COMPLETE unaffected).
+                true_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                true_receipt[key] = True
+                true_report = vdr.validate_receipt(true_receipt, self.baseline, repo_root=root)
+                self.assertEqual(true_report["status"], "REJECTED")
+                true_codes = _error_codes(true_report)
+                self.assertIn("FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM", true_codes)
+                self.assertNotIn("INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG", true_codes)
+                true_cli_codes = _error_codes(self._stdin_report(true_receipt, root, 1))
+                self.assertIn("FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM", true_cli_codes)
+
+                false_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                false_receipt[key] = False
+                false_report = vdr.validate_receipt(false_receipt, self.baseline, repo_root=root)
+                self.assertEqual(false_report["status"], "VALID_COMPLETE")
+                self.assertEqual(false_report["errors"], [])
+                self.assertEqual(self._stdin_report(false_receipt, root, 0)["status"], "VALID_COMPLETE")
+
+                omitted_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                self.assertNotIn(key, omitted_receipt)
+                omitted_report = vdr.validate_receipt(omitted_receipt, self.baseline, repo_root=root)
+                self.assertEqual(omitted_report["status"], "VALID_COMPLETE")
+                self.assertEqual(omitted_report["errors"], [])
+
+            # 2. Nested external_acceptance_claims.<target>.credited.
+            for target in ("V1-AT-047", "V1-AT-060"):
+                for bad_value in non_boolean_values:
+                    with self.subTest(target=target, value=bad_value):
+                        receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                        receipt["external_acceptance_claims"] = {
+                            target: {"status": "pending", "credited": bad_value}
+                        }
+                        report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                        self.assertEqual(report["status"], "REJECTED")
+                        codes = _error_codes(report)
+                        self.assertIn("INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG", codes)
+                        self.assertNotIn("FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM", codes)
+                        located = [
+                            err
+                            for err in report["errors"]
+                            if err["code"] == "INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG"
+                            and err["location"] == f"external_acceptance_claims.{target}.credited"
+                        ]
+                        self.assertEqual(len(located), 1)
+
+                # Nested True must still hit forbidden; nested False/omitted with a
+                # benign pending status keep passing (legal text status not regressed).
+                true_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                true_receipt["external_acceptance_claims"] = {
+                    target: {"status": "pending", "credited": True}
+                }
+                true_report = vdr.validate_receipt(true_receipt, self.baseline, repo_root=root)
+                self.assertEqual(true_report["status"], "REJECTED")
+                true_codes = _error_codes(true_report)
+                self.assertIn("FORBIDDEN_EXTERNAL_ACCEPTANCE_CLAIM", true_codes)
+                self.assertNotIn("INVALID_EXTERNAL_ACCEPTANCE_CLAIM_FLAG", true_codes)
+
+                false_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                false_receipt["external_acceptance_claims"] = {
+                    target: {"status": "pending", "credited": False}
+                }
+                false_report = vdr.validate_receipt(false_receipt, self.baseline, repo_root=root)
+                self.assertEqual(false_report["status"], "VALID_COMPLETE")
+                self.assertEqual(false_report["errors"], [])
+
+                omitted_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                omitted_receipt["external_acceptance_claims"] = {target: {"status": "pending"}}
+                omitted_report = vdr.validate_receipt(omitted_receipt, self.baseline, repo_root=root)
+                self.assertEqual(omitted_report["status"], "VALID_COMPLETE")
+                self.assertEqual(omitted_report["errors"], [])
+
+            # 3. External link deliverable's reachability_verified / claims_accessible_offline.
+            for flag_key in ("reachability_verified", "claims_accessible_offline"):
+                for bad_value in non_boolean_values:
+                    with self.subTest(flag=flag_key, value=bad_value):
+                        receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                        receipt["deliverables"][2][flag_key] = bad_value
+                        report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                        self.assertEqual(report["status"], "REJECTED")
+                        codes = _error_codes(report)
+                        self.assertIn("INVALID_EXTERNAL_ACCESS_FLAG", codes)
+                        self.assertNotIn("FORBIDDEN_EXTERNAL_ACCESS_ASSUMPTION", codes)
+                        located = [
+                            err for err in report["errors"] if err["code"] == "INVALID_EXTERNAL_ACCESS_FLAG"
+                        ]
+                        self.assertEqual(len(located), 1)
+                        self.assertEqual(located[0]["location"], f"deliverables[2].{flag_key}")
+
+                # True must still hit the existing forbidden-assumption code; False and
+                # an omitted key keep passing (partial/complete deliveries not regressed).
+                true_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                true_receipt["deliverables"][2][flag_key] = True
+                true_report = vdr.validate_receipt(true_receipt, self.baseline, repo_root=root)
+                self.assertEqual(true_report["status"], "REJECTED")
+                true_codes = _error_codes(true_report)
+                self.assertIn("FORBIDDEN_EXTERNAL_ACCESS_ASSUMPTION", true_codes)
+                self.assertNotIn("INVALID_EXTERNAL_ACCESS_FLAG", true_codes)
+
+                false_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                false_receipt["deliverables"][2][flag_key] = False
+                false_report = vdr.validate_receipt(false_receipt, self.baseline, repo_root=root)
+                self.assertEqual(false_report["status"], "VALID_COMPLETE")
+                self.assertEqual(false_report["errors"], [])
+
+                omitted_receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                self.assertNotIn(flag_key, omitted_receipt["deliverables"][2])
+                omitted_report = vdr.validate_receipt(omitted_receipt, self.baseline, repo_root=root)
+                self.assertEqual(omitted_report["status"], "VALID_COMPLETE")
+                self.assertEqual(omitted_report["errors"], [])
 
     def test_external_url_rejects_missing_host_invalid_port_and_malformed_ipv6(self) -> None:
         bad_urls = [
@@ -707,6 +925,213 @@ class TestValidateDesignReceipt(unittest.TestCase):
                 report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
                 self.assertEqual(report["status"], "VALID_COMPLETE")
                 self.assertNotIn("INVALID_EXTERNAL_URL", _error_codes(report))
+
+    def test_external_url_rejects_raw_control_del_and_lone_surrogate_chars(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-12: urlsplit() performs no character-class
+        # validation, so a raw C0 control, DEL, or lone UTF-16 surrogate embedded in
+        # the host or path previously slipped through _is_valid_external_url() as
+        # "valid" and was then echoed verbatim into errors/external_links, which
+        # crashed --json report serialisation downstream on the lone surrogate.
+        bad_urls = [
+            "https://evil.com/\x00after",  # NUL in path
+            "https://ev\x00il.com/after",  # NUL in host
+            "https://evil.com/path\x1bafter",  # ESC in path
+            "https://evil.com/path\x7fafter",  # DEL in path
+            "https://evil.com/\ud800after",  # lone high surrogate
+            "https://evil.com/\udfffafter",  # lone low surrogate
+        ]
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=repr(bad_url)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["url"] = bad_url
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+
+                self.assertEqual(report["status"], "REJECTED")
+                located = [
+                    err for err in report["errors"] if err["code"] == "INVALID_EXTERNAL_URL"
+                ]
+                self.assertEqual(len(located), 1)
+                self.assertEqual(located[0]["location"], "deliverables[2].url")
+                # The raw (possibly dangerous) value must never be echoed back.
+                self.assertNotIn("url", located[0].get("details", {}))
+                self.assertNotIn(bad_url, located[0]["message"])
+
+                self.assertEqual(len(report["external_links"]), 1)
+                self.assertIsNone(report["external_links"][0]["url"])
+
+                # Serialising with the same options as --json must not raise
+                # UnicodeEncodeError (the original bug for the lone-surrogate case).
+                json.dumps(report, ensure_ascii=False).encode("utf-8")
+
+    def test_external_url_cli_rejects_control_and_surrogate_without_crash_or_echo(self) -> None:
+        bad_urls = [
+            "https://evil.com/\x00after",
+            "https://evil.com/path\x1bafter",
+            "https://evil.com/\ud800after",
+        ]
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=repr(bad_url)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["url"] = bad_url
+
+                for extra_args in (["--json"], []):
+                    proc = subprocess.run(
+                        [sys.executable, str(MODULE_PATH), "-", "--repo-root", str(root), *extra_args],
+                        input=json.dumps(receipt),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                    self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+                    self.assertNotIn("UnicodeEncodeError", proc.stdout + proc.stderr)
+                    self.assertTrue(proc.stdout, "CLI must still emit a structured report")
+
+                proc_json = subprocess.run(
+                    [sys.executable, str(MODULE_PATH), "-", "--repo-root", str(root), "--json"],
+                    input=json.dumps(receipt),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                cli_report = json.loads(proc_json.stdout)
+                self.assertEqual(cli_report["status"], "REJECTED")
+                self.assertIn("INVALID_EXTERNAL_URL", _error_codes(cli_report))
+                self.assertIsNone(cli_report["external_links"][0]["url"])
+
+    def test_external_url_percent_encoded_and_plain_unicode_values_remain_valid(self) -> None:
+        # Regression guard: percent-encoded literal text (not a raw control byte) and
+        # ordinary non-ASCII Unicode in the path must keep their original VALID verdict.
+        good_urls = [
+            "https://example.org/path%00%1b%7f",
+            "https://example.org/路徑/design",
+        ]
+        for good_url in good_urls:
+            with self.subTest(good_url=good_url), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["url"] = good_url
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                self.assertEqual(report["status"], "VALID_COMPLETE")
+                self.assertNotIn("INVALID_EXTERNAL_URL", _error_codes(report))
+                self.assertEqual(report["external_links"][0]["url"], good_url)
+
+    def test_access_conditions_rejects_lone_surrogate_without_crash_or_echo(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-13: access_conditions passed _check_required_text
+        # (merely non-empty, non-placeholder) and was then echoed verbatim into
+        # report["external_links"], so a lone UTF-16 surrogate code point (e.g. from a
+        # JSON `\ud800` escape with no matching low surrogate) slipped through as
+        # "valid" and crashed report serialisation downstream with UnicodeEncodeError.
+        bad_values = [
+            "合成存取條件\ud800孤立高代理碼",
+            "合成存取條件\udfff孤立低代理碼",
+        ]
+        for bad_value in bad_values:
+            with self.subTest(bad_value=repr(bad_value)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["access_conditions"] = bad_value
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+
+                self.assertEqual(report["status"], "REJECTED")
+                located = [
+                    err
+                    for err in report["errors"]
+                    if err["code"] == "INVALID_EXTERNAL_ACCESS_CONDITIONS"
+                ]
+                self.assertEqual(len(located), 1)
+                self.assertEqual(located[0]["location"], "deliverables[2].access_conditions")
+                # The raw (unencodable) value must never be echoed back.
+                self.assertNotIn("access_conditions", located[0].get("details", {}))
+                self.assertNotIn(bad_value, located[0]["message"])
+
+                self.assertEqual(len(report["external_links"]), 1)
+                self.assertIsNone(report["external_links"][0]["access_conditions"])
+
+                # Serialising with the same options as --json must not raise
+                # UnicodeEncodeError (the original bug for the lone-surrogate case).
+                json.dumps(report, ensure_ascii=False).encode("utf-8")
+                vdr.format_report_text(report).encode("utf-8")
+
+    def test_access_conditions_cli_rejects_lone_surrogate_without_crash_in_text_and_json(
+        self,
+    ) -> None:
+        bad_values = [
+            "合成存取條件\ud800孤立高代理碼",
+            "合成存取條件\udfff孤立低代理碼",
+        ]
+        for bad_value in bad_values:
+            with self.subTest(bad_value=repr(bad_value)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["access_conditions"] = bad_value
+
+                for extra_args in (["--json"], []):
+                    proc = subprocess.run(
+                        [sys.executable, str(MODULE_PATH), "-", "--repo-root", str(root), *extra_args],
+                        input=json.dumps(receipt),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                    self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+                    self.assertNotIn("UnicodeEncodeError", proc.stdout + proc.stderr)
+                    self.assertTrue(proc.stdout, "CLI must still emit a structured report")
+
+                proc_json = subprocess.run(
+                    [sys.executable, str(MODULE_PATH), "-", "--repo-root", str(root), "--json"],
+                    input=json.dumps(receipt),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                cli_report = json.loads(proc_json.stdout)
+                self.assertEqual(cli_report["status"], "REJECTED")
+                self.assertIn("INVALID_EXTERNAL_ACCESS_CONDITIONS", _error_codes(cli_report))
+                self.assertIsNone(cli_report["external_links"][0]["access_conditions"])
+
+    def test_access_conditions_legit_traditional_chinese_and_non_bmp_remain_valid(self) -> None:
+        # Regression guard: legitimate Traditional Chinese text and an ordinary
+        # non-BMP code point (a single valid code point in a Python str, not a raw
+        # surrogate half) must keep their original VALID verdict and be echoed as-is.
+        good_values = [
+            "僅限具專案授權帳號於瀏覽器檢閱（合成範例，未連線驗證）",
+            "僅限授權帳號 🎉 檢閱（含非 BMP 表情符號）",
+        ]
+        for good_value in good_values:
+            with self.subTest(good_value=good_value), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = _make_complete_synthetic_receipt(self.baseline, root)
+                receipt["deliverables"][2]["access_conditions"] = good_value
+                report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+                self.assertEqual(report["status"], "VALID_COMPLETE")
+                self.assertNotIn("INVALID_EXTERNAL_ACCESS_CONDITIONS", _error_codes(report))
+                self.assertEqual(report["external_links"][0]["access_conditions"], good_value)
+
+    def test_other_report_text_fields_with_lone_surrogate_do_not_crash_report(self) -> None:
+        # FV1-INTERACTION-DESIGN-DEV-13 acceptance: a text field that is *not*
+        # individually validated for character class (unlike url/access_conditions)
+        # but is still echoed into the report's error details must not crash report
+        # serialisation either. root-level spec_version mismatch echoes the raw
+        # `actual` value into error["details"]; it must come back sanitised, not
+        # raise UnicodeEncodeError, and not silently swap the mismatch verdict.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = _make_complete_synthetic_receipt(self.baseline, root)
+            receipt["spec_version"] = "合成版本\ud800孤立代理碼"
+            report = vdr.validate_receipt(receipt, self.baseline, repo_root=root)
+
+            self.assertEqual(report["status"], "REJECTED")
+            self.assertIn("SPEC_VERSION_MISMATCH", _error_codes(report))
+            mismatch = [e for e in report["errors"] if e["code"] == "SPEC_VERSION_MISMATCH"]
+            self.assertEqual(len(mismatch), 1)
+            self.assertNotIn("\ud800", mismatch[0]["details"]["actual"])
+
+            json.dumps(report, ensure_ascii=False).encode("utf-8")
+            vdr.format_report_text(report).encode("utf-8")
 
     def test_rejects_verified_status_with_gaps_and_journey_missing_mapped_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -56,7 +56,7 @@ def login(x, actor):
                                 frozenset({"workbench:read", "workbench:write", "threads:transcript"}))
 
 
-def test_line_voice_http_replay_takeover(conn, stores, app_database_url):
+def test_line_voice_http_replay_takeover(conn, stores, app_database_url, admin_database_url):
     actor, x, other = stores
     thread, turn, attempt = uid(), uid(), ref(x, uid())
     path = f"/v1/threads/{thread}/"
@@ -134,7 +134,8 @@ def test_line_voice_http_replay_takeover(conn, stores, app_database_url):
     assert request("audio")[1]["sessions"][0]["audio"]["access_status"] != "PLAYABLE"
     assert request("receipts") == (200, {"receipts": []})
     assert request("citations") == (200, {"citations": []})
-    assert request("claim", {"expected_epoch": 2}, headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403
+    foreign_claim_id = uid()
+    assert request("claim", {"expected_epoch": 2}, headers={"HTTP_IDEMPOTENCY_KEY": foreign_claim_id})[0] == 403
     assert request("claim", {"expected_epoch": 2}, headers={"HTTP_IDEMPOTENCY_KEY": claim_id}) == (
         200, {"state": "HUMAN_ACTIVE", "owner_epoch": 3})
     from services.workbench.repository import PostgresWorkbenchRepository
@@ -156,12 +157,88 @@ def test_line_voice_http_replay_takeover(conn, stores, app_database_url):
     staff = replace(login(x, actor), capabilities=login(x, actor).capabilities | {"threads:internal"})
     privileged = Application(sessions=StaticSessionResolver({"merchant": staff}), workbench=None, threads=runtime)
     assert call(privileged, "GET", path + "timeline")[1]["events"][-1]["event_id"] == note["event_id"]
-    assert request("release", {"expected_epoch": 2}, headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 409
-    assert request("release", {"expected_epoch": 3}, headers={"HTTP_IDEMPOTENCY_KEY": uid()}) == (
+    stale_release_id = uid()
+    assert request("release", {"expected_epoch": 2}, headers={"HTTP_IDEMPOTENCY_KEY": stale_release_id})[0] == 409
+    release_id = uid()
+    assert request("release", {"expected_epoch": 3}, headers={"HTTP_IDEMPOTENCY_KEY": release_id}) == (
         200, {"state": "AI_RESUME_PENDING", "owner_epoch": 4})
     status, result, _ = call(app, "POST", work + "return-to-ai", body={"case_id": x["case"], "ai_proposal": {}})
     assert status == 200 and result["owner_epoch"] == 5
     assert request("timeline")[1]["header"]["ownership"]["state"] == "AI_ACTIVE"
+
+    # 以正式 HTTP 流程留存的原始冪等鍵，核對本人 CLAIM 2→3、RETURN 3→4 及
+    # 恢復至 5 後的歷史收據；錯鍵、過期 epoch 及遭 HTTP 拒絕的操作不得取得
+    # 有效收據，查核前後持久化的 outbox／lease 筆數不變。
+    from services.conversations.lease_operation_evidence import read_lease_operation_evidence
+
+    def lease_counts():
+        outbox = conn.execute(
+            "SELECT count(*) FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s",
+            (x["store"], thread)).fetchone()[0]
+        leases = conn.execute(
+            "SELECT count(*) FROM reply_lease WHERE tenant_id=%s AND thread_id=%s",
+            (x["store"], thread)).fetchone()[0]
+        return outbox, leases
+
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        before = lease_counts()
+        claim_evidence = read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+            event_id=claim_id, kind="CLAIM", attempt=attempt, expected_epoch=2)
+        assert claim_evidence.verified and claim_evidence.actor == ref(x, actor)
+        assert claim_evidence.kind == "CLAIM" and claim_evidence.attempt == attempt
+        assert claim_evidence.expected_epoch == 2 and claim_evidence.resulting_epoch == 3
+        assert claim_evidence.state == "HUMAN_ACTIVE"
+        # 重讀同一本人真實鍵得到完全相同結果，查核本身不持久化任何東西。
+        assert claim_evidence == read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+            event_id=claim_id, kind="CLAIM", attempt=attempt, expected_epoch=2)
+
+        return_evidence = read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+            event_id=release_id, kind="RETURN", attempt=attempt, expected_epoch=3)
+        assert return_evidence.verified and return_evidence.actor == ref(x, actor)
+        assert return_evidence.kind == "RETURN" and return_evidence.attempt == attempt
+        assert return_evidence.expected_epoch == 3 and return_evidence.resulting_epoch == 4
+        assert return_evidence.state == "AI_RESUME_PENDING"
+        # 交還並恢復 AI 至 epoch 5 後，本人原始 CLAIM／RETURN 證據逐欄（含 kind、
+        # 原 attempt、2／3 與本人）仍與恢復前完全相同，結果 epoch 與狀態不變。
+        assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+            event_id=claim_id, kind="CLAIM", attempt=attempt, expected_epoch=2) == claim_evidence
+        assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+            event_id=release_id, kind="RETURN", attempt=attempt, expected_epoch=3) == return_evidence
+
+        assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+            event_id=foreign_claim_id, kind="CLAIM", attempt=attempt, expected_epoch=2).verified is False
+        assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+            event_id=stale_release_id, kind="RETURN", attempt=attempt, expected_epoch=3).verified is False
+        # 409 當時遭 HTTP 拒絕的原始組合（stale_release_id + RETURN + attempt +
+        # expected_epoch=2，即該次 release 請求實際送出的鍵）本身也不得取得有效收據。
+        assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+            event_id=stale_release_id, kind="RETURN", attempt=attempt, expected_epoch=2).verified is False
+        for stale_epoch in (1, 3, 4):
+            assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+                event_id=claim_id, kind="CLAIM", attempt=attempt, expected_epoch=stale_epoch).verified is False
+        for stale_epoch in (1, 2, 4):
+            assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+                event_id=release_id, kind="RETURN", attempt=attempt, expected_epoch=stale_epoch).verified is False
+        assert lease_counts() == before
+
+    # 非本人：即使知道 claim_id／release_id 這兩把本人原始操作鍵，另一個不同
+    # 但已授權的 actor 開自己的 session 查核，仍不得取得有效收據——查核的
+    # actor 一律取自呼叫端自己的 session，不接受代查他人操作。
+    import psycopg
+    foreign_actor = uid()
+    with conn.transaction():
+        login_role = conn.execute("SELECT session_user").fetchone()[0]
+    with psycopg.connect(admin_database_url) as admin:
+        admin.execute("INSERT INTO store_membership (tenant_id, actor_id, login_role) VALUES (%s,%s,%s)",
+                      (x["store"], foreign_actor, login_role))
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=foreign_actor):
+        before = lease_counts()
+        assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+            event_id=claim_id, kind="CLAIM", attempt=attempt, expected_epoch=2).verified is False
+        assert read_lease_operation_evidence(conn, tenant_id=x["store"], thread_id=thread,
+            event_id=release_id, kind="RETURN", attempt=attempt, expected_epoch=3).verified is False
+        assert lease_counts() == before
+
     sessions.revoke("merchant")
     assert request("timeline")[0] == 401
 

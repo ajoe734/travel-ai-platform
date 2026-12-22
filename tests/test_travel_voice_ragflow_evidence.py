@@ -4,7 +4,7 @@ import json
 import pytest
 
 from scripts.ragflow_holdout import build_synthetic_holdout, evaluate_holdout
-from scripts.verify_travel_voice import holdout_measurement_ref
+from scripts.verify_travel_voice import holdout_measurement_ref, valid_latency
 from voice_evidence_test import bundle, holdout_report, run, write
 
 KEY = "ragflow_measurements"
@@ -164,6 +164,7 @@ def test_detached_metric_source(tmp_path, receipt, path):
     (LATENCY, "sample_count", 0), (LATENCY, "expected_count", 11),
     (LATENCY, "available", False), (LATENCY, "min_ms", -1),
     (LATENCY, "p95_ms", 10), (LATENCY, "p50_ms", True),
+    (LATENCY, "p95_ms", 230),
     (COST, "query_count", 0), (COST, "status", "partial"),
     (COST, "currency", "TWD"), (COST, "embedding_cost_usd", -1),
     (COST, "total_cost_usd", 0.0), (COST, "cost_per_1k_queries_usd", 1.0),
@@ -218,3 +219,137 @@ def test_fractional_cost_matches_holdout_arithmetic(tmp_path):
     write(tmp_path / f"{KEY}.json", receipt)
     result = run(tmp_path / "rows.json", 1)
     assert result["structure_complete"] and result["mode"] == "simulation"
+
+
+@pytest.mark.parametrize("field", ["duplicate_citation_count", "ungrounded_citation_count"])
+@pytest.mark.parametrize("value", [12, -1, True, 1.0, "1", None])
+def test_invalid_citation_count_after_rebinding(tmp_path, receipt, field, value):
+    assert section(receipt, HITS)["answer_total_citations"] == 11
+    section(receipt, CITATION)[field] = value
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("total,duplicates,ungrounded", [
+    (1, 0, 0), (6, 0, 0), (11, 0, 5), (11, 4, 0), (11, 4, 4),
+    # 1<=ungrounded<=duplicates 時，重複的首筆至多與一筆無依據引用疊為同一筆，
+    # 其餘無依據引用仍須各自佔用額度；total=correct+duplicates+1 不足以容納。
+    (9, 1, 1), (12, 4, 2),
+])
+def test_insufficient_citations_after_rebinding(tmp_path, receipt, total, duplicates, ungrounded):
+    hits = section(receipt, HITS)
+    quality = section(receipt, CITATION)
+    assert hits["answer_total_citations"] == 11 and quality["numerator"] == 7
+    hits["answer_total_citations"] = total
+    quality.update(duplicate_citation_count=duplicates, ungrounded_citation_count=ungrounded)
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("total,duplicates,ungrounded", [
+    (7, 0, 0), (11, 3, 0), (11, 0, 4), (11, 3, 4),
+    # 同一組 duplicates/ungrounded，total 剛好等於 correct+duplicates+2 的最小可行邊界。
+    (10, 1, 1), (13, 4, 2),
+])
+def test_minimum_citations_after_rebinding(tmp_path, receipt, total, duplicates, ungrounded):
+    section(receipt, HITS)["answer_total_citations"] = total
+    quality = section(receipt, CITATION)
+    assert quality["numerator"] == 7
+    quality.update(duplicate_citation_count=duplicates, ungrounded_citation_count=ungrounded)
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    assert run(tmp_path / "rows.json", 0)["structure_complete"]
+
+
+@pytest.mark.parametrize("total", [1, 11])
+def test_citation_count_bounds_allow_overlap(tmp_path, receipt, total):
+    section(receipt, HITS)["answer_total_citations"] = total
+    quality = section(receipt, CITATION)
+    quality.update(numerator=0, value=0.0, duplicate_citation_count=total - 1,
+                   ungrounded_citation_count=total)
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    assert run(tmp_path / "rows.json", 0)["structure_complete"]
+
+    quality["duplicate_citation_count"] = total
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+def test_shared_conflict_citations_are_counted_in_both_fields(tmp_path):
+    _, observations = build_synthetic_holdout()
+    answers = [row["answer"] for row in observations["observations"]]
+    assert any(a["citations"] and a["citations"] == a["conflict_citations"] for a in answers)
+    rows = bundle(tmp_path, True)
+    receipt = json.loads((tmp_path / f"{KEY}.json").read_text())
+    assert section(receipt, HITS)["answer_total_citations"] == sum(
+        len(a["citations"]) + len(a["conflict_citations"]) for a in answers
+    )
+    assert section(receipt, CITATION)["duplicate_citation_count"] == 0
+    result = run(rows, 1)
+    assert result["structure_complete"] and result["external_acceptance"] == "external_pending"
+
+
+def test_mrr_exceeds_retrieval_hits_after_rebinding(tmp_path, receipt):
+    assert section(receipt, MRR)["numerator_sum"] == 8.0
+    section(receipt, HITS)["retrieval_total_hits"] = 1
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("total", [0.0, 0.5, 1.0])
+def test_mrr_within_one_hit_after_rebinding(tmp_path, receipt, total):
+    section(receipt, HITS)["retrieval_total_hits"] = 1
+    mrr = section(receipt, MRR)
+    mrr.update(numerator_sum=total, value=total / mrr["denominator"])
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    result = run(tmp_path / "rows.json", 0)
+    assert result["structure_complete"] and result["external_acceptance"] == "external_pending"
+
+
+def test_mrr_exceeds_evaluated_queries_after_rebinding(tmp_path, receipt):
+    mrr = section(receipt, MRR)
+    total = mrr["denominator"] + 1.0
+    section(receipt, HITS)["retrieval_total_hits"] = int(total)
+    mrr.update(numerator_sum=total, value=total / mrr["denominator"])
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+def generated_latency(samples):
+    annotations, observations = build_synthetic_holdout()
+    case, observation = annotations["cases"][0], observations["observations"][0]
+    annotations["cases"] = [dict(case, query_id=f"q{i}") for i in range(len(samples))]
+    observations["observations"] = [
+        dict(observation, query_id=f"q{i}", retrieval=dict(observation["retrieval"], latency_ms=ms))
+        for i, ms in enumerate(samples)
+    ]
+    report = evaluate_holdout(annotations, observations, require_pinned_engine=True)
+    return report["telemetry_metrics"]["query_latency_ms"]
+
+
+@pytest.mark.parametrize("samples", [
+    [0], [0.3, 0.1], [0.1, 0.2, 0.7], [0.1, 0.1, 0.3, 0.9],
+    [1, 4, 4, 9], [2] * 5, [120] + [230] * 10 + [340],
+    [0.1] * 19 + [0.7], [0.1] * 20 + [0.7], list(range(50)),
+])
+def test_generated_latency_bounds(samples):
+    metric = generated_latency(samples)
+    assert valid_latency(metric, len(samples), metric["data_source"])
+
+
+@pytest.mark.parametrize("samples,field,value", [
+    ([1], "max_ms", 2),
+    ([0, 100], "p50_ms", 49), ([0, 100], "p95_ms", 96),
+    ([0, 20, 100], "p95_ms", 93),
+    # 兩個中間值的平均為 20，倒數第二筆至多 40，故 p95 至多 91。
+    ([0, 0, 40, 100], "p95_ms", 92),
+    ([0, 20, 20, 100], "p95_ms", 87),
+    ([120] + [230] * 10 + [340], "p95_ms", 279.49),
+    ([0] * 19 + [100], "p95_ms", 0),
+])
+def test_impossible_latency_bounds(samples, field, value):
+    metric = generated_latency(samples)
+    metric[field] = value
+    assert not valid_latency(metric, len(samples), metric["data_source"])

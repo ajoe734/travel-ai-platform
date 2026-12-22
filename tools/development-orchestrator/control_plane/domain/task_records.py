@@ -169,13 +169,6 @@ def task_role_for_dispatch_reason(reason: str | None) -> str | None:
     return None
 
 
-def workspace_baseline_cover_task_ids(task: dict[str, Any]) -> set[str]:
-    raw = task.get("covers_task_ids")
-    if not isinstance(raw, list):
-        return set()
-    return {str(item).strip() for item in raw if str(item).strip()}
-
-
 def task_is_noncanonical_report(task: dict[str, Any]) -> bool:
     """True for explicit `mutates_canonical=false` report/verification tasks.
 
