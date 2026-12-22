@@ -753,6 +753,17 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      端點）時收到 404 才回傳 `NO_CHANNEL`；旗標已是 `true` 時一律回傳 `FAILED`（與逾時／5xx／
      網路同一處理，維持這筆記憶、下次 `recheck` 繼續查核）。
      完整細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「修訂（第二十二輪）」節。
+- **v2.23 修訂**（接續第二十二輪，Codex 獨審候選 `feb5935` 退修 1 項）：
+  1. P0：上一輪的 `leaseEvidenceChannelConfirmed` 只處理了「已經確認過端點存在之後才出現的
+     404」，沒有處理「查核這一筆從頭到尾第一次呼叫就是 404」——這種情況旗標從頭到尾都是
+     `false`，仍被判成 `NO_CHANNEL`、清空 `pendingLeaseAttempt` 誤放行 `return-to-ai`，單一
+     404 樣本本來就不足以證明「這個部署沒有這個端點」。改為沿用既有弱證據機制
+     （`confirmWeak()`／`threadReconciliation()`）本身的慣例：新增
+     `leaseEvidenceUnconfirmedFailureStreak`，只有在從未確認過端點存在時「連續兩次」收到
+     404 才視為 `NO_CHANNEL`；第一次（尚未達到門檻）當作 `FAILED`，維持查核。旗標已確認時
+     一律仍是 `FAILED`（沿用上一輪既有行為不受影響）。
+     完整細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「修訂（接續第
+     二十二輪）」節。
 
 ### human_workflow 與 AI 恢復邊界
 

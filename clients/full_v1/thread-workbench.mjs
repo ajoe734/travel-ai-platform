@@ -542,18 +542,34 @@ export function mount(doc, fetchSession, domains) {
 
   // Codex 二十二輪獨審重現（P0 human_workflow）：先前把任一次 404 都當成「這個部署根本沒有
   // 這個端點」（NO_CHANNEL），不分這是查核這一筆的第一次呼叫、還是在已經拿到過非 404 回應
-  // （verified:true／false，或這個端點本身存在但暫時失敗的 5xx）之後才出現的 404。一旦第一次
-  // 呼叫已經證明這個端點確實存在於這個部署（不論回應是 verified 或任何非 404 的錯誤——見
+  // （verified:true／false，或這個端點本身存在但暫時失敗的 5xx）之後才出現的 404。一旦確認過
+  // 這個端點確實存在於這個部署（不論回應是 verified 或任何非 404 的錯誤——見
   // services/application/threads.py:dispatch() 只有「完全不認得這個 action」才會在還沒進入
   // lease-evidence 本身的邏輯之前就回 404，其餘情況都已經進了這個動作的處理，不會再回
   // 404），之後同一筆查核再收到 404 就不可能是「這個部署沒有這個端點」，只能是查核管道本身
-  // 的暫時狀況（例如中間代理、路由暫時性問題）——清空 pendingLeaseAttempt 並退回既有弱證據
-  // 機制，會讓一筆從未真正查核到明確結果的原鍵被弱證據誤放行續辦。一旦確認過這個端點存在，
-  // 就記住這件事（leaseEvidenceChannelConfirmed，整個 mount() 生命週期內持續有效，不隨單筆
+  // 的暫時狀況（例如中間代理、路由暫時性問題）——退回既有弱證據機制會讓一筆從未真正查核到
+  // 明確結果的原鍵被弱證據誤放行續辦。一旦確認過這個端點存在，就記住這件事
+  // （leaseEvidenceChannelConfirmed，整個 mount() 生命週期內持續有效，不隨單筆
   // pendingLeaseAttempt 重置——這是部署本身是否具備這個端點的事實，不是某一筆查核的狀態），
-  // 之後的 404 一律當作 FAILED（維持這筆記憶、下次 recheck 再試），只有「從未確認過這個端點
-  // 存在」時的 404 才真的是 NO_CHANNEL。
+  // 之後的 404 一律當作 FAILED（維持這筆記憶、下次 recheck 再試）。
   let leaseEvidenceChannelConfirmed = false;
+
+  // Codex 獨審接續二十二輪重現（P0 human_workflow，候選 feb593554757d2d43743def38536b40c9f1fe68f
+  // 退修）：二十二輪的修正仍然把「從未確認過端點存在時收到的第一次 404」直接當成
+  // NO_CHANNEL——單次 404（RESOURCE_NOT_FOUND）既可能是這個部署真的不認得 lease-evidence 這個
+  // action，也可能是同一個錯誤碼涵蓋的其他暫時狀況（例如 Thread 本身暫時讀不到、中間代理或
+  // 路由暫時性問題），用戶端單憑一次樣本無法分辨，不該就此清空 pendingLeaseAttempt、退回弱
+  // 證據誤放行 return-to-ai。改為沿用這個檔案裡弱證據機制本身的既有慣例（confirmWeak／
+  // threadReconciliation 都要求連續兩次一致觀察才算數，見其宣告處）：只有在從未確認過端點
+  // 存在的情況下「連續兩次」查核這一筆都收到 404，才真的視為 NO_CHANNEL、退回弱證據機制；
+  // 第一次（尚未達到門檻）仍當作查核管道本身的暫時失敗（FAILED），維持 pendingLeaseAttempt、
+  // 下次 recheck 繼續查核，期間繼續攔阻 maybeContinueWork() 的自動續辦。一旦確認過這個端點
+  // 存在（leaseEvidenceChannelConfirmed 為 true），後續任何一次 404 都不再計入這個門檻，一律
+  // 是 FAILED（見上方宣告處）——「連續兩次」只用來判斷「從未確認過的部署，是否真的沒有這個
+  // 端點」，不能也不該用來推翻已經確認過的事實。若未來需要相容確實沒有部署這個端點的環境，
+  // 這就是目前能提供的獨立依據（同一條管道、連續兩次一致的「不存在」觀察），不是單憑一次
+  // 404 的猜測。
+  let leaseEvidenceUnconfirmedFailureStreak = 0;
 
   async function leaseEvidenceOutcome(threadId, context, attempt) {
     const kind = { claim: 'CLAIM', release: 'RETURN' }[attempt?.action];
@@ -564,13 +580,10 @@ export function mount(doc, fetchSession, domains) {
       leaseEvidenceChannelConfirmed = true;
       return { outcome: result?.verified === true ? 'VERIFIED' : 'UNVERIFIED' };
     } catch (error) {
-      // 404：只有在這個部署從未對這一條查核管道回應過非 404（亦即從未證明過這個端點存在）
-      // 時，才真的是「這個部署根本沒有這個端點」，退回既有純弱證據機制，不再嘗試查核這一筆。
-      // 一旦曾經確認過端點存在，後續 404 跟其餘（逾時／5xx／網路）一樣只是這個查核管道本身
-      // 暫時用不了，不能反過來推翻「端點存在」這個已經證明過的事實，維持這筆記憶、下次
-      // recheck 再試，期間繼續攔阻 maybeContinueWork() 的自動續辦。
       if (error.status !== 404) { leaseEvidenceChannelConfirmed = true; return { outcome: 'FAILED', error }; }
-      return leaseEvidenceChannelConfirmed ? { outcome: 'FAILED', error } : { outcome: 'NO_CHANNEL' };
+      if (leaseEvidenceChannelConfirmed) return { outcome: 'FAILED', error };
+      leaseEvidenceUnconfirmedFailureStreak += 1;
+      return leaseEvidenceUnconfirmedFailureStreak >= 2 ? { outcome: 'NO_CHANNEL' } : { outcome: 'FAILED', error };
     }
   }
 
@@ -775,7 +788,9 @@ export function mount(doc, fetchSession, domains) {
     // 一直點「重新整理」也查不到任何結果。改為「這個 Thread／已驗證登入是否還有一筆尚未解除
     // 的 pendingLeaseAttempt」本身（而不是 ui.state.pending）才是要不要查核的唯一依據——這筆
     // 記憶獨立保存查核所需的全部欄位（見其宣告處），不受 ui.state.pending 何時被弱證據解除
-    // 影響，一路查核到真正拿到明確結果（verified:true，或確定這個部署沒有這個端點）才清空。
+    // 影響，一路查核到真正拿到明確結果（verified:true，或連續兩次一致觀察到這個部署從未對
+    // 這個端點回應過任何非 404 結果，見 leaseEvidenceOutcome() 的說明——單次 404 不是獨立
+    // 依據，不能單憑一次樣本就清空這筆記憶）才清空。
     if (act === 'recheck') return guarded(async () => {
       const attempt = pendingLeaseAttempt;
       const threadId = ui.state.route?.id;
@@ -798,14 +813,18 @@ export function mount(doc, fetchSession, domains) {
       if (stillCurrent) {
         if (result.outcome === 'FAILED') {
           if (ui.invalidateOn(result.error)) return; // 401/403：清除受限資料並停止續辦。
-          // 其餘（逾時／5xx／網路）是這個查核管道本身暫時用不了，不是「查核後確定未套用」
-          // ——維持這筆記憶、下次 recheck 可再試，期間繼續攔阻 maybeContinueWork() 的自動續辦
-          // （見該函式的說明：記憶存在本身就攔阻，不分是暫時失敗還是明確 verified:false）。
+          // 其餘（逾時／5xx／網路，或已確認端點存在、或尚未連續兩次的 404，見
+          // leaseEvidenceOutcome() 的說明）是這個查核管道本身暫時用不了，不是「查核後確定未
+          // 套用」——維持這筆記憶、下次 recheck 可再試，期間繼續攔阻 maybeContinueWork() 的
+          // 自動續辦（見該函式的說明：記憶存在本身就攔阻，不分是暫時失敗還是明確
+          // verified:false）。
         } else if (result.outcome === 'VERIFIED') {
           ui.forget({ group: 'thread', id: threadId });
           pendingLeaseAttempt = undefined;
         } else if (result.outcome === 'NO_CHANNEL') {
-          // 確定這個部署沒有這個端點（404），退回既有純弱證據機制，不再嘗試查核這一筆。
+          // 從未確認過這個端點存在、且連續兩次查核這一筆都收到 404（或連發出查核請求所需的
+          // 欄位都不足，見 leaseEvidenceOutcome() 的早退分支）——退回既有純弱證據機制，不再
+          // 嘗試查核這一筆。
           pendingLeaseAttempt = undefined;
         } else {
           // UNVERIFIED：伺服器明確回報 verified:false，但這可能只是「原請求比查核還慢，還沒

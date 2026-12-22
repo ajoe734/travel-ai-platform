@@ -2023,6 +2023,122 @@ test('P0 human_workflow：release 逾時後，lease-evidence 第一次已查到 
   assert.equal(returnToAiCalls, 1, '不得對同一筆已經續辦過的 return-to-ai 重複送出');
 });
 
+// Codex 獨審接續二十二輪重現（P0 human_workflow，候選 feb593554757d2d43743def38536b40c9f1fe68f
+// 退修）：上一項回歸只涵蓋「已經查到 verified:false 之後才出現的 404」，沒有涵蓋「查核這一筆
+// 從頭到尾第一次呼叫就是 404」——二十二輪的修正把「從未確認過端點存在」時收到的第一次 404
+// 直接判成 NO_CHANNEL、清空 pendingLeaseAttempt 誤放行 return-to-ai。單次 404 不足以證明這個
+// 部署沒有這個端點（leaseEvidenceOutcome() 改為要求連續兩次一致觀察才算數，與這個檔案裡弱證據
+// 機制本身的既有慣例一致）。這裡第一次是 404（尚未達到門檻，必須繼續查核），第二次才查到明確
+// verified:false（證明端點確實存在），第三次又是一次 404（已確認端點存在後的 404，沿用二十二
+// 輪既有行為，不得被誤判成未部署），第四次終於查到 verified:true；全程都不得誤放行，只有最後
+// 查到 verified:true 才續辦一次。
+test('P0 human_workflow：release 逾時後，lease-evidence 第一次就是 404（查核這一筆從未呼叫成功過，尚未連續兩次，不得判成未部署）、之後才查到 verified:false（證明端點存在）、再一次 404、最後才查到明確 verified:true，全程不得被誤判放行 return-to-ai，只有明確核實才續辦一次（Codex 獨審接續二十二輪重現：首次 404 誤判 NO_CHANNEL 放行 return-to-ai）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/release', () => {
+    const owner_epoch = srv.served.header.ownership.owner_epoch + 1;
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_RESUME_PENDING', owner_epoch, human_connected: false } } };
+    throw new TypeError('response lost');
+  });
+  let leaseEvidenceCalls = 0;
+  srv.addRoute('/v1/threads/t1/lease-evidence', () => {
+    leaseEvidenceCalls += 1;
+    // 第一次：從未查核成功過，單次 404（RESOURCE_NOT_FOUND，尚未連續兩次）。第二次：明確
+    // verified:false（證明端點存在）。第三次：verified:false 之後再一次 404。第四次：終於查到
+    // verified:true。
+    if (leaseEvidenceCalls === 1) return json({ code: 'RESOURCE_NOT_FOUND' }, 404);
+    if (leaseEvidenceCalls === 2) return json({ verified: false, state: null, resulting_epoch: null });
+    if (leaseEvidenceCalls === 3) return json({ code: 'RESOURCE_NOT_FOUND' }, 404);
+    return json({ verified: true, state: 'AI_RESUME_PENDING', resulting_epoch: 4 });
+  });
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', () => { returnToAiCalls += 1; return json({ accepted: true }); });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+
+  // 第一次 recheck：從未查核成功過的第一次呼叫就是 404，尚未連續兩次，不得判成 NO_CHANNEL
+  // 而清空 pendingLeaseAttempt、退回弱證據誤放行。
+  x.click('recheck');
+  await flush();
+  assert.equal(leaseEvidenceCalls, 1);
+  assert.equal(returnToAiCalls, 0, '查核這一筆的第一次呼叫就 404，單一樣本不能證明這個部署沒有這個端點，不得退回弱證據放行 return-to-ai');
+
+  // 第二次 recheck：查到明確 verified:false（證明端點存在），但這不是「確定未套用」，仍須
+  // 繼續查核；pendingLeaseAttempt 必須仍在，證明第一次的 404 沒有被誤判成 NO_CHANNEL 清空。
+  x.click('recheck');
+  await flush();
+  assert.equal(leaseEvidenceCalls, 2, 'pendingLeaseAttempt 不得因單次 404 被清空，下次 recheck 仍須真的發出查核請求');
+  assert.equal(returnToAiCalls, 0, 'verified:false 不是「確定未套用」，必須維持查核');
+  assert.equal(x.e('return-summary').value, 'hello', '人工填寫的交還摘要仍須保留');
+
+  // 第三次 recheck：verified:false 之後又一次 404，端點已確認存在，一樣只是查核管道暫時
+  // 失敗，不是「端點不存在」。
+  x.click('recheck');
+  await flush();
+  assert.equal(leaseEvidenceCalls, 3, 'verified:false 之後出現的 404 同樣不得被當成未部署而停止查核');
+  assert.equal(returnToAiCalls, 0, '原鍵仍未查核到明確結果，不得送出 return-to-ai');
+
+  // 第四次 recheck：終於查到明確的 verified:true，必須續辦一次 return-to-ai。
+  x.click('recheck');
+  await flush();
+  assert.equal(leaseEvidenceCalls, 4);
+  assert.equal(returnToAiCalls, 1, 'lease-evidence 一旦明確查到 verified:true 必須續辦 return-to-ai');
+
+  // 第五次 recheck：原鍵已經查到明確結果並續辦完成，不得重複查核或重複送出。
+  x.click('recheck');
+  await flush();
+  assert.equal(leaseEvidenceCalls, 4, '原鍵已經查到明確結果，不應該再被重複查核');
+  assert.equal(returnToAiCalls, 1, '不得對同一筆已經續辦過的 return-to-ai 重複送出');
+});
+
+// Codex 獨審接續二十二輪重現（P0 human_workflow，候選 feb593554757d2d43743def38536b40c9f1fe68f
+// 退修，同一缺陷的相容性邊界）：從未部署 lease-evidence 這個端點的環境（例如沒有註冊這條
+// 路由的既有部署），連續兩次查核同一筆都收到 404 且從未確認過端點存在，才真的視為
+// NO_CHANNEL、退回既有純弱證據機制——不是單次 404 就放棄查核（見上一項回歸），也不是永遠不
+// 放棄查核（那會讓真的沒有部署這個端點的環境，原鍵永遠卡在查核中，連既有弱證據機制都用不
+// 上）。這裡兩次 recheck 都收到 404（從未查核成功過），第二次之後弱證據機制自己的兩次一致
+// 觀察也到齊，必須真的放行 return-to-ai 一次。
+test('P0 human_workflow：release 逾時後，lease-evidence 連續兩次都是 404（從未確認過這個部署有這個端點），才視為 NO_CHANNEL 退回既有弱證據機制，放行 return-to-ai 一次（Codex 獨審接續二十二輪重現：相容無端點部署仍需連續兩次一致觀察的獨立依據）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/release', () => {
+    const owner_epoch = srv.served.header.ownership.owner_epoch + 1;
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_RESUME_PENDING', owner_epoch, human_connected: false } } };
+    throw new TypeError('response lost');
+  });
+  // 刻意不註冊 /v1/threads/t1/lease-evidence——模擬從未部署這個端點的環境，伺服器端回
+  // 既有預設的 404（RESOURCE_NOT_FOUND，見 server() 的說明）。
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'BOOKING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', () => { returnToAiCalls += 1; return json({ accepted: true }); });
+
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.e('return-unresolved').value = 'todo';
+  x.click('release');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+
+  x.click('recheck');
+  await flush();
+  assert.equal(returnToAiCalls, 0, '第一次查核從未呼叫成功過，單次 404 尚未達到門檻，也還只是弱證據機制的第一次觀察，都不足以放行');
+
+  x.click('recheck');
+  await flush();
+  assert.equal(returnToAiCalls, 1, '連續兩次查核都收到 404——從未確認過這個部署有這個端點——才視為 NO_CHANNEL 退回弱證據機制；弱證據機制這次也剛好達到自己的兩次一致觀察門檻，兩者一起才放行');
+  assert.equal(m.ui.state.route.group, 'thread', 'return-to-ai 送出成功（RECEIVED），應該從查核畫面恢復回原 Thread');
+});
+
 test('human_workflow：轉接送出後（REQUESTED），真人點擊查核轉接結果會呼叫 transfer-evidence（用 attempt_id，不是顯示用的 transfer_id）並更新畫面為實際查核到的接通狀態', async () => {
   const srv = server();
   const { x, m } = await openThread(srv);
