@@ -230,11 +230,38 @@ def test_invalid_citation_count_after_rebinding(tmp_path, receipt, field, value)
     reject(tmp_path, receipt, "invalid_holdout_metrics")
 
 
+@pytest.mark.parametrize("total,duplicates,ungrounded", [
+    (1, 0, 0), (6, 0, 0), (11, 0, 5), (11, 4, 0), (11, 4, 4),
+])
+def test_insufficient_citations_after_rebinding(tmp_path, receipt, total, duplicates, ungrounded):
+    hits = section(receipt, HITS)
+    quality = section(receipt, CITATION)
+    assert hits["answer_total_citations"] == 11 and quality["numerator"] == 7
+    hits["answer_total_citations"] = total
+    quality.update(duplicate_citation_count=duplicates, ungrounded_citation_count=ungrounded)
+    rebind(receipt)
+    reject(tmp_path, receipt, "invalid_holdout_metrics")
+
+
+@pytest.mark.parametrize("total,duplicates,ungrounded", [
+    (7, 0, 0), (11, 3, 0), (11, 0, 4), (11, 3, 4),
+])
+def test_minimum_citations_after_rebinding(tmp_path, receipt, total, duplicates, ungrounded):
+    section(receipt, HITS)["answer_total_citations"] = total
+    quality = section(receipt, CITATION)
+    assert quality["numerator"] == 7
+    quality.update(duplicate_citation_count=duplicates, ungrounded_citation_count=ungrounded)
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    assert run(tmp_path / "rows.json", 0)["structure_complete"]
+
+
 @pytest.mark.parametrize("total", [1, 11])
 def test_citation_count_bounds_allow_overlap(tmp_path, receipt, total):
     section(receipt, HITS)["answer_total_citations"] = total
     quality = section(receipt, CITATION)
-    quality.update(duplicate_citation_count=total - 1, ungrounded_citation_count=total)
+    quality.update(numerator=0, value=0.0, duplicate_citation_count=total - 1,
+                   ungrounded_citation_count=total)
     rebind(receipt)
     write(tmp_path / f"{KEY}.json", receipt)
     assert run(tmp_path / "rows.json", 0)["structure_complete"]

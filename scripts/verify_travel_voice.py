@@ -1440,9 +1440,11 @@ def valid_quality(mrr, citation, count, source, hits):
                            excluded_no_answer_query_ids=excluded, data_source=source)
         and type(n) is int and 0 < n <= len(evaluated)
         and type(correct) is int and 0 <= correct <= n
-        # 每個非空欄位至少有一筆非重複引用，重複引用也可能同時缺乏依據。
-        and type(duplicates) is int and 0 <= duplicates < total_citations
-        and type(ungrounded) is int and 0 <= ungrounded <= total_citations
+        # 每筆正確回答至少占一筆有依據且不重複的引用。其餘引用中，
+        # 有重複的欄位還須保留首筆，且重複與無依據可重疊。
+        and type(duplicates) is int and 0 <= duplicates
+        and (duplicates == 0 or duplicates < total_citations - correct)
+        and type(ungrounded) is int and 0 <= ungrounded <= total_citations - correct
         and exact_snapshot(citation, numerator=correct, denominator=n, value=correct / n,
                            duplicate_citation_count=duplicates, ungrounded_citation_count=ungrounded,
                            data_source=source)
