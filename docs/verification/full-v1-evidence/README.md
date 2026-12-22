@@ -2,6 +2,8 @@
 
 依[第 14 號矩陣](../../architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)及 [Google 審查表](../../ux/google-design-review.md)判讀。這次新增測試與證據，沒有修改產品行為或修復前版缺陷。沒有前輪退修。
 
+後續同版重跑 60 項並補 12 項跨渠道案例，見[跨渠道驗收紀錄](cross-channel/README.md)。本頁收據保留為 #278 的歷史結果。
+
 ## 版本與證據
 
 - 整合基線為 `71be89f39fb6137b1ff862e3e5caac6bd8b0ce6b`。[原 run](https://github.com/ajoe734/travel-ai-platform/actions/runs/50621908823) 的 validate 3185、DB 983 通過，遷移成功。未把 PR #277 的 SHA 或測試數移入本次收據。
