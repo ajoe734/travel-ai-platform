@@ -84,5 +84,6 @@ CREATE POLICY live_content ON conversation_content FOR SELECT TO app_role USING 
                 AND (NOT v.recording_policy ? 'notice_version' OR
                      (jsonb_typeof(v.recording_policy->'notice_version')='string'
                       AND btrim(v.recording_policy->>'notice_version')<>''))))
+    )
 );
 COMMIT;
