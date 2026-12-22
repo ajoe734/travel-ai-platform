@@ -40,11 +40,6 @@
       "dispatch_memory_high_bytes": 2684354560,
       "dispatch_pressure_avg10": 60.0
     },
-    "optional_automation": {
-      "governance_automation": {
-        "enabled": true
-      }
-    },
     "worker_workspace_cleanup": {
       "enabled": true,
       "archive_dirty_worktrees": true,
