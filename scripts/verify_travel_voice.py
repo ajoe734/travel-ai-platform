@@ -1410,7 +1410,7 @@ def nonnegative_number(value):
     return type(value) in (float, int) and 0 <= value <= sys.float_info.max
 
 
-def valid_quality(mrr, citation, count, source):
+def valid_quality(mrr, citation, count, source, total_citations):
     evaluated = mrr["evaluated_query_ids"]
     excluded = mrr["excluded_no_answer_query_ids"]
     if not isinstance(evaluated, list) or not isinstance(excluded, list):
@@ -1431,7 +1431,9 @@ def valid_quality(mrr, citation, count, source):
                            excluded_no_answer_query_ids=excluded, data_source=source)
         and type(n) is int and 0 < n <= len(evaluated)
         and type(correct) is int and 0 <= correct <= n
-        and all(type(v) is int and v >= 0 for v in (duplicates, ungrounded))
+        # 每個非空欄位至少有一筆非重複引用，重複引用也可能同時缺乏依據。
+        and type(duplicates) is int and 0 <= duplicates < total_citations
+        and type(ungrounded) is int and 0 <= ungrounded <= total_citations
         and exact_snapshot(citation, numerator=correct, denominator=n, value=correct / n,
                            duplicate_citation_count=duplicates, ungrounded_citation_count=ungrounded,
                            data_source=source)
@@ -1482,14 +1484,16 @@ def valid_holdout_metrics(report, count, source):
         retrieval = report["retrieval_metrics"]
         answer = report["answer_metrics"]
         telemetry = report["telemetry_metrics"]
+        isolation = report["isolation_metrics"]
         return (
             type(count) is int and count > 0 and isinstance(source, dict)
             and set(retrieval) == {"mrr"} and set(answer) == {"citation_correctness"}
             and set(telemetry) == {"query_latency_ms", "cost_per_1k_queries"}
-            and valid_quality(retrieval["mrr"], answer["citation_correctness"], count, source)
+            and valid_isolation(isolation, count, source)
+            and valid_quality(retrieval["mrr"], answer["citation_correctness"], count, source,
+                              isolation["cross_tenant_hits"]["answer_total_citations"])
             and valid_latency(telemetry["query_latency_ms"], count, source)
             and valid_cost(telemetry["cost_per_1k_queries"], source)
-            and valid_isolation(report["isolation_metrics"], count, source)
         )
     except (KeyError, TypeError, OverflowError):
         return False
