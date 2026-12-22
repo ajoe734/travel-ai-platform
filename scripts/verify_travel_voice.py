@@ -114,6 +114,30 @@ Thread、dataset。兩筆 target_tenant_ref 用同一去識別租戶代碼，與
 refs.thread_denial、refs.dataset_denial，negative_result_ref 對 refs.negative_result。
 上述目標、資源與結果引用使用各自獨立的 UUIDv4。read_access 沿用收據版本、
 環境、執行與主租戶，記錄拒絕結果及實際洩漏筆數，不附其他租戶資料。
+real_channels 另填 channel_operations，恰含 operations 陣列與 ota。每筆 operations 依
+CHANNEL_FIELDS 摘錄一次操作，租戶、環境、run_id、候選 SHA 與 data_source 均同外層收據。
+source 為 line、web、email、pms、notification、payment 或 ota。scenario 見
+CHANNEL_SCENARIOS，八種必備情境為 quote（報價）、book（訂位）、reschedule（改期）、
+cancel（取消）、refund_lookup（退款查核）、revoked（撤權）、rate_limited（限流）、
+partial（部分成功）。refund 為退款查核所連的原退款，notify 為一般通知，兩者不計入必備情境。
+各來源、各情境至少一筆，不須全組合，同一來源與情境不得重複。operation 沿用 agent.py 的
+操作與查詢工具名稱，通知沿用 fulfillment 的 notification.send，各來源可填的操作見
+CHANNEL_OPERATIONS，不支援的組合不得填列。source_ref 對 refs 的同名來源。
+authorization 為派送前重查的帳號授權，來源、帳號與操作須同該筆操作，evidence_ref 對
+refs.authorization，state 沿用 AuthorizationState，未撤權時 revoked_at 填 null。
+result 沿用 connectors/types.py 的 OperationResult 欄位，不收 data、message、
+source_revision、next_check_at，無值的 external_reference、compensation_ref 填 null。
+partial 的 result 依 policy 的 PARTIAL 彙整，恰含 status、completed、incomplete，
+各項填 item_ref 與自己的 result，已完成為 SUCCEEDED，未完成為終態 FAILED，皆不可為空。
+dispatch_count 為該筆操作實際送出的寫入次數，報價與退款查核唯讀，固定為 0。撤權為 0，
+結果碼 AUTHORIZATION_REVOKED，同一授權在撤權時間後不得另有其他操作結果。限流可為 0 或 1，
+結果碼 RATE_LIMITED 且 NOT_APPLIED。其餘為 1。原退款可為 PENDING 或 UNKNOWN，但須有
+退款查核取得終態。退款查核以 original_receipt_ref 連原退款的 receipt_ref，沿用其
+business_key 與 request_hash。除此之外每個業務鍵只能列一筆，報價無鍵與雜湊，均填 null。
+ota 適用時填 applicable=true、authorization_ref、receipt_ref，並另列 OTA 操作，其授權
+evidence_ref 與 source_ref 分別對這兩個引用。不適用時填 applicable=false 與 reason_ref，
+不得附 OTA 操作。refs 與新增識別碼均為各自獨立的 UUIDv4 去識別代碼，只有帳號、同一來源、
+帳號與操作的授權，以及同一業務鍵內的外部引用與查核憑證可重複。此處不證明真實渠道已實測。
 ragflow_measurements 另填 holdout_report。holdout_ref、image_digest_ref 分別對應
 refs.holdout、refs.image_digest，兩者為不同的證據識別碼。其餘欄位從
 scripts/ragflow_holdout.py 的 evaluate_holdout 報告原樣摘錄 schema_version、
@@ -153,6 +177,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN
+from connectors.types import AuthorizationState, Failed, Pending, SideEffectDisposition, Succeeded, Unknown
 from scripts.ragflow_holdout import (
     RESOURCE_REQUIRED_FIELDS,
     SCHEMA_VERSION as HOLDOUT_SCHEMA_VERSION,
@@ -267,6 +292,7 @@ def check_quotes(events):
 
 OPERATION_FIELDS = {"work_id", "task_id", "operation", "business_key", "request_hash",
                     "proposal_id", "proposal_revision"}
+BUSINESS_KEY = re.compile(r"[a-z][a-z0-9_.-]*:[A-Za-z0-9_.:-]+")
 RECONCILIATION_FIELDS = {
     "TOOL_RECEIPT": {*OPERATION_FIELDS, "status"},
     "DISCONNECTED": {"accepted_event_id"},
@@ -424,7 +450,7 @@ def check_reconciliation(events, refs):
             issues.append("reconciliation.invalid_" + field)
     key = accepted.get("business_key")
     digest = accepted.get("request_hash")
-    if shared.present(key) and (len(key) > 200 or not re.fullmatch(r"[a-z][a-z0-9_.-]*:[A-Za-z0-9_.:-]+", key)):
+    if shared.present(key) and (len(key) > 200 or not BUSINESS_KEY.fullmatch(key)):
         issues.append("invalid_business_key")
     if shared.present(digest) and not re.fullmatch("[0-9a-f]{64}", digest):
         issues.append("invalid_request_hash")
@@ -1411,6 +1437,275 @@ def check_retirement(row, data):
     return issues
 
 
+# agent.run_turn 的交易操作與唯讀工具，notification.send 取自 fulfillment 的通知任務。
+BOOKING_WRITES = {"book", "aftercare.reschedule", "aftercare.cancel"}
+CHANNEL_WRITES = {*BOOKING_WRITES, "aftercare.refund", "notification.send"}
+CUSTOMER_OPERATIONS = {*BOOKING_WRITES, "aftercare.refund", "quote.lookup", "receipt.lookup"}
+CHANNEL_OPERATIONS = {
+    "line": CUSTOMER_OPERATIONS, "web": CUSTOMER_OPERATIONS, "email": CUSTOMER_OPERATIONS,
+    "pms": {*BOOKING_WRITES, "quote.lookup"}, "notification": {"notification.send"},
+    "payment": {"aftercare.refund", "receipt.lookup"}, "ota": CUSTOMER_OPERATIONS,
+}
+# 各情境可用的操作、終態與實際寫入派送次數。
+CHANNEL_SCENARIOS = {
+    "quote": ({"quote.lookup"}, ("SUCCEEDED",), (0,)),
+    "book": ({"book"}, ("SUCCEEDED",), (1,)),
+    "reschedule": ({"aftercare.reschedule"}, ("SUCCEEDED",), (1,)),
+    "cancel": ({"aftercare.cancel"}, ("SUCCEEDED",), (1,)),
+    "refund_lookup": ({"receipt.lookup"}, ("SUCCEEDED", "FAILED"), (0,)),
+    "revoked": (CHANNEL_WRITES, ("FAILED",), (0,)),
+    "rate_limited": (CHANNEL_WRITES, ("FAILED",), (0, 1)),
+    "partial": (CHANNEL_WRITES, ("PARTIAL",), (1,)),
+    "refund": ({"aftercare.refund"}, ("SUCCEEDED", "PENDING", "UNKNOWN"), (1,)),
+    "notify": ({"notification.send"}, ("SUCCEEDED",), (1,)),
+}
+SUPPORTING_SCENARIOS = {"refund", "notify"}
+CHANNEL_BINDING = ("tenant_id", "environment", "run_id", "candidate_sha", "data_source")
+CHANNEL_FIELDS = {*CHANNEL_BINDING, "receipt_ref", "source", "source_ref", "scenario", "operation",
+                  "account_id", "authorization", "business_key", "request_hash", "dispatch_count", "result"}
+RESULT_FIELDS = {kind.status: {field.name for field in fields(kind)}
+                 - {"data", "message", "source_revision", "next_check_at"}
+                 for kind in (Succeeded, Pending, Unknown, Failed)}
+
+
+def channel_time(value):
+    return expiry(value) if shared.present(value) else None
+
+
+def valid_channel_result(value):
+    """依 OperationResult 的欄位與語意核對單一結果，識別碼是否重用由呼叫處判定。"""
+    status = value.get("status") if isinstance(value, dict) else None
+    if not isinstance(status, str) or value.keys() != RESULT_FIELDS.get(status):
+        return False
+    if channel_time(value["observed_at"]) is None:
+        return False
+    if any(k in value and (not isinstance(value[k], str) or not re.fullmatch("[A-Z][A-Z0-9_]{0,99}", value[k]))
+           for k in ("code", "reason_code", "pending_reason")):
+        return False
+    tokens = [k for k in ("external_reference", "reconciliation_token", "dispatch_evidence_ref",
+                          "compensation_ref") if k in value]
+    if status == "UNKNOWN" and value["external_reference"] is None:
+        tokens.remove("external_reference")
+    if status == "FAILED":
+        disposition = value["side_effect_disposition"]
+        if type(value["retryable"]) is not bool or disposition not in list(SideEffectDisposition):
+            return False
+        if disposition == SideEffectDisposition.NOT_APPLIED:
+            if value["compensation_ref"] is not None:
+                return False
+            tokens.remove("compensation_ref")
+    proofs = value.get("evidence_refs", [value.get("dispatch_evidence_ref")])
+    return (knowledge_tokens(value, *tokens) and isinstance(proofs, list) and bool(proofs)
+            and all(isinstance(ref, str) and IDENTITY_TOKEN.fullmatch(ref) for ref in proofs))
+
+
+def channel_results(operation):
+    """回傳該筆操作的所有 OperationResult 摘錄，格式不符時回傳 None。"""
+    result = operation["result"]
+    if operation["scenario"] != "partial":
+        return [result] if valid_channel_result(result) else None
+    if not knowledge_projection(result, ("completed", "incomplete"), status="PARTIAL"):
+        return None
+    results = []
+    for group, status in (("completed", "SUCCEEDED"), ("incomplete", "FAILED")):
+        items = result[group]
+        if not isinstance(items, list) or not items:
+            return None
+        for item in items:
+            if (not knowledge_projection(item, ("item_ref", "result"))
+                    or not knowledge_tokens(item, "item_ref") or not valid_channel_result(item["result"])
+                    or item["result"]["status"] != status):
+                return None
+            results.append(item["result"])
+    return results
+
+
+def check_channel_operation(row, receipt, source_ref, authorization_ref):
+    """核對單筆操作自身的綁定、授權、結果與次數。"""
+    source, scenario, operation = row["source"], row["scenario"], row["operation"]
+    issues = [field + "_mismatch" for field in CHANNEL_BINDING if row[field] != receipt.get(field)]
+    allowed, statuses, counts = CHANNEL_SCENARIOS[scenario]
+    if (not isinstance(operation, str) or operation not in allowed
+            or operation not in CHANNEL_OPERATIONS[source]):
+        issues.append("unsupported_operation")
+    if not knowledge_tokens(row, "receipt_ref", "account_id"):
+        issues.append("invalid_operation_ref")
+    if row["source_ref"] != source_ref:
+        issues.append("source_ref_mismatch")
+    if type(row["dispatch_count"]) is not int or row["dispatch_count"] not in counts:
+        issues.append("invalid_dispatch_count")
+    key, digest = row["business_key"], row["request_hash"]
+    if scenario == "quote":
+        if key is not None or digest is not None:
+            issues.append("invalid_business_key")
+    else:
+        if not isinstance(key, str) or len(key) > 200 or not BUSINESS_KEY.fullmatch(key):
+            issues.append("invalid_business_key")
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            issues.append("invalid_request_hash")
+
+    results = channel_results(row)
+    if results is None or row["result"]["status"] not in statuses:
+        issues.append("invalid_result")
+        results = None
+    elif scenario in ("revoked", "rate_limited"):
+        limited = scenario == "rate_limited"
+        if not knowledge_projection(
+            row["result"], ("evidence_refs", "observed_at"), status="FAILED",
+            code="RATE_LIMITED" if limited else "AUTHORIZATION_REVOKED", retryable=limited,
+            side_effect_disposition="NOT_APPLIED", compensation_ref=None,
+        ):
+            issues.append("invalid_result")
+
+    proof = row["authorization"]
+    state = AuthorizationState.REVOKED if scenario == "revoked" else AuthorizationState.ACTIVE
+    if not knowledge_projection(
+        proof, ("authorization_ref", "checked_at", "revoked_at"), evidence_ref=authorization_ref,
+        source=source, account_id=row["account_id"], operation=operation, tenant_id=receipt.get("tenant_id"),
+        environment=receipt.get("environment"), state=state.value,
+    ) or not knowledge_tokens(proof, "authorization_ref"):
+        issues.append("invalid_authorization")
+    else:
+        checked, revoked = channel_time(proof["checked_at"]), channel_time(proof["revoked_at"])
+        if (checked is None or (results and any(checked > expiry(r["observed_at"]) for r in results))
+                or (revoked is None or revoked > checked if scenario == "revoked"
+                    else proof["revoked_at"] is not None)):
+            issues.append("invalid_authorization_time")
+    return issues
+
+
+def reused_channel_refs(rows, claims):
+    """claims 記錄各識別碼的歸屬。歸屬不同即為重用，回傳發生重用的操作序號。"""
+    reused = []
+    for index, row in rows.items():
+        proof = row["authorization"]
+        chain = ("operation", row["business_key"] or index)
+        owned = [(row["account_id"], "account"),
+                 (proof["authorization_ref"], ("authorization", row["source"], row["account_id"], row["operation"]))]
+        single = [row["receipt_ref"]]
+        for result in channel_results(row):
+            owned.extend((result[k], chain) for k in ("external_reference", "reconciliation_token")
+                         if result.get(k) is not None)
+            single.extend(result.get("evidence_refs", []))
+            single.extend(result[k] for k in ("dispatch_evidence_ref", "compensation_ref")
+                          if result.get(k) is not None)
+        if row["scenario"] == "partial":
+            single.extend(item["item_ref"] for k in ("completed", "incomplete") for item in row["result"][k])
+        owned.extend((token, (index, position)) for position, token in enumerate(single))
+        if any([claims.setdefault(token, owner) != owner for token, owner in owned]):
+            reused.append(index)
+    return reused
+
+
+def check_channel_links(rows):
+    """核對跨操作關係，包括業務鍵、撤權後的操作，以及退款查核與原退款。"""
+    issues = []
+    keys = set()
+    refunds = {row["receipt_ref"]: row for row in rows.values() if row["scenario"] == "refund"}
+    revoked = {row["authorization"]["authorization_ref"]: expiry(row["authorization"]["revoked_at"])
+               for row in rows.values() if row["scenario"] == "revoked"}
+    settled = set()
+    for index, row in rows.items():
+        prefix = f"operations[{index}]."
+        key = row["business_key"]
+        limit = revoked.get(row["authorization"]["authorization_ref"])
+        if row["scenario"] != "revoked" and limit is not None and any(
+                expiry(result["observed_at"]) >= limit for result in channel_results(row)):
+            issues.append(prefix + "operation_after_revocation")
+        if row["scenario"] == "refund_lookup":
+            original = refunds.get(row["original_receipt_ref"]) if isinstance(
+                row["original_receipt_ref"], str) else None
+            if original is None:
+                issues.append(prefix + "missing_original_refund")
+                continue
+            settled.add(original["receipt_ref"])
+            result, prior = row["result"], original["result"]
+            if (key != original["business_key"] or row["request_hash"] != original["request_hash"]
+                    or (row["source"] == original["source"] and row["account_id"] != original["account_id"])
+                    or expiry(result["observed_at"]) <= expiry(prior["observed_at"])):
+                issues.append(prefix + "original_refund_mismatch")
+            # 可重試的失敗只表示本次未查明。原退款已成功時，查核須讀回同一筆結果。
+            if (result["status"] == "FAILED" and result["retryable"]) or (
+                    prior["status"] == "SUCCEEDED" and (
+                        result["status"] != "SUCCEEDED"
+                        or result["external_reference"] != prior["external_reference"])):
+                issues.append(prefix + "invalid_refund_lookup_result")
+        elif key is not None:
+            if key in keys:
+                issues.append(prefix + "duplicate_business_key")
+            keys.add(key)
+    issues.extend(f"operations[{index}].unreconciled_refund" for index, row in rows.items()
+                  if row["scenario"] == "refund" and row["result"]["status"] != "SUCCEEDED"
+                  and row["receipt_ref"] not in settled)
+    return issues
+
+
+def check_channels(receipt, refs):
+    report = receipt.get("channel_operations")
+    if report is None:
+        return ["missing_channel_operations"]
+    if (not isinstance(report, dict) or report.keys() != {"operations", "ota"}
+            or not isinstance(report["operations"], list)):
+        return ["invalid_channel_operations"]
+    issues = []
+    required = REQUIRED_REFS["real_channels"]
+    links = {source: (refs.get(source), refs.get("authorization")) for source in required[1:]}
+    named = {name: refs[name] for name in required if name in refs}
+    ota = report["ota"]
+    applicable = ota.get("applicable") if isinstance(ota, dict) else None
+    ota_refs = ("authorization_ref", "receipt_ref") if applicable is True else ("reason_ref",)
+    if (type(applicable) is not bool or not knowledge_projection(ota, ota_refs, applicable=applicable)
+            or not knowledge_tokens(ota, *ota_refs)):
+        issues.append("invalid_ota")
+    else:
+        named.update({"ota." + k: ota[k] for k in ota_refs})
+        if applicable:
+            links["ota"] = (ota["receipt_ref"], ota["authorization_ref"])
+    if not knowledge_tokens(named, *named) or len(set(named.values())) != len(named):
+        issues.append("invalid_channel_ref")
+
+    seen = set()
+    valid = {}
+    for index, row in enumerate(report["operations"]):
+        prefix = f"operations[{index}]."
+        if not isinstance(row, dict):
+            issues.append(prefix + "invalid_operation")
+            continue
+        source, scenario = row.get("source"), row.get("scenario")
+        if not isinstance(source, str) or source not in CHANNEL_OPERATIONS:
+            issues.append(prefix + "invalid_source")
+            continue
+        if not isinstance(scenario, str) or scenario not in CHANNEL_SCENARIOS:
+            issues.append(prefix + "invalid_scenario")
+            continue
+        if (source, scenario) in seen:
+            issues.append(f"duplicate_operation_{source}.{scenario}")
+        seen.add((source, scenario))
+        if source == "ota" and applicable is not True:
+            issues.append(prefix + "conflicting_ota_operation")
+            continue
+        expected = CHANNEL_FIELDS | ({"original_receipt_ref"} if scenario == "refund_lookup" else set())
+        problems = ["missing_" + field for field in sorted(expected - row.keys())]
+        if row.keys() - expected:
+            problems.append("unexpected_field")
+        if not expected - row.keys():
+            problems.extend(check_channel_operation(row, receipt, *links.get(source, (None, None))))
+        if not problems:
+            valid[index] = row
+        issues.extend(prefix + problem for problem in problems)
+    sources = {source for source, _ in seen}
+    issues.extend("missing_source_" + source for source in links if source not in sources)
+    scenarios = {scenario for _, scenario in seen}
+    issues.extend("missing_scenario_" + scenario for scenario in CHANNEL_SCENARIOS
+                  if scenario not in scenarios | SUPPORTING_SCENARIOS)
+    claims = {token: name for name, token in named.items() if isinstance(token, str)}
+    issues.extend(f"operations[{index}].reused_ref" for index in reused_channel_refs(valid, claims))
+    # 缺項或格式不符的操作已列為缺件，跨操作關係只在每筆都可解讀時判定。
+    if len(valid) == len(report["operations"]):
+        issues.extend(check_channel_links(valid))
+    return issues
+
+
 HOLDOUT_MEASUREMENTS = ("quality", "latency", "cost", "isolation")
 
 
@@ -1667,6 +1962,8 @@ def check_travel(row, data, environment, tenant):
         allowed.update((*LINKS, "events"))
     elif key == "native_voice_media":
         allowed.update(("phone_source", "webrtc_source"))
+    elif key == "real_channels":
+        allowed.add("channel_operations")
     elif key == "ragflow_measurements":
         allowed.add("holdout_report")
     elif key == "canary_recovery":
@@ -1707,6 +2004,8 @@ def check_travel(row, data, environment, tenant):
     for field in required:
         if not shared.present(refs.get(field)):
             issues.append(f"missing_ref_{field}")
+    if key == "real_channels":
+        issues.extend(check_channels(data, refs))
     if key == "ragflow_measurements":
         issues.extend(check_ragflow(data, refs, simulated))
     if key == "native_voice_media":
