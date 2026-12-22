@@ -51,6 +51,8 @@ CREATE POLICY retained_event ON conversation_content FOR INSERT TO app_role WITH
             WHERE (e.tenant_id,e.id)=(conversation_content.tenant_id,conversation_content.event_id)
               AND e.case_id IS NOT NULL AND e.envelope->>'retention'='RETAINED'
               AND e.envelope#>>'{content_ref,id}' IS NOT NULL
+              AND e.envelope#>>'{content_ref,tenant_id}'=e.tenant_id::text
+              AND e.event_type IN ('INBOUND_MESSAGE','AI_RESPONSE','HUMAN_RESPONSE','TRANSCRIPT')
               AND (kind='TEXT' OR e.event_type='TRANSCRIPT'))
 );
 
@@ -64,6 +66,7 @@ CREATE POLICY live_content ON conversation_content FOR SELECT TO app_role USING 
         JOIN channel_session s ON (s.tenant_id,s.id)=(e.tenant_id,e.session_id)
         WHERE (g.tenant_id,g.event_id,g.kind)=
               (conversation_content.tenant_id,conversation_content.event_id,conversation_content.kind)
+          AND (s.case_id IS NULL OR s.case_id=e.case_id)
           AND c.target_type='CONVERSATION_'||g.kind AND c.target_id=e.id
           AND c.target_revision=e.sequence AND c.target_hash=conversation_content.payload_hash
           AND c.purpose=current_setting('app.content_purpose',true) AND btrim(c.purpose)<>''
@@ -83,7 +86,7 @@ CREATE POLICY live_content ON conversation_content FOR SELECT TO app_role USING 
                 AND v.recording_policy - 'recording' - 'notice_version'='{}'::jsonb
                 AND (NOT v.recording_policy ? 'notice_version' OR
                      (jsonb_typeof(v.recording_policy->'notice_version')='string'
-                      AND btrim(v.recording_policy->>'notice_version')<>''))))
+                      AND v.recording_policy->>'notice_version' ~ '[^[:space:]]'))))
     )
 );
 COMMIT;

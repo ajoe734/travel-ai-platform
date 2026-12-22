@@ -67,15 +67,15 @@ def _capture(conn, x, actor, voice, body):
                       content_hash=event["content_hash"])
 
 
-def _authorize(admin, key, actor, kind, payload):
+def _authorize(admin, key, actor, kind, payload, *, expires=END):
     consent = uid()
     admin.execute("""
         INSERT INTO customer_consent
           (tenant_id,id,case_id,subject,target_type,target_id,target_revision,target_hash,
            purpose,confirmation_nonce_id,evidence_ref,issued_at,expires_at)
-        VALUES (%s,%s,%s,'{"fixture":true}',%s,%s,1,%s,%s,%s,'synthetic',now(),%s)
+        VALUES (%s,%s,%s,'{"fixture":true}',%s,%s,1,%s,%s,%s,'synthetic',now()-interval '1 day',%s)
         """, (key.tenant_id, consent, key.case_id, "CONVERSATION_" + kind, key.event_id,
-              sha256(payload).hexdigest(), PURPOSE, uid(), END))
+              sha256(payload).hexdigest(), PURPOSE, uid(), expires))
     admin.execute("""
         INSERT INTO conversation_content_grant
           (tenant_id,event_id,kind,actor_id,consent_id,valid_from,valid_until)
@@ -102,7 +102,18 @@ def test_managed_read(conn, stores, admin_database_url, app_database_url, voice)
         with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
             conn.execute("DELETE FROM conversation_content_grant")
     with psycopg.connect(admin_database_url, autocommit=True) as admin, db.connect(app_database_url) as fresh:
+        stranger = uid()
+        admin.execute("""INSERT INTO store_membership (tenant_id,actor_id,login_role)
+                         SELECT tenant_id,%s,login_role FROM store_membership
+                         WHERE tenant_id=%s AND actor_id=%s""", (stranger, key.tenant_id, actor))
+        _authorize(admin, key, actor, "TEXT", body.encode(),
+                   expires=admin.execute("SELECT now()").fetchone()[0])
+        _authorize(admin, key, actor, "TEXT", b"wrong digest")
+        with full_v1.store_transaction(fresh, **store):
+            assert read_text(fresh, key, purpose=PURPOSE) is None
         consent = _authorize(admin, key, actor, "TEXT", body.encode())
+        with full_v1.store_transaction(fresh, tenant_id=key.tenant_id, actor_id=stranger):
+            assert read_text(fresh, key, purpose=PURPOSE) is None
         with full_v1.store_transaction(fresh, **store):
             assert read_text(fresh, key, purpose=PURPOSE) == body
             assert play_audio(fresh, key, purpose=PURPOSE) is None
@@ -123,6 +134,11 @@ def test_managed_read(conn, stores, admin_database_url, app_database_url, voice)
                 assert play_audio(fresh, key, purpose=PURPOSE) == AUDIO
                 admin.execute("UPDATE conversation_content_grant SET revoked_at=now() WHERE consent_id=%s",
                               (audio,))
+                assert play_audio(fresh, key, purpose=PURPOSE) is None
+                _authorize(admin, key, actor, "AUDIO", AUDIO)
+                assert play_audio(fresh, key, purpose=PURPOSE) == AUDIO
+                voice_repository.set_recording_status(fresh, tenant_id=key.tenant_id,
+                                                      session_id=key.session_id, status="REDACTED")
                 assert play_audio(fresh, key, purpose=PURPOSE) is None
         _authorize(admin, key, actor, "TEXT", body.encode())
         with full_v1.store_transaction(fresh, tenant_id=other["store"], actor_id=actor):
