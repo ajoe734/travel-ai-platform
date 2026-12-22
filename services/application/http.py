@@ -10,7 +10,9 @@ from http import HTTPStatus
 from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import parse_qs
 
+from services.application.canary_gate import CanaryBlockedError
 from services.authorization.errors import AuthorizationError, unverified_approval_rejected
+from services.ops.telemetry import observe_cross_tenant_rejection
 from services.workbench.errors import WorkbenchError
 from services.fulfillment.errors import FulfillmentError
 
@@ -131,16 +133,32 @@ class Application:
 
     def __call__(self, environ: Mapping[str, Any], start_response: Callable[..., Any]):
         trace_id = str(uuid.uuid4())
+        request_state: dict[str, Any] = {}
         try:
-            status, payload = self._dispatch(environ)
+            status, payload = self._dispatch(environ, request_state)
         except (WorkbenchError, FulfillmentError) as exc:
+            if exc.code == "CROSS_TENANT_REFERENCE_REJECTED" and request_state.get("tenant_id"):
+                observe_cross_tenant_rejection(
+                    request_state["tenant_id"],
+                    outcome=exc.code,
+                    trace_id=trace_id.replace("-", ""),
+                )
             status, payload = exc.http_status, self._problem(exc.http_status, exc.code, exc.detail, trace_id, retryable=False)
         except AuthorizationError as exc:
+            if exc.code == "CROSS_TENANT_REFERENCE_REJECTED" and request_state.get("tenant_id"):
+                observe_cross_tenant_rejection(
+                    request_state["tenant_id"],
+                    outcome=exc.code,
+                    trace_id=trace_id.replace("-", ""),
+                )
             status, payload = exc.http_status, self._problem(exc.http_status, exc.code, exc.detail, trace_id, retryable=exc.retryable)
         except _HttpError as exc:
             status, payload = exc.status, self._problem(exc.status, exc.code, exc.detail, trace_id, retryable=exc.retryable)
         except InvalidApplicationRequest as exc:
             status, payload = 400, self._problem(400, "INVALID_REQUEST", str(exc), trace_id, retryable=False)
+        except CanaryBlockedError as exc:
+            code = "CANARY_MUTATIONS_STOPPED" if exc.decision.reason == "MUTATIONS_STOPPED" else "CANARY_DISABLED"
+            status, payload = 422, self._problem(422, code, "此租戶與渠道目前未開放寫入", trace_id, retryable=False)
         except PermissionError:
             status, payload = 403, self._problem(403, "SCOPE_DENIED", "目前身分沒有此工作範圍", trace_id, retryable=False)
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -300,11 +318,13 @@ class Application:
             raise _HttpError(400, "INVALID_REQUEST", f"{field} 必須是 ISO-8601 時間") from exc
         return value
 
-    def _dispatch(self, environ: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _dispatch(self, environ: Mapping[str, Any], request_state: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         method, parts = environ.get("REQUEST_METHOD", "GET"), _segments(environ.get("PATH_INFO", ""))
         if method == "GET" and parts == ("healthz",):
             return 200, {"status": "ok"}
         context, query = self._context(environ), self._query(environ)
+        if request_state is not None:
+            request_state["tenant_id"] = context.tenant_id
         if len(parts) == 4 and parts[:2] == ("v1", "threads"):
             from .threads import dispatch
             self._require(context, "workbench:read", subject=_MERCHANT)

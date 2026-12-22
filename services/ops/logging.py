@@ -4,7 +4,17 @@ from __future__ import annotations
 import re
 from typing import Any
 
-SENSITIVE_KEYS = {"authorization", "cookie", "credential", "password", "secret", "token", "api_key", "card_number", "raw_payload", "traveler_name", "email", "phone"}
+SENSITIVE_KEYS = {
+    "authorization", "cookie", "credential", "password", "secret", "token",
+    "api_key", "card_number", "raw_payload", "traveler_name", "email", "phone",
+    "audio", "audio_bytes", "recording", "recording_url", "transcript",
+    "prompt", "model_output", "raw_model_output", "llm_response", "completion",
+    "message_body", "pii",
+}
+_SENSITIVE_SUBSTRINGS = (
+    "password", "secret", "token", "credential",
+    "audio", "recording", "transcript", "prompt", "model_output", "llm_response",
+)
 ALLOWED_KEYS = {
     "tenant_id", "case_id", "work_id", "task_id", "attempt_id", "operation",
     "business_key", "environment", "correlation_id", "causation_id", "event",
@@ -32,7 +42,7 @@ def structured_operation_log(**fields: Any) -> dict[str, Any]:
     record: dict[str, Any] = {}
     for key, value in fields.items():
         lowered = key.lower()
-        if lowered in SENSITIVE_KEYS or any(part in lowered for part in ("password", "secret", "token", "credential")):
+        if lowered in SENSITIVE_KEYS or any(part in lowered for part in _SENSITIVE_SUBSTRINGS):
             record[key] = "[REDACTED]"
         elif key in ALLOWED_KEYS and _valid_log_value(key, value):
             record[key] = value
