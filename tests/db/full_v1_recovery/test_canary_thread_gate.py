@@ -15,10 +15,15 @@ from services.application.threads import ThreadRuntime
 from services.conversations.agent import View
 from services.conversations.context import read_tool_receipts
 from services.conversations.text import load_text_thread_state
-from services.ops.canary import CanaryRegistry, ChannelFlag, measure_unresolved
+from services.delivery.receipt_replay import RECEIPT_SCHEMA
+from services.ops.canary import (
+    CanaryRegistry, ChannelFlag, UnresolvedOperations, assess_rollback_readiness, measure_unresolved,
+)
 from services.ops.telemetry import TelemetryHandler
+from services.voice.service import VoiceService
 from tests.db.full_v1_aftercare.test_thread_tools_pg import prepare
 from tests.db.full_v1_application.test_thread_http import Provider, login
+from tests.db.full_v1_recovery.test_transfer_metrics import _active_session
 from tests.db.full_v1_schema.test_thread import inbound, ref, room, stores, uid  # noqa: F401
 from tests.full_v1.application.test_http_entrypoint import call
 
@@ -208,3 +213,80 @@ def test_unresolved_counts_open_and_unknown_reply_deliveries(conn, stores):
     with full_v1.store_transaction(conn, tenant_id=other["store"], actor_id=actor):
         with pytest.raises(ValueError, match="tenant"):
             measure_unresolved(conn, tenant_id=tenant)
+
+
+def test_open_voice_transfer_blocks_rollback_until_terminal(conn, tenant_a, tenant_b, case_factory):
+    """正式 VoiceService 受理的轉接在 REQUESTED、RINGING 都阻擋回退，終態才解除，他店不計入。"""
+    voice = VoiceService(transfer_destinations={"desk"})
+    registry = CanaryRegistry([
+        ChannelFlag(tenant, "VOICE", "MOCK", mode="STOPPED", single_owner=True) for tenant in (tenant_a, tenant_b)])
+
+    def assess(tenant):
+        with db.tenant_transaction(conn, tenant):
+            found = measure_unresolved(conn, tenant_id=tenant)
+        return found, assess_rollback_readiness(registry.flag(tenant, "VOICE"), unresolved=found,
+                                                schema_compatible=True, external_committed=False)
+
+    def apply(transfer, status, receipt):
+        with db.tenant_transaction(conn, tenant_a):
+            voice.apply_transfer_result(conn, tenant_id=tenant_a, transfer_id=transfer, status=status,
+                                        provider_result_ref=receipt)
+
+    def assert_blocked(blocker, **counts):
+        found, assessment = assess(tenant_a)
+        assert found == UnresolvedOperations(**(dict(pending=0, unknown=0, in_flight=0) | counts))
+        assert (assessment.action, assessment.blockers) == ("BLOCKED", (blocker,))
+        with pytest.raises(ValueError, match="BLOCKED"):
+            registry.rollback(assessment, policy_version="v2")
+
+    def assert_ready(tenant):
+        found, assessment = assess(tenant)
+        assert found == UnresolvedOperations(0, 0, 0)
+        assert registry.rollback(assessment, policy_version="v2").flag(tenant, "VOICE").mode == "DISABLED"
+
+    assert_ready(tenant_a)
+    for terminal in ("FAILED", "CONNECTED"):
+        session = _active_session(voice, conn, tenant_a, case_factory)
+        with db.tenant_transaction(conn, tenant_a):
+            transfer = voice.request_transfer(conn, tenant_id=tenant_a, session_id=session, destination_ref="desk")
+        assert_blocked("PENDING", pending=1)
+        apply(transfer, "RINGING", "ring")
+        assert_blocked("PENDING", pending=1)
+        assert_ready(tenant_b)
+        apply(transfer, terminal, "provider-result")
+        assert_ready(tenant_a)
+
+    # 沒有供應商結果的 CONNECTED 不足以證明接通，不能當成已排空。
+    session = _active_session(voice, conn, tenant_a, case_factory)
+    with db.tenant_transaction(conn, tenant_a):
+        transfer = voice.request_transfer(conn, tenant_id=tenant_a, session_id=session, destination_ref="desk")
+    apply(transfer, "RINGING", "ring")
+    apply(transfer, "CONNECTED", None)
+    assert_blocked("UNKNOWN", unknown=1)
+    assert_ready(tenant_b)
+
+
+def test_unresolved_counts_received_inbox_until_processed(conn, tenant_a, tenant_b):
+    """已收未投影的收件阻擋回退。通知回執以 RECEIVED 為常態，由通知狀態計數，不重複計入。"""
+    from db.repository.outbox_inbox_repository import mark_inbox_processed, record_inbound_event
+
+    def record(payload):
+        event = uid()
+        record_inbound_event(conn, tenant_id=tenant_a, event_id=event, connector_account_id=None, environment="MOCK",
+                             producer="fixture", source_event_id=event, raw_hash="a" * 64, raw_payload=payload)
+        return event
+
+    def counts(tenant):
+        with db.tenant_transaction(conn, tenant):
+            return measure_unresolved(conn, tenant_id=tenant)
+
+    with db.tenant_transaction(conn, tenant_a):
+        record(dict(schema=RECEIPT_SCHEMA))
+    assert counts(tenant_a) == UnresolvedOperations(0, 0, 0)
+    with db.tenant_transaction(conn, tenant_a):
+        event = record(dict(text="synthetic"))
+    assert counts(tenant_a) == UnresolvedOperations(pending=1, unknown=0, in_flight=0)
+    assert counts(tenant_b) == UnresolvedOperations(0, 0, 0)
+    with db.tenant_transaction(conn, tenant_a):
+        mark_inbox_processed(conn, tenant_id=tenant_a, event_id=event, processed_at="2026-01-01T00:00:00+00:00")
+    assert counts(tenant_a) == UnresolvedOperations(0, 0, 0)

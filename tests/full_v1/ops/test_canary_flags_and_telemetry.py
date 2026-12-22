@@ -13,6 +13,7 @@ import logging
 from types import SimpleNamespace
 from uuid import UUID
 
+from psycopg.pq import TransactionStatus
 import pytest
 
 from services.application import threads
@@ -25,6 +26,7 @@ from services.ops.canary import (
     ChannelFlag,
     UnresolvedOperations,
     assess_rollback_readiness,
+    measure_unresolved,
 )
 from services.ops.delivery_metrics import DeliveryMetrics
 from services.ops.identity_metrics import IdentityLinkMetrics
@@ -163,6 +165,31 @@ def test_stop_is_scoped_and_rollback_needs_current_drained_evidence():
     rolled_back = stopped.rollback(ready, policy_version="v3")
     assert rolled_back.evaluate(T_A, "LINE", environment="MOCK").reason == "CHANNEL_DISABLED"
     assert rolled_back.evaluate(T_A, "VOICE", environment="MOCK").allowed
+
+
+@pytest.mark.parametrize("status,receipt,session,expected", [
+    ("REQUESTED", None, "TRANSFERRING", (1, 0, 0)),
+    ("RINGING", "ring", "TRANSFERRING", (1, 0, 0)),
+    ("REQUESTED", None, "CLOSED", (1, 0, 0)),  # 掛斷不等於轉接有結果
+    ("FAILED", None, "ACTIVE", (0, 0, 0)),
+    ("CONNECTED", "result", "CLOSED", (0, 0, 0)),
+    ("CONNECTED", None, "CLOSED", (0, 1, 0)),
+    ("CONNECTED", "result", "ACTIVE", (0, 1, 0)),
+    ("NOT_A_TRANSFER_STATE", None, "ACTIVE", (0, 1, 0)),
+])
+def test_unresolved_includes_transfers_without_trusted_terminal(status, receipt, session, expected):
+    """只替換 PG 回應。資料表約束擋下的狀態只能在此驗證，正式寫入見 test_canary_thread_gate.py。"""
+    def execute(sql, params=()):
+        rows = [(str(UUID(int=5)), status, receipt, SESSION, session)] if "FROM voice_transfer" in sql else []
+        one = (T_A,) if "current_setting" in sql else (0,)
+        return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: one)
+
+    conn = SimpleNamespace(execute=execute, info=SimpleNamespace(transaction_status=TransactionStatus.INTRANS))
+    found = measure_unresolved(conn, tenant_id=T_A)
+    assert (found.pending, found.unknown, found.in_flight) == expected
+    assessment = assess_rollback_readiness(_flag(mode="STOPPED"), unresolved=found,
+                                           schema_compatible=True, external_committed=False)
+    assert assessment.action == ("BLOCKED" if any(expected) else "ROLLBACK_READY")
 
 
 class _Conn:
