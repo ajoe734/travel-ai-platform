@@ -1284,9 +1284,20 @@ def _fetch_conversation_restore_facts(conn: Any, *, tenant_id: str, seeded: dict
            FROM channel_session WHERE tenant_id = %s AND id = %s""",
         (tenant_id, seeded["session_id"]),
     ).fetchone()
+    # 回覆派送事件與主線事件共用同一個 id（見 conversation_repository.project_inbound_event
+    # 呼叫 append_outbox_event 時 event_id=durable["event_id"]）；此合成演練從未啟動真正的
+    # 外部派送 worker，故每筆皆應維持 dispatch_attempts=0、published_at IS NULL。同一 id 下
+    # 這兩個派送簿記欄位被改動（例如 mark_outbox_published 曾被呼叫）不會改變 id 集合，
+    # 必須逐筆核對欄位值才能攔下。
+    outbox_dispatch_rows = conn.execute(
+        """SELECT id::text, dispatch_attempts, published_at
+           FROM outbox_event WHERE tenant_id = %s AND aggregate_id = %s""",
+        (tenant_id, seeded["thread_id"]),
+    ).fetchall()
+    outbox_dispatch = {row[0]: (row[1], row[2]) for row in outbox_dispatch_rows}
     return {
         "event_rows": event_rows, "inbox_rows": inbox_rows, "shared_identity_counts": shared_identity_counts,
-        "room": room, "session": session,
+        "room": room, "session": session, "outbox_dispatch": outbox_dispatch,
     }
 
 
@@ -1308,6 +1319,10 @@ def _require_conversation_identity_facts(
             seeded["account_id"], position, position, message["content_hash"],
         )
         require(row == expected, f"{label}第{position}則對話收件事件識別、序號或內容摘要不符")
+        require(
+            facts["outbox_dispatch"].get(message["event_id"]) == (0, None),
+            f"{label}第{position}則對話回覆派送狀態已變動（dispatch_attempts/published_at 非未派送）",
+        )
     inbox_by_id = {row[0]: row for row in facts["inbox_rows"]}
     for message in messages:
         row = inbox_by_id.get(message["inbox_event_id"])

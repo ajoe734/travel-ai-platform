@@ -8,7 +8,8 @@
 本檔不另建備援演練，沿用同一隔離雙庫與 `_launch` 重跑一次同一支 scripts/full_v1_recovery.py，
 補強主演練未逐一核對的部分：
 1. source_account、conversation_thread、channel_conversation、channel_session、conversation_event、
-   inbox_event 全欄位（含兩筆訊息的 envelope、raw_payload、raw_hash）在來源與還原後完全一致。
+   inbox_event、outbox_event 全欄位（含兩筆訊息的 envelope、raw_payload、raw_hash、派送簿記欄位
+   dispatch_attempts/published_at）在來源與還原後完全一致。
 2. 還原後以新連線對主線第一則訊息的來源識別碼送出內容不同的重播，確認耐久 inbox 以 CONFLICT
    隔離原事件，不建立新的 canonical event，主線第二則訊息與租戶 B 的對照對話皆不受影響。
 
@@ -16,9 +17,10 @@
 沿用的 `_verify_conversation_restore_identity` 與 `_verify_conversation_replay_integrity` 這兩個共用
 查核入口本身，以查核輸入（monkeypatch 置換底層 `_fetch_conversation_restore_facts` /
 `_fetch_conversation_replay_facts`）模擬還原或重播資料各缺陷維度（缺列、錯誤關聯、重複事件、
-歷史換序、內容竄改、room/session 實際綁定被改值、重播後事件缺列／換序／同 id 下內容或序號被
-竄改、outbox 等量替換），斷言正式 `StartupError` 與對應原因，且正常資料仍保持通過；不停用任何
-資料庫觸發器，也不僅止於比較快照差異。兩個查核入口共用同一組全欄位事實核對
+歷史換序、內容竄改、room/session 實際綁定被改值、派送狀態（dispatch_attempts/published_at）
+在同 id 下被改變、重播後事件缺列／換序／同 id 下內容或序號被竄改、outbox 等量替換），
+斷言正式 `StartupError` 與對應原因，且正常資料仍保持通過；不停用任何資料庫觸發器，
+也不僅止於比較快照差異。兩個查核入口共用同一組全欄位事實核對
 （`_require_conversation_identity_facts`），使重播後的核對深度與還原後相同，
 而非只比對事件與 outbox 的 id 集合。
 """
@@ -67,6 +69,10 @@ _INBOX_COLUMNS = (
     "source_event_id", "raw_hash", "raw_payload", "processing_status",
 )
 _SOURCE_ACCOUNT_COLUMNS = ("tenant_id::text", "id::text", "channel")
+_OUTBOX_COLUMNS = (
+    "tenant_id::text", "id::text", "aggregate_type", "aggregate_id::text", "sequence", "event_type",
+    "dispatch_attempts", "published_at",
+)
 
 
 def _fetch_one(conn: psycopg.Connection, table: str, columns: tuple, tenant_id: str, key_value: str) -> tuple:
@@ -132,6 +138,16 @@ def test_conversation_projection_full_column_integrity_and_conflict_rejection(re
                 assert source_inbox == target_inbox
                 assert source_inbox[2:6] == (seeded["account_id"], "MOCK", CONVERSATION_PRODUCER, message["source_event_id"])
                 assert source_inbox[8] == "PROCESSED"
+
+                # 回覆派送事件與主線事件共用同一個 id（project_inbound_event 呼叫
+                # append_outbox_event 時 event_id=durable["event_id"]）；此合成演練從未啟動
+                # 真正的外部派送 worker，故來源與還原後皆須維持 dispatch_attempts=0、
+                # published_at IS NULL，逐欄核對而非只核對 id 是否存在。
+                source_outbox = _fetch_one(source_admin, "outbox_event", _OUTBOX_COLUMNS, tenant_id, message["event_id"])
+                target_outbox = _fetch_one(target_admin, "outbox_event", _OUTBOX_COLUMNS, tenant_id, message["event_id"])
+                assert source_outbox == target_outbox
+                assert source_outbox[2:6] == ("ConversationThread", seeded["thread_id"], position, "INBOUND_MESSAGE")
+                assert source_outbox[6:8] == (0, None)
 
     # 2. 跨租戶共用帳號與相同來源識別碼集合不可互相查見；兩租戶主線、事件身分與內容摘要各自不同。
     assert conv_a["account_id"] == conv_b["account_id"] == CONVERSATION_ACCOUNT_ID
@@ -232,9 +248,10 @@ def _baseline_restore_facts(seeded: dict[str, object]) -> dict[str, object]:
         seeded["thread_id"], seeded["conversation_id"], seeded["account_id"], "WEB",
         seeded["session_id"], "ACTIVE",
     )
+    outbox_dispatch = {message["event_id"]: (0, None) for message in seeded["messages"]}
     return {
         "event_rows": event_rows, "inbox_rows": inbox_rows, "shared_identity_counts": shared_identity_counts,
-        "room": room, "session": session,
+        "room": room, "session": session, "outbox_dispatch": outbox_dispatch,
     }
 
 
@@ -360,6 +377,24 @@ def test_restored_tampered_session_binding_fails_projection_verification(monkeyp
         lambda conn, *, tenant_id, seeded: facts,
     )
     with pytest.raises(StartupError, match="對話連線綁定"):
+        _verify_conversation_restore_identity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
+def test_restored_dispatch_state_changed_fails_projection_verification(monkeypatch):
+    """反例／派送狀態改變：還原後主線事件身分、序號與內容摘要皆正常，但其中一則對應的
+    `outbox_event` 的 `dispatch_attempts`／`published_at` 已從未派送（`0`、`NULL`）變動
+    （例如曾被 `mark_outbox_published` 寫入），同一 id 不會改變 outbox id 集合，
+    `_verify_conversation_restore_identity` 必須以 `StartupError` 攔下，而非僅核對 id 是否存在。
+    """
+    seeded = _seeded_identity()
+    facts = _baseline_restore_facts(seeded)
+    changed_event_id = seeded["messages"][0]["event_id"]
+    facts["outbox_dispatch"] = {**facts["outbox_dispatch"], changed_event_id: (1, "2026-12-01T00:00:00+00:00")}
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_restore_facts",
+        lambda conn, *, tenant_id, seeded: facts,
+    )
+    with pytest.raises(StartupError, match="對話回覆派送狀態已變動"):
         _verify_conversation_restore_identity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
 
 
@@ -498,4 +533,23 @@ def test_restored_outbox_identity_substituted_fails_projection_verification(monk
         lambda conn, *, tenant_id, seeded: facts,
     )
     with pytest.raises(StartupError, match="新增、遺漏或替換"):
+        _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
+def test_restored_replay_dispatch_state_changed_fails_projection_verification(monkeypatch):
+    """反例／重播後派送狀態改變：兩次重播後 outbox 身分集合與主線事件身分序列皆正常，
+    但其中一則事件對應的 `outbox_event` 的 `dispatch_attempts`／`published_at` 已從未派送
+    變動。這是 Codex 退修指出的落漏：舊版重播查核只取排序後事件 id 與 outbox id 集合，
+    同一 id 下的派送簿記欄位被改動（例如同一事件被 `mark_outbox_published` 寫入兩次）不會
+    改變任何 id 集合，`_verify_conversation_replay_integrity` 必須以 `StartupError` 攔下。
+    """
+    seeded = _seeded_identity()
+    facts = _baseline_replay_facts(seeded)
+    changed_event_id = seeded["messages"][1]["event_id"]
+    facts["outbox_dispatch"] = {**facts["outbox_dispatch"], changed_event_id: (2, "2026-12-01T00:10:00+00:00")}
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_replay_facts",
+        lambda conn, *, tenant_id, seeded: facts,
+    )
+    with pytest.raises(StartupError, match="對話回覆派送狀態已變動"):
         _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
